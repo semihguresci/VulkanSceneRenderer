@@ -75,6 +75,10 @@ native distances and miss in the open direction. Collider ownership maps each
 hit to its original IFC GUID. The semantic camera check verifies that
 Replicator consumes the authored class labels. [Semantic label schema](https://nvidia.github.io/simready-foundation/latest/guides/semantic_labels/semantic_labels.html)
 
+The harness configures DLSS Quality for the 256×256 camera in both SDK backends.
+The receipt records the setting read back from Kit. NVIDIA documents edge
+artifacts at small resolutions in the default Performance mode. [Replicator camera settings](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/replicator_tutorials/tutorial_replicator_getting_started.html)
+
 `result.json` identifies the backend, bundle digest, comparison results,
 and any failure. For simulator runs, `sdk-process.log` captures Kit output and
 `sdk/` holds the runtime report and camera evidence. The default SDK timeout is

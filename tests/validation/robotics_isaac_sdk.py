@@ -43,6 +43,7 @@ REFERENCES = {
     "worldTransforms": "https://docs.omniverse.nvidia.com/kit/docs/omni.usd/1.19.12/omni.usd/omni.usd.get_world_transform_matrix.html",
     "physxQueries": "https://docs.omniverse.nvidia.com/kit/docs/omni_physics/110.1/extensions/runtime/source/omni.physx/docs/dev_guide/scene_queries.html",
     "replicator": "https://docs.omniverse.nvidia.com/kit/docs/omni_replicator/1.13.30/source/extensions/omni.replicator.core/docs/API.html",
+    "replicatorCameraSettings": "https://docs.isaacsim.omniverse.nvidia.com/6.2.0/replicator_tutorials/tutorial_replicator_getting_started.html",
     "semanticCompatibility": "https://nvidia.github.io/simready-foundation/latest/guides/semantic_labels/semantic_labels.html",
 }
 
@@ -318,11 +319,25 @@ def _release_render_product(stage, render_product):
         stage.SetEditTarget(previous)
 
 
+def _configure_render_witness(settings, report):
+    # Isaac Sim 6.2 documents incorrect edges in Performance mode at small
+    # render-product resolutions. Use Quality for the 256px witness camera.
+    path = "/rtx/post/dlss/execMode"
+    quality = 2
+    settings.set_int(path, quality)
+    applied_mode = settings.get_as_int(path)
+    report["renderSettings"] = {"resolution": list(RESOLUTION), "dlssExecMode": applied_mode}
+    _require(applied_mode == quality, f"Kit did not set DLSS Quality: {report['renderSettings']}")
+
+
 def _render_witnesses(app, stage, verified, evidence, report):
+    import carb.settings
     import numpy as np
     import omni.replicator.core as rep
     import omni.timeline
     from pxr import Gf, UsdGeom, UsdLux
+
+    _configure_render_witness(carb.settings.get_settings(), report)
 
     # Session-only camera and neutral illumination. Imported materials, labels,
     # geometry, physics schemas and animated transforms remain untouched.

@@ -12,10 +12,10 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from robotics_isaac_compare import load_bundle, verify_dependencies, verify_robot, verify_stage
-from robotics_isaac_sdk import _check_isaac_sim_version
+from robotics_isaac_sdk import _check_isaac_sim_version, _configure_render_witness
 from robotics_isaac_smoke import check_sdk_process
 
 
@@ -304,6 +304,25 @@ _close_app(KitApp(), {"passed": True})
                 run.return_value = SimpleNamespace(returncode=1)
                 with self.assertRaisesRegex(RuntimeError, "exited with code 1"):
                     check_sdk_process(output, output, "isaac-sim", 900)
+
+
+class SdkRenderSettingsTests(unittest.TestCase):
+    def test_small_camera_selects_and_records_dlss_quality(self):
+        settings = Mock()
+        settings.get_as_int.return_value = 2
+        report = {}
+        _configure_render_witness(settings, report)
+        settings.set_int.assert_called_once_with("/rtx/post/dlss/execMode", 2)
+        settings.get_as_int.assert_called_once_with("/rtx/post/dlss/execMode")
+        self.assertEqual(report["renderSettings"], {"resolution": [256, 256], "dlssExecMode": 2})
+
+    def test_records_unapplied_camera_setting_before_failing(self):
+        settings = Mock()
+        settings.get_as_int.return_value = 0
+        report = {}
+        with self.assertRaisesRegex(RuntimeError, "Kit did not set DLSS Quality"):
+            _configure_render_witness(settings, report)
+        self.assertEqual(report["renderSettings"]["dlssExecMode"], 0)
 
 
 if __name__ == "__main__":
