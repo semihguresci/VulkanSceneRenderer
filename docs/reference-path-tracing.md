@@ -87,9 +87,9 @@ turn it off to show the full plan over the model. Set the line color, opacity,
 and width in the same panel. Devices without wide-line support use a one-pixel
 stroke.
 
-In both raster engines' **Lit** view and in **Forward Overview**, depth-tested
-plan lines sort with transparent surfaces. A transparent surface in front of
-a line attenuates it. A transparent surface behind the line leaves it visible.
+In both raster engines, depth-tested plan lines sort with transparent surfaces
+in **Lit** and in Overview's **Lit** tile. A transparent surface in front of a
+line attenuates it. A transparent surface behind the line leaves it visible.
 Overview's Transparency and Revealage panels show scene geometry without the
 plan lines.
 
@@ -119,7 +119,7 @@ tracked in [#155](https://github.com/semihguresci/VulkanSceneRenderer/issues/155
 Issue pins, BIM mesh hover outlines, native point and curve highlights, section-cap
 and cut-plane previews, and depth-tested elevation contours in Technical and
 Hidden line styles use their scene depth for transparency in both raster engines'
-**Lit** view and in **Forward Overview**. Transparent foreground surfaces dim
+**Lit** view and in Overview's **Lit** tile. Transparent foreground surfaces dim
 them. A transparent surface behind them leaves them visible. The cut-plane grid
 is visible from either side.
 

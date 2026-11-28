@@ -42,6 +42,7 @@ deferredLightingDisplayMode(container::ui::GBufferViewMode mode) {
     return DeferredLightingDisplayMode::Lit;
   switch (mode) {
   case container::ui::GBufferViewMode::Lit:
+  case container::ui::GBufferViewMode::Overview:
     return DeferredLightingDisplayMode::Lit;
   case container::ui::GBufferViewMode::Transparency:
     return DeferredLightingDisplayMode::Transparency;

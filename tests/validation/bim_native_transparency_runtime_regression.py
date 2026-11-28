@@ -226,13 +226,8 @@ def inspect(stats, technique, mode):
                 f"{technique}/{mode}: transparent geometry behind the native surface covered it: {stats}")
         # Two front alpha=250/255 layers transmit only (5/255)^2. Their
         # remaining primitive color contrast must fall below the PNG threshold.
-        # Deferred Overview currently omits OIT production by design.
-        if technique == "forward-raster" or mode == "lit":
-            require(zones["front-roof"][channel] == 0,
-                    f"{technique}/{mode}: native geometry incorrectly appeared above front transparency: {stats}")
-        else:
-            require(zones["front-roof"][channel] >= max(minimum, clear * .5),
-                    f"{technique}/{mode}: Deferred Overview lost its native control: {stats}")
+        require(zones["front-roof"][channel] == 0,
+                f"{technique}/{mode}: native geometry incorrectly appeared above front transparency: {stats}")
         require(stats["opaqueForeground"][channel] == 0,
                 f"{technique}/{mode}: native geometry leaked through an opaque foreground: {stats}")
 
@@ -249,6 +244,8 @@ def read_capture(image, mode, technique, model):
             and state["scene"]["auxiliaryObjectCount"] == object_count
             and state["scene"]["import"]["status"] in ("Complete", "Unreported")
             and not state["oit"]["overflowed"], f"Unexpected geometry/render state: {image}")
+    active = {entry["name"] for entry in state["passes"] if entry["active"]}
+    require({"OitClear", "OitResolve"} <= active, f"Missing transparent passes: {image}")
     require((receipt["width"], receipt["height"], receipt["source"], receipt["displayMode"], receipt["includesUi"])
             == (WIDTH, HEIGHT, "viewport", display_mode, False)
             and not receipt["bim"]["floorPlan"]["requested"], f"Wrong capture route: {image}")
@@ -395,7 +392,8 @@ def inspect_highlights(images, row, mode):
                 brightness = off[pane].max(axis=2)
                 roof_pixels = np.count_nonzero(brightness > 32 if name == "Transparency" else brightness < 223)
                 changed = int(np.count_nonzero(np.any(off[pane] != selected[pane], axis=2)))
-                diagnostics.setdefault(name, {})[stage] = dict(roofPixels=int(roof_pixels), changedPixels=changed)
+                diagnostics.setdefault(name, {})[f"{technique}/{stage}"] = dict(
+                    roofPixels=int(roof_pixels), changedPixels=changed)
                 if roof_pixels <= 100:
                     errors.append(f"{technique}/{stage} {name} diagnostic lacks transparent roof coverage")
                 if changed:
@@ -408,7 +406,7 @@ def run_highlights(renderer, output, model, kind, mode, report, *, layer_dir, ge
     import numpy as np
     from PIL import Image
 
-    techniques = ("forward-raster",) if mode == "overview" else ("deferred-raster", "forward-raster")
+    techniques = ("deferred-raster", "forward-raster")
     lane = f"highlight-{kind}-{mode}"
     spec = output / f"{lane}.json"
     samples = highlight_sequence(spec, kind, techniques, overview=mode == "overview")
