@@ -329,5 +329,5 @@ void computeMain(uint3 id : SV_DispatchThreadID) {
     }
     FinishVolumeTransparentLayers(id.xy, transparentLayers, integrated, transmittance);
     sceneColor[id.xy] = float4(clamp(integrated + transmittance * background.rgb, 0.0.xxx, 65000.0.xxx),
-                               contributes || transparentLayers.count > 0u ? 1.0 : 0.0);
+                               contributes || transparentLayers.sorted.count > 0u ? 1.0 : 0.0);
 }

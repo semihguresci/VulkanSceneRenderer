@@ -35,6 +35,10 @@ struct FogFrameData
 [[vk::binding(1, 1)]] StructuredBuffer<PointLightData> pointLights;
 [[vk::binding(2, 1)]] StructuredBuffer<AreaLightData> areaLights;
 
+#define OIT_SELECTION_NODES oitNodes
+#include "oit_select_common.slang"
+#undef OIT_SELECTION_NODES
+
 static const uint kFogTransmittance = 3u;
 static const uint kFogScattering = 4u;
 static const uint kFogFroxels = 5u;
@@ -388,18 +392,17 @@ void compositeFog(uint3 id : SV_DispatchThreadID)
     if (fog.temporal.w == 0.0 || id.x >= oitMetadata.viewportWidth || id.y >= oitMetadata.viewportHeight)
         return;
 
-    // Each node belongs to one pixel. Match the resolver's traversal limit
-    // and preserve alpha so standard over blends fog to each visible depth.
-    uint current = oitHeads[id.xy];
-    [loop] for (uint i = 0u; i < MAX_OIT_NODES_PER_PIXEL && current < oitMetadata.nodeCapacity; ++i)
+    // Shade the same depth-sorted nodes the color resolve will composite.
+    OitSortedNodes selected = SelectNearestOitNodes(oitHeads[id.xy], oitMetadata.nodeCapacity, true);
+    [loop] for (uint i = 0u; i < selected.count; ++i)
     {
-        TransparentNode node = oitNodes[current];
+        uint index = selected.indices[i];
+        TransparentNode node = oitNodes[index];
         float nodeDepth = FogViewDepth(uv, node.depth);
         // Opaque depths do not identify a surface in the transparent list.
         // Keep this layer's own depth and the unmodified spatial weights.
         node.color.rgb = fog.viewport.z == kFogFroxels ? FroxelGridColor(uv, nodeDepth) :
             FoggedColor(node.color.rgb, nodeDepth, ray.distancePerViewDepth, columns, columns.weights);
-        oitNodes[current].color = node.color;
-        current = node.next;
+        oitNodes[index].color = node.color;
     }
 }

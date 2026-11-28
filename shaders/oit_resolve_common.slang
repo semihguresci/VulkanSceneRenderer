@@ -1,4 +1,8 @@
 #pragma once
+#define OIT_SELECTION_NODES transparentNodes
+#include "oit_select_common.slang"
+#undef OIT_SELECTION_NODES
+
 float4 CompositeFrontToBack(float3 sceneColor, uint sortedIndices[MAX_OIT_NODES_PER_PIXEL], uint nodeCount,
                             out float3 transparentColor, out float revealage)
 {
@@ -54,42 +58,11 @@ OitResolveResult ResolveOitPixel(uint2 pixelCoord, float3 sceneColor,
         return result;
     }
 
-    uint sortedIndices[MAX_OIT_NODES_PER_PIXEL];
-    uint nodeCount = 0u;
-    for (uint visited = 0u; current != INVALID_NODE_INDEX &&
-         visited < MAX_OIT_NODES_PER_PIXEL; ++visited)
-    {
-        if (current >= uOit.nodeCapacity)
-        {
-            break;
-        }
-
-        TransparentNode node = transparentNodes[current];
-        if (!includeDisplayOverlays && (node.flags & OIT_NODE_DISPLAY_OVERLAY) != 0u)
-        {
-            current = node.next;
-            continue;
-        }
-        uint insertAt = nodeCount;
-        while (insertAt > 0u)
-        {
-            TransparentNode prevNode = transparentNodes[sortedIndices[insertAt - 1u]];
-            if (!OitNodePrecedes(node, prevNode))
-            {
-                break;
-            }
-            sortedIndices[insertAt] = sortedIndices[insertAt - 1u];
-            --insertAt;
-        }
-        sortedIndices[insertAt] = current;
-        ++nodeCount;
-        current = node.next;
-    }
-
-    if (nodeCount > 0u)
+    OitSortedNodes selected = SelectNearestOitNodes(current, uOit.nodeCapacity, includeDisplayOverlays);
+    if (selected.count > 0u)
     {
         float4 composited = CompositeFrontToBack(
-            sceneColor, sortedIndices, nodeCount,
+            sceneColor, selected.indices, selected.count,
             result.transparentColor, result.revealage);
         result.compositedColor = composited.rgb;
     }
