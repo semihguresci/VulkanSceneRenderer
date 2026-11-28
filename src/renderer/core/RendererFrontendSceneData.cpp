@@ -5,6 +5,7 @@
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/core/RenderTechnique.h"
+#include "Container/renderer/core/RendererBuildMetadata.h"
 #include "Container/renderer/core/SceneDataCapture.h"
 #include "Container/renderer/core/SensorCameraDataset.h"
 #include "Container/robotics/BimSceneSourceManifest.h"
@@ -486,8 +487,7 @@ void RendererFrontend::writeSensorCameraBenchmark(double finalFenceWaitMs) {
       ? "one or more timestamp pairs were unavailable after fence retirement" : benchmark.timestampStatus;
   const Json report{
       {"schema", "container.sensor-camera-benchmark"}, {"version", 1},
-      {"build", {{"revision", CONTAINER_GIT_REVISION}, {"configuration", CONTAINER_BUILD_CONFIG},
-                 {"compiler", CONTAINER_BUILD_COMPILER}}},
+      {"build", rendererBuildMetadata()},
       {"device", {{"name", gpu.deviceName}, {"vendorId", gpu.vendorID}, {"deviceId", gpu.deviceID},
                   {"driverVersion", gpu.driverVersion}, {"apiVersion", gpu.apiVersion},
                   {"driverId", driver.driverID}, {"driverName", driver.driverName}, {"driverInfo", driver.driverInfo}}},

@@ -1,4 +1,5 @@
 #include "Container/renderer/bim/BimManager.h"
+#include "Container/renderer/core/RendererBuildMetadata.h"
 #include "Container/utility/Platform.h"
 
 #include <nlohmann/json.hpp>
@@ -277,7 +278,7 @@ Json memoryRecord(PeakMemory peak) {
 }
 
 constexpr std::array<std::string_view, 7> stages{
-    "parse", "meshlets", "optimizedMetadata", "geometryCopy", "floorPlans",
+    "parse", "geometryCopy", "meshlets", "floorPlans", "optimizedMetadata",
     "drawMetadata", "relationships"};
 
 int run(const std::filesystem::path &path, unsigned iterations) {
@@ -346,7 +347,7 @@ int run(const std::filesystem::path &path, unsigned iterations) {
 
   const Json result{
       {"configuration", CONTAINER_BUILD_CONFIG}, {"compiler", CONTAINER_BUILD_COMPILER},
-      {"revision", CONTAINER_GIT_REVISION}, {"input", input}, {"loadedInput", loadedPath},
+      {"revision", container::renderer::rendererBuildRevision()}, {"input", input}, {"loadedInput", loadedPath},
       {"scale", 1.0f}, {"initialProcessMemory", memoryRecord(initialPeak)},
       {"samples", std::move(samples)}, {"semantics", std::move(semantics)},
   };

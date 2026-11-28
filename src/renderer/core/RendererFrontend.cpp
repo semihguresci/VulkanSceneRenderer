@@ -1,5 +1,6 @@
 #include "Container/renderer/core/RendererFrontend.h"
 #include "Container/renderer/core/ComfyUiFrontendState.h"
+#include "Container/renderer/core/RendererBuildMetadata.h"
 #if CONTAINER_HAS_JOLT
 #include "Container/physics/PhysicsScene.h"
 #include "Container/physics/PhysicsElementBindings.h"
@@ -134,6 +135,12 @@
 
 namespace container::renderer {
 
+nlohmann::json rendererBuildMetadata() {
+  return {{"revision", rendererBuildRevision()},
+          {"configuration", CONTAINER_BUILD_CONFIG},
+          {"compiler", CONTAINER_BUILD_COMPILER}};
+}
+
 using container::gpu::CameraData;
 using container::gpu::LightingData;
 
@@ -177,12 +184,6 @@ struct RendererFrontend::ModelLoadState {
 };
 
 namespace {
-
-nlohmann::json captureBuildMetadata() {
-  return {{"revision", CONTAINER_GIT_REVISION},
-          {"configuration", CONTAINER_BUILD_CONFIG},
-          {"compiler", CONTAINER_BUILD_COMPILER}};
-}
 
 nlohmann::json referenceGroundMetadata(const ReferenceGroundSettings& ground) {
   nlohmann::json metadata{{"mode", referenceGroundModeName(ground.mode)}};
@@ -3702,7 +3703,7 @@ void RendererFrontend::appendBimFloorPlanTelemetry(
         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
   }
   json["bim"] = {{"modelFormat", modelFormat.empty() ? nlohmann::json(nullptr) : nlohmann::json(modelFormat)},
-                 {"revision", CONTAINER_GIT_REVISION},
+                 {"revision", rendererBuildRevision()},
                  {"technique", renderTechniqueName(technique)},
                  {"floorPlan", {{"requested", requested},
                      {"enabled", style.enabled},
@@ -3791,7 +3792,7 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
       {"driverVersion", gpu.driverVersion},
       {"vulkanApiVersion", gpu.apiVersion},
       {"storageBufferRangeLimit", gpu.limits.maxStorageBufferRange},
-      {"build", captureBuildMetadata()},
+      {"build", rendererBuildMetadata()},
       {"sceneRevisions", captureSceneRevisions()},
       {"validationEnabled", svc_.config.enableValidationLayers},
       {"technique", std::string(subs_.activeTechnique->name())},
@@ -7893,7 +7894,7 @@ void RendererFrontend::writePendingScreenshot(uint32_t frameSlot, const FrameRec
   nlohmann::json metadata{{"schemaVersion", 1},
                           {"width", readback.extent.width}, {"height", readback.extent.height},
                           {"colorSpace", screenshot_.sceneLinear ? "linear-sRGB" : "sRGB"},
-                          {"build", captureBuildMetadata()},
+                          {"build", rendererBuildMetadata()},
                           {"sceneRevisions", captureSceneRevisions()},
                           {"includesUi", !screenshot_.sceneLinear && !screenshot_.viewportOnly && subs_.guiManager != nullptr}};
   appendBimFloorPlanTelemetry(metadata, &params);
