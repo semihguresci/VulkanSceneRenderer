@@ -403,20 +403,20 @@ def inspect_pin_depth(images, techniques, evidence, *, mode="lit"):
         evidence["diagnostics"] = inspect_overview_diagnostics(images, PIN_DEPTH_STAGES[1:-1], "Issue pin")
 
 
-def inspect_overview_diagnostics(images, stages, annotation):
+def inspect_overview_diagnostics(images, stages, annotation, *, technique="forward-raster"):
     import numpy as np
 
     diagnostics = {}
     for label, pane, threshold in (
             ("transparency", overview_panel_slice(.026, .506, .334, .724), 32),
             ("revealage", overview_panel_slice(.346, .506, .654, .724), 223)):
-        off_tile = images["forward-raster/off"][pane]
+        off_tile = images[f"{technique}/off"][pane]
         brightness = off_tile.max(axis=2)
         roof_pixels = np.count_nonzero(brightness > threshold if label == "transparency" else brightness < threshold)
-        require(roof_pixels > 100, f"Forward Overview {label} diagnostic lacks transparent surfaces")
+        require(roof_pixels > 100, f"{technique} Overview {label} diagnostic lacks transparent surfaces")
         for stage in stages:
-            np.testing.assert_array_equal(images[f"forward-raster/{stage}"][pane], off_tile,
-                                          err_msg=f"{annotation} changed Forward Overview {label} at {stage}")
+            np.testing.assert_array_equal(images[f"{technique}/{stage}"][pane], off_tile,
+                                          err_msg=f"{annotation} changed {technique} Overview {label} at {stage}")
         diagnostics[label] = {"roofPixels": int(roof_pixels), "changedPixels": 0}
     return diagnostics
 
@@ -708,19 +708,16 @@ def compare_section_grid(images, evidence, *, mode, extension):
                         or rear["peakBlueInk"] < .55 * clear["peakBlueInk"]):
                     failures.append(f"{key}/{mode} cut-plane grid disappeared behind rear glass: {zones}")
             else:
-                # Deferred Overview displays opaque geometry and the grid,
-                # but omits the forward transparent surface contribution.
-                if (mode == "lit" or technique == "forward-raster") and (
-                        zones["front"]["signal"] > .35 * clear["signal"]):
+                if zones["front"]["signal"] > .35 * clear["signal"]:
                     failures.append(f"{key}/{mode} front glass did not attenuate the cut-plane grid: {zones}")
                 if zones["opaque"]["maxAbsoluteDelta"]:
                     failures.append(f"{key}/{mode} cut-plane grid appeared over opaque geometry: {zones}")
     if mode == "overview":
-        for cut in CAP_PLANE:
-            diagnostic = {f"forward-raster/{stage}": images[f"forward-raster/{cut}/{stage}"]
-                          for stage in GRID_STAGES}
-            evidence[f"{cut}/diagnostics"] = inspect_overview_diagnostics(
-                diagnostic, tuple(GRID_STAGES)[1:], f"Cut-plane grid {cut}")
+        for technique in TECHNIQUES:
+            for cut in CAP_PLANE:
+                diagnostic = {f"{technique}/{stage}": images[f"{technique}/{cut}/{stage}"] for stage in GRID_STAGES}
+                evidence[f"{technique}/{cut}/diagnostics"] = inspect_overview_diagnostics(
+                    diagnostic, tuple(GRID_STAGES)[1:], f"Cut-plane grid {cut}", technique=technique)
     print(f"Cut-plane grid {mode}/{extension}: {len(images)} captures, {len(failures)} failed pixel checks",
           flush=True)
     return failures

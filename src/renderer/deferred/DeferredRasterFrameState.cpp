@@ -158,22 +158,16 @@ bool shouldRecordTransparentOit(
     const FrameRecordParams &p, const container::ui::GuiManager *guiManager,
     container::ui::GBufferViewMode fallbackDisplayMode) {
   const auto displayMode = currentDisplayMode(guiManager, fallbackDisplayMode);
-  const bool nativeOitDisplayMode = displayMode == container::ui::GBufferViewMode::Lit ||
+  const bool oitDisplayMode = displayMode == container::ui::GBufferViewMode::Lit ||
+      displayMode == container::ui::GBufferViewMode::Overview ||
       displayMode == container::ui::GBufferViewMode::Transparency ||
       displayMode == container::ui::GBufferViewMode::Revealage;
-  if (!hasTransparentDrawCommands(p) && !(nativeOitDisplayMode && hasBimNativeOitDrawCommands(p))) {
+  if (!oitDisplayMode && static_cast<uint32_t>(displayMode) < 100u) {
     return false;
   }
 
-  if (static_cast<uint32_t>(displayMode) < 100u &&
-      displayMode != container::ui::GBufferViewMode::Lit &&
-      displayMode != container::ui::GBufferViewMode::Overview &&
-      displayMode != container::ui::GBufferViewMode::Transparency &&
-      displayMode != container::ui::GBufferViewMode::Revealage) {
-    return false;
-  }
-
-  return !p.debug.fullWireframe();
+  return !p.debug.fullWireframe() &&
+         (hasTransparentDrawCommands(p) || (oitDisplayMode && hasBimNativeOitDrawCommands(p)));
 }
 
 RenderPassReadiness renderPassReady() { return {}; }

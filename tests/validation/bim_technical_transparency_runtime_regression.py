@@ -74,9 +74,8 @@ def read_capture(image, frame, technique, mode, model):
             state["scene"]["auxiliaryObjectCount"] >= sum(2 + len(covers) for _, _, covers in ZONES),
             f"Incomplete BIM fixture: {image}")
     require(not state["oit"]["overflowed"], f"OIT overflow invalidates the occlusion control: {image}")
-    if technique == "forward-raster" or mode != "overview":
-        active = {entry["name"] for entry in state["passes"] if entry["active"]}
-        require({"OitClear", "OitResolve"} <= active, f"Missing transparent passes: {image}")
+    active = {entry["name"] for entry in state["passes"] if entry["active"]}
+    require({"OitClear", "OitResolve"} <= active, f"Missing transparent passes: {image}")
     return sample
 
 
@@ -171,9 +170,6 @@ def inspect(images, technique, mode):
     for name, pixels in no_depth.items():
         if pixels["visiblePixels"] < max(minimum, .6 * no_depth["clear"]["visiblePixels"]):
             errors.append(f"no-depth contour disappeared in the {name} control")
-    # Deferred Overview has no transparent node production. Its depth-tested
-    # contour still draws in the Lit tile and respects the opaque control.
-    sorted_depth = technique == "forward-raster" or not overview
     for label in DEPTH_STYLES:
         depth = counts[label]
         if depth["clear"]["visiblePixels"] < minimum:
@@ -182,10 +178,8 @@ def inspect(images, technique, mode):
             errors.append(f"rear transparent geometry attenuated the {label} contour")
         if depth["opaque"]["changedPixels"]:
             errors.append(f"{label} contour leaked through opaque geometry")
-        if sorted_depth and depth["front"]["visiblePixels"]:
+        if depth["front"]["visiblePixels"]:
             errors.append(f"{label} contour escaped the nearly opaque front glass")
-        if not sorted_depth and depth["front"]["visiblePixels"] < minimum:
-            errors.append(f"Deferred Overview lost its {label} contour")
 
     diagnostics = {}
     if overview:
@@ -201,7 +195,7 @@ def inspect(images, technique, mode):
                 diagnostics[name][label] = changed
                 if changed:
                     errors.append(f"{label} changed the Overview {name} tile")
-    return {"interiorPixels": counts, "sortedDepth": sorted_depth, "diagnosticPixelsChanged": diagnostics}, errors
+    return {"interiorPixels": counts, "sortedDepth": True, "diagnosticPixelsChanged": diagnostics}, errors
 
 
 def main():

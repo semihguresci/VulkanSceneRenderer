@@ -79,8 +79,7 @@ DENSE_REAR_LAYERS, DENSE_REAR_ALPHA = 64, 8
 DEPTH_TRANSPARENCY_RUNS = {
     "depth-transparency": DEPTH_TRANSPARENCY_CASES,
     "linear-depth-transparency": tuple(case for case in DEPTH_TRANSPARENCY_CASES if case[1] != "no-depth"),
-    "overview-depth-transparency": ((4, "off", "forward-raster"), (8, "depth", "forward-raster"),
-                                     (12, "no-depth", "forward-raster")),
+    "overview-depth-transparency": DEPTH_TRANSPARENCY_CASES,
 }
 
 
@@ -190,7 +189,7 @@ def settings(*, enabled=True, elevation=GROUND, depth=False, color=(1, 0, 0), op
 
 
 def depth_transparency_cases(mode, dense):
-    if dense and mode == "depth-transparency":
+    if dense and mode != "linear-depth-transparency":
         return DENSE_DEPTH_TRANSPARENCY_CASES
     return DEPTH_TRANSPARENCY_RUNS[mode]
 
@@ -615,6 +614,34 @@ def check_occlusion_linear(samples):
     return {"rawFramesExact": len(samples), "coveredFixture": True}
 
 
+def check_overview_depth_diagnostics(technique, images, *, dense):
+    import numpy as np
+
+    diagnostics = {}
+    for label, region, threshold in (
+            ("transparency", overview_panel_slice(.026, .506, .334, .724), 32),
+            ("revealage", overview_panel_slice(.346, .506, .654, .724), 223)):
+        baseline = images["off"][region]
+        brightness = baseline.max(axis=2)
+        roofs = brightness > threshold if label == "transparency" else brightness < threshold
+        require(np.count_nonzero(roofs) > 100, f"{technique}: Overview {label} diagnostic lacks transparent roofs")
+        for stage in ("depth", "no-depth"):
+            np.testing.assert_array_equal(images[stage][region], baseline,
+                                          err_msg=f"{technique}/{stage}: floor-plan ink changed Overview {label}")
+        diagnostics[label] = {"roofPixels": int(np.count_nonzero(roofs)), "changedPixels": 0}
+    if dense:
+        # Interior sample of the narrow rear roof stack at the plan line.
+        revealage = (1.0 - DENSE_REAR_ALPHA / 255.0) ** DENSE_REAR_LAYERS
+        expected = 255.0 * (1.055 * revealage ** (1.0 / 2.4) - .055)
+        rear = images["off"][251, 226:247]
+        require(np.all(np.abs(rear - expected) < 1.0),
+                f"{technique}: expected Revealage of all {DENSE_REAR_LAYERS} rear roofs ({expected:.2f}), "
+                f"observed {rear.min()}–{rear.max()}")
+        diagnostics["revealage"].update(denseRearExpectedSrgb=expected,
+                                        denseRearMin=int(rear.min()), denseRearMax=int(rear.max()))
+    return diagnostics
+
+
 def check_depth_transparency(samples, evidence, *, mode="depth-transparency", dense=False):
     import numpy as np
 
@@ -644,7 +671,7 @@ def check_depth_transparency(samples, evidence, *, mode="depth-transparency", de
                 and plan["drawCount"] > 0 and plan["pipelineReady"], plan)
         if stage == "no-depth":
             check_floor_plan_telemetry(sample, settings(color=LIT_OCCLUSION_COLOR))
-        elif dense and stage in ("depth", "retained-depth"):
+        elif stage in ("depth", "retained-depth"):
             check_floor_plan_telemetry(sample, settings(depth=True, color=LIT_OCCLUSION_COLOR))
         by_technique.setdefault(technique, {})[stage] = sample["pixels"].astype(np.int16)
 
@@ -695,36 +722,15 @@ def check_depth_transparency(samples, evidence, *, mode="depth-transparency", de
         require(all(zone["changedOutsideLinePixels"] == 0 for zone in zones.values()),
                 f"{technique}: depth-tested plan changed pixels outside the line: {zones}")
 
-    if dense and not overview:
+    if dense:
         forward = by_technique["forward-raster"]
         np.testing.assert_array_equal(forward["retained-depth"], forward["depth"],
                                       err_msg="Forward lost or changed the depth-tested plan on the live switch")
         evidence["liveForwardRetainedDepth"] = {"matchesReenabled": True}
 
     if overview:
-        images = by_technique["forward-raster"]
-        diagnostics = {}
-        for label, region, threshold in (
-                ("transparency", overview_panel_slice(.026, .506, .334, .724), 32),
-                ("revealage", overview_panel_slice(.346, .506, .654, .724), 223)):
-            baseline = images["off"][region]
-            brightness = baseline.max(axis=2)
-            roofs = brightness > threshold if label == "transparency" else brightness < threshold
-            require(np.count_nonzero(roofs) > 100, f"Forward Overview {label} diagnostic lacks transparent roofs")
-            np.testing.assert_array_equal(images["depth"][region], baseline,
-                                          err_msg=f"Sorted floor-plan ink changed Forward Overview {label}")
-            diagnostics[label] = {"roofPixels": int(np.count_nonzero(roofs)), "changedPixels": 0}
-        if dense:
-            # Interior sample of the narrow rear roof stack at the plan line.
-            revealage = (1.0 - DENSE_REAR_ALPHA / 255.0) ** DENSE_REAR_LAYERS
-            expected = 255.0 * (1.055 * revealage ** (1.0 / 2.4) - .055)
-            rear = images["off"][251, 226:247]
-            require(np.all(np.abs(rear - expected) < 1.0),
-                    f"Expected Revealage of all {DENSE_REAR_LAYERS} rear roofs ({expected:.2f}), "
-                    f"observed {rear.min()}–{rear.max()}")
-            diagnostics["revealage"].update(denseRearExpectedSrgb=expected,
-                                            denseRearMin=int(rear.min()), denseRearMax=int(rear.max()))
-        evidence["diagnostics"] = diagnostics
+        evidence["diagnostics"] = {technique: check_overview_depth_diagnostics(technique, images, dense=dense)
+                                   for technique, images in by_technique.items()}
 
 
 def check_depth_transparency_linear(samples):

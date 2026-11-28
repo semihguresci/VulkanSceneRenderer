@@ -246,6 +246,21 @@ TEST(DeferredRasterPostProcessTests,
 }
 
 TEST(DeferredRasterPostProcessTests,
+     OverviewModeRecordsTransparentOitForDepthTestedNativeBimCurves) {
+  std::vector<container::renderer::DrawCommand> curves(1);
+  FrameRecordParams params{};
+  params.bim.nativeCurveDraws.opaqueDrawCommands = &curves;
+  params.bim.primitivePasses.curves.enabled = true;
+  params.bim.primitivePasses.curves.depthTest = true;
+  const auto overview = container::ui::GBufferViewMode::Overview;
+
+  EXPECT_TRUE(shouldRecordTransparentOit(params, nullptr, overview));
+
+  params.bim.primitivePasses.curves.depthTest = false;
+  EXPECT_FALSE(shouldRecordTransparentOit(params, nullptr, overview));
+}
+
+TEST(DeferredRasterPostProcessTests,
      HeadlessDisplayModeUsesExplicitFallbackWhenGuiIsUnavailable) {
   EXPECT_EQ(currentDisplayMode(nullptr, container::ui::GBufferViewMode::Lit),
             container::ui::GBufferViewMode::Lit);
