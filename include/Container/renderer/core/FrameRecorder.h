@@ -376,6 +376,8 @@ struct FrameSensorReadbackTimestamps {
   }
 };
 
+enum class FrameBimFloorPlanRecording { None, SceneColor, Oit, Presentation };
+
 struct FrameScreenshotCapture {
   bool enabled{false};
   bool viewportOnly{false};
@@ -384,6 +386,7 @@ struct FrameScreenshotCapture {
   VkBuffer readbackBuffer{VK_NULL_HANDLE};
   VkExtent2D extent{};
   FrameSensorReadbackTimestamps sensorTimestamps{};
+  FrameBimFloorPlanRecording *bimFloorPlanRecording{nullptr};
 };
 
 struct FramePassServices {

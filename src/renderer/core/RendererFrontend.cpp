@@ -54,6 +54,7 @@
 #include "Container/renderer/bim/BimFrameDrawRoutingPlanner.h"
 #include "Container/renderer/bim/BimGeoreferenceTransform.h"
 #include "Container/renderer/bim/BimLightingOverlayPlanner.h"
+#include "Container/renderer/bim/BimLightingOverlayRecorder.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/core/FrameConcurrencyPolicy.h"
 #include "Container/renderer/core/FrameRecorder.h"
@@ -2700,8 +2701,10 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   }
 
   bool pickIdWritten = false;
+  auto floorPlanRecording = FrameBimFloorPlanRecording::None;
   FrameRecordParams frameRecordParams = buildFrameRecordParams(imageIndex);
   frameRecordParams.pickIdWritten = &pickIdWritten;
+  frameRecordParams.screenshot.bimFloorPlanRecording = &floorPlanRecording;
   if (temporal.fsrActive() && captureFsrFailure_ == container::temporal::CaptureFsrFailure::Dispatch) {
     frameRecordParams.injectedFsrFailure = FsrFrameStage::Dispatch;
     captureFsrFailure_.reset();
@@ -2785,6 +2788,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
                     submittedFrameFence) != VK_SUCCESS) {
     throw std::runtime_error("failed to submit draw command buffer!");
   }
+  submittedBimFloorPlanRecording_ = {floorPlanRecording, frameRecordParams.bim.floorPlan.depthTest};
   if (!firstSubmittedMs_)
     firstSubmittedMs_ = elapsedMilliseconds(assetStartupBegin_);
   if (subs_.exposureManager)
@@ -3718,6 +3722,37 @@ void RendererFrontend::appendBimFloorPlanTelemetry(
                      {"pipelineReady", pipelineReady}}}};
 }
 
+void RendererFrontend::appendRecordedBimFloorPlanTelemetry(nlohmann::json &json) const {
+  if (!json.contains("bim"))
+    return;
+
+  const auto [recording, depthTest] = submittedBimFloorPlanRecording_;
+  std::string_view route = "none";
+  std::string_view pipeline;
+  switch (recording) {
+  case FrameBimFloorPlanRecording::None:
+    break;
+  case FrameBimFloorPlanRecording::SceneColor:
+    route = "scene-color";
+    pipeline = forwardRasterPipelineName(depthTest
+        ? ForwardRasterPipelineId::BimFloorPlanDepth : ForwardRasterPipelineId::BimFloorPlanNoDepth);
+    break;
+  case FrameBimFloorPlanRecording::Oit:
+    route = "oit";
+    pipeline = kBimFloorPlanOitPipeline;
+    break;
+  case FrameBimFloorPlanRecording::Presentation:
+    route = "presentation";
+    pipeline = forwardRasterPipelineName(depthTest
+        ? ForwardRasterPipelineId::BimFloorPlanDisplayDepth : ForwardRasterPipelineId::BimFloorPlanDisplayNoDepth);
+    break;
+  }
+
+  auto &floorPlan = json["bim"]["floorPlan"];
+  floorPlan["recordedRoute"] = route;
+  floorPlan["recordedPipeline"] = pipeline.empty() ? nlohmann::json(nullptr) : nlohmann::json(pipeline);
+}
+
 nlohmann::json RendererFrontend::captureSceneRevisions() const {
   return {{"graph", sceneGraph_.revision()},
           {"geometry", subs_.sceneController->geometryRevision()},
@@ -4414,6 +4449,7 @@ void RendererFrontend::writeCaptureTelemetry(
        subs_.referencePathTracePass->attemptedSamples() != *referenceSampleTarget))
     throw std::runtime_error("Reference accumulation changed before checkpoint telemetry");
   auto json = captureTelemetry();
+  appendRecordedBimFloorPlanTelemetry(json);
   writePrimaryGeometryLodTelemetry(json);
   writeTextureStreamingTelemetry(json);
   writeAssetStreamingTelemetry(json);
@@ -7861,6 +7897,7 @@ void RendererFrontend::writePendingScreenshot(uint32_t frameSlot, const FrameRec
                           {"sceneRevisions", captureSceneRevisions()},
                           {"includesUi", !screenshot_.sceneLinear && !screenshot_.viewportOnly && subs_.guiManager != nullptr}};
   appendBimFloorPlanTelemetry(metadata, &params);
+  appendRecordedBimFloorPlanTelemetry(metadata);
   if (metadata.contains("bim")) {
     metadata["bimFloorPlanImageRoute"] = params.screenshot.sceneLinear
         ? nlohmann::json("excluded-from-scene-linear")

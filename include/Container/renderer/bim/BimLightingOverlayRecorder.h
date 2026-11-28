@@ -152,7 +152,8 @@ struct BimRasterOverlayRecordInputs {
 
 [[nodiscard]] bool
 recordBimLightingOverlayCommands(VkCommandBuffer cmd,
-                                 const BimLightingOverlayRecordInputs &inputs);
+                                  const BimLightingOverlayRecordInputs &inputs,
+                                  bool *floorPlanRecorded = nullptr);
 
 [[nodiscard]] bool recordBimLightingOverlayFrameCommands(
     VkCommandBuffer cmd, const BimLightingOverlayFrameRecordInputs &inputs);
