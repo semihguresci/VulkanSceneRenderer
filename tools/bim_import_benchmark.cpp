@@ -278,7 +278,7 @@ Json memoryRecord(PeakMemory peak) {
 }
 
 constexpr std::array<std::string_view, 7> stages{
-    "parse", "meshlets", "optimizedMetadata", "geometryCopy", "floorPlans",
+    "parse", "geometryCopy", "meshlets", "floorPlans", "optimizedMetadata",
     "drawMetadata", "relationships"};
 
 int run(const std::filesystem::path &path, unsigned iterations) {
