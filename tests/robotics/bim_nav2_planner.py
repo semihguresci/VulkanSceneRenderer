@@ -209,18 +209,52 @@ def spin_until(executor, deadline, processes, what, ready):
 
 
 def activate(node, executor, deadline, processes, name):
-    from lifecycle_msgs.msg import Transition
-    from lifecycle_msgs.srv import ChangeState
+    from lifecycle_msgs.msg import State, Transition
+    from lifecycle_msgs.srv import ChangeState, GetState
 
-    client = node.create_client(ChangeState, f"/{name}/change_state")
-    spin_until(executor, deadline, processes, f"{name} lifecycle service", client.service_is_ready)
-    for transition_id, phase in ((Transition.TRANSITION_CONFIGURE, "configure"),
-                                 (Transition.TRANSITION_ACTIVATE, "activate")):
-        request = ChangeState.Request()
-        request.transition.id = transition_id
-        future = client.call_async(request)
-        spin_until(executor, deadline, processes, f"{name} to {phase}", future.done)
-        require(future.result().success, f"{name} failed to {phase}")
+    with ExitStack() as clients:
+        change_client = node.create_client(ChangeState, f"/{name}/change_state")
+        clients.callback(node.destroy_client, change_client)
+        state_client = node.create_client(GetState, f"/{name}/get_state")
+        clients.callback(node.destroy_client, state_client)
+        spin_until(executor, deadline, processes, f"{name} lifecycle service", change_client.service_is_ready)
+        for transition_id, target, phase in (
+                (Transition.TRANSITION_CONFIGURE, State.PRIMARY_STATE_INACTIVE, "configure"),
+                (Transition.TRANSITION_ACTIVATE, State.PRIMARY_STATE_ACTIVE, "activate")):
+            request = ChangeState.Request()
+            request.transition.id = transition_id
+            change = change_client.call_async(request)
+            state = None
+            next_query = time.monotonic() + 1.0
+
+            def reached_target():
+                nonlocal state, next_query
+                if change.done():
+                    require(change.result().success, f"{name} failed to {phase}")
+                    return True
+                if state is not None and state.done():
+                    observed = state.result().current_state
+                    if observed.id == target:
+                        print(f"Confirmed {name} {phase} through get_state", flush=True)
+                        return True
+                    state = None
+                # A completed transition can lose its reply. Probe its state
+                # without issuing the transition again or extending the deadline.
+                now = time.monotonic()
+                if next_query <= now < deadline and state_client.service_is_ready():
+                    if state is not None:
+                        state_client.remove_pending_request(state)
+                    state = state_client.call_async(GetState.Request())
+                    next_query = now + 1.0
+                return False
+
+            try:
+                spin_until(executor, deadline, processes, f"{name} to {phase}", reached_target)
+            finally:
+                if not change.done():
+                    change_client.remove_pending_request(change)
+                if state is not None and not state.done():
+                    state_client.remove_pending_request(state)
 
 
 def stamped_pose(waypoint, stamp):
