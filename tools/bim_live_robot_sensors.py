@@ -15,6 +15,7 @@ import uuid
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = REPO_ROOT / "tests/fixtures/robotics"
+INSPECTION_FIXTURE = FIXTURES / "live-inspection"
 sys.path.insert(0, str(REPO_ROOT / "ros2/bim_ros_bridge"))
 from bim_ros_bridge.transport import DriveStream, native_input_path
 
@@ -202,11 +203,13 @@ def publish(args, simulator, scenario, camera, output):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sim-executable", type=Path, required=True, help="Physics-enabled BimRoboticsSim executable")
-    parser.add_argument("--scene", type=Path, default=FIXTURES / "doorway.ifc", help="IFC or IFCX model")
-    parser.add_argument("--scenario", type=Path, help="Native drive stream scenario JSON. Defaults to the doorway demo")
+    parser.add_argument("--demo", choices=("doorway", "inspection"), default="doorway",
+                        help="Use the doorway or colored inspection-room demo")
+    parser.add_argument("--scene", type=Path, help="Override the demo's IFC or IFCX model")
+    parser.add_argument("--scenario", type=Path, help="Override the demo's native drive stream scenario JSON")
     parser.add_argument("--camera", type=Path,
-                        help="Calibrated native camera JSON. Defaults to a 192×128 doorway camera")
-    parser.add_argument("--namespace", default="doorway", help="BIM source namespace used by the scenario")
+                        help="Override the demo's calibrated native camera JSON")
+    parser.add_argument("--namespace", help="BIM source namespace used by the scenario")
     parser.add_argument("--output", type=Path, required=True, help="Latest live snapshot path")
     parser.add_argument("--max-ticks", type=int, help="Stop early at this tick. Zero publishes only the initial frame")
     parser.add_argument("--linear", type=float, default=.35, help="Simulated constant forward speed in metres/second")
@@ -216,6 +219,14 @@ def parse_args():
         parser.error("--max-ticks must be zero or positive")
     if not abs(args.linear) <= 10 or not abs(args.angular) <= 50:
         parser.error("--linear and --angular must be within ±10 m/s and ±50 rad/s")
+    if args.demo == "inspection":
+        args.scene = args.scene or INSPECTION_FIXTURE / "inspection-room.ifc"
+        args.scenario = args.scenario or INSPECTION_FIXTURE / "scenario.json"
+        args.camera = args.camera or INSPECTION_FIXTURE / "camera.json"
+        args.namespace = args.namespace or "live-inspection"
+    else:
+        args.scene = args.scene or FIXTURES / "doorway.ifc"
+        args.namespace = args.namespace or "doorway"
     return args
 
 

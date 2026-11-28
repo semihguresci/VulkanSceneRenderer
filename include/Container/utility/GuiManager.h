@@ -992,7 +992,8 @@ public:
           &applyMeshTransform,
       const std::function<void(uint32_t, bool)> &setSceneNodeSelectable = {},
       const std::function<void(uint32_t, bool)> &setSceneNodeHoverable = {},
-      const GltfInspectorSource& gltfSource = {});
+      const GltfInspectorSource& gltfSource = {},
+      std::string_view activeModelPath = {}, bool startCollapsed = false);
 
   // Widget-only entry point; caller owns the current ImGui frame/window.
   // The transform snapshot belongs to selectedNode; picker changes wait for
@@ -1558,6 +1559,7 @@ private:
   std::optional<container::renderer::RenderTechniqueId>
       pendingRenderEngineChange_{};
   std::optional<ModelLoadRequest> pendingModelLoadRequest_{};
+  bool sceneControlsExpanded_{true};
   GuiRenderTechniqueDebugState renderTechniqueDebugState_{};
   PhysicsPanelState physicsPanelState_{};
   PhysicsPanelOptions physicsPanelOptions_{};

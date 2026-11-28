@@ -21,7 +21,6 @@
 #include "Container/geometry/GltfSky.h"
 #include "Container/renderer/effects/OpenVdbVolumeRenderer.h"
 #include "Container/utility/GltfTextureResources.h"
-#include <imgui.h>
 #include <fstream>
 
 #include <algorithm>
@@ -9319,8 +9318,6 @@ void RendererFrontend::presentSceneControls() {
   refreshCameraMotionInspector();
   refreshLightEditInspector();
   const auto* gltfSceneManager = subs_.sceneManager.get();
-  if (!svc_.config.liveRobotSensorPath.empty())
-    ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
   subs_.guiManager->drawSceneControls(
       sceneGraph_,
       addScenePrimitive,
@@ -9462,7 +9459,9 @@ void RendererFrontend::presentSceneControls() {
       },
       gltfSceneManager ? container::ui::GltfInspectorSource{
           &gltfSceneManager->animationSource(), gltfSceneManager->authoredMaterialResources().images,
-          gltfSceneManager->generationEpoch()} : container::ui::GltfInspectorSource{});
+          gltfSceneManager->generationEpoch()} : container::ui::GltfInspectorSource{},
+      activeAuxiliaryModelPath_.empty() ? activePrimaryModelPath_ : activeAuxiliaryModelPath_,
+      !svc_.config.liveRobotSensorPath.empty());
 
   processLightEditRequests();
   processMaterialEditRequests();

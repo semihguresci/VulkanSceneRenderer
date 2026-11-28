@@ -139,4 +139,19 @@ TEST_F(LiveRobotSensors, ColorizesMetricDepthAtSelectedDisplayRangeAndMarksMisse
   EXPECT_EQ(liveRobotDepthRgba(frame, 0.0f), full);
 }
 
+TEST_F(LiveRobotSensors, RgbPreviewMasksMissesAndPreservesValidBlackReturns) {
+  const auto header = cameraHeader().dump() + '\n';
+  auto raw = cameraPayload();
+  raw.replace(3, 3, 3, '\0');
+  const auto missingDepth = raw.substr(9, 4);
+  raw.replace(17, 4, missingDepth);
+  write(header + raw);
+
+  const auto frame = readLiveRobotSensorFrame(path);
+  const auto preview = liveRobotRgbPreviewRgba(frame);
+  ASSERT_EQ(preview.size(), 12u);
+  EXPECT_EQ(frame.rgbRgba, (std::vector<std::uint8_t>{1, 2, 3, 255, 0, 0, 0, 255, 7, 8, 9, 255}));
+  EXPECT_EQ(preview, (std::vector<std::uint8_t>{88, 96, 108, 255, 0, 0, 0, 255, 88, 96, 108, 255}));
+}
+
 } // namespace

@@ -44,6 +44,13 @@ struct LiveRobotSensorFrame {
 
 // Reads one complete atomic snapshot. Misses are quiet NaNs in depth and LiDAR.
 [[nodiscard]] LiveRobotSensorFrame readLiveRobotSensorFrame(const std::filesystem::path& path);
+// The preview masks missing surface returns. The snapshot's RGB samples stay intact.
+[[nodiscard]] std::vector<std::uint8_t> liveRobotRgbPreviewRgba(const LiveRobotSensorFrame& frame);
+// Viridis stops ordered from far (purple) to near (yellow).
+inline constexpr std::array liveRobotDepthPalette{
+    std::array<std::uint8_t, 3>{68, 1, 84}, std::array<std::uint8_t, 3>{59, 82, 139},
+    std::array<std::uint8_t, 3>{33, 145, 140}, std::array<std::uint8_t, 3>{94, 201, 98},
+    std::array<std::uint8_t, 3>{253, 231, 37}};
 [[nodiscard]] std::vector<std::uint8_t> liveRobotDepthRgba(const LiveRobotSensorFrame& frame,
                                                          float shownFarMeters);
 

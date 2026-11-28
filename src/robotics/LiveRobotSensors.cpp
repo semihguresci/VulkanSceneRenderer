@@ -217,11 +217,24 @@ LiveRobotSensorFrame readLiveRobotSensorFrame(const std::filesystem::path& path)
   return result;
 }
 
+std::vector<std::uint8_t> liveRobotRgbPreviewRgba(const LiveRobotSensorFrame& frame) {
+  constexpr std::array<std::array<std::uint8_t, 4>, 2> checker{{
+      {88, 96, 108, 255}, {108, 116, 126, 255}}};
+  auto rgba = frame.rgbRgba;
+  const auto tile = std::max(1u, std::min(frame.width, frame.height) / 16);
+  for (std::uint32_t y = 0; y < frame.height; ++y) {
+    for (std::uint32_t x = 0; x < frame.width; ++x) {
+      const auto pixel = std::size_t(y) * frame.width + x;
+      if (!std::isfinite(frame.depthMeters[pixel])) {
+        const auto shade = (x / tile + y / tile) % checker.size();
+        std::ranges::copy(checker[shade], rgba.data() + pixel * 4);
+      }
+    }
+  }
+  return rgba;
+}
+
 std::vector<std::uint8_t> liveRobotDepthRgba(const LiveRobotSensorFrame& frame, float shownFarMeters) {
-  // Viridis stops ordered from far (purple) to near (yellow).
-  constexpr std::array palette{
-      std::array{68., 1., 84.}, std::array{59., 82., 139.}, std::array{33., 145., 140.},
-      std::array{94., 201., 98.}, std::array{253., 231., 37.}};
   constexpr std::array<std::uint8_t, 4> noData{29, 38, 53, 255};
   const double far = std::isfinite(shownFarMeters) && shownFarMeters > frame.nearMeters
       ? std::min<double>(shownFarMeters, frame.farMeters) : frame.farMeters;
@@ -234,11 +247,12 @@ std::vector<std::uint8_t> liveRobotDepthRgba(const LiveRobotSensorFrame& frame, 
       continue;
     }
     const double nearWeight = std::clamp((far - depth) / (far - frame.nearMeters), 0.0, 1.0);
-    const double location = nearWeight * static_cast<double>(palette.size() - 1);
-    const auto lower = std::min(static_cast<std::size_t>(location), palette.size() - 2);
+    const double location = nearWeight * static_cast<double>(liveRobotDepthPalette.size() - 1);
+    const auto lower = std::min(static_cast<std::size_t>(location), liveRobotDepthPalette.size() - 2);
     for (std::size_t channel = 0; channel < 3; ++channel)
       out[channel] = static_cast<std::uint8_t>(
-          std::lround(std::lerp(palette[lower][channel], palette[lower + 1][channel],
+          std::lround(std::lerp(double(liveRobotDepthPalette[lower][channel]),
+                                double(liveRobotDepthPalette[lower + 1][channel]),
                                 location - static_cast<double>(lower))));
     out[3] = 255;
   }
