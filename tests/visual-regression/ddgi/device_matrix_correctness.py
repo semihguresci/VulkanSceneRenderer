@@ -157,8 +157,9 @@ def runtime_case(case, renderer, output, environment, timeout, revision, report,
 def run_correctness(renderer, output, revision, validation_dir, *, timeout=240, environment=None):
     """Run real GPU raster cases. The output directory must be fresh.
 
-    Only a validated native capture with DDGI unavailable permits skipping its
-    dependent cases. Queue availability is also determined from real captures.
+    Validated native captures must agree on DDGI availability in both raster
+    techniques before skipping dependent cases. Queue availability is also
+    determined from real captures.
     Loader insertion must confirm the validation layer, including when Linux
     resolves a bare library name. Validation-run timestamps are optional and
     separate from Release timing evidence.
@@ -175,10 +176,12 @@ def run_correctness(renderer, output, revision, validation_dir, *, timeout=240, 
     library, identity, check_layers = validation_layer(validation_dir)
     output.mkdir(parents=True, exist_ok=False)
     report_path = output / "correctness-results.json"
-    report = {"passed": False, "revision": revision, "rendererSha256": queues.sha(renderer),
+    report = {"passed": False, "status": "failed", "revision": revision,
+              "rendererSha256": queues.sha(renderer),
               "validationLayer": identity, "synchronizationValidation": True,
               "captures": [], "captureSha256": {}, "cases": [], "unsupported": [],
-              "queueProbes": [], "runtimeShaderSha256": run_glass.runtime_shader_hashes(renderer),
+              "queueProbes": [], "nativeAvailability": {},
+              "runtimeShaderSha256": run_glass.runtime_shader_hashes(renderer),
               "modelSha256": {str(CORNELL): queues.sha(CORNELL)}}
     env = dict(os.environ)
     env.update(environment or {})
@@ -202,12 +205,29 @@ def run_correctness(renderer, output, revision, validation_dir, *, timeout=240, 
             check_route(state["ddgi"], "serialized")
             report["cases"][-1]["fallbackReason"] = check_fallback(state, forced_off=True)
 
-        state = run_raster(runtime.Case("native-availability", extra=("--ddgi-async",), frame_count=16),
-                           preference="auto", frame_check=check_available_probe)
-        probe = check_route(state["ddgi"], "auto")
-        report["queueProbes"].append(probe)
-        report["nativeDdgiSupported"] = state["ddgi"]["supported"]
-        if state["ddgi"]["supported"]:
+        availability = report["nativeAvailability"]
+        for technique, name in (("deferred-raster", "native-availability"),
+                                ("forward-raster", "native-availability-forward")):
+            state = run_raster(runtime.Case(name, technique, ("--ddgi-async",), frame_count=16),
+                               preference="auto", frame_check=check_available_probe)
+            probe = check_route(state["ddgi"], "auto")
+            result = availability[technique] = {
+                "case": name, "supported": state["ddgi"]["supported"], "queue": probe,
+            }
+            if technique == "deferred-raster":
+                report["queueProbes"].append(probe)
+            if not result["supported"]:
+                reason = check_fallback(state, forced_off=False)
+                result["fallbackReason"] = reason
+                report["cases"][-1]["fallbackReason"] = reason
+
+        deferred = availability["deferred-raster"]
+        forward = availability["forward-raster"]
+        require(deferred["supported"] is forward["supported"],
+                "Deferred and Forward raster disagree on native DDGI availability")
+        report["nativeDdgiSupported"] = deferred["supported"]
+        probe = deferred["queue"]
+        if deferred["supported"]:
             expected = [("serialized", "serialized"), ("auto", probe["actual"])]
             if probe["actual"] != "same-family":
                 same_family = run_raster(runtime.Case("same-family-availability", extra=("--ddgi-async",), frame_count=16),
@@ -223,13 +243,13 @@ def run_correctness(renderer, output, revision, validation_dir, *, timeout=240, 
                     report["unsupported"].append({"case": "DDGI queue lifecycle", "route": route,
                                                    "reason": "Not selected by the requested queue probes"})
         else:
-            reason = check_fallback(state, forced_off=False)
-            report["unsupported"].append({"case": "active DDGI runtime, overlay and glass lanes", "reason": reason})
+            report["unsupported"].append({"case": "active DDGI runtime, overlay and glass lanes",
+                                          "reason": deferred["fallbackReason"]})
 
         if expected:
             run_native_cases(renderer, output, revision, validation_dir, timeout, env, report, library,
                              expected, run_raster, check_layers)
-        report["passed"] = True
+        report.update(passed=True, status="passed" if deferred["supported"] else "partial")
     except (AssertionError, OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         report["failure"] = str(error)
     finally:

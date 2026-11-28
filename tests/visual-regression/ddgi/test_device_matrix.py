@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import device_matrix_correctness as correctness_lane
 import run_device_matrix as matrix
 from device_matrix_capabilities import match_capture_device, parse_vulkaninfo, select_device
 from device_matrix_ctest import DEVICE_UUID_ENV, run_registered_tests
@@ -102,6 +103,80 @@ class DeviceMatrixTests(unittest.TestCase):
                 self.assertEqual(failure["status"], "failed")
                 self.assertIn(str(other), failure["captureVerificationFailure"])
                 self.assertFalse(failure["passed"])
+
+    def test_verified_fallback_preserves_partial_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            capture = Path(directory) / "fallback.json"
+            capture.write_text(json.dumps(dict(TELEMETRY, deviceUUID=FIRST_UUID)), encoding="utf-8")
+            fallback = {"passed": True, "status": "partial", "captures": [str(capture)],
+                        "nativeDdgiSupported": False}
+            inventory = parse_vulkaninfo(GPU)
+            verified = receipt(fallback.copy(), inventory, 0, True, TELEMETRY["build"], require_uuid=True)
+            self.assertTrue(verified["passed"])
+            self.assertEqual(verified["matchedCaptures"], 1)
+            self.assertEqual(matrix_status("correctness", Counter(["passed", verified["status"]]), None), "partial")
+
+            capture.write_text(json.dumps(dict(TELEMETRY, deviceUUID=SECOND_UUID)), encoding="utf-8")
+            rejected = receipt(fallback.copy(), inventory, 0, True, TELEMETRY["build"], require_uuid=True)
+            self.assertEqual(rejected["status"], "failed")
+            self.assertFalse(rejected["passed"])
+            self.assertIn(str(capture), rejected["captureVerificationFailure"])
+
+    def test_native_fallback_requires_both_raster_techniques(self):
+        for forward_supported, forward_reason, expected_status in (
+                (False, "Forward capability unavailable", "partial"),
+                (True, "Running", "failed"),
+                (False, "", "failed")):
+            with self.subTest(forward_supported=forward_supported, forward_reason=forward_reason):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    renderer = root / "renderer"
+                    renderer.write_bytes(b"fixture")
+                    calls = []
+
+                    def capture(case, _renderer, _output, environment, _timeout, _revision, report,
+                                _check_layers, *, frame_check):
+                        forced = "--no-ray-query" in case.extra
+                        calls.append((case.technique, forced, environment["CONTAINER_DDGI_ASYNC_QUEUE"]))
+                        supported, reason = False, "Ray queries unavailable"
+                        if not forced:
+                            if case.technique == "forward-raster":
+                                supported, reason = forward_supported, forward_reason
+                            else:
+                                reason = "Deferred capability unavailable"
+                        state = {"ddgi": {"enabled": True, "supported": supported, "active": supported,
+                                         "status": reason, "updatedProbes": int(supported),
+                                         "tracedRays": int(supported), "updateFrame": int(supported),
+                                         "queueRoute": "serialized", "settings": {"asyncCompute": True},
+                                         "graphicsQueueFamily": 0, "asyncActive": False,
+                                         "asyncSubmittedUpdates": 0, "asyncPublishedUpdates": 0},
+                                 "rayShadows": {"supported": False, "active": False}}
+                        if not forced:
+                            frame_check(case, [state])
+                        result = {"name": case.name, "passed": True}
+                        report["cases"].append(result)
+                        return result, state
+
+                    with (patch.object(correctness_lane, "validation_layer", return_value=(None, {}, lambda _: None)),
+                          patch.object(correctness_lane.run_glass, "runtime_shader_hashes", return_value={}),
+                          patch.object(correctness_lane, "runtime_case", side_effect=capture),
+                          patch.object(correctness_lane, "run_native_cases") as native_cases):
+                        result = correctness_lane.run_correctness(renderer, root / "results", "verified", root)
+                    native_cases.assert_not_called()
+                    self.assertEqual(calls, [("deferred-raster", True, "serialized"),
+                                             ("forward-raster", True, "serialized"),
+                                             ("deferred-raster", False, "auto"), ("forward-raster", False, "auto")])
+                    self.assertEqual(result["status"], expected_status)
+                    self.assertEqual(result["passed"], expected_status == "partial")
+                    if expected_status == "partial":
+                        self.assertFalse(result["nativeDdgiSupported"])
+                        self.assertEqual({technique: probe["fallbackReason"]
+                                          for technique, probe in result["nativeAvailability"].items()},
+                                         {"deferred-raster": "Deferred capability unavailable",
+                                          "forward-raster": forward_reason})
+                    else:
+                        message = "disagree" if forward_supported else "Capability fallback must report a reason"
+                        self.assertIn(message, result["failure"])
 
     def test_timing_reports_and_verifies_optional_adapter_uuid(self):
         with tempfile.TemporaryDirectory() as directory:
