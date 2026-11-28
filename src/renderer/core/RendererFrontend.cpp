@@ -33,6 +33,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -1919,12 +1920,27 @@ void RendererFrontend::initializeRenderTechnique(
   RenderSystemContext context = renderSystemContext();
   const RenderTechniqueSelection selection =
       subs_.techniqueRegistry->select(requested, context);
-  subs_.activeTechnique = selection.technique;
-  if (subs_.activeTechnique == nullptr) {
+  if (selection.technique == nullptr) {
     throw std::runtime_error(
         "No available render technique; deferred raster fallback unavailable");
   }
 
+  const auto selected = selection.technique->id();
+  const bool explicitDisplay = !svc_.config.displayModeOverride.empty();
+  // Startup and scripted capture switches honor the explicit display request.
+  // Ordinary editor switches use the display fallback in the GUI.
+  const bool validateDisplay = !subs_.activeTechnique ||
+                               !svc_.config.temporalCaptureSequencePath.empty();
+  if (explicitDisplay && validateDisplay &&
+      (selected == RenderTechniqueId::ForwardRaster || selected == RenderTechniqueId::DeferredRaster)) {
+    const auto mode = static_cast<uint32_t>(configuredDisplayMode(svc_.config));
+    const auto options = selection.technique->debugModel().displayModes;
+    if (std::ranges::none_of(options, [mode](const auto &option) { return option.value == mode; }))
+      throw std::invalid_argument(std::format("unsupported display mode '{}' for render technique '{}'",
+          svc_.config.displayModeOverride, selection.technique->name()));
+  }
+
+  subs_.activeTechnique = selection.technique;
   subs_.activeTechnique->registerTechniqueContracts(context);
   subs_.activeTechnique->buildFrameGraph(context);
 
