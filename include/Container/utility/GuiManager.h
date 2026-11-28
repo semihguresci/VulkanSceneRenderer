@@ -949,14 +949,16 @@ public:
       const std::function<void(TransformSpace)> &setTransformSpace,
       const std::function<void(TransformAxis)> &setTransformAxis,
       const std::function<void(ViewportNavigationStyle)> &setNavigationStyle,
-      const std::function<void(bool)> &setTransformSnapEnabled);
+      const std::function<void(bool)> &setTransformSnapEnabled,
+      float rightInset = 0.0f);
 
   void drawViewportNavigationOverlay(
       const ViewportNavigationState &state,
       const std::function<void(CameraViewPreset)> &setViewPreset,
       const std::function<void(float, float)> &freeRotate,
       const std::function<void(float, float)> &panView,
-      const std::function<void()> &toggleProjectionMode);
+      const std::function<void()> &toggleProjectionMode,
+      float rightInset = 0.0f);
 
   void drawSceneControls(
       const container::scene::SceneGraph &sceneGraph,

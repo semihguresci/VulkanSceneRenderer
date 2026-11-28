@@ -773,6 +773,8 @@ private:
     robotics::TwinReplaySample sample;
   };
   std::optional<BimTwinReplayState> bimTwin_;
+  struct LiveRobotSensorState;
+  std::shared_ptr<LiveRobotSensorState> liveRobotSensors_;
   struct BimClashState {
     enum class Status { Idle, Running, Complete, Cancelled, Failed };
     const BimManager* model{};
@@ -1169,6 +1171,13 @@ private:
   void updateBimTwinFollow();
   void advanceBimTwinReplay(float seconds);
   void drawBimTwinReplay();
+  void processLiveRobotSensors();
+  void drawLiveRobotSensors(float sidebarWidth);
+  void drawLiveRobotOverlay();
+  void drawLiveRobotPose(glm::dvec3 position, double yaw, const robotics::TwinSensorFrustum* camera);
+  void retireLiveRobotPreviews();
+  [[nodiscard]] float liveRobotSidebarWidth() const;
+  void appendLiveRobotTelemetry(nlohmann::json& json) const;
   [[nodiscard]] std::optional<glm::dvec3> bimTwinRendererPosition(glm::dvec3 meters) const;
   [[nodiscard]] std::optional<glm::dvec3> bimTwinAssetPosition(std::string_view entity) const;
   [[nodiscard]] nlohmann::json bimTwinCaptureTelemetry() const;

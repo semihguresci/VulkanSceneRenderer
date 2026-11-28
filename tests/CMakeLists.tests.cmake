@@ -3233,6 +3233,12 @@ add_custom_test(collision_sensor_camera_tests
     VulkanSceneRenderer_robotics_sensors
 )
 
+add_custom_test(live_robot_sensors_tests
+    ${TESTS_DIR}/robotics/live_robot_sensors_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_sensors nlohmann_json::nlohmann_json
+)
+set_tests_properties(live_robot_sensors_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
+
 add_custom_test(sensor_camera_dataset_tests
     ${TEST_RENDERER_CORE_DIR}/sensor_camera_dataset_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_exr VulkanSceneRenderer_robotics_sensors nlohmann_json::nlohmann_json

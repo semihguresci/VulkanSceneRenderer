@@ -153,6 +153,7 @@ struct AppConfig {
   std::shared_ptr<const container::robotics::TwinReplay> bimTwinReplay;
   std::filesystem::path bimTwinFollowPath;
   std::optional<uint64_t> bimTwinStartNanoseconds;
+  std::filesystem::path liveRobotSensorPath;
   bool gpuHardwareTelemetry{false};
   // Export the initialized scene (or final capture-sequence scene) on exit.
   std::string sceneExportPath{};

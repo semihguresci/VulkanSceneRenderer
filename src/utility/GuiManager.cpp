@@ -4074,6 +4074,21 @@ void GuiManager::initialize(VkInstance instance, VkDevice device,
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
   ImGui::StyleColorsDark();
+  ImFontConfig editorFont{};
+  editorFont.SizePixels = 14.0f;
+  ImGui::GetIO().Fonts->AddFontDefaultVector(&editorFont);
+  auto& style = ImGui::GetStyle();
+  style.WindowRounding = 5.0f;
+  style.FrameRounding = 3.0f;
+  style.ScrollbarRounding = 3.0f;
+  style.PopupRounding = 4.0f;
+  style.Colors[ImGuiCol_WindowBg] = {0.075f, 0.093f, 0.125f, 0.96f};
+  style.Colors[ImGuiCol_PopupBg] = {0.090f, 0.11f, 0.15f, 0.98f};
+  style.Colors[ImGuiCol_TitleBg] = {0.095f, 0.13f, 0.18f, 1.f};
+  style.Colors[ImGuiCol_TitleBgActive] = {0.13f, 0.20f, 0.29f, 1.f};
+  style.Colors[ImGuiCol_FrameBg] = {0.14f, 0.18f, 0.24f, 1.f};
+  style.Colors[ImGuiCol_Border] = {0.26f, 0.33f, 0.41f, 0.80f};
+  style.Colors[ImGuiCol_TextDisabled] = {0.60f, 0.66f, 0.74f, 1.f};
 
   if (!ImGui_ImplGlfw_InitForVulkan(window, true)) {
     ImGui::DestroyContext();
@@ -4622,7 +4637,8 @@ void GuiManager::drawViewportInteractionControls(
     const std::function<void(TransformSpace)> &setTransformSpace,
     const std::function<void(TransformAxis)> &setTransformAxis,
     const std::function<void(ViewportNavigationStyle)> &setNavigationStyle,
-    const std::function<void(bool)> &setTransformSnapEnabled) {
+    const std::function<void(bool)> &setTransformSnapEnabled,
+    float rightInset) {
   if (!initialized_)
     return;
 
@@ -4631,10 +4647,11 @@ void GuiManager::drawViewportInteractionControls(
   static constexpr float kViewportControlsMargin = 12.0f;
   const ImGuiViewport *viewport = ImGui::GetMainViewport();
   const ImVec2 bottomRight(
-      viewport->WorkPos.x + viewport->WorkSize.x - kViewportControlsMargin,
+      viewport->WorkPos.x + viewport->WorkSize.x - kViewportControlsMargin - rightInset,
       viewport->WorkPos.y + viewport->WorkSize.y - kViewportControlsMargin);
-  ImGui::SetNextWindowPos(bottomRight, ImGuiCond_Once, ImVec2(1.0f, 1.0f));
-  if (viewport->WorkSize.x < 800.0f) {
+  ImGui::SetNextWindowPos(bottomRight, rightInset > 0.0f ? ImGuiCond_Always : ImGuiCond_Once,
+                          ImVec2(1.0f, 1.0f));
+  if (rightInset > 0.0f || viewport->WorkSize.x < 800.0f) {
     ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
   }
   const ImGuiWindowFlags viewportWindowFlags =
@@ -4716,14 +4733,15 @@ void GuiManager::drawViewportNavigationOverlay(
     const std::function<void(CameraViewPreset)> &setViewPreset,
     const std::function<void(float, float)> &freeRotate,
     const std::function<void(float, float)> &panView,
-    const std::function<void()> &toggleProjectionMode) {
+    const std::function<void()> &toggleProjectionMode,
+    float rightInset) {
   if (!initialized_)
     return;
 
   const ImGuiViewport *viewport = ImGui::GetMainViewport();
   const ImVec2 widgetSize{172.0f, 214.0f};
   const ImVec2 windowPos{viewport->WorkPos.x + viewport->WorkSize.x -
-                             widgetSize.x - 18.0f,
+                             widgetSize.x - 18.0f - rightInset,
                          viewport->WorkPos.y + 18.0f};
   ImGui::SetNextWindowPos(windowPos, ImGuiCond_Always);
   ImGui::SetNextWindowSize(widgetSize, ImGuiCond_Always);

@@ -347,6 +347,46 @@ std::optional<glm::dvec3> RendererFrontend::bimTwinAssetPosition(std::string_vie
   return (minimum + maximum) * 0.5;
 }
 
+void RendererFrontend::drawLiveRobotPose(glm::dvec3 position, double yaw,
+                                        const robotics::TwinSensorFrustum* camera) {
+  refreshCameraData();
+  const auto& viewport = *ImGui::GetMainViewport();
+  const glm::dmat4 viewProjection(buffers_.cameraData.unjitteredViewProj);
+  auto* overlay = ImGui::GetBackgroundDrawList();
+  const auto segment = [&](glm::dvec3 a, glm::dvec3 b, ImU32 color, float width) {
+    const auto start = bimTwinRendererPosition(a), end = bimTwinRendererPosition(b);
+    if (start && end) {
+      const auto line = projectSegment(viewport, viewProjection * glm::dvec4(*start, 1.0),
+                                        viewProjection * glm::dvec4(*end, 1.0));
+      if (line) overlay->AddLine((*line)[0], (*line)[1], color, width);
+    }
+  };
+  if (camera) {
+    const auto corners = robotics::twinFrustumCorners(*camera);
+    for (size_t index = 0; index < 4; ++index) {
+      const size_t next = (index + 1) % 4;
+      segment(corners[index], corners[next], frustumColor, 2.0f);
+      segment(corners[index + 4], corners[next + 4], frustumColor, 2.0f);
+      segment(corners[index], corners[index + 4], frustumColor, 2.0f);
+    }
+  }
+  const auto direction = glm::dvec3(std::cos(yaw), std::sin(yaw), 0.0);
+  segment(position, position + direction * 0.45, markerBorder, 5.0f);
+  segment(position, position + direction * 0.45, robotColor, 2.5f);
+  if (const auto world = bimTwinRendererPosition(position)) {
+    if (const auto screen = projectPoint(viewProjection, viewport, *world)) {
+      overlay->AddCircleFilled(*screen, 7.0f, markerBorder);
+      overlay->AddCircleFilled(*screen, 5.0f, robotColor);
+      const ImVec2 textPosition{screen->x + 12.f, screen->y + 6.f};
+      const auto labelSize = ImGui::CalcTextSize("Robot");
+      overlay->AddRectFilled({textPosition.x - 4.f, textPosition.y - 2.f},
+                             {textPosition.x + labelSize.x + 4.f, textPosition.y + labelSize.y + 2.f},
+                             markerBorder, 3.f);
+      overlay->AddText(textPosition, robotColor, "Robot");
+    }
+  }
+}
+
 void RendererFrontend::drawBimTwinReplay() {
   if (!bimTwin_)
     return;
