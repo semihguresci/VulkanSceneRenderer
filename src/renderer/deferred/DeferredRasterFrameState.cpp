@@ -119,6 +119,13 @@ bool displayModeRecordsBloom(container::ui::GBufferViewMode mode) {
 
 namespace {
 
+bool displayModeRecordsOit(container::ui::GBufferViewMode mode) {
+  using Mode = container::ui::GBufferViewMode;
+  return mode == Mode::Lit || mode == Mode::Overview ||
+         mode == Mode::Transparency || mode == Mode::Revealage ||
+         mode >= Mode::TemporalVelocity;
+}
+
 float finiteOr(float value, float fallback) {
   return std::isfinite(value) ? value : fallback;
 }
@@ -148,6 +155,11 @@ sanitizeExposureSettings(container::gpu::ExposureSettings settings) {
   return settings;
 }
 
+bool rasterFrameAllowsOit(const FrameRecordParams &p) {
+  return !p.debug.fullWireframe() &&
+         displayModeRecordsOit(static_cast<container::ui::GBufferViewMode>(p.debug.displayMode));
+}
+
 bool shouldRecordTransparentOit(const FrameRecordParams &p,
                                 const container::ui::GuiManager *guiManager) {
   return shouldRecordTransparentOit(p, guiManager,
@@ -158,16 +170,13 @@ bool shouldRecordTransparentOit(
     const FrameRecordParams &p, const container::ui::GuiManager *guiManager,
     container::ui::GBufferViewMode fallbackDisplayMode) {
   const auto displayMode = currentDisplayMode(guiManager, fallbackDisplayMode);
-  const bool oitDisplayMode = displayMode == container::ui::GBufferViewMode::Lit ||
-      displayMode == container::ui::GBufferViewMode::Overview ||
-      displayMode == container::ui::GBufferViewMode::Transparency ||
-      displayMode == container::ui::GBufferViewMode::Revealage;
-  if (!oitDisplayMode && static_cast<uint32_t>(displayMode) < 100u) {
+  if (!displayModeRecordsOit(displayMode)) {
     return false;
   }
 
+  const bool usesNativeOit = displayMode < container::ui::GBufferViewMode::TemporalVelocity;
   return !p.debug.fullWireframe() &&
-         (hasTransparentDrawCommands(p) || (oitDisplayMode && hasBimNativeOitDrawCommands(p)));
+         (hasTransparentDrawCommands(p) || (usesNativeOit && hasBimNativeOitDrawCommands(p)));
 }
 
 RenderPassReadiness renderPassReady() { return {}; }

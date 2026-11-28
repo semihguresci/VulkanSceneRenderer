@@ -41,6 +41,7 @@ namespace container::renderer {
 
 [[nodiscard]] container::gpu::ExposureSettings sanitizeExposureSettings(
     container::gpu::ExposureSettings settings);
+[[nodiscard]] bool rasterFrameAllowsOit(const FrameRecordParams &p);
 [[nodiscard]] bool shouldRecordTransparentOit(
     const FrameRecordParams& p,
     const container::ui::GuiManager* guiManager);

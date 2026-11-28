@@ -499,7 +499,7 @@ TEST(ForwardRasterTechniqueTests,
   EXPECT_TRUE(contains(source, "recordForwardRasterLocalShadowPass"));
   EXPECT_TRUE(contains(source, "recordForwardRasterDepthReadOnlyTransition"));
   EXPECT_TRUE(
-      contains(source, "recordForwardRasterLightingPassCommands(cmd, p)"));
+      contains(source, "recordForwardRasterLightingPassCommands(cmd, p, oitActive)"));
   EXPECT_TRUE(contains(source, "checkForwardRasterLightingPassReadiness(p)"));
   EXPECT_TRUE(contains(source, "recordForwardRasterExposureAdaptation"));
   EXPECT_TRUE(contains(source, "recordForwardRasterBloom"));

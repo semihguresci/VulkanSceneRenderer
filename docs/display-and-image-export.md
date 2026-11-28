@@ -53,7 +53,8 @@ those settings and whether it is available. The captured frame's
 submitted floor-plan commands used and is null when there were no such commands.
 `viewportRoute` identifies where the active view can show linework. Depth and
 other buffer-only views report `excluded-by-display-mode`. Overview can show
-linework in its Lit tile, and some diagnostics show it in grayscale.
+linework in its Lit tile. Shadow Cascades shows the plan in grayscale with
+transparent surfaces omitted in both raster engines.
 `bimFloorPlanImageRoute` records the route for each captured image and reports
 `excluded-from-scene-linear` for raw EXR. Actual coverage depends on the
 camera, linework, and depth test.
