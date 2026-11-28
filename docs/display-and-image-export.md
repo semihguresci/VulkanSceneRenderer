@@ -59,6 +59,11 @@ transparent surfaces omitted in both raster engines.
 `excluded-from-scene-linear` for raw EXR. Actual coverage depends on the
 camera, linework, and depth test.
 
+An explicit `--display-mode` must be supported by the active raster engine at
+startup and after a scripted engine switch. Tile Light Heat Map is available in
+Deferred Raster. An unsupported switch stops the sequence before that frame is
+written. Earlier captures remain available.
+
 Command-line examples:
 
 ```text

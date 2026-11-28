@@ -95,7 +95,7 @@ void RendererFrontend::processInteractiveNativePath() {
       return;
     }
     setInteractiveNativePathRequested(false);
-    pendingRenderTechniqueChange_ = RenderTechniqueId::RayTracing;
+    pendingRenderTechniqueChange_ = RenderTechniqueChange{.technique = RenderTechniqueId::RayTracing};
   } catch (const std::exception& error) {
     const auto status = std::string("Ray tracing initialization failed: ") + error.what();
     container::log::ContainerLogger::instance().renderer()->warn("{}", status);

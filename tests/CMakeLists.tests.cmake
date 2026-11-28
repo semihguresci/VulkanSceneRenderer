@@ -1272,6 +1272,14 @@ set_tests_properties(bim_floor_plan_shadow_cascades_gpu_regression PROPERTIES
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 330
     LABELS "bim;requires-vulkan;requires-display;visual-regression")
 
+add_test(NAME forward_tile_heat_map_gpu_regression
+    COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/forward_tile_heat_map_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+            --output "${TEST_RESULTS_DIR}/forward-tile-heat-map" --managed-output)
+set_tests_properties(forward_tile_heat_map_gpu_regression PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 900
+    LABELS "bim;requires-vulkan;requires-display;visual-regression")
+
 add_test(NAME bim_floor_plan_storey_filter_gpu_regression
     COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/bim_floor_plan_runtime_regression.py"
             --renderer "$<TARGET_FILE:VulkanSceneRenderer>"

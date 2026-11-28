@@ -33,6 +33,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -1856,7 +1857,8 @@ void RendererFrontend::initialize() {
   const RenderTechniqueId requestedTechnique =
       renderTechniqueIdFromName(svc_.config.renderTechnique)
           .value_or(RenderTechniqueId::DeferredRaster);
-  initializeRenderTechnique(requestedTechnique, svc_.config.renderTechnique);
+  initializeRenderTechnique(requestedTechnique, svc_.config.renderTechnique,
+                            /*validateDisplayOverride=*/true);
 
   svc_.commandBufferManager.allocate(svc_.swapChainManager.imageCount());
   svc_.commandBufferManager.configureSecondaryBuffers(
@@ -1911,7 +1913,8 @@ RenderSystemContext RendererFrontend::renderSystemContext() {
 }
 
 void RendererFrontend::initializeRenderTechnique(
-    RenderTechniqueId requested, std::string_view requestLabel) {
+    RenderTechniqueId requested, std::string_view requestLabel,
+    bool validateDisplayOverride) {
   if (!subs_.techniqueRegistry) {
     throw std::runtime_error("render technique registry is not initialized");
   }
@@ -1919,12 +1922,22 @@ void RendererFrontend::initializeRenderTechnique(
   RenderSystemContext context = renderSystemContext();
   const RenderTechniqueSelection selection =
       subs_.techniqueRegistry->select(requested, context);
-  subs_.activeTechnique = selection.technique;
-  if (subs_.activeTechnique == nullptr) {
+  if (selection.technique == nullptr) {
     throw std::runtime_error(
         "No available render technique; deferred raster fallback unavailable");
   }
 
+  const auto selected = selection.technique->id();
+  if (validateDisplayOverride && !svc_.config.displayModeOverride.empty() &&
+      (selected == RenderTechniqueId::ForwardRaster || selected == RenderTechniqueId::DeferredRaster)) {
+    const auto mode = static_cast<uint32_t>(configuredDisplayMode(svc_.config));
+    const auto options = selection.technique->debugModel().displayModes;
+    if (std::ranges::none_of(options, [mode](const auto &option) { return option.value == mode; }))
+      throw std::invalid_argument(std::format("unsupported display mode '{}' for render technique '{}'",
+          svc_.config.displayModeOverride, selection.technique->name()));
+  }
+
+  subs_.activeTechnique = selection.technique;
   subs_.activeTechnique->registerTechniqueContracts(context);
   subs_.activeTechnique->buildFrameGraph(context);
 
@@ -1994,7 +2007,7 @@ void RendererFrontend::requestRenderTechnique(RenderTechniqueId requested) {
       subs_.activeTechnique->id() == requested) {
     return;
   }
-  pendingRenderTechniqueChange_ = requested;
+  pendingRenderTechniqueChange_ = RenderTechniqueChange{.technique = requested};
 }
 
 void RendererFrontend::applyPendingRenderTechniqueChange() {
@@ -2002,7 +2015,7 @@ void RendererFrontend::applyPendingRenderTechniqueChange() {
     return;
   }
 
-  const RenderTechniqueId requested = *pendingRenderTechniqueChange_;
+  const auto change = *pendingRenderTechniqueChange_;
   subs_.frameSyncManager->waitForAllFrames();
   pendingRenderTechniqueChange_.reset();
   if (subs_.temporalManager)
@@ -2011,7 +2024,8 @@ void RendererFrontend::applyPendingRenderTechniqueChange() {
   referenceAdaptiveBatch_.reset();
   referenceTimedLightingMs_.reset();
   referenceStatus_.clear();
-  initializeRenderTechnique(requested, renderTechniqueName(requested));
+  initializeRenderTechnique(change.technique, renderTechniqueName(change.technique),
+                            change.scriptedCapture);
   if (auto& path = subs_.referencePathTracePass) {
     if (!referencePathActive() ||
         path->usesNativeRayPipeline() != (subs_.activeTechnique->id() == RenderTechniqueId::RayTracing))
@@ -3507,7 +3521,7 @@ void RendererFrontend::applyTemporalCapture(
     if (!technique)
       throw std::invalid_argument("Invalid capture technique");
     setInteractiveNativePathRequested(false);
-    pendingRenderTechniqueChange_ = *technique;
+    pendingRenderTechniqueChange_ = RenderTechniqueChange{.technique = *technique, .scriptedCapture = true};
   }
   if (event.orthographic)
     subs_.cameraController->setOrthographic(sceneState_.selectedMeshNode,
