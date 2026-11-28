@@ -207,6 +207,15 @@ def compare_glass(cases, techniques=TECHNIQUES, variants=VARIANTS):
     return result
 
 
+def glass_capture_cases(scenes, techniques):
+    for technique in techniques:
+        for scene in scenes:
+            thin_glass_modes = (False, True) if scene["name"] == "glass-pane" else (True,)
+            for thin_glass in thin_glass_modes:
+                for primary_indirect in (True, False):
+                    yield scene, technique, thin_glass, primary_indirect
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", default="out/build/visual-studio/Release/VulkanSceneRenderer.exe")
@@ -235,15 +244,11 @@ def main():
             "Straight-through thin sheets omit refraction, caustics and reflected specular energy.",
             "Every field is warm and active in both primary-intensity captures; camera/exposure/light match."]}
     techniques = TECHNIQUES if args.technique == "both" else (args.technique,)
-    for technique in techniques:
-        for scene in manifest["fixtures"]:
-            flags = (False, True) if scene["name"] == "glass-pane" else (True,)
-            for thin_glass in flags:
-                for primary in (True, False):
-                    result["cases"].append(capture(exe, output, environment, scene,
-                        args.frames, args.timeout, technique=technique,
-                        thin_glass=thin_glass, primary_indirect=primary))
-                    write_json(output / "glass-results.json", result)
+    for scene, technique, thin_glass, primary_indirect in glass_capture_cases(manifest["fixtures"], techniques):
+        result["cases"].append(capture(exe, output, environment, scene,
+            args.frames, args.timeout, technique=technique,
+            thin_glass=thin_glass, primary_indirect=primary_indirect))
+        write_json(output / "glass-results.json", result)
     result["comparisonFailures"] = []
     try:
         result["comparisons"] = compare_glass(result["cases"], techniques)
