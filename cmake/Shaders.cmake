@@ -66,6 +66,7 @@ set(SLANG_INCLUDE_SHADER_NAMES
     screen_space_light_shadow_common.slang
     screen_reflections_ray_common.slang
     oit_common.slang
+    oit_select_common.slang
     oit_write_common.slang
     push_constants_common.slang
     display_tone_curves.slang

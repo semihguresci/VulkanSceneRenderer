@@ -428,11 +428,12 @@ The volume pass depth-sorts the renderer's existing transparent fragment lists
 and integrates the medium between surface events. Alpha glass in front of,
 inside or behind fog therefore receives the appropriate camera-ray attenuation.
 The surface model retains its existing environment-based transmission and
-refraction preview; the volume pass follows the straight camera ray. It retains
-the existing limit of 64 transparent fragments per pixel and global node-pool
-capacity. Pixels composed by the volume pass consume their fragment list so
-later temporal/post passes cannot blend the same surfaces twice. Overview
-diagnostic panels retain the original lists. Transparent-layer processing adds
+refraction preview; the volume pass follows the straight camera ray. Like the
+surface resolve, it retains the nearest 64 stored transparent fragments per
+pixel within the global node-pool capacity. Pixels composed by the volume pass
+consume their fragment list so later temporal/post passes cannot blend the same
+surfaces twice. Overview diagnostic panels retain the original lists.
+Transparent-layer processing adds
 at most 64 boundaries to the existing primary march budget of 768 dense steps
 or 4,096 native steps; it preserves the primary sample positions.
 The C++ `record()` call takes a `transparentOitActive` argument. Set it only

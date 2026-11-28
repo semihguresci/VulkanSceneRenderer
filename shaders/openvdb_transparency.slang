@@ -5,9 +5,12 @@
 [[vk::binding(17, 0)]] StructuredBuffer<TransparentNode> volumeOitNodes;
 [[vk::binding(18, 0)]] ConstantBuffer<OitMetadataBuffer> volumeOitMetadata;
 
+#define OIT_SELECTION_NODES volumeOitNodes
+#include "oit_select_common.slang"
+#undef OIT_SELECTION_NODES
+
 struct VolumeTransparentLayers {
-    uint indices[MAX_OIT_NODES_PER_PIXEL];
-    uint count;
+    OitSortedNodes sorted;
     uint cursor;
 };
 
@@ -15,28 +18,12 @@ float VolumeOitFinite(float value, float fallback) { return isfinite(value) ? va
 
 VolumeTransparentLayers LoadVolumeTransparentLayers(uint2 pixel) {
     VolumeTransparentLayers layers;
-    layers.count = 0u;
+    layers.sorted.count = 0u;
     layers.cursor = 0u;
     if ((pc.extentFlags.w & 512u) == 0u ||
         pixel.x >= volumeOitMetadata.viewportWidth || pixel.y >= volumeOitMetadata.viewportHeight)
         return layers;
-    uint current = volumeOitHeads[pixel];
-    // Match the existing resolver: retain at most the first 64 linked nodes,
-    // reject out-of-capacity indices, then sort reversed-Z nearest first.
-    [loop] while (current != INVALID_NODE_INDEX && layers.count < MAX_OIT_NODES_PER_PIXEL) {
-        if (current >= volumeOitMetadata.nodeCapacity) break;
-        TransparentNode node = volumeOitNodes[current];
-        uint insert = layers.count;
-        [loop] while (insert > 0u) {
-            TransparentNode previous = volumeOitNodes[layers.indices[insert - 1u]];
-            if (!OitNodePrecedes(node, previous)) break;
-            layers.indices[insert] = layers.indices[insert - 1u];
-            --insert;
-        }
-        layers.indices[insert] = current;
-        ++layers.count;
-        current = node.next;
-    }
+    layers.sorted = SelectNearestOitNodes(volumeOitHeads[pixel], volumeOitMetadata.nodeCapacity, true);
     return layers;
 }
 
@@ -68,14 +55,14 @@ void IntegrateVolumeLayeredInterval(float begin, float length, float extinction,
                                     inout VolumeTransparentLayers layers,
                                     inout float3 integrated, inout float transmittance,
                                     inout bool contributes) {
-    if (layers.cursor >= layers.count) {
+    if (layers.cursor >= layers.sorted.count) {
         IntegrateVolumePiece(length, extinction, source, integrated, transmittance, contributes);
         return;
     }
     float end = begin + length;
     float remaining = length;
-    [loop] while (layers.cursor < layers.count) {
-        TransparentNode node = volumeOitNodes[layers.indices[layers.cursor]];
+    [loop] while (layers.cursor < layers.sorted.count) {
+        TransparentNode node = volumeOitNodes[layers.sorted.indices[layers.cursor]];
         float3 surfaceWorld;
         float distance = 1e30;
         if (TryReconstructWorldPosition(uv, saturate(VolumeOitFinite(node.depth, 0.0)),
@@ -84,7 +71,7 @@ void IntegrateVolumeLayeredInterval(float begin, float length, float extinction,
         if (distance > end) break;
         float piece = clamp(distance - begin, 0.0, remaining);
         IntegrateVolumePiece(piece, extinction, source, integrated, transmittance, contributes);
-        CompositeVolumeLayer(layers.indices[layers.cursor], integrated, transmittance);
+        CompositeVolumeLayer(layers.sorted.indices[layers.cursor], integrated, transmittance);
         ++layers.cursor;
         begin += piece;
         remaining = max(remaining - piece, 0.0);
@@ -94,13 +81,13 @@ void IntegrateVolumeLayeredInterval(float begin, float length, float extinction,
 
 void FinishVolumeTransparentLayers(uint2 pixel, inout VolumeTransparentLayers layers,
                                    inout float3 integrated, inout float transmittance) {
-    [loop] while (layers.cursor < layers.count) {
-        CompositeVolumeLayer(layers.indices[layers.cursor], integrated, transmittance);
+    [loop] while (layers.cursor < layers.sorted.count) {
+        CompositeVolumeLayer(layers.sorted.indices[layers.cursor], integrated, transmittance);
         ++layers.cursor;
     }
     // Temporal/post composition must not resolve the same list a second time.
     // Counter/nodes remain intact for overflow handling and resource telemetry.
-    if (layers.count > 0u && (pc.extentFlags.w & 512u) != 0u &&
+    if (layers.sorted.count > 0u && (pc.extentFlags.w & 512u) != 0u &&
         pixel.x < volumeOitMetadata.viewportWidth && pixel.y < volumeOitMetadata.viewportHeight)
         volumeOitHeads[pixel] = INVALID_NODE_INDEX;
 }
