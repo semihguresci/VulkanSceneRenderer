@@ -70,6 +70,10 @@ and capture adapter matches. Keep the other files alongside it.
 - `correctness/` retains renderer logs, captures, telemetry, actual queue
   routes, and the reasons for unsupported paths. Capability fallback requires
   a usable raster capture with a reported reason and zero DDGI work.
+- `correctness/thin-glass/` retains matched captures with indirect intensity
+  on and off for both raster techniques. The open control and a single pane
+  measure transmission. The disabled pane, an opaque wall behind the pane,
+  the nine-sheet traversal limit, and thick glass measure blocked light.
 - `timing/performance-results.json` contains raw samples and launch settings.
   `timing/timing-summary.json` records medians, percentiles, memory totals,
   and paired lighting comparisons. Timing captures require validation off.

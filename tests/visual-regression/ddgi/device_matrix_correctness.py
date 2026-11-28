@@ -24,7 +24,6 @@ from msaa_attachment_capabilities_runtime_regression import VALIDATION, verify_l
 CORNELL = runtime.REPO_ROOT / "models/validation/cornell_box_local_light.gltf"
 LAYER_MANIFEST = "VkLayer_khronos_validation.json"
 LAYER_SETTINGS = "khronos_validation.validate_sync = true\n"
-GLASS_CASES = ("open-control", "glass-pane", "thick-unsupported")
 require = runtime.require
 
 
@@ -301,22 +300,18 @@ def run_native_cases(renderer, output, revision, validation_dir, timeout, env, r
 
     glass_output = output / "thin-glass"
     scenes = run_glass.write_glass_fixtures(glass_output)["fixtures"]
-    records = []
     for scene in scenes:
-        if scene["name"] not in GLASS_CASES:
-            continue
         report["modelSha256"][str(glass_output / scene["gltf"])] = scene["gltfSha256"]
-        for thin in ((False, True) if scene["name"] == "glass-pane" else (True,)):
-            for intensity in (False, True):
-                technique = "deferred-raster"
-                entry = run_glass.capture(renderer, glass_output, env, scene, run_glass.FRAMES, timeout,
-                                          technique=technique, thin_glass=thin, primary_indirect=intensity)
-                stem = glass_output / entry["name"]
-                check_layers(stem.with_suffix(".log").read_text(encoding="utf-8"))
-                read_telemetry(report, stem.with_suffix(".png"), stem.with_suffix(".telemetry.json"), technique, revision)
-                records.append(entry)
-                report["cases"].append(entry)
-    report["thinGlass"] = run_glass.compare_glass(records, ("deferred-raster",), GLASS_CASES)
+    records = []
+    for scene, technique, thin_glass, primary_indirect in run_glass.glass_capture_cases(scenes, run_glass.TECHNIQUES):
+        entry = run_glass.capture(renderer, glass_output, env, scene, run_glass.FRAMES, timeout,
+                                  technique=technique, thin_glass=thin_glass, primary_indirect=primary_indirect)
+        stem = glass_output / entry["name"]
+        records.append(entry)
+        report["cases"].append(entry)
+        check_layers(stem.with_suffix(".log").read_text(encoding="utf-8"))
+        read_telemetry(report, stem.with_suffix(".png"), stem.with_suffix(".telemetry.json"), technique, revision)
+    report["thinGlass"] = run_glass.compare_glass(records)
 
 
 def main():

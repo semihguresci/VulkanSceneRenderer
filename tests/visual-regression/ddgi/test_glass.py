@@ -38,6 +38,34 @@ def accessor_points(gltf, index):
 
 
 class GlassHarnessTests(unittest.TestCase):
+    def test_capture_cases_pair_all_required_glass_fixtures_in_both_techniques(self):
+        scenes = [{"name": name} for name in glass.VARIANTS]
+        cases = list(glass.glass_capture_cases(scenes, glass.TECHNIQUES))
+        expected = (
+            ("open-control", True, True), ("open-control", True, False),
+            ("glass-pane", False, True), ("glass-pane", False, False),
+            ("glass-pane", True, True), ("glass-pane", True, False),
+            ("opaque-behind", True, True), ("opaque-behind", True, False),
+            ("layer-cap", True, True), ("layer-cap", True, False),
+            ("thick-unsupported", True, True), ("thick-unsupported", True, False),
+        )
+        self.assertEqual(len(cases), 24)
+        self.assertEqual(
+            [(technique, scene["name"], thin, primary) for scene, technique, thin, primary in cases],
+            [(technique, name, thin, primary) for technique in ("deferred-raster", "forward-raster")
+             for name, thin, primary in expected],
+        )
+
+    def test_capture_cases_preserve_optional_tint_and_caller_order_for_one_technique(self):
+        tinted, pane, control = ({"name": name} for name in ("tinted-pane", "glass-pane", "open-control"))
+        technique = "forward-raster"
+        self.assertEqual(list(glass.glass_capture_cases([tinted, pane, control], (technique,))), [
+            (tinted, technique, True, True), (tinted, technique, True, False),
+            (pane, technique, False, True), (pane, technique, False, False),
+            (pane, technique, True, True), (pane, technique, True, False),
+            (control, technique, True, True), (control, technique, True, False),
+        ])
+
     def test_fixtures_author_alpha_one_explicit_transmission_only_on_glass(self):
         with tempfile.TemporaryDirectory() as directory:
             manifest = glass.write_glass_fixtures(directory, include_tint=True)
