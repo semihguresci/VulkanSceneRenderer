@@ -7,7 +7,9 @@ import json
 import math
 from pathlib import Path
 import platform
+from uuid import UUID
 
+from device_matrix_ctest import DEVICE_UUID_ENV
 import run_performance as perf
 
 
@@ -15,7 +17,8 @@ _ADAPTER_IDS = ("vendorId", "deviceId")
 _ADAPTER_FIELDS = (*_ADAPTER_IDS, "gpu", "driverVersion", "vulkanApiVersion")
 _LAYER_OVERRIDES = ("VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE", "VK_LAYER_SETTINGS_PATH")
 _DRIVER_OVERRIDES = ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT",
-                     "VK_LOADER_DRIVERS_DISABLE", "VK_LOADER_DEVICE_SELECT", "MESA_VK_DEVICE_SELECT", "DRI_PRIME")
+                     "VK_LOADER_DRIVERS_DISABLE", "VK_LOADER_DEVICE_SELECT", "MESA_VK_DEVICE_SELECT", "DRI_PRIME",
+                     DEVICE_UUID_ENV)
 
 
 def _now():
@@ -49,8 +52,14 @@ def _verify_capture(path, expected, previous):
         if build["configuration"] != "Release":
             raise ValueError(f"expected a Release renderer, got {build['configuration']!r}")
         device = {field: frame[field] for field in _ADAPTER_FIELDS}
+        uuids = {UUID(str(frame[field])) for field in ("deviceUuid", "deviceUUID") if field in frame}
+        if uuids:
+            observed_uuid = next(iter(uuids))
+            if len(uuids) != 1 or not observed_uuid.int:
+                raise ValueError("timing capture has conflicting or invalid adapter UUID")
+            device["deviceUuid"] = str(observed_uuid)
         for field, requested in expected.items():
-            actual = device[field]
+            actual = device.get(field)
             if type(actual) is not type(requested) or actual != requested:
                 raise ValueError(f"adapter {field} is {actual!r}, expected {requested!r}")
         identity = {"adapter": device, "build": build}
@@ -72,7 +81,7 @@ def run_timing(exe: Path, scene: Path, output: Path, environment: dict, expected
         raise ValueError("The timing timeout must be positive and finite")
     if any(type(expected_adapter.get(field)) is not int for field in _ADAPTER_IDS):
         raise ValueError("Timing requires a startup-proven Vulkan vendorId and deviceId")
-    expected = {field: expected_adapter[field] for field in _ADAPTER_FIELDS
+    expected = {field: expected_adapter[field] for field in (*_ADAPTER_FIELDS, "deviceUuid")
                 if expected_adapter.get(field) is not None}
 
     exe, scene = (Path(path).resolve(strict=True) for path in (exe, scene))

@@ -3792,6 +3792,9 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
         {"resetReason", temporal.state().resetReason()},
         {"imagePayloadBytes", temporal.memoryBytes()},
         {"allocatedImageBytes", temporal.allocatedBytes()}}}};
+  if (const auto &uuid = svc_.ctx.deviceWrapper->physicalDeviceUuid(); !uuid.empty()) {
+    json["deviceUuid"] = uuid;
+  }
   const auto& frameResources = *subs_.frameResourceManager;
   const auto oitNodes = deferredRasterRuntimeOitNodeCapacity(&frameResources, 0);
   json["oit"] = {{"nodeCapacity", oitNodes},

@@ -45,6 +45,9 @@ class VulkanDevice {
   [[nodiscard]] VkPhysicalDevice physicalDevice() const noexcept {
     return physicalDevice_;
   }
+  [[nodiscard]] const std::string& physicalDeviceUuid() const noexcept {
+    return physicalDeviceUuid_;
+  }
   [[nodiscard]] VkDevice device() const noexcept { return device_; }
   [[nodiscard]] VkInstance instance() const noexcept { return instance_; }
   [[nodiscard]] const vk::raii::Device& raii() const noexcept { return ownedDevice_; }
@@ -106,6 +109,7 @@ class VulkanDevice {
   DeviceCreateInfo createInfo_{};
 
   VkPhysicalDevice physicalDevice_{VK_NULL_HANDLE};
+  std::string physicalDeviceUuid_;
   VkDevice device_{VK_NULL_HANDLE};
   VkQueue graphicsQueue_{VK_NULL_HANDLE};
   VkQueue asyncComputeQueue_{VK_NULL_HANDLE};

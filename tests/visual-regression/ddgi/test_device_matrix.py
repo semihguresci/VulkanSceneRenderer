@@ -2,13 +2,19 @@ from collections import Counter
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+import run_device_matrix as matrix
 from device_matrix_capabilities import match_capture_device, parse_vulkaninfo, select_device
-from device_matrix_ctest import run_registered_tests
-from run_device_matrix import fingerprint, matrix_status, receipt
+from device_matrix_ctest import DEVICE_UUID_ENV, run_registered_tests
+from device_matrix_timing import _verify_capture
+from run_device_matrix import fingerprint, match_renderer_device, matrix_status, receipt
 
 
+FIRST_UUID = "01234567-89ab-cdef-0123-456789abcdef"
+SECOND_UUID = "01234567-89ab-cdef-0123-456789abcdee"
 GPU = """GPU0:
 VkPhysicalDeviceProperties:
     apiVersion = 1.4.5 (4210693)
@@ -68,6 +74,16 @@ class DeviceMatrixTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             match_capture_device(parse_vulkaninfo(GPU + other), TELEMETRY, intended_device=1)
 
+    def test_pin_needs_a_renderer_uuid_even_with_one_inventory_device(self):
+        inventory = parse_vulkaninfo(GPU)
+        self.assertEqual(match_renderer_device(inventory, TELEMETRY, 0)["deviceIndex"], 0)
+        with self.assertRaisesRegex(ValueError, "must be confirmed by a capture UUID"):
+            match_renderer_device(inventory, TELEMETRY, 0, require_uuid=True)
+        with self.assertRaisesRegex(ValueError, "matched 0 inventory adapters"):
+            match_renderer_device(inventory, dict(TELEMETRY, deviceUuid=SECOND_UUID), 0, require_uuid=True)
+        matched = match_renderer_device(inventory, dict(TELEMETRY, deviceUuid=FIRST_UUID), 0, require_uuid=True)
+        self.assertEqual(matched["captureIdentity"]["deviceUuid"], FIRST_UUID)
+
     def test_lane_must_keep_its_validation_mode_and_build(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "frame.json"
@@ -77,6 +93,29 @@ class DeviceMatrixTests(unittest.TestCase):
             self.assertEqual(receipt(result, inventory, 0, True, TELEMETRY["build"])["matchedCaptures"], 1)
             self.assertEqual(receipt(result, inventory, 0, False, TELEMETRY["build"])["status"], "failed")
             self.assertEqual(receipt(result, inventory, 0, True, {"revision": "another"})["status"], "failed")
+            other = Path(directory) / "other-frame.json"
+            path.write_text(json.dumps(dict(TELEMETRY, deviceUuid=FIRST_UUID)), encoding="utf-8")
+            result = {"passed": True, "captures": [str(path), str(other)]}
+            for state in (TELEMETRY, dict(TELEMETRY, deviceUuid=SECOND_UUID)):
+                other.write_text(json.dumps(state), encoding="utf-8")
+                failure = receipt(result, inventory, 0, True, TELEMETRY["build"], require_uuid=True)
+                self.assertEqual(failure["status"], "failed")
+                self.assertIn(str(other), failure["captureVerificationFailure"])
+                self.assertFalse(failure["passed"])
+
+    def test_timing_reports_and_verifies_optional_adapter_uuid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            capture = Path(directory) / "timing.json"
+            state = dict(TELEMETRY, validationEnabled=False)
+            capture.write_text(json.dumps(dict(state, deviceUUID=FIRST_UUID.upper())), encoding="utf-8")
+            observed = _verify_capture(capture, {"deviceUuid": FIRST_UUID}, None)
+            self.assertEqual(observed["adapter"]["deviceUuid"], FIRST_UUID)
+            for next_state in (state, dict(state, deviceUuid=SECOND_UUID)):
+                capture.write_text(json.dumps(next_state), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "adapter deviceUuid"):
+                    _verify_capture(capture, {"deviceUuid": FIRST_UUID}, observed)
+            capture.write_text(json.dumps(state), encoding="utf-8")
+            self.assertNotIn("deviceUuid", _verify_capture(capture, {"deviceId": state["deviceId"]}, None)["adapter"])
 
     def test_default_gtest_success_does_not_count_all_skips_as_executed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -121,6 +160,94 @@ class DeviceMatrixTests(unittest.TestCase):
                     result = run_registered_tests(inventory, inventory, root, root / label, invoke,
                                                   fingerprint, {}, verify_validation=True)
                     self.assertEqual(result["status"], expected)
+
+    def test_pinned_contract_rejects_missing_or_mixed_devices(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inventory = {"gpu-contract": {"command": ["contract", "--gtest_output=xml:original.xml"],
+                                          "properties": [{"name": "ENVIRONMENT",
+                                                          "value": [f"{DEVICE_UUID_ENV}={FIRST_UUID}"]}]}}
+            for number, (markers, expected) in enumerate((
+                    ((SECOND_UUID, SECOND_UUID), "partial"), ((), "failed"), ((FIRST_UUID,), "failed"),
+                    ((FIRST_UUID, SECOND_UUID), "failed"))):
+                with self.subTest(markers=markers):
+                    def invoke(command, log, *, environment, **_):
+                        self.assertEqual(environment[DEVICE_UUID_ENV], SECOND_UUID)
+                        xml = Path(command[-1].removeprefix("--gtest_output=xml:"))
+                        xml.write_text('<testsuite><testcase name="Run" classname="Gpu" status="run" result="completed" />'
+                                       '<testcase name="Skipped" classname="Gpu"><skipped/></testcase></testsuite>',
+                                       encoding="utf-8")
+                        log.write_text("".join(f"[Vulkan] Vulkan device UUID selected: {uid}\n" for uid in markers),
+                                       encoding="utf-8")
+                        return {"log": str(log), "status": "passed"}
+
+                    result = run_registered_tests(inventory, inventory, root, root / str(number), invoke,
+                                                  fingerprint, {}, allow_skips=True, expected_device_uuid=SECOND_UUID)
+                    self.assertEqual(result["status"], expected)
+                    self.assertEqual(result["tests"][0]["deviceSelection"]["observedUuids"], sorted(set(markers)))
+
+    def test_matrix_pins_the_second_adapter_for_every_gpu_lane(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            exe, scene, manifest = [root / name for name in ("renderer", "scene.bim", "validation.json")]
+            for path in (exe, scene, manifest):
+                path.write_bytes(b"fixture")
+            observed = []
+            gpu_test = "ddgi_gpu_tests"
+            ctest = [{"name": gpu_test, "command": [gpu_test]}]
+            second = GPU.replace("GPU0:", "GPU1:").replace(FIRST_UUID, SECOND_UUID)
+
+            def invoke(command, log, *, environment, **_):
+                if command[0] == "ctest":
+                    log.write_text(json.dumps({"tests": ctest}), encoding="utf-8")
+                elif command[0] == "vulkaninfo":
+                    self.assertNotIn(DEVICE_UUID_ENV, environment)
+                    log.write_text(GPU + second, encoding="utf-8")
+                else:
+                    self.assertEqual(command, [gpu_test])
+                    observed.append(("gpu-contract", environment[DEVICE_UUID_ENV]))
+                    log.write_text('Insert instance layer "VK_LAYER_KHRONOS_validation"\n'
+                                   'Inserted device layer "VK_LAYER_KHRONOS_validation"\n'
+                                   f'Vulkan device UUID selected: {SECOND_UUID}\n', encoding="utf-8")
+                return {"log": str(log), "status": "passed"}
+
+            def probe(_exe, _scene, _output, environment, validated, _execute):
+                observed.append(("startup", environment[DEVICE_UUID_ENV]))
+                state = dict(TELEMETRY, deviceUuid=SECOND_UUID, validationEnabled=validated,
+                             ddgi={"active": True, "supported": True})
+                return {"status": "passed"}, state
+
+            def lane(name, output, environment, validated):
+                observed.append((name, environment[DEVICE_UUID_ENV]))
+                output.mkdir()
+                capture = output / "frame.json"
+                capture.write_text(json.dumps(dict(TELEMETRY, validationEnabled=validated, deviceUuid=SECOND_UUID)),
+                                   encoding="utf-8")
+                return {"passed": True, "captures": [str(capture)]}
+
+            def correctness(_exe, output, _revision, _manifest, *, timeout, environment):
+                return lane("correctness", output, environment, True)
+
+            def timing(_exe, _scene, output, environment, adapter, *, timeout, config):
+                self.assertEqual(adapter["deviceUuid"], SECOND_UUID)
+                return lane("timing", output, environment, False)
+
+            args = SimpleNamespace(output=root / "output", mode="all", build_dir=root, exe=exe,
+                                   configuration="Release", scene=scene, timeout=1, ctest="ctest",
+                                   spirv_val="spirv-val", vulkaninfo="vulkaninfo", device=None, select_device=1,
+                                   validation_layer=manifest, warmup=48, samples=4, repeats=1, width=240, height=180)
+            with patch.multiple(matrix, invoke=invoke, probe_renderer=probe, run_correctness=correctness,
+                                run_timing=timing, environment_for_run=lambda: {},
+                                read_validation_manifest=lambda _: (manifest, {}),
+                                production_spirv=lambda *args: {"status": "passed"},
+                                CPU_TESTS=(), SPIRV_TESTS=(), GPU_TESTS=(gpu_test,)):
+                self.assertEqual(matrix.run_matrix(args), 0)
+            report = json.loads((args.output / "matrix.json").read_bytes())
+            self.assertEqual(report["deviceSelection"]["uuid"], SECOND_UUID)
+            self.assertEqual(report["device"]["deviceIndex"], 1)
+            self.assertEqual(report["otherEnumeratedAdapters"][0]["status"], "untested")
+            self.assertEqual(report["phases"]["gpu-contracts"]["status"], "passed")
+            self.assertEqual(observed, [(name, SECOND_UUID) for name in ("startup", "gpu-contract", "correctness", "timing")])
 
     def test_unsupported_timing_and_mixed_coverage_are_explicit(self):
         phases = Counter(unsupported=1)

@@ -18,7 +18,7 @@ from urllib.parse import unquote, urlsplit
 
 from device_matrix_capabilities import match_capture_device, parse_vulkaninfo, select_device
 from device_matrix_correctness import run_correctness
-from device_matrix_ctest import CPU_TESTS, GPU_TESTS, SPIRV_TESTS, run_registered_tests
+from device_matrix_ctest import CPU_TESTS, DEVICE_UUID_ENV, GPU_TESTS, SPIRV_TESTS, run_registered_tests
 from device_matrix_timing import run_timing
 from run_performance import Config, ERROR_PATTERN, validate_config
 
@@ -30,6 +30,7 @@ DEVICE_OVERRIDES = (
     "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_LOADER_DRIVERS_SELECT",
     "VK_LOADER_DRIVERS_DISABLE", "VK_LOADER_DEVICE_SELECT", "VK_LOADER_DISABLE_SELECT",
     "MESA_VK_DEVICE_SELECT", "DRI_PRIME", "VK_LAYER_PATH", "VK_ADD_LAYER_PATH", "VK_LOADER_LAYERS_DISABLE",
+    DEVICE_UUID_ENV,
 )
 DATA_SUFFIXES = {".ifc", ".ifcx", ".gltf", ".glb", ".bin", ".ktx2", ".dds", ".jpg", ".jpeg", ".webp"}
 
@@ -131,14 +132,21 @@ def probe_renderer(exe, scene, output, environment, validated, execute):
     return result, telemetry
 
 
-def match_all_captures(paths, inventory, device, validated, build):
+def match_renderer_device(inventory, state, intended_device, *, require_uuid=False):
+    match = match_capture_device(inventory, state, intended_device=intended_device)
+    if require_uuid and "deviceUUID" not in match["matchedBy"]:
+        raise ValueError("The pinned Vulkan device must be confirmed by a capture UUID")
+    return match
+
+
+def match_all_captures(paths, inventory, device, validated, build, *, require_uuid=False):
     if not paths:
         raise ValueError("The lane produced no device-verifiable capture telemetry")
     for file in paths:
         path = Path(file)
         state = json.loads(path.read_bytes())
         try:
-            match_capture_device(inventory, state, intended_device=device)
+            match_renderer_device(inventory, state, device, require_uuid=require_uuid)
             if state["validationEnabled"] is not validated or state["build"] != build:
                 raise ValueError("capture validation mode or renderer build changed")
         except (KeyError, ValueError) as error:
@@ -146,12 +154,13 @@ def match_all_captures(paths, inventory, device, validated, build):
     return len(paths)
 
 
-def receipt(result, hardware, index, validate, build):
+def receipt(result, hardware, index, validate, build, *, require_uuid=False):
     result["status"] = "passed" if result["passed"] else "failed"
     try:
-        result["matchedCaptures"] = match_all_captures(result["captures"], hardware, index, validate, build)
+        result["matchedCaptures"] = match_all_captures(result["captures"], hardware, index, validate, build,
+                                                       require_uuid=require_uuid)
     except (KeyError, OSError, ValueError) as error:
-        result.update(status="failed", captureVerificationFailure=str(error))
+        result.update(status="failed", passed=False, captureVerificationFailure=str(error))
     return result
 
 
@@ -253,11 +262,24 @@ def run_matrix(args):
         hardware = parse_vulkaninfo(raw.read_bytes().decode("utf-8", errors="replace"))
         write_json(output / "vulkan-inventory.json", hardware)
         report["hardwareInventory"] = str(output / "vulkan-inventory.json")
-        if args.device is not None:
-            select_device(hardware, args.device)
+        intended_device = args.select_device if args.select_device is not None else args.device
+        if intended_device is not None:
+            requested_adapter = select_device(hardware, intended_device)
+        renderer_env = environment.copy()
+        pinned_uuid = None
+        if args.select_device is not None:
+            pinned_uuid = requested_adapter["identity"].get("deviceUUID")
+            if pinned_uuid is None:
+                raise ValueError(f"Intended adapter {intended_device!r} has no usable Vulkan device UUID")
+            if select_device(hardware, pinned_uuid)["index"] != requested_adapter["index"]:
+                raise ValueError("The intended adapter's Vulkan device UUID identifies a different adapter")
+            renderer_env[DEVICE_UUID_ENV] = pinned_uuid
+            report["deviceEnvironment"][DEVICE_UUID_ENV] = pinned_uuid
+            report["deviceSelection"] = {"selector": intended_device, "uuid": pinned_uuid,
+                                         "deviceIndex": requested_adapter["index"]}
 
         validated = args.mode != "timing"
-        validation_env = environment.copy()
+        validation_env = renderer_env.copy()
         if validated:
             manifest, report["validationLayer"] = read_validation_manifest(args.validation_layer)
             settings = output / "vk_layer_settings.txt"
@@ -265,10 +287,11 @@ def run_matrix(args):
             validation_env.update(VK_LAYER_PATH=str(manifest.parent), VK_LAYER_SETTINGS_PATH=str(output),
                                   VK_LOADER_DEBUG="layer", CONTAINER_RUN_GPU_DDGI="1", CONTAINER_RUN_GPU_RAY_QUERY="1")
         startup, telemetry = probe_renderer(exe, scene, output, validation_env, validated, execute)
-        device = match_capture_device(hardware, telemetry, intended_device=args.device)
+        report["startup"] = startup
+        device = match_renderer_device(hardware, telemetry, intended_device,
+                                       require_uuid=pinned_uuid is not None)
         index = device["deviceIndex"]
         report["device"] = device
-        report["startup"] = startup
         report["otherEnumeratedAdapters"] = [
             {"index": row["index"], "identity": row["identity"], "status": "untested"}
             for row in hardware["devices"] if row["index"] != index
@@ -276,17 +299,19 @@ def run_matrix(args):
         seen = {row["identity"]["vendorId"] for row in hardware["devices"]}
         report["vendorsNotEnumerated"] = [name for id_, name in VENDOR_IDS.items() if id_ not in seen]
         app = {key: telemetry[key] for key in IDENTITY_FIELDS}
+        if "deviceUUID" in device["matchedBy"]:
+            app["deviceUuid"] = device["deviceIdentity"]["deviceUUID"]
         build_id = telemetry["build"]
         write_json(report_file, report)
 
         if validated:
-            if len(hardware["devices"]) == 1:
+            if len(hardware["devices"]) == 1 or pinned_uuid is not None:
                 phase("gpu-contracts", lambda: run_registered_tests(
                     GPU_TESTS, inventory, build, output / "gpu", execute, fingerprint, validation_env,
-                    allow_skips=True, verify_validation=True))
+                    allow_skips=True, verify_validation=True, expected_device_uuid=pinned_uuid))
             else:
                 phase("gpu-contracts", lambda: {"status": "untested", "reason":
-                      "These independent executables have no per-case adapter receipt. Expose one Vulkan device to attribute their results."})
+                      "Multiple adapters are visible without a verified pin. Use --select-device or expose one Vulkan device."})
 
             def correctness():
                 dest = output / "correctness"
@@ -294,7 +319,7 @@ def run_matrix(args):
                                          timeout=args.timeout, environment=validation_env)
                 result["fixtures"] = [fingerprint(path) for path in sorted(dest.rglob("*"))
                                       if path.is_file() and path.suffix.lower() in DATA_SUFFIXES]
-                return receipt(result, hardware, index, True, build_id)
+                return receipt(result, hardware, index, True, build_id, require_uuid=pinned_uuid is not None)
 
             phase("native-correctness", correctness)
 
@@ -307,9 +332,9 @@ def run_matrix(args):
                 def timing():
                     config = Config(warmup=args.warmup, samples=args.samples, repeats=args.repeats,
                                     width=args.width, height=args.height)
-                    result = run_timing(exe, scene, output / "timing", environment, app,
+                    result = run_timing(exe, scene, output / "timing", renderer_env, app,
                                         timeout=args.timeout, config=config)
-                    return receipt(result, hardware, index, False, build_id)
+                    return receipt(result, hardware, index, False, build_id, require_uuid=pinned_uuid is not None)
 
                 phase("release-timing", timing)
 
@@ -341,7 +366,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="new directory for all evidence")
     parser.add_argument("--configuration", default="Release")
     parser.add_argument("--mode", choices=("all", "cpu", "correctness", "timing"), default="all")
-    parser.add_argument("--device", help="expected vulkaninfo index, full device UUID or exact device name")
+    adapter = parser.add_mutually_exclusive_group()
+    adapter.add_argument("--device", help="assert the observed vulkaninfo index, full device UUID or exact device name")
+    adapter.add_argument("--select-device", help="pin a vulkaninfo index, full device UUID or exact device name")
     parser.add_argument("--validation-layer", type=Path, help="path to VkLayer_khronos_validation.json or its directory")
     parser.add_argument("--scene", type=Path, default=REPO / "models/validation/cornell_box_local_light.gltf")
     parser.add_argument("--ctest", default=shutil.which("ctest") or "ctest")
