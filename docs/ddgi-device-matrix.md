@@ -14,7 +14,7 @@ repository root.
 python -B tests/visual-regression/ddgi/run_device_matrix.py `
     --build-dir out/build/windows-release `
     --validation-layer "$env:VULKAN_SDK/Bin/VkLayer_khronos_validation.json" `
-    --device 0 --output out/ddgi-device-matrix/adapter-0
+    --select-device 0 --output out/ddgi-device-matrix/adapter-0
 ```
 
 On Linux, pass the installed validation layer manifest, for example
@@ -23,14 +23,18 @@ On Linux, pass the installed validation layer manifest, for example
 when the preferred SDK or build tool is outside `PATH`. Use a new output
 directory for each run.
 
-`--device` checks the adapter the renderer actually used against the expected
-vulkaninfo index, UUID, or exact device name. The renderer keeps its normal
-device selection. Use the Vulkan loader's driver selection environment when a
-system exposes several ICDs. Two indistinguishable adapters require isolation
-or capture telemetry with an unambiguous identity. The independent GPU contract
-executables currently lack per-case device receipts, so the matrix reports
-their coverage as untested when more than one adapter is visible. Native
-captures still verify their own adapter identity. [Vulkan driver discovery and selection](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md)
+`--select-device` accepts a `vulkaninfo` index, full UUID, or exact device name.
+The matrix resolves it to a physical-device UUID and passes it through
+`CONTAINER_VULKAN_DEVICE_UUID` to the renderer and GPU contract executables.
+The renderer records the selected UUID in capture telemetry. GPU contract logs
+must also identify that UUID for the matrix to count their results on a system
+with multiple adapters. Use the full UUID or index when devices share a name.
+
+`--device` still checks the adapter selected by the renderer's normal policy
+against an expected index, UUID, or exact name. Without a UUID pin, the matrix
+leaves GPU contract coverage untested if several adapters are visible. Use the
+Vulkan loader's driver selection environment to restrict which ICDs are visible.
+[Vulkan driver discovery and selection](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md)
 
 ## Coverage
 

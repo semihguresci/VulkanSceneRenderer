@@ -6,6 +6,9 @@
 
 #include <array>
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <span>
@@ -19,6 +22,28 @@ void registerRaiiDevice(const vk::raii::Device&);
 void unregisterRaiiDevice(VkDevice);
 
 namespace {
+
+std::string queryPhysicalDeviceUuid(VkPhysicalDevice device) {
+  VkPhysicalDeviceIDProperties identity{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+  VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &identity};
+  vkGetPhysicalDeviceProperties2(device, &properties);
+  if (std::ranges::all_of(identity.deviceUUID, [](uint8_t byte) { return byte == 0; })) {
+    return {};
+  }
+
+  constexpr char hex[] = "0123456789abcdef";
+  std::string uuid;
+  uuid.reserve(36);
+  for (size_t i = 0; i < VK_UUID_SIZE; ++i) {
+    if (i == 4 || i == 6 || i == 8 || i == 10) {
+      uuid.push_back('-');
+    }
+    const uint8_t byte = identity.deviceUUID[i];
+    uuid.push_back(hex[byte >> 4]);
+    uuid.push_back(hex[byte & 0xf]);
+  }
+  return uuid;
+}
 
 std::vector<VkExtensionProperties> enumerateDeviceExtensions(
     VkPhysicalDevice device) {
@@ -281,6 +306,22 @@ void VulkanDevice::pickPhysicalDevice() {
   if (res != VK_SUCCESS) {
     throw std::runtime_error("vkEnumeratePhysicalDevices failed!");
   }
+  devices.resize(deviceCount);
+
+  const char* requested = std::getenv("CONTAINER_VULKAN_DEVICE_UUID");
+  std::string requestedUuid = requested ? requested : "";
+  if (!requestedUuid.empty()) {
+    std::ranges::transform(requestedUuid, requestedUuid.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    std::erase_if(devices, [&requestedUuid](VkPhysicalDevice device) {
+      return queryPhysicalDeviceUuid(device) != requestedUuid;
+    });
+    if (devices.size() != 1) {
+      throw std::runtime_error("Requested Vulkan device UUID " + requestedUuid +
+                               " matched " + std::to_string(devices.size()) + " adapters");
+    }
+  }
 
   for (VkPhysicalDevice dev : devices) {
     if (const auto queues = suitableDeviceQueues(dev)) {
@@ -291,9 +332,15 @@ void VulkanDevice::pickPhysicalDevice() {
   }
 
   if (physicalDevice_ == VK_NULL_HANDLE) {
+    const std::string device = requestedUuid.empty() ? "" : "Requested Vulkan device " + requestedUuid + ": ";
     throw std::runtime_error(
-        "Vulkan 1.4 GPU with dynamic rendering, synchronization2, descriptor indexing, and indirect counts required"
+        device + "Vulkan 1.4 GPU with dynamic rendering, synchronization2, descriptor indexing, and indirect counts required"
         " (graphics and compute must share a queue family, with presentation support on the device)");
+  }
+
+  physicalDeviceUuid_ = queryPhysicalDeviceUuid(physicalDevice_);
+  if (!requestedUuid.empty()) {
+    std::fprintf(stderr, "Vulkan device UUID selected: %s\n", physicalDeviceUuid_.c_str());
   }
 }
 

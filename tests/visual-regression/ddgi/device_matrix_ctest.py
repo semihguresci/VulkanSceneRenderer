@@ -24,6 +24,8 @@ GPU_TESTS = (
     "ddgi_extended_material_gpu_tests", "ddgi_manager_gpu_tests",
     "ray_scene_gpu_tests", "ray_shadow_surface_gpu_tests",
 )
+DEVICE_UUID_ENV = "CONTAINER_VULKAN_DEVICE_UUID"
+DEVICE_UUID_SELECTION = re.compile(r"Vulkan device UUID selected:[ \t]*([^\r\n]*)")
 VALIDATION_ERROR = re.compile(r"VUID-|SYNC-HAZARD|\bValidation Error\b", re.IGNORECASE)
 VALIDATION_INSERTION = re.compile(r'Insert(?:ed)? (instance|device) layer "VK_LAYER_KHRONOS_validation"')
 
@@ -49,7 +51,7 @@ def read_gtest_xml(path):
 
 
 def run_registered_tests(names, inventory, build, output, invoke, fingerprint, environment, *,
-                         allow_skips=False, verify_validation=False):
+                         allow_skips=False, verify_validation=False, expected_device_uuid=None):
     """Run CTest's exact commands, with fresh private GoogleTest XML destinations."""
     output.mkdir()
     results = []
@@ -67,6 +69,8 @@ def run_registered_tests(names, inventory, build, output, invoke, fingerprint, e
         for pair in properties.get("ENVIRONMENT", []):
             key, _, value = pair.partition("=")
             env[key] = value
+        if expected_device_uuid is not None:
+            env[DEVICE_UUID_ENV] = expected_device_uuid
 
         command = spec["command"].copy()
         xml_path = None
@@ -99,8 +103,9 @@ def run_registered_tests(names, inventory, build, output, invoke, fingerprint, e
                         result["status"] = "untested" if statuses == {"skipped"} else "partial"
                     else:
                         result.update(status="failed", reason="A required CPU GoogleTest case was skipped")
-        if verify_validation:
+        if verify_validation or expected_device_uuid is not None:
             log = Path(result["log"]).read_text(encoding="utf-8", errors="replace")
+        if verify_validation:
             errors = [line for line in log.splitlines() if VALIDATION_ERROR.search(line)]
             result["validationLayerInsertions"] = sorted(set(VALIDATION_INSERTION.findall(log)))
             result["validationErrorCount"] = len(errors)
@@ -109,6 +114,14 @@ def run_registered_tests(names, inventory, build, output, invoke, fingerprint, e
                               firstValidationErrors=errors[:8])
             elif result["status"] in {"passed", "partial"} and result["validationLayerInsertions"] != ["device", "instance"]:
                 result.update(status="failed", reason="The loader did not confirm Khronos validation in the contract")
+        if expected_device_uuid is not None:
+            observed = sorted({value.strip() for value in DEVICE_UUID_SELECTION.findall(log)})
+            verified = observed == [expected_device_uuid]
+            result["deviceSelection"] = {"expectedUuid": expected_device_uuid,
+                                         "observedUuids": observed, "verified": verified}
+            if not verified and (result["status"] in {"passed", "partial"} or
+                                 observed and result["status"] == "untested"):
+                result.update(status="failed", reason="The contract log did not verify the pinned Vulkan device UUID")
         results.append(result)
     statuses = {result["status"] for result in results}
     if "failed" in statuses:
