@@ -949,8 +949,9 @@ public:
       const std::function<void(TransformSpace)> &setTransformSpace,
       const std::function<void(TransformAxis)> &setTransformAxis,
       const std::function<void(ViewportNavigationStyle)> &setNavigationStyle,
-      const std::function<void(bool)> &setTransformSnapEnabled,
-      float rightInset = 0.0f);
+      const std::function<void(bool)> &setTransformSnapEnabled);
+
+  void drawEditorStatusBar();
 
   void drawViewportNavigationOverlay(
       const ViewportNavigationState &state,
@@ -993,7 +994,7 @@ public:
       const std::function<void(uint32_t, bool)> &setSceneNodeSelectable = {},
       const std::function<void(uint32_t, bool)> &setSceneNodeHoverable = {},
       const GltfInspectorSource& gltfSource = {},
-      std::string_view activeModelPath = {}, bool startCollapsed = false);
+      std::string_view activeModelPath = {}, bool startHidden = false);
 
   // Widget-only entry point; caller owns the current ImGui frame/window.
   // The transform snapshot belongs to selectedNode; picker changes wait for
@@ -1559,7 +1560,7 @@ private:
   std::optional<container::renderer::RenderTechniqueId>
       pendingRenderEngineChange_{};
   std::optional<ModelLoadRequest> pendingModelLoadRequest_{};
-  bool sceneControlsExpanded_{true};
+  std::optional<bool> sceneControlsVisible_;
   GuiRenderTechniqueDebugState renderTechniqueDebugState_{};
   PhysicsPanelState physicsPanelState_{};
   PhysicsPanelOptions physicsPanelOptions_{};

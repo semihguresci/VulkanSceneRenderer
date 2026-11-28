@@ -6,6 +6,7 @@
 #include "Container/utility/Logger.h"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
@@ -105,6 +106,33 @@ ImU32 alarmColor(const robotics::TwinOperatorAlarm& alarm) {
   if (alarm.severity == "critical") return criticalColor;
   if (alarm.severity == "warning") return warningColor;
   return infoColor;
+}
+
+void drawTwinOverlayKey() {
+  struct LegendEntry {
+    ImU32 color;
+    const char* label;
+  };
+  constexpr std::array legend{
+      LegendEntry{plannedColor, "Planned path"},
+      LegendEntry{observedColor, "Observed path"},
+      LegendEntry{robotColor, "Robot pose"},
+      LegendEntry{assetColor, "BIM asset"},
+      LegendEntry{frustumColor, "Camera frustum"},
+      LegendEntry{occupancyColor, "Occupied cells"},
+      LegendEntry{contactColor, "Collision contact"},
+  };
+  const float lineHeight = ImGui::GetTextLineHeight();
+  ImDrawList* draw = ImGui::GetWindowDrawList();
+  for (const auto& entry : legend) {
+    const ImVec2 position = ImGui::GetCursorScreenPos();
+    const float centerY = position.y + lineHeight * 0.5f;
+    draw->AddLine({position.x, centerY}, {position.x + lineHeight, centerY},
+                  entry.color, 3.0f);
+    ImGui::Dummy({lineHeight, lineHeight});
+    ImGui::SameLine();
+    ImGui::TextUnformatted(entry.label);
+  }
 }
 
 void drawTrackState(const robotics::TwinTrackSample& track, bool assetResolved) {
@@ -392,29 +420,44 @@ void RendererFrontend::drawBimTwinReplay() {
     return;
   auto& state = *bimTwin_;
   const auto& replay = *state.replay;
-  const auto* viewport = ImGui::GetMainViewport();
-  ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + 12.0f,
-                                viewport->WorkPos.y + viewport->WorkSize.y - 12.0f),
+  const auto* viewport = static_cast<ImGuiViewportP*>(ImGui::GetMainViewport());
+  const ImRect work = viewport->GetBuildWorkRect();
+  const auto& style = ImGui::GetStyle();
+  const float scale = style.FontScaleDpi;
+  const float margin = 10.f * scale;
+  ImGui::SetNextWindowPos({work.Min.x + margin, work.Max.y - margin},
                           ImGuiCond_FirstUseEver, ImVec2(0, 1));
-  ImGui::SetNextWindowSize(ImVec2(std::min(460.0f, viewport->WorkSize.x * 0.49f),
-                                  std::min(280.0f, viewport->WorkSize.y * 0.43f)),
-                           ImGuiCond_FirstUseEver);
-  if (ImGui::Begin("BIM Twin Replay")) {
+  ImGui::SetNextWindowSize(
+      {std::min(390.0f * scale, work.GetWidth() * 0.49f),
+       std::min(316.0f * scale, work.GetHeight() * 0.43f)},
+      ImGuiCond_FirstUseEver);
+  const bool visible = ImGui::Begin("BIM Twin Replay");
+  const ImVec2 position = ImGui::GetWindowPos();
+  const ImVec2 size = ImGui::GetWindowSize();
+  const auto constrained = ui::constrainGuiPanelToWorkArea(
+      {work.Min.x, work.Min.y}, {work.GetWidth(), work.GetHeight()},
+      {{position.x, position.y}, {size.x, size.y}});
+  if (constrained.position != glm::vec2(position.x, position.y))
+    ImGui::SetWindowPos({constrained.position.x, constrained.position.y});
+  if (visible && constrained.size != glm::vec2(size.x, size.y))
+    ImGui::SetWindowSize({constrained.size.x, constrained.size.y});
+  if (visible) {
     if (!state.sourceError.empty()) {
-      ImGui::TextWrapped("Replay paused. %s.", state.sourceError.c_str());
+      ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(warningColor), "Replay paused");
+      ImGui::TextWrapped("%s", state.sourceError.c_str());
     } else {
       const auto first = replay.firstTimestamp();
       const auto last = replay.lastTimestamp();
-      if (!svc_.config.bimTwinFollowPath.empty()) {
-        if (ImGui::Checkbox("Follow latest", &state.followLatest) && state.followLatest) {
-          state.playing = false;
-          state.sample = replay.sample(last);
-        }
-        if (!state.followError.empty())
-          ImGui::TextWrapped("Keeping the previous snapshot. %s", state.followError.c_str());
-      }
+      const bool canFollow = !svc_.config.bimTwinFollowPath.empty();
+      const float toolbarWidth = ImGui::GetContentRegionAvail().x;
+      const float transportWidth = ImGui::CalcTextSize("Pause").x +
+                                   ImGui::CalcTextSize("Reset").x +
+                                   4.0f * style.FramePadding.x + style.ItemSpacing.x;
+      const float followWidth = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x +
+                                ImGui::CalcTextSize("Follow latest").x;
+
       ImGui::BeginDisabled(first == last || state.followLatest);
-      if (ImGui::Button(state.playing ? "Pause" : "Play")) {
+      if (ImGui::Button(state.playing ? "Pause###TwinPlayback" : "Play###TwinPlayback")) {
         if (!state.playing && state.sample.timestampNanoseconds == last)
           state.sample = replay.sample(first);
         state.playing = !state.playing;
@@ -424,9 +467,26 @@ void RendererFrontend::drawBimTwinReplay() {
         state.sample = replay.sample(first);
         state.playing = false;
       }
+      ImGui::EndDisabled();
+
+      if (canFollow) {
+        if (transportWidth + style.ItemSpacing.x + followWidth <= toolbarWidth)
+          ImGui::SameLine();
+        if (ImGui::Checkbox("Follow latest", &state.followLatest) && state.followLatest) {
+          state.playing = false;
+          state.sample = replay.sample(last);
+        }
+        if (!state.followError.empty())
+          ImGui::TextWrapped("Keeping the previous snapshot. %s", state.followError.c_str());
+      }
+
       const double zero = 0.0;
       const double duration = double(last - first) / nanosecondsPerSecond;
       double elapsed = double(state.sample.timestampNanoseconds - first) / nanosecondsPerSecond;
+      ImGui::TextUnformatted("Timeline");
+      ImGui::SameLine();
+      ImGui::TextDisabled("%.3f s total", duration);
+      ImGui::BeginDisabled(first == last || state.followLatest);
       ImGui::SetNextItemWidth(-1.0f);
       if (ImGui::SliderScalar("##TwinTime", ImGuiDataType_Double, &elapsed, &zero, &duration,
                               "%.3f s", ImGuiSliderFlags_NoInput)) {
@@ -436,58 +496,66 @@ void RendererFrontend::drawBimTwinReplay() {
         state.playing = false;
       }
       ImGui::EndDisabled();
-      ImGui::Text("Clock: %s", replay.recording().clockId.c_str());
-      ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(plannedColor), "Planned");
-      ImGui::SameLine();
-      ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(observedColor), "Observed");
-      ImGui::SameLine();
-      ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(assetColor), "BIM asset");
-      if (std::ranges::any_of(state.sample.tracks, [](const auto& track) {
-            return std::holds_alternative<robotics::TwinSensorFrustum>(track.event.payload);
-          })) {
+      ImGui::TextDisabled("Clock  %s", replay.recording().clockId.c_str());
+      ImGui::SetItemTooltip("%s", replay.recording().clockId.c_str());
+
+      ImGui::Separator();
+      ImGui::AlignTextToFramePadding();
+      ImGui::Text("Tracks (%zu)", state.sample.tracks.size());
+      const float keyWidth = ImGui::CalcTextSize("Overlay key").x + 2.0f * style.FramePadding.x;
+      if (toolbarWidth >= ImGui::GetItemRectSize().x + style.ItemSpacing.x + keyWidth)
         ImGui::SameLine();
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(frustumColor), "Camera");
+      if (ImGui::SmallButton("Overlay key"))
+        ImGui::OpenPopup("BIM overlay key");
+      if (ImGui::BeginPopup("BIM overlay key")) {
+        drawTwinOverlayKey();
+        ImGui::EndPopup();
       }
-      if (std::ranges::any_of(state.sample.tracks, [](const auto& track) {
-            return std::holds_alternative<robotics::TwinOccupancyGrid>(track.event.payload);
-          })) {
-        ImGui::SameLine();
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(occupancyColor), "Occupied");
-      }
-      if (state.sample.tracks.empty())
+
+      if (state.sample.tracks.empty()) {
         ImGui::TextDisabled("No observations at this time");
-      const ImVec2 tableSize(0.0f, std::max(55.0f, ImGui::GetContentRegionAvail().y));
-      if (ImGui::BeginTable("TwinTracks", 3,
-                           ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_ScrollY,
-                           tableSize)) {
-        ImGui::TableSetupColumn("Track");
-        ImGui::TableSetupColumn("State");
-        ImGui::TableSetupColumn("Age");
-        ImGui::TableHeadersRow();
-        ImGuiListClipper clipper;
-        clipper.Begin(static_cast<int>(state.sample.tracks.size()));
-        while (clipper.Step()) {
-          for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
-            const auto& track = state.sample.tracks[static_cast<size_t>(row)];
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            if (const auto* task = std::get_if<robotics::TwinTaskStatus>(&track.event.payload))
-              ImGui::Text("Task / %s", task->taskId.c_str());
-            else if (const auto* alarm = std::get_if<robotics::TwinOperatorAlarm>(&track.event.payload))
-              ImGui::Text("Alarm / %s", alarm->alarmId.c_str());
-            else
-              ImGui::TextUnformatted(trackStyle(track.event.payload).label);
-            if (ImGui::IsItemHovered())
-              ImGui::SetTooltip("%s\nSource: %s", track.event.entityId.c_str(), track.event.source.c_str());
-            ImGui::TableSetColumnIndex(1);
-            drawTrackState(track, !std::holds_alternative<robotics::TwinAssetState>(track.event.payload) ||
-                                    bimTwinAssetPosition(track.event.entityId).has_value());
-            ImGui::TableSetColumnIndex(2);
-            const auto age = state.sample.timestampNanoseconds - track.event.timestampNanoseconds;
-            ImGui::Text("%.3f s%s", double(age) / nanosecondsPerSecond, track.stale ? " (stale)" : "");
+      } else {
+        const ImVec2 tableSize(0.0f, std::max(55.0f * scale, ImGui::GetContentRegionAvail().y));
+        constexpr ImGuiTableFlags tableFlags = ImGuiTableFlags_RowBg |
+            ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp |
+            ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable;
+        if (ImGui::BeginTable("TwinTracks", 3, tableFlags, tableSize)) {
+          ImGui::TableSetupColumn("Track", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+          ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+          ImGui::TableSetupColumn("Age", ImGuiTableColumnFlags_WidthFixed,
+                                  ImGui::CalcTextSize("0.000 s (stale)").x);
+          ImGui::TableSetupScrollFreeze(0, 1);
+          ImGui::TableHeadersRow();
+          ImGuiListClipper clipper;
+          clipper.Begin(static_cast<int>(state.sample.tracks.size()));
+          while (clipper.Step()) {
+            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+              const auto& track = state.sample.tracks[static_cast<size_t>(row)];
+              ImGui::TableNextRow();
+              ImGui::TableSetColumnIndex(0);
+              if (const auto* task = std::get_if<robotics::TwinTaskStatus>(&track.event.payload))
+                ImGui::Text("Task / %s", task->taskId.c_str());
+              else if (const auto* alarm = std::get_if<robotics::TwinOperatorAlarm>(&track.event.payload))
+                ImGui::Text("Alarm / %s", alarm->alarmId.c_str());
+              else
+                ImGui::TextUnformatted(trackStyle(track.event.payload).label);
+              ImGui::SetItemTooltip("%s\nSource: %s", track.event.entityId.c_str(), track.event.source.c_str());
+
+              ImGui::TableSetColumnIndex(1);
+              drawTrackState(track, !std::holds_alternative<robotics::TwinAssetState>(track.event.payload) ||
+                                        bimTwinAssetPosition(track.event.entityId).has_value());
+
+              ImGui::TableSetColumnIndex(2);
+              const double age = double(state.sample.timestampNanoseconds - track.event.timestampNanoseconds) /
+                                 nanosecondsPerSecond;
+              if (track.stale)
+                ImGui::TextDisabled("%.3f s (stale)", age);
+              else
+                ImGui::Text("%.3f s", age);
+            }
           }
+          ImGui::EndTable();
         }
-        ImGui::EndTable();
       }
     }
   }

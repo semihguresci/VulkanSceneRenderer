@@ -90,35 +90,36 @@ void ApplyEditorStyle(VkFormat colorFormat, float dpiScale) {
   ImGuiStyle style{};
   ImGui::StyleColorsDark(&style);
   style.WindowPadding = {12.f, 10.f};
-  style.FramePadding = {8.f, 6.f};
-  style.ItemSpacing = {8.f, 6.f};
+  style.FramePadding = {9.f, 5.f};
+  style.ItemSpacing = {7.f, 6.f};
   style.ItemInnerSpacing = {6.f, 4.f};
   style.CellPadding = {8.f, 4.f};
   style.IndentSpacing = 16.f;
   style.ScrollbarSize = 12.f;
   style.GrabMinSize = 12.f;
   style.ImageBorderSize = 1.f;
-  style.WindowRounding = 6.f;
+  style.WindowRounding = 4.f;
   style.ChildRounding = 4.f;
-  style.FrameRounding = 4.f;
+  style.FrameRounding = 3.f;
   style.PopupRounding = 6.f;
   style.ScrollbarRounding = 4.f;
   style.GrabRounding = 4.f;
   style.TabRounding = 4.f;
-  style.SeparatorTextPadding = {0.f, 5.f};
+  style.SeparatorTextPadding = {0.f, 6.f};
+  style.SeparatorTextBorderSize = 1.f;
   style.WindowBorderSize = 1.f;
   style.PopupBorderSize = 1.f;
-  constexpr uint32_t canvas = 0x15171C;
-  constexpr uint32_t panel = 0x1D2027;
-  constexpr uint32_t control = 0x272C35;
-  constexpr uint32_t divider = 0x3A414D;
-  constexpr uint32_t hover = 0x353F4E;
-  constexpr uint32_t selection = 0x24446A;
-  constexpr uint32_t accent = 0x78AFFF;
+  constexpr uint32_t canvas = 0x14181E;
+  constexpr uint32_t panel = 0x1D232B;
+  constexpr uint32_t control = 0x29323D;
+  constexpr uint32_t divider = 0x35414E;
+  constexpr uint32_t hover = 0x394A5D;
+  constexpr uint32_t selection = 0x234B77;
+  constexpr uint32_t accent = 0x7CB9FF;
   auto& colors = style.Colors;
   colors[ImGuiCol_Text] = color(0xE7ECF4);
   colors[ImGuiCol_TextDisabled] = color(0xAAB4C2);
-  colors[ImGuiCol_WindowBg] = color(panel, 0.98f);
+  colors[ImGuiCol_WindowBg] = color(panel);
   colors[ImGuiCol_ChildBg] = color(canvas, 0.15f);
   colors[ImGuiCol_PopupBg] = color(panel);
   colors[ImGuiCol_Border] = color(divider);
@@ -4745,33 +4746,40 @@ void GuiManager::drawViewportInteractionControls(
     const std::function<void(TransformSpace)> &setTransformSpace,
     const std::function<void(TransformAxis)> &setTransformAxis,
     const std::function<void(ViewportNavigationStyle)> &setNavigationStyle,
-    const std::function<void(bool)> &setTransformSnapEnabled,
-    float rightInset) {
+    const std::function<void(bool)> &setTransformSnapEnabled) {
   if (!initialized_)
     return;
 
-  static constexpr float kViewportControlsMargin = 12.0f;
-  const ImGuiViewport *viewport = ImGui::GetMainViewport();
   const auto& style = ImGui::GetStyle();
-  const float margin = kViewportControlsMargin * style.FontScaleDpi;
-  const float workWidth = std::max(1.f, viewport->WorkSize.x - rightInset);
-  const float available = std::max(1.f, workWidth - 2.f * margin);
-  const float kViewportControlsMinWidth = std::min(180.f * style.FontScaleDpi, available);
-  const float kViewportControlsMaxWidth = std::min(500.f * style.FontScaleDpi, available);
-  ImGui::SetNextWindowPos({viewport->WorkPos.x + workWidth * 0.5f,
-                          viewport->WorkPos.y + viewport->WorkSize.y - margin},
-                         ImGuiCond_Always, {0.5f, 1.f});
-  const ImGuiWindowFlags viewportWindowFlags =
-      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
-      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-      ImGuiWindowFlags_NoFocusOnAppearing;
-  ImGui::SetNextWindowSizeConstraints(
-      ImVec2(kViewportControlsMinWidth, 0.0f),
-      ImVec2(kViewportControlsMaxWidth, std::numeric_limits<float>::max()));
-  if (!ImGui::Begin("Viewport", nullptr, viewportWindowFlags)) {
+  const float padding = 5.f * style.FontScaleDpi;
+  const float height = ImGui::GetFrameHeight() + 2.f * padding;
+  constexpr auto flags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
+      ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoFocusOnAppearing;
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {style.WindowPadding.x, padding});
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+  const bool visible = ImGui::BeginViewportSideBar("##EditorCommands", ImGui::GetMainViewport(),
+                                                  ImGuiDir_Up, height, flags);
+  ImGui::PopStyleVar(2);
+  if (!visible) {
     ImGui::End();
     return;
   }
+
+  const ImVec2 barOrigin = ImGui::GetWindowPos();
+  const ImVec2 barSize = ImGui::GetWindowSize();
+  ImGui::GetWindowDrawList()->AddLine({barOrigin.x, barOrigin.y + barSize.y - 1.f},
+      {barOrigin.x + barSize.x, barOrigin.y + barSize.y - 1.f}, ImGui::GetColorU32(ImGuiCol_Border));
+
+  const bool inspectorOpen = sceneControlsVisible_.value_or(false);
+  if (inspectorOpen)
+    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+  if (ImGui::Button("Inspector"))
+    sceneControlsVisible_ = !inspectorOpen;
+  ShowItemTooltip(inspectorOpen ? "Hide scene controls" : "Show scene controls");
+  if (inspectorOpen)
+    ImGui::PopStyleColor();
+  ImGui::SameLine(0.f, 2.f * style.ItemSpacing.x);
+
   struct ToolOption {
     ViewportTool tool;
     const char* label;
@@ -4782,20 +4790,25 @@ void GuiManager::drawViewportInteractionControls(
       ToolOption{ViewportTool::Translate, "Move", "Drag an arrow or the center box to move the selection."},
       ToolOption{ViewportTool::Rotate, "Rotate", "Drag a ring to rotate the selection."},
       ToolOption{ViewportTool::Scale, "Scale", "Drag a box handle to scale the selection."}};
-  const float optionsWidth = ImGui::CalcTextSize("Options").x + 2.f * style.FramePadding.x;
-  float toolRowWidth = optionsWidth + 2.f * style.WindowPadding.x;
+  const float optionsWidth = ImGui::CalcTextSize("Tool settings").x + 2.f * style.FramePadding.x;
+  const float available = ImGui::GetContentRegionAvail().x;
+  float toolRowWidth = optionsWidth;
   for (const auto& option : tools)
     toolRowWidth += ImGui::CalcTextSize(option.label).x + 2.f * style.FramePadding.x + style.ItemSpacing.x;
-  if (toolRowWidth <= kViewportControlsMaxWidth) {
+  if (toolRowWidth <= available) {
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.f, 0.f, 0.f, 0.f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {3.f * style.FontScaleDpi, style.ItemSpacing.y});
     for (const auto& option : tools) {
       if (ToolButton(option.label, option.tool, state.tool, option.tooltip) && setTool)
         setTool(option.tool);
       ImGui::SameLine();
     }
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
   } else {
     const auto active = std::ranges::find(tools, state.tool, &ToolOption::tool);
     const float comboWidth = std::min(105.f * style.FontScaleDpi,
-        available - 2.f * style.WindowPadding.x - optionsWidth - style.ItemSpacing.x);
+        available - optionsWidth - style.ItemSpacing.x);
     ImGui::SetNextItemWidth(std::max(1.f, comboWidth));
     if (ImGui::BeginCombo("##ViewportTool", active == tools.end() ? "Tool" : active->label)) {
       for (const auto& option : tools)
@@ -4803,11 +4816,10 @@ void GuiManager::drawViewportInteractionControls(
           setTool(option.tool);
       ImGui::EndCombo();
     }
-    if (comboWidth > 24.f * style.FontScaleDpi)
-      ImGui::SameLine();
+    ImGui::SameLine();
   }
 
-  if (ImGui::Button("Options"))
+  if (ImGui::Button("Tool settings"))
     ImGui::OpenPopup("Viewport options");
   ShowItemTooltip("Transform space, axis constraints, navigation, and snapping.");
   if (ImGui::BeginPopup("Viewport options")) {
@@ -4847,6 +4859,47 @@ void GuiManager::drawViewportInteractionControls(
   ImGui::End();
 }
 
+void GuiManager::drawEditorStatusBar() {
+  const auto& style = ImGui::GetStyle();
+  const float padding = 4.f * style.FontScaleDpi;
+  const float height = ImGui::GetTextLineHeight() + 2.f * padding;
+  constexpr auto flags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
+      ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+  ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::GetStyleColorVec4(ImGuiCol_MenuBarBg));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {style.WindowPadding.x, padding});
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+  const bool visible = ImGui::BeginViewportSideBar("##EditorStatus", ImGui::GetMainViewport(),
+                                                  ImGuiDir_Down, height, flags);
+  ImGui::PopStyleVar(2);
+  ImGui::PopStyleColor();
+  if (visible) {
+    const ImVec2 origin = ImGui::GetWindowPos();
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    drawList->AddLine(origin, {origin.x + ImGui::GetWindowWidth(), origin.y},
+                      ImGui::GetColorU32(ImGuiCol_Border));
+
+    const ImGuiIO& io = ImGui::GetIO();
+    const std::string metrics = std::string(renderer::renderTechniqueDisplayName(activeRenderEngine_)) +
+        "    |    " + std::to_string(std::lround(io.DisplaySize.x * io.DisplayFramebufferScale.x)) +
+        " x " + std::to_string(std::lround(io.DisplaySize.y * io.DisplayFramebufferScale.y));
+    const ImVec2 textStart = ImGui::GetCursorScreenPos();
+    const float textEnd = textStart.x + ImGui::GetContentRegionAvail().x;
+    const float metricsX = textEnd - ImGui::CalcTextSize(metrics.c_str()).x;
+    float statusEnd = textEnd;
+    if (metricsX > textStart.x + 100.f * style.FontScaleDpi) {
+      drawList->AddText({metricsX, textStart.y}, ImGui::GetColorU32(ImGuiCol_TextDisabled), metrics.c_str());
+      statusEnd = metricsX - 2.f * style.ItemSpacing.x;
+    }
+    const ImVec2 statusLimit{statusEnd, textStart.y + ImGui::GetTextLineHeight()};
+    const char* status = statusMessage_.empty() ? "Ready" : statusMessage_.c_str();
+    ImGui::RenderTextEllipsis(drawList, textStart, statusLimit, statusEnd, status, nullptr, nullptr);
+    if (!statusMessage_.empty() && ImGui::IsWindowHovered() &&
+        ImGui::IsMouseHoveringRect(textStart, statusLimit))
+      ShowWrappedTooltip(statusMessage_);
+  }
+  ImGui::End();
+}
+
 void GuiManager::drawViewportNavigationOverlay(
     const ViewportNavigationState &state,
     const std::function<void(CameraViewPreset)> &setViewPreset,
@@ -4857,11 +4910,12 @@ void GuiManager::drawViewportNavigationOverlay(
   if (!initialized_)
     return;
 
-  const ImGuiViewport *viewport = ImGui::GetMainViewport();
-  const ImVec2 widgetSize{172.0f, 214.0f};
-  const ImVec2 windowPos{viewport->WorkPos.x + viewport->WorkSize.x -
-                             widgetSize.x - 18.0f - rightInset,
-                         viewport->WorkPos.y + 18.0f};
+  const auto* viewport = static_cast<ImGuiViewportP*>(ImGui::GetMainViewport());
+  const ImRect work = viewport->GetBuildWorkRect();
+  const float scale = ImGui::GetStyle().FontScaleDpi;
+  const ImVec2 widgetSize{152.f * scale, 166.f * scale};
+  const ImVec2 windowPos{std::max(work.Min.x, work.Max.x - widgetSize.x - 12.f * scale - rightInset),
+                         work.Min.y + 9.f * scale};
   ImGui::SetNextWindowPos(windowPos, ImGuiCond_Always);
   ImGui::SetNextWindowSize(widgetSize, ImGuiCond_Always);
   ImGui::SetNextWindowBgAlpha(0.0f);
@@ -4871,12 +4925,12 @@ void GuiManager::drawViewportNavigationOverlay(
   const ImGuiWindowFlags flags =
       ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
       ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
-      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-      ImGuiWindowFlags_NoNav;
+      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing;
   if (ImGui::Begin("Viewport Navigation", nullptr, flags)) {
     ImDrawList *drawList = ImGui::GetWindowDrawList();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
-    const ImVec2 center{origin.x + widgetSize.x * 0.5f, origin.y + 126.0f};
+    const ImVec2 center{origin.x + widgetSize.x * 0.5f, origin.y + 99.f * scale};
+    const float diskRadius = 64.f * scale;
     const bool orthographic =
         state.projectionMode == CameraProjectionMode::Orthographic;
     const glm::vec3 right = glm::normalize(
@@ -4899,7 +4953,7 @@ void GuiManager::drawViewportNavigationOverlay(
       } else {
         direction = {0.0f, glm::dot(axis, forward) > 0.0f ? 1.0f : -1.0f};
       }
-      const float radius = 20.0f + 48.0f * std::clamp(length, 0.0f, 1.0f);
+      const float radius = (17.f + 37.f * std::clamp(length, 0.0f, 1.0f)) * scale;
       return ImVec2(center.x + direction.x * radius,
                     center.y + direction.y * radius);
     };
@@ -4984,6 +5038,7 @@ void GuiManager::drawViewportNavigationOverlay(
     for (auto &endpoint : endpoints) {
       endpoint.depth = glm::dot(endpoint.axis, forward);
       endpoint.position = projectAxis(endpoint.axis);
+      endpoint.radius *= 0.78f * scale;
     }
 
     std::ranges::sort(endpoints,
@@ -4998,22 +5053,21 @@ void GuiManager::drawViewportNavigationOverlay(
       return dx * dx + dy * dy;
     };
     const bool diskHovered =
-        distanceSquared(mouse, center) <= 78.0f * 78.0f &&
+        distanceSquared(mouse, center) <= diskRadius * diskRadius &&
         ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
     bool axisHovered = false;
     for (const auto &endpoint : endpoints) {
-      const float hoverRadius = endpoint.radius + 5.0f;
+      const float hoverRadius = endpoint.radius + 4.f * scale;
       axisHovered = axisHovered || distanceSquared(mouse, endpoint.position) <=
                                        hoverRadius * hoverRadius;
     }
 
     if (!axisHovered && diskHovered) {
-      constexpr float kDiskDragRadius = 78.0f;
       ImGui::SetCursorScreenPos(
-          ImVec2(center.x - kDiskDragRadius, center.y - kDiskDragRadius));
+          ImVec2(center.x - diskRadius, center.y - diskRadius));
       ImGui::InvisibleButton(
           "##viewport-nav-disk-drag",
-          ImVec2(kDiskDragRadius * 2.0f, kDiskDragRadius * 2.0f),
+          ImVec2(diskRadius * 2.f, diskRadius * 2.f),
           ImGuiButtonFlags_MouseButtonLeft |
               ImGuiButtonFlags_MouseButtonMiddle |
               ImGuiButtonFlags_MouseButtonRight);
@@ -5053,44 +5107,40 @@ void GuiManager::drawViewportNavigationOverlay(
 
     if (diskHovered || axisHovered || viewportNavFreeRotateActive_ ||
         viewportNavPanActive_) {
-      drawList->AddCircleFilled(center, 78.0f,
+      drawList->AddCircleFilled(center, diskRadius,
                                 viewportNavPanActive_
-                                    ? IM_COL32(220, 224, 230, 118)
-                                    : IM_COL32(220, 224, 230, 86),
+                                    ? IM_COL32(212, 222, 234, 55)
+                                    : IM_COL32(212, 222, 234, 34),
                                 72);
     }
-    drawList->AddCircle(center, 66.0f, IM_COL32(236, 240, 245, 116), 72, 1.7f);
-    drawList->AddCircle(center, 4.0f, IM_COL32(238, 242, 247, 210), 16, 1.5f);
+    drawList->AddCircle(center, 54.f * scale, IM_COL32(218, 229, 242, 92), 64, 1.2f * scale);
 
-    const auto ellipsis = ImGui::CalcTextSize("...");
-    const ImVec2 kViewportNavOptionsButtonSize{std::max(28.f, ellipsis.x + 14.f),
-                                              std::max(24.f, ellipsis.y + 6.f)};
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {5.f, 2.f});
-    ImGui::SetCursorScreenPos(
-        ImVec2(origin.x + widgetSize.x - kViewportNavOptionsButtonSize.x -
-                   8.0f,
-               origin.y + 8.0f));
-    if (ImGui::Button("...##viewport-nav-options-button",
-                      kViewportNavOptionsButtonSize)) {
-      ImGui::OpenPopup("##viewport-nav-options");
-    }
-    ShowItemTooltip("Navigation options");
-    if (ImGui::BeginPopup("##viewport-nav-options")) {
-      ImGui::TextDisabled("%s", orthographic ? "Orthographic" : "Perspective");
-      if (ImGui::Selectable(orthographic ? "Perspective" : "Orthographic") &&
-          toggleProjectionMode) {
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {8.f * scale, 4.f * scale});
+    ImGui::SetCursorScreenPos({origin.x + 6.f * scale, origin.y});
+    ImGui::SetNextItemWidth(widgetSize.x - 12.f * scale);
+    if (ImGui::BeginCombo("##viewport-camera", orthographic ? "Orthographic" : "Perspective")) {
+      if (ImGui::Selectable("Perspective", !orthographic) && orthographic && toggleProjectionMode)
         toggleProjectionMode();
-      }
-      ImGui::EndPopup();
+      if (ImGui::Selectable("Orthographic", orthographic) && !orthographic && toggleProjectionMode)
+        toggleProjectionMode();
+      ImGui::SeparatorText("Direction");
+      constexpr std::array directions{
+          std::pair{"Top", CameraViewPreset::Top}, std::pair{"Bottom", CameraViewPreset::Bottom},
+          std::pair{"Front", CameraViewPreset::Front}, std::pair{"Back", CameraViewPreset::Back},
+          std::pair{"Left", CameraViewPreset::Left}, std::pair{"Right", CameraViewPreset::Right}};
+      for (const auto& [label, preset] : directions)
+        if (ImGui::Selectable(label) && setViewPreset)
+          setViewPreset(preset);
+      ImGui::EndCombo();
     }
     ImGui::PopStyleVar();
 
     for (const auto &endpoint : endpoints) {
-      drawList->AddLine(center, endpoint.position, endpoint.color, 2.2f);
+      drawList->AddLine(center, endpoint.position, endpoint.color, 1.4f * scale);
     }
 
     const auto projectCubePoint = [&](const glm::vec3 &point) {
-      constexpr float kCubeScale = 21.0f;
+      const float kCubeScale = 18.f * scale;
       const float depth = glm::dot(point, forward);
       const float projectionScale =
           orthographic ? 1.0f
@@ -5176,19 +5226,23 @@ void GuiManager::drawViewportNavigationOverlay(
         return static_cast<int>(std::clamp(value * shade, 0.0f, 255.0f));
       };
       const ImU32 fill =
-          IM_COL32(channel(118.0f), channel(128.0f), channel(142.0f), 226);
+          IM_COL32(channel(45.f), channel(57.f), channel(73.f), 246);
       drawList->AddQuadFilled(points[0], points[1], points[2], points[3], fill);
       drawList->AddQuad(points[0], points[1], points[2], points[3],
-                        IM_COL32(232, 236, 242, 225), 1.2f);
+                        IM_COL32(171, 195, 223, 210), 1.2f);
 
-      const ImVec2 textSize = ImGui::CalcTextSize(face.label);
-      drawList->AddText(ImVec2(faceCenter.x - textSize.x * 0.5f,
-                               faceCenter.y - textSize.y * 0.5f),
-                        IM_COL32(42, 47, 56, 235), face.label);
+      if (face.visibility == closestFaceVisibility) {
+        const float labelSize = ImGui::GetFontSize() * .8f;
+        auto* font = ImGui::GetFont();
+        const ImVec2 textSize = font->CalcTextSizeA(labelSize, std::numeric_limits<float>::max(), 0.f, face.label);
+        drawList->AddText(font, labelSize,
+                          {faceCenter.x - textSize.x * .5f, faceCenter.y - textSize.y * .5f},
+                          ImGui::GetColorU32(ImGuiCol_Text), face.label);
+      }
     }
 
     for (auto &endpoint : endpoints) {
-      const float hitRadius = endpoint.radius + 5.0f;
+      const float hitRadius = endpoint.radius + 4.f * scale;
       ImGui::SetCursorScreenPos(ImVec2(endpoint.position.x - hitRadius,
                                        endpoint.position.y - hitRadius));
       ImGui::InvisibleButton(endpoint.id,
@@ -5254,9 +5308,11 @@ void GuiManager::drawSceneControls(
         &applyMeshTransform,
     const std::function<void(uint32_t, bool)> &setSceneNodeSelectable,
     const std::function<void(uint32_t, bool)> &setSceneNodeHoverable,
-    const GltfInspectorSource& gltfSource, std::string_view activeModelPath, bool startCollapsed) {
+    const GltfInspectorSource& gltfSource, std::string_view activeModelPath, bool startHidden) {
   if (!initialized_)
     return;
+  if (!sceneControlsVisible_)
+    sceneControlsVisible_ = !startHidden;
 
   // The Scene Controls window and BIM tree can both be closed during a model
   // publication. Retire stale browser data before those drawing gates.
@@ -5324,8 +5380,8 @@ void GuiManager::drawSceneControls(
       ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("View")) {
-      if (ImGui::MenuItem("Scene controls", nullptr, sceneControlsExpanded_))
-        expandControls = !sceneControlsExpanded_;
+      if (ImGui::MenuItem("Scene controls", nullptr, *sceneControlsVisible_))
+        expandControls = !*sceneControlsVisible_;
       if (ImGui::MenuItem("Scene hierarchy")) navigate(ControlsSection::Hierarchy);
       if (ImGui::MenuItem("Selected object")) navigate(ControlsSection::Selection);
       if (ImGui::MenuItem("Materials")) navigate(ControlsSection::Material);
@@ -5351,15 +5407,16 @@ void GuiManager::drawSceneControls(
 
     const auto divider = activeModelPath.find_last_of("/\\");
     const auto modelName = divider == std::string_view::npos ? activeModelPath : activeModelPath.substr(divider + 1);
-    const std::string technique{renderer::renderTechniqueDisplayName(activeRenderEngine_)};
-    const std::string heading = modelName.empty() ? technique : std::string(modelName) + "  /  " + technique;
-    const auto right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x;
-    const auto width = ImGui::CalcTextSize(heading.c_str()).x;
-    if (right - width > ImGui::GetCursorPosX() + ImGui::GetStyle().ItemSpacing.x) {
-      ImGui::SameLine(right - width);
-      ImGui::TextDisabled("%s", heading.c_str());
-      if (!activeModelPath.empty() && ImGui::IsItemHovered())
-        ImGui::SetTooltip("%.*s", static_cast<int>(activeModelPath.size()), activeModelPath.data());
+    if (!modelName.empty()) {
+      const auto spacing = ImGui::GetStyle().ItemSpacing.x;
+      const auto right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - spacing;
+      const auto width = ImGui::CalcTextSize(modelName.data(), modelName.data() + modelName.size()).x;
+      if (right - width > ImGui::GetCursorPosX() + spacing) {
+        ImGui::SameLine(right - width);
+        ImGui::Text("%.*s", static_cast<int>(modelName.size()), modelName.data());
+        if (ImGui::IsItemHovered())
+          ShowWrappedTooltip(activeModelPath);
+      }
     }
     ImGui::EndMainMenuBar();
   }
@@ -5379,6 +5436,13 @@ void GuiManager::drawSceneControls(
     drawRendererTelemetryWindow();
   };
 
+  if (expandControls)
+    sceneControlsVisible_ = *expandControls;
+  if (!*sceneControlsVisible_) {
+    drawTelemetry();
+    return;
+  }
+
   const ImGuiViewport *viewport = ImGui::GetMainViewport();
   const glm::vec2 workPosition{viewport->WorkPos.x, viewport->WorkPos.y};
   const glm::vec2 workSize{viewport->WorkSize.x, viewport->WorkSize.y};
@@ -5395,15 +5459,10 @@ void GuiManager::drawSceneControls(
                            ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSizeConstraints(ImVec2(minimum.x, minimum.y),
                                      ImVec2(limits.size.x, limits.size.y));
-  if (expandControls) {
-    ImGui::SetNextWindowCollapsed(!*expandControls);
-    if (*expandControls) ImGui::SetNextWindowFocus();
-  } else if (startCollapsed) {
-    ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
-  }
-  const bool controlsVisible = ImGui::Begin("Scene Controls", nullptr,
-                                           ImGuiWindowFlags_MenuBar);
-  sceneControlsExpanded_ = !ImGui::IsWindowCollapsed();
+  ImGui::SetNextWindowCollapsed(false);
+  if (expandControls.value_or(false)) ImGui::SetNextWindowFocus();
+  const bool controlsVisible = ImGui::Begin("Scene Controls", &*sceneControlsVisible_,
+                                           ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_NoCollapse);
   const ImVec2 position = ImGui::GetWindowPos();
   const ImVec2 size = ImGui::GetWindowSize();
   const GuiPanelBounds constrained = constrainGuiPanelToWorkArea(
@@ -9685,11 +9744,6 @@ void GuiManager::drawSceneControls(
   xmp.drawSelection(sceneGraph, selectedMeshNode, bimInspection.hasSelection);
   sectionAnchor(ControlsSection::Material);
   drawMaterialInspector(gltfSource.archiveImages);
-
-  if (!statusMessage_.empty()) {
-    const std::string statusText = WrapLongPathForImGui(statusMessage_);
-    ImGui::TextWrapped("%s", statusText.c_str());
-  }
 
   if (!environmentStatus_.empty()) {
     ImGui::Separator();

@@ -9461,7 +9461,8 @@ void RendererFrontend::presentSceneControls() {
           &gltfSceneManager->animationSource(), gltfSceneManager->authoredMaterialResources().images,
           gltfSceneManager->generationEpoch()} : container::ui::GltfInspectorSource{},
       activeAuxiliaryModelPath_.empty() ? activePrimaryModelPath_ : activeAuxiliaryModelPath_,
-      !svc_.config.liveRobotSensorPath.empty());
+      !svc_.config.liveRobotSensorPath.empty() || svc_.config.bimTwinReplay ||
+          !svc_.config.bimTwinFollowPath.empty());
 
   processLightEditRequests();
   processMaterialEditRequests();
@@ -9603,7 +9604,8 @@ void RendererFrontend::presentSceneControls() {
       },
       [this](bool snapEnabled) {
         interactionController_.setTransformSnapEnabled(snapEnabled);
-      }, sensorSidebarWidth);
+      });
+  subs_.guiManager->drawEditorStatusBar();
 
   syncCameraSelectionPivotOverride();
   container::ui::ViewportNavigationState navigationState{};

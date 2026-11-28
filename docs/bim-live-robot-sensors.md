@@ -6,11 +6,12 @@ and robot motion from the latest camera tick. LiDAR appears when a scan was
 sampled at the same tick. The viewport shows the robot's base position, heading,
 and the first 3 m of the camera viewing volume when the active BIM source
 matches the sensor feed.
-Expand **Scene Controls** whenever you need to edit the model or rendering
-settings. It opens collapsed in this workspace to leave room for the scene.
-Use the menu bar to open a model, find scene tools, or change render mode.
-The viewport toolbar keeps selection and transform tools visible. Open
-**Options** for coordinate space, axis constraints, navigation, and snapping.
+Use **Inspector** to show or hide Scene Controls. The workspace starts with
+the inspector hidden to leave room for the model. Use the menu bar to open a
+model, find scene tools, or change render mode. The command bar holds the
+selection and transform tools. Open **Tool settings** for coordinate space,
+axis constraints, navigation, and snapping. The camera menu next to the
+orientation cube switches projection and selects top, bottom, and side views.
 
 ## Run the inspection-room demo
 
@@ -50,8 +51,10 @@ sample or depth in metres. A checkerboard in the RGB preview marks pixels
 where the simulated camera ray returned no surface. The raw sensor sample is
 preserved. Colors come from authored materials sampled on the simulator's
 collision geometry. Viewport lighting has its own rendering pipeline.
+Use **Range** to adjust the depth preview scale. **Use calibrated range** restores
+the camera calibration limits.
 
 **Pause view** holds the displayed sample while the simulator continues.
 **Resume live** jumps to the latest sample. **Scene overlay** hides or restores
 the robot pose and camera volume. The panel keeps the last complete sample
-when updates stop and labels the feed as stopped.
+when updates stop and marks the feed as stale.

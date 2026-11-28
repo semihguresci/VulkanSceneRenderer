@@ -9,6 +9,7 @@
 #include "Container/utility/SwapChainManager.h"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <imgui_impl_vulkan.h>
 #include <nlohmann/json.hpp>
 
@@ -32,9 +33,16 @@ using namespace std::chrono_literals;
 
 constexpr auto pollInterval = 125ms;
 constexpr auto lateAfter = 1500ms;
-constexpr ImVec4 liveColor{0.43f, 0.86f, 0.74f, 1.f};
-constexpr ImVec4 warningColor{1.f, 0.72f, 0.40f, 1.f};
-constexpr ImVec4 skyColor{0.55f, 0.73f, 1.f, 1.f};
+
+ImVec4 sensorColor(uint32_t rgb, bool linearOutput) {
+  const auto channel = [rgb, linearOutput](unsigned shift) {
+    const float value = float((rgb >> shift) & 0xffu) / 255.f;
+    if (!linearOutput)
+      return value;
+    return value <= .04045f ? value / 12.92f : std::pow((value + .055f) / 1.055f, 2.4f);
+  };
+  return {channel(16), channel(8), channel(0), 1.f};
+}
 
 struct SnapshotRead {
   std::optional<FileTime> time;
@@ -75,7 +83,13 @@ bool matchesModel(const BimManager* model, const Frame& frame) {
 float sensorPanelWidth() {
   const auto scale = ImGui::GetStyle().FontScaleDpi;
   const auto width = ImGui::GetMainViewport()->WorkSize.x;
-  return std::min(std::clamp(width * .31f, 318.f * scale, 435.f * scale), width * .49f);
+  return std::min(std::clamp(width * .32f, 290.f * scale, 395.f * scale), width * .47f);
+}
+
+float depthLimit(const Frame& frame, float manualLimit) {
+  const auto far = static_cast<float>(frame.farMeters);
+  const auto near = std::nextafter(static_cast<float>(frame.nearMeters), far);
+  return manualLimit > 0.f ? std::clamp(manualLimit, near, far) : far;
 }
 
 void drawSensorImage(VkDescriptorSet descriptor, const Frame& frame, bool depth, float width, float maxHeight) {
@@ -128,12 +142,8 @@ void drawDepthLegend(const Frame& frame, float uploadedRange, bool linearOutput)
   const auto& palette = robotics::liveRobotDepthPalette;
   const float segment = available / float(palette.size() - 1);
   const auto color = [linearOutput](const auto& stop) {
-    const auto channel = [linearOutput](uint8_t component) {
-      const float value = float(component) / 255.f;
-      if (!linearOutput) return value;
-      return value <= .04045f ? value / 12.92f : std::pow((value + .055f) / 1.055f, 2.4f);
-    };
-    return ImGui::ColorConvertFloat4ToU32({channel(stop[0]), channel(stop[1]), channel(stop[2]), 1.f});
+    const auto rgb = (uint32_t(stop[0]) << 16) | (uint32_t(stop[1]) << 8) | uint32_t(stop[2]);
+    return ImGui::ColorConvertFloat4ToU32(sensorColor(rgb, linearOutput));
   };
   auto* draw = ImGui::GetWindowDrawList();
   const auto labelColor = ImGui::GetColorU32(ImGuiCol_TextDisabled);
@@ -149,33 +159,45 @@ void drawDepthLegend(const Frame& frame, float uploadedRange, bool linearOutput)
   ImGui::Dummy({width, rowHeight});
 }
 
-void drawFeedHeader(const Frame& frame, bool paused, bool stale) {
-  const auto color = stale || paused ? warningColor : liveColor;
-  const char* status = paused ? "Paused" : stale ? "Feed stopped" : "Live";
-  char clockLabel[64];
-  std::snprintf(clockLabel, sizeof clockLabel, "%.2f s  |  Tick %llu",
-                double(frame.tick) / frame.ticksPerSecond, static_cast<unsigned long long>(frame.tick));
-  const float width = ImGui::GetContentRegionAvail().x;
-  const float gap = ImGui::GetStyle().ItemSpacing.x;
+void drawFeedHeader(const Frame* frame, bool paused, bool stale, bool failed, bool linearOutput) {
+  const char* status = failed ? "Feed issue" : !frame ? "Waiting" : paused ? "Paused" : stale ? "Stale" : "Live";
+  const auto color = sensorColor((failed || (frame && (stale || paused))) ? 0xF2BC7B : frame ? 0x79D4B8 : 0x8BB9F6,
+                                 linearOutput);
+  const auto width = ImGui::GetContentRegionAvail().x;
+  const auto gap = ImGui::GetStyle().ItemSpacing.x;
+  ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.18f);
+  ImGui::TextUnformatted("Robot Sensors");
+  const float titleWidth = ImGui::GetItemRectSize().x;
+  ImGui::PopFont();
   const float statusWidth = ImGui::CalcTextSize(status).x;
-  const float robotWidth = ImGui::CalcTextSize(frame.robotId.c_str()).x;
-  const float clockWidth = ImGui::CalcTextSize(clockLabel).x;
-  ImGui::TextColored(color, "%s", status);
-  if (paused && ImGui::IsItemHovered())
-    ImGui::SetTooltip("%s", stale ? "View paused and sensor feed stopped" : "View paused on the displayed frame");
-  if (statusWidth + robotWidth + clockWidth + 2.f * gap <= width) {
+  if (titleWidth + statusWidth + gap <= width) {
     ImGui::SameLine();
-    ImGui::TextDisabled("%s", frame.robotId.c_str());
+    const float extra = std::max(0.f, ImGui::GetContentRegionAvail().x - statusWidth);
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + extra);
+  }
+  ImGui::TextColored(color, "%s", status);
+  if (frame && ImGui::IsItemHovered()) {
+    if (paused)
+      ImGui::SetTooltip("%s", stale ? "View paused. The sensor feed has stopped updating." :
+                                     "View paused on the displayed frame.");
+    else if (stale)
+      ImGui::SetTooltip("The latest sensor frame is still shown.");
+  }
+  if (!frame)
+    return;
+  char clockLabel[64];
+  std::snprintf(clockLabel, sizeof clockLabel, "%.2f s", double(frame->tick) / frame->ticksPerSecond);
+  const float robotWidth = ImGui::CalcTextSize(frame->robotId.c_str()).x;
+  const float clockWidth = ImGui::CalcTextSize(clockLabel).x;
+  ImGui::TextWrapped("%s", frame->robotId.c_str());
+  if (robotWidth + clockWidth + gap <= width) {
     ImGui::SameLine();
     const float extra = std::max(0.f, ImGui::GetContentRegionAvail().x - clockWidth);
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + extra);
-    ImGui::TextDisabled("%s", clockLabel);
-  } else {
-    if (statusWidth + robotWidth + gap <= width)
-      ImGui::SameLine();
-    ImGui::TextWrapped("%s", frame.robotId.c_str());
-    ImGui::TextDisabled("%s", clockLabel);
   }
+  ImGui::TextDisabled("%s", clockLabel);
+  if (ImGui::IsItemHovered())
+    ImGui::SetTooltip("Simulation tick %llu", static_cast<unsigned long long>(frame->tick));
 }
 
 void drawMotion(const Frame& frame) {
@@ -199,7 +221,7 @@ void drawMotion(const Frame& frame) {
   }
 }
 
-void drawLidar(const Frame& frame) {
+void drawLidar(const Frame& frame, bool compact, bool linearOutput) {
   if (frame.lidarRangesMeters.empty()) {
     ImGui::TextDisabled("No scan on this camera tick");
     return;
@@ -207,7 +229,7 @@ void drawLidar(const Frame& frame) {
   const ImVec2 start = ImGui::GetCursorScreenPos();
   const float width = ImGui::GetContentRegionAvail().x;
   const float lineHeight = ImGui::GetTextLineHeight();
-  const float height = lineHeight * 4.6f;
+  const float height = lineHeight * (compact ? 4.2f : 4.8f);
   if (width <= 0.f)
     return;
   const ImVec2 end{start.x + width, start.y + height};
@@ -219,6 +241,8 @@ void drawLidar(const Frame& frame) {
   const float plotX = roomForSummary ? start.x + width - radius - padding.x * 2.f : start.x + width * .5f;
   const ImVec2 center{plotX, start.y + height * .5f};
   constexpr float range = 5.f;
+  const auto returnColor = ImGui::ColorConvertFloat4ToU32(sensorColor(0x79D4B8, linearOutput));
+  const float scale = ImGui::GetStyle().FontScaleDpi;
   draw->AddCircle(center, radius, ImGui::GetColorU32(ImGuiCol_TextDisabled));
   draw->AddCircle(center, radius * .5f, ImGui::GetColorU32(ImGuiCol_Border));
   draw->AddLine({center.x, center.y - radius}, {center.x, center.y + radius}, ImGui::GetColorU32(ImGuiCol_Border));
@@ -234,10 +258,10 @@ void drawLidar(const Frame& frame) {
     const double angle = frame.lidarAngleMinRadians + double(index) * frame.lidarAngleIncrementRadians;
     const auto distance = metres / range * radius;
     draw->AddCircleFilled({center.x - distance * float(std::sin(angle)),
-                           center.y - distance * float(std::cos(angle))}, 1.6f, IM_COL32(88, 226, 204, 255));
+                           center.y - distance * float(std::cos(angle))}, 1.6f * scale, returnColor);
   }
-  draw->AddTriangleFilled({center.x, center.y - 5}, {center.x - 4, center.y + 3},
-                          {center.x + 4, center.y + 3}, IM_COL32(183, 209, 231, 255));
+  draw->AddTriangleFilled({center.x, center.y - 5.f * scale}, {center.x - 4.f * scale, center.y + 3.f * scale},
+                          {center.x + 4.f * scale, center.y + 3.f * scale}, ImGui::GetColorU32(ImGuiCol_Text));
   const ImVec2 summary{start.x + padding.x, start.y + padding.y};
   const auto muted = ImGui::GetColorU32(ImGuiCol_TextDisabled);
   if (roomForSummary) {
@@ -272,9 +296,8 @@ struct RendererFrontend::LiveRobotSensorState {
   std::string readError, uploadError;
   bool paused{false};
   bool overlay{true};
-  bool collapsed{false};
   int cameraMode{0};
-  float depthRange{5.f};
+  float manualDepthRange{};
   float uploadedDepthRange{};
   VkFormat uploadedFormat{VK_FORMAT_UNDEFINED};
   size_t missingPixels{};
@@ -327,10 +350,13 @@ void RendererFrontend::processLiveRobotSensors() {
   }
 
   const auto requested = state.paused && state.shown ? state.shown : state.latest;
+  if (!requested)
+    return;
+  const auto requestedDepthRange = depthLimit(*requested, state.manualDepthRange);
   const auto format = svc_.swapChainManager.needsShaderSrgbEncoding()
       ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R8G8B8A8_SRGB;
-  if (!requested || now < state.uploadAgain ||
-      (state.descriptors[0] && state.shown == requested && state.uploadedDepthRange == state.depthRange &&
+  if (now < state.uploadAgain ||
+      (state.descriptors[0] && state.shown == requested && state.uploadedDepthRange == requestedDepthRange &&
        state.uploadedFormat == format))
     return;
   state.uploadAgain = now + pollInterval;
@@ -338,7 +364,7 @@ void RendererFrontend::processLiveRobotSensors() {
   std::array<material::TextureResource, 2> textures{};
   try {
     const auto rgb = robotics::liveRobotRgbPreviewRgba(*requested);
-    const auto depth = robotics::liveRobotDepthRgba(*requested, state.depthRange);
+    const auto depth = robotics::liveRobotDepthRgba(*requested, requestedDepthRange);
     auto batch = svc_.allocationManager.beginTextureAllocationBatch();
     const std::array<std::span<const uint8_t>, 2> images{rgb, depth};
     for (size_t index = 0; index < images.size(); ++index) {
@@ -357,7 +383,7 @@ void RendererFrontend::processLiveRobotSensors() {
     state.textures = std::move(textures);
     state.lease = std::move(lease);
     state.shown = requested;
-    state.uploadedDepthRange = state.depthRange;
+    state.uploadedDepthRange = requestedDepthRange;
     state.uploadedFormat = format;
     state.missingPixels = static_cast<size_t>(std::ranges::count_if(requested->depthMeters,
         [](float value) { return !std::isfinite(value); }));
@@ -370,44 +396,54 @@ void RendererFrontend::processLiveRobotSensors() {
 }
 
 float RendererFrontend::liveRobotSidebarWidth() const {
-  if (svc_.config.liveRobotSensorPath.empty() || (liveRobotSensors_ && liveRobotSensors_->collapsed))
-    return 0.f;
-  return sensorPanelWidth() + 12.f * ImGui::GetStyle().FontScaleDpi;
+  return svc_.config.liveRobotSensorPath.empty() ? 0.f : sensorPanelWidth();
 }
 
 void RendererFrontend::drawLiveRobotSensors(float sidebarWidth) {
-  const auto scale = ImGui::GetStyle().FontScaleDpi;
-  if (!liveRobotSensors_)
+  if (!liveRobotSensors_ || sidebarWidth <= 0.f)
     return;
   auto& state = *liveRobotSensors_;
-  const auto& viewport = *ImGui::GetMainViewport();
-  const float margin = 8.f * scale;
-  ImGui::SetNextWindowPos({viewport.WorkPos.x + viewport.WorkSize.x - margin, viewport.WorkPos.y + margin},
-                          ImGuiCond_Always, {1.f, 0.f});
-  const float width = state.collapsed ? std::min(sensorPanelWidth(), 180.f * scale) : sidebarWidth - 12.f * scale;
-  ImGui::SetNextWindowSize({width, std::max(1.f, viewport.WorkSize.y - 2.f * margin)},
-                           ImGuiCond_Always);
+  const auto* viewport = static_cast<ImGuiViewportP*>(ImGui::GetMainViewport());
+  const ImRect work = viewport->GetBuildWorkRect();
+  const float height = std::max(1.f, work.GetHeight());
   const auto& style = ImGui::GetStyle();
-  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {style.ItemSpacing.x, style.ItemSpacing.y * .65f});
+  const bool compact = height < 620.f * style.FontScaleDpi;
+  const bool linearOutput = !svc_.swapChainManager.needsShaderSrgbEncoding();
+  const ImVec2 origin{work.Max.x - sidebarWidth, work.Min.y};
+  ImGui::SetNextWindowPos(origin, ImGuiCond_Always);
+  ImGui::SetNextWindowSize({sidebarWidth, height}, ImGuiCond_Always);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                      {style.WindowPadding.x, style.WindowPadding.y * (compact ? .65f : 1.f)});
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {style.ItemSpacing.x, style.ItemSpacing.y * (compact ? .45f : .85f)});
   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {style.FramePadding.x, style.FramePadding.y * .75f});
   ImGui::PushStyleVar(ImGuiStyleVar_SeparatorTextPadding,
-                      {style.SeparatorTextPadding.x, style.SeparatorTextPadding.y * .6f});
+                      {style.SeparatorTextPadding.x, style.SeparatorTextPadding.y * (compact ? .40f : .85f)});
+  auto panelColor = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
+  panelColor.w = 1.f;
+  ImGui::PushStyleColor(ImGuiCol_WindowBg, panelColor);
   const bool visible = ImGui::Begin("Robot Sensors", nullptr, ImGuiWindowFlags_NoMove |
-                                   ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings);
-  state.collapsed = ImGui::IsWindowCollapsed();
+                                   ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse);
   if (visible) {
-    const auto now = Clock::now();
+    auto* draw = ImGui::GetWindowDrawList();
+    const ImVec2 end{work.Max.x, work.Max.y};
+    draw->PushClipRect(origin, end);
+    draw->AddLine({origin.x + .5f, origin.y}, {origin.x + .5f, end.y}, ImGui::GetColorU32(ImGuiCol_Border));
+    draw->PopClipRect();
     const auto* frame = state.shown.get();
+    drawFeedHeader(frame, state.paused, state.stale(Clock::now()),
+                   !state.readError.empty() || !state.uploadError.empty(), linearOutput);
     if (!frame) {
-      ImGui::TextColored(skyColor, "Waiting for sensor data");
       ImGui::TextWrapped("Start the sensor publisher to see the camera and robot telemetry.");
     } else {
-      const bool stale = state.stale(now);
-      drawFeedHeader(*frame, state.paused, stale);
-      ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
-      if (ImGui::Button(state.paused ? "Resume live" : "Pause view"))
-        state.paused = !state.paused;
+      ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(state.paused
+          ? ImGuiCol_ButtonActive : ImGuiCol_Button));
+      const bool togglePause = ImGui::Button(state.paused ? "Resume live" : "Pause view");
       ImGui::PopStyleColor();
+      if (togglePause)
+        state.paused = !state.paused;
       const float overlayWidth = ImGui::GetFrameHeight() + ImGui::CalcTextSize("Scene overlay").x +
                                  style.ItemInnerSpacing.x;
       const float actionEnd = ImGui::GetItemRectMax().x;
@@ -415,8 +451,11 @@ void RendererFrontend::drawLiveRobotSensors(float sidebarWidth) {
       if (actionEnd + style.ItemSpacing.x + overlayWidth <= contentEnd)
         ImGui::SameLine();
       ImGui::Checkbox("Scene overlay", &state.overlay);
-      if (!matchesModel(subs_.bimManager.get(), *frame))
-        ImGui::TextColored(warningColor, "Sensor source differs from this BIM model");
+      if (!matchesModel(subs_.bimManager.get(), *frame)) {
+        ImGui::PushTextWrapPos(0.f);
+        ImGui::TextColored(sensorColor(0xF2BC7B, linearOutput), "Sensor source differs from this BIM model");
+        ImGui::PopTextWrapPos();
+      }
 
       ImGui::SeparatorText("Simulated RGB-D");
       if (ImGui::IsItemHovered())
@@ -429,11 +468,28 @@ void RendererFrontend::drawLiveRobotSensors(float sidebarWidth) {
           state.cameraMode = index;
           ImGui::EndTabItem();
         }
+        if (state.cameraMode != 1 && ImGui::TabItemButton("Range", ImGuiTabItemFlags_Trailing))
+          ImGui::OpenPopup("Depth display");
+        if (ImGui::BeginPopup("Depth display")) {
+          const auto far = static_cast<float>(frame->farMeters);
+          const auto near = std::nextafter(static_cast<float>(frame->nearMeters), far);
+          auto limit = depthLimit(*frame, state.manualDepthRange);
+          ImGui::SetNextItemWidth(148.f * style.FontScaleDpi);
+          if (ImGui::SliderFloat("Depth limit", &limit, near, far, "%.1f m",
+                                 ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic))
+            state.manualDepthRange = limit;
+          if (ImGui::Button("Use calibrated range")) {
+            state.manualDepthRange = 0.f;
+            ImGui::CloseCurrentPopup();
+          }
+          ImGui::EndPopup();
+        }
         ImGui::EndTabBar();
       }
       const bool imagesReady = state.descriptors[0] &&
                                svc_.allocationManager.textureImageMatches(state.textures[0]);
-      const float maxImageHeight = viewport.WorkSize.y * (state.cameraMode == 0 ? .22f : .25f);
+      const float maxImageHeight = height *
+          (state.cameraMode == 0 ? (compact ? .17f : .24f) : (compact ? .26f : .34f));
       if (imagesReady && state.cameraMode == 0) {
         if (ImGui::BeginTable("Paired camera images", 2, ImGuiTableFlags_SizingStretchSame)) {
           ImGui::TableNextColumn();
@@ -453,28 +509,18 @@ void RendererFrontend::drawLiveRobotSensors(float sidebarWidth) {
         ImGui::TextDisabled("Checkerboard marks no surface return");
         ImGui::PopTextWrapPos();
       }
-      if (state.cameraMode != 1) {
-        if (imagesReady)
-          drawDepthLegend(*frame, state.uploadedDepthRange,
-                          !svc_.swapChainManager.needsShaderSrgbEncoding());
-        const float calibratedNear = static_cast<float>(frame->nearMeters);
-        const float calibratedFar = static_cast<float>(frame->farMeters);
-        const float far = calibratedNear < 30.f ? std::min(30.f, calibratedFar) : calibratedFar;
-        const float near = std::min(far, std::max(.5f, std::nextafter(calibratedNear, far)));
-        state.depthRange = std::clamp(state.depthRange, near, far);
-        ImGui::SetNextItemWidth(std::min(148.f * scale, ImGui::GetContentRegionAvail().x * .55f));
-        ImGui::SliderFloat("Depth limit", &state.depthRange, near, far, "%.1f m");
-      }
+      if (state.cameraMode != 1 && imagesReady)
+        drawDepthLegend(*frame, state.uploadedDepthRange, linearOutput);
 
       ImGui::SeparatorText("Motion");
       drawMotion(*frame);
       if (frame->contact) {
-        ImGui::TextColored(warningColor, "Contact");
+        ImGui::TextColored(sensorColor(0xF2BC7B, linearOutput), "Contact");
         ImGui::SameLine();
         ImGui::TextWrapped("%s", frame->contact->c_str());
       }
       ImGui::SeparatorText("LiDAR");
-      drawLidar(*frame);
+      drawLidar(*frame, compact, linearOutput);
     }
     if (!state.readError.empty())
       ImGui::TextWrapped("Sensor update unavailable: %s", state.readError.c_str());
@@ -482,7 +528,8 @@ void RendererFrontend::drawLiveRobotSensors(float sidebarWidth) {
       ImGui::TextWrapped("Camera display unavailable: %s", state.uploadError.c_str());
   }
   ImGui::End();
-  ImGui::PopStyleVar(3);
+  ImGui::PopStyleColor();
+  ImGui::PopStyleVar(6);
 }
 
 void RendererFrontend::drawLiveRobotOverlay() {
