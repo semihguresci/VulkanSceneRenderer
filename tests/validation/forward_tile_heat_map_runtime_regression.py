@@ -92,7 +92,10 @@ def run_lane(renderer, output, model, lane, technique, mode, switch, report, *, 
     directory.mkdir()
     target, sequence = directory / "viewport.png", directory / "events.json"
     stdout, stderr = directory / "stdout.log", directory / "stderr.log"
-    frames = write_sequence(sequence, switch)
+    reject_on_start = technique == FORWARD and DISPLAY_MODES[mode] == DISPLAY_MODES[HEAT_MAP]
+    frames = [4] if reject_on_start else write_sequence(sequence, switch)
+    capture_timing = (["--capture-frame", str(frames[-1])] if reject_on_start
+                      else ["--capture-sequence", str(sequence)])
     width, height = OVERVIEW_EXTENT
     command = [str(renderer), "--model", str(model), "--import-scale", "1", "--hidden", "--no-ui", "--validation",
                "--width", str(width), "--height", str(height), "--msaa", "1", "--no-taa", "--no-bloom",
@@ -101,7 +104,7 @@ def run_lane(renderer, output, model, lane, technique, mode, switch, report, *, 
                "--sky", "plain", "--sky-horizon", "0", "0", "0", "--environment-intensity", "0",
                "--directional-intensity", "2", "--directional-direction", "-.3", "-.2", "-1", "--bounce-intensity", "0",
                "--tone-map", "neutral", "--exposure", "1", "--fixed-dt", ".016666667", "--screenshot-viewport",
-               "--capture-sequence", str(sequence), "--screenshot", str(target)]
+               *capture_timing, "--screenshot", str(target)]
     row = report["lanes"][lane] = dict(command=command, stdout=str(stdout), stderr=str(stderr), captures=[])
     if generate_only:
         return
@@ -114,7 +117,6 @@ def run_lane(renderer, output, model, lane, technique, mode, switch, report, *, 
     messages = stdout.read_text(encoding="utf-8", errors="replace") + stderr.read_text(encoding="utf-8", errors="replace")
     require(not validation_log_error(messages), f"Vulkan validation error in {directory}")
 
-    reject_on_start = technique == FORWARD and DISPLAY_MODES[mode] == DISPLAY_MODES[HEAT_MAP]
     if reject_on_start or switch:
         check_rejection(stderr, process.returncode, mode)
     if not reject_on_start:
