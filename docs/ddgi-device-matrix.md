@@ -76,7 +76,10 @@ and capture adapter matches. Keep the other files alongside it.
   the nine-sheet traversal limit, and thick glass measure blocked light.
 - `timing/performance-results.json` contains raw samples and launch settings.
   `timing/timing-summary.json` records medians, percentiles, memory totals,
-  and paired lighting comparisons. Timing captures require validation off.
+  and paired lighting comparisons. Each timing capture must match the pass sum
+  of a retired GPU submission. Timing serials must advance within each launch,
+  and the result latency must fit within the settling interval. Timing captures
+  require validation off.
 
 A test with skipped cases carries those cases and their reasons. Mixed coverage
 is marked `partial`. If native DDGI is unavailable, Forward and Deferred must
