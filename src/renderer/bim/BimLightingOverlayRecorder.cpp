@@ -360,7 +360,8 @@ BimLightingOverlayPlan buildBimLightingOverlayFramePlan(
 }
 
 bool recordBimLightingOverlayCommands(
-    VkCommandBuffer cmd, const BimLightingOverlayRecordInputs &inputs) {
+    VkCommandBuffer cmd, const BimLightingOverlayRecordInputs &inputs,
+    bool *floorPlanRecorded) {
   if (!hasRequiredInputs(inputs)) {
     return false;
   }
@@ -377,8 +378,11 @@ bool recordBimLightingOverlayCommands(
         drawStyleOverlayRoutes(cmd, plan.curveStyle, inputs, pushConstants);
   }
 
-  recorded |= drawOverlayPlan(cmd, inputs.bim, plan.floorPlan, false, inputs,
-                              pushConstants);
+  const bool recordedFloorPlan = drawOverlayPlan(
+      cmd, inputs.bim, plan.floorPlan, false, inputs, pushConstants);
+  if (floorPlanRecorded != nullptr)
+    *floorPlanRecorded = recordedFloorPlan;
+  recorded |= recordedFloorPlan;
   recorded |= drawOverlayPlan(cmd, inputs.coordinationMarkers,
                               plan.coordinationIssueMarkers, true, inputs,
                               pushConstants);
@@ -419,7 +423,7 @@ namespace {
 
 bool recordBimLightingOverlayFramePlanCommands(
     VkCommandBuffer cmd, const BimLightingOverlayFrameRecordInputs &inputs,
-    const BimLightingOverlayPlan &plan) {
+    const BimLightingOverlayPlan &plan, bool *floorPlanRecorded = nullptr) {
   if (cmd == VK_NULL_HANDLE) {
     return false;
   }
@@ -439,7 +443,8 @@ bool recordBimLightingOverlayFramePlanCommands(
             .debugOverlay = inputs.debugOverlay,
             .wireframeRasterModeSupported = inputs.wireframeRasterModeSupported,
             .wireframeWideLinesSupported = inputs.wireframeWideLinesSupported,
-            .lineListWideLinesSupported = inputs.lineListWideLinesSupported});
+            .lineListWideLinesSupported = inputs.lineListWideLinesSupported},
+      floorPlanRecorded);
 }
 
 } // namespace
@@ -596,7 +601,7 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
                                        bool useRasterLineWidth,
                                        const WireframePushConstants *pushConstants = nullptr) {
     if (!native || pipeline == VK_NULL_HANDLE)
-      return;
+      return false;
     // Insert display fragments at their own depth. In Deferred, the same
     // eligibility check also suppresses drawing them after reflections.
     const BimPrimitivePassPlan plan{
@@ -604,7 +609,7 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
         .opacity = sanitizeBimLightingOverlayOpacity(style.opacity),
         .primitiveSize = sanitizeBimLightingOverlayLineWidth(style.lineWidth),
         .cpuDrawSources = {commands}};
-    (void)recordBimPrimitivePassCommands(cmd, {
+    return recordBimPrimitivePassCommands(cmd, {
         .plan = &plan,
         .geometryReady = true,
         .depthPipeline = pipeline,
@@ -626,7 +631,9 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
       .opacity = floorPlan.opacity, .lineWidth = floorPlan.lineWidth};
   const auto floorPlanOit = sortedOverlayPipeline(
       floorPlanStyle, bimGeometry, bim.floorPlanDrawCommands, kBimFloorPlanOitPipeline);
-  recordSortedOverlay(floorPlanOit, floorPlanStyle, bimGeometry, bim.floorPlanDrawCommands, true);
+  if (recordSortedOverlay(floorPlanOit, floorPlanStyle, bimGeometry, bim.floorPlanDrawCommands, true) &&
+      p.screenshot.bimFloorPlanRecording)
+    *p.screenshot.bimFloorPlanRecording = FrameBimFloorPlanRecording::Oit;
 
   BimLightingOverlayFrameStyleState issueMarkerStyle{
       .enabled = markers.issueMarkersEnabled, .depthTest = markers.depthTest, .color = markers.issueColor,
@@ -816,8 +823,12 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
     sortHighlight(plan.nativeCurveSelection, kBimCurveSelectionOitPipeline);
     sortHighlight(plan.nativeCurveStrokeSelection, kBimCurveStrokeSelectionOitPipeline);
   }
-  if (display)
-    (void)recordBimLightingOverlayFramePlanCommands(cmd, overlay, plan);
+  if (display) {
+    bool floorPlanRecorded = false;
+    (void)recordBimLightingOverlayFramePlanCommands(cmd, overlay, plan, &floorPlanRecorded);
+    if (floorPlanRecorded && p.screenshot.bimFloorPlanRecording)
+      *p.screenshot.bimFloorPlanRecording = FrameBimFloorPlanRecording::SceneColor;
+  }
 }
 
 void recordBimPresentationFloorPlan(VkCommandBuffer cmd, const FrameRecordParams &p,
@@ -864,7 +875,7 @@ void recordBimPresentationFloorPlan(VkCommandBuffer cmd, const FrameRecordParams
 
   const glm::vec3 color = p.postProcess.encodeSrgbOutput
       ? glm::convertLinearToSRGB(style.color, 2.4f) : style.color;
-  (void)recordBimLightingOverlayFrameCommands(cmd, {
+  const bool floorPlanRecorded = recordBimLightingOverlayFrameCommands(cmd, {
       .bimGeometryReady = true,
       .framebufferExtent = extent,
       .floorPlan = {.enabled = true,
@@ -880,6 +891,8 @@ void recordBimPresentationFloorPlan(VkCommandBuffer cmd, const FrameRecordParams
       .wireframePushConstants = &pushConstants,
       .debugOverlay = debugOverlay,
       .lineListWideLinesSupported = p.debug.lineListWideLinesSupported});
+  if (floorPlanRecorded && p.screenshot.bimFloorPlanRecording)
+    *p.screenshot.bimFloorPlanRecording = FrameBimFloorPlanRecording::Presentation;
   if (overview)
     recordSceneViewportAndScissor(cmd, extent);
 }

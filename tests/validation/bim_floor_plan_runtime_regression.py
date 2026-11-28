@@ -323,7 +323,20 @@ def read_capture(image, frame, technique, *, extent=(WIDTH, HEIGHT)):
             "metadata": metadata, "decodedSha256": hashlib.sha256(pixels.tobytes()).hexdigest()}
 
 
-def check_floor_plan_telemetry(sample, style, *, storey=None, has_lines=True):
+def check_floor_plan_recording(sample, route):
+    state, metadata = sample["state"], sample["metadata"]
+    require(metadata["bim"] == state["bim"], "Image sidecar and CLI BIM telemetry disagree")
+    overlay = state["bim"]["floorPlan"]
+    pipeline = {"none": None, "oit": "bim-floor-plan-oit",
+                "scene-color": f"bim-floor-plan-{'depth' if overlay['depthTest'] else 'no-depth'}",
+                "presentation": f"bim-floor-plan-display-{'depth' if overlay['depthTest'] else 'no-depth'}"}[route]
+    require("recordedRoute" in overlay and "recordedPipeline" in overlay,
+            f"Missing submitted floor-plan recording telemetry: {sample['image']}, {overlay}")
+    require(overlay["recordedRoute"] == route and overlay["recordedPipeline"] == pipeline,
+            f"Expected recorded floor-plan route {route}/{pipeline}: {sample['image']}, {overlay}")
+
+
+def check_floor_plan_telemetry(sample, style, *, storey=None, has_lines=True, recorded_route=None):
     state, metadata = sample["state"], sample["metadata"]
     bim = state["bim"]
     require(metadata["bim"] == bim, "Image sidecar and CLI BIM telemetry disagree")
@@ -366,6 +379,20 @@ def check_floor_plan_telemetry(sample, style, *, storey=None, has_lines=True):
     pipeline = "bim-floor-plan-display" if route == "presentation-overlay" or overview_overlay else "bim-floor-plan"
     require(overlay["pipelineReady"] and overlay["pipeline"] ==
             f"{pipeline}-{'depth' if style['depthTest'] else 'no-depth'}", overlay)
+    if not overlay["enabled"] or image_route == "excluded-from-scene-linear":
+        recorded_route = "none"
+    elif recorded_route is None:
+        # The Depth diagnostic hides the ink in post-process after the legacy
+        # scene-color draw has already been submitted.
+        if route == "excluded-by-display-mode" and view_mode != 4:
+            recorded_route = "none"
+        else:
+            recorded_route = "presentation" if route == "presentation-overlay" or overview_overlay else "scene-color"
+    if recorded_route == "scene-color" and style["depthTest"] and view_mode in (0, 8):
+        active = {entry["name"] for entry in state["passes"] if entry["active"]}
+        require(not {"OitClear", "OitResolve"} <= active,
+                f"Legacy floor-plan fallback unexpectedly has eligible transparent work: {sample['image']}")
+    check_floor_plan_recording(sample, recorded_route)
 
 
 def record(renderer, model, output, technique, mode, report, *, comparison, generate_only, check_telemetry,
@@ -578,7 +605,8 @@ def check_lit_occlusion(samples):
         masks[label] = mask
         captures[label] = sample
         check_floor_plan_telemetry(sample, settings(enabled=enabled, elevation=SOURCE, depth=depth,
-                                                   color=LIT_OCCLUSION_COLOR))
+                                                   color=LIT_OCCLUSION_COLOR),
+                                   recorded_route="oit" if depth else None)
 
     require(any(any(sample["state"]["camera"]["jitterUv"]) for sample in samples),
             "The TAA case never applied projection jitter")
@@ -669,10 +697,9 @@ def check_depth_transparency(samples, evidence, *, mode="depth-transparency", de
         require(plan["requested"] == plan["enabled"] == (stage != "off")
                 and plan["depthTest"] == (stage != "no-depth") and plan["elevation"] == GROUND
                 and plan["drawCount"] > 0 and plan["pipelineReady"], plan)
-        if stage == "no-depth":
-            check_floor_plan_telemetry(sample, settings(color=LIT_OCCLUSION_COLOR))
-        elif stage in ("depth", "retained-depth"):
-            check_floor_plan_telemetry(sample, settings(depth=True, color=LIT_OCCLUSION_COLOR))
+        recorded_route = "none" if stage == "off" else "presentation" if stage == "no-depth" else "oit"
+        check_floor_plan_telemetry(sample, settings(enabled=stage != "off", depth=stage != "no-depth",
+                                                   color=LIT_OCCLUSION_COLOR), recorded_route=recorded_route)
         by_technique.setdefault(technique, {})[stage] = sample["pixels"].astype(np.int16)
 
     for technique, images in by_technique.items():
@@ -741,6 +768,7 @@ def check_depth_transparency_linear(samples):
         require(sample["frame"] == frame and sample["state"]["technique"] == technique
                 and plan["requested"] == (stage == "depth") and plan["depthTest"]
                 and metadata["bimFloorPlanImageRoute"] == "excluded-from-scene-linear", metadata)
+        check_floor_plan_recording(sample, "none")
     for off, depth in zip(samples[::2], samples[1::2], strict=True):
         technique = off["state"]["technique"]
         require(technique == depth["state"]["technique"] and float(off["pixels"].max()) > .01,

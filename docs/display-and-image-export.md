@@ -43,7 +43,11 @@ The filter is empty when viewing all storeys. `enabled` means the overlay
 was requested and the selected elevation has draw commands under that filter.
 Capture sequences can set `bimStoreyFilter` to an exact storey label or clear
 it with an empty string.
-`pipelineReady` indicates whether the selected pipeline is available.
+`pipeline` and `pipelineReady` describe the standard floor-plan pipeline for
+those settings and whether it is available. The captured frame's
+`recordedRoute` can be `scene-color`, `oit` (order-independent transparency),
+`presentation`, or `none`. `recordedPipeline` names the pipeline the
+submitted floor-plan commands used and is null when there were no such commands.
 `viewportRoute` identifies where the active view can show linework. Depth and
 other buffer-only views report `excluded-by-display-mode`. Overview can show
 linework in its Lit tile, and some diagnostics show it in grayscale.

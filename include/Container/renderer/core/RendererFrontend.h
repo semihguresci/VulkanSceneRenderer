@@ -130,6 +130,7 @@ class FrameResourceRegistry;
 class FrameRecorder;
 class FrameConcurrencyPolicy;
 struct FrameRecordParams;
+enum class FrameBimFloorPlanRecording;
 class FrameResourceManager;
 class GraphicsPipelineBuilder;
 class ShaderReloadCandidate;
@@ -354,6 +355,7 @@ private:
   [[nodiscard]] std::string_view effectiveBimStoreyFilter() const;
   void appendBimFloorPlanTelemetry(
       nlohmann::json &json, const FrameRecordParams *frame = nullptr) const;
+  void appendRecordedBimFloorPlanTelemetry(nlohmann::json &json) const;
   [[nodiscard]] container::gpu::ExposureSettings effectiveExposureSettings() const;
   std::optional<float> captureExposure_{};
   std::optional<UpscaleSelection> captureUpscaling_{};
@@ -988,6 +990,11 @@ private:
     std::vector<HostReadbackSlot> readbacks{};
   };
   ScreenshotState screenshot_{};
+  struct SubmittedBimFloorPlanRecording {
+    FrameBimFloorPlanRecording route{};
+    bool depthTest{};
+  };
+  SubmittedBimFloorPlanRecording submittedBimFloorPlanRecording_{};
   struct SceneDataReadbackSlot {
     VkDescriptorSet descriptorSet{VK_NULL_HANDLE};
     HostReadbackSlot readback{};
