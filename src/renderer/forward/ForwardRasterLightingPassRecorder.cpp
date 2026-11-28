@@ -636,16 +636,22 @@ bool hasForwardRasterNativePrimitiveDraws(const FrameRecordParams &p) {
   return hasNativePoints(p) || hasNativeCurves(p) || hasNativeCurveStrokes(p);
 }
 
+bool forwardRasterAllowsOit(const FrameRecordParams &p) {
+  return !p.debug.fullWireframe() &&
+         displayModeRecordsOit(static_cast<container::ui::GBufferViewMode>(p.debug.displayMode));
+}
+
 RenderPassReadiness
 checkForwardRasterLightingPassReadiness(const FrameRecordParams& p) {
   if (!hasAnyDraws(p) && !hasForwardRasterSkyInputs(p)) {
     return notNeeded();
   }
 
+  const bool oitAllowed = forwardRasterAllowsOit(p);
   const bool sceneOpaqueDraws = hasSceneOpaqueDraws(p);
-  const bool sceneTransparentDraws = hasSceneTransparentDraws(p);
+  const bool sceneTransparentDraws = oitAllowed && hasSceneTransparentDraws(p);
   const bool bimOpaqueDraws = hasBimOpaqueDraws(p.bim);
-  const bool bimTransparentDraws = hasBimTransparentDraws(p.bim);
+  const bool bimTransparentDraws = oitAllowed && hasBimTransparentDraws(p.bim);
   const bool sceneSelection = !p.screenshot.sceneLinear && hasDrawCommands(p.draws.selectedDrawCommands);
   const bool bimSelection = !p.screenshot.sceneLinear && hasDrawCommands(p.bim.draws.selectedDrawCommands);
   if (sceneSelection || bimSelection) {
@@ -774,7 +780,8 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
   }
   recordSceneViewportAndScissor(commandBuffer, transparentFramebuffer->extent);
 
-  if (!fullWireframe) {
+  const bool recordOit = oitActive && forwardRasterAllowsOit(p);
+  if (recordOit) {
     const auto layout = forwardRasterPipelineLayout(p, ForwardRasterPipelineLayoutId::Transparent);
     recordSceneTransparent(commandBuffer, p, layout, debugOverlay);
     recordBimSurface(
@@ -787,7 +794,7 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
   }
 
   recordForwardBimOverlays(commandBuffer, p, debugOverlay,
-      transparentFramebuffer->extent, oitActive && !fullWireframe
+      transparentFramebuffer->extent, recordOit
           ? forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit) : VK_NULL_HANDLE);
 
   (void)recordRenderPassEndCommands(commandBuffer);

@@ -4,6 +4,7 @@
 #include "Container/renderer/pipeline/PipelineRegistry.h"
 #include "Container/renderer/resources/FrameResourceRegistry.h"
 #include "Container/renderer/scene/DrawCommand.h"
+#include "Container/utility/GuiManager.h"
 #include "Container/utility/SceneData.h"
 
 #include <gtest/gtest.h>
@@ -365,8 +366,9 @@ TEST(ForwardRasterLightingPassRecorderTests,
 }
 
 TEST(ForwardRasterLightingPassRecorderTests,
-     ReadinessWithOpaqueBimOnlyDrawsDoesNotRequireOitDescriptorSet) {
+     OitBindingsAreRequiredOnlyForEligibleBimDraws) {
   std::vector<DrawCommand> opaqueBimDraws(1u);
+  std::vector<DrawCommand> transparentBimDraws(1u);
   FrameResourceRegistry resources;
   PipelineRegistry pipelines;
   container::gpu::BindlessPushConstants bindless{};
@@ -386,6 +388,17 @@ TEST(ForwardRasterLightingPassRecorderTests,
 
   EXPECT_TRUE(readiness.ready);
   EXPECT_EQ(readiness.skipReason, RenderPassSkipReason::None);
+
+  using Mode = container::ui::GBufferViewMode;
+  params.bim.draws.transparentDrawCommands = &transparentBimDraws;
+  params.debug.displayMode = static_cast<uint32_t>(Mode::ShadowCascades);
+  EXPECT_TRUE(checkForwardRasterLightingPassReadiness(params).ready);
+  for (Mode mode : {Mode::Lit, Mode::Overview, Mode::Transparency, Mode::Revealage,
+                    Mode::TemporalReactive}) {
+    params.debug.displayMode = static_cast<uint32_t>(mode);
+    EXPECT_EQ(checkForwardRasterLightingPassReadiness(params).blockingResource,
+              RenderResourceId::SceneColor);
+  }
 }
 
 TEST(ForwardRasterLightingPassRecorderTests,

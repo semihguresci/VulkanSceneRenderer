@@ -81,6 +81,13 @@ DEPTH_TRANSPARENCY_RUNS = {
     "linear-depth-transparency": tuple(case for case in DEPTH_TRANSPARENCY_CASES if case[1] != "no-depth"),
     "overview-depth-transparency": DEPTH_TRANSPARENCY_CASES,
 }
+SHADOW_PLAN_MODES = ("shadow-cascades", "shadow-cascades-lit-control")
+SHADOW_PLAN_CASES = (
+    (4, "deferred-off", "deferred-raster", False), (8, "deferred-on", "deferred-raster", True),
+    (12, "forward-retained", "forward-raster", True), (16, "forward-off", "forward-raster", False),
+    (20, "forward-on", "forward-raster", True), (24, "deferred-return", "deferred-raster", True),
+)
+SHADOW_PLAN_COLOR = (.1, 1, .1)
 
 
 def require(condition, message):
@@ -183,6 +190,24 @@ def depth_transparency_fixture(path, *, dense=False):
                                indent=2) + "\n", encoding="utf-8")
 
 
+def shadow_cascades_fixture(path):
+    # Matching linework with opaque depth behind both strips, and two nearly
+    # opaque transparent panes only in front of the left strip.
+    parts = (
+        ("left-plan", "IfcWall", (-1.35, 0, -.25, 1.3), 0, 130, 255),
+        ("right-plan", "IfcWall", (.25, 0, 1.35, 1.3), 0, 130, 255),
+        ("backing", "IfcRoof", (-1.5, -.45, 1.5, 1.5), -.45, 72, 255),
+        ("glass1", "IfcRoof", (-1.45, -.2, -.20, .32), .40, 190, 250),
+        ("glass2", "IfcRoof", (-1.45, -.2, -.20, .32), .70, 190, 250),
+    )
+    meshes, elements = [], []
+    for mesh_id, (name, kind, bounds, z, gray, alpha) in enumerate(parts, start=1):
+        meshes.append(panel(mesh_id, bounds, z))
+        elements.append(dict(mesh_id=mesh_id, guid=name, type=kind, color=dict(r=gray, g=gray, b=gray, a=alpha)))
+    path.write_text(json.dumps(dict(schema_version="1.1.0", meshes=meshes, elements=elements), indent=2) + "\n",
+                    encoding="utf-8")
+
+
 def settings(*, enabled=True, elevation=GROUND, depth=False, color=(1, 0, 0), opacity=1, width=5):
     return {"enabled": enabled, "elevation": elevation, "depthTest": depth,
             "color": list(color), "opacity": opacity, "lineWidth": width}
@@ -195,6 +220,17 @@ def depth_transparency_cases(mode, dense):
 
 
 def sequence_plan(mode, comparison, *, dense=False):
+    if mode in SHADOW_PLAN_MODES:
+        style = settings(elevation=SOURCE, color=SHADOW_PLAN_COLOR)
+        return [case[0] for case in SHADOW_PLAN_CASES], [
+            {"frame": 1, "orthographic": True, "bimFloorPlan": {**style, "enabled": False}},
+            {"frame": 2, "lightAdd": {"type": "point"}},
+            {"frame": 7, "bimFloorPlan": style},
+            {"frame": 11, "technique": "forward-raster"},
+            {"frame": 15, "bimFloorPlan": {**style, "enabled": False}},
+            {"frame": 19, "bimFloorPlan": style},
+            {"frame": 23, "technique": "deferred-raster"},
+        ]
     if mode in DEPTH_TRANSPARENCY_RUNS:
         cases = depth_transparency_cases(mode, dense)
         events = [{"frame": 2, "orthographic": True}]
@@ -353,6 +389,8 @@ def check_floor_plan_telemetry(sample, style, *, storey=None, has_lines=True, re
         route = "overview"
     elif view_mode == 4:
         route = "excluded-by-display-mode"
+    elif view_mode == 11:
+        route = "diagnostic-grayscale"
     else:
         route = "scene-color"
     require(overlay["viewportRoute"] == route, overlay)
@@ -404,12 +442,13 @@ def record(renderer, model, output, technique, mode, report, *, comparison, gene
                                     "events": events}, indent=2) + "\n", encoding="utf-8")
     extension = "exr" if mode.startswith("linear") else "png"
     screenshot = output / f"{name}.{extension}"
-    roof_fixture = mode in ("overview-transparency", "lit-occlusion", "linear-occlusion") or mode in DEPTH_TRANSPARENCY_RUNS
+    roof_fixture = (mode in ("overview-transparency", "lit-occlusion", "linear-occlusion")
+                    or mode in DEPTH_TRANSPARENCY_RUNS or mode in SHADOW_PLAN_MODES)
     display_mode = {"depth-view": "depth", "overview-transparency": "overview",
-                    "overview-depth-transparency": "overview"}.get(mode, "lit")
+                    "overview-depth-transparency": "overview", "shadow-cascades": "shadow-cascades"}.get(mode, "lit")
     width, height = OVERVIEW_EXTENT if roof_fixture else (WIDTH, HEIGHT)
     position, target = ((0, 1.675, 8), (0, 1.675, 0)) if roof_fixture else (POSITION, TARGET)
-    if mode in DEPTH_TRANSPARENCY_RUNS:
+    if mode in DEPTH_TRANSPARENCY_RUNS or mode in SHADOW_PLAN_MODES:
         position, target = (0, .45, 8), (0, .45, 0)
     temporal = ["--taa", "--taa-history-weight", ".98"] if mode == "lit-occlusion" else ["--no-taa"]
     command = [str(renderer), "--model", str(model), "--import-scale", "1", "--hidden", "--no-ui", "--validation",
@@ -801,6 +840,71 @@ def run_depth_transparency(renderer, model, output, report, *, generate_only, de
         check_depth_transparency(captures[mode], checks.setdefault(mode, {}), mode=mode, dense=dense)
 
 
+def check_shadow_cascades_plan(samples, evidence, *, lit):
+    import numpy as np
+
+    fixed_camera(samples)
+    projection = samples[0]["state"]["camera"]["unjitteredViewProjColumns"]
+    require([column[3] for column in projection] == [0, 0, 0, 1], "Expected a fixed orthographic camera")
+    images, passes = {}, {}
+    for sample, (frame, label, technique, enabled) in zip(samples, SHADOW_PLAN_CASES, strict=True):
+        state = sample["state"]
+        require(sample["frame"] == frame and state["technique"] == technique
+                and sample["metadata"]["displayMode"] == (0 if lit else 11)
+                and state["msaaSamples"] == 1 and not state["taa"]["enabled"], sample["image"])
+        require(state["scene"]["auxiliaryObjectCount"] >= 7 and not state["oit"]["overflowed"],
+                f"Expected the authored BIM glass and backing without OIT pool overflow: {sample['image']}")
+        style = settings(enabled=enabled, elevation=SOURCE, color=SHADOW_PLAN_COLOR)
+        check_floor_plan_telemetry(sample, style)
+        images[label] = sample["pixels"].astype(np.int16)
+        active = {entry["name"] for entry in state["passes"] if entry["active"]}
+        passes[label] = {name: name in active for name in ("OitClear", "OitResolve")}
+    evidence["oitPasses"] = passes
+
+    np.testing.assert_array_equal(images["forward-retained"], images["forward-on"],
+                                  err_msg="Forward changed the enabled plan during the live switch")
+    np.testing.assert_array_equal(images["deferred-on"], images["deferred-return"],
+                                  err_msg="Return to Deferred did not restore the original pixels")
+    evidence["switchAndToggleMatch"] = True
+
+    # At 512x384 this camera projects the plan at y=264. Probe the interiors
+    # of the two line segments, away from the roof and line endpoints.
+    regions = {"behindGlass": np.s_[260:270, 70:190], "exposed": np.s_[260:270, 322:442]}
+    errors = []
+    coverage = evidence["coverage"] = {}
+    for technique in ("deferred", "forward"):
+        before, after = images[f"{technique}-off"], images[f"{technique}-on"]
+        delta = np.abs(after - before).max(axis=2)
+        measurements = coverage[technique] = {
+            name: {"changedPixels": int(np.count_nonzero(delta[region] > 3)),
+                   "maximumChannelDelta": int(delta[region].max()),
+                   "baselineMeanRgb": float(before[region].mean())}
+            for name, region in regions.items()
+        }
+        behind, exposed = (measurements[name] for name in regions)
+        if exposed["changedPixels"] < 40 or behind["changedPixels"] < max(40, .75 * exposed["changedPixels"]):
+            errors.append(f"{technique}: expected visible floor-plan lines behind glass and exposed: {measurements}")
+        if lit and behind["baselineMeanRgb"] - exposed["baselineMeanRgb"] < 30:
+            errors.append(f"{technique}: the Lit control failed to show the foreground glass: {measurements}")
+    for label, state in passes.items():
+        if any(active != lit for active in state.values()):
+            errors.append(f"{label}: expected OIT {'active in Lit' if lit else 'inactive in Shadow Cascades'}: {state}")
+    return errors
+
+
+def run_shadow_cascades_plan(renderer, model, output, report, *, generate_only):
+    checks = report["checks"].setdefault("shadowCascades", {})
+    errors = checks["errors"] = []
+    for mode in SHADOW_PLAN_MODES:
+        samples = record(renderer, model, output, "deferred-raster", mode, report, comparison="forward-raster",
+                         generate_only=generate_only, check_telemetry=False)
+        if not generate_only:
+            evidence = checks.setdefault(mode, {})
+            errors.extend(f"{mode}/{error}" for error in check_shadow_cascades_plan(
+                samples, evidence, lit=mode == "shadow-cascades-lit-control"))
+    require(not errors, "\n".join(errors))
+
+
 def check_styled(samples, *, missing=False):
     import numpy as np
 
@@ -881,6 +985,8 @@ def main():
                          help="check depth-tested line ordering in one live Deferred/Forward sequence")
     focused.add_argument("--dense-depth-transparency-only", action="store_true",
                          help="check depth-tested plan visibility and diagnostic isolation over 64 rear roofs")
+    focused.add_argument("--shadow-cascades-only", action="store_true",
+                         help="check source-elevation plan visibility in Shadow Cascades and Lit")
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--managed-output", action="store_true", help="write to a new run directory under --output")
     baseline = parser.add_mutually_exclusive_group()
@@ -894,7 +1000,7 @@ def main():
         parser.error("The baseline option must match --comparison")
     expect_missing = args.expect_missing_path_overlay or args.expect_missing_forward_overlay
     depth_only = args.depth_transparency_only or args.dense_depth_transparency_only
-    if (args.storey_filter_only or depth_only) and expect_missing:
+    if (args.storey_filter_only or args.shadow_cascades_only or depth_only) and expect_missing:
         parser.error("Focused raster checks require working overlays")
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
         print("SKIP: set CONTAINER_RUN_GPU_BIM_FLOOR_PLAN=1 to run GPU captures")
@@ -911,9 +1017,12 @@ def main():
     model = output / "floor-plan.bim"
     if depth_only:
         depth_transparency_fixture(model, dense=args.dense_depth_transparency_only)
+    elif args.shadow_cascades_only:
+        shadow_cascades_fixture(model)
     else:
         (storey_fixture if args.storey_filter_only else fixture)(model)
-    comparison = "forward-raster" if args.storey_filter_only or depth_only else args.comparison
+    comparison = ("forward-raster" if args.storey_filter_only or args.shadow_cascades_only or depth_only
+                  else args.comparison)
     report = {"fixture": str(model), "comparison": comparison,
               "expectedMissingPathOverlay": args.expect_missing_path_overlay,
               "expectedMissingForwardOverlay": args.expect_missing_forward_overlay,
@@ -921,9 +1030,12 @@ def main():
     if not args.generate_only:
         report["executableSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
     try:
-        if depth_only:
-            run_depth_transparency(renderer, model, output, report, generate_only=args.generate_only,
-                                   dense=args.dense_depth_transparency_only)
+        if depth_only or args.shadow_cascades_only:
+            if args.shadow_cascades_only:
+                run_shadow_cascades_plan(renderer, model, output, report, generate_only=args.generate_only)
+            else:
+                run_depth_transparency(renderer, model, output, report, generate_only=args.generate_only,
+                                       dense=args.dense_depth_transparency_only)
             if not args.generate_only:
                 require(hashlib.sha256(renderer.read_bytes()).hexdigest() == report["executableSha256"],
                         "Renderer executable changed during capture")

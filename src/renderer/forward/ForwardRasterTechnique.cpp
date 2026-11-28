@@ -715,7 +715,7 @@ forwardRasterPostProcessDescriptorSets(const FrameRecordParams &p) {
 }
 
 [[nodiscard]] bool forwardRasterHasTransparentWork(const FrameRecordParams &p) {
-  return !p.debug.fullWireframe() &&
+  return forwardRasterAllowsOit(p) &&
          (hasTransparentDrawCommands(p) || hasBimTransparentGeometry(p) || hasBimNativeOitDrawCommands(p));
 }
 
