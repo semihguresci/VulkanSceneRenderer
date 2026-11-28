@@ -526,7 +526,11 @@ private:
   RendererDepthStencilResolve msaaDepthStencilResolve_{};
   std::vector<uint32_t> supportedMsaaSamples_{1u};
   std::optional<VkSampleCountFlagBits> pendingMsaaSampleCount_{};
-  std::optional<RenderTechniqueId> pendingRenderTechniqueChange_{};
+  struct RenderTechniqueChange {
+    RenderTechniqueId technique;
+    bool scriptedCapture{false};
+  };
+  std::optional<RenderTechniqueChange> pendingRenderTechniqueChange_{};
 
   // GPU buffers backing the camera UBO and per-object SSBO.
   struct SceneBufferState {
@@ -1301,7 +1305,8 @@ private:
   [[nodiscard]] FrameTransformGizmoState buildTransformGizmoState() const;
   [[nodiscard]] RenderSystemContext renderSystemContext();
   void initializeRenderTechnique(RenderTechniqueId requested,
-                                 std::string_view requestLabel);
+                                 std::string_view requestLabel,
+                                 bool validateDisplayOverride = false);
   void requestRenderTechnique(RenderTechniqueId requested);
   void applyPendingRenderTechniqueChange();
   [[nodiscard]] FrameConcurrencyPolicy graphicsConcurrencyPolicy() const;

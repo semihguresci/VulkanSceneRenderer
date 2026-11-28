@@ -1857,7 +1857,8 @@ void RendererFrontend::initialize() {
   const RenderTechniqueId requestedTechnique =
       renderTechniqueIdFromName(svc_.config.renderTechnique)
           .value_or(RenderTechniqueId::DeferredRaster);
-  initializeRenderTechnique(requestedTechnique, svc_.config.renderTechnique);
+  initializeRenderTechnique(requestedTechnique, svc_.config.renderTechnique,
+                            /*validateDisplayOverride=*/true);
 
   svc_.commandBufferManager.allocate(svc_.swapChainManager.imageCount());
   svc_.commandBufferManager.configureSecondaryBuffers(
@@ -1912,7 +1913,8 @@ RenderSystemContext RendererFrontend::renderSystemContext() {
 }
 
 void RendererFrontend::initializeRenderTechnique(
-    RenderTechniqueId requested, std::string_view requestLabel) {
+    RenderTechniqueId requested, std::string_view requestLabel,
+    bool validateDisplayOverride) {
   if (!subs_.techniqueRegistry) {
     throw std::runtime_error("render technique registry is not initialized");
   }
@@ -1926,12 +1928,7 @@ void RendererFrontend::initializeRenderTechnique(
   }
 
   const auto selected = selection.technique->id();
-  const bool explicitDisplay = !svc_.config.displayModeOverride.empty();
-  // Startup and scripted capture switches honor the explicit display request.
-  // Ordinary editor switches use the display fallback in the GUI.
-  const bool validateDisplay = !subs_.activeTechnique ||
-                               !svc_.config.temporalCaptureSequencePath.empty();
-  if (explicitDisplay && validateDisplay &&
+  if (validateDisplayOverride && !svc_.config.displayModeOverride.empty() &&
       (selected == RenderTechniqueId::ForwardRaster || selected == RenderTechniqueId::DeferredRaster)) {
     const auto mode = static_cast<uint32_t>(configuredDisplayMode(svc_.config));
     const auto options = selection.technique->debugModel().displayModes;
@@ -2010,7 +2007,7 @@ void RendererFrontend::requestRenderTechnique(RenderTechniqueId requested) {
       subs_.activeTechnique->id() == requested) {
     return;
   }
-  pendingRenderTechniqueChange_ = requested;
+  pendingRenderTechniqueChange_ = RenderTechniqueChange{.technique = requested};
 }
 
 void RendererFrontend::applyPendingRenderTechniqueChange() {
@@ -2018,7 +2015,7 @@ void RendererFrontend::applyPendingRenderTechniqueChange() {
     return;
   }
 
-  const RenderTechniqueId requested = *pendingRenderTechniqueChange_;
+  const auto change = *pendingRenderTechniqueChange_;
   subs_.frameSyncManager->waitForAllFrames();
   pendingRenderTechniqueChange_.reset();
   if (subs_.temporalManager)
@@ -2027,7 +2024,8 @@ void RendererFrontend::applyPendingRenderTechniqueChange() {
   referenceAdaptiveBatch_.reset();
   referenceTimedLightingMs_.reset();
   referenceStatus_.clear();
-  initializeRenderTechnique(requested, renderTechniqueName(requested));
+  initializeRenderTechnique(change.technique, renderTechniqueName(change.technique),
+                            change.scriptedCapture);
   if (auto& path = subs_.referencePathTracePass) {
     if (!referencePathActive() ||
         path->usesNativeRayPipeline() != (subs_.activeTechnique->id() == RenderTechniqueId::RayTracing))
@@ -3523,7 +3521,7 @@ void RendererFrontend::applyTemporalCapture(
     if (!technique)
       throw std::invalid_argument("Invalid capture technique");
     setInteractiveNativePathRequested(false);
-    pendingRenderTechniqueChange_ = *technique;
+    pendingRenderTechniqueChange_ = RenderTechniqueChange{.technique = *technique, .scriptedCapture = true};
   }
   if (event.orthographic)
     subs_.cameraController->setOrthographic(sceneState_.selectedMeshNode,

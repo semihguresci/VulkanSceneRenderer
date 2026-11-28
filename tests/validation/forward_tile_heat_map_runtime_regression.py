@@ -37,8 +37,9 @@ def write_sequence(path, switch):
         {"frame": 7, "bimFloorPlan": style},
     ]
     if switch:
-        frames.append(12)
-        events.append({"frame": 11, "technique": FORWARD})
+        switch_frame = 11
+        frames.append(switch_frame)
+        events.append({"frame": switch_frame, "technique": FORWARD})
     path.write_text(json.dumps(dict(schemaVersion=1, frames=frames[-1], sampleFrames=frames, events=events),
                                indent=2) + "\n", encoding="utf-8")
     return frames
