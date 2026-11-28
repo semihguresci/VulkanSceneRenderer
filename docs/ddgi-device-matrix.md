@@ -43,7 +43,7 @@ Vulkan loader's driver selection environment to restrict which ICDs are visible.
 | CPU contracts | Registered CTest commands for probe placement, scheduling, scene transitions, ray scene, debug controls, captures, and both raster paths. |
 | SPIR-V | CTest contract validation plus validation of the staged DDGI update, trace, and debug shaders for Vulkan 1.4. |
 | GPU contracts | Production update, lookup, transport, material, and ray-visibility suites. The report preserves each GoogleTest result and skip reason. |
-| Native correctness | Khronos synchronization validation for Forward and Deferred raster. Cases cover forced no-ray-query fallback, surface-budget rejection, TAA, probe overlays, async and serialized queue routes, resize, model reload, and thin and thick glass policies. |
+| Native correctness | Khronos synchronization validation for Forward and Deferred raster. Cases check native DDGI availability and forced no-ray-query fallback in both techniques, plus surface-budget rejection, TAA, probe overlays, async and serialized queue routes, resize, model reload, and thin and thick glass policies. |
 | Release timing | Both raster techniques with GI off, paused, and low, default, and full-volume update budgets. The default uses 120 warmup frames, six settling frames, 90 measured frames, and three independent launches per mode. |
 
 `--mode correctness` runs the contracts and validated images. `--mode timing`
@@ -75,9 +75,11 @@ and capture adapter matches. Keep the other files alongside it.
   and paired lighting comparisons. Timing captures require validation off.
 
 A test with skipped cases carries those cases and their reasons. Mixed coverage
-is marked `partial`. A timing-only run exits with status 2 when the device
-reports DDGI unavailable. Missing artifacts, wrong adapters, wrong validation
-modes, and execution errors fail the selected phase. A device absent from the
-run has no result. Published
+is marked `partial`. If native DDGI is unavailable, Forward and Deferred must
+each produce a valid fallback capture. Successful fallback checks still leave
+the native correctness phase `partial` because active DDGI cases were skipped.
+A timing-only run exits with status 2 when the device reports DDGI unavailable.
+Missing artifacts, wrong adapters, wrong validation modes, and execution errors
+fail the selected phase. A device absent from the run has no result. Published
 renderer validation on the RTX 2080 SUPER does not establish results for AMD,
 Intel, or newer NVIDIA devices. [Cross-device tracking issue](https://github.com/semihguresci/VulkanSceneRenderer/issues/80)

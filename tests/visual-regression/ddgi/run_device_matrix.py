@@ -155,7 +155,7 @@ def match_all_captures(paths, inventory, device, validated, build, *, require_uu
 
 
 def receipt(result, hardware, index, validate, build, *, require_uuid=False):
-    result["status"] = "passed" if result["passed"] else "failed"
+    result["status"] = result.get("status", "passed") if result["passed"] else "failed"
     try:
         result["matchedCaptures"] = match_all_captures(result["captures"], hardware, index, validate, build,
                                                        require_uuid=require_uuid)
