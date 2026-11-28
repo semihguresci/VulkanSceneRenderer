@@ -184,14 +184,26 @@ def compact_frame(frame, telemetry):
     total = telemetry["gpuKnownMs"]
     require(isinstance(total, (int, float)) and math.isfinite(total) and total > 0,
             "GPU-known timestamps unavailable")
-    require(abs(sum(passes.values()) - total) <= max(.001, total * .001),
+    tolerance = max(.001, total * .001)
+    require(abs(sum(passes.values()) - total) <= tolerance,
             "GPU-known time does not equal the instrumented pass sum")
+    profiler = telemetry.get("gpuProfiler")
+    serial = profiler.get("recordingSerial") if isinstance(profiler, dict) else None
+    require(type(serial) is int and serial > 0, "GPU profiler has no retired timing serial")
+    retired = [sample.get("gpuPassSumMs") for sample in telemetry.get("frameHistory", ())
+               if sample.get("gpuRecordingSerial") == serial]
+    require(len(retired) == 1, f"GPU timing serial {serial} must identify one retired submission")
+    pass_sum = retired[0]
+    # A graphics-span-only retirement can publish a serial without pass data.
+    require(type(pass_sum) in (int, float) and math.isfinite(pass_sum) and pass_sum > 0 and
+            abs(pass_sum - total) <= tolerance,
+            f"GPU timing serial {serial} did not retire the reported pass sum")
     return {"frame": frame, "passesGpuMs": passes, "gpuKnownMs": total,
             "ddgi": telemetry["ddgi"], "rayShadows": telemetry["rayShadows"],
             "resolution": telemetry["resolution"], "technique": telemetry["technique"],
             "cameraPosition": telemetry["camera"]["position"],
             "taaEnabled": telemetry["taa"]["enabled"],
-            "gpuProfiler": telemetry.get("gpuProfiler"),
+            "gpuProfiler": profiler,
             "gpu": telemetry["gpu"], "driverVersion": telemetry["driverVersion"],
             "vulkanApiVersion": telemetry["vulkanApiVersion"],
             "deviceIdleWaits": telemetry["deviceIdleWaits"],
@@ -212,6 +224,7 @@ def check_frames(case, config, frames):
     require([f["frame"] for f in measurements] == config.measurement_frames,
             "incorrect measurement frame range")
     priority_telemetry = "selectedProbes" in checkpoint["ddgi"]
+    previous_serial = 0
     for sample in frames:
         prefix = f"frame {sample['frame']}: "
         gi = sample["ddgi"]
@@ -227,10 +240,16 @@ def check_frames(case, config, frames):
         require(sample["gpu"] == checkpoint["gpu"] and
                 sample["driverVersion"] == checkpoint["driverVersion"],
                 prefix + "GPU/device changed")
-        profiler = sample["gpuProfiler"]
-        if profiler is not None:
-            require(profiler["available"] and profiler["resultLatencyFrames"] <= config.settle,
-                    prefix + "GPU profiler unavailable or latency exceeds settling interval")
+        profiler = sample.get("gpuProfiler")
+        require(isinstance(profiler, dict) and profiler.get("available") is True,
+                prefix + "GPU profiler unavailable")
+        serial = profiler.get("recordingSerial")
+        latency = profiler.get("resultLatencyFrames")
+        require(type(serial) is int and serial > previous_serial,
+                prefix + "GPU timing serial must be positive and strictly advance within a launch")
+        require(type(latency) is int and 0 <= latency <= config.settle,
+                prefix + "GPU timing latency exceeds settling interval or is invalid")
+        previous_serial = serial
         require(gi["debugView"] == 0, prefix + "debug draw contaminated measurements")
         require(gi["settings"]["intensity"] == 1 and
                 gi["settings"]["maxProbesPerFrame"] == BUDGETS[case.mode] and

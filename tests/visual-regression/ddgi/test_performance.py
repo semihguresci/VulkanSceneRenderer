@@ -34,7 +34,9 @@ def telemetry(frame, budget=128, paused=False, off=False):
                          "ltcAllocatedImageBytes": 131072},
             "gpu": "GPU", "driverVersion": 1, "vulkanApiVersion": 1,
             "deviceIdleWaits": 0, "swapchainRecreates": 0,
-            "gpuProfiler": {"available": True, "resultLatencyFrames": 1}}
+            "frameHistory": [{"gpuRecordingSerial": frame - 1, "gpuPassSumMs": 2.3,
+                              "gpuGraphicsMs": 2.4, "gpuResultLatencyFrames": 1}],
+            "gpuProfiler": {"available": True, "resultLatencyFrames": 1, "recordingSerial": frame - 1}}
 
 
 def priority_batch(gi, budget, first, extra_contiguous=0):
@@ -121,6 +123,25 @@ class PerformanceHarnessTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 perf.compact_frame(120, source)
 
+    def test_timestamp_pass_sum_requires_one_matching_retirement_history_row(self):
+        frame = self.config.measurement_frames[0]
+        source = telemetry(frame)
+        matched = source["frameHistory"][0]
+        # A deferred live publish can happen after the recorded retirement.
+        source["gpuProfiler"]["resultLatencyFrames"] = 2
+        unrelated = dict(matched, gpuRecordingSerial=matched["gpuRecordingSerial"] - 1, gpuPassSumMs=5.0)
+        source["frameHistory"].append(unrelated)
+        perf.compact_frame(frame, source)
+        for label, history in (
+                ("span only", [dict(matched, gpuPassSumMs=None)]),
+                ("different pass sum", [dict(matched, gpuPassSumMs=3.0)]),
+                ("unrelated retirement", [unrelated]),
+                ("ambiguous retirement", [matched, matched])):
+            with self.subTest(history=label):
+                invalid = dict(source, frameHistory=history)
+                with self.assertRaises(AssertionError):
+                    perf.compact_frame(frame, invalid)
+
     def test_paused_empty_batch_retains_warmed_history_and_update_frame(self):
         perf.check_frames(self.case, self.config, self.frames)
         for key, value in (("updateFrame", 121), ("firstProbe", 1), ("nextProbe", 1),
@@ -138,7 +159,8 @@ class PerformanceHarnessTests(unittest.TestCase):
             self.assertEqual(sample["ddgi"]["nextProbe"], 0)
             self.assertEqual(sample["ddgi"]["schedulingCursor"],
                              self.frames[0]["ddgi"]["schedulingCursor"])
-            sample["gpuProfiler"]["resultLatencyFrames"] = self.config.settle
+            sample["gpuProfiler"].update(resultLatencyFrames=self.config.settle,
+                                         recordingSerial=sample["frame"] - self.config.settle)
         perf.check_frames(self.case, self.config, self.frames)
         summary = perf.summarize(self.case, self.config, self.frames)
         self.assertEqual(summary["warmedSchedulingCursor"], (120 * 128) % 343)
@@ -166,7 +188,8 @@ class PerformanceHarnessTests(unittest.TestCase):
         case = perf.Case("deferred-raster", "low", 0)
         frames = [perf.compact_frame(frame, telemetry(frame, budget=16))
                   for frame in [120, *self.config.measurement_frames]]
-        frames[1]["gpuProfiler"]["resultLatencyFrames"] = self.config.settle
+        frames[1]["gpuProfiler"].update(resultLatencyFrames=self.config.settle,
+                                       recordingSerial=frames[1]["frame"] - self.config.settle)
         perf.check_frames(case, self.config, frames)
         for key in ("firstProbe", "nextProbe", "schedulingCursor"):
             bad = copy.deepcopy(frames)
@@ -277,9 +300,35 @@ class PerformanceHarnessTests(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 perf.check_frames(self.case, self.config, bad)
         bad = copy.deepcopy(self.frames)
-        bad[1]["gpuProfiler"]["resultLatencyFrames"] = 7
+        bad[1]["gpuProfiler"]["resultLatencyFrames"] = self.config.settle + 1
         with self.assertRaises(AssertionError):
             perf.check_frames(self.case, self.config, bad)
+
+    def test_measured_frames_require_a_positive_integer_retired_serial(self):
+        for serial in (0, -1, True, 1.0, None):
+            with self.subTest(serial=serial):
+                bad = copy.deepcopy(self.frames)
+                bad[1]["gpuProfiler"]["recordingSerial"] = serial
+                with self.assertRaises(AssertionError):
+                    perf.check_frames(self.case, self.config, bad)
+        for key in ("gpuProfiler", "recordingSerial"):
+            with self.subTest(missing=key):
+                bad = copy.deepcopy(self.frames)
+                if key == "gpuProfiler":
+                    bad[1][key] = None
+                else:
+                    del bad[1]["gpuProfiler"][key]
+                with self.assertRaises(AssertionError):
+                    perf.check_frames(self.case, self.config, bad)
+
+    def test_retired_serial_must_advance_between_measurements(self):
+        prior = self.frames[1]["gpuProfiler"]["recordingSerial"]
+        for serial in (prior, prior - 1):
+            with self.subTest(serial=serial):
+                bad = copy.deepcopy(self.frames)
+                bad[2]["gpuProfiler"]["recordingSerial"] = serial
+                with self.assertRaises(AssertionError):
+                    perf.check_frames(self.case, self.config, bad)
 
     def test_active_sweep_reports_submitted_and_simulation_latency(self):
         case = perf.Case("deferred-raster", "low", 0)
