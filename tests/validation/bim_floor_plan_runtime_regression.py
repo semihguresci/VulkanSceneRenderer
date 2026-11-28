@@ -70,6 +70,12 @@ DEPTH_TRANSPARENCY_CASES = (
     (4, "off", "deferred-raster"), (8, "depth", "deferred-raster"), (12, "no-depth", "deferred-raster"),
     (16, "off", "forward-raster"), (20, "depth", "forward-raster"), (24, "no-depth", "forward-raster"),
 )
+DENSE_DEPTH_TRANSPARENCY_CASES = (
+    (4, "off", "deferred-raster"), (8, "no-depth", "deferred-raster"), (12, "depth", "deferred-raster"),
+    (16, "retained-depth", "forward-raster"), (20, "off", "forward-raster"),
+    (24, "depth", "forward-raster"), (28, "no-depth", "forward-raster"),
+)
+DENSE_REAR_LAYERS, DENSE_REAR_ALPHA = 64, 8
 DEPTH_TRANSPARENCY_RUNS = {
     "depth-transparency": DEPTH_TRANSPARENCY_CASES,
     "linear-depth-transparency": tuple(case for case in DEPTH_TRANSPARENCY_CASES if case[1] != "no-depth"),
@@ -151,7 +157,7 @@ def lit_occlusion_fixture(path):
                                indent=2) + "\n", encoding="utf-8")
 
 
-def depth_transparency_fixture(path):
+def depth_transparency_fixture(path, *, dense=False):
     meshes, elements = [], []
 
     def add_panel(name, kind, bounds, z, gray, alpha):
@@ -164,10 +170,16 @@ def depth_transparency_fixture(path):
         # The wall generates ground-plan linework at y=0, z=0. Its mesh starts
         # higher, so it cannot hide transparent roofs behind the measured line.
         add_panel(f"{label}-wall", "IfcWall", (x - .25, .65, x + .25, 1.2), 0, 145, 255)
+        half_height = .28
+        if dense and label == "behind":
+            roof_depths = tuple(-1.2 - i * .012 for i in range(DENSE_REAR_LAYERS))
+            alpha = DENSE_REAR_ALPHA
+            # Keep the stack narrow enough to fit the global and striped pools.
+            half_height = .075
         for i, z in enumerate(roof_depths):
             # The larger roof covers the entire line with margin and does not
             # generate its own plan edges. Only its depth changes between pairs.
-            add_panel(f"{label}-roof-{i}", "IfcRoof", (x - .34, -.28, x + .34, .28), z, 180, alpha)
+            add_panel(f"{label}-roof-{i}", "IfcRoof", (x - .34, -half_height, x + .34, half_height), z, 180, alpha)
     path.write_text(json.dumps({"schema_version": "1.1.0", "meshes": meshes, "elements": elements},
                                indent=2) + "\n", encoding="utf-8")
 
@@ -177,14 +189,22 @@ def settings(*, enabled=True, elevation=GROUND, depth=False, color=(1, 0, 0), op
             "color": list(color), "opacity": opacity, "lineWidth": width}
 
 
-def sequence_plan(mode, comparison):
+def depth_transparency_cases(mode, dense):
+    if dense and mode == "depth-transparency":
+        return DENSE_DEPTH_TRANSPARENCY_CASES
+    return DEPTH_TRANSPARENCY_RUNS[mode]
+
+
+def sequence_plan(mode, comparison, *, dense=False):
     if mode in DEPTH_TRANSPARENCY_RUNS:
-        cases = DEPTH_TRANSPARENCY_RUNS[mode]
+        cases = depth_transparency_cases(mode, dense)
         events = [{"frame": 2, "orthographic": True}]
         last_technique = cases[0][2]
         for frame, stage, technique in cases:
-            style = settings(enabled=stage != "off", depth=stage != "no-depth", color=LIT_OCCLUSION_COLOR)
-            event = {"frame": frame - 1, "bimFloorPlan": style}
+            event = {"frame": frame - 1}
+            if stage != "retained-depth":
+                event["bimFloorPlan"] = settings(enabled=stage != "off", depth=stage != "no-depth",
+                                                 color=LIT_OCCLUSION_COLOR)
             if technique != last_technique:
                 event["technique"] = technique
             events.append(event)
@@ -349,8 +369,9 @@ def check_floor_plan_telemetry(sample, style, *, storey=None, has_lines=True):
             f"{pipeline}-{'depth' if style['depthTest'] else 'no-depth'}", overlay)
 
 
-def record(renderer, model, output, technique, mode, report, *, comparison, generate_only, check_telemetry):
-    frames, events = sequence_plan(mode, comparison)
+def record(renderer, model, output, technique, mode, report, *, comparison, generate_only, check_telemetry,
+           dense=False):
+    frames, events = sequence_plan(mode, comparison, dense=dense)
     name = f"{technique}-{mode}"
     sequence = output / f"{name}.sequence.json"
     sequence.write_text(json.dumps({"schemaVersion": 1, "frames": frames[-1], "sampleFrames": frames,
@@ -594,7 +615,7 @@ def check_occlusion_linear(samples):
     return {"rawFramesExact": len(samples), "coveredFixture": True}
 
 
-def check_depth_transparency(samples, evidence, *, mode="depth-transparency"):
+def check_depth_transparency(samples, evidence, *, mode="depth-transparency", dense=False):
     import numpy as np
 
     fixed_camera(samples)
@@ -608,7 +629,7 @@ def check_depth_transparency(samples, evidence, *, mode="depth-transparency"):
         return np.minimum(rgb[:, :, 0] - rgb[:, :, 1], rgb[:, :, 2] - rgb[:, :, 1])
 
     by_technique = {}
-    for sample, (frame, stage, technique) in zip(samples, DEPTH_TRANSPARENCY_RUNS[mode], strict=True):
+    for sample, (frame, stage, technique) in zip(samples, depth_transparency_cases(mode, dense), strict=True):
         state = sample["state"]
         require(sample["frame"] == frame and state["technique"] == technique
                 and sample["metadata"]["displayMode"] == (8 if overview else 0)
@@ -623,6 +644,8 @@ def check_depth_transparency(samples, evidence, *, mode="depth-transparency"):
                 and plan["drawCount"] > 0 and plan["pipelineReady"], plan)
         if stage == "no-depth":
             check_floor_plan_telemetry(sample, settings(color=LIT_OCCLUSION_COLOR))
+        elif dense and stage in ("depth", "retained-depth"):
+            check_floor_plan_telemetry(sample, settings(depth=True, color=LIT_OCCLUSION_COLOR))
         by_technique.setdefault(technique, {})[stage] = sample["pixels"].astype(np.int16)
 
     for technique, images in by_technique.items():
@@ -672,6 +695,12 @@ def check_depth_transparency(samples, evidence, *, mode="depth-transparency"):
         require(all(zone["changedOutsideLinePixels"] == 0 for zone in zones.values()),
                 f"{technique}: depth-tested plan changed pixels outside the line: {zones}")
 
+    if dense and not overview:
+        forward = by_technique["forward-raster"]
+        np.testing.assert_array_equal(forward["retained-depth"], forward["depth"],
+                                      err_msg="Forward lost or changed the depth-tested plan on the live switch")
+        evidence["liveForwardRetainedDepth"] = {"matchesReenabled": True}
+
     if overview:
         images = by_technique["forward-raster"]
         diagnostics = {}
@@ -685,6 +714,16 @@ def check_depth_transparency(samples, evidence, *, mode="depth-transparency"):
             np.testing.assert_array_equal(images["depth"][region], baseline,
                                           err_msg=f"Sorted floor-plan ink changed Forward Overview {label}")
             diagnostics[label] = {"roofPixels": int(np.count_nonzero(roofs)), "changedPixels": 0}
+        if dense:
+            # Interior sample of the narrow rear roof stack at the plan line.
+            revealage = (1.0 - DENSE_REAR_ALPHA / 255.0) ** DENSE_REAR_LAYERS
+            expected = 255.0 * (1.055 * revealage ** (1.0 / 2.4) - .055)
+            rear = images["off"][251, 226:247]
+            require(np.all(np.abs(rear - expected) < 1.0),
+                    f"Expected Revealage of all {DENSE_REAR_LAYERS} rear roofs ({expected:.2f}), "
+                    f"observed {rear.min()}–{rear.max()}")
+            diagnostics["revealage"].update(denseRearExpectedSrgb=expected,
+                                            denseRearMin=int(rear.min()), denseRearMax=int(rear.max()))
         evidence["diagnostics"] = diagnostics
 
 
@@ -705,17 +744,27 @@ def check_depth_transparency_linear(samples):
     return {"rawFramesExact": len(samples)}
 
 
-def run_depth_transparency(renderer, model, output, report, *, generate_only):
+def run_depth_transparency(renderer, model, output, report, *, generate_only, dense=False):
     captures = {}
     for mode, cases in DEPTH_TRANSPARENCY_RUNS.items():
         captures[mode] = record(renderer, model, output, cases[0][2], mode, report,
-                                comparison="forward-raster", generate_only=generate_only, check_telemetry=False)
+                                 comparison="forward-raster", generate_only=generate_only, check_telemetry=False,
+                                 dense=dense)
     if generate_only:
         return
     checks = report["checks"].setdefault("depthTransparency", {})
+    if dense:
+        for samples in captures.values():
+            for sample in samples:
+                state = sample["state"]
+                oit = state["oit"]
+                require(oit["growCount"] == 0 and not oit["overflowed"]
+                        and state["scene"]["auxiliaryObjectCount"] >= DENSE_REAR_LAYERS + 7,
+                        f"Dense roof fixture did not fit its original OIT pool: {sample['image']}, {oit}")
+        checks["denseRearLayerCount"] = DENSE_REAR_LAYERS
     checks["sceneLinear"] = check_depth_transparency_linear(captures["linear-depth-transparency"])
     for mode in ("depth-transparency", "overview-depth-transparency"):
-        check_depth_transparency(captures[mode], checks.setdefault(mode, {}), mode=mode)
+        check_depth_transparency(captures[mode], checks.setdefault(mode, {}), mode=mode, dense=dense)
 
 
 def check_styled(samples, *, missing=False):
@@ -796,6 +845,8 @@ def main():
                          help="check storey selection and clearing in one live Deferred/Forward sequence")
     focused.add_argument("--depth-transparency-only", action="store_true",
                          help="check depth-tested line ordering in one live Deferred/Forward sequence")
+    focused.add_argument("--dense-depth-transparency-only", action="store_true",
+                         help="check depth-tested plan visibility and diagnostic isolation over 64 rear roofs")
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--managed-output", action="store_true", help="write to a new run directory under --output")
     baseline = parser.add_mutually_exclusive_group()
@@ -808,7 +859,8 @@ def main():
             (args.expect_missing_forward_overlay and args.comparison != "forward-raster")):
         parser.error("The baseline option must match --comparison")
     expect_missing = args.expect_missing_path_overlay or args.expect_missing_forward_overlay
-    if (args.storey_filter_only or args.depth_transparency_only) and expect_missing:
+    depth_only = args.depth_transparency_only or args.dense_depth_transparency_only
+    if (args.storey_filter_only or depth_only) and expect_missing:
         parser.error("Focused raster checks require working overlays")
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
         print("SKIP: set CONTAINER_RUN_GPU_BIM_FLOOR_PLAN=1 to run GPU captures")
@@ -823,10 +875,11 @@ def main():
         output.mkdir(parents=True)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
     model = output / "floor-plan.bim"
-    make_fixture = (depth_transparency_fixture if args.depth_transparency_only else
-                    storey_fixture if args.storey_filter_only else fixture)
-    make_fixture(model)
-    comparison = "forward-raster" if args.storey_filter_only or args.depth_transparency_only else args.comparison
+    if depth_only:
+        depth_transparency_fixture(model, dense=args.dense_depth_transparency_only)
+    else:
+        (storey_fixture if args.storey_filter_only else fixture)(model)
+    comparison = "forward-raster" if args.storey_filter_only or depth_only else args.comparison
     report = {"fixture": str(model), "comparison": comparison,
               "expectedMissingPathOverlay": args.expect_missing_path_overlay,
               "expectedMissingForwardOverlay": args.expect_missing_forward_overlay,
@@ -834,8 +887,9 @@ def main():
     if not args.generate_only:
         report["executableSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
     try:
-        if args.depth_transparency_only:
-            run_depth_transparency(renderer, model, output, report, generate_only=args.generate_only)
+        if depth_only:
+            run_depth_transparency(renderer, model, output, report, generate_only=args.generate_only,
+                                   dense=args.dense_depth_transparency_only)
             if not args.generate_only:
                 require(hashlib.sha256(renderer.read_bytes()).hexdigest() == report["executableSha256"],
                         "Renderer executable changed during capture")
