@@ -636,18 +636,13 @@ bool hasForwardRasterNativePrimitiveDraws(const FrameRecordParams &p) {
   return hasNativePoints(p) || hasNativeCurves(p) || hasNativeCurveStrokes(p);
 }
 
-bool forwardRasterAllowsOit(const FrameRecordParams &p) {
-  return !p.debug.fullWireframe() &&
-         displayModeRecordsOit(static_cast<container::ui::GBufferViewMode>(p.debug.displayMode));
-}
-
 RenderPassReadiness
 checkForwardRasterLightingPassReadiness(const FrameRecordParams& p) {
   if (!hasAnyDraws(p) && !hasForwardRasterSkyInputs(p)) {
     return notNeeded();
   }
 
-  const bool oitAllowed = forwardRasterAllowsOit(p);
+  const bool oitAllowed = rasterFrameAllowsOit(p);
   const bool sceneOpaqueDraws = hasSceneOpaqueDraws(p);
   const bool sceneTransparentDraws = oitAllowed && hasSceneTransparentDraws(p);
   const bool bimOpaqueDraws = hasBimOpaqueDraws(p.bim);
@@ -780,7 +775,7 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
   }
   recordSceneViewportAndScissor(commandBuffer, transparentFramebuffer->extent);
 
-  const bool recordOit = oitActive && forwardRasterAllowsOit(p);
+  const bool recordOit = oitActive && rasterFrameAllowsOit(p);
   if (recordOit) {
     const auto layout = forwardRasterPipelineLayout(p, ForwardRasterPipelineLayoutId::Transparent);
     recordSceneTransparent(commandBuffer, p, layout, debugOverlay);

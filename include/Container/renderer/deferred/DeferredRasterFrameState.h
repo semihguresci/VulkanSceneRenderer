@@ -38,10 +38,10 @@ namespace container::renderer {
     container::ui::GBufferViewMode mode);
 [[nodiscard]] bool displayModeRecordsBloom(
     container::ui::GBufferViewMode mode);
-[[nodiscard]] bool displayModeRecordsOit(container::ui::GBufferViewMode mode);
 
 [[nodiscard]] container::gpu::ExposureSettings sanitizeExposureSettings(
     container::gpu::ExposureSettings settings);
+[[nodiscard]] bool rasterFrameAllowsOit(const FrameRecordParams &p);
 [[nodiscard]] bool shouldRecordTransparentOit(
     const FrameRecordParams& p,
     const container::ui::GuiManager* guiManager);

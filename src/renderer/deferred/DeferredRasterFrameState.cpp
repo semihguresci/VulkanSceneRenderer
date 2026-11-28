@@ -117,14 +117,14 @@ bool displayModeRecordsBloom(container::ui::GBufferViewMode mode) {
          mode == container::ui::GBufferViewMode::Overview;
 }
 
+namespace {
+
 bool displayModeRecordsOit(container::ui::GBufferViewMode mode) {
   using Mode = container::ui::GBufferViewMode;
   return mode == Mode::Lit || mode == Mode::Overview ||
          mode == Mode::Transparency || mode == Mode::Revealage ||
          mode >= Mode::TemporalVelocity;
 }
-
-namespace {
 
 float finiteOr(float value, float fallback) {
   return std::isfinite(value) ? value : fallback;
@@ -153,6 +153,11 @@ sanitizeExposureSettings(container::gpu::ExposureSettings settings) {
       std::clamp(finiteOr(settings.meteringHighPercentile, 0.95f),
                  settings.meteringLowPercentile + 0.01f, 1.0f);
   return settings;
+}
+
+bool rasterFrameAllowsOit(const FrameRecordParams &p) {
+  return !p.debug.fullWireframe() &&
+         displayModeRecordsOit(static_cast<container::ui::GBufferViewMode>(p.debug.displayMode));
 }
 
 bool shouldRecordTransparentOit(const FrameRecordParams &p,
