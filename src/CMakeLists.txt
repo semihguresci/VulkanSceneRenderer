@@ -281,18 +281,22 @@ add_library(VulkanSceneRenderer_renderer
 
 target_compile_features(VulkanSceneRenderer_renderer PUBLIC cxx_std_23)
 find_package(Git QUIET)
-set(CONTAINER_GIT_REVISION "unknown")
-if(GIT_FOUND)
-    execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
-        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" OUTPUT_VARIABLE CONTAINER_GIT_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE)
-    execute_process(COMMAND "${GIT_EXECUTABLE}" diff --quiet HEAD
-        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" RESULT_VARIABLE CONTAINER_GIT_DIRTY)
-    if(CONTAINER_GIT_DIRTY)
-        string(APPEND CONTAINER_GIT_REVISION "-dirty")
-    endif()
-endif()
+include(GitRevision)
+container_read_git_revision(CONTAINER_GIT_REVISION "${GIT_EXECUTABLE}" "${CMAKE_SOURCE_DIR}")
+
+set(renderer_build_revision_source "${CMAKE_CURRENT_BINARY_DIR}/RendererBuildRevision.cpp")
+add_custom_target(container_renderer_build_revision
+    COMMAND "${CMAKE_COMMAND}"
+        "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+        "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
+        "-DOUTPUT_FILE=${renderer_build_revision_source}"
+        -P "${CMAKE_SOURCE_DIR}/cmake/GenerateRendererBuildRevision.cmake"
+    BYPRODUCTS "${renderer_build_revision_source}"
+    VERBATIM
+)
+add_dependencies(VulkanSceneRenderer_renderer container_renderer_build_revision)
+target_sources(VulkanSceneRenderer_renderer PRIVATE "${renderer_build_revision_source}")
 target_compile_definitions(VulkanSceneRenderer_renderer PRIVATE
-    CONTAINER_GIT_REVISION="${CONTAINER_GIT_REVISION}"
     CONTAINER_BUILD_CONFIG="$<CONFIG>"
     CONTAINER_BUILD_COMPILER="${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}"
 )
@@ -411,7 +415,6 @@ foreach(target BimImportBenchmark BimImportAllocationBenchmark)
     add_executable(${target} EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tools/bim_import_benchmark.cpp)
     target_link_libraries(${target} PRIVATE VulkanSceneRenderer_Core nlohmann_json::nlohmann_json)
     target_compile_definitions(${target} PRIVATE
-        CONTAINER_GIT_REVISION="${CONTAINER_GIT_REVISION}"
         CONTAINER_BUILD_CONFIG="$<CONFIG>"
         CONTAINER_BUILD_COMPILER="${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}"
     )
