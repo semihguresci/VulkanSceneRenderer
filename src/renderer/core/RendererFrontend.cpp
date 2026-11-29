@@ -4453,6 +4453,7 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
   if (svc_.config.screenReflections != ScreenReflectionMode::Off) {
     json["screenReflections"] = {
         {"mode", static_cast<uint32_t>(svc_.config.screenReflections)},
+        {"recordedSamples", subs_.screenReflectionPass ? subs_.screenReflectionPass->recordedSamples() : 0},
         {"allocationBytes", subs_.screenReflectionPass ? subs_.screenReflectionPass->allocationBytes() : 0},
         {"depthPyramidMipLevels", subs_.screenReflectionPass ? subs_.screenReflectionPass->depthPyramidMipLevels() : 0},
         {"depthPyramidAllocationBytes",

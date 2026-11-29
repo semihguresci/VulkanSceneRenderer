@@ -292,6 +292,7 @@ class FrameResourceManager {
   RenderingPassHandle   transformGizmoPass_{VK_NULL_HANDLE};
   VkSampleCountFlagBits sampleCount_{VK_SAMPLE_COUNT_1_BIT};
   VkImageUsageFlags sceneColorMsaaUsage_{VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+  VkImageUsageFlags pickIdMsaaUsage_{VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
 
   std::vector<FrameResources> frames_;
   FrameResourceRegistry resourceRegistry_{};

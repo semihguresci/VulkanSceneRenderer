@@ -1,3 +1,15 @@
+#ifndef SCREEN_REFLECTION_MSAA
+#define SCREEN_REFLECTION_MSAA 0
+#endif
+
+#if SCREEN_REFLECTION_MSAA
+#define DEFERRED_MSAA_GBUFFER 1
+#include "standard_msaa_locations.slang"
+#define REFLECTION_LOAD(texture, pixel, sample) texture.Load(int2(pixel), int(sample.index))
+#else
+#define REFLECTION_LOAD(texture, pixel, sample) texture.Load(int3(pixel, 0))
+#endif
+
 #include "brdf_common.slang"
 #include "lighting_structs.slang"
 #include "material_data_common.slang"
@@ -9,27 +21,30 @@
 #endif
 
 [[vk::binding(0, 0)]] ConstantBuffer<CameraBuffer> camera;
-[[vk::binding(2, 0)]] Texture2D<float4> albedoImage;
-[[vk::binding(3, 0)]] Texture2D<float4> normalImage;
-[[vk::binding(4, 0)]] Texture2D<float4> materialImage;
+[[vk::binding(2, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) albedoImage;
+[[vk::binding(3, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) normalImage;
+[[vk::binding(4, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) materialImage;
 [[vk::binding(11, 0)]] TextureCube<float4> environmentSpecular;
 [[vk::binding(12, 0)]] Texture2D<float2> brdfLut;
 [[vk::binding(13, 0)]] SamplerState environmentSampler;
 [[vk::binding(14, 0)]] SamplerState brdfSampler;
 [[vk::binding(15, 0)]] Texture2D<float> ambientOcclusion;
 [[vk::binding(16, 0)]] SamplerState aoSampler;
-[[vk::binding(17, 0)]] Texture2D<float4> specularImage;
-[[vk::binding(21, 0)]] Texture2D<float4> materialLayers;
-[[vk::binding(22, 0)]] Texture2D<float4> materialSheen;
+[[vk::binding(17, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) specularImage;
+[[vk::binding(21, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) materialLayers;
+[[vk::binding(22, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) materialSheen;
 [[vk::binding(0, 1)]] ConstantBuffer<LightingBuffer> lights;
 [[vk::binding(3, 2)]] StructuredBuffer<GpuMaterial> materials;
-[[vk::binding(0, 3)]] Texture2D<float4> opaqueColor;
+[[vk::binding(0, 3)]] DEFERRED_GBUFFER_TEXTURE(float4) opaqueColor;
 [[vk::binding(1, 3)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> sceneColor;
-[[vk::binding(2, 3)]] Texture2D<float> sceneDepth;
+[[vk::binding(2, 3)]] DEFERRED_GBUFFER_TEXTURE(float) sceneDepth;
 [[vk::binding(8, 3)]] Texture2D<uint4> previousReflection;
 [[vk::binding(9, 3)]] [[vk::image_format("rgba32ui")]] RWTexture2D<uint4> currentReflection;
+#if SCREEN_REFLECTION_MSAA
+[[vk::binding(12, 3)]] [[vk::image_format("rgba16f")]] RWTexture2DArray<float4> reflectedSamples;
+#endif
 [[vk::binding(10, 3)]] Texture2D<float2> depthIntervals;
-[[vk::binding(11, 3)]] Texture2D<uint> opaqueObjectIds;
+[[vk::binding(11, 3)]] DEFERRED_GBUFFER_TEXTURE(uint) opaqueObjectIds;
 
 struct ScreenReflectionConstants
 {
@@ -60,6 +75,13 @@ struct ReflectionHit
     uint reason;
 };
 
+struct ReflectionSample
+{
+    uint index;
+    uint count;
+    float2 offset;
+};
+
 static const uint kReflectionHit = 0u;
 static const uint kReflectionIneligible = 1u;
 static const uint kReflectionInvalidRay = 2u;
@@ -74,22 +96,22 @@ float3 reflectionReasonColor(uint reason)
     return float3(reason & 1u, (reason >> 1u) & 1u, (reason >> 2u) & 1u);
 }
 
-float2 reflectionPixelUv(int2 pixel)
+float2 reflectionPixelUv(int2 pixel, ReflectionSample sample)
 {
-    return (float2(pixel) + 0.5) / float2(settings.extent);
+    return (float2(pixel) + sample.offset) / float2(settings.extent);
 }
 
-float3 reflectionNormal(int2 pixel)
+float3 reflectionNormal(int2 pixel, ReflectionSample sample)
 {
-    return SafeNormalize(normalImage.Load(int3(pixel, 0)).xyz * 2.0 - 1.0,
+    return SafeNormalize(REFLECTION_LOAD(normalImage, pixel, sample).xyz * 2.0 - 1.0,
         float3(0.0, 1.0, 0.0));
 }
 
-bool reflectionPosition(int2 pixel, out float3 world)
+bool reflectionPosition(int2 pixel, ReflectionSample sample, out float3 world)
 {
-    float depth = sceneDepth.Load(int3(pixel, 0));
+    float depth = REFLECTION_LOAD(sceneDepth, pixel, sample);
     return depth > 0.0 && depth <= 1.0 &&
-        TryReconstructWorldPosition(reflectionPixelUv(pixel), depth,
+        TryReconstructWorldPosition(reflectionPixelUv(pixel, sample), depth,
             camera.inverseViewProj, world);
 }
 
@@ -120,16 +142,28 @@ float3 sampleRoughDirection(float3 direction, float roughness, uint2 pixel)
     return normalize(direction + radius * (cos(angle) * tangent + sin(angle) * cross(direction, tangent)));
 }
 
-uint packReflectionNormal(float3 normal)
+uint packReflectionNormal(float3 normal, uint sampleIndex)
 {
+#if SCREEN_REFLECTION_MSAA
+    // Store the position of the representative history sample without
+    // increasing the frame's history allocation. 2x through 16x use four bits.
+    uint3 quantized = uint3(round(saturate(normal * 0.5 + 0.5) * 15.0));
+    return quantized.x | (quantized.y << 4u) | (quantized.z << 8u) | (sampleIndex << 12u);
+#else
     uint3 quantized = uint3(round(saturate(normal * 0.5 + 0.5) * 31.0));
     return quantized.x | (quantized.y << 5u) | (quantized.z << 10u);
+#endif
 }
 
 float3 unpackReflectionNormal(uint bits)
 {
+#if SCREEN_REFLECTION_MSAA
+    float3 components = float3(bits & 15u, (bits >> 4u) & 15u, (bits >> 8u) & 15u);
+    return SafeNormalize(components * (2.0 / 15.0) - 1.0, float3(0, 1, 0));
+#else
     float3 components = float3(bits & 31u, (bits >> 5u) & 31u, (bits >> 10u) & 31u);
     return SafeNormalize(components * (2.0 / 31.0) - 1.0, float3(0, 1, 0));
+#endif
 }
 
 uint reflectionHistoryFingerprint(uint2 receiver, uint2 screen, uint2 ray, float rayShare)
@@ -145,7 +179,7 @@ uint reflectionHistoryFingerprint(uint2 receiver, uint2 screen, uint2 ray, float
 
 // History stores the signed correction per unit of replacement confidence.
 // Only the current sample determines how much of the base lobe is replaced.
-float3 filterReflection(int2 pixel, float3 world, float3 normal, uint fingerprint,
+float3 filterReflection(int2 pixel, ReflectionSample sample, float3 world, float3 normal, uint fingerprint,
     float hitDistance, float roughness, float confidence, float3 correction, out bool accepted,
     out uint4 stored)
 {
@@ -153,7 +187,7 @@ float3 filterReflection(int2 pixel, float3 world, float3 normal, uint fingerprin
     stored = uint4(0);
     if (confidence < 0.01)
         return correction;
-    float depth = sceneDepth.Load(int3(pixel, 0));
+    float depth = REFLECTION_LOAD(sceneDepth, pixel, sample);
     if (depth < 1e-5)
         return correction;
 
@@ -164,15 +198,22 @@ float3 filterReflection(int2 pixel, float3 world, float3 normal, uint fingerprin
         if (projected.valid && all(projected.uv >= 0.0) && all(projected.uv < 1.0))
         {
             int2 address = int2(projected.uv * settings.extent);
+            ReflectionSample previousSample = sample;
             uint4 past = previousReflection.Load(int3(address, 0));
+#if SCREEN_REFLECTION_MSAA
+            previousSample.index = past.z >> 28u;
+            previousSample.offset = StandardMsaaSampleLocation(sample.count,
+                min(previousSample.index, sample.count - 1u));
+#endif
             float previousConfidence = float((past.y >> 16u) & 255u) / 255.0;
             float previousDepth = f16tof32(past.z & 0xffffu);
             float3 previousWorld;
-            if (previousConfidence > 0.0 && abs(previousConfidence - confidence) < 0.25 &&
+            if (previousSample.index < sample.count && previousConfidence > 0.0 &&
+                abs(previousConfidence - confidence) < 0.25 &&
                 past.w == fingerprint &&
                 abs(float(past.y >> 24u) - float(distanceCode)) <= 2.0 + 12.0 * roughness &&
                 dot(unpackReflectionNormal(past.z >> 16u), normal) > 0.94 &&
-                TryReconstructWorldPosition(reflectionPixelUv(address), previousDepth,
+                TryReconstructWorldPosition(reflectionPixelUv(address, previousSample), previousDepth,
                     camera.previousInverseViewProj, previousWorld) &&
                 distance(world, previousWorld) < 0.02 + 0.012 * reflectionViewDepth(world))
             {
@@ -196,7 +237,7 @@ float3 filterReflection(int2 pixel, float3 world, float3 normal, uint fingerprin
     uint confidenceCode = uint(round(saturate(confidence) * 255.0));
     stored = uint4(f32tof16(correction.x) | (f32tof16(correction.y) << 16u),
         f32tof16(correction.z) | (confidenceCode << 16u) | (distanceCode << 24u),
-        f32tof16(depth) | (packReflectionNormal(normal) << 16u), fingerprint);
+        f32tof16(depth) | (packReflectionNormal(normal, sample.index) << 16u), fingerprint);
     return correction;
 }
 
@@ -225,6 +266,7 @@ struct ProjectedReflectionRay
     float startDepth;
     float depthSlope;
     float limit;
+    ReflectionSample sample;
 };
 
 float traceDistance(ProjectedReflectionRay ray, float fraction)
@@ -246,7 +288,7 @@ bool testReflectionHit(ProjectedReflectionRay ray, int2 pixel, float reverseDept
 {
     float3 surface;
     if (reverseDepth <= 0.0 || reverseDepth > 1.0 || !isfinite(reverseDepth) ||
-        !TryReconstructWorldPosition(reflectionPixelUv(pixel), reverseDepth, camera.inverseViewProj, surface))
+        !TryReconstructWorldPosition(reflectionPixelUv(pixel, ray.sample), reverseDepth, camera.inverseViewProj, surface))
         return false;
 
     float t = traceDistance(ray, fraction);
@@ -265,7 +307,7 @@ bool testReflectionHit(ProjectedReflectionRay ray, int2 pixel, float reverseDept
         {
             float4 projected = mul(camera.viewProj, float4(ray.origin + ray.direction * intersection, 1.0));
             float2 projectedPixel = temporalSceneNdcToUv(projected.xy / projected.w) * settings.extent;
-            if (all(abs(projectedPixel - (float2(pixel) + 0.5)) < 0.85))
+            if (all(abs(projectedPixel - (float2(pixel) + ray.sample.offset)) < 0.85))
                 t = intersection;
         }
     }
@@ -276,13 +318,13 @@ bool testReflectionHit(ProjectedReflectionRay ray, int2 pixel, float reverseDept
             hit.reason = kReflectionThickness;
         return false;
     }
-    if (dot(reflectionNormal(pixel), ray.direction) >= -0.015)
+    if (dot(reflectionNormal(pixel, ray.sample), ray.direction) >= -0.015)
     {
         hit.reason = kReflectionBackFace;
         return false;
     }
 
-    float2 uv = reflectionPixelUv(pixel);
+    float2 uv = reflectionPixelUv(pixel, ray.sample);
     float2 edge = min(uv, 1.0 - uv);
     hit.pixel = pixel;
     hit.distance = t;
@@ -308,7 +350,8 @@ ReflectionHit traceLinearReflection(ProjectedReflectionRay ray, float span, uint
         int2 pixel = int2(floor(ray.startPixel + ray.delta * fraction));
         if (any(pixel < 0) || any(pixel >= int2(settings.extent)))
             return hit;
-        if (testReflectionHit(ray, pixel, sceneDepth.Load(int3(pixel, 0)), fraction, 0.0.xx, false, hit))
+        if (testReflectionHit(ray, pixel, REFLECTION_LOAD(sceneDepth, pixel, ray.sample),
+                              fraction, 0.0.xx, false, hit))
             return hit;
     }
     if (1.5 + float(settings.maxSteps) * stride <= span)
@@ -373,7 +416,7 @@ ReflectionHit traceHiZReflection(ProjectedReflectionRay ray, float span, float r
         float2 depth;
         if (mip == 0u)
         {
-            float leaf = sceneDepth.Load(int3(cell, 0));
+            float leaf = REFLECTION_LOAD(sceneDepth, cell, ray.sample);
             depth = isfinite(leaf) && leaf > 0.0 && leaf <= 1.0 ? leaf.xx : float2(0.0, 1.0);
         }
         else
@@ -412,7 +455,7 @@ ReflectionHit traceHiZReflection(ProjectedReflectionRay ray, float span, float r
     return hit;
 }
 
-ReflectionHit traceScreenReflection(float3 origin, float3 direction, float roughness)
+ReflectionHit traceScreenReflection(float3 origin, float3 direction, float roughness, ReflectionSample sample)
 {
     ReflectionHit hit = {};
     hit.reason = kReflectionInvalidRay;
@@ -440,31 +483,34 @@ ReflectionHit traceScreenReflection(float3 origin, float3 direction, float rough
     if (!isfinite(span) || span < 2.0)
         return hit;
 
-    ProjectedReflectionRay ray = {origin, direction, startPixel, delta, float2(start.w, end.w),
+    // The depth samples indexed by this trace form a grid shifted relative to
+    // pixel centers. March in that grid so its leaf cells line up with samples.
+    ProjectedReflectionRay ray = {origin, direction, startPixel + (0.5.xx - sample.offset),
+        delta, float2(start.w, end.w),
         float2(startNdc.z, endNdc.z), reflectionViewDepth(origin), dot(direction, camera.cameraForward.xyz),
-        kMaxDistance * clipFraction * 0.9999};
+        kMaxDistance * clipFraction * 0.9999, sample};
     uint exitReason = clipFraction < 1.0 ? kReflectionScreenExit : kReflectionNoDepth;
     if (settings.history.z == 0u)
         return traceLinearReflection(ray, span, exitReason);
     return traceHiZReflection(ray, span, roughness, exitReason);
 }
 
-float3 roughReflectionColor(ReflectionHit hit, float roughness)
+float3 roughReflectionColor(ReflectionHit hit, float roughness, ReflectionSample sample)
 {
-    float3 result = opaqueColor.Load(int3(hit.pixel, 0)).rgb;
+    float3 result = REFLECTION_LOAD(opaqueColor, hit.pixel, sample).rgb;
     int radius = int(round(roughness * roughness * min(12.0, 2.0 + hit.distance)));
     if (radius == 0)
         return result;
     float3 center;
-    if (!reflectionPosition(hit.pixel, center))
+    if (!reflectionPosition(hit.pixel, sample, center))
         return result;
     bool hasOpaqueIds = settings.history.w != 0u;
-    uint centerObject = hasOpaqueIds ? opaqueObjectIds.Load(int3(hit.pixel, 0)) : 0u;
+    uint centerObject = hasOpaqueIds ? REFLECTION_LOAD(opaqueObjectIds, hit.pixel, sample) : 0u;
     if (hasOpaqueIds && centerObject == 0u)
         return result;
     float centerDepth = reflectionViewDepth(center);
-    float3 centerNormal = reflectionNormal(hit.pixel);
-    uint centerMaterial = DecodeGBufferMaterialIndex(materialImage.Load(int3(hit.pixel, 0)).w);
+    float3 centerNormal = reflectionNormal(hit.pixel, sample);
+    uint centerMaterial = DecodeGBufferMaterialIndex(REFLECTION_LOAD(materialImage, hit.pixel, sample).w);
     float weight = 1.0;
     const int2 offsets[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
     for (uint i = 0; i < 4; ++i)
@@ -472,64 +518,61 @@ float3 roughReflectionColor(ReflectionHit hit, float roughness)
         int2 pixel = hit.pixel + offsets[i] * radius;
         if (any(pixel < 0) || any(pixel >= int2(settings.extent)))
             continue;
-        if (hasOpaqueIds && opaqueObjectIds.Load(int3(pixel, 0)) != centerObject)
+        if (hasOpaqueIds && REFLECTION_LOAD(opaqueObjectIds, pixel, sample) != centerObject)
             continue;
         float3 world;
-        if (!reflectionPosition(pixel, world) ||
+        if (!reflectionPosition(pixel, sample, world) ||
             abs(reflectionViewDepth(world) - centerDepth) > 0.03 + centerDepth * 0.01 ||
-            dot(reflectionNormal(pixel), centerNormal) < 0.85 ||
-            DecodeGBufferMaterialIndex(materialImage.Load(int3(pixel, 0)).w) != centerMaterial)
+            dot(reflectionNormal(pixel, sample), centerNormal) < 0.85 ||
+            DecodeGBufferMaterialIndex(REFLECTION_LOAD(materialImage, pixel, sample).w) != centerMaterial)
             continue;
-        result += opaqueColor.Load(int3(pixel, 0)).rgb * 0.5;
+        result += REFLECTION_LOAD(opaqueColor, pixel, sample).rgb * 0.5;
         weight += 0.5;
     }
     return result / weight;
 }
 
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void computeMain(uint3 id : SV_DispatchThreadID)
+float4 shadeReflection(int2 pixel, ReflectionSample sample, out uint4 stored)
 {
-    if (any(id.xy >= settings.extent))
-        return;
-    int2 pixel = int2(id.xy);
-    float4 base = opaqueColor.Load(int3(pixel, 0));
+    const uint sampleIndex = sample.index;
+    const float2 sampleOffset = sample.offset;
+    float4 base = REFLECTION_LOAD(opaqueColor, pixel, sample);
     float4 result = settings.debugView != 0 ? float4(0.0, 0.0, 0.0, base.a) : base;
     if (settings.debugView == 6u)
         result.rgb = reflectionReasonColor(kReflectionIneligible);
-    uint4 stored = uint4(0);
+    stored = uint4(0);
     float3 world;
-    float4 albedo = albedoImage.Load(int3(pixel, 0));
-    float4 parameters = materialImage.Load(int3(pixel, 0));
+    float4 albedo = REFLECTION_LOAD(albedoImage, pixel, sample);
+    float4 parameters = REFLECTION_LOAD(materialImage, pixel, sample);
     if (albedo.a > 0.0 && parameters.y < kMaxRoughness &&
-        reflectionPosition(pixel, world))
+        reflectionPosition(pixel, sample, world))
     {
         float roughness = clamp(parameters.y, 0.045, 1.0);
         float metallic = saturate(parameters.x);
         uint materialIndex = DecodeGBufferMaterialIndex(parameters.w);
         GpuMaterial material = materials[materialIndex];
         DeferredMaterialLayerTerms layers = DecodeDeferredMaterialLayerTerms(material,
-            materialLayers.Load(int3(pixel, 0)), materialSheen.Load(int3(pixel, 0)));
-        ExtendedPbrTerms extended = LoadDeferredExtendedPbrTerms(material, pixel, layers.transmissionFactor);
-        float3 normal = reflectionNormal(pixel);
+            REFLECTION_LOAD(materialLayers, pixel, sample), REFLECTION_LOAD(materialSheen, pixel, sample));
+        ExtendedPbrTerms extended = LoadDeferredExtendedPbrTerms(material, pixel, layers.transmissionFactor
+            DEFERRED_GBUFFER_SAMPLE_ARGS);
+        float3 normal = reflectionNormal(pixel, sample);
         float3 view = SafeNormalize(camera.cameraWorldPosition.xyz - world, float3(0.0, 0.0, 1.0));
         bool orthographic = all(camera.viewProj[3].xyz == 0.0);
         float3 traceView = orthographic ? -camera.cameraForward.xyz : view;
         float3 direction = reflect(-traceView, ExtendedPbrIblNormal(normal, traceView, roughness, extended));
-        direction = sampleRoughDirection(direction, roughness, id.xy);
+        direction = sampleRoughDirection(direction, roughness, uint2(pixel));
         // Opaque/alpha-masked base lobes only. With aerial perspective the HDR
         // input contains distance-dependent eye-path in-scattering.
         if (layers.transmissionFactor <= 0.0 && lights.aerialGeometry.w <= 0.0 && dot(normal, direction) > 0.0)
         {
-            ReflectionHit hit = traceScreenReflection(world + normal * 0.008, direction, roughness);
+            ReflectionHit hit = traceScreenReflection(world + normal * 0.008, direction, roughness, sample);
             if (settings.debugView == 5u || settings.debugView == 6u)
             {
                 if (settings.debugView == 5u && hit.reason == kReflectionHit)
-                    result.rgb = float3(reflectionPixelUv(hit.pixel), hit.distance);
+                    result.rgb = float3(reflectionPixelUv(hit.pixel, sample), hit.distance);
                 if (settings.debugView == 6u)
                     result.rgb = reflectionReasonColor(hit.reason);
-                sceneColor[pixel] = result;
-                return;
+                return result;
             }
             float roughnessWeight = 1.0 - smoothstep(0.30, kMaxRoughness, roughness);
             hit.confidence = roughnessWeight * saturate(hit.confidence);
@@ -544,8 +587,8 @@ void computeMain(uint3 id : SV_DispatchThreadID)
             {
                 // The normal map steers the ray, but it can bend the direction
                 // below the actual surface and cause a hit on the receiver.
-                float3 geometricNormal = ReconstructDepthGeometricNormal(id.xy, settings.extent,
-                    world, normal, sceneDepth, camera.inverseViewProj);
+                float3 geometricNormal = ReconstructDepthGeometricNormal(uint2(pixel), settings.extent,
+                    world, normal, sceneDepth, camera.inverseViewProj DEFERRED_DEPTH_SAMPLE_ARGS);
                 if (dot(geometricNormal, direction) > 0.0)
                     rayHit = traceFallbackReflection(world, geometricNormal, direction, roughness);
             }
@@ -566,7 +609,7 @@ void computeMain(uint3 id : SV_DispatchThreadID)
                 // Replace precisely the base specular IBL already in the HDR
                 // input. Direct, diffuse, clearcoat, and sheen remain intact.
                 float nDotV = max(dot(normal, view), 0.0);
-                float3 dielectric = specularImage.Load(int3(pixel, 0)).rgb;
+                float3 dielectric = REFLECTION_LOAD(specularImage, pixel, sample).rgb;
                 float3 f0 = EvaluateDeferredPbrF0FromDielectricColor(albedo.rgb, metallic,
                     dielectric, layers.iridescenceFactor, material.iridescenceIor,
                     layers.iridescenceThickness, nDotV);
@@ -579,7 +622,7 @@ void computeMain(uint3 id : SV_DispatchThreadID)
                 float ao = saturate(FiniteScalarOr(parameters.z, 1.0));
                 if (lights.gtaoEnabled != 0u)
                     ao *= saturate(FiniteScalarOr(
-                        ambientOcclusion.SampleLevel(aoSampler, reflectionPixelUv(pixel), 0.0), 1.0));
+                        ambientOcclusion.SampleLevel(aoSampler, reflectionPixelUv(pixel, sample), 0.0), 1.0));
                 float scale = SpecularIblOcclusion(nDotV, roughness, ao) *
                     DeferredClearcoatBaseEnergyScale(layers.clearcoatFactor) *
                     DeferredSheenBaseEnergyScale(layers.sheenColor);
@@ -590,7 +633,7 @@ void computeMain(uint3 id : SV_DispatchThreadID)
                 float3 change = 0.0.xxx;
                 if (hit.confidence > 0.0)
                     change += (1.0 - rayShare) * (max(Finite3Or(
-                        roughReflectionColor(hit, roughness), 0.0.xxx), 0.0.xxx) - originalRadiance);
+                        roughReflectionColor(hit, roughness, sample), 0.0.xxx), 0.0.xxx) - originalRadiance);
 #if SCREEN_REFLECTION_RAY_QUERY
                 if (fallbackConfidence > 0.0)
                     change += rayShare * (rayHit.radiance - originalRadiance);
@@ -601,12 +644,12 @@ void computeMain(uint3 id : SV_DispatchThreadID)
                     bool accepted = false;
                     if (settings.history.x != 0u && settings.history.w != 0u)
                     {
-                        uint2 receiverKey = uint2(opaqueObjectIds.Load(int3(pixel, 0)), materialIndex);
+                        uint2 receiverKey = uint2(REFLECTION_LOAD(opaqueObjectIds, pixel, sample), materialIndex);
                         uint2 screenKey = uint2(0u);
                         if (hit.confidence > 0.0)
                         {
-                            screenKey = uint2(opaqueObjectIds.Load(int3(hit.pixel, 0)),
-                                DecodeGBufferMaterialIndex(materialImage.Load(int3(hit.pixel, 0)).w));
+                            screenKey = uint2(REFLECTION_LOAD(opaqueObjectIds, hit.pixel, sample),
+                                DecodeGBufferMaterialIndex(REFLECTION_LOAD(materialImage, hit.pixel, sample).w));
                         }
                         if (receiverKey.x != 0u && (hit.confidence <= 0.0 || screenKey.x != 0u))
                         {
@@ -614,7 +657,7 @@ void computeMain(uint3 id : SV_DispatchThreadID)
                                 ? uint2(fallbackInstance + 1u, fallbackMaterial) : uint2(0u);
                             uint fingerprint = reflectionHistoryFingerprint(receiverKey, screenKey, rayKey, rayShare);
                             bool fromRay = fallbackConfidence > hit.confidence;
-                            correction = filterReflection(pixel, world, normal, fingerprint,
+                            correction = filterReflection(pixel, sample, world, normal, fingerprint,
                                 fromRay ? fallbackDistance : hit.distance, roughness,
                                 replacementConfidence, correction, accepted, stored);
                         }
@@ -625,7 +668,39 @@ void computeMain(uint3 id : SV_DispatchThreadID)
             }
         }
     }
+    return result;
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void computeMain(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= settings.extent))
+        return;
+    int2 pixel = int2(id.xy);
+    uint4 stored = uint4(0);
+#if SCREEN_REFLECTION_MSAA
+    uint width, height, samples;
+    opaqueColor.GetDimensions(width, height, samples);
+    if (id.x >= width || id.y >= height || !HasStandardMsaaSampleLocations(samples))
+        return;
+
+    float4 resolved = 0.0.xxxx;
+    [loop] for (uint i = 0u; i < samples; ++i)
+    {
+        ReflectionSample sample = {i, samples, StandardMsaaSampleLocation(samples, i)};
+        uint4 sampleHistory;
+        float4 color = shadeReflection(pixel, sample, sampleHistory);
+        reflectedSamples[uint3(id.xy, i)] = color;
+        resolved += color;
+        if (((stored.y >> 16u) & 255u) == 0u && ((sampleHistory.y >> 16u) & 255u) != 0u)
+            stored = sampleHistory;
+    }
+    sceneColor[pixel] = resolved / float(samples);
+#else
+    ReflectionSample sample = {0u, 1u, 0.5.xx};
+    sceneColor[pixel] = shadeReflection(pixel, sample, stored);
+#endif
     if (settings.history.x != 0u)
         currentReflection[pixel] = stored;
-    sceneColor[pixel] = result;
 }

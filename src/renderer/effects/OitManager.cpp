@@ -73,8 +73,16 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
            forwardRasterPipelineReady(frame, ForwardRasterPipelineId::TransparentMsaaFrontCull) &&
            forwardRasterPipelineReady(frame, ForwardRasterPipelineId::TransparentMsaaNoCull);
 
-  if ((frame.services.screenReflectionPass && frame.services.screenReflectionPass->ready(frame)) ||
-      !passEnabled(RenderPassId::DepthPrepass) || !passEnabled(RenderPassId::GBuffer) ||
+  const auto* reflections = frame.services.screenReflectionPass;
+  const bool reflectionsScheduled = passEnabled(RenderPassId::ScreenReflections) &&
+      !frame.debug.fullWireframe() && reflections && reflections->ready(frame);
+  // The volume and homogeneous fog paths read the original multisampled HDR.
+  // Keep their existing shared route until they can also consume reflected layers.
+  if (reflectionsScheduled && (fogScheduled || volumeScheduled ||
+                               !reflections->multisampleColorReady(frame)))
+    return false;
+
+  if (!passEnabled(RenderPassId::DepthPrepass) || !passEnabled(RenderPassId::GBuffer) ||
       !passEnabled(RenderPassId::DepthToReadOnly) ||
       !frame.imageBinding(deferred, "scene-depth-msaa") ||
       !frame.framebuffer(deferred, "lighting-framebuffer-msaa") ||
@@ -134,7 +142,19 @@ OitNativeComposeInputs oitNativeComposeInputs(const FrameRecordParams& frame) {
       metadata->size < sizeof(OitMetadata))
     return {};
 
-  const auto* multisampleColor = usesMultisampleOit(frame)
+  const bool multisample = usesMultisampleOit(frame);
+  const auto* graph = frame.services.renderGraph;
+  const auto* reflections = frame.services.screenReflectionPass;
+  // The graph reports structural activity during readiness and current-frame
+  // activity while recording. A skipped reflection pass has no array to read.
+  const bool reflectedSamples = multisample && graph && reflections &&
+      graph->isPassActive(RenderPassId::ScreenReflections) && reflections->multisampleColorReady(frame);
+  const VkImageView layeredSampleColorView = reflectedSamples
+      ? reflections->multisampleColorView(frame.runtime.imageIndex) : VK_NULL_HANDLE;
+  if (reflectedSamples && layeredSampleColorView == VK_NULL_HANDLE)
+    return {};
+
+  const auto* multisampleColor = multisample && !reflectedSamples
       ? frame.imageBinding(technique, "scene-color-msaa") : nullptr;
   return {.imageIndex = frame.runtime.imageIndex,
           .sceneColor = color->image,
@@ -146,7 +166,8 @@ OitNativeComposeInputs oitNativeComposeInputs(const FrameRecordParams& frame) {
           .nodeBufferSize = nodes->size,
           .metadataBuffer = metadata->buffer,
           .multisampleColor = multisampleColor ? multisampleColor->image : VK_NULL_HANDLE,
-          .multisampleColorView = multisampleColor ? multisampleColor->view : VK_NULL_HANDLE};
+          .multisampleColorView = multisampleColor ? multisampleColor->view : VK_NULL_HANDLE,
+          .layeredSampleColorView = layeredSampleColorView};
 }
 
 VkBufferMemoryBarrier2 makeOitCounterReadBarrier(VkBuffer counterBuffer) {
@@ -194,6 +215,7 @@ OitManager::OitManager(std::shared_ptr<container::gpu::VulkanDevice> device)
 OitManager::~OitManager() {
   if (pipelines_ == nullptr)
     return;
+  layeredSampleComposePipeline_.reset();
   multisampleComposePipeline_.reset();
   composePipeline_.reset();
   pipelines_->destroyDescriptorPool(composePool_);
@@ -226,10 +248,17 @@ void OitManager::prepareNativeComposeResources(
         shaderRoot / "spv_shaders" / "oit_native_compose.comp.spv",
         composeLayout_, "oit-native-compose");
   }
-  if (multisampleComposePipeline_ == VK_NULL_HANDLE && device_->enabledFeatures().sampleRateShading) {
-    multisampleComposePipeline_ = pipelines.createComputePipeline(
-        shaderRoot / "spv_shaders" / "oit_native_compose_msaa.comp.spv",
-        composeLayout_, "oit-native-compose-msaa");
+  if (device_->enabledFeatures().sampleRateShading) {
+    if (multisampleComposePipeline_ == VK_NULL_HANDLE) {
+      multisampleComposePipeline_ = pipelines.createComputePipeline(
+          shaderRoot / "spv_shaders" / "oit_native_compose_msaa.comp.spv",
+          composeLayout_, "oit-native-compose-msaa");
+    }
+    if (layeredSampleComposePipeline_ == VK_NULL_HANDLE) {
+      layeredSampleComposePipeline_ = pipelines.createComputePipeline(
+          shaderRoot / "spv_shaders" / "oit_native_compose_msaa_layers.comp.spv",
+          composeLayout_, "oit-native-compose-msaa-layers");
+    }
   }
   if (composeSets_.size() == imageCount)
     return;
@@ -256,14 +285,18 @@ void OitManager::prepareNativeComposeResources(
 }
 
 bool OitManager::nativeCompositionReady(const OitNativeComposeInputs& inputs) const {
+  const bool attachmentSamples = inputs.multisampleColor != VK_NULL_HANDLE;
+  const bool layeredSamples = inputs.layeredSampleColorView != VK_NULL_HANDLE;
+  const bool samplesReady = layeredSamples
+      ? !attachmentSamples && layeredSampleComposePipeline_ != VK_NULL_HANDLE
+      : !attachmentSamples || (multisampleComposePipeline_ != VK_NULL_HANDLE &&
+                               inputs.multisampleColorView != VK_NULL_HANDLE);
   return composePipeline_ != VK_NULL_HANDLE && inputs.imageIndex < composeSets_.size() &&
          inputs.sceneColor != VK_NULL_HANDLE && inputs.sceneColorView != VK_NULL_HANDLE &&
          inputs.extent.width > 0 && inputs.extent.height > 0 &&
          inputs.headPointerImage != VK_NULL_HANDLE && inputs.headPointerView != VK_NULL_HANDLE &&
          inputs.nodeBuffer != VK_NULL_HANDLE && inputs.nodeBufferSize >= sizeof(OitNode) &&
-         inputs.metadataBuffer != VK_NULL_HANDLE &&
-         (inputs.multisampleColor == VK_NULL_HANDLE ||
-          (multisampleComposePipeline_ != VK_NULL_HANDLE && inputs.multisampleColorView != VK_NULL_HANDLE));
+         inputs.metadataBuffer != VK_NULL_HANDLE && samplesReady;
 }
 
 bool OitManager::recordNativeComposition(
@@ -271,14 +304,16 @@ bool OitManager::recordNativeComposition(
   if (cmd == VK_NULL_HANDLE || !nativeCompositionReady(inputs))
     return false;
 
-  const bool multisample = inputs.multisampleColor != VK_NULL_HANDLE;
+  const bool attachmentSamples = inputs.multisampleColor != VK_NULL_HANDLE;
+  const bool layeredSamples = inputs.layeredSampleColorView != VK_NULL_HANDLE;
   const VkDescriptorSet set = composeSets_[inputs.imageIndex];
   const VkDescriptorImageInfo sceneColor{VK_NULL_HANDLE, inputs.sceneColorView, VK_IMAGE_LAYOUT_GENERAL};
   const VkDescriptorImageInfo heads{VK_NULL_HANDLE, inputs.headPointerView, VK_IMAGE_LAYOUT_GENERAL};
   const VkDescriptorBufferInfo nodes{inputs.nodeBuffer, 0, inputs.nodeBufferSize};
   const VkDescriptorBufferInfo metadata{inputs.metadataBuffer, 0, sizeof(OitMetadata)};
-  const VkDescriptorImageInfo multisampleColor{
-      VK_NULL_HANDLE, inputs.multisampleColorView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  const VkDescriptorImageInfo sampleColor{
+      VK_NULL_HANDLE, layeredSamples ? inputs.layeredSampleColorView : inputs.multisampleColorView,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
   const std::array<VkWriteDescriptorSet, 5> writes{{
       {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1,
        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sceneColor, nullptr, nullptr},
@@ -289,8 +324,8 @@ bool OitManager::recordNativeComposition(
       {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 3, 0, 1,
        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &metadata, nullptr},
       {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 4, 0, 1,
-       VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &multisampleColor, nullptr, nullptr}}};
-  vkUpdateDescriptorSets(device_->device(), multisample ? 5u : 4u,
+       VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &sampleColor, nullptr, nullptr}}};
+  vkUpdateDescriptorSets(device_->device(), attachmentSamples || layeredSamples ? 5u : 4u,
                          writes.data(), 0, nullptr);
 
   constexpr VkImageSubresourceRange colorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -351,12 +386,14 @@ bool OitManager::recordNativeComposition(
       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
       .bufferMemoryBarrierCount = 1,
       .pBufferMemoryBarriers = &nodeBarrier,
-      .imageMemoryBarrierCount = multisample ? 3u : 2u,
+      .imageMemoryBarrierCount = attachmentSamples ? 3u : 2u,
       .pImageMemoryBarriers = images.data()};
   vkCmdPipelineBarrier2(cmd, &before);
 
-  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                    multisample ? multisampleComposePipeline_ : composePipeline_);
+  VkPipeline pipeline = attachmentSamples ? multisampleComposePipeline_ : composePipeline_;
+  if (layeredSamples)
+    pipeline = layeredSampleComposePipeline_;
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, composeLayout_,
                           0, 1, &set, 0, nullptr);
   vkCmdDispatch(cmd, (inputs.extent.width + 7) / 8,
@@ -377,7 +414,7 @@ bool OitManager::recordNativeComposition(
   std::swap(multisampleReady.oldLayout, multisampleReady.newLayout);
   const VkDependencyInfo after{
       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-      .imageMemoryBarrierCount = multisample ? 2u : 1u,
+      .imageMemoryBarrierCount = attachmentSamples ? 2u : 1u,
       .pImageMemoryBarriers = afterImages.data()};
   vkCmdPipelineBarrier2(cmd, &after);
   return true;

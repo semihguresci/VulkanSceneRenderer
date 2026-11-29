@@ -511,6 +511,10 @@ void FrameResourceManager::create(
                                            sampleCount_, sceneExtent_)
           ? deferredLightingMsaaPass
           : VK_NULL_HANDLE;
+  pickIdMsaaUsage_ = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  if (deferredLightingMsaaPass_ != VK_NULL_HANDLE &&
+      supportsSampledMsaaSceneColor(device_->physicalDevice(), formats_.pickId, sampleCount_, sceneExtent_))
+    pickIdMsaaUsage_ |= VK_IMAGE_USAGE_SAMPLED_BIT;
 
   validateOitFormatSupport();
   validatePickIdFormatSupport();
@@ -655,7 +659,7 @@ void FrameResourceManager::create(
                    gbufferMsaaUsage,
                    VK_IMAGE_ASPECT_COLOR_BIT, sampleCount_);
       f.pickIdMsaa = createAttachment(formats_.pickId,
-                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                   pickIdMsaaUsage_,
                    VK_IMAGE_ASPECT_COLOR_BIT, sampleCount_);
       f.materialLayersMsaa = createAttachment(formats_.materialLayers,
                    gbufferMsaaUsage,
@@ -1821,6 +1825,8 @@ void FrameResourceManager::publishFrameResourceBindings() {
       bindImage("gbuffer-specular-msaa", f.specularMsaa, colorUsage);
       bindImage("gbuffer-material-layers-msaa", f.materialLayersMsaa, colorUsage);
       bindImage("gbuffer-material-sheen-msaa", f.materialSheenMsaa, colorUsage);
+      if ((pickIdMsaaUsage_ & VK_IMAGE_USAGE_SAMPLED_BIT) != 0)
+        bindImage("pick-id-msaa", f.pickIdMsaa, pickIdMsaaUsage_);
     }
     bindImage("albedo", f.albedo,
               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |

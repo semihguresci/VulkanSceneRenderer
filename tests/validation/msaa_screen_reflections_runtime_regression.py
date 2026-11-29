@@ -15,7 +15,7 @@ from display_capture_test_support import validation_log_error
 from frame_resource_initialization_runtime_regression import capture_command, require
 from screen_reflections_runtime_regression import (
     Asset, CARD_CENTER, EYE, FOV, HEIGHT, TARGET, WIDTH, analytic_hit, camera_axes, card_point,
-    project_point, read_linear,
+    fixture as reflection_fixture, history_trail, project, project_point, read_linear,
 )
 
 
@@ -95,19 +95,25 @@ def write_sequence(path):
                             visibility(10, 3, True), visibility(14, 3, False), visibility(15, 4, True)]))
 
 
-def capture(renderer, output, model, sequence, mode, args, row):
-    image = output / f"ssr-{mode}.exr"
+def capture_linear(renderer, output, model, sequence, name, mode, args, row, *, startup_samples=1,
+                   target=TARGET, history=False, ray=False):
+    image = output / f"ssr-{name}.exr"
     log = image.with_suffix(".log")
-    command = capture_command(renderer, model, sequence, image, TECHNIQUE)
+    command = capture_command(renderer, model, sequence, image, TECHNIQUE, startup_samples=startup_samples)
     option_values = {"--width": [WIDTH], "--height": [HEIGHT], "--directional-intensity": [0],
-                     "--camera-position": EYE, "--camera-target": TARGET, "--camera-fov": [FOV]}
+                     "--camera-position": EYE, "--camera-target": target, "--camera-fov": [FOV]}
     for flag, values in option_values.items():
         argument = command.index(flag) + 1
         command[argument:argument + len(values)] = list(map(str, values))
-    command += ["--screen-reflections", mode, "--no-screen-reflections-history"]
+    command += ["--screen-reflections", mode]
+    if not history:
+        command.append("--no-screen-reflections-history")
+    if ray:
+        command.remove("--no-ray-query")
+        command += ["--screen-reflections-ray-query", "--ray-shadows", "raster"]
     row.update(command=command, log=str(log), captures={})
     if args.generate_only:
-        return {}
+        return image
 
     env = dict(os.environ, VK_LAYER_SETTINGS_PATH=str(output), VK_LOADER_DEBUG="layer")
     if args.layer_dir:
@@ -119,6 +125,13 @@ def capture(renderer, output, model, sequence, mode, args, row):
     require(child.returncode == 0 and not validation_log_error(messages)
             and 'Insert instance layer "VK_LAYER_KHRONOS_validation"' in messages, f"Vulkan capture failed: {log}")
     row["validationClean"] = True
+    return image
+
+
+def capture(renderer, output, model, sequence, mode, args, row):
+    image = capture_linear(renderer, output, model, sequence, mode, mode, args, row)
+    if args.generate_only:
+        return {}
 
     images = {}
     for label, (frame, samples, visible_panes) in FRAMES.items():
@@ -135,6 +148,9 @@ def capture(renderer, output, model, sequence, mode, args, row):
                 and not reflection.get("historyAvailable") and not reflection.get("rayFallbackActive")
                 and ("OitClear" in passes) == bool(visible_panes) and ("OitResolve" in passes) == bool(visible_panes),
                 f"Unexpected SSR or transparency runtime state: {state_path}, {reflection}, {sorted(passes)}")
+        if not args.expect_legacy:
+            require(reflection.get("recordedSamples", 0) == (samples if mode != "off" else 0),
+                    f"Unexpected number of SSR samples at {state_path}: {reflection}")
         require(Path(state["scene"]["primary"]).resolve() == model and state["scene"]["primaryObjectCount"] == 5
                 and set(nodes) == set(range(5)) and visible == (0, 1, 2, *visible_panes),
                 f"Unexpected primary scene or visibility at {state_path}: {state['scene']}, {visible}")
@@ -183,6 +199,126 @@ def compare(images, receiver_pixel, evidence, expect_legacy):
                 f"SSR contribution did not follow the reflective samples: {evidence}")
 
 
+def focus_capture(renderer, output, model, plan, name, mode, args, row, *, target=TARGET, history=False, ray=False):
+    sequence = output / f"{name}.sequence.json"
+    save(sequence, plan)
+    image = capture_linear(renderer, output, model, sequence, name, mode, args, row, startup_samples=4,
+                           target=target, history=history, ray=ray)
+    if args.generate_only:
+        return {}
+
+    images = {}
+    mode_id = {"low": 1, "high": 2, "history": 6}[mode]
+    for frame in plan["sampleFrames"]:
+        path = sample_path(image, frame, plan["frames"])
+        telemetry = path.with_suffix(".telemetry.json")
+        state = json.loads(telemetry.read_bytes())
+        passes = {entry["name"] for entry in state["passes"] if entry["active"]}
+        reflection = state.get("screenReflections", {})
+        require(state["technique"] == TECHNIQUE and state["validationEnabled"] and state["msaaSamples"] == 4
+                and not state["taa"]["enabled"] and "ScreenReflections" in passes
+                and reflection.get("recordedSamples") == 4 and reflection.get("mode") == mode_id
+                and reflection.get("historyAvailable") == history and reflection.get("rayFallbackRequested") == ray
+                and reflection.get("rayFallbackAvailable") == ray and reflection.get("rayFallbackActive") == ray
+                and Path(state["scene"]["primary"]).resolve() == model,
+                f"Unexpected SSR runtime state: {telemetry}, {reflection}, {sorted(passes)}")
+        row["captures"][frame] = dict(image=str(path), build=state["build"], telemetry=str(telemetry),
+                                      activePasses=sorted(passes), screenReflections=reflection,
+                                      cameraProjection=state["camera"]["unjitteredViewProjColumns"])
+        images[frame] = read_linear(path, (WIDTH, HEIGHT))
+    return images
+
+
+def require_same_camera(*runs):
+    projections = {json.dumps(sample["cameraProjection"]) for row in runs for sample in row["captures"].values()}
+    require(len(projections) == 1, "Camera changed across SSR captures")
+
+
+def verify_history(renderer, output, args, report, quality):
+    model = output / "history-same-material.gltf"
+    (x, y), receiver, _, _ = analytic_hit()
+    direction = (receiver - EYE) * [1, -1, 1]
+    rear = CARD_CENTER + direction / np.linalg.norm(direction) * .045
+
+    def tint_warm(asset, primitive, _):
+        primitive["attributes"]["COLOR_0"] = asset.accessor("VEC4", [[.72, .22, .12, 1]] * 4)
+
+    def tint_rear(asset, primitive, _):
+        primitive["material"] = asset.model["meshes"][1]["primitives"][0]["material"]
+        primitive["attributes"]["COLOR_0"] = asset.accessor("VEC4", [[.56, .34, .20, 1]] * 4)
+
+    reflection_fixture(model, .045, card_color=(1, 1, 1, 1), card_size=(.25, .42), card_setup=tint_warm,
+                       blocker=(rear, (.50, .61), 1), blocker_setup=tint_rear)
+    asset = json.loads(model.read_bytes())
+    require(asset["meshes"][1]["primitives"][0]["material"] == asset["meshes"][2]["primitives"][0]["material"],
+            "History fixture must use distinct reflector sources with the same material")
+
+    frames = [1, 4, 5, 6]
+    motion = dict(schemaVersion=1, frames=frames[-1], sampleFrames=frames, objectName="Red card",
+                  objectTranslation=[dict(frame=1, translation=[0, 0, 0]), dict(frame=4, translation=[0, 0, 0]),
+                                     dict(frame=5, translation=[2.5, 0, 0])])
+    reset_motion = {**motion, "events": [dict(frame=frame, reset=True) for frame in frames]}
+    warm_row = report["runs"][f"{quality}-history-warm"] = {}
+    reset_row = report["runs"][f"{quality}-history-reset"] = {}
+    warm = focus_capture(renderer, output, model, motion, f"{quality}-history-warm", quality, args, warm_row, history=True)
+    reset = focus_capture(renderer, output, model, reset_motion, f"{quality}-history-reset", quality, args, reset_row,
+                          history=True)
+    if args.generate_only:
+        return
+
+    require_same_camera(warm_row, reset_row)
+    warm_reprojected = {f: capture["screenReflections"]["historyReprojected"] for f, capture in warm_row["captures"].items()}
+    require(warm_reprojected == {1: False, 4: True, 5: True, 6: True} and
+            not any(capture["screenReflections"]["historyReprojected"] for capture in reset_row["captures"].values()),
+            f"Unexpected history lifecycle for {quality}: {warm_reprojected}")
+    require(all(capture["screenReflections"]["historyAllocationBytes"] >= WIDTH * HEIGHT * 32
+                for capture in warm_row["captures"].values()), f"Incomplete history allocation for {quality}")
+    np.testing.assert_array_equal(warm[1], reset[1], err_msg=f"{quality}: first history frame differs from a reset frame")
+
+    patch = np.s_[y - 4:y + 5, x - 4:x + 5]
+    stale_color = {frame: history_trail(reset[4][patch], reset[frame][patch], warm[frame][patch]) for frame in (5, 6)}
+    require(all(scores["maxTrailFraction"] < .015 and scores["maxLinearError"] < .006 for scores in stale_color.values()),
+            f"{quality}: history leaked from a different object with the same material: {stale_color}")
+    report["comparisons"][f"{quality}-history"] = dict(receiverPixel=[x, y], reprojected=warm_reprojected,
+                                                      sameMaterialSourceChange=stale_color)
+
+
+def verify_ray_fallback(renderer, output, args, report, quality):
+    model = output / "ray-offscreen-card.gltf"
+    center = np.array([.35, 2.8, -1.5])
+    target = np.array([0., -.5, 0.])
+    card_size = (.45, .30)
+    corners_y = [project_point(center + [sx * card_size[0], sy * card_size[1], 0.], target)[1]
+                 for sx in (-1, 1) for sy in (-1, 1)]
+    require(max(corners_y) < 0, f"Ray target must be entirely off screen: {corners_y}")
+    reflection_fixture(model, .045, card_center=center, card_size=card_size)
+    frames = [4, 8]
+    plan = dict(schemaVersion=1, frames=frames[-1], sampleFrames=frames,
+                events=[dict(frame=6, nodeFlags=dict(sourceNode=1, visible=False))])
+    screen_row = report["runs"][f"{quality}-screen-only"] = {}
+    hybrid_row = report["runs"][f"{quality}-ray-fallback"] = {}
+    screen = focus_capture(renderer, output, model, plan, f"{quality}-screen-only", quality, args, screen_row,
+                           target=target)
+    hybrid = focus_capture(renderer, output, model, plan, f"{quality}-ray-fallback", quality, args, hybrid_row,
+                           target=target, ray=True)
+    if args.generate_only:
+        return
+
+    require_same_camera(screen_row, hybrid_row)
+    x, y = project(center * [1, -1, 1], target)
+    patch = np.s_[y - 4:y + 5, x - 5:x + 6]
+    controls = np.stack([screen[4][patch], screen[8][patch], hybrid[8][patch]])
+    ray_patch = hybrid[4][patch]
+    ray_red = float(ray_patch[..., 0].mean())
+    control_red = controls[..., 0].mean(axis=(1, 2)).tolist()
+    require(ray_red > max(control_red) + .25 and ray_red > float(ray_patch[..., 1].mean()) + .25,
+            f"{quality}: no ray reflection from the off-screen red source: {ray_red}, {control_red}")
+    np.testing.assert_allclose(controls, 0., atol=.012, rtol=0,
+                               err_msg=f"{quality}: screen-only or source-removed control leaked light")
+    report["comparisons"][f"{quality}-ray"] = dict(receiverPixel=[x, y], cardCornerRows=corners_y,
+                                                  rayRed=ray_red, controlRed=control_red)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path, required=True)
@@ -191,7 +327,13 @@ def main():
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--managed-output", action="store_true")
     parser.add_argument("--expect-legacy", action="store_true", help="verify the resolved-depth legacy route")
+    parser.add_argument("--history", nargs="?", const="high", choices=("high", "low", "both"),
+                        help="verify 4× history and rejection of a different source sharing the same material")
+    parser.add_argument("--ray", nargs="?", const="high", choices=("high", "low", "both"),
+                        help="verify a 4× ray-query reflection from an off-screen source")
     args = parser.parse_args()
+    if args.expect_legacy and (args.history or args.ray):
+        parser.error("--expect-legacy applies only to the mirror/glass edge regression")
     if not args.generate_only and os.environ.get(GPU_OPT_IN) != "1":
         print(f"SKIP: set {GPU_OPT_IN}=1 to run Vulkan captures")
         return 77
@@ -200,23 +342,29 @@ def main():
     if args.managed_output:
         output = Path(tempfile.mkdtemp(prefix="run-", dir=output))
     print(f"Captures: {output}", flush=True)
-    model, sequence = output / "ssr-material-boundary.gltf", output / "capture.json"
-    fixture = write_fixture(model)
-    write_sequence(sequence)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
     report = dict(rendererSha256=None if args.generate_only else hashlib.sha256(renderer.read_bytes()).hexdigest(),
-                  generatedOnly=args.generate_only, expectedLegacy=args.expect_legacy, fixture=fixture,
+                  generatedOnly=args.generate_only, expectedLegacy=args.expect_legacy,
                   runs={}, comparisons={}, passed=False)
     try:
-        images = {}
-        for mode in ("off", "high"):
-            row = report["runs"][mode] = {}
-            images[mode] = capture(renderer, output, model, sequence, mode, args, row)
+        for selected, verify in ((args.history, verify_history), (args.ray, verify_ray_fallback)):
+            if selected:
+                for quality in (("high", "low") if selected == "both" else (selected,)):
+                    verify(renderer, output, args, report, quality)
+        if not (args.history or args.ray):
+            model, sequence = output / "ssr-material-boundary.gltf", output / "capture.json"
+            report["fixture"] = write_fixture(model)
+            write_sequence(sequence)
+            images = {}
+            for mode in ("off", "high"):
+                row = report["runs"][mode] = {}
+                images[mode] = capture(renderer, output, model, sequence, mode, args, row)
+            if not args.generate_only:
+                require_same_camera(*report["runs"].values())
+                compare(images, report["fixture"]["receiverPixel"], report["comparisons"], args.expect_legacy)
         if not args.generate_only:
-            projection = report["runs"]["off"]["captures"]["clear4"]["cameraProjection"]
-            require(all(sample["cameraProjection"] == projection for row in report["runs"].values()
-                        for sample in row["captures"].values()), "Camera changed across SSR captures")
-            compare(images, fixture["receiverPixel"], report["comparisons"], args.expect_legacy)
+            require(hashlib.sha256(renderer.read_bytes()).hexdigest() == report["rendererSha256"],
+                    "Renderer changed across captures")
             print(report["comparisons"], flush=True)
         report["passed"] = not args.generate_only
     finally:

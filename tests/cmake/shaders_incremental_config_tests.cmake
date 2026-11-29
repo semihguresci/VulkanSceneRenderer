@@ -259,10 +259,14 @@ set(expected_outputs
         tile_light_cull.comp.spv
         tile_light_cull_msaa.comp.spv
         oit_native_compose_msaa.comp.spv
+        oit_native_compose_msaa_layers.comp.spv
         screen_reflections.comp.spv
         screen_reflections_ray.comp.spv
+        screen_reflections_msaa.comp.spv
+        screen_reflections_msaa_ray.comp.spv
         hiz_generate.comp.spv
         screen_reflections_hiz.comp.spv
+        screen_reflections_hiz_msaa.comp.spv
         volumetric_fog_inject.comp.spv
         volumetric_fog_integrate.comp.spv
         volumetric_fog_composite.comp.spv
@@ -314,7 +318,7 @@ file(STRINGS "${invocation_log}" invocations)
 foreach(invocation IN LISTS invocations)
     string(FIND "${invocation}" "hiz_generate.slang" hiz_source)
     if(NOT hiz_source EQUAL -1)
-        string(FIND "${invocation}" "screen_reflections_hiz.comp.spv" reflection_hiz_output)
+        string(FIND "${invocation}" "screen_reflections_hiz" reflection_hiz_output)
         string(FIND "${invocation}" "-DHIZ_REFLECTION_NEAREST=1" reflection_hiz_define)
         if((reflection_hiz_output EQUAL -1 AND NOT reflection_hiz_define EQUAL -1) OR
            (NOT reflection_hiz_output EQUAL -1 AND reflection_hiz_define EQUAL -1))
@@ -440,11 +444,11 @@ endif()
 count_slang_invocations(hiz_changed_invocation_count)
 math(EXPR hiz_changed_invocation_delta
     "${hiz_changed_invocation_count} - ${forward_changed_invocation_count}")
-if(NOT hiz_changed_invocation_delta EQUAL 2)
+if(NOT hiz_changed_invocation_delta EQUAL 3)
     message(FATAL_ERROR
         "Expected changing hiz_generate.slang to rebuild its culling and reflection variants, "
         "but fake slangc invocation delta was ${hiz_changed_invocation_delta}.")
 endif()
-expect_output_invocations(2 hiz_generate.comp.spv screen_reflections_hiz.comp.spv)
-list(REMOVE_ITEM unchanged_outputs hiz_generate.comp.spv screen_reflections_hiz.comp.spv)
+expect_output_invocations(2 hiz_generate.comp.spv screen_reflections_hiz.comp.spv screen_reflections_hiz_msaa.comp.spv)
+list(REMOVE_ITEM unchanged_outputs hiz_generate.comp.spv screen_reflections_hiz.comp.spv screen_reflections_hiz_msaa.comp.spv)
 expect_output_invocations(1 ${unchanged_outputs})

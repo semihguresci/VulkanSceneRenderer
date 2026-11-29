@@ -4,7 +4,11 @@
 [[vk::binding(1, 0)]] [[vk::image_format("r32ui")]] RWTexture2D<uint> headPointerImage;
 [[vk::binding(2, 0)]] StructuredBuffer<TransparentNode> transparentNodes;
 [[vk::binding(3, 0)]] ConstantBuffer<OitMetadataBuffer> uOit;
+#if defined(OIT_OPAQUE_SAMPLE_ARRAY)
+[[vk::binding(4, 0)]] Texture2DArray<float4> opaqueSamples;
+#else
 [[vk::binding(4, 0)]] Texture2DMS<float4> opaqueSamples;
+#endif
 
 float FiniteOr(float value, float fallback) { return isfinite(value) ? value : fallback; }
 float3 FiniteColorOr(float3 value, float3 fallback) { return all(isfinite(value)) ? value : fallback; }
@@ -30,7 +34,11 @@ void computeMain(uint3 id : SV_DispatchThreadID)
     float3 resolved = 0.0.xxx;
     [loop] for (uint sampleIndex = 0u; sampleIndex < samples; ++sampleIndex)
     {
+#if defined(OIT_OPAQUE_SAMPLE_ARRAY)
+        float3 opaque = opaqueSamples.Load(int4(int2(pixel), int(sampleIndex), 0)).rgb;
+#else
         float3 opaque = opaqueSamples.Load(int2(pixel), int(sampleIndex)).rgb;
+#endif
         resolved += ResolveOitList(head, opaque, true, OitSampleFlags(sampleIndex)).compositedColor;
     }
     sceneColor[pixel] = float4(clamp(resolved / float(samples), -65504.0.xxx, 65504.0.xxx), sceneColor[pixel].a);

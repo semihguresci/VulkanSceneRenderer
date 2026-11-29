@@ -79,6 +79,7 @@ constexpr std::array kMultisampleGBufferColors{
     std::pair{"gbuffer-specular-msaa", VK_FORMAT_R16G16B16A16_SFLOAT},
     std::pair{"gbuffer-material-layers-msaa", VK_FORMAT_R16G16B16A16_SFLOAT},
     std::pair{"gbuffer-material-sheen-msaa", VK_FORMAT_R16G16B16A16_SFLOAT},
+    std::pair{"pick-id-msaa", VK_FORMAT_R32_UINT},
 };
 
 void prepareDeferredMultisampleLightingInputs(VkCommandBuffer cmd, const FrameRecordParams& p) {
@@ -92,7 +93,7 @@ void prepareDeferredMultisampleLightingInputs(VkCommandBuffer cmd, const FrameRe
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-        .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1873,7 +1874,7 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
   };
   const auto deferBimDisplayOverlays = [canRecordReflections](const FrameRecordParams& p) {
     return screenReflectionDebugView(p.debug.screenReflections) == 0u &&
-           canRecordReflections(p) && hasDeferredRasterBimDisplayOverlays(p);
+           canRecordReflections(p) && !usesMultisampleOit(p) && hasDeferredRasterBimDisplayOverlays(p);
   };
   const auto recordVolume = [deferred](VkCommandBuffer cmd, const FrameRecordParams &p) {
     if (p.services.openVdbVolumeRenderer) {

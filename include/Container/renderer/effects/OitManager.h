@@ -43,6 +43,8 @@ struct OitNativeComposeInputs {
   VkBuffer metadataBuffer{VK_NULL_HANDLE};
   VkImage multisampleColor{VK_NULL_HANDLE};
   VkImageView multisampleColorView{VK_NULL_HANDLE};
+  // Published for compute reads by the pass that writes the sample layers.
+  VkImageView layeredSampleColorView{VK_NULL_HANDLE};
 };
 
 [[nodiscard]] bool usesMultisampleOit(const FrameRecordParams& frame);
@@ -90,6 +92,7 @@ class OitManager {
   VkPipelineLayout composeLayout_{VK_NULL_HANDLE};
   container::gpu::ComputePipeline composePipeline_;
   container::gpu::ComputePipeline multisampleComposePipeline_;
+  container::gpu::ComputePipeline layeredSampleComposePipeline_;
   VkDescriptorPool composePool_{VK_NULL_HANDLE};
   std::vector<VkDescriptorSet> composeSets_;
 };

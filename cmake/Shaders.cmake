@@ -299,9 +299,17 @@ add_slang_output(
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/screen_reflections.slang" "computeMain"
     "${COMPILED_SHADERS_DIR}/screen_reflections_ray.comp.spv"
     -DSCREEN_REFLECTION_RAY_QUERY=1 -capability spvRayQueryKHR)
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/screen_reflections.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/screen_reflections_msaa.comp.spv" -DSCREEN_REFLECTION_MSAA=1)
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/screen_reflections.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/screen_reflections_msaa_ray.comp.spv"
+    -DSCREEN_REFLECTION_MSAA=1 -DSCREEN_REFLECTION_RAY_QUERY=1 -capability spvRayQueryKHR)
 
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/hiz_generate.slang" "computeMain"
     "${COMPILED_SHADERS_DIR}/screen_reflections_hiz.comp.spv" -DHIZ_REFLECTION_NEAREST=1)
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/hiz_generate.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/screen_reflections_hiz_msaa.comp.spv"
+    -DHIZ_REFLECTION_NEAREST=1 -DHIZ_REFLECTION_MSAA=1)
 
 foreach(FOG_STAGE inject integrate composite composite_msaa)
     string(TOUPPER "${FOG_STAGE}" FOG_DEFINE)
@@ -311,6 +319,9 @@ endforeach()
 
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/openvdb_volume.slang" "computeMain"
     "${COMPILED_SHADERS_DIR}/openvdb_volume_msaa.comp.spv" -DOPENVDB_MSAA=1)
+
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/oit_native_compose_msaa.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/oit_native_compose_msaa_layers.comp.spv" -DOIT_OPAQUE_SAMPLE_ARRAY=1)
 
 # Vulkan guarantees only four bound descriptor sets. Keep raster lighting
 # usable on that limit without reserving a fifth set for optional DDGI.
