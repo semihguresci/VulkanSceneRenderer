@@ -10,12 +10,12 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from robotics_isaac_compare import load_bundle, verify_dependencies, verify_robot, verify_stage
-from robotics_isaac_sdk import _check_isaac_sim_version, _configure_render_witness
+from robotics_isaac_sdk import _check_isaac_sim_version, _configure_render_witness, _physics_witnesses
 from robotics_isaac_smoke import check_sdk_process
 
 
@@ -125,6 +125,8 @@ class BundleIntegrityTests(BundleWorkspace):
         self.assertEqual(bundle["witnessTicks"], [0, 30, 60, 90])
         self.assertAlmostEqual(bundle["samples"][60]["yawRadians"], .35)
         self.assertEqual([row["distanceMeters"] for row in bundle["rays"]], [4., 3., 1., None])
+        self.assertEqual([row["normalWorld"] for row in bundle["rays"]],
+                         [[-1., 0., 0.], [0., -1., 0.], [0., 0., 1.], None])
 
     def test_unsafe_manifest_path_rejected(self):
         self.manifest["files"]["../scene.usda"] = self.manifest["files"].pop("scene.usda")
@@ -165,6 +167,15 @@ class BundleIntegrityTests(BundleWorkspace):
         self.refresh("collision.json")
         with self.assertRaisesRegex(RuntimeError, "wall-x native ray did not hit the fixture entity #27"):
             load_bundle(self.directory)
+
+    def test_load_preserves_the_measured_native_hit_normal(self):
+        collision_path = self.directory / "collision.json"
+        collision = json.loads(collision_path.read_bytes())
+        normal = [-.9999999999995, .000001, 0.]
+        collision["raycasts"][0]["hit"]["normal"] = normal
+        write_json(collision_path, collision)
+        self.refresh("collision.json")
+        self.assertEqual(load_bundle(self.directory)["rays"][0]["normalWorld"], normal)
 
 
 @unittest.skipUnless(importlib.util.find_spec("pxr"), "OpenUSD required for stage composition controls")
@@ -238,6 +249,9 @@ class NativeFixtureTests(unittest.TestCase):
             self.assertEqual(len(bundle["samples"]), 91)
             self.assertEqual(bundle["witnessTicks"], [0, 30, 60, 90])
             self.assertEqual([ray["sourceId"] for ray in bundle["rays"]], [27, 37, 17, None])
+            collision = json.loads((moved / "collision.json").read_bytes())
+            expected_normals = [row["hit"]["normal"] if row["hit"] else None for row in collision["raycasts"]]
+            self.assertEqual([ray["normalWorld"] for ray in bundle["rays"]], expected_normals)
             self.assertEqual(bundle["stage"], (moved / "replay.usda").resolve(strict=True))
             self.assertEqual(manifest["provenance"]["rendererImportScale"], 2.5)
             if importlib.util.find_spec("pxr") is not None:
@@ -245,6 +259,64 @@ class NativeFixtureTests(unittest.TestCase):
 
                 verify_dependencies(bundle)
                 verify_stage(Usd.Stage.Open(str(bundle["stage"])), bundle)
+
+
+class SdkPhysicsWitnessTests(BundleWorkspace):
+    def setUp(self):
+        super().setUp()
+        self.bundle = load_bundle(self.directory)
+        self.verified = {"colliders": {27: "/World/Colliders/XWall", 37: "/World/Colliders/YWall",
+                                       17: "/World/Colliders/Floor"}}
+        self.hits = {
+            (1, 0, 0): {"hit": True, "collision": "/World/Colliders/XWall", "distance": 4.,
+                        "position": (4., 0., 1.), "normal": (-1., 0., 0.)},
+            (0, 1, 0): {"hit": True, "collision": "/World/Colliders/YWall", "distance": 3.,
+                        "position": (0., 3., 1.), "normal": (0., -1., 0.)},
+            (0, 0, -1): {"hit": True, "collision": "/World/Colliders/Floor", "distance": 1.,
+                         "position": (0., 0., 0.), "normal": (0., 0., 1.)},
+            (-1, 0, 0): {"hit": False},
+        }
+
+    def run_witnesses(self):
+        def cast(origin, direction, distance):
+            self.assertEqual(origin, (0, 0, 1))
+            self.assertEqual(distance, 8.)
+            return self.hits[direction]
+
+        carb = ModuleType("carb")
+        carb.Float3 = lambda *values: tuple(values)
+        omni = ModuleType("omni")
+        omni.__path__ = []
+        omni.physx = ModuleType("omni.physx")
+        omni.physx.get_physx_scene_query_interface = lambda: SimpleNamespace(raycast_closest=cast)
+        omni.timeline = ModuleType("omni.timeline")
+        omni.timeline.get_timeline_interface = Mock()
+        modules = {module.__name__: module for module in (carb, omni, omni.physx, omni.timeline)}
+        report = {}
+        with patch.dict(sys.modules, modules):
+            _physics_witnesses(Mock(), self.bundle, self.verified, report)
+        return report["rayWitnesses"]
+
+    def test_physx_witness_accepts_normals_and_keeps_clear_ray(self):
+        rows = self.run_witnesses()
+        self.assertEqual([row["name"] for row in rows], ["wall-x", "wall-y", "floor", "clear"])
+        self.assertEqual([row["actual"].get("normal") for row in rows],
+                         [[-1., 0., 0.], [0., -1., 0.], [0., 0., 1.], None])
+        self.assertEqual([row["expected"]["normalWorld"] for row in rows],
+                         [ray["normalWorld"] for ray in self.bundle["rays"]])
+        self.assertEqual([row["actual"]["hit"] for row in rows], [True, True, True, False])
+
+    def test_physx_witness_requires_floor_normal(self):
+        del self.hits[(0, 0, -1)]["normal"]
+        with self.assertRaisesRegex(RuntimeError, r"floor.*normal"):
+            self.run_witnesses()
+
+    def test_physx_witness_rejects_reversed_or_malformed_wall_normal(self):
+        for normal in ((1., 0., 0.), (-1., 0.), ("bogus", 0., 0.), (float("nan"), 0., 0.), None):
+            with self.subTest(normal=normal):
+                self.hits[(1, 0, 0)]["normal"] = normal
+                with self.assertRaisesRegex(RuntimeError, r"wall-x.*normal"):
+                    self.run_witnesses()
 
 
 class SdkVersionTests(unittest.TestCase):

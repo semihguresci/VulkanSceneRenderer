@@ -89,7 +89,7 @@ def load_rays(queries, collision):
 
         require("hit" in result, f"{name} native ray is missing its hit field")
         hit = result["hit"]
-        measured = None
+        measured = normal = None
         if source_id is None:
             require(hit is None, f"{name} native ray should miss, got {hit}")
         else:
@@ -99,11 +99,12 @@ def load_rays(queries, collision):
             check_vector((measured,), (distance,), f"{name} native hit distance in metres")
             point = [origin + distance * axis for origin, axis in zip(RAY_ORIGIN, direction)]
             check_vector(vector(hit.get("position"), f"{name} native hit position"), point, f"{name} native hit position")
-            normal = [-axis for axis in direction]
-            check_vector(vector(hit.get("normal"), f"{name} native hit normal"), normal, f"{name} native hit normal")
+            normal = vector(hit.get("normal"), f"{name} native hit normal")
+            check_vector(normal, [-axis for axis in direction], f"{name} native hit normal")
             require(hit.get("walkableSupport") is (source_id == 17), f"{name} native hit has the wrong support flag")
         rays.append({"name": name, "originMeters": list(RAY_ORIGIN), "direction": list(direction),
-                     "maxDistanceMeters": RAY_LENGTH, "sourceId": source_id, "distanceMeters": measured})
+                     "maxDistanceMeters": RAY_LENGTH, "sourceId": source_id, "distanceMeters": measured,
+                     "normalWorld": normal})
     return rays
 
 
