@@ -73,6 +73,7 @@ enum class CaptureFsrFailure : uint8_t;
 struct CaptureViewportPointer;
 struct CaptureSample;
 struct CaptureBimAnnotations;
+struct CaptureBimViewpoint;
 struct CaptureBimClash;
 struct CaptureBimSunHours;
 struct CaptureDdgiRoomPlan;
@@ -189,6 +190,7 @@ namespace container::ui {
 class GuiManager;
 struct GuiPanelBounds;
 struct ViewpointSnapshotState;
+struct ViewpointComponentVisibility;
 } // namespace container::ui
 
 namespace container::window {
@@ -388,6 +390,7 @@ private:
   std::optional<glm::vec4> captureSectionPlane_{};
   std::optional<container::gpu::SceneClipState> captureBoxClip_{};
   std::optional<uint32_t> captureBimHiddenObject_{};
+  std::shared_ptr<const container::ui::ViewpointSnapshotState> captureBimViewpoint_{};
   std::optional<int> captureBimLodBias_{};
   std::optional<uint32_t> pendingDdgiSceneFit_{};
   std::optional<DdgiProbeVolumeDesc> fittedDdgiVolume_{};
@@ -1324,6 +1327,13 @@ private:
   currentViewpointSnapshot() const;
   bool restoreViewpointSnapshot(
       const container::ui::ViewpointSnapshotState &snapshot);
+  void applyCaptureBimViewpoint(const container::temporal::CaptureBimViewpoint &event);
+  [[nodiscard]] double bimViewpointMetresPerRendererUnit() const;
+  void setBimViewpointVisibility(const container::ui::ViewpointComponentVisibility *visibility);
+  std::shared_ptr<const container::ui::ViewpointComponentVisibility> bimViewpointVisibility_{};
+  std::shared_ptr<const std::vector<uint8_t>> bimViewpointVisibilityMask_{};
+  uint64_t bimViewpointVisibilityRevision_{};
+  uint64_t bimViewpointVisibilityGeneration_{};
   void presentSceneControls();
   void selectMeshNodeAtCursor(double cursorX, double cursorY);
   void selectBimObject(uint32_t objectIndex,

@@ -1639,12 +1639,8 @@ std::string ViewpointModelPathKey(std::string_view value) {
 
 bool ViewpointSnapshotModelMismatch(const ViewpointSnapshotState &snapshot,
                                     const BimInspectionState &inspection) {
-  if (!inspection.hasScene || inspection.modelPath.empty() ||
-      snapshot.bimModelPath.empty()) {
-    return false;
-  }
-  return ViewpointModelPathKey(snapshot.bimModelPath) !=
-         ViewpointModelPathKey(inspection.modelPath);
+  return viewpointModelMismatch(snapshot, inspection.modelPath,
+                                inspection.modelSourceFingerprints);
 }
 
 float BimMeasurementExtent(float extent) {
@@ -2049,6 +2045,16 @@ void DrawSemanticLegendEntry(container::renderer::BimSemanticColorMode mode,
 }
 
 } // namespace
+
+bool viewpointModelMismatch(
+    const ViewpointSnapshotState &snapshot, std::string_view currentPath,
+    std::span<const container::util::ContentFingerprint> currentFingerprints) {
+  if (!snapshot.bimModelSourceFingerprints.empty()) {
+    return !std::ranges::equal(snapshot.bimModelSourceFingerprints, currentFingerprints);
+  }
+  return !snapshot.bimModelPath.empty() &&
+         ViewpointModelPathKey(snapshot.bimModelPath) != ViewpointModelPathKey(currentPath);
+}
 
 void detail::drawBimGraphSpatialEdges(
     const renderer::BimRelationshipGraph &graph,
@@ -4342,6 +4348,20 @@ void GuiManager::setSectionPlaneState(const SectionPlaneState &state) {
   sectionPlaneAxis_ = -1;
 }
 
+void GuiManager::applyViewpointPresentation(const ViewpointPresentationState &state) {
+  setSectionPlaneState(state.sectionPlane);
+  bimBoxClipState_ = state.boxClip;
+  bimFloorPlanOverlayState_ = state.floorPlan;
+  bimClipCapHatchingUiState_ = state.clipCapHatching;
+  bimLayerVisibilityState_ = state.layers;
+}
+
+void GuiManager::applyViewpointBimFilters(const BimFilterState &filter,
+                                        const BimPhaseTimelineUiState &timeline) {
+  bimFilterState_ = filter;
+  bimPhaseTimelineUiState_ = timeline;
+}
+
 void GuiManager::setSectionPlaneVisualEditable(bool editable) {
   sectionPlaneState_.visualPlaneEditable =
       editable && sectionPlaneState_.enabled &&
@@ -5542,7 +5562,7 @@ void GuiManager::drawSceneControls(
     EditableLightId selectedEditableLight,
     const std::function<void(EditableLightId)> &selectEditableLight,
     uint32_t selectedMeshNode, const BimInspectionState &bimInspection,
-    const ViewpointSnapshotState &currentViewpoint,
+    const std::function<ViewpointSnapshotState()> &currentViewpoint,
     const std::function<bool(const ViewpointSnapshotState &)> &restoreViewpoint,
     uint32_t rootSceneNode,
     const std::function<void(uint32_t)> &selectMeshNode,
@@ -7035,6 +7055,7 @@ void GuiManager::drawSceneControls(
         }
         ImGui::SameLine();
         if (ImGui::SmallButton("Clear all BIM filters")) {
+          clearBcfVisibilityRequested_ = true;
           bimFilterState_ = {};
           bimPhaseTimelineUiState_ = {};
           selectedBimStoreyRangeIndex_ = -1;
@@ -7179,7 +7200,7 @@ void GuiManager::drawSceneControls(
           member.material = !bimInspection.materialName.empty()
                                 ? bimInspection.materialName
                                 : bimInspection.materialCategory;
-          member.snapshot = currentViewpoint;
+          member.snapshot = currentViewpoint();
           member.snapshot.bimModelPath = bimInspection.modelPath;
           member.snapshot.selectedBimObjectIndex =
               bimInspection.selectedObjectIndex;
@@ -7645,7 +7666,7 @@ void GuiManager::drawSceneControls(
                   member.type = bimInspection.type;
                   member.storey = selectedStorey;
                   member.material = selectedMaterial;
-                  member.snapshot = currentViewpoint;
+                  member.snapshot = currentViewpoint();
                   member.snapshot.bimModelPath = bimInspection.modelPath;
                   member.snapshot.selectedBimObjectIndex =
                       bimInspection.selectedObjectIndex;
@@ -8977,10 +8998,7 @@ void GuiManager::drawSceneControls(
       ImGui::Separator();
       if (ImGui::TreeNode("Viewpoints")) {
         if (ImGui::SmallButton("Capture viewpoint")) {
-          ViewpointSnapshotState snapshot = currentViewpoint;
-          snapshot.bimFilter = bimFilterState_;
-          snapshot.phaseTimeline = bimPhaseTimelineUiState_;
-          snapshot.bimModelPath = bimInspection.modelPath;
+          ViewpointSnapshotState snapshot = currentViewpoint();
           snapshot.label =
               "Viewpoint " + std::to_string(nextViewpointSnapshotId_++);
           const std::string selectionLabel =
@@ -9000,10 +9018,7 @@ void GuiManager::drawSceneControls(
         }
 
         auto normalizedCurrentViewpoint = [&]() {
-          ViewpointSnapshotState snapshot = currentViewpoint;
-          snapshot.bimFilter = bimFilterState_;
-          snapshot.phaseTimeline = bimPhaseTimelineUiState_;
-          snapshot.bimModelPath = bimInspection.modelPath;
+          ViewpointSnapshotState snapshot = currentViewpoint();
           if (snapshot.label.empty()) {
             snapshot.label = "Current viewpoint";
           }
@@ -9414,30 +9429,15 @@ void GuiManager::drawSceneControls(
                 snapshot) {
               const bool modelMismatch =
                   ViewpointSnapshotModelMismatch(*snapshot, bimInspection);
-              const BimFilterState previousFilter = bimFilterState_;
-              const BimPhaseTimelineUiState previousTimeline =
-                  bimPhaseTimelineUiState_;
-              if (!modelMismatch) {
-                bimFilterState_ = snapshot->bimFilter;
-                bimPhaseTimelineUiState_ = snapshot->phaseTimeline;
-              }
+              statusMessage_ = modelMismatch
+                  ? "Archived BCF viewpoint belongs to a different BIM model or revision"
+                  : "Failed to restore archived BCF topic viewpoint";
               const bool restored =
-                  restoreViewpoint ? restoreViewpoint(*snapshot) : false;
-              if (!restored) {
-                bimFilterState_ = previousFilter;
-                bimPhaseTimelineUiState_ = previousTimeline;
-              } else if (!modelMismatch) {
+                  !modelMismatch && restoreViewpoint && restoreViewpoint(*snapshot);
+              if (restored) {
                 showBcfTopicPins(entry);
-              } else {
-                bcfIssueOverlayPins_.clear();
-                activeStandaloneBcfViewpoint_ = nullptr;
+                statusMessage_ = "Restored archived BCF topic viewpoint";
               }
-              statusMessage_ =
-                  restored
-                      ? (modelMismatch
-                             ? "Restored archived BCF topic camera; kept current BIM filters"
-                                  : "Restored archived BCF topic viewpoint")
-                      : "Failed to restore archived BCF topic viewpoint";
             }
             ImGui::EndDisabled();
             if (!snapshot) {
@@ -9489,7 +9489,7 @@ void GuiManager::drawSceneControls(
           ImGui::InputText("Viewpoint name", &selectedSnapshot.label);
           if (modelMismatch) {
             ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.2f, 1.0f),
-                               "Snapshot model differs");
+                               "Snapshot belongs to a different BIM model or revision");
             TextWrappedPathValue("Snapshot source",
                                  selectedSnapshot.bimModelPath);
           }
@@ -9513,39 +9513,22 @@ void GuiManager::drawSceneControls(
           }
 
           if (ImGui::Button("Restore viewpoint")) {
-            const BimFilterState previousFilter = bimFilterState_;
-            const BimPhaseTimelineUiState previousTimeline =
-                bimPhaseTimelineUiState_;
-            if (!modelMismatch) {
-              bimFilterState_ = selectedSnapshot.bimFilter;
-              bimPhaseTimelineUiState_ = selectedSnapshot.phaseTimeline;
-            }
+            statusMessage_ = modelMismatch
+                ? "Viewpoint belongs to a different BIM model or revision"
+                : "Failed to restore viewpoint";
             const bool restored =
-                restoreViewpoint ? restoreViewpoint(selectedSnapshot) : false;
-            if (!restored) {
-              bimFilterState_ = previousFilter;
-              bimPhaseTimelineUiState_ = previousTimeline;
-            } else {
+                !modelMismatch && restoreViewpoint && restoreViewpoint(selectedSnapshot);
+            if (restored) {
               clearStandaloneBcfIssuePins();
-              if (!modelMismatch) {
-                auto pins =
-                    container::renderer::exportBcfPinsAsIssueOverlayMarkers(
-                        selectedViewpoint.markup);
-                if (!pins.empty()) {
-                  bcfIssueOverlayPins_ = std::move(pins);
-                  activeStandaloneBcfViewpoint_ = &selectedViewpoint;
-                }
+              auto pins = container::renderer::exportBcfPinsAsIssueOverlayMarkers(
+                  selectedViewpoint.markup);
+              if (!pins.empty()) {
+                bcfIssueOverlayPins_ = std::move(pins);
+                activeStandaloneBcfViewpoint_ = &selectedViewpoint;
               }
+              statusMessage_ = "Restored " + ViewpointSnapshotDisplayName(
+                  selectedSnapshot, static_cast<size_t>(selectedViewpointSnapshotIndex_));
             }
-            const std::string restoredName = ViewpointSnapshotDisplayName(
-                selectedSnapshot,
-                static_cast<size_t>(selectedViewpointSnapshotIndex_));
-            statusMessage_ =
-                restored
-                    ? (modelMismatch ? "Restored camera from " + restoredName +
-                                           "; kept current BIM filters"
-                                     : "Restored " + restoredName)
-                    : "Failed to restore viewpoint";
             if (restored && activeStandaloneBcfViewpoint_ == &selectedViewpoint &&
                 !bimLayerVisibilityState_.markupLayerVisible) {
               statusMessage_ += ". Enable Issue markers under Layer Visibility.";

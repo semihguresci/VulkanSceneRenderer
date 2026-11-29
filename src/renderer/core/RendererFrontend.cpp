@@ -118,6 +118,7 @@
 #include "Container/scene/SceneProvider.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/AsyncModelPreparation.h"
+#include "Container/utility/BcfViewpoint.h"
 #include "Container/utility/Camera.h"
 #include "Container/utility/DebugMessengerExt.h"
 #include "Container/utility/FrameSyncManager.h"
@@ -940,6 +941,78 @@ container::gpu::SceneClipState makeSceneBoxClip(
           {0.0f, 0.0f, -1.0f, maxBounds.z},
       },
   };
+}
+
+std::optional<container::ui::BimBoxClipUiState> viewpointBoxFromPlanes(
+    std::span<const glm::dvec4> planes, double unitScale, size_t excluded = SIZE_MAX) {
+  container::ui::BimBoxClipUiState box{.enabled = true};
+  std::array<bool, 6> found{};
+  for (size_t index = 0; index < planes.size(); ++index) {
+    if (index == excluded)
+      continue;
+    const glm::dvec4 &plane = planes[index];
+    const double length = glm::length(glm::dvec3(plane));
+    if (!std::isfinite(length) || length <= 0.0)
+      return std::nullopt;
+    const glm::dvec3 normal = glm::dvec3(plane) / length;
+    const glm::dvec3 absolute = glm::abs(normal);
+    glm::length_t axis = 0;
+    if (absolute.y > absolute[axis]) axis = 1;
+    if (absolute.z > absolute[axis]) axis = 2;
+    if (absolute[(axis + 1) % 3] > 1e-6 || absolute[(axis + 2) % 3] > 1e-6)
+      return std::nullopt;
+    const bool maximum = normal[axis] < 0.0;
+    const size_t face = static_cast<size_t>(axis) * 2 + static_cast<size_t>(maximum);
+    if (std::exchange(found[face], true))
+      return std::nullopt;
+    const double coordinate = -plane.w / plane[axis] * unitScale;
+    if (!std::isfinite(coordinate) || std::abs(coordinate) > std::numeric_limits<float>::max())
+      return std::nullopt;
+    (maximum ? box.max : box.min)[axis] = static_cast<float>(coordinate);
+  }
+  if (!std::ranges::all_of(found, [](bool present) { return present; }) ||
+      glm::any(glm::greaterThan(box.min, box.max)))
+    return std::nullopt;
+  return box;
+}
+
+bool applyStandardViewpointClipping(container::ui::ViewpointPresentationState &state,
+                                    std::span<const glm::dvec4> planes, double unitScale) {
+  state.sectionPlane.enabled = false;
+  state.boxClip.enabled = false;
+  if (planes.empty())
+    return true;
+  const auto setPlane = [&](const glm::dvec4 &plane) {
+    const double length = glm::length(glm::dvec3(plane));
+    if (!std::isfinite(length) || length <= 0.0)
+      return false;
+    const double offset = -plane.w / length * unitScale;
+    if (!std::isfinite(offset) || std::abs(offset) > std::numeric_limits<float>::max())
+      return false;
+    state.sectionPlane.enabled = true;
+    state.sectionPlane.normal = glm::vec3(glm::dvec3(plane) / length);
+    state.sectionPlane.offset = static_cast<float>(offset);
+    return true;
+  };
+  if (planes.size() == 1)
+    return setPlane(planes.front());
+  if (planes.size() == 6) {
+    const auto box = viewpointBoxFromPlanes(planes, unitScale);
+    if (!box)
+      return false;
+    state.boxClip = *box;
+    return true;
+  }
+  if (planes.size() == 7) {
+    for (size_t section = 0; section < planes.size(); ++section) {
+      if (const auto box = viewpointBoxFromPlanes(planes, unitScale, section);
+          box && setPlane(planes[section])) {
+        state.boxClip = *box;
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 void includeBoundingSphere(const glm::vec4 &sphere, glm::vec3 &boundsMin,
@@ -3519,6 +3592,13 @@ void RendererFrontend::applyTemporalCapture(
     subs_.temporalManager->reset("capture sequence reset");
   captureAcquireOutOfDate_ = event.acquireOutOfDate;
   capturePresentSuboptimal_ = event.presentSuboptimal;
+  if (event.sectionPlaneEnabled && subs_.guiManager) {
+    auto section = subs_.guiManager->sectionPlaneState();
+    section.enabled = *event.sectionPlaneEnabled;
+    subs_.guiManager->setSectionPlaneState(section);
+  }
+  if (event.sectionPlaneEnabled == false)
+    captureSectionPlane_.reset();
   if (event.sectionPlane)
     captureSectionPlane_ = *event.sectionPlane;
   if (const auto &box = event.bimBoxClip)
@@ -3549,6 +3629,8 @@ void RendererFrontend::applyTemporalCapture(
     captureBimStoreyFilter_ = *event.bimStoreyFilter;
   if (event.bimLodBias)
     captureBimLodBias_ = *event.bimLodBias;
+  if (event.bimViewpoint)
+    applyCaptureBimViewpoint(*event.bimViewpoint);
   if (!event.technique.empty()) {
     const auto technique = renderTechniqueIdFromName(event.technique);
     if (!technique)
@@ -5061,7 +5143,7 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
       (subs_.bimManager && subs_.bimManager->hasScene())
           ? subs_.bimManager->pickRenderableObject(
                 buffers_.cameraData, svc_.swapChainManager.extent(), cursorX,
-                cursorY, sectionPlaneEnabled, activeSectionPlane, true, boxClip)
+                cursorY, sectionPlaneEnabled, activeSectionPlane, true, boxClip, &bimFilter)
           : BimPickHit{};
 
   float sampledDepth = 0.0f;
@@ -5265,7 +5347,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
         (subs_.bimManager && subs_.bimManager->hasScene())
             ? subs_.bimManager->pickRenderableObject(
                   buffers_.cameraData, svc_.swapChainManager.extent(), cursorX,
-                  cursorY, sectionPlaneEnabled, activeSectionPlane, true, boxClip)
+                  cursorY, sectionPlaneEnabled, activeSectionPlane, true, boxClip, &bimFilter)
             : BimPickHit{};
     if (bimHit.hit && subs_.bimManager &&
         (!subs_.bimManager->objectMatchesFilter(bimHit.objectIndex,
@@ -6034,9 +6116,7 @@ bool RendererFrontend::reloadSceneModel(const std::string &path,
             vdbOptionsForReload(path,requestedOptions,previousAuxiliaryPath,
                                 previousOpenVdbOptions,svc_.config.vdbModelOptions),
             {}, {}, {}, svc_.config.geometryLodErrorPixels > 0.0f,
-            svc_.config.assetCacheDirectory,
-            bool(svc_.config.sensorCameraPlayback || svc_.config.bimTwinReplay ||
-                 !svc_.config.liveRobotSensorPath.empty()));
+            svc_.config.assetCacheDirectory);
         prepared = &*localPrepared;
       }
       auto* stagedGeometry = !localPrepared && modelLoad_->uploadedGeometry
@@ -6237,9 +6317,6 @@ void RendererFrontend::processPendingGuiModelLoadRequest() {
                                linked = svc_.config.experimentalGltfLinkedAssets && !remote,
                                generateGeometryLods = svc_.config.geometryLodErrorPixels > 0.0f,
                                derivedCacheDirectory = svc_.config.assetCacheDirectory,
-                               recordSourceFingerprints =
-                                   bool(svc_.config.sensorCameraPlayback || svc_.config.bimTwinReplay ||
-                                        !svc_.config.liveRobotSensorPath.empty()),
                                streamGeometry = svc_.config.geometryUploadChunkKiB != 0,
                                micromaps = svc_.ctx.deviceWrapper->opacityMicromapsEnabled() && !remote,
                                experimental = svc_.config.experimentalGltfMaterials,
@@ -6250,7 +6327,7 @@ void RendererFrontend::processPendingGuiModelLoadRequest() {
         auto prepared = std::make_unique<ModelLoadState::Prepared>();
         if (auxiliary) {
           prepared->bim = BimManager::prepareScene(path, scale, openVdbOptions, stop,
-              {}, {}, generateGeometryLods, derivedCacheDirectory, recordSourceFingerprints);
+              {}, {}, generateGeometryLods, derivedCacheDirectory);
         } else {
           prepared->gltf = container::scene::SceneManager::prepareGltfModel(path,
               merge || remote ? 512ull * 1024 * 1024 : std::numeric_limits<uintmax_t>::max(),
@@ -8412,6 +8489,8 @@ bool RendererFrontend::depthVisibilityFrameMatchesCurrentState() const {
 
 BimDrawFilter RendererFrontend::currentBimDrawFilter() const {
   BimDrawFilter filter{};
+  if (subs_.bimManager && bimViewpointVisibilityRevision_ == subs_.bimManager->metadataRevision())
+    filter.componentVisibility = bimViewpointVisibilityMask_;
   filter.storey = effectiveBimStoreyFilter();
   filter.storeyFilterEnabled = !filter.storey.empty();
   if (captureBimHiddenObject_) {
@@ -8456,6 +8535,50 @@ BimDrawFilter RendererFrontend::currentBimDrawFilter() const {
   return filter;
 }
 
+double RendererFrontend::bimViewpointMetresPerRendererUnit() const {
+  if (!subs_.bimManager || !subs_.bimManager->hasScene())
+    return 1.0;
+  if (const auto metres = subs_.bimManager->modelMetersPerRendererUnit())
+    return *metres;
+  // A native BIM import with undeclared source units assumes metres for BCF
+  // exchange. The import scale is a renderer transform, even in that case.
+  const auto &units = subs_.bimManager->modelUnitMetadata();
+  return units.hasImportScale && std::isfinite(units.importScale) && units.importScale > 0.0f
+      ? 1.0 / units.importScale : 1.0;
+}
+
+void RendererFrontend::setBimViewpointVisibility(
+    const container::ui::ViewpointComponentVisibility *visibility) {
+  const bool previousOverride = bool(bimViewpointVisibilityMask_);
+  bimViewpointVisibility_.reset();
+  bimViewpointVisibilityMask_.reset();
+  if (!visibility || !subs_.bimManager || !subs_.bimManager->hasScene() ||
+      (visibility->defaultVisibility && visibility->exceptions.empty())) {
+    if (previousOverride) ++bimViewpointVisibilityGeneration_;
+    return;
+  }
+  auto &bim = *subs_.bimManager;
+  auto mask = std::make_shared<std::vector<uint8_t>>(bim.objectData().size(), visibility->defaultVisibility ? 1u : 0u);
+  for (const auto &component : visibility->exceptions) {
+    const auto matches = !component.guid.empty() ? bim.objectIndicesForGuid(component.guid)
+                                                  : bim.objectIndicesForSourceId(component.sourceId);
+    const auto sameSource = [&](uint32_t index) {
+      const auto metadata = bim.metadataForObject(index);
+      return metadata && metadata->sourceId == component.sourceId;
+    };
+    const bool hasSourceMatch = !component.guid.empty() && !component.sourceId.empty() &&
+        std::ranges::any_of(matches, sameSource);
+    for (const uint32_t index : matches) {
+      if (index < mask->size() && (!hasSourceMatch || sameSource(index)))
+        (*mask)[index] = visibility->defaultVisibility ? 0u : 1u;
+    }
+  }
+  bimViewpointVisibility_ = std::make_shared<const container::ui::ViewpointComponentVisibility>(*visibility);
+  bimViewpointVisibilityMask_ = std::move(mask);
+  bimViewpointVisibilityRevision_ = bim.metadataRevision();
+  ++bimViewpointVisibilityGeneration_;
+}
+
 bool RendererFrontend::bimObjectVisibleByLayer(uint32_t objectIndex) const {
   if (!subs_.bimManager) {
     return false;
@@ -8489,14 +8612,82 @@ RendererFrontend::currentViewpointSnapshot() const {
   }
   snapshot.selectedMeshNode = sceneState_.selectedMeshNode;
   snapshot.selectedBimObjectIndex = selectedBimObjectIndex_;
+  snapshot.metresPerRendererUnit = bimViewpointMetresPerRendererUnit();
+  auto &presentation = snapshot.presentation.emplace();
   if (subs_.guiManager) {
     snapshot.bimFilter = subs_.guiManager->bimFilterState();
     snapshot.phaseTimeline = subs_.guiManager->bimPhaseTimelineUiState();
+    presentation.sectionPlane = subs_.guiManager->sectionPlaneState();
+    presentation.boxClip = subs_.guiManager->bimBoxClipState();
+    presentation.clipCapHatching = subs_.guiManager->bimClipCapHatchingUiState();
+    presentation.layers = subs_.guiManager->bimLayerVisibilityState();
   }
+  if (const auto *floorPlan = effectiveBimFloorPlanSettings())
+    presentation.floorPlan = *floorPlan;
+  if (captureBimAnnotations_) {
+    presentation.sectionPlane.visualPlaneVisible = captureBimAnnotations_->sectionVisual;
+    presentation.clipCapHatching.capPreview = captureBimAnnotations_->capFill;
+    presentation.clipCapHatching.hatchingPreview = captureBimAnnotations_->capHatch;
+    presentation.clipCapHatching.sectionMarkersPreview = captureBimAnnotations_->sectionMarkers;
+  }
+  if (captureBimStoreyFilter_) {
+    snapshot.bimFilter.storey = *captureBimStoreyFilter_;
+    snapshot.bimFilter.storeyFilterEnabled = !snapshot.bimFilter.storey.empty();
+  }
+
+  auto &clipPlanes = snapshot.clippingPlanes.emplace();
+  glm::vec4 sectionPlane{};
+  presentation.sectionPlane.enabled = effectiveSectionPlaneEquation(sectionPlane);
+  presentation.sectionPlane.visualPlaneEditable = false;
+  if (presentation.sectionPlane.enabled) {
+    presentation.sectionPlane.normal = glm::vec3(sectionPlane);
+    presentation.sectionPlane.offset = -sectionPlane.w;
+    clipPlanes.emplace_back(sectionPlane);
+  }
+  const auto boxClip = effectiveSceneBoxClip();
+  presentation.boxClip.enabled = boxClip.boxClipEnabled != 0;
+  if (presentation.boxClip.enabled) {
+    const size_t firstFace = clipPlanes.size();
+    for (size_t index = 0; index < boxClip.boxClipPlaneCount; ++index)
+      clipPlanes.emplace_back(boxClip.boxClipPlanes[index]);
+    if (const auto bounds = viewpointBoxFromPlanes(std::span(clipPlanes).subspan(firstFace), 1.0))
+      presentation.boxClip = *bounds;
+    presentation.boxClip.invert = boxClip.boxClipInvert != 0;
+  }
+
   if (subs_.bimManager && subs_.bimManager->hasScene()) {
-    snapshot.bimModelPath = subs_.bimManager->modelPath();
+    const auto &bim = *subs_.bimManager;
+    snapshot.bimModelPath = bim.modelPath();
+    const auto fingerprints = bim.modelSourceFingerprints();
+    snapshot.bimModelSourceFingerprints.assign(fingerprints.begin(), fingerprints.end());
+    if (bimViewpointVisibility_ && bimViewpointVisibilityRevision_ == bim.metadataRevision())
+      presentation.componentVisibility = *bimViewpointVisibility_;
+
+    const auto filter = currentBimDrawFilter();
+    if (filter.active() || !presentation.layers.pointCloudVisible || !presentation.layers.curvesVisible) {
+      // A BCF component describes the product. When a product has multiple
+      // render occurrences, it is visible if any occurrence is visible.
+      std::map<std::pair<std::string, std::string>, bool> components;
+      for (const auto &metadata : bim.elementMetadata()) {
+        if (metadata.guid.empty() && metadata.sourceId.empty())
+          continue;
+        auto &visible = components[{std::string(metadata.guid), std::string(metadata.sourceId)}];
+        visible = visible || (bimObjectVisibleByLayer(metadata.objectIndex) &&
+                             bim.objectMatchesFilter(metadata.objectIndex, filter));
+      }
+      auto &visibility = snapshot.visibility.emplace();
+      const auto visibleCount = std::ranges::count_if(components, [](const auto &entry) { return entry.second; });
+      visibility.defaultVisibility = static_cast<size_t>(visibleCount) >= (components.size() + 1) / 2;
+      for (const auto &[component, visible] : components) {
+        if (visible != visibility.defaultVisibility)
+          visibility.exceptions.push_back({component.first, component.second});
+      }
+      if (captureBimHiddenObject_)
+        presentation.componentVisibility = visibility;
+    }
+
     if (const auto metadata =
-            subs_.bimManager->metadataForObject(selectedBimObjectIndex_)) {
+            bim.metadataForObject(selectedBimObjectIndex_)) {
       snapshot.selectedBimObjectIndex = metadata->objectIndex;
       snapshot.selectedBimGuid = metadata->guid;
       snapshot.selectedBimType = metadata->type;
@@ -8507,10 +8698,50 @@ RendererFrontend::currentViewpointSnapshot() const {
 }
 
 bool RendererFrontend::restoreViewpointSnapshot(
-    const container::ui::ViewpointSnapshotState &snapshot) {
+    const container::ui::ViewpointSnapshotState &source) {
   if (!subs_.cameraController) {
     return false;
   }
+  const auto fail = [this](std::string reason) {
+    if (subs_.guiManager) subs_.guiManager->setStatusMessage(std::move(reason));
+    return false;
+  };
+  const auto *bim = subs_.bimManager.get();
+  if (container::ui::viewpointModelMismatch(source, bim ? bim->modelPath() : std::string_view{},
+                                           bim ? bim->modelSourceFingerprints() : std::span<const container::util::ContentFingerprint>{}))
+    return fail("Viewpoint belongs to a different BIM model or revision");
+
+  auto snapshot = source;
+  const bool hasCoordinateFrame = snapshot.standardMetricCoordinates || snapshot.presentation.has_value();
+  const double unitScale = hasCoordinateFrame
+      ? snapshot.metresPerRendererUnit / bimViewpointMetresPerRendererUnit() : 1.0;
+  if (!std::isfinite(unitScale) || unitScale <= 0.0)
+    return fail("Viewpoint has an invalid coordinate scale");
+  snapshot.camera.position = glm::vec3(glm::dvec3(snapshot.camera.position) * unitScale);
+  if (!isFiniteVec3(snapshot.camera.position))
+    return fail("Viewpoint camera is outside the renderer's coordinate range");
+  if (snapshot.projection)
+    snapshot.projection->orthographicViewHeight *= static_cast<float>(unitScale);
+
+  if (snapshot.presentation) {
+    auto &presentation = *snapshot.presentation;
+    presentation.sectionPlane.offset *= static_cast<float>(unitScale);
+    presentation.sectionPlane.visualPlaneSize *= static_cast<float>(unitScale);
+    presentation.boxClip.min = glm::vec3(glm::dvec3(presentation.boxClip.min) * unitScale);
+    presentation.boxClip.max = glm::vec3(glm::dvec3(presentation.boxClip.max) * unitScale);
+    auto &cap = presentation.clipCapHatching;
+    cap.hatchSpacing *= static_cast<float>(unitScale);
+    cap.concreteHatchSpacing *= static_cast<float>(unitScale);
+    cap.glassHatchSpacing *= static_cast<float>(unitScale);
+  } else if (snapshot.clippingPlanes) {
+    auto &presentation = snapshot.presentation.emplace();
+    presentation.sectionPlane.visualPlaneVisible = false;
+    presentation.clipCapHatching.sectionMarkersPreview = false;
+    if (!applyStandardViewpointClipping(presentation, *snapshot.clippingPlanes, unitScale))
+      return fail("BCF viewpoint clipping requires a plane, an axis-aligned box, or both");
+    presentation.componentVisibility = snapshot.visibility;
+  }
+
   finishEditGestures();
 
   if (snapshot.projection &&
@@ -8521,6 +8752,24 @@ bool RendererFrontend::restoreViewpointSnapshot(
   subs_.cameraController->applyCameraTransform(
       snapshot.camera, buffers_.cameraData, {});
   refreshCameraData();
+  if (subs_.guiManager) {
+    subs_.guiManager->applyViewpointBimFilters(snapshot.bimFilter, snapshot.phaseTimeline);
+    if (snapshot.presentation)
+      subs_.guiManager->applyViewpointPresentation(*snapshot.presentation);
+  }
+  if (snapshot.presentation) {
+    const auto &visibility = snapshot.presentation->componentVisibility;
+    setBimViewpointVisibility(visibility ? &*visibility : nullptr);
+    captureSectionPlane_.reset();
+    captureBoxClip_.reset();
+    captureBimFloorPlan_.reset();
+    captureBimAnnotations_.reset();
+    captureBimHiddenObject_.reset();
+    captureBimStoreyFilter_.reset();
+  }
+  invalidateDepthVisibilityFrames();
+  if (subs_.temporalManager)
+    subs_.temporalManager->reset("BIM viewpoint restored");
 
   auto clearSelectionState = [this]() {
     sceneState_.selectedMeshNode = container::scene::SceneGraph::kInvalidNode;
@@ -8542,18 +8791,24 @@ bool RendererFrontend::restoreViewpointSnapshot(
   const uint32_t invalidObjectIndex = std::numeric_limits<uint32_t>::max();
   uint32_t restoredBimObjectIndex = invalidObjectIndex;
   if (subs_.bimManager && subs_.bimManager->hasScene()) {
-    const bool sameBimScene =
-        snapshot.bimModelPath.empty() ||
-        snapshot.bimModelPath == subs_.bimManager->modelPath();
+    const bool allowObjectIndex = !snapshot.standardMetricCoordinates &&
+        (!snapshot.bimModelPath.empty() || !snapshot.bimModelSourceFingerprints.empty());
     auto chooseIndexedObject =
-        [this, &snapshot, invalidObjectIndex](
+        [this, &snapshot, invalidObjectIndex, allowObjectIndex](
             std::span<const uint32_t> objectIndices) -> uint32_t {
       if (objectIndices.empty()) {
         return invalidObjectIndex;
       }
-      if (std::ranges::find(objectIndices, snapshot.selectedBimObjectIndex) !=
+      if (allowObjectIndex && std::ranges::find(objectIndices, snapshot.selectedBimObjectIndex) !=
           objectIndices.end()) {
         return snapshot.selectedBimObjectIndex;
+      }
+      if (!snapshot.selectedBimSourceId.empty()) {
+        for (uint32_t objectIndex : objectIndices) {
+          if (const auto metadata = subs_.bimManager->metadataForObject(objectIndex);
+              metadata && metadata->sourceId == snapshot.selectedBimSourceId)
+            return objectIndex;
+        }
       }
       for (uint32_t objectIndex : objectIndices) {
         const auto metadata =
@@ -8567,19 +8822,19 @@ bool RendererFrontend::restoreViewpointSnapshot(
       return objectIndices.front();
     };
 
-    if (sameBimScene && !snapshot.selectedBimGuid.empty()) {
+    if (!snapshot.selectedBimGuid.empty()) {
       restoredBimObjectIndex = chooseIndexedObject(
           subs_.bimManager->objectIndicesForGuid(snapshot.selectedBimGuid));
     }
 
-    if (sameBimScene && restoredBimObjectIndex == invalidObjectIndex &&
+    if (restoredBimObjectIndex == invalidObjectIndex &&
         !snapshot.selectedBimSourceId.empty()) {
       restoredBimObjectIndex =
           chooseIndexedObject(subs_.bimManager->objectIndicesForSourceId(
               snapshot.selectedBimSourceId));
     }
 
-    if (sameBimScene && restoredBimObjectIndex == invalidObjectIndex &&
+    if (allowObjectIndex && restoredBimObjectIndex == invalidObjectIndex &&
         snapshot.selectedBimObjectIndex <
             subs_.bimManager->objectData().size()) {
       const auto metadata =
@@ -8639,6 +8894,36 @@ bool RendererFrontend::restoreViewpointSnapshot(
 
   clearSelectionState();
   return true;
+}
+
+void RendererFrontend::applyCaptureBimViewpoint(const container::temporal::CaptureBimViewpoint &event) {
+  using Action = container::temporal::CaptureBimViewpoint::Action;
+  if (!subs_.guiManager || !subs_.bimManager || !subs_.bimManager->hasScene())
+    throw std::runtime_error("Capture BIM viewpoint requires the editor and a loaded BIM model");
+  switch (event.action) {
+  case Action::Capture:
+    captureBimViewpoint_ = std::make_shared<const container::ui::ViewpointSnapshotState>(currentViewpointSnapshot());
+    break;
+  case Action::Restore:
+    if (!captureBimViewpoint_)
+      throw std::runtime_error("Capture BIM viewpoint has no stored snapshot");
+    if (!restoreViewpointSnapshot(*captureBimViewpoint_))
+      throw std::runtime_error("Could not restore BIM viewpoint: " + subs_.guiManager->statusMessage());
+    break;
+  case Action::Export:
+    if (!container::ui::bcf::SaveVisualizationInfo(
+            currentViewpointSnapshot(), container::util::pathFromUtf8(event.path)))
+      throw std::runtime_error("Could not export BIM viewpoint: " + event.path);
+    break;
+  case Action::Import: {
+    const auto snapshot = container::ui::bcf::LoadVisualizationInfo(container::util::pathFromUtf8(event.path));
+    if (!snapshot)
+      throw std::runtime_error("Could not import BIM viewpoint: " + event.path);
+    if (!restoreViewpointSnapshot(*snapshot))
+      throw std::runtime_error("Could not restore imported BIM viewpoint: " + subs_.guiManager->statusMessage());
+    break;
+  }
+  }
 }
 
 bool RendererFrontend::sampleDepthAtCursor(double cursorX, double cursorY,
@@ -9373,6 +9658,7 @@ void RendererFrontend::presentSceneControls() {
           container::scene::SceneGraph::kInvalidNode);
     };
     bimInspection.modelPath = subs_.bimManager->modelPath();
+    bimInspection.modelSourceFingerprints = subs_.bimManager->modelSourceFingerprints();
     bimInspection.importReport = &subs_.bimManager->importReport();
     bimInspection.objectCount = stats.objectCount;
     bimInspection.meshObjectCount = stats.meshObjectCount;
@@ -9539,8 +9825,6 @@ void RendererFrontend::presentSceneControls() {
       }
     }
   }
-  const container::ui::ViewpointSnapshotState currentViewpoint =
-      currentViewpointSnapshot();
   const std::function<void(container::renderer::ScenePrimitiveKind)>
       addScenePrimitive = [this](container::renderer::ScenePrimitiveKind kind) {
         (void)this->addScenePrimitive(kind);
@@ -9581,7 +9865,8 @@ void RendererFrontend::presentSceneControls() {
       [this](container::renderer::EditableLightId id) {
         pendingLightSelection_=id;
       },
-      sceneState_.selectedMeshNode, bimInspection, currentViewpoint,
+      sceneState_.selectedMeshNode, bimInspection,
+      [this]() { return currentViewpointSnapshot(); },
       [this](const container::ui::ViewpointSnapshotState &snapshot) {
         return restoreViewpointSnapshot(snapshot);
       },
@@ -9895,6 +10180,14 @@ void RendererFrontend::presentSceneControls() {
   drawLiveRobotOverlay();
 
   applyGaussianSplatFootprintFilter(subs_.guiManager->gaussianSplatFilter());
+  if (subs_.guiManager->consumeClearBcfVisibilityRequest()) {
+    const bool previousOverride = bool(currentBimDrawFilter().componentVisibility);
+    setBimViewpointVisibility(nullptr);
+    invalidateDepthVisibilityFrames();
+    clearHoveredMeshNode();
+    if (previousOverride && subs_.temporalManager)
+      subs_.temporalManager->reset("BCF component visibility cleared");
+  }
 
   // Sync freeze-culling: pull GUI state back into debug state (checkbox may
   // have toggled it).
@@ -10611,7 +10904,8 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
     hoveredBimNativePointDrawCommands_.clear();
     hoveredBimNativeCurveDrawCommands_.clear();
     hoveredBimNativeCurveStrokeDrawCommands_.clear();
-    if (bimObjectVisibleByLayer(hoveredBimObjectIndex_)) {
+    if (bimObjectVisibleByLayer(hoveredBimObjectIndex_) &&
+        bimComponentVisible(bimFilter.componentVisibility, hoveredBimObjectIndex_)) {
       subs_.bimManager->collectDrawCommandsForObject(hoveredBimObjectIndex_,
                                                      hoveredBimDrawCommands_);
       if (bimLayers.pointCloudVisible) {
@@ -10637,7 +10931,8 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
     selectedBimNativeCurveDrawCommands_.clear();
     selectedBimNativeCurveStrokeDrawCommands_.clear();
     if (!bimFilter.hideSelection &&
-        bimObjectVisibleByLayer(selectedBimObjectIndex_)) {
+        bimObjectVisibleByLayer(selectedBimObjectIndex_) &&
+        bimComponentVisible(bimFilter.componentVisibility, selectedBimObjectIndex_)) {
       subs_.bimManager->collectDrawCommandsForObject(selectedBimObjectIndex_,
                                                      selectedBimDrawCommands_);
       if (bimLayers.pointCloudVisible) {
@@ -10926,7 +11221,8 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
           });
         }
       }
-      if (subs_.bimManager->rebuildSectionClipCapGeometry(capOptions, retireBimOverlayReaders)) {
+      if (subs_.bimManager->rebuildSectionClipCapGeometry(capOptions, retireBimOverlayReaders,
+                                                          currentBimDrawFilter().componentVisibility)) {
         const auto &capData = subs_.bimManager->sectionClipCapDrawData();
         p.bim.sectionClipCapGeometry.scene.vertexSlice = capData.vertexSlice;
         p.bim.sectionClipCapGeometry.scene.indexSlice = capData.indexSlice;
@@ -11080,6 +11376,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
       if (filter.isolateSelection || filter.hideSelection)
         combine(filter.selectedObjectIndex);
       combine(filter.drawBudgetEnabled ? filter.drawBudgetMaxObjects : 0u);
+      combine(bimViewpointVisibilityGeneration_);
       if (subs_.guiManager) {
         const auto &layers = subs_.guiManager->bimLayerVisibilityState();
         combine(layers.pointCloudVisible);

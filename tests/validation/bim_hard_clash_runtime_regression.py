@@ -1,6 +1,7 @@
 """Exercise hard clashes, result selection, and BCF export in Vulkan."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -229,14 +230,21 @@ def check_viewpoint(path, camera):
     root = ET.parse(path).getroot()
     selected = [component.get("IfcGuid") for component in root.findall("./Components/Selection/Component")]
     require(sorted(selected) == [guid(1), guid(2)], f"BCF selection omitted a clash element: {selected}")
-    position = vector(root.find("./PerspectiveCamera/CameraViewPoint"))
-    direction = vector(root.find("./PerspectiveCamera/CameraDirection"))
+    def renderer_axes(value):
+        x, y, z = value
+        return x, z, -y
+
+    position = renderer_axes(vector(root.find("./PerspectiveCamera/CameraViewPoint")))
+    direction = renderer_axes(vector(root.find("./PerspectiveCamera/CameraDirection")))
     require(math.dist(position, camera["position"]) < 1e-4 and
             math.isclose(math.hypot(*direction), 1., abs_tol=1e-4), "BCF camera differs from the focused viewport")
     to_clash = tuple(point - origin for point, origin in zip(PENETRATION_CENTER, position, strict=True))
     require(sum(delta * axis for delta, axis in zip(to_clash, direction, strict=True)) / math.hypot(*to_clash) > .999,
             "The exported camera does not point at the selected clash")
-    locations = [vector(node) for node in root.findall("./ContainerMarkup/Pin/Location")]
+    companion = ET.parse(Path(f"{path}.container.xml")).getroot()
+    require(companion.attrib.get("VisualizationSha256") == hashlib.sha256(path.read_bytes()).hexdigest(),
+            f"A different BCF visualization was bound to the clash companion: {path}")
+    locations = [vector(node) for node in companion.findall("./ContainerMarkup/Pin/Location")]
     require(any(math.dist(point, PENETRATION_CENTER) < 1e-5 for point in locations),
             f"Missing clash location in {path}")
 

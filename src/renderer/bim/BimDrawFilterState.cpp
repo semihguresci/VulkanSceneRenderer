@@ -153,6 +153,9 @@ metadataMatchesFilter(uint32_t objectIndex, const BimElementMetadataView &metada
                       const BimDrawFilter &filter,
                       const std::optional<BimElementMetadataView> &selectedMetadata,
                       const BimDrawFilterStateInputs &inputs) {
+  if (!bimComponentVisible(filter.componentVisibility, objectIndex)) {
+    return false;
+  }
   const bool hasSelectedFilter =
       filter.selectedObjectIndex != std::numeric_limits<uint32_t>::max();
   if (filter.isolateSelection && hasSelectedFilter) {
@@ -255,7 +258,8 @@ void reserveLike(BimGeometryDrawLists &out,
 } // namespace
 
 bool bimDrawFiltersEqual(const BimDrawFilter &lhs, const BimDrawFilter &rhs) {
-  return lhs.typeFilterEnabled == rhs.typeFilterEnabled &&
+  return lhs.componentVisibility == rhs.componentVisibility &&
+         lhs.typeFilterEnabled == rhs.typeFilterEnabled &&
          lhs.type == rhs.type &&
          lhs.storeyFilterEnabled == rhs.storeyFilterEnabled &&
          lhs.storey == rhs.storey &&

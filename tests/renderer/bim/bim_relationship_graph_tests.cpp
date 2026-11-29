@@ -627,6 +627,40 @@ TEST_F(BimPreparationTests, CancelsDuringMetadataIndexing) {
   cancelAt("Indexing BIM objects");
 }
 
+TEST_F(BimPreparationTests, FingerprintsImportedBytesAcrossRelocationAndReplacement) {
+  using container::renderer::BimManager;
+  using container::util::FingerprintFileContent;
+  const auto originalFingerprint = FingerprintFileContent(fixturePath());
+  auto relocatedPath = fixturePath();
+  relocatedPath += ".relocated.bim";
+  struct Cleanup {
+    std::filesystem::path path;
+    ~Cleanup() {
+      std::error_code error;
+      std::filesystem::remove(path, error);
+    }
+  } cleanup{relocatedPath};
+  std::filesystem::copy_file(fixturePath(), relocatedPath);
+
+  const auto sourcePath = container::util::pathToUtf8(fixturePath());
+  const auto staged = BimManager::prepareScene(sourcePath, 1.0f, {}, {}, {},
+      [&](std::string_view stage) {
+        if (stage == "geometryCopy") {
+          std::ofstream file(fixturePath(), std::ios::binary | std::ios::app);
+          ASSERT_TRUE(file << '\n');
+        }
+      });
+  ASSERT_EQ(staged.sourceLayerFingerprints.size(), 1u);
+  EXPECT_EQ(staged.sourceLayerFingerprints.front(), originalFingerprint);
+
+  const auto relocated = BimManager::prepareScene(container::util::pathToUtf8(relocatedPath), 1.0f);
+  EXPECT_EQ(staged.sourceLayerFingerprints, relocated.sourceLayerFingerprints);
+  const auto replaced = BimManager::prepareScene(sourcePath, 1.0f);
+  ASSERT_EQ(replaced.sourceLayerFingerprints.size(), 1u);
+  EXPECT_EQ(replaced.sourceLayerFingerprints.front(), FingerprintFileContent(fixturePath()));
+  EXPECT_NE(staged.sourceLayerFingerprints, replaced.sourceLayerFingerprints);
+}
+
 TEST_F(BimPreparationTests, RestoresDerivedGeometryAndRejectsInternalCorruptionAndChangedInputs) {
   using container::renderer::BimManager;
   using container::util::DerivedAssetCacheStatus;

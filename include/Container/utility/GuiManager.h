@@ -44,6 +44,7 @@
 #include "Container/renderer/temporal/UpscaleMode.h"
 #include "Container/utility/BimElementSearchCache.h"
 #include "Container/utility/BimRelationshipBrowserCache.h"
+#include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/GuiDebugState.h"
 #include "Container/utility/PhysicsControls.h"
 #include "Container/utility/GltfAnimationControls.h"
@@ -593,6 +594,7 @@ struct BimInspectionState {
   const void *metadataSource{nullptr};
   uint64_t metadataRevision{0};
   std::string modelPath{};
+  std::span<const container::util::ContentFingerprint> modelSourceFingerprints{};
   container::renderer::BimElementBounds sunHoursModelBounds{};
   container::renderer::BimMetadataTableView elements{};
   std::function<void(uint32_t)> selectObject{};
@@ -730,6 +732,20 @@ struct ViewpointProjectionState {
   float aspectRatio{1.0f};
 };
 
+struct ViewpointComponentVisibility {
+  bool defaultVisibility{true};
+  std::vector<ViewpointBimComponent> exceptions{};
+};
+
+struct ViewpointPresentationState {
+  SectionPlaneState sectionPlane{};
+  BimBoxClipUiState boxClip{};
+  BimFloorPlanOverlayState floorPlan{};
+  BimClipCapHatchingUiState clipCapHatching{};
+  BimLayerVisibilityState layers{};
+  std::optional<ViewpointComponentVisibility> componentVisibility{};
+};
+
 struct ViewpointSnapshotState {
   std::string label{};
   TransformControls camera{};
@@ -743,7 +759,21 @@ struct ViewpointSnapshotState {
   std::string bimModelPath{};
   BimFilterState bimFilter{};
   BimPhaseTimelineUiState phaseTimeline{};
+  std::vector<container::util::ContentFingerprint> bimModelSourceFingerprints{};
+  std::optional<ViewpointPresentationState> presentation{};
+  // Inward planes in the camera's render axes and coordinate units. An empty
+  // list explicitly clears clipping. Legacy snapshots may omit the field.
+  std::optional<std::vector<glm::dvec4>> clippingPlanes{};
+  std::optional<ViewpointComponentVisibility> visibility{};
+  double metresPerRendererUnit{1.0};
+  // A standard BCF with no editor sidecar has already been rotated into the
+  // renderer's axes but uses metres until it is bound to the loaded BIM model.
+  bool standardMetricCoordinates{false};
 };
+
+[[nodiscard]] bool viewpointModelMismatch(
+    const ViewpointSnapshotState &snapshot, std::string_view currentPath,
+    std::span<const container::util::ContentFingerprint> currentFingerprints);
 
 struct SceneHierarchyParentCandidateRow {
   std::optional<uint32_t> parent{};
@@ -1020,7 +1050,7 @@ public:
       const std::function<void(container::renderer::EditableLightId)>
           &selectEditableLight,
       uint32_t selectedMeshNode, const BimInspectionState &bimInspection,
-      const ViewpointSnapshotState &currentViewpoint,
+      const std::function<ViewpointSnapshotState()> &currentViewpoint,
       const std::function<bool(const ViewpointSnapshotState &)>
           &restoreViewpoint,
       uint32_t rootSceneNode,
@@ -1249,6 +1279,12 @@ public:
     return sectionPlaneState_;
   }
   void setSectionPlaneState(const SectionPlaneState &state);
+  void applyViewpointPresentation(const ViewpointPresentationState &state);
+  void applyViewpointBimFilters(const BimFilterState &filter,
+                                const BimPhaseTimelineUiState &timeline);
+  bool consumeClearBcfVisibilityRequest() {
+    return std::exchange(clearBcfVisibilityRequested_, false);
+  }
   void setSectionPlaneVisualEditable(bool editable);
   [[nodiscard]] const BimBoxClipUiState &bimBoxClipState() const {
     return bimBoxClipState_;
@@ -1700,6 +1736,7 @@ private:
   std::vector<RenderPassToggle> renderPassToggles_;
   BimFilterState bimFilterState_{};
   BimPhaseTimelineUiState bimPhaseTimelineUiState_{};
+  bool clearBcfVisibilityRequested_{false};
   BimFloorPlanOverlayState bimFloorPlanOverlayState_{};
   BimElevationViewState bimElevationViewState_{};
   BimElevationTechnicalStyle appliedBimElevationStyle_{
