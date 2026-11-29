@@ -70,6 +70,10 @@ InputFrameSnapshot InputManager::frameSnapshot() const {
   for (auto& motion : snapshot.leftButtonMotions) {
     motion.pressX *= framebufferScaleX;
     motion.pressY *= framebufferScaleY;
+    for (auto& sample : motion.cursorSamples) {
+      sample[0] *= framebufferScaleX;
+      sample[1] *= framebufferScaleY;
+    }
   }
   return snapshot;
 }
@@ -108,6 +112,7 @@ void InputManager::enqueueMouseDelta(double xpos, double ypos) {
     auto& motion = leftButtonMotion();
     motion.deltaX += xoffset;
     motion.deltaY += yoffset;
+    motion.cursorSamples.push_back({xpos, ypos});
   }
 
   if (!lookModeActive_) return;

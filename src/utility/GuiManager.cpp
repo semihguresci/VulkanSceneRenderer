@@ -10,6 +10,7 @@
 #include "Container/renderer/bim/BimFloorPlanDisplay.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/MeasurementRegionBoxGizmo.h"
 #include "Container/renderer/bim/BimSemanticColorMode.h"
 #include "Container/renderer/core/GpuHardwareMonitor.h"
 #include "Container/renderer/core/RenderTechnique.h"
@@ -1544,6 +1545,8 @@ const char *ViewportGestureLabel(ViewportGesture gesture) {
     return "Pan";
   case ViewportGesture::TransformDrag:
     return "Transform";
+  case ViewportGesture::MeasurementRegion:
+    return "Measurement region";
   }
   return "Idle";
 }
@@ -5545,6 +5548,36 @@ void GuiManager::setSurfaceSelectionSummary(SurfaceSelectionSummary summary) {
   surfaceSelectionSummary_ = summary;
 }
 
+void GuiManager::setMeasurementRegionBox(renderer::MeasurementRegionBox box) {
+  if (renderer::MeasurementRegionBoxAxes(box))
+    surfaceSelectionControls_.regionBox = box;
+}
+
+glm::dvec4 GuiManager::measurementRegionFramebufferBounds(
+    const GuiPanelBounds &clipBounds, glm::dvec2 framebufferExtent) const {
+  const auto positiveExtent = [](double value) {
+    return std::isfinite(value) ? std::max(0.0, value) : 0.0;
+  };
+  const glm::dvec2 extent(positiveExtent(framebufferExtent.x), positiveExtent(framebufferExtent.y));
+  const glm::dvec4 fullBounds(0.0, 0.0, extent.x, extent.y);
+  if (!ImGui::GetCurrentContext() || !std::isfinite(clipBounds.position.x) ||
+      !std::isfinite(clipBounds.position.y) || !std::isfinite(clipBounds.size.x) ||
+      !std::isfinite(clipBounds.size.y) || clipBounds.size.x <= 0.0f || clipBounds.size.y <= 0.0f)
+    return fullBounds;
+
+  const auto *viewport = ImGui::GetMainViewport();
+  if (!viewport || !std::isfinite(viewport->Pos.x) || !std::isfinite(viewport->Pos.y) ||
+      !std::isfinite(viewport->Size.x) || !std::isfinite(viewport->Size.y) ||
+      viewport->Size.x <= 0.0f || viewport->Size.y <= 0.0f)
+    return fullBounds;
+
+  const glm::dvec2 start = glm::dvec2(clipBounds.position) - glm::dvec2(viewport->Pos.x, viewport->Pos.y);
+  const glm::dvec2 scale = extent / glm::dvec2(viewport->Size.x, viewport->Size.y);
+  const auto min = glm::clamp(start * scale, glm::dvec2(0.0), extent);
+  const auto max = glm::clamp((start + glm::dvec2(clipBounds.size)) * scale, glm::dvec2(0.0), extent);
+  return max.x > min.x && max.y > min.y ? glm::dvec4(min, max) : fullBounds;
+}
+
 void GuiManager::setMeasurementSceneScale(
     std::optional<double> metersPerRendererUnit) {
   measurementSceneScale_ = metersPerRendererUnit;
@@ -5784,22 +5817,52 @@ void GuiManager::resetMeasurements() {
   nextMeasurementId_ = 1;
   surfaceSelectionAction_.reset();
   surfaceSelectionSummary_ = {};
+  surfaceSelectionControls_.regionBox = {};
 }
 
 void GuiManager::drawSurfaceSelectionControls(bool active) {
+  using renderer::MeasurementRegionBoxRule;
+  using renderer::MeasurementRegionMode;
+  using renderer::MeasurementRegionTarget;
+  using renderer::MeasurementRegionVisibility;
   using renderer::MeasurementSurfaceFilter;
   using renderer::MeasurementSurfacePickMode;
   constexpr ImGuiTableFlags actionsFlags = ImGuiTableFlags_SizingStretchSame;
-  if (active)
-    ImGui::TextDisabled("Click a visible mesh face");
-
-  int pickMode = static_cast<int>(surfaceSelectionControls_.mode);
-  if (ImGui::Combo("Pick mode", &pickMode, "Triangle\0Connected patch\0Connected shell\0"))
-    surfaceSelectionControls_.mode = static_cast<MeasurementSurfacePickMode>(pickMode);
-  int filter = static_cast<int>(surfaceSelectionControls_.filter);
-  if (ImGui::Combo("Shell filter", &filter, "All\0Open only\0Closed only\0"))
-    surfaceSelectionControls_.filter = static_cast<MeasurementSurfaceFilter>(filter);
-  ShowItemTooltip("Filter by the complete source shell containing the picked face.");
+  int region = static_cast<int>(surfaceSelectionControls_.regionMode);
+  if (ImGui::Combo("Region", &region, "Click\0Rectangle\0Lasso\0" "3D box\0"))
+    surfaceSelectionControls_.regionMode = static_cast<MeasurementRegionMode>(region);
+  const auto mode = surfaceSelectionControls_.regionMode;
+  if (mode == MeasurementRegionMode::Click) {
+    if (active)
+      ImGui::TextDisabled("Click a visible mesh face");
+    int pickMode = static_cast<int>(surfaceSelectionControls_.mode);
+    if (ImGui::Combo("Pick mode", &pickMode, "Triangle\0Connected patch\0Connected shell\0"))
+      surfaceSelectionControls_.mode = static_cast<MeasurementSurfacePickMode>(pickMode);
+    int filter = static_cast<int>(surfaceSelectionControls_.filter);
+    if (ImGui::Combo("Shell filter", &filter, "All\0Open only\0Closed only\0"))
+      surfaceSelectionControls_.filter = static_cast<MeasurementSurfaceFilter>(filter);
+    ShowItemTooltip("Filter by the complete source shell containing the picked face.");
+  } else {
+    int target = static_cast<int>(surfaceSelectionControls_.regionTarget);
+    if (ImGui::Combo("Target", &target, "Faces\0Whole occurrences\0"))
+      surfaceSelectionControls_.regionTarget = static_cast<MeasurementRegionTarget>(target);
+    if (mode == MeasurementRegionMode::Box) {
+      int boxRule = static_cast<int>(surfaceSelectionControls_.boxRule);
+      if (ImGui::Combo("Box inclusion", &boxRule, "Intersects\0Fully contained\0"))
+        surfaceSelectionControls_.boxRule = static_cast<MeasurementRegionBoxRule>(boxRule);
+      ShowItemTooltip("Intersects includes contact. Fully contained requires the entire face or occurrence to fit in the box.");
+    } else {
+      int visibility = static_cast<int>(surfaceSelectionControls_.regionVisibility);
+      if (ImGui::Combo("Visibility", &visibility, "Visible only\0Through\0"))
+        surfaceSelectionControls_.regionVisibility = static_cast<MeasurementRegionVisibility>(visibility);
+      ShowItemTooltip("Visible only takes the front source face at each covered pixel. Through also includes hidden overlaps.");
+      if (active) {
+        ImGui::TextDisabled("Drag in the viewport to select");
+        if (mode == MeasurementRegionMode::Lasso)
+          ShowItemTooltip("The lasso closes between its ends and fills crossings by the even-odd rule.");
+      }
+    }
+  }
   int operation = static_cast<int>(surfaceSelectionControls_.operation);
   if (ImGui::Combo("Operation", &operation, "Replace\0Add\0Remove\0"))
     surfaceSelectionControls_.operation = static_cast<SurfaceSelectionOperation>(operation);
@@ -5807,6 +5870,39 @@ void GuiManager::drawSurfaceSelectionControls(bool active) {
   ImGui::SliderScalar("Crease angle", ImGuiDataType_Double, &surfaceSelectionControls_.creaseDegrees,
                       &minCrease, &maxCrease, "%.1f deg", ImGuiSliderFlags_AlwaysClamp);
   ShowItemTooltip("Maximum angle between adjacent faces for Connected patch and Grow.");
+
+  if (mode == MeasurementRegionMode::Box) {
+    ImGui::SeparatorText("Selection box");
+    const auto editVector = [](const char *label, const char *id, glm::dvec3 &value) {
+      ImGui::TextUnformatted(label);
+      ImGui::SetNextItemWidth(-FLT_MIN);
+      return ImGui::InputScalarN(id, ImGuiDataType_Double, glm::value_ptr(value),
+                                3, nullptr, nullptr, "%.9g");
+    };
+    auto box = surfaceSelectionControls_.regionBox;
+    bool changed = editVector("Center X / Y / Z (renderer units)", "##RegionCenter", box.center);
+    changed |= editVector("Rotation X / Y / Z (degrees)", "##RegionRotation", box.rotationDegrees);
+    ShowItemTooltip("The Euler rotation matrix is Rz * Ry * Rx.");
+    changed |= editVector("Dimensions X / Y / Z (renderer units)", "##RegionDimensions", box.dimensions);
+    ShowItemTooltip("Enter positive full lengths along the local box axes.");
+    if (changed)
+      setMeasurementRegionBox(box);
+    const auto scale = renderer::ResolveMeasurementScale({}, measurementSceneScale_, declaredMeasurementScale_);
+    const auto dimensions = surfaceSelectionControls_.regionBox.dimensions * scale.metersPerRendererUnit.value_or(1.0);
+    const double volume = dimensions.x * dimensions.y * dimensions.z;
+    if (std::isfinite(volume)) {
+      const char *unit = scale.metersPerRendererUnit ? "m\u00b3" : "renderer units\u00b3";
+      ImGui::TextWrapped("Box volume  %.6g %s", volume, unit);
+    } else {
+      ImGui::TextDisabled("Box volume  Unavailable");
+    }
+    if (active)
+      ImGui::TextWrapped("Drag the center to move, squares to resize, or diamonds to rotate.");
+    if (ImGui::Button("Select from box"))
+      surfaceSelectionAction_ = SurfaceSelectionAction::ApplyBox;
+    if (ImGui::Button("Fit box to model"))
+      surfaceSelectionAction_ = SurfaceSelectionAction::FitBox;
+  }
 
   const auto &summary = surfaceSelectionSummary_;
   if (ImGui::BeginTable("##SurfaceActions", 2, actionsFlags)) {
@@ -5844,6 +5940,7 @@ void GuiManager::drawSurfaceSelectionControls(bool active) {
                      summary.closedSourceComponents, summary.nonManifoldSourceComponents);
   if (ImGui::CollapsingHeader("Surface selection rules")) {
     ImGui::TextWrapped("Connected patch follows shared edges within the crease angle. Connected shell follows the full source component.");
+    ImGui::TextWrapped("Rectangle and lasso include faces crossing the region. A lasso is closed automatically and uses even-odd fill.");
     ImGui::TextWrapped("Exact seam copies can connect within the same source shell. Separate touching pieces and instances keep their identities.");
     ImGui::TextWrapped("Gold edges outline the selected surface. Red edges mark non-manifold junctions touched by the selection. "
                        "The highlight shows all selected faces, including faces behind other geometry.");
@@ -6266,6 +6363,143 @@ void GuiManager::drawSurfaceSelectionOverlay(
     stroke(edge[0], edge[1], kSurfaceBoundaryColor, 2.1f);
   for (const auto &edge : nonManifoldEdges)
     stroke(edge[0], edge[1], kSurfaceNonManifoldColor, 2.6f);
+  draw->Flags = savedFlags;
+  draw->PopClipRect();
+}
+
+void GuiManager::drawMeasurementRegionOverlay(
+    const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection, ViewportTool tool,
+    std::span<const glm::dvec2> framebufferPath, glm::dvec2 framebufferExtent) const {
+  using renderer::MeasurementRegionMode;
+  const auto mode = surfaceSelectionControls_.regionMode;
+  if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() ||
+      tool != ViewportTool::Measure || !measurementSelectsSurfaces() ||
+      mode == MeasurementRegionMode::Click || clipBounds.size.x <= 0.0f || clipBounds.size.y <= 0.0f)
+    return;
+
+  auto *viewport = ImGui::GetMainViewport();
+  const glm::dvec2 viewportSize(viewport->Size.x, viewport->Size.y);
+  const glm::dvec2 viewportOrigin(viewport->Pos.x, viewport->Pos.y);
+  const auto screenPoint = [&](glm::dvec2 viewPixels) {
+    const auto point = viewportOrigin + viewPixels;
+    return ImVec2{static_cast<float>(point.x), static_cast<float>(point.y)};
+  };
+  const ImVec2 min{clipBounds.position.x, clipBounds.position.y};
+  const ImVec2 max{min.x + clipBounds.size.x, min.y + clipBounds.size.y};
+  auto *draw = ImGui::GetBackgroundDrawList(viewport);
+  draw->PushClipRect(min, max, true);
+  const auto savedFlags = draw->Flags;
+  draw->Flags |= ImDrawListFlags_AntiAliasedLines;
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  constexpr ImU32 outline = IM_COL32(11, 18, 24, 232);
+
+  if (mode == MeasurementRegionMode::Box) {
+    const auto &box = surfaceSelectionControls_.regionBox;
+    if (const auto gizmo = renderer::BuildMeasurementRegionBoxGizmo(box)) {
+      constexpr ImU32 boxColor = IM_COL32(214, 229, 241, 255);
+      constexpr std::array axisColors{IM_COL32(248, 107, 108, 255), IM_COL32(111, 223, 144, 255),
+                                      IM_COL32(102, 177, 255, 255)};
+      const auto project = [&](glm::dvec3 world) -> std::optional<ImVec2> {
+        const auto point = renderer::ProjectMeasurementPoint(viewProjection, viewportSize, world);
+        return point ? std::optional{screenPoint(point->screenPixels)} : std::nullopt;
+      };
+      const auto stroke = [&](glm::dvec3 a, glm::dvec3 b, ImU32 color, float width, bool border) {
+        const auto segment = renderer::ProjectMeasurementSegment(viewProjection, viewportSize, a, b);
+        if (segment) {
+          const auto start = screenPoint((*segment)[0].screenPixels);
+          const auto end = screenPoint((*segment)[1].screenPixels);
+          if (border)
+            draw->AddLine(start, end, outline, (width + 2.0f) * dpi);
+          draw->AddLine(start, end, color, width * dpi);
+        }
+      };
+
+      // Draw faint rings in the same planes and at the same radii used by
+      // the pointer handles. The solid diamonds are the editable ring points.
+      constexpr int ringSegments = 32;
+      constexpr double fullTurn = 6.2831853071795864769;
+      for (size_t axis = 0; axis < axisColors.size(); ++axis) {
+        const auto radial = gizmo->rotationRadials[axis];
+        const auto tangent = glm::cross(gizmo->axes[static_cast<int>(axis)], radial);
+        const ImU32 ringColor = (axisColors[axis] & ~IM_COL32_A_MASK) | IM_COL32(0, 0, 0, 105);
+        auto previous = box.center + radial;
+        for (int segment = 1; segment <= ringSegments; ++segment) {
+          const double t = fullTurn * segment / ringSegments;
+          const auto next = box.center + std::cos(t) * radial + std::sin(t) * tangent;
+          stroke(previous, next, ringColor, 1.25f, false);
+          previous = next;
+        }
+      }
+
+      std::array<glm::dvec3, 8> corners;
+      for (size_t corner = 0; corner < corners.size(); ++corner) {
+        const glm::dvec3 side(corner & 1U ? 0.5 : -0.5, corner & 2U ? 0.5 : -0.5,
+                              corner & 4U ? 0.5 : -0.5);
+        corners[corner] = box.center + gizmo->axes * (side * box.dimensions);
+      }
+      for (size_t corner = 0; corner < corners.size(); ++corner) {
+        for (size_t axis = 0; axis < axisColors.size(); ++axis) {
+          const auto bit = size_t{1} << axis;
+          if (!(corner & bit))
+            stroke(corners[corner], corners[corner | bit], boxColor, 1.5f, true);
+        }
+      }
+      for (size_t axis = 0; axis < axisColors.size(); ++axis)
+        stroke(gizmo->faceCenters[2 * axis], gizmo->faceCenters[2 * axis + 1], axisColors[axis], 1.8f, true);
+
+      for (size_t face = 0; face < gizmo->faceCenters.size(); ++face) {
+        if (const auto marker = project(gizmo->faceCenters[face])) {
+          const float x = marker->x, y = marker->y;
+          const float outer = 6.5f * dpi, inner = 4.6f * dpi;
+          draw->AddRectFilled({x - outer, y - outer}, {x + outer, y + outer}, outline, 2.0f * dpi);
+          draw->AddRectFilled({x - inner, y - inner}, {x + inner, y + inner}, axisColors[face / 2], 1.0f * dpi);
+        }
+      }
+      for (size_t axis = 0; axis < axisColors.size(); ++axis) {
+        if (const auto marker = project(box.center + gizmo->rotationRadials[axis])) {
+          const float x = marker->x, y = marker->y;
+          const float outer = 8.0f * dpi, inner = 5.5f * dpi;
+          draw->AddQuadFilled({x, y - outer}, {x + outer, y}, {x, y + outer}, {x - outer, y}, outline);
+          draw->AddQuadFilled({x, y - inner}, {x + inner, y}, {x, y + inner}, {x - inner, y}, axisColors[axis]);
+        }
+      }
+      if (const auto center = project(box.center)) {
+        const float x = center->x, y = center->y;
+        const float r = 5.0f * dpi;
+        draw->AddCircleFilled(*center, 9.0f * dpi, outline);
+        draw->AddCircle(*center, 7.0f * dpi, boxColor, 0, 1.5f * dpi);
+        draw->AddLine({x - r, y}, {x + r, y}, boxColor, 1.5f * dpi);
+        draw->AddLine({x, y - r}, {x, y + r}, boxColor, 1.5f * dpi);
+      }
+    }
+  } else if (framebufferPath.size() >= 2 && std::isfinite(framebufferExtent.x) &&
+             std::isfinite(framebufferExtent.y) && framebufferExtent.x > 0.0 && framebufferExtent.y > 0.0) {
+    const auto scale = viewportSize / framebufferExtent;
+    const auto accent = ImGui::GetColorU32(ImGuiCol_CheckMark);
+    if (mode == MeasurementRegionMode::Rectangle) {
+      const auto start = framebufferPath.front(), end = framebufferPath.back();
+      if (std::isfinite(start.x) && std::isfinite(start.y) && std::isfinite(end.x) && std::isfinite(end.y)) {
+        const auto first = screenPoint(glm::min(start, end) * scale);
+        const auto last = screenPoint(glm::max(start, end) * scale);
+        draw->AddRectFilled(first, last, (accent & ~IM_COL32_A_MASK) | IM_COL32(0, 0, 0, 32));
+        draw->AddRect(first, last, outline, 0.0f, 3.0f * dpi);
+        draw->AddRect(first, last, accent, 0.0f, 1.5f * dpi);
+      }
+    } else {
+      std::vector<ImVec2> lasso;
+      lasso.reserve(framebufferPath.size());
+      for (const auto point : framebufferPath) {
+        if (std::isfinite(point.x) && std::isfinite(point.y))
+          lasso.push_back(screenPoint(point * scale));
+      }
+      if (lasso.size() >= 2) {
+        const auto flags = lasso.size() >= 3 ? ImDrawFlags_Closed : ImDrawFlags_None;
+        draw->AddPolyline(lasso.data(), static_cast<int>(lasso.size()), outline, 3.2f * dpi, flags);
+        // An unfilled contour accurately previews even-odd, self-crossing lassos.
+        draw->AddPolyline(lasso.data(), static_cast<int>(lasso.size()), accent, 1.5f * dpi, flags);
+      }
+    }
+  }
   draw->Flags = savedFlags;
   draw->PopClipRect();
 }

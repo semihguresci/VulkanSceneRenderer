@@ -287,5 +287,28 @@ TEST(MeasurementSurfaceSelection, EditsAndUndoesFaceSetsPerOccurrenceAndProvider
   EXPECT_EQ(selection.selected().size(), 3u);
 }
 
+TEST(MeasurementSurfaceSelection, PublishesOneUndoStepForAllOccurrencesInARegion) {
+  const MeasurementSurfaceSelection::Occurrence front{false, 1}, back{true, 1};
+  using Operation = MeasurementSurfaceOperation;
+  MeasurementSurfaceSelection selection;
+  ASSERT_TRUE(selection.apply(front, {0, 3}, Operation::Replace));
+  ASSERT_TRUE(selection.apply({{front, {3, 6}}, {back, {0, 3}}}, Operation::Add));
+  EXPECT_EQ(*selection.selected().at(front), (std::vector<uint32_t>{0, 3, 6}));
+  ASSERT_TRUE(selection.selected().contains(back));
+  ASSERT_TRUE(selection.apply({{front, {3}}, {back, {0, 3}}}, Operation::Remove));
+  EXPECT_EQ(*selection.selected().at(front), (std::vector<uint32_t>{0, 6}));
+  EXPECT_FALSE(selection.selected().contains(back));
+  ASSERT_TRUE(selection.undo());
+  EXPECT_EQ(*selection.selected().at(front), (std::vector<uint32_t>{0, 3, 6}));
+  ASSERT_TRUE(selection.selected().contains(back));
+  ASSERT_TRUE(selection.undo());
+  EXPECT_EQ(*selection.selected().at(front), (std::vector<uint32_t>{0, 3}));
+  EXPECT_FALSE(selection.selected().contains(back));
+  ASSERT_TRUE(selection.apply({}, Operation::Replace));
+  EXPECT_TRUE(selection.selected().empty());
+  ASSERT_TRUE(selection.undo());
+  EXPECT_EQ(*selection.selected().at(front), (std::vector<uint32_t>{0, 3}));
+}
+
 } // namespace
 } // namespace container::renderer

@@ -42,6 +42,7 @@
 #include "Container/renderer/bim/BimServiceRouteOverlay.h"
 #include "Container/renderer/bim/BimSunHours.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/MeasurementRegionSelection.h"
 #include "Container/renderer/bim/MeasurementSurfaceSelection.h"
 #include "Container/renderer/bim/MeasurementSurfaceTopology.h"
 #include "Container/renderer/bim/ViewportMeasurementAngle.h"
@@ -150,7 +151,7 @@ struct MeasurementCandidate {
 };
 
 using SurfaceSelectionOperation = container::renderer::MeasurementSurfaceOperation;
-enum class SurfaceSelectionAction { Grow, Shrink, Clear, Undo };
+enum class SurfaceSelectionAction { Grow, Shrink, Clear, Undo, ApplyBox, FitBox };
 
 struct SurfaceSelectionControls {
   container::renderer::MeasurementSurfacePickMode mode{
@@ -159,6 +160,11 @@ struct SurfaceSelectionControls {
       container::renderer::MeasurementSurfaceFilter::All};
   SurfaceSelectionOperation operation{SurfaceSelectionOperation::Replace};
   double creaseDegrees{30.0};
+  container::renderer::MeasurementRegionMode regionMode{container::renderer::MeasurementRegionMode::Click};
+  container::renderer::MeasurementRegionTarget regionTarget{container::renderer::MeasurementRegionTarget::Faces};
+  container::renderer::MeasurementRegionVisibility regionVisibility{container::renderer::MeasurementRegionVisibility::Visible};
+  container::renderer::MeasurementRegionBoxRule boxRule{container::renderer::MeasurementRegionBoxRule::Intersects};
+  container::renderer::MeasurementRegionBox regionBox{};
 };
 
 struct SurfaceSelectionSummary {
@@ -195,6 +201,7 @@ enum class ViewportGesture : uint32_t {
   Orbit = 2,
   Pan = 3,
   TransformDrag = 4,
+  MeasurementRegion = 5,
 };
 
 enum class ViewportNavigationStyle : uint32_t {
@@ -1073,6 +1080,13 @@ public:
   [[nodiscard]] const SurfaceSelectionControls &surfaceSelectionControls() const;
   [[nodiscard]] std::optional<SurfaceSelectionAction> consumeSurfaceSelectionAction();
   void setSurfaceSelectionSummary(SurfaceSelectionSummary summary);
+  void setMeasurementRegionBox(container::renderer::MeasurementRegionBox box);
+  [[nodiscard]] glm::dvec4 measurementRegionFramebufferBounds(
+      const GuiPanelBounds &clipBounds, glm::dvec2 framebufferExtent) const;
+  void drawMeasurementRegionOverlay(const GuiPanelBounds &clipBounds,
+                                    const glm::dmat4 &viewProjection, ViewportTool tool,
+                                    std::span<const glm::dvec2> framebufferPath,
+                                    glm::dvec2 framebufferExtent) const;
   void drawSurfaceSelectionOverlay(
       const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection, ViewportTool tool,
       std::span<const std::array<glm::dvec3, 3>> triangles,

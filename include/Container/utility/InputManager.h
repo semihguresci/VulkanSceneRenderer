@@ -1,6 +1,7 @@
 // InputManager.h
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <unordered_set>
 #include <vector>
@@ -18,6 +19,7 @@ struct LeftButtonMotion {
   double pressX{}, pressY{};
   double deltaX{}, deltaY{};
   bool pressed{}, released{};
+  std::vector<std::array<double, 2>> cursorSamples;
 };
 
 struct InputFrameSnapshot {
@@ -39,7 +41,7 @@ struct InputFrameSnapshot {
   std::unordered_set<int> mouseButtonsPressedThisFrame{};
   std::unordered_set<int> mouseButtonsReleasedThisFrame{};
   uint64_t leftButtonPressId{};
-  // Press positions are in framebuffer coordinates. Deltas retain the same
+  // Press positions and cursor samples are in framebuffer coordinates. Deltas retain the same
   // window-coordinate units and Y convention as cursorDeltaX/cursorDeltaY.
   std::vector<LeftButtonMotion> leftButtonMotions;
 

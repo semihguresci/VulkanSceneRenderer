@@ -73,6 +73,7 @@ class BimMetadataIndex;
 class BimStatisticsCache;
 struct BimDrawFilterStateInputs;
 struct BimFrameMeshDrawLists;
+struct MeasurementRegionFace;
 struct MeasurementSurfaceHit;
 struct MeasurementSurfaceTriangle;
 
@@ -1052,6 +1053,8 @@ public:
   [[nodiscard]] uint32_t measurementSurfaceOccurrenceForObject(uint32_t objectIndex) const;
   [[nodiscard]] std::vector<MeasurementSurfaceTriangle>
   measurementSurfaceTriangles(uint32_t occurrence) const;
+  [[nodiscard]] std::vector<MeasurementRegionFace>
+  measurementRegionFaces(const BimDrawFilter &filter) const;
   void
   collectDrawCommandsForObject(uint32_t objectIndex,
                                std::vector<DrawCommand> &outCommands) const;

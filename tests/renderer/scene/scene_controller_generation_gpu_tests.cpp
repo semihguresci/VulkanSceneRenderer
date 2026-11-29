@@ -7,6 +7,7 @@
 #include <Container/ecs/World.h>
 #include <Container/renderer/bim/BimManager.h>
 #include <Container/renderer/bim/BimMeasurementSnapping.h>
+#include <Container/renderer/bim/MeasurementRegionSelection.h>
 #include <Container/renderer/bim/MeasurementSurfaceTopology.h>
 #include <Container/renderer/scene/SceneController.h>
 #include <Container/renderer/scene/ScenePrimitives.h>
@@ -152,7 +153,7 @@ tinygltf::Model instancedSurfaceScene() {
   }
   const int translations = appendAccessor(std::array<float, 6>{-2, 0, -3, 2, 0, -3},
       TINYGLTF_TYPE_VEC3, floatType, 2, TINYGLTF_TARGET_ARRAY_BUFFER);
-  const int scales = appendAccessor(std::array<float, 6>{1, 1, 1, 0.5f, 2, 1.5f},
+  const int scales = appendAccessor(std::array<float, 6>{1, 1, 1, -0.5f, 2, 1.5f},
       TINYGLTF_TYPE_VEC3, floatType, 2, TINYGLTF_TARGET_ARRAY_BUFFER);
   const int rotations = appendAccessor(std::array<float, 8>{0, 0, 0, 1, 0, 0, 0.70710678f, 0.70710678f},
       TINYGLTF_TYPE_VEC4, floatType, 2, TINYGLTF_TARGET_ARRAY_BUFFER);
@@ -361,6 +362,7 @@ static_assert(noexcept(std::declval<SceneController&>().exchangeGeneration(
 
 TEST_F(SceneControllerGenerationGpu, SurfaceSelectionKeepsInstancedMaterialPrimitivesInTheirOwnShell) {
   auto source = instancedSurfaceScene();
+  source.materials[0].doubleSided = false;
   loadSource(source);
   ASSERT_TRUE(controller);
   std::map<int32_t, std::vector<uint32_t>> instanceNodes;
@@ -371,7 +373,7 @@ TEST_F(SceneControllerGenerationGpu, SurfaceSelectionKeepsInstancedMaterialPrimi
   ASSERT_EQ(instanceNodes.size(), 2u);
   const uint32_t seed = manager->primitiveRanges()[0].firstIndex;
   const std::array expectedOrigins{glm::dvec3(-4, 0, -6), glm::dvec3(4, 0, -6)};
-  const std::array edgeX{glm::dvec3(2, 0, 0), glm::dvec3(0, 1, 0)};
+  const std::array edgeX{glm::dvec3(2, 0, 0), glm::dvec3(0, -1, 0)};
   const std::array edgeY{glm::dvec3(0, 2, 0), glm::dvec3(-4, 0, 0)};
   std::vector<uint32_t> occurrences;
   for (const auto& [instanceIndex, nodes] : instanceNodes) {
@@ -408,6 +410,49 @@ TEST_F(SceneControllerGenerationGpu, SurfaceSelectionKeepsInstancedMaterialPrimi
     ASSERT_TRUE(pick.hit);
     EXPECT_EQ(controller->measurementSurfaceOccurrenceForNode(pick.nodeIndex), occurrence);
     EXPECT_EQ(face.firstIndex, seed);
+
+    const MeasurementSurfaceSelection::Occurrence regionOccurrence{false, occurrence};
+    const auto regionFaces = controller->measurementRegionFaces();
+    const auto displayedCull = instanceIndex == 0 ? MeasurementTriangleCullMode::Back
+                                                   : MeasurementTriangleCullMode::Front;
+    size_t regionCount = 0, displayedCount = 0;
+    for (const auto& regionFace : regionFaces) {
+      if (regionFace.occurrence != regionOccurrence) continue;
+      ++regionCount;
+      displayedCount += regionFace.displayed;
+      EXPECT_TRUE(regionFace.selectable);
+      EXPECT_EQ(regionFace.cullMode, regionFace.displayed ? displayedCull : MeasurementTriangleCullMode::None);
+      const auto canonical = std::ranges::find(triangles, regionFace.id, &MeasurementSurfaceTriangle::id);
+      ASSERT_NE(canonical, triangles.end());
+      EXPECT_EQ(regionFace.worldPositions, canonical->worldPositions);
+    }
+    EXPECT_EQ(regionCount, 4u);
+    EXPECT_EQ(displayedCount, 2u);
+
+    const std::array rectangle{glm::dvec2(46, 46), glm::dvec2(50, 46),
+                               glm::dvec2(50, 50), glm::dvec2(46, 50)};
+    const auto selectRegion = [&](std::span<const MeasurementRegionFace> scene,
+                                  MeasurementRegionTarget target) {
+      return SelectMeasurementScreenRegion(scene, rectangle, glm::dmat4(camera.viewProj),
+          {96, 96}, target, MeasurementRegionVisibility::Visible);
+    };
+    const auto regionFace = selectRegion(regionFaces, MeasurementRegionTarget::Faces);
+    ASSERT_EQ(regionFace.size(), 1u);
+    EXPECT_EQ(regionFace.at(regionOccurrence), std::vector{seed});
+    const auto regionShell = selectRegion(regionFaces, MeasurementRegionTarget::Occurrences);
+    ASSERT_EQ(regionShell.size(), 1u);
+    EXPECT_EQ(regionShell.at(regionOccurrence).size(), 4u);
+
+    graph.setSelectable(pick.nodeIndex, false);
+    controller->syncObjectDataFromSceneGraph(false);
+    const auto occluders = controller->measurementRegionFaces();
+    EXPECT_TRUE(std::ranges::any_of(occluders, [&](const auto& candidate) {
+      return candidate.occurrence == regionOccurrence && candidate.id == seed &&
+             candidate.displayed && !candidate.selectable;
+    }));
+    EXPECT_TRUE(selectRegion(occluders, MeasurementRegionTarget::Faces).empty());
+    graph.setSelectable(pick.nodeIndex, true);
+    controller->syncObjectDataFromSceneGraph(false);
 
     const MeasurementSurfaceTopology topology(triangles);
     const auto oneFace = topology.pick(face.firstIndex, MeasurementSurfacePickMode::Triangle,
@@ -993,5 +1038,38 @@ TEST_F(SceneControllerGenerationGpu, BimSurfaceSelectionUsesInstalledIfcFaceIdsA
   EXPECT_NE(firstBoxDraw, secondBoxDraw);
   verifyPick({1.f, 0.f, -14.1f}, frame, frameTriangles, 2, frameHitDraw);
   EXPECT_EQ(frameHitDraw, frameDraw);
+
+  ASSERT_NE(firstBoxDraw, UINT32_MAX);
+  ASSERT_NE(secondBoxDraw, UINT32_MAX);
+  auto layerVisibility = std::make_shared<std::vector<uint8_t>>(bim.objectData().size(), 1);
+  (*layerVisibility)[secondBoxDraw] = 0;
+  (*layerVisibility)[frameDraw] = 0;
+  BimDrawFilter regionFilter;
+  regionFilter.componentVisibility = layerVisibility;
+  const auto regionFaces = bim.measurementRegionFaces(regionFilter);
+  const MeasurementSurfaceSelection::Occurrence boxOccurrence{true, box}, frameOccurrence{true, frame};
+  EXPECT_TRUE(std::ranges::none_of(regionFaces, [&](const auto& face) { return face.occurrence == frameOccurrence; }));
+  size_t boxFaces = 0, displayed = 0;
+  for (const auto& face : regionFaces) {
+    if (face.occurrence != boxOccurrence) continue;
+    ++boxFaces;
+    displayed += face.displayed;
+    EXPECT_TRUE(face.selectable);
+    EXPECT_EQ(face.cullMode, MeasurementTriangleCullMode::None);
+    const auto canonical = std::ranges::find(boxTriangles, face.id, &MeasurementSurfaceTriangle::id);
+    ASSERT_NE(canonical, boxTriangles.end());
+    EXPECT_EQ(face.worldPositions, canonical->worldPositions);
+  }
+  EXPECT_EQ(boxFaces, 12u);
+  EXPECT_EQ(displayed, 6u);
+  const MeasurementRegionBox rotatedBox{
+      .center = {8, 1.5, -5}, .rotationDegrees = {0, 35, 0}, .dimensions = {2, 2, 4}};
+  const auto intersection = SelectMeasurementBox(regionFaces, rotatedBox,
+      MeasurementRegionTarget::Occurrences, MeasurementRegionBoxRule::Intersects);
+  ASSERT_TRUE(intersection.contains(boxOccurrence));
+  EXPECT_EQ(intersection.at(boxOccurrence).size(), 12u);
+  const auto contained = SelectMeasurementBox(regionFaces, rotatedBox,
+      MeasurementRegionTarget::Occurrences, MeasurementRegionBoxRule::Contained);
+  EXPECT_FALSE(contained.contains(boxOccurrence));
 }
 } // namespace

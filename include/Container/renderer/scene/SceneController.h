@@ -68,6 +68,7 @@ struct SceneNodePickHit {
   bool hit{false};
 };
 
+struct MeasurementRegionFace;
 struct MeasurementSurfaceHit;
 struct MeasurementSurfaceTriangle;
 
@@ -411,6 +412,7 @@ class SceneController {
   [[nodiscard]] uint32_t measurementSurfaceOccurrenceForNode(uint32_t nodeIndex) const;
   [[nodiscard]] std::vector<MeasurementSurfaceTriangle>
   measurementSurfaceTriangles(uint32_t occurrence) const;
+  [[nodiscard]] std::vector<MeasurementRegionFace> measurementRegionFaces() const;
   [[nodiscard]] uint32_t nodeIndexForObject(uint32_t objectIndex) const;
   [[nodiscard]] uint32_t canonicalNodeIndexForObject(uint32_t objectIndex) const;
   [[nodiscard]] SceneNodeWorldBounds nodeWorldBounds(uint32_t nodeIndex) const;

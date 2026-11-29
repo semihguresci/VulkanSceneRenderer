@@ -1,4 +1,5 @@
 #include <Container/ecs/World.h>
+#include <Container/renderer/bim/MeasurementRegionBoxGizmo.h>
 #include <Container/renderer/debug/DebugRenderState.h>
 #include <Container/renderer/picking/RenderSurfaceInteractionController.h>
 #include <Container/renderer/scene/CameraController.h>
@@ -9,6 +10,7 @@
 #include <Container/common/CommonGLFW.h>
 
 #include <gtest/gtest.h>
+#include <glm/gtc/matrix_transform.hpp>
 
 #include <array>
 #include <stdexcept>
@@ -246,5 +248,94 @@ TEST_F(ViewportMeasurementInput, BackspaceRespectsKeyboardCaptureAndActiveTool) 
   backspace();
   EXPECT_EQ(undos, 1);
   EXPECT_EQ(controller.state().tool, ViewportTool::Measure);
+}
+
+TEST_F(ViewportMeasurementInput, RegionKeepsEveryBufferedCursorSampleAndOwnsUiCrossing) {
+  controller.setTool(ViewportTool::Measure);
+  std::vector<std::array<double, 2>> points;
+  int committed = 0, clicked = 0;
+  context.selectAtCursor = [&](double, double) { ++clicked; };
+  context.measurementRegion = {
+      .begin = [&](double x, double y) { points.push_back({x, y}); return true; },
+      .update = [&](double x, double y) { points.push_back({x, y}); },
+      .commit = [&] { ++committed; }};
+  input.enqueueMouseDelta(17, 29);
+  input.handleMouseButton(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
+  input.enqueueMouseDelta(26, 50);
+  input.enqueueMouseDelta(33, 48);
+  controller.process(context);
+  EXPECT_EQ(controller.state().gesture, ViewportGesture::MeasurementRegion);
+  context.guiCapturingMouse = true;
+  input.enqueueMouseDelta(36, 63);
+  input.handleMouseButton(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE);
+  input.enqueueMouseDelta(80, 90);
+  controller.process(context);
+  EXPECT_EQ(points, (std::vector<std::array<double, 2>>{{17, 29}, {26, 50}, {33, 48}, {36, 63}}));
+  EXPECT_EQ(committed, 1);
+  EXPECT_EQ(clicked, 0);
+  EXPECT_EQ(controller.state().gesture, ViewportGesture::None);
+}
+
+TEST_F(ViewportMeasurementInput, RegionCancelsWithoutApplyingOnEscapeOrFocusLoss) {
+  controller.setTool(ViewportTool::Measure);
+  int committed = 0, cancelled = 0;
+  context.measurementRegion = {.begin = [](double, double) { return true; },
+      .commit = [&] { ++committed; }, .cancel = [&] { ++cancelled; }};
+  input.handleMouseButton(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
+  controller.process(context);
+  input.handleKey(GLFW_KEY_ESCAPE, GLFW_PRESS);
+  controller.process(context);
+  EXPECT_EQ(controller.state().tool, ViewportTool::Measure);
+  EXPECT_EQ(controller.state().gesture, ViewportGesture::None);
+  input.handleKey(GLFW_KEY_ESCAPE, GLFW_RELEASE);
+  input.handleMouseButton(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE);
+  controller.process(context);
+  input.handleMouseButton(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
+  controller.process(context);
+  input.handleWindowFocus(false);
+  controller.process(context);
+  EXPECT_EQ(controller.state().gesture, ViewportGesture::None);
+  EXPECT_EQ(committed, 0);
+  EXPECT_EQ(cancelled, 2);
+}
+
+TEST(MeasurementRegionBoxInput, DragsCenterResizesAgainstOppositeFaceAndRotatesOnTheLocalAxis) {
+  using namespace container::renderer;
+  const glm::dmat4 viewProjection = glm::dmat4(container::math::orthoRH_ReverseZ(-10, 10, -10, 10, 0.1f, 40.0f)) *
+      glm::lookAt(glm::dvec3(0, 0, 12), glm::dvec3(0), glm::dvec3(0, 1, 0));
+  const glm::dvec2 extent(200, 200);
+  const MeasurementRegionBox initial{.dimensions = glm::dvec3(4, 4, 2)};
+  const auto gizmo = BuildMeasurementRegionBoxGizmo(initial);
+  ASSERT_TRUE(gizmo);
+
+  const auto center = BeginMeasurementRegionBoxDrag(initial, viewProjection, extent, {100, 100}, 7.0);
+  ASSERT_TRUE(center);
+  ASSERT_EQ(center->handle, MeasurementRegionBoxDrag::Handle::Center);
+  const auto moved = UpdateMeasurementRegionBoxDrag(*center, {124, 112});
+  ASSERT_TRUE(moved);
+  EXPECT_LT(glm::length(moved->center - glm::dvec3(2.4, -1.2, 0)), 1e-6);
+
+  const auto face = BeginMeasurementRegionBoxDrag(initial, viewProjection, extent, {120, 100}, 7.0);
+  ASSERT_TRUE(face);
+  ASSERT_EQ(face->handle, MeasurementRegionBoxDrag::Handle::Face);
+  EXPECT_EQ(face->axis, 0u);
+  const auto resized = UpdateMeasurementRegionBoxDrag(*face, {140, 100});
+  ASSERT_TRUE(resized);
+  EXPECT_NEAR(resized->dimensions.x, 6.0, 1e-6);
+  EXPECT_NEAR(resized->center.x - resized->dimensions.x * 0.5, -2.0, 1e-8);
+
+  const auto marker = ProjectMeasurementPoint(viewProjection, extent, gizmo->rotationRadials[2]);
+  ASSERT_TRUE(marker);
+  const auto rotate = BeginMeasurementRegionBoxDrag(initial, viewProjection, extent, marker->screenPixels, 7.0);
+  ASSERT_TRUE(rotate);
+  ASSERT_EQ(rotate->handle, MeasurementRegionBoxDrag::Handle::Rotation);
+  EXPECT_EQ(rotate->axis, 2u);
+  const auto radial = gizmo->rotationRadials[2];
+  const auto rotated = UpdateMeasurementRegionBoxDrag(*rotate,
+      marker->screenPixels + glm::dvec2(-radial.y, -radial.x) * (10.0 * glm::radians(45.0)));
+  ASSERT_TRUE(rotated);
+  EXPECT_NEAR(rotated->rotationDegrees.z, 45.0, 1e-5);
+  EXPECT_EQ(rotated->center, initial.center);
+  EXPECT_EQ(rotated->dimensions, initial.dimensions);
 }
 } // namespace

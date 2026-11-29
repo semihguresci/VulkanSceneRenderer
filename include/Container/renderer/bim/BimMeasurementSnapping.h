@@ -130,6 +130,14 @@ struct MeasurementPickRay {
 
 // Draw geometry may contain pose-expanded indices. Its corresponding source
 // range provides stable face IDs and glTF connectivity independently of pose.
+void VisitMeasurementSurfaceTriangles(
+    std::span<const container::geometry::Vertex> vertices,
+    std::span<const uint32_t> indices, uint32_t drawFirstIndex, uint32_t indexCount,
+    uint32_t sourceFirstIndex, const glm::dmat4 &worldFromLocal,
+    std::span<const uint32_t> sourceIndices,
+    const std::function<void(const MeasurementSurfaceTriangle &)> &visitor,
+    std::span<const uint32_t> topologyVertexIds = {});
+
 void AppendMeasurementSurfaceTriangles(
     std::vector<MeasurementSurfaceTriangle> &triangles,
     std::span<const container::geometry::Vertex> vertices,
