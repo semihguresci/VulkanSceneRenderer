@@ -337,8 +337,29 @@ TEST(GltfNodeExportCompaction,RejectsInvalidForestJointAndNumericMetadataBeforeP
   EXPECT_THROW((void)CompactGltfExportNodes(source,{}),std::runtime_error);
   source = fixture(); source.nodes[3].translation = {std::numeric_limits<double>::infinity(),0,0};
   EXPECT_THROW((void)CompactGltfExportNodes(source,{}),std::runtime_error);
-  source = fixture(); source.nodes[3].lods = {1};
-  EXPECT_THROW((void)CompactGltfExportNodes(source,{}),std::runtime_error);
+  source = fixture(); declare(source,"MSFT_lod"); source.nodes[3].lods = {-1};
+  EXPECT_THROW((void)CompactGltfExportNodes(source,{}),std::exception);
+}
+
+TEST(GltfNodeExportCompaction, RemapsOrderedNodeLodsAndRejectsRetiringAReferencedTier) {
+  auto source = fixture();
+  declare(source,"MSFT_lod");
+  source.nodes.resize(8);
+  source.nodes[6].mesh = source.nodes[7].mesh = 0;
+  source.nodes[3].lods = {7,6};
+  const Value extras(Object{{"id",Value(7)}});
+  source.nodes[3].extensions["MSFT_lod"] = Value(Object{{"ids",Value(Array{Value(7),Value(6)})},{"extras",extras}});
+  source.materials.resize(2);
+  source.materials[0].lods = {1};
+  const auto before = source;
+  const auto plan = CompactGltfExportNodes(source,std::array<int32_t,2>{1,2});
+  const auto& owner = plan.model.nodes[1];
+  EXPECT_EQ(owner.lods,(std::vector<int>{5,4}));
+  EXPECT_EQ(owner.extensions.at("MSFT_lod").Get("ids"),Value(Array{Value(5),Value(4)}));
+  EXPECT_EQ(owner.extensions.at("MSFT_lod").Get("extras"),extras);
+  EXPECT_EQ(plan.model.materials[0].lods,source.materials[0].lods);
+  EXPECT_THROW((void)CompactGltfExportNodes(source,std::array<int32_t,1>{6}),std::runtime_error);
+  EXPECT_EQ(source,before);
 }
 
 TEST(GltfNodeExportCompaction,RepeatedCompactionUsesTheSuppliedIndexSpaceAndPreservesSharedResources) {

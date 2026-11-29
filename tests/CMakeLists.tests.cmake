@@ -2172,6 +2172,10 @@ add_custom_test(gltf_scene_selection_tests
     ${TEST_GEOMETRY_DIR}/gltf_scene_selection_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_scene
 )
+add_custom_test(gltf_authored_lod_tests
+    ${TEST_GEOMETRY_DIR}/gltf_authored_lod_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_geometry VulkanSceneRenderer_scene
+)
 add_custom_test(gltf_material_variants_tests
     ${TEST_GEOMETRY_DIR}/gltf_material_variants_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_geometry VulkanSceneRenderer_scene

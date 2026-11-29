@@ -62,7 +62,7 @@ EncodedSceneDataCapture encodeSceneDataCapture(
   std::vector<float> normalZ(pixels.size());
   std::vector<uint32_t> objectIds(pixels.size());
   std::vector<float> depth(pixels.size());
-  std::vector<bool> visibleObjects(controller.objectData().size());
+  std::vector<bool> visibleObjects(controller.rasterObjectData().size());
   for (size_t index = 0; index < pixels.size(); ++index) {
     const auto& pixel = pixels[index];
     if (pixel.objectId == 0) continue;

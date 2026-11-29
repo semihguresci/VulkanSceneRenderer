@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <unordered_set>
 
 namespace container::renderer {
 namespace {
@@ -296,6 +297,13 @@ void RendererFrontend::applyPrimaryGeometryLods(FrameRecordParams& frame,
   if (lod.buffer.buffer == VK_NULL_HANDLE)
     return;
 
+  std::unordered_set<uint32_t> authoredOwners;
+  if (scene.hasRasterAuthoredNodeLods()) {
+    for (const auto& tier : scene.authoredLodActiveTiers()) {
+      if (!tier.material)
+        authoredOwners.insert(tier.ownerNode);
+    }
+  }
   const auto& objects = *frame.scene.objectData;
   lod.choices.resize(objects.size());
   bool anyCoarse = false;
@@ -305,10 +313,12 @@ void RendererFrontend::applyPrimaryGeometryLods(FrameRecordParams& frame,
     const auto node = object.temporalInfo.z;
     const auto primitive = object.temporalInfo.w;
     const auto previous = choice.node == node && choice.primitive == primitive ? choice.level : 0u;
-    // LOD errors are measured on bind vertices. A height map can make a
-    // removed vertex's raster position differ by more than that error.
-    const bool eligible = primitive < lod.ranges.size() &&
-                          subs_.sceneManager->rayGeometryCompatible(object.objectInfo.x);
+    // Keep authored geometry intact. Generated errors are measured on bind
+    // vertices, so their bounds also exclude height-displaced geometry.
+    const bool authored = !authoredOwners.empty() &&
+        authoredOwners.contains(scene.nodeIndexForObject(static_cast<uint32_t>(i)));
+    const bool eligible = !authored && primitive < lod.ranges.size() &&
+                         subs_.sceneManager->rayGeometryCompatible(object.objectInfo.x);
     const auto level = eligible ? geometry::selectGeometryLod(
         lod.ranges[primitive].levels, view, object.boundingSphere, object.model, pixelLimit, previous) : 0u;
     choice = {node, primitive, level};
@@ -364,6 +374,16 @@ void RendererFrontend::applyPrimaryGeometryLods(FrameRecordParams& frame,
 void RendererFrontend::addPrimaryGeometryDiagnostics(AssetStreamingSummary& summary) const {
   const auto& lod = primaryGeometryLods_;
   if (subs_.sceneController) {
+    const auto& scene = *subs_.sceneController;
+    const auto* authored = scene.authoredLodSnapshot();
+    const auto countTriangles = [](const auto& draws, uint32_t diagCube) {
+      uint64_t triangles = 0;
+      for (const auto& draw : draws) {
+        if (draw.objectIndex != diagCube)
+          triangles += uint64_t(draw.indexCount / 3) * draw.instanceCount;
+      }
+      return triangles;
+    };
     const auto collect = [&](const std::vector<DrawCommand>& source, size_t list) {
       const auto& draws = lod.active ? lod.drawLists[list] : source;
       for (size_t i = 0; i < source.size(); ++i) {
@@ -377,8 +397,17 @@ void RendererFrontend::addPrimaryGeometryDiagnostics(AssetStreamingSummary& summ
         summary.geometryLevels[level] += draw.instanceCount;
       }
     };
-    collect(subs_.sceneController->opaqueDrawCommands(), 0);
-    collect(subs_.sceneController->transparentDrawCommands(), 1);
+    if (authored) {
+      summary.baseTriangles += countTriangles(scene.opaqueDrawCommands(), scene.diagCubeObjectIndex()) +
+                               countTriangles(scene.transparentDrawCommands(), scene.diagCubeObjectIndex());
+      const auto& opaque = lod.active ? lod.drawLists[0] : authored->opaqueDrawCommands;
+      const auto& transparent = lod.active ? lod.drawLists[1] : authored->transparentDrawCommands;
+      summary.submittedTriangles += countTriangles(opaque, scene.rasterDiagCubeObjectIndex()) +
+                                    countTriangles(transparent, scene.rasterDiagCubeObjectIndex());
+    } else {
+      collect(scene.opaqueDrawCommands(), 0);
+      collect(scene.transparentDrawCommands(), 1);
+    }
   }
   summary.geometryIndexBytes += lod.indexBytes;
   if (const auto* stream = lod.streaming.get()) {
@@ -395,6 +424,25 @@ void RendererFrontend::writePrimaryGeometryLodTelemetry(nlohmann::json& json) co
   json["geometryLod"]["primary"] = {
       {"baseTriangles", summary.baseTriangles}, {"triangles", summary.submittedTriangles},
       {"extraIndexBytes", summary.geometryIndexBytes}, {"levels", summary.geometryLevels}};
+  if (subs_.sceneController) {
+    const auto tiers = subs_.sceneController->authoredLodActiveTiers();
+    if (!tiers.empty()) {
+      auto& active = json["geometryLod"]["authored"];
+      active = nlohmann::json::array();
+      const auto& materials = subs_.sceneManager->animationSource().materials;
+      for (const auto& tier : tiers) {
+        const auto* node = sceneGraph_.getNode(tier.ownerNode);
+        while (node && node->sourceNodeIndex < 0)
+          node = sceneGraph_.getNode(node->parent);
+        active.push_back({{"node", tier.ownerNode}, {"source", tier.sourceOwner},
+                          {"name", node ? node->name : std::string{}},
+                          {"kind", tier.material ? "material" : "node"},
+                          {"tier", tier.tier}, {"offscreen", tier.offscreen}});
+        if (tier.material && tier.sourceOwner < materials.size())
+          active.back()["material"] = materials[tier.sourceOwner].name;
+      }
+    }
+  }
   const auto* stream = lod.streaming.get();
   const auto uploadState = stream && stream->upload ? stream->upload->state()
                                                    : gpu::GeometryUploadState::Idle;

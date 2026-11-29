@@ -1,5 +1,6 @@
 #include <Container/geometry/GltfModelLoader.h>
 #include <Container/geometry/GltfAccessor.h>
+#include <Container/geometry/GltfAuthoredLod.h>
 #include <Container/geometry/GltfImageSources.h>
 #include <Container/geometry/GltfNodeFlags.h>
 #include <Container/geometry/GltfExtendedMaterials.h>
@@ -1776,6 +1777,7 @@ tinygltf::Model loadGltfModel(const std::string& path,
                 }
               }
               const bool normalizedHierarchyIndices = normalizeSceneHierarchyJson(json, options.mergeInput, stop);
+              const bool normalizedAuthoredLod = NormalizeGltfAuthoredLodJson(json, stop);
               const auto nodeFlags = ValidateGltfNodeFlagsJson(json);
               const auto extendedMaterials = ValidateGltfExtendedMaterialsJson(json);
               auto experimentalMaterials = options.enableExperimentalMaterials
@@ -1802,7 +1804,7 @@ tinygltf::Model loadGltfModel(const std::string& path,
                     std::to_string(sequence.fetch_add(1)) + "_";
                 bool rewritten = xmp->rewroteManifest() || normalizedLinkedManifest ||
                     normalizedSamplerFields || normalizedVariantIndices || normalizedHierarchyIndices || normalizedInstancingFields ||
-                    discardedMicromaps || omittedOptional || !experimentalMaterials.warnings.empty();
+                    normalizedAuthoredLod || discardedMicromaps || omittedOptional || !experimentalMaterials.warnings.empty();
                 if (linkedRead) {
                   for (const auto* table : {"buffers", "images"}) {
                     auto records = json.find(table);

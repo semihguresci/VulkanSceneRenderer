@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 namespace container::renderer {
 
@@ -31,9 +32,10 @@ class TextureMipDemandView {
     perspective_ = projection[2][3] != 0.0f;
     nearDepth_ = (projection[3][2] - projection[3][3]) /
                  (projection[2][2] - projection[2][3]);
+    projectionScale_ = {std::abs(projection[0][0]), std::abs(projection[1][1])};
     focalPixels_ = 0.5f * std::max(
-        std::abs(projection[0][0]) * static_cast<float>(extent.x),
-        std::abs(projection[1][1]) * static_cast<float>(extent.y));
+        projectionScale_.x * static_cast<float>(extent.x),
+        projectionScale_.y * static_cast<float>(extent.y));
   }
 
   [[nodiscard]] float projectedPixels(glm::vec4 worldSphere) const {
@@ -55,9 +57,28 @@ class TextureMipDemandView {
     return 2.0f * radius * focalPixels_ * std::hypot(1.0f, offAxis) / closest;
   }
 
+  // Estimate the share of the viewport covered by the projected bounds. An
+  // off-frustum object keeps its last tier until it returns to the viewport.
+  [[nodiscard]] std::optional<float> projectedCoverage(glm::vec4 worldSphere) const {
+    if (!(focalPixels_ > 0.0f) || !std::isfinite(focalPixels_)) {
+      return std::nullopt;
+    }
+    const float pixels = projectedPixels(worldSphere);
+    if (!(pixels > 0.0f)) {
+      return std::nullopt;
+    }
+    if (!std::isfinite(pixels)) {
+      return 1.0f;
+    }
+    const auto fraction = glm::min(glm::vec2(1.0f),
+        projectionScale_ * (0.5f * pixels / focalPixels_));
+    return fraction.x * fraction.y;
+  }
+
  private:
   glm::mat4 view_;
   std::array<glm::vec4, 6> planes_{};
+  glm::vec2 projectionScale_{};
   float focalPixels_{};
   float nearDepth_{};
   bool perspective_{};

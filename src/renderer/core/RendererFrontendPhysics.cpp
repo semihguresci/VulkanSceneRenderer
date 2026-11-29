@@ -656,7 +656,7 @@ void RendererFrontend::appendPhysicsTelemetry(nlohmann::json &json) const {
   if (subs_.sceneController) {
     const auto &objects = subs_.sceneController->objectData();
     for (uint32_t object = 0; object < objects.size(); ++object)
-      rendered.emplace(subs_.sceneController->nodeIndexForObject(object), &objects[object]);
+      rendered.emplace(subs_.sceneController->canonicalNodeIndexForObject(object), &objects[object]);
   }
   for (uint32_t node = 0; node < sceneGraph_.nodeCount(); ++node) {
     if (const auto pose = physicsScene_->bodyPose(node)) {

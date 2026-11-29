@@ -1,4 +1,5 @@
 #include "Container/renderer/scene/TextureMipDemand.h"
+#include "Container/renderer/scene/AuthoredLodSelection.h"
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/TextureMipStreaming.h"
 #include "Container/utility/TextureUploadPlan.h"
@@ -44,6 +45,38 @@ TEST(TextureMipDemand, RespectsOrthographicZoomAndMipHysteresis) {
   EXPECT_EQ(textureMipForFootprint(500, {1024, 1024}, {0.5f, 1}, 3, 1), 0u);
   EXPECT_EQ(textureMipForFootprint(500, {1024, 1024}, {2, 2}, 3, 3), 2u);
   EXPECT_EQ(textureMipForFootprint(0, {1024, 1024}, {1, 1}, 3, 0), 3u);
+}
+
+TEST(TextureMipDemand, AuthoredLodCoverageUsesViewportAreaAndRejectsOffscreenBounds) {
+  const auto perspective = math::perspectiveRH_ReverseZ(glm::radians(60.0f), 1.0f, 0.1f, 100.0f);
+  const renderer::TextureMipDemandView view(glm::mat4(1.0f), perspective, {720, 720});
+  EXPECT_GT(view.projectedCoverage({0, 0, -3, .5f}),
+            view.projectedCoverage({0, 0, -8, .5f}));
+  EXPECT_FLOAT_EQ(view.projectedCoverage({0, 0, -.12f, .05f}).value(), 1.0f);
+  EXPECT_FALSE(view.projectedCoverage({5, 0, -2, .5f}));
+  EXPECT_FALSE(view.projectedCoverage({0, 0, 2, .5f}));
+
+  const auto ortho = math::orthoRH_ReverseZ(-4, 4, -2, 2, 0.1f, 100);
+  const renderer::TextureMipDemandView wide(glm::mat4(1.0f), ortho, {1200, 600});
+  const renderer::TextureMipDemandView scaled(glm::mat4(1.0f), ortho, {600, 300});
+  EXPECT_FLOAT_EQ(wide.projectedCoverage({0, 0, -5, 1}).value(), .125f);
+  EXPECT_EQ(scaled.projectedCoverage({0, 0, -40, 1}),
+            wide.projectedCoverage({0, 0, -5, 1}));
+}
+
+TEST(AuthoredLodSelection, AppliesHysteresisAndTheAuthoredGeometryCullThreshold) {
+  constexpr std::array thresholds{.4f, .1f, .025f};
+  using renderer::selectAuthoredLodTier;
+  EXPECT_EQ(selectAuthoredLodTier(thresholds, .39f, UINT32_MAX, true), 1u);
+  EXPECT_EQ(selectAuthoredLodTier(thresholds, .39f, 0, true), 0u);
+  EXPECT_EQ(selectAuthoredLodTier(thresholds, .35f, 0, true), 1u);
+  EXPECT_EQ(selectAuthoredLodTier(thresholds, .42f, 1, true), 1u);
+  EXPECT_EQ(selectAuthoredLodTier(thresholds, .45f, 1, true), 0u);
+  EXPECT_EQ(selectAuthoredLodTier(thresholds, .020f, 2, true), 3u);
+  EXPECT_EQ(selectAuthoredLodTier(thresholds, .026f, 3, true), 3u);
+  EXPECT_EQ(selectAuthoredLodTier(thresholds, .030f, 3, true), 2u);
+  EXPECT_EQ(selectAuthoredLodTier(thresholds, .020f, 0, false), 2u);
+  EXPECT_EQ(selectAuthoredLodTier(std::array{.4f, .1f, 0.f}, 0.f, 0, true), 2u);
 }
 
 TextureMipLevel solidMip(VkFormat format, uint32_t width, uint32_t height, std::byte code) {

@@ -93,6 +93,8 @@ const std::array kExtensions{
                           : "WebP decoding is disabled; configure ENABLE_TEXTURE_WEBP"},
     ExtensionCapability{"MSFT_texture_dds", Partial,
                         "Draft DDS alternate sources; supported 2D DDS formats retain authored mips with device-aware fallback diagnostics"},
+    ExtensionCapability{"MSFT_lod", Partial,
+                        "Authored node and material tiers selected by screen coverage in Forward and Deferred raster"},
     ExtensionCapability{"EXT_texture_avif", Unsupported,
                         "The runtime image decoder does not decode AVIF"},
     ExtensionCapability{"KHR_mesh_quantization", Partial,

@@ -3,6 +3,7 @@
 
 #include <Container/geometry/GltfAccessor.h>
 #include <Container/geometry/GltfAnimation.h>
+#include <Container/geometry/GltfAuthoredLod.h>
 #include <Container/geometry/GltfMaterialVariants.h>
 #include <Container/geometry/GltfSceneCatalog.h>
 #include <Container/geometry/GltfXmpMetadata.h>
@@ -55,7 +56,7 @@ bool knownDeclaration(std::string_view name) {
       "KHR_texture_transform", "KHR_node_visibility", "KHR_node_selectability", "KHR_node_hoverability",
       "KHR_lights_punctual", "KHR_texture_basisu", "EXT_texture_webp", "MSFT_texture_dds",
       "KHR_mesh_quantization", "KHR_accessor_float64", "EXT_mesh_gpu_instancing", "KHR_animation_pointer",
-      "KHR_materials_variants", kGltfXmpExtension, kGltfInteractivityExtension});
+      "KHR_materials_variants", kGltfXmpExtension, kGltfInteractivityExtension, kAuthoredGltfLodExtension});
 }
 
 // Bounds logical metadata before any model-sized copy or semantic parser. Each
@@ -241,8 +242,8 @@ void audit(const tinygltf::Model& source, Budget& b) {
     index(tex.sampler,source.samplers.size(),"texture sampler is invalid",true); b.refs(2);
   }
   for (const auto& material : source.materials) {
-    b.property(material,{kGltfXmpExtension},true,false,true); b.numbers(material.lods);
-    if (!material.lods.empty()) fail("material LOD reference schema is unsupported");
+    b.property(material,{kGltfXmpExtension,kAuthoredGltfLodExtension},true,false,true);
+    b.numbers(material.lods); b.refs(material.lods.size());
     b.property(material.pbrMetallicRoughness); b.numbers(material.pbrMetallicRoughness.baseColorFactor);
     b.numbers(material.emissiveFactor);
     for (const auto v : {material.pbrMetallicRoughness.metallicFactor,material.pbrMetallicRoughness.roughnessFactor,
@@ -275,8 +276,10 @@ void audit(const tinygltf::Model& source, Budget& b) {
   }
   for (const auto& node : source.nodes) {
     b.property(node,{"KHR_lights_punctual","EXT_mesh_gpu_instancing","KHR_node_visibility","KHR_node_selectability",kGltfXmpExtension,
-        "KHR_node_hoverability","KHR_lights_area","EXT_lights_area","WEBGI_lights_area","WEBGI_area_light"});
-    if (node.emitter != -1 || !node.lods.empty()) fail("node audio/LOD reference schema is unsupported");
+        "KHR_node_hoverability","KHR_lights_area","EXT_lights_area","WEBGI_lights_area","WEBGI_area_light",
+        kAuthoredGltfLodExtension});
+    if (node.emitter != -1) fail("node audio reference schema is unsupported");
+    b.numbers(node.lods); b.refs(node.lods.size());
     index(node.mesh,source.meshes.size(),"node mesh is invalid",true);
     index(node.skin,source.skins.size(),"node skin is invalid",true);
     index(node.camera,source.cameras.size(),"node camera is invalid",true);
@@ -390,6 +393,7 @@ GltfNodeExportCompactionPlan CompactGltfExportNodes(const tinygltf::Model& sourc
   // are released before output copying. Unknown channels never disappear just
   // because their target happens to be in the retired set.
   (void)ParseMaterialVariants(source);
+  (void)BuildAuthoredGltfLodCatalog(source);
   {
     const auto library = ParseAnimations(source);
     if (!library.diagnostics.empty()) fail("unsupported animation pointer cannot be compacted safely");
@@ -401,6 +405,16 @@ GltfNodeExportCompactionPlan CompactGltfExportNodes(const tinygltf::Model& sourc
     auto node = std::move(output.nodes[n]);
     std::erase_if(node.children,[&](int child) { return retired[size_t(child)] != 0; });
     for (auto& child : node.children) child = result.oldToNewNodes[size_t(child)];
+    auto lods = ReadAuthoredGltfLodIds(node.extensions, node.lods, source.nodes.size());
+    for (auto& lod : lods) {
+      const auto destination = result.oldToNewNodes[lod];
+      if (destination < 0) fail("surviving node LOD chain references a retired tier");
+      lod = uint32_t(destination);
+    }
+    if (!lods.empty()) {
+      SetAuthoredGltfLodIds(node.extensions, node.lods, lods);
+      node.extensions_json_string.clear();
+    }
     if (node.skin >= 0) node.skin = result.oldToNewSkins[size_t(node.skin)];
     nodes.push_back(std::move(node));
   }

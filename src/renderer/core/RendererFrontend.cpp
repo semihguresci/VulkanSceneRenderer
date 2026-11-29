@@ -96,6 +96,7 @@
 #include "Container/renderer/resources/FrameResourceRegistry.h"
 #include "Container/renderer/scene/CameraController.h"
 #include "Container/renderer/scene/SceneController.h"
+#include "Container/renderer/scene/TextureMipDemand.h"
 #include "Container/renderer/scene/ScenePrimitives.h"
 #include "Container/renderer/scene/SceneProviderSynchronizer.h"
 #include "Container/renderer/scene/MeshSceneProviderBindings.h"
@@ -2566,9 +2567,15 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   const auto* renderCamera = renderCameraOverride();
   const glm::mat4 projection = renderCamera ? renderCamera->projection :
       temporalCamera->projectionMatrix(float(displayExtent.width) / float(displayExtent.height));
+  const auto view = renderCamera ? renderCamera->view : temporalCamera->viewMatrix();
+  const auto technique = subs_.activeTechnique->id();
+  const bool authoredLodEnabled = technique == RenderTechniqueId::ForwardRaster ||
+                                 technique == RenderTechniqueId::DeferredRaster;
+  const TextureMipDemandView authoredLodView(view, projection,
+                                             {displayExtent.width, displayExtent.height});
+  subs_.sceneController->updateAuthoredLodView(authoredLodEnabled ? &authoredLodView
+                                                                : nullptr);
   if (svc_.config.textureStreamingFallbackExtent) {
-    const auto view = renderCamera ? renderCamera->view
-                                          : temporalCamera->viewMatrix();
     updateTextureStreaming(view, projection, displayExtent);
   }
   std::optional<FsrFrameStage> injectedFsrJitter;
@@ -2591,19 +2598,23 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   prepareGltfDeformationFrame(imageIndex);
   cpuObjectUploadBytes_=0;
   if(subs_.guiManager) gpuHierarchyEnabled_=subs_.guiManager->gpuHierarchyTransforms();
-  gpuObjectUploadDeferred_=gpuHierarchyEnabled_;
+  gpuObjectUploadDeferred_ = gpuHierarchyEnabled_ &&
+                             !subs_.sceneController->authoredLodSnapshot();
   if (updateObjectBuffer(imageIndex, gpuObjectUploadDeferred_))
     publishSceneObjectDescriptors();
   prepareGpuHierarchyFrame(imageIndex);
   if (frameTemporalSettings.enabled) {
-    auto objects = subs_.sceneController->objectData();
-    for (auto &object : objects) {
-      const uint64_t key = uint64_t(object.temporalInfo.z) |
-                           (uint64_t(object.temporalInfo.w) << 32u);
+    auto objects = subs_.sceneController->rasterObjectData();
+    const auto *authored = subs_.sceneController->authoredLodSnapshot();
+    for (size_t index = 0; index < objects.size(); ++index) {
+      auto &object = objects[index];
+      const uint64_t key = authored ? authored->temporalKeys[index] :
+          uint64_t(object.temporalInfo.z) | (uint64_t(object.temporalInfo.w) << 32u);
       temporal.state().prepareObject(
           object, {1, key},
           (subs_.sceneManager->temporalMaterialRevision(object.objectInfo.x) ^
-           (uint64_t(object.objectInfo.y) << 32u)));
+           (uint64_t(object.objectInfo.y) << 32u) ^
+           (0x9e3779b97f4a7c15ull * object.objectInfo.x)));
     }
     uploadPreparedObjectData(imageIndex,objects);
     if (subs_.bimManager && subs_.bimManager->objectBuffer(imageIndex)) {
@@ -2940,12 +2951,16 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   if (telemetry) {
     RendererWorkloadTelemetry workload{};
     if (subs_.sceneController) {
+      const auto &scene = *subs_.sceneController;
+      const auto *authored = scene.authoredLodSnapshot();
       workload.objectCount =
-          saturatingU32(subs_.sceneController->objectData().size());
+          saturatingU32(scene.rasterObjectData().size());
       workload.opaqueDrawCount =
-          saturatingU32(subs_.sceneController->opaqueDrawCommands().size());
+          saturatingU32((authored ? authored->opaqueDrawCommands
+                                 : scene.opaqueDrawCommands()).size());
       workload.transparentDrawCount = saturatingU32(
-          subs_.sceneController->transparentDrawCommands().size());
+          (authored ? authored->transparentDrawCommands
+                    : scene.transparentDrawCommands()).size());
       workload.totalDrawCount =
           saturatingU32(static_cast<size_t>(workload.opaqueDrawCount) +
                         static_cast<size_t>(workload.transparentDrawCount));
@@ -5068,7 +5083,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
     return;
   }
 
-  const uint64_t objectRevision = subs_.sceneController->objectDataRevision();
+  const uint64_t objectRevision = subs_.sceneController->rasterObjectDataRevision();
   const uint64_t bimObjectRevision =
       (subs_.bimManager && subs_.bimManager->hasScene())
           ? subs_.bimManager->objectDataRevision()
@@ -7430,7 +7445,7 @@ void RendererFrontend::prepareGpuHierarchyFrame(uint32_t imageIndex) {
     const bool previousGpu=imageIndex<gpuHierarchyObjectBuffers_.size() &&
         gpuHierarchyObjectBuffers_[imageIndex]==buffers_.objects[imageIndex].buffer;
     if (gpuObjectUploadDeferred_ || (previousGpu && subs_.sceneController->lastObjectUploadBytes()==0)) {
-      const auto& objects = subs_.sceneController->objectData();
+      const auto& objects = subs_.sceneController->rasterObjectData();
       if (!objects.empty()) {
         SceneController::writeToBuffer(svc_.allocationManager, buffers_.objects[imageIndex],
             objects.data(), objects.size()*sizeof(container::gpu::ObjectData));
@@ -7440,7 +7455,8 @@ void RendererFrontend::prepareGpuHierarchyFrame(uint32_t imageIndex) {
     if(imageIndex<gpuHierarchyObjectBuffers_.size()) gpuHierarchyObjectBuffers_[imageIndex] = VK_NULL_HANDLE;
     gpuObjectUploadDeferred_=false;
   };
-  if (!gpuHierarchyEnabled_ || !subs_.sceneController) {
+  if (!gpuHierarchyEnabled_ || !subs_.sceneController ||
+      subs_.sceneController->authoredLodSnapshot()) {
     restoreCpu();
     gpuHierarchyStatus_ = "CPU";
     return;
@@ -7534,7 +7550,7 @@ bool RendererFrontend::updateObjectBuffer(uint32_t imageIndex, bool deferUploadT
             buffers_.objectCapacities[imageIndex]);
     buffers_.shadowObjectDescriptorReady[imageIndex] = true;
   }
-  sceneState_.diagCubeObjectIndex = subs_.sceneController->diagCubeObjectIndex();
+  sceneState_.diagCubeObjectIndex = subs_.sceneController->rasterDiagCubeObjectIndex();
   return recreated;
 }
 
@@ -8110,7 +8126,7 @@ void RendererFrontend::markDepthVisibilityFrameComplete(uint32_t imageIndex,
   frame.format = resources_.gBufferFormats.depthStencil;
   frame.cameraData = buffers_.cameraData;
   frame.objectDataRevision =
-      subs_.sceneController ? subs_.sceneController->objectDataRevision() : 0u;
+      subs_.sceneController ? subs_.sceneController->rasterObjectDataRevision() : 0u;
   frame.bimObjectDataRevision =
       (subs_.bimManager && subs_.bimManager->hasScene())
           ? subs_.bimManager->objectDataRevision()
@@ -8241,7 +8257,7 @@ bool RendererFrontend::depthVisibilityFrameMatchesCurrentState() const {
   if (!sameCameraData(frame->cameraData, buffers_.cameraData)) {
     return false;
   }
-  if (frame->objectDataRevision != subs_.sceneController->objectDataRevision()) {
+  if (frame->objectDataRevision != subs_.sceneController->rasterObjectDataRevision()) {
     return false;
   }
   glm::vec4 currentSectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
@@ -9042,7 +9058,7 @@ void RendererFrontend::fitDdgiDetailToSelection(uint32_t maxProbes, std::string_
     sources.push_back({.provider = {"mesh-detail"},
         .geometryRevision = subs_.sceneController->geometryRevision(),
         .vertices = subs_.sceneController->geometryVertices(), .indices = subs_.sceneController->geometryIndices(),
-        .objects = subs_.sceneController->objectData(), .draws = draws,
+        .objects = subs_.sceneController->rasterObjectData(), .draws = draws,
         .assetId = subs_.sceneController->geometryAssetId()});
   }
   const auto bounds = computeDdgiSceneBounds(sources);
@@ -10012,7 +10028,7 @@ FrameTransformGizmoState RendererFrontend::buildTransformGizmoState() const {
   } else if (sceneState_.selectedMeshNode !=
           container::scene::SceneGraph::kInvalidNode &&
       subs_.sceneController) {
-    const auto &objectData = subs_.sceneController->objectData();
+    const auto &objectData = subs_.sceneController->rasterObjectData();
     hasBounds = accumulateDrawCommandBounds(selectedDrawCommands_, objectData,
                                             boundsMin, boundsMax);
     selectedNode = sceneGraph_.getNode(sceneState_.selectedMeshNode);
@@ -10349,29 +10365,40 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
   }
   p.scene.indexSlice = sceneState_.indexSlice;
   p.scene.indexType = sceneState_.indexType;
-  p.draws.opaqueDrawCommands = &subs_.sceneController->opaqueDrawCommands();
-  p.draws.transparentDrawCommands =
-      &subs_.sceneController->transparentDrawCommands();
+  const auto &scene = *subs_.sceneController;
+  const auto *authoredLod = scene.authoredLodSnapshot();
+  const auto &sceneOpaque = authoredLod ? authoredLod->opaqueDrawCommands
+                                       : scene.opaqueDrawCommands();
+  const auto &sceneTransparent = authoredLod ? authoredLod->transparentDrawCommands
+                                            : scene.transparentDrawCommands();
+  p.draws.opaqueDrawCommands = &sceneOpaque;
+  p.draws.transparentDrawCommands = &sceneTransparent;
   p.draws.opaqueSingleSidedDrawCommands =
-      &subs_.sceneController->opaqueSingleSidedDrawCommands();
+      authoredLod ? &authoredLod->opaqueSingleSidedDrawCommands
+                  : &scene.opaqueSingleSidedDrawCommands();
   p.draws.opaqueWindingFlippedDrawCommands =
-      &subs_.sceneController->opaqueWindingFlippedDrawCommands();
+      authoredLod ? &authoredLod->opaqueWindingFlippedDrawCommands
+                  : &scene.opaqueWindingFlippedDrawCommands();
   p.draws.opaqueDoubleSidedDrawCommands =
-      &subs_.sceneController->opaqueDoubleSidedDrawCommands();
+      authoredLod ? &authoredLod->opaqueDoubleSidedDrawCommands
+                  : &scene.opaqueDoubleSidedDrawCommands();
   p.draws.transparentSingleSidedDrawCommands =
-      &subs_.sceneController->transparentSingleSidedDrawCommands();
+      authoredLod ? &authoredLod->transparentSingleSidedDrawCommands
+                  : &scene.transparentSingleSidedDrawCommands();
   p.draws.transparentWindingFlippedDrawCommands =
-      &subs_.sceneController->transparentWindingFlippedDrawCommands();
+      authoredLod ? &authoredLod->transparentWindingFlippedDrawCommands
+                  : &scene.transparentWindingFlippedDrawCommands();
   p.draws.transparentDoubleSidedDrawCommands =
-      &subs_.sceneController->transparentDoubleSidedDrawCommands();
+      authoredLod ? &authoredLod->transparentDoubleSidedDrawCommands
+                  : &scene.transparentDoubleSidedDrawCommands();
   subs_.sceneController->collectDrawCommandsForNode(hoveredMeshNode_,
                                                     hoveredDrawCommands_);
   p.draws.hoveredDrawCommands = &hoveredDrawCommands_;
   subs_.sceneController->collectDrawCommandsForNode(
       sceneState_.selectedMeshNode, selectedDrawCommands_);
   p.draws.selectedDrawCommands = &selectedDrawCommands_;
-  p.scene.objectData = &subs_.sceneController->objectData();
-  p.scene.objectDataRevision = subs_.sceneController->objectDataRevision();
+  p.scene.objectData = &scene.rasterObjectData();
+  p.scene.objectDataRevision = scene.rasterObjectDataRevision();
   const bool rasterTechnique = p.runtime.activeTechnique == RenderTechniqueId::DeferredRaster ||
                                p.runtime.activeTechnique == RenderTechniqueId::ForwardRaster;
   const auto* gui = subs_.guiManager.get();
@@ -11059,11 +11086,9 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
     std::vector<DrawCommand> meshRayDraws;
     std::vector<RayOpacityMicromapRange> opacityMicromaps;
     if (includeTransparentRayDraws) {
-      meshRayDraws = subs_.sceneController->opaqueDrawCommands();
-      const auto &transparent =
-          subs_.sceneController->transparentDrawCommands();
-      meshRayDraws.insert(meshRayDraws.end(), transparent.begin(),
-                          transparent.end());
+      meshRayDraws = sceneOpaque;
+      meshRayDraws.insert(meshRayDraws.end(), sceneTransparent.begin(),
+                          sceneTransparent.end());
     }
     if (!meshProvider.empty() && subs_.rayShadowManager->supported() &&
         (surfaceScene || rayShadowsRequested)) {
@@ -11072,10 +11097,9 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
            .geometryRevision = subs_.sceneController->geometryRevision(),
            .vertices = subs_.sceneController->geometryVertices(),
            .indices = subs_.sceneController->geometryIndices(),
-           .objects = subs_.sceneController->objectData(),
+           .objects = scene.rasterObjectData(),
            .draws = includeTransparentRayDraws ? std::span<const DrawCommand>(meshRayDraws)
-                   : std::span<const DrawCommand>(
-                         subs_.sceneController->opaqueDrawCommands()),
+                   : std::span<const DrawCommand>(sceneOpaque),
            .assetId = subs_.sceneController->geometryAssetId()});
       auto& primary = sources.back();
       // Forward MSAA uses the TLAS to prove raster receiver identity. The
@@ -11091,7 +11115,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
     }
     if(gpuHierarchyPrepared_ && subs_.gpuRayInstancePass && !sources.empty() && !sources.back().draws.empty()) {
       sources.back().gpuObjects={buffers_.objects.at(imageIndex).buffer,0,
-          uint64_t(subs_.sceneController->objectData().size())*sizeof(container::gpu::ObjectData)};
+          uint64_t(scene.rasterObjectData().size())*sizeof(container::gpu::ObjectData)};
       sources.back().gpuTransformRevision=shaderReloadGeneration_;
     }
     std::vector<DrawCommand> bimDraws;

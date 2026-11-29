@@ -42,6 +42,7 @@ add_library(VulkanSceneRenderer_geometry
     GltfTextureResourceReferences.cpp
     GltfInstancing.cpp
     GltfNodeFlags.cpp
+    GltfAuthoredLod.cpp
     GltfSceneCatalog.cpp
     GltfMerge.cpp
     GltfSessionMerge.cpp

@@ -1,4 +1,5 @@
 #include <Container/geometry/GltfMaterialExport.h>
+#include <Container/geometry/GltfAuthoredLod.h>
 #include <Container/geometry/GltfImageSources.h>
 #include <Container/geometry/GltfMaterialTextureAuthoring.h>
 #include <Container/geometry/GltfLegacyMaterialSerialization.h>
@@ -325,8 +326,11 @@ ImportedMaterialTextureBindings snapshotMaterialTextureBindings(const material::
 
 std::vector<tinygltf::Material> appendExportResources(
     tinygltf::Model& destination, const tinygltf::Model& source,
-    const std::filesystem::path& sourcePath) {
+    const std::filesystem::path& sourcePath,
+    std::span<const uint32_t> sourceMaterialToOutput) {
   if (&destination == &source) fail("cannot append resource tables to themselves");
+  if (!sourceMaterialToOutput.empty() && sourceMaterialToOutput.size() != source.materials.size())
+    fail("material LOD export mapping does not cover all source materials");
   const int bufferOffset = arrayOffset(destination.buffers.size(), source.buffers.size());
   const int viewOffset = arrayOffset(destination.bufferViews.size(), source.bufferViews.size());
   const int imageOffset = arrayOffset(destination.images.size(), source.images.size());
@@ -367,14 +371,22 @@ std::vector<tinygltf::Material> appendExportResources(
     }
   }
   for (auto& m : materials) {
+    if (!sourceMaterialToOutput.empty()) {
+      auto lods = ReadAuthoredGltfLodIds(m.extensions, m.lods, sourceMaterialToOutput.size());
+      if (!lods.empty()) {
+        for (auto& lod : lods) lod = sourceMaterialToOutput[lod];
+        SetAuthoredGltfLodIds(m.extensions, m.lods, lods);
+        m.extensions_json_string.clear();
+      }
+    }
     offsetTexture(m.pbrMetallicRoughness.baseColorTexture, textureOffset, source.textures.size());
     offsetTexture(m.pbrMetallicRoughness.metallicRoughnessTexture, textureOffset, source.textures.size());
     offsetTexture(m.normalTexture, textureOffset, source.textures.size());
     offsetTexture(m.occlusionTexture, textureOffset, source.textures.size());
     offsetTexture(m.emissiveTexture, textureOffset, source.textures.size());
     for (auto& [name, extension] : m.extensions) {
-      // XMP attachments reference the packet table. Their extras are opaque.
-      if (name != kGltfXmpExtension)
+      // These extensions contain packet or material IDs and opaque extras.
+      if (name != kGltfXmpExtension && name != kAuthoredGltfLodExtension)
         remapTextureObjects(extension, textureOffset, source.textures.size());
     }
     for(auto* values:{&m.values,&m.additionalValues}) for(const auto name:KnownLegacyMaterialTextureFields())
@@ -456,14 +468,21 @@ int32_t appendRepackedScalarTexture(tinygltf::Model& model, int32_t sourceTextur
 tinygltf::Material exportMaterial(const material::Material& m,
                                   std::span<const int32_t> mapping,
                                   const tinygltf::Material* imported,
-                                  const ImportedMaterialTextureBindings* importedBindings) {
+                                  const ImportedMaterialTextureBindings* importedBindings,
+                                  std::span<const uint8_t> exportMaterialActive) {
   if(imported) (void)ValidateLegacyMaterialSerializationInput(std::span<const tinygltf::Material>(imported,1),size_t(INT_MAX));
   const auto legacy=proveLegacyBindings(m,imported,importedBindings);
   validateMaterial(m,legacy);
   tinygltf::Material result = imported ? *imported : tinygltf::Material{};
   if (m.specularGlossinessWorkflow)
     fail("specular-glossiness runtime approximations require texture baking before export");
-  if (!result.lods.empty()) fail("material level-of-detail references require an explicit material mapping");
+  if (!result.lods.empty() || result.extensions.contains(kAuthoredGltfLodExtension)) {
+    if (exportMaterialActive.empty()) fail("material level-of-detail references require an explicit material mapping");
+    const auto lods = ReadAuthoredGltfLodIds(result.extensions, result.lods, exportMaterialActive.size());
+    for (const auto lod : lods)
+      if (!exportMaterialActive[lod]) fail("material level-of-detail references a retired material");
+    SetAuthoredGltfLodIds(result.extensions, result.lods, lods);
+  }
   result.extensions.erase("KHR_materials_pbrSpecularGlossiness");
   result.extensions_json_string.clear();
   // Recognized legacy inputs retain their proven source fields. The project

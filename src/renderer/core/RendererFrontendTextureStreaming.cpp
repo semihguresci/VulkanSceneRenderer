@@ -227,7 +227,7 @@ struct RendererFrontend::TextureStreaming {
       if (index < materialPixels.size())
         materialPixels[index] = std::max(materialPixels[index], view.projectedPixels(object.boundingSphere));
     };
-    for (const auto& object : frontend.subs_.sceneController->objectData())
+    for (const auto& object : frontend.subs_.sceneController->rasterObjectData())
       collect(object);
     if (const auto* bim = frontend.subs_.bimManager.get(); bim && bim->hasScene()) {
       const auto filter = frontend.currentBimDrawFilter();

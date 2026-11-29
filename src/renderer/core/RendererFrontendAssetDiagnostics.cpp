@@ -7,6 +7,7 @@
 #include "Container/renderer/core/RendererTelemetry.h"
 #include "Container/renderer/raytracing/RaySceneAcceleration.h"
 #include "Container/renderer/raytracing/RayShadowManager.h"
+#include "Container/renderer/scene/SceneController.h"
 #include "Container/renderer/temporal/TemporalConventions.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/GuiManager.h"
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <ranges>
+#include <unordered_map>
 
 namespace container::renderer {
 
@@ -42,6 +44,13 @@ void RendererFrontend::drawAssetStreamingOverlay(const FrameRecordParams& frame,
   const auto overlay = subs_.guiManager->assetStreamingOverlay();
   const auto textureMarkers = overlay == AssetStreamingOverlay::TextureResidency
       ? textureMaterialMarkers() : std::vector<std::optional<AssetStreamingMarker>>{};
+  std::unordered_map<uint32_t, uint32_t> authoredNodeTiers;
+  if (overlay == AssetStreamingOverlay::GeometryLod && subs_.sceneController) {
+    for (const auto& tier : subs_.sceneController->authoredLodActiveTiers()) {
+      if (!tier.material)
+        authoredNodeTiers.emplace(tier.ownerNode, tier.tier);
+    }
+  }
   constexpr uint32_t columns = 16, rows = 10;
   struct Cell {
     std::optional<AssetStreamingMarker> marker;
@@ -82,8 +91,14 @@ void RendererFrontend::drawAssetStreamingOverlay(const FrameRecordParams& frame,
           } else if (bim) {
             if (const auto info = subs_.bimManager->geometryLodDrawInfo(static_cast<uint32_t>(index)))
               marker.level = info->level;
-          } else if (primaryGeometryLods_.active && index < primaryGeometryLods_.choices.size()) {
-            marker.level = primaryGeometryLods_.choices[index].level;
+          } else {
+            if (primaryGeometryLods_.active && index < primaryGeometryLods_.choices.size())
+              marker.level = primaryGeometryLods_.choices[index].level;
+            if (!authoredNodeTiers.empty()) {
+              const auto owner = subs_.sceneController->nodeIndexForObject(static_cast<uint32_t>(index));
+              if (const auto tier = authoredNodeTiers.find(owner); tier != authoredNodeTiers.end())
+                marker.level = tier->second;
+            }
           }
           cell = {.marker = marker, .depth = pos.reverseZDepth};
         }

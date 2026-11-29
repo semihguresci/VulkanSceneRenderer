@@ -1,8 +1,11 @@
 #include "Container/renderer/scene/SceneController.h"
 #include "Container/app/AppConfig.h"
 #include "Container/ecs/World.h"
+#include "Container/geometry/GltfAuthoredLod.h"
 #include "Container/renderer/picking/PickClip.h"
+#include "Container/renderer/scene/AuthoredLodSelection.h"
 #include "Container/renderer/scene/ScenePrimitives.h"
+#include "Container/renderer/scene/TextureMipDemand.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/GeometryUploadBatch.h"
 #include "Container/utility/GuiManager.h"
@@ -686,6 +689,57 @@ bool sectionPlaneClips(const glm::vec3& worldPosition, bool enabled,
 }
 
 }  // namespace
+
+struct SceneController::AuthoredLodRuntime {
+  using Chain = container::geometry::gltf::AuthoredGltfLodChain;
+  static constexpr uint32_t missing = container::scene::SceneGraph::kInvalidNode;
+
+  struct Bounds {
+    glm::vec4 value{};
+
+    void include(glm::vec4 other) {
+      if (!(other.w > 0.0f) || !std::isfinite(other.w))
+        return;
+      const glm::vec3 delta = glm::vec3(other) - glm::vec3(value);
+      const float distance = glm::length(delta);
+      if (value.w <= 0.0f || other.w >= distance + value.w) {
+        value = other;
+      } else if (value.w < distance + other.w) {
+        const float radius = (distance + value.w + other.w) * 0.5f;
+        value = glm::vec4(glm::vec3(value) + delta * ((radius - value.w) / distance), radius);
+      }
+    }
+  };
+
+  struct Group {
+    const Chain* chain{};
+    uint32_t node{}, parent{missing};
+    Bounds bounds;
+  };
+  struct Row {
+    uint32_t canonical{missing}, pickNode{}, graphNode{}, material{};
+    glm::mat4 transform{1.0f};
+    bool operator==(const Row&) const = default;
+  };
+  struct MaterialChoice {
+    uint32_t root{missing}, tier{missing};
+    uint64_t seen{};
+  };
+
+  container::geometry::gltf::AuthoredGltfLodCatalog catalog;
+  AuthoredLodSnapshot snapshot;
+  std::vector<Group> groups;
+  std::vector<uint32_t> groupForNode, sourceNodes;
+  std::vector<DrawCommand> canonicalDraws;
+  std::vector<Row> rows, candidateRows;
+  std::vector<AuthoredLodActiveTier> diagnostics;
+  std::unordered_map<uint32_t, uint32_t> nodeTiers;
+  std::unordered_map<uint64_t, MaterialChoice> materialTiers;
+  std::unordered_map<uint32_t, const Chain*> materialChains;
+  uint64_t epoch{UINT64_MAX}, graph{UINT64_MAX}, canonicalRevision{UINT64_MAX};
+  uint64_t snapshotRevision{UINT64_MAX}, drawRevision{}, selectionFrame{};
+  bool active{}, nodeLods{};
+};
 
 SceneController::SceneController(
     std::shared_ptr<container::gpu::VulkanDevice>  device,
@@ -1798,6 +1852,328 @@ void SceneController::syncObjectDataFromSceneGraph(bool showDiagCube) {
 // updateObjectBuffer
 // ---------------------------------------------------------------------------
 
+const SceneController::AuthoredLodSnapshot* SceneController::authoredLodSnapshot() const noexcept {
+  return authoredLod_ && authoredLod_->active && authoredLod_->snapshotRevision == objectDataRevision_ &&
+      authoredLod_->graph == sceneGraph_.identity() ? &authoredLod_->snapshot : nullptr;
+}
+
+bool SceneController::hasRasterAuthoredNodeLods() const noexcept {
+  return authoredLod_ && authoredLod_->nodeLods && authoredLod_->canonicalRevision == objectDataRevision_;
+}
+
+std::span<const SceneController::AuthoredLodActiveTier> SceneController::authoredLodActiveTiers() const noexcept {
+  if (authoredLod_ && authoredLod_->canonicalRevision == objectDataRevision_)
+    return authoredLod_->diagnostics;
+  return {};
+}
+
+const std::vector<ObjectData>& SceneController::rasterObjectData() const noexcept {
+  if (const auto* lod = authoredLodSnapshot()) return lod->objects;
+  return objectData_;
+}
+
+uint64_t SceneController::rasterObjectDataRevision() const noexcept {
+  return objectDataRevision_ + (authoredLod_ ? authoredLod_->drawRevision : 0u);
+}
+
+uint32_t SceneController::rasterDiagCubeObjectIndex() const noexcept {
+  if (const auto* lod = authoredLodSnapshot()) return lod->diagCubeObjectIndex;
+  return diagCubeObjectIndex_;
+}
+
+void SceneController::updateAuthoredLodView(const TextureMipDemandView* view) {
+  const auto deactivate = [&] {
+    if (authoredLod_ && authoredLod_->active) {
+      authoredLod_->active = false;
+      ++authoredLod_->drawRevision;
+      objectBufferUploadRevisions_.clear();
+    }
+  };
+  if (!view) {
+    deactivate();
+    if (authoredLod_) {
+      authoredLod_->diagnostics.clear();
+      authoredLod_->nodeLods = false;
+    }
+    return;
+  }
+
+  namespace gltf = container::geometry::gltf;
+  const auto& source = sceneManager_.animationSource();
+  if (!authoredLod_) {
+    if (std::ranges::find(source.extensionsUsed, gltf::kAuthoredGltfLodExtension) == source.extensionsUsed.end())
+      return;
+    authoredLod_ = std::make_unique<AuthoredLodRuntime>();
+  }
+  auto& state = *authoredLod_;
+  constexpr auto missing = AuthoredLodRuntime::missing;
+  const auto epoch = sceneManager_.generationEpoch();
+  if (state.epoch != epoch || state.graph != sceneGraph_.identity()) {
+    deactivate();
+    state.catalog = gltf::BuildAuthoredGltfLodCatalog(source);
+    state.epoch = epoch;
+    state.graph = sceneGraph_.identity();
+    state.canonicalRevision = UINT64_MAX;
+    state.nodeTiers.clear();
+    state.materialTiers.clear();
+    state.diagnostics.clear();
+    state.nodeLods = false;
+  }
+  if (state.catalog.nodes.empty() && state.catalog.materials.empty()) return;
+
+  const bool showDiag = guiManager_ && guiManager_->showNormalDiagCube() && diagCubeVertexSlice_.buffer;
+  refreshObjectDataCache(showDiag);
+  const size_t canonicalCount = objectData_.size() - size_t(diagCubeObjectIndex_ != missing);
+  if (state.canonicalRevision != objectDataRevision_) {
+    state.canonicalRevision = objectDataRevision_;
+    state.canonicalDraws.resize(canonicalCount);
+    for (const auto* draws : {&opaqueDrawCommands_, &transparentDrawCommands_})
+      for (const auto& draw : *draws)
+        state.canonicalDraws[draw.objectIndex] = draw;
+
+    state.materialChains.clear();
+    const auto runtimeMaterials = sceneManager_.sourceMaterialRuntimeMapping();
+    for (const auto& chain : state.catalog.materials)
+      if (chain.root < runtimeMaterials.size())
+        state.materialChains.emplace(runtimeMaterials[chain.root], &chain);
+
+    state.groups.clear();
+    state.groupForNode.assign(sceneGraph_.nodeCount(), missing);
+    state.sourceNodes.assign(source.nodes.size(), missing);
+    for (uint32_t i = 0; i < sceneGraph_.nodeCount(); ++i) {
+      const auto& node = *sceneGraph_.getNode(i);
+      if (!node.retired && node.sourceNodeIndex >= 0 &&
+          static_cast<size_t>(node.sourceNodeIndex) < state.sourceNodes.size() &&
+          state.sourceNodes[node.sourceNodeIndex] == missing) {
+        state.sourceNodes[node.sourceNodeIndex] = i;
+      }
+    }
+    struct Pending { uint32_t node, group; };
+    std::vector<Pending> pending;
+    const auto& roots = sceneGraph_.activeRoots() ? *sceneGraph_.activeRoots() : sceneGraph_.rootNodes();
+    for (auto root : roots) pending.push_back({root, missing});
+    while (!pending.empty()) {
+      auto [id, group] = pending.back();
+      pending.pop_back();
+      const auto& node = *sceneGraph_.getNode(id);
+      if (node.retired || !node.visible) continue;
+      if (node.sourceNodeIndex >= 0) {
+        if (const auto* chain = state.catalog.nodeChain(static_cast<uint32_t>(node.sourceNodeIndex))) {
+          state.groups.push_back({chain, id, group, {}});
+          group = static_cast<uint32_t>(state.groups.size() - 1);
+        }
+      }
+      state.groupForNode[id] = group;
+      for (auto child : node.children) pending.push_back({child, group});
+    }
+    for (size_t i = 0; i < canonicalCount; ++i) {
+      const auto node = objectNodeIndices_[i];
+      const auto group = state.groupForNode[node];
+      if (group == missing) continue;
+      auto& owner = state.groups[group];
+      owner.bounds.include(objectData_[i].boundingSphere);
+    }
+    for (size_t i = state.groups.size(); i-- > 0;) {
+      const auto& group = state.groups[i];
+      if (group.parent == missing) continue;
+      auto& parent = state.groups[group.parent];
+      parent.bounds.include(group.bounds.value);
+    }
+  }
+
+  state.diagnostics.clear();
+  state.nodeLods = !state.groups.empty();
+  auto& rows = state.candidateRows;
+  rows.clear();
+  std::vector<uint8_t> replaced(state.groups.size());
+  bool changed = false;
+  for (size_t i = 0; i < state.groups.size(); ++i) {
+    const auto& group = state.groups[i];
+    if (group.parent != missing && replaced[group.parent]) {
+      replaced[i] = 1;
+      continue;
+    }
+    const auto& chain = *group.chain;
+    auto& history = state.nodeTiers.try_emplace(group.node, missing).first->second;
+    const auto coverage = group.bounds.value.w > 0.0f ? view->projectedCoverage(group.bounds.value) : std::optional<float>{1.0f};
+    uint32_t tier = coverage ? selectAuthoredLodTier(chain.minimumCoverage, *coverage, history, chain.authoredCoverage)
+                             : (history == missing ? 0u : history);
+    history = tier;
+    if (tier > 0 && tier < chain.levels.size()) {
+      const auto target = state.sourceNodes[chain.levels[tier]];
+      const auto rest = gltf::EvaluateAnimatedNodeLocalTransform(source.nodes[chain.root]);
+      const float determinant = glm::determinant(rest);
+      if (target == missing || !std::isfinite(determinant) || determinant == 0.0f) {
+        tier = 0u;
+      } else {
+        // Substitute in the authored owner's parent space and keep any live
+        // placement applied to that owner by the editor.
+        const auto placement = sceneGraph_.getNode(group.node)->worldTransform * glm::inverse(rest);
+        struct Pending { uint32_t node; glm::mat4 parent; };
+        std::vector<Pending> pending{{target, placement}};
+        const size_t first = rows.size();
+        while (!pending.empty() && rows.size() <= config_.maxSceneObjects) {
+          const auto entry = pending.back();
+          pending.pop_back();
+          const auto& node = *sceneGraph_.getNode(entry.node);
+          if (node.retired || !node.visible) continue;
+          const auto transform = entry.parent * node.localTransform;
+          if (node.renderable && node.primitiveIndex < primitiveBounds_.size()) {
+            const auto* owner = sceneGraph_.getNode(node.meshOwnerGraphNode);
+            const bool skinned = owner && owner->sourceNodeIndex >= 0 &&
+                static_cast<size_t>(owner->sourceNodeIndex) < source.nodes.size() &&
+                source.nodes[owner->sourceNodeIndex].skin >= 0;
+            const bool morphed = node.sourceMeshIndex >= 0 && node.sourcePrimitiveIndex >= 0 &&
+                static_cast<size_t>(node.sourceMeshIndex) < source.meshes.size() &&
+                static_cast<size_t>(node.sourcePrimitiveIndex) < source.meshes[node.sourceMeshIndex].primitives.size() &&
+                !source.meshes[node.sourceMeshIndex].primitives[node.sourcePrimitiveIndex].targets.empty();
+            const auto divisor = glm::determinant(glm::mat3(transform));
+            // Inactive donor nodes have no allocated skin or morph output.
+            if (skinned || morphed || !std::isfinite(divisor) || divisor == 0.0f ||
+                !std::isfinite(transform[3].x) || !std::isfinite(transform[3].y) || !std::isfinite(transform[3].z)) {
+              tier = 0u;
+              break;
+            }
+            rows.push_back({missing, group.node, entry.node, node.materialIndex, transform});
+          }
+          for (auto child : node.children) pending.push_back({child, transform});
+        }
+        if (tier == 0u) rows.resize(first);
+      }
+    }
+    changed |= tier != 0;
+    replaced[i] = tier != 0;
+    state.diagnostics.push_back({group.node, chain.root, tier, false, !coverage});
+  }
+
+  for (uint32_t i = 0; i < canonicalCount; ++i) {
+    const auto node = objectNodeIndices_[i];
+    const auto group = state.groupForNode[node];
+    if (group == missing || !replaced[group]) {
+      const auto pickNode = group == missing ? node : state.groups[group].node;
+      changed |= pickNode != node;
+      rows.push_back({i, pickNode, node, objectData_[i].objectInfo.x, objectData_[i].model});
+    }
+  }
+  if (rows.size() > config_.maxSceneObjects) {
+    state.diagnostics.clear();
+    deactivate();
+    return;
+  }
+
+  const auto& ranges = sceneManager_.primitiveRanges();
+  const auto gpuMaterials = sceneManager_.sourceMaterialRuntimeMapping();
+  auto primitiveOf = [&](const AuthoredLodRuntime::Row& row) {
+    return row.canonical == missing ? sceneGraph_.getNode(row.graphNode)->primitiveIndex
+                                    : objectData_[row.canonical].temporalInfo.w;
+  };
+  const auto sphereFor = [&](const auto& row, const PrimitiveBounds& bounds, float heightScale) {
+    return bounds.valid ? glm::vec4(glm::vec3(row.transform * glm::vec4(bounds.center, 1.0f)),
+        (bounds.radius + std::abs(heightScale)) * container::math::conservativeSphereScale(row.transform)) : glm::vec4{};
+  };
+  const auto temporalKey = [&](const auto& row) {
+    return row.canonical == missing ? (uint64_t(row.pickNode) << 32u) | row.graphNode | (uint64_t{1} << 63u)
+                                    : (uint64_t(primitiveOf(row)) << 32u) | row.graphNode;
+  };
+  ++state.selectionFrame;
+  for (auto& row : rows) {
+    const auto found = state.materialChains.find(row.material);
+    if (found == state.materialChains.end()) continue;
+    const auto& chain = *found->second;
+    const auto primitive = primitiveOf(row);
+    const auto sphere = row.canonical == missing ? sphereFor(row, primitiveBounds_[primitive], 0)
+                                                  : objectData_[row.canonical].boundingSphere;
+    const auto coverage = sphere.w > 0.0f ? view->projectedCoverage(sphere) : std::optional<float>{1.0f};
+    auto& history = state.materialTiers[temporalKey(row)];
+    if (history.root != chain.root) history = {chain.root, missing};
+    history.seen = state.selectionFrame;
+    auto tier = coverage ? selectAuthoredLodTier(chain.minimumCoverage, *coverage, history.tier, false)
+                         : (history.tier == missing ? 0u : history.tier);
+    history.tier = tier;
+    if (tier > 0 && chain.levels[tier] < gpuMaterials.size()) {
+      const auto replacement = gpuMaterials[chain.levels[tier]];
+      const auto props = sceneManager_.materialRenderProperties(replacement);
+      // The resident primitive's tangent frame must match the sampled normal UV.
+      if (replacement < sceneManager_.materialCount() &&
+          (!props.normalTexCoord || props.normalTexCoord == sceneManager_.retainedPrimitiveNormalTexCoord(primitive))) {
+        row.material = replacement;
+        changed = true;
+      } else {
+        tier = 0u;
+      }
+    }
+    state.diagnostics.push_back({row.pickNode, chain.root, tier, true, !coverage});
+  }
+  std::erase_if(state.materialTiers, [&](const auto& choice) { return choice.second.seen != state.selectionFrame; });
+  if (!changed) {
+    deactivate();
+    return;
+  }
+  if (state.active && state.snapshotRevision == objectDataRevision_ && state.rows == rows) return;
+
+  auto& snapshot = state.snapshot;
+  snapshot = {};
+  snapshot.objects.reserve(rows.size() + size_t(diagCubeObjectIndex_ != missing));
+  snapshot.pickNodes.reserve(snapshot.objects.capacity());
+  snapshot.temporalKeys.reserve(snapshot.objects.capacity());
+  for (const auto& row : rows) {
+    const auto primitive = primitiveOf(row);
+    const auto& range = ranges[primitive];
+    const auto props = sceneManager_.materialRenderProperties(row.material);
+    const auto objectIndex = static_cast<uint32_t>(snapshot.objects.size());
+    ObjectData object = row.canonical == missing ? ObjectData{} : objectData_[row.canonical];
+    DrawCommand draw = row.canonical == missing ? DrawCommand{objectIndex, range.firstIndex, range.indexCount}
+                                                : state.canonicalDraws[row.canonical];
+    draw.objectIndex = objectIndex;
+    if (row.canonical == missing) {
+      object.model = row.transform;
+      const auto normal = glm::transpose(glm::inverse(glm::mat3(row.transform)));
+      object.normalMatrix0 = glm::vec4(normal[0], 0.0f);
+      object.normalMatrix1 = glm::vec4(normal[1], 0.0f);
+      object.normalMatrix2 = glm::vec4(normal[2], 0.0f);
+      object.temporalInfo.z = row.pickNode;
+      object.temporalInfo.w = primitive;
+    }
+    const bool flipped = (object.objectInfo.y & container::gpu::kObjectFlagDeformationWindingFlipped) != 0;
+    const auto* deformation = deformationScene_ ? deformationScene_->drawRange(row.graphNode) : nullptr;
+    const bool doubleSided = props.doubleSided || range.disableBackfaceCulling ||
+        (deformation && deformation->orientation == GltfDeformationOrientation::MixedOrDegenerate);
+    const bool windingFlipped = transformFlipsWinding(row.transform) != flipped;
+    object.objectInfo.x = props.gpuMaterialIndex;
+    object.objectInfo.y &= ~container::gpu::kObjectFlagDoubleSided;
+    if (doubleSided) object.objectInfo.y |= container::gpu::kObjectFlagDoubleSided;
+    if (row.canonical == missing || row.material != objectData_[row.canonical].objectInfo.x) {
+      const auto bounds = deformation ? PrimitiveBounds{deformation->bounds.center, deformation->bounds.radius,
+                                                         deformation->bounds.valid}
+                                      : primitiveBounds_[primitive];
+      object.boundingSphere = sphereFor(row, bounds, props.heightScale);
+    }
+    snapshot.objects.push_back(object);
+    snapshot.pickNodes.push_back(row.pickNode);
+    snapshot.temporalKeys.push_back(temporalKey(row));
+    if (props.transparent) {
+      snapshot.transparentDrawCommands.push_back(draw);
+      (doubleSided ? snapshot.transparentDoubleSidedDrawCommands : windingFlipped ?
+          snapshot.transparentWindingFlippedDrawCommands : snapshot.transparentSingleSidedDrawCommands).push_back(draw);
+    } else {
+      snapshot.opaqueDrawCommands.push_back(draw);
+      (doubleSided ? snapshot.opaqueDoubleSidedDrawCommands : windingFlipped ?
+          snapshot.opaqueWindingFlippedDrawCommands : snapshot.opaqueSingleSidedDrawCommands).push_back(draw);
+    }
+  }
+  if (diagCubeObjectIndex_ != missing) {
+    snapshot.diagCubeObjectIndex = static_cast<uint32_t>(snapshot.objects.size());
+    snapshot.objects.push_back(objectData_.back());
+    snapshot.pickNodes.push_back(missing);
+    snapshot.temporalKeys.push_back(UINT64_MAX);
+  }
+  state.rows.swap(rows);
+  state.active = true;
+  state.snapshotRevision = objectDataRevision_;
+  ++state.drawRevision;
+  objectBufferUploadRevisions_.clear();
+}
+
 bool SceneController::updateObjectBuffer(
     container::gpu::AllocatedBuffer&       objectBuffer,
     size_t&                                 objectBufferCapacity,
@@ -1809,6 +2185,7 @@ bool SceneController::updateObjectBuffer(
       guiManager_ && guiManager_->showNormalDiagCube() &&
       diagCubeVertexSlice_.buffer != VK_NULL_HANDLE;
   refreshObjectDataCache(showDiagCube);
+  const auto& objects = rasterObjectData();
 
   bool bufferRecreated=false;
   auto* objectOwner=ownedMaterialObjectBuffers_?ownedMaterialObjectBuffers_.get():ownedGenerationBuffers_.get();
@@ -1818,7 +2195,7 @@ bool SceneController::updateObjectBuffer(
     const auto index=size_t(found-objectOwner->objects.begin());
     try {
       bufferRecreated=ensureObjectBufferCapacity(allocationManager_,*found,
-          objectOwner->capacities[index],objectData_.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+          objectOwner->capacities[index],objects.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     } catch (...) {
       objectBuffer=*found; objectBufferCapacity=objectOwner->capacities[index];
       throw;
@@ -1826,13 +2203,13 @@ bool SceneController::updateObjectBuffer(
     objectBuffer=*found; objectBufferCapacity=objectOwner->capacities[index];
   } else {
     bufferRecreated = ensureObjectBufferCapacity(
-        allocationManager_, objectBuffer, objectBufferCapacity, objectData_.size());
+        allocationManager_, objectBuffer, objectBufferCapacity, objects.size());
   }
   if (bufferRecreated) {
     objectBufferUploadRevisions_.erase(previousObjectBuffer);
     objectBufferUploadRevisions_.erase(objectBuffer.buffer);
   }
-  if (objectBuffer.buffer == VK_NULL_HANDLE || objectData_.empty())
+  if (objectBuffer.buffer == VK_NULL_HANDLE || objects.empty())
     return bufferRecreated;
   if(deferUploadToGpu) {
     // Compute publishes the entire record. A later CPU user must perform a
@@ -1848,9 +2225,9 @@ bool SceneController::updateObjectBuffer(
           ? std::numeric_limits<uint64_t>::max()
           : uploadRecord->second;
   if (uploadedRevision != objectBufferUploadRevision_) {
-    writeToBuffer(allocationManager_, objectBuffer, objectData_.data(),
-                  sizeof(ObjectData) * objectData_.size());
-    lastObjectUploadBytes_=sizeof(ObjectData)*objectData_.size();
+    writeToBuffer(allocationManager_, objectBuffer, objects.data(),
+                  sizeof(ObjectData) * objects.size());
+    lastObjectUploadBytes_=sizeof(ObjectData)*objects.size();
     objectBufferUploadRevisions_[objectBuffer.buffer] =
         objectBufferUploadRevision_;
   }
@@ -1906,7 +2283,10 @@ SceneNodePickHit SceneController::pickRenderableNodeHitForDraws(
     bool sectionPlaneEnabled,
     glm::vec4 sectionPlane,
     const container::gpu::SceneClipState& boxClip) const {
-  if (objectData_.empty()) {
+  const auto* lod = authoredLodSnapshot();
+  const auto& objects = lod ? lod->objects : objectData_;
+  const auto& pickNodes = lod ? lod->pickNodes : objectNodeIndices_;
+  if (objects.empty()) {
     return {};
   }
 
@@ -1938,16 +2318,16 @@ SceneNodePickHit SceneController::pickRenderableNodeHitForDraws(
           break;
         }
         const uint32_t objectIndex = command.objectIndex + instanceOffset;
-        if (objectIndex >= objectData_.size() ||
-            objectIndex >= objectNodeIndices_.size()) {
+        if (objectIndex >= objects.size() ||
+            objectIndex >= pickNodes.size()) {
           continue;
         }
-        const uint32_t nodeIndex = objectNodeIndices_[objectIndex];
+        const uint32_t nodeIndex = pickNodes[objectIndex];
         if (nodeIndex == container::scene::SceneGraph::kInvalidNode) {
           continue;
         }
 
-        const glm::vec4 sphere = objectData_[objectIndex].boundingSphere;
+        const glm::vec4 sphere = objects[objectIndex].boundingSphere;
         float sphereDistance = 0.0f;
         if (sphere.w > 0.0f &&
             (!intersectRaySphere(ray.origin, ray.direction, glm::vec3(sphere),
@@ -1956,7 +2336,7 @@ SceneNodePickHit SceneController::pickRenderableNodeHitForDraws(
           continue;
         }
 
-        const glm::mat4& model = objectData_[objectIndex].model;
+        const glm::mat4& model = objects[objectIndex].model;
         for (size_t index = firstIndex; index + 2u < endIndex; index += 3u) {
           const uint32_t i0 = indices[index];
           const uint32_t i1 = indices[index + 1u];
@@ -1994,42 +2374,41 @@ SceneNodePickHit SceneController::pickRenderableNodeHitForDraws(
     }
   };
 
-  const bool hasSplitDrawCommands =
-      !opaqueSingleSidedDrawCommands_.empty() ||
-      !transparentSingleSidedDrawCommands_.empty() ||
-      !opaqueWindingFlippedDrawCommands_.empty() ||
-      !transparentWindingFlippedDrawCommands_.empty() ||
-      !opaqueDoubleSidedDrawCommands_.empty() ||
-      !transparentDoubleSidedDrawCommands_.empty();
+  const auto& opaque = lod ? lod->opaqueDrawCommands : opaqueDrawCommands_;
+  const auto& transparent = lod ? lod->transparentDrawCommands : transparentDrawCommands_;
+  const auto& opaqueSingle = lod ? lod->opaqueSingleSidedDrawCommands : opaqueSingleSidedDrawCommands_;
+  const auto& transparentSingle = lod ? lod->transparentSingleSidedDrawCommands : transparentSingleSidedDrawCommands_;
+  const auto& opaqueFlipped = lod ? lod->opaqueWindingFlippedDrawCommands : opaqueWindingFlippedDrawCommands_;
+  const auto& transparentFlipped = lod ? lod->transparentWindingFlippedDrawCommands : transparentWindingFlippedDrawCommands_;
+  const auto& opaqueDouble = lod ? lod->opaqueDoubleSidedDrawCommands : opaqueDoubleSidedDrawCommands_;
+  const auto& transparentDouble = lod ? lod->transparentDoubleSidedDrawCommands : transparentDoubleSidedDrawCommands_;
+  const bool hasSplitDrawCommands = !opaqueSingle.empty() || !transparentSingle.empty() ||
+      !opaqueFlipped.empty() || !transparentFlipped.empty() || !opaqueDouble.empty() || !transparentDouble.empty();
   if (hasSplitDrawCommands) {
     if (includeOpaque) {
-      testDrawCommands(opaqueSingleSidedDrawCommands_, TriangleCullMode::Back);
+      testDrawCommands(opaqueSingle, TriangleCullMode::Back);
     }
     if (includeTransparent) {
-      testDrawCommands(transparentSingleSidedDrawCommands_,
-                       TriangleCullMode::Back);
+      testDrawCommands(transparentSingle, TriangleCullMode::Back);
     }
     if (includeOpaque) {
-      testDrawCommands(opaqueWindingFlippedDrawCommands_,
-                       TriangleCullMode::Front);
+      testDrawCommands(opaqueFlipped, TriangleCullMode::Front);
     }
     if (includeTransparent) {
-      testDrawCommands(transparentWindingFlippedDrawCommands_,
-                       TriangleCullMode::Front);
+      testDrawCommands(transparentFlipped, TriangleCullMode::Front);
     }
     if (includeOpaque) {
-      testDrawCommands(opaqueDoubleSidedDrawCommands_, TriangleCullMode::None);
+      testDrawCommands(opaqueDouble, TriangleCullMode::None);
     }
     if (includeTransparent) {
-      testDrawCommands(transparentDoubleSidedDrawCommands_,
-                       TriangleCullMode::None);
+      testDrawCommands(transparentDouble, TriangleCullMode::None);
     }
   } else {
     if (includeOpaque) {
-      testDrawCommands(opaqueDrawCommands_, TriangleCullMode::None);
+      testDrawCommands(opaque, TriangleCullMode::None);
     }
     if (includeTransparent) {
-      testDrawCommands(transparentDrawCommands_, TriangleCullMode::None);
+      testDrawCommands(transparent, TriangleCullMode::None);
     }
   }
 
@@ -2037,6 +2416,14 @@ SceneNodePickHit SceneController::pickRenderableNodeHitForDraws(
 }
 
 uint32_t SceneController::nodeIndexForObject(uint32_t objectIndex) const {
+  if (const auto* lod = authoredLodSnapshot()) {
+    return objectIndex < lod->pickNodes.size() ? lod->pickNodes[objectIndex]
+                                              : container::scene::SceneGraph::kInvalidNode;
+  }
+  return canonicalNodeIndexForObject(objectIndex);
+}
+
+uint32_t SceneController::canonicalNodeIndexForObject(uint32_t objectIndex) const {
   if (objectIndex >= objectNodeIndices_.size()) {
     return container::scene::SceneGraph::kInvalidNode;
   }
@@ -2116,6 +2503,8 @@ void SceneController::collectDrawCommandsForNode(
     return;
   }
 
+  const auto* lod = authoredLodSnapshot();
+  const auto& pickNodes = lod ? lod->pickNodes : objectNodeIndices_;
   auto appendMatching = [&](const std::vector<DrawCommand>& commands) {
     for (const DrawCommand& command : commands) {
       const uint32_t instanceCount = std::max(command.instanceCount, 1u);
@@ -2126,8 +2515,7 @@ void SceneController::collectDrawCommandsForNode(
           break;
         }
         const uint32_t objectIndex = command.objectIndex + instanceOffset;
-        if (objectIndex < objectNodeIndices_.size() &&
-            objectNodeIndices_[objectIndex] == nodeIndex) {
+        if (objectIndex < pickNodes.size() && pickNodes[objectIndex] == nodeIndex) {
           DrawCommand selected = command;
           selected.objectIndex = objectIndex;
           selected.instanceCount = 1u;
@@ -2137,8 +2525,8 @@ void SceneController::collectDrawCommandsForNode(
     }
   };
 
-  appendMatching(opaqueDrawCommands_);
-  appendMatching(transparentDrawCommands_);
+  appendMatching(lod ? lod->opaqueDrawCommands : opaqueDrawCommands_);
+  appendMatching(lod ? lod->transparentDrawCommands : transparentDrawCommands_);
 }
 
 // ---------------------------------------------------------------------------

@@ -52,6 +52,13 @@ Scene export covers all scenes in the primary asset. BIM/USD/VDB sidecars, physi
 
 Use **Go to → glTF scenes** to select a scene from a loaded glTF asset. That chooser is unavailable when no scene list is supplied by the current asset.
 
+In Forward and Deferred raster, `MSFT_lod` switches authored geometry and
+material tiers as their projected coverage changes. Picking an alternate tier
+selects the original authored node. In **Renderer Telemetry → Asset streaming**,
+the **Geometry LOD** viewport markers show the active geometry tier. The
+`geometryLod.authored` entries in PNG capture telemetry also report material
+tiers. Save As preserves the authored tier chain and its coverage hints.
+
 The same section has read-only **glTF asset metadata** and **glTF scene metadata** trees. For an imported selection, the Selection and Material sections show separate XMP packets for the node, mesh and current material. Open **Raw packet JSON** for the complete packet, including the namespace context. Missing or invalid references show a message in their own tree. XMP remains separate from the BIM property inspector.
 
 ## Select and edit objects
