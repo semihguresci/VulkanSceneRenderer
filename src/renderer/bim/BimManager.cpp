@@ -1448,16 +1448,37 @@ buildFloorPlanOverlays(const container::geometry::dotbim::Model &model,
     return found ? std::optional<float>{minY} : std::nullopt;
   };
 
+  struct StoreyElevations {
+    std::unordered_map<std::string_view, float> byId;
+    float lowest = std::numeric_limits<float>::max();
+
+    void include(std::string_view id, float elevation) {
+      lowest = std::min(lowest, elevation);
+      const auto [entry, inserted] = byId.try_emplace(id, elevation);
+      if (!inserted) {
+        entry->second = std::min(entry->second, elevation);
+      }
+    }
+
+    [[nodiscard]] float elevationFor(std::string_view id) const {
+      // Keep name-only elements with the identified storey when the label is
+      // unambiguous. Repeated names have a separate group for each ID and for
+      // any elements with no ID.
+      const size_t identifiedStoreys = byId.size() - (byId.contains(std::string_view{}) ? 1u : 0u);
+      return identifiedStoreys > 1u ? byId.at(id) : lowest;
+    }
+  };
+
   struct FloorPlanElement {
     const Element *element;
     const MeshRange *range;
     size_t endIndex;
     float baseElevation;
     std::string_view storeyLabel;
-    const float *storeyBaseElevation;
+    const StoreyElevations *storeyElevations;
   };
   std::vector<FloorPlanElement> elements;
-  std::unordered_map<std::string_view, float> storeyBaseElevations;
+  std::unordered_map<std::string_view, StoreyElevations> storeyElevationsByLabel;
   for (const auto &element : model.elements) {
     container::util::checkModelImportCancellation(stop);
     if (!elementContributesToFloorPlan(element)) {
@@ -1477,19 +1498,15 @@ buildFloorPlanOverlays(const container::geometry::dotbim::Model &model,
     }
     const std::string_view storeyLabel =
         element.storeyName.empty() ? element.storeyId : element.storeyName;
-    const float *storeyBaseElevation = nullptr;
+    StoreyElevations *storeyElevations = nullptr;
     if (!storeyLabel.empty()) {
-      const auto [storey, inserted] =
-          storeyBaseElevations.try_emplace(storeyLabel, *baseElevation);
-      if (!inserted) {
-        storey->second = std::min(storey->second, *baseElevation);
-      }
       // References to map entries survive rehashing as more storeys are found.
-      storeyBaseElevation = &storey->second;
+      storeyElevations = &storeyElevationsByLabel[storeyLabel];
+      storeyElevations->include(element.storeyId, *baseElevation);
     }
     if (begin + 2u < end) {
       elements.push_back({&element, &range, end, *baseElevation, storeyLabel,
-                          storeyBaseElevation});
+                          storeyElevations});
     }
   }
 
@@ -1500,9 +1517,10 @@ buildFloorPlanOverlays(const container::geometry::dotbim::Model &model,
     const auto &element = *projection.element;
     const auto &range = *projection.range;
     const size_t begin = range.firstIndex;
-    const int64_t elevation = quantizeFloorPlanCoordinate(
-        projection.storeyBaseElevation ? *projection.storeyBaseElevation
-                                       : projection.baseElevation);
+    const float baseElevation = projection.storeyElevations
+        ? projection.storeyElevations->elevationFor(element.storeyId)
+        : projection.baseElevation;
+    const int64_t elevation = quantizeFloorPlanCoordinate(baseElevation);
     const float edgeVerticalTolerance =
         std::max(0.03f, range.boundsRadius * 0.0025f);
     auto *groundStorey = projection.storeyLabel.empty()

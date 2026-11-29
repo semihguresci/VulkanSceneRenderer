@@ -960,6 +960,58 @@ TEST_F(BimPreparationTests, RetainsStoreyMembershipForSharedFloorPlanEdges) {
   EXPECT_EQ(scene.uploadIndices.size(), scene.model.indices.size() + 30u);
 }
 
+TEST_F(BimPreparationTests, KeepsSourceElevationsSeparateForSameNamedStoreys) {
+  std::ofstream file(fixturePath(), std::ios::binary);
+  file << R"json({
+    "schema_version": "1.1.0",
+    "meshes": [{"mesh_id": 1, "indices": [0,1,2],
+                "coordinates": [0,0,0, 2,0,0, 0,0,2]}],
+    "elements": [
+      {"mesh_id": 1, "guid": "a-base", "type": "IfcWall", "storeyName": "Level 1",
+       "storeyId": "storey-A", "vector": {"z": 2}},
+      {"mesh_id": 1, "guid": "b-base", "type": "IfcWall", "storeyName": "Level 1",
+       "storeyId": "storey-B", "vector": {"x": 4, "z": 8}},
+      {"mesh_id": 1, "guid": "a-step", "type": "IfcWall", "storeyName": "Level 1",
+       "storeyId": "storey-A", "vector": {"x": 8, "z": 4}},
+      {"mesh_id": 1, "guid": "b-step", "type": "IfcWall", "storeyName": "Level 1",
+       "storeyId": "storey-B", "vector": {"x": 12, "z": 10}},
+      {"mesh_id": 1, "guid": "name-only", "type": "IfcWall", "storeyName": "Level 1",
+       "vector": {"x": 16, "z": -2}}
+    ]
+  })json";
+  file.close();
+  ASSERT_TRUE(file);
+
+  const auto scene = container::renderer::BimManager::prepareScene(
+      container::util::pathToUtf8(fixturePath()), 1.0f);
+  ASSERT_EQ(scene.model.elements.size(), 5u);
+  const auto verify = [&](size_t firstIndex, size_t indexCount,
+                          const auto &positions) {
+    ASSERT_EQ(indexCount, positions.size());
+    ASSERT_LE(firstIndex + indexCount, scene.uploadIndices.size());
+    for (size_t i = 0; i < indexCount; ++i) {
+      const size_t vertex = scene.uploadIndices[firstIndex + i];
+      ASSERT_GE(vertex, scene.model.vertices.size());
+      ASSERT_LT(vertex, scene.uploadVertices.size());
+      EXPECT_EQ(scene.uploadVertices[vertex].position, positions[i]);
+    }
+  };
+  const auto verifyPlan = [&](const auto &overlay, const auto &positions) {
+    verify(overlay.firstIndex, overlay.indexCount, positions);
+    const auto &commands = overlay.commands("Level 1");
+    ASSERT_EQ(commands.size(), 1u);
+    verify(commands.front().firstIndex, commands.front().indexCount, positions);
+  };
+  verifyPlan(scene.floorPlanGround, std::array{
+      glm::vec3{0, 0, 0}, glm::vec3{2, 0, 0}, glm::vec3{4, 0, 0}, glm::vec3{6, 0, 0},
+      glm::vec3{8, 0, 0}, glm::vec3{10, 0, 0}, glm::vec3{12, 0, 0}, glm::vec3{14, 0, 0},
+      glm::vec3{16, 0, 0}, glm::vec3{18, 0, 0}});
+  verifyPlan(scene.floorPlanSourceElevation, std::array{
+      glm::vec3{0, 2, 0}, glm::vec3{2, 2, 0}, glm::vec3{4, 8, 0}, glm::vec3{6, 8, 0},
+      glm::vec3{8, 2, 0}, glm::vec3{10, 2, 0}, glm::vec3{12, 8, 0}, glm::vec3{14, 8, 0},
+      glm::vec3{16, -2, 0}, glm::vec3{18, -2, 0}});
+}
+
 TEST_F(BimPreparationTests, DiscardsFloorPlanWithNoDistinctLines) {
   std::ofstream file(fixturePath(), std::ios::binary);
   file << R"json({
