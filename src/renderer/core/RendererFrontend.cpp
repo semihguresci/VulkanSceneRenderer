@@ -160,6 +160,12 @@ using container::gpu::CameraData;
 using container::gpu::LightingData;
 
 struct RendererFrontend::MeasurementCursorState {
+  struct SourcePick {
+    bool bim;
+    uint32_t index;
+    MeasurementSurfaceHit surface;
+    MeasurementSnapPoint snap;
+  };
   glm::dvec2 framebufferCursor{};
   glm::dvec2 framebufferSize{};
   glm::dvec2 windowSize{};
@@ -174,6 +180,7 @@ struct RendererFrontend::MeasurementCursorState {
   double radius{};
   bool sectionPlaneEnabled{};
   bool surfaceSelection{};
+  std::optional<SourcePick> sourcePick;
 
   [[nodiscard]] bool matches(const MeasurementCursorState& right) const;
 };
@@ -5993,8 +6000,15 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
       .kind = kind, .radius = radius, .sectionPlaneEnabled = sectionEnabled,
       .surfaceSelection = surfaceSelection,
   };
+  const auto commitCandidate = [&] {
+    std::optional<util::ReviewMeasurementAnchorSource> source;
+    if (const auto& pick = measurementCursorState_->sourcePick)
+      source = captureMeasurementAnnotationSource(pick->bim, pick->index, pick->surface, pick->snap);
+    gui.setMeasurementCandidateAnnotationSource(std::move(source));
+    gui.commitMeasurementCandidate();
+  };
   if (measurementCursorState_ && measurementCursorState_->matches(state) && (!surfaceSelection || !commit)) {
-    if (commit) gui.commitMeasurementCandidate();
+    if (commit) commitCandidate();
     return;
   }
   if (!measurementCursorState_) measurementCursorState_ = std::make_unique<MeasurementCursorState>();
@@ -6144,11 +6158,15 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
       result.worldPosition = point->worldPosition;
       result.worldEdge = point->worldEdge;
       result.worldFace = point->worldFace;
+      if (!boundsMode && hit->surface.firstIndex != std::numeric_limits<uint32_t>::max()) {
+        measurementCursorState_->sourcePick = MeasurementCursorState::SourcePick{
+            hit->bim, hit->index, hit->surface, *point};
+      }
       candidate = std::move(result);
     }
   }
   gui.updateMeasurementCandidate(std::move(candidate));
-  if (commit) gui.commitMeasurementCandidate();
+  if (commit) commitCandidate();
 }
 
 void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
@@ -7140,7 +7158,8 @@ bool RendererFrontend::reloadSceneModel(const std::string &path,
 }
 
 bool RendererFrontend::replaceSceneModel(const std::string &path, float importScale,
-                                         container::geometry::GltfLoadResult* projectPrimary) {
+                                         container::geometry::GltfLoadResult* projectPrimary,
+                                         bool keepReviewMeasurements) {
   if (!subs_.sceneController || !subs_.sceneManager)
     return false;
   finishEditGestures();
@@ -7205,7 +7224,7 @@ bool RendererFrontend::replaceSceneModel(const std::string &path, float importSc
       transformDragSession_.active = false;
       if (subs_.guiManager) {
         subs_.guiManager->resetModelInspectionState();
-        subs_.guiManager->resetMeasurements();
+        subs_.guiManager->resetMeasurements(keepReviewMeasurements);
       }
       surfaceSelection_.reset();
       clearMeasurementCandidate();
@@ -11323,6 +11342,7 @@ void RendererFrontend::presentSceneControls() {
   } else {
     subs_.guiManager->drawMeasurementOverlay(workspace.center, measurementViewProjection, measurementTool);
   }
+  subs_.guiManager->drawMeasurementAnnotationsOverlay(workspace.center, measurementViewProjection);
   const auto regionPath = surfaceSelection_ && surfaceSelection_->regionDrag
       ? std::span<const glm::dvec2>(surfaceSelection_->regionDrag->path) : std::span<const glm::dvec2>{};
   using PreviewTriangles = std::span<const std::array<glm::dvec3, 3>>;

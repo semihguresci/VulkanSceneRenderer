@@ -2,6 +2,8 @@
 
 #include "Container/app/AppConfig.h"
 #include "Container/renderer/bim/BimManager.h"
+#include "Container/renderer/bim/ViewportMeasurementAngle.h"
+#include "Container/renderer/bim/ViewportMeasurementUnits.h"
 #include "Container/renderer/lighting/DdgiManager.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
 #include "Container/renderer/scene/SceneController.h"
@@ -27,6 +29,8 @@ using container::util::ReviewProjectSource;
 using SourceKind = util::ReviewProjectSourceKind;
 using InspectionStatus = util::ReviewProjectSourceStatus;
 using UiStatus = ui::ReviewProjectSourceStatus;
+using MeasurementKind = util::ReviewMeasurementKind;
+using MeasurementStatus = util::ReviewMeasurementStatus;
 
 std::string LowerExtension(const std::filesystem::path& path) {
   auto extension = util::pathToUtf8(path.extension());
@@ -100,6 +104,77 @@ void ClearViewSelection(ui::ViewpointSnapshotState& view) {
   view.selectedBimSourceId.clear();
   view.selectedBimType.clear();
   view.additionalBimSelections.clear();
+}
+
+glm::dvec3 MeasurementPosition(const util::ReviewMeasurementPoint& point) {
+  return {point[0], point[1], point[2]};
+}
+
+template<size_t N>
+std::array<glm::dvec3, N> MeasurementCorners(const std::array<util::ReviewMeasurementPoint, N>& points) {
+  std::array<glm::dvec3, N> corners;
+  std::ranges::transform(points, corners.begin(), MeasurementPosition);
+  return corners;
+}
+
+bool RecalculateMeasurement(util::ReviewMeasurement& measurement,
+                            std::span<const util::ReviewMeasurementAnchor> anchors) {
+  if (measurement.kind == MeasurementKind::TwoPoint || measurement.kind == MeasurementKind::Chained) {
+    std::vector<glm::dvec3> positions;
+    std::vector<MeasurementPointUnits> units;
+    positions.reserve(anchors.size());
+    units.reserve(anchors.size());
+    for (const auto& anchor : anchors) {
+      positions.push_back(MeasurementPosition(anchor.worldPosition));
+      units.push_back({anchor.fromGeometry, anchor.metersPerRendererUnit});
+    }
+    using Calibration = util::ReviewMeasurementCalibrationStatus;
+    const auto sceneScale = measurement.calibrationStatus == Calibration::Known
+        ? measurement.metersPerRendererUnit : std::nullopt;
+    const auto declaredScale = measurement.calibrationStatus == Calibration::Declared
+        ? measurement.metersPerRendererUnit : std::nullopt;
+    const auto scale = ResolveMeasurementScale(units, sceneScale, declaredScale);
+    using CanonicalUnit = util::ReviewMeasurementCanonicalUnit;
+    if (!scale.metersPerRendererUnit && measurement.canonicalUnit == CanonicalUnit::Meters)
+      return false;
+    const auto length = MeasureViewportRuler(positions, scale.metersPerRendererUnit.value_or(1.0));
+    if (!length) return false;
+    measurement.canonicalValue = length->total.distance;
+    measurement.horizontalDistance = length->total.horizontalDistance;
+    measurement.elevationDelta = length->total.elevationDelta;
+    measurement.metersPerRendererUnit = scale.metersPerRendererUnit;
+    measurement.canonicalUnit = scale.metersPerRendererUnit ? CanonicalUnit::Meters : CanonicalUnit::RendererUnits;
+    switch (scale.status) {
+      case MeasurementUnitStatus::Known: measurement.calibrationStatus = Calibration::Known; break;
+      case MeasurementUnitStatus::Declared: measurement.calibrationStatus = Calibration::Declared; break;
+      case MeasurementUnitStatus::Unknown: measurement.calibrationStatus = Calibration::Unknown; break;
+      case MeasurementUnitStatus::Incompatible: measurement.calibrationStatus = Calibration::Incompatible; break;
+    }
+    return true;
+  }
+
+  std::optional<ViewportMeasurementAngle> angle;
+  if (measurement.kind == MeasurementKind::PointAngle && anchors.size() == 3) {
+    angle = MeasureViewportPointAngle(MeasurementPosition(anchors[0].worldPosition),
+                                      MeasurementPosition(anchors[1].worldPosition),
+                                      MeasurementPosition(anchors[2].worldPosition));
+  } else if (measurement.kind == MeasurementKind::EdgeAngle && anchors.size() == 2) {
+    if (anchors[0].worldEdge && anchors[1].worldEdge)
+      angle = MeasureViewportEdgeAngle(MeasurementCorners(*anchors[0].worldEdge), MeasurementCorners(*anchors[1].worldEdge));
+  } else if (measurement.kind == MeasurementKind::FaceAngle && anchors.size() == 2) {
+    if (anchors[0].worldFace && anchors[1].worldFace)
+      angle = MeasureViewportFaceAngle(MeasurementCorners(*anchors[0].worldFace), MeasurementCorners(*anchors[1].worldFace));
+  }
+  if (!angle) return false;
+  measurement.canonicalValue = angle->radians;
+  return true;
+}
+
+bool MeasurementExportAliases(const std::filesystem::path& output, const std::filesystem::path& source) {
+  if (source.empty()) return false;
+  std::error_code error;
+  return output == std::filesystem::absolute(source).lexically_normal() ||
+         std::filesystem::equivalent(output, source, error);
 }
 
 } // namespace
@@ -210,10 +285,115 @@ ReviewProjectSource RendererFrontend::captureReviewProjectSource(bool bim) const
   return source;
 }
 
+std::optional<util::ReviewProjectSelection> RendererFrontend::reviewMeasurementSourceIdentity(bool bim) const {
+  const bool loaded = bim
+      ? subs_.bimManager && subs_.bimManager->hasScene() && !activeAuxiliaryModelPath_.empty()
+      : subs_.sceneManager && !activePrimaryModelPath_.empty() && !subs_.sceneManager->isDefaultTestSceneActive();
+  if (!loaded) return std::nullopt;
+  try {
+    auto source = captureReviewProjectSource(bim);
+    if (reviewProject_) {
+      const auto recorded = std::ranges::find(reviewProject_->project.sources, source.kind, &ReviewProjectSource::kind);
+      if (recorded == reviewProject_->project.sources.end()) return std::nullopt;
+      const auto row = std::ranges::find(reviewProject_->rows, recorded->key, &ui::ReviewProjectSourceRow::key);
+      if (row == reviewProject_->rows.end() || row->status != UiStatus::Ready)
+        return std::nullopt;
+      source.key = recorded->key;
+    }
+    return util::ReviewProjectSelection{.sourceKey = source.key, .fingerprint = util::ReviewProjectSourceRevision(source)};
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
+void RendererFrontend::revalidateReviewMeasurements(std::vector<util::ReviewMeasurement>& measurements) const {
+  if (measurements.empty()) return;
+  const std::array liveSources{reviewMeasurementSourceIdentity(false), reviewMeasurementSourceIdentity(true)};
+  auto observeAnchor = [&](util::ReviewMeasurementAnchor& anchor) {
+    if (!anchor.source)
+      return anchor.fromGeometry ? MeasurementStatus::Unverified : MeasurementStatus::Verified;
+    const auto& object = anchor.source->object;
+    const bool bim = !object.gltfSourceNode.has_value();
+    const auto& live = liveSources[bim];
+    if (live && live->sourceKey == object.sourceKey) {
+      if (live->fingerprint != object.fingerprint) return MeasurementStatus::SourceChanged;
+      return resolveMeasurementAnnotationAnchor(anchor, bim);
+    }
+    if (reviewProject_) {
+      const auto row = std::ranges::find(reviewProject_->rows, object.sourceKey, &ui::ReviewProjectSourceRow::key);
+      if (row != reviewProject_->rows.end() && row->status == UiStatus::Changed)
+        return MeasurementStatus::SourceChanged;
+    }
+    return MeasurementStatus::Unresolved;
+  };
+
+  for (auto& measurement : measurements) {
+    auto observed = measurement.anchors;
+    auto status = MeasurementStatus::Verified;
+    for (size_t i = 0; i < observed.size(); ++i) {
+      observed[i].status = observeAnchor(observed[i]);
+      measurement.anchors[i].status = observed[i].status;
+      status = std::max(status, observed[i].status);
+    }
+    if (status == MeasurementStatus::Verified) {
+      // A partial observation leaves the previous result and positions intact.
+      if (RecalculateMeasurement(measurement, observed))
+        measurement.anchors = std::move(observed);
+      else
+        status = MeasurementStatus::Unverified;
+    }
+    measurement.status = status;
+  }
+}
+
+void RendererFrontend::refreshReviewMeasurementObservations() {
+  if (!subs_.guiManager || modelLoadPending()) return;
+  auto& gui = *subs_.guiManager;
+  const auto* bim = subs_.bimManager.get();
+  const auto* primary = subs_.sceneManager.get();
+  const auto* controller = subs_.sceneController.get();
+  const std::array witness{
+      gui.measurementAnnotationRevision(), sceneGraph_.identity(), sceneGraph_.revision(),
+      primary ? primary->geometryRevision() : uint64_t{0},
+      controller ? controller->objectDataRevision() : uint64_t{0},
+      bim ? bim->geometryAssetId().value() : uint64_t{0},
+      bim ? bim->objectDataRevision() : uint64_t{0}};
+  if (reviewMeasurementObservationWitness_ == witness) return;
+  reviewMeasurementObservationWitness_ = witness;
+  auto measurements = gui.measurementAnnotations();
+  revalidateReviewMeasurements(measurements);
+  gui.updateMeasurementAnnotationObservations(measurements);
+}
+
+void RendererFrontend::exportReviewMeasurements(const std::filesystem::path& path) {
+  const auto output = std::filesystem::absolute(path).lexically_normal();
+  if ((reviewProject_ && MeasurementExportAliases(output, reviewProject_->path)) ||
+      MeasurementExportAliases(output, util::pathFromUtf8(activePrimaryModelPath_)) ||
+      MeasurementExportAliases(output, util::pathFromUtf8(activeAuxiliaryModelPath_)))
+    throw std::runtime_error("Choose a CSV destination separate from the project and model files.");
+
+  auto snapshot = reviewProject_ ? reviewProject_->project : util::ReviewProject{};
+  snapshot.measurements = subs_.guiManager->measurementAnnotations();
+  if (snapshot.measurements.empty()) throw std::runtime_error("Finish a measurement before exporting a table.");
+  if (subs_.sceneManager) {
+    const auto& primary = *subs_.sceneManager;
+    if (const auto* inventory = primary.loadedPrimaryFileInventory()) {
+      // A merged scene cannot assign portable object IDs to its picks, but its
+      // original glTF dependency files still need destination protection.
+      ReviewProjectSource loaded{.path = std::filesystem::absolute(primary.loadedPrimarySourcePath())};
+      SetGltfInventory(loaded, *inventory);
+      snapshot.sources.push_back(std::move(loaded));
+    }
+  }
+  revalidateReviewMeasurements(snapshot.measurements);
+  util::SaveReviewMeasurementsCsv(output, snapshot);
+  subs_.guiManager->setStatusMessage("Exported the measurement table.");
+}
+
 void RendererFrontend::installReviewPrimarySource(PreparedReviewProjectSource* candidate) {
   const auto path = candidate ? util::pathToUtf8(candidate->source.path) : std::string{};
   const auto scale = candidate ? static_cast<float>(candidate->source.importScale) : 1.0f;
-  if (!replaceSceneModel(path, scale, candidate ? &*candidate->gltf : nullptr))
+  if (!replaceSceneModel(path, scale, candidate ? &*candidate->gltf : nullptr, true))
     throw std::runtime_error("Could not install the project primary source.");
   if (!candidate) return;
   if (const auto scene = candidate->source.gltfScene;
@@ -353,6 +533,9 @@ void RendererFrontend::openReviewProject(const std::filesystem::path& path) {
   reviewProject_->diagnostic = "Opened review project";
   reviewProject_->refreshAnnotations();
   restoreReviewProjectView();
+  revalidateReviewMeasurements(reviewProject_->project.measurements);
+  if (subs_.guiManager) subs_.guiManager->restoreMeasurementAnnotations(reviewProject_->project.measurements);
+  reviewMeasurementObservationWitness_.reset();
 }
 
 void RendererFrontend::restoreReviewProjectView() {
@@ -434,6 +617,8 @@ void RendererFrontend::saveReviewProject(const std::filesystem::path& path) {
   if (!activePrimaryModelPath_.empty() && !subs_.sceneManager->isDefaultTestSceneActive()) capture(false);
   if (!activeAuxiliaryModelPath_.empty() && subs_.bimManager && subs_.bimManager->hasScene()) capture(true);
   if (project.sources.empty()) throw std::runtime_error("Open a model before saving a review project.");
+  if (subs_.guiManager) project.measurements = subs_.guiManager->measurementAnnotations();
+  revalidateReviewMeasurements(project.measurements);
 
   auto view = currentViewpointSnapshot();
   const auto bim = std::ranges::find(project.sources, SourceKind::BimModel, &ReviewProjectSource::kind);
@@ -475,6 +660,7 @@ void RendererFrontend::saveReviewProject(const std::filesystem::path& path) {
   reviewProject_->unresolvedSelection = preserveUnresolvedSelection;
   reviewProject_->refreshAnnotations();
   reviewProject_->diagnostic = "Saved review project.";
+  if (subs_.guiManager) subs_.guiManager->updateMeasurementAnnotationObservations(reviewProject_->project.measurements);
 }
 
 void RendererFrontend::publishReviewProjectUi() {
@@ -517,11 +703,34 @@ void RendererFrontend::appendReviewProjectTelemetry(nlohmann::json& json) const 
     if (const auto authored = AuthoredNode(sceneGraph_, *node)) report["selectedGltfSourceNode"] = *authored;
     if (const auto primitive = AuthoredIndex(node->sourcePrimitiveIndex)) report["selectedGltfPrimitive"] = *primitive;
   }
+  auto& measurements = report["measurements"] = nlohmann::json::array();
+  const auto annotations = subs_.guiManager
+      ? subs_.guiManager->measurementAnnotations() : project.project.measurements;
+  for (const auto& annotation : annotations) {
+    nlohmann::json anchors = nlohmann::json::array();
+    for (const auto& anchor : annotation.anchors) {
+      anchors.push_back({{"position", anchor.worldPosition},
+                         {"status", util::ReviewMeasurementStatusLabel(anchor.status)},
+                         {"sourceKey", anchor.source ? anchor.source->object.sourceKey : ""}});
+    }
+    measurements.push_back({{"id", annotation.id}, {"name", annotation.name},
+        {"visible", annotation.visible}, {"value", annotation.canonicalValue},
+        {"canonicalUnit", annotation.canonicalUnit}, {"displayUnit", annotation.displayUnit},
+        {"status", util::ReviewMeasurementStatusLabel(annotation.status)}, {"anchors", std::move(anchors)}});
+  }
 }
 
 void RendererFrontend::processReviewProjectUi() {
   if (!subs_.guiManager) return;
   auto& gui = *subs_.guiManager;
+  refreshReviewMeasurementObservations();
+  if (const auto exportPath = gui.consumeMeasurementCsvExportRequest()) {
+    try {
+      exportReviewMeasurements(util::pathFromUtf8(*exportPath));
+    } catch (const std::exception& error) {
+      gui.setStatusMessage("Measurement export: " + std::string(error.what()));
+    }
+  }
   const auto request = gui.consumeReviewProjectRequest();
   if (!request) {
     publishReviewProjectUi();
@@ -652,6 +861,7 @@ void RendererFrontend::processReviewProjectUi() {
         session.diagnostic = changed ? "Loaded new source revision. Save Project to keep the relink."
                                      : "Relinked matching source. Save Project to keep the new location.";
         restoreReviewProjectView();
+        reviewMeasurementObservationWitness_.reset();
       }
     }
     if (reviewProject_ && request->command != Command::InspectRelink)
@@ -661,6 +871,7 @@ void RendererFrontend::processReviewProjectUi() {
     if (reviewProject_) reviewProject_->diagnostic = message;
     gui.setStatusMessage(message);
   }
+  refreshReviewMeasurementObservations();
   publishReviewProjectUi();
 }
 

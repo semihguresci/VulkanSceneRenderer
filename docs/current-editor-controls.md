@@ -138,9 +138,8 @@ horizontal projection, and elevation difference between the end points.
 Choose **Undo last point** or press **Backspace** while the viewport has focus.
 Select an anchor and choose **Pick replacement** to move it onto another surface,
 or enter X, Y and Z coordinates and choose **Use coordinates**. **Finish** or
-**Enter** saves the measurement to the session. Select a saved measurement and
-choose **Edit saved measurement** to revise it. Choose **Cancel** or press **Esc**
-from the viewport to discard the draft.
+**Enter** creates an annotation. Choose **Cancel** or press **Esc** from the
+viewport to discard a draft.
 
 **Visible surface hit** measures the geometry under the pointer. Choose **Mesh
 vertex**, **Mesh edge**, **Mesh edge midpoint** or **Face interior** to pick mesh
@@ -157,9 +156,8 @@ at millimetre precision.
 When the scale is unknown, enter **Metres per renderer unit** to obtain a physical
 readout. If sources in one measurement use different calibrations, declare a
 shared scale for their common renderer frame. Distances use double-precision
-local differences before any displayed BIM origin offset is added. Saved
-readouts retain the scale and measured values from the time you finished the
-measurement.
+local differences before any displayed BIM origin offset is added. Changing the
+display unit preserves the full-precision measurement and calibration.
 
 [glTF coordinate system and units](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#coordinate-system-and-units)
 
@@ -178,8 +176,26 @@ Under **Measurement type**, choose an angle mode for IFC or glTF geometry.
 The viewport shows an arc and a degree readout once the picks define an angle.
 The tool applies each occurrence's world transform, including nonuniform scale,
 before computing directions. To revise an angle, select an anchor and choose
-**Pick replacement**. **Edit saved measurement** opens a session angle for
-replacement with the same **Finish** and **Cancel** controls as the ruler.
+**Pick replacement**. Save angles as annotations with the same **Finish** and
+**Cancel** controls as the ruler.
+
+### Save and share measurement annotations
+
+Select a ruler or angle in **Measurements** to name it, change its visibility,
+edit its anchors, or delete it. Use the annotation undo and redo controls to
+recover edits. Visible annotations show their names and unit-labelled values in
+the viewport. **File → Save Project** stores annotations with their source
+references in the `.vsrproject`.
+
+On reopen or relink, the renderer verifies picks on source faces against the
+recorded revision and local triangle. Missing, changed, or ambiguous geometry
+leaves the last verified value and positions visible with a review status.
+Edit the annotation and pick replacement anchors to verify it against the
+current geometry. Bounds snaps retain their captured coordinates and show
+**Unverified**. Coordinates entered directly use the project's renderer frame.
+
+Export the measurement table from the **Measurements** dock for a CSV with
+units, canonical values, verification status, and source and anchor provenance.
 
 ### Select source surfaces
 

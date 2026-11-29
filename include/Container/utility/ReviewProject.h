@@ -6,8 +6,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace container::util {
@@ -47,12 +49,68 @@ struct ReviewProjectSelection {
   std::optional<uint32_t> gltfScene;
 };
 
+enum class ReviewMeasurementKind {
+  TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, PlanarArea, SurfaceArea, SolidVolume, RegionArea, RegionVolume
+};
+
+enum class ReviewMeasurementStatus { Verified, Unverified, SourceChanged, Unresolved, Ambiguous };
+enum class ReviewMeasurementDisplayUnit { Meters, Centimeters, Millimeters, Degrees, Radians };
+enum class ReviewMeasurementCanonicalUnit {
+  Meters, RendererUnits, Radians, SquareMeters, SquareRendererUnits, CubicMeters, CubicRendererUnits
+};
+enum class ReviewMeasurementCalibrationStatus { Known, Declared, Unknown, Incompatible };
+enum class ReviewMeasurementSnapKind { HitPoint, Vertex, Edge, EdgeMidpoint, FaceInterior, BoundsCorner, BoundsCenter };
+
+using ReviewMeasurementPoint = std::array<double, 3>;
+
+struct ReviewMeasurementAnchorSource {
+  ReviewProjectSelection object;
+  // Triangle ordinal in the source draw occurrence. Barycentrics and edge
+  // corners use the vertex order of localFace, captured before world transforms.
+  uint32_t triangle{};
+  std::optional<uint32_t> ifcSourceElement;
+  std::array<ReviewMeasurementPoint, 3> localFace{};
+  ReviewMeasurementPoint barycentric{};
+  std::optional<std::array<uint32_t, 2>> edgeCorners;
+};
+
+struct ReviewMeasurementAnchor {
+  ReviewMeasurementPoint worldPosition{};
+  bool fromGeometry{};
+  ReviewMeasurementSnapKind snapKind{ReviewMeasurementSnapKind::HitPoint};
+  std::string occurrenceLabel;
+  std::optional<double> metersPerRendererUnit;
+  std::optional<std::array<ReviewMeasurementPoint, 2>> worldEdge;
+  std::optional<std::array<ReviewMeasurementPoint, 3>> worldFace;
+  std::optional<ReviewMeasurementAnchorSource> source;
+  ReviewMeasurementStatus status{ReviewMeasurementStatus::Unverified};
+};
+
+struct ReviewMeasurement {
+  uint32_t id{};
+  std::string name;
+  ReviewMeasurementKind kind{ReviewMeasurementKind::TwoPoint};
+  bool visible{true};
+  ReviewMeasurementDisplayUnit displayUnit{ReviewMeasurementDisplayUnit::Meters};
+  ReviewMeasurementCanonicalUnit canonicalUnit{ReviewMeasurementCanonicalUnit::RendererUnits};
+  // The exact recorded result and anchors remain available if a reference
+  // becomes stale. A display unit change never rewrites the canonical value.
+  double canonicalValue{};
+  std::optional<double> horizontalDistance;
+  std::optional<double> elevationDelta;
+  ReviewMeasurementCalibrationStatus calibrationStatus{ReviewMeasurementCalibrationStatus::Unknown};
+  std::optional<double> metersPerRendererUnit;
+  std::vector<ReviewMeasurementAnchor> anchors;
+  ReviewMeasurementStatus status{ReviewMeasurementStatus::Unverified};
+};
+
 struct ReviewProject {
   std::vector<ReviewProjectSource> sources;
   std::string viewpointXml;
   std::string viewpointStateXml;
   std::optional<ReviewProjectSelection> selection;
   std::vector<std::filesystem::path> annotationPaths;
+  std::vector<ReviewMeasurement> measurements;
 };
 
 enum class ReviewProjectSourceStatus { Identical, Missing, Changed, Unreadable };
@@ -76,5 +134,9 @@ struct ReviewProjectSourceInspection {
 
 [[nodiscard]] ReviewProject LoadReviewProject(const std::filesystem::path &path);
 void SaveReviewProject(const std::filesystem::path &path, const ReviewProject &project);
+
+[[nodiscard]] std::string_view ReviewMeasurementStatusLabel(ReviewMeasurementStatus status);
+[[nodiscard]] std::string ExportReviewMeasurementsCsv(std::span<const ReviewMeasurement> measurements);
+void SaveReviewMeasurementsCsv(const std::filesystem::path &path, const ReviewProject &project);
 
 }  // namespace container::util

@@ -673,7 +673,10 @@ class SceneManager {
   // Source bytes of the current load, including external dependencies.
   // Runtime merges/clones need a native export and reopen to become a source.
   [[nodiscard]] const container::geometry::GltfSourceInventory* projectSourceInventory() const noexcept {
-    return mergedAssets_ ? nullptr : projectSourceInventory_.get();
+    return mergedAssets_ ? nullptr : loadedPrimaryFileInventory();
+  }
+  [[nodiscard]] const container::geometry::GltfSourceInventory* loadedPrimaryFileInventory() const noexcept {
+    return projectSourceInventory_.get();
   }
   [[nodiscard]] const std::filesystem::path& loadedPrimarySourcePath() const noexcept { return sourcePath_; }
   [[nodiscard]] size_t renderSetupSourceNodeCount() const { return renderSetupSourceNodeCount_; }

@@ -525,6 +525,38 @@ std::optional<std::array<MeasurementProjectedPoint, 2>> ProjectMeasurementSegmen
   return segment ? std::optional{segment->endpoints} : std::nullopt;
 }
 
+std::optional<MeasurementSourceFace> ReadMeasurementSourceFace(
+    std::span<const container::geometry::Vertex> sourceVertices,
+    std::span<const uint32_t> sourceIndices, size_t sourceFirstIndex,
+    std::span<const container::geometry::Vertex> posedVertices,
+    std::span<const uint32_t> posedIndices, size_t posedFirstIndex,
+    const glm::dmat4 &worldFromLocal) {
+  if (sourceFirstIndex >= sourceIndices.size() || sourceIndices.size() - sourceFirstIndex < 3 ||
+      posedFirstIndex >= posedIndices.size() || posedIndices.size() - posedFirstIndex < 3)
+    return std::nullopt;
+  MeasurementSourceFace face{};
+  std::array<glm::dvec3, 3> posedPositions;
+  for (size_t corner = 0; corner < face.localPositions.size(); ++corner) {
+    const uint32_t source = sourceIndices[sourceFirstIndex + corner];
+    const uint32_t posed = posedIndices[posedFirstIndex + corner];
+    if (source >= sourceVertices.size() || posed >= posedVertices.size()) return std::nullopt;
+    face.localPositions[corner] = glm::dvec3(sourceVertices[source].position);
+    posedPositions[corner] = glm::dvec3(posedVertices[posed].position);
+    if (!IsFinite(face.localPositions[corner]) || !IsFinite(posedPositions[corner]))
+      return std::nullopt;
+  }
+  // Use the same translated basis as exact CPU picking. Retaining edges
+  // separately keeps barycentric reconstruction precise near a large origin.
+  const glm::dmat3 basis(worldFromLocal);
+  const auto origin = glm::dvec3(worldFromLocal * glm::dvec4(posedPositions[0], 1.0));
+  face.worldEdges = {basis * (posedPositions[1] - posedPositions[0]),
+                     basis * (posedPositions[2] - posedPositions[0])};
+  face.worldPositions = {origin, origin + face.worldEdges[0], origin + face.worldEdges[1]};
+  if (!std::ranges::all_of(face.worldPositions, [](glm::dvec3 p) { return IsFinite(p); }))
+    return std::nullopt;
+  return face;
+}
+
 std::optional<MeasurementSnapPoint> ResolveMeasurementSnap(
     const MeasurementSurfaceHit &surface, MeasurementSnapKind kind,
     const glm::dmat4 &viewProjection, glm::dvec2 viewportPixels,

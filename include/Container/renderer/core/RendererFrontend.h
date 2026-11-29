@@ -95,7 +95,14 @@ struct SceneNodeAuthoringRequest;
 struct LightReceiverEditRequest;
 enum class SurfaceSelectionAction;
 }
-namespace container::util { struct ReviewProjectSource; }
+namespace container::util {
+struct ReviewProjectSelection;
+struct ReviewProjectSource;
+struct ReviewMeasurement;
+struct ReviewMeasurementAnchor;
+struct ReviewMeasurementAnchorSource;
+enum class ReviewMeasurementStatus;
+}
 namespace container::asl { class PoseReplayScene; }
 namespace container::geometry {
 struct GltfLoadResult;
@@ -116,6 +123,8 @@ struct AppConfig;
 } // namespace container::app
 
 namespace container::renderer {
+struct MeasurementSurfaceHit;
+struct MeasurementSnapPoint;
 class BloomManager;
 class OpenVdbVolumeRenderer;
 class TemporalManager;
@@ -287,6 +296,7 @@ private:
   struct ReviewProjectSession;
   struct PreparedReviewProjectSource;
   std::shared_ptr<ReviewProjectSession> reviewProject_;
+  std::optional<std::array<uint64_t, 7>> reviewMeasurementObservationWitness_;
   struct SceneMergeHistory;
   struct SceneMergeBudget;
   std::shared_ptr<SceneMergeBudget> mergeBudget_;
@@ -1292,6 +1302,10 @@ private:
   void openReviewProject(const std::filesystem::path& path);
   void saveReviewProject(const std::filesystem::path& path);
   void restoreReviewProjectView();
+  void revalidateReviewMeasurements(std::vector<container::util::ReviewMeasurement>& measurements) const;
+  void refreshReviewMeasurementObservations();
+  void exportReviewMeasurements(const std::filesystem::path& path);
+  [[nodiscard]] std::optional<container::util::ReviewProjectSelection> reviewMeasurementSourceIdentity(bool bim) const;
   void publishReviewProjectUi();
   void appendReviewProjectTelemetry(nlohmann::json&) const;
   [[nodiscard]] PreparedReviewProjectSource prepareReviewProjectSource(
@@ -1300,7 +1314,8 @@ private:
   void installReviewPrimarySource(PreparedReviewProjectSource* candidate);
   void installReviewBimSource(PreparedReviewProjectSource& candidate);
   bool replaceSceneModel(const std::string& path, float importScale,
-                         container::geometry::GltfLoadResult* projectPrimary);
+                         container::geometry::GltfLoadResult* projectPrimary,
+                         bool keepReviewMeasurements = false);
   void publishRenderSetupUi();
   void handleRenderSetup(const container::ui::RenderSetupRequest&);
   void applyCaptureRenderSetup(const container::temporal::CaptureRenderSetup&);
@@ -1379,6 +1394,11 @@ private:
   void selectMeshNodeAtCursor(double cursorX, double cursorY);
   void updateMeasurementAtCursor(double cursorX, double cursorY, bool commit);
   void clearMeasurementCandidate();
+  [[nodiscard]] std::optional<util::ReviewMeasurementAnchorSource> captureMeasurementAnnotationSource(
+      bool bim, uint32_t index, const MeasurementSurfaceHit& surface,
+      const MeasurementSnapPoint& snap) const;
+  [[nodiscard]] util::ReviewMeasurementStatus resolveMeasurementAnnotationAnchor(
+      util::ReviewMeasurementAnchor& anchor, bool bim) const;
   void synchronizeSurfaceSelection();
   void selectMeasurementSurface(bool bim, uint32_t nodeOrObject, uint32_t firstIndex);
   void editMeasurementSurfaceSelection(container::ui::SurfaceSelectionAction action);
