@@ -33,6 +33,11 @@ constexpr uint32_t kSampledImageCount = 2 * kMaxOpenVdbVolumes + 3;
 constexpr VkSampleCountFlags kStandardMultisampleCounts = VK_SAMPLE_COUNT_2_BIT |
     VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT | VK_SAMPLE_COUNT_16_BIT;
 
+bool hasMultisampleVolumeViews(const FrameResources& frame) {
+  return frame.depthSamplingViewMsaa && frame.sceneColorMsaa.view &&
+      (kStandardMultisampleCounts & frame.sceneColorMsaa.samples);
+}
+
 void imageBarrier(VkCommandBuffer cmd, VkImage image, VkImageLayout oldLayout,
                   VkImageLayout newLayout, VkPipelineStageFlags2 source,
                   VkAccessFlags2 sourceAccess, VkPipelineStageFlags2 destination,
@@ -575,8 +580,7 @@ void OpenVdbVolumeRenderer::initialize(
   pipeline_ = pipelines_.createComputePipeline(
       shaderRoot / "spv_shaders" / "openvdb_volume.comp.spv", layout_, "openvdb.volume");
   if (multisample)
-    multisamplePipeline_ = pipelines_.createComputePipeline(
-        shaderRoot / "spv_shaders" / "openvdb_volume_msaa.comp.spv", layout_, "openvdb.volume-msaa");
+    multisampleShader_ = shaderRoot / "spv_shaders" / "openvdb_volume_msaa.comp.spv";
 }
 
 void OpenVdbVolumeRenderer::initializeTransparencyFallback() {
@@ -699,10 +703,15 @@ void OpenVdbVolumeRenderer::prepare(
       shadows.shadowUbos().size() < count ||
       shadows.localShadowUbos().size() < count || !shadows.shadowAtlasArrayView() || !shadows.localShadowAtlasArrayView())
     throw std::runtime_error("Missing OpenVDB clipping, light or shadow resources");
+  // Avoid compiling the sample-aware ray marcher until a frame can use it.
+  // Keep the pipeline across resizes and live changes back to one sample.
+  const auto* firstFrame = frames.frame(0);
+  if (!multisampleShader_.empty() && !multisamplePipeline_ && firstFrame && hasMultisampleVolumeViews(*firstFrame))
+    multisamplePipeline_ = pipelines_.createComputePipeline(multisampleShader_, layout_, "openvdb.volume-msaa");
   const VkDescriptorPoolSize sizes[] = {
       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6 * count},
       {VK_DESCRIPTOR_TYPE_SAMPLER, count},
-      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, (kSampledImageCount + (multisamplePipeline_ ? 2u : 0u)) * count},
+      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, (kSampledImageCount + (multisampleShader_.empty() ? 0u : 2u)) * count},
       {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * count},
       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (4 + kMaxOpenVdbVolumes) * count}};
   VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -749,8 +758,7 @@ void OpenVdbVolumeRenderer::prepare(
         {VK_NULL_HANDLE, frame->oitHeadPointers.view ? frame->oitHeadPointers.view : dummyOitHeadView_, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, frame->depthSamplingViewMsaa, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
         {VK_NULL_HANDLE, frame->sceneColorMsaa.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
-    const bool multisample = !multisampleViews_.empty() && frame->depthSamplingViewMsaa && frame->sceneColorMsaa.view &&
-        (kStandardMultisampleCounts & frame->sceneColorMsaa.samples);
+    const bool multisample = !multisampleViews_.empty() && hasMultisampleVolumeViews(*frame);
     if (multisample)
       multisampleViews_[index] = {frame->depthSamplingViewMsaa, frame->sceneColorMsaa.view};
     const uint32_t bindings[] = {0, 1, 2, 4, 5, 6, 7, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20};

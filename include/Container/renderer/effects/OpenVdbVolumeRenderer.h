@@ -166,6 +166,7 @@ private:
   uint64_t descriptorBindingEpoch_{1};
   VkPipelineLayout layout_{VK_NULL_HANDLE};
   container::gpu::ComputePipeline pipeline_{};
+  std::filesystem::path multisampleShader_;
   container::gpu::ComputePipeline multisamplePipeline_{};
   std::array<float, 3> minimum_{}, maximum_{};
   OpenVdbVolumeSettings settings_{};
