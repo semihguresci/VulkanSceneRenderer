@@ -31,7 +31,9 @@ namespace {
 
 namespace fs = std::filesystem;
 
-enum class PickerMode { OpenModel, SelectFolder, OpenBcfArchive, OpenReviewProject, SaveReviewProject };
+enum class PickerMode {
+  OpenModel, SelectFolder, OpenBcfArchive, OpenReviewProject, SaveReviewProject, SaveDiagnosticsReport
+};
 
 constexpr std::array<std::string_view, 11> modelExtensions{
     ".gltf", ".glb", ".ply", ".ifc", ".ifcx", ".bim",
@@ -87,8 +89,9 @@ void releasePickerInterface(Interface* instance) { instance->Release(); }
 
 std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   const PickerApartment apartment;
-  const bool saving = mode == PickerMode::SaveReviewProject;
-  const bool project = saving || mode == PickerMode::OpenReviewProject;
+  const bool report = mode == PickerMode::SaveDiagnosticsReport;
+  const bool saving = report || mode == PickerMode::SaveReviewProject;
+  const bool project = mode == PickerMode::SaveReviewProject || mode == PickerMode::OpenReviewProject;
   IFileDialog* rawDialog = nullptr;
   checkPickerResult(CoCreateInstance(saving ? CLSID_FileSaveDialog : CLSID_FileOpenDialog,
                                      nullptr, CLSCTX_INPROC_SERVER,
@@ -104,19 +107,23 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   options |= folder ? FOS_PICKFOLDERS : saving ? FOS_OVERWRITEPROMPT | FOS_STRICTFILETYPES : FOS_FILEMUSTEXIST;
   checkPickerResult(dialog->SetOptions(options), "Configure file picker options");
   const auto title = folder ? L"Choose a model folder" : bcf ? L"Open BCF review archive" :
-      saving ? L"Save Project As" : project ? L"Open Project" : L"Open model";
+      report ? L"Save Renderer Diagnostics" : saving ? L"Save Project As" :
+      project ? L"Open Project" : L"Open model";
   checkPickerResult(dialog->SetTitle(title),
                     "Set the file picker title");
   if (!folder) {
-    const auto pattern = bcf ? std::string("*.bcfzip;*.bcf") : project
+    const auto pattern = report ? std::string("*.txt") : bcf ? std::string("*.bcfzip;*.bcf") : project
         ? std::string("*") + kReviewProjectExtension : modelFilter(';');
     const std::wstring widePattern(pattern.begin(), pattern.end());
-    const COMDLG_FILTERSPEC filter{bcf ? L"BCF archives" : project ? L"Review projects" : L"Scene models",
-                                 widePattern.c_str()};
+    const COMDLG_FILTERSPEC filter{report ? L"Text documents" : bcf ? L"BCF archives" :
+                                             project ? L"Review projects" : L"Scene models",
+                                  widePattern.c_str()};
     checkPickerResult(dialog->SetFileTypes(1, &filter), "Set file picker filter");
     if (saving) {
       const auto extension = widePattern.substr(2);
-      checkPickerResult(dialog->SetDefaultExtension(extension.c_str()), "Set the project file extension");
+      checkPickerResult(dialog->SetDefaultExtension(extension.c_str()), "Set the default file extension");
+      if (report)
+        checkPickerResult(dialog->SetFileName(L"renderer-diagnostics.txt"), "Set the default report name");
     }
   }
 
@@ -165,21 +172,26 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   std::string selector = "--file-selection";
   const bool folder = mode == PickerMode::SelectFolder;
   const bool bcf = mode == PickerMode::OpenBcfArchive;
-  const bool saving = mode == PickerMode::SaveReviewProject;
-  const bool project = saving || mode == PickerMode::OpenReviewProject;
+  const bool report = mode == PickerMode::SaveDiagnosticsReport;
+  const bool saving = report || mode == PickerMode::SaveReviewProject;
+  const bool project = mode == PickerMode::SaveReviewProject || mode == PickerMode::OpenReviewProject;
   std::string title = folder ? "--title=Choose a model folder" : bcf ? "--title=Open BCF review archive" :
-      saving ? "--title=Save Project As" : project ? "--title=Open Project" : "--title=Open model";
+      report ? "--title=Save Renderer Diagnostics" : saving ? "--title=Save Project As" :
+      project ? "--title=Open Project" : "--title=Open model";
   std::string option = folder ? "--directory"
+      : report ? "--file-filter=Text documents | *.txt"
       : bcf ? "--file-filter=BCF archives | *.bcfzip *.bcf"
       : project ? std::string("--file-filter=Review projects | *") + kReviewProjectExtension
             : "--file-filter=Scene models | " + modelFilter(' ');
   char save[] = "--save";
   char overwrite[] = "--confirm-overwrite";
+  char reportName[] = "--filename=renderer-diagnostics.txt";
   std::vector argv{name.data(), selector.data(), title.data(), option.data()};
   if (saving) {
     argv.push_back(save);
     argv.push_back(overwrite);
   }
+  if (report) argv.push_back(reportName);
   argv.push_back(nullptr);
 
   posix_spawn_file_actions_t actions;
@@ -195,8 +207,11 @@ std::optional<fs::path> pickDialog(GLFWwindow*, PickerMode mode) {
   PickerPipe pipe;
   pid_t pid{};
   const int spawnError = startZenity(pid, pipe, mode);
-  if (spawnError == ENOENT)
-    throw std::runtime_error("The native file picker requires Zenity. Enter a filesystem path instead.");
+  if (spawnError == ENOENT) {
+    throw std::runtime_error(mode == PickerMode::SaveDiagnosticsReport
+        ? "Saving a report requires Zenity. Use Report > Copy frame report to copy it."
+        : "The native file picker requires Zenity. Enter a filesystem path instead.");
+  }
   if (spawnError != 0)
     throw std::system_error(spawnError, std::generic_category(), "Start the Linux file picker");
   pipe.closeWriteEnd();
@@ -239,8 +254,10 @@ std::optional<fs::path> pickDialog(GLFWwindow*, PickerMode mode) {
 
 #else
 
-std::optional<fs::path> pickDialog(GLFWwindow*, PickerMode) {
-  throw std::runtime_error("A native file picker is unavailable on this platform. Enter a filesystem path instead.");
+std::optional<fs::path> pickDialog(GLFWwindow*, PickerMode mode) {
+  throw std::runtime_error(mode == PickerMode::SaveDiagnosticsReport
+      ? "A native file picker is unavailable on this platform. Use Report > Copy frame report to copy it."
+      : "A native file picker is unavailable on this platform. Enter a filesystem path instead.");
 }
 
 #endif
@@ -300,6 +317,10 @@ std::optional<fs::path> PickNativeReviewProjectPath(GLFWwindow* owner, NativeRev
   if (!IsReviewProjectPath(*path) || (!saving && !fs::is_regular_file(*path)))
     throw std::invalid_argument(saving ? "Choose a .vsrproject destination" : "Choose an existing .vsrproject file");
   return path;
+}
+
+std::optional<fs::path> PickNativeDiagnosticsReportPath(GLFWwindow* owner) {
+  return pickDialog(owner, PickerMode::SaveDiagnosticsReport);
 }
 
 ModelFolderIndex IndexModelFolder(const fs::path& folder, std::stop_token stop, std::size_t maxFiles) {

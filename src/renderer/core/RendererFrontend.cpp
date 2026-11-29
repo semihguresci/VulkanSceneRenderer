@@ -2000,6 +2000,27 @@ void RendererFrontend::initialize() {
         resources_.renderPasses.postProcess,
         static_cast<uint32_t>(svc_.swapChainManager.imageCount()),
         svc_.nativeWindow, svc_.config.modelPath, svc_.config.importScale);
+    VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 device{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    device.pNext = &driver;
+    vkGetPhysicalDeviceProperties2(svc_.ctx.deviceWrapper->physicalDevice(), &device);
+    const auto api = device.properties.apiVersion;
+    const bool validationConfigured = svc_.config.enableValidationLayers && !svc_.config.validationLayers.empty();
+    const bool validationCapture = svc_.ctx.debugMessenger != VK_NULL_HANDLE;
+    subs_.guiManager->setRendererDiagnosticsSession({
+        .adapter = device.properties.deviceName,
+        .vulkanApi = std::format("{}.{}.{}", VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api),
+                                 VK_API_VERSION_PATCH(api)),
+        .driverName = driver.driverName,
+        // Vulkan driver versions are vendor encoded. Keep the exact value
+        // instead of interpreting it as a Vulkan API version.
+        .driverVersion = std::format("0x{:08X}", device.properties.driverVersion),
+        .buildRevision = std::string(rendererBuildRevision()),
+        .validation = validationConfigured
+            ? (validationCapture ? "Enabled by application (warnings and errors captured)"
+                                 : "Enabled by application (message capture unavailable)")
+            : "Disabled by application",
+    });
     subs_.guiManager->setWireframeCapabilities(
         svc_.ctx.wireframeSupported, svc_.ctx.wireframeRasterModeSupported,
         svc_.ctx.wireframeWideLinesSupported,

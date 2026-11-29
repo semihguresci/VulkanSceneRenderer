@@ -53,6 +53,15 @@ struct GuiRenderTechniqueDebugState {
   std::vector<GuiRenderTechniqueDebugPanel> panels{};
 };
 
+struct GuiRendererDiagnosticsSession {
+  std::string adapter;
+  std::string vulkanApi;
+  std::string driverName;
+  std::string driverVersion;
+  std::string buildRevision;
+  std::string validation;
+};
+
 struct GuiDdgiRuntimeState {
   bool supported{false};
   bool active{false};

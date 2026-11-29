@@ -19,6 +19,7 @@
 #include "Container/renderer/lighting/SkyPreset.h"
 #include "Container/renderer/pathtracing/ReferenceFireflyClamp.h"
 #include "Container/renderer/scene/ScenePrimitives.h"
+#include "Container/utility/AtomicFile.h"
 #include "Container/utility/BcfArchiveFiles.h"
 #include "Container/utility/BcfArchiveMerge.h"
 #include "Container/utility/BcfViewpoint.h"
@@ -5650,7 +5651,8 @@ void GuiManager::startFrame() {
   // Text inputs keep their own text undo; scene shortcuts are routed globally
   // only when no text editor is consuming them.
   if (!ImGui::GetIO().WantTextInput) {
-    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_D, ImGuiInputFlags_RouteGlobal))
+    if (rendererDiagnosticsReportDraft_.empty() &&
+        ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_D, ImGuiInputFlags_RouteGlobal))
       toggleRendererDiagnostics();
     if (!savedScenePath_.empty() &&
         ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_S, ImGuiInputFlags_RouteGlobal))
@@ -14523,7 +14525,8 @@ DiagnosticWindowContext ReadDiagnosticWindowContext(const GuiRendererTelemetrySn
 
 std::string BuildRendererDiagnosticReport(std::string_view rendererName, std::string_view viewName,
                                           const GuiRendererTelemetryView &telemetry,
-                                          const DiagnosticWindowContext &window) {
+                                          const DiagnosticWindowContext &window,
+                                          std::string_view sessionContext) {
   const auto &snapshot = telemetry.latest;
   std::string report = "Renderer Diagnostics\n";
   const auto line = [&](std::string_view label, std::string_view value) {
@@ -14539,6 +14542,10 @@ std::string BuildRendererDiagnosticReport(std::string_view rendererName, std::st
   line("Framebuffer", window.framebuffer);
   line("Window DPI scale", window.dpi);
   line("Back buffer (frame snapshot)", window.backBuffer);
+  if (!sessionContext.empty()) {
+    report.append(sessionContext);
+    report += "\nFrame timing\n";
+  }
   if (!snapshot.valid) {
     line("Frame snapshot", "Pending");
     return report;
@@ -14599,25 +14606,39 @@ void GuiManager::drawRendererDiagnosticsSummary() {
   const std::string context = std::string(rendererName) + "  /  " + std::string(viewName);
   const bool compact = UseCompactDiagnosticsHeader();
   if (!compact) {
-    const float copyWidth = ImGui::CalcTextSize("Copy frame report").x + 2.0f * ImGui::GetStyle().FramePadding.x;
+    const float reportWidth = ImGui::CalcTextSize("Report").x + 2.0f * ImGui::GetStyle().FramePadding.x;
     const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
     ImGui::AlignTextToFramePadding();
     ImGui::TextWrapped("%s", context.c_str());
-    if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + copyWidth <= right)
+    if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + reportWidth <= right)
       ImGui::SameLine();
   }
-  const bool copyRequested = compact
-      ? ImGui::TabItemButton("Copy##DiagnosticReport", ImGuiTabItemFlags_Trailing)
-      : ImGui::SmallButton("Copy frame report");
-  if (copyRequested) {
-    const auto report = BuildRendererDiagnosticReport(rendererName, viewName, rendererTelemetry_,
-                                                      ReadDiagnosticWindowContext(snapshot));
-    ImGui::SetClipboardText(report.c_str());
+  const bool reportRequested = compact
+      ? ImGui::TabItemButton("Report##DiagnosticReport", ImGuiTabItemFlags_Trailing)
+      : ImGui::SmallButton("Report##DiagnosticReport");
+  constexpr const char *reportMenu = "##RendererDiagnosticReportActions";
+  if (reportRequested)
+    ImGui::OpenPopup(reportMenu);
+  ShowItemTooltip(compact ? "Copy or save diagnostics\n" + context : "Copy or save diagnostics");
+  if (ImGui::BeginPopup(reportMenu)) {
+    const bool copy = ImGui::MenuItem("Copy frame report");
+    const bool save = ImGui::MenuItem("Save diagnostics report…");
+    if (copy || save) {
+      auto report = BuildRendererDiagnosticReport(rendererName, viewName, rendererTelemetry_,
+                                                   ReadDiagnosticWindowContext(snapshot),
+                                                   rendererDiagnosticsSessionReport());
+      if (copy) {
+        ImGui::SetClipboardText(report.c_str());
+        setStatusMessage("Frame report copied");
+      } else {
+        rendererDiagnosticsReportDraft_ = std::move(report);
+        rendererDiagnosticsSaveRequested_ = true;
+      }
+    }
+    ImGui::EndPopup();
   }
-  if (compact) {
-    ShowItemTooltip("Copy frame report\n" + context);
+  if (compact)
     return;
-  }
   if (snapshot.valid) {
     const float cpuFrame = TelemetryPhaseMs(snapshot, GuiRendererTelemetryPhase::Frame);
     const auto cpu = DiagnosticTiming(cpuFrame, cpuFrame > 0.0f);
@@ -14634,6 +14655,54 @@ void GuiManager::drawRendererDiagnosticsSummary() {
     ImGui::TextWrapped("Waiting for the first frame snapshot");
   }
   ImGui::Separator();
+}
+
+void GuiManager::drawRendererDiagnosticsSaveDialog() {
+  constexpr const char *title = "Save diagnostics report";
+  if (std::exchange(rendererDiagnosticsSaveRequested_, false)) {
+    rendererDiagnosticsIncludeLogWarnings_ = false;
+    rendererDiagnosticsReportError_.clear();
+    ImGui::OpenPopup(title);
+  }
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  const float width = std::min(430.0f * dpi, ImGui::GetMainViewport()->WorkSize.x * 0.90f);
+  ImGui::SetNextWindowSize({width, 0.0f}, ImGuiCond_Appearing);
+  if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+    return;
+
+  ImGui::TextWrapped("Save the captured renderer settings, timings and pass states as a text file.");
+  ImGui::Checkbox("Include recent warnings and errors", &rendererDiagnosticsIncludeLogWarnings_);
+  ImGui::TextWrapped("Logs can contain local file paths. Review included messages before sharing.");
+  bool close = false;
+  if (ImGui::Button("Save as…")) {
+    rendererDiagnosticsReportError_.clear();
+    auto *owner = static_cast<GLFWwindow *>(ImGui::GetMainViewport()->PlatformHandle);
+    try {
+      if (const auto path = PickNativeDiagnosticsReportPath(owner)) {
+        auto report = rendererDiagnosticsReportDraft_;
+        if (rendererDiagnosticsIncludeLogWarnings_) {
+          report += "\nRecent warnings and errors\n";
+          const auto messages = buildRendererDiagnosticsReportLogs();
+          report += messages.empty() ? "No recent warnings or errors.\n" : messages;
+        }
+        auto status = "Saved diagnostics report to " + container::util::pathToUtf8(*path);
+        container::util::writeFileAtomically(*path, report);
+        setStatusMessage(std::move(status));
+        close = true;
+      }
+    } catch (const std::exception &error) {
+      rendererDiagnosticsReportError_ = error.what();
+    }
+  }
+  ImGui::SameLine();
+  const bool cancel = ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+  if (close || cancel) {
+    rendererDiagnosticsReportDraft_.clear();
+    ImGui::CloseCurrentPopup();
+  } else if (!rendererDiagnosticsReportError_.empty()) {
+    ImGui::TextWrapped("%s", rendererDiagnosticsReportError_.c_str());
+  }
+  ImGui::EndPopup();
 }
 
 void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
@@ -14713,8 +14782,27 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
       }
       ImGui::EndTabBar();
     }
+    drawRendererDiagnosticsSaveDialog();
   }
   ImGui::End();
+}
+
+namespace {
+auto DiagnosticsSessionRows(const GuiRendererDiagnosticsSession &session) {
+  using Row = std::pair<const char *, const std::string &>;
+  return std::array{Row{"Adapter", session.adapter}, Row{"Device Vulkan API", session.vulkanApi},
+      Row{"Driver", session.driverName}, Row{"Driver version (Vulkan code)", session.driverVersion},
+      Row{"Build revision", session.buildRevision}, Row{"Validation", session.validation}};
+}
+} // namespace
+
+std::string GuiManager::rendererDiagnosticsSessionReport() const {
+  std::string report = "\nDevice and session\n";
+  for (const auto &[label, value] : DiagnosticsSessionRows(rendererDiagnosticsSession_)) {
+    const std::string_view text = value.empty() ? kDiagnosticUnavailable : std::string_view{value};
+    report.append(label).append(": ").append(text).append("\n");
+  }
+  return report;
 }
 
 void GuiManager::drawRendererDiagnosticsViewport() {
@@ -14742,6 +14830,12 @@ void GuiManager::drawRendererDiagnosticsViewport() {
     ImGui::TextWrapped("Framebuffer  %s", window.framebuffer.c_str());
     ImGui::TextWrapped("DPI scale  %s", window.dpi.c_str());
     ImGui::TextWrapped("Back buffer (frame snapshot)  %s", window.backBuffer.c_str());
+  }
+  if (ImGui::CollapsingHeader("Device and session")) {
+    for (const auto &[label, value] : DiagnosticsSessionRows(rendererDiagnosticsSession_)) {
+      ImGui::TextDisabled("%s", label);
+      ImGui::TextWrapped("%s", value.empty() ? kDiagnosticUnavailable : value.c_str());
+    }
   }
   if (ImGui::CollapsingHeader("GPU culling", ImGuiTreeNodeFlags_DefaultOpen)) {
     ImGui::Checkbox("Freeze culling camera (F8)", &freezeCulling_);

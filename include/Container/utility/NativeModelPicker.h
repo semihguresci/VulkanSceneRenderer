@@ -30,6 +30,10 @@ PickNativeBcfArchivePath(GLFWwindow* owner);
 PickNativeReviewProjectPath(GLFWwindow* owner, NativeReviewProjectPickerMode mode);
 [[nodiscard]] bool IsReviewProjectPath(const std::filesystem::path& path);
 
+// Selects a text report destination and confirms replacement in the system dialog.
+[[nodiscard]] std::optional<std::filesystem::path>
+PickNativeDiagnosticsReportPath(GLFWwindow* owner);
+
 // Checks the extension against the loader capabilities of the current build.
 [[nodiscard]] bool IsSupportedModelFile(const std::filesystem::path& path);
 

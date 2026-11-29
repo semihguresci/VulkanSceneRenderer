@@ -53,48 +53,148 @@ std::string FormatLogEntry(const RendererDiagnosticsLogEntry &entry) {
                      entry.source, entry.message);
 }
 
+const char *LogSourceLabel(const std::string &source) {
+  return source.empty() ? "Unknown source" : source.c_str();
+}
+
+bool SameLogEvent(const RendererDiagnosticsLogEntry &first, const RendererDiagnosticsLogEntry &second) {
+  return first.severity == second.severity && first.source == second.source && first.message == second.message;
+}
+
 }  // namespace
+
+std::string GuiManager::buildRendererDiagnosticsReportLogs() const {
+  const auto snapshot = log::rendererDiagnosticsLogs();
+  if (!snapshot)
+    return {};
+  const auto &entries = snapshot->entries;
+  constexpr size_t warningLimit = 40;
+  size_t start = entries.size();
+  size_t remaining = warningLimit;
+  while (start > 0 && remaining > 0) {
+    if (entries[--start].severity >= RendererDiagnosticsSeverity::Warning)
+      --remaining;
+  }
+  std::string report;
+  for (size_t index = start; index < entries.size(); ++index) {
+    if (entries[index].severity >= RendererDiagnosticsSeverity::Warning) {
+      report += FormatLogEntry(entries[index]);
+      report += '\n';
+    }
+  }
+  return report;
+}
 
 void GuiManager::drawRendererDiagnosticsLogs() {
   bool updated = false;
   if (auto snapshot = log::rendererDiagnosticsLogs(rendererDiagnosticsLogs_.sequence)) {
     rendererDiagnosticsLogs_ = std::move(*snapshot);
+    rendererDiagnosticsLogSources_.clear();
+    for (const auto &entry : rendererDiagnosticsLogs_.entries)
+      rendererDiagnosticsLogSources_.push_back(entry.source);
+    std::ranges::sort(rendererDiagnosticsLogSources_);
+    const auto duplicates = std::ranges::unique(rendererDiagnosticsLogSources_);
+    rendererDiagnosticsLogSources_.erase(duplicates.begin(), duplicates.end());
     updated = true;
   }
+
+  const auto &style = ImGui::GetStyle();
+  const auto sameLineIfFits = [&](const char *label) {
+    const float contentRight = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    const float width = ImGui::CalcTextSize(label).x + style.FramePadding.x * 2.0f;
+    if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= contentRight)
+      ImGui::SameLine();
+  };
 
   ImGui::SetNextItemWidth(-FLT_MIN);
   const bool searchChanged = ImGui::InputTextWithHint(
       "##LogSearch", "Search source or message", &rendererDiagnosticsLogSearch_);
-  ImGui::SetNextItemWidth(-FLT_MIN);
-  const bool severityChanged = ImGui::Combo(
-      "##LogSeverity", &rendererDiagnosticsLogSeverity_,
-      "Info and above\0Warnings and errors\0Errors only\0All levels\0");
-  if (ImGui::IsItemHovered())
-    ImGui::SetTooltip("Minimum log severity");
+  const float comboChrome = ImGui::GetFrameHeight() + style.FramePadding.x * 2.0f;
+  const float severityWidth = ImGui::CalcTextSize("Warnings and errors").x + comboChrome;
+  const float sourceWidth = ImGui::CalcTextSize("All sources").x + comboChrome;
+  const bool compactFilters = ImGui::GetContentRegionAvail().x < severityWidth + style.ItemSpacing.x + sourceWidth;
+  auto &sourceFilter = rendererDiagnosticsLogSourceFilter_;
+  const bool filtersActive = !rendererDiagnosticsLogSearch_.empty() || rendererDiagnosticsLogSeverity_ != 0 || sourceFilter;
+  bool drawFilters = true;
+  if (compactFilters) {
+    if (ImGui::SmallButton(filtersActive ? "Filters active###LogFilters" : "Filters###LogFilters"))
+      ImGui::OpenPopup("##LogFilterOptions");
+    ImGui::SetItemTooltip("Change log severity, source and grouping.");
+    const float popupWidth = std::min(250.0f * style.FontScaleDpi, ImGui::GetMainViewport()->WorkSize.x);
+    ImGui::SetNextWindowSizeConstraints({popupWidth, 0.0f}, {popupWidth, FLT_MAX});
+    drawFilters = ImGui::BeginPopup("##LogFilterOptions");
+  }
+  bool severityChanged{}, sourceChanged{}, groupingChanged{}, reset{};
+  if (drawFilters) {
+    ImGui::SetNextItemWidth(compactFilters ? -FLT_MIN : severityWidth);
+    severityChanged = ImGui::Combo(
+        "##LogSeverity", &rendererDiagnosticsLogSeverity_,
+        "Info and above\0Warnings and errors\0Errors only\0All levels\0");
+    ImGui::SetItemTooltip("Minimum log severity");
+    if (!compactFilters)
+      ImGui::SameLine();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::BeginCombo("##LogSource", sourceFilter ? LogSourceLabel(*sourceFilter) : "All sources")) {
+      if (ImGui::Selectable("All sources###LogSourceAll", !sourceFilter)) {
+        sourceFilter.reset();
+        sourceChanged = true;
+      }
+      for (const auto &source : rendererDiagnosticsLogSources_) {
+        ImGui::PushID(source.c_str());
+        if (ImGui::Selectable(LogSourceLabel(source), sourceFilter == source)) {
+          sourceFilter = source;
+          sourceChanged = true;
+        }
+        ImGui::PopID();
+      }
+      ImGui::EndCombo();
+    }
+    groupingChanged = ImGui::Checkbox("Group repeats", &rendererDiagnosticsLogGroupRepeats_);
+    ImGui::SetItemTooltip("Group consecutive messages with identical severity, source and text.");
+    sameLineIfFits("Reset filters");
+    ImGui::BeginDisabled(!filtersActive);
+    reset = ImGui::SmallButton("Reset filters");
+    ImGui::EndDisabled();
+    if (compactFilters)
+      ImGui::EndPopup();
+  }
+  if (reset) {
+    rendererDiagnosticsLogSearch_.clear();
+    rendererDiagnosticsLogSeverity_ = 0;
+    sourceFilter.reset();
+  }
 
   const auto &entries = rendererDiagnosticsLogs_.entries;
   auto &matches = rendererDiagnosticsLogMatches_;
-  if (updated || searchChanged || severityChanged) {
+  auto &groups = rendererDiagnosticsLogGroups_;
+  const bool filtersChanged = searchChanged || severityChanged || sourceChanged || reset;
+  if (updated || filtersChanged || groupingChanged) {
     matches.clear();
+    groups.clear();
     for (size_t index = 0; index < entries.size(); ++index) {
       const auto &entry = entries[index];
-      if (entry.severity >= kMinimumSeverity[rendererDiagnosticsLogSeverity_] &&
+      if (entry.severity >= kMinimumSeverity[rendererDiagnosticsLogSeverity_] && (!sourceFilter || entry.source == *sourceFilter) &&
           (MatchesLogText(entry.source, rendererDiagnosticsLogSearch_) ||
            MatchesLogText(entry.message, rendererDiagnosticsLogSearch_))) {
         matches.push_back(index);
+        if (rendererDiagnosticsLogGroupRepeats_ && !groups.empty() && groups.back().last + 1 == index &&
+            SameLogEvent(entries[groups.back().first], entry)) {
+          groups.back().last = index;
+        } else {
+          groups.push_back({index, index});
+        }
       }
     }
   }
 
-  const float contentRight = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
   const bool followChanged = ImGui::Checkbox("Follow latest", &rendererDiagnosticsLogFollow_);
-  constexpr auto copyLabel = "Copy filtered";
-  const auto &style = ImGui::GetStyle();
-  const float copyWidth = ImGui::CalcTextSize(copyLabel).x + style.FramePadding.x * 2.0f;
-  if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + copyWidth <= contentRight)
-    ImGui::SameLine();
+  sameLineIfFits("Jump to latest");
   ImGui::BeginDisabled(matches.empty());
-  if (ImGui::Button(copyLabel)) {
+  const bool jumpToLatest = ImGui::SmallButton("Jump to latest");
+  ImGui::EndDisabled();
+  sameLineIfFits("Copy filtered");
+  ImGui::BeginDisabled(matches.empty());
+  if (ImGui::SmallButton("Copy filtered")) {
     std::string report;
     for (const auto index : matches) {
       report += FormatLogEntry(entries[index]);
@@ -103,7 +203,10 @@ void GuiManager::drawRendererDiagnosticsLogs() {
     ImGui::SetClipboardText(report.c_str());
   }
   ImGui::EndDisabled();
-  ImGui::TextDisabled("%zu of %zu recent messages", matches.size(), rendererDiagnosticsLogs_.entries.size());
+  if (groups.size() < matches.size())
+    ImGui::TextWrapped("%zu rows from %zu of %zu recent messages", groups.size(), matches.size(), entries.size());
+  else
+    ImGui::TextDisabled("%zu of %zu recent messages", matches.size(), entries.size());
 
   if (matches.empty()) {
     ImGui::TextWrapped("%s", rendererDiagnosticsLogs_.entries.empty()
@@ -116,23 +219,39 @@ void GuiManager::drawRendererDiagnosticsLogs() {
       ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp;
   const float height = std::max(ImGui::GetFrameHeightWithSpacing() * 5.0f,
                                 ImGui::GetContentRegionAvail().y * 0.55f);
-  if (ImGui::BeginTable("##RendererLogEntries", 2, flags, {0.0f, height})) {
+  const bool showCount = rendererDiagnosticsLogGroupRepeats_ &&
+      ImGui::GetContentRegionAvail().x >= ImGui::CalcTextSize("WarningCountMessage").x * 1.8f;
+  if (ImGui::BeginTable("##RendererLogEntries", showCount ? 3 : 2, flags, {0.0f, height})) {
     ImGui::TableSetupColumn("Level", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("Warning").x);
+    if (showCount)
+      ImGui::TableSetupColumn("Count", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("Count").x);
     ImGui::TableSetupColumn("Message", ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableSetupScrollFreeze(0, 1);
     ImGui::TableHeadersRow();
 
-    const bool scrollToLatest = rendererDiagnosticsLogFollow_ &&
-        (updated || followChanged || searchChanged || severityChanged);
-    const int count = static_cast<int>(matches.size());
+    if (ImGui::IsWindowHovered()) {
+      const auto &io = ImGui::GetIO();
+      const float right = ImGui::GetWindowPos().x + ImGui::GetWindowWidth();
+      const bool draggingScrollbar = ImGui::GetScrollMaxY() > 0.0f && ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+                                     io.MousePos.x >= right - style.ScrollbarSize;
+      if (io.MouseWheel != 0.0f || draggingScrollbar)
+        rendererDiagnosticsLogFollow_ = false;
+    }
+    const bool scrollToLatest = jumpToLatest || (rendererDiagnosticsLogFollow_ &&
+        (updated || followChanged || filtersChanged || groupingChanged));
+    const int count = static_cast<int>(groups.size());
     ImGuiListClipper clipper;
     clipper.Begin(count);
     if (scrollToLatest)
       clipper.IncludeItemByIndex(count - 1);
     while (clipper.Step()) {
       for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
-        const auto &entry = entries[matches[row]];
-        ImGui::PushID(static_cast<int>(entry.sequence));
+        const auto &group = groups[row];
+        const auto &entry = entries[group.last];
+        const size_t occurrences = group.last - group.first + 1;
+        const bool selected = entries[group.first].sequence <= rendererDiagnosticsLogSelection_ &&
+                              rendererDiagnosticsLogSelection_ <= entry.sequence;
+        ImGui::PushID(static_cast<int>(entries[group.first].sequence));
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(0);
         const bool isWarning = entry.severity == RendererDiagnosticsSeverity::Warning;
@@ -140,18 +259,26 @@ void GuiManager::drawRendererDiagnosticsLogs() {
         if (isWarning || isError)
           ImGui::PushStyleColor(ImGuiCol_Text, isWarning ? ImVec4(1.0f, 0.73f, 0.35f, 1.0f)
                                                          : ImVec4(1.0f, 0.48f, 0.49f, 1.0f));
-        if (ImGui::Selectable(SeverityLabel(entry.severity), entry.sequence == rendererDiagnosticsLogSelection_,
+        if (ImGui::Selectable(SeverityLabel(entry.severity), selected,
                               ImGuiSelectableFlags_SpanAllColumns)) {
           rendererDiagnosticsLogSelection_ = entry.sequence;
+          rendererDiagnosticsLogFollow_ = false;
         }
         if (isWarning || isError)
           ImGui::PopStyleColor();
-        if (scrollToLatest && row == count - 1)
+        if (scrollToLatest && (jumpToLatest || rendererDiagnosticsLogFollow_) && row == count - 1)
           ImGui::SetScrollHereY(1.0f);
 
-        ImGui::TableSetColumnIndex(1);
+        if (showCount) {
+          ImGui::TableSetColumnIndex(1);
+          ImGui::TextDisabled("%zu", occurrences);
+        }
+        ImGui::TableSetColumnIndex(showCount ? 2 : 1);
         const std::string_view message = entry.message;
-        const std::string line = std::format("{}  {}", entry.source, message.substr(0, message.find('\n')));
+        const std::string_view firstLine = message.substr(0, message.find_first_of("\r\n"));
+        const std::string line = !showCount && occurrences > 1
+            ? std::format("{}x  {}  {}", occurrences, LogSourceLabel(entry.source), firstLine)
+            : std::format("{}  {}", LogSourceLabel(entry.source), firstLine);
         ImGui::TextUnformatted(line.c_str());
         ImGui::PopID();
       }
@@ -159,14 +286,26 @@ void GuiManager::drawRendererDiagnosticsLogs() {
     ImGui::EndTable();
   }
 
-  const auto selected = std::ranges::find_if(matches, [&](size_t index) {
-    return entries[index].sequence == rendererDiagnosticsLogSelection_;
+  const auto selected = std::ranges::find_if(groups, [&](const auto &group) {
+    return entries[group.first].sequence <= rendererDiagnosticsLogSelection_ &&
+           rendererDiagnosticsLogSelection_ <= entries[group.last].sequence;
   });
-  if (selected != matches.end()) {
-    const auto &entry = entries[*selected];
+  if (selected != groups.end()) {
+    const auto &first = entries[selected->first];
+    const auto &last = entries[selected->last];
+    const auto pinned = std::ranges::lower_bound(entries.begin() + selected->first, entries.begin() + selected->last + 1,
+                                                 rendererDiagnosticsLogSelection_, {}, &RendererDiagnosticsLogEntry::sequence);
+    const auto &entry = *pinned;
     ImGui::SeparatorText("Selected message");
-    ImGui::TextWrapped("%s | %s | %s", entry.source.c_str(), SeverityLabel(entry.severity),
-                       LogTimestamp(entry).c_str());
+    if (selected->first == selected->last) {
+      ImGui::TextWrapped("%s | %s | %s", LogSourceLabel(entry.source), SeverityLabel(entry.severity),
+                         LogTimestamp(entry).c_str());
+    } else {
+      ImGui::TextWrapped("%s | %s | %zu occurrences", LogSourceLabel(entry.source), SeverityLabel(entry.severity),
+                         selected->last - selected->first + 1);
+      ImGui::TextWrapped("First %s", LogTimestamp(first).c_str());
+      ImGui::TextWrapped("Latest %s", LogTimestamp(last).c_str());
+    }
     if (ImGui::SmallButton("Copy message"))
       ImGui::SetClipboardText(FormatLogEntry(entry).c_str());
     ImGui::PushTextWrapPos(0.0f);
