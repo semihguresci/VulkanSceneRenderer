@@ -8,31 +8,38 @@ import numpy as np
 from PIL import Image
 
 
-# The default Scene Controls title includes opaque white text. The rest of
-# the panel is translucent and can legitimately change with the scene below.
-TITLE_CROP = (18, 9, 150, 25)
+# File, Edit, View and Render are drawn over the opaque shared menu bar.
+# Keep only the solid parts of their glyphs, allowing a few code values for
+# nearly opaque font samples. The selected pixels are compared exactly.
+MENU_CROP = (0, 0, 320, 32)
+MENU_TEXT_SRGB = np.array([0xE7, 0xEC, 0xF4], dtype=np.int16)
+MENU_TEXT_TOLERANCE = 4
 
 
 def compare_presentation_ui(native_window, fsr_window, native_viewport, fsr_viewport):
     captures = (native_window, fsr_window, native_viewport, fsr_viewport)
     height, width, channels = native_window.shape
-    left, top, right, bottom = TITLE_CROP
+    left, top, right, bottom = MENU_CROP
     assert channels == 3 and width >= right and height >= bottom, native_window.shape
     assert all(image.shape == native_window.shape and image.dtype == np.uint8
                for image in captures), "Expected matching display-size RGB PNGs"
 
-    def white_title_pixels(image):
-        return np.all(image[top:bottom, left:right] >= 250, axis=2)
+    def menu(image):
+        return image[top:bottom, left:right]
 
-    native_glyphs = white_title_pixels(native_window)
-    fsr_glyphs = white_title_pixels(fsr_window)
+    def glyph_mask(pixels):
+        return np.all(np.abs(pixels - MENU_TEXT_SRGB) <= MENU_TEXT_TOLERANCE, axis=2)
+
+    native_menu, fsr_menu = menu(native_window), menu(fsr_window)
+    native_glyphs, fsr_glyphs = glyph_mask(native_menu), glyph_mask(fsr_menu)
     glyph_count = int(np.count_nonzero(native_glyphs))
-    assert glyph_count >= 64, "Scene Controls title was absent from its default position"
-    changed = int(np.count_nonzero(native_glyphs ^ fsr_glyphs))
-    assert changed == 0, f"{changed} opaque title pixels shifted or changed under FSR"
-    assert not any(np.any(native_glyphs & white_title_pixels(viewport))
-                   for viewport in (native_viewport, fsr_viewport)), "UI glyphs leaked into the viewport capture"
-    return {"displayExtent": [width, height], "titleCrop": list(TITLE_CROP),
+    assert glyph_count >= 32, "Shared menu text was absent from its default position"
+    changed = int(np.count_nonzero((native_glyphs | fsr_glyphs) & np.any(native_menu != fsr_menu, axis=2)))
+    assert changed == 0, f"{changed} menu glyph pixels shifted or changed under FSR"
+    assert not any(np.any(native_glyphs & glyph_mask(menu(viewport)))
+                   for viewport in (native_viewport, fsr_viewport)), "Menu glyphs leaked into the viewport capture"
+    # Preserve report keys used by previously recorded resize verification.
+    return {"displayExtent": [width, height], "titleCrop": list(MENU_CROP),
             "opaqueTitlePixels": glyph_count, "changedTitlePixels": changed}
 
 

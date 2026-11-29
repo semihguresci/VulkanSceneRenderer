@@ -1048,8 +1048,8 @@ TEST(RenderingConventionTests, SamplePickerPathTooltipsWrapLongPaths) {
   EXPECT_FALSE(contains(sampleList, "ImGui::SetTooltip("));
   EXPECT_TRUE(contains(guiManager, "ShowItemTooltip(option.unavailableReason"));
   EXPECT_TRUE(contains(guiManager, "ImGuiHoveredFlags_AllowWhenDisabled"));
-  EXPECT_TRUE(
-      contains(guiManager, "statusText = WrapLongPathForImGui(statusMessage_)"));
+  EXPECT_TRUE(contains(guiManager, "ImGui::RenderTextEllipsis"));
+  EXPECT_TRUE(contains(guiManager, "ShowWrappedTooltip(statusMessage_)"));
   EXPECT_TRUE(contains(guiManager,
                        "environmentText = WrapLongPathForImGui("
                        "environmentStatus_)"));
@@ -5379,29 +5379,28 @@ TEST(RenderingConventionTests,
 }
 
 TEST(RenderingConventionTests,
-     ViewportInteractionControlsUseCompactUnsavedWindowState) {
+     ViewportInteractionControlsUseSharedToolbarWithCompactFallback) {
   const std::string guiManager = readRepoTextFile("src/utility/GuiManager.cpp");
 
   const size_t controlsStart =
       guiManager.find("void GuiManager::drawViewportInteractionControls");
   ASSERT_NE(controlsStart, std::string::npos);
   const size_t controlsEnd =
-      guiManager.find("void GuiManager::drawViewportNavigationOverlay",
-                      controlsStart);
+      guiManager.find("void GuiManager::drawEditorStatusBar", controlsStart);
   ASSERT_NE(controlsEnd, std::string::npos);
   const std::string controlsBlock =
       guiManager.substr(controlsStart, controlsEnd - controlsStart);
 
-  EXPECT_TRUE(contains(controlsBlock, "kViewportControlsMinWidth"));
-  EXPECT_TRUE(contains(controlsBlock, "kViewportControlsMaxWidth"));
-  EXPECT_TRUE(contains(controlsBlock, "ImGuiWindowFlags_AlwaysAutoResize"));
+  EXPECT_TRUE(contains(controlsBlock, "ImGui::BeginViewportSideBar"));
+  EXPECT_TRUE(contains(controlsBlock, "ImGuiDir_Up"));
   EXPECT_TRUE(contains(controlsBlock, "ImGuiWindowFlags_NoSavedSettings"));
-  EXPECT_TRUE(contains(controlsBlock, "ImGui::SetNextWindowSizeConstraints"));
-  EXPECT_TRUE(contains(controlsBlock, "ImGui::Begin(\"Viewport\""));
+  EXPECT_TRUE(contains(controlsBlock, "ImGui::GetContentRegionAvail()"));
+  EXPECT_TRUE(contains(controlsBlock, "ImGui::BeginCombo(\"##ViewportTool\""));
+  EXPECT_TRUE(contains(controlsBlock, "ImGui::OpenPopup(\"Viewport options\""));
 }
 
 TEST(RenderingConventionTests,
-     ViewportNavigationOverlayUsesCompactOptionsControl) {
+     ViewportNavigationOverlayUsesCompactCameraControl) {
   const std::string guiManager = readRepoTextFile("src/utility/GuiManager.cpp");
 
   const size_t navigationStart =
@@ -5413,10 +5412,12 @@ TEST(RenderingConventionTests,
   const std::string navigationBlock =
       guiManager.substr(navigationStart, navigationEnd - navigationStart);
 
-  EXPECT_TRUE(contains(navigationBlock, "kViewportNavOptionsButtonSize"));
-  EXPECT_TRUE(contains(navigationBlock, "##viewport-nav-options-button"));
-  EXPECT_TRUE(contains(navigationBlock, "ShowItemTooltip(\"Navigation options\")"));
-  EXPECT_FALSE(contains(navigationBlock, "\"Options v\""));
+  EXPECT_TRUE(contains(navigationBlock, "ImGuiWindowFlags_NoSavedSettings"));
+  EXPECT_TRUE(contains(navigationBlock, "ImGui::SetNextItemWidth"));
+  EXPECT_TRUE(contains(navigationBlock, "ImGui::BeginCombo(\"##viewport-camera\""));
+  EXPECT_TRUE(contains(navigationBlock, "ImGui::Selectable(\"Perspective\""));
+  EXPECT_TRUE(contains(navigationBlock, "ImGui::Selectable(\"Orthographic\""));
+  EXPECT_TRUE(contains(navigationBlock, "setViewPreset(preset)"));
 }
 
 TEST(RenderingConventionTests, DeferredPointLightingDrawPlanningUsesPlanner) {

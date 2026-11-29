@@ -1574,6 +1574,8 @@ void RendererFrontend::initialize() {
     else if (svc_.config.bimTwinReplay)
       subs_.bimManager->enableSensorLabels(svc_.config.bimTwinReplay->recording().sourceNamespace,
                                           std::nullopt);
+    else if (!svc_.config.liveRobotSensorPath.empty())
+      subs_.bimManager->enableSensorLabels("live-robot-sensors", std::nullopt);
     subs_.bimManager->resizeObjectFrames(static_cast<uint32_t>(svc_.swapChainManager.imageCount()));
     subs_.bimManager->createMeshletResidencyResources(
         container::util::executableDirectory());
@@ -2328,6 +2330,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   processMcpRequests();
 #endif
   processComfyUi();
+  processLiveRobotSensors();
   updateOpenVdbSequence();
 
   if (pendingMsaaSampleCount_) {
@@ -4439,6 +4442,7 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
   }
   if (bimTwin_)
     json["bimTwinReplay"] = bimTwinCaptureTelemetry();
+  appendLiveRobotTelemetry(json);
   const auto& camera = buffers_.cameraData;
   json["camera"] = {{"position", {camera.cameraWorldPosition.x, camera.cameraWorldPosition.y, camera.cameraWorldPosition.z}},
                      {"jitterUv", {camera.jitterUv.x, camera.jitterUv.y, camera.jitterUv.z, camera.jitterUv.w}}};
@@ -5955,6 +5959,8 @@ bool RendererFrontend::reloadSceneModel(const std::string &path,
     if (!subs_.bimManager) {
       subs_.bimManager = std::make_unique<BimManager>(
           svc_.ctx.deviceWrapper, svc_.allocationManager, svc_.pipelineManager);
+      if (!svc_.config.liveRobotSensorPath.empty())
+        subs_.bimManager->enableSensorLabels("live-robot-sensors", std::nullopt);
       subs_.bimManager->resizeObjectFrames(static_cast<uint32_t>(svc_.swapChainManager.imageCount()));
       subs_.bimManager->createMeshletResidencyResources(
           container::util::executableDirectory());
@@ -5980,7 +5986,8 @@ bool RendererFrontend::reloadSceneModel(const std::string &path,
                                 previousOpenVdbOptions,svc_.config.vdbModelOptions),
             {}, {}, {}, svc_.config.geometryLodErrorPixels > 0.0f,
             svc_.config.assetCacheDirectory,
-            bool(svc_.config.sensorCameraPlayback || svc_.config.bimTwinReplay));
+            bool(svc_.config.sensorCameraPlayback || svc_.config.bimTwinReplay ||
+                 !svc_.config.liveRobotSensorPath.empty()));
         prepared = &*localPrepared;
       }
       auto* stagedGeometry = !localPrepared && modelLoad_->uploadedGeometry
@@ -6177,7 +6184,8 @@ void RendererFrontend::processPendingGuiModelLoadRequest() {
                                generateGeometryLods = svc_.config.geometryLodErrorPixels > 0.0f,
                                derivedCacheDirectory = svc_.config.assetCacheDirectory,
                                recordSourceFingerprints =
-                                   bool(svc_.config.sensorCameraPlayback || svc_.config.bimTwinReplay),
+                                   bool(svc_.config.sensorCameraPlayback || svc_.config.bimTwinReplay ||
+                                        !svc_.config.liveRobotSensorPath.empty()),
                                streamGeometry = svc_.config.geometryUploadChunkKiB != 0,
                                micromaps = svc_.ctx.deviceWrapper->opacityMicromapsEnabled() && !remote,
                                experimental = svc_.config.experimentalGltfMaterials,
@@ -6582,6 +6590,8 @@ void RendererFrontend::shutdown() {
   subs_.frameResourceManager.reset();
 
   shutdownComfyUi();
+  retireLiveRobotPreviews();
+  liveRobotSensors_.reset();
   if (subs_.guiManager) {
     subs_.guiManager->shutdown(svc_.ctx.deviceWrapper->device());
     subs_.guiManager.reset();
@@ -6690,8 +6700,10 @@ void RendererFrontend::updateSwapchainRendering(VkFormat previousFormat) {
   const auto imageCount = static_cast<uint32_t>(svc_.swapChainManager.imageCount());
   const auto updateGui = [&](RenderingPassHandle pass) {
     if (subs_.guiManager) {
-      if (subs_.guiManager->swapchainImageCount() != imageCount)
+      if (subs_.guiManager->swapchainImageCount() != imageCount) {
         retireComfyUiPreview();
+        retireLiveRobotPreviews();
+      }
       subs_.guiManager->updateSwapchainRendering(pass, imageCount);
     }
   };
@@ -6858,6 +6870,7 @@ void RendererFrontend::recreateMsaaResources(
   const bool guiWasInitialized = subs_.guiManager != nullptr;
   if (guiWasInitialized) {
     retireComfyUiPreview();
+    retireLiveRobotPreviews();
     subs_.guiManager->shutdown(svc_.ctx.deviceWrapper->device());
   }
 
@@ -9450,6 +9463,8 @@ void RendererFrontend::presentSceneControls() {
   refreshCameraMotionInspector();
   refreshLightEditInspector();
   const auto* gltfSceneManager = subs_.sceneManager.get();
+  const bool showSensors = !svc_.config.liveRobotSensorPath.empty();
+  const bool showReplay = bimTwin_.has_value();
   subs_.guiManager->drawSceneControls(
       sceneGraph_,
       addScenePrimitive,
@@ -9591,7 +9606,9 @@ void RendererFrontend::presentSceneControls() {
       },
       gltfSceneManager ? container::ui::GltfInspectorSource{
           &gltfSceneManager->animationSource(), gltfSceneManager->authoredMaterialResources().images,
-          gltfSceneManager->generationEpoch()} : container::ui::GltfInspectorSource{});
+          gltfSceneManager->generationEpoch()} : container::ui::GltfInspectorSource{},
+      activeAuxiliaryModelPath_.empty() ? activePrimaryModelPath_ : activeAuxiliaryModelPath_,
+      showSensors, showReplay);
 
   processLightEditRequests();
   processMaterialEditRequests();
@@ -9733,6 +9750,9 @@ void RendererFrontend::presentSceneControls() {
       [this](bool snapEnabled) {
         interactionController_.setTransformSnapEnabled(snapEnabled);
       });
+  subs_.guiManager->drawEditorStatusBar();
+  const auto workspace = subs_.guiManager->workspaceLayout(showSensors, showReplay);
+  const float rightInset = std::max(workspace.sensor.size.x, workspace.replay.size.x);
 
   syncCameraSelectionPivotOverride();
   container::ui::ViewportNavigationState navigationState{};
@@ -9782,8 +9802,10 @@ void RendererFrontend::presentSceneControls() {
         subs_.cameraController->toggleProjectionMode(
             sceneState_.selectedMeshNode);
         refreshCameraData();
-      });
-  drawBimTwinReplay();
+      }, rightInset);
+  drawBimTwinReplay(workspace.replay);
+  drawLiveRobotSensors(workspace.sensor);
+  drawLiveRobotOverlay();
 
   // Sync freeze-culling: pull GUI state back into debug state (checkbox may
   // have toggled it).

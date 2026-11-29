@@ -12,6 +12,8 @@
 #include <imgui_internal.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -159,6 +161,88 @@ TEST(GuiPanelLayoutTests, SmallViewportAndNonfiniteSavedBoundsStayFinite) {
       {40.0f, 90.0f}, {1.0f, 1.0f}, {{-20.0f, -90.0f}, {500.0f, 700.0f}});
   EXPECT_EQ(tiny.position, glm::vec2(40.0f, 90.0f));
   EXPECT_EQ(tiny.size, glm::vec2(1.0f));
+}
+
+TEST(GuiPanelLayoutTests, SceneOccupiesTheWorkAreaWithoutRobotPanels) {
+  const glm::vec2 origin{-80.0f, 60.0f};
+  const glm::vec2 size{1280.0f, 680.0f};
+  const auto layout = container::ui::buildGuiWorkspaceLayout(origin, size, 1.0f, false, false);
+
+  EXPECT_EQ(layout.center.position, origin);
+  EXPECT_EQ(layout.center.size, size);
+  EXPECT_FLOAT_EQ(layout.sensor.size.x, 0.0f);
+  EXPECT_FLOAT_EQ(layout.replay.size.x, 0.0f);
+}
+
+TEST(GuiPanelLayoutTests, EitherRobotPanelUsesAFullHeightRightColumn) {
+  const glm::vec2 origin{90.0f, -25.0f};
+  const glm::vec2 size{1280.0f, 680.0f};
+  for (const bool sensors : {false, true}) {
+    SCOPED_TRACE(sensors ? "live sensors" : "replay");
+    const auto layout = container::ui::buildGuiWorkspaceLayout(origin, size, 1.0f, sensors, !sensors);
+    const auto& shown = sensors ? layout.sensor : layout.replay;
+    const auto& hidden = sensors ? layout.replay : layout.sensor;
+    EXPECT_EQ(layout.center.position, origin);
+    EXPECT_FLOAT_EQ(layout.center.size.y, size.y);
+    EXPECT_GT(layout.center.size.x, 0.0f);
+    EXPECT_FLOAT_EQ(hidden.size.x, 0.0f);
+    EXPECT_GT(shown.size.x, 0.0f);
+    EXPECT_FLOAT_EQ(shown.position.y, origin.y);
+    EXPECT_FLOAT_EQ(shown.size.y, size.y);
+    EXPECT_FLOAT_EQ(shown.position.x + shown.size.x, origin.x + size.x);
+    EXPECT_LE(layout.center.position.x + layout.center.size.x, shown.position.x);
+  }
+}
+
+TEST(GuiPanelLayoutTests, RobotPanelsShareOneColumnWithoutOverlap) {
+  const glm::vec2 origin{55.0f, 35.0f};
+  const glm::vec2 size{1440.0f, 820.0f};
+  const auto layout = container::ui::buildGuiWorkspaceLayout(origin, size, 1.0f, true, true);
+
+  EXPECT_EQ(layout.center.position, origin);
+  EXPECT_FLOAT_EQ(layout.center.size.y, size.y);
+  EXPECT_GT(layout.center.size.x, 0.0f);
+  EXPECT_LE(layout.center.position.x + layout.center.size.x, layout.sensor.position.x);
+  EXPECT_FLOAT_EQ(layout.sensor.position.x, layout.replay.position.x);
+  EXPECT_FLOAT_EQ(layout.sensor.size.x, layout.replay.size.x);
+  EXPECT_GT(layout.sensor.size.x, 0.0f);
+  EXPECT_FLOAT_EQ(layout.sensor.position.x + layout.sensor.size.x, origin.x + size.x);
+  EXPECT_FLOAT_EQ(layout.sensor.position.y, origin.y);
+  EXPECT_GT(layout.sensor.size.y, 0.0f);
+  EXPECT_GT(layout.replay.size.y, 0.0f);
+  EXPECT_LE(layout.sensor.position.y + layout.sensor.size.y, layout.replay.position.y);
+  EXPECT_FLOAT_EQ(layout.replay.position.y + layout.replay.size.y, origin.y + size.y);
+}
+
+TEST(GuiPanelLayoutTests, DpiScalingPreservesSceneSpaceInNarrowWindows) {
+  const glm::vec2 origin{45.0f, 17.0f};
+  const glm::vec2 normalSize{1050.0f, 620.0f};
+  const auto standard = container::ui::buildGuiWorkspaceLayout(origin, normalSize, 1.0f, true, true);
+  const auto scaled = container::ui::buildGuiWorkspaceLayout(origin, normalSize, 2.0f, true, true);
+  EXPECT_GT(scaled.sensor.size.x, standard.sensor.size.x);
+
+  const glm::vec2 narrowSize{300.0f, 160.0f};
+  const auto narrow = container::ui::buildGuiWorkspaceLayout(origin, narrowSize, 2.0f, true, true);
+  EXPECT_EQ(narrow.center.position, origin);
+  EXPECT_GT(narrow.center.size.x, 0.0f);
+  EXPECT_GT(narrow.sensor.size.x, 0.0f);
+  EXPECT_LE(narrow.center.position.x + narrow.center.size.x, narrow.sensor.position.x);
+  EXPECT_FLOAT_EQ(narrow.sensor.position.x, narrow.replay.position.x);
+  EXPECT_FLOAT_EQ(narrow.sensor.position.x + narrow.sensor.size.x, origin.x + narrowSize.x);
+  EXPECT_GE(narrow.sensor.position.y, origin.y);
+  EXPECT_GT(narrow.sensor.size.y, 0.0f);
+  EXPECT_GT(narrow.replay.size.y, 0.0f);
+  EXPECT_LE(narrow.sensor.position.y + narrow.sensor.size.y, narrow.replay.position.y);
+  EXPECT_FLOAT_EQ(narrow.replay.position.y + narrow.replay.size.y, origin.y + narrowSize.y);
+
+  const auto tiny = container::ui::buildGuiWorkspaceLayout(origin, {1.0f, 1.0f}, 2.0f, true, true);
+  for (const auto& panel : std::array{tiny.center, tiny.sensor, tiny.replay}) {
+    EXPECT_TRUE(std::isfinite(panel.position.x) && std::isfinite(panel.position.y));
+    EXPECT_GE(panel.size.x, 0.0f);
+    EXPECT_GE(panel.size.y, 0.0f);
+    EXPECT_LE(panel.size.x, 1.0f);
+    EXPECT_LE(panel.size.y, 1.0f);
+  }
 }
 
 TEST_F(SceneControlsWidgetsTests, HierarchyFinalNodeIsReachableAndSelectable) {

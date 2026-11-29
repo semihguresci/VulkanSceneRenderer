@@ -264,9 +264,10 @@ same, it keeps the existing FSR history. An optional `--resize-reference`
 run checks that a hardware ray-traced viewport renders at native extent and
 that FSR returns on switching back to raster.
 
-The window captures compare the opaque Scene Controls title across Native,
-Quality and Performance at the same display extent. The paired viewport-only
-PNGs check that the title comes from presentation composition. Separately,
+The window captures compare glyphs from the shared File, Edit, View, and Render
+menus across Native, Quality, and Performance at the same display extent. The
+paired viewport-only PNGs check that these glyphs come from presentation
+composition. Separately,
 two glTF cases enable extended PBR for the first time with FSR active, through
 a material edit and a scene merge. Both then resize and switch modes while
 the auxiliary pass remains active. Before the fix, starting either transaction
@@ -279,8 +280,8 @@ synchronization validation enabled. The format-only BGRA8 sRGB to UNORM
 transition preserved the FSR epoch in both raster paths. At the resized
 extents, aligned images differed from native by at most 2.958 mean absolute
 RGB levels on the 0–255 scale. Vertically flipped controls differed by at
-least 29.455. All 198 opaque title pixels matched their native controls in
-each of the three UI comparisons.
+least 29.455. In that run, all 198 opaque pixels in the previous title-bar
+fixture matched their native controls in each of the three UI comparisons.
 
 | Display and mode | Render extent | Median deferred graphics time | Median forward graphics time | Engine temporal images |
 | --- | --- | ---: | ---: | ---: |

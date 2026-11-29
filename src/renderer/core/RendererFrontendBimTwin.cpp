@@ -107,6 +107,33 @@ ImU32 alarmColor(const robotics::TwinOperatorAlarm& alarm) {
   return infoColor;
 }
 
+void drawTwinOverlayKey() {
+  struct LegendEntry {
+    ImU32 color;
+    const char* label;
+  };
+  constexpr std::array legend{
+      LegendEntry{plannedColor, "Planned path"},
+      LegendEntry{observedColor, "Observed path"},
+      LegendEntry{robotColor, "Robot pose"},
+      LegendEntry{assetColor, "BIM asset"},
+      LegendEntry{frustumColor, "Camera frustum"},
+      LegendEntry{occupancyColor, "Occupied cells"},
+      LegendEntry{contactColor, "Collision contact"},
+  };
+  const float lineHeight = ImGui::GetTextLineHeight();
+  ImDrawList* draw = ImGui::GetWindowDrawList();
+  for (const auto& entry : legend) {
+    const ImVec2 position = ImGui::GetCursorScreenPos();
+    const float centerY = position.y + lineHeight * 0.5f;
+    draw->AddLine({position.x, centerY}, {position.x + lineHeight, centerY},
+                  entry.color, 3.0f);
+    ImGui::Dummy({lineHeight, lineHeight});
+    ImGui::SameLine();
+    ImGui::TextUnformatted(entry.label);
+  }
+}
+
 void drawTrackState(const robotics::TwinTrackSample& track, bool assetResolved) {
   if (const auto* sensor = std::get_if<robotics::TwinSensorStatus>(&track.event.payload)) {
     ImGui::TextUnformatted(sensor->state.c_str());
@@ -347,25 +374,89 @@ std::optional<glm::dvec3> RendererFrontend::bimTwinAssetPosition(std::string_vie
   return (minimum + maximum) * 0.5;
 }
 
-void RendererFrontend::drawBimTwinReplay() {
+void RendererFrontend::drawLiveRobotPose(glm::dvec3 position, double yaw,
+                                        const robotics::TwinSensorFrustum* camera) {
+  refreshCameraData();
+  const auto& viewport = *ImGui::GetMainViewport();
+  const glm::dmat4 viewProjection(buffers_.cameraData.unjitteredViewProj);
+  auto* overlay = ImGui::GetBackgroundDrawList();
+  const auto segment = [&](glm::dvec3 a, glm::dvec3 b, ImU32 color, float width) {
+    const auto start = bimTwinRendererPosition(a), end = bimTwinRendererPosition(b);
+    if (start && end) {
+      const auto line = projectSegment(viewport, viewProjection * glm::dvec4(*start, 1.0),
+                                        viewProjection * glm::dvec4(*end, 1.0));
+      if (line) overlay->AddLine((*line)[0], (*line)[1], color, width);
+    }
+  };
+  if (camera) {
+    const auto corners = robotics::twinFrustumCorners(*camera);
+    for (size_t index = 0; index < 4; ++index) {
+      const size_t next = (index + 1) % 4;
+      segment(corners[index], corners[next], frustumColor, 2.0f);
+      segment(corners[index + 4], corners[next + 4], frustumColor, 2.0f);
+      segment(corners[index], corners[index + 4], frustumColor, 2.0f);
+    }
+  }
+  const auto direction = glm::dvec3(std::cos(yaw), std::sin(yaw), 0.0);
+  segment(position, position + direction * 0.45, markerBorder, 5.0f);
+  segment(position, position + direction * 0.45, robotColor, 2.5f);
+  if (const auto world = bimTwinRendererPosition(position)) {
+    if (const auto screen = projectPoint(viewProjection, viewport, *world)) {
+      overlay->AddCircleFilled(*screen, 7.0f, markerBorder);
+      overlay->AddCircleFilled(*screen, 5.0f, robotColor);
+      const ImVec2 textPosition{screen->x + 12.f, screen->y + 6.f};
+      const auto labelSize = ImGui::CalcTextSize("Robot");
+      overlay->AddRectFilled({textPosition.x - 4.f, textPosition.y - 2.f},
+                             {textPosition.x + labelSize.x + 4.f, textPosition.y + labelSize.y + 2.f},
+                             markerBorder, 3.f);
+      overlay->AddText(textPosition, robotColor, "Robot");
+    }
+  }
+}
+
+void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
   if (!bimTwin_)
     return;
   auto& state = *bimTwin_;
   const auto& replay = *state.replay;
-  const auto* viewport = ImGui::GetMainViewport();
-  ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + 12.0f,
-                                viewport->WorkPos.y + viewport->WorkSize.y - 12.0f),
-                          ImGuiCond_FirstUseEver, ImVec2(0, 1));
-  ImGui::SetNextWindowSize(ImVec2(std::min(460.0f, viewport->WorkSize.x * 0.49f),
-                                  std::min(280.0f, viewport->WorkSize.y * 0.43f)),
-                           ImGuiCond_FirstUseEver);
-  if (ImGui::Begin("BIM Twin Replay")) {
+  const auto& style = ImGui::GetStyle();
+  const float scale = style.FontScaleDpi;
+  const bool hasPanel = panel.size.x > 0.0f && panel.size.y > 0.0f;
+  if (hasPanel && subs_.guiManager->beginWorkspacePanel("BIM Twin Replay", panel)) {
+    ImGui::PushFont(nullptr, style.FontSizeBase * 1.18f);
+    ImGui::TextUnformatted("BIM Twin Replay");
+    ImGui::PopFont();
     if (!state.sourceError.empty()) {
-      ImGui::TextWrapped("Replay paused. %s.", state.sourceError.c_str());
+      ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(warningColor), "Replay paused");
+      ImGui::TextWrapped("%s", state.sourceError.c_str());
     } else {
       const auto first = replay.firstTimestamp();
       const auto last = replay.lastTimestamp();
-      if (!svc_.config.bimTwinFollowPath.empty()) {
+      const bool canFollow = !svc_.config.bimTwinFollowPath.empty();
+      const float toolbarWidth = ImGui::GetContentRegionAvail().x;
+      const float transportWidth = ImGui::CalcTextSize("Pause").x +
+                                   ImGui::CalcTextSize("Reset").x +
+                                   4.0f * style.FramePadding.x + style.ItemSpacing.x;
+      const float followWidth = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x +
+                                ImGui::CalcTextSize("Follow latest").x;
+
+      ImGui::BeginDisabled(first == last || state.followLatest);
+      if (ImGui::Button(state.playing ? "Pause###TwinPlayback" : "Play###TwinPlayback")) {
+        if (!state.playing && state.sample.timestampNanoseconds == last)
+          state.sample = replay.sample(first);
+        state.playing = !state.playing;
+      }
+      if (transportWidth <= toolbarWidth)
+        ImGui::SameLine();
+      if (ImGui::Button("Reset")) {
+        state.sample = replay.sample(first);
+        state.playing = false;
+      }
+      ImGui::EndDisabled();
+
+      if (canFollow) {
+        if (transportWidth + style.ItemSpacing.x + followWidth <= toolbarWidth)
+          ImGui::SameLine();
         if (ImGui::Checkbox("Follow latest", &state.followLatest) && state.followLatest) {
           state.playing = false;
           state.sample = replay.sample(last);
@@ -373,20 +464,14 @@ void RendererFrontend::drawBimTwinReplay() {
         if (!state.followError.empty())
           ImGui::TextWrapped("Keeping the previous snapshot. %s", state.followError.c_str());
       }
-      ImGui::BeginDisabled(first == last || state.followLatest);
-      if (ImGui::Button(state.playing ? "Pause" : "Play")) {
-        if (!state.playing && state.sample.timestampNanoseconds == last)
-          state.sample = replay.sample(first);
-        state.playing = !state.playing;
-      }
-      ImGui::SameLine();
-      if (ImGui::Button("Reset")) {
-        state.sample = replay.sample(first);
-        state.playing = false;
-      }
+
       const double zero = 0.0;
       const double duration = double(last - first) / nanosecondsPerSecond;
       double elapsed = double(state.sample.timestampNanoseconds - first) / nanosecondsPerSecond;
+      ImGui::TextUnformatted("Timeline");
+      ImGui::SameLine();
+      ImGui::TextDisabled("%.3f s total", duration);
+      ImGui::BeginDisabled(first == last || state.followLatest);
       ImGui::SetNextItemWidth(-1.0f);
       if (ImGui::SliderScalar("##TwinTime", ImGuiDataType_Double, &elapsed, &zero, &duration,
                               "%.3f s", ImGuiSliderFlags_NoInput)) {
@@ -396,65 +481,75 @@ void RendererFrontend::drawBimTwinReplay() {
         state.playing = false;
       }
       ImGui::EndDisabled();
-      ImGui::Text("Clock: %s", replay.recording().clockId.c_str());
-      ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(plannedColor), "Planned");
-      ImGui::SameLine();
-      ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(observedColor), "Observed");
-      ImGui::SameLine();
-      ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(assetColor), "BIM asset");
-      if (std::ranges::any_of(state.sample.tracks, [](const auto& track) {
-            return std::holds_alternative<robotics::TwinSensorFrustum>(track.event.payload);
-          })) {
+      ImGui::TextDisabled("Clock  %s", replay.recording().clockId.c_str());
+      ImGui::SetItemTooltip("%s", replay.recording().clockId.c_str());
+
+      ImGui::Separator();
+      ImGui::AlignTextToFramePadding();
+      ImGui::Text("Tracks (%zu)", state.sample.tracks.size());
+      const float keyWidth = ImGui::CalcTextSize("Overlay key").x + 2.0f * style.FramePadding.x;
+      if (toolbarWidth >= ImGui::GetItemRectSize().x + style.ItemSpacing.x + keyWidth)
         ImGui::SameLine();
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(frustumColor), "Camera");
+      if (ImGui::SmallButton("Overlay key"))
+        ImGui::OpenPopup("BIM overlay key");
+      if (ImGui::BeginPopup("BIM overlay key")) {
+        drawTwinOverlayKey();
+        ImGui::EndPopup();
       }
-      if (std::ranges::any_of(state.sample.tracks, [](const auto& track) {
-            return std::holds_alternative<robotics::TwinOccupancyGrid>(track.event.payload);
-          })) {
-        ImGui::SameLine();
-        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(occupancyColor), "Occupied");
-      }
-      if (state.sample.tracks.empty())
+
+      if (state.sample.tracks.empty()) {
         ImGui::TextDisabled("No observations at this time");
-      const ImVec2 tableSize(0.0f, std::max(55.0f, ImGui::GetContentRegionAvail().y));
-      if (ImGui::BeginTable("TwinTracks", 3,
-                           ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_ScrollY,
-                           tableSize)) {
-        ImGui::TableSetupColumn("Track");
-        ImGui::TableSetupColumn("State");
-        ImGui::TableSetupColumn("Age");
-        ImGui::TableHeadersRow();
-        ImGuiListClipper clipper;
-        clipper.Begin(static_cast<int>(state.sample.tracks.size()));
-        while (clipper.Step()) {
-          for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
-            const auto& track = state.sample.tracks[static_cast<size_t>(row)];
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            if (const auto* task = std::get_if<robotics::TwinTaskStatus>(&track.event.payload))
-              ImGui::Text("Task / %s", task->taskId.c_str());
-            else if (const auto* alarm = std::get_if<robotics::TwinOperatorAlarm>(&track.event.payload))
-              ImGui::Text("Alarm / %s", alarm->alarmId.c_str());
-            else
-              ImGui::TextUnformatted(trackStyle(track.event.payload).label);
-            if (ImGui::IsItemHovered())
-              ImGui::SetTooltip("%s\nSource: %s", track.event.entityId.c_str(), track.event.source.c_str());
-            ImGui::TableSetColumnIndex(1);
-            drawTrackState(track, !std::holds_alternative<robotics::TwinAssetState>(track.event.payload) ||
-                                    bimTwinAssetPosition(track.event.entityId).has_value());
-            ImGui::TableSetColumnIndex(2);
-            const auto age = state.sample.timestampNanoseconds - track.event.timestampNanoseconds;
-            ImGui::Text("%.3f s%s", double(age) / nanosecondsPerSecond, track.stale ? " (stale)" : "");
+      } else {
+        const ImVec2 tableSize(0.0f, std::max(55.0f * scale, ImGui::GetContentRegionAvail().y));
+        constexpr ImGuiTableFlags tableFlags = ImGuiTableFlags_RowBg |
+            ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp |
+            ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable;
+        if (ImGui::BeginTable("TwinTracks", 3, tableFlags, tableSize)) {
+          ImGui::TableSetupColumn("Track", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+          ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+          ImGui::TableSetupColumn("Age", ImGuiTableColumnFlags_WidthFixed,
+                                  ImGui::CalcTextSize("0.000 s (stale)").x);
+          ImGui::TableSetupScrollFreeze(0, 1);
+          ImGui::TableHeadersRow();
+          ImGuiListClipper clipper;
+          clipper.Begin(static_cast<int>(state.sample.tracks.size()));
+          while (clipper.Step()) {
+            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+              const auto& track = state.sample.tracks[static_cast<size_t>(row)];
+              ImGui::TableNextRow();
+              ImGui::TableSetColumnIndex(0);
+              if (const auto* task = std::get_if<robotics::TwinTaskStatus>(&track.event.payload))
+                ImGui::Text("Task / %s", task->taskId.c_str());
+              else if (const auto* alarm = std::get_if<robotics::TwinOperatorAlarm>(&track.event.payload))
+                ImGui::Text("Alarm / %s", alarm->alarmId.c_str());
+              else
+                ImGui::TextUnformatted(trackStyle(track.event.payload).label);
+              ImGui::SetItemTooltip("%s\nSource: %s", track.event.entityId.c_str(), track.event.source.c_str());
+
+              ImGui::TableSetColumnIndex(1);
+              drawTrackState(track, !std::holds_alternative<robotics::TwinAssetState>(track.event.payload) ||
+                                        bimTwinAssetPosition(track.event.entityId).has_value());
+
+              ImGui::TableSetColumnIndex(2);
+              const double age = double(state.sample.timestampNanoseconds - track.event.timestampNanoseconds) /
+                                 nanosecondsPerSecond;
+              if (track.stale)
+                ImGui::TextDisabled("%.3f s (stale)", age);
+              else
+                ImGui::Text("%.3f s", age);
+            }
           }
+          ImGui::EndTable();
         }
-        ImGui::EndTable();
       }
     }
   }
-  ImGui::End();
+  if (hasPanel)
+    ImGui::End();
 
   if (!state.sourceError.empty() || !subs_.guiManager->editorOverlaysEnabled())
     return;
+  const auto* viewport = ImGui::GetMainViewport();
   refreshCameraData();
   const glm::dmat4 viewProjection(buffers_.cameraData.unjitteredViewProj);
   auto* overlay = ImGui::GetBackgroundDrawList();

@@ -778,6 +778,16 @@ struct GuiPanelBounds {
   glm::vec2 size{};
 };
 
+struct GuiWorkspaceLayout {
+  GuiPanelBounds center{};
+  GuiPanelBounds sensor{};
+  GuiPanelBounds replay{};
+};
+
+[[nodiscard]] GuiWorkspaceLayout buildGuiWorkspaceLayout(
+    glm::vec2 workPosition, glm::vec2 workSize, float scale,
+    bool showSensors, bool showReplay);
+
 // Keeps restored/resized floating panels inside the current viewport, even
 // after switching from a large monitor to a smaller render window.
 [[nodiscard]] GuiPanelBounds constrainGuiPanelToWorkArea(
@@ -964,12 +974,20 @@ public:
       const std::function<void(ViewportNavigationStyle)> &setNavigationStyle,
       const std::function<void(bool)> &setTransformSnapEnabled);
 
+  void drawEditorStatusBar();
+
+  [[nodiscard]] GuiWorkspaceLayout workspaceLayout(bool showSensors,
+                                                   bool showReplay) const;
+  [[nodiscard]] bool beginWorkspacePanel(const char *name,
+                                         const GuiPanelBounds &panel) const;
+
   void drawViewportNavigationOverlay(
       const ViewportNavigationState &state,
       const std::function<void(CameraViewPreset)> &setViewPreset,
       const std::function<void(float, float)> &freeRotate,
       const std::function<void(float, float)> &panView,
-      const std::function<void()> &toggleProjectionMode);
+      const std::function<void()> &toggleProjectionMode,
+      float rightInset = 0.0f);
 
   void drawSceneControls(
       const container::scene::SceneGraph &sceneGraph,
@@ -1003,7 +1021,9 @@ public:
           &applyMeshTransform,
       const std::function<void(uint32_t, bool)> &setSceneNodeSelectable = {},
       const std::function<void(uint32_t, bool)> &setSceneNodeHoverable = {},
-      const GltfInspectorSource& gltfSource = {});
+      const GltfInspectorSource& gltfSource = {},
+      std::string_view activeModelPath = {}, bool showSensors = false,
+      bool showReplay = false);
 
   // Widget-only entry point; caller owns the current ImGui frame/window.
   // The transform snapshot belongs to selectedNode; picker changes wait for
@@ -1445,7 +1465,7 @@ private:
   bool temporalResetRequested_{false};
   void ensureInitialized() const;
   void discoverSampleModels();
-  void drawRendererTelemetryWindow();
+  void drawRendererTelemetryWindow(const GuiPanelBounds &workArea);
   void drawDdgiControls();
   void drawDdgiRoomPlanControls();
   void drawBimHardClashPanel(const BimInspectionState &inspection);
@@ -1567,6 +1587,7 @@ private:
   std::optional<container::renderer::RenderTechniqueId>
       pendingRenderEngineChange_{};
   std::optional<ModelLoadRequest> pendingModelLoadRequest_{};
+  std::optional<bool> sceneControlsVisible_;
   GuiRenderTechniqueDebugState renderTechniqueDebugState_{};
   PhysicsPanelState physicsPanelState_{};
   PhysicsPanelOptions physicsPanelOptions_{};
