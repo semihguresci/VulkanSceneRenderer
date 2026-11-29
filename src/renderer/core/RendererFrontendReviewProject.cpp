@@ -1,0 +1,667 @@
+#include "Container/renderer/core/RendererFrontend.h"
+
+#include "Container/app/AppConfig.h"
+#include "Container/renderer/bim/BimManager.h"
+#include "Container/renderer/lighting/DdgiManager.h"
+#include "Container/renderer/platform/VulkanContextInitializer.h"
+#include "Container/renderer/scene/SceneController.h"
+#include "Container/utility/BcfViewpoint.h"
+#include "Container/utility/GuiManager.h"
+#include "Container/utility/Platform.h"
+#include "Container/utility/ReviewProject.h"
+#include "Container/utility/SceneManager.h"
+#include "Container/utility/SwapChainManager.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <limits>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <utility>
+
+namespace container::renderer {
+namespace {
+
+using container::util::ReviewProjectSource;
+using SourceKind = util::ReviewProjectSourceKind;
+using InspectionStatus = util::ReviewProjectSourceStatus;
+using UiStatus = ui::ReviewProjectSourceStatus;
+
+std::string LowerExtension(const std::filesystem::path& path) {
+  auto extension = util::pathToUtf8(path.extension());
+  std::ranges::transform(extension, extension.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return extension;
+}
+
+bool IsProjectSourceFormat(SourceKind kind, const std::filesystem::path& path) {
+  const auto extension = LowerExtension(path);
+  return kind == SourceKind::PrimaryGltf ? extension == ".gltf" || extension == ".glb"
+                                         : extension == ".ifc" || extension == ".bim";
+}
+
+bool RepresentableAsFloat(double value) {
+  return std::isfinite(value) && std::abs(value) <= std::numeric_limits<float>::max();
+}
+
+std::string SourceLabel(const ReviewProjectSource& source) {
+  return util::pathToUtf8(source.path.filename());
+}
+
+UiStatus UiSourceStatus(InspectionStatus status) {
+  switch (status) {
+    case InspectionStatus::Identical: return UiStatus::Pending;
+    case InspectionStatus::Missing: return UiStatus::Missing;
+    case InspectionStatus::Changed: return UiStatus::Changed;
+    case InspectionStatus::Unreadable: return UiStatus::Failed;
+  }
+  return UiStatus::Failed;
+}
+
+std::string_view StatusLabel(UiStatus status) {
+  switch (status) {
+    case UiStatus::Ready: return "ready";
+    case UiStatus::Missing: return "missing";
+    case UiStatus::Changed: return "changed";
+    case UiStatus::Unsupported: return "unsupported";
+    case UiStatus::Failed: return "failed";
+    case UiStatus::Pending: return "pending";
+  }
+  return "failed";
+}
+
+std::optional<uint32_t> AuthoredIndex(int32_t index) {
+  return index < 0 ? std::nullopt : std::optional{static_cast<uint32_t>(index)};
+}
+
+std::optional<uint32_t> AuthoredNode(const scene::SceneGraph& graph, const scene::SceneNode& node) {
+  const auto* owner = graph.getNode(node.meshOwnerGraphNode);
+  return AuthoredIndex(owner ? owner->sourceNodeIndex : node.sourceNodeIndex);
+}
+
+bool HasSavedGltfScene(const ReviewProjectSource& source, const geometry::GltfLoadResult& gltf) {
+  return !source.gltfScene || *source.gltfScene < std::max(size_t{1}, gltf.gltfModel.scenes.size());
+}
+
+void SetGltfInventory(ReviewProjectSource& source, const geometry::GltfSourceInventory& inventory) {
+  source.fingerprint = inventory.primary;
+  source.dependencies.clear();
+  source.dependencies.reserve(inventory.dependencies.size());
+  for (const auto& dependency : inventory.dependencies)
+    source.dependencies.push_back({dependency.relativePath, dependency.fingerprint});
+}
+
+void ClearViewSelection(ui::ViewpointSnapshotState& view) {
+  view.selectedMeshNode = scene::SceneGraph::kInvalidNode;
+  view.selectedBimObjectIndex = std::numeric_limits<uint32_t>::max();
+  view.selectedBimGuid.clear();
+  view.selectedBimSourceId.clear();
+  view.selectedBimType.clear();
+  view.additionalBimSelections.clear();
+}
+
+} // namespace
+
+struct RendererFrontend::PreparedReviewProjectSource {
+  ReviewProjectSource source;
+  std::optional<geometry::GltfLoadResult> gltf;
+  std::optional<BimManager::PreparedScene> bim;
+};
+
+struct RendererFrontend::ReviewProjectSession {
+  std::filesystem::path path;
+  util::ReviewProject project;
+  std::vector<ui::ReviewProjectSourceRow> rows;
+  std::optional<ui::ReviewProjectRelinkUiState> relink;
+  std::optional<PreparedReviewProjectSource> candidate;
+  std::string diagnostic;
+  bool unresolvedSelection{false};
+  bool recoveryFailed{false};
+  std::vector<std::string> unavailableAnnotations;
+
+  [[nodiscard]] std::vector<std::string> unresolvedReferences() const {
+    auto references = unavailableAnnotations;
+    if (unresolvedSelection && project.selection)
+      references.push_back("Saved selection · " + project.selection->sourceKey +
+                           " · original object or revision unavailable");
+    return references;
+  }
+
+  void refreshAnnotations() {
+    unavailableAnnotations.clear();
+    for (const auto& annotation : project.annotationPaths) {
+      std::error_code error;
+      if (!std::filesystem::is_regular_file(annotation, error))
+        unavailableAnnotations.push_back("Annotation file · " + util::pathToUtf8(annotation));
+    }
+  }
+};
+
+RendererFrontend::PreparedReviewProjectSource RendererFrontend::prepareReviewProjectSource(
+    const ReviewProjectSource& source, const std::filesystem::path& candidate) const {
+  if (!IsProjectSourceFormat(source.kind, candidate))
+    throw std::runtime_error("Choose an IFC or BIM file for BIM, or a glTF or GLB file for the primary source.");
+  if (!std::isfinite(source.importScale) || source.importScale < 0.001 || source.importScale > 1000.0)
+    throw std::runtime_error("The source import scale is outside the supported range.");
+  const float scale = static_cast<float>(source.importScale);
+  if (!std::ranges::all_of(source.placementTranslation, RepresentableAsFloat) ||
+      (source.placementMatrix && !std::ranges::all_of(*source.placementMatrix, RepresentableAsFloat)))
+    throw std::runtime_error("The source placement exceeds the renderer coordinate range.");
+
+  PreparedReviewProjectSource prepared{.source = source};
+  prepared.source.path = candidate;
+  const auto path = util::pathToUtf8(candidate);
+  if (source.kind == SourceKind::PrimaryGltf) {
+    prepared.gltf = scene::SceneManager::prepareGltfModel(path, std::numeric_limits<uintmax_t>::max(),
+        svc_.config.experimentalGltfLinkedAssets, false, svc_.config.experimentalGltfMaterials,
+        svc_.ctx.deviceWrapper->opacityMicromapsEnabled());
+    if (!prepared.gltf->sourceInventory)
+      throw std::runtime_error("The loader could not verify the primary glTF source and its dependencies.");
+    SetGltfInventory(prepared.source, *prepared.gltf->sourceInventory);
+  } else {
+    prepared.bim = BimManager::prepareScene(path, scale, {}, {}, {}, {},
+        svc_.config.geometryLodErrorPixels > 0.0f, svc_.config.assetCacheDirectory);
+    if (prepared.bim->sourceLayerFingerprints.size() != 1)
+      throw std::runtime_error("The loader could not verify a single BIM source file.");
+    prepared.source.fingerprint = prepared.bim->sourceLayerFingerprints.front();
+    prepared.source.dependencies.clear();
+  }
+  if (util::InspectReviewProjectSource(prepared.source).status != InspectionStatus::Identical)
+    throw std::runtime_error("The files on disk differ from the bytes prepared for this source.");
+  return prepared;
+}
+
+ReviewProjectSource RendererFrontend::captureReviewProjectSource(bool bim) const {
+  ReviewProjectSource source;
+  source.key = bim ? "bim" : "primary";
+  source.kind = bim ? SourceKind::BimModel : SourceKind::PrimaryGltf;
+  if (bim) {
+    const auto& manager = *subs_.bimManager;
+    source.path = manager.loadedSourcePath();
+    source.importScale = activeAuxiliaryImportScale_;
+    const auto fingerprints = manager.modelSourceFingerprints();
+    if (fingerprints.size() != 1 || !IsProjectSourceFormat(source.kind, source.path))
+      throw std::runtime_error("Save Project needs a verified IFC or BIM source file.");
+    source.fingerprint = fingerprints.front();
+    const auto units = manager.modelUnitMetadata();
+    if (units.hasMetersPerUnit && std::isfinite(units.metersPerUnit) && units.metersPerUnit > 0.0)
+      source.metresPerSourceUnit = units.metersPerUnit;
+    const auto translation = manager.rootTranslation();
+    source.placementTranslation = {translation.x, translation.y, translation.z};
+  } else {
+    const auto& manager = *subs_.sceneManager;
+    const auto* inventory = manager.projectSourceInventory();
+    if (!inventory)
+      throw std::runtime_error("Export the edited glTF scene and open the saved asset before adding it to a project.");
+    source.path = std::filesystem::absolute(manager.loadedPrimarySourcePath()).lexically_normal();
+    source.importScale = activePrimaryImportScale_;
+    source.metresPerSourceUnit = 1.0;
+    source.gltfScene = static_cast<uint32_t>(manager.selectedScene());
+    SetGltfInventory(source, *inventory);
+    if (const auto* root = sceneGraph_.getNode(sceneState_.rootNode)) {
+      auto& matrix = source.placementMatrix.emplace();
+      for (int column = 0; column < 4; ++column)
+        for (int row = 0; row < 4; ++row)
+          matrix[4 * column + row] = root->localTransform[column][row];
+    }
+  }
+  return source;
+}
+
+void RendererFrontend::installReviewPrimarySource(PreparedReviewProjectSource* candidate) {
+  const auto path = candidate ? util::pathToUtf8(candidate->source.path) : std::string{};
+  const auto scale = candidate ? static_cast<float>(candidate->source.importScale) : 1.0f;
+  if (!replaceSceneModel(path, scale, candidate ? &*candidate->gltf : nullptr))
+    throw std::runtime_error("Could not install the project primary source.");
+  if (!candidate) return;
+  if (const auto scene = candidate->source.gltfScene;
+      scene && *scene < subs_.sceneManager->sceneCatalog().entries.size() &&
+      *scene != subs_.sceneManager->selectedScene())
+    selectGltfScene(*scene);
+  glm::mat4 transform(1.0f);
+  const auto& offset = candidate->source.placementTranslation;
+  if (const auto& placement = candidate->source.placementMatrix) {
+    for (int column = 0; column < 4; ++column)
+      for (int row = 0; row < 4; ++row)
+        transform[column][row] = static_cast<float>((*placement)[4 * column + row]);
+  } else {
+    transform[3] = glm::vec4(offset[0], offset[1], offset[2], 1.0f);
+  }
+  if (sceneGraph_.getNode(sceneState_.rootNode)) {
+    sceneGraph_.setLocalTransform(sceneState_.rootNode, transform);
+    sceneGraph_.updateWorldTransforms();
+    subs_.sceneController->syncObjectDataFromSceneGraph(false);
+    updateAllObjectBuffers();
+  }
+}
+
+void RendererFrontend::installReviewBimSource(PreparedReviewProjectSource& prepared) {
+  auto modelPath = util::pathToUtf8(prepared.source.path);
+  if (subs_.ddgiManager) subs_.ddgiManager->synchronizeAsync();
+  if (vkDeviceWaitIdle(svc_.ctx.deviceWrapper->device()) != VK_SUCCESS)
+    throw std::runtime_error("Could not retire the previous review scene's GPU work.");
+  auto candidate = std::make_unique<BimManager>(svc_.ctx.deviceWrapper,
+      svc_.allocationManager, svc_.pipelineManager);
+  candidate->resizeObjectFrames(static_cast<uint32_t>(svc_.swapChainManager.imageCount()));
+  candidate->createMeshletResidencyResources(util::executableDirectory());
+  auto publishDescriptors = [&](const BimManager* manager) {
+    // BIM registration can replace shared material buffers even when the primary
+    // geometry stays active. All sets must reference the current table.
+    publishSceneObjectDescriptors();
+    if (manager && manager->hasScene())
+      subs_.sceneManager->updateAuxiliaryDescriptorSets(buffers_.cameras, manager->objectBuffers());
+  };
+  try {
+    candidate->loadPreparedScene(std::move(*prepared.bim), *subs_.sceneManager);
+    if (!candidate->hasScene()) throw std::runtime_error("The BIM source has no drawable scene.");
+    const auto& translation = prepared.source.placementTranslation;
+    candidate->setRootTranslation(glm::vec3(translation[0], translation[1], translation[2]));
+    publishDescriptors(candidate.get());
+  } catch (...) {
+    publishDescriptors(subs_.bimManager.get());
+    throw;
+  }
+  const float previousScale = activeAuxiliaryImportScale_;
+  subs_.bimManager.swap(candidate);
+  activeAuxiliaryModelPath_.swap(modelPath);
+  activeAuxiliaryImportScale_ = static_cast<float>(prepared.source.importScale);
+  try {
+    syncSceneProviders();
+  } catch (...) {
+    subs_.bimManager.swap(candidate);
+    activeAuxiliaryModelPath_.swap(modelPath);
+    activeAuxiliaryImportScale_ = previousScale;
+    publishDescriptors(subs_.bimManager.get());
+    syncSceneProviders();
+    throw;
+  }
+  setBimViewpointVisibility(nullptr);
+  selectedBimObjectIndex_ = std::numeric_limits<uint32_t>::max();
+  selectedBimDrawCommands_.clear();
+  selectedBimNativePointDrawCommands_.clear();
+  selectedBimNativeCurveDrawCommands_.clear();
+  clearMeasurementCandidate();
+  synchronizeSurfaceSelection();
+  invalidateDepthVisibilityFrames();
+}
+
+void RendererFrontend::openReviewProject(const std::filesystem::path& path) {
+  auto incoming = std::make_shared<ReviewProjectSession>();
+  incoming->path = std::filesystem::absolute(path).lexically_normal();
+  incoming->project = util::LoadReviewProject(incoming->path);
+  if (!ui::bcf::ImportVisualizationInfo(incoming->project.viewpointStateXml))
+    throw std::runtime_error("The project contains an invalid editor viewpoint.");
+
+  std::optional<PreparedReviewProjectSource> primary;
+  std::optional<PreparedReviewProjectSource> bim;
+  bool sawPrimary = false;
+  bool sawBim = false;
+  for (const auto& source : incoming->project.sources) {
+    auto& row = incoming->rows.emplace_back(source.key, SourceLabel(source), util::pathToUtf8(source.path));
+    const bool auxiliary = source.kind == SourceKind::BimModel;
+    auto& seen = auxiliary ? sawBim : sawPrimary;
+    if (std::exchange(seen, true)) {
+      row.status = UiStatus::Unsupported;
+      row.diagnostic = "This renderer has one primary and one BIM source slot.";
+      continue;
+    }
+    const auto inspected = util::InspectReviewProjectSource(source);
+    row.status = UiSourceStatus(inspected.status);
+    row.diagnostic = inspected.message;
+    if (inspected.status != InspectionStatus::Identical) continue;
+    if (!IsProjectSourceFormat(source.kind, source.path)) {
+      row.status = UiStatus::Unsupported;
+      row.diagnostic = "This source format cannot be opened in a review project.";
+      continue;
+    }
+    try {
+      auto prepared = prepareReviewProjectSource(source, source.path);
+      if (util::ReviewProjectSourceRevision(prepared.source) != util::ReviewProjectSourceRevision(source)) {
+        row.status = UiStatus::Changed;
+        row.diagnostic = "The imported source inventory differs from the saved revision.";
+        continue;
+      }
+      if (prepared.gltf && !HasSavedGltfScene(source, *prepared.gltf))
+        throw std::runtime_error("The saved glTF scene is unavailable.");
+      (auxiliary ? bim : primary).emplace(std::move(prepared));
+    } catch (const std::exception& error) {
+      row.status = UiStatus::Failed;
+      row.diagnostic = error.what();
+    }
+  }
+
+  installReviewPrimarySource(primary ? &*primary : nullptr);
+  reviewProject_ = std::move(incoming);
+  if (primary) {
+    const auto row = std::ranges::find(reviewProject_->rows, primary->source.key, &ui::ReviewProjectSourceRow::key);
+    row->status = UiStatus::Ready;
+    row->diagnostic.clear();
+  }
+  if (bim) {
+    const auto row = std::ranges::find(reviewProject_->rows, bim->source.key, &ui::ReviewProjectSourceRow::key);
+    try {
+      installReviewBimSource(*bim);
+      row->status = UiStatus::Ready;
+      row->diagnostic.clear();
+    } catch (const std::exception& error) {
+      row->status = UiStatus::Failed;
+      row->diagnostic = error.what();
+    }
+  }
+  reviewProject_->diagnostic = "Opened review project";
+  reviewProject_->refreshAnnotations();
+  restoreReviewProjectView();
+}
+
+void RendererFrontend::restoreReviewProjectView() {
+  auto& session = *reviewProject_;
+  auto view = ui::bcf::ImportVisualizationInfo(session.project.viewpointStateXml);
+  if (!view) throw std::runtime_error("The project editor viewpoint is invalid.");
+  session.unresolvedSelection = false;
+  ClearViewSelection(*view);
+
+  // A project stores placements and the camera in the same renderer frame.
+  // Native BCF import may instead convert coordinates between source units.
+  const auto bimFingerprints = subs_.bimManager
+      ? subs_.bimManager->modelSourceFingerprints() : std::span<const util::ContentFingerprint>{};
+  if (!std::ranges::equal(view->bimModelSourceFingerprints, bimFingerprints)) {
+    view->visibility.reset();
+    if (view->presentation) view->presentation->componentVisibility.reset();
+  }
+  view->bimModelPath.clear();
+  view->bimModelSourceFingerprints.clear();
+  view->metresPerRendererUnit = bimViewpointMetresPerRendererUnit();
+
+  std::optional<uint32_t> selectedBim;
+  if (const auto& selection = session.project.selection) {
+    const auto source = std::ranges::find(session.project.sources, selection->sourceKey, &ReviewProjectSource::key);
+    const auto row = std::ranges::find(session.rows, selection->sourceKey, &ui::ReviewProjectSourceRow::key);
+    const bool exact = source != session.project.sources.end() && row != session.rows.end() &&
+        row->status == UiStatus::Ready && util::ReviewProjectSourceRevision(*source) == selection->fingerprint;
+    if (exact && source->kind == SourceKind::BimModel && subs_.bimManager) {
+      const auto& bim = *subs_.bimManager;
+      std::vector<uint32_t> matches;
+      for (const auto metadata : bim.elementMetadata()) {
+        if ((!selection->ifcGuid.empty() && metadata.guid != selection->ifcGuid) ||
+            (!selection->ifcSourceId.empty() && metadata.sourceId != selection->ifcSourceId))
+          continue;
+        const auto occurrence = bim.measurementSurfaceOccurrenceForObject(metadata.objectIndex);
+        matches.push_back(occurrence == std::numeric_limits<uint32_t>::max() ? metadata.objectIndex : occurrence);
+      }
+      std::ranges::sort(matches);
+      matches.erase(std::unique(matches.begin(), matches.end()), matches.end());
+      if (matches.size() == 1) selectedBim = matches.front();
+    } else if (exact && source->kind == SourceKind::PrimaryGltf && selection->gltfSourceNode &&
+               (!selection->gltfScene || *selection->gltfScene == subs_.sceneManager->selectedScene())) {
+      std::vector<uint32_t> matches;
+      for (uint32_t index = 0; index < sceneGraph_.nodeCount(); ++index) {
+        if (!sceneGraph_.isNodeActive(index)) continue;
+        const auto* node = sceneGraph_.getNode(index);
+        if (node && AuthoredNode(sceneGraph_, *node) == selection->gltfSourceNode &&
+            AuthoredIndex(node->sourcePrimitiveIndex) == selection->gltfPrimitive &&
+            AuthoredIndex(node->sourceInstanceIndex) == selection->gltfInstance)
+          matches.push_back(index);
+      }
+      if (matches.size() == 1) view->selectedMeshNode = matches.front();
+    }
+    session.unresolvedSelection =
+        !selectedBim && view->selectedMeshNode == scene::SceneGraph::kInvalidNode;
+  }
+  if (!restoreViewpointSnapshot(*view))
+    throw std::runtime_error("Could not restore the project camera and section.");
+  if (selectedBim) selectBimObject(*selectedBim);
+}
+
+void RendererFrontend::saveReviewProject(const std::filesystem::path& path) {
+  if (reviewProject_ && reviewProject_->recoveryFailed)
+    throw std::runtime_error("Reopen the project to recover its saved sources before saving.");
+  if (LowerExtension(path) != ".vsrproject")
+    throw std::runtime_error("Save the review project to a .vsrproject file.");
+  auto project = reviewProject_ ? reviewProject_->project : util::ReviewProject{};
+  auto rows = reviewProject_ ? reviewProject_->rows : std::vector<ui::ReviewProjectSourceRow>{};
+  auto capture = [&](bool bim) {
+    auto source = captureReviewProjectSource(bim);
+    const auto saved = std::ranges::find(project.sources, source.kind, &ReviewProjectSource::kind);
+    if (saved != project.sources.end()) source.key = saved->key;
+    auto row = std::ranges::find(rows, source.key, &ui::ReviewProjectSourceRow::key);
+    if (row == rows.end()) row = rows.insert(rows.end(), ui::ReviewProjectSourceRow{});
+    *row = {source.key, SourceLabel(source), util::pathToUtf8(source.path), UiStatus::Ready, {}};
+    if (saved == project.sources.end()) project.sources.push_back(std::move(source));
+    else *saved = std::move(source);
+  };
+  if (!activePrimaryModelPath_.empty() && !subs_.sceneManager->isDefaultTestSceneActive()) capture(false);
+  if (!activeAuxiliaryModelPath_.empty() && subs_.bimManager && subs_.bimManager->hasScene()) capture(true);
+  if (project.sources.empty()) throw std::runtime_error("Open a model before saving a review project.");
+
+  auto view = currentViewpointSnapshot();
+  const auto bim = std::ranges::find(project.sources, SourceKind::BimModel, &ReviewProjectSource::kind);
+  const auto primary = std::ranges::find(project.sources, SourceKind::PrimaryGltf, &ReviewProjectSource::kind);
+  bool preserveUnresolvedSelection = reviewProject_ && reviewProject_->unresolvedSelection;
+  if (bim != project.sources.end() && (!view.selectedBimGuid.empty() || !view.selectedBimSourceId.empty())) {
+    project.selection = util::ReviewProjectSelection{.sourceKey = bim->key,
+        .fingerprint = util::ReviewProjectSourceRevision(*bim),
+        .ifcGuid = view.selectedBimGuid, .ifcSourceId = view.selectedBimSourceId};
+    preserveUnresolvedSelection = false;
+  } else if (primary != project.sources.end()) {
+    const auto* node = sceneGraph_.getNode(view.selectedMeshNode);
+    const auto authoredNode = node ? AuthoredNode(sceneGraph_, *node) : std::nullopt;
+    if (authoredNode) {
+      project.selection = util::ReviewProjectSelection{.sourceKey = primary->key,
+          .fingerprint = util::ReviewProjectSourceRevision(*primary),
+          .gltfSourceNode = authoredNode,
+          .gltfPrimitive = AuthoredIndex(node->sourcePrimitiveIndex),
+          .gltfInstance = AuthoredIndex(node->sourceInstanceIndex), .gltfScene = primary->gltfScene};
+      preserveUnresolvedSelection = false;
+    } else if (!preserveUnresolvedSelection) {
+      project.selection.reset();
+    }
+  } else if (!preserveUnresolvedSelection) {
+    project.selection.reset();
+  }
+
+  view.bimModelPath.clear();
+  ClearViewSelection(view);
+  project.viewpointXml = ui::bcf::ExportVisualizationInfo(view);
+  project.viewpointStateXml = ui::bcf::ExportNativeViewpoint(view);
+  if (!ui::bcf::ImportVisualizationInfo(project.viewpointStateXml))
+    throw std::runtime_error("The current editor viewpoint cannot be represented in a project.");
+  util::SaveReviewProject(path, project);
+  if (!reviewProject_) reviewProject_ = std::make_shared<ReviewProjectSession>();
+  reviewProject_->project = std::move(project);
+  reviewProject_->rows = std::move(rows);
+  reviewProject_->path = std::filesystem::absolute(path).lexically_normal();
+  reviewProject_->unresolvedSelection = preserveUnresolvedSelection;
+  reviewProject_->refreshAnnotations();
+  reviewProject_->diagnostic = "Saved review project. Source model files were left intact.";
+}
+
+void RendererFrontend::publishReviewProjectUi() {
+  if (!subs_.guiManager) return;
+  ui::ReviewProjectUiState state;
+  state.busy = modelLoadPending();
+  state.canSave = reviewProject_ ? !reviewProject_->recoveryFailed :
+      (!activePrimaryModelPath_.empty() && subs_.sceneManager &&
+       !subs_.sceneManager->isDefaultTestSceneActive()) || !activeAuxiliaryModelPath_.empty();
+  if (reviewProject_) {
+    state.path = util::pathToUtf8(reviewProject_->path);
+    state.diagnostic = reviewProject_->diagnostic;
+    state.sources = reviewProject_->rows;
+    state.pendingRelink = reviewProject_->relink;
+    for (const auto& annotation : reviewProject_->project.annotationPaths)
+      state.annotationReferences.push_back(util::pathToUtf8(annotation));
+    state.unresolvedReferences = reviewProject_->unresolvedReferences();
+  }
+  subs_.guiManager->setReviewProjectUiState(std::move(state));
+}
+
+void RendererFrontend::appendReviewProjectTelemetry(nlohmann::json& json) const {
+  if (!reviewProject_) return;
+  const auto& project = *reviewProject_;
+  const auto view = currentViewpointSnapshot();
+  auto& report = json["reviewProject"];
+  report["path"] = util::pathToUtf8(project.path);
+  report["unresolved"] = project.unresolvedReferences();
+  auto& sources = report["sources"] = nlohmann::json::array();
+  for (const auto& row : project.rows)
+    sources.push_back({{"key", row.key}, {"path", row.path}, {"status", StatusLabel(row.status)}});
+  report["cameraPosition"] = {view.camera.position.x, view.camera.position.y, view.camera.position.z};
+  if (view.presentation) {
+    const auto& plane = view.presentation->sectionPlane;
+    report["section"] = {{"enabled", plane.enabled}, {"offset", plane.offset},
+                         {"normal", {plane.normal.x, plane.normal.y, plane.normal.z}}};
+  }
+  if (!view.selectedBimGuid.empty()) report["selectedBimGuid"] = view.selectedBimGuid;
+  if (const auto* node = sceneGraph_.getNode(view.selectedMeshNode)) {
+    if (const auto authored = AuthoredNode(sceneGraph_, *node)) report["selectedGltfSourceNode"] = *authored;
+    if (const auto primitive = AuthoredIndex(node->sourcePrimitiveIndex)) report["selectedGltfPrimitive"] = *primitive;
+  }
+}
+
+void RendererFrontend::processReviewProjectUi() {
+  if (!subs_.guiManager) return;
+  auto& gui = *subs_.guiManager;
+  const auto request = gui.consumeReviewProjectRequest();
+  if (!request) {
+    publishReviewProjectUi();
+    return;
+  }
+  using Command = ui::ReviewProjectCommand;
+  using Match = ui::ReviewProjectRelinkMatch;
+  try {
+    if (modelLoadPending()) throw std::runtime_error("Finish the current model operation first.");
+    const auto path = util::pathFromUtf8(request->path);
+    if (request->command == Command::Open) {
+      openReviewProject(path);
+    } else if (request->command == Command::Save) {
+      saveReviewProject(path);
+    } else if (request->command == Command::AttachAnnotation) {
+      if (!reviewProject_) throw std::runtime_error("Open or save a project before attaching annotations.");
+      const auto annotation = std::filesystem::absolute(path).lexically_normal();
+      const auto extension = LowerExtension(annotation);
+      if ((extension != ".bcf" && extension != ".bcfzip") ||
+          !std::filesystem::is_regular_file(annotation))
+        throw std::runtime_error("Choose an existing .bcf or .bcfzip annotation file.");
+      auto& paths = reviewProject_->project.annotationPaths;
+      const bool attached = std::ranges::any_of(paths, [&](const auto& existing) {
+        std::error_code error;
+        return existing == annotation || std::filesystem::equivalent(existing, annotation, error);
+      });
+      if (!attached) paths.push_back(annotation);
+      reviewProject_->refreshAnnotations();
+      reviewProject_->diagnostic = "Annotation reference attached. Save Project to keep it.";
+    } else {
+      if (!reviewProject_) throw std::runtime_error("Open a review project before relinking.");
+      auto& session = *reviewProject_;
+      if (session.recoveryFailed)
+        throw std::runtime_error("Reopen the project to recover its saved sources before relinking.");
+      if (request->command == Command::CancelRelink) {
+        session.candidate.reset();
+        session.relink.reset();
+        publishReviewProjectUi();
+        return;
+      }
+
+      const auto source = std::ranges::find(session.project.sources, request->sourceKey, &ReviewProjectSource::key);
+      const auto row = std::ranges::find(session.rows, request->sourceKey, &ui::ReviewProjectSourceRow::key);
+      if (source == session.project.sources.end() || row == session.rows.end() || row->status == UiStatus::Unsupported)
+        throw std::runtime_error("This project source is unavailable for relinking.");
+      const auto replacement = std::filesystem::absolute(path).lexically_normal();
+      if (request->command == Command::InspectRelink) {
+        session.candidate.reset();
+        auto& relink = session.relink.emplace(request->sourceKey, util::pathToUtf8(replacement), Match::Invalid);
+        try {
+          auto candidate = prepareReviewProjectSource(*source, replacement);
+          const bool identical = util::ReviewProjectSourceRevision(candidate.source) ==
+                                 util::ReviewProjectSourceRevision(*source);
+          if (candidate.gltf && !HasSavedGltfScene(candidate.source, *candidate.gltf)) {
+            if (identical) throw std::runtime_error("The saved glTF scene is unavailable.");
+            candidate.source.gltfScene.reset();
+          }
+          relink.match = identical ? Match::Identical : Match::Changed;
+          relink.diagnostic = identical ? "Matches the saved source revision."
+                                        : "The source bytes differ. Saved object references will require review.";
+          session.candidate.emplace(std::move(candidate));
+        } catch (const std::exception& error) {
+          relink.diagnostic = error.what();
+        }
+      } else if (request->command == Command::ConfirmRelink) {
+        if (!session.candidate || !session.relink || session.candidate->source.key != source->key ||
+            session.candidate->source.path != replacement)
+          throw std::runtime_error("Inspect this replacement before confirming it.");
+        auto candidate = std::move(*session.candidate);
+        const bool changed = session.relink->match == Match::Changed;
+        session.candidate.reset();
+        session.relink.reset();
+        if (util::InspectReviewProjectSource(candidate.source).status != InspectionStatus::Identical)
+          throw std::runtime_error("Replacement files changed after inspection. Inspect them again.");
+        const bool auxiliary = source->kind == SourceKind::BimModel;
+        if (auxiliary) {
+          installReviewBimSource(candidate);
+        } else {
+          // The auxiliary draws share material descriptors with the primary.
+          // Stage the retained and recovery inputs before replacing the material table.
+          std::optional<PreparedReviewProjectSource> retainedBim;
+          std::optional<PreparedReviewProjectSource> recoveryBim;
+          auto prepareExact = [&](const ReviewProjectSource& retained) {
+            auto prepared = prepareReviewProjectSource(retained, retained.path);
+            if (util::ReviewProjectSourceRevision(prepared.source) != util::ReviewProjectSourceRevision(retained))
+              throw std::runtime_error("The previous " + SourceLabel(retained) + " revision is unavailable for recovery.");
+            return prepared;
+          };
+          if (subs_.bimManager && subs_.bimManager->hasScene()) {
+            const auto retained = captureReviewProjectSource(true);
+            retainedBim = prepareExact(retained);
+            recoveryBim = prepareExact(retained);
+          }
+          std::optional<PreparedReviewProjectSource> previousPrimary;
+          if (!activePrimaryModelPath_.empty())
+            previousPrimary = prepareExact(captureReviewProjectSource(false));
+          const auto previousGraph = sceneGraph_.identity();
+          const auto previousGeometry = subs_.sceneManager->geometryRevision();
+          try {
+            installReviewPrimarySource(&candidate);
+            if (retainedBim) installReviewBimSource(*retainedBim);
+          } catch (const std::exception& error) {
+            if (sceneGraph_.identity() == previousGraph &&
+                subs_.sceneManager->geometryRevision() == previousGeometry)
+              throw;
+            try {
+              installReviewPrimarySource(previousPrimary ? &*previousPrimary : nullptr);
+              if (recoveryBim) installReviewBimSource(*recoveryBim);
+              restoreReviewProjectView();
+            } catch (const std::exception& recoveryError) {
+              for (auto& affected : session.rows) {
+                if (affected.key != row->key && affected.status != UiStatus::Ready) continue;
+                affected.status = UiStatus::Failed;
+                affected.diagnostic = "Reopen the project to recover its saved source.";
+              }
+              session.unresolvedSelection = session.project.selection.has_value();
+              session.recoveryFailed = true;
+              throw std::runtime_error("Relink failed and the prior scene could not be restored: " +
+                                       std::string(recoveryError.what()));
+            }
+            throw std::runtime_error("Relink failed. Restored the previous sources: " + std::string(error.what()));
+          }
+        }
+        auto installed = captureReviewProjectSource(auxiliary);
+        installed.key = source->key;
+        *source = std::move(installed);
+        *row = {source->key, SourceLabel(*source), util::pathToUtf8(source->path), UiStatus::Ready, {}};
+        session.diagnostic = changed ? "Loaded new source revision. Save Project to keep the relink."
+                                     : "Relinked matching source. Save Project to keep the new location.";
+        restoreReviewProjectView();
+      }
+    }
+    if (reviewProject_ && request->command != Command::InspectRelink)
+      gui.setStatusMessage(reviewProject_->diagnostic);
+  } catch (const std::exception& error) {
+    const auto message = std::string("Review project: ") + error.what();
+    if (reviewProject_) reviewProject_->diagnostic = message;
+    gui.setStatusMessage(message);
+  }
+  publishReviewProjectUi();
+}
+
+} // namespace container::renderer

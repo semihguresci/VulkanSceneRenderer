@@ -93,6 +93,11 @@ struct BcfTopicFolder {
 [[nodiscard]] std::string ExportVisualizationInfo(
     const ViewpointSnapshotState& snapshot, const BcfViewpointMarkup& markup);
 
+// A single in-memory editor viewpoint for project documents. The native
+// snapshot can represent sections and inverted clips outside the BCF subset.
+[[nodiscard]] std::string ExportNativeViewpoint(
+    const ViewpointSnapshotState& snapshot);
+
 [[nodiscard]] std::optional<ViewpointSnapshotState> ImportVisualizationInfo(
     std::string_view xml);
 

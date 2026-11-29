@@ -617,6 +617,98 @@ TEST(GltfModelLoader, FingerprintUsesExactPrimaryGltfAndGlbBytes) {
   EXPECT_NE(*binary.sourceFingerprint, *changed.sourceFingerprint);
 }
 
+TEST(GltfModelLoader, ProjectInventoryFollowsRelocatedFilesAndDetectsDependencyOnlyRevision) {
+  using namespace container::geometry::gltf;
+  namespace fs = std::filesystem;
+  const auto seed = writeTriangleGltf("project_inventory_seed", {0, 1, 2});
+  const auto originalFolder = seed.parent_path() / "project_inventory_original";
+  const auto relocatedFolder = seed.parent_path() / "project_inventory_relocated";
+  fs::create_directories(originalFolder);
+  fs::create_directories(relocatedFolder);
+  const auto original = originalFolder / "review.gltf";
+  auto model = LoadSourceModel(seed.string());
+  model.buffers[0].uri = "mesh.bin";
+  auto &image = model.images.emplace_back();
+  image.uri = "paint.png";
+  image.mimeType = "image/png";
+  image.width = image.height = 1;
+  image.component = 4;
+  image.bits = 8;
+  image.pixel_type = TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE;
+  image.image = {128, 64, 32, 255};
+  model.textures.emplace_back().source = 0;
+  model.materials[0].pbrMetallicRoughness.baseColorTexture.index = 0;
+  model.meshes[0].primitives[0].attributes["TEXCOORD_0"] = appendUvTriangleAccessor(
+      model, std::vector<float>{0, 0, 0, 1, 1, 0}, TINYGLTF_TYPE_VEC2, TINYGLTF_COMPONENT_TYPE_FLOAT);
+  tinygltf::TinyGLTF writer;
+  ASSERT_TRUE(writer.WriteGltfSceneToFile(&model, original.string(), false, false, true, false));
+  ASSERT_TRUE(fs::exists(originalFolder / "mesh.bin"));
+  ASSERT_TRUE(fs::exists(originalFolder / "paint.png"));
+  EXPECT_FALSE(LoadModelWithSource(original.string()).sourceInventory);
+
+  LoadOptions options;
+  options.inventorySourceFiles = true;
+  const auto initial = LoadModelWithSource(original.string(), options);
+  ASSERT_TRUE(initial.sourceInventory);
+  EXPECT_FALSE(initial.sourceFingerprint); // The Render Setup fingerprint is separate opt-in evidence.
+  EXPECT_EQ(initial.sourceInventory->primary, container::util::FingerprintFileContent(original));
+  ASSERT_EQ(initial.sourceInventory->dependencies.size(), 2u);
+  EXPECT_EQ(initial.sourceInventory->dependencies[0].relativePath, fs::path("mesh.bin"));
+  EXPECT_EQ(initial.sourceInventory->dependencies[1].relativePath, fs::path("paint.png"));
+  for (const auto &dependency : initial.sourceInventory->dependencies) {
+    EXPECT_EQ(dependency.fingerprint,
+              container::util::FingerprintFileContent(originalFolder / dependency.relativePath));
+  }
+
+  for (const auto *name : {"review.gltf", "mesh.bin", "paint.png"}) {
+    ASSERT_TRUE(fs::copy_file(originalFolder / name, relocatedFolder / name, fs::copy_options::overwrite_existing));
+  }
+  const auto relocated = relocatedFolder / original.filename();
+  const auto identical = LoadModelWithSource(relocated.string(), options);
+  EXPECT_EQ(identical.sourceInventory, initial.sourceInventory);
+  {
+    std::fstream buffer(relocatedFolder / "mesh.bin", std::ios::binary | std::ios::in | std::ios::out);
+    const float position = 0.125f;
+    ASSERT_TRUE(buffer.write(reinterpret_cast<const char*>(&position), sizeof(position)));
+  }
+  const auto revised = LoadModelWithSource(relocated.string(), options);
+  ASSERT_TRUE(revised.sourceInventory);
+  ASSERT_EQ(revised.sourceInventory->dependencies.size(), 2u);
+  EXPECT_EQ(revised.sourceInventory->primary, initial.sourceInventory->primary);
+  EXPECT_NE(revised.sourceInventory->dependencies[0].fingerprint,
+            initial.sourceInventory->dependencies[0].fingerprint);
+  EXPECT_EQ(revised.sourceInventory->dependencies[1], initial.sourceInventory->dependencies[1]);
+  ASSERT_TRUE(fs::remove(relocatedFolder / "paint.png"));
+  EXPECT_THROW((void)LoadModelWithSource(relocated.string(), options), std::runtime_error);
+}
+
+TEST(GltfModelLoader, ProjectInventoryIncludesLinkedChildAndItsExternalBuffer) {
+  using namespace container::geometry::gltf;
+  const auto child = writeTriangleGltf("project_inventory_child", {0, 1, 2});
+  const auto parent = child.parent_path() / "project_inventory_linked_parent.gltf";
+  std::ofstream(parent) << nlohmann::json{
+      {"asset", {{"version", "2.1"}, {"minVersion", "2.1"}}},
+      {"files", {{{"uri", child.filename().string()}, {"mimeType", "model/gltf+json"}}}},
+      {"externalAssets", {{{"file", 0}}}},
+      {"nodes", {{{"externalAsset", 0}}}},
+      {"scenes", {{{"nodes", {0}}}}}, {"scene", 0}};
+  LoadOptions options;
+  options.inventorySourceFiles = true;
+  options.enableLinkedAssets = true;
+  const auto result = LoadModelWithSource(parent.string(), options);
+  ASSERT_TRUE(result.linkedComposition);
+  ASSERT_TRUE(result.sourceInventory);
+  EXPECT_EQ(result.sourceInventory->primary, container::util::FingerprintFileContent(parent));
+  ASSERT_EQ(result.sourceInventory->dependencies.size(), 2u);
+  const auto binary = std::filesystem::path(child).replace_extension(".bin");
+  EXPECT_EQ(result.sourceInventory->dependencies[0].relativePath, binary.filename());
+  EXPECT_EQ(result.sourceInventory->dependencies[0].fingerprint,
+            container::util::FingerprintFileContent(binary));
+  EXPECT_EQ(result.sourceInventory->dependencies[1].relativePath, child.filename());
+  EXPECT_EQ(result.sourceInventory->dependencies[1].fingerprint,
+            container::util::FingerprintFileContent(child));
+}
+
 TEST(GltfModelLoader, LinkedCompositionStopsAfterReadingAnActiveChild) {
   using namespace container::geometry::gltf;
   const auto parent = writeTriangleGltf("cancelled_link_parent", {0, 1, 2});
@@ -1762,6 +1854,7 @@ TEST(GltfModelLoader, LinkedOptInPreservesOrdinaryRelativeResourcesAndRequiredIe
   source["nodes"][0]["extensions"] = {{gltf::kGltfIesExtension, {{"light", 0}}}};
   gltf::LoadOptions linked;
   linked.enableLinkedAssets = true;
+  linked.inventorySourceFiles = true;
   for (const auto version : {"2.0", "2.1", "2.2"}) {
     SCOPED_TRACE(version);
     source["asset"] = {{"version", version}, {"minVersion", "2.0"}};
@@ -1775,6 +1868,13 @@ TEST(GltfModelLoader, LinkedOptInPreservesOrdinaryRelativeResourcesAndRequiredIe
     const auto* uri = gltf::GltfIesEmbeddedProfileUri(optedIn.gltfModel, 0);
     ASSERT_NE(uri, nullptr);
     EXPECT_EQ(gltf::DecodeGltfIesProfileUri(*uri), kAsymmetricIes);
+    ASSERT_TRUE(optedIn.sourceInventory);
+    ASSERT_EQ(optedIn.sourceInventory->dependencies.size(), 2u);
+    EXPECT_EQ(optedIn.sourceInventory->dependencies[0].relativePath,
+              std::filesystem::path("../ordinary-with-linked-opt-in.bin"));
+    EXPECT_EQ(optedIn.sourceInventory->dependencies[1].relativePath, std::filesystem::path("luminaire.ies"));
+    EXPECT_EQ(optedIn.sourceInventory->dependencies[1].fingerprint,
+              container::util::FingerprintFileContent(child / "luminaire.ies"));
     ASSERT_EQ(optedIn.capabilityDiagnostics.size(), ordinary.capabilityDiagnostics.size());
     for (size_t i = 0; i < ordinary.capabilityDiagnostics.size(); ++i)
       EXPECT_EQ(optedIn.capabilityDiagnostics[i].code, ordinary.capabilityDiagnostics[i].code);

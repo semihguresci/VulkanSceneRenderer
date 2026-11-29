@@ -126,6 +126,8 @@ struct AppConfig {
   std::string modelPath{std::string(kDefaultModelRelativePath)};
   float importScale{1.0f};
   std::string bimModelPath{};
+  std::string reviewProjectPath{};
+  std::string saveReviewProjectPath{};
   float bimImportScale{1.0f};
   std::string vdbVolumePath{};
   std::vector<std::string> vdbAdditionalVolumePaths{};

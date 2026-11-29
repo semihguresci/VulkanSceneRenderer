@@ -211,7 +211,7 @@ struct RendererFrontend::SurfaceSelectionState {
   };
   MeasurementSurfaceSelection selection;
   std::map<Occurrence, OccurrenceTopology> topologies;
-  std::optional<std::array<uint64_t, 3>> sourceRevisions;
+  std::optional<std::array<uint64_t, 4>> sourceRevisions;
   std::array<uint64_t, 4> placementRevisions{};
   std::optional<BimDrawFilter> displayedBimFilter;
   std::optional<std::array<glm::dvec3, 3>> hover;
@@ -2094,6 +2094,10 @@ void RendererFrontend::initialize() {
   subs_.rendererTelemetry = std::make_unique<RendererTelemetry>();
 
   initializeScene();
+  if (!svc_.config.reviewProjectPath.empty())
+    openReviewProject(container::util::pathFromUtf8(svc_.config.reviewProjectPath));
+  if (!svc_.config.saveReviewProjectPath.empty())
+    saveReviewProject(container::util::pathFromUtf8(svc_.config.saveReviewProjectPath));
   initializeComfyUi();
 #ifdef CONTAINER_ENABLE_RENDERER_MCP
   if (svc_.config.screenshotCapturePath.empty() &&
@@ -4690,6 +4694,7 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
   // renderer buffers, so an unloaded scene has an unambiguous zero count.
   json["scene"]["primaryObjectCount"] = sceneGraph_.renderableNodes().size();
   json["scene"]["primaryNodeCount"] = sceneGraph_.nodeCount();
+  appendReviewProjectTelemetry(json);
   appendPhysicsTelemetry(json);
   appendGltfAnimationTelemetry(json);
   appendGltfInteractivityTelemetry(json);
@@ -5451,7 +5456,8 @@ void RendererFrontend::synchronizeSurfaceSelection() {
   const auto* bim = subs_.bimManager.get();
   const std::array sourceRevisions{sceneGraph_.identity(),
       subs_.sceneManager ? subs_.sceneManager->geometryRevision() : uint64_t{0},
-      bim ? bim->geometryRevision() : uint64_t{0}};
+      bim ? bim->geometryRevision() : uint64_t{0},
+      bim ? bim->geometryAssetId().value() : uint64_t{0}};
   if (state.sourceRevisions && *state.sourceRevisions != sourceRevisions) {
     state.selectionChanged(subs_.guiManager.get());
     state = SurfaceSelectionState{};
@@ -7128,6 +7134,13 @@ void RendererFrontend::requestScreenshot(std::filesystem::path outputPath, bool 
 
 bool RendererFrontend::reloadSceneModel(const std::string &path,
                                         float importScale) {
+  const bool loaded = replaceSceneModel(path, importScale, nullptr);
+  if (loaded) reviewProject_.reset();
+  return loaded;
+}
+
+bool RendererFrontend::replaceSceneModel(const std::string &path, float importScale,
+                                         container::geometry::GltfLoadResult* projectPrimary) {
   if (!subs_.sceneController || !subs_.sceneManager)
     return false;
   finishEditGestures();
@@ -7143,18 +7156,18 @@ bool RendererFrontend::reloadSceneModel(const std::string &path,
   auto releasingTextureTailBytes = prepareTextureStreamingForModelAdmission();
   auto reloadPrimary = [&](const std::string &modelPath, float scale,
                            bool* commitStarted = nullptr) {
-    auto *prepared = modelLoad_ && modelLoad_->committing && modelLoad_->ready &&
-                             modelLoad_->request && modelLoad_->request->path == modelPath &&
-                             modelLoad_->ready->gltf
-                         ? &*modelLoad_->ready->gltf : nullptr;
-    const auto* preparedTextures = prepared && modelLoad_->ready->gltfTextures
+    auto* prepared = projectPrimary;
+    if (!prepared && modelLoad_ && modelLoad_->committing && modelLoad_->ready &&
+        modelLoad_->request && modelLoad_->request->path == modelPath && modelLoad_->ready->gltf)
+      prepared = &*modelLoad_->ready->gltf;
+    const auto* preparedTextures = !projectPrimary && prepared && modelLoad_->ready->gltfTextures
         ? &*modelLoad_->ready->gltfTextures : nullptr;
     GaussianSplatPass::PreparedAsset stagedSplats;
     if (prepared && prepared->gaussianSplats) {
       ensureGaussianSplatPass();
       stagedSplats = subs_.gaussianSplatPass->prepareAsset(prepared->gaussianSplats);
     }
-    auto* streamed = prepared && modelLoad_->uploadedGeometry ? &*modelLoad_->uploadedGeometry : nullptr;
+    auto* streamed = !projectPrimary && prepared && modelLoad_->uploadedGeometry ? &*modelLoad_->uploadedGeometry : nullptr;
     auto* bindSource = streamed && modelLoad_->ready->rigidGeometry ? &*modelLoad_->ready->rigidGeometry : nullptr;
     const bool loaded = subs_.sceneController->reloadSceneModel(
         modelPath, scale, buffers_.objects.front(),
@@ -11168,6 +11181,8 @@ void RendererFrontend::presentSceneControls() {
       subs_.guiManager->setStatusMessage("Cannot save linked scene: " + std::string(error.what()));
     }
   }
+
+  processReviewProjectUi();
 
   if (auto requested = subs_.guiManager->consumeRenderEngineChange()) {
     requestRenderTechnique(*requested);

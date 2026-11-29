@@ -4624,6 +4624,301 @@ GuiManager::bimIssueOverlayPins() const {
       bcfIssueOverlayPins_.data(), bcfIssueOverlayPins_.size());
 }
 
+namespace {
+bool ReviewProjectSourceNeedsAttention(ReviewProjectSourceStatus status) {
+  return status != ReviewProjectSourceStatus::Ready && status != ReviewProjectSourceStatus::Pending;
+}
+
+const char *ReviewProjectSourceStatusLabel(ReviewProjectSourceStatus status) {
+  switch (status) {
+  case ReviewProjectSourceStatus::Ready: return "Ready";
+  case ReviewProjectSourceStatus::Missing: return "Missing";
+  case ReviewProjectSourceStatus::Changed: return "Different revision";
+  case ReviewProjectSourceStatus::Unsupported: return "Unsupported";
+  case ReviewProjectSourceStatus::Failed: return "Load failed";
+  case ReviewProjectSourceStatus::Pending: return "Pending";
+  }
+  return "Pending";
+}
+
+float ReviewProjectDialogWidth() {
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  return std::clamp(ImGui::GetMainViewport()->WorkSize.x - 24.0f * dpi, 1.0f, 540.0f * dpi);
+}
+} // namespace
+
+void GuiManager::setReviewProjectUiState(ReviewProjectUiState state) {
+  const auto firstIssue = [](const ReviewProjectUiState &value) {
+    return std::ranges::find_if(value.sources, [](const auto &source) {
+      return ReviewProjectSourceNeedsAttention(source.status);
+    });
+  };
+  const auto issue = firstIssue(state);
+  const bool newProject = reviewProjectUiState_.path != state.path;
+  const bool newIssue = issue != state.sources.end() &&
+      (newProject || firstIssue(reviewProjectUiState_) == reviewProjectUiState_.sources.end());
+  if (newIssue || (!state.unresolvedReferences.empty() &&
+                  (newProject || reviewProjectUiState_.unresolvedReferences.empty()))) {
+    openReviewProjectSources();
+  }
+  if (!state.diagnostic.empty() && state.diagnostic != reviewProjectUiState_.diagnostic)
+    statusMessage_ = state.diagnostic;
+  if (newIssue || std::ranges::find(state.sources, selectedReviewProjectSource_, &ReviewProjectSourceRow::key) == state.sources.end())
+    selectedReviewProjectSource_ = issue != state.sources.end() ? issue->key
+        : state.sources.empty() ? std::string{} : state.sources.front().key;
+  reviewProjectUiState_ = std::move(state);
+}
+
+void GuiManager::openReviewProjectFileDialog(ReviewProjectCommand command) {
+  reviewProjectFileDialog_ = command;
+  reviewProjectFileDialogRequested_ = true;
+  reviewProjectFileError_.clear();
+  reviewProjectFilePathInput_ = command == ReviewProjectCommand::AttachAnnotation ? std::string{} : reviewProjectUiState_.path;
+  if (command == ReviewProjectCommand::Save && reviewProjectFilePathInput_.empty())
+    reviewProjectFilePathInput_ = std::string("review") + kReviewProjectExtension;
+}
+
+void GuiManager::drawReviewProjectFileDialog() {
+  if (!reviewProjectFileDialog_)
+    return;
+  const bool saving = *reviewProjectFileDialog_ == ReviewProjectCommand::Save;
+  const bool attaching = *reviewProjectFileDialog_ == ReviewProjectCommand::AttachAnnotation;
+  const char *title = attaching ? "Attach BCF reference###ReviewProjectFile" :
+      saving ? "Save Project As###ReviewProjectFile" : "Open Project###ReviewProjectFile";
+  if (std::exchange(reviewProjectFileDialogRequested_, false))
+    ImGui::OpenPopup(title);
+  ImGui::SetNextWindowSize({ReviewProjectDialogWidth(), 0.0f}, ImGuiCond_Appearing);
+  if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+    return;
+
+  if (saving)
+    ImGui::TextWrapped("The project stores source references and review context. Save source asset edits through their model export.");
+  if (attaching)
+    ImGui::TextWrapped("The archive stays a separate file referenced by the project.");
+  ImGui::TextUnformatted(attaching ? "BCF archive (.bcf / .bcfzip)" : "Project file (.vsrproject)");
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  if (ImGui::InputText("##ReviewProjectFilePath", &reviewProjectFilePathInput_))
+    reviewProjectFileError_.clear();
+  if (ImGui::Button("Browse…##ReviewProjectFile")) {
+    try {
+      const auto mode = saving ? NativeReviewProjectPickerMode::Save : NativeReviewProjectPickerMode::Open;
+      auto *owner = static_cast<GLFWwindow *>(ImGui::GetMainViewport()->PlatformHandle);
+      if (auto path = attaching ? PickNativeBcfArchivePath(owner) : PickNativeReviewProjectPath(owner, mode)) {
+        reviewProjectFilePathInput_ = container::util::pathToUtf8(*path);
+        reviewProjectFileError_.clear();
+      }
+    } catch (const std::exception &error) {
+      reviewProjectFileError_ = error.what();
+    }
+  }
+
+  const bool blocked = reviewProjectUiState_.busy || reviewProjectRequest_.has_value() ||
+                       (saving && !reviewProjectUiState_.canSave) || (attaching && reviewProjectUiState_.path.empty()) ||
+                       reviewProjectFilePathInput_.empty();
+  ImGui::BeginDisabled(blocked);
+  const char *submitLabel = attaching ? "Attach reference" : saving ? "Save Project" : "Open Project";
+  if (ImGui::Button(submitLabel)) {
+    try {
+      auto path = container::util::pathFromUtf8(reviewProjectFilePathInput_);
+      if (saving && path.extension().empty())
+        path += kReviewProjectExtension;
+      if (attaching ? !IsBcfArchivePath(path) : !IsReviewProjectPath(path))
+        throw std::invalid_argument(attaching ? "Enter a .bcf or .bcfzip file path." : "Enter a .vsrproject file path.");
+      reviewProjectRequest_ = ReviewProjectRequest{*reviewProjectFileDialog_, container::util::pathToUtf8(path), {}};
+      reviewProjectFileDialog_.reset();
+      ImGui::CloseCurrentPopup();
+    } catch (const std::exception &error) {
+      reviewProjectFileError_ = error.what();
+    }
+  }
+  ImGui::EndDisabled();
+  ImGui::SameLine();
+  if (ImGui::Button("Cancel")) {
+    reviewProjectFileDialog_.reset();
+    ImGui::CloseCurrentPopup();
+  }
+  if (!reviewProjectFileError_.empty())
+    ImGui::TextWrapped("%s", reviewProjectFileError_.c_str());
+  ImGui::EndPopup();
+}
+
+void GuiManager::openReviewProjectSources() {
+  reviewProjectSourcesVisible_ = true;
+  reviewProjectSourcesFocus_ = true;
+}
+
+void GuiManager::drawReviewProjectSources(const GuiPanelBounds &workArea) {
+  if (!reviewProjectSourcesVisible_)
+    return;
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  const auto initial = constrainGuiPanelToWorkArea(
+      workArea.position, workArea.size,
+      {workArea.position + glm::vec2(workArea.size.x - 470.0f * dpi, 64.0f * dpi), {450.0f * dpi, 480.0f * dpi}});
+  ImGui::SetNextWindowPos({initial.position.x, initial.position.y}, ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowSize({initial.size.x, initial.size.y}, ImGuiCond_FirstUseEver);
+  if (std::exchange(reviewProjectSourcesFocus_, false)) {
+    ImGui::SetNextWindowCollapsed(false);
+    ImGui::SetNextWindowFocus();
+  }
+  if (ImGui::Begin("Project sources", &reviewProjectSourcesVisible_)) {
+    const auto &state = reviewProjectUiState_;
+    if (!state.path.empty())
+      TextWrappedPathValue("Project file", state.path);
+    if (state.busy)
+      ImGui::TextDisabled("Project operation in progress");
+    if (!state.diagnostic.empty())
+      ImGui::TextWrapped("%s", state.diagnostic.c_str());
+    if (state.sources.empty()) {
+      ImGui::TextWrapped("Open a project to review its source files.");
+    } else if (ImGui::BeginTable("ReviewProjectSources", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+      ImGui::TableSetupColumn("Source", ImGuiTableColumnFlags_WidthStretch);
+      ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("Different revision").x);
+      ImGui::TableHeadersRow();
+      for (const auto &source : state.sources) {
+        ImGui::PushID(source.key.c_str());
+        ImGui::TableNextColumn();
+        const char *name = source.label.empty() ? source.key.c_str() : source.label.c_str();
+        if (ImGui::Selectable((std::string(name) + "###ReviewProjectSource").c_str(),
+                              source.key == selectedReviewProjectSource_, ImGuiSelectableFlags_SpanAllColumns))
+          selectedReviewProjectSource_ = source.key;
+        ShowItemTooltip(source.path);
+        ImGui::TableNextColumn();
+        ImGui::TextWrapped("%s", ReviewProjectSourceStatusLabel(source.status));
+        ImGui::PopID();
+      }
+      ImGui::EndTable();
+    }
+
+    const auto selected = std::ranges::find(state.sources, selectedReviewProjectSource_, &ReviewProjectSourceRow::key);
+    if (selected != state.sources.end()) {
+      ImGui::SeparatorText("Selected source");
+      if (!selected->path.empty())
+        TextWrappedPathValue("Source file", selected->path);
+      if (!selected->diagnostic.empty())
+        ImGui::TextWrapped("%s", selected->diagnostic.c_str());
+      ImGui::BeginDisabled(state.busy || reviewProjectRequest_.has_value());
+      if (ImGui::Button("Relink source…")) {
+        reviewProjectRelinkKey_ = selected->key;
+        reviewProjectRelinkError_.clear();
+        reviewProjectRelinkInspectedInput_.reset();
+        reviewProjectRelinkPathInput_.clear();
+        if (state.pendingRelink && state.pendingRelink->sourceKey == selected->key) {
+          reviewProjectRelinkPathInput_ = state.pendingRelink->replacementPath;
+          reviewProjectRelinkInspectedInput_ = reviewProjectRelinkPathInput_;
+        }
+        reviewProjectRelinkDialogRequested_ = true;
+      }
+      ImGui::EndDisabled();
+    }
+    if (!state.unresolvedReferences.empty() &&
+        ImGui::TreeNodeEx("Unresolved review references", ImGuiTreeNodeFlags_DefaultOpen)) {
+      for (const auto &reference : state.unresolvedReferences) {
+        ImGui::Bullet();
+        ImGui::TextWrapped("%s", reference.c_str());
+      }
+      ImGui::TreePop();
+    }
+    ImGui::SeparatorText("Annotation references");
+    for (const auto &path : state.annotationReferences) {
+      ImGui::Bullet();
+      TextWrappedPathValue("", path);
+    }
+    ImGui::BeginDisabled(state.path.empty() || state.busy || reviewProjectRequest_.has_value());
+    if (ImGui::SmallButton("Attach BCF reference…"))
+      openReviewProjectFileDialog(ReviewProjectCommand::AttachAnnotation);
+    ImGui::EndDisabled();
+    if (state.path.empty())
+      ShowItemTooltip("Open or save a project to attach an archive reference.", ImGuiHoveredFlags_AllowWhenDisabled);
+  }
+  ImGui::End();
+}
+
+void GuiManager::drawReviewProjectRelinkDialog() {
+  if (reviewProjectRelinkKey_.empty())
+    return;
+  constexpr auto title = "Relink project source";
+  if (std::exchange(reviewProjectRelinkDialogRequested_, false))
+    ImGui::OpenPopup(title);
+  ImGui::SetNextWindowSize({ReviewProjectDialogWidth(), 0.0f}, ImGuiCond_Appearing);
+  if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+    return;
+
+  const auto &state = reviewProjectUiState_;
+  const auto source = std::ranges::find(state.sources, reviewProjectRelinkKey_, &ReviewProjectSourceRow::key);
+  if (source != state.sources.end()) {
+    if (!source->label.empty()) ImGui::TextWrapped("%s", source->label.c_str());
+    TextWrappedPathValue("Current reference", source->path);
+  }
+  const bool busy = state.busy || reviewProjectRequest_.has_value();
+  ImGui::TextUnformatted("Replacement file");
+  ImGui::BeginDisabled(busy || source == state.sources.end());
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  if (ImGui::InputText("##ReviewProjectReplacement", &reviewProjectRelinkPathInput_))
+    reviewProjectRelinkError_.clear();
+  if (ImGui::Button("Browse…##ReviewProjectRelink")) {
+    try {
+      auto *owner = static_cast<GLFWwindow *>(ImGui::GetMainViewport()->PlatformHandle);
+      if (auto path = PickNativeModelPath(owner, NativeModelPickerMode::OpenModel)) {
+        reviewProjectRelinkPathInput_ = container::util::pathToUtf8(*path);
+        reviewProjectRelinkError_.clear();
+      }
+    } catch (const std::exception &error) {
+      reviewProjectRelinkError_ = error.what();
+    }
+  }
+  ImGui::BeginDisabled(reviewProjectRelinkPathInput_.empty());
+  if (ImGui::Button("Inspect replacement")) {
+    reviewProjectRelinkInspectedInput_ = reviewProjectRelinkPathInput_;
+    reviewProjectUiState_.pendingRelink.reset();
+    reviewProjectRequest_ = ReviewProjectRequest{ReviewProjectCommand::InspectRelink,
+                                                reviewProjectRelinkPathInput_, reviewProjectRelinkKey_};
+    reviewProjectRelinkError_.clear();
+  }
+  ImGui::EndDisabled();
+
+  const auto &candidate = state.pendingRelink;
+  bool finish = false;
+  if (candidate && candidate->sourceKey == reviewProjectRelinkKey_ &&
+      reviewProjectRelinkInspectedInput_ == reviewProjectRelinkPathInput_) {
+    TextWrappedPathValue("Inspected file", candidate->replacementPath);
+    switch (candidate->match) {
+    case ReviewProjectRelinkMatch::Identical:
+      ImGui::TextWrapped("The file matches the saved source fingerprint.");
+      finish = ImGui::Button("Relink matching source");
+      break;
+    case ReviewProjectRelinkMatch::Changed:
+      ImGui::TextWrapped("This file differs from the saved source. Review references in this source may become unresolved.");
+      finish = ImGui::Button("Use as new revision");
+      break;
+    case ReviewProjectRelinkMatch::Invalid:
+      ImGui::TextWrapped("The replacement could not be used.");
+      break;
+    }
+    if (!candidate->diagnostic.empty())
+      ImGui::TextWrapped("%s", candidate->diagnostic.c_str());
+  } else if (busy) {
+    ImGui::TextDisabled("Checking replacement…");
+  } else if (reviewProjectRelinkInspectedInput_ && !state.diagnostic.empty()) {
+    ImGui::TextWrapped("%s", state.diagnostic.c_str());
+  }
+  ImGui::EndDisabled();
+
+  ImGui::BeginDisabled(busy);
+  const bool cancel = ImGui::Button("Cancel");
+  ImGui::EndDisabled();
+  if (finish || cancel) {
+    reviewProjectRequest_ = ReviewProjectRequest{
+        finish ? ReviewProjectCommand::ConfirmRelink : ReviewProjectCommand::CancelRelink,
+        finish ? candidate->replacementPath : std::string{}, reviewProjectRelinkKey_};
+    reviewProjectRelinkKey_.clear();
+    reviewProjectRelinkInspectedInput_.reset();
+    ImGui::CloseCurrentPopup();
+  }
+  if (!reviewProjectRelinkError_.empty())
+    ImGui::TextWrapped("%s", reviewProjectRelinkError_.c_str());
+  ImGui::EndPopup();
+}
+
 void GuiManager::clearStandaloneBcfIssuePins() {
   if (activeStandaloneBcfViewpoint_) {
     bcfIssueOverlayPins_.clear();
@@ -8013,6 +8308,22 @@ void GuiManager::drawSceneControls(
   };
   if (ImGui::BeginMainMenuBar()) {
     if (ImGui::BeginMenu("File")) {
+      const bool projectIdle = !reviewProjectUiState_.busy && !reviewProjectRequest_;
+      const bool canSaveProject = projectIdle && reviewProjectUiState_.canSave;
+      if (ImGui::MenuItem("Open Project…", nullptr, false, projectIdle))
+        openReviewProjectFileDialog(ReviewProjectCommand::Open);
+      if (ImGui::MenuItem("Save Project", nullptr, false, canSaveProject)) {
+        if (reviewProjectUiState_.path.empty())
+          openReviewProjectFileDialog(ReviewProjectCommand::Save);
+        else
+          reviewProjectRequest_ = ReviewProjectRequest{ReviewProjectCommand::Save, reviewProjectUiState_.path, {}};
+      }
+      ShowItemTooltip("Save source references and review context. Source asset edits use a model export.");
+      if (ImGui::MenuItem("Save Project As…", nullptr, false, canSaveProject))
+        openReviewProjectFileDialog(ReviewProjectCommand::Save);
+      if (ImGui::MenuItem("Project sources"))
+        openReviewProjectSources();
+      ImGui::Separator();
       if (ImGui::MenuItem("Open file…")) pickFile = true;
       if (ImGui::MenuItem("Open folder…")) pickFolder = true;
       if (ImGui::MenuItem("Open by path…")) openModel = true;
@@ -8104,6 +8415,9 @@ void GuiManager::drawSceneControls(
   const auto workArea = drawEditorDockspace(showSensors, showReplay, resetLayout);
   drawModelFolderBrowser(activeModelPath);
   drawBcfArchiveMerge();
+  drawReviewProjectSources(workArea);
+  drawReviewProjectFileDialog();
+  drawReviewProjectRelinkDialog();
   const auto* viewport = ImGui::GetMainViewport();
   const float scale = ImGui::GetStyle().FontScaleDpi;
 

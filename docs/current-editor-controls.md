@@ -70,6 +70,32 @@ tiers. Save As preserves the authored tier chain and its coverage hints.
 
 The same section has read-only **glTF asset metadata** and **glTF scene metadata** trees. For an imported selection, the Selection and Material sections show separate XMP packets for the node, mesh and current material. Open **Raw packet JSON** for the complete packet, including the namespace context. Missing or invalid references show a message in their own tree. XMP remains separate from the BIM property inspector.
 
+### Review projects
+
+Use **File → Save Project As…** to save a `.vsrproject` and **File → Open
+Project…** to reopen it. The project records source files, import scales,
+placements, active glTF scene, camera, section settings, selection, and review
+annotation references. **Save Project** updates the project. **Save scene**,
+**Save As** and **Ctrl+S** handle native glTF or GLB edits.
+
+A review can contain a primary glTF or GLB and an IFC or dotBIM source. To start
+with both, run the renderer with `--model room.gltf --bim-model structure.ifc`
+and then save the project. To open a project directly from the command line, use
+`--review-project design.vsrproject`.
+
+In **Project sources**, use **Attach BCF reference…** to link a local `.bcf`
+or `.bcfzip` archive. **Save Project** records the link. Use the BCF Topics
+panel to open the archive.
+
+Move the project together with its source files, glTF dependencies, and
+attached BCF archives. The project stores relative paths where possible and
+verifies source bytes on open. **Project sources** lists unavailable files and
+unresolved selections.
+Choose **Relink source** and inspect the replacement. Matching bytes can restore
+the saved selection. A changed source requires **Use as new revision** and keeps
+the original object reference marked for review. Save the project to keep the
+new source location or revision.
+
 ## Select and edit objects
 
 Open **Go to → Scene hierarchy**. Select a row to inspect it. The hierarchy's visibility, selectability and hoverability controls have different meanings; parent state can affect a child.

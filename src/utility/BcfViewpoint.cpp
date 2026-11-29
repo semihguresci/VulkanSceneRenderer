@@ -2054,6 +2054,14 @@ std::string ExportVisualizationInfo(const ViewpointSnapshotState& snapshot,
   return exportStandardVisualization(snapshot, markup);
 }
 
+std::string ExportNativeViewpoint(const ViewpointSnapshotState& snapshot) {
+  std::ostringstream xml;
+  xml << "<VisualizationInfo>\n";
+  writeNativeSnapshot(xml, snapshot);
+  xml << "</VisualizationInfo>\n";
+  return std::move(xml).str();
+}
+
 std::optional<ViewpointSnapshotState> ImportVisualizationInfo(
     std::string_view xml) {
   const auto visualization = tagBody(xml, "VisualizationInfo");

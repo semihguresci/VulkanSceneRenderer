@@ -11,6 +11,8 @@ struct GLFWwindow;
 namespace container::ui {
 
 enum class NativeModelPickerMode { OpenModel, SelectFolder };
+enum class NativeReviewProjectPickerMode { Open, Save };
+inline constexpr char kReviewProjectExtension[] = ".vsrproject";
 
 // Opens a modal system dialog on the window thread. Cancellation returns no
 // path. Platform and filesystem failures are reported as exceptions.
@@ -20,6 +22,13 @@ PickNativeModelPath(GLFWwindow* owner, NativeModelPickerMode mode);
 // Opens a local BCF review archive using the same native picker.
 [[nodiscard]] std::optional<std::filesystem::path>
 PickNativeBcfArchivePath(GLFWwindow* owner);
+[[nodiscard]] bool IsBcfArchivePath(const std::filesystem::path& path);
+
+// The project picker selects a manifest path. The project writer owns creation
+// and atomic replacement of the file.
+[[nodiscard]] std::optional<std::filesystem::path>
+PickNativeReviewProjectPath(GLFWwindow* owner, NativeReviewProjectPickerMode mode);
+[[nodiscard]] bool IsReviewProjectPath(const std::filesystem::path& path);
 
 // Checks the extension against the loader capabilities of the current build.
 [[nodiscard]] bool IsSupportedModelFile(const std::filesystem::path& path);
