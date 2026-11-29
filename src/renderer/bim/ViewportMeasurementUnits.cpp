@@ -117,4 +117,17 @@ MeasurementDisplayUnits GetMeasurementDisplayUnits(MeasurementDisplayUnit unit,
   return {};
 }
 
+MeasurementDisplayUnits GetMeasurementAreaDisplayUnits(MeasurementDisplayUnit unit,
+                                                       bool hasPhysicalScale) {
+  const auto linear = GetMeasurementDisplayUnits(unit, hasPhysicalScale);
+  const char *suffix = "m\xC2\xB2";
+  if (!hasPhysicalScale)
+    suffix = "renderer units\xC2\xB2";
+  else if (unit == MeasurementDisplayUnit::Centimeters)
+    suffix = "cm\xC2\xB2";
+  else if (unit == MeasurementDisplayUnit::Millimeters)
+    suffix = "mm\xC2\xB2";
+  return {linear.multiplier * linear.multiplier, suffix};
+}
+
 } // namespace container::renderer

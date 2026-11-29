@@ -62,5 +62,7 @@ struct MeasurementDisplayUnits {
 // in metres when calibrated, or in renderer units when the scale is unknown.
 [[nodiscard]] MeasurementDisplayUnits GetMeasurementDisplayUnits(
     MeasurementDisplayUnit unit, bool hasPhysicalScale);
+[[nodiscard]] MeasurementDisplayUnits GetMeasurementAreaDisplayUnits(
+    MeasurementDisplayUnit unit, bool hasPhysicalScale);
 
 } // namespace container::renderer

@@ -55,6 +55,25 @@ TEST(MeasurementSurfaceTopology, OpenSheetUsesIndexedAdjacencyAndSourceFilters) 
             (std::vector<uint32_t>{100u, 101u}));
 }
 
+TEST(MeasurementSurfaceTopology, TiltedSheetCountsEachFaceOnceAndMeasuresTruePerimeter) {
+  const glm::dvec3 a(2.0, 0.0, 0.0), b(0.0, 1.8, 2.4);
+  const std::array vertices{glm::dvec3(0.0), a, a + b, b};
+  auto faces = MakeTriangles(vertices, std::span{kCubeFaces}.first(2));
+  const auto repeatedSourceFace = faces.front();
+  faces.push_back(repeatedSourceFace);
+  const MeasurementSurfaceTopology topology(std::move(faces));
+  const std::array<uint32_t, 5> selected{101, 100, 500, 100, 101};
+  const auto report = topology.analyze(selected);
+  EXPECT_EQ(report.selectedFaces, 2u);
+  EXPECT_NEAR(report.surfaceArea, 6.0, 1e-12);
+  EXPECT_NEAR(report.projectedAreas[0], 3.6, 1e-12);
+  EXPECT_NEAR(report.projectedAreas[1], 4.8, 1e-12);
+  EXPECT_DOUBLE_EQ(report.projectedAreas[2], 0.0);
+  ASSERT_EQ(report.boundaryLoopLengths.size(), 1u);
+  EXPECT_EQ(report.boundaryLoops, report.boundaryLoopLengths.size());
+  EXPECT_NEAR(report.boundaryLoopLengths.front(), 10.0, 1e-12);
+}
+
 TEST(MeasurementSurfaceTopology, PlanarFrameRetainsOuterAndInnerBoundaryLoops) {
   const std::array vertices{
       glm::dvec3(-2, 0, -2), glm::dvec3(2, 0, -2), glm::dvec3(2, 0, 2), glm::dvec3(-2, 0, 2),
@@ -73,10 +92,35 @@ TEST(MeasurementSurfaceTopology, PlanarFrameRetainsOuterAndInnerBoundaryLoops) {
   EXPECT_EQ(report.sourceOpenComponents, 1u);
   EXPECT_EQ(report.boundaryLoops, 2u);
   EXPECT_EQ(report.boundaryEdges.size(), 8u);
+  EXPECT_NEAR(report.surfaceArea, 12.0, 1e-12);
+  EXPECT_DOUBLE_EQ(report.projectedAreas[0], 0.0);
+  EXPECT_NEAR(report.projectedAreas[1], 12.0, 1e-12);
+  EXPECT_DOUBLE_EQ(report.projectedAreas[2], 0.0);
+  ASSERT_EQ(report.boundaryLoopLengths.size(), 2u);
+  const auto [inner, outer] = std::ranges::minmax(report.boundaryLoopLengths);
+  EXPECT_DOUBLE_EQ(inner, 8.0);
+  EXPECT_DOUBLE_EQ(outer, 16.0);
   EXPECT_EQ(std::ranges::count_if(report.boundaryEdges, [](const auto &edge) {
     return std::max(std::abs(edge[0].x), std::abs(edge[0].z)) == 1.0;
   }), 4);
   EXPECT_TRUE(report.nonManifoldEdges.empty());
+}
+
+TEST(MeasurementSurfaceTopology, NonuniformClosedBoxIncludesOverlappingProjectedSides) {
+  std::array<glm::dvec3, 8> positions{};
+  std::ranges::transform(kCubeVertices, positions.begin(), [](glm::dvec3 point) {
+    return glm::dvec3(1e12, -1e12, 1e12) + point * glm::dvec3(2, 3, 4);
+  });
+  const MeasurementSurfaceTopology box(MakeTriangles(positions, kCubeFaces));
+  const auto shell = box.pick(100, PickMode::Shell, Filter::ClosedOnly, 30.0);
+  ASSERT_EQ(shell.size(), 12u);
+  const auto report = box.analyze(shell);
+  EXPECT_NEAR(report.surfaceArea, 52.0, 1e-12);
+  EXPECT_NEAR(report.projectedAreas[0], 12.0, 1e-12);
+  EXPECT_NEAR(report.projectedAreas[1], 16.0, 1e-12);
+  EXPECT_NEAR(report.projectedAreas[2], 24.0, 1e-12);
+  EXPECT_EQ(report.boundaryLoops, 0u);
+  EXPECT_TRUE(report.boundaryLoopLengths.empty());
 }
 
 TEST(MeasurementSurfaceTopology, OpenSelectionOnAClosedBoxRetainsClosedSourceIdentity) {
@@ -200,6 +244,8 @@ TEST(MeasurementSurfaceTopology, NonManifoldEdgeStopsPatchAndRemainsVisibleInSub
   EXPECT_EQ(report.nonManifoldEdges.size(), 1u);
   EXPECT_EQ(report.boundaryEdges.size(), 6u);
   EXPECT_EQ(report.boundaryLoops, 0u);
+  EXPECT_TRUE(report.boundaryLoopLengths.empty());
+  EXPECT_NEAR(report.surfaceArea, 1.5, 1e-12);
 }
 
 TEST(MeasurementSurfaceTopology, GrowAndShrinkEditExactlyOneRing) {
@@ -242,8 +288,38 @@ TEST(MeasurementSurfaceTopology, CreaseAndHighlightedEdgesUseWorldInstancePositi
   const auto report = instance.analyze(selected);
   EXPECT_EQ(report.boundaryEdges.size(), 4u);
   EXPECT_EQ(report.boundaryLoops, 1u);
+  EXPECT_NEAR(report.surfaceArea, 4.0 + std::sqrt(65.0) * 0.5, 1e-12);
+  EXPECT_NEAR(report.projectedAreas[0], 0.0, 1e-12);
+  EXPECT_NEAR(report.projectedAreas[1], 0.5, 1e-12);
+  EXPECT_NEAR(report.projectedAreas[2], 8.0, 1e-12);
+  ASSERT_EQ(report.boundaryLoopLengths.size(), 1u);
+  EXPECT_NEAR(report.boundaryLoopLengths.front(),
+              8.5 + std::sqrt(20.0) + std::sqrt(16.25), 1e-12);
   EXPECT_NE(std::ranges::find(report.boundaryEdges, std::array{world[1], world[2]}),
             report.boundaryEdges.end());
+}
+
+TEST(MeasurementSurfaceTopology, ScalesAreaWithoutOverflowingIntermediateEdgeProducts) {
+  const auto triangleAt = [](double side) {
+    return MeasurementSurfaceTopology({{1, {0, 1, 2},
+        {glm::dvec3(0), glm::dvec3(side, 0, 0), glm::dvec3(0, side, 0)}}});
+  };
+  const std::array<uint32_t, 1> selected{1};
+  const auto large = triangleAt(1.5e154).analyze(selected);
+  EXPECT_NEAR(large.surfaceArea / 1e308, 1.125, 1e-14);
+  EXPECT_NEAR(large.projectedAreas[0] / 1e308, 1.125, 1e-14);
+  EXPECT_DOUBLE_EQ(large.projectedAreas[1], 0.0);
+  EXPECT_DOUBLE_EQ(large.projectedAreas[2], 0.0);
+  ASSERT_EQ(large.boundaryLoopLengths.size(), 1u);
+  EXPECT_NEAR(large.boundaryLoopLengths.front() / 1.5e154, 2.0 + std::sqrt(2.0), 1e-14);
+
+  const auto small = triangleAt(1.5e-154).analyze(selected);
+  EXPECT_NEAR(small.surfaceArea / 1e-308, 1.125, 1e-14);
+  const auto outOfRange = triangleAt(2e154).analyze(selected);
+  EXPECT_TRUE(std::isinf(outOfRange.surfaceArea));
+  EXPECT_TRUE(std::isinf(outOfRange.projectedAreas[0]));
+  EXPECT_DOUBLE_EQ(outOfRange.projectedAreas[1], 0.0);
+  EXPECT_DOUBLE_EQ(outOfRange.projectedAreas[2], 0.0);
 }
 
 TEST(MeasurementSurfaceTopology, DegenerateAndNonfiniteTrianglesCannotBecomeTopology) {

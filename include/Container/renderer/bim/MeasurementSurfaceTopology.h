@@ -35,6 +35,12 @@ struct MeasurementSurfaceReport {
   std::vector<std::array<glm::dvec3, 2>> boundaryEdges;
   // Every touched source edge with more than two incident triangles.
   std::vector<std::array<glm::dvec3, 2>> nonManifoldEdges;
+  // Triangle areas in squared renderer units. The projected sums are XY, XZ,
+  // and YZ, counting each selected triangle even when projections overlap.
+  double surfaceArea{};
+  std::array<double, 3> projectedAreas{};
+  // Closed, unbranched boundary loops in linear renderer units.
+  std::vector<double> boundaryLoopLengths;
 };
 
 // Topology is local to one occurrence. Seam repair pairs only a unique pair of

@@ -193,5 +193,23 @@ TEST(ViewportMeasurementUnits, DisplayPreferenceKeepsCanonicalMetresAndUncalibra
   EXPECT_DOUBLE_EQ(unknown.multiplier, 1.0);
 }
 
+TEST(ViewportMeasurementUnits, AreaDisplayAppliesTheSquareOfTheLengthConversion) {
+  constexpr double rendererArea = 24.0;
+  constexpr double metersPerRendererUnit = 0.5;
+  constexpr double squareMeters = rendererArea * metersPerRendererUnit * metersPerRendererUnit;
+  const auto meters = GetMeasurementAreaDisplayUnits(MeasurementDisplayUnit::Meters, true);
+  const auto centimeters = GetMeasurementAreaDisplayUnits(MeasurementDisplayUnit::Centimeters, true);
+  const auto millimeters = GetMeasurementAreaDisplayUnits(MeasurementDisplayUnit::Millimeters, true);
+  const auto unknown = GetMeasurementAreaDisplayUnits(MeasurementDisplayUnit::Millimeters, false);
+  EXPECT_STREQ(meters.suffix, "m\xC2\xB2");
+  EXPECT_STREQ(centimeters.suffix, "cm\xC2\xB2");
+  EXPECT_STREQ(millimeters.suffix, "mm\xC2\xB2");
+  EXPECT_STREQ(unknown.suffix, "renderer units\xC2\xB2");
+  EXPECT_DOUBLE_EQ(squareMeters * meters.multiplier, 6.0);
+  EXPECT_DOUBLE_EQ(squareMeters * centimeters.multiplier, 60'000.0);
+  EXPECT_DOUBLE_EQ(squareMeters * millimeters.multiplier, 6'000'000.0);
+  EXPECT_DOUBLE_EQ(rendererArea * unknown.multiplier, 24.0);
+}
+
 } // namespace
 } // namespace container::renderer

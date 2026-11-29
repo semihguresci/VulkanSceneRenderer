@@ -5432,6 +5432,7 @@ void GuiManager::drawViewportInteractionControls(
 namespace {
 using renderer::MeasurementSnapKind;
 using renderer::MeasurementUnitStatus;
+using renderer::MeasurementAreaPlane;
 
 constexpr ImU32 kSurfaceSelectionFill = IM_COL32(58, 197, 211, 64);
 constexpr ImU32 kSurfaceBoundaryColor = IM_COL32(255, 180, 69, 255);
@@ -5480,6 +5481,74 @@ std::string MeasurementLengthLabel(double distance, renderer::MeasurementDisplay
     std::snprintf(label, sizeof(label), "%.6g %s", value, display.suffix);
   }
   return label;
+}
+
+std::string MeasurementAreaLabel(double areaWorld, renderer::MeasurementDisplayUnit unit,
+                                 const renderer::MeasurementScale &scale) {
+  const auto units = renderer::GetMeasurementAreaDisplayUnits(unit, scale.metersPerRendererUnit.has_value());
+  const double factor = scale.metersPerRendererUnit.value_or(1.0);
+  const double value = areaWorld * factor * factor * units.multiplier;
+  if (!std::isfinite(value))
+    return "Unavailable";
+  char label[96];
+  std::snprintf(label, sizeof(label), "%.6g %s", value, units.suffix);
+  return label;
+}
+
+bool DrawMeasurementScaleDeclaration(renderer::MeasurementScale scale,
+                                     std::optional<double> &declaredScale, double &scaleInput) {
+  if (scale.status == MeasurementUnitStatus::Known && !declaredScale)
+    return false;
+  if (scale.status == MeasurementUnitStatus::Incompatible)
+    ImGui::TextWrapped("Source scales differ. Declare a shared scene scale to use metric units.");
+  else if (scale.status == MeasurementUnitStatus::Unknown)
+    ImGui::TextWrapped("Scene scale is unknown. Declare it to use metric units.");
+  else if (scale.status == MeasurementUnitStatus::Declared)
+    ImGui::TextDisabled("Declared scale  %.6g m per renderer unit", *scale.metersPerRendererUnit);
+
+  ImGui::TextUnformatted("Metres per renderer unit");
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  ImGui::InputDouble("##Measurement scale", &scaleInput, 0.0, 0.0, "%.9g");
+  bool changed = false;
+  ImGui::BeginDisabled(!std::isfinite(scaleInput) || scaleInput <= 0.0);
+  if (ImGui::SmallButton("Declare scale")) {
+    declaredScale = scaleInput;
+    changed = true;
+  }
+  ImGui::EndDisabled();
+  if (declaredScale && ImGui::SmallButton("Clear declaration")) {
+    declaredScale.reset();
+    changed = true;
+  }
+  return changed;
+}
+
+void DrawMeasurementCoordinates(const char *id, glm::dvec3 &position) {
+  ImGui::TextDisabled("Renderer X / Y / Z");
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  ImGui::InputScalarN(id, ImGuiDataType_Double, glm::value_ptr(position),
+                     3, nullptr, nullptr, "%.10g");
+}
+
+std::string PlanarLoopLabel(size_t index) {
+  return index == 0 ? "Outer loop" : "Hole " + std::to_string(index);
+}
+
+const char *PlanarAreaDiagnostic(renderer::PlanarAreaError error) {
+  using Error = renderer::PlanarAreaError;
+  switch (error) {
+  case Error::None: return "";
+  case Error::InsufficientPoints: return "Add at least three distinct vertices.";
+  case Error::NonFinitePoint: return "Enter finite coordinates within the supported range.";
+  case Error::DegenerateLoop: return "The loop has no enclosed area or contains a collapsed edge.";
+  case Error::OffPlane: return "This vertex lies outside the coplanarity tolerance. Move it onto the plane or choose an axis projection.";
+  case Error::SelfIntersection: return "This loop crosses or touches itself. Move or remove the affected vertices.";
+  case Error::IntersectingLoops: return "This loop crosses or touches another loop. Keep each hole separate and inside the outline.";
+  case Error::HoleOutside: return "The hole must lie entirely inside the outer loop.";
+  case Error::NestedHoles: return "Move the hole outside the other hole.";
+  case Error::TriangulationFailed: return "The closed outline could not be filled. Review its edges and hole clearances.";
+  }
+  return "Area is unavailable.";
 }
 
 void DrawMeasurementDistance(const renderer::ViewportDistance &distance,
@@ -5545,7 +5614,7 @@ std::optional<SurfaceSelectionAction> GuiManager::consumeSurfaceSelectionAction(
 }
 
 void GuiManager::setSurfaceSelectionSummary(SurfaceSelectionSummary summary) {
-  surfaceSelectionSummary_ = summary;
+  surfaceSelectionSummary_ = std::move(summary);
 }
 
 void GuiManager::setMeasurementRegionBox(renderer::MeasurementRegionBox box) {
@@ -5593,6 +5662,8 @@ void GuiManager::updateMeasurementCandidate(
 bool GuiManager::commitMeasurementCandidate() {
   if (!measurementCandidate_)
     return false;
+  if (measurementDraftMode() == MeasurementMode::PlanarArea)
+    return setPlanarAreaVertex({*measurementCandidate_, true}, planarMovingVertex_);
   return setMeasurementAnchor({*measurementCandidate_, true}, measurementMovingAnchor_);
 }
 
@@ -5618,6 +5689,7 @@ std::string GuiManager::measurementAnchorLabel(MeasurementMode mode, size_t inde
   case MeasurementMode::EdgeAngle: return index == 0 ? "Edge A" : "Edge B";
   case MeasurementMode::FaceAngle: return index == 0 ? "Face A" : "Face B";
   case MeasurementMode::SurfaceSelection: return "Face";
+  case MeasurementMode::PlanarArea: return "Vertex " + std::to_string(index + 1);
   }
   return {};
 }
@@ -5633,6 +5705,8 @@ const char *GuiManager::measurementAngleDescription(MeasurementMode mode) {
 
 bool GuiManager::canPlaceMeasurementPoint() const {
   const auto mode = measurementDraftMode();
+  if (mode == MeasurementMode::PlanarArea)
+    return planarMovingVertex_ || !planarOutline_.loops[planarOutline_.activeLoop].closed;
   return mode != MeasurementMode::SurfaceSelection &&
          (measurementMovingAnchor_ || mode == MeasurementMode::Chained ||
           measurementPoints_.size() < measurementMinimumPointCount(mode));
@@ -5661,6 +5735,16 @@ bool GuiManager::setMeasurementAnchor(MeasurementAnchor anchor,
 }
 
 bool GuiManager::undoMeasurementPoint() {
+  if (measurementDraftMode() == MeasurementMode::PlanarArea) {
+    if (planarHistory_.empty() || planarMovingVertex_)
+      return false;
+    planarOutline_ = std::move(planarHistory_.back());
+    planarHistory_.pop_back();
+    planarResult_.reset();
+    resetPlanarVertexSelection();
+    statusMessage_ = "Undid planar outline edit";
+    return true;
+  }
   if (measurementPoints_.empty() || measurementMovingAnchor_)
     return false;
   if (measurementSelectedAnchor_ == measurementPoints_.size() - 1)
@@ -5737,6 +5821,10 @@ std::string GuiManager::angleValueLabel(double radians) {
 
 bool GuiManager::finishMeasurement() {
   const auto mode = measurementDraftMode();
+  if (mode == MeasurementMode::PlanarArea) {
+    closePlanarAreaLoop();
+    return false; // The viewport remains in Measure for holes and adjustments.
+  }
   if (mode == MeasurementMode::SurfaceSelection || measurementMovingAnchor_ ||
       measurementPoints_.size() < measurementMinimumPointCount(mode))
     return false;
@@ -5802,6 +5890,13 @@ void GuiManager::editSavedMeasurement(size_t index) {
 }
 
 void GuiManager::cancelMeasurement() {
+  if (measurementDraftMode() == MeasurementMode::PlanarArea) {
+    if (planarMovingVertex_)
+      statusMessage_ = "Cancelled planar vertex replacement";
+    planarMovingVertex_.reset();
+    measurementCandidate_.reset();
+    return;
+  }
   statusMessage_ = measurementEditingIndex_ ? "Cancelled measurement edit" : "Cancelled measurement";
   clearMeasurementDraft();
 }
@@ -5818,6 +5913,83 @@ void GuiManager::resetMeasurements() {
   surfaceSelectionAction_.reset();
   surfaceSelectionSummary_ = {};
   surfaceSelectionControls_.regionBox = {};
+  planarOutline_ = {};
+  planarHistory_.clear();
+  planarResult_.reset();
+  planarNumericAppend_ = glm::dvec3(0.0);
+  resetPlanarVertexSelection();
+}
+
+void GuiManager::rememberPlanarAreaEdit() {
+  constexpr size_t maxUndoSteps = 32;
+  if (planarHistory_.size() == maxUndoSteps)
+    planarHistory_.erase(planarHistory_.begin());
+  planarHistory_.push_back(planarOutline_);
+  planarResult_.reset();
+}
+
+void GuiManager::resetPlanarVertexSelection() {
+  planarSelectedVertex_.reset();
+  planarMovingVertex_.reset();
+  measurementCandidate_.reset();
+}
+
+bool GuiManager::closePlanarAreaLoop() {
+  auto &loop = planarOutline_.loops[planarOutline_.activeLoop];
+  if (loop.closed || loop.vertices.size() < 3 || planarMovingVertex_)
+    return false;
+  rememberPlanarAreaEdit();
+  loop.closed = true;
+  measurementCandidate_.reset();
+  return true;
+}
+
+bool GuiManager::setPlanarAreaVertex(MeasurementAnchor anchor, std::optional<size_t> replacement) {
+  if (!FiniteMeasurementPosition(anchor.point.worldPosition))
+    return false;
+  auto &loop = planarOutline_.loops[planarOutline_.activeLoop];
+  if (replacement) {
+    if (*replacement >= loop.vertices.size())
+      return false;
+    rememberPlanarAreaEdit();
+    planarNumericEdit_ = anchor.point.worldPosition;
+    loop.vertices[*replacement] = std::move(anchor);
+    planarSelectedVertex_ = replacement;
+    planarMovingVertex_.reset();
+    return true;
+  }
+  if (loop.closed || planarMovingVertex_)
+    return false;
+  rememberPlanarAreaEdit();
+  loop.vertices.push_back(std::move(anchor));
+  return true;
+}
+
+const renderer::PlanarAreaResult *GuiManager::planarAreaResult() const {
+  if (std::ranges::any_of(planarOutline_.loops, [](const auto &loop) { return !loop.closed; }))
+    return nullptr;
+  if (!planarResult_) {
+    std::vector<std::vector<glm::dvec3>> positions(planarOutline_.loops.size());
+    std::vector<std::span<const glm::dvec3>> loops;
+    loops.reserve(positions.size());
+    for (size_t index = 0; index < positions.size(); ++index) {
+      auto &vertices = positions[index];
+      vertices.reserve(planarOutline_.loops[index].vertices.size());
+      for (const auto &anchor : planarOutline_.loops[index].vertices)
+        vertices.push_back(anchor.point.worldPosition);
+      loops.emplace_back(vertices);
+    }
+    planarResult_ = renderer::CalculateMeasurementPlanarArea(loops, planarOutline_.plane);
+  }
+  return &*planarResult_;
+}
+
+renderer::MeasurementScale GuiManager::planarAreaScale() const {
+  std::vector<renderer::MeasurementPointUnits> points;
+  for (const auto &loop : planarOutline_.loops)
+    for (const auto &anchor : loop.vertices)
+      points.push_back({anchor.fromGeometry, anchor.point.metersPerRendererUnit});
+  return renderer::ResolveMeasurementScale(points, measurementSceneScale_, declaredMeasurementScale_);
 }
 
 void GuiManager::drawSurfaceSelectionControls(bool active) {
@@ -5938,6 +6110,8 @@ void GuiManager::drawSurfaceSelectionControls(bool active) {
   ImGui::SeparatorText("Source shells");
   ImGui::TextWrapped("Open %zu  |  Closed %zu  |  Non-manifold %zu", summary.openSourceComponents,
                      summary.closedSourceComponents, summary.nonManifoldSourceComponents);
+  if (summary.faces != 0)
+    drawSurfaceAreaValues();
   if (ImGui::CollapsingHeader("Surface selection rules")) {
     ImGui::TextWrapped("Connected patch follows shared edges within the crease angle. Connected shell follows the full source component.");
     ImGui::TextWrapped("Rectangle and lasso include faces crossing the region. A lasso is closed automatically and uses even-odd fill.");
@@ -5947,15 +6121,222 @@ void GuiManager::drawSurfaceSelectionControls(bool active) {
   }
 }
 
+void GuiManager::drawSurfaceAreaValues() {
+  const auto &summary = surfaceSelectionSummary_;
+  const auto resolveScale = [&] {
+    auto scale = summary.measurementScale;
+    if (!scale.metersPerRendererUnit && declaredMeasurementScale_)
+      scale = {MeasurementUnitStatus::Declared, declaredMeasurementScale_};
+    return scale;
+  };
+  auto scale = resolveScale();
+  ImGui::SeparatorText("Area and boundaries");
+  drawMeasurementDisplayUnits();
+  if (DrawMeasurementScaleDeclaration(scale, declaredMeasurementScale_, measurementScaleInput_))
+    scale = resolveScale();
+  ImGui::TextWrapped("True surface area  %s",
+                     MeasurementAreaLabel(summary.surfaceAreaWorld, measurementDisplayUnit_, scale).c_str());
+  int plane = static_cast<int>(surfaceProjection_);
+  if (ImGui::Combo("Projection plane", &plane, "None\0XY\0XZ (ground)\0YZ\0"))
+    surfaceProjection_ = static_cast<MeasurementAreaPlane>(plane);
+  if (surfaceProjection_ != MeasurementAreaPlane::AsDrawn) {
+    const auto index = static_cast<size_t>(surfaceProjection_) - 1;
+    constexpr std::array planes{"XY", "XZ (ground)", "YZ"};
+    ImGui::TextWrapped("Projected area on %s  %s", planes[index],
+                       MeasurementAreaLabel(summary.projectedAreasWorld[index], measurementDisplayUnit_, scale).c_str());
+    ImGui::TextWrapped("Areas of projected faces are summed. Overlaps count separately.");
+  }
+  if (!summary.boundaryLoopLengthsWorld.empty() &&
+      ImGui::TreeNodeEx("Boundary loop lengths", ImGuiTreeNodeFlags_DefaultOpen)) {
+    const double factor = scale.metersPerRendererUnit.value_or(1.0);
+    for (size_t index = 0; index < summary.boundaryLoopLengthsWorld.size(); ++index) {
+      ImGui::TextWrapped("Loop %zu  %s", index + 1,
+                         MeasurementLengthLabel(summary.boundaryLoopLengthsWorld[index] * factor,
+                                                measurementDisplayUnit_, scale.metersPerRendererUnit.has_value()).c_str());
+    }
+    ImGui::TreePop();
+  }
+}
+
+void GuiManager::drawPlanarAreaControls(bool active) {
+  using renderer::PlanarAreaError;
+  drawMeasurementDisplayUnits();
+  drawMeasurementSnapControls(MeasurementMode::PlanarArea);
+  int plane = static_cast<int>(planarOutline_.plane);
+  if (ImGui::Combo("Measurement plane", &plane, "As drawn\0XY\0XZ (ground)\0YZ\0")) {
+    rememberPlanarAreaEdit();
+    planarOutline_.plane = static_cast<MeasurementAreaPlane>(plane);
+  }
+  ShowItemTooltip("Axis projections use a plane through the first outer vertex. Renderer +Y is up.");
+
+  ImGui::SeparatorText("Outline");
+  ImGui::BeginDisabled(planarMovingVertex_.has_value());
+  if (ImGui::BeginCombo("Loop", PlanarLoopLabel(planarOutline_.activeLoop).c_str())) {
+    for (size_t index = 0; index < planarOutline_.loops.size(); ++index) {
+      if (ImGui::Selectable(PlanarLoopLabel(index).c_str(), index == planarOutline_.activeLoop)) {
+        planarOutline_.activeLoop = index;
+        resetPlanarVertexSelection();
+      }
+    }
+    ImGui::EndCombo();
+  }
+  ImGui::EndDisabled();
+
+  const size_t loopIndex = planarOutline_.activeLoop;
+  const bool closed = planarOutline_.loops[loopIndex].closed;
+  const size_t vertexCount = planarOutline_.loops[loopIndex].vertices.size();
+  ImGui::TextDisabled("%zu vertices  |  %s", vertexCount, closed ? "Closed" : "Open");
+  if (active && planarMovingVertex_)
+    ImGui::TextWrapped("Pick a replacement for vertex %zu.", *planarMovingVertex_ + 1);
+  else if (active && !closed)
+    ImGui::TextWrapped("Pick vertices in order, then close the loop.");
+  if (active && canPlaceMeasurementPoint() && measurementCandidate_) {
+    ImGui::TextWrapped("%s  |  %s", MeasurementSnapLabel(measurementCandidate_->kind),
+                       measurementCandidate_->occurrenceLabel.c_str());
+  }
+
+  if (ImGui::BeginTable("PlanarLoopActions", 2, ImGuiTableFlags_SizingStretchSame)) {
+    const auto action = [](const char *label, bool enabled) {
+      ImGui::TableNextColumn();
+      ImGui::BeginDisabled(!enabled);
+      const bool pressed = ImGui::Button(label, {-FLT_MIN, 0.0f});
+      ImGui::EndDisabled();
+      return pressed;
+    };
+    if (closed) {
+      if (action("Reopen loop", !planarMovingVertex_)) {
+        rememberPlanarAreaEdit();
+        planarOutline_.loops[loopIndex].closed = false;
+      }
+    } else {
+      if (action("Close loop", vertexCount >= 3 && !planarMovingVertex_))
+        closePlanarAreaLoop();
+      ShowItemTooltip("Connect the final vertex to the first (Enter).", ImGuiHoveredFlags_AllowWhenDisabled);
+    }
+    const bool allClosed = std::ranges::all_of(planarOutline_.loops, [](const auto &loop) { return loop.closed; });
+    if (action("Add hole", allClosed && !planarMovingVertex_)) {
+      rememberPlanarAreaEdit();
+      planarOutline_.loops.emplace_back();
+      planarOutline_.activeLoop = planarOutline_.loops.size() - 1;
+      resetPlanarVertexSelection();
+      measurementToolChange_ = ViewportTool::Measure;
+    }
+    if (action("Undo outline edit", !planarHistory_.empty() && !planarMovingVertex_))
+      undoMeasurementPoint();
+    ShowItemTooltip("Undo the last outline change (Backspace).", ImGuiHoveredFlags_AllowWhenDisabled);
+    if (action("Remove hole", planarOutline_.activeLoop != 0 && !planarMovingVertex_)) {
+      rememberPlanarAreaEdit();
+      planarOutline_.loops.erase(planarOutline_.loops.begin() + planarOutline_.activeLoop);
+      planarOutline_.activeLoop = 0;
+      resetPlanarVertexSelection();
+    }
+    const bool hasOutline = planarOutline_.loops.size() > 1 || !planarOutline_.loops.front().vertices.empty();
+    if (action("Clear outline", hasOutline && !planarMovingVertex_)) {
+      rememberPlanarAreaEdit();
+      planarOutline_.loops.clear();
+      planarOutline_.loops.emplace_back();
+      planarOutline_.activeLoop = 0;
+      resetPlanarVertexSelection();
+    }
+    ImGui::EndTable();
+  }
+
+  auto &loop = planarOutline_.loops[planarOutline_.activeLoop];
+  const auto vertexLabel = [](size_t index) { return "Vertex " + std::to_string(index + 1); };
+  if (!loop.vertices.empty()) {
+    const auto preview = planarSelectedVertex_ ? vertexLabel(*planarSelectedVertex_) : "Choose a vertex";
+    ImGui::BeginDisabled(planarMovingVertex_.has_value());
+    if (ImGui::BeginCombo("Edit vertex", preview.c_str())) {
+      for (size_t index = 0; index < loop.vertices.size(); ++index) {
+        if (ImGui::Selectable(vertexLabel(index).c_str(), planarSelectedVertex_ == index)) {
+          planarSelectedVertex_ = index;
+          planarNumericEdit_ = loop.vertices[index].point.worldPosition;
+        }
+      }
+      ImGui::EndCombo();
+    }
+    ImGui::EndDisabled();
+  }
+  if (planarSelectedVertex_) {
+    const size_t index = *planarSelectedVertex_;
+    const auto &anchor = loop.vertices[index];
+    if (anchor.fromGeometry)
+      ImGui::TextWrapped("%s  |  %s", MeasurementSnapLabel(anchor.point.kind), anchor.point.occurrenceLabel.c_str());
+    if (planarMovingVertex_) {
+      if (ImGui::SmallButton("Cancel move")) {
+        planarMovingVertex_.reset();
+        measurementCandidate_.reset();
+      }
+    } else {
+      if (ImGui::SmallButton("Pick replacement")) {
+        planarMovingVertex_ = index;
+        measurementToolChange_ = ViewportTool::Measure;
+      }
+      DrawMeasurementCoordinates("##EditPlanarVertex", planarNumericEdit_);
+      ImGui::BeginDisabled(anchor.point.worldPosition == planarNumericEdit_ ||
+                           !FiniteMeasurementPosition(planarNumericEdit_));
+      if (ImGui::SmallButton("Use coordinates")) {
+        setPlanarAreaVertex({{.worldPosition = planarNumericEdit_, .occurrenceLabel = "Entered coordinates"}, false}, index);
+      }
+      ImGui::EndDisabled();
+      if (ImGui::SmallButton("Remove vertex")) {
+        rememberPlanarAreaEdit();
+        loop.vertices.erase(loop.vertices.begin() + index);
+        if (loop.vertices.size() < 3)
+          loop.closed = false;
+        resetPlanarVertexSelection();
+      }
+    }
+  }
+  if (!planarMovingVertex_ && !loop.closed && ImGui::CollapsingHeader("Numeric coordinates")) {
+    DrawMeasurementCoordinates("##AppendPlanarVertex", planarNumericAppend_);
+    ImGui::BeginDisabled(!FiniteMeasurementPosition(planarNumericAppend_));
+    if (ImGui::SmallButton("Add vertex")) {
+      setPlanarAreaVertex({{.worldPosition = planarNumericAppend_, .occurrenceLabel = "Entered coordinates"}, false});
+    }
+    ImGui::EndDisabled();
+  }
+
+  const auto *result = planarAreaResult();
+  if (!result)
+    return;
+  ImGui::SeparatorText("Results");
+  if (result->error != PlanarAreaError::None) {
+    if (result->offendingLoop < planarOutline_.loops.size()) {
+      const auto label = PlanarLoopLabel(result->offendingLoop);
+      if (result->offendingVertex < planarOutline_.loops[result->offendingLoop].vertices.size())
+        ImGui::TextUnformatted((label + " / " + vertexLabel(result->offendingVertex)).c_str());
+      else
+        ImGui::TextUnformatted(label.c_str());
+    }
+    ImGui::TextWrapped("%s", PlanarAreaDiagnostic(result->error));
+  } else {
+    auto scale = planarAreaScale();
+    if (DrawMeasurementScaleDeclaration(scale, declaredMeasurementScale_, measurementScaleInput_))
+      scale = planarAreaScale();
+    ImGui::TextWrapped("Planar area  %s", MeasurementAreaLabel(result->area, measurementDisplayUnit_, scale).c_str());
+    const auto length = [&](double worldLength) {
+      return MeasurementLengthLabel(worldLength * scale.metersPerRendererUnit.value_or(1.0),
+                                    measurementDisplayUnit_, scale.metersPerRendererUnit.has_value());
+    };
+    ImGui::TextWrapped("Total boundary length  %s", length(result->perimeter).c_str());
+    if (result->loopLengths.size() > 1 && ImGui::TreeNodeEx("Loop lengths", ImGuiTreeNodeFlags_DefaultOpen)) {
+      for (size_t index = 0; index < result->loopLengths.size(); ++index)
+        ImGui::TextWrapped("%s  %s", PlanarLoopLabel(index).c_str(), length(result->loopLengths[index]).c_str());
+      ImGui::TreePop();
+    }
+  }
+  if (ImGui::TreeNode("Outline tolerances")) {
+    if (planarOutline_.plane == MeasurementAreaPlane::AsDrawn)
+      ImGui::TextWrapped("Coplanarity  %.6g renderer units", result->coplanarityTolerance);
+    ImGui::TextWrapped("Closure and contact  %.6g renderer units", result->closureTolerance);
+    ImGui::TreePop();
+  }
+}
+
 void GuiManager::drawMeasurementAnchors() {
   const auto mode = measurementDraftMode();
   const bool geometryAngle = mode == MeasurementMode::EdgeAngle || mode == MeasurementMode::FaceAngle;
-  const auto readCoordinates = [](const char *id, glm::dvec3 &position) {
-    ImGui::TextDisabled("Renderer X / Y / Z");
-    ImGui::SetNextItemWidth(-FLT_MIN);
-    ImGui::InputScalarN(id, ImGuiDataType_Double, glm::value_ptr(position),
-                        3, nullptr, nullptr, "%.10g");
-  };
   if (!measurementPoints_.empty()) {
     ImGui::SeparatorText("Anchors");
     for (size_t index = 0; index < measurementPoints_.size(); ++index) {
@@ -5993,7 +6374,7 @@ void GuiManager::drawMeasurementAnchors() {
         measurementToolChange_ = ViewportTool::Measure;
       }
       if (!geometryAngle) {
-        readCoordinates("##EditMeasurementAnchor", measurementNumericEdit_);
+        DrawMeasurementCoordinates("##EditMeasurementAnchor", measurementNumericEdit_);
         ImGui::BeginDisabled(anchor.point.worldPosition == measurementNumericEdit_ ||
                              !FiniteMeasurementPosition(measurementNumericEdit_));
         if (ImGui::SmallButton("Use coordinates")) {
@@ -6007,7 +6388,7 @@ void GuiManager::drawMeasurementAnchors() {
   }
   if (!geometryAngle && !measurementMovingAnchor_ && canPlaceMeasurementPoint() &&
       ImGui::CollapsingHeader("Numeric coordinates")) {
-    readCoordinates("##AppendMeasurementAnchor", measurementNumericAppend_);
+    DrawMeasurementCoordinates("##AppendMeasurementAnchor", measurementNumericAppend_);
     ImGui::BeginDisabled(!FiniteMeasurementPosition(measurementNumericAppend_));
     if (ImGui::SmallButton("Add point")) {
       const MeasurementCandidate point{.worldPosition = measurementNumericAppend_,
@@ -6016,6 +6397,33 @@ void GuiManager::drawMeasurementAnchors() {
     }
     ImGui::EndDisabled();
   }
+}
+
+void GuiManager::drawMeasurementDisplayUnits() {
+  int displayUnit = static_cast<int>(measurementDisplayUnit_);
+  if (ImGui::Combo("Display units", &displayUnit, "Metres (m)\0Centimetres (cm)\0Millimetres (mm)\0"))
+    measurementDisplayUnit_ = static_cast<renderer::MeasurementDisplayUnit>(displayUnit);
+}
+
+void GuiManager::drawMeasurementSnapControls(MeasurementMode mode) {
+  const auto snap = measureSnapMode();
+  if (mode == MeasurementMode::EdgeAngle || mode == MeasurementMode::FaceAngle) {
+    ImGui::TextDisabled("Snap  %s", MeasurementSnapLabel(snap));
+  } else if (ImGui::BeginCombo("Snap", MeasurementSnapLabel(snap))) {
+    for (const auto &[kind, label] : kMeasurementSnaps) {
+      if (ImGui::Selectable(label, measureSnapMode_ == kind)) {
+        measureSnapMode_ = kind;
+        measurementCandidate_.reset();
+      }
+    }
+    ImGui::EndCombo();
+  }
+  const bool radiusUsed = snap == MeasurementSnapKind::Vertex || snap == MeasurementSnapKind::Edge ||
+      snap == MeasurementSnapKind::EdgeMidpoint || snap == MeasurementSnapKind::BoundsCorner;
+  ImGui::BeginDisabled(!radiusUsed);
+  ImGui::SliderFloat("Snap radius (px)", &measureSnapRadiusPixels_, 1.0f, 64.0f,
+                     "%.0f", ImGuiSliderFlags_AlwaysClamp);
+  ImGui::EndDisabled();
 }
 
 void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
@@ -6049,14 +6457,18 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
   int modeIndex = static_cast<int>(measurementDraftMode());
   ImGui::BeginDisabled(!measurementPoints_.empty() || measurementEditingIndex_.has_value());
   if (ImGui::Combo("Measurement type", &modeIndex,
-                   "Two-point ruler\0Chained ruler\0Three-point angle\0Edge angle\0Face angle\0Surface selection\0")) {
+                   "Two-point ruler\0Chained ruler\0Three-point angle\0Edge angle\0Face angle\0Surface selection\0Planar area\0")) {
     measurementMode_ = static_cast<MeasurementMode>(modeIndex);
     measurementCandidate_.reset();
+    planarMovingVertex_.reset();
   }
   ImGui::EndDisabled();
   const auto mode = measurementDraftMode();
-  if (mode == MeasurementMode::SurfaceSelection) {
-    drawSurfaceSelectionControls(active);
+  if (mode == MeasurementMode::SurfaceSelection || mode == MeasurementMode::PlanarArea) {
+    if (mode == MeasurementMode::SurfaceSelection)
+      drawSurfaceSelectionControls(active);
+    else
+      drawPlanarAreaControls(active);
     ImGui::End();
     if (!measurementsVisible_ && active)
       measurementToolChange_ = ViewportTool::Select;
@@ -6068,28 +6480,9 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
     if (mode == MeasurementMode::FaceAngle)
       ImGui::TextWrapped("Pick one planar mesh facet on each surface. For a curved surface, the result describes the selected facet.");
   } else {
-    int displayUnit = static_cast<int>(measurementDisplayUnit_);
-    if (ImGui::Combo("Display units", &displayUnit, "Metres (m)\0Centimetres (cm)\0Millimetres (mm)\0"))
-      measurementDisplayUnit_ = static_cast<renderer::MeasurementDisplayUnit>(displayUnit);
+    drawMeasurementDisplayUnits();
   }
-  const auto snap = measureSnapMode();
-  if (mode == MeasurementMode::EdgeAngle || mode == MeasurementMode::FaceAngle) {
-    ImGui::TextDisabled("Snap  %s", MeasurementSnapLabel(snap));
-  } else if (ImGui::BeginCombo("Snap", MeasurementSnapLabel(snap))) {
-    for (const auto &[kind, label] : kMeasurementSnaps) {
-      if (ImGui::Selectable(label, measureSnapMode_ == kind)) {
-        measureSnapMode_ = kind;
-        measurementCandidate_.reset();
-      }
-    }
-    ImGui::EndCombo();
-  }
-  const bool radiusUsed = snap == MeasurementSnapKind::Vertex || snap == MeasurementSnapKind::Edge ||
-      snap == MeasurementSnapKind::EdgeMidpoint || snap == MeasurementSnapKind::BoundsCorner;
-  ImGui::BeginDisabled(!radiusUsed);
-  ImGui::SliderFloat("Snap radius (px)", &measureSnapRadiusPixels_, 1.0f, 64.0f,
-                     "%.0f", ImGuiSliderFlags_AlwaysClamp);
-  ImGui::EndDisabled();
+  drawMeasurementSnapControls(mode);
 
   if (measurementEditingIndex_)
     ImGui::TextDisabled("Editing measurement %u", savedMeasurements_[*measurementEditingIndex_].id);
@@ -6203,30 +6596,8 @@ void GuiManager::drawMeasurementResults() {
   auto scale = measurementDraftScale();
   auto &declaredScale = measurementEditingIndex_ ? measurementEditDeclaredScale_ : declaredMeasurementScale_;
   auto &scaleInput = measurementEditingIndex_ ? measurementEditScaleInput_ : measurementScaleInput_;
-  if (scale.status != MeasurementUnitStatus::Known || declaredScale) {
-    if (scale.status == MeasurementUnitStatus::Incompatible)
-      ImGui::TextWrapped("Source scales differ. Declare the shared scene scale for metres.");
-    else if (scale.status == MeasurementUnitStatus::Unknown)
-      ImGui::TextWrapped("Scene scale is unknown. Declare it for measurements in metres.");
-    else if (declaredScale)
-      ImGui::TextDisabled("Declared scale  %.6g m per renderer unit", *declaredScale);
-    ImGui::TextUnformatted("Metres per renderer unit");
-    ImGui::SetNextItemWidth(-FLT_MIN);
-    ImGui::InputDouble("##Measurement scale", &scaleInput, 0.0, 0.0, "%.9g");
-    ImGui::BeginDisabled(!std::isfinite(scaleInput) || scaleInput <= 0.0);
-    if (ImGui::SmallButton("Declare scale")) {
-      declaredScale = scaleInput;
-      scale = measurementDraftScale();
-    }
-    ImGui::EndDisabled();
-    if (declaredScale) {
-      ImGui::SameLine();
-      if (ImGui::SmallButton("Clear declaration")) {
-        declaredScale.reset();
-        scale = measurementDraftScale();
-      }
-    }
-  }
+  if (DrawMeasurementScaleDeclaration(scale, declaredScale, scaleInput))
+    scale = measurementDraftScale();
 
   if (measurementPoints_.size() >= 2) {
     ImGui::SeparatorText("Results");
@@ -6242,6 +6613,86 @@ void GuiManager::drawMeasurementResults() {
   }
 
 }
+
+namespace {
+void DrawProjectedMeasurementTriangle(ImDrawList &draw, const ImGuiViewport &viewport,
+                                      const glm::dmat4 &viewProjection,
+                                      const std::array<glm::dvec3, 3> &triangle, ImU32 color) {
+  const glm::dvec2 viewportPixels(viewport.Size.x, viewport.Size.y);
+  const auto screenPoint = [&](glm::dvec2 pixels) {
+    return ImVec2{viewport.Pos.x + static_cast<float>(pixels.x),
+                  viewport.Pos.y + static_cast<float>(pixels.y)};
+  };
+  // A convex triangle clipped by the six Vulkan clip planes has at most nine
+  // corners. Clip before dividing by W so near-plane crossings stay bounded.
+  constexpr size_t maxCorners = 9;
+  std::array<glm::dvec4, maxCorners> polygon;
+  size_t count = triangle.size();
+  bool needsClipping = false;
+  for (size_t i = 0; i < count; ++i) {
+    const auto clip = viewProjection * glm::dvec4(triangle[i], 1.0);
+    if (!std::isfinite(clip.x) || !std::isfinite(clip.y) ||
+        !std::isfinite(clip.z) || !std::isfinite(clip.w))
+      return;
+    polygon[i] = clip;
+    needsClipping |= std::abs(clip.x) > clip.w || std::abs(clip.y) > clip.w ||
+                     clip.z < 0.0 || clip.z > clip.w;
+  }
+  const auto planeDistance = [](glm::dvec4 point, size_t plane) {
+    if (plane < 4) {
+      const double component = point[plane / 2];
+      return point.w + (plane % 2 == 0 ? component : -component);
+    }
+    return plane == 4 ? point.z : point.w - point.z;
+  };
+  for (size_t plane = 0; needsClipping && plane < 6; ++plane) {
+    std::array<glm::dvec4, maxCorners> clipped;
+    size_t nextCount = 0;
+    auto previous = polygon[count - 1];
+    double previousDistance = planeDistance(previous, plane);
+    if (!std::isfinite(previousDistance))
+      return;
+    for (size_t i = 0; i < count; ++i) {
+      const auto current = polygon[i];
+      const double distance = planeDistance(current, plane);
+      if (!std::isfinite(distance))
+        return;
+      if ((previousDistance < 0.0 && distance > 0.0) ||
+          (previousDistance > 0.0 && distance < 0.0)) {
+        clipped[nextCount++] = glm::mix(previous, current, previousDistance / (previousDistance - distance));
+      }
+      if (distance >= 0.0)
+        clipped[nextCount++] = current;
+      previous = current;
+      previousDistance = distance;
+    }
+    if (nextCount < 3)
+      return;
+    std::copy_n(clipped.begin(), nextCount, polygon.begin());
+    count = nextCount;
+  }
+
+  std::array<ImVec2, maxCorners> projected;
+  for (size_t i = 0; i < count; ++i) {
+    if (polygon[i].w <= 0.0)
+      return;
+    const auto ndc = glm::clamp(glm::dvec2(polygon[i]) / polygon[i].w, -1.0, 1.0);
+    // ImGui uses top-left pixels, matching a negative-height Vulkan viewport.
+    projected[i] = screenPoint((glm::dvec2(0.5) + glm::dvec2(0.5, -0.5) * ndc) * viewportPixels);
+  }
+  float area = 0.0f;
+  const ImVec2 origin = projected[0];
+  for (size_t i = 1; i + 1 < count; ++i) {
+    const auto a = projected[i], b = projected[i + 1];
+    area += (a.x - origin.x) * (b.y - origin.y) - (a.y - origin.y) * (b.x - origin.x);
+  }
+  if (area == 0.0f)
+    return;
+  if (area < 0.0f)
+    std::reverse(projected.begin(), projected.begin() + count);
+  draw.AddConvexPolyFilled(projected.data(), static_cast<int>(count), color);
+}
+} // namespace
 
 void GuiManager::drawSurfaceSelectionOverlay(
     const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection, ViewportTool tool,
@@ -6268,83 +6719,12 @@ void GuiManager::drawSurfaceSelectionOverlay(
   const auto savedFlags = draw->Flags;
   draw->Flags &= ~ImDrawListFlags_AntiAliasedFill;
 
-  const auto fillTriangle = [&](const std::array<glm::dvec3, 3> &triangle, ImU32 color) {
-    // A convex triangle clipped by the six Vulkan clip planes has at most nine
-    // corners. Clip before dividing by W so near-plane crossings stay bounded.
-    constexpr size_t maxCorners = 9;
-    std::array<glm::dvec4, maxCorners> polygon;
-    size_t count = triangle.size();
-    bool needsClipping = false;
-    for (size_t i = 0; i < count; ++i) {
-      const auto clip = viewProjection * glm::dvec4(triangle[i], 1.0);
-      if (!std::isfinite(clip.x) || !std::isfinite(clip.y) ||
-          !std::isfinite(clip.z) || !std::isfinite(clip.w))
-        return;
-      polygon[i] = clip;
-      needsClipping |= std::abs(clip.x) > clip.w || std::abs(clip.y) > clip.w ||
-                       clip.z < 0.0 || clip.z > clip.w;
-    }
-    const auto planeDistance = [](glm::dvec4 point, size_t plane) {
-      if (plane < 4) {
-        const double component = point[plane / 2];
-        return point.w + (plane % 2 == 0 ? component : -component);
-      }
-      return plane == 4 ? point.z : point.w - point.z;
-    };
-    for (size_t plane = 0; needsClipping && plane < 6; ++plane) {
-      std::array<glm::dvec4, maxCorners> clipped;
-      size_t nextCount = 0;
-      auto previous = polygon[count - 1];
-      double previousDistance = planeDistance(previous, plane);
-      if (!std::isfinite(previousDistance))
-        return;
-      for (size_t i = 0; i < count; ++i) {
-        const auto current = polygon[i];
-        const double distance = planeDistance(current, plane);
-        if (!std::isfinite(distance))
-          return;
-        if ((previousDistance < 0.0 && distance > 0.0) ||
-            (previousDistance > 0.0 && distance < 0.0)) {
-          clipped[nextCount++] = glm::mix(previous, current, previousDistance / (previousDistance - distance));
-        }
-        if (distance >= 0.0)
-          clipped[nextCount++] = current;
-        previous = current;
-        previousDistance = distance;
-      }
-      if (nextCount < 3)
-        return;
-      std::copy_n(clipped.begin(), nextCount, polygon.begin());
-      count = nextCount;
-    }
-
-    std::array<ImVec2, maxCorners> projected;
-    for (size_t i = 0; i < count; ++i) {
-      if (polygon[i].w <= 0.0)
-        return;
-      const auto ndc = glm::clamp(glm::dvec2(polygon[i]) / polygon[i].w, -1.0, 1.0);
-      // ImGui uses top-left pixels, matching a negative-height Vulkan viewport.
-      projected[i] = screenPoint((glm::dvec2(0.5) + glm::dvec2(0.5, -0.5) * ndc) * viewportPixels);
-    }
-    float area = 0.0f;
-    const ImVec2 origin = projected[0];
-    for (size_t i = 1; i + 1 < count; ++i) {
-      const auto a = projected[i], b = projected[i + 1];
-      area += (a.x - origin.x) * (b.y - origin.y) - (a.y - origin.y) * (b.x - origin.x);
-    }
-    if (area == 0.0f)
-      return;
-    if (area < 0.0f)
-      std::reverse(projected.begin(), projected.begin() + count);
-    draw->AddConvexPolyFilled(projected.data(), static_cast<int>(count), color);
-  };
-
   // Do not stroke the tessellation's internal edges. A shared diagonal should
   // read as one selected surface, with its boundary shown independently.
   for (const auto &triangle : triangles)
-    fillTriangle(triangle, kSurfaceSelectionFill);
+    DrawProjectedMeasurementTriangle(*draw, *viewport, viewProjection, triangle, kSurfaceSelectionFill);
   if (hover)
-    fillTriangle(*hover, IM_COL32(159, 211, 252, 70));
+    DrawProjectedMeasurementTriangle(*draw, *viewport, viewProjection, *hover, IM_COL32(159, 211, 252, 70));
   draw->Flags = savedFlags | ImDrawListFlags_AntiAliasedLines;
   const auto stroke = [&](glm::dvec3 a, glm::dvec3 b, ImU32 color, float width) {
     const auto segment = renderer::ProjectMeasurementSegment(viewProjection, viewportPixels, a, b);
@@ -6678,6 +7058,87 @@ void GuiManager::drawAngleMeasurementOverlay(
   draw->PopClipRect();
 }
 
+void GuiManager::drawPlanarAreaOverlay(const GuiPanelBounds &clipBounds,
+                                       const glm::dmat4 &viewProjection, bool active) const {
+  auto *viewport = ImGui::GetMainViewport();
+  const glm::dvec2 viewportPixels(viewport->Size.x, viewport->Size.y);
+  const auto screenPoint = [&](glm::dvec2 pixels) {
+    return ImVec2{viewport->Pos.x + static_cast<float>(pixels.x),
+                  viewport->Pos.y + static_cast<float>(pixels.y)};
+  };
+  const ImVec2 min{clipBounds.position.x, clipBounds.position.y};
+  const ImVec2 max{min.x + clipBounds.size.x, min.y + clipBounds.size.y};
+  ImDrawList *draw = ImGui::GetBackgroundDrawList(viewport);
+  draw->PushClipRect(min, max, true);
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  const auto flags = draw->Flags;
+  constexpr ImU32 outerColor = IM_COL32(94, 226, 235, 255);
+  constexpr ImU32 holeColor = IM_COL32(252, 193, 100, 255);
+  constexpr ImU32 candidateColor = IM_COL32(222, 241, 255, 235);
+  const auto stroke = [&](glm::dvec3 a, glm::dvec3 b, ImU32 color, float width) {
+    const auto segment = renderer::ProjectMeasurementSegment(viewProjection, viewportPixels, a, b);
+    if (segment) {
+      const auto first = screenPoint((*segment)[0].screenPixels);
+      const auto second = screenPoint((*segment)[1].screenPixels);
+      draw->AddLine(first, second, IM_COL32(13, 20, 31, 235), (width + 2.0f) * dpi);
+      draw->AddLine(first, second, color, width * dpi);
+    }
+  };
+  const auto marker = [&](glm::dvec3 world, ImU32 color, bool selected) {
+    const auto position = renderer::ProjectMeasurementPoint(viewProjection, viewportPixels, world);
+    if (!position)
+      return;
+    const ImVec2 center = screenPoint(position->screenPixels);
+    const float radius = (selected ? 5.0f : 3.0f) * dpi;
+    draw->AddCircleFilled(center, radius + dpi, IM_COL32(13, 20, 31, 235));
+    draw->AddCircleFilled(center, radius, color);
+  };
+
+  const bool preview = active && measurementCandidate_ && canPlaceMeasurementPoint();
+  const bool replacementPreview = preview && planarMovingVertex_;
+  const auto *result = planarAreaResult();
+  const bool valid = result && result->error == renderer::PlanarAreaError::None;
+  const bool showFill = valid && !replacementPreview;
+  if (showFill) {
+    draw->Flags &= ~ImDrawListFlags_AntiAliasedFill;
+    for (const auto &triangle : result->fillTriangles) {
+      DrawProjectedMeasurementTriangle(*draw, *viewport, viewProjection, triangle,
+                                       IM_COL32(74, 195, 215, 72));
+    }
+  }
+  draw->Flags = flags | ImDrawListFlags_AntiAliasedLines;
+  for (size_t index = 0; index < planarOutline_.loops.size(); ++index) {
+    const auto &loop = planarOutline_.loops[index];
+    if (loop.vertices.empty())
+      continue;
+    const bool activeLoop = index == planarOutline_.activeLoop;
+    const auto *projected = showFill ? &result->planarLoops[index] : nullptr;
+    const size_t count = projected ? projected->size() : loop.vertices.size();
+    const auto position = [&](size_t vertex) {
+      if (replacementPreview && activeLoop && planarMovingVertex_ == vertex)
+        return measurementCandidate_->worldPosition;
+      return projected ? (*projected)[vertex] : loop.vertices[vertex].point.worldPosition;
+    };
+    const ImU32 color = index == 0 ? outerColor : holeColor;
+    const float width = activeLoop ? 2.1f : 1.5f;
+    for (size_t vertex = 1; vertex < count; ++vertex)
+      stroke(position(vertex - 1), position(vertex), color, width);
+    if (loop.closed && count > 2)
+      stroke(position(count - 1), position(0), color, width);
+    for (size_t vertex = 0; vertex < count; ++vertex) {
+      const bool selected = activeLoop && planarSelectedVertex_ == vertex;
+      const bool offender = result && !valid && result->offendingLoop == index && result->offendingVertex == vertex;
+      marker(position(vertex), offender ? kSurfaceNonManifoldColor : color, selected || offender);
+    }
+    if (activeLoop && preview && !replacementPreview)
+      stroke(position(count - 1), measurementCandidate_->worldPosition, candidateColor, 1.2f);
+  }
+  if (preview)
+    marker(measurementCandidate_->worldPosition, candidateColor, true);
+  draw->Flags = flags;
+  draw->PopClipRect();
+}
+
 void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
                                         const glm::dmat4 &viewProjection,
                                         ViewportTool tool) const {
@@ -6685,6 +7146,10 @@ void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
       clipBounds.size.x <= 0.0f || clipBounds.size.y <= 0.0f ||
       measurementSelectsSurfaces() || (!measurementsVisible_ && tool != ViewportTool::Measure))
     return;
+  if (measurementDraftMode() == MeasurementMode::PlanarArea) {
+    drawPlanarAreaOverlay(clipBounds, viewProjection, tool == ViewportTool::Measure);
+    return;
+  }
   const SavedMeasurement *saved = nullptr;
   if (tool != ViewportTool::Measure && measurementPoints_.empty() && !measurementEditingIndex_ &&
       selectedMeasurement_ && *selectedMeasurement_ < savedMeasurements_.size())

@@ -210,6 +210,32 @@ restores the previous selection, and **Clear** empties it. The highlights and
 surface diagnostics use the resulting source face IDs, so they follow the
 geometry as you orbit or edit the camera.
 
+### Measure surface and planar area
+
+**Surface selection** reports the true 3D area of the selected mesh triangles
+and the length of each closed boundary loop. Each face contributes once within
+its occurrence. If you choose an XY, XZ, or YZ projection, the panel also shows
+the sum of the projected face areas on that world plane. Overlapping face
+projections contribute individually. Display units apply to both square areas
+and linear boundary lengths. For a selection with unknown or incompatible source
+scales, use renderer units or declare a shared number of metres per renderer unit.
+
+For a floor outline, wall opening, or footprint, choose **Planar area**. Place
+the outer vertices and close the loop, then add and close any hole loops. Select
+a loop or vertex to revise its picks or enter coordinates. The panel reports the
+area inside the outer loop after subtracting the holes, along with the outer and
+hole perimeters. The viewport fills valid closed areas and keeps the holes clear.
+
+**As drawn** uses a plane established by the outer picks. Points must be within
+`1e-6 × extent` of that plane. XY, XZ, and YZ project all picks onto the named
+world plane through the first outer pick. Extent is the greatest distance from
+that first pick to another outer point, measured in the chosen plane for an
+explicit projection. Closing a loop joins its last point to its first. A repeated
+last point within `1e-9 × extent` of the first is treated as the same endpoint.
+The same tolerance applies to edge contact. A self-crossing loop, a touching or
+nested hole, or a hole outside the outer boundary prevents an area result until
+the picks are edited.
+
 For a linked asset, right-click a placement or a node inside it and choose
 **Make Editable**. This detaches its shared placement family in one history
 step alongside earlier scene edits. **Undo** restores the read-only links

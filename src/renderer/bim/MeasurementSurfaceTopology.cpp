@@ -88,6 +88,26 @@ struct GeometricEdge {
 struct BoundaryEdge {
   size_t component;
   std::array<size_t, 2> vertices;
+  double length;
+};
+
+// Compensate for small contributions lost when adding to a larger total.
+// A positive sum outside the representable range remains infinity.
+class MeasurementSum {
+public:
+  void add(double value) {
+    if (!std::isfinite(sum_)) return;
+    const double adjusted = value - correction_;
+    const double next = sum_ + adjusted;
+    correction_ = std::isfinite(next) ? (next - sum_) - adjusted : 0.0;
+    sum_ = next;
+  }
+
+  [[nodiscard]] double value() const { return sum_; }
+
+private:
+  double sum_{};
+  double correction_{};
 };
 
 constexpr size_t NextCorner(size_t corner) {
@@ -99,27 +119,60 @@ void SortUnique(std::vector<size_t> &indices) {
   indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
 }
 
+double Length(glm::dvec3 value) {
+  return std::hypot(value.x, value.y, value.z);
+}
+
+struct ScaledTriangleCross {
+  glm::dvec3 unitEdgesCross;
+  double lengthAB;
+  double lengthAC;
+};
+
+std::optional<ScaledTriangleCross> UnitEdgeCross(const std::array<glm::dvec3, 3> &p) {
+  const glm::dvec3 ab = p[1] - p[0];
+  const glm::dvec3 ac = p[2] - p[0];
+  const double lengthAB = Length(ab);
+  const double lengthAC = Length(ac);
+  if (!std::isfinite(lengthAB) || !std::isfinite(lengthAC) ||
+      lengthAB <= 0.0 || lengthAC <= 0.0) {
+    return std::nullopt;
+  }
+  return ScaledTriangleCross{glm::cross(ab / lengthAB, ac / lengthAC), lengthAB, lengthAC};
+}
+
 std::optional<glm::dvec3> TriangleNormal(const MeasurementSurfaceTriangle &triangle) {
   if (triangle.vertexIds[0] == triangle.vertexIds[1] ||
       triangle.vertexIds[1] == triangle.vertexIds[2] ||
       triangle.vertexIds[2] == triangle.vertexIds[0]) {
     return std::nullopt;
   }
-  const auto &p = triangle.worldPositions;
-  const glm::dvec3 ab = p[1] - p[0];
-  const glm::dvec3 ac = p[2] - p[0];
-  const double abLength = std::hypot(ab.x, ab.y, ab.z);
-  const double acLength = std::hypot(ac.x, ac.y, ac.z);
-  if (!std::isfinite(abLength) || !std::isfinite(acLength) ||
-      abLength <= 0.0 || acLength <= 0.0) {
+  const auto cross = UnitEdgeCross(triangle.worldPositions);
+  if (!cross) {
     return std::nullopt;
   }
-  const glm::dvec3 normal = glm::cross(ab / abLength, ac / acLength);
-  const double length = glm::length(normal);
+  const double length = glm::length(cross->unitEdgesCross);
   if (length <= kNormalTolerance) {
     return std::nullopt;
   }
-  return normal / length;
+  return cross->unitEdgesCross / length;
+}
+
+// Multiply by both world edge lengths and divide by two without overflowing
+// or underflowing an intermediate cross product.
+std::array<double, 4> TriangleAreas(const MeasurementSurfaceTriangle &triangle) {
+  const auto cross = UnitEdgeCross(triangle.worldPositions);
+  if (!cross) return {};
+  int exponentAB{}, exponentAC{};
+  const double scaleAB = std::frexp(cross->lengthAB, &exponentAB);
+  const double scaleAC = std::frexp(cross->lengthAC, &exponentAC);
+  const auto scale = [&](double component) {
+    int exponent{};
+    const double fraction = std::frexp(std::abs(component), &exponent);
+    return std::ldexp(scaleAB * scaleAC * fraction, exponentAB + exponentAC + exponent - 1);
+  };
+  const auto &normal = cross->unitEdgesCross;
+  return {scale(Length(normal)), scale(normal.z), scale(normal.y), scale(normal.x)};
 }
 
 double CreaseCosine(double degrees) {
@@ -131,7 +184,7 @@ std::array<double, 3> PositionKey(glm::dvec3 point) {
   return {point.x, point.y, point.z};
 }
 
-size_t CountBoundaryLoops(std::span<const BoundaryEdge> edges) {
+std::vector<double> BoundaryLoopLengths(std::span<const BoundaryEdge> edges) {
   // Qualify vertex incidences by selected face component. Two patches touching
   // only at a vertex still have independent boundary loops.
   struct Use {
@@ -163,20 +216,25 @@ size_t CountBoundaryLoops(std::span<const BoundaryEdge> edges) {
     first = end;
   }
 
-  std::vector<size_t> loopLengths(edges.size());
-  std::vector<bool> irregularLoops(edges.size());
+  struct Component {
+    size_t edgeCount{};
+    bool irregular{};
+    MeasurementSum length;
+  };
+  std::vector<Component> components(edges.size());
   for (size_t edge = 0; edge < edges.size(); ++edge) {
-    const size_t component = edgeSets.find(edge);
-    ++loopLengths[component];
-    irregularLoops[component] = irregularLoops[component] || branched[edge];
+    auto &component = components[edgeSets.find(edge)];
+    ++component.edgeCount;
+    component.irregular = component.irregular || branched[edge];
+    component.length.add(edges[edge].length);
   }
-  size_t count = 0;
-  for (size_t component = 0; component < edges.size(); ++component) {
-    if (loopLengths[component] >= 3u && !irregularLoops[component]) {
-      ++count;
+  std::vector<double> lengths;
+  for (const auto &component : components) {
+    if (component.edgeCount >= 3u && !component.irregular) {
+      lengths.push_back(component.length.value());
     }
   }
-  return count;
+  return lengths;
 }
 
 } // namespace
@@ -460,15 +518,22 @@ std::vector<uint32_t> MeasurementSurfaceTopology::shrink(std::span<const uint32_
 MeasurementSurfaceReport MeasurementSurfaceTopology::analyze(std::span<const uint32_t> ids) const {
   const auto faces = faceIndices(ids);
   MeasurementSurfaceReport report{.selectedFaces = faces.size()};
+  std::array<MeasurementSum, 4> areaTotals;
   std::vector<size_t> touchedSources;
   std::vector<size_t> touchedEdges;
   touchedSources.reserve(faces.size());
   touchedEdges.reserve(faces.size() * 3u);
   for (const size_t face : faces) {
+    const auto areas = TriangleAreas(triangles_[face]);
+    for (size_t index = 0; index < areas.size(); ++index)
+      areaTotals[index].add(areas[index]);
     touchedSources.push_back(sourceComponents_[face]);
     const auto &edges = triangleEdges_[face];
     touchedEdges.insert(touchedEdges.end(), edges.begin(), edges.end());
   }
+  report.surfaceArea = areaTotals[0].value();
+  for (size_t axis = 0; axis < report.projectedAreas.size(); ++axis)
+    report.projectedAreas[axis] = areaTotals[axis + 1].value();
   SortUnique(touchedSources);
   SortUnique(touchedEdges);
   for (const size_t sourceComponent : touchedSources) {
@@ -515,8 +580,9 @@ MeasurementSurfaceReport MeasurementSurfaceTopology::analyze(std::span<const uin
     const size_t component = selectedComponents.find(picked.localFace);
     selectedKinds[component] = std::max(selectedKinds[component], edgeComponentKind(picked.faceCount));
     if (picked.faceCount == 1u) {
-      report.boundaryEdges.push_back(worldSegment(edge));
-      boundary.push_back({component, edge.vertices});
+      const auto segment = worldSegment(edge);
+      report.boundaryEdges.push_back(segment);
+      boundary.push_back({component, edge.vertices, Length(segment[1] - segment[0])});
     }
   }
   for (size_t face = 0; face < faces.size(); ++face) {
@@ -530,7 +596,8 @@ MeasurementSurfaceReport MeasurementSurfaceTopology::analyze(std::span<const uin
     case ComponentKind::NonManifold: ++report.selectedNonManifoldComponents; break;
     }
   }
-  report.boundaryLoops = CountBoundaryLoops(boundary);
+  report.boundaryLoopLengths = BoundaryLoopLengths(boundary);
+  report.boundaryLoops = report.boundaryLoopLengths.size();
   return report;
 }
 
