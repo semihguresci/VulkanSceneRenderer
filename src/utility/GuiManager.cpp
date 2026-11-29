@@ -8506,6 +8506,9 @@ void GuiManager::drawSceneControls(
               addComponentPin(component.guid, component.sourceId);
             }
           }
+          if (!bcfIssueOverlayPins_.empty()) {
+            bimLayerVisibilityState_.markupLayerVisible = true;
+          }
         };
         auto storeBcfTopicArchiveEntries =
             [&](std::span<bcf::BcfTopicFolder> topics,
