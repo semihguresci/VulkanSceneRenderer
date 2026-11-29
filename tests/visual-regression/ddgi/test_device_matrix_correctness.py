@@ -1,0 +1,121 @@
+"""CPU integration checks for the DDGI matrix's native runtime capture receipts."""
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+import device_matrix_correctness as correctness
+import run_runtime as runtime
+
+
+class RuntimeCaptureReceiptTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.output = Path(temporary.name)
+        self.case = next(case for case in runtime.make_cases(runtime.write_inputs(self.output), False)
+                         if case.name == "cornell-dynamic")
+        self.paths = list(runtime.capture_paths(self.case, self.output))
+        self.report = {"cases": [], "captures": [], "captureSha256": {}}
+        image = Image.new("RGB", (8, 8), "black")
+        image.putpixel((0, 0), (255, 0, 0))
+        encoded = io.BytesIO()
+        image.save(encoded, format="PNG")
+        self.png = encoded.getvalue()
+
+    def capture(self, *, damaged_frame=None, mismatched_sidecar_frame=None, before_launch=None):
+        expected_frames = []
+
+        def invoke(*_args, **_kwargs):
+            if before_launch:
+                before_launch()
+            for frame, image, telemetry in self.paths:
+                image.write_bytes(b"\x89PNG\r\n\x1a\n" if frame == damaged_frame else self.png)
+                case = self.case
+                state = {
+                    "build": {"configuration": "Release", "revision": "fixture-revision"},
+                    "validationEnabled": True, "resolution": [8, 8], "technique": case.technique,
+                    "ddgi": {
+                        "enabled": True, "supported": True, "active": True, "status": "Running",
+                        "updatedProbes": case.probes_per_frame, "tracedRays": case.probes_per_frame * 128,
+                        "updateFrame": frame, "firstProbe": ((frame - 1) * case.probes_per_frame) % case.probe_count,
+                        "nextProbe": (frame * case.probes_per_frame) % case.probe_count,
+                        "contentEpoch": 1 if frame <= 20 else 2 if frame <= 41 else 3,
+                        "refreshRemainingProbes": 0,
+                    },
+                    "taa": {"enabled": True, "submittedFrame": frame, "epoch": 1},
+                    "rayShadows": {"generation": 1 if frame <= 41 else 2},
+                }
+                telemetry.write_text(json.dumps(state), encoding="utf-8")
+                metadata = {"schemaVersion": 1, "build": state["build"], "width": 8, "height": 8,
+                            "source": "window", "includesUi": False, "displayMode": 0, "colorSpace": "sRGB"}
+                if frame == mismatched_sidecar_frame:
+                    metadata["build"] = dict(state["build"], configuration="Debug")
+                Path(f"{image}.capture.json").write_text(json.dumps(metadata), encoding="utf-8")
+                expected_frames.append(runtime.compact_frame(frame, state))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        # Keep the real frame checks, artifact readers and final PNG comparison.
+        # Only process execution and the native loader insertion check are stubbed.
+        with patch.object(runtime.subprocess, "run", side_effect=invoke), contextlib.redirect_stdout(io.StringIO()):
+            record, state = correctness.runtime_case(
+                self.case, self.output / "renderer", self.output, {}, 1, "fixture-revision", self.report,
+                lambda _log: None)
+        return record, state, expected_frames
+
+    def test_complete_dynamic_sequence_preserves_runtime_receipt(self):
+        record, state, expected_frames = self.capture()
+        self.assertTrue(record["passed"], record["failures"])
+        self.assertEqual(record["returnCode"], 0)
+        self.assertEqual(record["name"], "cornell-dynamic")
+        self.assertEqual(len(expected_frames), 60)
+        self.assertEqual(record["frames"], expected_frames)
+        runtime.check_frames(self.case, record["frames"])
+        self.assertEqual(state["ddgi"]["updateFrame"], 60)
+        self.assertEqual(self.report["cases"], [record])
+        self.assertEqual(self.report["captures"], [str(path) for _, _, path in self.paths])
+        self.assertEqual(len(self.report["captureSha256"]), 3 * len(self.paths))
+
+    def test_damaged_intermediate_png_fails_with_valid_final_image_and_telemetry(self):
+        image = self.paths[11][1]
+        with self.assertRaises(RuntimeError) as error:
+            self.capture(damaged_frame=12)
+        self.assertIn(str(image), str(error.exception))
+        self.assertFalse(self.report["cases"][0]["passed"])
+        with Image.open(self.paths[-1][1]) as final_image:
+            final_image.load()
+            self.assertEqual(final_image.size, (8, 8))
+
+    def test_runtime_removes_only_its_stale_images_telemetry_and_sidecars(self):
+        stale = [path for _, image, telemetry in self.paths
+                 for path in (image, telemetry, Path(f"{image}.capture.json"))]
+        for path in stale:
+            path.write_bytes(b"stale artifact")
+        unrelated = self.output / "unrelated.png.capture.json"
+        unrelated.write_bytes(b"keep")
+
+        def before_launch():
+            self.assertEqual([str(path) for path in stale if path.exists()], [])
+            self.assertEqual(unrelated.read_bytes(), b"keep")
+
+        record, _, _ = self.capture(before_launch=before_launch)
+        self.assertTrue(record["passed"], record["failures"])
+        self.assertEqual(unrelated.read_bytes(), b"keep")
+
+    def test_intermediate_sidecar_build_mismatch_fails_despite_matching_revision(self):
+        sidecar = Path(f"{self.paths[11][1]}.capture.json")
+        with self.assertRaises(RuntimeError) as error:
+            self.capture(mismatched_sidecar_frame=12)
+        self.assertIn(str(sidecar), str(error.exception))
+        self.assertFalse(self.report["cases"][0]["passed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,7 +5,8 @@ Run from any directory: python path/to/tests/visual-regression/ddgi/run_runtime.
 Relative --exe/--output paths resolve against the repository, not the caller's cwd.
 The default eleven cases exercise both raster techniques, disabled/paused GI,
 dynamic epochs, continuous motion, optional surface-budget isolation and a
-one-probe update budget. All sequence frames are captured and checked.
+one-probe update budget. Pillow is required to check each captured PNG and
+its metadata sidecar.
 
 --probe-memory-fallback adds a device-dependent 1 MiB allocation test: its CPU
 payload fits, but driver/VMA image alignment must push actual allocations over
@@ -24,6 +25,7 @@ import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+from importlib.util import find_spec
 import json
 import math
 import os
@@ -33,6 +35,8 @@ import struct
 import subprocess
 import sys
 import time
+
+from run_performance import read_capture_telemetry, validate_png_capture
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -381,10 +385,10 @@ def capture(case, exe, output, environment, timeout, *, frame_check=check_frames
               "commandLine": subprocess.list2cmdline(command), "cwd": str(exe.parent),
               "log": str(output / f"{case.name}.log"), "frames": [], "failures": []}
     # Remove only this case's exact outputs so an old capture cannot pass a new
-    # run that failed before writing its screenshot or telemetry.
+    # run that failed before writing all its capture artifacts.
     paths = list(capture_paths(case, output))
     for _, png, telemetry_path in paths:
-        for path in (png, telemetry_path):
+        for path in (png, telemetry_path, Path(f"{png}.capture.json")):
             path.unlink(missing_ok=True)
     started = time.monotonic()
     try:
@@ -408,11 +412,10 @@ def capture(case, exe, output, environment, timeout, *, frame_check=check_frames
         record["failures"].append("renderer logged validation/runtime errors")
     for frame, png, telemetry_path in paths:
         try:
-            require(png.is_file() and png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n",
-                    f"frame {frame}: missing/invalid PNG {png}")
-            telemetry = json.loads(telemetry_path.read_text(encoding="utf-8"))
+            telemetry = read_capture_telemetry(telemetry_path)
+            validate_png_capture(png, telemetry, source="window")
             record["frames"].append(compact_frame(frame, telemetry))
-        except (OSError, ValueError, AssertionError) as error:
+        except ValueError as error:
             record["failures"].append(str(error))
     if len(record["frames"]) == len(paths):
         try:
@@ -444,6 +447,8 @@ def main():
         parser.error(f"renderer executable does not exist: {exe}")
     if not (args.timeout > 0):
         parser.error("--timeout must be positive")
+    if find_spec("PIL") is None:
+        parser.error("Pillow is required to validate PNG captures (install pillow)")
     output.mkdir(parents=True, exist_ok=True)
     (output / "vk_layer_settings.txt").write_text(
         "khronos_validation.validate_sync = true\n", encoding="utf-8")

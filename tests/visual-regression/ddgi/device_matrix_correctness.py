@@ -139,10 +139,9 @@ def runtime_case(case, renderer, output, environment, timeout, revision, report,
     report["cases"].append(result)
     log = Path(result["log"])
     try:
-        states = [read_telemetry(report, image, telemetry, case.technique, revision)
-                  for _, image, telemetry in runtime.capture_paths(case, output)
-                  if image.is_file() and telemetry.is_file()]
         require(result["passed"], "; ".join(result["failures"]))
+        states = [read_telemetry(report, image, telemetry, case.technique, revision)
+                  for _, image, telemetry in runtime.capture_paths(case, output)]
         check_layers(log.read_text(encoding="utf-8"))
         require(int(np.ptp(rgb(output / f"{case.name}.png"))) > 8,
                 "Expected a rendered scene, got a flat image")
