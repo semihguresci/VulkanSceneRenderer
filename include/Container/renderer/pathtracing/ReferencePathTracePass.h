@@ -90,13 +90,23 @@ struct ReferenceDlssStatus {
   std::optional<double> lastGpuMs;
 };
 
+struct ReferenceNativePipelineCacheStatus {
+  std::string_view load{"disabled"};
+  std::string_view write{"not-written"};
+  uint64_t inputBytes{}, outputBytes{};
+  double creationMs{};
+  bool cacheLoaded{}, driverRejected{};
+  std::optional<bool> applicationCacheHit;
+};
+
 // Ordered graphics-queue producer. Prepare only a fence-retired input slot;
 // record, submit and commit before preparing the next frame. All readers must
 // retire before recreation/destruction. Source AS/descriptors remain borrowed
 // through submission. Raw moments never contain diagnostic display colors.
 class ReferencePathTracePass {
  public:
-  ReferencePathTracePass(std::shared_ptr<gpu::VulkanDevice>,gpu::VulkanMemoryManager&,gpu::PipelineManager&);
+  ReferencePathTracePass(std::shared_ptr<gpu::VulkanDevice>, gpu::VulkanMemoryManager&,
+                         gpu::PipelineManager&, std::filesystem::path nativeCacheDirectory = {});
   ~ReferencePathTracePass();
   ReferencePathTracePass(const ReferencePathTracePass&)=delete;
   ReferencePathTracePass& operator=(const ReferencePathTracePass&)=delete;
@@ -152,6 +162,7 @@ class ReferencePathTracePass {
   [[nodiscard]] VkImageView displayView() const;
   [[nodiscard]] VkImageView meanView() const;
   [[nodiscard]] bool usesNativeRayPipeline() const;
+  [[nodiscard]] std::optional<ReferenceNativePipelineCacheStatus> nativePipelineCacheStatus() const noexcept;
   [[nodiscard]] std::shared_ptr<NativeReferenceRayPipeline> prepareNativeRayReload(
       const std::filesystem::path& shaderRoot) const;
   // The caller has retired the frames recorded with the previous pipeline.

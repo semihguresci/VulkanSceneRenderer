@@ -23,9 +23,13 @@ struct DerivedAssetCacheRead {
   DerivedAssetCacheStatus status{DerivedAssetCacheStatus::Miss};
   std::string payload;
   uint64_t bytesRead{};
+  bool oversized{};
 };
 
 [[nodiscard]] std::string_view derivedAssetCacheStatusName(DerivedAssetCacheStatus) noexcept;
+
+// Also used for filesystem operations around cache entries, such as locking.
+[[nodiscard]] std::filesystem::path cacheStorageIoPath(const std::filesystem::path& file);
 
 // Reads a complete, size-limited entry with a matching version and SHA-256
 // key. The payload is returned only after its checksum has been verified.

@@ -19,7 +19,9 @@ constexpr size_t headerBytes = magic.size() + sizeof(uint32_t) + digestBytes +
                                sizeof(uint64_t) + digestBytes;
 constexpr size_t ioChunkBytes = 64 * 1024;
 
-std::filesystem::path cacheIoPath(const std::filesystem::path& file) {
+} // namespace
+
+std::filesystem::path cacheStorageIoPath(const std::filesystem::path& file) {
 #ifdef _WIN32
   // Include room for the atomic writer's temporary suffix even when the
   // eventual cache entry fits within the legacy Win32 path length.
@@ -39,6 +41,8 @@ std::filesystem::path cacheIoPath(const std::filesystem::path& file) {
   return file;
 #endif
 }
+
+namespace {
 
 bool validKey(std::string_view key) {
   return key.size() == digestBytes && std::ranges::all_of(key, [](char code) {
@@ -86,7 +90,7 @@ DerivedAssetCacheRead readDerivedAssetCache(
   if (!validKey(key))
     return {.status = DerivedAssetCacheStatus::IoError};
 
-  const auto path = cacheIoPath(file);
+  const auto path = cacheStorageIoPath(file);
   if (path.empty())
     return {.status = DerivedAssetCacheStatus::IoError};
   std::error_code error;
@@ -103,9 +107,10 @@ DerivedAssetCacheRead readDerivedAssetCache(
   const auto fileSize = input.tellg();
   if (fileSize < 0)
     return {.status = DerivedAssetCacheStatus::IoError};
-  if (fileSize < static_cast<std::streamoff>(headerBytes) ||
-      static_cast<uint64_t>(fileSize) - headerBytes > maxPayloadBytes)
+  if (fileSize < static_cast<std::streamoff>(headerBytes))
     return {.status = DerivedAssetCacheStatus::Corrupt};
+  if (static_cast<uint64_t>(fileSize) - headerBytes > maxPayloadBytes)
+    return {.status = DerivedAssetCacheStatus::Corrupt, .oversized = true};
 
   input.seekg(0);
   std::array<char, headerBytes> header{};
@@ -172,7 +177,7 @@ uint64_t writeDerivedAssetCache(
     record.append(payload);
     checkModelImportCancellation(stop);
 
-    const auto path = cacheIoPath(file);
+    const auto path = cacheStorageIoPath(file);
     if (path.empty())
       return 0;
     if (const auto parent = path.parent_path(); !parent.empty())

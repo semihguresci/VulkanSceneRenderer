@@ -10,6 +10,7 @@
 #include "Container/renderer/pathtracing/ReferenceFireflyClamp.h"
 #include "Container/robotics/SensorCamera.h"
 #include "Container/robotics/TwinTelemetry.h"
+#include "Container/utility/PersistentPipelineCache.h"
 #include "Container/utility/Platform.h"
 
 #include <algorithm>
@@ -325,6 +326,9 @@ void printCommandLineHelp() {
   --path-target-ms F           Adapt samples to a reference GPU pass budget [0.1,1000] ms
   --path-samples N             Reference sample limit [1,16777216] (65536)
   --path-sample-series N,N,...  Export raw EXR at increasing reference sample counts
+  --native-ray-cache-dir PATH   Override the per-user Vulkan ray pipeline cache directory
+  --no-native-ray-cache         Disable persistent ray pipeline cache reads and writes
+  --reset-native-ray-cache      Clear the selected device's cache before rendering
   --path-bounces N             Reference bounce limit [1,32] (8)
   --path-seed N                Deterministic reference sampling seed (1)
   --path-firefly-clamp F       Peak RGB limit per reference sample (0 disables)
@@ -519,6 +523,7 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
   bool explicitDdgiDetailBudget = false;
   bool explicitFrameCapture = false;
   bool explicitPathSampleLimit = false;
+  bool disableNativeRayCache = false;
   UpscaleMode handoffDlss = UpscaleMode::Native;
   ReferenceOidnQuality handoffOidn = ReferenceOidnQuality::Off;
   bool handoffOptix = false;
@@ -787,7 +792,16 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     return true;
   };
   const auto parseReferencePathOption = [&](std::string_view arg, int& i) {
-    if (arg == "--path-spp") {
+    if (arg == "--native-ray-cache-dir") {
+      config.nativeRayCacheDirectory = container::util::pathFromUtf8(
+          std::string(requireValue(argc, argv, i, arg)));
+      if (config.nativeRayCacheDirectory.empty())
+        throw std::invalid_argument("--native-ray-cache-dir requires a directory");
+    } else if (arg == "--no-native-ray-cache") {
+      disableNativeRayCache = true;
+    } else if (arg == "--reset-native-ray-cache") {
+      config.resetNativeRayCache = true;
+    } else if (arg == "--path-spp") {
       config.pathSamplesPerFrame = parseUint(requireValue(argc, argv, i, arg), arg);
       if (!config.pathSamplesPerFrame || config.pathSamplesPerFrame > 64)
         throw std::invalid_argument("--path-spp must be in [1,64]");
@@ -1658,6 +1672,16 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     config.enableGui = false;
     config.displayModeOverride = "lit";
   }
+
+  if (disableNativeRayCache && config.resetNativeRayCache)
+    throw std::invalid_argument(
+        "--reset-native-ray-cache cannot be combined with --no-native-ray-cache");
+  if (disableNativeRayCache)
+    config.nativeRayCacheDirectory.clear();
+  else if (config.nativeRayCacheDirectory.empty())
+    config.nativeRayCacheDirectory = container::util::defaultPipelineCacheDirectory();
+  if (config.resetNativeRayCache && config.nativeRayCacheDirectory.empty())
+    throw std::invalid_argument("--reset-native-ray-cache requires a cache directory");
 
   container::temporal::validateSettings(config.taa, config.msaaSamples);
   if (config.screenshotSceneData) {

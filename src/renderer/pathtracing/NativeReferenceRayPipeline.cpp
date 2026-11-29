@@ -4,6 +4,7 @@
 #include "Container/utility/Logger.h"
 #include "Container/utility/ShaderModule.h"
 #include "Container/utility/VulkanDevice.h"
+#include "Container/utility/VulkanPipelineCacheCompatibility.h"
 
 #include <chrono>
 #include <cstring>
@@ -76,7 +77,8 @@ NativeReferenceRayPipeline::ShaderCode NativeReferenceRayPipeline::loadShaders(
 }
 
 NativeReferenceRayPipeline::Compilation NativeReferenceRayPipeline::compile(
-    const gpu::VulkanDevice& device, VkPipelineLayout layout, ShaderCode shaders) {
+    const gpu::VulkanDevice& device, VkPipelineLayout layout, ShaderCode shaders,
+    const std::filesystem::path& cacheDirectory) {
   const auto handle = device.device();
   auto createPipeline = reinterpret_cast<PFN_vkCreateRayTracingPipelinesKHR>(
       vkGetDeviceProcAddr(handle, "vkCreateRayTracingPipelinesKHR"));
@@ -117,17 +119,122 @@ NativeReferenceRayPipeline::Compilation NativeReferenceRayPipeline::compile(
   // The integrator loops in raygen. Hit and miss stages return to that loop.
   info.maxPipelineRayRecursionDepth = 1;
   info.layout = layout;
+
+  VkPhysicalDeviceProperties properties{};
+  vkGetPhysicalDeviceProperties(device.physicalDevice(), &properties);
+  VkPipelineCreationFeedback feedback{};
+  VkPipelineCreationFeedbackCreateInfo feedbackInfo{VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO};
+  feedbackInfo.pPipelineCreationFeedback = &feedback;
+  if (properties.apiVersion >= VK_API_VERSION_1_3) info.pNext = &feedbackInfo;
+
   const auto logger = log::ContainerLogger::instance().renderer();
+  const auto compatibility = gpu::pipelineCacheCompatibility(properties);
+  ReferenceNativePipelineCacheStatus cacheStatus;
+  util::PipelineCacheLoad previous;
+  std::filesystem::path cacheFile;
+  if (!cacheDirectory.empty()) {
+    try {
+      cacheFile = util::pipelineCacheFile(cacheDirectory, compatibility);
+      previous = util::loadPipelineCache(cacheFile, compatibility);
+      cacheStatus.load = util::pipelineCacheLoadStatusName(previous.status);
+      cacheStatus.inputBytes = previous.bytes.size();
+    } catch (const std::exception& error) {
+      cacheStatus.load = "unavailable";
+      logger->warn("Cannot load the Vulkan ray-tracing pipeline cache: {}", error.what());
+    }
+  }
+
+  vk::raii::PipelineCache cache{nullptr};
+  const auto createCache = [&](std::span<const uint8_t> initialData) {
+    VkPipelineCacheCreateInfo cacheInfo{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    cacheInfo.initialDataSize = initialData.size();
+    cacheInfo.pInitialData = initialData.empty() ? nullptr : initialData.data();
+    VkPipelineCache newCache = VK_NULL_HANDLE;
+    const VkResult result = vkCreatePipelineCache(handle, &cacheInfo, nullptr, &newCache);
+    if (result == VK_ERROR_DEVICE_LOST)
+      throw std::runtime_error("Vulkan device lost during ray-tracing pipeline cache initialization");
+    cache = result == VK_SUCCESS ? vk::raii::PipelineCache(device.raii(), newCache)
+                                 : vk::raii::PipelineCache(nullptr);
+    return result;
+  };
+
+  if (!cacheFile.empty()) {
+    VkResult cacheResult = createCache(previous.bytes);
+    if (!previous.bytes.empty() && cacheResult != VK_SUCCESS) {
+      cacheStatus.driverRejected = true;
+      logger->warn("Vulkan rejected the ray-tracing pipeline cache ({}). Retrying with an empty cache.",
+                   static_cast<int>(cacheResult));
+      cacheResult = createCache({});
+    } else {
+      cacheStatus.cacheLoaded = !previous.bytes.empty();
+    }
+    if (cacheResult != VK_SUCCESS) {
+      cacheStatus.write = "unavailable";
+      logger->warn("Cannot create a Vulkan ray-tracing pipeline cache ({}). Continuing without a cache.",
+                   static_cast<int>(cacheResult));
+    }
+  }
+
   logger->debug("Creating Vulkan ray-tracing pipeline");
-  const auto start = std::chrono::steady_clock::now();
-  VkPipeline pipeline = VK_NULL_HANDLE;
-  const VkResult result = createPipeline(handle, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
-  auto owned = pipeline ? vk::raii::Pipeline(device.raii(), pipeline) : vk::raii::Pipeline(nullptr);
+  vk::raii::Pipeline owned{nullptr};
+  const auto createNativePipeline = [&] {
+    feedback = {};
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    const auto start = std::chrono::steady_clock::now();
+    const VkResult result = createPipeline(handle, VK_NULL_HANDLE, static_cast<VkPipelineCache>(*cache),
+                                           1, &info, nullptr, &pipeline);
+    cacheStatus.creationMs +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    owned = pipeline ? vk::raii::Pipeline(device.raii(), pipeline) : vk::raii::Pipeline(nullptr);
+    return result;
+  };
+
+  VkResult result = createNativePipeline();
+  if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST && cacheStatus.cacheLoaded) {
+    cacheStatus.driverRejected = true;
+    cacheStatus.cacheLoaded = false;
+    logger->warn("Vulkan ray-tracing pipeline creation with the cache failed ({}). Retrying with an empty cache.",
+                 static_cast<int>(result));
+    owned.clear();
+    if (createCache({}) != VK_SUCCESS) cacheStatus.write = "unavailable";
+    result = createNativePipeline();
+  }
   if (result != VK_SUCCESS)
     throw std::runtime_error("Vulkan ray-tracing pipeline creation failed (" + std::to_string(result) + ")");
-  logger->debug("Vulkan ray-tracing pipeline created in {} ms",
-                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
-  return {std::move(owned), std::move(shaders)};
+  if (feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT)
+    cacheStatus.applicationCacheHit =
+        bool(feedback.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT);
+  logger->debug("Vulkan ray-tracing pipeline created in {} ms", static_cast<uint64_t>(cacheStatus.creationMs));
+
+  if (const auto cacheHandle = static_cast<VkPipelineCache>(*cache)) {
+    try {
+      size_t size = 0;
+      const VkResult query = vkGetPipelineCacheData(handle, cacheHandle, &size, nullptr);
+      if (query != VK_SUCCESS) {
+        cacheStatus.write = "unavailable";
+      } else if (size > util::kMaximumPipelineCacheBytes) {
+        cacheStatus.write = "oversized";
+      } else if (size != 0) {
+        std::vector<uint8_t> data(size);
+        if (vkGetPipelineCacheData(handle, cacheHandle, &size, data.data()) == VK_SUCCESS &&
+            size <= data.size()) {
+          data.resize(size);
+          cacheStatus.outputBytes = size;
+          cacheStatus.write = util::pipelineCachePublishStatusName(
+              util::publishPipelineCache(cacheFile, compatibility, data, previous));
+        } else {
+          cacheStatus.write = "unavailable";
+        }
+      }
+    } catch (const std::exception& error) {
+      cacheStatus.write = "unavailable";
+      logger->warn("Cannot save the Vulkan ray-tracing pipeline cache: {}", error.what());
+    }
+  }
+  logger->debug("Vulkan ray-tracing pipeline cache: load={}, loaded={}, input={} bytes, write={}, output={} bytes",
+                cacheStatus.load, cacheStatus.cacheLoaded, cacheStatus.inputBytes,
+                cacheStatus.write, cacheStatus.outputBytes);
+  return {std::move(owned), std::move(shaders), cacheStatus};
 }
 
 void NativeReferenceRayPipeline::adopt(Compilation compilation) {
@@ -168,6 +275,7 @@ void NativeReferenceRayPipeline::adopt(Compilation compilation) {
     throw std::runtime_error("Cannot flush the Vulkan shader binding table");
   pipeline_ = std::move(compilation.pipeline);
   shaders_ = std::move(compilation.shaders);
+  cacheStatus_ = compilation.cacheStatus;
 }
 
 void NativeReferenceRayPipeline::record(VkCommandBuffer command, VkPipelineLayout layout,

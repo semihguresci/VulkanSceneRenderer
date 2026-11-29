@@ -208,6 +208,18 @@ nlohmann::json referenceExperimentalMaterialFallbackMetadata(uint32_t fallbacks)
           {"closedVolumeScatter", (fallbacks & ReferencePathTraceDiagnostics::kClosedVolumeScatterFallback) != 0}};
 }
 
+void appendNativePipelineCacheMetadata(nlohmann::json& referencePath, const ReferencePathTracePass& pass) {
+  const auto cache = pass.nativePipelineCacheStatus();
+  if (!cache) return;
+  referencePath["nativePipelineCache"] = {
+      {"load", cache->load}, {"write", cache->write},
+      {"inputBytes", cache->inputBytes}, {"outputBytes", cache->outputBytes},
+      {"creationMs", cache->creationMs}, {"cacheLoaded", cache->cacheLoaded},
+      {"driverRejected", cache->driverRejected},
+      {"applicationCacheHit", cache->applicationCacheHit ? nlohmann::json(*cache->applicationCacheHit)
+                                                        : nlohmann::json(nullptr)}};
+}
+
 using TelemetryClock = std::chrono::steady_clock;
 
 std::shared_ptr<const container::geometry::vdb::ImportOptions> vdbOptionsForReload(
@@ -4117,6 +4129,7 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
         {"maxBounces", svc_.config.pathMaxBounces}, {"seed", svc_.config.pathSeed},
         {"apertureRadius", lens ? lens->apertureRadius : 0.0f},
         {"focusDistance", lens ? nlohmann::json(lens->focusDistance) : nlohmann::json(nullptr)}};
+    if (path) appendNativePipelineCacheMetadata(json["referencePath"], *path);
   }
   if (subs_.gpuHierarchyPass && gpuHierarchyPrepared_) {
     const auto stats = subs_.gpuHierarchyPass->stats(gpuHierarchyImage_);
@@ -8173,6 +8186,7 @@ void RendererFrontend::writePendingScreenshot(uint32_t frameSlot, const FrameRec
         {"experimentalMaterialFallbacks", referenceExperimentalMaterialFallbackMetadata(referenceExperimentalMaterialFallbacks_)},
         {"hasDiagnostics", referenceUnsupported_ != 0 || referenceRejected_ != 0},
         {"status", referenceStatus_}};
+    appendNativePipelineCacheMetadata(metadata["referencePath"], *referenceCapture);
     if (const auto target = screenshot_.referenceSampleTarget) {
       metadata["referencePath"]["requestedSamplesPerPixel"] = *target;
       metadata["referencePath"]["acceptedSamplesPerPixel"] = *target;

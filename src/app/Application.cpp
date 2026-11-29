@@ -10,9 +10,11 @@
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/InputManager.h"
+#include "Container/utility/Logger.h"
 #include "Container/utility/PipelineManager.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/SwapChainManager.h"
+#include "Container/utility/VulkanPipelineCacheCompatibility.h"
 #include "Container/utility/WindowManager.h"
 
 #include "Container/renderer/core/RendererFrontend.h"
@@ -289,6 +291,19 @@ void Application::initVulkan() {
       config_.enableValidationLayers);
 
   auto& ctx = vulkanContext_->result();
+
+  if (config_.resetNativeRayCache && !config_.nativeRayCacheDirectory.empty()) {
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(ctx.deviceWrapper->physicalDevice(), &properties);
+    const auto cacheFile = container::util::pipelineCacheFile(
+        config_.nativeRayCacheDirectory, container::gpu::pipelineCacheCompatibility(properties));
+    if (!container::util::resetPipelineCache(cacheFile)) {
+      container::log::ContainerLogger::instance().renderer()->warn(
+          "Could not reset the native ray pipeline cache at {}. Persistence is disabled for this run.",
+          container::util::pathToUtf8(cacheFile));
+      config_.nativeRayCacheDirectory.clear();
+    }
+  }
 
   pipelineManager_ = std::make_unique<container::gpu::PipelineManager>(
       ctx.deviceWrapper->device());

@@ -550,6 +550,11 @@ add_custom_test(scene_asset_budget_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/scene_asset_budget_tests.cpp "" ${TEST_RESULTS_DIR})
 set_tests_properties(scene_asset_budget_tests PROPERTIES LABELS "cpu;scene;assets")
 
+add_custom_test(persistent_pipeline_cache_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/persistent_pipeline_cache_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_fingerprint Threads::Threads)
+set_tests_properties(persistent_pipeline_cache_tests PROPERTIES LABELS "cpu;vulkan")
+
 add_custom_test(geometry_upload_plan_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/geometry_upload_plan_tests.cpp "" ${TEST_RESULTS_DIR}
     Dep_VulkanCore)
@@ -950,6 +955,16 @@ if(Python3_Interpreter_FOUND)
             ${native_ray_tracing_validation_args})
     set_tests_properties(native_vulkan_ray_tracing_gpu_regression PROPERTIES
         SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 1000
+        LABELS "requires-vulkan;requires-display;ray-tracing-pipeline;path-tracing;visual-regression")
+
+    add_test(NAME native_vulkan_ray_pipeline_cache_gpu_regression
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${TEST_VALIDATION_DIR}/native_vulkan_ray_pipeline_cache_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+            --output "${TEST_RESULTS_DIR}/native-vulkan-ray-pipeline-cache"
+            ${native_ray_tracing_validation_args})
+    set_tests_properties(native_vulkan_ray_pipeline_cache_gpu_regression PROPERTIES
+        SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 2050
         LABELS "requires-vulkan;requires-display;ray-tracing-pipeline;path-tracing;visual-regression")
 
     add_test(NAME reference_scene_convergence_gpu_regression
