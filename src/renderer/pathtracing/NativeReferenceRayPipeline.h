@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Container/renderer/pathtracing/ReferencePathTracePass.h"
 #include "Container/utility/VulkanMemoryManager.h"
 
 #include <array>
@@ -20,6 +21,7 @@ class NativeReferenceRayPipeline {
   struct Compilation {
     vk::raii::Pipeline pipeline{nullptr};
     ShaderCode shaders;
+    ReferenceNativePipelineCacheStatus cacheStatus;
   };
 
   NativeReferenceRayPipeline(const gpu::VulkanDevice& device, gpu::VulkanMemoryManager& memory);
@@ -30,13 +32,15 @@ class NativeReferenceRayPipeline {
 
   [[nodiscard]] static ShaderCode loadShaders(const std::filesystem::path& shaders);
   [[nodiscard]] static Compilation compile(
-      const gpu::VulkanDevice& device, VkPipelineLayout layout, ShaderCode shaders);
+      const gpu::VulkanDevice& device, VkPipelineLayout layout, ShaderCode shaders,
+      const std::filesystem::path& cacheDirectory);
   void adopt(Compilation compilation);
   [[nodiscard]] bool matchesShaders(const ShaderCode& shaders) const { return shaders_ == shaders; }
   void record(VkCommandBuffer command, VkPipelineLayout layout,
               std::span<const VkDescriptorSet> sets, VkExtent2D extent) const;
   [[nodiscard]] VkPipeline pipeline() const { return static_cast<VkPipeline>(*pipeline_); }
   [[nodiscard]] bool supportsExtent(VkExtent2D extent) const;
+  [[nodiscard]] ReferenceNativePipelineCacheStatus cacheStatus() const noexcept { return cacheStatus_; }
 
  private:
   VkDevice device_;
@@ -46,6 +50,7 @@ class NativeReferenceRayPipeline {
   PFN_vkCmdTraceRaysKHR traceRays_{};
   vk::raii::Pipeline pipeline_{nullptr};
   ShaderCode shaders_;
+  ReferenceNativePipelineCacheStatus cacheStatus_;
   gpu::AllocatedBuffer bindingTable_{};
   std::array<VkStridedDeviceAddressRegionKHR, 3> regions_{};
 };

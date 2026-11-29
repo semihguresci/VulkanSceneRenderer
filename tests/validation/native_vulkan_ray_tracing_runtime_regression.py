@@ -64,7 +64,8 @@ def fixture(path):
     path.write_text(json.dumps(asset), encoding="utf-8")
 
 
-def capture(renderer, model, output, name, checkpoints, events, environment, report, *, query_disabled=False):
+def capture(renderer, model, output, name, checkpoints, events, environment, report, *,
+            query_disabled=False, extra_args=()):
     base = output / name
     sequence = base.with_suffix(".sequence.json")
     frames = [number for number, _, _ in checkpoints]
@@ -81,6 +82,7 @@ def capture(renderer, model, output, name, checkpoints, events, environment, rep
                "--capture-sequence", str(sequence), "--screenshot", str(base.with_suffix(".exr"))]
     if query_disabled:
         command.append("--no-ray-query")
+    command.extend(extra_args)
     log = base.with_suffix(".log")
     run = {"name": name, "command": command, "log": str(log), "captures": []}
     report["runs"].append(run)

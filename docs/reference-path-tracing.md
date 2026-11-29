@@ -77,6 +77,52 @@ the mean and moments. The default of zero retains unclamped transport.
 Changing the clamp resets accumulation. EXR metadata records the effective
 limit, since a positive limit biases the accumulated result.
 
+### Persistent native pipeline cache
+
+The desktop app stores Vulkan pipeline-cache data under
+`%LOCALAPPDATA%/VulkanSceneRenderer/native-ray-tracing` on Windows or
+`$XDG_CACHE_HOME/VulkanSceneRenderer/native-ray-tracing` on Linux. Linux defaults
+to `$HOME/.cache` when `XDG_CACHE_HOME` is unset. It checks the file format,
+checksum, Vulkan cache header, vendor and device IDs, driver version, and
+pipeline cache UUID before passing a payload of up to 32 MiB to Vulkan. The
+renderer starts with an empty cache if saved data fails validation or Vulkan
+rejects it. Atomic writes preserve compatible data published by another process
+since the current process loaded its cache. [Khronos Vulkan pipeline cache guide](https://docs.vulkan.org/guide/latest/pipeline_cache.html)
+
+- `--native-ray-cache-dir PATH` overrides the per-user directory.
+- `--no-native-ray-cache` bypasses persistent cache reads and writes.
+- `--reset-native-ray-cache` clears the cache for the selected device and driver
+  at startup. The next native compile can populate it again.
+
+Native capture sidecars and telemetry report the load status, byte counts,
+pipeline creation time, and driver-reported application cache hit when available
+in `referencePath.nativePipelineCache`. Compile time also depends on the driver's
+separate caches.
+
+Run `persistent_pipeline_cache_tests` through CTest for cache-file checks on the
+CPU. Set `CONTAINER_RUN_GPU_NATIVE_RAY_CACHE=1` and run
+`native_vulkan_ray_pipeline_cache_gpu_regression` on a device with native
+Vulkan ray tracing. It starts fresh processes for the cold, warm, corrupted,
+and disabled cache cases and compares the scene-linear images.
+
+In a Windows run on an RTX 2080 SUPER with NVIDIA driver 610.88, all five
+fresh processes used the same scene, shaders, capture settings, and device.
+The decoded scene-linear EXRs were pixel-identical. The stored file was
+2,675,319 bytes including its envelope.
+
+| Application cache state | Vulkan pipeline creation | Driver-reported application cache hit |
+| --- | ---: | --- |
+| Cold | 155,310.122 ms | No |
+| Warm | 32.334 ms | Yes |
+| Corrupted and repaired | 205.883 ms | No |
+| Disabled | 38.401 ms | No |
+| Reset and rebuilt | 223.802 ms | No |
+
+The NVIDIA driver cache and its settings were inherited across all launches.
+The later disabled run also compiled quickly, so the cold-to-warm timing
+includes effects from the driver's separate caches. The driver-reported hit
+confirms reuse of the application cache in the warm launch.
+
 ### BIM floor-plan overlay
 
 With a BIM model that contains floor-plan linework, open **BIM** in Scene

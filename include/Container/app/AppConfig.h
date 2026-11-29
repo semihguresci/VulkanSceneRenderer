@@ -103,6 +103,8 @@ struct AppConfig {
   container::renderer::ReferencePathLensSettings pathLens{};
   container::renderer::ReferenceGroundSettings pathGround{};
   container::renderer::ReferenceOidnSettings pathOidn{};
+  std::filesystem::path nativeRayCacheDirectory;
+  bool resetNativeRayCache{false};
   bool physicsDemo{false};
   bool windowVisible{true};
   bool windowDecorated{true};

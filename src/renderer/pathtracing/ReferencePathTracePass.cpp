@@ -354,6 +354,7 @@ struct ReferencePathTracePass::Impl {
 #endif
   std::shared_ptr<gpu::VulkanDevice> device;
   gpu::VulkanMemoryManager& memory;gpu::PipelineManager& pipelines;
+  const std::filesystem::path nativeCacheDirectory;
   gpu::ComputePipeline pipeline{},emptyPipeline{};
   std::shared_ptr<NativeReferenceRayPipeline> nativeRays;
   std::future<NativeReferenceRayPipeline::Compilation> nativeCompilation;
@@ -383,8 +384,9 @@ struct ReferencePathTracePass::Impl {
   uint64_t submittedRevision{};
   VkImageView submittedEnvironment{};VkSampler submittedSampler{};VkPipeline submittedPipeline{};
   std::shared_ptr<const void> submittedContent;
-  Impl(std::shared_ptr<gpu::VulkanDevice> d,gpu::VulkanMemoryManager& m,gpu::PipelineManager& p)
-      :device(std::move(d)),memory(m),pipelines(p) {
+  Impl(std::shared_ptr<gpu::VulkanDevice> d, gpu::VulkanMemoryManager& m,
+       gpu::PipelineManager& p, std::filesystem::path cacheDirectory)
+      :device(std::move(d)),memory(m),pipelines(p),nativeCacheDirectory(std::move(cacheDirectory)) {
     if(!device || (!device->rayQueriesEnabled() && !device->rayTracingPipelineSupported()))
       fail("Vulkan ray traversal is unavailable");
     vkGetPhysicalDeviceProperties(device->physicalDevice(),&properties);
@@ -567,8 +569,10 @@ struct ReferencePathTracePass::Impl {
 #endif
   }
 };
-ReferencePathTracePass::ReferencePathTracePass(std::shared_ptr<gpu::VulkanDevice> device,gpu::VulkanMemoryManager& memory,gpu::PipelineManager& pipelines)
-    :impl_(std::make_unique<Impl>(std::move(device),memory,pipelines)) {}
+ReferencePathTracePass::ReferencePathTracePass(std::shared_ptr<gpu::VulkanDevice> device,
+    gpu::VulkanMemoryManager& memory, gpu::PipelineManager& pipelines,
+    std::filesystem::path nativeCacheDirectory)
+    :impl_(std::make_unique<Impl>(std::move(device), memory, pipelines, std::move(nativeCacheDirectory))) {}
 ReferencePathTracePass::~ReferencePathTracePass()=default;
 
 void ReferencePathTracePass::beginNativePipeline(const std::filesystem::path& shaderRoot,
@@ -581,8 +585,8 @@ void ReferencePathTracePass::beginNativePipeline(const std::filesystem::path& sh
 
   auto code = NativeReferenceRayPipeline::loadShaders(shaderRoot / "spv_shaders");
   s.nativeCompilation = std::async(std::launch::async,
-      [device = s.device, layout = s.layout, code = std::move(code)]() mutable {
-        return NativeReferenceRayPipeline::compile(*device, layout, std::move(code));
+      [device = s.device, layout = s.layout, code = std::move(code), cacheDirectory = s.nativeCacheDirectory]() mutable {
+        return NativeReferenceRayPipeline::compile(*device, layout, std::move(code), cacheDirectory);
       });
 }
 
@@ -618,7 +622,7 @@ void ReferencePathTracePass::createResources(const std::filesystem::path& root,u
       auto candidate = std::make_shared<NativeReferenceRayPipeline>(*s.device, s.memory);
       if (!candidate->supportsExtent(extent)) fail("extent exceeds the Vulkan ray dispatch limit");
       candidate->adopt(NativeReferenceRayPipeline::compile(
-          *s.device, s.layout, NativeReferenceRayPipeline::loadShaders(shaderDirectory)));
+          *s.device, s.layout, NativeReferenceRayPipeline::loadShaders(shaderDirectory), s.nativeCacheDirectory));
       s.nativeRays = std::move(candidate);
     }
     if (!s.nativeRays->supportsExtent(extent)) fail("extent exceeds the Vulkan ray dispatch limit");
@@ -1218,6 +1222,11 @@ VkImageView ReferencePathTracePass::displayView() const {return impl_->display?s
 VkImageView ReferencePathTracePass::meanView() const {return impl_->mean?static_cast<VkImageView>(*impl_->mean->view):VK_NULL_HANDLE;}
 bool ReferencePathTracePass::usesNativeRayPipeline() const { return bool(impl_->nativeRays); }
 
+std::optional<ReferenceNativePipelineCacheStatus> ReferencePathTracePass::nativePipelineCacheStatus() const noexcept {
+  if (!impl_->nativeRays) return std::nullopt;
+  return impl_->nativeRays->cacheStatus();
+}
+
 std::shared_ptr<NativeReferenceRayPipeline> ReferencePathTracePass::prepareNativeRayReload(
     const std::filesystem::path& shaderRoot) const {
   const auto& s = *impl_;
@@ -1225,7 +1234,7 @@ std::shared_ptr<NativeReferenceRayPipeline> ReferencePathTracePass::prepareNativ
   auto code = NativeReferenceRayPipeline::loadShaders(shaderRoot / "spv_shaders");
   if (s.nativeRays->matchesShaders(code)) return {};
   auto pipeline = std::make_shared<NativeReferenceRayPipeline>(*s.device, s.memory);
-  pipeline->adopt(NativeReferenceRayPipeline::compile(*s.device, s.layout, std::move(code)));
+  pipeline->adopt(NativeReferenceRayPipeline::compile(*s.device, s.layout, std::move(code), s.nativeCacheDirectory));
   return pipeline;
 }
 

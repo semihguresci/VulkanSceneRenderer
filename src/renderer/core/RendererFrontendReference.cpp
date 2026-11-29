@@ -87,7 +87,7 @@ void RendererFrontend::processInteractiveNativePath() {
     if (!prepared.pass) {
       const auto root = activeShaderReload_ ? activeShaderReload_->directory : container::util::executableDirectory();
       auto pass = std::make_unique<ReferencePathTracePass>(svc_.ctx.deviceWrapper,
-          *svc_.allocationManager.memoryManager(), svc_.pipelineManager);
+          *svc_.allocationManager.memoryManager(), svc_.pipelineManager, svc_.config.nativeRayCacheDirectory);
       const auto materials = subs_.sceneManager->descriptorSetLayout();
       const auto lights = subs_.lightingManager->lightDescriptorSetLayout();
       pass->beginNativePipeline(root, materials, lights);
@@ -137,7 +137,7 @@ void RendererFrontend::ensureReferencePathResources() {
       pass = std::move(prepared.pass);
     if (!pass)
       pass = std::make_unique<ReferencePathTracePass>(svc_.ctx.deviceWrapper,
-          *svc_.allocationManager.memoryManager(), svc_.pipelineManager);
+          *svc_.allocationManager.memoryManager(), svc_.pipelineManager, svc_.config.nativeRayCacheDirectory);
     pass->createResources(shaderRoot,
         uint32_t(svc_.swapChainManager.imageCount()), svc_.swapChainManager.extent(),
         subs_.sceneManager->descriptorSetLayout(), subs_.lightingManager->lightDescriptorSetLayout(),
