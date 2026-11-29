@@ -1890,7 +1890,9 @@ void SceneController::updateAuthoredLodView(const TextureMipDemandView* view) {
       objectBufferUploadRevisions_.clear();
     }
   };
-  if (!view) {
+  // Isolation reviews the visible occurrences using their own source draws.
+  // A node LOD may substitute geometry from an occurrence outside the subtree.
+  if (!view || sceneGraph_.isolatedSubtreeRoot()) {
     deactivate();
     if (authoredLod_) {
       authoredLod_->diagnostics.clear();

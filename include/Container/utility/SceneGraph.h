@@ -241,6 +241,12 @@ class SceneGraph {
   // changing the local flags used by authoring, undo, and scene export.
   void setPreviewVisibility(std::vector<int8_t> visibility) noexcept;
   [[nodiscard]] bool previewLocalVisible(uint32_t nodeIndex) const noexcept;
+  [[nodiscard]] bool canIsolateSubtree(uint32_t nodeIndex) const;
+  // Isolation is a transient occurrence filter. Local flags and active scene
+  // membership remain available to authoring and export.
+  bool setIsolatedSubtree(std::optional<uint32_t> root);
+  [[nodiscard]] std::optional<uint32_t> isolatedSubtreeRoot() const;
+  [[nodiscard]] bool isNodeInIsolatedSubtree(uint32_t nodeIndex) const;
   void setSelectable(uint32_t nodeIndex, bool selectable);
   void setHoverable(uint32_t nodeIndex, bool hoverable);
   void setName(uint32_t nodeIndex, std::string name);
@@ -367,6 +373,7 @@ class SceneGraph {
     return hierarchyRevision_;
   }
   [[nodiscard]] bool isNodeEffectivelyVisible(uint32_t nodeIndex) const;
+  [[nodiscard]] bool isNodeEffectivelyVisibleWithoutIsolation(uint32_t nodeIndex) const;
   // Resolve the nearest geometric hit through inherited opt-outs. The parent
   // of the highest blocking ancestor is the target, or kInvalidNode when no
   // authored/active parent remains. This does not trace through geometry and
@@ -384,6 +391,7 @@ private:
   void registerRenderable(uint32_t nodeIndex);
   void unregisterRenderable(uint32_t nodeIndex);
   void refreshActiveMembership() const;
+  void discardInactiveIsolation() noexcept;
   [[nodiscard]] uint32_t nearestInteractionAncestor(
       uint32_t nodeIndex, bool SceneNode::*flag) const;
 
@@ -396,6 +404,11 @@ private:
   uint64_t hierarchyRevision_{0};
   std::optional<std::vector<uint32_t>> activeRoots_;
   std::vector<int8_t> previewVisibility_;
+  struct IsolatedOccurrence {
+    uint32_t root;
+    uint64_t incarnation;
+  };
+  std::optional<IsolatedOccurrence> isolatedOccurrence_;
   mutable uint64_t activeMembershipRevision_{std::numeric_limits<uint64_t>::max()};
   mutable std::vector<uint8_t> activeMembership_;
   mutable std::vector<uint32_t> activeRenderables_;

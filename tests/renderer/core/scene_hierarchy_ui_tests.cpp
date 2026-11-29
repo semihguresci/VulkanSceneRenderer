@@ -1086,6 +1086,107 @@ TEST_F(HierarchyWidgetsTests, InteractionCheckboxesRecordIndependentUndoCommands
   EXPECT_TRUE(graph.getNode(node)->selectable);
 }
 
+TEST_F(HierarchyWidgetsTests, IsolationCommandsUseOccurrencesAndKeepVisibilityControlsAuthored) {
+  SceneGraph graph;
+  const auto bracket = addNode(graph, "Bracket");
+  const auto cover = addNode(graph, "Hidden cover");
+  const auto fastener = addNode(graph, "Cover fastener");
+  const auto other = addNode(graph, "Other bracket");
+  ASSERT_TRUE(graph.setParent(cover, bracket));
+  ASSERT_TRUE(graph.setParent(fastener, cover));
+  graph.setVisible(cover, false);
+
+  container::ui::GuiManager gui;
+  gui.setSceneHierarchyNodeExpanded(graph, bracket, true);
+  gui.setSceneHierarchyNodeExpanded(graph, cover, true);
+  uint32_t selected = bracket;
+  std::vector<std::optional<uint32_t>> requests;
+  bool logLabels = false;
+  std::string labels;
+  const auto draw = [&] {
+    if (logLabels) ImGui::LogToBuffer();
+    ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+    gui.drawSceneHierarchy(
+        graph, SceneGraph::kInvalidNode, selected,
+        [&](uint32_t id) { selected = id; }, [](uint32_t) {},
+        [&](uint32_t id, bool value) { graph.setVisible(id, value); },
+        [](uint32_t, std::optional<uint32_t>) {}, {}, {},
+        [&](std::optional<uint32_t> root) {
+          requests.push_back(root);
+          EXPECT_TRUE(graph.setIsolatedSubtree(root));
+        });
+    if (logLabels) {
+      labels = context_->LogBuffer.c_str();
+      ImGui::LogFinish();
+    }
+  };
+
+  frame(draw);
+  frame(draw);
+  const auto *table = hierarchyTable();
+  ASSERT_NE(table, nullptr);
+  const auto &style = ImGui::GetStyle();
+  const auto buttonWidth = [&](const char *name) {
+    return ImGui::CalcTextSize(name).x + style.FramePadding.x * 2.0f;
+  };
+  const float isolateLeft = table->OuterRect.Min.x +
+                            buttonWidth("Add empty node") + style.ItemSpacing.x;
+  const float buttonCenterY = table->OuterRect.Min.y - style.ItemSpacing.y -
+                              ImGui::GetFrameHeight() * 0.5f;
+  const ImVec2 isolateButton(isolateLeft + buttonWidth("Isolate selection") * 0.5f,
+                             buttonCenterY);
+  gui.setRenderSetupState({.activeName = "Review"});
+  click(draw, isolateButton);
+  EXPECT_TRUE(requests.empty());
+  gui.setRenderSetupState({});
+  click(draw, isolateButton);
+  ASSERT_EQ(graph.isolatedSubtreeRoot(), bracket);
+  ASSERT_EQ(requests.size(), 1u);
+
+  logLabels = true;
+  frame(draw);
+  logLabels = false;
+  EXPECT_NE(labels.find("Isolating Bracket"), std::string::npos);
+  EXPECT_NE(labels.find("parent"), std::string::npos);
+  EXPECT_NE(labels.find("outside"), std::string::npos);
+  EXPECT_FALSE(graph.getNode(cover)->visible);
+  EXPECT_TRUE(graph.getNode(other)->visible);
+
+  click(draw, {table->Columns[0].WorkMinX + 65.0f,
+               (table->RowPosY1 + table->RowPosY2) * 0.5f});
+  EXPECT_EQ(selected, other);
+  EXPECT_EQ(graph.isolatedSubtreeRoot(), bracket);
+  EXPECT_EQ(requests.size(), 1u);
+
+  const ImVec2 otherVisibility(table->Columns[1].WorkMinX + ImGui::GetFrameHeight() * 0.5f,
+                               (table->RowPosY1 + table->RowPosY2) * 0.5f);
+  click(draw, otherVisibility);
+  EXPECT_FALSE(graph.getNode(other)->visible);
+  EXPECT_EQ(graph.isolatedSubtreeRoot(), bracket);
+  click(draw, otherVisibility);
+  EXPECT_TRUE(graph.getNode(other)->visible);
+
+  selected = bracket;
+  const auto *menu = openLastHierarchyRowContextMenu(draw);
+  ASSERT_NE(menu, nullptr);
+  click(draw, {menu->DC.CursorStartPos.x + 35.0f,
+               menu->DC.CursorMaxPos.y - ImGui::GetTextLineHeight() * 0.5f -
+                   ImGui::GetTextLineHeightWithSpacing()});
+  EXPECT_EQ(graph.isolatedSubtreeRoot(), other);
+  EXPECT_EQ(requests.size(), 2u);
+
+  selected = SceneGraph::kInvalidNode;
+  click(draw, {isolateLeft + buttonWidth("Isolate selection") + style.ItemSpacing.x +
+                   buttonWidth("Exit isolation") * 0.5f,
+               buttonCenterY});
+  ASSERT_EQ(requests.size(), 3u);
+  EXPECT_FALSE(requests.back());
+  EXPECT_FALSE(graph.isolatedSubtreeRoot());
+  EXPECT_FALSE(graph.getNode(cover)->visible);
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(bracket));
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(other));
+}
+
 TEST_F(HierarchyWidgetsTests, ArrowExpansionAndReplacementKeepRowsConsistent) {
   SceneGraph graph;
   const auto root = addNode(graph, "Root");

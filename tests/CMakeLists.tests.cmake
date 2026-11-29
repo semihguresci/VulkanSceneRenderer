@@ -1408,6 +1408,14 @@ set_tests_properties(render_setup_gpu_regression PROPERTIES
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 400
     LABELS "requires-vulkan;requires-display;visual-regression")
 
+add_test(NAME gltf_subtree_isolation_gpu_regression
+    COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/gltf_subtree_isolation_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+            --output "${TEST_RESULTS_DIR}/gltf-subtree-isolation" --managed-output)
+set_tests_properties(gltf_subtree_isolation_gpu_regression PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 720
+    LABELS "gltf;requires-vulkan;requires-display;visual-regression")
+
 add_test(NAME ddgi_bim_room_plan_gpu_regression
     COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/ddgi_bim_room_plan_runtime_regression.py"
             --renderer "$<TARGET_FILE:VulkanSceneRenderer>"

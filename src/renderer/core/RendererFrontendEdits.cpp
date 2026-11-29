@@ -152,6 +152,16 @@ void RendererFrontend::captureImportedLightEdits() {
       subs_.lightingManager->snapshotSceneLightEdits());
 }
 
+void RendererFrontend::setSceneIsolation(std::optional<uint32_t> root) {
+  if (root && renderSetupPreview_)
+    throw std::invalid_argument("Deactivate the render setup before isolating a subtree");
+  finishEditGestures();
+  if (!sceneGraph_.setIsolatedSubtree(root)) return;
+  publishSceneEdit();
+  if (subs_.guiManager)
+    subs_.guiManager->setStatusMessage(root ? "Isolated the selected subtree" : "Exited subtree isolation");
+}
+
 void RendererFrontend::selectGltfScene(size_t index, bool expectRejection) {
   gltfSceneSelectionError_.clear();
   if (!subs_.sceneManager) throw std::runtime_error("No primary scene is loaded");
@@ -185,6 +195,7 @@ void RendererFrontend::selectGltfScene(size_t index, bool expectRejection) {
     gltfImportedLightEdits_->capture(subs_.sceneManager->publishedAuthoredSceneLights(),
         *gltfSceneLightEdits_[previous]);
   }
+  sceneGraph_.setIsolatedSubtree(std::nullopt);
   subs_.sceneManager->applySceneSelection(sceneGraph_,activation);
   if(subs_.lightingManager) {
     const auto found=gltfSceneLightEdits_.find(index);

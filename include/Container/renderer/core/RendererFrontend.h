@@ -608,6 +608,7 @@ private:
   void updateGltfSceneState();
   void processGltfSceneRequest();
   void selectGltfScene(size_t index, bool expectRejection = false);
+  void setSceneIsolation(std::optional<uint32_t> root);
   void captureImportedLightEdits();
   void refreshGltfCameraChoices();
   static void setGltfCameraChoices(const container::scene::SceneGraph&, const tinygltf::Model&,

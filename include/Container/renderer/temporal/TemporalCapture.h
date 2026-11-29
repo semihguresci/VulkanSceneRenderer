@@ -73,6 +73,9 @@ struct CaptureNodeReference {
   std::optional<uint32_t> graphNode;
   std::optional<int> sourceNode;
 };
+struct CaptureSubtreeIsolation {
+  std::optional<CaptureNodeReference> node;
+};
 struct CaptureNodeReparent {
   CaptureNodeReference node, parent;
 };
@@ -335,6 +338,7 @@ struct CaptureEvent {
   std::optional<int> gltfScene;
   bool expectGltfSceneRejection{};
   std::optional<CaptureNodeFlags> nodeFlags;
+  std::optional<CaptureSubtreeIsolation> subtreeIsolation;
   std::optional<CaptureMergeRequest> merge;
   std::optional<CaptureNodeAuthoring> nodeAuthoring;
   std::optional<CaptureNodeReparent> nodeReparent;
@@ -593,6 +597,19 @@ public:
         if (!event.sceneHistory.empty() || event.materialVariant || event.gltfScene)
           throw std::invalid_argument("Capture nodeFlags, scene selection, variant and history actions need separate events");
         event.nodeFlags = parsed;
+      }
+      if (value.contains("subtreeIsolation")) {
+        const auto &isolation = value.at("subtreeIsolation");
+        nodeFields(isolation, {"sourceNode", "graphNode", "exit"}, "subtreeIsolation");
+        if (isolation.size() != 1)
+          throw std::invalid_argument("Capture subtreeIsolation requires one node reference or exit:true");
+        if (isolation.contains("exit")) {
+          if (isolation.at("exit") != true)
+            throw std::invalid_argument("Capture subtreeIsolation exit must be true");
+          event.subtreeIsolation = CaptureSubtreeIsolation{};
+        } else {
+          event.subtreeIsolation = CaptureSubtreeIsolation{nodeReference(isolation)};
+        }
       }
       auto physicsCommand = [&](const char *name, std::string &target,
                                 std::initializer_list<const char *> commands) {

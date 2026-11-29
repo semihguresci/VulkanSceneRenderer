@@ -41,6 +41,172 @@ TEST(SceneGraph, PreviewVisibilityOverridesInheritedViewWithoutAuthoringFlags) {
   EXPECT_FALSE(graph.isNodeEffectivelyVisible(child));
 }
 
+TEST(SceneGraph, SubtreeIsolationFiltersOccurrencesAndPreservesBaseVisibility) {
+  SceneGraph graph;
+  const auto root = graph.createNode(glm::mat4(1), 0);
+  graph.getNode(root)->editorSceneRoot = true;
+  const auto first = graph.createNode(glm::mat4(1), 0);
+  const auto second = graph.createNode(glm::mat4(1), 0);
+  const auto firstMesh = graph.createNode(glm::mat4(1), 0, true, 6);
+  const auto sameOwnerInstance = graph.createNode(glm::mat4(1), 0, true, 6);
+  const auto secondMesh = graph.createNode(glm::mat4(1), 0, true, 6);
+  graph.getNode(firstMesh)->meshOwnerGraphNode = first;
+  graph.getNode(firstMesh)->sourceInstanceIndex = 0;
+  graph.getNode(sameOwnerInstance)->meshOwnerGraphNode = first;
+  graph.getNode(sameOwnerInstance)->sourceInstanceIndex = 1;
+  graph.getNode(secondMesh)->meshOwnerGraphNode = second;
+  const auto hiddenParent = graph.createNode(glm::mat4(1), 0);
+  const auto hiddenChild = graph.createNode(glm::mat4(1), 0, true, 7);
+  const auto hiddenSibling = graph.createNode(glm::mat4(1), 0, true, 8);
+  const auto unrelated = graph.createNode(glm::mat4(1), 0, true, 9);
+  ASSERT_TRUE(graph.setParent(first, root));
+  ASSERT_TRUE(graph.setParent(second, root));
+  ASSERT_TRUE(graph.setParent(firstMesh, first));
+  ASSERT_TRUE(graph.setParent(sameOwnerInstance, first));
+  ASSERT_TRUE(graph.setParent(secondMesh, second));
+  ASSERT_TRUE(graph.setParent(hiddenParent, first));
+  ASSERT_TRUE(graph.setParent(hiddenChild, hiddenParent));
+  ASSERT_TRUE(graph.setParent(hiddenSibling, root));
+  ASSERT_TRUE(graph.setParent(unrelated, root));
+  graph.setVisible(hiddenParent, false);
+  graph.setVisible(hiddenSibling, false);
+
+  EXPECT_TRUE(graph.canIsolateSubtree(first));
+  EXPECT_FALSE(graph.canIsolateSubtree(root));
+  EXPECT_TRUE(graph.canIsolateSubtree(firstMesh));
+  ASSERT_TRUE(graph.setIsolatedSubtree(first));
+  EXPECT_EQ(graph.isolatedSubtreeRoot(), first);
+  EXPECT_TRUE(graph.isNodeInIsolatedSubtree(firstMesh));
+  EXPECT_TRUE(graph.isNodeInIsolatedSubtree(hiddenChild));
+  EXPECT_FALSE(graph.isNodeInIsolatedSubtree(secondMesh));
+  EXPECT_FALSE(graph.isNodeInIsolatedSubtree(root));
+
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(firstMesh));
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(sameOwnerInstance));
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(hiddenChild));
+  EXPECT_FALSE(graph.isNodeEffectivelyVisibleWithoutIsolation(hiddenChild));
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(secondMesh));
+  EXPECT_TRUE(graph.isNodeEffectivelyVisibleWithoutIsolation(secondMesh));
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(unrelated));
+  EXPECT_TRUE(graph.isNodeEffectivelyVisibleWithoutIsolation(unrelated));
+  EXPECT_TRUE(graph.getNode(secondMesh)->visible);
+  EXPECT_TRUE(graph.getNode(hiddenChild)->visible);
+  EXPECT_FALSE(graph.getNode(hiddenParent)->visible);
+
+  graph.setVisible(root, false);
+  EXPECT_TRUE(graph.isNodeInIsolatedSubtree(firstMesh));
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(firstMesh));
+  graph.setVisible(root, true);
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(firstMesh));
+
+  const auto isolatedRevision = graph.revision();
+  EXPECT_FALSE(graph.setIsolatedSubtree(first));
+  EXPECT_THROW(graph.setIsolatedSubtree(root), std::invalid_argument);
+  EXPECT_EQ(graph.revision(), isolatedRevision);
+  EXPECT_EQ(graph.isolatedSubtreeRoot(), first);
+
+  ASSERT_TRUE(graph.setIsolatedSubtree(second));
+  EXPECT_EQ(graph.isolatedSubtreeRoot(), second);
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(firstMesh));
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(secondMesh));
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(unrelated));
+
+  ASSERT_TRUE(graph.setIsolatedSubtree(firstMesh));
+  EXPECT_EQ(graph.isolatedSubtreeRoot(), firstMesh);
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(firstMesh));
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(sameOwnerInstance));
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(secondMesh));
+
+  ASSERT_TRUE(graph.setIsolatedSubtree(std::nullopt));
+  EXPECT_FALSE(graph.isolatedSubtreeRoot());
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(firstMesh));
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(sameOwnerInstance));
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(secondMesh));
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(unrelated));
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(hiddenChild));
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(hiddenSibling));
+}
+
+TEST(SceneGraph, DetachedCopiesHaveIndependentIsolationAndActiveMembership) {
+  SceneGraph graph;
+  const auto first = graph.createNode(glm::mat4(1), 0, true, 0);
+  const auto second = graph.createNode(glm::mat4(1), 0, true, 0);
+  ASSERT_TRUE(graph.setIsolatedSubtree(first));
+
+  SceneGraph staged(graph);
+  EXPECT_NE(staged.identity(), graph.identity());
+  EXPECT_EQ(staged.isolatedSubtreeRoot(), first);
+  EXPECT_TRUE(staged.isNodeEffectivelyVisible(first));
+  EXPECT_FALSE(staged.isNodeEffectivelyVisible(second));
+  EXPECT_TRUE(staged.isNodeEffectivelyVisibleWithoutIsolation(second));
+
+  staged.setActiveRoots(std::array{second});
+  EXPECT_FALSE(staged.canIsolateSubtree(first));
+  EXPECT_FALSE(staged.isolatedSubtreeRoot());
+  EXPECT_TRUE(staged.isNodeEffectivelyVisible(second));
+  staged.setActiveRoots(std::array{first, second});
+  EXPECT_FALSE(staged.isolatedSubtreeRoot());
+  EXPECT_TRUE(staged.isNodeEffectivelyVisible(first));
+  EXPECT_TRUE(staged.isNodeEffectivelyVisible(second));
+  EXPECT_EQ(graph.isolatedSubtreeRoot(), first);
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(second));
+}
+
+TEST(SceneGraph, RetiringAncestorExitsIsolationAndUndoRestoresOnlyAuthoredVisibility) {
+  SceneGraph graph;
+  const auto parent = graph.createNode(glm::mat4(1), 0);
+  const auto isolated = graph.createNode(glm::mat4(1), 0);
+  const auto visibleChild = graph.createNode(glm::mat4(1), 0, true, 0);
+  const auto hiddenChild = graph.createNode(glm::mat4(1), 0, true, 1);
+  const auto sibling = graph.createNode(glm::mat4(1), 0, true, 2);
+  ASSERT_TRUE(graph.setParent(isolated, parent));
+  ASSERT_TRUE(graph.setParent(visibleChild, isolated));
+  ASSERT_TRUE(graph.setParent(hiddenChild, isolated));
+  graph.setVisible(hiddenChild, false);
+
+  ASSERT_TRUE(graph.setIsolatedSubtree(isolated));
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(sibling));
+  auto retirement = graph.prepareRetireSubtree(parent);
+  ASSERT_TRUE(graph.publishRetirement(retirement));
+  EXPECT_FALSE(graph.isolatedSubtreeRoot());
+  EXPECT_FALSE(graph.canIsolateSubtree(isolated));
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(visibleChild));
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(sibling));
+
+  auto receipt = retirement.takeRetirement();
+  ASSERT_TRUE(receipt);
+  auto restore = graph.prepareRetirementChange(*receipt, false);
+  ASSERT_TRUE(graph.publishRetirement(restore));
+  EXPECT_FALSE(graph.isolatedSubtreeRoot());
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(visibleChild));
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(hiddenChild));
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(sibling));
+}
+
+TEST(SceneGraph, RestoringDetachedTailDoesNotReenterIsolation) {
+  SceneGraph graph;
+  const auto retained = graph.createNode(glm::mat4(1), 0, true, 0);
+  const auto isolated = graph.createNode(glm::mat4(1), 0, true, 1);
+  ASSERT_TRUE(graph.setIsolatedSubtree(isolated));
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(retained));
+
+  auto detach = graph.prepareDetachTail(isolated);
+  ASSERT_TRUE(detach);
+  ASSERT_NE(detach.candidateGraph(), nullptr);
+  EXPECT_FALSE(detach.candidateGraph()->isolatedSubtreeRoot());
+  EXPECT_TRUE(detach.candidateGraph()->isNodeEffectivelyVisible(retained));
+  ASSERT_TRUE(graph.publishTailChange(detach));
+  EXPECT_FALSE(graph.isolatedSubtreeRoot());
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(retained));
+
+  auto receipt = detach.takeDetachedTail();
+  ASSERT_TRUE(receipt);
+  ASSERT_TRUE(graph.restoreTail(*receipt));
+  EXPECT_FALSE(graph.isolatedSubtreeRoot());
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(retained));
+  EXPECT_TRUE(graph.isNodeEffectivelyVisible(isolated));
+}
+
 // ============================================================================
 // SceneNode defaults
 // ============================================================================

@@ -160,6 +160,7 @@ void RendererFrontend::activateRenderSetup(const RenderSetupEntry& entry) {
     environment.exchangePreviewMaps(*retired);
   }
   environment.setPreviewActive(true);
+  sceneGraph_.setIsolatedSubtree(std::nullopt);
   sceneGraph_.setPreviewVisibility(std::move(visibility));
   if (!camera) base->restoreViewport(*subs_.cameraController, buffers_.cameraData);
   (void)setGltfCameraNode(camera);

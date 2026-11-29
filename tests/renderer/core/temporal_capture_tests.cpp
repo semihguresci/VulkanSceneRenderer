@@ -1495,6 +1495,35 @@ TEST(TemporalCapture, GltfSceneSwitchIsAValidatedExactEvent) {
   }
 }
 
+TEST(TemporalCapture, SubtreeIsolationRequiresOneExplicitAction) {
+  const auto input = json::parse(R"({
+    "schemaVersion":1, "frames":4, "sampleFrames":[4], "events":[
+      {"frame":1,"subtreeIsolation":{"sourceNode":0}},
+      {"frame":3,"subtreeIsolation":{"graphNode":2}},
+      {"frame":4,"subtreeIsolation":{"exit":true}}
+    ]})");
+  const CaptureSequence sequence(input);
+  const auto isolate = sequence.sample(1).event.subtreeIsolation;
+  ASSERT_TRUE(isolate && isolate->node);
+  EXPECT_EQ(isolate->node->sourceNode, 0);
+  EXPECT_FALSE(sequence.sample(2).event.subtreeIsolation);
+  const auto occurrence = sequence.sample(3).event.subtreeIsolation;
+  ASSERT_TRUE(occurrence && occurrence->node);
+  EXPECT_EQ(occurrence->node->graphNode, 2u);
+  const auto exit = sequence.sample(4).event.subtreeIsolation;
+  ASSERT_TRUE(exit);
+  EXPECT_FALSE(exit->node);
+
+  for (const json &action : {json::object(), json{{"exit", false}}, json{{"exit", 1}},
+                             json{{"sourceNode", -1}}, json{{"sourceNode", 2.5}},
+                             json{{"sourceNode", 1}, {"exit", true}},
+                             json{{"graphNode", 4294967295u}}, json{{"nodeName", "wing"}}}) {
+    auto invalid = input;
+    invalid["events"][0]["subtreeIsolation"] = action;
+    EXPECT_THROW((void)CaptureSequence(invalid), std::invalid_argument) << action;
+  }
+}
+
 TEST(TemporalCapture, NodeFlagsAreStrictGroupedExactEvents) {
   CaptureSequence sequence(json::parse(R"({"schemaVersion":1,"frames":5,"events":[
     {"frame":2,"nodeFlags":{"sourceNode":0,"visible":false,"selectable":true}},
