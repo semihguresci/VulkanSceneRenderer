@@ -650,7 +650,6 @@ void ScreenReflectionPass::createResources(const std::filesystem::path& shaderRo
     }
   }
 
-  if (mode != ScreenReflectionMode::Low && mode != ScreenReflectionMode::High) return;
   try {
     state.createMultisampleResources(shaderRoot, frames, lightLayout, sceneLayout, bindings);
   } catch (const std::exception& error) {
@@ -679,6 +678,13 @@ bool ScreenReflectionPass::ready(const FrameRecordParams& frame) const {
       deferredRasterDescriptorSet(frame, DeferredRasterDescriptorSetId::Scene);
 }
 
+bool capturesRawScreenReflectionDiagnostic(const FrameRecordParams& frame) {
+  const auto* reflections = frame.services.screenReflectionPass;
+  return frame.screenshot.sceneLinear && !frame.debug.fullWireframe() &&
+      screenReflectionDebugView(frame.debug.screenReflections) != 0u &&
+      reflections && reflections->ready(frame);
+}
+
 bool ScreenReflectionPass::wantsRayScene(const FrameRecordParams& frame) const {
   return rayFallbackAvailable() && !frame.debug.fullWireframe() &&
       !screenReflectionModeIsTraceDiagnostic(frame.debug.screenReflections) && ready(frame);
@@ -692,9 +698,7 @@ bool ScreenReflectionPass::wantsSurfaceIds(const FrameRecordParams& frame) const
 }
 
 bool ScreenReflectionPass::multisampleColorReady(const FrameRecordParams& frame) const {
-  const auto mode = frame.debug.screenReflections;
-  if ((mode != ScreenReflectionMode::Low && mode != ScreenReflectionMode::High) ||
-      !ready(frame) || !impl_->multisample.pipeline ||
+  if (!ready(frame) || !impl_->multisample.pipeline ||
       !deferredRasterDescriptorSet(frame, DeferredRasterDescriptorSetId::FrameLightingMsaa))
     return false;
 
@@ -778,7 +782,7 @@ void ScreenReflectionPass::record(VkCommandBuffer command, const FrameRecordPara
   const auto& pipeline = sampleAware ? multisample.pipeline :
       (state.rayActive ? state.rayPipeline : state.pipeline);
   const bool hasSurfaceIds = sampleAware || wantsSurfaceIds(frame);
-  const bool saveHistory = state.fullHistory && hasSurfaceIds;
+  const bool saveHistory = state.fullHistory && hasSurfaceIds && screenReflectionModeUsesHistory(mode);
   const bool usePyramid = state.depthPyramidLevels != 0 &&
       (!sampleAware || state.multisampleDepthPyramidPipeline);
   const uint64_t rayTopology = state.rayActive && saveHistory

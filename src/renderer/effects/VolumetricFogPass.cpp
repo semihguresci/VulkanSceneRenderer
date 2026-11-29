@@ -5,6 +5,7 @@
 #include "Container/renderer/deferred/DeferredRasterFrameGraphContext.h"
 #include "Container/renderer/deferred/DeferredRasterFrameState.h"
 #include "Container/renderer/effects/OitManager.h"
+#include "Container/renderer/effects/ScreenReflectionPass.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
 #include "Container/renderer/resources/FrameResourceRegistry.h"
 #include "Container/renderer/shadow/ShadowManager.h"
@@ -362,7 +363,8 @@ bool VolumetricFogPass::ready(const FrameRecordParams& frame) const {
       (frame.runtime.activeTechnique == RenderTechniqueId::DeferredRaster ||
        frame.runtime.activeTechnique == RenderTechniqueId::ForwardRaster) &&
       frame.volumetricFog.settings.enabled() && frame.volumetricFog.cameraData && frame.volumetricFog.lightSet &&
-      limitDistance(frame) > frame.camera.nearPlane;
+      limitDistance(frame) > frame.camera.nearPlane &&
+      !capturesRawScreenReflectionDiagnostic(frame);
 }
 
 bool VolumetricFogPass::supportsMultisampleComposite(const FrameRecordParams& frame) const {

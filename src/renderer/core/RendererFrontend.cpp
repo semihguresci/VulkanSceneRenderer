@@ -7724,9 +7724,7 @@ void RendererFrontend::updateFrameDescriptorSets(
     if (const auto *frame = subs_.frameResourceManager->frame(imageIndex))
       subs_.temporalManager->updateDescriptors(
           imageIndex, *frame, buffers_.cameras[imageIndex],
-          preparedParams->debug.displayMode == 0 ||
-              preparedParams->debug.displayMode == 8 ||
-              preparedParams->debug.displayMode >= 100);
+          temporalSceneColorLayout(*preparedParams) == VK_IMAGE_LAYOUT_GENERAL);
   }
   if (referencePathActive() && preparedParams)
     updateReferenceColorSource(imageIndex, preparedParams->screenshot.sceneLinear);

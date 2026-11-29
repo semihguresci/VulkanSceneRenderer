@@ -200,8 +200,15 @@ bool recordDeferredPostProcessPassCommands(
   DeferredPostProcessFrameState postProcessState =
       buildDeferredPostProcessFrameState(frameInputs);
   // Keep the 128-byte push constant ABI. The low bits still select the display mode.
-  if (inputs.captureSceneLinear)
+  if (inputs.captureSceneLinear) {
     postProcessState.pushConstants.outputMode |= 0x80000000u;
+    if (frameInputs.displayMode == container::ui::GBufferViewMode::Lit) {
+      // Lit does not use the cascade splits. Carry the readback extent when
+      // the source texture and the capture target have different resolutions.
+      postProcessState.pushConstants.cascadeSplits[0] = static_cast<float>(inputs.extent.width);
+      postProcessState.pushConstants.cascadeSplits[1] = static_cast<float>(inputs.extent.height);
+    }
+  }
   if (inputs.encodeSrgbOutput)
     postProcessState.pushConstants.outputMode |= 0x40000000u;
 

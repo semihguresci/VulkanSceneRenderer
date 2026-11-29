@@ -16,6 +16,8 @@ namespace container::renderer {
 class FrameResourceManager;
 struct FrameRecordParams;
 
+[[nodiscard]] bool capturesRawScreenReflectionDiagnostic(const FrameRecordParams& frame);
+
 // Runs after opaque lighting, before the transparent resolve and temporal HDR
 // consumers. Its private image holds the original opaque color for hit lookups.
 class ScreenReflectionPass {

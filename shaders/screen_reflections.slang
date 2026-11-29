@@ -96,6 +96,25 @@ float3 reflectionReasonColor(uint reason)
     return float3(reason & 1u, (reason >> 1u) & 1u, (reason >> 2u) & 1u);
 }
 
+#if SCREEN_REFLECTION_MSAA
+uint centerNearestReflectionSample(uint samples)
+{
+    uint nearest = 0u;
+    float nearestDistanceSquared = 1.0;
+    for (uint i = 0u; i < samples; ++i)
+    {
+        float2 delta = StandardMsaaSampleLocation(samples, i) - 0.5.xx;
+        float distanceSquared = dot(delta, delta);
+        if (distanceSquared < nearestDistanceSquared)
+        {
+            nearest = i;
+            nearestDistanceSquared = distanceSquared;
+        }
+    }
+    return nearest;
+}
+#endif
+
 float2 reflectionPixelUv(int2 pixel, ReflectionSample sample)
 {
     return (float2(pixel) + sample.offset) / float2(settings.extent);
@@ -573,7 +592,10 @@ float4 shadeReflection(int2 pixel, ReflectionSample sample, out uint4 stored)
             if (settings.debugView == 5u || settings.debugView == 6u)
             {
                 if (settings.debugView == 5u && hit.reason == kReflectionHit)
-                    result.rgb = float3(reflectionPixelUv(hit.pixel, sample), hit.distance);
+                {
+                    float2 texelCenterUv = (float2(hit.pixel) + 0.5.xx) / float2(settings.extent);
+                    result.rgb = float3(texelCenterUv, hit.distance);
+                }
                 if (settings.debugView == 6u)
                     result.rgb = reflectionReasonColor(hit.reason);
                 return result;
@@ -689,18 +711,38 @@ void computeMain(uint3 id : SV_DispatchThreadID)
     if (id.x >= width || id.y >= height || !HasStandardMsaaSampleLocations(samples))
         return;
 
+    // A distance, hit coordinate or reason must describe one actual trace.
+    // Share that payload with the compositors while retaining per-sample alpha.
+    const bool representativeDiagnostic =
+        settings.debugView == 2u || settings.debugView == 5u || settings.debugView == 6u;
+    const uint firstSample = representativeDiagnostic ? centerNearestReflectionSample(samples) : 0u;
+    float3 diagnosticColor = 0.0.xxx;
     float4 resolved = 0.0.xxxx;
     [loop] for (uint i = 0u; i < samples; ++i)
     {
-        ReflectionSample sample = {i, samples, StandardMsaaSampleLocation(samples, i)};
-        uint4 sampleHistory;
-        float4 color = shadeReflection(pixel, sample, sampleHistory);
-        reflectedSamples[uint3(id.xy, i)] = color;
+        uint index = i + firstSample;
+        if (index >= samples)
+            index -= samples;
+        ReflectionSample sample = {index, samples, StandardMsaaSampleLocation(samples, index)};
+        float4 color;
+        if (representativeDiagnostic && i != 0u)
+            color = float4(diagnosticColor, REFLECTION_LOAD(opaqueColor, pixel, sample).a);
+        else
+        {
+            uint4 sampleHistory;
+            color = shadeReflection(pixel, sample, sampleHistory);
+            if (representativeDiagnostic)
+                diagnosticColor = color.rgb;
+            if (((stored.y >> 16u) & 255u) == 0u && ((sampleHistory.y >> 16u) & 255u) != 0u)
+                stored = sampleHistory;
+        }
+        reflectedSamples[uint3(id.xy, index)] = color;
         resolved += color;
-        if (((stored.y >> 16u) & 255u) == 0u && ((sampleHistory.y >> 16u) & 255u) != 0u)
-            stored = sampleHistory;
     }
-    sceneColor[pixel] = resolved / float(samples);
+    resolved /= float(samples);
+    if (representativeDiagnostic)
+        resolved.rgb = diagnosticColor;
+    sceneColor[pixel] = resolved;
 #else
     ReflectionSample sample = {0u, 1u, 0.5.xx};
     sceneColor[pixel] = shadeReflection(pixel, sample, stored);

@@ -4,6 +4,7 @@
 #include "Container/renderer/deferred/DeferredRasterPipelineBridge.h"
 #include "Container/renderer/deferred/DeferredRasterResourceBridge.h"
 #include "Container/renderer/effects/OitManager.h"
+#include "Container/renderer/effects/ScreenReflectionPass.h"
 #include "Container/utility/GuiManager.h"
 
 #include <algorithm>
@@ -171,7 +172,7 @@ bool shouldRecordTransparentOit(
     const FrameRecordParams &p, const container::ui::GuiManager *guiManager,
     container::ui::GBufferViewMode fallbackDisplayMode) {
   const auto displayMode = currentDisplayMode(guiManager, fallbackDisplayMode);
-  if (!displayModeRecordsOit(displayMode)) {
+  if (!displayModeRecordsOit(displayMode) || capturesRawScreenReflectionDiagnostic(p)) {
     return false;
   }
 

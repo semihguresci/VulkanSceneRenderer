@@ -2,6 +2,7 @@
 
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/effects/OitManager.h"
+#include "Container/renderer/effects/ScreenReflectionPass.h"
 #include "Container/renderer/effects/VolumetricFogPass.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
 #include "Container/renderer/shadow/ShadowManager.h"
@@ -875,7 +876,7 @@ bool OpenVdbVolumeRenderer::hasEnabledMedia() const noexcept {
 }
 
 bool OpenVdbVolumeRenderer::records(const FrameRecordParams& frame) const noexcept {
-  if (!pipeline_ || !hasEnabledMedia() ||
+  if (!pipeline_ || !hasEnabledMedia() || capturesRawScreenReflectionDiagnostic(frame) ||
       frame.runtime.imageIndex >= sets_.size() || frame.runtime.imageIndex >= mediumBuffers_.size() ||
       (frame.debug.displayMode != 0 && frame.debug.displayMode != 8 &&
        (frame.debug.displayMode < 100 || frame.debug.displayMode > 104))) return false;

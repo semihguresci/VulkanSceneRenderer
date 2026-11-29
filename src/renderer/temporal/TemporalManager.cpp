@@ -12,6 +12,7 @@
 #include "Container/renderer/deferred/DeferredRasterFrameState.h"
 #include "Container/renderer/effects/OitManager.h"
 #include "Container/renderer/effects/OpenVdbVolumeRenderer.h"
+#include "Container/renderer/effects/ScreenReflectionPass.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
 #include "Container/renderer/resources/FrameResourceRegistry.h"
 #include "Container/renderer/scene/SceneOpaqueDrawRecorder.h"
@@ -87,7 +88,8 @@ void initializeImage(VkCommandBuffer cmd, VkImage image) {
 
 bool needed(const FrameRecordParams &frame) {
   const auto *temporal = frame.services.temporalManager;
-  if (isReferenceRayTechnique(frame.runtime.activeTechnique) || !temporal || !temporal->active())
+  if (isReferenceRayTechnique(frame.runtime.activeTechnique) || !temporal || !temporal->active() ||
+      capturesRawScreenReflectionDiagnostic(frame))
     return false;
   const auto display = frame.debug.displayMode;
   if (temporal->upscalingActive())

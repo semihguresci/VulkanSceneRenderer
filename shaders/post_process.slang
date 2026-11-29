@@ -551,30 +551,44 @@ float4 DisplayLinearColor(VSOutput input)
     uint width = 0u;
     uint height = 0u;
     sceneColorTexture.GetDimensions(width, height);
-    uint2 pixelCoord = uint2(input.pos.xy);
-    pixelCoord = min(pixelCoord, uint2(max(width, 1u) - 1u, max(height, 1u) - 1u));
+    bool captureSceneLinear = (pc.outputMode & 0x80000000u) != 0u;
+    uint outputMode = pc.outputMode & 0x3fffffffu;
+    uint2 sceneExtent = max(uint2(width, height), 1u.xx);
+    uint2 framebufferPixel = uint2(input.pos.xy);
+    uint2 pixelCoord = min(framebufferPixel, sceneExtent - 1u);
+    uint2 captureExtent = sceneExtent;
+    uint2 capturePixel = pixelCoord;
+    // Lit linear capture uses the shadow split slots for its framebuffer size.
+    // Copy the nearest native texel so a diagnostic category or UV stays intact.
+    if (captureSceneLinear && outputMode == 0u && pc.cascadeSplits[0] > 0.0 && pc.cascadeSplits[1] > 0.0)
+    {
+        captureExtent = uint2(float2(pc.cascadeSplits[0], pc.cascadeSplits[1]));
+        if (any(captureExtent != sceneExtent))
+        {
+            capturePixel = framebufferPixel;
+            float2 captureUv = (float2(capturePixel) + 0.5.xx) / float2(captureExtent);
+            pixelCoord = min(uint2(captureUv * float2(sceneExtent)), sceneExtent - 1u);
+        }
+    }
     float2 screenUV = (float2(pixelCoord) + 0.5.xx) / float2(max(width, 1u), max(height, 1u));
 
     float4 sceneColor = sceneColorTexture.Load(int3(pixelCoord, 0));
     sceneColor.rgb = FiniteColorOr(sceneColor.rgb, 0.0.xxx);
     sceneColor.a = FiniteOr(sceneColor.a, 1.0);
 
-    bool captureSceneLinear = (pc.outputMode & 0x80000000u) != 0u;
-    uint outputMode = pc.outputMode & 0x3fffffffu;
-#ifdef CONTAINER_PROFILE_LTC_PATHS
     if (captureSceneLinear)
     {
+#ifdef CONTAINER_PROFILE_LTC_PATHS
         float mask = sceneColor.a - float(LTC_PROFILE_MARKER);
         bool marked = mask >= 0.0 && mask < float(LTC_PROFILE_MASK_SIZE);
         // RGB is preserved in the rendered frame. Only the EXR readback
         // contains the diagnostic mask and its receiver marker.
         float3 captureColor = marked ? float3(mask, 1.0, 0.0) : 0.0.xxx;
-        linearCapture[pixelCoord.y * width + pixelCoord.x] = float4(captureColor, 1.0);
-    }
 #else
-    if (captureSceneLinear)
-        linearCapture[pixelCoord.y * width + pixelCoord.x] = float4(sceneColor.rgb, 1.0);
+        float3 captureColor = sceneColor.rgb;
 #endif
+        linearCapture[capturePixel.y * captureExtent.x + capturePixel.x] = float4(captureColor, 1.0);
+    }
 
     if (outputMode >= 100u && outputMode <= 104u) {
         if (uCamera.temporalInfo.w == 0u) return float4(0.0, 0.0, 0.0, 1.0);

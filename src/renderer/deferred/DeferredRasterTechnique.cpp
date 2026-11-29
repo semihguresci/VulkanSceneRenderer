@@ -1873,7 +1873,8 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
   };
   const auto volumeBeforeReflectionDebug = [canRecordReflections](const FrameRecordParams &p) {
     return screenReflectionDebugView(p.debug.screenReflections) != 0u &&
-           canRecordReflections(p);
+           canRecordReflections(p) && !capturesRawScreenReflectionDiagnostic(p) &&
+           !usesMultisampleOit(p);
   };
   const auto deferBimDisplayOverlays = [canRecordReflections](const FrameRecordParams& p) {
     return screenReflectionDebugView(p.debug.screenReflections) == 0u &&
@@ -1906,8 +1907,8 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
                                             deferred->isPassActive(RenderPassId::BimReflectionDisplayOverlays),
                                             deferred->isPassActive(RenderPassId::OitClear) &&
                                                 deferred->isPassActive(RenderPassId::OitResolve));
-    // The SSR diagnostic writes its own RGB. Composite media first so the
-    // diagnostic stays readable while retaining volume coverage for temporal.
+    // The single-sample diagnostic writes RGB and retains media coverage for
+    // temporal resolve. MSAA diagnostics supply their samples to the volume pass.
     if (volumeBeforeReflectionDebug(p))
       recordVolume(cmd, p);
   });

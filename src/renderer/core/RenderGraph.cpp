@@ -1641,6 +1641,7 @@ uint64_t RenderGraph::computePreparedFrameSignature(
   mixPointer(params.registries.pipelineHandles);
   mixPointer(params.registries.pipelineLayouts);
   mix(params.debug.displayMode);
+  mix(params.screenshot.sceneLinear);
   mix(params.debug.fullWireframe());
   mix(static_cast<uint32_t>(params.debug.screenReflections));
   mix(params.debug.debugDirectionalOnly ? 1u : 0u);
@@ -1685,7 +1686,6 @@ uint64_t RenderGraph::computePreparedFrameSignature(
   mix(multisampleOit);
   mix(multisampleOit && hasMultisampleBimOverlayDraws(params));
   if (isReferenceRayTechnique(params.runtime.activeTechnique)) {
-    mix(params.screenshot.sceneLinear);
     mix(params.bim.floorPlan.enabled);
     mix(params.bim.floorPlan.depthTest);
     mixDrawList(params.bim.floorPlanDrawCommands);
