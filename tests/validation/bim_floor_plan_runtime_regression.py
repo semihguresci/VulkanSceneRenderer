@@ -19,6 +19,18 @@ FRAMES = {"off": 4, "ground": 5, "source": 6, "dim": 7, "narrow": 8, "depth": 9,
 COMPARISONS = ("path-tracing", "forward-raster")
 SOURCE = "source-elevation"
 GROUND = "projected-ground"
+GUI_RELOAD_FRAME = 5
+GUI_RELOAD_HEIGHTS = (1.2, 2.7)
+GUI_RELOAD_CASES = (
+    (2, "original-off", "forward-raster", False),
+    (4, "original-on", "forward-raster", True),
+    (8, "replacement-off", "forward-raster", False),
+    (12, "replacement-on", "forward-raster", True),
+    (16, "replacement-off-again", "forward-raster", False),
+    (20, "replacement-reenabled", "forward-raster", True),
+    (24, "retained-deferred", "deferred-raster", True),
+    (28, "retained-forward", "forward-raster", True),
+)
 STOREY_PANELS = (
     ("Ground", (-3., .4, -1.85, 1.05), {"storeyName": "Ground", "storeyId": "ground-id"}),
     ("", (-.55, 2.25, .55, 2.95), {}),
@@ -103,12 +115,12 @@ def panel(mesh_id, bounds, z):
             "indices": [0, 1, 2, 0, 2, 3]}
 
 
-def fixture(path):
+def fixture(path, *, wall_y=(1.2, 2.1), wall_guid="wall"):
     model = {
         "schema_version": "1.1.0",
-        "meshes": [panel(1, (-2, 1.2, 2, 2.1), 0), panel(2, (-2.2, .2, -.25, .8), 1.2)],
+        "meshes": [panel(1, (-2, wall_y[0], 2, wall_y[1]), 0), panel(2, (-2.2, .2, -.25, .8), 1.2)],
         "elements": [
-            {"mesh_id": 1, "guid": "wall", "type": "IfcWall", "storeyName": "Upper",
+            {"mesh_id": 1, "guid": wall_guid, "type": "IfcWall", "storeyName": "Upper",
              "color": {"r": 164, "g": 164, "b": 164, "a": 255}},
             # Roofs contribute depth, but the floor-plan extractor excludes them.
             {"mesh_id": 2, "guid": "occluder", "type": "IfcRoof",
@@ -219,7 +231,21 @@ def depth_transparency_cases(mode, dense):
     return DEPTH_TRANSPARENCY_RUNS[mode]
 
 
-def sequence_plan(mode, comparison, *, dense=False):
+def sequence_plan(mode, comparison, *, dense=False, replacement=None):
+    if mode == "gui-reload":
+        require(replacement is not None, "The GUI reload requires a replacement BIM fixture")
+        style = settings(elevation=SOURCE, color=(0, 0, 1), width=3)
+        off = {**style, "enabled": False}
+        return [case[0] for case in GUI_RELOAD_CASES], [
+            {"frame": 1, "bimFloorPlan": off},
+            {"frame": 3, "bimFloorPlan": style},
+            {"frame": GUI_RELOAD_FRAME, "guiReload": str(replacement), "guiWaitForLoad": True, "bimFloorPlan": off},
+            {"frame": 9, "bimFloorPlan": style},
+            {"frame": 13, "bimFloorPlan": off},
+            {"frame": 17, "bimFloorPlan": style},
+            {"frame": 21, "technique": "deferred-raster"},
+            {"frame": 25, "technique": "forward-raster"},
+        ]
     if mode in SHADOW_PLAN_MODES:
         style = settings(elevation=SOURCE, color=SHADOW_PLAN_COLOR)
         return [case[0] for case in SHADOW_PLAN_CASES], [
@@ -434,12 +460,17 @@ def check_floor_plan_telemetry(sample, style, *, storey=None, has_lines=True, re
 
 
 def record(renderer, model, output, technique, mode, report, *, comparison, generate_only, check_telemetry,
-           dense=False):
-    frames, events = sequence_plan(mode, comparison, dense=dense)
+           dense=False, replacement=None):
+    frames, events = sequence_plan(mode, comparison, dense=dense, replacement=replacement)
     name = f"{technique}-{mode}"
     sequence = output / f"{name}.sequence.json"
-    sequence.write_text(json.dumps({"schemaVersion": 1, "frames": frames[-1], "sampleFrames": frames,
-                                    "events": events}, indent=2) + "\n", encoding="utf-8")
+    sequence_data = {"schemaVersion": 1, "frames": frames[-1], "sampleFrames": frames, "events": events}
+    gui_reload = mode == "gui-reload"
+    if gui_reload:
+        # Model replacement auto-frames the new scene. Restore the same witness camera after the GUI load.
+        sequence_data["camera"] = [{"frame": frame, "position": POSITION, "target": TARGET}
+                                   for frame in (1, frames[-1])]
+    sequence.write_text(json.dumps(sequence_data, indent=2) + "\n", encoding="utf-8")
     extension = "exr" if mode.startswith("linear") else "png"
     screenshot = output / f"{name}.{extension}"
     roof_fixture = (mode in ("overview-transparency", "lit-occlusion", "linear-occlusion")
@@ -451,16 +482,18 @@ def record(renderer, model, output, technique, mode, report, *, comparison, gene
     if mode in DEPTH_TRANSPARENCY_RUNS or mode in SHADOW_PLAN_MODES:
         position, target = (0, .45, 8), (0, .45, 0)
     temporal = ["--taa", "--taa-history-weight", ".98"] if mode == "lit-occlusion" else ["--no-taa"]
-    command = [str(renderer), "--model", str(model), "--import-scale", "1", "--hidden", "--no-ui", "--validation",
+    ui = [] if gui_reload else ["--no-ui"]
+    lighting = [] if gui_reload else ["--environment-intensity", "0", "--directional-intensity", "2",
+                                      "--directional-direction", "-.3", "-.2", "-1", "--bounce-intensity", "0"]
+    command = [str(renderer), "--model", str(model), "--import-scale", "1", "--hidden", *ui, "--validation",
                "--width", str(width), "--height", str(height), "--msaa", "1", *temporal, "--no-bloom",
                "--render-technique", technique, "--display-mode", display_mode, "--exposure", "1",
                "--camera-position", *map(str, position), "--camera-target", *map(str, target), "--camera-fov", str(FOV),
-               "--sky", "plain", "--sky-horizon", "0", "0", "0", "--environment-intensity", "0",
-               "--directional-intensity", "2", "--directional-direction", "-.3", "-.2", "-1", "--bounce-intensity", "0",
+               "--sky", "plain", "--sky-horizon", "0", "0", "0", *lighting,
                "--path-spp", "4", "--path-samples", "13", "--path-bounces", "1", "--path-seed", "23",
                "--fixed-dt", ".016666667", "--screenshot-viewport", "--capture-sequence", str(sequence),
                "--screenshot", str(screenshot)]
-    if roof_fixture:
+    if roof_fixture or gui_reload:
         command.extend(["--no-ddgi", "--no-ray-query", "--tone-map", "neutral"])
     log = screenshot.with_suffix(".log")
     row = {"technique": technique, "mode": mode, "command": command, "log": str(log), "captures": []}
@@ -483,7 +516,9 @@ def record(renderer, model, output, technique, mode, report, *, comparison, gene
                                  if event["frame"] <= frame and "technique" in event), technique)
         sample = read_capture(image, frame, active_technique, extent=(width, height))
         state = sample["state"]
-        require(Path(state["scene"]["auxiliary"]).resolve() == model, "The authored BIM fixture was not loaded")
+        expected_model = replacement if gui_reload and frame > GUI_RELOAD_FRAME else model
+        require(Path(state["scene"]["auxiliary"]).resolve() == expected_model,
+                f"The authored BIM fixture was not loaded at frame {frame}: expected {expected_model}")
         if check_telemetry:
             style = next((event["bimFloorPlan"] for event in reversed(events)
                           if event["frame"] <= frame and "bimFloorPlan" in event), None)
@@ -523,6 +558,60 @@ def fixed_camera(samples):
     first = samples[0]["state"]["camera"]["unjitteredViewProjColumns"]
     require(all(s["state"]["camera"]["unjitteredViewProjColumns"] == first for s in samples),
             "The fixed camera changed while exercising floor-plan settings")
+
+
+def check_gui_reload(samples):
+    import numpy as np
+
+    first = samples[0]["state"]
+    first_reload = first["geometryStreaming"]["reload"]
+    expected_projection = np.asarray(first["camera"]["unjitteredViewProjColumns"])[:, (0, 1, 3)]
+    masks, receipts = {}, {}
+    for sample, (frame, label, technique, enabled) in zip(samples, GUI_RELOAD_CASES, strict=True):
+        state, metadata = sample["state"], sample["metadata"]
+        replaced = frame > GUI_RELOAD_FRAME
+        require(sample["frame"] == frame and state["technique"] == technique
+                and metadata["displayMode"] == 0 and state["build"] == metadata["build"] == first["build"],
+                f"{label}: unexpected capture frame, technique, display mode, or revision")
+        reload = state["geometryStreaming"]["reload"]
+        expected_loads = 1 if replaced else 0
+        require(reload["requestId"] == first_reload["requestId"] + expected_loads
+                and reload["publications"] == first_reload["publications"] + expected_loads
+                and reload["state"] == "idle", f"{label}: GUI load {reload}")
+        camera = state["camera"]
+        np.testing.assert_allclose(camera["position"], POSITION, atol=1e-5, rtol=0, err_msg=label)
+        # A reframe may change near/far mapping. Require the same on-screen projection.
+        columns = np.asarray(camera["unjitteredViewProjColumns"])
+        np.testing.assert_allclose(columns[:, (0, 1, 3)], expected_projection, atol=1e-6, rtol=0, err_msg=label)
+        require(abs(columns[2, 3]) > .5, f"{label}: expected perspective")
+
+        mask = masks[label] = line_mask(sample["pixels"], channel=2)
+        count, bounds = int(mask.sum()), None
+        if enabled:
+            visible_height, absent_height = GUI_RELOAD_HEIGHTS[::-1] if replaced else GUI_RELOAD_HEIGHTS
+            _, bounds = check_band(mask, visible_height)
+            other_row = round(analytic_line_row(absent_height))
+            require(not np.any(mask[other_row - 4:other_row + 5]), f"{label}: ink at the other model's height")
+        else:
+            require(count == 0, f"{label}: disabling the plan left {count} blue pixels")
+        receipts[label] = {"model": state["scene"]["auxiliary"], "guiRequestId": reload["requestId"],
+                           "publications": reload["publications"], "pixels": count, "bounds": bounds}
+
+    for label in ("replacement-reenabled", "retained-deferred", "retained-forward"):
+        np.testing.assert_array_equal(masks[label], masks["replacement-on"], err_msg=f"{label}: replacement mask changed")
+    require(not np.any(masks["original-on"] & masks["replacement-on"]), "The original and replacement masks overlap")
+    return receipts
+
+
+def run_gui_reload(renderer, model, output, report, *, generate_only):
+    replacement = output / "replacement.bim"
+    height = GUI_RELOAD_HEIGHTS[1]
+    fixture(replacement, wall_y=(height, height + .9), wall_guid="replacement-wall")
+    samples = record(renderer, model, output, "forward-raster", "gui-reload", report,
+                     comparison="forward-raster", generate_only=generate_only, check_telemetry=True,
+                     replacement=replacement)
+    if not generate_only:
+        report["checks"]["guiReload"] = check_gui_reload(samples)
 
 
 def overview_panel_slice(left, top, right, bottom):
@@ -987,6 +1076,8 @@ def main():
                          help="check depth-tested plan visibility and diagnostic isolation over 64 rear roofs")
     focused.add_argument("--shadow-cascades-only", action="store_true",
                          help="check source-elevation plan visibility in Shadow Cascades and Lit")
+    focused.add_argument("--gui-reload-only", action="store_true",
+                         help="reload a BIM model in Forward and verify its plan across raster switches")
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--managed-output", action="store_true", help="write to a new run directory under --output")
     baseline = parser.add_mutually_exclusive_group()
@@ -1000,7 +1091,7 @@ def main():
         parser.error("The baseline option must match --comparison")
     expect_missing = args.expect_missing_path_overlay or args.expect_missing_forward_overlay
     depth_only = args.depth_transparency_only or args.dense_depth_transparency_only
-    if (args.storey_filter_only or args.shadow_cascades_only or depth_only) and expect_missing:
+    if (args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only or depth_only) and expect_missing:
         parser.error("Focused raster checks require working overlays")
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
         print("SKIP: set CONTAINER_RUN_GPU_BIM_FLOOR_PLAN=1 to run GPU captures")
@@ -1021,7 +1112,7 @@ def main():
         shadow_cascades_fixture(model)
     else:
         (storey_fixture if args.storey_filter_only else fixture)(model)
-    comparison = ("forward-raster" if args.storey_filter_only or args.shadow_cascades_only or depth_only
+    comparison = ("forward-raster" if args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only or depth_only
                   else args.comparison)
     report = {"fixture": str(model), "comparison": comparison,
               "expectedMissingPathOverlay": args.expect_missing_path_overlay,
@@ -1030,8 +1121,10 @@ def main():
     if not args.generate_only:
         report["executableSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
     try:
-        if depth_only or args.shadow_cascades_only:
-            if args.shadow_cascades_only:
+        if depth_only or args.shadow_cascades_only or args.gui_reload_only:
+            if args.gui_reload_only:
+                run_gui_reload(renderer, model, output, report, generate_only=args.generate_only)
+            elif args.shadow_cascades_only:
                 run_shadow_cascades_plan(renderer, model, output, report, generate_only=args.generate_only)
             else:
                 run_depth_transparency(renderer, model, output, report, generate_only=args.generate_only,
@@ -1085,6 +1178,7 @@ def main():
             depth_roofs = output / "depth-transparent-bim.bim"
             depth_transparency_fixture(depth_roofs)
             run_depth_transparency(renderer, depth_roofs, output, report, generate_only=args.generate_only)
+            run_gui_reload(renderer, model, output, report, generate_only=args.generate_only)
         if args.generate_only:
             return 0
         import numpy as np
