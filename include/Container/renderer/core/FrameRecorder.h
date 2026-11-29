@@ -407,6 +407,7 @@ struct FramePassServices {
   RendererTelemetry *telemetry{nullptr};
   RenderPassGpuProfiler *gpuProfiler{nullptr};
   const LightingManager *lightingManager{nullptr};
+  bool lightReceiverLinksActive{};
   const RenderGraph *renderGraph{nullptr};
 };
 

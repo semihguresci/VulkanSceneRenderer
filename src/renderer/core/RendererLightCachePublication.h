@@ -18,12 +18,13 @@ inline bool sameLightCacheVector(const glm::vec4& a,const glm::vec4& b) noexcept
 inline bool sameLightCacheValue(const container::gpu::PointLightData& a,const container::gpu::PointLightData& b) noexcept {
   return sameLightCacheVector(a.positionRadius,b.positionRadius) && sameLightCacheVector(a.colorIntensity,b.colorIntensity) &&
       sameLightCacheVector(a.directionInnerCos,b.directionInnerCos) && sameLightCacheVector(a.coneOuterCosType,b.coneOuterCosType) &&
-      sameLightCacheVector(a.iesTangent,b.iesTangent) && a.iesProfileAddress==b.iesProfileAddress;
+      sameLightCacheVector(a.iesTangent,b.iesTangent) && a.iesProfileAddress==b.iesProfileAddress &&
+      a.receiverCollection==b.receiverCollection;
 }
 inline bool sameLightCacheValue(const container::gpu::AreaLightData& a,const container::gpu::AreaLightData& b) noexcept {
   return sameLightCacheVector(a.positionRange,b.positionRange) && sameLightCacheVector(a.colorIntensity,b.colorIntensity) &&
       sameLightCacheVector(a.directionType,b.directionType) && sameLightCacheVector(a.tangentHalfSize,b.tangentHalfSize) &&
-      sameLightCacheVector(a.bitangentHalfSize,b.bitangentHalfSize);
+      sameLightCacheVector(a.bitangentHalfSize,b.bitangentHalfSize) && a.receiverCollection==b.receiverCollection;
 }
 inline bool sameLightCacheValue(const EditableLightEntity& a,const EditableLightEntity& b) noexcept {
   return a.id==b.id && a.type==b.type && a.source==b.source && a.label==b.label &&

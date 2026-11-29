@@ -2,6 +2,7 @@
 #define GLM_ENABLE_EXPERIMENTAL
 #endif
 #include <Container/renderer/scene/SceneLightExport.h>
+#include "Container/renderer/lighting/LightLinkingGltf.h"
 #include <Container/renderer/lighting/LightingManager.h>
 #include <Container/renderer/lighting/ImportedSceneLightEdits.h>
 #include <Container/geometry/GltfAnimation.h>
@@ -414,7 +415,8 @@ bool isManualSun(const EditableLightEntity& entity) {
 
 bool sameImportedLightEdit(const EditableLightEntity& a,
                           const EditableLightEntity& b) {
-  if (a.type != b.type || a.color != b.color || a.intensity != b.intensity) return false;
+  if (a.type != b.type || a.color != b.color || a.intensity != b.intensity ||
+      a.receiverCollection != b.receiverCollection) return false;
   // Directional position is the editor's scene-dependent gizmo anchor rather
   // than an authored lighting property. Ordinal labels and selections also do
   // not belong to the source binding's exported state.
@@ -456,6 +458,7 @@ static std::vector<EditableLightEntity> evaluateEditableSceneLightsImpl(
       lighting.directionalDirection = glm::vec4(normalizeOr(
           glm::vec3(sceneTransform*glm::vec4(glm::vec3(sun.direction),0)),fallback),0);
       lighting.directionalColorIntensity = sun.colorIntensity;
+      lighting.directionalReceiverCollection = sun.receiverCollection;
     }
     if (edits.directionalOverride &&
         (manualSun || edits.directionalOverride->source == EditableLightSource::Imported))
@@ -484,7 +487,10 @@ static std::vector<EditableLightEntity> evaluateEditableSceneLightsImpl(
     if (i < edits.importedPointOverrides.size() && edits.importedPointOverrides[i]) {
       const auto& edited = *edits.importedPointOverrides[i];
       if (light.iesProfileAddress) {
-        if (edited.iesProfileAddress == light.iesProfileAddress) light.colorIntensity = edited.colorIntensity;
+        if (edited.iesProfileAddress == light.iesProfileAddress) {
+          light.colorIntensity = edited.colorIntensity;
+          light.receiverCollection = edited.receiverCollection;
+        }
       } else if (!edited.iesProfileAddress) {
         light = edited;
       }
@@ -673,7 +679,12 @@ static void exportEditableSceneLightsForScene(tinygltf::Model& model,
     double colorScale{1};
   };
   std::vector<Plan> plans;
-  std::vector<std::pair<size_t, Value>> iesEdits;
+  struct IesEdit {
+    size_t node;
+    Value extension;
+    LightReceiverCollectionId receiverCollection;
+  };
+  std::vector<IesEdit> iesEdits;
   std::set<std::tuple<EditableLightSource,int,uint32_t>> identities;
   bool directionalPlanned=false;
   for(const auto& entity:lights) {
@@ -725,7 +736,7 @@ static void exportEditableSceneLightsForScene(tinygltf::Model& model,
       fields.insert_or_assign("color", Value(Value::Array{Value(entity.color.r / scale),
           Value(entity.color.g / scale), Value(entity.color.b / scale)}));
       fields.insert_or_assign("multiplier", Value(double(entity.intensity) * scale));
-      iesEdits.emplace_back(original->node, std::move(ies));
+      iesEdits.push_back({original->node, std::move(ies), entity.receiverCollection});
       continue;
     }
     tinygltf::Light light;
@@ -801,6 +812,7 @@ static void exportEditableSceneLightsForScene(tinygltf::Model& model,
     }
     tinygltf::Node node;
     node.name=entity.label.empty()?"Authored light":entity.label;
+    setGltfEmitterReceiverCollection(node, entity.receiverCollection);
     const bool activeDirectional=!manualSun && isActiveDirectional(sceneBindings,visibleBindings,entity);
     const bool rootDirectional=isManualSun(entity);
     if(original && !rootDirectional) {
@@ -823,9 +835,10 @@ static void exportEditableSceneLightsForScene(tinygltf::Model& model,
           static_cast<int>(model.lights.size()+i),importedRangeScale,plans[i].colorScale,animationEdits);
   // Validate the entire overlay before changing the detached export snapshot.
   animationEdits.publish(model);
-  for (auto& [node, ies] : iesEdits) {
+  for (auto& [node, ies, receiverCollection] : iesEdits) {
     model.nodes[node].extensions.insert_or_assign(kGltfIesExtension, std::move(ies));
     model.nodes[node].extensions_json_string.clear();
+    setGltfEmitterReceiverCollection(model.nodes[node], receiverCollection);
   }
   for(auto& plan:plans) {
     if(plan.original) {
@@ -834,6 +847,11 @@ static void exportEditableSceneLightsForScene(tinygltf::Model& model,
         original.light=-1;
         original.extensions.erase("KHR_lights_punctual");
       } else original.extensions.erase(plan.original->extension);
+      if (original.light < 0 && !original.extensions.contains(kGltfIesExtension) &&
+          !std::ranges::any_of(areaExtensions, [&](const char* extension) {
+            return original.extensions.contains(extension);
+          }))
+        setGltfEmitterReceiverCollection(original, kAllLightReceivers);
       if(!plan.rootDirectional)
         original.children.push_back(static_cast<int>(model.nodes.size()));
     }

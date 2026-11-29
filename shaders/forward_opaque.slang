@@ -420,6 +420,7 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace) : SV_Target0
 
     uint4 objectInfo = uObjects[vertIn.objectIndex].objectInfo;
     GpuMaterial material = uMaterials[objectInfo.x];
+    uint receiverKey = LightReceiverKey(objectInfo.z, vertIn.objectIndex);
     float2 baseColorTexCoord = ApplyGpuTextureTransform(
         vertIn.texCoord, vertIn.texCoord1,
         material.baseColorTextureTransform);
@@ -701,7 +702,9 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace) : SV_Target0
         extendedTerms.diffuseTransmissionFactor <= 0.0;
     float shadowFactor = 1.0;
     float contactVisibility = 1.0;
-    if ((vertIn.flags & kPbrObjectFlagUnlit) == 0u)
+    if ((vertIn.flags & kPbrObjectFlagUnlit) == 0u &&
+        LightAffectsReceiver(uLighting.lightReceiverLinks, uLighting.lightReceiverLinksReady,
+                             uLighting.directionalReceiverCollection, receiverKey))
     {
         float3 cameraForward =
             SafeNormalize(uCamera.cameraForward.xyz, float3(0.0, 0.0, -1.0));
@@ -769,6 +772,9 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace) : SV_Target0
         for (uint i = 0; i < uLighting.pointLightCount && i < MAX_CLUSTERED_LIGHTS; ++i)
         {
             PointLightData light = uPointLights[i];
+            if (!LightAffectsReceiver(uLighting.lightReceiverLinks, uLighting.lightReceiverLinksReady,
+                                      light.receiverCollection, receiverKey))
+                continue;
             bool rayPointSelected = useRayVisibility && RayPointSelected(i);
             float3 lightVector = light.positionRadius.xyz - vertIn.worldPos;
             float lightRadius = light.positionRadius.w;
@@ -836,7 +842,10 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace) : SV_Target0
         for (uint i = 0u; i < areaLightCount; ++i)
         {
             AreaLightData light = uAreaLights[i];
-            if (!AreaLightHasRenderableRadiance(light)) continue;
+            if (!AreaLightHasRenderableRadiance(light) ||
+                !LightAffectsReceiver(uLighting.lightReceiverLinks, uLighting.lightReceiverLinksReady,
+                                      light.receiverCollection, receiverKey))
+                continue;
             bool rayAreaSelected = useRayVisibility && RayAreaSelected(i);
             AreaLightFrame frame = BuildAreaLightFrame(light);
             float areaShadowVisibility = 1.0;

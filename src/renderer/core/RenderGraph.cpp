@@ -232,6 +232,7 @@ constexpr std::array kLightingScheduleDependencies{
     RenderPassId::GTAO,
     RenderPassId::OitClear,
 };
+constexpr std::array kLightingOptionalScheduleDependencies{RenderPassId::ReflectionSurfaceIds};
 constexpr std::array kOpenVdbVolumeDependencies{RenderPassId::Lighting};
 constexpr std::array kOpenVdbVolumeOptionalScheduleDependencies{
     RenderPassId::ScreenReflections,
@@ -1000,6 +1001,8 @@ std::span<const RenderPassId> renderPassOptionalScheduleDependencies(
       return kTransparentPickOptionalScheduleDependencies;
     case RenderPassId::ReflectionSurfaceIds:
       return kReflectionSurfaceIdsOptionalScheduleDependencies;
+    case RenderPassId::Lighting:
+      return kLightingOptionalScheduleDependencies;
     case RenderPassId::PbrAuxiliary:
       return kPbrAuxiliaryOptionalScheduleDependencies;
     case RenderPassId::DepthToReadOnly:
@@ -1649,6 +1652,7 @@ uint64_t RenderGraph::computePreparedFrameSignature(
   mix(params.debug.debugFreezeCulling ? 1u : 0u);
   mixPointer(params.services.temporalManager);
   mixPointer(params.services.screenReflectionPass);
+  mix(params.services.lightReceiverLinksActive);
   mixPointer(params.services.volumetricFogPass);
   mix(params.services.openVdbVolumeRenderer &&
       params.services.openVdbVolumeRenderer->records(params));

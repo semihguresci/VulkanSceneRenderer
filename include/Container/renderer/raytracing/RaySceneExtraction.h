@@ -71,7 +71,8 @@ struct RaySurfaceTriangleData {
 };
 struct RaySurfaceInstanceData {
   alignas(16) glm::mat4 model{1.0f};
-  // Inverse-transpose columns. Column zero's w stores model handedness (+/-1).
+  // Inverse-transpose columns. The w components of columns zero and one store
+  // model handedness (+/-1) and the bit-exact uint receiver key, respectively.
   alignas(16) std::array<glm::vec4, 3> normalColumns{
       glm::vec4(1, 0, 0, 1), glm::vec4(0, 1, 0, 0), glm::vec4(0, 0, 1, 0)};
 };
@@ -102,6 +103,7 @@ struct RaySurfacePoint {
   float colorAlpha{};
   glm::vec4 uv{};
   uint32_t materialIndex{0}, objectFlags{0};
+  uint32_t receiverKey{0};
   bool frontFace{true};
 };
 [[nodiscard]] std::optional<RaySurfacePoint> reconstructRaySurface(

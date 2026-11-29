@@ -276,6 +276,26 @@ startup and across scene reloads. `--bounce-intensity 0` removes that fill while
 retaining the configured environment and direct lighting. Without the flag,
 the existing viewer and authored-light scene defaults remain in effect.
 
+### Link a light to specific receivers
+
+Open **Lights → Receiver Collections**, enter a collection name, and click
+**Create collection**. Select a scene node or BIM element and click **Add
+selection**. Adding a scene group includes its descendants. For a BIM room,
+storey, or discipline, filter the BIM model and use **Add filtered BIM elements**
+to collect the matching elements. **Add BIM model** collects the whole auxiliary
+BIM model.
+
+Select an imported or manually placed light and choose the collection in
+**Receivers**. **All receivers** restores the default illumination. An empty
+collection receives no direct light. The scene's shadow settings determine which
+geometry casts a shadow on a linked receiver. Collection edits and light
+assignments use **Undo** and **Redo**.
+
+**Save As** preserves collection members and assignments in the glTF or GLB.
+Open it together with the referenced BIM model to resolve BIM members. When
+moving both files, keep the BIM model at the same relative path. The same links
+apply in Forward, Deferred, Vulkan ray tracing, and Path tracing.
+
 **Vulkan runtime capture** reports capture status. Capture must be armed before Vulkan instance creation; this section is not a live Record switch.
 
 **GPU hierarchy transforms** near the top of Scene Controls enables the optional compute path. CPU state remains current for editing, picking and physics. The CPU path is the default; see [behavior and current limits](gpu-hierarchy-transforms.md).

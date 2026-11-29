@@ -22,6 +22,9 @@ struct AllocatedBuffer;
 
 namespace container::renderer {
 
+void copyOpaqueRasterIds(VkCommandBuffer command, VkImage pickIds, VkImage snapshot,
+                         VkExtent2D extent, VkPipelineStageFlags2 readStage);
+
 // Per-node data in the OIT linked list. The layout is consumed directly by
 // shaders/oit_common.slang; keep alignment and field order in sync with
 // TransparentNode.
@@ -205,6 +208,9 @@ class FrameResourceManager {
   }
   [[nodiscard]] const FrameResources* frame(uint32_t imageIndex) const;
   [[nodiscard]] FrameResources*       frame(uint32_t imageIndex);
+  // The renderer calls this after retiring the last submission for this image.
+  [[nodiscard]] VkDeviceAddress publishLightReceiverLinks(
+      uint32_t imageIndex, uint64_t generation, std::span<const uint32_t> words);
   void setLinearCaptureTarget(uint32_t imageIndex, VkBuffer buffer = VK_NULL_HANDLE);
   void setPostProcessColorSource(uint32_t imageIndex,VkImageView,VkImageLayout);
 

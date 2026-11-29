@@ -37,6 +37,7 @@
 #include "Container/renderer/effects/VolumetricFogSettings.h"
 #include "Container/renderer/lighting/EditableLight.h"
 #include "Container/renderer/lighting/LightEditTypes.h"
+#include "Container/renderer/lighting/LightLinking.h"
 #include "Container/renderer/lighting/DdgiProbeVolume.h"
 #include "Container/renderer/lighting/DdgiSettings.h"
 #include "Container/renderer/lighting/DdgiSceneChanges.h"
@@ -88,6 +89,7 @@ struct RenderSetupRequest;
 struct GltfAnimationControls;
 struct CameraMotionRequest;
 struct SceneNodeAuthoringRequest;
+struct LightReceiverEditRequest;
 }
 namespace container::asl { class PoseReplayScene; }
 namespace container::geometry {
@@ -661,6 +663,14 @@ private:
   std::shared_ptr<PendingCaptureLight> pendingCaptureLight_;
   std::optional<EditableLightId> pendingLightSelection_;
   std::string lightEditError_;
+  std::vector<LightReceiverCollection> lightReceiverCollections_;
+  uint64_t lightReceiverCollectionRevision_{};
+  std::optional<std::array<uint64_t, 6>> resolvedLightReceiverSources_;
+  std::vector<uint32_t> lightReceiverWords_;
+  uint64_t lightReceiverGpuGeneration_{};
+  VkDeviceAddress lightReceiverFrameAddress_{};
+  void onLightReceiverCollectionsChanged() noexcept;
+  void prepareLightReceiverLinks(uint32_t imageIndex);
   uint64_t lightEditPublications_{},lightEditHistoryCommits_{},lightEditHistoryReplays_{};
   uint64_t nextLightGizmoGesture_{uint64_t{1}<<62};
   uint64_t lastFinishedLightGesture_{};
@@ -669,10 +679,12 @@ private:
   void finishEditGestures();
   void finishSceneTransformGesture(bool cancel = false);
   void refreshLightEditInspector();
+  void refreshLightReceiverEditor();
   void reportLightEditError(std::string_view);
   void selectLightForEditing(EditableLightId);
   void processLightEditRequests();
   bool authorLightEditRequest(const LightEditRequest&);
+  bool authorLightReceiverEdit(const container::ui::LightReceiverEditRequest&);
   bool authorManualLightAdd(EditableLightType);
   void finishLightEditGesture(bool cancel=false);
   bool replayLightEdit(LightEditHistory&,bool applied);

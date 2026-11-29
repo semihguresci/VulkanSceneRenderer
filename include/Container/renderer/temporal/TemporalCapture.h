@@ -1424,7 +1424,7 @@ private:
   }
   static container::renderer::LightEditPatch lightValues(const nlohmann::json& value,container::renderer::EditableLightType type) {
     using namespace container::renderer;
-    nodeFields(value,{"position","direction","color","intensity","range","spotCone","areaSize","areaShape","areaBasis"},"light values");
+    nodeFields(value,{"position","direction","color","intensity","range","spotCone","areaSize","areaShape","areaBasis","receiverCollection"},"light values");
     if(value.empty()) throw std::invalid_argument("Capture light values must contain an edit");
     LightEditPatch result;auto& v=result.values;
     const auto add=[&](LightEditField field){result.fields|=LightEditFieldBit(field);};
@@ -1455,7 +1455,15 @@ private:
       // direction is retained when present; the backend orthonormalizes it.
       if(!value.contains("direction")) v.direction=glm::vec3(glm::normalize(glm::cross(t,b)));
       add(LightEditField::AreaBasis);add(LightEditField::Direction);}
-    uint32_t allowed=LightEditFieldBit(LightEditField::Color)|LightEditFieldBit(LightEditField::Intensity);
+    if (value.contains("receiverCollection")) {
+      const auto& collection = value.at("receiverCollection");
+      if (!collection.is_number_integer() || collection.get<uint64_t>() > UINT32_MAX)
+        throw std::invalid_argument("Capture receiverCollection must be an unsigned 32-bit integer");
+      v.receiverCollection = collection.get<LightReceiverCollectionId>();
+      add(LightEditField::ReceiverCollection);
+    }
+    uint32_t allowed=LightEditFieldBit(LightEditField::Color)|LightEditFieldBit(LightEditField::Intensity)|
+        LightEditFieldBit(LightEditField::ReceiverCollection);
     if(type!=EditableLightType::Directional) allowed|=LightEditFieldBit(LightEditField::Position)|LightEditFieldBit(LightEditField::Range);
     if(type!=EditableLightType::Point) allowed|=LightEditFieldBit(LightEditField::Direction);
     if(type==EditableLightType::Spot) allowed|=LightEditFieldBit(LightEditField::SpotCone);

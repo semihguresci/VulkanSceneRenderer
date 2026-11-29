@@ -1245,12 +1245,18 @@ float3 PtDirect(PtHit hit, PtMaterial material, float3 view, float3 geometricNor
     }
     else if (index < counts.x + counts.y)
     {
+        if (!LightAffectsReceiver(lighting.lightReceiverLinks, lighting.lightReceiverLinksReady,
+                                  lighting.directionalReceiverCollection, hit.point.receiverKey))
+            return 0.0.xxx;
         direction = PtNormalize(-lighting.directionalDirection.xyz);
         radiance = lighting.directionalColorIntensity.rgb * lighting.directionalColorIntensity.a;
     }
     else if (index < counts.x + counts.y + counts.z)
     {
         PointLightData light = pointLights[index - counts.x - counts.y];
+        if (!LightAffectsReceiver(lighting.lightReceiverLinks, lighting.lightReceiverLinksReady,
+                                  light.receiverCollection, hit.point.receiverKey))
+            return 0.0.xxx;
         float3 offset = light.positionRadius.xyz - hit.point.position;
         float square = dot(offset, offset);
         if (square <= 0.0) { fault = 2u; return 0.0.xxx; }
@@ -1265,7 +1271,9 @@ float3 PtDirect(PtHit hit, PtMaterial material, float3 view, float3 geometricNor
         ignoredEmitter = index - counts.x - counts.y - counts.z;
         AreaLightData data = areaLights[ignoredEmitter];
         // A disabled entry is still a null outcome of the light proposal.
-        if (PtAreaEmitterDisabled(data.colorIntensity))
+        if (PtAreaEmitterDisabled(data.colorIntensity) ||
+            !LightAffectsReceiver(lighting.lightReceiverLinks, lighting.lightReceiverLinksReady,
+                                  data.receiverCollection, hit.point.receiverKey))
             return 0.0.xxx;
         AreaLightFrame light = BuildAreaLightFrame(data);
         float2 offset = 2.0 * u - 1.0;
@@ -1579,6 +1587,7 @@ float3 PtTracePath(uint2 pixel, uint sampleIndex, out uint fault
     if (frame.ground.x == PT_GROUND_MATTE)
         return PtTraceShadowMatte(ray, address, sampleIndex, counts, cone, fault);
     float3 result = 0.0.xxx, throughput = 1.0.xxx, previousPosition = primary.origin;
+    uint previousReceiverKey = 0u;
     float previousPdf = 0.0;
     float etaScale = 1.0;
     bool previousDelta = true;
@@ -1615,7 +1624,11 @@ float3 PtTracePath(uint2 pixel, uint sampleIndex, out uint fault
             if (captureSpecular)
                 guide.specularDistance = PtRrSpecularDistance(specularOrigin, emitter.position);
 #endif
-            if (dot(basis.normal, -ray.Direction) > 0.0)
+            // An analytic emitter remains visible to the camera and still
+            // blocks a ray. After scattering it emits only to the last receiver.
+            bool receivesEmitter = depth == 0u || LightAffectsReceiver(lighting.lightReceiverLinks,
+                lighting.lightReceiverLinksReady, light.receiverCollection, previousReceiverKey);
+            if (receivesEmitter && dot(basis.normal, -ray.Direction) > 0.0)
             {
                 float pdf = PtAreaPdf(basis, previousPosition, emitter.position, lightCount);
                 float weight = bounce == 0u || previousDelta ? 1.0 : PtPowerHeuristic(previousPdf, pdf);
@@ -1788,6 +1801,7 @@ float3 PtTracePath(uint2 pixel, uint sampleIndex, out uint fault
             previousPdf = sampled.pdf;
             previousDelta = sampled.delta != 0u;
             previousPosition = hit.point.position;
+            previousReceiverKey = hit.point.receiverKey;
             ray.Origin = hit.point.position + geometricNormal * (transmission ? -1.0 : 1.0) * PtBias(hit.point.position);
             ray.Direction = direction;
             ray.TMin = 0.0;

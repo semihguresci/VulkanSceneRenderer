@@ -9903,6 +9903,8 @@ void GuiManager::drawSceneControls(
       ImGui::TextDisabled("No editable lights");
     }
 
+    lightEditControls_.drawReceiverCollections();
+
     if (ImGui::TreeNode("Lighting Settings")) {
       ImGui::SliderFloat("Directional Intensity",
                          &lightingSettings_.directionalIntensity,

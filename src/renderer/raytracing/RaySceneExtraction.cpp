@@ -1,6 +1,7 @@
 #include "Container/renderer/raytracing/RaySceneExtraction.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <glm/geometric.hpp>
 #include <glm/matrix.hpp>
@@ -41,7 +42,7 @@ void validateSurfaceVertex(const container::geometry::Vertex &vertex) {
       !finite(glm::vec4(vertex.texCoord, vertex.texCoord1)))
     throw std::invalid_argument("ray surface attributes must be finite");
 }
-RaySurfaceInstanceData surfaceInstance(const glm::mat4 &model) {
+RaySurfaceInstanceData surfaceInstance(const glm::mat4 &model, uint32_t receiverKey) {
   // Existing validation checks finite, affine, invertible model transforms.
   // Derive in double precision, then reject an unrepresentable float normal
   // transform before any consumer can upload the optional metadata.
@@ -56,6 +57,7 @@ RaySurfaceInstanceData surfaceInstance(const glm::mat4 &model) {
           "ray surface normal transform must be finite");
   }
   result.normalColumns[0].w = glm::determinant(basis) < 0.0 ? -1.0f : 1.0f;
+  result.normalColumns[1].w = std::bit_cast<float>(receiverKey);
   return result;
 }
 
@@ -111,8 +113,10 @@ void appendInstances(std::vector<RaySceneInstance> &instances,
         .sourceObjectIndex = draw.objectIndex + i});
     metadata.push_back({glm::uvec4(firstTriangle, object.objectInfo.x,
                                    object.objectInfo.y, draw.indexCount / 3u)});
-    if (surfaces)
-      surfaces->push_back(surfaceInstance(object.model));
+    if (surfaces) {
+      const uint32_t receiverKey = object.objectInfo.z | (draw.objectIndex + i + 1u);
+      surfaces->push_back(surfaceInstance(object.model, receiverKey));
+    }
   }
 }
 
@@ -163,8 +167,9 @@ std::optional<RaySurfacePoint> reconstructRaySurface(
   for (uint32_t column = 0; column < 4; ++column)
     if (!finite(instance.model[column]))
       return std::nullopt;
-  for (const auto &column : instance.normalColumns)
-    if (!finite(column))
+  for (uint32_t column = 0; column < instance.normalColumns.size(); ++column)
+    if (!finite(glm::vec3(instance.normalColumns[column])) ||
+        (column != 1u && !std::isfinite(instance.normalColumns[column].w)))
       return std::nullopt;
   if (!std::isfinite(barycentrics.x) || !std::isfinite(barycentrics.y) ||
       barycentrics.x < 0.0f || barycentrics.y < 0.0f ||
@@ -235,6 +240,7 @@ std::optional<RaySurfacePoint> reconstructRaySurface(
       glm::cross(result.shadingNormal, worldTangent) * sign, glm::vec3(0));
   result.materialIndex = metadata.info.y;
   result.objectFlags = metadata.info.z;
+  result.receiverKey = std::bit_cast<uint32_t>(instance.normalColumns[1].w);
   result.frontFace = frontFace;
   if (!finite(result.position) || !finite(result.geometricNormal) ||
       !finite(result.shadingNormal) || !finite(result.tangent) ||

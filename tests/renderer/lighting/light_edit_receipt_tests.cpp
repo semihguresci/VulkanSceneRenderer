@@ -1,9 +1,11 @@
 #include <Container/renderer/lighting/LightEditReceipt.h>
+#include <Container/renderer/lighting/LightLinking.h>
 #include <gtest/gtest.h>
 #include "../scene/material_publication_allocations.h"
 
 #include <limits>
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -39,6 +41,40 @@ TEST(LightEditReceipt, FirstImportedOverrideOwnsPresenceAndRemovesAtTodaysSource
   EXPECT_FALSE(c.applied());EXPECT_FALSE(f.current);
   auto redo=f.replay(c,true);ASSERT_TRUE(redo.overrideAfter());EXPECT_EQ(redo.overrideAfter()->intensity,20);
   EXPECT_EQ(redo.overrideAfter()->position,f.base.position);f.publish(redo);EXPECT_TRUE(c.applied());
+}
+
+TEST(LightEditReceipt, ReceiverAssignmentUndoPreservesOtherLightFields) {
+  Fixture f;
+  f.present(20);
+  LightEditPatch patch{};
+  patch.fields = field(LightEditField::ReceiverCollection);
+  patch.values.receiverCollection = 17;
+  auto plan = PlanLightEdit(f.target, f.displayed, f.base, f.current, patch);
+  ASSERT_TRUE(plan.changed());
+  const auto command = f.publish(plan);
+  EXPECT_EQ(f.current->receiverCollection, 17u);
+  EXPECT_EQ(f.current->intensity, 20.0f);
+
+  auto undo = f.replay(command, false);
+  f.publish(undo);
+  ASSERT_TRUE(f.current);
+  EXPECT_EQ(f.current->receiverCollection, kAllLightReceivers);
+  EXPECT_EQ(f.current->intensity, 20.0f);
+
+  auto redo = f.replay(command, true);
+  f.publish(redo);
+  EXPECT_EQ(f.current->receiverCollection, 17u);
+}
+
+TEST(LightReceiverLinks, PacksSparseCollectionsAndDistinctSceneAndBimKeys) {
+  constexpr uint32_t bimKey = container::gpu::kPickIdBimMask | 3u;
+  const std::vector<uint32_t> expected{2, 7, 7, 3, 42, 10, 0, 3, 5, bimKey};
+  EXPECT_EQ(packLightReceiverLinks({{42, {}}, {7, {bimKey, 5, 3, 5}}}), expected);
+  EXPECT_TRUE(packLightReceiverLinks({}).empty());
+  EXPECT_THROW(static_cast<void>(packLightReceiverLinks({{0, {3}}})), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(packLightReceiverLinks({{1, {}}, {1, {3}}})), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(packLightReceiverLinks({{1, {container::gpu::kPickIdLightMask | 2u}}})),
+               std::invalid_argument);
 }
 TEST(LightEditReceipt, PresentOverrideReplayPreservesCurrentUnownedFields) {
   Fixture f;f.present(5);auto p=f.edit(20);const auto c=f.publish(p);f.current->color={1,.125f,.25f};f.displayed=*f.current;

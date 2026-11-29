@@ -28,6 +28,7 @@ void assign(EditableLightEntity& e,const LightEditValues& v,uint32_t fields) {
   if(has(fields,LightEditField::AreaSize)) e.areaHalfSize=v.areaHalfSize;
   if(has(fields,LightEditField::AreaShape)) e.areaShape=v.areaShape;
   if(has(fields,LightEditField::AreaBasis)) {e.direction=v.direction;e.tangent=v.tangent;e.bitangent=v.bitangent;}
+  if(has(fields,LightEditField::ReceiverCollection)) e.receiverCollection=v.receiverCollection;
 }
 EditableLightEntity canonical(const EditableLightEntity& e,uint32_t fields) {
   EditableLightEntity result;
@@ -54,6 +55,7 @@ void rawFields(LightEditCanonicalPayload& live,const LightEditCanonicalPayload& 
     if(has(f,LightEditField::Intensity)) a.colorIntensity.w=b.colorIntensity.w;
     if(has(f,LightEditField::Direction)) xyz(a.directionInnerCos,b.directionInnerCos);
     if(has(f,LightEditField::SpotCone)) {a.directionInnerCos.w=b.directionInnerCos.w;a.coneOuterCosType.x=b.coneOuterCosType.x;}
+    if(has(f,LightEditField::ReceiverCollection)) a.receiverCollection=b.receiverCollection;
   } else if(live.kind==LightEditCanonicalPayload::Kind::Area) {
     auto& a=live.area;const auto& b=next.area;
     if(has(f,LightEditField::Position)) xyz(a.positionRange,b.positionRange);
@@ -65,6 +67,7 @@ void rawFields(LightEditCanonicalPayload& live,const LightEditCanonicalPayload& 
     }
     if(has(f,LightEditField::AreaSize)) {a.tangentHalfSize.w=b.tangentHalfSize.w;a.bitangentHalfSize.w=b.bitangentHalfSize.w;}
     if(has(f,LightEditField::AreaShape)) a.directionType.w=b.directionType.w;
+    if(has(f,LightEditField::ReceiverCollection)) a.receiverCollection=b.receiverCollection;
   }
 }
 EditableLightEntity rawView(const LightEditCanonicalPayload& r,const EditableLightEntity& current) {
@@ -92,7 +95,8 @@ void preflight(const LightEditTarget& target,const EditableLightEntity& displaye
       (before&&!finite(LightEditValuesFrom(*before)))) reject("Light edit has an invalid target, current payload or finite limit");
 }
 uint32_t ownedFields(EditableLightType type,uint32_t fields) {
-  uint32_t allowed=LightEditFieldBit(LightEditField::Color)|LightEditFieldBit(LightEditField::Intensity);
+  uint32_t allowed=LightEditFieldBit(LightEditField::Color)|LightEditFieldBit(LightEditField::Intensity)|
+      LightEditFieldBit(LightEditField::ReceiverCollection);
   if(type==EditableLightType::Directional) allowed|=LightEditFieldBit(LightEditField::Direction);
   else allowed|=LightEditFieldBit(LightEditField::Position)|LightEditFieldBit(LightEditField::Range);
   if(type==EditableLightType::Spot) allowed|=LightEditFieldBit(LightEditField::Direction)|LightEditFieldBit(LightEditField::SpotCone);
@@ -109,7 +113,8 @@ bool LightEditValuesEqual(const LightEditValues& a,const LightEditValues& b,uint
       (!has(f,LightEditField::Color)||vec(a.color,b.color))&&(!has(f,LightEditField::Intensity)||bit(a.intensity,b.intensity))&&
       (!has(f,LightEditField::Range)||bit(a.range,b.range))&&(!has(f,LightEditField::SpotCone)||(bit(a.innerConeDegrees,b.innerConeDegrees)&&bit(a.outerConeDegrees,b.outerConeDegrees)))&&
       (!has(f,LightEditField::AreaSize)||vec(a.areaHalfSize,b.areaHalfSize))&&(!has(f,LightEditField::AreaShape)||bit(a.areaShape,b.areaShape))&&
-      (!has(f,LightEditField::AreaBasis)||(vec(a.direction,b.direction)&&vec(a.tangent,b.tangent)&&vec(a.bitangent,b.bitangent)));
+      (!has(f,LightEditField::AreaBasis)||(vec(a.direction,b.direction)&&vec(a.tangent,b.tangent)&&vec(a.bitangent,b.bitangent)))&&
+      (!has(f,LightEditField::ReceiverCollection)||a.receiverCollection==b.receiverCollection);
 }
 struct LightEditCommand::State {
   LightEditTarget target;LightEditValues before,after,realized;
@@ -245,7 +250,8 @@ bool LightEditCommandPreviewMatches(const LightEditCommand& command,const LightE
   if(!c||!c->published||!c->applied||!SameLightEditIdentity(c->target,target)||bool(current)!=c->afterPresent||
       (c->editorRevision&&c->editorRevision!=target.revision)) return false;
   if(!current) return true;
-  uint32_t mask=LightEditFieldBit(LightEditField::Color)|LightEditFieldBit(LightEditField::Intensity);
+  uint32_t mask=LightEditFieldBit(LightEditField::Color)|LightEditFieldBit(LightEditField::Intensity)|
+      LightEditFieldBit(LightEditField::ReceiverCollection);
   if(target.id.type==EditableLightType::Directional) mask|=LightEditFieldBit(LightEditField::Direction);
   else mask|=LightEditFieldBit(LightEditField::Position)|LightEditFieldBit(LightEditField::Range);
   if(target.id.type==EditableLightType::Spot) mask|=LightEditFieldBit(LightEditField::Direction)|LightEditFieldBit(LightEditField::SpotCone);

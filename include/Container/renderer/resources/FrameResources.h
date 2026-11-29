@@ -29,6 +29,7 @@ struct FrameResources {
   AttachmentImage specularMsaa{};
   AttachmentImage pickId{};
   AttachmentImage pickIdMsaa{};
+  AttachmentImage opaqueReceiverIds{};
   AttachmentImage materialLayers{};
   AttachmentImage materialLayersMsaa{};
   AttachmentImage materialSheen{};
@@ -52,6 +53,10 @@ struct FrameResources {
   container::gpu::AllocatedBuffer linearCaptureFallback{};
   container::gpu::AllocatedBuffer oitCounterBuffer{};
   container::gpu::AllocatedBuffer oitMetadataBuffer{};
+  container::gpu::AllocatedBuffer lightReceiverLinks{};
+  VkDeviceSize lightReceiverLinksCapacity{};
+  VkDeviceAddress lightReceiverLinksAddress{};
+  uint64_t lightReceiverLinksGeneration{};
   uint32_t oitNodeCapacity{0};
   RenderingTargetHandle depthPrepassFramebuffer{VK_NULL_HANDLE};
   RenderingTargetHandle bimDepthPrepassFramebuffer{VK_NULL_HANDLE};

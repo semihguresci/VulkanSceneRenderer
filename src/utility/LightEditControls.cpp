@@ -1,6 +1,7 @@
 #include "Container/utility/LightEditControls.h"
 
 #include <imgui.h>
+#include <imgui_stdlib.h>
 
 #include <algorithm>
 #include <cmath>
@@ -37,6 +38,7 @@ void retainField(LightEditValues& next,const LightEditValues& old,uint32_t field
   if(field&LightEditFieldBit(LightEditField::AreaSize)) next.areaHalfSize=old.areaHalfSize;
   if(field&LightEditFieldBit(LightEditField::AreaShape)) next.areaShape=old.areaShape;
   if(field&LightEditFieldBit(LightEditField::AreaBasis)) {next.tangent=old.tangent;next.bitangent=old.bitangent;}
+  if(field&LightEditFieldBit(LightEditField::ReceiverCollection)) next.receiverCollection=old.receiverCollection;
 }
 } // namespace
 
@@ -133,6 +135,151 @@ void LightEditControls::drawAddButtons() {
   }
 }
 
+void LightEditControls::setReceiverContext(LightReceiverEditorContext context) {
+  if (context.graphIdentity != receiverContext_.graphIdentity) {
+    activeCollection_ = kAllLightReceivers;
+    collectionName_.clear();
+  }
+  receiverContext_ = std::move(context);
+}
+
+void LightEditControls::setReceiverRows(std::vector<LightReceiverCollectionRow> rows) {
+  const auto selected = std::ranges::find(rows, activeCollection_, &LightReceiverCollectionRow::id);
+  if (selected == rows.end() || rows.size() > receiverRows_.size()) {
+    activeCollection_ = rows.empty() ? kAllLightReceivers : rows.back().id;
+    collectionName_ = rows.empty() ? std::string{} : rows.back().name;
+  } else {
+    const auto previous = std::ranges::find(receiverRows_, activeCollection_, &LightReceiverCollectionRow::id);
+    if (previous != receiverRows_.end() && previous->name != selected->name)
+      collectionName_ = selected->name;
+  }
+  receiverRows_ = std::move(rows);
+}
+
+std::optional<LightReceiverEditRequest> LightEditControls::consumeReceiverEdit() {
+  return std::exchange(receiverEdit_, std::nullopt);
+}
+
+void LightEditControls::drawReceiverCollections() {
+  if (!ImGui::TreeNode("Receiver Collections"))
+    return;
+
+  const auto request = [this](LightReceiverEditKind kind, size_t member = 0) {
+    if (!receiverEdit_)
+      receiverEdit_ = LightReceiverEditRequest{kind, activeCollection_, member,
+                                              collectionName_, receiverContext_};
+  };
+  if (!receiverRows_.empty()) {
+    const auto current = std::ranges::find(receiverRows_, activeCollection_, &LightReceiverCollectionRow::id);
+    const char* preview = current == receiverRows_.end() ? "Select a collection" : current->name.c_str();
+    if (ImGui::BeginCombo("Collection", preview)) {
+      for (const auto& row : receiverRows_) {
+        ImGui::PushID(static_cast<int>(row.id));
+        const bool selected = row.id == activeCollection_;
+        if (ImGui::Selectable(row.name.c_str(), selected)) {
+          activeCollection_ = row.id;
+          collectionName_ = row.name;
+        }
+        if (selected)
+          ImGui::SetItemDefaultFocus();
+        ImGui::PopID();
+      }
+      ImGui::EndCombo();
+    }
+  }
+
+  ImGui::InputText("Collection name", &collectionName_);
+  if (ImGui::SmallButton("Create collection"))
+    request(LightReceiverEditKind::Create);
+
+  const auto current = std::ranges::find(receiverRows_, activeCollection_, &LightReceiverCollectionRow::id);
+  if (current != receiverRows_.end()) {
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Rename collection"))
+      request(LightReceiverEditKind::Rename);
+
+    ImGui::BeginDisabled(!receiverContext_.selectedReceiver);
+    if (ImGui::SmallButton("Add selection"))
+      request(LightReceiverEditKind::AddSelection);
+    ImGui::EndDisabled();
+    if (!receiverContext_.selectedReceiverLabel.empty()) {
+      ImGui::SameLine();
+      ImGui::TextUnformatted(receiverContext_.selectedReceiverLabel.c_str());
+    }
+
+    if (receiverContext_.bimModelAvailable) {
+      if (ImGui::SmallButton("Add BIM model"))
+        request(LightReceiverEditKind::AddBimModel);
+      ImGui::SameLine();
+      if (ImGui::SmallButton("Add filtered BIM elements"))
+        request(LightReceiverEditKind::AddFilteredBim);
+    }
+
+    if (current->memberLabels.empty()) {
+      ImGui::TextDisabled("An empty collection receives no light.");
+    } else {
+      ImGui::Text("Members: %zu", current->memberLabels.size());
+      const float height = ImGui::GetFrameHeightWithSpacing() *
+          static_cast<float>(std::min(current->memberLabels.size(), size_t{6}));
+      if (ImGui::BeginChild("##ReceiverMembers", ImVec2(0, height))) {
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(current->memberLabels.size()));
+        while (clipper.Step()) {
+          for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+            ImGui::PushID(i);
+            if (ImGui::SmallButton("Remove"))
+              request(LightReceiverEditKind::RemoveMember, static_cast<size_t>(i));
+            ImGui::SameLine();
+            ImGui::TextUnformatted(current->memberLabels[i].c_str());
+            ImGui::PopID();
+          }
+        }
+      }
+      ImGui::EndChild();
+    }
+  }
+  if (!snapshot_.error.empty() && !snapshot_.available)
+    ImGui::TextWrapped("%s", snapshot_.error.c_str());
+  ImGui::TreePop();
+}
+
+void LightEditControls::drawReceiverAssignment() {
+  const auto selected = std::ranges::find(
+      receiverRows_, draft_.receiverCollection, &LightReceiverCollectionRow::id);
+  const char* preview = draft_.receiverCollection == kAllLightReceivers
+      ? "All receivers" : selected == receiverRows_.end() ? "Missing collection" : selected->name.c_str();
+  const bool generated = snapshot_.light.source == EditableLightSource::Generated;
+  ImGui::BeginDisabled(generated);
+  if (ImGui::BeginCombo("Receivers", preview)) {
+    const auto assignment = [this](LightReceiverCollectionId id) {
+      if (id == draft_.receiverCollection)
+        return;
+      try {
+        finishGesture();
+        auto values = draft_;
+        values.receiverCollection = id;
+        queue({snapshot_.target, LightEditPhase::Commit, 0,
+               {LightEditFieldBit(LightEditField::ReceiverCollection), values}});
+        draft_ = values;
+      } catch (const std::exception& error) {
+        error_ = error.what();
+      }
+    };
+    if (ImGui::Selectable("All receivers", draft_.receiverCollection == kAllLightReceivers))
+      assignment(kAllLightReceivers);
+    for (const auto& row : receiverRows_) {
+      ImGui::PushID(static_cast<int>(row.id));
+      if (ImGui::Selectable(row.name.c_str(), draft_.receiverCollection == row.id))
+        assignment(row.id);
+      ImGui::PopID();
+    }
+    ImGui::EndCombo();
+  }
+  ImGui::EndDisabled();
+  if (generated)
+    ImGui::TextDisabled("Receiver links can be saved on imported and manually added lights.");
+}
+
 void LightEditControls::draw() {
   processInput();
   if(!snapshot_.available) {
@@ -227,6 +374,8 @@ void LightEditControls::draw() {
     vector("Area Bitangent",draft_.bitangent,LightEditField::AreaBasis,.01f);
   }
   ImGui::PopItemFlag();
+  section("Light Linking");
+  drawReceiverAssignment();
   ImGui::EndDisabled();
   section("Shadow Eligibility");
   if(snapshot_.light.type==EditableLightType::Directional)

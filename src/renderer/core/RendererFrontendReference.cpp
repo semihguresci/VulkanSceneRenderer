@@ -276,6 +276,8 @@ bool RendererFrontend::recordReferencePathTrace(VkCommandBuffer command, const F
   const auto& lighting = subs_.lightingManager->lightingData();
   hash(lighting.directionalDirection);
   hash(lighting.directionalColorIntensity);
+  hash(lighting.directionalReceiverCollection);
+  hash(lightReceiverCollectionRevision_);
   hash(lighting.environmentIntensity);
   hash(lighting.environmentOrientation.x);
   hash(lighting.environmentOrientation.y);
@@ -289,6 +291,7 @@ bool RendererFrontend::recordReferencePathTrace(VkCommandBuffer command, const F
     hash(glm::vec2(light.coneOuterCosType));
     hash(light.iesTangent);
     hash(light.iesProfileAddress);
+    hash(light.receiverCollection);
   }
   for (const auto& light : subs_.lightingManager->areaLightsSsbo()) hash(light);
   input.contentRevision = revision;

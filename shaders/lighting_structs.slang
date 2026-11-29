@@ -47,7 +47,8 @@ struct PointLightData
     float4 coneOuterCosType;
     float4 iesTangent;
     float* iesProfile;
-    uint2 iesPadding;
+    uint receiverCollection;
+    uint receiverPadding;
 };
 
 static const float AREA_LIGHT_TYPE_RECTANGLE = 0.0;
@@ -62,6 +63,10 @@ struct AreaLightData
     float4 directionType;
     float4 tangentHalfSize;
     float4 bitangentHalfSize;
+    uint receiverCollection;
+    uint receiverPadding0;
+    uint receiverPadding1;
+    uint receiverPadding2;
 };
 
 bool PointLightHasFiniteRange(float radius)
@@ -206,7 +211,59 @@ struct LightingBuffer
     float4 aerialGeometry; // planet radius, atmosphere height, observer height, kilometres per world unit
     float4 aerialDensity; // Rayleigh, Mie, ozone, solar irradiance
     float4 atmosphereLut[128]; // 16 solar cosine samples by 8 altitude samples
+    uint* lightReceiverLinks;
+    uint directionalReceiverCollection;
+    uint lightReceiverLinksReady;
 };
+
+uint LightReceiverKey(uint objectPickTag, uint objectIndex)
+{
+    return objectPickTag | (objectIndex + 1u);
+}
+
+bool LightAffectsReceiver(uint* links, uint linksReady, uint collection, uint receiverKey)
+{
+    if (collection == 0u)
+        return true;
+    // Checking the address itself would require 64-bit integer shader support.
+    if (receiverKey == 0u || linksReady == 0u)
+        return false;
+
+    // The CPU uploads sorted collection records, each pointing to a sorted
+    // receiver array. Absolute offsets and counts are expressed in uint words.
+    uint first = 0u;
+    uint collectionCount = links[0];
+    uint last = collectionCount;
+    while (first < last)
+    {
+        uint middle = first + (last - first) / 2u;
+        if (links[1u + middle * 3u] < collection)
+            first = middle + 1u;
+        else
+            last = middle;
+    }
+    if (first >= collectionCount)
+        return false;
+    uint entry = 1u + first * 3u;
+    if (links[entry] != collection)
+        return false;
+
+    uint receiverOffset = links[entry + 1u];
+    uint receiverCount = links[entry + 2u];
+    first = 0u;
+    last = receiverCount;
+    while (first < last)
+    {
+        uint middle = first + (last - first) / 2u;
+        if (links[receiverOffset + middle] < receiverKey)
+            first = middle + 1u;
+        else
+            last = middle;
+    }
+    if (first >= receiverCount)
+        return false;
+    return links[receiverOffset + first] == receiverKey;
+}
 
 float3 RotateEnvironmentDirection(float3 direction, float2 yaw)
 {
