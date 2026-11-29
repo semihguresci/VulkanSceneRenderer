@@ -21,11 +21,16 @@ previewable, reversible, and understandable.
 
 ## UI Framework Direction
 
-The editor should use open source libraries with permissive licenses. The user
-selected this direction on 26 October 2026, superseding the earlier Qt proposal.
-Use Dear ImGui docking and the existing GLFW and Vulkan integration for the
-application shell. The detailed component, workspace, feature coverage and
-license requirements are in [UI UX Design Guide](ui-ux-design-guide.md).
+The frontend decision is open as of 29 November 2026. Estimate every candidate
+as a full UI rewrite. Any open-source stack with commercially usable permissive
+licenses is eligible. Use the October design as a reference for editor behavior.
+Budget the shell, panels, input and Vulkan integration in full for every candidate.
+
+Compare Flutter with its official A2UI renderer and C++ RmlUi with a
+project-owned A2UI binding on the same editor workflow. A Dear ImGui rebuild
+can enter the same comparison. Base selection on measured results and the
+licenses of the components actually distributed. See the
+[framework comparison](ui-ux-design-guide.md#2-permissive-library-architecture).
 
 Follow the guide's established editor patterns: top workspace tabs, a left Scene
 tree, a central viewport, a right contextual Inspector and task panels below.
@@ -37,15 +42,11 @@ tools, and Fusion contextual tool options to active tasks. Keep one shared
 selection and command history. These are proposed UI requirements; the detailed
 guide preserves each capability's implementation status.
 
-Recommended stack:
+Application components:
 
-- Dear ImGui (MIT): menus, toolbars, inspectors, virtualized tables and the
-  docking shell, using a pinned docking revision.
-- GLFW (Zlib): application windows, input, DPI and Vulkan surface integration.
+- Frontend: application windows, input, DPI, menus, toolbars and inspectors.
 - Application-owned workspace state: dockable and tabbed panels, saved layouts
   and workspace presets; floating windows require lifecycle validation.
-- Optional ImGuizmo (MIT), ImPlot (MIT) and Native File Dialog Extended (Zlib):
-  adopt for a specific need, with exact pins and packaged license notices.
 - Vulkan renderer: central and secondary realtime viewports, player mode
   viewports, editor overlays, picking, gizmos, render targets, and final render
   output.
@@ -59,8 +60,8 @@ Recommended stack:
 The ownership boundaries should stay clear:
 
 ```text
-Dear ImGui and GLFW own the desktop application shell.
-ImGui docking and application workspace state own panel layout and presets.
+The selected frontend owns the desktop shell and panel presentation.
+Application workspace state owns layout and presets.
 Vulkan owns viewport rendering.
 The viewport manager owns view instances, targets, and view configuration.
 The scene engine owns scene data.
@@ -273,7 +274,15 @@ Switching to player mode should be immediate.
 
 ## AI Assistant UX
 
-AI should behave like a contextual editor assistant, not just a chat window.
+Start with a panel that answers a question about the active renderer. Both frontend
+prototypes can replay the same [A2UI GPU timing fixture](../tests/fixtures/a2ui/gpu-timing.jsonl).
+Three messages create the surface, define its components and update a bound value.
+The sample uses synthetic numbers. A live panel must read timings from the renderer.
+
+To validate the fixture offline, use Python with `jsonschema >= 4.18` and a local
+[A2UI source checkout pinned to the fixture](https://github.com/a2ui-project/a2ui/tree/36725eee042da90c526f469f94246f96e16fdc35).
+From the VulkanSceneRenderer repository root, run
+`python tests/validation/a2ui_gpu_timing_fixture.py /path/to/a2ui`.
 
 Example workflow:
 
@@ -342,8 +351,8 @@ or hiding essential mode controls.
 
 ### Phase 1: Mode Foundation
 
-- Create the Dear ImGui and GLFW application shell using permissive libraries.
-- Integrate a pinned Dear ImGui docking revision and application workspace state.
+- Compare full-rewrite prototypes using the shared workflow and record the frontend decision.
+- Implement the selected shell, docking and application workspace state.
 - Embed the Vulkan renderer as the central viewport.
 - Add a viewport manager that can create one or more docked/floating view
   windows.

@@ -1,6 +1,6 @@
 # VulkanSceneRenderer UI UX Design Guide
 
-Version 1.1 | 28 October 2026 | Audience: designers and application contributors
+Version 1.2 | 29 November 2026 | Audience: designers and application contributors
 
 ## 1 Purpose and authority
 
@@ -8,7 +8,7 @@ Design one professional desktop application that makes the renderer's existing s
 
 This guide is the design reference for future UI work. It specifies the intended experience, component rules, feature placement and acceptance gates. It does not claim that a redesigned shell, docking, multiple views or the remaining authoring features already ship. The repository and recorded runtime validation remain authoritative for implementation status.
 
-**User requirements:** cover previously developed features and UI elements; adopt familiar designs from successful editor software; use open source libraries with permissive licenses; do not use Qt. This framework decision supersedes the earlier Qt direction in [Player and Editor UX Plan](player-editor-ux-plan.md). Preserve that plan's shared engine, Editor and Player modes, reversible commands and future view ownership model.
+The redesign accepts any open-source frontend stack with commercially usable permissive licenses. The framework choice is open. Preserve the workflows, shared engine, Editor and Player modes, reversible commands and viewport ownership described in the [Player and Editor UX Plan](player-editor-ux-plan.md).
 
 The earlier in-chat mockup was an HTML/CSS/JavaScript interaction concept for materials. It was neither a screenshot nor a replacement UI implementation. Its narrow feature coverage and simulated rendering must not become the specification for this redesign.
 
@@ -23,22 +23,16 @@ Use these status labels in design reviews:
 
 ## 2 Permissive library architecture
 
-Retain the existing C++ Vulkan application and its GLFW and Dear ImGui integration. Build the professional shell with a pinned Dear ImGui docking revision, application-owned panels and a shared command layer. Keep the renderer independent from the panel layout. A modern appearance comes from consistent components, typography, spacing, behavior and information hierarchy.
+Budget a full UI rewrite for each candidate, including docking, input, accessibility, viewport integration and packaging. The current Dear ImGui/GLFW implementation is a behavioral reference. A Dear ImGui rebuild can participate on the same terms. Keep UI rendering and widget state separate from Vulkan scene rendering and command ownership.
 
-| Library | Role | Verified upstream license | Adoption rule |
-| --- | --- | --- | --- |
-| Dear ImGui | Main shell, docking, menus, tables, inspector and toolbars | MIT | Reuse existing integration; audit docking support before enabling it. |
-| GLFW | Windows, input, DPI and Vulkan surface integration | Zlib | Reuse the current dependency and input ownership. |
-| ImGuizmo | Optional transform gizmo implementation | MIT | Adopt only if it preserves existing picking, snapping and history contracts. |
-| ImPlot | Optional frame timing and performance plots | MIT | Use for real measurements; do not introduce decorative metrics. |
-| Native File Dialog Extended | Optional native open and save dialogs | Zlib | Return typed requests to the application; dialogs do not mutate scene state. |
-| Lucide | Optional coherent icon assets | ISC plus retained MIT notices for Feather-derived icons | Preserve the complete upstream license and inherited notices. |
+| Initial candidate | Prototype work |
+| --- | --- |
+| Flutter with the official A2UI renderer | Embed the Vulkan viewport in a desktop shell, bind editor commands to the Dart/C++ boundary and render the shared A2UI fixture with the pinned `a2ui_flutter` renderer. |
+| C++ RmlUi with a project-owned A2UI binding | Integrate RmlUi with the Vulkan viewport. Implement the shared fixture’s catalog components and data updates in C++, then add action routing for a previewable lighting edit. |
 
-Licenses were checked against upstream files on 26 October 2026. Before adding a dependency, pin an exact version or commit, recheck that revision's license and transitive dependencies, record it in third-party notices and package the required notices. Do not introduce GPL, LGPL, AGPL, source-available, paid-only or proprietary UI dependencies into this stack. This constraint concerns the proposed UI stack; it does not relabel existing engine dependencies.
+Use the same desktop build configuration, machine, scene and recorded A2UI messages. Exercise a read-only GPU timing card and a lighting edit with preview, apply and undo. Record cold startup, installed size, memory, viewport frame time and input latency. Check keyboard focus, accessibility exposure, DPI changes, resize and offline startup. Record missing capabilities and effort to deliver the complete editor. Use these results to choose the frontend.
 
-Prefer application-owned small components over a large collection of unmaintained widget packages. Every optional library needs a concrete role and a fallback. Use system-installed fonts without redistributing them; a bundled font requires its own recorded redistribution license. No runtime web service is required for the shell.
-
-Upstream license sources: [Dear ImGui](https://github.com/ocornut/imgui/blob/master/LICENSE.txt), [GLFW](https://github.com/glfw/glfw/blob/master/LICENSE.md), [ImGuizmo](https://github.com/CedricGuillemet/ImGuizmo/blob/master/LICENSE), [ImPlot](https://github.com/epezent/implot/blob/master/LICENSE), [Native File Dialog Extended](https://github.com/btzy/nativefiledialog-extended/blob/master/LICENSE), [Lucide](https://github.com/lucide-icons/lucide/blob/main/LICENSE). See the official [Dear ImGui docking guide](https://github.com/ocornut/imgui/wiki/Docking) for integration details.
+For each prototype, record source, revision, license, transitive/runtime components, bundled assets and required notices for the package being compared. This supplies the license provenance for a commercial distribution. Keep the shell usable offline. [A2UI](https://a2ui.org/) · [Flutter](https://github.com/flutter/flutter) · [A2UI Flutter renderer](https://github.com/a2ui-project/a2ui/tree/main/dart/a2ui_flutter) · [RmlUi](https://github.com/mikke89/RmlUi)
 
 ## 3 Product and workspace model
 
@@ -295,7 +289,7 @@ Use familiar, consistent icons with text for primary actions. An unlabeled icon 
 
 Use logical Tab and Shift Tab navigation, arrow navigation inside lists and menus, visible focus and predictable Enter and Escape behavior. Keep application shortcuts inactive while a text field or numeric editor owns the same input. Provide explicit controls for actions otherwise available only by dragging.
 
-Adopt WCAG 2.2 as a measurable design benchmark: normal text contrast at least 4.5 to 1; large text at least 3 to 1; pointer targets at least 24 by 24 logical pixels or adequate separation, with 44 by 44 targets preferred for touch-focused layouts. Native desktop accessibility still requires explicit testing. ImGui keyboard support alone does not establish screen-reader or Windows UI Automation support; plan an accessibility adapter and test it before making a compliance claim.
+Adopt WCAG 2.2 as a measurable design benchmark: normal text contrast at least 4.5 to 1; large text at least 3 to 1; pointer targets at least 24 by 24 logical pixels or adequate separation, with 44 by 44 targets preferred for touch-focused layouts. Native desktop accessibility still requires explicit testing. Test focus, screen-reader semantics and Windows UI Automation in each candidate; record any additional accessibility integration the selected frontend needs.
 
 Sources: [W3C contrast guidance](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html), [W3C target size guidance](https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html), [Microsoft keyboard interactions](https://learn.microsoft.com/en-us/windows/apps/develop/input/keyboard-interactions).
 
@@ -324,12 +318,12 @@ UI requests carry stable graph, asset, selection, binding and revision identity 
 
 Large scene trees, material lists, BIM elements, relationships, properties and job results use virtualized or paged views. Cache compact presentation snapshots by relevant revision. Do not clone full glTF models, animation libraries or volume data just to draw a panel. Keep filtering and background work bounded, and make main-thread publication explicit.
 
-Floating ImGui tool windows and multiple independent Vulkan scene views are different features. Add tool-window platform support only after lifecycle and DPI tests. Add independent scene views through a Viewport Manager with stable view IDs, owned targets, per-view camera and explicit shared versus per-view settings. Both capabilities require implementation and validation; a split visual mockup proves neither.
+Floating tool windows and independent Vulkan scene views require separate lifecycle handling. Add tool-window platform support only after lifecycle and DPI tests. Add independent scene views through a Viewport Manager with stable view IDs, owned targets, per-view camera and explicit shared versus per-view settings. Both capabilities require implementation and validation; a split visual mockup proves neither.
 
 ## 9 Implementation sequence
 
 1. Inventory every current control and assign it a destination using this map. Record the source route, command, persistence scope and capability status.
-2. Establish permissive dependency pins, theme tokens and reusable field, row, section, status and toolbar components. Preserve existing behavior.
+2. Compare the full-rewrite prototypes described in section 2. Record the frontend decision, dependency pins, theme tokens and reusable field, row, section, status and toolbar components.
 3. Add one editor dockspace with the current single Vulkan viewport, Scene, Inspector and a tabbed lower dock. Keep a temporary route to unmigrated controls.
 4. Move scene loading, hierarchy, transforms, history and save workflows first. Validate input ownership and selection synchronization.
 5. Migrate Materials, Lights, Shadows, DDGI, exposure, TAA, bloom and overlays without dropping advanced settings.
@@ -344,7 +338,7 @@ Do not combine a shell migration with a renderer rewrite. Keep forward and defer
 ## 10 Acceptance checklist
 
 - [ ] Every feature in the preservation map has a visible home, command route and tested capability state.
-- [ ] The UI dependency graph uses the approved permissive licenses, exact pins and packaged notices; no Qt dependency is introduced.
+- [ ] The selected frontend has measured comparison results and a documented dependency graph with commercially usable permissive licenses, exact pins and the required notices for the distributed build.
 - [ ] Scene replacement, merge, rename, create, duplicate, delete, reparent, flags, transforms, undo and save retain their current behavior.
 - [ ] Both raster paths show consistent selection strokes, material appearance, transparency and shadow behavior after edits.
 - [ ] Shared material scope, animation-controlled values and texture import failure states are understandable and correct.
