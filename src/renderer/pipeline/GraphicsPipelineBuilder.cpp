@@ -166,6 +166,8 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
       loadModule("spv_shaders/wireframe_fallback.geom.spv");
   VkShaderModule wfFbFrag =
       loadModule("spv_shaders/wireframe_fallback.frag.spv");
+  const auto sectionGridFallbackDepthFrag =
+      loadModule("spv_shaders/bim_section_grid_display_depth.frag.spv");
   const auto bimIssueMarkerOitFrag = loadModule("spv_shaders/bim_issue_marker_oit.frag.spv");
   VkShaderModule selOutlineVert =
       loadModule("spv_shaders/selection_outline.vert.spv");
@@ -1477,6 +1479,21 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
       .pipeline = pipelineManager_.createGraphicsPipeline(
           floorPlanDisplayPCI, "bim_floor_plan_display_depth_pipeline")});
 
+  auto sectionGridFallbackStages = wfFbStages;
+  sectionGridFallbackStages.back() =
+      makeStage(sectionGridFallbackDepthFrag, VK_SHADER_STAGE_FRAGMENT_BIT);
+  auto sectionGridDisplayPCI = wireframeDisplayPCI;
+  sectionGridDisplayPCI.layout = floorPlanDisplayLayout;
+  sectionGridDisplayPCI.pRasterizationState = useNativeWireframe ? &wfRaster : &wfFbRaster;
+  sectionGridDisplayPCI.pStages = useNativeWireframe
+      ? floorPlanDisplayDepthStages.data() : sectionGridFallbackStages.data();
+  const auto sectionGridPipelineName =
+      forwardRasterPipelineName(ForwardRasterPipelineId::BimSectionDisplayGridDepth);
+  pipelines.extraHandles.push_back({
+      .key = {RenderTechniqueId::ForwardRaster, std::string(sectionGridPipelineName)},
+      .pipeline = pipelineManager_.createGraphicsPipeline(
+          sectionGridDisplayPCI, "bim_section_display_grid_depth_pipeline")});
+
   const uint32_t useLargePoints = device_->enabledFeatures().largePoints == VK_TRUE ? 1u : 0u;
   const VkSpecializationMapEntry pointSizeEntry{0, 0, sizeof(useLargePoints)};
   const VkSpecializationInfo pointSizeInfo{1, &pointSizeEntry, sizeof(useLargePoints), &useLargePoints};
@@ -1541,6 +1558,19 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   pipelines.bimSectionClipCapFill = pipelineManager_.createGraphicsPipeline(
       capFillPCI, "bim_section_clip_cap_fill_pipeline");
   createBimOitPipeline(capFillPCI, kBimSectionCapFillOitPipeline, sectionCapFillOverlay);
+
+  auto sectionCapDisplayPCI = capFillPCI;
+  sectionCapDisplayPCI.layout = floorPlanDisplayLayout;
+  sectionCapDisplayPCI.renderPass = renderPasses.postProcess;
+  sectionCapDisplayPCI.pStages = floorPlanDisplayDepthStages.data();
+  sectionCapDisplayPCI.pDepthStencilState = &noDS;
+  sectionCapDisplayPCI.pColorBlendState = &bimDisplayBlend;
+  const auto sectionFillPipelineName =
+      forwardRasterPipelineName(ForwardRasterPipelineId::BimSectionDisplayFill);
+  pipelines.extraHandles.push_back({
+      .key = {RenderTechniqueId::ForwardRaster, std::string(sectionFillPipelineName)},
+      .pipeline = pipelineManager_.createGraphicsPipeline(
+          sectionCapDisplayPCI, "bim_section_display_fill_pipeline")});
 
   RenderingGraphicsPipelineCreateInfo capHatchPCI = capFillPCI;
   capHatchPCI.pInputAssemblyState = &lineAssembly;

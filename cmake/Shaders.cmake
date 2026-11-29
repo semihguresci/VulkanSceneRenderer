@@ -278,6 +278,10 @@ add_slang_output(
     "${COMPILED_SHADERS_DIR}/bim_floor_plan_display_depth.frag.spv"
     -DBIM_FLOOR_PLAN_DISPLAY_DEPTH=1)
 add_slang_output(
+    SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_fallback.slang" "fragMain"
+    "${COMPILED_SHADERS_DIR}/bim_section_grid_display_depth.frag.spv"
+    -DBIM_SECTION_GRID_DISPLAY_DEPTH=1)
+add_slang_output(
     SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_debug.slang" "fragMain"
     "${COMPILED_SHADERS_DIR}/bim_native_oit.frag.spv" -DBIM_NATIVE_OIT=1)
 add_slang_output(

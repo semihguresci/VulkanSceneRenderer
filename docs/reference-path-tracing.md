@@ -106,15 +106,20 @@ using fixed cameras and paired viewport and scene-linear captures.
 | Viewport route | Deferred raster | Path tracing | Forward raster |
 | --- | --- | --- | --- |
 | Floor-plan linework | Drawn | Drawn | Drawn |
-| Issue and clash markers, section-plane visual, section cap fill and hatching | Drawn when enabled and geometry is available | Missing | Drawn when enabled and geometry is available |
+| Section-plane grid, cap fill, hatching and section markers | Drawn when enabled and geometry is available | Drawn when enabled and geometry is available | Drawn when enabled and geometry is available |
+| Issue and clash markers | Drawn when enabled and geometry is available | Missing | Drawn when enabled and geometry is available |
 | BIM elevation in Hidden line style | Depth-tested contours | Missing | Depth-tested contours |
 | Mesh hover and selection | Hover and selection | Missing | Hover and selection |
 | Native BIM points and curves | Drawn, including hover and selection | Outside the traced triangle scene | Drawn, including hover and selection |
 | Styled point and curve placeholder overlays | Drawn when enabled | Missing | Drawn when enabled |
 
-Path tracing applies scene clipping to rays. The section-plane visual and cap
-previews are separate display routes. Interactive hard-clash detection is
-tracked in [#155](https://github.com/semihguresci/VulkanSceneRenderer/issues/155).
+Vulkan ray tracing and inline ray-query path tracing apply scene clipping to
+rays. Both show the section graphics in the viewport and PNG exports. The
+graphics use resolved opaque depth for occlusion. The raw scene-linear EXR
+excludes them, and toggling their visibility preserves accumulated samples.
+Changing the clip plane changes the traced scene and restarts accumulation.
+Interactive hard-clash detection is tracked in
+[#155](https://github.com/semihguresci/VulkanSceneRenderer/issues/155).
 
 Issue pins, BIM mesh hover outlines, native point and curve highlights, section-cap
 and cut-plane previews, and depth-tested elevation contours in Technical and
@@ -154,6 +159,14 @@ issue and clash markers, section previews, hidden lines, and hover outlines.
 
 ```text
 ctest --test-dir out/build/windows-release -C Release -R '^bim_(floor_plan(_forward)?|annotation)_gpu_regression$' --output-on-failure
+```
+
+Run the section graphics comparison on a device with both reference backends.
+It checks the grid, fill, and hatching individually, including occlusion,
+stable accumulation, and exact scene-linear EXR equality.
+
+```text
+python -B tests/validation/bim_annotation_runtime_regression.py --renderer <exe> --output <new-folder> --reference-sections-only
 ```
 
 ### Standard-error view

@@ -10,6 +10,10 @@
 [[vk::binding(4, 0)]] StructuredBuffer<GpuTextureMetadata> uTextureMetadata;
 [[vk::binding(5, 0)]] Texture2D materialTextures[MATERIAL_TEXTURE_DESCRIPTOR_COUNT];
 
+#if defined(BIM_SECTION_GRID_DISPLAY_DEPTH)
+[[vk::binding(6, 1)]] Texture2D<float> sectionGridSceneDepth;
+#endif
+
 #include "scene_clip_common.slang"
 #include "object_index_common.slang"
 #include "pbr_material_common.slang"
@@ -107,6 +111,14 @@ float4 fragMain(PSInput input, uint sampleIndex : SV_SampleIndex) : SV_Target0
 float4 fragMain(GSOutput input) : SV_Target0
 #endif
 {
+#if defined(BIM_SECTION_GRID_DISPLAY_DEPTH)
+    // The post-process pass compares against the prepass's resolved reverse-Z depth.
+    if (input.pos.z + pc.floorPlanDepthTolerance <
+        sectionGridSceneDepth.Load(int3(int2(input.pos.xy), 0)))
+    {
+        discard;
+    }
+#endif
     if (SceneClipPlanesClip(input.worldPos, pc.sectionPlaneEnabled, pc.sectionPlane))
     {
         discard;

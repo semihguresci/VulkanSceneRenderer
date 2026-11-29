@@ -356,11 +356,16 @@ void registerForwardRasterPipelineRecipes(PipelineRegistry &registry) {
                          "post-process");
   const auto floorPlanDisplayLayout = forwardRasterPipelineLayoutName(
       ForwardRasterPipelineLayoutId::BimFloorPlanDisplay);
-  registerGraphicsRecipe(
-      forwardRasterPipelineName(ForwardRasterPipelineId::BimFloorPlanDisplayDepth),
-      {"spv_shaders/wireframe_debug.vert.spv",
-       "spv_shaders/bim_floor_plan_display_depth.frag.spv"},
-      floorPlanDisplayLayout);
+  // The section grid selects native wireframe or geometry fallback stages
+  // when the pipeline is built. The fill and line list use fixed stages.
+  for (const auto pipeline : {ForwardRasterPipelineId::BimFloorPlanDisplayDepth,
+                              ForwardRasterPipelineId::BimSectionDisplayFill}) {
+    registerGraphicsRecipe(
+        forwardRasterPipelineName(pipeline),
+        {"spv_shaders/wireframe_debug.vert.spv",
+         "spv_shaders/bim_floor_plan_display_depth.frag.spv"},
+        floorPlanDisplayLayout);
+  }
   registerGraphicsRecipe(
       forwardRasterPipelineName(ForwardRasterPipelineId::BimFloorPlanDisplayNoDepth),
       {"spv_shaders/wireframe_debug.vert.spv",
@@ -483,10 +488,11 @@ forwardRasterSceneDepthGeometryReady(const FrameRecordParams &p) {
          p.scene.indexSlice.buffer != VK_NULL_HANDLE;
 }
 
-[[nodiscard]] bool pathTracingFloorPlanNeedsDepth(const FrameRecordParams &p) {
-  return isReferenceRayTechnique(p.runtime.activeTechnique) &&
-         !p.screenshot.sceneLinear && p.bim.floorPlan.enabled && p.bim.floorPlan.depthTest &&
-         p.bim.floorPlanDrawCommands != nullptr && !p.bim.floorPlanDrawCommands->empty();
+[[nodiscard]] bool referenceOverlaysNeedDepth(const FrameRecordParams &p) {
+  return hasReferenceBimSectionOverlays(p) ||
+         (isReferenceRayTechnique(p.runtime.activeTechnique) && !p.screenshot.sceneLinear &&
+          p.bim.floorPlan.enabled && p.bim.floorPlan.depthTest &&
+          p.bim.floorPlanDrawCommands != nullptr && !p.bim.floorPlanDrawCommands->empty());
 }
 
 [[nodiscard]] RenderPassReadiness
@@ -497,7 +503,7 @@ forwardRasterDepthPrepassReadiness(const FrameRecordParams &p) {
   if (!sceneOpaqueDraws && !bimOpaqueDraws && !transparentDraws &&
       !p.gaussianSplats.hasDraws() &&
       !hasForwardRasterNativePrimitiveDraws(p) &&
-      !hasForwardRasterSkyInputs(p) && !pathTracingFloorPlanNeedsDepth(p)) {
+      !hasForwardRasterSkyInputs(p) && !referenceOverlaysNeedDepth(p)) {
     return renderPassNotNeeded();
   }
   if (!forwardRasterRenderPassReady(p,
@@ -745,7 +751,7 @@ forwardRasterDepthReadOnlyReadiness(const FrameRecordParams &p) {
       !hasTransparentDrawCommands(p) &&
       !p.gaussianSplats.hasDraws() &&
       !hasForwardRasterNativePrimitiveDraws(p) &&
-      !hasForwardRasterSkyInputs(p) && !pathTracingFloorPlanNeedsDepth(p)) {
+      !hasForwardRasterSkyInputs(p) && !referenceOverlaysNeedDepth(p)) {
     return renderPassNotNeeded();
   }
   return forwardRasterImageReady(p, ForwardRasterImageId::DepthStencil)
@@ -1089,9 +1095,11 @@ void recordForwardRasterPostProcessPass(
        .recordAfterFullscreenDraw = [&sharedContext, &p, extent,
                                      postProcessSets, hasSelectionStroke](VkCommandBuffer passCmd) {
          recordBimTechnicalPresentationLines(passCmd, p, extent, sharedContext.debugOverlay());
-         recordBimPresentationFloorPlan(passCmd, p, extent, sharedContext.debugOverlay(),
-             sharedContext.isPassActive(RenderPassId::DepthPrepass) &&
-             sharedContext.isPassActive(RenderPassId::DepthToReadOnly));
+         const bool resolvedDepthAvailable = sharedContext.isPassActive(RenderPassId::DepthPrepass) &&
+             sharedContext.isPassActive(RenderPassId::DepthToReadOnly);
+         if (resolvedDepthAvailable)
+           recordReferenceBimSectionOverlays(passCmd, p, extent, sharedContext.debugOverlay());
+         recordBimPresentationFloorPlan(passCmd, p, extent, sharedContext.debugOverlay(), resolvedDepthAvailable);
          recordBimXrayClashOverlay(passCmd, p, extent, sharedContext.debugOverlay());
          if (hasSelectionStroke)
            recordBimSelectionDisplay(passCmd, p, postProcessSets[0]);

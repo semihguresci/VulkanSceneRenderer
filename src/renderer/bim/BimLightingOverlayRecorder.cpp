@@ -24,6 +24,21 @@ namespace {
   return commands != nullptr && !commands->empty();
 }
 
+[[nodiscard]] bool bindBimPresentationDepth(VkCommandBuffer cmd, const FrameRecordParams &p,
+                                            VkExtent2D extent, VkPipelineLayout layout,
+                                            WireframePushConstants &pushConstants) {
+  const auto frameLighting = forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::FrameLighting);
+  const auto *depth = forwardRasterImageBinding(p, ForwardRasterImageId::DepthSamplingView);
+  if (frameLighting == VK_NULL_HANDLE || depth == nullptr || depth->view == VK_NULL_HANDLE ||
+      depth->extent.width != extent.width || depth->extent.height != extent.height)
+    return false;
+
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &frameLighting, 0, nullptr);
+  if (depth->format == VK_FORMAT_D24_UNORM_S8_UINT)
+    pushConstants.floorPlanDepthTolerance = 2.0f / 16777215.0f;
+  return true;
+}
+
 [[nodiscard]] bool canSortRasterDisplayOverlays(const FrameRecordParams &p,
                                                 VkDescriptorSet oitSet) {
   const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
@@ -1097,17 +1112,9 @@ void recordBimPresentationFloorPlan(VkCommandBuffer cmd, const FrameRecordParams
     return;
 
   WireframePushConstants pushConstants = *p.pushConstants.wireframe;
-  if (style.depthTest) {
-    const auto frameLighting = forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::FrameLighting);
-    const auto *depth = forwardRasterImageBinding(p, ForwardRasterImageId::DepthSamplingView);
-    if (!resolvedDepthAvailable || frameLighting == VK_NULL_HANDLE || depth == nullptr ||
-        depth->view == VK_NULL_HANDLE || depth->extent.width != extent.width || depth->extent.height != extent.height)
-      return;
-
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1, &frameLighting, 0, nullptr);
-    if (depth->format == VK_FORMAT_D24_UNORM_S8_UINT)
-      pushConstants.floorPlanDepthTolerance = 2.0f / 16777215.0f;
-  }
+  if (style.depthTest && (!resolvedDepthAvailable ||
+      !bindBimPresentationDepth(cmd, p, extent, layout, pushConstants)))
+    return;
   const bool overview = !reference && mode == ui::GBufferViewMode::Overview;
   if (overview && !recordOverviewLitTileViewport(cmd, extent))
     return;
@@ -1140,6 +1147,60 @@ void recordBimPresentationFloorPlan(VkCommandBuffer cmd, const FrameRecordParams
     *p.screenshot.bimFloorPlanRecording = FrameBimFloorPlanRecording::Presentation;
   if (overview)
     recordSceneViewportAndScissor(cmd, extent);
+}
+
+bool hasReferenceBimSectionOverlays(const FrameRecordParams &p) {
+  const auto &bim = p.bim;
+  return isReferenceRayTechnique(p.runtime.activeTechnique) && !p.screenshot.sceneLinear &&
+      ((bim.sectionPlaneVisual.enabled && hasDrawCommands(bim.sectionPlaneVisualDrawCommands)) ||
+       bim.sectionClipCapGeometry.valid());
+}
+
+void recordReferenceBimSectionOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
+                                       VkExtent2D extent, const DebugOverlayRenderer *debugOverlay) {
+  if (!hasReferenceBimSectionOverlays(p) || !p.pushConstants.wireframe || !debugOverlay)
+    return;
+
+  const auto layout = forwardRasterPipelineLayout(p, ForwardRasterPipelineLayoutId::BimFloorPlanDisplay);
+  const auto bimSet = forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::BimScene);
+  if (layout == VK_NULL_HANDLE || bimSet == VK_NULL_HANDLE)
+    return;
+
+  WireframePushConstants pushConstants = *p.pushConstants.wireframe;
+  if (!bindBimPresentationDepth(cmd, p, extent, layout, pushConstants))
+    return;
+
+  const auto &bim = p.bim;
+  const auto &cap = bim.sectionClipCapGeometry.scene;
+  (void)recordBimSectionClipCapFramePassCommands(cmd, {
+      .style = sectionClipCapStyle(bim, p.debug.lineListWideLinesSupported),
+      .geometry = {.sceneDescriptorSet = bimSet, .vertexSlice = cap.vertexSlice,
+                   .indexSlice = cap.indexSlice, .indexType = cap.indexType},
+      .fillPipeline = forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimSectionDisplayFill),
+      .hatchPipeline = forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimFloorPlanDisplayDepth),
+      .wireframeLayout = layout,
+      .pushConstants = &pushConstants,
+      .debugOverlay = debugOverlay,
+      .encodeSrgbOutput = p.postProcess.encodeSrgbOutput});
+
+  const auto &plane = bim.sectionPlaneVisual;
+  const auto planeGeometry = overlayGeometry(bimSet, bim.sectionPlaneVisualScene);
+  (void)recordBimLightingOverlayFrameCommands(cmd, {
+      .framebufferExtent = extent,
+      .sectionPlaneVisual = {.enabled = plane.enabled, .depthTest = true,
+                             .color = p.postProcess.encodeSrgbOutput
+                                 ? glm::convertLinearToSRGB(plane.color, 2.4f) : plane.color,
+                             .opacity = plane.opacity, .lineWidth = plane.lineWidth},
+      .draws = {.sectionPlaneVisual = bim.sectionPlaneVisualDrawCommands},
+      .sectionPlaneVisualGeometryReady = planeGeometry.vertexSlice.buffer != VK_NULL_HANDLE &&
+                                         planeGeometry.indexSlice.buffer != VK_NULL_HANDLE,
+      .pipelines = {.wireframeDepth = forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimSectionDisplayGridDepth)},
+      .wireframeLayout = layout,
+      .sectionPlaneVisualGeometry = planeGeometry,
+      .wireframePushConstants = &pushConstants,
+      .debugOverlay = debugOverlay,
+      .wireframeRasterModeSupported = p.debug.wireframeRasterModeSupported,
+      .wireframeWideLinesSupported = p.debug.wireframeWideLinesSupported});
 }
 
 void recordBimXrayClashOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,

@@ -1,4 +1,4 @@
-"""Compare individual BIM annotation routes in forward and deferred raster captures."""
+"""Compare BIM annotation routes in raster and reference captures."""
 
 import argparse
 import hashlib
@@ -15,6 +15,8 @@ from physics_auxiliary_regression import cube
 
 WIDTH, HEIGHT = 320, 240
 TECHNIQUES = ("deferred-raster", "forward-raster")
+REFERENCE_BACKENDS = {"path-tracing": "inline-ray-query", "ray-tracing": "vulkan-ray-tracing-pipeline"}
+REFERENCE_SAMPLES = 8
 FRAMES = {
     "off": 4, "issue-pin": 5, "clash-marker": 6, "section-visual": 7,
     "cap-fill": 8, "cap-hatching": 9, "section-markers": 10, "hidden-lines": 11,
@@ -240,8 +242,18 @@ def read_capture(path, technique, *, extent=(WIDTH, HEIGHT), mode=None):
     width, height = extent
     require((metadata["width"], metadata["height"], metadata["includesUi"]) == (width, height, False) and
             state["technique"] == technique and state["validationEnabled"], f"Wrong capture state for {path}")
+    backend = REFERENCE_BACKENDS.get(technique)
+    if backend:
+        reference, receipt = state["referencePath"], metadata["referencePath"]
+        require(reference["active"] and reference["backend"] == receipt["backend"] == backend and
+                reference["attemptedSamples"] == receipt["attemptedSamplesPerPixel"] == REFERENCE_SAMPLES and
+                reference["historyResets"] == receipt["historyResets"] and
+                reference["unsupportedSamples"] == receipt["unsupportedSamples"] ==
+                reference["rejectedSamples"] == receipt["rejectedSamples"] == 0,
+                f"Unexpected reference backend or sample state for {path}: {reference}")
     if path.suffix == ".exr":
-        require(metadata["source"] == "raster-scene-composite" and metadata["colorSpace"] == "linear-sRGB" and
+        expected_source = "path-trace-mean" if backend else "raster-scene-composite"
+        require(metadata["source"] == expected_source and metadata["colorSpace"] == "linear-sRGB" and
                 not metadata["exposureApplied"] and not metadata["toneMappingApplied"], f"Wrong EXR metadata for {path}")
         bgr = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
         require(bgr is not None and bgr.shape == (height, width, 3) and bgr.dtype == np.float32 and
@@ -257,12 +269,13 @@ def read_capture(path, technique, *, extent=(WIDTH, HEIGHT), mode=None):
 
 def record(renderer, output, model, bim, sequence, frames, technique, extension, report, generate_only, *,
            mode="lit", ordering=None, probes=None, samples=1, overlay_only_stages=None):
+    reference = technique in REFERENCE_BACKENDS
     name = f"{ordering}-ordering-{mode}-{extension}" if ordering else f"{technique}-{extension}"
     if overlay_only_stages is not None:
         name += "-opaque-only"
     screenshot = output / f"{name}.{extension}"
     log = output / f"{name}.log"
-    extent = OVERVIEW_EXTENT if ordering and model is None else (WIDTH, HEIGHT)
+    extent = OVERVIEW_EXTENT if (ordering or reference) and model is None else (WIDTH, HEIGHT)
     width, height = extent
     camera_height = str({"issue-pin": PIN_HEIGHT, "clash-marker": PIN_HEIGHT,
                          "bim-hover": HOVER_CAMERA_HEIGHT}.get(ordering, 1))
@@ -277,13 +290,16 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
                "--screenshot-viewport", "--capture-sequence", str(sequence), "--screenshot", str(screenshot)]
     if ordering:
         command += ["--no-ddgi", "--no-ray-query", "--tone-map", "neutral"]
+    if reference:
+        command += ["--no-ddgi", "--tone-map", "neutral", "--path-spp", "4", "--path-samples", str(REFERENCE_SAMPLES),
+                    "--path-bounces", "2", "--path-seed", "23"]
     row = dict(technique=technique, mode=mode, format=extension, command=command, log=str(log), captures=[])
     report["runs"].append(row)
     if generate_only:
         return {}
     with log.open("w", encoding="utf-8") as stream:
         process = subprocess.run(command, cwd=renderer.parent, env=dict(os.environ, VK_LAYER_SETTINGS_PATH=str(output)),
-                                 stdout=stream, stderr=subprocess.STDOUT, timeout=150,
+                                 stdout=stream, stderr=subprocess.STDOUT, timeout=480 if reference else 150,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     row["exitCode"] = process.returncode
     text = log.read_text(encoding="utf-8", errors="replace")
@@ -292,10 +308,11 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
         require('Insert instance layer "VK_LAYER_KHRONOS_validation"' in text, f"Missing validation layer: {log}")
     images = {}
     projection = None
+    history_resets = None
     for kind, frame in frames.items():
         image = screenshot if frame == max(frames.values()) else output / f"{name}.frame-{frame:04}.{extension}"
         active_technique = kind.split("/", 1)[0] if ordering else technique
-        pixels, state = read_capture(image, active_technique, extent=extent, mode=mode if ordering else None)
+        pixels, state = read_capture(image, active_technique, extent=extent, mode=mode if ordering or reference else None)
         require(state["msaaSamples"] == samples, f"Expected {samples}x MSAA in {image}")
         require(Path(state["scene"]["auxiliary"]).resolve() == bim
                 and state["scene"]["auxiliaryObjectCount"] >= (10 if probes else 5 if model is None else 3),
@@ -314,6 +331,15 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
         images[kind] = pixels
         sample = dict(kind=kind, frame=frame, technique=active_technique, image=str(image),
                       revision=state["build"]["revision"], decodedSha256=hashlib.sha256(pixels.tobytes()).hexdigest())
+        if reference:
+            current = state["camera"]["unjitteredViewProjColumns"]
+            path = state["referencePath"]
+            if projection is None:
+                projection, history_resets = current, path["historyResets"]
+                row["cameraProjection"] = projection
+            require(current == projection and [column[3] for column in current] == [0, 0, 0, 1] and
+                    path["historyResets"] == history_resets, f"Section graphics changed the camera or accumulation in {image}")
+            sample["referencePath"] = {key: path[key] for key in ("backend", "attemptedSamples", "historyResets")}
         if ordering:
             sample["oitActive"] = expected_oit
         if ordering == "mesh-hover":
@@ -842,6 +868,56 @@ def run_section_grid_depth(renderer, output, report, generate_only, *, lit_only=
     require(not failures, "\n".join(failures))
 
 
+def run_reference_sections(renderer, output, report, generate_only):
+    bim = output / "reference-sections.bim"
+    section_cap_fixture(bim)
+    sequence = output / "reference-sections.sequence.json"
+    frames = {"off": 4, "grid": 6, "fill": 8, "hatch": 10, "off-again": 12}
+    stages = {"grid": GRID_STAGES["grid"], "fill": CAP_STAGES["fill"],
+              "hatch": CAP_STAGES["hatch"], "off-again": {}}
+    events = [{"frame": 1, "orthographic": True, "sectionPlane": CAP_PLANE["front-cut"], "bimAnnotations": {}}]
+    events.extend({"frame": frames[stage], "bimAnnotations": flags} for stage, flags in stages.items())
+    sequence.write_text(json.dumps(dict(schemaVersion=1, frames=max(frames.values()), sampleFrames=list(frames.values()),
+                                        events=events), indent=2) + "\n", encoding="utf-8")
+    checks = report["checks"].setdefault("referenceSections", {})
+    for technique in REFERENCE_BACKENDS:
+        png, exr = (record(renderer, output, None, bim, sequence, frames, technique, extension, report, generate_only)
+                    for extension in ("png", "exr"))
+        if not generate_only:
+            require(report["runs"][-2]["cameraProjection"] == report["runs"][-1]["cameraProjection"],
+                    f"{technique}: PNG and EXR camera projections differ")
+            checks[technique] = inspect_reference_sections(png, exr, technique)
+            print(f"{technique}: {checks[technique]}", flush=True)
+
+
+def inspect_reference_sections(png, exr, technique):
+    import numpy as np
+
+    require(float(exr["off"].max()) > .01, f"{technique}: scene-linear section fixture is dark")
+    for stage, pixels in exr.items():
+        np.testing.assert_array_equal(pixels, exr["off"], err_msg=f"{technique}: {stage} changed raw radiance")
+    np.testing.assert_array_equal(png["off-again"], png["off"], err_msg=f"{technique}: section graphics stayed visible")
+
+    baseline = png["off"].astype(np.int16)
+    height, width = baseline.shape[:2]
+    # The orthographic fixture spans four equal columns. Interior samples in
+    # the left lane see the cut, while the right lane has an opaque cover.
+    rows = slice(round(.4 * height), round(.6 * height))
+    clear = slice(round(.06 * width), round(.19 * width))
+    opaque = slice(round(.81 * width), round(.94 * width))
+    masks, evidence = {}, {}
+    for stage in ("grid", "fill", "hatch"):
+        delta = np.max(np.abs(png[stage].astype(np.int16) - baseline), axis=2)
+        masks[stage] = delta[rows, clear] > 4
+        evidence[stage] = {"exposedPixels": int(np.count_nonzero(masks[stage])),
+                           "coveredPixels": int(np.count_nonzero(delta[rows, opaque]))}
+        require(evidence[stage]["exposedPixels"] >= 12 and evidence[stage]["coveredPixels"] == 0,
+                f"{technique}: section {stage} missing from the exposed lane or drawn over opaque geometry: {evidence[stage]}")
+    require(not np.array_equal(masks["fill"], masks["hatch"]) and not np.array_equal(masks["grid"], masks["hatch"]),
+            f"{technique}: independent section controls drew indistinguishable coverage")
+    return {"previews": evidence, "sceneLinearFramesExact": len(exr)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path, required=True)
@@ -863,6 +939,8 @@ def main():
                          help="run only the depth-tested section cap sequence, optionally Lit only")
     focused.add_argument("--section-grid-ordering-only", nargs="?", const="all", choices=("lit", "all"),
                          help="run only the depth-tested cut-plane grid sequence, optionally Lit only")
+    focused.add_argument("--reference-sections-only", action="store_true",
+                         help="check section graphics in both reference backends and raw exports")
     baseline = parser.add_mutually_exclusive_group()
     baseline.add_argument("--expect-missing-forward-annotations", action="store_true",
                           help="check the older capture format on a build without Forward annotations")
@@ -880,6 +958,8 @@ def main():
     ) if mode), None)
     if focused_check and expect_missing:
         parser.error("The depth-ordering checks require working raster annotation pipelines")
+    if args.reference_sections_only and expect_missing:
+        parser.error("Reference section checks require current capture diagnostics")
     if args.msaa != 1 and not focused_check:
         parser.error("Multisample testing requires a focused depth-ordering check")
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
@@ -899,9 +979,12 @@ def main():
     if not args.generate_only:
         report["rendererSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
     try:
-        if focused_check:
-            check_ordering, scope = focused_check
-            check_ordering(renderer, output, report, args.generate_only, lit_only=scope == "lit", samples=args.msaa)
+        if args.reference_sections_only or focused_check:
+            if args.reference_sections_only:
+                run_reference_sections(renderer, output, report, args.generate_only)
+            else:
+                check_ordering, scope = focused_check
+                check_ordering(renderer, output, report, args.generate_only, lit_only=scope == "lit", samples=args.msaa)
             if not args.generate_only:
                 require(hashlib.sha256(renderer.read_bytes()).hexdigest() == report["rendererSha256"], "Renderer changed")
                 report["passed"] = True
