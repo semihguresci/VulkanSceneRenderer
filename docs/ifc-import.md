@@ -453,6 +453,16 @@ Disconnected, invalid or nonfinite paths are rejected before buffer mutation.
 Curve errors identify the family and source entity and reject that conversion
 atomically; valid siblings can still be retained with a partial-import report.
 
+### Service route centerlines
+
+The service overlay uses supported STEP IFC `Axis` 3D curves on pipe,
+cable, and cable carrier occurrences and their fittings. It uses the curve
+samples before dash and stroke styling, with the occurrence placement and
+model units applied. The IFCX importer uses supported linear basis curves
+associated with the owning service occurrence. The inspector groups route
+and body representations by their source occurrence and flags supported
+service components without an imported centerline. [buildingSMART Axis representation](https://ifc43-docs.standards.buildingsmart.org/IFC/RELEASE/IFC4x3/HTML/lexical/IfcDistributionFlowElementType.htm)
+
 ## IFC 4.3 curve families
 
 The native reader now has handlers for every concrete curve family in the

@@ -29,6 +29,7 @@
 #include "Container/app/GfxCapture.h"
 #include "Container/renderer/bim/BimInspectionCache.h"
 #include "Container/renderer/bim/BimHardClash.h"
+#include "Container/renderer/bim/BimServiceRouteOverlay.h"
 #include "Container/renderer/bim/BimSunHours.h"
 #include "Container/renderer/core/PushConstantBlock.h"
 #include "Container/renderer/core/RendererDeviceCapabilities.h"
@@ -122,6 +123,7 @@ class DdgiManager;
 class BimManager;
 enum class BimDisciplinePreset : uint32_t;
 struct BimDrawFilter;
+struct BimPickHit;
 struct BimCoordinationOverlayClashPair;
 struct BimSunHoursOverlay;
 class CameraController;
@@ -362,12 +364,20 @@ private:
   [[nodiscard]] nlohmann::json captureSceneRevisions() const;
   [[nodiscard]] const container::ui::BimFloorPlanOverlayState *
   effectiveBimFloorPlanSettings() const;
+  [[nodiscard]] BimServiceRouteOverlaySettings effectiveBimServiceRouteSettings() const;
+  [[nodiscard]] BimServiceRouteOverlaySettings visibleBimServiceRouteSettings() const;
+  [[nodiscard]] BimPickHit pickBimServiceRoute(
+      double cursorX, double cursorY, const BimServiceRouteOverlaySettings &settings,
+      const BimDrawFilter &filter, bool sectionEnabled, glm::vec4 sectionPlane,
+      const container::gpu::SceneClipState &boxClip) const;
   [[nodiscard]] std::string_view effectiveBimStoreyFilter() const;
   [[nodiscard]] bool effectiveSectionPlaneEquation(glm::vec4 &plane) const;
   [[nodiscard]] container::gpu::SceneClipState effectiveSceneBoxClip() const;
   void appendBimFloorPlanTelemetry(
       nlohmann::json &json, const FrameRecordParams *frame = nullptr) const;
   void appendRecordedBimFloorPlanTelemetry(nlohmann::json &json) const;
+  void appendBimServiceRouteTelemetry(
+      nlohmann::json &json, const FrameRecordParams *frame = nullptr) const;
   [[nodiscard]] container::gpu::ExposureSettings effectiveExposureSettings() const;
   std::optional<float> captureExposure_{};
   std::optional<UpscaleSelection> captureUpscaling_{};
@@ -579,6 +589,7 @@ private:
   uint64_t materialVariantGraphIdentity_{};
   std::optional<int> captureMaterialVariant_{};
   std::shared_ptr<const container::ui::BimFloorPlanOverlayState> captureBimFloorPlan_;
+  std::optional<BimServiceRouteOverlaySettings> captureBimServiceRoutes_;
   std::optional<std::string> captureBimStoreyFilter_;
   std::shared_ptr<const container::temporal::CaptureBimAnnotations> captureBimAnnotations_;
   std::string captureSceneHistory_{};
@@ -917,6 +928,7 @@ private:
     bool bimHideSelection{false};
     bool bimPointCloudVisible{true};
     bool bimCurvesVisible{true};
+    BimServiceRouteOverlaySettings bimServiceRoutes{};
     bool sectionPlaneEnabled{false};
     glm::vec4 sectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
     container::gpu::SceneClipState boxClip{};
@@ -1030,6 +1042,7 @@ private:
     bool depthTest{};
   };
   SubmittedBimFloorPlanRecording submittedBimFloorPlanRecording_{};
+  std::array<size_t, 2> submittedBimServiceRouteSegments_{};
   struct SceneDataReadbackSlot {
     VkDescriptorSet descriptorSet{VK_NULL_HANDLE};
     HostReadbackSlot readback{};

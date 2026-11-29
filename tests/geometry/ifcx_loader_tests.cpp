@@ -745,6 +745,54 @@ TEST(IfcxLoader, LoadsBasisCurvesAndPointArrays) {
   EXPECT_FALSE(model.indices.empty());
 }
 
+TEST(IfcxLoader, ServiceRoutesPreserveSourcePathsAndTheirOwningOccurrence) {
+  using namespace container::geometry::dotbim;
+  constexpr auto source = R"json({"data":[
+    {"path":"root","children":{"Pipe":"pipe","Cable":"cable","Cubic":"cubic"}},
+    {"path":"pipe","attributes":{"bsi::ifc::class":"IfcPipeSegment",
+       "bsi::ifc::globalId":"pipe-guid", "bsi::ifc::storeyName":"Level 1",
+       "usd::xformop":{"transform":[[1,0,0,0],[0,1,0,0],[0,0,1,0],[2,1,0.5,1]]}},
+      "children":{"Axis":"axis","Body":"mesh"}},
+    {"path":"cable","attributes":{"bsi::ifc::class":"IfcCableCarrierSegment"},
+      "children":{"Body":"mesh"}},
+    {"path":"cubic","attributes":{"bsi::ifc::class":"IfcCableSegment",
+       "usd::usdgeom::basiscurves":{"type":"cubic", "points":[[0,0,0],[1,0,1],[2,0,1],[3,0,0]]}}},
+    {"path":"axis","attributes":{"usd::usdgeom::basiscurves":{
+       "type":"linear", "curveVertexCounts":[2,2],
+       "points":[[0,0,2],[4,0,3],[6,1,4],[8,1,5]]}}},
+    {"path":"mesh","attributes":{"usd::usdgeom::mesh":{
+       "faceVertexIndices":[0,1,2],"points":[[0,0,0],[1,0,0],[0,1,0]]}}}
+  ]})json";
+  const auto model = container::geometry::ifcx::LoadFromJson(source);
+  ASSERT_EQ(model.elements.size(), 4u);
+  const auto axis = std::ranges::find(model.elements, "root/pipe/axis", &Element::sourceId);
+  const auto pipe = std::ranges::find(model.elements, "root/pipe/mesh", &Element::sourceId);
+  const auto cable = std::ranges::find(model.elements, "root/cable/mesh", &Element::sourceId);
+  const auto cubic = std::ranges::find(model.elements, "root/cubic", &Element::sourceId);
+  ASSERT_NE(axis, model.elements.end());
+  ASSERT_NE(pipe, model.elements.end());
+  ASSERT_NE(cable, model.elements.end());
+  ASSERT_NE(cubic, model.elements.end());
+  EXPECT_EQ(axis->serviceRouteDiscipline, ServiceRouteDiscipline::Plumbing);
+  EXPECT_EQ(axis->semanticSourceId, "root/pipe");
+  EXPECT_EQ(axis->semanticSourceId, pipe->semanticSourceId);
+  EXPECT_EQ(axis->guid, "pipe-guid");
+  EXPECT_EQ(axis->storeyName, "Level 1");
+  EXPECT_EQ(axis->authoredServiceRouteSegmentPoints,
+            (std::vector<glm::vec3>{{0, 0, 2}, {4, 0, 3}, {6, 1, 4}, {8, 1, 5}}));
+  ASSERT_EQ(axis->authoredServiceRouteSegmentPoints.size(), 4u);
+  EXPECT_EQ(axis->transform * glm::vec4(axis->authoredServiceRouteSegmentPoints[0], 1),
+            glm::vec4(2, 2.5f, -1, 1));
+  EXPECT_EQ(axis->transform * glm::vec4(axis->authoredServiceRouteSegmentPoints[1], 1),
+            glm::vec4(6, 3.5f, -1, 1));
+  EXPECT_EQ(pipe->serviceRouteDiscipline, ServiceRouteDiscipline::Plumbing);
+  EXPECT_EQ(cable->serviceRouteDiscipline, ServiceRouteDiscipline::Electrical);
+  EXPECT_TRUE(pipe->authoredServiceRouteSegmentPoints.empty());
+  EXPECT_TRUE(cable->authoredServiceRouteSegmentPoints.empty());
+  EXPECT_TRUE(cubic->authoredServiceRouteSegmentPoints.empty());
+  EXPECT_EQ(cubic->geometryKind, GeometryKind::Curves);
+}
+
 TEST(IfcxLoader, NonMeshElementsInheritMetadataThroughReferences) {
   constexpr const char *kIfcJson = R"json(
 {

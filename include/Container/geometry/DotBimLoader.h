@@ -53,6 +53,12 @@ enum class GeometryKind : uint8_t {
   Curves = 2,
 };
 
+enum class ServiceRouteDiscipline : uint8_t {
+  None,
+  Plumbing,
+  Electrical,
+};
+
 struct ElementProperty {
   std::string set{};
   std::string name{};
@@ -96,6 +102,10 @@ struct Element {
   bool isRepresentationOnly{false};
   // Importers without independent authored placement evidence leave this unset.
   std::optional<AuthoredDrawablePlacement> authoredPlacement;
+  ServiceRouteDiscipline serviceRouteDiscipline{ServiceRouteDiscipline::None};
+  // Independent endpoint pairs in drawable-local coordinates. These samples
+  // come from the authored path, separate from stroke styling and mesh edges.
+  std::vector<glm::vec3> authoredServiceRouteSegmentPoints;
 };
 
 struct MaterialTextureAsset {

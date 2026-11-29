@@ -2132,7 +2132,7 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
          .recordAfterFullscreenDraw = [deferred, &p, extent,
                                        ppSets, hasSelectionStroke](VkCommandBuffer passCmd) {
            recordBimTechnicalPresentationLines(passCmd, p, extent, deferred->debugOverlay());
-           recordBimPresentationFloorPlan(passCmd, p, deferred->swapchainExtent(), deferred->debugOverlay());
+           recordBimPresentationLineOverlays(passCmd, p, deferred->swapchainExtent(), deferred->debugOverlay());
            recordBimXrayClashOverlay(passCmd, p, deferred->swapchainExtent(), deferred->debugOverlay());
            if (hasSelectionStroke)
              recordBimSelectionDisplay(passCmd, p, ppSets[0]);

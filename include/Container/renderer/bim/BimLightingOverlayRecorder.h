@@ -191,9 +191,9 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
                              const BimRasterOverlayRecordInputs &inputs,
                              BimRasterOverlayPhase phase = BimRasterOverlayPhase::All);
 
-void recordBimPresentationFloorPlan(VkCommandBuffer cmd, const FrameRecordParams &p,
-                                    VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
-                                    bool resolvedDepthAvailable = false);
+void recordBimPresentationLineOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
+                                        VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
+                                        bool resolvedDepthAvailable = false);
 
 [[nodiscard]] bool hasReferenceBimSectionOverlays(const FrameRecordParams &p);
 void recordReferenceBimSectionOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,

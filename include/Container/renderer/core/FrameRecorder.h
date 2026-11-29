@@ -8,6 +8,7 @@
 #include "Container/renderer/effects/DisplayGrade.h"
 
 #include "Container/common/CommonVulkan.h"
+#include "Container/renderer/bim/BimServiceRouteDrawData.h"
 #include "Container/renderer/bim/BimSunHoursOverlay.h"
 #include "Container/renderer/core/RenderExtraction.h"
 #include "Container/renderer/core/RenderGraph.h"
@@ -269,6 +270,7 @@ struct FrameBimResources {
   const std::vector<DrawCommand> *sectionPlaneVisualDrawCommands{nullptr};
   const std::vector<DrawCommand> *floorPlanDrawCommands{nullptr};
   FrameBimFloorPlanOverlayState floorPlan{};
+  FrameBimServiceRouteDraws serviceRoutes{};
   FrameBimPointCurveStyleState pointCurveStyle{};
   FrameBimCoordinationMarkerState coordinationMarkers{};
   FrameBimSectionPlaneVisualState sectionPlaneVisual{};

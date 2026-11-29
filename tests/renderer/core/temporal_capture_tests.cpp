@@ -126,6 +126,31 @@ TEST(TemporalCapture, TechniqueSchemaMatchesCaptureParser) {
   }
 }
 
+TEST(TemporalCapture, ServiceRouteSettingsApplyOnTheirEventFrame) {
+  using Projection = container::renderer::BimServiceRouteProjection;
+  const auto input = json::parse(R"({"schemaVersion":1,"frames":5,"events":[
+    {"frame":2,"bimServiceRoutes":{"enabled":true,"plumbing":true,"electrical":false,"projection":"source-elevation"}},
+    {"frame":4,"bimServiceRoutes":{"enabled":true,"plumbing":false,"electrical":true,"projection":"projected-plan"}}
+  ]})");
+  const CaptureSequence sequence(input);
+  EXPECT_FALSE(sequence.sample(1).event.bimServiceRoutes);
+  EXPECT_EQ(sequence.sample(2).event.bimServiceRoutes,
+            (container::renderer::BimServiceRouteOverlaySettings{true, true, false, Projection::SourceElevation}));
+  EXPECT_FALSE(sequence.sample(3).event.bimServiceRoutes);
+  EXPECT_EQ(sequence.sample(4).event.bimServiceRoutes,
+            (container::renderer::BimServiceRouteOverlaySettings{true, false, true, Projection::ProjectedPlan}));
+
+  auto invalid = input;
+  invalid["events"][0]["bimServiceRoutes"]["projection"] = "ground";
+  EXPECT_THROW((void)CaptureSequence{invalid}, std::invalid_argument);
+  invalid = input;
+  invalid["events"][0]["bimServiceRoutes"]["electrical"] = 1;
+  EXPECT_THROW((void)CaptureSequence{invalid}, std::invalid_argument);
+  invalid = input;
+  invalid["events"][0]["bimServiceRoutes"].erase("plumbing");
+  EXPECT_THROW((void)CaptureSequence{invalid}, std::invalid_argument);
+}
+
 TEST(TemporalCapture, LocalShadowLayerBudgetAcceptsIntegerBoundsAndIsOneShot) {
   const auto input = json::parse(R"({"schemaVersion":1,"frames":4,"events":[
     {"frame":2,"localShadowLayerBudget":0},

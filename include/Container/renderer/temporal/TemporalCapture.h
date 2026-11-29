@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Container/renderer/bim/BimServiceRouteOverlay.h"
 #include "Container/renderer/bim/BimSunHours.h"
 #include "Container/renderer/effects/GaussianSplatFootprintFilter.h"
 #include "Container/renderer/effects/VolumetricFogSettings.h"
@@ -280,6 +281,7 @@ struct CaptureEvent {
   std::optional<int> bimLodBias;
   std::optional<std::string> bimStoreyFilter;
   std::optional<CaptureBimFloorPlan> bimFloorPlan;
+  std::optional<container::renderer::BimServiceRouteOverlaySettings> bimServiceRoutes;
   std::optional<CaptureBimAnnotations> bimAnnotations;
   std::optional<CaptureBimClash> bimClash;
   std::optional<CaptureBimSunHours> bimSunHours;
@@ -653,6 +655,8 @@ public:
       }
       if (value.contains("bimFloorPlan"))
         event.bimFloorPlan = bimFloorPlan(value.at("bimFloorPlan"));
+      if (value.contains("bimServiceRoutes"))
+        event.bimServiceRoutes = bimServiceRoutes(value.at("bimServiceRoutes"));
       if (value.contains("volumetricFogMode")) {
         const auto& mode = value.at("volumetricFogMode");
         if (mode.is_string())
@@ -1417,6 +1421,27 @@ private:
             .color = overlayStyleColor(value.at("color"), "bimFloorPlan"),
             .opacity = overlayStyleNumber(value.at("opacity"), 0.05, 1.0, "bimFloorPlan", "opacity"),
             .lineWidth = overlayStyleNumber(value.at("lineWidth"), 1.0, 8.0, "bimFloorPlan", "lineWidth")};
+  }
+
+  static container::renderer::BimServiceRouteOverlaySettings
+  bimServiceRoutes(const nlohmann::json &value) {
+    constexpr std::array fields{"enabled", "plumbing", "electrical", "projection"};
+    if (!value.is_object() || value.size() != fields.size() ||
+        !std::ranges::all_of(fields, [&](const char *field) { return value.contains(field); }))
+      throw std::invalid_argument("Capture bimServiceRoutes requires enabled, plumbing, electrical and projection");
+    if (!value.at("enabled").is_boolean() || !value.at("plumbing").is_boolean() ||
+        !value.at("electrical").is_boolean())
+      throw std::invalid_argument("Capture bimServiceRoutes visibility fields must be booleans");
+
+    using Projection = container::renderer::BimServiceRouteProjection;
+    const auto &projection = value.at("projection");
+    if (projection != "source-elevation" && projection != "projected-plan")
+      throw std::invalid_argument("Capture bimServiceRoutes projection must be source-elevation or projected-plan");
+    return {.enabled = value.at("enabled").get<bool>(),
+            .plumbing = value.at("plumbing").get<bool>(),
+            .electrical = value.at("electrical").get<bool>(),
+            .projection = projection == "projected-plan" ? Projection::ProjectedPlan
+                                                        : Projection::SourceElevation};
   }
 
   std::vector<uint32_t> telemetryFrames_;

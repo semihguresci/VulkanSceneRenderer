@@ -658,6 +658,14 @@ BimPickHit pickVisibleBimCurveStroke(
                                         sectionPlane, boxClip);
 }
 
+std::array<size_t, 2> bimServiceRouteSegmentCounts(const FrameBimServiceRouteDraws &routes) {
+  std::array<size_t, 2> counts{};
+  for (size_t discipline = 0; discipline < counts.size(); ++discipline)
+    for (const auto &draw : routes.drawCommands[discipline])
+      counts[discipline] += draw.indexCount / 2u;
+  return counts;
+}
+
 bool hasTransparentCommands(const std::vector<DrawCommand> &draws,
                             const std::vector<DrawCommand> &singleSided,
                             const std::vector<DrawCommand> &windingFlipped,
@@ -2915,6 +2923,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     throw std::runtime_error("failed to submit draw command buffer!");
   }
   submittedBimFloorPlanRecording_ = {floorPlanRecording, frameRecordParams.bim.floorPlan.depthTest};
+  submittedBimServiceRouteSegments_ = bimServiceRouteSegmentCounts(frameRecordParams.bim.serviceRoutes);
   if (!firstSubmittedMs_)
     firstSubmittedMs_ = elapsedMilliseconds(assetStartupBegin_);
   if (subs_.exposureManager)
@@ -3102,6 +3111,8 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
 void RendererFrontend::applyTemporalCapture(
     const container::temporal::CaptureSample &sample) {
   const auto &event = sample.event;
+  if (event.bimServiceRoutes)
+    captureBimServiceRoutes_ = event.bimServiceRoutes;
   // Scripted events and object tracks may mutate shared providers. A camera
   // track only updates CPU state and the acquired image's later upload.
   if (event.frame != 0 || sample.objectTranslation || sample.objectScale ||
@@ -3782,6 +3793,33 @@ RendererFrontend::effectiveBimFloorPlanSettings() const {
   return subs_.guiManager ? &subs_.guiManager->bimFloorPlanOverlayState() : nullptr;
 }
 
+BimServiceRouteOverlaySettings RendererFrontend::effectiveBimServiceRouteSettings() const {
+  return captureBimServiceRoutes_.value_or(
+      subs_.guiManager ? subs_.guiManager->bimServiceRouteOverlaySettings()
+                       : BimServiceRouteOverlaySettings{});
+}
+
+BimServiceRouteOverlaySettings RendererFrontend::visibleBimServiceRouteSettings() const {
+  auto settings = effectiveBimServiceRouteSettings();
+  const bool lit = referencePathActive()
+      ? referencePathDisplay() == ReferencePathDisplayMode::Beauty
+      : frontendDisplayMode(subs_.guiManager.get(), configuredDisplayMode(svc_.config)) ==
+            container::ui::GBufferViewMode::Lit;
+  settings.enabled = settings.enabled && lit;
+  return settings;
+}
+
+BimPickHit RendererFrontend::pickBimServiceRoute(
+    double cursorX, double cursorY, const BimServiceRouteOverlaySettings &settings,
+    const BimDrawFilter &filter, bool sectionEnabled, glm::vec4 sectionPlane,
+    const container::gpu::SceneClipState &boxClip) const {
+  if (!settings.enabled || !subs_.bimManager || !subs_.bimManager->hasScene())
+    return {};
+  return subs_.bimManager->pickServiceRoute(
+      buffers_.cameraData, svc_.swapChainManager.extent(), cursorX, cursorY, settings,
+      filter, sectionEnabled, sectionPlane, boxClip);
+}
+
 std::string_view RendererFrontend::effectiveBimStoreyFilter() const {
   if (captureBimStoreyFilter_)
     return *captureBimStoreyFilter_;
@@ -3921,6 +3959,36 @@ void RendererFrontend::appendRecordedBimFloorPlanTelemetry(nlohmann::json &json)
   auto &floorPlan = json["bim"]["floorPlan"];
   floorPlan["recordedRoute"] = route;
   floorPlan["recordedPipeline"] = pipeline.empty() ? nlohmann::json(nullptr) : nlohmann::json(pipeline);
+}
+
+void RendererFrontend::appendBimServiceRouteTelemetry(nlohmann::json &json,
+                                                       const FrameRecordParams *frame) const {
+  const auto settings = effectiveBimServiceRouteSettings();
+  const auto *bim = subs_.bimManager.get();
+  if ((!bim || !bim->hasScene()) && !settings.enabled)
+    return;
+  const auto counts = frame ? bimServiceRouteSegmentCounts(frame->bim.serviceRoutes)
+                            : submittedBimServiceRouteSegments_;
+  auto &routes = json["bim"]["serviceRoutes"];
+  routes = {{"enabled", settings.enabled}, {"plumbing", settings.plumbing},
+            {"electrical", settings.electrical},
+            {"projection", bimServiceRouteProjectionName(settings.projection)},
+            {"plumbingSegments", counts[0]}, {"electricalSegments", counts[1]}};
+  if (bim && bim->hasScene()) {
+    const auto stats = bim->serviceRouteStatistics();
+    routes["authoredOccurrences"] = stats.authoredOccurrences;
+    routes["missingCenterlineOccurrences"] = stats.missingCenterlineOccurrences;
+    const auto info = bim->serviceRouteObjectInfo(selectedBimObjectIndex_);
+    const auto metadata = bim->metadataForObject(selectedBimObjectIndex_);
+    if (info && metadata) {
+      using Discipline = decltype(info->discipline);
+      routes["selected"] = {{"objectIndex", metadata->objectIndex}, {"guid", metadata->guid},
+                            {"sourceId", metadata->sourceId},
+                            {"discipline", info->discipline == Discipline::Plumbing
+                                               ? "plumbing" : "electrical"},
+                            {"authoredCenterline", info->authoredCenterline}};
+    }
+  }
 }
 
 nlohmann::json RendererFrontend::captureSceneRevisions() const {
@@ -4382,6 +4450,7 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
   json["scene"]["auxiliaryObjectCount"] =
       subs_.bimManager ? subs_.bimManager->objectData().size() : 0u;
   appendBimFloorPlanTelemetry(json);
+  appendBimServiceRouteTelemetry(json);
   appendBimClashTelemetry(json);
   appendBimSunHoursTelemetry(json);
   appendRenderSetupTelemetry(json);
@@ -5092,6 +5161,9 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
   glm::vec4 activeSectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
   const bool sectionPlaneEnabled = effectiveSectionPlaneEquation(activeSectionPlane);
   const auto boxClip = effectiveSceneBoxClip();
+  const auto routeHit = pickBimServiceRoute(
+      cursorX, cursorY, visibleBimServiceRouteSettings(), bimFilter,
+      sectionPlaneEnabled, activeSectionPlane, boxClip);
   const bool curvesVisible = !subs_.guiManager ||
       subs_.guiManager->bimLayerVisibilityState().curvesVisible;
   const BimPickHit strokeHit = pickVisibleBimCurveStroke(
@@ -5100,8 +5172,13 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
       sectionPlaneEnabled, activeSectionPlane, boxClip);
   uint32_t gpuPickId = container::gpu::kPickIdNone;
   const bool hasGpuPick = samplePickIdAtCursor(cursorX, cursorY, gpuPickId);
+  const auto gpuTarget = hasGpuPick ? decodeGpuPickId(gpuPickId) : GpuPickTarget{};
+  if (routeHit.hit && gpuTarget.kind != GpuPickTargetKind::Light) {
+    selectBimObject(routeHit.objectIndex, routeHit.worldPosition);
+    return;
+  }
   if (hasGpuPick) {
-    const GpuPickTarget target = decodeGpuPickId(gpuPickId);
+    const auto &target = gpuTarget;
     if (target.kind == GpuPickTargetKind::Light) {
       selectEditableLight(target.editableLightId);
       return;
@@ -5217,6 +5294,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
   const bool sectionPlaneEnabled = effectiveSectionPlaneEquation(activeSectionPlane);
   const auto boxClip = effectiveSceneBoxClip();
   const bool boxClipChanged = !sameSceneBoxClip(hoverPickCache_.boxClip, boxClip);
+  const auto routeSettings = visibleBimServiceRouteSettings();
   if (hoverPickCache_.valid && hoverPickCache_.cursorX == cursorX &&
       hoverPickCache_.cursorY == cursorY &&
       hoverPickCache_.selectedMeshNode == sceneState_.selectedMeshNode &&
@@ -5265,6 +5343,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
       hoverPickCache_.bimPointCloudVisible ==
           currentBimLayers.pointCloudVisible &&
       hoverPickCache_.bimCurvesVisible == currentBimLayers.curvesVisible &&
+      hoverPickCache_.bimServiceRoutes == routeSettings &&
       hoverPickCache_.sectionPlaneEnabled == sectionPlaneEnabled &&
       (!sectionPlaneEnabled ||
        sameVec4(hoverPickCache_.sectionPlane, activeSectionPlane)) &&
@@ -5316,6 +5395,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
       .bimHideSelection = bimFilter.hideSelection,
       .bimPointCloudVisible = currentBimLayers.pointCloudVisible,
       .bimCurvesVisible = currentBimLayers.curvesVisible,
+      .bimServiceRoutes = routeSettings,
       .sectionPlaneEnabled = sectionPlaneEnabled,
       .sectionPlane = activeSectionPlane,
       .boxClip = boxClip,
@@ -5329,10 +5409,15 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
       subs_.bimManager.get(), currentBimLayers.curvesVisible, buffers_.cameraData,
       svc_.swapChainManager.extent(), cursorX, cursorY, bimFilter,
       sectionPlaneEnabled, activeSectionPlane, boxClip);
+  const auto routeHit = pickBimServiceRoute(
+      cursorX, cursorY, routeSettings, bimFilter, sectionPlaneEnabled,
+      activeSectionPlane, boxClip);
   uint32_t gpuPickId = container::gpu::kPickIdNone;
   const bool hasGpuPick = samplePickIdAtCursor(cursorX, cursorY, gpuPickId);
   hoverPickCache_.refreshWithBoxClipReadback = refreshWithBoxClipReadback && !hasGpuPick;
-  if (hasGpuPick) {
+  if (routeHit.hit && (!hasGpuPick || decodeGpuPickId(gpuPickId).kind != GpuPickTargetKind::Light)) {
+    hoveredBimObject = routeHit.objectIndex;
+  } else if (hasGpuPick) {
     const GpuPickTarget target = decodeGpuPickId(gpuPickId);
     float depth = 0.0f;
     const bool hasDepth = strokeHit.hit &&
@@ -8147,6 +8232,7 @@ void RendererFrontend::writePendingScreenshot(uint32_t frameSlot, const FrameRec
                           {"sceneRevisions", captureSceneRevisions()},
                           {"includesUi", !screenshot_.sceneLinear && !screenshot_.viewportOnly && subs_.guiManager != nullptr}};
   appendBimFloorPlanTelemetry(metadata, &params);
+  appendBimServiceRouteTelemetry(metadata, &params);
   appendRecordedBimFloorPlanTelemetry(metadata);
   if (params.gaussianSplats.hasDraws()) {
     metadata["gaussianSplats"] = {
@@ -9816,6 +9902,9 @@ void RendererFrontend::presentSceneControls() {
       bimInspection.status = metadata->status;
       bimInspection.sourceId = metadata->sourceId;
       bimInspection.geometryKind = bimGeometryKindLabel(metadata->geometryKind);
+      if (const auto route = subs_.bimManager->serviceRouteObjectInfo(metadata->objectIndex))
+        bimInspection.serviceRouteGeometry = route->authoredCenterline
+            ? "Authored centerline" : "No authored centerline available";
       bimInspection.properties = std::span<const BimElementProperty>(
           metadata->properties.data(), metadata->properties.size());
       bimInspection.transparent = metadata->transparent;
@@ -10836,6 +10925,9 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
                                ? subs_.guiManager->bimLayerVisibilityState()
                                : container::ui::BimLayerVisibilityState{};
     const bool sensorFrame = sensorCameraCapture_.requested.has_value();
+    if (!sensorFrame)
+      p.bim.serviceRoutes = subs_.bimManager->serviceRouteDraws(
+          visibleBimServiceRouteSettings(), bimFilter);
     if (sensorFrame) {
       bimLayers.pointCloudVisible = false;
       bimLayers.curvesVisible = false;

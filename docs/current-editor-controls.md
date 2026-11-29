@@ -275,6 +275,20 @@ and opacity without scene exposure or tone mapping.
 selected storey. **Show storey only** and **Plan slice preset** apply that same
 filter. Choose **All storeys** to restore the full plan.
 
+Enable **BIM → Service route overlay** to review authored pipe, cable, and cable
+carrier routes. **Modeled heights** keeps every route point at its imported
+elevation. Choose **BIM Elevation View → Front** or a side view to review slopes
+and compare the routing heights. **Projected plan** flattens the same routes
+onto the model ground plane. Use **Plumbing routes (cyan)** and **Electrical
+routes (amber)** to show each discipline independently.
+
+The service overlay draws over the model in Lit and in the reference renderers’
+Beauty view. It follows the BIM storey filter, section plane, and box clip.
+Click a route to select its source occurrence. The **Service route** row in the
+Property Browser identifies a supported authored centerline or reports when
+one is unavailable. The **Floor plan overlay** and drawing export retain
+their own settings.
+
 In **BIM Elevation View**, choose **Technical** and apply the view to draw lines
 over the shaded model in Deferred or Forward raster. **Depth-tested lines**
 hides lines behind filled geometry. Turn it off to keep the lines visible

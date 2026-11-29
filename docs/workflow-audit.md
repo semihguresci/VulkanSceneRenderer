@@ -28,6 +28,16 @@ The audit used Windows 11, the MSVC Release renderer at `6463e46d0fa42654a9cb632
 | Save and restore a design review view | **Partial.** **Viewpoints → Capture viewpoint** stored the orthographic view and selected `IfcBeam`. After disabling the Y section, **Restore viewpoint** reported success and kept the selection, but the section stayed off. Viewpoint state also omits the box clip and floor-plan options. Record those settings and reapply them after switching views. [Stored viewpoint state](../include/Container/utility/GuiManager.h) |
 | Hand off a view | **Partial.** **Viewpoints → Export current BCF** wrote a local `.bcfv`. The XML contained the orthographic camera and one selected IFCX component identity, with zero clipping planes despite the active section. The model path is stored for same-model identity checks. Rebinding selection and filters after relocating the same model, BCF archive exchange with another application, and independent drawing review are **unverified** here. **BIM Drawing Export → Export SVG** supports the storey-filtered plan. [Export evidence](images/workflow-audit/evidence.json) · [BIM workflows](ifc-import.md) |
 
+The service-route overlay added after this audit is verified with a generated
+IFC4 model. In front orthographic screenshots, both Forward and Deferred
+measured the sloped water run at 1.182 m and 2.141 m at its endpoints. Both
+measured the same-storey cable at 3.005 m along its length. The regression also
+checks the right elevation, discipline toggles, clipping, storey filtering,
+source selection in both projections, and exact restoration of the original
+floor-plan image. Set `CONTAINER_RUN_GPU_BIM_SERVICE_ROUTES=1` and run
+`bim_service_routes_gpu_regression` through CTest to reproduce the checks.
+[IFC fixture and image checks](../tests/validation/bim_service_routes_runtime_regression.py)
+
 ## Editor and design
 
 | Workflow | Result and evidence |

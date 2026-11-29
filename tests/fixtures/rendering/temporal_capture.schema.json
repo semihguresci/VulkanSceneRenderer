@@ -57,6 +57,7 @@
       "bimHiddenObject": {"type": "integer", "minimum": 0, "maximum": 4294967295},
       "bimSelectedObject": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Select a BIM object through the browser/viewport selection path"},
       "bimLodBias": {"type": "integer", "minimum": -8, "maximum": 8},
+      "bimStoreyFilter": {"type": "string", "maxLength": 4096, "description": "Set the storey filter or clear it with an empty string"},
       "bimAnnotations": {"type": "object", "additionalProperties": false,
         "description": "Replace BIM annotation preview settings for subsequent capture frames. Omitted annotations are disabled.",
         "not": {"required": ["hiddenLines", "technicalLines"],
@@ -88,6 +89,15 @@
             "items": {"type": "number", "minimum": 0, "maximum": 1}},
           "opacity": {"type": "number", "minimum": 0.05, "maximum": 1},
           "lineWidth": {"type": "number", "minimum": 1, "maximum": 8}
+        }},
+      "bimServiceRoutes": {"type": "object", "additionalProperties": false,
+        "description": "Replace the authored service route overlay state until the next bimServiceRoutes event.",
+        "required": ["enabled", "plumbing", "electrical", "projection"],
+        "properties": {
+          "enabled": {"type": "boolean"},
+          "plumbing": {"type": "boolean"},
+          "electrical": {"type": "boolean"},
+          "projection": {"enum": ["source-elevation", "projected-plan"]}
         }},
       "wireframe": {"type": "object", "additionalProperties": false,
         "description": "Replace the Scene Controls wireframe settings for subsequent capture frames.",

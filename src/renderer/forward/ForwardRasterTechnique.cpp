@@ -1099,7 +1099,7 @@ void recordForwardRasterPostProcessPass(
              sharedContext.isPassActive(RenderPassId::DepthToReadOnly);
          if (resolvedDepthAvailable)
            recordReferenceBimSectionOverlays(passCmd, p, extent, sharedContext.debugOverlay());
-         recordBimPresentationFloorPlan(passCmd, p, extent, sharedContext.debugOverlay(), resolvedDepthAvailable);
+         recordBimPresentationLineOverlays(passCmd, p, extent, sharedContext.debugOverlay(), resolvedDepthAvailable);
          recordBimXrayClashOverlay(passCmd, p, extent, sharedContext.debugOverlay());
          if (hasSelectionStroke)
            recordBimSelectionDisplay(passCmd, p, postProcessSets[0]);
