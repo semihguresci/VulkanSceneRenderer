@@ -1,0 +1,86 @@
+{
+  "bim": {
+    "floorPlan": {
+      "color": [
+        1.0,
+        0.07000000029802322,
+        0.75
+      ],
+      "depthTest": false,
+      "drawCount": 1,
+      "elevation": "source-elevation",
+      "enabled": true,
+      "lineWidth": 2.0,
+      "opacity": 1.0,
+      "pipeline": "bim-floor-plan-display-no-depth",
+      "pipelineReady": true,
+      "projectedGroundDrawCount": 1,
+      "rasterLineWidth": 2.0,
+      "recordedPipeline": "bim-floor-plan-display-no-depth",
+      "recordedRoute": "presentation",
+      "requested": true,
+      "sourceElevationDrawCount": 1,
+      "storeyFilter": "",
+      "viewportRoute": "presentation-overlay"
+    },
+    "modelFormat": "ifcx",
+    "revision": "6463e46d0fa42654a9cb63278eda20fa0f39151b",
+    "technique": "ray-tracing"
+  },
+  "bimFloorPlanImageRoute": "presentation-overlay",
+  "build": {
+    "compiler": "MSVC-19.51.36260.0",
+    "configuration": "Release",
+    "revision": "6463e46d0fa42654a9cb63278eda20fa0f39151b"
+  },
+  "colorSpace": "sRGB",
+  "displayMode": 0,
+  "exposureMode": "manual",
+  "height": 480,
+  "includesUi": false,
+  "manualExposure": 0.25,
+  "referencePath": {
+    "adaptiveTargetMs": 0.0,
+    "apertureRadius": 0.0,
+    "attemptedSamplesPerPixel": 16,
+    "backend": "vulkan-ray-tracing-pipeline",
+    "contentRevision": 1347132129633319395,
+    "denoiserHandoff": {
+      "spatialWeight": 0.0,
+      "targetSamples": 0
+    },
+    "display": "beauty",
+    "experimentalMaterialFallbacks": {
+      "closedVolumeRetroreflection": false,
+      "closedVolumeScatter": false
+    },
+    "fireflyClamp": 0.0,
+    "focusDistance": null,
+    "ground": {
+      "mode": "off"
+    },
+    "hasDiagnostics": false,
+    "historyResets": 1,
+    "lastSubmittedSamples": 0,
+    "maxBounces": 4,
+    "oidnDisplaySamples": 0,
+    "optixDisplaySamples": 0,
+    "rejectedSamples": 0,
+    "sampleLimit": 16,
+    "sampleLimitReached": true,
+    "samplesPerFrame": 4,
+    "seed": 23,
+    "status": "",
+    "unsupportedSamples": 0
+  },
+  "sceneRevisions": {
+    "geometry": 1,
+    "graph": 1,
+    "material": 14,
+    "objectData": 2
+  },
+  "schemaVersion": 1,
+  "source": "viewport",
+  "toneMapper": 0,
+  "width": 640
+}

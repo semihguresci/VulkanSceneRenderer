@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "frames": 24,
+  "sampleFrames": [
+    6,
+    12,
+    18,
+    24
+  ],
+  "events": [
+    {
+      "frame": 1,
+      "bimFloorPlan": {
+        "elevation": "source-elevation",
+        "depthTest": false,
+        "color": [
+          1.0,
+          0.07,
+          0.75
+        ],
+        "opacity": 1.0,
+        "lineWidth": 2.0,
+        "enabled": false
+      },
+      "bimAnnotations": {}
+    },
+    {
+      "frame": 7,
+      "bimFloorPlan": {
+        "elevation": "source-elevation",
+        "depthTest": false,
+        "color": [
+          1.0,
+          0.07,
+          0.75
+        ],
+        "opacity": 1.0,
+        "lineWidth": 2.0,
+        "enabled": true
+      }
+    },
+    {
+      "frame": 13,
+      "sectionPlane": [
+        0,
+        1,
+        0,
+        -13
+      ],
+      "bimAnnotations": {}
+    },
+    {
+      "frame": 19,
+      "bimAnnotations": {
+        "sectionVisual": true,
+        "capFill": true,
+        "capHatch": true,
+        "sectionMarkers": true
+      }
+    }
+  ]
+}

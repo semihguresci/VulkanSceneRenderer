@@ -1,0 +1,121 @@
+{
+  "schema_version": "1.1.0",
+  "meshes": [
+    {
+      "mesh_id": 1,
+      "coordinates": [
+        0,
+        -0.0,
+        0.1,
+        1.15,
+        -0.0,
+        0.1,
+        1.15,
+        -0.0,
+        3.0,
+        0,
+        -0.0,
+        3.0
+      ],
+      "indices": [
+        0,
+        1,
+        2,
+        0,
+        2,
+        3
+      ]
+    },
+    {
+      "mesh_id": 2,
+      "coordinates": [
+        -3.1,
+        -0.0,
+        1.25,
+        -1.5,
+        -0.0,
+        1.25,
+        -1.5,
+        -0.0,
+        1.44,
+        -3.1,
+        -0.0,
+        1.44
+      ],
+      "indices": [
+        0,
+        1,
+        2,
+        0,
+        2,
+        3
+      ]
+    },
+    {
+      "mesh_id": 3,
+      "coordinates": [
+        1.55,
+        -0.0,
+        2.7,
+        3.1,
+        -0.0,
+        2.7,
+        3.1,
+        -0.0,
+        2.86,
+        1.55,
+        -0.0,
+        2.86
+      ],
+      "indices": [
+        0,
+        1,
+        2,
+        0,
+        2,
+        3
+      ]
+    }
+  ],
+  "elements": [
+    {
+      "mesh_id": 1,
+      "guid": "Wall",
+      "type": "IfcWall",
+      "storeyName": "Review storey",
+      "storeyId": "review",
+      "color": {
+        "r": 190,
+        "g": 190,
+        "b": 190,
+        "a": 255
+      }
+    },
+    {
+      "mesh_id": 2,
+      "guid": "Water",
+      "type": "IfcPipeSegment",
+      "storeyName": "Review storey",
+      "storeyId": "review",
+      "color": {
+        "r": 190,
+        "g": 190,
+        "b": 190,
+        "a": 255
+      }
+    },
+    {
+      "mesh_id": 3,
+      "guid": "Electrical",
+      "type": "IfcCableCarrierSegment",
+      "storeyName": "Review storey",
+      "storeyId": "review",
+      "color": {
+        "r": 190,
+        "g": 190,
+        "b": 190,
+        "a": 255
+      }
+    }
+  ]
+}
