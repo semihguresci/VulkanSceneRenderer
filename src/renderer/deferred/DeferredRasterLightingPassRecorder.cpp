@@ -697,15 +697,10 @@ void DeferredRasterLightingPassRecorder::record(
          .bimManager = p.services.bimManager});
   }
 
-  (void)recordDeferredDebugOverlayGeometryCommands(cmd,
-                                                   debugOverlayRecordInputs);
-  (void)recordDeferredDebugOverlayNormalValidationCommands(
-      cmd, debugOverlayRecordInputs);
-  (void)recordDeferredDebugOverlaySurfaceNormalCommands(
-      cmd, debugOverlayRecordInputs);
   auto bimOverlays = bimRasterOverlayInputs(p, services_);
   if (oitActive && transparentOitEnabled)
     bimOverlays.nativeOitSet = deferredRasterDescriptorSet(p, DeferredRasterDescriptorSetId::Oit);
+  recordRasterEditorDiagnostics(cmd, p, debugOverlayRecordInputs, bimOverlays.nativeOitSet);
   if (lightingState.wireframeOverlayMode && !presentsBimTechnicalLines(p) &&
       !recordDepthTestedWireframeOitOverlay(cmd, p, debugOverlayRecordInputs,
                                           wireframeSettings.depthTest, bimOverlays.nativeOitSet)) {

@@ -807,6 +807,8 @@ TEST(RenderingConventionTests, NormalValidationUsesSceneCullVariants) {
       readRepoTextFile("src/renderer/core/FrameRecorder.cpp");
   const std::string lightingPassRecorder = readRepoTextFile(
       "src/renderer/deferred/DeferredRasterLightingPassRecorder.cpp");
+  const std::string overlayRouting =
+      readRepoTextFile("src/renderer/bim/BimLightingOverlayRecorder.cpp");
   const std::string debugOverlayRecorder = readRepoTextFile(
       "src/renderer/deferred/DeferredRasterDebugOverlayRecorder.cpp");
   const std::string debugOverlayPlanner = readRepoTextFile(
@@ -830,8 +832,11 @@ TEST(RenderingConventionTests, NormalValidationUsesSceneCullVariants) {
   EXPECT_TRUE(contains(debugOverlayPlanner,
                        "kNormalValidationInvertFaceClassification"));
   EXPECT_TRUE(contains(debugOverlayPlanner, "kNormalValidationBothSidesValid"));
-  EXPECT_TRUE(contains(lightingPassRecorder,
+  EXPECT_TRUE(contains(lightingPassRecorder, "recordRasterEditorDiagnostics("));
+  EXPECT_TRUE(contains(overlayRouting,
                        "recordDeferredDebugOverlayNormalValidationCommands"));
+  EXPECT_TRUE(contains(pipelineBuilder, "kNormalValidationOitFrontCull"));
+  EXPECT_TRUE(contains(pipelineBuilder, "kNormalValidationOitNoCull"));
   EXPECT_TRUE(contains(debugOverlayRecorder, "normalValidationFaceFlags"));
   EXPECT_TRUE(contains(debugOverlay, "pc.faceClassificationFlags"));
   EXPECT_TRUE(contains(normalValidation, "SV_IsFrontFace"));
@@ -845,6 +850,8 @@ TEST(RenderingConventionTests, DeferredRasterDebugOverlaysUsePlanner) {
       readRepoTextFile("src/renderer/core/FrameRecorder.cpp");
   const std::string lightingPassRecorder = readRepoTextFile(
       "src/renderer/deferred/DeferredRasterLightingPassRecorder.cpp");
+  const std::string overlayRouting =
+      readRepoTextFile("src/renderer/bim/BimLightingOverlayRecorder.cpp");
   const std::string plannerHeader =
       readRepoTextFile("include/Container/renderer/deferred/"
                        "DeferredRasterDebugOverlayPlanner.h");
@@ -880,11 +887,12 @@ TEST(RenderingConventionTests, DeferredRasterDebugOverlaysUsePlanner) {
                        "recordDeferredDebugOverlayWireframeFullCommands"));
   EXPECT_TRUE(contains(lightingBlock,
                        "recordDeferredDebugOverlayObjectNormalCommands"));
+  EXPECT_TRUE(contains(lightingBlock, "recordRasterEditorDiagnostics("));
   EXPECT_TRUE(
-      contains(lightingBlock, "recordDeferredDebugOverlayGeometryCommands"));
-  EXPECT_TRUE(contains(lightingBlock,
+      contains(overlayRouting, "recordDeferredDebugOverlayGeometryCommands"));
+  EXPECT_TRUE(contains(overlayRouting,
                        "recordDeferredDebugOverlayNormalValidationCommands"));
-  EXPECT_TRUE(contains(lightingBlock,
+  EXPECT_TRUE(contains(overlayRouting,
                        "recordDeferredDebugOverlaySurfaceNormalCommands"));
   const size_t sortedWireframe =
       lightingBlock.find("!recordDepthTestedWireframeOitOverlay(");
@@ -4906,8 +4914,7 @@ TEST(RenderingConventionTests, DeferredRasterLightingUsesFrameStatePlanner) {
   EXPECT_TRUE(
       contains(lightingBlock, "recordDeferredDirectionalLightingCommands"));
   EXPECT_TRUE(contains(lightingBlock, "recordDeferredPointLightingCommands"));
-  EXPECT_TRUE(contains(lightingBlock,
-                       "recordDeferredDebugOverlaySurfaceNormalCommands"));
+  EXPECT_TRUE(contains(lightingBlock, "recordRasterEditorDiagnostics("));
   EXPECT_FALSE(contains(lightingBlock, "lightingState.lightGizmosEnabled"));
   EXPECT_FALSE(contains(lightingBlock, "drawLightGizmos("));
   EXPECT_FALSE(contains(lightingBlock, "guiManager_->wireframeSettings()"));
@@ -5714,7 +5721,7 @@ TEST(RenderingConventionTests, SceneTransparentDrawPlanningUsesPlanner) {
       lightingBlock.find("if (transparentOitEnabled)");
   ASSERT_NE(transparentDrawStart, std::string::npos);
   const size_t transparentDrawEnd = lightingBlock.find(
-      "recordDeferredDebugOverlayGeometryCommands", transparentDrawStart);
+      "recordRasterEditorDiagnostics(", transparentDrawStart);
   ASSERT_NE(transparentDrawEnd, std::string::npos);
   const std::string transparentDrawBlock = lightingBlock.substr(
       transparentDrawStart, transparentDrawEnd - transparentDrawStart);

@@ -904,6 +904,7 @@ void TemporalManager::recordResolve(VkCommandBuffer cmd,
       !bimFloorPlanUsesPresentationOverlay(p.runtime.activeTechnique, displayMode, p.bim.floorPlan.depthTest);
   recordedDisplayOverlays_ = !recordedSceneLinear_ &&
       (p.debug.temporalForceReactive || p.debug.wireframe.enabled || floorPlanInSceneColor ||
+       p.debug.geometryOverlay || p.debug.normalValidation.enabled ||
        p.bim.coordinationMarkers.issueMarkersEnabled ||
        p.bim.coordinationMarkers.clashMarkersEnabled ||
        p.bim.sectionPlaneVisual.enabled || p.bim.sectionClipCapGeometry.valid() ||

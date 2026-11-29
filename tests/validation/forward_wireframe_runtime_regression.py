@@ -11,7 +11,8 @@ import subprocess
 import tempfile
 
 from bim_technical_transparency_runtime_regression import (
-    HEIGHT as ORDERING_HEIGHT, WIDTH as ORDERING_WIDTH, fixture as write_ordering_fixture,
+    HEIGHT as ORDERING_HEIGHT, WIDTH as ORDERING_WIDTH, ZONES as ORDERING_ZONES,
+    fixture as write_ordering_fixture,
 )
 from display_capture_test_support import emitter_fixture, validation_log_error
 from physics_auxiliary_regression import cube
@@ -26,6 +27,8 @@ FILL_PROBES = {"bim": (128, 130), "scene": (277, 158), "blend": (212, 182)}
 # cover-triangle edge stays more than 30 pixels outside these patches.
 ORDERING_PATCHES = {"clear": (41, 134, 88, 250), "rear": (169, 134, 216, 250),
                     "front": (297, 134, 344, 250), "opaque": (425, 134, 472, 250)}
+DIAGNOSTIC_TARGET_Y = (1.16, 2.19)
+DIAGNOSTIC_TARGET_HALF_WIDTH = .23
 
 
 def require(condition, message):
@@ -67,6 +70,20 @@ def write_fixtures(output):
     return gltf, bim
 
 
+def write_diagnostic_ordering_fixture(path):
+    write_ordering_fixture(path)
+    model = json.loads(path.read_bytes())
+    meshes = {mesh["mesh_id"]: mesh for mesh in model["meshes"]}
+    targets = {element["guid"]: element["mesh_id"] for element in model["elements"]}
+    for zone, center, _ in ORDERING_ZONES:
+        coordinates = meshes[targets[f"{zone}-wall"]]["coordinates"]
+        # Tilt the target so normal tips project into the viewport. The cover
+        # centroid and vertices remain off-screen and outside the target probes.
+        for offset in range(0, len(coordinates), 3):
+            coordinates[offset + 1] = center - coordinates[offset]
+    path.write_text(json.dumps(model, indent=2) + "\n", encoding="utf-8")
+
+
 def phase_plan(kind):
     clear_selection = {"viewportPointer": {"action": "select", "pixel": [4, 4]}}
     if kind == "ordering":
@@ -75,6 +92,13 @@ def phase_plan(kind):
                 (12, FORWARD, "retained", 10, {"technique": FORWARD, "wireframe": None}),
                 (16, FORWARD, "off", 14, {}), (20, FORWARD, "overlay-depth", 18, {}),
                 (24, DEFERRED, "restored", 22, {"technique": DEFERRED, "wireframe": None}))
+    if kind == "diagnostic-ordering":
+        return ((4, DEFERRED, "off", 1, {"orthographic": True}),
+                (8, DEFERRED, "vertices", 5, {}), (12, DEFERRED, "normals", 9, {}),
+                (16, FORWARD, "retained-normals", 13, {"technique": FORWARD, "editorDiagnostics": None}),
+                (20, FORWARD, "off", 17, {}), (24, FORWARD, "vertices", 21, {}),
+                (28, FORWARD, "normals", 25, {}),
+                (32, DEFERRED, "retained-normals", 29, {"technique": DEFERRED, "editorDiagnostics": None}))
     if kind.startswith("diagnostics-"):
         return ((4, DEFERRED, "off", 1, clear_selection), (6, DEFERRED, "vertices", 5, {}),
                 (8, DEFERRED, "normals", 7, {}),
@@ -104,7 +128,7 @@ def phase_plan(kind):
 
 def write_sequence(path, phases, kind):
     events = []
-    diagnostics = kind.startswith("diagnostics-")
+    diagnostics = kind.startswith("diagnostics-") or kind == "diagnostic-ordering"
     control = "editorDiagnostics" if diagnostics else "wireframe"
     for _, _, mode, event_frame, options in phases:
         settings = {"vertices": mode == "vertices", "normalValidation": mode == "normals"} if diagnostics else wireframe(mode)
@@ -123,12 +147,13 @@ def capture(renderer, folder, gltf, bim, kind, report):
     phases = phase_plan(kind)
     extension = "exr" if kind.endswith("exr") else "png"
     msaa = 4 if kind == "diagnostics-png" else 1
-    extent = (ORDERING_WIDTH, ORDERING_HEIGHT) if kind == "ordering" else (WIDTH, HEIGHT)
+    ordering = kind in ("ordering", "diagnostic-ordering")
+    extent = (ORDERING_WIDTH, ORDERING_HEIGHT) if ordering else (WIDTH, HEIGHT)
     position, target = ("0", "1.675", "8"), ("0", "1.675", "0")
     light = ["--sky-horizon", ".15", ".15", ".15", "--tone-map", "neutral",
              "--directional-intensity", "4", "--directional-direction", "-.2", "-.25", "-1",
              "--environment-intensity", ".5", "--bounce-intensity", ".25"]
-    if kind != "ordering":
+    if not ordering:
         position, target = ("0", "0", "8"), ("0", "0", "0")
         light = ["--sky-horizon", "0", "0", "0", "--tone-map", "reinhard",
                  "--directional-intensity", "2", "--directional-direction", "-.3", "-.2", "-1",
@@ -176,11 +201,11 @@ def capture(renderer, folder, gltf, bim, kind, report):
         camera = state["camera"]["unjitteredViewProjColumns"]
         require(row.setdefault("camera", camera) == camera, f"Camera changed in {image}")
         passes = sorted(item["name"] for item in state["passes"] if item["active"])
-        if kind == "ordering":
+        if ordering:
             require([column[3] for column in camera] == [0, 0, 0, 1] and abs(camera[0][0] - .625) < 1e-5
                     and abs(camera[1][1] - 5 / 6) < 1e-5 and not state["taa"]["enabled"]
                     and abs(camera[3][1] + 1.675 * 5 / 6) < 1e-5 and abs(camera[3][0]) < 1e-5,
-                    f"Unexpected orthographic wireframe ordering camera in {image}")
+                    f"Unexpected orthographic ordering camera in {image}")
             require(metadata["displayMode"] == 0 and state["scene"]["auxiliaryObjectCount"] >= 13,
                     f"Incomplete BIM ordering fixture or wrong display mode in {image}")
             require(not state["oit"]["overflowed"] and {"OitClear", "OitResolve"} <= set(passes),
@@ -203,6 +228,8 @@ def capture(renderer, folder, gltf, bim, kind, report):
                 "msaaSamples": state["msaaSamples"],
                 "wireframeWideLinesSupported": state.get("wireframeWideLinesSupported", False),
                 "decodedSha256": hashlib.sha256(pixels.tobytes()).hexdigest()}
+        if ordering:
+            item["camera"] = camera
         row["captures"].append(item)
         records[technique][mode] = item
     return images, records
@@ -329,6 +356,52 @@ def inspect_ordering(images, records):
     require(not errors, "\n".join(errors))
 
 
+def inspect_diagnostic_ordering(images, records):
+    import numpy as np
+
+    matrix = np.asarray(records[DEFERRED]["off"]["camera"]).T
+
+    def project(x, y):
+        clip = matrix @ np.asarray((x, y, 0., 1.))
+        return round((clip[0] + 1) * ORDERING_WIDTH / 2), round((1 - clip[1]) * ORDERING_HEIGHT / 2)
+
+    errors = []
+    for technique in (DEFERRED, FORWARD):
+        off = images[technique]["off"]
+        for style in ("vertices", "normals", "retained-normals"):
+            on = images[technique][style]
+            delta = np.max(np.abs(on - off), axis=2)
+            # Yellow tips are distinct from the blue/red face tint and neutral geometry.
+            yellow = (np.minimum(on[..., 0], on[..., 1]) > on[..., 2] + 25) & (delta > 8)
+            zones = {}
+            for zone, center, _ in ORDERING_ZONES:
+                corners = [project(center + dx, y)
+                           for dx in (-DIAGNOSTIC_TARGET_HALF_WIDTH, DIAGNOSTIC_TARGET_HALF_WIDTH)
+                           for y in DIAGNOSTIC_TARGET_Y]
+                if style == "vertices":
+                    patches = [delta[py - 4:py + 5, px - 4:px + 5] for px, py in corners]
+                    zones[zone] = {"pixels": sum(int(np.count_nonzero(patch > 8)) for patch in patches),
+                                   "peakDelta": max(int(patch.max()) for patch in patches)}
+                else:
+                    xs, ys = zip(*corners)
+                    roi = np.s_[min(ys) + 8:max(ys) - 8, min(xs) + 4:max(xs) - 4]
+                    zones[zone] = {"pixels": int(np.count_nonzero(yellow[roi]))}
+            records[technique][style]["diagnosticOrdering"] = zones
+            clear = zones["clear"]["pixels"]
+            if style == "vertices":
+                if clear < 4 or any(zones[zone]["pixels"] < max(4, .5 * clear)
+                                    for zone in ("rear", "front", "opaque")):
+                    errors.append(f"{technique}: vertex markers must remain visible through all covers: {zones}")
+            elif (clear < 3 or zones["rear"]["pixels"] < .60 * clear or
+                  zones["front"]["pixels"] != 0 or zones["opaque"]["pixels"] != 0):
+                errors.append(f"{technique}/{style}: rear glass must preserve normal tips and front covers hide them: {zones}")
+        verified = records[technique]["normals"]["diagnosticOrdering"]
+        retained = records[technique]["retained-normals"]["diagnosticOrdering"]
+        if verified != retained:
+            errors.append(f"{technique}: normal tip coverage changed after switching renderer")
+    require(not errors, "\n".join(errors))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path, required=True)
@@ -338,6 +411,8 @@ def main():
     focused = parser.add_mutually_exclusive_group()
     focused.add_argument("--expect-missing-forward", action="store_true", help="check an instrumented pre-fix runtime")
     focused.add_argument("--ordering-only", action="store_true", help="run only the transparent wireframe ordering case")
+    focused.add_argument("--diagnostic-ordering-only", action="store_true",
+                         help="check vertex and normal diagnostic visibility through transparent BIM")
     args = parser.parse_args()
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
         print("SKIP: set CONTAINER_RUN_GPU_BIM_FLOOR_PLAN=1 to run GPU captures")
@@ -350,7 +425,7 @@ def main():
         print(f"Captures: {output}", flush=True)
     else:
         output.mkdir(parents=True)
-    if not args.ordering_only:
+    if not (args.ordering_only or args.diagnostic_ordering_only):
         gltf, bim = write_fixtures(output)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
     report = {"passed": False, "generateOnly": args.generate_only, "expectedMissingForward": args.expect_missing_forward,
@@ -358,15 +433,21 @@ def main():
     try:
         if args.ordering_only:
             lanes = ["ordering"]
+        elif args.diagnostic_ordering_only:
+            lanes = ["diagnostic-ordering"]
         else:
             lanes = ["png", "exr", "taa"]
             if not args.expect_missing_forward:
-                lanes += ["diagnostics-png", "diagnostics-exr", "ordering"]
+                lanes += ["diagnostics-png", "diagnostics-exr", "ordering", "diagnostic-ordering"]
         for kind in lanes:
             if kind == "ordering":
                 ordering_model = output / "wireframe-four-zones.bim"
                 write_ordering_fixture(ordering_model)
                 images, records = capture(renderer, output, None, ordering_model, kind, report)
+            elif kind == "diagnostic-ordering":
+                diagnostics_model = output / "diagnostic-four-zones.bim"
+                write_diagnostic_ordering_fixture(diagnostics_model)
+                images, records = capture(renderer, output, None, diagnostics_model, kind, report)
             else:
                 images, records = capture(renderer, output, gltf, bim, kind, report)
             if args.generate_only:
@@ -379,6 +460,8 @@ def main():
                 inspect_taa(images, records, args.expect_missing_forward)
             elif kind == "ordering":
                 inspect_ordering(images, records)
+            elif kind == "diagnostic-ordering":
+                inspect_diagnostic_ordering(images, records)
             else:
                 inspect_diagnostics(images, records, scene_linear=kind.endswith("exr"))
             print(f"{kind}: Forward and Deferred overlay behavior verified", flush=True)

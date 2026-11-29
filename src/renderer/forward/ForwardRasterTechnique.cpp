@@ -12,6 +12,7 @@
 #include "Container/renderer/deferred/DeferredRasterDepthReadOnlyTransitionRecorder.h"
 #include "Container/renderer/deferred/DeferredRasterFrameGraphContext.h"
 #include "Container/renderer/deferred/DeferredRasterFrameState.h"
+#include "Container/renderer/deferred/DeferredRasterDebugOverlayRecorder.h"
 #include "Container/renderer/deferred/DeferredRasterFrustumCullPassPlanner.h"
 #include "Container/renderer/deferred/DeferredRasterFrustumCullPassRecorder.h"
 #include "Container/renderer/deferred/DeferredRasterPostProcess.h"
@@ -251,6 +252,18 @@ void registerForwardRasterPipelineRecipes(PipelineRegistry &registry) {
                          {"spv_shaders/surface_normals.vert.spv",
                           "spv_shaders/surface_normals.geom.spv",
                           "spv_shaders/surface_normals.frag.spv"}, "surface-normal");
+  registerGraphicsRecipe(kGeometryDebugOit,
+                         {"spv_shaders/geometry_debug.vert.spv",
+                          "spv_shaders/geometry_debug_oit.frag.spv"}, kGeometryDebugOit);
+  for (const auto *pipeline : {kNormalValidationOit, kNormalValidationOitFrontCull, kNormalValidationOitNoCull}) {
+    registerGraphicsRecipe(pipeline, {"spv_shaders/normal_validation.vert.spv",
+                                      "spv_shaders/normal_validation.geom.spv",
+                                      "spv_shaders/normal_validation_oit.frag.spv"}, kNormalValidationOit);
+  }
+  registerGraphicsRecipe(kSurfaceNormalOit,
+                         {"spv_shaders/surface_normals.vert.spv",
+                          "spv_shaders/surface_normals.geom.spv",
+                          "spv_shaders/surface_normals_oit.frag.spv"}, kSurfaceNormalOit);
   // The triangle wireframe aliases use the device-selected native or fallback
   // stages. These recipes describe overlays with a fixed set of stages.
   for (const auto pipeline : {ForwardRasterPipelineId::BimPointCloudDepth,

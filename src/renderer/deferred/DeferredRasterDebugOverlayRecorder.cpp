@@ -23,6 +23,14 @@ namespace {
   return inputs.plan != nullptr && inputs.debugOverlay != nullptr;
 }
 
+void bindOitDescriptorSet(VkCommandBuffer cmd, VkPipelineLayout layout,
+                          VkDescriptorSet oitSet) {
+  if (layout != VK_NULL_HANDLE && oitSet != VK_NULL_HANDLE) {
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 1, 1,
+                            &oitSet, 0, nullptr);
+  }
+}
+
 [[nodiscard]] VkPipeline choosePipeline(VkPipeline preferred,
                                         VkPipeline fallback) {
   return preferred != VK_NULL_HANDLE ? preferred : fallback;
@@ -210,7 +218,8 @@ void bindWireframePipeline(VkCommandBuffer cmd, VkPipeline pipeline,
 
 [[nodiscard]] bool recordNormalValidationSource(
     VkCommandBuffer cmd, const DeferredDebugOverlaySourcePlan &sourcePlan,
-    const DeferredDebugOverlayRecordInputs &inputs) {
+    const DeferredDebugOverlayRecordInputs &inputs,
+    NormalValidationDrawRange range) {
   if (inputs.normalValidationPushConstants == nullptr ||
       !bindGeometryIfReady(cmd, sourceGeometry(inputs, sourcePlan.source),
                            inputs.normalValidationLayout)) {
@@ -224,18 +233,21 @@ void bindWireframePipeline(VkCommandBuffer cmd, VkPipeline pipeline,
   for (uint32_t routeIndex = 0u; routeIndex < sourcePlan.routeCount;
        ++routeIndex) {
     const DeferredDebugOverlayRoute &route = sourcePlan.routes[routeIndex];
+    const auto *opaqueCommands = range == NormalValidationDrawRange::Transparent
+        ? nullptr : route.opaqueCommands;
+    const auto *transparentCommands = range == NormalValidationDrawRange::Opaque
+        ? nullptr : route.transparentCommands;
     const VkPipeline pipeline =
         pipelineForDeferredDebugOverlay(route.pipeline, inputs.pipelines);
-    if (!hasPairCommands(route) || pipeline == VK_NULL_HANDLE) {
+    if ((!hasDrawCommands(opaqueCommands) && !hasDrawCommands(transparentCommands)) ||
+        pipeline == VK_NULL_HANDLE) {
       continue;
     }
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     inputs.debugOverlay->recordNormalValidation(
         cmd, inputs.normalValidationLayout,
-        route.opaqueCommands != nullptr ? *route.opaqueCommands
-                                        : emptyDrawCommands,
-        route.transparentCommands != nullptr ? *route.transparentCommands
-                                             : emptyDrawCommands,
+        opaqueCommands != nullptr ? *opaqueCommands : emptyDrawCommands,
+        transparentCommands != nullptr ? *transparentCommands : emptyDrawCommands,
         route.normalValidationFaceFlags, inputs.normalValidationSettings,
         pushConstants);
     recorded = true;
@@ -312,11 +324,13 @@ bool recordDeferredDebugOverlayObjectNormalCommands(
 }
 
 bool recordDeferredDebugOverlayGeometryCommands(
-    VkCommandBuffer cmd, const DeferredDebugOverlayRecordInputs &inputs) {
+    VkCommandBuffer cmd, const DeferredDebugOverlayRecordInputs &inputs,
+    VkDescriptorSet oitSet) {
   if (!hasRequiredInputs(inputs)) {
     return false;
   }
 
+  bindOitDescriptorSet(cmd, inputs.sceneLayout, oitSet);
   bool recorded = false;
   for (uint32_t sourceIndex = 0u;
        sourceIndex < inputs.plan->geometryOverlaySourceCount; ++sourceIndex) {
@@ -328,26 +342,30 @@ bool recordDeferredDebugOverlayGeometryCommands(
 }
 
 bool recordDeferredDebugOverlayNormalValidationCommands(
-    VkCommandBuffer cmd, const DeferredDebugOverlayRecordInputs &inputs) {
+    VkCommandBuffer cmd, const DeferredDebugOverlayRecordInputs &inputs,
+    NormalValidationDrawRange range, VkDescriptorSet oitSet) {
   if (!hasRequiredInputs(inputs)) {
     return false;
   }
 
+  bindOitDescriptorSet(cmd, inputs.normalValidationLayout, oitSet);
   bool recorded = false;
   for (uint32_t sourceIndex = 0u;
        sourceIndex < inputs.plan->normalValidationSourceCount; ++sourceIndex) {
     recorded |= recordNormalValidationSource(
-        cmd, inputs.plan->normalValidationSources[sourceIndex], inputs);
+        cmd, inputs.plan->normalValidationSources[sourceIndex], inputs, range);
   }
   return recorded;
 }
 
 bool recordDeferredDebugOverlaySurfaceNormalCommands(
-    VkCommandBuffer cmd, const DeferredDebugOverlayRecordInputs &inputs) {
+    VkCommandBuffer cmd, const DeferredDebugOverlayRecordInputs &inputs,
+    VkDescriptorSet oitSet) {
   if (!hasRequiredInputs(inputs)) {
     return false;
   }
 
+  bindOitDescriptorSet(cmd, inputs.surfaceNormalLayout, oitSet);
   bool recorded = false;
   for (uint32_t sourceIndex = 0u;
        sourceIndex < inputs.plan->surfaceNormalSourceCount; ++sourceIndex) {
@@ -364,10 +382,7 @@ bool recordDeferredDebugOverlayWireframeOverlayCommands(
     return false;
   }
 
-  if (oitSet != VK_NULL_HANDLE) {
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                            inputs.wireframeLayout, 1, 1, &oitSet, 0, nullptr);
-  }
+  bindOitDescriptorSet(cmd, inputs.wireframeLayout, oitSet);
 
   bool recorded = false;
   for (uint32_t sourceIndex = 0u;
