@@ -22,12 +22,14 @@ import argparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+from io import BytesIO
 import json
 import math
 import os
 from pathlib import Path
 import re
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -43,6 +45,7 @@ ERROR_PATTERN = re.compile(
     r"VUID-|SYNC-HAZARD|\[error\]|\[critical\]|\bValidation Error\b|\bException\b",
     re.IGNORECASE,
 )
+PNG_END_CHUNK = b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"
 LIMITATIONS = [
     "PNG readback and file encoding serialize samples and perturb GPU duty cycle; no FPS/throughput claim.",
     "GPU pass timestamps describe previous completed work, whereas DDGI counters describe the current submission.",
@@ -96,6 +99,65 @@ def repository_path(value):
 
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def read_capture_telemetry(path):
+    try:
+        telemetry = json.loads(path.read_bytes())
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{path}: {error}") from error
+    if not isinstance(telemetry, dict):
+        raise ValueError(f"{path}: expected a capture telemetry object")
+    return telemetry
+
+
+def validate_png_capture(png, telemetry, *, source):
+    try:
+        from PIL import Image
+    except ImportError as error:
+        raise ValueError(f"{png}: Pillow is required to validate PNG captures (install pillow)") from error
+
+    if not isinstance(telemetry, dict):
+        raise ValueError(f"{png}: expected a capture telemetry object")
+    resolution = telemetry.get("resolution")
+    build = telemetry.get("build")
+    if (not isinstance(resolution, list) or len(resolution) != 2 or
+            any(type(size) is not int or size <= 0 for size in resolution) or
+            not isinstance(build, dict) or not build):
+        raise ValueError(f"{png}: capture telemetry requires a valid resolution and build")
+    width, height = resolution
+
+    try:
+        image_bytes = png.read_bytes()
+        with Image.open(BytesIO(image_bytes), formats=("PNG",)) as image:
+            if image.size != (width, height):
+                raise ValueError(f"PNG resolution {image.size} does not match telemetry {(width, height)}")
+            image.verify()
+        # Pillow's PNG verification stops before checking the IEND checksum.
+        if not image_bytes.endswith(PNG_END_CHUNK):
+            raise ValueError("missing or invalid PNG end chunk")
+        with Image.open(BytesIO(image_bytes), formats=("PNG",)) as image:
+            image.load()
+    except (OSError, SyntaxError, ValueError, EOFError, struct.error, Image.DecompressionBombError) as error:
+        raise ValueError(f"{png}: {error}") from error
+
+    sidecar = Path(f"{png}.capture.json")
+    try:
+        sidecar_bytes = sidecar.read_bytes()
+        metadata = json.loads(sidecar_bytes)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{sidecar}: {error}") from error
+    if not isinstance(metadata, dict):
+        raise ValueError(f"{sidecar}: expected a capture metadata object")
+    expected = {"schemaVersion": 1, "width": width, "height": height, "source": source,
+                "includesUi": False, "displayMode": 0, "colorSpace": "sRGB", "build": build}
+    for key, value in expected.items():
+        actual = metadata.get(key)
+        if type(actual) is not type(value) or actual != value:
+            raise ValueError(f"{sidecar}: {key} expected {value!r}, got {actual!r}")
+
+    return {"image": str(png), "imageSha256": hashlib.sha256(image_bytes).hexdigest(),
+            "sidecar": str(sidecar), "sidecarSha256": hashlib.sha256(sidecar_bytes).hexdigest()}
 
 
 def sweep_frame_bound(budget):
@@ -362,11 +424,12 @@ def capture(case, config, exe, scene, output, environment, timeout):
     paths = list(paths_for(case, config, output))
     for _, png, telemetry in paths:
         png.unlink(missing_ok=True)
+        Path(f"{png}.capture.json").unlink(missing_ok=True)
         telemetry.unlink(missing_ok=True)
     record = {"name": case.name, "mode": case.mode, "repeat": case.repeat + 1,
               "technique": case.technique, "command": command,
               "commandLine": subprocess.list2cmdline(command), "cwd": str(exe.parent),
-              "log": str(output / f"{case.name}.log"), "frames": [], "failures": []}
+              "log": str(output / f"{case.name}.log"), "frames": [], "artifacts": [], "failures": []}
     started = time.monotonic()
     try:
         run = subprocess.run(command, cwd=exe.parent, env=environment, capture_output=True,
@@ -384,11 +447,12 @@ def capture(case, config, exe, scene, output, environment, timeout):
     record["validationErrors"] = [line for line in log.splitlines() if ERROR_PATTERN.search(line)]
     if record["returnCode"] != 0 or record["validationErrors"]:
         record["failures"].append("renderer failed or logged validation/runtime errors")
-    for frame, png, telemetry in paths:
+    for frame, png, telemetry_path in paths:
         try:
-            with png.open("rb") as stream:
-                require(stream.read(8) == b"\x89PNG\r\n\x1a\n", f"missing/invalid PNG {png}")
-            record["frames"].append(compact_frame(frame, json.loads(telemetry.read_text(encoding="utf-8"))))
+            telemetry = read_capture_telemetry(telemetry_path)
+            artifact = validate_png_capture(png, telemetry, source="window")
+            record["frames"].append(compact_frame(frame, telemetry))
+            record["artifacts"].append({"frame": frame, "telemetry": str(telemetry_path), **artifact})
         except (OSError, ValueError, KeyError, TypeError, AssertionError) as error:
             record["failures"].append(f"frame {frame}: {error}")
     if len(record["frames"]) == len(paths):

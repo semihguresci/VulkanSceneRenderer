@@ -20,7 +20,7 @@ from device_matrix_capabilities import match_capture_device, parse_vulkaninfo, s
 from device_matrix_correctness import run_correctness
 from device_matrix_ctest import CPU_TESTS, DEVICE_UUID_ENV, GPU_TESTS, SPIRV_TESTS, run_registered_tests
 from device_matrix_timing import run_timing
-from run_performance import Config, ERROR_PATTERN, validate_config
+from run_performance import Config, ERROR_PATTERN, read_capture_telemetry, validate_config, validate_png_capture
 
 
 REPO = Path(__file__).resolve().parents[3]
@@ -125,10 +125,11 @@ def probe_renderer(exe, scene, output, environment, validated, execute):
     if validated and 'Inserted device layer "VK_LAYER_KHRONOS_validation"' not in log:
         raise RuntimeError(f"The loader did not confirm Khronos device validation. See {result['log']}")
     path = image.with_suffix(".telemetry.json")
-    telemetry = json.loads(path.read_bytes())
-    if telemetry["validationEnabled"] is not validated or not image.is_file():
-        raise ValueError("The startup capture did not confirm the requested validation state")
-    result.update(telemetry=str(path), build=telemetry["build"], ddgi=telemetry["ddgi"])
+    telemetry = read_capture_telemetry(path)
+    if telemetry.get("validationEnabled") is not validated:
+        raise ValueError(f"{path}: the startup capture did not confirm the requested validation state")
+    capture = validate_png_capture(image, telemetry, source="viewport")
+    result.update(telemetry=str(path), build=telemetry["build"], ddgi=telemetry["ddgi"], capture=capture)
     return result, telemetry
 
 
