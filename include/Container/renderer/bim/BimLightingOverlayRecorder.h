@@ -22,6 +22,8 @@ inline constexpr char kBimSectionCapHatchOitPipeline[] = "bim-section-cap-hatch-
 inline constexpr char kBimIssueMarkerOitPipeline[] = "bim-issue-marker-oit";
 inline constexpr char kBimDepthWireframeOitPipeline[] = "bim-depth-wireframe-oit";
 inline constexpr char kBimDepthWireframeOitFrontCullPipeline[] = "bim-depth-wireframe-oit-front-cull";
+inline constexpr char kBimNoDepthWireframeOitPipeline[] = "bim-no-depth-wireframe-oit";
+inline constexpr char kBimNoDepthWireframeOitFrontCullPipeline[] = "bim-no-depth-wireframe-oit-front-cull";
 inline constexpr char kBimPointHighlightOitPipeline[] = "bim-point-highlight-oit";
 inline constexpr char kBimCurveStrokeHighlightOitPipeline[] = "bim-curve-stroke-highlight-oit";
 inline constexpr char kBimPointSelectionOitPipeline[] = "bim-point-selection-oit";
@@ -178,7 +180,7 @@ void recordBimXrayClashOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,
 void recordRasterEditorDiagnostics(VkCommandBuffer cmd, const FrameRecordParams &p,
                                    const DeferredDebugOverlayRecordInputs &inputs,
                                    VkDescriptorSet oitSet);
-[[nodiscard]] bool recordDepthTestedWireframeOitOverlay(
+[[nodiscard]] bool recordWireframeOitOverlay(
     VkCommandBuffer cmd, const FrameRecordParams &p,
     const DeferredDebugOverlayRecordInputs &inputs, bool depthTest,
     VkDescriptorSet oitSet);

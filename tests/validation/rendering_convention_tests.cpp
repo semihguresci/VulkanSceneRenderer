@@ -895,7 +895,7 @@ TEST(RenderingConventionTests, DeferredRasterDebugOverlaysUsePlanner) {
   EXPECT_TRUE(contains(overlayRouting,
                        "recordDeferredDebugOverlaySurfaceNormalCommands"));
   const size_t sortedWireframe =
-      lightingBlock.find("!recordDepthTestedWireframeOitOverlay(");
+      lightingBlock.find("!recordWireframeOitOverlay(");
   const size_t directWireframe =
       lightingBlock.find("recordDeferredDebugOverlayWireframeOverlayCommands(");
   ASSERT_NE(sortedWireframe, std::string::npos);

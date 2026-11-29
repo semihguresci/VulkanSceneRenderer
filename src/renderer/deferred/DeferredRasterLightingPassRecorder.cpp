@@ -702,8 +702,8 @@ void DeferredRasterLightingPassRecorder::record(
     bimOverlays.nativeOitSet = deferredRasterDescriptorSet(p, DeferredRasterDescriptorSetId::Oit);
   recordRasterEditorDiagnostics(cmd, p, debugOverlayRecordInputs, bimOverlays.nativeOitSet);
   if (lightingState.wireframeOverlayMode && !presentsBimTechnicalLines(p) &&
-      !recordDepthTestedWireframeOitOverlay(cmd, p, debugOverlayRecordInputs,
-                                          wireframeSettings.depthTest, bimOverlays.nativeOitSet)) {
+      !recordWireframeOitOverlay(cmd, p, debugOverlayRecordInputs,
+                                 wireframeSettings.depthTest, bimOverlays.nativeOitSet)) {
     (void)recordDeferredDebugOverlayWireframeOverlayCommands(
         cmd, debugOverlayRecordInputs);
   }

@@ -652,6 +652,17 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
   recordSortedOverlay(issueMarkerOit, issueMarkerStyle, markerGeometry,
                       bim.coordinationIssueMarkerDrawCommands, false);
 
+  BimLightingOverlayFrameStyleState clashMarkerStyle{
+      .enabled = markers.clashMarkersEnabled && !presentsBimXrayClash(p),
+      .depthTest = markers.depthTest && markers.clashDepthTest,
+      .color = markers.clashColor,
+      .opacity = markers.clashOpacity,
+      .lineWidth = markers.clashLineWidth};
+  const auto clashMarkerOit = sortedOverlayPipeline(
+      clashMarkerStyle, markerGeometry, bim.coordinationClashMarkerDrawCommands, kBimIssueMarkerOitPipeline);
+  recordSortedOverlay(clashMarkerOit, clashMarkerStyle, markerGeometry,
+                      bim.coordinationClashMarkerDrawCommands, false);
+
   const auto *bimHoverDraws = bim.draws.hoveredDrawCommands;
   const BimLightingOverlayFrameStyleState bimHoverStyle{
       .enabled = true, .color = kHoverColor, .opacity = kMeshHoverOpacity,
@@ -749,6 +760,7 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
   floorPlanStyle.enabled = floorPlanStyle.enabled && floorPlanOit == VK_NULL_HANDLE &&
       !bimFloorPlanUsesPresentationOverlay(p.runtime.activeTechnique, displayMode, floorPlan.depthTest);
   issueMarkerStyle.enabled = issueMarkerStyle.enabled && issueMarkerOit == VK_NULL_HANDLE;
+  clashMarkerStyle.enabled = clashMarkerStyle.enabled && clashMarkerOit == VK_NULL_HANDLE;
   const BimLightingOverlayFrameRecordInputs overlay{
     .bimGeometryReady = hasBimPrimitiveFramePassGeometry(primitiveGeometry),
     .framebufferExtent = inputs.extent,
@@ -764,11 +776,7 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
                .lineWidth = curveStyle.lineWidth},
     .floorPlan = floorPlanStyle,
     .coordinationIssueMarkers = issueMarkerStyle,
-    .coordinationClashMarkers = {.enabled = markers.clashMarkersEnabled && !presentsBimXrayClash(p),
-                                 .depthTest = markers.depthTest && markers.clashDepthTest,
-                                 .color = markers.clashColor,
-                                 .opacity = markers.clashOpacity,
-                                 .lineWidth = markers.clashLineWidth},
+    .coordinationClashMarkers = clashMarkerStyle,
     .sectionPlaneVisual = planeStyle,
     .draws = {.points = overlayDrawLists(bim.pointDraws),
               .curves = overlayDrawLists(bim.curveDraws),
@@ -1019,23 +1027,31 @@ void recordRasterEditorDiagnostics(VkCommandBuffer cmd, const FrameRecordParams 
       cmd, sortNormalLines ? sorted : inputs, sortNormalLines ? oitSet : VK_NULL_HANDLE);
 }
 
-bool recordDepthTestedWireframeOitOverlay(
+bool recordWireframeOitOverlay(
     VkCommandBuffer cmd, const FrameRecordParams &p,
     const DeferredDebugOverlayRecordInputs &inputs, bool depthTest,
     VkDescriptorSet oitSet) {
-  if (!depthTest || !canSortRasterDisplayOverlays(p, oitSet)) {
+  if (!canSortRasterDisplayOverlays(p, oitSet)) {
     return false;
   }
 
   auto sorted = inputs;
   sorted.wireframeLayout = p.pipelineLayout(RenderTechniqueId::ForwardRaster, kBimNativeOitLayout);
-  sorted.pipelines.wireframeDepth = p.pipelineHandle(RenderTechniqueId::ForwardRaster,
-                                                     kBimDepthWireframeOitPipeline);
-  sorted.pipelines.wireframeDepthFrontCull = p.pipelineHandle(RenderTechniqueId::ForwardRaster,
-                                                              kBimDepthWireframeOitFrontCullPipeline);
-  if (sorted.wireframeLayout == VK_NULL_HANDLE || sorted.pipelines.wireframeDepth == VK_NULL_HANDLE ||
-      sorted.pipelines.wireframeDepthFrontCull == VK_NULL_HANDLE) {
+  const auto pipeline = p.pipelineHandle(
+      RenderTechniqueId::ForwardRaster,
+      depthTest ? kBimDepthWireframeOitPipeline : kBimNoDepthWireframeOitPipeline);
+  const auto frontCull = p.pipelineHandle(
+      RenderTechniqueId::ForwardRaster,
+      depthTest ? kBimDepthWireframeOitFrontCullPipeline : kBimNoDepthWireframeOitFrontCullPipeline);
+  if (sorted.wireframeLayout == VK_NULL_HANDLE || pipeline == VK_NULL_HANDLE || frontCull == VK_NULL_HANDLE) {
     return false;
+  }
+  if (depthTest) {
+    sorted.pipelines.wireframeDepth = pipeline;
+    sorted.pipelines.wireframeDepthFrontCull = frontCull;
+  } else {
+    sorted.pipelines.wireframeNoDepth = pipeline;
+    sorted.pipelines.wireframeNoDepthFrontCull = frontCull;
   }
   return recordDeferredDebugOverlayWireframeOverlayCommands(cmd, sorted, oitSet);
 }
