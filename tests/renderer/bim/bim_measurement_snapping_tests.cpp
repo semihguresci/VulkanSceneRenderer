@@ -1,6 +1,8 @@
 #include "Container/geometry/GltfModelLoader.h"
 #include "Container/geometry/IfcTessellatedLoader.h"
+#include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/MeasurementSurfaceTopology.h"
 #include "Container/renderer/bim/ViewportMeasurementAngle.h"
 #include "Container/renderer/bim/ViewportMeasurementUnits.h"
 #include "Container/utility/GltfSceneInstancing.h"
@@ -11,6 +13,7 @@
 #include <array>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <filesystem>
 #include <limits>
 #include <numbers>
@@ -593,6 +596,115 @@ TEST(BimMeasurementSnappingTests, ImportedIfcMillimetreRulerUsesMappedPlacements
     triangles.push_back(std::move(triangle));
   }
   VerifyImportedRuler(triangles, *model.semanticUnitContext->metersPerImportedUnit);
+}
+
+TEST(BimMeasurementSnappingTests, ImportedIfcSurfacesRetainTopologyAcrossMaterialAndCache) {
+  using namespace container::renderer;
+  const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto directory = std::filesystem::temp_directory_path() /
+      ("container-measurement-surface-" + std::to_string(nonce));
+  struct RemoveCache {
+    std::filesystem::path directory;
+    ~RemoveCache() {
+      std::error_code error;
+      std::filesystem::remove_all(directory, error);
+    }
+  } cleanup{directory};
+  const auto prepare = [&] {
+    return BimManager::prepareScene(RulerFixture("surface-shells.ifc").string(),
+        kRulerImportScale, {}, {}, {}, {}, true, directory);
+  };
+  const auto cold = prepare();
+  const auto warm = prepare();
+  using container::util::DerivedAssetCacheStatus;
+  EXPECT_EQ(cold.derivedCache.status, DerivedAssetCacheStatus::Miss);
+  EXPECT_EQ(warm.derivedCache.status, DerivedAssetCacheStatus::Hit);
+  EXPECT_GT(warm.derivedCache.bytesRead, 0u);
+  EXPECT_EQ(cold.model.indices, warm.model.indices);
+  ASSERT_FALSE(cold.model.topologyVertexIds.empty());
+  EXPECT_EQ(cold.model.topologyVertexIds, warm.model.topologyVertexIds);
+
+  struct ExpectedSurface {
+    std::string_view name;
+    size_t drawRows;
+    size_t faces;
+    size_t loops;
+  };
+  const std::array expected{
+      ExpectedSurface{"Colored Box A", 2, 12, 0},
+      ExpectedSurface{"Colored Box B", 2, 12, 0},
+      ExpectedSurface{"Missing Face Box", 1, 10, 1},
+      ExpectedSurface{"Open Frame", 1, 8, 2},
+      ExpectedSurface{"Extruded Box", 1, 12, 0},
+      ExpectedSurface{"Faceted BRep Box", 1, 12, 0}};
+  std::array<uint32_t, 2> mappedOccurrenceIds{};
+  std::array<std::vector<MeasurementSurfaceTriangle>, 2> mappedBoxes;
+  for (const auto* prepared : {&cold, &warm}) {
+    ASSERT_EQ(prepared->model.elements.size(), 8u);
+    for (const auto &surface : expected) {
+      SCOPED_TRACE(surface.name);
+      std::vector<MeasurementSurfaceTriangle> triangles;
+      size_t drawRows = 0;
+      uint32_t occurrenceId = 0;
+      for (const auto &element : prepared->model.elements) {
+        if (element.displayName != surface.name) continue;
+        if (drawRows == 0) occurrenceId = element.surfaceOccurrenceId;
+        EXPECT_EQ(element.surfaceOccurrenceId, occurrenceId);
+        ++drawRows;
+        const auto range = std::ranges::find(prepared->model.meshRanges, element.meshId,
+            &container::geometry::dotbim::MeshRange::meshId);
+        ASSERT_NE(range, prepared->model.meshRanges.end());
+        AppendMeasurementSurfaceTriangles(triangles, prepared->model.vertices,
+            prepared->model.indices, range->firstIndex, range->indexCount, range->firstIndex,
+            glm::dmat4(element.transform), prepared->model.indices,
+            prepared->model.topologyVertexIds);
+      }
+      ASSERT_EQ(drawRows, surface.drawRows);
+      ASSERT_EQ(triangles.size(), surface.faces);
+      const uint32_t faceId = triangles.front().id;
+      const glm::dvec3 centroid = (triangles.front().worldPositions[0] +
+          triangles.front().worldPositions[1] + triangles.front().worldPositions[2]) / 3.0;
+      const auto &corners = triangles.front().worldPositions;
+      const auto normal = glm::normalize(glm::cross(corners[1] - corners[0], corners[2] - corners[0]));
+      const auto hit = IntersectMeasurementTriangle(centroid + normal, -normal, corners,
+          glm::dmat4(1.0));
+      ASSERT_TRUE(hit);
+      EXPECT_NEAR(glm::length(hit->worldPosition - centroid), 0.0, 1.0e-10);
+      if (surface.drawRows == 2) {
+        EXPECT_NE(occurrenceId, 0u);
+        const size_t box = surface.name == "Colored Box A" ? 0u : 1u;
+        mappedOccurrenceIds[box] = occurrenceId;
+        mappedBoxes[box] = triangles;
+      }
+      const MeasurementSurfaceTopology topology(std::move(triangles));
+      const bool open = surface.loops != 0;
+      const auto selection = topology.pick(faceId, MeasurementSurfacePickMode::Shell,
+          open ? MeasurementSurfaceFilter::OpenOnly : MeasurementSurfaceFilter::ClosedOnly, 30.0);
+      EXPECT_EQ(selection.size(), surface.faces);
+      const auto report = topology.analyze(selection);
+      EXPECT_EQ(report.selectedComponents, 1u);
+      EXPECT_EQ(report.boundaryLoops, surface.loops);
+      EXPECT_EQ(report.sourceOpenComponents, open ? 1u : 0u);
+      EXPECT_EQ(report.sourceClosedComponents, open ? 0u : 1u);
+      EXPECT_EQ(report.sourceNonManifoldComponents, 0u);
+      EXPECT_TRUE(topology.pick(faceId, MeasurementSurfacePickMode::Triangle,
+          open ? MeasurementSurfaceFilter::ClosedOnly : MeasurementSurfaceFilter::OpenOnly,
+          30.0).empty());
+    }
+  }
+  EXPECT_NE(mappedOccurrenceIds[0], mappedOccurrenceIds[1]);
+  ASSERT_EQ(mappedBoxes[0].size(), mappedBoxes[1].size());
+  for (size_t i = 0; i < mappedBoxes[0].size(); ++i) {
+    EXPECT_EQ(mappedBoxes[0][i].id, mappedBoxes[1][i].id);
+    EXPECT_EQ(mappedBoxes[0][i].vertexIds, mappedBoxes[1][i].vertexIds);
+    for (size_t corner = 0; corner < 3; ++corner) {
+      const auto &a = mappedBoxes[0][i].worldPositions[corner];
+      const auto &b = mappedBoxes[1][i].worldPositions[corner];
+      EXPECT_NEAR(b.x, 6.0 + 2.0 * a.x, 1e-6);
+      EXPECT_NEAR(b.y, 1.0 + 0.5 * a.y, 1e-6);
+      EXPECT_NEAR(b.z, a.z, 1e-6);
+    }
+  }
 }
 
 } // namespace

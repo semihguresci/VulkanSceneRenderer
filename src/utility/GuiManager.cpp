@@ -5430,6 +5430,11 @@ namespace {
 using renderer::MeasurementSnapKind;
 using renderer::MeasurementUnitStatus;
 
+constexpr ImU32 kSurfaceSelectionFill = IM_COL32(58, 197, 211, 64);
+constexpr ImU32 kSurfaceBoundaryColor = IM_COL32(255, 180, 69, 255);
+constexpr ImU32 kSurfaceNonManifoldColor = IM_COL32(248, 80, 104, 255);
+constexpr ImU32 kSurfaceHoverColor = IM_COL32(229, 242, 255, 255);
+
 constexpr std::array kMeasurementSnaps{
     std::pair{MeasurementSnapKind::HitPoint, "Visible surface hit"},
     std::pair{MeasurementSnapKind::Vertex, "Mesh vertex"},
@@ -5511,6 +5516,8 @@ void DrawMeasurementPath(const renderer::ViewportRulerDistance &path, bool chain
 
 renderer::MeasurementSnapKind GuiManager::measureSnapMode() const {
   const auto mode = measurementDraftMode();
+  if (mode == MeasurementMode::SurfaceSelection)
+    return MeasurementSnapKind::HitPoint;
   if (mode == MeasurementMode::EdgeAngle)
     return MeasurementSnapKind::Edge;
   if (mode == MeasurementMode::FaceAngle)
@@ -5520,6 +5527,22 @@ renderer::MeasurementSnapKind GuiManager::measureSnapMode() const {
 
 float GuiManager::measureSnapRadiusPixels() const {
   return measureSnapRadiusPixels_;
+}
+
+bool GuiManager::measurementSelectsSurfaces() const {
+  return measurementDraftMode() == MeasurementMode::SurfaceSelection;
+}
+
+const SurfaceSelectionControls &GuiManager::surfaceSelectionControls() const {
+  return surfaceSelectionControls_;
+}
+
+std::optional<SurfaceSelectionAction> GuiManager::consumeSurfaceSelectionAction() {
+  return std::exchange(surfaceSelectionAction_, std::nullopt);
+}
+
+void GuiManager::setSurfaceSelectionSummary(SurfaceSelectionSummary summary) {
+  surfaceSelectionSummary_ = summary;
 }
 
 void GuiManager::setMeasurementSceneScale(
@@ -5561,6 +5584,7 @@ std::string GuiManager::measurementAnchorLabel(MeasurementMode mode, size_t inde
   case MeasurementMode::PointAngle: return std::array{"A", "B (vertex)", "C"}[index];
   case MeasurementMode::EdgeAngle: return index == 0 ? "Edge A" : "Edge B";
   case MeasurementMode::FaceAngle: return index == 0 ? "Face A" : "Face B";
+  case MeasurementMode::SurfaceSelection: return "Face";
   }
   return {};
 }
@@ -5576,8 +5600,9 @@ const char *GuiManager::measurementAngleDescription(MeasurementMode mode) {
 
 bool GuiManager::canPlaceMeasurementPoint() const {
   const auto mode = measurementDraftMode();
-  return measurementMovingAnchor_ || mode == MeasurementMode::Chained ||
-         measurementPoints_.size() < measurementMinimumPointCount(mode);
+  return mode != MeasurementMode::SurfaceSelection &&
+         (measurementMovingAnchor_ || mode == MeasurementMode::Chained ||
+          measurementPoints_.size() < measurementMinimumPointCount(mode));
 }
 
 bool GuiManager::setMeasurementAnchor(MeasurementAnchor anchor,
@@ -5679,7 +5704,8 @@ std::string GuiManager::angleValueLabel(double radians) {
 
 bool GuiManager::finishMeasurement() {
   const auto mode = measurementDraftMode();
-  if (measurementMovingAnchor_ || measurementPoints_.size() < measurementMinimumPointCount(mode))
+  if (mode == MeasurementMode::SurfaceSelection || measurementMovingAnchor_ ||
+      measurementPoints_.size() < measurementMinimumPointCount(mode))
     return false;
   renderer::MeasurementScale scale;
   MeasurementResult result;
@@ -5756,6 +5782,72 @@ void GuiManager::resetMeasurements() {
   savedMeasurements_.clear();
   selectedMeasurement_.reset();
   nextMeasurementId_ = 1;
+  surfaceSelectionAction_.reset();
+  surfaceSelectionSummary_ = {};
+}
+
+void GuiManager::drawSurfaceSelectionControls(bool active) {
+  using renderer::MeasurementSurfaceFilter;
+  using renderer::MeasurementSurfacePickMode;
+  constexpr ImGuiTableFlags actionsFlags = ImGuiTableFlags_SizingStretchSame;
+  if (active)
+    ImGui::TextDisabled("Click a visible mesh face");
+
+  int pickMode = static_cast<int>(surfaceSelectionControls_.mode);
+  if (ImGui::Combo("Pick mode", &pickMode, "Triangle\0Connected patch\0Connected shell\0"))
+    surfaceSelectionControls_.mode = static_cast<MeasurementSurfacePickMode>(pickMode);
+  int filter = static_cast<int>(surfaceSelectionControls_.filter);
+  if (ImGui::Combo("Shell filter", &filter, "All\0Open only\0Closed only\0"))
+    surfaceSelectionControls_.filter = static_cast<MeasurementSurfaceFilter>(filter);
+  ShowItemTooltip("Filter by the complete source shell containing the picked face.");
+  int operation = static_cast<int>(surfaceSelectionControls_.operation);
+  if (ImGui::Combo("Operation", &operation, "Replace\0Add\0Remove\0"))
+    surfaceSelectionControls_.operation = static_cast<SurfaceSelectionOperation>(operation);
+  constexpr double minCrease = 0.0, maxCrease = 180.0;
+  ImGui::SliderScalar("Crease angle", ImGuiDataType_Double, &surfaceSelectionControls_.creaseDegrees,
+                      &minCrease, &maxCrease, "%.1f deg", ImGuiSliderFlags_AlwaysClamp);
+  ShowItemTooltip("Maximum angle between adjacent faces for Connected patch and Grow.");
+
+  const auto &summary = surfaceSelectionSummary_;
+  if (ImGui::BeginTable("##SurfaceActions", 2, actionsFlags)) {
+    const auto drawAction = [&](const char *label, SurfaceSelectionAction action, bool disabled,
+                                const char *help) {
+      ImGui::TableNextColumn();
+      ImGui::BeginDisabled(disabled);
+      if (ImGui::Button(label, {-FLT_MIN, 0.0f}))
+        surfaceSelectionAction_ = action;
+      ImGui::EndDisabled();
+      ShowItemTooltip(help, ImGuiHoveredFlags_AllowWhenDisabled);
+    };
+    drawAction("Grow", SurfaceSelectionAction::Grow, summary.faces == 0,
+               "Add one neighboring ring within the crease angle.");
+    drawAction("Shrink", SurfaceSelectionAction::Shrink, summary.faces == 0,
+               "Remove one boundary ring. A closed selection has no boundary ring.");
+    drawAction("Clear", SurfaceSelectionAction::Clear, summary.occurrences == 0,
+               "Clear the selection. Undo restores it.");
+    drawAction("Undo", SurfaceSelectionAction::Undo, !summary.canUndo,
+               "Restore the previous selection (Backspace in the viewport).");
+    ImGui::EndTable();
+  }
+
+  ImGui::SeparatorText("Selected surface");
+  ImGui::TextWrapped("Faces  %zu  |  Occurrences  %zu", summary.faces, summary.occurrences);
+  ImGui::TextWrapped("Connected components  %zu", summary.connectedComponents);
+  ImGui::TextWrapped("Open %zu  |  Closed %zu  |  Non-manifold %zu", summary.openComponents,
+                     summary.closedComponents, summary.nonManifoldComponents);
+  ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSurfaceBoundaryColor), "Boundary loops  %zu", summary.boundaryLoops);
+  ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSurfaceBoundaryColor), "Boundary edges  %zu", summary.boundaryEdges);
+  ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSurfaceNonManifoldColor), "Non-manifold edges  %zu", summary.nonManifoldEdges);
+
+  ImGui::SeparatorText("Source shells");
+  ImGui::TextWrapped("Open %zu  |  Closed %zu  |  Non-manifold %zu", summary.openSourceComponents,
+                     summary.closedSourceComponents, summary.nonManifoldSourceComponents);
+  if (ImGui::CollapsingHeader("Surface selection rules")) {
+    ImGui::TextWrapped("Connected patch follows shared edges within the crease angle. Connected shell follows the full source component.");
+    ImGui::TextWrapped("Exact seam copies can connect within the same source shell. Separate touching pieces and instances keep their identities.");
+    ImGui::TextWrapped("Gold edges outline the selected surface. Red edges mark non-manifold junctions touched by the selection. "
+                       "The highlight shows all selected faces, including faces behind other geometry.");
+  }
 }
 
 void GuiManager::drawMeasurementAnchors() {
@@ -5860,12 +5952,19 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
   int modeIndex = static_cast<int>(measurementDraftMode());
   ImGui::BeginDisabled(!measurementPoints_.empty() || measurementEditingIndex_.has_value());
   if (ImGui::Combo("Measurement type", &modeIndex,
-                   "Two-point ruler\0Chained ruler\0Three-point angle\0Edge angle\0Face angle\0")) {
+                   "Two-point ruler\0Chained ruler\0Three-point angle\0Edge angle\0Face angle\0Surface selection\0")) {
     measurementMode_ = static_cast<MeasurementMode>(modeIndex);
     measurementCandidate_.reset();
   }
   ImGui::EndDisabled();
   const auto mode = measurementDraftMode();
+  if (mode == MeasurementMode::SurfaceSelection) {
+    drawSurfaceSelectionControls(active);
+    ImGui::End();
+    if (!measurementsVisible_ && active)
+      measurementToolChange_ = ViewportTool::Select;
+    return;
+  }
   const bool angle = isAngleMeasurement(mode);
   if (angle) {
     ImGui::TextWrapped("%s", measurementAngleDescription(mode));
@@ -6047,6 +6146,130 @@ void GuiManager::drawMeasurementResults() {
 
 }
 
+void GuiManager::drawSurfaceSelectionOverlay(
+    const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection, ViewportTool tool,
+    std::span<const std::array<glm::dvec3, 3>> triangles,
+    std::span<const std::array<glm::dvec3, 2>> boundaryEdges,
+    std::span<const std::array<glm::dvec3, 2>> nonManifoldEdges,
+    const std::optional<std::array<glm::dvec3, 3>> &hover) const {
+  if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() ||
+      tool != ViewportTool::Measure || !measurementSelectsSurfaces() ||
+      clipBounds.size.x <= 0.0f || clipBounds.size.y <= 0.0f)
+    return;
+
+  auto *viewport = ImGui::GetMainViewport();
+  const glm::dvec2 viewportPixels(viewport->Size.x, viewport->Size.y);
+  const auto screenPoint = [&](glm::dvec2 pixels) {
+    return ImVec2{viewport->Pos.x + static_cast<float>(pixels.x),
+                  viewport->Pos.y + static_cast<float>(pixels.y)};
+  };
+  const ImVec2 min{clipBounds.position.x, clipBounds.position.y};
+  const ImVec2 max{min.x + clipBounds.size.x, min.y + clipBounds.size.y};
+  ImDrawList *draw = ImGui::GetBackgroundDrawList(viewport);
+  draw->PushClipRect(min, max, true);
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  const auto savedFlags = draw->Flags;
+  draw->Flags &= ~ImDrawListFlags_AntiAliasedFill;
+
+  const auto fillTriangle = [&](const std::array<glm::dvec3, 3> &triangle, ImU32 color) {
+    // A convex triangle clipped by the six Vulkan clip planes has at most nine
+    // corners. Clip before dividing by W so near-plane crossings stay bounded.
+    constexpr size_t maxCorners = 9;
+    std::array<glm::dvec4, maxCorners> polygon;
+    size_t count = triangle.size();
+    bool needsClipping = false;
+    for (size_t i = 0; i < count; ++i) {
+      const auto clip = viewProjection * glm::dvec4(triangle[i], 1.0);
+      if (!std::isfinite(clip.x) || !std::isfinite(clip.y) ||
+          !std::isfinite(clip.z) || !std::isfinite(clip.w))
+        return;
+      polygon[i] = clip;
+      needsClipping |= std::abs(clip.x) > clip.w || std::abs(clip.y) > clip.w ||
+                       clip.z < 0.0 || clip.z > clip.w;
+    }
+    const auto planeDistance = [](glm::dvec4 point, size_t plane) {
+      if (plane < 4) {
+        const double component = point[plane / 2];
+        return point.w + (plane % 2 == 0 ? component : -component);
+      }
+      return plane == 4 ? point.z : point.w - point.z;
+    };
+    for (size_t plane = 0; needsClipping && plane < 6; ++plane) {
+      std::array<glm::dvec4, maxCorners> clipped;
+      size_t nextCount = 0;
+      auto previous = polygon[count - 1];
+      double previousDistance = planeDistance(previous, plane);
+      if (!std::isfinite(previousDistance))
+        return;
+      for (size_t i = 0; i < count; ++i) {
+        const auto current = polygon[i];
+        const double distance = planeDistance(current, plane);
+        if (!std::isfinite(distance))
+          return;
+        if ((previousDistance < 0.0 && distance > 0.0) ||
+            (previousDistance > 0.0 && distance < 0.0)) {
+          clipped[nextCount++] = glm::mix(previous, current, previousDistance / (previousDistance - distance));
+        }
+        if (distance >= 0.0)
+          clipped[nextCount++] = current;
+        previous = current;
+        previousDistance = distance;
+      }
+      if (nextCount < 3)
+        return;
+      std::copy_n(clipped.begin(), nextCount, polygon.begin());
+      count = nextCount;
+    }
+
+    std::array<ImVec2, maxCorners> projected;
+    for (size_t i = 0; i < count; ++i) {
+      if (polygon[i].w <= 0.0)
+        return;
+      const auto ndc = glm::clamp(glm::dvec2(polygon[i]) / polygon[i].w, -1.0, 1.0);
+      // ImGui uses top-left pixels, matching a negative-height Vulkan viewport.
+      projected[i] = screenPoint((glm::dvec2(0.5) + glm::dvec2(0.5, -0.5) * ndc) * viewportPixels);
+    }
+    float area = 0.0f;
+    const ImVec2 origin = projected[0];
+    for (size_t i = 1; i + 1 < count; ++i) {
+      const auto a = projected[i], b = projected[i + 1];
+      area += (a.x - origin.x) * (b.y - origin.y) - (a.y - origin.y) * (b.x - origin.x);
+    }
+    if (area == 0.0f)
+      return;
+    if (area < 0.0f)
+      std::reverse(projected.begin(), projected.begin() + count);
+    draw->AddConvexPolyFilled(projected.data(), static_cast<int>(count), color);
+  };
+
+  // Do not stroke the tessellation's internal edges. A shared diagonal should
+  // read as one selected surface, with its boundary shown independently.
+  for (const auto &triangle : triangles)
+    fillTriangle(triangle, kSurfaceSelectionFill);
+  if (hover)
+    fillTriangle(*hover, IM_COL32(159, 211, 252, 70));
+  draw->Flags = savedFlags | ImDrawListFlags_AntiAliasedLines;
+  const auto stroke = [&](glm::dvec3 a, glm::dvec3 b, ImU32 color, float width) {
+    const auto segment = renderer::ProjectMeasurementSegment(viewProjection, viewportPixels, a, b);
+    if (!segment)
+      return;
+    const auto start = screenPoint((*segment)[0].screenPixels);
+    const auto end = screenPoint((*segment)[1].screenPixels);
+    draw->AddLine(start, end, IM_COL32(11, 18, 24, 230), (width + 2.0f) * dpi);
+    draw->AddLine(start, end, color, width * dpi);
+  };
+  if (hover) {
+    for (size_t i = 0; i < hover->size(); ++i)
+      stroke((*hover)[i], (*hover)[(i + 1) % hover->size()], kSurfaceHoverColor, 1.75f);
+  }
+  for (const auto &edge : boundaryEdges)
+    stroke(edge[0], edge[1], kSurfaceBoundaryColor, 2.1f);
+  for (const auto &edge : nonManifoldEdges)
+    stroke(edge[0], edge[1], kSurfaceNonManifoldColor, 2.6f);
+  draw->Flags = savedFlags;
+  draw->PopClipRect();
+}
+
 void GuiManager::drawAngleMeasurementOverlay(
     const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection,
     std::span<const MeasurementCandidate> points, MeasurementMode mode,
@@ -6226,7 +6449,7 @@ void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
                                         ViewportTool tool) const {
   if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() ||
       clipBounds.size.x <= 0.0f || clipBounds.size.y <= 0.0f ||
-      (!measurementsVisible_ && tool != ViewportTool::Measure))
+      measurementSelectsSurfaces() || (!measurementsVisible_ && tool != ViewportTool::Measure))
     return;
   const SavedMeasurement *saved = nullptr;
   if (tool != ViewportTool::Measure && measurementPoints_.empty() && !measurementEditingIndex_ &&

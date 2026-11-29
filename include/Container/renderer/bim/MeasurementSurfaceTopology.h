@@ -1,0 +1,87 @@
+#pragma once
+
+#include <glm/vec3.hpp>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <vector>
+
+namespace container::renderer {
+
+// One occurrence's unmodified source triangle after its world transform.
+// Vertex IDs are source indices or explicit shared indices from the importer.
+struct MeasurementSurfaceTriangle {
+  uint32_t id{};
+  std::array<uint32_t, 3> vertexIds{};
+  std::array<glm::dvec3, 3> worldPositions{};
+};
+
+enum class MeasurementSurfacePickMode { Triangle, Patch, Shell };
+enum class MeasurementSurfaceFilter { All, OpenOnly, ClosedOnly };
+
+struct MeasurementSurfaceReport {
+  size_t selectedFaces{};
+  size_t selectedComponents{};
+  size_t boundaryLoops{};
+  size_t selectedOpenComponents{};
+  size_t selectedClosedComponents{};
+  size_t selectedNonManifoldComponents{};
+  size_t sourceOpenComponents{};
+  size_t sourceClosedComponents{};
+  size_t sourceNonManifoldComponents{};
+  std::vector<std::array<glm::dvec3, 2>> boundaryEdges;
+  // Every touched source edge with more than two incident triangles.
+  std::vector<std::array<glm::dvec3, 2>> nonManifoldEdges;
+};
+
+// Topology is local to one occurrence. Seam repair pairs only a unique pair of
+// exact, oppositely directed boundary edges inside an indexed component. A
+// closed component has two faces per edge; this does not certify solid validity.
+class MeasurementSurfaceTopology {
+public:
+  explicit MeasurementSurfaceTopology(std::vector<MeasurementSurfaceTriangle> triangles);
+
+  [[nodiscard]] const MeasurementSurfaceTriangle *triangle(uint32_t id) const;
+
+  // Filters describe the source component, even when picking just one face.
+  // Patch and grow cross a two-face edge only within the world-space crease.
+  // Pick, grow and shrink return sorted, unique source triangle IDs.
+  [[nodiscard]] std::vector<uint32_t> pick(uint32_t seed, MeasurementSurfacePickMode mode,
+                                           MeasurementSurfaceFilter filter,
+                                           double creaseDegrees) const;
+  [[nodiscard]] std::vector<uint32_t> grow(std::span<const uint32_t> faces,
+                                           double creaseDegrees) const;
+  [[nodiscard]] std::vector<uint32_t> shrink(std::span<const uint32_t> faces) const;
+  [[nodiscard]] MeasurementSurfaceReport analyze(std::span<const uint32_t> faces) const;
+
+private:
+  enum class ComponentKind : uint8_t { Closed, Open, NonManifold };
+
+  struct Edge {
+    size_t firstFace{};
+    size_t faceCount{};
+    std::array<size_t, 2> vertices{};
+    size_t corner{};
+  };
+
+  [[nodiscard]] std::optional<size_t> faceIndex(uint32_t id) const;
+  [[nodiscard]] std::vector<size_t> faceIndices(std::span<const uint32_t> ids) const;
+  [[nodiscard]] std::vector<uint32_t> faceIds(std::vector<size_t> indices) const;
+  [[nodiscard]] std::span<const size_t> incidentFaces(const Edge &edge) const;
+  [[nodiscard]] std::array<glm::dvec3, 2> worldSegment(const Edge &edge) const;
+  [[nodiscard]] bool allowsCrease(size_t from, size_t to, double cosine) const;
+  [[nodiscard]] static ComponentKind edgeComponentKind(size_t faceCount);
+
+  std::vector<MeasurementSurfaceTriangle> triangles_;
+  std::vector<glm::dvec3> normals_;
+  std::vector<std::array<size_t, 3>> triangleEdges_;
+  std::vector<Edge> edges_;
+  std::vector<size_t> edgeFaces_;
+  std::vector<size_t> sourceComponents_;
+  std::vector<ComponentKind> sourceKinds_;
+};
+
+} // namespace container::renderer

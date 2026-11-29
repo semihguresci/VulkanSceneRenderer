@@ -1,4 +1,6 @@
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/geometry/Vertex.h"
+#include "Container/renderer/bim/MeasurementSurfaceTopology.h"
 #include "Container/renderer/bim/ViewportMeasurementAngle.h"
 
 #include <glm/geometric.hpp>
@@ -12,6 +14,46 @@
 #include <utility>
 
 namespace container::renderer {
+
+void AppendMeasurementSurfaceTriangles(
+    std::vector<MeasurementSurfaceTriangle> &triangles,
+    std::span<const container::geometry::Vertex> vertices,
+    std::span<const uint32_t> indices, uint32_t drawFirstIndex, uint32_t indexCount,
+    uint32_t sourceFirstIndex, const glm::dmat4 &worldFromLocal,
+    std::span<const uint32_t> sourceIndices,
+    std::span<const uint32_t> topologyVertexIds) {
+  if (drawFirstIndex >= indices.size() || sourceFirstIndex >= sourceIndices.size())
+    return;
+  const size_t count = std::min({size_t(indexCount), indices.size() - drawFirstIndex,
+                                 sourceIndices.size() - sourceFirstIndex});
+  for (size_t offset = 0; offset + 2 < count; offset += 3) {
+    MeasurementSurfaceTriangle triangle{};
+    triangle.id = static_cast<uint32_t>(sourceFirstIndex + offset);
+    bool valid = true;
+    for (size_t corner = 0; corner < 3; ++corner) {
+      const uint32_t drawVertex = indices[drawFirstIndex + offset + corner];
+      if (drawVertex >= vertices.size()) {
+        valid = false;
+        break;
+      }
+      const uint32_t sourceVertex = sourceIndices[sourceFirstIndex + offset + corner];
+      triangle.vertexIds[corner] = sourceVertex;
+      if (sourceVertex < topologyVertexIds.size() &&
+          topologyVertexIds[sourceVertex] != std::numeric_limits<uint32_t>::max())
+        triangle.vertexIds[corner] = topologyVertexIds[sourceVertex];
+      const glm::dvec3 position(worldFromLocal *
+          glm::dvec4(glm::dvec3(vertices[drawVertex].position), 1.0));
+      if (!std::isfinite(position.x) || !std::isfinite(position.y) ||
+          !std::isfinite(position.z)) {
+        valid = false;
+        break;
+      }
+      triangle.worldPositions[corner] = position;
+    }
+    if (valid) triangles.push_back(triangle);
+  }
+}
+
 namespace {
 
 constexpr float kRadiansToDegrees = 57.29577951308232f;

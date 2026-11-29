@@ -11,7 +11,13 @@
 #include <string>
 #include <vector>
 
+namespace container::geometry {
+struct Vertex;
+}
+
 namespace container::renderer {
+
+struct MeasurementSurfaceTriangle;
 
 enum class BimSnapKind : uint32_t {
   None,
@@ -86,6 +92,7 @@ struct MeasurementSurfaceHit {
   glm::dvec3 worldPosition{0.0};
   double distance{std::numeric_limits<double>::infinity()};
   glm::dvec3 barycentric{0.0};
+  uint32_t firstIndex{std::numeric_limits<uint32_t>::max()};
 };
 
 struct MeasurementSnapPoint {
@@ -120,6 +127,16 @@ struct MeasurementPickRay {
     const std::array<glm::dvec3, 3> &localTriangle,
     const glm::dmat4 &worldFromLocal,
     MeasurementTriangleCullMode cullMode = MeasurementTriangleCullMode::None);
+
+// Draw geometry may contain pose-expanded indices. Its corresponding source
+// range provides stable face IDs and glTF connectivity independently of pose.
+void AppendMeasurementSurfaceTriangles(
+    std::vector<MeasurementSurfaceTriangle> &triangles,
+    std::span<const container::geometry::Vertex> vertices,
+    std::span<const uint32_t> indices, uint32_t drawFirstIndex, uint32_t indexCount,
+    uint32_t sourceFirstIndex, const glm::dmat4 &worldFromLocal,
+    std::span<const uint32_t> sourceIndices,
+    std::span<const uint32_t> topologyVertexIds = {});
 
 [[nodiscard]] std::optional<MeasurementProjectedPoint> ProjectMeasurementPoint(
     const glm::dmat4 &viewProjection, glm::dvec2 viewportPixels,

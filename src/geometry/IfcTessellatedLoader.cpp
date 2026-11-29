@@ -1874,7 +1874,27 @@ private:
   struct TriangleVertices {
     std::array<glm::vec3, 3> positions{};
     std::optional<std::array<glm::vec3, 3>> normals;
+    std::array<uint32_t, 3> sourceVertexIds{};
   };
+  // Reuse construction/validation topology within a single manufactured shell
+  // or extrusion region. The caller owns the scope and the global ID counter
+  // for the representation so separate components never share handles.
+  static void assignSurfaceVertexIds(
+      std::span<TriangleVertices> triangles,
+      std::map<std::array<float, 3>, uint32_t> &vertices,
+      uint32_t &nextVertexId) {
+    for (auto &triangle : triangles) {
+      for (size_t corner = 0; corner < 3; ++corner) {
+        const auto &p = triangle.positions[corner];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+          continue;
+        auto [vertex, inserted] = vertices.try_emplace(
+            std::array{p.x, p.y, p.z}, nextVertexId);
+        if (inserted) ++nextVertexId;
+        triangle.sourceVertexIds[corner] = vertex->second;
+      }
+    }
+  }
   using AxisIndex = glm::vec3::length_type;
 
   static glm::vec3 safeNormal(const glm::vec3 &a, const glm::vec3 &b,
@@ -3941,6 +3961,10 @@ private:
         argAt(faceSet, 3) && argAt(faceSet, 3)->kind == StepValue::Kind::List;
     if (hasPnIndex && pnIndex.size() != asList(argAt(faceSet, 3)).size())
       return {};
+    // Earcut only uses the authored loop points. Recover the corresponding
+    // indexed handle within this face, retaining ambiguity as an unshared
+    // vertex if different handles name the same position.
+    std::map<std::array<float, 3>, uint32_t> faceVertexIds;
     auto readLoop = [&](const StepValue *value) -> std::vector<glm::vec3> {
       std::vector<glm::vec3> loop;
       const auto indices = readPositiveIndexList(value);
@@ -3954,7 +3978,14 @@ private:
         }
         if (index == 0 || index > points.size())
           return {};
-        loop.push_back(points[index - 1u]);
+        const auto &point = points[index - 1u];
+        if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+            !std::isfinite(point.z))
+          return {};
+        loop.push_back(point);
+        auto [found, inserted] = faceVertexIds.try_emplace(
+            std::array{point.x, point.y, point.z}, index);
+        if (!inserted && found->second != index) found->second = 0;
       }
       return loop;
     };
@@ -3973,6 +4004,7 @@ private:
       if (!face || (face->type != "IFCINDEXEDPOLYGONALFACE" &&
                     face->type != "IFCINDEXEDPOLYGONALFACEWITHVOIDS"))
         return {};
+      faceVertexIds.clear();
       std::vector<std::vector<glm::vec3>> loops{readLoop(argAt(*face, 0))};
       if (face->type == "IFCINDEXEDPOLYGONALFACEWITHVOIDS")
         for (const auto &inner : asList(argAt(*face, 1)))
@@ -3980,6 +4012,13 @@ private:
       auto triangles = triangulatePlanarLoops(std::move(loops));
       if (!triangles)
         return {};
+      for (auto &triangle : *triangles) {
+        for (size_t corner = 0; corner < 3; ++corner) {
+          const auto &p = triangle.positions[corner];
+          const auto id = faceVertexIds.find({p.x, p.y, p.z});
+          if (id != faceVertexIds.end()) triangle.sourceVertexIds[corner] = id->second;
+        }
+      }
       const auto color = colorIt != faceColorsByFaceSet_.end() &&
                                  faceIndex < colorIt->second.size()
                              ? colorIt->second[faceIndex]
@@ -3993,8 +4032,10 @@ private:
       ++faceIndex;
     }
     std::vector<MeshGroup> result;
+    std::unordered_map<uint32_t, uint32_t> sourceVertexMap;
     for (const auto &[_, group] : groups)
-      if (auto mesh = appendTriangleMesh(group.triangles, group.color))
+      if (auto mesh = appendTriangleMesh(group.triangles, group.color, std::nullopt,
+                                         &sourceVertexMap))
         result.push_back(*mesh);
     return result;
   }
@@ -5062,6 +5103,7 @@ private:
     std::vector<manifold::Manifold> solids;
     const auto angle = advanced ? projectPlaneAngleScale() : std::nullopt;
     size_t triangleCount = 0, edgeSampleCount = 0;
+    uint32_t nextShellVertexId = 1;
     for (size_t shellIndex = 0; shellIndex < shells.size(); ++shellIndex) {
       const uint32_t shellRef = shells[shellIndex];
       const auto *shell = entity(shellRef);
@@ -5074,6 +5116,7 @@ private:
           faces.size() != asList(argAt(*shell, 0)).size())
         return fail("Invalid or excessive faces in shell #" +
                     std::to_string(shellRef));
+      std::map<std::array<float, 3>, uint32_t> shellVertexIds;
       BrepEdgeFeatureMap edgeFeatures;
       if (advanced) {
         std::string error;
@@ -5417,6 +5460,9 @@ private:
           triangles = triangulatePlanarLoops(std::move(loops));
         if (!triangles || (triangleCount += triangles->size()) > 1000000)
           return faceFail("Invalid face loops or excessive triangulation");
+        // The manifold validation below uses the same exact shell-local
+        // positions and admits only one connected watertight component.
+        assignSurfaceVertexIds(*triangles, shellVertexIds, nextShellVertexId);
         shellTriangles.insert(shellTriangles.end(), triangles->begin(),
                               triangles->end());
         const auto color = styleColorByItem_.contains(faceRef)
@@ -5496,8 +5542,10 @@ private:
       }
     }
     std::vector<MeshGroup> result;
+    std::unordered_map<uint32_t, uint32_t> sourceVertexMap;
     for (const auto &[_, group] : groups)
-      if (auto mesh = appendTriangleMesh(group.triangles, group.color))
+      if (auto mesh = appendTriangleMesh(group.triangles, group.color, std::nullopt,
+                                         &sourceVertexMap))
         result.push_back(*mesh);
     return result;
   }
@@ -5505,7 +5553,8 @@ private:
   std::optional<MeshGroup>
   appendTriangleMesh(std::span<const TriangleVertices> triangles,
                      glm::vec4 color,
-                     std::optional<glm::vec3> sharedApex = std::nullopt) {
+                     std::optional<glm::vec3> sharedApex = std::nullopt,
+                     std::unordered_map<uint32_t, uint32_t> *sourceVertexMap = nullptr) {
     if (triangles.empty()) {
       return std::nullopt;
     }
@@ -5546,6 +5595,16 @@ private:
         const auto tangent = safeTangent(positions[0], positions[1], n);
         model_.vertices.push_back(makeVertex(positions[i], n, tangent));
         model_.indices.push_back(index);
+        if (sourceVertexMap && triangle.sourceVertexIds[i] != 0) {
+          const auto [representative, first] =
+              sourceVertexMap->try_emplace(triangle.sourceVertexIds[i], index);
+          if (!first) {
+            if (index >= model_.topologyVertexIds.size())
+              model_.topologyVertexIds.resize(size_t(index) + 1,
+                                              std::numeric_limits<uint32_t>::max());
+            model_.topologyVertexIds[index] = representative->second;
+          }
+        }
       }
 
       for (const auto &position : positions) {
@@ -5642,6 +5701,7 @@ private:
     }
 
     std::vector<MeshGroup> meshGroups;
+    std::unordered_map<uint32_t, uint32_t> sourceVertexMap;
     for (const auto &[_, group] : groups) {
       if (group.triangles.empty()) {
         continue;
@@ -5663,10 +5723,10 @@ private:
         if (!valid) {
           continue;
         }
-        triangles.push_back({positions});
+        triangles.push_back({positions, std::nullopt, triangle.indices});
       }
 
-      auto meshGroup = appendTriangleMesh(triangles, group.color);
+      auto meshGroup = appendTriangleMesh(triangles, group.color, std::nullopt, &sourceVertexMap);
       if (!meshGroup.has_value()) {
         continue;
       }
@@ -6428,8 +6488,10 @@ private:
       return glm::vec3(placement * glm::vec4(point, 1));
     };
     std::vector<TriangleVertices> triangles;
+    uint32_t nextRegionVertexId = 1;
     for (size_t component = 0; component < regions.size(); ++component) {
       checkCancellation();
+      const size_t firstTriangle = triangles.size();
       auto &region = regions[component];
       for (const auto &cap : caps[component]) {
         std::array<glm::vec3, 3> base{}, end{};
@@ -6465,12 +6527,18 @@ private:
           triangles.push_back({{a, c, d}});
         }
       }
+      // Caps and walls are made from the same validated, disjoint profile
+      // region. Keep their shared vertices despite different render normals.
+      std::map<std::array<float, 3>, uint32_t> regionVertexIds;
+      assignSurfaceVertexIds(std::span(triangles).subspan(firstTriangle),
+                             regionVertexIds, nextRegionVertexId);
     }
 
     const glm::vec4 color = styleColorByItem_.contains(solid.id)
                                 ? styleColorByItem_.at(solid.id)
                                 : defaultColor();
-    auto group = appendTriangleMesh(triangles, color);
+    std::unordered_map<uint32_t, uint32_t> sourceVertexMap;
+    auto group = appendTriangleMesh(triangles, color, std::nullopt, &sourceVertexMap);
     if (!group)
       return fail(profileDescription(*profileRef) + "extrusion produced nonfinite or collapsed triangles");
     if (regions.size() == 1 && regions.front().loops.size() == 1) {
@@ -8006,6 +8074,7 @@ private:
                                 ? std::span(instance.contextualGroup, 1)
                                 : std::span<const MeshGroup>(
                                       groupsByItem_.at(instance.geometryId));
+        const uint32_t surfaceOccurrence = groups.size() > 1 ? nextSurfaceOccurrenceId_++ : 0;
         for (const auto &group : groups) {
           if (voided && !instance.contextualGroup &&
               group.geometryKind == dotbim::GeometryKind::Mesh)
@@ -8013,6 +8082,7 @@ private:
           container::geometry::dotbim::Element element{};
           element.meshId = group.meshId;
           element.geometryKind = group.geometryKind;
+          element.surfaceOccurrenceId = surfaceOccurrence;
           element.hasAuthoredCurveWidth = group.hasAuthoredCurveWidth;
           element.transform = unitTransform * placement * instance.transform;
           element.color = group.geometryKind == dotbim::GeometryKind::Curves
@@ -8196,8 +8266,26 @@ private:
     compactRanges(model_.meshRanges);
     compactRanges(model_.nativeCurveRanges);
     compactRanges(model_.nativePointRanges);
+    // The source representative can live in a discarded range. Use the
+    // first remaining render vertex in that topology class as its identity.
+    std::vector<uint32_t> topologyIds;
+    if (!model_.topologyVertexIds.empty()) {
+      std::unordered_map<uint32_t, uint32_t> remainingRepresentatives;
+      for (size_t original = 0; original < model_.topologyVertexIds.size(); ++original) {
+        if (original % 4096u == 0u) checkCancellation();
+        const uint32_t vertex = remap[original];
+        const uint32_t source = model_.topologyVertexIds[original];
+        if (vertex == missing || source == missing) continue;
+        const auto representative = remainingRepresentatives.try_emplace(
+            source, remap[source] != missing ? remap[source] : vertex).first;
+        if (representative->second == vertex) continue;
+        if (vertex >= topologyIds.size()) topologyIds.resize(size_t(vertex) + 1, missing);
+        topologyIds[vertex] = representative->second;
+      }
+    }
     model_.vertices = std::move(vertices);
     model_.indices = std::move(indices);
+    model_.topologyVertexIds = std::move(topologyIds);
   }
 
   void appendFallbackElements() {
@@ -8213,10 +8301,13 @@ private:
       if (groupIt == groupsByItem_.end()) {
         continue;
       }
+      const uint32_t surfaceOccurrence =
+          groupIt->second.size() > 1 ? nextSurfaceOccurrenceId_++ : 0;
       for (const auto &group : groupIt->second) {
         container::geometry::dotbim::Element element{};
         element.meshId = group.meshId;
         element.geometryKind = group.geometryKind;
+        element.surfaceOccurrenceId = surfaceOccurrence;
         element.hasAuthoredCurveWidth = group.hasAuthoredCurveWidth;
         element.transform = transform;
         element.color = group.color;
@@ -8236,6 +8327,7 @@ private:
   LengthUnitMetadata unitMetadata_{};
   float unitScale_{1.0f};
   uint32_t nextMeshId_{1};
+  uint32_t nextSurfaceOccurrenceId_{1};
   Model model_{};
   mutable std::unordered_map<uint32_t, glm::vec3> pointCache_{};
   mutable std::unordered_map<uint32_t, glm::vec3> directionCache_{};

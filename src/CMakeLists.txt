@@ -34,6 +34,7 @@ add_library(VulkanSceneRenderer_bim_ui_support
     renderer/bim/BimMeasurementSnapping.cpp
     renderer/bim/BimModelCompare.cpp
     renderer/bim/BimSunHours.cpp
+    renderer/bim/MeasurementSurfaceTopology.cpp
     renderer/bim/ViewportMeasurementAngle.cpp
     renderer/bim/ViewportMeasurementUnits.cpp
     utility/SolarPosition.cpp
