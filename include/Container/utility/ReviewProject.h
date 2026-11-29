@@ -148,8 +148,13 @@ struct ReviewProjectSourceInspection {
     const ReviewProjectSource &source, const std::filesystem::path &proposedPath = {},
     std::stop_token stop = {});
 
-[[nodiscard]] ReviewProject LoadReviewProject(const std::filesystem::path &path);
-void SaveReviewProject(const std::filesystem::path &path, const ReviewProject &project);
+// Output fingerprints cover the exact successfully read or published bytes.
+[[nodiscard]] ReviewProject LoadReviewProject(const std::filesystem::path &path,
+                                              ContentFingerprint *fileFingerprint = nullptr);
+void SaveReviewProject(const std::filesystem::path &path, const ReviewProject &project,
+                       ContentFingerprint *fileFingerprint = nullptr);
+// Use the same portable representation for in-memory dirty comparisons.
+[[nodiscard]] ContentFingerprint FingerprintReviewProject(const ReviewProject &project);
 
 [[nodiscard]] std::string_view ReviewMeasurementStatusLabel(ReviewMeasurementStatus status);
 [[nodiscard]] std::string ExportReviewMeasurementsCsv(std::span<const ReviewMeasurement> measurements);

@@ -235,6 +235,7 @@ void printCommandLineHelp() {
   --bim-model PATH              Additional BIM/IFC/USD/VDB model
   --review-project PATH         Open a saved review project
   --save-review-project PATH    Save the initial review to a project file
+  --review-recovery-dir PATH    Override the local review recovery directory
   --import-scale F              Model import scale
   --bim-import-scale F          Auxiliary model import scale
   --geometry-lod-error F        Maximum raster geometry LOD error in display pixels (0 disables)
@@ -954,6 +955,12 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     }
     if (arg == "--save-review-project") {
       config.saveReviewProjectPath = std::string(requireValue(argc, argv, i, arg));
+      continue;
+    }
+    if (arg == "--review-recovery-dir") {
+      config.reviewRecoveryDirectory = std::string(requireValue(argc, argv, i, arg));
+      if (config.reviewRecoveryDirectory.empty())
+        throw std::invalid_argument("--review-recovery-dir requires a directory");
       continue;
     }
     if (parseRasterEffectsOption(arg, i)) continue;

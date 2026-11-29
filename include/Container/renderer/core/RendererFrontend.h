@@ -97,6 +97,9 @@ struct LightReceiverEditRequest;
 enum class SurfaceSelectionAction;
 }
 namespace container::util {
+struct ReviewProject;
+struct ReviewProjectRecoveryBase;
+struct ReviewProjectRecoveryCandidate;
 struct ReviewProjectSelection;
 struct ReviewProjectSource;
 struct ReviewMeasurement;
@@ -279,6 +282,7 @@ public:
 
   // Shutdown: wait idle and release all Vulkan resources in dependency order.
   void shutdown();
+  void finishReviewRecovery(bool clean) noexcept;
 
   // Access debug state (allows the application to expose toggles if needed).
   DebugRenderState &debugState() { return debugState_; }
@@ -299,7 +303,10 @@ private:
   std::unique_ptr<ModelLoadState> modelLoad_;
   struct ReviewProjectSession;
   struct PreparedReviewProjectSource;
+  struct CapturedReviewProject;
+  struct ReviewRecoveryState;
   std::shared_ptr<ReviewProjectSession> reviewProject_;
+  std::shared_ptr<ReviewRecoveryState> reviewRecovery_;
   std::optional<std::array<uint64_t, 7>> reviewMeasurementObservationWitness_;
   struct SceneMergeHistory;
   struct SceneMergeBudget;
@@ -1304,7 +1311,22 @@ private:
   void processRenderSetupUi();
   void processReviewProjectUi();
   void openReviewProject(const std::filesystem::path& path);
+  void installReviewProjectSnapshot(container::util::ReviewProject project,
+                                    const std::filesystem::path& manualPath);
   void saveReviewProject(const std::filesystem::path& path);
+  [[nodiscard]] CapturedReviewProject captureReviewProjectSnapshot(bool forceRevalidation) const;
+  [[nodiscard]] container::util::ReviewProject captureReviewProjectRecoverySnapshot() const;
+  void initializeReviewRecovery();
+  bool offerRecoveryForUnavailableStartupProject(const std::filesystem::path& path,
+                                                 std::string_view error);
+  void beginReviewRecoveryContext(const container::util::ReviewProjectRecoveryBase& base,
+                                  const container::util::ReviewProjectRecoveryCandidate* recovered = nullptr);
+  void onReviewProjectManuallySaved(const container::util::ReviewProjectRecoveryBase& base,
+                                    const container::util::ReviewProject& saved);
+  void guardReviewRecoverySaveTarget(const std::filesystem::path& path) const;
+  void processReviewRecoveryUi();
+  void updateReviewRecovery(bool force = false);
+  void appendReviewRecoveryTelemetry(nlohmann::json&) const;
   void restoreReviewProjectView();
   void revalidateReviewMeasurements(std::vector<container::util::ReviewMeasurement>& measurements,
                                     bool forceMeshQuantities = true) const;

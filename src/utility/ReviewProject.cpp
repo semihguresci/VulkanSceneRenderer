@@ -586,7 +586,11 @@ void ValidateSaveTarget(const fs::path &target, const ReviewProject &project) {
   }
 }
 
-Json ReadDocument(const fs::path &path) {
+ContentFingerprint FingerprintBytes(std::string_view bytes) {
+  return FingerprintContent({reinterpret_cast<const unsigned char *>(bytes.data()), bytes.size()});
+}
+
+Json ReadDocument(const fs::path &path, ContentFingerprint *fingerprint) {
   std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) Invalid("the file could not be opened");
   const auto size = file.tellg();
@@ -595,6 +599,7 @@ Json ReadDocument(const fs::path &path) {
   file.seekg(0);
   if (!file.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) || file.peek() != std::char_traits<char>::eof())
     Invalid("the file could not be read completely");
+  if (fingerprint) *fingerprint = FingerprintBytes(bytes);
   std::array<std::unordered_set<std::string>, 12> keys;
   return Json::parse(bytes, [&](int depth, Json::parse_event_t event, Json &value) {
     if (depth < 0 || static_cast<size_t>(depth + 1) >= keys.size()) Invalid("unexpected project nesting");
@@ -606,6 +611,23 @@ Json ReadDocument(const fs::path &path) {
     }
     return true;
   });
+}
+
+std::string EncodeReviewProject(const ReviewProject &project, const fs::path &directory, int indent) {
+  ValidateProject(project);
+  Json sources = Json::array();
+  Json annotations = Json::array();
+  Json measurements = Json::array();
+  for (const auto &source : project.sources) sources.push_back(WriteSource(source, directory));
+  for (const auto &annotation : project.annotationPaths) annotations.push_back(StorePath(annotation, directory));
+  for (const auto &measurement : project.measurements) measurements.push_back(WriteMeasurement(measurement));
+  const Json root{{"format", kFormat}, {"version", kVersion}, {"sources", std::move(sources)},
+                  {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
+                  {"selection", project.selection ? WriteSelection(*project.selection) : Json(nullptr)},
+                  {"annotationPaths", std::move(annotations)}, {"measurements", std::move(measurements)}};
+  auto bytes = root.dump(indent) + '\n';
+  if (bytes.size() > kMaxProjectBytes) Invalid("the file exceeds the 32 MiB size limit");
+  return bytes;
 }
 
 std::optional<ContentFingerprint> ProbeFile(const fs::path &path, ReviewProjectSourceInspection &inspection,
@@ -700,10 +722,11 @@ ReviewProjectSourceInspection InspectReviewProjectSource(const ReviewProjectSour
   return inspection;
 }
 
-ReviewProject LoadReviewProject(const fs::path &path) {
+ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFingerprint) {
   const auto file = ProjectFile(path);
   try {
-    const auto root = ReadDocument(file);
+    ContentFingerprint observed;
+    const auto root = ReadDocument(file, fileFingerprint ? &observed : nullptr);
     if (!root.is_object()) Invalid("invalid manifest fields");
     const auto version = ReadUnsigned<uint32_t>(root.at("version"));
     if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kVersion)
@@ -730,30 +753,30 @@ ReviewProject LoadReviewProject(const fs::path &path) {
         project.measurements.push_back(ReadMeasurement(measurement, remainingAnchors, version));
     }
     ValidateProject(project, version == 2);
+    if (fileFingerprint) *fileFingerprint = std::move(observed);
     return project;
   } catch (const Json::exception &error) {
     Invalid(error.what());
   }
 }
 
-void SaveReviewProject(const fs::path &path, const ReviewProject &project) {
+void SaveReviewProject(const fs::path &path, const ReviewProject &project, ContentFingerprint *fileFingerprint) {
   const auto file = ProjectFile(path);
-  ValidateProject(project);
   ValidateSaveTarget(file, project);
   try {
-    Json sources = Json::array();
-    Json annotations = Json::array();
-    Json measurements = Json::array();
-    for (const auto &source : project.sources) sources.push_back(WriteSource(source, file.parent_path()));
-    for (const auto &annotation : project.annotationPaths) annotations.push_back(StorePath(annotation, file.parent_path()));
-    for (const auto &measurement : project.measurements) measurements.push_back(WriteMeasurement(measurement));
-    const Json root{{"format", kFormat}, {"version", kVersion}, {"sources", std::move(sources)},
-                    {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
-                    {"selection", project.selection ? WriteSelection(*project.selection) : Json(nullptr)},
-                    {"annotationPaths", std::move(annotations)}, {"measurements", std::move(measurements)}};
-    const auto bytes = root.dump(2) + '\n';
-    if (bytes.size() > kMaxProjectBytes) Invalid("the file exceeds the 32 MiB size limit");
+    const auto bytes = EncodeReviewProject(project, file.parent_path(), 2);
+    ContentFingerprint observed;
+    if (fileFingerprint) observed = FingerprintBytes(bytes);
     writeFileAtomically(file, bytes);
+    if (fileFingerprint) *fileFingerprint = std::move(observed);
+  } catch (const Json::exception &error) {
+    Invalid(error.what());
+  }
+}
+
+ContentFingerprint FingerprintReviewProject(const ReviewProject &project) {
+  try {
+    return FingerprintBytes(EncodeReviewProject(project, fs::current_path(), -1));
   } catch (const Json::exception &error) {
     Invalid(error.what());
   }

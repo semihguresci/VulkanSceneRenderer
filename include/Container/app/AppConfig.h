@@ -128,6 +128,7 @@ struct AppConfig {
   std::string bimModelPath{};
   std::string reviewProjectPath{};
   std::string saveReviewProjectPath{};
+  std::string reviewRecoveryDirectory{};
   float bimImportScale{1.0f};
   std::string vdbVolumePath{};
   std::vector<std::string> vdbAdditionalVolumePaths{};

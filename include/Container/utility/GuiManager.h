@@ -325,6 +325,37 @@ struct ReviewProjectUiState {
   std::vector<std::string> annotationReferences;
 };
 
+enum class ReviewRecoveryCommand { Inspect, Recover, Discard, Dismiss, Refresh };
+
+struct ReviewRecoveryRequest {
+  ReviewRecoveryCommand command{ReviewRecoveryCommand::Refresh};
+  std::string candidateId;
+};
+
+struct ReviewRecoveryCandidateRow {
+  std::string id;
+  std::string label;
+  std::string projectPath;
+  std::string timestamp;
+  std::string diagnostic;
+};
+
+struct ReviewRecoveryInspection {
+  std::string candidateId;
+  std::vector<std::string> sourceIssues;
+  std::string diagnostic;
+};
+
+struct ReviewRecoveryUiState {
+  std::vector<ReviewRecoveryCandidateRow> candidates;
+  std::optional<ReviewRecoveryInspection> inspection;
+  bool busy{};
+  bool offerOnStartup{};
+  bool dirty{};
+  bool recovered{};
+  std::string diagnostic;
+};
+
 enum class SceneNodeAuthoringAction { Rename, CreateEmpty, DeleteSubtree, DuplicateSubtree, MakeEditable };
 
 struct SceneNodeAuthoringRequest {
@@ -1036,6 +1067,10 @@ public:
   [[nodiscard]] std::optional<ReviewProjectRequest> consumeReviewProjectRequest() {
     return std::exchange(reviewProjectRequest_, std::nullopt);
   }
+  void setReviewRecoveryUiState(ReviewRecoveryUiState state);
+  [[nodiscard]] std::optional<ReviewRecoveryRequest> consumeReviewRecoveryRequest() {
+    return std::exchange(reviewRecoveryRequest_, std::nullopt);
+  }
   void setRenderSetupState(RenderSetupUiState state);
   [[nodiscard]] std::optional<RenderSetupRequest> consumeRenderSetupRequest() {
     return std::exchange(renderSetupRequest_, std::nullopt);
@@ -1701,6 +1736,10 @@ private:
   bool reviewProjectRelinkDialogRequested_{};
   std::string reviewProjectRelinkKey_, reviewProjectRelinkPathInput_, reviewProjectRelinkError_;
   std::optional<std::string> reviewProjectRelinkInspectedInput_{};
+  ReviewRecoveryUiState reviewRecoveryUiState_{};
+  std::optional<ReviewRecoveryRequest> reviewRecoveryRequest_{};
+  bool reviewRecoveryStartupPresented_{}, reviewRecoveryVisible_{}, reviewRecoveryFocus_{};
+  std::string selectedReviewRecoveryCandidate_, reviewRecoveryDiscardCandidate_;
   RenderSetupUiState renderSetupState_{};
   std::optional<RenderSetupRequest> renderSetupRequest_{};
   std::string renderSetupNameInput_{};
@@ -1898,6 +1937,8 @@ private:
   void openReviewProjectSources();
   void drawReviewProjectSources(const GuiPanelBounds &workArea);
   void drawReviewProjectRelinkDialog();
+  void openReviewRecoveryCenter(bool refresh = false);
+  void drawReviewRecoveryCenter(const GuiPanelBounds &workArea);
 
   void applyBimElevationDisplayIntent();
   void initializeVulkanBackend(RenderingPassHandle renderPass, uint32_t imageCount);

@@ -12,6 +12,7 @@
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/ReviewProject.h"
+#include "Container/utility/ReviewProjectRecovery.h"
 #include "Container/utility/SceneManager.h"
 #include "Container/utility/SwapChainManager.h"
 
@@ -239,6 +240,12 @@ struct RendererFrontend::ReviewProjectSession {
         unavailableAnnotations.push_back("Annotation file · " + util::pathToUtf8(annotation));
     }
   }
+};
+
+struct RendererFrontend::CapturedReviewProject {
+  util::ReviewProject project;
+  std::vector<ui::ReviewProjectSourceRow> rows;
+  bool unresolvedSelection{};
 };
 
 RendererFrontend::PreparedReviewProjectSource RendererFrontend::prepareReviewProjectSource(
@@ -601,9 +608,18 @@ void RendererFrontend::installReviewBimSource(PreparedReviewProjectSource& prepa
 }
 
 void RendererFrontend::openReviewProject(const std::filesystem::path& path) {
+  const auto manualPath = std::filesystem::absolute(path).lexically_normal();
+  util::ContentFingerprint fingerprint;
+  auto project = util::LoadReviewProject(manualPath, &fingerprint);
+  installReviewProjectSnapshot(std::move(project), manualPath);
+  beginReviewRecoveryContext({manualPath, std::move(fingerprint)});
+}
+
+void RendererFrontend::installReviewProjectSnapshot(util::ReviewProject project,
+                                                      const std::filesystem::path& manualPath) {
   auto incoming = std::make_shared<ReviewProjectSession>();
-  incoming->path = std::filesystem::absolute(path).lexically_normal();
-  incoming->project = util::LoadReviewProject(incoming->path);
+  incoming->path = manualPath;
+  incoming->project = std::move(project);
   if (!ui::bcf::ImportVisualizationInfo(incoming->project.viewpointStateXml))
     throw std::runtime_error("The project contains an invalid editor viewpoint.");
 
@@ -645,6 +661,7 @@ void RendererFrontend::openReviewProject(const std::filesystem::path& path) {
     }
   }
 
+  updateReviewRecovery(true);
   installReviewPrimarySource(primary ? &*primary : nullptr);
   reviewProject_ = std::move(incoming);
   if (primary) {
@@ -730,11 +747,9 @@ void RendererFrontend::restoreReviewProjectView() {
   if (selectedBim) selectBimObject(*selectedBim);
 }
 
-void RendererFrontend::saveReviewProject(const std::filesystem::path& path) {
+RendererFrontend::CapturedReviewProject RendererFrontend::captureReviewProjectSnapshot(bool forceRevalidation) const {
   if (reviewProject_ && reviewProject_->recoveryFailed)
     throw std::runtime_error("Reopen the project to recover its saved sources before saving.");
-  if (LowerExtension(path) != ".vsrproject")
-    throw std::runtime_error("Save the review project to a .vsrproject file.");
   auto project = reviewProject_ ? reviewProject_->project : util::ReviewProject{};
   auto rows = reviewProject_ ? reviewProject_->rows : std::vector<ui::ReviewProjectSourceRow>{};
   auto capture = [&](bool bim) {
@@ -751,7 +766,7 @@ void RendererFrontend::saveReviewProject(const std::filesystem::path& path) {
   if (!activeAuxiliaryModelPath_.empty() && subs_.bimManager && subs_.bimManager->hasScene()) capture(true);
   if (project.sources.empty()) throw std::runtime_error("Open a model before saving a review project.");
   if (subs_.guiManager) project.measurements = subs_.guiManager->measurementAnnotations();
-  revalidateReviewMeasurements(project.measurements);
+  if (forceRevalidation) revalidateReviewMeasurements(project.measurements);
 
   auto view = currentViewpointSnapshot();
   const auto bim = std::ranges::find(project.sources, SourceKind::BimModel, &ReviewProjectSource::kind);
@@ -785,15 +800,30 @@ void RendererFrontend::saveReviewProject(const std::filesystem::path& path) {
   project.viewpointStateXml = ui::bcf::ExportNativeViewpoint(view);
   if (!ui::bcf::ImportVisualizationInfo(project.viewpointStateXml))
     throw std::runtime_error("The current editor viewpoint cannot be represented in a project.");
-  util::SaveReviewProject(path, project);
+  return {std::move(project), std::move(rows), preserveUnresolvedSelection};
+}
+
+util::ReviewProject RendererFrontend::captureReviewProjectRecoverySnapshot() const {
+  return captureReviewProjectSnapshot(false).project;
+}
+
+void RendererFrontend::saveReviewProject(const std::filesystem::path& path) {
+  if (LowerExtension(path) != ".vsrproject")
+    throw std::runtime_error("Save the review project to a .vsrproject file.");
+  const auto output = std::filesystem::absolute(path).lexically_normal();
+  guardReviewRecoverySaveTarget(output);
+  auto captured = captureReviewProjectSnapshot(true);
+  util::ContentFingerprint fingerprint;
+  util::SaveReviewProject(output, captured.project, &fingerprint);
   if (!reviewProject_) reviewProject_ = std::make_shared<ReviewProjectSession>();
-  reviewProject_->project = std::move(project);
-  reviewProject_->rows = std::move(rows);
-  reviewProject_->path = std::filesystem::absolute(path).lexically_normal();
-  reviewProject_->unresolvedSelection = preserveUnresolvedSelection;
+  reviewProject_->project = std::move(captured.project);
+  reviewProject_->rows = std::move(captured.rows);
+  reviewProject_->path = output;
+  reviewProject_->unresolvedSelection = captured.unresolvedSelection;
   reviewProject_->refreshAnnotations();
   reviewProject_->diagnostic = "Saved review project.";
   if (subs_.guiManager) subs_.guiManager->updateMeasurementAnnotationObservations(reviewProject_->project.measurements);
+  onReviewProjectManuallySaved({output, std::move(fingerprint)}, reviewProject_->project);
 }
 
 void RendererFrontend::publishReviewProjectUi() {
@@ -816,6 +846,7 @@ void RendererFrontend::publishReviewProjectUi() {
 }
 
 void RendererFrontend::appendReviewProjectTelemetry(nlohmann::json& json) const {
+  appendReviewRecoveryTelemetry(json);
   if (!reviewProject_) return;
   const auto& project = *reviewProject_;
   const auto view = currentViewpointSnapshot();
@@ -857,6 +888,7 @@ void RendererFrontend::processReviewProjectUi() {
   if (!subs_.guiManager) return;
   auto& gui = *subs_.guiManager;
   refreshReviewMeasurementObservations();
+  processReviewRecoveryUi();
   if (const auto exportPath = gui.consumeMeasurementCsvExportRequest()) {
     try {
       exportReviewMeasurements(util::pathFromUtf8(*exportPath));

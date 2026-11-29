@@ -258,6 +258,7 @@ void Application::run() {
   initWindow();
   initVulkan();
   mainLoop();
+  if (renderer_) renderer_->finishReviewRecovery(true);
   cleanup();
 }
 

@@ -96,6 +96,23 @@ the saved selection. A changed source requires **Use as new revision** and keeps
 the original object reference marked for review. Save the project to keep the
 new source location or revision.
 
+### Recover unsaved reviews
+
+The editor periodically checkpoints unsaved review changes, including
+measurements, review annotations, camera and sections, to a local recovery
+directory. Manual project saves and source assets have their own files. A
+normal close with unsaved changes records a final checkpoint. A manual save
+retires that session's checkpoints.
+
+On restart, **Project Recovery** shows the newest complete checkpoint for
+each interrupted or unsaved session, with its timestamp. Choose **Inspect**
+to see changed or unavailable source files and the status of the last manual
+save. If a newer checkpoint was interrupted or damaged, the center shows the
+older complete checkpoint. **Recover** opens the checkpoint as unsaved work.
+Use **Save Project As** when the manual revision has changed or is unavailable.
+**Discard** removes the selected session's checkpoints. Reopen the center
+with **File → Project Recovery…**.
+
 ## Select and edit objects
 
 Open **Go to → Scene hierarchy**. Select a row to inspect it. The hierarchy's visibility, selectability and hoverability controls have different meanings; parent state can affect a child.
