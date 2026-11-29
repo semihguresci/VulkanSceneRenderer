@@ -14,6 +14,7 @@
 #include <glm/gtc/color_space.hpp>
 
 #include <algorithm>
+#include <array>
 
 namespace container::renderer {
 
@@ -68,6 +69,22 @@ rasterWireframeOitPipelines(const FrameRecordParams &p, bool depthTest, bool mul
          hasDrawCommands(draws.transparentSingleSidedDrawCommands) ||
          hasDrawCommands(draws.transparentWindingFlippedDrawCommands) ||
          hasDrawCommands(draws.transparentDoubleSidedDrawCommands);
+}
+
+template <typename HasDraws>
+[[nodiscard]] bool hasRasterOverlayDraws(const FrameRecordParams &p, HasDraws hasDraws) {
+  const auto technique = p.runtime.activeTechnique;
+  const auto geometryReady = [&](const char *set, const FrameSceneGeometry &geometry) {
+    return p.descriptorSet(technique, set) && geometry.vertexSlice.buffer && geometry.indexSlice.buffer &&
+           (technique != RenderTechniqueId::ForwardRaster || p.pushConstants.bindless);
+  };
+  return (geometryReady("scene-descriptor-set", p.scene) && hasDraws(p.draws)) ||
+         (geometryReady("bim-scene-descriptor-set", p.bim.scene) &&
+          (hasDraws(p.bim.draws) || hasDraws(p.bim.pointDraws) || hasDraws(p.bim.curveDraws)));
+}
+
+[[nodiscard]] bool drawsNormalValidationFill(const container::gpu::NormalValidationSettings &settings) {
+  return settings.showFaceFill && settings.faceAlpha > 0.001f;
 }
 
 [[nodiscard]] bool presentsBimXrayClash(const FrameRecordParams &p) {
@@ -1207,15 +1224,48 @@ bool hasMultisampleRasterWireframeOverlayDraws(const FrameRecordParams &p) {
       !p.pipelineHandle(technique, depthTest ? "wireframe-depth-front-cull" : "wireframe-no-depth-front-cull"))
     return false;
 
-  const auto geometryReady = [&](VkDescriptorSet set, const FrameSceneGeometry &geometry) {
-    return set && geometry.vertexSlice.buffer && geometry.indexSlice.buffer &&
-           (technique != RenderTechniqueId::ForwardRaster || p.pushConstants.bindless);
+  return hasRasterOverlayDraws(p, hasWireframeTriangleDraws);
+}
+
+bool hasMultisampleRasterEditorDiagnosticDraws(const FrameRecordParams &p) {
+  const auto technique = p.runtime.activeTechnique;
+  const auto &normalValidation = p.debug.normalValidation;
+  const auto oitSet = p.descriptorSet(technique, "oit-descriptor-set");
+  if ((!p.debug.geometryOverlay && !normalValidation.enabled) || p.debug.fullWireframe() ||
+      (technique != RenderTechniqueId::ForwardRaster && technique != RenderTechniqueId::DeferredRaster) ||
+      (technique == RenderTechniqueId::ForwardRaster && !p.pushConstants.wireframe) ||
+      !canSortRasterDisplayOverlays(p, oitSet))
+    return false;
+
+  const auto pipelineReady = [&](const char *name) {
+    return p.pipelineHandle(technique, name) != VK_NULL_HANDLE;
   };
-  return (geometryReady(p.descriptorSet(technique, "scene-descriptor-set"), p.scene) &&
-          hasWireframeTriangleDraws(p.draws)) ||
-         (geometryReady(p.descriptorSet(technique, "bim-scene-descriptor-set"), p.bim.scene) &&
-          (hasWireframeTriangleDraws(p.bim.draws) || hasWireframeTriangleDraws(p.bim.pointDraws) ||
-           hasWireframeTriangleDraws(p.bim.curveDraws)));
+  const auto oitLayoutReady = [&](const char *name) {
+    return p.pipelineLayout(RenderTechniqueId::ForwardRaster, name) != VK_NULL_HANDLE;
+  };
+  if (p.debug.geometryOverlay &&
+      (!p.pushConstants.bindless || !pipelineReady("geometry-debug") ||
+       !pipelineReady(kGeometryDebugOitMsaa) || !oitLayoutReady(kGeometryDebugOit)))
+    return false;
+  if (normalValidation.enabled &&
+      (!p.pushConstants.surfaceNormal || !pipelineReady("normal-validation") ||
+       !pipelineReady("surface-normal-line") || !pipelineReady(kSurfaceNormalOitMsaa) ||
+       !oitLayoutReady(kSurfaceNormalOit)))
+    return false;
+  if (normalValidation.enabled && drawsNormalValidationFill(normalValidation)) {
+    constexpr std::array facePipelines{
+        "normal-validation-front-cull", "normal-validation-no-cull",
+        kNormalValidationOitMsaa, kNormalValidationOitMsaaFrontCull, kNormalValidationOitMsaaNoCull,
+        kNormalValidationMsaa, kNormalValidationMsaaFrontCull, kNormalValidationMsaaNoCull};
+    if (!p.pushConstants.normalValidation ||
+        !p.pipelineLayout(technique, "normal-validation") || !oitLayoutReady(kNormalValidationOit) ||
+        !std::ranges::all_of(facePipelines, pipelineReady))
+      return false;
+  }
+
+  return hasRasterOverlayDraws(p, [](const FrameDrawLists &draws) {
+    return hasDrawCommands(draws.opaqueDrawCommands) || hasDrawCommands(draws.transparentDrawCommands);
+  });
 }
 
 void recordRasterEditorDiagnostics(VkCommandBuffer cmd, const FrameRecordParams &p,
@@ -1270,6 +1320,47 @@ void recordRasterEditorDiagnostics(VkCommandBuffer cmd, const FrameRecordParams 
                                sorted.pipelines.surfaceNormalLine != VK_NULL_HANDLE;
   (void)recordDeferredDebugOverlaySurfaceNormalCommands(
       cmd, sortNormalLines ? sorted : inputs, sortNormalLines ? oitSet : VK_NULL_HANDLE);
+}
+
+void recordMultisampleRasterEditorDiagnostics(
+    VkCommandBuffer cmd, const FrameRecordParams &p,
+    const DeferredDebugOverlayRecordInputs &inputs, VkDescriptorSet oitSet) {
+  if (!inputs.plan || !canSortRasterDisplayOverlays(p, oitSet))
+    return;
+
+  const auto pipeline = [&p](const char *name) {
+    return p.pipelineHandle(p.runtime.activeTechnique, name);
+  };
+  const auto oitLayout = [&p](const char *name) {
+    return p.pipelineLayout(RenderTechniqueId::ForwardRaster, name);
+  };
+  auto multisample = inputs;
+  if (inputs.plan->geometryOverlaySourceCount != 0u) {
+    multisample.sceneLayout = oitLayout(kGeometryDebugOit);
+    multisample.pipelines.geometryDebug = pipeline(kGeometryDebugOitMsaa);
+    (void)recordDeferredDebugOverlayGeometryCommands(cmd, multisample, oitSet);
+  }
+  if (inputs.plan->normalValidationSourceCount != 0u && drawsNormalValidationFill(inputs.normalValidationSettings)) {
+    // Opaque face tint blends into the lighting attachment without allocating
+    // an OIT node for every covered sample of the selected face.
+    multisample.pipelines.normalValidation = pipeline(kNormalValidationMsaa);
+    multisample.pipelines.normalValidationFrontCull = pipeline(kNormalValidationMsaaFrontCull);
+    multisample.pipelines.normalValidationNoCull = pipeline(kNormalValidationMsaaNoCull);
+    (void)recordDeferredDebugOverlayNormalValidationCommands(
+        cmd, multisample, NormalValidationDrawRange::Opaque);
+
+    multisample.normalValidationLayout = oitLayout(kNormalValidationOit);
+    multisample.pipelines.normalValidation = pipeline(kNormalValidationOitMsaa);
+    multisample.pipelines.normalValidationFrontCull = pipeline(kNormalValidationOitMsaaFrontCull);
+    multisample.pipelines.normalValidationNoCull = pipeline(kNormalValidationOitMsaaNoCull);
+    (void)recordDeferredDebugOverlayNormalValidationCommands(
+        cmd, multisample, NormalValidationDrawRange::Transparent, oitSet);
+  }
+  if (inputs.plan->surfaceNormalSourceCount != 0u) {
+    multisample.surfaceNormalLayout = oitLayout(kSurfaceNormalOit);
+    multisample.pipelines.surfaceNormalLine = pipeline(kSurfaceNormalOitMsaa);
+    (void)recordDeferredDebugOverlaySurfaceNormalCommands(cmd, multisample, oitSet);
+  }
 }
 
 bool recordWireframeOitOverlay(

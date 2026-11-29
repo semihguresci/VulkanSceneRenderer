@@ -87,4 +87,6 @@ class PipelineRegistry {
   std::vector<RegisteredPipelineLayout> layouts_{};
 };
 
+void registerMultisampleEditorDiagnosticRecipes(PipelineRegistry &registry, RenderTechniqueId technique);
+
 }  // namespace container::renderer

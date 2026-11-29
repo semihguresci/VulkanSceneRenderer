@@ -181,6 +181,7 @@ void registerForwardRasterFrameResources(FrameResourceRegistry &registry) {
 
 void registerForwardRasterPipelineRecipes(PipelineRegistry &registry) {
   registry.clearTechnique(kForwardRasterTechnique);
+  registerMultisampleEditorDiagnosticRecipes(registry, kForwardRasterTechnique);
 
   const auto registerGraphicsRecipe =
       [&registry](std::string_view name,
@@ -759,7 +760,8 @@ forwardRasterPostProcessDescriptorSets(const FrameRecordParams &p) {
 [[nodiscard]] bool forwardRasterHasTransparentWork(const FrameRecordParams &p) {
   return rasterFrameAllowsOit(p) &&
          (hasTransparentDrawCommands(p) || hasBimTransparentGeometry(p) || hasBimNativeOitDrawCommands(p) ||
-          ((hasMultisampleBimOverlayDraws(p) || hasMultisampleRasterWireframeOverlayDraws(p)) &&
+          ((hasMultisampleBimOverlayDraws(p) || hasMultisampleRasterWireframeOverlayDraws(p) ||
+            hasMultisampleRasterEditorDiagnosticDraws(p)) &&
            usesMultisampleOit(p)));
 }
 

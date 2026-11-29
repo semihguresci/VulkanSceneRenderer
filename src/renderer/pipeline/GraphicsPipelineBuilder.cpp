@@ -1107,12 +1107,13 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   pipelines.bimSunHours = pipelineManager_.createGraphicsPipeline(sunHoursPCI, kBimSunHoursPipeline);
 
   const auto createDebugOverlayOitPipeline = [&](RenderingGraphicsPipelineCreateInfo info, auto stages,
-                                                const char *name, VkPipelineLayout layout, VkShaderModule fragment) {
+                                                const char *name, VkPipelineLayout layout, VkShaderModule fragment,
+                                                RenderTechniqueId technique = RenderTechniqueId::ForwardRaster) {
     stages.back() = makeStage(fragment, VK_SHADER_STAGE_FRAGMENT_BIT);
     info.pStages = stages.data();
     info.layout = layout;
     info.pColorBlendState = &noColorBlend;
-    pipelines.extraHandles.push_back({.key = {RenderTechniqueId::ForwardRaster, name},
+    pipelines.extraHandles.push_back({.key = {technique, name},
         .pipeline = pipelineManager_.createGraphicsPipeline(info, name)});
   };
 
@@ -1509,6 +1510,42 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   pipelines.surfaceNormalLine = pipelineManager_.createGraphicsPipeline(
       snPCI, "surface_normal_line_pipeline");
   createDebugOverlayOitPipeline(snPCI, snStages, kSurfaceNormalOit, surfaceNormalOitLayout, snOitFrag);
+
+  if (multisampleForward || multisampleDeferred) {
+    const auto markerFragment = loadModule("spv_shaders/geometry_debug_oit_msaa.frag.spv");
+    const auto tintFragment = loadModule("spv_shaders/normal_validation_oit_msaa.frag.spv");
+    const auto lineFragment = loadModule("spv_shaders/surface_normals_oit_msaa.frag.spv");
+    auto lineStages = snStages;
+    lineStages[1] = makeStage(loadModule("spv_shaders/surface_normals_oit_msaa.geom.spv"),
+                              VK_SHADER_STAGE_GEOMETRY_BIT);
+    const auto buildDiagnostics = [&](RenderTechniqueId technique, RenderingPassHandle renderingPass) {
+      const auto multisample = [&](RenderingGraphicsPipelineCreateInfo info) {
+        info.pMultisampleState = &sceneMsaa;
+        info.renderPass = renderingPass;
+        return info;
+      };
+      createDebugOverlayOitPipeline(multisample(dbgPCI), dbgStages, kGeometryDebugOitMsaa,
+                                    geometryDebugOitLayout, markerFragment, technique);
+      createDebugOverlayOitPipeline(multisample(snPCI), lineStages, kSurfaceNormalOitMsaa,
+                                    surfaceNormalOitLayout, lineFragment, technique);
+
+      const auto buildNormalTint = [&](RenderingGraphicsPipelineCreateInfo info,
+                                       const char *opaqueName, const char *transparentName) {
+        info = multisample(info);
+        pipelines.extraHandles.push_back({.key = {technique, opaqueName},
+            .pipeline = pipelineManager_.createGraphicsPipeline(info, opaqueName)});
+        createDebugOverlayOitPipeline(info, nvStages, transparentName, normalValidationOitLayout,
+                                      tintFragment, technique);
+      };
+      buildNormalTint(nvPCI, kNormalValidationMsaa, kNormalValidationOitMsaa);
+      buildNormalTint(nvFrontCullPCI, kNormalValidationMsaaFrontCull, kNormalValidationOitMsaaFrontCull);
+      buildNormalTint(nvNoCullPCI, kNormalValidationMsaaNoCull, kNormalValidationOitMsaaNoCull);
+    };
+    if (multisampleForward)
+      buildDiagnostics(RenderTechniqueId::ForwardRaster, renderPasses.forwardLighting);
+    if (multisampleDeferred)
+      buildDiagnostics(RenderTechniqueId::DeferredRaster, renderPasses.deferredLightingMsaa);
+  }
 
   // Object normals debug
   RenderingGraphicsPipelineCreateInfo onPCI = meshPCI;

@@ -35,8 +35,22 @@ struct VSOutput
 struct GSOutput
 {
     float4 pos   : SV_Position;
+#if defined(OIT_MULTISAMPLED_GATHER)
+    [[vk::location(0)]] float4 color;
+    [[vk::location(1)]] float3 worldPos;
+#else
     float4 color : COLOR0;
+#endif
 };
+
+#if defined(OIT_MULTISAMPLED_GATHER)
+struct PSInput
+{
+    float4 pos : SV_Position;
+    [[vk::location(0)]] sample float4 color;
+    [[vk::location(1)]] sample float3 worldPos;
+};
+#endif
 
 [shader("vertex")]
 VSOutput vertMain(VSInput input, uint instanceID : SV_InstanceID,
@@ -66,11 +80,17 @@ void appendLine(inout LineStream<GSOutput> stream,
     GSOutput startVertex;
     startVertex.pos = mul(uCamera.viewProj, float4(startWorldPosition, 1.0));
     startVertex.color = startColor;
+#if defined(OIT_MULTISAMPLED_GATHER)
+    startVertex.worldPos = startWorldPosition;
+#endif
     stream.Append(startVertex);
 
     GSOutput endVertex;
     endVertex.pos = mul(uCamera.viewProj, float4(endWorldPosition, 1.0));
     endVertex.color = endColor;
+#if defined(OIT_MULTISAMPLED_GATHER)
+    endVertex.worldPos = endWorldPosition;
+#endif
     stream.Append(endVertex);
     stream.RestartStrip();
 }
@@ -130,10 +150,20 @@ void geomMain(triangle VSOutput input[3], inout LineStream<GSOutput> stream)
 [earlydepthstencil]
 #endif
 [shader("fragment")]
+#if defined(OIT_MULTISAMPLED_GATHER)
+float4 fragMain(PSInput input, uint sampleIndex : SV_SampleIndex) : SV_Target0
+#else
 float4 fragMain(GSOutput input) : SV_Target0
+#endif
 {
 #if defined(DEBUG_OVERLAY_OIT)
+#if defined(OIT_MULTISAMPLED_GATHER)
+    const float4 sampleClipPosition = mul(uCamera.viewProj, float4(input.worldPos, 1.0));
+    AppendDebugOverlayOit(input.pos, input.color, sampleClipPosition.z / sampleClipPosition.w,
+        sampleIndex);
+#else
     AppendDebugOverlayOit(input.pos, input.color, input.pos.z);
+#endif
     return 0.0.xxxx;
 #else
     return input.color;

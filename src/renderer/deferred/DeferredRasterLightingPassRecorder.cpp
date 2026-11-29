@@ -736,6 +736,8 @@ void DeferredRasterLightingPassRecorder::record(
     if (oitActive && services_.debugOverlay) {
       const auto oitSet = deferredRasterDescriptorSet(p, DeferredRasterDescriptorSetId::Oit);
       recordMultisampleBimOverlays(cmd, p, oitSet, *services_.debugOverlay);
+      if (hasMultisampleRasterEditorDiagnosticDraws(p))
+        recordMultisampleRasterEditorDiagnostics(cmd, p, debugOverlayRecordInputs, oitSet);
       if (lightingState.wireframeOverlayMode && hasMultisampleRasterWireframeOverlayDraws(p))
         (void)recordWireframeOitOverlay(cmd, p, debugOverlayRecordInputs, wireframeSettings.depthTest, oitSet, true);
     }

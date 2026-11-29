@@ -317,6 +317,7 @@ void registerDeferredRasterFrameResources(FrameResourceRegistry &registry) {
 
 void registerDeferredRasterPipelineRecipes(PipelineRegistry &registry) {
   registry.clearTechnique(kDeferredRasterTechnique);
+  registerMultisampleEditorDiagnosticRecipes(registry, kDeferredRasterTechnique);
 
   registry.registerRecipe(
       PipelineRecipe{.key = {kDeferredRasterTechnique, "depth-prepass"},

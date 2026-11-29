@@ -83,7 +83,10 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
         (frame.debug.wireframe.enabled || frame.bim.technicalElevation.enabled) &&
         !presentsBimTechnicalLines(frame) &&
         !(multisampleBimOverlays && hasMultisampleRasterWireframeOverlayDraws(frame));
-    if (wireframeNeedsSingleSample || frame.debug.geometryOverlay || frame.debug.normalValidation.enabled ||
+    const bool diagnosticsNeedSingleSample =
+        (frame.debug.geometryOverlay || frame.debug.normalValidation.enabled) &&
+        !(multisampleBimOverlays && hasMultisampleRasterEditorDiagnosticDraws(frame));
+    if (wireframeNeedsSingleSample || diagnosticsNeedSingleSample ||
         hasBimRasterDisplayOverlays(frame, multisampleBimOverlays))
       return false;
   }

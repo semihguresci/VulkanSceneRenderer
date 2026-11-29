@@ -296,7 +296,9 @@ void recordForwardEditorOverlays(
        .wireframeWideLinesSupported = p.debug.wireframeWideLinesSupported,
        .debugOverlay = overlay.debugOverlay};
   if (multisample) {
-    if (state.wireframeOverlayMode)
+    if (hasMultisampleRasterEditorDiagnosticDraws(p))
+      recordMultisampleRasterEditorDiagnostics(cmd, p, inputs, overlay.nativeOitSet);
+    if (state.wireframeOverlayMode && hasMultisampleRasterWireframeOverlayDraws(p))
       (void)recordWireframeOitOverlay(cmd, p, inputs, wireframe.depthTest, overlay.nativeOitSet, true);
     return;
   }
@@ -788,7 +790,7 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
     const auto oitSet = forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit);
     recordForwardTransparent(commandBuffer, p, true, debugOverlay);
     recordMultisampleBimOverlays(commandBuffer, p, oitSet, debugOverlay);
-    if (hasMultisampleRasterWireframeOverlayDraws(p))
+    if (hasMultisampleRasterWireframeOverlayDraws(p) || hasMultisampleRasterEditorDiagnosticDraws(p))
       recordForwardBimOverlays(commandBuffer, p, debugOverlay, framebuffer->extent, oitSet, true);
   }
   (void)recordRenderPassEndCommands(commandBuffer);

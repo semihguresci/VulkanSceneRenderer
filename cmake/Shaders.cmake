@@ -287,7 +287,15 @@ foreach(DEBUG_OVERLAY_SHADER geometry_debug normal_validation surface_normals)
     add_slang_output(
         SLANG_OUTPUTS "${SHADERS_DIR}/${DEBUG_OVERLAY_SHADER}.slang" "fragMain"
         "${COMPILED_SHADERS_DIR}/${DEBUG_OVERLAY_SHADER}_oit.frag.spv" -DDEBUG_OVERLAY_OIT=1)
+    add_slang_output(
+        SLANG_OUTPUTS "${SHADERS_DIR}/${DEBUG_OVERLAY_SHADER}.slang" "fragMain"
+        "${COMPILED_SHADERS_DIR}/${DEBUG_OVERLAY_SHADER}_oit_msaa.frag.spv"
+        -DDEBUG_OVERLAY_OIT=1 -DOIT_MULTISAMPLED_GATHER=1)
 endforeach()
+add_slang_output(
+    SLANG_OUTPUTS "${SHADERS_DIR}/surface_normals.slang" "geomMain"
+    "${COMPILED_SHADERS_DIR}/surface_normals_oit_msaa.geom.spv"
+    -DDEBUG_OVERLAY_OIT=1 -DOIT_MULTISAMPLED_GATHER=1)
 
 # Optional forward fragment queries handle opaque MSAA receivers that differ
 # from the single resolved-depth visibility buffer. Baseline lighting shaders

@@ -1,5 +1,6 @@
 #include "Container/renderer/pipeline/PipelineRegistry.h"
 #include "Container/renderer/bim/BimSunHoursOverlay.h"
+#include "Container/renderer/deferred/DeferredRasterDebugOverlayRecorder.h"
 #include "Container/renderer/pipeline/PipelineTypes.h"
 
 #include <algorithm>
@@ -73,6 +74,28 @@ void PipelineRegistry::registerRecipe(PipelineRecipe recipe) {
     throw std::invalid_argument("pipeline recipe is already registered");
   }
   recipes_.push_back(std::move(recipe));
+}
+
+void registerMultisampleEditorDiagnosticRecipes(PipelineRegistry &registry, RenderTechniqueId technique) {
+  registry.registerRecipe({.key = {technique, kGeometryDebugOitMsaa},
+      .shaderStages = {"spv_shaders/geometry_debug.vert.spv", "spv_shaders/geometry_debug_oit_msaa.frag.spv"},
+      .layoutName = kGeometryDebugOit});
+  for (const auto *name : {kNormalValidationMsaa, kNormalValidationMsaaFrontCull, kNormalValidationMsaaNoCull}) {
+    registry.registerRecipe({.key = {technique, name},
+        .shaderStages = {"spv_shaders/normal_validation.vert.spv", "spv_shaders/normal_validation.geom.spv",
+                         "spv_shaders/normal_validation.frag.spv"},
+        .layoutName = "normal-validation"});
+  }
+  for (const auto *name : {kNormalValidationOitMsaa, kNormalValidationOitMsaaFrontCull, kNormalValidationOitMsaaNoCull}) {
+    registry.registerRecipe({.key = {technique, name},
+        .shaderStages = {"spv_shaders/normal_validation.vert.spv", "spv_shaders/normal_validation.geom.spv",
+                         "spv_shaders/normal_validation_oit_msaa.frag.spv"},
+        .layoutName = kNormalValidationOit});
+  }
+  registry.registerRecipe({.key = {technique, kSurfaceNormalOitMsaa},
+      .shaderStages = {"spv_shaders/surface_normals.vert.spv", "spv_shaders/surface_normals_oit_msaa.geom.spv",
+                       "spv_shaders/surface_normals_oit_msaa.frag.spv"},
+      .layoutName = kSurfaceNormalOit});
 }
 
 void PipelineRegistry::registerHandle(RegisteredPipelineHandle handle) {

@@ -1686,6 +1686,7 @@ uint64_t RenderGraph::computePreparedFrameSignature(
   mix(multisampleOit);
   mix(multisampleOit && hasMultisampleBimOverlayDraws(params));
   mix(multisampleOit && hasMultisampleRasterWireframeOverlayDraws(params));
+  mix(multisampleOit && hasMultisampleRasterEditorDiagnosticDraws(params));
   if (isReferenceRayTechnique(params.runtime.activeTechnique)) {
     mix(params.bim.floorPlan.enabled);
     mix(params.bim.floorPlan.depthTest);

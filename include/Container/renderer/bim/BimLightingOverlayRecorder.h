@@ -200,9 +200,13 @@ void recordBimXrayClashOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,
 
 [[nodiscard]] bool presentsBimTechnicalLines(const FrameRecordParams &p);
 [[nodiscard]] bool hasMultisampleRasterWireframeOverlayDraws(const FrameRecordParams &p);
+[[nodiscard]] bool hasMultisampleRasterEditorDiagnosticDraws(const FrameRecordParams &p);
 void recordRasterEditorDiagnostics(VkCommandBuffer cmd, const FrameRecordParams &p,
                                    const DeferredDebugOverlayRecordInputs &inputs,
                                    VkDescriptorSet oitSet);
+void recordMultisampleRasterEditorDiagnostics(
+    VkCommandBuffer cmd, const FrameRecordParams &p,
+    const DeferredDebugOverlayRecordInputs &inputs, VkDescriptorSet oitSet);
 [[nodiscard]] bool recordWireframeOitOverlay(
     VkCommandBuffer cmd, const FrameRecordParams &p,
     const DeferredDebugOverlayRecordInputs &inputs, bool depthTest,
