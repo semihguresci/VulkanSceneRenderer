@@ -23,8 +23,9 @@ Use **Reload Shaders (F5)** to load rebuilt shader files into an open editor.
 
 The editor uses the same **File**, **Edit**, **View**, and **Render** menus and
 command bar when robot sensors are active. **Inspector** on the command bar
-shows or hides the **Scene Controls** panel. Robot tools open in the right
-column next to the viewport. [Live robot sensors](bim-live-robot-sensors.md)
+shows or hides the **Scene Controls** panel. In a compact workspace, the panel
+starts closed to leave room for the model. Robot tools open in the right column
+next to the viewport. [Live robot sensors](bim-live-robot-sensors.md)
 
 The **Scene Controls** panel has its own navigation shortcuts.
 

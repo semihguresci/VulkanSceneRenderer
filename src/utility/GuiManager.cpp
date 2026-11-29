@@ -5387,8 +5387,11 @@ void GuiManager::drawSceneControls(
     bool showSensors, bool showReplay) {
   if (!initialized_)
     return;
-  if (!sceneControlsVisible_)
-    sceneControlsVisible_ = true;
+  if (!sceneControlsVisible_) {
+    const float minimumViewportWidth = 550.0f * ImGui::GetStyle().FontScaleDpi;
+    sceneControlsVisible_ = workspaceLayout(showSensors, showReplay).center.size.x >=
+                            minimumViewportWidth;
+  }
 
   // The Scene Controls window and BIM tree can both be closed during a model
   // publication. Retire stale browser data before those drawing gates.
@@ -5527,8 +5530,10 @@ void GuiManager::drawSceneControls(
   }
 
   const glm::vec2 workPosition = workArea.position;
+  const float inspectorWidth = std::clamp(workArea.size.x * 0.57f,
+                                         390.0f * scale, 550.0f * scale);
   const glm::vec2 workSize{
-      std::min(550.0f * scale, workArea.size.x * 0.57f), workArea.size.y};
+      std::min(inspectorWidth, workArea.size.x), workArea.size.y};
   const GuiPanelBounds defaults = constrainGuiPanelToWorkArea(
       workPosition, workSize,
       {workPosition + glm::vec2(12.0f * scale),
