@@ -15,6 +15,7 @@
 #include "Container/common/CommonVulkan.h"
 #include "Container/renderer/core/AssetStreamingDiagnostics.h"
 #include "Container/renderer/effects/DisplayGrade.h"
+#include "Container/renderer/effects/GaussianSplatFootprintFilter.h"
 #include "Container/renderer/effects/OpenVdbVolumeSettings.h"
 #include "Container/renderer/effects/ScreenReflectionSettings.h"
 #include "Container/renderer/effects/VolumetricFogSettings.h"
@@ -116,6 +117,7 @@ struct AppConfig {
   bool screenReflectionRayFallback{};
   bool screenReflectionHistory{true};
   container::renderer::VolumetricFogSettings volumetricFog{};
+  container::renderer::GaussianSplatFootprintFilter gaussianSplatFilter{};
   uint32_t taaResetFrame{0};
   std::string renderTechnique{"deferred-raster"};
   std::string displayModeOverride{};

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Container/renderer/bim/BimSunHours.h"
+#include "Container/renderer/effects/GaussianSplatFootprintFilter.h"
 #include "Container/renderer/effects/VolumetricFogSettings.h"
 
 #include "Container/renderer/temporal/UpscaleMode.h"
@@ -253,6 +254,7 @@ struct CaptureEvent {
   std::optional<container::renderer::UpscaleSelection> upscaling;
   std::optional<CaptureFsrFailure> fsrFailure;
   std::optional<container::renderer::VolumetricFogMode> volumetricFogMode;
+  std::optional<container::renderer::GaussianSplatFootprintFilter> gaussianSplatFilter;
   std::optional<bool> rayShadowDenoise;
   std::optional<bool> ddgiPaused, ddgiEnabled;
   std::optional<float> ddgiIntensity;
@@ -645,6 +647,13 @@ public:
           event.volumetricFogMode = container::renderer::parseVolumetricFogMode(mode.get_ref<const std::string&>());
         if (!event.volumetricFogMode)
           throw std::invalid_argument("Capture volumetricFogMode requires off, low, high, transmittance, scattering, or froxels");
+      }
+      if (value.contains("gaussianSplatFilter")) {
+        const auto &mode = value.at("gaussianSplatFilter");
+        if (mode.is_string())
+          event.gaussianSplatFilter = container::renderer::parseGaussianSplatFootprintFilter(mode.get_ref<const std::string&>());
+        if (!event.gaussianSplatFilter)
+          throw std::invalid_argument("Capture gaussianSplatFilter requires off or pixel");
       }
       if (value.contains("bimAnnotations"))
         event.bimAnnotations = bimAnnotations(value.at("bimAnnotations"));

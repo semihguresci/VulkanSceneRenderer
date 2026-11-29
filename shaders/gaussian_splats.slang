@@ -20,9 +20,15 @@ struct GaussianSplatDraw
     uint coefficientCount;
     uint colorFlags;
     uint boundedOitReservation;
+    uint footprintFilter;
 };
 
 [[vk::push_constant]] GaussianSplatDraw draw;
+
+// Matches GaussianSplatFootprintFilter::Pixel. The projected covariance is in
+// physical scene framebuffer pixels, including after a resize or DPI change.
+static const uint kPixelFootprintFilter = 1u;
+static const float kPixelFilterVariance = 0.1;
 
 struct SplatVertex
 {
@@ -116,12 +122,42 @@ SplatVertex vertMain(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
     const float xx = dot(screenX, screenX), yy = dot(screenY, screenY), xy = dot(screenX, screenY);
     const float halfTrace = 0.5 * (xx + yy);
     const float radial = length(float2(0.5 * (xx - yy), xy));
-    const float majorVariance = halfTrace + radial;
+    float majorVariance = halfTrace + radial;
+    if (!isfinite(majorVariance) || majorVariance <= 0.0)
+        return output;
     const float3 covarianceArea = cross(screenX, screenY);
-    const float minorVariance = dot(covarianceArea, covarianceArea) / majorVariance;
-    if (!isfinite(majorVariance) || !isfinite(minorVariance) || majorVariance <= 0.0 || minorVariance <= 0.0)
+    const bool pixelFilter = draw.footprintFilter == kPixelFootprintFilter;
+    float minorVariance;
+    if (pixelFilter)
+    {
+        // The cross product estimates the determinant without subtracting
+        // nearly equal terms. Divide out the major standard deviation before
+        // squaring to avoid inflating the intermediate range on long splats.
+        const float3 scaledArea = covarianceArea * rsqrt(majorVariance);
+        minorVariance = dot(scaledArea, scaledArea);
+    }
+    else
+    {
+        minorVariance = dot(covarianceArea, covarianceArea) / majorVariance;
+    }
+    if (!isfinite(minorVariance) || minorVariance <= 0.0)
         return output;
 
+    float opacity = splat.centerOpacity.w;
+    if (pixelFilter)
+    {
+        // Convolving with an isotropic Gaussian adds its variance to both
+        // eigenvalues. The product of the two per-axis width ratios preserves
+        // the integral of the opacity profile as the ellipse grows.
+        const float2 originalVariance = float2(majorVariance, minorVariance);
+        const float2 filteredVariance = originalVariance + kPixelFilterVariance;
+        const float2 widthRatio = sqrt(originalVariance / filteredVariance);
+        opacity *= widthRatio.x * widthRatio.y;
+        if (opacity <= 0.0)
+            return output;
+        majorVariance = filteredVariance.x;
+        minorVariance = filteredVariance.y;
+    }
     const float angle = radial > 0.0 ? 0.5 * atan2(2.0 * xy, xx - yy) : 0.0;
     const float2 major = float2(cos(angle), sin(angle)) * sqrt(majorVariance);
     const float2 minor = float2(-sin(angle), cos(angle)) * sqrt(minorVariance);
@@ -141,7 +177,7 @@ SplatVertex vertMain(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
         dot(worldDirection, normalize(mul(basis, float3(0, 0, 1)))));
     const float3 color = EvaluateSplatColor(draw.coefficients + instance * draw.coefficientCount * 3u,
                                            draw.coefficientCount, localDirection);
-    output.colorOpacity = float4(color, splat.centerOpacity.w);
+    output.colorOpacity = float4(color, opacity);
     return output;
 }
 

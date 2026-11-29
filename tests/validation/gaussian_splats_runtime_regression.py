@@ -34,6 +34,9 @@ PERF_COUNTS = (10_000, 100_000)
 TECHNIQUES = ("forward-raster", "deferred-raster")
 ZERO = (0., 0., 0.)
 ELLIPSE_NODE = dict(translation=[.13, .04, 0.], scale=[1.2, .86, 1.])
+FOOTPRINT_EXTENTS = ((192, 144), (256, 192))
+FOOTPRINT_SUPERSAMPLE = 4
+FOOTPRINT_POSES = 9
 
 
 @dataclass(frozen=True)
@@ -66,6 +69,8 @@ CONTROLS = (ELLIPSE, NEAR, FAR, HARMONIC, MESH_SPLAT, BIM_SPLAT, GRAY)
 MESH_BOUNDS = (1.06, .52, 1.35, 1.24)
 BIM_BOUNDS = (1.08, -1.41, 1.39, -.62)
 OCCLUDER_Z = .70
+SILHOUETTE = Splat((0., -28.5 * 2 * DISTANCE * math.tan(FOV / 2) / FOOTPRINT_EXTENTS[0][1], 0.),
+                  (.36, .007, .003), (.92, .35, .13), opacity=.92)
 
 
 def save(path, value):
@@ -82,6 +87,27 @@ def glb(asset, path):
                      struct.pack("<I4s", len(data), b"BIN\0") + data)
 
 
+def add_splat_field(asset, name, points, transform=None, *, color_space=LINEAR, kernel="ellipse"):
+    attributes = {
+        "POSITION": asset.accessor("VEC3", [s.position for s in points]),
+        f"{EXT}:SCALE": asset.accessor("VEC3", [s.scale for s in points]),
+        f"{EXT}:ROTATION": asset.accessor("VEC4", [s.rotation for s in points]),
+        f"{EXT}:OPACITY": asset.accessor("SCALAR", [s.opacity for s in points]),
+        f"{EXT}:SH_DEGREE_0_COEF_0": asset.accessor("VEC3", [s.dc for s in points]),
+    }
+    if any(s.sh1_z != ZERO for s in points):
+        for i in range(3):
+            attributes[f"{EXT}:SH_DEGREE_1_COEF_{i}"] = asset.accessor(
+                "VEC3", [s.sh1_z if i == 1 else ZERO for s in points])
+    primitive = dict(mode=0, attributes=attributes, extensions={EXT: dict(
+        kernel=kernel, colorSpace=color_space, projection="perspective", sortingMethod="cameraDistance")})
+    model = asset.model
+    result = len(model["nodes"])
+    model["nodes"].append(dict(name=name, mesh=len(model["meshes"]), **(transform or {})))
+    model["meshes"].append(dict(primitives=[primitive]))
+    return result
+
+
 def write_gltf(path, *, color_space=LINEAR, mixed=True, kernel="ellipse"):
     asset = Asset()
     model = asset.model
@@ -91,23 +117,7 @@ def write_gltf(path, *, color_space=LINEAR, mixed=True, kernel="ellipse"):
     model["cameras"] = [dict(type="perspective", perspective=dict(yfov=FOV, znear=.075, zfar=25.))]
 
     def field(name, points, transform=None):
-        attrs = {
-            "POSITION": asset.accessor("VEC3", [s.position for s in points]),
-            f"{EXT}:SCALE": asset.accessor("VEC3", [s.scale for s in points]),
-            f"{EXT}:ROTATION": asset.accessor("VEC4", [s.rotation for s in points]),
-            f"{EXT}:OPACITY": asset.accessor("SCALAR", [s.opacity for s in points]),
-            f"{EXT}:SH_DEGREE_0_COEF_0": asset.accessor("VEC3", [s.dc for s in points]),
-        }
-        if any(s.sh1_z != ZERO for s in points):
-            for i in range(3):
-                attrs[f"{EXT}:SH_DEGREE_1_COEF_{i}"] = asset.accessor(
-                    "VEC3", [s.sh1_z if i == 1 else ZERO for s in points])
-        primitive = dict(mode=0, attributes=attrs, extensions={EXT: dict(
-            kernel=kernel, colorSpace=color_space, projection="perspective", sortingMethod="cameraDistance")})
-        result = len(model["nodes"])
-        model["nodes"].append(dict(name=name, mesh=len(model["meshes"]), **(transform or {})))
-        model["meshes"].append(dict(primitives=[primitive]))
-        return result
+        return add_splat_field(asset, name, points, transform, color_space=color_space, kernel=kernel)
 
     nodes = dict(ellipse=field("Rotated anisotropic Gaussian", [ELLIPSE], ELLIPSE_NODE if mixed else None),
                  near=field("Near red Gaussian", [NEAR]),
@@ -173,6 +183,26 @@ def performance_points(count):
         result.append(Splat((4.9 * (x - .5), 3.55 * (y - .5), ((index * 37) % 11 - 5) * .009),
                             scale, (red, green, blue), .65, angle=.7 * x))
     return result
+
+
+def write_footprint_fixture(output):
+    # Separate the thin silhouette from the textured field so measuring edge
+    # spread cannot count the neighboring splats or their compositing order.
+    points = [
+        Splat((-2.18 + .117 * x, .41 + .118 * y + .003 * ((x + y) % 3), 0.),
+              (.026 + .004 * (y % 2), .006 + .001 * (x % 3), .005),
+              (.83, .68, .25) if (x + y) % 2 else (.25, .78, .89),
+              opacity=.85, angle=(.12 + .28 * (x % 3)) * (-1 if y % 2 else 1))
+        for y in range(13) for x in range(38)
+    ]
+    points.append(SILHOUETTE)
+    asset = Asset()
+    asset.model.update(nodes=[], extensionsUsed=[EXT], extensionsRequired=[EXT])
+    node = add_splat_field(asset, "Fine texture and isolated silhouette", points)
+    asset.model["scenes"][0]["nodes"] = [node]
+    path = output / "pixel-footprint.glb"
+    glb(asset, path)
+    return path, len(points)
 
 
 def write_fixtures(output):
@@ -259,7 +289,8 @@ def mixed_sequence(nodes, techniques):
     return sequence
 
 
-def run_capture(renderer, output, name, model, sequence, technique, env, layer, row, *, png=False, bim=None, gui=False):
+def run_capture(renderer, output, name, model, sequence, technique, env, layer, row, *, png=False, bim=None, gui=False,
+                extent=(WIDTH, HEIGHT), capture_extents=None, footprint_filter=None):
     source = sequence.write(output / f"{name}.sequence.json")
     extension = ".png" if png else ".exr"
     base = output / name
@@ -267,9 +298,11 @@ def run_capture(renderer, output, name, model, sequence, technique, env, layer, 
     command = capture_command(renderer, model, source, image, technique)
     if gui:
         command.remove("--no-ui")
-    for flag, value in (("--width", WIDTH), ("--height", HEIGHT), ("--directional-intensity", 1 if bim else 0)):
+    for flag, value in (("--width", extent[0]), ("--height", extent[1]), ("--directional-intensity", 1 if bim else 0)):
         command[command.index(flag) + 1] = str(value)
     command.extend(("--tone-map", "clip", "--screen-reflections", "off"))
+    if footprint_filter is not None:
+        command.extend(("--gaussian-splat-filter", footprint_filter))
     if bim:
         command.extend(("--bim-model", str(bim)))
     log_path = base.with_suffix(".log")
@@ -286,9 +319,10 @@ def run_capture(renderer, output, name, model, sequence, technique, env, layer, 
         image = Path(f"{stem}{extension}")
         state = json.loads(Path(f"{stem}.telemetry.json").read_bytes())
         metadata = json.loads(Path(f"{image}.capture.json").read_bytes())
-        require(state["validationEnabled"] and state["resolution"] == [WIDTH, HEIGHT]
+        width, height = capture_extents[label] if capture_extents is not None else extent
+        require(state["validationEnabled"] and state["resolution"] == [width, height]
                 and not state["taa"]["enabled"], f"Unexpected capture configuration: {image}")
-        require([metadata["width"], metadata["height"], metadata["includesUi"]] == [WIDTH, HEIGHT, False],
+        require([metadata["width"], metadata["height"], metadata["includesUi"]] == [width, height, False],
                 f"Unexpected viewport capture metadata: {metadata}")
         if png:
             from PIL import Image
@@ -305,13 +339,15 @@ def run_capture(renderer, output, name, model, sequence, technique, env, layer, 
             require(metadata["source"] == "raster-scene-composite" and metadata["colorSpace"] == "linear-sRGB"
                     and not metadata["exposureApplied"] and not metadata["toneMappingApplied"], metadata)
             bgr = cv2.imdecode(np.frombuffer(image.read_bytes(), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
-            require(bgr is not None and bgr.dtype == np.float32 and bgr.shape == (HEIGHT, WIDTH, 3)
+            require(bgr is not None and bgr.dtype == np.float32 and bgr.shape == (height, width, 3)
                     and np.isfinite(bgr).all(), f"Invalid EXR: {image}")
             rgb = bgr[:, :, ::-1]
+        if footprint_filter is not None:
+            row["hardware"] = {key: state[key] for key in ("gpu", "vendorId", "deviceId", "driverVersion", "vulkanApiVersion")}
         row["captures"][label] = dict(image=str(image), frame=frame, technique=state["technique"],
                                       samples=state["msaaSamples"], splats=state.get("gaussianSplats"),
                                       revision=state["build"]["revision"])
-        captures[label] = Capture(rgb, state)
+        captures[label] = Capture(rgb, state, metadata)
     return captures, log
 
 
@@ -319,6 +355,7 @@ def run_capture(renderer, output, name, model, sequence, technique, env, layer, 
 class Capture:
     rgb: np.ndarray
     state: dict
+    metadata: dict
 
     @property
     def camera(self):
@@ -326,7 +363,8 @@ class Capture:
 
     def project(self, point):
         clip = np.asarray(self.state["camera"]["unjitteredViewProjColumns"]).T @ [*point, 1.]
-        return (clip[:2] / clip[3]) * [WIDTH / 2, -HEIGHT / 2] + [WIDTH / 2, HEIGHT / 2]
+        half_extent = np.asarray(self.state["resolution"]) / 2
+        return (clip[:2] / clip[3] * [1., -1.] + 1.) * half_extent
 
     def sample(self, pixel, radius=2):
         x, y = np.asarray(pixel, dtype=int)
@@ -671,19 +709,184 @@ def run_performance(run, fixtures, techniques):
     return evidence
 
 
+def footprint_pose(index):
+    x = .016 * index
+    return dict(position=[x, 0., DISTANCE + .006 * index], target=[x, 0., 0.])
+
+
+def footprint_sequence(techniques, modes, supersample):
+    sequence = Sequence()
+    extents = {}
+    previous_extent = FOOTPRINT_EXTENTS[0]
+    previous_mode = modes[0]
+    for technique_index, technique in enumerate(techniques):
+        if technique_index:
+            sequence.event(technique=technique)
+        for width, height in FOOTPRINT_EXTENTS:
+            extent = (width * supersample, height * supersample)
+            if (width, height) != previous_extent:
+                sequence.event(resize=list(extent))
+            previous_extent = (width, height)
+            for mode in modes:
+                if mode != previous_mode:
+                    sequence.event(gaussianSplatFilter=mode)
+                previous_mode = mode
+                sequence.camera_keys.append(dict(frame=sequence.frame, **footprint_pose(0)))
+                for pose in range(FOOTPRINT_POSES):
+                    label = f"{technique}/{width}x{height}/{mode}/{pose:02}"
+                    sequence.sample(label, settle=10 if pose == 0 else 0)
+                    sequence.camera_keys.append(dict(frame=sequence.frames[label], **footprint_pose(pose)))
+                    extents[label] = extent
+    return sequence, extents
+
+
+def downsample_footprint(rgb):
+    factor = FOOTPRINT_SUPERSAMPLE
+    height, width, _ = rgb.shape
+    return rgb.reshape(height // factor, factor, width // factor, factor, 3).mean(axis=(1, 3))
+
+
+def footprint_metrics(images, reference):
+    # Restrict temporal and energy comparisons to the texture field. Compare
+    # each frame-pair change to the reference change at those same camera poses.
+    rows = slice(0, reference.shape[1] // 2)
+    luma = [0.2126, 0.7152, 0.0722]
+    samples = images[:, rows] @ luma
+    target = reference[:, rows] @ luma
+    totals = samples.sum(axis=(1, 2))
+    target_totals = target.sum(axis=(1, 2))
+    require(float(target_totals.min()) > 1., "Supersampled texture has no signal")
+    energy_error = totals / target_totals - 1.
+    return dict(spatialMae=float(np.mean(np.abs(samples - target))),
+                temporalResidualMae=float(np.mean(np.abs(np.diff(samples, axis=0) - np.diff(target, axis=0)))),
+                integratedLuma=[float(value) for value in totals],
+                referenceLuma=[float(value) for value in target_totals],
+                meanEnergyBias=float(energy_error.mean()),
+                worstEnergyError=float(np.max(np.abs(energy_error))))
+
+
+def footprint_gpu_times(captures):
+    passes = ("GaussianSplats", "OitResolve")
+    timings = {name: [] for name in passes}
+    for capture in captures:
+        for entry in capture.state["passes"]:
+            if entry["name"] in timings and entry["active"] and entry["gpuTimed"]:
+                value = entry["gpuMs"]
+                if value is not None and math.isfinite(value) and value > 0.:
+                    timings[entry["name"]].append(value)
+    require(all(len(values) >= 3 for values in timings.values()), f"Missing footprint GPU pass timestamps: {timings}")
+    return {name: dict(raw=values, **stats(values)) for name, values in timings.items()}
+
+
+def measure_footprint_silhouette(output, center, images):
+    from PIL import Image, ImageDraw
+
+    x, y = np.floor(center).astype(int)
+    bounds = np.s_[y-4:y+5, x-23:x+24]
+    offsets = np.arange(y - 4, y + 5) + .5 - center[1]
+    evidence = {}
+    zoom = 5
+    width, height = 47 * zoom, 9 * zoom
+    preview = Image.new("RGB", (3 * width, height + 23), (34, 36, 41))
+    draw = ImageDraw.Draw(preview)
+    for index, (label, image) in enumerate(images.items()):
+        crop = image[bounds]
+        profile = crop[:, 13:34, 0].sum(axis=1)
+        require(float(profile.sum()) > 0., f"Missing silhouette signal for {label}")
+        sigma = float(np.sqrt(np.average(offsets ** 2, weights=profile)))
+        evidence[label] = dict(sigmaPx=sigma, peakRed=float(crop[..., 0].max()),
+                               redProfile=[float(value) for value in profile])
+        patch = Image.fromarray(np.rint(255. * encode_srgb(crop)).astype(np.uint8))
+        preview.paste(patch.resize((width, height), Image.Resampling.NEAREST), (index * width, 23))
+        draw.text((index * width + 6, 5), label, fill=(237, 240, 245))
+    path = output / "silhouette-spread.png"
+    preview.save(path)
+    return dict(preview=str(path), probeCenterPx=center.tolist(), **evidence)
+
+
+def run_footprint(run, fixture, output, techniques):
+    model, count = fixture
+    sequence, extents = footprint_sequence(techniques, ("pixel", "off"), 1)
+    native, _ = run("footprint-native", model, sequence, techniques[0], extent=FOOTPRINT_EXTENTS[0],
+                    capture_extents=extents, footprint_filter="pixel")
+    sequence, extents = footprint_sequence(techniques[:1], ("off",), FOOTPRINT_SUPERSAMPLE)
+    reference, _ = run("footprint-supersampled", model, sequence, techniques[0], extent=next(iter(extents.values())),
+                       capture_extents=extents, footprint_filter="off")
+    report = dict(supersample=FOOTPRINT_SUPERSAMPLE, poses=[footprint_pose(i) for i in range(FOOTPRINT_POSES)], extents={})
+
+    def samples(source, technique, size, mode):
+        captures = [source[f"{technique}/{size}/{mode}/{pose:02}"] for pose in range(FOOTPRINT_POSES)]
+        for index, capture in enumerate(captures):
+            splats = check_splat_state(capture, model, technique, count=count, fields=1, visible=1, harmonic=1)
+            require(splats["footprintFilter"] == mode and capture.metadata["gaussianSplats"]["footprintFilter"] == mode,
+                    f"Wrong splat filter in telemetry or receipt for {technique} {size} {mode}")
+            np.testing.assert_allclose(capture.camera, footprint_pose(index)["position"], rtol=0., atol=1e-5)
+        return captures
+
+    for width, height in FOOTPRINT_EXTENTS:
+        size = f"{width}x{height}"
+        ref_captures = samples(reference, techniques[0], size, "off")
+        ref_images = np.stack([downsample_footprint(capture.rgb) for capture in ref_captures])
+        ref_matrices = [capture.state["camera"]["unjitteredViewProjColumns"] for capture in ref_captures]
+        extent_metrics = report["extents"][size] = dict(techniques={}, supersampleGpuMs=footprint_gpu_times(ref_captures))
+        first_engine_images = {}
+        for technique in techniques:
+            metrics = extent_metrics["techniques"][technique] = {}
+            images = {}
+            for mode in ("off", "pixel"):
+                captures = samples(native, technique, size, mode)
+                matrices = [capture.state["camera"]["unjitteredViewProjColumns"] for capture in captures]
+                np.testing.assert_allclose(matrices, ref_matrices, rtol=0., atol=1e-6)
+                stack = images[mode] = np.stack([capture.rgb for capture in captures])
+                metrics[mode] = footprint_metrics(stack, ref_images)
+                metrics[mode]["gpuMs"] = footprint_gpu_times(captures)
+                if mode in first_engine_images:
+                    delta = float(np.max(np.abs(stack - first_engine_images[mode])))
+                    require(delta < .004, f"Raster engines disagree in {mode} mode at {size}: {delta:.6f}")
+                    metrics[mode]["engineMaxAbsDiff"] = delta
+                else:
+                    first_engine_images[mode] = stack
+            off, pixel = metrics["off"], metrics["pixel"]
+            temporal = pixel["temporalResidualMae"], off["temporalResidualMae"]
+            energy = pixel["meanEnergyBias"], pixel["worstEnergyError"]
+            require(temporal[0] < .8 * temporal[1],
+                    f"{technique} at {size}: filtered and unfiltered temporal residuals were {temporal}")
+            require(abs(energy[0]) < .05 and energy[1] < .10,
+                    f"{technique} at {size}: mean and worst filtered brightness errors were {energy}")
+        if (width, height) == FOOTPRINT_EXTENTS[0]:
+            center = ref_captures[0].project(SILHOUETTE.position) / FOOTPRINT_SUPERSAMPLE
+            spread = measure_footprint_silhouette(output, center, {
+                "Unfiltered": first_engine_images["off"][0],
+                "Pixel filter": first_engine_images["pixel"][0],
+                "4x box reference": ref_images[0],
+            })
+            require(spread["Pixel filter"]["sigmaPx"] > spread["4x box reference"]["sigmaPx"] + .015,
+                    "The thin silhouette probe did not demonstrate the filter's extra edge spread")
+            extent_metrics["silhouette"] = spread
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--validation-layer", type=Path, help="Vulkan SDK Bin with Khronos validation manifest")
-    parser.add_argument("--suite", choices=("appearance", "lifetime", "performance"), action="append")
+    parser.add_argument("--suite", choices=("appearance", "lifetime", "performance", "footprint"), action="append")
     parser.add_argument("--technique", choices=TECHNIQUES, action="append")
     parser.add_argument("--generate-only", action="store_true")
     args = parser.parse_args()
     output = args.output.resolve()
+    techniques = tuple(dict.fromkeys(args.technique or TECHNIQUES))
+    suites = tuple(dict.fromkeys(args.suite or ("appearance", "lifetime", "performance")))
     if args.generate_only:
         output.mkdir(parents=True, exist_ok=True)
-        fixtures = write_fixtures(output)
+        fixtures = write_fixtures(output) if any(suite != "footprint" for suite in suites) else {}
+        if "footprint" in suites:
+            fixtures["footprint"] = write_footprint_fixture(output)
+            sequence, _ = footprint_sequence(techniques, ("pixel", "off"), 1)
+            sequence.write(output / "footprint-native.sequence.json")
+            sequence, _ = footprint_sequence(techniques[:1], ("off",), FOOTPRINT_SUPERSAMPLE)
+            sequence.write(output / "footprint-supersampled.sequence.json")
         manifest = output / "fixtures.json"
         manifest.write_text(json.dumps(fixtures, default=str, indent=2) + "\n", encoding="utf-8")
         print(manifest)
@@ -699,10 +902,8 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="run-", dir=output))
     print(f"Captures: {output}", flush=True)
-    fixtures = write_fixtures(output)
+    fixtures = write_fixtures(output) if any(suite != "footprint" for suite in suites) else {}
     env = layer_environment(output, {}, validation, None)
-    techniques = tuple(dict.fromkeys(args.technique or TECHNIQUES))
-    suites = tuple(dict.fromkeys(args.suite or ("appearance", "lifetime", "performance")))
     report = dict(renderer=file_identity(renderer), validationLayer=layer_receipt, techniques=techniques,
                   passed=False, runs={}, checks={})
 
@@ -719,6 +920,8 @@ def main():
                 report["checks"][suite] = run_lifetime(run, fixtures, techniques[0])
             elif suite == "performance":
                 report["checks"][suite] = run_performance(run, fixtures, techniques)
+            elif suite == "footprint":
+                report["checks"][suite] = run_footprint(run, write_footprint_fixture(output), output, techniques)
             print(f"PASS {suite}", flush=True)
         require(file_identity(renderer) == report["renderer"], "Renderer executable changed during the regression")
         report["passed"] = True

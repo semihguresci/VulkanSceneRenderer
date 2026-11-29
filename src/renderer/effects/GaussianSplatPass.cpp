@@ -45,6 +45,7 @@ struct alignas(16) GaussianDrawPushConstants {
   uint32_t coefficientCount;
   uint32_t colorFlags;
   uint32_t boundedOitReservation;
+  uint32_t footprintFilter;
 };
 
 static_assert(sizeof(GpuGaussianSplat) == 48);
@@ -52,6 +53,7 @@ static_assert(offsetof(GaussianDrawPushConstants, splats) == 64);
 static_assert(offsetof(GaussianDrawPushConstants, coefficients) == 72);
 static_assert(offsetof(GaussianDrawPushConstants, coefficientCount) == 80);
 static_assert(offsetof(GaussianDrawPushConstants, boundedOitReservation) == 88);
+static_assert(offsetof(GaussianDrawPushConstants, footprintFilter) == 92);
 static_assert(sizeof(GaussianDrawPushConstants) == 96);
 
 struct GpuGaussianField {
@@ -398,7 +400,8 @@ void GaussianSplatPass::record(VkCommandBuffer command, const FrameRecordParams&
         .splats = generation.splatAddress + field.splatOffset,
         .coefficients = generation.coefficientAddress + field.coefficientOffset,
         .coefficientCount = field.coefficientCount, .colorFlags = field.colorFlags,
-        .boundedOitReservation = boundedReservation};
+        .boundedOitReservation = boundedReservation,
+        .footprintFilter = static_cast<uint32_t>(frame.gaussianSplats.footprintFilter)};
     vkCmdPushConstants(command, state.layout, kDrawStages, 0, sizeof(push), &push);
     vkCmdDraw(command, 4, field.count, 0, 0);
   }

@@ -34,6 +34,7 @@
 #include "Container/renderer/core/RendererDeviceCapabilities.h"
 #include "Container/renderer/core/RendererMsaa.h"
 #include "Container/renderer/debug/DebugRenderState.h"
+#include "Container/renderer/effects/GaussianSplatFootprintFilter.h"
 #include "Container/renderer/effects/VolumetricFogSettings.h"
 #include "Container/renderer/lighting/EditableLight.h"
 #include "Container/renderer/lighting/LightEditTypes.h"
@@ -486,6 +487,7 @@ private:
   OwnedSubsystems subs_;
   BorrowedServices svc_;
   VolumetricFogSettings volumetricFogSettings_;
+  GaussianSplatFootprintFilter gaussianSplatFilter_;
   std::string volumetricFogStatus_;
   std::string screenReflectionUnavailableReason_;
 
@@ -1157,6 +1159,7 @@ private:
   void createGraphicsPipelines();
   void ensureGaussianSplatPass();
   void createGaussianSplatPipelines(const std::filesystem::path& shaderDirectory);
+  void applyGaussianSplatFootprintFilter(GaussianSplatFootprintFilter filter);
   void prepareGaussianSplatFrame(FrameRecordParams& frame);
   void appendGaussianSplatTelemetry(nlohmann::json& json) const;
   [[nodiscard]] GaussianSplatSceneProviderSyncInput gaussianSplatProviderInput() const;

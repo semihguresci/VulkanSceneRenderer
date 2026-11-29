@@ -320,6 +320,7 @@ void printCommandLineHelp() {
   --asset-overlay MODE          Show geometry-lod, texture-residency, or off in window captures
   --asset-upload-mb N           Scene asset upload staging cap in MiB (0 uses existing limits)
   --render-technique NAME       Render technique
+  --gaussian-splat-filter MODE  Raster splat footprint filter off|pixel (off)
   --path-spp N                 Reference samples per frame [1,64] (1)
   --path-target-ms F           Adapt samples to a reference GPU pass budget [0.1,1000] ms
   --path-samples N             Reference sample limit [1,16777216] (65536)
@@ -1038,6 +1039,13 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     }
     if (arg == "--serialize-graphics") {
       config.serializeGraphics = true;
+      continue;
+    }
+    if (arg == "--gaussian-splat-filter") {
+      const auto mode = container::renderer::parseGaussianSplatFootprintFilter(requireValue(argc, argv, i, arg));
+      if (!mode)
+        throw std::invalid_argument("--gaussian-splat-filter expects off or pixel");
+      config.gaussianSplatFilter = *mode;
       continue;
     }
     if (arg == "--model") {

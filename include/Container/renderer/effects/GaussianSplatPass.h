@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Container/common/CommonVulkan.h"
+#include "Container/renderer/effects/GaussianSplatFootprintFilter.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -34,6 +35,7 @@ struct GaussianSplatInstance {
 struct FrameGaussianSplatState {
   std::shared_ptr<const GaussianSplatGpuGeneration> generation;
   std::vector<GaussianSplatInstance> instances;
+  GaussianSplatFootprintFilter footprintFilter{GaussianSplatFootprintFilter::Off};
 
   [[nodiscard]] bool hasDraws() const noexcept { return generation && !instances.empty(); }
 };
