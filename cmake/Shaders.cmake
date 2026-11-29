@@ -267,6 +267,13 @@ add_slang_output(
     -DOIT_MULTISAMPLED_GATHER=1)
 
 add_slang_output(
+    SLANG_OUTPUTS "${SHADERS_DIR}/gaussian_splats.slang" "vertMain"
+    "${COMPILED_SHADERS_DIR}/gaussian_splats_msaa.vert.spv" -DOIT_MULTISAMPLED_GATHER=1)
+add_slang_output(
+    SLANG_OUTPUTS "${SHADERS_DIR}/gaussian_splats.slang" "fragMain"
+    "${COMPILED_SHADERS_DIR}/gaussian_splats_msaa.frag.spv" -DOIT_MULTISAMPLED_GATHER=1)
+
+add_slang_output(
     SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_debug.slang" "fragMain"
     "${COMPILED_SHADERS_DIR}/bim_floor_plan_display_depth.frag.spv"
     -DBIM_FLOOR_PLAN_DISPLAY_DEPTH=1)

@@ -412,7 +412,7 @@ float3 FogTransparentColor(TransparentNode node, float2 uv, FogRay ray, FogColum
     // Opaque depths do not identify a surface in the transparent list.
     // Keep this layer's own depth and the unmodified spatial weights.
     return fog.viewport.z == kFogFroxels ? FroxelGridColor(uv, nodeDepth) :
-        FoggedColor(node.color.rgb, nodeDepth, ray.distancePerViewDepth, columns, columns.weights);
+        FoggedColor(OitNodeLinearColor(node), nodeDepth, ray.distancePerViewDepth, columns, columns.weights);
 }
 
 #if !defined(FOG_COMPOSITE_MSAA)
@@ -439,12 +439,33 @@ void compositeFog(uint3 id : SV_DispatchThreadID)
     {
         uint index = selected.indices[i];
         TransparentNode node = oitNodes[index];
-        node.color.rgb = FogTransparentColor(node, uv, ray, columns);
+        float3 fogged = FogTransparentColor(node, uv, ray, columns);
+        node.color.rgb = OitNodeUsesSrgb(node) ? OitEncodeSrgb(fogged) : fogged;
         oitNodes[index].color = node.color;
         oitNodes[index].fogSortRank = i + 1u;
     }
 }
 #else
+float3 CompositeFogAuthoredColor(float3 opaque, OitSortedNodes selected, float2 uv,
+                                 FogRay ray, FogColumns columns)
+{
+    float3 blended = all(isfinite(opaque)) ? opaque : 0.0.xxx;
+    bool encoded = false;
+    [loop] for (uint i = selected.count; i > 0u; --i)
+    {
+        const TransparentNode node = oitNodes[selected.indices[i - 1u]];
+        const bool nextEncoded = OitNodeUsesSrgb(node);
+        if (encoded != nextEncoded)
+            blended = nextEncoded ? OitEncodeSrgb(blended) : OitDecodeSrgb(blended);
+        encoded = nextEncoded;
+        const float3 fogged = FogTransparentColor(node, uv, ray, columns);
+        const float3 color = all(isfinite(fogged)) ? fogged : 0.0.xxx;
+        const float alpha = isfinite(node.color.a) ? saturate(node.color.a) : 0.0;
+        blended = lerp(blended, encoded ? OitEncodeSrgb(color) : color, alpha);
+    }
+    return encoded ? OitDecodeSrgb(blended) : blended;
+}
+
 float3 CompositeFogSample(uint2 pixel, uint samples, uint sampleIndex, uint head)
 {
 #if defined(VOLUMETRIC_FOG_LAYERED_SAMPLES)
@@ -467,6 +488,8 @@ float3 CompositeFogSample(uint2 pixel, uint samples, uint sampleIndex, uint head
     [loop] for (uint i = 0u; i < selected.count; ++i)
     {
         TransparentNode node = oitNodes[selected.indices[i]];
+        if (OitNodeUsesSrgb(node))
+            return CompositeFogAuthoredColor(opaque, selected, uv, ray, columns);
         float alpha = isfinite(node.color.a) ? saturate(node.color.a) : 0.0;
         float3 fogged = FogTransparentColor(node, uv, ray, columns);
         accumulated += revealage * alpha * (all(isfinite(fogged)) ? fogged : 0.0.xxx);

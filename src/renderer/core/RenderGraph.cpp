@@ -72,6 +72,7 @@ constexpr std::array<std::string_view, kRenderPassIdCount> kRenderPassNames = {
     "BimReflectionDisplayOverlays",
     "VolumetricFogPrepare",
     "SceneRefractionSnapshot",
+    "GaussianSplats",
 };
 
 static_assert(kRenderPassNames.size() == kRenderPassIdCount);
@@ -163,6 +164,7 @@ constexpr std::array kBimGBufferDependencies{
     RenderPassId::BimDepthPrepass,
 };
 constexpr std::array kPostOpaqueDependencies{RenderPassId::Lighting};
+constexpr std::array kGaussianSplatDependencies{RenderPassId::Lighting, RenderPassId::OitClear};
 constexpr std::array kExposureAdaptationDependencies{
     RenderPassId::Lighting,
 };
@@ -239,6 +241,7 @@ constexpr std::array kOpenVdbVolumeOptionalScheduleDependencies{
     RenderPassId::ScreenReflections,
     RenderPassId::SceneRefractionSnapshot,
     RenderPassId::BimReflectionDisplayOverlays,
+    RenderPassId::GaussianSplats,
     RenderPassId::VolumetricFogPrepare,
 };
 constexpr std::array kTransformGizmosScheduleDependencies{
@@ -705,6 +708,7 @@ bool isProtectedRenderPass(RenderPassId id) {
   case RenderPassId::ReflectionSurfaceIds:
   case RenderPassId::BimReflectionDisplayOverlays:
   case RenderPassId::SceneRefractionSnapshot:
+  case RenderPassId::GaussianSplats:
   case RenderPassId::PbrAuxiliary:
   case RenderPassId::OitClear:
   case RenderPassId::TransparentPick:
@@ -727,6 +731,8 @@ std::span<const RenderPassId> renderPassDependencies(RenderPassId id) {
     case RenderPassId::BimReflectionDisplayOverlays:
     case RenderPassId::SceneRefractionSnapshot:
       return kPostOpaqueDependencies;
+    case RenderPassId::GaussianSplats:
+      return kGaussianSplatDependencies;
     case RenderPassId::HiZGenerate:
       return kHiZDependencies;
     case RenderPassId::OcclusionCull:
@@ -1641,6 +1647,8 @@ uint64_t RenderGraph::computePreparedFrameSignature(
   mix(params.runtime.sceneExtent.width);
   mix(params.runtime.sceneExtent.height);
   mix(params.runtime.sceneRefraction.colorSnapshot != VK_NULL_HANDLE);
+  mix(params.gaussianSplats.hasDraws());
+  mixPointer(params.services.gaussianSplatPass);
   mix(params.scene.objectDataRevision);
   mix(params.bim.scene.objectDataRevision);
   mix(params.draws.sourceRevision);

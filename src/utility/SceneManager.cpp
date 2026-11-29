@@ -30,6 +30,7 @@
 #include "Container/geometry/GltfSceneExport.h"
 #include "Container/geometry/GltfLinkedAssets.h"
 #include "Container/geometry/Mesh.h"
+#include "Container/scene/GaussianSplatAsset.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/PipelineManager.h"
@@ -1964,6 +1965,7 @@ container::geometry::GltfLoadResult SceneManager::prepareGltfModel(
   options.requireSelfContained = requireSelfContained;
   options.enableExperimentalMaterials = enableExperimentalMaterials;
   options.enableOpacityMicromaps = enableOpacityMicromaps;
+  options.enableGaussianSplats = !mergeInput;
   options.mergeInput = mergeInput;
   options.stop = stop;
   options.fingerprintPrimarySource = !mergeInput;
@@ -2446,6 +2448,8 @@ float SceneManager::importScale() const {
 tinygltf::Model SceneManager::buildSceneExport(const SceneGraph& graph,
     const container::geometry::gltf::GltfLinkedPortableExportOptions* linked,
     const container::geometry::Model* baseGeometry) const {
+  if (gaussianSplatAsset_)
+    throw std::runtime_error("Portable scene export cannot preserve Gaussian splats");
   auto source = exportSource_;
   if (linked) {
     if (linked->linkedGraphNodes.size() != graph.nodeCount() ||
@@ -3458,6 +3462,7 @@ void SceneManager::loadGltfAssets(int requestedScene,
       selectedScene_=requestedScene>=0 ? size_t(requestedScene) : catalog.defaultScene;
       sceneCatalog_=std::move(catalog);
       gltfModel_ = std::move(result.gltfModel);
+      gaussianSplatAsset_ = std::move(result.gaussianSplats);
       linkedComposition_ = std::move(result.linkedComposition);
       initializeLinkedAssetState();
       if(!gltfModel_.scenes.empty()) gltfModel_.defaultScene=int(selectedScene_);
@@ -4111,9 +4116,47 @@ void SceneManager::updateModelBounds(const SceneGraph* graph) {
   modelBounds_ = calculateModelBounds(graph);
 }
 
+std::span<const GaussianSplatField> SceneManager::gaussianSplatFieldsForNode(
+    int32_t sourceNodeIndex) const noexcept {
+  if (!gaussianSplatAsset_ || sourceNodeIndex < 0 ||
+      static_cast<size_t>(sourceNodeIndex) >= gaussianSplatAsset_->sourceNodeMeshes.size())
+    return {};
+  const int mesh = gaussianSplatAsset_->sourceNodeMeshes[static_cast<size_t>(sourceNodeIndex)];
+  if (mesh < 0)
+    return {};
+  // Detached import emits fields in source mesh and primitive order.
+  const auto matches = std::ranges::equal_range(gaussianSplatAsset_->fields,
+      static_cast<size_t>(mesh), {}, &GaussianSplatField::sourceMesh);
+  return {matches.begin(), matches.end()};
+}
+
+SceneProviderBounds SceneManager::gaussianSplatNodeBounds(
+    int32_t sourceNodeIndex, const glm::mat4& world) const noexcept {
+  SceneProviderBounds result;
+  for (const auto& field : gaussianSplatFieldsForNode(sourceNodeIndex)) {
+    if (!field.bounds.valid)
+      continue;
+    const glm::vec3 localCenter = (field.bounds.min + field.bounds.max) * 0.5f;
+    const glm::vec3 localExtent = (field.bounds.max - field.bounds.min) * 0.5f;
+    const glm::vec3 center = glm::vec3(world * glm::vec4(localCenter, 1.0f));
+    const glm::vec3 extent = glm::abs(glm::vec3(world[0])) * localExtent.x +
+                             glm::abs(glm::vec3(world[1])) * localExtent.y +
+                             glm::abs(glm::vec3(world[2])) * localExtent.z;
+    const glm::vec3 lower = center - extent;
+    const glm::vec3 upper = center + extent;
+    if (!std::isfinite(lower.x) || !std::isfinite(lower.y) || !std::isfinite(lower.z) ||
+        !std::isfinite(upper.x) || !std::isfinite(upper.y) || !std::isfinite(upper.z))
+      continue;
+    result.min = result.valid ? glm::min(result.min, lower) : lower;
+    result.max = result.valid ? glm::max(result.max, upper) : upper;
+    result.valid = true;
+  }
+  return result;
+}
+
 ModelBounds SceneManager::calculateModelBounds(const SceneGraph* graph) const {
   ModelBounds bounds;
-  if (vertices_.empty()) {
+  if (vertices_.empty() && !gaussianSplatAsset_) {
     return bounds;
   }
 
@@ -4121,6 +4164,17 @@ ModelBounds SceneManager::calculateModelBounds(const SceneGraph* graph) const {
       [this,graph](const std::function<void(const glm::vec3&)>& visit) {
         const glm::mat4 rootTransform =
             importScaleTransform(config_.importScale);
+
+        const auto emitSplatBounds = [&](int32_t sourceNode, const glm::mat4& world) {
+          const auto splats = gaussianSplatNodeBounds(sourceNode, world);
+          if (!splats.valid)
+            return;
+          for (uint32_t corner = 0; corner < 8; ++corner) {
+            visit({corner & 1 ? splats.max.x : splats.min.x,
+                   corner & 2 ? splats.max.y : splats.min.y,
+                   corner & 4 ? splats.max.z : splats.min.z});
+          }
+        };
 
         auto emitPrimitive = [&](uint32_t primitiveIndex,
                                  const glm::mat4& transform) {
@@ -4153,10 +4207,17 @@ ModelBounds SceneManager::calculateModelBounds(const SceneGraph* graph) const {
             if(!graph->isNodeRetired(id) && graph->isNodeEffectivelyVisible(id))
               emitPrimitive(node.primitiveIndex,inverseOuterRoot*node.worldTransform);
           }
+          if (gaussianSplatAsset_) {
+            for (uint32_t id = 0; id < graph->nodeCount(); ++id) {
+              const auto& node = *graph->getNode(id);
+              if (node.sourceNodeIndex >= 0 && graph->isNodeEffectivelyVisible(id))
+                emitSplatBounds(node.sourceNodeIndex, inverseOuterRoot * node.worldTransform);
+            }
+          }
           return;
         }
 
-        if (!gltfModel_.nodes.empty() && !gltfModel_.meshes.empty()) {
+        if (!gltfModel_.nodes.empty() && (!gltfModel_.meshes.empty() || gaussianSplatAsset_)) {
           std::vector<uint32_t> meshPrimitiveBase(gltfModel_.meshes.size(), 0);
           uint32_t primitiveOffset = 0;
           for (size_t meshIndex = 0; meshIndex < gltfModel_.meshes.size();
@@ -4186,6 +4247,8 @@ ModelBounds SceneManager::calculateModelBounds(const SceneGraph* graph) const {
               if (visible.IsBool() && !visible.Get<bool>()) continue;
             }
             const auto worldTransform = parentTransform * nodeLocalTransform(node);
+            if (gaussianSplatAsset_)
+              emitSplatBounds(index, worldTransform);
 
             if (node.mesh >= 0 && size_t(node.mesh) < gltfModel_.meshes.size()) {
               const auto& mesh = gltfModel_.meshes[size_t(node.mesh)];
@@ -4492,6 +4555,7 @@ void SceneManager::writeMaterialTextureImageDescriptors(
 }
 
 void SceneManager::resetLoadedAssets() {
+  gaussianSplatAsset_.reset();
   opacityMicromapState_.reset();
   opacityMicromapGeometryRevision_.reset();
   linkedComposition_.reset();

@@ -495,6 +495,7 @@ forwardRasterDepthPrepassReadiness(const FrameRecordParams &p) {
   const bool bimOpaqueDraws = hasBimOpaqueDrawCommands(p.bim);
   const bool transparentDraws = hasTransparentDrawCommands(p);
   if (!sceneOpaqueDraws && !bimOpaqueDraws && !transparentDraws &&
+      !p.gaussianSplats.hasDraws() &&
       !hasForwardRasterNativePrimitiveDraws(p) &&
       !hasForwardRasterSkyInputs(p) && !pathTracingFloorPlanNeedsDepth(p)) {
     return renderPassNotNeeded();
@@ -742,6 +743,7 @@ void recordForwardRasterLocalShadowPass(VkCommandBuffer cmd,
 forwardRasterDepthReadOnlyReadiness(const FrameRecordParams &p) {
   if (!hasOpaqueDrawCommands(p.draws) && !hasBimOpaqueDrawCommands(p.bim) &&
       !hasTransparentDrawCommands(p) &&
+      !p.gaussianSplats.hasDraws() &&
       !hasForwardRasterNativePrimitiveDraws(p) &&
       !hasForwardRasterSkyInputs(p) && !pathTracingFloorPlanNeedsDepth(p)) {
     return renderPassNotNeeded();
@@ -781,6 +783,7 @@ forwardRasterPostProcessDescriptorSets(const FrameRecordParams &p) {
 [[nodiscard]] bool forwardRasterHasTransparentWork(const FrameRecordParams &p) {
   return rasterFrameAllowsOit(p) &&
          (hasTransparentDrawCommands(p) || hasBimTransparentGeometry(p) || hasBimNativeOitDrawCommands(p) ||
+          p.gaussianSplats.hasDraws() ||
           ((hasMultisampleBimOverlayDraws(p) || hasMultisampleRasterWireframeOverlayDraws(p) ||
             hasMultisampleRasterEditorDiagnosticDraws(p)) &&
            usesMultisampleOit(p)));
@@ -1534,6 +1537,7 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
   graph.setPassResourceAccess(RenderPassId::BimReflectionDisplayOverlays,
       {RenderResourceId::SceneColor, RenderResourceId::SceneDepth},
       {RenderResourceId::OitStorage}, {RenderResourceId::SceneColor, RenderResourceId::OitStorage});
+  registerGaussianSplatPass(temporalGraph);
   registerVolumetricFogPreparePass(temporalGraph, RenderPassId::Lighting, context.deferredRaster);
   graph.addPass(RenderPassId::OpenVdbVolume,
                 [sharedContext = context.deferredRaster](VkCommandBuffer cmd, const FrameRecordParams& p) {

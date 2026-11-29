@@ -3,6 +3,33 @@
 #include "oit_select_common.slang"
 #undef OIT_SELECTION_NODES
 
+float4 CompositeAuthoredColor(float3 sceneColor, uint sortedIndices[MAX_OIT_NODES_PER_PIXEL], uint nodeCount,
+                               out float3 transparentColor, out float revealage)
+{
+    float3 blended = sceneColor;
+    transparentColor = 0.0.xxx;
+    revealage = 1.0;
+    bool encoded = false;
+    [loop] for (uint i = nodeCount; i > 0u; --i)
+    {
+        const TransparentNode node = transparentNodes[sortedIndices[i - 1u]];
+        const bool nextEncoded = OitNodeUsesSrgb(node);
+        if (encoded != nextEncoded)
+        {
+            blended = nextEncoded ? OitEncodeSrgb(blended) : OitDecodeSrgb(blended);
+            transparentColor = nextEncoded ? OitEncodeSrgb(transparentColor) : OitDecodeSrgb(transparentColor);
+            encoded = nextEncoded;
+        }
+        const float alpha = saturate(FiniteOr(node.color.a, 0.0));
+        const float3 color = FiniteColorOr(node.color.rgb, 0.0.xxx);
+        blended = lerp(blended, color, alpha);
+        transparentColor = lerp(transparentColor, color, alpha);
+        revealage *= 1.0 - alpha;
+    }
+    transparentColor = FiniteColorOr(encoded ? OitDecodeSrgb(transparentColor) : transparentColor, 0.0.xxx);
+    return float4(FiniteColorOr(encoded ? OitDecodeSrgb(blended) : blended, sceneColor), 1.0);
+}
+
 float4 CompositeFrontToBack(float3 sceneColor, uint sortedIndices[MAX_OIT_NODES_PER_PIXEL], uint nodeCount,
                             out float3 transparentColor, out float revealage)
 {
@@ -16,6 +43,8 @@ float4 CompositeFrontToBack(float3 sceneColor, uint sortedIndices[MAX_OIT_NODES_
     for (uint i = 0u; i < nodeCount; ++i)
     {
         TransparentNode node = transparentNodes[sortedIndices[i]];
+        if (OitNodeUsesSrgb(node))
+            return CompositeAuthoredColor(safeSceneColor, sortedIndices, nodeCount, transparentColor, revealage);
         float alpha = saturate(FiniteOr(node.color.a, 0.0));
         float weight =
             saturate(FiniteOr((1.0 - accumAlpha) * alpha, 0.0));

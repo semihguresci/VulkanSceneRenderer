@@ -87,6 +87,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/FrameRecorder.cpp
     renderer/core/RendererMsaa.cpp
     renderer/core/RendererFrontend.cpp
+    renderer/core/RendererFrontendGaussianSplats.cpp
     renderer/core/RendererFrontendAssetDiagnostics.cpp
     renderer/core/RendererFrontendGeometryLod.cpp
     renderer/core/RendererFrontendTextureStreaming.cpp
@@ -164,6 +165,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/effects/BloomManager.cpp
     renderer/effects/ExposureManager.cpp
     renderer/effects/ScreenReflectionPass.cpp
+    renderer/effects/GaussianSplatPass.cpp
     renderer/effects/SceneRefraction.cpp
     renderer/effects/VolumetricFogPass.cpp
     renderer/effects/OitManager.cpp

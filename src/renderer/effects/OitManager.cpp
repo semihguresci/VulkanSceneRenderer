@@ -55,6 +55,10 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
       temporalSceneColorLayout(frame) == VK_IMAGE_LAYOUT_GENERAL)
     return false;
 
+  if (frame.gaussianSplats.hasDraws() && frame.services.gaussianSplatPass &&
+      !frame.services.gaussianSplatPass->supportsMultisampleGather())
+    return false;
+
   const auto* color = frame.imageBinding(technique, "scene-color-msaa");
   if (color == nullptr || color->image == VK_NULL_HANDLE || color->view == VK_NULL_HANDLE ||
       color->samples == VK_SAMPLE_COUNT_1_BIT || color->format != VK_FORMAT_R16G16B16A16_SFLOAT ||

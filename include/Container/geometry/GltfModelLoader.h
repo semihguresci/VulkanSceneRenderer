@@ -19,6 +19,8 @@
 #include <stop_token>
 #include <vector>
 
+namespace container::scene { struct GaussianSplatAsset; }
+
 namespace container::geometry {
 
 namespace gltf { struct GltfLinkedCompositionInfo; }
@@ -32,6 +34,7 @@ struct GltfLoadResult {
   gltf::GltfOpacityMicromapAssets opacityMicromaps;
   std::shared_ptr<const gltf::GltfLinkedCompositionInfo> linkedComposition;
   std::optional<container::util::ContentFingerprint> sourceFingerprint;
+  std::shared_ptr<const container::scene::GaussianSplatAsset> gaussianSplats;
 };
 
 namespace gltf {
@@ -53,6 +56,8 @@ struct LoadOptions {
   // Use the pinned retroreflection and scatter material draft definitions.
   bool enableExperimentalMaterials{false};
   bool enableOpacityMicromaps{false};
+  // The raster editor publishes splats separately from the triangle meshes.
+  bool enableGaussianSplats{false};
   InstancingLimits instancing;
   // Reject required features unavailable to the consumer and omit their
   // declared optional payloads before consuming the core fallback.

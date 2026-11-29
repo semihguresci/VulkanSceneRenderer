@@ -29,6 +29,8 @@ const std::array kExtensions{
                         "Authored inherited eligibility, nearest-hit ancestor routing and graph selection events; no trace-through of excluded geometry"},
     ExtensionCapability{"KHR_node_hoverability", Partial,
                         "Authored inherited eligibility, nearest-hit ancestor routing and graph hover events; no trace-through of excluded geometry"},
+    ExtensionCapability{"KHR_gaussian_splatting", Partial,
+                        "Uncompressed ellipse kernels with SH degrees 0–3 in raster rendering"},
     ExtensionCapability{"KHR_materials_unlit", Supported, "Unlit material shading"},
     ExtensionCapability{"KHR_materials_specular", Supported,
                         "Specular factor/color and textures"},

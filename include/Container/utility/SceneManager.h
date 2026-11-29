@@ -79,6 +79,9 @@ struct RayOpacityMicromapRange;
 
 namespace container::scene {
 
+struct GaussianSplatField;
+struct SceneProviderBounds;
+
 struct ModelBounds {
   glm::vec3 min{0.0f};
   glm::vec3 max{0.0f};
@@ -743,6 +746,13 @@ class SceneManager {
       std::optional<container::geometry::Model>* previousGeometry = nullptr);
   [[nodiscard]] tinygltf::Model& animationSource() { return gltfModel_; }
   [[nodiscard]] const tinygltf::Model& animationSource() const { return gltfModel_; }
+  [[nodiscard]] const std::shared_ptr<const GaussianSplatAsset>& gaussianSplatAsset() const noexcept {
+    return gaussianSplatAsset_;
+  }
+  [[nodiscard]] std::span<const GaussianSplatField> gaussianSplatFieldsForNode(
+      int32_t sourceNodeIndex) const noexcept;
+  [[nodiscard]] SceneProviderBounds gaussianSplatNodeBounds(
+      int32_t sourceNodeIndex, const glm::mat4& world) const noexcept;
   [[nodiscard]] container::geometry::gltf::GltfNodeFlagEdit prepareGltfNodeFlagEdit(
       size_t sourceNode, const std::array<std::optional<bool>, 3>& changes) const;
   [[nodiscard]] container::geometry::gltf::GltfCameraAuthoringSourceView authoredCameraSourceView() const noexcept {
@@ -1119,6 +1129,7 @@ class SceneManager {
   std::vector<uint32_t> sourcePrimitiveToRuntime_{};
   std::vector<int32_t> runtimePrimitiveToSource_{};
   tinygltf::Model gltfModel_{};
+  std::shared_ptr<const GaussianSplatAsset> gaussianSplatAsset_;
   // Construct map sentinels during ordinary manager preparation. Generic
   // std::swap(Model) move-constructs a temporary and allocates on MSVC despite
   // TinyGLTF's declared noexcept moves; publication reuses this scratch instead.
