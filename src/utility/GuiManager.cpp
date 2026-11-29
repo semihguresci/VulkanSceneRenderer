@@ -8081,8 +8081,12 @@ void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
   if (isAngleMeasurement(mode)) {
     std::array<MeasurementCandidate, 3> anglePoints;
     size_t count = points.size();
-    for (size_t index = 0; index < count; ++index)
+    bool showReadout = !measurementEditObservationChanged_;
+    for (size_t index = 0; index < count; ++index) {
       anglePoints[index] = points[index].point;
+      if ((!preview || measurementMovingAnchor_ != index) && MeasurementNeedsRebind(points[index].status))
+        showReadout = false;
+    }
     auto activePoint = measurementSelectedAnchor_;
     if (preview) {
       const size_t index = measurementMovingAnchor_.value_or(count);
@@ -8091,7 +8095,7 @@ void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
       activePoint = index;
     }
     drawAngleMeasurementOverlay(clipBounds, viewProjection, std::span{anglePoints}.first(count),
-                                mode, activePoint, !measurementEditingIndex_ || canFinishMeasurement());
+                                mode, activePoint, showReadout);
     return;
   }
 
