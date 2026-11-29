@@ -40,7 +40,6 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -1304,15 +1303,24 @@ void includeBoundsBox(const BimElementBounds &bounds, glm::vec3 &boundsMin,
   includeBoundsPoint(bounds.max, boundsMin, boundsMax, hasBounds);
 }
 
-[[nodiscard]] bool
-stringContainsAny(std::string_view value,
-                  std::initializer_list<std::string_view> needles) {
-  for (std::string_view needle : needles) {
-    if (value.find(needle) != std::string_view::npos) {
-      return true;
-    }
+[[nodiscard]] std::string floorPlanClassification(const std::string &label) {
+  constexpr std::string_view whitespace = " \t\r\n";
+  const auto first = label.find_first_not_of(whitespace);
+  if (first == std::string::npos) {
+    return {};
   }
-  return false;
+  auto classification = lowerAscii(label.substr(first, label.find_last_not_of(whitespace) - first + 1));
+  if (classification.starts_with("ifc")) {
+    classification.erase(0, 3);
+  }
+  return classification;
+}
+
+[[nodiscard]] bool excludesFloorPlan(std::string_view classification) {
+  constexpr std::array<std::string_view, 8> excluded{
+      "roof", "rooftype", "roof slab", "roof covering", "covering",
+      "coveringtype", "terrain", "site"};
+  return std::ranges::find(excluded, classification) != excluded.end();
 }
 
 [[nodiscard]] bool elementContributesToFloorPlan(
@@ -1320,16 +1328,22 @@ stringContainsAny(std::string_view value,
   if (element.geometryKind != container::geometry::dotbim::GeometryKind::Mesh) {
     return false;
   }
-  std::string label = element.type;
-  label += ' ';
-  label += element.objectType;
-  label += ' ';
-  label += element.displayName;
-  label = lowerAscii(std::move(label));
-  if (stringContainsAny(label, {"roof", "covering", "terrain", "site"})) {
+  const auto classification = floorPlanClassification(element.type);
+  if (excludesFloorPlan(classification)) {
     return false;
   }
-  return true;
+
+  // Concrete classes take precedence over names such as "Composite wall".
+  // Generic meshes and classes with roof or terrain subtypes may need metadata.
+  constexpr std::array<std::string_view, 13> requiresClassification{
+      "", "mesh", "element", "buildingelementproxy", "proxy", "buildingelement",
+      "builtelement", "usdgeommesh", "usdgeommeshinstance", "slab",
+      "slabstandardcase", "slabelementedcase", "geographicelement"};
+  if (std::ranges::find(requiresClassification, classification) == requiresClassification.end()) {
+    return true;
+  }
+  const auto objectType = floorPlanClassification(element.objectType);
+  return !excludesFloorPlan(objectType.empty() ? floorPlanClassification(element.displayName) : objectType);
 }
 
 constexpr double kFloorPlanQuantizationScale = 1000.0;

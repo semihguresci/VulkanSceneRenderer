@@ -833,6 +833,57 @@ TEST_F(BimPreparationTests, BuildsGroundAndStoreyFloorPlansInOrder) {
   EXPECT_NEAR(storeys.boundsRadius * storeys.boundsRadius, 47.5f, 0.00001f);
 }
 
+TEST_F(BimPreparationTests, UsesClassificationForFloorPlanExclusions) {
+  std::ofstream file(fixturePath(), std::ios::binary);
+  file << R"json({
+    "schema_version": "1.1.0",
+    "meshes": [{"mesh_id": 1, "coordinates": [0,0,0, 2,0,0, 0,0,2],
+                "indices": [0,1,2]}],
+    "elements": [
+      {"mesh_id": 1, "guid": "plain-wall", "type": "IfcWall", "name": "West wall",
+       "storeyName": "Ground", "vector": {"z": 1}},
+      {"mesh_id": 1, "guid": "composite-wall", "type": "IfcWall", "name": "Composite wall",
+       "storeyName": "Lower", "vector": {"x": 4, "z": 3}},
+      {"mesh_id": 1, "guid": "roof-side-wall", "type": "IfcWall", "name": "Roof-side wall",
+       "storeyName": "Upper", "vector": {"x": 8, "z": 7}},
+      {"mesh_id": 1, "guid": "composite-door", "type": "IfcDoor", "name": "Composite service door",
+       "objectType": "Composite assembly", "storeyName": "Mezzanine", "vector": {"x": 12, "z": 5}},
+      {"mesh_id": 1, "guid": "roof", "type": "IfcRoof", "name": "Envelope",
+       "storeyName": "Upper", "vector": {"x": 16, "z": -11}},
+      {"mesh_id": 1, "guid": "site", "type": "IfcSite", "name": "Context",
+       "storeyName": "Lower", "vector": {"x": 20, "z": -12}},
+      {"mesh_id": 1, "guid": "generic-site", "type": "Mesh", "name": "Survey boundary",
+       "objectType": "Site", "storeyName": "Mezzanine", "vector": {"x": 24, "z": -13}},
+      {"mesh_id": 1, "guid": "roof-slab", "type": "IfcSlab", "objectType": "Roof slab",
+       "storeyName": "Upper", "vector": {"x": 28, "z": -14}},
+      {"mesh_id": 1, "guid": "terrain", "type": "IfcGeographicElement", "objectType": " Terrain ",
+       "storeyName": "Lower", "vector": {"x": 32, "z": -15}}
+    ]
+  })json";
+  file.close();
+  ASSERT_TRUE(file);
+
+  const auto scene = container::renderer::BimManager::prepareScene(
+      container::util::pathToUtf8(fixturePath()), 1.0f);
+  ASSERT_EQ(scene.model.elements.size(), 9u);
+  const auto verify = [&](const auto &overlay, const auto &positions) {
+    ASSERT_EQ(overlay.indexCount, positions.size());
+    ASSERT_LE(size_t(overlay.firstIndex) + overlay.indexCount, scene.uploadIndices.size());
+    for (size_t i = 0; i < positions.size(); ++i) {
+      const size_t vertex = scene.uploadIndices[overlay.firstIndex + i];
+      ASSERT_GE(vertex, scene.model.vertices.size());
+      ASSERT_LT(vertex, scene.uploadVertices.size());
+      EXPECT_EQ(scene.uploadVertices[vertex].position, positions[i]);
+    }
+  };
+  verify(scene.floorPlanGround, std::array{
+      glm::vec3{0, 0, 0}, glm::vec3{2, 0, 0}, glm::vec3{4, 0, 0}, glm::vec3{6, 0, 0},
+      glm::vec3{8, 0, 0}, glm::vec3{10, 0, 0}, glm::vec3{12, 0, 0}, glm::vec3{14, 0, 0}});
+  verify(scene.floorPlanSourceElevation, std::array{
+      glm::vec3{0, 1, 0}, glm::vec3{2, 1, 0}, glm::vec3{4, 3, 0}, glm::vec3{6, 3, 0},
+      glm::vec3{8, 7, 0}, glm::vec3{10, 7, 0}, glm::vec3{12, 5, 0}, glm::vec3{14, 5, 0}});
+}
+
 TEST_F(BimPreparationTests, RetainsStoreyMembershipForSharedFloorPlanEdges) {
   std::ofstream file(fixturePath(), std::ios::binary);
   file << R"json({
