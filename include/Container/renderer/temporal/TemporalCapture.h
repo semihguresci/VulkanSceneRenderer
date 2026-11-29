@@ -31,6 +31,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -362,6 +363,9 @@ struct CaptureSample {
   std::string objectName{};
   CaptureEvent event{};
 };
+
+inline constexpr auto kCaptureTechniqueNames = std::to_array<std::string_view>(
+    {"forward-raster", "deferred-raster", "path-tracing", "ray-tracing"});
 
 // Pure, deterministic keyframe evaluation. Capture scripts never use elapsed
 // wall time, and an event applies exactly once at its named simulation frame.
@@ -942,9 +946,9 @@ public:
             capturePixel(pointer.at("pixel"), "viewportPointer")};
       }
       event.technique = value.value("technique", std::string{});
-      if (!event.technique.empty() && event.technique != "forward-raster" &&
-          event.technique != "deferred-raster" && event.technique != "path-tracing" &&
-          event.technique != "ray-tracing")
+      if (!event.technique.empty() &&
+          std::ranges::find(kCaptureTechniqueNames, std::string_view{event.technique}) ==
+              kCaptureTechniqueNames.end())
         throw std::invalid_argument("Invalid capture render technique");
       event.reload = value.value("reload", std::string{});
       if (value.contains("environmentYaw")) {
