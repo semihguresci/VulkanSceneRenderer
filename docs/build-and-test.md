@@ -226,6 +226,31 @@ same commit recorded in `build-info.json`. Mark preview builds as prereleases.
 See [GFXReconstruct debugging](gfxreconstruct.md) for optional API capture,
 replay, mapped-memory troubleshooting, and the opt-in GPU replay smoke test.
 
+### Windows keyboard review
+
+Run this check from the Visual Studio developer shell on a Windows display set
+to 150% scale. It uses a Ninja Release build and the Khronos validation layer.
+
+```powershell
+cmake --build out/build/windows-release --target VulkanSceneRenderer
+$env:VK_LAYER_PATH = "$env:VULKAN_SDK/Bin"
+python tests/validation/keyboard_review_windows_runtime_regression.py `
+  --build-dir out/build/windows-release --output-dir out/keyboard-review
+```
+
+The check dispatches Windows key messages to a private hidden GLFW window and
+verifies that the window uses 144 DPI and the editor uses 150% UI scaling. It
+opens a BIM model, reads a selected element's property, places and corrects a
+ruler, undoes the correction, restores a sectioned viewpoint, and exports the
+measurement CSV and BCF view. The output directory contains the checked
+evidence, screenshots, and measured results.
+
+On Windows build 26300 at 144 DPI, the MSVC Release check read the selected
+IFC element's `ReviewCheckRating` as `120 min`. It created a 2 m ruler,
+corrected it to 3 m, and confirmed undo and CSV export restored 2 m. The final
+BCF selected Anchor B and contained the restored section 0.25 m above the IFC
+origin. The earlier export selected Anchor A and had no clipping plane.
+
 The frame-resource initialization regression checks startup, resize, and a
 live 1× → 4× → 1× MSAA change with transparency and GPU picking in both raster
 techniques. Run it with the Khronos validation layer available on a device

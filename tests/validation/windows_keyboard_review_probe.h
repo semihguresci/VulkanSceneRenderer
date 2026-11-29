@@ -1,0 +1,126 @@
+#pragma once
+
+// This header is included exclusively by the private Application.cpp copy
+// built by the Windows release regression. It sends keyboard messages through
+// the running GLFW window and records passive observations after real frames.
+#include <imgui_internal.h>
+#include <nlohmann/json.hpp>
+
+#include "windows_keyboard_review_observation.h"
+
+#include <Windows.h>
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace keyboard_review_test {
+
+class Playback {
+ public:
+  void beforeFrame(GLFWwindow *window, container::renderer::RendererFrontend &renderer) {
+    if (!command_) {
+      std::ifstream input("keyboard-request-" + std::to_string(sequence_) + ".json");
+      if (!input) return;
+      command_ = nlohmann::json::parse(input);
+      action_ = command_->at("action").get<std::string>();
+      frame_ = 0;
+      if (!focused_) {
+        // Report focus only to our hidden window. Do not activate it on the
+        // desktop or send input to any other process.
+        SendMessageW(glfwGetWin32Window(window), WM_SETFOCUS, 0, 0);
+        focused_ = true;
+      }
+    }
+
+    const HWND native = glfwGetWin32Window(window);
+    if (action_ == "keys") {
+      const auto keys = command_->at("keys").get<std::vector<UINT>>();
+      if (frame_ == 0) {
+        for (UINT key : keys) DispatchKey(native, key, true);
+      } else {
+        for (auto key = keys.rbegin(); key != keys.rend(); ++key) DispatchKey(native, *key, false);
+      }
+    } else if (action_ == "text") {
+      SendText(native, command_->at("text").get<std::string>());
+    } else if (action_ == "screenshot") {
+      renderer.requestScreenshot(command_->at("path").get<std::string>());
+    } else if (action_ == "close") {
+      glfwSetWindowShouldClose(window, GLFW_TRUE);
+    }
+  }
+
+  void afterFrame(GLFWwindow *window, container::renderer::RendererFrontend &renderer) {
+    if (!command_) return;
+    ++frame_;
+    if (action_ == "keys" && frame_ < 2) return;
+    if (action_ == "wait" && frame_ < command_->value("frames", 1u)) return;
+    if (action_ == "telemetry") renderer.writeCaptureTelemetry(command_->at("path").get<std::string>());
+
+    nlohmann::json result{{"action", action_}, {"nativeDpi", GetDpiForWindow(glfwGetWin32Window(window))}};
+    if (const auto *context = ImGui::GetCurrentContext()) {
+      result["styleScale"] = context->Style.FontScaleDpi;
+      result["keyboardNavigation"] = (context->IO.ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard) != 0;
+      result["navId"] = context->NavId;
+      result["activeId"] = context->ActiveId;
+      result["focusVisible"] = context->NavCursorVisible;
+      result["wantTextInput"] = context->IO.WantTextInput;
+      result["navWindow"] = context->NavWindow ? context->NavWindow->Name : "";
+      if (const auto focus = widgetLabels.find(context->NavId); focus != widgetLabels.end())
+        result["focusedWidget"] = focus->second;
+      result["frame"] = context->FrameCount;
+    }
+    if (!inspectedProperty.is_null()) result["property"] = inspectedProperty;
+    if (!renderedMeasurement.is_null()) result["measurement"] = renderedMeasurement;
+    std::ofstream reply("keyboard-result-" + std::to_string(sequence_) + ".json", std::ios::binary);
+    reply << result.dump() << '\n';
+    command_.reset();
+    ++sequence_;
+  }
+
+ private:
+  void DispatchKey(HWND native, UINT key, bool pressed) {
+    if (key >= keys_.size()) throw std::runtime_error("Invalid Windows virtual key in test");
+    keys_[key] = pressed;
+    std::array<BYTE, 256> previous{};
+    if (!GetKeyboardState(previous.data())) throw std::runtime_error("Could not read Windows test key state");
+    auto state = previous;
+    for (size_t index = 0; index < keys_.size(); ++index) {
+      if (keys_[index]) state[index] |= 0x80;
+    }
+    if (!pressed) state[key] &= 0x7f;
+    state[VK_LCONTROL] = state[VK_CONTROL];
+    state[VK_LSHIFT] = state[VK_SHIFT];
+    if (!SetKeyboardState(state.data())) throw std::runtime_error("Could not stage Windows test key state");
+    const auto scan = MapVirtualKeyW(key, MAPVK_VK_TO_VSC_EX);
+    uint32_t parameters = 1u | ((scan & 0xffu) << 16u);
+    if (scan & 0xff00u) parameters |= 1u << 24u;
+    if (!pressed) parameters |= 3u << 30u;
+    SendMessageW(native, pressed ? WM_KEYDOWN : WM_KEYUP, key, parameters);
+    SetKeyboardState(previous.data());
+  }
+
+  static void SendText(HWND native, const std::string &text) {
+    if (text.empty()) return;
+    const auto size = static_cast<int>(text.size());
+    const auto count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), size, nullptr, 0);
+    if (count <= 0) throw std::runtime_error("Keyboard test input is not UTF-8");
+    std::wstring converted(static_cast<size_t>(count), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), size, converted.data(), count);
+    for (wchar_t character : converted) SendMessageW(native, WM_CHAR, character, 1);
+  }
+
+  std::array<bool, 256> keys_{};
+  std::optional<nlohmann::json> command_;
+  std::string action_;
+  uint32_t sequence_{1};
+  uint32_t frame_{};
+  bool focused_{};
+};
+
+} // namespace keyboard_review_test

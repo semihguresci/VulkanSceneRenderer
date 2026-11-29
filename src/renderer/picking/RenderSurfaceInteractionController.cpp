@@ -6,6 +6,7 @@
 #include "Container/utility/InputManager.h"
 
 #include <algorithm>
+#include <array>
 
 namespace container::renderer {
 
@@ -23,6 +24,15 @@ bool anyShiftKeyDown(const container::window::InputFrameSnapshot& input) {
 
 bool anyAltKeyDown(const container::window::InputFrameSnapshot& input) {
   return input.keyDown(GLFW_KEY_LEFT_ALT) || input.keyDown(GLFW_KEY_RIGHT_ALT);
+}
+
+bool hasCommandModifier(const container::window::InputFrameSnapshot& input) {
+  constexpr std::array keys{GLFW_KEY_LEFT_CONTROL, GLFW_KEY_RIGHT_CONTROL, GLFW_KEY_LEFT_ALT,
+                            GLFW_KEY_RIGHT_ALT, GLFW_KEY_LEFT_SUPER, GLFW_KEY_RIGHT_SUPER};
+  return std::ranges::any_of(keys, [&](int key) {
+    // A complete chord can arrive during one poll, including the release.
+    return input.keyDown(key) || input.keyReleased(key);
+  });
 }
 
 bool anyPointerButtonDown(const container::window::InputFrameSnapshot& input) {
@@ -231,7 +241,7 @@ void RenderSurfaceInteractionController::process(Context context) {
   handleToolShortcuts(input, context, shortcutsAllowed);
 
   const bool canBeginRegion = input.focused && !cancelPressed &&
-      !context.guiCapturingMouse && !context.guiCapturingKeyboard && !anyAltKeyDown(input) &&
+      !context.guiCapturingMouse && !anyAltKeyDown(input) &&
       !input.mouseButtonDown(GLFW_MOUSE_BUTTON_MIDDLE) && !input.mouseButtonDown(GLFW_MOUSE_BUTTON_RIGHT);
   if (processMeasurementRegionGesture(input, context, canBeginRegion)) {
     if (context.clearHover) context.clearHover();
@@ -244,7 +254,7 @@ void RenderSurfaceInteractionController::process(Context context) {
   const bool viewportInputAllowed =
       input.focused &&
       (state_.gesture != container::ui::ViewportGesture::None ||
-       (!context.guiCapturingMouse && !context.guiCapturingKeyboard));
+       !context.guiCapturingMouse);
   handleViewportActions(input, context, viewportInputAllowed);
 
   if (state_.gesture == container::ui::ViewportGesture::FlyLook) {
@@ -339,7 +349,8 @@ void RenderSurfaceInteractionController::handleToolShortcuts(
     bool shortcutsAllowed) {
   if (!shortcutsAllowed ||
       state_.gesture != container::ui::ViewportGesture::None ||
-      input.mouseButtonDown(GLFW_MOUSE_BUTTON_RIGHT)) {
+      input.mouseButtonDown(GLFW_MOUSE_BUTTON_RIGHT) ||
+      hasCommandModifier(input)) {
     return;
   }
 
@@ -351,16 +362,14 @@ void RenderSurfaceInteractionController::handleToolShortcuts(
     }
   };
 
-  const bool commandModifier = anyControlKeyDown(input) || anyAltKeyDown(input) ||
-      input.keyDown(GLFW_KEY_LEFT_SUPER) || input.keyDown(GLFW_KEY_RIGHT_SUPER);
-  if (!commandModifier && input.keyPressed(GLFW_KEY_M)) {
+  if (input.keyPressed(GLFW_KEY_M)) {
     if (state_.tool == container::ui::ViewportTool::Measure)
       setToolWithStatus(container::ui::ViewportTool::Select, "Select");
     else
       setToolWithStatus(container::ui::ViewportTool::Measure, "Measure");
     return;
   }
-  if (state_.tool == container::ui::ViewportTool::Measure && !commandModifier) {
+  if (state_.tool == container::ui::ViewportTool::Measure) {
     if (input.keyPressed(GLFW_KEY_ENTER) || input.keyPressed(GLFW_KEY_KP_ENTER)) {
       if (context.finishMeasurement && context.finishMeasurement())
         setTool(container::ui::ViewportTool::Select);
@@ -407,8 +416,7 @@ void RenderSurfaceInteractionController::handleToolShortcuts(
     }
   };
 
-  // Modified editor shortcuts must not also change the active transform axis.
-  if (isTransformTool(state_.tool) && !commandModifier) {
+  if (isTransformTool(state_.tool)) {
     if (input.keyPressed(GLFW_KEY_X)) {
       toggleAxisWithStatus(container::ui::TransformAxis::X, "X");
     } else if (input.keyPressed(GLFW_KEY_Y)) {
@@ -517,6 +525,38 @@ void RenderSurfaceInteractionController::handleLookOwnership(
 void RenderSurfaceInteractionController::handleViewportActions(
     const container::window::InputFrameSnapshot& input, Context& context,
     bool viewportInputAllowed) {
+  const bool keyboardAllowed = input.focused && !context.guiCapturingKeyboard;
+  if (keyboardAllowed && state_.gesture == container::ui::ViewportGesture::None) {
+    const bool panLeft = input.keyDown(GLFW_KEY_LEFT);
+    const bool panRight = input.keyDown(GLFW_KEY_RIGHT);
+    const bool panUp = input.keyDown(GLFW_KEY_UP);
+    const bool panDown = input.keyDown(GLFW_KEY_DOWN);
+    if (panLeft || panRight || panUp || panDown) {
+      const float baseStep = anyShiftKeyDown(input) ? 24.0f
+                         : anyControlKeyDown(input) ? 4.0f
+                                                    : 12.0f;
+      const float deltaX =
+          (panRight ? baseStep : 0.0f) - (panLeft ? baseStep : 0.0f);
+      const float deltaY =
+          (panUp ? baseStep : 0.0f) - (panDown ? baseStep : 0.0f);
+      context.cameraController.moveInViewPlane(context.selectedMeshNode, deltaX,
+                                               deltaY, 1.0f);
+    }
+  }
+  if (keyboardAllowed && !hasCommandModifier(input)) {
+    if (input.keyPressed(GLFW_KEY_HOME)) {
+      context.cameraController.resetCameraForScene();
+      if (context.setStatusMessage) {
+        context.setStatusMessage("Camera reset to scene bounds");
+      }
+    } else if (input.keyPressed(GLFW_KEY_F)) {
+      context.cameraController.frameNodeOrScene(context.selectedMeshNode);
+      if (context.setStatusMessage) {
+        context.setStatusMessage("Camera framed selection");
+      }
+    }
+  }
+
   if (!viewportInputAllowed) {
     if (context.clearHover) {
       context.clearHover();
@@ -536,25 +576,6 @@ void RenderSurfaceInteractionController::handleViewportActions(
         context.selectedMeshNode, static_cast<float>(input.cursorDeltaX),
         static_cast<float>(input.cursorDeltaY),
         anyShiftKeyDown(input) ? 0.25f : 1.0f);
-  }
-
-  if (state_.gesture == container::ui::ViewportGesture::None &&
-      viewportInputAllowed) {
-    const bool panLeft = input.keyDown(GLFW_KEY_LEFT);
-    const bool panRight = input.keyDown(GLFW_KEY_RIGHT);
-    const bool panUp = input.keyDown(GLFW_KEY_UP);
-    const bool panDown = input.keyDown(GLFW_KEY_DOWN);
-    if (panLeft || panRight || panUp || panDown) {
-      const float baseStep = anyShiftKeyDown(input) ? 24.0f
-                         : anyControlKeyDown(input) ? 4.0f
-                                                    : 12.0f;
-      const float deltaX =
-          (panRight ? baseStep : 0.0f) - (panLeft ? baseStep : 0.0f);
-      const float deltaY =
-          (panUp ? baseStep : 0.0f) - (panDown ? baseStep : 0.0f);
-      context.cameraController.moveInViewPlane(context.selectedMeshNode, deltaX,
-                                               deltaY, 1.0f);
-    }
   }
 
   bool transformGizmoHovered = false;
@@ -594,18 +615,6 @@ void RenderSurfaceInteractionController::handleViewportActions(
   } else if (state_.gesture != container::ui::ViewportGesture::None &&
              context.clearHover) {
     context.clearHover();
-  }
-
-  if (input.keyPressed(GLFW_KEY_HOME)) {
-    context.cameraController.resetCameraForScene();
-    if (context.setStatusMessage) {
-      context.setStatusMessage("Camera reset to scene bounds");
-    }
-  } else if (input.keyPressed(GLFW_KEY_F)) {
-    context.cameraController.frameNodeOrScene(context.selectedMeshNode);
-    if (context.setStatusMessage) {
-      context.setStatusMessage("Camera framed selection");
-    }
   }
 
   if (input.scrollDeltaY == 0.0) {

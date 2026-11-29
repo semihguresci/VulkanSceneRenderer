@@ -36,6 +36,29 @@ The **Scene Controls** panel has its own navigation shortcuts.
 
 The rest of the window remains one scrollable panel. Resize or move it as needed. Go to remains available while scrolling. **View → Renderer Diagnostics** or **Ctrl+Shift+D** opens the dockable debug window. Its **Report** menu copies frame details or saves a text report using the system file picker. Unavailable glTF scene, material-variant and BIM routes explain what must be loaded.
 
+## Review by keyboard
+
+Use **Tab** and **Shift+Tab** to move between controls. Use the arrow keys in
+menus and result lists, and **Enter** to activate the focused control. The
+focus outline shows where the next keystroke goes. Finish or leave a text or
+numeric field before using an editor shortcut. **F4** returns keyboard focus
+to the viewport for camera and tool controls.
+
+| Shortcut | Action |
+| --- | --- |
+| **F10** | Open the File menu |
+| **Ctrl+O** | Open a model by typing its file path |
+| **Ctrl+F** | Find a BIM element by name, type, or GUID |
+| **Ctrl+Shift+P** | Inspect the selected BIM element's properties |
+| **Ctrl+Shift+M** | Open Measurements and focus available ruler coordinates |
+| **Ctrl+Shift+V** | Open BIM Viewpoints at the BCF file field |
+| **Ctrl+Shift+E** | Open image export |
+
+Type a model path and press **Enter**. After a BIM model loads, type an element
+query in **Find BIM element**, use **Up** or **Down** to change the result, then
+press **Enter** to select it. Open **BIM properties** to read the selected
+element's metadata and search its extended properties when available.
+
 ## Load, merge and save
 
 **File → Open file…** uses the system file picker. **File → Open folder…**
@@ -157,6 +180,17 @@ Select an anchor and choose **Pick replacement** to move it onto another surface
 or enter X, Y and Z coordinates and choose **Use coordinates**. **Finish** or
 **Enter** creates an annotation. Choose **Cancel** or press **Esc** from the
 viewport to discard a draft.
+
+To place a ruler by keyboard, open **Measurements** with **Ctrl+Shift+M**.
+Enter the start coordinates and tab to **Add point**. After **Enter**, focus
+moves to the end coordinates. Add the end point and press **Enter** on
+**Finish**. From the selected saved ruler, tab to **Edit saved measurement**.
+The end coordinate is ready to edit. Choose **Use coordinates**, then
+**Finish** to save the correction, or **Undo annotation** after saving to
+restore the prior value. **Escape** first reverts an active numeric field.
+Press it again to cancel the ruler edit and return to the saved annotation.
+A ruler can show **Unverified** when its anchors have no source geometry
+binding. Its value still uses the available scene scale.
 
 **Visible surface hit** measures the geometry under the pointer. Choose **Mesh
 vertex**, **Mesh edge**, **Mesh edge midpoint** or **Face interior** to pick mesh
@@ -504,6 +538,12 @@ current BCF** and **Export selected BCF** write a BCF 3.0 `.bcfv` plus a
 style, cap and hatching settings, layer choices, and the BIM source fingerprint
 when reopening in this editor. A standard `.bcfv` on its own restores camera,
 selection, component visibility, and the represented cut.
+
+For keyboard review, press **Ctrl+Shift+V**, enter a `.bcfv` path, and press
+**Enter** to focus **Import BCF**. Activate it, then activate **Restore
+viewpoint**. To write the restored selection and cut, open **Viewpoints** again,
+enter the destination path, and press **Tab** twice to reach **Export current
+BCF**. Export ruler values from **Measurements → Export annotations**.
 
 The standard file stores positions and orthographic view height in metres in
 the IFC model's local Z-up axes. Its clipping directions point toward the

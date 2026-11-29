@@ -1378,7 +1378,8 @@ public:
   void drawResourceCatalog(std::span<const tinygltf::Image> gltfArchiveImages);
   void drawGltfSceneSelector();
   void drawMaterialVariantSelector();
-  void drawBimElementBrowser(const BimInspectionState &inspection);
+  void drawBimElementBrowser(const BimInspectionState &inspection,
+                             bool focusSearch = false);
   void drawBimSunHoursPanel(const BimInspectionState &inspection);
   [[nodiscard]] const BimElementSearchCache &bimElementSearchCache() const {
     return bimElementSearchCache_;
@@ -1776,6 +1777,14 @@ private:
   void discoverSampleModels();
   [[nodiscard]] GuiPanelBounds drawEditorDockspace(bool showSensors, bool showReplay,
                                                   bool resetLayout);
+  enum class ControlsSection {
+    None, Project, GltfScene, Hierarchy, Selection, Material, Variants,
+    Animation, RenderSetups, Physics, Volumes, Rendering, Lighting, Shadows,
+    VolumetricFog, Ddgi, PostProcess, Transforms, Bim, BimFind, BimProperties,
+    BimViewpoints
+  };
+  void processEditorKeyboardShortcuts();
+  void drawOpenModelDialog(const GuiPanelBounds &workArea);
   enum class RendererDiagnosticsTab { Viewport, Timing, Passes, AssetStreaming, Logs };
   void openRendererDiagnostics(std::optional<RendererDiagnosticsTab> tab = std::nullopt);
   void toggleRendererDiagnostics();
@@ -1805,6 +1814,8 @@ private:
   void stepMeasurementAnnotationHistory(bool redo);
   [[nodiscard]] bool canFinishMeasurement() const;
   void drawMeasurementAnchors();
+  enum class MeasurementFocus { None, AppendCoordinates, EditCoordinates, Finish, Annotation };
+  void focusMeasurementItem(MeasurementFocus target);
   void drawSurfaceSelectionControls(bool active);
   void beginSurfaceAnnotationRebind(const container::util::ReviewMeasurement& record);
   void drawSurfaceAnnotationButton(container::util::ReviewMeasurementKind kind, const char* label);
@@ -2060,8 +2071,10 @@ private:
   bool rendererDiagnosticsLogGroupRepeats_{true};
   std::string rendererDiagnosticsSelectedPassName_{};
   std::optional<uint32_t> rendererDiagnosticsSelectedPassId_{};
-  uint8_t pendingEditorSection_{};
+  ControlsSection pendingEditorSection_{ControlsSection::None};
+  bool pendingKeyboardFileMenu_{}, pendingKeyboardViewportFocus_{};
   bool pendingOpenModel_{}, pendingMergeModel_{}, pendingSaveAs_{}, pendingImageExport_{};
+  std::string modelOpenPathDraft_{};
   GuiRenderTechniqueDebugState renderTechniqueDebugState_{};
   PhysicsPanelState physicsPanelState_{};
   PhysicsPanelOptions physicsPanelOptions_{};
@@ -2134,6 +2147,7 @@ private:
   std::string bimPropertySearch_{};
   std::string bimRelationshipSearch_{};
   std::string bimElementSearch_{};
+  size_t bimElementSearchResult_{0};
   BimElementSearchCache bimElementSearchCache_{};
   BimRelationshipBrowserCache bimRelationshipBrowserCache_{};
   container::renderer::BimSemanticColorMode bimSemanticColorMode_{};
@@ -2245,6 +2259,8 @@ private:
   int selectedBimMeasurementAnnotationIndex_{-1};
   bool measurementsVisible_{false};
   bool measurementsFocusRequested_{false};
+  bool measurementsKeyboardEntryRequested_{};
+  MeasurementFocus measurementFocus_{MeasurementFocus::None};
   bool measureToolWasActive_{false};
   std::optional<ViewportTool> measurementToolChange_{};
   container::renderer::MeasurementSnapKind measureSnapMode_{
