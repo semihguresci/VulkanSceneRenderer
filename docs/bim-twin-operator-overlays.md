@@ -26,8 +26,10 @@ At 1.000 s, the amber path and cyan trail show the plan and actual motion.
 The warning triangle marks the doorway monitor's position, the blue wireframe
 shows the camera's viewing volume, the violet cells show occupancy, and the
 red ring marks the robot's reported collision point on the door. Scrub to
-1.450 s to see the warning and contact clear. Switch to **Forward raster** in
-Scene Controls to inspect the same overlays. A UI-inclusive PNG contains the
+1.450 s to see the warning and contact clear. Open **Overlay key** in
+**BIM Twin Replay** for the viewport colors. Use **Inspector** to open
+Scene Controls, or select **Forward rendering** from **Render** to inspect
+the same overlays with the forward renderer. A UI-inclusive PNG contains the
 panel and annotations. A viewport-only PNG or scene-linear EXR contains the
 rendered scene. Capture telemetry still records the sampled operator state and
 the positions in renderer units for alignment checks.

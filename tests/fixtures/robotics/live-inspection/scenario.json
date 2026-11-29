@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "robotId": "robot/inspector",
+  "initialFeet": [-2.15, 0, 0],
+  "initialYaw": 0,
+  "ticksPerSecond": 60,
+  "ticks": 3600,
+  "lidar": {
+    "scansPerSecondMilliHz": 10000,
+    "azimuthSamples": 96,
+    "elevationAngles": [0],
+    "minRangeMeters": 0.05,
+    "maxRangeMeters": 8,
+    "mount": {"xyz": [0, 0, 0.7]}
+  }
+}

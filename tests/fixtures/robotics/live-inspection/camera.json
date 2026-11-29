@@ -1,0 +1,19 @@
+{
+  "schema": "container.sensor-camera",
+  "version": 1,
+  "intrinsics": {
+    "width": 192,
+    "height": 128,
+    "fx": 145,
+    "fy": 145,
+    "cx": 96,
+    "cy": 64,
+    "nearMeters": 0.06,
+    "farMeters": 10
+  },
+  "baseFromCamera": {"xyz": [0, 0, 1.12], "rpy": [0, 0.065, 0]},
+  "timing": {
+    "ticksPerSecond": 60,
+    "framesPerSecondMilliHz": 10000
+  }
+}

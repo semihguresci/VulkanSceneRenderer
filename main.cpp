@@ -468,6 +468,7 @@ void printCommandLineHelp() {
   --bim-twin-replay FILE         Inspect a digital-twin recording on its BIM source
   --bim-twin-follow              Watch the recording for updated live snapshots
   --bim-twin-time-ns N           Open paused at a recording timestamp in nanoseconds
+  --robot-sensors FILE          Open live camera and telemetry alongside a BIM model
   --gpu-hardware-telemetry      Add optional NVML readings to capture telemetry
   --save-scene PATH              Save primary editable scene as .glb or .gltf
   --save-linked-scene PATH       Save a companion .gltf with retained URI links
@@ -984,6 +985,12 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     }
     if (arg == "--capture-data") {
       config.screenshotSceneData = true;
+      continue;
+    }
+    if (arg == "--robot-sensors") {
+      config.liveRobotSensorPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
+      if (config.liveRobotSensorPath.empty())
+        throw std::invalid_argument("--robot-sensors requires a snapshot file path");
       continue;
     }
     if (arg == "--bim-twin-replay") {
@@ -1586,6 +1593,14 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     config.ddgi = std::move(preset.settings);
   }
 
+  if (!config.liveRobotSensorPath.empty()) {
+    const auto model = container::util::pathFromUtf8(config.bimModelPath);
+    const auto ext = lowerAscii(container::util::pathToUtf8(model.extension()));
+    if (ext != ".ifc" && ext != ".ifcx" && ext != ".bim")
+      throw std::invalid_argument("--robot-sensors requires an IFC, IFCX or BIM model");
+    if (!sensorCameraSpec.empty() || !config.enableGui)
+      throw std::invalid_argument("--robot-sensors requires the editor GUI");
+  }
   if (bimTwinReplayPath.empty()) {
     if (config.bimTwinStartNanoseconds)
       throw std::invalid_argument("--bim-twin-time-ns requires --bim-twin-replay");

@@ -36,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -70,6 +71,122 @@ using container::renderer::EditableLightType;
 using container::renderer::ScenePrimitiveKind;
 
 namespace {
+
+// The backend writes widget vertex colors directly to the color attachment.
+// Author the palette in display sRGB and let sRGB attachments do the encoding.
+void ApplyEditorStyle(VkFormat colorFormat, float dpiScale) {
+  const bool linearOutput = colorFormat == VK_FORMAT_B8G8R8A8_SRGB ||
+      colorFormat == VK_FORMAT_R8G8B8A8_SRGB || colorFormat == VK_FORMAT_A8B8G8R8_SRGB_PACK32 ||
+      colorFormat == VK_FORMAT_R16G16B16A16_SFLOAT;
+  const auto color = [linearOutput](uint32_t rgb, float alpha = 1.0f) {
+    const auto channel = [linearOutput, rgb](unsigned shift) {
+      const float value = float((rgb >> shift) & 0xffu) / 255.f;
+      if (!linearOutput) return value;
+      return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+    };
+    return ImVec4(channel(16), channel(8), channel(0), alpha);
+  };
+
+  ImGuiStyle style{};
+  ImGui::StyleColorsDark(&style);
+  style.WindowPadding = {12.f, 10.f};
+  style.FramePadding = {9.f, 5.f};
+  style.ItemSpacing = {7.f, 6.f};
+  style.ItemInnerSpacing = {6.f, 4.f};
+  style.CellPadding = {8.f, 4.f};
+  style.IndentSpacing = 16.f;
+  style.ScrollbarSize = 12.f;
+  style.GrabMinSize = 12.f;
+  style.ImageBorderSize = 1.f;
+  style.WindowRounding = 4.f;
+  style.ChildRounding = 4.f;
+  style.FrameRounding = 3.f;
+  style.PopupRounding = 6.f;
+  style.ScrollbarRounding = 4.f;
+  style.GrabRounding = 4.f;
+  style.TabRounding = 4.f;
+  style.SeparatorTextPadding = {0.f, 6.f};
+  style.SeparatorTextBorderSize = 1.f;
+  style.WindowBorderSize = 1.f;
+  style.PopupBorderSize = 1.f;
+  constexpr uint32_t canvas = 0x14181E;
+  constexpr uint32_t panel = 0x1D232B;
+  constexpr uint32_t control = 0x29323D;
+  constexpr uint32_t divider = 0x35414E;
+  constexpr uint32_t hover = 0x394A5D;
+  constexpr uint32_t selection = 0x234B77;
+  constexpr uint32_t accent = 0x7CB9FF;
+  auto& colors = style.Colors;
+  colors[ImGuiCol_Text] = color(0xE7ECF4);
+  colors[ImGuiCol_TextDisabled] = color(0xAAB4C2);
+  colors[ImGuiCol_WindowBg] = color(panel);
+  colors[ImGuiCol_ChildBg] = color(canvas, 0.15f);
+  colors[ImGuiCol_PopupBg] = color(panel);
+  colors[ImGuiCol_Border] = color(divider);
+  colors[ImGuiCol_TitleBg] = color(canvas);
+  colors[ImGuiCol_TitleBgActive] = color(control);
+  colors[ImGuiCol_TitleBgCollapsed] = color(panel, 0.95f);
+  colors[ImGuiCol_MenuBarBg] = color(canvas);
+  colors[ImGuiCol_FrameBg] = color(control);
+  colors[ImGuiCol_FrameBgHovered] = color(hover);
+  colors[ImGuiCol_FrameBgActive] = color(selection);
+  colors[ImGuiCol_Button] = color(control);
+  colors[ImGuiCol_ButtonHovered] = color(hover);
+  colors[ImGuiCol_ButtonActive] = color(selection);
+  colors[ImGuiCol_Header] = color(control);
+  colors[ImGuiCol_HeaderHovered] = color(hover);
+  colors[ImGuiCol_HeaderActive] = color(selection);
+  colors[ImGuiCol_ScrollbarBg] = color(canvas, 0.7f);
+  colors[ImGuiCol_ScrollbarGrab] = color(divider);
+  colors[ImGuiCol_ScrollbarGrabHovered] = color(0x586476);
+  colors[ImGuiCol_ScrollbarGrabActive] = color(0x7C8DA4);
+  colors[ImGuiCol_CheckMark] = color(accent);
+  colors[ImGuiCol_SliderGrab] = color(0x699CE5);
+  colors[ImGuiCol_SliderGrabActive] = color(accent);
+  colors[ImGuiCol_Separator] = color(divider);
+  colors[ImGuiCol_SeparatorHovered] = color(0x699CE5);
+  colors[ImGuiCol_SeparatorActive] = color(accent);
+  colors[ImGuiCol_ResizeGrip] = color(divider, 0.75f);
+  colors[ImGuiCol_ResizeGripHovered] = color(0x699CE5);
+  colors[ImGuiCol_ResizeGripActive] = color(accent);
+  colors[ImGuiCol_Tab] = color(control);
+  colors[ImGuiCol_TabHovered] = color(hover);
+  colors[ImGuiCol_TabSelected] = color(selection);
+  colors[ImGuiCol_TabSelectedOverline] = color(accent);
+  colors[ImGuiCol_TabDimmed] = color(canvas);
+  colors[ImGuiCol_TabDimmedSelected] = color(control);
+  colors[ImGuiCol_TableHeaderBg] = color(control);
+  colors[ImGuiCol_TableBorderStrong] = color(divider);
+  colors[ImGuiCol_TableBorderLight] = color(divider, 0.48f);
+  colors[ImGuiCol_TableRowBgAlt] = color(control, 0.55f);
+  colors[ImGuiCol_TextSelectedBg] = color(selection);
+  colors[ImGuiCol_NavCursor] = color(accent);
+  colors[ImGuiCol_NavWindowingDimBg] = color(canvas, 0.36f);
+  colors[ImGuiCol_ModalWindowDimBg] = color(canvas, 0.70f);
+  style.ScaleAllSizes(dpiScale);
+  style.FontScaleDpi = dpiScale;
+  ImGui::GetStyle() = style;
+}
+
+void LoadEditorFont() {
+  std::filesystem::path fontPath;
+#if defined(_WIN32)
+  if (const char* windows = std::getenv("WINDIR"))
+    fontPath = std::filesystem::path(windows) / "Fonts" / "segoeui.ttf";
+#elif defined(__linux__)
+  fontPath = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+#endif
+  ImFontConfig font{};
+  font.SizePixels = 14.0f;
+  auto& atlas = *ImGui::GetIO().Fonts;
+  std::error_code error;
+  if (std::filesystem::is_regular_file(fontPath, error)) {
+    const auto filename = container::util::pathToUtf8(fontPath);
+    if (atlas.AddFontFromFileTTF(filename.c_str(), font.SizePixels, &font))
+      return;
+  }
+  atlas.AddFontDefaultVector(&font);
+}
 
 constexpr std::string_view kSampleModelsRelativeRoot =
     "models/glTF-Sample-Models/2.0";
@@ -2890,6 +3007,36 @@ GuiPanelBounds constrainGuiPanelToWorkArea(glm::vec2 workPosition,
   return panel;
 }
 
+GuiWorkspaceLayout buildGuiWorkspaceLayout(glm::vec2 workPosition,
+                                           glm::vec2 workSize, float scale,
+                                           bool showSensors, bool showReplay) {
+  workSize = glm::max(workSize, glm::vec2(0.0f));
+  if (!std::isfinite(scale) || scale <= 0.0f) {
+    scale = 1.0f;
+  }
+  GuiWorkspaceLayout layout{.center = {workPosition, workSize}};
+  if (!showSensors && !showReplay) {
+    return layout;
+  }
+
+  const float sidebarWidth =
+      std::min(workSize.x * 0.42f,
+               std::clamp(workSize.x * 0.30f, 270.0f * scale, 420.0f * scale));
+  layout.center.size.x -= sidebarWidth;
+  const glm::vec2 sidebarOrigin =
+      workPosition + glm::vec2(layout.center.size.x, 0.0f);
+  const float sensorHeight =
+      showSensors ? workSize.y * (showReplay ? 0.63f : 1.0f) : 0.0f;
+  if (showSensors) {
+    layout.sensor = {sidebarOrigin, {sidebarWidth, sensorHeight}};
+  }
+  if (showReplay) {
+    layout.replay = {sidebarOrigin + glm::vec2(0.0f, sensorHeight),
+                     {sidebarWidth, workSize.y - sensorHeight}};
+  }
+  return layout;
+}
+
 bool isGltfMergePath(std::string_view path) {
   if (path.empty() || path.find('\0') != std::string_view::npos) return false;
   const auto extension = ToLowerAscii(container::util::pathToUtf8(
@@ -4080,7 +4227,9 @@ void GuiManager::initialize(VkInstance instance, VkDevice device,
 
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
-  ImGui::StyleColorsDark();
+  LoadEditorFont();
+  const float dpiScale = std::clamp(ImGui_ImplGlfw_GetContentScaleForWindow(window), 0.75f, 2.5f);
+  ApplyEditorStyle(renderPass->colorFormats.front(), dpiScale);
 
   if (!ImGui_ImplGlfw_InitForVulkan(window, true)) {
     ImGui::DestroyContext();
@@ -4408,6 +4557,7 @@ void GuiManager::updateSwapchainRendering(RenderingPassHandle renderPass,
     swapchainColorFormat_ = colorFormat;
     ++swapchainRenderingGeneration_;
   }
+  ApplyEditorStyle(swapchainColorFormat_, ImGui::GetStyle().FontScaleDpi);
 }
 
 void GuiManager::setMsaaSampleState(std::span<const uint32_t> options,
@@ -4495,6 +4645,10 @@ void GuiManager::startFrame() {
   if (!initialized_)
     return;
   endFrame();
+  auto* window = static_cast<GLFWwindow*>(ImGui::GetMainViewport()->PlatformHandle);
+  const float dpiScale = std::clamp(ImGui_ImplGlfw_GetContentScaleForWindow(window), 0.75f, 2.5f);
+  if (dpiScale != ImGui::GetStyle().FontScaleDpi)
+    ApplyEditorStyle(swapchainColorFormat_, dpiScale);
   ImGui_ImplVulkan_NewFrame();
   ImGui_ImplGlfw_NewFrame();
   ImGui::NewFrame();
@@ -4634,89 +4788,191 @@ void GuiManager::drawViewportInteractionControls(
   if (!initialized_)
     return;
 
-  static constexpr float kViewportControlsMinWidth = 260.0f;
-  static constexpr float kViewportControlsMaxWidth = 420.0f;
-  static constexpr float kViewportControlsMargin = 12.0f;
-  const ImGuiViewport *viewport = ImGui::GetMainViewport();
-  const ImVec2 bottomRight(
-      viewport->WorkPos.x + viewport->WorkSize.x - kViewportControlsMargin,
-      viewport->WorkPos.y + viewport->WorkSize.y - kViewportControlsMargin);
-  ImGui::SetNextWindowPos(bottomRight, ImGuiCond_Once, ImVec2(1.0f, 1.0f));
-  if (viewport->WorkSize.x < 800.0f) {
-    ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
-  }
-  const ImGuiWindowFlags viewportWindowFlags =
-      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings;
-  ImGui::SetNextWindowSizeConstraints(
-      ImVec2(kViewportControlsMinWidth, 0.0f),
-      ImVec2(kViewportControlsMaxWidth, std::numeric_limits<float>::max()));
-  ImGui::Begin("Viewport", nullptr, viewportWindowFlags);
-  ImGui::Text("Tool");
-  if (ToolButton("Select", ViewportTool::Select, state.tool,
-                 "Click visible geometry to select it.") &&
-      setTool) {
-    setTool(ViewportTool::Select);
-  }
-  ImGui::SameLine();
-  if (ToolButton("Move", ViewportTool::Translate, state.tool,
-                 "Drag a gizmo arrow or center box to move the selection.") &&
-      setTool) {
-    setTool(ViewportTool::Translate);
-  }
-  ImGui::SameLine();
-  if (ToolButton("Rotate", ViewportTool::Rotate, state.tool,
-                 "Drag a gizmo ring to rotate the selection.") &&
-      setTool) {
-    setTool(ViewportTool::Rotate);
-  }
-  ImGui::SameLine();
-  if (ToolButton("Scale", ViewportTool::Scale, state.tool,
-                 "Drag a gizmo box handle to scale the selection.") &&
-      setTool) {
-    setTool(ViewportTool::Scale);
+  const auto& style = ImGui::GetStyle();
+  const float padding = 5.f * style.FontScaleDpi;
+  const float height = ImGui::GetFrameHeight() + 2.f * padding;
+  constexpr auto flags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
+      ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoFocusOnAppearing;
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {style.WindowPadding.x, padding});
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+  const bool visible = ImGui::BeginViewportSideBar("##EditorCommands", ImGui::GetMainViewport(),
+                                                  ImGuiDir_Up, height, flags);
+  ImGui::PopStyleVar(2);
+  if (!visible) {
+    ImGui::End();
+    return;
   }
 
-  int transformSpace = static_cast<int>(state.transformSpace);
-  static constexpr const char *kTransformSpaceLabels[] = {"Local", "World"};
-  if (ImGui::Combo("Space", &transformSpace, kTransformSpaceLabels,
-                   IM_ARRAYSIZE(kTransformSpaceLabels)) &&
-      setTransformSpace) {
-    setTransformSpace(static_cast<TransformSpace>(transformSpace));
+  const ImVec2 barOrigin = ImGui::GetWindowPos();
+  const ImVec2 barSize = ImGui::GetWindowSize();
+  ImGui::GetWindowDrawList()->AddLine({barOrigin.x, barOrigin.y + barSize.y - 1.f},
+      {barOrigin.x + barSize.x, barOrigin.y + barSize.y - 1.f}, ImGui::GetColorU32(ImGuiCol_Border));
+
+  const bool inspectorOpen = sceneControlsVisible_.value_or(false);
+  if (inspectorOpen)
+    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+  if (ImGui::Button("Inspector"))
+    sceneControlsVisible_ = !inspectorOpen;
+  ShowItemTooltip(inspectorOpen ? "Hide scene controls" : "Show scene controls");
+  if (inspectorOpen)
+    ImGui::PopStyleColor();
+  ImGui::SameLine(0.f, 2.f * style.ItemSpacing.x);
+
+  struct ToolOption {
+    ViewportTool tool;
+    const char* label;
+    const char* tooltip;
+  };
+  constexpr std::array tools{
+      ToolOption{ViewportTool::Select, "Select", "Select visible geometry."},
+      ToolOption{ViewportTool::Translate, "Move", "Drag an arrow or the center box to move the selection."},
+      ToolOption{ViewportTool::Rotate, "Rotate", "Drag a ring to rotate the selection."},
+      ToolOption{ViewportTool::Scale, "Scale", "Drag a box handle to scale the selection."}};
+  const float optionsWidth = ImGui::CalcTextSize("Tool settings").x + 2.f * style.FramePadding.x;
+  const float available = ImGui::GetContentRegionAvail().x;
+  float toolRowWidth = optionsWidth;
+  for (const auto& option : tools)
+    toolRowWidth += ImGui::CalcTextSize(option.label).x + 2.f * style.FramePadding.x + style.ItemSpacing.x;
+  if (toolRowWidth <= available) {
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.f, 0.f, 0.f, 0.f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {3.f * style.FontScaleDpi, style.ItemSpacing.y});
+    for (const auto& option : tools) {
+      if (ToolButton(option.label, option.tool, state.tool, option.tooltip) && setTool)
+        setTool(option.tool);
+      ImGui::SameLine();
+    }
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+  } else {
+    const auto active = std::ranges::find(tools, state.tool, &ToolOption::tool);
+    const float comboWidth = std::min(105.f * style.FontScaleDpi,
+        available - optionsWidth - style.ItemSpacing.x);
+    ImGui::SetNextItemWidth(std::max(1.f, comboWidth));
+    if (ImGui::BeginCombo("##ViewportTool", active == tools.end() ? "Tool" : active->label)) {
+      for (const auto& option : tools)
+        if (ImGui::Selectable(option.label, state.tool == option.tool) && setTool)
+          setTool(option.tool);
+      ImGui::EndCombo();
+    }
+    ImGui::SameLine();
   }
 
-  int transformAxis = static_cast<int>(state.transformAxis);
-  static constexpr const char *kTransformAxisLabels[] = {"Free", "X", "Y", "Z"};
-  if (ImGui::Combo("Axis", &transformAxis, kTransformAxisLabels,
-                   IM_ARRAYSIZE(kTransformAxisLabels)) &&
-      setTransformAxis) {
-    setTransformAxis(static_cast<TransformAxis>(transformAxis));
-  }
+  if (ImGui::Button("Tool settings"))
+    ImGui::OpenPopup("Viewport options");
+  ShowItemTooltip("Transform space, axis constraints, navigation, and snapping.");
+  if (ImGui::BeginPopup("Viewport options")) {
+    ImGui::SeparatorText("Viewport options");
+    const float fieldWidth = 144.f * style.FontScaleDpi;
+    int transformSpace = static_cast<int>(state.transformSpace);
+    constexpr const char* spaces[] = {"Local", "World"};
+    ImGui::SetNextItemWidth(fieldWidth);
+    if (ImGui::Combo("Space", &transformSpace, spaces, IM_ARRAYSIZE(spaces)) && setTransformSpace)
+      setTransformSpace(static_cast<TransformSpace>(transformSpace));
 
-  int navigationStyle = static_cast<int>(state.navigationStyle);
-  static constexpr const char *kNavigationStyleLabels[] = {"Revit", "Blender"};
-  if (ImGui::Combo("Navigation", &navigationStyle, kNavigationStyleLabels,
-                   IM_ARRAYSIZE(kNavigationStyleLabels)) &&
-      setNavigationStyle) {
-    setNavigationStyle(static_cast<ViewportNavigationStyle>(navigationStyle));
-  }
-  ShowItemTooltip(state.navigationStyle == ViewportNavigationStyle::Revit
-                      ? "Revit: middle drag pans, Shift+middle orbits."
-                      : "Blender: middle drag orbits, Shift+middle pans.");
+    int transformAxis = static_cast<int>(state.transformAxis);
+    constexpr const char* axes[] = {"Free", "X", "Y", "Z"};
+    ImGui::SetNextItemWidth(fieldWidth);
+    if (ImGui::Combo("Axis", &transformAxis, axes, IM_ARRAYSIZE(axes)) && setTransformAxis)
+      setTransformAxis(static_cast<TransformAxis>(transformAxis));
 
-  bool transformSnapEnabled = state.transformSnapEnabled;
-  if (ImGui::Checkbox("Snap", &transformSnapEnabled) &&
-      setTransformSnapEnabled) {
-    setTransformSnapEnabled(transformSnapEnabled);
-  }
-  ShowItemTooltip("Snap Move to 0.25, Rotate to 15 deg, Scale to 0.1.");
+    int navigationStyle = static_cast<int>(state.navigationStyle);
+    constexpr const char* navigationStyles[] = {"Revit", "Blender"};
+    ImGui::SetNextItemWidth(fieldWidth);
+    if (ImGui::Combo("Navigation", &navigationStyle, navigationStyles, IM_ARRAYSIZE(navigationStyles)) &&
+        setNavigationStyle)
+      setNavigationStyle(static_cast<ViewportNavigationStyle>(navigationStyle));
+    ShowItemTooltip(state.navigationStyle == ViewportNavigationStyle::Revit
+                        ? "Revit: middle drag pans, Shift+middle orbits."
+                        : "Blender: middle drag orbits, Shift+middle pans.");
 
-  ImGui::Text("Gesture: %s", ViewportGestureLabel(state.gesture));
-  ImGui::Text("Constraint: %s", TransformAxisLabel(state.transformAxis));
-  if (state.hoverTransformAxis != TransformAxis::Free &&
-      state.transformAxis == TransformAxis::Free) {
-    ImGui::Text("Handle: %s", TransformAxisLabel(state.hoverTransformAxis));
+    bool snap = state.transformSnapEnabled;
+    if (ImGui::Checkbox("Snap transforms", &snap) && setTransformSnapEnabled)
+      setTransformSnapEnabled(snap);
+    ShowItemTooltip("Snap Move to 0.25, Rotate to 15 deg, Scale to 0.1.");
+    const auto axis = state.transformAxis == TransformAxis::Free ? state.hoverTransformAxis : state.transformAxis;
+    if (state.gesture != ViewportGesture::None || axis != TransformAxis::Free)
+      ImGui::TextDisabled("%s  /  %s", ViewportGestureLabel(state.gesture), TransformAxisLabel(axis));
+    ImGui::EndPopup();
   }
   ImGui::End();
+}
+
+void GuiManager::drawEditorStatusBar() {
+  const auto& style = ImGui::GetStyle();
+  const float padding = 4.f * style.FontScaleDpi;
+  const float height = ImGui::GetTextLineHeight() + 2.f * padding;
+  constexpr auto flags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
+      ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+  ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::GetStyleColorVec4(ImGuiCol_MenuBarBg));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {style.WindowPadding.x, padding});
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.f);
+  const bool visible = ImGui::BeginViewportSideBar("##EditorStatus", ImGui::GetMainViewport(),
+                                                  ImGuiDir_Down, height, flags);
+  ImGui::PopStyleVar(2);
+  ImGui::PopStyleColor();
+  if (visible) {
+    const ImVec2 origin = ImGui::GetWindowPos();
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    drawList->AddLine(origin, {origin.x + ImGui::GetWindowWidth(), origin.y},
+                      ImGui::GetColorU32(ImGuiCol_Border));
+
+    const ImGuiIO& io = ImGui::GetIO();
+    const std::string metrics = std::string(renderer::renderTechniqueDisplayName(activeRenderEngine_)) +
+        "    |    " + std::to_string(std::lround(io.DisplaySize.x * io.DisplayFramebufferScale.x)) +
+        " x " + std::to_string(std::lround(io.DisplaySize.y * io.DisplayFramebufferScale.y));
+    const ImVec2 textStart = ImGui::GetCursorScreenPos();
+    const float textEnd = textStart.x + ImGui::GetContentRegionAvail().x;
+    const float metricsX = textEnd - ImGui::CalcTextSize(metrics.c_str()).x;
+    float statusEnd = textEnd;
+    if (metricsX > textStart.x + 100.f * style.FontScaleDpi) {
+      drawList->AddText({metricsX, textStart.y}, ImGui::GetColorU32(ImGuiCol_TextDisabled), metrics.c_str());
+      statusEnd = metricsX - 2.f * style.ItemSpacing.x;
+    }
+    const ImVec2 statusLimit{statusEnd, textStart.y + ImGui::GetTextLineHeight()};
+    const char* status = statusMessage_.empty() ? "Ready" : statusMessage_.c_str();
+    ImGui::RenderTextEllipsis(drawList, textStart, statusLimit, statusEnd, status, nullptr, nullptr);
+    if (!statusMessage_.empty() && ImGui::IsWindowHovered() &&
+        ImGui::IsMouseHoveringRect(textStart, statusLimit))
+      ShowWrappedTooltip(statusMessage_);
+  }
+  ImGui::End();
+}
+
+GuiWorkspaceLayout GuiManager::workspaceLayout(bool showSensors,
+                                               bool showReplay) const {
+  const auto *viewport =
+      static_cast<const ImGuiViewportP *>(ImGui::GetMainViewport());
+  const ImRect workArea = viewport->GetBuildWorkRect();
+  return buildGuiWorkspaceLayout(
+      {workArea.Min.x, workArea.Min.y}, {workArea.GetWidth(), workArea.GetHeight()},
+      ImGui::GetStyle().FontScaleDpi, showSensors, showReplay);
+}
+
+bool GuiManager::beginWorkspacePanel(const char *name,
+                                     const GuiPanelBounds &panel) const {
+  const ImVec2 start{panel.position.x, panel.position.y};
+  const ImVec2 size{panel.size.x, panel.size.y};
+  ImGui::SetNextWindowPos(start, ImGuiCond_Always);
+  ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+  ImGui::SetNextWindowBgAlpha(1.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0f, 1.0f));
+  constexpr auto flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove |
+                         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+                         ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoFocusOnAppearing;
+  const bool visible = ImGui::Begin(name, nullptr, flags);
+  ImGui::PopStyleVar(3);
+  if (visible) {
+    auto *drawList = ImGui::GetWindowDrawList();
+    const ImVec2 end{start.x + size.x, start.y + size.y};
+    drawList->PushClipRect(start, end);
+    drawList->AddLine(start, {start.x, end.y}, ImGui::GetColorU32(ImGuiCol_Border));
+    drawList->AddLine(start, {end.x, start.y}, ImGui::GetColorU32(ImGuiCol_Border));
+    drawList->PopClipRect();
+  }
+  return visible;
 }
 
 void GuiManager::drawViewportNavigationOverlay(
@@ -4724,15 +4980,17 @@ void GuiManager::drawViewportNavigationOverlay(
     const std::function<void(CameraViewPreset)> &setViewPreset,
     const std::function<void(float, float)> &freeRotate,
     const std::function<void(float, float)> &panView,
-    const std::function<void()> &toggleProjectionMode) {
+    const std::function<void()> &toggleProjectionMode,
+    float rightInset) {
   if (!initialized_)
     return;
 
-  const ImGuiViewport *viewport = ImGui::GetMainViewport();
-  const ImVec2 widgetSize{172.0f, 214.0f};
-  const ImVec2 windowPos{viewport->WorkPos.x + viewport->WorkSize.x -
-                             widgetSize.x - 18.0f,
-                         viewport->WorkPos.y + 18.0f};
+  const auto* viewport = static_cast<ImGuiViewportP*>(ImGui::GetMainViewport());
+  const ImRect work = viewport->GetBuildWorkRect();
+  const float scale = ImGui::GetStyle().FontScaleDpi;
+  const ImVec2 widgetSize{152.f * scale, 166.f * scale};
+  const ImVec2 windowPos{std::max(work.Min.x, work.Max.x - widgetSize.x - 12.f * scale - rightInset),
+                         work.Min.y + 9.f * scale};
   ImGui::SetNextWindowPos(windowPos, ImGuiCond_Always);
   ImGui::SetNextWindowSize(widgetSize, ImGuiCond_Always);
   ImGui::SetNextWindowBgAlpha(0.0f);
@@ -4742,12 +5000,12 @@ void GuiManager::drawViewportNavigationOverlay(
   const ImGuiWindowFlags flags =
       ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
       ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
-      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-      ImGuiWindowFlags_NoNav;
+      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing;
   if (ImGui::Begin("Viewport Navigation", nullptr, flags)) {
     ImDrawList *drawList = ImGui::GetWindowDrawList();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
-    const ImVec2 center{origin.x + widgetSize.x * 0.5f, origin.y + 126.0f};
+    const ImVec2 center{origin.x + widgetSize.x * 0.5f, origin.y + 99.f * scale};
+    const float diskRadius = 64.f * scale;
     const bool orthographic =
         state.projectionMode == CameraProjectionMode::Orthographic;
     const glm::vec3 right = glm::normalize(
@@ -4770,7 +5028,7 @@ void GuiManager::drawViewportNavigationOverlay(
       } else {
         direction = {0.0f, glm::dot(axis, forward) > 0.0f ? 1.0f : -1.0f};
       }
-      const float radius = 20.0f + 48.0f * std::clamp(length, 0.0f, 1.0f);
+      const float radius = (17.f + 37.f * std::clamp(length, 0.0f, 1.0f)) * scale;
       return ImVec2(center.x + direction.x * radius,
                     center.y + direction.y * radius);
     };
@@ -4855,6 +5113,7 @@ void GuiManager::drawViewportNavigationOverlay(
     for (auto &endpoint : endpoints) {
       endpoint.depth = glm::dot(endpoint.axis, forward);
       endpoint.position = projectAxis(endpoint.axis);
+      endpoint.radius *= 0.78f * scale;
     }
 
     std::ranges::sort(endpoints,
@@ -4869,22 +5128,21 @@ void GuiManager::drawViewportNavigationOverlay(
       return dx * dx + dy * dy;
     };
     const bool diskHovered =
-        distanceSquared(mouse, center) <= 78.0f * 78.0f &&
+        distanceSquared(mouse, center) <= diskRadius * diskRadius &&
         ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
     bool axisHovered = false;
     for (const auto &endpoint : endpoints) {
-      const float hoverRadius = endpoint.radius + 5.0f;
+      const float hoverRadius = endpoint.radius + 4.f * scale;
       axisHovered = axisHovered || distanceSquared(mouse, endpoint.position) <=
                                        hoverRadius * hoverRadius;
     }
 
     if (!axisHovered && diskHovered) {
-      constexpr float kDiskDragRadius = 78.0f;
       ImGui::SetCursorScreenPos(
-          ImVec2(center.x - kDiskDragRadius, center.y - kDiskDragRadius));
+          ImVec2(center.x - diskRadius, center.y - diskRadius));
       ImGui::InvisibleButton(
           "##viewport-nav-disk-drag",
-          ImVec2(kDiskDragRadius * 2.0f, kDiskDragRadius * 2.0f),
+          ImVec2(diskRadius * 2.f, diskRadius * 2.f),
           ImGuiButtonFlags_MouseButtonLeft |
               ImGuiButtonFlags_MouseButtonMiddle |
               ImGuiButtonFlags_MouseButtonRight);
@@ -4924,44 +5182,40 @@ void GuiManager::drawViewportNavigationOverlay(
 
     if (diskHovered || axisHovered || viewportNavFreeRotateActive_ ||
         viewportNavPanActive_) {
-      drawList->AddCircleFilled(center, 78.0f,
+      drawList->AddCircleFilled(center, diskRadius,
                                 viewportNavPanActive_
-                                    ? IM_COL32(220, 224, 230, 118)
-                                    : IM_COL32(220, 224, 230, 86),
+                                    ? IM_COL32(212, 222, 234, 55)
+                                    : IM_COL32(212, 222, 234, 34),
                                 72);
     }
-    drawList->AddCircle(center, 66.0f, IM_COL32(236, 240, 245, 116), 72, 1.7f);
-    drawList->AddCircle(center, 4.0f, IM_COL32(238, 242, 247, 210), 16, 1.5f);
+    drawList->AddCircle(center, 54.f * scale, IM_COL32(218, 229, 242, 92), 64, 1.2f * scale);
 
-    const ImVec2 kViewportNavOptionsButtonSize{28.0f, 24.0f};
-    ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(24, 27, 32, 168));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(44, 49, 58, 242));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(56, 64, 76, 255));
-    ImGui::SetCursorScreenPos(
-        ImVec2(origin.x + widgetSize.x - kViewportNavOptionsButtonSize.x -
-                   8.0f,
-               origin.y + 8.0f));
-    if (ImGui::Button("...##viewport-nav-options-button",
-                      kViewportNavOptionsButtonSize)) {
-      ImGui::OpenPopup("##viewport-nav-options");
-    }
-    ShowItemTooltip("Navigation options");
-    if (ImGui::BeginPopup("##viewport-nav-options")) {
-      ImGui::TextDisabled("%s", orthographic ? "Orthographic" : "Perspective");
-      if (ImGui::Selectable(orthographic ? "Perspective" : "Orthographic") &&
-          toggleProjectionMode) {
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {8.f * scale, 4.f * scale});
+    ImGui::SetCursorScreenPos({origin.x + 6.f * scale, origin.y});
+    ImGui::SetNextItemWidth(widgetSize.x - 12.f * scale);
+    if (ImGui::BeginCombo("##viewport-camera", orthographic ? "Orthographic" : "Perspective")) {
+      if (ImGui::Selectable("Perspective", !orthographic) && orthographic && toggleProjectionMode)
         toggleProjectionMode();
-      }
-      ImGui::EndPopup();
+      if (ImGui::Selectable("Orthographic", orthographic) && !orthographic && toggleProjectionMode)
+        toggleProjectionMode();
+      ImGui::SeparatorText("Direction");
+      constexpr std::array directions{
+          std::pair{"Top", CameraViewPreset::Top}, std::pair{"Bottom", CameraViewPreset::Bottom},
+          std::pair{"Front", CameraViewPreset::Front}, std::pair{"Back", CameraViewPreset::Back},
+          std::pair{"Left", CameraViewPreset::Left}, std::pair{"Right", CameraViewPreset::Right}};
+      for (const auto& [label, preset] : directions)
+        if (ImGui::Selectable(label) && setViewPreset)
+          setViewPreset(preset);
+      ImGui::EndCombo();
     }
-    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar();
 
     for (const auto &endpoint : endpoints) {
-      drawList->AddLine(center, endpoint.position, endpoint.color, 2.2f);
+      drawList->AddLine(center, endpoint.position, endpoint.color, 1.4f * scale);
     }
 
     const auto projectCubePoint = [&](const glm::vec3 &point) {
-      constexpr float kCubeScale = 21.0f;
+      const float kCubeScale = 18.f * scale;
       const float depth = glm::dot(point, forward);
       const float projectionScale =
           orthographic ? 1.0f
@@ -5047,19 +5301,23 @@ void GuiManager::drawViewportNavigationOverlay(
         return static_cast<int>(std::clamp(value * shade, 0.0f, 255.0f));
       };
       const ImU32 fill =
-          IM_COL32(channel(118.0f), channel(128.0f), channel(142.0f), 226);
+          IM_COL32(channel(45.f), channel(57.f), channel(73.f), 246);
       drawList->AddQuadFilled(points[0], points[1], points[2], points[3], fill);
       drawList->AddQuad(points[0], points[1], points[2], points[3],
-                        IM_COL32(232, 236, 242, 225), 1.2f);
+                        IM_COL32(171, 195, 223, 210), 1.2f);
 
-      const ImVec2 textSize = ImGui::CalcTextSize(face.label);
-      drawList->AddText(ImVec2(faceCenter.x - textSize.x * 0.5f,
-                               faceCenter.y - textSize.y * 0.5f),
-                        IM_COL32(42, 47, 56, 235), face.label);
+      if (face.visibility == closestFaceVisibility) {
+        const float labelSize = ImGui::GetFontSize() * .8f;
+        auto* font = ImGui::GetFont();
+        const ImVec2 textSize = font->CalcTextSizeA(labelSize, std::numeric_limits<float>::max(), 0.f, face.label);
+        drawList->AddText(font, labelSize,
+                          {faceCenter.x - textSize.x * .5f, faceCenter.y - textSize.y * .5f},
+                          ImGui::GetColorU32(ImGuiCol_Text), face.label);
+      }
     }
 
     for (auto &endpoint : endpoints) {
-      const float hitRadius = endpoint.radius + 5.0f;
+      const float hitRadius = endpoint.radius + 4.f * scale;
       ImGui::SetCursorScreenPos(ImVec2(endpoint.position.x - hitRadius,
                                        endpoint.position.y - hitRadius));
       ImGui::InvisibleButton(endpoint.id,
@@ -5125,9 +5383,15 @@ void GuiManager::drawSceneControls(
         &applyMeshTransform,
     const std::function<void(uint32_t, bool)> &setSceneNodeSelectable,
     const std::function<void(uint32_t, bool)> &setSceneNodeHoverable,
-    const GltfInspectorSource& gltfSource) {
+    const GltfInspectorSource &gltfSource, std::string_view activeModelPath,
+    bool showSensors, bool showReplay) {
   if (!initialized_)
     return;
+  if (!sceneControlsVisible_) {
+    const float minimumViewportWidth = 550.0f * ImGui::GetStyle().FontScaleDpi;
+    sceneControlsVisible_ = workspaceLayout(showSensors, showReplay).center.size.x >=
+                            minimumViewportWidth;
+  }
 
   // The Scene Controls window and BIM tree can both be closed during a model
   // publication. Retire stale browser data before those drawing gates.
@@ -5156,11 +5420,125 @@ void GuiManager::drawSceneControls(
           ? bimInspection.selectedObjectIndex
           : std::numeric_limits<uint32_t>::max());
 
-  const ImGuiViewport *viewport = ImGui::GetMainViewport();
-  const glm::vec2 workPosition{viewport->WorkPos.x, viewport->WorkPos.y};
-  const glm::vec2 workSize{viewport->WorkSize.x, viewport->WorkSize.y};
+  enum class ControlsSection {
+    None, Project, GltfScene, Hierarchy, Selection, Material, Variants,
+    Animation, RenderSetups, Physics, Volumes,
+    Rendering, Lighting, Shadows, VolumetricFog, Ddgi, PostProcess,
+    Transforms, Bim, Diagnostics
+  };
+  ControlsSection requestedSection = ControlsSection::None;
+  std::optional<bool> expandControls;
+  bool openModel = false, openMerge = false, saveAs = false, openImageExport = false, focusTelemetry = false;
+  const auto navigate = [&](ControlsSection section) {
+    requestedSection = section;
+    expandControls = true;
+  };
+  const auto requestEngine = [&](const RenderEngineOption& option) {
+    pendingRenderEngineChange_ = option.id;
+    if (option.id != container::renderer::RenderTechniqueId::RayTracing)
+      statusMessage_ = "Rendering engine change pending: " + option.label;
+  };
+  if (ImGui::BeginMainMenuBar()) {
+    if (ImGui::BeginMenu("File")) {
+      if (ImGui::MenuItem("Open model...")) openModel = true;
+      if (ImGui::MenuItem("Merge glTF...")) openMerge = true;
+      ImGui::Separator();
+      if (ImGui::MenuItem("Save scene", "Ctrl+S", false, !savedScenePath_.empty()))
+        sceneSaveRequest_ = savedScenePath_;
+      if (ImGui::MenuItem("Save scene as...")) saveAs = true;
+      if (ImGui::MenuItem("Export image...")) {
+        openImageExport = true;
+        navigate(ControlsSection::Project);
+      }
+      ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Edit")) {
+      if (ImGui::MenuItem("Undo", "Ctrl+Z", false, canUndoEdit_))
+        editHistoryRequest_ = EditHistoryRequest::Undo;
+      if (ImGui::MenuItem("Redo", "Ctrl+Y", false, canRedoEdit_))
+        editHistoryRequest_ = EditHistoryRequest::Redo;
+      ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("View")) {
+      if (ImGui::MenuItem("Scene controls", nullptr, *sceneControlsVisible_))
+        expandControls = !*sceneControlsVisible_;
+      if (ImGui::MenuItem("Scene hierarchy")) navigate(ControlsSection::Hierarchy);
+      if (ImGui::MenuItem("Selected object")) navigate(ControlsSection::Selection);
+      if (ImGui::MenuItem("Materials")) navigate(ControlsSection::Material);
+      if (ImGui::MenuItem("BIM inspection", nullptr, false, bimInspection.hasScene))
+        navigate(ControlsSection::Bim);
+      ImGui::Separator();
+      if (ImGui::MenuItem("Renderer telemetry")) focusTelemetry = true;
+      ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Render")) {
+      for (const auto& option : renderEngineOptions_) {
+        const bool selected = option.id == activeRenderEngine_;
+        if (ImGui::MenuItem(option.label.c_str(), nullptr, selected, option.available) && !selected)
+          requestEngine(option);
+        if (!option.available && !option.unavailableReason.empty())
+          ShowItemTooltip(option.unavailableReason, ImGuiHoveredFlags_AllowWhenDisabled);
+      }
+      ImGui::Separator();
+      if (ImGui::MenuItem("Render settings")) navigate(ControlsSection::Rendering);
+      if (ImGui::MenuItem("Reload shaders", "F5")) shaderReloadRequested_ = true;
+      ImGui::EndMenu();
+    }
+
+    const auto divider = activeModelPath.find_last_of("/\\");
+    const auto modelName = divider == std::string_view::npos ? activeModelPath : activeModelPath.substr(divider + 1);
+    if (!modelName.empty()) {
+      const auto spacing = ImGui::GetStyle().ItemSpacing.x;
+      const auto right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - spacing;
+      const auto width = ImGui::CalcTextSize(modelName.data(), modelName.data() + modelName.size()).x;
+      if (right - width > ImGui::GetCursorPosX() + spacing) {
+        ImGui::SameLine(right - width);
+        ImGui::Text("%.*s", static_cast<int>(modelName.size()), modelName.data());
+        if (ImGui::IsItemHovered())
+          ShowWrappedTooltip(activeModelPath);
+      }
+    }
+    ImGui::EndMainMenuBar();
+  }
+  if (openModel || openMerge || saveAs)
+    expandControls = true;
+  const auto *viewport = ImGui::GetMainViewport();
+  const float scale = ImGui::GetStyle().FontScaleDpi;
+  const auto workArea = buildGuiWorkspaceLayout(
+      {viewport->WorkPos.x, viewport->WorkPos.y},
+      {viewport->WorkSize.x, viewport->WorkSize.y}, scale, showSensors,
+      showReplay).center;
+  const auto drawTelemetry = [&] {
+    constexpr const char* name = "Renderer Telemetry";
+    const auto* window = ImGui::FindWindowByName(name);
+    if (!focusTelemetry && (!window || window->Collapsed)) {
+      assetStreamingDetailsOpen_ = false;
+      return;
+    }
+    if (focusTelemetry) {
+      ImGui::SetNextWindowCollapsed(false);
+      ImGui::SetNextWindowFocus();
+    }
+    drawRendererTelemetryWindow(workArea);
+  };
+
+  if (expandControls)
+    sceneControlsVisible_ = *expandControls;
+  if (!*sceneControlsVisible_) {
+    drawTelemetry();
+    return;
+  }
+
+  const glm::vec2 workPosition = workArea.position;
+  const float inspectorWidth = std::clamp(workArea.size.x * 0.57f,
+                                         390.0f * scale, 550.0f * scale);
+  const glm::vec2 workSize{
+      std::min(inspectorWidth, workArea.size.x), workArea.size.y};
   const GuiPanelBounds defaults = constrainGuiPanelToWorkArea(
-      workPosition, workSize, {workPosition + glm::vec2(8.0f), {500.0f, 700.0f}});
+      workPosition, workSize,
+      {workPosition + glm::vec2(12.0f * scale),
+       {std::min(390.0f * scale, workSize.x),
+        std::min(660.0f * scale, workSize.y * 0.88f)}});
   const GuiPanelBounds limits = constrainGuiPanelToWorkArea(
       workPosition, workSize, {workPosition, workSize});
   const glm::vec2 minimum = glm::min(limits.size, glm::vec2(360.0f, 180.0f));
@@ -5170,7 +5548,11 @@ void GuiManager::drawSceneControls(
                            ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSizeConstraints(ImVec2(minimum.x, minimum.y),
                                      ImVec2(limits.size.x, limits.size.y));
-  const bool controlsVisible = ImGui::Begin("Scene Controls", nullptr,
+  if (expandControls.value_or(false)) {
+    ImGui::SetNextWindowCollapsed(false);
+    ImGui::SetNextWindowFocus();
+  }
+  const bool controlsVisible = ImGui::Begin("Scene Controls", &*sceneControlsVisible_,
                                            ImGuiWindowFlags_MenuBar);
   const ImVec2 position = ImGui::GetWindowPos();
   const ImVec2 size = ImGui::GetWindowSize();
@@ -5182,17 +5564,42 @@ void GuiManager::drawSceneControls(
     ImGui::SetWindowSize(ImVec2(constrained.size.x, constrained.size.y));
   if (!controlsVisible) {
     ImGui::End();
-    drawRendererTelemetryWindow();
+    drawTelemetry();
     return;
   }
-  enum class ControlsSection {
-    None, Project, GltfScene, Hierarchy, Selection, Material, Variants,
-    Animation, RenderSetups, Physics, Volumes,
-    Rendering, Lighting, Shadows, VolumetricFog, Ddgi, PostProcess,
-    Transforms, Bim, Diagnostics
-  };
-  ControlsSection requestedSection = ControlsSection::None;
-  bool focusTelemetry = false;
+  if (openModel) ImGui::OpenPopup("Open model");
+  if (ImGui::BeginPopupModal("Open model", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    ImGui::SetNextItemWidth(std::min(workSize.x * .75f, 360.f * ImGui::GetStyle().FontScaleDpi));
+    if (openModel) ImGui::SetKeyboardFocusHere();
+    ImGui::InputTextWithHint("Model path", "IFC, glTF, GLB, USD or VDB", &modelPathInput_);
+    ImGui::TextDisabled("Import scale  %s", ImportScaleLabel(importScale_).c_str());
+    ImGui::BeginDisabled(modelPathInput_.empty());
+    if (ImGui::Button("Open")) {
+      selectedSampleModelIndex_ = sampleModelIndexForPath(modelPathInput_);
+      queueModelLoadRequest(modelPathInput_, importScale_, modelPathInput_);
+      statusMessage_ = "Model load requested: " + modelPathInput_;
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+  }
+  if (saveAs) ImGui::OpenPopup("Save scene as");
+  if (ImGui::BeginPopupModal("Save scene as", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    ImGui::SetNextItemWidth(std::min(workSize.x * .75f, 360.f * ImGui::GetStyle().FontScaleDpi));
+    if (saveAs) ImGui::SetKeyboardFocusHere();
+    ImGui::InputText("Save path (.glb / .gltf)", &sceneSavePathInput_);
+    ImGui::BeginDisabled(sceneSavePathInput_.empty());
+    if (ImGui::Button("Save")) {
+      sceneSaveRequest_ = sceneSavePathInput_;
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+  }
   if (ImGui::BeginMenuBar()) {
     if (ImGui::BeginMenu("Go to")) {
       const auto sectionItem = [&](const char* label, ControlsSection section) {
@@ -5333,7 +5740,7 @@ void GuiManager::drawSceneControls(
     statusMessage_ = "Model unload requested";
   }
 
-  if (ImGui::Button("Import / Merge glTF...")) {
+  if (ImGui::Button("Import / Merge glTF...") || openMerge) {
     mergeError_.clear();
     if (mergeModelPathInput_.empty() && isGltfMergePath(modelPathInput_)) {
       mergeModelPathInput_ = modelPathInput_;
@@ -5400,6 +5807,7 @@ void GuiManager::drawSceneControls(
   if (linkedSceneSaveAvailable_)
     ImGui::TextWrapped("Save Linked As writes a companion .gltf beside the linked source. Save As makes a portable editable copy.");
   ImGui::TextWrapped("Exports all scenes in the primary asset. BIM/USD/VDB sidecars, physics setup and renderer settings use their own formats.");
+  if (openImageExport) ImGui::SetNextItemOpen(true);
   if (ImGui::TreeNode("Export Image")) {
     ImGui::InputText("Output path without extension", &imageExportPathInput_);
     ImGui::BeginDisabled(imageExportPathInput_.empty());
@@ -5536,9 +5944,7 @@ void GuiManager::drawSceneControls(
         ImGui::BeginDisabled(!option.available);
         if (ImGui::Selectable(option.label.c_str(), selected) &&
             option.available && !selected) {
-          pendingRenderEngineChange_ = option.id;
-          if (option.id != container::renderer::RenderTechniqueId::RayTracing)
-            statusMessage_ = "Rendering engine change pending: " + option.label;
+          requestEngine(option);
         }
         ImGui::EndDisabled();
         if (!option.available) {
@@ -9610,11 +10016,6 @@ void GuiManager::drawSceneControls(
   sectionAnchor(ControlsSection::Material);
   drawMaterialInspector(gltfSource.archiveImages);
 
-  if (!statusMessage_.empty()) {
-    const std::string statusText = WrapLongPathForImGui(statusMessage_);
-    ImGui::TextWrapped("%s", statusText.c_str());
-  }
-
   if (!environmentStatus_.empty()) {
     ImGui::Separator();
     ImGui::Text("Environment");
@@ -9737,11 +10138,7 @@ void GuiManager::drawSceneControls(
 
   ImGui::End();
 
-  if (focusTelemetry) {
-    ImGui::SetNextWindowCollapsed(false);
-    ImGui::SetNextWindowFocus();
-  }
-  drawRendererTelemetryWindow();
+  drawTelemetry();
 }
 
 std::string GuiManager::consumeEnvironmentRequest() {
@@ -10201,24 +10598,39 @@ void GuiManager::drawAssetStreamingOverlay(
                    IM_COL32(226, 234, 243, 255), legend);
 }
 
-void GuiManager::drawRendererTelemetryWindow() {
+void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
   if (!initialized_)
     return;
 
-  const ImGuiViewport *viewport = ImGui::GetMainViewport();
-  const ImVec2 topRight(viewport->WorkPos.x + viewport->WorkSize.x - 12.0f,
-                        viewport->WorkPos.y + 12.0f);
-  ImGui::SetNextWindowPos(topRight, ImGuiCond_FirstUseEver, ImVec2(1.0f, 0.0f));
-  ImGui::SetNextWindowSize(
-      ImVec2(std::min(400.0f, viewport->WorkSize.x * 0.33f),
-             std::min(540.0f, viewport->WorkSize.y * 0.75f)),
-      ImGuiCond_FirstUseEver);
-  ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
+  const float scale = ImGui::GetStyle().FontScaleDpi;
+  const glm::vec2 size{std::min(400.0f * scale, workArea.size.x * 0.40f),
+                       std::min(540.0f * scale, workArea.size.y * 0.75f)};
+  const auto defaults = constrainGuiPanelToWorkArea(
+      workArea.position, workArea.size,
+      {workArea.position + glm::vec2(workArea.size.x - size.x - 12.0f, 90.0f) *
+                               glm::vec2(1.0f, scale),
+       size});
+  ImGui::SetNextWindowPos({defaults.position.x, defaults.position.y},
+                         ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowSize({defaults.size.x, defaults.size.y},
+                           ImGuiCond_FirstUseEver);
   const auto &telemetry = rendererTelemetry_;
-  if (!ImGui::Begin("Renderer Telemetry")) {
+  const bool visible = ImGui::Begin("Renderer Telemetry");
+  const ImVec2 windowPos = ImGui::GetWindowPos();
+  const ImVec2 windowSize = ImGui::GetWindowSize();
+  const auto constrained = constrainGuiPanelToWorkArea(
+      workArea.position, workArea.size,
+      {{windowPos.x, windowPos.y}, {windowSize.x, windowSize.y}});
+  if (constrained.position != glm::vec2(windowPos.x, windowPos.y)) {
+    ImGui::SetWindowPos({constrained.position.x, constrained.position.y});
+  }
+  if (!visible) {
     assetStreamingDetailsOpen_ = false;
     ImGui::End();
     return;
+  }
+  if (constrained.size != glm::vec2(windowSize.x, windowSize.y)) {
+    ImGui::SetWindowSize({constrained.size.x, constrained.size.y});
   }
 
   const auto &latest = telemetry.latest;

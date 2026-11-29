@@ -105,6 +105,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontendCameraMotion.cpp
     renderer/core/RendererFrontendBimClash.cpp
     renderer/core/RendererFrontendBimTwin.cpp
+    renderer/core/RendererFrontendLiveRobotSensors.cpp
     renderer/core/RendererFrontendBimSunHours.cpp
     renderer/core/RendererFrontendDdgiBimRooms.cpp
     renderer/core/RendererFrontendRenderSetup.cpp

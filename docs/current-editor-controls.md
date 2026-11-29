@@ -21,7 +21,13 @@ Dispersive solids bend red, green, and blue paths differently. See
 [reference path tracing](reference-path-tracing.md) for topology and material limits.
 Use **Reload Shaders (F5)** to load rebuilt shader files into an open editor.
 
-The **Scene Controls** window has a fixed menu bar:
+The editor uses the same **File**, **Edit**, **View**, and **Render** menus and
+command bar when robot sensors are active. **Inspector** on the command bar
+shows or hides the **Scene Controls** panel. In a compact workspace, the panel
+starts closed to leave room for the model. Robot tools open in the right column
+next to the viewport. [Live robot sensors](bim-live-robot-sensors.md)
+
+The **Scene Controls** panel has its own navigation shortcuts.
 
 - **Go to** scrolls to an existing section and opens its main header where needed. It does not switch renderers, change selection or change the scene.
 - **Selection** jumps directly to the selected object's controls and opens its transform section.
@@ -60,7 +66,10 @@ Open **Go to → Scene hierarchy**. Select a row to inspect it. The hierarchy's 
 
 Click **Selection** for the selected node's numeric transform. The **Mesh** chooser selects a renderable node. **Go to → Camera / scene transforms** exposes camera and whole-scene transforms.
 
-The separate **Viewport** window provides Select, Move, Rotate and Scale, Local/World space, axis constraints and snapping. Its **Navigation** chooser supports Revit and Blender mouse conventions; hover it for the exact mouse gestures.
+The command bar provides **Select**, **Move**, **Rotate**, and **Scale**. **Tool
+settings** opens local and world space, axis constraints, snapping, and the
+Revit and Blender navigation presets. Hover the navigation control for the
+mouse gestures.
 
 Use **Undo (Ctrl+Z)** and **Redo (Ctrl+Y)** at the top of Scene Controls for recorded edits. Hover their buttons to see the action names. Simulation transport and renderer quality settings are separate from scene-edit history.
 
