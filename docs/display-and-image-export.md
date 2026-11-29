@@ -152,6 +152,14 @@ $env:CONTAINER_RUN_GPU_CAPTURE_VISIBILITY = '1'
 ctest --test-dir out/build/windows-release -C Release -R '^scene_linear_capture_visibility_gpu_regression$' --output-on-failure
 ```
 
+The same visibility test runs on Linux with X11-enabled GLFW and the renderer
+MCP endpoint. Set `DISPLAY` to a dedicated X server without a window manager. Its
+screen must fit the full 640×480 test window. The test verifies the renderer
+window's process ID, screen geometry, and the opaque cover before and after
+each capture. It compares visible, half-covered, hidden, and restored images.
+It also compares a half-window crop if the X11 SHAPE extension is available.
+With `--probe-monitor-edge`, it uses the X screen's right boundary.
+
 To measure native clipping with `VK_TRUE`, build the test layer and pass its
 directory to the visibility test. The control changes the swapchain flag
 at creation and forwards the original scissors. The report lists changed
@@ -169,12 +177,26 @@ python -B tests/validation/scene_linear_capture_visibility_runtime_regression.py
     --clipping-control-layer-dir "$build/test-fixtures/swapchain-capture-clip/Release"
 ```
 
-The deterministic Windows clipping regression checks the clipping flag at
+On Linux, run the same control against an X11 session. The Vulkan loader must
+be able to find `VK_LAYER_KHRONOS_validation`. The command below requires the
+driver to show a native clipping effect in the `VK_TRUE` control.
+
+```sh
+build=out/build/linux-release
+cmake --build "$build" --config Release --target swapchain_capture_clip_layer VulkanSceneRenderer
+CONTAINER_RUN_GPU_CAPTURE_VISIBILITY=1 \
+    python3 -B tests/validation/scene_linear_capture_visibility_runtime_regression.py \
+    "$build/VulkanSceneRenderer" out/native-capture-clipping-x11 --managed-output \
+    --clipping-control-layer-dir "$build/test-fixtures/swapchain-capture-clip/Release" \
+    --require-native-clipping
+```
+
+The deterministic clipping regression checks the clipping flag at
 startup and after resize. Its test layer limits the scissors to emulate a
 partly or fully clipped drawable when the control forces `clipped = VK_TRUE`.
 The forced controls detect missing PNG pixels and stale EXR values. An application
 that requests `VK_FALSE` must preserve both PNG scopes and every EXR pixel. The
-desktop test above exercises the installed Win32 driver.
+desktop test above exercises the installed driver with native windows.
 
 ```powershell
 cmake --build out/build/windows-release --config Release --target swapchain_capture_clip_layer VulkanSceneRenderer

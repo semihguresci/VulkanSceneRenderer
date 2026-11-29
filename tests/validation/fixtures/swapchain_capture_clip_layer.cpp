@@ -1,7 +1,4 @@
 #define VK_NO_PROTOTYPES
-#define VK_USE_PLATFORM_WIN32_KHR
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 
@@ -9,8 +6,10 @@
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -50,34 +49,36 @@ Mode mode = Mode::Visible;
 const char* modeName = "visible";
 bool forceTrue = false;
 
+std::string_view environmentValue(const char* name) {
+    const char* value = std::getenv(name);
+    return value ? std::string_view(value) : std::string_view{};
+}
+
 bool configure() {
-    char value[32]{};
-    if (GetEnvironmentVariableA("CONTAINER_CLIP_TEST_MODE", value, sizeof(value)) >= sizeof(value))
-        return false;
-    if (std::strcmp(value, "covered") == 0) {
+    const auto requestedMode = environmentValue("CONTAINER_CLIP_TEST_MODE");
+    if (requestedMode == "covered") {
         mode = Mode::Covered;
         modeName = "covered";
-    } else if (std::strcmp(value, "hidden") == 0) {
+    } else if (requestedMode == "hidden") {
         mode = Mode::Hidden;
         modeName = "hidden";
-    } else if (value[0] == '\0' || std::strcmp(value, "visible") == 0) {
+    } else if (requestedMode.empty() || requestedMode == "visible") {
         mode = Mode::Visible;
         modeName = "visible";
     } else {
         return false;
     }
-    value[0] = '\0';
-    if (GetEnvironmentVariableA("CONTAINER_CLIP_TEST_FORCE_TRUE", value, sizeof(value)) >= sizeof(value))
-        return false;
-    forceTrue = std::strcmp(value, "1") == 0;
-    if (!forceTrue && value[0] != '\0' && std::strcmp(value, "0") != 0) return false;
+    const auto force = environmentValue("CONTAINER_CLIP_TEST_FORCE_TRUE");
+    forceTrue = force == "1";
+    if (!forceTrue && !force.empty() && force != "0") return false;
 
-    const DWORD length = GetEnvironmentVariableA("CONTAINER_CLIP_TEST_START_FRAME", value, sizeof(value));
+    const auto start = environmentValue("CONTAINER_CLIP_TEST_START_FRAME");
     startFrame = 1;
-    if (length == 0) return true;
-    if (length >= sizeof(value)) return false;
-    const auto parsed = std::from_chars(value, value + length, startFrame);
-    return parsed.ec == std::errc{} && parsed.ptr == value + length && startFrame > 0;
+    if (start.empty()) return true;
+    if (start.size() >= 32u) return false;
+    const auto* end = start.data() + start.size();
+    const auto parsed = std::from_chars(start.data(), end, startFrame);
+    return parsed.ec == std::errc{} && parsed.ptr == end && startFrame > 0;
 }
 
 template<class Function>
