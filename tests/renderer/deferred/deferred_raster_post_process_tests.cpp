@@ -246,18 +246,21 @@ TEST(DeferredRasterPostProcessTests,
 }
 
 TEST(DeferredRasterPostProcessTests,
-     OverviewModeRecordsTransparentOitForDepthTestedNativeBimCurves) {
+     RecordsOitForDepthTestedNativeBimCurvesInOverviewAndReactiveMask) {
   std::vector<container::renderer::DrawCommand> curves(1);
   FrameRecordParams params{};
   params.bim.nativeCurveDraws.opaqueDrawCommands = &curves;
   params.bim.primitivePasses.curves.enabled = true;
   params.bim.primitivePasses.curves.depthTest = true;
   const auto overview = container::ui::GBufferViewMode::Overview;
+  const auto reactive = container::ui::GBufferViewMode::TemporalReactive;
 
   EXPECT_TRUE(shouldRecordTransparentOit(params, nullptr, overview));
+  EXPECT_TRUE(shouldRecordTransparentOit(params, nullptr, reactive));
 
   params.bim.primitivePasses.curves.depthTest = false;
   EXPECT_FALSE(shouldRecordTransparentOit(params, nullptr, overview));
+  EXPECT_FALSE(shouldRecordTransparentOit(params, nullptr, reactive));
 }
 
 TEST(DeferredRasterPostProcessTests,

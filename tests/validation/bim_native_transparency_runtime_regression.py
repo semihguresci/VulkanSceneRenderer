@@ -196,6 +196,56 @@ def sequence(path):
     ]})
 
 
+def run_reactive(renderer, output, report, *, layer_dir, generate_only):
+    model, spec = output / "native-reactive-primitives.ifcx", output / "native-reactive-events.json"
+    nodes = primitive_nodes("reactive", 0)
+    for node in nodes:
+        node["attributes"]["bsi::ifc::presentation::opacity"] = .30
+    save(model, {"data": [{"path": "root", "children": {node["path"]: node["path"] for node in nodes}}, *nodes]})
+    save(spec, {"schemaVersion": 1, "frames": max(SAMPLES), "sampleFrames": list(SAMPLES),
+                "events": [{"frame": 1, "orthographic": True, "taa": True},
+                           {"frame": 9, "technique": "forward-raster"},
+                           {"frame": 17, "technique": "deferred-raster"}]})
+
+    target, lane = record(renderer, output, "taa-reactive", model, spec, "taa-reactive", "deferred-raster", report,
+                          layer_dir=layer_dir, generate_only=generate_only)
+    if generate_only:
+        return []
+
+    import numpy as np
+    errors, masks, cameras = [], [], []
+    areas = {
+        "curves": (slice(165, 250), slice(307, 462)),
+        "points": (slice(324, 422), slice(307, 462)),
+        "background": (slice(165, 422), slice(100, 200)),
+    }
+    for frame, technique in SAMPLES.items():
+        image = sample_path(target, frame, max(SAMPLES))
+        pixels, state = read_capture(image, "taa-reactive", technique, model)
+        camera = state["camera"]
+        cameras.append((camera["unjitteredViewProjColumns"], camera["jitterUv"]))
+        masks.append(pixels)
+        coverage = {kind: int(np.count_nonzero(np.max(pixels[region], axis=2) > 16))
+                    for kind, region in areas.items()}
+        active_passes = {entry["name"] for entry in state["passes"] if entry["active"]}
+        missing = sorted({"TemporalResolve", "OitClear", "OitResolve"} - active_passes)
+        background_max = int(pixels[areas["background"]].max())
+        lane["samples"][frame] = {"technique": technique, "image": str(image), "pixelsAbove16": coverage,
+                                  "missingPasses": missing, "backgroundMax": background_max,
+                                  "jitterUv": camera["jitterUv"]}
+        if missing or coverage["curves"] < 100 or coverage["points"] < 100 or background_max:
+            errors.append(f"{technique} frame {frame}: native TAA coverage {coverage}, "
+                          f"background maximum {background_max}, missing passes {missing}")
+        print(f"taa-reactive {technique} frame {frame}: {coverage}, missing passes {missing}", flush=True)
+
+    require(all(camera == cameras[0] for camera in cameras),
+            "Native TAA sequence changed the fixed camera or sampled different temporal jitter")
+    lane["deferredMaskMatch"] = np.array_equal(masks[0], masks[-1])
+    if not lane["deferredMaskMatch"]:
+        errors.append("Native TAA reactivity changed after switching back to Deferred on a static camera")
+    return errors
+
+
 def screen_stats(pixels, mode):
     import numpy as np
 
@@ -242,14 +292,16 @@ def read_capture(image, mode, technique, model):
 
     state = json.loads(image.with_suffix(".telemetry.json").read_bytes())
     receipt = json.loads(Path(f"{image}.capture.json").read_bytes())
-    display_mode, object_count = {"lit": (0, 11), "overview": (8, 11), "transparency": (6, 6)}[mode]
+    display_mode, object_count = {"lit": (0, 11), "overview": (8, 11), "transparency": (6, 6),
+                                  "taa-reactive": (104, 2)}[mode]
     require(state["technique"] == technique and state["validationEnabled"] and state["msaaSamples"] == 1
-            and not state["taa"]["enabled"] and Path(state["scene"]["auxiliary"]).resolve() == model
+            and state["taa"]["enabled"] == (mode == "taa-reactive") and Path(state["scene"]["auxiliary"]).resolve() == model
             and state["scene"]["auxiliaryObjectCount"] == object_count
             and state["scene"]["import"]["status"] in ("Complete", "Unreported")
             and not state["oit"]["overflowed"], f"Unexpected geometry/render state: {image}")
-    active = {entry["name"] for entry in state["passes"] if entry["active"]}
-    require({"OitClear", "OitResolve"} <= active, f"Missing transparent passes: {image}")
+    if mode != "taa-reactive":
+        active = {entry["name"] for entry in state["passes"] if entry["active"]}
+        require({"OitClear", "OitResolve"} <= active, f"Missing transparent passes: {image}")
     require((receipt["width"], receipt["height"], receipt["source"], receipt["displayMode"], receipt["includesUi"])
             == (WIDTH, HEIGHT, "viewport", display_mode, False)
             and not receipt["bim"]["floorPlan"]["requested"], f"Wrong capture route: {image}")
@@ -476,7 +528,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--layer-dir", type=Path)
     parser.add_argument("--generate-only", action="store_true")
-    parser.add_argument("--highlight-only", action="store_true")
+    focused = parser.add_mutually_exclusive_group()
+    focused.add_argument("--highlight-only", action="store_true")
+    focused.add_argument("--reactive-only", action="store_true")
     parser.add_argument("--managed-output", action="store_true", help="Make a fresh run directory beneath the output.")
     args = parser.parse_args()
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
@@ -502,20 +556,28 @@ def main():
     report["nativeOnlyFixtureSha256"] = hashlib.sha256(native_only_model.read_bytes()).hexdigest()
     report["sequenceSha256"] = hashlib.sha256(spec.read_bytes()).hexdigest()
     try:
-        if not args.highlight_only:
+        errors = []
+        if not args.highlight_only and not args.reactive_only:
             for mode in ("lit", "overview"):
                 run(renderer, output, model, spec, mode, report, layer_dir=args.layer_dir,
                     generate_only=args.generate_only)
             run(renderer, output, native_only_model, spec, "transparency", report, layer_dir=args.layer_dir,
                 generate_only=args.generate_only)
-        errors = []
-        for kind, write_fixture in (("ifcx", highlight_ifcx), ("ifc", highlight_ifc)):
-            highlight_model = output / f"native-highlight-depth-order.{kind}"
-            write_fixture(highlight_model)
-            for mode in ("lit", "overview", "exr"):
-                errors.extend(run_highlights(renderer, output, highlight_model, kind, mode, report,
-                                             layer_dir=args.layer_dir, generate_only=args.generate_only))
-        report["highlightFailures"] = errors
+        if not args.highlight_only:
+            reactive_errors = run_reactive(renderer, output, report, layer_dir=args.layer_dir,
+                                           generate_only=args.generate_only)
+            report["reactiveFailures"] = reactive_errors
+            errors.extend(reactive_errors)
+        if not args.reactive_only:
+            highlight_errors = []
+            for kind, write_fixture in (("ifcx", highlight_ifcx), ("ifc", highlight_ifc)):
+                highlight_model = output / f"native-highlight-depth-order.{kind}"
+                write_fixture(highlight_model)
+                for mode in ("lit", "overview", "exr"):
+                    highlight_errors.extend(run_highlights(renderer, output, highlight_model, kind, mode, report,
+                                                           layer_dir=args.layer_dir, generate_only=args.generate_only))
+            report["highlightFailures"] = highlight_errors
+            errors.extend(highlight_errors)
         require(not errors, "\n".join(errors))
         if not args.generate_only:
             require(report["rendererSha256"] == hashlib.sha256(renderer.read_bytes()).hexdigest(), "Renderer changed")

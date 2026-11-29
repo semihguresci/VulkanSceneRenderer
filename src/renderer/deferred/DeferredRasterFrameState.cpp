@@ -174,9 +174,8 @@ bool shouldRecordTransparentOit(
     return false;
   }
 
-  const bool usesNativeOit = displayMode < container::ui::GBufferViewMode::TemporalVelocity;
   return !p.debug.fullWireframe() &&
-         (hasTransparentDrawCommands(p) || (usesNativeOit && hasBimNativeOitDrawCommands(p)));
+         (hasTransparentDrawCommands(p) || hasBimNativeOitDrawCommands(p));
 }
 
 RenderPassReadiness renderPassReady() { return {}; }
