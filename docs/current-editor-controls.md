@@ -216,7 +216,9 @@ through transparent geometry in Lit and in Overview's Lit tile.
 ## Rendering, lighting and diagnostics
 
 The Forward and Deferred raster resolve keeps the nearest 64 stored
-transparent fragments per pixel. The **Transparency** and **Revealage** views
+transparent fragments per pixel. At equal depth it respects overlay priority,
+then places higher-opacity fragments first and uses color to resolve remaining
+ties consistently. The **Transparency** and **Revealage** views
 exclude display overlays before selecting those fragments. All views share the
 renderer’s global fragment pool.
 

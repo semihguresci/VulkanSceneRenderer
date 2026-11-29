@@ -16,7 +16,7 @@ struct TransparentNode
     float depth;
     uint next;
     uint flags;
-    uint padding;
+    uint fogSortRank;
 };
 
 bool OitNodePrecedes(TransparentNode a, TransparentNode b)
@@ -26,8 +26,30 @@ bool OitNodePrecedes(TransparentNode a, TransparentNode b)
     if (aDepth != bDepth)
         return aDepth > bDepth;
     // Preserve the overlay layer order at equal reverse-Z depth.
-    return (a.flags & OIT_NODE_OVERLAY_PRIORITY_MASK) >
-           (b.flags & OIT_NODE_OVERLAY_PRIORITY_MASK);
+    uint aPriority = a.flags & OIT_NODE_OVERLAY_PRIORITY_MASK;
+    uint bPriority = b.flags & OIT_NODE_OVERLAY_PRIORITY_MASK;
+    if (aPriority != bPriority)
+        return aPriority > bPriority;
+
+    // Fog changes the selected nodes' RGB. Retain their pre-fog ordering
+    // and membership when the color resolve selects from the same list.
+    if (a.fogSortRank != b.fogSortRank)
+        return a.fogSortRank != 0u && (b.fogSortRank == 0u || a.fogSortRank < b.fogSortRank);
+
+    // Coincident surfaces have no depth order. Prefer greater coverage, then
+    // use color to make equal-coverage blending independent of insertion order.
+    float aAlpha = isfinite(a.color.a) ? saturate(a.color.a) : 0.0;
+    float bAlpha = isfinite(b.color.a) ? saturate(b.color.a) : 0.0;
+    if (aAlpha != bAlpha)
+        return aAlpha > bAlpha;
+
+    float3 aRgb = all(isfinite(a.color.rgb)) ? a.color.rgb : 0.0.xxx;
+    float3 bRgb = all(isfinite(b.color.rgb)) ? b.color.rgb : 0.0.xxx;
+    if (aRgb.r != bRgb.r)
+        return aRgb.r > bRgb.r;
+    if (aRgb.g != bRgb.g)
+        return aRgb.g > bRgb.g;
+    return aRgb.b > bRgb.b;
 }
 
 struct OitMetadataBuffer

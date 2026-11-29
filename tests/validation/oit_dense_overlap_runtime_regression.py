@@ -1,4 +1,4 @@
-"""Check that dense raster transparency keeps the nearest 64 fragments."""
+"""Check dense and exactly coplanar raster transparency in both engines."""
 
 import argparse
 import json
@@ -13,6 +13,14 @@ TECHNIQUES = ("forward-raster", "deferred-raster")
 SCENES = ("reference", "near-first", "far-first")
 CENTER = (slice(275, 301), slice(367, 401))
 BACKGROUND = (slice(275, 301), slice(280, 314))
+COPLANAR_REGIONS = {
+    "coplanar": (slice(257, 319), slice(353, 415)),
+    "red-in-front": (slice(257, 319), slice(137, 199)),
+    "blue-in-front": (slice(257, 319), slice(569, 631)),
+    "red-only": (slice(42, 72), slice(353, 415)),
+    "blue-only": (slice(512, 542), slice(353, 415)),
+}
+PANEL_COLORS = {"red": [.95, .06, .04], "blue": [.04, .06, .95]}
 GPU_OPT_IN = "CONTAINER_RUN_GPU_OIT_DENSE_OVERLAP"
 
 
@@ -40,7 +48,36 @@ def write_fixtures(output):
     return fixtures
 
 
-def read_capture(image, model, technique, row):
+def write_coplanar_fixtures(output):
+    fixtures = {}
+    for case, colors in (("coplanar-red-first", ("red", "blue")),
+                         ("coplanar-blue-first", ("blue", "red"))):
+        panels = []
+        depths = {
+            "coplanar": (0., {"red": 0., "blue": 0.}),
+            "red-in-front": (-.9, {"red": .5, "blue": 0.}),
+            "blue-in-front": (.9, {"red": 0., "blue": .5}),
+        }
+        for zone, (center, depth) in depths.items():
+            for order, color in zip(("a", "z"), colors):
+                # Swap the IFCX paths controlling import order. Keep the
+                # geometry, opacity, color and authored IFC identity fixed.
+                panel = panel_node(f"{zone}-{order}", center, (depth[color],), .55)
+                panel["attributes"]["bsi::ifc::globalId"] = f"{zone}-{color}"
+                panel["attributes"]["bsi::ifc::presentation::diffuseColor"] = PANEL_COLORS[color]
+                panels.append(panel)
+        for color, (bottom, top) in (("red", (2.48, 2.80)), ("blue", (.52, .82))):
+            panel = panel_node(f"{color}-only", 0., (0.,), .55, bottom=bottom, top=top)
+            panel["attributes"]["bsi::ifc::presentation::diffuseColor"] = PANEL_COLORS[color]
+            panels.append(panel)
+        path = output / f"{case}.ifcx"
+        save(path, {"data": [{"path": "root", "children": {panel["path"]: panel["path"] for panel in panels}},
+                              *panels]})
+        fixtures[case] = path
+    return fixtures
+
+
+def read_capture(image, model, technique, row, *, expected_objects):
     import numpy as np
     from PIL import Image
 
@@ -57,7 +94,7 @@ def read_capture(image, model, technique, row):
             and not state["taa"]["enabled"] and {"OitClear", "OitResolve"} <= active_passes
             and not state["oit"]["overflowed"], f"Unexpected raster/OIT state for {image}: {row['oit']}")
     require(Path(scene["auxiliary"]).resolve() == model and scene["primaryObjectCount"] == 0
-            and scene["auxiliaryObjectCount"] == (1 if model.stem == "reference" else 2),
+            and scene["auxiliaryObjectCount"] == expected_objects,
             f"Wrong IFCX panels loaded for {image}: {scene}")
     require((receipt["width"], receipt["height"], receipt["source"], receipt["displayMode"], receipt["includesUi"])
             == (WIDTH, HEIGHT, "viewport", 0, False), f"Expected a Lit viewport capture for {image}")
@@ -90,12 +127,44 @@ def compare(technique, captures, report):
     return errors
 
 
+def compare_coplanar(technique, captures, report):
+    import numpy as np
+
+    regions = {}
+    colors = {}
+    evidence = {"regions": regions, "meanRGB": colors}
+    report["coplanarComparisons"][technique] = evidence
+    errors = []
+    for case, pixels in captures.items():
+        means = {name: pixels[area].mean(axis=(0, 1)).tolist() for name, area in COPLANAR_REGIONS.items()}
+        colors[case] = means
+        red, _, blue = means["coplanar"]
+        if red < means["blue-only"][0] + 30 or blue < means["red-only"][2] + 30:
+            errors.append(f"{technique}/{case}: both colors must contribute to coplanar overlap: {means}")
+        front_red, _, back_blue = means["red-in-front"]
+        back_red, _, front_blue = means["blue-in-front"]
+        if front_red < back_blue + 30 or front_blue < back_red + 30:
+            errors.append(f"{technique}/{case}: depth-separated controls did not favor the nearer color: {means}")
+
+    first, second = captures.values()
+    for name, area in COPLANAR_REGIONS.items():
+        difference = np.abs(first[area] - second[area])
+        changed_pixels = int(np.count_nonzero(np.any(difference, axis=2)))
+        max_delta = int(difference.max())
+        regions[name] = {"changedPixels": changed_pixels, "maxChannelDelta": max_delta}
+        if changed_pixels:
+            errors.append(f"{technique}/{name}: IFCX import order changed {changed_pixels} pixels, "
+                          f"with maximum RGB delta {max_delta}")
+    return errors
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--layer-dir", type=Path)
     parser.add_argument("--generate-only", action="store_true")
+    parser.add_argument("--coplanar-only", action="store_true", help="Run the coplanar and separated-pair checks only.")
     parser.add_argument("--managed-output", action="store_true", help="Make a fresh run directory beneath the output.")
     args = parser.parse_args()
     if not args.generate_only and os.environ.get(GPU_OPT_IN) != "1":
@@ -108,22 +177,28 @@ def main():
         output = Path(tempfile.mkdtemp(prefix="run-", dir=output)).resolve()
     print(f"Captures: {output}", flush=True)
 
-    fixtures = write_fixtures(output)
+    dense = {} if args.coplanar_only else write_fixtures(output)
+    coplanar = write_coplanar_fixtures(output)
     sequence = output / "events.json"
     save(sequence, {"schemaVersion": 1, "frames": 6, "sampleFrames": [6],
                     "events": [{"frame": 1, "orthographic": True}]})
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
-    report = {"passed": False, "generatedOnly": args.generate_only, "lanes": {}, "comparisons": {}, "errors": []}
+    report = {"passed": False, "generatedOnly": args.generate_only, "lanes": {}, "comparisons": {},
+              "coplanarComparisons": {}, "errors": []}
     try:
         for technique in TECHNIQUES:
             captures = {}
-            for name, model in fixtures.items():
+            for name, model in {**dense, **coplanar}.items():
                 image, row = record(renderer, output, f"{name}-{technique}", model, sequence, "lit", technique, report,
                                     layer_dir=layer_dir, generate_only=args.generate_only)
                 if not args.generate_only:
-                    captures[name] = read_capture(image, model, technique, row)
+                    expected_objects = 8 if name in coplanar else (1 if name == "reference" else 2)
+                    captures[name] = read_capture(image, model, technique, row, expected_objects=expected_objects)
             if not args.generate_only:
-                report["errors"].extend(compare(technique, captures, report))
+                if dense:
+                    report["errors"].extend(compare(technique, {name: captures[name] for name in dense}, report))
+                report["errors"].extend(
+                    compare_coplanar(technique, {name: captures[name] for name in coplanar}, report))
         require(not report["errors"], "\n".join(report["errors"]))
         report["passed"] = not args.generate_only
     finally:

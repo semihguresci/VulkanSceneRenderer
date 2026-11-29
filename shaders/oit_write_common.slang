@@ -45,7 +45,7 @@ void AppendOitNode(uint2 pixel, uint nodeIndex, float depth, float4 color,
     node.color = float4(color.rgb, saturate(color.a));
     node.depth = saturate(depth);
     node.flags = flags;
-    node.padding = 0u;
+    node.fogSortRank = 0u;
     uint previousHead = INVALID_NODE_INDEX;
     InterlockedExchange(headPointerImage[pixel], nodeIndex, previousHead);
     node.next = previousHead;
