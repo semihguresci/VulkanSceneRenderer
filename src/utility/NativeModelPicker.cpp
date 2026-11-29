@@ -1,0 +1,296 @@
+#include "Container/utility/NativeModelPicker.h"
+
+#include "Container/geometry/OpenVdbLoader.h"
+#include "Container/utility/ModelImportCancellation.h"
+#include "Container/utility/Platform.h"
+
+#include <algorithm>
+#include <array>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+
+#ifdef _WIN32
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3.h>
+#include <GLFW/glfw3native.h>
+#include <shobjidl.h>
+
+#include <memory>
+#elif defined(__linux__)
+#include <cerrno>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace container::ui {
+namespace {
+
+namespace fs = std::filesystem;
+
+constexpr std::array<std::string_view, 11> modelExtensions{
+    ".gltf", ".glb", ".ply", ".ifc", ".ifcx", ".bim",
+    ".usd", ".usda", ".usdc", ".usdz", ".vdb"};
+
+bool modelExtensionAvailable(std::string_view extension) {
+  return extension != ".vdb" || container::geometry::vdb::IsAvailable();
+}
+
+std::string modelFilter(char separator) {
+  std::string filter;
+  for (const auto extension : modelExtensions) {
+    if (!modelExtensionAvailable(extension)) continue;
+    if (!filter.empty()) filter += separator;
+    filter += '*';
+    filter += extension;
+  }
+  return filter;
+}
+
+bool isDirectoryAlias(const fs::path& path) {
+#ifdef _WIN32
+  const auto attributes = GetFileAttributesW(path.c_str());
+  // A junction or volume mount can report directory status through the standard
+  // filesystem API even though it leads outside the chosen directory tree.
+  return attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+  (void)path;
+  return false;
+#endif
+}
+
+#ifdef _WIN32
+
+void checkPickerResult(HRESULT result, const char* action) {
+  if (FAILED(result)) throw std::system_error(result, std::system_category(), action);
+}
+
+class PickerApartment {
+public:
+  PickerApartment() {
+    checkPickerResult(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE),
+                      "Initialize the Windows file picker");
+  }
+  ~PickerApartment() { CoUninitialize(); }
+
+  PickerApartment(const PickerApartment&) = delete;
+  PickerApartment& operator=(const PickerApartment&) = delete;
+};
+
+template<class Interface>
+void releasePickerInterface(Interface* instance) { instance->Release(); }
+
+std::optional<fs::path> pickDialog(GLFWwindow* owner, NativeModelPickerMode mode) {
+  const PickerApartment apartment;
+  IFileOpenDialog* rawDialog = nullptr;
+  checkPickerResult(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                     IID_PPV_ARGS(&rawDialog)), "Create the Windows file picker");
+  const std::unique_ptr<IFileOpenDialog, decltype(&releasePickerInterface<IFileOpenDialog>)>
+      dialog(rawDialog, releasePickerInterface<IFileOpenDialog>);
+
+  const bool folder = mode == NativeModelPickerMode::SelectFolder;
+  FILEOPENDIALOGOPTIONS options{};
+  checkPickerResult(dialog->GetOptions(&options), "Read file picker options");
+  options |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
+  options |= folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST;
+  checkPickerResult(dialog->SetOptions(options), "Configure file picker options");
+  checkPickerResult(dialog->SetTitle(folder ? L"Choose a model folder" : L"Open model"),
+                    "Set the file picker title");
+  if (!folder) {
+    const auto pattern = modelFilter(';');
+    const std::wstring widePattern(pattern.begin(), pattern.end());
+    const COMDLG_FILTERSPEC filter{L"Scene models", widePattern.c_str()};
+    checkPickerResult(dialog->SetFileTypes(1, &filter), "Set model file filters");
+  }
+
+  const HRESULT shown = dialog->Show(owner ? glfwGetWin32Window(owner) : nullptr);
+  if (shown == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return std::nullopt;
+  checkPickerResult(shown, "Show the Windows file picker");
+  IShellItem* rawItem = nullptr;
+  checkPickerResult(dialog->GetResult(&rawItem), "Read the selected file picker item");
+  const std::unique_ptr<IShellItem, decltype(&releasePickerInterface<IShellItem>)>
+      item(rawItem, releasePickerInterface<IShellItem>);
+  PWSTR rawPath = nullptr;
+  checkPickerResult(item->GetDisplayName(SIGDN_FILESYSPATH, &rawPath), "Read the selected filesystem path");
+  const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> path(rawPath, CoTaskMemFree);
+  return fs::path(path.get());
+}
+
+#elif defined(__linux__)
+
+class PickerPipe {
+public:
+  PickerPipe() {
+    if (pipe2(fds_.data(), O_CLOEXEC) < 0)
+      throw std::system_error(errno, std::generic_category(), "Open file picker output pipe");
+  }
+  ~PickerPipe() {
+    closeWriteEnd();
+    close(readEnd());
+  }
+
+  PickerPipe(const PickerPipe&) = delete;
+  PickerPipe& operator=(const PickerPipe&) = delete;
+
+  [[nodiscard]] int readEnd() const { return fds_[0]; }
+  [[nodiscard]] int writeEnd() const { return fds_[1]; }
+  void closeWriteEnd() {
+    if (fds_[1] >= 0) close(fds_[1]);
+    fds_[1] = -1;
+  }
+
+private:
+  std::array<int, 2> fds_{};
+};
+
+int startZenity(pid_t& pid, PickerPipe& pipe, bool folder) {
+  std::string name = "zenity";
+  std::string selector = "--file-selection";
+  std::string title = folder ? "--title=Choose a model folder" : "--title=Open model";
+  std::string option = folder ? "--directory" : "--file-filter=Scene models | " + modelFilter(' ');
+  std::array argv{name.data(), selector.data(), title.data(), option.data(), static_cast<char*>(nullptr)};
+
+  posix_spawn_file_actions_t actions;
+  int error = posix_spawn_file_actions_init(&actions);
+  if (error != 0) return error;
+  error = posix_spawn_file_actions_adddup2(&actions, pipe.writeEnd(), STDOUT_FILENO);
+  if (error == 0) error = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&actions);
+  return error;
+}
+
+std::optional<fs::path> pickDialog(GLFWwindow*, NativeModelPickerMode mode) {
+  PickerPipe pipe;
+  pid_t pid{};
+  const int spawnError = startZenity(pid, pipe, mode == NativeModelPickerMode::SelectFolder);
+  if (spawnError == ENOENT)
+    throw std::runtime_error("The native file picker requires Zenity. Enter a filesystem path instead.");
+  if (spawnError != 0)
+    throw std::system_error(spawnError, std::generic_category(), "Start the Linux file picker");
+  pipe.closeWriteEnd();
+
+  constexpr std::size_t pathCapacity = 64 * 1024;
+  std::array<char, pathCapacity> path{};
+  std::array<char, 4096> chunk{};
+  std::size_t length = 0;
+  bool overflow = false;
+  int readError = 0;
+  for (;;) {
+    const auto count = read(pipe.readEnd(), chunk.data(), chunk.size());
+    if (count == 0) break;
+    if (count < 0) {
+      if (errno == EINTR) continue;
+      readError = errno;
+      break;
+    }
+    const auto size = static_cast<std::size_t>(count);
+    if (size > path.size() - length) overflow = true;
+    if (!overflow) {
+      std::copy_n(chunk.data(), size, path.data() + length);
+      length += size;
+    }
+  }
+  int status{};
+  while (waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR)
+      throw std::system_error(errno, std::generic_category(), "Wait for the Linux file picker");
+  }
+  if (readError) throw std::system_error(readError, std::generic_category(), "Read file picker output");
+  if (WIFEXITED(status) && WEXITSTATUS(status) == 1) return std::nullopt;
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    throw std::runtime_error("The Linux file picker did not return a selection.");
+  if (overflow) throw std::length_error("The selected filesystem path is too long");
+  if (length && path[length - 1] == '\n') --length;
+  if (!length) return std::nullopt;
+  return container::util::pathFromUtf8(std::string_view(path.data(), length));
+}
+
+#else
+
+std::optional<fs::path> pickDialog(GLFWwindow*, NativeModelPickerMode) {
+  throw std::runtime_error("A native file picker is unavailable on this platform. Enter a filesystem path instead.");
+}
+
+#endif
+
+} // namespace
+
+bool IsSupportedModelFile(const fs::path& path) {
+  auto extension = container::util::pathToUtf8(path.extension());
+  for (char& ch : extension) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  return std::ranges::find(modelExtensions, extension) != modelExtensions.end() &&
+      modelExtensionAvailable(extension);
+}
+
+std::optional<fs::path> PickNativeModelPath(GLFWwindow* owner, NativeModelPickerMode mode) {
+  auto path = pickDialog(owner, mode);
+  if (!path) return std::nullopt;
+  if (mode == NativeModelPickerMode::SelectFolder) {
+    if (!fs::is_directory(*path)) throw std::invalid_argument("Choose a model folder");
+  } else if (!IsSupportedModelFile(*path) || !fs::is_regular_file(*path)) {
+    throw std::invalid_argument("Choose an existing file in a supported model format");
+  }
+  return path;
+}
+
+ModelFolderIndex IndexModelFolder(const fs::path& folder, std::stop_token stop, std::size_t maxFiles) {
+  if (folder.empty()) throw std::invalid_argument("Choose a model folder first");
+  if (maxFiles == 0) throw std::invalid_argument("The folder index needs a positive file capacity");
+  container::util::checkModelImportCancellation(stop);
+
+  ModelFolderIndex result;
+  const fs::directory_iterator end;
+  std::vector<fs::directory_iterator> directories;
+  directories.emplace_back(fs::absolute(folder));
+  while (!directories.empty()) {
+    container::util::checkModelImportCancellation(stop);
+    if (directories.back() == end) {
+      directories.pop_back();
+      continue;
+    }
+
+    const fs::directory_entry entry = *directories.back();
+    std::error_code nextError;
+    directories.back().increment(nextError);
+    if (nextError) ++result.skippedEntries;
+
+    std::error_code error;
+    const auto type = entry.symlink_status(error);
+    if (error || fs::is_symlink(type)) {
+      ++result.skippedEntries;
+      continue;
+    }
+    if (fs::is_directory(type)) {
+      if (isDirectoryAlias(entry.path())) {
+        ++result.skippedEntries;
+        continue;
+      }
+      fs::directory_iterator subtree(entry.path(), error);
+      if (error) ++result.skippedEntries;
+      else directories.push_back(std::move(subtree));
+      continue;
+    }
+    if (!fs::is_regular_file(type) || !IsSupportedModelFile(entry.path())) continue;
+
+    // Keep the first paths by sort order even if the platform enumerates the
+    // same directory in a different order across runs.
+    if (result.files.size() == maxFiles) {
+      result.truncated = true;
+      if (!(entry.path() < result.files.front())) continue;
+      std::pop_heap(result.files.begin(), result.files.end());
+      result.files.back() = entry.path();
+    } else {
+      result.files.push_back(entry.path());
+    }
+    std::push_heap(result.files.begin(), result.files.end());
+  }
+  std::sort_heap(result.files.begin(), result.files.end());
+  return result;
+}
+
+} // namespace container::ui

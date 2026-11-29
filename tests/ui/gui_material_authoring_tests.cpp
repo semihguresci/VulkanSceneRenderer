@@ -538,11 +538,13 @@ protected:
     if(auto selection=gui.consumeMaterialCatalogSelectionRequest()) catalogSelections.push_back(std::move(*selection));
     if(auto retirement=gui.consumeMaterialRetirementRequest()) retirementRequests.push_back(std::move(*retirement));
   }
-  ImGuiID id(const char* label,std::optional<GltfMaterialProperty> property={},bool numericComponent=false,int component=0) const {
+  ImGuiID id(const char* label,std::optional<GltfMaterialProperty> property={},bool numericComponent=false,int component=0,
+             const char* extension=nullptr) const {
     auto* window=ImGui::FindWindowByName("Material tests");auto seed=ImHashStr("MaterialInspector",0,window->ID);
     const auto& t=gui.materialInspectorSnapshot().target;
     const std::array<uint64_t,6> ids{t.graphIdentity,t.assetIdentity,t.selectedGraphNode,t.bindingGraphNode,t.runtimeMaterial,uint64_t(t.sourceMaterial)};
     const int targetId=int(ImHashData(ids.data(),sizeof(ids)));seed=ImHashData(&targetId,sizeof(targetId),seed);
+    if(extension) seed=ImHashStr(extension,0,seed);
     if(property) {const int p=int(*property);seed=ImHashData(&p,sizeof(p),seed);}
     if(!numericComponent) return ImHashStr(label,0,seed);
     // ImGui 1.91.8 DragScalarN scopes each component and submits DragScalar("").
@@ -569,7 +571,13 @@ protected:
     io.AddMousePosEvent(point.x+20,point.y);frame();io.AddMousePosEvent(point.x+30,point.y);frame();
   }
   void release() {ImGui::GetIO().AddMouseButtonEvent(0,false);frame();}
+  void openSection(const char* label) {
+    const auto section = id(label);
+    if (!ImGui::FindWindowByName("Material tests")->StateStorage.GetBool(section))
+      click(locate(section));
+  }
   void chooseAssignment(size_t row) {
+    if (gui.materialInspectorSnapshot().available) openSection("Material assignment");
     click(locate(id("Assign material")));ASSERT_FALSE(context->OpenPopupStack.empty());
     frame(); // Let the combo popup finish its automatic layout/scroll placement.
     auto* popup=context->OpenPopupStack.back().Window;ASSERT_NE(popup,nullptr);
@@ -585,6 +593,7 @@ protected:
     FAIL()<<"Could not find assignment item "<<choice.label;
   }
   void chooseCatalog(size_t row) {
+    if (gui.materialInspectorSnapshot().available) openSection("Material library");
     click(locate(id("Material catalog")));ASSERT_FALSE(context->OpenPopupStack.empty());frame();
     auto* popup=context->OpenPopupStack.back().Window;ASSERT_NE(popup,nullptr);
     const auto& choice=gui.materialInspectorSnapshot().catalogChoices.at(row);const int runtime=int(choice.runtimeMaterial);
@@ -740,7 +749,7 @@ TEST_F(MaterialWidgets, DeleteUnusedMaterialButtonHonorsBackendUnavailableReason
 }
 
 TEST_F(MaterialWidgets, ScalarDragProducesOneOrderedGestureThroughRelease) {
-  const auto position=locate(id("Metallic",GltfMaterialProperty::Metallic,true));startDrag(position);release();frame();
+  const auto position=locate(id("Metallic",GltfMaterialProperty::Metallic,true),580);startDrag(position);release();frame();
   ASSERT_GE(requests.size(),3u);EXPECT_EQ(requests.front().request.phase,Phase::Begin);EXPECT_EQ(requests.back().request.phase,Phase::End);
   EXPECT_EQ(std::count_if(requests.begin(),requests.end(),[](const auto& r){return r.request.phase==Phase::Begin;}),1);
   EXPECT_EQ(std::count_if(requests.begin(),requests.end(),[](const auto& r){return r.request.phase==Phase::End;}),1);
@@ -749,14 +758,14 @@ TEST_F(MaterialWidgets, ScalarDragProducesOneOrderedGestureThroughRelease) {
 }
 
 TEST_F(MaterialWidgets, EscapeCancelsAnActualNumericDragWithoutAnEndOrCommit) {
-  const auto position=locate(id("Metallic",GltfMaterialProperty::Metallic,true));startDrag(position);key(ImGuiKey_Escape);release();frame();
+  const auto position=locate(id("Metallic",GltfMaterialProperty::Metallic,true),580);startDrag(position);key(ImGuiKey_Escape);release();frame();
   ASSERT_GE(requests.size(),2u);EXPECT_EQ(requests.front().request.phase,Phase::Begin);EXPECT_EQ(requests.back().request.phase,Phase::Cancel);
   EXPECT_TRUE(requests.back().request.patch.values.empty());
   EXPECT_EQ(std::count_if(requests.begin(),requests.end(),[](const auto& r){return r.request.phase==Phase::End || r.request.phase==Phase::Commit;}),0);
 }
 
 TEST_F(MaterialWidgets, EvaluatedRefreshKeepsActiveDraftAndUsesFreshRevisionGuard) {
-  const auto position=locate(id("Metallic",GltfMaterialProperty::Metallic,true));startDrag(position);
+  const auto position=locate(id("Metallic",GltfMaterialProperty::Metallic,true),580);startDrag(position);
   auto updated=snapshot();updated.target.authoredRevision=8;
   updated.numeric[size_t(GltfMaterialProperty::Metallic)].evaluated[0]=.95;
   updated.numeric[size_t(GltfMaterialProperty::Metallic)].animated=true;gui.setMaterialInspectorSnapshot(updated);frame();
@@ -768,31 +777,38 @@ TEST_F(MaterialWidgets, EvaluatedRefreshKeepsActiveDraftAndUsesFreshRevisionGuar
 }
 
 TEST_F(MaterialWidgets, ChangingBindingCancelsTheOldGestureAndNeverTargetsTheNewSelection) {
-  const auto position=locate(id("Metallic",GltfMaterialProperty::Metallic,true));startDrag(position);
+  const auto position=locate(id("Metallic",GltfMaterialProperty::Metallic,true),580);startDrag(position);
   auto changed=snapshot();changed.target.bindingGraphNode=17;changed.target.sourceMaterial=12;gui.setMaterialInspectorSnapshot(changed);frame();release();frame();
   ASSERT_FALSE(requests.empty());EXPECT_EQ(requests.back().request.phase,Phase::Cancel);
   for(const auto& request:requests) {EXPECT_EQ(request.target.bindingGraphNode,7u);EXPECT_EQ(request.request.sourceMaterial,2);}
 }
 
 TEST_F(MaterialWidgets, VectorDragPreservesTheOtherAuthoredComponents) {
-  const auto position=locate(id("Base color",GltfMaterialProperty::BaseColor,true));startDrag(position);release();
+  const auto position=locate(id("Base color",GltfMaterialProperty::BaseColor,true),210);startDrag(position);release();
   ASSERT_FALSE(requests.empty());const auto& value=std::get<std::array<double,4>>(requests.back().request.patch.values[0].value);
   EXPECT_GT(value[0],.2);EXPECT_EQ(value[1],.3);EXPECT_EQ(value[2],.4);EXPECT_EQ(value[3],1);
 }
 
-TEST_F(MaterialWidgets, TextEntryCanSetScalarToExactZeroAndEnterEndsOnlyOnce) {
-  const auto position=locate(id("Metallic",GltfMaterialProperty::Metallic,true));
+TEST_F(MaterialWidgets, TextEntryCanSetScalarToExactZeroAndCommitsOnlyOnce) {
+  const auto position=locate(id("Metallic",GltfMaterialProperty::Metallic,true),580);
   ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl,true);click(position);ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl,false);frame();
-  replace("0");key(ImGuiKey_Enter);frame();
-  ASSERT_FALSE(requests.empty());EXPECT_EQ(requests.back().request.phase,Phase::End);
+  replace("0");EXPECT_TRUE(requests.empty());key(ImGuiKey_Enter);frame();
+  ASSERT_EQ(requests.size(),1u);EXPECT_EQ(requests.back().request.phase,Phase::Commit);
   EXPECT_EQ(std::get<double>(requests.back().request.patch.values[0].value),0);
-  EXPECT_EQ(std::count_if(requests.begin(),requests.end(),[](const auto& r){return r.request.phase==Phase::End;}),1);
+}
+
+TEST_F(MaterialWidgets, EscapeDiscardsTypedValueWithoutPublishingAPreview) {
+  const auto position=locate(id("Metallic",GltfMaterialProperty::Metallic,true),580);
+  ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl,true);click(position);ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl,false);frame();
+  replace("0.7");EXPECT_TRUE(requests.empty());key(ImGuiKey_Escape);frame();
+  EXPECT_TRUE(requests.empty());
 }
 
 TEST_F(MaterialWidgets, ResetButtonQueuesSchemaDefaultInsteadOfPromotingZero) {
   auto source=material();source.extensions["KHR_materials_clearcoat"]=Value(Value::Object{{"clearcoatFactor",Value(.8)}});
   gui.setMaterialInspectorSnapshot(BuildMaterialInspectorSnapshot(target(),source,source,2));frame();
-  const auto reset=id("Reset",GltfMaterialProperty::Clearcoat);
+  openSection("Advanced shading");
+  const auto reset=id("Reset",GltfMaterialProperty::Clearcoat,false,0,"Clearcoat");
   ImVec2 point{-100,-100};
   for(float x:{850.f,820.f,790.f,760.f}) {
     point=locate(reset,x,false);if(point.x>=0) break;
@@ -814,6 +830,7 @@ TEST_F(MaterialWidgets, CheckboxFalseAndNameEnterProduceSeparateCommits) {
 
 TEST_F(MaterialWidgets, MakeUniqueButtonQueuesOneGuardedActionWithoutChangingSnapshot) {
   gui.setMaterialInspectorSnapshot(bindingSnapshot());frame();
+  openSection("Material assignment");
   click(locate(id("Make unique"),110));frame();
   ASSERT_EQ(bindingRequests.size(),1u);const auto& request=bindingRequests[0];
   EXPECT_EQ(request.target,target());EXPECT_EQ(request.operation,MaterialBindingOperation::MakeUnique);

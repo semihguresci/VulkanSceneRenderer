@@ -30,6 +30,7 @@
 #include <array>
 #include <cassert>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -39,6 +40,8 @@
 namespace container::renderer {
 using namespace container::geometry::gltf;
 namespace {
+constexpr auto kMaterialPreviewInterval = std::chrono::milliseconds(33);
+
 bool hasPatch(const GltfMaterialPatch& patch) {
   return !patch.values.empty() || !patch.extensions.empty() || !patch.textures.empty() || patch.alphaMode || patch.doubleSided || patch.name;
 }
@@ -323,6 +326,8 @@ struct RendererFrontend::PendingMaterialGesture {
   int32_t source{};
   std::shared_ptr<MaterialEditHistory> state;
   std::optional<container::ui::MaterialInspectorTarget> uiTarget;
+  std::optional<GltfMaterialPatch> deferredUiPreview;
+  std::chrono::steady_clock::time_point lastUiPreview{};
   container::util::EditHistory::Command history;
 };
 struct RendererFrontend::MaterialPublication {
@@ -1299,6 +1304,12 @@ void RendererFrontend::refreshMaterialInspector() {
         }
         snapshot=container::ui::BuildMaterialInspectorSnapshot(snapshot.target,manager.authoredMaterial(binding->sourceMaterial),
             source.materials[size_t(binding->sourceMaterial)],sharedUsers,snapshot.choices,animated,animatedExtensions);
+        if (renderSetupPreview_)
+          snapshot.editBlockedReason = "Deactivate the render setup to edit this material.";
+        else if (manager.isLinkedMaterialReadOnly(binding->runtimeMaterial))
+          snapshot.editBlockedReason = "Make the linked asset editable to change this material.";
+        if (materialEditErrorTarget_ && sameInspectorBinding(snapshot.target, *materialEditErrorTarget_))
+          snapshot.editError = materialEditError_;
         snapshot.resourceRevision=manager.materialResourceRevision();snapshot.textureEditingAvailable=true;
         const auto catalog=manager.authoredMaterialResources();
         for(const auto& info:GltfMaterialTextureSlotRegistry()) {
@@ -1415,7 +1426,7 @@ void RendererFrontend::refreshMaterialInspector() {
 void RendererFrontend::processMaterialEditRequests() {
   if(!subs_.guiManager) return;
   using Phase=container::material::MaterialEditGesturePhase;
-  const auto requests=subs_.guiManager->consumeMaterialEditRequests();
+  auto requests=subs_.guiManager->consumeMaterialEditRequests();
   const auto selection=subs_.guiManager->consumeMaterialBindingSelectionRequest();
   const auto operation=subs_.guiManager->consumeMaterialBindingOperationRequest();
   const auto texture=subs_.guiManager->consumeMaterialTextureEditRequest();
@@ -1423,6 +1434,20 @@ void RendererFrontend::processMaterialEditRequests() {
   const auto retirement=subs_.guiManager->consumeMaterialRetirementRequest();
   const auto resourceSelectionRequest=subs_.guiManager->consumeResourceCatalogSelectionRequest();
   const auto resourceRetirement=subs_.guiManager->consumeResourceRetirementRequest();
+  if (requests.empty() && !selection && !operation && !texture && !retirement && !catalogSelection &&
+      !resourceSelectionRequest && !resourceRetirement && materialGesture_ && materialGesture_->uiTarget &&
+      materialGesture_->deferredUiPreview &&
+      std::chrono::steady_clock::now() - materialGesture_->lastUiPreview >= kMaterialPreviewInterval) {
+    // If the pointer pauses before release, the last visible value still
+    // reaches the viewport. The normal request path revalidates the binding.
+    container::material::GltfMaterialEditRequest request;
+    request.sourceMaterial = materialGesture_->source;
+    request.gestureId = materialGesture_->id;
+    request.phase = Phase::Update;
+    request.patch = std::move(*materialGesture_->deferredUiPreview);
+    materialGesture_->deferredUiPreview.reset();
+    requests.push_back({*materialGesture_->uiTarget, std::move(request)});
+  }
   const auto batchRevision=subs_.sceneManager?subs_.sceneManager->authoredMaterialRevision():0;
   const auto batchMaterialRevision=subs_.sceneManager?subs_.sceneManager->materialRevision():0;
   bool batchSucceeded=true;
@@ -1444,12 +1469,6 @@ void RendererFrontend::processMaterialEditRequests() {
         if(request.phase==Phase::End && !hasPatch(request.patch)) continue;
         throw std::invalid_argument("A queued resource action cannot be combined with a material gesture");
       }
-      if((texture || retirement || resourceRetirement) && request.phase==Phase::End) {
-        // Deactivation before a texture click must not commit away the prior
-        // gesture if decoding or later renderer preparation rejects that click.
-        if(!hasPatch(request.patch)) continue;
-        request.phase=Phase::Update;
-      }
       // A cancellation generated while replacing the displayed selection may
       // still own the previous exact gesture. A completed gesture needs no work.
       if(request.phase==Phase::Cancel && !materialGesture_) continue;
@@ -1460,12 +1479,35 @@ void RendererFrontend::processMaterialEditRequests() {
           (target.authoredRevision!=subs_.sceneManager->authoredMaterialRevision() && target.authoredRevision!=batchRevision && !ownGesture) ||
           (request.phase==Phase::Cancel && !ownGesture))
         throw std::runtime_error("The selected material changed; refresh the inspector before editing");
+      const bool ending = request.phase == Phase::End;
+      if (ending && ownGesture && !hasPatch(request.patch) && materialGesture_->deferredUiPreview)
+        request.patch = *materialGesture_->deferredUiPreview;
+      if ((texture || retirement || resourceRetirement) && ending) {
+        // Deactivation before a texture click must leave the prior gesture
+        // open if decoding or renderer preparation rejects that click.
+        if (!hasPatch(request.patch)) continue;
+        request.phase = Phase::Update;
+      }
+      if (ownGesture && request.phase == Phase::Update && !ending && !selection && !operation &&
+          !texture && !retirement && std::chrono::steady_clock::now() - materialGesture_->lastUiPreview < kMaterialPreviewInterval) {
+        // The widget draws every pointer delta. Publish the latest value at
+        // a bounded cadence so a drag doesn't synchronize the GPU every frame.
+        materialGesture_->deferredUiPreview = std::move(request.patch);
+        continue;
+      }
       if(!authorMaterial(request)) throw std::runtime_error("The material edit could not be applied");
-      if(request.phase==Phase::Begin && materialGesture_) materialGesture_->uiTarget=target;
+      if (materialGesture_ && (request.phase == Phase::Begin || request.phase == Phase::Update)) {
+        materialGesture_->uiTarget = target;
+        materialGesture_->lastUiPreview = std::chrono::steady_clock::now();
+      }
+      materialEditErrorTarget_.reset();
+      materialEditError_.clear();
       subs_.guiManager->setStatusMessage(request.phase==Phase::Cancel?"Cancelled material edit":"Updated material");
     } catch(const std::exception& error) {
       batchSucceeded=false;
-      subs_.guiManager->setStatusMessage("Cannot edit material: "+std::string(error.what()));
+      materialEditErrorTarget_ = queued.target;
+      materialEditError_ = boundedResourceText(error.what());
+      subs_.guiManager->setStatusMessage("Cannot edit material: " + materialEditError_);
     }
   }
   if(selection) {

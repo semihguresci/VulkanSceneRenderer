@@ -1,5 +1,6 @@
 include("${CMAKE_CURRENT_LIST_DIR}/../active-libraries-common.cmake")
-container_active_source(ocornut/imgui c1aaac65e896a45f81f47a4d68f9959e0f86c859 c6cc41c2dce5f6efb6114cd499c8d41d2b739f5a2f511adf21aae54e323e00dfcd4e57a5719134786ba2a77921f456ebc77ddde3076724e8ba756a75087f5f4f)
+# Official v1.93.0-docking release commit.
+container_active_source(ocornut/imgui b916186e66aa3c02b72c6ca17455516512ed8049 e71ed7dcc4e959378a720d4407fac2ca631bab3a86018dd28fa2bf0f5f5d1c9e40e76fcd65d4f44df23c522e7fd32a5dbfa2320174c2046d394892346a2befab)
 vcpkg_check_linkage(ONLY_STATIC_LIBRARY)
 if(NOT "glfw-binding" IN_LIST FEATURES OR NOT "vulkan-binding" IN_LIST FEATURES)
     message(FATAL_ERROR "This project-scoped imgui overlay requires its GLFW and Vulkan backends")

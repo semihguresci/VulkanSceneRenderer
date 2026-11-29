@@ -147,7 +147,9 @@ add_library(VulkanSceneRenderer_ui
     BimElementSearchCache.cpp
     DisplayGradePreset.cpp
     GuiManager.cpp
+    GuiManagerModelBrowser.cpp
     GltfXmpInspector.cpp
+    NativeModelPicker.cpp
     OpenVdbAuthoring.cpp
     PhysicsControls.cpp
     SkyPreset.cpp
@@ -168,6 +170,9 @@ target_link_libraries(VulkanSceneRenderer_ui PUBLIC
     VulkanSceneRenderer_openvdb_processing
     PRIVATE nlohmann_json::nlohmann_json VulkanSceneRenderer_gpu_hardware_monitor
 )
+if(WIN32)
+    target_link_libraries(VulkanSceneRenderer_ui PRIVATE ole32 uuid)
+endif()
 if(TARGET miniz::miniz)
     target_link_libraries(VulkanSceneRenderer_ui PUBLIC miniz::miniz)
 endif()

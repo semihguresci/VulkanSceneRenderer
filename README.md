@@ -6,6 +6,24 @@ glTF/GLB and IFC/IFCX loading.
 Inspect complex scenes, edit materials and transforms, play animation, and save
 portable glTF or GLB assets.
 
+## Editor workspace
+
+![The docked editor with a Tekla House floor plan and Scene Controls beside the viewport](docs/images/readme/editor-docked.png)
+
+The Dear ImGui workspace lets you dock Scene Controls, Folder Assets, telemetry,
+and robot tools around the viewport. Drag a panel tab to rearrange it. Use
+**View → Reset workspace layout** to return to the default arrangement.
+
+Use **File → Open file…** to pick a model or **File → Open folder…** to scan a
+folder and its subfolders. Filter the results in **Folder Assets**, then open a
+model or merge a glTF or GLB into the current glTF scene. **File → Open by path…**
+is also available.
+
+Select a glTF surface and open **Material** in Scene Controls. Drag the metallic
+and roughness sliders to preview changes, or Ctrl+click a slider to enter an
+exact value. Releasing a drag records one undo step. The inspector groups the
+core factors, texture bindings, and advanced shading controls. [Editor controls](docs/current-editor-controls.md)
+
 ## Gallery
 
 Six native 1920 × 1080 renders from VulkanSceneRenderer. Sponza and the BIM
@@ -57,8 +75,10 @@ USDZ fallback. See [build options](docs/build-and-test.md) and
 The headless `BimRoboticsUsd` tool exports BIM geometry, semantic IDs and
 collision proxies as a metre-based OpenUSD stage. [Robotics OpenUSD export](docs/robotics-openusd.md)
 
-The Robot Sensors sidebar shows live RGB, depth, LiDAR, and robot motion
+The dockable Robot Sensors panel shows live RGB, depth, LiDAR, and robot motion
 alongside the BIM rendering view. [Run the live sensor demo](docs/bim-live-robot-sensors.md)
+
+![The inspection-room model and docked Robot Sensors panel with RGB and depth previews](docs/images/readme/robot-sensors-docked.png)
 
 The optional ROS 2 adapter connects the headless BIM simulator to Nav2 and
 publishes calibrated RGB-D, odometry, and simulated time. [ROS 2 Jazzy bridge](docs/bim-ros2-bridge.md)

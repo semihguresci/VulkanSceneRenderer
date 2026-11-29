@@ -12,6 +12,14 @@ These images describe the current source branch. The published v0.2.0 TAA
 preview is an older prerelease, and local validation packages are not published
 releases.
 
+## Docked editor captures
+
+`editor-docked.png` shows the pinned buildingSMART Tekla House STEP IFC with
+source-elevation floor-plan linework. `robot-sensors-docked.png` uses the
+project's inspection-room IFC with the simulator publishing RGB, depth, and
+telemetry. Both are 1600 × 1000 window PNGs from Deferred raster at 1× MSAA
+with the Dear ImGui workspace visible. [Workflow audit](../../workflow-audit.md) · [Live robot sensor setup](../../bim-live-robot-sensors.md)
+
 ## Models and credits
 
 The two glTF assets come from Khronos glTF Sample Assets at

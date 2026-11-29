@@ -23,9 +23,10 @@ Use **Reload Shaders (F5)** to load rebuilt shader files into an open editor.
 
 The editor uses the same **File**, **Edit**, **View**, and **Render** menus and
 command bar when robot sensors are active. **Inspector** on the command bar
-shows or hides the **Scene Controls** panel. In a compact workspace, the panel
-starts closed to leave room for the model. Robot tools open in the right column
-next to the viewport. [Live robot sensors](bim-live-robot-sensors.md)
+shows or hides **Scene Controls**. Drag panel tabs to dock or float Scene
+Controls, Folder Assets, Renderer Telemetry, Robot Sensors, and BIM Twin Replay.
+Dear ImGui restores the saved arrangement when you reopen the app. Choose
+**View → Reset workspace layout** to rebuild the default docks. [Live robot sensors](bim-live-robot-sensors.md)
 
 The **Scene Controls** panel has its own navigation shortcuts.
 
@@ -36,6 +37,14 @@ The **Scene Controls** panel has its own navigation shortcuts.
 The rest of the window remains one scrollable panel. Resize or move it as needed. Go to remains available while scrolling. **Renderer telemetry** focuses and expands the existing telemetry window. Unavailable glTF scene, material-variant and BIM routes explain what must be loaded.
 
 ## Load, merge and save
+
+**File → Open file…** uses the system file picker. **File → Open folder…**
+searches subfolders and shows supported files in **Folder Assets**. Search by
+name or subfolder, then double-click a row to open the model. **Merge glTF** adds
+the selected glTF or GLB to an open glTF scene. The recursive scan and filtering
+leave the current scene open while you browse. To enter a path manually, use
+**File → Open by path…**, or enter a directory in **Folder Assets** and click
+**Scan**.
 
 Open **Go to → Import / save**.
 
@@ -83,6 +92,13 @@ Use **Undo (Ctrl+Z)** and **Redo (Ctrl+Y)** at the top of Scene Controls for rec
 ## Edit materials
 
 Select an object, then click **Material**. For an object/group with several renderable surfaces, choose the intended **Surface** first.
+
+Drag a bounded slider for a viewport preview, then release to commit one undo
+step. Press Escape during a drag to restore the previous value. Ctrl+click a
+slider to type an exact value. Physical parameters such as thickness and IOR
+have numeric fields. Texture-dependent factors become available when their map
+is bound in **Texture slots**. Use **Advanced shading** for optional material
+extensions and **Material assignment** to change which material a surface uses.
 
 - The inspector states how many surfaces share the material. Changing its factors, name, alpha mode, sidedness or material features affects every surface using that definition.
 - To reuse another definition, choose it in **Assign material**, then click **Assign**. This changes the selected surface binding.

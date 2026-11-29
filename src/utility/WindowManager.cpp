@@ -1,6 +1,7 @@
 #include "Container/utility/WindowManager.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -122,15 +123,14 @@ void Window::FramebufferResizeThunk(GLFWwindow* window, int width, int height) {
 
 // WindowManager implementation
 WindowManager::WindowManager() {
+  // Recoverable platform errors such as unavailable clipboard text must
+  // return to GLFW and ImGui so both can finish their input event cleanup.
+  glfwSetErrorCallback([](int error, const char* description) noexcept {
+    std::fprintf(stderr, "GLFW Error %d: %s\n", error, description ? description : "Unknown error");
+  });
   if (glfwInit() != GLFW_TRUE) {
     throw std::runtime_error("Failed to initialize GLFW!");
   }
-
-  // Set error callback for better debugging
-  glfwSetErrorCallback([](int error, const char* description) {
-    throw std::runtime_error("GLFW Error " + std::to_string(error) + ": " +
-                             description);
-  });
 
   initialized_ = true;
   glfwWindowHint(GLFW_CLIENT_API, kDefaultClientApi);
@@ -207,13 +207,15 @@ void WindowManager::setTime(double time) { glfwSetTime(time); }
 
 std::vector<WindowManager::MonitorInfo> WindowManager::getMonitors() const {
   std::vector<MonitorInfo> monitors;
-  int count;
+  int count = 0;
   GLFWmonitor** glfwMonitors = glfwGetMonitors(&count);
+  if (!glfwMonitors) return monitors;
 
   for (int i = 0; i < count; ++i) {
     const GLFWvidmode* mode = glfwGetVideoMode(glfwMonitors[i]);
-    monitors.push_back({glfwGetMonitorName(glfwMonitors[i]), mode->width,
-                        mode->height, mode->refreshRate});
+    if (!mode) continue;
+    const char* name = glfwGetMonitorName(glfwMonitors[i]);
+    monitors.push_back({name ? name : "Display", mode->width, mode->height, mode->refreshRate});
   }
   return monitors;
 }
@@ -225,8 +227,9 @@ WindowManager::MonitorInfo WindowManager::getPrimaryMonitor() const {
   }
 
   const GLFWvidmode* mode = glfwGetVideoMode(primary);
-  return {glfwGetMonitorName(primary), mode->width, mode->height,
-          mode->refreshRate};
+  if (!mode) throw std::runtime_error("No video mode for the primary monitor!");
+  const char* name = glfwGetMonitorName(primary);
+  return {name ? name : "Primary display", mode->width, mode->height, mode->refreshRate};
 }
 
 bool WindowManager::isVulkanSupported() const {
