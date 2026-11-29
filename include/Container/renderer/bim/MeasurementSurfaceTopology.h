@@ -32,6 +32,17 @@ struct MeasurementSelectedSurfaceFace {
   std::array<size_t, 3> edgeIds{};
 };
 
+struct MeasurementSurfaceBoundaryCorner {
+  uint32_t face{};
+  uint8_t corner{};
+  uint8_t nextCorner{};
+};
+
+struct MeasurementSurfaceBoundaryLoops {
+  std::vector<std::vector<MeasurementSurfaceBoundaryCorner>> loops;
+  bool truncated{};
+};
+
 enum class MeasurementSurfacePickMode { Triangle, Patch, Shell };
 enum class MeasurementSurfaceFilter { All, OpenOnly, ClosedOnly };
 
@@ -77,6 +88,13 @@ public:
   [[nodiscard]] MeasurementSurfaceReport analyze(std::span<const uint32_t> faces) const;
   [[nodiscard]] std::vector<MeasurementSelectedSurfaceFace>
   selectedTopologyFaces(std::span<const uint32_t> faces) const;
+  // Deterministic walks over complete unbranched boundaries of the selection.
+  // Each sample gives the authored triangle's start and end corners of the
+  // outgoing edge in walk order, which can reverse the triangle winding.
+  // Loops omit the repeated closing vertex and reject any nonmanifold edge they touch.
+  // When a limit is exceeded, the entire affected loop is omitted.
+  [[nodiscard]] MeasurementSurfaceBoundaryLoops boundaryLoops(
+      std::span<const uint32_t> faces, size_t maxLoops, size_t maxVerticesPerLoop) const;
 
 private:
   enum class ComponentKind : uint8_t { Closed, Open, NonManifold };

@@ -1,0 +1,102 @@
+{
+  "asset": {
+    "version": "2.0",
+    "generator": "VulkanSceneRenderer circular measurement fixture"
+  },
+  "extensionsUsed": [
+    "EXT_mesh_gpu_instancing"
+  ],
+  "extensionsRequired": [
+    "EXT_mesh_gpu_instancing"
+  ],
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "Tilted 20 mm rim instances",
+      "mesh": 0,
+      "extensions": {
+        "EXT_mesh_gpu_instancing": {
+          "attributes": {
+            "TRANSLATION": 2
+          }
+        }
+      }
+    }
+  ],
+  "meshes": [
+    {
+      "name": "20 mm bore with 30 mm outer rim",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0
+          },
+          "indices": 1
+        }
+      ]
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 1176,
+      "uri": "data:application/octet-stream;base64,CtcjPAAAAAAAAAAAHrEgPEdz3TpztX86UV4XPPkxWTugy/o6XToIPMaonTucDDY7arTnO4apyDtqtGc7nAy2Oyv06ztdOog7oMt6O8IWAzxRXpc7c7X/OsopCzwesaA72bk0Ib3jDTwK16M7c7X/usopCzwesaA7oMt6u8IWAzxRXpc7nAy2uyv06ztdOog7arTnu4apyDtqtGc7XToIvMaonTucDDY7UV4XvPkxWTugy/o6HrEgvEdz3TpztX86CtcjvGaDnCHZuTQhHrEgvEdz3bpztX+6UV4XvPkxWbugy/q6XToIvMaonbucDDa7arTnu4apyLtqtGe7nAy2uyv067tdOoi7oMt6u8IWA7xRXpe7c7X/usopC7wesaC7Y4sHor3jDbwK16O7c7X/OsopC7wesaC7oMt6O8IWA7xRXpe7nAy2Oyv067tdOoi7arTnO4apyLtqtGe7XToIPMaonbucDDa7UV4XPPkxWbugy/q6HrEgPEdz3bpztX+6j8J1PAAAAAAAAAAArQlxPHUWJjsWyL86eQ1jPHrloju4GDw7i1dMPCp97Dt1iYg7UMctPCR/FjxQx607dYkIPCD3MDyLV8w7uBi8OyOiRDx5DeM7Fsg/O66+UDytCfE7Y4uHIZvVVDyPwvU7Fsg/u66+UDytCfE7uBi8uyOiRDx5DeM7dYkIvCD3MDyLV8w7UMctvCR/FjxQx607i1dMvCp97Dt1iYg7eQ1jvHrloju4GDw7rQlxvHUWJjsWyL86j8J1vBnF6iFji4chrQlxvHUWJrsWyL+6eQ1jvHrloru4GDy7i1dMvCp97Lt1iYi7UMctvCR/FrxQx627dYkIvCD3MLyLV8y7uBi8uyOiRLx5DeO7Fsg/u66+ULytCfG7FFFLopvVVLyPwvW7Fsg/O66+ULytCfG7uBi8OyOiRLx5DeO7dYkIPCD3MLyLV8y7UMctPCR/FrxQx627i1dMPCp97Lt1iYi7eQ1jPHrloru4GDy7rQlxPHUWJrsWyL+6AAAgACEAAAAhAAEAAQAhACIAAQAiAAIAAgAiACMAAgAjAAMAAwAjACQAAwAkAAQABAAkACUABAAlAAUABQAlACYABQAmAAYABgAmACcABgAnAAcABwAnACgABwAoAAgACAAoACkACAApAAkACQApACoACQAqAAoACgAqACsACgArAAsACwArACwACwAsAAwADAAsAC0ADAAtAA0ADQAtAC4ADQAuAA4ADgAuAC8ADgAvAA8ADwAvADAADwAwABAAEAAwADEAEAAxABEAEQAxADIAEQAyABIAEgAyADMAEgAzABMAEwAzADQAEwA0ABQAFAA0ADUAFAA1ABUAFQA1ADYAFQA2ABYAFgA2ADcAFgA3ABcAFwA3ADgAFwA4ABgAGAA4ADkAGAA5ABkAGQA5ADoAGQA6ABoAGgA6ADsAGgA7ABsAGwA7ADwAGwA8ABwAHAA8AD0AHAA9AB0AHQA9AD4AHQA+AB4AHgA+AD8AHgA/AB8AHwA/ACAAHwAgAAAAj8J1vQAAAAAAAAAACtejvAAAAAAAAAAA"
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 768,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 768,
+      "byteLength": 384,
+      "target": 34963
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 1152,
+      "byteLength": 24,
+      "target": 34962
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 64,
+      "type": "VEC3",
+      "min": [
+        -0.015,
+        -0.012990381056766578,
+        -0.0075
+      ],
+      "max": [
+        0.015,
+        0.012990381056766578,
+        0.0075
+      ]
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5123,
+      "count": 192,
+      "type": "SCALAR"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5126,
+      "count": 2,
+      "type": "VEC3"
+    }
+  ]
+}

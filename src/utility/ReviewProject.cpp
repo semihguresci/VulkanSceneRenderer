@@ -27,7 +27,8 @@ namespace {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
 constexpr std::string_view kFormat = "VulkanSceneRendererReviewProject";
-constexpr uint32_t kVersion = 3;
+constexpr uint32_t kVersionBeforeCircles = 3;
+constexpr uint32_t kVersion = 4;
 constexpr size_t kMaxProjectBytes = 32 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxSources = 1024;
@@ -38,7 +39,7 @@ constexpr size_t kMaxMeasurementAnchors = 65536;
 
 using namespace std::string_view_literals;
 constexpr std::array kMeasurementKinds{"twoPoint"sv, "chained"sv, "pointAngle"sv, "edgeAngle"sv,
-    "faceAngle"sv, "planarArea"sv, "surfaceArea"sv, "solidVolume"sv, "regionArea"sv, "regionVolume"sv};
+    "faceAngle"sv, "planarArea"sv, "surfaceArea"sv, "solidVolume"sv, "regionArea"sv, "regionVolume"sv, "circle"sv};
 constexpr std::array kMeasurementStatuses{"verified"sv, "unverified"sv, "sourceChanged"sv, "unresolved"sv, "ambiguous"sv};
 constexpr std::array kMeasurementStatusLabels{"Verified"sv, "Unverified"sv, "Source changed"sv, "Unresolved"sv, "Ambiguous"sv};
 constexpr std::array kDisplayUnits{"m"sv, "cm"sv, "mm"sv, "deg"sv, "rad"sv};
@@ -47,6 +48,7 @@ constexpr std::array kCalibrationStatuses{"known"sv, "declared"sv, "unknown"sv, 
 constexpr std::array kSnapKinds{"hitPoint"sv, "vertex"sv, "edge"sv, "edgeMidpoint"sv,
     "faceInterior"sv, "boundsCorner"sv, "boundsCenter"sv};
 constexpr std::array kMeasurementPlanes{"asDrawn"sv, "xy"sv, "xz"sv, "yz"sv};
+constexpr std::array kCircleModes{"rimPoints"sv, "closedBoundary"sv};
 
 [[noreturn]] void Invalid(std::string_view reason) {
   throw std::invalid_argument("Review project: " + std::string(reason));
@@ -313,11 +315,35 @@ Json WriteRegionBox(const ReviewMeasurementRegionBox &box) {
   return {{"center", box.center}, {"rotationDegrees", box.rotationDegrees}, {"dimensions", box.dimensions}};
 }
 
+ReviewMeasurementCircle ReadCircle(const Json &value) {
+  Fields(value, 11, "circle annotation");
+  return {.mode = ReadEnum<ReviewMeasurementCircleMode>(value.at("mode"), kCircleModes),
+          .center = ReadPoint(value.at("center")), .axis = ReadPoint(value.at("axis")),
+          .radius = ReadNumber(value.at("radius")), .radialRms = ReadNumber(value.at("radialRms")),
+          .radialMaximum = ReadNumber(value.at("radialMaximum")),
+          .planarityMaximum = ReadNumber(value.at("planarityMaximum")),
+          .radialTolerance = ReadNumber(value.at("radialTolerance")),
+          .planarityTolerance = ReadNumber(value.at("planarityTolerance")),
+          .coverageDegrees = ReadNumber(value.at("coverageDegrees")),
+          .sampleCount = ReadUnsigned<uint32_t>(value.at("sampleCount"))};
+}
+
+Json WriteCircle(const ReviewMeasurementCircle &circle) {
+  return {{"mode", EnumName(circle.mode, kCircleModes)}, {"center", circle.center}, {"axis", circle.axis},
+          {"radius", circle.radius}, {"radialRms", circle.radialRms}, {"radialMaximum", circle.radialMaximum},
+          {"planarityMaximum", circle.planarityMaximum}, {"radialTolerance", circle.radialTolerance},
+          {"planarityTolerance", circle.planarityTolerance}, {"coverageDegrees", circle.coverageDegrees},
+          {"sampleCount", circle.sampleCount}};
+}
+
 ReviewMeasurement ReadMeasurement(const Json &value, size_t &remainingAnchors, uint32_t version) {
-  Fields(value, version == 2 ? 13 : 16, "measurement annotation");
+  const auto kind = ReadEnum<ReviewMeasurementKind>(value.at("kind"), kMeasurementKinds);
+  const bool circle = kind == ReviewMeasurementKind::Circle;
+  if (circle && version <= kVersionBeforeCircles) Invalid("circle annotations require project version 4");
+  Fields(value, version == 2 ? 13 : circle ? 17 : 16, "measurement annotation");
   ReviewMeasurement result{
       .id = ReadUnsigned<uint32_t>(value.at("id")), .name = value.at("name").get<std::string>(),
-      .kind = ReadEnum<ReviewMeasurementKind>(value.at("kind"), kMeasurementKinds), .visible = value.at("visible").get<bool>(),
+      .kind = kind, .visible = value.at("visible").get<bool>(),
       .displayUnit = ReadEnum<ReviewMeasurementDisplayUnit>(value.at("displayUnit"), kDisplayUnits),
       .canonicalUnit = ReadEnum<ReviewMeasurementCanonicalUnit>(value.at("canonicalUnit"), kCanonicalUnits),
       .canonicalValue = ReadNumber(value.at("canonicalValue")),
@@ -345,11 +371,12 @@ ReviewMeasurement ReadMeasurement(const Json &value, size_t &remainingAnchors, u
     result.plane = ReadEnum<ReviewMeasurementPlane>(value.at("plane"), kMeasurementPlanes);
     if (const auto &box = value.at("regionBox"); !box.is_null()) result.regionBox = ReadRegionBox(box);
   }
+  if (circle) result.circle = ReadCircle(value.at("circle"));
   return result;
 }
 
 Json WriteMeasurement(const ReviewMeasurement &measurement) {
-  return {{"id", measurement.id}, {"name", measurement.name}, {"kind", EnumName(measurement.kind, kMeasurementKinds)},
+  Json result{{"id", measurement.id}, {"name", measurement.name}, {"kind", EnumName(measurement.kind, kMeasurementKinds)},
           {"visible", measurement.visible}, {"displayUnit", EnumName(measurement.displayUnit, kDisplayUnits)},
           {"canonicalUnit", EnumName(measurement.canonicalUnit, kCanonicalUnits)}, {"canonicalValue", measurement.canonicalValue},
           {"horizontalDistance", WriteOptional(measurement.horizontalDistance)},
@@ -359,6 +386,8 @@ Json WriteMeasurement(const ReviewMeasurement &measurement) {
           {"anchors", WriteAnchors(measurement.anchors)}, {"status", EnumName(measurement.status, kMeasurementStatuses)},
           {"loopVertexCounts", measurement.loopVertexCounts}, {"plane", EnumName(measurement.plane, kMeasurementPlanes)},
           {"regionBox", measurement.regionBox ? WriteRegionBox(*measurement.regionBox) : Json(nullptr)}};
+  if (measurement.circle) result["circle"] = WriteCircle(*measurement.circle);
+  return result;
 }
 
 ReviewProjectSourceKind ObjectReferenceKind(const ReviewProjectSelection &object) {
@@ -411,7 +440,8 @@ enum class Quantity { Length, Angle, Area, Volume };
 Quantity MeasurementQuantity(ReviewMeasurementKind kind) {
   switch (kind) {
     case ReviewMeasurementKind::TwoPoint:
-    case ReviewMeasurementKind::Chained: return Quantity::Length;
+    case ReviewMeasurementKind::Chained:
+    case ReviewMeasurementKind::Circle: return Quantity::Length;
     case ReviewMeasurementKind::PointAngle:
     case ReviewMeasurementKind::EdgeAngle:
     case ReviewMeasurementKind::FaceAngle: return Quantity::Angle;
@@ -435,6 +465,42 @@ ReviewMeasurementCanonicalUnit CanonicalUnit(Quantity quantity, bool calibrated)
   Invalid("unsupported measurement quantity");
 }
 
+void ValidateCircle(const ReviewMeasurement &measurement) {
+  const auto &circle = *measurement.circle;
+  (void)EnumName(circle.mode, kCircleModes);
+  const auto [x, y, z] = circle.axis;
+  const double axisSquared = x * x + y * y + z * z;
+  if (!FinitePoint(circle.center) || !FinitePoint(circle.axis) || std::abs(axisSquared - 1.0) > 1e-8 ||
+      !std::isfinite(circle.radius) || circle.radius <= 0.0 ||
+      !std::isfinite(circle.coverageDegrees) || circle.coverageDegrees <= 0.0 || circle.coverageDegrees > 360.0)
+    Invalid("circle requires a finite center, unit axis, positive radius and valid arc coverage");
+  const std::array residuals{circle.radialRms, circle.radialMaximum, circle.planarityMaximum};
+  const auto exceeds = [](double measured, double limit) {
+    return measured - limit > 1e-12 * limit;
+  };
+  if (std::ranges::any_of(residuals, [](double value) { return !std::isfinite(value) || value < 0.0; }) ||
+      !std::isfinite(circle.radialTolerance) || circle.radialTolerance <= 0.0 ||
+      !std::isfinite(circle.planarityTolerance) || circle.planarityTolerance <= 0.0 ||
+      exceeds(circle.radialRms, circle.radialMaximum) || exceeds(circle.radialMaximum, circle.radialTolerance) ||
+      exceeds(circle.planarityMaximum, circle.planarityTolerance))
+    Invalid("circle residuals must be finite and within their fit tolerances");
+  const double diameter = 2.0 * (circle.radius * measurement.metersPerRendererUnit.value_or(1.0));
+  if (!std::isfinite(diameter) || diameter <= 0.0 || measurement.canonicalValue <= 0.0 ||
+      std::abs(diameter - measurement.canonicalValue) > 1e-12 * diameter ||
+      measurement.horizontalDistance || measurement.elevationDelta)
+    Invalid("circle canonical value must match its calibrated diameter");
+  const auto count = measurement.anchors.size();
+  const uint32_t minimumSamples = circle.mode == ReviewMeasurementCircleMode::ClosedBoundary ? 6 : 3;
+  if (count > kMaxReviewMeasurementCircleSamples || circle.sampleCount < minimumSamples || circle.sampleCount > count)
+    Invalid("invalid circle sample count");
+  if (std::ranges::any_of(measurement.anchors, [&](const auto &anchor) {
+        return !anchor.fromGeometry || (measurement.status == ReviewMeasurementStatus::Verified && !anchor.source);
+      })) Invalid("a circle requires source geometry samples");
+  if (circle.mode == ReviewMeasurementCircleMode::ClosedBoundary &&
+      !HasClosedReviewMeasurementBoundary(measurement.anchors))
+    Invalid("a closed circle boundary requires continuous directed source edges");
+}
+
 void ValidateMeasurementShape(const ReviewMeasurement &measurement, bool legacyShape) {
   using Kind = ReviewMeasurementKind;
   const auto kind = measurement.kind;
@@ -444,8 +510,10 @@ void ValidateMeasurementShape(const ReviewMeasurement &measurement, bool legacyS
   const bool verified = measurement.status == ReviewMeasurementStatus::Verified;
   const bool projected = measurement.plane != ReviewMeasurementPlane::AsDrawn;
   (void)EnumName(measurement.plane, kMeasurementPlanes);
-  if ((!planar && !measurement.loopVertexCounts.empty()) || (!region && measurement.regionBox) ||
+  if ((kind == Kind::Circle) != measurement.circle.has_value() ||
+      (!planar && !measurement.loopVertexCounts.empty()) || (!region && measurement.regionBox) ||
       (projected && !planar && kind != Kind::SurfaceArea)) Invalid("measurement shape does not match its kind");
+  if (measurement.circle) ValidateCircle(measurement);
 
   const size_t count = measurement.anchors.size();
   if (planar && !measurement.loopVertexCounts.empty()) {
@@ -606,7 +674,7 @@ Json ReadDocument(const fs::path &path, ContentFingerprint *fingerprint) {
     if (event == Json::parse_event_t::object_start) keys[depth + 1].clear();
     if (event == Json::parse_event_t::key) {
       const auto &key = value.get_ref<const std::string &>();
-      if (key.size() > 64 || keys[depth].size() >= 16 || !keys[depth].insert(key).second)
+      if (key.size() > 64 || keys[depth].size() >= 17 || !keys[depth].insert(key).second)
         Invalid("duplicate or unexpected project field");
     }
     return true;
@@ -620,8 +688,12 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
   Json measurements = Json::array();
   for (const auto &source : project.sources) sources.push_back(WriteSource(source, directory));
   for (const auto &annotation : project.annotationPaths) annotations.push_back(StorePath(annotation, directory));
-  for (const auto &measurement : project.measurements) measurements.push_back(WriteMeasurement(measurement));
-  const Json root{{"format", kFormat}, {"version", kVersion}, {"sources", std::move(sources)},
+  uint32_t version = kVersionBeforeCircles;
+  for (const auto &measurement : project.measurements) {
+    if (measurement.circle) version = kVersion;
+    measurements.push_back(WriteMeasurement(measurement));
+  }
+  const Json root{{"format", kFormat}, {"version", version}, {"sources", std::move(sources)},
                   {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
                   {"selection", project.selection ? WriteSelection(*project.selection) : Json(nullptr)},
                   {"annotationPaths", std::move(annotations)}, {"measurements", std::move(measurements)}};
@@ -823,18 +895,53 @@ DisplayedMeasurement DisplayMeasurement(const ReviewMeasurement &measurement) {
 
 }  // namespace
 
+bool HasClosedReviewMeasurementBoundary(std::span<const ReviewMeasurementAnchor> anchors) {
+  if (anchors.size() < 3 || !anchors.back().worldEdge) return false;
+  const auto *previous = &*anchors.back().worldEdge;
+  for (const auto &anchor : anchors) {
+    if (!anchor.fromGeometry || anchor.snapKind != ReviewMeasurementSnapKind::Vertex ||
+        !anchor.source || !anchor.source->edgeCorners || !anchor.worldEdge)
+      return false;
+    const auto [firstCorner, lastCorner] = *anchor.source->edgeCorners;
+    if (firstCorner >= 3 || lastCorner >= 3 || firstCorner == lastCorner) return false;
+    ReviewMeasurementPoint startWeights{};
+    startWeights[firstCorner] = 1.0;
+    const auto &edge = *anchor.worldEdge;
+    if (anchor.source->barycentric != startWeights || anchor.worldPosition != edge[0] ||
+        edge[0] == edge[1] || !FinitePoint(edge[0]) || !FinitePoint(edge[1]))
+      return false;
+
+    // Adjacent source faces reconstruct their corners with different triangle
+    // origins. Allow double rounding in those reconstructions, independently
+    // of the circle fit's geometric tolerance.
+    for (size_t axis = 0; axis < edge[0].size(); ++axis) {
+      const double magnitude = std::max({std::abs((*previous)[0][axis]), std::abs((*previous)[1][axis]),
+                                        std::abs(edge[0][axis]), std::abs(edge[1][axis])});
+      const double tolerance = 8.0 * std::numeric_limits<double>::epsilon() * magnitude;
+      if (!(std::abs((*previous)[1][axis] - edge[0][axis]) <= tolerance)) return false;
+    }
+    previous = &edge;
+  }
+  return true;
+}
+
 std::string_view ReviewMeasurementStatusLabel(ReviewMeasurementStatus status) {
   return EnumName(status, kMeasurementStatusLabels);
 }
 
 std::string ExportReviewMeasurementsCsv(std::span<const ReviewMeasurement> measurements) {
   ValidateMeasurements(measurements);
+  const bool hasCircles = std::ranges::any_of(measurements, [](const auto &measurement) {
+    return measurement.circle.has_value();
+  });
   std::ostringstream out;
   out.imbue(std::locale::classic());
   out << std::setprecision(std::numeric_limits<double>::max_digits10)
       << "id,name,kind,visible,status,canonical_value,canonical_unit,display_value,display_unit,"
          "horizontal_canonical,elevation_canonical,calibration,meters_per_renderer_unit,anchors_json,"
-         "plane,loop_vertex_counts_json,region_box_json\r\n";
+         "plane,loop_vertex_counts_json,region_box_json";
+  if (hasCircles) out << ",circle_renderer_units_json,circle_sample_count";
+  out << "\r\n";
   for (const auto &measurement : measurements) {
     const auto display = DisplayMeasurement(measurement);
     out << measurement.id << ',';
@@ -863,6 +970,15 @@ std::string ExportReviewMeasurementsCsv(std::span<const ReviewMeasurement> measu
       WriteCsvText(out, Json(measurement.loopVertexCounts).dump());
     out << ',';
     if (measurement.regionBox) WriteCsvText(out, WriteRegionBox(*measurement.regionBox).dump());
+    if (hasCircles) {
+      out << ',';
+      if (measurement.circle) {
+        WriteCsvText(out, WriteCircle(*measurement.circle).dump());
+        out << ',' << measurement.circle->sampleCount;
+      } else {
+        out << ',';
+      }
+    }
     out << "\r\n";
   }
   auto csv = std::move(out).str();

@@ -51,7 +51,7 @@ struct ReviewProjectSelection {
 };
 
 enum class ReviewMeasurementKind {
-  TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, PlanarArea, SurfaceArea, SolidVolume, RegionArea, RegionVolume
+  TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, PlanarArea, SurfaceArea, SolidVolume, RegionArea, RegionVolume, Circle
 };
 
 enum class ReviewMeasurementStatus { Verified, Unverified, SourceChanged, Unresolved, Ambiguous };
@@ -62,10 +62,12 @@ enum class ReviewMeasurementCanonicalUnit {
 enum class ReviewMeasurementCalibrationStatus { Known, Declared, Unknown, Incompatible };
 enum class ReviewMeasurementSnapKind { HitPoint, Vertex, Edge, EdgeMidpoint, FaceInterior, BoundsCorner, BoundsCenter };
 enum class ReviewMeasurementPlane { AsDrawn, XY, XZ, YZ };
+enum class ReviewMeasurementCircleMode { RimPoints, ClosedBoundary };
 
 using ReviewMeasurementPoint = std::array<double, 3>;
 inline constexpr size_t kMaxReviewMeasurementPlanarVertices = 4096;
 inline constexpr size_t kMaxReviewMeasurementMeshFaces = 16384;
+inline constexpr size_t kMaxReviewMeasurementCircleSamples = 4096;
 
 struct ReviewMeasurementRegionBox {
   ReviewMeasurementPoint center{};
@@ -73,6 +75,23 @@ struct ReviewMeasurementRegionBox {
   // Full dimensions in renderer units, along the box's local axes.
   ReviewMeasurementPoint dimensions{1.0, 1.0, 1.0};
   bool operator==(const ReviewMeasurementRegionBox &) const = default;
+};
+
+struct ReviewMeasurementCircle {
+  ReviewMeasurementCircleMode mode{ReviewMeasurementCircleMode::RimPoints};
+  // Lengths and center use renderer world units. The axis is a unit normal.
+  // The measurement's canonical value is the diameter with calibration applied.
+  ReviewMeasurementPoint center{};
+  ReviewMeasurementPoint axis{};
+  double radius{};
+  double radialRms{};
+  double radialMaximum{};
+  double planarityMaximum{};
+  double radialTolerance{};
+  double planarityTolerance{};
+  double coverageDegrees{};
+  uint32_t sampleCount{};
+  bool operator==(const ReviewMeasurementCircle &) const = default;
 };
 
 struct ReviewMeasurementAnchorSource {
@@ -118,6 +137,8 @@ struct ReviewMeasurement {
   std::vector<uint32_t> loopVertexCounts;
   ReviewMeasurementPlane plane{ReviewMeasurementPlane::AsDrawn};
   std::optional<ReviewMeasurementRegionBox> regionBox;
+  // Each ClosedBoundary anchor records the start and directed edge to the next anchor.
+  std::optional<ReviewMeasurementCircle> circle;
 };
 
 struct ReviewProject {
@@ -155,6 +176,9 @@ void SaveReviewProject(const std::filesystem::path &path, const ReviewProject &p
                        ContentFingerprint *fileFingerprint = nullptr);
 // Use the same portable representation for in-memory dirty comparisons.
 [[nodiscard]] ContentFingerprint FingerprintReviewProject(const ReviewProject &project);
+
+// Checks ordered source edges in the captured or freshly resolved world frame.
+[[nodiscard]] bool HasClosedReviewMeasurementBoundary(std::span<const ReviewMeasurementAnchor> anchors);
 
 [[nodiscard]] std::string_view ReviewMeasurementStatusLabel(ReviewMeasurementStatus status);
 [[nodiscard]] std::string ExportReviewMeasurementsCsv(std::span<const ReviewMeasurement> measurements);

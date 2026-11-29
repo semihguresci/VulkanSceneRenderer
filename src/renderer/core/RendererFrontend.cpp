@@ -66,6 +66,7 @@
 #include "Container/renderer/bim/MeasurementRegionVolume.h"
 #include "Container/renderer/bim/MeasurementSurfaceSelection.h"
 #include "Container/renderer/bim/MeasurementSurfaceTopology.h"
+#include "Container/renderer/bim/ViewportMeasurementCircle.h"
 #include "Container/renderer/bim/MeasurementSolidVolume.h"
 #include "Container/renderer/core/FrameConcurrencyPolicy.h"
 #include "Container/renderer/core/FrameRecorder.h"
@@ -238,7 +239,10 @@ struct RendererFrontend::SurfaceSelectionState {
     boxPreviews.clear();
     clippedSourceTriangles.clear();
     clippedSolidBoundary.clear();
-    if (gui) gui->invalidateMeasurementBoxResult();
+    if (gui) {
+      gui->invalidateMeasurementBoxResult();
+      gui->setMeasurementCircleBoundaries({});
+    }
   }
 
   OccurrenceTopology& topology(Occurrence occurrence,
@@ -5544,6 +5548,10 @@ void RendererFrontend::editMeasurementSurfaceSelection(container::ui::SurfaceSel
     measureSelectionInBox();
     return;
   }
+  if (action == Action::FitCircleBoundaries) {
+    fitMeasurementCircleBoundaries();
+    return;
+  }
   if (action == Action::ApplyBox || action == Action::FitBox) {
     editMeasurementRegionBox(action);
     return;
@@ -5872,6 +5880,111 @@ std::optional<double> RendererFrontend::measurementOccurrenceScale(bool bim, uin
       static_cast<size_t>(node->sourceNodeIndex) < nodes.size() &&
       nodes[node->sourceNodeIndex].mesh >= 0;
   return node->sourceMeshIndex >= 0 || authoredOwner ? gltfMeasurementScale() : std::nullopt;
+}
+
+void RendererFrontend::fitMeasurementCircleBoundaries() {
+  if (!subs_.guiManager) return;
+  auto& gui = *subs_.guiManager;
+  synchronizeSurfaceSelection();
+  if (!surfaceSelection_ || surfaceSelection_->selection.selected().empty()) {
+    gui.setMeasurementCircleBoundaries({}, "Select the source faces around a circular rim.");
+    return;
+  }
+
+  constexpr size_t maxLoops = 64;
+  constexpr size_t sampleBudget = 2 * util::kMaxReviewMeasurementCircleSamples;
+  size_t remainingSamples = sampleBudget;
+  bool truncated = false;
+  std::vector<container::ui::MeasurementCircleBoundary> results;
+  std::array<std::optional<util::ReviewProjectSelection>, 2> identities;
+  const auto storePoint = [](glm::dvec3 point) -> util::ReviewMeasurementPoint {
+    return {point.x, point.y, point.z};
+  };
+
+  for (const auto& [occurrence, faces] : surfaceSelection_->selection.selected()) {
+    if (results.size() == maxLoops || remainingSamples == 0) {
+      truncated = true;
+      break;
+    }
+    const auto& topology = surfaceSelection_->topology(
+        occurrence, subs_.sceneController.get(), subs_.bimManager.get()).surface;
+    const auto boundary = topology.boundaryLoops(*faces, maxLoops - results.size(),
+        std::min(remainingSamples, util::kMaxReviewMeasurementCircleSamples));
+    truncated |= boundary.truncated;
+    if (boundary.loops.empty()) continue;
+
+    const auto label = measurementOccurrenceLabel(occurrence.bim, occurrence.index);
+    const auto sourceScale = measurementOccurrenceScale(occurrence.bim, occurrence.index);
+    const std::array units{MeasurementPointUnits{true, sourceScale}};
+    const auto scale = ResolveMeasurementScale(units, std::nullopt, gui.measurementDeclaredScale());
+    auto& identity = identities[occurrence.bim];
+    if (!identity) identity = reviewMeasurementSourceIdentity(occurrence.bim);
+    for (size_t index = 0; index < boundary.loops.size(); ++index) {
+      const auto& loop = boundary.loops[index];
+      if (loop.size() > remainingSamples) {
+        truncated = true;
+        continue;
+      }
+      container::ui::MeasurementCircleBoundary result{
+          .label = label + " · Boundary " + std::to_string(index + 1), .scale = scale};
+      result.samples.reserve(loop.size());
+      util::ReviewMeasurement record;
+      if (identity) record.anchors.reserve(loop.size());
+      for (const auto& vertex : loop) {
+        const auto* triangle = topology.triangle(vertex.face);
+        if (!triangle || vertex.corner >= 3 || vertex.nextCorner >= 3) break;
+        auto point = triangle->worldPositions[vertex.corner];
+        if (identity && record.anchors.size() == result.samples.size()) {
+          MeasurementSourceFace face;
+          if (auto source = captureMeasurementFaceReference(occurrence.bim, triangle->rawDrawIndex,
+                                                           triangle->id, *identity, face)) {
+            // Use the same translated source basis as revalidation of a saved anchor.
+            point = face.worldPositions[vertex.corner];
+            source->barycentric[vertex.corner] = 1.0;
+            source->edgeCorners = std::array<uint32_t, 2>{vertex.corner, vertex.nextCorner};
+            record.anchors.push_back({
+                .worldPosition = storePoint(point), .fromGeometry = true,
+                .snapKind = util::ReviewMeasurementSnapKind::Vertex,
+                .occurrenceLabel = label, .metersPerRendererUnit = sourceScale,
+                .worldEdge = std::array{storePoint(point), storePoint(face.worldPositions[vertex.nextCorner])},
+                .source = std::move(source), .status = util::ReviewMeasurementStatus::Verified});
+          }
+        }
+        result.samples.push_back(point);
+      }
+      if (result.samples.size() != loop.size()) continue;
+      remainingSamples -= loop.size();
+      result.fit = FitViewportMeasurementCircle(result.samples, MeasurementCircleInput::ClosedBoundary);
+      const auto& fit = result.fit;
+      const double diameter = (2.0 * fit.radius) * scale.metersPerRendererUnit.value_or(1.0);
+      if (fit.valid() && record.anchors.size() == loop.size() &&
+          util::HasClosedReviewMeasurementBoundary(record.anchors) && std::isfinite(diameter) && diameter > 0.0) {
+        record.kind = util::ReviewMeasurementKind::Circle;
+        record.canonicalUnit = scale.metersPerRendererUnit ? util::ReviewMeasurementCanonicalUnit::Meters
+                                                          : util::ReviewMeasurementCanonicalUnit::RendererUnits;
+        record.canonicalValue = diameter;
+        record.calibrationStatus = static_cast<util::ReviewMeasurementCalibrationStatus>(scale.status);
+        record.metersPerRendererUnit = scale.metersPerRendererUnit;
+        record.status = util::ReviewMeasurementStatus::Verified;
+        record.circle = util::ReviewMeasurementCircle{
+            .mode = util::ReviewMeasurementCircleMode::ClosedBoundary,
+            .center = storePoint(fit.center), .axis = storePoint(fit.axis), .radius = fit.radius,
+            .radialRms = fit.radialRms, .radialMaximum = fit.radialMaximum,
+            .planarityMaximum = fit.planarityMaximum, .radialTolerance = fit.radialTolerance,
+            .planarityTolerance = fit.planarityTolerance, .coverageDegrees = fit.coverageDegrees,
+            .sampleCount = static_cast<uint32_t>(fit.sampleCount)};
+        result.annotation = std::move(record);
+      }
+      results.push_back(std::move(result));
+    }
+  }
+
+  std::string diagnostic;
+  if (truncated)
+    diagnostic = "Some boundaries exceed the sample or selection limit. Select a smaller patch to inspect its rim.";
+  else if (results.empty())
+    diagnostic = "The selected faces have no closed, unbranched boundary.";
+  gui.setMeasurementCircleBoundaries(std::move(results), std::move(diagnostic));
 }
 
 std::optional<std::vector<RendererFrontend::ReviewMeshSelectedFace>> RendererFrontend::reviewMeshSelectedFaces() {

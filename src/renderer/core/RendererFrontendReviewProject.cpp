@@ -4,6 +4,7 @@
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/MeasurementPlanarArea.h"
 #include "Container/renderer/bim/ViewportMeasurementAngle.h"
+#include "Container/renderer/bim/ViewportMeasurementCircle.h"
 #include "Container/renderer/bim/ViewportMeasurementUnits.h"
 #include "Container/renderer/lighting/DdgiManager.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
@@ -127,7 +128,8 @@ std::array<glm::dvec3, N> MeasurementCorners(const std::array<util::ReviewMeasur
 bool RecalculateMeasurement(util::ReviewMeasurement& measurement,
                             std::span<const util::ReviewMeasurementAnchor> anchors) {
   const bool planar = measurement.kind == MeasurementKind::PlanarArea;
-  if (planar || measurement.kind == MeasurementKind::TwoPoint || measurement.kind == MeasurementKind::Chained) {
+  const bool circle = measurement.kind == MeasurementKind::Circle;
+  if (planar || circle || measurement.kind == MeasurementKind::TwoPoint || measurement.kind == MeasurementKind::Chained) {
     std::vector<glm::dvec3> positions;
     std::vector<MeasurementPointUnits> units;
     positions.reserve(anchors.size());
@@ -147,7 +149,24 @@ bool RecalculateMeasurement(util::ReviewMeasurement& measurement,
         (measurement.canonicalUnit == CanonicalUnit::Meters || measurement.canonicalUnit == CanonicalUnit::SquareMeters))
       return false;
     const double scaleFactor = scale.metersPerRendererUnit.value_or(1.0);
-    if (planar) {
+    if (circle) {
+      if (!measurement.circle) return false;
+      const auto mode = measurement.circle->mode;
+      const bool closed = mode == util::ReviewMeasurementCircleMode::ClosedBoundary;
+      if (closed && !util::HasClosedReviewMeasurementBoundary(anchors)) return false;
+      const auto input = closed ? MeasurementCircleInput::ClosedBoundary : MeasurementCircleInput::RimPoints;
+      const auto fit = FitViewportMeasurementCircle(positions, input);
+      const double diameter = 2.0 * (fit.radius * scaleFactor);
+      if (!fit.valid() || !std::isfinite(diameter) || diameter <= 0.0) return false;
+      measurement.circle = util::ReviewMeasurementCircle{
+          .mode = mode, .center = {fit.center.x, fit.center.y, fit.center.z},
+          .axis = {fit.axis.x, fit.axis.y, fit.axis.z}, .radius = fit.radius, .radialRms = fit.radialRms,
+          .radialMaximum = fit.radialMaximum, .planarityMaximum = fit.planarityMaximum,
+          .radialTolerance = fit.radialTolerance, .planarityTolerance = fit.planarityTolerance,
+          .coverageDegrees = fit.coverageDegrees, .sampleCount = static_cast<uint32_t>(fit.sampleCount)};
+      measurement.canonicalValue = diameter;
+      measurement.canonicalUnit = scale.metersPerRendererUnit ? CanonicalUnit::Meters : CanonicalUnit::RendererUnits;
+    } else if (planar) {
       size_t start = 0;
       std::vector<std::span<const glm::dvec3>> loops;
       loops.reserve(measurement.loopVertexCounts.size());
@@ -381,9 +400,10 @@ void RendererFrontend::revalidateReviewMeasurements(std::vector<util::ReviewMeas
       continue;
     }
     auto observed = measurement.anchors;
+    const bool circle = measurement.kind == MeasurementKind::Circle;
     for (size_t i = 0; i < observed.size(); ++i) {
       auto& anchor = observed[i];
-      anchor.status = sourceStatus(anchor, false);
+      anchor.status = sourceStatus(anchor, circle);
       if (anchor.source && anchor.status == MeasurementStatus::Verified)
         anchor.status = resolveMeasurementAnnotationAnchor(anchor, !anchor.source->object.gltfSourceNode);
       measurement.anchors[i].status = observed[i].status;
@@ -394,7 +414,7 @@ void RendererFrontend::revalidateReviewMeasurements(std::vector<util::ReviewMeas
       if (RecalculateMeasurement(measurement, observed))
         measurement.anchors = std::move(observed);
       else
-        status = measurement.kind == MeasurementKind::PlanarArea && !measurement.loopVertexCounts.empty()
+        status = circle || (measurement.kind == MeasurementKind::PlanarArea && !measurement.loopVertexCounts.empty())
             ? MeasurementStatus::Unresolved : MeasurementStatus::Unverified;
     }
     measurement.status = status;
@@ -881,6 +901,16 @@ void RendererFrontend::appendReviewProjectTelemetry(nlohmann::json& json) const 
         {"visible", annotation.visible}, {"value", annotation.canonicalValue},
         {"canonicalUnit", annotation.canonicalUnit}, {"displayUnit", annotation.displayUnit},
         {"status", util::ReviewMeasurementStatusLabel(annotation.status)}, {"anchors", std::move(anchors)}});
+    if (annotation.circle) {
+      const auto& circle = *annotation.circle;
+      measurements.back()["circle"] = {
+          {"mode", circle.mode == util::ReviewMeasurementCircleMode::ClosedBoundary ? "closedBoundary" : "rimPoints"},
+          {"center", circle.center}, {"axis", circle.axis}, {"radius", circle.radius},
+          {"radialRms", circle.radialRms}, {"radialMaximum", circle.radialMaximum},
+          {"planarityMaximum", circle.planarityMaximum}, {"radialTolerance", circle.radialTolerance},
+          {"planarityTolerance", circle.planarityTolerance}, {"coverageDegrees", circle.coverageDegrees},
+          {"sampleCount", circle.sampleCount}};
+    }
   }
 }
 

@@ -6279,10 +6279,74 @@ void ApplyMeasurementAnnotationObservation(ReviewMeasurement &record, const Revi
   record.elevationDelta = observation.elevationDelta;
   record.calibrationStatus = observation.calibrationStatus;
   record.metersPerRendererUnit = observation.metersPerRendererUnit;
+  record.circle = observation.circle;
+}
+
+std::string CircleDistanceLabel(double canonicalLength, renderer::MeasurementDisplayUnit unit, bool calibrated) {
+  return MeasurementMagnitudeLabel(canonicalLength, renderer::GetMeasurementDisplayUnits(unit, calibrated));
+}
+
+bool IsBoundaryCircle(const ReviewMeasurement &record) {
+  return record.kind == ReviewMeasurementKind::Circle && record.circle &&
+      record.circle->mode == util::ReviewMeasurementCircleMode::ClosedBoundary;
+}
+
+bool IsMeshQuantity(ReviewMeasurementKind kind) {
+  return kind >= ReviewMeasurementKind::SurfaceArea && kind <= ReviewMeasurementKind::RegionVolume;
+}
+
+bool IsCircleRimSnap(MeasurementSnapKind kind) {
+  return kind == MeasurementSnapKind::HitPoint || kind == MeasurementSnapKind::Vertex ||
+         kind == MeasurementSnapKind::Edge || kind == MeasurementSnapKind::EdgeMidpoint;
+}
+
+renderer::ViewportMeasurementCircle StoredCircleFit(const util::ReviewMeasurementCircle &circle) {
+  return {.status = renderer::MeasurementCircleStatus::Valid,
+          .center = MeasurementWorldPoint(circle.center), .axis = MeasurementWorldPoint(circle.axis),
+          .radius = circle.radius, .radialRms = circle.radialRms, .radialMaximum = circle.radialMaximum,
+          .planarityMaximum = circle.planarityMaximum, .radialTolerance = circle.radialTolerance,
+          .planarityTolerance = circle.planarityTolerance, .coverageDegrees = circle.coverageDegrees,
+          .sampleCount = circle.sampleCount};
+}
+
+void DrawCircleFitValues(const renderer::ViewportMeasurementCircle &fit, const renderer::MeasurementScale &scale,
+                         renderer::MeasurementDisplayUnit unit, bool closedBoundary) {
+  const auto length = [&](double value) {
+    return CircleDistanceLabel(value * scale.metersPerRendererUnit.value_or(1.0), unit,
+                               scale.metersPerRendererUnit.has_value());
+  };
+  ImGui::TextWrapped("%zu distinct samples from %s", fit.sampleCount,
+                    closedBoundary ? "the closed mesh boundary" : "picked rim geometry");
+  if (fit.valid()) {
+    ImGui::TextWrapped("Fitted diameter  %s", length(2.0 * fit.radius).c_str());
+    ImGui::TextWrapped("Fitted radius  %s", length(fit.radius).c_str());
+    ImGui::TextWrapped("Center in renderer coordinates  %.9g, %.9g, %.9g", fit.center.x, fit.center.y, fit.center.z);
+    ImGui::TextWrapped("Plane normal (unit axis)  %.6g, %.6g, %.6g", fit.axis.x, fit.axis.y, fit.axis.z);
+  } else {
+    ImGui::TextWrapped("%s", renderer::MeasurementCircleStatusText(fit.status));
+  }
+  if (fit.radialTolerance > 0.0) {
+    ImGui::TextWrapped("Arc coverage  %.1f deg", fit.coverageDegrees);
+    ImGui::TextWrapped("Radial RMS residual  %s", length(fit.radialRms).c_str());
+    ImGui::TextWrapped("Maximum radial deviation  %s / %s tolerance",
+                       length(fit.radialMaximum).c_str(), length(fit.radialTolerance).c_str());
+  }
+  if (fit.planarityTolerance > 0.0)
+    ImGui::TextWrapped("Maximum plane deviation  %s / %s tolerance",
+                       length(fit.planarityMaximum).c_str(), length(fit.planarityTolerance).c_str());
+  if (ImGui::TreeNode("Fit criteria")) {
+    ImGui::TextWrapped("The fit uses tessellated geometry in the renderer frame. It requires %s. "
+                       "Maximum radial deviation is limited to 1%% of the fitted radius, and plane deviation to 0.5%%.",
+        closedBoundary ? "six distinct samples and 270 degrees of coverage" : "three distinct samples and 90 degrees of coverage");
+    ImGui::TreePop();
+  }
 }
 
 std::string AnnotationValueLabel(const ReviewMeasurement &annotation) {
   const auto unit = RulerDisplayUnit(annotation.displayUnit).value_or(renderer::MeasurementDisplayUnit::Meters);
+  if (annotation.kind == ReviewMeasurementKind::Circle)
+    return "Diameter " + CircleDistanceLabel(annotation.canonicalValue, unit,
+                                             annotation.canonicalUnit == ReviewMeasurementCanonicalUnit::Meters);
   switch (annotation.canonicalUnit) {
   case ReviewMeasurementCanonicalUnit::Meters:
   case ReviewMeasurementCanonicalUnit::RendererUnits:
@@ -6316,6 +6380,8 @@ renderer::MeasurementSnapKind GuiManager::measureSnapMode() const {
     return MeasurementSnapKind::Edge;
   if (mode == MeasurementMode::FaceAngle)
     return MeasurementSnapKind::FaceInterior;
+  if (mode == MeasurementMode::Circle)
+    return measurementCircleSnapMode_;
   return measureSnapMode_;
 }
 
@@ -6357,6 +6423,7 @@ void GuiManager::cancelSurfaceAnnotationRebind() {
 }
 
 void GuiManager::beginSurfaceAnnotationRebind(const util::ReviewMeasurement& record) {
+  circleBoundaryRebindId_.reset();
   surfaceAnnotationRebindId_ = record.id;
   if (record.status == util::ReviewMeasurementStatus::Verified)
     surfaceAnnotationSelectionRequest_ = record.id;
@@ -6402,6 +6469,21 @@ void GuiManager::drawSurfaceAnnotationButton(util::ReviewMeasurementKind kind, c
 
 void GuiManager::setSurfaceSelectionSummary(SurfaceSelectionSummary summary) {
   surfaceSelectionSummary_ = std::move(summary);
+}
+
+void GuiManager::setMeasurementCircleBoundaries(std::vector<MeasurementCircleBoundary> boundaries,
+                                                 std::string diagnostic) {
+  size_t selected = 0;
+  if (!measurementCircleBoundaries_.empty()) {
+    const auto &previous = measurementCircleBoundaries_[selectedMeasurementCircleBoundary_];
+    const auto same = std::ranges::find(boundaries, previous.label, &MeasurementCircleBoundary::label);
+    if (same != boundaries.end())
+      selected = static_cast<size_t>(same - boundaries.begin());
+  }
+  measurementCircleBoundaries_ = std::move(boundaries);
+  measurementCircleBoundaryDiagnostic_ = std::move(diagnostic);
+  selectedMeasurementCircleBoundary_ = selected;
+  measurementCircleBoundaryDeclaredScale_ = declaredMeasurementScale_;
 }
 
 void GuiManager::setMeasurementRegionBox(renderer::MeasurementRegionBox box) {
@@ -6486,6 +6568,8 @@ GuiManager::MeasurementMode GuiManager::measurementDraftMode() const {
   if (!measurementEditingIndex_)
     return measurementMode_;
   const auto kind = savedMeasurements_[*measurementEditingIndex_].record.kind;
+  if (kind == ReviewMeasurementKind::Circle)
+    return MeasurementMode::Circle;
   return kind == ReviewMeasurementKind::PlanarArea ? MeasurementMode::PlanarArea : static_cast<MeasurementMode>(kind);
 }
 
@@ -6495,7 +6579,7 @@ bool GuiManager::isAngleMeasurement(MeasurementMode mode) {
 }
 
 size_t GuiManager::measurementMinimumPointCount(MeasurementMode mode) {
-  return mode == MeasurementMode::PointAngle ? 3 : 2;
+  return mode == MeasurementMode::PointAngle || mode == MeasurementMode::Circle ? 3 : 2;
 }
 
 std::string GuiManager::measurementAnchorLabel(MeasurementMode mode, size_t index) {
@@ -6507,6 +6591,7 @@ std::string GuiManager::measurementAnchorLabel(MeasurementMode mode, size_t inde
   case MeasurementMode::FaceAngle: return index == 0 ? "Face A" : "Face B";
   case MeasurementMode::SurfaceSelection: return "Face";
   case MeasurementMode::PlanarArea: return "Vertex " + std::to_string(index + 1);
+  case MeasurementMode::Circle: return "Rim point " + std::to_string(index + 1);
   }
   return {};
 }
@@ -6524,6 +6609,8 @@ bool GuiManager::canPlaceMeasurementPoint() const {
   const auto mode = measurementDraftMode();
   if (mode == MeasurementMode::PlanarArea)
     return planarMovingVertex_ || !planarOutline_.loops[planarOutline_.activeLoop].closed;
+  if (mode == MeasurementMode::Circle)
+    return measurementMovingAnchor_ || measurementPoints_.size() < util::kMaxReviewMeasurementCircleSamples;
   return mode != MeasurementMode::SurfaceSelection &&
          (measurementMovingAnchor_ || mode == MeasurementMode::Chained ||
           measurementPoints_.size() < measurementMinimumPointCount(mode));
@@ -6533,6 +6620,7 @@ bool GuiManager::setMeasurementAnchor(MeasurementAnchor anchor,
                                       std::optional<size_t> replacement) {
   const auto mode = measurementDraftMode();
   if (!FiniteMeasurementPosition(anchor.point.worldPosition) ||
+      (mode == MeasurementMode::Circle && (!anchor.fromGeometry || !IsCircleRimSnap(anchor.point.kind))) ||
       (mode == MeasurementMode::EdgeAngle && !anchor.point.worldEdge) ||
       (mode == MeasurementMode::FaceAngle && !anchor.point.worldFace))
     return false;
@@ -6638,9 +6726,23 @@ std::string GuiManager::angleValueLabel(double radians) {
 }
 
 bool GuiManager::canFinishMeasurement() const {
-  return !measurementEditObservationChanged_ && !measurementMovingAnchor_ &&
-         measurementPoints_.size() >= measurementMinimumPointCount(measurementDraftMode()) &&
-         std::ranges::none_of(measurementPoints_, [](const auto &anchor) { return MeasurementNeedsRebind(anchor.status); });
+  const auto mode = measurementDraftMode();
+  if (measurementEditObservationChanged_ || measurementMovingAnchor_ ||
+      measurementPoints_.size() < measurementMinimumPointCount(mode) ||
+      std::ranges::any_of(measurementPoints_, [](const auto &anchor) { return MeasurementNeedsRebind(anchor.status); }))
+    return false;
+  if (mode != MeasurementMode::Circle)
+    return true;
+  const auto fit = measureDraftCircle();
+  return fit.valid() && std::isfinite(2.0 * fit.radius * measurementDraftScale().metersPerRendererUnit.value_or(1.0));
+}
+
+renderer::ViewportMeasurementCircle GuiManager::measureDraftCircle() const {
+  std::vector<glm::dvec3> positions;
+  positions.reserve(measurementPoints_.size());
+  for (const auto &anchor : measurementPoints_)
+    positions.push_back(anchor.point.worldPosition);
+  return renderer::FitViewportMeasurementCircle(positions);
 }
 
 bool GuiManager::finishMeasurement() {
@@ -6653,7 +6755,7 @@ bool GuiManager::finishMeasurement() {
     return false;
 
   ReviewMeasurement record = measurementEditingIndex_ ? savedMeasurements_[*measurementEditingIndex_].record : ReviewMeasurement{};
-  record.kind = static_cast<ReviewMeasurementKind>(mode);
+  record.kind = mode == MeasurementMode::Circle ? ReviewMeasurementKind::Circle : static_cast<ReviewMeasurementKind>(mode);
   if (isAngleMeasurement(mode)) {
     const auto angle = measureDraftAngle();
     if (!angle) {
@@ -6666,17 +6768,31 @@ bool GuiManager::finishMeasurement() {
       record.displayUnit = ReviewMeasurementDisplayUnit::Degrees;
   } else {
     const auto scale = measurementDraftScale();
-    const auto path = measureDraftPath(scale.metersPerRendererUnit.value_or(1.0));
-    if (!path) {
-      statusMessage_ = "Measurement coordinates or scale exceed the supported range";
-      return false;
+    const double factor = scale.metersPerRendererUnit.value_or(1.0);
+    if (mode == MeasurementMode::Circle) {
+      const auto fit = measureDraftCircle();
+      record.canonicalValue = 2.0 * fit.radius * factor;
+      record.circle = util::ReviewMeasurementCircle{
+          .center = MeasurementStoragePoint(fit.center), .axis = MeasurementStoragePoint(fit.axis),
+          .radius = fit.radius, .radialRms = fit.radialRms, .radialMaximum = fit.radialMaximum,
+          .planarityMaximum = fit.planarityMaximum, .radialTolerance = fit.radialTolerance,
+          .planarityTolerance = fit.planarityTolerance, .coverageDegrees = fit.coverageDegrees,
+          .sampleCount = static_cast<uint32_t>(fit.sampleCount)};
+      if (!measurementEditingIndex_)
+        record.name = "Fitted circle " + std::to_string(nextMeasurementId_);
+    } else {
+      const auto path = measureDraftPath(factor);
+      if (!path) {
+        statusMessage_ = "Measurement coordinates or scale exceed the supported range";
+        return false;
+      }
+      const auto &value = mode == MeasurementMode::Chained ? path->total : path->endpointSpan;
+      record.canonicalValue = value.distance;
+      record.horizontalDistance = value.horizontalDistance;
+      record.elevationDelta = value.elevationDelta;
     }
-    const auto &value = mode == MeasurementMode::Chained ? path->total : path->endpointSpan;
     record.canonicalUnit = scale.metersPerRendererUnit ? ReviewMeasurementCanonicalUnit::Meters
                                                      : ReviewMeasurementCanonicalUnit::RendererUnits;
-    record.canonicalValue = value.distance;
-    record.horizontalDistance = value.horizontalDistance;
-    record.elevationDelta = value.elevationDelta;
     record.calibrationStatus = static_cast<util::ReviewMeasurementCalibrationStatus>(scale.status);
     record.metersPerRendererUnit = scale.metersPerRendererUnit;
     record.displayUnit = static_cast<ReviewMeasurementDisplayUnit>(
@@ -6765,10 +6881,13 @@ void GuiManager::editSavedMeasurement(size_t index) {
     editPlanarAreaAnnotation(index);
     return;
   }
-  if (record.kind > ReviewMeasurementKind::FaceAngle || record.anchors.empty())
+  const bool rimCircle = record.kind == ReviewMeasurementKind::Circle && record.circle && !IsBoundaryCircle(record);
+  if ((record.kind > ReviewMeasurementKind::FaceAngle && !rimCircle) || record.anchors.empty())
     return;
-  const auto mode = static_cast<MeasurementMode>(record.kind);
-  if (mode != MeasurementMode::Chained && record.anchors.size() != measurementMinimumPointCount(mode))
+  const auto mode = rimCircle ? MeasurementMode::Circle : static_cast<MeasurementMode>(record.kind);
+  if (rimCircle ? record.anchors.size() < measurementMinimumPointCount(mode) ||
+                      record.anchors.size() > util::kMaxReviewMeasurementCircleSamples
+                : mode != MeasurementMode::Chained && record.anchors.size() != measurementMinimumPointCount(mode))
     return;
   clearMeasurementDraft();
   measurementPoints_.reserve(record.anchors.size());
@@ -6804,6 +6923,7 @@ std::vector<ReviewMeasurement> GuiManager::measurementAnnotations() const {
 void GuiManager::restoreMeasurementAnnotations(std::span<const ReviewMeasurement> records) {
   clearMeasurementDraft();
   cancelSurfaceAnnotationRebind();
+  circleBoundaryRebindId_.reset();
   ++measurementAnnotationRevision_;
   savedMeasurements_.clear();
   savedMeasurements_.reserve(records.size());
@@ -6828,6 +6948,7 @@ void GuiManager::updateMeasurementAnnotationObservations(std::span<const ReviewM
       continue;
     if (measurementEditingIndex_ == static_cast<size_t>(saved - savedMeasurements_.begin())) {
       measurementEditObservationChanged_ |= saved->record.status != observation.status ||
+          saved->record.circle != observation.circle ||
           !std::ranges::equal(saved->record.anchors, observation.anchors, [](const auto &a, const auto &b) {
             return a.status == b.status && a.worldPosition == b.worldPosition && a.worldEdge == b.worldEdge &&
                    a.worldFace == b.worldFace && a.metersPerRendererUnit == b.metersPerRendererUnit;
@@ -6896,6 +7017,8 @@ void GuiManager::cancelMeasurement() {
 void GuiManager::resetMeasurements(bool keepAnnotations) {
   clearMeasurementDraft();
   cancelSurfaceAnnotationRebind();
+  circleBoundaryRebindId_.reset();
+  setMeasurementCircleBoundaries({});
   measurementToolChange_.reset();
   measurementSceneScale_.reset();
   declaredMeasurementScale_.reset();
@@ -7111,6 +7234,76 @@ bool GuiManager::savePlanarAreaAnnotation() {
   return true;
 }
 
+void GuiManager::beginCircleBoundaryRebind(const ReviewMeasurement &record) {
+  cancelSurfaceAnnotationRebind();
+  circleBoundaryRebindId_ = record.id;
+  measurementMode_ = MeasurementMode::SurfaceSelection;
+  measurementToolChange_ = ViewportTool::Measure;
+}
+
+void GuiManager::drawMeasurementCircleBoundaries() {
+  ImGui::SeparatorText("Circular boundary");
+  const auto *original = circleBoundaryRebindId_ ? measurementAnnotation(*circleBoundaryRebindId_) : nullptr;
+  if (original && IsBoundaryCircle(*original)) {
+    ImGui::TextWrapped("Choose a replacement boundary for %s.", original->name.c_str());
+    if (ImGui::SmallButton("Cancel circle update")) {
+      circleBoundaryRebindId_.reset();
+      original = nullptr;
+    }
+  } else {
+    circleBoundaryRebindId_.reset();
+    original = nullptr;
+  }
+  const bool hasSelection = surfaceSelectionSummary_.faces != 0;
+  ImGui::BeginDisabled(!hasSelection);
+  if (ImGui::Button("Fit circular boundary"))
+    surfaceSelectionAction_ = SurfaceSelectionAction::FitCircleBoundaries;
+  ImGui::EndDisabled();
+  if (!hasSelection)
+    ImGui::TextWrapped("Select mesh faces that outline a closed rim.");
+  if (!measurementCircleBoundaryDiagnostic_.empty())
+    ImGui::TextWrapped("%s", measurementCircleBoundaryDiagnostic_.c_str());
+  if (measurementCircleBoundaries_.empty())
+    return;
+  if (measurementCircleBoundaryDeclaredScale_ != declaredMeasurementScale_) {
+    if (hasSelection && !surfaceSelectionAction_)
+      surfaceSelectionAction_ = SurfaceSelectionAction::FitCircleBoundaries;
+    ImGui::TextWrapped("Refitting the boundary with the current unit calibration.");
+    return;
+  }
+
+  if (measurementCircleBoundaries_.size() > 1) {
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::BeginCombo("##SelectedCircleBoundary", measurementCircleBoundaries_[selectedMeasurementCircleBoundary_].label.c_str())) {
+      for (size_t index = 0; index < measurementCircleBoundaries_.size(); ++index) {
+        ImGui::PushID(static_cast<int>(index));
+        if (ImGui::Selectable(measurementCircleBoundaries_[index].label.c_str(), selectedMeasurementCircleBoundary_ == index))
+          selectedMeasurementCircleBoundary_ = index;
+        ImGui::PopID();
+      }
+      ImGui::EndCombo();
+    }
+  } else {
+    ImGui::TextWrapped("%s", measurementCircleBoundaries_.front().label.c_str());
+  }
+  const auto &boundary = measurementCircleBoundaries_[selectedMeasurementCircleBoundary_];
+  const auto scale = boundary.annotation ? AnnotationScale(*boundary.annotation) : boundary.scale;
+  const auto unit = original ? RulerDisplayUnit(original->displayUnit).value_or(measurementDisplayUnit_) : measurementDisplayUnit_;
+  DrawCircleFitValues(boundary.fit, scale, unit, true);
+  const bool canSave = boundary.fit.valid() && boundary.annotation && IsBoundaryCircle(*boundary.annotation) &&
+      (!original || boundary.annotation->status == ReviewMeasurementStatus::Verified);
+  ImGui::BeginDisabled(!canSave);
+  if (ImGui::SmallButton(original ? "Update circle annotation" : "Save circle annotation")) {
+    auto record = *boundary.annotation;
+    record.displayUnit = static_cast<ReviewMeasurementDisplayUnit>(unit);
+    if (appendMeasurementAnnotation(std::move(record), circleBoundaryRebindId_))
+      circleBoundaryRebindId_.reset();
+  }
+  ImGui::EndDisabled();
+  if (boundary.fit.valid() && !canSave)
+    ImGui::TextWrapped("Saving this fit requires a verified source boundary.");
+}
+
 void GuiManager::drawSurfaceSelectionControls(bool active) {
   using renderer::MeasurementRegionBoxRule;
   using renderer::MeasurementRegionMode;
@@ -7254,6 +7447,7 @@ void GuiManager::drawSurfaceSelectionControls(bool active) {
   ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSurfaceBoundaryColor), "Boundary loops  %zu", summary.boundaryLoops);
   ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSurfaceBoundaryColor), "Boundary edges  %zu", summary.boundaryEdges);
   ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(kSurfaceNonManifoldColor), "Non-manifold edges  %zu", summary.nonManifoldEdges);
+  drawMeasurementCircleBoundaries();
 
   ImGui::SeparatorText("Source shells");
   ImGui::TextWrapped("Open %zu  |  Closed %zu  |  Non-manifold %zu", summary.openSourceComponents,
@@ -7632,7 +7826,8 @@ void GuiManager::focusMeasurementItem(MeasurementFocus target) {
 
 void GuiManager::drawMeasurementAnchors() {
   const auto mode = measurementDraftMode();
-  const bool geometryAngle = mode == MeasurementMode::EdgeAngle || mode == MeasurementMode::FaceAngle;
+  const bool geometryOnly = mode == MeasurementMode::EdgeAngle || mode == MeasurementMode::FaceAngle ||
+                            mode == MeasurementMode::Circle;
   if (!measurementPoints_.empty()) {
     ImGui::SeparatorText("Anchors");
     for (size_t index = 0; index < measurementPoints_.size(); ++index) {
@@ -7647,7 +7842,7 @@ void GuiManager::drawMeasurementAnchors() {
         } else {
           measurementSelectedAnchor_ = index;
           measurementNumericEdit_ = anchor.point.worldPosition;
-          if (!geometryAngle && MeasurementItemActivatedByNavigation())
+          if (!geometryOnly && MeasurementItemActivatedByNavigation())
             measurementFocus_ = MeasurementFocus::EditCoordinates;
         }
       }
@@ -7667,7 +7862,7 @@ void GuiManager::drawMeasurementAnchors() {
       if (MeasurementNeedsRebind(anchor.status)) {
         const auto status = util::ReviewMeasurementStatusLabel(anchor.status);
         ImGui::TextWrapped("%.*s. %s", static_cast<int>(status.size()), status.data(),
-                           geometryAngle ? "Pick a replacement." : "Pick a replacement or enter fixed coordinates.");
+                           geometryOnly ? "Pick a replacement." : "Pick a replacement or enter fixed coordinates.");
       }
       if (measurementMovingAnchor_) {
         if (ImGui::SmallButton("Cancel move"))
@@ -7676,7 +7871,7 @@ void GuiManager::drawMeasurementAnchors() {
         measurementMovingAnchor_ = measurementSelectedAnchor_;
         measurementToolChange_ = ViewportTool::Measure;
       }
-      if (!geometryAngle) {
+      if (!geometryOnly) {
         focusMeasurementItem(MeasurementFocus::EditCoordinates);
         DrawMeasurementCoordinates("##EditMeasurementAnchor", measurementNumericEdit_);
         const bool changed = anchor.point.worldPosition != measurementNumericEdit_;
@@ -7697,7 +7892,7 @@ void GuiManager::drawMeasurementAnchors() {
       }
     }
   }
-  if (!geometryAngle && !measurementMovingAnchor_ && canPlaceMeasurementPoint()) {
+  if (!geometryOnly && !measurementMovingAnchor_ && canPlaceMeasurementPoint()) {
     if (measurementFocus_ == MeasurementFocus::AppendCoordinates)
       ImGui::SetNextItemOpen(true);
     if (ImGui::CollapsingHeader("Numeric coordinates", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -7733,9 +7928,12 @@ void GuiManager::drawMeasurementSnapControls(MeasurementMode mode) {
   if (mode == MeasurementMode::EdgeAngle || mode == MeasurementMode::FaceAngle) {
     ImGui::TextDisabled("Snap  %s", MeasurementSnapLabel(snap));
   } else if (ImGui::BeginCombo("Snap", MeasurementSnapLabel(snap))) {
+    auto &snapMode = mode == MeasurementMode::Circle ? measurementCircleSnapMode_ : measureSnapMode_;
     for (const auto &[kind, label] : kMeasurementSnaps) {
-      if (ImGui::Selectable(label, measureSnapMode_ == kind)) {
-        measureSnapMode_ = kind;
+      if (mode == MeasurementMode::Circle && !IsCircleRimSnap(kind))
+        continue;
+      if (ImGui::Selectable(label, snapMode == kind)) {
+        snapMode = kind;
         measurementCandidate_.reset();
       }
     }
@@ -7792,10 +7990,12 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
   int modeIndex = static_cast<int>(measurementDraftMode());
   ImGui::BeginDisabled(!measurementPoints_.empty() || measurementEditingIndex_.has_value());
   if (ImGui::Combo("Measurement type", &modeIndex,
-                   "Two-point ruler\0Chained ruler\0Three-point angle\0Edge angle\0Face angle\0Surface selection\0Planar area\0")) {
+                   "Two-point ruler\0Chained ruler\0Three-point angle\0Edge angle\0Face angle\0Surface selection\0Planar area\0Fitted circle\0")) {
     measurementMode_ = static_cast<MeasurementMode>(modeIndex);
-    if (measurementMode_ != MeasurementMode::SurfaceSelection)
+    if (measurementMode_ != MeasurementMode::SurfaceSelection) {
       cancelSurfaceAnnotationRebind();
+      circleBoundaryRebindId_.reset();
+    }
     measurementCandidate_.reset();
     planarMovingVertex_.reset();
   }
@@ -7816,7 +8016,10 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
     return;
   }
   const bool angle = isAngleMeasurement(mode);
-  if (keyboardEntry && mode != MeasurementMode::EdgeAngle && mode != MeasurementMode::FaceAngle) {
+  const bool circle = mode == MeasurementMode::Circle;
+  if (keyboardEntry && circle && canFinishMeasurement()) {
+    measurementFocus_ = MeasurementFocus::Finish;
+  } else if (keyboardEntry && !circle && mode != MeasurementMode::EdgeAngle && mode != MeasurementMode::FaceAngle) {
     if (measurementSelectedAnchor_ && !measurementMovingAnchor_)
       measurementFocus_ = MeasurementFocus::EditCoordinates;
     else if (canPlaceMeasurementPoint() && !measurementMovingAnchor_)
@@ -7831,6 +8034,8 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
   } else {
     drawMeasurementDisplayUnits();
   }
+  if (circle)
+    ImGui::TextWrapped("Pick three or more points spread around a tessellated rim.");
   drawMeasurementSnapControls(mode);
 
   if (measurementEditingIndex_)
@@ -7867,7 +8072,8 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
     }
   }
   ImGui::EndDisabled();
-  ShowItemTooltip(canFinish ? "Save the measurement annotation." : "Complete the required points or replace unresolved anchors.",
+  ShowItemTooltip(canFinish ? "Save the measurement annotation." : circle ? "A valid circle fit is required to save."
+      : "Complete the required points or replace unresolved anchors.",
                   ImGuiHoveredFlags_AllowWhenDisabled);
   ImGui::SameLine();
   const bool canCancel = active || !measurementPoints_.empty() || measurementEditingIndex_;
@@ -7876,7 +8082,7 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
   if (canCancel && (cancel || escape)) {
     if (measurementMovingAnchor_ && escape) {
       measurementMovingAnchor_.reset();
-      if (mode != MeasurementMode::EdgeAngle && mode != MeasurementMode::FaceAngle)
+      if (!circle && mode != MeasurementMode::EdgeAngle && mode != MeasurementMode::FaceAngle)
         measurementFocus_ = MeasurementFocus::EditCoordinates;
     } else {
       const bool returnToAnnotation = measurementEditingIndex_.has_value();
@@ -7887,7 +8093,7 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
       if (keyboard) {
         if (returnToAnnotation)
           measurementFocus_ = MeasurementFocus::Annotation;
-        else if (mode != MeasurementMode::EdgeAngle && mode != MeasurementMode::FaceAngle)
+        else if (!circle && mode != MeasurementMode::EdgeAngle && mode != MeasurementMode::FaceAngle)
           measurementFocus_ = MeasurementFocus::AppendCoordinates;
       }
     }
@@ -7904,8 +8110,11 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
   ImGui::EndDisabled();
   ShowItemTooltip("Remove the last anchor (Backspace).");
 
+  if (circle)
+    drawMeasurementResults();
   drawMeasurementAnchors();
-  drawMeasurementResults();
+  if (!circle)
+    drawMeasurementResults();
   drawMeasurementAnnotations();
   ImGui::End();
   if (!measurementsVisible_ && active)
@@ -7959,14 +8168,23 @@ void GuiManager::drawMeasurementAnnotations() {
     auto &record = savedMeasurements_[index].record;
     const bool needsRebind = MeasurementNeedsRebind(record.status);
     const bool editableOutline = record.kind == ReviewMeasurementKind::PlanarArea;
-    const bool meshQuantity = record.kind > ReviewMeasurementKind::PlanarArea;
+    const bool meshQuantity = IsMeshQuantity(record.kind);
+    const bool boundaryCircle = IsBoundaryCircle(record);
     ImGui::PushID(static_cast<int>(record.id));
     ImGui::TextWrapped("%s", record.name.c_str());
     if (record.status != ReviewMeasurementStatus::Verified) {
       const auto reviewStatus = util::ReviewMeasurementStatusLabel(record.status);
       ImGui::TextWrapped("Review status: %.*s", static_cast<int>(reviewStatus.size()), reviewStatus.data());
     }
-    if (needsRebind) {
+    if (record.circle) {
+      if (needsRebind) {
+        ImGui::SeparatorText("Last verified fit");
+        ImGui::TextWrapped("%s", boundaryCircle ? "Choose a replacement mesh boundary to update this annotation."
+                                                : "Re-anchor the affected rim points to update this annotation.");
+      }
+      DrawCircleFitValues(StoredCircleFit(*record.circle), AnnotationScale(record),
+                          RulerDisplayUnit(record.displayUnit).value_or(measurementDisplayUnit_), boundaryCircle);
+    } else if (needsRebind) {
       ImGui::TextWrapped("Last verified value  %s", AnnotationValueLabel(record).c_str());
       ImGui::TextWrapped("%s", meshQuantity ? "Select replacement source geometry to update this annotation."
                                              : "Re-anchor the affected points to update this annotation.");
@@ -8018,15 +8236,18 @@ void GuiManager::drawMeasurementAnnotations() {
       record.displayUnit = angle ? (displayUnit == 0 ? ReviewMeasurementDisplayUnit::Degrees : ReviewMeasurementDisplayUnit::Radians)
                                  : static_cast<ReviewMeasurementDisplayUnit>(displayUnit);
     }
-    ImGui::BeginDisabled(!measurementPoints_.empty() || (meshQuantity && hasPlanarAreaDraft()));
-    if (meshQuantity) {
+    ImGui::BeginDisabled(!measurementPoints_.empty() || ((meshQuantity || record.circle) && hasPlanarAreaDraft()));
+    if (boundaryCircle) {
+      if (ImGui::SmallButton("Re-anchor circle boundary"))
+        beginCircleBoundaryRebind(record);
+    } else if (meshQuantity) {
       if (ImGui::SmallButton("Re-anchor selection"))
         beginSurfaceAnnotationRebind(record);
     } else {
       if (ImGui::SmallButton(editableOutline ? "Edit saved outline" : "Edit saved measurement")) {
         const bool keyboard = MeasurementItemActivatedByNavigation();
         editSavedMeasurement(index);
-        if (keyboard && measurementEditingIndex_ && !editableOutline &&
+        if (keyboard && measurementEditingIndex_ && !editableOutline && !record.circle &&
             measurementDraftMode() != MeasurementMode::EdgeAngle && measurementDraftMode() != MeasurementMode::FaceAngle)
           measurementFocus_ = MeasurementFocus::EditCoordinates;
       }
@@ -8100,6 +8321,13 @@ void GuiManager::drawMeasurementResults() {
   auto &scaleInput = measurementEditingIndex_ ? measurementEditScaleInput_ : measurementScaleInput_;
   if (DrawMeasurementScaleDeclaration(scale, declaredScale, scaleInput))
     scale = measurementDraftScale();
+
+  if (mode == MeasurementMode::Circle) {
+    ImGui::SeparatorText("Circle fit");
+    DrawCircleFitValues(measureDraftCircle(), scale,
+                        measurementEditingIndex_ ? measurementEditDisplayUnit_ : measurementDisplayUnit_, false);
+    return;
+  }
 
   if (measurementPoints_.size() >= 2) {
     ImGui::SeparatorText("Results");
@@ -8195,6 +8423,93 @@ void DrawProjectedMeasurementTriangle(ImDrawList &draw, const ImGuiViewport &vie
     std::reverse(projected.begin(), projected.begin() + count);
   draw.AddConvexPolyFilled(projected.data(), static_cast<int>(count), color);
 }
+
+std::optional<ImVec2> DrawFittedCircleOverlay(ImDrawList &draw, const ImGuiViewport &viewport,
+    const glm::dmat4 &viewProjection, std::span<const glm::dvec3> points,
+    const renderer::ViewportMeasurementCircle &fit, ImU32 color, std::optional<size_t> selectedSample = std::nullopt) {
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  constexpr ImU32 outline = IM_COL32(11, 18, 24, 235);
+  const glm::dvec2 viewportPixels(viewport.Size.x, viewport.Size.y);
+  const ImRect clip(draw.GetClipRectMin(), draw.GetClipRectMax());
+  const auto screenPoint = [&](glm::dvec2 pixels) {
+    return ImVec2{viewport.Pos.x + static_cast<float>(pixels.x), viewport.Pos.y + static_cast<float>(pixels.y)};
+  };
+  const auto project = [&](glm::dvec3 world) -> std::optional<ImVec2> {
+    const auto point = renderer::ProjectMeasurementPoint(viewProjection, viewportPixels, world);
+    if (point && clip.Contains(screenPoint(point->screenPixels)))
+      return screenPoint(point->screenPixels);
+    return std::nullopt;
+  };
+  std::optional<ImVec2> labelAnchor;
+  const auto stroke = [&](glm::dvec3 start, glm::dvec3 end, ImU32 tint, float width) {
+    if (const auto segment = renderer::ProjectMeasurementSegment(viewProjection, viewportPixels, start, end)) {
+      const auto a = screenPoint((*segment)[0].screenPixels), b = screenPoint((*segment)[1].screenPixels);
+      draw.AddLine(a, b, outline, (width + 1.5f) * dpi);
+      draw.AddLine(a, b, tint, width * dpi);
+      const ImVec2 midpoint{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f};
+      if (!labelAnchor && clip.Contains(midpoint))
+        labelAnchor = midpoint;
+    }
+  };
+  if (fit.valid()) {
+    const auto basis = std::abs(fit.axis.y) < 0.9 ? glm::dvec3(0, 1, 0) : glm::dvec3(1, 0, 0);
+    const auto tangent = glm::normalize(glm::cross(fit.axis, basis));
+    const auto bitangent = glm::cross(fit.axis, tangent);
+    constexpr int segments = 64;
+    const auto start = fit.center + fit.radius * tangent;
+    auto previous = start;
+    for (int segment = 1; segment <= segments; ++segment) {
+      const double angle = glm::radians(360.0) * segment / segments;
+      const auto next = segment == segments ? start
+          : fit.center + fit.radius * (std::cos(angle) * tangent + std::sin(angle) * bitangent);
+      stroke(previous, next, color, 1.7f);
+      previous = next;
+    }
+    stroke(fit.center, start, color, 1.2f);
+    stroke(fit.center - fit.axis * (0.36 * fit.radius), fit.center + fit.axis * (0.72 * fit.radius),
+           IM_COL32(170, 215, 255, 255), 1.25f);
+    if (const auto center = project(fit.center)) {
+      const float arm = 5.0f * dpi;
+      draw.AddCircleFilled(*center, 4.0f * dpi, outline);
+      draw.AddLine({center->x - arm, center->y}, {center->x + arm, center->y}, color, 1.8f * dpi);
+      draw.AddLine({center->x, center->y - arm}, {center->x, center->y + arm}, color, 1.8f * dpi);
+      labelAnchor = center;
+    }
+  }
+  constexpr size_t maxMarkers = 192;
+  const size_t stride = std::max(size_t{1}, (points.size() + maxMarkers - 1) / maxMarkers);
+  for (size_t index = 0; index < points.size(); ++index) {
+    const bool selected = selectedSample == index;
+    if (index % stride != 0 && !selected)
+      continue;
+    if (const auto marker = project(points[index])) {
+      draw.AddCircleFilled(*marker, (selected ? 5.0f : 3.25f) * dpi, outline);
+      draw.AddCircleFilled(*marker, (selected ? 3.45f : 1.85f) * dpi,
+                           selected ? IM_COL32(240, 249, 255, 255) : color);
+      if (!labelAnchor) labelAnchor = marker;
+    }
+  }
+  return labelAnchor;
+}
+
+void DrawDraftCircleDiameter(ImDrawList &draw, const renderer::ViewportMeasurementCircle &fit,
+                             const renderer::MeasurementScale &scale, renderer::MeasurementDisplayUnit unit,
+                             std::optional<ImVec2> anchor, ImU32 color) {
+  if (!fit.valid() || !anchor)
+    return;
+  const auto label = "Fitted diameter  " + CircleDistanceLabel(
+      2.0 * fit.radius * scale.metersPerRendererUnit.value_or(1.0), unit, scale.metersPerRendererUnit.has_value());
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  const ImRect clip(draw.GetClipRectMin(), draw.GetClipRectMax());
+  const auto text = ImGui::CalcTextSize(label.c_str());
+  const ImVec2 boxSize{text.x + 12.0f * dpi, text.y + 6.0f * dpi};
+  if (clip.GetWidth() < boxSize.x || clip.GetHeight() < boxSize.y)
+    return;
+  const ImVec2 topLeft{std::max(clip.Min.x, std::min(anchor->x + 9.0f * dpi, clip.Max.x - boxSize.x)),
+                       std::max(clip.Min.y, std::min(anchor->y + 9.0f * dpi, clip.Max.y - boxSize.y))};
+  draw.AddRectFilled(topLeft, {topLeft.x + boxSize.x, topLeft.y + boxSize.y}, IM_COL32(11, 18, 24, 235), 4.0f * dpi);
+  draw.AddText({topLeft.x + 6.0f * dpi, topLeft.y + 3.0f * dpi}, color, label.c_str());
+}
 } // namespace
 
 void GuiManager::drawSurfaceSelectionOverlay(
@@ -8251,6 +8566,15 @@ void GuiManager::drawSurfaceSelectionOverlay(
     stroke(edge[0], edge[1], kSurfaceBoundaryColor, 2.1f);
   for (const auto &edge : nonManifoldEdges)
     stroke(edge[0], edge[1], kSurfaceNonManifoldColor, 2.6f);
+  if (!measurementCircleBoundaries_.empty() && measurementCircleBoundaryDeclaredScale_ == declaredMeasurementScale_) {
+    const auto &boundary = measurementCircleBoundaries_[selectedMeasurementCircleBoundary_];
+    const ImU32 color = boundary.fit.valid() ? ImGui::GetColorU32(ImGuiCol_CheckMark) : kSurfaceBoundaryColor;
+    const auto anchor = DrawFittedCircleOverlay(*draw, *viewport, viewProjection, boundary.samples, boundary.fit, color);
+    const auto scale = boundary.annotation ? AnnotationScale(*boundary.annotation) : boundary.scale;
+    const auto *original = circleBoundaryRebindId_ ? measurementAnnotation(*circleBoundaryRebindId_) : nullptr;
+    const auto unit = original ? RulerDisplayUnit(original->displayUnit).value_or(measurementDisplayUnit_) : measurementDisplayUnit_;
+    DrawDraftCircleDiameter(*draw, boundary.fit, scale, unit, anchor, color);
+  }
   draw->Flags = savedFlags;
   draw->PopClipRect();
 }
@@ -8749,6 +9073,12 @@ void GuiManager::drawMeasurementAnnotationsOverlay(const GuiPanelBounds &clipBou
                                   static_cast<MeasurementMode>(record.kind), std::nullopt, false);
       const size_t vertex = record.kind == ReviewMeasurementKind::PointAngle && record.anchors.size() >= 2 ? 1 : 0;
       labelAnchor = project(points[vertex].worldPosition);
+    } else if (record.circle) {
+      std::vector<glm::dvec3> samples;
+      samples.reserve(record.anchors.size());
+      for (const auto &anchor : record.anchors)
+        samples.push_back(MeasurementWorldPoint(anchor.worldPosition));
+      labelAnchor = DrawFittedCircleOverlay(*draw, *viewport, viewProjection, samples, StoredCircleFit(*record.circle), color);
     } else if (record.kind == ReviewMeasurementKind::PlanarArea && HasStoredPlanarOutline(record)) {
       const auto origin = MeasurementWorldPoint(record.anchors.front().worldPosition);
       const auto position = [&](size_t vertex) {
@@ -8768,7 +9098,7 @@ void GuiManager::drawMeasurementAnnotationsOverlay(const GuiPanelBounds &clipBou
           stroke(position(first + vertex), position(first + (vertex + 1) % count), tint, 1.65f);
         first += count;
       }
-    } else if (record.kind > ReviewMeasurementKind::PlanarArea) {
+    } else if (IsMeshQuantity(record.kind)) {
       if (record.regionBox) {
         const renderer::MeasurementRegionBox box{MeasurementWorldPoint(record.regionBox->center),
             MeasurementWorldPoint(record.regionBox->rotationDegrees), MeasurementWorldPoint(record.regionBox->dimensions)};
@@ -8862,6 +9192,37 @@ void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
   const auto &points = measurementPoints_;
   const auto mode = measurementDraftMode();
   const bool preview = tool == ViewportTool::Measure && measurementCandidate_ && canPlaceMeasurementPoint();
+  if (mode == MeasurementMode::Circle) {
+    std::vector<glm::dvec3> samples;
+    samples.reserve(points.size() + static_cast<size_t>(preview));
+    bool showFit = !measurementEditObservationChanged_;
+    for (const auto &anchor : points) {
+      samples.push_back(anchor.point.worldPosition);
+      showFit &= !MeasurementNeedsRebind(anchor.status);
+    }
+    const auto fit = showFit ? renderer::FitViewportMeasurementCircle(samples) : renderer::ViewportMeasurementCircle{};
+    auto selected = measurementSelectedAnchor_;
+    if (preview && IsCircleRimSnap(measurementCandidate_->kind)) {
+      if (measurementMovingAnchor_ && *measurementMovingAnchor_ < samples.size()) {
+        selected = measurementMovingAnchor_;
+        samples[*selected] = measurementCandidate_->worldPosition;
+      } else {
+        selected = samples.size();
+        samples.push_back(measurementCandidate_->worldPosition);
+      }
+    }
+    auto *viewport = ImGui::GetMainViewport();
+    auto *draw = ImGui::GetBackgroundDrawList(viewport);
+    const ImVec2 min{clipBounds.position.x, clipBounds.position.y};
+    const ImVec2 max{min.x + clipBounds.size.x, min.y + clipBounds.size.y};
+    draw->PushClipRect(min, max, true);
+    const ImU32 color = ImGui::GetColorU32(ImGuiCol_CheckMark);
+    const auto label = DrawFittedCircleOverlay(*draw, *viewport, viewProjection, samples, fit, color, selected);
+    DrawDraftCircleDiameter(*draw, fit, measurementDraftScale(),
+                            measurementEditingIndex_ ? measurementEditDisplayUnit_ : measurementDisplayUnit_, label, color);
+    draw->PopClipRect();
+    return;
+  }
   if (isAngleMeasurement(mode)) {
     std::array<MeasurementCandidate, 3> anglePoints;
     size_t count = points.size();

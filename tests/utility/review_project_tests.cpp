@@ -241,7 +241,7 @@ TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   auto future = bytes;
   const auto version = future.find("\"version\": 3");
   ASSERT_NE(version, std::string::npos);
-  future[version + std::string_view("\"version\": ").size()] = '4';
+  future[version + std::string_view("\"version\": ").size()] = '5';
   writeFileAtomically(manifest, future);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
 }
@@ -513,6 +513,168 @@ TEST_F(ReviewProjectTest, RoundTripsPlanarLoopsProjectedSurfaceAndOrientedRegion
   EXPECT_NE(csv.find("\"\"center\"\":[9.125,2.75,-3.125]"), std::string::npos);
   EXPECT_NE(csv.find("\"\"dimensions\"\":[2.0,3.0,5.0]"), std::string::npos);
   EXPECT_NE(csv.find("\"\"rotationDegrees\"\":[14.5,-30.25,75.5]"), std::string::npos);
+}
+
+ReviewMeasurement CircleAnnotation(const ReviewProjectSource &source, uint32_t id, double scale,
+                                    ReviewMeasurementCircleMode mode, uint32_t instance) {
+  ReviewMeasurement circle{
+      .id = id, .name = "Tilted ring " + std::to_string(id), .kind = ReviewMeasurementKind::Circle,
+      .displayUnit = ReviewMeasurementDisplayUnit::Millimeters, .canonicalUnit = ReviewMeasurementCanonicalUnit::Meters,
+      .canonicalValue = .02, .calibrationStatus = ReviewMeasurementCalibrationStatus::Known,
+      .metersPerRendererUnit = scale, .status = ReviewMeasurementStatus::Verified,
+      .circle = ReviewMeasurementCircle{.mode = mode, .center = {100.0 + instance, 200.0, 300.0},
+          .axis = {0.0, -.6, .8}, .radius = .01 / scale, .radialRms = .00001 / scale,
+          .radialMaximum = .00002 / scale, .planarityMaximum = .000005 / scale,
+          .radialTolerance = .0001 / scale, .planarityTolerance = .00005 / scale,
+          .coverageDegrees = 315.0, .sampleCount = 8},
+  };
+  const auto &fit = *circle.circle;
+  for (uint32_t index = 0; index < fit.sampleCount; ++index) {
+    const double angle = 2.0 * std::numbers::pi * index / fit.sampleCount;
+    const double tangent = std::sin(angle) * fit.radius;
+    auto anchor = GeometryAnchor(source, scale, fit.center[0] + std::cos(angle) * fit.radius);
+    anchor.worldPosition[1] = fit.center[1] + .8 * tangent;
+    anchor.worldPosition[2] = fit.center[2] + .6 * tangent;
+    anchor.source->triangle += index;
+    if (source.kind == ReviewProjectSourceKind::PrimaryGltf) anchor.source->object.gltfInstance = instance;
+    else anchor.source->ifcSourceElement = instance;
+    circle.anchors.push_back(std::move(anchor));
+  }
+  if (mode == ReviewMeasurementCircleMode::ClosedBoundary) {
+    for (size_t index = 0; index < circle.anchors.size(); ++index) {
+      auto &anchor = circle.anchors[index];
+      const auto &next = circle.anchors[(index + 1) % circle.anchors.size()];
+      const uint32_t start = (index == 0) ? 1 : 0;
+      anchor.snapKind = ReviewMeasurementSnapKind::Vertex;
+      anchor.worldEdge = std::array{anchor.worldPosition, next.worldPosition};
+      anchor.source->edgeCorners = std::array{start, 1u - start};
+      anchor.source->barycentric = {};
+      anchor.source->barycentric[start] = 1.0;
+    }
+  }
+  return circle;
+}
+
+TEST_F(ReviewProjectTest, PersistsCalibratedCircleQualityWithDistinctInstanceWitnesses) {
+  auto project = Project();
+  project.measurements = {VerifiedRuler(project.sources[0], 1, 1.0),
+      CircleAnnotation(project.sources[0], 2, 1.0, ReviewMeasurementCircleMode::RimPoints, 3),
+      CircleAnnotation(project.sources[0], 3, 1.0, ReviewMeasurementCircleMode::ClosedBoundary, 4),
+      CircleAnnotation(project.sources[1], 4, .001, ReviewMeasurementCircleMode::ClosedBoundary, 5)};
+  auto &stale = project.measurements.back();
+  stale.status = ReviewMeasurementStatus::SourceChanged;
+  stale.anchors[0].status = ReviewMeasurementStatus::SourceChanged;
+  SaveReviewProject(manifest, project);
+  EXPECT_NE(ReadText(manifest).find("\"version\": 4"), std::string::npos);
+  const auto actual = LoadReviewProject(manifest);
+  ASSERT_EQ(actual.measurements.size(), project.measurements.size());
+  EXPECT_FALSE(actual.measurements[0].circle);
+  for (size_t index = 1; index < actual.measurements.size(); ++index) {
+    const auto &expected = project.measurements[index];
+    const auto &observed = actual.measurements[index];
+    ASSERT_TRUE(observed.circle);
+    EXPECT_EQ(observed.circle, expected.circle);
+    EXPECT_DOUBLE_EQ(observed.canonicalValue, .02);
+    EXPECT_EQ(observed.displayUnit, ReviewMeasurementDisplayUnit::Millimeters);
+    EXPECT_EQ(observed.status, expected.status);
+    ASSERT_EQ(observed.anchors.size(), expected.anchors.size());
+    for (size_t sample = 0; sample < observed.anchors.size(); ++sample) {
+      const auto &point = observed.anchors[sample];
+      const auto &captured = expected.anchors[sample];
+      ASSERT_TRUE(point.source);
+      EXPECT_EQ(point.worldPosition, captured.worldPosition);
+      EXPECT_EQ(point.status, captured.status);
+      EXPECT_EQ(point.source->object.sourceKey, captured.source->object.sourceKey);
+      EXPECT_EQ(point.source->object.fingerprint, captured.source->object.fingerprint);
+      EXPECT_EQ(point.source->object.gltfInstance, captured.source->object.gltfInstance);
+      EXPECT_EQ(point.source->ifcSourceElement, captured.source->ifcSourceElement);
+      EXPECT_EQ(point.source->triangle, captured.source->triangle);
+      EXPECT_EQ(point.source->localFace, captured.source->localFace);
+      EXPECT_EQ(point.source->barycentric, captured.source->barycentric);
+      EXPECT_EQ(point.source->edgeCorners, captured.source->edgeCorners);
+      EXPECT_EQ(point.worldEdge, captured.worldEdge);
+    }
+  }
+  EXPECT_EQ(FingerprintReviewProject(actual), FingerprintReviewProject(project));
+  const auto csv = ExportReviewMeasurementsCsv(actual.measurements);
+  EXPECT_NE(csv.find(",circle_renderer_units_json,circle_sample_count\r\n"), std::string::npos);
+  EXPECT_NE(csv.find(",circle,yes,\"Verified\",0.02,\"m\",20,\"mm\","), std::string::npos);
+  EXPECT_NE(csv.find("\"\"mode\"\":\"\"closedBoundary\"\""), std::string::npos);
+  EXPECT_NE(csv.find("\"\"coverageDegrees\"\":315.0"), std::string::npos);
+  EXPECT_NE(csv.find(",8\r\n"), std::string::npos);
+}
+
+TEST_F(ReviewProjectTest, ClosedCircleRequiresEachDirectedSourceEdgeToJoinTheNextSample) {
+  auto project = Project();
+  const auto circle = CircleAnnotation(project.sources[0], 4, 1.0, ReviewMeasurementCircleMode::ClosedBoundary, 2);
+  project.measurements = {circle};
+  auto &record = project.measurements.front();
+  ASSERT_TRUE(HasClosedReviewMeasurementBoundary(record.anchors));
+  ASSERT_NO_THROW(SaveReviewProject(manifest, project));
+  const auto original = ReadText(manifest);
+
+  // Exact start samples and fit quality do not reveal a gap at an edge end.
+  auto &broken = record.anchors[3];
+  (*broken.worldEdge)[1][1] += 1e-9;
+  EXPECT_FALSE(HasClosedReviewMeasurementBoundary(record.anchors));
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  EXPECT_EQ(ReadText(manifest), original);
+  EXPECT_EQ(broken.worldPosition, circle.anchors[3].worldPosition);
+  EXPECT_EQ(record.circle, circle.circle);
+
+  record = circle;
+  auto &closing = (*record.anchors.back().worldEdge)[1][0];
+  closing = std::nextafter(closing, std::numeric_limits<double>::infinity());
+  EXPECT_TRUE(HasClosedReviewMeasurementBoundary(record.anchors));
+  closing += 1e-9;
+  EXPECT_FALSE(HasClosedReviewMeasurementBoundary(record.anchors));
+
+  record = circle;
+  std::swap((*record.anchors.front().source->edgeCorners)[0], (*record.anchors.front().source->edgeCorners)[1]);
+  EXPECT_FALSE(HasClosedReviewMeasurementBoundary(record.anchors));
+  record = circle;
+  record.anchors.front().worldEdge.reset();
+  EXPECT_FALSE(HasClosedReviewMeasurementBoundary(record.anchors));
+}
+
+TEST_F(ReviewProjectTest, RejectsBadCircleMetadataBeforePublishingAndThroughOlderSchemas) {
+  auto project = Project();
+  const auto circle = CircleAnnotation(project.sources[0], 4, 1.0, ReviewMeasurementCircleMode::ClosedBoundary, 2);
+  project.measurements = {circle};
+  SaveReviewProject(manifest, project);
+  const auto original = ReadText(manifest);
+  auto &measurement = project.measurements.front();
+  measurement.circle->axis = {0, 0, 0};
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  measurement = circle;
+  measurement.circle->radialMaximum = .002;
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  measurement = circle;
+  measurement.circle->radialRms = .00003;
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  measurement = circle;
+  measurement.circle->sampleCount = 5;
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  measurement = circle;
+  measurement.circle->sampleCount = 10;
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  measurement = circle;
+  measurement.canonicalValue = .01;
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  measurement = circle;
+  measurement.anchors[0].source.reset();
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  measurement = circle;
+  measurement.circle.reset();
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  EXPECT_EQ(ReadText(manifest), original);
+
+  auto old = original;
+  const auto version = old.find("\"version\": 4");
+  ASSERT_NE(version, std::string::npos);
+  old[version + std::string_view("\"version\": ").size()] = '3';
+  writeFileAtomically(manifest, old);
+  EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
 }
 
 TEST_F(ReviewProjectTest, RejectsInvalidLoopPartitionsAndFaceCountsBeforePublishing) {

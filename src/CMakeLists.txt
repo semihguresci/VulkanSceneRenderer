@@ -49,6 +49,7 @@ add_library(VulkanSceneRenderer_bim_ui_support
     renderer/bim/MeasurementSolidVolume.cpp
     renderer/bim/MeasurementSurfaceTopology.cpp
     renderer/bim/ViewportMeasurementAngle.cpp
+    renderer/bim/ViewportMeasurementCircle.cpp
     renderer/bim/ViewportMeasurementUnits.cpp
     utility/SolarPosition.cpp
 )

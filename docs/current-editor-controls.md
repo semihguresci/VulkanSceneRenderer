@@ -240,6 +240,36 @@ before computing directions. To revise an angle, select an anchor and choose
 **Pick replacement**. Save angles as annotations with the same **Finish** and
 **Cancel** controls as the ruler.
 
+### Measure a circular rim
+
+Choose **Fitted circle** under **Measurement type** and pick at least three
+distinct points on the rim. Pick widely spaced vertices and add samples around
+the rim to check circularity. Choose **Finish** to save the fitted dimension.
+
+For a mesh boundary, use **Surface selection** to select the planar faces
+around the rim. A **Connected patch** pick on a planar lip can expose the rim of a bore
+in a solid. Choose **Fit circular boundary**, select a loop, and choose **Save
+circle annotation**. Each loop belongs to its selected occurrence, including
+repeated instances of the same mesh.
+
+The result shows the radius, diameter, center, plane axis, and number of
+distinct samples. It labels the result as a fit to tessellated geometry and
+reports root-mean-square radial residual, maximum radial deviation, maximum
+plane deviation, and angular coverage. The fit allows maximum deviations of
+1% of the radius radially and 0.5% out of plane. Rim picks need at least 90°
+of coverage. A closed boundary needs at least six samples, 270° of coverage,
+and one traversal of the rim. The editor withholds the diameter when the
+samples fail those checks, including elliptical, nonplanar, or poorly
+constrained selections.
+
+Saved circle annotations keep their source anchors, fit quality, and
+calibration when the review project reopens. A boundary annotation becomes
+unresolved if its source is missing or its edges no longer form a closed loop.
+The editor preserves the last fit for review. Use **Edit saved measurement**
+to revise rim picks or **Re-anchor circle boundary** to choose a new source loop.
+Projects containing circles use project format version 4. The editor can
+still open projects in versions 1 through 3.
+
 ### Save and share measurement annotations
 
 Select an annotation in **Measurements** to name it, change its visibility,

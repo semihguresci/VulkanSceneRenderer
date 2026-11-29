@@ -1457,6 +1457,7 @@ private:
   void cancelMeasurementRegion();
   void editMeasurementRegionBox(container::ui::SurfaceSelectionAction action);
   void measureSelectionInBox();
+  void fitMeasurementCircleBoundaries();
   void applyMeasurementRegionHits(MeasurementRegionHits hits, MeasurementSurfaceOperation operation);
   [[nodiscard]] std::string measurementOccurrenceLabel(bool bim, uint32_t index) const;
   [[nodiscard]] std::optional<double> measurementOccurrenceScale(bool bim, uint32_t index) const;
