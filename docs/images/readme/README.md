@@ -25,26 +25,28 @@ show the simulator's sensor images beside the path-traced viewport. [Workflow au
 
 ## Traced BIM plans and elevations
 
-These 1600 × 1000 viewport PNGs use two sample dotBIM models, eight bounces and
-OptiX display denoising on an NVIDIA GeForce RTX 2080 SUPER. The pavilion
-cutaway combines native Vulkan ray tracing with a vertical section and teal
-floor-plan lines at the source storey elevations. The orthographic plan uses a
-horizontal cut through the same pavilion. In the service-room elevation, the
-blue water main is 2.45 m above the finished floor and the orange electrical
-main is 2.80 m above it, measured at their centerlines. Floor-plan overlays use
-storey elevations, so the service-room view shows the pipe and conduit geometry.
+These 1600 × 1000 viewport PNGs use eight bounces and OptiX display denoising on
+an NVIDIA GeForce RTX 2080 SUPER. The dotBIM pavilion cutaway combines native
+Vulkan ray tracing with a vertical section and teal floor-plan lines at the
+source storey elevations. The orthographic plan uses a horizontal cut through
+the same pavilion. The IFC service room uses geometry from the
+[original dotBIM model](scenes/bim-service-elevation.bim) and adds authored
+`Axis` curves to the pipe and conduit segments. Its cyan water main is 2.45 m
+above the finished floor and its amber electrical main is 2.80 m above it,
+measured at their centerlines.
 
 | PNG | Model | Backend | Samples per pixel |
 | --- | --- | --- | --- |
 | [Pavilion cutaway](bim-section-ray.png) | [Pavilion](scenes/bim-section-pavilion.bim) | Native Vulkan ray tracing | 256 |
 | [Pavilion floor plan](bim-level-plan-path.png) | [Pavilion](scenes/bim-section-pavilion.bim) | Inline ray-query path tracing | 256 |
-| [Service elevation](bim-services-elevation-path.png) | [Service room](scenes/bim-service-elevation.bim) | Inline ray-query path tracing | 256 |
+| [Service elevation](bim-services-elevation-path.png) | [Service room](scenes/bim-service-elevation.ifc) | Inline ray-query path tracing | 512 |
 
 [Capture settings](bim-traced-captures.json) record the CLI arguments, sequences,
-and receipts from the local Release build. To reproduce the cutaway, run this
+and receipts from local Release builds. To reproduce the cutaway, run this
 from the repository root with PowerShell 7, Vulkan validation layers, and a build
 with native Vulkan ray tracing and OptiX. Choose `bim-level-plan-path` or
-`bim-services-elevation-path` to use inline ray-query path tracing.
+`bim-services-elevation-path` to use inline ray-query path tracing. The service
+elevation uses the bundled glTF camera to reproduce its orthographic framing.
 
 ```powershell
 $gallery = (Resolve-Path 'docs/images/readme').Path
@@ -52,13 +54,17 @@ $captures = Get-Content (Join-Path $gallery 'bim-traced-captures.json') -Raw | C
 $shot = $captures.captures.'bim-section-ray'
 $renderer = (Resolve-Path 'out/build/windows-release/VulkanSceneRenderer.exe').Path
 $model = Join-Path $gallery $shot.model
+$modelArgs = @('--model', $model)
+if ($shot.camera) {
+    $modelArgs = @('--model', (Join-Path $gallery $shot.camera), '--bim-model', $model)
+}
 $sequence = Join-Path $PWD 'bim-capture.sequence.json'
 $png = Join-Path $PWD 'bim-capture.png'
 $shot.sequence | ConvertTo-Json -Depth 12 | Set-Content $sequence -Encoding utf8NoBOM
 $captureArgs = $shot.arguments
 Push-Location (Split-Path $renderer)
 try {
-    & $renderer @captureArgs --model $model --capture-sequence $sequence --screenshot $png
+    & $renderer @captureArgs @modelArgs --capture-sequence $sequence --screenshot $png
 } finally {
     Pop-Location
 }

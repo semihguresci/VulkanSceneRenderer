@@ -342,9 +342,11 @@
     },
     "bim-services-elevation-path": {
       "image": "bim-services-elevation-path.png",
-      "imageSha256": "2631f3da9a50c6c9ebf5e902468320e0d7c99eac608f612fbaf40b5993147d8d",
-      "model": "scenes/bim-service-elevation.bim",
-      "modelSha256": "a1f067871444a3642e86e7f11316dcf6efafc89a2617110a910f1d7450ba856f",
+      "imageSha256": "a835d5b507dd6c7a1d1731e9ec3bfcf07f07e676b1957b13b30845608a7bfd56",
+      "model": "scenes/bim-service-elevation.ifc",
+      "modelSha256": "61bb506e784a20dbbc4f9a8a1feefc7834d7ba68dc4d2a180d9513167d5aaa5d",
+      "camera": "scenes/bim-service-elevation-camera.gltf",
+      "cameraSha256": "62502c936a3cdcabc0bdd5cfe831f05763c245587a31e30ded62d8fff28e9d0d",
       "arguments": [
         "--import-scale",
         "1",
@@ -364,16 +366,6 @@
         "lit",
         "--tone-map",
         "neutral",
-        "--camera-position",
-        "0",
-        "1.79",
-        "12",
-        "--camera-target",
-        "0",
-        "1.79",
-        "0",
-        "--camera-fov",
-        "45",
         "--sky",
         "plain",
         "--sky-horizon",
@@ -383,13 +375,13 @@
         "--exposure",
         "1.05",
         "--directional-intensity",
-        "3.2",
+        "2.8",
         "--directional-direction",
-        "-.48",
-        "-.72",
-        "-.51",
+        "-.28",
+        "-.40",
+        "-.87",
         "--environment-intensity",
-        "0.4",
+        ".58",
         "--bounce-intensity",
         ".35",
         "--fixed-dt",
@@ -399,34 +391,37 @@
         "--path-spp",
         "8",
         "--path-samples",
-        "256",
+        "512",
         "--path-bounces",
         "8",
         "--path-optix",
         "--path-denoise-interval",
-        "256",
+        "512",
         "--background-color",
-        "0.72",
-        "0.79",
-        "0.85",
+        ".81",
+        ".86",
+        ".90",
         "--no-ddgi",
         "--path-seed",
-        "23"
+        "23",
+        "--gltf-camera-node",
+        "1"
       ],
       "sequence": {
         "schemaVersion": 1,
-        "frames": 44,
+        "frames": 78,
         "sampleFrames": [
-          44
+          78
         ],
         "events": [
           {
             "frame": 1,
-            "bimSelectedObject": 0
-          },
-          {
-            "frame": 2,
-            "orthographic": true
+            "bimServiceRoutes": {
+              "enabled": true,
+              "plumbing": true,
+              "electrical": true,
+              "projection": "source-elevation"
+            }
           }
         ]
       },
@@ -436,10 +431,10 @@
         "source": "viewport",
         "technique": "path-tracing",
         "backend": "inline-ray-query",
-        "attemptedSamplesPerPixel": 256,
+        "attemptedSamplesPerPixel": 512,
         "unsupportedSamples": 0,
         "rejectedSamples": 0,
-        "optixDisplaySamples": 256,
+        "optixDisplaySamples": 512,
         "floorPlan": {
           "color": [
             0.019999999552965164,
@@ -463,33 +458,55 @@
           "storeyFilter": "",
           "viewportRoute": "presentation-overlay"
         },
+        "serviceRoutes": {
+          "authoredOccurrences": [
+            4,
+            4
+          ],
+          "electrical": true,
+          "electricalSegments": 46,
+          "enabled": true,
+          "missingCenterlineOccurrences": [
+            7,
+            6
+          ],
+          "plumbing": true,
+          "plumbingSegments": 53,
+          "projection": "source-elevation"
+        },
         "viewProjection": [
           [
-            0.1010730117559433,
+            0.17391304671764374,
             0.0,
-            8.7431513418057e-11,
-            0.0
-          ],
-          [
-            0.0,
-            0.16171681880950928,
             0.0,
             0.0
           ],
           [
-            -4.418041488207791e-09,
             0.0,
-            0.0020001998636871576,
+            0.27826085686683655,
+            0.0,
             0.0
           ],
           [
-            5.3016496082136655e-08,
-            -0.2894730865955353,
-            0.9760976433753967,
+            0.0,
+            0.0,
+            0.020040079951286316,
+            0.0
+          ],
+          [
+            -0.0,
+            -0.49808692932128906,
+            0.7615230679512024,
             1.0
           ]
         ]
-      }
+      },
+      "build": {
+        "compiler": "MSVC-19.51.36260.0",
+        "configuration": "Release",
+        "revision": "cea69a456551b65afff961fff9f9fa55fc6d079b-dirty"
+      },
+      "executableSha256": "308f639a87f8d404c22f61c70a2e7e6875fc369cacfe0b016c31506492bf8c9b"
     }
   },
   "build": {
