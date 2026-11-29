@@ -930,19 +930,6 @@ makeBoxClipPlanes(const container::ui::BimBoxClipUiState &boxClip) {
   }};
 }
 
-bool currentSectionPlaneEquation(const container::ui::GuiManager *guiManager,
-                                 glm::vec4 &outPlane) {
-  if (guiManager == nullptr) {
-    return false;
-  }
-  const auto &sectionPlane = guiManager->sectionPlaneState();
-  if (!sectionPlane.enabled) {
-    return false;
-  }
-  outPlane = sectionPlaneEquation(sectionPlane);
-  return true;
-}
-
 void includeBoundingSphere(const glm::vec4 &sphere, glm::vec3 &boundsMin,
                            glm::vec3 &boundsMax, bool &hasBounds) {
   const glm::vec3 center{sphere.x, sphere.y, sphere.z};
@@ -2496,12 +2483,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     }
   };
   glm::vec4 plane{};
-  bool planeEnabled =
-      currentSectionPlaneEquation(subs_.guiManager.get(), plane);
-  if (captureSectionPlane_) {
-    planeEnabled = true;
-    plane = *captureSectionPlane_;
-  }
+  const bool planeEnabled = effectiveSectionPlaneEquation(plane);
   hashClip(planeEnabled);
   if (planeEnabled)
     hashClip(plane);
@@ -3664,6 +3646,18 @@ std::string_view RendererFrontend::effectiveBimStoreyFilter() const {
   return {};
 }
 
+bool RendererFrontend::effectiveSectionPlaneEquation(glm::vec4 &plane) const {
+  if (captureSectionPlane_) {
+    plane = *captureSectionPlane_;
+    return true;
+  }
+  if (subs_.guiManager && subs_.guiManager->sectionPlaneState().enabled) {
+    plane = sectionPlaneEquation(subs_.guiManager->sectionPlaneState());
+    return true;
+  }
+  return false;
+}
+
 void RendererFrontend::appendBimFloorPlanTelemetry(
     nlohmann::json &json, const FrameRecordParams *frame) const {
   using Elevation = container::ui::BimFloorPlanElevationMode;
@@ -4504,7 +4498,7 @@ void RendererFrontend::writeCaptureTelemetry(
                 {"hover", visible ? describe(sceneGraph_.nearestHoverableAncestor(id)) : nullptr}};
       };
       glm::vec4 sectionPlane{0, 1, 0, 0};
-      const bool sectionEnabled = currentSectionPlaneEquation(subs_.guiManager.get(), sectionPlane);
+      const bool sectionEnabled = effectiveSectionPlaneEquation(sectionPlane);
       const auto cpuHit = subs_.sceneController->pickRenderableNodeHit(buffers_.cameraData,
           svc_.swapChainManager.extent(), depthProbe->x, depthProbe->y, sectionEnabled, sectionPlane);
       auto& interaction = probe["sceneInteraction"];
@@ -4919,8 +4913,7 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
 
   const BimDrawFilter bimFilter = currentBimDrawFilter();
   glm::vec4 activeSectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
-  const bool sectionPlaneEnabled =
-      currentSectionPlaneEquation(subs_.guiManager.get(), activeSectionPlane);
+  const bool sectionPlaneEnabled = effectiveSectionPlaneEquation(activeSectionPlane);
   const bool curvesVisible = !subs_.guiManager ||
       subs_.guiManager->bimLayerVisibilityState().curvesVisible;
   const BimPickHit strokeHit = pickVisibleBimCurveStroke(
@@ -5043,8 +5036,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
       subs_.guiManager ? subs_.guiManager->bimLayerVisibilityState()
                        : container::ui::BimLayerVisibilityState{};
   glm::vec4 activeSectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
-  const bool sectionPlaneEnabled =
-      currentSectionPlaneEquation(subs_.guiManager.get(), activeSectionPlane);
+  const bool sectionPlaneEnabled = effectiveSectionPlaneEquation(activeSectionPlane);
   if (hoverPickCache_.valid && hoverPickCache_.cursorX == cursorX &&
       hoverPickCache_.cursorY == cursorY &&
       hoverPickCache_.selectedMeshNode == sceneState_.selectedMeshNode &&
@@ -8053,8 +8045,7 @@ void RendererFrontend::markDepthVisibilityFrameComplete(uint32_t imageIndex,
           ? subs_.bimManager->objectDataRevision()
           : 0u;
   frame.sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f};
-  frame.sectionPlaneEnabled = currentSectionPlaneEquation(
-      subs_.guiManager.get(), frame.sectionPlane);
+  frame.sectionPlaneEnabled = effectiveSectionPlaneEquation(frame.sectionPlane);
   const BimDrawFilter bimFilter = currentBimDrawFilter();
   frame.bimTypeFilterEnabled = bimFilter.typeFilterEnabled;
   frame.bimFilterType = bimFilter.type;
@@ -8175,8 +8166,7 @@ bool RendererFrontend::depthVisibilityFrameMatchesCurrentState() const {
     return false;
   }
   glm::vec4 currentSectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
-  const bool currentSectionPlaneEnabled =
-      currentSectionPlaneEquation(subs_.guiManager.get(), currentSectionPlane);
+  const bool currentSectionPlaneEnabled = effectiveSectionPlaneEquation(currentSectionPlane);
   if (frame->sectionPlaneEnabled != currentSectionPlaneEnabled) {
     return false;
   }
@@ -10605,22 +10595,15 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
   p.debug.wireframeRasterModeSupported = svc_.ctx.wireframeRasterModeSupported;
   p.debug.wireframeWideLinesSupported = svc_.ctx.wireframeWideLinesSupported;
   p.debug.lineListWideLinesSupported = svc_.ctx.deviceWrapper->enabledFeatures().wideLines == VK_TRUE;
-  pushConstants_.bindless.sectionPlaneEnabled = 0u;
   pushConstants_.bindless.semanticColorMode = 0u;
-  pushConstants_.bindless.sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f};
-  bool sectionPlaneActive = false;
   glm::vec4 activeSectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
+  const bool sectionPlaneActive = effectiveSectionPlaneEquation(activeSectionPlane);
+  pushConstants_.bindless.sectionPlaneEnabled = sectionPlaneActive ? 1u : 0u;
+  pushConstants_.bindless.sectionPlane = activeSectionPlane;
   container::gpu::SceneClipState sceneClipState{};
   bool boxClipActive = false;
   std::array<glm::vec4, 6> activeBoxClipPlanes{};
   if (subs_.guiManager != nullptr) {
-    const auto &sectionPlane = subs_.guiManager->sectionPlaneState();
-    if (sectionPlane.enabled) {
-      sectionPlaneActive = true;
-      activeSectionPlane = sectionPlaneEquation(sectionPlane);
-      pushConstants_.bindless.sectionPlaneEnabled = 1u;
-      pushConstants_.bindless.sectionPlane = activeSectionPlane;
-    }
     const auto &boxClip = subs_.guiManager->bimBoxClipState();
     if (boxClip.enabled) {
       boxClipActive = true;
@@ -10633,12 +10616,6 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
         sceneClipState.boxClipPlanes[i] = activeBoxClipPlanes[i];
       }
     }
-  }
-  if (captureSectionPlane_) {
-    sectionPlaneActive = true;
-    activeSectionPlane = *captureSectionPlane_;
-    pushConstants_.bindless.sectionPlaneEnabled = 1u;
-    pushConstants_.bindless.sectionPlane = activeSectionPlane;
   }
   if (subs_.sceneManager != nullptr) {
     subs_.sceneManager->updateSceneClipState(imageIndex, sceneClipState);

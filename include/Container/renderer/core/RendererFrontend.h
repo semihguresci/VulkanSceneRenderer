@@ -353,6 +353,7 @@ private:
   [[nodiscard]] const container::ui::BimFloorPlanOverlayState *
   effectiveBimFloorPlanSettings() const;
   [[nodiscard]] std::string_view effectiveBimStoreyFilter() const;
+  [[nodiscard]] bool effectiveSectionPlaneEquation(glm::vec4 &plane) const;
   void appendBimFloorPlanTelemetry(
       nlohmann::json &json, const FrameRecordParams *frame = nullptr) const;
   void appendRecordedBimFloorPlanTelemetry(nlohmann::json &json) const;

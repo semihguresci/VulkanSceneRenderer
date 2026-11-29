@@ -106,7 +106,7 @@ def highlight_ifcx(path):
     save(path, {"data": [{"path": "root", "children": {node["path"]: node["path"] for node in nodes}}, *nodes]})
 
 
-def highlight_ifc(path):
+def highlight_ifc(path, *, stroke_centers=None, panels=None):
     from ifc_area_profiles_runtime_regression import StepFixture
     from ifc_spherical_edge_loops_runtime_regression import placement
 
@@ -126,7 +126,9 @@ def highlight_ifc(path):
 
     style = step.add("IFCCURVESTYLE", "'Metric stroke'", "$", "IFCPOSITIVELENGTHMEASURE(56.)", gray, ".T.")
     strokes = []
-    for center, y in [(x, 1.8) for _, x, _ in ZONES] + [(1.06, 2.6)]:
+    if stroke_centers is None:
+        stroke_centers = [(x, 1.8) for _, x, _ in ZONES] + [(1.06, 2.6)]
+    for center, y in stroke_centers:
         ends = [step.point((center + dx) * 1000., y * 1000., 0.) for dx in (-.28, .28)]
         curve = step.add("IFCPOLYLINE", f"({','.join(ends)})")
         step.add("IFCSTYLEDITEM", curve, f"({style})", "$")
@@ -134,7 +136,9 @@ def highlight_ifc(path):
     product(0, "Authored width", "GeometricCurveSet", step.add("IFCGEOMETRICCURVESET", f"({','.join(strokes)})"))
 
     index = 1
-    for name, center, depths, alpha, bottom, top in highlight_panels():
+    if panels is None:
+        panels = highlight_panels()
+    for name, center, depths, alpha, bottom, top in panels:
         shader = step.add("IFCSURFACESTYLESHADING", gray, f"{1 - alpha:.7f}")
         style = step.add("IFCSURFACESTYLE", "$", ".BOTH.", f"({shader})")
         for z in depths:
