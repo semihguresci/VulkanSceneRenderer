@@ -19,6 +19,7 @@ struct BimSectionClipCapPassRecordInputs {
   const WireframePushConstants *pushConstants{nullptr};
   const DebugOverlayRenderer *debugOverlay{nullptr};
   VkDescriptorSet oitDescriptorSet{VK_NULL_HANDLE};
+  bool encodeSrgbOutput{false};
 };
 
 struct BimSectionClipCapFramePassStyle {
@@ -52,6 +53,7 @@ struct BimSectionClipCapFramePassRecordInputs {
   const WireframePushConstants *pushConstants{nullptr};
   const DebugOverlayRenderer *debugOverlay{nullptr};
   VkDescriptorSet oitDescriptorSet{VK_NULL_HANDLE};
+  bool encodeSrgbOutput{false};
 };
 
 [[nodiscard]] bool hasBimSectionClipCapFramePassGeometry(

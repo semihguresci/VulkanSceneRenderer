@@ -2,6 +2,8 @@
 
 #include "Container/renderer/bim/BimSectionCapBuilder.h"
 
+#include <glm/gtc/color_space.hpp>
+
 #include <array>
 
 namespace container::renderer {
@@ -81,13 +83,17 @@ hasRequiredInputs(const BimSectionClipCapPassRecordInputs &inputs) {
 [[nodiscard]] bool drawStyledRouteCommands(
     VkCommandBuffer cmd, VkPipelineLayout wireframeLayout,
     const DebugOverlayRenderer &debugOverlay,
-    const BimSectionClipCapPassRoute &route, WireframePushConstants &pc) {
+    const BimSectionClipCapPassRoute &route, WireframePushConstants &pc,
+    bool encodeSrgbOutput) {
+  const auto outputColor = [encodeSrgbOutput](const glm::vec3 &color) {
+    return encodeSrgbOutput ? glm::convertLinearToSRGB(color, 2.4f) : color;
+  };
   if (!hasPerCommandStyles(route)) {
     if (route.markerCommandsOnly) {
       return false;
     }
     debugOverlay.drawWireframe(cmd, wireframeLayout, *route.commands,
-                               route.color, route.opacity,
+                               outputColor(route.color), route.opacity,
                                route.drawLineWidth, pc);
     return true;
   }
@@ -104,7 +110,7 @@ hasRequiredInputs(const BimSectionClipCapPassRecordInputs &inputs) {
     commandBatch.clear();
     commandBatch.push_back((*route.commands)[commandIndex]);
     debugOverlay.drawWireframe(cmd, wireframeLayout, commandBatch,
-                               routeStyleColor(route, style),
+                               outputColor(routeStyleColor(route, style)),
                                routeStyleOpacity(route, style),
                                routeStyleLineWidth(route, style), pc);
     recorded = true;
@@ -173,7 +179,8 @@ bool recordBimSectionClipCapPassCommands(
       vkCmdSetLineWidth(cmd, route.rasterLineWidth);
     }
     const bool routeRecorded = drawStyledRouteCommands(
-        cmd, inputs.wireframeLayout, *inputs.debugOverlay, route, pc);
+        cmd, inputs.wireframeLayout, *inputs.debugOverlay, route, pc,
+        inputs.encodeSrgbOutput);
     if (route.resetRasterLineWidth) {
       vkCmdSetLineWidth(cmd, 1.0f);
     }
@@ -205,7 +212,8 @@ bool recordBimSectionClipCapFramePassCommands(
             .indexType = inputs.geometry.indexType,
             .pushConstants = inputs.pushConstants,
             .debugOverlay = inputs.debugOverlay,
-            .oitDescriptorSet = inputs.oitDescriptorSet});
+            .oitDescriptorSet = inputs.oitDescriptorSet,
+            .encodeSrgbOutput = inputs.encodeSrgbOutput});
 }
 
 } // namespace container::renderer

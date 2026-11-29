@@ -195,6 +195,10 @@ void recordBimPresentationFloorPlan(VkCommandBuffer cmd, const FrameRecordParams
                                     VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
                                     bool resolvedDepthAvailable = false);
 
+[[nodiscard]] bool hasReferenceBimSectionOverlays(const FrameRecordParams &p);
+void recordReferenceBimSectionOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
+                                       VkExtent2D extent, const DebugOverlayRenderer *debugOverlay);
+
 void recordBimXrayClashOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,
                                VkExtent2D extent, const DebugOverlayRenderer *debugOverlay);
 
