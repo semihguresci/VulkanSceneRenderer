@@ -1,6 +1,7 @@
 #include "Container/renderer/scene/SceneController.h"
 #include "Container/app/AppConfig.h"
 #include "Container/ecs/World.h"
+#include "Container/renderer/picking/PickClip.h"
 #include "Container/renderer/scene/ScenePrimitives.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/GeometryUploadBatch.h"
@@ -1862,9 +1863,10 @@ uint32_t SceneController::pickRenderableNode(
     double cursorX,
     double cursorY,
     bool sectionPlaneEnabled,
-    glm::vec4 sectionPlane) const {
+    glm::vec4 sectionPlane,
+    const container::gpu::SceneClipState& boxClip) const {
   return pickRenderableNodeHit(cameraData, viewportExtent, cursorX, cursorY,
-                               sectionPlaneEnabled, sectionPlane)
+                               sectionPlaneEnabled, sectionPlane, boxClip)
       .nodeIndex;
 }
 
@@ -1874,10 +1876,11 @@ SceneNodePickHit SceneController::pickRenderableNodeHit(
     double cursorX,
     double cursorY,
     bool sectionPlaneEnabled,
-    glm::vec4 sectionPlane) const {
+    glm::vec4 sectionPlane,
+    const container::gpu::SceneClipState& boxClip) const {
   return pickRenderableNodeHitForDraws(cameraData, viewportExtent, cursorX,
-                                       cursorY, true, true,
-                                       sectionPlaneEnabled, sectionPlane);
+                                       cursorY, true, true, sectionPlaneEnabled,
+                                       sectionPlane, boxClip);
 }
 
 SceneNodePickHit SceneController::pickTransparentRenderableNodeHit(
@@ -1886,10 +1889,11 @@ SceneNodePickHit SceneController::pickTransparentRenderableNodeHit(
     double cursorX,
     double cursorY,
     bool sectionPlaneEnabled,
-    glm::vec4 sectionPlane) const {
+    glm::vec4 sectionPlane,
+    const container::gpu::SceneClipState& boxClip) const {
   return pickRenderableNodeHitForDraws(cameraData, viewportExtent, cursorX,
-                                       cursorY, false, true,
-                                       sectionPlaneEnabled, sectionPlane);
+                                       cursorY, false, true, sectionPlaneEnabled,
+                                       sectionPlane, boxClip);
 }
 
 SceneNodePickHit SceneController::pickRenderableNodeHitForDraws(
@@ -1900,7 +1904,8 @@ SceneNodePickHit SceneController::pickRenderableNodeHitForDraws(
     bool includeOpaque,
     bool includeTransparent,
     bool sectionPlaneEnabled,
-    glm::vec4 sectionPlane) const {
+    glm::vec4 sectionPlane,
+    const container::gpu::SceneClipState& boxClip) const {
   if (objectData_.empty()) {
     return {};
   }
@@ -1973,8 +1978,8 @@ SceneNodePickHit SceneController::pickRenderableNodeHitForDraws(
               hitDistance < nearest.distance) {
             const glm::vec3 hitPosition =
                 ray.origin + ray.direction * hitDistance;
-            if (sectionPlaneClips(hitPosition, sectionPlaneEnabled,
-                                  sectionPlane)) {
+            if (sectionPlaneClips(hitPosition, sectionPlaneEnabled, sectionPlane) ||
+                boxClipPlanesClip(hitPosition, boxClip)) {
               continue;
             }
             nearest.nodeIndex = nodeIndex;

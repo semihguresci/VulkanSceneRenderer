@@ -38,7 +38,12 @@
       "acquireOutOfDate": {"type": "boolean"}, "presentSuboptimal": {"type": "boolean"},
       "samples": {"enum": [1, 2, 4, 8]}, "exposure": {"type": "number", "minimum": 0},
       "volumetricFogMode": {"enum": ["off", "low", "high", "transmittance", "scattering", "froxels"]},
-      "depthProbe": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0, "maximum": 16384}},
+      "depthProbe": {"$ref": "#/$defs/viewportPixel"},
+      "viewportPointer": {"type": "object", "additionalProperties": false, "required": ["action", "pixel"],
+        "properties": {
+          "action": {"enum": ["select", "hover"]},
+          "pixel": {"$ref": "#/$defs/viewportPixel"}
+        }},
       "resize": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 1, "maximum": 16384}},
       "swapchainFormat": {"enum": ["bgra8-srgb", "rgba8-srgb", "bgra8-unorm", "rgba8-unorm"], "description": "Request a supported SDR swapchain image format"},
       "technique": {"enum": ["forward-raster", "deferred-raster", "path-tracing"]}, "reload": {"type": "string"},
@@ -106,6 +111,13 @@
       "ddgiIntensity": {"type": "number", "minimum": 0, "maximum": 10000, "description": "Set the DDGI output multiplier on the named frame"},
       "ddgiFitProbes": {"type": "integer", "minimum": 27, "maximum": 4294967295, "description": "Queue a one-shot scene fit through the DDGI control path; does not enable GI"},
       "sectionPlane": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
+      "bimBoxClip": {"type": "object", "additionalProperties": false,
+        "description": "Set the viewport Box clip until the next bimBoxClip event. Bounds are world coordinates and are ordered per axis. Set enabled false to disable clipping.",
+        "required": ["enabled", "invert", "min", "max"],
+        "properties": {
+          "enabled": {"type": "boolean"}, "invert": {"type": "boolean"},
+          "min": {"$ref": "#/$defs/vec3"}, "max": {"$ref": "#/$defs/vec3"}
+        }},
       "physicsAttach": {"enum": ["", "static", "kinematic", "dynamic"], "description": "Attach or replace a box on physicsNode or selected BIM/USD product; empty is inert"},
       "physicsAction": {"enum": ["", "play", "pause", "step", "reset", "clear", "detach"], "description": "One-shot physics action after attachment and settled model changes; empty is inert"},
       "physicsNode": {"type": "integer", "minimum": 0, "maximum": 4294967295, "description": "Explicit primary scene-node attachment/detach target, otherwise use current auxiliary selection"},
@@ -588,6 +600,7 @@
       "items": false
     },
     "frame": {"type": "integer", "minimum": 1, "maximum": 10000},
+    "viewportPixel": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0, "maximum": 16384}},
     "vec3": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
     "translations": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["frame", "translation"], "properties": {"frame": {"$ref": "#/$defs/frame"}, "translation": {"$ref": "#/$defs/vec3"}}}},
     "bodySettings": {"type": "object", "additionalProperties": false, "properties": {"mass": {"type": "number", "exclusiveMinimum": 0}, "friction": {"type": "number", "minimum": 0}, "restitution": {"type": "number", "minimum": 0, "maximum": 1}, "gravityFactor": {"type": "number"}, "useCCD": {"type": "boolean"}, "linearVelocity": {"$ref": "#/$defs/vec3"}, "angularVelocity": {"$ref": "#/$defs/vec3"}}},

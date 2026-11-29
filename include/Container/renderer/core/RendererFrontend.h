@@ -354,6 +354,7 @@ private:
   effectiveBimFloorPlanSettings() const;
   [[nodiscard]] std::string_view effectiveBimStoreyFilter() const;
   [[nodiscard]] bool effectiveSectionPlaneEquation(glm::vec4 &plane) const;
+  [[nodiscard]] container::gpu::SceneClipState effectiveSceneBoxClip() const;
   void appendBimFloorPlanTelemetry(
       nlohmann::json &json, const FrameRecordParams *frame = nullptr) const;
   void appendRecordedBimFloorPlanTelemetry(nlohmann::json &json) const;
@@ -377,6 +378,7 @@ private:
   float temporalFrameMilliseconds_{1000.0f / 60.0f};
   float pendingFsrFrameMilliseconds_{};
   std::optional<glm::vec4> captureSectionPlane_{};
+  std::optional<container::gpu::SceneClipState> captureBoxClip_{};
   std::optional<uint32_t> captureBimHiddenObject_{};
   std::optional<int> captureBimLodBias_{};
   std::optional<uint32_t> pendingDdgiSceneFit_{};
@@ -891,6 +893,8 @@ private:
     bool bimCurvesVisible{true};
     bool sectionPlaneEnabled{false};
     glm::vec4 sectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
+    container::gpu::SceneClipState boxClip{};
+    bool refreshWithBoxClipReadback{false};
     container::gpu::CameraData cameraData{};
   };
   HoverPickCache hoverPickCache_{};
@@ -1062,6 +1066,7 @@ private:
     uint64_t bimObjectDataRevision{0};
     bool sectionPlaneEnabled{false};
     glm::vec4 sectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
+    container::gpu::SceneClipState boxClip{};
     bool bimTypeFilterEnabled{false};
     std::string bimFilterType{};
     bool bimStoreyFilterEnabled{false};

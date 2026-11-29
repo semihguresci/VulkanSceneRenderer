@@ -355,21 +355,24 @@ class SceneController {
       double cursorX,
       double cursorY,
       bool sectionPlaneEnabled = false,
-      glm::vec4 sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f}) const;
+      glm::vec4 sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f},
+      const container::gpu::SceneClipState& boxClip = {}) const;
   [[nodiscard]] SceneNodePickHit pickRenderableNodeHit(
       const container::gpu::CameraData& cameraData,
       VkExtent2D viewportExtent,
       double cursorX,
       double cursorY,
       bool sectionPlaneEnabled = false,
-      glm::vec4 sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f}) const;
+      glm::vec4 sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f},
+      const container::gpu::SceneClipState& boxClip = {}) const;
   [[nodiscard]] SceneNodePickHit pickTransparentRenderableNodeHit(
       const container::gpu::CameraData& cameraData,
       VkExtent2D viewportExtent,
       double cursorX,
       double cursorY,
       bool sectionPlaneEnabled = false,
-      glm::vec4 sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f}) const;
+      glm::vec4 sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f},
+      const container::gpu::SceneClipState& boxClip = {}) const;
   [[nodiscard]] uint32_t nodeIndexForObject(uint32_t objectIndex) const;
   [[nodiscard]] SceneNodeWorldBounds nodeWorldBounds(uint32_t nodeIndex) const;
   void collectDrawCommandsForNode(uint32_t nodeIndex,
@@ -475,7 +478,8 @@ class SceneController {
       bool includeOpaque,
       bool includeTransparent,
       bool sectionPlaneEnabled,
-      glm::vec4 sectionPlane) const;
+      glm::vec4 sectionPlane,
+      const container::gpu::SceneClipState& boxClip) const;
 
   std::shared_ptr<container::gpu::VulkanDevice>  device_;
   container::gpu::AllocationManager&             allocationManager_;

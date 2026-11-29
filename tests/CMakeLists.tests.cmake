@@ -1329,6 +1329,14 @@ set_tests_properties(bim_section_picking_gpu_regression PROPERTIES
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 390
     LABELS "bim;requires-vulkan;requires-display;visual-regression")
 
+add_test(NAME bim_box_clip_picking_gpu_regression
+    COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/bim_section_picking_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+            --output "${TEST_RESULTS_DIR}/bim-box-clip-picking" --managed-output --box-only)
+set_tests_properties(bim_box_clip_picking_gpu_regression PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 390
+    LABELS "bim;requires-vulkan;requires-display;visual-regression")
+
 add_test(NAME oit_dense_overlap_gpu_regression
     COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/oit_dense_overlap_runtime_regression.py"
             --renderer "$<TARGET_FILE:VulkanSceneRenderer>"

@@ -15,6 +15,7 @@
 #include "Container/renderer/bim/BimMetadataCatalog.h"
 #include "Container/renderer/bim/BimMetadataIndex.h"
 #include "Container/renderer/bim/BimStatisticsCache.h"
+#include "Container/renderer/picking/PickClip.h"
 #include "Container/renderer/scene/SceneController.h"
 #include "Container/robotics/BimSensorLabels.h"
 #include "Container/utility/AllocationManager.h"
@@ -2824,30 +2825,33 @@ const BimDrawLists &BimManager::filteredDrawLists(const BimDrawFilter &filter) {
 BimPickHit BimManager::pickRenderableObject(
     const container::gpu::CameraData &cameraData, VkExtent2D viewportExtent,
     double cursorX, double cursorY, bool sectionPlaneEnabled,
-    glm::vec4 sectionPlane, bool skipNativeCurveStrokes) const {
+    glm::vec4 sectionPlane, bool skipNativeCurveStrokes,
+    const container::gpu::SceneClipState &boxClip) const {
   return pickRenderableObjectForDraws(cameraData, viewportExtent, cursorX,
                                       cursorY, true, true, sectionPlaneEnabled,
-                                      sectionPlane, skipNativeCurveStrokes);
+                                      sectionPlane, skipNativeCurveStrokes, nullptr,
+                                      boxClip);
 }
 
 BimPickHit BimManager::pickNativeCurveStroke(
     const container::gpu::CameraData &cameraData, VkExtent2D viewportExtent,
     double cursorX, double cursorY, const BimDrawFilter &filter,
-    bool sectionPlaneEnabled, glm::vec4 sectionPlane) const {
+    bool sectionPlaneEnabled, glm::vec4 sectionPlane,
+    const container::gpu::SceneClipState &boxClip) const {
   if (!hasDrawCommands(nativeCurveStrokeDrawLists_))
     return {};
   return pickRenderableObjectForDraws(cameraData, viewportExtent, cursorX,
                                       cursorY, true, true, sectionPlaneEnabled,
-                                      sectionPlane, false, &filter);
+                                      sectionPlane, false, &filter, boxClip);
 }
 
 BimPickHit BimManager::pickTransparentRenderableObject(
     const container::gpu::CameraData &cameraData, VkExtent2D viewportExtent,
     double cursorX, double cursorY, bool sectionPlaneEnabled,
-    glm::vec4 sectionPlane) const {
+    glm::vec4 sectionPlane, const container::gpu::SceneClipState &boxClip) const {
   return pickRenderableObjectForDraws(cameraData, viewportExtent, cursorX,
                                       cursorY, false, true, sectionPlaneEnabled,
-                                      sectionPlane);
+                                      sectionPlane, false, nullptr, boxClip);
 }
 
 BimPickHit BimManager::pickRenderableObjectForDraws(
@@ -2855,7 +2859,8 @@ BimPickHit BimManager::pickRenderableObjectForDraws(
     double cursorX, double cursorY, bool includeOpaque, bool includeTransparent,
     bool sectionPlaneEnabled, glm::vec4 sectionPlane,
     bool skipNativeCurveStrokes,
-    const BimDrawFilter *nativeCurveStrokeFilter) const {
+    const BimDrawFilter *nativeCurveStrokeFilter,
+    const container::gpu::SceneClipState &boxClip) const {
   if (objectData_.empty() || vertices_.empty() || indices_.empty()) {
     return {};
   }
@@ -2865,6 +2870,9 @@ BimPickHit BimManager::pickRenderableObjectForDraws(
     return {};
   }
 
+  // The renderer suppresses section caps when box clipping is inverted.
+  const bool allowSectionCap = !nativeCurveStrokeFilter && sectionPlaneEnabled &&
+      (boxClip.boxClipEnabled == 0u || boxClip.boxClipInvert == 0u);
   BimPickHit nearest{};
   auto testDrawCommands = [&](const std::vector<DrawCommand> &commands,
                               TriangleCullMode cullMode) {
@@ -2908,13 +2916,14 @@ BimPickHit BimManager::pickRenderableObjectForDraws(
         glm::vec3 sectionCapHitPosition{0.0f};
         bool sectionCapCandidate = false;
         bool sectionCapCrossesObject = false;
-        if (!nativeCurveStrokeFilter && sectionPlaneEnabled && metadata &&
+        if (allowSectionCap && metadata &&
             intersectRaySectionPlane(ray, sectionPlane,
                                      sectionCapHitDistance) &&
             sectionCapHitDistance < nearest.distance) {
           sectionCapHitPosition =
               ray.origin + ray.direction * sectionCapHitDistance;
           sectionCapCandidate =
+              !boxClipPlanesClip(sectionCapHitPosition, boxClip) &&
               insideSectionCapBounds(sectionCapHitPosition, metadata->bounds);
         }
 
@@ -2950,8 +2959,8 @@ BimPickHit BimManager::pickRenderableObjectForDraws(
               hitDistance < nearest.distance) {
             const glm::vec3 hitPosition =
                 ray.origin + ray.direction * hitDistance;
-            if (sectionPlaneClips(hitPosition, sectionPlaneEnabled,
-                                  sectionPlane)) {
+            if (sectionPlaneClips(hitPosition, sectionPlaneEnabled, sectionPlane) ||
+                boxClipPlanesClip(hitPosition, boxClip)) {
               continue;
             }
             nearest.objectIndex = objectIndex;

@@ -1,3 +1,4 @@
+#include "Container/renderer/picking/PickClip.h"
 #include "Container/renderer/picking/TransparentPickPassRecorder.h"
 
 #include "Container/renderer/scene/DrawCommand.h"
@@ -10,6 +11,7 @@
 namespace {
 
 using container::gpu::BindlessPushConstants;
+using container::gpu::SceneClipState;
 using container::renderer::BimSurfaceDrawRouteKind;
 using container::renderer::BimSurfacePassPlan;
 using container::renderer::DebugOverlayRenderer;
@@ -17,6 +19,7 @@ using container::renderer::DrawCommand;
 using container::renderer::SceneTransparentDrawPipeline;
 using container::renderer::SceneTransparentDrawPlan;
 using container::renderer::TransparentPickPassRecordInputs;
+using container::renderer::boxClipPlanesClip;
 using container::renderer::recordTransparentPickPassCommands;
 
 template <typename Handle> Handle fakeHandle(uintptr_t value) {
@@ -46,7 +49,45 @@ void makeBimGeometryReady(TransparentPickPassRecordInputs &inputs) {
   inputs.bim.indexSlice.buffer = fakeHandle<VkBuffer>(0x7);
 }
 
+SceneClipState unitPickBox() {
+  return {.boxClipEnabled = 1u,
+          .boxClipPlaneCount = 6u,
+          .boxClipPlanes = {{ 1.0f,  0.0f,  0.0f, 1.0f},
+                            {-1.0f,  0.0f,  0.0f, 1.0f},
+                            { 0.0f,  1.0f,  0.0f, 1.0f},
+                            { 0.0f, -1.0f,  0.0f, 1.0f},
+                            { 0.0f,  0.0f,  1.0f, 1.0f},
+                            { 0.0f,  0.0f, -1.0f, 1.0f}}};
+}
+
 } // namespace
+
+TEST(PickClipTests, BoxKeepsFacesAndRejectsOutsideOnEachAxis) {
+  const auto box = unitPickBox();
+  EXPECT_FALSE(boxClipPlanesClip({0.0f, 0.0f, 0.0f}, box));
+  for (int axis = 0; axis < 3; ++axis) {
+    glm::vec3 position{0.0f};
+    for (const float sign : {-1.0f, 1.0f}) {
+      position[axis] = sign;
+      EXPECT_FALSE(boxClipPlanesClip(position, box));
+      position[axis] = 1.01f * sign;
+      EXPECT_TRUE(boxClipPlanesClip(position, box));
+    }
+  }
+}
+
+TEST(PickClipTests, InvertedBoxRejectsInteriorAndBoundaryUntilDisabled) {
+  auto box = unitPickBox();
+  box.boxClipInvert = 1u;
+  EXPECT_TRUE(boxClipPlanesClip({0.0f, 0.0f, 0.0f}, box));
+  EXPECT_TRUE(boxClipPlanesClip({-1.0f, 0.0f, 0.0f}, box));
+  EXPECT_TRUE(boxClipPlanesClip({1.0f, 1.0f, 1.0f}, box));
+  EXPECT_FALSE(boxClipPlanesClip({1.01f, 1.0f, 1.0f}, box));
+
+  box.boxClipEnabled = 0u;
+  EXPECT_FALSE(boxClipPlanesClip({0.0f, 0.0f, 0.0f}, box));
+  EXPECT_FALSE(boxClipPlanesClip({1.0f, 1.0f, 1.0f}, box));
+}
 
 TEST(TransparentPickPassRecorderTests, EmptyInputsReturnFalse) {
   EXPECT_FALSE(recordTransparentPickPassCommands(VK_NULL_HANDLE, {}));
