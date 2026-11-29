@@ -13,6 +13,7 @@
 #include <Container/renderer/bim/MeasurementRegionClip.h>
 #include <Container/renderer/bim/MeasurementRegionVolume.h>
 #include <Container/renderer/bim/ViewportMeasurementAngle.h>
+#include <Container/renderer/bim/ViewportMeasurementCircle.h>
 #include <Container/renderer/bim/ViewportMeasurementUnits.h>
 #include <Container/renderer/scene/SceneController.h>
 #include <Container/renderer/scene/ScenePrimitives.h>
@@ -1220,6 +1221,119 @@ TEST_F(SceneControllerGenerationGpu, PairedIfcGltfReviewUsesEquivalentPhysicalGe
       return bim.measurementSurfaceTriangles(occurrence);
     }, *ifcMetresPerUnit);
   }
+}
+
+TEST_F(SceneControllerGenerationGpu, FitsTiltedCircularRimsOnRepeatedIfcAndGltfOccurrences) {
+  const auto fixtures = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
+      "fixtures" / "measurement";
+  ASSERT_NO_FATAL_FAILURE(loadPath(fixtures / "tilted-rims-metres.gltf"));
+  constexpr double importScale = 2.0;
+  BimManager bim(device, *allocation, *pipelines);
+  bim.loadModel((fixtures / "tilted-rims-millimetres.ifc").string(), importScale, *manager);
+  const auto ifcScale = bim.modelMetersPerRendererUnit();
+  ASSERT_TRUE(ifcScale);
+  ASSERT_NEAR(*ifcScale, 0.5, 1e-7);
+
+  const glm::dvec3 normal(0.0, -0.5, std::sqrt(3.0) / 2.0);
+  const glm::dvec3 tangent(0.0, normal.z, -normal.y);
+  constexpr VkExtent2D framebuffer{720, 560};
+  const glm::dvec2 viewport(framebuffer.width, framebuffer.height);
+  CameraData camera{};
+  camera.viewProj = container::math::orthoRH_ReverseZ(-0.18f, 0.18f, -0.14f, 0.14f, 0.01f, 1.0f) *
+      glm::lookAt(glm::vec3(normal * 0.5), glm::vec3(0.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+  const glm::dmat4 viewProjection(camera.viewProj);
+
+  struct Pick {
+    MeasurementSurfaceHit hit;
+    uint32_t occurrence;
+  };
+  const auto pickScene = [&](glm::dvec2 pixel) -> std::optional<Pick> {
+    MeasurementSurfaceHit hit;
+    const auto draw = controller->pickMeasurementSurface(camera, framebuffer, pixel.x, pixel.y,
+        false, glm::vec4(0.0f), {}, std::nullopt, hit);
+    if (!draw.hit) return std::nullopt;
+    return Pick{hit, controller->measurementSurfaceOccurrenceForNode(draw.nodeIndex)};
+  };
+  const auto pickBim = [&](glm::dvec2 pixel) -> std::optional<Pick> {
+    MeasurementSurfaceHit hit;
+    const auto draw = bim.pickMeasurementSurface(camera, framebuffer, pixel.x, pixel.y,
+        false, glm::vec4(0.0f), {}, BimDrawFilter{}, std::nullopt, hit);
+    if (!draw.hit) return std::nullopt;
+    return Pick{hit, bim.measurementSurfaceOccurrenceForObject(draw.objectIndex)};
+  };
+
+  const auto verifyProvider = [&](std::string_view provider, std::array<double, 2> centers,
+                                  double metresPerUnit, const auto& pick, const auto& triangles) {
+    SCOPED_TRACE(provider);
+    std::optional<uint32_t> previous;
+    for (size_t instance = 0; instance < centers.size(); ++instance) {
+      SCOPED_TRACE(instance);
+      const glm::dvec3 center(centers[instance] * importScale, 0.0, 0.0);
+      const auto target = ProjectMeasurementPoint(viewProjection, viewport,
+                                                   center + tangent * (0.0125 * importScale));
+      ASSERT_TRUE(target);
+      const auto hit = pick(target->screenPixels);
+      ASSERT_TRUE(hit);
+      EXPECT_NE(hit->occurrence, UINT32_MAX);
+      EXPECT_NE(previous, hit->occurrence);
+      previous = hit->occurrence;
+      const MeasurementSurfaceTopology topology(triangles(hit->occurrence));
+      const auto patch = topology.pick(hit->hit.firstIndex, MeasurementSurfacePickMode::Patch,
+                                       MeasurementSurfaceFilter::All, 3.0);
+      ASSERT_EQ(patch.size(), 64u);
+      const auto closed = topology.boundaryLoops(patch, 2, 64);
+      ASSERT_FALSE(closed.truncated);
+      ASSERT_EQ(closed.loops.size(), 2u);
+      std::array<double, 2> diameters{};
+      for (size_t i = 0; i < closed.loops.size(); ++i) {
+        std::vector<glm::dvec3> points;
+        for (const auto& corner : closed.loops[i]) {
+          const auto* triangle = topology.triangle(corner.face);
+          ASSERT_TRUE(triangle);
+          ASSERT_LT(corner.corner, 3u);
+          points.push_back(triangle->worldPositions[corner.corner]);
+        }
+        const auto fit = FitViewportMeasurementCircle(points, MeasurementCircleInput::ClosedBoundary);
+        ASSERT_TRUE(fit.valid()) << MeasurementCircleStatusText(fit.status);
+        EXPECT_EQ(fit.sampleCount, 32u);
+        EXPECT_LT(glm::length(fit.center - center), 5e-7);
+        EXPECT_LT(glm::length(fit.axis - normal), 1e-5);
+        EXPECT_LT(fit.radialMaximum * metresPerUnit, 1e-7);
+        diameters[i] = 2.0 * fit.radius * metresPerUnit;
+      }
+      std::ranges::sort(diameters);
+      EXPECT_NEAR(diameters[0], 0.020, 1e-7);
+      EXPECT_NEAR(diameters[1], 0.030, 1e-7);
+
+      const glm::dvec3 horizontal(1.0, 0.0, 0.0);
+      const std::array directions{horizontal, tangent, -horizontal, -tangent};
+      std::array<glm::dvec3, 4> samples;
+      for (size_t i = 0; i < directions.size(); ++i) {
+        const auto pixel = ProjectMeasurementPoint(viewProjection, viewport,
+            center + directions[i] * (0.0108 * importScale));
+        ASSERT_TRUE(pixel);
+        const auto face = pick(pixel->screenPixels);
+        ASSERT_TRUE(face);
+        ASSERT_EQ(face->occurrence, hit->occurrence);
+        const auto snap = ResolveMeasurementSnap(face->hit, MeasurementSnapKind::Vertex,
+                                                  viewProjection, viewport, pixel->screenPixels, 12.0);
+        ASSERT_TRUE(snap);
+        samples[i] = snap->worldPosition;
+      }
+      const auto fit = FitViewportMeasurementCircle(samples);
+      ASSERT_TRUE(fit.valid()) << MeasurementCircleStatusText(fit.status);
+      EXPECT_NEAR(2.0 * fit.radius * metresPerUnit, 0.020, 1e-7);
+      EXPECT_LT(glm::length(fit.center - center), 5e-7);
+      EXPECT_LT(glm::length(fit.axis - normal), 1e-5);
+      const auto record = std::string(provider) + "_instance_" + std::to_string(instance);
+      RecordProperty(record + "_boundary_diameter_mm", std::to_string(diameters[0] * 1000.0));
+      RecordProperty(record + "_rim_points_diameter_mm", std::to_string(2.0 * fit.radius * metresPerUnit * 1000.0));
+    }
+  };
+  verifyProvider("gltf", {-0.06, -0.02}, 1.0 / manager->importScale(), pickScene,
+                 [&](uint32_t occurrence) { return controller->measurementSurfaceTriangles(occurrence); });
+  verifyProvider("ifc", {0.02, 0.06}, *ifcScale, pickBim,
+                 [&](uint32_t occurrence) { return bim.measurementSurfaceTriangles(occurrence); });
 }
 
 TEST_F(SceneControllerGenerationGpu, BimSurfaceSelectionUsesInstalledIfcFaceIdsAndPlacements) {

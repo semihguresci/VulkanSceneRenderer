@@ -244,6 +244,21 @@ $env:CONTAINER_RUN_GPU_SCENE_CONTROLLER = '1'
   --gtest_output=xml:out/measurement-review/geometry.xml
 ```
 
+The circular feature fixture has a tilted 20 mm inner rim and a 30 mm outer
+rim. The native check uses repeated mesh instances in metre glTF and mapped
+occurrences in millimetre IFC. For each occurrence, it fits both the selected
+mesh boundary and picked rim points. The Windows Release regression also
+saves the source-bound circle measurements and reopens them to check their fit
+quality and source identities.
+
+```powershell
+& (Join-Path $measurementBuild 'tests/scene_controller_generation_gpu_tests.exe') `
+  --gtest_filter=SceneControllerGenerationGpu.FitsTiltedCircularRimsOnRepeatedIfcAndGltfOccurrences `
+  --gtest_output=xml:out/measurement-review/circles.xml
+python tests/validation/circle_measurement_windows_runtime_regression.py `
+  --build-dir $measurementBuild --output-dir out/measurement-review/circles
+```
+
 Run the project check from the Visual Studio developer shell used for the Ninja
 Release build. It saves geometry-bound IFC and glTF rulers, moves the project,
 relinks a byte-identical IFC, and interrupts a hidden test editor just before

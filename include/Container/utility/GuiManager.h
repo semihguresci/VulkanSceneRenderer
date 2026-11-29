@@ -47,6 +47,7 @@
 #include "Container/renderer/bim/MeasurementSurfaceSelection.h"
 #include "Container/renderer/bim/MeasurementSurfaceTopology.h"
 #include "Container/renderer/bim/ViewportMeasurementAngle.h"
+#include "Container/renderer/bim/ViewportMeasurementCircle.h"
 #include "Container/renderer/bim/ViewportMeasurementUnits.h"
 #include "Container/renderer/lighting/EditableLight.h"
 #include "Container/renderer/temporal/TemporalState.h"
@@ -155,7 +156,15 @@ struct MeasurementCandidate {
 };
 
 using SurfaceSelectionOperation = container::renderer::MeasurementSurfaceOperation;
-enum class SurfaceSelectionAction { Grow, Shrink, Clear, Undo, ApplyBox, FitBox, MeasureBox };
+enum class SurfaceSelectionAction { Grow, Shrink, Clear, Undo, ApplyBox, FitBox, MeasureBox, FitCircleBoundaries };
+
+struct MeasurementCircleBoundary {
+  std::string label;
+  renderer::ViewportMeasurementCircle fit;
+  std::vector<glm::dvec3> samples;
+  std::optional<util::ReviewMeasurement> annotation;
+  renderer::MeasurementScale scale{};
+};
 
 struct SurfaceMeasurementAnnotationRequest {
   container::util::ReviewMeasurementKind kind{};
@@ -1198,6 +1207,8 @@ public:
   [[nodiscard]] std::optional<uint32_t> consumeSurfaceAnnotationSelectionRequest();
   void cancelSurfaceAnnotationRebind();
   void setSurfaceSelectionSummary(SurfaceSelectionSummary summary);
+  void setMeasurementCircleBoundaries(std::vector<MeasurementCircleBoundary> boundaries, std::string diagnostic = {});
+  [[nodiscard]] std::optional<double> measurementDeclaredScale() const { return declaredMeasurementScale_; }
   void setMeasurementRegionBox(container::renderer::MeasurementRegionBox box);
   void setMeasurementBoxResult(MeasurementBoxSummary summary);
   void invalidateMeasurementBoxResult();
@@ -1803,7 +1814,7 @@ private:
   void drawRendererDiagnosticsLogs();
   [[nodiscard]] std::string buildRendererDiagnosticsReportLogs() const;
   enum class MeasurementMode {
-    TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, SurfaceSelection, PlanarArea
+    TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, SurfaceSelection, PlanarArea, Circle
   };
   struct MeasurementAnchor;
   struct SavedMeasurement;
@@ -1819,6 +1830,9 @@ private:
   enum class MeasurementFocus { None, AppendCoordinates, EditCoordinates, Finish, Annotation };
   void focusMeasurementItem(MeasurementFocus target);
   void drawSurfaceSelectionControls(bool active);
+  void drawMeasurementCircleBoundaries();
+  void beginCircleBoundaryRebind(const util::ReviewMeasurement &record);
+  [[nodiscard]] renderer::ViewportMeasurementCircle measureDraftCircle() const;
   void beginSurfaceAnnotationRebind(const container::util::ReviewMeasurement& record);
   void drawSurfaceAnnotationButton(container::util::ReviewMeasurementKind kind, const char* label);
   void drawSurfaceAreaValues(const container::renderer::MeasurementScale &scale);
@@ -2268,6 +2282,7 @@ private:
   std::optional<ViewportTool> measurementToolChange_{};
   container::renderer::MeasurementSnapKind measureSnapMode_{
       container::renderer::MeasurementSnapKind::HitPoint};
+  renderer::MeasurementSnapKind measurementCircleSnapMode_{renderer::MeasurementSnapKind::Vertex};
   float measureSnapRadiusPixels_{12.0f};
   std::optional<double> measurementSceneScale_{};
   std::optional<double> declaredMeasurementScale_{};
@@ -2276,6 +2291,11 @@ private:
   MeasurementMode measurementMode_{MeasurementMode::TwoPoint};
   SurfaceSelectionControls surfaceSelectionControls_{};
   SurfaceSelectionSummary surfaceSelectionSummary_{};
+  std::vector<MeasurementCircleBoundary> measurementCircleBoundaries_;
+  std::string measurementCircleBoundaryDiagnostic_;
+  size_t selectedMeasurementCircleBoundary_{};
+  std::optional<double> measurementCircleBoundaryDeclaredScale_;
+  std::optional<uint32_t> circleBoundaryRebindId_;
   std::optional<MeasurementBoxSummary> measurementBoxSummary_{};
   bool measurementBoxResultStale_{};
   std::optional<SurfaceSelectionAction> surfaceSelectionAction_{};

@@ -37,7 +37,7 @@ PROJECT_HOOK = r'''
     try {
       using ProjectCommand = ui::ReviewProjectCommand;
       using RecoveryCommand = ui::ReviewRecoveryCommand;
-      if (action == "pick-ruler") {
+      if (action == "pick-measurement") {
         const auto ext = svc_.swapChainManager.extent();
         for (const auto& coordinates : probe.at("positions")) {
           const auto values = coordinates.get<std::array<double, 3>>();
@@ -46,7 +46,7 @@ PROJECT_HOOK = r'''
           if (!projected) throw std::runtime_error("Test endpoint is outside the viewport");
           updateMeasurementAtCursor(projected->screenPixels.x, projected->screenPixels.y, true);
         }
-        if (!gui.finishMeasurement()) throw std::runtime_error("Test could not finish its ruler");
+        if (!gui.finishMeasurement()) throw std::runtime_error("Test could not finish the measurement");
         auto records = gui.measurementAnnotations();
         auto& measurement = records.back();
         measurement.name = probe.at("name").get<std::string>();
@@ -135,23 +135,32 @@ CRASH_BARRIER = r'''
 '''
 
 
-def build_probe(build, work):
+def release_ninja(build):
     cache = (build / 'CMakeCache.txt').read_text(encoding='utf-8')
     if 'CMAKE_BUILD_TYPE:STRING=Release' not in cache:
         raise RuntimeError('This check requires a Ninja Release build')
-    ninja = re.search(r'^CMAKE_MAKE_PROGRAM:FILEPATH=(.+)$', cache, re.M)[1]
-    renderer = 'src/renderer/core/'
+    return re.search(r'^CMAKE_MAKE_PROGRAM:FILEPATH=(.+)$', cache, re.M)[1]
+
+
+def compile_project_probe(ninja, build, work):
+    project = REPO / 'src/renderer/core/RendererFrontendReviewProject.cpp'
     target = 'src/CMakeFiles/VulkanSceneRenderer_renderer.dir/renderer/core/'
-    project = REPO / renderer / 'RendererFrontendReviewProject.cpp'
-    recovery = REPO / renderer / 'RendererFrontendReviewRecovery.cpp'
-    store = REPO / 'src/utility/ReviewProjectRecovery.cpp'
-    include = '#include "' + PROBE_HEADER.as_posix() + '"\n'
-    project_text = include + '#include "Container/renderer/bim/BimMeasurementSnapping.h"\n' + \
+    project_text = '#include "' + PROBE_HEADER.as_posix() + '"\n' + \
+        '#include "Container/renderer/bim/BimMeasurementSnapping.h"\n' + \
         '#include <fstream>\n#include <GLFW/glfw3.h>\n' + project.read_text(encoding='utf-8')
     project_text = replace_once(project_text, '  processReviewRecoveryUi();',
                                 PROJECT_HOOK + '  processReviewRecoveryUi();')
     project_text = replace_once(project_text, '  const auto request = gui.consumeReviewProjectRequest();',
         '  const auto request = projectRequest ? std::move(projectRequest) : gui.consumeReviewProjectRequest();')
+    return compile_copy(ninja, build, work, project, project_text, target + project.name + '.obj')
+
+
+def build_probe(build, work):
+    ninja = release_ninja(build)
+    recovery = REPO / 'src/renderer/core/RendererFrontendReviewRecovery.cpp'
+    store = REPO / 'src/utility/ReviewProjectRecovery.cpp'
+    target = 'src/CMakeFiles/VulkanSceneRenderer_renderer.dir/renderer/core/'
+    include = '#include "' + PROBE_HEADER.as_posix() + '"\n'
     recovery_text = replace_once(include + recovery.read_text(encoding='utf-8'),
         '    if (const auto request = gui.consumeReviewRecoveryRequest()) {',
         '    auto request = std::exchange(review_project_test::recoveryRequest, std::nullopt);\n'
@@ -166,11 +175,15 @@ def build_probe(build, work):
                               'publishTestDescriptor(descriptorPath,')
     store_text = ('#include "Container/utility/AtomicFile.h"\n#include <fstream>\nnamespace container::util {\n' +
                   function + '}\n' + store_text)
-    objects = [compile_copy(ninja, build, work, path, text, object_target) for path, text, object_target in (
-        (project, project_text, target + project.name + '.obj'),
+    objects = [compile_project_probe(ninja, build, work)]
+    objects.extend(compile_copy(ninja, build, work, path, text, object_target) for path, text, object_target in (
         (recovery, recovery_text, target + recovery.name + '.obj'),
         (store, store_text, 'src/CMakeFiles/VulkanSceneRenderer_review_project.dir/utility/' + store.name + '.obj'),
-    )]
+    ))
+    return link_probe(ninja, build, work, objects)
+
+
+def link_probe(ninja, build, work, objects):
     rule = 'CXX_EXECUTABLE_LINKER__VulkanSceneRenderer_Release'
     commands = json.loads(subprocess.check_output([ninja, '-t', 'compdb', '-x', rule], cwd=build, text=True))
     command = next(row['command'] for row in commands if row['output'] == 'VulkanSceneRenderer.exe')
@@ -342,8 +355,8 @@ def exercise(probe, production, work):
                                    '--model', str(primary), '--bim-model', str(bim),
                                    '--camera-position', *map(str, CAMERA), '--camera-target', '4', '1', '-2'])
         author.state('both sources loaded', lambda state: not state['loading'] and state['primary'] and state['bim'])
-        author.command('pick-ruler', name='IFC ruler', positions=[[1, 1, -2], [3, 1, -2]], millimeters=True)
-        author.command('pick-ruler', name='glTF ruler', positions=[[5, 1, -2], [7, 1, -2]], millimeters=False)
+        author.command('pick-measurement', name='IFC ruler', positions=[[1, 1, -2], [3, 1, -2]], millimeters=True)
+        author.command('pick-measurement', name='glTF ruler', positions=[[5, 1, -2], [7, 1, -2]], millimeters=False)
         author.command('section', guid=GUID)
         saved = author.command('save', path=str(initial))
         verify_view(saved['reviewProject'], primary, bim)

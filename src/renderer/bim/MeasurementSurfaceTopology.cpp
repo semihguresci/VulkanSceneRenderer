@@ -7,6 +7,7 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <map>
 #include <numbers>
 #include <tuple>
 #include <unordered_map>
@@ -370,6 +371,86 @@ std::vector<MeasurementSelectedSurfaceFace> MeasurementSurfaceTopology::selected
     selected.push_back(face);
   }
   return selected;
+}
+
+MeasurementSurfaceBoundaryLoops MeasurementSurfaceTopology::boundaryLoops(
+    std::span<const uint32_t> ids, size_t maxLoops, size_t maxVerticesPerLoop) const {
+  const auto faces = selectedTopologyFaces(ids);
+  struct SelectedUse {
+    size_t face;
+    size_t corner;
+    size_t count{1};
+  };
+  MeasurementDisjointSets components(faces.size());
+  std::map<size_t, SelectedUse> uses;
+  for (size_t face = 0; face < faces.size(); ++face) {
+    for (size_t corner = 0; corner < 3; ++corner) {
+      const auto [it, inserted] = uses.try_emplace(faces[face].edgeIds[corner], SelectedUse{face, corner});
+      if (!inserted) {
+        ++it->second.count;
+        components.join(face, it->second.face);
+      }
+    }
+  }
+
+  using Vertex = std::pair<size_t, size_t>; // Selected component and canonical vertex.
+  struct LoopEdge {
+    std::array<Vertex, 2> vertices;
+    std::array<MeasurementSurfaceBoundaryCorner, 2> corners;
+    bool manifold;
+  };
+  struct IncidentEdges {
+    std::array<size_t, 2> edges{};
+    size_t count{};
+  };
+  std::vector<LoopEdge> boundary;
+  std::map<Vertex, IncidentEdges> incidentEdges;
+  for (const auto &[edge, use] : uses) {
+    if (use.count != 1) continue;
+    const auto &face = faces[use.face];
+    const auto component = components.find(use.face);
+    const auto next = NextCorner(use.corner);
+    const std::array vertices{Vertex{component, face.vertexIds[use.corner]},
+                              Vertex{component, face.vertexIds[next]}};
+    for (const auto &vertex : vertices) {
+      auto &incident = incidentEdges[vertex];
+      if (incident.count < incident.edges.size()) incident.edges[incident.count] = boundary.size();
+      ++incident.count;
+    }
+    boundary.push_back({vertices,
+        {MeasurementSurfaceBoundaryCorner{face.id, static_cast<uint8_t>(use.corner)},
+         MeasurementSurfaceBoundaryCorner{face.id, static_cast<uint8_t>(next)}},
+        edges_[edge].faceCount <= 2});
+  }
+
+  MeasurementSurfaceBoundaryLoops result;
+  std::vector<bool> visited(boundary.size());
+  for (size_t first = 0; first < boundary.size(); ++first) {
+    if (visited[first]) continue;
+    const auto start = boundary[first].vertices[0];
+    auto vertex = start;
+    size_t edge = first;
+    size_t vertexCount = 0;
+    std::vector<MeasurementSurfaceBoundaryCorner> loop;
+    while (!visited[edge]) {
+      visited[edge] = true;
+      const auto &current = boundary[edge];
+      if (!current.manifold || incidentEdges.at(vertex).count != 2) break;
+      const size_t endpoint = current.vertices[0] == vertex ? 0u : 1u;
+      if (++vertexCount <= maxVerticesPerLoop) loop.push_back(current.corners[endpoint]);
+      vertex = current.vertices[1u - endpoint];
+      const auto &incident = incidentEdges.at(vertex);
+      if (incident.count != 2) break;
+      edge = incident.edges[incident.edges[0] == edge ? 1u : 0u];
+    }
+    if (edge != first || vertex != start || vertexCount < 3) continue;
+    if (vertexCount > maxVerticesPerLoop || result.loops.size() >= maxLoops) {
+      result.truncated = true;
+    } else {
+      result.loops.push_back(std::move(loop));
+    }
+  }
+  return result;
 }
 
 std::vector<size_t> MeasurementSurfaceTopology::faceIndices(std::span<const uint32_t> ids) const {
