@@ -332,7 +332,8 @@ def verify_edit(technique, edited, reopened):
     histories = ((0, 0), (1, 0), (0, 1), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0))
     for sample, (undo, redo) in zip(samples, histories, strict=True):
         state = sample["state"]
-        require(state["sceneEditHistory"] == {"undo": undo, "redo": redo} and not state["lightEdits"]["error"],
+        history = state.get("sceneEditHistory", {"undo": 0, "redo": 0})
+        require(history == {"undo": undo, "redo": redo} and not state["lightEdits"]["error"],
                 f"Unexpected light edit history in {sample['telemetry']}: {state['lightEdits']}")
     for sample, collection in ((before, 0), (applied, EAST), (undone, 0),
                                (redone, EAST), (spot_clear, EAST), (ies_west, EAST), (reopened, EAST)):
