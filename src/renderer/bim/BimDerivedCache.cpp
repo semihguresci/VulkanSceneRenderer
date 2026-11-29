@@ -18,7 +18,7 @@ namespace {
 using util::DerivedAssetCacheStatus;
 
 constexpr uint32_t kBimDerivedVersion = 1;
-constexpr uint32_t kFloorPlanAlgorithmVersion = 2;
+constexpr uint32_t kFloorPlanAlgorithmVersion = 3;
 constexpr size_t kMaximumPayload = 128u * 1024u * 1024u;
 
 void require(bool valid) {
