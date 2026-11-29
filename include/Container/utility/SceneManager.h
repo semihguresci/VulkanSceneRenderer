@@ -207,6 +207,9 @@ struct SceneBindingsLimits {
 };
 
 class SceneManager {
+  struct LinkedAssetState;
+  using LinkedAssetStatePtr = std::shared_ptr<const LinkedAssetState>;
+
  public:
   class PreparedMergeGeneration;
   class PreparedMaterialGeneration;
@@ -730,7 +733,18 @@ class SceneManager {
   [[nodiscard]] bool isLinkedCameraReadOnly(int32_t authored, int32_t evaluated) const noexcept;
   [[nodiscard]] bool isLinkedResourceReadOnly(const TextureResourceSelection&) const noexcept;
   [[nodiscard]] bool canMakeLinkedAssetEditable(const SceneGraph&, uint32_t graphNode) const noexcept;
-  size_t makeLinkedAssetEditable(const SceneGraph&, uint32_t graphNode);
+  class LinkedAssetDetach {
+   public:
+    [[nodiscard]] explicit operator bool() const noexcept { return bool(after_); }
+
+   private:
+    friend class SceneManager;
+    const SceneManager* owner_{};
+    LinkedAssetStatePtr before_, after_;
+  };
+  [[nodiscard]] LinkedAssetDetach prepareLinkedAssetDetach(
+      const SceneGraph&, uint32_t graphNode) const;
+  bool applyLinkedAssetDetach(const LinkedAssetDetach&, bool detached) noexcept;
   void validateSceneExportDestination(const std::filesystem::path&) const;
   // Return false when live changes need an inline export. Source verification
   // and write failures throw once the manifest-only path is selected.
@@ -1119,8 +1133,6 @@ class SceneManager {
   struct LinkedSceneBaseline;
   std::shared_ptr<const container::geometry::gltf::GltfLinkedCompositionInfo> linkedComposition_;
   std::shared_ptr<const LinkedSceneBaseline> linkedSceneBaseline_;
-  struct LinkedAssetState;
-  using LinkedAssetStatePtr = std::shared_ptr<const LinkedAssetState>;
   LinkedAssetStatePtr linkedAssetState_;
   void initializeLinkedAssetState();
   [[nodiscard]] LinkedAssetStatePtr prepareLinkedMergeOwnership(
@@ -1632,6 +1644,7 @@ class SceneManager::PreparedMergeGeneration {
   uint32_t cloneRoot_{SceneGraph::kInvalidNode};
   uint64_t expectedGenerationEpoch_{}, expectedGeometryRevision_{}, expectedMaterialRevision_{};
   uint64_t expectedMaterialResourceRevision_{};
+  std::weak_ptr<const LinkedAssetState> expectedLinkedAssetState_;
   std::weak_ptr<const container::material::TextureImageOwnership> expectedTextureImageOwnership_;
   std::weak_ptr<const TextureResourceLifecycleGeneration> expectedTextureResourceLifecycle_;
   uint64_t expectedTextureSamplingRevision_{};

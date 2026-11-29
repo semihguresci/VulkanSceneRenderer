@@ -99,6 +99,13 @@ mouse gestures.
 
 Use **Undo (Ctrl+Z)** and **Redo (Ctrl+Y)** at the top of Scene Controls for recorded edits. Hover their buttons to see the action names. Simulation transport and renderer quality settings are separate from scene-edit history.
 
+For a linked asset, right-click a placement or a node inside it and choose
+**Make Editable**. This detaches its shared placement family in one history
+step alongside earlier scene edits. **Undo** restores the read-only links
+for the family, and **Redo** makes the placements editable again. **Save Linked As**
+writes detached content inline and records the external references for linked
+families. **Save As** writes a portable editable copy. [glTF scene export](gltf-scene-export.md#current-scope)
+
 ## Edit materials
 
 Select an object, then click **Material**. For an object/group with several renderable surfaces, choose the intended **Surface** first.

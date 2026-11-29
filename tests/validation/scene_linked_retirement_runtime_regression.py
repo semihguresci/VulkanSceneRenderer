@@ -137,7 +137,7 @@ def main():
             before, detached, deleted, undone, redone = run(renderer, output, primary, f'{technique}-live',
                 technique, 'lit', report['captures'], sequence=live, save=portable, extra=LINKED, require_validation=True)
             for row, (retired, editable, undo, redo) in zip((before, detached, deleted, undone, redone), (
-                    (False, False, 0, 0), (False, True, 0, 0), (True, True, 1, 0), (False, True, 0, 1), (True, True, 1, 0)), strict=True):
+                    (False, False, 0, 0), (False, True, 1, 0), (True, True, 2, 0), (False, True, 1, 1), (True, True, 2, 0)), strict=True):
                 state_check(row['state'], before['state'], retired=retired, detached=editable, undo=undo, redo=redo)
             baseline, unlocked, removed, restored, repeated = (pixels(row['image'])
                 for row in (before, detached, deleted, undone, redone))

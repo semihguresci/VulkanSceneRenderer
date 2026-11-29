@@ -547,15 +547,28 @@ bool RendererFrontend::authorSceneNode(const container::ui::SceneNodeAuthoringRe
       sceneGraph_.isNodeRetired(request.node))
     throw std::invalid_argument("The requested scene node is no longer available. Select it and try again.");
   if (request.action == SceneNodeAuthoringAction::MakeEditable) {
-    if (!subs_.sceneManager || !subs_.sceneManager->canMakeLinkedAssetEditable(sceneGraph_, request.node))
+    if (!subs_.sceneManager)
       throw std::invalid_argument("Choose a linked asset placement or its contents");
-    finishEditGestures();
+    const auto change = subs_.sceneManager->prepareLinkedAssetDetach(sceneGraph_, request.node);
+    if (!change)
+      throw std::invalid_argument("Choose a linked asset placement or its contents");
+
+    const auto publish = [this, graphIdentity = sceneGraph_.identity(), change](bool detached) {
+      if (graphIdentity != sceneGraph_.identity() || !subs_.sceneManager ||
+          !subs_.sceneManager->applyLinkedAssetDetach(change, detached)) return false;
+      resourceCatalogPreview_.reset();
+      return true;
+    };
+    container::util::EditHistory::Command command{
+        "Make linked asset editable",
+        [publish] { return publish(false); },
+        [publish] { return publish(true); }};
+
     ensureSceneEditHistory();
-    if (subs_.ddgiManager) subs_.ddgiManager->synchronizeAsync();
-    if (vkDeviceWaitIdle(svc_.ctx.deviceWrapper->device()) != VK_SUCCESS)
-      throw std::runtime_error("Failed to retire readers before making the linked asset editable");
-    if (subs_.sceneManager->makeLinkedAssetEditable(sceneGraph_, request.node) == 0) return false;
-    sceneEdits_->clear();
+    finishEditGestures();
+    if (!command.redo())
+      throw std::runtime_error("The linked asset ownership changed before detachment");
+    sceneEdits_->recordAppliedPublished(std::move(command));
     return true;
   }
   if (request.action != SceneNodeAuthoringAction::Rename &&

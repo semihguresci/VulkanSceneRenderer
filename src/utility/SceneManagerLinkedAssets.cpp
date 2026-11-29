@@ -3,6 +3,7 @@
 #include <Container/geometry/GltfLinkedAssets.h>
 
 #include <algorithm>
+#include <bitset>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
@@ -52,15 +53,12 @@ uint64_t originBytes(const GltfLinkedCompositionInfo& composition) {
   return bytes;
 }
 
-} // namespace
-
-struct SceneManager::LinkedAssetState {
+struct LinkedAssetOwnership {
   using Origin = std::shared_ptr<const GltfLinkedCompositionInfo>;
   struct Context {
     size_t origin{}, source{}, group{};
     GltfLinkedIndexRange materials, cameras, images, textures, samplers;
     size_t implicitMaterialPrimitive{SIZE_MAX};
-    bool linked{true};
   };
   struct Placement {
     size_t context{};
@@ -80,10 +78,6 @@ struct SceneManager::LinkedAssetState {
     return sizeof(*this) + retainedOriginBytes + origins.capacity() * sizeof(Origin) +
         contexts.capacity() * sizeof(Context) + placements.capacity() * sizeof(Placement) +
         nodes.capacity() * sizeof(Node);
-  }
-
-  [[nodiscard]] bool linked(int32_t placement) const noexcept {
-    return placement >= 0 && contexts[placements[size_t(placement)].context].linked;
   }
 
   [[nodiscard]] const GltfLinkedSourceOwnership& identity(const Context& context) const {
@@ -176,8 +170,26 @@ struct SceneManager::LinkedAssetState {
     if (ownedBytes() > kMaxOwnershipBytes)
       invalidOwnership("retained linked ownership storage budget exceeded");
   }
+};
+
+} // namespace
+
+struct SceneManager::LinkedAssetState {
+  // History snapshots share the immutable placement and resource mapping.
+  // Only the bounded set of detached contexts changes during this command.
+  std::shared_ptr<const LinkedAssetOwnership> ownership;
+  std::bitset<kMaxContexts> detachedContexts;
+
+  [[nodiscard]] bool contextLinked(size_t context) const noexcept {
+    return !detachedContexts[context];
+  }
+
+  [[nodiscard]] bool linked(int32_t placement) const noexcept {
+    return placement >= 0 && contextLinked(ownership->placements[size_t(placement)].context);
+  }
 
   [[nodiscard]] int32_t findPlacement(const SceneGraph& graph, uint32_t id) const noexcept {
+    const auto& nodes = ownership->nodes;
     const auto forSource = [&](const SceneNode& node) {
       if (node.sourceNodeIndex < 0 || size_t(node.sourceNodeIndex) >= nodes.size()) return int32_t(-1);
       const auto& binding = nodes[size_t(node.sourceNodeIndex)];
@@ -194,11 +206,11 @@ struct SceneManager::LinkedAssetState {
 
 void SceneManager::initializeLinkedAssetState() {
   if (!linkedComposition_) return;
-  auto state = std::make_shared<LinkedAssetState>();
   if (linkedComposition_->nodePlacements.size() != gltfModel_.nodes.size())
     invalidOwnership("primary node ownership does not cover the composed scene");
-  state->append(linkedComposition_, gltfModel_, nullptr);
-  linkedAssetState_ = std::move(state);
+  auto ownership = std::make_shared<LinkedAssetOwnership>();
+  ownership->append(linkedComposition_, gltfModel_, nullptr);
+  linkedAssetState_ = std::make_shared<LinkedAssetState>(LinkedAssetState{std::move(ownership), {}});
 }
 
 SceneManager::LinkedAssetStatePtr SceneManager::prepareLinkedMergeOwnership(
@@ -206,28 +218,33 @@ SceneManager::LinkedAssetStatePtr SceneManager::prepareLinkedMergeOwnership(
   if (!incoming.linkedComposition) return linkedAssetState_;
   auto state = linkedAssetState_ ? std::make_shared<LinkedAssetState>(*linkedAssetState_)
                                  : std::make_shared<LinkedAssetState>();
-  state->append(incoming.linkedComposition, plan.model, &plan);
+  auto ownership = state->ownership ? std::make_shared<LinkedAssetOwnership>(*state->ownership)
+                                    : std::make_shared<LinkedAssetOwnership>();
+  ownership->append(incoming.linkedComposition, plan.model, &plan);
+  state->ownership = std::move(ownership);
   return state;
 }
 
 uint64_t SceneManager::linkedAssetStateBytes() const noexcept {
-  return linkedAssetState_ ? linkedAssetState_->ownedBytes() : 0;
+  return linkedAssetState_ ? sizeof(LinkedAssetState) + linkedAssetState_->ownership->ownedBytes() : 0;
 }
 
 void SceneManager::validateSceneExportDestination(const std::filesystem::path& destination) const {
   if (linkedAssetState_)
-    for (const auto& origin : linkedAssetState_->origins)
+    for (const auto& origin : linkedAssetState_->ownership->origins)
       ValidateGltfLinkedExportDestination(*origin, destination);
 }
 
 bool SceneManager::isLinkedSourceCarrier(size_t sourceNode) const noexcept {
   const auto* state = linkedAssetState_.get();
-  return state && sourceNode < state->nodes.size() && state->linked(state->nodes[sourceNode].carrier);
+  return state && sourceNode < state->ownership->nodes.size() &&
+         state->linked(state->ownership->nodes[sourceNode].carrier);
 }
 
 bool SceneManager::isLinkedSourceNodeReadOnly(size_t sourceNode) const noexcept {
   const auto* state = linkedAssetState_.get();
-  return state && sourceNode < state->nodes.size() && state->linked(state->nodes[sourceNode].payload);
+  return state && sourceNode < state->ownership->nodes.size() &&
+         state->linked(state->ownership->nodes[sourceNode].payload);
 }
 
 bool SceneManager::isLinkedNodeReadOnly(const SceneGraph& graph, uint32_t graphNode) const noexcept {
@@ -240,8 +257,10 @@ bool SceneManager::isLinkedNodeReadOnly(const SceneGraph& graph, uint32_t graphN
 
 bool SceneManager::isLinkedMaterialReadOnly(uint32_t runtime) const noexcept {
   if (!linkedAssetState_) return false;
-  for (const auto& context : linkedAssetState_->contexts) {
-    if (!context.linked) continue;
+  const auto& contexts = linkedAssetState_->ownership->contexts;
+  for (size_t index = 0; index < contexts.size(); ++index) {
+    if (!linkedAssetState_->contextLinked(index)) continue;
+    const auto& context = contexts[index];
     const auto implicit = context.implicitMaterialPrimitive;
     if (implicit != SIZE_MAX &&
         (sourcePrimitiveImplicitMaterials_.empty() ? runtime == defaultMaterialIndex_
@@ -257,9 +276,14 @@ bool SceneManager::isLinkedMaterialReadOnly(uint32_t runtime) const noexcept {
 }
 
 bool SceneManager::isLinkedCameraReadOnly(int32_t authored, int32_t evaluated) const noexcept {
-  return linkedAssetState_ && std::ranges::any_of(linkedAssetState_->contexts, [&](const auto& context) {
-    return context.linked && (context.cameras.contains(authored) || context.cameras.contains(evaluated));
-  });
+  if (!linkedAssetState_) return false;
+  const auto& contexts = linkedAssetState_->ownership->contexts;
+  for (size_t index = 0; index < contexts.size(); ++index) {
+    const auto& cameras = contexts[index].cameras;
+    if (linkedAssetState_->contextLinked(index) &&
+        (cameras.contains(authored) || cameras.contains(evaluated))) return true;
+  }
+  return false;
 }
 
 bool SceneManager::isLinkedResourceReadOnly(const TextureResourceSelection& resource) const noexcept {
@@ -275,8 +299,10 @@ bool SceneManager::isLinkedResourceReadOnly(const TextureResourceSelection& reso
     };
     return uses(roles.color) || uses(roles.data);
   };
-  for (const auto& context : linkedAssetState_->contexts) {
-    if (!context.linked) continue;
+  const auto& contexts = linkedAssetState_->ownership->contexts;
+  for (size_t index = 0; index < contexts.size(); ++index) {
+    if (!linkedAssetState_->contextLinked(index)) continue;
+    const auto& context = contexts[index];
     if (resource.domain == ResourceDomainKind::Runtime && resource.kind == ResourceKind::RuntimeTexture &&
         (usesRuntime(gltfTextureResources_, context.textures) || usesRuntime(archiveTextureResources_, context.textures)))
       return true;
@@ -295,14 +321,17 @@ bool SceneManager::canMakeLinkedAssetEditable(const SceneGraph& graph, uint32_t 
   return linkedAssetState_ && linkedAssetState_->findPlacement(graph, graphNode) >= 0;
 }
 
-size_t SceneManager::makeLinkedAssetEditable(const SceneGraph& graph, uint32_t graphNode) {
-  if (!linkedAssetState_) return 0;
+SceneManager::LinkedAssetDetach SceneManager::prepareLinkedAssetDetach(
+    const SceneGraph& graph, uint32_t graphNode) const {
+  if (!linkedAssetState_) return {};
   const auto selected = linkedAssetState_->findPlacement(graph, graphNode);
-  if (selected < 0) return 0;
+  if (selected < 0) return {};
   auto state = std::make_shared<LinkedAssetState>(*linkedAssetState_);
+  const auto& contexts = state->ownership->contexts;
+  const auto& placements = state->ownership->placements;
   // A nested payload belongs to an opaque link. Detach the connected
   // placement families together so no linked occurrence observes edits.
-  std::vector<size_t> groups(state->contexts.size());
+  std::vector<size_t> groups(contexts.size());
   std::iota(groups.begin(), groups.end(), size_t(0));
   const auto root = [&](size_t group) {
     while (groups[group] != group) {
@@ -311,21 +340,29 @@ size_t SceneManager::makeLinkedAssetEditable(const SceneGraph& graph, uint32_t g
     }
     return group;
   };
-  for (const auto& placement : state->placements) {
-    const auto& context = state->contexts[placement.context];
-    if (!context.linked || !state->linked(placement.parent)) continue;
-    const auto& parent = state->contexts[state->placements[size_t(placement.parent)].context];
+  for (const auto& placement : placements) {
+    const auto& context = contexts[placement.context];
+    if (!state->contextLinked(placement.context) || !state->linked(placement.parent)) continue;
+    const auto& parent = contexts[placements[size_t(placement.parent)].context];
     groups[root(context.group)] = root(parent.group);
   }
-  const auto family = root(state->contexts[state->placements[size_t(selected)].context].group);
-  const auto detaches = [&](const auto& context) { return context.linked && root(context.group) == family; };
-  const auto count = std::ranges::count_if(state->placements, [&](const auto& placement) {
-    return detaches(state->contexts[placement.context]);
-  });
-  for (auto& context : state->contexts)
-    if (detaches(context)) context.linked = false;
-  linkedAssetState_ = std::move(state);
-  return size_t(count);
+  const auto family = root(contexts[placements[size_t(selected)].context].group);
+  for (size_t index = 0; index < contexts.size(); ++index)
+    if (state->contextLinked(index) && root(contexts[index].group) == family)
+      state->detachedContexts.set(index);
+  LinkedAssetDetach change;
+  change.owner_ = this;
+  change.before_ = linkedAssetState_;
+  change.after_ = std::move(state);
+  return change;
+}
+
+bool SceneManager::applyLinkedAssetDetach(const LinkedAssetDetach& change, bool detached) noexcept {
+  if (change.owner_ != this || !change) return false;
+  const auto& expected = detached ? change.before_ : change.after_;
+  if (linkedAssetState_ != expected) return false;
+  linkedAssetState_ = detached ? change.after_ : change.before_;
+  return true;
 }
 
 } // namespace container::scene

@@ -1744,9 +1744,21 @@ TEST(TemporalCapture, MakeEditableUsesNodeIdentityWithoutAnAuthoredName) {
   ASSERT_TRUE(sequence.sample(2).event.nodeAuthoring);
   EXPECT_EQ(sequence.sample(2).event.nodeAuthoring->action, "make-editable");
   EXPECT_EQ(sequence.sample(2).event.nodeAuthoring->sourceNode, 3);
+  EXPECT_FALSE(sequence.sample(2).event.nodeAuthoring->expectFailure);
   EXPECT_FALSE(sequence.sample(3).event.nodeAuthoring);
   EXPECT_THROW((void)CaptureSequence(nodeAuthoringCapture(
       {{"action", "make-editable"}, {"graphNode", 1}, {"name", "Unused"}})), std::invalid_argument);
+}
+
+TEST(TemporalCapture, MakeEditableCanAssertARejectedDetach) {
+  const CaptureSequence sequence(nodeAuthoringCapture(
+      {{"action", "make-editable"}, {"sourceNode", 3}, {"expectFailure", true}}));
+  ASSERT_TRUE(sequence.sample(2).event.nodeAuthoring);
+  EXPECT_TRUE(sequence.sample(2).event.nodeAuthoring->expectFailure);
+  EXPECT_THROW((void)CaptureSequence(nodeAuthoringCapture(
+      {{"action", "make-editable"}, {"sourceNode", 3}, {"expectFailure", 1}})), std::invalid_argument);
+  EXPECT_THROW((void)CaptureSequence(nodeAuthoringCapture(
+      {{"action", "delete-subtree"}, {"sourceNode", 3}, {"expectFailure", true}})), std::invalid_argument);
 }
 
 TEST(TemporalCapture, DeleteSubtreeUsesExistingTypedSelectorsWithoutANameAtOnlyItsEventFrame) {
