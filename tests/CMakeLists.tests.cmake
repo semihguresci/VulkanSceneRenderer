@@ -3031,6 +3031,11 @@ add_custom_test(viewport_measurement_angle_tests
     VulkanSceneRenderer_bim_ui_support
 )
 
+add_custom_test(measurement_surface_topology_tests
+    ${TEST_RENDERER_BIM_DIR}/measurement_surface_topology_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_bim_ui_support
+)
+
 add_custom_test(bim_schedule_extractor_tests
     ${TEST_RENDERER_BIM_DIR}/bim_schedule_extractor_tests.cpp  ""  ${TEST_RESULTS_DIR}
     Dep_Math

@@ -93,6 +93,7 @@ struct GltfAnimationControls;
 struct CameraMotionRequest;
 struct SceneNodeAuthoringRequest;
 struct LightReceiverEditRequest;
+enum class SurfaceSelectionAction;
 }
 namespace container::asl { class PoseReplayScene; }
 namespace container::geometry {
@@ -942,6 +943,8 @@ private:
   HoverPickCache hoverPickCache_{};
   struct MeasurementCursorState;
   std::unique_ptr<MeasurementCursorState> measurementCursorState_{};
+  struct SurfaceSelectionState;
+  std::unique_ptr<SurfaceSelectionState> surfaceSelection_{};
   std::vector<DrawCommand> hoveredBimDrawCommands_{};
   std::vector<DrawCommand> selectedBimDrawCommands_{};
   std::vector<DrawCommand> hoveredBimNativePointDrawCommands_{};
@@ -1357,6 +1360,10 @@ private:
   void selectMeshNodeAtCursor(double cursorX, double cursorY);
   void updateMeasurementAtCursor(double cursorX, double cursorY, bool commit);
   void clearMeasurementCandidate();
+  void synchronizeSurfaceSelection();
+  void selectMeasurementSurface(bool bim, uint32_t nodeOrObject, uint32_t firstIndex);
+  void editMeasurementSurfaceSelection(container::ui::SurfaceSelectionAction action);
+  void refreshSurfaceSelectionPresentation();
   [[nodiscard]] std::optional<double> gltfMeasurementScale() const;
   [[nodiscard]] std::optional<double> measurementSceneScale() const;
   void selectBimObject(uint32_t objectIndex,

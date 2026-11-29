@@ -155,6 +155,36 @@ before computing directions. To revise an angle, select an anchor and choose
 **Pick replacement**. **Edit saved measurement** opens a session angle for
 replacement with the same **Finish** and **Cancel** controls as the ruler.
 
+### Select source surfaces
+
+Choose **Measure → Measurement type → Surface selection**. Click a visible IFC
+or glTF face to start the selection. **Triangle** selects the picked triangle,
+**Connected patch** follows shared edges within the configured world-space
+**Crease angle**, and **Connected shell** selects the full edge-connected source
+component. **Shell filter** limits picks to open or closed source components.
+An open patch can belong to a closed source shell, so the panel reports both.
+
+Use **Replace**, **Add**, or **Remove** to apply each pick. **Grow** extends the
+selection by one layer across shared edges within the crease angle. **Shrink**
+removes one boundary layer. A fully selected closed shell has no boundary to
+shrink from. **Clear** removes the selection and **Undo** or **Backspace** restores
+the last selection. The selection follows instance transforms and stays selected
+when you orbit the camera. Replacing source geometry clears the selection history.
+
+The viewport highlights the selected surface through foreground geometry. Gold
+edges mark the selected boundary, and red edges warn where more than two source
+faces share an edge. A boundary loop is counted when its boundary edges form a
+closed, unbranched circuit. The panel also counts disconnected selected components
+and reports whether each source component is open, closed, or non-manifold.
+
+Connectivity is evaluated within one occurrence. IFC source point IDs and glTF
+vertex indices shared through the same `POSITION` accessor carry across render
+or material splits. Within an already connected source component, a unique pair
+of boundary edges with exactly matching endpoints and opposite directions can
+reconnect a UV or index seam. Fully detached pieces retain separate topology even
+when they touch. Closure describes the surface edge counts. Solid validity and
+enclosed volume require further geometric checks.
+
 For a linked asset, right-click a placement or a node inside it and choose
 **Make Editable**. This detaches its shared placement family in one history
 step alongside earlier scene edits. **Undo** restores the read-only links

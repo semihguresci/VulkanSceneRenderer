@@ -74,6 +74,7 @@ class BimStatisticsCache;
 struct BimDrawFilterStateInputs;
 struct BimFrameMeshDrawLists;
 struct MeasurementSurfaceHit;
+struct MeasurementSurfaceTriangle;
 
 struct BimDerivedCacheReport {
   util::DerivedAssetCacheStatus status{util::DerivedAssetCacheStatus::Disabled};
@@ -1048,6 +1049,9 @@ public:
       glm::vec4 sectionPlane, const container::gpu::SceneClipState &boxClip,
       const BimDrawFilter &filter, std::optional<uint32_t> visibleObjectIndex,
       MeasurementSurfaceHit &surface) const;
+  [[nodiscard]] uint32_t measurementSurfaceOccurrenceForObject(uint32_t objectIndex) const;
+  [[nodiscard]] std::vector<MeasurementSurfaceTriangle>
+  measurementSurfaceTriangles(uint32_t occurrence) const;
   void
   collectDrawCommandsForObject(uint32_t objectIndex,
                                std::vector<DrawCommand> &outCommands) const;
@@ -1210,6 +1214,8 @@ private:
       spacesWithoutDrawableGeometry_;
   BimRelationshipGraph relationshipGraph_{};
   std::vector<DrawCommand> objectDrawCommands_{};
+  std::vector<uint32_t> measurementSurfaceOccurrences_{};
+  std::vector<uint32_t> sourceTopologyVertexIds_{};
   std::vector<uint32_t> objectDrawCommandOffsets_{};
   std::vector<uint32_t> objectDrawCommandCounts_{};
   BimSemanticColorMode semanticColorMode_{BimSemanticColorMode::Off};

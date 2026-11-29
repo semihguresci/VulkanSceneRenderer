@@ -69,6 +69,7 @@ struct SceneNodePickHit {
 };
 
 struct MeasurementSurfaceHit;
+struct MeasurementSurfaceTriangle;
 
 struct SceneNodeWorldBounds {
   bool valid{false};
@@ -407,6 +408,9 @@ class SceneController {
       glm::vec4 sectionPlane, const container::gpu::SceneClipState& boxClip,
       std::optional<uint32_t> visibleObjectIndex,
       MeasurementSurfaceHit& surface) const;
+  [[nodiscard]] uint32_t measurementSurfaceOccurrenceForNode(uint32_t nodeIndex) const;
+  [[nodiscard]] std::vector<MeasurementSurfaceTriangle>
+  measurementSurfaceTriangles(uint32_t occurrence) const;
   [[nodiscard]] uint32_t nodeIndexForObject(uint32_t objectIndex) const;
   [[nodiscard]] uint32_t canonicalNodeIndexForObject(uint32_t objectIndex) const;
   [[nodiscard]] SceneNodeWorldBounds nodeWorldBounds(uint32_t nodeIndex) const;

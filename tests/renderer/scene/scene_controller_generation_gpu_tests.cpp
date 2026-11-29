@@ -5,6 +5,9 @@
 #include <Container/utility/MaterialBindingAuthoring.h>
 #include <Container/utility/VulkanDevice.h>
 #include <Container/ecs/World.h>
+#include <Container/renderer/bim/BimManager.h>
+#include <Container/renderer/bim/BimMeasurementSnapping.h>
+#include <Container/renderer/bim/MeasurementSurfaceTopology.h>
 #include <Container/renderer/scene/SceneController.h>
 #include <Container/renderer/scene/ScenePrimitives.h>
 #include <glm/gtc/matrix_transform.hpp>
@@ -21,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <limits>
 #include <optional>
@@ -100,6 +104,66 @@ GltfLoadResult triangle(const std::string& name,unsigned char red,bool implicit=
   return result;
 }
 
+tinygltf::Model instancedSurfaceScene() {
+  auto source = triangle("Indexed shell", 128, false, false).gltfModel;
+  source.buffers[0].data.clear();
+  source.bufferViews.clear();
+  source.accessors.clear();
+  source.materials[0].doubleSided = true;
+  source.materials.push_back(source.materials.front());
+  const auto appendAccessor = [&](const auto& values, int type, int component, size_t count, int target) {
+    const auto bytes = std::as_bytes(std::span{values});
+    auto& buffer = source.buffers[0].data;
+    const size_t offset = (buffer.size() + 3u) & ~size_t{3};
+    buffer.resize(offset + bytes.size());
+    std::memcpy(buffer.data() + offset, bytes.data(), bytes.size());
+    tinygltf::BufferView view;
+    view.buffer = 0;
+    view.byteOffset = offset;
+    view.byteLength = bytes.size();
+    view.target = target;
+    tinygltf::Accessor accessor;
+    accessor.bufferView = static_cast<int>(source.bufferViews.size());
+    accessor.type = type;
+    accessor.componentType = component;
+    accessor.count = count;
+    source.bufferViews.push_back(view);
+    source.accessors.push_back(accessor);
+    return static_cast<int>(source.accessors.size() - 1);
+  };
+  constexpr auto floatType = TINYGLTF_COMPONENT_TYPE_FLOAT;
+  constexpr auto indexType = TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT;
+  const int position = appendAccessor(std::array<float, 12>{0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, -1},
+      TINYGLTF_TYPE_VEC3, floatType, 4, TINYGLTF_TARGET_ARRAY_BUFFER);
+  source.accessors[position].minValues = {0, 0, -1};
+  source.accessors[position].maxValues = {1, 1, 0};
+  const std::array indices{
+      std::array<uint16_t, 6>{0, 1, 2, 0, 3, 1},
+      std::array<uint16_t, 6>{0, 2, 3, 1, 3, 2}};
+  source.meshes[0].primitives.clear();
+  for (size_t index = 0; index < indices.size(); ++index) {
+    tinygltf::Primitive primitive;
+    primitive.attributes["POSITION"] = position;
+    primitive.indices = appendAccessor(indices[index], TINYGLTF_TYPE_SCALAR, indexType, 6,
+                                       TINYGLTF_TARGET_ELEMENT_ARRAY_BUFFER);
+    primitive.material = static_cast<int>(index);
+    primitive.mode = TINYGLTF_MODE_TRIANGLES;
+    source.meshes[0].primitives.push_back(std::move(primitive));
+  }
+  const int translations = appendAccessor(std::array<float, 6>{-2, 0, -3, 2, 0, -3},
+      TINYGLTF_TYPE_VEC3, floatType, 2, TINYGLTF_TARGET_ARRAY_BUFFER);
+  const int scales = appendAccessor(std::array<float, 6>{1, 1, 1, 0.5f, 2, 1.5f},
+      TINYGLTF_TYPE_VEC3, floatType, 2, TINYGLTF_TARGET_ARRAY_BUFFER);
+  const int rotations = appendAccessor(std::array<float, 8>{0, 0, 0, 1, 0, 0, 0.70710678f, 0.70710678f},
+      TINYGLTF_TYPE_VEC4, floatType, 2, TINYGLTF_TARGET_ARRAY_BUFFER);
+  using Value = tinygltf::Value;
+  source.extensionsUsed.push_back("EXT_mesh_gpu_instancing");
+  source.nodes[0].extensions["EXT_mesh_gpu_instancing"] = Value(Value::Object{
+      {"attributes", Value(Value::Object{{"TRANSLATION", Value(translations)},
+                                        {"SCALE", Value(scales)}, {"ROTATION", Value(rotations)}})}});
+  return source;
+}
+
 class SceneControllerGenerationGpu : public ::testing::Test {
  protected:
   static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -168,9 +232,12 @@ class SceneControllerGenerationGpu : public ::testing::Test {
       initial.gltfModel.meshes[0].primitives[0].extensions["KHR_materials_variants"]=V(V::Object{
           {"mappings",V(V::Array{V(V::Object{{"material",V(0)},{"variants",V(V::Array{V(0)})}})})}});
     }
+    loadSource(initial.gltfModel);
+  }
+  void loadSource(tinygltf::Model& source) {
     const auto path=temp/"a.glb";
     tinygltf::TinyGLTF writer;
-    ASSERT_TRUE(writer.WriteGltfSceneToFile(&initial.gltfModel,path.string(),true,true,true,true));
+    ASSERT_TRUE(writer.WriteGltfSceneToFile(&source,path.string(),true,true,true,true));
     manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::app::AppConfig{});
     manager->initialize(path.string(),2.0f,2);
     manager->populateSceneGraph(graph);
@@ -291,6 +358,74 @@ static_assert(std::is_nothrow_move_constructible_v<SceneController::PreparedGene
 static_assert(std::is_nothrow_move_assignable_v<SceneController::PreparedGeneration>);
 static_assert(noexcept(std::declval<SceneController&>().exchangeGeneration(
     std::declval<SceneController::PreparedGeneration&>(),0,0,0)));
+
+TEST_F(SceneControllerGenerationGpu, SurfaceSelectionKeepsInstancedMaterialPrimitivesInTheirOwnShell) {
+  auto source = instancedSurfaceScene();
+  loadSource(source);
+  ASSERT_TRUE(controller);
+  std::map<int32_t, std::vector<uint32_t>> instanceNodes;
+  for (const auto id : graph.renderableNodes()) {
+    if (const auto* node = graph.getNode(id); node && node->sourceInstanceIndex >= 0)
+      instanceNodes[node->sourceInstanceIndex].push_back(id);
+  }
+  ASSERT_EQ(instanceNodes.size(), 2u);
+  const uint32_t seed = manager->primitiveRanges()[0].firstIndex;
+  const std::array expectedOrigins{glm::dvec3(-4, 0, -6), glm::dvec3(4, 0, -6)};
+  const std::array edgeX{glm::dvec3(2, 0, 0), glm::dvec3(0, 1, 0)};
+  const std::array edgeY{glm::dvec3(0, 2, 0), glm::dvec3(-4, 0, 0)};
+  std::vector<uint32_t> occurrences;
+  for (const auto& [instanceIndex, nodes] : instanceNodes) {
+    SCOPED_TRACE(instanceIndex);
+    ASSERT_LT(static_cast<size_t>(instanceIndex), expectedOrigins.size());
+    ASSERT_EQ(nodes.size(), 2u);
+    const uint32_t occurrence = controller->measurementSurfaceOccurrenceForNode(nodes[0]);
+    ASSERT_NE(occurrence, SceneGraph::kInvalidNode);
+    EXPECT_EQ(controller->measurementSurfaceOccurrenceForNode(nodes[1]), occurrence);
+    occurrences.push_back(occurrence);
+
+    // Source topology includes both material primitives, even when a draw
+    // was independently hidden. The pick itself still uses the visible face.
+    for (const auto id : nodes) {
+      if (graph.getNode(id)->sourcePrimitiveIndex == 1) graph.setVisible(id, false);
+    }
+    controller->syncObjectDataFromSceneGraph(false);
+    const auto triangles = controller->measurementSurfaceTriangles(occurrence);
+    ASSERT_EQ(triangles.size(), 4u);
+    const auto front = std::ranges::find(triangles, seed, &MeasurementSurfaceTriangle::id);
+    ASSERT_NE(front, triangles.end());
+    const auto origin = expectedOrigins[instanceIndex];
+    EXPECT_LT(glm::length(front->worldPositions[0] - origin), 1e-5);
+    EXPECT_LT(glm::length(front->worldPositions[1] - origin - edgeX[instanceIndex]), 1e-5);
+    EXPECT_LT(glm::length(front->worldPositions[2] - origin - edgeY[instanceIndex]), 1e-5);
+
+    const glm::vec3 target(origin + (edgeX[instanceIndex] + edgeY[instanceIndex]) / 3.0);
+    CameraData camera{};
+    camera.viewProj = container::math::orthoRH_ReverseZ(-3.0f, 3.0f, -3.0f, 3.0f, 0.1f, 30.0f) *
+        glm::lookAt(target + glm::vec3(0, 0, 9), target, glm::vec3(0, 1, 0));
+    MeasurementSurfaceHit face{};
+    const auto pick = controller->pickMeasurementSurface(camera, {96, 96}, 48.0, 48.0,
+        false, glm::vec4(0.0f), {}, std::nullopt, face);
+    ASSERT_TRUE(pick.hit);
+    EXPECT_EQ(controller->measurementSurfaceOccurrenceForNode(pick.nodeIndex), occurrence);
+    EXPECT_EQ(face.firstIndex, seed);
+
+    const MeasurementSurfaceTopology topology(triangles);
+    const auto oneFace = topology.pick(face.firstIndex, MeasurementSurfacePickMode::Triangle,
+                                       MeasurementSurfaceFilter::ClosedOnly, 30.0);
+    ASSERT_EQ(oneFace.size(), 1u);
+    const auto patch = topology.analyze(oneFace);
+    EXPECT_EQ(patch.selectedOpenComponents, 1u);
+    EXPECT_EQ(patch.sourceClosedComponents, 1u);
+    EXPECT_EQ(patch.boundaryLoops, 1u);
+    const auto shell = topology.pick(face.firstIndex, MeasurementSurfacePickMode::Shell,
+                                     MeasurementSurfaceFilter::ClosedOnly, 30.0);
+    ASSERT_EQ(shell.size(), 4u);
+    const auto closed = topology.analyze(shell);
+    EXPECT_EQ(closed.selectedClosedComponents, 1u);
+    EXPECT_TRUE(closed.boundaryEdges.empty());
+  }
+  EXPECT_NE(occurrences[0], occurrences[1]);
+}
 
 TEST_F(SceneControllerGenerationGpu,DetachedCpuAndActualGpuBuffersPreserveLiveWorld) {
   load();auto* stableWorld=&controller->world();auto* stableRegistry=&controller->world().registry();
@@ -795,5 +930,68 @@ TEST_F(SceneControllerGenerationGpu,BindingRoutingRejectsForeignProofRawGraphAnd
   controller->exchangeMaterialRouting(routing,manager->materialRevision(),manager->generationEpoch());
   EXPECT_GT(controller->objectDataRevision(),objects);EXPECT_EQ(component->materialIndex,target);
   EXPECT_TRUE(controller->materialRoutingCacheCurrent(false));
+}
+
+TEST_F(SceneControllerGenerationGpu, BimSurfaceSelectionUsesInstalledIfcFaceIdsAndPlacements) {
+  load();
+  ASSERT_TRUE(manager);
+  const auto source = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
+      "fixtures" / "measurement" / "surface-shells.ifc";
+  BimManager bim(device, *allocation, *pipelines);
+  bim.loadModel(source.string(), 2.0f, *manager);
+
+  std::vector<uint32_t> boxDraws;
+  uint32_t frameDraw = UINT32_MAX;
+  for (const auto row : bim.elementMetadata()) {
+    if (row.displayName == "Colored Box B") boxDraws.push_back(row.objectIndex);
+    if (row.displayName == "Open Frame") frameDraw = row.objectIndex;
+  }
+  ASSERT_EQ(boxDraws.size(), 2u);
+  ASSERT_NE(frameDraw, UINT32_MAX);
+  const uint32_t box = bim.measurementSurfaceOccurrenceForObject(boxDraws[0]);
+  const uint32_t frame = bim.measurementSurfaceOccurrenceForObject(frameDraw);
+  ASSERT_NE(box, UINT32_MAX);
+  ASSERT_NE(frame, UINT32_MAX);
+  EXPECT_NE(box, frame);
+  EXPECT_EQ(bim.measurementSurfaceOccurrenceForObject(boxDraws[1]), box);
+  const auto boxTriangles = bim.measurementSurfaceTriangles(box);
+  const auto frameTriangles = bim.measurementSurfaceTriangles(frame);
+  ASSERT_EQ(boxTriangles.size(), 12u);
+  ASSERT_EQ(frameTriangles.size(), 8u);
+
+  const auto verifyPick = [&](glm::vec3 target, uint32_t occurrence,
+                              const std::vector<MeasurementSurfaceTriangle> &triangles,
+                              size_t boundaryLoops, uint32_t &pickedDraw) {
+    CameraData camera{};
+    camera.viewProj = container::math::orthoRH_ReverseZ(-3.f, 3.f, -3.f, 3.f, 0.1f, 30.f) *
+        glm::lookAt(target + glm::vec3(0, 9, 0), target, glm::vec3(0, 0, -1));
+    MeasurementSurfaceHit face{};
+    const auto pick = bim.pickMeasurementSurface(camera, {96, 96}, 48.0, 48.0,
+        false, glm::vec4(0.f), {}, BimDrawFilter{}, std::nullopt, face);
+    ASSERT_TRUE(pick.hit);
+    pickedDraw = pick.objectIndex;
+    EXPECT_EQ(bim.measurementSurfaceOccurrenceForObject(pick.objectIndex), occurrence);
+    const auto triangle = std::ranges::find(triangles, face.firstIndex, &MeasurementSurfaceTriangle::id);
+    ASSERT_NE(triangle, triangles.end());
+    EXPECT_EQ(triangle->worldPositions, face.triangle);
+    EXPECT_LT(glm::length(face.worldPosition - glm::dvec3(target)), 1e-5);
+
+    const MeasurementSurfaceTopology topology(triangles);
+    const auto filter = boundaryLoops == 0 ? MeasurementSurfaceFilter::ClosedOnly
+                                           : MeasurementSurfaceFilter::OpenOnly;
+    const auto shell = topology.pick(face.firstIndex, MeasurementSurfacePickMode::Shell, filter, 30.0);
+    ASSERT_EQ(shell.size(), triangles.size());
+    const auto report = topology.analyze(shell);
+    EXPECT_EQ(report.boundaryLoops, boundaryLoops);
+    EXPECT_EQ(report.sourceClosedComponents, boundaryLoops == 0 ? 1u : 0u);
+    EXPECT_EQ(report.sourceOpenComponents, boundaryLoops == 0 ? 0u : 1u);
+  };
+
+  uint32_t firstBoxDraw = UINT32_MAX, secondBoxDraw = UINT32_MAX, frameHitDraw = UINT32_MAX;
+  verifyPick({9.f, 2.f, -4.5f}, box, boxTriangles, 0, firstBoxDraw);
+  verifyPick({7.f, 2.f, -5.5f}, box, boxTriangles, 0, secondBoxDraw);
+  EXPECT_NE(firstBoxDraw, secondBoxDraw);
+  verifyPick({1.f, 0.f, -14.1f}, frame, frameTriangles, 2, frameHitDraw);
+  EXPECT_EQ(frameHitDraw, frameDraw);
 }
 } // namespace

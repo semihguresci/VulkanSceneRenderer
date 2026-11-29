@@ -3,6 +3,7 @@
 #include "Container/ecs/World.h"
 #include "Container/geometry/GltfAuthoredLod.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/MeasurementSurfaceTopology.h"
 #include "Container/renderer/picking/PickClip.h"
 #include "Container/renderer/scene/AuthoredLodSelection.h"
 #include "Container/renderer/scene/ScenePrimitives.h"
@@ -25,6 +26,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <tuple>
 #include <numeric>
 #include <span>
 #include <stdexcept>
@@ -2404,6 +2406,13 @@ SceneNodePickHit SceneController::pickRenderableNodeHitForDraws(
             if (sectionPlaneClips(point, sectionPlaneEnabled, sectionPlane) ||
                 boxClipPlanesClip(point, boxClip)) continue;
             *measurementSurface = *hit;
+            const uint32_t primitive = objects[objectIndex].temporalInfo.w;
+            const auto &sourceRanges = sceneManager_.primitiveRanges();
+            if (primitive < sourceRanges.size() &&
+                index - firstIndex + 2u < sourceRanges[primitive].indexCount) {
+              measurementSurface->firstIndex = sourceRanges[primitive].firstIndex +
+                  static_cast<uint32_t>(index - firstIndex);
+            }
             nearest = {nodeIndex, static_cast<float>(hit->distance),
                        projectDepth(cameraData, point), point, true, true};
             continue;
@@ -2476,6 +2485,94 @@ SceneNodePickHit SceneController::pickRenderableNodeHitForDraws(
   }
 
   return nearest;
+}
+
+uint32_t SceneController::measurementSurfaceOccurrenceForNode(uint32_t nodeIndex) const {
+  const auto *node = sceneGraph_.getNode(nodeIndex);
+  if (!node) return container::scene::SceneGraph::kInvalidNode;
+  const uint32_t owner = node->meshOwnerGraphNode;
+  if (!sceneGraph_.getNode(owner)) return nodeIndex;
+  if (node->sourceInstanceIndex < 0) return owner;
+
+  // EXT_mesh_gpu_instancing creates one consecutive block of primitive nodes
+  // for each authored instance. Keep the representative valid even if its own
+  // draw is hidden, so visible sibling primitives retain occurrence identity.
+  const auto sameInstance = [&](const container::scene::SceneNode *other) {
+    return other && other->meshOwnerGraphNode == owner &&
+        other->sourceInstanceIndex == node->sourceInstanceIndex &&
+        other->sourceMeshIndex == node->sourceMeshIndex;
+  };
+  if (node->sourcePrimitiveIndex >= 0 &&
+      static_cast<uint32_t>(node->sourcePrimitiveIndex) <= nodeIndex) {
+    const uint32_t first = nodeIndex - static_cast<uint32_t>(node->sourcePrimitiveIndex);
+    const auto *firstNode = sceneGraph_.getNode(first);
+    if (sameInstance(firstNode) && firstNode->sourcePrimitiveIndex == 0)
+      return first;
+  }
+  for (uint32_t candidate = 0; candidate < sceneGraph_.nodeCount(); ++candidate)
+    if (sameInstance(sceneGraph_.getNode(candidate))) return candidate;
+  return nodeIndex;
+}
+
+std::vector<MeasurementSurfaceTriangle> SceneController::measurementSurfaceTriangles(
+    uint32_t occurrence) const {
+  std::vector<MeasurementSurfaceTriangle> triangles;
+  const auto *representative = sceneGraph_.getNode(occurrence);
+  if (!representative) return triangles;
+  const auto vertices = geometryVertices();
+  const auto drawIndices = geometryIndices();
+  const auto &sourceIndices = sceneManager_.indices();
+  const auto &sourceRanges = sceneManager_.primitiveRanges();
+  const auto &bindMeshes = sceneManager_.model().meshes();
+  const auto &authored = std::as_const(sceneManager_).animationSource();
+  using VertexIdentity = std::tuple<int, uint32_t, double, double, double>;
+  std::map<VertexIdentity, uint32_t> topologyIds;
+
+  for (const uint32_t nodeId : sceneGraph_.renderableNodes()) {
+    const auto *node = sceneGraph_.getNode(nodeId);
+    if (!node || !sceneGraph_.isNodeActive(nodeId)) continue;
+    const bool matches = representative->sourceInstanceIndex < 0
+        ? nodeId == occurrence ||
+            (node->sourceInstanceIndex < 0 && node->meshOwnerGraphNode == occurrence)
+        : node->meshOwnerGraphNode == representative->meshOwnerGraphNode &&
+            node->sourceInstanceIndex == representative->sourceInstanceIndex &&
+            node->sourceMeshIndex == representative->sourceMeshIndex;
+    const uint32_t primitive = node->primitiveIndex;
+    if (!matches || primitive >= sourceRanges.size() || primitive >= bindMeshes.size()) continue;
+
+    const auto &sourceRange = sourceRanges[primitive];
+    const auto *drawRange = deformationScene_ ? deformationScene_->drawRange(nodeId) : nullptr;
+    const size_t begin = triangles.size();
+    AppendMeasurementSurfaceTriangles(triangles, vertices, drawIndices,
+        drawRange ? drawRange->firstIndex : sourceRange.firstIndex,
+        drawRange ? std::min(drawRange->indexCount, sourceRange.indexCount) : sourceRange.indexCount,
+        sourceRange.firstIndex, glm::dmat4(node->worldTransform), sourceIndices);
+
+    int positionAccessor = -1;
+    if (node->sourceMeshIndex >= 0 && static_cast<size_t>(node->sourceMeshIndex) < authored.meshes.size() &&
+        node->sourcePrimitiveIndex >= 0) {
+      const auto &primitives = authored.meshes[node->sourceMeshIndex].primitives;
+      if (static_cast<size_t>(node->sourcePrimitiveIndex) < primitives.size()) {
+        const auto &attributes = primitives[node->sourcePrimitiveIndex].attributes;
+        if (const auto position = attributes.find("POSITION"); position != attributes.end())
+          positionAccessor = position->second;
+      }
+    }
+    // Flattening draws duplicates accessors across material primitives. Keep
+    // explicit shared source vertices when they still coincide after posing.
+    const auto &bindIndices = bindMeshes[primitive].indices();
+    for (auto &triangle : std::span{triangles}.subspan(begin)) {
+      const size_t offset = triangle.id - sourceRange.firstIndex;
+      for (size_t corner = 0; corner < 3; ++corner) {
+        const auto &point = triangle.worldPositions[corner];
+        const bool hasAuthoring = positionAccessor >= 0 && offset + corner < bindIndices.size();
+        const VertexIdentity identity{hasAuthoring ? positionAccessor : -1,
+            hasAuthoring ? bindIndices[offset + corner] : triangle.vertexIds[corner], point.x, point.y, point.z};
+        triangle.vertexIds[corner] = topologyIds.try_emplace(identity, static_cast<uint32_t>(topologyIds.size())).first->second;
+      }
+    }
+  }
+  return triangles;
 }
 
 uint32_t SceneController::nodeIndexForObject(uint32_t objectIndex) const {

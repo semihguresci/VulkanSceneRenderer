@@ -42,6 +42,8 @@
 #include "Container/renderer/bim/BimServiceRouteOverlay.h"
 #include "Container/renderer/bim/BimSunHours.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/MeasurementSurfaceSelection.h"
+#include "Container/renderer/bim/MeasurementSurfaceTopology.h"
 #include "Container/renderer/bim/ViewportMeasurementAngle.h"
 #include "Container/renderer/bim/ViewportMeasurementUnits.h"
 #include "Container/renderer/lighting/EditableLight.h"
@@ -145,6 +147,34 @@ struct MeasurementCandidate {
   std::optional<glm::dvec3> projectCoordinates{};
   std::optional<std::array<glm::dvec3, 2>> worldEdge{};
   std::optional<std::array<glm::dvec3, 3>> worldFace{};
+};
+
+using SurfaceSelectionOperation = container::renderer::MeasurementSurfaceOperation;
+enum class SurfaceSelectionAction { Grow, Shrink, Clear, Undo };
+
+struct SurfaceSelectionControls {
+  container::renderer::MeasurementSurfacePickMode mode{
+      container::renderer::MeasurementSurfacePickMode::Triangle};
+  container::renderer::MeasurementSurfaceFilter filter{
+      container::renderer::MeasurementSurfaceFilter::All};
+  SurfaceSelectionOperation operation{SurfaceSelectionOperation::Replace};
+  double creaseDegrees{30.0};
+};
+
+struct SurfaceSelectionSummary {
+  size_t faces{};
+  size_t connectedComponents{};
+  size_t openComponents{};
+  size_t closedComponents{};
+  size_t nonManifoldComponents{};
+  size_t openSourceComponents{};
+  size_t closedSourceComponents{};
+  size_t nonManifoldSourceComponents{};
+  size_t boundaryLoops{};
+  size_t boundaryEdges{};
+  size_t nonManifoldEdges{};
+  size_t occurrences{};
+  bool canUndo{false};
 };
 
 enum class TransformSpace : uint32_t {
@@ -1039,6 +1069,16 @@ public:
       const std::function<void(bool)> &setTransformSnapEnabled);
   [[nodiscard]] container::renderer::MeasurementSnapKind measureSnapMode() const;
   [[nodiscard]] float measureSnapRadiusPixels() const;
+  [[nodiscard]] bool measurementSelectsSurfaces() const;
+  [[nodiscard]] const SurfaceSelectionControls &surfaceSelectionControls() const;
+  [[nodiscard]] std::optional<SurfaceSelectionAction> consumeSurfaceSelectionAction();
+  void setSurfaceSelectionSummary(SurfaceSelectionSummary summary);
+  void drawSurfaceSelectionOverlay(
+      const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection, ViewportTool tool,
+      std::span<const std::array<glm::dvec3, 3>> triangles,
+      std::span<const std::array<glm::dvec3, 2>> boundaryEdges,
+      std::span<const std::array<glm::dvec3, 2>> nonManifoldEdges,
+      const std::optional<std::array<glm::dvec3, 3>> &hover) const;
   void setMeasurementSceneScale(std::optional<double> metersPerRendererUnit);
   void updateMeasurementCandidate(std::optional<MeasurementCandidate> candidate);
   bool commitMeasurementCandidate();
@@ -1577,13 +1617,14 @@ private:
   void drawRendererDiagnosticsTiming();
   void drawRendererDiagnosticsPasses();
   void drawRendererDiagnosticsAssets();
-  enum class MeasurementMode { TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle };
+  enum class MeasurementMode { TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, SurfaceSelection };
   struct MeasurementAnchor;
   using MeasurementResult = std::variant<container::renderer::ViewportRulerDistance,
                                          container::renderer::ViewportMeasurementAngle>;
   void clearMeasurementDraft();
   void editSavedMeasurement(size_t index);
   void drawMeasurementAnchors();
+  void drawSurfaceSelectionControls(bool active);
   void drawMeasurementResults();
   [[nodiscard]] MeasurementMode measurementDraftMode() const;
   [[nodiscard]] static bool isAngleMeasurement(MeasurementMode mode);
@@ -1969,6 +2010,9 @@ private:
   double measurementScaleInput_{1.0};
   std::optional<MeasurementCandidate> measurementCandidate_{};
   MeasurementMode measurementMode_{MeasurementMode::TwoPoint};
+  SurfaceSelectionControls surfaceSelectionControls_{};
+  SurfaceSelectionSummary surfaceSelectionSummary_{};
+  std::optional<SurfaceSelectionAction> surfaceSelectionAction_{};
   container::renderer::MeasurementDisplayUnit measurementDisplayUnit_{
       container::renderer::MeasurementDisplayUnit::Meters};
   std::vector<MeasurementAnchor> measurementPoints_{};

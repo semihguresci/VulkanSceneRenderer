@@ -106,6 +106,9 @@ struct Element {
   // Independent endpoint pairs in drawable-local coordinates. These samples
   // come from the authored path, separate from stroke styling and mesh edges.
   std::vector<glm::vec3> authoredServiceRouteSegmentPoints;
+  // A source shape instance may be split into several material draw rows.
+  // Zero leaves the row independent.
+  uint32_t surfaceOccurrenceId{0};
 };
 
 struct MaterialTextureAsset {
@@ -250,6 +253,9 @@ struct Model {
   std::vector<SemanticProduct> semanticProducts;
   std::vector<SemanticRelationship> semanticRelationships;
   std::optional<SemanticUnitContext> semanticUnitContext;
+  // Optional topology identity for render vertices duplicated for shading.
+  // Missing entries use the render vertex index.
+  std::vector<uint32_t> topologyVertexIds;
 };
 
 [[nodiscard]] Model LoadFromFile(const std::filesystem::path& path,

@@ -59,6 +59,8 @@
 #include "Container/renderer/bim/BimLightingOverlayRecorder.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/MeasurementSurfaceSelection.h"
+#include "Container/renderer/bim/MeasurementSurfaceTopology.h"
 #include "Container/renderer/core/FrameConcurrencyPolicy.h"
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/core/RenderExtraction.h"
@@ -165,8 +167,33 @@ struct RendererFrontend::MeasurementCursorState {
   MeasurementSnapKind kind{};
   double radius{};
   bool sectionPlaneEnabled{};
+  bool surfaceSelection{};
 
   [[nodiscard]] bool matches(const MeasurementCursorState& right) const;
+};
+
+struct RendererFrontend::SurfaceSelectionState {
+  using Occurrence = MeasurementSurfaceSelection::Occurrence;
+  MeasurementSurfaceSelection selection;
+  std::map<Occurrence, MeasurementSurfaceTopology> topologies;
+  std::optional<std::array<uint64_t, 3>> sourceRevisions;
+  std::array<uint64_t, 4> placementRevisions{};
+  std::optional<BimDrawFilter> displayedBimFilter;
+  std::optional<std::array<glm::dvec3, 3>> hover;
+  std::vector<std::array<glm::dvec3, 3>> triangles;
+  std::vector<std::array<glm::dvec3, 2>> boundaryEdges;
+  std::vector<std::array<glm::dvec3, 2>> nonManifoldEdges;
+  bool presentationDirty{true};
+
+  const MeasurementSurfaceTopology& topology(Occurrence occurrence,
+      const SceneController* scene, const BimManager* bim) {
+    if (const auto cached = topologies.find(occurrence); cached != topologies.end())
+      return cached->second;
+    auto source = occurrence.bim
+        ? (bim ? bim->measurementSurfaceTriangles(occurrence.index) : std::vector<MeasurementSurfaceTriangle>{})
+        : (scene ? scene->measurementSurfaceTriangles(occurrence.index) : std::vector<MeasurementSurfaceTriangle>{});
+    return topologies.try_emplace(occurrence, std::move(source)).first->second;
+  }
 };
 
 struct RendererFrontend::ModelLoadState {
@@ -1618,7 +1645,7 @@ bool RendererFrontend::MeasurementCursorState::matches(const MeasurementCursorSt
       bimFilter == right.bimFilter && sceneRevision == right.sceneRevision &&
       sceneObjectRevision == right.sceneObjectRevision && bimObjectRevision == right.bimObjectRevision &&
       kind == right.kind && radius == right.radius &&
-      sectionPlaneEnabled == right.sectionPlaneEnabled;
+      sectionPlaneEnabled == right.sectionPlaneEnabled && surfaceSelection == right.surfaceSelection;
 }
 
 RendererFrontend::RendererFrontend(RendererFrontendCreateInfo info)
@@ -5294,7 +5321,9 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
         return true;
       },
       .undoMeasurementPoint = [this]() {
-        if (subs_.guiManager && subs_.guiManager->undoMeasurementPoint())
+        if (subs_.guiManager && subs_.guiManager->measurementSelectsSurfaces())
+          editMeasurementSurfaceSelection(container::ui::SurfaceSelectionAction::Undo);
+        else if (subs_.guiManager && subs_.guiManager->undoMeasurementPoint())
           clearMeasurementCandidate();
       },
   });
@@ -5340,7 +5369,144 @@ void RendererFrontend::selectBimObject(uint32_t objectIndex,
 
 void RendererFrontend::clearMeasurementCandidate() {
   measurementCursorState_.reset();
+  if (surfaceSelection_) surfaceSelection_->hover.reset();
   if (subs_.guiManager) subs_.guiManager->updateMeasurementCandidate(std::nullopt);
+}
+
+void RendererFrontend::synchronizeSurfaceSelection() {
+  if (!surfaceSelection_) return;
+  auto& state = *surfaceSelection_;
+  const auto* scene = subs_.sceneController.get();
+  const auto* bim = subs_.bimManager.get();
+  const std::array sourceRevisions{sceneGraph_.identity(),
+      subs_.sceneManager ? subs_.sceneManager->geometryRevision() : uint64_t{0},
+      bim ? bim->geometryRevision() : uint64_t{0}};
+  if (state.sourceRevisions && *state.sourceRevisions != sourceRevisions)
+    state = SurfaceSelectionState{};
+  state.sourceRevisions = sourceRevisions;
+
+  const std::array placementRevisions{sceneGraph_.revision(),
+      scene ? scene->geometryRevision() : uint64_t{0},
+      scene ? scene->objectDataRevision() : uint64_t{0},
+      bim ? bim->objectDataRevision() : uint64_t{0}};
+  if (state.placementRevisions != placementRevisions) {
+    state.placementRevisions = placementRevisions;
+    state.topologies.clear();
+    state.hover.reset();
+    state.presentationDirty = true;
+  }
+}
+
+void RendererFrontend::selectMeasurementSurface(bool bim, uint32_t nodeOrObject, uint32_t firstIndex) {
+  if (!surfaceSelection_ || firstIndex == std::numeric_limits<uint32_t>::max()) return;
+  auto& state = *surfaceSelection_;
+  auto& gui = *subs_.guiManager;
+  const auto controls = gui.surfaceSelectionControls();
+  const uint32_t index = bim ? subs_.bimManager->measurementSurfaceOccurrenceForObject(nodeOrObject)
+                            : subs_.sceneController->measurementSurfaceOccurrenceForNode(nodeOrObject);
+  if (index == std::numeric_limits<uint32_t>::max()) return;
+  const SurfaceSelectionState::Occurrence occurrence{bim, index};
+  using Operation = container::ui::SurfaceSelectionOperation;
+  const bool alreadySelected = state.selection.selected().contains(occurrence);
+  if (controls.operation == Operation::Remove && !alreadySelected) return;
+  const auto& topology = state.topology(occurrence, subs_.sceneController.get(), subs_.bimManager.get());
+  auto picked = topology.pick(firstIndex, controls.mode, controls.filter, controls.creaseDegrees);
+  if (picked.empty()) {
+    gui.setStatusMessage(topology.triangle(firstIndex) ? "The source component is excluded by the shell filter"
+                                                      : "Source topology is unavailable for this face");
+    if (!alreadySelected) state.topologies.erase(occurrence);
+    return;
+  }
+  if (state.selection.apply(occurrence, std::move(picked), controls.operation))
+    state.presentationDirty = true;
+}
+
+void RendererFrontend::editMeasurementSurfaceSelection(container::ui::SurfaceSelectionAction action) {
+  if (!surfaceSelection_ || !subs_.guiManager) return;
+  synchronizeSurfaceSelection();
+  auto& state = *surfaceSelection_;
+  using Action = container::ui::SurfaceSelectionAction;
+  if (action == Action::Undo) {
+    if (state.selection.undo()) state.presentationDirty = true;
+    return;
+  }
+  if (action == Action::Clear) {
+    if (state.selection.commit({})) state.presentationDirty = true;
+    return;
+  }
+  const double crease = subs_.guiManager->surfaceSelectionControls().creaseDegrees;
+  auto next = state.selection.selected();
+  for (auto entry = next.begin(); entry != next.end();) {
+    const auto& topology = state.topology(entry->first, subs_.sceneController.get(), subs_.bimManager.get());
+    const auto& faces = *entry->second;
+    auto edited = action == Action::Grow ? topology.grow(faces, crease) : topology.shrink(faces);
+    if (edited.empty()) {
+      entry = next.erase(entry);
+      continue;
+    }
+    if (edited != faces)
+      entry->second = std::make_shared<const MeasurementSurfaceSelection::FaceIds>(std::move(edited));
+    ++entry;
+  }
+  if (state.selection.commit(std::move(next))) state.presentationDirty = true;
+}
+
+void RendererFrontend::refreshSurfaceSelectionPresentation() {
+  if (!surfaceSelection_ || !subs_.guiManager) return;
+  synchronizeSurfaceSelection();
+  auto& state = *surfaceSelection_;
+  const auto filter = currentBimDrawFilter();
+  if (!state.displayedBimFilter || *state.displayedBimFilter != filter) {
+    state.displayedBimFilter = filter;
+    state.presentationDirty = true;
+  }
+  if (!state.presentationDirty) return;
+  state.triangles.clear();
+  state.boundaryEdges.clear();
+  state.nonManifoldEdges.clear();
+  const auto& selected = state.selection.selected();
+  container::ui::SurfaceSelectionSummary summary{.occurrences = selected.size(),
+                                                 .canUndo = state.selection.canUndo()};
+  std::vector<uint32_t> isolationAncestors;
+  if (const auto isolation = sceneGraph_.isolatedSubtreeRoot()) {
+    for (auto index = *isolation; const auto* node = sceneGraph_.getNode(index); index = node->parent)
+      isolationAncestors.push_back(index);
+  }
+  for (const auto& [occurrence, faceIds] : selected) {
+    const auto& faces = *faceIds;
+    const auto& topology = state.topology(occurrence, subs_.sceneController.get(), subs_.bimManager.get());
+    const auto report = topology.analyze(faces);
+    summary.faces += report.selectedFaces;
+    summary.connectedComponents += report.selectedComponents;
+    summary.openComponents += report.selectedOpenComponents;
+    summary.closedComponents += report.selectedClosedComponents;
+    summary.nonManifoldComponents += report.selectedNonManifoldComponents;
+    summary.openSourceComponents += report.sourceOpenComponents;
+    summary.closedSourceComponents += report.sourceClosedComponents;
+    summary.nonManifoldSourceComponents += report.sourceNonManifoldComponents;
+    summary.boundaryLoops += report.boundaryLoops;
+    summary.boundaryEdges += report.boundaryEdges.size();
+    summary.nonManifoldEdges += report.nonManifoldEdges.size();
+    uint32_t visibilityNode = occurrence.index;
+    if (!occurrence.bim) {
+      const auto* node = sceneGraph_.getNode(occurrence.index);
+      if (node && node->sourceInstanceIndex >= 0)
+        visibilityNode = node->meshOwnerGraphNode;
+    }
+    const bool visible = occurrence.bim
+        ? bimObjectVisibleByLayer(occurrence.index) && subs_.bimManager->objectMatchesFilter(occurrence.index, filter)
+        : sceneGraph_.isNodeEffectivelyVisibleWithoutIsolation(visibilityNode) &&
+              (sceneGraph_.isNodeInIsolatedSubtree(visibilityNode) ||
+               std::ranges::find(isolationAncestors, visibilityNode) != isolationAncestors.end());
+    if (!visible) continue;
+    for (const auto face : faces)
+      if (const auto* triangle = topology.triangle(face)) state.triangles.push_back(triangle->worldPositions);
+    state.boundaryEdges.insert(state.boundaryEdges.end(), report.boundaryEdges.begin(), report.boundaryEdges.end());
+    state.nonManifoldEdges.insert(state.nonManifoldEdges.end(), report.nonManifoldEdges.begin(), report.nonManifoldEdges.end());
+  }
+  std::erase_if(state.topologies, [&](const auto& entry) { return !selected.contains(entry.first); });
+  subs_.guiManager->setSurfaceSelectionSummary(summary);
+  state.presentationDirty = false;
 }
 
 std::optional<double> RendererFrontend::gltfMeasurementScale() const {
@@ -5385,6 +5551,7 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
   const auto boxClip = effectiveSceneBoxClip();
   const auto kind = gui.measureSnapMode();
   const double radius = gui.measureSnapRadiusPixels();
+  const bool surfaceSelection = gui.measurementSelectsSurfaces();
   MeasurementCursorState state{
       .framebufferCursor = framebufferCursor, .framebufferSize = framebufferSize,
       .windowSize = windowSize, .viewProjection = buffers_.cameraData.viewProj,
@@ -5393,8 +5560,9 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
       .sceneObjectRevision = subs_.sceneController->rasterObjectDataRevision(),
       .bimObjectRevision = subs_.bimManager ? subs_.bimManager->objectDataRevision() : 0u,
       .kind = kind, .radius = radius, .sectionPlaneEnabled = sectionEnabled,
+      .surfaceSelection = surfaceSelection,
   };
-  if (measurementCursorState_ && measurementCursorState_->matches(state)) {
+  if (measurementCursorState_ && measurementCursorState_->matches(state) && (!surfaceSelection || !commit)) {
     if (commit) gui.commitMeasurementCandidate();
     return;
   }
@@ -5439,6 +5607,18 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
     return std::nullopt;
   };
 
+  auto hit = pickAt(cursor, commit);
+  if (surfaceSelection) {
+    if (!surfaceSelection_) surfaceSelection_ = std::make_unique<SurfaceSelectionState>();
+    synchronizeSurfaceSelection();
+    surfaceSelection_->hover.reset();
+    if (hit && (!hit->bim || bimObjectVisibleByLayer(hit->index))) {
+      surfaceSelection_->hover = hit->surface.triangle;
+      if (commit) selectMeasurementSurface(hit->bim, hit->index, hit->surface.firstIndex);
+    }
+    return;
+  }
+
   const glm::dmat4 viewProjection(buffers_.cameraData.viewProj);
   const glm::dmat4 inverseViewProjection = glm::inverse(viewProjection);
   const auto isFeatureVisible = [&](glm::dvec3 point) {
@@ -5457,7 +5637,6 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
 
   const bool boundsMode = kind == MeasurementSnapKind::BoundsCorner ||
                           kind == MeasurementSnapKind::BoundsCenter;
-  auto hit = pickAt(cursor, commit);
   if (!hit && boundsMode) {
     // Explicit bounds modes also work from a selected occurrence, so an empty
     // corner can be targeted without lining it up with a visible triangle.
@@ -6590,6 +6769,7 @@ bool RendererFrontend::reloadSceneModel(const std::string &path,
         subs_.guiManager->resetModelInspectionState();
         subs_.guiManager->resetMeasurements();
       }
+      surfaceSelection_.reset();
       clearMeasurementCandidate();
       if (subs_.ddgiManager)
         subs_.ddgiManager->resetSceneHistory();
@@ -10679,9 +10859,22 @@ void RendererFrontend::presentSceneControls() {
         refreshCameraData();
       });
   subs_.guiManager->setMeasurementSceneScale(measurementSceneScale());
-  subs_.guiManager->drawMeasurementsWindow(workspace.center, interactionController_.state().tool);
-  subs_.guiManager->drawMeasurementOverlay(workspace.center, glm::dmat4(buffers_.cameraData.viewProj),
-                                            interactionController_.state().tool);
+  const auto measurementTool = interactionController_.state().tool;
+  const glm::dmat4 measurementViewProjection(buffers_.cameraData.viewProj);
+  if (subs_.guiManager->measurementSelectsSurfaces())
+    refreshSurfaceSelectionPresentation();
+  subs_.guiManager->drawMeasurementsWindow(workspace.center, measurementTool);
+  if (const auto action = subs_.guiManager->consumeSurfaceSelectionAction()) {
+    editMeasurementSurfaceSelection(*action);
+    refreshSurfaceSelectionPresentation();
+  }
+  if (surfaceSelection_ && subs_.guiManager->measurementSelectsSurfaces()) {
+    const auto& selection = *surfaceSelection_;
+    subs_.guiManager->drawSurfaceSelectionOverlay(workspace.center, measurementViewProjection, measurementTool,
+        selection.triangles, selection.boundaryEdges, selection.nonManifoldEdges, selection.hover);
+  } else {
+    subs_.guiManager->drawMeasurementOverlay(workspace.center, measurementViewProjection, measurementTool);
+  }
   drawBimTwinReplay(workspace.replay);
   drawLiveRobotSensors(workspace.sensor);
   drawLiveRobotOverlay();

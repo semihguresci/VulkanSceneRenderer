@@ -14,6 +14,7 @@
 #include "Container/renderer/bim/BimDrawFilterState.h"
 #include "Container/renderer/bim/BimFrameDrawRoutingPlanner.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/MeasurementSurfaceTopology.h"
 #include "Container/renderer/bim/BimMetadataCatalog.h"
 #include "Container/renderer/bim/BimMetadataIndex.h"
 #include "Container/renderer/bim/BimStatisticsCache.h"
@@ -1985,6 +1986,8 @@ void BimManager::clear() {
       ? std::function<void()>([this] { notifyLoadProgress("Releasing BIM relationships"); })
       : std::function<void()>{});
   objectDrawCommands_.clear();
+  measurementSurfaceOccurrences_.clear();
+  sourceTopologyVertexIds_.clear();
   objectDrawCommandOffsets_.clear();
   objectDrawCommandCounts_.clear();
   metadataIndex_->clear();
@@ -3420,6 +3423,44 @@ BimPickHit BimManager::pickMeasurementSurface(
       &filter, boxClip, visibleObjectIndex, &surface);
 }
 
+uint32_t BimManager::measurementSurfaceOccurrenceForObject(uint32_t objectIndex) const {
+  const auto metadata = metadataForObject(objectIndex);
+  if (!metadata || metadata->geometryKind != BimGeometryKind::Mesh)
+    return std::numeric_limits<uint32_t>::max();
+  return objectIndex < measurementSurfaceOccurrences_.size()
+      ? measurementSurfaceOccurrences_[objectIndex] : objectIndex;
+}
+
+std::vector<MeasurementSurfaceTriangle> BimManager::measurementSurfaceTriangles(
+    uint32_t occurrence) const {
+  std::vector<MeasurementSurfaceTriangle> triangles;
+  if (occurrence == std::numeric_limits<uint32_t>::max() ||
+      measurementSurfaceOccurrenceForObject(occurrence) != occurrence)
+    return triangles;
+  const auto gather = [&](uint32_t object) {
+    if (object >= objectData_.size() || object >= objectDrawCommandOffsets_.size() ||
+        object >= objectDrawCommandCounts_.size())
+      return;
+    const size_t first = objectDrawCommandOffsets_[object];
+    const size_t end = std::min(first + objectDrawCommandCounts_[object],
+                                objectDrawCommands_.size());
+    const glm::dmat4 worldFromLocal(objectData_[object].model);
+    for (size_t index = first; index < end; ++index) {
+      const auto &command = objectDrawCommands_[index];
+      AppendMeasurementSurfaceTriangles(triangles, vertices_, indices_, command.firstIndex,
+          command.indexCount, command.firstIndex, worldFromLocal, indices_,
+          sourceTopologyVertexIds_);
+    }
+  };
+  gather(occurrence);
+  for (size_t object = size_t(occurrence) + 1; object < measurementSurfaceOccurrences_.size();
+       ++object) {
+    if (measurementSurfaceOccurrences_[object] == occurrence)
+      gather(static_cast<uint32_t>(object));
+  }
+  return triangles;
+}
+
 BimPickHit BimManager::pickRenderableObjectForDraws(
     const container::gpu::CameraData &cameraData, VkExtent2D viewportExtent,
     double cursorX, double cursorY, bool includeOpaque, bool includeTransparent,
@@ -3529,6 +3570,8 @@ BimPickHit BimManager::pickRenderableObjectForDraws(
             if (sectionPlaneClips(point, sectionPlaneEnabled, sectionPlane) ||
                 boxClipPlanesClip(point, boxClip)) continue;
             *measurementSurface = *hit;
+            if (metadata && metadata->geometryKind == BimGeometryKind::Mesh)
+              measurementSurface->firstIndex = static_cast<uint32_t>(index);
             nearest = {objectIndex, static_cast<float>(hit->distance),
                        projectDepth(cameraData, point), point, true, true};
             continue;
@@ -4563,9 +4606,27 @@ void BimManager::installDrawData(const container::geometry::dotbim::Model &model
   *metadataCatalog_ = std::move(prepared.catalog);
   *metadataIndex_ = std::move(prepared.index);
   elementMetadata_ = std::move(prepared.metadata);
+  sourceTopologyVertexIds_ = model.topologyVertexIds;
   objectLodMetadata_.clear();
   if (elementMetadata_.empty()) {
     return;
+  }
+  const bool hasSplitOccurrences = std::ranges::any_of(model.elements,
+      [](const auto &element) { return element.surfaceOccurrenceId != 0; });
+  if (hasSplitOccurrences) {
+    std::unordered_map<uint32_t, uint32_t> occurrenceRepresentatives;
+    measurementSurfaceOccurrences_.resize(elementMetadata_.size());
+    for (const auto row : elementMetadata_) {
+      uint32_t representative = row.objectIndex;
+      if (row.geometryKind == BimGeometryKind::Mesh &&
+          row.sourceElementIndex < model.elements.size()) {
+        const uint32_t sourceOccurrence = model.elements[row.sourceElementIndex].surfaceOccurrenceId;
+        if (sourceOccurrence != 0)
+          representative = occurrenceRepresentatives.try_emplace(sourceOccurrence, row.objectIndex)
+                               .first->second;
+      }
+      measurementSurfaceOccurrences_[row.objectIndex] = representative;
+    }
   }
 
   BimTextureMipPolicy mipPolicy{};
