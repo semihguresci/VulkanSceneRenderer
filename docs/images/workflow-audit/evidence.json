@@ -1,0 +1,892 @@
+{
+  "revision": "6463e46d0fa42654a9cb63278eda20fa0f39151b",
+  "executableSha256": "988f441815c45ae699568e5df8f3bc95af7615316c84dcf3954838c99a3ba761",
+  "validation": {
+    "apiVersion": "1.4.363",
+    "manifestSha256": "672a281330703083230ff02cabdd1afd524b600e0a11ae8610119e06e4183b02",
+    "librarySha256": "451ed11cbc799f858cbc0e843766d2990527c03f93f7a85f03bc1e67b605a435"
+  },
+  "models": {
+    "TeklaHouse.ifcx": "c5a42d143554ac3505bc6f55ee2e4962cb257eeaca0a0f9c49958b4ba823c401",
+    "taa_scene.gltf": "de9e0f3cafb133f6033b998c105d8a962dc5c82f3370dab9542b7ead80d54671"
+  },
+  "captureSettings": {
+    "width": 640,
+    "height": 480,
+    "displayMode": "lit",
+    "msaa": 1,
+    "taa": false,
+    "bloom": false,
+    "pathSamples": 16,
+    "samplesPerFrame": 4,
+    "bounces": 4,
+    "seed": 23
+  },
+  "sharedCameras": {
+    "tekla": [
+      [
+        1.37615966796875,
+        -0.6326012015342712,
+        5.947784302406944e-05,
+        -0.5947189331054688
+      ],
+      [
+        -1.9426272501732456e-06,
+        2.209277391433716,
+        4.032385550090112e-05,
+        -0.4031982421875
+      ],
+      [
+        -1.1767220497131348,
+        -0.7398216724395752,
+        6.955842400202528e-05,
+        -0.6955146789550781
+      ],
+      [
+        -65.0181655883789,
+        -23.16651725769043,
+        0.03903690725564957,
+        109.6699447631836
+      ]
+    ],
+    "materials": [
+      [
+        1.8106601238250732,
+        -1.6046380224565837e-08,
+        4.3207421147883895e-12,
+        -4.320309798799826e-08
+      ],
+      [
+        -8.040946236964933e-16,
+        2.3861403465270996,
+        1.5207236174319405e-05,
+        -0.15205715596675873
+      ],
+      [
+        -7.914646715789786e-08,
+        -0.3670984208583832,
+        9.884705650620162e-05,
+        -0.988371729850769
+      ],
+      [
+        5.144520400790498e-07,
+        -1.9089126586914062,
+        0.04933512210845947,
+        6.698119163513184
+      ]
+    ]
+  },
+  "render": {
+    "tekla-forward-raster-png": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "forward-raster",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "4b2b57d1848bcae59c9e6b9495935128f7c2418876ae711c4e45628d6fc112ad",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1
+        },
+        "plan": {
+          "active": "forward-raster",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "8140a043fc6b59a959ed7e7d0622d2a170dee3a47408398d65ca9bfe7a34e4ef",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1,
+          "file": "tekla-forward-raster.png"
+        },
+        "section": {
+          "active": "forward-raster",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "854b54ec14f514493a7311901d88a9b7ba0ac379a1562df4f48f2e84ab415b87",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1
+        },
+        "annotations": {
+          "active": "forward-raster",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "87b457212789ce36a9749e69633716009056029ed1f4ba410f9482e310a29f1b",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1
+        }
+      },
+      "changedRgbPixels": {
+        "base to plan": 61330,
+        "plan to section": 16706,
+        "section to annotations": 1135
+      },
+      "fallback": []
+    },
+    "materials-forward-raster-png": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "forward-raster",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "09a120965b3f6bc86a7587e52d5653a211cd67149eaa5bb30919b35d2ef21e46"
+        }
+      },
+      "changedRgbPixels": {},
+      "fallback": []
+    },
+    "tekla-forward-raster-exr": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "forward-raster",
+          "source": "raster-scene-composite",
+          "colorSpace": "linear-sRGB",
+          "sha256": "0f1887489ae51541991379ee1f2fc30d44c362fe79b54a5348076d2dbc83a096",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1
+        },
+        "plan": {
+          "active": "forward-raster",
+          "source": "raster-scene-composite",
+          "colorSpace": "linear-sRGB",
+          "sha256": "0f1887489ae51541991379ee1f2fc30d44c362fe79b54a5348076d2dbc83a096",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1
+        },
+        "section": {
+          "active": "forward-raster",
+          "source": "raster-scene-composite",
+          "colorSpace": "linear-sRGB",
+          "sha256": "c44da2bf5ea62f47fad9cb9a7acf3e2891c624dc7948c995459d1ceda514dafb",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1
+        },
+        "annotations": {
+          "active": "forward-raster",
+          "source": "raster-scene-composite",
+          "colorSpace": "linear-sRGB",
+          "sha256": "c44da2bf5ea62f47fad9cb9a7acf3e2891c624dc7948c995459d1ceda514dafb",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1
+        }
+      },
+      "changedRgbPixels": {
+        "base to plan": 0,
+        "plan to section": 10577,
+        "section to annotations": 0
+      },
+      "fallback": []
+    },
+    "materials-forward-raster-exr": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "forward-raster",
+          "source": "raster-scene-composite",
+          "colorSpace": "linear-sRGB",
+          "sha256": "bc1999b7ca239b6680cde329fff7ea705f1fb6ea4bf7515074ab30dad6a84fb0"
+        }
+      },
+      "changedRgbPixels": {},
+      "fallback": []
+    },
+    "tekla-deferred-raster-png": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "deferred-raster",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "45863438421753d32d220c9ccb4ba2317785b5d5a2e2c8977b44d93e0d6561b4",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1
+        },
+        "plan": {
+          "active": "deferred-raster",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "9fdd7c03018363481a98616853bfeac6f74f4f9a670f2f5de9480fbede2bf332",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1,
+          "file": "tekla-deferred-raster.png"
+        },
+        "section": {
+          "active": "deferred-raster",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "8bf5be9ba326cfaa1f8ab405949aac778dcc6111c3e2ec37f417092b7a40364c",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1
+        },
+        "annotations": {
+          "active": "deferred-raster",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "a51d60db7145045d7be0448aac769ef0d014cbe6fadb705293c93571ae084a3f",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1
+        }
+      },
+      "changedRgbPixels": {
+        "base to plan": 61330,
+        "plan to section": 17558,
+        "section to annotations": 1135
+      },
+      "fallback": []
+    },
+    "materials-deferred-raster-png": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "deferred-raster",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "5692a14e63de63e8d2074a621c999af39e2ee41dbbf9b27793bcea0ca1ea2b4c"
+        }
+      },
+      "changedRgbPixels": {},
+      "fallback": []
+    },
+    "tekla-deferred-raster-exr": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "deferred-raster",
+          "source": "raster-scene-composite",
+          "colorSpace": "linear-sRGB",
+          "sha256": "67e7dff621f35e9e3735246193b1ab6f4a43d2db55cbae3ddcd16b484fd5a030",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1
+        },
+        "plan": {
+          "active": "deferred-raster",
+          "source": "raster-scene-composite",
+          "colorSpace": "linear-sRGB",
+          "sha256": "67e7dff621f35e9e3735246193b1ab6f4a43d2db55cbae3ddcd16b484fd5a030",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1
+        },
+        "section": {
+          "active": "deferred-raster",
+          "source": "raster-scene-composite",
+          "colorSpace": "linear-sRGB",
+          "sha256": "49ce3c47f72d79dcba501ef872541a216b089041faa0f57080f6b2c751ebb8b9",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1
+        },
+        "annotations": {
+          "active": "deferred-raster",
+          "source": "raster-scene-composite",
+          "colorSpace": "linear-sRGB",
+          "sha256": "49ce3c47f72d79dcba501ef872541a216b089041faa0f57080f6b2c751ebb8b9",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1
+        }
+      },
+      "changedRgbPixels": {
+        "base to plan": 0,
+        "plan to section": 12541,
+        "section to annotations": 0
+      },
+      "fallback": []
+    },
+    "materials-deferred-raster-exr": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "deferred-raster",
+          "source": "raster-scene-composite",
+          "colorSpace": "linear-sRGB",
+          "sha256": "fca9467ffe2728907559ca51d81ae11480640e863060611451ee49fba43aabcf"
+        }
+      },
+      "changedRgbPixels": {},
+      "fallback": []
+    },
+    "tekla-ray-tracing-png": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "ray-tracing",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "3081882d0507ebca0a603e4bb5c50b21b430d18d05d6731c8759f65acb3abba1",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "vulkan-ray-tracing-pipeline",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 1,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        },
+        "plan": {
+          "active": "ray-tracing",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "5e48605800c151e0126b0191b87208d9c7e8c18bd07e7fca8a836da79492f09e",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "vulkan-ray-tracing-pipeline",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 1,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          },
+          "file": "tekla-ray-tracing.png"
+        },
+        "section": {
+          "active": "ray-tracing",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "756ebf132147947f42da52fdb009c60baba976aca151f2968cffb417d40037fa",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "vulkan-ray-tracing-pipeline",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 2,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        },
+        "annotations": {
+          "active": "ray-tracing",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "756ebf132147947f42da52fdb009c60baba976aca151f2968cffb417d40037fa",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "vulkan-ray-tracing-pipeline",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 2,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        }
+      },
+      "changedRgbPixels": {
+        "base to plan": 61330,
+        "plan to section": 21352,
+        "section to annotations": 0
+      },
+      "fallback": []
+    },
+    "materials-ray-tracing-png": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "ray-tracing",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "c3c51983e0518399288b7487f18623761e00cc60209ff277cd9b51196867b930",
+          "path": {
+            "backend": "vulkan-ray-tracing-pipeline",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 1,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        }
+      },
+      "changedRgbPixels": {},
+      "fallback": []
+    },
+    "tekla-ray-tracing-exr": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "ray-tracing",
+          "source": "path-trace-mean",
+          "colorSpace": "linear-sRGB",
+          "sha256": "68949580baf979c2dd6fa38fa36eb705ab50d09112703e683d4c86f06738f89f",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "vulkan-ray-tracing-pipeline",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 1,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        },
+        "plan": {
+          "active": "ray-tracing",
+          "source": "path-trace-mean",
+          "colorSpace": "linear-sRGB",
+          "sha256": "68949580baf979c2dd6fa38fa36eb705ab50d09112703e683d4c86f06738f89f",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "vulkan-ray-tracing-pipeline",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 1,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        },
+        "section": {
+          "active": "ray-tracing",
+          "source": "path-trace-mean",
+          "colorSpace": "linear-sRGB",
+          "sha256": "424b881b69150f1cd542f0392a127e5d2b241fba274e2ff708c6dc5718a9b515",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "vulkan-ray-tracing-pipeline",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 2,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        },
+        "annotations": {
+          "active": "ray-tracing",
+          "source": "path-trace-mean",
+          "colorSpace": "linear-sRGB",
+          "sha256": "424b881b69150f1cd542f0392a127e5d2b241fba274e2ff708c6dc5718a9b515",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "vulkan-ray-tracing-pipeline",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 2,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        }
+      },
+      "changedRgbPixels": {
+        "base to plan": 0,
+        "plan to section": 17478,
+        "section to annotations": 0
+      },
+      "fallback": []
+    },
+    "materials-ray-tracing-exr": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "ray-tracing",
+          "source": "path-trace-mean",
+          "colorSpace": "linear-sRGB",
+          "sha256": "afbc2bf01cbebaad51fb3e2837bb5a827cd4f2eec971cbb5e5c35311892485c3",
+          "path": {
+            "backend": "vulkan-ray-tracing-pipeline",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 1,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        }
+      },
+      "changedRgbPixels": {},
+      "fallback": []
+    },
+    "tekla-path-tracing-png": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "path-tracing",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "d64496dc8dc251ff05bf67a26e78db5fcdbd701be275875b352838d066a3358f",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "inline-ray-query",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 1,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        },
+        "plan": {
+          "active": "path-tracing",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "df21189b7a51a886e0494faca5b8a98beb40105f4ef0799e68240e213097fccf",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "inline-ray-query",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 1,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          },
+          "file": "tekla-path-tracing.png"
+        },
+        "section": {
+          "active": "path-tracing",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "7d865949d290cb0d88f9f5b7e244bb5147311c954e4aadf7b8f840bf730d6fbe",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "inline-ray-query",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 2,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        },
+        "annotations": {
+          "active": "path-tracing",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "7d865949d290cb0d88f9f5b7e244bb5147311c954e4aadf7b8f840bf730d6fbe",
+          "floorPlanRoute": "presentation-overlay",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "inline-ray-query",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 2,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        }
+      },
+      "changedRgbPixels": {
+        "base to plan": 61330,
+        "plan to section": 21352,
+        "section to annotations": 0
+      },
+      "fallback": []
+    },
+    "materials-path-tracing-png": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "path-tracing",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "3cdcb2ce341f767beab68cb104fe787c1941e529a7a5427dfcbb1e0710c31380",
+          "path": {
+            "backend": "inline-ray-query",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 1,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        }
+      },
+      "changedRgbPixels": {},
+      "fallback": []
+    },
+    "tekla-path-tracing-exr": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "path-tracing",
+          "source": "path-trace-mean",
+          "colorSpace": "linear-sRGB",
+          "sha256": "5bfdee7636007efdb028d02e5729257e13d0f2032c966ccc84e25014b8fc8fac",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "inline-ray-query",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 1,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        },
+        "plan": {
+          "active": "path-tracing",
+          "source": "path-trace-mean",
+          "colorSpace": "linear-sRGB",
+          "sha256": "5bfdee7636007efdb028d02e5729257e13d0f2032c966ccc84e25014b8fc8fac",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "inline-ray-query",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 1,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        },
+        "section": {
+          "active": "path-tracing",
+          "source": "path-trace-mean",
+          "colorSpace": "linear-sRGB",
+          "sha256": "a4fb24f055be1a64a312751595a08b648a80a02e97b11aab1e8ee4814289686b",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "inline-ray-query",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 2,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        },
+        "annotations": {
+          "active": "path-tracing",
+          "source": "path-trace-mean",
+          "colorSpace": "linear-sRGB",
+          "sha256": "a4fb24f055be1a64a312751595a08b648a80a02e97b11aab1e8ee4814289686b",
+          "floorPlanRoute": "excluded-from-scene-linear",
+          "floorPlanDrawCount": 1,
+          "path": {
+            "backend": "inline-ray-query",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 2,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        }
+      },
+      "changedRgbPixels": {
+        "base to plan": 0,
+        "plan to section": 17478,
+        "section to annotations": 0
+      },
+      "fallback": []
+    },
+    "materials-path-tracing-exr": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "path-tracing",
+          "source": "path-trace-mean",
+          "colorSpace": "linear-sRGB",
+          "sha256": "23b2e55bcb5f5a0e0113fe07cce27ad09ba4ac9c54b4e71e865de465ba048ef3",
+          "path": {
+            "backend": "inline-ray-query",
+            "attemptedSamplesPerPixel": 16,
+            "historyResets": 1,
+            "unsupportedSamples": 0,
+            "rejectedSamples": 0
+          }
+        }
+      },
+      "changedRgbPixels": {},
+      "fallback": []
+    },
+    "inline-no-ray-query": {
+      "validationErrors": false,
+      "validationLayer": true,
+      "captures": {
+        "base": {
+          "active": "deferred-raster",
+          "source": "viewport",
+          "colorSpace": "sRGB",
+          "sha256": "5692a14e63de63e8d2074a621c999af39e2ee41dbbf9b27793bcea0ca1ea2b4c"
+        }
+      },
+      "changedRgbPixels": {},
+      "fallback": [
+        "[warning] Requested render technique 'path-tracing' unavailable (Path tracing requires enabled Vulkan ray queries and bindless scene resources); using 'deferred-raster'."
+      ]
+    }
+  },
+  "workflowChecks": {
+    "replacement": {
+      "exitCode": 0,
+      "validationErrors": false,
+      "checkpoints": {
+        "4": {
+          "revision": "6463e46d0fa42654a9cb63278eda20fa0f39151b",
+          "technique": "forward-raster",
+          "primary": "",
+          "auxiliary": "TeklaHouse.ifcx",
+          "imported": 0,
+          "status": "",
+          "revisions": {
+            "geometry": 1,
+            "graph": 1,
+            "material": 14,
+            "objectData": 2
+          }
+        },
+        "8": {
+          "revision": "6463e46d0fa42654a9cb63278eda20fa0f39151b",
+          "technique": "forward-raster",
+          "primary": "",
+          "auxiliary": "TeklaHouse.ifc",
+          "imported": 10042,
+          "status": "Loaded model: <repo>\\build\\issue-117\\cmake\\models\\buildingSMART-IFC5-development\\examples\\Tekla House\\TeklaHouse.ifc\nComplete IFC import: 10042/10042 products imported, 0 skipped, 0 incomplete; 0 representation warnings",
+          "revisions": {
+            "geometry": 2,
+            "graph": 1,
+            "material": 32,
+            "objectData": 3
+          }
+        },
+        "12": {
+          "revision": "6463e46d0fa42654a9cb63278eda20fa0f39151b",
+          "technique": "forward-raster",
+          "primary": "",
+          "auxiliary": "TeklaHouse.ifc",
+          "imported": 10042,
+          "status": "Loaded model: <repo>\\build\\issue-117\\cmake\\models\\buildingSMART-IFC5-development\\examples\\Tekla House\\TeklaHouse.ifc\nComplete IFC import: 10042/10042 products imported, 0 skipped, 0 incomplete; 0 representation warnings",
+          "revisions": {
+            "geometry": 3,
+            "graph": 1,
+            "material": 50,
+            "objectData": 4
+          }
+        },
+        "16": {
+          "revision": "6463e46d0fa42654a9cb63278eda20fa0f39151b",
+          "technique": "forward-raster",
+          "primary": "",
+          "auxiliary": "TeklaHouse.ifc",
+          "imported": 10042,
+          "status": "Failed to load model: <repo>\\build\\issue-444\\review\\unavailable.ifc\nfailed to open IFC file: <repo>\\build\\issue-444\\review\\unavailable.ifc",
+          "revisions": {
+            "geometry": 3,
+            "graph": 1,
+            "material": 50,
+            "objectData": 4
+          }
+        },
+        "20": {
+          "revision": "6463e46d0fa42654a9cb63278eda20fa0f39151b",
+          "technique": "forward-raster",
+          "primary": "render-setup.gltf",
+          "auxiliary": "",
+          "imported": 0,
+          "status": "Loaded model: <repo>\\build\\issue-444\\editable\\render-setup.gltf",
+          "revisions": {
+            "geometry": 4,
+            "graph": 19,
+            "material": 52,
+            "objectData": 5
+          }
+        }
+      }
+    },
+    "mep": {
+      "exitCode": 0,
+      "validationErrors": false,
+      "expectedAndObserved": [
+        {
+          "label": "Wall",
+          "type": "IfcWall",
+          "authoredBase": 0.1,
+          "expectedRow": 348,
+          "overlayRows": [
+            346,
+            347,
+            348
+          ]
+        },
+        {
+          "label": "Water",
+          "type": "IfcPipeSegment",
+          "authoredBase": 1.25,
+          "expectedRow": 256,
+          "overlayRows": [
+            346,
+            347,
+            348
+          ]
+        },
+        {
+          "label": "Electrical",
+          "type": "IfcCableCarrierSegment",
+          "authoredBase": 2.7,
+          "expectedRow": 139,
+          "overlayRows": [
+            346,
+            347,
+            348
+          ]
+        }
+      ],
+      "revision": "6463e46d0fa42654a9cb63278eda20fa0f39151b",
+      "floorPlan": {
+        "color": [
+          1.0,
+          0.0,
+          1.0
+        ],
+        "depthTest": false,
+        "drawCount": 1,
+        "elevation": "source-elevation",
+        "enabled": true,
+        "lineWidth": 3.0,
+        "opacity": 1.0,
+        "pipeline": "bim-floor-plan-display-no-depth",
+        "pipelineReady": true,
+        "projectedGroundDrawCount": 1,
+        "rasterLineWidth": 3.0,
+        "recordedPipeline": "bim-floor-plan-display-no-depth",
+        "recordedRoute": "presentation",
+        "requested": true,
+        "sourceElevationDrawCount": 1,
+        "storeyFilter": "",
+        "viewportRoute": "presentation-overlay"
+      },
+      "artifacts": {
+        "mep-front.png": "4322c9ac92ac1fa5da8aa1f3d6fa3e7ff7ab7d93ce6c807a2a2f9f14c7c417fb",
+        "mep-front.png.capture.json": "e2e17f7dd9d2ca64281dafff0ac537f727a623ae883800ab6556fba6b76c2f1b",
+        "mep-sequence.json": "204d8ff5d1bf4e4adbc528866c678bbcf9f12b6885b953fc767b25bea48016eb",
+        "mep-camera.gltf": "e261795bac6e5c6af360f85c0d2c5e3a517ec6845ac766d83fcc636f6b16e7a6",
+        "mep-heights.bim": "baf5318ffcc179b673b463fae9f8e06ecd62a10484e970bcbf3a44b5632c6935"
+      }
+    },
+    "renderSetups": {
+      "exitCode": 0,
+      "validationErrors": false,
+      "pixelIdenticalReopen": true,
+      "authoredCameras": [
+        "Draft camera",
+        "Review camera"
+      ],
+      "invalidPreviewsRejected": true,
+      "primaryExportPreserved": true
+    },
+    "bcfExport": {
+      "orthographicViewToWorldScale": 2.52052,
+      "selectedComponentCount": 1,
+      "clippingPlaneCount": 0,
+      "sha256": "8ffdb639acba425efd5b20a7fd066bb07bffbd6a46470681c4affae3716f90d6"
+    },
+    "editing": {
+      "transforms": {
+        "deferred-raster": {
+          "passed": true,
+          "captures": 37
+        },
+        "forward-raster": {
+          "passed": true,
+          "captures": 37
+        }
+      },
+      "lights": {
+        "deferred-raster": {
+          "passed": true,
+          "captures": 22
+        },
+        "forward-raster": {
+          "passed": true,
+          "captures": 22
+        }
+      }
+    }
+  }
+}

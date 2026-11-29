@@ -1,0 +1,52 @@
+{
+  "bim": {
+    "floorPlan": {
+      "color": [
+        1.0,
+        0.0,
+        1.0
+      ],
+      "depthTest": false,
+      "drawCount": 1,
+      "elevation": "source-elevation",
+      "enabled": true,
+      "lineWidth": 3.0,
+      "opacity": 1.0,
+      "pipeline": "bim-floor-plan-display-no-depth",
+      "pipelineReady": true,
+      "projectedGroundDrawCount": 1,
+      "rasterLineWidth": 3.0,
+      "recordedPipeline": "bim-floor-plan-display-no-depth",
+      "recordedRoute": "presentation",
+      "requested": true,
+      "sourceElevationDrawCount": 1,
+      "storeyFilter": "",
+      "viewportRoute": "presentation-overlay"
+    },
+    "modelFormat": "bim",
+    "revision": "6463e46d0fa42654a9cb63278eda20fa0f39151b",
+    "technique": "deferred-raster"
+  },
+  "bimFloorPlanImageRoute": "presentation-overlay",
+  "build": {
+    "compiler": "MSVC-19.51.36260.0",
+    "configuration": "Release",
+    "revision": "6463e46d0fa42654a9cb63278eda20fa0f39151b"
+  },
+  "colorSpace": "sRGB",
+  "displayMode": 0,
+  "exposureMode": "manual",
+  "height": 480,
+  "includesUi": false,
+  "manualExposure": 0.25,
+  "sceneRevisions": {
+    "geometry": 1,
+    "graph": 19,
+    "material": 3,
+    "objectData": 2
+  },
+  "schemaVersion": 1,
+  "source": "viewport",
+  "toneMapper": 0,
+  "width": 640
+}
