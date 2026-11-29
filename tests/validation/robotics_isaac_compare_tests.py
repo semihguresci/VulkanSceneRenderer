@@ -20,6 +20,8 @@ from robotics_isaac_smoke import check_sdk_process
 
 
 NATIVE_TOOLS = None
+OBLIQUE_DIRECTION = (12 / 13, 4 / 13, 3 / 13)
+OBLIQUE_POSITION = (4., 4 / 3, 2.)
 
 SYNTHETIC_SCENE = '''#usda 1.0
 (
@@ -45,7 +47,7 @@ def fingerprint(path):
     return {"bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
 
 
-def manufacture_bundle(directory):
+def manufacture_bundle(directory, version=1):
     """Produce small synthetic receipts for protocol tests only."""
     directory.mkdir()
     source = directory / "lidar-corner.ifc"
@@ -71,11 +73,15 @@ def manufacture_bundle(directory):
                   ]}}
     write_json(directory / "simulation.json", simulation)
     results = []
-    for endpoint, hit_id, hit_point, normal, fraction in (
+    ray_receipts = [
             ([8, 0, 1], 27, [4, 0, 1], [-1, 0, 0], .5),
             ([0, 8, 1], 37, [0, 3, 1], [0, -1, 0], .375),
             ([0, 0, -7], 17, [0, 0, 0], [0, 0, 1], .125),
-            ([-8, 0, 1], None, None, None, None)):
+            ([-8, 0, 1], None, None, None, None),
+    ]
+    if version == 2:
+        ray_receipts.append(([96 / 13, 32 / 13, 37 / 13], 27, list(OBLIQUE_POSITION), [-1, 0, 0], 13 / 24))
+    for endpoint, hit_id, hit_point, normal, fraction in ray_receipts:
         hit = None if hit_id is None else {"entityId": f"bim/16:usd-corner-check/guid/22:{hit_id:022d}",
                                            "position": hit_point, "normal": normal, "fraction": fraction,
                                            "walkableSupport": hit_id == 17}
@@ -92,7 +98,7 @@ def manufacture_bundle(directory):
     write_replay_stage(directory / "replay.usda", "scene.usda", simulation)
     for name in ("simulator.log", "collision.log"):
         (directory / name).write_text("Synthetic receipts for unit testing only.\n", encoding="utf-8")
-    manifest = {"schema": "container.bim-robotics-isaac-smoke", "version": 1, "sourceNamespace": "usd-corner-check",
+    manifest = {"schema": "container.bim-robotics-isaac-smoke", "version": version, "sourceNamespace": "usd-corner-check",
                 "ticksPerSecond": 60, "witnessTicks": [0, 30, 60, 90],
                 "provenance": {"rendererImportScale": 2.5,
                     "authoredFixture": {"name": source.name, **fingerprint(source)}, "authoredScenario": {
@@ -104,11 +110,13 @@ def manufacture_bundle(directory):
 
 
 class BundleWorkspace(unittest.TestCase):
+    bundle_version = 1
+
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name).resolve() / "original"
-        self.manifest, self.simulation = manufacture_bundle(self.directory)
+        self.manifest, self.simulation = manufacture_bundle(self.directory, self.bundle_version)
 
     def refresh(self, name):
         self.manifest["files"][name] = fingerprint(self.directory / name)
@@ -124,6 +132,7 @@ class BundleIntegrityTests(BundleWorkspace):
         self.assertEqual(len(bundle["samples"]), 91)
         self.assertEqual(bundle["witnessTicks"], [0, 30, 60, 90])
         self.assertAlmostEqual(bundle["samples"][60]["yawRadians"], .35)
+        self.assertEqual([row["name"] for row in bundle["rays"]], ["wall-x", "wall-y", "floor", "clear"])
         self.assertEqual([row["distanceMeters"] for row in bundle["rays"]], [4., 3., 1., None])
         self.assertEqual([row["normalWorld"] for row in bundle["rays"]],
                          [[-1., 0., 0.], [0., -1., 0.], [0., 0., 1.], None])
@@ -176,6 +185,56 @@ class BundleIntegrityTests(BundleWorkspace):
         write_json(collision_path, collision)
         self.refresh("collision.json")
         self.assertEqual(load_bundle(self.directory)["rays"][0]["normalWorld"], normal)
+
+
+class VersionTwoBundleTests(BundleWorkspace):
+    bundle_version = 2
+
+    def test_load_preserves_ordered_oblique_witness_and_surface_normal(self):
+        rays = load_bundle(self.directory)["rays"]
+        self.assertEqual([ray["name"] for ray in rays], ["wall-x", "wall-y", "floor", "clear", "wall-x-oblique"])
+        self.assertEqual([ray["sourceId"] for ray in rays], [27, 37, 17, None, 27])
+        oblique = rays[-1]
+        self.assertEqual(oblique["normalWorld"], [-1., 0., 0.])
+        self.assertAlmostEqual(oblique["distanceMeters"], 13 / 3, places=10)
+        for actual, expected in zip(oblique["direction"], OBLIQUE_DIRECTION):
+            self.assertAlmostEqual(actual, expected, places=12)
+        position = [origin + direction * oblique["distanceMeters"]
+                    for origin, direction in zip(oblique["originMeters"], oblique["direction"])]
+        for actual, expected in zip(position, OBLIQUE_POSITION):
+            self.assertAlmostEqual(actual, expected, places=10)
+
+    def test_rehashed_version_two_missing_oblique_witness_is_rejected(self):
+        for name in ("queries.json", "collision.json"):
+            document = json.loads((self.directory / name).read_bytes())
+            document["raycasts"].pop()
+            write_json(self.directory / name, document)
+            self.refresh(name)
+        with self.assertRaisesRegex(RuntimeError, "ordered native collision rays"):
+            load_bundle(self.directory)
+
+    def test_rehashed_axis_aligned_substitution_cannot_replace_oblique_witness(self):
+        for name in ("queries.json", "collision.json"):
+            document = json.loads((self.directory / name).read_bytes())
+            document["raycasts"][-1] = copy.deepcopy(document["raycasts"][0])
+            write_json(self.directory / name, document)
+            self.refresh(name)
+        with self.assertRaisesRegex(RuntimeError, "wall-x-oblique"):
+            load_bundle(self.directory)
+
+    def test_version_one_rejects_the_extra_oblique_row(self):
+        self.manifest["version"] = 1
+        write_json(self.directory / "bundle.json", self.manifest)
+        with self.assertRaisesRegex(RuntimeError, "ordered native collision rays"):
+            load_bundle(self.directory)
+
+    def test_rehashed_native_oblique_normal_cannot_be_negated_ray_direction(self):
+        collision = json.loads((self.directory / "collision.json").read_bytes())
+        collision["raycasts"][-1]["hit"]["normal"] = [-component for component in OBLIQUE_DIRECTION]
+        write_json(self.directory / "collision.json", collision)
+        self.refresh("collision.json")
+        with self.assertRaisesRegex(RuntimeError, "wall-x-oblique.*normal"):
+            load_bundle(self.directory)
 
 
 @unittest.skipUnless(importlib.util.find_spec("pxr"), "OpenUSD required for stage composition controls")
@@ -248,17 +307,44 @@ class NativeFixtureTests(unittest.TestCase):
             bundle = load_bundle(moved)
             self.assertEqual(len(bundle["samples"]), 91)
             self.assertEqual(bundle["witnessTicks"], [0, 30, 60, 90])
-            self.assertEqual([ray["sourceId"] for ray in bundle["rays"]], [27, 37, 17, None])
+            self.assertEqual(manifest["version"], 2)
+            self.assertEqual([ray["name"] for ray in bundle["rays"]],
+                             ["wall-x", "wall-y", "floor", "clear", "wall-x-oblique"])
+            self.assertEqual([ray["sourceId"] for ray in bundle["rays"]], [27, 37, 17, None, 27])
             collision = json.loads((moved / "collision.json").read_bytes())
             expected_normals = [row["hit"]["normal"] if row["hit"] else None for row in collision["raycasts"]]
             self.assertEqual([ray["normalWorld"] for ray in bundle["rays"]], expected_normals)
             self.assertEqual(bundle["stage"], (moved / "replay.usda").resolve(strict=True))
             self.assertEqual(manifest["provenance"]["rendererImportScale"], 2.5)
             if importlib.util.find_spec("pxr") is not None:
-                from pxr import Usd
+                from pxr import Usd, UsdGeom
+                from robotics_isaac_usd_rays import verify_collider_rays
 
                 verify_dependencies(bundle)
-                verify_stage(Usd.Stage.Open(str(bundle["stage"])), bundle)
+                stage = Usd.Stage.Open(str(bundle["stage"]))
+                verified = verify_stage(stage, bundle)
+                witnesses = verified["usdRayWitnesses"]
+                self.assertEqual([row["name"] for row in witnesses],
+                                 ["wall-x", "wall-y", "floor", "clear", "wall-x-oblique"])
+                # Puncture the actual exported collider only in the anonymous
+                # session layer. Its bounds and the four original rays survive.
+                preserved = {path: path.read_bytes() for path in (bundle["scene"], bundle["stage"])}
+                wall = UsdGeom.Mesh(stage.GetPrimAtPath(verified["colliders"][27]))
+                self.assertTrue(wall)
+                counts = list(wall.GetFaceVertexCountsAttr().Get())
+                indices = list(wall.GetFaceVertexIndicesAttr().Get())
+                face = witnesses[-1]["faceIndex"]
+                first = sum(counts[:face])
+                del indices[first:first + counts[face]]
+                del counts[face]
+                stage.SetEditTarget(stage.GetSessionLayer())
+                wall.GetFaceVertexCountsAttr().Set(counts)
+                wall.GetFaceVertexIndicesAttr().Set(indices)
+                old_witnesses = verify_collider_rays(stage, verified["colliders"], bundle["rays"][:4])
+                self.assertEqual([row["name"] for row in old_witnesses], ["wall-x", "wall-y", "floor", "clear"])
+                with self.assertRaisesRegex(RuntimeError, "OpenUSD collider ray wall-x-oblique"):
+                    verify_stage(stage, bundle)
+                self.assertEqual({path: path.read_bytes() for path in preserved}, preserved)
 
 
 class SdkPhysicsWitnessTests(BundleWorkspace):
@@ -297,6 +383,15 @@ class SdkPhysicsWitnessTests(BundleWorkspace):
             _physics_witnesses(Mock(), self.bundle, self.verified, report)
         return report["rayWitnesses"]
 
+    def add_oblique_witness(self):
+        directory = self.directory.with_name("version-two")
+        manufacture_bundle(directory, version=2)
+        self.bundle = load_bundle(directory)
+        direction = tuple(self.bundle["rays"][-1]["direction"])
+        self.hits[direction] = {"hit": True, "collision": "/World/Colliders/XWall", "distance": 13 / 3,
+                                "position": OBLIQUE_POSITION, "normal": (-1., 0., 0.)}
+        return direction
+
     def test_physx_witness_accepts_normals_and_keeps_clear_ray(self):
         rows = self.run_witnesses()
         self.assertEqual([row["name"] for row in rows], ["wall-x", "wall-y", "floor", "clear"])
@@ -317,6 +412,20 @@ class SdkPhysicsWitnessTests(BundleWorkspace):
                 self.hits[(1, 0, 0)]["normal"] = normal
                 with self.assertRaisesRegex(RuntimeError, r"wall-x.*normal"):
                     self.run_witnesses()
+
+    def test_physx_oblique_witness_accepts_true_surface_normal(self):
+        self.add_oblique_witness()
+        rows = self.run_witnesses()
+        self.assertEqual([row["name"] for row in rows], ["wall-x", "wall-y", "floor", "clear", "wall-x-oblique"])
+        self.assertEqual(rows[-1]["actual"]["normal"], [-1., 0., 0.])
+        self.assertEqual(rows[-1]["expected"]["normalWorld"], [-1., 0., 0.])
+        self.assertEqual(rows[-1]["actual"]["position"], list(OBLIQUE_POSITION))
+
+    def test_physx_oblique_witness_rejects_negated_ray_direction(self):
+        direction = self.add_oblique_witness()
+        self.hits[direction]["normal"] = tuple(-component for component in direction)
+        with self.assertRaisesRegex(RuntimeError, "wall-x-oblique.*normal"):
+            self.run_witnesses()
 
 
 class SdkVersionTests(unittest.TestCase):

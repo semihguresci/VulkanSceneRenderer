@@ -10,6 +10,7 @@ from robotics_usd_roundtrip import PRODUCTS, SOURCE_NAMESPACE, TOLERANCE, requir
 
 
 BUNDLE_SCHEMA = "container.bim-robotics-isaac-smoke"
+BUNDLE_VERSION = 2
 PAYLOADS = {
     "lidar-corner.ifc", "scene.usda", "replay.usda", "simulation.json", "scenario.json", "simulator.log",
     "queries.json", "collision.json", "collision.log",
@@ -22,13 +23,16 @@ COMMANDS = ((0, .2, 0), (30, 0, .7), (75, 0, 0))
 POSE_TOLERANCE = 1e-9
 RAY_ORIGIN = (0, 0, 1)
 RAY_LENGTH = 8.
-# Independent metric witnesses from the IFC corner, in the order of the query file.
-RAYS = (
-    ("wall-x", (1, 0, 0), 27, 4.),
-    ("wall-y", (0, 1, 0), 37, 3.),
-    ("floor", (0, 0, -1), 17, 1.),
-    ("clear", (-1, 0, 0), None, None),
+# Direction, source STEP ID, distance in metres, and world-space surface
+# normal are independent witnesses from the authored corner.
+RAYS_V1 = (
+    ("wall-x", (1, 0, 0), 27, 4., (-1, 0, 0)),
+    ("wall-y", (0, 1, 0), 37, 3., (0, -1, 0)),
+    ("floor", (0, 0, -1), 17, 1., (0, 0, 1)),
+    ("clear", (-1, 0, 0), None, None, None),
 )
+RAYS = RAYS_V1 + (("wall-x-oblique", (12 / 13, 4 / 13, 3 / 13), 27, 13 / 3, (-1, 0, 0)),)
+RAYS_BY_VERSION = {1: RAYS_V1, BUNDLE_VERSION: RAYS}
 
 
 def finite_number(value, label):
@@ -72,15 +76,16 @@ def entity_id(source_id):
     return f"bim/{len(SOURCE_NAMESPACE)}:{SOURCE_NAMESPACE}/guid/22:{source_id:022d}"
 
 
-def load_rays(queries, collision):
+def load_rays(queries, collision, *, bundle_version=1):
     require(collision.get("schema") == "container.bim-collision-report" and type(collision.get("version")) is int
             and collision["version"] == 1 and collision.get("sourceNamespace") == SOURCE_NAMESPACE
             and collision.get("coordinates") == "ROS REP-103, metres", "Invalid native collision report metadata")
     requests, results = queries.get("raycasts"), collision.get("raycasts")
-    require(isinstance(requests, list) and isinstance(results, list) and len(requests) == len(results) == len(RAYS),
-            "Expected four ordered native collision rays")
+    specs = RAYS_BY_VERSION[bundle_version]
+    require(isinstance(requests, list) and isinstance(results, list) and len(requests) == len(results) == len(specs),
+            f"Expected {len(specs)} ordered native collision rays for bundle version {bundle_version}")
     rays = []
-    for (name, direction, source_id, distance), request, result in zip(RAYS, requests, results):
+    for (name, direction, source_id, distance, expected_normal), request, result in zip(specs, requests, results):
         end = [origin + RAY_LENGTH * axis for origin, axis in zip(RAY_ORIGIN, direction)]
         for label, row in (("query", request), ("result", result)):
             require(isinstance(row, dict), f"{name} ray {label} must be a JSON object")
@@ -100,7 +105,7 @@ def load_rays(queries, collision):
             point = [origin + distance * axis for origin, axis in zip(RAY_ORIGIN, direction)]
             check_vector(vector(hit.get("position"), f"{name} native hit position"), point, f"{name} native hit position")
             normal = vector(hit.get("normal"), f"{name} native hit normal")
-            check_vector(normal, [-axis for axis in direction], f"{name} native hit normal")
+            check_vector(normal, expected_normal, f"{name} native hit normal")
             require(hit.get("walkableSupport") is (source_id == 17), f"{name} native hit has the wrong support flag")
         rays.append({"name": name, "originMeters": list(RAY_ORIGIN), "direction": list(direction),
                      "maxDistanceMeters": RAY_LENGTH, "sourceId": source_id, "distanceMeters": measured,
@@ -175,9 +180,10 @@ def load_bundle(directory):
     directory = Path(directory).resolve(strict=True)
     require(directory.is_dir(), f"Expected a comparison bundle directory: {directory}")
     manifest = read_json(file_in(directory, "bundle.json"))
-    require(manifest.get("schema") == BUNDLE_SCHEMA and type(manifest.get("version")) is int
-            and manifest["version"] == 1 and manifest.get("sourceNamespace") == SOURCE_NAMESPACE,
-            "Invalid version 1 Isaac comparison bundle metadata")
+    version = manifest.get("version")
+    require(manifest.get("schema") == BUNDLE_SCHEMA and type(version) is int
+            and version in RAYS_BY_VERSION and manifest.get("sourceNamespace") == SOURCE_NAMESPACE,
+            "Invalid or unsupported Isaac comparison bundle metadata")
     witnesses = manifest.get("witnessTicks")
     require(isinstance(witnesses, list) and all(type(tick) is int for tick in witnesses)
             and witnesses == WITNESS_TICKS and type(manifest.get("ticksPerSecond")) is int
@@ -214,9 +220,10 @@ def load_bundle(directory):
     check_vector((finite_number(motion.get("translatedMetres"), "Manifest travel"),
                   finite_number(motion.get("turnedRadians"), "Manifest turn")),
                  (travelled, turned), "Bundle motion witnesses differ from native simulation", POSE_TOLERANCE)
-    rays = load_rays(read_json(paths["queries.json"]), read_json(paths["collision.json"]))
-    return {"stage": paths["replay.usda"], "scene": paths["scene.usda"], "ticksPerSecond": TICK_RATE,
-            "witnessTicks": witnesses, "robotId": ROBOT_ID, "samples": samples, "rays": rays}
+    rays = load_rays(read_json(paths["queries.json"]), read_json(paths["collision.json"]), bundle_version=version)
+    return {"bundleVersion": version, "stage": paths["replay.usda"], "scene": paths["scene.usda"],
+            "ticksPerSecond": TICK_RATE, "witnessTicks": witnesses, "robotId": ROBOT_ID,
+            "samples": samples, "rays": rays}
 
 
 def verify_dependencies(bundle):
@@ -282,6 +289,8 @@ def verify_robot(stage, bundle):
 
 def verify_stage(stage, bundle):
     """Check the actual composed stage and return pose, semantics and collision evidence."""
+    from robotics_isaac_usd_rays import verify_collider_rays
+
     verify_dependencies(bundle)
     require(stage and Path(stage.GetRootLayer().realPath).resolve() == bundle["stage"],
             "OpenUSD did not open the bundle's exact replay stage")
@@ -296,6 +305,8 @@ def verify_stage(stage, bundle):
         products[source_id] = {"path": path, "guid": guid, "entityId": stable_id, "ifcClass": PRODUCTS[source_id][0],
                                "labels": list(prim.GetAttribute("semantics:labels:class").Get())}
     verify_robot(stage, bundle)
-    return {"products": products, "colliders": {source_id: str(path) for source_id, path in collider_paths.items()},
+    usd_hits = verify_collider_rays(stage, collider_paths, bundle["rays"])
+    return {"bundleVersion": bundle["bundleVersion"],
+            "products": products, "colliders": {source_id: str(path) for source_id, path in collider_paths.items()},
             "samples": bundle["samples"], "ticksPerSecond": bundle["ticksPerSecond"],
-            "witnessTicks": bundle["witnessTicks"], "rays": bundle["rays"]}
+            "witnessTicks": bundle["witnessTicks"], "rays": bundle["rays"], "usdRayWitnesses": usd_hits}
