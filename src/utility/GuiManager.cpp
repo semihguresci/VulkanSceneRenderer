@@ -5960,6 +5960,34 @@ MeasurementCandidate AnnotationCandidate(const ReviewMeasurementAnchor &anchor) 
           .annotationSource = anchor.source};
 }
 
+ReviewMeasurementAnchor AnnotationAnchor(const MeasurementCandidate &point, bool fromGeometry,
+                                         ReviewMeasurementStatus status) {
+  return {.worldPosition = MeasurementStoragePoint(point.worldPosition), .fromGeometry = fromGeometry,
+          .snapKind = static_cast<util::ReviewMeasurementSnapKind>(point.kind), .occurrenceLabel = point.occurrenceLabel,
+          .metersPerRendererUnit = point.metersPerRendererUnit,
+          .worldEdge = ConvertMeasurementVertices<util::ReviewMeasurementPoint>(point.worldEdge, MeasurementStoragePoint),
+          .worldFace = ConvertMeasurementVertices<util::ReviewMeasurementPoint>(point.worldFace, MeasurementStoragePoint),
+          .source = point.annotationSource, .status = status};
+}
+
+ReviewMeasurementStatus AnnotationAnchorStatus(std::span<const ReviewMeasurementAnchor> anchors) {
+  return std::ranges::all_of(anchors, [](const auto &anchor) {
+    return anchor.status == ReviewMeasurementStatus::Verified;
+  }) ? ReviewMeasurementStatus::Verified : ReviewMeasurementStatus::Unverified;
+}
+
+bool HasStoredPlanarOutline(const ReviewMeasurement &record) {
+  if (record.loopVertexCounts.empty() || record.anchors.size() > util::kMaxReviewMeasurementPlanarVertices)
+    return false;
+  size_t remaining = record.anchors.size();
+  for (const auto count : record.loopVertexCounts) {
+    if (count < 3 || count > remaining)
+      return false;
+    remaining -= count;
+  }
+  return remaining == 0;
+}
+
 void ApplyMeasurementAnnotationObservation(ReviewMeasurement &record, const ReviewMeasurement &observation) {
   record.status = observation.status;
   if (MeasurementNeedsRebind(record.status)) {
@@ -6030,6 +6058,71 @@ const SurfaceSelectionControls &GuiManager::surfaceSelectionControls() const {
 
 std::optional<SurfaceSelectionAction> GuiManager::consumeSurfaceSelectionAction() {
   return std::exchange(surfaceSelectionAction_, std::nullopt);
+}
+
+std::optional<SurfaceMeasurementAnnotationRequest> GuiManager::consumeSurfaceAnnotationRequest() {
+  return std::exchange(surfaceAnnotationRequest_, std::nullopt);
+}
+
+std::optional<uint32_t> GuiManager::consumeSurfaceAnnotationSelectionRequest() {
+  return std::exchange(surfaceAnnotationSelectionRequest_, std::nullopt);
+}
+
+const util::ReviewMeasurement* GuiManager::measurementAnnotation(uint32_t id) const {
+  const auto saved = std::ranges::find_if(savedMeasurements_, [id](const auto& entry) {
+    return entry.record.id == id;
+  });
+  return saved == savedMeasurements_.end() ? nullptr : &saved->record;
+}
+
+void GuiManager::cancelSurfaceAnnotationRebind() {
+  surfaceAnnotationRebindId_.reset();
+  surfaceAnnotationRequest_.reset();
+  surfaceAnnotationSelectionRequest_.reset();
+}
+
+void GuiManager::beginSurfaceAnnotationRebind(const util::ReviewMeasurement& record) {
+  surfaceAnnotationRebindId_ = record.id;
+  if (record.status == util::ReviewMeasurementStatus::Verified)
+    surfaceAnnotationSelectionRequest_ = record.id;
+  else
+    surfaceAnnotationSelectionRequest_.reset();
+  measurementMode_ = MeasurementMode::SurfaceSelection;
+  surfaceSelectionControls_.operation = SurfaceSelectionOperation::Replace;
+  surfaceProjection_ = static_cast<renderer::MeasurementAreaPlane>(record.plane);
+  declaredMeasurementScale_ = record.calibrationStatus == util::ReviewMeasurementCalibrationStatus::Declared
+      ? record.metersPerRendererUnit : std::nullopt;
+  measurementScaleInput_ = record.metersPerRendererUnit.value_or(1.0);
+  surfaceSelectionControls_.regionMode = record.regionBox ? renderer::MeasurementRegionMode::Box
+                                                          : renderer::MeasurementRegionMode::Click;
+  if (record.regionBox) {
+    const auto& box = *record.regionBox;
+    setMeasurementRegionBox({
+        .center = {box.center[0], box.center[1], box.center[2]},
+        .rotationDegrees = {box.rotationDegrees[0], box.rotationDegrees[1], box.rotationDegrees[2]},
+        .dimensions = {box.dimensions[0], box.dimensions[1], box.dimensions[2]}});
+  }
+  surfaceSelectionAction_ = SurfaceSelectionAction::Clear;
+  measurementToolChange_ = ViewportTool::Measure;
+}
+
+void GuiManager::drawSurfaceAnnotationButton(util::ReviewMeasurementKind kind, const char* label) {
+  if (surfaceAnnotationRebindId_) {
+    const auto* original = measurementAnnotation(*surfaceAnnotationRebindId_);
+    if (!original || original->kind != kind) return;
+  }
+  ImGui::PushID(static_cast<int>(kind));
+  ImGui::BeginDisabled(surfaceAnnotationRequest_.has_value());
+  if (ImGui::SmallButton(surfaceAnnotationRebindId_ ? "Update annotation" : label)) {
+    using Plane = util::ReviewMeasurementPlane;
+    const auto plane = kind == util::ReviewMeasurementKind::SurfaceArea
+        ? static_cast<Plane>(surfaceProjection_) : Plane::AsDrawn;
+    surfaceAnnotationRequest_ = SurfaceMeasurementAnnotationRequest{
+        kind, plane, static_cast<util::ReviewMeasurementDisplayUnit>(measurementDisplayUnit_),
+        declaredMeasurementScale_, surfaceAnnotationRebindId_};
+  }
+  ImGui::EndDisabled();
+  ImGui::PopID();
 }
 
 void GuiManager::setSurfaceSelectionSummary(SurfaceSelectionSummary summary) {
@@ -6115,8 +6208,10 @@ bool GuiManager::commitMeasurementCandidate() {
 }
 
 GuiManager::MeasurementMode GuiManager::measurementDraftMode() const {
-  return measurementEditingIndex_ ? static_cast<MeasurementMode>(savedMeasurements_[*measurementEditingIndex_].record.kind)
-                                  : measurementMode_;
+  if (!measurementEditingIndex_)
+    return measurementMode_;
+  const auto kind = savedMeasurements_[*measurementEditingIndex_].record.kind;
+  return kind == ReviewMeasurementKind::PlanarArea ? MeasurementMode::PlanarArea : static_cast<MeasurementMode>(kind);
 }
 
 bool GuiManager::isAngleMeasurement(MeasurementMode mode) {
@@ -6314,23 +6409,42 @@ bool GuiManager::finishMeasurement() {
   }
   record.anchors.clear();
   record.anchors.reserve(measurementPoints_.size());
-  for (const auto &anchor : measurementPoints_) {
-    const auto &point = anchor.point;
-    record.anchors.push_back({.worldPosition = MeasurementStoragePoint(point.worldPosition), .fromGeometry = anchor.fromGeometry,
-        .snapKind = static_cast<util::ReviewMeasurementSnapKind>(point.kind), .occurrenceLabel = point.occurrenceLabel,
-        .metersPerRendererUnit = point.metersPerRendererUnit,
-        .worldEdge = ConvertMeasurementVertices<util::ReviewMeasurementPoint>(point.worldEdge, MeasurementStoragePoint),
-        .worldFace = ConvertMeasurementVertices<util::ReviewMeasurementPoint>(point.worldFace, MeasurementStoragePoint),
-        .source = point.annotationSource, .status = anchor.status});
+  for (const auto &anchor : measurementPoints_)
+    record.anchors.push_back(AnnotationAnchor(anchor.point, anchor.fromGeometry, anchor.status));
+  record.status = AnnotationAnchorStatus(record.anchors);
+  saveMeasurementAnnotation(std::move(record), measurementEditingIndex_);
+  clearMeasurementDraft();
+  return true;
+}
+
+bool GuiManager::appendMeasurementAnnotation(ReviewMeasurement record, std::optional<uint32_t> replaceId) {
+  if (!std::isfinite(record.canonicalValue) || record.canonicalValue < 0.0)
+    return false;
+  std::optional<size_t> replacement;
+  if (replaceId) {
+    if (record.status != ReviewMeasurementStatus::Verified)
+      return false;
+    const auto entry = std::ranges::find_if(savedMeasurements_, [&](const auto &saved) {
+      return saved.record.id == *replaceId && saved.record.kind == record.kind;
+    });
+    if (entry == savedMeasurements_.end())
+      return false;
+    replacement = static_cast<size_t>(entry - savedMeasurements_.begin());
+    record.id = entry->record.id;
+    record.name = entry->record.name;
+    record.visible = entry->record.visible;
+    record.displayUnit = entry->record.displayUnit;
   }
-  record.status = std::ranges::all_of(record.anchors, [](const auto &anchor) {
-    return anchor.status == ReviewMeasurementStatus::Verified;
-  }) ? ReviewMeasurementStatus::Verified : ReviewMeasurementStatus::Unverified;
+  saveMeasurementAnnotation(std::move(record), replacement);
+  return true;
+}
+
+void GuiManager::saveMeasurementAnnotation(ReviewMeasurement record, std::optional<size_t> replacement) {
   rememberMeasurementAnnotationEdit();
-  if (measurementEditingIndex_) {
-    auto &saved = savedMeasurements_[*measurementEditingIndex_];
+  if (replacement) {
+    auto &saved = savedMeasurements_[*replacement];
     saved = {std::move(record), measurementAnnotationRevision_};
-    selectedMeasurement_ = measurementEditingIndex_;
+    selectedMeasurement_ = replacement;
     statusMessage_ = "Updated " + saved.record.name;
   } else {
     do {
@@ -6338,16 +6452,22 @@ bool GuiManager::finishMeasurement() {
     } while (record.id == 0 || std::ranges::any_of(savedMeasurements_, [&](const auto &saved) {
       return saved.record.id == record.id;
     }));
-    record.name = "Measurement " + std::to_string(record.id);
+    if (record.name.empty())
+      record.name = "Measurement " + std::to_string(record.id);
     statusMessage_ = "Saved " + record.name;
     savedMeasurements_.push_back({std::move(record), measurementAnnotationRevision_});
     selectedMeasurement_ = savedMeasurements_.size() - 1;
   }
-  clearMeasurementDraft();
-  return true;
 }
 
 void GuiManager::clearMeasurementDraft() {
+  if (planarAreaBeforeAnnotationEdit_) {
+    planarOutline_ = std::move(planarAreaBeforeAnnotationEdit_->outline);
+    planarHistory_ = std::move(planarAreaBeforeAnnotationEdit_->history);
+    planarAreaBeforeAnnotationEdit_.reset();
+    planarResult_.reset();
+    resetPlanarVertexSelection();
+  }
   measurementPoints_.clear();
   measurementMovingAnchor_.reset();
   measurementSelectedAnchor_.reset();
@@ -6365,6 +6485,10 @@ void GuiManager::editSavedMeasurement(size_t index) {
   if (!measurementPoints_.empty() || measurementEditingIndex_ || index >= savedMeasurements_.size())
     return;
   const auto &record = savedMeasurements_[index].record;
+  if (record.kind == ReviewMeasurementKind::PlanarArea) {
+    editPlanarAreaAnnotation(index);
+    return;
+  }
   if (record.kind > ReviewMeasurementKind::FaceAngle || record.anchors.empty())
     return;
   const auto mode = static_cast<MeasurementMode>(record.kind);
@@ -6403,6 +6527,7 @@ std::vector<ReviewMeasurement> GuiManager::measurementAnnotations() const {
 
 void GuiManager::restoreMeasurementAnnotations(std::span<const ReviewMeasurement> records) {
   clearMeasurementDraft();
+  cancelSurfaceAnnotationRebind();
   ++measurementAnnotationRevision_;
   savedMeasurements_.clear();
   savedMeasurements_.reserve(records.size());
@@ -6478,8 +6603,12 @@ void GuiManager::stepMeasurementAnnotationHistory(bool redo) {
 
 void GuiManager::cancelMeasurement() {
   if (measurementDraftMode() == MeasurementMode::PlanarArea) {
-    if (planarMovingVertex_)
+    if (planarMovingVertex_) {
       statusMessage_ = "Cancelled planar vertex replacement";
+    } else if (measurementEditingIndex_) {
+      clearMeasurementDraft();
+      statusMessage_ = "Cancelled planar annotation edit";
+    }
     planarMovingVertex_.reset();
     measurementCandidate_.reset();
     return;
@@ -6490,6 +6619,7 @@ void GuiManager::cancelMeasurement() {
 
 void GuiManager::resetMeasurements(bool keepAnnotations) {
   clearMeasurementDraft();
+  cancelSurfaceAnnotationRebind();
   measurementToolChange_.reset();
   measurementSceneScale_.reset();
   declaredMeasurementScale_.reset();
@@ -6543,6 +6673,7 @@ bool GuiManager::closePlanarAreaLoop() {
 bool GuiManager::setPlanarAreaVertex(MeasurementAnchor anchor, std::optional<size_t> replacement) {
   if (!FiniteMeasurementPosition(anchor.point.worldPosition))
     return false;
+  anchor.status = anchor.point.annotationSource ? ReviewMeasurementStatus::Verified : ReviewMeasurementStatus::Unverified;
   auto &loop = planarOutline_.loops[planarOutline_.activeLoop];
   if (replacement) {
     if (*replacement >= loop.vertices.size())
@@ -6556,6 +6687,13 @@ bool GuiManager::setPlanarAreaVertex(MeasurementAnchor anchor, std::optional<siz
   }
   if (loop.closed || planarMovingVertex_)
     return false;
+  size_t vertexCount = 0;
+  for (const auto &outlineLoop : planarOutline_.loops)
+    vertexCount += outlineLoop.vertices.size();
+  if (vertexCount >= util::kMaxReviewMeasurementPlanarVertices) {
+    statusMessage_ = "The outline has reached the supported vertex limit";
+    return false;
+  }
   rememberPlanarAreaEdit();
   loop.vertices.push_back(std::move(anchor));
   return true;
@@ -6585,7 +6723,116 @@ renderer::MeasurementScale GuiManager::planarAreaScale() const {
   for (const auto &loop : planarOutline_.loops)
     for (const auto &anchor : loop.vertices)
       points.push_back({anchor.fromGeometry, anchor.point.metersPerRendererUnit});
+  if (measurementEditingIndex_) {
+    const auto scale = AnnotationScale(savedMeasurements_[*measurementEditingIndex_].record);
+    const auto sceneScale = scale.status == MeasurementUnitStatus::Known ? scale.metersPerRendererUnit : std::nullopt;
+    return renderer::ResolveMeasurementScale(points, sceneScale, measurementEditDeclaredScale_);
+  }
   return renderer::ResolveMeasurementScale(points, measurementSceneScale_, declaredMeasurementScale_);
+}
+
+bool GuiManager::hasPlanarAreaDraft() const {
+  return std::ranges::any_of(planarOutline_.loops, [](const auto &loop) { return !loop.vertices.empty(); });
+}
+
+bool GuiManager::planarAreaNeedsRebind() const {
+  return std::ranges::any_of(planarOutline_.loops, [](const auto &loop) {
+    return std::ranges::any_of(loop.vertices, [](const auto &anchor) { return MeasurementNeedsRebind(anchor.status); });
+  });
+}
+
+void GuiManager::editPlanarAreaAnnotation(size_t index) {
+  const auto &record = savedMeasurements_[index].record;
+  clearMeasurementDraft();
+  planarAreaBeforeAnnotationEdit_.emplace(PlanarAreaDraftSnapshot{
+      std::move(planarOutline_), std::move(planarHistory_)});
+  planarOutline_ = {};
+  planarHistory_.clear();
+  planarResult_.reset();
+  resetPlanarVertexSelection();
+  planarOutline_.plane = static_cast<MeasurementAreaPlane>(record.plane);
+  if (HasStoredPlanarOutline(record)) {
+    planarOutline_.loops.clear();
+    size_t index = 0;
+    for (const auto count : record.loopVertexCounts) {
+      auto &loop = planarOutline_.loops.emplace_back();
+      loop.closed = true;
+      loop.vertices.reserve(count);
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto &anchor = record.anchors[index++];
+        loop.vertices.push_back({AnnotationCandidate(anchor), anchor.fromGeometry, anchor.status});
+      }
+    }
+  }
+  measurementEditingIndex_ = index;
+  const auto scale = AnnotationScale(record);
+  if (scale.status == MeasurementUnitStatus::Declared)
+    measurementEditDeclaredScale_ = scale.metersPerRendererUnit;
+  measurementEditScaleInput_ = scale.metersPerRendererUnit.value_or(1.0);
+  measurementEditDisplayUnit_ = RulerDisplayUnit(record.displayUnit).value_or(measurementDisplayUnit_);
+
+  if (hasPlanarAreaDraft()) {
+    if (MeasurementNeedsRebind(record.status) && !planarAreaNeedsRebind())
+      planarOutline_.loops.front().vertices.front().status = record.status;
+    for (size_t loopIndex = 0; loopIndex < planarOutline_.loops.size(); ++loopIndex) {
+      const auto &vertices = planarOutline_.loops[loopIndex].vertices;
+      const auto point = std::ranges::find_if(vertices, [](const auto &anchor) { return MeasurementNeedsRebind(anchor.status); });
+      if (point == vertices.end())
+        continue;
+      planarOutline_.activeLoop = loopIndex;
+      planarSelectedVertex_ = static_cast<size_t>(point - vertices.begin());
+      planarNumericEdit_ = point->point.worldPosition;
+      break;
+    }
+    if (!planarSelectedVertex_) {
+      planarSelectedVertex_ = 0;
+      planarNumericEdit_ = planarOutline_.loops.front().vertices.front().point.worldPosition;
+    }
+  }
+}
+
+bool GuiManager::savePlanarAreaAnnotation() {
+  const auto *result = planarAreaResult();
+  if (!result || result->error != renderer::PlanarAreaError::None || planarMovingVertex_ ||
+      planarAreaNeedsRebind() || measurementEditObservationChanged_)
+    return false;
+  const auto scale = planarAreaScale();
+  const double factor = scale.metersPerRendererUnit.value_or(1.0);
+  const double value = result->area * factor * factor;
+  if (!std::isfinite(value) || value <= 0.0) {
+    statusMessage_ = "Area or calibration exceeds the supported range";
+    return false;
+  }
+  ReviewMeasurement record = measurementEditingIndex_ ? savedMeasurements_[*measurementEditingIndex_].record : ReviewMeasurement{};
+  record.kind = ReviewMeasurementKind::PlanarArea;
+  record.plane = static_cast<util::ReviewMeasurementPlane>(planarOutline_.plane);
+  record.displayUnit = static_cast<ReviewMeasurementDisplayUnit>(
+      measurementEditingIndex_ ? measurementEditDisplayUnit_ : measurementDisplayUnit_);
+  record.canonicalUnit = scale.metersPerRendererUnit ? ReviewMeasurementCanonicalUnit::SquareMeters
+                                                    : ReviewMeasurementCanonicalUnit::SquareRendererUnits;
+  record.canonicalValue = value;
+  record.calibrationStatus = static_cast<util::ReviewMeasurementCalibrationStatus>(scale.status);
+  record.metersPerRendererUnit = scale.metersPerRendererUnit;
+  record.anchors.clear();
+  record.loopVertexCounts.clear();
+  for (const auto &loop : planarOutline_.loops) {
+    record.loopVertexCounts.push_back(static_cast<uint32_t>(loop.vertices.size()));
+    for (const auto &anchor : loop.vertices)
+      record.anchors.push_back(AnnotationAnchor(anchor.point, anchor.fromGeometry, anchor.status));
+  }
+  record.status = AnnotationAnchorStatus(record.anchors);
+  const bool editing = measurementEditingIndex_.has_value();
+  saveMeasurementAnnotation(std::move(record), measurementEditingIndex_);
+  clearMeasurementDraft();
+  if (!editing) {
+    // Keep the chosen projection, ready for the next outline.
+    planarOutline_.loops.assign(1, {});
+    planarOutline_.activeLoop = 0;
+    planarHistory_.clear();
+    planarResult_.reset();
+    resetPlanarVertexSelection();
+  }
+  return true;
 }
 
 void GuiManager::drawSurfaceSelectionControls(bool active) {
@@ -6596,6 +6843,16 @@ void GuiManager::drawSurfaceSelectionControls(bool active) {
   using renderer::MeasurementSurfaceFilter;
   using renderer::MeasurementSurfacePickMode;
   constexpr ImGuiTableFlags actionsFlags = ImGuiTableFlags_SizingStretchSame;
+  if (surfaceAnnotationRebindId_) {
+    const auto* original = measurementAnnotation(*surfaceAnnotationRebindId_);
+    if (!original) {
+      cancelSurfaceAnnotationRebind();
+    } else {
+      ImGui::TextWrapped("Editing %s", original->name.c_str());
+      if (ImGui::SmallButton("Cancel annotation edit"))
+        cancelSurfaceAnnotationRebind();
+    }
+  }
   int region = static_cast<int>(surfaceSelectionControls_.regionMode);
   if (ImGui::Combo("Region", &region, "Click\0Rectangle\0Lasso\0" "3D box\0"))
     surfaceSelectionControls_.regionMode = static_cast<MeasurementRegionMode>(region);
@@ -6760,6 +7017,12 @@ void GuiManager::drawSurfaceAreaValues(const renderer::MeasurementScale &scale) 
                        MeasurementAreaLabel(summary.projectedAreasWorld[index], measurementDisplayUnit_, scale).c_str());
     ImGui::TextWrapped("Areas of projected faces are summed. Overlaps count separately.");
   }
+  const auto area = surfaceProjection_ == MeasurementAreaPlane::AsDrawn ? summary.surfaceAreaWorld
+      : summary.projectedAreasWorld[static_cast<size_t>(surfaceProjection_) - 1];
+  ImGui::BeginDisabled(!std::isfinite(area));
+  drawSurfaceAnnotationButton(util::ReviewMeasurementKind::SurfaceArea,
+      surfaceProjection_ == MeasurementAreaPlane::AsDrawn ? "Annotate surface area" : "Annotate projected area");
+  ImGui::EndDisabled();
   if (!summary.boundaryLoopLengthsWorld.empty() &&
       ImGui::TreeNodeEx("Boundary loop lengths", ImGuiTreeNodeFlags_DefaultOpen)) {
     const double factor = scale.metersPerRendererUnit.value_or(1.0);
@@ -6778,6 +7041,12 @@ void GuiManager::drawSurfaceVolumeValues(const renderer::MeasurementScale &scale
   if (matchedSeams > 0)
     ImGui::TextWrapped("Volume matched %zu exact source %s.", matchedSeams, matchedSeams == 1 ? "seam" : "seams");
   drawMeasurementSolidValues(surfaceSelectionSummary_.solids, scale);
+  const auto& solids = surfaceSelectionSummary_.solids;
+  ImGui::BeginDisabled(!std::ranges::all_of(solids, [](const auto& solid) {
+    return solid.materialVolumeWorld && std::isfinite(*solid.materialVolumeWorld);
+  }));
+  drawSurfaceAnnotationButton(util::ReviewMeasurementKind::SolidVolume, "Annotate material volume");
+  ImGui::EndDisabled();
 }
 
 void GuiManager::drawMeasurementSolidValues(std::span<const SurfaceSolidVolumeSummary> solids,
@@ -6846,6 +7115,9 @@ void GuiManager::drawMeasurementBoxResult() {
   const auto scale = ApplyMeasurementScaleDeclaration(result.measurementScale, declaredMeasurementScale_);
   ImGui::TextWrapped("Surface area inside box  %s",
                      MeasurementAreaLabel(result.clippedSurfaceAreaWorld, measurementDisplayUnit_, scale).c_str());
+  ImGui::BeginDisabled(!std::isfinite(result.clippedSurfaceAreaWorld));
+  drawSurfaceAnnotationButton(util::ReviewMeasurementKind::RegionArea, "Annotate area inside box");
+  ImGui::EndDisabled();
   ImGui::TextWrapped("Clipped source faces  %zu", result.clippedFaceCount);
   if (result.boundaryToleranceWorld > 0.0 && std::isfinite(result.boundaryToleranceWorld)) {
     const auto units = renderer::GetMeasurementDisplayUnits(measurementDisplayUnit_, scale.metersPerRendererUnit.has_value());
@@ -6861,11 +7133,26 @@ void GuiManager::drawMeasurementBoxResult() {
   if (!result.solids.empty()) {
     ImGui::SeparatorText("Material volume inside box");
     drawMeasurementSolidValues(result.solids, scale, true);
+    ImGui::BeginDisabled(!std::ranges::all_of(result.solids, [](const auto& solid) {
+      return solid.materialVolumeWorld && std::isfinite(*solid.materialVolumeWorld);
+    }));
+    drawSurfaceAnnotationButton(util::ReviewMeasurementKind::RegionVolume, "Annotate volume inside box");
+    ImGui::EndDisabled();
   }
 }
 
 void GuiManager::drawPlanarAreaControls(bool active) {
   using renderer::PlanarAreaError;
+  const bool editing = measurementEditingIndex_.has_value();
+  if (editing) {
+    ImGui::TextWrapped("Editing %s", savedMeasurements_[*measurementEditingIndex_].record.name.c_str());
+    if (ImGui::SmallButton("Cancel outline edit")) {
+      clearMeasurementDraft();
+      return;
+    }
+    if (measurementEditObservationChanged_)
+      ImGui::TextWrapped("The source changed during this edit. Cancel and reopen the annotation to edit its current outline.");
+  }
   drawMeasurementDisplayUnits();
   drawMeasurementSnapControls(MeasurementMode::PlanarArea);
   int plane = static_cast<int>(planarOutline_.plane);
@@ -6954,7 +7241,8 @@ void GuiManager::drawPlanarAreaControls(bool active) {
     ImGui::BeginDisabled(planarMovingVertex_.has_value());
     if (ImGui::BeginCombo("Edit vertex", preview.c_str())) {
       for (size_t index = 0; index < loop.vertices.size(); ++index) {
-        if (ImGui::Selectable(vertexLabel(index).c_str(), planarSelectedVertex_ == index)) {
+        const auto label = vertexLabel(index) + (MeasurementNeedsRebind(loop.vertices[index].status) ? " (re-anchor)" : "");
+        if (ImGui::Selectable(label.c_str(), planarSelectedVertex_ == index)) {
           planarSelectedVertex_ = index;
           planarNumericEdit_ = loop.vertices[index].point.worldPosition;
         }
@@ -6968,6 +7256,11 @@ void GuiManager::drawPlanarAreaControls(bool active) {
     const auto &anchor = loop.vertices[index];
     if (anchor.fromGeometry)
       ImGui::TextWrapped("%s  |  %s", MeasurementSnapLabel(anchor.point.kind), anchor.point.occurrenceLabel.c_str());
+    if (MeasurementNeedsRebind(anchor.status)) {
+      const auto status = util::ReviewMeasurementStatusLabel(anchor.status);
+      ImGui::TextWrapped("%.*s. Pick a replacement or enter fixed coordinates.",
+                         static_cast<int>(status.size()), status.data());
+    }
     if (planarMovingVertex_) {
       if (ImGui::SmallButton("Cancel move")) {
         planarMovingVertex_.reset();
@@ -7003,6 +7296,12 @@ void GuiManager::drawPlanarAreaControls(bool active) {
     ImGui::EndDisabled();
   }
 
+  if (planarAreaNeedsRebind()) {
+    ImGui::TextWrapped("Re-anchor the affected vertices before updating the saved area.");
+    return;
+  }
+  if (measurementEditObservationChanged_)
+    return;
   const auto *result = planarAreaResult();
   if (!result)
     return;
@@ -7018,12 +7317,15 @@ void GuiManager::drawPlanarAreaControls(bool active) {
     ImGui::TextWrapped("%s", PlanarAreaDiagnostic(result->error));
   } else {
     auto scale = planarAreaScale();
-    if (DrawMeasurementScaleDeclaration(scale, declaredMeasurementScale_, measurementScaleInput_))
+    auto &declaredScale = editing ? measurementEditDeclaredScale_ : declaredMeasurementScale_;
+    auto &scaleInput = editing ? measurementEditScaleInput_ : measurementScaleInput_;
+    if (DrawMeasurementScaleDeclaration(scale, declaredScale, scaleInput))
       scale = planarAreaScale();
-    ImGui::TextWrapped("Planar area  %s", MeasurementAreaLabel(result->area, measurementDisplayUnit_, scale).c_str());
+    const auto unit = editing ? measurementEditDisplayUnit_ : measurementDisplayUnit_;
+    ImGui::TextWrapped("Planar area  %s", MeasurementAreaLabel(result->area, unit, scale).c_str());
     const auto length = [&](double worldLength) {
       return MeasurementLengthLabel(worldLength * scale.metersPerRendererUnit.value_or(1.0),
-                                    measurementDisplayUnit_, scale.metersPerRendererUnit.has_value());
+                                    unit, scale.metersPerRendererUnit.has_value());
     };
     ImGui::TextWrapped("Total boundary length  %s", length(result->perimeter).c_str());
     if (result->loopLengths.size() > 1 && ImGui::TreeNodeEx("Loop lengths", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -7038,6 +7340,10 @@ void GuiManager::drawPlanarAreaControls(bool active) {
     ImGui::TextWrapped("Closure and contact  %.6g renderer units", result->closureTolerance);
     ImGui::TreePop();
   }
+  ImGui::BeginDisabled(result->error != PlanarAreaError::None || planarMovingVertex_.has_value());
+  if (ImGui::Button(editing ? "Apply outline changes" : "Save area annotation"))
+    savePlanarAreaAnnotation();
+  ImGui::EndDisabled();
 }
 
 void GuiManager::drawMeasurementAnchors() {
@@ -7171,6 +7477,8 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
   if (ImGui::Combo("Measurement type", &modeIndex,
                    "Two-point ruler\0Chained ruler\0Three-point angle\0Edge angle\0Face angle\0Surface selection\0Planar area\0")) {
     measurementMode_ = static_cast<MeasurementMode>(modeIndex);
+    if (measurementMode_ != MeasurementMode::SurfaceSelection)
+      cancelSurfaceAnnotationRebind();
     measurementCandidate_.reset();
     planarMovingVertex_.reset();
   }
@@ -7290,10 +7598,13 @@ void GuiManager::drawMeasurementAnnotations() {
     const size_t index = *selectedMeasurement_;
     auto &record = savedMeasurements_[index].record;
     const bool needsRebind = MeasurementNeedsRebind(record.status);
+    const bool editableOutline = record.kind == ReviewMeasurementKind::PlanarArea;
+    const bool meshQuantity = record.kind > ReviewMeasurementKind::PlanarArea;
     ImGui::PushID(static_cast<int>(record.id));
     if (needsRebind) {
       ImGui::TextWrapped("Last verified value  %s", AnnotationValueLabel(record).c_str());
-      ImGui::TextWrapped("Re-anchor the affected points to update this annotation.");
+      ImGui::TextWrapped("%s", meshQuantity ? "Select replacement source geometry to update this annotation."
+                                             : "Re-anchor the affected points to update this annotation.");
     } else if (record.kind == ReviewMeasurementKind::TwoPoint || record.kind == ReviewMeasurementKind::Chained) {
       std::vector<glm::dvec3> positions;
       positions.reserve(record.anchors.size());
@@ -7342,14 +7653,22 @@ void GuiManager::drawMeasurementAnnotations() {
       record.displayUnit = angle ? (displayUnit == 0 ? ReviewMeasurementDisplayUnit::Degrees : ReviewMeasurementDisplayUnit::Radians)
                                  : static_cast<ReviewMeasurementDisplayUnit>(displayUnit);
     }
-    ImGui::BeginDisabled(!measurementPoints_.empty() || record.kind > ReviewMeasurementKind::FaceAngle);
-    if (ImGui::SmallButton("Edit saved measurement"))
-      editSavedMeasurement(index);
-    if (ImGui::SmallButton("Re-anchor")) {
-      editSavedMeasurement(index);
-      if (measurementSelectedAnchor_) {
-        measurementMovingAnchor_ = measurementSelectedAnchor_;
-        measurementToolChange_ = ViewportTool::Measure;
+    ImGui::BeginDisabled(!measurementPoints_.empty() || (meshQuantity && hasPlanarAreaDraft()));
+    if (meshQuantity) {
+      if (ImGui::SmallButton("Re-anchor selection"))
+        beginSurfaceAnnotationRebind(record);
+    } else {
+      if (ImGui::SmallButton(editableOutline ? "Edit saved outline" : "Edit saved measurement"))
+        editSavedMeasurement(index);
+      if (ImGui::SmallButton("Re-anchor")) {
+        editSavedMeasurement(index);
+        if (measurementEditingIndex_ && editableOutline) {
+          planarMovingVertex_ = planarSelectedVertex_;
+          measurementToolChange_ = ViewportTool::Measure;
+        } else if (measurementEditingIndex_ && measurementSelectedAnchor_) {
+          measurementMovingAnchor_ = measurementSelectedAnchor_;
+          measurementToolChange_ = ViewportTool::Measure;
+        }
       }
     }
     ImGui::EndDisabled();
@@ -7935,7 +8254,7 @@ void GuiManager::drawPlanarAreaOverlay(const GuiPanelBounds &clipBounds,
   const bool replacementPreview = preview && planarMovingVertex_;
   const auto *result = planarAreaResult();
   const bool valid = result && result->error == renderer::PlanarAreaError::None;
-  const bool showFill = valid && !replacementPreview;
+  const bool showFill = valid && !replacementPreview && !planarAreaNeedsRebind() && !measurementEditObservationChanged_;
   if (showFill) {
     draw->Flags &= ~ImDrawListFlags_AntiAliasedFill;
     for (const auto &triangle : result->fillTriangles) {
@@ -7965,7 +8284,9 @@ void GuiManager::drawPlanarAreaOverlay(const GuiPanelBounds &clipBounds,
     for (size_t vertex = 0; vertex < count; ++vertex) {
       const bool selected = activeLoop && planarSelectedVertex_ == vertex;
       const bool offender = result && !valid && result->offendingLoop == index && result->offendingVertex == vertex;
-      marker(position(vertex), offender ? kSurfaceNonManifoldColor : color, selected || offender);
+      const bool unresolved = MeasurementNeedsRebind(loop.vertices[vertex].status);
+      marker(position(vertex), offender || unresolved ? kSurfaceNonManifoldColor : color,
+             selected || offender || unresolved);
     }
     if (activeLoop && preview && !replacementPreview)
       stroke(position(count - 1), measurementCandidate_->worldPosition, candidateColor, 1.2f);
@@ -7988,6 +8309,12 @@ void GuiManager::drawMeasurementAnnotationsOverlay(const GuiPanelBounds &clipBou
   auto *draw = ImGui::GetBackgroundDrawList(viewport);
   draw->PushClipRect(min, max, true);
   const float dpi = ImGui::GetStyle().FontScaleDpi;
+  struct PendingLabel {
+    ImVec2 anchor;
+    std::string text;
+  };
+  std::vector<PendingLabel> labels;
+  std::optional<PendingLabel> selectedLabel;
   const auto screenPoint = [&](const renderer::MeasurementProjectedPoint &point) {
     return ImVec2{viewport->Pos.x + static_cast<float>(point.screenPixels.x),
                   viewport->Pos.y + static_cast<float>(point.screenPixels.y)};
@@ -7999,12 +8326,25 @@ void GuiManager::drawMeasurementAnnotationsOverlay(const GuiPanelBounds &clipBou
   };
   const auto drawAnnotation = [&](size_t index) {
     const auto &record = savedMeasurements_[index].record;
-    if (!record.visible || measurementEditingIndex_ == index || record.anchors.empty())
+    if (!record.visible || measurementEditingIndex_ == index || (record.anchors.empty() && !record.regionBox))
       return;
     const bool stale = MeasurementNeedsRebind(record.status);
     const ImU32 color = stale ? IM_COL32(255, 180, 69, 255) : ImGui::GetColorU32(ImGuiCol_CheckMark);
     const ImU32 backdrop = IM_COL32(10, 16, 22, 240);
     std::optional<ImVec2> labelAnchor;
+    const auto stroke = [&](glm::dvec3 from, glm::dvec3 to, ImU32 tint, float width) {
+      const auto segment = renderer::ProjectMeasurementSegment(viewProjection, viewportPixels, from, to);
+      if (!segment)
+        return;
+      const auto a = screenPoint((*segment)[0]);
+      const auto b = screenPoint((*segment)[1]);
+      draw->AddLine(a, b, backdrop, (width + 1.5f) * dpi);
+      draw->AddLine(a, b, tint, width * dpi);
+      if (!labelAnchor) {
+        const ImVec2 center{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f};
+        if (ImRect(min, max).Contains(center)) labelAnchor = center;
+      }
+    };
     if (record.kind == ReviewMeasurementKind::TwoPoint || record.kind == ReviewMeasurementKind::Chained) {
       double visibleSpan = -1.0;
       for (size_t i = 0; i < record.anchors.size(); ++i) {
@@ -8031,16 +8371,57 @@ void GuiManager::drawMeasurementAnnotationsOverlay(const GuiPanelBounds &clipBou
           labelAnchor = center;
         }
       }
-    } else if (record.kind <= ReviewMeasurementKind::FaceAngle && record.anchors.size() <= 3) {
+    } else if (record.kind <= ReviewMeasurementKind::FaceAngle && !record.anchors.empty() && record.anchors.size() <= 3) {
       std::array<MeasurementCandidate, 3> points;
       std::ranges::transform(record.anchors, points.begin(), AnnotationCandidate);
       drawAngleMeasurementOverlay(clipBounds, viewProjection, std::span{points}.first(record.anchors.size()),
                                   static_cast<MeasurementMode>(record.kind), std::nullopt, false);
       const size_t vertex = record.kind == ReviewMeasurementKind::PointAngle && record.anchors.size() >= 2 ? 1 : 0;
       labelAnchor = project(points[vertex].worldPosition);
-    } else {
-      labelAnchor = project(MeasurementWorldPoint(record.anchors.front().worldPosition));
+    } else if (record.kind == ReviewMeasurementKind::PlanarArea && HasStoredPlanarOutline(record)) {
+      const auto origin = MeasurementWorldPoint(record.anchors.front().worldPosition);
+      const auto position = [&](size_t vertex) {
+        auto world = MeasurementWorldPoint(record.anchors[vertex].worldPosition);
+        switch (record.plane) {
+        case util::ReviewMeasurementPlane::XY: world.z = origin.z; break;
+        case util::ReviewMeasurementPlane::XZ: world.y = origin.y; break;
+        case util::ReviewMeasurementPlane::YZ: world.x = origin.x; break;
+        case util::ReviewMeasurementPlane::AsDrawn: break;
+        }
+        return world;
+      };
+      size_t first = 0;
+      for (const auto count : record.loopVertexCounts) {
+        const ImU32 tint = first == 0 || stale ? color : IM_COL32(163, 134, 249, 255);
+        for (uint32_t vertex = 0; vertex < count; ++vertex)
+          stroke(position(first + vertex), position(first + (vertex + 1) % count), tint, 1.65f);
+        first += count;
+      }
+    } else if (record.kind > ReviewMeasurementKind::PlanarArea) {
+      if (record.regionBox) {
+        const renderer::MeasurementRegionBox box{MeasurementWorldPoint(record.regionBox->center),
+            MeasurementWorldPoint(record.regionBox->rotationDegrees), MeasurementWorldPoint(record.regionBox->dimensions)};
+        if (const auto axes = renderer::MeasurementRegionBoxAxes(box)) {
+          std::array<glm::dvec3, 8> corners;
+          for (size_t corner = 0; corner < corners.size(); ++corner) {
+            const glm::dvec3 side(corner & 1U ? 0.5 : -0.5, corner & 2U ? 0.5 : -0.5, corner & 4U ? 0.5 : -0.5);
+            corners[corner] = box.center + *axes * (box.dimensions * side);
+          }
+          for (size_t corner = 0; corner < corners.size(); ++corner)
+            for (size_t bit = 1; bit < corners.size(); bit <<= 1)
+              if (!(corner & bit)) stroke(corners[corner], corners[corner | bit], color, 1.6f);
+        }
+      }
+      constexpr size_t maxFaceOutlines = 96;
+      for (size_t index = 0; index < std::min(maxFaceOutlines, record.anchors.size()); ++index) {
+        if (const auto &face = record.anchors[index].worldFace) {
+          for (size_t corner = 0; corner < face->size(); ++corner)
+            stroke(MeasurementWorldPoint((*face)[corner]), MeasurementWorldPoint((*face)[(corner + 1) % face->size()]), color, 1.15f);
+        }
+      }
     }
+    if (!labelAnchor && !record.anchors.empty())
+      labelAnchor = project(MeasurementWorldPoint(record.anchors.front().worldPosition));
     if (!labelAnchor || !ImRect(min, max).Contains(*labelAnchor))
       return;
     std::string label = record.name + "  |  " + AnnotationValueLabel(record);
@@ -8048,19 +8429,51 @@ void GuiManager::drawMeasurementAnnotationsOverlay(const GuiPanelBounds &clipBou
       label += "  |  ";
       label += util::ReviewMeasurementStatusLabel(record.status);
     }
-    const auto size = ImGui::CalcTextSize(label.c_str());
-    const float width = std::min(size.x, std::max(0.0f, clipBounds.size.x - 8.0f * dpi));
-    const float x = std::max(min.x + 4.0f * dpi, std::min(labelAnchor->x - width * 0.5f, max.x - width - 4.0f * dpi));
-    const float y = std::max(min.y + 2.0f * dpi, std::min(labelAnchor->y + 10.0f * dpi, max.y - size.y - 2.0f * dpi));
-    draw->AddRectFilled({x - 4.0f * dpi, y - 2.0f * dpi},
-                        {x + width + 4.0f * dpi, y + size.y + 2.0f * dpi}, backdrop, 3.0f * dpi);
-    ImGui::RenderTextEllipsis(draw, {x, y}, {x + width, y + size.y}, x + width,
-                               label.data(), label.data() + label.size(), nullptr);
+    if (selectedMeasurement_ == index)
+      selectedLabel = PendingLabel{*labelAnchor, std::move(label)};
+    else
+      labels.push_back({*labelAnchor, std::move(label)});
   };
   for (size_t index = 0; index < savedMeasurements_.size(); ++index)
     if (selectedMeasurement_ != index) drawAnnotation(index);
   if (selectedMeasurement_ && *selectedMeasurement_ < savedMeasurements_.size())
     drawAnnotation(*selectedMeasurement_);
+
+  // Several quantities can share the same faces or box. Place the selected
+  // label first and give overlapping readouts the next free line nearby.
+  std::vector<ImRect> occupied;
+  const auto drawLabel = [&](const PendingLabel& label) {
+    const auto size = ImGui::CalcTextSize(label.text.c_str());
+    const float width = std::min(size.x, clipBounds.size.x - 8.0f * dpi);
+    const float top = min.y + 2.0f * dpi;
+    const float bottom = max.y - size.y - 2.0f * dpi;
+    if (width <= 0.0f || top > bottom) return;
+    const float x = std::max(min.x + 4.0f * dpi,
+                             std::min(label.anchor.x - width * 0.5f, max.x - width - 4.0f * dpi));
+    const float preferred = std::clamp(label.anchor.y + 10.0f * dpi, top, bottom);
+    const auto bounds = [&](float y) {
+      return ImRect{{x - 4.0f * dpi, y - 2.0f * dpi}, {x + width + 4.0f * dpi, y + size.y + 2.0f * dpi}};
+    };
+    const auto overlaps = [&](float y) {
+      const auto rect = bounds(y);
+      return std::ranges::any_of(occupied, [&rect](const auto& other) { return rect.Overlaps(other); });
+    };
+    const float lineHeight = size.y + 6.0f * dpi;
+    float y = preferred;
+    while (y <= bottom && overlaps(y)) y += lineHeight;
+    if (y > bottom) {
+      y = preferred - lineHeight;
+      while (y >= top && overlaps(y)) y -= lineHeight;
+      if (y < top) return;
+    }
+    const auto rect = bounds(y);
+    occupied.push_back(rect);
+    draw->AddRectFilled(rect.Min, rect.Max, IM_COL32(10, 16, 22, 240), 3.0f * dpi);
+    ImGui::RenderTextEllipsis(draw, {x, y}, {x + width, y + size.y}, x + width,
+                               label.text.data(), label.text.data() + label.text.size(), nullptr);
+  };
+  if (selectedLabel) drawLabel(*selectedLabel);
+  for (const auto& label : labels) drawLabel(label);
   draw->PopClipRect();
 }
 

@@ -3,6 +3,7 @@
 #include "Container/utility/ContentFingerprint.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -60,8 +61,19 @@ enum class ReviewMeasurementCanonicalUnit {
 };
 enum class ReviewMeasurementCalibrationStatus { Known, Declared, Unknown, Incompatible };
 enum class ReviewMeasurementSnapKind { HitPoint, Vertex, Edge, EdgeMidpoint, FaceInterior, BoundsCorner, BoundsCenter };
+enum class ReviewMeasurementPlane { AsDrawn, XY, XZ, YZ };
 
 using ReviewMeasurementPoint = std::array<double, 3>;
+inline constexpr size_t kMaxReviewMeasurementPlanarVertices = 4096;
+inline constexpr size_t kMaxReviewMeasurementMeshFaces = 16384;
+
+struct ReviewMeasurementRegionBox {
+  ReviewMeasurementPoint center{};
+  ReviewMeasurementPoint rotationDegrees{};
+  // Full dimensions in renderer units, along the box's local axes.
+  ReviewMeasurementPoint dimensions{1.0, 1.0, 1.0};
+  bool operator==(const ReviewMeasurementRegionBox &) const = default;
+};
 
 struct ReviewMeasurementAnchorSource {
   ReviewProjectSelection object;
@@ -102,6 +114,10 @@ struct ReviewMeasurement {
   std::optional<double> metersPerRendererUnit;
   std::vector<ReviewMeasurementAnchor> anchors;
   ReviewMeasurementStatus status{ReviewMeasurementStatus::Unverified};
+  // Counts partition the flat planar anchors, with the outer loop first.
+  std::vector<uint32_t> loopVertexCounts;
+  ReviewMeasurementPlane plane{ReviewMeasurementPlane::AsDrawn};
+  std::optional<ReviewMeasurementRegionBox> regionBox;
 };
 
 struct ReviewProject {

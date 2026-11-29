@@ -415,11 +415,13 @@ TEST_F(SceneControllerGenerationGpu, SurfaceSelectionKeepsInstancedMaterialPrimi
     ASSERT_TRUE(pick.hit);
     EXPECT_EQ(controller->measurementSurfaceOccurrenceForNode(pick.nodeIndex), occurrence);
     EXPECT_EQ(face.firstIndex, seed);
+    EXPECT_EQ(front->rawDrawIndex, pick.nodeIndex);
     const auto sourceFace = controller->measurementSourceFace(pick.nodeIndex, 0);
     ASSERT_TRUE(sourceFace);
     EXPECT_EQ(sourceFace->localPositions, (std::array{glm::dvec3(0, 0, 0),
         glm::dvec3(1, 0, 0), glm::dvec3(0, 1, 0)}));
     EXPECT_EQ(sourceFace->worldPositions, face.triangle);
+    EXPECT_EQ(sourceFace->sourceFirstIndex, face.firstIndex);
     EXPECT_FALSE(controller->measurementSourceFace(pick.nodeIndex, 2));
     const auto reconstructed = sourceFace->worldPositions[0] +
         sourceFace->worldEdges[0] * face.barycentric[1] + sourceFace->worldEdges[1] * face.barycentric[2];
@@ -1106,12 +1108,14 @@ TEST_F(SceneControllerGenerationGpu, BimSurfaceSelectionUsesInstalledIfcFaceIdsA
     const auto triangle = std::ranges::find(triangles, face.firstIndex, &MeasurementSurfaceTriangle::id);
     ASSERT_NE(triangle, triangles.end());
     EXPECT_EQ(triangle->worldPositions, face.triangle);
+    EXPECT_EQ(triangle->rawDrawIndex, pick.objectIndex);
     EXPECT_LT(glm::length(face.worldPosition - glm::dvec3(target)), 1e-5);
     const auto ordinal = bim.measurementSourceTriangleOrdinal(pick.objectIndex, face.firstIndex);
     ASSERT_TRUE(ordinal);
     const auto sourceFace = bim.measurementSourceFace(pick.objectIndex, *ordinal);
     ASSERT_TRUE(sourceFace);
     EXPECT_EQ(sourceFace->worldPositions, face.triangle);
+    EXPECT_EQ(sourceFace->sourceFirstIndex, face.firstIndex);
     EXPECT_FALSE(bim.measurementSourceTriangleOrdinal(pick.objectIndex, face.firstIndex + 1));
     EXPECT_FALSE(bim.measurementSourceFace(pick.objectIndex, UINT32_MAX));
     const glm::vec3 placement(1.5f, -4.0f, 2.0f);

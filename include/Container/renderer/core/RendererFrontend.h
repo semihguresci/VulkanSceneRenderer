@@ -17,6 +17,7 @@
 #include <memory>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -101,6 +102,8 @@ struct ReviewProjectSource;
 struct ReviewMeasurement;
 struct ReviewMeasurementAnchor;
 struct ReviewMeasurementAnchorSource;
+enum class ReviewMeasurementKind;
+enum class ReviewMeasurementPlane;
 enum class ReviewMeasurementStatus;
 }
 namespace container::asl { class PoseReplayScene; }
@@ -125,6 +128,7 @@ struct AppConfig;
 namespace container::renderer {
 struct MeasurementSurfaceHit;
 struct MeasurementSnapPoint;
+struct MeasurementSourceFace;
 class BloomManager;
 class OpenVdbVolumeRenderer;
 class TemporalManager;
@@ -1302,8 +1306,11 @@ private:
   void openReviewProject(const std::filesystem::path& path);
   void saveReviewProject(const std::filesystem::path& path);
   void restoreReviewProjectView();
-  void revalidateReviewMeasurements(std::vector<container::util::ReviewMeasurement>& measurements) const;
-  void refreshReviewMeasurementObservations();
+  void revalidateReviewMeasurements(std::vector<container::util::ReviewMeasurement>& measurements,
+                                    bool forceMeshQuantities = true) const;
+  void refreshReviewMeasurementObservations(bool forceMeshQuantities = false);
+  void processSurfaceMeasurementAnnotation();
+  bool restoreReviewMeshSelection(const container::util::ReviewMeasurement& measurement);
   void exportReviewMeasurements(const std::filesystem::path& path);
   [[nodiscard]] std::optional<container::util::ReviewProjectSelection> reviewMeasurementSourceIdentity(bool bim) const;
   void publishReviewProjectUi();
@@ -1397,8 +1404,26 @@ private:
   [[nodiscard]] std::optional<util::ReviewMeasurementAnchorSource> captureMeasurementAnnotationSource(
       bool bim, uint32_t index, const MeasurementSurfaceHit& surface,
       const MeasurementSnapPoint& snap) const;
+  [[nodiscard]] std::optional<util::ReviewMeasurementAnchorSource> captureMeasurementFaceReference(
+      bool bim, uint32_t drawIndex, uint32_t firstIndex, const util::ReviewProjectSelection& identity,
+      MeasurementSourceFace& face) const;
   [[nodiscard]] util::ReviewMeasurementStatus resolveMeasurementAnnotationAnchor(
       util::ReviewMeasurementAnchor& anchor, bool bim) const;
+  [[nodiscard]] util::ReviewMeasurementStatus resolveMeasurementFaceReference(
+      const util::ReviewMeasurementAnchorSource& reference, bool bim, MeasurementSourceFace& face,
+      uint32_t& drawIndex, std::optional<std::span<const uint32_t>> gltfCandidates = std::nullopt) const;
+  [[nodiscard]] std::optional<std::array<uint32_t, 3>> measurementGltfDrawIdentity(uint32_t index) const;
+  struct ReviewMeshSelectedFace {
+    bool bim;
+    uint32_t drawIndex;
+    uint32_t firstIndex;
+  };
+  [[nodiscard]] std::optional<std::vector<ReviewMeshSelectedFace>> reviewMeshSelectedFaces();
+  [[nodiscard]] std::optional<util::ReviewMeasurement> captureReviewMeshMeasurement(
+      util::ReviewMeasurementKind kind, util::ReviewMeasurementPlane plane,
+      std::optional<double> declaredScale);
+  [[nodiscard]] util::ReviewMeasurementStatus recalculateReviewMeshMeasurement(
+      util::ReviewMeasurement& candidate, bool force) const;
   void synchronizeSurfaceSelection();
   void selectMeasurementSurface(bool bim, uint32_t nodeOrObject, uint32_t firstIndex);
   void editMeasurementSurfaceSelection(container::ui::SurfaceSelectionAction action);

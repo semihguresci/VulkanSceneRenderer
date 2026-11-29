@@ -75,13 +75,34 @@ bool StoreSnapCoordinates(ReviewMeasurementAnchorSource& source, const Measureme
 
 std::optional<ReviewMeasurementAnchorSource> RendererFrontend::captureMeasurementAnnotationSource(
     bool bim, uint32_t index, const MeasurementSurfaceHit& surface, const MeasurementSnapPoint& snap) const {
-  ReviewMeasurementAnchorSource source;
+  const auto identity = reviewMeasurementSourceIdentity(bim);
+  if (!identity) return std::nullopt;
+  MeasurementSourceFace face;
+  auto source = captureMeasurementFaceReference(bim, index, surface.firstIndex, *identity, face);
+  if (!source || face.worldPositions != surface.triangle || !StoreSnapCoordinates(*source, surface, snap))
+    return std::nullopt;
+  return source;
+}
+
+std::optional<std::array<uint32_t, 3>> RendererFrontend::measurementGltfDrawIdentity(uint32_t index) const {
+  const auto* node = sceneGraph_.getNode(index);
+  if (!node) return std::nullopt;
+  const auto owner = GltfSourceNode(sceneGraph_, *node);
+  const auto primitive = SourceIndex(node->sourcePrimitiveIndex);
+  if (!owner || !primitive) return std::nullopt;
+  return std::array{*owner, *primitive, SourceIndex(node->sourceInstanceIndex).value_or(UINT32_MAX)};
+}
+
+std::optional<ReviewMeasurementAnchorSource> RendererFrontend::captureMeasurementFaceReference(
+    bool bim, uint32_t index, uint32_t firstIndex, const util::ReviewProjectSelection& identity,
+    MeasurementSourceFace& geometry) const {
+  ReviewMeasurementAnchorSource source{.object = identity};
   std::optional<MeasurementSourceFace> face;
   if (bim && subs_.bimManager) {
     const auto& manager = *subs_.bimManager;
     const auto row = manager.metadataForObject(index);
     if (!row || (row->guid.empty() && row->sourceId.empty())) return std::nullopt;
-    const auto triangle = manager.measurementSourceTriangleOrdinal(index, surface.firstIndex);
+    const auto triangle = manager.measurementSourceTriangleOrdinal(index, firstIndex);
     if (!triangle) return std::nullopt;
     source.object.ifcGuid = row->guid;
     source.object.ifcSourceId = row->sourceId;
@@ -100,26 +121,21 @@ std::optional<ReviewMeasurementAnchorSource> RendererFrontend::captureMeasuremen
     if (!source.object.gltfSourceNode || !source.object.gltfPrimitive || node->primitiveIndex >= ranges.size())
       return std::nullopt;
     const auto& range = ranges[node->primitiveIndex];
-    if (surface.firstIndex < range.firstIndex) return std::nullopt;
-    const uint32_t offset = surface.firstIndex - range.firstIndex;
+    if (firstIndex < range.firstIndex) return std::nullopt;
+    const uint32_t offset = firstIndex - range.firstIndex;
     if (offset % 3u != 0u || offset / 3u >= range.indexCount / 3u) return std::nullopt;
     source.triangle = offset / 3u;
     face = subs_.sceneController->measurementSourceFace(index, source.triangle);
   }
-  if (!face || face->worldPositions != surface.triangle || !StoreSnapCoordinates(source, surface, snap))
-    return std::nullopt;
-  const auto identity = reviewMeasurementSourceIdentity(bim);
-  if (!identity) return std::nullopt;
-  source.object.sourceKey = identity->sourceKey;
-  source.object.fingerprint = identity->fingerprint;
+  if (!face) return std::nullopt;
+  geometry = *face;
   source.localFace = StoredFace(face->localPositions);
   return source;
 }
 
-ReviewMeasurementStatus RendererFrontend::resolveMeasurementAnnotationAnchor(
-    util::ReviewMeasurementAnchor& anchor, bool bim) const {
-  if (!anchor.source) return ReviewMeasurementStatus::Unverified;
-  const auto& reference = *anchor.source;
+ReviewMeasurementStatus RendererFrontend::resolveMeasurementFaceReference(
+    const ReviewMeasurementAnchorSource& reference, bool bim, MeasurementSourceFace& geometry,
+    uint32_t& drawIndex, std::optional<std::span<const uint32_t>> gltfCandidates) const {
   const auto& object = reference.object;
   std::optional<MeasurementSourceFace> face;
   if (bim && subs_.bimManager) {
@@ -138,42 +154,54 @@ ReviewMeasurementStatus RendererFrontend::resolveMeasurementAnnotationAnchor(
       if (!candidate || StoredFace(candidate->localPositions) != reference.localFace) continue;
       if (face) return ReviewMeasurementStatus::Ambiguous;
       face = std::move(candidate);
+      drawIndex = index;
     }
   } else if (!bim && subs_.sceneManager && subs_.sceneController) {
     if (!object.gltfSourceNode || !object.gltfPrimitive || !object.gltfScene ||
         *object.gltfScene != subs_.sceneManager->selectedScene())
       return ReviewMeasurementStatus::Unresolved;
-    for (uint32_t index : sceneGraph_.renderableNodes()) {
-      const auto* node = sceneGraph_.getNode(index);
-      if (!node || !sceneGraph_.isNodeActive(index) ||
-          GltfSourceNode(sceneGraph_, *node) != object.gltfSourceNode ||
-          SourceIndex(node->sourcePrimitiveIndex) != object.gltfPrimitive ||
-          SourceIndex(node->sourceInstanceIndex) != object.gltfInstance)
+    const std::array identity{*object.gltfSourceNode, *object.gltfPrimitive,
+        object.gltfInstance.value_or(UINT32_MAX)};
+    for (uint32_t index : gltfCandidates.value_or(sceneGraph_.renderableNodes())) {
+      if (measurementGltfDrawIdentity(index) != identity || !sceneGraph_.isNodeActive(index))
         continue;
       auto candidate = subs_.sceneController->measurementSourceFace(index, reference.triangle);
       if (!candidate || StoredFace(candidate->localPositions) != reference.localFace) continue;
       if (face) return ReviewMeasurementStatus::Ambiguous;
       face = std::move(candidate);
+      drawIndex = index;
     }
   }
   if (!face || glm::cross(face->worldEdges[0], face->worldEdges[1]) == glm::dvec3(0.0))
     return ReviewMeasurementStatus::Unresolved;
+  geometry = *face;
+  return ReviewMeasurementStatus::Verified;
+}
+
+ReviewMeasurementStatus RendererFrontend::resolveMeasurementAnnotationAnchor(
+    util::ReviewMeasurementAnchor& anchor, bool bim) const {
+  if (!anchor.source) return ReviewMeasurementStatus::Unverified;
+  const auto& reference = *anchor.source;
+  MeasurementSourceFace face;
+  uint32_t drawIndex{};
+  const auto status = resolveMeasurementFaceReference(reference, bim, face, drawIndex);
+  if (status != ReviewMeasurementStatus::Verified) return status;
   if (reference.edgeCorners && ((*reference.edgeCorners)[0] >= 3u ||
       (*reference.edgeCorners)[1] >= 3u || (*reference.edgeCorners)[0] == (*reference.edgeCorners)[1]))
     return ReviewMeasurementStatus::Unresolved;
 
-  const auto position = face->worldPositions[0] + face->worldEdges[0] * reference.barycentric[1] +
-      face->worldEdges[1] * reference.barycentric[2];
+  const auto position = face.worldPositions[0] + face.worldEdges[0] * reference.barycentric[1] +
+      face.worldEdges[1] * reference.barycentric[2];
   if (!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z))
     return ReviewMeasurementStatus::Unresolved;
   anchor.worldPosition = StoredPoint(position);
   anchor.metersPerRendererUnit = bim ? subs_.bimManager->modelMetersPerRendererUnit() : gltfMeasurementScale();
   if (reference.edgeCorners) {
     const auto [a, b] = *reference.edgeCorners;
-    anchor.worldEdge = std::array{StoredPoint(face->worldPositions[a]), StoredPoint(face->worldPositions[b])};
+    anchor.worldEdge = std::array{StoredPoint(face.worldPositions[a]), StoredPoint(face.worldPositions[b])};
   }
   if (anchor.snapKind == util::ReviewMeasurementSnapKind::FaceInterior)
-    anchor.worldFace = StoredFace(face->worldPositions);
+    anchor.worldFace = StoredFace(face.worldPositions);
   return ReviewMeasurementStatus::Verified;
 }
 

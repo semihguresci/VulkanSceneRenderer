@@ -2563,7 +2563,7 @@ std::vector<MeasurementSurfaceTriangle> SceneController::measurementSurfaceTrian
     AppendMeasurementSurfaceTriangles(triangles, vertices, drawIndices,
         drawRange ? drawRange->firstIndex : sourceRange.firstIndex,
         drawRange ? std::min(drawRange->indexCount, sourceRange.indexCount) : sourceRange.indexCount,
-        sourceRange.firstIndex, glm::dmat4(node->worldTransform), sourceIndices);
+        sourceRange.firstIndex, glm::dmat4(node->worldTransform), sourceIndices, {}, nodeId);
 
     int positionAccessor = -1;
     if (node->sourceMeshIndex >= 0 && static_cast<size_t>(node->sourceMeshIndex) < authored.meshes.size() &&

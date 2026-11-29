@@ -3478,7 +3478,7 @@ std::vector<MeasurementSurfaceTriangle> BimManager::measurementSurfaceTriangles(
       const auto &command = objectDrawCommands_[index];
       AppendMeasurementSurfaceTriangles(triangles, vertices_, indices_, command.firstIndex,
           command.indexCount, command.firstIndex, worldFromLocal, indices_,
-          sourceTopologyVertexIds_);
+          sourceTopologyVertexIds_, object);
     }
   };
   gather(occurrence);

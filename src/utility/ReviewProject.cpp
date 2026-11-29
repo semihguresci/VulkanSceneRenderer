@@ -27,7 +27,7 @@ namespace {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
 constexpr std::string_view kFormat = "VulkanSceneRendererReviewProject";
-constexpr uint32_t kVersion = 2;
+constexpr uint32_t kVersion = 3;
 constexpr size_t kMaxProjectBytes = 32 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxSources = 1024;
@@ -46,6 +46,7 @@ constexpr std::array kCanonicalUnits{"m"sv, "scene units"sv, "rad"sv, "m^2"sv, "
 constexpr std::array kCalibrationStatuses{"known"sv, "declared"sv, "unknown"sv, "incompatible"sv};
 constexpr std::array kSnapKinds{"hitPoint"sv, "vertex"sv, "edge"sv, "edgeMidpoint"sv,
     "faceInterior"sv, "boundsCorner"sv, "boundsCenter"sv};
+constexpr std::array kMeasurementPlanes{"asDrawn"sv, "xy"sv, "xz"sv, "yz"sv};
 
 [[noreturn]] void Invalid(std::string_view reason) {
   throw std::invalid_argument("Review project: " + std::string(reason));
@@ -302,8 +303,18 @@ Json WriteAnchors(std::span<const ReviewMeasurementAnchor> anchors) {
   return result;
 }
 
-ReviewMeasurement ReadMeasurement(const Json &value, size_t &remainingAnchors) {
-  Fields(value, 13, "measurement annotation");
+ReviewMeasurementRegionBox ReadRegionBox(const Json &value) {
+  Fields(value, 3, "measurement region box");
+  return {.center = ReadPoint(value.at("center")), .rotationDegrees = ReadPoint(value.at("rotationDegrees")),
+          .dimensions = ReadPoint(value.at("dimensions"))};
+}
+
+Json WriteRegionBox(const ReviewMeasurementRegionBox &box) {
+  return {{"center", box.center}, {"rotationDegrees", box.rotationDegrees}, {"dimensions", box.dimensions}};
+}
+
+ReviewMeasurement ReadMeasurement(const Json &value, size_t &remainingAnchors, uint32_t version) {
+  Fields(value, version == 2 ? 13 : 16, "measurement annotation");
   ReviewMeasurement result{
       .id = ReadUnsigned<uint32_t>(value.at("id")), .name = value.at("name").get<std::string>(),
       .kind = ReadEnum<ReviewMeasurementKind>(value.at("kind"), kMeasurementKinds), .visible = value.at("visible").get<bool>(),
@@ -320,6 +331,20 @@ ReviewMeasurement ReadMeasurement(const Json &value, size_t &remainingAnchors) {
   remainingAnchors -= anchors.size();
   result.anchors.reserve(anchors.size());
   for (const auto &anchor : anchors) result.anchors.push_back(ReadAnchor(anchor));
+  if (version == 2) {
+    // Version 2 shipped ruler and angle annotations. Retain any numeric area
+    // or volume record, but its missing measurement definition was not verified.
+    if (result.kind >= ReviewMeasurementKind::PlanarArea && result.status == ReviewMeasurementStatus::Verified)
+      result.status = ReviewMeasurementStatus::Unverified;
+  } else {
+    const auto &loops = value.at("loopVertexCounts");
+    if (!loops.is_array() || loops.size() > kMaxReviewMeasurementPlanarVertices / 3)
+      Invalid("too many planar measurement loops");
+    result.loopVertexCounts.reserve(loops.size());
+    for (const auto &count : loops) result.loopVertexCounts.push_back(ReadUnsigned<uint32_t>(count));
+    result.plane = ReadEnum<ReviewMeasurementPlane>(value.at("plane"), kMeasurementPlanes);
+    if (const auto &box = value.at("regionBox"); !box.is_null()) result.regionBox = ReadRegionBox(box);
+  }
   return result;
 }
 
@@ -331,7 +356,9 @@ Json WriteMeasurement(const ReviewMeasurement &measurement) {
           {"elevationDelta", WriteOptional(measurement.elevationDelta)},
           {"calibrationStatus", EnumName(measurement.calibrationStatus, kCalibrationStatuses)},
           {"metersPerRendererUnit", WriteOptional(measurement.metersPerRendererUnit)},
-          {"anchors", WriteAnchors(measurement.anchors)}, {"status", EnumName(measurement.status, kMeasurementStatuses)}};
+          {"anchors", WriteAnchors(measurement.anchors)}, {"status", EnumName(measurement.status, kMeasurementStatuses)},
+          {"loopVertexCounts", measurement.loopVertexCounts}, {"plane", EnumName(measurement.plane, kMeasurementPlanes)},
+          {"regionBox", measurement.regionBox ? WriteRegionBox(*measurement.regionBox) : Json(nullptr)}};
 }
 
 ReviewProjectSourceKind ObjectReferenceKind(const ReviewProjectSelection &object) {
@@ -408,7 +435,50 @@ ReviewMeasurementCanonicalUnit CanonicalUnit(Quantity quantity, bool calibrated)
   Invalid("unsupported measurement quantity");
 }
 
-void ValidateMeasurements(std::span<const ReviewMeasurement> measurements) {
+void ValidateMeasurementShape(const ReviewMeasurement &measurement, bool legacyShape) {
+  using Kind = ReviewMeasurementKind;
+  const auto kind = measurement.kind;
+  const bool planar = kind == Kind::PlanarArea;
+  const bool region = kind == Kind::RegionArea || kind == Kind::RegionVolume;
+  const bool mesh = region || kind == Kind::SurfaceArea || kind == Kind::SolidVolume;
+  const bool verified = measurement.status == ReviewMeasurementStatus::Verified;
+  const bool projected = measurement.plane != ReviewMeasurementPlane::AsDrawn;
+  (void)EnumName(measurement.plane, kMeasurementPlanes);
+  if ((!planar && !measurement.loopVertexCounts.empty()) || (!region && measurement.regionBox) ||
+      (projected && !planar && kind != Kind::SurfaceArea)) Invalid("measurement shape does not match its kind");
+
+  const size_t count = measurement.anchors.size();
+  if (planar && !measurement.loopVertexCounts.empty()) {
+    if (count > kMaxReviewMeasurementPlanarVertices) Invalid("too many planar measurement vertices");
+    size_t remaining = count;
+    for (uint32_t vertices : measurement.loopVertexCounts) {
+      if (vertices < 3 || vertices > remaining) Invalid("planar loop counts must partition the measurement anchors");
+      remaining -= vertices;
+    }
+    if (remaining) Invalid("planar loop counts must account for every measurement anchor");
+  } else if (planar && (verified || projected)) {
+    Invalid("a verified or projected planar measurement requires its loop definition");
+  }
+
+  if (measurement.regionBox) {
+    const auto &box = *measurement.regionBox;
+    if (!FinitePoint(box.center) || !FinitePoint(box.rotationDegrees) || !FinitePoint(box.dimensions) ||
+        std::ranges::any_of(box.dimensions, [](double dimension) { return dimension <= 0.0; }))
+      Invalid("measurement region box requires finite coordinates and positive full dimensions");
+  } else if (region && verified) {
+    Invalid("a verified region measurement requires its oriented box");
+  }
+
+  if (!mesh || legacyShape) return;
+  if (count > kMaxReviewMeasurementMeshFaces) Invalid("too many source faces for a mesh measurement");
+  if (verified || projected || measurement.regionBox) {
+    if (measurement.anchors.empty() || std::ranges::any_of(measurement.anchors, [](const auto &anchor) {
+          return !anchor.source.has_value();
+        })) Invalid("a mesh measurement requires a source witness for each selected face");
+  }
+}
+
+void ValidateMeasurements(std::span<const ReviewMeasurement> measurements, bool legacyShape = false) {
   if (measurements.size() > kMaxMeasurements) Invalid("too many measurement annotations");
   size_t remainingAnchors = kMaxMeasurementAnchors;
   std::unordered_set<uint32_t> ids;
@@ -438,6 +508,7 @@ void ValidateMeasurements(std::span<const ReviewMeasurement> measurements) {
     if (((measurement.kind == Kind::TwoPoint || measurement.kind == Kind::EdgeAngle || measurement.kind == Kind::FaceAngle) && count != 2) ||
         (measurement.kind == Kind::Chained && count < 2) || (measurement.kind == Kind::PointAngle && count != 3) ||
         (measurement.kind == Kind::PlanarArea && count < 3)) Invalid("invalid anchor count for measurement kind");
+    ValidateMeasurementShape(measurement, legacyShape);
     for (const auto &anchor : measurement.anchors) {
       ValidateMeasurementAnchor(anchor);
       if ((measurement.kind == Kind::EdgeAngle && !anchor.worldEdge) ||
@@ -446,7 +517,7 @@ void ValidateMeasurements(std::span<const ReviewMeasurement> measurements) {
   }
 }
 
-void ValidateProject(const ReviewProject &project) {
+void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes = false) {
   if (project.sources.size() > kMaxSources || project.annotationPaths.size() > kMaxAnnotations)
     Invalid("too many sources or annotation references");
   size_t remainingDeps = kMaxDependencies;
@@ -480,7 +551,7 @@ void ValidateProject(const ReviewProject &project) {
     }
   }
   for (const auto &annotation : project.annotationPaths) ValidatePath(annotation);
-  ValidateMeasurements(project.measurements);
+  ValidateMeasurements(project.measurements, legacyMeasurementShapes);
   if (!project.selection) return;
   const auto &selection = *project.selection;
   const auto source = sourceKinds.find(selection.sourceKey);
@@ -635,7 +706,7 @@ ReviewProject LoadReviewProject(const fs::path &path) {
     const auto root = ReadDocument(file);
     if (!root.is_object()) Invalid("invalid manifest fields");
     const auto version = ReadUnsigned<uint32_t>(root.at("version"));
-    if (root.at("format").get_ref<const std::string &>() != kFormat || (version != 1 && version != kVersion))
+    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kVersion)
       Invalid("unsupported project format or version");
     Fields(root, version == 1 ? 7 : 8, "manifest");
     const auto &sources = root.at("sources");
@@ -650,15 +721,15 @@ ReviewProject LoadReviewProject(const fs::path &path) {
     size_t remainingDeps = kMaxDependencies;
     for (const auto &source : sources) project.sources.push_back(ReadSource(source, file.parent_path(), remainingDeps));
     for (const auto &annotation : annotations) project.annotationPaths.push_back(ResolvePath(ReadPath(annotation), file.parent_path()));
-    if (version == kVersion) {
+    if (version >= 2) {
       const auto &measurements = root.at("measurements");
       if (!measurements.is_array() || measurements.size() > kMaxMeasurements) Invalid("too many measurement annotations");
       size_t remainingAnchors = kMaxMeasurementAnchors;
       project.measurements.reserve(measurements.size());
       for (const auto &measurement : measurements)
-        project.measurements.push_back(ReadMeasurement(measurement, remainingAnchors));
+        project.measurements.push_back(ReadMeasurement(measurement, remainingAnchors, version));
     }
-    ValidateProject(project);
+    ValidateProject(project, version == 2);
     return project;
   } catch (const Json::exception &error) {
     Invalid(error.what());
@@ -739,7 +810,8 @@ std::string ExportReviewMeasurementsCsv(std::span<const ReviewMeasurement> measu
   out.imbue(std::locale::classic());
   out << std::setprecision(std::numeric_limits<double>::max_digits10)
       << "id,name,kind,visible,status,canonical_value,canonical_unit,display_value,display_unit,"
-         "horizontal_canonical,elevation_canonical,calibration,meters_per_renderer_unit,anchors_json\r\n";
+         "horizontal_canonical,elevation_canonical,calibration,meters_per_renderer_unit,anchors_json,"
+         "plane,loop_vertex_counts_json,region_box_json\r\n";
   for (const auto &measurement : measurements) {
     const auto display = DisplayMeasurement(measurement);
     out << measurement.id << ',';
@@ -760,6 +832,14 @@ std::string ExportReviewMeasurementsCsv(std::span<const ReviewMeasurement> measu
     if (measurement.metersPerRendererUnit) out << *measurement.metersPerRendererUnit;
     out << ',';
     WriteCsvText(out, WriteAnchors(measurement.anchors).dump());
+    out << ',';
+    if (measurement.kind == ReviewMeasurementKind::PlanarArea || measurement.kind == ReviewMeasurementKind::SurfaceArea)
+      WriteCsvText(out, EnumName(measurement.plane, kMeasurementPlanes));
+    out << ',';
+    if (measurement.kind == ReviewMeasurementKind::PlanarArea)
+      WriteCsvText(out, Json(measurement.loopVertexCounts).dump());
+    out << ',';
+    if (measurement.regionBox) WriteCsvText(out, WriteRegionBox(*measurement.regionBox).dump());
     out << "\r\n";
   }
   auto csv = std::move(out).str();

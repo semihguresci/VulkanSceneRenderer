@@ -2,6 +2,7 @@
 
 #include "Container/app/AppConfig.h"
 #include "Container/renderer/bim/BimManager.h"
+#include "Container/renderer/bim/MeasurementPlanarArea.h"
 #include "Container/renderer/bim/ViewportMeasurementAngle.h"
 #include "Container/renderer/bim/ViewportMeasurementUnits.h"
 #include "Container/renderer/lighting/DdgiManager.h"
@@ -89,6 +90,11 @@ bool HasSavedGltfScene(const ReviewProjectSource& source, const geometry::GltfLo
   return !source.gltfScene || *source.gltfScene < std::max(size_t{1}, gltf.gltfModel.scenes.size());
 }
 
+bool IsMeshQuantity(MeasurementKind kind) {
+  return kind == MeasurementKind::SurfaceArea || kind == MeasurementKind::SolidVolume ||
+         kind == MeasurementKind::RegionArea || kind == MeasurementKind::RegionVolume;
+}
+
 void SetGltfInventory(ReviewProjectSource& source, const geometry::GltfSourceInventory& inventory) {
   source.fingerprint = inventory.primary;
   source.dependencies.clear();
@@ -119,7 +125,8 @@ std::array<glm::dvec3, N> MeasurementCorners(const std::array<util::ReviewMeasur
 
 bool RecalculateMeasurement(util::ReviewMeasurement& measurement,
                             std::span<const util::ReviewMeasurementAnchor> anchors) {
-  if (measurement.kind == MeasurementKind::TwoPoint || measurement.kind == MeasurementKind::Chained) {
+  const bool planar = measurement.kind == MeasurementKind::PlanarArea;
+  if (planar || measurement.kind == MeasurementKind::TwoPoint || measurement.kind == MeasurementKind::Chained) {
     std::vector<glm::dvec3> positions;
     std::vector<MeasurementPointUnits> units;
     positions.reserve(anchors.size());
@@ -135,15 +142,35 @@ bool RecalculateMeasurement(util::ReviewMeasurement& measurement,
         ? measurement.metersPerRendererUnit : std::nullopt;
     const auto scale = ResolveMeasurementScale(units, sceneScale, declaredScale);
     using CanonicalUnit = util::ReviewMeasurementCanonicalUnit;
-    if (!scale.metersPerRendererUnit && measurement.canonicalUnit == CanonicalUnit::Meters)
+    if (!scale.metersPerRendererUnit &&
+        (measurement.canonicalUnit == CanonicalUnit::Meters || measurement.canonicalUnit == CanonicalUnit::SquareMeters))
       return false;
-    const auto length = MeasureViewportRuler(positions, scale.metersPerRendererUnit.value_or(1.0));
-    if (!length) return false;
-    measurement.canonicalValue = length->total.distance;
-    measurement.horizontalDistance = length->total.horizontalDistance;
-    measurement.elevationDelta = length->total.elevationDelta;
+    const double scaleFactor = scale.metersPerRendererUnit.value_or(1.0);
+    if (planar) {
+      size_t start = 0;
+      std::vector<std::span<const glm::dvec3>> loops;
+      loops.reserve(measurement.loopVertexCounts.size());
+      for (const auto count : measurement.loopVertexCounts) {
+        if (count < 3 || count > positions.size() - start) return false;
+        loops.push_back(std::span<const glm::dvec3>{positions}.subspan(start, count));
+        start += count;
+      }
+      if (loops.empty() || start != positions.size()) return false;
+      const auto area = CalculateMeasurementPlanarArea(loops, static_cast<MeasurementAreaPlane>(measurement.plane));
+      const double canonicalArea = area.area * scaleFactor * scaleFactor;
+      if (area.error != PlanarAreaError::None || !std::isfinite(canonicalArea)) return false;
+      measurement.canonicalValue = canonicalArea;
+      measurement.canonicalUnit = scale.metersPerRendererUnit ? CanonicalUnit::SquareMeters
+                                                            : CanonicalUnit::SquareRendererUnits;
+    } else {
+      const auto length = MeasureViewportRuler(positions, scaleFactor);
+      if (!length) return false;
+      measurement.canonicalValue = length->total.distance;
+      measurement.horizontalDistance = length->total.horizontalDistance;
+      measurement.elevationDelta = length->total.elevationDelta;
+      measurement.canonicalUnit = scale.metersPerRendererUnit ? CanonicalUnit::Meters : CanonicalUnit::RendererUnits;
+    }
     measurement.metersPerRendererUnit = scale.metersPerRendererUnit;
-    measurement.canonicalUnit = scale.metersPerRendererUnit ? CanonicalUnit::Meters : CanonicalUnit::RendererUnits;
     switch (scale.status) {
       case MeasurementUnitStatus::Known: measurement.calibrationStatus = Calibration::Known; break;
       case MeasurementUnitStatus::Declared: measurement.calibrationStatus = Calibration::Declared; break;
@@ -306,19 +333,18 @@ std::optional<util::ReviewProjectSelection> RendererFrontend::reviewMeasurementS
   }
 }
 
-void RendererFrontend::revalidateReviewMeasurements(std::vector<util::ReviewMeasurement>& measurements) const {
+void RendererFrontend::revalidateReviewMeasurements(std::vector<util::ReviewMeasurement>& measurements,
+                                                     bool forceMeshQuantities) const {
   if (measurements.empty()) return;
   const std::array liveSources{reviewMeasurementSourceIdentity(false), reviewMeasurementSourceIdentity(true)};
-  auto observeAnchor = [&](util::ReviewMeasurementAnchor& anchor) {
+  auto sourceStatus = [&](const util::ReviewMeasurementAnchor& anchor, bool requiresSource) {
     if (!anchor.source)
-      return anchor.fromGeometry ? MeasurementStatus::Unverified : MeasurementStatus::Verified;
+      return requiresSource || anchor.fromGeometry ? MeasurementStatus::Unverified : MeasurementStatus::Verified;
     const auto& object = anchor.source->object;
     const bool bim = !object.gltfSourceNode.has_value();
     const auto& live = liveSources[bim];
-    if (live && live->sourceKey == object.sourceKey) {
-      if (live->fingerprint != object.fingerprint) return MeasurementStatus::SourceChanged;
-      return resolveMeasurementAnnotationAnchor(anchor, bim);
-    }
+    if (live && live->sourceKey == object.sourceKey)
+      return live->fingerprint == object.fingerprint ? MeasurementStatus::Verified : MeasurementStatus::SourceChanged;
     if (reviewProject_) {
       const auto row = std::ranges::find(reviewProject_->rows, object.sourceKey, &ui::ReviewProjectSourceRow::key);
       if (row != reviewProject_->rows.end() && row->status == UiStatus::Changed)
@@ -328,10 +354,31 @@ void RendererFrontend::revalidateReviewMeasurements(std::vector<util::ReviewMeas
   };
 
   for (auto& measurement : measurements) {
-    auto observed = measurement.anchors;
     auto status = MeasurementStatus::Verified;
+    if (IsMeshQuantity(measurement.kind)) {
+      // Mesh quantities resolve faces in batches against their full occurrence
+      // topology. Until every reference agrees with a live source, retain the
+      // previous geometry and quantity for review.
+      const bool needsBox = measurement.kind == MeasurementKind::RegionArea ||
+                            measurement.kind == MeasurementKind::RegionVolume;
+      if (measurement.anchors.empty() || (needsBox && !measurement.regionBox)) {
+        measurement.status = MeasurementStatus::Unverified;
+        continue;
+      }
+      for (auto& anchor : measurement.anchors) {
+        anchor.status = sourceStatus(anchor, true);
+        status = std::max(status, anchor.status);
+      }
+      measurement.status = status == MeasurementStatus::Verified
+          ? recalculateReviewMeshMeasurement(measurement, forceMeshQuantities) : status;
+      continue;
+    }
+    auto observed = measurement.anchors;
     for (size_t i = 0; i < observed.size(); ++i) {
-      observed[i].status = observeAnchor(observed[i]);
+      auto& anchor = observed[i];
+      anchor.status = sourceStatus(anchor, false);
+      if (anchor.source && anchor.status == MeasurementStatus::Verified)
+        anchor.status = resolveMeasurementAnnotationAnchor(anchor, !anchor.source->object.gltfSourceNode);
       measurement.anchors[i].status = observed[i].status;
       status = std::max(status, observed[i].status);
     }
@@ -340,13 +387,14 @@ void RendererFrontend::revalidateReviewMeasurements(std::vector<util::ReviewMeas
       if (RecalculateMeasurement(measurement, observed))
         measurement.anchors = std::move(observed);
       else
-        status = MeasurementStatus::Unverified;
+        status = measurement.kind == MeasurementKind::PlanarArea && !measurement.loopVertexCounts.empty()
+            ? MeasurementStatus::Unresolved : MeasurementStatus::Unverified;
     }
     measurement.status = status;
   }
 }
 
-void RendererFrontend::refreshReviewMeasurementObservations() {
+void RendererFrontend::refreshReviewMeasurementObservations(bool forceMeshQuantities) {
   if (!subs_.guiManager || modelLoadPending()) return;
   auto& gui = *subs_.guiManager;
   const auto* bim = subs_.bimManager.get();
@@ -358,11 +406,96 @@ void RendererFrontend::refreshReviewMeasurementObservations() {
       controller ? controller->objectDataRevision() : uint64_t{0},
       bim ? bim->geometryAssetId().value() : uint64_t{0},
       bim ? bim->objectDataRevision() : uint64_t{0}};
-  if (reviewMeasurementObservationWitness_ == witness) return;
+  if (!forceMeshQuantities && reviewMeasurementObservationWitness_ == witness) return;
   reviewMeasurementObservationWitness_ = witness;
   auto measurements = gui.measurementAnnotations();
-  revalidateReviewMeasurements(measurements);
+  revalidateReviewMeasurements(measurements, forceMeshQuantities);
   gui.updateMeasurementAnnotationObservations(measurements);
+}
+
+void RendererFrontend::processSurfaceMeasurementAnnotation() {
+  if (!subs_.guiManager) return;
+  auto& gui = *subs_.guiManager;
+  if (const auto selected = gui.consumeSurfaceAnnotationSelectionRequest()) {
+    const auto* measurement = gui.measurementAnnotation(*selected);
+    if (measurement && restoreReviewMeshSelection(*measurement)) {
+      refreshSurfaceSelectionPresentation();
+      gui.setStatusMessage("Loaded the saved source selection for editing.");
+    } else {
+      gui.setStatusMessage("Select replacement faces to re-anchor the annotation.");
+    }
+  }
+  const auto request = gui.consumeSurfaceAnnotationRequest();
+  if (!request) return;
+  try {
+    if (modelLoadPending()) throw std::runtime_error("Finish the current model operation first.");
+    auto measurement = captureReviewMeshMeasurement(request->kind, request->plane, request->declaredScale);
+    if (!measurement)
+      throw std::runtime_error("Select measurable faces from a supported source and check the quantity.");
+    measurement->displayUnit = request->displayUnit;
+    if (!gui.appendMeasurementAnnotation(std::move(*measurement), request->replaceId))
+      throw std::runtime_error("The selected faces could not verify the replacement annotation.");
+    gui.cancelSurfaceAnnotationRebind();
+    reviewMeasurementObservationWitness_.reset();
+  } catch (const std::exception& error) {
+    gui.setStatusMessage("Measurement annotation: " + std::string(error.what()));
+  }
+}
+
+bool RendererFrontend::restoreReviewMeshSelection(const util::ReviewMeasurement& measurement) {
+  if (measurement.status != MeasurementStatus::Verified || !IsMeshQuantity(measurement.kind) ||
+      measurement.anchors.empty() || modelLoadPending())
+    return false;
+  const std::array liveSources{reviewMeasurementSourceIdentity(false), reviewMeasurementSourceIdentity(true)};
+  std::map<std::array<uint32_t, 3>, std::vector<uint32_t>> gltfDraws;
+  for (const auto& anchor : measurement.anchors) {
+    if (!anchor.source) return false;
+    const auto& object = anchor.source->object;
+    if (object.gltfSourceNode && object.gltfPrimitive)
+      gltfDraws.try_emplace(std::array{*object.gltfSourceNode, *object.gltfPrimitive,
+                                      object.gltfInstance.value_or(UINT32_MAX)});
+  }
+  if (!gltfDraws.empty()) {
+    for (const auto index : sceneGraph_.renderableNodes()) {
+      if (const auto key = measurementGltfDrawIdentity(index)) {
+        if (const auto found = gltfDraws.find(*key); found != gltfDraws.end())
+          found->second.push_back(index);
+      }
+    }
+  }
+
+  MeasurementRegionHits hits;
+  for (const auto& anchor : measurement.anchors) {
+    const auto& reference = *anchor.source;
+    const auto& object = reference.object;
+    const bool bim = !object.gltfSourceNode;
+    const auto& live = liveSources[bim];
+    if (!live || live->sourceKey != object.sourceKey || live->fingerprint != object.fingerprint)
+      return false;
+
+    std::optional<std::span<const uint32_t>> gltfCandidates;
+    if (!bim) {
+      if (!object.gltfPrimitive) return false;
+      const auto key = std::array{*object.gltfSourceNode, *object.gltfPrimitive, object.gltfInstance.value_or(UINT32_MAX)};
+      const auto found = gltfDraws.find(key);
+      if (found == gltfDraws.end()) return false;
+      gltfCandidates = found->second;
+    }
+    MeasurementSourceFace face;
+    uint32_t draw{};
+    if (resolveMeasurementFaceReference(reference, bim, face, draw, gltfCandidates) != MeasurementStatus::Verified)
+      return false;
+    const uint32_t occurrence = bim ? subs_.bimManager->measurementSurfaceOccurrenceForObject(draw)
+                                    : subs_.sceneController->measurementSurfaceOccurrenceForNode(draw);
+    if (occurrence == UINT32_MAX) return false;
+    hits[{bim, occurrence}].push_back(face.sourceFirstIndex);
+  }
+  for (auto& [occurrence, faces] : hits) {
+    std::ranges::sort(faces);
+    faces.erase(std::unique(faces.begin(), faces.end()), faces.end());
+  }
+  applyMeasurementRegionHits(std::move(hits), MeasurementSurfaceOperation::Replace);
+  return true;
 }
 
 void RendererFrontend::exportReviewMeasurements(const std::filesystem::path& path) {
@@ -861,7 +994,7 @@ void RendererFrontend::processReviewProjectUi() {
         session.diagnostic = changed ? "Loaded new source revision. Save Project to keep the relink."
                                      : "Relinked matching source. Save Project to keep the new location.";
         restoreReviewProjectView();
-        reviewMeasurementObservationWitness_.reset();
+        refreshReviewMeasurementObservations(true);
       }
     }
     if (reviewProject_ && request->command != Command::InspectRelink)

@@ -5843,6 +5843,23 @@ std::optional<double> RendererFrontend::measurementOccurrenceScale(bool bim, uin
   return node->sourceMeshIndex >= 0 || authoredOwner ? gltfMeasurementScale() : std::nullopt;
 }
 
+std::optional<std::vector<RendererFrontend::ReviewMeshSelectedFace>> RendererFrontend::reviewMeshSelectedFaces() {
+  synchronizeSurfaceSelection();
+  if (!surfaceSelection_ || surfaceSelection_->selection.selected().empty()) return std::nullopt;
+  auto& state = *surfaceSelection_;
+  std::vector<ReviewMeshSelectedFace> faces;
+  for (const auto& [occurrence, ids] : state.selection.selected()) {
+    if (ids->size() > util::kMaxReviewMeasurementMeshFaces - faces.size()) return std::nullopt;
+    const auto& topology = state.topology(occurrence, subs_.sceneController.get(), subs_.bimManager.get()).surface;
+    for (const auto id : *ids) {
+      const auto* face = topology.triangle(id);
+      if (!face || face->rawDrawIndex == UINT32_MAX) return std::nullopt;
+      faces.push_back({occurrence.bim, face->rawDrawIndex, face->id});
+    }
+  }
+  return faces;
+}
+
 void RendererFrontend::refreshSurfaceSelectionPresentation() {
   if (!surfaceSelection_ || !subs_.guiManager) return;
   synchronizeSurfaceSelection();
@@ -11334,6 +11351,7 @@ void RendererFrontend::presentSceneControls() {
     editMeasurementSurfaceSelection(*action);
     refreshSurfaceSelectionPresentation();
   }
+  processSurfaceMeasurementAnnotation();
   if (surfaceSelection_ && subs_.guiManager->measurementSelectsSurfaces()) {
     const auto& selection = *surfaceSelection_;
     subs_.guiManager->drawSurfaceSelectionOverlay(workspace.center, measurementViewProjection, measurementTool,

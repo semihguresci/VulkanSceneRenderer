@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <vector>
@@ -17,6 +18,9 @@ struct MeasurementSurfaceTriangle {
   uint32_t id{};
   std::array<uint32_t, 3> vertexIds{};
   std::array<glm::dvec3, 3> worldPositions{};
+  // Runtime primitive/object within the selected occurrence. Resolve this to
+  // authored identity before persisting a witness.
+  uint32_t rawDrawIndex{std::numeric_limits<uint32_t>::max()};
 };
 
 // An exact selected triangle with this occurrence's canonical topology IDs,

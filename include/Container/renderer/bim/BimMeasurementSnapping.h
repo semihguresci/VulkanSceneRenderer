@@ -99,6 +99,7 @@ struct MeasurementSourceFace {
   std::array<glm::dvec3, 3> localPositions;
   std::array<glm::dvec3, 3> worldPositions;
   std::array<glm::dvec3, 2> worldEdges;
+  uint32_t sourceFirstIndex{};
 };
 
 struct MeasurementSnapPoint {
@@ -157,7 +158,8 @@ void AppendMeasurementSurfaceTriangles(
     std::span<const uint32_t> indices, uint32_t drawFirstIndex, uint32_t indexCount,
     uint32_t sourceFirstIndex, const glm::dmat4 &worldFromLocal,
     std::span<const uint32_t> sourceIndices,
-    std::span<const uint32_t> topologyVertexIds = {});
+    std::span<const uint32_t> topologyVertexIds = {},
+    uint32_t rawDrawIndex = std::numeric_limits<uint32_t>::max());
 
 [[nodiscard]] std::optional<MeasurementProjectedPoint> ProjectMeasurementPoint(
     const glm::dmat4 &viewProjection, glm::dvec2 viewportPixels,
