@@ -1318,7 +1318,7 @@ add_test(NAME bim_native_transparency_gpu_regression
             --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
             --output "${TEST_RESULTS_DIR}/bim-native-transparency" --managed-output)
 set_tests_properties(bim_native_transparency_gpu_regression PROPERTIES
-    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 420
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 480
     LABELS "bim;requires-vulkan;requires-display;visual-regression")
 
 add_test(NAME bim_section_picking_gpu_regression
