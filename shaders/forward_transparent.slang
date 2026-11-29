@@ -93,37 +93,45 @@ struct VSInput
     [[vk::location(8)]] float inColorAlpha;
 };
 
+#if defined(OIT_MULTISAMPLED_GATHER)
+#define OIT_SAMPLE_INTERPOLATION sample
+#else
+#define OIT_SAMPLE_INTERPOLATION
+#endif
+
 struct VSOutput
 {
     float4 pos : SV_Position;
-    [[vk::location(0)]] float4 baseColor;
-    [[vk::location(1)]] float2 texCoord;
+    [[vk::location(0)]] OIT_SAMPLE_INTERPOLATION float4 baseColor;
+    [[vk::location(1)]] OIT_SAMPLE_INTERPOLATION float2 texCoord;
     [[vk::location(2)]] uint baseColorTextureIndex;
     [[vk::location(3)]] uint normalTextureIndex;
     [[vk::location(4)]] uint occlusionTextureIndex;
     [[vk::location(5)]] uint emissiveTextureIndex;
     [[vk::location(6)]] uint metallicRoughnessTextureIndex;
-    [[vk::location(7)]] float3 emissiveColor;
-    [[vk::location(8)]] float emissiveStrength;
-    [[vk::location(9)]] float2 metallicRoughness;
-    [[vk::location(10)]] float3 worldPos;
-    [[vk::location(11)]] float untexturedMaskDistance;
-    [[vk::location(12)]] float normalTextureScale;
-    [[vk::location(13)]] float occlusionStrength;
+    [[vk::location(7)]] OIT_SAMPLE_INTERPOLATION float3 emissiveColor;
+    [[vk::location(8)]] OIT_SAMPLE_INTERPOLATION float emissiveStrength;
+    [[vk::location(9)]] OIT_SAMPLE_INTERPOLATION float2 metallicRoughness;
+    [[vk::location(10)]] OIT_SAMPLE_INTERPOLATION float3 worldPos;
+    [[vk::location(11)]] OIT_SAMPLE_INTERPOLATION float untexturedMaskDistance;
+    [[vk::location(12)]] OIT_SAMPLE_INTERPOLATION float normalTextureScale;
+    [[vk::location(13)]] OIT_SAMPLE_INTERPOLATION float occlusionStrength;
     [[vk::location(14)]] uint flags;
-    [[vk::location(15)]] float3 worldNormal;
-    [[vk::location(16)]] float4 worldTangent;
+    [[vk::location(15)]] OIT_SAMPLE_INTERPOLATION float3 worldNormal;
+    [[vk::location(16)]] OIT_SAMPLE_INTERPOLATION float4 worldTangent;
     [[vk::location(17)]] uint roughnessTextureIndex;
     [[vk::location(18)]] uint metalnessTextureIndex;
     [[vk::location(19)]] uint specularTextureIndex;
     [[vk::location(20)]] uint opacityTextureIndex;
     [[vk::location(21)]] uint transmissionTextureIndex;
     [[vk::location(22)]] nointerpolation float flatVertexAlpha;
-    [[vk::location(23)]] float specularFactor;
-    [[vk::location(24)]] float transmissionFactor;
+    [[vk::location(23)]] OIT_SAMPLE_INTERPOLATION float specularFactor;
+    [[vk::location(24)]] OIT_SAMPLE_INTERPOLATION float transmissionFactor;
     [[vk::location(25)]] uint objectIndex;
-    [[vk::location(26)]] float2 texCoord1;
+    [[vk::location(26)]] OIT_SAMPLE_INTERPOLATION float2 texCoord1;
 };
+
+#undef OIT_SAMPLE_INTERPOLATION
 
 [shader("vertex")]
 VSOutput vertMain(VSInput input, uint instanceID : SV_InstanceID,
@@ -184,7 +192,11 @@ VSOutput vertMain(VSInput input, uint instanceID : SV_InstanceID,
 
 [earlydepthstencil]
 [shader("fragment")]
-float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace) : SV_Target0
+float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace
+#if defined(OIT_MULTISAMPLED_GATHER)
+    , uint sampleIndex : SV_SampleIndex
+#endif
+    ) : SV_Target0
 {
     if (SceneClipPlanesClip(vertIn.worldPos, pc.sectionPlaneEnabled, pc.sectionPlane))
     {
@@ -794,7 +806,13 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace) : SV_Target0
     if (nodeIndex == INVALID_NODE_INDEX)
         return 0.0.xxxx;
 
+#if defined(OIT_MULTISAMPLED_GATHER)
+    const uint sampleFlags = OitSampleFlags(sampleIndex);
+#else
+    const uint sampleFlags = 0u;
+#endif
     AppendOitNode(pixelCoord, nodeIndex, vertIn.pos.z,
-                  float4(ApplyAerialPerspective(lighting, vertIn.worldPos, uCamera, uLighting), baseAlpha));
+                  float4(ApplyAerialPerspective(lighting, vertIn.worldPos, uCamera, uLighting), baseAlpha),
+                  sampleFlags);
     return 0.0.xxxx;
 }

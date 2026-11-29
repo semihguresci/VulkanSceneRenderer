@@ -20,6 +20,7 @@ enum class ForwardRasterImageId {
   DepthStencil,
   DepthSamplingView,
   SceneColor,
+  SceneColorMsaa,
   PickDepth,
   PickId,
   OitHeadPointers,
@@ -72,6 +73,8 @@ enum class ForwardRasterDescriptorSetId {
     return "depth-sampling-view";
   case ForwardRasterImageId::SceneColor:
     return "scene-color";
+  case ForwardRasterImageId::SceneColorMsaa:
+    return "scene-color-msaa";
   case ForwardRasterImageId::PickDepth:
     return "pick-depth";
   case ForwardRasterImageId::PickId:

@@ -126,6 +126,7 @@ set(SLANG_COMPUTE_SHADER_NAMES
     bloom_upsample.slang
     exposure_histogram.slang
     oit_native_compose.slang
+    oit_native_compose_msaa.slang
     temporal_compose.slang
     fsr_inputs.slang
     openvdb_volume.slang
@@ -254,6 +255,11 @@ foreach(SLANG_SOURCE ${SLANG_SOURCES})
     add_slang_output(
         SLANG_OUTPUTS "${SLANG_SOURCE}" "fragMain" "${FRAG_OUTPUT}")
 endforeach()
+
+add_slang_output(
+    SLANG_OUTPUTS "${SHADERS_DIR}/forward_transparent.slang" "fragMain"
+    "${COMPILED_SHADERS_DIR}/forward_transparent_msaa.frag.spv"
+    -DOIT_MULTISAMPLED_GATHER=1)
 
 add_slang_output(
     SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_debug.slang" "fragMain"

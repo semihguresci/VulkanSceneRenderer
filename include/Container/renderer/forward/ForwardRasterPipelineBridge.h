@@ -23,6 +23,9 @@ enum class ForwardRasterPipelineId {
   Transparent,
   TransparentFrontCull,
   TransparentNoCull,
+  TransparentMsaa,
+  TransparentMsaaFrontCull,
+  TransparentMsaaNoCull,
   BimPointCloudDepth,
   BimPointCloudNoDepth,
   BimCurveDepth,
@@ -90,6 +93,12 @@ forwardRasterPipelineName(ForwardRasterPipelineId id) {
     return "forward-transparent-front-cull";
   case ForwardRasterPipelineId::TransparentNoCull:
     return "forward-transparent-no-cull";
+  case ForwardRasterPipelineId::TransparentMsaa:
+    return "transparent-msaa";
+  case ForwardRasterPipelineId::TransparentMsaaFrontCull:
+    return "transparent-msaa-front-cull";
+  case ForwardRasterPipelineId::TransparentMsaaNoCull:
+    return "transparent-msaa-no-cull";
   case ForwardRasterPipelineId::BimPointCloudDepth:
     return "bim-point-cloud-depth";
   case ForwardRasterPipelineId::BimPointCloudNoDepth:

@@ -841,12 +841,15 @@ void RenderPassManager::create(VkFormat swapchainFormat,
 
   // Forward opaque shading must depth-test at the prepass sample locations.
   // Testing pixel-center depth against a MAX-resolved depth rejects sloped
-  // surfaces. Resolve shaded HDR color instead; transparency then uses the
-  // single-sample targets shared with OIT and post processing.
+  // surfaces. Keep the sample values when the Forward transparency resolve
+  // can read them. The regular resolve still feeds single-sample consumers.
   auto forwardColor = lightColor;
   forwardColor.samples = msaaSamples;
   if (useMsaa) {
-    forwardColor.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    const bool retainSamples = device_->enabledFeatures().sampleRateShading &&
+        supportsSampledMsaaSceneColor(device_->physicalDevice(), sceneColorFormat, msaaSamples);
+    forwardColor.storeOp = retainSamples ? VK_ATTACHMENT_STORE_OP_STORE
+                                         : VK_ATTACHMENT_STORE_OP_DONT_CARE;
     forwardColor.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   }
   auto forwardDepth = lightDs;

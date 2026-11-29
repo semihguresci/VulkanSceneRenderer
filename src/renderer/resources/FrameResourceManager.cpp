@@ -2,7 +2,9 @@
 
 #include "Container/common/CommonVMA.h"
 #include "Container/renderer/bim/BimLightingOverlayRecorder.h"
+#include "Container/renderer/core/RendererMsaa.h"
 #include "Container/renderer/effects/OitManager.h"
+#include "Container/renderer/forward/ForwardRasterResourceBridge.h"
 #include "Container/renderer/lighting/SubmittedUploadWait.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/PipelineManager.h"
@@ -457,6 +459,12 @@ void FrameResourceManager::create(
   forwardTransparentPass_ = forwardTransparentPass;
   transformGizmoPass_ = transformGizmoPass;
   sampleCount_ = msaaSampleCount;
+  sceneColorMsaaUsage_ = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  if (device_->enabledFeatures().sampleRateShading &&
+      supportsSampledMsaaSceneColor(device_->physicalDevice(), formats_.sceneColor,
+                                    sampleCount_, sceneExtent_)) {
+    sceneColorMsaaUsage_ |= VK_IMAGE_USAGE_SAMPLED_BIT;
+  }
 
   validateOitFormatSupport();
   validatePickIdFormatSupport();
@@ -610,7 +618,7 @@ void FrameResourceManager::create(
                    VK_IMAGE_ASPECT_COLOR_BIT);
     if (useMsaa) {
       f.sceneColorMsaa = createAttachment(formats_.sceneColor,
-          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+          sceneColorMsaaUsage_, VK_IMAGE_ASPECT_COLOR_BIT,
           sampleCount_);
     }
     f.oitHeadPointers = createAttachment(formats_.oitHeadPointer,
@@ -1667,6 +1675,11 @@ void FrameResourceManager::publishFrameResourceBindings() {
     bindSharedImage("scene-color", f.sceneColor,
               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+    if ((sceneColorMsaaUsage_ & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) {
+      bindImageBinding(kForwardRasterTechnique,
+                       forwardRasterImageKey(ForwardRasterImageId::SceneColorMsaa),
+                       frameImageBinding(f.sceneColorMsaa, ext, sceneColorMsaaUsage_));
+    }
     bindImage("albedo", f.albedo,
               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                   VK_IMAGE_USAGE_SAMPLED_BIT);

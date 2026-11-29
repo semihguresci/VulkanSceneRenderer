@@ -126,6 +126,7 @@ VulkanContextResult VulkanContextInitializer::initialize(
     ci.optionalFeatures.fillModeNonSolid       = VK_TRUE;
     ci.optionalFeatures.wideLines              = VK_TRUE;
     ci.optionalFeatures.largePoints            = VK_TRUE;
+    ci.optionalFeatures.sampleRateShading     = VK_TRUE;
     ci.optionalFeatures.shaderStorageImageExtendedFormats = VK_TRUE;
     // Allow the native fallback regression to exercise an uncompressed device profile.
     const char* disableTextureCompression = std::getenv("CONTAINER_DISABLE_TEXTURE_COMPRESSION");

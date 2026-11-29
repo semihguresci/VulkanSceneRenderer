@@ -41,8 +41,11 @@ struct OitNativeComposeInputs {
   VkBuffer nodeBuffer{VK_NULL_HANDLE};
   VkDeviceSize nodeBufferSize{0};
   VkBuffer metadataBuffer{VK_NULL_HANDLE};
+  VkImage multisampleColor{VK_NULL_HANDLE};
+  VkImageView multisampleColorView{VK_NULL_HANDLE};
 };
 
+[[nodiscard]] bool usesMultisampleOit(const FrameRecordParams& frame);
 [[nodiscard]] OitNativeComposeInputs
 oitNativeComposeInputs(const FrameRecordParams& frame);
 
@@ -85,6 +88,7 @@ class OitManager {
   VkDescriptorSetLayout composeSetLayout_{VK_NULL_HANDLE};
   VkPipelineLayout composeLayout_{VK_NULL_HANDLE};
   container::gpu::ComputePipeline composePipeline_;
+  container::gpu::ComputePipeline multisampleComposePipeline_;
   VkDescriptorPool composePool_{VK_NULL_HANDLE};
   std::vector<VkDescriptorSet> composeSets_;
 };

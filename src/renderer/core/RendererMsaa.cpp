@@ -5,6 +5,22 @@
 
 namespace container::renderer {
 
+bool supportsSampledMsaaSceneColor(VkPhysicalDevice physicalDevice,
+                                   VkFormat format,
+                                   VkSampleCountFlagBits samples,
+                                   VkExtent2D extent) {
+  VkImageFormatProperties properties{};
+  return physicalDevice != VK_NULL_HANDLE && format != VK_FORMAT_UNDEFINED &&
+         samples != VK_SAMPLE_COUNT_1_BIT &&
+         vkGetPhysicalDeviceImageFormatProperties(
+             physicalDevice, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+             0, &properties) == VK_SUCCESS &&
+         (properties.sampleCounts & samples) != 0 &&
+         extent.width <= properties.maxExtent.width &&
+         extent.height <= properties.maxExtent.height;
+}
+
 namespace {
 
 constexpr std::array<VkSampleCountFlagBits, 7> kOrderedSampleCounts = {

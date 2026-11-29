@@ -9,6 +9,7 @@
 #include "Container/renderer/deferred/DeferredRasterDebugOverlayRecorder.h"
 #include "Container/renderer/deferred/DeferredRasterFrameState.h"
 #include "Container/renderer/deferred/DeferredRasterLighting.h"
+#include "Container/renderer/effects/OitManager.h"
 #include "Container/renderer/forward/ForwardRasterPipelineBridge.h"
 #include "Container/renderer/forward/ForwardRasterResourceBridge.h"
 #include "Container/renderer/raytracing/RayShadowManager.h"
@@ -511,6 +512,7 @@ void recordSceneOpaque(VkCommandBuffer cmd, const FrameRecordParams& p,
 
 void recordSceneTransparent(VkCommandBuffer cmd, const FrameRecordParams& p,
                             VkPipelineLayout layout,
+                            SceneTransparentDrawPipelineHandles pipelines,
                             const DebugOverlayRenderer& debugOverlay) {
   if (!hasSceneTransparentDraws(p)) {
     return;
@@ -526,12 +528,7 @@ void recordSceneTransparent(VkCommandBuffer cmd, const FrameRecordParams& p,
                          .vertexSlice = p.scene.vertexSlice,
                          .indexSlice = p.scene.indexSlice,
                          .indexType = p.scene.indexType},
-            .pipelines = {.primary = forwardRasterPipelineHandle(
-                              p, ForwardRasterPipelineId::Transparent),
-                          .frontCull = forwardRasterPipelineHandle(
-                              p, ForwardRasterPipelineId::TransparentFrontCull),
-                          .noCull = forwardRasterPipelineHandle(
-                              p, ForwardRasterPipelineId::TransparentNoCull)},
+            .pipelines = pipelines,
             .pipelineLayout = layout,
             .pushConstants = bindlessPushConstants(p),
             .debugOverlay = &debugOverlay});
@@ -588,6 +585,27 @@ void recordBimSurface(VkCommandBuffer cmd, const FrameRecordParams& p,
                 basePushConstants, plan),
             .debugOverlay = &debugOverlay,
             .bimManager = p.services.bimManager});
+}
+
+void recordForwardTransparent(VkCommandBuffer cmd, const FrameRecordParams& p,
+                              bool multisample,
+                              const DebugOverlayRenderer& debugOverlay) {
+  using Pipeline = ForwardRasterPipelineId;
+  const auto ids = multisample
+      ? std::array{Pipeline::TransparentMsaa, Pipeline::TransparentMsaaFrontCull,
+                   Pipeline::TransparentMsaaNoCull}
+      : std::array{Pipeline::Transparent, Pipeline::TransparentFrontCull,
+                   Pipeline::TransparentNoCull};
+  const SceneTransparentDrawPipelineHandles pipelines{
+      .primary = forwardRasterPipelineHandle(p, ids[0]),
+      .frontCull = forwardRasterPipelineHandle(p, ids[1]),
+      .noCull = forwardRasterPipelineHandle(p, ids[2])};
+  const auto layout =
+      forwardRasterPipelineLayout(p, ForwardRasterPipelineLayoutId::Transparent);
+  recordSceneTransparent(cmd, p, layout, pipelines, debugOverlay);
+  recordBimSurface(cmd, p, BimSurfacePassKind::TransparentLighting,
+                   hasBimTransparentDraws(p.bim), pipelines.primary,
+                   pipelines.frontCull, pipelines.noCull, layout, debugOverlay);
 }
 
 void recordForwardOpaqueAndSky(VkCommandBuffer cmd, const FrameRecordParams& p,
@@ -754,14 +772,17 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
 
   recordSceneViewportAndScissor(commandBuffer, framebuffer->extent);
   const DebugOverlayRenderer debugOverlay{};
+  const bool recordOit = oitActive && rasterFrameAllowsOit(p);
+  const bool multisampleOit = recordOit && usesMultisampleOit(p);
   const bool fullWireframe = p.debug.fullWireframe();
   if (!fullWireframe)
     recordForwardOpaqueAndSky(commandBuffer, p, debugOverlay);
+  if (multisampleOit)
+    recordForwardTransparent(commandBuffer, p, true, debugOverlay);
   (void)recordRenderPassEndCommands(commandBuffer);
 
-  // OIT uses single-sample storage. Load the resolved opaque color and depth
-  // in a separate scope, also preparing depth for post-processing on opaque-only
-  // frames.
+  // This scope prepares resolved depth for post-processing and handles
+  // overlays and transparency on the single-sample route.
   if (!recordRenderPassBeginCommands(
           commandBuffer,
           {.renderPass = transparentFramebuffer->renderPass,
@@ -773,21 +794,11 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
   }
   recordSceneViewportAndScissor(commandBuffer, transparentFramebuffer->extent);
 
-  const bool recordOit = oitActive && rasterFrameAllowsOit(p);
-  if (recordOit) {
-    const auto layout = forwardRasterPipelineLayout(p, ForwardRasterPipelineLayoutId::Transparent);
-    recordSceneTransparent(commandBuffer, p, layout, debugOverlay);
-    recordBimSurface(
-        commandBuffer, p, BimSurfacePassKind::TransparentLighting,
-        hasBimTransparentDraws(p.bim),
-        forwardRasterPipelineHandle(p, ForwardRasterPipelineId::Transparent),
-        forwardRasterPipelineHandle(p, ForwardRasterPipelineId::TransparentFrontCull),
-        forwardRasterPipelineHandle(p, ForwardRasterPipelineId::TransparentNoCull),
-        layout, debugOverlay);
-  }
-
+  const bool singleSampleOit = recordOit && !multisampleOit;
+  if (singleSampleOit)
+    recordForwardTransparent(commandBuffer, p, false, debugOverlay);
   recordForwardBimOverlays(commandBuffer, p, debugOverlay,
-      transparentFramebuffer->extent, recordOit
+      transparentFramebuffer->extent, singleSampleOit
           ? forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit) : VK_NULL_HANDLE);
 
   (void)recordRenderPassEndCommands(commandBuffer);

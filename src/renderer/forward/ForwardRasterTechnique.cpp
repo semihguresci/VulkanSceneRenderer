@@ -117,6 +117,14 @@ void registerForwardRasterFrameResources(FrameResourceRegistry &registry) {
                               VK_IMAGE_USAGE_STORAGE_BIT |
                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT});
   registry.registerImage(
+      kForwardRasterTechnique,
+      std::string(forwardRasterImageKey(ForwardRasterImageId::SceneColorMsaa)),
+      FrameImageDesc{.format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                     .extent = {0, 0, 1},
+                     .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                     // The active sample count is set on the frame binding.
+                     .samples = VkSampleCountFlagBits{}});
+  registry.registerImage(
       kForwardRasterTechnique, "pick-id",
       FrameImageDesc{.format = VK_FORMAT_R32_UINT,
                      .extent = {0, 0, 1},
@@ -237,6 +245,14 @@ void registerForwardRasterPipelineRecipes(PipelineRegistry &registry) {
       "transparent");
   registerTransparentRecipe("forward-transparent-front-cull");
   registerTransparentRecipe("forward-transparent-no-cull");
+  for (const auto pipeline : {ForwardRasterPipelineId::TransparentMsaa,
+                              ForwardRasterPipelineId::TransparentMsaaFrontCull,
+                              ForwardRasterPipelineId::TransparentMsaaNoCull}) {
+    registerGraphicsRecipe(forwardRasterPipelineName(pipeline),
+                           {"spv_shaders/forward_transparent.vert.spv",
+                            "spv_shaders/forward_transparent_msaa.frag.spv"},
+                           "transparent");
+  }
   registerGraphicsRecipe("geometry-debug",
                          {"spv_shaders/geometry_debug.vert.spv",
                           "spv_shaders/geometry_debug.frag.spv"}, "scene");

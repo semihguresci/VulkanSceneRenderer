@@ -1,6 +1,11 @@
 #include "Container/renderer/effects/OitManager.h"
+#include "Container/renderer/bim/BimLightingOverlayRecorder.h"
 #include "Container/renderer/core/FrameRecorder.h"
+#include "Container/renderer/effects/OpenVdbVolumeRenderer.h"
+#include "Container/renderer/forward/ForwardRasterLightingPassRecorder.h"
+#include "Container/renderer/forward/ForwardRasterPipelineBridge.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
+#include "Container/renderer/temporal/TemporalManager.h"
 #include "Container/utility/PipelineManager.h"
 
 #include <algorithm>
@@ -10,6 +15,33 @@
 #include <utility>
 
 namespace container::renderer {
+
+bool usesMultisampleOit(const FrameRecordParams& frame) {
+  constexpr auto forward = RenderTechniqueId::ForwardRaster;
+  if (frame.runtime.activeTechnique != forward || frame.debug.displayMode != 0 ||
+      frame.volumetricFog.settings.enabled() ||
+      temporalSceneColorLayout(frame) == VK_IMAGE_LAYOUT_GENERAL)
+    return false;
+
+  const auto* color = frame.imageBinding(forward, "scene-color-msaa");
+  if (color == nullptr || color->image == VK_NULL_HANDLE || color->view == VK_NULL_HANDLE ||
+      color->samples == VK_SAMPLE_COUNT_1_BIT || color->format != VK_FORMAT_R16G16B16A16_SFLOAT ||
+      (color->usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0)
+    return false;
+
+  // These consumers still use the single-sample list or modify the resolved
+  // opaque color. Keep the existing route for their frames.
+  const bool displayOverlay = !frame.screenshot.sceneLinear &&
+      (frame.debug.wireframe.enabled || frame.debug.geometryOverlay ||
+       frame.debug.normalValidation.enabled || frame.bim.technicalElevation.enabled ||
+       hasBimRasterDisplayOverlays(frame));
+  const bool volume = frame.services.openVdbVolumeRenderer &&
+                      frame.services.openVdbVolumeRenderer->records(frame);
+  return !displayOverlay && !volume && !hasForwardRasterNativePrimitiveDraws(frame) &&
+         forwardRasterPipelineReady(frame, ForwardRasterPipelineId::TransparentMsaa) &&
+         forwardRasterPipelineReady(frame, ForwardRasterPipelineId::TransparentMsaaFrontCull) &&
+         forwardRasterPipelineReady(frame, ForwardRasterPipelineId::TransparentMsaaNoCull);
+}
 
 OitNativeComposeInputs oitNativeComposeInputs(const FrameRecordParams& frame) {
   const auto technique = frame.runtime.activeTechnique;
@@ -29,6 +61,8 @@ OitNativeComposeInputs oitNativeComposeInputs(const FrameRecordParams& frame) {
       metadata->size < sizeof(OitMetadata))
     return {};
 
+  const auto* multisampleColor = usesMultisampleOit(frame)
+      ? frame.imageBinding(technique, "scene-color-msaa") : nullptr;
   return {.imageIndex = frame.runtime.imageIndex,
           .sceneColor = color->image,
           .sceneColorView = color->view,
@@ -37,7 +71,9 @@ OitNativeComposeInputs oitNativeComposeInputs(const FrameRecordParams& frame) {
           .headPointerView = heads->view,
           .nodeBuffer = nodes->buffer,
           .nodeBufferSize = nodes->size,
-          .metadataBuffer = metadata->buffer};
+          .metadataBuffer = metadata->buffer,
+          .multisampleColor = multisampleColor ? multisampleColor->image : VK_NULL_HANDLE,
+          .multisampleColorView = multisampleColor ? multisampleColor->view : VK_NULL_HANDLE};
 }
 
 VkBufferMemoryBarrier2 makeOitCounterReadBarrier(VkBuffer counterBuffer) {
@@ -85,6 +121,7 @@ OitManager::OitManager(std::shared_ptr<container::gpu::VulkanDevice> device)
 OitManager::~OitManager() {
   if (pipelines_ == nullptr)
     return;
+  multisampleComposePipeline_.reset();
   composePipeline_.reset();
   pipelines_->destroyDescriptorPool(composePool_);
   pipelines_->destroyPipelineLayout(composeLayout_);
@@ -105,7 +142,8 @@ void OitManager::prepareNativeComposeResources(
         {{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
          {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
          {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-         {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}},
+         {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+         {4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}},
         {});
   }
   if (composeLayout_ == VK_NULL_HANDLE)
@@ -115,6 +153,11 @@ void OitManager::prepareNativeComposeResources(
         shaderRoot / "spv_shaders" / "oit_native_compose.comp.spv",
         composeLayout_, "oit-native-compose");
   }
+  if (multisampleComposePipeline_ == VK_NULL_HANDLE && device_->enabledFeatures().sampleRateShading) {
+    multisampleComposePipeline_ = pipelines.createComputePipeline(
+        shaderRoot / "spv_shaders" / "oit_native_compose_msaa.comp.spv",
+        composeLayout_, "oit-native-compose-msaa");
+  }
   if (composeSets_.size() == imageCount)
     return;
 
@@ -123,7 +166,8 @@ void OitManager::prepareNativeComposeResources(
   VkDescriptorPool pool = pipelines.createDescriptorPool(
       {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * imageCount},
        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, imageCount},
-       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, imageCount}}, imageCount);
+       {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, imageCount},
+       {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, imageCount}}, imageCount);
   const VkDescriptorSetAllocateInfo allocation{
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
       .descriptorPool = pool,
@@ -144,7 +188,9 @@ bool OitManager::nativeCompositionReady(const OitNativeComposeInputs& inputs) co
          inputs.extent.width > 0 && inputs.extent.height > 0 &&
          inputs.headPointerImage != VK_NULL_HANDLE && inputs.headPointerView != VK_NULL_HANDLE &&
          inputs.nodeBuffer != VK_NULL_HANDLE && inputs.nodeBufferSize >= sizeof(OitNode) &&
-         inputs.metadataBuffer != VK_NULL_HANDLE;
+         inputs.metadataBuffer != VK_NULL_HANDLE &&
+         (inputs.multisampleColor == VK_NULL_HANDLE ||
+          (multisampleComposePipeline_ != VK_NULL_HANDLE && inputs.multisampleColorView != VK_NULL_HANDLE));
 }
 
 bool OitManager::recordNativeComposition(
@@ -152,12 +198,15 @@ bool OitManager::recordNativeComposition(
   if (cmd == VK_NULL_HANDLE || !nativeCompositionReady(inputs))
     return false;
 
+  const bool multisample = inputs.multisampleColor != VK_NULL_HANDLE;
   const VkDescriptorSet set = composeSets_[inputs.imageIndex];
   const VkDescriptorImageInfo sceneColor{VK_NULL_HANDLE, inputs.sceneColorView, VK_IMAGE_LAYOUT_GENERAL};
   const VkDescriptorImageInfo heads{VK_NULL_HANDLE, inputs.headPointerView, VK_IMAGE_LAYOUT_GENERAL};
   const VkDescriptorBufferInfo nodes{inputs.nodeBuffer, 0, inputs.nodeBufferSize};
   const VkDescriptorBufferInfo metadata{inputs.metadataBuffer, 0, sizeof(OitMetadata)};
-  const std::array<VkWriteDescriptorSet, 4> writes{{
+  const VkDescriptorImageInfo multisampleColor{
+      VK_NULL_HANDLE, inputs.multisampleColorView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  const std::array<VkWriteDescriptorSet, 5> writes{{
       {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1,
        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sceneColor, nullptr, nullptr},
       {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1,
@@ -165,8 +214,10 @@ bool OitManager::recordNativeComposition(
       {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1,
        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &nodes, nullptr},
       {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 3, 0, 1,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &metadata, nullptr}}};
-  vkUpdateDescriptorSets(device_->device(), static_cast<uint32_t>(writes.size()),
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &metadata, nullptr},
+      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 4, 0, 1,
+       VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &multisampleColor, nullptr, nullptr}}};
+  vkUpdateDescriptorSets(device_->device(), multisample ? 5u : 4u,
                          writes.data(), 0, nullptr);
 
   constexpr VkImageSubresourceRange colorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -177,7 +228,7 @@ bool OitManager::recordNativeComposition(
 
   // Lighting writes HDR and the lists. Fog can update both, and OpenVDB can
   // consume heads. Wait for the clear even where no fragment inserted a node.
-  const std::array<VkImageMemoryBarrier2, 2> images{{
+  const std::array<VkImageMemoryBarrier2, 3> images{{
       {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
        .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | compute,
@@ -201,6 +252,17 @@ bool OitManager::recordNativeComposition(
        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
        .image = inputs.headPointerImage,
+       .subresourceRange = colorRange},
+      {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+       .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+       .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+       .dstStageMask = compute,
+       .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+       .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+       .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+       .image = inputs.multisampleColor,
        .subresourceRange = colorRange}}};
   const VkBufferMemoryBarrier2 nodeBarrier{
       .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
@@ -216,26 +278,34 @@ bool OitManager::recordNativeComposition(
       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
       .bufferMemoryBarrierCount = 1,
       .pBufferMemoryBarriers = &nodeBarrier,
-      .imageMemoryBarrierCount = static_cast<uint32_t>(images.size()),
+      .imageMemoryBarrierCount = multisample ? 3u : 2u,
       .pImageMemoryBarriers = images.data()};
   vkCmdPipelineBarrier2(cmd, &before);
 
-  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, composePipeline_);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                    multisample ? multisampleComposePipeline_ : composePipeline_);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, composeLayout_,
                           0, 1, &set, 0, nullptr);
   vkCmdDispatch(cmd, (inputs.extent.width + 7) / 8,
                 (inputs.extent.height + 7) / 8, 1);
 
-  VkImageMemoryBarrier2 colorReady = images[0];
+  std::array<VkImageMemoryBarrier2, 2> afterImages{images[0], images[2]};
+  auto& colorReady = afterImages[0];
   colorReady.srcStageMask = compute;
   colorReady.srcAccessMask = storageWrite;
   colorReady.dstStageMask = compute | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
   colorReady.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
   std::swap(colorReady.oldLayout, colorReady.newLayout);
+  auto& multisampleReady = afterImages[1];
+  multisampleReady.srcStageMask = compute;
+  multisampleReady.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+  multisampleReady.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+  multisampleReady.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+  std::swap(multisampleReady.oldLayout, multisampleReady.newLayout);
   const VkDependencyInfo after{
       .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-      .imageMemoryBarrierCount = 1,
-      .pImageMemoryBarriers = &colorReady};
+      .imageMemoryBarrierCount = multisample ? 2u : 1u,
+      .pImageMemoryBarriers = afterImages.data()};
   vkCmdPipelineBarrier2(cmd, &after);
   return true;
 }

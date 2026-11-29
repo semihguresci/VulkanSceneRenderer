@@ -1023,6 +1023,34 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   pipelines.transparentNoCull = pipelineManager_.createGraphicsPipeline(
       transparentNoCullPCI, "transparent_no_cull_pipeline");
 
+  const bool multisampleOit = sceneSampleCount != VK_SAMPLE_COUNT_1_BIT &&
+      device_->enabledFeatures().sampleRateShading &&
+      renderPasses.forwardLighting != VK_NULL_HANDLE &&
+      renderPasses.forwardLighting->samples == sceneSampleCount &&
+      renderPasses.forwardLighting->depthFormat != VK_FORMAT_UNDEFINED;
+  if (multisampleOit) {
+    const auto fragment = loadModule("spv_shaders/forward_transparent_msaa.frag.spv");
+    const std::array stages{makeStage(transVert, VK_SHADER_STAGE_VERTEX_BIT),
+                            makeStage(fragment, VK_SHADER_STAGE_FRAGMENT_BIT)};
+    const auto addMultisampledGather = [&](const char *name,
+                                           const VkPipelineRasterizationStateCreateInfo &raster) {
+      // Gather inside the opaque scope to use the original depth samples.
+      // The transparent shader writes nodes only, never the opaque HDR target.
+      auto gather = meshPCI;
+      gather.renderPass = renderPasses.forwardLighting;
+      gather.pMultisampleState = &sceneMsaa;
+      gather.pRasterizationState = &raster;
+      gather.stageCount = static_cast<uint32_t>(stages.size());
+      gather.pStages = stages.data();
+      pipelines.extraHandles.push_back({
+          .key = {RenderTechniqueId::ForwardRaster, name},
+          .pipeline = pipelineManager_.createGraphicsPipeline(gather, name)});
+    };
+    addMultisampledGather("transparent-msaa", sceneRaster);
+    addMultisampledGather("transparent-msaa-front-cull", frontCullRaster);
+    addMultisampledGather("transparent-msaa-no-cull", noCullRaster);
+  }
+
   // Transparent picking
   pipelines.transparentPick = pipelineManager_.createGraphicsPipeline(
       transparentPickPCI, "transparent_pick_pipeline");
