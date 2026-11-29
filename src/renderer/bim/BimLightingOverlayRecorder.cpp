@@ -59,6 +59,22 @@ BimLightingOverlayGeometryBinding overlayGeometry(
           .indexType = scene.indexType};
 }
 
+[[nodiscard]] bool recordDepthSortedOverlay(
+    VkCommandBuffer cmd, BimPrimitivePassRecordInputs inputs,
+    const BimLightingOverlayFrameStyleState &style,
+    const std::vector<DrawCommand> *commands) {
+  const BimPrimitivePassPlan plan{
+      .active = true,
+      .depthTest = true,
+      .opacity = sanitizeBimLightingOverlayOpacity(style.opacity),
+      .primitiveSize = sanitizeBimLightingOverlayLineWidth(style.lineWidth),
+      .cpuDrawSources = {commands}};
+  inputs.plan = &plan;
+  inputs.geometryReady = true;
+  inputs.color = style.color;
+  return recordBimPrimitivePassCommands(cmd, inputs);
+}
+
 BimPrimitivePassDrawLists primitiveDrawLists(const FrameDrawLists &draws) {
   return {.opaqueDrawCommands = draws.opaqueDrawCommands,
           .opaqueSingleSidedDrawCommands = draws.opaqueSingleSidedDrawCommands,
@@ -466,7 +482,7 @@ bool recordBimLightingOverlayFrameCommands(
       cmd, inputs, buildBimLightingOverlayFramePlan(inputs));
 }
 
-bool hasBimRasterDisplayOverlays(const FrameRecordParams &p) {
+bool hasBimRasterDisplayOverlays(const FrameRecordParams &p, bool omitMultisampleFloorPlan) {
   if (p.screenshot.sceneLinear || !p.pushConstants.wireframe)
     return false;
 
@@ -477,6 +493,7 @@ bool hasBimRasterDisplayOverlays(const FrameRecordParams &p) {
 
   const auto displayMode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
   if ((bim.floorPlan.enabled && hasDrawCommands(bim.floorPlanDrawCommands) &&
+       !(omitMultisampleFloorPlan && hasMultisampleBimFloorPlanDraws(p)) &&
        !bimFloorPlanUsesPresentationOverlay(p.runtime.activeTechnique, displayMode, bim.floorPlan.depthTest)) ||
       (bim.coordinationMarkers.issueMarkersEnabled &&
        hasDrawCommands(bim.coordinationIssueMarkerDrawCommands)) ||
@@ -518,6 +535,61 @@ bool hasBimNativeOitDrawCommands(const FrameRecordParams &p) {
                                       primitiveDrawLists(bim.nativeCurveDraws)) ||
          hasDepthTestedNativePrimitive(curves.enabled, curves.depthTest,
                                       primitiveDrawLists(bim.nativeCurveStrokeDraws));
+}
+
+bool hasMultisampleBimFloorPlanDraws(const FrameRecordParams &p) {
+  const auto technique = p.runtime.activeTechnique;
+  const auto &bim = p.bim;
+  const auto displayMode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
+  if ((technique != RenderTechniqueId::ForwardRaster && technique != RenderTechniqueId::DeferredRaster) ||
+      displayMode != ui::GBufferViewMode::Lit || p.debug.fullWireframe() ||
+      !canSortRasterDisplayOverlays(p, p.descriptorSet(technique, "oit-descriptor-set")) ||
+      !p.pushConstants.wireframe || !bim.floorPlan.enabled || !bim.floorPlan.depthTest ||
+      !hasDrawCommands(bim.floorPlanDrawCommands)) {
+    return false;
+  }
+
+  return hasBimPrimitiveFramePassGeometry(
+             {.sceneDescriptorSet = p.descriptorSet(technique, "bim-scene-descriptor-set"),
+              .vertexSlice = bim.scene.vertexSlice,
+              .indexSlice = bim.scene.indexSlice,
+              .indexType = bim.scene.indexType}) &&
+         p.pipelineLayout(RenderTechniqueId::ForwardRaster, kBimNativeOitLayout) != VK_NULL_HANDLE &&
+         p.pipelineHandle(technique, kBimFloorPlanOitMsaaPipeline) != VK_NULL_HANDLE;
+}
+
+bool recordMultisampleBimFloorPlan(VkCommandBuffer cmd, const FrameRecordParams &p,
+                                  VkDescriptorSet oitSet,
+                                  const DebugOverlayRenderer &debugOverlay) {
+  if (cmd == VK_NULL_HANDLE || oitSet == VK_NULL_HANDLE || !hasMultisampleBimFloorPlanDraws(p))
+    return false;
+
+  const auto technique = p.runtime.activeTechnique;
+  const auto &bim = p.bim;
+  const auto &floorPlan = bim.floorPlan;
+  WireframePushConstants pushConstants = *p.pushConstants.wireframe;
+  if (p.pushConstants.bindless) {
+    pushConstants.sectionPlaneEnabled = p.pushConstants.bindless->sectionPlaneEnabled;
+    pushConstants.sectionPlane = p.pushConstants.bindless->sectionPlane;
+  }
+  const bool recorded = recordDepthSortedOverlay(
+      cmd, {.depthPipeline = p.pipelineHandle(technique, kBimFloorPlanOitMsaaPipeline),
+            .wireframeLayout = p.pipelineLayout(RenderTechniqueId::ForwardRaster, kBimNativeOitLayout),
+            .sceneDescriptorSet = p.descriptorSet(technique, "bim-scene-descriptor-set"),
+            .vertexSlice = bim.scene.vertexSlice,
+            .indexSlice = bim.scene.indexSlice,
+            .indexType = bim.scene.indexType,
+            .pushConstants = &pushConstants,
+            .debugOverlay = &debugOverlay,
+            .recordLineWidth = true,
+            .wideLinesSupported = p.debug.lineListWideLinesSupported,
+            .oitDescriptorSet = oitSet},
+      {.enabled = true, .depthTest = true, .color = floorPlan.color,
+       .opacity = floorPlan.opacity, .lineWidth = floorPlan.lineWidth},
+      bim.floorPlanDrawCommands);
+  if (recorded && p.screenshot.bimFloorPlanRecording)
+    *p.screenshot.bimFloorPlanRecording = FrameBimFloorPlanRecording::OitMsaa;
+  return recorded;
 }
 
 void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
@@ -613,14 +685,7 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
       return false;
     // Insert display fragments at their own depth. In Deferred, the same
     // eligibility check also suppresses drawing them after reflections.
-    const BimPrimitivePassPlan plan{
-        .active = true,
-        .opacity = sanitizeBimLightingOverlayOpacity(style.opacity),
-        .primitiveSize = sanitizeBimLightingOverlayLineWidth(style.lineWidth),
-        .cpuDrawSources = {commands}};
-    return recordBimPrimitivePassCommands(cmd, {
-        .plan = &plan,
-        .geometryReady = true,
+    return recordDepthSortedOverlay(cmd, {
         .depthPipeline = pipeline,
         .wireframeLayout = oitLayout,
         .sceneDescriptorSet = geometry.descriptorSet,
@@ -629,14 +694,14 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
         .indexType = geometry.indexType,
         .pushConstants = pushConstants ? pushConstants : inputs.wireframePushConstants,
         .debugOverlay = inputs.debugOverlay,
-        .color = style.color,
         .recordLineWidth = useRasterLineWidth,
         .wideLinesSupported = lineListWideLinesSupported,
-        .oitDescriptorSet = inputs.nativeOitSet});
+        .oitDescriptorSet = inputs.nativeOitSet}, style, commands);
   };
 
   BimLightingOverlayFrameStyleState floorPlanStyle{
-      .enabled = floorPlan.enabled, .depthTest = floorPlan.depthTest, .color = floorPlan.color,
+      .enabled = floorPlan.enabled && !inputs.omitMultisampleFloorPlan,
+      .depthTest = floorPlan.depthTest, .color = floorPlan.color,
       .opacity = floorPlan.opacity, .lineWidth = floorPlan.lineWidth};
   const auto floorPlanOit = sortedOverlayPipeline(
       floorPlanStyle, bimGeometry, bim.floorPlanDrawCommands, kBimFloorPlanOitPipeline);

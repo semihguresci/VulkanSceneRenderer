@@ -47,7 +47,11 @@ struct VSOutput
 struct PSInput
 {
     float4 pos : SV_Position;
+#if defined(OIT_MULTISAMPLED_GATHER)
+    [[vk::location(0)]] sample float3 worldPos;
+#else
     [[vk::location(0)]] float3 worldPos;
+#endif
     [[vk::location(1)]] nointerpolation float4 objectColor;
 };
 
@@ -78,7 +82,11 @@ VSOutput vertMain(VSInput input, uint instanceID : SV_InstanceID,
 [earlydepthstencil]
 #endif
 [shader("fragment")]
-float4 fragMain(PSInput input) : SV_Target0
+float4 fragMain(PSInput input
+#if defined(OIT_MULTISAMPLED_GATHER)
+    , uint sampleIndex : SV_SampleIndex
+#endif
+    ) : SV_Target0
 {
 #if defined(BIM_FLOOR_PLAN_DISPLAY_DEPTH)
     // The swapchain scope has no depth attachment. Read the resolved reverse-Z
@@ -103,7 +111,18 @@ float4 fragMain(PSInput input) : SV_Target0
         uint2 pixel = uint2(input.pos.xy);
         uint nodeIndex = AllocateOitNode(pixel);
         if (nodeIndex != INVALID_NODE_INDEX)
+        {
+#if defined(OIT_MULTISAMPLED_GATHER)
+            const float4x4 viewProj = pc.useUnjitteredCamera != 0 && uCamera.temporalInfo.w != 0u
+                ? uCamera.unjitteredViewProj : uCamera.viewProj;
+            const float4 sampleClipPosition = mul(viewProj, float4(input.worldPos, 1.0));
+            const float nodeDepth = sampleClipPosition.z / sampleClipPosition.w;
+            AppendOitNode(pixel, nodeIndex, kOitForceNearest != 0u ? 1.0 : nodeDepth, color,
+                          kOitNodeFlags | OitSampleFlags(sampleIndex));
+#else
             AppendOitNode(pixel, nodeIndex, kOitForceNearest != 0u ? 1.0 : input.pos.z, color, kOitNodeFlags);
+#endif
+        }
     }
     return 0.0.xxxx;
 #else

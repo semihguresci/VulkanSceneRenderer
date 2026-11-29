@@ -37,10 +37,17 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
 
   // These consumers still use the single-sample list or modify the resolved
   // opaque color. Keep the existing route for their frames.
+  const auto* graph = frame.services.renderGraph;
+  const auto passEnabled = [graph](RenderPassId id) {
+    const auto* pass = graph ? graph->findPass(id) : nullptr;
+    return pass && pass->enabled;
+  };
+  const bool multisampleFloorPlan = hasMultisampleBimFloorPlanDraws(frame) &&
+      passEnabled(RenderPassId::OitClear) && passEnabled(RenderPassId::OitResolve);
   const bool displayOverlay = !frame.screenshot.sceneLinear &&
       (frame.debug.wireframe.enabled || frame.debug.geometryOverlay ||
        frame.debug.normalValidation.enabled || frame.bim.technicalElevation.enabled ||
-       hasBimRasterDisplayOverlays(frame));
+       hasBimRasterDisplayOverlays(frame, multisampleFloorPlan));
   const bool volume = frame.services.openVdbVolumeRenderer &&
                       frame.services.openVdbVolumeRenderer->records(frame);
   if (displayOverlay || volume || hasForwardRasterNativePrimitiveDraws(frame))
@@ -51,11 +58,6 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
            forwardRasterPipelineReady(frame, ForwardRasterPipelineId::TransparentMsaaFrontCull) &&
            forwardRasterPipelineReady(frame, ForwardRasterPipelineId::TransparentMsaaNoCull);
 
-  const auto* graph = frame.services.renderGraph;
-  const auto passEnabled = [graph](RenderPassId id) {
-    const auto* pass = graph ? graph->findPass(id) : nullptr;
-    return pass && pass->enabled;
-  };
   if ((frame.services.screenReflectionPass && frame.services.screenReflectionPass->ready(frame)) ||
       !passEnabled(RenderPassId::DepthPrepass) || !passEnabled(RenderPassId::GBuffer) ||
       !passEnabled(RenderPassId::DepthToReadOnly) || !passEnabled(RenderPassId::Lighting) ||

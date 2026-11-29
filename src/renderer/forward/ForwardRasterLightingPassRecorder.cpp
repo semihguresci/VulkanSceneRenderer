@@ -305,7 +305,8 @@ void recordForwardEditorOverlays(
 
 void recordForwardBimOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
                               const DebugOverlayRenderer &debugOverlay,
-                              VkExtent2D extent, VkDescriptorSet nativeOitSet) {
+                              VkExtent2D extent, VkDescriptorSet nativeOitSet,
+                              bool omitMultisampleFloorPlan) {
   if (p.pushConstants.wireframe == nullptr) {
     return;
   }
@@ -352,7 +353,8 @@ void recordForwardBimOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
       .capHatch = pipeline(ForwardRasterPipelineId::BimSectionClipCapHatch),
       .wireframePushConstants = &pushConstants,
       .debugOverlay = &debugOverlay,
-      .nativeOitSet = nativeOitSet};
+      .nativeOitSet = nativeOitSet,
+      .omitMultisampleFloorPlan = omitMultisampleFloorPlan};
 
   recordForwardEditorOverlays(cmd, p, overlay);
   recordBimRasterOverlays(cmd, p, overlay);
@@ -777,8 +779,12 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
   const bool fullWireframe = p.debug.fullWireframe();
   if (!fullWireframe)
     recordForwardOpaqueAndSky(commandBuffer, p, debugOverlay);
-  if (multisampleOit)
+  bool multisampleFloorPlanRecorded = false;
+  if (multisampleOit) {
     recordForwardTransparent(commandBuffer, p, true, debugOverlay);
+    multisampleFloorPlanRecorded = recordMultisampleBimFloorPlan(commandBuffer, p,
+        forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit), debugOverlay);
+  }
   (void)recordRenderPassEndCommands(commandBuffer);
 
   // This scope prepares resolved depth for post-processing and handles
@@ -799,7 +805,8 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
     recordForwardTransparent(commandBuffer, p, false, debugOverlay);
   recordForwardBimOverlays(commandBuffer, p, debugOverlay,
       transparentFramebuffer->extent, singleSampleOit
-          ? forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit) : VK_NULL_HANDLE);
+          ? forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit) : VK_NULL_HANDLE,
+      multisampleFloorPlanRecorded);
 
   (void)recordRenderPassEndCommands(commandBuffer);
   return true;

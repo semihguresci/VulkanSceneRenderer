@@ -561,13 +561,13 @@ void DeferredRasterLightingPassRecorder::record(
            .tiledDescriptorSet = deferredRasterTiledLightingDescriptorSet(p),
            .sceneDescriptorSet = sceneSet});
 
-  const auto lightingFramebuffer = multisample ? DeferredRasterFramebufferId::LightingMsaa
-                                               : DeferredRasterFramebufferId::Lighting;
+  const auto lightingTarget = multisample ? DeferredRasterFramebufferId::LightingMsaa
+                                         : DeferredRasterFramebufferId::Lighting;
   if (!recordRenderPassBeginCommands(
           cmd, {.renderPass = deferredRasterRenderPass(
-                    p, lightingFramebuffer),
+                    p, lightingTarget),
                 .framebuffer = deferredRasterFramebuffer(
-                    p, lightingFramebuffer),
+                    p, lightingTarget),
                 .renderArea = lightingPassPlan.renderArea,
                 .clearValues = lightingPassPlan.clearValues})) {
     return;
@@ -733,6 +733,10 @@ void DeferredRasterLightingPassRecorder::record(
   }
 
   if (multisample) {
+    if (oitActive && services_.debugOverlay) {
+      static_cast<void>(recordMultisampleBimFloorPlan(cmd, p,
+          deferredRasterDescriptorSet(p, DeferredRasterDescriptorSetId::Oit), *services_.debugOverlay));
+    }
     static_cast<void>(recordRenderPassEndCommands(cmd));
     finishDeferredResolvedDepth(cmd, p);
     return;

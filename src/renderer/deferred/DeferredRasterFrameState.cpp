@@ -3,6 +3,7 @@
 
 #include "Container/renderer/deferred/DeferredRasterPipelineBridge.h"
 #include "Container/renderer/deferred/DeferredRasterResourceBridge.h"
+#include "Container/renderer/effects/OitManager.h"
 #include "Container/utility/GuiManager.h"
 
 #include <algorithm>
@@ -175,7 +176,8 @@ bool shouldRecordTransparentOit(
   }
 
   return !p.debug.fullWireframe() &&
-         (hasTransparentDrawCommands(p) || hasBimNativeOitDrawCommands(p));
+         (hasTransparentDrawCommands(p) || hasBimNativeOitDrawCommands(p) ||
+          (hasMultisampleBimFloorPlanDraws(p) && usesMultisampleOit(p)));
 }
 
 RenderPassReadiness renderPassReady() { return {}; }

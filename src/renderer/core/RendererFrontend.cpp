@@ -3777,6 +3777,10 @@ void RendererFrontend::appendRecordedBimFloorPlanTelemetry(nlohmann::json &json)
     route = "oit";
     pipeline = kBimFloorPlanOitPipeline;
     break;
+  case FrameBimFloorPlanRecording::OitMsaa:
+    route = "oit";
+    pipeline = kBimFloorPlanOitMsaaPipeline;
+    break;
   case FrameBimFloorPlanRecording::Presentation:
     route = "presentation";
     pipeline = forwardRasterPipelineName(depthTest

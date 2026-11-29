@@ -17,6 +17,7 @@ inline constexpr char kBimNativePointOitPipeline[] = "bim-native-point-oit";
 inline constexpr char kBimNativeCurveOitPipeline[] = "bim-native-curve-oit";
 inline constexpr char kBimNativeCurveStrokeOitPipeline[] = "bim-native-curve-stroke-oit";
 inline constexpr char kBimFloorPlanOitPipeline[] = "bim-floor-plan-oit";
+inline constexpr char kBimFloorPlanOitMsaaPipeline[] = "bim-floor-plan-oit-msaa";
 inline constexpr char kBimSectionCapFillOitPipeline[] = "bim-section-cap-fill-oit";
 inline constexpr char kBimSectionCapHatchOitPipeline[] = "bim-section-cap-hatch-oit";
 inline constexpr char kBimIssueMarkerOitPipeline[] = "bim-issue-marker-oit";
@@ -144,6 +145,7 @@ struct BimRasterOverlayRecordInputs {
   const WireframePushConstants *wireframePushConstants{nullptr};
   const DebugOverlayRenderer *debugOverlay{nullptr};
   VkDescriptorSet nativeOitSet{VK_NULL_HANDLE};
+  bool omitMultisampleFloorPlan{false};
 };
 
 [[nodiscard]] BimLightingOverlayInputs buildBimLightingOverlayFramePlanInputs(
@@ -162,8 +164,13 @@ recordBimLightingOverlayCommands(VkCommandBuffer cmd,
 
 enum class BimRasterOverlayPhase { All, Native, Display };
 
-[[nodiscard]] bool hasBimRasterDisplayOverlays(const FrameRecordParams &p);
+[[nodiscard]] bool hasBimRasterDisplayOverlays(
+    const FrameRecordParams &p, bool omitMultisampleFloorPlan = false);
 [[nodiscard]] bool hasBimNativeOitDrawCommands(const FrameRecordParams &p);
+[[nodiscard]] bool hasMultisampleBimFloorPlanDraws(const FrameRecordParams &p);
+[[nodiscard]] bool recordMultisampleBimFloorPlan(
+    VkCommandBuffer cmd, const FrameRecordParams &p, VkDescriptorSet oitSet,
+    const DebugOverlayRenderer &debugOverlay);
 
 void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
                              const BimRasterOverlayRecordInputs &inputs,

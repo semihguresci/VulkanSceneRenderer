@@ -1198,7 +1198,8 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   const auto createBimOitPipeline = [&](RenderingGraphicsPipelineCreateInfo info,
                                         const char *name, uint32_t nodeFlags = 0u,
                                         VkShaderModule fragment = VK_NULL_HANDLE,
-                                        bool xray = false) {
+                                        bool xray = false,
+                                        RenderTechniqueId technique = RenderTechniqueId::ForwardRaster) {
     std::vector<VkPipelineShaderStageCreateInfo> stages(info.pStages,
                                                       info.pStages + info.stageCount);
     stages.back() = makeStage(fragment != VK_NULL_HANDLE ? fragment : bimNativeOitFrag,
@@ -1216,7 +1217,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
     info.layout = bimNativeOitLayout;
     info.pDepthStencilState = xray ? &wfNoDepthDS : &wfDepthDS;
     info.pColorBlendState = &noColorBlend;
-    pipelines.extraHandles.push_back({.key = {RenderTechniqueId::ForwardRaster, name},
+    pipelines.extraHandles.push_back({.key = {technique, name},
         .pipeline = pipelineManager_.createGraphicsPipeline(info, name)});
   };
 
@@ -1430,6 +1431,20 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   createBimOitPipeline(curvePCI, kBimNativeCurveOitPipeline);
   createBimOitPipeline(curveStrokePCI, kBimNativeCurveStrokeOitPipeline);
   createBimOitPipeline(floorPlanPCI, kBimFloorPlanOitPipeline, displayOverlay);
+  if (multisampleForward || multisampleDeferred) {
+    const auto fragment = loadModule("spv_shaders/bim_floor_plan_oit_msaa.frag.spv");
+    auto floorPlanMsaa = floorPlanPCI;
+    floorPlanMsaa.pMultisampleState = &sceneMsaa;
+    if (multisampleForward) {
+      floorPlanMsaa.renderPass = renderPasses.forwardLighting;
+      createBimOitPipeline(floorPlanMsaa, "bim-floor-plan-oit-msaa", displayOverlay, fragment);
+    }
+    if (multisampleDeferred) {
+      floorPlanMsaa.renderPass = renderPasses.deferredLightingMsaa;
+      createBimOitPipeline(floorPlanMsaa, "bim-floor-plan-oit-msaa", displayOverlay, fragment,
+                            false, RenderTechniqueId::DeferredRaster);
+    }
+  }
   createBimOitPipeline(pointCloudPCI, kBimPointHighlightOitPipeline, displayOverlay);
   createBimOitPipeline(curveStrokePCI, kBimCurveStrokeHighlightOitPipeline, displayOverlay);
   createBimOitPipeline(pointCloudPCI, kBimPointSelectionOitPipeline, selectionOverlay);

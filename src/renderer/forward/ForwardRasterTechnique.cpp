@@ -308,6 +308,9 @@ void registerForwardRasterPipelineRecipes(PipelineRegistry &registry) {
     registerGraphicsRecipe(pipeline, {"spv_shaders/wireframe_debug.vert.spv",
                                       "spv_shaders/bim_native_oit.frag.spv"}, kBimNativeOitLayout);
   }
+  registerGraphicsRecipe(kBimFloorPlanOitMsaaPipeline,
+                         {"spv_shaders/wireframe_debug.vert.spv", "spv_shaders/bim_floor_plan_oit_msaa.frag.spv"},
+                         kBimNativeOitLayout);
   registerGraphicsRecipe(kBimIssueMarkerOitPipeline,
                          {"spv_shaders/wireframe_fallback.vert.spv", "spv_shaders/wireframe_fallback.geom.spv",
                           "spv_shaders/bim_issue_marker_oit.frag.spv"}, kBimNativeOitLayout);
@@ -745,7 +748,8 @@ forwardRasterPostProcessDescriptorSets(const FrameRecordParams &p) {
 
 [[nodiscard]] bool forwardRasterHasTransparentWork(const FrameRecordParams &p) {
   return rasterFrameAllowsOit(p) &&
-         (hasTransparentDrawCommands(p) || hasBimTransparentGeometry(p) || hasBimNativeOitDrawCommands(p));
+         (hasTransparentDrawCommands(p) || hasBimTransparentGeometry(p) || hasBimNativeOitDrawCommands(p) ||
+          (hasMultisampleBimFloorPlanDraws(p) && usesMultisampleOit(p)));
 }
 
 [[nodiscard]] DeferredTransparentOitFrameResourceInputs

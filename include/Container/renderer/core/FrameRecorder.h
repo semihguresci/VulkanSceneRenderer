@@ -377,7 +377,7 @@ struct FrameSensorReadbackTimestamps {
   }
 };
 
-enum class FrameBimFloorPlanRecording { None, SceneColor, Oit, Presentation };
+enum class FrameBimFloorPlanRecording { None, SceneColor, Oit, OitMsaa, Presentation };
 
 struct FrameScreenshotCapture {
   bool enabled{false};

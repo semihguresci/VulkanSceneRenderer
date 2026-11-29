@@ -270,6 +270,10 @@ add_slang_output(
     SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_debug.slang" "fragMain"
     "${COMPILED_SHADERS_DIR}/bim_native_oit.frag.spv" -DBIM_NATIVE_OIT=1)
 add_slang_output(
+    SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_debug.slang" "fragMain"
+    "${COMPILED_SHADERS_DIR}/bim_floor_plan_oit_msaa.frag.spv"
+    -DBIM_NATIVE_OIT=1 -DOIT_MULTISAMPLED_GATHER=1)
+add_slang_output(
     SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_fallback.slang" "fragMain"
     "${COMPILED_SHADERS_DIR}/bim_issue_marker_oit.frag.spv" -DBIM_ISSUE_MARKER_OIT=1)
 

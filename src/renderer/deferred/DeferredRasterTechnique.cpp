@@ -351,6 +351,11 @@ void registerDeferredRasterPipelineRecipes(PipelineRegistry &registry) {
         .layoutName = kBimNativeOitLayout});
   }
   registry.registerRecipe(PipelineRecipe{
+      .key = {kDeferredRasterTechnique, kBimFloorPlanOitMsaaPipeline},
+      .kind = PipelineRecipeKind::Graphics,
+      .shaderStages = {"spv_shaders/wireframe_debug.vert.spv", "spv_shaders/bim_floor_plan_oit_msaa.frag.spv"},
+      .layoutName = kBimNativeOitLayout});
+  registry.registerRecipe(PipelineRecipe{
       .key = {kDeferredRasterTechnique, kBimIssueMarkerOitPipeline}, .kind = PipelineRecipeKind::Graphics,
       .shaderStages = {"spv_shaders/wireframe_fallback.vert.spv", "spv_shaders/wireframe_fallback.geom.spv",
                        "spv_shaders/bim_issue_marker_oit.frag.spv"},
