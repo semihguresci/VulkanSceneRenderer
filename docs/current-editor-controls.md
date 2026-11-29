@@ -34,7 +34,7 @@ The **Scene Controls** panel has its own navigation shortcuts.
 - **Selection** jumps directly to the selected object's controls and opens its transform section.
 - **Material** jumps directly to the material inspector, including Assign and Make unique.
 
-The rest of the window remains one scrollable panel. Resize or move it as needed. Go to remains available while scrolling. **View → Renderer Diagnostics** opens the dockable debug window. Unavailable glTF scene, material-variant and BIM routes explain what must be loaded.
+The rest of the window remains one scrollable panel. Resize or move it as needed. Go to remains available while scrolling. **View → Renderer Diagnostics** or **Ctrl+Shift+D** opens the dockable debug window. Unavailable glTF scene, material-variant and BIM routes explain what must be loaded.
 
 ## Load, merge and save
 

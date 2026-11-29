@@ -7,13 +7,20 @@ useful in automated smoke runs.
 
 ## Runtime view
 
-Open **View → Renderer Diagnostics**. Dock it alongside Scene Controls or drag
-its tab into a floating panel within the editor. The Windows title bar identifies
-the app as **VulkanSceneRenderer** and follows the system dark-mode setting on
-supported versions of Windows.
+Open **View → Renderer Diagnostics** or press **Ctrl+Shift+D**. Dock it alongside
+Scene Controls or drag its tab into a floating panel within the editor. Floating
+panels stay reachable when the editor gets smaller or its display scale changes.
+Each tab keeps its own scroll position.
+
+The header shows the current renderer and viewport display, plus the CPU time,
+known GPU time, and active pass count from the latest completed frame. **Copy
+frame report** copies window dimensions, display scale, timing coverage, and pass
+details to the clipboard.
 
 - **Viewport** lists debug views supported by the active rendering technique.
   Use **Return to Lit** or **Return to Beauty** to restore the regular viewport.
+  Expand **Window and back buffer** to compare the window's client size, actual
+  framebuffer size, DPI scale, and the recorded swapchain extent.
 - **Timing** shows frame history, CPU phases, GPU timing availability, profiler
   status, swapchain and synchronization details, culling, workload and GPU
   hardware sensors.
@@ -24,6 +31,11 @@ supported versions of Windows.
 - **Asset streaming** shows memory and staging peaks, geometry LOD, texture
   residency, and pending copies. It also controls the viewport markers.
   [Derived asset cache and streaming diagnostics](derived-asset-cache.md)
+- **Logs** retains recent Renderer and Vulkan messages in memory, including
+  validation warnings and errors when validation is enabled. Search by source or
+  message and filter by severity. Select a row for the full message, turn off
+  **Follow latest** to review older entries, or copy a single message or the
+  filtered list. The history holds up to 384 messages from the current run.
 
 ## Code Ownership
 

@@ -150,6 +150,7 @@ add_library(VulkanSceneRenderer_ui
     DisplayGradePreset.cpp
     GuiManager.cpp
     GuiManagerModelBrowser.cpp
+    GuiManagerRendererDiagnosticsLogs.cpp
     GltfXmpInspector.cpp
     NativeModelPicker.cpp
     OpenVdbAuthoring.cpp
@@ -170,7 +171,11 @@ target_link_libraries(VulkanSceneRenderer_ui PUBLIC
     VulkanSceneRenderer_scene
     VulkanSceneRenderer_bim_ui_support
     VulkanSceneRenderer_openvdb_processing
-    PRIVATE nlohmann_json::nlohmann_json tinyxml2::tinyxml2 VulkanSceneRenderer_gpu_hardware_monitor
+    PRIVATE
+    nlohmann_json::nlohmann_json
+    tinyxml2::tinyxml2
+    VulkanSceneRenderer_gpu_hardware_monitor
+    VulkanSceneRenderer_log
 )
 if(WIN32)
     target_link_libraries(VulkanSceneRenderer_ui PRIVATE ole32 uuid)

@@ -55,6 +55,7 @@
 #include "Container/utility/BimRelationshipBrowserCache.h"
 #include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/GuiDebugState.h"
+#include "Container/utility/RendererDiagnosticsLogs.h"
 #include "Container/utility/PhysicsControls.h"
 #include "Container/utility/GltfAnimationControls.h"
 #include "Container/utility/GltfMaterialEditRequest.h"
@@ -1627,15 +1628,19 @@ private:
   void discoverSampleModels();
   [[nodiscard]] GuiPanelBounds drawEditorDockspace(bool showSensors, bool showReplay,
                                                   bool resetLayout);
-  enum class RendererDiagnosticsTab { Viewport, Timing, Passes, AssetStreaming };
+  enum class RendererDiagnosticsTab { Viewport, Timing, Passes, AssetStreaming, Logs };
   void openRendererDiagnostics(std::optional<RendererDiagnosticsTab> tab = std::nullopt);
+  void toggleRendererDiagnostics();
   void drawRendererTelemetryWindow(const GuiPanelBounds &workArea);
+  void drawRendererDiagnosticsSummary();
+  [[nodiscard]] const char *rasterDisplayLabel() const;
   void drawRasterDisplaySelector(const char *label);
   void drawReferenceDisplaySelector(const char *label);
   void drawRendererDiagnosticsViewport();
   void drawRendererDiagnosticsTiming();
   void drawRendererDiagnosticsPasses();
   void drawRendererDiagnosticsAssets();
+  void drawRendererDiagnosticsLogs();
   enum class MeasurementMode {
     TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, SurfaceSelection, PlanarArea
   };
@@ -1860,6 +1865,12 @@ private:
   std::optional<RendererDiagnosticsTab> requestedRendererDiagnosticsTab_{};
   int rendererDiagnosticsPassFilter_{0};
   std::string rendererDiagnosticsPassSearch_{};
+  log::RendererDiagnosticsLogSnapshot rendererDiagnosticsLogs_{};
+  std::vector<size_t> rendererDiagnosticsLogMatches_{};
+  std::string rendererDiagnosticsLogSearch_{};
+  uint64_t rendererDiagnosticsLogSelection_{};
+  int rendererDiagnosticsLogSeverity_{};
+  bool rendererDiagnosticsLogFollow_{true};
   std::string rendererDiagnosticsSelectedPassName_{};
   std::optional<uint32_t> rendererDiagnosticsSelectedPassId_{};
   uint8_t pendingEditorSection_{};
