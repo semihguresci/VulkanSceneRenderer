@@ -35,6 +35,37 @@ and retains up to 64 layers per pixel sample. Active volume passes convert
 individual splat layers to linear color as part of media integration.
 Viewport exposure and tone mapping apply to the combined image.
 
+## Pixel footprint filtering
+
+Set **Splat footprint filter** in **Scene Controls** to **Pixel footprint** for
+fine or distant splats. **Off** is the default and preserves the original
+projected footprint. Both raster engines use the same filter, including with
+MSAA.
+
+```powershell
+.\VulkanSceneRenderer.exe --model "C:\Scans\room.ply" --gaussian-splat-filter pixel
+```
+
+The pixel mode adds `0.1 px²` to each eigenvalue of the projected covariance.
+It scales peak opacity by `sqrt((λ₁ / (λ₁ + 0.1)) × (λ₂ / (λ₂ + 0.1)))` to
+preserve the integrated opacity of an isolated splat. The eigenvectors keep
+their orientation. A footprint approaching zero area also approaches zero
+contribution. Degenerate or nonfinite footprints are skipped. The calculation
+uses the current scene render target's pixel extent. Resizing or changing
+display scale updates the projection when the framebuffer size changes. With
+internal-resolution upscaling, the filter uses render pixels before upscaling.
+[Mip-Splatting, sections 5.2 and 6.1](https://arxiv.org/html/2311.16493#S5.SS2)
+
+The filter approximates pixel integration during rendering. Blending crowded
+splats is nonlinear, so their combined brightness can still change. Fine
+silhouettes can soften, and a larger footprint can consume more transparency
+nodes. The asset supplies the original 3D covariance and appearance.
+
+For capture replay, set `"gaussianSplatFilter": "pixel"` or `"off"` in a frame
+event. Telemetry records the selection as `gaussianSplats.footprintFilter` when
+a splat asset is loaded. Image receipts record the same field for frames with
+raster splats.
+
 Reopen the source PLY or glTF to load the dataset again. Portable scene export
 for these assets requires a splat exporter. Subtree duplication currently
 copies the node without its splat data.
@@ -48,6 +79,37 @@ payloads. `tests/validation/gaussian_splats_runtime_regression.py` checks
 the assets in both raster engines, including the projected footprint, camera
 orbit, depth occlusion, and capture. The runtime regression reports splat
 buffer bytes and raster pass timing for the two generated scan sizes.
+
+### Footprint filter comparison
+
+```powershell
+$env:CONTAINER_RUN_GPU_GAUSSIAN_SPLATS = '1'
+$env:OPENCV_IO_ENABLE_OPENEXR = '1'
+python -B tests/validation/gaussian_splats_runtime_regression.py `
+    --renderer out/build/windows-release/VulkanSceneRenderer.exe `
+    --validation-layer "$env:VULKAN_SDK/Bin" --output out/splat-footprint --suite footprint
+```
+
+The test repeats nine camera poses at 192 × 144 and 256 × 192. At each pose it
+compares linear EXRs with a box average of an unfiltered image rendered at
+four times the width and height. The report measures errors in the change
+between consecutive frames, integrated luminance, silhouette spread, and GPU
+timings for splat gathering and transparency resolve. The magnified silhouette
+comparison shows the edge softening on a deliberately thin splat.
+
+A Release run on the GeForce RTX 2080 SUPER with Vulkan synchronization
+validation yielded identical Forward and Deferred EXRs for both modes. GPU
+timings are medians of nine captured poses for the 495-splat fixture.
+
+| Render extent | Mean frame-to-frame luminance error, Off → Pixel | Worst integrated luminance error, Pixel | Forward splat gather, Off → Pixel | Deferred splat gather, Off → Pixel |
+| --- | --- | --- | --- | --- |
+| 192 × 144 | 0.01162 → 0.00154 (87% lower) | 0.42% | 0.020 → 0.031 ms | 0.022 → 0.033 ms |
+| 256 × 192 | 0.00840 → 0.00122 (86% lower) | 0.16% | 0.033 → 0.044 ms | 0.033 → 0.045 ms |
+
+Median transparency resolve time was 0.023–0.025 ms across these runs. At
+192 × 144 the filtered silhouette added 0.235 pixels of RMS spread around
+its center relative to the box reference, which kept the probe in one pixel
+row at the selected pose.
 
 ### Reference performance
 

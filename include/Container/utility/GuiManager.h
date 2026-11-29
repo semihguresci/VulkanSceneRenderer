@@ -1,6 +1,7 @@
 #pragma once
 #include "Container/renderer/lighting/SkySettings.h"
 #include "Container/renderer/effects/DisplayGrade.h"
+#include "Container/renderer/effects/GaussianSplatFootprintFilter.h"
 #include "Container/renderer/effects/OpenVdbVolumeSettings.h"
 #include "Container/renderer/effects/VolumetricFogSettings.h"
 #include "Container/renderer/lighting/DdgiSettings.h"
@@ -917,6 +918,13 @@ public:
   [[nodiscard]] std::optional<container::renderer::RenderTechniqueId>
   consumeRenderEngineChange();
   void setNativeRayPipelineCompiling(bool compiling) { nativeRayPipelineCompiling_ = compiling; }
+  void setGaussianSplatFilterState(bool available, container::renderer::GaussianSplatFootprintFilter filter) {
+    gaussianSplatsAvailable_ = available;
+    gaussianSplatFilter_ = filter;
+  }
+  [[nodiscard]] container::renderer::GaussianSplatFootprintFilter gaussianSplatFilter() const {
+    return gaussianSplatFilter_;
+  }
   void setReferencePathStatus(std::string status) { referencePathStatus_ = std::move(status); }
   void setReferencePathDisplay(container::renderer::ReferencePathDisplayMode mode) { referencePathDisplay_ = mode; }
   [[nodiscard]] container::renderer::ReferencePathDisplayMode referencePathDisplay() const { return referencePathDisplay_; }
@@ -1617,6 +1625,8 @@ private:
   std::optional<uint32_t> pendingMsaaSamples_{};
   std::vector<RenderEngineOption> renderEngineOptions_{};
   bool nativeRayPipelineCompiling_{};
+  bool gaussianSplatsAvailable_{};
+  container::renderer::GaussianSplatFootprintFilter gaussianSplatFilter_{};
   std::string referencePathStatus_;
   container::renderer::ReferencePathDisplayMode referencePathDisplay_{};
   container::renderer::ReferencePathLensSettings referencePathLens_{};

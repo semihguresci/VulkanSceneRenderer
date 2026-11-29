@@ -1507,7 +1507,8 @@ RendererFrontend::RendererFrontend(RendererFrontendCreateInfo info)
            *info.config,
            info.nativeWindow,
            *info.inputManager},
-      volumetricFogSettings_(info.config->volumetricFog) {}
+      volumetricFogSettings_(info.config->volumetricFog),
+      gaussianSplatFilter_(info.config->gaussianSplatFilter) {}
 
 RendererFrontend::~RendererFrontend() { shutdown(); }
 
@@ -3647,6 +3648,8 @@ void RendererFrontend::applyTemporalCapture(
     settings.mode = *event.volumetricFogMode;
     applyVolumetricFogSettings(settings);
   }
+  if (event.gaussianSplatFilter)
+    applyGaussianSplatFootprintFilter(*event.gaussianSplatFilter);
   if (event.areaLightPosition) {
     const auto &lights = subs_.lightingManager->editableLights();
     const auto it = std::ranges::find_if(lights, [](const auto &light) {
@@ -8055,6 +8058,10 @@ void RendererFrontend::writePendingScreenshot(uint32_t frameSlot, const FrameRec
                           {"includesUi", !screenshot_.sceneLinear && !screenshot_.viewportOnly && subs_.guiManager != nullptr}};
   appendBimFloorPlanTelemetry(metadata, &params);
   appendRecordedBimFloorPlanTelemetry(metadata);
+  if (params.gaussianSplats.hasDraws()) {
+    metadata["gaussianSplats"] = {
+        {"footprintFilter", gaussianSplatFootprintFilterName(params.gaussianSplats.footprintFilter)}};
+  }
   if (metadata.contains("bim")) {
     metadata["bimFloorPlanImageRoute"] = params.screenshot.sceneLinear
         ? nlohmann::json("excluded-from-scene-linear")
@@ -9197,6 +9204,8 @@ void RendererFrontend::presentSceneControls() {
       sceneEdits_->canRedo() && !transforming,
       std::string(sceneEdits_->undoLabel()), std::string(sceneEdits_->redoLabel()));
   presentPhysicsControls();
+  subs_.guiManager->setGaussianSplatFilterState(
+      subs_.sceneManager && bool(subs_.sceneManager->gaussianSplatAsset()), gaussianSplatFilter_);
   auto fogStatus = volumetricFogStatus_;
   if (fogStatus.empty() && (referencePathActive() ||
       frontendDisplayMode(subs_.guiManager.get(), configuredDisplayMode(svc_.config)) !=
@@ -9884,6 +9893,8 @@ void RendererFrontend::presentSceneControls() {
   drawBimTwinReplay(workspace.replay);
   drawLiveRobotSensors(workspace.sensor);
   drawLiveRobotOverlay();
+
+  applyGaussianSplatFootprintFilter(subs_.guiManager->gaussianSplatFilter());
 
   // Sync freeze-culling: pull GUI state back into debug state (checkbox may
   // have toggled it).

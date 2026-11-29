@@ -6163,6 +6163,15 @@ void GuiManager::drawSceneControls(
       pendingRenderEngineChange_ = activeRenderEngine_;
   }
 
+  if (gaussianSplatsAvailable_ &&
+      (activeRenderEngine_ == renderer::RenderTechniqueId::ForwardRaster ||
+       activeRenderEngine_ == renderer::RenderTechniqueId::DeferredRaster)) {
+    int filter = static_cast<int>(gaussianSplatFilter_);
+    if (ImGui::Combo("Splat footprint filter", &filter, "Off\0Pixel footprint\0"))
+      gaussianSplatFilter_ = static_cast<renderer::GaussianSplatFootprintFilter>(filter);
+    ShowItemTooltip("Pixel footprint filtering reduces flicker in fine splat detail during camera motion.");
+  }
+
   if (container::renderer::isReferenceRayTechnique(activeRenderEngine_)) {
     if (!referencePathStatus_.empty()) ImGui::TextWrapped("%s", referencePathStatus_.c_str());
     int pathDisplay = static_cast<int>(referencePathDisplay_);

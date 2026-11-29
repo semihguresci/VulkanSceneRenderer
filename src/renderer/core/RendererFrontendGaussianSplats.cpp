@@ -6,6 +6,7 @@
 #include "Container/renderer/platform/VulkanContextInitializer.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
 #include "Container/renderer/scene/SceneProviderSynchronizer.h"
+#include "Container/renderer/temporal/TemporalManager.h"
 #include "Container/scene/GaussianSplatAsset.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/SceneManager.h"
@@ -63,6 +64,16 @@ void RendererFrontend::createGaussianSplatPipelines(
       resources_.renderPasses.deferredLightingMsaa);
 }
 
+void RendererFrontend::applyGaussianSplatFootprintFilter(GaussianSplatFootprintFilter filter) {
+  if (filter == gaussianSplatFilter_)
+    return;
+  gaussianSplatFilter_ = filter;
+  // Temporal resolve reads the composited OIT samples, including splats.
+  if (subs_.temporalManager && !referencePathActive() &&
+      subs_.sceneManager && subs_.sceneManager->gaussianSplatAsset())
+    subs_.temporalManager->reset("Gaussian splat footprint filter changed");
+}
+
 void RendererFrontend::prepareGaussianSplatFrame(FrameRecordParams& frame) {
   if (!subs_.sceneManager)
     return;
@@ -81,6 +92,7 @@ void RendererFrontend::prepareGaussianSplatFrame(FrameRecordParams& frame) {
   }
   const auto instances = collectGaussianSplatInstances(*subs_.sceneManager, sceneGraph_);
   frame.gaussianSplats = subs_.gaussianSplatPass->captureFrame(frame.runtime.imageIndex, instances);
+  frame.gaussianSplats.footprintFilter = gaussianSplatFilter_;
   frame.services.gaussianSplatPass = subs_.gaussianSplatPass.get();
 }
 
@@ -121,6 +133,7 @@ void RendererFrontend::appendGaussianSplatTelemetry(nlohmann::json& json) const 
   for (const auto& instance : instances)
     visibleSplats += asset.fields[instance.fieldIndex].splats.size();
   json["gaussianSplats"] = {
+      {"footprintFilter", gaussianSplatFootprintFilterName(gaussianSplatFilter_)},
       {"splatCount", asset.splatCount()},
       {"fieldCount", asset.fields.size()},
       {"visibleInstances", instances.size()},
