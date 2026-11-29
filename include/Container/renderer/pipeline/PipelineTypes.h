@@ -4,6 +4,7 @@
 #include "Container/renderer/pipeline/PipelineRegistry.h"
 
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace container::renderer {
@@ -140,6 +141,7 @@ struct PipelineRenderPasses {
 struct PipelineBuildResult {
   PipelineLayouts layouts;
   GraphicsPipelines pipelines;
+  std::string forwardReflectionUnavailableReason;
 };
 
 } // namespace container::renderer

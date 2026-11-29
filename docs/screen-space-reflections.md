@@ -1,9 +1,10 @@
 # Screen-space reflections
 
-In the deferred renderer's Lit view, select `--screen-reflections low` or
-`--screen-reflections high` at launch. For headless captures, also pass
-`--display-mode lit`. Low and high allow up to 24 and 72 cell advances per
-pixel, respectively. Rougher surfaces use fewer advances. Receiver departure
+Use `--screen-reflections low` or `--screen-reflections high` with
+`--display-mode lit` in Forward or Deferred raster. Add
+`--render-technique forward-raster` to select Forward raster. Low and High
+allow up to 24 and 72 cell advances per shaded sample, respectively. Rougher
+surfaces use fewer advances. Receiver departure
 and mip descent share a separate allowance of two probes per selected mip
 level. `confidence` displays the hit blend weight. `distance` displays the
 dominant hit distance normalized to the 40 m trace limit. `source` shows the
@@ -11,8 +12,9 @@ screen contribution in green and the optional ray contribution in blue.
 `history` displays the pixels that reused a previous reflection sample.
 The default is `off`.
 
-The pass snapshots the opaque scene-linear HDR buffer after lighting. It
-projects each reflection ray into the current reverse-Z depth grid, clips it
+The pass reads opaque scene-linear HDR after lighting, using a snapshot at 1×
+or retained opaque samples with native MSAA. It projects each reflection ray
+into the current reverse-Z depth grid, clips it
 to the view frustum, and traverses cells of a depth-bounds pyramid. Each cell
 stores the nearest and farthest surfaces over its footprint in reverse-Z. The
 marcher skips a cell when the ray stays entirely in front of the nearest
@@ -41,18 +43,27 @@ and normal-aware color filter, and confidence falls to zero by roughness 0.55.
 Confidence also fades near the screen edge and trace limit. Misses keep the
 original lit pixels.
 
-The pass handles opaque and alpha-masked receivers. Transparency still
-composites after the opaque reflection pass. Deferred OpenVDB media attenuate
-the reflected opaque scene before fog and temporal resolve. Transmission
-receivers and aerial perspective use the existing lighting route. Forward
-rendering and ray-shadow visibility views bypass the reflection pass.
+The pass handles lit opaque and alpha-masked receivers. Deferred reconstructs
+their surface data from the G-buffer. Forward writes the shaded normal,
+reflected direction, roughness, and weighted base specular lobe alongside its
+opaque lighting. This lets it replace the same environment contribution the
+receiver was shaded with. Transmission receivers, aerial perspective, and
+ray-shadow visibility views use the existing lighting route.
+
+Reflections shade each covered opaque sample at supported 4× MSAA. The sample
+layers carry their reflected color into native transparency composition, so glass
+at a coverage edge attenuates the reflection in the samples it actually covers.
+If the device cannot supply the matching opaque color, depth, and surface data,
+Forward keeps the selected MSAA mode and skips reflections. The renderer log
+and capture field `screenReflections.unavailableReason` report the reason.
+Transparency and participating media composite after opaque reflections.
 
 ### BIM display overlays
 
-In the deferred Lit view, floor plans and other BIM display overlays draw
-after reflection shading. Native points, curves, and strokes contribute to
-the scene during lighting. The separate display pass reuses the same color
-and depth attachments and applies the floor plan's selected depth test.
+In either raster Lit view, floor plans and other BIM display overlays stay out
+of opaque reflection inputs. The direct view still shows them with their selected
+depth test. In Deferred, native scene points, curves, and strokes can contribute
+during lighting.
 
 In the 480×360 floor-plan capture, the direct green line remained visible on
 85 pixels over the red card. The unwanted line covered 68 pixels in the
@@ -80,7 +91,7 @@ encodes the screen trace result in RGB. In a scene-linear EXR, red, green,
 and blue carry bits 0, 1, and 2 of the reason code. Both views show the
 current screen ray before temporal filtering or ray-query fallback.
 
-With MSAA, Confidence and Source report the mean sample weights, and History
+With native MSAA, Confidence and Source report the mean sample weights, and History
 reports the fraction of samples that reused history. Distance, Hit UV, and Miss
 Reason use the sample closest to the pixel center. The lowest sample index wins
 ties. Scene-linear diagnostic EXRs record the diagnostic values directly.
@@ -131,13 +142,33 @@ python -B tests/validation/screen_reflections_runtime_regression.py `
   --marcher --validation-manifest <VkLayer_khronos_validation.json>
 ```
 
+## Raster engine comparison
+
+At 480×360 and 1× MSAA on an RTX 2080 SUPER with Vulkan synchronization
+validation, the mirror fixture measured these median GPU intervals. The
+reflection interval includes the depth pyramid. The Forward Lighting interval
+includes writing the opaque reflection inputs.
+
+| Engine | Lighting Off | Lighting Low / High | Reflections Low / High |
+| --- | ---: | ---: | ---: |
+| Forward | 0.159 ms | 0.190 / 0.189 ms | 0.115 / 0.127 ms |
+| Deferred | 0.248 ms | 0.217 / 0.181 ms | 0.143 / 0.132 ms |
+
+Run the parity fixture above with `--forward-parity` for analytic mirror hits,
+roughness, screen exits, history after cuts and resize, and BIM floor-plan
+isolation in both engines. The companion
+`msaa_screen_reflections_runtime_regression.py` accepts `--technique forward-raster`
+or `--technique deferred-raster` and `--quality both` to check the glass
+coverage edge at 4× MSAA.
+
 ## Reflection history
 
 Low and high quality vary the reflected direction over a small roughness-scaled
 cone on each submitted frame with history enabled. The deferred graph copies
 opaque object IDs after the scene and BIM G-buffers, before transparent
-picking can overwrite them. Multisampled G-buffers resolve the integer ID
-from sample zero. The spatial filter samples the screen hit
+picking can overwrite them on the scalar path. Native MSAA reads each original
+opaque ID. Forward writes exact object and material IDs alongside its opaque
+color at both sample counts. The spatial filter samples the screen hit
 neighborhood and rejects object, depth, normal, and material boundaries.
 The temporal filter projects the receiver into the previous jittered camera.
 It checks reconstructed position, normal, hit distance, confidence, and
@@ -156,8 +187,8 @@ tests uses its current reflection sample. History uses the last submitted
 frame with TAA enabled or disabled.
 
 Two packed RGBA32UI history images use 32 bytes per render pixel before
-allocation alignment. Each frame resource also owns a four-byte-per-pixel
-opaque ID snapshot. `--no-screen-reflections-history` uses a deterministic
+allocation alignment. Deferred's opaque ID snapshot uses four bytes per pixel
+per frame resource. `--no-screen-reflections-history` uses a deterministic
 trace with the spatial filter. The renderer uses that trace when the history
 allocation is unavailable or exceeds the 128 MiB history cap. When the ID
 snapshot is unavailable, the spatial filter uses material, depth, and normal
@@ -260,7 +291,7 @@ the raster tangent orientation on double-sided back faces and converts
 specular-glossiness inputs to perceptual roughness. The receiver's shading
 normal steers the ray. Its depth-derived geometric normal offsets the origin
 and checks that the ray leaves the surface.
-It uses one reflected ray per eligible pixel. Lit hits sample the existing IBL
+It uses one reflected ray per eligible sample. Lit hits sample the existing IBL
 and shadow one directional light, up to four or eight punctual lights, and up
 to two or four area lights in low or high mode. Area lights use their centers
 for this visibility estimate. Directional shadow tests use the 40 m range.
@@ -273,13 +304,13 @@ and the ray skips them if another transport consumer needs them in the shared
 scene. Additional surface lobes, recursive reflections, and volumetric transport
 use their existing rendering routes.
 
-The pass owns an RGBA16F opaque snapshot per swapchain image when enabled.
-Screenshot telemetry reports actual reflection allocation bytes, depth
+The pass can use an RGBA16F opaque snapshot per swapchain image for scalar
+tracing. Screenshot telemetry reports actual reflection allocation bytes, depth
 pyramid bytes and mip count, and whether the submitted reflection pass used the
 pyramid. The `ScreenReflections` GPU interval includes pyramid generation and
 reflection shading. Ray surface allocation and build costs appear in shared
-ray-scene telemetry. Runtime shader reload and the Windows package include
-both reflection kernels and the depth-bounds reduction kernel.
+ray-scene telemetry. Runtime shader reload and the Windows package include the
+Forward and Deferred reflection kernels and the depth-bounds reduction kernels.
 
 The 480×360 off-screen mirror fixture on an RTX 2080 SUPER measured 0.181 ms
 for the screen pass and 0.235 ms with ray fallback. The opaque snapshots used

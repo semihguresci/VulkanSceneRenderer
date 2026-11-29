@@ -20,7 +20,12 @@ def main():
     shader_count = len(list((root / "spv_shaders").glob("*.spv")))
     assert shader_count == info["compiled_shader_count"] and shader_count >= 73
     for name in ("ray_shadow_trace.comp.spv", "ray_shadow_filter.comp.spv", "screen_reflections.comp.spv",
-                 "screen_reflections_ray.comp.spv", "screen_reflections_hiz.comp.spv"):
+                 "screen_reflections_ray.comp.spv", "screen_reflections_hiz.comp.spv",
+                 "screen_reflections_forward.comp.spv", "screen_reflections_forward_ray.comp.spv",
+                 "screen_reflections_forward_msaa.comp.spv", "screen_reflections_forward_msaa_ray.comp.spv",
+                 "forward_opaque_ssr.frag.spv", "forward_opaque_ssr_ray.frag.spv",
+                 "forward_opaque_ssr_no_ddgi.frag.spv", "forward_opaque_ssr_ray_no_ddgi.frag.spv",
+                 "forward_sky_ssr.frag.spv"):
         assert (root / "spv_shaders" / name).is_file(), name
     guide = (root / "screen-space-reflections.md").read_text(encoding="utf-8")
     reflection_images = re.findall(r"!\[[^\]]+\]\((images/screen-space-reflections/[^)]+\.png)\)", guide)

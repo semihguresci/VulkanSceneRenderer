@@ -42,7 +42,7 @@ file(WRITE "${TEST_WORK_DIR}/fixture/shaders/reference_pathtrace.slang"
 file(WRITE "${TEST_WORK_DIR}/fixture/shaders/brdf_common.slang"
     "float fixtureCommon() { return 1.0; }\n")
 file(WRITE "${TEST_WORK_DIR}/fixture/include/Container/renderer/debug/SelectionStrokeKernel.h" "// fixture\n")
-foreach(shader IN ITEMS deferred_directional point_light tiled_lighting wireframe_debug forward_transparent geometry_debug)
+foreach(shader IN ITEMS deferred_directional point_light tiled_lighting wireframe_debug forward_transparent forward_sky geometry_debug)
     file(WRITE "${TEST_WORK_DIR}/fixture/shaders/${shader}.slang"
         "void vertMain() {}\nvoid fragMain() {}\n")
 endforeach()
@@ -63,7 +63,9 @@ foreach(index RANGE 4 ${last_argument})
     list(APPEND arguments "${CMAKE_ARGV${index}}")
 endforeach()
 string(JOIN " " invocation ${arguments})
+file(LOCK "$ENV{FAKE_SLANGC_LOG}.lock" TIMEOUT 20)
 file(APPEND "$ENV{FAKE_SLANGC_LOG}" "${invocation}\n")
+file(LOCK "$ENV{FAKE_SLANGC_LOG}.lock" RELEASE)
 list(GET arguments 0 source)
 set(output "")
 set(depfile "")
@@ -224,6 +226,16 @@ if(NOT first_build_result EQUAL 0)
 endif()
 
 set(spv_dir "${TEST_WORK_DIR}/build/spv_shaders")
+set(forward_opaque_outputs
+    forward_opaque.vert.spv
+    forward_opaque.frag.spv
+    forward_opaque_ray.frag.spv
+    forward_opaque_no_ddgi.frag.spv
+    forward_opaque_ray_no_ddgi.frag.spv
+    forward_opaque_ssr.frag.spv
+    forward_opaque_ssr_no_ddgi.frag.spv
+    forward_opaque_ssr_ray.frag.spv
+    forward_opaque_ssr_ray_no_ddgi.frag.spv)
 set(expected_outputs
         gbuffer.vert.spv
         gbuffer.frag.spv
@@ -237,25 +249,28 @@ set(expected_outputs
         bim_native_oit_msaa.frag.spv
         bim_issue_marker_oit.frag.spv
         bim_issue_marker_oit_msaa.frag.spv
-        forward_opaque.vert.spv
-        forward_opaque.frag.spv
-        forward_opaque_ray.frag.spv
-        forward_opaque_no_ddgi.frag.spv
-        forward_opaque_ray_no_ddgi.frag.spv
+        ${forward_opaque_outputs}
+        forward_sky.vert.spv
+        forward_sky.frag.spv
+        forward_sky_ssr.frag.spv
         forward_transparent.vert.spv
         forward_transparent.frag.spv
         forward_transparent_msaa.frag.spv
         geometry_debug.vert.spv
         geometry_debug.frag.spv
         geometry_debug_oit.frag.spv
+        geometry_debug_oit_msaa.frag.spv
         normal_validation.vert.spv
         normal_validation.geom.spv
         normal_validation.frag.spv
         normal_validation_oit.frag.spv
+        normal_validation_oit_msaa.frag.spv
         surface_normals.vert.spv
         surface_normals.geom.spv
         surface_normals.frag.spv
         surface_normals_oit.frag.spv
+        surface_normals_oit_msaa.frag.spv
+        surface_normals_oit_msaa.geom.spv
         tile_light_cull.comp.spv
         tile_light_cull_msaa.comp.spv
         oit_native_compose_msaa.comp.spv
@@ -264,6 +279,10 @@ set(expected_outputs
         screen_reflections_ray.comp.spv
         screen_reflections_msaa.comp.spv
         screen_reflections_msaa_ray.comp.spv
+        screen_reflections_forward.comp.spv
+        screen_reflections_forward_ray.comp.spv
+        screen_reflections_forward_msaa.comp.spv
+        screen_reflections_forward_msaa_ray.comp.spv
         hiz_generate.comp.spv
         screen_reflections_hiz.comp.spv
         screen_reflections_hiz_msaa.comp.spv
@@ -329,14 +348,22 @@ foreach(invocation IN LISTS invocations)
             message(FATAL_ERROR "Unexpected reflection Hi-Z variant flags: ${invocation}")
         endif()
     endif()
+    if(invocation MATCHES "screen_reflections_forward" AND
+       NOT invocation MATCHES "-DSCREEN_REFLECTION_FORWARD=1")
+        message(FATAL_ERROR "Forward reflection variant is missing its input define: ${invocation}")
+    endif()
+    if(invocation MATCHES "forward_(opaque|sky)_ssr" AND
+       NOT invocation MATCHES "-DFORWARD_SSR_INPUTS=1")
+        message(FATAL_ERROR "Forward opaque input export is missing its define: ${invocation}")
+    endif()
     string(FIND "${invocation}" "forward_opaque.slang" forward_source)
     if(forward_source EQUAL -1)
         continue()
     endif()
-    string(FIND "${invocation}" "forward_opaque_ray" ray_output)
+    string(REGEX MATCH "forward_opaque(_ssr)?_ray" ray_output "${invocation}")
     string(FIND "${invocation}" "-DFORWARD_RAY_QUERY=1" ray_define)
     string(FIND "${invocation}" "-capability spvRayQueryKHR" ray_capability)
-    if(NOT ray_output EQUAL -1)
+    if(ray_output)
         if(ray_define EQUAL -1 OR ray_capability EQUAL -1)
             message(FATAL_ERROR
                 "Forward ray variant must enable its define and ray-query capability: ${invocation}")
@@ -393,9 +420,7 @@ if(NOT changed_invocation_delta EQUAL 2)
         "but fake slangc invocation delta was ${changed_invocation_delta}.")
 endif()
 expect_output_invocations(2 gbuffer.vert.spv gbuffer.frag.spv)
-expect_output_invocations(1
-    forward_opaque.vert.spv forward_opaque.frag.spv forward_opaque_ray.frag.spv
-    forward_opaque_no_ddgi.frag.spv forward_opaque_ray_no_ddgi.frag.spv)
+expect_output_invocations(1 ${forward_opaque_outputs})
 
 file(APPEND "${TEST_WORK_DIR}/fixture/shaders/forward_opaque.slang"
     "float changedForwardFixtureValue() { return 3.0; }\n")
@@ -416,20 +441,16 @@ endif()
 count_slang_invocations(forward_changed_invocation_count)
 math(EXPR forward_changed_invocation_delta
     "${forward_changed_invocation_count} - ${changed_invocation_count}")
-if(NOT forward_changed_invocation_delta EQUAL 5)
+list(LENGTH forward_opaque_outputs expected_forward_changes)
+if(NOT forward_changed_invocation_delta EQUAL expected_forward_changes)
     message(FATAL_ERROR
-        "Expected changing forward_opaque.slang to rebuild only its vertex, "
-        "baseline/ray fragment outputs including no-DDGI variants, but fake slangc invocation "
+        "Expected changing forward_opaque.slang to rebuild only its vertex and "
+        "fragment variants, but fake slangc invocation "
         "delta was ${forward_changed_invocation_delta}.")
 endif()
-expect_output_invocations(2
-    gbuffer.vert.spv gbuffer.frag.spv
-    forward_opaque.vert.spv forward_opaque.frag.spv forward_opaque_ray.frag.spv
-    forward_opaque_no_ddgi.frag.spv forward_opaque_ray_no_ddgi.frag.spv)
+expect_output_invocations(2 gbuffer.vert.spv gbuffer.frag.spv ${forward_opaque_outputs})
 set(unchanged_outputs ${expected_outputs})
-list(REMOVE_ITEM unchanged_outputs gbuffer.vert.spv gbuffer.frag.spv
-    forward_opaque.vert.spv forward_opaque.frag.spv forward_opaque_ray.frag.spv
-    forward_opaque_no_ddgi.frag.spv forward_opaque_ray_no_ddgi.frag.spv)
+list(REMOVE_ITEM unchanged_outputs gbuffer.vert.spv gbuffer.frag.spv ${forward_opaque_outputs})
 
 file(APPEND "${TEST_WORK_DIR}/fixture/shaders/hiz_generate.slang"
     "float changedHiZFixtureValue() { return 4.0; }\n")

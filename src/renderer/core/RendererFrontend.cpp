@@ -2034,6 +2034,7 @@ void RendererFrontend::applyPendingRenderTechniqueChange() {
   referenceStatus_.clear();
   initializeRenderTechnique(change.technique, renderTechniqueName(change.technique),
                             change.scriptedCapture);
+  createScreenReflectionResources();
   if (auto& path = subs_.referencePathTracePass) {
     if (!referencePathActive() ||
         path->usesNativeRayPipeline() != (subs_.activeTechnique->id() == RenderTechniqueId::RayTracing))
@@ -4471,8 +4472,14 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
   if (svc_.config.gpuHardwareTelemetry)
     json["gpuHardware"] = gpuHardwareTelemetry(subs_.gpuHardwareMonitor->trySnapshot());
   if (svc_.config.screenReflections != ScreenReflectionMode::Off) {
+    const bool recorded = subs_.screenReflectionPass && subs_.screenReflectionPass->recordedSamples() != 0;
+    const bool forward = subs_.activeTechnique && subs_.activeTechnique->id() == RenderTechniqueId::ForwardRaster;
+    const auto& unavailableReason = forward && screenReflectionUnavailableReason_.empty()
+        ? resources_.builtPipelines.forwardReflectionUnavailableReason : screenReflectionUnavailableReason_;
     json["screenReflections"] = {
         {"mode", static_cast<uint32_t>(svc_.config.screenReflections)},
+        {"active", recorded},
+        {"unavailableReason", unavailableReason},
         {"recordedSamples", subs_.screenReflectionPass ? subs_.screenReflectionPass->recordedSamples() : 0},
         {"allocationBytes", subs_.screenReflectionPass ? subs_.screenReflectionPass->allocationBytes() : 0},
         {"depthPyramidMipLevels", subs_.screenReflectionPass ? subs_.screenReflectionPass->depthPyramidMipLevels() : 0},
@@ -4487,9 +4494,7 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
             subs_.screenReflectionPass ? subs_.screenReflectionPass->surfaceIdAllocationBytes() : 0},
         {"historyAvailable", subs_.screenReflectionPass && subs_.screenReflectionPass->historyAvailable()},
         {"historyReprojected", subs_.screenReflectionPass && subs_.screenReflectionPass->historyReprojected()},
-        {"rayFallbackActive", subs_.screenReflectionPass && subs_.deferredRasterFrameGraphContext &&
-            subs_.deferredRasterFrameGraphContext->isPassActive(RenderPassId::ScreenReflections) &&
-            subs_.screenReflectionPass->rayFallbackActive()}};
+        {"rayFallbackActive", recorded && subs_.screenReflectionPass->rayFallbackActive()}};
   }
   if (volumetricFogSettings_.mode != VolumetricFogMode::Off || volumetricFogSettings_ != svc_.config.volumetricFog) {
     const auto* graph = subs_.deferredRasterFrameGraphContext.get();
@@ -6705,7 +6710,8 @@ PipelineBuildResult RendererFrontend::buildGraphicsPipelines(
                                 postProcessPass,
                                 resources_.renderPasses.forwardLighting,
                                 resources_.renderPasses.deferredLightingMsaa};
-  auto result = subs_.pipelineBuilder->build(shaderDirectory, descLayouts, rp, msaaSampleCount_);
+  auto result = subs_.pipelineBuilder->build(shaderDirectory, descLayouts, rp, msaaSampleCount_,
+      svc_.config.screenReflections != ScreenReflectionMode::Off);
   result.pipelines.layoutRegistry = result.layouts.layoutRegistry;
   return result;
 }
@@ -7315,21 +7321,7 @@ void RendererFrontend::createFrameResources() {
     subs_.environmentManager->recreateGtaoTextures(
         sceneExtent.width, sceneExtent.height,
         subs_.frameResourceManager->frameCount());
-  if (svc_.config.screenReflections != ScreenReflectionMode::Off) {
-    try {
-      auto reflections = std::make_unique<ScreenReflectionPass>(
-          svc_.ctx.deviceWrapper, svc_.allocationManager, svc_.pipelineManager);
-      reflections->createResources(container::util::executableDirectory(),
-          *subs_.frameResourceManager, sceneExtent,
-          subs_.lightingManager->lightDescriptorSetLayout(), subs_.sceneManager->descriptorSetLayout(),
-          svc_.config.screenReflections, svc_.config.screenReflectionRayFallback,
-          svc_.config.screenReflectionHistory);
-      subs_.screenReflectionPass = std::move(reflections);
-    } catch (const std::exception& error) {
-      container::log::ContainerLogger::instance().renderer()->warn(
-          "Screen reflections unavailable: {}", error.what());
-    }
-  }
+  createScreenReflectionResources();
   createVolumetricFogResources();
   if (subs_.openVdbVolumeRenderer) {
     subs_.openVdbVolumeRenderer->prepare(
@@ -7351,6 +7343,36 @@ void RendererFrontend::createFrameResources() {
         static_cast<uint32_t>(svc_.swapChainManager.imageCount()),
         subs_.environmentManager->prefilteredView(),
         subs_.environmentManager->envSampler());
+}
+
+void RendererFrontend::createScreenReflectionResources() {
+  subs_.screenReflectionPass.reset();
+  screenReflectionUnavailableReason_.clear();
+  if (svc_.config.screenReflections == ScreenReflectionMode::Off)
+    return;
+
+  const auto technique = subs_.activeTechnique ? subs_.activeTechnique->id() : RenderTechniqueId::DeferredRaster;
+  if (technique != RenderTechniqueId::DeferredRaster && technique != RenderTechniqueId::ForwardRaster) {
+    screenReflectionUnavailableReason_ = "Screen reflections require a raster render engine";
+    return;
+  }
+  if (!subs_.frameResourceManager || !subs_.frameResourceManager->frameCount())
+    return;
+
+  try {
+    auto reflections = std::make_unique<ScreenReflectionPass>(
+        svc_.ctx.deviceWrapper, svc_.allocationManager, svc_.pipelineManager);
+    reflections->createResources(container::util::executableDirectory(),
+        *subs_.frameResourceManager, subs_.frameResourceManager->sceneExtent(),
+        subs_.lightingManager->lightDescriptorSetLayout(), subs_.sceneManager->descriptorSetLayout(),
+        technique, svc_.config.screenReflections, svc_.config.screenReflectionRayFallback,
+        svc_.config.screenReflectionHistory);
+    subs_.screenReflectionPass = std::move(reflections);
+  } catch (const std::exception& error) {
+    screenReflectionUnavailableReason_ = error.what();
+    container::log::ContainerLogger::instance().renderer()->warn(
+        "Screen reflections unavailable: {}", screenReflectionUnavailableReason_);
+  }
 }
 
 void RendererFrontend::createVolumetricFogResources() {
@@ -10963,12 +10985,12 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
       .materialRevision = subs_.sceneManager ? subs_.sceneManager->materialRevision() : 0u,
       .lightRevision = subs_.lightingManager ? subs_.lightingManager->lightEditRevision() : 0u};
   if (p.services.screenReflectionPass && p.services.screenReflectionPass->historyAvailable() &&
-      screenReflectionModeUsesHistory(p.debug.screenReflections) &&
-      p.runtime.activeTechnique == RenderTechniqueId::DeferredRaster) {
+      screenReflectionModeUsesHistory(p.debug.screenReflections)) {
     auto &history = p.reflectionHistory;
     history.primaryGeometryAsset = subs_.sceneController
         ? subs_.sceneController->geometryAssetId().value() : 0u;
-    history.gtaoEnabled = hasGtaoResources(subs_.environmentManager.get()) &&
+    history.gtaoEnabled = p.runtime.activeTechnique == RenderTechniqueId::DeferredRaster &&
+        hasGtaoResources(subs_.environmentManager.get()) &&
         graphPassScheduled(subs_.frameRecorder.get(), RenderPassId::GTAO);
     if (subs_.bimManager && subs_.bimManager->hasScene()) {
       history.bimAsset = subs_.bimManager->geometryAssetId().value();

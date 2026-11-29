@@ -4,14 +4,17 @@
 #include "Container/renderer/bim/BimSunHoursOverlay.h"
 #include "Container/renderer/debug/DebugOverlayRenderer.h"
 #include "Container/renderer/deferred/DeferredRasterDebugOverlayRecorder.h"
+#include "Container/renderer/effects/ScreenReflectionPass.h"
 #include "Container/renderer/forward/ForwardRasterPipelineBridge.h"
 #include "Container/renderer/lighting/LightPushConstants.h"
 #include "Container/utility/FileLoader.h"
+#include "Container/utility/Logger.h"
 #include "Container/utility/PipelineManager.h"
 #include "Container/utility/SceneData.h"
 #include "Container/utility/ShaderModule.h"
 #include "Container/utility/VulkanDevice.h"
 
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 #include <vector>
@@ -32,7 +35,8 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
     const std::filesystem::path &shaderDir,
     const PipelineDescriptorLayouts &descriptorLayouts,
     const PipelineRenderPasses &renderPasses,
-    VkSampleCountFlagBits sceneSampleCount) const {
+    VkSampleCountFlagBits sceneSampleCount,
+    bool enableForwardReflections) const {
 
   // ---- shader loading helpers -----------------------------------------------
   struct ShaderModuleStore {
@@ -1008,6 +1012,93 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
       .key = {RenderTechniqueId::ForwardRaster, "forward-sky"},
       .pipeline = pipelineManager_.createGraphicsPipeline(
           skyPCI, "forward_sky_pipeline")});
+
+  // Reflection inputs are written by the same opaque shading invocations that
+  // produce HDR. Sky writes explicit invalid metadata at the uncovered samples.
+  const auto buildForwardReflectionPipelines = [&] {
+    const auto physicalDevice = device_->physicalDevice();
+    VkPhysicalDeviceProperties deviceProperties{};
+    vkGetPhysicalDeviceProperties(physicalDevice, &deviceProperties);
+    constexpr uint32_t colorCount = 1u + kForwardScreenReflectionInputFormats.size();
+    if (deviceProperties.limits.maxColorAttachments < colorCount)
+      throw std::runtime_error("device supports fewer than five color attachments");
+
+    for (const VkFormat format : kForwardScreenReflectionInputFormats) {
+      VkImageFormatProperties properties{};
+      if (vkGetPhysicalDeviceImageFormatProperties(
+              physicalDevice, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+              0, &properties) != VK_SUCCESS ||
+          (properties.sampleCounts & sceneSampleCount) == 0) {
+        throw std::runtime_error("reflection input attachment format or sample count is unsupported");
+      }
+    }
+    auto reflectionPass = *renderPasses.forwardLighting;
+    reflectionPass.colorFormats.insert(reflectionPass.colorFormats.end(),
+        kForwardScreenReflectionInputFormats.begin(), kForwardScreenReflectionInputFormats.end());
+    std::array<VkPipelineColorBlendAttachmentState, colorCount> reflectionColor;
+    reflectionColor.fill(*opaqueBlend.pAttachments);
+    auto reflectionBlend = opaqueBlend;
+    reflectionBlend.attachmentCount = colorCount;
+    reflectionBlend.pAttachments = reflectionColor.data();
+
+    const bool ddgi = descriptorLayouts.ddgiRead != VK_NULL_HANDLE;
+    const auto registerReflectionVariants = [&](VkPipelineLayout layout, const char* fragment,
+                                                std::array<ForwardRasterPipelineId, 3> ids) {
+      const std::array stages{makeStage(forwardOpaqueVert, VK_SHADER_STAGE_VERTEX_BIT),
+                              makeStage(loadModule(fragment), VK_SHADER_STAGE_FRAGMENT_BIT)};
+      auto info = forwardOpaquePCI;
+      info.renderPass = &reflectionPass;
+      info.pColorBlendState = &reflectionBlend;
+      info.layout = layout;
+      info.pStages = stages.data();
+      const std::array<const VkPipelineRasterizationStateCreateInfo*, 3> rasters{
+          forwardOpaquePCI.pRasterizationState, &frontCullRaster, &noCullRaster};
+      for (size_t i = 0; i < ids.size(); ++i) {
+        info.pRasterizationState = rasters[i];
+        const auto name = forwardRasterPipelineName(ids[i]);
+        pipelines.extraHandles.push_back({{RenderTechniqueId::ForwardRaster, std::string(name)},
+            pipelineManager_.createGraphicsPipeline(info, std::string(name))});
+      }
+    };
+    using ForwardPipeline = ForwardRasterPipelineId;
+    registerReflectionVariants(forwardOpaquePCI.layout,
+        ddgi ? "spv_shaders/forward_opaque_ssr.frag.spv"
+             : "spv_shaders/forward_opaque_ssr_no_ddgi.frag.spv",
+        {ForwardPipeline::ForwardOpaqueSsr, ForwardPipeline::ForwardOpaqueSsrFrontCull,
+         ForwardPipeline::ForwardOpaqueSsrNoCull});
+    if (layouts.forwardRay != VK_NULL_HANDLE) {
+      registerReflectionVariants(layouts.forwardRay,
+          ddgi ? "spv_shaders/forward_opaque_ssr_ray.frag.spv"
+               : "spv_shaders/forward_opaque_ssr_ray_no_ddgi.frag.spv",
+          {ForwardPipeline::ForwardOpaqueSsrRay, ForwardPipeline::ForwardOpaqueSsrRayFrontCull,
+           ForwardPipeline::ForwardOpaqueSsrRayNoCull});
+    }
+    const std::array skyReflectionStages{
+        makeStage(skyVert, VK_SHADER_STAGE_VERTEX_BIT),
+        makeStage(loadModule("spv_shaders/forward_sky_ssr.frag.spv"), VK_SHADER_STAGE_FRAGMENT_BIT)};
+    auto reflectionSky = skyPCI;
+    reflectionSky.renderPass = &reflectionPass;
+    reflectionSky.pColorBlendState = &reflectionBlend;
+    reflectionSky.pStages = skyReflectionStages.data();
+    pipelines.extraHandles.push_back({{RenderTechniqueId::ForwardRaster, "forward-sky-ssr"},
+        pipelineManager_.createGraphicsPipeline(reflectionSky, "forward_sky_ssr_pipeline")});
+  };
+  if (enableForwardReflections) {
+    const size_t originalCount = pipelines.extraHandles.size();
+    try {
+      pipelines.extraHandles.reserve(originalCount + 7u);
+      buildForwardReflectionPipelines();
+    } catch (const std::exception& error) {
+      for (size_t i = originalCount; i < pipelines.extraHandles.size(); ++i)
+        pipelineManager_.destroyPipeline(pipelines.extraHandles[i].pipeline);
+      pipelines.extraHandles.resize(originalCount);
+      result.forwardReflectionUnavailableReason = error.what();
+      container::log::ContainerLogger::instance().renderer()->warn(
+          "Forward screen reflection graphics pipelines unavailable: {}",
+          result.forwardReflectionUnavailableReason);
+    }
+  }
 
   // Transparent (OIT)
   pipelines.transparent =

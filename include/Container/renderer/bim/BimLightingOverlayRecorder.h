@@ -206,7 +206,8 @@ void recordRasterEditorDiagnostics(VkCommandBuffer cmd, const FrameRecordParams 
                                    VkDescriptorSet oitSet);
 void recordMultisampleRasterEditorDiagnostics(
     VkCommandBuffer cmd, const FrameRecordParams &p,
-    const DeferredDebugOverlayRecordInputs &inputs, VkDescriptorSet oitSet);
+    const DeferredDebugOverlayRecordInputs &inputs, VkDescriptorSet oitSet,
+    bool sortOpaqueTint = false);
 [[nodiscard]] bool recordWireframeOitOverlay(
     VkCommandBuffer cmd, const FrameRecordParams &p,
     const DeferredDebugOverlayRecordInputs &inputs, bool depthTest,

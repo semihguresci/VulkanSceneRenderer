@@ -13,8 +13,9 @@ blockers do not cast binary ray shadows. Height-displaced meshes trigger raster
 fallback.
 
 Use `VulkanSceneRenderer.exe --screen-reflections high --display-mode lit` for
-screen-space reflections in Deferred Raster. Add `--screen-reflections-ray-query`
-to reflect off-screen geometry on compatible devices. See the included
+screen-space reflections in either raster engine. Add `--render-technique forward-raster`
+to select Forward raster or `--screen-reflections-ray-query` to reflect off-screen
+geometry on compatible devices. See the included
 [reflection guide](screen-space-reflections.md) for quality settings,
 diagnostics, and capture examples.
 

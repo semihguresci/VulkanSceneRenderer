@@ -480,6 +480,7 @@ private:
   BorrowedServices svc_;
   VolumetricFogSettings volumetricFogSettings_;
   std::string volumetricFogStatus_;
+  std::string screenReflectionUnavailableReason_;
 
   bool referencePathActive() const;
   [[nodiscard]] ReferencePathDisplayMode referencePathDisplay() const;
@@ -1167,6 +1168,7 @@ private:
   void createSceneBuffers();
   void createGeometryBuffers();
   void createFrameResources();
+  void createScreenReflectionResources();
   void createVolumetricFogResources();
   void applyVolumetricFogSettings(const VolumetricFogSettings&);
   [[nodiscard]] VkExtent2D sceneRenderExtent() const;

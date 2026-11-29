@@ -3,6 +3,7 @@
 #include "Container/renderer/core/RendererMsaa.h"
 #include "Container/renderer/deferred/DeferredRasterResourceBridge.h"
 #include "Container/renderer/effects/OitManager.h"
+#include "Container/renderer/forward/ForwardRasterLightingPassRecorder.h"
 #include "Container/renderer/raytracing/RayShadowManager.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
 #include "Container/utility/AllocationManager.h"
@@ -16,6 +17,7 @@
 #include <bit>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -25,6 +27,7 @@ constexpr auto kColorFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 constexpr auto kHistoryFormat = VK_FORMAT_R32G32B32A32_UINT;
 constexpr auto kDepthIntervalFormat = VK_FORMAT_R32G32_SFLOAT;
 constexpr auto kDepthIntervalUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+constexpr auto kForwardInputUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 constexpr VkImageSubresourceRange kColorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 constexpr VkImageSubresourceLayers kColorLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 constexpr VkImageUsageFlags kReflectedSampleUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
@@ -41,6 +44,10 @@ struct alignas(16) ReflectionRayConstants {
   glm::vec4 sectionPlane{};
 };
 static_assert(sizeof(ReflectionRayConstants) == 64);
+
+VkDescriptorSet reflectionDescriptorSet(const FrameRecordParams& frame, DeferredRasterDescriptorSetId id) {
+  return frame.descriptorSet(frame.runtime.activeTechnique, deferredRasterDescriptorSetKey(id));
+}
 
 void imageBarrier(VkCommandBuffer command, VkImage image,
                   VkImageLayout oldLayout, VkImageLayout newLayout,
@@ -78,23 +85,21 @@ struct ScreenReflectionPass::Impl {
     Image depthIntervals;
     Image surfaceIds;
     Image reflectedSamples;
+    std::array<Image, kForwardScreenReflectionInputFormats.size()> forwardInputs;
     std::vector<VkImageView> depthIntervalViews;
     std::vector<VkDescriptorSet> depthIntervalSets;
     VkDescriptorSet multisampleDepthIntervalSet{VK_NULL_HANDLE};
     VkImage sceneColor{VK_NULL_HANDLE};
     VkImage pickIds{VK_NULL_HANDLE};
     VkImage sourceSamples{VK_NULL_HANDLE};
-    std::array<VkDescriptorSet, 2> descriptors{};
-    std::array<VkDescriptorSet, 2> rayDescriptors{};
-    std::array<VkDescriptorSet, 2> multisampleDescriptors{};
-    std::array<VkDescriptorSet, 2> multisampleRayDescriptors{};
   };
 
-  struct MultisamplePipeline {
+  struct TracePipeline {
     VkDescriptorSetLayout setLayout{VK_NULL_HANDLE};
     VkDescriptorPool pool{VK_NULL_HANDLE};
     VkPipelineLayout layout{VK_NULL_HANDLE};
     gpu::ComputePipeline pipeline;
+    std::vector<std::array<VkDescriptorSet, 2>> descriptors;
   };
 
   struct History {
@@ -111,16 +116,11 @@ struct ScreenReflectionPass::Impl {
   std::shared_ptr<gpu::VulkanDevice> device;
   gpu::AllocationManager& allocator;
   gpu::PipelineManager& pipelines;
-  VkDescriptorSetLayout setLayout{VK_NULL_HANDLE};
-  VkDescriptorPool pool{VK_NULL_HANDLE};
-  VkPipelineLayout pipelineLayout{VK_NULL_HANDLE};
-  gpu::ComputePipeline pipeline;
-  VkDescriptorSetLayout raySetLayout{VK_NULL_HANDLE};
-  VkDescriptorPool rayPool{VK_NULL_HANDLE};
-  VkPipelineLayout rayPipelineLayout{VK_NULL_HANDLE};
-  gpu::ComputePipeline rayPipeline;
-  MultisamplePipeline multisample;
-  MultisamplePipeline multisampleRay;
+  TracePipeline scalar;
+  TracePipeline scalarRay;
+  TracePipeline multisample;
+  TracePipeline multisampleRay;
+  RenderTechniqueId technique{RenderTechniqueId::DeferredRaster};
   uint32_t samples{};
   uint32_t recordedSamples{};
   VkDescriptorSetLayout depthPyramidSetLayout{VK_NULL_HANDLE};
@@ -148,15 +148,13 @@ struct ScreenReflectionPass::Impl {
 
   ~Impl() {
     destroyMultisampleResources();
-    destroyRayResources();
-    pipelines.destroyPipeline(pipeline);
-    pipelines.destroyPipelineLayout(pipelineLayout);
-    pipelines.destroyDescriptorPool(pool);
-    pipelines.destroyDescriptorSetLayout(setLayout);
+    destroyTracePipeline(scalarRay);
+    destroyTracePipeline(scalar);
     destroyDepthPyramid();
     for (auto& slot : images) {
       destroyImage(slot.opaqueCopy);
       destroyImage(slot.surfaceIds);
+      for (auto& input : slot.forwardInputs) destroyImage(input);
     }
     for (auto& image : history) destroyImage(image);
   }
@@ -169,15 +167,7 @@ struct ScreenReflectionPass::Impl {
     image = {};
   }
 
-  void destroyRayResources() noexcept {
-    pipelines.destroyPipeline(rayPipeline);
-    pipelines.destroyPipelineLayout(rayPipelineLayout);
-    pipelines.destroyDescriptorPool(rayPool);
-    pipelines.destroyDescriptorSetLayout(raySetLayout);
-    rayActive = false;
-  }
-
-  void destroyMultisamplePipeline(MultisamplePipeline& variant) noexcept {
+  void destroyTracePipeline(TracePipeline& variant) noexcept {
     pipelines.destroyPipeline(variant.pipeline);
     pipelines.destroyPipelineLayout(variant.layout);
     pipelines.destroyDescriptorPool(variant.pool);
@@ -194,8 +184,8 @@ struct ScreenReflectionPass::Impl {
 
   void destroyMultisampleResources() noexcept {
     destroyMultisampleDepthPyramid();
-    destroyMultisamplePipeline(multisampleRay);
-    destroyMultisamplePipeline(multisample);
+    destroyTracePipeline(multisampleRay);
+    destroyTracePipeline(multisample);
     for (auto& slot : images) {
       destroyImage(slot.reflectedSamples);
       slot.sourceSamples = VK_NULL_HANDLE;
@@ -220,9 +210,15 @@ struct ScreenReflectionPass::Impl {
     depthPyramidSubmitted = false;
   }
 
+  VkImageLayout depthInputLayout(bool sampleAware) const {
+    return technique == RenderTechniqueId::ForwardRaster && !sampleAware
+        ? VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL
+        : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+  }
+
   VkDescriptorSet createImageDescriptors(const ImageSlot& slot, const FrameResources& frame,
                                         VkDescriptorSetLayout layout, VkDescriptorPool descriptorPool,
-                                        uint32_t historyIndex, bool sampleAware = false) {
+                                        uint32_t historyIndex, bool sampleAware) {
     VkDescriptorSet descriptors{};
     VkDescriptorSetAllocateInfo set{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     set.descriptorPool = descriptorPool;
@@ -231,33 +227,44 @@ struct ScreenReflectionPass::Impl {
     if (vkAllocateDescriptorSets(device->device(), &set, &descriptors) != VK_SUCCESS)
       throw std::runtime_error("could not allocate screen reflection descriptors");
 
-    const std::array<VkDescriptorImageInfo, 8> resources{{
+    constexpr size_t forwardBindingOffset = 8;
+    constexpr std::array<uint32_t, forwardBindingOffset + kForwardScreenReflectionInputFormats.size()>
+        bindings{0, 1, 2, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    std::array<VkDescriptorImageInfo, bindings.size()> resources{{
         {{}, sampleAware ? frame.sceneColorMsaa.view : slot.opaqueCopy.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {{}, frame.sceneColor.view, VK_IMAGE_LAYOUT_GENERAL},
-        // Lighting samples depth while stencil is writable. After lighting,
-        // both aspects are read-only.
+        // Forward retains its mixed depth/stencil layout on the resolved
+        // attachment through opaque shading. The later transparent scope
+        // makes both aspects read-only.
         {{}, sampleAware ? frame.depthSamplingViewMsaa : frame.depthSamplingView,
-         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+         depthInputLayout(sampleAware)},
         {{}, history[1u - historyIndex].view, VK_IMAGE_LAYOUT_GENERAL},
         {{}, history[historyIndex].view, VK_IMAGE_LAYOUT_GENERAL},
         {{}, slot.depthIntervals.view ? slot.depthIntervals.view : frame.depthSamplingView,
          slot.depthIntervals.view ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                                : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+                                 : depthInputLayout(false)},
         {{}, sampleAware ? frame.pickIdMsaa.view : (slot.surfaceIds.view ? slot.surfaceIds.view : frame.pickId.view),
          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {{}, slot.reflectedSamples.view, VK_IMAGE_LAYOUT_GENERAL},
     }};
-    constexpr std::array<uint32_t, 8> bindings{0, 1, 2, 8, 9, 10, 11, 12};
+    const bool forward = technique == RenderTechniqueId::ForwardRaster;
+    if (forward) {
+      for (size_t i = 0; i < slot.forwardInputs.size(); ++i)
+        resources[forwardBindingOffset + i] = {{}, slot.forwardInputs[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    }
     std::array<VkWriteDescriptorSet, bindings.size()> writes{};
-    const auto writeCount = static_cast<uint32_t>(writes.size()) - (sampleAware ? 0u : 1u);
-    for (uint32_t i = 0; i < writeCount; ++i) {
-      auto& write = writes[i];
+    uint32_t writeCount = 0;
+    for (size_t i = 0; i < resources.size(); ++i) {
+      if ((bindings[i] == 11 && forward) || (bindings[i] == 12 && !sampleAware) ||
+          (i >= forwardBindingOffset && !forward))
+        continue;
+      auto& write = writes[writeCount++];
       write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
       write.dstSet = descriptors;
       write.dstBinding = bindings[i];
       write.descriptorCount = 1;
-      write.descriptorType = i == 1 || i == 4 || i == 7 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE :
-          VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+      write.descriptorType = bindings[i] == 1 || bindings[i] == 9 || bindings[i] == 12
+          ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
       write.pImageInfo = &resources[i];
     }
     vkUpdateDescriptorSets(device->device(), writeCount, writes.data(), 0, nullptr);
@@ -265,14 +272,15 @@ struct ScreenReflectionPass::Impl {
   }
 
   void createImage(Image& target, VkExtent2D size, VkFormat format, VkImageUsageFlags usage,
-                   uint32_t levels = 1, uint32_t layers = 1) {
+                   uint32_t levels = 1, uint32_t layers = 1,
+                   VkSampleCountFlagBits imageSamples = VK_SAMPLE_COUNT_1_BIT) {
     VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     image.imageType = VK_IMAGE_TYPE_2D;
     image.format = format;
     image.extent = {size.width, size.height, 1};
     image.mipLevels = levels;
     image.arrayLayers = layers;
-    image.samples = VK_SAMPLE_COUNT_1_BIT;
+    image.samples = imageSamples;
     image.tiling = VK_IMAGE_TILING_OPTIMAL;
     image.usage = usage;
     image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -347,7 +355,7 @@ struct ScreenReflectionPass::Impl {
           throw std::runtime_error("could not create reflection depth mip view");
         const VkDescriptorImageInfo source{{}, mip == 0 ? frames.frame(static_cast<uint32_t>(image))->depthSamplingView
                                                         : slot.depthIntervalViews[mip - 1],
-            mip == 0 ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
+            mip == 0 ? depthInputLayout(false) : VK_IMAGE_LAYOUT_GENERAL};
         const VkDescriptorImageInfo target{{}, slot.depthIntervalViews[mip], VK_IMAGE_LAYOUT_GENERAL};
         const auto set = slot.depthIntervalSets[mip];
         const std::array writes{
@@ -358,20 +366,12 @@ struct ScreenReflectionPass::Impl {
         vkUpdateDescriptorSets(device->device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
       }
     }
-    for (const auto& slot : images) {
-      const VkDescriptorImageInfo info{{}, slot.depthIntervals.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-      for (const auto set : slot.descriptors) {
-        const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 10, 0, 1,
-                                         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &info};
-        vkUpdateDescriptorSets(device->device(), 1, &write, 0, nullptr);
-      }
-    }
     depthPyramidLevels = virtualLevels;
   }
 
   void createMultisampleDepthPyramid(const std::filesystem::path& shaderRoot,
                                      const FrameResourceManager& frames) {
-    if (!depthPyramidPipeline || !multisample.pipeline)
+    if (!depthPyramidPipeline)
       return;
     multisampleDepthPyramidPipeline = pipelines.createComputePipeline(
         shaderRoot / "spv_shaders/screen_reflections_hiz_msaa.comp.spv",
@@ -474,13 +474,6 @@ struct ScreenReflectionPass::Impl {
     }
   }
 
-  void createSlot(ImageSlot& slot, const FrameResources& frame) {
-    createImage(slot.opaqueCopy, extent, kColorFormat, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-    slot.sceneColor = frame.sceneColor.image;
-    for (uint32_t i = 0; i < history.size(); ++i)
-      slot.descriptors[i] = createImageDescriptors(slot, frame, setLayout, pool, i);
-  }
-
   static void appendRayBindings(std::vector<VkDescriptorSetLayoutBinding>& bindings) {
     // Appending to the private set retains the four-set layout on devices
     // whose maxBoundDescriptorSets is Vulkan's minimum of four.
@@ -491,82 +484,99 @@ struct ScreenReflectionPass::Impl {
                           VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
   }
 
-  void createRayResources(const std::filesystem::path& shaderRoot,
-                          const FrameResourceManager& frames, VkDescriptorSetLayout lightLayout,
-                          VkDescriptorSetLayout sceneLayout,
-                          std::vector<VkDescriptorSetLayoutBinding> bindings) {
-    appendRayBindings(bindings);
-    raySetLayout = pipelines.createDescriptorSetLayout(bindings, std::vector<VkDescriptorBindingFlags>(bindings.size()));
-    rayPipelineLayout = pipelines.createPipelineLayout({frames.lightingLayout(),
-        lightLayout, sceneLayout, raySetLayout}, {{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ReflectionRayConstants)}});
-    rayPipeline = pipelines.createComputePipeline(shaderRoot / "spv_shaders/screen_reflections_ray.comp.spv",
-                                                  rayPipelineLayout, "screen-reflections-ray");
-    const auto count = static_cast<uint32_t>(images.size()) * 2u;
-    rayPool = pipelines.createDescriptorPool({{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, count * 5},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, count * 2}, {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, count},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count * 4}}, count);
-    for (uint32_t image = 0; image < images.size(); ++image)
-      for (uint32_t i = 0; i < history.size(); ++i)
-        images[image].rayDescriptors[i] = createImageDescriptors(images[image], *frames.frame(image), raySetLayout, rayPool, i);
-  }
-
-  void createMultisampleVariant(MultisamplePipeline& variant, const std::filesystem::path& shaderRoot,
-                                const FrameResourceManager& frames, VkDescriptorSetLayout lightLayout,
-                                VkDescriptorSetLayout sceneLayout,
-                                std::vector<VkDescriptorSetLayoutBinding> bindings, bool withRay) {
-    bindings.push_back({12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+  void createTracePipeline(TracePipeline& variant, const std::filesystem::path& shaderRoot,
+                           const FrameResourceManager& frames, VkDescriptorSetLayout lightLayout,
+                           VkDescriptorSetLayout sceneLayout, bool sampleAware, bool withRay) {
+    const bool forward = technique == RenderTechniqueId::ForwardRaster;
+    constexpr auto sampled = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    constexpr auto storage = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    constexpr auto compute = VK_SHADER_STAGE_COMPUTE_BIT;
+    std::vector<VkDescriptorSetLayoutBinding> bindings{
+        {0, sampled, 1, compute, nullptr}, {1, storage, 1, compute, nullptr},
+        {2, sampled, 1, compute, nullptr}, {8, sampled, 1, compute, nullptr},
+        {9, storage, 1, compute, nullptr}, {10, sampled, 1, compute, nullptr}};
+    if (forward) {
+      for (uint32_t i = 0; i < kForwardScreenReflectionInputFormats.size(); ++i)
+        bindings.push_back({13 + i, sampled, 1, compute, nullptr});
+    } else {
+      bindings.push_back({11, sampled, 1, compute, nullptr});
+    }
+    if (sampleAware)
+      bindings.push_back({12, storage, 1, compute, nullptr});
     if (withRay)
       appendRayBindings(bindings);
     variant.setLayout = pipelines.createDescriptorSetLayout(bindings,
         std::vector<VkDescriptorBindingFlags>(bindings.size()));
     variant.layout = pipelines.createPipelineLayout({frames.lightingLayout(), lightLayout, sceneLayout, variant.setLayout},
-        {{VK_SHADER_STAGE_COMPUTE_BIT, 0, withRay ? sizeof(ReflectionRayConstants) : sizeof(ReflectionConstants)}});
+        {{compute, 0, withRay ? sizeof(ReflectionRayConstants) : sizeof(ReflectionConstants)}});
+    std::string suffix = forward ? "_forward" : "";
+    if (sampleAware) suffix += "_msaa";
+    if (withRay) suffix += "_ray";
     variant.pipeline = pipelines.createComputePipeline(shaderRoot / "spv_shaders" /
-        (withRay ? "screen_reflections_msaa_ray.comp.spv" : "screen_reflections_msaa.comp.spv"),
-        variant.layout, withRay ? "screen-reflections-msaa-ray" : "screen-reflections-msaa");
-    const auto count = static_cast<uint32_t>(images.size()) * 2u;
-    std::vector<VkDescriptorPoolSize> poolSizes{
-        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, count * 5}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, count * 3}};
+        ("screen_reflections" + suffix + ".comp.spv"), variant.layout, "screen-reflections" + suffix);
+    const auto count = static_cast<uint32_t>(images.size() * history.size());
+    std::vector<VkDescriptorPoolSize> poolSizes{{sampled, count * (forward ? 8u : 5u)},
+                                                {storage, count * (sampleAware ? 3u : 2u)}};
     if (withRay) {
       poolSizes.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, count});
       poolSizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count * 4});
     }
     variant.pool = pipelines.createDescriptorPool(poolSizes, count);
+    variant.descriptors.resize(images.size());
     for (uint32_t image = 0; image < images.size(); ++image) {
-      auto& slot = images[image];
-      auto& descriptors = withRay ? slot.multisampleRayDescriptors : slot.multisampleDescriptors;
+      auto& descriptors = variant.descriptors[image];
       for (uint32_t i = 0; i < descriptors.size(); ++i)
-        descriptors[i] = createImageDescriptors(slot, *frames.frame(image), variant.setLayout, variant.pool, i, true);
+        descriptors[i] = createImageDescriptors(images[image], *frames.frame(image), variant.setLayout,
+                                                variant.pool, i, sampleAware);
     }
   }
 
-  void createMultisampleResources(const std::filesystem::path& shaderRoot,
-                                  const FrameResourceManager& frames, VkDescriptorSetLayout lightLayout,
-                                  VkDescriptorSetLayout sceneLayout,
-                                  const std::vector<VkDescriptorSetLayoutBinding>& bindings) {
-    constexpr auto technique = RenderTechniqueId::DeferredRaster;
+  bool createMultisampleColor(const FrameResourceManager& frames) {
     const auto& registry = frames.resourceRegistry();
     const auto* color = registry.findBinding({technique, "scene-color-msaa"}, 0u);
-    if (!color || !registry.findBinding({technique, "pick-id-msaa"}, 0u))
-      return;
+    const auto* depth = registry.findBinding({technique, "scene-depth-msaa"}, 0u);
+    if (!color || !depth || color->image.samples != depth->image.samples ||
+        (color->image.usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0 ||
+        (technique == RenderTechniqueId::DeferredRaster && !registry.findBinding({technique, "pick-id-msaa"}, 0u)))
+      return false;
     const uint32_t count = sampleCountToSamples(color->image.samples);
     if (count < 2u || count > 16u || !queryRendererMsaaDeviceSupport(device->physicalDevice()).standardSampleLocations)
-      return;
+      return false;
     VkImageFormatProperties format{};
     if (vkGetPhysicalDeviceImageFormatProperties(device->physicalDevice(), kColorFormat, VK_IMAGE_TYPE_2D,
             VK_IMAGE_TILING_OPTIMAL, kReflectedSampleUsage, 0, &format) != VK_SUCCESS ||
         count > format.maxArrayLayers || extent.width > format.maxExtent.width || extent.height > format.maxExtent.height)
-      return;
+      return false;
 
     for (uint32_t i = 0; i < images.size(); ++i) {
       auto& slot = images[i];
       createImage(slot.reflectedSamples, extent, kColorFormat, kReflectedSampleUsage, 1u, count);
       slot.sourceSamples = frames.frame(i)->sceneColorMsaa.image;
     }
-    createMultisampleVariant(multisample, shaderRoot, frames, lightLayout, sceneLayout, bindings, false);
-    if (rayPipeline)
-      createMultisampleVariant(multisampleRay, shaderRoot, frames, lightLayout, sceneLayout, bindings, true);
     samples = count;
+    return true;
+  }
+
+  void createForwardInputs(VkSampleCountFlagBits sampleCount) {
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(device->physicalDevice(), &properties);
+    constexpr uint32_t attachmentCount = 1 + kForwardScreenReflectionInputFormats.size();
+    if (properties.limits.maxColorAttachments < attachmentCount ||
+        properties.limits.maxFragmentOutputAttachments < attachmentCount)
+      throw std::runtime_error("Forward screen reflections require five color attachments");
+    for (const auto format : kForwardScreenReflectionInputFormats) {
+      VkImageFormatProperties support{};
+      if (vkGetPhysicalDeviceImageFormatProperties(device->physicalDevice(), format, VK_IMAGE_TYPE_2D,
+              VK_IMAGE_TILING_OPTIMAL, kForwardInputUsage, 0, &support) != VK_SUCCESS ||
+          (support.sampleCounts & sampleCount) == 0 ||
+          extent.width > support.maxExtent.width || extent.height > support.maxExtent.height)
+        throw std::runtime_error("Forward opaque reflection inputs do not support the active resolution or MSAA count");
+    }
+    for (auto& slot : images) {
+      for (size_t i = 0; i < slot.forwardInputs.size(); ++i)
+        createImage(slot.forwardInputs[i], extent, kForwardScreenReflectionInputFormats[i],
+                    kForwardInputUsage, 1, 1, sampleCount);
+    }
   }
 
   void bindRayScene(VkDescriptorSet set, const RaySurfaceGpuBindings& scene) {
@@ -601,33 +611,25 @@ ScreenReflectionPass::~ScreenReflectionPass() = default;
 void ScreenReflectionPass::createResources(const std::filesystem::path& shaderRoot,
                                            const FrameResourceManager& frames, VkExtent2D extent,
                                            VkDescriptorSetLayout lightLayout,
-                                           VkDescriptorSetLayout sceneLayout, ScreenReflectionMode mode,
-                                           bool requestRayFallback, bool enableHistory) {
+                                           VkDescriptorSetLayout sceneLayout, RenderTechniqueId technique,
+                                           ScreenReflectionMode mode, bool requestRayFallback, bool enableHistory) {
   auto& state = *impl_;
   state.extent = extent;
-  const std::vector<VkDescriptorSetLayoutBinding> bindings{
-      {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-      {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-      {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-      {8, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-      {9, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-      {10, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-      {11, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
-  state.setLayout = state.pipelines.createDescriptorSetLayout(bindings, std::vector<VkDescriptorBindingFlags>(bindings.size()));
-  state.pipelineLayout = state.pipelines.createPipelineLayout({frames.lightingLayout(),
-      lightLayout, sceneLayout, state.setLayout},
-      {{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ReflectionConstants)}});
-  state.pipeline = state.pipelines.createComputePipeline(
-      shaderRoot / "spv_shaders/screen_reflections.comp.spv", state.pipelineLayout,
-      "screen-reflections");
+  state.technique = technique;
+  const bool forward = technique == RenderTechniqueId::ForwardRaster;
+  const auto nativeSamples = frames.frame(0)->sceneColorMsaa.samples;
+  const bool forwardMsaa = forward && nativeSamples != VK_SAMPLE_COUNT_1_BIT;
   const auto count = static_cast<uint32_t>(frames.frameCount());
   state.images.resize(count);
-  const bool hasSurfaceIds = screenReflectionModeUsesHistory(mode) && state.createSurfaceIds(frames);
+  if (forward) state.createForwardInputs(nativeSamples);
+  const bool hasSurfaceIds = screenReflectionModeUsesHistory(mode) && (forward || state.createSurfaceIds(frames));
   state.createHistory(enableHistory && hasSurfaceIds);
-  state.pool = state.pipelines.createDescriptorPool({{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, count * 10},
-      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, count * 4}}, count * 2);
-  for (uint32_t image = 0; image < count; ++image)
-    state.createSlot(state.images[image], *frames.frame(image));
+  for (uint32_t image = 0; image < count; ++image) {
+    auto& slot = state.images[image];
+    slot.sceneColor = frames.frame(image)->sceneColor.image;
+    if (!forwardMsaa)
+      state.createImage(slot.opaqueCopy, extent, kColorFormat, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+  }
   try {
     state.createDepthPyramid(shaderRoot, frames);
   } catch (const std::exception& error) {
@@ -638,44 +640,83 @@ void ScreenReflectionPass::createResources(const std::filesystem::path& shaderRo
   VkPhysicalDeviceProperties properties{};
   vkGetPhysicalDeviceProperties(state.device->physicalDevice(), &properties);
   // Scene (3), lighting (2) and the ray inputs (4).
-  if (requestRayFallback && state.device->rayQueriesEnabled() &&
+  const bool canUseRay = requestRayFallback && state.device->rayQueriesEnabled() &&
       properties.limits.maxPerStageDescriptorStorageBuffers >= 9 &&
-      properties.limits.maxDescriptorSetStorageBuffers >= 9) {
+      properties.limits.maxDescriptorSetStorageBuffers >= 9;
+  const auto createTrace = [&](bool sampleAware) {
+    auto& trace = sampleAware ? state.multisample : state.scalar;
+    auto& ray = sampleAware ? state.multisampleRay : state.scalarRay;
+    state.createTracePipeline(trace, shaderRoot, frames, lightLayout, sceneLayout, sampleAware, false);
+    if (!canUseRay) return;
     try {
-      state.createRayResources(shaderRoot, frames, lightLayout, sceneLayout, bindings);
+      state.createTracePipeline(ray, shaderRoot, frames, lightLayout, sceneLayout, sampleAware, true);
     } catch (const std::exception& error) {
-      state.destroyRayResources();
+      state.destroyTracePipeline(ray);
       log::ContainerLogger::instance().renderer()->warn(
           "Screen reflection ray fallback unavailable: {}", error.what());
     }
-  }
-
-  try {
-    state.createMultisampleResources(shaderRoot, frames, lightLayout, sceneLayout, bindings);
-  } catch (const std::exception& error) {
-    state.destroyMultisampleResources();
-    log::ContainerLogger::instance().renderer()->warn(
-        "Multisampled screen reflections unavailable: {}", error.what());
-  }
-  if (state.multisample.pipeline && state.depthPyramidLevels != 0) {
+  };
+  const auto createMultisampleTrace = [&] {
+    if (!state.createMultisampleColor(frames)) return false;
     try {
       state.createMultisampleDepthPyramid(shaderRoot, frames);
     } catch (const std::exception& error) {
-      state.destroyMultisampleResources();
+      if (!forward) throw;
+      state.destroyMultisampleDepthPyramid();
+      state.destroyDepthPyramid();
       log::ContainerLogger::instance().renderer()->warn(
-          "Multisampled screen reflection depth pyramid unavailable: {}", error.what());
+          "Forward multisampled reflection depth pyramid unavailable: {}", error.what());
+    }
+    createTrace(true);
+    return true;
+  };
+  if (forwardMsaa) {
+    if (!createMultisampleTrace())
+      throw std::runtime_error("Forward screen reflections require sampleable native opaque color and depth");
+  } else {
+    createTrace(false);
+    if (!forward) {
+      try {
+        createMultisampleTrace();
+      } catch (const std::exception& error) {
+        state.destroyMultisampleResources();
+        log::ContainerLogger::instance().renderer()->warn(
+            "Multisampled screen reflections unavailable: {}", error.what());
+      }
     }
   }
 }
 
 bool ScreenReflectionPass::ready(const FrameRecordParams& frame) const {
-  return impl_->pipeline && frame.runtime.imageIndex < impl_->images.size() &&
+  const auto technique = frame.runtime.activeTechnique;
+  const bool forward = technique == RenderTechniqueId::ForwardRaster;
+  return (impl_->scalar.pipeline || (forward && impl_->multisample.pipeline)) &&
+      frame.runtime.imageIndex < impl_->images.size() &&
       frame.debug.screenReflections != ScreenReflectionMode::Off &&
-      frame.runtime.activeTechnique == RenderTechniqueId::DeferredRaster &&
+      technique == impl_->technique &&
       frame.debug.displayMode == 0 &&
-      deferredRasterDescriptorSet(frame, DeferredRasterDescriptorSetId::FrameLighting) &&
-      deferredRasterDescriptorSet(frame, DeferredRasterDescriptorSetId::Light) &&
-      deferredRasterDescriptorSet(frame, DeferredRasterDescriptorSetId::Scene);
+      reflectionDescriptorSet(frame, DeferredRasterDescriptorSetId::FrameLighting) &&
+      reflectionDescriptorSet(frame, DeferredRasterDescriptorSetId::Light) &&
+      reflectionDescriptorSet(frame, DeferredRasterDescriptorSetId::Scene) &&
+      (!forward || hasForwardRasterReflectionLightingInputs(frame));
+}
+
+std::array<VkImageView, kForwardScreenReflectionInputFormats.size()>
+ScreenReflectionPass::forwardInputViews(uint32_t imageIndex) const {
+  std::array<VkImageView, kForwardScreenReflectionInputFormats.size()> views{};
+  if (imageIndex < impl_->images.size()) {
+    const auto& inputs = impl_->images[imageIndex].forwardInputs;
+    for (size_t i = 0; i < views.size(); ++i) views[i] = inputs[i].view;
+  }
+  return views;
+}
+
+void ScreenReflectionPass::prepareForwardInputs(VkCommandBuffer command, uint32_t imageIndex) {
+  for (const auto& input : impl_->images[imageIndex].forwardInputs) {
+    imageBarrier(command, input.handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_PIPELINE_STAGE_2_NONE, 0,
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+  }
 }
 
 bool capturesRawScreenReflectionDiagnostic(const FrameRecordParams& frame) {
@@ -691,25 +732,30 @@ bool ScreenReflectionPass::wantsRayScene(const FrameRecordParams& frame) const {
 }
 
 bool ScreenReflectionPass::wantsSurfaceIds(const FrameRecordParams& frame) const {
-  return !frame.debug.fullWireframe() && ready(frame) &&
+  return frame.runtime.activeTechnique == RenderTechniqueId::DeferredRaster &&
+      !frame.debug.fullWireframe() && ready(frame) &&
       screenReflectionModeUsesHistory(frame.debug.screenReflections) &&
       impl_->images[frame.runtime.imageIndex].surfaceIds.handle &&
       !(multisampleColorReady(frame) && usesMultisampleOit(frame));
 }
 
 bool ScreenReflectionPass::multisampleColorReady(const FrameRecordParams& frame) const {
-  if (!ready(frame) || !impl_->multisample.pipeline ||
-      !deferredRasterDescriptorSet(frame, DeferredRasterDescriptorSetId::FrameLightingMsaa))
+  if (!ready(frame) || !impl_->multisample.pipeline)
     return false;
 
-  constexpr auto technique = RenderTechniqueId::DeferredRaster;
+  const auto technique = frame.runtime.activeTechnique;
   const auto& slot = impl_->images[frame.runtime.imageIndex];
   const auto* color = frame.imageBinding(technique, "scene-color-msaa");
   const auto* depth = frame.imageBinding(technique, "scene-depth-msaa");
+  if (!color || !depth || color->image != slot.sourceSamples || color->samples != depth->samples ||
+      !slot.reflectedSamples.view)
+    return false;
+  if (technique == RenderTechniqueId::ForwardRaster)
+    return true;
+
   const auto* ids = frame.imageBinding(technique, "pick-id-msaa");
-  return color && depth && ids && color->image == slot.sourceSamples &&
-      color->samples == depth->samples && color->samples == ids->samples &&
-      slot.reflectedSamples.view;
+  return ids && color->samples == ids->samples &&
+      deferredRasterDescriptorSet(frame, DeferredRasterDescriptorSetId::FrameLightingMsaa);
 }
 
 VkImage ScreenReflectionPass::multisampleColorImage(uint32_t imageIndex) const {
@@ -723,7 +769,9 @@ VkImageView ScreenReflectionPass::multisampleColorView(uint32_t imageIndex) cons
 }
 
 uint32_t ScreenReflectionPass::recordedSamples() const { return impl_->recordedSamples; }
-bool ScreenReflectionPass::rayFallbackAvailable() const { return static_cast<bool>(impl_->rayPipeline); }
+bool ScreenReflectionPass::rayFallbackAvailable() const {
+  return impl_->scalarRay.pipeline || impl_->multisampleRay.pipeline;
+}
 bool ScreenReflectionPass::rayFallbackActive() const { return impl_->rayActive; }
 VkDeviceSize ScreenReflectionPass::allocationBytes() const { return impl_->bytes; }
 VkDeviceSize ScreenReflectionPass::depthPyramidAllocationBytes() const {
@@ -772,16 +820,19 @@ void ScreenReflectionPass::record(VkCommandBuffer command, const FrameRecordPara
   auto& state = *impl_;
   const auto& slot = state.images[frame.runtime.imageIndex];
   const auto mode = frame.debug.screenReflections;
-  const bool sampleAware = multisampleColorReady(frame) && usesMultisampleOit(frame);
-  const auto rayScene = wantsRayScene(frame) && frame.services.rayShadowManager
+  const auto technique = frame.runtime.activeTechnique;
+  const bool forward = technique == RenderTechniqueId::ForwardRaster;
+  const bool sampleAware = multisampleColorReady(frame) && (forward || usesMultisampleOit(frame));
+  const auto& screen = sampleAware ? state.multisample : state.scalar;
+  const auto& ray = sampleAware ? state.multisampleRay : state.scalarRay;
+  if (!screen.pipeline) return;
+  const auto rayScene = ray.pipeline && wantsRayScene(frame) && frame.services.rayShadowManager
       ? frame.services.rayShadowManager->surfaceBindings(frame.runtime.imageIndex) : RaySurfaceGpuBindings{};
   state.rayActive = static_cast<bool>(rayScene);
-  const auto& multisample = state.rayActive ? state.multisampleRay : state.multisample;
-  const auto layout = sampleAware ? multisample.layout :
-      (state.rayActive ? state.rayPipelineLayout : state.pipelineLayout);
-  const auto& pipeline = sampleAware ? multisample.pipeline :
-      (state.rayActive ? state.rayPipeline : state.pipeline);
-  const bool hasSurfaceIds = sampleAware || wantsSurfaceIds(frame);
+  const auto& variant = state.rayActive ? ray : screen;
+  const auto layout = variant.layout;
+  const auto& pipeline = variant.pipeline;
+  const bool hasSurfaceIds = forward || sampleAware || wantsSurfaceIds(frame);
   const bool saveHistory = state.fullHistory && hasSurfaceIds && screenReflectionModeUsesHistory(mode);
   const bool usePyramid = state.depthPyramidLevels != 0 &&
       (!sampleAware || state.multisampleDepthPyramidPipeline);
@@ -797,10 +848,7 @@ void ScreenReflectionPass::record(VkCommandBuffer command, const FrameRecordPara
       state.previous->multisamplePyramidShader == multisamplePyramidShader &&
       state.previous->rayTopology == rayTopology;
   const uint32_t index = state.previous ? 1u - state.previous->index : 0u;
-  const auto& imageDescriptors = sampleAware
-      ? (state.rayActive ? slot.multisampleRayDescriptors : slot.multisampleDescriptors)
-      : (state.rayActive ? slot.rayDescriptors : slot.descriptors);
-  const auto descriptors = imageDescriptors[index];
+  const auto descriptors = variant.descriptors[frame.runtime.imageIndex][index];
   if (state.rayActive) state.bindRayScene(descriptors, rayScene);
   constexpr auto compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
   for (const auto& image : state.history) {
@@ -819,6 +867,11 @@ void ScreenReflectionPass::record(VkCommandBuffer command, const FrameRecordPara
   constexpr auto colorOutput = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
   constexpr auto storageWrite = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
   constexpr auto sampledRead = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+  if (forward) {
+    for (const auto& input : slot.forwardInputs)
+      imageBarrier(command, input.handle, attachment, readOnly, colorOutput,
+          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, compute, sampledRead);
+  }
   const VkImageSubresourceRange sampleLayers{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, state.samples};
   if (sampleAware) {
     imageBarrier(command, slot.sourceSamples, attachment, readOnly,
@@ -859,11 +912,11 @@ void ScreenReflectionPass::record(VkCommandBuffer command, const FrameRecordPara
   if (usePyramid) state.recordDepthPyramid(command, slot, sampleAware);
 
   vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-  const auto frameLighting = sampleAware ? DeferredRasterDescriptorSetId::FrameLightingMsaa
-                                        : DeferredRasterDescriptorSetId::FrameLighting;
-  const std::array sets{deferredRasterDescriptorSet(frame, frameLighting),
-      deferredRasterDescriptorSet(frame, DeferredRasterDescriptorSetId::Light),
-      deferredRasterDescriptorSet(frame, DeferredRasterDescriptorSetId::Scene),
+  const auto frameLighting = sampleAware && !forward ? DeferredRasterDescriptorSetId::FrameLightingMsaa
+                                                    : DeferredRasterDescriptorSetId::FrameLighting;
+  const std::array sets{reflectionDescriptorSet(frame, frameLighting),
+      reflectionDescriptorSet(frame, DeferredRasterDescriptorSetId::Light),
+      reflectionDescriptorSet(frame, DeferredRasterDescriptorSetId::Scene),
       descriptors};
   vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0,
       static_cast<uint32_t>(sets.size()), sets.data(), 0, nullptr);
