@@ -289,6 +289,21 @@ Property Browser identifies a supported authored centerline or reports when
 one is unavailable. The **Floor plan overlay** and drawing export retain
 their own settings.
 
+**BIM Drawing Export** saves SVG linework in the paper size you specify.
+Choose **Plan** for the existing top-down layout. Enable **Use print scale
+for plan** to center it on the sheet and use a physical scale. The
+**Model units / paper mm** control remains available for the original
+plan layout or files with unknown units.
+
+Choose **Elevation** after applying a front or side view under
+**BIM Elevation View**. If an authored glTF camera is selected, switch to
+**Viewport camera** before applying that preset. For **Active section**,
+enable and position a section plane in an orthographic view. The section
+drawing follows the cut through the model, including openings, and uses the
+current storey and visibility filters. Both options use **Print scale (1:N)**
+and the camera position to frame the drawing. At 1:50, a 2 m edge
+measures 40 mm on the SVG sheet at every viewport zoom level.
+
 In **BIM Elevation View**, choose **Technical** and apply the view to draw lines
 over the shaded model in Deferred or Forward raster. **Depth-tested lines**
 hides lines behind filled geometry. Turn it off to keep the lines visible

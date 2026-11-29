@@ -1,4 +1,5 @@
 #include "Container/renderer/bim/BimSectionCapBuilder.h"
+#include "../../../src/renderer/bim/BimDrawingGeometry.h"
 
 #include <gtest/gtest.h>
 
@@ -116,6 +117,48 @@ bool normalMatchesPlane(const glm::vec3& normal, const glm::vec4& plane) {
 }
 
 }  // namespace
+
+TEST(BimDrawingGeometryTests, TranslatedObliqueSectionMergesTriangleSplits) {
+  const glm::dvec3 origin{2000000.0, 1000.0, -4000000.0};
+  const glm::dvec3 right{0.8, 0.0, -0.6};
+  const glm::dvec3 up{0.0, 1.0, 0.0};
+  const glm::dvec3 normal{0.6, 0.0, 0.8};
+  const auto world = [&](const glm::vec3 &p) {
+    return origin + static_cast<double>(p.x) * right +
+           static_cast<double>(p.y) * up + static_cast<double>(p.z) * normal;
+  };
+  container::renderer::bim_drawing::SectionContours contours{
+      glm::dvec4(normal, -glm::dot(normal, origin)), 1.0e-8};
+  for (const auto &triangle : cubeTriangles(0u, 0u)) {
+    contours.addTriangle({world(triangle.p0), world(triangle.p1), world(triangle.p2)});
+  }
+
+  std::size_t segmentCount = 0;
+  contours.emit([&](const glm::dvec3 &a, const glm::dvec3 &b) {
+    ++segmentCount;
+    EXPECT_NEAR(glm::dot(normal, a - origin), 0.0, 1.0e-8);
+    EXPECT_NEAR(glm::dot(normal, b - origin), 0.0, 1.0e-8);
+    EXPECT_NEAR(glm::length(b - a), 2.0, 1.0e-8);
+  });
+  EXPECT_EQ(segmentCount, 4u);
+}
+
+TEST(BimDrawingGeometryTests, ElevationKeepsTheSilhouetteWithoutTriangleDiagonals) {
+  const glm::dvec3 a{-1.0, -1.0, 0.0};
+  const glm::dvec3 b{1.0, -1.0, 0.0};
+  const glm::dvec3 c{1.0, 1.0, 0.0};
+  const glm::dvec3 d{-1.0, 1.0, 0.0};
+  container::renderer::bim_drawing::ElevationEdges edges{{0.0, 0.0, 1.0}, false};
+  edges.addTriangle({a, b, c});
+  edges.addTriangle({a, c, d});
+
+  std::size_t segmentCount = 0;
+  edges.emit([&](const glm::dvec3 &first, const glm::dvec3 &last) {
+    ++segmentCount;
+    EXPECT_DOUBLE_EQ(glm::length(last - first), 2.0);
+  });
+  EXPECT_EQ(segmentCount, 4u);
+}
 
 TEST(BimSectionCapBuilderTests,
      MaterialStylesUseDenserConcreteHatchingThanGlass) {

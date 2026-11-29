@@ -3774,6 +3774,33 @@ void RendererFrontend::applyTemporalCapture(
     if (!subs_.lightingManager->updateEditableLight(light))
       throw std::runtime_error("Capture area light update failed");
   }
+  if (const auto &floorPlan = event.bimFloorPlan) {
+    using container::temporal::CaptureBimFloorPlan;
+    using container::ui::BimFloorPlanElevationMode;
+    captureBimFloorPlan_ = std::make_shared<const container::ui::BimFloorPlanOverlayState>(
+        container::ui::BimFloorPlanOverlayState{
+            .enabled = floorPlan->enabled,
+            .depthTest = floorPlan->depthTest,
+            .elevationMode = floorPlan->elevation == CaptureBimFloorPlan::Elevation::SourceElevation
+                ? BimFloorPlanElevationMode::SourceElevation
+                : BimFloorPlanElevationMode::ProjectedGround,
+            .color = floorPlan->color,
+            .opacity = floorPlan->opacity,
+            .lineWidth = floorPlan->lineWidth});
+  }
+  if (const auto &drawing = event.bimDrawingExport) {
+    try {
+      exportBimDrawingSvg(drawing->path, drawing->mode, drawing->paperWidthMm,
+                          drawing->paperHeightMm, drawing->scale, drawing->legacyPlan);
+    } catch (const std::invalid_argument &error) {
+      if (!drawing->expectRejection)
+        throw;
+      spdlog::warn("Expected BIM drawing export rejection: {}", error.what());
+      return;
+    }
+    if (drawing->expectRejection)
+      throw std::runtime_error("BIM drawing export succeeded despite expectRejection");
+  }
 }
 
 container::gpu::ExposureSettings RendererFrontend::effectiveExposureSettings() const {
@@ -3791,6 +3818,135 @@ RendererFrontend::effectiveBimFloorPlanSettings() const {
   if (captureBimFloorPlan_)
     return captureBimFloorPlan_.get();
   return subs_.guiManager ? &subs_.guiManager->bimFloorPlanOverlayState() : nullptr;
+}
+
+void RendererFrontend::exportBimDrawingSvg(
+    std::string_view path, BimDrawingExportMode mode, float paperWidthMm,
+    float paperHeightMm, double scale, bool legacyPlan) const {
+  const auto outputPath = container::util::pathFromUtf8(path);
+  if (outputPath.empty())
+    throw std::invalid_argument("Choose an SVG output path");
+  const auto *bim = subs_.bimManager.get();
+  if (!bim || !bim->hasScene())
+    throw std::invalid_argument("Load a BIM model before exporting a drawing");
+
+  BimDrawingExportRequest request{};
+  request.title = bimDrawingTitle(bim);
+  request.paperWidthMm = paperWidthMm;
+  request.paperHeightMm = paperHeightMm;
+
+  BimDrawingExportProjection projection{.mode = mode, .scaleDenominator = scale};
+  if (legacyPlan) {
+    request.modelUnitsPerPaperMm = static_cast<float>(scale);
+  } else {
+    const auto meters = bim->modelMetersPerRendererUnit();
+    if (!meters)
+      throw std::invalid_argument("The BIM model needs declared length units for print-scale export");
+    projection.metersPerModelUnit = *meters;
+  }
+
+  if (mode == BimDrawingExportMode::Plan) {
+    const container::ui::BimFloorPlanOverlayState defaultFloorPlan{};
+    const auto *floorPlan = effectiveBimFloorPlanSettings();
+    if (!floorPlan)
+      floorPlan = &defaultFloorPlan;
+    const auto storey = effectiveBimStoreyFilter();
+    bool sourceElevation = floorPlan->elevationMode ==
+        container::ui::BimFloorPlanElevationMode::SourceElevation;
+    request.lines = bim->floorPlanDrawingExportLines(
+        sourceElevation, floorPlan->color, 0.18f, storey);
+    if (request.lines.empty() && sourceElevation) {
+      sourceElevation = false;
+      request.lines = bim->floorPlanDrawingExportLines(false, floorPlan->color, 0.18f, storey);
+    }
+    request.viewName = bimFloorPlanDrawingViewName(sourceElevation);
+    if (!legacyPlan && !request.lines.empty()) {
+      glm::dvec3 min = request.lines.front().a, max = min;
+      for (const auto &line : request.lines) {
+        min = glm::min(min, glm::min(line.a, line.b));
+        max = glm::max(max, glm::max(line.a, line.b));
+      }
+      projection.origin = min + (max - min) * 0.5;
+    }
+  } else {
+    glm::mat4 view{1.0f};
+    constexpr auto requiresOrthographic =
+        "Choose an orthographic view before exporting an elevation or section";
+    if (gltfAnimationCameraNode_ && subs_.sceneManager) {
+      const auto extent = svc_.swapChainManager.extent();
+      const float aspect = float(std::max(extent.width, 1u)) /
+                           float(std::max(extent.height, 1u));
+      const auto active = container::geometry::gltf::EvaluateAnimatedCamera(
+          subs_.sceneManager->animationSource(), sceneGraph_, *gltfAnimationCameraNode_, aspect);
+      if (!active)
+        throw std::invalid_argument("The active authored camera has no valid view");
+      if (!active->orthographic)
+        throw std::invalid_argument(requiresOrthographic);
+      view = active->view;
+      projection.origin = glm::dvec3(active->data.cameraWorldPosition);
+    } else {
+      const auto *controller = subs_.cameraController.get();
+      if (!controller || !controller->camera() || !controller->isOrthographic())
+        throw std::invalid_argument(requiresOrthographic);
+      view = controller->camera()->viewMatrix();
+      projection.origin = controller->camera()->position();
+    }
+    projection.right = glm::normalize(glm::dvec3(view[0][0], view[1][0], view[2][0]));
+    const glm::dvec3 cameraUp{view[0][1], view[1][1], view[2][1]};
+    const auto cameraBack = glm::normalize(glm::cross(projection.right, cameraUp));
+    projection.up = glm::cross(cameraBack, projection.right);
+    glm::vec4 plane{};
+    const bool planeEnabled = effectiveSectionPlaneEquation(plane);
+    const auto boxClip = effectiveSceneBoxClip();
+    const auto filter = currentBimDrawFilter();
+    if (mode == BimDrawingExportMode::Section) {
+      if (!planeEnabled)
+        throw std::invalid_argument("Enable a BIM section plane before exporting an active section");
+      glm::dvec3 normal{plane.x, plane.y, plane.z};
+      const double length = glm::length(normal);
+      if (!std::isfinite(length) || length <= 0.0 || !std::isfinite(plane.w))
+        throw std::invalid_argument("The active BIM section plane is invalid");
+      normal /= length;
+      projection.origin -= normal * (glm::dot(normal, projection.origin) + plane.w / length);
+      if (glm::dot(normal, cameraBack) < 0.0)
+        normal = -normal;
+      // Keep the sheet basis in the cut plane even when the camera looks at
+      // the plane obliquely. This preserves lengths within the section.
+      projection.right -= normal * glm::dot(normal, projection.right);
+      if (glm::dot(projection.right, projection.right) < 1e-12)
+        projection.right = glm::cross(cameraUp, normal);
+      projection.right = glm::normalize(projection.right);
+      projection.up = glm::cross(normal, projection.right);
+      request.viewName = "Active section";
+      request.lines = bim->sectionDrawingExportLines(plane, filter, boxClip);
+    } else {
+      const bool curvesVisible =
+          !subs_.guiManager || subs_.guiManager->bimLayerVisibilityState().curvesVisible;
+      constexpr double cardinalThreshold = 0.999999;
+      if (std::abs(cameraBack.z) >= cardinalThreshold) {
+        request.viewName = cameraBack.z > 0.0 ? "Front elevation" : "Back elevation";
+      } else if (std::abs(cameraBack.x) >= cardinalThreshold) {
+        request.viewName = cameraBack.x > 0.0 ? "Right elevation" : "Left elevation";
+      } else {
+        request.viewName = "Orthographic elevation";
+      }
+      request.lines = bim->elevationDrawingExportLines(
+          glm::vec3(cameraBack), filter, curvesVisible,
+          planeEnabled ? std::optional{plane} : std::nullopt, boxClip);
+    }
+  }
+
+  if (request.lines.empty())
+    throw std::invalid_argument("No BIM linework is available for this drawing and the current filters");
+  if (!legacyPlan)
+    request.projection = projection;
+  std::string diagnostic;
+  const auto svg = ExportBimDrawingSvg(request, &diagnostic);
+  if (svg.empty())
+    throw std::invalid_argument(diagnostic);
+  if (outputPath.has_parent_path())
+    std::filesystem::create_directories(outputPath.parent_path());
+  container::util::writeFileAtomically(outputPath, svg);
 }
 
 BimServiceRouteOverlaySettings RendererFrontend::effectiveBimServiceRouteSettings() const {
@@ -10143,68 +10299,19 @@ void RendererFrontend::presentSceneControls() {
 
   if (auto drawingExportRequest =
           subs_.guiManager->consumeBimDrawingExportRequest()) {
-    const std::filesystem::path outputPath =
-        container::util::pathFromUtf8(drawingExportRequest->path);
-    const std::string outputLabel = container::util::pathToUtf8(outputPath);
-
-    BimDrawingExportRequest svgRequest{};
-    svgRequest.title = bimDrawingTitle(subs_.bimManager.get());
-    const auto &floorPlan = subs_.guiManager->bimFloorPlanOverlayState();
-    const auto storey = effectiveBimStoreyFilter();
-    svgRequest.paperWidthMm = drawingExportRequest->paperWidthMm;
-    svgRequest.paperHeightMm = drawingExportRequest->paperHeightMm;
-    svgRequest.modelUnitsPerPaperMm =
-        drawingExportRequest->modelUnitsPerPaperMm;
-    bool sourceElevation =
-        floorPlan.elevationMode ==
-        container::ui::BimFloorPlanElevationMode::SourceElevation;
-    if (subs_.bimManager) {
-      svgRequest.lines = subs_.bimManager->floorPlanDrawingExportLines(
-          sourceElevation, floorPlan.color, 0.18f, storey);
-      if (svgRequest.lines.empty() && sourceElevation) {
-        sourceElevation = false;
-        svgRequest.lines = subs_.bimManager->floorPlanDrawingExportLines(
-            false, floorPlan.color, 0.18f, storey);
-      }
-    }
-    svgRequest.viewName = bimFloorPlanDrawingViewName(sourceElevation);
-
-    const std::string svg = ExportBimDrawingSvg(svgRequest);
-    if (outputPath.empty()) {
+    const auto &drawing = *drawingExportRequest;
+    const bool legacyPlan = drawing.mode == BimDrawingExportMode::Plan &&
+                            !drawing.usePrintScaleForPlan;
+    try {
+      exportBimDrawingSvg(drawing.path, drawing.mode, drawing.paperWidthMm,
+                          drawing.paperHeightMm,
+                          legacyPlan ? drawing.modelUnitsPerPaperMm
+                                     : drawing.scaleDenominator,
+                          legacyPlan);
+      subs_.guiManager->setStatusMessage("Exported BIM drawing SVG: " + drawing.path);
+    } catch (const std::exception &error) {
       subs_.guiManager->setStatusMessage(
-          "Failed to export BIM drawing SVG: empty path");
-    } else if (svgRequest.lines.empty()) {
-      subs_.guiManager->setStatusMessage(
-          "Failed to export BIM drawing SVG: no floor plan linework available");
-    } else if (svg.empty()) {
-      subs_.guiManager->setStatusMessage(
-          "Failed to export BIM drawing SVG: invalid paper size or scale");
-    } else {
-      bool readyToWrite = true;
-      if (outputPath.has_parent_path()) {
-        std::error_code directoryError;
-        std::filesystem::create_directories(outputPath.parent_path(),
-                                            directoryError);
-        if (directoryError) {
-          readyToWrite = false;
-          subs_.guiManager->setStatusMessage(
-              "Failed to create BIM drawing SVG directory: " +
-              container::util::pathToUtf8(outputPath.parent_path()));
-        }
-      }
-
-      if (readyToWrite) {
-        std::ofstream output(outputPath, std::ios::binary);
-        if (!output) {
-          subs_.guiManager->setStatusMessage(
-              "Failed to open BIM drawing SVG: " + outputLabel);
-        } else {
-          output << svg;
-          subs_.guiManager->setStatusMessage(
-              output ? "Exported BIM drawing SVG: " + outputLabel
-                     : "Failed to write BIM drawing SVG: " + outputLabel);
-        }
-      }
+          std::string("Failed to export BIM drawing SVG: ") + error.what());
     }
   }
 
@@ -11726,10 +11833,6 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
   }
   prepareGaussianSplatFrame(p);
   return p;
-}
-
-void RendererFrontend::setCaptureBimFloorPlan(container::ui::BimFloorPlanOverlayState state) {
-  captureBimFloorPlan_ = std::make_shared<const container::ui::BimFloorPlanOverlayState>(state);
 }
 
 void RendererFrontend::attachActiveTechniqueLifecycle(

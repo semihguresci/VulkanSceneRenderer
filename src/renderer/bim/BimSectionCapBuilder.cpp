@@ -1,4 +1,5 @@
 #include "Container/renderer/bim/BimSectionCapBuilder.h"
+#include "BimSectionIntersection.h"
 
 #include <glm/common.hpp>
 #include <glm/geometric.hpp>
@@ -137,17 +138,6 @@ bool appendBimSectionCapClipPlane(BimSectionCapBuildOptions& options,
            std::isfinite(point.z);
   };
 
-  auto addUniquePoint = [](std::vector<glm::vec3>& points,
-                           const glm::vec3& point) {
-    for (const glm::vec3& existing : points) {
-      if (glm::dot(existing - point, existing - point) <=
-          kPointMergeEpsilon2) {
-        return;
-      }
-    }
-    points.push_back(point);
-  };
-
   auto signedDistanceToPlane = [](const glm::vec4& plane,
                                   const glm::vec3& point) {
     return glm::dot(glm::vec3{plane}, point) + plane.w;
@@ -223,48 +213,11 @@ bool appendBimSectionCapClipPlane(BimSectionCapBuildOptions& options,
           signedDistanceToPlane(plane, points[0]),
           signedDistanceToPlane(plane, points[1]),
           signedDistanceToPlane(plane, points[2])};
-      const bool hasPositive =
-          distances[0] > kDistanceEpsilon ||
-          distances[1] > kDistanceEpsilon ||
-          distances[2] > kDistanceEpsilon;
-      const bool hasNegative =
-          distances[0] < -kDistanceEpsilon ||
-          distances[1] < -kDistanceEpsilon ||
-          distances[2] < -kDistanceEpsilon;
-      if (!hasPositive || !hasNegative) {
-        continue;
+      if (const auto crossing = bim_drawing::triangleSectionSegment(
+              points, distances, kDistanceEpsilon, kMinSegmentLength2)) {
+        segments.push_back(Segment{triangle.objectIndex, triangle.materialIndex,
+                                   (*crossing)[0], (*crossing)[1]});
       }
-
-      std::vector<glm::vec3> crossingPoints;
-      crossingPoints.reserve(2u);
-      for (uint32_t edge = 0; edge < 3u; ++edge) {
-        const uint32_t next = (edge + 1u) % 3u;
-        const float d0 = distances[edge];
-        const float d1 = distances[next];
-        if (std::abs(d0) <= kDistanceEpsilon) {
-          addUniquePoint(crossingPoints, points[edge]);
-        }
-        if ((d0 > kDistanceEpsilon && d1 < -kDistanceEpsilon) ||
-            (d0 < -kDistanceEpsilon && d1 > kDistanceEpsilon)) {
-          const float t = d0 / (d0 - d1);
-          addUniquePoint(crossingPoints,
-                         points[edge] + (points[next] - points[edge]) * t);
-        }
-        if (std::abs(d1) <= kDistanceEpsilon) {
-          addUniquePoint(crossingPoints, points[next]);
-        }
-      }
-      if (crossingPoints.size() != 2u) {
-        continue;
-      }
-
-      if (glm::dot(crossingPoints[0] - crossingPoints[1],
-                   crossingPoints[0] - crossingPoints[1]) <=
-          kMinSegmentLength2) {
-        continue;
-      }
-      segments.push_back(Segment{triangle.objectIndex, triangle.materialIndex,
-                                 crossingPoints[0], crossingPoints[1]});
     }
 
     if (segments.empty()) {

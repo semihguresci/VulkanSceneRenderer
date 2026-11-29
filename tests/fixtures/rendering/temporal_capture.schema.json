@@ -90,6 +90,24 @@
           "opacity": {"type": "number", "minimum": 0.05, "maximum": 1},
           "lineWidth": {"type": "number", "minimum": 1, "maximum": 8}
         }},
+      "bimDrawingExport": {
+        "type": "object", "additionalProperties": false,
+        "required": ["path", "mode", "paperWidthMm", "paperHeightMm"],
+        "properties": {
+          "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+          "mode": {"enum": ["plan", "elevation", "section"]},
+          "paperWidthMm": {"type": "number", "exclusiveMinimum": 0},
+          "paperHeightMm": {"type": "number", "exclusiveMinimum": 0},
+          "scaleDenominator": {"type": "number", "exclusiveMinimum": 0},
+          "modelUnitsPerPaperMm": {"type": "number", "exclusiveMinimum": 0},
+          "expectRejection": {"type": "boolean"}
+        },
+        "oneOf": [
+          {"required": ["scaleDenominator"]},
+          {"required": ["modelUnitsPerPaperMm"]}],
+        "if": {"required": ["modelUnitsPerPaperMm"]},
+        "then": {"properties": {"mode": {"const": "plan"}}}
+      },
       "bimServiceRoutes": {"type": "object", "additionalProperties": false,
         "description": "Replace the authored service route overlay state until the next bimServiceRoutes event.",
         "required": ["enabled", "plumbing", "electrical", "projection"],

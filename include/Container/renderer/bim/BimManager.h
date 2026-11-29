@@ -989,6 +989,13 @@ public:
   [[nodiscard]] std::vector<BimDrawingExportLine>
   floorPlanDrawingExportLines(bool sourceElevation, glm::vec3 color,
                               float lineWidthMm, std::string_view storey = {}) const;
+  [[nodiscard]] std::vector<BimDrawingExportLine> elevationDrawingExportLines(
+      glm::vec3 towardViewer, const BimDrawFilter &filter, bool curvesVisible,
+      std::optional<glm::vec4> sectionPlane = {},
+      const gpu::SceneClipState &boxClip = {}) const;
+  [[nodiscard]] std::vector<BimDrawingExportLine> sectionDrawingExportLines(
+      glm::vec4 sectionPlane, const BimDrawFilter &filter,
+      const gpu::SceneClipState &boxClip = {}) const;
   [[nodiscard]] bool hasFloorPlanOverlay() const {
     return floorPlanGround_.valid() || floorPlanSourceElevation_.valid();
   }
@@ -1044,6 +1051,11 @@ public:
 
 private:
   friend struct BimVisibilityGpuTestAccess;
+  [[nodiscard]] std::vector<BimDrawingExportLine> physicalDrawingExportLines(
+      BimDrawingExportMode mode, glm::dvec3 towardViewer,
+      const BimDrawFilter &filter, bool curvesVisible,
+      std::optional<glm::dvec4> sectionPlane,
+      const gpu::SceneClipState &boxClip) const;
   [[nodiscard]] std::vector<uint32_t> changedTransformObjects(
       std::span<const container::gpu::ObjectTransformUpdate> updates) const;
   struct MeshRange {

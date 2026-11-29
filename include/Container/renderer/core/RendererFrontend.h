@@ -121,6 +121,7 @@ class RayShadowManager;
 class ReferencePathTracePass;
 class DdgiManager;
 class BimManager;
+enum class BimDrawingExportMode;
 enum class BimDisciplinePreset : uint32_t;
 struct BimDrawFilter;
 struct BimPickHit;
@@ -246,7 +247,6 @@ public:
   void saveSceneModel(const std::filesystem::path& outputPath, bool keepLinks = false);
   bool selectMaterialVariant(std::optional<size_t> variant,bool recordHistory=true);
   void applyTemporalCapture(const container::temporal::CaptureSample &sample);
-  void setCaptureBimFloorPlan(container::ui::BimFloorPlanOverlayState state);
   void applyCaptureViewportPointer(const container::temporal::CaptureViewportPointer& pointer);
   [[nodiscard]] bool comfyUiCapturePending() const;
   void writeCaptureTelemetry(const std::filesystem::path &path,
@@ -364,6 +364,9 @@ private:
   [[nodiscard]] nlohmann::json captureSceneRevisions() const;
   [[nodiscard]] const container::ui::BimFloorPlanOverlayState *
   effectiveBimFloorPlanSettings() const;
+  void exportBimDrawingSvg(
+      std::string_view path, BimDrawingExportMode mode, float paperWidthMm,
+      float paperHeightMm, double scale, bool legacyPlan) const;
   [[nodiscard]] BimServiceRouteOverlaySettings effectiveBimServiceRouteSettings() const;
   [[nodiscard]] BimServiceRouteOverlaySettings visibleBimServiceRouteSettings() const;
   [[nodiscard]] BimPickHit pickBimServiceRoute(

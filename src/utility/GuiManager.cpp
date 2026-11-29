@@ -7024,22 +7024,35 @@ void GuiManager::drawSceneControls(
       }
 
       if (ImGui::TreeNode("BIM Drawing Export")) {
-        ImGui::InputText("SVG path", &bimDrawingExportUiState_.path);
-        ImGui::InputFloat("Paper width (mm)",
-                          &bimDrawingExportUiState_.paperWidthMm, 1.0f,
+        using Mode = container::renderer::BimDrawingExportMode;
+        auto &drawing = bimDrawingExportUiState_;
+        int mode = static_cast<int>(drawing.mode);
+        if (ImGui::Combo("Drawing view", &mode, "Plan\0Elevation\0Active section\0")) {
+          drawing.mode = static_cast<Mode>(mode);
+        }
+        ImGui::InputText("SVG path", &drawing.path);
+        ImGui::InputFloat("Paper width (mm)", &drawing.paperWidthMm, 1.0f,
                           10.0f, "%.1f");
-        ImGui::InputFloat("Paper height (mm)",
-                          &bimDrawingExportUiState_.paperHeightMm, 1.0f,
+        ImGui::InputFloat("Paper height (mm)", &drawing.paperHeightMm, 1.0f,
                           10.0f, "%.1f");
-        ImGui::InputFloat("Model units / paper mm",
-                          &bimDrawingExportUiState_.modelUnitsPerPaperMm,
-                          1.0f, 10.0f, "%.2f");
-        const bool canExport = !bimDrawingExportUiState_.path.empty();
+        if (drawing.mode == Mode::Plan) {
+          ImGui::Checkbox("Use print scale for plan", &drawing.usePrintScaleForPlan);
+        } else {
+          ImGui::TextDisabled("Uses the active orthographic view.");
+        }
+        if (drawing.mode == Mode::Plan && !drawing.usePrintScaleForPlan) {
+          ImGui::InputFloat("Model units / paper mm", &drawing.modelUnitsPerPaperMm,
+                            1.0f, 10.0f, "%.2f");
+        } else {
+          ImGui::InputFloat("Print scale (1:N)", &drawing.scaleDenominator,
+                            1.0f, 10.0f, "%.2f");
+        }
+        const bool canExport = !drawing.path.empty();
         if (!canExport) {
           ImGui::BeginDisabled();
         }
         if (ImGui::Button("Export SVG")) {
-          bimDrawingExportUiState_.exportRequested = true;
+          drawing.exportRequested = true;
           statusMessage_ = "BIM drawing SVG export requested";
         }
         if (!canExport) {
