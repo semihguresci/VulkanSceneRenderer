@@ -10603,6 +10603,9 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
               &markerDrawData.clashDrawCommands;
           p.bim.coordinationMarkers.issueMarkersEnabled =
               issueMarkers && !markerDrawData.issuePinDrawCommands.empty();
+          // Component-derived pins are anchored inside the referenced geometry.
+          p.bim.coordinationMarkers.depthTest = std::ranges::none_of(
+              issuePins, [](const auto &pin) { return !pin.hasPosition; });
           p.bim.coordinationMarkers.clashMarkersEnabled =
               clashMarkers && !markerDrawData.clashDrawCommands.empty();
           // Actual intersections are normally inside both solids.
