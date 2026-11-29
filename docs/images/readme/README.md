@@ -17,8 +17,11 @@ releases.
 `editor-docked.png` shows the pinned buildingSMART Tekla House STEP IFC with
 source-elevation floor-plan linework. `robot-sensors-docked.png` uses the
 project's inspection-room IFC with the simulator publishing RGB, depth, and
-telemetry. Both are 1600 × 1000 window PNGs from Deferred raster at 1× MSAA
-with the Dear ImGui workspace visible. [Workflow audit](../../workflow-audit.md) · [Live robot sensor setup](../../bim-live-robot-sensors.md)
+telemetry. Both are 1600 × 1000 window PNGs from the inline Vulkan ray-query
+path tracer, using six bounces, AgX tone mapping, and OptiX display denoising.
+The Tekla image uses 512 samples per pixel and a 1,024 MiB ray-surface metadata
+limit. The robot image uses 256 samples per pixel. The live RGB and depth panels
+show the simulator's sensor images beside the path-traced viewport. [Workflow audit](../../workflow-audit.md) · [Live robot sensor setup](../../bim-live-robot-sensors.md)
 
 ## Models and credits
 

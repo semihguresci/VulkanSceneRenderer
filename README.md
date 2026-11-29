@@ -8,7 +8,7 @@ portable glTF or GLB assets.
 
 ## Editor workspace
 
-![The docked editor with a Tekla House floor plan and Scene Controls beside the viewport](docs/images/readme/editor-docked.png)
+![Path-traced Tekla House with floor-plan linework and docked Scene Controls](docs/images/readme/editor-docked.png)
 
 The Dear ImGui workspace lets you dock Scene Controls, Folder Assets, telemetry,
 and robot tools around the viewport. Drag a panel tab to rearrange it. Use
@@ -78,7 +78,7 @@ collision proxies as a metre-based OpenUSD stage. [Robotics OpenUSD export](docs
 The dockable Robot Sensors panel shows live RGB, depth, LiDAR, and robot motion
 alongside the BIM rendering view. [Run the live sensor demo](docs/bim-live-robot-sensors.md)
 
-![The inspection-room model and docked Robot Sensors panel with RGB and depth previews](docs/images/readme/robot-sensors-docked.png)
+![Path-traced inspection room beside live RGB and depth in the docked Robot Sensors panel](docs/images/readme/robot-sensors-docked.png)
 
 The optional ROS 2 adapter connects the headless BIM simulator to Nav2 and
 publishes calibrated RGB-D, odometry, and simulated time. [ROS 2 Jazzy bridge](docs/bim-ros2-bridge.md)
