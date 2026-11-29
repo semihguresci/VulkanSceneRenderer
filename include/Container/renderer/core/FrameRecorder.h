@@ -72,6 +72,10 @@ struct FrameRecordLifecycleHooks {
 };
 
 struct FrameRuntimeResources {
+  struct SceneRefraction {
+    VkImage colorSnapshot{VK_NULL_HANDLE};
+    VkBuffer availability{VK_NULL_HANDLE};
+  } sceneRefraction{};
   uint32_t frameSlot{0};
   uint32_t imageIndex{0};
   RenderTechniqueId activeTechnique{RenderTechniqueId::DeferredRaster};

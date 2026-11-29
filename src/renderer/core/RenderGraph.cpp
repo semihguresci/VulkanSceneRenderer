@@ -71,6 +71,7 @@ constexpr std::array<std::string_view, kRenderPassIdCount> kRenderPassNames = {
     "ReflectionSurfaceIds",
     "BimReflectionDisplayOverlays",
     "VolumetricFogPrepare",
+    "SceneRefractionSnapshot",
 };
 
 static_assert(kRenderPassNames.size() == kRenderPassIdCount);
@@ -161,7 +162,7 @@ constexpr std::array kGtaoDependencies{
 constexpr std::array kBimGBufferDependencies{
     RenderPassId::BimDepthPrepass,
 };
-constexpr std::array kBimReflectionDisplayOverlaysDependencies{RenderPassId::ScreenReflections};
+constexpr std::array kPostOpaqueDependencies{RenderPassId::Lighting};
 constexpr std::array kExposureAdaptationDependencies{
     RenderPassId::Lighting,
 };
@@ -236,6 +237,7 @@ constexpr std::array kLightingOptionalScheduleDependencies{RenderPassId::Reflect
 constexpr std::array kOpenVdbVolumeDependencies{RenderPassId::Lighting};
 constexpr std::array kOpenVdbVolumeOptionalScheduleDependencies{
     RenderPassId::ScreenReflections,
+    RenderPassId::SceneRefractionSnapshot,
     RenderPassId::BimReflectionDisplayOverlays,
     RenderPassId::VolumetricFogPrepare,
 };
@@ -702,6 +704,7 @@ bool isProtectedRenderPass(RenderPassId id) {
   case RenderPassId::GBuffer:
   case RenderPassId::ReflectionSurfaceIds:
   case RenderPassId::BimReflectionDisplayOverlays:
+  case RenderPassId::SceneRefractionSnapshot:
   case RenderPassId::PbrAuxiliary:
   case RenderPassId::OitClear:
   case RenderPassId::TransparentPick:
@@ -722,7 +725,8 @@ bool isProtectedRenderPass(RenderPassId id) {
 std::span<const RenderPassId> renderPassDependencies(RenderPassId id) {
   switch (id) {
     case RenderPassId::BimReflectionDisplayOverlays:
-      return kBimReflectionDisplayOverlaysDependencies;
+    case RenderPassId::SceneRefractionSnapshot:
+      return kPostOpaqueDependencies;
     case RenderPassId::HiZGenerate:
       return kHiZDependencies;
     case RenderPassId::OcclusionCull:
@@ -1636,6 +1640,7 @@ uint64_t RenderGraph::computePreparedFrameSignature(
   mix(static_cast<uint64_t>(params.runtime.activeTechnique));
   mix(params.runtime.sceneExtent.width);
   mix(params.runtime.sceneExtent.height);
+  mix(params.runtime.sceneRefraction.colorSnapshot != VK_NULL_HANDLE);
   mix(params.scene.objectDataRevision);
   mix(params.bim.scene.objectDataRevision);
   mix(params.draws.sourceRevision);

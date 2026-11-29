@@ -32,6 +32,7 @@
 #include "Container/renderer/effects/ExposureManager.h"
 #include "Container/renderer/effects/OitManager.h"
 #include "Container/renderer/effects/ScreenReflectionPass.h"
+#include "Container/renderer/effects/SceneRefraction.h"
 #include "Container/renderer/effects/VolumetricFogPass.h"
 #include "Container/renderer/lighting/EnvironmentManager.h"
 #include "Container/renderer/lighting/LightingManager.h"
@@ -1903,9 +1904,8 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
     }
   };
 
-  graph.addPass(RenderPassId::Lighting,
-                [deferred, volumeBeforeReflectionDebug, recordVolume](
-                    VkCommandBuffer cmd, const FrameRecordParams &p) {
+  const auto recordLighting = [deferred](VkCommandBuffer cmd, const FrameRecordParams& p,
+                                         DeferredLightingPhase phase) {
     const std::array<VkDescriptorSet, 2> lightingSets = {
         deferredRasterDescriptorSet(
             p, DeferredRasterDescriptorSetId::FrameLighting),
@@ -1916,12 +1916,20 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
         deferredRasterDescriptorSet(p, DeferredRasterDescriptorSetId::Oit),
         deferredRasterDescriptorSet(
             p, DeferredRasterDescriptorSetId::FrameLighting)};
-    deferred->lightingPassRecorder(p).record(cmd, p,
-                                            deferredRasterSceneDescriptorSet(p),
-                                            lightingSets, transparentSets,
-                                            deferred->isPassActive(RenderPassId::BimReflectionDisplayOverlays),
-                                            deferred->isPassActive(RenderPassId::OitClear) &&
-                                                deferred->isPassActive(RenderPassId::OitResolve));
+    const bool deferBimDisplayOverlays = phase == DeferredLightingPhase::Combined &&
+        deferred->isPassActive(RenderPassId::BimReflectionDisplayOverlays);
+    const bool oitActive = deferred->isPassActive(RenderPassId::OitClear) &&
+        deferred->isPassActive(RenderPassId::OitResolve);
+    deferred->lightingPassRecorder(p).record(cmd, p, deferredRasterSceneDescriptorSet(p),
+                                            lightingSets, transparentSets, deferBimDisplayOverlays,
+                                            oitActive, phase);
+  };
+  graph.addPass(RenderPassId::Lighting,
+                [deferred, recordLighting, volumeBeforeReflectionDebug, recordVolume](
+                    VkCommandBuffer cmd, const FrameRecordParams &p) {
+    const auto phase = deferred->isPassActive(RenderPassId::SceneRefractionSnapshot)
+        ? DeferredLightingPhase::Opaque : DeferredLightingPhase::Combined;
+    recordLighting(cmd, p, phase);
     // The single-sample diagnostic writes RGB and retains media coverage for
     // temporal resolve. MSAA diagnostics supply their samples to the volume pass.
     if (volumeBeforeReflectionDebug(p))
@@ -1946,18 +1954,28 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
        RenderResourceId::GBufferDiffuseTransmission, RenderResourceId::RayScene,
        RenderResourceId::ReflectionSurfaceIds}, {RenderResourceId::SceneColor});
 
-  graph.addPass(RenderPassId::BimReflectionDisplayOverlays, {RenderPassId::ScreenReflections},
-      [deferred](VkCommandBuffer cmd, const FrameRecordParams& p) {
+  registerSceneRefractionSnapshotPass(graph);
+  // The post-reflection overlay pass also resumes lighting after an opaque
+  // refraction snapshot, gathering transparent fragments before OIT resolve.
+  graph.addPass(RenderPassId::BimReflectionDisplayOverlays,
+      {RenderPassId::ScreenReflections, RenderPassId::SceneRefractionSnapshot},
+      [deferred, recordLighting](VkCommandBuffer cmd, const FrameRecordParams& p) {
+        if (deferred->isPassActive(RenderPassId::SceneRefractionSnapshot)) {
+          recordLighting(cmd, p, DeferredLightingPhase::Transparency);
+          return;
+        }
         const bool oitActive = deferred->isPassActive(RenderPassId::OitClear) &&
                                deferred->isPassActive(RenderPassId::OitResolve);
         deferred->lightingPassRecorder(p).recordBimDisplayOverlays(cmd, p, oitActive);
       });
   graph.setPassReadiness(RenderPassId::BimReflectionDisplayOverlays,
       [deferBimDisplayOverlays](const FrameRecordParams& p) {
-        return deferBimDisplayOverlays(p) ? renderPassReady() : renderPassNotNeeded();
+        return (p.runtime.sceneRefraction.colorSnapshot || deferBimDisplayOverlays(p))
+            ? renderPassReady() : renderPassNotNeeded();
       });
   graph.setPassResourceAccess(RenderPassId::BimReflectionDisplayOverlays,
-      {RenderResourceId::SceneColor, RenderResourceId::SceneDepth}, {}, {RenderResourceId::SceneColor});
+      {RenderResourceId::SceneColor, RenderResourceId::SceneDepth}, {RenderResourceId::OitStorage},
+      {RenderResourceId::SceneColor, RenderResourceId::OitStorage});
 
   registerVolumetricFogPreparePass(graph, RenderPassId::Lighting, deferred);
   graph.addPass(RenderPassId::OpenVdbVolume, recordVolume);

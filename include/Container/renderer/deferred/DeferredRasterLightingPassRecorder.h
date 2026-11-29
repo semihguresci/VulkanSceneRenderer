@@ -35,6 +35,8 @@ struct DeferredRasterLightingPassServices {
 
 [[nodiscard]] bool hasDeferredRasterBimDisplayOverlays(const FrameRecordParams &p);
 
+enum class DeferredLightingPhase { Combined, Opaque, Transparency };
+
 class DeferredRasterLightingPassRecorder {
 public:
   explicit DeferredRasterLightingPassRecorder(
@@ -45,7 +47,8 @@ public:
               const std::array<VkDescriptorSet, 2> &lightingSets,
               const std::array<VkDescriptorSet, 4> &transparentSets,
               bool deferBimDisplayOverlays = false,
-              bool oitActive = false) const;
+              bool oitActive = false,
+              DeferredLightingPhase phase = DeferredLightingPhase::Combined) const;
 
   void recordBimDisplayOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
                                 bool oitActive) const;

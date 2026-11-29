@@ -7,6 +7,7 @@
 #include "Container/renderer/forward/ForwardRasterResourceBridge.h"
 #include "Container/renderer/lighting/SubmittedUploadWait.h"
 #include "Container/utility/AllocationManager.h"
+#include "Container/utility/Logger.h"
 #include "Container/utility/PipelineManager.h"
 #include "Container/utility/SceneData.h"
 #include "Container/utility/SwapChainManager.h"
@@ -31,6 +32,9 @@ constexpr RenderTechniqueId kDeferredRasterTechnique =
 constexpr RenderTechniqueId kForwardRasterTechnique =
     RenderTechniqueId::ForwardRaster;
 constexpr uint32_t kOpaqueReceiverIdBinding = 27;
+constexpr uint32_t kSceneRefractionColorBinding = 28;
+constexpr uint32_t kSceneRefractionDepthBinding = 29;
+constexpr uint32_t kSceneRefractionAvailabilityBinding = 30;
 constexpr VkImageUsageFlags kOpaqueReceiverIdUsage =
     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
@@ -39,6 +43,30 @@ void bindOpaqueReceiverIdView(VkDevice device, VkDescriptorSet set, VkImageView 
   const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
       set, kOpaqueReceiverIdBinding, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &image};
   vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+}
+
+void bindSceneRefraction(VkDevice device, const FrameResources& frame, VkImageView fallbackDepth) {
+  const VkDescriptorImageInfo color{VK_NULL_HANDLE,
+      frame.sceneRefractionSnapshotBound ? frame.sceneRefractionColor.view : frame.albedo.view,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  const VkDescriptorImageInfo depth{VK_NULL_HANDLE,
+      frame.sceneRefractionDepthBound ? frame.depthSamplingViewMsaa : fallbackDepth,
+      frame.sceneRefractionDepthBound ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                       : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  const VkDescriptorBufferInfo availability{frame.sceneRefractionAvailability.buffer, 0, 16};
+  const std::array writes{
+      VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+          .dstSet = frame.lightingDescriptorSet, .dstBinding = kSceneRefractionAvailabilityBinding,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+          .pBufferInfo = &availability},
+      VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+          .dstSet = frame.lightingDescriptorSet, .dstBinding = kSceneRefractionColorBinding,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &color},
+      VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+          .dstSet = frame.lightingDescriptorSet, .dstBinding = kSceneRefractionDepthBinding,
+          .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &depth},
+  };
+  vkUpdateDescriptorSets(device, depth.imageView ? 3u : 2u, writes.data(), 0, nullptr);
 }
 
 constexpr std::array<std::string_view, 6> kForwardRasterSharedImageNames = {
@@ -265,7 +293,7 @@ FrameResourceManager::~FrameResourceManager() {
 // -----------------------------------------------------------------------
 void FrameResourceManager::createDescriptorSetLayouts() {
   if (lightingLayout_ == VK_NULL_HANDLE) {
-    std::array<VkDescriptorSetLayoutBinding, 28> b = {{
+    std::array<VkDescriptorSetLayoutBinding, 31> b = {{
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,  1,
          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_SAMPLER,          1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -300,6 +328,12 @@ void FrameResourceManager::createDescriptorSetLayouts() {
     }};
     b[kOpaqueReceiverIdBinding] = {kOpaqueReceiverIdBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
                                    VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    b[kSceneRefractionColorBinding] = {kSceneRefractionColorBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
+                                      VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    b[kSceneRefractionDepthBinding] = {kSceneRefractionDepthBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
+                                      VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    b[kSceneRefractionAvailabilityBinding] = {kSceneRefractionAvailabilityBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+                                             VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     for (const auto binding : {0, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17, 21, 22, 23, 24})
       b[binding].stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
     const std::vector<VkDescriptorBindingFlags> flags(b.size(), 0);
@@ -546,9 +580,9 @@ void FrameResourceManager::create(
     const uint32_t lightingSetCapacity = sampleCount_ != VK_SAMPLE_COUNT_1_BIT &&
         device_->enabledFeatures().sampleRateShading ? 2 * n : n;
     std::array<VkDescriptorPoolSize, 3> sizes = {{
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, lightingSetCapacity * 3},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, lightingSetCapacity * 4},
         {VK_DESCRIPTOR_TYPE_SAMPLER, lightingSetCapacity * 6},
-        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, lightingSetCapacity * 19},
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, lightingSetCapacity * 21},
     }};
     VkDescriptorPoolCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     ci.maxSets       = lightingSetCapacity;
@@ -611,6 +645,10 @@ void FrameResourceManager::create(
   const bool retainDepthSamples = (sceneColorMsaaUsage_ & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 &&
       supportsSampledMsaaDepthStencil(device_->physicalDevice(), formats_.depthStencil,
                                      sampleCount_, sceneExtent_);
+  if (useMsaa && (sceneColorMsaaUsage_ & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) {
+    sceneRefractionDepthFallback_ = createAttachment(formats_.sceneColor,
+        VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, sampleCount_, VkExtent2D{1, 1});
+  }
 
   for (uint32_t i = 0; i < n; ++i) {
     auto& f = frames_[i];
@@ -631,6 +669,10 @@ void FrameResourceManager::create(
     f.albedo   = createAttachment(formats_.albedo,
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                    VK_IMAGE_ASPECT_COLOR_BIT);
+    f.sceneRefractionAvailability = allocationMgr_->createBuffer(16,
+        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+    bindSceneRefraction(dev, f, sceneRefractionDepthFallback_.view);
     f.normal   = createAttachment(formats_.normal,
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                    VK_IMAGE_ASPECT_COLOR_BIT);
@@ -1031,10 +1073,12 @@ void FrameResourceManager::destroy() {
     destroyAttachment(f.temporalDiagnostics);
     destroyAttachment(f.sceneColor);
     destroyAttachment(f.sceneColorMsaa);
+    destroyAttachment(f.sceneRefractionColor);
     destroyAttachment(f.bimSelectionStroke);
     destroyAttachment(f.oitHeadPointers);
 
     allocationMgr_->destroyBuffer(f.oitNodeBuffer);
+    allocationMgr_->destroyBuffer(f.sceneRefractionAvailability);
     allocationMgr_->destroyBuffer(f.linearCaptureFallback);
     allocationMgr_->destroyBuffer(f.oitCounterBuffer);
     allocationMgr_->destroyBuffer(f.oitMetadataBuffer);
@@ -1046,6 +1090,7 @@ void FrameResourceManager::destroy() {
     f.oitNodeCapacity          = 0;
   }
   frames_.clear();
+  destroyAttachment(sceneRefractionDepthFallback_);
   resourceRegistry_.clearBindings();
   descriptorUpdateKeys_.clear();
 
@@ -1055,6 +1100,31 @@ void FrameResourceManager::destroy() {
   destroyPool(lightingPool_);
   destroyPool(postProcessPool_);
   destroyPool(oitPool_);
+}
+
+VkImage FrameResourceManager::prepareSceneRefraction(uint32_t imageIndex, bool requested,
+                                                      bool multisampled) {
+  auto& frame = frames_.at(imageIndex);
+  requested = requested && !frame.sceneRefractionAllocationFailed &&
+      (!multisampled || frame.depthSamplingViewMsaa != VK_NULL_HANDLE);
+  if (requested && frame.sceneRefractionColor.image == VK_NULL_HANDLE) {
+    try {
+      frame.sceneRefractionColor = createAttachment(formats_.sceneColor,
+          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    } catch (const std::exception& error) {
+      container::log::ContainerLogger::instance().renderer()->warn(
+          "Scene refraction snapshot unavailable: {}", error.what());
+      frame.sceneRefractionAllocationFailed = true;
+      requested = false;
+    }
+  }
+  const bool useNativeDepth = requested && multisampled;
+  if (frame.sceneRefractionSnapshotBound != requested || frame.sceneRefractionDepthBound != useNativeDepth) {
+    frame.sceneRefractionSnapshotBound = requested;
+    frame.sceneRefractionDepthBound = useNativeDepth;
+    bindSceneRefraction(device_->device(), frame, sceneRefractionDepthFallback_.view);
+  }
+  return requested ? frame.sceneRefractionColor.image : VK_NULL_HANDLE;
 }
 
 void FrameResourceManager::ensureTemporalAttachments() {
@@ -1712,6 +1782,11 @@ void FrameResourceManager::initializeFrameImages(
                               VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                               VK_ACCESS_SHADER_READ_BIT);
     }
+  }
+  if (sceneRefractionDepthFallback_.image != VK_NULL_HANDLE) {
+    recordInitialTransition(sceneRefractionDepthFallback_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
   }
 
   for (const auto &frame : frames_) {

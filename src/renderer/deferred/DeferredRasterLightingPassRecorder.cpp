@@ -522,7 +522,7 @@ void DeferredRasterLightingPassRecorder::record(
     VkCommandBuffer cmd, const FrameRecordParams &p, VkDescriptorSet sceneSet,
     const std::array<VkDescriptorSet, 2> &lightingDescriptorSets,
     const std::array<VkDescriptorSet, 4> &transparentDescriptorSets,
-    bool deferBimDisplayOverlays, bool oitActive) const {
+    bool deferBimDisplayOverlays, bool oitActive, DeferredLightingPhase phase) const {
   const LightingManager *lightingManager = services_.lightingManager;
   const uint32_t pointLightCount =
       lightingManager
@@ -563,13 +563,29 @@ void DeferredRasterLightingPassRecorder::record(
 
   const auto lightingTarget = multisample ? DeferredRasterFramebufferId::LightingMsaa
                                          : DeferredRasterFramebufferId::Lighting;
-  if (!recordRenderPassBeginCommands(
-          cmd, {.renderPass = deferredRasterRenderPass(
-                    p, lightingTarget),
-                .framebuffer = deferredRasterFramebuffer(
-                    p, lightingTarget),
-                .renderArea = lightingPassPlan.renderArea,
-                .clearValues = lightingPassPlan.clearValues})) {
+  const auto lightingRenderPass = deferredRasterRenderPass(p, lightingTarget);
+  if (!lightingRenderPass)
+    return;
+  // Dynamic rendering keeps the pass description until EndCommands.
+  std::optional<container::gpu::RenderingPass> resumedPass;
+  if (phase == DeferredLightingPhase::Transparency) {
+    auto& pass = resumedPass.emplace(*lightingRenderPass);
+    pass.resolves.clear();
+    pass.attachments.resize(2);
+    auto& color = pass.attachments[0];
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    color.initialLayout = multisample ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                      : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    auto& depth = pass.attachments[pass.depth.attachment];
+    depth.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+    depth.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_NONE;
+    depth.stencilStoreOp = VK_ATTACHMENT_STORE_OP_NONE;
+  }
+  if (!recordRenderPassBeginCommands(cmd,
+          {.renderPass = resumedPass ? &*resumedPass : lightingRenderPass,
+           .framebuffer = deferredRasterFramebuffer(p, lightingTarget),
+           .renderArea = lightingPassPlan.renderArea, .clearValues = lightingPassPlan.clearValues})) {
     return;
   }
   recordSceneViewportAndScissor(cmd, lightingExtent);
@@ -603,89 +619,96 @@ void DeferredRasterLightingPassRecorder::record(
       .wireframeWideLinesSupported = p.debug.wireframeWideLinesSupported,
       .debugOverlay = services_.debugOverlay};
 
-  if (lightingState.wireframeFullMode) {
-    (void)recordDeferredDebugOverlayWireframeFullCommands(
-        cmd, debugOverlayRecordInputs);
-  } else if (lightingState.objectSpaceNormalsEnabled) {
-    (void)recordDeferredDebugOverlayObjectNormalCommands(
-        cmd, debugOverlayRecordInputs);
-  } else if (lightingState.directionalLightingEnabled) {
-    (void)recordDeferredDirectionalLightingCommands(
-        cmd, {.pipeline = multisample ? deferredRasterMultisampleDirectionalPipeline(p)
-                  : deferredRasterPipelineHandle(p, DeferredRasterPipelineId::DirectionalLight),
-              .pipelineLayout = deferredRasterPipelineLayout(
+  if (phase != DeferredLightingPhase::Transparency) {
+    if (lightingState.wireframeFullMode) {
+      (void)recordDeferredDebugOverlayWireframeFullCommands(
+          cmd, debugOverlayRecordInputs);
+    } else if (lightingState.objectSpaceNormalsEnabled) {
+      (void)recordDeferredDebugOverlayObjectNormalCommands(
+          cmd, debugOverlayRecordInputs);
+    } else if (lightingState.directionalLightingEnabled) {
+      (void)recordDeferredDirectionalLightingCommands(
+          cmd, {.pipeline = multisample ? deferredRasterMultisampleDirectionalPipeline(p)
+                    : deferredRasterPipelineHandle(p, DeferredRasterPipelineId::DirectionalLight),
+                .pipelineLayout = deferredRasterPipelineLayout(
+                    p, DeferredRasterPipelineLayoutId::Lighting),
+                .descriptorSets =
+                    lightingDescriptorPlan.directionalLightingDescriptorSets,
+                .ddgiDescriptorSet = p.services.ddgiManager
+                    ? p.services.ddgiManager->readDescriptors(p.runtime.imageIndex)
+                    : p.services.ddgiReadDescriptorSet,
+                .ddgiDescriptorsRequired = p.services.ddgiManager == nullptr ||
+                    p.services.ddgiManager->descriptorLayout() != VK_NULL_HANDLE});
+    }
+
+    const std::vector<container::gpu::PointLightData> *pointLights =
+        lightingManager ? &lightingManager->pointLightsSsbo() : nullptr;
+    const uint32_t contactVisibilityEnabled =
+        p.shadows.shadowSettings.localContactVisibility ? 1u : 0u;
+    const uint32_t localShadowEnabled =
+        (lightingManager != nullptr &&
+         lightingManager->lightingData().localShadowEnabled != 0u &&
+         p.shadows.localShadowData != nullptr &&
+         p.shadows.localShadowData->counts.w != 0u &&
+         p.shadows.localShadowLayerCount != 0u)
+            ? 1u
+            : 0u;
+    const DeferredPointLightingDrawPlan pointLightingPlan =
+        buildDeferredPointLightingDrawPlan(
+            {.state = lightingState.pointLighting,
+             .debugVisualizePointLightStencil =
+                 lightingInputs.debugVisualizePointLightStencil,
+             .framebufferWidth = lightingExtent.width,
+             .framebufferHeight = lightingExtent.height,
+             .cameraNear = p.camera.nearPlane,
+             .cameraFar = p.camera.farPlane,
+             .contactVisibilityEnabled = contactVisibilityEnabled,
+             .localShadowEnabled = localShadowEnabled,
+             .bounceIntensity =
+                 lightingManager ? lightingManager->lightingData().bounceIntensity
+                                 : 0.0f,
+             .pointLights =
+                 pointLights != nullptr
+                     ? std::span<const container::gpu::PointLightData>(
+                           pointLights->data(), pointLights->size())
+                     : std::span<const container::gpu::PointLightData>{},
+             .lightVolumeIndexCount =
+                 lightingManager ? lightingManager->lightVolumeIndexCount()
+                                 : 0u});
+
+    (void)recordDeferredPointLightingCommands(
+        cmd, {.plan = &pointLightingPlan,
+              .tiledPointLightPipeline = multisample ? deferredRasterMultisampleTiledPipeline(p)
+                  : deferredRasterPipelineHandle(p, DeferredRasterPipelineId::TiledPointLight),
+              .stencilVolumePipeline = deferredRasterPipelineHandle(
+                  p, DeferredRasterPipelineId::StencilVolume),
+              .pointLightPipeline = deferredRasterPipelineHandle(
+                  p, DeferredRasterPipelineId::PointLight),
+              .pointLightStencilDebugPipeline = deferredRasterPipelineHandle(
+                  p, DeferredRasterPipelineId::PointLightStencilDebug),
+              .lightingLayout = deferredRasterPipelineLayout(
                   p, DeferredRasterPipelineLayoutId::Lighting),
-              .descriptorSets =
-                  lightingDescriptorPlan.directionalLightingDescriptorSets,
+              .tiledLightingLayout = deferredRasterPipelineLayout(
+                  p, DeferredRasterPipelineLayoutId::TiledLighting),
+              .pointLightingDescriptorSets =
+                  lightingDescriptorPlan.pointLightingDescriptorSets,
+              .tiledLightingDescriptorSets =
+                  lightingDescriptorPlan.tiledLightingDescriptorSets,
               .ddgiDescriptorSet = p.services.ddgiManager
                   ? p.services.ddgiManager->readDescriptors(p.runtime.imageIndex)
                   : p.services.ddgiReadDescriptorSet,
               .ddgiDescriptorsRequired = p.services.ddgiManager == nullptr ||
-                  p.services.ddgiManager->descriptorLayout() != VK_NULL_HANDLE});
+                  p.services.ddgiManager->descriptorLayout() != VK_NULL_HANDLE,
+              .framebufferExtent = lightingExtent,
+              .lightPushConstants = p.pushConstants.light,
+              .lightingManager = lightingManager,
+              .imageIndex = p.runtime.imageIndex});
   }
 
-  const std::vector<container::gpu::PointLightData> *pointLights =
-      lightingManager ? &lightingManager->pointLightsSsbo() : nullptr;
-  const uint32_t contactVisibilityEnabled =
-      p.shadows.shadowSettings.localContactVisibility ? 1u : 0u;
-  const uint32_t localShadowEnabled =
-      (lightingManager != nullptr &&
-       lightingManager->lightingData().localShadowEnabled != 0u &&
-       p.shadows.localShadowData != nullptr &&
-       p.shadows.localShadowData->counts.w != 0u &&
-       p.shadows.localShadowLayerCount != 0u)
-          ? 1u
-          : 0u;
-  const DeferredPointLightingDrawPlan pointLightingPlan =
-      buildDeferredPointLightingDrawPlan(
-          {.state = lightingState.pointLighting,
-           .debugVisualizePointLightStencil =
-               lightingInputs.debugVisualizePointLightStencil,
-           .framebufferWidth = lightingExtent.width,
-           .framebufferHeight = lightingExtent.height,
-           .cameraNear = p.camera.nearPlane,
-           .cameraFar = p.camera.farPlane,
-           .contactVisibilityEnabled = contactVisibilityEnabled,
-           .localShadowEnabled = localShadowEnabled,
-           .bounceIntensity =
-               lightingManager ? lightingManager->lightingData().bounceIntensity
-                               : 0.0f,
-           .pointLights =
-               pointLights != nullptr
-                   ? std::span<const container::gpu::PointLightData>(
-                         pointLights->data(), pointLights->size())
-                   : std::span<const container::gpu::PointLightData>{},
-           .lightVolumeIndexCount =
-               lightingManager ? lightingManager->lightVolumeIndexCount()
-                               : 0u});
-
-  (void)recordDeferredPointLightingCommands(
-      cmd, {.plan = &pointLightingPlan,
-            .tiledPointLightPipeline = multisample ? deferredRasterMultisampleTiledPipeline(p)
-                : deferredRasterPipelineHandle(p, DeferredRasterPipelineId::TiledPointLight),
-            .stencilVolumePipeline = deferredRasterPipelineHandle(
-                p, DeferredRasterPipelineId::StencilVolume),
-            .pointLightPipeline = deferredRasterPipelineHandle(
-                p, DeferredRasterPipelineId::PointLight),
-            .pointLightStencilDebugPipeline = deferredRasterPipelineHandle(
-                p, DeferredRasterPipelineId::PointLightStencilDebug),
-            .lightingLayout = deferredRasterPipelineLayout(
-                p, DeferredRasterPipelineLayoutId::Lighting),
-            .tiledLightingLayout = deferredRasterPipelineLayout(
-                p, DeferredRasterPipelineLayoutId::TiledLighting),
-            .pointLightingDescriptorSets =
-                lightingDescriptorPlan.pointLightingDescriptorSets,
-            .tiledLightingDescriptorSets =
-                lightingDescriptorPlan.tiledLightingDescriptorSets,
-            .ddgiDescriptorSet = p.services.ddgiManager
-                ? p.services.ddgiManager->readDescriptors(p.runtime.imageIndex)
-                : p.services.ddgiReadDescriptorSet,
-            .ddgiDescriptorsRequired = p.services.ddgiManager == nullptr ||
-                p.services.ddgiManager->descriptorLayout() != VK_NULL_HANDLE,
-            .framebufferExtent = lightingExtent,
-            .lightPushConstants = p.pushConstants.light,
-            .lightingManager = lightingManager,
-            .imageIndex = p.runtime.imageIndex});
+  if (phase == DeferredLightingPhase::Opaque) {
+    static_cast<void>(recordRenderPassEndCommands(cmd));
+    return;
+  }
 
   if (transparentOitEnabled) {
     constexpr auto technique = RenderTechniqueId::DeferredRaster;

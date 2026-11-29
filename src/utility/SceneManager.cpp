@@ -4567,4 +4567,10 @@ bool SceneManager::hasVolumeMaterials() const noexcept {
   });
 }
 
+bool SceneManager::hasTransmittingMaterials() const noexcept {
+  return std::ranges::any_of(gpuMaterials_, [](const auto& material) {
+    return material.transmissionFactor > 0.0f;
+  });
+}
+
 }  // namespace container::scene

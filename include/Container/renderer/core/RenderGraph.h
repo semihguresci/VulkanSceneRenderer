@@ -67,6 +67,7 @@ enum class RenderPassId : uint8_t {
   ReflectionSurfaceIds,
   BimReflectionDisplayOverlays,
   VolumetricFogPrepare,
+  SceneRefractionSnapshot,
   Count,
   Invalid = Count,
 };
