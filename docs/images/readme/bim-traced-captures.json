@@ -1,0 +1,503 @@
+{
+  "captures": {
+    "bim-section-ray": {
+      "image": "bim-section-ray.png",
+      "imageSha256": "0192b8aa58fb1b5fedc4bc8b3cf9c5f6b12430a89fc27be0f7fb554b0f51e9f9",
+      "model": "scenes/bim-section-pavilion.bim",
+      "modelSha256": "7087087050e23cc01671db00e279725fd978e5dc92a155a95d504e7debc1358a",
+      "arguments": [
+        "--import-scale",
+        "1",
+        "--hidden",
+        "--validation",
+        "--width",
+        "1600",
+        "--height",
+        "1000",
+        "--msaa",
+        "1",
+        "--no-taa",
+        "--no-bloom",
+        "--render-technique",
+        "ray-tracing",
+        "--display-mode",
+        "lit",
+        "--tone-map",
+        "neutral",
+        "--camera-position",
+        "13.0",
+        "11.6",
+        "22.2",
+        "--camera-target",
+        ".45",
+        "2.65",
+        "-1.1",
+        "--camera-fov",
+        "30",
+        "--sky",
+        "plain",
+        "--sky-horizon",
+        ".70",
+        ".78",
+        ".80",
+        "--exposure",
+        "1.05",
+        "--directional-intensity",
+        "3.2",
+        "--directional-direction",
+        "-.48",
+        "-.72",
+        "-.51",
+        "--environment-intensity",
+        "0.4",
+        "--bounce-intensity",
+        ".35",
+        "--fixed-dt",
+        ".016666667",
+        "--no-ui",
+        "--screenshot-viewport",
+        "--path-spp",
+        "8",
+        "--path-samples",
+        "256",
+        "--path-bounces",
+        "8",
+        "--path-optix",
+        "--path-denoise-interval",
+        "256",
+        "--background-color",
+        "0.72",
+        "0.79",
+        "0.85",
+        "--no-ddgi",
+        "--path-seed",
+        "23"
+      ],
+      "sequence": {
+        "schemaVersion": 1,
+        "frames": 44,
+        "sampleFrames": [
+          44
+        ],
+        "events": [
+          {
+            "frame": 1,
+            "sectionPlane": [
+              0,
+              0,
+              -1,
+              0.64
+            ],
+            "bimFloorPlan": {
+              "enabled": true,
+              "elevation": "source-elevation",
+              "depthTest": false,
+              "color": [
+                0.012,
+                0.14,
+                0.19
+              ],
+              "opacity": 0.98,
+              "lineWidth": 3
+            },
+            "bimAnnotations": {
+              "capFill": true,
+              "capHatch": true
+            }
+          }
+        ]
+      },
+      "receipt": {
+        "width": 1600,
+        "height": 1000,
+        "source": "viewport",
+        "technique": "ray-tracing",
+        "backend": "vulkan-ray-tracing-pipeline",
+        "attemptedSamplesPerPixel": 256,
+        "unsupportedSamples": 0,
+        "rejectedSamples": 0,
+        "optixDisplaySamples": 256,
+        "floorPlan": {
+          "color": [
+            0.012000000104308128,
+            0.14000000059604645,
+            0.1899999976158142
+          ],
+          "depthTest": false,
+          "drawCount": 1,
+          "elevation": "source-elevation",
+          "enabled": true,
+          "lineWidth": 3.0,
+          "opacity": 0.9800000190734863,
+          "pipeline": "bim-floor-plan-display-no-depth",
+          "pipelineReady": true,
+          "projectedGroundDrawCount": 1,
+          "rasterLineWidth": 3.0,
+          "recordedPipeline": "bim-floor-plan-display-no-depth",
+          "recordedRoute": "presentation",
+          "requested": true,
+          "sourceElevationDrawCount": 1,
+          "storeyFilter": "",
+          "viewportRoute": "presentation-overlay"
+        },
+        "viewProjection": [
+          [
+            2.0535852909088135,
+            -0.5669686794281006,
+            4.492645894060843e-05,
+            -0.44921964406967163
+          ],
+          [
+            -1.3902972284540738e-07,
+            3.5353565216064453,
+            3.203922096872702e-05,
+            -0.3203601539134979
+          ],
+          [
+            -1.1061160564422607,
+            -1.052619218826294,
+            8.340924978256226e-05,
+            -0.834009051322937
+          ],
+          [
+            -2.1408286094665527,
+            -10.271398544311523,
+            0.0471976175904274,
+            28.071033477783203
+          ]
+        ]
+      }
+    },
+    "bim-level-plan-path": {
+      "image": "bim-level-plan-path.png",
+      "imageSha256": "71efd8ee1ed12a930c92894188a59dfa93336a0c7e1e682ddd88bec295adcd10",
+      "model": "scenes/bim-section-pavilion.bim",
+      "modelSha256": "7087087050e23cc01671db00e279725fd978e5dc92a155a95d504e7debc1358a",
+      "arguments": [
+        "--import-scale",
+        "1",
+        "--hidden",
+        "--validation",
+        "--width",
+        "1600",
+        "--height",
+        "1000",
+        "--msaa",
+        "1",
+        "--no-taa",
+        "--no-bloom",
+        "--render-technique",
+        "path-tracing",
+        "--display-mode",
+        "lit",
+        "--tone-map",
+        "neutral",
+        "--camera-position",
+        "0",
+        "24",
+        "-0.09",
+        "--camera-target",
+        "0",
+        "2.4",
+        "-0.47",
+        "--camera-fov",
+        "29",
+        "--sky",
+        "plain",
+        "--sky-horizon",
+        ".70",
+        ".78",
+        ".80",
+        "--exposure",
+        "1.05",
+        "--directional-intensity",
+        "3.2",
+        "--directional-direction",
+        "-.48",
+        "-.72",
+        "-.51",
+        "--environment-intensity",
+        "0.4",
+        "--bounce-intensity",
+        ".35",
+        "--fixed-dt",
+        ".016666667",
+        "--no-ui",
+        "--screenshot-viewport",
+        "--path-spp",
+        "8",
+        "--path-samples",
+        "256",
+        "--path-bounces",
+        "8",
+        "--path-optix",
+        "--path-denoise-interval",
+        "256",
+        "--background-color",
+        "0.72",
+        "0.79",
+        "0.85",
+        "--no-ddgi",
+        "--path-seed",
+        "23"
+      ],
+      "sequence": {
+        "schemaVersion": 1,
+        "frames": 44,
+        "sampleFrames": [
+          44
+        ],
+        "events": [
+          {
+            "frame": 1,
+            "sectionPlane": [
+              0,
+              -1,
+              0,
+              4.35
+            ],
+            "bimFloorPlan": {
+              "enabled": true,
+              "elevation": "source-elevation",
+              "depthTest": false,
+              "color": [
+                0.012,
+                0.14,
+                0.19
+              ],
+              "opacity": 0.98,
+              "lineWidth": 3.5
+            },
+            "bimAnnotations": {
+              "sectionVisual": false
+            },
+            "bimSelectedObject": 2
+          },
+          {
+            "frame": 2,
+            "orthographic": true
+          }
+        ]
+      },
+      "receipt": {
+        "width": 1600,
+        "height": 1000,
+        "source": "viewport",
+        "technique": "path-tracing",
+        "backend": "inline-ray-query",
+        "attemptedSamplesPerPixel": 256,
+        "unsupportedSamples": 0,
+        "rejectedSamples": 0,
+        "optixDisplaySamples": 256,
+        "floorPlan": {
+          "color": [
+            0.012000000104308128,
+            0.14000000059604645,
+            0.1899999976158142
+          ],
+          "depthTest": false,
+          "drawCount": 1,
+          "elevation": "source-elevation",
+          "enabled": true,
+          "lineWidth": 3.5,
+          "opacity": 0.9800000190734863,
+          "pipeline": "bim-floor-plan-display-no-depth",
+          "pipelineReady": true,
+          "projectedGroundDrawCount": 1,
+          "rasterLineWidth": 3.5,
+          "recordedPipeline": "bim-floor-plan-display-no-depth",
+          "recordedRoute": "presentation",
+          "requested": true,
+          "sourceElevationDrawCount": 1,
+          "storeyFilter": "",
+          "viewportRoute": "presentation-overlay"
+        },
+        "viewProjection": [
+          [
+            0.09817542135715485,
+            -6.865152002433206e-09,
+            1.5383097356699849e-12,
+            0.0
+          ],
+          [
+            -5.449830662149482e-18,
+            0.002763748401775956,
+            0.0019998904317617416,
+            0.0
+          ],
+          [
+            -4.291384136934084e-09,
+            -0.15705636143684387,
+            3.519242090987973e-05,
+            0.0
+          ],
+          [
+            -3.862244968289019e-10,
+            -0.08046503365039825,
+            0.9521058201789856,
+            1.0
+          ]
+        ]
+      }
+    },
+    "bim-services-elevation-path": {
+      "image": "bim-services-elevation-path.png",
+      "imageSha256": "2631f3da9a50c6c9ebf5e902468320e0d7c99eac608f612fbaf40b5993147d8d",
+      "model": "scenes/bim-service-elevation.bim",
+      "modelSha256": "a1f067871444a3642e86e7f11316dcf6efafc89a2617110a910f1d7450ba856f",
+      "arguments": [
+        "--import-scale",
+        "1",
+        "--hidden",
+        "--validation",
+        "--width",
+        "1600",
+        "--height",
+        "1000",
+        "--msaa",
+        "1",
+        "--no-taa",
+        "--no-bloom",
+        "--render-technique",
+        "path-tracing",
+        "--display-mode",
+        "lit",
+        "--tone-map",
+        "neutral",
+        "--camera-position",
+        "0",
+        "1.79",
+        "12",
+        "--camera-target",
+        "0",
+        "1.79",
+        "0",
+        "--camera-fov",
+        "45",
+        "--sky",
+        "plain",
+        "--sky-horizon",
+        ".70",
+        ".78",
+        ".80",
+        "--exposure",
+        "1.05",
+        "--directional-intensity",
+        "3.2",
+        "--directional-direction",
+        "-.48",
+        "-.72",
+        "-.51",
+        "--environment-intensity",
+        "0.4",
+        "--bounce-intensity",
+        ".35",
+        "--fixed-dt",
+        ".016666667",
+        "--no-ui",
+        "--screenshot-viewport",
+        "--path-spp",
+        "8",
+        "--path-samples",
+        "256",
+        "--path-bounces",
+        "8",
+        "--path-optix",
+        "--path-denoise-interval",
+        "256",
+        "--background-color",
+        "0.72",
+        "0.79",
+        "0.85",
+        "--no-ddgi",
+        "--path-seed",
+        "23"
+      ],
+      "sequence": {
+        "schemaVersion": 1,
+        "frames": 44,
+        "sampleFrames": [
+          44
+        ],
+        "events": [
+          {
+            "frame": 1,
+            "bimSelectedObject": 0
+          },
+          {
+            "frame": 2,
+            "orthographic": true
+          }
+        ]
+      },
+      "receipt": {
+        "width": 1600,
+        "height": 1000,
+        "source": "viewport",
+        "technique": "path-tracing",
+        "backend": "inline-ray-query",
+        "attemptedSamplesPerPixel": 256,
+        "unsupportedSamples": 0,
+        "rejectedSamples": 0,
+        "optixDisplaySamples": 256,
+        "floorPlan": {
+          "color": [
+            0.019999999552965164,
+            0.019999999552965164,
+            0.019999999552965164
+          ],
+          "depthTest": false,
+          "drawCount": 1,
+          "elevation": "projected-ground",
+          "enabled": false,
+          "lineWidth": 1.0,
+          "opacity": 0.8500000238418579,
+          "pipeline": "bim-floor-plan-display-no-depth",
+          "pipelineReady": true,
+          "projectedGroundDrawCount": 1,
+          "rasterLineWidth": 1.0,
+          "recordedPipeline": null,
+          "recordedRoute": "none",
+          "requested": false,
+          "sourceElevationDrawCount": 1,
+          "storeyFilter": "",
+          "viewportRoute": "presentation-overlay"
+        },
+        "viewProjection": [
+          [
+            0.1010730117559433,
+            0.0,
+            8.7431513418057e-11,
+            0.0
+          ],
+          [
+            0.0,
+            0.16171681880950928,
+            0.0,
+            0.0
+          ],
+          [
+            -4.418041488207791e-09,
+            0.0,
+            0.0020001998636871576,
+            0.0
+          ],
+          [
+            5.3016496082136655e-08,
+            -0.2894730865955353,
+            0.9760976433753967,
+            1.0
+          ]
+        ]
+      }
+    }
+  },
+  "build": {
+    "compiler": "MSVC-19.51.36260.0",
+    "configuration": "Release",
+    "revision": "f3836cf0e19a7f4780f8f350bfcdbc4d6349d128-dirty"
+  },
+  "executableSha256": "ca5592a901cf6d1efea0c5d4fdae5ca49043216a5f2aad96ae9aeb0c4fc514fb",
+  "gpu": "NVIDIA GeForce RTX 2080 SUPER",
+  "vulkanApiVersion": 4211029
+}
