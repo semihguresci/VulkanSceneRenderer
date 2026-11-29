@@ -34,7 +34,17 @@ The **Scene Controls** panel has its own navigation shortcuts.
 - **Selection** jumps directly to the selected object's controls and opens its transform section.
 - **Material** jumps directly to the material inspector, including Assign and Make unique.
 
-The rest of the window remains one scrollable panel. Resize or move it as needed. Go to remains available while scrolling. **View → Renderer Diagnostics** or **Ctrl+Shift+D** opens the dockable debug window. Its **Report** menu copies frame details or saves a text report using the system file picker. Unavailable glTF scene, material-variant and BIM routes explain what must be loaded.
+The rest of Scene Controls remains one scrollable panel. Resize or move it as
+needed. Go to remains available while scrolling. Unavailable glTF scene,
+material-variant and BIM routes explain what must be loaded.
+
+**View → Renderer Diagnostics** or **Ctrl+Shift+D** opens and focuses the
+dockable debug window. **Overview** shows the current renderer and display,
+frame timings, and any blocked passes, renderer fallbacks, or retained warnings
+and errors. Use **Blocked passes** or **Warnings and errors** to jump to the
+corresponding filtered list. **Viewport → Window and back buffer** shows the
+display, DPI, framebuffer, and last published swapchain extent. The **Report**
+menu copies frame details or saves a text report using the system file picker.
 
 ## Review by keyboard
 

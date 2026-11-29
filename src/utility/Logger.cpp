@@ -78,8 +78,20 @@ class RendererDiagnosticsLogStore {
     const std::lock_guard lock(mutex_);
     entry.sequence = sequence_.load(std::memory_order_relaxed) + 1;
     entries_.push_back(std::move(entry));
-    if (entries_.size() > kLocalLogCapacity) entries_.pop_front();
+    counts_.warnings += severity == RendererDiagnosticsSeverity::Warning;
+    counts_.errors += severity >= RendererDiagnosticsSeverity::Error;
+    if (entries_.size() > kLocalLogCapacity) {
+      const auto removed = entries_.front().severity;
+      counts_.warnings -= removed == RendererDiagnosticsSeverity::Warning;
+      counts_.errors -= removed >= RendererDiagnosticsSeverity::Error;
+      entries_.pop_front();
+    }
     sequence_.store(entries_.back().sequence, std::memory_order_release);
+  }
+
+  RendererDiagnosticsLogCounts counts() {
+    const std::lock_guard lock(mutex_);
+    return counts_;
   }
 
   std::optional<RendererDiagnosticsLogSnapshot> snapshot(uint64_t afterSequence) {
@@ -93,6 +105,7 @@ class RendererDiagnosticsLogStore {
   std::mutex mutex_;
   std::atomic<uint64_t> sequence_{};
   std::deque<RendererDiagnosticsLogEntry> entries_;
+  RendererDiagnosticsLogCounts counts_;
 };
 
 RendererDiagnosticsLogStore& diagnosticsLogStore() {
@@ -212,6 +225,10 @@ ContainerLogger::~ContainerLogger() { spdlog::drop_all(); }
 
 SpdLogger& ContainerLogger::renderer() { return renderer_logger_; }
 SpdLogger& ContainerLogger::vulkan() { return vulkan_logger_; }
+
+RendererDiagnosticsLogCounts rendererDiagnosticsLogCounts() {
+  return diagnosticsLogStore().counts();
+}
 
 std::optional<RendererDiagnosticsLogSnapshot> rendererDiagnosticsLogs(uint64_t afterSequence) {
   return diagnosticsLogStore().snapshot(afterSequence);

@@ -293,6 +293,9 @@ ruler, undoes the correction, restores a sectioned viewpoint, and exports the
 measurement CSV and BCF view. The output directory contains the checked
 evidence, screenshots, and measured results.
 
+Add `--smoke-only` to check that **Ctrl+Shift+D** opens and refocuses Renderer
+Diagnostics through the native GLFW window and captures its Overview.
+
 On Windows build 26300 at 144 DPI, the MSVC Release check read the selected
 IFC element's `ReviewCheckRating` as `120 min`. It created a 2 m ruler,
 corrected it to 3 m, and confirmed undo and CSV export restored 2 m. The final

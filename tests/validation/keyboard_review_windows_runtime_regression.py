@@ -433,10 +433,18 @@ def main():
     try:
         if args.smoke_only:
             ready = editor.command('wait', frames=3)
+            if args.expected_revision:
+                telemetry = work / 'startup-telemetry.json'
+                editor.command('telemetry', path=str(telemetry))
+                build_info = json.loads(telemetry.read_bytes())['build']
+                revision = build_info['revision']
+                assert revision.startswith(args.expected_revision) and not revision.endswith('-dirty'), build_info
             print(f'Windows window DPI {ready["nativeDpi"]}, editor scale {ready["styleScale"]}', flush=True)
-            editor.keys('Ctrl', 'Shift', 'D')
-            editor.observe('Renderer Diagnostics after native shortcut',
-                lambda state: state if 'Renderer Diagnostics' in state['navWindow'] else None)
+            for attempt in ('open', 'refocus'):
+                editor.keys('Ctrl', 'Shift', 'D')
+                editor.observe(f'Renderer Diagnostics {attempt} after native shortcut',
+                    lambda state: state if state.get('diagnosticsVisible') and
+                        'Renderer Diagnostics' in state['navWindow'] else None)
             editor.capture('diagnostics.png')
         else:
             keyboard_review(editor, work, args.expected_revision)
