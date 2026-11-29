@@ -300,7 +300,8 @@ void recordForwardEditorOverlays(
   (void)recordDeferredDebugOverlayNormalValidationCommands(cmd, inputs);
   (void)recordDeferredDebugOverlaySurfaceNormalCommands(cmd, inputs);
   if (state.wireframeOverlayMode && !presentsBimTechnicalLines(p) &&
-      !recordBimTechnicalOitLines(cmd, p, inputs, overlay.nativeOitSet))
+      !recordDepthTestedWireframeOitOverlay(cmd, p, inputs, wireframe.depthTest,
+                                          overlay.nativeOitSet))
     (void)recordDeferredDebugOverlayWireframeOverlayCommands(cmd, inputs);
 }
 

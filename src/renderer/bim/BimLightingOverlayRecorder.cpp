@@ -956,13 +956,12 @@ bool presentsBimTechnicalLines(const FrameRecordParams &p) {
          p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimDisplayWireframePipeline) != VK_NULL_HANDLE;
 }
 
-bool recordBimTechnicalOitLines(VkCommandBuffer cmd, const FrameRecordParams &p,
-                               const DeferredDebugOverlayRecordInputs &inputs,
-                               VkDescriptorSet oitSet) {
-  const auto &style = p.bim.technicalElevation;
+bool recordDepthTestedWireframeOitOverlay(
+    VkCommandBuffer cmd, const FrameRecordParams &p,
+    const DeferredDebugOverlayRecordInputs &inputs, bool depthTest,
+    VkDescriptorSet oitSet) {
   const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
-  if (oitSet == VK_NULL_HANDLE || p.screenshot.sceneLinear ||
-      !style.enabled || !style.depthTestLines ||
+  if (oitSet == VK_NULL_HANDLE || p.screenshot.sceneLinear || !depthTest ||
       (mode != ui::GBufferViewMode::Lit && mode != ui::GBufferViewMode::Overview) ||
       (p.runtime.activeTechnique == RenderTechniqueId::DeferredRaster &&
        screenReflectionDebugView(p.debug.screenReflections) != 0u)) {

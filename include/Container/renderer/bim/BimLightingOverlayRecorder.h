@@ -175,9 +175,10 @@ void recordBimXrayClashOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,
                                VkExtent2D extent, const DebugOverlayRenderer *debugOverlay);
 
 [[nodiscard]] bool presentsBimTechnicalLines(const FrameRecordParams &p);
-[[nodiscard]] bool recordBimTechnicalOitLines(VkCommandBuffer cmd, const FrameRecordParams &p,
-                                             const DeferredDebugOverlayRecordInputs &inputs,
-                                             VkDescriptorSet oitSet);
+[[nodiscard]] bool recordDepthTestedWireframeOitOverlay(
+    VkCommandBuffer cmd, const FrameRecordParams &p,
+    const DeferredDebugOverlayRecordInputs &inputs, bool depthTest,
+    VkDescriptorSet oitSet);
 void recordBimTechnicalPresentationLines(VkCommandBuffer cmd, const FrameRecordParams &p,
                                         VkExtent2D extent, const DebugOverlayRenderer *debugOverlay);
 

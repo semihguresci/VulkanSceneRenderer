@@ -10,6 +10,9 @@ import re
 import subprocess
 import tempfile
 
+from bim_technical_transparency_runtime_regression import (
+    HEIGHT as ORDERING_HEIGHT, WIDTH as ORDERING_WIDTH, fixture as write_ordering_fixture,
+)
 from display_capture_test_support import emitter_fixture, validation_log_error
 from physics_auxiliary_regression import cube
 
@@ -19,6 +22,10 @@ DEFERRED, FORWARD = "deferred-raster", "forward-raster"
 MODES = ("off", "overlay-depth", "overlay-xray", "overlay-dim", "overlay-wide", "full", "off-again")
 WINDOWS = {"bim": (98, 98, 169, 190), "scene": (231, 97, 296, 190)}
 FILL_PROBES = {"bim": (128, 130), "scene": (277, 158), "blend": (212, 182)}
+# The target wall's internal diagonal crosses each patch. The nearest
+# cover-triangle edge stays more than 30 pixels outside these patches.
+ORDERING_PATCHES = {"clear": (41, 134, 88, 250), "rear": (169, 134, 216, 250),
+                    "front": (297, 134, 344, 250), "opaque": (425, 134, 472, 250)}
 
 
 def require(condition, message):
@@ -62,6 +69,12 @@ def write_fixtures(output):
 
 def phase_plan(kind):
     clear_selection = {"viewportPointer": {"action": "select", "pixel": [4, 4]}}
+    if kind == "ordering":
+        return ((4, DEFERRED, "off", 1, {"orthographic": True}),
+                (8, DEFERRED, "overlay-depth", 6, {}),
+                (12, FORWARD, "retained", 10, {"technique": FORWARD, "wireframe": None}),
+                (16, FORWARD, "off", 14, {}), (20, FORWARD, "overlay-depth", 18, {}),
+                (24, DEFERRED, "restored", 22, {"technique": DEFERRED, "wireframe": None}))
     if kind.startswith("diagnostics-"):
         return ((4, DEFERRED, "off", 1, clear_selection), (6, DEFERRED, "vertices", 5, {}),
                 (8, DEFERRED, "normals", 7, {}),
@@ -95,6 +108,8 @@ def write_sequence(path, phases, kind):
     control = "editorDiagnostics" if diagnostics else "wireframe"
     for _, _, mode, event_frame, options in phases:
         settings = {"vertices": mode == "vertices", "normalValidation": mode == "normals"} if diagnostics else wireframe(mode)
+        if kind == "ordering":
+            settings.update(color=[1., .04, .92], lineWidth=2.)
         event = {"frame": event_frame, control: settings, **options}
         if event[control] is None:
             del event[control]
@@ -108,16 +123,26 @@ def capture(renderer, folder, gltf, bim, kind, report):
     phases = phase_plan(kind)
     extension = "exr" if kind.endswith("exr") else "png"
     msaa = 4 if kind == "diagnostics-png" else 1
+    extent = (ORDERING_WIDTH, ORDERING_HEIGHT) if kind == "ordering" else (WIDTH, HEIGHT)
+    position, target = ("0", "1.675", "8"), ("0", "1.675", "0")
+    light = ["--sky-horizon", ".15", ".15", ".15", "--tone-map", "neutral",
+             "--directional-intensity", "4", "--directional-direction", "-.2", "-.25", "-1",
+             "--environment-intensity", ".5", "--bounce-intensity", ".25"]
+    if kind != "ordering":
+        position, target = ("0", "0", "8"), ("0", "0", "0")
+        light = ["--sky-horizon", "0", "0", "0", "--tone-map", "reinhard",
+                 "--directional-intensity", "2", "--directional-direction", "-.3", "-.2", "-1",
+                 "--environment-intensity", "0", "--bounce-intensity", ".2"]
     sequence, final, log = folder / f"{kind}.json", folder / f"{kind}.{extension}", folder / f"{kind}.log"
     write_sequence(sequence, phases, kind)
-    command = [str(renderer), "--model", str(gltf), "--bim-model", str(bim), "--import-scale", "1", "--hidden",
-               "--validation", "--width", str(WIDTH), "--height", str(HEIGHT), "--msaa", str(msaa), "--no-bloom", "--no-ray-query",
-               "--no-ddgi", "--render-technique", DEFERRED, "--display-mode", "lit", "--camera-position", "0", "0", "8",
-               "--camera-target", "0", "0", "0", "--camera-fov", "45", "--sky", "plain", "--sky-horizon", "0", "0", "0",
-               "--exposure", "1", "--tone-map", "reinhard", "--directional-intensity", "2", "--directional-direction",
-               "-.3", "-.2", "-1", "--environment-intensity", "0", "--bounce-intensity", ".2", "--fixed-dt", ".016666667",
-               "--screenshot-viewport", "--capture-sequence", str(sequence), "--screenshot", str(final),
-               "--taa" if kind == "taa" else "--no-taa"]
+    command = [str(renderer), "--model", str(gltf or bim)]
+    if gltf:
+        command += ["--bim-model", str(bim)]
+    command += ["--import-scale", "1", "--hidden", "--validation", "--width", str(extent[0]), "--height", str(extent[1]),
+                "--msaa", str(msaa), "--no-bloom", "--no-ray-query", "--no-ddgi", "--render-technique", DEFERRED,
+                "--display-mode", "lit", "--camera-position", *position, "--camera-target", *target, "--camera-fov", "45",
+                "--sky", "plain", "--exposure", "1", *light, "--fixed-dt", ".016666667", "--screenshot-viewport",
+                "--capture-sequence", str(sequence), "--screenshot", str(final), "--taa" if kind == "taa" else "--no-taa"]
     row = {"lane": kind, "command": command, "log": str(log), "captures": []}
     report["runs"].append(row)
     if report["generateOnly"]:
@@ -144,24 +169,33 @@ def capture(renderer, folder, gltf, bim, kind, report):
         metadata = json.loads(Path(f"{image}.capture.json").read_bytes())
         require(state["validationEnabled"] and state["technique"] == technique and
                 state["scene"]["auxiliaryObjectCount"] >= 2 and Path(state["scene"]["auxiliary"]).resolve() == bim and
-                (metadata["width"], metadata["height"], metadata["includesUi"]) == (WIDTH, HEIGHT, False),
+                (metadata["width"], metadata["height"], metadata["includesUi"]) == (*extent, False),
                 f"Incorrect capture state for {image}")
         require(msaa not in state["supportedMsaaSamples"] or state["msaaSamples"] == msaa,
                 f"Incorrect sample count for {image}")
         camera = state["camera"]["unjitteredViewProjColumns"]
         require(row.setdefault("camera", camera) == camera, f"Camera changed in {image}")
         passes = sorted(item["name"] for item in state["passes"] if item["active"])
+        if kind == "ordering":
+            require([column[3] for column in camera] == [0, 0, 0, 1] and abs(camera[0][0] - .625) < 1e-5
+                    and abs(camera[1][1] - 5 / 6) < 1e-5 and not state["taa"]["enabled"]
+                    and abs(camera[3][1] + 1.675 * 5 / 6) < 1e-5 and abs(camera[3][0]) < 1e-5,
+                    f"Unexpected orthographic wireframe ordering camera in {image}")
+            require(metadata["displayMode"] == 0 and state["scene"]["auxiliaryObjectCount"] >= 13,
+                    f"Incomplete BIM ordering fixture or wrong display mode in {image}")
+            require(not state["oit"]["overflowed"] and {"OitClear", "OitResolve"} <= set(passes),
+                    f"Missing or overflowed transparency in {image}")
         if extension == "exr":
             require(metadata["source"] == "raster-scene-composite" and metadata["colorSpace"] == "linear-sRGB" and
                     not metadata["exposureApplied"] and not metadata["toneMappingApplied"], f"Invalid EXR metadata in {image}")
             bgr = cv2.imdecode(np.frombuffer(image.read_bytes(), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
-            require(bgr is not None and bgr.shape == (HEIGHT, WIDTH, 3) and bgr.dtype == np.float32 and
+            require(bgr is not None and bgr.shape == (extent[1], extent[0], 3) and bgr.dtype == np.float32 and
                     np.isfinite(bgr).all(), f"Invalid radiance in {image}")
             pixels = bgr[:, :, ::-1]
         else:
             require(metadata["source"] == "viewport", f"Invalid viewport PNG metadata in {image}")
             with Image.open(image) as png:
-                require(png.size == (WIDTH, HEIGHT) and png.format == "PNG", f"Invalid PNG {image}")
+                require(png.size == extent and png.format == "PNG", f"Invalid PNG {image}")
                 pixels = np.asarray(png.convert("RGB"), dtype=np.int16)
         images[technique][mode] = pixels
         item = {"frame": frame, "technique": technique, "mode": mode, "image": str(image), "passes": passes,
@@ -270,13 +304,40 @@ def inspect_diagnostics(images, records, *, scene_linear):
                     f"Missing scene/BIM {mode} diagnostics in {technique}: {counts}")
 
 
+def inspect_ordering(images, records):
+    import numpy as np
+
+    errors = []
+    for technique, modes in ((DEFERRED, ("overlay-depth", "restored")), (FORWARD, ("retained", "overlay-depth"))):
+        before = images[technique]["off"]
+        for mode in modes:
+            delta = images[technique][mode] - before
+            zones = {}
+            for zone, (x0, y0, x1, y1) in ORDERING_PATCHES.items():
+                patch = delta[y0:y1, x0:x1]
+                magenta = np.minimum(patch[..., 0] - patch[..., 1], patch[..., 2] - patch[..., 1])
+                zones[zone] = {"visiblePixels": int(np.count_nonzero(magenta > 8)),
+                               "maxAbsoluteDelta": int(np.max(np.abs(patch)))}
+            records[technique][mode]["orderingPixels"] = zones
+            clear = zones["clear"]["visiblePixels"]
+            if (clear <= 30 or zones["rear"]["visiblePixels"] < .65 * clear or
+                    zones["front"]["visiblePixels"] >= .1 * clear or zones["opaque"]["maxAbsoluteDelta"] > 1):
+                errors.append(f"{technique} {mode}: wireframe depth ordering failed: {zones}")
+        first, repeated = modes
+        if records[technique][first]["orderingPixels"] != records[technique][repeated]["orderingPixels"]:
+            errors.append(f"{technique}: retained wireframe settings changed the contour pixels")
+    require(not errors, "\n".join(errors))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--managed-output", action="store_true")
     parser.add_argument("--generate-only", action="store_true")
-    parser.add_argument("--expect-missing-forward", action="store_true", help="check an instrumented pre-fix runtime")
+    focused = parser.add_mutually_exclusive_group()
+    focused.add_argument("--expect-missing-forward", action="store_true", help="check an instrumented pre-fix runtime")
+    focused.add_argument("--ordering-only", action="store_true", help="run only the transparent wireframe ordering case")
     args = parser.parse_args()
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
         print("SKIP: set CONTAINER_RUN_GPU_BIM_FLOOR_PLAN=1 to run GPU captures")
@@ -289,16 +350,25 @@ def main():
         print(f"Captures: {output}", flush=True)
     else:
         output.mkdir(parents=True)
-    gltf, bim = write_fixtures(output)
+    if not args.ordering_only:
+        gltf, bim = write_fixtures(output)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
     report = {"passed": False, "generateOnly": args.generate_only, "expectedMissingForward": args.expect_missing_forward,
               "executableSha256": None if args.generate_only else hashlib.sha256(renderer.read_bytes()).hexdigest(), "runs": []}
     try:
-        lanes = ["png", "exr", "taa"]
-        if not args.expect_missing_forward:
-            lanes += ["diagnostics-png", "diagnostics-exr"]
+        if args.ordering_only:
+            lanes = ["ordering"]
+        else:
+            lanes = ["png", "exr", "taa"]
+            if not args.expect_missing_forward:
+                lanes += ["diagnostics-png", "diagnostics-exr", "ordering"]
         for kind in lanes:
-            images, records = capture(renderer, output, gltf, bim, kind, report)
+            if kind == "ordering":
+                ordering_model = output / "wireframe-four-zones.bim"
+                write_ordering_fixture(ordering_model)
+                images, records = capture(renderer, output, None, ordering_model, kind, report)
+            else:
+                images, records = capture(renderer, output, gltf, bim, kind, report)
             if args.generate_only:
                 continue
             if kind == "png":
@@ -307,6 +377,8 @@ def main():
                 inspect_exr(images, records)
             elif kind == "taa":
                 inspect_taa(images, records, args.expect_missing_forward)
+            elif kind == "ordering":
+                inspect_ordering(images, records)
             else:
                 inspect_diagnostics(images, records, scene_linear=kind.endswith("exr"))
             print(f"{kind}: Forward and Deferred overlay behavior verified", flush=True)
