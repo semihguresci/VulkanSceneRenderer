@@ -18,6 +18,7 @@ namespace {
 using util::DerivedAssetCacheStatus;
 
 constexpr uint32_t kBimDerivedVersion = 1;
+constexpr uint32_t kFloorPlanAlgorithmVersion = 2;
 constexpr size_t kMaximumPayload = 128u * 1024u * 1024u;
 
 void require(bool valid) {
@@ -116,6 +117,7 @@ std::string sourceKey(const BimManager::PreparedScene &prepared,
   Writer key;
   key.text("bim-derived");
   key.integer(kBimDerivedVersion);
+  key.integer(kFloorPlanAlgorithmVersion);
   key.integer(generateGeometryLods);
   key.text(util::FingerprintFileContent(sourcePath, stop).digest);
   if (sourcePath != prepared.assetPath) {
