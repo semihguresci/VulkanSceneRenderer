@@ -60,10 +60,13 @@ void AppendMeasurementSurfaceTriangles(
     std::span<const uint32_t> indices, uint32_t drawFirstIndex, uint32_t indexCount,
     uint32_t sourceFirstIndex, const glm::dmat4 &worldFromLocal,
     std::span<const uint32_t> sourceIndices,
-    std::span<const uint32_t> topologyVertexIds) {
+    std::span<const uint32_t> topologyVertexIds, uint32_t rawDrawIndex) {
   VisitMeasurementSurfaceTriangles(vertices, indices, drawFirstIndex, indexCount,
       sourceFirstIndex, worldFromLocal, sourceIndices,
-      [&](const MeasurementSurfaceTriangle &triangle) { triangles.push_back(triangle); },
+      [&](MeasurementSurfaceTriangle triangle) {
+        triangle.rawDrawIndex = rawDrawIndex;
+        triangles.push_back(triangle);
+      },
       topologyVertexIds);
 }
 
@@ -531,10 +534,12 @@ std::optional<MeasurementSourceFace> ReadMeasurementSourceFace(
     std::span<const container::geometry::Vertex> posedVertices,
     std::span<const uint32_t> posedIndices, size_t posedFirstIndex,
     const glm::dmat4 &worldFromLocal) {
-  if (sourceFirstIndex >= sourceIndices.size() || sourceIndices.size() - sourceFirstIndex < 3 ||
+  if (sourceFirstIndex > std::numeric_limits<uint32_t>::max() || sourceFirstIndex >= sourceIndices.size() ||
+      sourceIndices.size() - sourceFirstIndex < 3 ||
       posedFirstIndex >= posedIndices.size() || posedIndices.size() - posedFirstIndex < 3)
     return std::nullopt;
   MeasurementSourceFace face{};
+  face.sourceFirstIndex = static_cast<uint32_t>(sourceFirstIndex);
   std::array<glm::dvec3, 3> posedPositions;
   for (size_t corner = 0; corner < face.localPositions.size(); ++corner) {
     const uint32_t source = sourceIndices[sourceFirstIndex + corner];

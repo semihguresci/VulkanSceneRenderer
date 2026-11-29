@@ -157,6 +157,14 @@ struct MeasurementCandidate {
 using SurfaceSelectionOperation = container::renderer::MeasurementSurfaceOperation;
 enum class SurfaceSelectionAction { Grow, Shrink, Clear, Undo, ApplyBox, FitBox, MeasureBox };
 
+struct SurfaceMeasurementAnnotationRequest {
+  container::util::ReviewMeasurementKind kind{};
+  container::util::ReviewMeasurementPlane plane{};
+  container::util::ReviewMeasurementDisplayUnit displayUnit{};
+  std::optional<double> declaredScale;
+  std::optional<uint32_t> replaceId;
+};
+
 struct SurfaceSelectionControls {
   container::renderer::MeasurementSurfacePickMode mode{
       container::renderer::MeasurementSurfacePickMode::Triangle};
@@ -1151,6 +1159,9 @@ public:
   [[nodiscard]] bool measurementSelectsSurfaces() const;
   [[nodiscard]] const SurfaceSelectionControls &surfaceSelectionControls() const;
   [[nodiscard]] std::optional<SurfaceSelectionAction> consumeSurfaceSelectionAction();
+  [[nodiscard]] std::optional<SurfaceMeasurementAnnotationRequest> consumeSurfaceAnnotationRequest();
+  [[nodiscard]] std::optional<uint32_t> consumeSurfaceAnnotationSelectionRequest();
+  void cancelSurfaceAnnotationRebind();
   void setSurfaceSelectionSummary(SurfaceSelectionSummary summary);
   void setMeasurementRegionBox(container::renderer::MeasurementRegionBox box);
   void setMeasurementBoxResult(MeasurementBoxSummary summary);
@@ -1179,6 +1190,9 @@ public:
   void cancelMeasurement();
   void resetMeasurements(bool keepAnnotations = false);
   [[nodiscard]] std::vector<container::util::ReviewMeasurement> measurementAnnotations() const;
+  [[nodiscard]] const container::util::ReviewMeasurement* measurementAnnotation(uint32_t id) const;
+  bool appendMeasurementAnnotation(container::util::ReviewMeasurement record,
+                                  std::optional<uint32_t> replaceId = {});
   void restoreMeasurementAnnotations(std::span<const container::util::ReviewMeasurement> records);
   void updateMeasurementAnnotationObservations(std::span<const container::util::ReviewMeasurement> records);
   [[nodiscard]] uint64_t measurementAnnotationRevision() const { return measurementAnnotationRevision_; }
@@ -1740,11 +1754,15 @@ private:
   void clearMeasurementDraft();
   void editSavedMeasurement(size_t index);
   void drawMeasurementAnnotations();
+  void saveMeasurementAnnotation(container::util::ReviewMeasurement record,
+                                 std::optional<size_t> replacement = std::nullopt);
   void rememberMeasurementAnnotationEdit();
   void stepMeasurementAnnotationHistory(bool redo);
   [[nodiscard]] bool canFinishMeasurement() const;
   void drawMeasurementAnchors();
   void drawSurfaceSelectionControls(bool active);
+  void beginSurfaceAnnotationRebind(const container::util::ReviewMeasurement& record);
+  void drawSurfaceAnnotationButton(container::util::ReviewMeasurementKind kind, const char* label);
   void drawSurfaceAreaValues(const container::renderer::MeasurementScale &scale);
   void drawSurfaceVolumeValues(const container::renderer::MeasurementScale &scale);
   void drawMeasurementSolidValues(std::span<const SurfaceSolidVolumeSummary> solids,
@@ -1753,6 +1771,10 @@ private:
   void drawMeasurementBoxResult();
   [[nodiscard]] bool showsMeasurementBoxPreview() const;
   void drawPlanarAreaControls(bool active);
+  void editPlanarAreaAnnotation(size_t index);
+  bool savePlanarAreaAnnotation();
+  [[nodiscard]] bool planarAreaNeedsRebind() const;
+  [[nodiscard]] bool hasPlanarAreaDraft() const;
   void drawPlanarAreaOverlay(const GuiPanelBounds &clipBounds,
                              const glm::dmat4 &viewProjection, bool active) const;
   void drawMeasurementSnapControls(MeasurementMode mode);
@@ -1817,6 +1839,11 @@ private:
     size_t activeLoop{};
     container::renderer::MeasurementAreaPlane plane{
         container::renderer::MeasurementAreaPlane::AsDrawn};
+  };
+
+  struct PlanarAreaDraftSnapshot {
+    PlanarMeasurementOutline outline;
+    std::vector<PlanarMeasurementOutline> history;
   };
 
   struct SavedMeasurement {
@@ -2176,10 +2203,14 @@ private:
   std::optional<MeasurementBoxSummary> measurementBoxSummary_{};
   bool measurementBoxResultStale_{};
   std::optional<SurfaceSelectionAction> surfaceSelectionAction_{};
+  std::optional<SurfaceMeasurementAnnotationRequest> surfaceAnnotationRequest_;
+  std::optional<uint32_t> surfaceAnnotationRebindId_;
+  std::optional<uint32_t> surfaceAnnotationSelectionRequest_;
   container::renderer::MeasurementAreaPlane surfaceProjection_{
       container::renderer::MeasurementAreaPlane::AsDrawn};
   PlanarMeasurementOutline planarOutline_{};
   std::vector<PlanarMeasurementOutline> planarHistory_;
+  std::optional<PlanarAreaDraftSnapshot> planarAreaBeforeAnnotationEdit_{};
   std::optional<size_t> planarSelectedVertex_{};
   std::optional<size_t> planarMovingVertex_{};
   glm::dvec3 planarNumericAppend_{0.0};

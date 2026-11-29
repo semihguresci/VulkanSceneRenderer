@@ -239,9 +239,9 @@ TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   writeFileAtomically(manifest, "{\"version\":1," + bytes.substr(1));
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
   auto future = bytes;
-  const auto version = future.find("\"version\": 2");
+  const auto version = future.find("\"version\": 3");
   ASSERT_NE(version, std::string::npos);
-  future[version + std::string_view("\"version\": ").size()] = '3';
+  future[version + std::string_view("\"version\": ").size()] = '4';
   writeFileAtomically(manifest, future);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
 }
@@ -283,7 +283,7 @@ TEST_F(ReviewProjectTest, OpensVersionOneAsAProjectWithoutMeasurements) {
   const auto field = legacy.find(measurements);
   ASSERT_NE(field, std::string::npos);
   legacy.erase(field, measurements.size());
-  const auto version = legacy.find("\"version\": 2");
+  const auto version = legacy.find("\"version\": 3");
   ASSERT_NE(version, std::string::npos);
   legacy[version + std::string_view("\"version\": ").size()] = '1';
   writeFileAtomically(manifest, legacy);
@@ -415,6 +415,146 @@ TEST_F(ReviewProjectTest, RejectsInvalidMeasurementWritesAndProtectsReferencedCs
   writeFileAtomically(table, "existing review artifact");
   EXPECT_THROW(SaveReviewMeasurementsCsv(table, project), std::invalid_argument);
   EXPECT_EQ(ReadText(table), "existing review artifact");
+}
+
+ReviewMeasurement PlanarOutline() {
+  ReviewMeasurement area{.id = 18, .name = "Courtyard with an opening", .kind = ReviewMeasurementKind::PlanarArea,
+      .canonicalUnit = ReviewMeasurementCanonicalUnit::SquareMeters, .canonicalValue = 11.0,
+      .calibrationStatus = ReviewMeasurementCalibrationStatus::Known, .metersPerRendererUnit = 1.0,
+      .status = ReviewMeasurementStatus::Verified, .loopVertexCounts = {4, 4}, .plane = ReviewMeasurementPlane::XZ};
+  constexpr std::array<ReviewMeasurementPoint, 8> vertices{{
+      {0, 0, 0}, {4, 0, 0}, {4, 0, 3}, {0, 0, 3}, {1, 0, 1}, {2, 0, 1}, {2, 0, 2}, {1, 0, 2}}};
+  for (const auto &vertex : vertices)
+    area.anchors.push_back({.worldPosition = vertex, .status = ReviewMeasurementStatus::Verified});
+  return area;
+}
+
+ReviewMeasurement MeshQuantity(const ReviewProject &project, ReviewMeasurementKind kind) {
+  const bool volume = kind == ReviewMeasurementKind::SolidVolume || kind == ReviewMeasurementKind::RegionVolume;
+  auto quantity = VerifiedRuler(project.sources[0], 31, 1.0);
+  quantity.kind = kind;
+  quantity.name = "Selected material faces";
+  quantity.canonicalValue = volume ? 6.0 : 2.75;
+  quantity.canonicalUnit = volume ? ReviewMeasurementCanonicalUnit::CubicMeters : ReviewMeasurementCanonicalUnit::SquareMeters;
+  quantity.horizontalDistance.reset();
+  quantity.elevationDelta.reset();
+  quantity.anchors.back() = GeometryAnchor(project.sources[1], 1.0, 4.0);
+  return quantity;
+}
+
+TEST_F(ReviewProjectTest, OpensVersionTwoMeasurementsWithNoShapeDefinition) {
+  auto project = Project();
+  project.measurements.push_back(VerifiedRuler(project.sources.front(), 10, 1.0));
+  auto area = PlanarOutline();
+  area.loopVertexCounts.clear();
+  area.plane = ReviewMeasurementPlane::AsDrawn;
+  area.status = ReviewMeasurementStatus::Unverified;
+  project.measurements.push_back(area);
+  SaveReviewProject(manifest, project);
+  auto legacy = ReadText(manifest);
+  for (const std::string_view field : {"      \"loopVertexCounts\": [],\n", "      \"plane\": \"asDrawn\",\n",
+                                       "      \"regionBox\": null,\n"}) {
+    auto position = legacy.find(field);
+    ASSERT_NE(position, std::string::npos);
+    while (position != std::string::npos) {
+      legacy.erase(position, field.size());
+      position = legacy.find(field, position);
+    }
+  }
+  const auto status = legacy.find("\"status\": \"unverified\"");
+  ASSERT_NE(status, std::string::npos);
+  legacy.erase(status + std::string_view("\"status\": \"").size(), 2);
+  const auto version = legacy.find("\"version\": 3");
+  ASSERT_NE(version, std::string::npos);
+  legacy[version + std::string_view("\"version\": ").size()] = '2';
+  writeFileAtomically(manifest, legacy);
+
+  const auto reopened = LoadReviewProject(manifest);
+  ASSERT_EQ(reopened.measurements.size(), 2u);
+  EXPECT_EQ(reopened.measurements[0].kind, ReviewMeasurementKind::TwoPoint);
+  EXPECT_EQ(reopened.measurements[0].status, ReviewMeasurementStatus::Verified);
+  EXPECT_EQ(reopened.measurements[1].kind, ReviewMeasurementKind::PlanarArea);
+  EXPECT_EQ(reopened.measurements[1].status, ReviewMeasurementStatus::Unverified);
+  EXPECT_EQ(reopened.measurements[1].canonicalValue, 11.0);
+  EXPECT_TRUE(reopened.measurements[1].loopVertexCounts.empty());
+  EXPECT_NO_THROW(SaveReviewProject(manifest, reopened));
+}
+
+TEST_F(ReviewProjectTest, RoundTripsPlanarLoopsProjectedSurfaceAndOrientedRegionProvenance) {
+  auto project = Project();
+  project.measurements.push_back(PlanarOutline());
+  auto surface = MeshQuantity(project, ReviewMeasurementKind::SurfaceArea);
+  surface.plane = ReviewMeasurementPlane::XY;
+  project.measurements.push_back(surface);
+  auto region = MeshQuantity(project, ReviewMeasurementKind::RegionVolume);
+  region.id = 32;
+  region.regionBox = ReviewMeasurementRegionBox{.center = {9.125, 2.75, -3.125},
+      .rotationDegrees = {14.5, -30.25, 75.5}, .dimensions = {2, 3, 5}};
+  region.status = ReviewMeasurementStatus::SourceChanged;
+  region.anchors.back().status = ReviewMeasurementStatus::SourceChanged;
+  project.measurements.push_back(region);
+  SaveReviewProject(manifest, project);
+  const auto saved = LoadReviewProject(manifest);
+  ASSERT_EQ(saved.measurements.size(), 3u);
+  EXPECT_EQ(saved.measurements[0].loopVertexCounts, (std::vector<uint32_t>{4, 4}));
+  EXPECT_EQ(saved.measurements[0].plane, ReviewMeasurementPlane::XZ);
+  EXPECT_EQ(saved.measurements[0].anchors[4].worldPosition, (ReviewMeasurementPoint{1, 0, 1}));
+  EXPECT_EQ(saved.measurements[0].canonicalValue, 11.0);
+  EXPECT_EQ(saved.measurements[1].plane, ReviewMeasurementPlane::XY);
+  ASSERT_TRUE(saved.measurements[1].anchors[1].source);
+  EXPECT_EQ(saved.measurements[1].anchors[1].source->object.sourceKey, "bim");
+  EXPECT_EQ(saved.measurements[2].regionBox, region.regionBox);
+  EXPECT_EQ(saved.measurements[2].canonicalValue, 6.0);
+  EXPECT_EQ(saved.measurements[2].status, ReviewMeasurementStatus::SourceChanged);
+  const auto csv = ExportReviewMeasurementsCsv(saved.measurements);
+  EXPECT_NE(csv.find("plane,loop_vertex_counts_json,region_box_json"), std::string::npos);
+  EXPECT_NE(csv.find(",\"xz\",\"[4,4]\",\r\n"), std::string::npos);
+  EXPECT_NE(csv.find(",\"xy\",,\r\n"), std::string::npos);
+  EXPECT_NE(csv.find("\"\"center\"\":[9.125,2.75,-3.125]"), std::string::npos);
+  EXPECT_NE(csv.find("\"\"dimensions\"\":[2.0,3.0,5.0]"), std::string::npos);
+  EXPECT_NE(csv.find("\"\"rotationDegrees\"\":[14.5,-30.25,75.5]"), std::string::npos);
+}
+
+TEST_F(ReviewProjectTest, RejectsInvalidLoopPartitionsAndFaceCountsBeforePublishing) {
+  auto project = Project();
+  project.measurements = {PlanarOutline()};
+  SaveReviewProject(manifest, project);
+  const auto original = ReadText(manifest);
+  for (const auto &badPartition : {std::vector<uint32_t>{}, {2, 6}, {4, 3}, {4, 5},
+                                  {4, std::numeric_limits<uint32_t>::max()}}) {
+    project.measurements.front().loopVertexCounts = badPartition;
+    EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  }
+  auto &measurement = project.measurements.front();
+  measurement.anchors.resize(kMaxReviewMeasurementPlanarVertices + 1);
+  measurement.loopVertexCounts = {static_cast<uint32_t>(measurement.anchors.size())};
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  measurement = MeshQuantity(project, ReviewMeasurementKind::SolidVolume);
+  measurement.anchors.resize(kMaxReviewMeasurementMeshFaces + 1);
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  measurement = MeshQuantity(project, ReviewMeasurementKind::SurfaceArea);
+  measurement.anchors.back().source.reset();
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  EXPECT_EQ(ReadText(manifest), original);
+}
+
+TEST_F(ReviewProjectTest, RejectsMissingDegenerateAndInapplicableBoxes) {
+  auto project = Project();
+  project.measurements = {MeshQuantity(project, ReviewMeasurementKind::RegionArea)};
+  auto &measurement = project.measurements.front();
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  measurement.regionBox = ReviewMeasurementRegionBox{};
+  EXPECT_NO_THROW(SaveReviewProject(manifest, project));
+  measurement.regionBox->dimensions[0] = 0;
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  measurement.regionBox = ReviewMeasurementRegionBox{};
+  measurement.regionBox->rotationDegrees[1] = std::numeric_limits<double>::infinity();
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  measurement.regionBox = ReviewMeasurementRegionBox{};
+  measurement.plane = ReviewMeasurementPlane::XY;
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  measurement.kind = ReviewMeasurementKind::SurfaceArea;
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
 }
 
 }  // namespace

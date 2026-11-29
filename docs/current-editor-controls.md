@@ -181,7 +181,7 @@ before computing directions. To revise an angle, select an anchor and choose
 
 ### Save and share measurement annotations
 
-Select a ruler or angle in **Measurements** to name it, change its visibility,
+Select an annotation in **Measurements** to name it, change its visibility,
 edit its anchors, or delete it. Use the annotation undo and redo controls to
 recover edits. Visible annotations show their names and unit-labelled values in
 the viewport. **File → Save Project** stores annotations with their source
@@ -195,7 +195,22 @@ current geometry. Bounds snaps retain their captured coordinates and show
 **Unverified**. Coordinates entered directly use the project's renderer frame.
 
 Export the measurement table from the **Measurements** dock for a CSV with
-units, canonical values, verification status, and source and anchor provenance.
+units, canonical values, verification status, source faces, outline loop
+counts, projection, and box settings.
+
+Use **Save area annotation** after closing the outer planar loop and all holes.
+**Edit saved outline** restores the loops, projection, and calibration for
+editing. In **Surface selection**, use **Annotate surface area**,
+**Annotate projected area**, or **Annotate material volume** to save a quantity
+from the current faces. After **Measure inside box**, save its area or volume
+with the corresponding annotation button. Box annotations store the center,
+rotation, and full dimensions in the project's renderer frame.
+
+**Re-anchor selection** restores verified faces for editing. For a changed or
+missing source, select replacement faces and choose **Update annotation**.
+The viewport shows the retained geometry and its status while a replacement
+is pending. A planar outline supports up to 4,096 vertices, and each saved mesh
+quantity supports up to 16,384 source faces.
 
 ### Select source surfaces
 
