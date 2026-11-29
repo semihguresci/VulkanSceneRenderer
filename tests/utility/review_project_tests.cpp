@@ -178,16 +178,17 @@ TEST_F(ReviewProjectTest, PinsExternalGltfResourcesAndKeepsAuthoredSelectionIden
   EXPECT_EQ(loaded.selection->gltfScene, 3u);
   EXPECT_EQ(loaded.selection->fingerprint, ReviewProjectSourceRevision(loaded.sources[0]));
 
+  const auto canonicalDependency = fs::canonical(dependency);
   fs::remove(dependency);
   const auto missing = InspectReviewProjectSource(loaded.sources[0]);
   EXPECT_EQ(missing.status, ReviewProjectSourceStatus::Missing);
   EXPECT_EQ(missing.fingerprint, source.fingerprint);
-  EXPECT_EQ(missing.problemPath, dependency);
+  EXPECT_EQ(missing.problemPath, canonicalDependency);
   writeFileAtomically(dependency, "edited payload");
   const auto changed = InspectReviewProjectSource(loaded.sources[0]);
   EXPECT_EQ(changed.status, ReviewProjectSourceStatus::Changed);
   EXPECT_EQ(changed.fingerprint, source.fingerprint);
-  EXPECT_EQ(changed.problemPath, dependency);
+  EXPECT_EQ(changed.problemPath, canonicalDependency);
   source.dependencies[1].fingerprint = FingerprintFileContent(dependency);
   EXPECT_NE(ReviewProjectSourceRevision(source), revision);
 }

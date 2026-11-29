@@ -474,7 +474,7 @@ void RendererFrontend::saveReviewProject(const std::filesystem::path& path) {
   reviewProject_->path = std::filesystem::absolute(path).lexically_normal();
   reviewProject_->unresolvedSelection = preserveUnresolvedSelection;
   reviewProject_->refreshAnnotations();
-  reviewProject_->diagnostic = "Saved review project. Source model files were left intact.";
+  reviewProject_->diagnostic = "Saved review project.";
 }
 
 void RendererFrontend::publishReviewProjectUi() {
