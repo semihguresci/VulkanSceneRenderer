@@ -19,6 +19,15 @@ struct MeasurementSurfaceTriangle {
   std::array<glm::dvec3, 3> worldPositions{};
 };
 
+// An exact selected triangle with this occurrence's canonical topology IDs,
+// including any unambiguous seam repair. Edge i joins corners i and (i+1)%3.
+struct MeasurementSelectedSurfaceFace {
+  uint32_t id{};
+  std::array<glm::dvec3, 3> worldPositions{};
+  std::array<size_t, 3> vertexIds{};
+  std::array<size_t, 3> edgeIds{};
+};
+
 enum class MeasurementSurfacePickMode { Triangle, Patch, Shell };
 enum class MeasurementSurfaceFilter { All, OpenOnly, ClosedOnly };
 
@@ -62,6 +71,8 @@ public:
                                            double creaseDegrees) const;
   [[nodiscard]] std::vector<uint32_t> shrink(std::span<const uint32_t> faces) const;
   [[nodiscard]] MeasurementSurfaceReport analyze(std::span<const uint32_t> faces) const;
+  [[nodiscard]] std::vector<MeasurementSelectedSurfaceFace>
+  selectedTopologyFaces(std::span<const uint32_t> faces) const;
 
 private:
   enum class ComponentKind : uint8_t { Closed, Open, NonManifold };

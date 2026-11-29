@@ -1,4 +1,5 @@
 #include "Container/renderer/bim/MeasurementSurfaceTopology.h"
+#include "MeasurementDisjointSets.h"
 
 #include <glm/geometric.hpp>
 
@@ -7,7 +8,6 @@
 #include <functional>
 #include <limits>
 #include <numbers>
-#include <numeric>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -17,39 +17,7 @@ namespace {
 
 constexpr double kNormalTolerance = 64.0 * std::numeric_limits<double>::epsilon();
 
-class DisjointSets {
-public:
-  explicit DisjointSets(size_t count) : parent_(count), rank_(count) {
-    std::iota(parent_.begin(), parent_.end(), size_t{0});
-  }
-
-  size_t find(size_t node) {
-    while (parent_[node] != node) {
-      parent_[node] = parent_[parent_[node]];
-      node = parent_[node];
-    }
-    return node;
-  }
-
-  void join(size_t a, size_t b) {
-    a = find(a);
-    b = find(b);
-    if (a == b) {
-      return;
-    }
-    if (rank_[a] < rank_[b]) {
-      std::swap(a, b);
-    }
-    parent_[b] = a;
-    if (rank_[a] == rank_[b]) {
-      ++rank_[a];
-    }
-  }
-
-private:
-  std::vector<size_t> parent_;
-  std::vector<uint8_t> rank_;
-};
+using detail::MeasurementDisjointSets;
 
 struct IndexedEdgeUse {
   std::array<size_t, 2> vertices;
@@ -199,7 +167,7 @@ std::vector<double> BoundaryLoopLengths(std::span<const BoundaryEdge> edges) {
     }
   }
   std::ranges::sort(uses, {}, &Use::key);
-  DisjointSets edgeSets(edges.size());
+  MeasurementDisjointSets edgeSets(edges.size());
   std::vector<bool> branched(edges.size());
   for (size_t first = 0; first < uses.size();) {
     size_t end = first + 1;
@@ -278,7 +246,7 @@ MeasurementSurfaceTopology::MeasurementSurfaceTopology(
     return std::tie(a.vertices, a.face, a.corner) < std::tie(b.vertices, b.face, b.corner);
   });
 
-  DisjointSets sourceSets(triangles_.size());
+  MeasurementDisjointSets sourceSets(triangles_.size());
   std::vector<IndexedEdge> indexedEdges;
   for (size_t firstUse = 0; firstUse < uses.size();) {
     size_t end = firstUse + 1;
@@ -295,7 +263,7 @@ MeasurementSurfaceTopology::MeasurementSurfaceTopology(
     sourceComponents_[face] = sourceSets.find(face);
   }
 
-  DisjointSets vertexSets(indexedVertices.size());
+  MeasurementDisjointSets vertexSets(indexedVertices.size());
   std::vector<GeometricEdge> geometricEdges;
   geometricEdges.reserve(indexedEdges.size());
   for (size_t edge = 0; edge < indexedEdges.size(); ++edge) {
@@ -383,6 +351,25 @@ std::optional<size_t> MeasurementSurfaceTopology::faceIndex(uint32_t id) const {
 const MeasurementSurfaceTriangle *MeasurementSurfaceTopology::triangle(uint32_t id) const {
   const auto index = faceIndex(id);
   return index ? &triangles_[*index] : nullptr;
+}
+
+std::vector<MeasurementSelectedSurfaceFace> MeasurementSurfaceTopology::selectedTopologyFaces(
+    std::span<const uint32_t> ids) const {
+  const auto indices = faceIndices(ids);
+  std::vector<MeasurementSelectedSurfaceFace> selected;
+  selected.reserve(indices.size());
+  for (const size_t index : indices) {
+    const auto &triangle = triangles_[index];
+    MeasurementSelectedSurfaceFace face{.id = triangle.id,
+        .worldPositions = triangle.worldPositions, .edgeIds = triangleEdges_[index]};
+    for (size_t corner = 0; corner < face.vertexIds.size(); ++corner) {
+      const auto &edge = edges_[face.edgeIds[corner]];
+      const auto &start = triangles_[edgeFaces_[edge.firstFace]].worldPositions[edge.corner];
+      face.vertexIds[corner] = edge.vertices[start == face.worldPositions[corner] ? 0u : 1u];
+    }
+    selected.push_back(face);
+  }
+  return selected;
 }
 
 std::vector<size_t> MeasurementSurfaceTopology::faceIndices(std::span<const uint32_t> ids) const {
@@ -551,7 +538,7 @@ MeasurementSurfaceReport MeasurementSurfaceTopology::analyze(std::span<const uin
   };
   std::vector<SelectedEdge> selectedEdges;
   selectedEdges.reserve(touchedEdges.size());
-  DisjointSets selectedComponents(faces.size());
+  MeasurementDisjointSets selectedComponents(faces.size());
   for (const size_t edgeIndex : touchedEdges) {
     SelectedEdge picked{.edge = edgeIndex};
     const auto &edge = edges_[edgeIndex];

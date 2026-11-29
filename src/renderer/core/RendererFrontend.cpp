@@ -64,6 +64,7 @@
 #include "Container/renderer/bim/MeasurementRegionBoxGizmo.h"
 #include "Container/renderer/bim/MeasurementSurfaceSelection.h"
 #include "Container/renderer/bim/MeasurementSurfaceTopology.h"
+#include "Container/renderer/bim/MeasurementSolidVolume.h"
 #include "Container/renderer/core/FrameConcurrencyPolicy.h"
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/core/RenderExtraction.h"
@@ -177,6 +178,24 @@ struct RendererFrontend::MeasurementCursorState {
 
 struct RendererFrontend::SurfaceSelectionState {
   using Occurrence = MeasurementSurfaceSelection::Occurrence;
+  struct OccurrenceTopology {
+    explicit OccurrenceTopology(std::vector<MeasurementSurfaceTriangle> triangles)
+        : surface(std::move(triangles)) {}
+
+    const MeasurementSolidVolumeReport& measureVolume(
+        const std::shared_ptr<const MeasurementSurfaceSelection::FaceIds>& faces) {
+      if (volumeFaces != faces) {
+        volume = MeasureSelectedSolidVolume(surface, *faces);
+        volumeFaces = faces;
+      }
+      return volume;
+    }
+
+    MeasurementSurfaceTopology surface;
+    std::shared_ptr<const MeasurementSurfaceSelection::FaceIds> volumeFaces;
+    MeasurementSolidVolumeReport volume;
+  };
+
   struct RegionDrag {
     container::ui::SurfaceSelectionControls controls;
     glm::ivec2 framebufferExtent{};
@@ -185,7 +204,7 @@ struct RendererFrontend::SurfaceSelectionState {
     std::optional<MeasurementRegionBoxDrag> box;
   };
   MeasurementSurfaceSelection selection;
-  std::map<Occurrence, MeasurementSurfaceTopology> topologies;
+  std::map<Occurrence, OccurrenceTopology> topologies;
   std::optional<std::array<uint64_t, 3>> sourceRevisions;
   std::array<uint64_t, 4> placementRevisions{};
   std::optional<BimDrawFilter> displayedBimFilter;
@@ -194,9 +213,10 @@ struct RendererFrontend::SurfaceSelectionState {
   std::vector<std::array<glm::dvec3, 3>> triangles;
   std::vector<std::array<glm::dvec3, 2>> boundaryEdges;
   std::vector<std::array<glm::dvec3, 2>> nonManifoldEdges;
+  std::vector<std::array<glm::dvec3, 2>> volumeOffendingEdges;
   bool presentationDirty{true};
 
-  const MeasurementSurfaceTopology& topology(Occurrence occurrence,
+  OccurrenceTopology& topology(Occurrence occurrence,
       const SceneController* scene, const BimManager* bim) {
     if (const auto cached = topologies.find(occurrence); cached != topologies.end())
       return cached->second;
@@ -5443,7 +5463,7 @@ void RendererFrontend::selectMeasurementSurface(bool bim, uint32_t nodeOrObject,
   using Operation = container::ui::SurfaceSelectionOperation;
   const bool alreadySelected = state.selection.selected().contains(occurrence);
   if (controls.operation == Operation::Remove && !alreadySelected) return;
-  const auto& topology = state.topology(occurrence, subs_.sceneController.get(), subs_.bimManager.get());
+  const auto& topology = state.topology(occurrence, subs_.sceneController.get(), subs_.bimManager.get()).surface;
   auto picked = topology.pick(firstIndex, controls.mode, controls.filter, controls.creaseDegrees);
   if (picked.empty()) {
     gui.setStatusMessage(topology.triangle(firstIndex) ? "The source component is excluded by the shell filter"
@@ -5475,7 +5495,7 @@ void RendererFrontend::editMeasurementSurfaceSelection(container::ui::SurfaceSel
   const double crease = subs_.guiManager->surfaceSelectionControls().creaseDegrees;
   auto next = state.selection.selected();
   for (auto entry = next.begin(); entry != next.end();) {
-    const auto& topology = state.topology(entry->first, subs_.sceneController.get(), subs_.bimManager.get());
+    const auto& topology = state.topology(entry->first, subs_.sceneController.get(), subs_.bimManager.get()).surface;
     const auto& faces = *entry->second;
     auto edited = action == Action::Grow ? topology.grow(faces, crease) : topology.shrink(faces);
     if (edited.empty()) {
@@ -5666,6 +5686,7 @@ void RendererFrontend::refreshSurfaceSelectionPresentation() {
   state.triangles.clear();
   state.boundaryEdges.clear();
   state.nonManifoldEdges.clear();
+  state.volumeOffendingEdges.clear();
   const auto& selected = state.selection.selected();
   container::ui::SurfaceSelectionSummary summary{.occurrences = selected.size(),
                                                  .canUndo = state.selection.canUndo()};
@@ -5689,19 +5710,45 @@ void RendererFrontend::refreshSurfaceSelectionPresentation() {
   }
   for (const auto& [occurrence, faceIds] : selected) {
     const auto& faces = *faceIds;
-    const auto& topology = state.topology(occurrence, subs_.sceneController.get(), subs_.bimManager.get());
+    auto& occurrenceTopology = state.topology(occurrence, subs_.sceneController.get(), subs_.bimManager.get());
+    const auto& topology = occurrenceTopology.surface;
     const auto report = topology.analyze(faces);
+    const auto& volume = occurrenceTopology.measureVolume(faceIds);
+    summary.volumeMatchedSeams += volume.matchedSeams;
+    const auto* node = occurrence.bim ? nullptr : sceneGraph_.getNode(occurrence.index);
     std::optional<double> occurrenceScale;
+    std::string_view occurrenceName;
     if (occurrence.bim && subs_.bimManager) {
       occurrenceScale = subs_.bimManager->modelMetersPerRendererUnit();
+      if (const auto metadata = subs_.bimManager->metadataForObject(occurrence.index))
+        occurrenceName = metadata->displayName;
     } else if (subs_.sceneManager) {
-      const auto* node = sceneGraph_.getNode(occurrence.index);
       const auto& source = std::as_const(*subs_.sceneManager).animationSource();
       const bool authoredOwner = node && node->sourceNodeIndex >= 0 &&
           static_cast<size_t>(node->sourceNodeIndex) < source.nodes.size() &&
           source.nodes[node->sourceNodeIndex].mesh >= 0;
       if (node && (node->sourceMeshIndex >= 0 || authoredOwner))
         occurrenceScale = gltfMeasurementScale();
+      if (node) {
+        const auto* owner = sceneGraph_.getNode(node->meshOwnerGraphNode);
+        occurrenceName = owner && !owner->name.empty() ? owner->name : node->name;
+      }
+    }
+    if (!volume.entries.empty()) {
+      std::string label = occurrence.bim ? "BIM occurrence " : "Scene occurrence ";
+      label += std::to_string(occurrence.index);
+      if (!occurrenceName.empty()) label = std::string(occurrenceName) + " · " + label;
+      for (size_t index = 0; index < volume.entries.size(); ++index) {
+        const auto& entry = volume.entries[index];
+        container::ui::SurfaceSolidVolumeSummary row{
+            .label = label, .materialVolumeWorld = entry.materialVolumeWorld,
+            .cavityCount = entry.cavityCount};
+        if (volume.entries.size() > 1)
+          row.label += " · Component " + std::to_string(index + 1);
+        if (!entry.materialVolumeWorld)
+          row.diagnostic = MeasurementSolidVolumeStatusText(entry.status);
+        summary.solids.push_back(std::move(row));
+      }
     }
     if (report.selectedFaces > 0)
       selectedUnits.push_back({true, occurrenceScale});
@@ -5722,11 +5769,8 @@ void RendererFrontend::refreshSurfaceSelectionPresentation() {
     summary.boundaryLoopLengthsWorld.insert(summary.boundaryLoopLengthsWorld.end(),
         report.boundaryLoopLengths.begin(), report.boundaryLoopLengths.end());
     uint32_t visibilityNode = occurrence.index;
-    if (!occurrence.bim) {
-      const auto* node = sceneGraph_.getNode(occurrence.index);
-      if (node && node->sourceInstanceIndex >= 0)
-        visibilityNode = node->meshOwnerGraphNode;
-    }
+    if (node && node->sourceInstanceIndex >= 0)
+      visibilityNode = node->meshOwnerGraphNode;
     const bool visible = occurrence.bim
         ? visibleBimOccurrences.contains(occurrence.index)
         : sceneGraph_.isNodeEffectivelyVisibleWithoutIsolation(visibilityNode) &&
@@ -5737,6 +5781,8 @@ void RendererFrontend::refreshSurfaceSelectionPresentation() {
       if (const auto* triangle = topology.triangle(face)) state.triangles.push_back(triangle->worldPositions);
     state.boundaryEdges.insert(state.boundaryEdges.end(), report.boundaryEdges.begin(), report.boundaryEdges.end());
     state.nonManifoldEdges.insert(state.nonManifoldEdges.end(), report.nonManifoldEdges.begin(), report.nonManifoldEdges.end());
+    state.volumeOffendingEdges.insert(state.volumeOffendingEdges.end(),
+        volume.offendingEdges.begin(), volume.offendingEdges.end());
   }
   std::erase_if(state.topologies, [&](const auto& entry) { return !selected.contains(entry.first); });
   summary.measurementScale = ResolveMeasurementScale(selectedUnits, std::nullopt, std::nullopt);
@@ -11113,7 +11159,8 @@ void RendererFrontend::presentSceneControls() {
   if (surfaceSelection_ && subs_.guiManager->measurementSelectsSurfaces()) {
     const auto& selection = *surfaceSelection_;
     subs_.guiManager->drawSurfaceSelectionOverlay(workspace.center, measurementViewProjection, measurementTool,
-        selection.triangles, selection.boundaryEdges, selection.nonManifoldEdges, selection.hover);
+        selection.triangles, selection.boundaryEdges, selection.nonManifoldEdges, selection.hover,
+        selection.volumeOffendingEdges);
   } else {
     subs_.guiManager->drawMeasurementOverlay(workspace.center, measurementViewProjection, measurementTool);
   }

@@ -37,6 +37,8 @@ add_library(VulkanSceneRenderer_bim_ui_support
     renderer/bim/MeasurementPlanarArea.cpp
     renderer/bim/MeasurementRegionBoxGizmo.cpp
     renderer/bim/MeasurementRegionSelection.cpp
+    renderer/bim/MeasurementSolidIntersection.cpp
+    renderer/bim/MeasurementSolidVolume.cpp
     renderer/bim/MeasurementSurfaceTopology.cpp
     renderer/bim/ViewportMeasurementAngle.cpp
     renderer/bim/ViewportMeasurementUnits.cpp

@@ -169,6 +169,13 @@ struct SurfaceSelectionControls {
   container::renderer::MeasurementRegionBox regionBox{};
 };
 
+struct SurfaceSolidVolumeSummary {
+  std::string label;
+  std::optional<double> materialVolumeWorld;
+  size_t cavityCount{};
+  std::string diagnostic;
+};
+
 struct SurfaceSelectionSummary {
   size_t faces{};
   size_t connectedComponents{};
@@ -187,6 +194,8 @@ struct SurfaceSelectionSummary {
   std::array<double, 3> projectedAreasWorld{};
   std::vector<double> boundaryLoopLengthsWorld;
   container::renderer::MeasurementScale measurementScale{};
+  std::vector<SurfaceSolidVolumeSummary> solids;
+  size_t volumeMatchedSeams{};
 };
 
 enum class TransformSpace : uint32_t {
@@ -1098,7 +1107,8 @@ public:
       std::span<const std::array<glm::dvec3, 3>> triangles,
       std::span<const std::array<glm::dvec3, 2>> boundaryEdges,
       std::span<const std::array<glm::dvec3, 2>> nonManifoldEdges,
-      const std::optional<std::array<glm::dvec3, 3>> &hover) const;
+      const std::optional<std::array<glm::dvec3, 3>> &hover,
+      std::span<const std::array<glm::dvec3, 2>> volumeOffendingEdges = {}) const;
   void setMeasurementSceneScale(std::optional<double> metersPerRendererUnit);
   void updateMeasurementCandidate(std::optional<MeasurementCandidate> candidate);
   bool commitMeasurementCandidate();
@@ -1651,7 +1661,8 @@ private:
   void editSavedMeasurement(size_t index);
   void drawMeasurementAnchors();
   void drawSurfaceSelectionControls(bool active);
-  void drawSurfaceAreaValues();
+  void drawSurfaceAreaValues(const container::renderer::MeasurementScale &scale);
+  void drawSurfaceVolumeValues(const container::renderer::MeasurementScale &scale);
   void drawPlanarAreaControls(bool active);
   void drawPlanarAreaOverlay(const GuiPanelBounds &clipBounds,
                              const glm::dmat4 &viewProjection, bool active) const;

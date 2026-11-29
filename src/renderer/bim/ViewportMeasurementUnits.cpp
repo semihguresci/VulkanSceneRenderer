@@ -130,4 +130,17 @@ MeasurementDisplayUnits GetMeasurementAreaDisplayUnits(MeasurementDisplayUnit un
   return {linear.multiplier * linear.multiplier, suffix};
 }
 
+MeasurementDisplayUnits GetMeasurementVolumeDisplayUnits(MeasurementDisplayUnit unit,
+                                                         bool hasPhysicalScale) {
+  const auto linear = GetMeasurementDisplayUnits(unit, hasPhysicalScale);
+  const char *suffix = "m\xC2\xB3";
+  if (!hasPhysicalScale)
+    suffix = "renderer units\xC2\xB3";
+  else if (unit == MeasurementDisplayUnit::Centimeters)
+    suffix = "cm\xC2\xB3";
+  else if (unit == MeasurementDisplayUnit::Millimeters)
+    suffix = "mm\xC2\xB3";
+  return {linear.multiplier * linear.multiplier * linear.multiplier, suffix};
+}
+
 } // namespace container::renderer
