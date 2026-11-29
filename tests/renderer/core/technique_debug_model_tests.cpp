@@ -703,6 +703,22 @@ TEST(TechniqueDebugModelTests, DiagnosticsWindowKeepsExistingDockIdentity) {
             ImHashStr("Renderer Telemetry"));
 }
 
+TEST(TechniqueDebugModelTests, DiagnosticsSessionCanBeReportedBeforeFirstFrame) {
+  container::ui::GuiManager gui;
+  EXPECT_TRUE(contains(gui.rendererDiagnosticsSessionReport(), "Validation: Unavailable\n"));
+  gui.setRendererDiagnosticsSession({.adapter = "Test graphics adapter",
+      .vulkanApi = "1.4.341", .driverName = "Test driver", .driverVersion = "0xAA830126",
+      .buildRevision = "acbd1234", .validation = "Disabled by application"});
+  EXPECT_EQ(gui.rendererDiagnosticsSessionReport(),
+      "\nDevice and session\n"
+      "Adapter: Test graphics adapter\n"
+      "Device Vulkan API: 1.4.341\n"
+      "Driver: Test driver\n"
+      "Driver version (Vulkan code): 0xAA830126\n"
+      "Build revision: acbd1234\n"
+      "Validation: Disabled by application\n");
+}
+
 TEST(TechniqueDebugModelTests, DebugPresenterDistinguishesPreparedAndStalePassStates) {
   using namespace container::renderer;
   using container::ui::GuiRenderPassState;

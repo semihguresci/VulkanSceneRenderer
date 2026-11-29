@@ -13,14 +13,21 @@ panels stay reachable when the editor gets smaller or its display scale changes.
 Each tab keeps its own scroll position.
 
 The header shows the current renderer and viewport display, plus the CPU time,
-known GPU time, and active pass count from the latest completed frame. **Copy
-frame report** copies window dimensions, display scale, timing coverage, and pass
-details to the clipboard.
+known GPU time, and active pass count from the latest completed frame. Open
+**Report** to copy that frame to the clipboard or save a local text report.
+**Save diagnostics report…** captures the frame when you open the dialog.
+**Save as…** opens the system file picker and proposes `renderer-diagnostics.txt`.
+The report includes window dimensions, display scale, device and build details,
+timing coverage, and pass states. You can also include up to 40 recent warnings
+and errors from the current run. Review these messages for local file paths
+before sharing the report.
 
 - **Viewport** lists debug views supported by the active rendering technique.
   Use **Return to Lit** or **Return to Beauty** to restore the regular viewport.
   Expand **Window and back buffer** to compare the window's client size, actual
-  framebuffer size, DPI scale, and the recorded swapchain extent.
+  framebuffer size, DPI scale, and the recorded swapchain extent. **Device and
+  session** shows the active GPU, driver name, Vulkan driver version code,
+  device API version, build revision, and the application's validation status.
 - **Timing** shows frame history, CPU phases, GPU timing availability, profiler
   status, swapchain and synchronization details, culling, workload and GPU
   hardware sensors.
@@ -33,9 +40,12 @@ details to the clipboard.
   [Derived asset cache and streaming diagnostics](derived-asset-cache.md)
 - **Logs** retains recent Renderer and Vulkan messages in memory, including
   validation warnings and errors when validation is enabled. Search by source or
-  message and filter by severity. Select a row for the full message, turn off
-  **Follow latest** to review older entries, or copy a single message or the
-  filtered list. The history holds up to 384 messages from the current run.
+  message, filter by severity and source, and group consecutive identical
+  messages. In a narrow panel, open **Filters** to change these settings.
+  Select a row for the full message and its timestamps. Scrolling or
+  selecting an entry pauses **Follow latest**. **Jump to latest** takes you to
+  the latest matching message. **Copy filtered** keeps each matching occurrence.
+  The history holds up to 384 messages from the current run.
 
 ## Code Ownership
 

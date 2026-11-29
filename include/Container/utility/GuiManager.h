@@ -1552,6 +1552,10 @@ public:
   void setLightCullingStats(const container::gpu::LightCullingStats &stats);
   void setRendererTelemetry(
       const container::renderer::RendererTelemetryView &telemetry);
+  void setRendererDiagnosticsSession(GuiRendererDiagnosticsSession session) {
+    rendererDiagnosticsSession_ = std::move(session);
+  }
+  [[nodiscard]] std::string rendererDiagnosticsSessionReport() const;
   [[nodiscard]] container::renderer::AssetStreamingOverlay assetStreamingOverlay() const noexcept {
     return assetStreamingOverlay_;
   }
@@ -1777,6 +1781,7 @@ private:
   void toggleRendererDiagnostics();
   void drawRendererTelemetryWindow(const GuiPanelBounds &workArea);
   void drawRendererDiagnosticsSummary();
+  void drawRendererDiagnosticsSaveDialog();
   [[nodiscard]] const char *rasterDisplayLabel() const;
   void drawRasterDisplaySelector(const char *label);
   void drawReferenceDisplaySelector(const char *label);
@@ -1785,6 +1790,7 @@ private:
   void drawRendererDiagnosticsPasses();
   void drawRendererDiagnosticsAssets();
   void drawRendererDiagnosticsLogs();
+  [[nodiscard]] std::string buildRendererDiagnosticsReportLogs() const;
   enum class MeasurementMode {
     TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, SurfaceSelection, PlanarArea
   };
@@ -2035,14 +2041,23 @@ private:
   bool rendererTelemetryVisible_{};
   bool rendererDiagnosticsFocusRequested_{};
   std::optional<RendererDiagnosticsTab> requestedRendererDiagnosticsTab_{};
+  bool rendererDiagnosticsSaveRequested_{};
+  bool rendererDiagnosticsIncludeLogWarnings_{};
+  std::string rendererDiagnosticsReportDraft_{};
+  std::string rendererDiagnosticsReportError_{};
   int rendererDiagnosticsPassFilter_{0};
   std::string rendererDiagnosticsPassSearch_{};
   log::RendererDiagnosticsLogSnapshot rendererDiagnosticsLogs_{};
+  struct RendererDiagnosticsLogGroup { size_t first{}, last{}; };
   std::vector<size_t> rendererDiagnosticsLogMatches_{};
+  std::vector<RendererDiagnosticsLogGroup> rendererDiagnosticsLogGroups_{};
+  std::vector<std::string> rendererDiagnosticsLogSources_{};
   std::string rendererDiagnosticsLogSearch_{};
+  std::optional<std::string> rendererDiagnosticsLogSourceFilter_{};
   uint64_t rendererDiagnosticsLogSelection_{};
   int rendererDiagnosticsLogSeverity_{};
   bool rendererDiagnosticsLogFollow_{true};
+  bool rendererDiagnosticsLogGroupRepeats_{true};
   std::string rendererDiagnosticsSelectedPassName_{};
   std::optional<uint32_t> rendererDiagnosticsSelectedPassId_{};
   uint8_t pendingEditorSection_{};
@@ -2055,6 +2070,7 @@ private:
   uint32_t cullStatsOcclusion_{0};
   container::gpu::LightCullingStats lightCullingStats_{};
   GuiRendererTelemetryView rendererTelemetry_{};
+  GuiRendererDiagnosticsSession rendererDiagnosticsSession_{};
   container::renderer::AssetStreamingOverlay assetStreamingOverlay_{};
   container::renderer::AssetStreamingSummary assetStreamingSummary_{};
   bool assetStreamingDetailsOpen_{};
