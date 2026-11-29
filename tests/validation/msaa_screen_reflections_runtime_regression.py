@@ -1,11 +1,14 @@
 """Check that a Deferred SSR contribution stays with the opaque sample that received it."""
 
 import argparse
+from array import array
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 import numpy as np
@@ -26,6 +29,12 @@ FRAMES = {"clear1": (4, 1, ()), "clear4": (9, 4, ()),
 GPU_OPT_IN = "CONTAINER_RUN_GPU_MSAA_SCREEN_REFLECTIONS"
 GREEN_TOLERANCE = .004
 REFLECTION_TOLERANCE = .012
+FOG_DENSITY = .14
+SLAB_DENSITY = .6
+SLAB_VOXEL = .0625
+SLAB_DIMENSIONS = (24, 28, 12)
+SLAB_MINIMUM = (-.5, 1.25, 3.25)
+GLASS_Z = 2.
 
 
 def write_fixture(path):
@@ -68,7 +77,7 @@ def write_fixture(path):
     # The Vulkan 4× sample pattern puts two samples on either side of x+.5.
     # Both panes use the same screen-space seam as the opaque materials.
     def glass_point(px, py):
-        return card_point(px, py, 2.0, TARGET)
+        return card_point(px, py, GLASS_Z, TARGET)
 
     for name, left, right_edge in (("Glass over mirror", x - 26., edge), ("Glass over rough", edge, x + 26.)):
         corners = rect(glass_point, left, right_edge, y - 20., y + 20.)
@@ -95,8 +104,49 @@ def write_sequence(path):
                             visibility(10, 3, True), visibility(14, 3, False), visibility(15, 4, True)]))
 
 
+def medium_options(args, output, fixture):
+    options = []
+    if args.medium in ("fog", "both"):
+        options.extend(("--volumetric-fog", "high", "--fog-density", str(FOG_DENSITY),
+                        "--fog-albedo", "0", "--fog-distance", "20"))
+    if args.medium in ("openvdb", "both"):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
+        from container_openvdb import DenseType, DenseVolume, GridClass, write_dense_array
+
+        source, slab = output / "absorber.cvarr", output / "absorber.vdb"
+        cells = math.prod(SLAB_DIMENSIONS)
+        voxel = SLAB_VOXEL
+        dense = DenseVolume(DenseType.FLOAT32, SLAB_DIMENSIONS, array("f", [1.]) * cells, bytearray([1]) * cells,
+                            origin=(0, 0, 0), linear=(voxel, 0., 0., 0., voxel, 0., 0., 0., voxel),
+                            translation=tuple(edge + voxel / 2 for edge in SLAB_MINIMUM), grid_name="density",
+                            grid_class=GridClass.FOG_VOLUME)
+        write_dense_array(source, dense)
+        tool = args.tool.resolve(strict=True)
+        with (output / "openvdb-tool.log").open("w", encoding="utf-8") as log:
+            subprocess.run([str(tool), "--dense-import", str(source), str(slab)], cwd=tool.parent,
+                           stdout=log, stderr=subprocess.STDOUT, timeout=60, check=True)
+        require(slab.is_file() and slab.stat().st_size > 0, f"OpenVDB tool did not create {slab}")
+        # A common foreground slab intersects the tested glass and receiver
+        # rays. It never overlaps either surface, so it attenuates both paths.
+        upper = np.array(SLAB_MINIMUM) + np.array(SLAB_DIMENSIONS) * SLAB_VOXEL
+        x, y = fixture["receiverPixel"]
+        for z in (SLAB_MINIMUM[2], upper[2]):
+            for dx in (-7, 7):
+                for dy in (-7, 7):
+                    point = card_point(x + dx, y + dy, z, TARGET)
+                    require(np.all(point[:2] > np.array(SLAB_MINIMUM[:2]) + voxel) and
+                            np.all(point[:2] < upper[:2] - voxel), f"A control ray misses the VDB slab at {point}")
+        fixture["foregroundSlab"] = dict(path=str(slab), minimum=list(SLAB_MINIMUM), maximum=upper.tolist(),
+                                         voxel=voxel, extinction=SLAB_DENSITY, nativeSparse=args.native_sparse)
+        options.extend(("--vdb-volume", str(slab), "--vdb-grid", "density", "--vdb-resolution", str(max(SLAB_DIMENSIONS)),
+                        "--vdb-density", str(SLAB_DENSITY), "--vdb-scattering", "0", "0", "0", "--vdb-emission-scale", "0"))
+        if args.native_sparse:
+            options.append("--vdb-sparse")
+    return options
+
+
 def capture_linear(renderer, output, model, sequence, name, mode, args, row, *, startup_samples=1,
-                   target=TARGET, history=False, ray=False):
+                   target=TARGET, history=False, ray=False, extra_options=()):
     image = output / f"ssr-{name}.exr"
     log = image.with_suffix(".log")
     command = capture_command(renderer, model, sequence, image, TECHNIQUE, startup_samples=startup_samples)
@@ -111,6 +161,7 @@ def capture_linear(renderer, output, model, sequence, name, mode, args, row, *, 
     if ray:
         command.remove("--no-ray-query")
         command += ["--screen-reflections-ray-query", "--ray-shadows", "raster"]
+    command.extend(extra_options)
     row.update(command=command, log=str(log), captures={})
     if args.generate_only:
         return image
@@ -124,12 +175,16 @@ def capture_linear(renderer, output, model, sequence, name, mode, args, row, *, 
     messages = log.read_text(encoding="utf-8", errors="replace")
     require(child.returncode == 0 and not validation_log_error(messages)
             and 'Insert instance layer "VK_LAYER_KHRONOS_validation"' in messages, f"Vulkan capture failed: {log}")
+    if "--vdb-volume" in extra_options:
+        storage = "native sparse NanoVDB" if args.native_sparse else "dense preview"
+        require(f"OpenVDB loaded 1 media, {storage} storage" in messages, f"Expected one {storage} volume: {log}")
+        row["volumeStorage"] = storage
     row["validationClean"] = True
     return image
 
 
-def capture(renderer, output, model, sequence, mode, args, row):
-    image = capture_linear(renderer, output, model, sequence, mode, mode, args, row)
+def capture(renderer, output, model, sequence, mode, args, row, *, extra_options=()):
+    image = capture_linear(renderer, output, model, sequence, mode, mode, args, row, extra_options=extra_options)
     if args.generate_only:
         return {}
 
@@ -148,9 +203,18 @@ def capture(renderer, output, model, sequence, mode, args, row):
                 and not reflection.get("historyAvailable") and not reflection.get("rayFallbackActive")
                 and ("OitClear" in passes) == bool(visible_panes) and ("OitResolve" in passes) == bool(visible_panes),
                 f"Unexpected SSR or transparency runtime state: {state_path}, {reflection}, {sorted(passes)}")
-        if not args.expect_legacy:
-            require(reflection.get("recordedSamples", 0) == (samples if mode != "off" else 0),
+        if not args.expect_legacy or args.medium:
+            recorded_samples = 0 if mode == "off" else 1 if args.expect_legacy else samples
+            require(reflection.get("recordedSamples", 0) == recorded_samples,
                     f"Unexpected number of SSR samples at {state_path}: {reflection}")
+        if args.medium:
+            fog = state.get("volumetricFog", {})
+            expect_fog = args.medium in ("fog", "both")
+            expect_vdb = args.medium in ("openvdb", "both")
+            require(("VolumetricFog" in passes) == expect_fog and bool(fog.get("active")) == expect_fog
+                    and (not expect_fog or math.isclose(fog["density"], FOG_DENSITY, abs_tol=1e-6))
+                    and ("OpenVdbVolume" in passes) == expect_vdb,
+                    f"Wrong medium passes at {state_path}: {fog}, {sorted(passes)}")
         require(Path(state["scene"]["primary"]).resolve() == model and state["scene"]["primaryObjectCount"] == 5
                 and set(nodes) == set(range(5)) and visible == (0, 1, 2, *visible_panes),
                 f"Unexpected primary scene or visibility at {state_path}: {state['scene']}, {visible}")
@@ -197,6 +261,70 @@ def compare(images, receiver_pixel, evidence, expect_legacy):
                                        err_msg=f"{label}: SSR changed the glass coverage")
         require(max(mirror_error, rough_error) <= REFLECTION_TOLERANCE,
                 f"SSR contribution did not follow the reflective samples: {evidence}")
+
+
+def expected_pane_green(medium, x, rows):
+    distance = np.array([np.linalg.norm(card_point(x + .5, y + .5, GLASS_Z, TARGET) - EYE) for y in rows])
+    optical_depth = np.zeros_like(distance)
+    if medium in ("fog", "both"):
+        optical_depth += FOG_DENSITY * distance
+    if medium in ("openvdb", "both"):
+        # Unit voxel density fades from 1 to 0.5 across the two outer half
+        # voxels, while the ray traverses the slab at the perspective angle.
+        thickness = (SLAB_DIMENSIONS[2] - .25) * SLAB_VOXEL
+        optical_depth += SLAB_DENSITY * thickness * distance / (EYE[2] - GLASS_Z)
+    return GLASS_ALPHA * np.exp(-optical_depth)
+
+
+def compare_medium(images, receiver_pixel, evidence, medium, expect_legacy):
+    x, y = receiver_pixel
+    rows = np.arange(y - 4, y + 5)
+    delta = {label: images["high"][label] - images["off"][label] for label in FRAMES}
+    for label in ("clear1", "clear4"):
+        require(float(np.min(delta[label][rows, x - 4, 0])) > .12,
+                f"{label}: missing red SSR on the fully reflective control behind {medium}")
+        np.testing.assert_allclose(delta[label][rows, x + 4], 0., atol=REFLECTION_TOLERANCE, rtol=0,
+                                   err_msg=f"{label}: SSR affected the fully rough {medium} control")
+
+    # Observe foreground glass in both effects settings. Nearby pixels on the
+    # same pane provide the fully covered reference under the common medium.
+    pane_coverage = evidence["paneCoverage"] = {}
+    for mode in ("off", "high"):
+        pane_coverage[mode] = {}
+        for label, column in (("mirror-glass4", x - 4), ("rough-glass4", x + 4)):
+            glass = images[mode][label] - images[mode]["clear4"]
+            full = glass[rows, column, 1]
+            edge = glass[rows, x, 1]
+            expected_full = expected_pane_green(medium, column, rows)
+            require(np.all((full > .06) & (full < .69)), f"{medium}/{mode}/{label}: missing foreground absorption: {full}")
+            coverage = edge / full
+            pane_coverage[mode][label] = dict(coveredGreen=full.tolist(), expectedGreen=expected_full.tolist(),
+                                               edgeGreen=edge.tolist(), normalizedCoverage=coverage.tolist())
+            # Scalar fog applied after a scalar VDB surface resolve uses the
+            # opaque depth for the already composited glass. That baseline
+            # still absorbs light, but cannot supply a pane-depth reference.
+            if not (expect_legacy and medium == "both"):
+                np.testing.assert_allclose(full, expected_full, atol=.022, rtol=0,
+                                           err_msg=f"{medium}/{mode}/{label}: incorrect control transmittance")
+            if expect_legacy and (mode == "high" or medium == "both"):
+                require(np.all(np.abs(coverage - .5) > .25),
+                        f"{medium}/{mode}/{label}: baseline did not lose half-glass coverage: {coverage}")
+            else:
+                np.testing.assert_allclose(edge, .5 * full, atol=.007, rtol=0,
+                                           err_msg=f"{medium}/{mode}/{label}: half-covered glass was lost")
+
+    clear = delta["clear4"][rows, x, 0]
+    mirror_glass = delta["mirror-glass4"][rows, x, 0]
+    rough_glass = delta["rough-glass4"][rows, x, 0]
+    mirror_error = float(np.max(np.abs(mirror_glass - (1. - GLASS_ALPHA) * clear)))
+    rough_error = float(np.max(np.abs(rough_glass - clear)))
+    evidence.update(comparedPixels=len(clear), unoccludedDelta=clear.tolist(), mirrorCoveredDelta=mirror_glass.tolist(),
+                    roughCoveredDelta=rough_glass.tolist(), mirrorCoveredMaxError=mirror_error,
+                    roughCoveredMaxError=rough_error)
+    if not expect_legacy:
+        require(float(np.min(clear)) > .06, f"{medium}: missing partially reflective control: {clear}")
+        require(max(mirror_error, rough_error) <= REFLECTION_TOLERANCE,
+                f"{medium}: SSR contribution did not follow the matching attenuated samples: {evidence}")
 
 
 def focus_capture(renderer, output, model, plan, name, mode, args, row, *, target=TARGET, history=False, ray=False):
@@ -327,6 +455,10 @@ def main():
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--managed-output", action="store_true")
     parser.add_argument("--expect-legacy", action="store_true", help="verify the resolved-depth legacy route")
+    parser.add_argument("--medium", choices=("fog", "openvdb", "both"),
+                        help="check SSR and glass under homogeneous fog, an OpenVDB slab, or both")
+    parser.add_argument("--tool", type=Path, help="OpenVDB-enabled OpenVdbTool used to author the slab")
+    parser.add_argument("--native-sparse", action="store_true", help="render the OpenVDB slab via native NanoVDB storage")
     parser.add_argument("--history", nargs="?", const="high", choices=("high", "low", "both"),
                         help="verify 4× history and rejection of a different source sharing the same material")
     parser.add_argument("--ray", nargs="?", const="high", choices=("high", "low", "both"),
@@ -334,6 +466,12 @@ def main():
     args = parser.parse_args()
     if args.expect_legacy and (args.history or args.ray):
         parser.error("--expect-legacy applies only to the mirror/glass edge regression")
+    if args.medium and (args.history or args.ray):
+        parser.error("--medium applies only to the mirror/glass edge regression")
+    if args.medium in ("openvdb", "both") and not args.tool:
+        parser.error("An OpenVDB medium requires --tool")
+    if args.native_sparse and args.medium not in ("openvdb", "both"):
+        parser.error("--native-sparse requires an OpenVDB medium")
     if not args.generate_only and os.environ.get(GPU_OPT_IN) != "1":
         print(f"SKIP: set {GPU_OPT_IN}=1 to run Vulkan captures")
         return 77
@@ -344,7 +482,7 @@ def main():
     print(f"Captures: {output}", flush=True)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
     report = dict(rendererSha256=None if args.generate_only else hashlib.sha256(renderer.read_bytes()).hexdigest(),
-                  generatedOnly=args.generate_only, expectedLegacy=args.expect_legacy,
+                  generatedOnly=args.generate_only, expectedLegacy=args.expect_legacy, medium=args.medium,
                   runs={}, comparisons={}, passed=False)
     try:
         for selected, verify in ((args.history, verify_history), (args.ray, verify_ray_fallback)):
@@ -355,13 +493,19 @@ def main():
             model, sequence = output / "ssr-material-boundary.gltf", output / "capture.json"
             report["fixture"] = write_fixture(model)
             write_sequence(sequence)
+            extra_options = medium_options(args, output, report["fixture"]) if args.medium else ()
             images = {}
             for mode in ("off", "high"):
                 row = report["runs"][mode] = {}
-                images[mode] = capture(renderer, output, model, sequence, mode, args, row)
+                images[mode] = capture(renderer, output, model, sequence, mode, args, row,
+                                       extra_options=extra_options)
             if not args.generate_only:
                 require_same_camera(*report["runs"].values())
-                compare(images, report["fixture"]["receiverPixel"], report["comparisons"], args.expect_legacy)
+                receiver_pixel = report["fixture"]["receiverPixel"]
+                if args.medium:
+                    compare_medium(images, receiver_pixel, report["comparisons"], args.medium, args.expect_legacy)
+                else:
+                    compare(images, receiver_pixel, report["comparisons"], args.expect_legacy)
         if not args.generate_only:
             require(hashlib.sha256(renderer.read_bytes()).hexdigest() == report["rendererSha256"],
                     "Renderer changed across captures")

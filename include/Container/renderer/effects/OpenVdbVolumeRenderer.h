@@ -168,6 +168,7 @@ private:
   container::gpu::ComputePipeline pipeline_{};
   std::filesystem::path multisampleShader_;
   container::gpu::ComputePipeline multisamplePipeline_{};
+  container::gpu::ComputePipeline layeredSamplePipeline_{};
   std::array<float, 3> minimum_{}, maximum_{};
   OpenVdbVolumeSettings settings_{};
 };

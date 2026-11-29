@@ -76,10 +76,7 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
   const auto* reflections = frame.services.screenReflectionPass;
   const bool reflectionsScheduled = passEnabled(RenderPassId::ScreenReflections) &&
       !frame.debug.fullWireframe() && reflections && reflections->ready(frame);
-  // The volume and homogeneous fog paths read the original multisampled HDR.
-  // Keep their existing shared route until they can also consume reflected layers.
-  if (reflectionsScheduled && (fogScheduled || volumeScheduled ||
-                               !reflections->multisampleColorReady(frame)))
+  if (reflectionsScheduled && !reflections->multisampleColorReady(frame))
     return false;
 
   if (!passEnabled(RenderPassId::DepthPrepass) || !passEnabled(RenderPassId::GBuffer) ||
@@ -106,6 +103,24 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
         lighting->supportsMultisampledTileCull() &&
         frame.descriptorSet(deferred, "tiled-lighting-descriptor-set") &&
         deferredRasterMultisampleTiledPipeline(frame))));
+}
+
+OitSampleColor oitSampleColor(const FrameRecordParams& frame) {
+  if (!usesMultisampleOit(frame))
+    return {};
+
+  const auto* graph = frame.services.renderGraph;
+  const auto* reflections = frame.services.screenReflectionPass;
+  // The graph reports structural activity during readiness and current-frame
+  // activity while recording. A skipped reflection pass has no array to read.
+  if (reflections && graph->isPassActive(RenderPassId::ScreenReflections) &&
+      reflections->multisampleColorReady(frame)) {
+    const auto imageIndex = frame.runtime.imageIndex;
+    return {reflections->multisampleColorImage(imageIndex), reflections->multisampleColorView(imageIndex), true};
+  }
+
+  const auto& color = *frame.imageBinding(frame.runtime.activeTechnique, "scene-color-msaa");
+  return {color.image, color.view, false};
 }
 
 bool multisampleEffectCompositesOit(const FrameRecordParams& frame) {
@@ -142,20 +157,7 @@ OitNativeComposeInputs oitNativeComposeInputs(const FrameRecordParams& frame) {
       metadata->size < sizeof(OitMetadata))
     return {};
 
-  const bool multisample = usesMultisampleOit(frame);
-  const auto* graph = frame.services.renderGraph;
-  const auto* reflections = frame.services.screenReflectionPass;
-  // The graph reports structural activity during readiness and current-frame
-  // activity while recording. A skipped reflection pass has no array to read.
-  const bool reflectedSamples = multisample && graph && reflections &&
-      graph->isPassActive(RenderPassId::ScreenReflections) && reflections->multisampleColorReady(frame);
-  const VkImageView layeredSampleColorView = reflectedSamples
-      ? reflections->multisampleColorView(frame.runtime.imageIndex) : VK_NULL_HANDLE;
-  if (reflectedSamples && layeredSampleColorView == VK_NULL_HANDLE)
-    return {};
-
-  const auto* multisampleColor = multisample && !reflectedSamples
-      ? frame.imageBinding(technique, "scene-color-msaa") : nullptr;
+  const auto sampleColor = oitSampleColor(frame);
   return {.imageIndex = frame.runtime.imageIndex,
           .sceneColor = color->image,
           .sceneColorView = color->view,
@@ -165,9 +167,9 @@ OitNativeComposeInputs oitNativeComposeInputs(const FrameRecordParams& frame) {
           .nodeBuffer = nodes->buffer,
           .nodeBufferSize = nodes->size,
           .metadataBuffer = metadata->buffer,
-          .multisampleColor = multisampleColor ? multisampleColor->image : VK_NULL_HANDLE,
-          .multisampleColorView = multisampleColor ? multisampleColor->view : VK_NULL_HANDLE,
-          .layeredSampleColorView = layeredSampleColorView};
+          .multisampleColor = sampleColor.layered ? VK_NULL_HANDLE : sampleColor.image,
+          .multisampleColorView = sampleColor.layered ? VK_NULL_HANDLE : sampleColor.view,
+          .layeredSampleColorView = sampleColor.layered ? sampleColor.view : VK_NULL_HANDLE};
 }
 
 VkBufferMemoryBarrier2 makeOitCounterReadBarrier(VkBuffer counterBuffer) {

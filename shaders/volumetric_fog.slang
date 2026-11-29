@@ -40,7 +40,11 @@ struct FogFrameData
 #if defined(FOG_COMPOSITE_MSAA)
 #include "standard_msaa_locations.slang"
 [[vk::binding(14, 0)]] Texture2DMS<float> opaqueDepthSamples;
+#if defined(VOLUMETRIC_FOG_LAYERED_SAMPLES)
+[[vk::binding(15, 0)]] Texture2DArray<float4> opaqueColorSamples;
+#else
 [[vk::binding(15, 0)]] Texture2DMS<float4> opaqueColorSamples;
+#endif
 #endif
 
 #define OIT_SELECTION_NODES oitNodes
@@ -443,7 +447,11 @@ void compositeFog(uint3 id : SV_DispatchThreadID)
 #else
 float3 CompositeFogSample(uint2 pixel, uint samples, uint sampleIndex, uint head)
 {
+#if defined(VOLUMETRIC_FOG_LAYERED_SAMPLES)
+    float3 opaque = opaqueColorSamples.Load(int4(pixel, sampleIndex, 0)).rgb;
+#else
     float3 opaque = opaqueColorSamples.Load(int2(pixel), int(sampleIndex)).rgb;
+#endif
     float2 uv = (float2(pixel) + StandardMsaaSampleLocation(samples, sampleIndex)) / float2(fog.viewport.xy);
     FogRay ray;
     if (!MakeFogRay(uv, ray)) return opaque;

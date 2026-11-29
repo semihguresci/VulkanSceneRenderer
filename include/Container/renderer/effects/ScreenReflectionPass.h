@@ -31,6 +31,7 @@ class ScreenReflectionPass {
                        ScreenReflectionMode mode, bool requestRayFallback, bool enableHistory);
   [[nodiscard]] bool ready(const FrameRecordParams& frame) const;
   [[nodiscard]] bool multisampleColorReady(const FrameRecordParams& frame) const;
+  [[nodiscard]] VkImage multisampleColorImage(uint32_t imageIndex) const;
   [[nodiscard]] VkImageView multisampleColorView(uint32_t imageIndex) const;
   [[nodiscard]] uint32_t recordedSamples() const;
   [[nodiscard]] bool wantsSurfaceIds(const FrameRecordParams& frame) const;

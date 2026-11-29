@@ -15,7 +15,11 @@
 #if defined(OPENVDB_MSAA)
 #include "standard_msaa_locations.slang"
 [[vk::binding(19, 0)]] Texture2DMS<float> opaqueDepthSamples;
+#if defined(OPENVDB_VOLUME_LAYERED_SAMPLES)
+[[vk::binding(20, 0)]] Texture2DArray<float4> opaqueColorSamples;
+#else
 [[vk::binding(20, 0)]] Texture2DMS<float4> opaqueColorSamples;
+#endif
 #endif
 
 struct MediumData {
@@ -349,7 +353,11 @@ float4 CompositeVolumeRay(uint2 pixel, float2 uv, VolumeRay ray, float3 backgrou
 #if defined(OPENVDB_MSAA)
 float4 CompositeVolumeSample(uint2 pixel, uint samples, uint sampleIndex) {
     float2 uv = (float2(pixel) + StandardMsaaSampleLocation(samples, sampleIndex)) / float2(pc.extentFlags.xy);
+#if defined(OPENVDB_VOLUME_LAYERED_SAMPLES)
+    float3 background = opaqueColorSamples.Load(int4(int2(pixel), int(sampleIndex), 0)).rgb;
+#else
     float3 background = opaqueColorSamples.Load(int2(pixel), int(sampleIndex)).rgb;
+#endif
     float depth = opaqueDepthSamples.Load(int2(pixel), int(sampleIndex));
     VolumeTransparentLayers layers = LoadVolumeTransparentLayers(pixel, OitSampleFlags(sampleIndex));
     VolumeRay ray;

@@ -31,6 +31,13 @@ struct OitFrameResources {
   VkBuffer counterBuffer{VK_NULL_HANDLE};
 };
 
+struct OitSampleColor {
+  VkImage image{VK_NULL_HANDLE};
+  VkImageView view{VK_NULL_HANDLE};
+  // Reflections publish an already transitioned array with one layer per sample.
+  bool layered{false};
+};
+
 struct OitNativeComposeInputs {
   uint32_t imageIndex{0};
   VkImage sceneColor{VK_NULL_HANDLE};
@@ -48,6 +55,7 @@ struct OitNativeComposeInputs {
 };
 
 [[nodiscard]] bool usesMultisampleOit(const FrameRecordParams& frame);
+[[nodiscard]] OitSampleColor oitSampleColor(const FrameRecordParams& frame);
 [[nodiscard]] bool multisampleEffectCompositesOit(const FrameRecordParams& frame);
 [[nodiscard]] OitNativeComposeInputs
 oitNativeComposeInputs(const FrameRecordParams& frame);

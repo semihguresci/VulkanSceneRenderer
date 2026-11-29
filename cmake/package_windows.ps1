@@ -330,6 +330,7 @@ $requiredFiles = @(
     'spv_shaders/volumetric_fog_integrate.comp.spv',
     'spv_shaders/volumetric_fog_composite.comp.spv',
     'spv_shaders/volumetric_fog_composite_msaa.comp.spv',
+    'spv_shaders/volumetric_fog_composite_msaa_layers.comp.spv',
     'spv_shaders/oit_native_compose_msaa_layers.comp.spv',
     'spv_shaders/openvdb_transport_reference.comp.spv',
     'spv_shaders/reference_pathtrace.rgen.spv', 'spv_shaders/reference_pathtrace.rmiss.spv',
@@ -356,7 +357,8 @@ $requiredFiles = @(
 )
 if ($openVdbEnabled -or $nanoIoEnabled) {
     $requiredFiles += 'OpenVdbTool.exe'
-    $requiredFiles += @('spv_shaders/openvdb_volume.comp.spv', 'spv_shaders/openvdb_volume_msaa.comp.spv')
+    $requiredFiles += @('spv_shaders/openvdb_volume.comp.spv', 'spv_shaders/openvdb_volume_msaa.comp.spv',
+        'spv_shaders/openvdb_volume_msaa_layers.comp.spv')
 }
 if ($gltfCompressionEnabled['DRACO']) {
     $requiredFiles += 'ContainerDracoWorker.exe'

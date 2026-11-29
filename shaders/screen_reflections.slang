@@ -206,7 +206,8 @@ float3 filterReflection(int2 pixel, ReflectionSample sample, float3 world, float
                 min(previousSample.index, sample.count - 1u));
 #endif
             float previousConfidence = float((past.y >> 16u) & 255u) / 255.0;
-            float previousDepth = f16tof32(past.z & 0xffffu);
+            float2 previousCorrectionZAndDepth = unpackHalf2x16ToFloat((past.y & 0xffffu) | (past.z << 16u));
+            float previousDepth = previousCorrectionZAndDepth.y;
             float3 previousWorld;
             if (previousSample.index < sample.count && previousConfidence > 0.0 &&
                 abs(previousConfidence - confidence) < 0.25 &&
@@ -217,7 +218,7 @@ float3 filterReflection(int2 pixel, ReflectionSample sample, float3 world, float
                     camera.previousInverseViewProj, previousWorld) &&
                 distance(world, previousWorld) < 0.02 + 0.012 * reflectionViewDepth(world))
             {
-                float3 old = float3(f16tof32(past.x & 0xffffu), f16tof32(past.x >> 16u), f16tof32(past.y & 0xffffu));
+                float3 old = float3(unpackHalf2x16ToFloat(past.x), previousCorrectionZAndDepth.x);
                 // Large changes indicate moving reflected content or lighting.
                 // Clamp smaller stochastic deviations before accumulating.
                 float3 magnitude = max(abs(correction), abs(old));
@@ -235,9 +236,12 @@ float3 filterReflection(int2 pixel, ReflectionSample sample, float3 world, float
 
     correction = clamp(correction, -65504.0.xxx, 65504.0.xxx);
     uint confidenceCode = uint(round(saturate(confidence) * 255.0));
-    stored = uint4(f32tof16(correction.x) | (f32tof16(correction.y) << 16u),
-        f32tof16(correction.z) | (confidenceCode << 16u) | (distanceCode << 24u),
-        f32tof16(depth) | (packReflectionNormal(normal, sample.index) << 16u), fingerprint);
+    // Pack binary16 values via 32-bit operations so the history can run on
+    // logical devices without Float16 or Int16 shader arithmetic.
+    uint correctionZAndDepth = packHalf2x16(float2(correction.z, depth));
+    stored = uint4(packHalf2x16(correction.xy),
+        (correctionZAndDepth & 0xffffu) | (confidenceCode << 16u) | (distanceCode << 24u),
+        (correctionZAndDepth >> 16u) | (packReflectionNormal(normal, sample.index) << 16u), fingerprint);
     return correction;
 }
 

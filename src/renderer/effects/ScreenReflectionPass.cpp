@@ -708,6 +708,11 @@ bool ScreenReflectionPass::multisampleColorReady(const FrameRecordParams& frame)
       slot.reflectedSamples.view;
 }
 
+VkImage ScreenReflectionPass::multisampleColorImage(uint32_t imageIndex) const {
+  return imageIndex < impl_->images.size()
+      ? impl_->images[imageIndex].reflectedSamples.handle : VK_NULL_HANDLE;
+}
+
 VkImageView ScreenReflectionPass::multisampleColorView(uint32_t imageIndex) const {
   return imageIndex < impl_->images.size()
       ? impl_->images[imageIndex].reflectedSamples.view : VK_NULL_HANDLE;

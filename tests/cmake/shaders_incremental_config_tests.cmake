@@ -271,8 +271,10 @@ set(expected_outputs
         volumetric_fog_integrate.comp.spv
         volumetric_fog_composite.comp.spv
         volumetric_fog_composite_msaa.comp.spv
+        volumetric_fog_composite_msaa_layers.comp.spv
         openvdb_volume.comp.spv
         openvdb_volume_msaa.comp.spv
+        openvdb_volume_msaa_layers.comp.spv
         deferred_directional.vert.spv
         deferred_directional.frag.spv
         deferred_directional_no_ddgi.frag.spv

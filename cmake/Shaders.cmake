@@ -316,9 +316,15 @@ foreach(FOG_STAGE inject integrate composite composite_msaa)
     add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/volumetric_fog.slang" "computeMain"
         "${COMPILED_SHADERS_DIR}/volumetric_fog_${FOG_STAGE}.comp.spv" "-DFOG_${FOG_DEFINE}=1")
 endforeach()
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/volumetric_fog.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/volumetric_fog_composite_msaa_layers.comp.spv"
+    -DFOG_COMPOSITE_MSAA=1 -DVOLUMETRIC_FOG_LAYERED_SAMPLES=1)
 
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/openvdb_volume.slang" "computeMain"
     "${COMPILED_SHADERS_DIR}/openvdb_volume_msaa.comp.spv" -DOPENVDB_MSAA=1)
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/openvdb_volume.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/openvdb_volume_msaa_layers.comp.spv"
+    -DOPENVDB_MSAA=1 -DOPENVDB_VOLUME_LAYERED_SAMPLES=1)
 
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/oit_native_compose_msaa.slang" "computeMain"
     "${COMPILED_SHADERS_DIR}/oit_native_compose_msaa_layers.comp.spv" -DOIT_OPAQUE_SAMPLE_ARRAY=1)
