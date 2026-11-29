@@ -1,0 +1,188 @@
+#include "lighting_structs.slang"
+
+[[vk::binding(0, 0)]] ConstantBuffer<CameraBuffer> camera;
+#define OIT_WRITE_SET 1
+#include "oit_write_common.slang"
+#undef OIT_WRITE_SET
+
+struct GaussianSplat
+{
+    float4 centerOpacity;
+    float4 rotation;
+    float4 scale;
+};
+
+struct GaussianSplatDraw
+{
+    column_major float4x4 worldFromField;
+    GaussianSplat* splats;
+    float* coefficients;
+    uint coefficientCount;
+    uint colorFlags;
+    uint boundedOitReservation;
+};
+
+[[vk::push_constant]] GaussianSplatDraw draw;
+
+struct SplatVertex
+{
+    float4 position : SV_Position;
+#if defined(OIT_MULTISAMPLED_GATHER)
+    [[vk::location(0)]] sample float2 gaussian;
+#else
+    [[vk::location(0)]] noperspective float2 gaussian;
+#endif
+    [[vk::location(1)]] nointerpolation float4 colorOpacity;
+    [[vk::location(2)]] nointerpolation float distanceFromCamera;
+};
+
+float3 RotateSplatAxis(float4 rotation, float3 axis)
+{
+    return axis + 2.0 * cross(rotation.xyz, cross(rotation.xyz, axis) + rotation.w * axis);
+}
+
+float3 LoadSplatCoefficient(float* coefficients, uint index)
+{
+    const uint offset = index * 3u;
+    return float3(coefficients[offset], coefficients[offset + 1u], coefficients[offset + 2u]);
+}
+
+// Real spherical harmonics with the Condon–Shortley phase and the training
+// bias defined by KHR_gaussian_splatting, ordered by degree then order.
+float3 EvaluateSplatColor(float* coefficients, uint count, float3 direction)
+{
+    const float x = direction.x, y = direction.y, z = direction.z;
+    const float xx = x * x, yy = y * y, zz = z * z;
+    float3 color = 0.5.xxx + LoadSplatCoefficient(coefficients, 0u) * 0.2820947918;
+    if (count >= 4u)
+    {
+        color += LoadSplatCoefficient(coefficients, 1u) * (-0.4886025119 * y);
+        color += LoadSplatCoefficient(coefficients, 2u) * ( 0.4886025119 * z);
+        color += LoadSplatCoefficient(coefficients, 3u) * (-0.4886025119 * x);
+    }
+    if (count >= 9u)
+    {
+        color += LoadSplatCoefficient(coefficients, 4u) * ( 1.0925484306 * x * y);
+        color += LoadSplatCoefficient(coefficients, 5u) * (-1.0925484306 * y * z);
+        color += LoadSplatCoefficient(coefficients, 6u) * ( 0.3153915653 * (2.0 * zz - xx - yy));
+        color += LoadSplatCoefficient(coefficients, 7u) * (-1.0925484306 * x * z);
+        color += LoadSplatCoefficient(coefficients, 8u) * ( 0.5462742153 * (xx - yy));
+    }
+    if (count >= 16u)
+    {
+        color += LoadSplatCoefficient(coefficients, 9u) * (-0.5900435899 * y * (3.0 * xx - yy));
+        color += LoadSplatCoefficient(coefficients, 10u) * (2.8906114426 * x * y * z);
+        color += LoadSplatCoefficient(coefficients, 11u) * (-0.4570457995 * y * (4.0 * zz - xx - yy));
+        color += LoadSplatCoefficient(coefficients, 12u) * (0.3731763326 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy));
+        color += LoadSplatCoefficient(coefficients, 13u) * (-0.4570457995 * x * (4.0 * zz - xx - yy));
+        color += LoadSplatCoefficient(coefficients, 14u) * (1.4453057213 * z * (xx - yy));
+        color += LoadSplatCoefficient(coefficients, 15u) * (-0.5900435899 * x * (xx - 3.0 * yy));
+    }
+    return max(color, 0.0.xxx);
+}
+
+float2 ProjectCovarianceAxis(float3 axis, float2 centerNdc, float inverseW)
+{
+    const float4 clipAxis = mul(camera.viewProj, float4(axis, 0.0));
+    return (clipAxis.xy - centerNdc * clipAxis.w) * inverseW * camera.renderExtent.xy * 0.5;
+}
+
+[shader("vertex")]
+SplatVertex vertMain(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
+{
+    SplatVertex output;
+    output.position = float4(2.0, 2.0, 0.0, 1.0);
+    output.gaussian = 0.0.xx;
+    output.colorOpacity = 0.0.xxxx;
+    output.distanceFromCamera = 0.0;
+    const GaussianSplat splat = draw.splats[instance];
+    const float4 worldCenter = mul(draw.worldFromField, float4(splat.centerOpacity.xyz, 1.0));
+    const float4 clip = mul(camera.viewProj, worldCenter);
+    if (!all(isfinite(clip)) || clip.w <= 1e-6 || clip.z < 0.0 || clip.z > clip.w ||
+        splat.centerOpacity.w <= 0.0 || any(camera.renderExtent.xy <= 0.0.xx))
+        return output;
+
+    const float3x3 basis = (float3x3)draw.worldFromField;
+    const float inverseW = rcp(clip.w);
+    const float2 center = clip.xy * inverseW;
+    const float2 axisX = ProjectCovarianceAxis(mul(basis, RotateSplatAxis(splat.rotation, float3(splat.scale.x, 0, 0))),
+                                               center, inverseW);
+    const float2 axisY = ProjectCovarianceAxis(mul(basis, RotateSplatAxis(splat.rotation, float3(0, splat.scale.y, 0))),
+                                               center, inverseW);
+    const float2 axisZ = ProjectCovarianceAxis(mul(basis, RotateSplatAxis(splat.rotation, float3(0, 0, splat.scale.z))),
+                                               center, inverseW);
+    const float3 screenX = float3(axisX.x, axisY.x, axisZ.x);
+    const float3 screenY = float3(axisX.y, axisY.y, axisZ.y);
+    const float xx = dot(screenX, screenX), yy = dot(screenY, screenY), xy = dot(screenX, screenY);
+    const float halfTrace = 0.5 * (xx + yy);
+    const float radial = length(float2(0.5 * (xx - yy), xy));
+    const float majorVariance = halfTrace + radial;
+    const float3 covarianceArea = cross(screenX, screenY);
+    const float minorVariance = dot(covarianceArea, covarianceArea) / majorVariance;
+    if (!isfinite(majorVariance) || !isfinite(minorVariance) || majorVariance <= 0.0 || minorVariance <= 0.0)
+        return output;
+
+    const float angle = radial > 0.0 ? 0.5 * atan2(2.0 * xy, xx - yy) : 0.0;
+    const float2 major = float2(cos(angle), sin(angle)) * sqrt(majorVariance);
+    const float2 minor = float2(-sin(angle), cos(angle)) * sqrt(minorVariance);
+    const float2 corner = float2((vertex & 1u) != 0u ? 3.0 : -3.0, (vertex & 2u) != 0u ? 3.0 : -3.0);
+    const float2 offsetNdc = (major * corner.x + minor * corner.y) * 2.0 * camera.renderExtent.zw;
+    output.position = float4(clip.xy + offsetNdc * clip.w, clip.zw);
+    output.gaussian = corner;
+
+    const float3 view = worldCenter.xyz - camera.cameraWorldPosition.xyz;
+    output.distanceFromCamera = length(view);
+    const float3 worldDirection = view / max(output.distanceFromCamera, 1e-8);
+    // Applying inverse node rotation to the viewing direction is equivalent
+    // to rotating the SH coefficients. Column lengths remove authored scale.
+    const float3 localDirection = float3(
+        dot(worldDirection, normalize(mul(basis, float3(1, 0, 0)))),
+        dot(worldDirection, normalize(mul(basis, float3(0, 1, 0)))),
+        dot(worldDirection, normalize(mul(basis, float3(0, 0, 1)))));
+    const float3 color = EvaluateSplatColor(draw.coefficients + instance * draw.coefficientCount * 3u,
+                                           draw.coefficientCount, localDirection);
+    output.colorOpacity = float4(color, splat.centerOpacity.w);
+    return output;
+}
+
+float CameraDistanceDepth(float4 position, float distanceFromCamera)
+{
+    const float clipWPerUnit = mul(camera.viewProj, float4(camera.cameraForward.xyz, 0.0)).w;
+    if (abs(clipWPerUnit) <= 1e-6)
+        return position.z;
+
+    // Express the center's radial distance as reverse-Z depth along this
+    // pixel ray, allowing ordinary transparent geometry to share the sort.
+    const float2 ndc = position.xy * camera.renderExtent.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    const float4 nearPoint = mul(camera.inverseViewProj, float4(ndc, 1.0, 1.0));
+    const float3 cameraOrigin = camera.cameraWorldPosition.xyz;
+    const float3 ray = normalize(nearPoint.xyz / nearPoint.w - cameraOrigin);
+    const float4 projected = mul(camera.viewProj, float4(cameraOrigin + ray * distanceFromCamera, 1.0));
+    return projected.w > 0.0 && isfinite(projected.z) ? saturate(projected.z / projected.w) : position.z;
+}
+
+[shader("fragment")]
+[earlydepthstencil]
+void fragMain(SplatVertex input
+#if defined(OIT_MULTISAMPLED_GATHER)
+              , uint sampleIndex : SV_SampleIndex
+#endif
+              )
+{
+    const float squaredRadius = dot(input.gaussian, input.gaussian);
+    if (squaredRadius > 9.0 || !all(isfinite(input.colorOpacity)))
+        return;
+    const float alpha = input.colorOpacity.a * exp(-0.5 * squaredRadius);
+    if (alpha <= 0.0)
+        return;
+    const uint2 pixel = uint2(input.position.xy);
+    const uint index = draw.boundedOitReservation != 0u ? AllocateBoundedOitNode(pixel) : AllocateOitNode(pixel);
+    if (index == INVALID_NODE_INDEX)
+        return;
+    uint flags = draw.colorFlags;
+#if defined(OIT_MULTISAMPLED_GATHER)
+    flags |= OitSampleFlags(sampleIndex);
+#endif
+    AppendOitNode(pixel, index, CameraDistanceDepth(input.position, input.distanceFromCamera),
+                  float4(input.colorOpacity.rgb, alpha), flags);
+}

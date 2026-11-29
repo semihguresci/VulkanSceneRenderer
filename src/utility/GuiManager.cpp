@@ -5571,7 +5571,7 @@ void GuiManager::drawSceneControls(
   if (ImGui::BeginPopupModal("Open model", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
     ImGui::SetNextItemWidth(std::min(workSize.x * .75f, 360.f * ImGui::GetStyle().FontScaleDpi));
     if (openModel) ImGui::SetKeyboardFocusHere();
-    ImGui::InputTextWithHint("Model path", "IFC, glTF, GLB, USD or VDB", &modelPathInput_);
+    ImGui::InputTextWithHint("Model path", "IFC, glTF, GLB, PLY, USD or VDB", &modelPathInput_);
     ImGui::TextDisabled("Import scale  %s", ImportScaleLabel(importScale_).c_str());
     ImGui::BeginDisabled(modelPathInput_.empty());
     if (ImGui::Button("Open")) {

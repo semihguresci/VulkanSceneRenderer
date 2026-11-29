@@ -12,6 +12,7 @@ static const uint OIT_NODE_STANDARD_OVERLAY = OIT_NODE_DISPLAY_OVERLAY | (3u << 
 // Zero denotes the single-sample list. Tags 1 through 64 identify an MSAA
 // sample without changing the node stride or consuming overlay priority bits.
 static const uint OIT_NODE_SAMPLE_MASK = 0x7f0u;
+static const uint OIT_NODE_SRGB_GAUSSIAN = 1u << 11u;
 
 uint OitSampleFlags(uint sampleIndex)
 {
@@ -26,6 +27,32 @@ struct TransparentNode
     uint flags;
     uint fogSortRank;
 };
+
+float3 OitEncodeSrgb(float3 linear)
+{
+    const float3 magnitude = abs(linear);
+    const float3 encoded = select(magnitude <= 0.0031308,
+        12.92 * magnitude, 1.055 * pow(magnitude, 1.0 / 2.4) - 0.055);
+    return sign(linear) * encoded;
+}
+
+float3 OitDecodeSrgb(float3 encoded)
+{
+    const float3 magnitude = abs(encoded);
+    const float3 linear = select(magnitude <= 0.04045,
+        magnitude / 12.92, pow((magnitude + 0.055) / 1.055, 2.4));
+    return sign(encoded) * linear;
+}
+
+bool OitNodeUsesSrgb(TransparentNode node)
+{
+    return (node.flags & OIT_NODE_SRGB_GAUSSIAN) != 0u;
+}
+
+float3 OitNodeLinearColor(TransparentNode node)
+{
+    return OitNodeUsesSrgb(node) ? OitDecodeSrgb(node.color.rgb) : node.color.rgb;
+}
 
 bool OitNodePrecedes(TransparentNode a, TransparentNode b)
 {
@@ -57,7 +84,10 @@ bool OitNodePrecedes(TransparentNode a, TransparentNode b)
         return aRgb.r > bRgb.r;
     if (aRgb.g != bRgb.g)
         return aRgb.g > bRgb.g;
-    return aRgb.b > bRgb.b;
+    if (aRgb.b != bRgb.b)
+        return aRgb.b > bRgb.b;
+    // Identical numeric triples in different transfer spaces are different colors.
+    return OitNodeUsesSrgb(a) && !OitNodeUsesSrgb(b);
 }
 
 struct OitMetadataBuffer

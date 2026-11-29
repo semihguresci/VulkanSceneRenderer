@@ -294,6 +294,12 @@ target_link_libraries(hand_kinematics_tests PRIVATE VulkanSceneRenderer_asl_pose
 container_stage_runtime_dlls(hand_kinematics_tests)
 add_test(NAME hand_kinematics_tests COMMAND hand_kinematics_tests)
 
+add_executable(gaussian_splat_asset_tests
+    ${CMAKE_SOURCE_DIR}/tests/scene/gaussian_splat_asset_tests.cpp)
+target_link_libraries(gaussian_splat_asset_tests PRIVATE VulkanSceneRenderer_geometry GTest::gtest_main)
+container_stage_runtime_dlls(gaussian_splat_asset_tests)
+add_test(NAME gaussian_splat_asset_tests COMMAND gaussian_splat_asset_tests)
+
 set(TESTS_DIR "${CMAKE_SOURCE_DIR}/tests")
 set(TEST_RESULTS_DIR "${CMAKE_BINARY_DIR}/test_results")
 file(MAKE_DIRECTORY ${TEST_RESULTS_DIR})

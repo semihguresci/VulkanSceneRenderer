@@ -1,0 +1,423 @@
+#include "Container/renderer/effects/GaussianSplatPass.h"
+
+#include "Container/renderer/core/FrameRecorder.h"
+#include "Container/renderer/core/RenderGraph.h"
+#include "Container/renderer/deferred/DeferredRasterFrameState.h"
+#include "Container/renderer/effects/OitManager.h"
+#include "Container/renderer/effects/ScreenReflectionPass.h"
+#include "Container/renderer/resources/FrameResourceRegistry.h"
+#include "Container/renderer/resources/FrameResourceManager.h"
+#include "Container/renderer/scene/SceneViewport.h"
+#include "Container/scene/GaussianSplatAsset.h"
+#include "Container/utility/AllocationManager.h"
+#include "Container/utility/FileLoader.h"
+#include "Container/utility/PipelineManager.h"
+#include "Container/utility/VulkanDevice.h"
+#include "Container/utility/ShaderModule.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace container::renderer {
+namespace {
+
+constexpr VkDeviceSize kAssetByteBudget = 512ull * 1024 * 1024;
+constexpr auto kDrawStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+constexpr auto kReadOnlyDepth = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+// Matches OIT_NODE_SRGB_GAUSSIAN in oit_common.slang.
+constexpr uint32_t kSrgbGaussianOitFlag = 1u << 11u;
+
+struct alignas(16) GpuGaussianSplat {
+  glm::vec4 centerOpacity;
+  glm::vec4 rotation;
+  glm::vec4 scale;
+};
+
+struct alignas(16) GaussianDrawPushConstants {
+  glm::mat4 worldFromField;
+  VkDeviceAddress splats;
+  VkDeviceAddress coefficients;
+  uint32_t coefficientCount;
+  uint32_t colorFlags;
+  uint32_t boundedOitReservation;
+};
+
+static_assert(sizeof(GpuGaussianSplat) == 48);
+static_assert(offsetof(GaussianDrawPushConstants, splats) == 64);
+static_assert(offsetof(GaussianDrawPushConstants, coefficients) == 72);
+static_assert(offsetof(GaussianDrawPushConstants, coefficientCount) == 80);
+static_assert(offsetof(GaussianDrawPushConstants, boundedOitReservation) == 88);
+static_assert(sizeof(GaussianDrawPushConstants) == 96);
+
+struct GpuGaussianField {
+  VkDeviceSize splatOffset{};
+  VkDeviceSize coefficientOffset{};
+  uint32_t count{};
+  uint32_t coefficientCount{};
+  uint32_t colorFlags{};
+};
+
+VkDeviceAddress addressOf(VkDevice device, VkBuffer buffer) {
+  const VkBufferDeviceAddressInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buffer};
+  return vkGetBufferDeviceAddress(device, &info);
+}
+
+struct ShaderModule {
+  VkDevice device{};
+  VkShaderModule handle{};
+
+  ShaderModule(VkDevice device, const std::filesystem::path& path)
+      : device(device), handle(gpu::createShaderModule(device, container::util::readFile(path))) {}
+  ~ShaderModule() { destroyOwnedShaderModule(device, handle, nullptr); }
+  ShaderModule(const ShaderModule&) = delete;
+  ShaderModule& operator=(const ShaderModule&) = delete;
+};
+
+VkImageView depthForGather(const FrameRecordParams& frame, bool multisampled) {
+  const auto technique = frame.runtime.activeTechnique;
+  if (!multisampled) {
+    const auto* depth = frame.imageBinding(technique, "depth-sampling-view");
+    return depth ? depth->view : VK_NULL_HANDLE;
+  }
+
+  const auto* target = frame.framebufferBinding(technique, technique == RenderTechniqueId::ForwardRaster
+      ? "lighting-framebuffer" : "lighting-framebuffer-msaa");
+  if (!target || !target->renderPass || !target->framebuffer ||
+      target->renderPass->depth.attachment >= target->framebuffer->attachments.size())
+    return VK_NULL_HANDLE;
+  return target->framebuffer->attachments[target->renderPass->depth.attachment];
+}
+
+} // namespace
+
+struct GaussianSplatGpuGeneration {
+  gpu::AllocationManager* allocator{};
+  std::shared_ptr<const scene::GaussianSplatAsset> source;
+  gpu::AllocatedBuffer splats;
+  gpu::AllocatedBuffer coefficients;
+  VkDeviceAddress splatAddress{};
+  VkDeviceAddress coefficientAddress{};
+  std::vector<GpuGaussianField> fields;
+
+  explicit GaussianSplatGpuGeneration(gpu::AllocationManager& allocator) : allocator(&allocator) {}
+  ~GaussianSplatGpuGeneration() {
+    allocator->destroyBuffer(coefficients);
+    allocator->destroyBuffer(splats);
+  }
+  [[nodiscard]] VkDeviceSize bytes() const noexcept {
+    return splats.allocation_info.size + coefficients.allocation_info.size;
+  }
+};
+
+namespace {
+
+bool canReserveBoundedOit(const FrameRecordParams& frame, const GaussianSplatGpuGeneration& generation,
+                          bool multisampled) {
+  const auto technique = frame.runtime.activeTechnique;
+  const auto* nodes = frame.bufferBinding(technique, "oit-node-buffer");
+  if (!nodes || nodes->size / sizeof(OitNode) < kOitCounterStripeCount)
+    return false;
+
+  uint64_t samples = 1;
+  if (multisampled) {
+    const auto* color = frame.imageBinding(technique, "scene-color-msaa");
+    if (!color)
+      return false;
+    samples = color->samples;
+  }
+  const auto [width, height] = frame.runtime.sceneExtent;
+  const uint64_t pixelsPerStripe = (uint64_t{width} + kOitCounterStripeCount - 1) / kOitCounterStripeCount * height;
+  if (!pixelsPerStripe || !samples || samples > 64)
+    return false;
+
+  // Each strip quad covers a pixel sample at most once. Each row contributes
+  // at most ceil(width / stripe count) pixels to any one counter.
+  constexpr uint64_t maxCounter = std::numeric_limits<uint32_t>::max();
+  constexpr uint64_t maxPreviousOrdinal = maxCounter / kOitCounterStripeCount + 2;
+  uint64_t remainingSplats = (maxCounter - maxPreviousOrdinal) / pixelsPerStripe / samples;
+  for (const auto& instance : frame.gaussianSplats.instances) {
+    const uint64_t count = generation.fields[instance.fieldIndex].count;
+    if (count > remainingSplats)
+      return false;
+    remainingSplats -= count;
+  }
+  return true;
+}
+
+} // namespace
+
+struct GaussianSplatPass::Impl {
+  std::shared_ptr<gpu::VulkanDevice> device;
+  gpu::AllocationManager& allocator;
+  gpu::PipelineManager& pipelines;
+  VkPipelineLayout layout{};
+  VkPipeline scalar{};
+  VkPipeline multisample{};
+  PreparedAsset active;
+  std::vector<PreparedAsset> frames;
+
+  VkPipeline createPipeline(const std::filesystem::path& directory, RenderingPassHandle lighting,
+                            VkPipelineLayout candidateLayout, bool sampleShading) {
+    const auto suffix = sampleShading ? "_msaa" : "";
+    const ShaderModule vertex(device->device(), directory / ("gaussian_splats" + std::string(suffix) + ".vert.spv"));
+    const ShaderModule fragment(device->device(), directory / ("gaussian_splats" + std::string(suffix) + ".frag.spv"));
+    const std::array stages{
+        VkPipelineShaderStageCreateInfo{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vertex.handle, .pName = "vertMain"},
+        VkPipelineShaderStageCreateInfo{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fragment.handle, .pName = "fragMain"}};
+    const VkPipelineVertexInputStateCreateInfo vertexInput{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    const VkPipelineInputAssemblyStateCreateInfo assembly{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP};
+    const VkPipelineViewportStateCreateInfo viewport{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
+    const VkPipelineRasterizationStateCreateInfo raster{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE,
+        .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.f};
+    const VkPipelineMultisampleStateCreateInfo samples{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = lighting->samples, .sampleShadingEnable = sampleShading ? VK_TRUE : VK_FALSE,
+        .minSampleShading = 1.f};
+    const VkPipelineDepthStencilStateCreateInfo depth{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_FALSE, .depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL};
+    const VkPipelineColorBlendStateCreateInfo blend{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    const std::array dynamicStates{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    const VkPipelineDynamicStateCreateInfo dynamic{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = static_cast<uint32_t>(dynamicStates.size()), .pDynamicStates = dynamicStates.data()};
+    gpu::RenderingPass depthPass;
+    depthPass.depthFormat = lighting->depthFormat;
+    depthPass.samples = lighting->samples;
+    RenderingGraphicsPipelineCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    info.stageCount = static_cast<uint32_t>(stages.size());
+    info.pStages = stages.data();
+    info.pVertexInputState = &vertexInput;
+    info.pInputAssemblyState = &assembly;
+    info.pViewportState = &viewport;
+    info.pRasterizationState = &raster;
+    info.pMultisampleState = &samples;
+    info.pDepthStencilState = &depth;
+    info.pColorBlendState = &blend;
+    info.pDynamicState = &dynamic;
+    info.layout = candidateLayout;
+    info.renderPass = &depthPass;
+    return pipelines.createGraphicsPipeline(info, "gaussian-splats" + std::string(suffix));
+  }
+};
+
+GaussianSplatPass::GaussianSplatPass(std::shared_ptr<gpu::VulkanDevice> device,
+                                  gpu::AllocationManager& allocator, gpu::PipelineManager& pipelines)
+    : impl_(new Impl{std::move(device), allocator, pipelines}) {}
+
+GaussianSplatPass::~GaussianSplatPass() { releasePipelines(); }
+
+void GaussianSplatPass::releasePipelines() noexcept {
+  auto& state = *impl_;
+  state.pipelines.destroyPipeline(state.scalar);
+  state.pipelines.destroyPipeline(state.multisample);
+  state.pipelines.destroyPipelineLayout(state.layout);
+  state.frames.clear();
+}
+
+void GaussianSplatPass::createPipelines(const std::filesystem::path& shaderRoot,
+                                       VkDescriptorSetLayout frameLightingLayout, VkDescriptorSetLayout oitLayout,
+                                       RenderingPassHandle scalarLightingPass,
+                                       RenderingPassHandle forwardMsaaLightingPass,
+                                       RenderingPassHandle deferredMsaaLightingPass) {
+  if (!scalarLightingPass || !frameLightingLayout || !oitLayout)
+    return;
+  auto& state = *impl_;
+  VkPipelineLayout layout{};
+  VkPipeline scalar{}, multisample{};
+  try {
+    const auto shaders = shaderRoot / "spv_shaders";
+    layout = state.pipelines.createPipelineLayout({frameLightingLayout, oitLayout},
+                                                 {{kDrawStages, 0, sizeof(GaussianDrawPushConstants)}});
+    scalar = state.createPipeline(shaders, scalarLightingPass, layout, false);
+    const auto msaaPass = forwardMsaaLightingPass ? forwardMsaaLightingPass : deferredMsaaLightingPass;
+    if (msaaPass && msaaPass->samples != VK_SAMPLE_COUNT_1_BIT && state.device->enabledFeatures().sampleRateShading)
+      multisample = state.createPipeline(shaders, msaaPass, layout, true);
+  } catch (...) {
+    state.pipelines.destroyPipeline(multisample);
+    state.pipelines.destroyPipeline(scalar);
+    state.pipelines.destroyPipelineLayout(layout);
+    throw;
+  }
+  releasePipelines();
+  state.layout = layout;
+  state.scalar = scalar;
+  state.multisample = multisample;
+}
+
+GaussianSplatPass::PreparedAsset GaussianSplatPass::prepareAsset(std::shared_ptr<const scene::GaussianSplatAsset> asset) {
+  if (!asset || asset->fields.empty())
+    return {};
+  auto& state = *impl_;
+  if (state.active && state.active->source == asset)
+    return state.active;
+
+  auto generation = std::make_shared<GaussianSplatGpuGeneration>(state.allocator);
+  generation->source = std::move(asset);
+  generation->fields.reserve(generation->source->fields.size());
+  VkDeviceSize uploadBytes = 0;
+  size_t splatCount = 0, coefficientFloatCount = 0;
+  for (const auto& field : generation->source->fields) {
+    const VkDeviceSize count = field.splats.size();
+    const uint32_t coefficients = field.coefficientCount;
+    if (count > std::numeric_limits<uint32_t>::max() ||
+        (coefficients != 1u && coefficients != 4u && coefficients != 9u && coefficients != 16u) ||
+        field.coefficients.size() != count * coefficients)
+      throw std::invalid_argument("Invalid Gaussian splat field or spherical harmonic count");
+    const VkDeviceSize fieldBytes = count * (sizeof(GpuGaussianSplat) + coefficients * 3u * sizeof(float));
+    if (fieldBytes > kAssetByteBudget - uploadBytes)
+      throw std::runtime_error("Gaussian splats exceed the 512 MiB GPU asset limit");
+    uploadBytes += fieldBytes;
+    splatCount += field.splats.size();
+    coefficientFloatCount += field.coefficients.size() * 3u;
+  }
+  if (uploadBytes == 0)
+    return {};
+
+  std::vector<GpuGaussianSplat> packedSplats;
+  std::vector<float> packedCoefficients;
+  packedSplats.reserve(splatCount);
+  packedCoefficients.reserve(coefficientFloatCount);
+  for (const auto& field : generation->source->fields) {
+    const auto flags = field.colorSpace == scene::GaussianSplatColorSpace::Srgb ? kSrgbGaussianOitFlag : 0u;
+    generation->fields.push_back({.splatOffset = packedSplats.size() * sizeof(GpuGaussianSplat),
+        .coefficientOffset = packedCoefficients.size() * sizeof(float),
+        .count = static_cast<uint32_t>(field.splats.size()), .coefficientCount = field.coefficientCount,
+        .colorFlags = flags});
+    for (const auto& splat : field.splats) {
+      const auto q = splat.rotation;
+      packedSplats.push_back({glm::vec4(splat.position, splat.opacity), glm::vec4(q.x, q.y, q.z, q.w),
+                              glm::vec4(splat.scale, 0.f)});
+    }
+    for (const auto& coefficient : field.coefficients)
+      packedCoefficients.insert(packedCoefficients.end(), {coefficient.x, coefficient.y, coefficient.z});
+  }
+  constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+  generation->splats = state.allocator.uploadBuffer(std::as_bytes(std::span(packedSplats)), usage);
+  generation->coefficients = state.allocator.uploadBuffer(std::as_bytes(std::span(packedCoefficients)), usage);
+  generation->splatAddress = addressOf(state.device->device(), generation->splats.buffer);
+  generation->coefficientAddress = addressOf(state.device->device(), generation->coefficients.buffer);
+  if (!generation->splatAddress || !generation->coefficientAddress)
+    throw std::runtime_error("Device address unavailable for Gaussian splat buffers");
+  return generation;
+}
+
+void GaussianSplatPass::publishAsset(PreparedAsset asset) noexcept { impl_->active = std::move(asset); }
+
+void GaussianSplatPass::setAsset(std::shared_ptr<const scene::GaussianSplatAsset> asset) {
+  publishAsset(prepareAsset(std::move(asset)));
+}
+
+FrameGaussianSplatState GaussianSplatPass::captureFrame(uint32_t imageIndex,
+                                                       std::span<const GaussianSplatInstance> instances) {
+  auto& state = *impl_;
+  if (imageIndex >= state.frames.size())
+    state.frames.resize(static_cast<size_t>(imageIndex) + 1);
+  FrameGaussianSplatState result;
+  if (state.active && !instances.empty()) {
+    result.generation = state.active;
+    result.instances.reserve(instances.size());
+    for (const auto& instance : instances)
+      if (instance.fieldIndex < state.active->fields.size() && state.active->fields[instance.fieldIndex].count)
+        result.instances.push_back(instance);
+  }
+  state.frames[imageIndex] = result.hasDraws() ? result.generation : PreparedAsset{};
+  return result;
+}
+
+VkDeviceSize GaussianSplatPass::allocationBytes() const noexcept {
+  const auto& state = *impl_;
+  VkDeviceSize bytes = state.active ? state.active->bytes() : 0;
+  for (auto it = state.frames.begin(); it != state.frames.end(); ++it) {
+    if (*it && *it != state.active && std::find(state.frames.begin(), it, *it) == it)
+      bytes += (*it)->bytes();
+  }
+  return bytes;
+}
+
+bool GaussianSplatPass::ready(const FrameRecordParams& frame) const {
+  const bool multisampled = usesMultisampleOit(frame);
+  const auto technique = frame.runtime.activeTechnique;
+  return frame.gaussianSplats.hasDraws() && rasterFrameAllowsOit(frame) &&
+      !capturesRawScreenReflectionDiagnostic(frame) &&
+      (multisampled ? impl_->multisample : impl_->scalar) && depthForGather(frame, multisampled) &&
+      frame.descriptorSet(technique, "frame-lighting-descriptor-set") &&
+      frame.descriptorSet(technique, "oit-descriptor-set");
+}
+
+bool GaussianSplatPass::supportsMultisampleGather() const noexcept {
+  return impl_->multisample != VK_NULL_HANDLE;
+}
+
+void GaussianSplatPass::record(VkCommandBuffer command, const FrameRecordParams& frame) const {
+  const auto& state = *impl_;
+  const bool multisampled = usesMultisampleOit(frame);
+  const auto technique = frame.runtime.activeTechnique;
+  const auto& generation = *frame.gaussianSplats.generation;
+  const uint32_t boundedReservation = canReserveBoundedOit(frame, generation, multisampled) ? 1u : 0u;
+  const VkExtent2D extent = frame.runtime.sceneExtent;
+  const VkMemoryBarrier2 oitBarrier{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+  const VkDependencyInfo sync{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1, .pMemoryBarriers = &oitBarrier};
+  vkCmdPipelineBarrier2(command, &sync);
+
+  const VkRenderingAttachmentInfo depth{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = depthForGather(frame, multisampled), .imageLayout = kReadOnlyDepth,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_NONE};
+  const VkRenderingInfo rendering{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, extent}, .layerCount = 1, .pDepthAttachment = &depth};
+  vkCmdBeginRendering(command, &rendering);
+  recordSceneViewportAndScissor(command, extent);
+  vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, multisampled ? state.multisample : state.scalar);
+  const std::array sets{frame.descriptorSet(technique, "frame-lighting-descriptor-set"),
+                         frame.descriptorSet(technique, "oit-descriptor-set")};
+  vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, state.layout, 0,
+                          static_cast<uint32_t>(sets.size()), sets.data(), 0, nullptr);
+  for (const auto& instance : frame.gaussianSplats.instances) {
+    const auto& field = generation.fields[instance.fieldIndex];
+    const GaussianDrawPushConstants push{.worldFromField = instance.world,
+        .splats = generation.splatAddress + field.splatOffset,
+        .coefficients = generation.coefficientAddress + field.coefficientOffset,
+        .coefficientCount = field.coefficientCount, .colorFlags = field.colorFlags,
+        .boundedOitReservation = boundedReservation};
+    vkCmdPushConstants(command, state.layout, kDrawStages, 0, sizeof(push), &push);
+    vkCmdDraw(command, 4, field.count, 0, 0);
+  }
+  vkCmdEndRendering(command);
+}
+
+void registerGaussianSplatPass(RenderGraphBuilder& graph) {
+  graph.addPass(RenderPassId::GaussianSplats,
+                {RenderPassId::OitClear, RenderPassId::Lighting, RenderPassId::BimReflectionDisplayOverlays},
+                [](VkCommandBuffer command, const FrameRecordParams& frame) {
+                  frame.services.gaussianSplatPass->record(command, frame);
+                });
+  graph.setPassReadiness(RenderPassId::GaussianSplats, [](const FrameRecordParams& frame) {
+    const auto* pass = frame.services.gaussianSplatPass;
+    return pass && pass->ready(frame) ? renderPassReady() : renderPassNotNeeded();
+  });
+  graph.setPassResourceAccess(RenderPassId::GaussianSplats,
+                              {RenderResourceId::SceneDepth, RenderResourceId::OitStorage}, {},
+                              {RenderResourceId::OitStorage});
+}
+
+} // namespace container::renderer

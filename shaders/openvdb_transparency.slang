@@ -30,7 +30,8 @@ VolumeTransparentLayers LoadVolumeTransparentLayers(uint2 pixel, uint sampleFlag
 void CompositeVolumeLayer(uint index, inout float3 integrated, inout float transmittance) {
     TransparentNode node = volumeOitNodes[index];
     float alpha = saturate(VolumeOitFinite(node.color.a, 0.0));
-    float3 color = all(isfinite(node.color.rgb)) ? node.color.rgb : 0.0.xxx;
+    float3 color = OitNodeLinearColor(node);
+    color = all(isfinite(color)) ? color : 0.0.xxx;
     integrated += transmittance * alpha * color;
     transmittance *= 1.0 - alpha;
 }

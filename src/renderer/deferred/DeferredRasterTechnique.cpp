@@ -1977,6 +1977,7 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
       {RenderResourceId::SceneColor, RenderResourceId::SceneDepth}, {RenderResourceId::OitStorage},
       {RenderResourceId::SceneColor, RenderResourceId::OitStorage});
 
+  registerGaussianSplatPass(graph);
   registerVolumetricFogPreparePass(graph, RenderPassId::Lighting, deferred);
   graph.addPass(RenderPassId::OpenVdbVolume, recordVolume);
   graph.setPassReadiness(RenderPassId::OpenVdbVolume,

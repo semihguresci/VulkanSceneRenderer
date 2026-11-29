@@ -27,6 +27,7 @@ target_link_libraries(VulkanSceneRenderer_openvdb PUBLIC
     nlohmann_json::nlohmann_json)
 
 add_library(VulkanSceneRenderer_geometry
+    ../scene/GaussianSplatAsset.cpp
     DotBimLoader.cpp
     GeometryLod.cpp
     GeometryLodCache.cpp

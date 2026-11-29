@@ -177,7 +177,7 @@ bool shouldRecordTransparentOit(
   }
 
   return !p.debug.fullWireframe() &&
-         (hasTransparentDrawCommands(p) || hasBimNativeOitDrawCommands(p) ||
+         (hasTransparentDrawCommands(p) || hasBimNativeOitDrawCommands(p) || p.gaussianSplats.hasDraws() ||
           ((hasMultisampleBimOverlayDraws(p) || hasMultisampleRasterWireframeOverlayDraws(p) ||
             hasMultisampleRasterEditorDiagnosticDraws(p)) &&
            usesMultisampleOit(p)));

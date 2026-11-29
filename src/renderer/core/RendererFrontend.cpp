@@ -110,6 +110,7 @@
 #include "Container/renderer/raytracing/RayInstanceTransformPass.h"
 #include "Container/renderer/scene/PbrAuxiliaryPass.h"
 #include "Container/renderer/effects/ScreenReflectionPass.h"
+#include "Container/renderer/effects/GaussianSplatPass.h"
 #include "Container/renderer/effects/VolumetricFogPass.h"
 #include "Container/renderer/shadow/ShadowPipelineBridge.h"
 #include "Container/renderer/shadow/ShadowResourceBridge.h"
@@ -4177,6 +4178,7 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
         {"generating", subs_.environmentManager->environmentGenerating()},
         {"skyMode", static_cast<uint32_t>(subs_.environmentManager->activeSkyMode())},
         {"status", subs_.environmentManager->environmentStatus()}};
+  appendGaussianSplatTelemetry(json);
   if (subs_.environmentManager && subs_.lightingManager) {
     const auto& environment = subs_.lightingManager->lightingSettings().environment;
     json["environment"]["yawDegrees"] = environment.yawDegrees;
@@ -4652,6 +4654,10 @@ void RendererFrontend::recreateSwapchain(std::optional<VkFormat> requestedFormat
   const VkFormat previousFormat = swapchain.imageFormat();
   const VkExtent2D previousExtent = swapchain.extent();
   const size_t previousImageCount = swapchain.imageCount();
+  if (subs_.gaussianSplatPass) {
+    for (uint32_t image = 0; image < previousImageCount; ++image)
+      (void)subs_.gaussianSplatPass->captureFrame(image, {});
+  }
   if (!swapchain.recreate(requestedFormat))
     return;
   if (subs_.rendererTelemetry)
@@ -5919,9 +5925,14 @@ bool RendererFrontend::reloadSceneModel(const std::string &path,
                          ? &*modelLoad_->ready->gltf : nullptr;
     const auto* preparedTextures = prepared && modelLoad_->ready->gltfTextures
         ? &*modelLoad_->ready->gltfTextures : nullptr;
+    GaussianSplatPass::PreparedAsset stagedSplats;
+    if (prepared && prepared->gaussianSplats) {
+      ensureGaussianSplatPass();
+      stagedSplats = subs_.gaussianSplatPass->prepareAsset(prepared->gaussianSplats);
+    }
     auto* streamed = prepared && modelLoad_->uploadedGeometry ? &*modelLoad_->uploadedGeometry : nullptr;
     auto* bindSource = streamed && modelLoad_->ready->rigidGeometry ? &*modelLoad_->ready->rigidGeometry : nullptr;
-    return subs_.sceneController->reloadSceneModel(
+    const bool loaded = subs_.sceneController->reloadSceneModel(
         modelPath, scale, buffers_.objects.front(),
         buffers_.objectCapacities.front(),
         cameraBuffer, sceneState_.indexType, sceneState_.rootNode,
@@ -5935,6 +5946,9 @@ bool RendererFrontend::reloadSceneModel(const std::string &path,
             *commitStarted = true;
         }, primaryGeometryLods_.buffer.allocation_info.size, streamed, bindSource,
         releasingTextureTailBytes, preparedTextures);
+    if (loaded && subs_.gaussianSplatPass && prepared)
+      subs_.gaussianSplatPass->publishAsset(std::move(stagedSplats));
+    return loaded;
   };
   auto refreshSceneState = [&](bool replacedModel) {
     // reloadPrimary can replace the first object buffer before
@@ -6611,6 +6625,7 @@ void RendererFrontend::shutdown() {
 
   subs_.temporalManager.reset();
   subs_.screenReflectionPass.reset();
+  subs_.gaussianSplatPass.reset();
   subs_.volumetricFogPass.reset();
   subs_.gltfDeformationPass.reset();
   subs_.gpuHierarchyPass.reset();
@@ -6688,9 +6703,10 @@ void RendererFrontend::createRenderPasses() {
 }
 
 void RendererFrontend::createGraphicsPipelines() {
-  resources_.builtPipelines = buildGraphicsPipelines(
-      activeShaderReload_ ? activeShaderReload_->directory : container::util::executableDirectory(),
-      resources_.renderPasses.postProcess);
+  const auto shaderDirectory = activeShaderReload_ ? activeShaderReload_->directory
+                                                   : container::util::executableDirectory();
+  resources_.builtPipelines = buildGraphicsPipelines(shaderDirectory, resources_.renderPasses.postProcess);
+  createGaussianSplatPipelines(shaderDirectory);
   ++presentationPipelineGeneration_;
 }
 
@@ -6774,6 +6790,8 @@ void RendererFrontend::updateSwapchainRendering(VkFormat previousFormat) {
 }
 
 void RendererFrontend::destroyGraphicsPipelines() {
+  if (subs_.gaussianSplatPass)
+    subs_.gaussianSplatPass->releasePipelines();
   if (subs_.pipelineBuilder)
     subs_.pipelineBuilder->destroy(resources_.builtPipelines);
 }
@@ -6843,6 +6861,12 @@ void RendererFrontend::processShaderReload(bool request, bool wait) {
     if (subs_.ddgiManager && !subs_.ddgiManager->publishSceneHistoryReset(ddgiReset)) {
       subs_.pipelineBuilder->destroy(candidate);
       throw std::runtime_error("DDGI history reset became stale during shader reload");
+    }
+    try {
+      createGaussianSplatPipelines(compiled->directory);
+    } catch (...) {
+      subs_.pipelineBuilder->destroy(candidate);
+      throw;
     }
     std::swap(resources_.builtPipelines, candidate);
     subs_.pipelineBuilder->destroy(candidate);
@@ -11287,6 +11311,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
                                                                refraction && usesMultisampleOit(p)),
         .availability = frameResources.frame(imageIndex)->sceneRefractionAvailability.buffer};
   }
+  prepareGaussianSplatFrame(p);
   return p;
 }
 
@@ -11409,7 +11434,8 @@ SceneProviderSyncInput RendererFrontend::buildSceneProviderSyncInput(const MeshS
         subs_.sceneController ? subs_.sceneController->objectDataRevision()
                               : 0u;
     syncInput.mesh = MeshSceneProviderSyncInput{
-        .available = meshAsset.primitiveCount > 0 || meshAsset.bounds.valid,
+        .available = meshAsset.primitiveCount > 0 ||
+                     (meshAsset.bounds.valid && !sceneManager.gaussianSplatAsset()),
         .primitiveCount = meshAsset.primitiveCount,
         .materialCount = meshAsset.materialCount,
         .instanceCount = meshAsset.instanceCount,
@@ -11463,6 +11489,7 @@ SceneProviderSyncInput RendererFrontend::buildSceneProviderSyncInput(const MeshS
     };
   }
 
+  syncInput.gaussianSplats = gaussianSplatProviderInput();
   return syncInput;
 }
 

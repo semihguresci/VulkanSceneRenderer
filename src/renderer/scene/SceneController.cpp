@@ -6,6 +6,7 @@
 #include "Container/renderer/scene/AuthoredLodSelection.h"
 #include "Container/renderer/scene/ScenePrimitives.h"
 #include "Container/renderer/scene/TextureMipDemand.h"
+#include "Container/scene/SceneProvider.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/GeometryUploadBatch.h"
 #include "Container/utility/GuiManager.h"
@@ -2432,7 +2433,7 @@ uint32_t SceneController::canonicalNodeIndexForObject(uint32_t objectIndex) cons
 
 SceneNodeWorldBounds SceneController::nodeWorldBounds(uint32_t nodeIndex) const {
   if (nodeIndex == container::scene::SceneGraph::kInvalidNode ||
-      objectData_.empty()) {
+      (objectData_.empty() && !sceneManager_.gaussianSplatAsset())) {
     return {};
   }
 
@@ -2459,6 +2460,19 @@ SceneNodeWorldBounds SceneController::nodeWorldBounds(uint32_t nodeIndex) const 
   glm::vec3 boundsMin{std::numeric_limits<float>::max()};
   glm::vec3 boundsMax{std::numeric_limits<float>::lowest()};
   bool hasBounds = false;
+  if (sceneManager_.gaussianSplatAsset()) {
+    for (const uint32_t id : nodeSubtree) {
+      if (!sceneGraph_.isNodeEffectivelyVisible(id))
+        continue;
+      const auto& node = *sceneGraph_.getNode(id);
+      const auto splats = sceneManager_.gaussianSplatNodeBounds(node.sourceNodeIndex, node.worldTransform);
+      if (!splats.valid)
+        continue;
+      expandBounds(boundsMin, boundsMax, splats.min);
+      expandBounds(boundsMin, boundsMax, splats.max);
+      hasBounds = true;
+    }
+  }
   for (uint32_t objectIndex = 0u;
        objectIndex < objectData_.size() && objectIndex < objectNodeIndices_.size();
        ++objectIndex) {

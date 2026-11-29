@@ -134,6 +134,7 @@ class FrameConcurrencyPolicy;
 struct FrameRecordParams;
 enum class FrameBimFloorPlanRecording;
 class FrameResourceManager;
+class GaussianSplatPass;
 class GraphicsPipelineBuilder;
 class ShaderReloadCandidate;
 class GpuCullManager;
@@ -156,6 +157,7 @@ class SceneController;
 class SceneProviderSynchronizer;
 struct SceneProviderSyncInput;
 struct MeshSceneProviderSyncInput;
+struct GaussianSplatSceneProviderSyncInput;
 class ShadowCullManager;
 class ShadowManager;
 class GltfDeformationPass;
@@ -426,6 +428,7 @@ private:
     std::unique_ptr<RayInstanceTransformPass> gpuRayInstancePass;
     std::unique_ptr<PbrAuxiliaryPass> pbrAuxiliaryPass;
     std::unique_ptr<ScreenReflectionPass> screenReflectionPass;
+    std::unique_ptr<GaussianSplatPass> gaussianSplatPass;
     std::unique_ptr<VolumetricFogPass> volumetricFogPass;
     std::unique_ptr<CameraController> cameraController;
     std::unique_ptr<LightingManager> lightingManager;
@@ -1150,6 +1153,11 @@ private:
   // --------------------------------------------------
   void createRenderPasses();
   void createGraphicsPipelines();
+  void ensureGaussianSplatPass();
+  void createGaussianSplatPipelines(const std::filesystem::path& shaderDirectory);
+  void prepareGaussianSplatFrame(FrameRecordParams& frame);
+  void appendGaussianSplatTelemetry(nlohmann::json& json) const;
+  [[nodiscard]] GaussianSplatSceneProviderSyncInput gaussianSplatProviderInput() const;
   PipelineBuildResult buildGraphicsPipelines(
       const std::filesystem::path& shaderDirectory,
       RenderingPassHandle postProcessPass);

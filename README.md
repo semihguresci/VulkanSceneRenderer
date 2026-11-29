@@ -88,6 +88,9 @@ textures beside `.gltf` inputs. Load an IFC or IFCX model directly:
 .\out\build\windows-release\VulkanSceneRenderer.exe --model "C:\Models\building.ifc"
 ```
 
+Forward and Deferred raster can also display GraphDeco PLY and uncompressed
+glTF Gaussian splats alongside meshes and BIM. [Gaussian splat import](docs/gaussian-splats.md)
+
 In **Scene Controls**, use **Go to → Rendering / display / overlays** to find the
 **Rendering Engine** picker. Choose **Vulkan ray tracing** for the native
 `VK_KHR_ray_tracing_pipeline` backend or **Path tracing** for inline Vulkan ray

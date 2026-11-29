@@ -9,6 +9,7 @@
 #include <Container/geometry/GltfInteractivity.h>
 #include <Container/geometry/GltfMerge.h>
 #include <Container/geometry/GltfXmpMetadata.h>
+#include <Container/scene/GaussianSplatAsset.h>
 
 #include "GltfSourceJson.h"
 
@@ -1725,6 +1726,8 @@ tinygltf::Model loadGltfModel(const std::string& path,
               if (options.enableOpacityMicromaps)
                 experimental.push_back(kGltfOpacityMicromapExtension);
               auto unavailable = options.unavailableRuntimeExtensions;
+              if (!options.enableGaussianSplats)
+                unavailable.emplace_back(container::scene::kGaussianSplatGltfExtension);
               if (composing) {
                 for (const auto& capability : extensionCapabilities()) {
                   if (!GltfMergeSupportsExtension(capability.name) &&
@@ -2098,6 +2101,26 @@ GltfLoadResult LoadModelWithSource(const std::string& path) {
 
 GltfLoadResult LoadModelWithSource(const std::string& path,
                                   const LoadOptions& options) {
+  using container::scene::GaussianSplatAsset;
+  using container::scene::kGaussianSplatGltfExtension;
+  const auto filePath = std::filesystem::path(std::u8string(path.begin(), path.end()));
+  auto extension = filePath.extension().string();
+  std::ranges::transform(extension, extension.begin(),
+      [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (extension == ".ply" && options.enableGaussianSplats) {
+    auto splats = container::scene::loadGaussianSplatPly(filePath, options.maxInputBytes, options.stop);
+    // Use the same authored hierarchy, scale, and visibility as a glTF node.
+    GltfLoadResult result;
+    result.gltfModel.asset.version = "2.0";
+    auto& node = result.gltfModel.nodes.emplace_back();
+    const auto name = filePath.stem().u8string();
+    node.name = std::string(name.begin(), name.end());
+    splats.sourceNodeMeshes.push_back(0);
+    result.gltfModel.scenes.emplace_back().nodes.push_back(0);
+    result.gltfModel.defaultScene = 0;
+    result.gaussianSplats = std::make_shared<const GaussianSplatAsset>(std::move(splats));
+    return result;
+  }
   std::vector<CapabilityDiagnostic> diagnostics;
   auto linked = options.enableLinkedAssets ? std::make_shared<GltfLinkedCompositionInfo>() : nullptr;
   std::optional<container::util::ContentFingerprint> fingerprint;
@@ -2105,11 +2128,40 @@ GltfLoadResult LoadModelWithSource(const std::string& path,
                                       options.fingerprintPrimarySource ? &fingerprint : nullptr);
   try {
     checkModelImportCancellation(options.stop);
+    std::shared_ptr<const GaussianSplatAsset> splats;
+    if (options.enableGaussianSplats) {
+      auto parsed = container::scene::loadGaussianSplatGltf(gltfModel, options.stop);
+      if (!parsed.fields.empty()) {
+        if (options.mergeInput || (linked && !linked->placements.empty()))
+          throw std::runtime_error("Gaussian splats require opening the scene directly");
+        // Mesh indices remain stable for source nodes. Triangle-only consumers
+        // see a compact primitive table, with no point-cloud fallback draws.
+        const std::string extensionName(kGaussianSplatGltfExtension);
+        std::vector<bool> splatOnlyMeshes;
+        splatOnlyMeshes.reserve(gltfModel.meshes.size());
+        for (auto& mesh : gltfModel.meshes) {
+          const auto removed = std::erase_if(mesh.primitives, [&](const auto& primitive) {
+            return primitive.extensions.contains(extensionName);
+          });
+          splatOnlyMeshes.push_back(removed != 0 && mesh.primitives.empty());
+        }
+        parsed.sourceNodeMeshes.reserve(gltfModel.nodes.size());
+        for (auto& node : gltfModel.nodes) {
+          parsed.sourceNodeMeshes.push_back(node.mesh);
+          if (node.mesh >= 0 && static_cast<size_t>(node.mesh) < splatOnlyMeshes.size() &&
+              splatOnlyMeshes[static_cast<size_t>(node.mesh)])
+            node.mesh = -1;
+        }
+        splats = std::make_shared<const GaussianSplatAsset>(std::move(parsed));
+        std::erase(gltfModel.extensionsUsed, extensionName);
+        std::erase(gltfModel.extensionsRequired, extensionName);
+      }
+    }
     GltfOpacityMicromapAssets micromaps;
     if (options.enableOpacityMicromaps && !options.mergeInput && (!linked || linked->placements.empty()))
       micromaps = ParseGltfOpacityMicromaps(gltfModel);
     auto meshes = parseMeshes(gltfModel, micromaps, options.stop);
-    if (meshes.empty() && (!options.mergeInput || !gltfModel.meshes.empty())) {
+    if (meshes.empty() && !splats && (!options.mergeInput || !gltfModel.meshes.empty())) {
       throw std::runtime_error("No renderable primitives found in glTF file");
     }
     // Runtime export rebuilds topology and resources from the core material.
@@ -2120,6 +2172,7 @@ GltfLoadResult LoadModelWithSource(const std::string& path,
     result.opacityMicromaps = std::move(micromaps);
     if (linked && !linked->placements.empty()) result.linkedComposition = std::move(linked);
     result.sourceFingerprint = std::move(fingerprint);
+    result.gaussianSplats = std::move(splats);
     const bool hasMorphs = std::ranges::any_of(result.gltfModel.meshes, [](const auto& mesh) {
       return std::ranges::any_of(mesh.primitives, [](const auto& primitive) {
         return !primitive.targets.empty();

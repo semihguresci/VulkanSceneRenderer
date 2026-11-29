@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Container/renderer/effects/GaussianSplatPass.h"
+
 #include "Container/renderer/effects/ScreenReflectionSettings.h"
 #include "Container/renderer/effects/VolumetricFogSettings.h"
 
@@ -395,6 +397,7 @@ struct FrameScreenshotCapture {
 };
 
 struct FramePassServices {
+  GaussianSplatPass* gaussianSplatPass{nullptr};
   std::function<bool(VkCommandBuffer,const FrameRecordParams&)> referencePathTrace{};
   std::function<void(VkCommandBuffer, const FrameRecordParams&)> sceneDataCapture{};
   PbrAuxiliaryPass *pbrAuxiliaryPass{nullptr};
@@ -424,6 +427,7 @@ struct FramePostProcessState {
 
 // All per-frame render state needed by FrameRecorder::record().
 struct FrameRecordParams {
+  FrameGaussianSplatState gaussianSplats{};
   FrameRuntimeResources runtime{};
   FrameSceneGeometry scene{};
   FrameBimResources bim{};

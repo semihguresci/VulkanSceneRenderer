@@ -865,6 +865,7 @@ SceneManager::PreparedMergeGeneration SceneManager::prepareMergeGeneration(
   candidate.renderSetupSourceVariantCount_ = renderSetupSourceVariantCount_;
   candidate.exportSource_=plan.model;
   candidate.gltfModel_=result.sources_->evaluatedSource;
+  candidate.gaussianSplatAsset_ = gaussianSplatAsset_;
   candidate.linkedComposition_=linkedComposition_;
   candidate.linkedAssetState_=prepareLinkedMergeOwnership(incoming,plan);
   cpu.add(candidate.linkedAssetStateBytes());
@@ -1243,6 +1244,7 @@ SceneManager::PreparedMergeGeneration SceneManager::prepareSubtreeCloneGeneratio
   candidate.textureImageOwnership_=textureImageOwnership_;candidate.model_=model_;
   candidate.sourcePrimitiveToRuntime_=sourcePrimitiveToRuntime_;candidate.runtimePrimitiveToSource_=runtimePrimitiveToSource_;
   candidate.gltfModel_=plan.evaluatedSource;candidate.exportSource_=plan.authoredSource;candidate.sourcePath_=sourcePath_;
+  candidate.gaussianSplatAsset_ = gaussianSplatAsset_;
   candidate.renderSetupSourceFingerprint_ = renderSetupSourceFingerprint_;
   candidate.renderSetupSourceSceneCount_ = renderSetupSourceSceneCount_;
   candidate.renderSetupSourceNodeCount_ = renderSetupSourceNodeCount_;
@@ -1354,6 +1356,7 @@ void SceneManager::exchangeMergeGeneration(PreparedMergeGeneration& prepared,con
   EXCHANGE_ASSET(opacityMicromapState_); EXCHANGE_ASSET(opacityMicromapGeometryRevision_);
   EXCHANGE_ASSET(linkedComposition_); EXCHANGE_ASSET(linkedSceneBaseline_); EXCHANGE_ASSET(linkedAssetState_);
   swapSourceModel(gltfModel_,other.gltfModel_); EXCHANGE_ASSET(gltfInstancing_);
+  EXCHANGE_ASSET(gaussianSplatAsset_);
   EXCHANGE_ASSET(gltfTextureResources_);
   EXCHANGE_ASSET(archiveResourcePhases_);EXCHANGE_ASSET(gltfResourcePhases_);
   EXCHANGE_ASSET(materialResourceOwnerIdentity_);EXCHANGE_ASSET(runtimeMaterialProvenance_);EXCHANGE_ASSET(archiveTextureResources_);

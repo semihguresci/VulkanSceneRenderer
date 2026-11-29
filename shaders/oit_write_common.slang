@@ -6,16 +6,34 @@
 [[vk::binding(2, OIT_WRITE_SET)]] RWStructuredBuffer<uint> nodeCounter;
 [[vk::binding(3, OIT_WRITE_SET)]] ConstantBuffer<OitMetadataBuffer> uOit;
 
+bool OitPixelCanReserve(uint2 pixel)
+{
+    return pixel.x < uOit.viewportWidth && pixel.y < uOit.viewportHeight &&
+        uOit.nodeCapacity != 0u && !IsHelperLane();
+}
+
+uint OitReservedNodeIndex(uint stripe, uint ordinal)
+{
+    // Check before multiplying. A valid counter ordinal may still be too
+    // large to represent its node index as a uint.
+    const uint stripeCapacity = (uOit.nodeCapacity - 1u - stripe) / OIT_COUNTER_STRIPE_COUNT + 1u;
+    if (ordinal < stripeCapacity)
+        return ordinal * OIT_COUNTER_STRIPE_COUNT + stripe;
+    // One fragment per stripe is sufficient to flag any dropped nodes.
+    if (ordinal == stripeCapacity)
+        InterlockedOr(nodeCounter[OIT_COUNTER_OVERFLOW_INDEX], 1u);
+    return INVALID_NODE_INDEX;
+}
+
 uint AllocateOitNode(uint2 pixel)
 {
-    if (pixel.x >= uOit.viewportWidth || pixel.y >= uOit.viewportHeight ||
-        uOit.nodeCapacity == 0u || IsHelperLane())
+    if (!OitPixelCanReserve(pixel))
         return INVALID_NODE_INDEX;
 
     // Interleave neighboring pixels across independent counters. Saturation
     // preserves overflow demand without ever reusing an index in this frame.
-    uint stripe = (pixel.x + 23u * pixel.y) % min(OIT_COUNTER_STRIPE_COUNT, uOit.nodeCapacity);
-    uint stripeLimit = (uOit.counterLimit - 2u - stripe) / OIT_COUNTER_STRIPE_COUNT + 2u;
+    const uint stripe = (pixel.x + 23u * pixel.y) % min(OIT_COUNTER_STRIPE_COUNT, uOit.nodeCapacity);
+    const uint stripeLimit = (uOit.counterLimit - 2u - stripe) / OIT_COUNTER_STRIPE_COUNT + 2u;
     uint ordinal;
     InterlockedAdd(nodeCounter[stripe], 0u, ordinal);
     [loop]
@@ -27,15 +45,22 @@ uint AllocateOitNode(uint2 pixel)
             break;
         ordinal = previousCount;
     }
-    uint nodeIndex = ordinal * OIT_COUNTER_STRIPE_COUNT + stripe;
-    if (nodeIndex < uOit.nodeCapacity)
-        return nodeIndex;
+    return OitReservedNodeIndex(stripe, ordinal);
+}
 
-    // One fragment per stripe is sufficient to flag any dropped nodes.
-    uint stripeCapacity = (uOit.nodeCapacity - 1u - stripe) / OIT_COUNTER_STRIPE_COUNT + 1u;
-    if (ordinal == stripeCapacity)
-        InterlockedOr(nodeCounter[OIT_COUNTER_OVERFLOW_INDEX], 1u);
-    return INVALID_NODE_INDEX;
+uint AllocateBoundedOitNode(uint2 pixel)
+{
+    if (uOit.nodeCapacity < OIT_COUNTER_STRIPE_COUNT)
+        return AllocateOitNode(pixel);
+    if (!OitPixelCanReserve(pixel))
+        return INVALID_NODE_INDEX;
+
+    // The splat pass bounds its entire raster workload before opting in,
+    // so a counter cannot wrap even after exhausting its stripe.
+    const uint stripe = (pixel.x + 23u * pixel.y) % OIT_COUNTER_STRIPE_COUNT;
+    uint ordinal;
+    InterlockedAdd(nodeCounter[stripe], 1u, ordinal);
+    return OitReservedNodeIndex(stripe, ordinal);
 }
 
 void AppendOitNode(uint2 pixel, uint nodeIndex, float depth, float4 color,

@@ -646,15 +646,17 @@ void recordForwardOpaqueAndSky(VkCommandBuffer cmd, const FrameRecordParams& p,
                    opaqueLayout, debugOverlay);
 
   // Both camera descriptor sets carry the same camera, including empty scenes.
+  const auto sky = forwardRasterPipelineHandle(p, reflectionInputs
+      ? ForwardRasterPipelineId::SkySsr : ForwardRasterPipelineId::Sky);
+  if (!hasForwardRasterSkyInputs(p) || sky == VK_NULL_HANDLE)
+    return;
   const auto cameraSet = forwardRasterDescriptorSetReady(p, ForwardRasterDescriptorSetId::Scene)
       ? forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Scene)
       : forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::BimScene);
   const auto lightSet = forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Light);
   const auto environmentSet = forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::FrameLighting);
   const auto layout = forwardRasterPipelineLayout(p, ForwardRasterPipelineLayoutId::Transparent);
-  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                    forwardRasterPipelineHandle(p, reflectionInputs
-                        ? ForwardRasterPipelineId::SkySsr : ForwardRasterPipelineId::Sky));
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sky);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                           layout, 0, 1, &cameraSet, 0, nullptr);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -713,7 +715,9 @@ bool hasForwardRasterNativePrimitiveDraws(const FrameRecordParams &p) {
 
 RenderPassReadiness
 checkForwardRasterLightingPassReadiness(const FrameRecordParams& p) {
-  if (!hasAnyDraws(p) && !hasForwardRasterSkyInputs(p)) {
+  const bool hasGeometry = hasAnyDraws(p);
+  const bool splatOnly = !hasGeometry && p.gaussianSplats.hasDraws();
+  if (!hasGeometry && !splatOnly && !hasForwardRasterSkyInputs(p)) {
     return notNeeded();
   }
 
@@ -795,9 +799,9 @@ checkForwardRasterLightingPassReadiness(const FrameRecordParams& p) {
     return missing(RenderResourceId::SceneColor);
   }
 
-  if (!hasForwardRasterSkyInputs(p))
+  if (!splatOnly && !hasForwardRasterSkyInputs(p))
     return missing(RenderResourceId::CameraBuffer);
-  if (!forwardRasterPipelineReady(p, ForwardRasterPipelineId::Sky))
+  if (!splatOnly && !forwardRasterPipelineReady(p, ForwardRasterPipelineId::Sky))
     return missing(RenderResourceId::SceneColor);
   return ready();
 }
