@@ -11,10 +11,13 @@ import tempfile
 from bim_native_transparency_runtime_regression import sample_path, save
 from display_capture_test_support import Asset, validation_log_error
 from frame_resource_initialization_runtime_regression import TECHNIQUES, capture_command, require
+from msaa_attachment_capabilities_runtime_regression import (
+    PROFILES, VALIDATION, layer_environment, layer_files, verify_layers,
+)
 
 
 WIDTH, HEIGHT = 768, 576
-FRAMES = {"both1": 2, "opaque1": 4, "opaque4": 8, "both4": 11, "glass4": 14, "clear4": 18}
+FRAMES = {"both1": 2, "opaque1": 4, "opaque4": 8, "both4": 11, "glass4": 14, "clear4": 18, "both-restored1": 23}
 CROSSING_FRAMES = {"crossing-opaque4": 5, "crossing-glass4": 12}
 EDGE_PIXEL = (384, 287)
 FULL_OPAQUE = (slice(335, 355), slice(425, 455))
@@ -22,6 +25,7 @@ FULL_GLASS = (slice(210, 235), slice(280, 310))
 MAX_DEPTH_RESOLVE = 8
 GPU_OPT_IN = "CONTAINER_RUN_GPU_MSAA_TRANSPARENT_EDGE"
 RADIANCE_TOLERANCE = .003
+FALLBACK_PROFILE = "VP_CONTAINER_no_sample_rate_shading"
 
 
 def write_model(path, *, crossing=False):
@@ -80,6 +84,9 @@ def write_sequence(path, *, crossing=False):
             9: {"nodeFlags": {"sourceNode": 1, "visible": True}},
             12: {"nodeFlags": {"sourceNode": 0, "visible": False}},
             16: {"nodeFlags": {"sourceNode": 1, "visible": False}},
+            19: {"samples": 1},
+            20: {"nodeFlags": {"sourceNode": 0, "visible": True}},
+            21: {"nodeFlags": {"sourceNode": 1, "visible": True}},
         }
         for frame in frames.values():
             events[frame] = {"depthProbe": list(EDGE_PIXEL)}
@@ -127,7 +134,8 @@ def read_capture(image, technique, label, row):
 def compare(technique, captures, comparison, baseline):
     import numpy as np
 
-    both1, opaque1, opaque4, both4, glass4, clear4 = (captures[label] for label in FRAMES)
+    both1, opaque1, opaque4, both4, glass4, clear4, restored1 = (captures[label] for label in FRAMES)
+    np.testing.assert_array_equal(restored1, both1, err_msg=f"{technique}: restored 1x scene-linear capture changed")
     y, x = np.indices((HEIGHT, WIDTH))
     diagonal = (x > 240) & (x < 528) & (np.abs(x + y - 671) <= 3)
     foreground = opaque4[FULL_OPAQUE].mean(axis=(0, 1))
@@ -186,7 +194,7 @@ def compare_crossing(technique, captures, comparison):
     require(error <= tolerance, f"{technique}: crossing glass must resolve in each sample's depth order: {comparison}")
 
 
-def capture(technique, renderer, model, sequence, output, args, row):
+def capture(technique, renderer, model, sequence, output, args, env, profile_libraries, row):
     image = output / f"{technique}.exr"
     log = image.with_suffix(".log")
     command = capture_command(renderer, model, sequence, image, technique, startup_samples=4 if args.crossing else 1)
@@ -195,9 +203,6 @@ def capture(technique, renderer, model, sequence, output, args, row):
     row.update(command=command, log=str(log), captures={})
     if args.generate_only:
         return {}
-    env = dict(os.environ, VK_LAYER_SETTINGS_PATH=str(output), VK_LOADER_DEBUG="layer")
-    if args.layer_dir:
-        env["VK_LAYER_PATH"] = str(args.layer_dir.resolve(strict=True))
     with log.open("w", encoding="utf-8") as stream:
         child = subprocess.run(command, cwd=renderer.parent, env=env, stdout=stream, stderr=subprocess.STDOUT,
                                timeout=180, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -205,6 +210,8 @@ def capture(technique, renderer, model, sequence, output, args, row):
     require(child.returncode == 0 and not validation_log_error(text)
             and 'Insert instance layer "VK_LAYER_KHRONOS_validation"' in text,
             f"Vulkan capture failed: {log}")
+    if profile_libraries:
+        verify_layers(text, *profile_libraries, profile_name=FALLBACK_PROFILE, simulation="SIMULATE_FEATURES_BIT")
     row["validationClean"] = True
     captures = {}
     projection = None
@@ -223,6 +230,8 @@ def main():
     parser.add_argument("--renderer", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--layer-dir", type=Path, help="directory containing the Khronos validation layer")
+    parser.add_argument("--profiles-layer", type=Path,
+                        help="Khronos Profiles layer used to check fallback with sample-rate shading disabled")
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--managed-output", action="store_true", help="write to a fresh directory under --output")
     parser.add_argument("--technique", choices=TECHNIQUES, action="append")
@@ -232,6 +241,8 @@ def main():
     args = parser.parse_args()
     if args.crossing and args.expect == "edge-hole":
         parser.error("--expect edge-hole applies only to the opaque-edge check")
+    if args.profiles_layer and (not args.layer_dir or args.expect != "edge-hole"):
+        parser.error("--profiles-layer requires --layer-dir and --expect edge-hole")
     if not args.generate_only and os.environ.get(GPU_OPT_IN) != "1":
         print(f"SKIP: set {GPU_OPT_IN}=1 to run GPU captures")
         return 77
@@ -245,15 +256,26 @@ def main():
     sequence = output / "events.json"
     write_model(model, crossing=args.crossing)
     write_sequence(sequence, crossing=args.crossing)
-    (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
+    env = dict(os.environ, VK_LAYER_SETTINGS_PATH=str(output), VK_LOADER_DEBUG="layer")
+    profile_libraries = None
+    if args.profiles_layer:
+        validation, profiles = args.layer_dir.resolve(strict=True), args.profiles_layer.resolve(strict=True)
+        profile_libraries = (layer_files(validation, VALIDATION)[0], layer_files(profiles, PROFILES)[0])
+        env = layer_environment(output, {}, validation, profiles, profile_name=FALLBACK_PROFILE,
+                                feature_overrides={"sampleRateShading": False})
+    else:
+        (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
+        if args.layer_dir:
+            env["VK_LAYER_PATH"] = str(args.layer_dir.resolve(strict=True))
     report = {"rendererSha256": None if args.generate_only else hashlib.sha256(renderer.read_bytes()).hexdigest(),
               "runs": {}, "comparisons": {}, "generatedOnly": args.generate_only, "expect": args.expect,
-              "crossing": args.crossing, "passed": False}
+              "crossing": args.crossing, "fallbackProfile": FALLBACK_PROFILE if profile_libraries else None,
+              "passed": False}
     try:
         default_techniques = ("forward-raster",) if args.crossing else TECHNIQUES
         for technique in args.technique or default_techniques:
             row = report["runs"][technique] = {}
-            captures = capture(technique, renderer, model, sequence, output, args, row)
+            captures = capture(technique, renderer, model, sequence, output, args, env, profile_libraries, row)
             if not args.generate_only:
                 stats = report["comparisons"][technique] = {}
                 if args.crossing:
