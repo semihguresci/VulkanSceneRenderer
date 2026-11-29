@@ -23,6 +23,47 @@ The Tekla image uses 512 samples per pixel and a 1,024 MiB ray-surface metadata
 limit. The robot image uses 256 samples per pixel. The live RGB and depth panels
 show the simulator's sensor images beside the path-traced viewport. [Workflow audit](../../workflow-audit.md) · [Live robot sensor setup](../../bim-live-robot-sensors.md)
 
+## Traced BIM plans and elevations
+
+These 1600 × 1000 viewport PNGs use two sample dotBIM models, eight bounces and
+OptiX display denoising on an NVIDIA GeForce RTX 2080 SUPER. The pavilion
+cutaway combines native Vulkan ray tracing with a vertical section and teal
+floor-plan lines at the source storey elevations. The orthographic plan uses a
+horizontal cut through the same pavilion. In the service-room elevation, the
+blue water main is 2.45 m above the finished floor and the orange electrical
+main is 2.80 m above it, measured at their centerlines. Floor-plan overlays use
+storey elevations, so the service-room view shows the pipe and conduit geometry.
+
+| PNG | Model | Backend | Samples per pixel |
+| --- | --- | --- | --- |
+| [Pavilion cutaway](bim-section-ray.png) | [Pavilion](scenes/bim-section-pavilion.bim) | Native Vulkan ray tracing | 256 |
+| [Pavilion floor plan](bim-level-plan-path.png) | [Pavilion](scenes/bim-section-pavilion.bim) | Inline ray-query path tracing | 256 |
+| [Service elevation](bim-services-elevation-path.png) | [Service room](scenes/bim-service-elevation.bim) | Inline ray-query path tracing | 256 |
+
+[Capture settings](bim-traced-captures.json) record the CLI arguments, sequences,
+and receipts from the local Release build. To reproduce the cutaway, run this
+from the repository root with PowerShell 7, Vulkan validation layers, and a build
+with native Vulkan ray tracing and OptiX. Choose `bim-level-plan-path` or
+`bim-services-elevation-path` to use inline ray-query path tracing.
+
+```powershell
+$gallery = (Resolve-Path 'docs/images/readme').Path
+$captures = Get-Content (Join-Path $gallery 'bim-traced-captures.json') -Raw | ConvertFrom-Json
+$shot = $captures.captures.'bim-section-ray'
+$renderer = (Resolve-Path 'out/build/windows-release/VulkanSceneRenderer.exe').Path
+$model = Join-Path $gallery $shot.model
+$sequence = Join-Path $PWD 'bim-capture.sequence.json'
+$png = Join-Path $PWD 'bim-capture.png'
+$shot.sequence | ConvertTo-Json -Depth 12 | Set-Content $sequence -Encoding utf8NoBOM
+$captureArgs = $shot.arguments
+Push-Location (Split-Path $renderer)
+try {
+    & $renderer @captureArgs --model $model --capture-sequence $sequence --screenshot $png
+} finally {
+    Pop-Location
+}
+```
+
 ## Models and credits
 
 The two glTF assets come from Khronos glTF Sample Assets at
@@ -83,7 +124,8 @@ build storage; quality-93 JPEGs in this directory preserve the full frame.
 Screenshots come from the renderer's framebuffer, without window chrome or the
 system pointer. JPEG encoding changes pixel values but preserves the complete
 composition: no cropping, resizing of the captured image, retouching, relighting
-or generated image content. Source assets are not bundled with these images.
+or generated image content. The Sponza, Tekla and chess captures use the
+external source assets listed above.
 
 The [display and image export guide](../../display-and-image-export.md) describes
 viewport PNGs, raw scene-linear EXR and capture sidecars. A native capture can
