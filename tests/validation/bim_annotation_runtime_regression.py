@@ -87,10 +87,15 @@ def pin_depth_fixture(path):
                     encoding="utf-8")
 
 
-def pin_depth_sequence(path, techniques, stages):
+def pin_depth_sequence(path, techniques, stages, *, marker="issue-pin"):
     frames = {}
     events = [{"frame": 2, "orthographic": True}]
-    annotations = {label: {"issuePin": [x, PIN_HEIGHT, 0]} for label, x, _, _ in PIN_DEPTH_ZONES}
+    require(marker in ("issue-pin", "clash-marker"), f"Unknown pin depth marker: {marker}")
+    annotations = {
+        label: {"clash": {"objects": [0, 1], "position": [x, PIN_HEIGHT, 0]}}
+        if marker == "clash-marker" else {"issuePin": [x, PIN_HEIGHT, 0]}
+        for label, x, _, _ in PIN_DEPTH_ZONES
+    }
     active_technique = techniques[0]
     for technique in techniques:
         for stage in stages:
@@ -257,7 +262,8 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
     log = output / f"{name}.log"
     extent = OVERVIEW_EXTENT if ordering else (WIDTH, HEIGHT)
     width, height = extent
-    camera_height = str({"issue-pin": PIN_HEIGHT, "bim-hover": HOVER_CAMERA_HEIGHT}.get(ordering, 1))
+    camera_height = str({"issue-pin": PIN_HEIGHT, "clash-marker": PIN_HEIGHT,
+                         "bim-hover": HOVER_CAMERA_HEIGHT}.get(ordering, 1))
     model_args = ["--model", str(bim)] if ordering else ["--model", str(model), "--bim-model", str(bim)]
     command = [str(renderer), *model_args, "--import-scale", "1",
                "--hidden", "--no-ui", "--validation", "--width", str(width), "--height", str(height),
@@ -360,47 +366,52 @@ def inspect(png, exr, missing_previews):
     return checks
 
 
-def inspect_pin_depth(images, techniques, evidence, *, mode="lit"):
+def inspect_pin_depth(images, techniques, evidence, *, mode="lit", marker="issue-pin"):
     import numpy as np
 
+    require(marker in ("issue-pin", "clash-marker"), f"Unknown pin depth marker: {marker}")
+    annotation = "clash marker" if marker == "clash-marker" else "issue pin"
+    signal_key = "redSignal" if marker == "clash-marker" else "blueSignal"
+    channel, other_channels = (0, (1, 2)) if marker == "clash-marker" else (2, (0, 1))
     viewport = overview_panel_slice(.026, .046, .334, .264) if mode == "overview" else np.s_[:, :]
 
-    def blue_signal(rgb):
-        return np.minimum(rgb[:, :, 2] - rgb[:, :, 0], rgb[:, :, 2] - rgb[:, :, 1])
+    def color_signal(rgb):
+        return np.minimum(rgb[:, :, channel] - rgb[:, :, other_channels[0]],
+                          rgb[:, :, channel] - rgb[:, :, other_channels[1]])
 
     for technique in techniques:
         off = images[f"{technique}/off"][viewport].astype(np.int16)
-        signal_off = blue_signal(off)
+        signal_off = color_signal(off)
         zones = evidence[technique] = {}
         for index, (label, _, _, _) in enumerate(PIN_DEPTH_ZONES):
             image = images[f"{technique}/{label}"][viewport].astype(np.int16)
             width = image.shape[1]
             start, end = index * width // 4, (index + 1) * width // 4
-            signal = np.maximum(blue_signal(image) - signal_off, 0)[:, start:end]
+            signal = np.maximum(color_signal(image) - signal_off, 0)[:, start:end]
             changed = np.any(image != off, axis=2)
             center = off[off.shape[0] // 2 - 2:off.shape[0] // 2 + 3, (start + end) // 2]
-            zones[label] = dict(blueSignal=int(signal.sum()), visiblePixels=int(np.count_nonzero(signal > 4)),
-                                backgroundLevel=float(center.mean()), changedPixels=int(changed.sum()),
-                                changedOutsideZone=int(changed[:, :start].sum() + changed[:, end:].sum()))
-        print(f"{technique}/{mode}: depth-ordered BIM issue pins {zones}", flush=True)
+            zones[label] = {signal_key: int(signal.sum()), "visiblePixels": int(np.count_nonzero(signal > 4)),
+                            "backgroundLevel": float(center.mean()), "changedPixels": int(changed.sum()),
+                            "changedOutsideZone": int(changed[:, :start].sum() + changed[:, end:].sum())}
+        print(f"{technique}/{mode}: depth-ordered BIM {annotation} {zones}", flush=True)
 
     for technique, zones in evidence.items():
         np.testing.assert_array_equal(images[f"{technique}/off-again"], images[f"{technique}/off"],
-                                      err_msg=f"{technique}/{mode}: disabled pin left a stale image")
+                                      err_msg=f"{technique}/{mode}: disabled {annotation} left a stale image")
         clear, behind, front, opaque = (zones[label] for label, _, _, _ in PIN_DEPTH_ZONES)
         min_pixels = 8 if mode == "overview" else 24
-        require(clear["visiblePixels"] >= min_pixels, f"{technique}/{mode}: exposed issue pin missing: {zones}")
+        require(clear["visiblePixels"] >= min_pixels, f"{technique}/{mode}: exposed {annotation} missing: {zones}")
         require(min(behind["backgroundLevel"], front["backgroundLevel"], opaque["backgroundLevel"])
-                > clear["backgroundLevel"] + 5, f"{technique}/{mode}: an occluder missed the pin: {zones}")
-        require(behind["blueSignal"] >= .65 * clear["blueSignal"],
-                f"{technique}/{mode}: farther translucent surfaces attenuated the issue pin: {zones}")
-        require(.02 * clear["blueSignal"] < front["blueSignal"] < .70 * clear["blueSignal"],
-                f"{technique}/{mode}: nearer translucent surfaces must partially attenuate the issue pin: {zones}")
+                > clear["backgroundLevel"] + 5, f"{technique}/{mode}: an occluder missed the {annotation}: {zones}")
+        require(behind[signal_key] >= .65 * clear[signal_key],
+                f"{technique}/{mode}: farther translucent surfaces attenuated the {annotation}: {zones}")
+        require(.02 * clear[signal_key] < front[signal_key] < .70 * clear[signal_key],
+                f"{technique}/{mode}: nearer translucent surfaces must partially attenuate the {annotation}: {zones}")
         require(opaque["changedPixels"] == 0 and all(zone["changedOutsideZone"] == 0 for zone in zones.values()),
-                f"{technique}/{mode}: pin leaked through opaque depth or changed an unrelated zone: {zones}")
+                f"{technique}/{mode}: {annotation} leaked through opaque depth or changed an unrelated zone: {zones}")
 
     if mode == "overview":
-        evidence["diagnostics"] = inspect_overview_diagnostics(images, PIN_DEPTH_STAGES[1:-1], "Issue pin")
+        evidence["diagnostics"] = inspect_overview_diagnostics(images, PIN_DEPTH_STAGES[1:-1], annotation.capitalize())
 
 
 def inspect_overview_diagnostics(images, stages, annotation, *, technique="forward-raster"):
@@ -421,42 +432,47 @@ def inspect_overview_diagnostics(images, stages, annotation, *, technique="forwa
     return diagnostics
 
 
-def inspect_linear_pin_depth(images):
+def inspect_linear_pin_depth(images, *, marker="issue-pin"):
+    annotation = "clash marker" if marker == "clash-marker" else "issue pin"
     compared = 0
     for technique in TECHNIQUES:
         off = images[f"{technique}/off"]
         require(float(off.max()) > .01, f"The {technique} EXR control lost its scene")
         for stage in ("behind", "front"):
             require(images[f"{technique}/{stage}"].tobytes() == off.tobytes(),
-                    f"The {stage} issue pin entered the {technique} scene-linear EXR")
+                    f"The {stage} {annotation} entered the {technique} scene-linear EXR")
             compared += 1
     return {"unchangedOnFrames": compared}
 
 
-def run_pin_depth(renderer, output, report, generate_only, *, lit_only=False):
-    bim = output / "issue-pin-depth-ordering.bim"
+def run_pin_depth(renderer, output, report, generate_only, *, lit_only=False, marker="issue-pin"):
+    bim = output / f"{marker}-depth-ordering.bim"
     pin_depth_fixture(bim)
-    sequence = output / "issue-pin-ordering-lit.sequence.json"
-    frames = pin_depth_sequence(sequence, TECHNIQUES, PIN_DEPTH_STAGES)
+    sequence = output / f"{marker}-ordering-lit.sequence.json"
+    frames = pin_depth_sequence(sequence, TECHNIQUES, PIN_DEPTH_STAGES, marker=marker)
     lit = record(renderer, output, None, bim, sequence, frames, TECHNIQUES[0], "png", report, generate_only,
-                 ordering="issue-pin")
-    evidence = report["checks"].setdefault("issuePinDepth", {})
+                 ordering=marker)
+    evidence = report["checks"].setdefault("clashMarkerDepth" if marker == "clash-marker" else "issuePinDepth", {})
     if not generate_only:
-        inspect_pin_depth(lit, TECHNIQUES, evidence.setdefault("lit", {}))
+        inspect_pin_depth(lit, TECHNIQUES, evidence.setdefault("lit", {}), marker=marker)
     if lit_only:
         return
 
-    sequence = output / "issue-pin-ordering-linear.sequence.json"
-    frames = pin_depth_sequence(sequence, TECHNIQUES, ("off", "behind", "front"))
+    sequence = output / f"{marker}-ordering-linear.sequence.json"
+    frames = pin_depth_sequence(sequence, TECHNIQUES, ("off", "behind", "front"), marker=marker)
     linear = record(renderer, output, None, bim, sequence, frames, TECHNIQUES[0], "exr", report, generate_only,
-                    ordering="issue-pin")
-    sequence = output / "issue-pin-ordering-overview.sequence.json"
-    frames = pin_depth_sequence(sequence, ("forward-raster",), PIN_DEPTH_STAGES)
+                    ordering=marker)
+    sequence = output / f"{marker}-ordering-overview.sequence.json"
+    frames = pin_depth_sequence(sequence, ("forward-raster",), PIN_DEPTH_STAGES, marker=marker)
     overview = record(renderer, output, None, bim, sequence, frames, "forward-raster", "png", report, generate_only,
-                      mode="overview", ordering="issue-pin")
+                      mode="overview", ordering=marker)
     if not generate_only:
-        evidence["sceneLinear"] = inspect_linear_pin_depth(linear)
-        inspect_pin_depth(overview, ("forward-raster",), evidence.setdefault("overview", {}), mode="overview")
+        evidence["sceneLinear"] = inspect_linear_pin_depth(linear, marker=marker)
+        inspect_pin_depth(overview, ("forward-raster",), evidence.setdefault("overview", {}), mode="overview", marker=marker)
+
+
+def run_clash_depth(renderer, output, report, generate_only, *, lit_only=False):
+    run_pin_depth(renderer, output, report, generate_only, lit_only=lit_only, marker="clash-marker")
 
 
 def inspect_hover_depth(images, techniques, evidence, *, mode="lit"):
@@ -752,6 +768,8 @@ def main():
     focused = parser.add_mutually_exclusive_group()
     focused.add_argument("--issue-pin-ordering-only", nargs="?", const="all", choices=("lit", "all"),
                          help="run only the depth-tested issue-pin sequence, optionally Lit only")
+    focused.add_argument("--clash-marker-ordering-only", nargs="?", const="all", choices=("lit", "all"),
+                         help="run only the depth-tested scripted clash-marker sequence, optionally Lit only")
     focused.add_argument("--bim-hover-ordering-only", nargs="?", const="all", choices=("lit", "all"),
                          help="run only the depth-tested BIM hover sequence, optionally Lit only")
     focused.add_argument("--section-cap-ordering-only", nargs="?", const="all", choices=("lit", "all"),
@@ -767,6 +785,7 @@ def main():
     expect_missing = args.expect_missing_forward_annotations or args.expect_missing_forward_technical
     focused_check = next(((runner, mode) for runner, mode in (
         (run_pin_depth, args.issue_pin_ordering_only),
+        (run_clash_depth, args.clash_marker_ordering_only),
         (run_hover_depth, args.bim_hover_ordering_only),
         (run_section_cap_depth, args.section_cap_ordering_only),
         (run_section_grid_depth, args.section_grid_ordering_only),
@@ -815,6 +834,7 @@ def main():
                 print(technique, checks, flush=True)
         if not expect_missing:
             run_pin_depth(renderer, output, report, args.generate_only)
+            run_clash_depth(renderer, output, report, args.generate_only)
             run_hover_depth(renderer, output, report, args.generate_only)
             run_section_cap_depth(renderer, output, report, args.generate_only)
             run_section_grid_depth(renderer, output, report, args.generate_only)

@@ -27,6 +27,7 @@ FILL_PROBES = {"bim": (128, 130), "scene": (277, 158), "blend": (212, 182)}
 # cover-triangle edge stays more than 30 pixels outside these patches.
 ORDERING_PATCHES = {"clear": (41, 134, 88, 250), "rear": (169, 134, 216, 250),
                     "front": (297, 134, 344, 250), "opaque": (425, 134, 472, 250)}
+WIREFRAME_ORDERING_LANES = ("ordering", "xray-ordering")
 DIAGNOSTIC_TARGET_Y = (1.16, 2.19)
 DIAGNOSTIC_TARGET_HALF_WIDTH = .23
 
@@ -86,11 +87,12 @@ def write_diagnostic_ordering_fixture(path):
 
 def phase_plan(kind):
     clear_selection = {"viewportPointer": {"action": "select", "pixel": [4, 4]}}
-    if kind == "ordering":
+    if kind in WIREFRAME_ORDERING_LANES:
+        overlay = "overlay-xray" if kind == "xray-ordering" else "overlay-depth"
         return ((4, DEFERRED, "off", 1, {"orthographic": True}),
-                (8, DEFERRED, "overlay-depth", 6, {}),
+                (8, DEFERRED, overlay, 6, {}),
                 (12, FORWARD, "retained", 10, {"technique": FORWARD, "wireframe": None}),
-                (16, FORWARD, "off", 14, {}), (20, FORWARD, "overlay-depth", 18, {}),
+                (16, FORWARD, "off", 14, {}), (20, FORWARD, overlay, 18, {}),
                 (24, DEFERRED, "restored", 22, {"technique": DEFERRED, "wireframe": None}))
     if kind == "diagnostic-ordering":
         return ((4, DEFERRED, "off", 1, {"orthographic": True}),
@@ -132,7 +134,7 @@ def write_sequence(path, phases, kind):
     control = "editorDiagnostics" if diagnostics else "wireframe"
     for _, _, mode, event_frame, options in phases:
         settings = {"vertices": mode == "vertices", "normalValidation": mode == "normals"} if diagnostics else wireframe(mode)
-        if kind == "ordering":
+        if kind in WIREFRAME_ORDERING_LANES:
             settings.update(color=[1., .04, .92], lineWidth=2.)
         event = {"frame": event_frame, control: settings, **options}
         if event[control] is None:
@@ -147,7 +149,7 @@ def capture(renderer, folder, gltf, bim, kind, report):
     phases = phase_plan(kind)
     extension = "exr" if kind.endswith("exr") else "png"
     msaa = 4 if kind == "diagnostics-png" else 1
-    ordering = kind in ("ordering", "diagnostic-ordering")
+    ordering = kind in WIREFRAME_ORDERING_LANES or kind == "diagnostic-ordering"
     extent = (ORDERING_WIDTH, ORDERING_HEIGHT) if ordering else (WIDTH, HEIGHT)
     position, target = ("0", "1.675", "8"), ("0", "1.675", "0")
     light = ["--sky-horizon", ".15", ".15", ".15", "--tone-map", "neutral",
@@ -331,11 +333,12 @@ def inspect_diagnostics(images, records, *, scene_linear):
                     f"Missing scene/BIM {mode} diagnostics in {technique}: {counts}")
 
 
-def inspect_ordering(images, records):
+def inspect_ordering(images, records, *, xray=False):
     import numpy as np
 
+    overlay = "overlay-xray" if xray else "overlay-depth"
     errors = []
-    for technique, modes in ((DEFERRED, ("overlay-depth", "restored")), (FORWARD, ("retained", "overlay-depth"))):
+    for technique, modes in ((DEFERRED, (overlay, "restored")), (FORWARD, ("retained", overlay))):
         before = images[technique]["off"]
         for mode in modes:
             delta = images[technique][mode] - before
@@ -347,8 +350,12 @@ def inspect_ordering(images, records):
                                "maxAbsoluteDelta": int(np.max(np.abs(patch)))}
             records[technique][mode]["orderingPixels"] = zones
             clear = zones["clear"]["visiblePixels"]
-            if (clear <= 30 or zones["rear"]["visiblePixels"] < .65 * clear or
-                    zones["front"]["visiblePixels"] >= .1 * clear or zones["opaque"]["maxAbsoluteDelta"] > 1):
+            if xray:
+                if clear <= 30 or any(zones[zone]["visiblePixels"] < .65 * clear
+                                      for zone in ("rear", "front", "opaque")):
+                    errors.append(f"{technique} {mode}: x-ray wireframe must remain visible through every cover: {zones}")
+            elif (clear <= 30 or zones["rear"]["visiblePixels"] < .65 * clear or
+                  zones["front"]["visiblePixels"] >= .1 * clear or zones["opaque"]["maxAbsoluteDelta"] > 1):
                 errors.append(f"{technique} {mode}: wireframe depth ordering failed: {zones}")
         first, repeated = modes
         if records[technique][first]["orderingPixels"] != records[technique][repeated]["orderingPixels"]:
@@ -411,6 +418,8 @@ def main():
     focused = parser.add_mutually_exclusive_group()
     focused.add_argument("--expect-missing-forward", action="store_true", help="check an instrumented pre-fix runtime")
     focused.add_argument("--ordering-only", action="store_true", help="run only the transparent wireframe ordering case")
+    focused.add_argument("--xray-ordering-only", action="store_true",
+                         help="check depth-disabled wireframe visibility through transparent and opaque BIM")
     focused.add_argument("--diagnostic-ordering-only", action="store_true",
                          help="check vertex and normal diagnostic visibility through transparent BIM")
     args = parser.parse_args()
@@ -425,7 +434,7 @@ def main():
         print(f"Captures: {output}", flush=True)
     else:
         output.mkdir(parents=True)
-    if not (args.ordering_only or args.diagnostic_ordering_only):
+    if not (args.ordering_only or args.xray_ordering_only or args.diagnostic_ordering_only):
         gltf, bim = write_fixtures(output)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
     report = {"passed": False, "generateOnly": args.generate_only, "expectedMissingForward": args.expect_missing_forward,
@@ -433,16 +442,19 @@ def main():
     try:
         if args.ordering_only:
             lanes = ["ordering"]
+        elif args.xray_ordering_only:
+            lanes = ["xray-ordering"]
         elif args.diagnostic_ordering_only:
             lanes = ["diagnostic-ordering"]
         else:
             lanes = ["png", "exr", "taa"]
             if not args.expect_missing_forward:
-                lanes += ["diagnostics-png", "diagnostics-exr", "ordering", "diagnostic-ordering"]
+                lanes += ["diagnostics-png", "diagnostics-exr", *WIREFRAME_ORDERING_LANES, "diagnostic-ordering"]
+        if any(kind in WIREFRAME_ORDERING_LANES for kind in lanes):
+            ordering_model = output / "wireframe-four-zones.bim"
+            write_ordering_fixture(ordering_model)
         for kind in lanes:
-            if kind == "ordering":
-                ordering_model = output / "wireframe-four-zones.bim"
-                write_ordering_fixture(ordering_model)
+            if kind in WIREFRAME_ORDERING_LANES:
                 images, records = capture(renderer, output, None, ordering_model, kind, report)
             elif kind == "diagnostic-ordering":
                 diagnostics_model = output / "diagnostic-four-zones.bim"
@@ -458,8 +470,8 @@ def main():
                 inspect_exr(images, records)
             elif kind == "taa":
                 inspect_taa(images, records, args.expect_missing_forward)
-            elif kind == "ordering":
-                inspect_ordering(images, records)
+            elif kind in WIREFRAME_ORDERING_LANES:
+                inspect_ordering(images, records, xray=kind == "xray-ordering")
             elif kind == "diagnostic-ordering":
                 inspect_diagnostic_ordering(images, records)
             else:

@@ -298,8 +298,7 @@ void recordForwardEditorOverlays(
     (void)recordDeferredDebugOverlayWireframeFullCommands(cmd, inputs);
   recordRasterEditorDiagnostics(cmd, p, inputs, overlay.nativeOitSet);
   if (state.wireframeOverlayMode && !presentsBimTechnicalLines(p) &&
-      !recordDepthTestedWireframeOitOverlay(cmd, p, inputs, wireframe.depthTest,
-                                          overlay.nativeOitSet))
+      !recordWireframeOitOverlay(cmd, p, inputs, wireframe.depthTest, overlay.nativeOitSet))
     (void)recordDeferredDebugOverlayWireframeOverlayCommands(cmd, inputs);
 }
 

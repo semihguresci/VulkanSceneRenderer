@@ -1157,20 +1157,27 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   constexpr uint32_t sectionCapHatchOverlay = displayTag | (2u << 1u);
   constexpr uint32_t displayOverlay = displayTag | (3u << 1u);
   constexpr uint32_t selectionOverlay = displayTag | (4u << 1u);
+  constexpr uint32_t xrayWireframeOverlay = displayTag | (5u << 1u);
   const auto createBimOitPipeline = [&](RenderingGraphicsPipelineCreateInfo info,
                                         const char *name, uint32_t nodeFlags = 0u,
-                                        VkShaderModule fragment = VK_NULL_HANDLE) {
+                                        VkShaderModule fragment = VK_NULL_HANDLE,
+                                        bool xray = false) {
     std::vector<VkPipelineShaderStageCreateInfo> stages(info.pStages,
                                                       info.pStages + info.stageCount);
     stages.back() = makeStage(fragment != VK_NULL_HANDLE ? fragment : bimNativeOitFrag,
                               VK_SHADER_STAGE_FRAGMENT_BIT);
-    const VkSpecializationMapEntry flagEntry{1u, 0u, sizeof(nodeFlags)};
-    const VkSpecializationInfo flagInfo{1u, &flagEntry, sizeof(nodeFlags), &nodeFlags};
-    if (nodeFlags != 0u)
-      stages.back().pSpecializationInfo = &flagInfo;
+    const std::array specializationData{nodeFlags, xray ? 1u : 0u};
+    const std::array specializationEntries{
+        VkSpecializationMapEntry{1u, 0u, sizeof(uint32_t)},
+        VkSpecializationMapEntry{2u, sizeof(uint32_t), sizeof(uint32_t)}};
+    const VkSpecializationInfo specialization{
+        xray ? 2u : 1u, specializationEntries.data(),
+        (xray ? 2u : 1u) * sizeof(uint32_t), specializationData.data()};
+    if (nodeFlags != 0u || xray)
+      stages.back().pSpecializationInfo = &specialization;
     info.pStages = stages.data();
     info.layout = bimNativeOitLayout;
-    info.pDepthStencilState = &wfDepthDS;
+    info.pDepthStencilState = xray ? &wfNoDepthDS : &wfDepthDS;
     info.pColorBlendState = &noColorBlend;
     pipelines.extraHandles.push_back({.key = {RenderTechniqueId::ForwardRaster, name},
         .pipeline = pipelineManager_.createGraphicsPipeline(info, name)});
@@ -1210,6 +1217,8 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   wfPCI.pDepthStencilState = &wfNoDepthDS;
   pipelines.wireframeNoDepth = pipelineManager_.createGraphicsPipeline(
       wfPCI, "wireframe_no_depth_pipeline");
+  createBimOitPipeline(wfPCI, kBimNoDepthWireframeOitPipeline, xrayWireframeOverlay,
+                       wireframeOitFragment, true);
 
   if (useNativeWireframe) {
     wfPCI.pRasterizationState = &wfFrontCullRaster;
@@ -1218,6 +1227,8 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   }
   pipelines.wireframeNoDepthFrontCull = pipelineManager_.createGraphicsPipeline(
       wfPCI, "wireframe_no_depth_front_cull_pipeline");
+  createBimOitPipeline(wfPCI, kBimNoDepthWireframeOitFrontCullPipeline, xrayWireframeOverlay,
+                       wireframeOitFragment, true);
 
   RenderingGraphicsPipelineCreateInfo selectionMaskPCI = meshPCI;
   selectionMaskPCI.stageCount = static_cast<uint32_t>(wfStages.size());
