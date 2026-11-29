@@ -17,6 +17,10 @@ enum class NativeModelPickerMode { OpenModel, SelectFolder };
 [[nodiscard]] std::optional<std::filesystem::path>
 PickNativeModelPath(GLFWwindow* owner, NativeModelPickerMode mode);
 
+// Opens a local BCF review archive using the same native picker.
+[[nodiscard]] std::optional<std::filesystem::path>
+PickNativeBcfArchivePath(GLFWwindow* owner);
+
 // Checks the extension against the loader capabilities of the current build.
 [[nodiscard]] bool IsSupportedModelFile(const std::filesystem::path& path);
 

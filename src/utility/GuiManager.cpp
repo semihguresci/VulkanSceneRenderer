@@ -18,7 +18,10 @@
 #include "Container/renderer/lighting/SkyPreset.h"
 #include "Container/renderer/pathtracing/ReferenceFireflyClamp.h"
 #include "Container/renderer/scene/ScenePrimitives.h"
+#include "Container/utility/BcfArchiveFiles.h"
+#include "Container/utility/BcfArchiveMerge.h"
 #include "Container/utility/BcfViewpoint.h"
+#include "Container/utility/NativeModelPicker.h"
 #include "Container/utility/TransformScale.h"
 #include <glm/gtc/type_ptr.hpp>
 
@@ -32,6 +35,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -4390,6 +4394,264 @@ CaptureBimMeasurementPointFromSelection(
   return captureBimMeasurementPointFromSelection(inspection, snapState);
 }
 
+struct GuiManager::BcfArchiveMergePanel {
+  struct Preview {
+    std::vector<bcf::BcfArchiveFile> left;
+    std::vector<bcf::BcfArchiveFile> right;
+    bcf::BcfArchiveMergeResult result;
+  };
+  struct ExportOutcome {
+    std::string error;
+    size_t unresolved{};
+  };
+
+  std::array<std::string, 2> inputPaths{};
+  std::string outputPath;
+  std::shared_ptr<const Preview> preview;
+  std::vector<std::optional<bcf::BcfMergeSide>> choices;
+  std::future<std::shared_ptr<const Preview>> previewJob;
+  std::future<ExportOutcome> exportJob;
+  std::string error;
+  std::string savedPath;
+  size_t exportUnresolved{};
+};
+
+void GuiManager::openBcfArchiveMerge() {
+  bcfArchiveMergeVisible_ = true;
+  bcfArchiveMergeFocus_ = true;
+}
+
+void GuiManager::drawBcfArchiveMerge() {
+  if (!bcfArchiveMerge_ && !bcfArchiveMergeVisible_) return;
+  if (!bcfArchiveMerge_)
+    bcfArchiveMerge_ = std::make_unique<BcfArchiveMergePanel>();
+  auto &panel = *bcfArchiveMerge_;
+  const auto isReady = [](const auto &job) {
+    return job.valid() &&
+           job.wait_for(std::chrono::seconds{0}) == std::future_status::ready;
+  };
+  if (isReady(panel.previewJob)) {
+    try {
+      auto preview = panel.previewJob.get();
+      panel.choices.resize(preview->result.conflicts.size());
+      if (panel.outputPath.empty()) {
+        const auto first = container::util::pathFromUtf8(panel.inputPaths[0]);
+        panel.outputPath = container::util::pathToUtf8(
+            first.parent_path() / "merged-review.bcfzip");
+      }
+      panel.preview = std::move(preview);
+    } catch (const std::exception &error) {
+      panel.choices.clear();
+      panel.error = error.what();
+    }
+  }
+  if (isReady(panel.exportJob)) {
+    try {
+      auto outcome = panel.exportJob.get();
+      panel.error = std::move(outcome.error);
+      panel.exportUnresolved = outcome.unresolved;
+      if (panel.error.empty()) {
+        panel.savedPath = panel.outputPath;
+        statusMessage_ = "Exported merged BCF archive";
+      }
+    } catch (const std::exception &error) {
+      panel.error = error.what();
+    }
+  }
+  if (!bcfArchiveMergeVisible_) return;
+
+  const auto *viewport = ImGui::GetMainViewport();
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  ImGui::SetNextWindowSize(
+      {std::min(760.0f * dpi, viewport->WorkSize.x),
+       std::min(650.0f * dpi, viewport->WorkSize.y)}, ImGuiCond_FirstUseEver);
+  if (std::exchange(bcfArchiveMergeFocus_, false)) {
+    ImGui::SetNextWindowCollapsed(false);
+    ImGui::SetNextWindowFocus();
+  }
+  if (!ImGui::Begin("BCF Archive Merge", &bcfArchiveMergeVisible_)) {
+    ImGui::End();
+    return;
+  }
+
+  const bool busy = panel.previewJob.valid() || panel.exportJob.valid();
+  const auto invalidatePreview = [&] {
+    panel.preview.reset();
+    panel.choices.clear();
+    panel.error.clear();
+    panel.savedPath.clear();
+    panel.exportUnresolved = 0;
+  };
+  const auto drawInput = [&](const char *label, std::string &path) {
+    ImGui::PushID(label);
+    ImGui::TextUnformatted(label);
+    const auto &style = ImGui::GetStyle();
+    const float browseWidth = ImGui::CalcTextSize("Browse…").x +
+                              2.0f * style.FramePadding.x;
+    ImGui::SetNextItemWidth(-browseWidth - style.ItemSpacing.x);
+    if (ImGui::InputText("##archive-path", &path)) invalidatePreview();
+    ImGui::SameLine();
+    if (ImGui::Button("Browse…")) {
+      try {
+        if (const auto file = PickNativeBcfArchivePath(
+                static_cast<GLFWwindow *>(viewport->PlatformHandle))) {
+          path = container::util::pathToUtf8(*file);
+          invalidatePreview();
+        }
+      } catch (const std::exception &error) {
+        panel.error = error.what();
+      }
+    }
+    ImGui::PopID();
+  };
+
+  ImGui::BeginDisabled(busy);
+  drawInput("First archive", panel.inputPaths[0]);
+  drawInput("Second archive", panel.inputPaths[1]);
+  ImGui::BeginDisabled(panel.inputPaths[0].empty() || panel.inputPaths[1].empty());
+  if (ImGui::Button("Preview merge")) {
+    invalidatePreview();
+    try {
+      panel.previewJob = std::async(std::launch::async,
+          [paths = panel.inputPaths]() -> std::shared_ptr<const BcfArchiveMergePanel::Preview> {
+            const auto load = [](const std::string &path, std::string_view label) {
+              std::string error;
+              auto files = bcf::LoadBcfArchiveEntries(
+                  container::util::pathFromUtf8(path), &error);
+              if (!files) throw std::runtime_error(std::string(label) + ". " + error);
+              return std::move(*files);
+            };
+            auto preview = std::make_shared<BcfArchiveMergePanel::Preview>();
+            preview->left = load(paths[0], "First archive");
+            preview->right = load(paths[1], "Second archive");
+            preview->result = bcf::MergeBcfArchiveEntries(preview->left, preview->right);
+            preview->result.files.clear();
+            return preview;
+          });
+    } catch (const std::exception &error) {
+      panel.error = error.what();
+    }
+  }
+  ImGui::EndDisabled();
+  ImGui::EndDisabled();
+  if (panel.previewJob.valid()) ImGui::TextUnformatted("Reading review archives…");
+  if (panel.exportJob.valid()) ImGui::TextUnformatted("Writing merged archive…");
+
+  if (panel.preview) {
+    const auto &result = panel.preview->result;
+    const size_t unanswered = static_cast<size_t>(std::ranges::count(
+        panel.choices, std::optional<bcf::BcfMergeSide>{}));
+    ImGui::Separator();
+    ImGui::TextWrapped("Added %zu    Unchanged %zu    Conflicts %zu    Unresolved %zu",
+                       result.added.size(), result.unchanged.size(),
+                       result.conflicts.size(), result.unresolved.size() +
+                           unanswered + panel.exportUnresolved);
+    for (const auto &message : result.unresolved)
+      ImGui::TextWrapped("%s", message.c_str());
+
+    const auto drawEntries = [](const char *label, const auto &entries) {
+      if (entries.empty() || !ImGui::TreeNode(label)) return;
+      const auto height = ImGui::GetTextLineHeightWithSpacing() *
+                          static_cast<float>(std::min<size_t>(entries.size(), 5));
+      if (ImGui::BeginChild("entries", {0.0f, height})) {
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(entries.size()));
+        while (clipper.Step()) {
+          for (int index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index) {
+            const auto &entry = entries[static_cast<size_t>(index)];
+            ImGui::TextUnformatted(entry.c_str());
+            if (ImGui::IsItemHovered()) ShowWrappedTooltip(entry);
+          }
+        }
+      }
+      ImGui::EndChild();
+      ImGui::TreePop();
+    };
+    drawEntries("Added entries", result.added);
+    drawEntries("Unchanged entries", result.unchanged);
+
+    ImGui::BeginDisabled(busy);
+    if (!result.conflicts.empty() &&
+        ImGui::BeginTable("BCF merge conflicts", 3,
+                          ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg |
+                          ImGuiTableFlags_SizingStretchSame)) {
+      ImGui::TableSetupColumn("Conflicting field");
+      ImGui::TableSetupColumn("First archive");
+      ImGui::TableSetupColumn("Second archive");
+      ImGui::TableHeadersRow();
+      for (size_t index = 0; index < result.conflicts.size(); ++index) {
+        const auto &conflict = result.conflicts[index];
+        const auto drawChoice = [&](bcf::BcfMergeSide side,
+                                    const char *label, const std::string &value) {
+          if (ImGui::RadioButton(label, panel.choices[index] == side)) {
+            panel.choices[index] = side;
+            panel.error.clear();
+            panel.savedPath.clear();
+            panel.exportUnresolved = 0;
+          }
+          ImGui::TextWrapped("%s", value.empty() ? "(empty)" : value.c_str());
+        };
+        ImGui::PushID(static_cast<int>(index));
+        ImGui::TableNextColumn();
+        ImGui::TextWrapped("%s", conflict.location.c_str());
+        ImGui::TableNextColumn();
+        drawChoice(bcf::BcfMergeSide::Left, "Use first", conflict.left);
+        ImGui::TableNextColumn();
+        drawChoice(bcf::BcfMergeSide::Right, "Use second", conflict.right);
+        ImGui::PopID();
+      }
+      ImGui::EndTable();
+    }
+    ImGui::Separator();
+    if (ImGui::InputText("New archive path", &panel.outputPath)) {
+      panel.savedPath.clear();
+      if (panel.exportUnresolved == 0) panel.error.clear();
+    }
+    ImGui::BeginDisabled(panel.outputPath.empty() || !result.unresolved.empty() ||
+                         unanswered != 0 || panel.exportUnresolved != 0);
+    if (ImGui::Button("Export merged archive")) {
+      panel.error.clear();
+      panel.savedPath.clear();
+      try {
+        std::vector<bcf::BcfMergeChoice> choices;
+        choices.reserve(result.conflicts.size());
+        for (size_t index = 0; index < result.conflicts.size(); ++index)
+          choices.push_back({result.conflicts[index].key, *panel.choices[index]});
+        panel.exportJob = std::async(std::launch::async,
+            [preview = panel.preview, choices = std::move(choices),
+             output = panel.outputPath]() -> BcfArchiveMergePanel::ExportOutcome {
+              auto merged = bcf::MergeBcfArchiveEntries(preview->left, preview->right,
+                                                        choices);
+              if (!merged.unresolved.empty()) {
+                std::string diagnostic;
+                for (const auto &message : merged.unresolved) {
+                  if (!diagnostic.empty()) diagnostic += '\n';
+                  diagnostic += message;
+                }
+                return {std::move(diagnostic), merged.unresolved.size()};
+              }
+              if (merged.files.empty())
+                return {"Resolve each conflicting field before exporting."};
+              std::string error;
+              if (!bcf::SaveMergedBcfArchive(merged.files,
+                      container::util::pathFromUtf8(output), &error)) {
+                if (error.empty()) error = "Could not export the merged archive.";
+                return {std::move(error)};
+              }
+              return {};
+            });
+      } catch (const std::exception &error) {
+        panel.error = error.what();
+      }
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+  }
+  if (!panel.error.empty()) ImGui::TextWrapped("%s", panel.error.c_str());
+  if (!panel.savedPath.empty()) TextWrappedPathValue("Saved archive", panel.savedPath);
+  ImGui::End();
+}
+
 GuiManager::GuiManager()
     : openVdbAuthoring_(std::make_unique<OpenVdbAuthoringPanel>()),
       gltfXmpInspector_(std::make_unique<detail::GltfXmpInspector>()) {}
@@ -5713,6 +5975,7 @@ void GuiManager::drawSceneControls(
       if (ImGui::MenuItem("Open folder…")) pickFolder = true;
       if (ImGui::MenuItem("Open by path…")) openModel = true;
       if (ImGui::MenuItem("Merge glTF...")) openMerge = true;
+      if (ImGui::MenuItem("Merge BCF review archives…")) openBcfArchiveMerge();
       ImGui::Separator();
       if (ImGui::MenuItem("Save scene", "Ctrl+S", false, !savedScenePath_.empty()))
         sceneSaveRequest_ = savedScenePath_;
@@ -5796,6 +6059,7 @@ void GuiManager::drawSceneControls(
     expandControls = true;
   const auto workArea = drawEditorDockspace(showSensors, showReplay, resetLayout);
   drawModelFolderBrowser(activeModelPath);
+  drawBcfArchiveMerge();
   const auto* viewport = ImGui::GetMainViewport();
   const float scale = ImGui::GetStyle().FontScaleDpi;
   const auto drawTelemetry = [&] {
@@ -9310,6 +9574,7 @@ void GuiManager::drawSceneControls(
         }
 
         if (ImGui::TreeNode("BCF Topics")) {
+          if (ImGui::SmallButton("Merge review archives…")) openBcfArchiveMerge();
           ImGui::InputText("BCF topic folder", &bcfTopicFolderPath_);
           ImGui::InputText("BCF topic archive file", &bcfTopicArchivePath_);
           ImGui::InputText("Topic title", &bcfTopicTitleInput_);

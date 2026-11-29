@@ -31,6 +31,8 @@ namespace {
 
 namespace fs = std::filesystem;
 
+enum class PickerMode { OpenModel, SelectFolder, OpenBcfArchive };
+
 constexpr std::array<std::string_view, 11> modelExtensions{
     ".gltf", ".glb", ".ply", ".ifc", ".ifcx", ".bim",
     ".usd", ".usda", ".usdc", ".usdz", ".vdb"};
@@ -83,7 +85,7 @@ public:
 template<class Interface>
 void releasePickerInterface(Interface* instance) { instance->Release(); }
 
-std::optional<fs::path> pickDialog(GLFWwindow* owner, NativeModelPickerMode mode) {
+std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   const PickerApartment apartment;
   IFileOpenDialog* rawDialog = nullptr;
   checkPickerResult(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
@@ -91,19 +93,22 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, NativeModelPickerMode mode
   const std::unique_ptr<IFileOpenDialog, decltype(&releasePickerInterface<IFileOpenDialog>)>
       dialog(rawDialog, releasePickerInterface<IFileOpenDialog>);
 
-  const bool folder = mode == NativeModelPickerMode::SelectFolder;
+  const bool folder = mode == PickerMode::SelectFolder;
+  const bool bcf = mode == PickerMode::OpenBcfArchive;
   FILEOPENDIALOGOPTIONS options{};
   checkPickerResult(dialog->GetOptions(&options), "Read file picker options");
   options |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
   options |= folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST;
   checkPickerResult(dialog->SetOptions(options), "Configure file picker options");
-  checkPickerResult(dialog->SetTitle(folder ? L"Choose a model folder" : L"Open model"),
+  const auto title = folder ? L"Choose a model folder"
+                           : bcf ? L"Open BCF review archive" : L"Open model";
+  checkPickerResult(dialog->SetTitle(title),
                     "Set the file picker title");
   if (!folder) {
-    const auto pattern = modelFilter(';');
+    const auto pattern = bcf ? std::string("*.bcfzip;*.bcf") : modelFilter(';');
     const std::wstring widePattern(pattern.begin(), pattern.end());
-    const COMDLG_FILTERSPEC filter{L"Scene models", widePattern.c_str()};
-    checkPickerResult(dialog->SetFileTypes(1, &filter), "Set model file filters");
+    const COMDLG_FILTERSPEC filter{bcf ? L"BCF archives" : L"Scene models", widePattern.c_str()};
+    checkPickerResult(dialog->SetFileTypes(1, &filter), "Set file picker filter");
   }
 
   const HRESULT shown = dialog->Show(owner ? glfwGetWin32Window(owner) : nullptr);
@@ -146,11 +151,16 @@ private:
   std::array<int, 2> fds_{};
 };
 
-int startZenity(pid_t& pid, PickerPipe& pipe, bool folder) {
+int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   std::string name = "zenity";
   std::string selector = "--file-selection";
-  std::string title = folder ? "--title=Choose a model folder" : "--title=Open model";
-  std::string option = folder ? "--directory" : "--file-filter=Scene models | " + modelFilter(' ');
+  const bool folder = mode == PickerMode::SelectFolder;
+  const bool bcf = mode == PickerMode::OpenBcfArchive;
+  std::string title = folder ? "--title=Choose a model folder"
+                            : bcf ? "--title=Open BCF review archive" : "--title=Open model";
+  std::string option = folder ? "--directory"
+      : bcf ? "--file-filter=BCF archives | *.bcfzip *.bcf"
+            : "--file-filter=Scene models | " + modelFilter(' ');
   std::array argv{name.data(), selector.data(), title.data(), option.data(), static_cast<char*>(nullptr)};
 
   posix_spawn_file_actions_t actions;
@@ -162,10 +172,10 @@ int startZenity(pid_t& pid, PickerPipe& pipe, bool folder) {
   return error;
 }
 
-std::optional<fs::path> pickDialog(GLFWwindow*, NativeModelPickerMode mode) {
+std::optional<fs::path> pickDialog(GLFWwindow*, PickerMode mode) {
   PickerPipe pipe;
   pid_t pid{};
-  const int spawnError = startZenity(pid, pipe, mode == NativeModelPickerMode::SelectFolder);
+  const int spawnError = startZenity(pid, pipe, mode);
   if (spawnError == ENOENT)
     throw std::runtime_error("The native file picker requires Zenity. Enter a filesystem path instead.");
   if (spawnError != 0)
@@ -210,7 +220,7 @@ std::optional<fs::path> pickDialog(GLFWwindow*, NativeModelPickerMode mode) {
 
 #else
 
-std::optional<fs::path> pickDialog(GLFWwindow*, NativeModelPickerMode) {
+std::optional<fs::path> pickDialog(GLFWwindow*, PickerMode) {
   throw std::runtime_error("A native file picker is unavailable on this platform. Enter a filesystem path instead.");
 }
 
@@ -228,13 +238,26 @@ bool IsSupportedModelFile(const fs::path& path) {
 }
 
 std::optional<fs::path> PickNativeModelPath(GLFWwindow* owner, NativeModelPickerMode mode) {
-  auto path = pickDialog(owner, mode);
+  auto path = pickDialog(owner, mode == NativeModelPickerMode::SelectFolder
+      ? PickerMode::SelectFolder : PickerMode::OpenModel);
   if (!path) return std::nullopt;
   if (mode == NativeModelPickerMode::SelectFolder) {
     if (!fs::is_directory(*path)) throw std::invalid_argument("Choose a model folder");
   } else if (!IsSupportedModelFile(*path) || !fs::is_regular_file(*path)) {
     throw std::invalid_argument("Choose an existing file in a supported model format");
   }
+  return path;
+}
+
+std::optional<fs::path> PickNativeBcfArchivePath(GLFWwindow* owner) {
+  auto path = pickDialog(owner, PickerMode::OpenBcfArchive);
+  if (!path) return std::nullopt;
+  auto extension = container::util::pathToUtf8(path->extension());
+  for (char& ch : extension) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  if ((extension != ".bcfzip" && extension != ".bcf") || !fs::is_regular_file(*path))
+    throw std::invalid_argument("Choose an existing BCF review archive");
   return path;
 }
 

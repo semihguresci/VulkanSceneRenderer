@@ -1,4 +1,5 @@
 #include "Container/utility/BcfViewpoint.h"
+#include "Container/utility/BcfArchiveFiles.h"
 
 #include "Container/renderer/bim/BimCoordinationOverlay.h"
 #include "Container/renderer/bim/BimManager.h"
@@ -61,6 +62,10 @@ namespace {
 constexpr uint32_t kInvalidIndex = std::numeric_limits<uint32_t>::max();
 constexpr std::string_view kViewpointSidecarSuffix = ".container.xml";
 constexpr std::string_view kTopicSidecarName = "markup.bcf.container.xml";
+constexpr uint64_t kMergeArchiveBytes = 256ull * 1024 * 1024;
+constexpr uint64_t kMergeZipBytes = kMergeArchiveBytes + 64ull * 1024 * 1024;
+constexpr size_t kMergeArchiveEntries = 16384;
+constexpr size_t kMergePathBytes = 1024;
 constexpr std::string_view kVersionXml =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<Version VersionId=\"3.0\"/>\n";
@@ -1692,6 +1697,21 @@ struct BcfArchiveIndex {
   std::vector<std::string> markups;
 };
 
+std::optional<std::string> zipEntryName(mz_zip_archive& zip, mz_uint index,
+                                       std::string* error) {
+  const mz_uint size = mz_zip_reader_get_filename(&zip, index, nullptr, 0);
+  std::string name(size, '\0');
+  if (size == 0 ||
+      mz_zip_reader_get_filename(&zip, index, name.data(), size) != size) {
+    archiveError(error, "Cannot read a ZIP entry name.");
+    return std::nullopt;
+  }
+  name.pop_back();
+  auto path = archiveRelativePath(name);
+  if (!path) archiveError(error, "Invalid ZIP entry path '" + name + "'.");
+  return path;
+}
+
 std::optional<BcfArchiveIndex> indexBcfArchive(mz_zip_archive& zip,
                                                std::string* error) {
   BcfArchiveIndex index;
@@ -1701,19 +1721,8 @@ std::optional<BcfArchiveIndex> indexBcfArchive(mz_zip_archive& zip,
     if (mz_zip_reader_is_file_a_directory(&zip, i)) {
       continue;
     }
-    const mz_uint size = mz_zip_reader_get_filename(&zip, i, nullptr, 0);
-    std::string name(size, '\0');
-    if (size == 0 ||
-        mz_zip_reader_get_filename(&zip, i, name.data(), size) != size) {
-      archiveError(error, "Cannot read a ZIP entry name.");
-      return std::nullopt;
-    }
-    name.pop_back();
-    const auto path = archiveRelativePath(name);
-    if (!path) {
-      archiveError(error, "Invalid ZIP entry path '" + name + "'.");
-      return std::nullopt;
-    }
+    const auto path = zipEntryName(zip, i, error);
+    if (!path) return std::nullopt;
     const std::string key = archiveEntryKey(*path);
     if (!index.files.try_emplace(key, i).second) {
       archiveError(error, "Duplicate ZIP entry '" + *path + "'.");
@@ -2435,6 +2444,36 @@ std::optional<BcfTopicFolder> LoadTopicFolder(
 
 namespace {
 
+bool publishBcfZip(
+    std::unique_ptr<mz_zip_archive, decltype(&mz_zip_writer_end)>& writer,
+    const std::filesystem::path& path,
+    container::util::AtomicFilePublication publication, std::string* error) {
+  void* buffer = nullptr;
+  size_t size = 0;
+  if (!mz_zip_writer_finalize_heap_archive(writer.get(), &buffer, &size)) {
+    archiveError(error, "Cannot finalize the BCF ZIP archive.");
+    return false;
+  }
+  const std::unique_ptr<void, decltype(&mz_free)> contents(buffer, mz_free);
+  if (!mz_zip_writer_end(writer.release())) {
+    archiveError(error, "Cannot close the BCF ZIP writer.");
+    return false;
+  }
+  try {
+    if (path.has_parent_path()) {
+      std::filesystem::create_directories(path.parent_path());
+    }
+    container::util::writeFileAtomically(
+        path, std::string_view(static_cast<const char*>(contents.get()), size),
+        publication);
+  } catch (const std::runtime_error& failure) {
+    archiveError(error, std::string("Cannot publish BCF archive. ") +
+                            failure.what());
+    return false;
+  }
+  return true;
+}
+
 bool saveBcfArchive(std::span<const BcfTopicFolder* const> topics,
                     const std::filesystem::path& path, bool project,
                     std::string* error) {
@@ -2504,48 +2543,26 @@ bool saveBcfArchive(std::span<const BcfTopicFolder* const> topics,
     }
   }
 
-  void* buffer = nullptr;
-  size_t size = 0;
-  if (!mz_zip_writer_finalize_heap_archive(&zip, &buffer, &size)) {
-    archiveError(error, "Cannot finalize the BCF ZIP archive.");
-    return false;
-  }
-  const std::unique_ptr<void, decltype(&mz_free)> contents(buffer, mz_free);
-  if (!mz_zip_writer_end(writer.release())) {
-    archiveError(error, "Cannot close the BCF ZIP writer.");
-    return false;
-  }
-  try {
-    if (path.has_parent_path()) {
-      std::filesystem::create_directories(path.parent_path());
-    }
-    container::util::writeFileAtomically(
-        path, std::string_view(static_cast<const char*>(contents.get()), size));
-  } catch (const std::runtime_error& failure) {
-    archiveError(error, std::string("Cannot publish BCF archive. ") +
-                            failure.what());
-    return false;
-  }
-  return true;
+  return publishBcfZip(
+      writer, path, container::util::AtomicFilePublication::ReplaceExisting, error);
 }
 
-std::optional<std::vector<BcfTopicFolder>> loadBcfArchive(
-    const std::filesystem::path& path, bool project, std::string* error) {
-  if (error) {
-    error->clear();
-  }
-
-  std::ifstream input(path, std::ios::binary | std::ios::ate);
+bool openBcfZip(const std::filesystem::path& path, std::ifstream& input,
+                mz_zip_archive& zip, uint64_t maximumBytes, std::string* error) {
+  input.open(path, std::ios::binary | std::ios::ate);
   if (!input) {
     archiveError(error, "Cannot open the BCF archive file.");
-    return std::nullopt;
+    return false;
   }
   const std::streamoff size = input.tellg();
   if (size < 0) {
     archiveError(error, "Cannot determine the BCF archive size.");
-    return std::nullopt;
+    return false;
   }
-  mz_zip_archive zip{};
+  if (static_cast<uint64_t>(size) > maximumBytes) {
+    archiveError(error, "The BCF archive exceeds the merge input size limit.");
+    return false;
+  }
   // Keep the stream in this module when miniz uses a different Windows CRT.
   zip.m_pIO_opaque = &input;
   zip.m_pRead = [](void* file, mz_uint64 offset, void* buffer,
@@ -2562,8 +2579,18 @@ std::optional<std::vector<BcfTopicFolder>> loadBcfArchive(
   };
   if (!mz_zip_reader_init(&zip, static_cast<mz_uint64>(size), 0)) {
     archiveError(error, "Cannot read the BCF ZIP archive.");
-    return std::nullopt;
+    return false;
   }
+  return true;
+}
+
+std::optional<std::vector<BcfTopicFolder>> loadBcfArchive(
+    const std::filesystem::path& path, bool project, std::string* error) {
+  if (error) error->clear();
+  std::ifstream input;
+  mz_zip_archive zip{};
+  if (!openBcfZip(path, input, zip, std::numeric_limits<uint64_t>::max(), error))
+    return std::nullopt;
   const std::unique_ptr<mz_zip_archive, decltype(&mz_zip_reader_end)> reader(
       &zip, mz_zip_reader_end);
 
@@ -2619,6 +2646,115 @@ std::optional<std::vector<BcfTopicFolder>> loadBcfArchive(
 }
 
 }  // namespace
+
+std::optional<std::vector<BcfArchiveFile>> LoadBcfArchiveEntries(
+    const std::filesystem::path& path, std::string* error) {
+  if (error) error->clear();
+  std::ifstream input;
+  mz_zip_archive zip{};
+  if (!openBcfZip(path, input, zip, kMergeZipBytes, error))
+    return std::nullopt;
+  const std::unique_ptr<mz_zip_archive, decltype(&mz_zip_reader_end)> reader(
+      &zip, mz_zip_reader_end);
+  if (mz_zip_reader_get_num_files(&zip) > kMergeArchiveEntries) {
+    archiveError(error, "The BCF archive has too many ZIP entries to merge.");
+    return std::nullopt;
+  }
+  const auto index = indexBcfArchive(zip, error);
+  if (!index) return std::nullopt;
+  if (index->markups.empty()) {
+    archiveError(error, "The BCF archive has no markup.bcf topic files.");
+    return std::nullopt;
+  }
+  std::vector<BcfArchiveFile> files;
+  files.reserve(index->files.size());
+  uint64_t expandedBytes = 0;
+  for (const auto& [key, id] : index->files) {
+    mz_zip_archive_file_stat stat{};
+    if (!mz_zip_reader_file_stat(&zip, id, &stat)) {
+      archiveError(error, "Cannot read ZIP entry details for '" + key + "'.");
+      return std::nullopt;
+    }
+    if (stat.m_uncomp_size > kMergeArchiveBytes - expandedBytes) {
+      archiveError(error, "The expanded BCF archive exceeds the merge input size limit.");
+      return std::nullopt;
+    }
+    expandedBytes += stat.m_uncomp_size;
+    auto name = zipEntryName(zip, id, error);
+    if (!name) return std::nullopt;
+    if (name->size() > kMergePathBytes) {
+      archiveError(error, "A ZIP entry path exceeds the BCF merge path length limit.");
+      return std::nullopt;
+    }
+    std::string bytes(static_cast<size_t>(stat.m_uncomp_size), '\0');
+    if (!mz_zip_reader_extract_to_mem(&zip, id, bytes.data(), bytes.size(), 0)) {
+      archiveError(error, "Cannot read BCF archive entry '" + *name + "'.");
+      return std::nullopt;
+    }
+    files.push_back({std::move(*name), std::move(bytes)});
+  }
+  std::ranges::sort(files, {}, &BcfArchiveFile::path);
+  return files;
+}
+
+bool SaveMergedBcfArchive(std::span<const BcfArchiveFile> files,
+                          const std::filesystem::path& path,
+                          std::string* error) {
+  if (error) error->clear();
+  if (path.empty() || !path.has_filename()) {
+    archiveError(error, "Choose a filename for the merged BCF archive.");
+    return false;
+  }
+  std::error_code fileError;
+  if (std::filesystem::exists(path, fileError)) {
+    archiveError(error, "Choose a new filename for the merged BCF archive.");
+    return false;
+  }
+  if (fileError) {
+    archiveError(error, "Cannot inspect the merged BCF archive destination. " +
+                            fileError.message());
+    return false;
+  }
+  if (files.empty() || files.size() > kMergeArchiveEntries) {
+    archiveError(error, "The merged BCF archive has an invalid number of entries.");
+    return false;
+  }
+  mz_zip_archive zip{};
+  if (!mz_zip_writer_init_heap(&zip, 0, 0)) {
+    archiveError(error, "Cannot create the BCF ZIP archive.");
+    return false;
+  }
+  std::unique_ptr<mz_zip_archive, decltype(&mz_zip_writer_end)> writer(
+      &zip, mz_zip_writer_end);
+  std::unordered_set<std::string> paths;
+  uint64_t expandedBytes = 0;
+  bool hasMarkup = false;
+  for (const auto& file : files) {
+    const auto name = archiveRelativePath(file.path);
+    if (!name || name->size() > kMergePathBytes) {
+      archiveError(error, "Invalid ZIP entry path '" + file.path + "'.");
+      return false;
+    }
+    const auto key = archiveEntryKey(*name);
+    if (!paths.insert(key).second) {
+      archiveError(error, "Duplicate ZIP entry '" + *name + "'.");
+      return false;
+    }
+    if (file.bytes.size() > kMergeArchiveBytes - expandedBytes) {
+      archiveError(error, "The merged BCF archive exceeds the output size limit.");
+      return false;
+    }
+    expandedBytes += file.bytes.size();
+    hasMarkup |= key == "markup.bcf" || key.ends_with("/markup.bcf");
+    if (!addArchiveEntry(zip, *name, file.bytes, error)) return false;
+  }
+  if (!paths.contains("bcf.version") || !hasMarkup) {
+    archiveError(error, "The merged archive needs bcf.version and BCF topic markup.");
+    return false;
+  }
+  return publishBcfZip(
+      writer, path, container::util::AtomicFilePublication::CreateNew, error);
+}
 
 bool SaveBcfArchive(const BcfTopicFolder& topic,
                     const std::filesystem::path& path) {
