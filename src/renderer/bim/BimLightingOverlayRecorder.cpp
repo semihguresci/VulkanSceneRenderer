@@ -45,6 +45,31 @@ namespace {
          p.pipelineLayout(RenderTechniqueId::ForwardRaster, kBimNativeOitLayout) != VK_NULL_HANDLE;
 }
 
+[[nodiscard]] std::array<VkPipeline, 2>
+rasterWireframeOitPipelines(const FrameRecordParams &p, bool depthTest, bool multisample) {
+  if (multisample) {
+    const auto technique = p.runtime.activeTechnique;
+    return {p.pipelineHandle(technique, depthTest ? kBimDepthWireframeOitMsaaPipeline
+                                                 : kBimNoDepthWireframeOitMsaaPipeline),
+            p.pipelineHandle(technique, depthTest ? kBimDepthWireframeOitMsaaFrontCullPipeline
+                                                 : kBimNoDepthWireframeOitMsaaFrontCullPipeline)};
+  }
+
+  return {p.pipelineHandle(RenderTechniqueId::ForwardRaster,
+                           depthTest ? kBimDepthWireframeOitPipeline : kBimNoDepthWireframeOitPipeline),
+          p.pipelineHandle(RenderTechniqueId::ForwardRaster,
+                           depthTest ? kBimDepthWireframeOitFrontCullPipeline : kBimNoDepthWireframeOitFrontCullPipeline)};
+}
+
+[[nodiscard]] bool hasWireframeTriangleDraws(const FrameDrawLists &draws) {
+  return hasDrawCommands(draws.opaqueSingleSidedDrawCommands) ||
+         hasDrawCommands(draws.opaqueWindingFlippedDrawCommands) ||
+         hasDrawCommands(draws.opaqueDoubleSidedDrawCommands) ||
+         hasDrawCommands(draws.transparentSingleSidedDrawCommands) ||
+         hasDrawCommands(draws.transparentWindingFlippedDrawCommands) ||
+         hasDrawCommands(draws.transparentDoubleSidedDrawCommands);
+}
+
 [[nodiscard]] bool presentsBimXrayClash(const FrameRecordParams &p) {
   const auto technique = p.runtime.activeTechnique;
   const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
@@ -1156,7 +1181,41 @@ bool presentsBimTechnicalLines(const FrameRecordParams &p) {
   return (technique == RenderTechniqueId::ForwardRaster || technique == RenderTechniqueId::DeferredRaster) &&
          (mode == ui::GBufferViewMode::Lit || mode == ui::GBufferViewMode::Overview) &&
          !p.screenshot.sceneLinear && style.enabled && !style.hiddenLineOverlay && !style.depthTestLines &&
-         p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimDisplayWireframePipeline) != VK_NULL_HANDLE;
+         p.pushConstants.wireframe && p.pipelineLayout(technique, "wireframe") != VK_NULL_HANDLE &&
+         p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimDisplayWireframePipeline) != VK_NULL_HANDLE &&
+         p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimDisplayWireframeFrontCullPipeline) != VK_NULL_HANDLE;
+}
+
+bool hasMultisampleRasterWireframeOverlayDraws(const FrameRecordParams &p) {
+  const auto &technical = p.bim.technicalElevation;
+  const auto &wireframe = p.debug.wireframe;
+  const bool requested = technical.enabled ? technical.depthTestLines
+      : wireframe.enabled && wireframe.mode == DeferredLightingWireframeMode::Overlay;
+  if (!requested)
+    return false;
+
+  const auto technique = p.runtime.activeTechnique;
+  const auto oitSet = p.descriptorSet(technique, "oit-descriptor-set");
+  if (!bimMultisampleGatherReady(p, oitSet) || !canSortRasterDisplayOverlays(p, oitSet))
+    return false;
+
+  const bool depthTest = technical.enabled ? technical.depthTestLines : wireframe.depthTest;
+  const auto [pipeline, frontCull] = rasterWireframeOitPipelines(p, depthTest, true);
+  // Both lighting recorders use the ordinary wireframe plan to select cull routes.
+  if (!pipeline || !frontCull || !p.pipelineHandle(technique, "wireframe-depth") ||
+      (!technical.enabled && !p.pipelineHandle(technique, "wireframe-no-depth")) ||
+      !p.pipelineHandle(technique, depthTest ? "wireframe-depth-front-cull" : "wireframe-no-depth-front-cull"))
+    return false;
+
+  const auto geometryReady = [&](VkDescriptorSet set, const FrameSceneGeometry &geometry) {
+    return set && geometry.vertexSlice.buffer && geometry.indexSlice.buffer &&
+           (technique != RenderTechniqueId::ForwardRaster || p.pushConstants.bindless);
+  };
+  return (geometryReady(p.descriptorSet(technique, "scene-descriptor-set"), p.scene) &&
+          hasWireframeTriangleDraws(p.draws)) ||
+         (geometryReady(p.descriptorSet(technique, "bim-scene-descriptor-set"), p.bim.scene) &&
+          (hasWireframeTriangleDraws(p.bim.draws) || hasWireframeTriangleDraws(p.bim.pointDraws) ||
+           hasWireframeTriangleDraws(p.bim.curveDraws)));
 }
 
 void recordRasterEditorDiagnostics(VkCommandBuffer cmd, const FrameRecordParams &p,
@@ -1216,19 +1275,14 @@ void recordRasterEditorDiagnostics(VkCommandBuffer cmd, const FrameRecordParams 
 bool recordWireframeOitOverlay(
     VkCommandBuffer cmd, const FrameRecordParams &p,
     const DeferredDebugOverlayRecordInputs &inputs, bool depthTest,
-    VkDescriptorSet oitSet) {
+    VkDescriptorSet oitSet, bool multisample) {
   if (!canSortRasterDisplayOverlays(p, oitSet)) {
     return false;
   }
 
   auto sorted = inputs;
   sorted.wireframeLayout = p.pipelineLayout(RenderTechniqueId::ForwardRaster, kBimNativeOitLayout);
-  const auto pipeline = p.pipelineHandle(
-      RenderTechniqueId::ForwardRaster,
-      depthTest ? kBimDepthWireframeOitPipeline : kBimNoDepthWireframeOitPipeline);
-  const auto frontCull = p.pipelineHandle(
-      RenderTechniqueId::ForwardRaster,
-      depthTest ? kBimDepthWireframeOitFrontCullPipeline : kBimNoDepthWireframeOitFrontCullPipeline);
+  const auto [pipeline, frontCull] = rasterWireframeOitPipelines(p, depthTest, multisample);
   if (sorted.wireframeLayout == VK_NULL_HANDLE || pipeline == VK_NULL_HANDLE || frontCull == VK_NULL_HANDLE) {
     return false;
   }

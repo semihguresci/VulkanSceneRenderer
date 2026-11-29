@@ -1242,6 +1242,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   } else {
     wfPCI.pRasterizationState = &wfFbDepthFrontCullRaster;
   }
+  const auto depthWireframeFrontCullPCI = wfPCI;
   pipelines.wireframeDepthFrontCull = pipelineManager_.createGraphicsPipeline(
       wfPCI, "wireframe_depth_front_cull_pipeline");
   createBimOitPipeline(wfPCI, kBimDepthWireframeOitFrontCullPipeline,
@@ -1254,6 +1255,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   }
 
   wfPCI.pDepthStencilState = &wfNoDepthDS;
+  const auto noDepthWireframePCI = wfPCI;
   pipelines.wireframeNoDepth = pipelineManager_.createGraphicsPipeline(
       wfPCI, "wireframe_no_depth_pipeline");
   createBimOitPipeline(wfPCI, kBimNoDepthWireframeOitPipeline, xrayWireframeOverlay,
@@ -1264,6 +1266,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   } else {
     wfPCI.pRasterizationState = &wfFbFrontCullRaster;
   }
+  const auto noDepthWireframeFrontCullPCI = wfPCI;
   pipelines.wireframeNoDepthFrontCull = pipelineManager_.createGraphicsPipeline(
       wfPCI, "wireframe_no_depth_front_cull_pipeline");
   createBimOitPipeline(wfPCI, kBimNoDepthWireframeOitFrontCullPipeline, xrayWireframeOverlay,
@@ -1460,10 +1463,10 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
     const auto edgeFragment = loadModule("spv_shaders/bim_issue_marker_oit_msaa.frag.spv");
     const auto buildOverlays = [&](RenderTechniqueId technique, RenderingPassHandle renderingPass) {
       const auto build = [&](RenderingGraphicsPipelineCreateInfo info, const char *name,
-                             uint32_t flags, VkShaderModule shader) {
+                             uint32_t flags, VkShaderModule shader, bool xray = false) {
         info.pMultisampleState = &sceneMsaa;
         info.renderPass = renderingPass;
-        createBimOitPipeline(info, name, flags, shader, false, technique);
+        createBimOitPipeline(info, name, flags, shader, xray, technique);
       };
       build(floorPlanPCI, kBimFloorPlanOitMsaaPipeline, displayOverlay, fragment);
       build(pointCloudPCI, kBimNativePointOitMsaaPipeline, 0u, fragment);
@@ -1477,8 +1480,13 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
       build(capFillPCI, kBimSectionCapFillOitMsaaPipeline, sectionCapFillOverlay, fragment);
       build(capHatchPCI, kBimSectionCapHatchOitMsaaPipeline, sectionCapHatchOverlay, fragment);
       build(issueMarkerOitPCI, kBimIssueMarkerOitMsaaPipeline, 0u, edgeFragment);
-      build(depthWireframePCI, kBimDepthWireframeOitMsaaPipeline, wireframeOitFlags,
-            useNativeWireframe ? fragment : edgeFragment);
+      const auto wireframeFragment = useNativeWireframe ? fragment : edgeFragment;
+      build(depthWireframePCI, kBimDepthWireframeOitMsaaPipeline, wireframeOitFlags, wireframeFragment);
+      build(depthWireframeFrontCullPCI, kBimDepthWireframeOitMsaaFrontCullPipeline,
+            wireframeOitFlags, wireframeFragment);
+      build(noDepthWireframePCI, kBimNoDepthWireframeOitMsaaPipeline, xrayWireframeOverlay, wireframeFragment, true);
+      build(noDepthWireframeFrontCullPCI, kBimNoDepthWireframeOitMsaaFrontCullPipeline,
+            xrayWireframeOverlay, wireframeFragment, true);
     };
     if (multisampleForward)
       buildOverlays(RenderTechniqueId::ForwardRaster, renderPasses.forwardLighting);

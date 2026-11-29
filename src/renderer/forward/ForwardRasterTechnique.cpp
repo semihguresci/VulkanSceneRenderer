@@ -759,7 +759,8 @@ forwardRasterPostProcessDescriptorSets(const FrameRecordParams &p) {
 [[nodiscard]] bool forwardRasterHasTransparentWork(const FrameRecordParams &p) {
   return rasterFrameAllowsOit(p) &&
          (hasTransparentDrawCommands(p) || hasBimTransparentGeometry(p) || hasBimNativeOitDrawCommands(p) ||
-          (hasMultisampleBimOverlayDraws(p) && usesMultisampleOit(p)));
+          ((hasMultisampleBimOverlayDraws(p) || hasMultisampleRasterWireframeOverlayDraws(p)) &&
+           usesMultisampleOit(p)));
 }
 
 [[nodiscard]] DeferredTransparentOitFrameResourceInputs

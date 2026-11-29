@@ -30,8 +30,11 @@ inline constexpr char kBimIssueMarkerOitMsaaPipeline[] = "bim-issue-marker-oit-m
 inline constexpr char kBimDepthWireframeOitPipeline[] = "bim-depth-wireframe-oit";
 inline constexpr char kBimDepthWireframeOitMsaaPipeline[] = "bim-depth-wireframe-oit-msaa";
 inline constexpr char kBimDepthWireframeOitFrontCullPipeline[] = "bim-depth-wireframe-oit-front-cull";
+inline constexpr char kBimDepthWireframeOitMsaaFrontCullPipeline[] = "bim-depth-wireframe-oit-msaa-front-cull";
 inline constexpr char kBimNoDepthWireframeOitPipeline[] = "bim-no-depth-wireframe-oit";
 inline constexpr char kBimNoDepthWireframeOitFrontCullPipeline[] = "bim-no-depth-wireframe-oit-front-cull";
+inline constexpr char kBimNoDepthWireframeOitMsaaPipeline[] = "bim-no-depth-wireframe-oit-msaa";
+inline constexpr char kBimNoDepthWireframeOitMsaaFrontCullPipeline[] = "bim-no-depth-wireframe-oit-msaa-front-cull";
 inline constexpr char kBimPointHighlightOitPipeline[] = "bim-point-highlight-oit";
 inline constexpr char kBimCurveStrokeHighlightOitPipeline[] = "bim-curve-stroke-highlight-oit";
 inline constexpr char kBimPointSelectionOitPipeline[] = "bim-point-selection-oit";
@@ -196,13 +199,14 @@ void recordBimXrayClashOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,
                                VkExtent2D extent, const DebugOverlayRenderer *debugOverlay);
 
 [[nodiscard]] bool presentsBimTechnicalLines(const FrameRecordParams &p);
+[[nodiscard]] bool hasMultisampleRasterWireframeOverlayDraws(const FrameRecordParams &p);
 void recordRasterEditorDiagnostics(VkCommandBuffer cmd, const FrameRecordParams &p,
                                    const DeferredDebugOverlayRecordInputs &inputs,
                                    VkDescriptorSet oitSet);
 [[nodiscard]] bool recordWireframeOitOverlay(
     VkCommandBuffer cmd, const FrameRecordParams &p,
     const DeferredDebugOverlayRecordInputs &inputs, bool depthTest,
-    VkDescriptorSet oitSet);
+    VkDescriptorSet oitSet, bool multisample = false);
 void recordBimTechnicalPresentationLines(VkCommandBuffer cmd, const FrameRecordParams &p,
                                         VkExtent2D extent, const DebugOverlayRenderer *debugOverlay);
 

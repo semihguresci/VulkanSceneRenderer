@@ -174,7 +174,7 @@ primitiveDrawLists(const FrameDrawLists &draws) {
 
 void recordForwardEditorOverlays(
     VkCommandBuffer cmd, const FrameRecordParams &p,
-    const BimRasterOverlayRecordInputs &overlay) {
+    const BimRasterOverlayRecordInputs &overlay, bool multisample) {
   const auto &style = p.bim.technicalElevation;
   const auto &debug = p.debug;
   if (p.runtime.activeTechnique != RenderTechniqueId::ForwardRaster ||
@@ -295,6 +295,11 @@ void recordForwardEditorOverlays(
        .wireframeRasterModeSupported = p.debug.wireframeRasterModeSupported,
        .wireframeWideLinesSupported = p.debug.wireframeWideLinesSupported,
        .debugOverlay = overlay.debugOverlay};
+  if (multisample) {
+    if (state.wireframeOverlayMode)
+      (void)recordWireframeOitOverlay(cmd, p, inputs, wireframe.depthTest, overlay.nativeOitSet, true);
+    return;
+  }
   if (state.wireframeFullMode)
     (void)recordDeferredDebugOverlayWireframeFullCommands(cmd, inputs);
   recordRasterEditorDiagnostics(cmd, p, inputs, overlay.nativeOitSet);
@@ -305,7 +310,8 @@ void recordForwardEditorOverlays(
 
 void recordForwardBimOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
                               const DebugOverlayRenderer &debugOverlay,
-                              VkExtent2D extent, VkDescriptorSet nativeOitSet) {
+                              VkExtent2D extent, VkDescriptorSet nativeOitSet,
+                              bool multisample = false) {
   if (p.pushConstants.wireframe == nullptr) {
     return;
   }
@@ -354,8 +360,9 @@ void recordForwardBimOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
       .debugOverlay = &debugOverlay,
       .nativeOitSet = nativeOitSet};
 
-  recordForwardEditorOverlays(cmd, p, overlay);
-  recordBimRasterOverlays(cmd, p, overlay);
+  recordForwardEditorOverlays(cmd, p, overlay, multisample);
+  if (!multisample)
+    recordBimRasterOverlays(cmd, p, overlay);
 }
 
 [[nodiscard]] bool hasLightingFramebuffer(const FrameRecordParams& p,
@@ -778,9 +785,11 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
   if (!fullWireframe)
     recordForwardOpaqueAndSky(commandBuffer, p, debugOverlay);
   if (recordOit && multisample) {
+    const auto oitSet = forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit);
     recordForwardTransparent(commandBuffer, p, true, debugOverlay);
-    recordMultisampleBimOverlays(commandBuffer, p,
-        forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit), debugOverlay);
+    recordMultisampleBimOverlays(commandBuffer, p, oitSet, debugOverlay);
+    if (hasMultisampleRasterWireframeOverlayDraws(p))
+      recordForwardBimOverlays(commandBuffer, p, debugOverlay, framebuffer->extent, oitSet, true);
   }
   (void)recordRenderPassEndCommands(commandBuffer);
 

@@ -78,11 +78,16 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
       enabled(RenderPassId::OitClear) && enabled(RenderPassId::OitResolve);
   // The standalone Transparency and Revealage views resolve only the scene's
   // transparent layers. Display-only linework and highlights cannot affect them.
-  const bool displayOverlay = !frame.screenshot.sceneLinear && (mode == View::Lit || mode == View::Overview) &&
-      (frame.debug.wireframe.enabled || frame.debug.geometryOverlay ||
-       frame.debug.normalValidation.enabled || frame.bim.technicalElevation.enabled ||
-       hasBimRasterDisplayOverlays(frame, multisampleBimOverlays));
-  if (displayOverlay || hasBimNativeDrawsRequiringSingleSample(frame, multisampleBimOverlays))
+  if (!frame.screenshot.sceneLinear && (mode == View::Lit || mode == View::Overview)) {
+    const bool wireframeNeedsSingleSample =
+        (frame.debug.wireframe.enabled || frame.bim.technicalElevation.enabled) &&
+        !presentsBimTechnicalLines(frame) &&
+        !(multisampleBimOverlays && hasMultisampleRasterWireframeOverlayDraws(frame));
+    if (wireframeNeedsSingleSample || frame.debug.geometryOverlay || frame.debug.normalValidation.enabled ||
+        hasBimRasterDisplayOverlays(frame, multisampleBimOverlays))
+      return false;
+  }
+  if (hasBimNativeDrawsRequiringSingleSample(frame, multisampleBimOverlays))
     return false;
 
   if (technique == forward)
