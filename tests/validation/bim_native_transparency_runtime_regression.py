@@ -286,7 +286,29 @@ def inspect(stats, technique, mode):
                 f"{technique}/{mode}: native geometry leaked through an opaque foreground: {stats}")
 
 
-def read_capture(image, mode, technique, model):
+def multisample_coverage(channel, technique, primitive, full_minimum):
+    import numpy as np
+
+    # The old center-only gather produces one RGB value for every covered primitive
+    # pixel. Subpixel coverage gives quarter steps before display encoding.
+    require(channel.size > 0 and channel.max() >= full_minimum, f"{technique}: fully covered {primitive} missing")
+    full = int(channel.max())
+    linear = ((full / 255 + .055) / 1.055) ** 2.4
+    steps = [round(255 * (1.055 * (linear * weight) ** (1 / 2.4) - .055)) for weight in (.25, .5, .75)]
+    counts = {step: int(np.count_nonzero(np.abs(channel - step) <= 2)) for step in steps}
+    require(sum(counts.values()) >= 6, f"{technique}: missing MSAA coverage for {primitive}: {counts}")
+    return {"full": full, "partialCounts": counts}
+
+
+def multisample_point_coverage(pixels, technique):
+    import numpy as np
+
+    red, green, blue = np.moveaxis(pixels.astype(np.int16), -1, 0)
+    cyan_blue = blue[(red <= 2) & (green >= 16) & (blue > green + 6)]
+    return multisample_coverage(cyan_blue, technique, "points", 180)
+
+
+def read_capture(image, mode, technique, model, *, samples=1, stroke_only=False):
     import numpy as np
     from PIL import Image
 
@@ -294,10 +316,12 @@ def read_capture(image, mode, technique, model):
     receipt = json.loads(Path(f"{image}.capture.json").read_bytes())
     display_mode, object_count = {"lit": (0, 11), "overview": (8, 11), "transparency": (6, 6),
                                   "taa-reactive": (104, 2)}[mode]
-    require(state["technique"] == technique and state["validationEnabled"] and state["msaaSamples"] == 1
-            and state["taa"]["enabled"] == (mode == "taa-reactive") and Path(state["scene"]["auxiliary"]).resolve() == model
-            and state["scene"]["auxiliaryObjectCount"] == object_count
-            and state["scene"]["import"]["status"] in ("Complete", "Unreported")
+    scene = state["scene"]
+    imported = (scene["import"]["status"] == "Complete" and scene["import"]["importedProducts"] == 1
+                and not scene["import"]["representationWarnings"]) if stroke_only else scene["auxiliaryObjectCount"] == object_count
+    require(state["technique"] == technique and state["validationEnabled"] and state["msaaSamples"] == samples
+            and state["taa"]["enabled"] == (mode == "taa-reactive") and Path(scene["auxiliary"]).resolve() == model
+            and imported and scene["import"]["status"] in ("Complete", "Unreported")
             and not state["oit"]["overflowed"], f"Unexpected geometry/render state: {image}")
     if mode != "taa-reactive":
         active = {entry["name"] for entry in state["passes"] if entry["active"]}
@@ -316,12 +340,12 @@ def read_capture(image, mode, technique, model):
 
 
 def record(renderer, output, lane_name, model, spec, mode, technique, report, *,
-           layer_dir, generate_only, extension="png"):
+           layer_dir, generate_only, extension="png", samples=1):
     lane = output / lane_name
     lane.mkdir()
     target, log = lane / f"depth-sorting.{extension}", lane / "renderer.log"
     command = [str(renderer), "--model", str(model), "--import-scale", "1", "--hidden", "--validation",
-               "--width", str(WIDTH), "--height", str(HEIGHT), "--msaa", "1", "--no-taa", "--no-bloom",
+               "--width", str(WIDTH), "--height", str(HEIGHT), "--msaa", str(samples), "--no-taa", "--no-bloom",
                "--no-ddgi", "--no-ray-query", "--render-technique", technique, "--display-mode", mode,
                "--camera-position", "0", "1.675", "8", "--camera-target", "0", "1.675", "0", "--camera-fov", "45",
                "--tone-map", "neutral", "--exposure", "1", "--sky", "plain", "--sky-horizon", ".15", ".15", ".15",
@@ -351,24 +375,30 @@ def sample_path(target, frame, last):
     return target if frame == last else target.with_name(f"{target.stem}.frame-{frame:04d}{target.suffix}")
 
 
-def run(renderer, output, model, spec, mode, report, *, layer_dir, generate_only):
-    target, row = record(renderer, output, mode, model, spec, mode, "deferred-raster", report,
-                         layer_dir=layer_dir, generate_only=generate_only)
+def run(renderer, output, model, spec, mode, report, *, layer_dir, generate_only, samples=1, stroke_only=False):
+    lane = "stroke-transparency" if stroke_only else mode
+    target, row = record(renderer, output, lane, model, spec, mode, "deferred-raster", report,
+                         layer_dir=layer_dir, generate_only=generate_only, samples=samples)
     if generate_only:
         return
     images, projection = {}, None
     for frame, technique in SAMPLES.items():
         image = sample_path(target, frame, max(SAMPLES))
-        pixels, state = read_capture(image, mode, technique, model)
+        pixels, state = read_capture(image, mode, technique, model, samples=samples, stroke_only=stroke_only)
         current = state["camera"]["unjitteredViewProjColumns"]
         if projection is None:
             projection = current
         require(current == projection, f"Camera changed during the engine switch: {image}")
-        stats = screen_stats(pixels, mode)
+        if stroke_only:
+            stats = {"strokeCoverage": multisample_coverage(pixels[:, :, 0].astype("int16"), technique, "strokes", 100)}
+        else:
+            stats = screen_stats(pixels, mode)
+            if mode == "transparency" and samples == 4:
+                stats["pointCoverage"] = multisample_point_coverage(pixels, technique)
+            inspect(stats, technique, mode)
         row["samples"][str(frame)] = dict(technique=technique, revision=state["build"]["revision"],
                                           image=str(image), projection=current, stats=stats,
                                           decodedSha256=hashlib.sha256(pixels.tobytes()).hexdigest())
-        inspect(stats, technique, mode)
         images[frame] = pixels
         print(mode, frame, technique, stats, flush=True)
     import numpy as np
@@ -531,6 +561,8 @@ def main():
     focused = parser.add_mutually_exclusive_group()
     focused.add_argument("--highlight-only", action="store_true")
     focused.add_argument("--reactive-only", action="store_true")
+    focused.add_argument("--msaa-depth-only", action="store_true",
+                         help="Check native depth ordering and diagnostic coverage at 4× MSAA")
     parser.add_argument("--managed-output", action="store_true", help="Make a fresh run directory beneath the output.")
     args = parser.parse_args()
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
@@ -548,7 +580,8 @@ def main():
     fixture(native_only_model, native_only=True)
     sequence(spec)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
-    report = dict(passed=False, generatedOnly=args.generate_only, lanes={}, primitiveZ=0,
+    samples = 4 if args.msaa_depth_only else 1
+    report = dict(passed=False, generatedOnly=args.generate_only, lanes={}, primitiveZ=0, msaaSamples=samples,
                   roofZByScreenZone={label: depths for label, _, depths in ZONES}, opaqueForegroundZ=2.)
     if not args.generate_only:
         report["rendererSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
@@ -560,15 +593,20 @@ def main():
         if not args.highlight_only and not args.reactive_only:
             for mode in ("lit", "overview"):
                 run(renderer, output, model, spec, mode, report, layer_dir=args.layer_dir,
-                    generate_only=args.generate_only)
+                    generate_only=args.generate_only, samples=samples)
             run(renderer, output, native_only_model, spec, "transparency", report, layer_dir=args.layer_dir,
-                generate_only=args.generate_only)
-        if not args.highlight_only:
+                generate_only=args.generate_only, samples=samples)
+        if args.msaa_depth_only:
+            stroke_model = output / "native-strokes-only.ifc"
+            highlight_ifc(stroke_model, panels=())
+            run(renderer, output, stroke_model, spec, "transparency", report, layer_dir=args.layer_dir,
+                generate_only=args.generate_only, samples=samples, stroke_only=True)
+        if not args.highlight_only and not args.msaa_depth_only:
             reactive_errors = run_reactive(renderer, output, report, layer_dir=args.layer_dir,
                                            generate_only=args.generate_only)
             report["reactiveFailures"] = reactive_errors
             errors.extend(reactive_errors)
-        if not args.reactive_only:
+        if not args.reactive_only and not args.msaa_depth_only:
             highlight_errors = []
             for kind, write_fixture in (("ifcx", highlight_ifcx), ("ifc", highlight_ifc)):
                 highlight_model = output / f"native-highlight-depth-order.{kind}"

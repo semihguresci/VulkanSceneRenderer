@@ -5,7 +5,6 @@
 #include "Container/renderer/effects/OpenVdbVolumeRenderer.h"
 #include "Container/renderer/effects/ScreenReflectionPass.h"
 #include "Container/renderer/effects/VolumetricFogPass.h"
-#include "Container/renderer/forward/ForwardRasterLightingPassRecorder.h"
 #include "Container/renderer/forward/ForwardRasterPipelineBridge.h"
 #include "Container/renderer/lighting/LightingManager.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
@@ -49,8 +48,15 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
   if (!passEnabled(RenderPassId::Lighting))
     return false;
   const auto* fog = frame.services.volumetricFogPass;
-  if (passEnabled(RenderPassId::VolumetricFog) && fog && fog->ready(frame) &&
-      (!passEnabled(RenderPassId::DepthPrepass) || !fog->supportsMultisampleComposite(frame)))
+  const bool fogScheduled = passEnabled(RenderPassId::VolumetricFog) && fog && fog->ready(frame);
+  const auto* volume = frame.services.openVdbVolumeRenderer;
+  const bool volumeScheduled = volume && volume->records(frame) &&
+      (technique == forward || passEnabled(RenderPassId::OpenVdbVolume));
+  if (fogScheduled && (!passEnabled(RenderPassId::DepthPrepass) ||
+                       !fog->supportsMultisampleComposite(frame)))
+    return false;
+  if (volumeScheduled && (fogScheduled || !passEnabled(RenderPassId::DepthPrepass) ||
+                          !volume->supportsMultisampleComposite(frame)))
     return false;
 
   const bool multisampleBimOverlays =
@@ -59,9 +65,7 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
       (frame.debug.wireframe.enabled || frame.debug.geometryOverlay ||
        frame.debug.normalValidation.enabled || frame.bim.technicalElevation.enabled ||
        hasBimRasterDisplayOverlays(frame, multisampleBimOverlays));
-  const bool volume = frame.services.openVdbVolumeRenderer &&
-                      frame.services.openVdbVolumeRenderer->records(frame);
-  if (displayOverlay || volume || hasForwardRasterNativePrimitiveDraws(frame))
+  if (displayOverlay || hasBimNativeDrawsRequiringSingleSample(frame, multisampleBimOverlays))
     return false;
 
   if (technique == forward)
@@ -96,10 +100,20 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
         deferredRasterMultisampleTiledPipeline(frame))));
 }
 
-bool multisampleFogCompositesOit(const FrameRecordParams& frame) {
+bool multisampleEffectCompositesOit(const FrameRecordParams& frame) {
   const auto* graph = frame.services.renderGraph;
-  return frame.volumetricFog.settings.enabled() && graph &&
-         graph->isPassActive(RenderPassId::VolumetricFog) && usesMultisampleOit(frame);
+  if (!graph)
+    return false;
+  if (graph->isPassActive(RenderPassId::VolumetricFog))
+    return usesMultisampleOit(frame);
+
+  const auto* volume = frame.services.openVdbVolumeRenderer;
+  // Forward records the volume at the end of Lighting. Deferred has a
+  // separate volume pass so it can schedule screen-space reflections first.
+  const auto volumePass = frame.runtime.activeTechnique == RenderTechniqueId::ForwardRaster
+      ? RenderPassId::Lighting : RenderPassId::OpenVdbVolume;
+  return volume && graph->isPassActive(volumePass) && volume->supportsMultisampleComposite(frame) &&
+         usesMultisampleOit(frame);
 }
 
 OitNativeComposeInputs oitNativeComposeInputs(const FrameRecordParams& frame) {

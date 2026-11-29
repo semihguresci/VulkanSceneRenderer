@@ -16,14 +16,14 @@ struct VolumeTransparentLayers {
 
 float VolumeOitFinite(float value, float fallback) { return isfinite(value) ? value : fallback; }
 
-VolumeTransparentLayers LoadVolumeTransparentLayers(uint2 pixel) {
+VolumeTransparentLayers LoadVolumeTransparentLayers(uint2 pixel, uint sampleFlags = 0u) {
     VolumeTransparentLayers layers;
     layers.sorted.count = 0u;
     layers.cursor = 0u;
     if ((pc.extentFlags.w & 512u) == 0u ||
         pixel.x >= volumeOitMetadata.viewportWidth || pixel.y >= volumeOitMetadata.viewportHeight)
         return layers;
-    layers.sorted = SelectNearestOitNodes(volumeOitHeads[pixel], volumeOitMetadata.nodeCapacity, true);
+    layers.sorted = SelectNearestOitNodes(volumeOitHeads[pixel], volumeOitMetadata.nodeCapacity, true, sampleFlags);
     return layers;
 }
 
@@ -85,9 +85,11 @@ void FinishVolumeTransparentLayers(uint2 pixel, inout VolumeTransparentLayers la
         CompositeVolumeLayer(layers.sorted.indices[layers.cursor], integrated, transmittance);
         ++layers.cursor;
     }
+#if !defined(OPENVDB_MSAA)
     // Temporal/post composition must not resolve the same list a second time.
     // Counter/nodes remain intact for overflow handling and resource telemetry.
     if (layers.sorted.count > 0u && (pc.extentFlags.w & 512u) != 0u &&
         pixel.x < volumeOitMetadata.viewportWidth && pixel.y < volumeOitMetadata.viewportHeight)
         volumeOitHeads[pixel] = INVALID_NODE_INDEX;
+#endif
 }

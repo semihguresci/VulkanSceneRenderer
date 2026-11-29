@@ -46,7 +46,7 @@ foreach(shader IN ITEMS deferred_directional point_light tiled_lighting wirefram
     file(WRITE "${TEST_WORK_DIR}/fixture/shaders/${shader}.slang"
         "void vertMain() {}\nvoid fragMain() {}\n")
 endforeach()
-foreach(shader IN ITEMS screen_reflections hiz_generate volumetric_fog tile_light_cull oit_native_compose_msaa)
+foreach(shader IN ITEMS screen_reflections hiz_generate volumetric_fog tile_light_cull oit_native_compose_msaa openvdb_volume)
     file(WRITE "${TEST_WORK_DIR}/fixture/shaders/${shader}.slang" "void computeMain() {}\n")
 endforeach()
 foreach(shader IN ITEMS scene_texture_sampling camera_projection light_edit lighting_scratch)
@@ -267,6 +267,8 @@ set(expected_outputs
         volumetric_fog_integrate.comp.spv
         volumetric_fog_composite.comp.spv
         volumetric_fog_composite_msaa.comp.spv
+        openvdb_volume.comp.spv
+        openvdb_volume_msaa.comp.spv
         deferred_directional.vert.spv
         deferred_directional.frag.spv
         deferred_directional_no_ddgi.frag.spv

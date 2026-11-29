@@ -12,6 +12,12 @@
 [[vk::binding(7, 0)]] StructuredBuffer<PointLightData> pointLights;
 [[vk::binding(8, 0)]] Texture3D<float> temperatureTextures[4];
 
+#if defined(OPENVDB_MSAA)
+#include "standard_msaa_locations.slang"
+[[vk::binding(19, 0)]] Texture2DMS<float> opaqueDepthSamples;
+[[vk::binding(20, 0)]] Texture2DMS<float4> opaqueColorSamples;
+#endif
+
 struct MediumData {
     float4 minimumDensity;
     float4 maximumStep;
@@ -29,7 +35,7 @@ struct MediumData {
 struct VolumeConstants {
     float4 minimumStep;    // union minimum, smallest target step of enabled media
     float4 maximumPadding;
-    uint4 extentFlags;     // width, height, orthographic, count | section-plane flag256
+    uint4 extentFlags;     // width, height, orthographic, count | section-plane flag256 | OIT flag512
     float4 sectionPlane;
 };
 [[vk::push_constant]] ConstantBuffer<VolumeConstants> pc;
@@ -211,35 +217,43 @@ float3 TemperatureHue(float kelvin) {
     return saturate(bands / max(max(bands.r, bands.g), max(bands.b, 1e-30)));
 }
 
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void computeMain(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= pc.extentFlags.x || id.y >= pc.extentFlags.y) return;
-    float4 background = sceneColor[id.xy];
-    // Alpha carries exact visible-medium coverage only while this pass runs.
-    sceneColor[id.xy] = float4(background.rgb, 0.0);
-    float2 uv = (float2(id.xy) + 0.5.xx) / float2(pc.extentFlags.xy);
+struct VolumeRay {
+    float3 origin;
+    float3 direction;
+    float start;
+    float end;
+};
+
+bool FindVolumeRay(float2 uv, float depth, out VolumeRay ray) {
     float3 nearWorld, referenceWorld;
     if (!TryReconstructWorldPosition(uv, 1.0, camera.inverseViewProj, nearWorld) ||
-        !TryReconstructWorldPosition(uv, 0.5, camera.inverseViewProj, referenceWorld)) return;
-    float3 origin = pc.extentFlags.z != 0u ? nearWorld : camera.cameraWorldPosition.xyz;
-    float3 direction = SafeNormalize(referenceWorld - origin, float3(0.0, 0.0, -1.0));
-    float start, end;
-    if (!IntersectVolume(origin, direction, start, end)) return;
-    start = max(start, max(dot(nearWorld - origin, direction), 0.0));
+        !TryReconstructWorldPosition(uv, 0.5, camera.inverseViewProj, referenceWorld)) {
+        ray = {};
+        return false;
+    }
+    ray.origin = pc.extentFlags.z != 0u ? nearWorld : camera.cameraWorldPosition.xyz;
+    ray.direction = SafeNormalize(referenceWorld - ray.origin, float3(0.0, 0.0, -1.0));
+    if (!IntersectVolume(ray.origin, ray.direction, ray.start, ray.end)) return false;
+    ray.start = max(ray.start, max(dot(nearWorld - ray.origin, ray.direction), 0.0));
     float2 ndc = uv * 2.0 - 1.0;
     ndc.y = -ndc.y;
     float4 farHomogeneous = mul(camera.inverseViewProj, float4(ndc, 0.0, 1.0));
     if (all(isfinite(farHomogeneous)) && farHomogeneous.w > 0.0) {
         float3 farWorld = farHomogeneous.xyz / farHomogeneous.w;
-        if (all(isfinite(farWorld))) end = min(end, dot(farWorld - origin, direction));
+        if (all(isfinite(farWorld))) ray.end = min(ray.end, dot(farWorld - ray.origin, ray.direction));
     }
-    float depth = sceneDepth.Load(int3(id.xy, 0));
     float3 opaqueWorld;
     if (depth > 0.0 && TryReconstructWorldPosition(uv, depth, camera.inverseViewProj, opaqueWorld))
-        end = min(end, dot(opaqueWorld - origin, direction));
-    if (end <= start) return;
-    VolumeTransparentLayers transparentLayers = LoadVolumeTransparentLayers(id.xy);
+        ray.end = min(ray.end, dot(opaqueWorld - ray.origin, ray.direction));
+    return ray.end > ray.start;
+}
+
+float4 CompositeVolumeRay(uint2 pixel, float2 uv, VolumeRay ray, float3 background,
+                          inout VolumeTransparentLayers transparentLayers) {
+    float3 origin = ray.origin;
+    float3 direction = ray.direction;
+    float start = ray.start;
+    float end = ray.end;
     bool native = false;
     [unroll] for (uint mediumIndex = 0; mediumIndex < 4; ++mediumIndex)
         if (mediumIndex < MediumCount() && (media[mediumIndex].flags.x & 5u) == 5u) native = true;
@@ -327,7 +341,62 @@ void computeMain(uint3 id : SV_DispatchThreadID) {
         IntegrateVolumeLayeredInterval(segmentStart, step, extinction, source, uv, origin, direction,
                                       transparentLayers, integrated, transmittance, contributes);
     }
-    FinishVolumeTransparentLayers(id.xy, transparentLayers, integrated, transmittance);
-    sceneColor[id.xy] = float4(clamp(integrated + transmittance * background.rgb, 0.0.xxx, 65000.0.xxx),
-                               contributes || transparentLayers.sorted.count > 0u ? 1.0 : 0.0);
+    FinishVolumeTransparentLayers(pixel, transparentLayers, integrated, transmittance);
+    return float4(clamp(integrated + transmittance * background, 0.0.xxx, 65000.0.xxx),
+                  contributes || transparentLayers.sorted.count > 0u ? 1.0 : 0.0);
 }
+
+#if defined(OPENVDB_MSAA)
+float4 CompositeVolumeSample(uint2 pixel, uint samples, uint sampleIndex) {
+    float2 uv = (float2(pixel) + StandardMsaaSampleLocation(samples, sampleIndex)) / float2(pc.extentFlags.xy);
+    float3 background = opaqueColorSamples.Load(int2(pixel), int(sampleIndex)).rgb;
+    float depth = opaqueDepthSamples.Load(int2(pixel), int(sampleIndex));
+    VolumeTransparentLayers layers = LoadVolumeTransparentLayers(pixel, OitSampleFlags(sampleIndex));
+    VolumeRay ray;
+    if (FindVolumeRay(uv, depth, ray))
+        return CompositeVolumeRay(pixel, uv, ray, background, layers);
+
+    // The MSAA volume pass owns compositing for the whole frame. Geometry can
+    // still contribute on rays that miss the volume or stop before entering it.
+    float3 integrated = 0.0.xxx;
+    float transmittance = 1.0;
+    FinishVolumeTransparentLayers(pixel, layers, integrated, transmittance);
+    // Match ordinary OIT for signed HDR and keep a volume miss out of the coverage mask.
+    float3 safeBackground = all(isfinite(background)) ? background : 0.0.xxx;
+    float3 composited = integrated + transmittance * safeBackground;
+    return float4(all(isfinite(composited)) ? composited : safeBackground, 0.0);
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void computeMain(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= pc.extentFlags.xy)) return;
+    uint width, height, samples;
+    opaqueColorSamples.GetDimensions(width, height, samples);
+    if (id.x >= width || id.y >= height || !HasStandardMsaaSampleLocations(samples)) return;
+
+    float3 resolved = 0.0.xxx;
+    float coverage = 0.0;
+    [loop] for (uint sampleIndex = 0u; sampleIndex < samples; ++sampleIndex) {
+        float4 sampleColor = CompositeVolumeSample(id.xy, samples, sampleIndex);
+        resolved += sampleColor.rgb;
+        // Alpha is a coverage flag. Keep it set if any sample contributed.
+        coverage = max(coverage, sampleColor.a);
+    }
+    sceneColor[id.xy] = float4(clamp(resolved / float(samples), -65504.0.xxx, 65504.0.xxx), coverage);
+}
+#else
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void computeMain(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= pc.extentFlags.x || id.y >= pc.extentFlags.y) return;
+    float4 background = sceneColor[id.xy];
+    // Alpha carries exact visible-medium coverage only while this pass runs.
+    sceneColor[id.xy] = float4(background.rgb, 0.0);
+    float2 uv = (float2(id.xy) + 0.5.xx) / float2(pc.extentFlags.xy);
+    VolumeRay ray;
+    if (!FindVolumeRay(uv, sceneDepth.Load(int3(id.xy, 0)), ray)) return;
+    VolumeTransparentLayers layers = LoadVolumeTransparentLayers(id.xy);
+    sceneColor[id.xy] = CompositeVolumeRay(id.xy, uv, ray, background.rgb, layers);
+}
+#endif

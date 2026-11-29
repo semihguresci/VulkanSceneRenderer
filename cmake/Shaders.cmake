@@ -309,6 +309,9 @@ foreach(FOG_STAGE inject integrate composite composite_msaa)
         "${COMPILED_SHADERS_DIR}/volumetric_fog_${FOG_STAGE}.comp.spv" "-DFOG_${FOG_DEFINE}=1")
 endforeach()
 
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/openvdb_volume.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/openvdb_volume_msaa.comp.spv" -DOPENVDB_MSAA=1)
+
 # Vulkan guarantees only four bound descriptor sets. Keep raster lighting
 # usable on that limit without reserving a fifth set for optional DDGI.
 foreach(DDGI_LIGHTING_SHADER forward_opaque deferred_directional point_light tiled_lighting)

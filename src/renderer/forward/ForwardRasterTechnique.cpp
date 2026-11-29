@@ -308,7 +308,9 @@ void registerForwardRasterPipelineRecipes(PipelineRegistry &registry) {
     registerGraphicsRecipe(pipeline, {"spv_shaders/wireframe_debug.vert.spv",
                                       "spv_shaders/bim_native_oit.frag.spv"}, kBimNativeOitLayout);
   }
-  for (const auto *pipeline : {kBimFloorPlanOitMsaaPipeline, kBimSectionCapFillOitMsaaPipeline,
+  for (const auto *pipeline : {kBimNativePointOitMsaaPipeline, kBimNativeCurveOitMsaaPipeline,
+                               kBimNativeCurveStrokeOitMsaaPipeline, kBimFloorPlanOitMsaaPipeline,
+                               kBimSectionCapFillOitMsaaPipeline,
                                kBimSectionCapHatchOitMsaaPipeline}) {
     registerGraphicsRecipe(pipeline, {"spv_shaders/wireframe_debug.vert.spv",
                                       "spv_shaders/bim_native_oit_msaa.frag.spv"}, kBimNativeOitLayout);
@@ -1441,8 +1443,7 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
                 [sharedContext = context.deferredRaster](VkCommandBuffer cmd, const FrameRecordParams &p) {
                   const bool oitActive = sharedContext && sharedContext->isPassActive(RenderPassId::OitClear) &&
                                          sharedContext->isPassActive(RenderPassId::OitResolve);
-                  (void)recordForwardRasterLightingPassCommands(cmd, p, oitActive);
-                  if (p.services.openVdbVolumeRenderer)
+                  if (recordForwardRasterLightingPassCommands(cmd, p, oitActive) && p.services.openVdbVolumeRenderer)
                     p.services.openVdbVolumeRenderer->record(cmd, p, oitActive);
                 });
   graph.setPassReadiness(RenderPassId::Lighting,
@@ -1501,7 +1502,7 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
                       VkCommandBuffer cmd, const FrameRecordParams &p) {
                     if (!recordForwardRasterOitResolvePreparation(cmd, p, *sharedContext) ||
                         temporalSceneColorLayout(p) == VK_IMAGE_LAYOUT_GENERAL ||
-                        multisampleFogCompositesOit(p)) {
+                        multisampleEffectCompositesOit(p)) {
                       return;
                     }
                     static_cast<void>(sharedContext->oitManager()->recordNativeComposition(

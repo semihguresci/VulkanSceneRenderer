@@ -256,17 +256,17 @@ def read_capture(path, technique, *, extent=(WIDTH, HEIGHT), mode=None):
 
 
 def record(renderer, output, model, bim, sequence, frames, technique, extension, report, generate_only, *,
-           mode="lit", ordering=None, probes=None, samples=1, annotation_only=False):
+           mode="lit", ordering=None, probes=None, samples=1, overlay_only_stages=None):
     name = f"{ordering}-ordering-{mode}-{extension}" if ordering else f"{technique}-{extension}"
-    if annotation_only:
+    if overlay_only_stages is not None:
         name += "-opaque-only"
     screenshot = output / f"{name}.{extension}"
     log = output / f"{name}.log"
-    extent = OVERVIEW_EXTENT if ordering else (WIDTH, HEIGHT)
+    extent = OVERVIEW_EXTENT if ordering and model is None else (WIDTH, HEIGHT)
     width, height = extent
     camera_height = str({"issue-pin": PIN_HEIGHT, "clash-marker": PIN_HEIGHT,
                          "bim-hover": HOVER_CAMERA_HEIGHT}.get(ordering, 1))
-    model_args = ["--model", str(bim)] if ordering else ["--model", str(model), "--bim-model", str(bim)]
+    model_args = ["--model", str(bim)] if model is None else ["--model", str(model), "--bim-model", str(bim)]
     command = [str(renderer), *model_args, "--import-scale", "1",
                "--hidden", "--no-ui", "--validation", "--width", str(width), "--height", str(height),
                "--msaa", str(samples), "--no-taa", "--no-bloom", "--render-technique", technique,
@@ -298,16 +298,16 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
         pixels, state = read_capture(image, active_technique, extent=extent, mode=mode if ordering else None)
         require(state["msaaSamples"] == samples, f"Expected {samples}x MSAA in {image}")
         require(Path(state["scene"]["auxiliary"]).resolve() == bim
-                and state["scene"]["auxiliaryObjectCount"] >= (10 if probes else 5 if ordering else 3),
+                and state["scene"]["auxiliaryObjectCount"] >= (10 if probes else 5 if model is None else 3),
                 f"Incomplete fixture in {image}")
         if ordering:
             current = state["camera"]["unjitteredViewProjColumns"]
             if projection is None:
                 projection = current
             active_passes = {row["name"] for row in state["passes"] if row["active"]}
-            expected_oit = not annotation_only or kind.endswith(("/clear", "/opaque"))
+            expected_oit = overlay_only_stages is None or kind.rsplit("/", 1)[-1] in overlay_only_stages
             oit_passes = {"OitClear", "OitResolve"}
-            require(current == projection and [column[3] for column in current] == [0, 0, 0, 1]
+            require(current == projection and (model is not None or [column[3] for column in current] == [0, 0, 0, 1])
                     and oit_passes & active_passes == (oit_passes if expected_oit else set())
                     and not state["oit"]["overflowed"],
                     f"Unexpected camera or OIT routing in {image}: active passes {sorted(active_passes)}")
@@ -316,6 +316,8 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
                       revision=state["build"]["revision"], decodedSha256=hashlib.sha256(pixels.tobytes()).hexdigest())
         if ordering:
             sample["oitActive"] = expected_oit
+        if ordering == "mesh-hover":
+            sample["selectedMeshNodeId"] = state["gui"]["selectedMeshNodeId"]
         if probes:
             probe = state["depthProbe"]
             sample["depthProbe"] = probe
@@ -460,7 +462,7 @@ def run_pin_without_glass(renderer, output, report, generate_only, samples):
     sequence = output / "issue-pin-opaque-only.sequence.json"
     frames = pin_depth_sequence(sequence, TECHNIQUES, ("off", "clear", "opaque", "off-again"))
     images = record(renderer, output, None, bim, sequence, frames, TECHNIQUES[0], "png", report, generate_only,
-                    ordering="issue-pin", samples=samples, annotation_only=True)
+                    ordering="issue-pin", samples=samples, overlay_only_stages={"clear", "opaque"})
     if generate_only:
         return
 
@@ -617,6 +619,52 @@ def run_hover_depth(renderer, output, report, generate_only, *, lit_only=False, 
             evidence["sceneLinear"] = {"unchangedOnFrames": len(techniques)}
         else:
             inspect_hover_depth(captures, techniques, evidence.setdefault(mode, {}), mode=mode)
+
+
+def run_primary_mesh_hover(renderer, output, report, generate_only, *, lit_only=False, samples=1):
+    model, bim = fixtures(output)
+    asset = json.loads(model.read_bytes())
+    # Keep the default-selected mesh on the left and hover its unselected peer.
+    asset["nodes"].insert(0, {**asset["nodes"][0], "translation": [-2.9, 1, 0]})
+    asset["scenes"][asset.get("scene", 0)]["nodes"] = [0, 1]
+    model.write_text(json.dumps(asset), encoding="utf-8")
+    sequence = output / "primary-mesh-hover.sequence.json"
+    events = [{"frame": 1, "sectionPlane": [0, 0, -1, .15], "bimAnnotations": {}}]
+    frames = {}
+    for technique in TECHNIQUES:
+        for stage, pixel in (("off", [4, 4]), ("hover", [217, 120]), ("off-again", [4, 4])):
+            frame = (len(frames) + 1) * 4 + 2
+            frames[f"{technique}/{stage}"] = frame
+            event = {"frame": frame - 2, "viewportPointer": {"action": "hover", "pixel": pixel}}
+            if stage == "off":
+                event["technique"] = technique
+            events.append(event)
+    sequence.write_text(json.dumps(dict(schemaVersion=1, frames=max(frames.values()), sampleFrames=list(frames.values()),
+                                        events=events), indent=2) + "\n", encoding="utf-8")
+    images = record(renderer, output, model, bim, sequence, frames, TECHNIQUES[0], "png", report, generate_only,
+                    ordering="mesh-hover", samples=samples, overlay_only_stages={"hover"} if samples > 1 else set())
+    if generate_only:
+        return
+
+    import numpy as np
+
+    selected = {capture["selectedMeshNodeId"] for capture in report["runs"][-1]["captures"]}
+    require(len(selected) == 1 and min(selected) >= 0, f"Default primary selection changed: {selected}")
+    evidence = report["checks"].setdefault("primaryMeshHover", {})
+    for technique in TECHNIQUES:
+        off, on, off_again = (images[f"{technique}/{stage}"] for stage in ("off", "hover", "off-again"))
+        delta = np.max(np.abs(on.astype(np.int16) - off), axis=2)
+        red, _, blue = np.moveaxis(on.astype(np.int16), -1, 0)
+        changed = delta > 4
+        ink = int(np.count_nonzero(changed & (blue - red > 12)))
+        outside = int(np.count_nonzero(changed[:, :WIDTH // 2]))
+        sel_red, sel_green, sel_blue = np.moveaxis(off[:, :WIDTH // 2].astype(np.int16), -1, 0)
+        outline = int(np.count_nonzero((sel_red > sel_green + 30) & (sel_green > sel_blue + 18)))
+        evidence[technique] = {"cyanHoverPixels": ink, "defaultSelectionPixels": outline,
+                               "changedOutsideTargetHalf": outside}
+        require(ink >= 10 and outline >= 10 and outside == 0,
+                f"{technique}: primary hover or default selection pixel check failed: {evidence}")
+        np.testing.assert_array_equal(off_again, off, err_msg=f"{technique}: hover survived pointer exit")
 
 
 def compare_section_caps(images, techniques, cuts, evidence, *, mode, extension):
@@ -809,6 +857,8 @@ def main():
                          help="run only the depth-tested scripted clash-marker sequence, optionally Lit only")
     focused.add_argument("--bim-hover-ordering-only", nargs="?", const="all", choices=("lit", "all"),
                          help="run only the depth-tested BIM hover sequence, optionally Lit only")
+    focused.add_argument("--mesh-hover-ordering-only", action="store_const", const="lit",
+                         help="check primary mesh hover and OIT activation in an opaque scene")
     focused.add_argument("--section-cap-ordering-only", nargs="?", const="all", choices=("lit", "all"),
                          help="run only the depth-tested section cap sequence, optionally Lit only")
     focused.add_argument("--section-grid-ordering-only", nargs="?", const="all", choices=("lit", "all"),
@@ -824,6 +874,7 @@ def main():
         (run_pin_depth, args.issue_pin_ordering_only),
         (run_clash_depth, args.clash_marker_ordering_only),
         (run_hover_depth, args.bim_hover_ordering_only),
+        (run_primary_mesh_hover, args.mesh_hover_ordering_only),
         (run_section_cap_depth, args.section_cap_ordering_only),
         (run_section_grid_depth, args.section_grid_ordering_only),
     ) if mode), None)

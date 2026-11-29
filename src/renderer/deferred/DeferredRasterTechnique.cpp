@@ -350,7 +350,9 @@ void registerDeferredRasterPipelineRecipes(PipelineRegistry &registry) {
         .shaderStages = {"spv_shaders/wireframe_debug.vert.spv", "spv_shaders/bim_native_oit.frag.spv"},
         .layoutName = kBimNativeOitLayout});
   }
-  for (const auto *pipeline : {kBimFloorPlanOitMsaaPipeline, kBimSectionCapFillOitMsaaPipeline,
+  for (const auto *pipeline : {kBimNativePointOitMsaaPipeline, kBimNativeCurveOitMsaaPipeline,
+                               kBimNativeCurveStrokeOitMsaaPipeline, kBimFloorPlanOitMsaaPipeline,
+                               kBimSectionCapFillOitMsaaPipeline,
                                kBimSectionCapHatchOitMsaaPipeline}) {
     registry.registerRecipe(PipelineRecipe{
         .key = {kDeferredRasterTechnique, pipeline}, .kind = PipelineRecipeKind::Graphics,
@@ -1969,7 +1971,7 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
                                            const FrameRecordParams &p) {
     if (!transparentOit.recordResolvePreparation(cmd, p) ||
         temporalSceneColorLayout(p) == VK_IMAGE_LAYOUT_GENERAL ||
-        multisampleFogCompositesOit(p)) {
+        multisampleEffectCompositesOit(p)) {
       return;
     }
     static_cast<void>(deferred->oitManager()->recordNativeComposition(

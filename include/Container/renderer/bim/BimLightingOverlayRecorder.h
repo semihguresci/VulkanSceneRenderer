@@ -16,6 +16,9 @@ inline constexpr char kBimNativeOitLayout[] = "bim-native-oit";
 inline constexpr char kBimNativePointOitPipeline[] = "bim-native-point-oit";
 inline constexpr char kBimNativeCurveOitPipeline[] = "bim-native-curve-oit";
 inline constexpr char kBimNativeCurveStrokeOitPipeline[] = "bim-native-curve-stroke-oit";
+inline constexpr char kBimNativePointOitMsaaPipeline[] = "bim-native-point-oit-msaa";
+inline constexpr char kBimNativeCurveOitMsaaPipeline[] = "bim-native-curve-oit-msaa";
+inline constexpr char kBimNativeCurveStrokeOitMsaaPipeline[] = "bim-native-curve-stroke-oit-msaa";
 inline constexpr char kBimFloorPlanOitPipeline[] = "bim-floor-plan-oit";
 inline constexpr char kBimFloorPlanOitMsaaPipeline[] = "bim-floor-plan-oit-msaa";
 inline constexpr char kBimSectionCapFillOitPipeline[] = "bim-section-cap-fill-oit";
@@ -170,6 +173,7 @@ enum class BimRasterOverlayPhase { All, Native, Display, MultisampleOit };
 [[nodiscard]] bool hasBimRasterDisplayOverlays(
     const FrameRecordParams &p, bool omitSupportedMultisampleOverlays = false);
 [[nodiscard]] bool hasBimNativeOitDrawCommands(const FrameRecordParams &p);
+[[nodiscard]] bool hasBimNativeDrawsRequiringSingleSample(const FrameRecordParams &p, bool allowMultisample);
 [[nodiscard]] bool hasMultisampleBimOverlayDraws(const FrameRecordParams &p);
 void recordMultisampleBimOverlays(
     VkCommandBuffer cmd, const FrameRecordParams &p, VkDescriptorSet oitSet,

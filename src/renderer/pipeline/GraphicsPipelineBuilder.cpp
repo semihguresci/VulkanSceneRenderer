@@ -1466,6 +1466,9 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
         createBimOitPipeline(info, name, flags, shader, false, technique);
       };
       build(floorPlanPCI, kBimFloorPlanOitMsaaPipeline, displayOverlay, fragment);
+      build(pointCloudPCI, kBimNativePointOitMsaaPipeline, 0u, fragment);
+      build(curvePCI, kBimNativeCurveOitMsaaPipeline, 0u, fragment);
+      build(curveStrokePCI, kBimNativeCurveStrokeOitMsaaPipeline, 0u, fragment);
       build(capFillPCI, kBimSectionCapFillOitMsaaPipeline, sectionCapFillOverlay, fragment);
       build(capHatchPCI, kBimSectionCapHatchOitMsaaPipeline, sectionCapHatchOverlay, fragment);
       build(issueMarkerOitPCI, kBimIssueMarkerOitMsaaPipeline, 0u, edgeFragment);

@@ -110,6 +110,7 @@ public:
   // Exactly mirrors record() eligibility. Its per-pixel alpha coverage is only
   // consumed by temporal composition when this predicate is true.
   [[nodiscard]] bool records(const FrameRecordParams& frame) const noexcept;
+  [[nodiscard]] bool supportsMultisampleComposite(const FrameRecordParams& frame) const noexcept;
   // OIT interleaving requires both this frame's clear and later resolve passes
   // to be active. Standalone callers default to preserving the original lists.
   void record(VkCommandBuffer commandBuffer, const FrameRecordParams& frame,
@@ -156,10 +157,16 @@ private:
   VkDescriptorSetLayout setLayout_{VK_NULL_HANDLE};
   VkDescriptorPool descriptorPool_{VK_NULL_HANDLE};
   std::vector<VkDescriptorSet> sets_;
+  struct MultisampleViews {
+    VkImageView depth{VK_NULL_HANDLE};
+    VkImageView color{VK_NULL_HANDLE};
+  };
+  std::vector<MultisampleViews> multisampleViews_;
   std::shared_ptr<const uint8_t> descriptorBindingOwner_{std::make_shared<const uint8_t>(0)};
   uint64_t descriptorBindingEpoch_{1};
   VkPipelineLayout layout_{VK_NULL_HANDLE};
   container::gpu::ComputePipeline pipeline_{};
+  container::gpu::ComputePipeline multisamplePipeline_{};
   std::array<float, 3> minimum_{}, maximum_{};
   OpenVdbVolumeSettings settings_{};
 };
