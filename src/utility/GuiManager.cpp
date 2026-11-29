@@ -8468,36 +8468,82 @@ void GuiManager::drawSceneControls(
           }
           return topic;
         };
-        auto showBcfTopicPins = [&](const BcfTopicArchiveEntryState &entry) {
-          bcfIssueOverlayPins_ = entry.issuePins;
-          activeStandaloneBcfViewpoint_ = nullptr;
+        auto bcfTopicLabel = [](const BcfTopicArchiveEntryState &entry) {
+          const auto &title = entry.topic->markup.topic.title;
+          return title.empty() ? "BCF topic " + std::to_string(entry.id)
+                               : title;
         };
-        auto storeBcfTopicArchiveEntry =
-            [&](const bcf::BcfTopicFolder &topic,
-                const std::filesystem::path &path) {
-              BcfTopicArchiveEntryState entry{};
-              entry.id = nextBcfTopicArchiveId_++;
-              entry.label = topic.markup.topic.title.empty()
-                                ? "BCF topic " + std::to_string(entry.id)
-                                : topic.markup.topic.title;
-              entry.status = topic.markup.topic.status;
-              entry.priority = topic.markup.topic.priority;
-              entry.path = path.empty() ? std::string{} : path.string();
-              entry.issuePins =
-                  container::renderer::exportBcfPinsAsIssueOverlayMarkers(
-                      topic.markup);
-              if (!topic.viewpoints.empty() &&
-                  topic.viewpoints.front().snapshot) {
-                entry.hasSnapshot = true;
-                entry.snapshot = *topic.viewpoints.front().snapshot;
-                if (entry.snapshot.label.empty()) {
-                  entry.snapshot.label = entry.label;
-                }
+        auto showBcfTopicPins = [&](const BcfTopicArchiveEntryState &entry) {
+          bcfIssueOverlayPins_.clear();
+          activeStandaloneBcfViewpoint_ = nullptr;
+          if (entry.viewpointIndex >= entry.topic->viewpoints.size()) {
+            return;
+          }
+          const auto &viewpoint = entry.topic->viewpoints[entry.viewpointIndex];
+          if (viewpoint.snapshot &&
+              ViewpointSnapshotModelMismatch(*viewpoint.snapshot,
+                                             bimInspection)) {
+            return;
+          }
+          bcfIssueOverlayPins_ =
+              container::renderer::exportBcfPinsAsIssueOverlayMarkers(
+                  viewpoint.markup);
+          if (bcfIssueOverlayPins_.empty() && viewpoint.snapshot) {
+            const std::string label = bcfTopicLabel(entry);
+            const auto addComponentPin = [&](const std::string &guid,
+                                             const std::string &sourceId) {
+              if (!guid.empty() || !sourceId.empty()) {
+                bcfIssueOverlayPins_.push_back({.label = label,
+                                               .ifcGuid = guid,
+                                               .sourceId = sourceId,
+                                               .hasPosition = false});
               }
-              bcfTopicArchiveEntries_.push_back(std::move(entry));
-              selectedBcfTopicArchiveIndex_ =
-                  static_cast<int>(bcfTopicArchiveEntries_.size()) - 1;
-              showBcfTopicPins(bcfTopicArchiveEntries_.back());
+            };
+            const auto &snapshot = *viewpoint.snapshot;
+            addComponentPin(snapshot.selectedBimGuid,
+                            snapshot.selectedBimSourceId);
+            for (const auto &component : snapshot.additionalBimSelections) {
+              addComponentPin(component.guid, component.sourceId);
+            }
+          }
+          if (!bcfIssueOverlayPins_.empty()) {
+            bimLayerVisibilityState_.markupLayerVisible = true;
+          }
+        };
+        auto storeBcfTopicArchiveEntries =
+            [&](std::span<bcf::BcfTopicFolder> topics,
+                const std::filesystem::path &path) {
+              if (topics.empty()) {
+                return;
+              }
+              const std::string pathLabel = path.string();
+              std::vector<BcfTopicArchiveEntryState> entries;
+              entries.reserve(topics.size());
+              uint32_t nextId = nextBcfTopicArchiveId_;
+              for (auto &topic : topics) {
+                BcfTopicArchiveEntryState entry{};
+                entry.id = nextId++;
+                entry.path = pathLabel;
+                const auto firstCamera = std::ranges::find_if(
+                    topic.viewpoints, [](const bcf::BcfTopicViewpoint &viewpoint) {
+                      return viewpoint.snapshot.has_value();
+                    });
+                if (firstCamera != topic.viewpoints.end()) {
+                  entry.viewpointIndex = static_cast<size_t>(
+                      firstCamera - topic.viewpoints.begin());
+                }
+                entry.topic =
+                    std::make_unique<bcf::BcfTopicFolder>(std::move(topic));
+                entries.push_back(std::move(entry));
+              }
+              const size_t first = bcfTopicArchiveEntries_.size();
+              bcfTopicArchiveEntries_.reserve(first + entries.size());
+              for (auto &entry : entries) {
+                bcfTopicArchiveEntries_.push_back(std::move(entry));
+              }
+              nextBcfTopicArchiveId_ = nextId;
+              selectedBcfTopicArchiveIndex_ = static_cast<int>(first);
+              showBcfTopicPins(bcfTopicArchiveEntries_[first]);
             };
 
         ImGui::InputText("BCF viewpoint file", &bcfViewpointPath_);
@@ -8558,7 +8604,7 @@ void GuiManager::drawSceneControls(
           };
           if (ImGui::SmallButton("Archive current topic")) {
             bcf::BcfTopicFolder topic = makeCurrentBcfTopic();
-            storeBcfTopicArchiveEntry(topic, {});
+            storeBcfTopicArchiveEntries(std::span{&topic, size_t{1}}, {});
             statusMessage_ = "Archived current BCF topic in UI memory";
           }
           ImGui::SameLine();
@@ -8570,7 +8616,7 @@ void GuiManager::drawSceneControls(
             const std::filesystem::path path{bcfTopicFolderPath_};
             bcf::BcfTopicFolder topic = makeCurrentBcfTopic();
             if (bcf::SaveTopicFolder(topic, path)) {
-              storeBcfTopicArchiveEntry(topic, path);
+              storeBcfTopicArchiveEntries(std::span{&topic, size_t{1}}, path);
               statusMessage_ = "Saved BCF topic folder: " + path.string();
             } else {
               statusMessage_ =
@@ -8581,7 +8627,7 @@ void GuiManager::drawSceneControls(
           if (ImGui::SmallButton("Load topic folder")) {
             const std::filesystem::path path{bcfTopicFolderPath_};
             if (auto topic = bcf::LoadTopicFolder(path)) {
-              storeBcfTopicArchiveEntry(*topic, path);
+              storeBcfTopicArchiveEntries(std::span{&*topic, size_t{1}}, path);
               statusMessage_ = "Loaded BCF topic folder: " + path.string();
             } else {
               statusMessage_ =
@@ -8600,7 +8646,7 @@ void GuiManager::drawSceneControls(
             const std::filesystem::path path{bcfTopicArchivePath_};
             bcf::BcfTopicFolder topic = makeCurrentBcfTopic();
             if (bcf::SaveBcfArchive(topic, path)) {
-              storeBcfTopicArchiveEntry(topic, path);
+              storeBcfTopicArchiveEntries(std::span{&topic, size_t{1}}, path);
               statusMessage_ = "Saved BCF topic archive: " + path.string();
             } else {
               statusMessage_ =
@@ -8610,12 +8656,15 @@ void GuiManager::drawSceneControls(
           ImGui::SameLine();
           if (ImGui::SmallButton("Load topic archive")) {
             const std::filesystem::path path{bcfTopicArchivePath_};
-            if (auto topic = bcf::LoadBcfArchive(path)) {
-              storeBcfTopicArchiveEntry(*topic, path);
-              statusMessage_ = "Loaded BCF topic archive: " + path.string();
+            std::string error;
+            if (auto topics = bcf::LoadBcfProjectArchive(path, &error)) {
+              const size_t count = topics->size();
+              storeBcfTopicArchiveEntries(*topics, path);
+              statusMessage_ = "Loaded " + std::to_string(count) +
+                               " BCF topic(s) from " + path.string();
             } else {
-              statusMessage_ =
-                  "Failed to load BCF topic archive: " + path.string();
+              statusMessage_ = "Failed to load BCF archive " + path.string() +
+                               " (" + error + ")";
             }
           }
           if (!hasTopicArchivePath) {
@@ -8632,19 +8681,17 @@ void GuiManager::drawSceneControls(
             const BcfTopicArchiveEntryState &selectedTopic =
                 bcfTopicArchiveEntries_[static_cast<size_t>(
                     selectedBcfTopicArchiveIndex_)];
-            const std::string preview =
-                selectedTopic.label.empty() ? "BCF topic" : selectedTopic.label;
+            const std::string preview = bcfTopicLabel(selectedTopic);
             if (ImGui::BeginCombo("Archived topic", preview.c_str())) {
               for (size_t i = 0; i < bcfTopicArchiveEntries_.size(); ++i) {
                 const BcfTopicArchiveEntryState &entry =
                     bcfTopicArchiveEntries_[i];
                 const bool selected =
                     selectedBcfTopicArchiveIndex_ == static_cast<int>(i);
-                std::string label = entry.label.empty()
-                                        ? "BCF topic " + std::to_string(i + 1u)
-                                        : entry.label;
-                if (!entry.status.empty()) {
-                  label += " [" + entry.status + "]";
+                std::string label = bcfTopicLabel(entry);
+                const auto &status = entry.topic->markup.topic.status;
+                if (!status.empty()) {
+                  label += " [" + status + "]";
                 }
                 ImGui::PushID(static_cast<int>(entry.id));
                 if (ImGui::Selectable(label.c_str(), selected)) {
@@ -8658,40 +8705,124 @@ void GuiManager::drawSceneControls(
               }
               ImGui::EndCombo();
             }
-            const BcfTopicArchiveEntryState &entry =
+            BcfTopicArchiveEntryState &entry =
                 bcfTopicArchiveEntries_[static_cast<size_t>(
                     selectedBcfTopicArchiveIndex_)];
-            ImGui::TextWrapped("Topic status: %s", entry.status.empty()
-                                                       ? "not specified"
-                                                       : entry.status.c_str());
+            const auto &markup = entry.topic->markup;
+            ImGui::TextWrapped("Topic status: %s",
+                               markup.topic.status.empty()
+                                   ? "not specified"
+                                   : markup.topic.status.c_str());
             ImGui::TextWrapped("Topic priority: %s",
-                               entry.priority.empty() ? "not specified"
-                                                      : entry.priority.c_str());
+                               markup.topic.priority.empty()
+                                   ? "not specified"
+                                   : markup.topic.priority.c_str());
             if (!entry.path.empty()) {
               TextWrappedPathValue("Topic path", entry.path);
             }
-            if (!entry.hasSnapshot) {
-              ImGui::BeginDisabled();
+
+            if (!markup.comments.empty() && ImGui::TreeNode("Topic comments")) {
+              for (const auto &comment : markup.comments) {
+                if (!comment.author.empty()) {
+                  ImGui::TextDisabled("%s", comment.author.c_str());
+                }
+                ImGui::TextWrapped("%s", comment.text.c_str());
+              }
+              ImGui::TreePop();
             }
-            if (ImGui::SmallButton("Restore archived topic viewpoint")) {
+
+            ImGui::Checkbox("Include in archive export", &entry.includeInExport);
+            if (ImGui::SmallButton("Mark all for export")) {
+              for (auto &topicEntry : bcfTopicArchiveEntries_) {
+                topicEntry.includeInExport = true;
+              }
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Clear export selection")) {
+              for (auto &topicEntry : bcfTopicArchiveEntries_) {
+                topicEntry.includeInExport = false;
+              }
+            }
+            const size_t exportCount = static_cast<size_t>(std::ranges::count_if(
+                bcfTopicArchiveEntries_, [](const auto &topicEntry) {
+                  return topicEntry.includeInExport;
+                }));
+            ImGui::BeginDisabled(!hasTopicArchivePath || exportCount == 0u);
+            if (ImGui::SmallButton("Export selected topics")) {
+              std::vector<const bcf::BcfTopicFolder *> topics;
+              topics.reserve(exportCount);
+              for (const auto &topicEntry : bcfTopicArchiveEntries_) {
+                if (topicEntry.includeInExport) {
+                  topics.push_back(topicEntry.topic.get());
+                }
+              }
+              const std::filesystem::path path{bcfTopicArchivePath_};
+              std::string error;
+              if (bcf::SaveBcfProjectArchive(topics, path, &error)) {
+                statusMessage_ = "Exported " + std::to_string(topics.size()) +
+                                 " BCF topic(s) to " + path.string();
+              } else {
+                statusMessage_ = "Failed to save BCF archive " + path.string() +
+                                 " (" + error + ")";
+              }
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::TextDisabled("%zu selected", exportCount);
+
+            const auto &viewpoints = entry.topic->viewpoints;
+            if (viewpoints.size() > 1u) {
+              const auto viewpointLabel = [&](size_t index) {
+                const auto &viewpoint = viewpoints[index];
+                return viewpoint.snapshot && !viewpoint.snapshot->label.empty()
+                           ? viewpoint.snapshot->label
+                           : "Viewpoint " + std::to_string(index + 1u);
+              };
+              const std::string selectedView =
+                  viewpointLabel(entry.viewpointIndex);
+              if (ImGui::BeginCombo("Topic viewpoint", selectedView.c_str())) {
+                for (size_t i = 0; i < viewpoints.size(); ++i) {
+                  const bool selected = entry.viewpointIndex == i;
+                  ImGui::PushID(static_cast<int>(i));
+                  if (ImGui::Selectable(viewpointLabel(i).c_str(), selected)) {
+                    entry.viewpointIndex = i;
+                    showBcfTopicPins(entry);
+                  }
+                  if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                  }
+                  ImGui::PopID();
+                }
+                ImGui::EndCombo();
+              }
+            }
+            const ViewpointSnapshotState *snapshot =
+                entry.viewpointIndex < viewpoints.size() &&
+                        viewpoints[entry.viewpointIndex].snapshot
+                    ? &*viewpoints[entry.viewpointIndex].snapshot
+                    : nullptr;
+            ImGui::BeginDisabled(snapshot == nullptr);
+            if (ImGui::SmallButton("Restore archived topic viewpoint") &&
+                snapshot) {
               const bool modelMismatch =
-                  ViewpointSnapshotModelMismatch(entry.snapshot, bimInspection);
+                  ViewpointSnapshotModelMismatch(*snapshot, bimInspection);
               const BimFilterState previousFilter = bimFilterState_;
               const BimPhaseTimelineUiState previousTimeline =
                   bimPhaseTimelineUiState_;
               if (!modelMismatch) {
-                bimFilterState_ = entry.snapshot.bimFilter;
-                bimPhaseTimelineUiState_ = entry.snapshot.phaseTimeline;
+                bimFilterState_ = snapshot->bimFilter;
+                bimPhaseTimelineUiState_ = snapshot->phaseTimeline;
               }
               const bool restored =
-                  restoreViewpoint ? restoreViewpoint(entry.snapshot) : false;
+                  restoreViewpoint ? restoreViewpoint(*snapshot) : false;
               if (!restored) {
                 bimFilterState_ = previousFilter;
                 bimPhaseTimelineUiState_ = previousTimeline;
               } else if (!modelMismatch) {
                 showBcfTopicPins(entry);
               } else {
-                clearStandaloneBcfIssuePins();
+                bcfIssueOverlayPins_.clear();
+                activeStandaloneBcfViewpoint_ = nullptr;
               }
               statusMessage_ =
                   restored
@@ -8700,10 +8831,10 @@ void GuiManager::drawSceneControls(
                                   : "Restored archived BCF topic viewpoint")
                       : "Failed to restore archived BCF topic viewpoint";
             }
-            if (!entry.hasSnapshot) {
-              ImGui::EndDisabled();
+            ImGui::EndDisabled();
+            if (!snapshot) {
               ImGui::TextDisabled(
-                  "Archived BCF topic has no viewpoint snapshot");
+                  "Camera unavailable for this topic viewpoint");
             }
           }
           ImGui::TextDisabled(

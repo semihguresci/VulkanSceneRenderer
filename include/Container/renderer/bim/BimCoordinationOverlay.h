@@ -57,6 +57,7 @@ struct BimCoordinationOverlayIssuePin {
   std::string sourceId{};
   uint32_t primaryObjectIndex{kInvalidBimCoordinationOverlayObjectIndex};
   uint32_t secondaryObjectIndex{kInvalidBimCoordinationOverlayObjectIndex};
+  bool hasPosition{true};
 };
 
 struct BimCoordinationOverlayMarker {

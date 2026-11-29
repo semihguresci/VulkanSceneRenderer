@@ -219,12 +219,20 @@ buildBimCoordinationOverlay(const BimCoordinationOverlayInputs &inputs) {
   if (inputs.options.issuePinsEnabled) {
     result.markers.reserve(result.markers.size() + inputs.issuePins.size());
     for (const BimCoordinationOverlayIssuePin &pin : inputs.issuePins) {
-      if (!finiteVec3(pin.position) || !finiteVec3(pin.color)) {
+      glm::vec3 position = pin.position;
+      if (!pin.hasPosition) {
+        const auto *element = findElement(inputs.elements, pin.primaryObjectIndex);
+        if (!element || !validBounds(element->bounds)) {
+          continue;
+        }
+        position = boundsCenter(element->bounds);
+      }
+      if (!finiteVec3(position) || !finiteVec3(pin.color)) {
         continue;
       }
       result.markers.push_back(
           {.kind = BimCoordinationOverlayKind::IssuePin,
-           .position = pin.position,
+           .position = position,
            .color = pin.color,
            .label = issuePinLabel(pin),
            .ifcGuid = pin.ifcGuid,

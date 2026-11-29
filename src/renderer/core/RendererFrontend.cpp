@@ -8386,6 +8386,7 @@ RendererFrontend::currentViewpointSnapshot() const {
   container::ui::ViewpointSnapshotState snapshot{};
   if (subs_.cameraController) {
     snapshot.camera = subs_.cameraController->cameraTransformControls();
+    snapshot.projection = subs_.cameraController->captureViewpointProjection();
   }
   snapshot.selectedMeshNode = sceneState_.selectedMeshNode;
   snapshot.selectedBimObjectIndex = selectedBimObjectIndex_;
@@ -8413,6 +8414,11 @@ bool RendererFrontend::restoreViewpointSnapshot(
   }
   finishEditGestures();
 
+  if (snapshot.projection &&
+      !subs_.cameraController->restoreViewpointProjection(
+          sceneState_.selectedMeshNode, *snapshot.projection)) {
+    return false;
+  }
   subs_.cameraController->applyCameraTransform(
       snapshot.camera, buffers_.cameraData, {});
   refreshCameraData();
@@ -10597,6 +10603,9 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
               &markerDrawData.clashDrawCommands;
           p.bim.coordinationMarkers.issueMarkersEnabled =
               issueMarkers && !markerDrawData.issuePinDrawCommands.empty();
+          // Component-derived pins are anchored inside the referenced geometry.
+          p.bim.coordinationMarkers.depthTest = std::ranges::none_of(
+              issuePins, [](const auto &pin) { return !pin.hasPosition; });
           p.bim.coordinationMarkers.clashMarkersEnabled =
               clashMarkers && !markerDrawData.clashDrawCommands.empty();
           // Actual intersections are normally inside both solids.

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <glm/gtc/quaternion.hpp>
 
 namespace container::renderer {
@@ -18,6 +19,13 @@ namespace container::renderer {
 using container::gpu::CameraData;
 
 namespace {
+
+float viewportAspectRatio(VkExtent2D extent) {
+  return extent.width > 0 && extent.height > 0
+             ? static_cast<float>(extent.width) /
+                   static_cast<float>(extent.height)
+             : 1.0f;
+}
 
 container::ui::TransformControls decomposeTransform(const glm::mat4 &matrix) {
   container::ui::TransformControls controls{};
@@ -505,6 +513,70 @@ void CameraController::toggleProjectionMode(uint32_t nodeIndex) {
   setOrthographic(nodeIndex, !isOrthographic());
 }
 
+std::optional<container::ui::ViewpointProjectionState>
+CameraController::captureViewpointProjection() const {
+  const float aspect = viewportAspectRatio(swapChainManager_.extent());
+  if (const auto *camera =
+          dynamic_cast<const container::scene::OrthographicCamera *>(
+              camera_.get())) {
+    return container::ui::ViewpointProjectionState{
+        .orthographic = true,
+        .orthographicViewHeight = camera->viewHeight(),
+        .aspectRatio = aspect};
+  }
+  if (const auto *camera =
+          dynamic_cast<const container::scene::PerspectiveCamera *>(
+              camera_.get())) {
+    return container::ui::ViewpointProjectionState{
+        .verticalFieldOfViewDegrees = camera->fieldOfViewDegrees(),
+        .aspectRatio = aspect};
+  }
+  return std::nullopt;
+}
+
+bool CameraController::restoreViewpointProjection(
+    uint32_t nodeIndex,
+    const container::ui::ViewpointProjectionState &projection) {
+  if (!camera_ || !std::isfinite(projection.aspectRatio) ||
+      projection.aspectRatio <= 0.0f)
+    return false;
+
+  const float aspect = viewportAspectRatio(swapChainManager_.extent());
+  // Keep the entire authored frustum visible when our viewport is narrower.
+  const double fit =
+      std::max(1.0, static_cast<double>(projection.aspectRatio) / aspect);
+  if (projection.orthographic) {
+    const double height =
+        static_cast<double>(projection.orthographicViewHeight) * fit;
+    if (!std::isfinite(height) || height <= 0.0 ||
+        height * std::max(1.0f, aspect) >= std::numeric_limits<float>::max())
+      return false;
+    setOrthographic(nodeIndex, true);
+    auto &camera = static_cast<container::scene::OrthographicCamera &>(*camera_);
+    camera.setViewHeight(static_cast<float>(height));
+  } else {
+    const double fov = projection.verticalFieldOfViewDegrees;
+    if (!std::isfinite(fov) || fov <= 0.0 || fov >= 180.0)
+      return false;
+    const double fittedFov =
+        fit > 1.0
+            ? glm::degrees(2.0 * std::atan(std::tan(glm::radians(fov) * 0.5) * fit))
+            : fov;
+    const float degrees =
+        std::min(static_cast<float>(fittedFov), std::nextafter(180.0f, 0.0f));
+    const float tangent = std::tan(glm::radians(degrees) * 0.5f);
+    if (tangent <= 0.0f || !std::isfinite(1.0f / tangent) ||
+        !std::isfinite(1.0f / (aspect * tangent)))
+      return false;
+    setOrthographic(nodeIndex, false);
+    auto &camera = static_cast<container::scene::PerspectiveCamera &>(*camera_);
+    camera.setFieldOfView(degrees);
+    perspectiveFieldOfViewDegrees_ = degrees;
+  }
+  cancelViewAnimation();
+  return true;
+}
+
 void CameraController::setViewPreset(uint32_t nodeIndex,
                                      container::ui::CameraViewPreset preset) {
   if (!camera_) {
@@ -614,9 +686,7 @@ void CameraController::updateCameraBuffer(
     const container::gpu::AllocatedBuffer &cameraBuffer) const {
   if (!camera_)
     return;
-  const auto extent = swapChainManager_.extent();
-  const float aspect =
-      static_cast<float>(extent.width) / static_cast<float>(extent.height);
+  const float aspect = viewportAspectRatio(swapChainManager_.extent());
 
   outCameraData.viewProj = camera_->viewProjection(aspect);
   outCameraData.inverseViewProj = glm::inverse(outCameraData.viewProj);

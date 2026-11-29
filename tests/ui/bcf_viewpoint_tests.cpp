@@ -8,9 +8,14 @@
 
 #include <algorithm>
 #include <array>
-#include <fstream>
+#include <chrono>
 #include <filesystem>
+#include <format>
+#include <fstream>
+#include <iterator>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <miniz/miniz.h>
@@ -69,7 +74,360 @@ std::vector<std::string> archiveEntryNames(const std::filesystem::path& path) {
   return names;
 }
 
+namespace bcf = container::ui::bcf;
+
+struct ProjectTopicSample {
+  std::string_view guid;
+  std::string_view title;
+  std::string_view status;
+  std::string_view viewpointGuid;
+  std::string_view componentGuid;
+  std::string_view sourceId;
+  std::string_view commentGuid;
+  std::string_view author;
+  std::string_view comment;
+  int position;
+  std::array<unsigned char, 3> snapshotColor;
+  container::ui::ViewpointProjectionState projection;
+};
+
+constexpr std::array kProjectTopics{
+    ProjectTopicSample{
+        "30cc9e12-7d99-44af-8863-d37671e8822c", "Door review", "Open",
+        "4fc0f7a6-ae4b-49f7-82ff-d9ab72835be3", "2n1$door00000000000000", "#42",
+        "ba357dfe-6440-49f7-96b5-e9daf24b4222", "Reviewer", "Check door clearance.",
+        2, {220, 35, 15}, {.verticalFieldOfViewDegrees = 53.0f}},
+    ProjectTopicSample{
+        "e0191988-24a4-45f0-9a2a-3d467cf859ea", "Window review", "Resolved",
+        "99792027-76b0-4ec2-a4bf-4b4872411c54", "4n1$window000000000000", "#43",
+        "ca72bbb4-e105-4942-8ac8-104316e77534", "Architect", "Frame depth confirmed.",
+        10, {15, 180, 115},
+        {.orthographic = true, .orthographicViewHeight = 7.25f, .aspectRatio = 1.75f}},
+};
+constexpr std::string_view kAdditionalComponent = "3n1$coord0000000000000";
+
+std::string projectFile(const ProjectTopicSample& topic, std::string_view file) {
+  return std::format("{}/{}", topic.guid, file);
+}
+
+std::string snapshotBytes(const ProjectTopicSample& topic) {
+  size_t size = 0;
+  void* pixels = tdefl_write_image_to_png_file_in_memory(
+      topic.snapshotColor.data(), 1, 1, 3, &size);
+  if (pixels == nullptr) {
+    ADD_FAILURE() << "Could not encode BCF snapshot fixture";
+    return {};
+  }
+  std::string bytes(static_cast<const char*>(pixels), size);
+  mz_free(pixels);
+  return bytes;
+}
+
+struct ArchiveFixtureFile {
+  std::string name;
+  std::string bytes;
+};
+
+std::vector<ArchiveFixtureFile> makeProjectArchiveFixture() {
+  std::vector<ArchiveFixtureFile> files;
+  for (const ProjectTopicSample& topic : kProjectTopics) {
+    // Exercise the 2.1 root-level and 3.0 topic-level archive layouts without
+    // relying on the production XML exporter to construct either input.
+    const std::string markup = topic.guid == kProjectTopics.front().guid ? std::format(R"xml(
+<Markup>
+  <Topic Guid="{}" TopicStatus="{}">
+    <Title>{}</Title>
+    <CreationDate>2026-05-03T12:00:00Z</CreationDate><CreationAuthor>{}</CreationAuthor>
+  </Topic>
+  <Comment Guid="{}">
+    <Date>2026-05-03T12:00:00Z</Date><Author>{}</Author><Comment>{}</Comment>
+    <Viewpoint Guid="{}"/>
+  </Comment>
+  <Viewpoints Guid="{}"><Viewpoint>review.bcfv</Viewpoint><Snapshot>preview.png</Snapshot></Viewpoints>
+</Markup>)xml", topic.guid, topic.status, topic.title, topic.author, topic.commentGuid,
+    topic.author, topic.comment, topic.viewpointGuid, topic.viewpointGuid) : std::format(R"xml(
+<Markup>
+  <Topic Guid = '{}' TopicStatus="{}" TopicType="Issue">
+    <Title>{}</Title>
+    <CreationDate>2026-05-03T12:00:00Z</CreationDate><CreationAuthor>{}</CreationAuthor>
+    <Comments>
+      <Comment Guid="{}">
+        <Date>2026-05-03T12:00:00Z</Date><Author>{}</Author><Comment>{}</Comment>
+        <Viewpoint Guid="{}"/>
+      </Comment>
+    </Comments>
+    <Viewpoints>
+      <ViewPoint Guid="{}"><Viewpoint>review.bcfv</Viewpoint><Snapshot>preview.png</Snapshot></ViewPoint>
+    </Viewpoints>
+  </Topic>
+</Markup>)xml", topic.guid, topic.status, topic.title, topic.author,
+      topic.commentGuid, topic.author, topic.comment, topic.viewpointGuid, topic.viewpointGuid);
+    files.push_back({projectFile(topic, "markup.bcf"), markup});
+    const std::string_view camera = topic.projection.orthographic ? "OrthogonalCamera" : "PerspectiveCamera";
+    const std::string lens = topic.projection.orthographic
+        ? std::format("<ViewToWorldScale>{}</ViewToWorldScale><AspectRatio>{}</AspectRatio>",
+                      topic.projection.orthographicViewHeight, topic.projection.aspectRatio)
+        : std::format("<FieldOfView>{}</FieldOfView>", topic.projection.verticalFieldOfViewDegrees);
+    files.push_back({projectFile(topic, "review.bcfv"), std::format(R"xml(
+<VisualizationInfo Guid="{}">
+  <Components>
+    <Selection>
+      <Component IfcGuid="{}"><AuthoringToolId>{}</AuthoringToolId></Component>
+      <Component IfcGuid="{}"/>
+    </Selection>
+    <Visibility DefaultVisibility="true"/>
+  </Components>
+  <{}>
+    <CameraViewPoint><X>{}</X><Y>{}</Y><Z>{}</Z></CameraViewPoint>
+    <CameraDirection><X>0</X><Y>0</Y><Z>-1</Z></CameraDirection>
+    <CameraUpVector><X>0</X><Y>1</Y><Z>0</Z></CameraUpVector>
+    {}
+  </{}>
+  <ContainerMarkup Guid="{}">
+    <Pin Label="{}" IfcGuid="{}" AuthoringToolId="{}">
+      <Location><X>{}</X><Y>2</Y><Z>3</Z></Location>
+    </Pin>
+  </ContainerMarkup>
+</VisualizationInfo>)xml", topic.viewpointGuid, topic.componentGuid, topic.sourceId,
+    kAdditionalComponent, camera, topic.position, topic.position + 1, topic.position + 2,
+    lens, camera, topic.viewpointGuid, topic.title,
+    topic.componentGuid, topic.sourceId, topic.position + 4)});
+    files.push_back({projectFile(topic, "preview.png"), snapshotBytes(topic)});
+  }
+  return files;
+}
+
+bool writeArchiveFixture(const std::filesystem::path& path,
+                         std::span<const ArchiveFixtureFile> files) {
+  mz_zip_archive zip{};
+  const std::string archivePath = path.string();
+  if (!mz_zip_writer_init_file(&zip, archivePath.c_str(), 0)) {
+    return false;
+  }
+  const bool added = std::ranges::all_of(files, [&](const auto& file) {
+    return mz_zip_writer_add_mem(&zip, file.name.c_str(), file.bytes.data(),
+                                 file.bytes.size(), MZ_BEST_COMPRESSION) != 0;
+  });
+  const bool finalized = added && mz_zip_writer_finalize_archive(&zip);
+  return mz_zip_writer_end(&zip) && finalized;
+}
+
+void expectProjectTopic(const bcf::BcfTopicFolder& actual,
+                        const ProjectTopicSample& expected) {
+  SCOPED_TRACE(expected.guid);
+  EXPECT_EQ(actual.markup.topic.guid, expected.guid);
+  EXPECT_EQ(actual.markup.topic.title, expected.title);
+  EXPECT_EQ(actual.markup.topic.status, expected.status);
+  ASSERT_EQ(actual.markup.comments.size(), 1u);
+  const auto& comment = actual.markup.comments.front();
+  EXPECT_EQ(comment.guid, expected.commentGuid);
+  EXPECT_EQ(comment.date, "2026-05-03T12:00:00Z");
+  EXPECT_EQ(comment.author, expected.author);
+  EXPECT_EQ(comment.text, expected.comment);
+  EXPECT_EQ(comment.viewpointGuid, expected.viewpointGuid);
+
+  ASSERT_EQ(actual.markup.viewpoints.size(), 1u);
+  ASSERT_EQ(actual.viewpoints.size(), 1u);
+  const auto& viewpoint = actual.viewpoints.front();
+  EXPECT_EQ(viewpoint.markup.guid, expected.viewpointGuid);
+  EXPECT_EQ(viewpoint.markup.viewpointFile, "review.bcfv");
+  EXPECT_EQ(viewpoint.markup.snapshotFile, "preview.png");
+  ASSERT_TRUE(viewpoint.snapshot);
+  EXPECT_EQ(viewpoint.snapshot->camera.position,
+            glm::vec3(expected.position, expected.position + 1, expected.position + 2));
+  EXPECT_EQ(viewpoint.snapshot->selectedBimGuid, expected.componentGuid);
+  EXPECT_EQ(viewpoint.snapshot->selectedBimSourceId, expected.sourceId);
+  ASSERT_EQ(viewpoint.snapshot->additionalBimSelections.size(), 1u);
+  EXPECT_EQ(viewpoint.snapshot->additionalBimSelections.front().guid, kAdditionalComponent);
+  ASSERT_TRUE(viewpoint.snapshot->projection);
+  const auto& projection = *viewpoint.snapshot->projection;
+  EXPECT_EQ(projection.orthographic, expected.projection.orthographic);
+  EXPECT_FLOAT_EQ(projection.aspectRatio, expected.projection.aspectRatio);
+  if (projection.orthographic) {
+    EXPECT_FLOAT_EQ(projection.orthographicViewHeight, expected.projection.orthographicViewHeight);
+  } else {
+    EXPECT_FLOAT_EQ(projection.verticalFieldOfViewDegrees, expected.projection.verticalFieldOfViewDegrees);
+  }
+  ASSERT_TRUE(viewpoint.snapshotImage);
+  EXPECT_EQ(*viewpoint.snapshotImage, snapshotBytes(expected));
+
+  ASSERT_EQ(viewpoint.markup.pins.size(), 1u);
+  const auto& pin = viewpoint.markup.pins.front();
+  EXPECT_EQ(pin.guid, bcf::StablePinGuid(expected.componentGuid, expected.sourceId, expected.guid));
+  EXPECT_TRUE(pin.hasLocation);
+  EXPECT_EQ(pin.label, expected.title);
+  EXPECT_EQ(pin.ifcGuid, expected.componentGuid);
+  EXPECT_EQ(pin.sourceId, expected.sourceId);
+  EXPECT_EQ(pin.location, glm::vec3(expected.position + 4, 2, 3));
+
+  const auto issuePins = container::renderer::exportBcfPinsAsIssueOverlayMarkers(actual.markup);
+  ASSERT_EQ(issuePins.size(), 1u);
+  EXPECT_EQ(issuePins.front().position, pin.location);
+  EXPECT_EQ(issuePins.front().ifcGuid, expected.componentGuid);
+  EXPECT_EQ(issuePins.front().sourceId, expected.sourceId);
+}
+
+void expectProjectTopics(std::span<const bcf::BcfTopicFolder> topics) {
+  ASSERT_EQ(topics.size(), kProjectTopics.size());
+  for (const auto& expected : kProjectTopics) {
+    const auto topic = std::ranges::find_if(topics, [&](const auto& candidate) {
+      return candidate.markup.topic.guid == expected.guid;
+    });
+    ASSERT_NE(topic, topics.end()) << expected.guid;
+    ASSERT_NO_FATAL_FAILURE(expectProjectTopic(*topic, expected));
+  }
+}
+
+class BcfProjectArchiveTest : public ::testing::Test {
+protected:
+  void SetUp() override {
+    const auto time = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = std::filesystem::temp_directory_path() /
+                      std::format("container-bcf-project-{}", time);
+    ASSERT_TRUE(std::filesystem::create_directory(path));
+    directory = path;
+  }
+
+  void TearDown() override {
+    if (!directory.empty()) {
+      std::error_code ignored;
+      std::filesystem::remove_all(directory, ignored);
+    }
+  }
+
+  std::filesystem::path directory;
+};
+
 }  // namespace
+
+TEST_F(BcfProjectArchiveTest, RoundTripsTopicLocalViewpointsSnapshotsAndComments) {
+  const auto input = directory / "input.bcfzip";
+  const auto output = directory / "output.bcfzip";
+  const auto fixture = makeProjectArchiveFixture();
+  ASSERT_TRUE(writeArchiveFixture(input, fixture));
+
+  std::string error;
+  const auto imported = bcf::LoadBcfProjectArchive(input, &error);
+  ASSERT_TRUE(imported) << error;
+  ASSERT_NO_FATAL_FAILURE(expectProjectTopics(*imported));
+  EXPECT_FALSE(bcf::LoadBcfArchive(input));
+
+  ASSERT_TRUE(bcf::SaveBcfProjectArchive(*imported, output, &error)) << error;
+  const auto names = archiveEntryNames(output);
+  for (const auto& entry : fixture) {
+    EXPECT_NE(std::ranges::find(names, entry.name), names.end()) << entry.name;
+  }
+  const auto roundTrip = bcf::LoadBcfProjectArchive(output, &error);
+  ASSERT_TRUE(roundTrip) << error;
+  expectProjectTopics(*roundTrip);
+}
+
+TEST_F(BcfProjectArchiveTest, ExportsSelectedTopicAndPreservesSingleTopicCompatibility) {
+  const auto input = directory / "input.bcfzip";
+  const auto selectedOutput = directory / "selected.bcfzip";
+  const auto legacyOutput = directory / "legacy.bcfzip";
+  const auto fixture = makeProjectArchiveFixture();
+  ASSERT_TRUE(writeArchiveFixture(input, fixture));
+  std::string error;
+  const auto imported = bcf::LoadBcfProjectArchive(input, &error);
+  ASSERT_TRUE(imported) << error;
+  ASSERT_EQ(imported->size(), kProjectTopics.size());
+
+  const auto& expected = kProjectTopics.back();
+  const auto selected = std::ranges::find_if(*imported, [&](const auto& topic) {
+    return topic.markup.topic.guid == expected.guid;
+  });
+  ASSERT_NE(selected, imported->end());
+  const std::array<const bcf::BcfTopicFolder*, 1> selectedTopics{&*selected};
+  ASSERT_TRUE(bcf::SaveBcfProjectArchive(selectedTopics, selectedOutput, &error)) << error;
+  const auto loaded = bcf::LoadBcfProjectArchive(selectedOutput, &error);
+  ASSERT_TRUE(loaded) << error;
+  ASSERT_EQ(loaded->size(), 1u);
+  expectProjectTopic(loaded->front(), expected);
+  const auto legacyLoaded = bcf::LoadBcfArchive(selectedOutput);
+  ASSERT_TRUE(legacyLoaded);
+  EXPECT_EQ(legacyLoaded->markup.topic.guid, expected.guid);
+  ASSERT_EQ(legacyLoaded->viewpoints.size(), 1u);
+  ASSERT_TRUE(legacyLoaded->viewpoints.front().snapshot);
+  EXPECT_EQ(legacyLoaded->viewpoints.front().snapshot->selectedBimGuid, expected.componentGuid);
+
+  ASSERT_TRUE(bcf::SaveBcfArchive(*selected, legacyOutput));
+  const auto fromLegacy = bcf::LoadBcfProjectArchive(legacyOutput, &error);
+  ASSERT_TRUE(fromLegacy) << error;
+  ASSERT_EQ(fromLegacy->size(), 1u);
+  expectProjectTopic(fromLegacy->front(), expected);
+}
+
+TEST_F(BcfProjectArchiveTest, RejectsIncompleteOrMalformedTopicsWithoutPartialImport) {
+  struct Defect {
+    std::string_view file;
+    std::string_view malformedContents;
+    bool truncate{false};
+  };
+  const std::array defects{
+      Defect{"markup.bcf", "<Broken>"},
+      Defect{"review.bcfv", "<VisualizationInfo>no camera</VisualizationInfo>"},
+      Defect{"review.bcfv", "</VisualizationInfo>", true},
+      Defect{"review.bcfv", {}},
+      Defect{"preview.png", {}},
+  };
+  const auto validPath = directory / "complete.bcfzip";
+  const auto invalidPath = directory / "incomplete.bcfzip";
+  const auto fixture = makeProjectArchiveFixture();
+  ASSERT_TRUE(writeArchiveFixture(validPath, fixture));
+  std::string error;
+  const auto existing = bcf::LoadBcfProjectArchive(validPath, &error);
+  ASSERT_TRUE(existing) << error;
+  ASSERT_EQ(existing->size(), kProjectTopics.size());
+
+  const auto& broken = kProjectTopics.back();
+  for (const auto& defect : defects) {
+    SCOPED_TRACE(defect.file);
+    auto damaged = fixture;
+    const auto entry = std::ranges::find(damaged, projectFile(broken, defect.file),
+                                         &ArchiveFixtureFile::name);
+    ASSERT_NE(entry, damaged.end());
+    if (defect.truncate) {
+      const auto offset = entry->bytes.rfind(defect.malformedContents);
+      ASSERT_NE(offset, std::string::npos);
+      entry->bytes.erase(offset);
+    } else if (defect.malformedContents.empty()) {
+      damaged.erase(entry);
+    } else {
+      entry->bytes = defect.malformedContents;
+    }
+    ASSERT_TRUE(writeArchiveFixture(invalidPath, damaged));
+    error.clear();
+    EXPECT_FALSE(bcf::LoadBcfProjectArchive(invalidPath, &error));
+    EXPECT_NE(error.find(broken.guid), std::string::npos) << error;
+    EXPECT_NE(error.find(defect.file), std::string::npos) << error;
+    ASSERT_NO_FATAL_FAILURE(expectProjectTopics(*existing));
+  }
+}
+
+TEST_F(BcfProjectArchiveTest, RejectsDuplicateProjectTopicWithoutReplacingExport) {
+  const auto input = directory / "input.bcfzip";
+  const auto output = directory / "output.bcfzip";
+  const auto fixture = makeProjectArchiveFixture();
+  ASSERT_TRUE(writeArchiveFixture(input, fixture));
+  std::string error;
+  const auto imported = bcf::LoadBcfProjectArchive(input, &error);
+  ASSERT_TRUE(imported) << error;
+  ASSERT_EQ(imported->size(), 2u);
+  ASSERT_TRUE(bcf::SaveBcfProjectArchive(*imported, output, &error)) << error;
+
+  const auto readOutput = [&]() {
+    std::ifstream file(output, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+  };
+  const auto originalBytes = readOutput();
+  ASSERT_FALSE(originalBytes.empty());
+  const auto& first = imported->front();
+  const std::array<const bcf::BcfTopicFolder*, 2> duplicateTopics{&first, &first};
+  EXPECT_FALSE(bcf::SaveBcfProjectArchive(duplicateTopics, output, &error));
+  EXPECT_NE(error.find(first.markup.topic.guid), std::string::npos) << error;
+  EXPECT_EQ(readOutput(), originalBytes);
+}
 
 TEST(BimMeasurementCapture, AppliesConfiguredSnapModeToSelectedBounds) {
   container::ui::BimInspectionState inspection{};

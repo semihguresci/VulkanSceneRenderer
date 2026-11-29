@@ -88,6 +88,10 @@ public:
   [[nodiscard]] bool isOrthographic() const;
   void setOrthographic(uint32_t nodeIndex, bool enabled);
   void toggleProjectionMode(uint32_t nodeIndex);
+  [[nodiscard]] std::optional<container::ui::ViewpointProjectionState>
+  captureViewpointProjection() const;
+  [[nodiscard]] bool restoreViewpointProjection(
+      uint32_t nodeIndex, const container::ui::ViewpointProjectionState &projection);
   void setViewPreset(uint32_t nodeIndex,
                      container::ui::CameraViewPreset preset);
   void setBimElevationView(
