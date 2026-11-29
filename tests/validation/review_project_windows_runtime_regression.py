@@ -142,14 +142,17 @@ def release_ninja(build):
     return re.search(r'^CMAKE_MAKE_PROGRAM:FILEPATH=(.+)$', cache, re.M)[1]
 
 
-def compile_project_probe(ninja, build, work):
+def compile_project_probe(ninja, build, work, hook=PROJECT_HOOK, extra_header=None):
     project = REPO / 'src/renderer/core/RendererFrontendReviewProject.cpp'
     target = 'src/CMakeFiles/VulkanSceneRenderer_renderer.dir/renderer/core/'
-    project_text = '#include "' + PROBE_HEADER.as_posix() + '"\n' + \
+    include = '#include "' + PROBE_HEADER.as_posix() + '"\n'
+    if extra_header is not None:
+        include += '#include "' + extra_header.as_posix() + '"\n'
+    project_text = include + \
         '#include "Container/renderer/bim/BimMeasurementSnapping.h"\n' + \
         '#include <fstream>\n#include <GLFW/glfw3.h>\n' + project.read_text(encoding='utf-8')
     project_text = replace_once(project_text, '  processReviewRecoveryUi();',
-                                PROJECT_HOOK + '  processReviewRecoveryUi();')
+                                hook + '  processReviewRecoveryUi();')
     project_text = replace_once(project_text, '  const auto request = gui.consumeReviewProjectRequest();',
         '  const auto request = projectRequest ? std::move(projectRequest) : gui.consumeReviewProjectRequest();')
     return compile_copy(ninja, build, work, project, project_text, target + project.name + '.obj')

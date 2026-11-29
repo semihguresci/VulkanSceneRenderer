@@ -5932,7 +5932,7 @@ void RendererFrontend::fitMeasurementCircleBoundaries() {
       if (identity) record.anchors.reserve(loop.size());
       for (const auto& vertex : loop) {
         const auto* triangle = topology.triangle(vertex.face);
-        if (!triangle || vertex.corner >= 3) break;
+        if (!triangle || vertex.corner >= 3 || vertex.nextCorner >= 3) break;
         auto point = triangle->worldPositions[vertex.corner];
         if (identity && record.anchors.size() == result.samples.size()) {
           MeasurementSourceFace face;
@@ -5941,10 +5941,12 @@ void RendererFrontend::fitMeasurementCircleBoundaries() {
             // Use the same translated source basis as revalidation of a saved anchor.
             point = face.worldPositions[vertex.corner];
             source->barycentric[vertex.corner] = 1.0;
+            source->edgeCorners = std::array<uint32_t, 2>{vertex.corner, vertex.nextCorner};
             record.anchors.push_back({
                 .worldPosition = storePoint(point), .fromGeometry = true,
                 .snapKind = util::ReviewMeasurementSnapKind::Vertex,
                 .occurrenceLabel = label, .metersPerRendererUnit = sourceScale,
+                .worldEdge = std::array{storePoint(point), storePoint(face.worldPositions[vertex.nextCorner])},
                 .source = std::move(source), .status = util::ReviewMeasurementStatus::Verified});
           }
         }
@@ -5955,7 +5957,8 @@ void RendererFrontend::fitMeasurementCircleBoundaries() {
       result.fit = FitViewportMeasurementCircle(result.samples, MeasurementCircleInput::ClosedBoundary);
       const auto& fit = result.fit;
       const double diameter = (2.0 * fit.radius) * scale.metersPerRendererUnit.value_or(1.0);
-      if (fit.valid() && record.anchors.size() == loop.size() && std::isfinite(diameter) && diameter > 0.0) {
+      if (fit.valid() && record.anchors.size() == loop.size() &&
+          util::HasClosedReviewMeasurementBoundary(record.anchors) && std::isfinite(diameter) && diameter > 0.0) {
         record.kind = util::ReviewMeasurementKind::Circle;
         record.canonicalUnit = scale.metersPerRendererUnit ? util::ReviewMeasurementCanonicalUnit::Meters
                                                           : util::ReviewMeasurementCanonicalUnit::RendererUnits;

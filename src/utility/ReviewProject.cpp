@@ -496,6 +496,9 @@ void ValidateCircle(const ReviewMeasurement &measurement) {
   if (std::ranges::any_of(measurement.anchors, [&](const auto &anchor) {
         return !anchor.fromGeometry || (measurement.status == ReviewMeasurementStatus::Verified && !anchor.source);
       })) Invalid("a circle requires source geometry samples");
+  if (circle.mode == ReviewMeasurementCircleMode::ClosedBoundary &&
+      !HasClosedReviewMeasurementBoundary(measurement.anchors))
+    Invalid("a closed circle boundary requires continuous directed source edges");
 }
 
 void ValidateMeasurementShape(const ReviewMeasurement &measurement, bool legacyShape) {
@@ -891,6 +894,36 @@ DisplayedMeasurement DisplayMeasurement(const ReviewMeasurement &measurement) {
 }
 
 }  // namespace
+
+bool HasClosedReviewMeasurementBoundary(std::span<const ReviewMeasurementAnchor> anchors) {
+  if (anchors.size() < 3 || !anchors.back().worldEdge) return false;
+  const auto *previous = &*anchors.back().worldEdge;
+  for (const auto &anchor : anchors) {
+    if (!anchor.fromGeometry || anchor.snapKind != ReviewMeasurementSnapKind::Vertex ||
+        !anchor.source || !anchor.source->edgeCorners || !anchor.worldEdge)
+      return false;
+    const auto [firstCorner, lastCorner] = *anchor.source->edgeCorners;
+    if (firstCorner >= 3 || lastCorner >= 3 || firstCorner == lastCorner) return false;
+    ReviewMeasurementPoint startWeights{};
+    startWeights[firstCorner] = 1.0;
+    const auto &edge = *anchor.worldEdge;
+    if (anchor.source->barycentric != startWeights || anchor.worldPosition != edge[0] ||
+        edge[0] == edge[1] || !FinitePoint(edge[0]) || !FinitePoint(edge[1]))
+      return false;
+
+    // Adjacent source faces reconstruct their corners with different triangle
+    // origins. Allow double rounding in those reconstructions, independently
+    // of the circle fit's geometric tolerance.
+    for (size_t axis = 0; axis < edge[0].size(); ++axis) {
+      const double magnitude = std::max({std::abs((*previous)[0][axis]), std::abs((*previous)[1][axis]),
+                                        std::abs(edge[0][axis]), std::abs(edge[1][axis])});
+      const double tolerance = 8.0 * std::numeric_limits<double>::epsilon() * magnitude;
+      if (!(std::abs((*previous)[1][axis] - edge[0][axis]) <= tolerance)) return false;
+    }
+    previous = &edge;
+  }
+  return true;
+}
 
 std::string_view ReviewMeasurementStatusLabel(ReviewMeasurementStatus status) {
   return EnumName(status, kMeasurementStatusLabels);

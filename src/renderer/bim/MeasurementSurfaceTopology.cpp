@@ -417,9 +417,11 @@ MeasurementSurfaceBoundaryLoops MeasurementSurfaceTopology::boundaryLoops(
       if (incident.count < incident.edges.size()) incident.edges[incident.count] = boundary.size();
       ++incident.count;
     }
+    const auto startCorner = static_cast<uint8_t>(use.corner);
+    const auto nextCorner = static_cast<uint8_t>(next);
     boundary.push_back({vertices,
-        {MeasurementSurfaceBoundaryCorner{face.id, static_cast<uint8_t>(use.corner)},
-         MeasurementSurfaceBoundaryCorner{face.id, static_cast<uint8_t>(next)}},
+        {MeasurementSurfaceBoundaryCorner{face.id, startCorner, nextCorner},
+         MeasurementSurfaceBoundaryCorner{face.id, nextCorner, startCorner}},
         edges_[edge].faceCount <= 2});
   }
 

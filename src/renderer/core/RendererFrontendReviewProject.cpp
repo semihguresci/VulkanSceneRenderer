@@ -152,8 +152,9 @@ bool RecalculateMeasurement(util::ReviewMeasurement& measurement,
     if (circle) {
       if (!measurement.circle) return false;
       const auto mode = measurement.circle->mode;
-      const auto input = mode == util::ReviewMeasurementCircleMode::ClosedBoundary
-          ? MeasurementCircleInput::ClosedBoundary : MeasurementCircleInput::RimPoints;
+      const bool closed = mode == util::ReviewMeasurementCircleMode::ClosedBoundary;
+      if (closed && !util::HasClosedReviewMeasurementBoundary(anchors)) return false;
+      const auto input = closed ? MeasurementCircleInput::ClosedBoundary : MeasurementCircleInput::RimPoints;
       const auto fit = FitViewportMeasurementCircle(positions, input);
       const double diameter = 2.0 * (fit.radius * scaleFactor);
       if (!fit.valid() || !std::isfinite(diameter) || diameter <= 0.0) return false;

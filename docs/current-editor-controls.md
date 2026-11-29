@@ -247,7 +247,7 @@ distinct points on the rim. Pick widely spaced vertices and add samples around
 the rim to check circularity. Choose **Finish** to save the fitted dimension.
 
 For a mesh boundary, use **Surface selection** to select the planar faces
-around the rim. A **Patch** pick on a planar lip can expose the rim of a bore
+around the rim. A **Connected patch** pick on a planar lip can expose the rim of a bore
 in a solid. Choose **Fit circular boundary**, select a loop, and choose **Save
 circle annotation**. Each loop belongs to its selected occurrence, including
 repeated instances of the same mesh.
@@ -263,9 +263,10 @@ samples fail those checks, including elliptical, nonplanar, or poorly
 constrained selections.
 
 Saved circle annotations keep their source anchors, fit quality, and
-calibration when the review project reopens. Changing the display unit
-keeps the measured diameter. Use **Edit saved measurement** to revise rim
-picks or **Re-anchor circle boundary** to choose a new source loop.
+calibration when the review project reopens. A boundary annotation becomes
+unresolved if its source is missing or its edges no longer form a closed loop.
+The editor preserves the last fit for review. Use **Edit saved measurement**
+to revise rim picks or **Re-anchor circle boundary** to choose a new source loop.
 Projects containing circles use project format version 4. The editor can
 still open projects in versions 1 through 3.
 

@@ -137,7 +137,7 @@ struct ReviewMeasurement {
   std::vector<uint32_t> loopVertexCounts;
   ReviewMeasurementPlane plane{ReviewMeasurementPlane::AsDrawn};
   std::optional<ReviewMeasurementRegionBox> regionBox;
-  // Rim samples are the measurement anchors, in loop order for ClosedBoundary.
+  // Each ClosedBoundary anchor records the start and directed edge to the next anchor.
   std::optional<ReviewMeasurementCircle> circle;
 };
 
@@ -176,6 +176,9 @@ void SaveReviewProject(const std::filesystem::path &path, const ReviewProject &p
                        ContentFingerprint *fileFingerprint = nullptr);
 // Use the same portable representation for in-memory dirty comparisons.
 [[nodiscard]] ContentFingerprint FingerprintReviewProject(const ReviewProject &project);
+
+// Checks ordered source edges in the captured or freshly resolved world frame.
+[[nodiscard]] bool HasClosedReviewMeasurementBoundary(std::span<const ReviewMeasurementAnchor> anchors);
 
 [[nodiscard]] std::string_view ReviewMeasurementStatusLabel(ReviewMeasurementStatus status);
 [[nodiscard]] std::string ExportReviewMeasurementsCsv(std::span<const ReviewMeasurement> measurements);

@@ -248,8 +248,9 @@ The circular feature fixture has a tilted 20 mm inner rim and a 30 mm outer
 rim. The native check uses repeated mesh instances in metre glTF and mapped
 occurrences in millimetre IFC. For each occurrence, it fits both the selected
 mesh boundary and picked rim points. The Windows Release regression also
-saves the source-bound circle measurements and reopens them to check their fit
-quality and source identities.
+saves both fit modes and reopens them to check fit quality, source identity,
+and the directed source edges of each boundary. With the IFC unavailable,
+the project preserves those last fits as unresolved and verifies the glTF fits.
 
 ```powershell
 & (Join-Path $measurementBuild 'tests/scene_controller_generation_gpu_tests.exe') `

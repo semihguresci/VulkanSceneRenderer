@@ -540,6 +540,18 @@ ReviewMeasurement CircleAnnotation(const ReviewProjectSource &source, uint32_t i
     else anchor.source->ifcSourceElement = instance;
     circle.anchors.push_back(std::move(anchor));
   }
+  if (mode == ReviewMeasurementCircleMode::ClosedBoundary) {
+    for (size_t index = 0; index < circle.anchors.size(); ++index) {
+      auto &anchor = circle.anchors[index];
+      const auto &next = circle.anchors[(index + 1) % circle.anchors.size()];
+      const uint32_t start = (index == 0) ? 1 : 0;
+      anchor.snapKind = ReviewMeasurementSnapKind::Vertex;
+      anchor.worldEdge = std::array{anchor.worldPosition, next.worldPosition};
+      anchor.source->edgeCorners = std::array{start, 1u - start};
+      anchor.source->barycentric = {};
+      anchor.source->barycentric[start] = 1.0;
+    }
+  }
   return circle;
 }
 
@@ -579,6 +591,8 @@ TEST_F(ReviewProjectTest, PersistsCalibratedCircleQualityWithDistinctInstanceWit
       EXPECT_EQ(point.source->triangle, captured.source->triangle);
       EXPECT_EQ(point.source->localFace, captured.source->localFace);
       EXPECT_EQ(point.source->barycentric, captured.source->barycentric);
+      EXPECT_EQ(point.source->edgeCorners, captured.source->edgeCorners);
+      EXPECT_EQ(point.worldEdge, captured.worldEdge);
     }
   }
   EXPECT_EQ(FingerprintReviewProject(actual), FingerprintReviewProject(project));
@@ -588,6 +602,39 @@ TEST_F(ReviewProjectTest, PersistsCalibratedCircleQualityWithDistinctInstanceWit
   EXPECT_NE(csv.find("\"\"mode\"\":\"\"closedBoundary\"\""), std::string::npos);
   EXPECT_NE(csv.find("\"\"coverageDegrees\"\":315.0"), std::string::npos);
   EXPECT_NE(csv.find(",8\r\n"), std::string::npos);
+}
+
+TEST_F(ReviewProjectTest, ClosedCircleRequiresEachDirectedSourceEdgeToJoinTheNextSample) {
+  auto project = Project();
+  const auto circle = CircleAnnotation(project.sources[0], 4, 1.0, ReviewMeasurementCircleMode::ClosedBoundary, 2);
+  project.measurements = {circle};
+  auto &record = project.measurements.front();
+  ASSERT_TRUE(HasClosedReviewMeasurementBoundary(record.anchors));
+  ASSERT_NO_THROW(SaveReviewProject(manifest, project));
+  const auto original = ReadText(manifest);
+
+  // Exact start samples and fit quality do not reveal a gap at an edge end.
+  auto &broken = record.anchors[3];
+  (*broken.worldEdge)[1][1] += 1e-9;
+  EXPECT_FALSE(HasClosedReviewMeasurementBoundary(record.anchors));
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  EXPECT_EQ(ReadText(manifest), original);
+  EXPECT_EQ(broken.worldPosition, circle.anchors[3].worldPosition);
+  EXPECT_EQ(record.circle, circle.circle);
+
+  record = circle;
+  auto &closing = (*record.anchors.back().worldEdge)[1][0];
+  closing = std::nextafter(closing, std::numeric_limits<double>::infinity());
+  EXPECT_TRUE(HasClosedReviewMeasurementBoundary(record.anchors));
+  closing += 1e-9;
+  EXPECT_FALSE(HasClosedReviewMeasurementBoundary(record.anchors));
+
+  record = circle;
+  std::swap((*record.anchors.front().source->edgeCorners)[0], (*record.anchors.front().source->edgeCorners)[1]);
+  EXPECT_FALSE(HasClosedReviewMeasurementBoundary(record.anchors));
+  record = circle;
+  record.anchors.front().worldEdge.reset();
+  EXPECT_FALSE(HasClosedReviewMeasurementBoundary(record.anchors));
 }
 
 TEST_F(ReviewProjectTest, RejectsBadCircleMetadataBeforePublishingAndThroughOlderSchemas) {

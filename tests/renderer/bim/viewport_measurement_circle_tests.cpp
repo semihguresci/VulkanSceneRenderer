@@ -147,11 +147,16 @@ TEST(ViewportMeasurementCircle, SelectedAnnulusReturnsTwoOrderedLoopsWithAuthore
     ids.push_back(face);
     ids.push_back(face + 1);
   }
+  // Boundary traversal must still record the outgoing edge in walk order when
+  // an authored face winds the other way from its neighbours.
+  std::swap(triangles[4].vertexIds[1], triangles[4].vertexIds[2]);
+  std::swap(triangles[4].worldPositions[1], triangles[4].worldPositions[2]);
   const MeasurementSurfaceTopology topology(std::move(triangles));
   const auto result = topology.boundaryLoops(ids, 2, 8);
   ASSERT_EQ(result.loops.size(), 2u);
   EXPECT_FALSE(result.truncated);
   std::vector<double> radii;
+  bool reversedEdge = false;
   for (const auto &loop : result.loops) {
     ASSERT_EQ(loop.size(), 8u);
     std::vector<glm::dvec3> samples;
@@ -159,16 +164,20 @@ TEST(ViewportMeasurementCircle, SelectedAnnulusReturnsTwoOrderedLoopsWithAuthore
       const auto *face = topology.triangle(corner.face);
       ASSERT_TRUE(face);
       ASSERT_LT(corner.corner, 3u);
+      ASSERT_LT(corner.nextCorner, 3u);
+      EXPECT_NE(corner.corner, corner.nextCorner);
+      reversedEdge |= corner.nextCorner != (corner.corner + 1) % 3;
       samples.push_back(face->worldPositions[corner.corner]);
     }
     for (size_t i = 0; i < loop.size(); ++i) {
       const auto &positions = topology.triangle(loop[i].face)->worldPositions;
-      EXPECT_TRUE(std::ranges::contains(positions, samples[(i + 1) % samples.size()]));
+      EXPECT_EQ(positions[loop[i].nextCorner], samples[(i + 1) % samples.size()]);
     }
     const auto fit = FitViewportMeasurementCircle(samples, MeasurementCircleInput::ClosedBoundary);
     ASSERT_TRUE(fit.valid());
     radii.push_back(fit.radius);
   }
+  EXPECT_TRUE(reversedEdge);
   std::ranges::sort(radii);
   EXPECT_NEAR(radii[0], 0.01, 1e-12);
   EXPECT_NEAR(radii[1], 0.02, 1e-12);
