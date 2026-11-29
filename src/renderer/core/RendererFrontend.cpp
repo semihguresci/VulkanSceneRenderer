@@ -2814,7 +2814,8 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
         subs_.deferredRasterFrameGraphContext->isPassActive(RenderPassId::ScreenReflections));
   if (subs_.volumetricFogPass)
     subs_.volumetricFogPass->onSubmitted(
-        subs_.deferredRasterFrameGraphContext->isPassActive(RenderPassId::VolumetricFog));
+        subs_.deferredRasterFrameGraphContext->isPassActive(RenderPassId::VolumetricFog) ||
+        subs_.deferredRasterFrameGraphContext->isPassActive(RenderPassId::VolumetricFogPrepare));
   if (gpuHierarchyPrepared_ && subs_.gpuHierarchyPass)
     subs_.gpuHierarchyPass->commitFrame(imageIndex);
   commitGltfDeformationFrame();
@@ -3777,6 +3778,10 @@ void RendererFrontend::appendRecordedBimFloorPlanTelemetry(nlohmann::json &json)
     route = "oit";
     pipeline = kBimFloorPlanOitPipeline;
     break;
+  case FrameBimFloorPlanRecording::OitMsaa:
+    route = "oit";
+    pipeline = kBimFloorPlanOitMsaaPipeline;
+    break;
   case FrameBimFloorPlanRecording::Presentation:
     route = "presentation";
     pipeline = forwardRasterPipelineName(depthTest
@@ -4449,6 +4454,7 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
   if (svc_.config.screenReflections != ScreenReflectionMode::Off) {
     json["screenReflections"] = {
         {"mode", static_cast<uint32_t>(svc_.config.screenReflections)},
+        {"recordedSamples", subs_.screenReflectionPass ? subs_.screenReflectionPass->recordedSamples() : 0},
         {"allocationBytes", subs_.screenReflectionPass ? subs_.screenReflectionPass->allocationBytes() : 0},
         {"depthPyramidMipLevels", subs_.screenReflectionPass ? subs_.screenReflectionPass->depthPyramidMipLevels() : 0},
         {"depthPyramidAllocationBytes",
@@ -4467,10 +4473,13 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
             subs_.screenReflectionPass->rayFallbackActive()}};
   }
   if (volumetricFogSettings_.mode != VolumetricFogMode::Off || volumetricFogSettings_ != svc_.config.volumetricFog) {
+    const auto* graph = subs_.deferredRasterFrameGraphContext.get();
+    const bool combined = subs_.volumetricFogPass && graph &&
+        graph->isPassActive(RenderPassId::VolumetricFogPrepare) && graph->isPassActive(RenderPassId::OpenVdbVolume);
     json["volumetricFog"] = {{"mode", static_cast<uint32_t>(volumetricFogSettings_.mode)},
         {"density", volumetricFogSettings_.density},
-        {"active", subs_.volumetricFogPass && subs_.deferredRasterFrameGraphContext &&
-            subs_.deferredRasterFrameGraphContext->isPassActive(RenderPassId::VolumetricFog)},
+        {"active", combined || (subs_.volumetricFogPass && graph && graph->isPassActive(RenderPassId::VolumetricFog))},
+        {"combined", combined},
         {"historyReprojected", subs_.volumetricFogPass && subs_.volumetricFogPass->historyReprojected()},
         {"allocationBytes", subs_.volumetricFogPass ? subs_.volumetricFogPass->allocationBytes() : 0}};
   }
@@ -6669,7 +6678,8 @@ PipelineBuildResult RendererFrontend::buildGraphicsPipelines(
                                 resources_.renderPasses.lighting,
                                 resources_.renderPasses.transformGizmos,
                                 postProcessPass,
-                                resources_.renderPasses.forwardLighting};
+                                resources_.renderPasses.forwardLighting,
+                                resources_.renderPasses.deferredLightingMsaa};
   auto result = subs_.pipelineBuilder->build(shaderDirectory, descLayouts, rp, msaaSampleCount_);
   result.pipelines.layoutRegistry = result.layouts.layoutRegistry;
   return result;
@@ -7239,6 +7249,7 @@ void RendererFrontend::createFrameResources() {
         resources_.renderPasses.bimDepthPrepass, resources_.renderPasses.gBuffer,
         resources_.renderPasses.bimGBuffer,
         resources_.renderPasses.transparentPick, resources_.renderPasses.lighting,
+        resources_.renderPasses.deferredLightingMsaa,
         resources_.renderPasses.forwardLighting, resources_.renderPasses.forwardTransparent,
         resources_.renderPasses.transformGizmos, msaaSampleCount_, buffers_.cameras,
         objectBuffer, sceneExtent);
@@ -7292,13 +7303,17 @@ void RendererFrontend::createFrameResources() {
     }
   }
   createVolumetricFogResources();
-  if (subs_.openVdbVolumeRenderer)
+  if (subs_.openVdbVolumeRenderer) {
     subs_.openVdbVolumeRenderer->prepare(
         *subs_.frameResourceManager, buffers_.cameras,
         subs_.lightingManager->lightingBuffers(),
         subs_.sceneManager->sceneClipBuffers(),
         subs_.lightingManager->pointLightBuffers(),
         subs_.lightingManager->areaLightBuffers(), *subs_.shadowManager);
+    if (subs_.volumetricFogPass &&
+        (volumetricFogSettings_.mode == VolumetricFogMode::Low || volumetricFogSettings_.mode == VolumetricFogMode::High))
+      subs_.openVdbVolumeRenderer->prepareCombinedFogPipelines();
+  }
   if (subs_.rayShadowManager)
     subs_.rayShadowManager->prepare(
         sceneExtent,
@@ -7343,6 +7358,9 @@ void RendererFrontend::applyVolumetricFogSettings(const VolumetricFogSettings& s
     createVolumetricFogResources();
   else if (!settings.enabled())
     volumetricFogStatus_.clear();
+  if (subs_.openVdbVolumeRenderer && subs_.volumetricFogPass &&
+      (settings.mode == VolumetricFogMode::Low || settings.mode == VolumetricFogMode::High))
+    subs_.openVdbVolumeRenderer->prepareCombinedFogPipelines();
   subs_.temporalManager->reset("volumetric fog settings changed");
 }
 
@@ -7679,11 +7697,14 @@ void RendererFrontend::updateFrameDescriptorSets(
           subs_.exposureManager->exposureStateBufferSize();
     }
     std::vector<VkImageView> anisotropyViews, diffuseTransmissionViews;
+    std::vector<VkImageView> anisotropyMsaaViews, diffuseTransmissionMsaaViews;
     if (subs_.pbrAuxiliaryPass && subs_.pbrAuxiliaryPass->ready()) {
       for (uint32_t i = 0; i < subs_.pbrAuxiliaryPass->frameCount(); ++i) {
         anisotropyViews.push_back(subs_.pbrAuxiliaryPass->anisotropyView(i));
         diffuseTransmissionViews.push_back(
             subs_.pbrAuxiliaryPass->diffuseTransmissionView(i));
+        anisotropyMsaaViews.push_back(subs_.pbrAuxiliaryPass->anisotropyMsaaView(i));
+        diffuseTransmissionMsaaViews.push_back(subs_.pbrAuxiliaryPass->diffuseTransmissionMsaaView(i));
       }
     }
     const auto objectBuffer = sceneObjectBuffer(0);
@@ -7694,7 +7715,8 @@ void RendererFrontend::updateFrameDescriptorSets(
         brdfLutSampler, aoTextureViews, aoSampler, bloomTextureViews,
         bloomSampler, tileGridBuffers, tileGridBufferSize, exposureStateBuffers,
         exposureStateBufferSize, anisotropyViews, diffuseTransmissionViews,
-        imageIndex == UINT32_MAX ? std::nullopt : std::optional(imageIndex));
+        imageIndex == UINT32_MAX ? std::nullopt : std::optional(imageIndex),
+        anisotropyMsaaViews, diffuseTransmissionMsaaViews);
   }
   if (subs_.temporalManager && preparedParams &&
       imageIndex < buffers_.cameras.size()) {
@@ -7702,9 +7724,7 @@ void RendererFrontend::updateFrameDescriptorSets(
     if (const auto *frame = subs_.frameResourceManager->frame(imageIndex))
       subs_.temporalManager->updateDescriptors(
           imageIndex, *frame, buffers_.cameras[imageIndex],
-          preparedParams->debug.displayMode == 0 ||
-              preparedParams->debug.displayMode == 8 ||
-              preparedParams->debug.displayMode >= 100);
+          temporalSceneColorLayout(*preparedParams) == VK_IMAGE_LAYOUT_GENERAL);
   }
   if (referencePathActive() && preparedParams)
     updateReferenceColorSource(imageIndex, preparedParams->screenshot.sceneLinear);
@@ -10246,12 +10266,15 @@ void RendererFrontend::ensureExtendedPbrResources() {
   }
   auto pass = std::make_unique<PbrAuxiliaryPass>(
       svc_.ctx.deviceWrapper, svc_.allocationManager, svc_.pipelineManager);
+  const auto* firstFrame = subs_.frameResourceManager->frame(0);
+  const bool retainSamples = firstFrame && firstFrame->deferredLightingMsaaFramebuffer &&
+                             firstFrame->depthSamplingViewMsaa;
   pass->createResources(activeShaderReload_ ? activeShaderReload_->directory
                                            : container::util::executableDirectory(),
                         subs_.sceneManager->descriptorSetLayout(),
                         resources_.gBufferFormats.depthStencil,
                         msaaSampleCount_, depthViews,
-                        sceneRenderExtent());
+                        sceneRenderExtent(), retainSamples);
   subs_.pbrAuxiliaryPass = std::move(pass);
 }
 
@@ -10947,6 +10970,8 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
   p.services.openVdbVolumeRenderer = subs_.openVdbVolumeRenderer.get();
   p.services.telemetry = subs_.rendererTelemetry.get();
   p.services.gpuProfiler = subs_.renderPassGpuProfiler.get();
+  p.services.lightingManager = subs_.lightingManager.get();
+  p.services.renderGraph = subs_.frameRecorder ? &subs_.frameRecorder->graph() : nullptr;
   p.services.rayShadowManager = subs_.rayShadowManager.get();
   p.services.ddgiManager = subs_.ddgiManager.get();
   p.services.ddgiReadDescriptorSet = subs_.ddgiManager

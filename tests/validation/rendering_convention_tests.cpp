@@ -1179,6 +1179,8 @@ TEST(RenderingConventionTests,
   const std::string gbuffer = readRepoTextFile("shaders/gbuffer.slang");
   const std::string deferred =
       readRepoTextFile("shaders/deferred_directional.slang");
+  const std::string gbufferSampling =
+      readRepoTextFile("shaders/deferred_gbuffer_common.slang");
   const std::string renderGraph =
       readRepoTextFile("src/renderer/core/RenderGraph.cpp");
   const std::string pipelineBuilder =
@@ -1215,7 +1217,21 @@ TEST(RenderingConventionTests,
   EXPECT_TRUE(contains(
       deferred, "float3(normalSample.a, specularSample.a, emissiveSample.a)"));
   EXPECT_TRUE(contains(
-      deferred, "[[vk::binding(17, 0)]] Texture2D<float4> gSpecularTexture"));
+      deferred, "[[vk::binding(17, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gSpecularTexture"));
+  EXPECT_TRUE(contains(
+      deferred, "DEFERRED_GBUFFER_LOAD(gSpecularTexture, pixelCoord)"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      gbufferSampling, "#if defined(DEFERRED_MSAA_GBUFFER) "
+                       "#define DEFERRED_GBUFFER_TEXTURE(T) Texture2DMS<T> "
+                       "#define DEFERRED_GBUFFER_LOAD(texture, pixel) texture.Load(int2(pixel), sampleIndex)"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      gbufferSampling, "#else "
+                       "#define DEFERRED_GBUFFER_TEXTURE(T) Texture2D<T> "
+                       "#define DEFERRED_GBUFFER_LOAD(texture, pixel) texture.Load(int3(pixel, 0))"));
+  EXPECT_TRUE(contains(
+      gbufferSampling, "#define DEFERRED_GBUFFER_SAMPLE_INPUT , uint sampleIndex : SV_SampleIndex"));
+  EXPECT_TRUE(contains(
+      deferred, "fragMain(VSOutput input DEFERRED_GBUFFER_SAMPLE_INPUT)"));
   EXPECT_TRUE(contains(
       deferred,
       "[[vk::binding(3, 2)]] StructuredBuffer<GpuMaterial> uMaterials"));
@@ -1319,9 +1335,10 @@ TEST(RenderingConventionTests, DeferredMaterialParityUsesSharedLayeredHelpers) {
   EXPECT_TRUE(
       contains(directional, "EvaluateDeferredPbrF0FromDielectricColor("));
   EXPECT_TRUE(contains(directional, "specularSample.rgb"));
-  EXPECT_TRUE(contains(directional, "DecodeDeferredMaterialLayerTerms(materialData"));
-  EXPECT_TRUE(contains(directional, "gMaterialLayersTexture.Load"));
-  EXPECT_TRUE(contains(directional, "gMaterialSheenTexture.Load"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      directional, "DecodeDeferredMaterialLayerTerms(materialData,"
+                   "DEFERRED_GBUFFER_LOAD(gMaterialLayersTexture, pixelCoord),"
+                   "DEFERRED_GBUFFER_LOAD(gMaterialSheenTexture, pixelCoord))"));
   EXPECT_TRUE(contains(directional, "layerTerms.iridescenceThickness"));
   EXPECT_TRUE(contains(directional, "EvaluateExtendedPbrLayeredDirectLight("));
 
@@ -1344,9 +1361,12 @@ TEST(RenderingConventionTests, DeferredMaterialParityUsesSharedLayeredHelpers) {
   EXPECT_TRUE(
       contains(tiledLighting, "EvaluateDeferredPbrF0FromDielectricColor("));
   EXPECT_TRUE(contains(tiledLighting, "specularSample.rgb"));
-  EXPECT_TRUE(contains(tiledLighting, "DecodeDeferredMaterialLayerTerms(materialData"));
-  EXPECT_TRUE(contains(tiledLighting, "gMaterialLayersTexture.Load"));
-  EXPECT_TRUE(contains(tiledLighting, "gMaterialSheenTexture.Load"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      tiledLighting, "DecodeDeferredMaterialLayerTerms(materialData,"
+                     "DEFERRED_GBUFFER_LOAD(gMaterialLayersTexture, pixelCoord),"
+                     "DEFERRED_GBUFFER_LOAD(gMaterialSheenTexture, pixelCoord))"));
+  EXPECT_TRUE(contains(
+      tiledLighting, "fragMain(VSOutput input DEFERRED_GBUFFER_SAMPLE_INPUT)"));
   EXPECT_TRUE(contains(tiledLighting, "layerTerms.iridescenceThickness"));
   EXPECT_TRUE(contains(tiledLighting, "EvaluateExtendedPbrLayeredDirectLight("));
   EXPECT_TRUE(contains(
@@ -3590,7 +3610,7 @@ TEST(RenderingConventionTests,
   EXPECT_EQ(offsetof(PostProcessPushConstants, tileCountX), 40u);
   EXPECT_EQ(offsetof(PostProcessPushConstants, totalLights), 44u);
   EXPECT_EQ(offsetof(PostProcessPushConstants, depthSliceCount), 48u);
-  EXPECT_EQ(offsetof(PostProcessPushConstants, oitEnabled), 52u);
+  EXPECT_EQ(offsetof(PostProcessPushConstants, oitSampleCount), 52u);
   EXPECT_EQ(offsetof(PostProcessPushConstants, exposureMode), 56u);
   EXPECT_EQ(offsetof(PostProcessPushConstants, targetLuminance), 60u);
   EXPECT_EQ(offsetof(PostProcessPushConstants, minExposure), 64u);

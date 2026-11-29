@@ -66,7 +66,8 @@ struct ShaderModules {
 };
 
 VkAttachmentDescription colorAttachment(VkSampleCountFlagBits samples,
-                                          bool resolve) {
+                                          bool resolve,
+                                          bool sampled) {
   VkAttachmentDescription attachment{};
   attachment.format = kAuxiliaryFormat;
   attachment.samples = samples;
@@ -76,7 +77,7 @@ VkAttachmentDescription colorAttachment(VkSampleCountFlagBits samples,
   attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
   attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
   attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-  attachment.finalLayout = samples == VK_SAMPLE_COUNT_1_BIT
+  attachment.finalLayout = sampled
       ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
       : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   return attachment;
@@ -103,6 +104,7 @@ struct PbrAuxiliaryPass::Impl {
   VkPipelineLayout layout{VK_NULL_HANDLE};
   std::array<VkPipeline, 3> cullPipelines{};
   VkSampleCountFlagBits pipelineSamples{VK_SAMPLE_COUNT_1_BIT};
+  bool retainMultisampledOutputs{};
   VkExtent2D size{};
   VkCommandBuffer activeCommand{VK_NULL_HANDLE};
 
@@ -148,7 +150,7 @@ struct PbrAuxiliaryPass::Impl {
     imageInfo.samples = samples;
     imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
     imageInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if (samples == VK_SAMPLE_COUNT_1_BIT) {
+    if (samples == VK_SAMPLE_COUNT_1_BIT || retainMultisampledOutputs) {
       imageInfo.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     }
     imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -176,8 +178,8 @@ struct PbrAuxiliaryPass::Impl {
   void createPass(VkFormat depthFormat, VkSampleCountFlagBits samples) {
     const bool multisampled = samples != VK_SAMPLE_COUNT_1_BIT;
     std::array<VkAttachmentDescription, 5> attachments{};
-    attachments[0] = colorAttachment(samples, false);
-    attachments[1] = colorAttachment(samples, false);
+    attachments[0] = colorAttachment(samples, false, !multisampled || retainMultisampledOutputs);
+    attachments[1] = colorAttachment(samples, false, !multisampled || retainMultisampledOutputs);
     auto& depth = attachments[2];
     depth.format = depthFormat;
     depth.samples = samples;
@@ -188,8 +190,8 @@ struct PbrAuxiliaryPass::Impl {
     depth.stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
     depth.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     depth.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    attachments[3] = colorAttachment(VK_SAMPLE_COUNT_1_BIT, true);
-    attachments[4] = colorAttachment(VK_SAMPLE_COUNT_1_BIT, true);
+    attachments[3] = colorAttachment(VK_SAMPLE_COUNT_1_BIT, true, true);
+    attachments[4] = colorAttachment(VK_SAMPLE_COUNT_1_BIT, true, true);
     const std::array<VkAttachmentReference, 2> colors{{
         {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
         {1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}}};
@@ -311,7 +313,8 @@ struct PbrAuxiliaryPass::Impl {
   void create(const std::filesystem::path& shaderDir,
                VkDescriptorSetLayout sceneLayout, VkFormat depthFormat,
                VkSampleCountFlagBits samples,
-               std::span<const VkImageView> depthViews, VkExtent2D extent) {
+               std::span<const VkImageView> depthViews, VkExtent2D extent,
+               bool retainOutputs) {
     if (!sceneLayout) fail("scene descriptor layout is null");
     if (!hasDepth(depthFormat)) fail("depth format has no depth aspect");
     if (depthViews.empty() || depthViews.size() > kMaxFrameSlots) {
@@ -345,9 +348,11 @@ struct PbrAuxiliaryPass::Impl {
     requireImageSupport(physical, depthFormat,
                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                         samples, extent);
+    retainMultisampledOutputs = retainOutputs && samples != VK_SAMPLE_COUNT_1_BIT;
     if (samples != VK_SAMPLE_COUNT_1_BIT) {
-      requireImageSupport(physical, kAuxiliaryFormat,
-                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, samples, extent);
+      VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      if (retainMultisampledOutputs) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+      requireImageSupport(physical, kAuxiliaryFormat, usage, samples, extent);
     }
     size = extent;
     createPass(depthFormat, samples);
@@ -398,13 +403,13 @@ void PbrAuxiliaryPass::createResources(
     const std::filesystem::path& shaderDir,
     VkDescriptorSetLayout sceneDescriptorLayout, VkFormat depthFormat,
     VkSampleCountFlagBits msaa, std::span<const VkImageView> depthViews,
-    VkExtent2D extent) {
+    VkExtent2D extent, bool retainMultisampledOutputs) {
   if (impl_->activeCommand) fail("cannot recreate inside a rendering scope");
   // Keep the old pass intact when any allocation, module, or pipeline fails.
   auto replacement = std::make_unique<Impl>(impl_->device, impl_->memory,
                                             impl_->pipelines);
   replacement->create(shaderDir, sceneDescriptorLayout, depthFormat, msaa,
-                       depthViews, extent);
+                       depthViews, extent, retainMultisampledOutputs);
   impl_.swap(replacement);
 }
 
@@ -456,6 +461,12 @@ VkImageView PbrAuxiliaryPass::anisotropyView(uint32_t frameIndex) const {
 }
 VkImageView PbrAuxiliaryPass::diffuseTransmissionView(uint32_t frameIndex) const {
   return impl_->frames.at(frameIndex).outputs[1].view;
+}
+VkImageView PbrAuxiliaryPass::anisotropyMsaaView(uint32_t frameIndex) const {
+  return impl_->retainMultisampledOutputs ? impl_->frames.at(frameIndex).multisampled[0].view : VK_NULL_HANDLE;
+}
+VkImageView PbrAuxiliaryPass::diffuseTransmissionMsaaView(uint32_t frameIndex) const {
+  return impl_->retainMultisampledOutputs ? impl_->frames.at(frameIndex).multisampled[1].view : VK_NULL_HANDLE;
 }
 bool PbrAuxiliaryPass::ready() const {
   return impl_->pass && impl_->layout && impl_->cullPipelines[0] &&

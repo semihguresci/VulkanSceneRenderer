@@ -1,10 +1,14 @@
 #include "Container/renderer/effects/OpenVdbVolumeRenderer.h"
 
 #include "Container/renderer/core/FrameRecorder.h"
+#include "Container/renderer/effects/OitManager.h"
+#include "Container/renderer/effects/ScreenReflectionPass.h"
+#include "Container/renderer/effects/VolumetricFogPass.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
 #include "Container/renderer/shadow/ShadowManager.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/FileLoader.h"
+#include "Container/utility/Logger.h"
 #include "Container/utility/PipelineManager.h"
 #include "Container/utility/SceneData.h"
 #include "Container/utility/ShaderModule.h"
@@ -27,6 +31,18 @@ struct VolumeConstants {
   glm::vec4 sectionPlane;
 };
 static_assert(sizeof(VolumeConstants) == 64);
+
+constexpr uint32_t kSampledImageCount = 2 * kMaxOpenVdbVolumes + 3;
+constexpr uint32_t kStorageBufferCount = 4 + kMaxOpenVdbVolumes;
+constexpr uint32_t kUniformBufferCount = 6;
+constexpr VkDeviceSize kFogFrameDataBytes = 624;
+constexpr VkSampleCountFlags kStandardMultisampleCounts = VK_SAMPLE_COUNT_2_BIT |
+    VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT | VK_SAMPLE_COUNT_16_BIT;
+
+bool hasMultisampleVolumeViews(const FrameResources& frame) {
+  return frame.depthSamplingViewMsaa && frame.sceneColorMsaa.view &&
+      (kStandardMultisampleCounts & frame.sceneColorMsaa.samples);
+}
 
 void imageBarrier(VkCommandBuffer cmd, VkImage image, VkImageLayout oldLayout,
                   VkImageLayout newLayout, VkPipelineStageFlags2 source,
@@ -178,13 +194,20 @@ OpenVdbVolumeRenderer::~OpenVdbVolumeRenderer() {
   pendingUpload_.reset();
   if (commandPool_) destroyOwnedCommandPool(device, commandPool_, nullptr);
   if (descriptorPool_) destroyOwnedDescriptorPool(device, descriptorPool_, nullptr);
+  pipelines_.destroyDescriptorPool(combinedFogDescriptorPool_);
   for (auto& buffer : mediumBuffers_) allocator_.destroyBuffer(buffer);
   if (dummyOitHeadView_) destroyVulkanImageView(device, dummyOitHeadView_, nullptr);
   if (dummyOitHeadImage_)
     vmaDestroyImage(allocator_.memoryManager()->allocator(), dummyOitHeadImage_, dummyOitHeadAllocation_);
   allocator_.destroyBuffer(dummySparseBuffer_);
+  pipelines_.destroyPipeline(layeredCombinedFogPipeline_);
+  pipelines_.destroyPipeline(combinedFogPipeline_);
+  pipelines_.destroyPipeline(layeredSamplePipeline_);
+  pipelines_.destroyPipeline(multisamplePipeline_);
   pipelines_.destroyPipeline(pipeline_);
   pipelines_.destroyPipelineLayout(layout_);
+  pipelines_.destroyPipelineLayout(combinedFogLayout_);
+  pipelines_.destroyDescriptorSetLayout(combinedFogSetLayout_);
   pipelines_.destroyDescriptorSetLayout(setLayout_);
   if (sampler_) destroyOwnedSampler(device, sampler_, nullptr);
   for (auto& medium : volumes_) destroyMedium(medium);
@@ -519,14 +542,14 @@ void OpenVdbVolumeRenderer::initialize(
   const auto device = device_->device();
   VkPhysicalDeviceProperties properties{};
   vkGetPhysicalDeviceProperties(device_->physicalDevice(), &properties);
-  if (properties.limits.maxPerStageDescriptorStorageBuffers < 8 ||
-      properties.limits.maxDescriptorSetStorageBuffers < 8 ||
+  if (properties.limits.maxPerStageDescriptorStorageBuffers < kStorageBufferCount ||
+      properties.limits.maxDescriptorSetStorageBuffers < kStorageBufferCount ||
       properties.limits.maxPerStageDescriptorStorageImages < 2 ||
       properties.limits.maxDescriptorSetStorageImages < 2 ||
-      properties.limits.maxPerStageDescriptorUniformBuffers < 6 ||
-      properties.limits.maxDescriptorSetUniformBuffers < 6 ||
-      properties.limits.maxPerStageDescriptorSampledImages < 11 ||
-      properties.limits.maxDescriptorSetSampledImages < 11)
+      properties.limits.maxPerStageDescriptorUniformBuffers < kUniformBufferCount ||
+      properties.limits.maxDescriptorSetUniformBuffers < kUniformBufferCount ||
+      properties.limits.maxPerStageDescriptorSampledImages < kSampledImageCount ||
+      properties.limits.maxDescriptorSetSampledImages < kSampledImageCount)
     throw std::runtime_error("OpenVDB volume/transparency rendering requires 8 storage buffers, 2 storage images, 6 uniform buffers and 11 sampled images per compute stage");
   initializeTransparencyFallback();
   VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -536,7 +559,11 @@ void OpenVdbVolumeRenderer::initialize(
   sampler.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
   if (createOwnedSampler(device, &sampler, nullptr, &sampler_) != VK_SUCCESS)
     throw std::runtime_error("Failed to create OpenVDB volume sampler");
-  const std::vector<VkDescriptorSetLayoutBinding> bindings{
+  const bool multisample = device_->enabledFeatures().sampleRateShading &&
+      properties.limits.standardSampleLocations &&
+      properties.limits.maxPerStageDescriptorSampledImages >= kSampledImageCount + 2 &&
+      properties.limits.maxDescriptorSetSampledImages >= kSampledImageCount + 2;
+  std::vector<VkDescriptorSetLayoutBinding> bindings{
       {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       {2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -556,10 +583,29 @@ void OpenVdbVolumeRenderer::initialize(
       {16, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       {17, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       {18, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+  if (multisample) {
+    bindings.push_back({19, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+    bindings.push_back({20, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+  }
   setLayout_ = pipelines_.createDescriptorSetLayout(bindings, std::vector<VkDescriptorBindingFlags>(bindings.size(), 0));
   layout_ = pipelines_.createPipelineLayout({setLayout_}, {{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VolumeConstants)}});
   pipeline_ = pipelines_.createComputePipeline(
       shaderRoot / "spv_shaders" / "openvdb_volume.comp.spv", layout_, "openvdb.volume");
+  if (multisample)
+    multisampleShader_ = shaderRoot / "spv_shaders" / "openvdb_volume_msaa.comp.spv";
+
+  const bool combinedFog = multisample &&
+      properties.limits.maxPerStageDescriptorStorageBuffers >= kStorageBufferCount + 1 &&
+      properties.limits.maxDescriptorSetStorageBuffers >= kStorageBufferCount + 1 &&
+      properties.limits.maxPerStageDescriptorUniformBuffers >= kUniformBufferCount + 1 &&
+      properties.limits.maxDescriptorSetUniformBuffers >= kUniformBufferCount + 1;
+  if (combinedFog) {
+    combinedFogSetLayout_ = pipelines_.createDescriptorSetLayout(
+        {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+         {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}}, {});
+    combinedFogLayout_ = pipelines_.createPipelineLayout({setLayout_, combinedFogSetLayout_},
+        {{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VolumeConstants)}});
+  }
 }
 
 void OpenVdbVolumeRenderer::initializeTransparencyFallback() {
@@ -668,7 +714,11 @@ void OpenVdbVolumeRenderer::prepare(
   const auto device = device_->device();
   if (descriptorPool_) destroyOwnedDescriptorPool(device, descriptorPool_, nullptr);
   descriptorPool_ = VK_NULL_HANDLE;
+  pipelines_.destroyDescriptorPool(combinedFogDescriptorPool_);
+  combinedFogDescriptorPool_ = VK_NULL_HANDLE;
+  combinedFogSets_.clear();
   sets_.clear();
+  multisampleViews_.clear();
   for (auto& buffer : mediumBuffers_) allocator_.destroyBuffer(buffer);
   mediumBuffers_.clear();
   const auto count = static_cast<uint32_t>(std::min(cameras.size(), lighting.size()));
@@ -681,12 +731,36 @@ void OpenVdbVolumeRenderer::prepare(
       shadows.shadowUbos().size() < count ||
       shadows.localShadowUbos().size() < count || !shadows.shadowAtlasArrayView() || !shadows.localShadowAtlasArrayView())
     throw std::runtime_error("Missing OpenVDB clipping, light or shadow resources");
+  // Avoid compiling the sample-aware ray marchers until a frame can use them.
+  // Keep the pipelines across resizes and live changes back to one sample.
+  const auto* firstFrame = frames.frame(0);
+  const bool preparesMultisample = !multisampleShader_.empty() && firstFrame && hasMultisampleVolumeViews(*firstFrame);
+  if (preparesMultisample) {
+    if (!multisamplePipeline_)
+      multisamplePipeline_ = pipelines_.createComputePipeline(multisampleShader_, layout_, "openvdb.volume-msaa");
+    if (!layeredSamplePipeline_)
+      layeredSamplePipeline_ = pipelines_.createComputePipeline(
+          multisampleShader_.parent_path() / "openvdb_volume_msaa_layers.comp.spv", layout_, "openvdb.volume-msaa-layers");
+  }
+  if (preparesMultisample && combinedFogLayout_) {
+    combinedFogDescriptorPool_ = pipelines_.createDescriptorPool(
+        {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, count}}, count);
+    const std::vector<VkDescriptorSetLayout> fogLayouts(count, combinedFogSetLayout_);
+    combinedFogSets_.resize(count);
+    const VkDescriptorSetAllocateInfo allocateFog{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = combinedFogDescriptorPool_,
+        .descriptorSetCount = count,
+        .pSetLayouts = fogLayouts.data()};
+    if (vkAllocateDescriptorSets(device, &allocateFog, combinedFogSets_.data()) != VK_SUCCESS)
+      throw std::runtime_error("Failed to allocate OpenVDB combined fog descriptors");
+  }
   const VkDescriptorPoolSize sizes[] = {
-      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 6 * count},
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kUniformBufferCount * count},
       {VK_DESCRIPTOR_TYPE_SAMPLER, count},
-      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, (2 * kMaxOpenVdbVolumes + 3) * count},
+      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, (kSampledImageCount + (multisampleShader_.empty() ? 0u : 2u)) * count},
       {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * count},
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (4 + kMaxOpenVdbVolumes) * count}};
+      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kStorageBufferCount * count}};
   VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
   pool.maxSets = count;
   pool.poolSizeCount = 5;
@@ -701,6 +775,8 @@ void OpenVdbVolumeRenderer::prepare(
   allocate.pSetLayouts = layouts.data();
   if (vkAllocateDescriptorSets(device, &allocate, sets_.data()) != VK_SUCCESS)
     throw std::runtime_error("Failed to allocate OpenVDB descriptors");
+  if (multisamplePipeline_ && layeredSamplePipeline_)
+    multisampleViews_.resize(count);
   mediumBuffers_.reserve(count);
   for (uint32_t index = 0; index < count; ++index) {
     const auto* frame = frames.frame(index);
@@ -726,10 +802,16 @@ void OpenVdbVolumeRenderer::prepare(
         {VK_NULL_HANDLE, frame->sceneColor.view, VK_IMAGE_LAYOUT_GENERAL},
         {VK_NULL_HANDLE, shadows.shadowAtlasArrayView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {VK_NULL_HANDLE, shadows.localShadowAtlasArrayView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {VK_NULL_HANDLE, frame->oitHeadPointers.view ? frame->oitHeadPointers.view : dummyOitHeadView_, VK_IMAGE_LAYOUT_GENERAL}};
-    const uint32_t bindings[] = {0, 1, 2, 4, 5, 6, 7, 9, 10, 11, 12, 13, 15, 16, 17, 18};
-    VkWriteDescriptorSet writes[16]{};
-    for (uint32_t i = 0; i < 16; ++i) {
+        {VK_NULL_HANDLE, frame->oitHeadPointers.view ? frame->oitHeadPointers.view : dummyOitHeadView_, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, frame->depthSamplingViewMsaa, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+        {VK_NULL_HANDLE, frame->sceneColorMsaa.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    const bool multisample = !multisampleViews_.empty() && hasMultisampleVolumeViews(*frame);
+    if (multisample)
+      multisampleViews_[index] = {frame->depthSamplingViewMsaa, frame->sceneColorMsaa.view};
+    const uint32_t bindings[] = {0, 1, 2, 4, 5, 6, 7, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20};
+    const uint32_t bindingCount = static_cast<uint32_t>(std::size(bindings)) - (multisample ? 0u : 2u);
+    VkWriteDescriptorSet writes[std::size(bindings)]{};
+    for (uint32_t i = 0; i < bindingCount; ++i) {
       auto& write = writes[i];
       const auto binding = bindings[i];
       write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -759,11 +841,30 @@ void OpenVdbVolumeRenderer::prepare(
       case 16: write.pImageInfo = &images[5]; break;
       case 17: write.pBufferInfo = &buffers[8]; break;
       case 18: write.pBufferInfo = &buffers[9]; break;
+      case 19: write.pImageInfo = &images[6]; break;
+      case 20: write.pImageInfo = &images[7]; break;
       }
     }
-    vkUpdateDescriptorSets(device, 16, writes, 0, nullptr);
+    vkUpdateDescriptorSets(device, bindingCount, writes, 0, nullptr);
   }
   updateTextureDescriptors();
+}
+
+void OpenVdbVolumeRenderer::prepareCombinedFogPipelines() {
+  if (!combinedFogLayout_ || combinedFogSets_.empty() || (combinedFogPipeline_ && layeredCombinedFogPipeline_))
+    return;
+  try {
+    combinedFogPipeline_ = pipelines_.createComputePipeline(
+        multisampleShader_.parent_path() / "openvdb_volume_msaa_fog.comp.spv",
+        combinedFogLayout_, "openvdb.volume-msaa-fog");
+    layeredCombinedFogPipeline_ = pipelines_.createComputePipeline(
+        multisampleShader_.parent_path() / "openvdb_volume_msaa_fog_layers.comp.spv",
+        combinedFogLayout_, "openvdb.volume-msaa-fog-layers");
+  } catch (const std::exception& error) {
+    pipelines_.destroyPipeline(combinedFogPipeline_);
+    pipelines_.destroyPipeline(layeredCombinedFogPipeline_);
+    log::ContainerLogger::instance().renderer()->warn("Combined OpenVDB and volumetric fog unavailable: {}", error.what());
+  }
 }
 
 bool OpenVdbVolumeRenderer::hasEnabledMedia() const noexcept {
@@ -775,7 +876,7 @@ bool OpenVdbVolumeRenderer::hasEnabledMedia() const noexcept {
 }
 
 bool OpenVdbVolumeRenderer::records(const FrameRecordParams& frame) const noexcept {
-  if (!pipeline_ || !hasEnabledMedia() ||
+  if (!pipeline_ || !hasEnabledMedia() || capturesRawScreenReflectionDiagnostic(frame) ||
       frame.runtime.imageIndex >= sets_.size() || frame.runtime.imageIndex >= mediumBuffers_.size() ||
       (frame.debug.displayMode != 0 && frame.debug.displayMode != 8 &&
        (frame.debug.displayMode < 100 || frame.debug.displayMode > 104))) return false;
@@ -783,9 +884,49 @@ bool OpenVdbVolumeRenderer::records(const FrameRecordParams& frame) const noexce
   return color && color->image && color->extent.width && color->extent.height;
 }
 
+bool OpenVdbVolumeRenderer::supportsMultisampleComposite(const FrameRecordParams& frame) const noexcept {
+  if (!multisamplePipeline_ || !layeredSamplePipeline_ || !records(frame) ||
+      frame.runtime.imageIndex >= multisampleViews_.size())
+    return false;
+  const auto& views = multisampleViews_[frame.runtime.imageIndex];
+  const auto technique = frame.runtime.activeTechnique;
+  const auto* resolved = frame.imageBinding(technique, "scene-color");
+  const auto* color = frame.imageBinding(technique, "scene-color-msaa");
+  const auto* depth = frame.imageBinding(technique, "scene-depth-msaa");
+  const auto matches = [resolved](const FrameImageBinding* image, VkImageView view) {
+    return image && image->image && view && image->view == view &&
+        (image->usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+        image->extent.width == resolved->extent.width && image->extent.height == resolved->extent.height;
+  };
+  return matches(color, views.color) && matches(depth, views.depth) &&
+      color->format == resolved->format && color->samples == depth->samples &&
+      (kStandardMultisampleCounts & color->samples);
+}
+
+bool OpenVdbVolumeRenderer::supportsCombinedFog(const FrameRecordParams& frame) const noexcept {
+  return combinedFogPipeline_ && layeredCombinedFogPipeline_ &&
+      frame.runtime.imageIndex < combinedFogSets_.size() && combinedFogSets_[frame.runtime.imageIndex] &&
+      supportsMultisampleComposite(frame);
+}
+
 void OpenVdbVolumeRenderer::record(VkCommandBuffer cmd, const FrameRecordParams& frame,
                                   bool transparentOitActive) const {
   if (!records(frame)) return;
+  const auto sampleColor = oitSampleColor(frame);
+  const bool multisample = sampleColor.view != VK_NULL_HANDLE;
+  const bool attachmentSamples = multisample && !sampleColor.layered;
+  const auto* fogPass = frame.services.volumetricFogPass;
+  const auto* graph = frame.services.renderGraph;
+  const bool combinedFog = graph && graph->isPassActive(RenderPassId::VolumetricFogPrepare);
+  FogFroxelBinding fog{};
+  if (combinedFog) {
+    if (!multisample || !fogPass || !supportsCombinedFog(frame))
+      throw std::logic_error("Combined OpenVDB and volumetric fog requires prepared MSAA composition");
+    fog = fogPass->preparedFroxels(frame);
+    if (!fog.parameters.buffer || !fog.coefficients.buffer || fog.parameters.range != kFogFrameDataBytes ||
+        fog.coefficients.range < sizeof(glm::vec4))
+      throw std::logic_error("VolumetricFogPrepare did not publish froxels for combined OpenVDB composition");
+  }
   // OIT pool growth can replace storage. Refresh the retired current frame's
   // descriptors from live bindings rather than borrowing initial pool handles.
   const auto* oitHeads = frame.imageBinding(frame.runtime.activeTechnique, "oit-head-pointers");
@@ -794,29 +935,31 @@ void OpenVdbVolumeRenderer::record(VkCommandBuffer cmd, const FrameRecordParams&
   const bool oitAvailable = oitHeads && oitHeads->image && oitHeads->view &&
                             oitNodes && oitNodes->buffer && oitNodes->size >= sizeof(OitNode) &&
                             oitMetadata && oitMetadata->buffer && oitMetadata->size >= sizeof(OitMetadata);
-  // Overview also reads the original lists for its diagnostic panels. Bind
-  // valid dormant resources whenever the producer/consumer is inactive, since
-  // validation still checks statically-used image descriptor layouts.
-  const bool interleaveTransparency = transparentOitActive && oitAvailable && frame.debug.displayMode != 8;
+  // The single-sample shader consumes the list, so Overview interleaves only
+  // when the sample-aware shader can leave the diagnostic lists intact.
+  const bool interleaveTransparency = transparentOitActive && oitAvailable &&
+      (multisample || frame.debug.displayMode != 8);
   const VkDescriptorImageInfo headDescriptor{VK_NULL_HANDLE,
       interleaveTransparency ? oitHeads->view : dummyOitHeadView_, VK_IMAGE_LAYOUT_GENERAL};
   const VkDescriptorBufferInfo nodeDescriptor{
       interleaveTransparency ? oitNodes->buffer : dummySparseBuffer_.buffer, 0, VK_WHOLE_SIZE};
   const VkDescriptorBufferInfo metadataDescriptor{
       interleaveTransparency ? oitMetadata->buffer : dummySparseBuffer_.buffer, 0, sizeof(OitMetadata)};
-  VkWriteDescriptorSet oitWrites[3]{};
-  for (uint32_t index = 0; index < 3; ++index) {
-    auto& write = oitWrites[index];
-    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    write.dstSet = sets_[frame.runtime.imageIndex];
-    write.dstBinding = 16 + index;
-    write.descriptorCount = 1;
-    write.descriptorType = index == 0 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE :
-                           index == 1 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    if (index == 0) write.pImageInfo = &headDescriptor;
-    else write.pBufferInfo = index == 1 ? &nodeDescriptor : &metadataDescriptor;
-  }
-  vkUpdateDescriptorSets(device_->device(), 3, oitWrites, 0, nullptr);
+  const VkDescriptorSet set = sets_[frame.runtime.imageIndex];
+  const VkDescriptorImageInfo sampleColorDescriptor{
+      VK_NULL_HANDLE, sampleColor.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  const std::array<VkWriteDescriptorSet, 4> writes{{
+      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 16, 0, 1,
+       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &headDescriptor, nullptr, nullptr},
+      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 17, 0, 1,
+       VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &nodeDescriptor, nullptr},
+      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 18, 0, 1,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &metadataDescriptor, nullptr},
+      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 20, 0, 1,
+       VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &sampleColorDescriptor, nullptr, nullptr}}};
+  // Binding 20 can switch from the reflected layers to the original samples
+  // when reflections are disabled while keeping the same frame resources.
+  vkUpdateDescriptorSets(device_->device(), multisample ? 4u : 3u, writes.data(), 0, nullptr);
   std::array<OpenVdbMediumGpuData, kMaxOpenVdbVolumes> media{};
   float stepSize = std::numeric_limits<float>::max();
   std::array<float, 3> activeMinimum{}, activeMaximum{};
@@ -875,6 +1018,11 @@ void OpenVdbVolumeRenderer::record(VkCommandBuffer cmd, const FrameRecordParams&
   dependency.memoryBarrierCount = 1;
   dependency.pMemoryBarriers = &depthDependency;
   vkCmdPipelineBarrier2(cmd, &dependency);
+  if (attachmentSamples)
+    imageBarrier(cmd, sampleColor.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
   const auto* clip = frame.pushConstants.bindless;
   const uint32_t flags = volumeCount() | (clip && clip->sectionPlaneEnabled ? 256u : 0u) |
                          (interleaveTransparency ? 512u : 0u);
@@ -883,12 +1031,35 @@ void OpenVdbVolumeRenderer::record(VkCommandBuffer cmd, const FrameRecordParams&
       {activeMaximum[0], activeMaximum[1], activeMaximum[2], 0.0f},
       {color->extent.width, color->extent.height, frame.camera.orthographic ? 1u : 0u, flags},
       clip ? clip->sectionPlane : glm::vec4(0.0f)};
-  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
-  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1,
-                          &sets_[frame.runtime.imageIndex], 0, nullptr);
-  vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
+  VkPipeline pipeline = pipeline_;
+  if (multisample)
+    pipeline = sampleColor.layered ? layeredSamplePipeline_ : multisamplePipeline_;
+  VkPipelineLayout layout = layout_;
+  std::array<VkDescriptorSet, 2> descriptorSets{set, VK_NULL_HANDLE};
+  if (combinedFog) {
+    const VkDescriptorSet fogSet = combinedFogSets_[frame.runtime.imageIndex];
+    const std::array<VkWriteDescriptorSet, 2> fogWrites{{
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fogSet, 0, 0, 1,
+         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &fog.coefficients, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fogSet, 1, 0, 1,
+         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &fog.parameters, nullptr}}};
+    vkUpdateDescriptorSets(device_->device(), static_cast<uint32_t>(fogWrites.size()),
+                           fogWrites.data(), 0, nullptr);
+    pipeline = sampleColor.layered ? layeredCombinedFogPipeline_ : combinedFogPipeline_;
+    layout = combinedFogLayout_;
+    descriptorSets[1] = fogSet;
+  }
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, combinedFog ? 2u : 1u,
+                          descriptorSets.data(), 0, nullptr);
+  vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), &constants);
   vkCmdDispatch(cmd, (color->extent.width + 7) / 8, (color->extent.height + 7) / 8, 1);
-  if (interleaveTransparency) {
+  if (attachmentSamples) {
+    imageBarrier(cmd, sampleColor.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+  } else if (!multisample && interleaveTransparency) {
     VkMemoryBarrier2 consumed{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     consumed.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     consumed.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;

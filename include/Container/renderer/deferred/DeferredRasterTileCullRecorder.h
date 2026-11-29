@@ -11,6 +11,7 @@ struct DeferredRasterTileCullRecordInputs {
   const LightingManager *lightingManager{nullptr};
   uint32_t imageIndex{};
   DeferredRasterTileCullPlan plan{};
+  VkImageView multisampleDepth{VK_NULL_HANDLE};
 };
 
 [[nodiscard]] bool recordDeferredRasterTileCullCommands(

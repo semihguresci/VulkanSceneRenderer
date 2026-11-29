@@ -6,6 +6,18 @@
 
 namespace container::renderer {
 
+[[nodiscard]] inline VkPipeline deferredRasterMultisampleDirectionalPipeline(const FrameRecordParams& p) {
+  constexpr auto technique = RenderTechniqueId::DeferredRaster;
+  const auto pipeline = p.pipelineHandle(technique, "deferred-directional-msaa");
+  return pipeline ? pipeline : p.pipelineHandle(technique, "deferred-directional-msaa-no-ddgi");
+}
+
+[[nodiscard]] inline VkPipeline deferredRasterMultisampleTiledPipeline(const FrameRecordParams& p) {
+  constexpr auto technique = RenderTechniqueId::DeferredRaster;
+  const auto pipeline = p.pipelineHandle(technique, "deferred-tiled-msaa");
+  return pipeline ? pipeline : p.pipelineHandle(technique, "deferred-tiled-msaa-no-ddgi");
+}
+
 enum class DeferredRasterPipelineId {
   DepthPrepass,
   DepthPrepassFrontCull,

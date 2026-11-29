@@ -6,6 +6,7 @@
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/deferred/DeferredRasterDebugOverlayRecorder.h"
 #include "Container/renderer/deferred/DeferredRasterLighting.h"
+#include "Container/renderer/effects/OitManager.h"
 #include "Container/renderer/forward/ForwardRasterPipelineBridge.h"
 #include "Container/renderer/forward/ForwardRasterResourceBridge.h"
 #include "Container/renderer/scene/SceneViewport.h"
@@ -13,6 +14,7 @@
 #include <glm/gtc/color_space.hpp>
 
 #include <algorithm>
+#include <array>
 
 namespace container::renderer {
 
@@ -33,6 +35,58 @@ namespace {
          !reflectionDiagnostic;
 }
 
+[[nodiscard]] bool transparencyDiagnostic(ui::GBufferViewMode mode) {
+  return mode == ui::GBufferViewMode::Transparency || mode == ui::GBufferViewMode::Revealage;
+}
+
+[[nodiscard]] bool bimMultisampleGatherReady(const FrameRecordParams &p, VkDescriptorSet oitSet) {
+  const auto technique = p.runtime.activeTechnique;
+  return p.pushConstants.wireframe && !p.debug.fullWireframe() && oitSet != VK_NULL_HANDLE &&
+         (technique == RenderTechniqueId::ForwardRaster || technique == RenderTechniqueId::DeferredRaster) &&
+         p.pipelineLayout(RenderTechniqueId::ForwardRaster, kBimNativeOitLayout) != VK_NULL_HANDLE;
+}
+
+[[nodiscard]] std::array<VkPipeline, 2>
+rasterWireframeOitPipelines(const FrameRecordParams &p, bool depthTest, bool multisample) {
+  if (multisample) {
+    const auto technique = p.runtime.activeTechnique;
+    return {p.pipelineHandle(technique, depthTest ? kBimDepthWireframeOitMsaaPipeline
+                                                 : kBimNoDepthWireframeOitMsaaPipeline),
+            p.pipelineHandle(technique, depthTest ? kBimDepthWireframeOitMsaaFrontCullPipeline
+                                                 : kBimNoDepthWireframeOitMsaaFrontCullPipeline)};
+  }
+
+  return {p.pipelineHandle(RenderTechniqueId::ForwardRaster,
+                           depthTest ? kBimDepthWireframeOitPipeline : kBimNoDepthWireframeOitPipeline),
+          p.pipelineHandle(RenderTechniqueId::ForwardRaster,
+                           depthTest ? kBimDepthWireframeOitFrontCullPipeline : kBimNoDepthWireframeOitFrontCullPipeline)};
+}
+
+[[nodiscard]] bool hasWireframeTriangleDraws(const FrameDrawLists &draws) {
+  return hasDrawCommands(draws.opaqueSingleSidedDrawCommands) ||
+         hasDrawCommands(draws.opaqueWindingFlippedDrawCommands) ||
+         hasDrawCommands(draws.opaqueDoubleSidedDrawCommands) ||
+         hasDrawCommands(draws.transparentSingleSidedDrawCommands) ||
+         hasDrawCommands(draws.transparentWindingFlippedDrawCommands) ||
+         hasDrawCommands(draws.transparentDoubleSidedDrawCommands);
+}
+
+template <typename HasDraws>
+[[nodiscard]] bool hasRasterOverlayDraws(const FrameRecordParams &p, HasDraws hasDraws) {
+  const auto technique = p.runtime.activeTechnique;
+  const auto geometryReady = [&](const char *set, const FrameSceneGeometry &geometry) {
+    return p.descriptorSet(technique, set) && geometry.vertexSlice.buffer && geometry.indexSlice.buffer &&
+           (technique != RenderTechniqueId::ForwardRaster || p.pushConstants.bindless);
+  };
+  return (geometryReady("scene-descriptor-set", p.scene) && hasDraws(p.draws)) ||
+         (geometryReady("bim-scene-descriptor-set", p.bim.scene) &&
+          (hasDraws(p.bim.draws) || hasDraws(p.bim.pointDraws) || hasDraws(p.bim.curveDraws)));
+}
+
+[[nodiscard]] bool drawsNormalValidationFill(const container::gpu::NormalValidationSettings &settings) {
+  return settings.showFaceFill && settings.faceAlpha > 0.001f;
+}
+
 [[nodiscard]] bool presentsBimXrayClash(const FrameRecordParams &p) {
   const auto technique = p.runtime.activeTechnique;
   const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
@@ -43,12 +97,48 @@ namespace {
          hasDrawCommands(p.bim.coordinationClashMarkerDrawCommands);
 }
 
-[[nodiscard]] bool presentsBimMeshSelection(const FrameRecordParams &p) {
+[[nodiscard]] bool meshSelectionPresentationView(const FrameRecordParams &p) {
   const auto technique = p.runtime.activeTechnique;
   const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
   return (technique == RenderTechniqueId::ForwardRaster || technique == RenderTechniqueId::DeferredRaster) &&
          (mode == ui::GBufferViewMode::Lit || mode == ui::GBufferViewMode::Overview) &&
-         !p.screenshot.sceneLinear && hasDrawCommands(p.bim.draws.selectedDrawCommands);
+         !p.screenshot.sceneLinear;
+}
+
+[[nodiscard]] bool meshSelectionPresentationReady(const FrameRecordParams &p) {
+  if (!meshSelectionPresentationView(p) || !p.pushConstants.wireframe || !p.postProcess.renderPass)
+    return false;
+
+  const auto *graph = p.services.renderGraph;
+  const auto *postProcess = graph ? graph->findPass(RenderPassId::PostProcess) : nullptr;
+  const auto *targets = p.swapchain.swapChainFramebuffers;
+  if (!postProcess || !postProcess->enabled || !targets || p.runtime.imageIndex >= targets->size())
+    return false;
+
+  constexpr auto forward = RenderTechniqueId::ForwardRaster;
+  const auto technique = p.runtime.activeTechnique;
+  const auto *target = (*targets)[p.runtime.imageIndex];
+  const auto *mask = p.imageBinding(forward, kBimSelectionStrokeImage);
+  return target && target->width > 0u && target->height > 0u &&
+         mask && mask->image && mask->view &&
+         mask->extent.width == target->width && mask->extent.height == target->height &&
+         p.pipelineLayout(technique, "wireframe") && p.pipelineLayout(technique, "post-process") &&
+         p.pipelineHandle(technique, "post-process") && p.descriptorSet(technique, "post-process-descriptor-set") &&
+         p.descriptorSet(technique, "oit-descriptor-set") &&
+         p.pipelineHandle(forward, kBimSelectionClearSilhouettePipeline) &&
+         p.pipelineHandle(forward, kBimSelectionExpandSilhouettePipeline) &&
+         p.pipelineHandle(forward, kBimSelectionDisplayPipeline);
+}
+
+[[nodiscard]] bool hasSelectedMeshGeometry(const FrameRecordParams &p, bool bim) {
+  const auto &geometry = bim ? p.bim.scene : p.scene;
+  const auto &draws = bim ? p.bim.draws : p.draws;
+  return hasDrawCommands(draws.selectedDrawCommands) && geometry.vertexSlice.buffer && geometry.indexSlice.buffer &&
+         p.descriptorSet(p.runtime.activeTechnique, bim ? "bim-scene-descriptor-set" : "scene-descriptor-set");
+}
+
+[[nodiscard]] bool presentsBimMeshSelection(const FrameRecordParams &p) {
+  return hasSelectedMeshGeometry(p, true) && meshSelectionPresentationReady(p);
 }
 
 BimLightingOverlayGeometryBinding overlayGeometry(
@@ -57,6 +147,22 @@ BimLightingOverlayGeometryBinding overlayGeometry(
           .vertexSlice = scene.vertexSlice,
           .indexSlice = scene.indexSlice,
           .indexType = scene.indexType};
+}
+
+[[nodiscard]] bool recordDepthSortedOverlay(
+    VkCommandBuffer cmd, BimPrimitivePassRecordInputs inputs,
+    const BimLightingOverlayFrameStyleState &style,
+    const std::vector<DrawCommand> *commands) {
+  const BimPrimitivePassPlan plan{
+      .active = true,
+      .depthTest = true,
+      .opacity = sanitizeBimLightingOverlayOpacity(style.opacity),
+      .primitiveSize = sanitizeBimLightingOverlayLineWidth(style.lineWidth),
+      .cpuDrawSources = {commands}};
+  inputs.plan = &plan;
+  inputs.geometryReady = true;
+  inputs.color = style.color;
+  return recordBimPrimitivePassCommands(cmd, inputs);
 }
 
 BimPrimitivePassDrawLists primitiveDrawLists(const FrameDrawLists &draws) {
@@ -317,6 +423,83 @@ bool drawSelectionOutline(VkCommandBuffer cmd,
   return true;
 }
 
+struct BimDepthOverlayAvailability {
+  bool multisampleDraws{false};
+  bool needsSingleSample{false};
+};
+
+struct NativeHighlightRoute {
+  BimLightingOverlayDrawPlan BimLightingOverlayPlan::* plan;
+  FrameDrawLists FrameBimResources::* draws;
+  bool selection;
+  const char *pipeline;
+  const char *multisamplePipeline;
+};
+
+constexpr std::array kNativeHighlightRoutes{
+    NativeHighlightRoute{&BimLightingOverlayPlan::nativePointHover, &FrameBimResources::nativePointDraws,
+                         false, kBimPointHighlightOitPipeline, kBimPointHighlightOitMsaaPipeline},
+    NativeHighlightRoute{&BimLightingOverlayPlan::nativeCurveHover, &FrameBimResources::nativeCurveDraws,
+                         false, kBimFloorPlanOitPipeline, kBimFloorPlanOitMsaaPipeline},
+    NativeHighlightRoute{&BimLightingOverlayPlan::nativeCurveStrokeHover, &FrameBimResources::nativeCurveStrokeDraws,
+                         false, kBimCurveStrokeHighlightOitPipeline, kBimCurveStrokeHighlightOitMsaaPipeline},
+    NativeHighlightRoute{&BimLightingOverlayPlan::nativePointSelection, &FrameBimResources::nativePointDraws,
+                         true, kBimPointSelectionOitPipeline, kBimPointSelectionOitMsaaPipeline},
+    NativeHighlightRoute{&BimLightingOverlayPlan::nativeCurveSelection, &FrameBimResources::nativeCurveDraws,
+                         true, kBimCurveSelectionOitPipeline, kBimCurveSelectionOitMsaaPipeline},
+    NativeHighlightRoute{&BimLightingOverlayPlan::nativeCurveStrokeSelection, &FrameBimResources::nativeCurveStrokeDraws,
+                         true, kBimCurveStrokeSelectionOitPipeline, kBimCurveStrokeSelectionOitMsaaPipeline},
+};
+
+BimDepthOverlayAvailability bimDepthOverlayAvailability(const FrameRecordParams &p,
+                                                         bool allowMultisample) {
+  BimDepthOverlayAvailability result{};
+  const auto technique = p.runtime.activeTechnique;
+  const auto &bim = p.bim;
+  const auto &markers = bim.coordinationMarkers;
+  const auto displayMode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
+  const auto bimSet = p.descriptorSet(technique, "bim-scene-descriptor-set");
+  const auto oitSet = p.descriptorSet(technique, "oit-descriptor-set");
+  const bool canMultisample = allowMultisample && bimMultisampleGatherReady(p, oitSet) &&
+      canSortRasterDisplayOverlays(p, oitSet);
+  const auto add = [&](bool active, bool depthTest, const FrameSceneGeometry &geometry,
+                       VkDescriptorSet geometrySet, const char *pipeline,
+                       const char *additionalPipeline = nullptr) {
+    if (!active)
+      return;
+    const bool supported = canMultisample && depthTest && geometrySet != VK_NULL_HANDLE &&
+        geometry.vertexSlice.buffer != VK_NULL_HANDLE && geometry.indexSlice.buffer != VK_NULL_HANDLE &&
+        p.pipelineHandle(technique, pipeline) != VK_NULL_HANDLE &&
+        (!additionalPipeline || p.pipelineHandle(technique, additionalPipeline) != VK_NULL_HANDLE);
+    result.multisampleDraws |= supported;
+    result.needsSingleSample |= !supported;
+  };
+
+  const auto cap = sectionClipCapStyle(bim, p.debug.lineListWideLinesSupported);
+  add(cap.enabled && bim.sectionClipCapGeometry.valid(), true, bim.sectionClipCapGeometry.scene, bimSet,
+      kBimSectionCapFillOitMsaaPipeline, kBimSectionCapHatchOitMsaaPipeline);
+  add(bim.floorPlan.enabled && hasDrawCommands(bim.floorPlanDrawCommands) &&
+          !bimFloorPlanUsesPresentationOverlay(technique, displayMode, bim.floorPlan.depthTest),
+      bim.floorPlan.depthTest, bim.scene, bimSet, kBimFloorPlanOitMsaaPipeline);
+  add(markers.issueMarkersEnabled && hasDrawCommands(bim.coordinationIssueMarkerDrawCommands),
+      markers.depthTest, bim.coordinationMarkerScene, bimSet, kBimIssueMarkerOitMsaaPipeline);
+  add(markers.clashMarkersEnabled && !presentsBimXrayClash(p) &&
+          hasDrawCommands(bim.coordinationClashMarkerDrawCommands),
+      markers.depthTest && markers.clashDepthTest, bim.coordinationMarkerScene, bimSet,
+      kBimIssueMarkerOitMsaaPipeline);
+  add(bim.sectionPlaneVisual.enabled && hasDrawCommands(bim.sectionPlaneVisualDrawCommands),
+      bim.sectionPlaneVisual.depthTest, bim.sectionPlaneVisualScene, bimSet, kBimDepthWireframeOitMsaaPipeline);
+  add(hasDrawCommands(bim.draws.hoveredDrawCommands), true, bim.scene, bimSet, kBimIssueMarkerOitMsaaPipeline);
+  add(!transparencyDiagnostic(displayMode) && hasDrawCommands(p.draws.hoveredDrawCommands), true, p.scene,
+      p.descriptorSet(technique, "scene-descriptor-set"), kBimDepthWireframeOitMsaaPipeline);
+  for (const auto &route : kNativeHighlightRoutes) {
+    const auto &draws = bim.*route.draws;
+    const auto *commands = route.selection ? draws.selectedDrawCommands : draws.hoveredDrawCommands;
+    add(hasDrawCommands(commands), true, bim.scene, bimSet, route.multisamplePipeline);
+  }
+  return result;
+}
+
 } // namespace
 
 BimLightingOverlayInputs buildBimLightingOverlayFramePlanInputs(
@@ -466,26 +649,14 @@ bool recordBimLightingOverlayFrameCommands(
       cmd, inputs, buildBimLightingOverlayFramePlan(inputs));
 }
 
-bool hasBimRasterDisplayOverlays(const FrameRecordParams &p) {
+bool hasBimRasterDisplayOverlays(const FrameRecordParams &p, bool omitSupportedMultisampleOverlays) {
   if (p.screenshot.sceneLinear || !p.pushConstants.wireframe)
     return false;
 
+  if (bimDepthOverlayAvailability(p, omitSupportedMultisampleOverlays).needsSingleSample)
+    return true;
+
   const auto &bim = p.bim;
-  const auto cap = sectionClipCapStyle(bim, p.debug.lineListWideLinesSupported);
-  if (cap.enabled && bim.sectionClipCapGeometry.valid())
-    return true;
-
-  const auto displayMode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
-  if ((bim.floorPlan.enabled && hasDrawCommands(bim.floorPlanDrawCommands) &&
-       !bimFloorPlanUsesPresentationOverlay(p.runtime.activeTechnique, displayMode, bim.floorPlan.depthTest)) ||
-      (bim.coordinationMarkers.issueMarkersEnabled &&
-       hasDrawCommands(bim.coordinationIssueMarkerDrawCommands)) ||
-      (bim.coordinationMarkers.clashMarkersEnabled &&
-       !presentsBimXrayClash(p) &&
-       hasDrawCommands(bim.coordinationClashMarkerDrawCommands)) ||
-      (bim.sectionPlaneVisual.enabled && hasDrawCommands(bim.sectionPlaneVisualDrawCommands)))
-    return true;
-
   const auto pointDraws = primitiveDrawLists(bim.pointDraws);
   const auto curveDraws = primitiveDrawLists(bim.curveDraws);
   const auto &points = bim.primitivePasses.pointCloud;
@@ -500,12 +671,14 @@ bool hasBimRasterDisplayOverlays(const FrameRecordParams &p) {
        hasBimPrimitivePassDrawCommands(curveDraws)))
     return true;
 
-  const std::array drawLists{&p.draws, &bim.draws, &bim.nativePointDraws,
-                             &bim.nativeCurveDraws, &bim.nativeCurveStrokeDraws};
-  return std::ranges::any_of(drawLists, [](const auto *draws) {
-    return hasDrawCommands(draws->hoveredDrawCommands) ||
-           hasDrawCommands(draws->selectedDrawCommands);
-  });
+  const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
+  if (!transparencyDiagnostic(mode) &&
+      ((hasDrawCommands(p.draws.selectedDrawCommands) &&
+        !(omitSupportedMultisampleOverlays && hasSelectedMeshGeometry(p, false) && meshSelectionPresentationReady(p))) ||
+       (hasDrawCommands(bim.draws.selectedDrawCommands) && !presentsBimMeshSelection(p))))
+    return true;
+
+  return false;
 }
 
 bool hasBimNativeOitDrawCommands(const FrameRecordParams &p) {
@@ -520,11 +693,63 @@ bool hasBimNativeOitDrawCommands(const FrameRecordParams &p) {
                                       primitiveDrawLists(bim.nativeCurveStrokeDraws));
 }
 
+bool hasBimNativeDrawsRequiringSingleSample(const FrameRecordParams &p, bool allowMultisample) {
+  const auto technique = p.runtime.activeTechnique;
+  const auto &bim = p.bim;
+  const auto &points = bim.primitivePasses.pointCloud;
+  const auto &curves = bim.primitivePasses.curves;
+  const bool canMultisample = allowMultisample &&
+      bimMultisampleGatherReady(p, p.descriptorSet(technique, "oit-descriptor-set")) &&
+      hasBimPrimitiveFramePassGeometry({.sceneDescriptorSet = p.descriptorSet(technique, "bim-scene-descriptor-set"),
+                                        .vertexSlice = bim.scene.vertexSlice, .indexSlice = bim.scene.indexSlice});
+  const auto needsFallback = [&](bool enabled, bool depthTest, const FrameDrawLists &draws, const char *pipeline) {
+    return enabled && hasBimPrimitivePassDrawCommands(primitiveDrawLists(draws)) &&
+        (!canMultisample || !depthTest || p.pipelineHandle(technique, pipeline) == VK_NULL_HANDLE);
+  };
+  return needsFallback(points.enabled, points.depthTest, bim.nativePointDraws, kBimNativePointOitMsaaPipeline) ||
+         needsFallback(curves.enabled, curves.depthTest, bim.nativeCurveDraws, kBimNativeCurveOitMsaaPipeline) ||
+         needsFallback(curves.enabled, curves.depthTest, bim.nativeCurveStrokeDraws, kBimNativeCurveStrokeOitMsaaPipeline);
+}
+
+bool hasMultisampleBimOverlayDraws(const FrameRecordParams &p) {
+  return p.pushConstants.wireframe && bimDepthOverlayAvailability(p, true).multisampleDraws;
+}
+
+void recordMultisampleBimOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
+                                 VkDescriptorSet oitSet,
+                                 const DebugOverlayRenderer &debugOverlay) {
+  if (cmd == VK_NULL_HANDLE || !bimMultisampleGatherReady(p, oitSet) ||
+      (!hasMultisampleBimOverlayDraws(p) && !hasBimNativeOitDrawCommands(p)))
+    return;
+
+  WireframePushConstants pushConstants = *p.pushConstants.wireframe;
+  if (p.pushConstants.bindless) {
+    pushConstants.sectionPlaneEnabled = p.pushConstants.bindless->sectionPlaneEnabled;
+    pushConstants.sectionPlane = p.pushConstants.bindless->sectionPlane;
+  }
+  const auto technique = p.runtime.activeTechnique;
+  const auto nativePipeline = [&](const char *hover, const char *selection) {
+    return choosePipeline(p.pipelineHandle(technique, hover), p.pipelineHandle(technique, selection));
+  };
+  recordBimRasterOverlays(cmd, p,
+      {.sceneDescriptorSet = p.descriptorSet(technique, "scene-descriptor-set"),
+       .bimDescriptorSet = p.descriptorSet(technique, "bim-scene-descriptor-set"),
+       .wireframeLayout = p.pipelineLayout(RenderTechniqueId::ForwardRaster, kBimNativeOitLayout),
+       .pipelines = {.bimPointCloudDepth = nativePipeline(kBimPointHighlightOitMsaaPipeline,
+                                                        kBimPointSelectionOitMsaaPipeline),
+                     .bimCurveDepth = nativePipeline(kBimFloorPlanOitMsaaPipeline, kBimCurveSelectionOitMsaaPipeline),
+                     .bimCurveStrokeDepth = nativePipeline(kBimCurveStrokeHighlightOitMsaaPipeline,
+                                                           kBimCurveStrokeSelectionOitMsaaPipeline)},
+       .wireframePushConstants = &pushConstants, .debugOverlay = &debugOverlay, .nativeOitSet = oitSet},
+      BimRasterOverlayPhase::MultisampleOit);
+}
+
 void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
                              const BimRasterOverlayRecordInputs &inputs,
                              BimRasterOverlayPhase phase) {
   const auto &bim = p.bim;
-  const bool display = !p.screenshot.sceneLinear && phase != BimRasterOverlayPhase::Native;
+  const bool multisample = phase == BimRasterOverlayPhase::MultisampleOit;
+  const bool display = !p.screenshot.sceneLinear && !multisample && phase != BimRasterOverlayPhase::Native;
   const bool native = phase != BimRasterOverlayPhase::Display;
   if (!display && !native)
     return;
@@ -539,14 +764,18 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
   const bool sortDisplayOverlays = oitLayout != VK_NULL_HANDLE &&
       canSortRasterDisplayOverlays(p, inputs.nativeOitSet) &&
       inputs.wireframePushConstants && inputs.debugOverlay;
+  const auto overlayPipeline = [&](const char *singleSampleName, const char *multisampleName) {
+    return multisample ? p.pipelineHandle(p.runtime.activeTechnique, multisampleName)
+                       : p.pipelineHandle(RenderTechniqueId::ForwardRaster, singleSampleName);
+  };
 
   const auto capStyle = sectionClipCapStyle(bim, lineListWideLinesSupported);
   if (capStyle.enabled) {
     const VkPipeline fillOit = sortDisplayOverlays
-        ? p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimSectionCapFillOitPipeline)
+        ? overlayPipeline(kBimSectionCapFillOitPipeline, kBimSectionCapFillOitMsaaPipeline)
         : VK_NULL_HANDLE;
     const VkPipeline hatchOit = sortDisplayOverlays
-        ? p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimSectionCapHatchOitPipeline)
+        ? overlayPipeline(kBimSectionCapHatchOitPipeline, kBimSectionCapHatchOitMsaaPipeline)
         : VK_NULL_HANDLE;
     const bool sortCap = fillOit != VK_NULL_HANDLE && hatchOit != VK_NULL_HANDLE;
     if (sortCap ? native : display) {
@@ -572,22 +801,21 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
       .indexSlice = bim.scene.indexSlice,
       .indexType = bim.scene.indexType};
   const auto recordPrimitive = [&](BimPrimitiveFramePassRecordInputs primitive,
-                                   const char *oitPipelineName) {
+                                   const char *oitPipelineName, const char *multisampleName) {
     primitive.geometry = primitiveGeometry;
     primitive.wireframeLayout = inputs.wireframeLayout;
     primitive.pushConstants = inputs.wireframePushConstants;
     primitive.debugOverlay = inputs.debugOverlay;
     primitive.bimManager = p.services.bimManager;
-    if (native && oitLayout != VK_NULL_HANDLE &&
-        hasDepthTestedNativePrimitive(primitive.style.enabled,
-                                      primitive.style.depthTest, primitive.nativeDraws)) {
-      const VkPipeline oitPipeline =
-          p.pipelineHandle(RenderTechniqueId::ForwardRaster, oitPipelineName);
-      if (oitPipeline != VK_NULL_HANDLE) {
-        primitive.pipelines.depth = oitPipeline;
-        primitive.wireframeLayout = oitLayout;
-        primitive.oitDescriptorSet = inputs.nativeOitSet;
-      }
+    const VkPipeline oitPipeline = native && oitLayout != VK_NULL_HANDLE &&
+        hasDepthTestedNativePrimitive(primitive.style.enabled, primitive.style.depthTest, primitive.nativeDraws)
+        ? overlayPipeline(oitPipelineName, multisampleName) : VK_NULL_HANDLE;
+    if (multisample && oitPipeline == VK_NULL_HANDLE)
+      return;
+    if (oitPipeline != VK_NULL_HANDLE) {
+      primitive.pipelines.depth = oitPipeline;
+      primitive.wireframeLayout = oitLayout;
+      primitive.oitDescriptorSet = inputs.nativeOitSet;
     }
     (void)recordBimPrimitiveFramePassCommands(cmd, primitive);
   };
@@ -597,11 +825,12 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
   const auto sortedOverlayPipeline = [&](const BimLightingOverlayFrameStyleState &style,
                                          const BimLightingOverlayGeometryBinding &geometry,
                                          const std::vector<DrawCommand> *commands,
-                                         const char *pipelineName) {
+                                         const char *pipelineName,
+                                         const char *multisampleName) {
     return sortDisplayOverlays && style.enabled && style.depthTest && hasDrawCommands(commands) &&
         geometry.descriptorSet != VK_NULL_HANDLE && geometry.vertexSlice.buffer != VK_NULL_HANDLE &&
         geometry.indexSlice.buffer != VK_NULL_HANDLE
-        ? p.pipelineHandle(RenderTechniqueId::ForwardRaster, pipelineName) : VK_NULL_HANDLE;
+        ? overlayPipeline(pipelineName, multisampleName) : VK_NULL_HANDLE;
   };
   const auto recordSortedOverlay = [&](VkPipeline pipeline,
                                        const BimLightingOverlayFrameStyleState &style,
@@ -613,14 +842,7 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
       return false;
     // Insert display fragments at their own depth. In Deferred, the same
     // eligibility check also suppresses drawing them after reflections.
-    const BimPrimitivePassPlan plan{
-        .active = true,
-        .opacity = sanitizeBimLightingOverlayOpacity(style.opacity),
-        .primitiveSize = sanitizeBimLightingOverlayLineWidth(style.lineWidth),
-        .cpuDrawSources = {commands}};
-    return recordBimPrimitivePassCommands(cmd, {
-        .plan = &plan,
-        .geometryReady = true,
+    return recordDepthSortedOverlay(cmd, {
         .depthPipeline = pipeline,
         .wireframeLayout = oitLayout,
         .sceneDescriptorSet = geometry.descriptorSet,
@@ -629,26 +851,28 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
         .indexType = geometry.indexType,
         .pushConstants = pushConstants ? pushConstants : inputs.wireframePushConstants,
         .debugOverlay = inputs.debugOverlay,
-        .color = style.color,
         .recordLineWidth = useRasterLineWidth,
         .wideLinesSupported = lineListWideLinesSupported,
-        .oitDescriptorSet = inputs.nativeOitSet});
+        .oitDescriptorSet = inputs.nativeOitSet}, style, commands);
   };
 
   BimLightingOverlayFrameStyleState floorPlanStyle{
-      .enabled = floorPlan.enabled, .depthTest = floorPlan.depthTest, .color = floorPlan.color,
+      .enabled = floorPlan.enabled,
+      .depthTest = floorPlan.depthTest, .color = floorPlan.color,
       .opacity = floorPlan.opacity, .lineWidth = floorPlan.lineWidth};
-  const auto floorPlanOit = sortedOverlayPipeline(
-      floorPlanStyle, bimGeometry, bim.floorPlanDrawCommands, kBimFloorPlanOitPipeline);
+  const auto floorPlanOit = sortedOverlayPipeline(floorPlanStyle, bimGeometry, bim.floorPlanDrawCommands,
+      kBimFloorPlanOitPipeline, kBimFloorPlanOitMsaaPipeline);
   if (recordSortedOverlay(floorPlanOit, floorPlanStyle, bimGeometry, bim.floorPlanDrawCommands, true) &&
       p.screenshot.bimFloorPlanRecording)
-    *p.screenshot.bimFloorPlanRecording = FrameBimFloorPlanRecording::Oit;
+    *p.screenshot.bimFloorPlanRecording = multisample ? FrameBimFloorPlanRecording::OitMsaa
+                                                     : FrameBimFloorPlanRecording::Oit;
 
   BimLightingOverlayFrameStyleState issueMarkerStyle{
       .enabled = markers.issueMarkersEnabled, .depthTest = markers.depthTest, .color = markers.issueColor,
       .opacity = markers.issueOpacity, .lineWidth = markers.issueLineWidth};
   const auto issueMarkerOit = sortedOverlayPipeline(
-      issueMarkerStyle, markerGeometry, bim.coordinationIssueMarkerDrawCommands, kBimIssueMarkerOitPipeline);
+      issueMarkerStyle, markerGeometry, bim.coordinationIssueMarkerDrawCommands,
+      kBimIssueMarkerOitPipeline, kBimIssueMarkerOitMsaaPipeline);
   recordSortedOverlay(issueMarkerOit, issueMarkerStyle, markerGeometry,
                       bim.coordinationIssueMarkerDrawCommands, false);
 
@@ -659,18 +883,27 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
       .opacity = markers.clashOpacity,
       .lineWidth = markers.clashLineWidth};
   const auto clashMarkerOit = sortedOverlayPipeline(
-      clashMarkerStyle, markerGeometry, bim.coordinationClashMarkerDrawCommands, kBimIssueMarkerOitPipeline);
+      clashMarkerStyle, markerGeometry, bim.coordinationClashMarkerDrawCommands,
+      kBimIssueMarkerOitPipeline, kBimIssueMarkerOitMsaaPipeline);
   recordSortedOverlay(clashMarkerOit, clashMarkerStyle, markerGeometry,
                       bim.coordinationClashMarkerDrawCommands, false);
 
   const auto *bimHoverDraws = bim.draws.hoveredDrawCommands;
-  const BimLightingOverlayFrameStyleState bimHoverStyle{
+  const BimLightingOverlayFrameStyleState meshHoverStyle{
       .enabled = true, .color = kHoverColor, .opacity = kMeshHoverOpacity,
       .lineWidth = rasterBimLightingOverlayLineWidth(kMeshHoverLineWidth,
                                                      p.debug.wireframeWideLinesSupported)};
   const auto bimHoverOit = sortedOverlayPipeline(
-      bimHoverStyle, bimGeometry, bimHoverDraws, kBimIssueMarkerOitPipeline);
-  recordSortedOverlay(bimHoverOit, bimHoverStyle, bimGeometry, bimHoverDraws, false);
+      meshHoverStyle, bimGeometry, bimHoverDraws, kBimIssueMarkerOitPipeline, kBimIssueMarkerOitMsaaPipeline);
+  recordSortedOverlay(bimHoverOit, meshHoverStyle, bimGeometry, bimHoverDraws, false);
+  if (multisample) {
+    const auto sceneGeometry = overlayGeometry(inputs.sceneDescriptorSet, p.scene);
+    const auto *sceneHoverDraws = p.draws.hoveredDrawCommands;
+    const auto sceneHoverOit = sortedOverlayPipeline(meshHoverStyle, sceneGeometry, sceneHoverDraws,
+        kBimDepthWireframeOitPipeline, kBimDepthWireframeOitMsaaPipeline);
+    recordSortedOverlay(sceneHoverOit, meshHoverStyle, sceneGeometry, sceneHoverDraws,
+                        p.debug.wireframeRasterModeSupported);
+  }
 
   const auto &points = bim.primitivePasses.pointCloud;
   const auto nativePointDraws = primitiveDrawLists(bim.nativePointDraws);
@@ -690,7 +923,7 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
          .nativeDraws = nativePointDraws,
          .pipelines = {.depth = inputs.pipelines.bimPointCloudDepth,
                        .noDepth = inputs.pointCloudNoDepth}},
-        kBimNativePointOitPipeline);
+        kBimNativePointOitPipeline, kBimNativePointOitMsaaPipeline);
   }
 
   const auto &curves = bim.primitivePasses.curves;
@@ -712,7 +945,7 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
          .nativeDraws = nativeCurveDraws,
          .pipelines = {.depth = inputs.pipelines.bimCurveDepth,
                        .noDepth = inputs.curveNoDepth}},
-        kBimNativeCurveOitPipeline);
+        kBimNativeCurveOitPipeline, kBimNativeCurveOitMsaaPipeline);
   }
 
   if (native) {
@@ -726,7 +959,7 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
          .nativeDraws = primitiveDrawLists(bim.nativeCurveStrokeDraws),
          .pipelines = {.depth = inputs.pipelines.bimCurveStrokeDepth,
                        .noDepth = inputs.curveStrokeNoDepth}},
-        kBimNativeCurveStrokeOitPipeline);
+        kBimNativeCurveStrokeOitPipeline, kBimNativeCurveStrokeOitMsaaPipeline);
   }
 
   if (!display && !sortDisplayOverlays) {
@@ -742,7 +975,8 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
       .enabled = plane.enabled, .depthTest = plane.depthTest, .color = plane.color,
       .opacity = plane.opacity, .lineWidth = plane.lineWidth};
   const VkPipeline planeOit = sortedOverlayPipeline(
-      planeStyle, planeGeometry, bim.sectionPlaneVisualDrawCommands, kBimDepthWireframeOitPipeline);
+      planeStyle, planeGeometry, bim.sectionPlaneVisualDrawCommands,
+      kBimDepthWireframeOitPipeline, kBimDepthWireframeOitMsaaPipeline);
   if (planeOit != VK_NULL_HANDLE) {
     WireframePushConstants planePush = *inputs.wireframePushConstants;
     planePush.sectionPlaneEnabled = 0u;
@@ -821,24 +1055,18 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
     .lineListWideLinesSupported = lineListWideLinesSupported};
   auto plan = buildBimLightingOverlayFramePlan(overlay);
   if (sortDisplayOverlays) {
-    const auto sortHighlight = [&](BimLightingOverlayDrawPlan &highlight,
-                                   const char *pipelineName) {
+    for (const auto &route : kNativeHighlightRoutes) {
+      auto &highlight = plan.*route.plan;
       const BimLightingOverlayFrameStyleState style{
           .enabled = highlight.active, .color = highlight.color,
           .opacity = highlight.opacity, .lineWidth = highlight.drawLineWidth};
       const auto pipeline = sortedOverlayPipeline(style, bimGeometry,
-                                                  highlight.commands, pipelineName);
+                                                  highlight.commands, route.pipeline, route.multisamplePipeline);
       recordSortedOverlay(pipeline, style, bimGeometry, highlight.commands,
                           highlight.rasterLineWidthApplies);
       if (pipeline != VK_NULL_HANDLE)
         highlight.active = false;
-    };
-    sortHighlight(plan.nativePointHover, kBimPointHighlightOitPipeline);
-    sortHighlight(plan.nativeCurveHover, kBimFloorPlanOitPipeline);
-    sortHighlight(plan.nativeCurveStrokeHover, kBimCurveStrokeHighlightOitPipeline);
-    sortHighlight(plan.nativePointSelection, kBimPointSelectionOitPipeline);
-    sortHighlight(plan.nativeCurveSelection, kBimCurveSelectionOitPipeline);
-    sortHighlight(plan.nativeCurveStrokeSelection, kBimCurveStrokeSelectionOitPipeline);
+    }
   }
   if (display) {
     bool floorPlanRecorded = false;
@@ -970,7 +1198,74 @@ bool presentsBimTechnicalLines(const FrameRecordParams &p) {
   return (technique == RenderTechniqueId::ForwardRaster || technique == RenderTechniqueId::DeferredRaster) &&
          (mode == ui::GBufferViewMode::Lit || mode == ui::GBufferViewMode::Overview) &&
          !p.screenshot.sceneLinear && style.enabled && !style.hiddenLineOverlay && !style.depthTestLines &&
-         p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimDisplayWireframePipeline) != VK_NULL_HANDLE;
+         p.pushConstants.wireframe && p.pipelineLayout(technique, "wireframe") != VK_NULL_HANDLE &&
+         p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimDisplayWireframePipeline) != VK_NULL_HANDLE &&
+         p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimDisplayWireframeFrontCullPipeline) != VK_NULL_HANDLE;
+}
+
+bool hasMultisampleRasterWireframeOverlayDraws(const FrameRecordParams &p) {
+  const auto &technical = p.bim.technicalElevation;
+  const auto &wireframe = p.debug.wireframe;
+  const bool requested = technical.enabled ? technical.depthTestLines
+      : wireframe.enabled && wireframe.mode == DeferredLightingWireframeMode::Overlay;
+  if (!requested)
+    return false;
+
+  const auto technique = p.runtime.activeTechnique;
+  const auto oitSet = p.descriptorSet(technique, "oit-descriptor-set");
+  if (!bimMultisampleGatherReady(p, oitSet) || !canSortRasterDisplayOverlays(p, oitSet))
+    return false;
+
+  const bool depthTest = technical.enabled ? technical.depthTestLines : wireframe.depthTest;
+  const auto [pipeline, frontCull] = rasterWireframeOitPipelines(p, depthTest, true);
+  // Both lighting recorders use the ordinary wireframe plan to select cull routes.
+  if (!pipeline || !frontCull || !p.pipelineHandle(technique, "wireframe-depth") ||
+      (!technical.enabled && !p.pipelineHandle(technique, "wireframe-no-depth")) ||
+      !p.pipelineHandle(technique, depthTest ? "wireframe-depth-front-cull" : "wireframe-no-depth-front-cull"))
+    return false;
+
+  return hasRasterOverlayDraws(p, hasWireframeTriangleDraws);
+}
+
+bool hasMultisampleRasterEditorDiagnosticDraws(const FrameRecordParams &p) {
+  const auto technique = p.runtime.activeTechnique;
+  const auto &normalValidation = p.debug.normalValidation;
+  const auto oitSet = p.descriptorSet(technique, "oit-descriptor-set");
+  if ((!p.debug.geometryOverlay && !normalValidation.enabled) || p.debug.fullWireframe() ||
+      (technique != RenderTechniqueId::ForwardRaster && technique != RenderTechniqueId::DeferredRaster) ||
+      (technique == RenderTechniqueId::ForwardRaster && !p.pushConstants.wireframe) ||
+      !canSortRasterDisplayOverlays(p, oitSet))
+    return false;
+
+  const auto pipelineReady = [&](const char *name) {
+    return p.pipelineHandle(technique, name) != VK_NULL_HANDLE;
+  };
+  const auto oitLayoutReady = [&](const char *name) {
+    return p.pipelineLayout(RenderTechniqueId::ForwardRaster, name) != VK_NULL_HANDLE;
+  };
+  if (p.debug.geometryOverlay &&
+      (!p.pushConstants.bindless || !pipelineReady("geometry-debug") ||
+       !pipelineReady(kGeometryDebugOitMsaa) || !oitLayoutReady(kGeometryDebugOit)))
+    return false;
+  if (normalValidation.enabled &&
+      (!p.pushConstants.surfaceNormal || !pipelineReady("normal-validation") ||
+       !pipelineReady("surface-normal-line") || !pipelineReady(kSurfaceNormalOitMsaa) ||
+       !oitLayoutReady(kSurfaceNormalOit)))
+    return false;
+  if (normalValidation.enabled && drawsNormalValidationFill(normalValidation)) {
+    constexpr std::array facePipelines{
+        "normal-validation-front-cull", "normal-validation-no-cull",
+        kNormalValidationOitMsaa, kNormalValidationOitMsaaFrontCull, kNormalValidationOitMsaaNoCull,
+        kNormalValidationMsaa, kNormalValidationMsaaFrontCull, kNormalValidationMsaaNoCull};
+    if (!p.pushConstants.normalValidation ||
+        !p.pipelineLayout(technique, "normal-validation") || !oitLayoutReady(kNormalValidationOit) ||
+        !std::ranges::all_of(facePipelines, pipelineReady))
+      return false;
+  }
+
+  return hasRasterOverlayDraws(p, [](const FrameDrawLists &draws) {
+    return hasDrawCommands(draws.opaqueDrawCommands) || hasDrawCommands(draws.transparentDrawCommands);
+  });
 }
 
 void recordRasterEditorDiagnostics(VkCommandBuffer cmd, const FrameRecordParams &p,
@@ -1027,22 +1322,58 @@ void recordRasterEditorDiagnostics(VkCommandBuffer cmd, const FrameRecordParams 
       cmd, sortNormalLines ? sorted : inputs, sortNormalLines ? oitSet : VK_NULL_HANDLE);
 }
 
+void recordMultisampleRasterEditorDiagnostics(
+    VkCommandBuffer cmd, const FrameRecordParams &p,
+    const DeferredDebugOverlayRecordInputs &inputs, VkDescriptorSet oitSet) {
+  if (!inputs.plan || !canSortRasterDisplayOverlays(p, oitSet))
+    return;
+
+  const auto pipeline = [&p](const char *name) {
+    return p.pipelineHandle(p.runtime.activeTechnique, name);
+  };
+  const auto oitLayout = [&p](const char *name) {
+    return p.pipelineLayout(RenderTechniqueId::ForwardRaster, name);
+  };
+  auto multisample = inputs;
+  if (inputs.plan->geometryOverlaySourceCount != 0u) {
+    multisample.sceneLayout = oitLayout(kGeometryDebugOit);
+    multisample.pipelines.geometryDebug = pipeline(kGeometryDebugOitMsaa);
+    (void)recordDeferredDebugOverlayGeometryCommands(cmd, multisample, oitSet);
+  }
+  if (inputs.plan->normalValidationSourceCount != 0u && drawsNormalValidationFill(inputs.normalValidationSettings)) {
+    // Opaque face tint blends into the lighting attachment without allocating
+    // an OIT node for every covered sample of the selected face.
+    multisample.pipelines.normalValidation = pipeline(kNormalValidationMsaa);
+    multisample.pipelines.normalValidationFrontCull = pipeline(kNormalValidationMsaaFrontCull);
+    multisample.pipelines.normalValidationNoCull = pipeline(kNormalValidationMsaaNoCull);
+    (void)recordDeferredDebugOverlayNormalValidationCommands(
+        cmd, multisample, NormalValidationDrawRange::Opaque);
+
+    multisample.normalValidationLayout = oitLayout(kNormalValidationOit);
+    multisample.pipelines.normalValidation = pipeline(kNormalValidationOitMsaa);
+    multisample.pipelines.normalValidationFrontCull = pipeline(kNormalValidationOitMsaaFrontCull);
+    multisample.pipelines.normalValidationNoCull = pipeline(kNormalValidationOitMsaaNoCull);
+    (void)recordDeferredDebugOverlayNormalValidationCommands(
+        cmd, multisample, NormalValidationDrawRange::Transparent, oitSet);
+  }
+  if (inputs.plan->surfaceNormalSourceCount != 0u) {
+    multisample.surfaceNormalLayout = oitLayout(kSurfaceNormalOit);
+    multisample.pipelines.surfaceNormalLine = pipeline(kSurfaceNormalOitMsaa);
+    (void)recordDeferredDebugOverlaySurfaceNormalCommands(cmd, multisample, oitSet);
+  }
+}
+
 bool recordWireframeOitOverlay(
     VkCommandBuffer cmd, const FrameRecordParams &p,
     const DeferredDebugOverlayRecordInputs &inputs, bool depthTest,
-    VkDescriptorSet oitSet) {
+    VkDescriptorSet oitSet, bool multisample) {
   if (!canSortRasterDisplayOverlays(p, oitSet)) {
     return false;
   }
 
   auto sorted = inputs;
   sorted.wireframeLayout = p.pipelineLayout(RenderTechniqueId::ForwardRaster, kBimNativeOitLayout);
-  const auto pipeline = p.pipelineHandle(
-      RenderTechniqueId::ForwardRaster,
-      depthTest ? kBimDepthWireframeOitPipeline : kBimNoDepthWireframeOitPipeline);
-  const auto frontCull = p.pipelineHandle(
-      RenderTechniqueId::ForwardRaster,
-      depthTest ? kBimDepthWireframeOitFrontCullPipeline : kBimNoDepthWireframeOitFrontCullPipeline);
+  const auto [pipeline, frontCull] = rasterWireframeOitPipelines(p, depthTest, multisample);
   if (sorted.wireframeLayout == VK_NULL_HANDLE || pipeline == VK_NULL_HANDLE || frontCull == VK_NULL_HANDLE) {
     return false;
   }
@@ -1121,7 +1452,12 @@ void recordBimTechnicalPresentationLines(VkCommandBuffer cmd, const FrameRecordP
 
 bool recordBimSelectionStrokeMask(VkCommandBuffer cmd, const FrameRecordParams &p,
                                   VkExtent2D extent, const DebugOverlayRenderer *debugOverlay) {
-  if (!presentsBimMeshSelection(p) || !p.pushConstants.wireframe || !debugOverlay)
+  if (cmd == VK_NULL_HANDLE || !debugOverlay || !meshSelectionPresentationReady(p))
+    return false;
+
+  const bool primarySelected = hasSelectedMeshGeometry(p, false) && usesMultisampleOit(p);
+  const bool bimSelected = hasSelectedMeshGeometry(p, true);
+  if (!primarySelected && !bimSelected)
     return false;
 
   const auto technique = p.runtime.activeTechnique;
@@ -1129,11 +1465,18 @@ bool recordBimSelectionStrokeMask(VkCommandBuffer cmd, const FrameRecordParams &
   const auto clearSilhouette = p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimSelectionClearSilhouettePipeline);
   const auto expandSilhouette = p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimSelectionExpandSilhouettePipeline);
   const auto *mask = p.imageBinding(RenderTechniqueId::ForwardRaster, kBimSelectionStrokeImage);
-  const auto geometry = overlayGeometry(p.descriptorSet(technique, "bim-scene-descriptor-set"), p.bim.scene);
-  if (!mask || !mask->image || !mask->view || !layout || !clearSilhouette || !expandSilhouette ||
-      mask->extent.width != extent.width || mask->extent.height != extent.height ||
-      !bindGeometryIfReady(cmd, geometry, layout))
+  if (mask->extent.width != extent.width || mask->extent.height != extent.height)
     return false;
+
+  struct SelectionSource {
+    const std::vector<DrawCommand> *draws;
+    BimLightingOverlayGeometryBinding geometry;
+  };
+  const std::array sources{
+      SelectionSource{primarySelected ? p.draws.selectedDrawCommands : nullptr,
+                      overlayGeometry(p.descriptorSet(technique, "scene-descriptor-set"), p.scene)},
+      SelectionSource{bimSelected ? p.bim.draws.selectedDrawCommands : nullptr,
+                      overlayGeometry(p.descriptorSet(technique, "bim-scene-descriptor-set"), p.bim.scene)}};
 
   const bool overview = p.debug.displayMode == static_cast<uint32_t>(ui::GBufferViewMode::Overview);
   if (overview) {
@@ -1171,12 +1514,17 @@ bool recordBimSelectionStrokeMask(VkCommandBuffer cmd, const FrameRecordParams &
   // Use the full display extent so Overview scales the stroke with the scene tile.
   pushConstants.padding7 = static_cast<float>(extent.width);
   pushConstants.padding8 = static_cast<float>(extent.height);
-  const auto &commands = *p.bim.draws.selectedDrawCommands;
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, expandSilhouette);
-  debugOverlay->drawSelectionStroke(cmd, layout, commands, glm::vec3(1.0f), pushConstants);
+  for (const auto &source : sources) {
+    if (source.draws && bindGeometryIfReady(cmd, source.geometry, layout))
+      debugOverlay->drawSelectionStroke(cmd, layout, *source.draws, glm::vec3(1.0f), pushConstants);
+  }
   // Erase the entire original union after all expanded triangles are drawn.
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, clearSilhouette);
-  debugOverlay->drawWireframe(cmd, layout, commands, glm::vec3(0.0f), 1.0f, 1.0f, pushConstants);
+  for (const auto &source : sources) {
+    if (source.draws && bindGeometryIfReady(cmd, source.geometry, layout))
+      debugOverlay->drawWireframe(cmd, layout, *source.draws, glm::vec3(0.0f), 1.0f, 1.0f, pushConstants);
+  }
   vkCmdEndRendering(cmd);
 
   barrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;

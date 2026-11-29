@@ -13,11 +13,11 @@
 #include "ray_shadow_read.slang"
 
 [[vk::binding(0, 0)]] ConstantBuffer<CameraBuffer> uCamera;
-[[vk::binding(2, 0)]] Texture2D<float4> gAlbedoTexture;
-[[vk::binding(3, 0)]] Texture2D<float4> gNormalTexture;
-[[vk::binding(4, 0)]] Texture2D<float4> gMaterialTexture;
-[[vk::binding(5, 0)]] Texture2D<float4> gEmissiveTexture;
-[[vk::binding(6, 0)]] Texture2D<float> gDepthTexture;
+[[vk::binding(2, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gAlbedoTexture;
+[[vk::binding(3, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gNormalTexture;
+[[vk::binding(4, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gMaterialTexture;
+[[vk::binding(5, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gEmissiveTexture;
+[[vk::binding(6, 0)]] DEFERRED_GBUFFER_TEXTURE(float) gDepthTexture;
 [[vk::binding(7, 0)]] ConstantBuffer<ShadowBuffer> uShadow;
 [[vk::binding(8, 0)]] Texture2DArray<float> gShadowAtlas;
 [[vk::binding(9, 0)]] SamplerComparisonState gShadowSampler;
@@ -28,12 +28,12 @@
 [[vk::binding(14, 0)]] SamplerState brdfSampler;
 [[vk::binding(15, 0)]] Texture2D<float> gAOTexture;
 [[vk::binding(16, 0)]] SamplerState aoSampler;
-[[vk::binding(17, 0)]] Texture2D<float4> gSpecularTexture;
+[[vk::binding(17, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gSpecularTexture;
 [[vk::binding(18, 0)]] ConstantBuffer<LocalShadowBuffer> uLocalShadow;
 [[vk::binding(19, 0)]] Texture2DArray<float> gLocalShadowAtlas;
 [[vk::binding(20, 0)]] SamplerComparisonState gLocalShadowSampler;
-[[vk::binding(21, 0)]] Texture2D<float4> gMaterialLayersTexture;
-[[vk::binding(22, 0)]] Texture2D<float4> gMaterialSheenTexture;
+[[vk::binding(21, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gMaterialLayersTexture;
+[[vk::binding(22, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gMaterialSheenTexture;
 [[vk::binding(0, 1)]] ConstantBuffer<LightingBuffer> uLighting;
 [[vk::binding(2, 1)]] StructuredBuffer<AreaLightData> uAreaLights;
 [[vk::binding(3, 2)]] StructuredBuffer<GpuMaterial> uMaterials;
@@ -282,23 +282,29 @@ float3 EvaluateDeferredAreaLight(uint areaIndex, AreaLightData light,
 }
 
 [shader("fragment")]
-float4 fragMain(VSOutput input) : SV_Target0
+float4 fragMain(VSOutput input DEFERRED_GBUFFER_SAMPLE_INPUT) : SV_Target0
 {
     uint width = 0u;
     uint height = 0u;
+#if defined(DEFERRED_MSAA_GBUFFER)
+    uint sampleCount;
+    gDepthTexture.GetDimensions(width, height, sampleCount);
+#else
     gDepthTexture.GetDimensions(width, height);
+#endif
     // Use integer pixel loads for the G-buffer to avoid filtering material IDs,
     // normal encodings, and depth across geometry edges.
     uint2 pixelCoord = uint2(input.pos.xy);
     pixelCoord = min(pixelCoord, uint2(max(width, 1u) - 1u, max(height, 1u) - 1u));
-    float2 uv = (float2(pixelCoord) + 0.5.xx) / float2(max(width, 1u), max(height, 1u));
+    float2 sampleOffset = DEFERRED_GBUFFER_SAMPLE_OFFSET(input.pos.xy);
+    float2 uv = (float2(pixelCoord) + sampleOffset) / float2(max(width, 1u), max(height, 1u));
 
-    float depth = gDepthTexture.Load(int3(pixelCoord, 0));
+    float depth = DEFERRED_GBUFFER_LOAD(gDepthTexture, pixelCoord);
     float environmentIntensity =
         max(DeferredFiniteOr(uLighting.environmentIntensity, 0.0), 0.0);
     float bounceIntensity =
         max(DeferredFiniteOr(uLighting.bounceIntensity, 0.0), 0.0);
-    float4 emissiveSample = gEmissiveTexture.Load(int3(pixelCoord, 0));
+    float4 emissiveSample = DEFERRED_GBUFFER_LOAD(gEmissiveTexture, pixelCoord);
     float3 emissive = DeferredFinite3Or(emissiveSample.rgb, 0.0.xxx);
 
     if (!DeferredValidSceneDepth(depth))
@@ -307,7 +313,7 @@ float4 fragMain(VSOutput input) : SV_Target0
         return float4(skyColor + emissive, 1.0);
     }
 
-    float4 albedo = gAlbedoTexture.Load(int3(pixelCoord, 0));
+    float4 albedo = DEFERRED_GBUFFER_LOAD(gAlbedoTexture, pixelCoord);
     if (RayDirectionalSelected() && uRayShadowRead.options.y != 0u)
         return float4(RayShadowDebug(input.pos), 1.0);
     albedo.rgb = max(DeferredFinite3Or(albedo.rgb, 0.0.xxx), 0.0.xxx);
@@ -318,11 +324,11 @@ float4 fragMain(VSOutput input) : SV_Target0
         return float4(skyColor + emissive, 1.0);
     }
 
-    float4 normalSample = gNormalTexture.Load(int3(pixelCoord, 0));
+    float4 normalSample = DEFERRED_GBUFFER_LOAD(gNormalTexture, pixelCoord);
     float3 normal = SafeNormalize(normalSample.xyz * 2.0 - 1.0,
                                   float3(0.0, 1.0, 0.0));
-    float4 material = gMaterialTexture.Load(int3(pixelCoord, 0));
-    float4 specularSample = gSpecularTexture.Load(int3(pixelCoord, 0));
+    float4 material = DEFERRED_GBUFFER_LOAD(gMaterialTexture, pixelCoord);
+    float4 specularSample = DEFERRED_GBUFFER_LOAD(gSpecularTexture, pixelCoord);
     material.xyz = DeferredFinite3Or(material.xyz, float3(0.0, 1.0, 1.0));
     material.w = DeferredFiniteOr(material.w, 0.0);
     specularSample.rgb = DeferredFinite3Or(specularSample.rgb, 0.04.xxx);
@@ -330,8 +336,8 @@ float4 fragMain(VSOutput input) : SV_Target0
     GpuMaterial materialData = uMaterials[materialIndex];
     DeferredMaterialLayerTerms layerTerms =
         DecodeDeferredMaterialLayerTerms(materialData,
-            gMaterialLayersTexture.Load(int3(pixelCoord, 0)),
-            gMaterialSheenTexture.Load(int3(pixelCoord, 0)));
+            DEFERRED_GBUFFER_LOAD(gMaterialLayersTexture, pixelCoord),
+            DEFERRED_GBUFFER_LOAD(gMaterialSheenTexture, pixelCoord));
     layerTerms.transmissionFactor =
         saturate(DeferredFiniteOr(layerTerms.transmissionFactor, 0.0));
     layerTerms.clearcoatFactor =
@@ -349,7 +355,7 @@ float4 fragMain(VSOutput input) : SV_Target0
     layerTerms.iridescenceFactor =
         saturate(DeferredFiniteOr(layerTerms.iridescenceFactor, 0.0));
     ExtendedPbrTerms extended = LoadDeferredExtendedPbrTerms(
-        materialData, int2(pixelCoord), layerTerms.transmissionFactor);
+        materialData, int2(pixelCoord), layerTerms.transmissionFactor DEFERRED_GBUFFER_SAMPLE_ARGS);
     float diffuseReflectionWeight = ExtendedPbrDiffuseReflectionWeight(extended);
 
     float metallic = saturate(DeferredFiniteOr(material.x, 0.0));
@@ -364,7 +370,7 @@ float4 fragMain(VSOutput input) : SV_Target0
     }
     float3 geometricNormal = ReconstructDepthGeometricNormal(
         pixelCoord, uint2(width, height), worldPosition, normal,
-        gDepthTexture, uCamera.inverseViewProj);
+        gDepthTexture, uCamera.inverseViewProj DEFERRED_DEPTH_SAMPLE_ARGS);
     float3 V = SafeNormalize(uCamera.cameraWorldPosition.xyz - worldPosition, float3(0.0, 0.0, 1.0));
     // GBuffer metadata also retains thin flags authored on the object.
     uint ddgiReceiverFlags = DecodeGBufferThinSurface(material.w) ?
@@ -412,7 +418,7 @@ float4 fragMain(VSOutput input) : SV_Target0
                 uShadow.contactShadowSettings.y,
                 uShadow.contactShadowSettings.z,
                 uShadow.contactShadowSettings.w,
-                gDepthTexture, gNormalTexture,
+                gContactDepthTexture, gContactNormalTexture,
                 uCamera.viewProj, uCamera.inverseViewProj);
         }
     }

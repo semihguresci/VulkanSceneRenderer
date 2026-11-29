@@ -71,6 +71,66 @@ namespace {
 constexpr RenderTechniqueId kDeferredRasterTechnique =
     RenderTechniqueId::DeferredRaster;
 
+constexpr std::array kMultisampleGBufferColors{
+    std::pair{"gbuffer-albedo-msaa", VK_FORMAT_R8G8B8A8_UNORM},
+    std::pair{"gbuffer-normal-msaa", VK_FORMAT_R16G16B16A16_SFLOAT},
+    std::pair{"gbuffer-material-msaa", VK_FORMAT_R32G32B32A32_SFLOAT},
+    std::pair{"gbuffer-emissive-msaa", VK_FORMAT_R16G16B16A16_SFLOAT},
+    std::pair{"gbuffer-specular-msaa", VK_FORMAT_R16G16B16A16_SFLOAT},
+    std::pair{"gbuffer-material-layers-msaa", VK_FORMAT_R16G16B16A16_SFLOAT},
+    std::pair{"gbuffer-material-sheen-msaa", VK_FORMAT_R16G16B16A16_SFLOAT},
+    std::pair{"pick-id-msaa", VK_FORMAT_R32_UINT},
+};
+
+void prepareDeferredMultisampleLightingInputs(VkCommandBuffer cmd, const FrameRecordParams& p) {
+  std::array<VkImageMemoryBarrier2, kMultisampleGBufferColors.size() + 1> barriers{};
+  uint32_t count = 0;
+  for (const auto& [name, format] : kMultisampleGBufferColors) {
+    const auto* image = p.imageBinding(kDeferredRasterTechnique, name);
+    if (!image)
+      continue;
+    barriers[count++] = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image->image,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+  }
+  const auto* depth = p.imageBinding(kDeferredRasterTechnique, "scene-depth-msaa");
+  if (depth) {
+    const bool hasStencil = depth->format == VK_FORMAT_D16_UNORM_S8_UINT ||
+                            depth->format == VK_FORMAT_D24_UNORM_S8_UINT ||
+                            depth->format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    constexpr auto depthStages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                 VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    barriers[count++] = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = depthStages,
+        .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        .dstStageMask = depthStages | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = depth->image,
+        .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | (hasStencil ? VkImageAspectFlags{VK_IMAGE_ASPECT_STENCIL_BIT} : 0u),
+                             0, 1, 0, 1}};
+  }
+  const VkDependencyInfo dependency{
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = count,
+      .pImageMemoryBarriers = barriers.data()};
+  vkCmdPipelineBarrier2(cmd, &dependency);
+}
+
 void registerDeferredRasterFrameResources(FrameResourceRegistry &registry) {
   registry.clearTechnique(kDeferredRasterTechnique);
 
@@ -133,6 +193,20 @@ void registerDeferredRasterFrameResources(FrameResourceRegistry &registry) {
                               VK_IMAGE_USAGE_SAMPLED_BIT |
                               VK_IMAGE_USAGE_STORAGE_BIT |
                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT});
+  for (const auto& [name, format] : kMultisampleGBufferColors) {
+    registry.registerImage(kDeferredRasterTechnique, name,
+        FrameImageDesc{.format = format, .extent = {0, 0, 1},
+                       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                       .samples = VkSampleCountFlagBits{}});
+  }
+  registry.registerImage(kDeferredRasterTechnique, "scene-depth-msaa",
+      FrameImageDesc{.format = VK_FORMAT_UNDEFINED, .extent = {0, 0, 1},
+                     .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                     .samples = VkSampleCountFlagBits{}});
+  registry.registerImage(kDeferredRasterTechnique, "scene-color-msaa",
+      FrameImageDesc{.format = VK_FORMAT_R16G16B16A16_SFLOAT, .extent = {0, 0, 1},
+                     .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                     .samples = VkSampleCountFlagBits{}});
   registry.registerImage(
       kDeferredRasterTechnique, "albedo",
       FrameImageDesc{.format = VK_FORMAT_R8G8B8A8_UNORM,
@@ -212,6 +286,7 @@ void registerDeferredRasterFrameResources(FrameResourceRegistry &registry) {
       FrameResourceLifetime::PerFrame);
   registry.registerDescriptorSet(kDeferredRasterTechnique,
                                  "frame-lighting-descriptor-set");
+  registry.registerDescriptorSet(kDeferredRasterTechnique, "frame-lighting-msaa-descriptor-set");
   registry.registerDescriptorSet(kDeferredRasterTechnique,
                                  "post-process-descriptor-set");
   registry.registerDescriptorSet(kDeferredRasterTechnique,
@@ -233,6 +308,8 @@ void registerDeferredRasterFrameResources(FrameResourceRegistry &registry) {
                                FrameFramebufferDesc{.attachmentCount = 2u});
   registry.registerFramebuffer(kDeferredRasterTechnique, "lighting-framebuffer",
                                FrameFramebufferDesc{.attachmentCount = 2u});
+  registry.registerFramebuffer(kDeferredRasterTechnique, "lighting-framebuffer-msaa",
+                               FrameFramebufferDesc{.attachmentCount = 3u});
   registry.registerFramebuffer(kDeferredRasterTechnique,
                                "transform-gizmo-framebuffer",
                                FrameFramebufferDesc{.attachmentCount = 1u});
@@ -240,6 +317,7 @@ void registerDeferredRasterFrameResources(FrameResourceRegistry &registry) {
 
 void registerDeferredRasterPipelineRecipes(PipelineRegistry &registry) {
   registry.clearTechnique(kDeferredRasterTechnique);
+  registerMultisampleEditorDiagnosticRecipes(registry, kDeferredRasterTechnique);
 
   registry.registerRecipe(
       PipelineRecipe{.key = {kDeferredRasterTechnique, "depth-prepass"},
@@ -274,10 +352,27 @@ void registerDeferredRasterPipelineRecipes(PipelineRegistry &registry) {
         .shaderStages = {"spv_shaders/wireframe_debug.vert.spv", "spv_shaders/bim_native_oit.frag.spv"},
         .layoutName = kBimNativeOitLayout});
   }
+  for (const auto *pipeline : {kBimNativePointOitMsaaPipeline, kBimNativeCurveOitMsaaPipeline,
+                               kBimNativeCurveStrokeOitMsaaPipeline, kBimFloorPlanOitMsaaPipeline,
+                               kBimSectionCapFillOitMsaaPipeline,
+                               kBimSectionCapHatchOitMsaaPipeline,
+                               kBimPointHighlightOitMsaaPipeline, kBimCurveStrokeHighlightOitMsaaPipeline,
+                               kBimPointSelectionOitMsaaPipeline, kBimCurveSelectionOitMsaaPipeline,
+                               kBimCurveStrokeSelectionOitMsaaPipeline}) {
+    registry.registerRecipe(PipelineRecipe{
+        .key = {kDeferredRasterTechnique, pipeline}, .kind = PipelineRecipeKind::Graphics,
+        .shaderStages = {"spv_shaders/wireframe_debug.vert.spv", "spv_shaders/bim_native_oit_msaa.frag.spv"},
+        .layoutName = kBimNativeOitLayout});
+  }
   registry.registerRecipe(PipelineRecipe{
       .key = {kDeferredRasterTechnique, kBimIssueMarkerOitPipeline}, .kind = PipelineRecipeKind::Graphics,
       .shaderStages = {"spv_shaders/wireframe_fallback.vert.spv", "spv_shaders/wireframe_fallback.geom.spv",
                        "spv_shaders/bim_issue_marker_oit.frag.spv"},
+      .layoutName = kBimNativeOitLayout});
+  registry.registerRecipe(PipelineRecipe{
+      .key = {kDeferredRasterTechnique, kBimIssueMarkerOitMsaaPipeline}, .kind = PipelineRecipeKind::Graphics,
+      .shaderStages = {"spv_shaders/wireframe_fallback.vert.spv", "spv_shaders/wireframe_fallback.geom.spv",
+                       "spv_shaders/bim_issue_marker_oit_msaa.frag.spv"},
       .layoutName = kBimNativeOitLayout});
   registry.registerRecipe(
       PipelineRecipe{.key = {kDeferredRasterTechnique, "bim-depth-prepass"},
@@ -297,6 +392,38 @@ void registerDeferredRasterPipelineRecipes(PipelineRegistry &registry) {
       .shaderStages = {"spv_shaders/forward_transparent.vert.spv",
                        "spv_shaders/forward_transparent.frag.spv"},
       .layoutName = "transparent"});
+  for (const auto* name : {"transparent-msaa", "transparent-msaa-front-cull", "transparent-msaa-no-cull"}) {
+    registry.registerRecipe(PipelineRecipe{
+        .key = {kDeferredRasterTechnique, name},
+        .kind = PipelineRecipeKind::Graphics,
+        .shaderStages = {"spv_shaders/forward_transparent.vert.spv",
+                         "spv_shaders/forward_transparent_msaa.frag.spv"},
+        .layoutName = "transparent"});
+  }
+  registry.registerRecipe(PipelineRecipe{
+      .key = {kDeferredRasterTechnique, "deferred-directional-msaa"},
+      .kind = PipelineRecipeKind::Graphics,
+      .shaderStages = {"spv_shaders/deferred_directional.vert.spv",
+                       "spv_shaders/deferred_directional_msaa.frag.spv"},
+      .layoutName = "lighting"});
+  registry.registerRecipe(PipelineRecipe{
+      .key = {kDeferredRasterTechnique, "deferred-directional-msaa-no-ddgi"},
+      .kind = PipelineRecipeKind::Graphics,
+      .shaderStages = {"spv_shaders/deferred_directional.vert.spv",
+                       "spv_shaders/deferred_directional_msaa_no_ddgi.frag.spv"},
+      .layoutName = "lighting"});
+  registry.registerRecipe(PipelineRecipe{
+      .key = {kDeferredRasterTechnique, "deferred-tiled-msaa"},
+      .kind = PipelineRecipeKind::Graphics,
+      .shaderStages = {"spv_shaders/tiled_lighting.vert.spv",
+                       "spv_shaders/tiled_lighting_msaa.frag.spv"},
+      .layoutName = "tiled-lighting"});
+  registry.registerRecipe(PipelineRecipe{
+      .key = {kDeferredRasterTechnique, "deferred-tiled-msaa-no-ddgi"},
+      .kind = PipelineRecipeKind::Graphics,
+      .shaderStages = {"spv_shaders/tiled_lighting.vert.spv",
+                       "spv_shaders/tiled_lighting_msaa_no_ddgi.frag.spv"},
+      .layoutName = "tiled-lighting"});
   registry.registerRecipe(
       PipelineRecipe{.key = {kDeferredRasterTechnique, "transparent-pick"},
                      .kind = PipelineRecipeKind::Graphics,
@@ -1685,6 +1812,8 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
                  deferredRasterImage(p, DeferredRasterImageId::DepthStencil)});
     static_cast<void>(recordDeferredRasterDepthReadOnlyTransitionCommands(
         cmd, transitionPlan));
+    if (usesMultisampleOit(p))
+      prepareDeferredMultisampleLightingInputs(cmd, p);
   });
 
   graph.addPass(RenderPassId::TileCull, [deferred](VkCommandBuffer cmd,
@@ -1695,7 +1824,8 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
     const DeferredRasterTileCullPlan tileCullPlan =
         buildDeferredRasterTileCullPlan(
             {.tileCullDisplayMode =
-                 displayModeRecordsTileCull(deferred->displayMode()),
+                 displayModeRecordsTileCull(deferred->displayMode()) ||
+                 usesMultisampleOit(p),
              .tiledLightingReady =
                  deferred->lightingManager() != nullptr &&
                  deferred->lightingManager()->isTiledLightingReady(),
@@ -1706,10 +1836,13 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
              .screenExtent = deferred->sceneExtent(p),
              .cameraNear = p.camera.nearPlane,
              .cameraFar = p.camera.farPlane});
+    const auto* multisampleDepth = usesMultisampleOit(p)
+        ? p.imageBinding(kDeferredRasterTechnique, "scene-depth-msaa") : nullptr;
     static_cast<void>(recordDeferredRasterTileCullCommands(
         cmd, {.lightingManager = deferred->lightingManager(),
               .imageIndex = p.runtime.imageIndex,
-              .plan = tileCullPlan}));
+              .plan = tileCullPlan,
+              .multisampleDepth = multisampleDepth ? multisampleDepth->view : VK_NULL_HANDLE}));
   });
 
   graph.addPass(RenderPassId::GTAO, [deferred](VkCommandBuffer cmd,
@@ -1741,11 +1874,12 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
   };
   const auto volumeBeforeReflectionDebug = [canRecordReflections](const FrameRecordParams &p) {
     return screenReflectionDebugView(p.debug.screenReflections) != 0u &&
-           canRecordReflections(p);
+           canRecordReflections(p) && !capturesRawScreenReflectionDiagnostic(p) &&
+           !usesMultisampleOit(p);
   };
   const auto deferBimDisplayOverlays = [canRecordReflections](const FrameRecordParams& p) {
     return screenReflectionDebugView(p.debug.screenReflections) == 0u &&
-           canRecordReflections(p) && hasDeferredRasterBimDisplayOverlays(p);
+           canRecordReflections(p) && !usesMultisampleOit(p) && hasDeferredRasterBimDisplayOverlays(p);
   };
   const auto recordVolume = [deferred](VkCommandBuffer cmd, const FrameRecordParams &p) {
     if (p.services.openVdbVolumeRenderer) {
@@ -1774,8 +1908,8 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
                                             deferred->isPassActive(RenderPassId::BimReflectionDisplayOverlays),
                                             deferred->isPassActive(RenderPassId::OitClear) &&
                                                 deferred->isPassActive(RenderPassId::OitResolve));
-    // The SSR diagnostic writes its own RGB. Composite media first so the
-    // diagnostic stays readable while retaining volume coverage for temporal.
+    // The single-sample diagnostic writes RGB and retains media coverage for
+    // temporal resolve. MSAA diagnostics supply their samples to the volume pass.
     if (volumeBeforeReflectionDebug(p))
       recordVolume(cmd, p);
   });
@@ -1811,6 +1945,7 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
   graph.setPassResourceAccess(RenderPassId::BimReflectionDisplayOverlays,
       {RenderResourceId::SceneColor, RenderResourceId::SceneDepth}, {}, {RenderResourceId::SceneColor});
 
+  registerVolumetricFogPreparePass(graph, RenderPassId::Lighting, deferred);
   graph.addPass(RenderPassId::OpenVdbVolume, recordVolume);
   graph.setPassReadiness(RenderPassId::OpenVdbVolume,
                          [volumeBeforeReflectionDebug](const FrameRecordParams &p) {
@@ -1842,7 +1977,8 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
                 [deferred, transparentOit](VkCommandBuffer cmd,
                                            const FrameRecordParams &p) {
     if (!transparentOit.recordResolvePreparation(cmd, p) ||
-        temporalSceneColorLayout(p) == VK_IMAGE_LAYOUT_GENERAL) {
+        temporalSceneColorLayout(p) == VK_IMAGE_LAYOUT_GENERAL ||
+        multisampleEffectCompositesOit(p)) {
       return;
     }
     static_cast<void>(deferred->oitManager()->recordNativeComposition(
@@ -1956,8 +2092,8 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
                       ? static_cast<uint32_t>(
                             lightingManager->pointLightsSsbo().size())
                       : 0u,
-              .transparentOitActive =
-                  deferred->isPassActive(RenderPassId::OitResolve)},
+              .oitSampleCount = postProcessOitSampleCount(
+                  p, deferred->isPassActive(RenderPassId::OitResolve))},
          .captureSceneLinear = p.screenshot.sceneLinear,
          .encodeSrgbOutput = p.postProcess.encodeSrgbOutput,
          .recordAfterFullscreenDraw = [deferred, &p, extent,
@@ -2196,7 +2332,8 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
         const bool frameAvailable = depthSamplingView != VK_NULL_HANDLE;
         return buildDeferredRasterTileCullPlan(
                    {.tileCullDisplayMode =
-                        displayModeRecordsTileCull(deferred->displayMode()),
+                        displayModeRecordsTileCull(deferred->displayMode()) ||
+                        usesMultisampleOit(p),
                     .tiledLightingReady =
                         deferred->lightingManager() != nullptr &&
                         deferred->lightingManager()->isTiledLightingReady(),

@@ -401,19 +401,26 @@ bool RendererFrontend::publishSceneMerge(SceneMergeHistory& state,
       const auto* frame=subs_.frameResourceManager->frame(i);
       depths.push_back(msaaSampleCount_==VK_SAMPLE_COUNT_1_BIT?frame->depthStencil.view:frame->depthStencilMsaa.view);
     }
+    const auto* firstFrame = subs_.frameResourceManager->frame(0);
+    const bool retainMsaa = firstFrame && firstFrame->lightingMsaaDescriptorSet;
     auxiliary=std::make_unique<PbrAuxiliaryPass>(svc_.ctx.deviceWrapper,svc_.allocationManager,svc_.pipelineManager);
     auxiliary->createResources(activeShaderReload_ ? activeShaderReload_->directory : container::util::executableDirectory(),
         manager.descriptorSetLayout(),
-        resources_.gBufferFormats.depthStencil,msaaSampleCount_,depths,sceneRenderExtent());
+        resources_.gBufferFormats.depthStencil,msaaSampleCount_,depths,sceneRenderExtent(),retainMsaa);
     auxiliaryPass=auxiliary.get();
   }
-  std::vector<VkImageView> anisotropy,diffuse;
+  std::vector<VkImageView> anisotropy, diffuse, anisotropyMsaa, diffuseMsaa;
   if(auxiliaryPass && auxiliaryPass->ready())
     for(uint32_t i=0;i<imageCount;++i) {
       anisotropy.push_back(auxiliaryPass->anisotropyView(i));
       diffuse.push_back(auxiliaryPass->diffuseTransmissionView(i));
+      if (const auto view = auxiliaryPass->anisotropyMsaaView(i)) {
+        anisotropyMsaa.push_back(view);
+        diffuseMsaa.push_back(auxiliaryPass->diffuseTransmissionMsaaView(i));
+      }
     }
-  auto auxiliaryBindings=subs_.frameResourceManager->prepareAuxiliaryBindings(anisotropy,diffuse);
+  auto auxiliaryBindings = subs_.frameResourceManager->prepareAuxiliaryBindings(
+      anisotropy, diffuse, anisotropyMsaa, diffuseMsaa);
   std::optional<OpenVdbVolumeRenderer::PreparedSceneBindings> volumeBindings;
   if(subs_.openVdbVolumeRenderer)
     volumeBindings=subs_.openVdbVolumeRenderer->prepareSceneBindings(lighting.lightingBuffers(),

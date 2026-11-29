@@ -16,19 +16,35 @@ inline constexpr char kBimNativeOitLayout[] = "bim-native-oit";
 inline constexpr char kBimNativePointOitPipeline[] = "bim-native-point-oit";
 inline constexpr char kBimNativeCurveOitPipeline[] = "bim-native-curve-oit";
 inline constexpr char kBimNativeCurveStrokeOitPipeline[] = "bim-native-curve-stroke-oit";
+inline constexpr char kBimNativePointOitMsaaPipeline[] = "bim-native-point-oit-msaa";
+inline constexpr char kBimNativeCurveOitMsaaPipeline[] = "bim-native-curve-oit-msaa";
+inline constexpr char kBimNativeCurveStrokeOitMsaaPipeline[] = "bim-native-curve-stroke-oit-msaa";
 inline constexpr char kBimFloorPlanOitPipeline[] = "bim-floor-plan-oit";
+inline constexpr char kBimFloorPlanOitMsaaPipeline[] = "bim-floor-plan-oit-msaa";
 inline constexpr char kBimSectionCapFillOitPipeline[] = "bim-section-cap-fill-oit";
 inline constexpr char kBimSectionCapHatchOitPipeline[] = "bim-section-cap-hatch-oit";
+inline constexpr char kBimSectionCapFillOitMsaaPipeline[] = "bim-section-cap-fill-oit-msaa";
+inline constexpr char kBimSectionCapHatchOitMsaaPipeline[] = "bim-section-cap-hatch-oit-msaa";
 inline constexpr char kBimIssueMarkerOitPipeline[] = "bim-issue-marker-oit";
+inline constexpr char kBimIssueMarkerOitMsaaPipeline[] = "bim-issue-marker-oit-msaa";
 inline constexpr char kBimDepthWireframeOitPipeline[] = "bim-depth-wireframe-oit";
+inline constexpr char kBimDepthWireframeOitMsaaPipeline[] = "bim-depth-wireframe-oit-msaa";
 inline constexpr char kBimDepthWireframeOitFrontCullPipeline[] = "bim-depth-wireframe-oit-front-cull";
+inline constexpr char kBimDepthWireframeOitMsaaFrontCullPipeline[] = "bim-depth-wireframe-oit-msaa-front-cull";
 inline constexpr char kBimNoDepthWireframeOitPipeline[] = "bim-no-depth-wireframe-oit";
 inline constexpr char kBimNoDepthWireframeOitFrontCullPipeline[] = "bim-no-depth-wireframe-oit-front-cull";
+inline constexpr char kBimNoDepthWireframeOitMsaaPipeline[] = "bim-no-depth-wireframe-oit-msaa";
+inline constexpr char kBimNoDepthWireframeOitMsaaFrontCullPipeline[] = "bim-no-depth-wireframe-oit-msaa-front-cull";
 inline constexpr char kBimPointHighlightOitPipeline[] = "bim-point-highlight-oit";
 inline constexpr char kBimCurveStrokeHighlightOitPipeline[] = "bim-curve-stroke-highlight-oit";
 inline constexpr char kBimPointSelectionOitPipeline[] = "bim-point-selection-oit";
 inline constexpr char kBimCurveSelectionOitPipeline[] = "bim-curve-selection-oit";
 inline constexpr char kBimCurveStrokeSelectionOitPipeline[] = "bim-curve-stroke-selection-oit";
+inline constexpr char kBimPointHighlightOitMsaaPipeline[] = "bim-point-highlight-oit-msaa";
+inline constexpr char kBimCurveStrokeHighlightOitMsaaPipeline[] = "bim-curve-stroke-highlight-oit-msaa";
+inline constexpr char kBimPointSelectionOitMsaaPipeline[] = "bim-point-selection-oit-msaa";
+inline constexpr char kBimCurveSelectionOitMsaaPipeline[] = "bim-curve-selection-oit-msaa";
+inline constexpr char kBimCurveStrokeSelectionOitMsaaPipeline[] = "bim-curve-stroke-selection-oit-msaa";
 inline constexpr char kBimSelectionClearSilhouettePipeline[] = "bim-selection-clear-silhouette";
 inline constexpr char kBimSelectionExpandSilhouettePipeline[] = "bim-selection-expand-silhouette";
 inline constexpr char kBimSelectionDisplayPipeline[] = "bim-selection-display";
@@ -160,10 +176,16 @@ recordBimLightingOverlayCommands(VkCommandBuffer cmd,
 [[nodiscard]] bool recordBimLightingOverlayFrameCommands(
     VkCommandBuffer cmd, const BimLightingOverlayFrameRecordInputs &inputs);
 
-enum class BimRasterOverlayPhase { All, Native, Display };
+enum class BimRasterOverlayPhase { All, Native, Display, MultisampleOit };
 
-[[nodiscard]] bool hasBimRasterDisplayOverlays(const FrameRecordParams &p);
+[[nodiscard]] bool hasBimRasterDisplayOverlays(
+    const FrameRecordParams &p, bool omitSupportedMultisampleOverlays = false);
 [[nodiscard]] bool hasBimNativeOitDrawCommands(const FrameRecordParams &p);
+[[nodiscard]] bool hasBimNativeDrawsRequiringSingleSample(const FrameRecordParams &p, bool allowMultisample);
+[[nodiscard]] bool hasMultisampleBimOverlayDraws(const FrameRecordParams &p);
+void recordMultisampleBimOverlays(
+    VkCommandBuffer cmd, const FrameRecordParams &p, VkDescriptorSet oitSet,
+    const DebugOverlayRenderer &debugOverlay);
 
 void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
                              const BimRasterOverlayRecordInputs &inputs,
@@ -177,13 +199,18 @@ void recordBimXrayClashOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,
                                VkExtent2D extent, const DebugOverlayRenderer *debugOverlay);
 
 [[nodiscard]] bool presentsBimTechnicalLines(const FrameRecordParams &p);
+[[nodiscard]] bool hasMultisampleRasterWireframeOverlayDraws(const FrameRecordParams &p);
+[[nodiscard]] bool hasMultisampleRasterEditorDiagnosticDraws(const FrameRecordParams &p);
 void recordRasterEditorDiagnostics(VkCommandBuffer cmd, const FrameRecordParams &p,
                                    const DeferredDebugOverlayRecordInputs &inputs,
                                    VkDescriptorSet oitSet);
+void recordMultisampleRasterEditorDiagnostics(
+    VkCommandBuffer cmd, const FrameRecordParams &p,
+    const DeferredDebugOverlayRecordInputs &inputs, VkDescriptorSet oitSet);
 [[nodiscard]] bool recordWireframeOitOverlay(
     VkCommandBuffer cmd, const FrameRecordParams &p,
     const DeferredDebugOverlayRecordInputs &inputs, bool depthTest,
-    VkDescriptorSet oitSet);
+    VkDescriptorSet oitSet, bool multisample = false);
 void recordBimTechnicalPresentationLines(VkCommandBuffer cmd, const FrameRecordParams &p,
                                         VkExtent2D extent, const DebugOverlayRenderer *debugOverlay);
 

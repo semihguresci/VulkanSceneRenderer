@@ -16,6 +16,7 @@
 #include "Container/renderer/deferred/DeferredRasterPipelineBridge.h"
 #include "Container/renderer/deferred/DeferredRasterResourceBridge.h"
 #include "Container/renderer/deferred/DeferredTransparentOitRecorder.h"
+#include "Container/renderer/effects/OitManager.h"
 #include "Container/renderer/lighting/LightingManager.h"
 #include "Container/renderer/lighting/DdgiManager.h"
 #include "Container/renderer/scene/SceneController.h"
@@ -31,6 +32,34 @@
 namespace container::renderer {
 
 namespace {
+
+void finishDeferredResolvedDepth(VkCommandBuffer cmd, const FrameRecordParams& p) {
+  // The MS lighting scope samples the resolved depth for contact shadows but
+  // does not attach it. Give post-processing the same final depth layout as
+  // the ordinary Deferred lighting scope.
+  const VkImage depth = deferredRasterImage(p, DeferredRasterImageId::DepthStencil);
+  if (depth == VK_NULL_HANDLE)
+    return;
+  constexpr auto sampledStages = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+  const VkImageMemoryBarrier2 barrier{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = sampledStages,
+      .srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      .dstStageMask = sampledStages,
+      .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = depth,
+      .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1}};
+  const VkDependencyInfo dependency{
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &barrier};
+  vkCmdPipelineBarrier2(cmd, &dependency);
+}
 
 bool hasRenderableDrawCommands(const FrameDrawLists &draws) {
   return hasOpaqueDrawCommands(draws) || hasTransparentDrawCommands(draws);
@@ -513,6 +542,7 @@ void DeferredRasterLightingPassRecorder::record(
   const auto &wireframeSettings = lightingState.wireframeSettings;
   const auto &normalValidationSettings = lightingState.normalValidationSettings;
   const bool transparentOitEnabled = lightingState.transparentOitEnabled;
+  const bool multisample = usesMultisampleOit(p);
   syncOverlaySectionPlanePushConstants(p.pushConstants);
   const DeferredDebugOverlayPlan debugOverlayPlan =
       buildDeferredDebugOverlayPlan(
@@ -521,19 +551,23 @@ void DeferredRasterLightingPassRecorder::record(
   const VkExtent2D lightingExtent = services_.framebufferExtent;
   const DeferredLightingPassPlan lightingPassPlan =
       buildDeferredLightingPassPlan(lightingExtent);
+  auto activeLightingSets = lightingDescriptorSets;
+  if (multisample)
+    activeLightingSets[0] = deferredRasterDescriptorSet(p, DeferredRasterDescriptorSetId::FrameLightingMsaa);
   const DeferredLightingDescriptorPlan lightingDescriptorPlan =
       buildDeferredLightingDescriptorPlan(
-          {.lightingDescriptorSets = lightingDescriptorSets,
-           .frameLightingDescriptorSet = deferredRasterDescriptorSet(
-               p, DeferredRasterDescriptorSetId::FrameLighting),
+          {.lightingDescriptorSets = activeLightingSets,
+           .frameLightingDescriptorSet = activeLightingSets[0],
            .tiledDescriptorSet = deferredRasterTiledLightingDescriptorSet(p),
            .sceneDescriptorSet = sceneSet});
 
+  const auto lightingTarget = multisample ? DeferredRasterFramebufferId::LightingMsaa
+                                         : DeferredRasterFramebufferId::Lighting;
   if (!recordRenderPassBeginCommands(
           cmd, {.renderPass = deferredRasterRenderPass(
-                    p, DeferredRasterFramebufferId::Lighting),
+                    p, lightingTarget),
                 .framebuffer = deferredRasterFramebuffer(
-                    p, DeferredRasterFramebufferId::Lighting),
+                    p, lightingTarget),
                 .renderArea = lightingPassPlan.renderArea,
                 .clearValues = lightingPassPlan.clearValues})) {
     return;
@@ -577,8 +611,8 @@ void DeferredRasterLightingPassRecorder::record(
         cmd, debugOverlayRecordInputs);
   } else if (lightingState.directionalLightingEnabled) {
     (void)recordDeferredDirectionalLightingCommands(
-        cmd, {.pipeline = deferredRasterPipelineHandle(
-                  p, DeferredRasterPipelineId::DirectionalLight),
+        cmd, {.pipeline = multisample ? deferredRasterMultisampleDirectionalPipeline(p)
+                  : deferredRasterPipelineHandle(p, DeferredRasterPipelineId::DirectionalLight),
               .pipelineLayout = deferredRasterPipelineLayout(
                   p, DeferredRasterPipelineLayoutId::Lighting),
               .descriptorSets =
@@ -627,8 +661,8 @@ void DeferredRasterLightingPassRecorder::record(
 
   (void)recordDeferredPointLightingCommands(
       cmd, {.plan = &pointLightingPlan,
-            .tiledPointLightPipeline = deferredRasterPipelineHandle(
-                p, DeferredRasterPipelineId::TiledPointLight),
+            .tiledPointLightPipeline = multisample ? deferredRasterMultisampleTiledPipeline(p)
+                : deferredRasterPipelineHandle(p, DeferredRasterPipelineId::TiledPointLight),
             .stencilVolumePipeline = deferredRasterPipelineHandle(
                 p, DeferredRasterPipelineId::StencilVolume),
             .pointLightPipeline = deferredRasterPipelineHandle(
@@ -654,6 +688,13 @@ void DeferredRasterLightingPassRecorder::record(
             .imageIndex = p.runtime.imageIndex});
 
   if (transparentOitEnabled) {
+    constexpr auto technique = RenderTechniqueId::DeferredRaster;
+    const auto transparent = multisample ? p.pipelineHandle(technique, "transparent-msaa")
+        : deferredRasterPipelineHandle(p, DeferredRasterPipelineId::Transparent);
+    const auto frontCull = multisample ? p.pipelineHandle(technique, "transparent-msaa-front-cull")
+        : deferredRasterPipelineHandle(p, DeferredRasterPipelineId::TransparentFrontCull);
+    const auto noCull = multisample ? p.pipelineHandle(technique, "transparent-msaa-no-cull")
+        : deferredRasterPipelineHandle(p, DeferredRasterPipelineId::TransparentNoCull);
     const bool drawBimTransparent = hasBimTransparentGeometry(p);
     const std::array<VkDescriptorSet, 1> bimDescriptorSets = {
         deferredRasterBimSceneDescriptorSet(p)};
@@ -665,8 +706,7 @@ void DeferredRasterLightingPassRecorder::record(
                       .vertexSlice = p.bim.scene.vertexSlice,
                       .indexSlice = p.bim.scene.indexSlice,
                       .indexType = p.bim.scene.indexType},
-         .pipelines = {.singleSided = deferredRasterPipelineHandle(
-                           p, DeferredRasterPipelineId::Transparent)},
+         .pipelines = {.singleSided = transparent},
          .pushConstants = p.pushConstants.bindless,
          .semanticColorMode = p.bim.semanticColorMode});
     const SceneTransparentDrawPlan transparentPlan =
@@ -684,17 +724,26 @@ void DeferredRasterLightingPassRecorder::record(
                  .vertexSlice = p.bim.scene.vertexSlice,
                  .indexSlice = p.bim.scene.indexSlice,
                  .indexType = p.bim.scene.indexType},
-         .pipelines = {.primary = deferredRasterPipelineHandle(
-                           p, DeferredRasterPipelineId::Transparent),
-                       .frontCull = deferredRasterPipelineHandle(
-                           p, DeferredRasterPipelineId::TransparentFrontCull),
-                       .noCull = deferredRasterPipelineHandle(
-                           p, DeferredRasterPipelineId::TransparentNoCull)},
+         .pipelines = {.primary = transparent, .frontCull = frontCull, .noCull = noCull},
          .pipelineLayout = deferredRasterPipelineLayout(
              p, DeferredRasterPipelineLayoutId::Transparent),
          .pushConstants = *p.pushConstants.bindless,
          .debugOverlay = services_.debugOverlay,
          .bimManager = p.services.bimManager});
+  }
+
+  if (multisample) {
+    if (oitActive && services_.debugOverlay) {
+      const auto oitSet = deferredRasterDescriptorSet(p, DeferredRasterDescriptorSetId::Oit);
+      recordMultisampleBimOverlays(cmd, p, oitSet, *services_.debugOverlay);
+      if (hasMultisampleRasterEditorDiagnosticDraws(p))
+        recordMultisampleRasterEditorDiagnostics(cmd, p, debugOverlayRecordInputs, oitSet);
+      if (lightingState.wireframeOverlayMode && hasMultisampleRasterWireframeOverlayDraws(p))
+        (void)recordWireframeOitOverlay(cmd, p, debugOverlayRecordInputs, wireframeSettings.depthTest, oitSet, true);
+    }
+    static_cast<void>(recordRenderPassEndCommands(cmd));
+    finishDeferredResolvedDepth(cmd, p);
+    return;
   }
 
   auto bimOverlays = bimRasterOverlayInputs(p, services_);

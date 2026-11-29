@@ -61,7 +61,11 @@ VSOutput vertMain(VSInput input, uint instanceID : SV_InstanceID,
 }
 
 [shader("fragment")]
-float4 fragMain(PSInput input) : SV_Target0
+float4 fragMain(PSInput input
+#if defined(OIT_MULTISAMPLED_GATHER)
+    , uint sampleIndex : SV_SampleIndex
+#endif
+    ) : SV_Target0
 {
     if (SceneClipPlanesClip(input.worldPos, pc.sectionPlaneEnabled, pc.sectionPlane))
     {
@@ -70,7 +74,11 @@ float4 fragMain(PSInput input) : SV_Target0
 
 #if defined(DEBUG_OVERLAY_OIT)
     // Vertex markers keep their no-depth overlay behavior in reverse-Z order.
+#if defined(OIT_MULTISAMPLED_GATHER)
+    AppendDebugOverlayOit(input.pos, float4(input.color, 1.0), 1.0, sampleIndex);
+#else
     AppendDebugOverlayOit(input.pos, float4(input.color, 1.0), 1.0);
+#endif
     return 0.0.xxxx;
 #else
     return float4(input.color, 1.0);

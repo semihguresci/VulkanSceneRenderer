@@ -13,6 +13,14 @@ inline constexpr char kNormalValidationOit[] = "normal-validation-oit";
 inline constexpr char kNormalValidationOitFrontCull[] = "normal-validation-oit-front-cull";
 inline constexpr char kNormalValidationOitNoCull[] = "normal-validation-oit-no-cull";
 inline constexpr char kSurfaceNormalOit[] = "surface-normal-oit";
+inline constexpr char kGeometryDebugOitMsaa[] = "geometry-debug-oit-msaa";
+inline constexpr char kNormalValidationOitMsaa[] = "normal-validation-oit-msaa";
+inline constexpr char kNormalValidationOitMsaaFrontCull[] = "normal-validation-oit-msaa-front-cull";
+inline constexpr char kNormalValidationOitMsaaNoCull[] = "normal-validation-oit-msaa-no-cull";
+inline constexpr char kSurfaceNormalOitMsaa[] = "surface-normal-oit-msaa";
+inline constexpr char kNormalValidationMsaa[] = "normal-validation-msaa";
+inline constexpr char kNormalValidationMsaaFrontCull[] = "normal-validation-msaa-front-cull";
+inline constexpr char kNormalValidationMsaaNoCull[] = "normal-validation-msaa-no-cull";
 
 struct DeferredDebugOverlayGeometryBinding {
   VkDescriptorSet descriptorSet{VK_NULL_HANDLE};

@@ -314,12 +314,17 @@ bool RendererFrontend::publishCameraViewPose(CameraViewPosePublication& publicat
     deformation->setScene(nextController.gpuBindVertices(),deformed->gpuInstances());
     for(uint32_t image=0;image<imageCount;++image) deformation->uploadFrame(image,deformed->gpuPoses());
   }
-  std::vector<VkImageView> anisotropy,diffuse;
+  std::vector<VkImageView> anisotropy, diffuse, anisotropyMsaa, diffuseMsaa;
   if(subs_.pbrAuxiliaryPass && subs_.pbrAuxiliaryPass->ready()) for(uint32_t i=0;i<imageCount;++i) {
     anisotropy.push_back(subs_.pbrAuxiliaryPass->anisotropyView(i));
     diffuse.push_back(subs_.pbrAuxiliaryPass->diffuseTransmissionView(i));
+    if (const auto view = subs_.pbrAuxiliaryPass->anisotropyMsaaView(i)) {
+      anisotropyMsaa.push_back(view);
+      diffuseMsaa.push_back(subs_.pbrAuxiliaryPass->diffuseTransmissionMsaaView(i));
+    }
   }
-  auto auxiliaryBindings=subs_.frameResourceManager->prepareAuxiliaryBindings(anisotropy,diffuse);
+  auto auxiliaryBindings = subs_.frameResourceManager->prepareAuxiliaryBindings(
+      anisotropy, diffuse, anisotropyMsaa, diffuseMsaa);
   std::optional<OpenVdbVolumeRenderer::PreparedSceneBindings> volumeBindings;
   if(subs_.openVdbVolumeRenderer) volumeBindings=subs_.openVdbVolumeRenderer->prepareSceneBindings(
       nextLighting.lightingBuffers(),manager.sceneClipBuffers(),nextLighting.pointLightBuffers(),nextLighting.areaLightBuffers());

@@ -1,11 +1,27 @@
 #include "Container/renderer/core/RendererMsaa.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
 
+#include <algorithm>
 #include <array>
 
 namespace container::renderer {
 
 namespace {
+
+bool supportsSampledMsaaAttachment(VkPhysicalDevice physicalDevice,
+                                   VkFormat format, VkImageUsageFlags usage,
+                                   VkSampleCountFlagBits samples, VkExtent2D extent) {
+  VkImageFormatProperties properties{};
+  return physicalDevice != VK_NULL_HANDLE && format != VK_FORMAT_UNDEFINED &&
+         samples != VK_SAMPLE_COUNT_1_BIT &&
+         vkGetPhysicalDeviceImageFormatProperties(
+             physicalDevice, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+             usage | VK_IMAGE_USAGE_SAMPLED_BIT,
+             0, &properties) == VK_SUCCESS &&
+         (properties.sampleCounts & samples) != 0 &&
+         extent.width <= properties.maxExtent.width &&
+         extent.height <= properties.maxExtent.height;
+}
 
 constexpr std::array<VkSampleCountFlagBits, 7> kOrderedSampleCounts = {
     VK_SAMPLE_COUNT_1_BIT,  VK_SAMPLE_COUNT_2_BIT,  VK_SAMPLE_COUNT_4_BIT,
@@ -14,6 +30,36 @@ constexpr std::array<VkSampleCountFlagBits, 7> kOrderedSampleCounts = {
 };
 
 } // namespace
+
+bool supportsSampledMsaaSceneColor(VkPhysicalDevice physicalDevice,
+                                   VkFormat format,
+                                   VkSampleCountFlagBits samples,
+                                   VkExtent2D extent) {
+  return supportsSampledMsaaAttachment(physicalDevice, format,
+                                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                       samples, extent);
+}
+
+bool supportsSampledMsaaDepthStencil(VkPhysicalDevice physicalDevice,
+                                     VkFormat format,
+                                     VkSampleCountFlagBits samples,
+                                     VkExtent2D extent) {
+  return supportsSampledMsaaAttachment(physicalDevice, format,
+                                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                       samples, extent);
+}
+
+bool supportsDeferredMsaaLighting(VkPhysicalDevice physicalDevice,
+                                 const GBufferFormats &formats,
+                                 VkSampleCountFlagBits samples, VkExtent2D extent) {
+  const std::array colors{formats.sceneColor, formats.albedo, formats.normal,
+                          formats.material, formats.emissive, formats.specular,
+                          formats.materialLayers, formats.materialSheen};
+  return supportsSampledMsaaDepthStencil(physicalDevice, formats.depthStencil, samples, extent) &&
+         std::ranges::all_of(colors, [&](VkFormat format) {
+           return supportsSampledMsaaSceneColor(physicalDevice, format, samples, extent);
+         });
+}
 
 uint32_t sampleCountToSamples(VkSampleCountFlagBits sampleCount) {
   switch (sampleCount) {

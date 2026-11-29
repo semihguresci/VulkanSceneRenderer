@@ -280,7 +280,7 @@ public:
   void dispatchTileCull(VkCommandBuffer cmd, uint32_t imageIndex, VkExtent2D screenExtent,
                         VkBuffer cameraBuffer, VkDeviceSize cameraBufferSize,
                         VkImageView depthView, float cameraNear,
-                        float cameraFar) const;
+                        float cameraFar, VkImageView depthMsaaView = VK_NULL_HANDLE) const;
   void beginClusterFrame(VkCommandBuffer cmd, uint32_t imageIndex) const;
   void beginClusterCullTimer(VkCommandBuffer cmd, uint32_t imageIndex) const;
   void endClusterCullTimer(VkCommandBuffer cmd, uint32_t imageIndex) const;
@@ -377,6 +377,9 @@ public:
            tileCullPipelineLayout_ != VK_NULL_HANDLE &&
            tiledSets_.size() == lightingBuffers_.size() && !tiledSets_.empty() &&
            tiledScratchResourcesReady();
+  }
+  [[nodiscard]] bool supportsMultisampledTileCull() const noexcept {
+    return tileCullMsaaPipeline_ != VK_NULL_HANDLE;
   }
   [[nodiscard]] const ClusteredLightCapacity &clusteredLightCapacity() const noexcept {
     return clusteredLightCapacity_;
@@ -566,6 +569,7 @@ private:
 
   // Compute pipeline
   container::gpu::ComputePipeline tileCullPipeline_{};
+  container::gpu::ComputePipeline tileCullMsaaPipeline_{};
   VkPipelineLayout tileCullPipelineLayout_{VK_NULL_HANDLE};
 
   // Descriptor resources for the compute cull shader (set 0 = camera+depth,
@@ -575,8 +579,8 @@ private:
   VkDescriptorSetLayout tileCullSet2Layout_{
       VK_NULL_HANDLE}; // tile grid + index list
   VkDescriptorPool tileCullDescriptorPool_{VK_NULL_HANDLE};
-  // Three cull sets followed by the tiled fragment set for each image.
-  std::vector<std::array<VkDescriptorSet, 4>> tiledSets_{};
+  // Three cull sets, the tiled fragment set, and the optional MSAA cull set 0.
+  std::vector<std::array<VkDescriptorSet, 5>> tiledSets_{};
 
   // Descriptor for the tiled lighting fragment shader (set 1).
   // Contains light SSBO + tile grid + light index list.

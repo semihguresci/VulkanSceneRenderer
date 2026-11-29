@@ -43,6 +43,15 @@ struct GSOutput
     [[vk::location(1)]] float3 worldPos;
 };
 
+#if defined(OIT_MULTISAMPLED_GATHER)
+struct PSInput
+{
+    float4 pos : SV_Position;
+    noperspective [[vk::location(0)]] sample float3 bary;
+    [[vk::location(1)]] sample float3 worldPos;
+};
+#endif
+
 [shader("vertex")]
 VSOutput vertMain(VSInput input, uint instanceID : SV_InstanceID,
                   uint startInstance : SV_StartInstanceLocation)
@@ -92,7 +101,11 @@ void geomMain(triangle VSOutput input[3], inout TriangleStream<GSOutput> stream)
 [earlydepthstencil]
 #endif
 [shader("fragment")]
+#if defined(OIT_MULTISAMPLED_GATHER)
+float4 fragMain(PSInput input, uint sampleIndex : SV_SampleIndex) : SV_Target0
+#else
 float4 fragMain(GSOutput input) : SV_Target0
+#endif
 {
     if (SceneClipPlanesClip(input.worldPos, pc.sectionPlaneEnabled, pc.sectionPlane))
     {
@@ -116,7 +129,18 @@ float4 fragMain(GSOutput input) : SV_Target0
     uint2 pixel = uint2(input.pos.xy);
     uint nodeIndex = AllocateOitNode(pixel);
     if (nodeIndex != INVALID_NODE_INDEX)
+    {
+#if defined(OIT_MULTISAMPLED_GATHER)
+        const float4x4 viewProj = pc.useUnjitteredCamera != 0 && uCamera.temporalInfo.w != 0u
+            ? uCamera.unjitteredViewProj : uCamera.viewProj;
+        const float4 sampleClipPosition = mul(viewProj, float4(input.worldPos, 1.0));
+        const float nodeDepth = sampleClipPosition.z / sampleClipPosition.w;
+        AppendOitNode(pixel, nodeIndex, kOitForceNearest != 0u ? 1.0 : nodeDepth, color,
+                      kOitNodeFlags | OitSampleFlags(sampleIndex));
+#else
         AppendOitNode(pixel, nodeIndex, kOitForceNearest != 0u ? 1.0 : input.pos.z, color, kOitNodeFlags);
+#endif
+    }
     return 0.0.xxxx;
 #else
     return color;

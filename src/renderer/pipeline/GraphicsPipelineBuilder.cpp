@@ -1023,6 +1023,43 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   pipelines.transparentNoCull = pipelineManager_.createGraphicsPipeline(
       transparentNoCullPCI, "transparent_no_cull_pipeline");
 
+  const auto supportsMultisampleGather = [&](RenderingPassHandle pass) {
+    return sceneSampleCount != VK_SAMPLE_COUNT_1_BIT &&
+        device_->enabledFeatures().sampleRateShading && pass != VK_NULL_HANDLE &&
+        pass->samples == sceneSampleCount && pass->depthFormat != VK_FORMAT_UNDEFINED;
+  };
+  const bool multisampleForward = supportsMultisampleGather(renderPasses.forwardLighting);
+  const bool multisampleDeferred = supportsMultisampleGather(renderPasses.deferredLightingMsaa);
+  if (multisampleForward || multisampleDeferred) {
+    const auto fragment = loadModule("spv_shaders/forward_transparent_msaa.frag.spv");
+    const std::array stages{makeStage(transVert, VK_SHADER_STAGE_VERTEX_BIT),
+                            makeStage(fragment, VK_SHADER_STAGE_FRAGMENT_BIT)};
+    const auto addMultisampledGather = [&](RenderTechniqueId technique, RenderingPassHandle pass,
+                                           const char *name,
+                                           const VkPipelineRasterizationStateCreateInfo &raster) {
+      // Gather inside the opaque scope to use the original depth samples.
+      // The transparent shader writes nodes only, never the opaque HDR target.
+      auto gather = meshPCI;
+      gather.renderPass = pass;
+      gather.pMultisampleState = &sceneMsaa;
+      gather.pRasterizationState = &raster;
+      gather.stageCount = static_cast<uint32_t>(stages.size());
+      gather.pStages = stages.data();
+      pipelines.extraHandles.push_back({
+          .key = {technique, name},
+          .pipeline = pipelineManager_.createGraphicsPipeline(gather, name)});
+    };
+    const auto addGatherVariants = [&](RenderTechniqueId technique, RenderingPassHandle pass) {
+      addMultisampledGather(technique, pass, "transparent-msaa", sceneRaster);
+      addMultisampledGather(technique, pass, "transparent-msaa-front-cull", frontCullRaster);
+      addMultisampledGather(technique, pass, "transparent-msaa-no-cull", noCullRaster);
+    };
+    if (multisampleForward)
+      addGatherVariants(RenderTechniqueId::ForwardRaster, renderPasses.forwardLighting);
+    if (multisampleDeferred)
+      addGatherVariants(RenderTechniqueId::DeferredRaster, renderPasses.deferredLightingMsaa);
+  }
+
   // Transparent picking
   pipelines.transparentPick = pipelineManager_.createGraphicsPipeline(
       transparentPickPCI, "transparent_pick_pipeline");
@@ -1070,12 +1107,13 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   pipelines.bimSunHours = pipelineManager_.createGraphicsPipeline(sunHoursPCI, kBimSunHoursPipeline);
 
   const auto createDebugOverlayOitPipeline = [&](RenderingGraphicsPipelineCreateInfo info, auto stages,
-                                                const char *name, VkPipelineLayout layout, VkShaderModule fragment) {
+                                                const char *name, VkPipelineLayout layout, VkShaderModule fragment,
+                                                RenderTechniqueId technique = RenderTechniqueId::ForwardRaster) {
     stages.back() = makeStage(fragment, VK_SHADER_STAGE_FRAGMENT_BIT);
     info.pStages = stages.data();
     info.layout = layout;
     info.pColorBlendState = &noColorBlend;
-    pipelines.extraHandles.push_back({.key = {RenderTechniqueId::ForwardRaster, name},
+    pipelines.extraHandles.push_back({.key = {technique, name},
         .pipeline = pipelineManager_.createGraphicsPipeline(info, name)});
   };
 
@@ -1161,7 +1199,8 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   const auto createBimOitPipeline = [&](RenderingGraphicsPipelineCreateInfo info,
                                         const char *name, uint32_t nodeFlags = 0u,
                                         VkShaderModule fragment = VK_NULL_HANDLE,
-                                        bool xray = false) {
+                                        bool xray = false,
+                                        RenderTechniqueId technique = RenderTechniqueId::ForwardRaster) {
     std::vector<VkPipelineShaderStageCreateInfo> stages(info.pStages,
                                                       info.pStages + info.stageCount);
     stages.back() = makeStage(fragment != VK_NULL_HANDLE ? fragment : bimNativeOitFrag,
@@ -1179,7 +1218,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
     info.layout = bimNativeOitLayout;
     info.pDepthStencilState = xray ? &wfNoDepthDS : &wfDepthDS;
     info.pColorBlendState = &noColorBlend;
-    pipelines.extraHandles.push_back({.key = {RenderTechniqueId::ForwardRaster, name},
+    pipelines.extraHandles.push_back({.key = {technique, name},
         .pipeline = pipelineManager_.createGraphicsPipeline(info, name)});
   };
 
@@ -1187,6 +1226,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
       ? bimNativeOitFrag : bimIssueMarkerOitFrag;
   // The shader-edge fallback already tags its fragments as display overlays.
   const uint32_t wireframeOitFlags = useNativeWireframe ? displayOverlay : 0u;
+  const auto depthWireframePCI = wfPCI;
   createBimOitPipeline(wfPCI, kBimDepthWireframeOitPipeline, wireframeOitFlags, wireframeOitFragment);
 
   // Sorted issue pins use shader edges so their requested width works without
@@ -1203,6 +1243,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   } else {
     wfPCI.pRasterizationState = &wfFbDepthFrontCullRaster;
   }
+  const auto depthWireframeFrontCullPCI = wfPCI;
   pipelines.wireframeDepthFrontCull = pipelineManager_.createGraphicsPipeline(
       wfPCI, "wireframe_depth_front_cull_pipeline");
   createBimOitPipeline(wfPCI, kBimDepthWireframeOitFrontCullPipeline,
@@ -1215,6 +1256,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   }
 
   wfPCI.pDepthStencilState = &wfNoDepthDS;
+  const auto noDepthWireframePCI = wfPCI;
   pipelines.wireframeNoDepth = pipelineManager_.createGraphicsPipeline(
       wfPCI, "wireframe_no_depth_pipeline");
   createBimOitPipeline(wfPCI, kBimNoDepthWireframeOitPipeline, xrayWireframeOverlay,
@@ -1225,6 +1267,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   } else {
     wfPCI.pRasterizationState = &wfFbFrontCullRaster;
   }
+  const auto noDepthWireframeFrontCullPCI = wfPCI;
   pipelines.wireframeNoDepthFrontCull = pipelineManager_.createGraphicsPipeline(
       wfPCI, "wireframe_no_depth_front_cull_pipeline");
   createBimOitPipeline(wfPCI, kBimNoDepthWireframeOitFrontCullPipeline, xrayWireframeOverlay,
@@ -1416,6 +1459,42 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
       capHatchPCI, "bim_section_clip_cap_hatch_pipeline");
   createBimOitPipeline(capHatchPCI, kBimSectionCapHatchOitPipeline, sectionCapHatchOverlay);
 
+  if (multisampleForward || multisampleDeferred) {
+    const auto fragment = loadModule("spv_shaders/bim_native_oit_msaa.frag.spv");
+    const auto edgeFragment = loadModule("spv_shaders/bim_issue_marker_oit_msaa.frag.spv");
+    const auto buildOverlays = [&](RenderTechniqueId technique, RenderingPassHandle renderingPass) {
+      const auto build = [&](RenderingGraphicsPipelineCreateInfo info, const char *name,
+                             uint32_t flags, VkShaderModule shader, bool xray = false) {
+        info.pMultisampleState = &sceneMsaa;
+        info.renderPass = renderingPass;
+        createBimOitPipeline(info, name, flags, shader, xray, technique);
+      };
+      build(floorPlanPCI, kBimFloorPlanOitMsaaPipeline, displayOverlay, fragment);
+      build(pointCloudPCI, kBimNativePointOitMsaaPipeline, 0u, fragment);
+      build(curvePCI, kBimNativeCurveOitMsaaPipeline, 0u, fragment);
+      build(curveStrokePCI, kBimNativeCurveStrokeOitMsaaPipeline, 0u, fragment);
+      build(pointCloudPCI, kBimPointHighlightOitMsaaPipeline, displayOverlay, fragment);
+      build(curveStrokePCI, kBimCurveStrokeHighlightOitMsaaPipeline, displayOverlay, fragment);
+      build(pointCloudPCI, kBimPointSelectionOitMsaaPipeline, selectionOverlay, fragment);
+      build(curvePCI, kBimCurveSelectionOitMsaaPipeline, selectionOverlay, fragment);
+      build(curveStrokePCI, kBimCurveStrokeSelectionOitMsaaPipeline, selectionOverlay, fragment);
+      build(capFillPCI, kBimSectionCapFillOitMsaaPipeline, sectionCapFillOverlay, fragment);
+      build(capHatchPCI, kBimSectionCapHatchOitMsaaPipeline, sectionCapHatchOverlay, fragment);
+      build(issueMarkerOitPCI, kBimIssueMarkerOitMsaaPipeline, 0u, edgeFragment);
+      const auto wireframeFragment = useNativeWireframe ? fragment : edgeFragment;
+      build(depthWireframePCI, kBimDepthWireframeOitMsaaPipeline, wireframeOitFlags, wireframeFragment);
+      build(depthWireframeFrontCullPCI, kBimDepthWireframeOitMsaaFrontCullPipeline,
+            wireframeOitFlags, wireframeFragment);
+      build(noDepthWireframePCI, kBimNoDepthWireframeOitMsaaPipeline, xrayWireframeOverlay, wireframeFragment, true);
+      build(noDepthWireframeFrontCullPCI, kBimNoDepthWireframeOitMsaaFrontCullPipeline,
+            xrayWireframeOverlay, wireframeFragment, true);
+    };
+    if (multisampleForward)
+      buildOverlays(RenderTechniqueId::ForwardRaster, renderPasses.forwardLighting);
+    if (multisampleDeferred)
+      buildOverlays(RenderTechniqueId::DeferredRaster, renderPasses.deferredLightingMsaa);
+  }
+
   // Surface normal lines
   RenderingGraphicsPipelineCreateInfo snPCI = meshPCI;
   snPCI.stageCount = static_cast<uint32_t>(snStages.size());
@@ -1431,6 +1510,42 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   pipelines.surfaceNormalLine = pipelineManager_.createGraphicsPipeline(
       snPCI, "surface_normal_line_pipeline");
   createDebugOverlayOitPipeline(snPCI, snStages, kSurfaceNormalOit, surfaceNormalOitLayout, snOitFrag);
+
+  if (multisampleForward || multisampleDeferred) {
+    const auto markerFragment = loadModule("spv_shaders/geometry_debug_oit_msaa.frag.spv");
+    const auto tintFragment = loadModule("spv_shaders/normal_validation_oit_msaa.frag.spv");
+    const auto lineFragment = loadModule("spv_shaders/surface_normals_oit_msaa.frag.spv");
+    auto lineStages = snStages;
+    lineStages[1] = makeStage(loadModule("spv_shaders/surface_normals_oit_msaa.geom.spv"),
+                              VK_SHADER_STAGE_GEOMETRY_BIT);
+    const auto buildDiagnostics = [&](RenderTechniqueId technique, RenderingPassHandle renderingPass) {
+      const auto multisample = [&](RenderingGraphicsPipelineCreateInfo info) {
+        info.pMultisampleState = &sceneMsaa;
+        info.renderPass = renderingPass;
+        return info;
+      };
+      createDebugOverlayOitPipeline(multisample(dbgPCI), dbgStages, kGeometryDebugOitMsaa,
+                                    geometryDebugOitLayout, markerFragment, technique);
+      createDebugOverlayOitPipeline(multisample(snPCI), lineStages, kSurfaceNormalOitMsaa,
+                                    surfaceNormalOitLayout, lineFragment, technique);
+
+      const auto buildNormalTint = [&](RenderingGraphicsPipelineCreateInfo info,
+                                       const char *opaqueName, const char *transparentName) {
+        info = multisample(info);
+        pipelines.extraHandles.push_back({.key = {technique, opaqueName},
+            .pipeline = pipelineManager_.createGraphicsPipeline(info, opaqueName)});
+        createDebugOverlayOitPipeline(info, nvStages, transparentName, normalValidationOitLayout,
+                                      tintFragment, technique);
+      };
+      buildNormalTint(nvPCI, kNormalValidationMsaa, kNormalValidationOitMsaa);
+      buildNormalTint(nvFrontCullPCI, kNormalValidationMsaaFrontCull, kNormalValidationOitMsaaFrontCull);
+      buildNormalTint(nvNoCullPCI, kNormalValidationMsaaNoCull, kNormalValidationOitMsaaNoCull);
+    };
+    if (multisampleForward)
+      buildDiagnostics(RenderTechniqueId::ForwardRaster, renderPasses.forwardLighting);
+    if (multisampleDeferred)
+      buildDiagnostics(RenderTechniqueId::DeferredRaster, renderPasses.deferredLightingMsaa);
+  }
 
   // Object normals debug
   RenderingGraphicsPipelineCreateInfo onPCI = meshPCI;
@@ -1519,6 +1634,31 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   tlPCI.renderPass = renderPasses.lighting;
   pipelines.tiledPointLight = pipelineManager_.createGraphicsPipeline(
       tlPCI, "tiled_point_light_pipeline");
+
+  if (multisampleDeferred) {
+    const bool hasDdgi = descriptorLayouts.ddgiRead != VK_NULL_HANDLE;
+    const auto addMultisampleDeferredLighting = [&](RenderingGraphicsPipelineCreateInfo info,
+                                                    VkShaderModule vertex, const char *fragmentPath,
+                                                    const char *name) {
+      const std::array stages{makeStage(vertex, VK_SHADER_STAGE_VERTEX_BIT),
+                              makeStage(loadModule(fragmentPath), VK_SHADER_STAGE_FRAGMENT_BIT)};
+      info.renderPass = renderPasses.deferredLightingMsaa;
+      info.pMultisampleState = &sceneMsaa;
+      info.stageCount = static_cast<uint32_t>(stages.size());
+      info.pStages = stages.data();
+      pipelines.extraHandles.push_back({
+          .key = {RenderTechniqueId::DeferredRaster, name},
+          .pipeline = pipelineManager_.createGraphicsPipeline(info, name)});
+    };
+    addMultisampleDeferredLighting(fsPCI, dirVert,
+        hasDdgi ? "spv_shaders/deferred_directional_msaa.frag.spv"
+                : "spv_shaders/deferred_directional_msaa_no_ddgi.frag.spv",
+        hasDdgi ? "deferred-directional-msaa" : "deferred-directional-msaa-no-ddgi");
+    addMultisampleDeferredLighting(tlPCI, tlVert,
+        hasDdgi ? "spv_shaders/tiled_lighting_msaa.frag.spv"
+                : "spv_shaders/tiled_lighting_msaa_no_ddgi.frag.spv",
+        hasDdgi ? "deferred-tiled-msaa" : "deferred-tiled-msaa-no-ddgi");
+  }
 
   pipelines.handleRegistry = buildGraphicsPipelineHandleRegistry(pipelines);
 

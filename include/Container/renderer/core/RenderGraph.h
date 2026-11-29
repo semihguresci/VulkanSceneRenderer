@@ -66,6 +66,7 @@ enum class RenderPassId : uint8_t {
   OpenVdbVolume,
   ReflectionSurfaceIds,
   BimReflectionDisplayOverlays,
+  VolumetricFogPrepare,
   Count,
   Invalid = Count,
 };
@@ -120,6 +121,7 @@ enum class RenderResourceId : uint8_t {
   GBufferAnisotropy,
   GBufferDiffuseTransmission,
   ReflectionSurfaceIds,
+  VolumetricFogFroxels,
   Count,
   Invalid = Count,
 };

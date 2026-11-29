@@ -42,6 +42,7 @@ endif()
 file(GLOB SLANG_SOURCES CONFIGURE_DEPENDS "${SHADERS_DIR}/*.slang")
 set(SLANG_INCLUDE_SHADER_NAMES
     depth_normal_common.slang
+    deferred_gbuffer_common.slang
     ltc_path_profile.slang
     surface_normal_common.slang
     pbr_material_common.slang
@@ -78,6 +79,7 @@ set(SLANG_INCLUDE_SHADER_NAMES
     openvdb_multiple_scattering.slang
     openvdb_transparency.slang
     openvdb_sparse.slang
+    openvdb_fog_intervals.slang
     draw_indirect_common.slang
     frustum_sphere_common.slang
     bim_residency_flags_common.slang
@@ -89,6 +91,7 @@ set(SLANG_INCLUDE_SHADER_NAMES
     aerial_perspective.slang
     ray_shadow_data.slang
     ray_shadow_receiver_common.slang
+    standard_msaa_locations.slang
     ray_shadow_read.slang
     ray_visibility_common.slang
     ray_scene_data.slang
@@ -126,6 +129,7 @@ set(SLANG_COMPUTE_SHADER_NAMES
     bloom_upsample.slang
     exposure_histogram.slang
     oit_native_compose.slang
+    oit_native_compose_msaa.slang
     temporal_compose.slang
     fsr_inputs.slang
     openvdb_volume.slang
@@ -256,6 +260,11 @@ foreach(SLANG_SOURCE ${SLANG_SOURCES})
 endforeach()
 
 add_slang_output(
+    SLANG_OUTPUTS "${SHADERS_DIR}/forward_transparent.slang" "fragMain"
+    "${COMPILED_SHADERS_DIR}/forward_transparent_msaa.frag.spv"
+    -DOIT_MULTISAMPLED_GATHER=1)
+
+add_slang_output(
     SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_debug.slang" "fragMain"
     "${COMPILED_SHADERS_DIR}/bim_floor_plan_display_depth.frag.spv"
     -DBIM_FLOOR_PLAN_DISPLAY_DEPTH=1)
@@ -263,14 +272,30 @@ add_slang_output(
     SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_debug.slang" "fragMain"
     "${COMPILED_SHADERS_DIR}/bim_native_oit.frag.spv" -DBIM_NATIVE_OIT=1)
 add_slang_output(
+    SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_debug.slang" "fragMain"
+    "${COMPILED_SHADERS_DIR}/bim_native_oit_msaa.frag.spv"
+    -DBIM_NATIVE_OIT=1 -DOIT_MULTISAMPLED_GATHER=1)
+add_slang_output(
     SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_fallback.slang" "fragMain"
     "${COMPILED_SHADERS_DIR}/bim_issue_marker_oit.frag.spv" -DBIM_ISSUE_MARKER_OIT=1)
+add_slang_output(
+    SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_fallback.slang" "fragMain"
+    "${COMPILED_SHADERS_DIR}/bim_issue_marker_oit_msaa.frag.spv"
+    -DBIM_ISSUE_MARKER_OIT=1 -DOIT_MULTISAMPLED_GATHER=1)
 
 foreach(DEBUG_OVERLAY_SHADER geometry_debug normal_validation surface_normals)
     add_slang_output(
         SLANG_OUTPUTS "${SHADERS_DIR}/${DEBUG_OVERLAY_SHADER}.slang" "fragMain"
         "${COMPILED_SHADERS_DIR}/${DEBUG_OVERLAY_SHADER}_oit.frag.spv" -DDEBUG_OVERLAY_OIT=1)
+    add_slang_output(
+        SLANG_OUTPUTS "${SHADERS_DIR}/${DEBUG_OVERLAY_SHADER}.slang" "fragMain"
+        "${COMPILED_SHADERS_DIR}/${DEBUG_OVERLAY_SHADER}_oit_msaa.frag.spv"
+        -DDEBUG_OVERLAY_OIT=1 -DOIT_MULTISAMPLED_GATHER=1)
 endforeach()
+add_slang_output(
+    SLANG_OUTPUTS "${SHADERS_DIR}/surface_normals.slang" "geomMain"
+    "${COMPILED_SHADERS_DIR}/surface_normals_oit_msaa.geom.spv"
+    -DDEBUG_OVERLAY_OIT=1 -DOIT_MULTISAMPLED_GATHER=1)
 
 # Optional forward fragment queries handle opaque MSAA receivers that differ
 # from the single resolved-depth visibility buffer. Baseline lighting shaders
@@ -283,15 +308,41 @@ add_slang_output(
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/screen_reflections.slang" "computeMain"
     "${COMPILED_SHADERS_DIR}/screen_reflections_ray.comp.spv"
     -DSCREEN_REFLECTION_RAY_QUERY=1 -capability spvRayQueryKHR)
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/screen_reflections.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/screen_reflections_msaa.comp.spv" -DSCREEN_REFLECTION_MSAA=1)
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/screen_reflections.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/screen_reflections_msaa_ray.comp.spv"
+    -DSCREEN_REFLECTION_MSAA=1 -DSCREEN_REFLECTION_RAY_QUERY=1 -capability spvRayQueryKHR)
 
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/hiz_generate.slang" "computeMain"
     "${COMPILED_SHADERS_DIR}/screen_reflections_hiz.comp.spv" -DHIZ_REFLECTION_NEAREST=1)
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/hiz_generate.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/screen_reflections_hiz_msaa.comp.spv"
+    -DHIZ_REFLECTION_NEAREST=1 -DHIZ_REFLECTION_MSAA=1)
 
-foreach(FOG_STAGE inject integrate composite)
+foreach(FOG_STAGE inject integrate composite composite_msaa)
     string(TOUPPER "${FOG_STAGE}" FOG_DEFINE)
     add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/volumetric_fog.slang" "computeMain"
         "${COMPILED_SHADERS_DIR}/volumetric_fog_${FOG_STAGE}.comp.spv" "-DFOG_${FOG_DEFINE}=1")
 endforeach()
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/volumetric_fog.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/volumetric_fog_composite_msaa_layers.comp.spv"
+    -DFOG_COMPOSITE_MSAA=1 -DVOLUMETRIC_FOG_LAYERED_SAMPLES=1)
+
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/openvdb_volume.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/openvdb_volume_msaa.comp.spv" -DOPENVDB_MSAA=1)
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/openvdb_volume.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/openvdb_volume_msaa_layers.comp.spv"
+    -DOPENVDB_MSAA=1 -DOPENVDB_VOLUME_LAYERED_SAMPLES=1)
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/openvdb_volume.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/openvdb_volume_msaa_fog.comp.spv"
+    -DOPENVDB_MSAA=1 -DOPENVDB_COMBINED_FOG=1)
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/openvdb_volume.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/openvdb_volume_msaa_fog_layers.comp.spv"
+    -DOPENVDB_MSAA=1 -DOPENVDB_COMBINED_FOG=1 -DOPENVDB_VOLUME_LAYERED_SAMPLES=1)
+
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/oit_native_compose_msaa.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/oit_native_compose_msaa_layers.comp.spv" -DOIT_OPAQUE_SAMPLE_ARRAY=1)
 
 # Vulkan guarantees only four bound descriptor sets. Keep raster lighting
 # usable on that limit without reserving a fifth set for optional DDGI.
@@ -299,6 +350,16 @@ foreach(DDGI_LIGHTING_SHADER forward_opaque deferred_directional point_light til
     add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/${DDGI_LIGHTING_SHADER}.slang" "fragMain"
         "${COMPILED_SHADERS_DIR}/${DDGI_LIGHTING_SHADER}_no_ddgi.frag.spv" -DDDGI_DISABLED=1)
 endforeach()
+foreach(DEFERRED_MSAA_LIGHTING_SHADER deferred_directional tiled_lighting)
+    add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/${DEFERRED_MSAA_LIGHTING_SHADER}.slang" "fragMain"
+        "${COMPILED_SHADERS_DIR}/${DEFERRED_MSAA_LIGHTING_SHADER}_msaa.frag.spv" -DDEFERRED_MSAA_GBUFFER=1)
+    add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/${DEFERRED_MSAA_LIGHTING_SHADER}.slang" "fragMain"
+        "${COMPILED_SHADERS_DIR}/${DEFERRED_MSAA_LIGHTING_SHADER}_msaa_no_ddgi.frag.spv"
+        -DDEFERRED_MSAA_GBUFFER=1 -DDDGI_DISABLED=1)
+endforeach()
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/tile_light_cull.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/tile_light_cull_msaa.comp.spv" -DDEFERRED_MSAA_GBUFFER=1)
+
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/forward_opaque.slang" "fragMain"
     "${COMPILED_SHADERS_DIR}/forward_opaque_ray_no_ddgi.frag.spv"
     -DDDGI_DISABLED=1 -DFORWARD_RAY_QUERY=1 -capability spvRayQueryKHR)

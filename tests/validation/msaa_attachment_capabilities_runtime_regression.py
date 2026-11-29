@@ -54,19 +54,30 @@ def layer_files(directory, name):
 
 
 def layer_environment(output, overrides, validation, profiles, *, profile_name=PROFILE_NAME,
-                      property_structure="VkPhysicalDeviceVulkan12Properties"):
+                      property_structure="VkPhysicalDeviceVulkan12Properties", feature_overrides=None):
     settings = ["khronos_validation.validate_sync = true"]
     layer_paths = [validation]
     instance_layers = [VALIDATION]
     env = os.environ.copy()
     env.pop("VK_LOADER_LAYERS_ENABLE", None)
-    if overrides:
+    if overrides or feature_overrides:
+        simulation = []
+        capabilities = {}
+        if overrides:
+            capabilities["properties"] = {property_structure: overrides}
+            simulation.append("SIMULATE_PROPERTIES_BIT")
+        if feature_overrides:
+            capabilities["features"] = {"VkPhysicalDeviceFeatures": feature_overrides}
+            simulation.append("SIMULATE_FEATURES_BIT")
+            env.update(VK_KHRONOS_PROFILES_DEFAULT_FEATURE_VALUES="DEFAULT_FEATURE_VALUES_DEVICE",
+                       VK_KHRONOS_PROFILES_UNKNOWN_FEATURE_VALUES="UNKNOWN_FEATURE_VALUES_DEVICE")
+        simulation = ",".join(simulation)
         profile = {
             "$schema": "https://schema.khronos.org/vulkan/profiles-0.8.2-276.json#",
-            "capabilities": {"test": {"properties": {property_structure: overrides}}},
+            "capabilities": {"test": capabilities},
             "profiles": {profile_name: {
                 "version": 1, "api-version": "1.2.0", "label": "Container Vulkan capability regression",
-                "description": "Simulate constrained physical-device properties",
+                "description": "Simulate constrained physical-device capabilities",
                 "contributors": {"Container": {"company": "Container"}},
                 "history": [{"revision": 1, "date": "2026-11-13", "author": "Container", "comment": "Initial test"}],
                 "capabilities": ["test"],
@@ -75,18 +86,18 @@ def layer_environment(output, overrides, validation, profiles, *, profile_name=P
         path = output / f"{profile_name}.json"
         path.write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
         layer_paths.append(profiles)
-        # Vulkan Validation must see physical-device properties after Profiles has overridden them.
+        # Vulkan Validation must see the physical-device capabilities overridden by Profiles.
         instance_layers.append(PROFILES)
         settings.extend([
             "khronos_profiles.profile_emulation = true",
             f"khronos_profiles.profile_file = {path.as_posix()}",
             f"khronos_profiles.profile_name = {profile_name}",
-            "khronos_profiles.simulate_capabilities = SIMULATE_PROPERTIES_BIT",
+            f"khronos_profiles.simulate_capabilities = {simulation}",
             "khronos_profiles.emulate_portability = false",
             "khronos_profiles.debug_actions = DEBUG_ACTION_STDOUT_BIT",
         ])
         env.update(VK_KHRONOS_PROFILES_PROFILE_FILE=str(path), VK_KHRONOS_PROFILES_PROFILE_NAME=profile_name,
-                   VK_KHRONOS_PROFILES_SIMULATE_CAPABILITIES="SIMULATE_PROPERTIES_BIT",
+                   VK_KHRONOS_PROFILES_SIMULATE_CAPABILITIES=simulation,
                    VK_KHRONOS_PROFILES_EMULATE_PORTABILITY="false",
                    VK_KHRONOS_PROFILES_DEBUG_ACTIONS="DEBUG_ACTION_STDOUT_BIT",
                    VK_KHRONOS_PROFILES_DEBUG_REPORTS="DEBUG_REPORT_NOTIFICATION_BIT,DEBUG_REPORT_WARNING_BIT,DEBUG_REPORT_ERROR_BIT")
@@ -96,7 +107,8 @@ def layer_environment(output, overrides, validation, profiles, *, profile_name=P
                 VK_LAYER_SETTINGS_PATH=str(output))
 
 
-def verify_layers(log, validation_library, profiles_library, *, profile_name=PROFILE_NAME):
+def verify_layers(log, validation_library, profiles_library, *, profile_name=PROFILE_NAME,
+                  simulation="SIMULATE_PROPERTIES_BIT"):
     for kind in ("Insert instance", "Inserted device"):
         match = re.search(rf'{kind} layer "{VALIDATION}" \(([^\r\n]+)\)', log)
         require(match and Path(match[1]).resolve() == validation_library, "The pinned validation layer was not used")
@@ -106,8 +118,8 @@ def verify_layers(log, validation_library, profiles_library, *, profile_name=PRO
     else:
         require(match and Path(match[1]).resolve() == profiles_library and
                 f"Overriding device capabilities with the '{profile_name}' profile capabilities." in log and
-                "simulate_capabilities: SIMULATE_PROPERTIES_BIT" in log and "PROFILES ERROR:" not in log,
-                "The pinned Profiles layer did not apply the expected property override")
+                f"simulate_capabilities: {simulation}" in log and "PROFILES ERROR:" not in log,
+                "The pinned Profiles layer did not apply the expected capability override")
 
 
 def resolve_policy(capture, case):

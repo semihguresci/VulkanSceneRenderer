@@ -10,7 +10,11 @@
 ConstantBuffer<TileCullPushConstants> pc;
 
 [[vk::binding(0, 0)]] ConstantBuffer<CameraBuffer> uCamera;
+#ifdef DEFERRED_MSAA_GBUFFER
+[[vk::binding(1, 0)]] Texture2DMS<float> gDepthTexture;
+#else
 [[vk::binding(1, 0)]] Texture2D<float>             gDepthTexture;
+#endif
 [[vk::binding(0, 1)]] StructuredBuffer<PointLightData> uLights;
 [[vk::binding(0, 2)]] RWStructuredBuffer<TileLightGrid> uTileGrid;
 [[vk::binding(1, 2)]] RWStructuredBuffer<uint>          uLightIndexList;
@@ -40,7 +44,12 @@ void computeMain(
 
     uint screenWidth = 0u;
     uint screenHeight = 0u;
+#ifdef DEFERRED_MSAA_GBUFFER
+    uint sampleCount;
+    gDepthTexture.GetDimensions(screenWidth, screenHeight, sampleCount);
+#else
     gDepthTexture.GetDimensions(screenWidth, screenHeight);
+#endif
 
     uint safeDepthSliceCount = max(pc.depthSliceCount, 1u);
     if (pc.tileCountX == 0u || pc.tileCountY == 0u ||
@@ -77,6 +86,22 @@ void computeMain(
 
     if (pixel.x < screenWidth && pixel.y < screenHeight)
     {
+#ifdef DEFERRED_MSAA_GBUFFER
+        // Count a pixel once if any occupied depth sample lies in this slice.
+        // A MAX-resolved depth can hide samples in farther clusters.
+        [loop] for (uint sampleIndex = 0u; sampleIndex < sampleCount; ++sampleIndex)
+        {
+            float depth = gDepthTexture.Load(int2(pixel), sampleIndex);
+            if (isfinite(depth) && depth > 0.0 && depth <= 1.0 &&
+                DepthToClusterSlice(depth, pc.cameraNear, pc.cameraFar,
+                                    safeDepthSliceCount) == sliceZ)
+            {
+                uint ignored;
+                InterlockedAdd(sharedVisiblePixelCount, 1u, ignored);
+                break;
+            }
+        }
+#else
         // G-buffer depth is a per-pixel classification input here; using Load
         // avoids filtering depth across geometry edges into the wrong cluster.
         float depth = gDepthTexture.Load(int3(pixel, 0));
@@ -87,6 +112,7 @@ void computeMain(
             uint ignored;
             InterlockedAdd(sharedVisiblePixelCount, 1u, ignored);
         }
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
 

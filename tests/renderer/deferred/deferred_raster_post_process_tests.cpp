@@ -63,7 +63,7 @@ TEST(DeferredRasterPostProcessTests, MapsExposureCameraBloomAndOitState) {
                                              .resolvedExposure = 1.4f,
                                              .cameraNear = 0.25f,
                                              .cameraFar = 500.0f,
-                                             .oitEnabled = true});
+                                             .oitSampleCount = 4u});
 
   EXPECT_EQ(pc.outputMode, 12u);
   EXPECT_EQ(pc.bloomEnabled, 1u);
@@ -71,7 +71,7 @@ TEST(DeferredRasterPostProcessTests, MapsExposureCameraBloomAndOitState) {
   EXPECT_FLOAT_EQ(pc.exposure, 1.4f);
   EXPECT_FLOAT_EQ(pc.cameraNear, 0.25f);
   EXPECT_FLOAT_EQ(pc.cameraFar, 500.0f);
-  EXPECT_EQ(pc.oitEnabled, 1u);
+  EXPECT_EQ(pc.oitSampleCount, 4u);
   EXPECT_EQ(pc.exposureMode, container::gpu::kExposureModeAuto);
   EXPECT_FLOAT_EQ(pc.targetLuminance, 0.22f);
   EXPECT_FLOAT_EQ(pc.minExposure, 0.05f);
@@ -178,6 +178,7 @@ TEST(DeferredRasterPostProcessTests, FrameStateAppliesDisplayModePolicy) {
   inputs.tiledLightingReady = true;
   inputs.framebufferWidth = 65u;
   inputs.pointLightCount = 7u;
+  inputs.oitSampleCount = 4u;
 
   const auto overviewState = buildDeferredPostProcessFrameState(inputs);
   EXPECT_TRUE(overviewState.bloomActive);
@@ -185,6 +186,7 @@ TEST(DeferredRasterPostProcessTests, FrameStateAppliesDisplayModePolicy) {
   EXPECT_EQ(overviewState.pushConstants.bloomEnabled, 1u);
   EXPECT_EQ(overviewState.pushConstants.tileCountX, 5u);
   EXPECT_EQ(overviewState.pushConstants.totalLights, 7u);
+  EXPECT_EQ(overviewState.pushConstants.oitSampleCount, 4u);
   EXPECT_EQ(overviewState.pushConstants.depthSliceCount,
             container::gpu::kClusterDepthSlices);
 

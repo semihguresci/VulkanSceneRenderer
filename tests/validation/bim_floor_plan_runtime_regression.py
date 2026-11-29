@@ -385,11 +385,11 @@ def read_capture(image, frame, technique, *, extent=(WIDTH, HEIGHT)):
             "metadata": metadata, "decodedSha256": hashlib.sha256(pixels.tobytes()).hexdigest()}
 
 
-def check_floor_plan_recording(sample, route):
+def check_floor_plan_recording(sample, route, *, multisample_oit=False):
     state, metadata = sample["state"], sample["metadata"]
     require(metadata["bim"] == state["bim"], "Image sidecar and CLI BIM telemetry disagree")
     overlay = state["bim"]["floorPlan"]
-    pipeline = {"none": None, "oit": "bim-floor-plan-oit",
+    pipeline = {"none": None, "oit": "bim-floor-plan-oit-msaa" if multisample_oit else "bim-floor-plan-oit",
                 "scene-color": f"bim-floor-plan-{'depth' if overlay['depthTest'] else 'no-depth'}",
                 "presentation": f"bim-floor-plan-display-{'depth' if overlay['depthTest'] else 'no-depth'}"}[route]
     require("recordedRoute" in overlay and "recordedPipeline" in overlay,
@@ -398,7 +398,8 @@ def check_floor_plan_recording(sample, route):
             f"Expected recorded floor-plan route {route}/{pipeline}: {sample['image']}, {overlay}")
 
 
-def check_floor_plan_telemetry(sample, style, *, storey=None, has_lines=True, recorded_route=None):
+def check_floor_plan_telemetry(sample, style, *, storey=None, has_lines=True, recorded_route=None,
+                               multisample_oit=False):
     state, metadata = sample["state"], sample["metadata"]
     bim = state["bim"]
     require(metadata["bim"] == bim, "Image sidecar and CLI BIM telemetry disagree")
@@ -456,11 +457,11 @@ def check_floor_plan_telemetry(sample, style, *, storey=None, has_lines=True, re
         active = {entry["name"] for entry in state["passes"] if entry["active"]}
         require(not {"OitClear", "OitResolve"} <= active,
                 f"Legacy floor-plan fallback unexpectedly has eligible transparent work: {sample['image']}")
-    check_floor_plan_recording(sample, recorded_route)
+    check_floor_plan_recording(sample, recorded_route, multisample_oit=multisample_oit)
 
 
 def record(renderer, model, output, technique, mode, report, *, comparison, generate_only, check_telemetry,
-           dense=False, replacement=None):
+           dense=False, replacement=None, msaa_samples=1):
     frames, events = sequence_plan(mode, comparison, dense=dense, replacement=replacement)
     name = f"{technique}-{mode}"
     sequence = output / f"{name}.sequence.json"
@@ -486,7 +487,7 @@ def record(renderer, model, output, technique, mode, report, *, comparison, gene
     lighting = [] if gui_reload else ["--environment-intensity", "0", "--directional-intensity", "2",
                                       "--directional-direction", "-.3", "-.2", "-1", "--bounce-intensity", "0"]
     command = [str(renderer), "--model", str(model), "--import-scale", "1", "--hidden", *ui, "--validation",
-               "--width", str(width), "--height", str(height), "--msaa", "1", *temporal, "--no-bloom",
+               "--width", str(width), "--height", str(height), "--msaa", str(msaa_samples), *temporal, "--no-bloom",
                "--render-technique", technique, "--display-mode", display_mode, "--exposure", "1",
                "--camera-position", *map(str, position), "--camera-target", *map(str, target), "--camera-fov", str(FOV),
                "--sky", "plain", "--sky-horizon", "0", "0", "0", *lighting,
@@ -798,7 +799,7 @@ def check_overview_depth_diagnostics(technique, images, *, dense):
     return diagnostics
 
 
-def check_depth_transparency(samples, evidence, *, mode="depth-transparency", dense=False):
+def check_depth_transparency(samples, evidence, *, mode="depth-transparency", dense=False, multisample_oit=False):
     import numpy as np
 
     fixed_camera(samples)
@@ -817,6 +818,9 @@ def check_depth_transparency(samples, evidence, *, mode="depth-transparency", de
         require(sample["frame"] == frame and state["technique"] == technique
                 and sample["metadata"]["displayMode"] == (8 if overview else 0)
                 and not state["taa"]["enabled"], sample["image"])
+        if multisample_oit:
+            require(state["msaaSamples"] == 4,
+                    f"{technique}/{stage}: expected 4x MSAA, got {state['msaaSamples']}")
         require(state["scene"]["auxiliaryObjectCount"] >= 9, state["scene"])
         active_passes = {row["name"] for row in state["passes"] if row["active"]}
         require({"OitClear", "OitResolve"} <= active_passes and not state["oit"]["overflowed"],
@@ -827,7 +831,8 @@ def check_depth_transparency(samples, evidence, *, mode="depth-transparency", de
                 and plan["drawCount"] > 0 and plan["pipelineReady"], plan)
         recorded_route = "none" if stage == "off" else "presentation" if stage == "no-depth" else "oit"
         check_floor_plan_telemetry(sample, settings(enabled=stage != "off", depth=stage != "no-depth",
-                                                   color=LIT_OCCLUSION_COLOR), recorded_route=recorded_route)
+                                                   color=LIT_OCCLUSION_COLOR), recorded_route=recorded_route,
+                                   multisample_oit=multisample_oit)
         by_technique.setdefault(technique, {})[stage] = sample["pixels"].astype(np.int16)
 
     for technique, images in by_technique.items():
@@ -906,12 +911,14 @@ def check_depth_transparency_linear(samples):
     return {"rawFramesExact": len(samples)}
 
 
-def run_depth_transparency(renderer, model, output, report, *, generate_only, dense=False):
+def run_depth_transparency(renderer, model, output, report, *, generate_only, dense=False, multisample_oit=False):
     captures = {}
-    for mode, cases in DEPTH_TRANSPARENCY_RUNS.items():
+    modes = ("depth-transparency",) if multisample_oit else DEPTH_TRANSPARENCY_RUNS
+    for mode in modes:
+        cases = DEPTH_TRANSPARENCY_RUNS[mode]
         captures[mode] = record(renderer, model, output, cases[0][2], mode, report,
                                  comparison="forward-raster", generate_only=generate_only, check_telemetry=False,
-                                 dense=dense)
+                                 dense=dense, msaa_samples=4 if multisample_oit else 1)
     if generate_only:
         return
     checks = report["checks"].setdefault("depthTransparency", {})
@@ -924,9 +931,14 @@ def run_depth_transparency(renderer, model, output, report, *, generate_only, de
                         and state["scene"]["auxiliaryObjectCount"] >= DENSE_REAR_LAYERS + 7,
                         f"Dense roof fixture did not fit its original OIT pool: {sample['image']}, {oit}")
         checks["denseRearLayerCount"] = DENSE_REAR_LAYERS
-    checks["sceneLinear"] = check_depth_transparency_linear(captures["linear-depth-transparency"])
-    for mode in ("depth-transparency", "overview-depth-transparency"):
-        check_depth_transparency(captures[mode], checks.setdefault(mode, {}), mode=mode, dense=dense)
+    if "linear-depth-transparency" in captures:
+        checks["sceneLinear"] = check_depth_transparency_linear(captures["linear-depth-transparency"])
+    for mode, samples in captures.items():
+        if mode != "linear-depth-transparency":
+            check_depth_transparency(samples, checks.setdefault(mode, {}), mode=mode, dense=dense,
+                                     multisample_oit=multisample_oit)
+    if multisample_oit:
+        checks["msaaSamples"] = 4
 
 
 def check_shadow_cascades_plan(samples, evidence, *, lit):
@@ -1074,6 +1086,8 @@ def main():
                          help="check depth-tested line ordering in one live Deferred/Forward sequence")
     focused.add_argument("--dense-depth-transparency-only", action="store_true",
                          help="check depth-tested plan visibility and diagnostic isolation over 64 rear roofs")
+    focused.add_argument("--msaa-depth-transparency-only", action="store_true",
+                         help="check depth-tested plan ordering across both raster engines at 4x MSAA")
     focused.add_argument("--shadow-cascades-only", action="store_true",
                          help="check source-elevation plan visibility in Shadow Cascades and Lit")
     focused.add_argument("--gui-reload-only", action="store_true",
@@ -1090,7 +1104,8 @@ def main():
             (args.expect_missing_forward_overlay and args.comparison != "forward-raster")):
         parser.error("The baseline option must match --comparison")
     expect_missing = args.expect_missing_path_overlay or args.expect_missing_forward_overlay
-    depth_only = args.depth_transparency_only or args.dense_depth_transparency_only
+    depth_only = (args.depth_transparency_only or args.dense_depth_transparency_only
+                  or args.msaa_depth_transparency_only)
     if (args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only or depth_only) and expect_missing:
         parser.error("Focused raster checks require working overlays")
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
@@ -1128,7 +1143,8 @@ def main():
                 run_shadow_cascades_plan(renderer, model, output, report, generate_only=args.generate_only)
             else:
                 run_depth_transparency(renderer, model, output, report, generate_only=args.generate_only,
-                                       dense=args.dense_depth_transparency_only)
+                                       dense=args.dense_depth_transparency_only,
+                                       multisample_oit=args.msaa_depth_transparency_only)
             if not args.generate_only:
                 require(hashlib.sha256(renderer.read_bytes()).hexdigest() == report["executableSha256"],
                         "Renderer executable changed during capture")

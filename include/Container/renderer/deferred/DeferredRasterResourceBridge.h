@@ -15,6 +15,7 @@ enum class DeferredRasterFramebufferId {
   BimGBuffer,
   TransparentPick,
   Lighting,
+  LightingMsaa,
   TransformGizmo,
 };
 
@@ -42,6 +43,7 @@ enum class DeferredRasterDescriptorSetId {
   Light,
   TiledLighting,
   FrameLighting,
+  FrameLightingMsaa,
   PostProcess,
   Oit,
 };
@@ -65,6 +67,8 @@ enum class DeferredRasterSamplerId {
     return "transparent-pick-framebuffer";
   case DeferredRasterFramebufferId::Lighting:
     return "lighting-framebuffer";
+  case DeferredRasterFramebufferId::LightingMsaa:
+    return "lighting-framebuffer-msaa";
   case DeferredRasterFramebufferId::TransformGizmo:
     return "transform-gizmo-framebuffer";
   }
@@ -122,6 +126,8 @@ enum class DeferredRasterSamplerId {
     return "tiled-lighting-descriptor-set";
   case DeferredRasterDescriptorSetId::FrameLighting:
     return "frame-lighting-descriptor-set";
+  case DeferredRasterDescriptorSetId::FrameLightingMsaa:
+    return "frame-lighting-msaa-descriptor-set";
   case DeferredRasterDescriptorSetId::PostProcess:
     return "post-process-descriptor-set";
   case DeferredRasterDescriptorSetId::Oit:

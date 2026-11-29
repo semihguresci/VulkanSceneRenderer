@@ -16,6 +16,8 @@ enum class GBufferViewMode : uint32_t;
 
 namespace container::renderer {
 
+struct FrameRecordParams;
+
 struct DeferredPostProcessPushConstantInputs {
   uint32_t outputMode{0};
   bool bloomEnabled{false};
@@ -31,7 +33,7 @@ struct DeferredPostProcessPushConstantInputs {
   uint32_t tileCountX{1};
   uint32_t totalLights{0};
   uint32_t depthSliceCount{container::gpu::kClusterDepthSlices};
-  bool oitEnabled{false};
+  uint32_t oitSampleCount{0};
 };
 
 struct DeferredPostProcessFrameInputs {
@@ -50,8 +52,11 @@ struct DeferredPostProcessFrameInputs {
   bool tiledLightingReady{false};
   uint32_t framebufferWidth{0};
   uint32_t pointLightCount{0};
-  bool transparentOitActive{false};
+  uint32_t oitSampleCount{0};
 };
+
+[[nodiscard]] uint32_t postProcessOitSampleCount(
+    const FrameRecordParams &frame, bool oitResolveActive);
 
 struct DeferredPostProcessFrameState {
   container::gpu::PostProcessPushConstants pushConstants{};

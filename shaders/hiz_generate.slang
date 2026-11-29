@@ -12,16 +12,31 @@
 ConstantBuffer<HiZPushConstants> pc;
 
 #if HIZ_REFLECTION_NEAREST
+#if defined(HIZ_REFLECTION_MSAA)
+[[vk::binding(0, 0)]] Texture2DMS<float> gSrcDepth;
+#else
 [[vk::binding(0, 0)]] Texture2D<float2> gSrcDepth;
+#endif
 [[vk::binding(2, 0)]] [[vk::image_format("rg32f")]] RWTexture2D<float2> gDstMip;
 
-float2 LoadSourceDepth(uint2 coord)
+float2 LoadSourceDepth(uint2 coord, uint samples)
 {
+#if defined(HIZ_REFLECTION_MSAA)
+    float2 interval = float2(0.0, 1.0);
+    for (uint sampleIndex = 0u; sampleIndex < samples; ++sampleIndex)
+    {
+        const float depth = gSrcDepth.Load(int2(coord), sampleIndex);
+        if (isfinite(depth) && depth > 0.0 && depth <= 1.0)
+            interval = float2(max(interval.x, depth), min(interval.y, depth));
+    }
+    return interval;
+#else
     float2 depth = gSrcDepth.Load(int3(coord, 0));
     // Virtual mip one reads the single-channel scene depth. Zero is sky.
     if (pc.dstMipLevel == 1u)
         return (isfinite(depth.x) && depth.x > 0.0 && depth.x <= 1.0) ? depth.xx : float2(0.0, 1.0);
     return depth;
+#endif
 }
 #else
 [[vk::binding(0, 0)]] Texture2D<float>    gSrcDepth;
@@ -46,7 +61,13 @@ void computeMain(uint3 dtid : SV_DispatchThreadID)
         return;
 
     uint2 srcExtent;
+#if defined(HIZ_REFLECTION_MSAA)
+    uint samples;
+    gSrcDepth.GetDimensions(srcExtent.x, srcExtent.y, samples);
+#else
     gSrcDepth.GetDimensions(srcExtent.x, srcExtent.y);
+    const uint samples = 1u;
+#endif
     #if HIZ_REFLECTION_NEAREST
     uint2 expectedDstExtent = max(srcExtent >> 1u, 1u);
     #else
@@ -86,7 +107,7 @@ void computeMain(uint3 dtid : SV_DispatchThreadID)
         for (uint x = srcBegin.x; x < srcEnd.x; ++x)
         {
             #if HIZ_REFLECTION_NEAREST
-            float2 sampleDepth = LoadSourceDepth(uint2(x, y));
+            float2 sampleDepth = LoadSourceDepth(uint2(x, y), samples);
             reducedDepth = float2(max(reducedDepth.x, sampleDepth.x), min(reducedDepth.y, sampleDepth.y));
             #else
             reducedDepth = min(reducedDepth, LoadSourceDepth(uint2(x, y)));

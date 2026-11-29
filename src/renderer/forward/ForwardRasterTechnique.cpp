@@ -117,6 +117,14 @@ void registerForwardRasterFrameResources(FrameResourceRegistry &registry) {
                               VK_IMAGE_USAGE_STORAGE_BIT |
                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT});
   registry.registerImage(
+      kForwardRasterTechnique,
+      std::string(forwardRasterImageKey(ForwardRasterImageId::SceneColorMsaa)),
+      FrameImageDesc{.format = VK_FORMAT_R16G16B16A16_SFLOAT,
+                     .extent = {0, 0, 1},
+                     .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                     // The active sample count is set on the frame binding.
+                     .samples = VkSampleCountFlagBits{}});
+  registry.registerImage(
       kForwardRasterTechnique, "pick-id",
       FrameImageDesc{.format = VK_FORMAT_R32_UINT,
                      .extent = {0, 0, 1},
@@ -173,6 +181,7 @@ void registerForwardRasterFrameResources(FrameResourceRegistry &registry) {
 
 void registerForwardRasterPipelineRecipes(PipelineRegistry &registry) {
   registry.clearTechnique(kForwardRasterTechnique);
+  registerMultisampleEditorDiagnosticRecipes(registry, kForwardRasterTechnique);
 
   const auto registerGraphicsRecipe =
       [&registry](std::string_view name,
@@ -237,6 +246,14 @@ void registerForwardRasterPipelineRecipes(PipelineRegistry &registry) {
       "transparent");
   registerTransparentRecipe("forward-transparent-front-cull");
   registerTransparentRecipe("forward-transparent-no-cull");
+  for (const auto pipeline : {ForwardRasterPipelineId::TransparentMsaa,
+                              ForwardRasterPipelineId::TransparentMsaaFrontCull,
+                              ForwardRasterPipelineId::TransparentMsaaNoCull}) {
+    registerGraphicsRecipe(forwardRasterPipelineName(pipeline),
+                           {"spv_shaders/forward_transparent.vert.spv",
+                            "spv_shaders/forward_transparent_msaa.frag.spv"},
+                           "transparent");
+  }
   registerGraphicsRecipe("geometry-debug",
                          {"spv_shaders/geometry_debug.vert.spv",
                           "spv_shaders/geometry_debug.frag.spv"}, "scene");
@@ -292,9 +309,22 @@ void registerForwardRasterPipelineRecipes(PipelineRegistry &registry) {
     registerGraphicsRecipe(pipeline, {"spv_shaders/wireframe_debug.vert.spv",
                                       "spv_shaders/bim_native_oit.frag.spv"}, kBimNativeOitLayout);
   }
+  for (const auto *pipeline : {kBimNativePointOitMsaaPipeline, kBimNativeCurveOitMsaaPipeline,
+                               kBimNativeCurveStrokeOitMsaaPipeline, kBimFloorPlanOitMsaaPipeline,
+                               kBimSectionCapFillOitMsaaPipeline,
+                               kBimSectionCapHatchOitMsaaPipeline,
+                               kBimPointHighlightOitMsaaPipeline, kBimCurveStrokeHighlightOitMsaaPipeline,
+                               kBimPointSelectionOitMsaaPipeline, kBimCurveSelectionOitMsaaPipeline,
+                               kBimCurveStrokeSelectionOitMsaaPipeline}) {
+    registerGraphicsRecipe(pipeline, {"spv_shaders/wireframe_debug.vert.spv",
+                                      "spv_shaders/bim_native_oit_msaa.frag.spv"}, kBimNativeOitLayout);
+  }
   registerGraphicsRecipe(kBimIssueMarkerOitPipeline,
                          {"spv_shaders/wireframe_fallback.vert.spv", "spv_shaders/wireframe_fallback.geom.spv",
                           "spv_shaders/bim_issue_marker_oit.frag.spv"}, kBimNativeOitLayout);
+  registerGraphicsRecipe(kBimIssueMarkerOitMsaaPipeline,
+                         {"spv_shaders/wireframe_fallback.vert.spv", "spv_shaders/wireframe_fallback.geom.spv",
+                          "spv_shaders/bim_issue_marker_oit_msaa.frag.spv"}, kBimNativeOitLayout);
   registerGraphicsRecipe("selection-outline",
                          {"spv_shaders/selection_outline.vert.spv",
                           "spv_shaders/selection_outline.frag.spv"},
@@ -729,7 +759,10 @@ forwardRasterPostProcessDescriptorSets(const FrameRecordParams &p) {
 
 [[nodiscard]] bool forwardRasterHasTransparentWork(const FrameRecordParams &p) {
   return rasterFrameAllowsOit(p) &&
-         (hasTransparentDrawCommands(p) || hasBimTransparentGeometry(p) || hasBimNativeOitDrawCommands(p));
+         (hasTransparentDrawCommands(p) || hasBimTransparentGeometry(p) || hasBimNativeOitDrawCommands(p) ||
+          ((hasMultisampleBimOverlayDraws(p) || hasMultisampleRasterWireframeOverlayDraws(p) ||
+            hasMultisampleRasterEditorDiagnosticDraws(p)) &&
+           usesMultisampleOit(p)));
 }
 
 [[nodiscard]] DeferredTransparentOitFrameResourceInputs
@@ -1025,8 +1058,8 @@ void recordForwardRasterPostProcessPass(
                     ? static_cast<uint32_t>(
                           lightingManager->pointLightsSsbo().size())
                     : 0u,
-            .transparentOitActive =
-                sharedContext.isPassActive(RenderPassId::OitResolve)},
+            .oitSampleCount = postProcessOitSampleCount(
+                p, sharedContext.isPassActive(RenderPassId::OitResolve))},
        .captureSceneLinear = p.screenshot.sceneLinear,
        .encodeSrgbOutput = p.postProcess.encodeSrgbOutput,
        .recordAfterFullscreenDraw = [&sharedContext, &p, extent,
@@ -1416,9 +1449,7 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
                 [sharedContext = context.deferredRaster](VkCommandBuffer cmd, const FrameRecordParams &p) {
                   const bool oitActive = sharedContext && sharedContext->isPassActive(RenderPassId::OitClear) &&
                                          sharedContext->isPassActive(RenderPassId::OitResolve);
-                  (void)recordForwardRasterLightingPassCommands(cmd, p, oitActive);
-                  if (p.services.openVdbVolumeRenderer)
-                    p.services.openVdbVolumeRenderer->record(cmd, p, oitActive);
+                  static_cast<void>(recordForwardRasterLightingPassCommands(cmd, p, oitActive));
                 });
   graph.setPassReadiness(RenderPassId::Lighting,
                          [](const FrameRecordParams &p) {
@@ -1438,7 +1469,18 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
       {RenderResourceId::SceneColor, RenderResourceId::OitStorage});
   graph.setPassResourceTransitions(RenderPassId::Lighting, {});
   RenderGraphBuilder temporalGraph(graph);
-  registerVolumetricFogPass(temporalGraph, RenderPassId::Lighting, context.deferredRaster);
+  registerVolumetricFogPreparePass(temporalGraph, RenderPassId::Lighting, context.deferredRaster);
+  graph.addPass(RenderPassId::OpenVdbVolume,
+                [sharedContext = context.deferredRaster](VkCommandBuffer cmd, const FrameRecordParams& p) {
+                  const bool oitActive = sharedContext && sharedContext->isPassActive(RenderPassId::OitClear) &&
+                                         sharedContext->isPassActive(RenderPassId::OitResolve);
+                  p.services.openVdbVolumeRenderer->record(cmd, p, oitActive);
+                });
+  graph.setPassReadiness(RenderPassId::OpenVdbVolume, [](const FrameRecordParams& p) {
+    const auto* volume = p.services.openVdbVolumeRenderer;
+    return volume && volume->records(p) ? renderPassReady() : renderPassNotNeeded();
+  });
+  registerVolumetricFogPass(temporalGraph, RenderPassId::OpenVdbVolume, context.deferredRaster);
   registerTemporalPasses(temporalGraph, RenderPassId::VolumetricFog, context.deferredRaster);
   registerRayShadowPasses(temporalGraph);
   registerDdgiPasses(temporalGraph);
@@ -1475,7 +1517,8 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
                   [sharedContext = context.deferredRaster](
                       VkCommandBuffer cmd, const FrameRecordParams &p) {
                     if (!recordForwardRasterOitResolvePreparation(cmd, p, *sharedContext) ||
-                        temporalSceneColorLayout(p) == VK_IMAGE_LAYOUT_GENERAL) {
+                        temporalSceneColorLayout(p) == VK_IMAGE_LAYOUT_GENERAL ||
+                        multisampleEffectCompositesOit(p)) {
                       return;
                     }
                     static_cast<void>(sharedContext->oitManager()->recordNativeComposition(

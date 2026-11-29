@@ -8,6 +8,8 @@
 #define integrateFog computeMain
 #elif defined(FOG_COMPOSITE)
 #define compositeFog computeMain
+#elif defined(FOG_COMPOSITE_MSAA)
+#define compositeFogMsaa computeMain
 #endif
 
 struct FogFrameData
@@ -34,6 +36,16 @@ struct FogFrameData
 [[vk::binding(0, 1)]] ConstantBuffer<LightingBuffer> lighting;
 [[vk::binding(1, 1)]] StructuredBuffer<PointLightData> pointLights;
 [[vk::binding(2, 1)]] StructuredBuffer<AreaLightData> areaLights;
+
+#if defined(FOG_COMPOSITE_MSAA)
+#include "standard_msaa_locations.slang"
+[[vk::binding(14, 0)]] Texture2DMS<float> opaqueDepthSamples;
+#if defined(VOLUMETRIC_FOG_LAYERED_SAMPLES)
+[[vk::binding(15, 0)]] Texture2DArray<float4> opaqueColorSamples;
+#else
+[[vk::binding(15, 0)]] Texture2DMS<float4> opaqueColorSamples;
+#endif
+#endif
 
 #define OIT_SELECTION_NODES oitNodes
 #include "oit_select_common.slang"
@@ -287,11 +299,20 @@ struct FogColumns
     float4 weights;
 };
 
-float FogColumnDepth(uint2 column)
+float LoadFogOpaqueDepth(uint2 pixel, uint sampleIndex)
+{
+#if defined(FOG_COMPOSITE_MSAA)
+    return opaqueDepthSamples.Load(int2(pixel), int(sampleIndex));
+#else
+    return sceneDepth.Load(int3(pixel, 0));
+#endif
+}
+
+float FogColumnDepth(uint2 column, uint sampleIndex)
 {
     float2 center = (float2(column) + 0.5.xx) * float2(fog.viewport.xy) / float2(fog.grid.xy);
     uint2 pixel = min(uint2(center), fog.viewport.xy - 1u);
-    float depth = sceneDepth.Load(int3(pixel, 0));
+    float depth = LoadFogOpaqueDepth(pixel, sampleIndex);
     if (!(depth > 0.0 && depth <= 1.0)) return fog.medium.w;
 
     float viewDepth;
@@ -311,14 +332,14 @@ float FogColumnDepth(uint2 column)
     return isfinite(viewDepth) && viewDepth >= 0.0 ? min(viewDepth, fog.medium.w) : fog.medium.w;
 }
 
-float4 FogOpaqueWeights(FogColumns columns, float viewDepth)
+float4 FogOpaqueWeights(FogColumns columns, float viewDepth, uint sampleIndex)
 {
     uint slice = min(uint(FogSliceCoordinate(viewDepth)), fog.grid.z - 1u);
     float sliceThickness = FogSliceDepth(float(slice + 1u)) - FogSliceDepth(float(slice));
-    float4 depths = float4(FogColumnDepth(columns.lo),
-                           FogColumnDepth(uint2(columns.hi.x, columns.lo.y)),
-                           FogColumnDepth(uint2(columns.lo.x, columns.hi.y)),
-                           FogColumnDepth(columns.hi));
+    float4 depths = float4(FogColumnDepth(columns.lo, sampleIndex),
+                           FogColumnDepth(uint2(columns.hi.x, columns.lo.y), sampleIndex),
+                           FogColumnDepth(uint2(columns.lo.x, columns.hi.y), sampleIndex),
+                           FogColumnDepth(columns.hi, sampleIndex));
     // Keep within-slice filtering and reject depths separated by two or
     // more slices' worth of distance. At sub-froxel geometry with no
     // compatible tap, still integrate to the pixel's exact stop depth.
@@ -362,14 +383,8 @@ float3 FoggedColor(float3 source, float viewDepth, float distancePerViewDepth,
     return fog.viewport.z == kFogScattering ? scatter : source * transmittance + scatter;
 }
 
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void compositeFog(uint3 id : SV_DispatchThreadID)
+FogColumns FogColumnsAt(float2 uv)
 {
-    if (any(id.xy >= fog.viewport.xy)) return;
-    float2 uv = (float2(id.xy) + 0.5.xx) / float2(fog.viewport.xy);
-    FogRay ray;
-    if (!MakeFogRay(uv, ray)) return;
     float2 coordinate = clamp(uv * float2(fog.grid.xy) - 0.5.xx, 0.0.xx, float2(fog.grid.xy - 1u));
     FogColumns columns;
     columns.lo = uint2(coordinate);
@@ -378,15 +393,41 @@ void compositeFog(uint3 id : SV_DispatchThreadID)
     float2 remaining = 1.0.xx - weight;
     columns.weights = float4(remaining.x * remaining.y, weight.x * remaining.y,
                              remaining.x * weight.y, weight.x * weight.y);
-    float4 source = sceneColor[id.xy];
-    float viewDepth = FogViewDepth(uv, sceneDepth.Load(int3(id.xy, 0)));
+    return columns;
+}
+
+float3 FogOpaqueColor(float3 source, float2 uv, float viewDepth, FogRay ray,
+                     FogColumns columns, uint sampleIndex)
+{
     if (fog.viewport.z == kFogFroxels)
-        source.rgb = FroxelGridColor(uv, viewDepth);
-    else
-    {
-        float4 weights = fog.viewport.z == kFogTransmittance ? columns.weights : FogOpaqueWeights(columns, viewDepth);
-        source.rgb = FoggedColor(source.rgb, viewDepth, ray.distancePerViewDepth, columns, weights);
-    }
+        return FroxelGridColor(uv, viewDepth);
+    float4 weights = fog.viewport.z == kFogTransmittance ? columns.weights :
+        FogOpaqueWeights(columns, viewDepth, sampleIndex);
+    return FoggedColor(source, viewDepth, ray.distancePerViewDepth, columns, weights);
+}
+
+float3 FogTransparentColor(TransparentNode node, float2 uv, FogRay ray, FogColumns columns)
+{
+    float nodeDepth = FogViewDepth(uv, node.depth);
+    // Opaque depths do not identify a surface in the transparent list.
+    // Keep this layer's own depth and the unmodified spatial weights.
+    return fog.viewport.z == kFogFroxels ? FroxelGridColor(uv, nodeDepth) :
+        FoggedColor(node.color.rgb, nodeDepth, ray.distancePerViewDepth, columns, columns.weights);
+}
+
+#if !defined(FOG_COMPOSITE_MSAA)
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void compositeFog(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= fog.viewport.xy)) return;
+    float2 uv = (float2(id.xy) + 0.5.xx) / float2(fog.viewport.xy);
+    FogRay ray;
+    if (!MakeFogRay(uv, ray)) return;
+    FogColumns columns = FogColumnsAt(uv);
+    float4 source = sceneColor[id.xy];
+    float viewDepth = FogViewDepth(uv, LoadFogOpaqueDepth(id.xy, 0u));
+    source.rgb = FogOpaqueColor(source.rgb, uv, viewDepth, ray, columns, 0u);
     sceneColor[id.xy] = source;
 
     if (fog.temporal.w == 0.0 || id.x >= oitMetadata.viewportWidth || id.y >= oitMetadata.viewportHeight)
@@ -398,12 +439,58 @@ void compositeFog(uint3 id : SV_DispatchThreadID)
     {
         uint index = selected.indices[i];
         TransparentNode node = oitNodes[index];
-        float nodeDepth = FogViewDepth(uv, node.depth);
-        // Opaque depths do not identify a surface in the transparent list.
-        // Keep this layer's own depth and the unmodified spatial weights.
-        node.color.rgb = fog.viewport.z == kFogFroxels ? FroxelGridColor(uv, nodeDepth) :
-            FoggedColor(node.color.rgb, nodeDepth, ray.distancePerViewDepth, columns, columns.weights);
+        node.color.rgb = FogTransparentColor(node, uv, ray, columns);
         oitNodes[index].color = node.color;
         oitNodes[index].fogSortRank = i + 1u;
     }
 }
+#else
+float3 CompositeFogSample(uint2 pixel, uint samples, uint sampleIndex, uint head)
+{
+#if defined(VOLUMETRIC_FOG_LAYERED_SAMPLES)
+    float3 opaque = opaqueColorSamples.Load(int4(pixel, sampleIndex, 0)).rgb;
+#else
+    float3 opaque = opaqueColorSamples.Load(int2(pixel), int(sampleIndex)).rgb;
+#endif
+    float2 uv = (float2(pixel) + StandardMsaaSampleLocation(samples, sampleIndex)) / float2(fog.viewport.xy);
+    FogRay ray;
+    if (!MakeFogRay(uv, ray)) return opaque;
+    FogColumns columns = FogColumnsAt(uv);
+    float viewDepth = FogViewDepth(uv, LoadFogOpaqueDepth(pixel, sampleIndex));
+    opaque = FogOpaqueColor(opaque, uv, viewDepth, ray, columns, sampleIndex);
+
+    // Shade the current sample's sorted layers in registers. Leaving the shared
+    // list intact also leaves the transparent draw telemetry intact.
+    OitSortedNodes selected = SelectNearestOitNodes(head, oitMetadata.nodeCapacity, true, OitSampleFlags(sampleIndex));
+    float3 accumulated = 0.0.xxx;
+    float revealage = 1.0;
+    [loop] for (uint i = 0u; i < selected.count; ++i)
+    {
+        TransparentNode node = oitNodes[selected.indices[i]];
+        float alpha = isfinite(node.color.a) ? saturate(node.color.a) : 0.0;
+        float3 fogged = FogTransparentColor(node, uv, ray, columns);
+        accumulated += revealage * alpha * (all(isfinite(fogged)) ? fogged : 0.0.xxx);
+        revealage *= 1.0 - alpha;
+    }
+    return accumulated + revealage * (all(isfinite(opaque)) ? opaque : 0.0.xxx);
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void compositeFogMsaa(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= fog.viewport.xy)) return;
+    uint width, height, samples;
+    opaqueColorSamples.GetDimensions(width, height, samples);
+    if (id.x >= width || id.y >= height || !HasStandardMsaaSampleLocations(samples)) return;
+
+    uint head = INVALID_NODE_INDEX;
+    if (fog.temporal.w != 0.0 && id.x < oitMetadata.viewportWidth && id.y < oitMetadata.viewportHeight)
+        head = oitHeads[id.xy];
+    float3 resolved = 0.0.xxx;
+    [loop] for (uint sampleIndex = 0u; sampleIndex < samples; ++sampleIndex)
+        resolved += CompositeFogSample(id.xy, samples, sampleIndex, head);
+    float alpha = sceneColor[id.xy].a;
+    sceneColor[id.xy] = float4(clamp(resolved / float(samples), -65504.0.xxx, 65504.0.xxx), alpha);
+}
+#endif

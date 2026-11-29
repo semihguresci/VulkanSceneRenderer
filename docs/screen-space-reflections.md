@@ -80,6 +80,13 @@ encodes the screen trace result in RGB. In a scene-linear EXR, red, green,
 and blue carry bits 0, 1, and 2 of the reason code. Both views show the
 current screen ray before temporal filtering or ray-query fallback.
 
+With MSAA, Confidence and Source report the mean sample weights, and History
+reports the fraction of samples that reused history. Distance, Hit UV, and Miss
+Reason use the sample closest to the pixel center. The lowest sample index wins
+ties. Scene-linear diagnostic EXRs record the diagnostic values directly.
+In the sample-aware viewport, glass and participating media can still be
+composited over those values.
+
 | Code | Color | Result |
 | --- | --- | --- |
 | 0 | Black | Valid screen hit |

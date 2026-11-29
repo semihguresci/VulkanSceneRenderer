@@ -84,6 +84,8 @@ public:
                std::span<const container::gpu::AllocatedBuffer> pointLights,
                std::span<const container::gpu::AllocatedBuffer> areaLights,
                const ShadowManager& shadows);
+  // Call on the render thread after preparing the frame resources and enabling fog.
+  void prepareCombinedFogPipelines();
   // Stage only bindings 1/6/7/15 against typed lighting/clip/point/area buffers.
   // No media upload, pool replacement, live write or medium-buffer changes.
   // Active descriptor tables require one lighting and clip buffer per existing set;
@@ -110,6 +112,8 @@ public:
   // Exactly mirrors record() eligibility. Its per-pixel alpha coverage is only
   // consumed by temporal composition when this predicate is true.
   [[nodiscard]] bool records(const FrameRecordParams& frame) const noexcept;
+  [[nodiscard]] bool supportsMultisampleComposite(const FrameRecordParams& frame) const noexcept;
+  [[nodiscard]] bool supportsCombinedFog(const FrameRecordParams& frame) const noexcept;
   // OIT interleaving requires both this frame's clear and later resolve passes
   // to be active. Standalone callers default to preserving the original lists.
   void record(VkCommandBuffer commandBuffer, const FrameRecordParams& frame,
@@ -156,10 +160,24 @@ private:
   VkDescriptorSetLayout setLayout_{VK_NULL_HANDLE};
   VkDescriptorPool descriptorPool_{VK_NULL_HANDLE};
   std::vector<VkDescriptorSet> sets_;
+  struct MultisampleViews {
+    VkImageView depth{VK_NULL_HANDLE};
+    VkImageView color{VK_NULL_HANDLE};
+  };
+  std::vector<MultisampleViews> multisampleViews_;
   std::shared_ptr<const uint8_t> descriptorBindingOwner_{std::make_shared<const uint8_t>(0)};
   uint64_t descriptorBindingEpoch_{1};
   VkPipelineLayout layout_{VK_NULL_HANDLE};
   container::gpu::ComputePipeline pipeline_{};
+  std::filesystem::path multisampleShader_;
+  container::gpu::ComputePipeline multisamplePipeline_{};
+  container::gpu::ComputePipeline layeredSamplePipeline_{};
+  VkDescriptorSetLayout combinedFogSetLayout_{VK_NULL_HANDLE};
+  VkPipelineLayout combinedFogLayout_{VK_NULL_HANDLE};
+  VkDescriptorPool combinedFogDescriptorPool_{VK_NULL_HANDLE};
+  std::vector<VkDescriptorSet> combinedFogSets_;
+  container::gpu::ComputePipeline combinedFogPipeline_{};
+  container::gpu::ComputePipeline layeredCombinedFogPipeline_{};
   std::array<float, 3> minimum_{}, maximum_{};
   OpenVdbVolumeSettings settings_{};
 };

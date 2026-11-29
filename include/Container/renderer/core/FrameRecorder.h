@@ -35,6 +35,7 @@ enum class FsrFrameStage : uint8_t;
 class PbrAuxiliaryPass;
 class ScreenReflectionPass;
 class VolumetricFogPass;
+class LightingManager;
 class RayShadowManager;
 class DdgiManager;
 class BimManager;
@@ -376,7 +377,7 @@ struct FrameSensorReadbackTimestamps {
   }
 };
 
-enum class FrameBimFloorPlanRecording { None, SceneColor, Oit, Presentation };
+enum class FrameBimFloorPlanRecording { None, SceneColor, Oit, OitMsaa, Presentation };
 
 struct FrameScreenshotCapture {
   bool enabled{false};
@@ -405,6 +406,8 @@ struct FramePassServices {
   TemporalManager *temporalManager{nullptr};
   RendererTelemetry *telemetry{nullptr};
   RenderPassGpuProfiler *gpuProfiler{nullptr};
+  const LightingManager *lightingManager{nullptr};
+  const RenderGraph *renderGraph{nullptr};
 };
 
 struct FramePostProcessState {

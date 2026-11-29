@@ -73,7 +73,7 @@ def fixtures(folder):
     return mesh, bim
 
 
-def pin_depth_fixture(path):
+def pin_depth_fixture(path, *, opaque_only=False):
     meshes, elements = [], []
     for label, x, depths, alpha in PIN_DEPTH_ZONES:
         for z in depths:
@@ -82,7 +82,7 @@ def pin_depth_fixture(path):
             # Keep all wire tips covered without touching either adjacent zone.
             meshes.append(panel(mesh_id, (x - .385, PIN_HEIGHT - .40, x + .385, PIN_HEIGHT + .40), z))
             elements.append(dict(mesh_id=mesh_id, guid=f"{label}-{mesh_id}", type="IfcRoof",
-                                 color=dict(r=180, g=180, b=180, a=alpha)))
+                                 color=dict(r=180, g=180, b=180, a=255 if opaque_only else alpha)))
     path.write_text(json.dumps(dict(schema_version="1.1.0", meshes=meshes, elements=elements), indent=2) + "\n",
                     encoding="utf-8")
 
@@ -256,18 +256,20 @@ def read_capture(path, technique, *, extent=(WIDTH, HEIGHT), mode=None):
 
 
 def record(renderer, output, model, bim, sequence, frames, technique, extension, report, generate_only, *,
-           mode="lit", ordering=None, probes=None):
+           mode="lit", ordering=None, probes=None, samples=1, overlay_only_stages=None):
     name = f"{ordering}-ordering-{mode}-{extension}" if ordering else f"{technique}-{extension}"
+    if overlay_only_stages is not None:
+        name += "-opaque-only"
     screenshot = output / f"{name}.{extension}"
     log = output / f"{name}.log"
-    extent = OVERVIEW_EXTENT if ordering else (WIDTH, HEIGHT)
+    extent = OVERVIEW_EXTENT if ordering and model is None else (WIDTH, HEIGHT)
     width, height = extent
     camera_height = str({"issue-pin": PIN_HEIGHT, "clash-marker": PIN_HEIGHT,
                          "bim-hover": HOVER_CAMERA_HEIGHT}.get(ordering, 1))
-    model_args = ["--model", str(bim)] if ordering else ["--model", str(model), "--bim-model", str(bim)]
+    model_args = ["--model", str(bim)] if model is None else ["--model", str(model), "--bim-model", str(bim)]
     command = [str(renderer), *model_args, "--import-scale", "1",
                "--hidden", "--no-ui", "--validation", "--width", str(width), "--height", str(height),
-               "--msaa", "1", "--no-taa", "--no-bloom", "--render-technique", technique,
+               "--msaa", str(samples), "--no-taa", "--no-bloom", "--render-technique", technique,
                "--display-mode", mode, "--camera-position", "0", camera_height, "8", "--camera-target", "0", camera_height, "0",
                "--camera-fov", "45", "--sky", "plain", "--sky-horizon", "0", "0", "0",
                "--exposure", "1", "--directional-intensity", "2", "--directional-direction", "-.3", "-.2", "-1",
@@ -294,20 +296,28 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
         image = screenshot if frame == max(frames.values()) else output / f"{name}.frame-{frame:04}.{extension}"
         active_technique = kind.split("/", 1)[0] if ordering else technique
         pixels, state = read_capture(image, active_technique, extent=extent, mode=mode if ordering else None)
+        require(state["msaaSamples"] == samples, f"Expected {samples}x MSAA in {image}")
         require(Path(state["scene"]["auxiliary"]).resolve() == bim
-                and state["scene"]["auxiliaryObjectCount"] >= (10 if probes else 5 if ordering else 3),
+                and state["scene"]["auxiliaryObjectCount"] >= (10 if probes else 5 if model is None else 3),
                 f"Incomplete fixture in {image}")
         if ordering:
             current = state["camera"]["unjitteredViewProjColumns"]
             if projection is None:
                 projection = current
             active_passes = {row["name"] for row in state["passes"] if row["active"]}
-            require(current == projection and [column[3] for column in current] == [0, 0, 0, 1]
-                    and {"OitClear", "OitResolve"} <= active_passes and not state["oit"]["overflowed"],
-                    f"Expected fixed orthographic camera and transparent surfaces in {image}")
+            expected_oit = overlay_only_stages is None or kind.rsplit("/", 1)[-1] in overlay_only_stages
+            oit_passes = {"OitClear", "OitResolve"}
+            require(current == projection and (model is not None or [column[3] for column in current] == [0, 0, 0, 1])
+                    and oit_passes & active_passes == (oit_passes if expected_oit else set())
+                    and not state["oit"]["overflowed"],
+                    f"Unexpected camera or OIT routing in {image}: active passes {sorted(active_passes)}")
         images[kind] = pixels
         sample = dict(kind=kind, frame=frame, technique=active_technique, image=str(image),
                       revision=state["build"]["revision"], decodedSha256=hashlib.sha256(pixels.tobytes()).hexdigest())
+        if ordering:
+            sample["oitActive"] = expected_oit
+        if ordering == "mesh-hover":
+            sample["selectedMeshNodeId"] = state["gui"]["selectedMeshNodeId"]
         if probes:
             probe = state["depthProbe"]
             sample["depthProbe"] = probe
@@ -445,34 +455,61 @@ def inspect_linear_pin_depth(images, *, marker="issue-pin"):
     return {"unchangedOnFrames": compared}
 
 
-def run_pin_depth(renderer, output, report, generate_only, *, lit_only=False, marker="issue-pin"):
+def run_pin_without_glass(renderer, output, report, generate_only, samples):
+    """An annotation must activate the MSAA OIT route without surface transparency."""
+    bim = output / "issue-pin-opaque-only.bim"
+    pin_depth_fixture(bim, opaque_only=True)
+    sequence = output / "issue-pin-opaque-only.sequence.json"
+    frames = pin_depth_sequence(sequence, TECHNIQUES, ("off", "clear", "opaque", "off-again"))
+    images = record(renderer, output, None, bim, sequence, frames, TECHNIQUES[0], "png", report, generate_only,
+                    ordering="issue-pin", samples=samples, overlay_only_stages={"clear", "opaque"})
+    if generate_only:
+        return
+
+    import numpy as np
+
+    evidence = report["checks"].setdefault("issuePinOnlyOit", {})
+    for technique in TECHNIQUES:
+        off, clear, opaque, off_again = (images[f"{technique}/{stage}"] for stage in ("off", "clear", "opaque", "off-again"))
+        exposed = np.any(clear != off, axis=2)
+        visible = int(np.count_nonzero(exposed))
+        evidence[technique] = {"visiblePixels": visible, "opaqueChangedPixels": int(np.count_nonzero(np.any(opaque != off, axis=2)))}
+        require(visible >= 24 and not np.any(exposed[:, off.shape[1] // 4:]),
+                f"{technique}: exposed issue pin missing or outside its zone")
+        np.testing.assert_array_equal(opaque, off, err_msg=f"{technique}: issue pin leaked through opaque depth")
+        np.testing.assert_array_equal(off_again, off, err_msg=f"{technique}: disabled issue pin left a stale image")
+
+
+def run_pin_depth(renderer, output, report, generate_only, *, lit_only=False, marker="issue-pin", samples=1):
     bim = output / f"{marker}-depth-ordering.bim"
     pin_depth_fixture(bim)
     sequence = output / f"{marker}-ordering-lit.sequence.json"
     frames = pin_depth_sequence(sequence, TECHNIQUES, PIN_DEPTH_STAGES, marker=marker)
     lit = record(renderer, output, None, bim, sequence, frames, TECHNIQUES[0], "png", report, generate_only,
-                 ordering=marker)
+                 ordering=marker, samples=samples)
     evidence = report["checks"].setdefault("clashMarkerDepth" if marker == "clash-marker" else "issuePinDepth", {})
     if not generate_only:
         inspect_pin_depth(lit, TECHNIQUES, evidence.setdefault("lit", {}), marker=marker)
+    if samples > 1 and marker == "issue-pin":
+        run_pin_without_glass(renderer, output, report, generate_only, samples)
     if lit_only:
         return
 
     sequence = output / f"{marker}-ordering-linear.sequence.json"
     frames = pin_depth_sequence(sequence, TECHNIQUES, ("off", "behind", "front"), marker=marker)
     linear = record(renderer, output, None, bim, sequence, frames, TECHNIQUES[0], "exr", report, generate_only,
-                    ordering=marker)
+                    ordering=marker, samples=samples)
     sequence = output / f"{marker}-ordering-overview.sequence.json"
     frames = pin_depth_sequence(sequence, ("forward-raster",), PIN_DEPTH_STAGES, marker=marker)
     overview = record(renderer, output, None, bim, sequence, frames, "forward-raster", "png", report, generate_only,
-                      mode="overview", ordering=marker)
+                      mode="overview", ordering=marker, samples=samples)
     if not generate_only:
         evidence["sceneLinear"] = inspect_linear_pin_depth(linear, marker=marker)
         inspect_pin_depth(overview, ("forward-raster",), evidence.setdefault("overview", {}), mode="overview", marker=marker)
 
 
-def run_clash_depth(renderer, output, report, generate_only, *, lit_only=False):
-    run_pin_depth(renderer, output, report, generate_only, lit_only=lit_only, marker="clash-marker")
+def run_clash_depth(renderer, output, report, generate_only, *, lit_only=False, samples=1):
+    run_pin_depth(renderer, output, report, generate_only, lit_only=lit_only, marker="clash-marker", samples=samples)
 
 
 def inspect_hover_depth(images, techniques, evidence, *, mode="lit"):
@@ -559,7 +596,7 @@ def inspect_hover_depth(images, techniques, evidence, *, mode="lit"):
         evidence["diagnostics"] = inspect_overview_diagnostics(images, HOVER_DEPTH_STAGES[1:-1], "BIM hover")
 
 
-def run_hover_depth(renderer, output, report, generate_only, *, lit_only=False):
+def run_hover_depth(renderer, output, report, generate_only, *, lit_only=False, samples=1):
     bim = output / "bim-hover-depth-ordering.bim"
     hover_depth_fixture(bim)
     evidence = report["checks"].setdefault("bimHoverDepth", {})
@@ -571,7 +608,7 @@ def run_hover_depth(renderer, output, report, generate_only, *, lit_only=False):
         sequence = output / f"bim-hover-ordering-{mode}-{extension}.sequence.json"
         frames, probes = hover_depth_sequence(sequence, techniques, stages)
         captures = record(renderer, output, None, bim, sequence, frames, techniques[0], extension, report,
-                          generate_only, mode=mode, ordering="bim-hover", probes=probes)
+                          generate_only, mode=mode, ordering="bim-hover", probes=probes, samples=samples)
         if generate_only:
             continue
         if extension == "exr":
@@ -582,6 +619,52 @@ def run_hover_depth(renderer, output, report, generate_only, *, lit_only=False):
             evidence["sceneLinear"] = {"unchangedOnFrames": len(techniques)}
         else:
             inspect_hover_depth(captures, techniques, evidence.setdefault(mode, {}), mode=mode)
+
+
+def run_primary_mesh_hover(renderer, output, report, generate_only, *, lit_only=False, samples=1):
+    model, bim = fixtures(output)
+    asset = json.loads(model.read_bytes())
+    # Keep the default-selected mesh on the left and hover its unselected peer.
+    asset["nodes"].insert(0, {**asset["nodes"][0], "translation": [-2.9, 1, 0]})
+    asset["scenes"][asset.get("scene", 0)]["nodes"] = [0, 1]
+    model.write_text(json.dumps(asset), encoding="utf-8")
+    sequence = output / "primary-mesh-hover.sequence.json"
+    events = [{"frame": 1, "sectionPlane": [0, 0, -1, .15], "bimAnnotations": {}}]
+    frames = {}
+    for technique in TECHNIQUES:
+        for stage, pixel in (("off", [4, 4]), ("hover", [217, 120]), ("off-again", [4, 4])):
+            frame = (len(frames) + 1) * 4 + 2
+            frames[f"{technique}/{stage}"] = frame
+            event = {"frame": frame - 2, "viewportPointer": {"action": "hover", "pixel": pixel}}
+            if stage == "off":
+                event["technique"] = technique
+            events.append(event)
+    sequence.write_text(json.dumps(dict(schemaVersion=1, frames=max(frames.values()), sampleFrames=list(frames.values()),
+                                        events=events), indent=2) + "\n", encoding="utf-8")
+    images = record(renderer, output, model, bim, sequence, frames, TECHNIQUES[0], "png", report, generate_only,
+                    ordering="mesh-hover", samples=samples, overlay_only_stages={"hover"} if samples > 1 else set())
+    if generate_only:
+        return
+
+    import numpy as np
+
+    selected = {capture["selectedMeshNodeId"] for capture in report["runs"][-1]["captures"]}
+    require(len(selected) == 1 and min(selected) >= 0, f"Default primary selection changed: {selected}")
+    evidence = report["checks"].setdefault("primaryMeshHover", {})
+    for technique in TECHNIQUES:
+        off, on, off_again = (images[f"{technique}/{stage}"] for stage in ("off", "hover", "off-again"))
+        delta = np.max(np.abs(on.astype(np.int16) - off), axis=2)
+        red, _, blue = np.moveaxis(on.astype(np.int16), -1, 0)
+        changed = delta > 4
+        ink = int(np.count_nonzero(changed & (blue - red > 12)))
+        outside = int(np.count_nonzero(changed[:, :WIDTH // 2]))
+        sel_red, sel_green, sel_blue = np.moveaxis(off[:, :WIDTH // 2].astype(np.int16), -1, 0)
+        outline = int(np.count_nonzero((sel_red > sel_green + 30) & (sel_green > sel_blue + 18)))
+        evidence[technique] = {"cyanHoverPixels": ink, "defaultSelectionPixels": outline,
+                               "changedOutsideTargetHalf": outside}
+        require(ink >= 10 and outline >= 10 and outside == 0,
+                f"{technique}: primary hover or default selection pixel check failed: {evidence}")
+        np.testing.assert_array_equal(off_again, off, err_msg=f"{technique}: hover survived pointer exit")
 
 
 def compare_section_caps(images, techniques, cuts, evidence, *, mode, extension):
@@ -660,7 +743,7 @@ def compare_section_caps(images, techniques, cuts, evidence, *, mode, extension)
     return failures
 
 
-def run_section_cap_depth(renderer, output, report, generate_only, *, lit_only=False):
+def run_section_cap_depth(renderer, output, report, generate_only, *, lit_only=False, samples=1):
     bim = output / "section-cap-depth-ordering.bim"
     section_cap_fixture(bim)
     evidence = report["checks"].setdefault("sectionCapDepth", {})
@@ -672,7 +755,7 @@ def run_section_cap_depth(renderer, output, report, generate_only, *, lit_only=F
         sequence = output / f"section-cap-ordering-{mode}-{extension}.sequence.json"
         frames = section_cap_sequence(sequence, cuts)
         captures = record(renderer, output, None, bim, sequence, frames, TECHNIQUES[0], extension, report,
-                          generate_only, mode=mode, ordering="section-cap")
+                          generate_only, mode=mode, ordering="section-cap", samples=samples)
         if not generate_only:
             failures.extend(compare_section_caps(captures, TECHNIQUES, cuts,
                                                 evidence.setdefault(f"{mode}/{extension}", {}),
@@ -739,7 +822,7 @@ def compare_section_grid(images, evidence, *, mode, extension):
     return failures
 
 
-def run_section_grid_depth(renderer, output, report, generate_only, *, lit_only=False):
+def run_section_grid_depth(renderer, output, report, generate_only, *, lit_only=False, samples=1):
     bim = output / "section-grid-depth-ordering.bim"
     section_cap_fixture(bim)
     evidence = report["checks"].setdefault("sectionGridDepth", {})
@@ -751,7 +834,7 @@ def run_section_grid_depth(renderer, output, report, generate_only, *, lit_only=
         sequence = output / f"section-grid-ordering-{mode}-{extension}.sequence.json"
         frames = section_cap_sequence(sequence, CAP_PLANE, GRID_STAGES)
         captures = record(renderer, output, None, bim, sequence, frames, TECHNIQUES[0], extension,
-                          report, generate_only, mode=mode, ordering="section-grid")
+                          report, generate_only, mode=mode, ordering="section-grid", samples=samples)
         if not generate_only:
             failures.extend(compare_section_grid(captures, evidence.setdefault(f"{mode}/{extension}", {}),
                                                 mode=mode, extension=extension))
@@ -765,6 +848,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--managed-output", action="store_true", help="Make a fresh run directory beneath the output.")
+    parser.add_argument("--msaa", type=int, choices=(1, 4), default=1,
+                        help="Sample count for a focused depth-ordering check")
     focused = parser.add_mutually_exclusive_group()
     focused.add_argument("--issue-pin-ordering-only", nargs="?", const="all", choices=("lit", "all"),
                          help="run only the depth-tested issue-pin sequence, optionally Lit only")
@@ -772,6 +857,8 @@ def main():
                          help="run only the depth-tested scripted clash-marker sequence, optionally Lit only")
     focused.add_argument("--bim-hover-ordering-only", nargs="?", const="all", choices=("lit", "all"),
                          help="run only the depth-tested BIM hover sequence, optionally Lit only")
+    focused.add_argument("--mesh-hover-ordering-only", action="store_const", const="lit",
+                         help="check primary mesh hover and OIT activation in an opaque scene")
     focused.add_argument("--section-cap-ordering-only", nargs="?", const="all", choices=("lit", "all"),
                          help="run only the depth-tested section cap sequence, optionally Lit only")
     focused.add_argument("--section-grid-ordering-only", nargs="?", const="all", choices=("lit", "all"),
@@ -787,11 +874,14 @@ def main():
         (run_pin_depth, args.issue_pin_ordering_only),
         (run_clash_depth, args.clash_marker_ordering_only),
         (run_hover_depth, args.bim_hover_ordering_only),
+        (run_primary_mesh_hover, args.mesh_hover_ordering_only),
         (run_section_cap_depth, args.section_cap_ordering_only),
         (run_section_grid_depth, args.section_grid_ordering_only),
     ) if mode), None)
     if focused_check and expect_missing:
         parser.error("The depth-ordering checks require working raster annotation pipelines")
+    if args.msaa != 1 and not focused_check:
+        parser.error("Multisample testing requires a focused depth-ordering check")
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
         print("SKIP: set CONTAINER_RUN_GPU_BIM_FLOOR_PLAN=1 to run GPU captures")
         return 77
@@ -803,14 +893,15 @@ def main():
     else:
         output.mkdir(parents=True)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
-    report = dict(passed=False, runs=[], checks={}, expectedMissingForwardAnnotations=args.expect_missing_forward_annotations,
+    report = dict(passed=False, runs=[], checks={}, msaaSamples=args.msaa,
+                  expectedMissingForwardAnnotations=args.expect_missing_forward_annotations,
                   expectedMissingForwardTechnical=args.expect_missing_forward_technical)
     if not args.generate_only:
         report["rendererSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
     try:
         if focused_check:
             check_ordering, scope = focused_check
-            check_ordering(renderer, output, report, args.generate_only, lit_only=scope == "lit")
+            check_ordering(renderer, output, report, args.generate_only, lit_only=scope == "lit", samples=args.msaa)
             if not args.generate_only:
                 require(hashlib.sha256(renderer.read_bytes()).hexdigest() == report["rendererSha256"], "Renderer changed")
                 report["passed"] = True

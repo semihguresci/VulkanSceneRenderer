@@ -31,6 +31,13 @@ struct OitFrameResources {
   VkBuffer counterBuffer{VK_NULL_HANDLE};
 };
 
+struct OitSampleColor {
+  VkImage image{VK_NULL_HANDLE};
+  VkImageView view{VK_NULL_HANDLE};
+  // Reflections publish an already transitioned array with one layer per sample.
+  bool layered{false};
+};
+
 struct OitNativeComposeInputs {
   uint32_t imageIndex{0};
   VkImage sceneColor{VK_NULL_HANDLE};
@@ -41,8 +48,16 @@ struct OitNativeComposeInputs {
   VkBuffer nodeBuffer{VK_NULL_HANDLE};
   VkDeviceSize nodeBufferSize{0};
   VkBuffer metadataBuffer{VK_NULL_HANDLE};
+  VkImage multisampleColor{VK_NULL_HANDLE};
+  VkImageView multisampleColorView{VK_NULL_HANDLE};
+  // Published for compute reads by the pass that writes the sample layers.
+  VkImageView layeredSampleColorView{VK_NULL_HANDLE};
 };
 
+[[nodiscard]] bool usesMultisampleOit(const FrameRecordParams& frame);
+[[nodiscard]] bool usesCombinedVolumeFog(const FrameRecordParams& frame);
+[[nodiscard]] OitSampleColor oitSampleColor(const FrameRecordParams& frame);
+[[nodiscard]] bool multisampleEffectCompositesOit(const FrameRecordParams& frame);
 [[nodiscard]] OitNativeComposeInputs
 oitNativeComposeInputs(const FrameRecordParams& frame);
 
@@ -85,6 +100,8 @@ class OitManager {
   VkDescriptorSetLayout composeSetLayout_{VK_NULL_HANDLE};
   VkPipelineLayout composeLayout_{VK_NULL_HANDLE};
   container::gpu::ComputePipeline composePipeline_;
+  container::gpu::ComputePipeline multisampleComposePipeline_;
+  container::gpu::ComputePipeline layeredSampleComposePipeline_;
   VkDescriptorPool composePool_{VK_NULL_HANDLE};
   std::vector<VkDescriptorSet> composeSets_;
 };

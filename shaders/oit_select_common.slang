@@ -7,7 +7,8 @@ struct OitSortedNodes
     uint count;
 };
 
-OitSortedNodes SelectNearestOitNodes(uint current, uint capacity, bool includeDisplayOverlays)
+OitSortedNodes SelectNearestOitNodes(uint current, uint capacity, bool includeDisplayOverlays,
+                                   uint sampleFlags = 0u)
 {
     OitSortedNodes selected;
     selected.count = 0u;
@@ -18,7 +19,8 @@ OitSortedNodes SelectNearestOitNodes(uint current, uint capacity, bool includeDi
         uint index = current;
         TransparentNode node = OIT_SELECTION_NODES[index];
         current = node.next;
-        if (!includeDisplayOverlays && (node.flags & OIT_NODE_DISPLAY_OVERLAY) != 0u)
+        if ((node.flags & OIT_NODE_SAMPLE_MASK) != sampleFlags ||
+            (!includeDisplayOverlays && (node.flags & OIT_NODE_DISPLAY_OVERLAY) != 0u))
             continue;
 
         uint insertAt = selected.count;

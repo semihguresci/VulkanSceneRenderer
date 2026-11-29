@@ -16,6 +16,8 @@ namespace container::renderer {
 class FrameResourceManager;
 struct FrameRecordParams;
 
+[[nodiscard]] bool capturesRawScreenReflectionDiagnostic(const FrameRecordParams& frame);
+
 // Runs after opaque lighting, before the transparent resolve and temporal HDR
 // consumers. Its private image holds the original opaque color for hit lookups.
 class ScreenReflectionPass {
@@ -30,6 +32,10 @@ class ScreenReflectionPass {
                        VkDescriptorSetLayout lightLayout, VkDescriptorSetLayout sceneLayout,
                        ScreenReflectionMode mode, bool requestRayFallback, bool enableHistory);
   [[nodiscard]] bool ready(const FrameRecordParams& frame) const;
+  [[nodiscard]] bool multisampleColorReady(const FrameRecordParams& frame) const;
+  [[nodiscard]] VkImage multisampleColorImage(uint32_t imageIndex) const;
+  [[nodiscard]] VkImageView multisampleColorView(uint32_t imageIndex) const;
+  [[nodiscard]] uint32_t recordedSamples() const;
   [[nodiscard]] bool wantsSurfaceIds(const FrameRecordParams& frame) const;
   [[nodiscard]] bool wantsRayScene(const FrameRecordParams& frame) const;
   [[nodiscard]] bool rayFallbackAvailable() const;

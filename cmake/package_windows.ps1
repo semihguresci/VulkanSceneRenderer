@@ -323,14 +323,21 @@ $requiredFiles = @(
     'spv_shaders/screen_reflections.comp.spv',
     'spv_shaders/screen_reflections_ray.comp.spv',
     'spv_shaders/screen_reflections_hiz.comp.spv',
+    'spv_shaders/screen_reflections_msaa.comp.spv',
+    'spv_shaders/screen_reflections_msaa_ray.comp.spv',
+    'spv_shaders/screen_reflections_hiz_msaa.comp.spv',
     'spv_shaders/volumetric_fog_inject.comp.spv',
     'spv_shaders/volumetric_fog_integrate.comp.spv',
     'spv_shaders/volumetric_fog_composite.comp.spv',
+    'spv_shaders/volumetric_fog_composite_msaa.comp.spv',
+    'spv_shaders/volumetric_fog_composite_msaa_layers.comp.spv',
+    'spv_shaders/oit_native_compose_msaa_layers.comp.spv',
     'spv_shaders/openvdb_transport_reference.comp.spv',
     'spv_shaders/reference_pathtrace.rgen.spv', 'spv_shaders/reference_pathtrace.rmiss.spv',
     'spv_shaders/reference_pathtrace.rchit.spv', 'spv_shaders/reference_pathtrace.rahit.spv',
     'spv_shaders/bim_viewport_occlusion.comp.spv',
     'spv_shaders/bim_native_oit.frag.spv', 'spv_shaders/bim_issue_marker_oit.frag.spv',
+    'spv_shaders/bim_native_oit_msaa.frag.spv', 'spv_shaders/bim_issue_marker_oit_msaa.frag.spv',
     'spv_shaders/geometry_debug_oit.frag.spv', 'spv_shaders/normal_validation_oit.frag.spv',
     'spv_shaders/surface_normals_oit.frag.spv',
     'spv_shaders/ray_shadow_trace.comp.spv',
@@ -350,7 +357,9 @@ $requiredFiles = @(
 )
 if ($openVdbEnabled -or $nanoIoEnabled) {
     $requiredFiles += 'OpenVdbTool.exe'
-    $requiredFiles += 'spv_shaders/openvdb_volume.comp.spv'
+    $requiredFiles += @('spv_shaders/openvdb_volume.comp.spv', 'spv_shaders/openvdb_volume_msaa.comp.spv',
+        'spv_shaders/openvdb_volume_msaa_layers.comp.spv', 'spv_shaders/openvdb_volume_msaa_fog.comp.spv',
+        'spv_shaders/openvdb_volume_msaa_fog_layers.comp.spv')
 }
 if ($gltfCompressionEnabled['DRACO']) {
     $requiredFiles += 'ContainerDracoWorker.exe'

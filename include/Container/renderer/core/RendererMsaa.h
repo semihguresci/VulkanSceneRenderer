@@ -56,5 +56,14 @@ rendererMsaaAttachments(const GBufferFormats &formats);
 [[nodiscard]] VkSampleCountFlags queryRendererMsaaSampleMask(
     VkPhysicalDevice physicalDevice, const GBufferFormats &formats,
     const RendererMsaaDeviceSupport &support);
+[[nodiscard]] bool supportsSampledMsaaSceneColor(
+    VkPhysicalDevice physicalDevice, VkFormat format,
+    VkSampleCountFlagBits samples, VkExtent2D extent = {});
+[[nodiscard]] bool supportsSampledMsaaDepthStencil(
+    VkPhysicalDevice physicalDevice, VkFormat format,
+    VkSampleCountFlagBits samples, VkExtent2D extent = {});
+[[nodiscard]] bool supportsDeferredMsaaLighting(
+    VkPhysicalDevice physicalDevice, const GBufferFormats &formats,
+    VkSampleCountFlagBits samples, VkExtent2D extent = {});
 
 } // namespace container::renderer

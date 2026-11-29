@@ -16,7 +16,7 @@ bool recordDeferredRasterTileCullCommands(
   inputs.lightingManager->beginClusterCullTimer(cmd, inputs.imageIndex);
   inputs.lightingManager->dispatchTileCull(
       cmd, inputs.imageIndex, plan.screenExtent, plan.cameraBuffer, plan.cameraBufferSize,
-      plan.depthSamplingView, plan.cameraNear, plan.cameraFar);
+      plan.depthSamplingView, plan.cameraNear, plan.cameraFar, inputs.multisampleDepth);
   inputs.lightingManager->endClusterCullTimer(cmd, inputs.imageIndex);
   return true;
 }

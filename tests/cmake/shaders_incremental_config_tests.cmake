@@ -33,20 +33,20 @@ file(WRITE "${TEST_WORK_DIR}/fixture/shaders/gbuffer.slang"
 file(WRITE "${TEST_WORK_DIR}/fixture/shaders/forward_opaque.slang"
     "void vertMain() {}\n"
     "void fragMain() {}\n")
-file(WRITE "${TEST_WORK_DIR}/fixture/shaders/surface_normals.slang"
-    "void vertMain() {}\n"
-    "void geomMain() {}\n"
-    "void fragMain() {}\n")
-file(WRITE "${TEST_WORK_DIR}/fixture/shaders/tile_light_cull.slang"
-    "void computeMain() {}\n")
+foreach(shader IN ITEMS surface_normals wireframe_fallback normal_validation)
+    file(WRITE "${TEST_WORK_DIR}/fixture/shaders/${shader}.slang"
+        "void vertMain() {}\nvoid geomMain() {}\nvoid fragMain() {}\n")
+endforeach()
+file(WRITE "${TEST_WORK_DIR}/fixture/shaders/reference_pathtrace.slang"
+    "void computeMain() {}\nvoid raygenMain() {}\nvoid missMain() {}\nvoid closestHitMain() {}\nvoid anyHitMain() {}\n")
 file(WRITE "${TEST_WORK_DIR}/fixture/shaders/brdf_common.slang"
     "float fixtureCommon() { return 1.0; }\n")
 file(WRITE "${TEST_WORK_DIR}/fixture/include/Container/renderer/debug/SelectionStrokeKernel.h" "// fixture\n")
-foreach(shader IN ITEMS deferred_directional point_light tiled_lighting wireframe_debug)
+foreach(shader IN ITEMS deferred_directional point_light tiled_lighting wireframe_debug forward_transparent geometry_debug)
     file(WRITE "${TEST_WORK_DIR}/fixture/shaders/${shader}.slang"
         "void vertMain() {}\nvoid fragMain() {}\n")
 endforeach()
-foreach(shader IN ITEMS screen_reflections hiz_generate volumetric_fog)
+foreach(shader IN ITEMS screen_reflections hiz_generate volumetric_fog tile_light_cull oit_native_compose_msaa openvdb_volume)
     file(WRITE "${TEST_WORK_DIR}/fixture/shaders/${shader}.slang" "void computeMain() {}\n")
 endforeach()
 foreach(shader IN ITEMS scene_texture_sampling camera_projection light_edit lighting_scratch)
@@ -229,32 +229,72 @@ set(expected_outputs
         gbuffer.frag.spv
         wireframe_debug.vert.spv
         wireframe_debug.frag.spv
+        wireframe_fallback.vert.spv
+        wireframe_fallback.geom.spv
+        wireframe_fallback.frag.spv
         bim_floor_plan_display_depth.frag.spv
+        bim_native_oit.frag.spv
+        bim_native_oit_msaa.frag.spv
+        bim_issue_marker_oit.frag.spv
+        bim_issue_marker_oit_msaa.frag.spv
         forward_opaque.vert.spv
         forward_opaque.frag.spv
         forward_opaque_ray.frag.spv
         forward_opaque_no_ddgi.frag.spv
         forward_opaque_ray_no_ddgi.frag.spv
+        forward_transparent.vert.spv
+        forward_transparent.frag.spv
+        forward_transparent_msaa.frag.spv
+        geometry_debug.vert.spv
+        geometry_debug.frag.spv
+        geometry_debug_oit.frag.spv
+        normal_validation.vert.spv
+        normal_validation.geom.spv
+        normal_validation.frag.spv
+        normal_validation_oit.frag.spv
         surface_normals.vert.spv
         surface_normals.geom.spv
         surface_normals.frag.spv
+        surface_normals_oit.frag.spv
         tile_light_cull.comp.spv
+        tile_light_cull_msaa.comp.spv
+        oit_native_compose_msaa.comp.spv
+        oit_native_compose_msaa_layers.comp.spv
         screen_reflections.comp.spv
         screen_reflections_ray.comp.spv
+        screen_reflections_msaa.comp.spv
+        screen_reflections_msaa_ray.comp.spv
         hiz_generate.comp.spv
         screen_reflections_hiz.comp.spv
+        screen_reflections_hiz_msaa.comp.spv
         volumetric_fog_inject.comp.spv
         volumetric_fog_integrate.comp.spv
         volumetric_fog_composite.comp.spv
+        volumetric_fog_composite_msaa.comp.spv
+        volumetric_fog_composite_msaa_layers.comp.spv
+        openvdb_volume.comp.spv
+        openvdb_volume_msaa.comp.spv
+        openvdb_volume_msaa_layers.comp.spv
+        openvdb_volume_msaa_fog.comp.spv
+        openvdb_volume_msaa_fog_layers.comp.spv
         deferred_directional.vert.spv
         deferred_directional.frag.spv
         deferred_directional_no_ddgi.frag.spv
+        deferred_directional_msaa.frag.spv
+        deferred_directional_msaa_no_ddgi.frag.spv
         point_light.vert.spv
         point_light.frag.spv
         point_light_no_ddgi.frag.spv
         tiled_lighting.vert.spv
         tiled_lighting.frag.spv
         tiled_lighting_no_ddgi.frag.spv
+        tiled_lighting_msaa.frag.spv
+        tiled_lighting_msaa_no_ddgi.frag.spv
+        reference_pathtrace.comp.spv
+        reference_pathtrace.rgen.spv
+        reference_pathtrace.rmiss.spv
+        reference_pathtrace.rchit.spv
+        reference_pathtrace.rahit.spv
         scene_texture_sampling_contract.comp.spv
         camera_projection_contract.comp.spv
         light_edit_contract.comp.spv
@@ -282,7 +322,7 @@ file(STRINGS "${invocation_log}" invocations)
 foreach(invocation IN LISTS invocations)
     string(FIND "${invocation}" "hiz_generate.slang" hiz_source)
     if(NOT hiz_source EQUAL -1)
-        string(FIND "${invocation}" "screen_reflections_hiz.comp.spv" reflection_hiz_output)
+        string(FIND "${invocation}" "screen_reflections_hiz" reflection_hiz_output)
         string(FIND "${invocation}" "-DHIZ_REFLECTION_NEAREST=1" reflection_hiz_define)
         if((reflection_hiz_output EQUAL -1 AND NOT reflection_hiz_define EQUAL -1) OR
            (NOT reflection_hiz_output EQUAL -1 AND reflection_hiz_define EQUAL -1))
@@ -408,11 +448,11 @@ endif()
 count_slang_invocations(hiz_changed_invocation_count)
 math(EXPR hiz_changed_invocation_delta
     "${hiz_changed_invocation_count} - ${forward_changed_invocation_count}")
-if(NOT hiz_changed_invocation_delta EQUAL 2)
+if(NOT hiz_changed_invocation_delta EQUAL 3)
     message(FATAL_ERROR
         "Expected changing hiz_generate.slang to rebuild its culling and reflection variants, "
         "but fake slangc invocation delta was ${hiz_changed_invocation_delta}.")
 endif()
-expect_output_invocations(2 hiz_generate.comp.spv screen_reflections_hiz.comp.spv)
-list(REMOVE_ITEM unchanged_outputs hiz_generate.comp.spv screen_reflections_hiz.comp.spv)
+expect_output_invocations(2 hiz_generate.comp.spv screen_reflections_hiz.comp.spv screen_reflections_hiz_msaa.comp.spv)
+list(REMOVE_ITEM unchanged_outputs hiz_generate.comp.spv screen_reflections_hiz.comp.spv screen_reflections_hiz_msaa.comp.spv)
 expect_output_invocations(1 ${unchanged_outputs})

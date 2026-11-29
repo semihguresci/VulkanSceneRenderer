@@ -17,6 +17,7 @@ struct RenderPasses {
   RenderingPassHandle transparentPick{VK_NULL_HANDLE};
   RenderingPassHandle shadow{VK_NULL_HANDLE};
   RenderingPassHandle lighting{VK_NULL_HANDLE};
+  RenderingPassHandle deferredLightingMsaa{VK_NULL_HANDLE};
   RenderingPassHandle transformGizmos{VK_NULL_HANDLE};
   RenderingPassHandle postProcess{VK_NULL_HANDLE};
   RenderingPassHandle forwardLighting{VK_NULL_HANDLE};

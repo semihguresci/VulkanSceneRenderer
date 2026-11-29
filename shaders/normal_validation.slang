@@ -40,6 +40,14 @@ struct GSOutput
     [[vk::location(0)]] float3 worldPos;
 };
 
+#if defined(OIT_MULTISAMPLED_GATHER)
+struct PSInput
+{
+    float4 pos : SV_Position;
+    [[vk::location(0)]] sample float3 worldPos;
+};
+#endif
+
 [shader("vertex")]
 VSOutput vertMain(VSInput input, uint instanceID : SV_InstanceID,
                   uint startInstance : SV_StartInstanceLocation)
@@ -90,7 +98,11 @@ void geomMain(triangle VSOutput input[3], inout TriangleStream<GSOutput> stream)
 [earlydepthstencil]
 #endif
 [shader("fragment")]
+#if defined(OIT_MULTISAMPLED_GATHER)
+float4 fragMain(PSInput input, bool isFrontFace : SV_IsFrontFace, uint sampleIndex : SV_SampleIndex) : SV_Target0
+#else
 float4 fragMain(GSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target0
+#endif
 {
     if (SceneClipPlanesClip(input.worldPos, pc.sectionPlaneEnabled, pc.sectionPlane))
     {
@@ -107,7 +119,13 @@ float4 fragMain(GSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target0
     const float3 faceColor =
         expectedFrontFace ? float3(0.0, 0.2, 1.0) : float3(1.0, 0.0, 0.0);
 #if defined(DEBUG_OVERLAY_OIT)
+#if defined(OIT_MULTISAMPLED_GATHER)
+    const float4 sampleClipPosition = mul(uCamera.viewProj, float4(input.worldPos, 1.0));
+    AppendDebugOverlayOit(input.pos, float4(faceColor, saturate(pc.faceAlpha)),
+        sampleClipPosition.z / sampleClipPosition.w, sampleIndex);
+#else
     AppendDebugOverlayOit(input.pos, float4(faceColor, saturate(pc.faceAlpha)), input.pos.z);
+#endif
     return 0.0.xxxx;
 #else
     return float4(faceColor, saturate(pc.faceAlpha));

@@ -9,6 +9,14 @@ static const uint OIT_NODE_DISPLAY_OVERLAY = 1u;
 // order cap fill, hatch, ordinary overlays and selection from back to front.
 static const uint OIT_NODE_OVERLAY_PRIORITY_MASK = 0xeu;
 static const uint OIT_NODE_STANDARD_OVERLAY = OIT_NODE_DISPLAY_OVERLAY | (3u << 1u);
+// Zero denotes the single-sample list. Tags 1 through 64 identify an MSAA
+// sample without changing the node stride or consuming overlay priority bits.
+static const uint OIT_NODE_SAMPLE_MASK = 0x7f0u;
+
+uint OitSampleFlags(uint sampleIndex)
+{
+    return (sampleIndex + 1u) << 4u;
+}
 
 struct TransparentNode
 {
