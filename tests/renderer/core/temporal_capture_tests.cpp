@@ -244,6 +244,39 @@ TEST(TemporalCapture, BimFloorPlanReplacesOverlayStateOnItsNamedFrames) {
   EXPECT_FALSE(sequence.sample(5).event.bimFloorPlan);
 }
 
+TEST(TemporalCapture, ExportsBimDrawingsWithOneScaleAppropriateForTheView) {
+  using Mode = container::renderer::BimDrawingExportMode;
+  const auto input = json::parse(R"({"schemaVersion":1,"frames":3,"sampleFrames":[3],"events":[
+    {"frame":1,"bimDrawingExport":{"path":"side.svg","mode":"elevation",
+      "paperWidthMm":180,"paperHeightMm":115,"scaleDenominator":50}},
+    {"frame":3,"bimDrawingExport":{"path":"plan.svg","mode":"plan",
+      "paperWidthMm":297,"paperHeightMm":210,"modelUnitsPerPaperMm":20,"expectRejection":true}}
+  ]})");
+  const CaptureSequence sequence(input);
+  const auto elevation = sequence.sample(1).event.bimDrawingExport;
+  ASSERT_TRUE(elevation);
+  EXPECT_EQ(elevation->mode, Mode::Elevation);
+  EXPECT_DOUBLE_EQ(elevation->scale, 50.0);
+  EXPECT_FLOAT_EQ(elevation->paperWidthMm, 180.0f);
+  EXPECT_FALSE(elevation->legacyPlan);
+  EXPECT_FALSE(sequence.sample(2).event.bimDrawingExport);
+  const auto plan = sequence.sample(3).event.bimDrawingExport;
+  ASSERT_TRUE(plan);
+  EXPECT_EQ(plan->mode, Mode::Plan);
+  EXPECT_TRUE(plan->legacyPlan);
+  EXPECT_TRUE(plan->expectRejection);
+  EXPECT_EQ(plan->path, "plan.svg");
+
+  auto invalid = input;
+  invalid["events"][0]["bimDrawingExport"]["modelUnitsPerPaperMm"] = 20;
+  EXPECT_THROW((void)CaptureSequence(invalid), std::invalid_argument);
+  invalid["events"][0]["bimDrawingExport"].erase("scaleDenominator");
+  EXPECT_THROW((void)CaptureSequence(invalid), std::invalid_argument);
+  invalid = input;
+  invalid["events"][0]["bimDrawingExport"]["paperWidthMm"] = 0;
+  EXPECT_THROW((void)CaptureSequence(invalid), std::invalid_argument);
+}
+
 TEST(TemporalCapture, BimStoreyFilterPreservesTheExactLabelAndExplicitClear) {
   auto input = json::parse(R"({"schemaVersion":1,"frames":5,"events":[
     {"frame":2,"bimStoreyFilter":" Level 02 "},

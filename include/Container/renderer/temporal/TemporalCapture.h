@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Container/renderer/bim/BimDrawingExport.h"
 #include "Container/renderer/bim/BimServiceRouteOverlay.h"
 #include "Container/renderer/bim/BimSunHours.h"
 #include "Container/renderer/effects/GaussianSplatFootprintFilter.h"
@@ -188,6 +189,16 @@ struct CaptureBimFloorPlan {
   float opacity{};
   float lineWidth{};
 };
+struct CaptureBimDrawingExport {
+  std::string path;
+  container::renderer::BimDrawingExportMode mode{};
+  float paperWidthMm{};
+  float paperHeightMm{};
+  double scale{};
+  bool legacyPlan{};
+  bool expectRejection{};
+};
+
 struct CaptureBimViewpoint {
   enum class Action { Capture, Restore, Export, Import };
   Action action{};
@@ -281,6 +292,7 @@ struct CaptureEvent {
   std::optional<int> bimLodBias;
   std::optional<std::string> bimStoreyFilter;
   std::optional<CaptureBimFloorPlan> bimFloorPlan;
+  std::optional<CaptureBimDrawingExport> bimDrawingExport;
   std::optional<container::renderer::BimServiceRouteOverlaySettings> bimServiceRoutes;
   std::optional<CaptureBimAnnotations> bimAnnotations;
   std::optional<CaptureBimClash> bimClash;
@@ -655,6 +667,8 @@ public:
       }
       if (value.contains("bimFloorPlan"))
         event.bimFloorPlan = bimFloorPlan(value.at("bimFloorPlan"));
+      if (value.contains("bimDrawingExport"))
+        event.bimDrawingExport = bimDrawingExport(value.at("bimDrawingExport"));
       if (value.contains("bimServiceRoutes"))
         event.bimServiceRoutes = bimServiceRoutes(value.at("bimServiceRoutes"));
       if (value.contains("volumetricFogMode")) {
@@ -1421,6 +1435,58 @@ private:
             .color = overlayStyleColor(value.at("color"), "bimFloorPlan"),
             .opacity = overlayStyleNumber(value.at("opacity"), 0.05, 1.0, "bimFloorPlan", "opacity"),
             .lineWidth = overlayStyleNumber(value.at("lineWidth"), 1.0, 8.0, "bimFloorPlan", "lineWidth")};
+  }
+
+  static CaptureBimDrawingExport bimDrawingExport(const nlohmann::json &value) {
+    using Mode = container::renderer::BimDrawingExportMode;
+    nodeFields(value, {"path", "mode", "paperWidthMm", "paperHeightMm",
+                       "scaleDenominator", "modelUnitsPerPaperMm", "expectRejection"},
+               "bimDrawingExport");
+    if (!value.contains("path") || !value.at("path").is_string() ||
+        !value.contains("mode"))
+      throw std::invalid_argument("Capture bimDrawingExport requires a path and mode");
+    auto path = value.at("path").get<std::string>();
+    if (path.empty() || path.size() > 4096 || path.find('\0') != std::string::npos)
+      throw std::invalid_argument("Capture bimDrawingExport path is invalid");
+
+    Mode mode;
+    const auto &view = value.at("mode");
+    if (view == "plan")
+      mode = Mode::Plan;
+    else if (view == "elevation")
+      mode = Mode::Elevation;
+    else if (view == "section")
+      mode = Mode::Section;
+    else
+      throw std::invalid_argument("Capture bimDrawingExport mode must be plan, elevation, or section");
+
+    const bool legacy = value.contains("modelUnitsPerPaperMm");
+    if (legacy == value.contains("scaleDenominator") || (legacy && mode != Mode::Plan))
+      throw std::invalid_argument("Capture bimDrawingExport requires one scale and reserves modelUnitsPerPaperMm for plans");
+    const auto positive = [&](const char *field) {
+      if (value.contains(field) && value.at(field).is_number()) {
+        const double number = value.at(field).get<double>();
+        if (std::isfinite(number) && number > 0.0)
+          return number;
+      }
+      throw std::invalid_argument(std::string("Capture bimDrawingExport requires a positive ") + field);
+    };
+    const auto paperDimension = [&](const char *field) {
+      const double number = positive(field);
+      if (number > std::numeric_limits<float>::max() ||
+          number < std::numeric_limits<float>::denorm_min())
+        throw std::invalid_argument(std::string("Capture bimDrawingExport dimension is out of range: ") + field);
+      return static_cast<float>(number);
+    };
+    if (value.contains("expectRejection") && !value.at("expectRejection").is_boolean())
+      throw std::invalid_argument("Capture bimDrawingExport expectRejection must be a boolean");
+    return {.path = std::move(path),
+            .mode = mode,
+            .paperWidthMm = paperDimension("paperWidthMm"),
+            .paperHeightMm = paperDimension("paperHeightMm"),
+            .scale = legacy ? paperDimension("modelUnitsPerPaperMm") : positive("scaleDenominator"),
+            .legacyPlan = legacy,
+            .expectRejection = value.value("expectRejection", false)};
   }
 
   static container::renderer::BimServiceRouteOverlaySettings

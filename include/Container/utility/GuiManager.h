@@ -34,6 +34,7 @@
 #include "Container/geometry/ImportReport.h"
 #include "Container/renderer/core/AssetStreamingDiagnostics.h"
 #include "Container/renderer/bim/BimCoordinationOverlay.h"
+#include "Container/renderer/bim/BimDrawingExport.h"
 #include "Container/renderer/bim/BimGeoreferenceTransform.h"
 #include "Container/renderer/bim/BimModelCompare.h"
 #include "Container/renderer/bim/BimMetadata.h"
@@ -453,9 +454,13 @@ struct BimElevationViewRequest {
 
 struct BimDrawingExportUiState {
   std::string path{"bim-drawing.svg"};
+  container::renderer::BimDrawingExportMode mode{
+      container::renderer::BimDrawingExportMode::Plan};
   float paperWidthMm{297.0f};
   float paperHeightMm{210.0f};
   float modelUnitsPerPaperMm{50.0f};
+  float scaleDenominator{50.0f};
+  bool usePrintScaleForPlan{false};
   bool exportRequested{false};
 };
 

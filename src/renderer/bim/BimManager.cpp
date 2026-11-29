@@ -1,4 +1,5 @@
 #include "Container/renderer/bim/BimManager.h"
+#include "BimDrawingGeometry.h"
 
 #include "Container/common/VulkanObjects.h"
 #include "Container/geometry/DotBimLoader.h"
@@ -362,22 +363,80 @@ bool serviceRouteDisciplineVisible(ServiceRouteDiscipline discipline,
        : discipline == ServiceRouteDiscipline::Electrical && settings.electrical;
 }
 
-struct SegmentInterval {
-  float begin{0.0f};
-  float end{1.0f};
+template <typename Scalar> struct BasicSegmentInterval {
+  Scalar begin{0};
+  Scalar end{1};
 
-  bool clip(float a, float b) {
-    if (a < 0.0f && b < 0.0f) {
+  bool clip(Scalar a, Scalar b) {
+    if (a < 0 && b < 0) {
       return false;
     }
-    if (a < 0.0f) {
+    if (a < 0) {
       begin = std::max(begin, a / (a - b));
-    } else if (b < 0.0f) {
+    } else if (b < 0) {
       end = std::min(end, a / (a - b));
     }
     return begin <= end;
   }
 };
+
+using SegmentInterval = BasicSegmentInterval<float>;
+
+std::optional<glm::dvec4> normalizedDrawingPlane(glm::vec4 plane) {
+  const double length = glm::length(glm::dvec3{plane});
+  if (!std::isfinite(length) || length == 0.0 || !std::isfinite(plane.w)) {
+    return std::nullopt;
+  }
+  return glm::dvec4{plane} / length;
+}
+
+bool finiteDrawingPoint(const glm::dvec3 &point) {
+  return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
+}
+
+void appendClippedDrawingLine(
+    std::vector<BimDrawingExportLine> &lines, const glm::dvec3 &a,
+    const glm::dvec3 &b, float width, const char *layer,
+    std::optional<glm::dvec4> sectionPlane, const gpu::SceneClipState &boxClip) {
+  using Interval = BasicSegmentInterval<double>;
+  const auto clipToPlane = [&](Interval &interval, const glm::dvec4 &plane) {
+    const glm::dvec3 normal{plane};
+    return interval.clip(glm::dot(normal, a) + plane.w,
+                         glm::dot(normal, b) + plane.w);
+  };
+  Interval visible;
+  if (a == b || (sectionPlane && !clipToPlane(visible, *sectionPlane))) {
+    return;
+  }
+  const auto append = [&](Interval interval) {
+    if (interval.begin < interval.end) {
+      lines.push_back({.a = glm::mix(a, b, interval.begin),
+                       .b = glm::mix(a, b, interval.end),
+                       .lineWidthMm = width, .layer = layer});
+    }
+  };
+  if (!boxClip.boxClipEnabled) {
+    append(visible);
+    return;
+  }
+  Interval inside = visible;
+  const std::size_t planeCount = std::min<std::size_t>(
+      boxClip.boxClipPlaneCount, std::size(boxClip.boxClipPlanes));
+  for (std::size_t index = 0; index < planeCount; ++index) {
+    if (!clipToPlane(inside, glm::dvec4{boxClip.boxClipPlanes[index]})) {
+      if (boxClip.boxClipInvert) {
+        append(visible);
+      }
+      return;
+    }
+  }
+  if (boxClip.boxClipInvert) {
+    append({visible.begin, inside.begin});
+    append({inside.end, visible.end});
+  } else {
+    append(inside);
+  }
+}
 
 bool clipServiceRouteToViewport(const glm::vec4 &a, const glm::vec4 &b,
                                 SegmentInterval &interval) {
@@ -2913,11 +2972,128 @@ std::vector<BimDrawingExportLine> BimManager::floorPlanDrawingExportLines(
     if (!isFiniteVec3(a) || !isFiniteVec3(b)) {
       continue;
     }
-    lines.push_back(BimDrawingExportLine{.a = a,
-                                         .b = b,
+    lines.push_back(BimDrawingExportLine{.a = glm::dvec3{a},
+                                         .b = glm::dvec3{b},
                                          .color = color,
                                          .lineWidthMm = lineWidthMm,
                                          .layer = layer});
+  }
+  return lines;
+}
+
+std::vector<BimDrawingExportLine> BimManager::elevationDrawingExportLines(
+    glm::vec3 towardViewer, const BimDrawFilter &filter, bool curvesVisible,
+    std::optional<glm::vec4> sectionPlane,
+    const gpu::SceneClipState &boxClip) const {
+  const glm::dvec3 direction{towardViewer};
+  const double length = glm::length(direction);
+  if (!std::isfinite(length) || length == 0.0) {
+    return {};
+  }
+  return physicalDrawingExportLines(
+      BimDrawingExportMode::Elevation, direction / length, filter, curvesVisible,
+      sectionPlane ? normalizedDrawingPlane(*sectionPlane) : std::nullopt, boxClip);
+}
+
+std::vector<BimDrawingExportLine> BimManager::sectionDrawingExportLines(
+    glm::vec4 sectionPlane, const BimDrawFilter &filter,
+    const gpu::SceneClipState &boxClip) const {
+  const auto plane = normalizedDrawingPlane(sectionPlane);
+  if (!plane) {
+    return {};
+  }
+  return physicalDrawingExportLines(BimDrawingExportMode::Section, {}, filter,
+                                    false, plane, boxClip);
+}
+
+std::vector<BimDrawingExportLine> BimManager::physicalDrawingExportLines(
+    BimDrawingExportMode mode, glm::dvec3 towardViewer,
+    const BimDrawFilter &filter, bool curvesVisible,
+    std::optional<glm::dvec4> sectionPlane,
+    const gpu::SceneClipState &boxClip) const {
+  std::vector<BimDrawingExportLine> lines;
+  const auto worldPoint = [this](const glm::dmat4 &model, std::size_t index) {
+    const uint32_t vertex = indices_[index];
+    if (vertex >= vertices_.size()) {
+      return glm::dvec3{std::numeric_limits<double>::quiet_NaN()};
+    }
+    return glm::dvec3(model * glm::dvec4(glm::dvec3(vertices_[vertex].position), 1.0));
+  };
+
+  const bool cutting = mode == BimDrawingExportMode::Section;
+  for (uint32_t objectIndex = 0; objectIndex < elementMetadata_.size(); ++objectIndex) {
+    if (elementMetadata_[objectIndex].geometryKind != BimGeometryKind::Mesh ||
+        objectIndex >= objectData_.size() ||
+        objectIndex >= objectDrawCommandOffsets_.size() ||
+        objectIndex >= objectDrawCommandCounts_.size() ||
+        !objectMatchesFilter(objectIndex, filter)) {
+      continue;
+    }
+    const glm::dmat4 model{objectData_[objectIndex].model};
+    const auto visitTriangles = [&](auto &geometry) {
+      const std::size_t firstCommand = objectDrawCommandOffsets_[objectIndex];
+      const std::size_t commandEnd = std::min(
+          objectDrawCommands_.size(), firstCommand + objectDrawCommandCounts_[objectIndex]);
+      for (std::size_t draw = firstCommand; draw < commandEnd; ++draw) {
+        const auto &command = objectDrawCommands_[draw];
+        const std::size_t first = command.firstIndex;
+        const std::size_t end = std::min(indices_.size(), first + command.indexCount);
+        for (std::size_t i = first; i + 2u < end; i += 3u) {
+          const bim_drawing::Triangle triangle{
+              worldPoint(model, i), worldPoint(model, i + 1u), worldPoint(model, i + 2u)};
+          if (std::ranges::all_of(triangle, finiteDrawingPoint)) {
+            geometry.addTriangle(triangle);
+          }
+        }
+      }
+    };
+    if (cutting) {
+      const double distanceEpsilon = std::max(
+          1.0e-9, std::abs(sectionPlane->w) * 8.0 * std::numeric_limits<double>::epsilon());
+      bim_drawing::SectionContours section{*sectionPlane, distanceEpsilon};
+      visitTriangles(section);
+      section.emit([&](const glm::dvec3 &a, const glm::dvec3 &b) {
+        appendClippedDrawingLine(lines, a, b, 0.35f, "section-cut", {}, boxClip);
+      });
+    } else {
+      bim_drawing::ElevationEdges elevation{
+          towardViewer, glm::determinant(glm::dmat3(model)) < 0.0};
+      visitTriangles(elevation);
+      elevation.emit([&](const glm::dvec3 &a, const glm::dvec3 &b) {
+        appendClippedDrawingLine(lines, a, b, 0.18f, "elevation-edges",
+                                 sectionPlane, boxClip);
+      });
+    }
+  }
+
+  if (curvesVisible) {
+    // Native line-list indices retain the authored curves without exporting
+    // the proxy triangles used by the surface pipelines.
+    const auto appendCurves = [&](const std::vector<DrawCommand> &commands) {
+      for (const DrawCommand &command : commands) {
+        const std::size_t first = command.firstIndex;
+        const std::size_t end = std::min(indices_.size(), first + command.indexCount);
+        const std::size_t lastObject = std::min(
+            objectData_.size(),
+            static_cast<std::size_t>(command.objectIndex) + command.instanceCount);
+        for (std::size_t object = command.objectIndex; object < lastObject; ++object) {
+          if (!objectMatchesFilter(static_cast<uint32_t>(object), filter)) {
+            continue;
+          }
+          const glm::dmat4 model{objectData_[object].model};
+          for (std::size_t i = first; i + 1u < end; i += 2u) {
+            const glm::dvec3 a = worldPoint(model, i);
+            const glm::dvec3 b = worldPoint(model, i + 1u);
+            if (finiteDrawingPoint(a) && finiteDrawingPoint(b)) {
+              appendClippedDrawingLine(lines, a, b, 0.18f, "elevation-curves",
+                                       sectionPlane, boxClip);
+            }
+          }
+        }
+      }
+    };
+    appendCurves(nativeCurveDrawLists_.opaqueDrawCommands);
+    appendCurves(nativeCurveDrawLists_.transparentDrawCommands);
   }
   return lines;
 }
