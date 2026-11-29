@@ -12,6 +12,7 @@
 #include <Container/renderer/bim/MeasurementSolidVolume.h>
 #include <Container/renderer/bim/MeasurementRegionClip.h>
 #include <Container/renderer/bim/MeasurementRegionVolume.h>
+#include <Container/renderer/bim/ViewportMeasurementAngle.h>
 #include <Container/renderer/bim/ViewportMeasurementUnits.h>
 #include <Container/renderer/scene/SceneController.h>
 #include <Container/renderer/scene/ScenePrimitives.h>
@@ -244,6 +245,9 @@ class SceneControllerGenerationGpu : public ::testing::Test {
     const auto path=temp/"a.glb";
     tinygltf::TinyGLTF writer;
     ASSERT_TRUE(writer.WriteGltfSceneToFile(&source,path.string(),true,true,true,true));
+    loadPath(path);
+  }
+  void loadPath(const std::filesystem::path& path) {
     manager=std::make_unique<SceneManager>(*allocation,*pipelines,device,container::app::AppConfig{});
     manager->initialize(path.string(),2.0f,2);
     manager->populateSceneGraph(graph);
@@ -1058,6 +1062,164 @@ TEST_F(SceneControllerGenerationGpu,BindingRoutingRejectsForeignProofRawGraphAnd
   controller->exchangeMaterialRouting(routing,manager->materialRevision(),manager->generationEpoch());
   EXPECT_GT(controller->objectDataRevision(),objects);EXPECT_EQ(component->materialIndex,target);
   EXPECT_TRUE(controller->materialRoutingCacheCurrent(false));
+}
+
+TEST_F(SceneControllerGenerationGpu, PairedIfcGltfReviewUsesEquivalentPhysicalGeometry) {
+  const auto fixtures = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
+      "fixtures" / "measurement";
+  ASSERT_NO_FATAL_FAILURE(loadPath(fixtures / "paired-sheet-and-box-metres.gltf"));
+  ASSERT_TRUE(controller);
+  constexpr float importScale = 2.0f;
+  EXPECT_FLOAT_EQ(manager->importScale(), importScale);
+  BimManager bim(device, *allocation, *pipelines);
+  bim.loadModel((fixtures / "paired-sheet-and-box-millimetres.ifc").string(), importScale, *manager);
+  const auto ifcMetresPerUnit = bim.modelMetersPerRendererUnit();
+  ASSERT_TRUE(ifcMetresPerUnit);
+  ASSERT_NEAR(*ifcMetresPerUnit, 0.5, 1e-7);
+
+  struct SourceFacePick {
+    MeasurementSurfaceHit hit;
+    MeasurementSurfaceSelection::Occurrence occurrence;
+  };
+  constexpr VkExtent2D framebuffer{640, 560};
+  const glm::dvec2 viewportPixels(framebuffer.width, framebuffer.height);
+  const glm::vec3 target(7, 0, -7);
+  CameraData camera{};
+  camera.viewProj = container::math::orthoRH_ReverseZ(-11.0f, 11.0f, -10.0f, 10.0f, 0.1f, 60.0f) *
+      glm::lookAt(target + glm::vec3(0, 30, 0), target, glm::vec3(0, 0, -1));
+  const auto pickGltf = [&](glm::dvec2 pixel) -> std::optional<SourceFacePick> {
+    MeasurementSurfaceHit hit{};
+    const auto draw = controller->pickMeasurementSurface(camera, framebuffer, pixel.x, pixel.y,
+        false, glm::vec4(0.0f), {}, std::nullopt, hit);
+    if (!draw.hit) return std::nullopt;
+    const auto occurrence = controller->measurementSurfaceOccurrenceForNode(draw.nodeIndex);
+    EXPECT_NE(occurrence, SceneGraph::kInvalidNode);
+    return SourceFacePick{hit, {false, occurrence}};
+  };
+  const auto pickIfc = [&](glm::dvec2 pixel) -> std::optional<SourceFacePick> {
+    MeasurementSurfaceHit hit{};
+    const auto draw = bim.pickMeasurementSurface(camera, framebuffer, pixel.x, pixel.y,
+        false, glm::vec4(0.0f), {}, BimDrawFilter{}, std::nullopt, hit);
+    if (!draw.hit) return std::nullopt;
+    const auto occurrence = bim.measurementSurfaceOccurrenceForObject(draw.objectIndex);
+    EXPECT_NE(occurrence, UINT32_MAX);
+    return SourceFacePick{hit, {true, occurrence}};
+  };
+
+  const glm::dmat4 viewProjection(camera.viewProj);
+  const auto projectMetres = [&](glm::dvec3 position) {
+    return ProjectMeasurementPoint(viewProjection, viewportPixels, position * double(importScale));
+  };
+  const auto verifyReview = [&](const char* provider, const auto& pick,
+                                const auto& occurrenceTriangles, double metresPerUnit) {
+    const auto record = [&](const char* measurement, double value) {
+      RecordProperty(std::string(provider) + '_' + measurement, std::to_string(value));
+    };
+    // Aim a few physical centimetres inside the authored faces, then use
+    // normal measurement snaps rather than rays exactly on raster edges.
+    const auto snapAt = [&](glm::dvec3 position, MeasurementSnapKind kind) {
+      const auto projected = projectMetres(position);
+      const auto picked = projected ? pick(projected->screenPixels) : std::nullopt;
+      return picked ? ResolveMeasurementSnap(picked->hit, kind, viewProjection, viewportPixels,
+                             projected->screenPixels, 12.0) : std::nullopt;
+    };
+    const auto pointA = snapAt({0.05, 0, -2.02}, MeasurementSnapKind::Vertex);
+    const auto pointB = snapAt({1.95, 0, -2.02}, MeasurementSnapKind::Vertex);
+    const auto pointC = snapAt({1.95, 0, -4.95}, MeasurementSnapKind::Vertex);
+    ASSERT_TRUE(pointA && pointB && pointC);
+    const std::array points{pointA->worldPosition, pointB->worldPosition, pointC->worldPosition};
+    const std::array pointUnits{MeasurementPointUnits{true, metresPerUnit},
+        MeasurementPointUnits{true, metresPerUnit}, MeasurementPointUnits{true, metresPerUnit}};
+    const auto scale = ResolveMeasurementScale(pointUnits, {}, {});
+    ASSERT_EQ(scale.status, MeasurementUnitStatus::Known);
+    ASSERT_TRUE(scale.metersPerRendererUnit);
+    const auto ruler = MeasureViewportRuler(points, *scale.metersPerRendererUnit);
+    ASSERT_TRUE(ruler);
+    ASSERT_EQ(ruler->segments.size(), 2u);
+    EXPECT_NEAR(ruler->segments[0].distance, 2.0, 1e-6);
+    EXPECT_NEAR(ruler->segments[1].distance, 3.0, 1e-6);
+    EXPECT_NEAR(ruler->total.distance, 5.0, 1e-6);
+    EXPECT_NEAR(ruler->endpointSpan.distance, std::sqrt(13.0), 1e-6);
+    EXPECT_NEAR(ruler->endpointSpan.elevationDelta, 0.0, 1e-6);
+    record("ruler_first_segment_m", ruler->segments[0].distance);
+    record("ruler_second_segment_m", ruler->segments[1].distance);
+    record("ruler_chain_m", ruler->total.distance);
+    record("ruler_direct_span_m", ruler->endpointSpan.distance);
+
+    const auto edgeAB = snapAt({1, 0, -2.05}, MeasurementSnapKind::Edge);
+    const auto edgeBC = snapAt({1.95, 0, -3.5}, MeasurementSnapKind::Edge);
+    ASSERT_TRUE(edgeAB && edgeAB->worldEdge && edgeBC && edgeBC->worldEdge);
+    const auto edgeAngle = MeasureViewportEdgeAngle(*edgeAB->worldEdge, *edgeBC->worldEdge);
+    const auto pointAngle = MeasureViewportPointAngle(points[0], points[1], points[2]);
+    ASSERT_TRUE(edgeAngle && pointAngle);
+    EXPECT_NEAR(glm::degrees(edgeAngle->radians), 90.0, 1e-6);
+    EXPECT_NEAR(glm::degrees(pointAngle->radians), 90.0, 1e-6);
+    record("edge_angle_degrees", glm::degrees(edgeAngle->radians));
+    record("point_angle_degrees", glm::degrees(pointAngle->radians));
+
+    const auto sheetPixel = projectMetres({1.3, 0, -3.2});
+    const auto boxPixel = projectMetres({6, 4, -3.3});
+    ASSERT_TRUE(sheetPixel && boxPixel);
+    const auto sheetPick = pick(sheetPixel->screenPixels);
+    const auto boxPick = pick(boxPixel->screenPixels);
+    ASSERT_TRUE(sheetPick && boxPick);
+    EXPECT_NE(sheetPick->occurrence, boxPick->occurrence);
+    const MeasurementSurfaceTopology sheet(occurrenceTriangles(sheetPick->occurrence.index));
+    const MeasurementSurfaceTopology box(occurrenceTriangles(boxPick->occurrence.index));
+
+    MeasurementSurfaceSelection selection;
+    auto patch = sheet.pick(sheetPick->hit.firstIndex, MeasurementSurfacePickMode::Patch,
+                            MeasurementSurfaceFilter::OpenOnly, 30.0);
+    ASSERT_EQ(patch.size(), 2u);
+    ASSERT_TRUE(selection.apply(sheetPick->occurrence, std::move(patch), MeasurementSurfaceOperation::Replace));
+    const auto& sheetFaces = *selection.selected().at(sheetPick->occurrence);
+    const auto open = sheet.analyze(sheetFaces);
+    const double areaScale = metresPerUnit * metresPerUnit;
+    EXPECT_NEAR(open.surfaceArea * areaScale, 6.0, 1e-6);
+    EXPECT_EQ(open.sourceOpenComponents, 1u);
+    ASSERT_EQ(open.boundaryLoopLengths.size(), 1u);
+    EXPECT_NEAR(open.boundaryLoopLengths.front() * metresPerUnit, 10.0, 1e-6);
+    const auto openVolume = MeasureSelectedSolidVolume(sheet, sheetFaces);
+    ASSERT_EQ(openVolume.entries.size(), 1u);
+    EXPECT_EQ(openVolume.entries.front().status, MeasurementSolidVolumeStatus::Open);
+    EXPECT_FALSE(openVolume.entries.front().materialVolumeWorld);
+    record("open_surface_m2", open.surfaceArea * areaScale);
+    record("open_boundary_m", open.boundaryLoopLengths.front() * metresPerUnit);
+    RecordProperty(std::string(provider) + "_open_volume_status",
+                   std::string(MeasurementSolidVolumeStatusText(openVolume.entries.front().status)));
+
+    auto shell = box.pick(boxPick->hit.firstIndex, MeasurementSurfacePickMode::Shell,
+                          MeasurementSurfaceFilter::ClosedOnly, 30.0);
+    ASSERT_EQ(shell.size(), 12u);
+    ASSERT_TRUE(selection.apply(boxPick->occurrence, std::move(shell), MeasurementSurfaceOperation::Replace));
+    const auto& boxFaces = *selection.selected().at(boxPick->occurrence);
+    const auto closed = box.analyze(boxFaces);
+    EXPECT_NEAR(closed.surfaceArea * areaScale, 52.0, 1e-6);
+    EXPECT_EQ(closed.sourceClosedComponents, 1u);
+    EXPECT_EQ(closed.boundaryLoops, 0u);
+    EXPECT_TRUE(closed.boundaryEdges.empty());
+    const auto closedVolume = MeasureSelectedSolidVolume(box, boxFaces);
+    ASSERT_EQ(closedVolume.entries.size(), 1u);
+    ASSERT_TRUE(closedVolume.entries.front().materialVolumeWorld);
+    const double materialVolume = *closedVolume.entries.front().materialVolumeWorld * areaScale * metresPerUnit;
+    EXPECT_NEAR(materialVolume, 24.0, 1e-6);
+    record("closed_surface_m2", closed.surfaceArea * areaScale);
+    RecordProperty(std::string(provider) + "_closed_boundary_loops", std::to_string(closed.boundaryLoops));
+    record("closed_material_m3", materialVolume);
+  };
+
+  {
+    SCOPED_TRACE("glTF metres");
+    verifyReview("gltf", pickGltf, [&](uint32_t occurrence) {
+      return controller->measurementSurfaceTriangles(occurrence);
+    }, 1.0 / manager->importScale());
+  }
+  {
+    SCOPED_TRACE("IFC millimetres");
+    verifyReview("ifc", pickIfc, [&](uint32_t occurrence) {
+      return bim.measurementSurfaceTriangles(occurrence);
+    }, *ifcMetresPerUnit);
+  }
 }
 
 TEST_F(SceneControllerGenerationGpu, BimSurfaceSelectionUsesInstalledIfcFaceIdsAndPlacements) {

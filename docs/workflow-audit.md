@@ -51,6 +51,25 @@ floor-plan image. Set `CONTAINER_RUN_GPU_BIM_SERVICE_ROUTES=1` and run
 | Work in orthographic and authored camera views | **Verified.** The menu beside the orientation cube switched the live IFCX view to **Orthographic → Front**. The render-setup regression restored the glTF's authored perspective **Draft camera** and orthographic **Review camera** with matching camera matrices. Source confirms the other direction controls and the **Go to → Animation / authored cameras** route. [glTF camera authoring](gltf-camera-authoring.md) |
 | Set up different looks and presentation layouts | **Partial.** **Go to → Material variants**, **Lights**, and **Render setups** expose model variants, light edits, and named view presets. Reopening the two saved looks reproduced pixel-identical previews, and Save As preserved the primary glTF's base material and visibility. Light edits, cancellation, undo and redo also passed across 22 captures per raster engine. Free-camera pose, arbitrary light overrides, capture size and format, and workspace layout live outside the sidecar. Save scene edits with **Save As**, use an authored camera, and retain export settings with the capture job. [Render setup fields](../include/Container/renderer/scene/RenderSetup.h) |
 
+### Measurement review follow-up
+
+The Windows Release checks below exercise the measurement and review tools
+added after this audit. [Tracker #498](https://github.com/semihguresci/VulkanSceneRenderer/issues/498) · [Reproduction commands](build-and-test.md#measurement-review-release)
+
+- The installed pickers measured the same sheet and box in millimetre IFC and
+  metre glTF at 2× import scale. Both returned 2 m and 3 m ruler segments,
+  a 90° edge and point angle, and 6 m² of open sheet with a 10 m boundary.
+  The closed box had 52 m² of surface area, zero boundary loops, and
+  24 m³ of enclosed material volume.
+- The keyboard-only Release check ran at native 144 DPI and restored a 2 m
+  ruler after a 3 m correction. Its CSV and BCF exports confirmed the restored
+  value, IFC selection, and 0.25 m clipping plane. [Keyboard review](build-and-test.md#windows-keyboard-review)
+- In Forward and Deferred raster, the sectioned-view checks reopened relocated
+  IFC and reproduced the restored cut. An independent Python reader verified
+  the selected GUID, camera, and retained geometry for a section, reversed
+  section, box, and unclipped view. A separate .NET schema check validated
+  all 20 standard BCF viewpoint files. [BCF regression](../tests/validation/bim_bcf_section_viewpoint_runtime_regression.py)
+
 ## Rendering and capture
 
 The viewport was 640 × 480 in Lit mode, using 1× MSAA, TAA and bloom off, manual exposure and the Khronos 1.4.363 synchronization validation layer. Tekla used camera `(90, 53, 50)` toward `(31, 13, −19)`, FOV 45°, exposure 0.25. The glTF material scene used `(0, 1.8, 6.5)` toward `(0, 0.8, 0)`, FOV 45°, exposure 1. Both reference engines used 4 samples per frame, 16 samples per pixel, seed 23, and 4 bounces. The receipts record image and sample settings. The evidence file contains the shared camera matrices.
