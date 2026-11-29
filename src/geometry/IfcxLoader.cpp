@@ -1,5 +1,6 @@
 #include "Container/geometry/IfcxLoader.h"
 #include "BimImportInput.h"
+#include "BimServiceRoutes.h"
 
 #include "Container/geometry/CoordinateSystem.h"
 #include "Container/geometry/PolylineGeometry.h"
@@ -2176,10 +2177,39 @@ bool appendGeometryIfNeeded(SceneBuilder &builder, const std::string &key,
   return true;
 }
 
+std::vector<glm::vec3> authoredServiceRouteSegments(
+    const Model &model, uint32_t meshId, const Json &curve, std::stop_token stop) {
+  // The native IFCX reader links the authored points as separate linear
+  // paths. Explicit cubic or closed curve modes need their own sampling.
+  for (const auto &[field, supported] : {std::pair{"type", "linear"},
+                                        std::pair{"wrap", "nonperiodic"}}) {
+    if (const auto value = curve.find(field); value != curve.end() &&
+        (!value->is_string() || !geometry::detail::serviceRouteTokenEquals(
+                                    value->get_ref<const std::string &>(), supported))) {
+      return {};
+    }
+  }
+  // IFCX allocates mesh IDs monotonically; each curve appends one line range.
+  const auto range = std::ranges::lower_bound(model.nativeCurveRanges, meshId, {},
+                                              &dotbim::NativePrimitiveRange::meshId);
+  if (range == model.nativeCurveRanges.end() || range->meshId != meshId)
+    return {};
+  const auto indices = std::span(model.indices).subspan(range->firstIndex, range->indexCount);
+  std::vector<glm::vec3> segments;
+  segments.reserve(indices.size());
+  for (size_t index = 0; index < indices.size(); ++index) {
+    if ((index % 1024u) == 0u)
+      container::util::checkModelImportCancellation(stop);
+    segments.push_back(model.vertices[indices[index]].position);
+  }
+  return segments;
+}
+
 void appendElement(SceneBuilder &builder, const std::string &geometryKey,
                    const glm::mat4 &worldTransform,
                    const std::vector<std::string> &chain,
-                   const std::string &logicalPath) {
+                   const std::string &logicalPath,
+                   const Json *basisCurves = nullptr) {
   const auto meshIt = builder.geometryCache.find(geometryKey);
   if (meshIt == builder.geometryCache.end()) {
     return;
@@ -2239,6 +2269,11 @@ void appendElement(SceneBuilder &builder, const std::string &geometryKey,
                                 "guid"})
           .value_or(logicalPath);
   element.type = inheritedType(chain, builder.graph.nodes);
+  element.serviceRouteDiscipline = geometry::detail::serviceRouteDiscipline(element.type);
+  if (basisCurves && element.serviceRouteDiscipline != dotbim::ServiceRouteDiscipline::None) {
+    element.authoredServiceRouteSegmentPoints =
+        authoredServiceRouteSegments(builder.model, element.meshId, *basisCurves, builder.stop);
+  }
   liftLineMarkingSurfaceFeature(element);
   element.displayName =
       inheritedStringAttribute(chain, builder.graph.nodes,
@@ -2387,10 +2422,9 @@ void traverseNode(SceneBuilder &builder, const std::string &path,
     if (node.attributes.contains("usd::usdgeom::basiscurves") &&
         node.attributes.at("usd::usdgeom::basiscurves").is_object()) {
       const std::string key = "curve:" + path;
-      if (appendGeometryIfNeeded(
-              builder, key, node.attributes.at("usd::usdgeom::basiscurves"),
-              "basiscurves[" + logicalPath + "]")) {
-        appendElement(builder, key, worldTransform, chain, logicalPath);
+      const auto &curves = node.attributes.at("usd::usdgeom::basiscurves");
+      if (appendGeometryIfNeeded(builder, key, curves, "basiscurves[" + logicalPath + "]")) {
+        appendElement(builder, key, worldTransform, chain, logicalPath, &curves);
       }
     }
     if (node.attributes.contains("points::array") &&

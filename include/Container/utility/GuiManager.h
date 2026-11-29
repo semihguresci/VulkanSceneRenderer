@@ -38,6 +38,7 @@
 #include "Container/renderer/bim/BimModelCompare.h"
 #include "Container/renderer/bim/BimMetadata.h"
 #include "Container/renderer/bim/BimScheduleExtractor.h"
+#include "Container/renderer/bim/BimServiceRouteOverlay.h"
 #include "Container/renderer/bim/BimSunHours.h"
 #include "Container/renderer/lighting/EditableLight.h"
 #include "Container/renderer/temporal/TemporalState.h"
@@ -708,6 +709,7 @@ struct BimInspectionState {
   std::string status{};
   std::string sourceId{};
   std::string geometryKind{};
+  std::string serviceRouteGeometry{};
   std::span<const container::renderer::BimElementProperty> properties{};
   bool transparent{false};
   bool doubleSided{false};
@@ -1214,6 +1216,10 @@ public:
   [[nodiscard]] const BimFloorPlanOverlayState &
   bimFloorPlanOverlayState() const {
     return bimFloorPlanOverlayState_;
+  }
+  [[nodiscard]] const container::renderer::BimServiceRouteOverlaySettings &
+  bimServiceRouteOverlaySettings() const {
+    return bimServiceRouteOverlaySettings_;
   }
   [[nodiscard]] BimElevationTechnicalStyle appliedBimElevationStyle() const {
     return appliedBimElevationStyle_;
@@ -1738,6 +1744,7 @@ private:
   BimPhaseTimelineUiState bimPhaseTimelineUiState_{};
   bool clearBcfVisibilityRequested_{false};
   BimFloorPlanOverlayState bimFloorPlanOverlayState_{};
+  container::renderer::BimServiceRouteOverlaySettings bimServiceRouteOverlaySettings_{};
   BimElevationViewState bimElevationViewState_{};
   BimElevationTechnicalStyle appliedBimElevationStyle_{
       BimElevationTechnicalStyle::Shaded};

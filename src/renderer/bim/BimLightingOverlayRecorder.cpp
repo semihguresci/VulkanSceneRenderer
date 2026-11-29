@@ -1091,33 +1091,31 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
   }
 }
 
-void recordBimPresentationFloorPlan(VkCommandBuffer cmd, const FrameRecordParams &p,
-                                    VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
-                                    bool resolvedDepthAvailable) {
+void recordBimPresentationLineOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
+                                        VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
+                                        bool resolvedDepthAvailable) {
   const auto &style = p.bim.floorPlan;
   const auto technique = p.runtime.activeTechnique;
   const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
-  if (p.screenshot.sceneLinear || !style.enabled || !hasDrawCommands(p.bim.floorPlanDrawCommands) ||
-      !bimFloorPlanUsesPresentationOverlay(technique, mode, style.depthTest) ||
-      !p.pushConstants.wireframe || !debugOverlay)
-    return;
-
   const bool reference = isReferenceRayTechnique(technique);
+  const bool floorPlan = style.enabled && hasDrawCommands(p.bim.floorPlanDrawCommands) &&
+      bimFloorPlanUsesPresentationOverlay(technique, mode, style.depthTest);
+  const auto &service = p.bim.serviceRoutes;
+  const bool routes = (reference || mode == ui::GBufferViewMode::Lit) &&
+      std::ranges::any_of(service.drawCommands, [](const auto &draws) { return !draws.empty(); });
+  if (p.screenshot.sceneLinear || (!floorPlan && !routes) ||
+      !p.pushConstants.wireframe || !debugOverlay) {
+    return;
+  }
+
   const auto layout = forwardRasterPipelineLayout(p, ForwardRasterPipelineLayoutId::BimFloorPlanDisplay);
   const auto bimSet = p.descriptorSet(reference ? RenderTechniqueId::ForwardRaster : technique,
                                       "bim-scene-descriptor-set");
-  const auto geometry = overlayGeometry(bimSet, p.bim.scene);
-  if (layout == VK_NULL_HANDLE || bimSet == VK_NULL_HANDLE ||
-      geometry.vertexSlice.buffer == VK_NULL_HANDLE || geometry.indexSlice.buffer == VK_NULL_HANDLE)
+  if (layout == VK_NULL_HANDLE || bimSet == VK_NULL_HANDLE) {
     return;
+  }
 
   WireframePushConstants pushConstants = *p.pushConstants.wireframe;
-  if (style.depthTest && (!resolvedDepthAvailable ||
-      !bindBimPresentationDepth(cmd, p, extent, layout, pushConstants)))
-    return;
-  const bool overview = !reference && mode == ui::GBufferViewMode::Overview;
-  if (overview && !recordOverviewLitTileViewport(cmd, extent))
-    return;
   if (!reference)
     pushConstants.useUnjitteredCamera = 1u;
   if (p.pushConstants.bindless) {
@@ -1125,28 +1123,63 @@ void recordBimPresentationFloorPlan(VkCommandBuffer cmd, const FrameRecordParams
     pushConstants.sectionPlane = p.pushConstants.bindless->sectionPlane;
   }
 
-  const glm::vec3 color = p.postProcess.encodeSrgbOutput
-      ? glm::convertLinearToSRGB(style.color, 2.4f) : style.color;
-  const bool floorPlanRecorded = recordBimLightingOverlayFrameCommands(cmd, {
-      .bimGeometryReady = true,
-      .framebufferExtent = extent,
-      .floorPlan = {.enabled = true,
-                    .depthTest = style.depthTest,
-                    .color = color,
-                    .opacity = style.opacity,
-                    .lineWidth = overview ? overviewLitTileLineWidth(style.lineWidth) : style.lineWidth},
-      .draws = {.floorPlan = p.bim.floorPlanDrawCommands},
-      .pipelines = {.bimFloorPlanDepth = forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimFloorPlanDisplayDepth),
-                    .bimFloorPlanNoDepth = forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimFloorPlanDisplayNoDepth)},
-      .wireframeLayout = layout,
-      .bim = geometry,
-      .wireframePushConstants = &pushConstants,
-      .debugOverlay = debugOverlay,
-      .lineListWideLinesSupported = p.debug.lineListWideLinesSupported});
-  if (floorPlanRecorded && p.screenshot.bimFloorPlanRecording)
+  const auto recordLines = [&](const BimLightingOverlayGeometryBinding &geometry,
+                               const std::vector<DrawCommand> *commands,
+                               const FrameBimFloorPlanOverlayState &lineStyle,
+                               bool overview) {
+    if (geometry.vertexSlice.buffer == VK_NULL_HANDLE ||
+        geometry.indexSlice.buffer == VK_NULL_HANDLE ||
+        (lineStyle.depthTest && (!resolvedDepthAvailable ||
+         !bindBimPresentationDepth(cmd, p, extent, layout, pushConstants))) ||
+        (overview && !recordOverviewLitTileViewport(cmd, extent))) {
+      return false;
+    }
+    const glm::vec3 color = p.postProcess.encodeSrgbOutput
+        ? glm::convertLinearToSRGB(lineStyle.color, 2.4f) : lineStyle.color;
+    const bool recorded = recordBimLightingOverlayFrameCommands(cmd, {
+        .bimGeometryReady = true,
+        .framebufferExtent = extent,
+        .floorPlan = {.enabled = true,
+                      .depthTest = lineStyle.depthTest,
+                      .color = color,
+                      .opacity = lineStyle.opacity,
+                      .lineWidth = overview ? overviewLitTileLineWidth(lineStyle.lineWidth) : lineStyle.lineWidth},
+        .draws = {.floorPlan = commands},
+        .pipelines = {.bimFloorPlanDepth = forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimFloorPlanDisplayDepth),
+                      .bimFloorPlanNoDepth = forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimFloorPlanDisplayNoDepth)},
+        .wireframeLayout = layout,
+        .bim = geometry,
+        .wireframePushConstants = &pushConstants,
+        .debugOverlay = debugOverlay,
+        .lineListWideLinesSupported = p.debug.lineListWideLinesSupported});
+    if (overview)
+      recordSceneViewportAndScissor(cmd, extent);
+    return recorded;
+  };
+
+  if (floorPlan &&
+      recordLines(overlayGeometry(bimSet, p.bim.scene), p.bim.floorPlanDrawCommands,
+                  style, !reference && mode == ui::GBufferViewMode::Overview) &&
+      p.screenshot.bimFloorPlanRecording) {
     *p.screenshot.bimFloorPlanRecording = FrameBimFloorPlanRecording::Presentation;
-  if (overview)
-    recordSceneViewportAndScissor(cmd, extent);
+  }
+  if (routes) {
+    // A diagrammed centerline stays visible inside the represented pipe or
+    // cable tray. The existing line shader still clips against scene planes.
+    const BimLightingOverlayGeometryBinding geometry{
+        .descriptorSet = bimSet, .vertexSlice = service.vertexSlice,
+        .indexSlice = service.indexSlice, .indexType = VK_INDEX_TYPE_UINT32};
+    constexpr std::array colors{glm::vec3(0.035f, 0.57f, 0.84f),
+                                glm::vec3(1.0f, 0.36f, 0.03f)};
+    pushConstants.useObjectColor = 0u;
+    for (size_t discipline = 0; discipline < service.drawCommands.size(); ++discipline) {
+      if (!service.drawCommands[discipline].empty()) {
+        recordLines(geometry, &service.drawCommands[discipline],
+                    {.enabled = true, .depthTest = false, .color = colors[discipline],
+                     .opacity = 1.0f, .lineWidth = 3.0f}, false);
+      }
+    }
+  }
 }
 
 bool hasReferenceBimSectionOverlays(const FrameRecordParams &p) {

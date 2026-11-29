@@ -7411,6 +7411,7 @@ void GuiManager::drawSceneControls(
             drawPropertyRow("Load-bearing", bimInspection.loadBearing);
             drawPropertyRow("Status", bimInspection.status);
             drawPropertyRow("Geometry", bimInspection.geometryKind);
+            drawPropertyRow("Service route", bimInspection.serviceRouteGeometry);
             drawPropertyIndexRow("Source element",
                                  bimInspection.sourceElementIndex);
             drawPropertyIndexRow("Mesh", bimInspection.meshId);
@@ -8518,6 +8519,24 @@ void GuiManager::drawSceneControls(
             std::clamp(bimFloorPlanOverlayState_.opacity, 0.05f, 1.0f);
         bimFloorPlanOverlayState_.lineWidth =
             std::max(bimFloorPlanOverlayState_.lineWidth, 1.0f);
+      }
+
+      ImGui::Checkbox("Service route overlay", &bimServiceRouteOverlaySettings_.enabled);
+      if (bimServiceRouteOverlaySettings_.enabled) {
+        using Projection = container::renderer::BimServiceRouteProjection;
+        int projection = static_cast<int>(bimServiceRouteOverlaySettings_.projection);
+        if (ImGui::Combo("Route projection", &projection, "Modeled heights\0Projected plan\0")) {
+          bimServiceRouteOverlaySettings_.projection =
+              projection == 1 ? Projection::ProjectedPlan : Projection::SourceElevation;
+        }
+        ImGui::Checkbox("Plumbing routes (cyan)", &bimServiceRouteOverlaySettings_.plumbing);
+        ImGui::Checkbox("Electrical routes (amber)", &bimServiceRouteOverlaySettings_.electrical);
+        if (container::renderer::isReferenceRayTechnique(activeRenderEngine_)) {
+          if (referencePathDisplay_ != container::renderer::ReferencePathDisplayMode::Beauty)
+            ImGui::TextWrapped("Select Beauty to see the service route overlay.");
+        } else if (gBufferViewMode_ != GBufferViewMode::Lit) {
+          ImGui::TextWrapped("Select Lit to see the service route overlay.");
+        }
       }
 
       ImGui::Separator();

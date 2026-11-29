@@ -350,6 +350,53 @@ bool sectionPlaneClips(const glm::vec3 &worldPosition, bool enabled,
   return enabled && glm::dot(glm::vec3(plane), worldPosition) + plane.w < 0.0f;
 }
 
+using ServiceRouteDiscipline = geometry::dotbim::ServiceRouteDiscipline;
+
+constexpr size_t serviceRouteDisciplineIndex(ServiceRouteDiscipline discipline) {
+  return discipline == ServiceRouteDiscipline::Electrical ? 1u : 0u;
+}
+
+bool serviceRouteDisciplineVisible(ServiceRouteDiscipline discipline,
+                                   const BimServiceRouteOverlaySettings &settings) {
+  return discipline == ServiceRouteDiscipline::Plumbing ? settings.plumbing
+       : discipline == ServiceRouteDiscipline::Electrical && settings.electrical;
+}
+
+struct SegmentInterval {
+  float begin{0.0f};
+  float end{1.0f};
+
+  bool clip(float a, float b) {
+    if (a < 0.0f && b < 0.0f) {
+      return false;
+    }
+    if (a < 0.0f) {
+      begin = std::max(begin, a / (a - b));
+    } else if (b < 0.0f) {
+      end = std::min(end, a / (a - b));
+    }
+    return begin <= end;
+  }
+};
+
+bool clipServiceRouteToViewport(const glm::vec4 &a, const glm::vec4 &b,
+                                SegmentInterval &interval) {
+  // Keep the segment in Vulkan clip space before perspective division.
+  return interval.clip(a.w + a.x, b.w + b.x) &&
+         interval.clip(a.w - a.x, b.w - b.x) &&
+         interval.clip(a.w + a.y, b.w + b.y) &&
+         interval.clip(a.w - a.y, b.w - b.y) &&
+         interval.clip(a.z, b.z) &&
+         interval.clip(a.w - a.z, b.w - b.z);
+}
+
+glm::vec2 serviceRouteScreenPoint(const glm::vec4 &point, VkExtent2D extent) {
+  const glm::vec2 ndc = glm::vec2(point) / point.w;
+  // Presentation uses a negative-height viewport, so framebuffer Y runs down.
+  return glm::vec2(ndc.x + 1.0f, 1.0f - ndc.y) *
+         glm::vec2(extent.width, extent.height) * 0.5f;
+}
+
 uint32_t accumulateSectionCapCrossing(uint32_t sectionCapCrossings,
                                       const glm::vec3 &worldPosition,
                                       const glm::vec4 &plane) {
@@ -1847,6 +1894,7 @@ void BimManager::clear() {
   clearSectionClipCapGeometry({});
   clearCoordinationMarkerGeometry({});
   clearSectionPlaneVisualGeometry({});
+  clearServiceRouteData();
   objectBufferCapacity_ = 0;
   vertexSlice_ = {};
   indexSlice_ = {};
@@ -2009,6 +2057,131 @@ bool uploadBimOverlayGeometry(container::gpu::AllocationManager& allocations,
   }
 }
 } // namespace
+
+void BimManager::clearServiceRouteData() {
+  if (serviceRouteVertexBuffer_.buffer)
+    allocationManager_.destroyBuffer(serviceRouteVertexBuffer_);
+  if (serviceRouteIndexBuffer_.buffer)
+    allocationManager_.destroyBuffer(serviceRouteIndexBuffer_);
+  serviceRouteRanges_.clear();
+  serviceRoutePoints_.clear();
+  serviceRouteObjectInfos_.clear();
+  serviceRouteStatistics_ = {};
+}
+
+void BimManager::installServiceRouteData(const geometry::dotbim::Model &model,
+                                         std::span<const uint32_t> sourceObjects,
+                                         uint32_t materialIndex) {
+  if (std::ranges::none_of(model.elements, [](const auto &element) {
+        return element.serviceRouteDiscipline != ServiceRouteDiscipline::None;
+      })) {
+    return;
+  }
+  struct RouteOccurrence {
+    ServiceRouteDiscipline discipline{};
+    bool authoredCenterline{false};
+    std::vector<uint32_t> objects;
+  };
+  std::unordered_map<std::string, RouteOccurrence> occurrences;
+  serviceRouteObjectInfos_.resize(elementMetadata_.size());
+  const auto overlayObject = static_cast<uint32_t>(objectData_.size());
+  std::vector<glm::vec3> points;
+  for (size_t i = 0; i < model.elements.size(); ++i) {
+    const auto &element = model.elements[i];
+    const uint32_t sourceObject = sourceObjects[i];
+    if (sourceObject >= elementMetadata_.size() ||
+        element.serviceRouteDiscipline == ServiceRouteDiscipline::None) {
+      continue;
+    }
+    // Semantic IDs identify composed occurrences even when IFC GUIDs repeat.
+    auto &occurrence = occurrences[
+        !element.semanticSourceId.empty() ? "s:" + element.semanticSourceId
+        : !element.sourceId.empty() ? "s:" + element.sourceId
+        : !element.guid.empty() ? "g:" + element.guid
+        : "o:" + std::to_string(sourceObject)];
+    occurrence.discipline = element.serviceRouteDiscipline;
+    occurrence.objects.push_back(sourceObject);
+    if (element.authoredServiceRouteSegmentPoints.empty()) {
+      continue;
+    }
+    const auto append = [&](bool projected) {
+      DrawCommand command{.objectIndex = overlayObject,
+                          .firstIndex = static_cast<uint32_t>(points.size()),
+                          .instanceCount = 1u};
+      const auto &endpoints = element.authoredServiceRouteSegmentPoints;
+      for (size_t j = 0; j + 1u < endpoints.size(); j += 2u) {
+        glm::vec3 a = glm::vec3(element.transform * glm::vec4(endpoints[j], 1.0f));
+        glm::vec3 b = glm::vec3(element.transform * glm::vec4(endpoints[j + 1u], 1.0f));
+        if (!isFiniteVec3(a) || !isFiniteVec3(b)) {
+          continue;
+        }
+        if (projected) {
+          a.y = 0.0f;
+          b.y = 0.0f;
+        }
+        if (a == b) {
+          continue;
+        }
+        if (points.size() > std::numeric_limits<uint32_t>::max() - 2u) {
+          throw std::length_error("BIM service route geometry exceeds 32-bit indexing");
+        }
+        points.push_back(a);
+        points.push_back(b);
+      }
+      command.indexCount = static_cast<uint32_t>(points.size() - command.firstIndex);
+      return command;
+    };
+    const auto source = append(false);
+    if (source.indexCount != 0u) {
+      occurrence.authoredCenterline = true;
+      serviceRouteRanges_.push_back({sourceObject, element.serviceRouteDiscipline,
+                                     source, append(true)});
+    }
+  }
+  for (const auto &[key, occurrence] : occurrences) {
+    auto &counts = occurrence.authoredCenterline
+        ? serviceRouteStatistics_.authoredOccurrences
+        : serviceRouteStatistics_.missingCenterlineOccurrences;
+    ++counts[serviceRouteDisciplineIndex(occurrence.discipline)];
+    for (const uint32_t objectIndex : occurrence.objects) {
+      serviceRouteObjectInfos_[objectIndex] = {
+          occurrence.discipline, occurrence.authoredCenterline};
+    }
+  }
+  if (points.empty()) {
+    return;
+  }
+
+  std::vector<geometry::Vertex> vertices;
+  std::vector<uint32_t> indices;
+  vertices.reserve(points.size());
+  indices.reserve(points.size());
+  for (const auto &point : points) {
+    geometry::Vertex vertex{};
+    vertex.position = point;
+    vertex.normal = {0.0f, 1.0f, 0.0f};
+    vertex.color = {1.0f, 1.0f, 1.0f};
+    indices.push_back(static_cast<uint32_t>(vertices.size()));
+    vertices.push_back(vertex);
+  }
+  if (!uploadBimOverlayGeometry(allocationManager_, vertices, indices,
+                                serviceRouteVertexBuffer_, serviceRouteIndexBuffer_)) {
+    serviceRouteRanges_.clear();
+    container::log::ContainerLogger::instance().renderer()->warn(
+        "BIM service routes could not fit the scene asset budget");
+    return;
+  }
+  serviceRoutePoints_ = std::move(points);
+  // The route vertices are imported-world positions. A plain overlay object
+  // applies scene translation without inheriting a pipe's surface material.
+  auto object = makeObjectData(glm::mat4(1.0f), materialIndex, true, glm::vec3(0.0f), 0.0f);
+  const uint64_t temporalIdentity = nextTemporalObjectId_++;
+  object.temporalInfo.z = static_cast<uint32_t>(temporalIdentity);
+  object.temporalInfo.w = static_cast<uint32_t>(temporalIdentity >> 32u);
+  objectData_.push_back(object);
+  objectDrawCommandOffsets_.push_back(static_cast<uint32_t>(objectDrawCommands_.size()));
+  objectDrawCommandCounts_.push_back(0u);
+}
 
 bool BimManager::rebuildCoordinationMarkerGeometry(
     const BimCoordinationOverlayResult &overlay,
@@ -2885,6 +3058,152 @@ const BimDrawLists &BimManager::filteredDrawLists(const BimDrawFilter &filter) {
   return drawFilterState_->filteredDrawLists(filter, drawFilterStateInputs());
 }
 
+FrameBimServiceRouteDraws BimManager::serviceRouteDraws(
+    const BimServiceRouteOverlaySettings &settings, const BimDrawFilter &filter) const {
+  FrameBimServiceRouteDraws result;
+  if (!settings.enabled || !serviceRouteVertexBuffer_.buffer ||
+      !serviceRouteIndexBuffer_.buffer) {
+    return result;
+  }
+  result.vertexSlice = {serviceRouteVertexBuffer_.buffer, 0,
+                        serviceRoutePoints_.size() * sizeof(geometry::Vertex)};
+  result.indexSlice = {serviceRouteIndexBuffer_.buffer, 0,
+                       serviceRoutePoints_.size() * sizeof(uint32_t)};
+  for (const auto &route : serviceRouteRanges_) {
+    const auto &draw = settings.projection == BimServiceRouteProjection::ProjectedPlan
+        ? route.projected : route.source;
+    if (draw.indexCount != 0u &&
+        serviceRouteDisciplineVisible(route.discipline, settings) &&
+        objectMatchesFilter(route.sourceObjectIndex, filter)) {
+      result.drawCommands[serviceRouteDisciplineIndex(route.discipline)].push_back(draw);
+    }
+  }
+  return result;
+}
+
+std::optional<BimServiceRouteObjectInfo>
+BimManager::serviceRouteObjectInfo(uint32_t objectIndex) const {
+  if (objectIndex >= serviceRouteObjectInfos_.size() ||
+      serviceRouteObjectInfos_[objectIndex].discipline == ServiceRouteDiscipline::None) {
+    return std::nullopt;
+  }
+  return serviceRouteObjectInfos_[objectIndex];
+}
+
+BimPickHit BimManager::pickServiceRoute(
+    const gpu::CameraData &cameraData, VkExtent2D viewportExtent,
+    double cursorX, double cursorY, const BimServiceRouteOverlaySettings &settings,
+    const BimDrawFilter &filter, bool sectionPlaneEnabled, glm::vec4 sectionPlane,
+    const gpu::SceneClipState &boxClip) const {
+  if (!settings.enabled || !serviceRouteVertexBuffer_.buffer ||
+      viewportExtent.width == 0u || viewportExtent.height == 0u) {
+    return {};
+  }
+  const auto &viewProjection = cameraData.temporalInfo.w != 0u
+      ? cameraData.unjitteredViewProj : cameraData.viewProj;
+  const auto ray = makePickRay(cameraData, viewportExtent, cursorX, cursorY);
+  if (!ray.valid) {
+    return {};
+  }
+  const glm::vec2 cursor{static_cast<float>(cursorX), static_cast<float>(cursorY)};
+  float closestPixelDistance = 25.0f;
+  size_t pickedDiscipline = 0u;
+  BimPickHit result;
+  for (const auto &route : serviceRouteRanges_) {
+    if (!serviceRouteDisciplineVisible(route.discipline, settings) ||
+        !objectMatchesFilter(route.sourceObjectIndex, filter)) {
+      continue;
+    }
+    const size_t discipline = serviceRouteDisciplineIndex(route.discipline);
+    const auto &draw = settings.projection == BimServiceRouteProjection::ProjectedPlan
+        ? route.projected : route.source;
+    for (size_t i = draw.firstIndex; i < size_t(draw.firstIndex) + draw.indexCount; i += 2u) {
+      const glm::vec3 a = serviceRoutePoints_[i] + temporalRootTranslation_;
+      const glm::vec3 b = serviceRoutePoints_[i + 1u] + temporalRootTranslation_;
+      const glm::vec4 clipA = viewProjection * glm::vec4(a, 1.0f);
+      const glm::vec4 clipB = viewProjection * glm::vec4(b, 1.0f);
+      SegmentInterval visible;
+      if (!clipServiceRouteToViewport(clipA, clipB, visible) ||
+          (sectionPlaneEnabled && !visible.clip(
+              glm::dot(glm::vec3(sectionPlane), a) + sectionPlane.w,
+              glm::dot(glm::vec3(sectionPlane), b) + sectionPlane.w))) {
+        continue;
+      }
+      const auto testInterval = [&](SegmentInterval interval) {
+        if (interval.begin > interval.end) {
+          return;
+        }
+        const auto p = glm::mix(clipA, clipB, interval.begin);
+        const auto q = glm::mix(clipA, clipB, interval.end);
+        if (p.w <= 0.0f || q.w <= 0.0f) {
+          return;
+        }
+        const glm::vec2 start = serviceRouteScreenPoint(p, viewportExtent);
+        const glm::vec2 delta = serviceRouteScreenPoint(q, viewportExtent) - start;
+        const float lengthSquared = glm::dot(delta, delta);
+        const float fraction = lengthSquared > 0.0f
+            ? std::clamp(glm::dot(cursor - start, delta) / lengthSquared, 0.0f, 1.0f)
+            : 0.0f;
+        const glm::vec2 offset = start + delta * fraction - cursor;
+        const float pixelDistance = glm::dot(offset, offset);
+        if (!std::isfinite(pixelDistance) || pixelDistance > closestPixelDistance) {
+          return;
+        }
+        // Undo perspective interpolation to return a position on the 3D route.
+        const float u = (fraction * p.w) / glm::mix(q.w, p.w, fraction);
+        const float t = glm::mix(interval.begin, interval.end, u);
+        const glm::vec3 point = glm::mix(a, b, t);
+        if (sectionPlaneClips(point, sectionPlaneEnabled, sectionPlane) ||
+            boxClipPlanesClip(point, boxClip)) {
+          return;
+        }
+        const float depth = glm::mix(p.z / p.w, q.z / q.w, fraction);
+        // The overlay draws electrical after plumbing without depth testing.
+        // Match that order when projected strokes coincide at the cursor.
+        if (pixelDistance == closestPixelDistance && result.hit && discipline < pickedDiscipline) {
+          return;
+        }
+        result = {.objectIndex = route.sourceObjectIndex,
+                  .distance = glm::length(point - ray.origin), .depth = depth,
+                  .worldPosition = point, .hasWorldPosition = true, .hit = true};
+        closestPixelDistance = pixelDistance;
+        pickedDiscipline = discipline;
+      };
+      if (!boxClip.boxClipEnabled) {
+        testInterval(visible);
+        continue;
+      }
+      auto inside = visible;
+      bool intersectsBox = true;
+      for (size_t plane = 0; plane < std::min<size_t>(
+               boxClip.boxClipPlaneCount, std::size(boxClip.boxClipPlanes)); ++plane) {
+        const auto equation = boxClip.boxClipPlanes[plane];
+        if (!inside.clip(glm::dot(glm::vec3(equation), a) + equation.w,
+                         glm::dot(glm::vec3(equation), b) + equation.w)) {
+          intersectsBox = false;
+          break;
+        }
+      }
+      if (!boxClip.boxClipInvert) {
+        if (intersectsBox) {
+          testInterval(inside);
+        }
+      } else if (!intersectsBox) {
+        testInterval(visible);
+      } else {
+        // The exterior of a convex box can leave two visible pieces.
+        if (visible.begin < inside.begin) {
+          testInterval({visible.begin, std::nextafter(inside.begin, visible.begin)});
+        }
+        if (inside.end < visible.end) {
+          testInterval({std::nextafter(inside.end, visible.end), visible.end});
+        }
+      }
+    }
+  }
+  return result;
+}
+
 BimPickHit BimManager::pickRenderableObject(
     const container::gpu::CameraData &cameraData, VkExtent2D viewportExtent,
     double cursorX, double cursorY, bool sectionPlaneEnabled,
@@ -3472,7 +3791,8 @@ void BimManager::checkPreparedSceneBudget(PreparedScene& prepared,
   for (const auto *buffer : {&vertexBuffer_, &indexBuffer_,
                              &sectionClipCapVertexBuffer_, &sectionClipCapIndexBuffer_,
                              &coordinationMarkerVertexBuffer_, &coordinationMarkerIndexBuffer_,
-                             &sectionPlaneVisualVertexBuffer_, &sectionPlaneVisualIndexBuffer_}) {
+                             &sectionPlaneVisualVertexBuffer_, &sectionPlaneVisualIndexBuffer_,
+                             &serviceRouteVertexBuffer_, &serviceRouteIndexBuffer_}) {
     const auto bytes = buffer->allocation_info.size;
     if (bytes > (std::numeric_limits<VkDeviceSize>::max)() - releasingGeometryBytes) {
       throw gpu::SceneAssetBudgetExceeded("BIM geometry admission release bytes overflow");
@@ -4304,6 +4624,7 @@ void BimManager::installDrawData(const container::geometry::dotbim::Model &model
       };
   appendFloorPlanOverlay(floorPlanGround_);
   appendFloorPlanOverlay(floorPlanSourceElevation_);
+  installServiceRouteData(model, sourceObjects, sceneManager.defaultMaterialIndex());
 
   if (objectData_.empty()) {
     return;

@@ -16,6 +16,8 @@
 #include "Container/renderer/bim/BimObjectTransforms.h"
 #include "Container/renderer/bim/BimSectionCapBuilder.h"
 #include "Container/renderer/bim/BimSemanticColorMode.h"
+#include "Container/renderer/bim/BimServiceRouteDrawData.h"
+#include "Container/renderer/bim/BimServiceRouteOverlay.h"
 #include "Container/renderer/debug/DebugOverlayRenderer.h"
 #include "Container/robotics/SensorAppearance.h"
 #include "Container/scene/SceneProvider.h"
@@ -107,6 +109,16 @@ struct BimPickHit {
   glm::vec3 worldPosition{0.0f};
   bool hasWorldPosition{false};
   bool hit{false};
+};
+
+struct BimServiceRouteObjectInfo {
+  geometry::dotbim::ServiceRouteDiscipline discipline{};
+  bool authoredCenterline{false};
+};
+
+struct BimServiceRouteStatistics {
+  std::array<size_t, 2> authoredOccurrences{};
+  std::array<size_t, 2> missingCenterlineOccurrences{};
 };
 
 struct BimCoordinationMarkerDrawData {
@@ -980,6 +992,19 @@ public:
   [[nodiscard]] bool hasFloorPlanOverlay() const {
     return floorPlanGround_.valid() || floorPlanSourceElevation_.valid();
   }
+  [[nodiscard]] FrameBimServiceRouteDraws serviceRouteDraws(
+      const BimServiceRouteOverlaySettings &settings,
+      const BimDrawFilter &filter) const;
+  [[nodiscard]] const BimServiceRouteStatistics &serviceRouteStatistics() const {
+    return serviceRouteStatistics_;
+  }
+  [[nodiscard]] std::optional<BimServiceRouteObjectInfo>
+  serviceRouteObjectInfo(uint32_t objectIndex) const;
+  [[nodiscard]] BimPickHit pickServiceRoute(
+      const gpu::CameraData &cameraData, VkExtent2D viewportExtent,
+      double cursorX, double cursorY, const BimServiceRouteOverlaySettings &settings,
+      const BimDrawFilter &filter, bool sectionPlaneEnabled,
+      glm::vec4 sectionPlane, const gpu::SceneClipState &boxClip) const;
   bool rebuildSectionClipCapGeometry(
       const BimSectionCapBuildOptions &options, const RetireOverlayReaders &retireReaders,
       const std::shared_ptr<const std::vector<uint8_t>> &componentVisibility = {});
@@ -1060,6 +1085,10 @@ private:
   void installDrawData(const container::geometry::dotbim::Model &model,
                        PreparedDrawData &prepared,
                        container::scene::SceneManager &sceneManager);
+  void installServiceRouteData(const geometry::dotbim::Model &model,
+                               std::span<const uint32_t> sourceObjects,
+                               uint32_t materialIndex);
+  void clearServiceRouteData();
   [[nodiscard]] BimDrawFilterStateInputs drawFilterStateInputs() const;
   void rebuildSceneStatisticsCache();
   [[nodiscard]] BimPickHit pickRenderableObjectForDraws(
@@ -1238,6 +1267,18 @@ private:
   VkDescriptorPool visibilityDescriptorPool_{};
   BimFloorPlanOverlayData floorPlanGround_{};
   BimFloorPlanOverlayData floorPlanSourceElevation_{};
+  struct ServiceRouteRange {
+    uint32_t sourceObjectIndex{};
+    geometry::dotbim::ServiceRouteDiscipline discipline{};
+    DrawCommand source{};
+    DrawCommand projected{};
+  };
+  std::vector<ServiceRouteRange> serviceRouteRanges_;
+  std::vector<glm::vec3> serviceRoutePoints_;
+  std::vector<BimServiceRouteObjectInfo> serviceRouteObjectInfos_;
+  BimServiceRouteStatistics serviceRouteStatistics_{};
+  gpu::AllocatedBuffer serviceRouteVertexBuffer_{};
+  gpu::AllocatedBuffer serviceRouteIndexBuffer_{};
   BimSectionClipCapDrawData sectionClipCapDrawData_{};
   BimCoordinationMarkerDrawData coordinationMarkerDrawData_{};
   BimSectionPlaneVisualDrawData sectionPlaneVisualDrawData_{};

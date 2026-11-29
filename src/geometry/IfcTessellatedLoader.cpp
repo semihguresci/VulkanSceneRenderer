@@ -1,6 +1,7 @@
 #include "Container/geometry/IfcTessellatedLoader.h"
 
 #include "BimImportInput.h"
+#include "BimServiceRoutes.h"
 #include "Container/geometry/CoordinateSystem.h"
 #include "Container/geometry/PolylineGeometry.h"
 #include "Container/geometry/SweptDiskGeometry.h"
@@ -67,6 +68,7 @@ struct GeometryInstance {
   std::optional<glm::vec4> curveColor{};
   // Sectioned surfaces and their pcurves can vary with the product's guides.
   const MeshGroup *contextualGroup{};
+  bool authoredServiceAxis{};
 };
 
 struct CurveStrokeStyles {
@@ -91,6 +93,7 @@ struct CurvePresentation {
   std::optional<glm::vec4> directColor;
   const CurveStyleReference *layer{};
   CurveStrokeStyles stroke;
+  bool authoredServiceAxis{};
 };
 
 struct StoreyMetadata {
@@ -122,6 +125,7 @@ struct ProductMetadata {
   std::string status{};
   std::string sourceId{};
   std::vector<container::geometry::dotbim::ElementProperty> properties{};
+  dotbim::ServiceRouteDiscipline serviceRouteDiscipline{};
 };
 
 struct LengthUnitMetadata {
@@ -3687,6 +3691,18 @@ private:
         semanticIt != semanticPropertiesByProduct_.end()) {
       mergeSemanticProperties(metadata, semanticIt->second);
     }
+    metadata.serviceRouteDiscipline = geometry::detail::serviceRouteDiscipline(product.type);
+    if (product.type == "IFCFLOWSEGMENT" || product.type == "IFCFLOWFITTING") {
+      // IFC2x3 can identify these generic occurrences through an assigned type.
+      const auto assignment = std::ranges::find_if(metadata.properties, [](const auto &property) {
+        return property.set == "IFCRELDEFINESBYTYPE" && property.name == "TypeEntity";
+      });
+      if (assignment != metadata.properties.end() && assignment->value.ends_with("TYPE")) {
+        auto type = std::string_view(assignment->value);
+        type.remove_suffix(4);
+        metadata.serviceRouteDiscipline = geometry::detail::serviceRouteDiscipline(type);
+      }
+    }
     if (product.type == "IFCSPACE" && ambiguousStoreyProducts_.contains(product.id)) {
       appendProperty(metadata, makeProperty("Spatial containment", "Storey",
                                             "Conflicting storey references", "relationship"));
@@ -3710,6 +3726,7 @@ private:
     element.status = metadata.status;
     element.sourceId = metadata.sourceId;
     element.properties = metadata.properties;
+    element.serviceRouteDiscipline = metadata.serviceRouteDiscipline;
   }
 
   void appendTessellatedGeometry() {
@@ -7333,6 +7350,26 @@ private:
     return std::nullopt;
   }
 
+  std::vector<glm::vec3> authoredServiceAxisSegments(uint32_t id) const {
+    // Sample the authored geometry before curve display styles split dashes or
+    // expand a metric stroke into triangles.
+    std::string error;
+    const auto points = readRenderCurve(id, error);
+    std::vector<glm::vec3> segments;
+    if (points.size() < 2)
+      return segments;
+    segments.reserve(2 * (points.size() - 1));
+    for (size_t point = 1; point < points.size(); ++point) {
+      if ((point % 1024u) == 0u)
+        checkCancellation();
+      if (points[point - 1] != points[point]) {
+        segments.push_back(points[point - 1]);
+        segments.push_back(points[point]);
+      }
+    }
+    return segments;
+  }
+
   const MeshGroup *contextualGeometry(const Entity &source,
                                       SectionedGuides guides,
                                       CurveStrokeStyles stroke,
@@ -7455,7 +7492,8 @@ private:
         std::string error;
         if (const auto *group =
                 contextualGeometry(*source, {}, stroke, error))
-          instances.push_back({ref, transform, curveColor, group});
+          instances.push_back({ref, transform, curveColor, group,
+                               presentation.authoredServiceAxis});
         else
           reportGeometryIssue(ref, product, std::move(error));
         return;
@@ -7473,7 +7511,8 @@ private:
         }
       }
       if (groupsByItem_.contains(ref))
-        instances.push_back({ref, transform, curveColor});
+        instances.push_back({ref, transform, curveColor, nullptr,
+                             presentation.authoredServiceAxis});
       else
         reportGeometryIssue(ref, product, conversionErrors_.at(ref));
       return;
@@ -7629,6 +7668,16 @@ private:
     if (source->type == "IFCSHAPEREPRESENTATION") {
       if (!context)
         context = representationContext(*source);
+      const auto identifier = stringValue(argAt(*source, 1)).value_or("");
+      const auto representationType = stringValue(argAt(*source, 2)).value_or("");
+      using geometry::detail::serviceRouteTokenEquals;
+      if (serviceRouteTokenEquals(representationType, "Curve2D")) {
+        presentation.authoredServiceAxis = false;
+      } else if (serviceRouteTokenEquals(identifier, "Axis") &&
+                 (serviceRouteTokenEquals(representationType, "Curve3D") ||
+                  serviceRouteTokenEquals(representationType, "MappedRepresentation"))) {
+        presentation.authoredServiceAxis = true;
+      }
       for (const auto &item : asList(argAt(*source, 3))) {
         if (walk.exceeded) return;
         if (item.kind == StepValue::Kind::Ref)
@@ -7971,6 +8020,12 @@ private:
                               : group.color;
           element.type = product->type;
           applyProductMetadata(element, metadata);
+          if (element.serviceRouteDiscipline != dotbim::ServiceRouteDiscipline::None &&
+              element.geometryKind == dotbim::GeometryKind::Curves &&
+              instance.authoredServiceAxis) {
+            element.authoredServiceRouteSegmentPoints =
+                authoredServiceAxisSegments(instance.geometryId);
+          }
           model_.elements.push_back(std::move(element));
         }
       }
