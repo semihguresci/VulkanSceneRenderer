@@ -71,6 +71,10 @@ class Playback {
       result["focusVisible"] = context->NavCursorVisible;
       result["wantTextInput"] = context->IO.WantTextInput;
       result["navWindow"] = context->NavWindow ? context->NavWindow->Name : "";
+      if (const auto *diagnostics = ImGui::FindWindowByName("###Renderer Telemetry")) {
+        result["diagnosticsVisible"] = diagnostics->LastFrameActive == context->FrameCount &&
+            !diagnostics->Hidden && !diagnostics->Collapsed;
+      }
       if (const auto focus = widgetLabels.find(context->NavId); focus != widgetLabels.end())
         result["focusedWidget"] = focus->second;
       result["frame"] = context->FrameCount;

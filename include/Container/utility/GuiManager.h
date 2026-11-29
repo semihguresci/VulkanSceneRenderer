@@ -1785,12 +1785,14 @@ private:
   };
   void processEditorKeyboardShortcuts();
   void drawOpenModelDialog(const GuiPanelBounds &workArea);
-  enum class RendererDiagnosticsTab { Viewport, Timing, Passes, AssetStreaming, Logs };
+  enum class RendererDiagnosticsTab { Overview, Viewport, Timing, Passes, AssetStreaming, Logs };
   void openRendererDiagnostics(std::optional<RendererDiagnosticsTab> tab = std::nullopt);
-  void toggleRendererDiagnostics();
+  void openRendererDiagnosticsWarnings();
   void drawRendererTelemetryWindow(const GuiPanelBounds &workArea);
-  void drawRendererDiagnosticsSummary();
+  [[nodiscard]] std::pair<std::string_view, std::string_view> rendererDiagnosticsCurrentDisplay() const;
+  void drawRendererDiagnosticsReportMenu();
   void drawRendererDiagnosticsSaveDialog();
+  void drawRendererDiagnosticsOverview();
   [[nodiscard]] const char *rasterDisplayLabel() const;
   void drawRasterDisplaySelector(const char *label);
   void drawReferenceDisplaySelector(const char *label);
@@ -2067,6 +2069,7 @@ private:
   std::optional<std::string> rendererDiagnosticsLogSourceFilter_{};
   uint64_t rendererDiagnosticsLogSelection_{};
   int rendererDiagnosticsLogSeverity_{};
+  bool rendererDiagnosticsLogJumpRequested_{};
   bool rendererDiagnosticsLogFollow_{true};
   bool rendererDiagnosticsLogGroupRepeats_{true};
   std::string rendererDiagnosticsSelectedPassName_{};

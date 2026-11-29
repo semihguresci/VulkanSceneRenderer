@@ -23,6 +23,8 @@ using log::RendererDiagnosticsSeverity;
 constexpr std::array kMinimumSeverity{
     RendererDiagnosticsSeverity::Info, RendererDiagnosticsSeverity::Warning,
     RendererDiagnosticsSeverity::Error, RendererDiagnosticsSeverity::Trace};
+constexpr int kWarningsAndErrorsIndex = 1;
+static_assert(kMinimumSeverity[kWarningsAndErrorsIndex] == RendererDiagnosticsSeverity::Warning);
 
 const char *SeverityLabel(RendererDiagnosticsSeverity severity) {
   switch (severity) {
@@ -63,6 +65,15 @@ bool SameLogEvent(const RendererDiagnosticsLogEntry &first, const RendererDiagno
 
 }  // namespace
 
+void GuiManager::openRendererDiagnosticsWarnings() {
+  rendererDiagnosticsLogSeverity_ = kWarningsAndErrorsIndex;
+  rendererDiagnosticsLogSearch_.clear();
+  rendererDiagnosticsLogSourceFilter_.reset();
+  rendererDiagnosticsLogSelection_ = 0;
+  rendererDiagnosticsLogJumpRequested_ = true;
+  openRendererDiagnostics(RendererDiagnosticsTab::Logs);
+}
+
 std::string GuiManager::buildRendererDiagnosticsReportLogs() const {
   const auto snapshot = log::rendererDiagnosticsLogs();
   if (!snapshot)
@@ -86,6 +97,7 @@ std::string GuiManager::buildRendererDiagnosticsReportLogs() const {
 }
 
 void GuiManager::drawRendererDiagnosticsLogs() {
+  const bool jumpRequested = std::exchange(rendererDiagnosticsLogJumpRequested_, false);
   bool updated = false;
   if (auto snapshot = log::rendererDiagnosticsLogs(rendererDiagnosticsLogs_.sequence)) {
     rendererDiagnosticsLogs_ = std::move(*snapshot);
@@ -167,7 +179,7 @@ void GuiManager::drawRendererDiagnosticsLogs() {
   const auto &entries = rendererDiagnosticsLogs_.entries;
   auto &matches = rendererDiagnosticsLogMatches_;
   auto &groups = rendererDiagnosticsLogGroups_;
-  const bool filtersChanged = searchChanged || severityChanged || sourceChanged || reset;
+  const bool filtersChanged = jumpRequested || searchChanged || severityChanged || sourceChanged || reset;
   if (updated || filtersChanged || groupingChanged) {
     matches.clear();
     groups.clear();
@@ -190,7 +202,7 @@ void GuiManager::drawRendererDiagnosticsLogs() {
   const bool followChanged = ImGui::Checkbox("Follow latest", &rendererDiagnosticsLogFollow_);
   sameLineIfFits("Jump to latest");
   ImGui::BeginDisabled(matches.empty());
-  const bool jumpToLatest = ImGui::SmallButton("Jump to latest");
+  const bool jumpToLatest = ImGui::SmallButton("Jump to latest") || jumpRequested;
   ImGui::EndDisabled();
   sameLineIfFits("Copy filtered");
   ImGui::BeginDisabled(matches.empty());
