@@ -218,9 +218,11 @@ also covers distinct GPU picks for nested placements and companion reloads
 with inline edits and animation. [Windows NVIDIA results](../tests/visual-regression/gltf-linked-assets/windows-nvidia/gltf-linked-assets-results.json)
 The hierarchy marks linked payloads read-only and offers **Make Editable**
 for their shared placement family. Use **Make Editable** before deleting or
-duplicating a subtree that contains a linked payload. Detaching the family
-clears scene edit history. Save Linked As writes the detached family and its
-edits inline while keeping the other families linked.
+duplicating a subtree that contains a linked payload. Detachment is one
+undoable scene edit. Undo restores the family's external references and
+read-only status, and Redo detaches the same placements again. Save Linked As
+writes detached content and its edits inline. After undoing the detach,
+Save Linked As writes the family's original external references.
 The `extras.containerLinkedSource` provenance records the original relative URI
 and node index and carries no file dependency. Flattened linked children share
 one packet table per source and alias context. Each placement exposes its

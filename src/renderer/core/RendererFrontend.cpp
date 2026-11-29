@@ -3194,7 +3194,8 @@ void RendererFrontend::applyTemporalCapture(
   if(materialTerminal && !authorMaterial(*event.materialEdit))
     throw std::runtime_error("Capture material gesture could not be completed");
   if(!event.reload.empty() || !event.guiReload.empty() || !event.guiSampleModel.empty() || event.guiUnload || event.merge ||
-      event.materialVariant || !event.sceneHistory.empty() || event.nodeFlags || event.nodeAuthoring ||
+      event.materialVariant || !event.sceneHistory.empty() || event.nodeFlags ||
+      (event.nodeAuthoring && event.nodeAuthoring->action != "make-editable") ||
       event.nodeReparent || event.nodeTransform || event.addPrimitive || event.cameraMotion || event.animationPlaying || event.animationClip ||
       event.animationTime || !event.physicsAttach.empty() || !event.physicsAction.empty() || event.physicsJointCreate ||
       !event.physicsJointAction.empty() || event.physicsJointMotorVelocity || event.samples || event.resize ||
@@ -3455,13 +3456,23 @@ void RendererFrontend::applyTemporalCapture(
         target = node;
       }
     }
-    authorSceneNode({edit.action == "rename"
+    const container::ui::SceneNodeAuthoringRequest request{edit.action == "rename"
         ? container::ui::SceneNodeAuthoringAction::Rename
         : edit.action == "create-empty" ? container::ui::SceneNodeAuthoringAction::CreateEmpty
         : edit.action == "duplicate-subtree" ? container::ui::SceneNodeAuthoringAction::DuplicateSubtree
         : edit.action == "make-editable" ? container::ui::SceneNodeAuthoringAction::MakeEditable
                                          : container::ui::SceneNodeAuthoringAction::DeleteSubtree,
-        sceneGraph_.identity(), target, edit.name, sceneGraph_.nodeIncarnation(target)});
+        sceneGraph_.identity(), target, edit.name, sceneGraph_.nodeIncarnation(target)};
+    bool rejected = false;
+    try {
+      authorSceneNode(request);
+    } catch (const std::invalid_argument &error) {
+      if (!edit.expectFailure) throw;
+      rejected = true;
+      spdlog::warn("Expected Make Editable rejection: {}", error.what());
+    }
+    if (edit.expectFailure && !rejected)
+      throw std::runtime_error("Capture Make Editable did not reject the requested node");
   }
   const auto resolveNode=[this](const container::temporal::CaptureNodeReference& reference) {
     auto target=reference.graphNode.value_or(container::scene::SceneGraph::kInvalidNode);

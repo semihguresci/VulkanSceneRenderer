@@ -59,8 +59,9 @@ preserves trusted ownership independently of the exported provenance extras.
 Right-click a placement or its payload in the hierarchy and choose
 **Make Editable** to unlock the placements of that source and alias context.
 Nested placement families detach together so editable shared resources stay
-separate from still-linked families. The command clears scene edit history
-and protects the original files. Save As writes a portable copy with the
+separate from linked families. The detach is one scene edit. Undo restores
+the family's external references and read-only status, and Redo makes the
+same placements editable again. Save As writes a portable copy with the
 current edits, supported animation clips, and skins.
 [Scene export](gltf-scene-export.md)
 

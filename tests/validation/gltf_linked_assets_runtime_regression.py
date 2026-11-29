@@ -438,9 +438,12 @@ EDITABLE_PLACEMENTS = ("A left", "A right", "B middle")
 EDITABLE_PAYLOADS = ("Edited A left", "Edited A right", "Panel B")
 EDITED_A_COLOR = [.13, .44, .93, 1.]
 READ_ONLY_DIAGNOSTIC = "linked asset is read-only"
+INLINE_PANEL = "Independent inline panel"
+INLINE_START_Y = .875
+INLINE_MOVED_Y = 1.3
 
 
-def editable_fixture(output, *, animated=False):
+def editable_fixture(output, *, animated=False, with_inline_panel=False):
     folder = output / ("editable-animated-inputs" if animated else "editable-linked-inputs")
     folder.mkdir()
     for label, color in (("A", [.92, .1, .05, 1.]), ("B", [.05, .85, .1, 1.])):
@@ -451,6 +454,12 @@ def editable_fixture(output, *, animated=False):
         asset.model["extensionsUsed"] = ["KHR_materials_unlit"]
         asset.model["materials"] = [{"name": f"Paint {label}", "extensions": {"KHR_materials_unlit": {}},
                                      "pbrMetallicRoughness": {"baseColorFactor": color}}]
+        if with_inline_panel and label == "A":
+            # Give the detached family a live image and sampler whose identity
+            # can be checked across the history and ownership transitions.
+            texture = np.array([[[255, 255, 255, 255], [204, 230, 255, 255]],
+                                [[204, 230, 255, 255], [255, 255, 255, 255]]], dtype=np.uint8)
+            asset.model["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = {"index": asset.image(texture)}
         if animated:
             shift = .5 if label == "A" else -.5
             asset.model["animations"] = [{"name": f"Panel {label} shift", "samplers": [
@@ -465,7 +474,7 @@ def editable_fixture(output, *, animated=False):
             asset.model["buffers"][0]["uri"] = "virtual%20panel.bin"
             write_json(path, asset.model)
     manifest = folder / "scene.gltf"
-    write_json(manifest, {
+    source = {
         "asset": {"version": "2.1", "minVersion": "2.1"},
         "files": [{"uri": "Panel%20A.gltf", "mimeType": "model/gltf+json"},
                   {"uri": "Panel%20B.gltf", "mimeType": "model/gltf+json",
@@ -475,7 +484,20 @@ def editable_fixture(output, *, animated=False):
         "nodes": [{"name": name, "externalAsset": int(index == 2), "translation": [x, 0, 0]}
                   for index, (name, x) in enumerate(zip(EDITABLE_PLACEMENTS, (-1.4, 1.4, 0)))],
         "scenes": [{"nodes": [0, 1, 2]}], "scene": 0,
-    })
+    }
+    if with_inline_panel:
+        asset = Asset()
+        mesh(asset, asset.accessor("VEC3", BIND_POSITIONS), asset.accessor("VEC3", [[0, 0, 1]] * 4),
+             asset.accessor("VEC2", [[0, 0], [1, 0], [1, 1], [0, 1]]))
+        asset.model.update(source)
+        asset.model["extensionsUsed"] = ["KHR_materials_unlit"]
+        asset.model["materials"] = [{"name": "Inline paint", "extensions": {"KHR_materials_unlit": {}},
+                                     "pbrMetallicRoughness": {"baseColorFactor": [.84, .51, .03, 1.]}}]
+        asset.model["nodes"].append({"name": INLINE_PANEL, "mesh": 0, "translation": [0, INLINE_START_Y, 0]})
+        asset.model["scenes"][0]["nodes"].append(3)
+        asset.write(manifest)
+    else:
+        write_json(manifest, source)
     return manifest
 
 
@@ -561,7 +583,7 @@ def run_editable_merge(renderer, output, linked, records, options, incoming_coun
     assert committed["outcome"] == "committed" and committed["parentName"] == parent_name, committed
     assert committed["sourceReadCount"] == baseline["sourceReadCount"] + 1, committed
     expectations = ((None, (0, 0)), ((True, True, True), (1, 0)), (None, (0, 1)),
-                    ((True, True, True), (1, 0)), ((False, False, True), (0, 0)))
+                    ((True, True, True), (1, 0)), ((False, False, True), (2, 0)))
     for state, (locks, cursor) in zip(states, expectations):
         merge, flags = state["gltfMerge"], state["gltfNodeFlags"]
         assert not flags["truncated"] and merge["graphIdentity"] == baseline["graphIdentity"], merge
@@ -619,6 +641,215 @@ def verify_edited_a_material(model):
     material = model["materials"][model["meshes"][a_mesh]["primitives"][0]["material"]]
     np.testing.assert_allclose(material["pbrMetallicRoughness"]["baseColorFactor"], EDITED_A_COLOR, rtol=0, atol=1e-6)
     return a_mesh
+
+
+def detach_history_scene(state, depth, history_size, a_color):
+    history = state["gltfMaterialVariants"]
+    assert (history.get("undoCount", 0), history.get("redoCount", 0)) == (depth, history_size - depth), history
+    flags = state["gltfNodeFlags"]
+    merge = state["gltfMerge"]
+    assert not flags["truncated"] and not merge["authoringNodesTruncated"]
+    assert state["scene"]["primaryObjectCount"] == 4, state["scene"]
+    nodes = {row["graphNode"]: row for row in flags["nodes"]}
+    transforms = {row["graphNode"]: row for row in merge["authoringNodes"]}
+    draws = {draw["node"]: draw for draw in history["assignments"]}
+    assert len(draws) == 4
+
+    def row(name, parent=None):
+        node, = (item for item in nodes.values() if item["name"] == name and item["sourceIndex"] >= 0
+                 and (parent is None or item["parentGraphNode"] == parent))
+        assert node["active"] and not node["retired"] and node["localVisible"] and node["effectiveVisible"], node
+        return node
+
+    def carrier_xy(node, x, y):
+        for space in ("localColumns", "worldColumns"):
+            np.testing.assert_allclose(transforms[node["graphNode"]][space][3], [x, y, 0, 1], rtol=0, atol=1e-6)
+
+    def draw_under(node):
+        def belongs(graph_node):
+            while graph_node != -1 and graph_node != node["graphNode"]:
+                graph_node = nodes[graph_node]["parentGraphNode"]
+            return graph_node != -1
+        draw, = (item for graph_node, item in draws.items() if belongs(graph_node))
+        assert nodes[draw["node"]]["effectiveVisible"]
+        return draw
+
+    carriers = [row(name) for name in EDITABLE_PLACEMENTS]
+    panels = [row(name, carrier["graphNode"]) for name, carrier in zip(("Panel A", "Panel A", "Panel B"), carriers)]
+    inline = row(INLINE_PANEL)
+    assert all(not node["linkedReadOnly"] for node in (*carriers, inline))
+    assert [node["linkedReadOnly"] for node in panels] == [depth < 2, depth < 2, True], panels
+    carrier_xy(inline, 0, INLINE_MOVED_Y if depth else INLINE_START_Y)
+    for carrier, x in zip(carriers, (-1.4, 1.4, 0)):
+        carrier_xy(carrier, x, 0)
+
+    a_left, a_right, b_draw, inline_draw = (draw_under(node) for node in (*panels, inline))
+    assert a_left["mesh"] == a_right["mesh"] and a_left["material"] == a_right["material"], (a_left, a_right)
+    assert len({a_left["material"], b_draw["material"], inline_draw["material"]}) == 3
+    bindings = state["gltfMaterialBindings"]
+    assert not bindings["materialsTruncated"] and not bindings["runtimeMaterialStatesTruncated"]
+    material, = (entry for entry in bindings["materials"] if entry["runtimeMaterial"] == a_left["material"])
+    assert material["authored"]["name"] == "Paint A" and material["active"] and material["incarnation"] > 0, material
+    for phase in ("authored", "evaluated"):
+        factor = material[phase]["pbrMetallicRoughness"]["baseColorFactor"]
+        np.testing.assert_allclose(factor, EDITED_A_COLOR if depth == 3 else a_color, rtol=0, atol=1e-6)
+
+    resources = state["gltfResourceCatalog"]
+    assert not resources["truncated"] and resources["logicalGenerationValid"] and resources["imageOwnerComplete"]
+    assert resources["actualImages"] and resources["runtimeRows"], resources
+    assert all(image["capabilityValid"] for image in resources["actualImages"]), resources
+    color_slot, = (slot for slot in state["gltfMaterialTextures"]["slots"]
+                   if slot["sourceMaterial"] == material["sourceMaterial"] and slot["slot"] == "baseColor")
+    assert color_slot["active"] and color_slot["runtimeMaterial"] == a_left["material"], color_slot
+    texture, = (row for row in resources["runtimeRows"] if row["row"] == color_slot["runtimeTexture"])
+    assert texture["active"] and texture["allocationIncarnation"] > 0, texture
+    return {
+        "inlineSource": inline["sourceIndex"],
+        "aSource": panels[0]["sourceIndex"],
+        "aMaterial": material["sourceMaterial"],
+        "graphIdentity": merge["graphIdentity"],
+        "sourceTables": merge["sourceTables"],
+        "nodes": [(node["graphNode"], node["sourceIndex"], node["parentGraphNode"])
+                  for node in (*carriers, *panels, inline)],
+        "draws": [dict(draw) for draw in (a_left, a_right, b_draw, inline_draw)],
+        "materialIncarnations": [(row["runtimeMaterial"], row["incarnation"], row["active"])
+                                 for row in bindings["runtimeMaterialStates"]],
+        "textureRows": resources["runtimeRows"],
+        "aColorSlot": color_slot,
+        "imageCapabilities": resources["actualImages"],
+        "resourcePhases": [(row["domain"], row["kind"], row["row"], row["active"], row["incarnation"])
+                           for row in resources["rows"]],
+    }
+
+
+def verify_detach_history_save(path, original, *, portable, detached, a_color):
+    model, _ = load_asset(path)
+    authored_links = {node["name"]: node for node in model["nodes"] if "externalAsset" in node}
+    expected_links = () if portable else EDITABLE_PLACEMENTS[2:] if detached else EDITABLE_PLACEMENTS
+    assert set(authored_links) == set(expected_links), authored_links
+
+    def link_binding(scene, node):
+        entry = scene["files"][scene["externalAssets"][node["externalAsset"]]["file"]]
+        aliases = {row["alias"]: scene["files"][row["file"]]["uri"] for row in entry.get("aliases", [])}
+        return entry["uri"], aliases
+
+    assert len(model.get("externalAssets", [])) == (0 if portable else 1 if detached else 2)
+    if portable:
+        assert model["asset"]["version"] == "2.0" and "files" not in model
+    else:
+        assert model["asset"]["version"] == "2.1"
+        for name, link in authored_links.items():
+            source, = (node for node in original["nodes"] if node["name"] == name)
+            assert link_binding(model, link) == link_binding(original, source), link
+    for name, expected_x, expected_y in [
+        (INLINE_PANEL, 0, INLINE_MOVED_Y),
+        *((name, x, 0) for name, x in zip(EDITABLE_PLACEMENTS, (-1.4, 1.4, 0))),
+    ]:
+        node, = (node for node in model["nodes"] if node.get("name") == name)
+        translation = node["matrix"][12:15] if "matrix" in node else node.get("translation", [0, 0, 0])
+        np.testing.assert_allclose(translation, [expected_x, expected_y, 0], rtol=0, atol=1e-6)
+        assert node.get("extensions", {}).get("KHR_node_visibility", {}).get("visible", True)
+    if portable or detached:
+        a_left = payload_mesh(model, EDITABLE_PLACEMENTS[0])
+        assert a_left == payload_mesh(model, EDITABLE_PLACEMENTS[1])
+        assert payload_mesh(model, INLINE_PANEL) != a_left
+        material = model["materials"][model["meshes"][a_left]["primitives"][0]["material"]]
+        pbr = material["pbrMetallicRoughness"]
+        np.testing.assert_allclose(pbr["baseColorFactor"], EDITED_A_COLOR if detached else a_color, rtol=0, atol=1e-6)
+        source = model["textures"][pbr["baseColorTexture"]["index"]]["source"]
+        assert "uri" in model["images"][source] or "bufferView" in model["images"][source], model["images"][source]
+
+
+def run_detach_history(renderer, output, records, common):
+    output = output / "detach-history"
+    output.mkdir()
+    (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
+    primary = editable_fixture(output, with_inline_panel=True)
+    inputs = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in primary.parent.iterdir()}
+    original = json.loads(primary.read_text(encoding="utf-8"))
+    a_model = json.loads((primary.parent / "Panel A.gltf").read_text(encoding="utf-8"))
+    a_color = a_model["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"]
+    options = (*common, "--experimental-gltf-linked-assets")
+    technique = "deferred-raster"
+
+    def capture(label, sequence=None, *, source=primary, portable=None, companion=None):
+        extra = options if companion is None else (*options, "--save-linked-scene", str(companion))
+        return run(renderer, output, source, label, technique, "lit", records, sequence=sequence,
+                   extra=extra, save=portable, require_validation=True)
+
+    baseline, = capture("baseline")
+    ids = detach_history_scene(baseline["state"], 0, 0, a_color)
+    move = node_transform(0, ids["inlineSource"], INLINE_MOVED_Y)
+    detach = node_authoring(0, "make-editable", ids["aSource"])
+    paint = paint_edit(0, ids["aMaterial"])
+    reject = node_authoring(0, "make-editable", ids["inlineSource"])
+    reject["nodeAuthoring"]["expectFailure"] = True
+    undo, redo = {"sceneHistory": "undo"}, {"sceneHistory": "redo"}
+    operations = [(move, 1, 1), (detach, 2, 2), (paint, 3, 3),
+                  (undo, 2, 3), (undo, 1, 3), (reject, 1, 3), (undo, 0, 3),
+                  (redo, 1, 3), (redo, 2, 3), (redo, 3, 3)]
+    operations.extend([(undo, 2, 3), (undo, 1, 3), (undo, 0, 3),
+                       (redo, 1, 3), (redo, 2, 3), (redo, 3, 3)] * 3)
+
+    def script(name, actions, *, last_only=False):
+        # The importer selects an initial object. Clear it at the same vacant
+        # pixel for every input so reordered exports cannot change outlines.
+        clear_selection = {"frame": 2, "viewportPointer": {"action": "select", "pixel": [40, 180]}}
+        events = [clear_selection, *(dict(event, frame=5 + index * 2)
+                                     for index, (event, *_state) in enumerate(actions))]
+        samples = [4, *(event["frame"] + 1 for event in events[1:])]
+        path = output / f"{name}.json"
+        write_json(path, {"schemaVersion": 1, "frames": samples[-1],
+                          "sampleFrames": samples[-1:] if last_only else samples, "events": events})
+        return path
+
+    detached_glb = output / "detached.glb"
+    live = capture("history", script("history", operations), portable=detached_glb)
+    assert len(live) == len(operations) + 1
+    assert "Expected Make Editable rejection: Choose a linked asset placement or its contents" in (
+        Path(live[0]["log"]).read_text(encoding="utf-8", errors="replace"))
+    reference = {}
+    first = detach_history_scene(live[0]["state"], 0, 0, a_color)
+    for capture_record, (depth, size) in zip(live, [(0, 0), *((depth, size) for _, depth, size in operations)]):
+        state = capture_record["state"]
+        assert state["gui"]["selectedMeshNodeId"] == 0xffffffff, capture_record["telemetry"]
+        assert detach_history_scene(state, depth, size, a_color) == first, capture_record["telemetry"]
+        image = pixels(Path(capture_record["image"]))
+        if depth in reference:
+            np.testing.assert_array_equal(image, reference[depth], err_msg=capture_record["telemetry"])
+        else:
+            reference[depth] = image
+
+    left_end, right_start = reference[0].shape[1] * 3 // 8, reference[0].shape[1] * 5 // 8
+    assert not np.array_equal(reference[0], reference[1]), "The unrelated inline panel did not move"
+    np.testing.assert_array_equal(reference[1], reference[2], err_msg="Detach changed visible geometry")
+    assert not np.array_equal(reference[2][:, :left_end], reference[3][:, :left_end]), "A left paint did not change"
+    assert not np.array_equal(reference[2][:, right_start:], reference[3][:, right_start:]), "A right paint did not change"
+    np.testing.assert_array_equal(reference[2][:, left_end:right_start], reference[3][:, left_end:right_start])
+
+    # Save both checkpoints with the same move, then verify the live link
+    # for the restored family and embedded resources for the detached one.
+    detached_companion = primary.with_name("detached-companion.gltf")
+    undone_companion = primary.with_name("undone-companion.gltf")
+    undone_glb = output / "undone.glb"
+    painted_script = script("painted-checkpoint", operations[:3], last_only=True)
+    restored_script = script("undo-detach-checkpoint", operations[:5], last_only=True)
+    for label, plan, depth, companion, portable in (
+        ("linked-detached", painted_script, 3, detached_companion, None),
+        ("linked-after-undo", restored_script, 1, undone_companion, None),
+        ("portable-after-undo", restored_script, 1, None, undone_glb),
+    ):
+        saved, = capture(label, plan, companion=companion, portable=portable)
+        detach_history_scene(saved["state"], depth, 3, a_color)
+        np.testing.assert_array_equal(pixels(Path(saved["image"])), reference[depth])
+    reopen_script = script("reopen", [], last_only=True)
+    for path, detached in ((detached_companion, True), (undone_companion, False),
+                           (detached_glb, True), (undone_glb, False)):
+        verify_detach_history_save(path, original, portable=path.suffix == ".glb", detached=detached, a_color=a_color)
+        reopened, = capture(f"reopen-{path.stem}", reopen_script, source=path)
+        assert reopened["state"]["gui"]["selectedMeshNodeId"] == 0xffffffff, reopened["telemetry"]
+        np.testing.assert_array_equal(pixels(Path(reopened["image"])), reference[3 if detached else 1])
+    assert all(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path, digest in inputs.items())
 
 
 def verify_hybrid_companion(renderer, output, primary, companion, sequence, records, options, placements, references):
@@ -762,10 +993,10 @@ def run_editable_linked(renderer, output, records, common):
         snapshots = (
             (EDITABLE_PLACEMENTS, original_names, (True, True, True), 0),
             (edited_placements, original_names, (True, True, True), 1),
-            (edited_placements, original_names, (False, False, True), 0),
-            (edited_placements, EDITABLE_PAYLOADS, (False, False, True), 2),
-            (edited_placements, EDITABLE_PAYLOADS, (False, False, True), 3),
+            (edited_placements, original_names, (False, False, True), 2),
             (edited_placements, EDITABLE_PAYLOADS, (False, False, True), 4),
+            (edited_placements, EDITABLE_PAYLOADS, (False, False, True), 5),
+            (edited_placements, EDITABLE_PAYLOADS, (False, False, True), 6),
         )
         assert len(captures) == len(snapshots), captures
         for capture, (placements, names, locks, undo) in zip(captures, snapshots):
@@ -811,6 +1042,7 @@ def main():
     only.add_argument("--animated-only", action="store_true")
     only.add_argument("--editable-only", action="store_true")
     only.add_argument("--nested-only", action="store_true")
+    only.add_argument("--detach-history-only", action="store_true")
     args = parser.parse_args()
     renderer, output = args.renderer.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -825,9 +1057,17 @@ def main():
                    "captures": records, "nestedChecks": nested_checks})
         print("PASS nested linked geometry, aliases, GPU picks and source-free reloads", flush=True)
         return
+    if args.detach_history_only:
+        run_detach_history(renderer, output, records, common)
+        assert hashlib.sha256(renderer.read_bytes()).hexdigest() == renderer_digest
+        write_json(output / "results.json", {"passed": True, "rendererSha256": renderer_digest, "captures": records})
+        print("PASS reversible Make Editable, shared paint, unrelated undo, and both save modes", flush=True)
+        return
     if args.animated_only or args.editable_only:
         regression = run_animated_linked if args.animated_only else run_editable_linked
         regression(renderer, output, records, common)
+        if args.editable_only:
+            run_detach_history(renderer, output, records, common)
         assert hashlib.sha256(renderer.read_bytes()).hexdigest() == renderer_digest
         write_json(output / "results.json", {"passed": True, "rendererSha256": renderer_digest, "captures": records})
         print("PASS animated linked placements and companion save" if args.animated_only else
@@ -915,6 +1155,7 @@ def main():
         np.testing.assert_array_equal(pixels(Path(flattened["image"])), edited[technique])
     run_animated_linked(renderer, output, records, common)
     run_editable_linked(renderer, output, records, common)
+    run_detach_history(renderer, output, records, common)
     nested_checks = run_nested_linked(renderer, output, records, common)
     assert hashlib.sha256(renderer.read_bytes()).hexdigest() == renderer_digest
     write_json(output / "results.json", {"passed": True, "rendererSha256": renderer_digest,

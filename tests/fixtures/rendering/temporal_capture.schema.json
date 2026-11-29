@@ -603,17 +603,19 @@
     },
     "nodeAuthoring": {
       "type": "object", "additionalProperties": false, "required": ["action"],
-      "description": "Node authoring or Make Editable for a linked source. Make Editable clears the scene edit history. A duplicate may omit name to use the old label plus ' copy'. Runtime resolves imported primitive owners. Use separate events for other scene mutations.",
+      "description": "Node authoring or undoable Make Editable for a linked source. A duplicate may omit name to use the old label plus ' copy'. Runtime resolves imported primitive owners. Use separate events for other scene mutations.",
       "properties": {
         "action": {"enum": ["rename", "create-empty", "delete-subtree", "duplicate-subtree", "make-editable"]},
         "graphNode": {"type": "integer", "minimum": 0, "maximum": 4294967294},
         "sourceNode": {"type": "integer", "minimum": 0, "maximum": 2147483647},
-        "name": {"$ref": "#/$defs/nodeName"}
+        "name": {"$ref": "#/$defs/nodeName"},
+        "expectFailure": {"type": "boolean"}
       },
       "oneOf": [{"required": ["graphNode"]}, {"required": ["sourceNode"]}],
       "allOf": [{"if": {"properties": {"action": {"enum": ["delete-subtree", "make-editable"]}}},
         "then": {"not": {"required": ["name"]}}},
-        {"if": {"properties": {"action": {"enum": ["rename", "create-empty"]}}}, "then": {"required": ["name"]}}]
+        {"if": {"properties": {"action": {"enum": ["rename", "create-empty"]}}}, "then": {"required": ["name"]}},
+        {"if": {"required": ["expectFailure"]}, "then": {"properties": {"action": {"const": "make-editable"}}}}]
     },
     "mergeRequest": {
       "type": "object", "additionalProperties": false, "required": ["path"],

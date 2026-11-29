@@ -68,6 +68,7 @@ struct CaptureNodeAuthoring {
   std::optional<int> sourceNode;
   // Rename/create require a label; delete forbids it; duplicate may omit it.
   std::string name;
+  bool expectFailure{};
 };
 struct CaptureNodeReference {
   std::optional<uint32_t> graphNode;
@@ -2258,7 +2259,8 @@ private:
       throw std::invalid_argument("Capture nodeAuthoring must be an object");
     for (const auto& [field, ignored] : value.items()) {
       (void)ignored;
-      if (field != "action" && field != "graphNode" && field != "sourceNode" && field != "name")
+      if (field != "action" && field != "graphNode" && field != "sourceNode" && field != "name" &&
+          field != "expectFailure")
         throw std::invalid_argument("Unknown capture nodeAuthoring field: " + field);
     }
     if (!value.contains("action") || !value.at("action").is_string())
@@ -2269,6 +2271,11 @@ private:
         request.action != "delete-subtree" && request.action != "duplicate-subtree" &&
         request.action != "make-editable")
       throw std::invalid_argument("Unknown capture nodeAuthoring action '" + request.action + "'");
+    if (value.contains("expectFailure")) {
+      if (request.action != "make-editable" || !value.at("expectFailure").is_boolean())
+        throw std::invalid_argument("Capture nodeAuthoring expectFailure is a boolean used with make-editable");
+      request.expectFailure = value.at("expectFailure").get<bool>();
+    }
     if (value.contains("graphNode") == value.contains("sourceNode"))
       throw std::invalid_argument("Capture nodeAuthoring requires exactly one graphNode or sourceNode");
     if (value.contains("graphNode")) {

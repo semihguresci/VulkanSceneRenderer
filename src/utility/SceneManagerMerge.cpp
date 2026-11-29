@@ -637,6 +637,7 @@ bool SceneManager::PreparedMergeGeneration::readyForExchange(
       live.geometryRevision_==expectedGeometryRevision_ &&
       live.materialRevision_==expectedMaterialRevision_ &&
       live.materialResourceRevision_==expectedMaterialResourceRevision_ &&
+      expectedLinkedAssetState_.lock()==live.linkedAssetState_ &&
       live.sceneRootMembershipRevision_==expectedSceneRootMembershipRevision_ && live.selectedScene_==expectedSelectedScene_ &&
       graph.identity()==expectedGraphIdentity_ && graph.revision()==expectedGraphRevision_ &&
       live.generationEpoch_<UINT64_MAX && live.geometryRevision_<UINT64_MAX &&
@@ -687,6 +688,7 @@ SceneManager::PreparedMergeGeneration SceneManager::prepareMergeGeneration(
   result.expectedGeometryRevision_=geometryRevision_;
   result.expectedMaterialRevision_=materialRevision_;
   result.expectedMaterialResourceRevision_=materialResourceRevision_;
+  result.expectedLinkedAssetState_=linkedAssetState_;
   result.expectedTextureImageOwnership_=textureImageOwnership_;
   result.expectedTextureResourceLifecycle_=textureResourceLifecycle_;
   result.expectedTextureSamplingRevision_=textureSamplingPlan_.textureRevision;
@@ -1140,6 +1142,7 @@ SceneManager::PreparedMergeGeneration SceneManager::prepareSubtreeCloneGeneratio
   result.expectedGenerationEpoch_=generationEpoch_;result.expectedGeometryRevision_=geometryRevision_;
   result.expectedMaterialRevision_=materialRevision_;result.expectedGraphIdentity_=baseGraph.identity();
   result.expectedMaterialResourceRevision_=materialResourceRevision_;
+  result.expectedLinkedAssetState_=linkedAssetState_;
   result.expectedTextureImageOwnership_=textureImageOwnership_;
   result.expectedTextureResourceLifecycle_=textureResourceLifecycle_;
   result.expectedTextureSamplingRevision_=textureSamplingPlan_.textureRevision;

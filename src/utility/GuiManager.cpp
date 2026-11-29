@@ -722,7 +722,7 @@ void DrawSceneHierarchyRow(
       if (ImGui::MenuItem("Make Editable"))
         (*actions.authorSceneNode)(nodeIndex, SceneNodeAuthoringAction::MakeEditable);
       if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Unlock all placements of this linked source and clear the scene edit history");
+        ImGui::SetTooltip("Unlock this linked placement family in one undoable step");
     }
     if (actions.setSceneIsolation) {
       ImGui::Separator();
@@ -6094,7 +6094,7 @@ void GuiManager::drawSceneControls(
   }
   ImGui::EndDisabled();
   if (linkedSceneSaveAvailable_)
-    ImGui::TextWrapped("Save Linked As writes a companion .gltf beside the linked source. Save As makes a portable editable copy.");
+    ImGui::TextWrapped("Save Linked As writes a companion .gltf beside the primary model. Save As makes a portable editable copy.");
   ImGui::TextWrapped("Exports all scenes in the primary asset. BIM/USD/VDB sidecars, physics setup and renderer settings use their own formats.");
   if (openImageExport) ImGui::SetNextItemOpen(true);
   if (ImGui::TreeNode("Export Image")) {
