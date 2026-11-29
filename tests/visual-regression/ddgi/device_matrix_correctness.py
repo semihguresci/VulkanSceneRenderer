@@ -15,6 +15,7 @@ from PIL import Image
 
 import run_glass
 import run_runtime as runtime
+from device_matrix_validation import require_sync_validation, validation_environment, write_validation_settings
 
 sys.path.insert(0, str(runtime.REPO_ROOT / "tests" / "validation"))
 import ddgi_queue_runtime_regression as queues
@@ -23,7 +24,6 @@ from msaa_attachment_capabilities_runtime_regression import VALIDATION, verify_l
 
 CORNELL = runtime.REPO_ROOT / "models/validation/cornell_box_local_light.gltf"
 LAYER_MANIFEST = "VkLayer_khronos_validation.json"
-LAYER_SETTINGS = "khronos_validation.validate_sync = true\n"
 require = runtime.require
 
 
@@ -44,6 +44,7 @@ def validation_layer(directory):
                 "librarySha256": queues.sha(library) if library else None, "declaredLibrary": declared}
 
     def check_layers(log, _library=None, _profiles=None):
+        require_sync_validation(log)
         if library is not None:
             verify_layers(log, library, None)
             return
@@ -176,18 +177,16 @@ def run_correctness(renderer, output, revision, validation_dir, *, timeout=240, 
     report_path = output / "correctness-results.json"
     report = {"passed": False, "status": "failed", "revision": revision,
               "rendererSha256": queues.sha(renderer),
-              "validationLayer": identity, "synchronizationValidation": True,
+              "validationLayer": identity, "synchronizationValidation": False,
               "captures": [], "captureSha256": {}, "cases": [], "unsupported": [],
               "queueProbes": [], "nativeAvailability": {},
               "runtimeShaderSha256": run_glass.runtime_shader_hashes(renderer),
               "modelSha256": {str(CORNELL): queues.sha(CORNELL)}}
     env = dict(os.environ)
     env.update(environment or {})
-    env.pop("VK_LOADER_LAYERS_ENABLE", None)
-    env.pop("VK_LAYER_DISABLES", None)
-    env.update(VK_LAYER_PATH=str(validation_dir), VK_LAYER_SETTINGS_PATH=str(output),
-               VK_INSTANCE_LAYERS=VALIDATION, VK_LOADER_DEBUG="layer", CONTAINER_DDGI_ASYNC_QUEUE="serialized")
-    (output / "vk_layer_settings.txt").write_text(LAYER_SETTINGS, encoding="utf-8")
+    env = validation_environment(env, layer_dir=validation_dir, settings_dir=output, force_layer=True)
+    env["CONTAINER_DDGI_ASYNC_QUEUE"] = "serialized"
+    write_validation_settings(output)
 
     def run_raster(case, *, preference="serialized", frame_check=runtime.check_frames):
         _, state = runtime_case(case, renderer, output, dict(env, CONTAINER_DDGI_ASYNC_QUEUE=preference),
@@ -247,7 +246,8 @@ def run_correctness(renderer, output, revision, validation_dir, *, timeout=240, 
         if expected:
             run_native_cases(renderer, output, revision, validation_dir, timeout, env, report, library,
                              expected, run_raster, check_layers)
-        report.update(passed=True, status="passed" if deferred["supported"] else "partial")
+        report.update(passed=True, synchronizationValidation=True,
+                      status="passed" if deferred["supported"] else "partial")
     except (AssertionError, OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         report["failure"] = str(error)
     finally:
@@ -279,7 +279,7 @@ def run_native_cases(renderer, output, revision, validation_dir, timeout, env, r
 
     queue_output = output / "queue-lifecycle"
     queue_output.mkdir()
-    (queue_output / "vk_layer_settings.txt").write_text(LAYER_SETTINGS, encoding="utf-8")
+    write_validation_settings(queue_output)
     original, replacement, texture, sequence = queues.make_inputs(queue_output)
     report["queueInputSha256"] = {str(path): queues.sha(path) for path in (original, replacement, texture, sequence)}
     args = SimpleNamespace(renderer=renderer, revision=revision, validation_dir=validation_dir,

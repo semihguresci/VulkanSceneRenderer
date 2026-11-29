@@ -73,6 +73,9 @@ and capture adapter matches. Keep the other files alongside it.
 - `correctness/` retains renderer logs, captures, telemetry, actual queue
   routes, and the reasons for unsupported paths. Capability fallback requires
   a usable raster capture with a reported reason and zero DDGI work.
+- Validated launches use private Khronos layer settings and discard inherited
+  validation overrides. The startup, GPU contract, and native correctness
+  checks require the layer to report synchronization validation as enabled.
 - `correctness/thin-glass/` retains matched captures with indirect intensity
   on and off for both raster techniques. The open control and a single pane
   measure transmission. The disabled pane, an opaque wall behind the pane,
@@ -82,7 +85,8 @@ and capture adapter matches. Keep the other files alongside it.
   and paired lighting comparisons. Each timing capture must match the pass sum
   of a retired GPU submission. Timing serials must advance within each launch,
   and the result latency must fit within the settling interval. Timing captures
-  require validation off.
+  require validation off and reject loader logs that show Khronos validation
+  was inserted.
 
 The startup probe, native runtime sequences, and timing sweep decode each PNG
 and check its capture sidecar against the telemetry before accepting the
