@@ -48,10 +48,12 @@ struct ReviewProjectSelection {
   std::optional<uint32_t> gltfPrimitive;
   std::optional<uint32_t> gltfInstance;
   std::optional<uint32_t> gltfScene;
+  bool operator==(const ReviewProjectSelection &) const = default;
 };
 
 enum class ReviewMeasurementKind {
-  TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, PlanarArea, SurfaceArea, SolidVolume, RegionArea, RegionVolume, Circle
+  TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, PlanarArea, SurfaceArea, SolidVolume, RegionArea, RegionVolume,
+  Circle, Thickness
 };
 
 enum class ReviewMeasurementStatus { Verified, Unverified, SourceChanged, Unresolved, Ambiguous };
@@ -63,6 +65,7 @@ enum class ReviewMeasurementCalibrationStatus { Known, Declared, Unknown, Incomp
 enum class ReviewMeasurementSnapKind { HitPoint, Vertex, Edge, EdgeMidpoint, FaceInterior, BoundsCorner, BoundsCenter };
 enum class ReviewMeasurementPlane { AsDrawn, XY, XZ, YZ };
 enum class ReviewMeasurementCircleMode { RimPoints, ClosedBoundary };
+enum class ReviewMeasurementThicknessMode { InwardNormal, ExplicitWorld };
 
 using ReviewMeasurementPoint = std::array<double, 3>;
 inline constexpr size_t kMaxReviewMeasurementPlanarVertices = 4096;
@@ -92,6 +95,13 @@ struct ReviewMeasurementCircle {
   double coverageDegrees{};
   uint32_t sampleCount{};
   bool operator==(const ReviewMeasurementCircle &) const = default;
+};
+
+struct ReviewMeasurementThickness {
+  ReviewMeasurementThicknessMode mode{ReviewMeasurementThicknessMode::InwardNormal};
+  // Last verified unit vector pointing from entry to exit in renderer world coordinates.
+  ReviewMeasurementPoint direction{};
+  bool operator==(const ReviewMeasurementThickness &) const = default;
 };
 
 struct ReviewMeasurementAnchorSource {
@@ -139,6 +149,8 @@ struct ReviewMeasurement {
   std::optional<ReviewMeasurementRegionBox> regionBox;
   // Each ClosedBoundary anchor records the start and directed edge to the next anchor.
   std::optional<ReviewMeasurementCircle> circle;
+  // The anchors record the first contiguous interval of the occurrence (entry, then exit).
+  std::optional<ReviewMeasurementThickness> thickness;
 };
 
 struct ReviewProject {

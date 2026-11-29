@@ -4,6 +4,8 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 
@@ -13,6 +15,8 @@ struct MeasurementSolidTriangle {
   std::array<glm::dvec3, 3> points{};
   std::array<size_t, 3> vertexIds{};
   size_t shell{};
+  // Occurrence-local authored triangle ID, unchanged by orientation repair.
+  uint32_t sourceFace{std::numeric_limits<uint32_t>::max()};
 };
 
 struct MeasurementSolidContact {

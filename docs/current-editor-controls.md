@@ -270,6 +270,28 @@ to revise rim picks or **Re-anchor circle boundary** to choose a new source loop
 Projects containing circles use project format version 4. The editor can
 still open projects in versions 1 through 3.
 
+### Measure directional local thickness
+
+Choose **Directional local thickness** under **Measurement type** and click
+inside a face on a closed IFC or glTF solid. **Inward geometric normal** probes
+perpendicular to the picked surface. Choose **Explicit world direction** to
+enter an X/Y/Z vector for an oblique path. The editor normalizes that vector.
+
+The value is the distance through the first continuous interval of material
+in the picked solid. The viewport marks **Entry** and **Exit** and shows the
+probe direction. The panel identifies the source occurrence and reports the
+distance in the selected units. A cavity terminates that interval, and an
+independent neighboring part cannot supply the exit. An open or invalid solid,
+a grazing direction, or an ambiguous physical edge produces a diagnostic
+instead of a thickness.
+
+Choose **Finish** to save the direction and both source faces. On reopen, the
+editor repeats the probe. If the original source faces cannot support the
+result, the last verified value remains visible with unresolved status.
+**Repeat probe** starts a new measurement with the saved direction settings.
+**Re-probe saved measurement** updates the existing annotation with a new pick.
+Projects containing thickness measurements use project format version 5.
+
 ### Save and share measurement annotations
 
 Select an annotation in **Measurements** to name it, change its visibility,

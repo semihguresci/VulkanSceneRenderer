@@ -125,6 +125,12 @@ std::array<glm::dvec3, N> MeasurementCorners(const std::array<util::ReviewMeasur
   return corners;
 }
 
+bool IsSameMeasurementFace(const std::optional<util::ReviewMeasurementAnchorSource>& first,
+                           const std::optional<util::ReviewMeasurementAnchorSource>& second) {
+  return first && second && first->object == second->object && first->triangle == second->triangle &&
+      first->ifcSourceElement == second->ifcSourceElement && first->localFace == second->localFace;
+}
+
 bool RecalculateMeasurement(util::ReviewMeasurement& measurement,
                             std::span<const util::ReviewMeasurementAnchor> anchors) {
   const bool planar = measurement.kind == MeasurementKind::PlanarArea;
@@ -401,9 +407,10 @@ void RendererFrontend::revalidateReviewMeasurements(std::vector<util::ReviewMeas
     }
     auto observed = measurement.anchors;
     const bool circle = measurement.kind == MeasurementKind::Circle;
+    const bool thickness = measurement.kind == MeasurementKind::Thickness;
     for (size_t i = 0; i < observed.size(); ++i) {
       auto& anchor = observed[i];
-      anchor.status = sourceStatus(anchor, circle);
+      anchor.status = sourceStatus(anchor, circle || thickness);
       if (anchor.source && anchor.status == MeasurementStatus::Verified)
         anchor.status = resolveMeasurementAnnotationAnchor(anchor, !anchor.source->object.gltfSourceNode);
       measurement.anchors[i].status = observed[i].status;
@@ -411,7 +418,31 @@ void RendererFrontend::revalidateReviewMeasurements(std::vector<util::ReviewMeas
     }
     if (status == MeasurementStatus::Verified) {
       // A partial observation leaves the previous result and positions intact.
-      if (RecalculateMeasurement(measurement, observed))
+      if (thickness) {
+        using Calibration = util::ReviewMeasurementCalibrationStatus;
+        using CanonicalUnit = util::ReviewMeasurementCanonicalUnit;
+        const auto declaredScale = measurement.calibrationStatus == Calibration::Declared
+            ? measurement.metersPerRendererUnit : std::nullopt;
+        auto refreshed = measurement.thickness && observed.size() == 2
+            ? probeReviewMeasurementThickness(observed[0], measurement.thickness->mode,
+                                              measurement.thickness->direction, declaredScale)
+            : std::nullopt;
+        // The directional probe can slide on the same authored exit face as
+        // pose changes. A different face is an unresolved binding.
+        if (refreshed && refreshed->status == MeasurementStatus::Verified && refreshed->thickness &&
+            refreshed->anchors.size() == 2 && IsSameMeasurementFace(observed[0].source, refreshed->anchors[0].source) &&
+            IsSameMeasurementFace(observed[1].source, refreshed->anchors[1].source) &&
+            (measurement.canonicalUnit != CanonicalUnit::Meters || refreshed->canonicalUnit == CanonicalUnit::Meters)) {
+          measurement.anchors = std::move(refreshed->anchors);
+          measurement.thickness = refreshed->thickness;
+          measurement.canonicalValue = refreshed->canonicalValue;
+          measurement.canonicalUnit = refreshed->canonicalUnit;
+          measurement.calibrationStatus = refreshed->calibrationStatus;
+          measurement.metersPerRendererUnit = refreshed->metersPerRendererUnit;
+        } else {
+          status = MeasurementStatus::Unresolved;
+        }
+      } else if (RecalculateMeasurement(measurement, observed))
         measurement.anchors = std::move(observed);
       else
         status = circle || (measurement.kind == MeasurementKind::PlanarArea && !measurement.loopVertexCounts.empty())
@@ -910,6 +941,12 @@ void RendererFrontend::appendReviewProjectTelemetry(nlohmann::json& json) const 
           {"planarityMaximum", circle.planarityMaximum}, {"radialTolerance", circle.radialTolerance},
           {"planarityTolerance", circle.planarityTolerance}, {"coverageDegrees", circle.coverageDegrees},
           {"sampleCount", circle.sampleCount}};
+    }
+    if (annotation.thickness) {
+      const auto& thickness = *annotation.thickness;
+      measurements.back()["thickness"] = {
+          {"mode", thickness.mode == util::ReviewMeasurementThicknessMode::ExplicitWorld ? "explicitWorld" : "inwardNormal"},
+          {"direction", thickness.direction}};
     }
   }
 }

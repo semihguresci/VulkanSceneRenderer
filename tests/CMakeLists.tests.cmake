@@ -3046,6 +3046,11 @@ add_custom_test(viewport_measurement_circle_tests
     VulkanSceneRenderer_bim_ui_support
 )
 
+add_custom_test(viewport_measurement_thickness_tests
+    ${TEST_RENDERER_BIM_DIR}/viewport_measurement_thickness_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_bim_ui_support
+)
+
 add_custom_test(measurement_surface_topology_tests
     ${TEST_RENDERER_BIM_DIR}/measurement_surface_topology_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_bim_ui_support

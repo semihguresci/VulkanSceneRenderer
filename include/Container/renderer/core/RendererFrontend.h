@@ -94,6 +94,7 @@ struct GltfAnimationControls;
 struct CameraMotionRequest;
 struct SceneNodeAuthoringRequest;
 struct LightReceiverEditRequest;
+struct MeasurementThicknessPreview;
 enum class SurfaceSelectionAction;
 }
 namespace container::util {
@@ -108,6 +109,7 @@ struct ReviewMeasurementAnchorSource;
 enum class ReviewMeasurementKind;
 enum class ReviewMeasurementPlane;
 enum class ReviewMeasurementStatus;
+enum class ReviewMeasurementThicknessMode;
 }
 namespace container::asl { class PoseReplayScene; }
 namespace container::geometry {
@@ -970,6 +972,8 @@ private:
   std::unique_ptr<MeasurementCursorState> measurementCursorState_{};
   struct SurfaceSelectionState;
   std::unique_ptr<SurfaceSelectionState> surfaceSelection_{};
+  struct MeasurementThicknessState;
+  mutable std::unique_ptr<MeasurementThicknessState> measurementThickness_{};
   glm::dvec4 measurementRegionViewport_{};
   glm::ivec2 measurementRegionExtent_{};
   std::vector<DrawCommand> hoveredBimDrawCommands_{};
@@ -1423,6 +1427,14 @@ private:
   void selectMeshNodeAtCursor(double cursorX, double cursorY);
   void updateMeasurementAtCursor(double cursorX, double cursorY, bool commit);
   void clearMeasurementCandidate();
+  [[nodiscard]] std::array<uint64_t, 5> measurementThicknessRevision(bool bim) const;
+  [[nodiscard]] ui::MeasurementThicknessPreview probeThicknessAtFace(
+      bool bim, uint32_t drawIndex, uint32_t firstIndex, glm::dvec3 barycentric,
+      util::ReviewMeasurementThicknessMode mode, glm::dvec3 worldDirection,
+      std::optional<double> declaredScale) const;
+  [[nodiscard]] std::optional<util::ReviewMeasurement> probeReviewMeasurementThickness(
+      const util::ReviewMeasurementAnchor& resolvedEntry, util::ReviewMeasurementThicknessMode mode,
+      const std::array<double, 3>& direction, std::optional<double> declaredScale) const;
   [[nodiscard]] std::optional<util::ReviewMeasurementAnchorSource> captureMeasurementAnnotationSource(
       bool bim, uint32_t index, const MeasurementSurfaceHit& surface,
       const MeasurementSnapPoint& snap) const;

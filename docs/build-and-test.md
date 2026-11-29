@@ -260,6 +260,18 @@ python tests/validation/circle_measurement_windows_runtime_regression.py `
   --build-dir $measurementBuild --output-dir out/measurement-review/circles
 ```
 
+The directional thickness tests check a 4 mm slab at normal incidence and
+a 5 mm oblique path, radial thickness in a hollow tube, nested voids,
+mirroring, neighboring parts, and ambiguous or missing exits. The native
+Windows replay picks the metre glTF and millimetre IFC fixtures and verifies
+the saved entry face, exit face, and direction on reopen.
+
+```powershell
+ctest --test-dir $measurementBuild -R '^viewport_measurement_thickness_tests$' --output-on-failure
+python tests/validation/thickness_measurement_windows_runtime_regression.py `
+  --build-dir $measurementBuild --output-dir out/measurement-review/thickness
+```
+
 Run the project check from the Visual Studio developer shell used for the Ninja
 Release build. It saves geometry-bound IFC and glTF rulers, moves the project,
 relinks a byte-identical IFC, and interrupts a hidden test editor just before

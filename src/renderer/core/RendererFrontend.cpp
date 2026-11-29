@@ -67,6 +67,7 @@
 #include "Container/renderer/bim/MeasurementSurfaceSelection.h"
 #include "Container/renderer/bim/MeasurementSurfaceTopology.h"
 #include "Container/renderer/bim/ViewportMeasurementCircle.h"
+#include "Container/renderer/bim/ViewportMeasurementThickness.h"
 #include "Container/renderer/bim/MeasurementSolidVolume.h"
 #include "Container/renderer/core/FrameConcurrencyPolicy.h"
 #include "Container/renderer/core/FrameRecorder.h"
@@ -182,6 +183,7 @@ struct RendererFrontend::MeasurementCursorState {
   double radius{};
   bool sectionPlaneEnabled{};
   bool surfaceSelection{};
+  bool thicknessProbe{};
   std::optional<SourcePick> sourcePick;
 
   [[nodiscard]] bool matches(const MeasurementCursorState& right) const;
@@ -254,6 +256,20 @@ struct RendererFrontend::SurfaceSelectionState {
         : (scene ? scene->measurementSurfaceTriangles(occurrence.index) : std::vector<MeasurementSurfaceTriangle>{});
     return topologies.try_emplace(occurrence, std::move(source)).first->second;
   }
+};
+
+struct RendererFrontend::MeasurementThicknessState {
+  using Revision = std::array<uint64_t, 5>;
+  struct Occurrence {
+    MeasurementSurfaceTopology topology;
+    MeasurementValidatedSolidSelection validated;
+  };
+  struct Source {
+    Revision revision{};
+    std::map<uint32_t, Occurrence> occurrences;
+  };
+  std::array<Source, 2> sources;
+  std::optional<std::pair<bool, Revision>> preview;
 };
 
 struct RendererFrontend::ModelLoadState {
@@ -1705,7 +1721,8 @@ bool RendererFrontend::MeasurementCursorState::matches(const MeasurementCursorSt
       bimFilter == right.bimFilter && sceneRevision == right.sceneRevision &&
       sceneObjectRevision == right.sceneObjectRevision && bimObjectRevision == right.bimObjectRevision &&
       kind == right.kind && radius == right.radius &&
-      sectionPlaneEnabled == right.sectionPlaneEnabled && surfaceSelection == right.surfaceSelection;
+      sectionPlaneEnabled == right.sectionPlaneEnabled && surfaceSelection == right.surfaceSelection &&
+      thicknessProbe == right.thicknessProbe;
 }
 
 RendererFrontend::RendererFrontend(RendererFrontendCreateInfo info)
@@ -2736,6 +2753,13 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   pollBimClash();
   pollBimSunHours();
   updateGltfDeformation();
+  if (measurementThickness_ && measurementThickness_->preview) {
+    const auto& [bim, revision] = *measurementThickness_->preview;
+    if (revision != measurementThicknessRevision(bim)) {
+      measurementThickness_->preview.reset();
+      if (subs_.guiManager) subs_.guiManager->invalidateMeasurementThicknessPreview();
+    }
+  }
   processPendingDdgiSceneFit();
   processPendingDdgiDetailFit();
   processPendingDdgiPreset();
@@ -6127,6 +6151,138 @@ std::optional<double> RendererFrontend::measurementSceneScale() const {
   return ResolveMeasurementScale(inputs, std::nullopt, std::nullopt).metersPerRendererUnit;
 }
 
+std::array<uint64_t, 5> RendererFrontend::measurementThicknessRevision(bool bim) const {
+  if (bim) {
+    const auto* manager = subs_.bimManager.get();
+    return manager ? std::array<uint64_t, 5>{manager->geometryAssetId().value(),
+                        manager->geometryRevision(), manager->objectDataRevision()} : std::array<uint64_t, 5>{};
+  }
+  const auto* scene = subs_.sceneController.get();
+  return {sceneGraph_.identity(), sceneGraph_.revision(),
+          subs_.sceneManager ? subs_.sceneManager->geometryRevision() : uint64_t{0},
+          scene ? scene->geometryRevision() : uint64_t{0},
+          scene ? scene->objectDataRevision() : uint64_t{0}};
+}
+
+ui::MeasurementThicknessPreview RendererFrontend::probeThicknessAtFace(
+    bool bim, uint32_t drawIndex, uint32_t firstIndex, glm::dvec3 barycentric,
+    util::ReviewMeasurementThicknessMode mode, glm::dvec3 worldDirection,
+    std::optional<double> declaredScale) const {
+  ui::MeasurementThicknessPreview preview;
+  const auto* scene = subs_.sceneController.get();
+  const auto* manager = subs_.bimManager.get();
+  const uint32_t occurrence = bim ? (manager ? manager->measurementSurfaceOccurrenceForObject(drawIndex) : UINT32_MAX)
+                                  : (scene ? scene->measurementSurfaceOccurrenceForNode(drawIndex) : UINT32_MAX);
+  if (occurrence == UINT32_MAX || firstIndex == UINT32_MAX) {
+    preview.diagnostic = "Pick a surface on a supported closed solid.";
+    return preview;
+  }
+  preview.occurrenceLabel = measurementOccurrenceLabel(bim, occurrence);
+  const auto sourceScale = measurementOccurrenceScale(bim, occurrence);
+  preview.scale = ResolveMeasurementScale(std::array{MeasurementPointUnits{true, sourceScale}},
+                                          std::nullopt, declaredScale);
+
+  if (!measurementThickness_)
+    measurementThickness_ = std::make_unique<MeasurementThicknessState>();
+  auto& source = measurementThickness_->sources[bim];
+  const auto revision = measurementThicknessRevision(bim);
+  if (source.revision != revision) {
+    source.revision = revision;
+    source.occurrences.clear();
+  }
+  auto cached = source.occurrences.find(occurrence);
+  if (cached == source.occurrences.end()) {
+    MeasurementSurfaceTopology topology(bim ? manager->measurementSurfaceTriangles(occurrence)
+                                            : scene->measurementSurfaceTriangles(occurrence));
+    auto solids = ValidateSelectedSolidVolume(topology, topology.allFaceIds());
+    constexpr size_t maxCachedOccurrences = 4;
+    if (source.occurrences.size() >= maxCachedOccurrences)
+      source.occurrences.erase(source.occurrences.begin());
+    cached = source.occurrences.try_emplace(occurrence,
+        MeasurementThicknessState::Occurrence{std::move(topology), std::move(solids)}).first;
+  }
+
+  const auto& topology = cached->second.topology;
+  const auto* entryTriangle = topology.triangle(firstIndex);
+  if (!entryTriangle || entryTriangle->rawDrawIndex != drawIndex) {
+    preview.diagnostic = "The picked source face is unavailable for thickness measurement.";
+    return preview;
+  }
+  const auto requested = mode == util::ReviewMeasurementThicknessMode::ExplicitWorld
+      ? std::optional{worldDirection} : std::nullopt;
+  const auto fit = MeasureViewportThickness(topology, cached->second.validated, firstIndex, barycentric, requested);
+  if (fit.entry.face != UINT32_MAX) preview.entry = fit.entry.worldPosition;
+  if (!fit.valid()) {
+    preview.diagnostic = MeasurementThicknessStatusText(fit.status);
+    if (fit.solidStatus) {
+      preview.diagnostic += " ";
+      preview.diagnostic += MeasurementSolidVolumeStatusText(*fit.solidStatus);
+    }
+    return preview;
+  }
+  preview.exit = fit.exit.worldPosition;
+  preview.direction = fit.direction;
+
+  const double value = fit.distance * preview.scale.metersPerRendererUnit.value_or(1.0);
+  if (!std::isfinite(value) || value <= 0.0) {
+    preview.diagnostic = "The calibrated thickness is outside the numeric range.";
+    return preview;
+  }
+  preview.distanceWorld = fit.distance;
+  const auto identity = reviewMeasurementSourceIdentity(bim);
+  if (!identity) {
+    preview.diagnostic = "Saving this probe requires a verified source.";
+    return preview;
+  }
+  const auto stored = [](glm::dvec3 point) -> util::ReviewMeasurementPoint {
+    return {point.x, point.y, point.z};
+  };
+  util::ReviewMeasurement record{
+      .kind = util::ReviewMeasurementKind::Thickness,
+      .canonicalUnit = preview.scale.metersPerRendererUnit ? util::ReviewMeasurementCanonicalUnit::Meters
+                                                          : util::ReviewMeasurementCanonicalUnit::RendererUnits,
+      .canonicalValue = value,
+      .calibrationStatus = static_cast<util::ReviewMeasurementCalibrationStatus>(preview.scale.status),
+      .metersPerRendererUnit = preview.scale.metersPerRendererUnit,
+      .status = util::ReviewMeasurementStatus::Verified};
+  for (const auto& endpoint : {fit.entry, fit.exit}) {
+    const auto* triangle = topology.triangle(endpoint.face);
+    MeasurementSourceFace face;
+    auto reference = triangle ? captureMeasurementFaceReference(bim, triangle->rawDrawIndex, endpoint.face,
+                                                                 *identity, face) : std::nullopt;
+    if (!reference) {
+      preview.diagnostic = "Saving this probe requires verified entry and exit source faces.";
+      return preview;
+    }
+    reference->barycentric = stored(endpoint.barycentric);
+    record.anchors.push_back({
+        .worldPosition = stored(endpoint.worldPosition), .fromGeometry = true,
+        .snapKind = util::ReviewMeasurementSnapKind::FaceInterior, .occurrenceLabel = preview.occurrenceLabel,
+        .metersPerRendererUnit = sourceScale,
+        .worldFace = std::array{stored(face.worldPositions[0]), stored(face.worldPositions[1]),
+                                stored(face.worldPositions[2])},
+        .source = std::move(reference), .status = util::ReviewMeasurementStatus::Verified});
+  }
+  record.thickness = util::ReviewMeasurementThickness{.mode = mode, .direction = stored(fit.direction)};
+  preview.annotation = std::move(record);
+  return preview;
+}
+
+std::optional<util::ReviewMeasurement> RendererFrontend::probeReviewMeasurementThickness(
+    const util::ReviewMeasurementAnchor& entry, util::ReviewMeasurementThicknessMode mode,
+    const std::array<double, 3>& direction, std::optional<double> declaredScale) const {
+  if (!entry.source) return std::nullopt;
+  const auto& reference = *entry.source;
+  const bool bim = !reference.object.gltfSourceNode.has_value();
+  MeasurementSourceFace face;
+  uint32_t drawIndex{};
+  if (resolveMeasurementFaceReference(reference, bim, face, drawIndex) != util::ReviewMeasurementStatus::Verified)
+    return std::nullopt;
+  const glm::dvec3 barycentric(reference.barycentric[0], reference.barycentric[1], reference.barycentric[2]);
+  return probeThicknessAtFace(bim, drawIndex, face.sourceFirstIndex, barycentric, mode,
+      glm::dvec3(direction[0], direction[1], direction[2]), declaredScale).annotation;
+}
+
 void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY, bool commit) {
   if (!subs_.guiManager || !subs_.sceneController) return;
   auto& gui = *subs_.guiManager;
@@ -6151,6 +6307,7 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
   const auto kind = gui.measureSnapMode();
   const double radius = gui.measureSnapRadiusPixels();
   const bool surfaceSelection = gui.measurementSelectsSurfaces();
+  const bool thicknessProbe = gui.measurementProbesThickness();
   MeasurementCursorState state{
       .framebufferCursor = framebufferCursor, .framebufferSize = framebufferSize,
       .windowSize = windowSize, .viewProjection = buffers_.cameraData.viewProj,
@@ -6159,9 +6316,24 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
       .sceneObjectRevision = subs_.sceneController->rasterObjectDataRevision(),
       .bimObjectRevision = subs_.bimManager ? subs_.bimManager->objectDataRevision() : 0u,
       .kind = kind, .radius = radius, .sectionPlaneEnabled = sectionEnabled,
-      .surfaceSelection = surfaceSelection,
+      .surfaceSelection = surfaceSelection, .thicknessProbe = thicknessProbe,
   };
   const auto commitCandidate = [&] {
+    if (thicknessProbe) {
+      const auto& pick = measurementCursorState_->sourcePick;
+      if (pick && (!pick->bim || bimObjectVisibleByLayer(pick->index))) {
+        const auto& controls = gui.measurementThicknessControls();
+        auto preview = probeThicknessAtFace(pick->bim, pick->index, pick->surface.firstIndex,
+            pick->surface.barycentric, controls.directionMode, controls.worldDirection, gui.measurementDeclaredScale());
+        if (measurementThickness_)
+          measurementThickness_->preview = std::pair{pick->bim, measurementThicknessRevision(pick->bim)};
+        gui.setMeasurementThicknessPreview(std::move(preview));
+      } else {
+        if (measurementThickness_) measurementThickness_->preview.reset();
+        gui.setMeasurementThicknessPreview({.diagnostic = "Pick a visible solid surface."});
+      }
+      return;
+    }
     std::optional<util::ReviewMeasurementAnchorSource> source;
     if (const auto& pick = measurementCursorState_->sourcePick)
       source = captureMeasurementAnnotationSource(pick->bim, pick->index, pick->surface, pick->snap);
@@ -7392,6 +7564,7 @@ bool RendererFrontend::replaceSceneModel(const std::string &path, float importSc
         subs_.guiManager->resetMeasurements(keepReviewMeasurements);
       }
       surfaceSelection_.reset();
+      measurementThickness_.reset();
       clearMeasurementCandidate();
       if (subs_.ddgiManager)
         subs_.ddgiManager->resetSceneHistory();

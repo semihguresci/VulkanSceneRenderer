@@ -281,7 +281,7 @@ static MeasurementSolidVolumeReport AnalyzeSelectedSolidVolume(
     if (shell.hasBoundary) continue;
     shell.oriented.reserve(shell.faces.size());
     for (const size_t face : shell.faces)
-      shell.oriented.emplace_back(faces[face].worldPositions, faces[face].vertexIds, index);
+      shell.oriented.emplace_back(faces[face].worldPositions, faces[face].vertexIds, index, faces[face].id);
     if (shell.status != Status::Valid) continue;
     if (!ValidateVertexLinks(shell, faces, cornerSets, appendEdge)) {
       shell.status = Status::NonManifold;
