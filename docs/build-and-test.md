@@ -226,6 +226,54 @@ same commit recorded in `build-info.json`. Mark preview builds as prereleases.
 See [GFXReconstruct debugging](gfxreconstruct.md) for optional API capture,
 replay, mapped-memory troubleshooting, and the opt-in GPU replay smoke test.
 
+### Measurement review release
+
+Run the Release checks from the repository root with a Vulkan-capable display
+and the Khronos validation layer. The paired model check loads millimetre IFC
+and metre glTF through the native scene controller and exercises installed
+provider picking at a non-default import scale. It covers the ruler and angle
+along with open-sheet and closed-solid quantities.
+
+```powershell
+$measurementBuild = 'out/build/windows-release'
+$env:VK_LAYER_PATH = "$env:VULKAN_SDK/Bin"
+cmake --build $measurementBuild --target VulkanSceneRenderer scene_controller_generation_gpu_tests
+$env:CONTAINER_RUN_GPU_SCENE_CONTROLLER = '1'
+& (Join-Path $measurementBuild 'tests/scene_controller_generation_gpu_tests.exe') `
+  --gtest_filter=SceneControllerGenerationGpu.PairedIfcGltfReviewUsesEquivalentPhysicalGeometry `
+  --gtest_output=xml:out/measurement-review/geometry.xml
+```
+
+Run the project check from the Visual Studio developer shell used for the Ninja
+Release build. It saves geometry-bound IFC and glTF rulers, moves the project,
+relinks a byte-identical IFC, and interrupts a hidden test editor just before
+the second checkpoint is published. The check recovers the previous complete
+checkpoint and reopens the resulting project in the Release executable.
+
+```powershell
+python tests/validation/review_project_windows_runtime_regression.py `
+  --build-dir $measurementBuild --output-dir out/measurement-review/project
+```
+
+For the sectioned BCF exchange, the regression exports standard documents
+and reads them independently of the editor. Its reader checks the selected
+IFC GUID, projection and camera, and retained geometry for the section,
+reversed section, box, and no-section cases. The capture checks verify what
+the editor restores in Forward and Deferred raster. The script uses NumPy and
+Pillow. For schema validation, install lxml and pass
+`--bcf-schema` with a local `visinfo.xsd` beside `shared-types.xsd`.
+[buildingSMART BCF 3.0 schemas](https://github.com/buildingSMART/BCF-XML/tree/release_3_0/Schemas)
+
+```powershell
+$env:CONTAINER_RUN_GPU_BIM_VIEWPOINTS = '1'
+python tests/validation/bim_bcf_section_viewpoint_runtime_regression.py `
+  --renderer (Join-Path $measurementBuild 'VulkanSceneRenderer.exe') `
+  --validation-layer "$env:VK_LAYER_PATH" --output out/measurement-review/bcf
+```
+
+Run the [Windows keyboard review](#windows-keyboard-review) for a native
+150% scale check of model opening, numeric ruler editing and CSV and BCF export.
+
 ### Windows keyboard review
 
 Run this check from the Visual Studio developer shell on a Windows display set
