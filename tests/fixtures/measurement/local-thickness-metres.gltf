@@ -1,0 +1,113 @@
+{
+  "asset": {
+    "version": "2.0",
+    "generator": "Container local thickness fixture"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0,
+        1,
+        2
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "name": "glTF slab",
+      "mesh": 0,
+      "translation": [
+        -0.052,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "Mirrored glTF slab",
+      "mesh": 0,
+      "translation": [
+        -0.016,
+        0,
+        0
+      ],
+      "scale": [
+        -1,
+        1,
+        1
+      ]
+    },
+    {
+      "name": "Independent neighboring plate",
+      "mesh": 0,
+      "translation": [
+        -0.016,
+        0,
+        -0.0045
+      ]
+    }
+  ],
+  "meshes": [
+    {
+      "name": "4 mm slab",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0
+          },
+          "indices": 1,
+          "material": 0
+        }
+      ]
+    }
+  ],
+  "materials": [
+    {
+      "doubleSided": true
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 8,
+      "type": "VEC3",
+      "min": [
+        -0.014,
+        -0.01,
+        -0.004
+      ],
+      "max": [
+        0.014,
+        0.01,
+        0.0
+      ]
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5123,
+      "count": 36,
+      "type": "SCALAR"
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 96,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 96,
+      "byteLength": 72,
+      "target": 34963
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 168,
+      "uri": "data:application/octet-stream;base64,QmBlvArXI7xvEoO7QmBlPArXI7xvEoO7QmBlPArXIzxvEoO7QmBlvArXIzxvEoO7QmBlvArXI7wAAAAAQmBlPArXI7wAAAAAQmBlPArXIzwAAAAAQmBlvArXIzwAAAAAAAACAAEAAAADAAIABAAFAAYABAAGAAcAAAABAAUAAAAFAAQAAQACAAYAAQAGAAUAAgADAAcAAgAHAAYAAwAAAAQAAwAEAAcA"
+    }
+  ]
+}

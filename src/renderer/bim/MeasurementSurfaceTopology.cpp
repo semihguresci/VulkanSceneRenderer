@@ -354,6 +354,13 @@ const MeasurementSurfaceTriangle *MeasurementSurfaceTopology::triangle(uint32_t 
   return index ? &triangles_[*index] : nullptr;
 }
 
+std::vector<uint32_t> MeasurementSurfaceTopology::allFaceIds() const {
+  std::vector<uint32_t> result;
+  result.reserve(triangles_.size());
+  for (const auto &triangle : triangles_) result.push_back(triangle.id);
+  return result;
+}
+
 std::vector<MeasurementSelectedSurfaceFace> MeasurementSurfaceTopology::selectedTopologyFaces(
     std::span<const uint32_t> ids) const {
   const auto indices = faceIndices(ids);

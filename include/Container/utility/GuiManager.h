@@ -166,6 +166,19 @@ struct MeasurementCircleBoundary {
   renderer::MeasurementScale scale{};
 };
 
+struct MeasurementThicknessControls {
+  util::ReviewMeasurementThicknessMode directionMode{util::ReviewMeasurementThicknessMode::InwardNormal};
+  glm::dvec3 worldDirection{0.0, 0.0, -1.0};
+};
+
+struct MeasurementThicknessPreview {
+  std::string diagnostic, occurrenceLabel;
+  std::optional<glm::dvec3> entry, exit, direction;
+  std::optional<double> distanceWorld;
+  renderer::MeasurementScale scale{};
+  std::optional<util::ReviewMeasurement> annotation;
+};
+
 struct SurfaceMeasurementAnnotationRequest {
   container::util::ReviewMeasurementKind kind{};
   container::util::ReviewMeasurementPlane plane{};
@@ -1208,7 +1221,11 @@ public:
   void cancelSurfaceAnnotationRebind();
   void setSurfaceSelectionSummary(SurfaceSelectionSummary summary);
   void setMeasurementCircleBoundaries(std::vector<MeasurementCircleBoundary> boundaries, std::string diagnostic = {});
-  [[nodiscard]] std::optional<double> measurementDeclaredScale() const { return declaredMeasurementScale_; }
+  [[nodiscard]] bool measurementProbesThickness() const;
+  [[nodiscard]] const MeasurementThicknessControls &measurementThicknessControls() const;
+  void setMeasurementThicknessPreview(MeasurementThicknessPreview preview);
+  void invalidateMeasurementThicknessPreview();
+  [[nodiscard]] std::optional<double> measurementDeclaredScale() const;
   void setMeasurementRegionBox(container::renderer::MeasurementRegionBox box);
   void setMeasurementBoxResult(MeasurementBoxSummary summary);
   void invalidateMeasurementBoxResult();
@@ -1814,7 +1831,7 @@ private:
   void drawRendererDiagnosticsLogs();
   [[nodiscard]] std::string buildRendererDiagnosticsReportLogs() const;
   enum class MeasurementMode {
-    TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, SurfaceSelection, PlanarArea, Circle
+    TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, SurfaceSelection, PlanarArea, Circle, Thickness
   };
   struct MeasurementAnchor;
   struct SavedMeasurement;
@@ -1833,6 +1850,10 @@ private:
   void drawMeasurementCircleBoundaries();
   void beginCircleBoundaryRebind(const util::ReviewMeasurement &record);
   [[nodiscard]] renderer::ViewportMeasurementCircle measureDraftCircle() const;
+  void drawMeasurementThicknessControls(bool active, bool keyboardEntry, bool escape);
+  void drawMeasurementThicknessOverlay(const GuiPanelBounds &clipBounds,
+                                       const glm::dmat4 &viewProjection, bool active) const;
+  void beginMeasurementThicknessProbe(size_t index, bool replace);
   void beginSurfaceAnnotationRebind(const container::util::ReviewMeasurement& record);
   void drawSurfaceAnnotationButton(container::util::ReviewMeasurementKind kind, const char* label);
   void drawSurfaceAreaValues(const container::renderer::MeasurementScale &scale);
@@ -2296,6 +2317,8 @@ private:
   size_t selectedMeasurementCircleBoundary_{};
   std::optional<double> measurementCircleBoundaryDeclaredScale_;
   std::optional<uint32_t> circleBoundaryRebindId_;
+  MeasurementThicknessControls measurementThicknessControls_;
+  std::optional<MeasurementThicknessPreview> measurementThicknessPreview_;
   std::optional<MeasurementBoxSummary> measurementBoxSummary_{};
   bool measurementBoxResultStale_{};
   std::optional<SurfaceSelectionAction> surfaceSelectionAction_{};

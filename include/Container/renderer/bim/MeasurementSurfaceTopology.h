@@ -75,6 +75,7 @@ public:
   explicit MeasurementSurfaceTopology(std::vector<MeasurementSurfaceTriangle> triangles);
 
   [[nodiscard]] const MeasurementSurfaceTriangle *triangle(uint32_t id) const;
+  [[nodiscard]] std::vector<uint32_t> allFaceIds() const;
 
   // Filters describe the source component, even when picking just one face.
   // Patch and grow cross a two-face edge only within the world-space crease.

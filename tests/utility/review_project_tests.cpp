@@ -241,7 +241,7 @@ TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   auto future = bytes;
   const auto version = future.find("\"version\": 3");
   ASSERT_NE(version, std::string::npos);
-  future[version + std::string_view("\"version\": ").size()] = '5';
+  future[version + std::string_view("\"version\": ").size()] = '6';
   writeFileAtomically(manifest, future);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
 }
@@ -673,6 +673,105 @@ TEST_F(ReviewProjectTest, RejectsBadCircleMetadataBeforePublishingAndThroughOlde
   const auto version = old.find("\"version\": 4");
   ASSERT_NE(version, std::string::npos);
   old[version + std::string_view("\"version\": ").size()] = '3';
+  writeFileAtomically(manifest, old);
+  EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+}
+
+ReviewMeasurement ThicknessAnnotation(const ReviewProjectSource &source, uint32_t id, double scale,
+                                      ReviewMeasurementThicknessMode mode) {
+  const bool explicitDirection = mode == ReviewMeasurementThicknessMode::ExplicitWorld;
+  const auto direction = explicitDirection ? ReviewMeasurementPoint{.6, 0.0, -.8}
+                                           : ReviewMeasurementPoint{0.0, 0.0, -1.0};
+  const double distance = explicitDirection ? .005 : .004;
+  auto entry = GeometryAnchor(source, scale, 4.0);
+  auto exit = entry;
+  for (size_t axis = 0; axis < direction.size(); ++axis)
+    exit.worldPosition[axis] += distance / scale * direction[axis];
+  exit.source->triangle += 1;
+  exit.source->localFace[0][2] = -distance / scale;
+  exit.source->barycentric = {.25, .25, .50};
+  // Material/primitive draws can differ while sharing the source occurrence.
+  if (source.kind == ReviewProjectSourceKind::PrimaryGltf) ++*exit.source->object.gltfPrimitive;
+  else ++*exit.source->ifcSourceElement;
+  return {.id = id, .name = explicitDirection ? "Oblique wall" : "Wall normal",
+          .kind = ReviewMeasurementKind::Thickness, .displayUnit = ReviewMeasurementDisplayUnit::Millimeters,
+          .canonicalUnit = ReviewMeasurementCanonicalUnit::Meters, .canonicalValue = distance,
+          .calibrationStatus = ReviewMeasurementCalibrationStatus::Known, .metersPerRendererUnit = scale,
+          .anchors = {std::move(entry), std::move(exit)}, .status = ReviewMeasurementStatus::Verified,
+          .thickness = ReviewMeasurementThickness{.mode = mode, .direction = direction}};
+}
+
+TEST_F(ReviewProjectTest, RoundTripsDirectionalThicknessAndPreservesStaleSourceFaces) {
+  auto project = Project();
+  auto stale = ThicknessAnnotation(project.sources[0], 54, 1.0, ReviewMeasurementThicknessMode::ExplicitWorld);
+  stale.status = ReviewMeasurementStatus::Unresolved;
+  stale.anchors[1].status = ReviewMeasurementStatus::Unresolved;
+  project.measurements = {
+      ThicknessAnnotation(project.sources[1], 53, .001, ReviewMeasurementThicknessMode::InwardNormal),
+      stale, CircleAnnotation(project.sources[0], 55, 1.0, ReviewMeasurementCircleMode::RimPoints, 2)};
+  SaveReviewProject(manifest, project);
+  EXPECT_NE(ReadText(manifest).find("\"version\": 5"), std::string::npos);
+  const auto loaded = LoadReviewProject(manifest);
+  ASSERT_EQ(loaded.measurements.size(), project.measurements.size());
+  EXPECT_EQ(loaded.measurements[2].circle, project.measurements[2].circle);
+  for (size_t index = 0; index < 2; ++index) {
+    const auto &expected = project.measurements[index];
+    const auto &actual = loaded.measurements[index];
+    EXPECT_EQ(actual.thickness, expected.thickness);
+    EXPECT_EQ(actual.canonicalValue, expected.canonicalValue);
+    EXPECT_EQ(actual.status, expected.status);
+    ASSERT_EQ(actual.anchors.size(), 2u);
+    for (size_t anchor = 0; anchor < actual.anchors.size(); ++anchor) {
+      const auto &stored = actual.anchors[anchor];
+      const auto &captured = expected.anchors[anchor];
+      ASSERT_TRUE(stored.source);
+      EXPECT_EQ(stored.worldPosition, captured.worldPosition);
+      EXPECT_EQ(stored.status, captured.status);
+      EXPECT_EQ(stored.source->object, captured.source->object);
+      EXPECT_EQ(stored.source->ifcSourceElement, captured.source->ifcSourceElement);
+      EXPECT_EQ(stored.source->triangle, captured.source->triangle);
+      EXPECT_EQ(stored.source->localFace, captured.source->localFace);
+      EXPECT_EQ(stored.source->barycentric, captured.source->barycentric);
+    }
+  }
+  EXPECT_EQ(FingerprintReviewProject(loaded), FingerprintReviewProject(project));
+  const auto csv = ExportReviewMeasurementsCsv(loaded.measurements);
+  EXPECT_NE(csv.find(",thickness_mode,thickness_direction_world_json\r\n"), std::string::npos);
+  EXPECT_NE(csv.find(",\"inwardNormal\",\"[0.0,0.0,-1.0]\"\r\n"), std::string::npos);
+  EXPECT_NE(csv.find(",\"explicitWorld\",\"[0.6,0.0,-0.8]\"\r\n"), std::string::npos);
+  EXPECT_NE(csv.find(",5,\"mm\","), std::string::npos);
+}
+
+TEST_F(ReviewProjectTest, RejectsInvalidThicknessBeforePublishingOrThroughAnOlderManifest) {
+  auto project = Project();
+  const auto thickness = ThicknessAnnotation(project.sources[0], 54, 1.0, ReviewMeasurementThicknessMode::ExplicitWorld);
+  project.measurements = {thickness};
+  SaveReviewProject(manifest, project);
+  const auto original = ReadText(manifest);
+  auto &record = project.measurements.front();
+  ++*record.anchors[1].source->object.gltfInstance;
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  record = thickness;
+  record.anchors[1].source.reset();
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  record = thickness;
+  record.thickness->direction = {0.0, 0.0, 0.0};
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  record = thickness;
+  record.thickness->direction = {-.6, 0.0, .8};
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  record = thickness;
+  record.canonicalValue = .004;
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  record = thickness;
+  record.thickness.reset();
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  EXPECT_EQ(ReadText(manifest), original);
+
+  auto old = original;
+  const auto version = old.find("\"version\": 5");
+  ASSERT_NE(version, std::string::npos);
+  old[version + std::string_view("\"version\": ").size()] = '4';
   writeFileAtomically(manifest, old);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
 }

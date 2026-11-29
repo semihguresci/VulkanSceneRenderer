@@ -28,7 +28,8 @@ namespace fs = std::filesystem;
 using Json = nlohmann::json;
 constexpr std::string_view kFormat = "VulkanSceneRendererReviewProject";
 constexpr uint32_t kVersionBeforeCircles = 3;
-constexpr uint32_t kVersion = 4;
+constexpr uint32_t kCircleVersion = 4;
+constexpr uint32_t kThicknessVersion = 5;
 constexpr size_t kMaxProjectBytes = 32 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxSources = 1024;
@@ -39,7 +40,8 @@ constexpr size_t kMaxMeasurementAnchors = 65536;
 
 using namespace std::string_view_literals;
 constexpr std::array kMeasurementKinds{"twoPoint"sv, "chained"sv, "pointAngle"sv, "edgeAngle"sv,
-    "faceAngle"sv, "planarArea"sv, "surfaceArea"sv, "solidVolume"sv, "regionArea"sv, "regionVolume"sv, "circle"sv};
+    "faceAngle"sv, "planarArea"sv, "surfaceArea"sv, "solidVolume"sv, "regionArea"sv, "regionVolume"sv,
+    "circle"sv, "thickness"sv};
 constexpr std::array kMeasurementStatuses{"verified"sv, "unverified"sv, "sourceChanged"sv, "unresolved"sv, "ambiguous"sv};
 constexpr std::array kMeasurementStatusLabels{"Verified"sv, "Unverified"sv, "Source changed"sv, "Unresolved"sv, "Ambiguous"sv};
 constexpr std::array kDisplayUnits{"m"sv, "cm"sv, "mm"sv, "deg"sv, "rad"sv};
@@ -49,6 +51,7 @@ constexpr std::array kSnapKinds{"hitPoint"sv, "vertex"sv, "edge"sv, "edgeMidpoin
     "faceInterior"sv, "boundsCorner"sv, "boundsCenter"sv};
 constexpr std::array kMeasurementPlanes{"asDrawn"sv, "xy"sv, "xz"sv, "yz"sv};
 constexpr std::array kCircleModes{"rimPoints"sv, "closedBoundary"sv};
+constexpr std::array kThicknessModes{"inwardNormal"sv, "explicitWorld"sv};
 
 [[noreturn]] void Invalid(std::string_view reason) {
   throw std::invalid_argument("Review project: " + std::string(reason));
@@ -336,11 +339,23 @@ Json WriteCircle(const ReviewMeasurementCircle &circle) {
           {"sampleCount", circle.sampleCount}};
 }
 
+ReviewMeasurementThickness ReadThickness(const Json &value) {
+  Fields(value, 2, "thickness annotation");
+  return {.mode = ReadEnum<ReviewMeasurementThicknessMode>(value.at("mode"), kThicknessModes),
+          .direction = ReadPoint(value.at("direction"))};
+}
+
+Json WriteThickness(const ReviewMeasurementThickness &thickness) {
+  return {{"mode", EnumName(thickness.mode, kThicknessModes)}, {"direction", thickness.direction}};
+}
+
 ReviewMeasurement ReadMeasurement(const Json &value, size_t &remainingAnchors, uint32_t version) {
   const auto kind = ReadEnum<ReviewMeasurementKind>(value.at("kind"), kMeasurementKinds);
   const bool circle = kind == ReviewMeasurementKind::Circle;
-  if (circle && version <= kVersionBeforeCircles) Invalid("circle annotations require project version 4");
-  Fields(value, version == 2 ? 13 : circle ? 17 : 16, "measurement annotation");
+  const bool thickness = kind == ReviewMeasurementKind::Thickness;
+  if (circle && version < kCircleVersion) Invalid("circle annotations require project version 4 or later");
+  if (thickness && version < kThicknessVersion) Invalid("thickness annotations require project version 5 or later");
+  Fields(value, version == 2 ? 13 : (circle || thickness) ? 17 : 16, "measurement annotation");
   ReviewMeasurement result{
       .id = ReadUnsigned<uint32_t>(value.at("id")), .name = value.at("name").get<std::string>(),
       .kind = kind, .visible = value.at("visible").get<bool>(),
@@ -372,6 +387,7 @@ ReviewMeasurement ReadMeasurement(const Json &value, size_t &remainingAnchors, u
     if (const auto &box = value.at("regionBox"); !box.is_null()) result.regionBox = ReadRegionBox(box);
   }
   if (circle) result.circle = ReadCircle(value.at("circle"));
+  if (thickness) result.thickness = ReadThickness(value.at("thickness"));
   return result;
 }
 
@@ -387,6 +403,7 @@ Json WriteMeasurement(const ReviewMeasurement &measurement) {
           {"loopVertexCounts", measurement.loopVertexCounts}, {"plane", EnumName(measurement.plane, kMeasurementPlanes)},
           {"regionBox", measurement.regionBox ? WriteRegionBox(*measurement.regionBox) : Json(nullptr)}};
   if (measurement.circle) result["circle"] = WriteCircle(*measurement.circle);
+  if (measurement.thickness) result["thickness"] = WriteThickness(*measurement.thickness);
   return result;
 }
 
@@ -441,7 +458,8 @@ Quantity MeasurementQuantity(ReviewMeasurementKind kind) {
   switch (kind) {
     case ReviewMeasurementKind::TwoPoint:
     case ReviewMeasurementKind::Chained:
-    case ReviewMeasurementKind::Circle: return Quantity::Length;
+    case ReviewMeasurementKind::Circle:
+    case ReviewMeasurementKind::Thickness: return Quantity::Length;
     case ReviewMeasurementKind::PointAngle:
     case ReviewMeasurementKind::EdgeAngle:
     case ReviewMeasurementKind::FaceAngle: return Quantity::Angle;
@@ -501,6 +519,42 @@ void ValidateCircle(const ReviewMeasurement &measurement) {
     Invalid("a closed circle boundary requires continuous directed source edges");
 }
 
+void ValidateThickness(const ReviewMeasurement &measurement) {
+  const auto &thickness = *measurement.thickness;
+  (void)EnumName(thickness.mode, kThicknessModes);
+  const auto [x, y, z] = thickness.direction;
+  if (!FinitePoint(thickness.direction) || std::abs(std::hypot(x, y, z) - 1.0) > 1e-9)
+    Invalid("thickness requires a unit world direction from entry to exit");
+  if (measurement.anchors.size() != 2 || std::ranges::any_of(measurement.anchors, [](const auto &anchor) {
+        return !anchor.fromGeometry || !anchor.source || !FinitePoint(anchor.worldPosition);
+      })) Invalid("thickness requires two source-bound surface anchors");
+  const auto &entry = measurement.anchors[0];
+  const auto &exit = measurement.anchors[1];
+  const auto &first = entry.source->object;
+  const auto &second = exit.source->object;
+  // IFC material pieces and glTF primitives have separate raw source faces.
+  // Live revalidation also checks the canonical occurrence and selected solid.
+  if (first.sourceKey != second.sourceKey || first.fingerprint != second.fingerprint ||
+      first.ifcGuid != second.ifcGuid || first.ifcSourceId != second.ifcSourceId ||
+      first.gltfSourceNode != second.gltfSourceNode || first.gltfScene != second.gltfScene ||
+      first.gltfInstance != second.gltfInstance)
+    Invalid("thickness requires an entry and exit on the same source occurrence");
+
+  const double distance = measurement.canonicalValue / measurement.metersPerRendererUnit.value_or(1.0);
+  if (!std::isfinite(distance) || distance <= 0.0 || measurement.horizontalDistance || measurement.elevationDelta ||
+      entry.worldPosition == exit.worldPosition)
+    Invalid("thickness requires a positive calibrated entry-to-exit distance");
+  for (size_t axis = 0; axis < thickness.direction.size(); ++axis) {
+    // Allow rounding when reconstructing independently picked triangles in a
+    // translated world frame, and when converting through the declared scale.
+    const double magnitude = std::max(std::abs(entry.worldPosition[axis]), std::abs(exit.worldPosition[axis]));
+    const double tolerance = 1e-9 * distance + 8.0 * std::numeric_limits<double>::epsilon() * magnitude;
+    const double delta = exit.worldPosition[axis] - entry.worldPosition[axis];
+    if (!(std::abs(delta - distance * thickness.direction[axis]) <= tolerance))
+      Invalid("thickness direction and distance do not match the captured surfaces");
+  }
+}
+
 void ValidateMeasurementShape(const ReviewMeasurement &measurement, bool legacyShape) {
   using Kind = ReviewMeasurementKind;
   const auto kind = measurement.kind;
@@ -511,9 +565,11 @@ void ValidateMeasurementShape(const ReviewMeasurement &measurement, bool legacyS
   const bool projected = measurement.plane != ReviewMeasurementPlane::AsDrawn;
   (void)EnumName(measurement.plane, kMeasurementPlanes);
   if ((kind == Kind::Circle) != measurement.circle.has_value() ||
+      (kind == Kind::Thickness) != measurement.thickness.has_value() ||
       (!planar && !measurement.loopVertexCounts.empty()) || (!region && measurement.regionBox) ||
       (projected && !planar && kind != Kind::SurfaceArea)) Invalid("measurement shape does not match its kind");
   if (measurement.circle) ValidateCircle(measurement);
+  if (measurement.thickness) ValidateThickness(measurement);
 
   const size_t count = measurement.anchors.size();
   if (planar && !measurement.loopVertexCounts.empty()) {
@@ -690,7 +746,8 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
   for (const auto &annotation : project.annotationPaths) annotations.push_back(StorePath(annotation, directory));
   uint32_t version = kVersionBeforeCircles;
   for (const auto &measurement : project.measurements) {
-    if (measurement.circle) version = kVersion;
+    if (measurement.circle) version = std::max(version, kCircleVersion);
+    if (measurement.thickness) version = kThicknessVersion;
     measurements.push_back(WriteMeasurement(measurement));
   }
   const Json root{{"format", kFormat}, {"version", version}, {"sources", std::move(sources)},
@@ -801,7 +858,7 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     const auto root = ReadDocument(file, fileFingerprint ? &observed : nullptr);
     if (!root.is_object()) Invalid("invalid manifest fields");
     const auto version = ReadUnsigned<uint32_t>(root.at("version"));
-    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kVersion)
+    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kThicknessVersion)
       Invalid("unsupported project format or version");
     Fields(root, version == 1 ? 7 : 8, "manifest");
     const auto &sources = root.at("sources");
@@ -934,6 +991,9 @@ std::string ExportReviewMeasurementsCsv(std::span<const ReviewMeasurement> measu
   const bool hasCircles = std::ranges::any_of(measurements, [](const auto &measurement) {
     return measurement.circle.has_value();
   });
+  const bool hasThickness = std::ranges::any_of(measurements, [](const auto &measurement) {
+    return measurement.thickness.has_value();
+  });
   std::ostringstream out;
   out.imbue(std::locale::classic());
   out << std::setprecision(std::numeric_limits<double>::max_digits10)
@@ -941,6 +1001,7 @@ std::string ExportReviewMeasurementsCsv(std::span<const ReviewMeasurement> measu
          "horizontal_canonical,elevation_canonical,calibration,meters_per_renderer_unit,anchors_json,"
          "plane,loop_vertex_counts_json,region_box_json";
   if (hasCircles) out << ",circle_renderer_units_json,circle_sample_count";
+  if (hasThickness) out << ",thickness_mode,thickness_direction_world_json";
   out << "\r\n";
   for (const auto &measurement : measurements) {
     const auto display = DisplayMeasurement(measurement);
@@ -978,6 +1039,12 @@ std::string ExportReviewMeasurementsCsv(std::span<const ReviewMeasurement> measu
       } else {
         out << ',';
       }
+    }
+    if (hasThickness) {
+      out << ',';
+      if (measurement.thickness) WriteCsvText(out, EnumName(measurement.thickness->mode, kThicknessModes));
+      out << ',';
+      if (measurement.thickness) WriteCsvText(out, Json(measurement.thickness->direction).dump());
     }
     out << "\r\n";
   }

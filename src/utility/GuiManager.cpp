@@ -6280,6 +6280,7 @@ void ApplyMeasurementAnnotationObservation(ReviewMeasurement &record, const Revi
   record.calibrationStatus = observation.calibrationStatus;
   record.metersPerRendererUnit = observation.metersPerRendererUnit;
   record.circle = observation.circle;
+  record.thickness = observation.thickness;
 }
 
 std::string CircleDistanceLabel(double canonicalLength, renderer::MeasurementDisplayUnit unit, bool calibrated) {
@@ -6289,6 +6290,22 @@ std::string CircleDistanceLabel(double canonicalLength, renderer::MeasurementDis
 bool IsBoundaryCircle(const ReviewMeasurement &record) {
   return record.kind == ReviewMeasurementKind::Circle && record.circle &&
       record.circle->mode == util::ReviewMeasurementCircleMode::ClosedBoundary;
+}
+
+const char *ThicknessDirectionLabel(util::ReviewMeasurementThicknessMode mode) {
+  return mode == util::ReviewMeasurementThicknessMode::ExplicitWorld ? "Explicit world direction"
+                                                                   : "Inward geometric normal";
+}
+
+void DrawThicknessEndpoints(const std::optional<glm::dvec3> &entry,
+                            const std::optional<glm::dvec3> &exit,
+                            const std::optional<glm::dvec3> &direction) {
+  if (direction)
+    ImGui::TextWrapped("Unit direction X / Y / Z  %.6g, %.6g, %.6g", direction->x, direction->y, direction->z);
+  if (entry)
+    ImGui::TextWrapped("Entry (circle)  %.9g, %.9g, %.9g", entry->x, entry->y, entry->z);
+  if (exit)
+    ImGui::TextWrapped("Exit (diamond)  %.9g, %.9g, %.9g", exit->x, exit->y, exit->z);
 }
 
 bool IsMeshQuantity(ReviewMeasurementKind kind) {
@@ -6347,6 +6364,9 @@ std::string AnnotationValueLabel(const ReviewMeasurement &annotation) {
   if (annotation.kind == ReviewMeasurementKind::Circle)
     return "Diameter " + CircleDistanceLabel(annotation.canonicalValue, unit,
                                              annotation.canonicalUnit == ReviewMeasurementCanonicalUnit::Meters);
+  if (annotation.kind == ReviewMeasurementKind::Thickness)
+    return "Thickness " + MeasurementMagnitudeLabel(annotation.canonicalValue,
+        renderer::GetMeasurementDisplayUnits(unit, annotation.canonicalUnit == ReviewMeasurementCanonicalUnit::Meters));
   switch (annotation.canonicalUnit) {
   case ReviewMeasurementCanonicalUnit::Meters:
   case ReviewMeasurementCanonicalUnit::RendererUnits:
@@ -6374,7 +6394,7 @@ std::string AnnotationValueLabel(const ReviewMeasurement &annotation) {
 
 renderer::MeasurementSnapKind GuiManager::measureSnapMode() const {
   const auto mode = measurementDraftMode();
-  if (mode == MeasurementMode::SurfaceSelection)
+  if (mode == MeasurementMode::SurfaceSelection || mode == MeasurementMode::Thickness)
     return MeasurementSnapKind::HitPoint;
   if (mode == MeasurementMode::EdgeAngle)
     return MeasurementSnapKind::Edge;
@@ -6391,6 +6411,28 @@ float GuiManager::measureSnapRadiusPixels() const {
 
 bool GuiManager::measurementSelectsSurfaces() const {
   return measurementDraftMode() == MeasurementMode::SurfaceSelection;
+}
+
+bool GuiManager::measurementProbesThickness() const {
+  return measurementDraftMode() == MeasurementMode::Thickness;
+}
+
+const MeasurementThicknessControls &GuiManager::measurementThicknessControls() const {
+  return measurementThicknessControls_;
+}
+
+void GuiManager::setMeasurementThicknessPreview(MeasurementThicknessPreview preview) {
+  if (measurementProbesThickness())
+    measurementThicknessPreview_ = std::move(preview);
+}
+
+void GuiManager::invalidateMeasurementThicknessPreview() {
+  measurementThicknessPreview_.reset();
+}
+
+std::optional<double> GuiManager::measurementDeclaredScale() const {
+  return measurementProbesThickness() && measurementEditingIndex_ ? measurementEditDeclaredScale_
+                                                                 : declaredMeasurementScale_;
 }
 
 const SurfaceSelectionControls &GuiManager::surfaceSelectionControls() const {
@@ -6557,7 +6599,7 @@ void GuiManager::setMeasurementCandidateAnnotationSource(std::optional<util::Rev
 }
 
 bool GuiManager::commitMeasurementCandidate() {
-  if (!measurementCandidate_)
+  if (!measurementCandidate_ || measurementProbesThickness())
     return false;
   if (measurementDraftMode() == MeasurementMode::PlanarArea)
     return setPlanarAreaVertex({*measurementCandidate_, true}, planarMovingVertex_);
@@ -6570,6 +6612,8 @@ GuiManager::MeasurementMode GuiManager::measurementDraftMode() const {
   const auto kind = savedMeasurements_[*measurementEditingIndex_].record.kind;
   if (kind == ReviewMeasurementKind::Circle)
     return MeasurementMode::Circle;
+  if (kind == ReviewMeasurementKind::Thickness)
+    return MeasurementMode::Thickness;
   return kind == ReviewMeasurementKind::PlanarArea ? MeasurementMode::PlanarArea : static_cast<MeasurementMode>(kind);
 }
 
@@ -6592,6 +6636,7 @@ std::string GuiManager::measurementAnchorLabel(MeasurementMode mode, size_t inde
   case MeasurementMode::SurfaceSelection: return "Face";
   case MeasurementMode::PlanarArea: return "Vertex " + std::to_string(index + 1);
   case MeasurementMode::Circle: return "Rim point " + std::to_string(index + 1);
+  case MeasurementMode::Thickness: return index == 0 ? "Entry" : "Exit";
   }
   return {};
 }
@@ -6611,7 +6656,7 @@ bool GuiManager::canPlaceMeasurementPoint() const {
     return planarMovingVertex_ || !planarOutline_.loops[planarOutline_.activeLoop].closed;
   if (mode == MeasurementMode::Circle)
     return measurementMovingAnchor_ || measurementPoints_.size() < util::kMaxReviewMeasurementCircleSamples;
-  return mode != MeasurementMode::SurfaceSelection &&
+  return mode != MeasurementMode::SurfaceSelection && mode != MeasurementMode::Thickness &&
          (measurementMovingAnchor_ || mode == MeasurementMode::Chained ||
           measurementPoints_.size() < measurementMinimumPointCount(mode));
 }
@@ -6641,6 +6686,11 @@ bool GuiManager::setMeasurementAnchor(MeasurementAnchor anchor,
 }
 
 bool GuiManager::undoMeasurementPoint() {
+  if (measurementProbesThickness() && measurementThicknessPreview_) {
+    invalidateMeasurementThicknessPreview();
+    statusMessage_ = "Cleared thickness probe";
+    return true;
+  }
   if (measurementDraftMode() == MeasurementMode::PlanarArea) {
     if (planarHistory_.empty() || planarMovingVertex_)
       return false;
@@ -6727,6 +6777,15 @@ std::string GuiManager::angleValueLabel(double radians) {
 
 bool GuiManager::canFinishMeasurement() const {
   const auto mode = measurementDraftMode();
+  if (mode == MeasurementMode::Thickness) {
+    if (!measurementThicknessPreview_ || !measurementThicknessPreview_->distanceWorld ||
+        !measurementThicknessPreview_->entry || !measurementThicknessPreview_->exit ||
+        !measurementThicknessPreview_->annotation)
+      return false;
+    const auto &record = *measurementThicknessPreview_->annotation;
+    return record.kind == ReviewMeasurementKind::Thickness && record.thickness && record.anchors.size() == 2 &&
+        record.status == ReviewMeasurementStatus::Verified && std::isfinite(record.canonicalValue) && record.canonicalValue > 0.0;
+  }
   if (measurementEditObservationChanged_ || measurementMovingAnchor_ ||
       measurementPoints_.size() < measurementMinimumPointCount(mode) ||
       std::ranges::any_of(measurementPoints_, [](const auto &anchor) { return MeasurementNeedsRebind(anchor.status); }))
@@ -6753,6 +6812,23 @@ bool GuiManager::finishMeasurement() {
   }
   if (mode == MeasurementMode::SurfaceSelection || !canFinishMeasurement())
     return false;
+
+  if (mode == MeasurementMode::Thickness) {
+    auto record = std::move(*measurementThicknessPreview_->annotation);
+    if (measurementEditingIndex_) {
+      const auto &saved = savedMeasurements_[*measurementEditingIndex_].record;
+      record.id = saved.id;
+      record.name = saved.name;
+      record.visible = saved.visible;
+    } else if (record.name.empty()) {
+      record.name = "Local thickness " + std::to_string(nextMeasurementId_);
+    }
+    record.displayUnit = static_cast<ReviewMeasurementDisplayUnit>(
+        measurementEditingIndex_ ? measurementEditDisplayUnit_ : measurementDisplayUnit_);
+    saveMeasurementAnnotation(std::move(record), measurementEditingIndex_);
+    clearMeasurementDraft();
+    return true;
+  }
 
   ReviewMeasurement record = measurementEditingIndex_ ? savedMeasurements_[*measurementEditingIndex_].record : ReviewMeasurement{};
   record.kind = mode == MeasurementMode::Circle ? ReviewMeasurementKind::Circle : static_cast<ReviewMeasurementKind>(mode);
@@ -6871,12 +6947,17 @@ void GuiManager::clearMeasurementDraft() {
   measurementEditDisplayUnit_ = measurementDisplayUnit_;
   measurementEditScaleInput_ = 1.0;
   measurementCandidate_.reset();
+  invalidateMeasurementThicknessPreview();
 }
 
 void GuiManager::editSavedMeasurement(size_t index) {
   if (!measurementPoints_.empty() || measurementEditingIndex_ || index >= savedMeasurements_.size())
     return;
   const auto &record = savedMeasurements_[index].record;
+  if (record.kind == ReviewMeasurementKind::Thickness) {
+    beginMeasurementThicknessProbe(index, true);
+    return;
+  }
   if (record.kind == ReviewMeasurementKind::PlanarArea) {
     editPlanarAreaAnnotation(index);
     return;
@@ -7923,6 +8004,122 @@ void GuiManager::drawMeasurementDisplayUnits() {
     preference = static_cast<renderer::MeasurementDisplayUnit>(displayUnit);
 }
 
+void GuiManager::beginMeasurementThicknessProbe(size_t index, bool replace) {
+  if (index >= savedMeasurements_.size() || !measurementPoints_.empty() || measurementEditingIndex_ || hasPlanarAreaDraft())
+    return;
+  const auto &record = savedMeasurements_[index].record;
+  if (!record.thickness)
+    return;
+  clearMeasurementDraft();
+  cancelSurfaceAnnotationRebind();
+  circleBoundaryRebindId_.reset();
+  measurementMode_ = MeasurementMode::Thickness;
+  measurementThicknessControls_ = {record.thickness->mode, MeasurementWorldPoint(record.thickness->direction)};
+  if (replace) {
+    measurementEditingIndex_ = index;
+    const auto scale = AnnotationScale(record);
+    measurementEditDeclaredScale_ = scale.status == MeasurementUnitStatus::Declared ? scale.metersPerRendererUnit
+                                                                                 : declaredMeasurementScale_;
+    measurementEditScaleInput_ = scale.metersPerRendererUnit.value_or(measurementScaleInput_);
+    measurementEditDisplayUnit_ = RulerDisplayUnit(record.displayUnit).value_or(measurementDisplayUnit_);
+  } else {
+    measurementDisplayUnit_ = RulerDisplayUnit(record.displayUnit).value_or(measurementDisplayUnit_);
+  }
+  measurementToolChange_ = ViewportTool::Measure;
+  ImGui::SetScrollY(0.0f);
+}
+
+void GuiManager::drawMeasurementThicknessControls(bool active, bool keyboardEntry, bool escape) {
+  using DirectionMode = util::ReviewMeasurementThicknessMode;
+  ImGui::TextWrapped("Measure the first contiguous material interval inside the picked solid.");
+  drawMeasurementDisplayUnits();
+  int directionMode = static_cast<int>(measurementThicknessControls_.directionMode);
+  if (ImGui::Combo("Direction", &directionMode, "Inward geometric normal\0Explicit world direction\0")) {
+    measurementThicknessControls_.directionMode = static_cast<DirectionMode>(directionMode);
+    invalidateMeasurementThicknessPreview();
+  }
+
+  const auto &direction = measurementThicknessControls_.worldDirection;
+  const bool explicitDirection = measurementThicknessControls_.directionMode == DirectionMode::ExplicitWorld;
+  if (explicitDirection) {
+    ImGui::TextDisabled("World direction X / Y / Z (+Y up)");
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::InputScalarN("##ThicknessDirection", ImGuiDataType_Double,
+                            glm::value_ptr(measurementThicknessControls_.worldDirection), 3, nullptr, nullptr, "%.9g"))
+      invalidateMeasurementThicknessPreview();
+  }
+  const bool validDirection = !explicitDirection || (FiniteMeasurementPosition(direction) && direction != glm::dvec3(0.0));
+  if (measurementEditingIndex_)
+    ImGui::TextWrapped("Re-probing %s", savedMeasurements_[*measurementEditingIndex_].record.name.c_str());
+  if (!validDirection) {
+    ImGui::TextWrapped("Enter a finite, nonzero world direction before picking.");
+  } else if (active) {
+    ImGui::TextWrapped("Click the interior of a face on the solid to %s.", measurementThicknessPreview_ ? "probe again" : "start");
+    if (measurementCandidate_) {
+      ImGui::TextDisabled("Under cursor  %s", measurementCandidate_->occurrenceLabel.c_str());
+      ShowItemTooltip(measurementCandidate_->occurrenceLabel);
+    } else {
+      ImGui::Dummy({0.0f, ImGui::GetTextLineHeight()});
+    }
+  }
+
+  if (const auto &preview = measurementThicknessPreview_) {
+    ImGui::SeparatorText("Probe result");
+    if (!preview->occurrenceLabel.empty())
+      ImGui::TextWrapped("Source  %s", preview->occurrenceLabel.c_str());
+    if (preview->distanceWorld) {
+      const auto unit = measurementEditingIndex_ ? measurementEditDisplayUnit_ : measurementDisplayUnit_;
+      const auto units = renderer::GetMeasurementDisplayUnits(unit, preview->scale.metersPerRendererUnit.has_value());
+      const auto value = MeasurementMagnitudeLabel(*preview->distanceWorld * preview->scale.metersPerRendererUnit.value_or(1.0), units);
+      ImGui::TextWrapped("Directional local thickness  %s", value.c_str());
+      if (!preview->annotation && preview->diagnostic.empty())
+        ImGui::TextWrapped("The source could not be captured for a repeatable annotation.");
+    }
+    if (!preview->diagnostic.empty())
+      ImGui::TextWrapped("%s", preview->diagnostic.c_str());
+    DrawThicknessEndpoints(preview->entry, preview->exit, preview->direction);
+
+    auto &declaredScale = measurementEditingIndex_ ? measurementEditDeclaredScale_ : declaredMeasurementScale_;
+    auto &scaleInput = measurementEditingIndex_ ? measurementEditScaleInput_ : measurementScaleInput_;
+    if (preview->distanceWorld && DrawMeasurementScaleDeclaration(preview->scale, declaredScale, scaleInput)) {
+      invalidateMeasurementThicknessPreview();
+      statusMessage_ = "Scale changed. Pick the entry surface again.";
+    }
+  }
+
+  const bool canFinish = canFinishMeasurement();
+  if (canFinish && keyboardEntry)
+    measurementFocus_ = MeasurementFocus::Finish;
+  ImGui::BeginDisabled(!canFinish);
+  if (canFinish)
+    focusMeasurementItem(MeasurementFocus::Finish);
+  if (ImGui::Button("Finish")) {
+    const bool keyboard = MeasurementItemActivatedByNavigation();
+    if (finishMeasurement()) {
+      if (active)
+        measurementToolChange_ = ViewportTool::Select;
+      if (keyboard)
+        measurementFocus_ = MeasurementFocus::Annotation;
+    }
+  }
+  ImGui::EndDisabled();
+  ShowItemTooltip(canFinish ? "Save the entry and exit faces with this measurement."
+                            : "A valid probe with source evidence is required to save.",
+                  ImGuiHoveredFlags_AllowWhenDisabled);
+  ImGui::SameLine();
+  const bool canCancel = active || measurementThicknessPreview_ || measurementEditingIndex_;
+  ImGui::BeginDisabled(!canCancel);
+  if ((ImGui::Button("Cancel") || escape) && canCancel) {
+    const bool returnToAnnotation = measurementEditingIndex_ && (escape || MeasurementItemActivatedByNavigation());
+    cancelMeasurement();
+    if (active)
+      measurementToolChange_ = ViewportTool::Select;
+    if (returnToAnnotation)
+      measurementFocus_ = MeasurementFocus::Annotation;
+  }
+  ImGui::EndDisabled();
+}
+
 void GuiManager::drawMeasurementSnapControls(MeasurementMode mode) {
   const auto snap = measureSnapMode();
   if (mode == MeasurementMode::EdgeAngle || mode == MeasurementMode::FaceAngle) {
@@ -7990,7 +8187,8 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
   int modeIndex = static_cast<int>(measurementDraftMode());
   ImGui::BeginDisabled(!measurementPoints_.empty() || measurementEditingIndex_.has_value());
   if (ImGui::Combo("Measurement type", &modeIndex,
-                   "Two-point ruler\0Chained ruler\0Three-point angle\0Edge angle\0Face angle\0Surface selection\0Planar area\0Fitted circle\0")) {
+                   "Two-point ruler\0Chained ruler\0Three-point angle\0Edge angle\0Face angle\0Surface selection\0Planar area\0Fitted circle\0Directional local thickness\0",
+                   static_cast<int>(MeasurementMode::Thickness) + 1)) {
     measurementMode_ = static_cast<MeasurementMode>(modeIndex);
     if (measurementMode_ != MeasurementMode::SurfaceSelection) {
       cancelSurfaceAnnotationRebind();
@@ -7998,17 +8196,20 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
     }
     measurementCandidate_.reset();
     planarMovingVertex_.reset();
+    invalidateMeasurementThicknessPreview();
   }
   ImGui::EndDisabled();
   if (!measurementPoints_.empty() || measurementEditingIndex_)
     ShowItemTooltip("Finish or cancel the current draft before changing measurement type.",
                     ImGuiHoveredFlags_AllowWhenDisabled);
   const auto mode = measurementDraftMode();
-  if (mode == MeasurementMode::SurfaceSelection || mode == MeasurementMode::PlanarArea) {
+  if (mode == MeasurementMode::SurfaceSelection || mode == MeasurementMode::PlanarArea || mode == MeasurementMode::Thickness) {
     if (mode == MeasurementMode::SurfaceSelection)
       drawSurfaceSelectionControls(active);
-    else
+    else if (mode == MeasurementMode::PlanarArea)
       drawPlanarAreaControls(active);
+    else
+      drawMeasurementThicknessControls(active, keyboardEntry, escape);
     drawMeasurementAnnotations();
     ImGui::End();
     if (!measurementsVisible_ && active)
@@ -8176,7 +8377,20 @@ void GuiManager::drawMeasurementAnnotations() {
       const auto reviewStatus = util::ReviewMeasurementStatusLabel(record.status);
       ImGui::TextWrapped("Review status: %.*s", static_cast<int>(reviewStatus.size()), reviewStatus.data());
     }
-    if (record.circle) {
+    if (record.thickness && record.anchors.size() == 2) {
+      const auto unit = RulerDisplayUnit(record.displayUnit).value_or(measurementDisplayUnit_);
+      const auto value = MeasurementMagnitudeLabel(record.canonicalValue,
+          renderer::GetMeasurementDisplayUnits(unit, record.canonicalUnit == ReviewMeasurementCanonicalUnit::Meters));
+      ImGui::TextWrapped("%s  %s", needsRebind ? "Last verified value" : "Directional local thickness",
+                         value.c_str());
+      ImGui::TextWrapped("Source  %s", record.anchors.front().occurrenceLabel.c_str());
+      ImGui::TextWrapped("Direction  %s", ThicknessDirectionLabel(record.thickness->mode));
+      DrawThicknessEndpoints(MeasurementWorldPoint(record.anchors[0].worldPosition),
+                             MeasurementWorldPoint(record.anchors[1].worldPosition),
+                             MeasurementWorldPoint(record.thickness->direction));
+      if (needsRebind)
+        ImGui::TextWrapped("Re-probe a source face to update this annotation.");
+    } else if (record.circle) {
       if (needsRebind) {
         ImGui::SeparatorText("Last verified fit");
         ImGui::TextWrapped("%s", boundaryCircle ? "Choose a replacement mesh boundary to update this annotation."
@@ -8236,8 +8450,15 @@ void GuiManager::drawMeasurementAnnotations() {
       record.displayUnit = angle ? (displayUnit == 0 ? ReviewMeasurementDisplayUnit::Degrees : ReviewMeasurementDisplayUnit::Radians)
                                  : static_cast<ReviewMeasurementDisplayUnit>(displayUnit);
     }
-    ImGui::BeginDisabled(!measurementPoints_.empty() || ((meshQuantity || record.circle) && hasPlanarAreaDraft()));
-    if (boundaryCircle) {
+    ImGui::BeginDisabled(!measurementPoints_.empty() || ((meshQuantity || record.circle || record.thickness) && hasPlanarAreaDraft()));
+    if (record.thickness) {
+      if (ImGui::SmallButton("Repeat probe"))
+        beginMeasurementThicknessProbe(index, false);
+      ShowItemTooltip("Use this direction setting to measure another location.");
+      if (ImGui::SmallButton("Re-probe saved measurement"))
+        editSavedMeasurement(index);
+      ShowItemTooltip("Pick a new entry face and use Finish to update this annotation.");
+    } else if (boundaryCircle) {
       if (ImGui::SmallButton("Re-anchor circle boundary"))
         beginCircleBoundaryRebind(record);
     } else if (meshQuantity) {
@@ -8346,6 +8567,77 @@ void GuiManager::drawMeasurementResults() {
 }
 
 namespace {
+std::optional<ImVec2> DrawThicknessInterval(ImDrawList &draw, const ImGuiViewport &viewport,
+    const glm::dmat4 &viewProjection, glm::dvec3 entry, const std::optional<glm::dvec3> &exit,
+    ImU32 color, std::span<const ReviewMeasurementAnchor> supportingFaces = {}) {
+  const glm::dvec2 viewportPixels(viewport.Size.x, viewport.Size.y);
+  const auto screen = [&](const renderer::MeasurementProjectedPoint &point) {
+    return ImVec2{viewport.Pos.x + static_cast<float>(point.screenPixels.x),
+                  viewport.Pos.y + static_cast<float>(point.screenPixels.y)};
+  };
+  const auto project = [&](glm::dvec3 world) -> std::optional<ImVec2> {
+    if (const auto point = renderer::ProjectMeasurementPoint(viewProjection, viewportPixels, world))
+      return screen(*point);
+    return std::nullopt;
+  };
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  const ImU32 backdrop = IM_COL32(10, 16, 22, 240);
+  const ImU32 exitColor = IM_COL32(255, 204, 121, 255);
+  std::optional<ImVec2> label;
+
+  for (size_t index = 0; index < supportingFaces.size(); ++index) {
+    if (const auto &face = supportingFaces[index].worldFace) {
+      const auto tint = (index == 0 ? color : exitColor) & ~IM_COL32_A_MASK;
+      for (size_t corner = 0; corner < face->size(); ++corner) {
+        const auto edge = renderer::ProjectMeasurementSegment(viewProjection, viewportPixels,
+            MeasurementWorldPoint((*face)[corner]), MeasurementWorldPoint((*face)[(corner + 1) % face->size()]));
+        if (edge)
+          draw.AddLine(screen((*edge)[0]), screen((*edge)[1]), tint | IM_COL32(0, 0, 0, 145), 1.2f * dpi);
+      }
+    }
+  }
+  if (exit) {
+    if (const auto interval = renderer::ProjectMeasurementSegment(viewProjection, viewportPixels, entry, *exit)) {
+      const auto a = screen((*interval)[0]);
+      const auto b = screen((*interval)[1]);
+      draw.AddLine(a, b, backdrop, 4.5f * dpi);
+      draw.AddLine(a, b, color, 2.0f * dpi);
+      label = ImVec2{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f};
+      const glm::vec2 span(b.x - a.x, b.y - a.y);
+      if (const float length = glm::length(span); length >= 26.0f * dpi) {
+        const glm::vec2 along = span / length;
+        const glm::vec2 across(-along.y, along.x);
+        const glm::vec2 tip = glm::vec2(a.x, a.y) + span * 0.72f;
+        const auto head = [&](float size, ImU32 tint) {
+          const auto base = tip - along * size;
+          const auto left = base - across * size * 0.5f;
+          const auto right = base + across * size * 0.5f;
+          draw.AddTriangleFilled({tip.x, tip.y}, {left.x, left.y}, {right.x, right.y}, tint);
+        };
+        head(11.0f * dpi, backdrop);
+        head(8.0f * dpi, color);
+      }
+    }
+  }
+  if (const auto point = project(entry)) {
+    draw.AddCircle(*point, 7.0f * dpi, backdrop, 0, 4.0f * dpi);
+    draw.AddCircle(*point, 7.0f * dpi, color, 0, 1.7f * dpi);
+    if (!label) label = point;
+  }
+  if (exit) {
+    if (const auto point = project(*exit)) {
+      const auto diamond = [&](float size, ImU32 tint) {
+        draw.AddQuadFilled({point->x, point->y - size}, {point->x + size, point->y},
+                           {point->x, point->y + size}, {point->x - size, point->y}, tint);
+      };
+      diamond(6.0f * dpi, backdrop);
+      diamond(4.5f * dpi, exitColor);
+      if (!label) label = point;
+    }
+  }
+  return label;
+}
+
 void DrawProjectedMeasurementTriangle(ImDrawList &draw, const ImGuiViewport &viewport,
                                       const glm::dmat4 &viewProjection,
                                       const std::array<glm::dvec3, 3> &triangle, ImU32 color) {
@@ -9073,6 +9365,11 @@ void GuiManager::drawMeasurementAnnotationsOverlay(const GuiPanelBounds &clipBou
                                   static_cast<MeasurementMode>(record.kind), std::nullopt, false);
       const size_t vertex = record.kind == ReviewMeasurementKind::PointAngle && record.anchors.size() >= 2 ? 1 : 0;
       labelAnchor = project(points[vertex].worldPosition);
+    } else if (record.thickness && record.anchors.size() == 2) {
+      const auto faces = selectedMeasurement_ == index && !stale ? std::span{record.anchors} : std::span<const ReviewMeasurementAnchor>{};
+      labelAnchor = DrawThicknessInterval(*draw, *viewport, viewProjection,
+          MeasurementWorldPoint(record.anchors[0].worldPosition), MeasurementWorldPoint(record.anchors[1].worldPosition),
+          color, faces);
     } else if (record.circle) {
       std::vector<glm::dvec3> samples;
       samples.reserve(record.anchors.size());
@@ -9178,6 +9475,44 @@ void GuiManager::drawMeasurementAnnotationsOverlay(const GuiPanelBounds &clipBou
   draw->PopClipRect();
 }
 
+void GuiManager::drawMeasurementThicknessOverlay(const GuiPanelBounds &clipBounds,
+                                                const glm::dmat4 &viewProjection, bool active) const {
+  const auto &preview = measurementThicknessPreview_;
+  const auto entry = preview && preview->entry ? preview->entry
+      : active && measurementCandidate_ ? std::optional{measurementCandidate_->worldPosition} : std::nullopt;
+  if (!entry)
+    return;
+  auto *viewport = ImGui::GetMainViewport();
+  auto *draw = ImGui::GetBackgroundDrawList(viewport);
+  const ImVec2 min{clipBounds.position.x, clipBounds.position.y};
+  const ImVec2 max{min.x + clipBounds.size.x, min.y + clipBounds.size.y};
+  const ImU32 color = preview && preview->entry && !preview->distanceWorld ? IM_COL32(255, 163, 80, 255)
+                                                                         : ImGui::GetColorU32(ImGuiCol_CheckMark);
+  const auto faces = preview && preview->annotation ? std::span{preview->annotation->anchors}
+                                                   : std::span<const ReviewMeasurementAnchor>{};
+  draw->PushClipRect(min, max, true);
+  const auto label = DrawThicknessInterval(*draw, *viewport, viewProjection, *entry,
+                                           preview ? preview->exit : std::nullopt, color, faces);
+  if (preview && preview->distanceWorld && label && ImRect(min, max).Contains(*label)) {
+    const auto unit = measurementEditingIndex_ ? measurementEditDisplayUnit_ : measurementDisplayUnit_;
+    const auto units = renderer::GetMeasurementDisplayUnits(unit, preview->scale.metersPerRendererUnit.has_value());
+    const std::string text = "Thickness " + MeasurementMagnitudeLabel(
+        *preview->distanceWorld * preview->scale.metersPerRendererUnit.value_or(1.0), units);
+    const float dpi = ImGui::GetStyle().FontScaleDpi;
+    const auto size = ImGui::CalcTextSize(text.c_str());
+    const float width = std::min(size.x, clipBounds.size.x - 12.0f * dpi);
+    if (width > 0.0f && clipBounds.size.y >= size.y + 8.0f * dpi) {
+      const float x = std::max(min.x + 6.0f * dpi, std::min(label->x - width * 0.5f, max.x - width - 6.0f * dpi));
+      const float y = std::max(min.y + 4.0f * dpi, std::min(label->y + 10.0f * dpi, max.y - size.y - 4.0f * dpi));
+      draw->AddRectFilled({x - 4.0f * dpi, y - 2.0f * dpi}, {x + width + 4.0f * dpi, y + size.y + 2.0f * dpi},
+                          IM_COL32(10, 16, 22, 240), 3.0f * dpi);
+      ImGui::RenderTextEllipsis(draw, {x, y}, {x + width, y + size.y}, x + width,
+                               text.data(), text.data() + text.size(), nullptr);
+    }
+  }
+  draw->PopClipRect();
+}
+
 void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
                                         const glm::dmat4 &viewProjection,
                                         ViewportTool tool) const {
@@ -9185,6 +9520,10 @@ void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
       clipBounds.size.x <= 0.0f || clipBounds.size.y <= 0.0f ||
       measurementSelectsSurfaces() || (!measurementsVisible_ && tool != ViewportTool::Measure))
     return;
+  if (measurementProbesThickness()) {
+    drawMeasurementThicknessOverlay(clipBounds, viewProjection, tool == ViewportTool::Measure);
+    return;
+  }
   if (measurementDraftMode() == MeasurementMode::PlanarArea) {
     drawPlanarAreaOverlay(clipBounds, viewProjection, tool == ViewportTool::Measure);
     return;
