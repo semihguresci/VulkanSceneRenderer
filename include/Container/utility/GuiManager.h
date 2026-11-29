@@ -41,6 +41,8 @@
 #include "Container/renderer/bim/BimScheduleExtractor.h"
 #include "Container/renderer/bim/BimServiceRouteOverlay.h"
 #include "Container/renderer/bim/BimSunHours.h"
+#include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/ViewportMeasurementUnits.h"
 #include "Container/renderer/lighting/EditableLight.h"
 #include "Container/renderer/temporal/TemporalState.h"
 #include "Container/renderer/temporal/UpscaleMode.h"
@@ -131,6 +133,15 @@ enum class ViewportTool : uint32_t {
   Translate = 1,
   Rotate = 2,
   Scale = 3,
+  Measure = 4,
+};
+
+struct MeasurementCandidate {
+  container::renderer::MeasurementSnapKind kind{};
+  glm::dvec3 worldPosition{0.0};
+  std::string occurrenceLabel{};
+  std::optional<double> metersPerRendererUnit{};
+  std::optional<glm::dvec3> projectCoordinates{};
 };
 
 enum class TransformSpace : uint32_t {
@@ -1023,6 +1034,18 @@ public:
       const std::function<void(TransformAxis)> &setTransformAxis,
       const std::function<void(ViewportNavigationStyle)> &setNavigationStyle,
       const std::function<void(bool)> &setTransformSnapEnabled);
+  [[nodiscard]] container::renderer::MeasurementSnapKind measureSnapMode() const;
+  [[nodiscard]] float measureSnapRadiusPixels() const;
+  void setMeasurementSceneScale(std::optional<double> metersPerRendererUnit);
+  void updateMeasurementCandidate(std::optional<MeasurementCandidate> candidate);
+  bool commitMeasurementCandidate();
+  bool finishMeasurement();
+  void cancelMeasurement();
+  void resetMeasurements();
+  void drawMeasurementsWindow(const GuiPanelBounds &workArea, ViewportTool tool);
+  void drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
+                              const glm::dmat4 &viewProjection,
+                              ViewportTool tool) const;
 
   void drawEditorStatusBar();
 
@@ -1542,6 +1565,8 @@ private:
   [[nodiscard]] GuiPanelBounds drawEditorDockspace(bool showSensors, bool showReplay,
                                                   bool resetLayout);
   void drawRendererTelemetryWindow(const GuiPanelBounds &workArea);
+  void drawMeasurementPointInput(size_t index);
+  [[nodiscard]] container::renderer::MeasurementScale measurementDraftScale() const;
   void drawDdgiControls();
   void drawDdgiRoomPlanControls();
   void drawBimHardClashPanel(const BimInspectionState &inspection);
@@ -1555,6 +1580,19 @@ private:
     std::string label{};
     std::string modelPath{};
     container::renderer::BimSnapKind snapKind{};
+  };
+
+  struct MeasurementPointEntry {
+    std::optional<MeasurementCandidate> point{};
+    glm::dvec3 numericPosition{0.0};
+    bool fromGeometry{false};
+  };
+
+  struct SavedMeasurement {
+    uint32_t id{0};
+    std::array<MeasurementCandidate, 2> points{};
+    container::renderer::ViewportDistance distance{};
+    container::renderer::MeasurementScale scale{};
   };
 
   struct BimMeasurementAnnotationState {
@@ -1875,6 +1913,21 @@ private:
   std::vector<BimMeasurementAnnotationState> bimMeasurementAnnotations_{};
   uint32_t nextBimMeasurementAnnotationId_{1};
   int selectedBimMeasurementAnnotationIndex_{-1};
+  bool measurementsVisible_{false};
+  bool measurementsFocusRequested_{false};
+  bool measureToolWasActive_{false};
+  std::optional<ViewportTool> measurementToolChange_{};
+  container::renderer::MeasurementSnapKind measureSnapMode_{
+      container::renderer::MeasurementSnapKind::HitPoint};
+  float measureSnapRadiusPixels_{12.0f};
+  std::optional<double> measurementSceneScale_{};
+  std::optional<double> declaredMeasurementScale_{};
+  double measurementScaleInput_{1.0};
+  std::optional<MeasurementCandidate> measurementCandidate_{};
+  std::array<MeasurementPointEntry, 2> measurementPoints_{};
+  std::vector<SavedMeasurement> savedMeasurements_{};
+  uint32_t nextMeasurementId_{1};
+  std::optional<size_t> selectedMeasurement_{};
   bool viewportNavFreeRotateActive_{false};
   bool viewportNavPanActive_{false};
 };

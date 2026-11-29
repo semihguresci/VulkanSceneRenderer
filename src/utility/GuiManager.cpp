@@ -5305,6 +5305,19 @@ void GuiManager::drawViewportInteractionControls(
   if (!initialized_)
     return;
 
+  const auto activateTool = [&](ViewportTool tool) {
+    if (tool == ViewportTool::Measure) {
+      measurementsVisible_ = true;
+      measurementsFocusRequested_ = true;
+    }
+    if (setTool)
+      setTool(tool);
+  };
+  if (measurementToolChange_) {
+    activateTool(*measurementToolChange_);
+    measurementToolChange_.reset();
+  }
+
   const auto& style = ImGui::GetStyle();
   const float padding = kEditorCommandPadding * style.FontScaleDpi;
   const float height = ImGui::GetFrameHeight() + 2.f * padding;
@@ -5344,7 +5357,8 @@ void GuiManager::drawViewportInteractionControls(
       ToolOption{ViewportTool::Select, "Select", "Select visible geometry."},
       ToolOption{ViewportTool::Translate, "Move", "Drag an arrow or the center box to move the selection."},
       ToolOption{ViewportTool::Rotate, "Rotate", "Drag a ring to rotate the selection."},
-      ToolOption{ViewportTool::Scale, "Scale", "Drag a box handle to scale the selection."}};
+      ToolOption{ViewportTool::Scale, "Scale", "Drag a box handle to scale the selection."},
+      ToolOption{ViewportTool::Measure, "Measure", "Pick two points on geometry (M)."}};
   const float optionsWidth = ImGui::CalcTextSize("Tool settings").x + 2.f * style.FramePadding.x;
   const float available = ImGui::GetContentRegionAvail().x;
   float toolRowWidth = optionsWidth;
@@ -5354,8 +5368,8 @@ void GuiManager::drawViewportInteractionControls(
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.f, 0.f, 0.f, 0.f));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {3.f * style.FontScaleDpi, style.ItemSpacing.y});
     for (const auto& option : tools) {
-      if (ToolButton(option.label, option.tool, state.tool, option.tooltip) && setTool)
-        setTool(option.tool);
+      if (ToolButton(option.label, option.tool, state.tool, option.tooltip))
+        activateTool(option.tool);
       ImGui::SameLine();
     }
     ImGui::PopStyleVar();
@@ -5367,8 +5381,8 @@ void GuiManager::drawViewportInteractionControls(
     ImGui::SetNextItemWidth(std::max(1.f, comboWidth));
     if (ImGui::BeginCombo("##ViewportTool", active == tools.end() ? "Tool" : active->label)) {
       for (const auto& option : tools)
-        if (ImGui::Selectable(option.label, state.tool == option.tool) && setTool)
-          setTool(option.tool);
+        if (ImGui::Selectable(option.label, state.tool == option.tool))
+          activateTool(option.tool);
       ImGui::EndCombo();
     }
     ImGui::SameLine();
@@ -5412,6 +5426,377 @@ void GuiManager::drawViewportInteractionControls(
     ImGui::EndPopup();
   }
   ImGui::End();
+}
+
+namespace {
+using renderer::MeasurementSnapKind;
+using renderer::MeasurementUnitStatus;
+
+constexpr std::array kMeasurementSnaps{
+    std::pair{MeasurementSnapKind::HitPoint, "Visible surface hit"},
+    std::pair{MeasurementSnapKind::Vertex, "Mesh vertex"},
+    std::pair{MeasurementSnapKind::Edge, "Mesh edge"},
+    std::pair{MeasurementSnapKind::EdgeMidpoint, "Mesh edge midpoint"},
+    std::pair{MeasurementSnapKind::FaceInterior, "Face interior"},
+    std::pair{MeasurementSnapKind::BoundsCorner, "Bounds corner"},
+    std::pair{MeasurementSnapKind::BoundsCenter, "Bounds center"},
+};
+
+const char *MeasurementSnapLabel(MeasurementSnapKind kind) {
+  const auto found = std::ranges::find_if(kMeasurementSnaps, [kind](const auto &snap) {
+    return snap.first == kind;
+  });
+  return found == kMeasurementSnaps.end() ? "Measurement point" : found->second;
+}
+
+bool FiniteMeasurementPosition(const glm::dvec3 &position) {
+  return std::isfinite(position.x) && std::isfinite(position.y) &&
+         std::isfinite(position.z);
+}
+
+void DrawMeasurementDistance(const renderer::ViewportDistance &distance,
+                             const char *unit) {
+  ImGui::Text("Distance  %.6g %s", distance.distance, unit);
+  ImGui::TextDisabled("Horizontal  %.6g %s", distance.horizontalDistance, unit);
+  ImGui::TextDisabled("Elevation delta  %.6g %s", distance.elevationDelta, unit);
+}
+} // namespace
+
+renderer::MeasurementSnapKind GuiManager::measureSnapMode() const {
+  return measureSnapMode_;
+}
+
+float GuiManager::measureSnapRadiusPixels() const {
+  return measureSnapRadiusPixels_;
+}
+
+void GuiManager::setMeasurementSceneScale(
+    std::optional<double> metersPerRendererUnit) {
+  measurementSceneScale_ = metersPerRendererUnit;
+}
+
+void GuiManager::updateMeasurementCandidate(
+    std::optional<MeasurementCandidate> candidate) {
+  if (candidate && !FiniteMeasurementPosition(candidate->worldPosition))
+    candidate.reset();
+  measurementCandidate_ = std::move(candidate);
+}
+
+bool GuiManager::commitMeasurementCandidate() {
+  if (!measurementCandidate_)
+    return false;
+  for (auto &entry : measurementPoints_) {
+    if (entry.point)
+      continue;
+    entry.numericPosition = measurementCandidate_->worldPosition;
+    entry.point = measurementCandidate_;
+    entry.fromGeometry = true;
+    return true;
+  }
+  return false;
+}
+
+renderer::MeasurementScale GuiManager::measurementDraftScale() const {
+  std::array<renderer::MeasurementPointUnits, 2> points{};
+  size_t count = 0;
+  for (const auto &entry : measurementPoints_) {
+    if (entry.point)
+      points[count++] = {entry.fromGeometry, entry.point->metersPerRendererUnit};
+  }
+  return renderer::ResolveMeasurementScale(
+      std::span{points}.first(count), measurementSceneScale_,
+      declaredMeasurementScale_);
+}
+
+bool GuiManager::finishMeasurement() {
+  if (!measurementPoints_[0].point || !measurementPoints_[1].point)
+    return false;
+  const auto scale = measurementDraftScale();
+  const auto &first = *measurementPoints_[0].point;
+  const auto &second = *measurementPoints_[1].point;
+  const auto distance = renderer::MeasureViewportDistance(
+      first.worldPosition, second.worldPosition,
+      scale.metersPerRendererUnit.value_or(1.0));
+  if (!distance) {
+    statusMessage_ = "Measurement coordinates or scale exceed the supported range";
+    return false;
+  }
+  const uint32_t id = nextMeasurementId_++;
+  savedMeasurements_.push_back({id, {first, second}, *distance, scale});
+  selectedMeasurement_ = savedMeasurements_.size() - 1;
+  measurementPoints_ = {};
+  measurementCandidate_.reset();
+  statusMessage_ = "Saved measurement " + std::to_string(id);
+  return true;
+}
+
+void GuiManager::cancelMeasurement() {
+  measurementPoints_ = {};
+  measurementCandidate_.reset();
+  statusMessage_ = "Cancelled measurement";
+}
+
+void GuiManager::resetMeasurements() {
+  measurementPoints_ = {};
+  measurementCandidate_.reset();
+  measurementToolChange_.reset();
+  measurementSceneScale_.reset();
+  declaredMeasurementScale_.reset();
+  measurementScaleInput_ = 1.0;
+  savedMeasurements_.clear();
+  selectedMeasurement_.reset();
+  nextMeasurementId_ = 1;
+}
+
+void GuiManager::drawMeasurementPointInput(size_t index) {
+  static constexpr const char *labels[] = {"Start", "End"};
+  auto &entry = measurementPoints_[index];
+  ImGui::PushID(static_cast<int>(index));
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(labels[index]);
+  if (entry.point) {
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Remove"))
+      entry = {};
+  }
+  if (entry.point && entry.fromGeometry) {
+    ImGui::TextWrapped("%s  |  %s", MeasurementSnapLabel(entry.point->kind),
+                       entry.point->occurrenceLabel.c_str());
+    if (const auto &project = entry.point->projectCoordinates) {
+      ImGui::TextDisabled("IFC project coordinates");
+      ImGui::TextWrapped("%.12g, %.12g, %.12g", project->x, project->y, project->z);
+    }
+  } else if (!entry.point) {
+    ImGui::SameLine();
+    ImGui::TextDisabled("Awaiting point");
+  }
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  ImGui::InputScalarN("##Renderer coordinates", ImGuiDataType_Double,
+                      glm::value_ptr(entry.numericPosition), 3, nullptr,
+                      nullptr, "%.10g");
+  const bool hasNewCoordinates = !entry.point ||
+      entry.point->worldPosition != entry.numericPosition;
+  ImGui::BeginDisabled(!hasNewCoordinates ||
+                       !FiniteMeasurementPosition(entry.numericPosition));
+  if (ImGui::SmallButton("Use coordinates")) {
+    entry.point = MeasurementCandidate{.worldPosition = entry.numericPosition,
+                                       .occurrenceLabel = "Entered coordinates"};
+    entry.fromGeometry = false;
+  }
+  ImGui::EndDisabled();
+  ImGui::PopID();
+}
+
+void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
+                                        ViewportTool tool) {
+  if (!initialized_ || !imguiFrameOpen_)
+    return;
+  const bool active = tool == ViewportTool::Measure;
+  if (active && !measureToolWasActive_) {
+    measurementsVisible_ = true;
+    measurementsFocusRequested_ = true;
+  }
+  measureToolWasActive_ = active;
+  if (!measurementsVisible_) {
+    if (active)
+      measurementToolChange_ = ViewportTool::Select;
+    return;
+  }
+  if (std::exchange(measurementsFocusRequested_, false))
+    ImGui::SetNextWindowFocus();
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  ImGui::SetNextWindowPos({workArea.position.x + 16.0f * dpi,
+                           workArea.position.y + 16.0f * dpi}, ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowSize({360.0f * dpi, 540.0f * dpi}, ImGuiCond_FirstUseEver);
+  if (!ImGui::Begin("Measurements", &measurementsVisible_)) {
+    ImGui::End();
+    return;
+  }
+
+  if (!active && ImGui::Button("Pick in viewport"))
+    measurementToolChange_ = ViewportTool::Measure;
+  if (ImGui::BeginCombo("Snap", MeasurementSnapLabel(measureSnapMode_))) {
+    for (const auto &[kind, label] : kMeasurementSnaps) {
+      if (ImGui::Selectable(label, measureSnapMode_ == kind)) {
+        measureSnapMode_ = kind;
+        measurementCandidate_.reset();
+      }
+    }
+    ImGui::EndCombo();
+  }
+  const bool radiusUsed = measureSnapMode_ == MeasurementSnapKind::Vertex ||
+      measureSnapMode_ == MeasurementSnapKind::Edge ||
+      measureSnapMode_ == MeasurementSnapKind::EdgeMidpoint ||
+      measureSnapMode_ == MeasurementSnapKind::BoundsCorner;
+  ImGui::BeginDisabled(!radiusUsed);
+  ImGui::SliderFloat("Snap radius (px)", &measureSnapRadiusPixels_, 1.0f, 64.0f,
+                     "%.0f", ImGuiSliderFlags_AlwaysClamp);
+  ImGui::EndDisabled();
+
+  const bool complete = measurementPoints_[0].point && measurementPoints_[1].point;
+  if (active) {
+    if (complete)
+      ImGui::TextDisabled("Review the points, then Finish");
+    else
+      ImGui::TextDisabled("Click to set the %s point",
+                         measurementPoints_[0].point ? "end" : "start");
+    // Leave the preview row in place when the cursor moves onto this panel.
+    if (!complete && measurementCandidate_)
+      ImGui::Text("%s  |  %s", MeasurementSnapLabel(measurementCandidate_->kind),
+                  measurementCandidate_->occurrenceLabel.c_str());
+    else
+      ImGui::Dummy({0.0f, ImGui::GetTextLineHeight()});
+  }
+
+  ImGui::SeparatorText("Points");
+  ImGui::TextDisabled("Renderer X / Y / Z");
+  for (size_t index = 0; index < measurementPoints_.size(); ++index)
+    drawMeasurementPointInput(index);
+
+  auto scale = measurementDraftScale();
+  if (scale.status != MeasurementUnitStatus::Known || declaredMeasurementScale_) {
+    if (scale.status == MeasurementUnitStatus::Incompatible)
+      ImGui::TextWrapped("Source scales differ. Declare the shared scene scale for metres.");
+    else if (scale.status == MeasurementUnitStatus::Unknown)
+      ImGui::TextWrapped("Scene scale is unknown. Declare it for measurements in metres.");
+    else if (declaredMeasurementScale_)
+      ImGui::TextDisabled("Declared scale  %.6g m per renderer unit", *declaredMeasurementScale_);
+    ImGui::TextUnformatted("Metres per renderer unit");
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::InputDouble("##Measurement scale", &measurementScaleInput_, 0.0, 0.0, "%.9g");
+    ImGui::BeginDisabled(!std::isfinite(measurementScaleInput_) || measurementScaleInput_ <= 0.0);
+    if (ImGui::SmallButton("Declare scale")) {
+      declaredMeasurementScale_ = measurementScaleInput_;
+      scale = measurementDraftScale();
+    }
+    ImGui::EndDisabled();
+    if (declaredMeasurementScale_) {
+      ImGui::SameLine();
+      if (ImGui::SmallButton("Clear declaration")) {
+        declaredMeasurementScale_.reset();
+        scale = measurementDraftScale();
+      }
+    }
+  }
+
+  std::optional<renderer::ViewportDistance> distance;
+  if (measurementPoints_[0].point && measurementPoints_[1].point) {
+    distance = renderer::MeasureViewportDistance(
+        measurementPoints_[0].point->worldPosition,
+        measurementPoints_[1].point->worldPosition,
+        scale.metersPerRendererUnit.value_or(1.0));
+    if (distance)
+      DrawMeasurementDistance(*distance, scale.metersPerRendererUnit ? "m" : "renderer units");
+    else
+      ImGui::TextWrapped("Coordinates or scale exceed the supported range.");
+  }
+  ImGui::BeginDisabled(!distance);
+  if (ImGui::Button("Finish") && finishMeasurement() && active)
+    measurementToolChange_ = ViewportTool::Select;
+  ImGui::EndDisabled();
+  ImGui::SameLine();
+  ImGui::BeginDisabled(!active && !measurementPoints_[0].point && !measurementPoints_[1].point);
+  if (ImGui::Button("Cancel")) {
+    cancelMeasurement();
+    if (active)
+      measurementToolChange_ = ViewportTool::Select;
+  }
+  ImGui::EndDisabled();
+
+  if (!savedMeasurements_.empty() && ImGui::CollapsingHeader("Session measurements", ImGuiTreeNodeFlags_DefaultOpen)) {
+    for (size_t index = 0; index < savedMeasurements_.size(); ++index) {
+      const auto &saved = savedMeasurements_[index];
+      char label[112];
+      std::snprintf(label, sizeof(label), "Measurement %u  |  %.6g %s", saved.id,
+                    saved.distance.distance, saved.scale.metersPerRendererUnit ? "m" : "renderer units");
+      ImGui::PushID(static_cast<int>(index));
+      if (ImGui::Selectable(label, selectedMeasurement_ == index)) {
+        if (selectedMeasurement_ == index)
+          selectedMeasurement_.reset();
+        else
+          selectedMeasurement_ = index;
+      }
+      ImGui::PopID();
+    }
+    if (selectedMeasurement_ && *selectedMeasurement_ < savedMeasurements_.size()) {
+      const auto &saved = savedMeasurements_[*selectedMeasurement_];
+      DrawMeasurementDistance(saved.distance, saved.scale.metersPerRendererUnit ? "m" : "renderer units");
+      if (ImGui::SmallButton("Delete selected measurement")) {
+        savedMeasurements_.erase(savedMeasurements_.begin() +
+                                 static_cast<ptrdiff_t>(*selectedMeasurement_));
+        selectedMeasurement_.reset();
+      }
+    }
+  }
+  ImGui::End();
+  if (!measurementsVisible_ && active)
+    measurementToolChange_ = ViewportTool::Select;
+}
+
+void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
+                                        const glm::dmat4 &viewProjection,
+                                        ViewportTool tool) const {
+  if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() ||
+      clipBounds.size.x <= 0.0f || clipBounds.size.y <= 0.0f ||
+      (!measurementsVisible_ && tool != ViewportTool::Measure))
+    return;
+  auto *viewport = ImGui::GetMainViewport();
+  const auto project = [&](const MeasurementCandidate &point) -> std::optional<ImVec2> {
+    const auto projected = renderer::ProjectMeasurementPoint(
+        viewProjection, glm::dvec2(viewport->Size.x, viewport->Size.y), point.worldPosition);
+    if (!projected)
+      return std::nullopt;
+    return ImVec2{viewport->Pos.x + static_cast<float>(projected->screenPixels.x),
+                  viewport->Pos.y + static_cast<float>(projected->screenPixels.y)};
+  };
+  const ImVec2 min{clipBounds.position.x, clipBounds.position.y};
+  const ImVec2 max{min.x + clipBounds.size.x, min.y + clipBounds.size.y};
+  ImDrawList *draw = ImGui::GetBackgroundDrawList(viewport);
+  draw->PushClipRect(min, max, true);
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  const ImU32 accent = ImGui::GetColorU32(ImGuiCol_CheckMark);
+  const ImU32 outline = IM_COL32(10, 16, 22, 240);
+  const auto marker = [&](ImVec2 screen) {
+    draw->AddCircleFilled(screen, 6.0f * dpi, outline);
+    draw->AddCircleFilled(screen, 3.5f * dpi, accent);
+  };
+  const auto line = [&](const std::optional<ImVec2> &from,
+                        const std::optional<ImVec2> &to) {
+    if (from && to) {
+      draw->AddLine(*from, *to, outline, 4.0f * dpi);
+      draw->AddLine(*from, *to, accent, 2.0f * dpi);
+    }
+    if (from)
+      marker(*from);
+    if (to)
+      marker(*to);
+  };
+  if (tool != ViewportTool::Measure && selectedMeasurement_ &&
+      *selectedMeasurement_ < savedMeasurements_.size()) {
+    const auto &saved = savedMeasurements_[*selectedMeasurement_];
+    line(project(saved.points[0]), project(saved.points[1]));
+  }
+  const auto start = measurementPoints_[0].point ? project(*measurementPoints_[0].point) : std::nullopt;
+  const auto end = measurementPoints_[1].point ? project(*measurementPoints_[1].point) : std::nullopt;
+  line(start, end);
+  if (tool == ViewportTool::Measure && measurementCandidate_ &&
+      (!measurementPoints_[0].point || !measurementPoints_[1].point)) {
+    if (const auto hover = project(*measurementCandidate_)) {
+      draw->AddCircle(*hover, 8.0f * dpi, outline, 0, 4.0f * dpi);
+      draw->AddCircle(*hover, 8.0f * dpi, accent, 0, 2.0f * dpi);
+      const std::string label = std::string(MeasurementSnapLabel(measurementCandidate_->kind)) +
+                                "  |  " + measurementCandidate_->occurrenceLabel;
+      const ImVec2 size = ImGui::CalcTextSize(label.c_str());
+      const float x = std::max(min.x + 4.0f * dpi,
+          std::min(hover->x + 12.0f * dpi, max.x - size.x - 12.0f * dpi));
+      const float y = std::max(min.y,
+          std::min(hover->y + 12.0f * dpi, max.y - size.y - 4.0f * dpi));
+      draw->AddRectFilled({x - 4.0f * dpi, y - 2.0f * dpi},
+                          {x + size.x + 4.0f * dpi, y + size.y + 2.0f * dpi}, outline, 3.0f * dpi);
+      draw->AddText({x, y}, ImGui::GetColorU32(ImGuiCol_Text), label.c_str());
+    }
+  }
+  draw->PopClipRect();
 }
 
 void GuiManager::drawEditorStatusBar() {
@@ -5490,6 +5875,7 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
     ImGui::DockBuilderDockWindow("Scene Controls", tools);
     ImGui::DockBuilderDockWindow("Folder Assets", tools);
     ImGui::DockBuilderDockWindow("Renderer Telemetry", tools);
+    ImGui::DockBuilderDockWindow("Measurements", tools);
     ImGui::DockBuilderDockWindow("Robot Sensors", tools);
     ImGui::DockBuilderDockWindow("BIM Twin Replay", replay);
     ImGui::DockBuilderFinish(dockspace);
@@ -6001,6 +6387,10 @@ void GuiManager::drawSceneControls(
       if (ImGui::MenuItem("Materials")) navigate(ControlsSection::Material);
       if (ImGui::MenuItem("BIM inspection", nullptr, false, bimInspection.hasScene))
         navigate(ControlsSection::Bim);
+      if (ImGui::MenuItem("Measurements", nullptr, measurementsVisible_)) {
+        measurementsVisible_ = !measurementsVisible_;
+        measurementsFocusRequested_ = measurementsVisible_;
+      }
       ImGui::Separator();
       if (ImGui::MenuItem("Folder Assets", nullptr, modelFolderVisible_)) modelFolderVisible_ = !modelFolderVisible_;
       if (ImGui::MenuItem("Renderer telemetry", nullptr, rendererTelemetryVisible_)) {

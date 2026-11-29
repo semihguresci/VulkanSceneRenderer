@@ -2,6 +2,7 @@
 #include "Container/app/AppConfig.h"
 #include "Container/ecs/World.h"
 #include "Container/geometry/GltfAuthoredLod.h"
+#include "Container/renderer/bim/BimMeasurementSnapping.h"
 #include "Container/renderer/picking/PickClip.h"
 #include "Container/renderer/scene/AuthoredLodSelection.h"
 #include "Container/renderer/scene/ScenePrimitives.h"
@@ -579,11 +580,7 @@ bool intersectRaySphere(const glm::vec3& origin, const glm::vec3& direction,
   return true;
 }
 
-enum class TriangleCullMode {
-  None,
-  Back,
-  Front,
-};
+using TriangleCullMode = MeasurementTriangleCullMode;
 
 struct PickRay {
   glm::vec3 origin{0.0f};
@@ -2276,6 +2273,17 @@ SceneNodePickHit SceneController::pickTransparentRenderableNodeHit(
                                        sectionPlane, boxClip);
 }
 
+SceneNodePickHit SceneController::pickMeasurementSurface(
+    const container::gpu::CameraData& cameraData, VkExtent2D viewportExtent,
+    double cursorX, double cursorY, bool sectionPlaneEnabled,
+    glm::vec4 sectionPlane, const container::gpu::SceneClipState& boxClip,
+    std::optional<uint32_t> visibleObjectIndex,
+    MeasurementSurfaceHit& surface) const {
+  return pickRenderableNodeHitForDraws(cameraData, viewportExtent, cursorX,
+      cursorY, true, true, sectionPlaneEnabled, sectionPlane, boxClip,
+      visibleObjectIndex, &surface);
+}
+
 SceneNodePickHit SceneController::pickRenderableNodeHitForDraws(
     const container::gpu::CameraData& cameraData,
     VkExtent2D viewportExtent,
@@ -2285,18 +2293,45 @@ SceneNodePickHit SceneController::pickRenderableNodeHitForDraws(
     bool includeTransparent,
     bool sectionPlaneEnabled,
     glm::vec4 sectionPlane,
-    const container::gpu::SceneClipState& boxClip) const {
-  const auto* lod = authoredLodSnapshot();
+    const container::gpu::SceneClipState& boxClip,
+    std::optional<uint32_t> visibleObjectIndex,
+    MeasurementSurfaceHit* measurementSurface) const {
+  const auto* displayLod = authoredLodSnapshot();
+  const auto* lod = measurementSurface ? nullptr : displayLod;
   const auto& objects = lod ? lod->objects : objectData_;
   const auto& pickNodes = lod ? lod->pickNodes : objectNodeIndices_;
   if (objects.empty()) {
     return {};
   }
 
-  const PickRay ray = makePickRay(cameraData, viewportExtent, cursorX, cursorY);
-  if (!ray.valid) {
+  const auto viewProjection = measurementSurface ? glm::dmat4(cameraData.viewProj)
+                                                  : glm::dmat4(1.0);
+  const glm::dvec2 viewportPixels(viewportExtent.width, viewportExtent.height);
+  const auto preciseRay = measurementSurface
+      ? MakeMeasurementPickRay(glm::inverse(viewProjection), viewportPixels,
+                               {cursorX, cursorY})
+      : std::nullopt;
+  const PickRay ray = measurementSurface ? PickRay{}
+      : makePickRay(cameraData, viewportExtent, cursorX, cursorY);
+  if (!preciseRay && !ray.valid) {
     return {};
   }
+  const uint32_t visibleNode = visibleObjectIndex && displayLod
+      ? nodeIndexForObject(*visibleObjectIndex)
+      : container::scene::SceneGraph::kInvalidNode;
+  const auto matchesVisibleOccurrence = [&](uint32_t objectIndex, uint32_t nodeIndex) {
+    if (!visibleObjectIndex) return true;
+    if (!displayLod) return objectIndex == *visibleObjectIndex;
+    if (visibleNode == container::scene::SceneGraph::kInvalidNode) return false;
+    // An authored LOD's pick ID can identify an occurrence group. Resolve
+    // against its canonical children, never the replacement mesh.
+    for (const auto* node = sceneGraph_.getNode(nodeIndex); node;
+         node = sceneGraph_.getNode(nodeIndex)) {
+      if (nodeIndex == visibleNode) return true;
+      nodeIndex = node->parent;
+    }
+    return false;
+  };
 
   const auto vertices = geometryVertices();
   const auto indices = geometryIndices();
@@ -2326,26 +2361,51 @@ SceneNodePickHit SceneController::pickRenderableNodeHitForDraws(
           continue;
         }
         const uint32_t nodeIndex = pickNodes[objectIndex];
-        if (nodeIndex == container::scene::SceneGraph::kInvalidNode) {
+        if (nodeIndex == container::scene::SceneGraph::kInvalidNode ||
+            !matchesVisibleOccurrence(objectIndex, nodeIndex)) {
           continue;
         }
 
         const glm::vec4 sphere = objects[objectIndex].boundingSphere;
         float sphereDistance = 0.0f;
-        if (sphere.w > 0.0f &&
-            (!intersectRaySphere(ray.origin, ray.direction, glm::vec3(sphere),
-                                 sphere.w, sphereDistance) ||
-             sphereDistance > nearest.distance)) {
+        if (preciseRay && !MeasurementRayMayReachSphere(*preciseRay, sphere,
+              nearest.hit ? measurementSurface->distance : std::numeric_limits<double>::infinity())) {
+          continue;
+        }
+        if (!preciseRay && sphere.w > 0.0f &&
+            (!intersectRaySphere(ray.origin, ray.direction, glm::vec3(sphere), sphere.w,
+                                 sphereDistance) || sphereDistance > nearest.distance)) {
           continue;
         }
 
         const glm::mat4& model = objects[objectIndex].model;
+        const glm::dmat4 preciseModel = measurementSurface ? glm::dmat4(model)
+                                                           : glm::dmat4(1.0);
         for (size_t index = firstIndex; index + 2u < endIndex; index += 3u) {
           const uint32_t i0 = indices[index];
           const uint32_t i1 = indices[index + 1u];
           const uint32_t i2 = indices[index + 2u];
           if (i0 >= vertices.size() || i1 >= vertices.size() ||
               i2 >= vertices.size()) {
+            continue;
+          }
+
+          if (preciseRay) {
+            const auto hit = IntersectMeasurementTriangle(preciseRay->origin,
+                preciseRay->direction,
+                {glm::dvec3(vertices[i0].position), glm::dvec3(vertices[i1].position),
+                 glm::dvec3(vertices[i2].position)}, preciseModel,
+                cullMode);
+            if (!hit || (nearest.hit && hit->distance >= measurementSurface->distance) ||
+                !ProjectMeasurementPoint(viewProjection, viewportPixels, hit->worldPosition)) {
+              continue;
+            }
+            const glm::vec3 point(hit->worldPosition);
+            if (sectionPlaneClips(point, sectionPlaneEnabled, sectionPlane) ||
+                boxClipPlanesClip(point, boxClip)) continue;
+            *measurementSurface = *hit;
+            nearest = {nodeIndex, static_cast<float>(hit->distance),
+                       projectDepth(cameraData, point), point, true, true};
             continue;
           }
 

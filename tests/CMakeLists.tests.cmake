@@ -3021,6 +3021,11 @@ add_custom_test(bim_measurement_snapping_tests
     VulkanSceneRenderer_renderer
 )
 
+add_custom_test(viewport_measurement_units_tests
+    ${TEST_RENDERER_BIM_DIR}/viewport_measurement_units_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_bim_ui_support
+)
+
 add_custom_test(bim_schedule_extractor_tests
     ${TEST_RENDERER_BIM_DIR}/bim_schedule_extractor_tests.cpp  ""  ${TEST_RESULTS_DIR}
     Dep_Math

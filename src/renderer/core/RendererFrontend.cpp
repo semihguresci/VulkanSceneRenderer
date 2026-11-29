@@ -58,6 +58,7 @@
 #include "Container/renderer/bim/BimLightingOverlayPlanner.h"
 #include "Container/renderer/bim/BimLightingOverlayRecorder.h"
 #include "Container/renderer/bim/BimManager.h"
+#include "Container/renderer/bim/BimMeasurementSnapping.h"
 #include "Container/renderer/core/FrameConcurrencyPolicy.h"
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/core/RenderExtraction.h"
@@ -84,6 +85,7 @@
 #include "Container/renderer/lighting/LightLinkingGltf.h"
 #include "Container/renderer/picking/RenderSurfaceInteractionController.h"
 #include "Container/renderer/picking/DepthReadback.h"
+#include "Container/renderer/picking/PickClip.h"
 #include "Container/renderer/pipeline/GraphicsPipelineBuilder.h"
 #include "Container/renderer/pipeline/RuntimeShaderCompiler.h"
 #include "Container/renderer/pipeline/RayEffectPipelines.h"
@@ -148,6 +150,24 @@ nlohmann::json rendererBuildMetadata() {
 
 using container::gpu::CameraData;
 using container::gpu::LightingData;
+
+struct RendererFrontend::MeasurementCursorState {
+  glm::dvec2 framebufferCursor{};
+  glm::dvec2 framebufferSize{};
+  glm::dvec2 windowSize{};
+  glm::mat4 viewProjection{1.0f};
+  glm::vec4 sectionPlane{};
+  container::gpu::SceneClipState boxClip{};
+  BimDrawFilter bimFilter{};
+  uint64_t sceneRevision{};
+  uint64_t sceneObjectRevision{};
+  uint64_t bimObjectRevision{};
+  MeasurementSnapKind kind{};
+  double radius{};
+  bool sectionPlaneEnabled{};
+
+  [[nodiscard]] bool matches(const MeasurementCursorState& right) const;
+};
 
 struct RendererFrontend::ModelLoadState {
   struct Prepared {
@@ -1590,6 +1610,16 @@ CameraController::SceneViewBounds cameraSceneBoundsFromActiveContent(
 }
 
 } // namespace
+
+bool RendererFrontend::MeasurementCursorState::matches(const MeasurementCursorState& right) const {
+  return framebufferCursor == right.framebufferCursor && framebufferSize == right.framebufferSize &&
+      windowSize == right.windowSize && sameMat4(viewProjection, right.viewProjection) &&
+      sameVec4(sectionPlane, right.sectionPlane) && sameSceneBoxClip(boxClip, right.boxClip) &&
+      bimFilter == right.bimFilter && sceneRevision == right.sceneRevision &&
+      sceneObjectRevision == right.sceneObjectRevision && bimObjectRevision == right.bimObjectRevision &&
+      kind == right.kind && radius == right.radius &&
+      sectionPlaneEnabled == right.sectionPlaneEnabled;
+}
 
 RendererFrontend::RendererFrontend(RendererFrontendCreateInfo info)
     : svc_{*info.ctx,
@@ -5166,6 +5196,7 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
   syncCameraSelectionPivotOverride();
   subs_.cameraController->updateViewAnimation(deltaTime);
   if (!useViewportInput) {
+    if (measurementCursorState_) clearMeasurementCandidate();
     svc_.inputManager.endFrame();
     return;
   }
@@ -5194,13 +5225,23 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
           hasSelectedEditableLight || hasEditableSectionPlane,
       .selectAtCursor =
           [this](double cursorX, double cursorY) {
-            selectMeshNodeAtCursor(cursorX, cursorY);
+            if (interactionController_.state().tool == container::ui::ViewportTool::Measure)
+              updateMeasurementAtCursor(cursorX, cursorY, true);
+            else
+              selectMeshNodeAtCursor(cursorX, cursorY);
           },
       .hoverAtCursor =
           [this](double cursorX, double cursorY) {
-            hoverMeshNodeAtCursor(cursorX, cursorY);
+            if (interactionController_.state().tool == container::ui::ViewportTool::Measure) {
+              clearHoveredMeshNode();
+              updateMeasurementAtCursor(cursorX, cursorY, false);
+            } else {
+              if (measurementCursorState_) clearMeasurementCandidate();
+              hoverMeshNodeAtCursor(cursorX, cursorY);
+            }
           },
       .clearHover = [this]() {
+        if (measurementCursorState_) clearMeasurementCandidate();
         updateGltfInteractivityHover(container::scene::SceneGraph::kInvalidNode);
         clearHoveredMeshNode();
       },
@@ -5243,6 +5284,15 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
             cancelLightGizmoGesture(reason);
             if (transformDragSession_.active) finishSceneTransformGesture(true);
           }},
+      .cancelMeasurement = [this]() {
+        if (subs_.guiManager) subs_.guiManager->cancelMeasurement();
+        clearMeasurementCandidate();
+      },
+      .finishMeasurement = [this]() {
+        if (!subs_.guiManager || !subs_.guiManager->finishMeasurement()) return false;
+        clearMeasurementCandidate();
+        return true;
+      },
   });
   } catch (const std::exception& error) {
     if(!hasSelectedEditableLight && !lightEditGestureActive()) throw;
@@ -5282,6 +5332,207 @@ void RendererFrontend::selectBimObject(uint32_t objectIndex,
     subs_.guiManager->setStatusMessage(
         bimSelectionLabel(*subs_.bimManager->metadataForObject(objectIndex)));
   }
+}
+
+void RendererFrontend::clearMeasurementCandidate() {
+  measurementCursorState_.reset();
+  if (subs_.guiManager) subs_.guiManager->updateMeasurementCandidate(std::nullopt);
+}
+
+std::optional<double> RendererFrontend::gltfMeasurementScale() const {
+  if (!subs_.sceneManager || std::as_const(*subs_.sceneManager).animationSource().meshes.empty())
+    return std::nullopt;
+  const double scale = subs_.sceneManager->importScale();
+  return std::isfinite(scale) && scale > 0.0 ? std::optional<double>{1.0 / scale}
+                                            : std::nullopt;
+}
+
+std::optional<double> RendererFrontend::measurementSceneScale() const {
+  const auto scene = gltfMeasurementScale();
+  if (!subs_.bimManager || !subs_.bimManager->hasScene()) return scene;
+  const auto bim = subs_.bimManager->modelMetersPerRendererUnit();
+  const bool hasGltfGeometry = subs_.sceneManager &&
+      !std::as_const(*subs_.sceneManager).animationSource().meshes.empty();
+  if (!hasGltfGeometry) return bim;
+  const std::array inputs{MeasurementPointUnits{true, scene}, MeasurementPointUnits{true, bim}};
+  return ResolveMeasurementScale(inputs, std::nullopt, std::nullopt).metersPerRendererUnit;
+}
+
+void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY, bool commit) {
+  if (!subs_.guiManager || !subs_.sceneController) return;
+  auto& gui = *subs_.guiManager;
+  const auto extent = svc_.swapChainManager.extent();
+  glm::dvec2 framebufferSize(extent.width, extent.height);
+  glm::dvec2 framebufferCursor(cursorX, cursorY);
+  if (!std::isfinite(cursorX) || !std::isfinite(cursorY) || cursorX < 0.0 || cursorY < 0.0 ||
+      cursorX >= framebufferSize.x || cursorY >= framebufferSize.y) {
+    clearMeasurementCandidate();
+    return;
+  }
+
+  int windowWidth = 0, windowHeight = 0;
+  if (svc_.nativeWindow) glfwGetWindowSize(svc_.nativeWindow, &windowWidth, &windowHeight);
+  const auto windowSize = windowWidth > 0 && windowHeight > 0
+      ? glm::dvec2(windowWidth, windowHeight) : framebufferSize;
+  const glm::dvec2 cursor = framebufferCursor * windowSize / framebufferSize;
+  const auto bimFilter = currentBimDrawFilter();
+  glm::vec4 sectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
+  const bool sectionEnabled = effectiveSectionPlaneEquation(sectionPlane);
+  const auto boxClip = effectiveSceneBoxClip();
+  const auto kind = gui.measureSnapMode();
+  const double radius = gui.measureSnapRadiusPixels();
+  MeasurementCursorState state{
+      .framebufferCursor = framebufferCursor, .framebufferSize = framebufferSize,
+      .windowSize = windowSize, .viewProjection = buffers_.cameraData.viewProj,
+      .sectionPlane = sectionPlane, .boxClip = boxClip, .bimFilter = bimFilter,
+      .sceneRevision = sceneGraph_.revision(),
+      .sceneObjectRevision = subs_.sceneController->rasterObjectDataRevision(),
+      .bimObjectRevision = subs_.bimManager ? subs_.bimManager->objectDataRevision() : 0u,
+      .kind = kind, .radius = radius, .sectionPlaneEnabled = sectionEnabled,
+  };
+  if (measurementCursorState_ && measurementCursorState_->matches(state)) {
+    if (commit) gui.commitMeasurementCandidate();
+    return;
+  }
+  if (!measurementCursorState_) measurementCursorState_ = std::make_unique<MeasurementCursorState>();
+  *measurementCursorState_ = std::move(state);
+
+  struct VisibleSurface {
+    MeasurementSurfaceHit surface{};
+    uint32_t index{};
+    bool bim{};
+  };
+  const auto pickAt = [&](glm::dvec2 logicalPoint, bool checkPresentedOccurrence)
+      -> std::optional<VisibleSurface> {
+    if (logicalPoint.x < 0.0 || logicalPoint.y < 0.0 ||
+        logicalPoint.x >= windowSize.x || logicalPoint.y >= windowSize.y) return std::nullopt;
+    const glm::dvec2 pixel = logicalPoint * framebufferSize / windowSize;
+    std::optional<uint32_t> sceneObject, bimObject;
+    bool pickScene = true, pickBim = true;
+    // A direct click without a matching preview can use the completed raster
+    // pick ID. Hover stays on CPU to avoid a graphics fence per mouse event.
+    uint32_t pickId = container::gpu::kPickIdNone;
+    if (checkPresentedOccurrence && samplePickIdAtCursor(pixel.x, pixel.y, pickId)) {
+      const auto target = decodeGpuPickId(pickId);
+      if (target.kind == GpuPickTargetKind::None) return std::nullopt;
+      pickScene = target.kind != GpuPickTargetKind::Bim;
+      pickBim = target.kind != GpuPickTargetKind::Scene;
+      if (target.kind == GpuPickTargetKind::Scene) sceneObject = target.objectIndex;
+      if (target.kind == GpuPickTargetKind::Bim) bimObject = target.objectIndex;
+    }
+
+    MeasurementSurfaceHit sceneSurface, bimSurface;
+    const auto sceneHit = pickScene ? subs_.sceneController->pickMeasurementSurface(
+        buffers_.cameraData, extent, pixel.x, pixel.y, sectionEnabled, sectionPlane,
+        boxClip, sceneObject, sceneSurface) : SceneNodePickHit{};
+    const auto bimHit = pickBim && subs_.bimManager && subs_.bimManager->hasScene()
+        ? subs_.bimManager->pickMeasurementSurface(buffers_.cameraData, extent, pixel.x,
+              pixel.y, sectionEnabled, sectionPlane, boxClip, bimFilter, bimObject, bimSurface)
+        : BimPickHit{};
+    if (bimHit.hit && (!sceneHit.hit || bimSurface.distance < sceneSurface.distance))
+      return VisibleSurface{bimSurface, bimHit.objectIndex, true};
+    if (sceneHit.hit) return VisibleSurface{sceneSurface, sceneHit.nodeIndex, false};
+    return std::nullopt;
+  };
+
+  const glm::dmat4 viewProjection(buffers_.cameraData.viewProj);
+  const glm::dmat4 inverseViewProjection = glm::inverse(viewProjection);
+  const auto isFeatureVisible = [&](glm::dvec3 point) {
+    if ((sectionEnabled && glm::dot(glm::vec3(sectionPlane), glm::vec3(point)) + sectionPlane.w < 0.0f) ||
+        boxClipPlanesClip(glm::vec3(point), boxClip)) return false;
+    const auto projected = ProjectMeasurementPoint(viewProjection, windowSize, point);
+    if (!projected) return false;
+    const auto blocker = pickAt(projected->screenPixels, false);
+    if (!blocker) return true;
+    const auto ray = MakeMeasurementPickRay(inverseViewProjection, windowSize, projected->screenPixels);
+    if (!ray) return false;
+    const double distance = glm::dot(point - ray->origin, ray->direction);
+    const double allowance = 1e-6 * std::max(1.0, std::abs(distance));
+    return blocker->surface.distance + allowance >= distance;
+  };
+
+  const bool boundsMode = kind == MeasurementSnapKind::BoundsCorner ||
+                          kind == MeasurementSnapKind::BoundsCenter;
+  auto hit = pickAt(cursor, commit);
+  if (!hit && boundsMode) {
+    // Explicit bounds modes also work from a selected occurrence, so an empty
+    // corner can be targeted without lining it up with a visible triangle.
+    if (bimObjectVisibleByLayer(selectedBimObjectIndex_) &&
+        subs_.bimManager->objectMatchesFilter(selectedBimObjectIndex_, bimFilter))
+      hit = VisibleSurface{.index = selectedBimObjectIndex_, .bim = true};
+    else if (sceneGraph_.isNodeEffectivelyVisible(sceneState_.selectedMeshNode))
+      hit = VisibleSurface{.index = sceneState_.selectedMeshNode};
+  }
+
+  std::optional<MeasurementSnapPoint> point;
+  const auto resolveSurfaceSnap = [&](const VisibleSurface& target) {
+    return ResolveMeasurementSnap(target.surface, kind, viewProjection, windowSize,
+        cursor, radius, isFeatureVisible);
+  };
+  if (hit && !boundsMode) point = resolveSurfaceSnap(*hit);
+  const bool featureMode = kind == MeasurementSnapKind::Vertex || kind == MeasurementSnapKind::Edge ||
+                           kind == MeasurementSnapKind::EdgeMidpoint;
+  if (!hit && featureMode) {
+    // Probe just inside a silhouette when the cursor ray misses the surface.
+    // Snaps are still ranked against the original cursor and its pixel radius.
+    constexpr std::array offsets{glm::dvec2(1, 0), glm::dvec2(-1, 0), glm::dvec2(0, 1),
+        glm::dvec2(0, -1), glm::dvec2(0.71, 0.71), glm::dvec2(-0.71, 0.71),
+        glm::dvec2(0.71, -0.71), glm::dvec2(-0.71, -0.71)};
+    for (const auto& offset : offsets) {
+      const auto neighbor = pickAt(cursor + (radius * 0.75) * offset, false);
+      if (!neighbor) continue;
+      const auto snap = resolveSurfaceSnap(*neighbor);
+      if (snap && (!point || snap->screenDistancePixels < point->screenDistancePixels)) {
+        point = snap;
+        hit = neighbor;
+      }
+    }
+  }
+
+  std::optional<container::ui::MeasurementCandidate> candidate;
+  if (hit) {
+    container::ui::MeasurementCandidate result{.kind = kind};
+    if (hit->bim) {
+      const auto& bim = *subs_.bimManager;
+      const auto metadata = bim.metadataForObject(hit->index);
+      if (boundsMode && metadata && metadata->bounds.valid) {
+        point = ResolveMeasurementBoundsSnap(kind, glm::dvec3(metadata->bounds.min),
+            glm::dvec3(metadata->bounds.max), viewProjection, windowSize, cursor, radius);
+      }
+      result.occurrenceLabel = "BIM occurrence " + std::to_string(hit->index);
+      if (metadata && !metadata->displayName.empty())
+        result.occurrenceLabel += " · " + std::string(metadata->displayName);
+      result.metersPerRendererUnit = bim.modelMetersPerRendererUnit();
+      const auto georeference = buildBimGeoreferenceMetadata(
+          bim.modelUnitMetadata(), bim.modelGeoreferenceMetadata());
+      if (point && (georeference.hasRebaseOffset || georeference.hasProjectOrigin ||
+                   georeference.hasSurveyOffset || !georeference.crsCode.empty() ||
+                   !georeference.crsName.empty()))
+        result.projectCoordinates = buildBimCoordinateReadout(point->worldPosition, georeference).projectCoordinates;
+    } else {
+      const auto* node = sceneGraph_.getNode(hit->index);
+      if (boundsMode) {
+        const auto bounds = subs_.sceneController->nodeWorldBounds(hit->index);
+        if (bounds.valid) {
+          point = ResolveMeasurementBoundsSnap(kind, glm::dvec3(bounds.min), glm::dvec3(bounds.max),
+              viewProjection, windowSize, cursor, radius);
+        }
+      }
+      result.occurrenceLabel = "Scene node " + std::to_string(hit->index);
+      if (node) {
+        const auto* owner = sceneGraph_.getNode(node->meshOwnerGraphNode);
+        const auto& name = owner && !owner->name.empty() ? owner->name : node->name;
+        if (!name.empty()) result.occurrenceLabel += " · " + name;
+      }
+      if (node && node->sourceMeshIndex >= 0) result.metersPerRendererUnit = gltfMeasurementScale();
+    }
+    if (point) {
+      result.worldPosition = point->worldPosition;
+      candidate = std::move(result);
+    }
+  }
+  gui.updateMeasurementCandidate(std::move(candidate));
+  if (commit) gui.commitMeasurementCandidate();
 }
 
 void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
@@ -5854,6 +6105,7 @@ void RendererFrontend::transformSelectedNodeByDrag(
 
   switch (tool) {
   case container::ui::ViewportTool::Select:
+  case container::ui::ViewportTool::Measure:
     return;
   case container::ui::ViewportTool::Translate: {
     const float scaleHint =
@@ -5958,6 +6210,7 @@ void RendererFrontend::transformSelectedNodeByDrag(
                                          controls.scale, 0.1f);
       break;
     case container::ui::ViewportTool::Select:
+    case container::ui::ViewportTool::Measure:
       break;
     }
   }
@@ -5994,6 +6247,7 @@ void RendererFrontend::transformSelectedNodeByDrag(
     const glm::vec3 startOrigin = sectionPlaneOrigin(nextSectionPlane);
     switch (tool) {
     case container::ui::ViewportTool::Select:
+    case container::ui::ViewportTool::Measure:
       break;
     case container::ui::ViewportTool::Translate:
       nextSectionPlane.offset = glm::dot(startNormal, controls.position);
@@ -6326,8 +6580,11 @@ bool RendererFrontend::reloadSceneModel(const std::string &path,
       clearHoveredMeshNode();
       captureObjectBase_.reset();
       transformDragSession_.active = false;
-      if (subs_.guiManager)
+      if (subs_.guiManager) {
         subs_.guiManager->resetModelInspectionState();
+        subs_.guiManager->resetMeasurements();
+      }
+      clearMeasurementCandidate();
       if (subs_.ddgiManager)
         subs_.ddgiManager->resetSceneHistory();
       applySceneLightingDefaults();
@@ -10348,6 +10605,8 @@ void RendererFrontend::presentSceneControls() {
       interactionController_.state(),
       [this](container::ui::ViewportTool tool) {
         interactionController_.setTool(tool);
+        if (tool != container::ui::ViewportTool::Measure && measurementCursorState_)
+          clearMeasurementCandidate();
       },
       [this](container::ui::TransformSpace transformSpace) {
         interactionController_.setTransformSpace(transformSpace);
@@ -10413,6 +10672,10 @@ void RendererFrontend::presentSceneControls() {
             sceneState_.selectedMeshNode);
         refreshCameraData();
       });
+  subs_.guiManager->setMeasurementSceneScale(measurementSceneScale());
+  subs_.guiManager->drawMeasurementsWindow(workspace.center, interactionController_.state().tool);
+  subs_.guiManager->drawMeasurementOverlay(workspace.center, glm::dmat4(buffers_.cameraData.viewProj),
+                                            interactionController_.state().tool);
   drawBimTwinReplay(workspace.replay);
   drawLiveRobotSensors(workspace.sensor);
   drawLiveRobotOverlay();
@@ -10597,7 +10860,8 @@ FrameTransformGizmoState RendererFrontend::buildTransformGizmoState() const {
           ? interaction.transformAxis
           : interaction.hoverTransformAxis;
 
-  if (interaction.tool == container::ui::ViewportTool::Select) {
+  if (interaction.tool == container::ui::ViewportTool::Select ||
+      interaction.tool == container::ui::ViewportTool::Measure) {
     return gizmo;
   }
 

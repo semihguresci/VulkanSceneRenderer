@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <numeric>
 #include <string_view>
 #include <utility>
 
@@ -12,10 +13,114 @@ namespace container::renderer {
 namespace {
 
 constexpr float kRadiansToDegrees = 57.29577951308232f;
+constexpr double kMeasurementTolerance = 64.0 * std::numeric_limits<double>::epsilon();
 
 [[nodiscard]] bool IsFinite(glm::vec3 value) {
   return std::isfinite(value.x) && std::isfinite(value.y) &&
          std::isfinite(value.z);
+}
+
+[[nodiscard]] bool IsFinite(glm::dvec3 value) {
+  return std::isfinite(value.x) && std::isfinite(value.y) &&
+         std::isfinite(value.z);
+}
+
+[[nodiscard]] bool IsValidViewport(glm::dvec2 viewportPixels) {
+  return std::isfinite(viewportPixels.x) && viewportPixels.x > 0.0 &&
+         std::isfinite(viewportPixels.y) && viewportPixels.y > 0.0;
+}
+
+[[nodiscard]] std::optional<MeasurementProjectedPoint>
+ProjectMeasurementClipPoint(glm::dvec4 clip, glm::dvec2 viewportPixels) {
+  if (!std::isfinite(clip.w) || clip.w <= 0.0) {
+    return std::nullopt;
+  }
+  const glm::dvec3 ndc = glm::dvec3(clip) / clip.w;
+  if (!IsFinite(ndc) || std::abs(ndc.x) > 1.0 + kMeasurementTolerance ||
+      std::abs(ndc.y) > 1.0 + kMeasurementTolerance ||
+      ndc.z < -kMeasurementTolerance || ndc.z > 1.0 + kMeasurementTolerance) {
+    return std::nullopt;
+  }
+
+  // Scene rendering flips Y with the negative-height viewport. Reverse-Z
+  // depth is already in Vulkan's [0, 1] range after the perspective divide.
+  return MeasurementProjectedPoint{
+      .screenPixels = glm::dvec2(std::clamp(ndc.x, -1.0, 1.0) * 0.5 + 0.5,
+                                 0.5 - std::clamp(ndc.y, -1.0, 1.0) * 0.5) *
+                      viewportPixels,
+      .depth = std::clamp(ndc.z, 0.0, 1.0),
+  };
+}
+
+[[nodiscard]] std::array<double, 6> ClipPlaneDistances(glm::dvec4 point) {
+  return {point.w + point.x, point.w - point.x, point.w + point.y,
+          point.w - point.y, point.z, point.w - point.z};
+}
+
+[[nodiscard]] std::optional<glm::dvec3> ClosestMeasurementEdgePoint(
+    glm::dvec3 a, glm::dvec3 b, const glm::dmat4 &viewProjection,
+    glm::dvec2 viewportPixels, glm::dvec2 cursorPixels) {
+  const glm::dvec4 clipA = viewProjection * glm::dvec4(a, 1.0);
+  const glm::dvec4 clipB = viewProjection * glm::dvec4(b, 1.0);
+  const auto distancesA = ClipPlaneDistances(clipA);
+  const auto distancesB = ClipPlaneDistances(clipB);
+
+  double first = 0.0;
+  double last = 1.0;
+  for (size_t plane = 0; plane < distancesA.size(); ++plane) {
+    const double dA = distancesA[plane];
+    const double dB = distancesB[plane];
+    if (!std::isfinite(dA) || !std::isfinite(dB) || (dA < 0.0 && dB < 0.0)) {
+      return std::nullopt;
+    }
+    if (dA < 0.0) {
+      first = std::max(first, dA / (dA - dB));
+    } else if (dB < 0.0) {
+      last = std::min(last, dA / (dA - dB));
+    }
+  }
+  if (first > last) {
+    return std::nullopt;
+  }
+
+  const glm::dvec4 clipFirst = glm::mix(clipA, clipB, first);
+  const glm::dvec4 clipLast = glm::mix(clipA, clipB, last);
+  const auto screenFirst = ProjectMeasurementClipPoint(clipFirst, viewportPixels);
+  const auto screenLast = ProjectMeasurementClipPoint(clipLast, viewportPixels);
+  if (!screenFirst || !screenLast) {
+    return std::nullopt;
+  }
+
+  const glm::dvec2 screenVector = screenLast->screenPixels - screenFirst->screenPixels;
+  const double screenLengthSquared = glm::dot(screenVector, screenVector);
+  if (screenLengthSquared == 0.0) {
+    return glm::mix(a, b, screenFirst->depth >= screenLast->depth ? first : last);
+  }
+  const double screenFraction = std::clamp(
+      glm::dot(cursorPixels - screenFirst->screenPixels, screenVector) /
+          screenLengthSquared,
+      0.0, 1.0);
+  // Undo the perspective divide when mapping the closest screen point back to
+  // the edge. A screen midpoint is generally not the world-space midpoint.
+  const double worldFraction = screenFraction * clipFirst.w /
+      std::lerp(clipLast.w, clipFirst.w, screenFraction);
+  return glm::mix(a, b, std::lerp(first, last, worldFraction));
+}
+
+[[nodiscard]] std::optional<MeasurementSnapPoint> MeasureSnapScreenDistance(
+    MeasurementSnapKind kind, glm::dvec3 worldPosition,
+    const glm::dmat4 &viewProjection, glm::dvec2 viewportPixels,
+    glm::dvec2 cursorPixels, double radiusPixels) {
+  const auto projected = ProjectMeasurementClipPoint(
+      viewProjection * glm::dvec4(worldPosition, 1.0), viewportPixels);
+  if (!projected) {
+    return std::nullopt;
+  }
+  const double distance = glm::length(projected->screenPixels - cursorPixels);
+  if (!std::isfinite(distance) || distance > radiusPixels) {
+    return std::nullopt;
+  }
+  return MeasurementSnapPoint{kind, worldPosition, distance};
 }
 
 [[nodiscard]] bool IsAllowed(BimSnapKind kind,
@@ -249,6 +354,198 @@ BuildBimBoundsSnapCandidates(const BimBoundsSnapInput &bounds) {
   }
 
   return candidates;
+}
+
+std::optional<MeasurementPickRay> MakeMeasurementPickRay(
+    const glm::dmat4 &inverseViewProjection, glm::dvec2 viewportPixels,
+    glm::dvec2 cursorPixels) {
+  if (!IsValidViewport(viewportPixels) ||
+      !(cursorPixels.x >= 0.0 && cursorPixels.x < viewportPixels.x &&
+        cursorPixels.y >= 0.0 && cursorPixels.y < viewportPixels.y)) {
+    return std::nullopt;
+  }
+
+  // Invert the negative-height viewport and use reverse-Z near and far depth.
+  const glm::dvec2 uv = cursorPixels / viewportPixels;
+  const glm::dvec2 ndc(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  const glm::dvec4 nearPoint = inverseViewProjection * glm::dvec4(ndc, 1.0, 1.0);
+  const glm::dvec4 farPoint = inverseViewProjection * glm::dvec4(ndc, 0.0, 1.0);
+  if (!std::isfinite(nearPoint.w) || nearPoint.w <= 0.0) {
+    return std::nullopt;
+  }
+  const glm::dvec3 origin = glm::dvec3(nearPoint) / nearPoint.w;
+  // Do not divide by farPoint.w. Infinite projections put far at w = 0.
+  const glm::dvec3 direction = glm::dvec3(farPoint) - origin * farPoint.w;
+  const double length = glm::length(direction);
+  if (!IsFinite(origin) || !std::isfinite(length) || length <= 0.0) {
+    return std::nullopt;
+  }
+  return MeasurementPickRay{origin, direction / length};
+}
+
+bool MeasurementRayMayReachSphere(const MeasurementPickRay &ray,
+                                  glm::vec4 worldSphere, double nearestDistance) {
+  const glm::dvec3 center(worldSphere);
+  if (!IsFinite(center) || !std::isfinite(worldSphere.w) || worldSphere.w <= 0.0f) {
+    return true;
+  }
+
+  const glm::dvec3 fromOrigin = center - ray.origin;
+  const double projected = glm::dot(fromOrigin, ray.direction);
+  const double centerMagnitude = std::max({std::abs(center.x), std::abs(center.y),
+                                            std::abs(center.z),
+                                            static_cast<double>(worldSphere.w), 1.0});
+  // The draw cache stores sphere centers in single precision. Include their
+  // rounding uncertainty in the broad phase before testing exact triangles.
+  const double radius = worldSphere.w + 8.0 * std::numeric_limits<float>::epsilon() *
+                                           centerMagnitude;
+  if (projected + radius < 0.0 || projected - radius > nearestDistance) {
+    return false;
+  }
+  const glm::dvec3 perpendicular = glm::cross(fromOrigin, ray.direction);
+  const double distanceSquared = glm::dot(perpendicular, perpendicular);
+  return !std::isfinite(distanceSquared) || distanceSquared <= radius * radius;
+}
+
+std::optional<MeasurementSurfaceHit> IntersectMeasurementTriangle(
+    glm::dvec3 rayOrigin, glm::dvec3 rayDirection,
+    const std::array<glm::dvec3, 3> &localTriangle,
+    const glm::dmat4 &worldFromLocal, MeasurementTriangleCullMode cullMode) {
+  const glm::dmat3 localBasis(worldFromLocal);
+  const glm::dvec3 a = glm::dvec3(worldFromLocal * glm::dvec4(localTriangle[0], 1.0));
+  // Transform the edges without translation to retain small feature offsets
+  // when the occurrence is placed far from the origin.
+  const glm::dvec3 ab = localBasis * (localTriangle[1] - localTriangle[0]);
+  const glm::dvec3 ac = localBasis * (localTriangle[2] - localTriangle[0]);
+  const glm::dvec3 p = glm::cross(rayDirection, ac);
+  const double determinant = glm::dot(ab, p);
+  const double rayLength = glm::length(rayDirection);
+  const double tolerance = kMeasurementTolerance * glm::length(ab) *
+                           glm::length(ac) * rayLength;
+  if (!std::isfinite(determinant) || !std::isfinite(tolerance) ||
+      std::abs(determinant) <= tolerance ||
+      (cullMode == MeasurementTriangleCullMode::Back && determinant < 0.0) ||
+      (cullMode == MeasurementTriangleCullMode::Front && determinant > 0.0)) {
+    return std::nullopt;
+  }
+
+  const glm::dvec3 fromA = rayOrigin - a;
+  const glm::dvec3 q = glm::cross(fromA, ab);
+  const double u = glm::dot(fromA, p) / determinant;
+  const double v = glm::dot(rayDirection, q) / determinant;
+  const double t = glm::dot(ac, q) / determinant;
+  if (!(u >= -kMeasurementTolerance && v >= -kMeasurementTolerance &&
+        u + v <= 1.0 + kMeasurementTolerance && t >= 0.0)) {
+    return std::nullopt;
+  }
+
+  const double distance = t * rayLength;
+  const glm::dvec3 worldPosition = a + ab * u + ac * v;
+  if (!IsFinite(worldPosition) || !std::isfinite(distance)) {
+    return std::nullopt;
+  }
+  return MeasurementSurfaceHit{{a, a + ab, a + ac}, worldPosition, distance,
+                               {1.0 - u - v, u, v}};
+}
+
+std::optional<MeasurementProjectedPoint> ProjectMeasurementPoint(
+    const glm::dmat4 &viewProjection, glm::dvec2 viewportPixels,
+    glm::dvec3 worldPosition) {
+  if (!IsValidViewport(viewportPixels)) {
+    return std::nullopt;
+  }
+  return ProjectMeasurementClipPoint(viewProjection * glm::dvec4(worldPosition, 1.0),
+                                     viewportPixels);
+}
+
+std::optional<MeasurementSnapPoint> ResolveMeasurementSnap(
+    const MeasurementSurfaceHit &surface, MeasurementSnapKind kind,
+    const glm::dmat4 &viewProjection, glm::dvec2 viewportPixels,
+    glm::dvec2 cursorPixels, double radiusPixels,
+    const std::function<bool(glm::dvec3)> &isVisible) {
+  if (!IsValidViewport(viewportPixels) || !std::isfinite(radiusPixels) ||
+      radiusPixels < 0.0) {
+    return std::nullopt;
+  }
+
+  std::optional<MeasurementSnapPoint> best;
+  auto consider = [&](glm::dvec3 point) {
+    const auto candidate = MeasureSnapScreenDistance(
+        kind, point, viewProjection, viewportPixels, cursorPixels, radiusPixels);
+    if (candidate && (!best || candidate->screenDistancePixels < best->screenDistancePixels) &&
+        (!isVisible || isVisible(point))) {
+      best = candidate;
+    }
+  };
+
+  switch (kind) {
+  case MeasurementSnapKind::HitPoint:
+    consider(surface.worldPosition);
+    break;
+  case MeasurementSnapKind::FaceInterior:
+    if (surface.barycentric.x > kMeasurementTolerance &&
+        surface.barycentric.y > kMeasurementTolerance &&
+        surface.barycentric.z > kMeasurementTolerance) {
+      consider(surface.worldPosition);
+    }
+    break;
+  case MeasurementSnapKind::Vertex:
+    for (const glm::dvec3 corner : surface.triangle) {
+      consider(corner);
+    }
+    break;
+  case MeasurementSnapKind::Edge:
+  case MeasurementSnapKind::EdgeMidpoint:
+    for (size_t i = 0; i < surface.triangle.size(); ++i) {
+      const glm::dvec3 a = surface.triangle[i];
+      const glm::dvec3 b = surface.triangle[(i + 1u) % surface.triangle.size()];
+      if (kind == MeasurementSnapKind::EdgeMidpoint) {
+        consider(a + (b - a) * 0.5);
+      } else if (const auto closest = ClosestMeasurementEdgePoint(
+                     a, b, viewProjection, viewportPixels, cursorPixels)) {
+        consider(*closest);
+      }
+    }
+    break;
+  case MeasurementSnapKind::BoundsCorner:
+  case MeasurementSnapKind::BoundsCenter:
+    break;
+  }
+  return best;
+}
+
+std::optional<MeasurementSnapPoint> ResolveMeasurementBoundsSnap(
+    MeasurementSnapKind kind, glm::dvec3 min, glm::dvec3 max,
+    const glm::dmat4 &viewProjection, glm::dvec2 viewportPixels,
+    glm::dvec2 cursorPixels, double radiusPixels) {
+  if (!IsFinite(min) || !IsFinite(max) || min.x > max.x || min.y > max.y ||
+      min.z > max.z || !IsValidViewport(viewportPixels) || !std::isfinite(radiusPixels) ||
+      radiusPixels < 0.0) {
+    return std::nullopt;
+  }
+  if (kind == MeasurementSnapKind::BoundsCenter) {
+    const glm::dvec3 center{std::midpoint(min.x, max.x), std::midpoint(min.y, max.y),
+                            std::midpoint(min.z, max.z)};
+    return MeasureSnapScreenDistance(kind, center, viewProjection, viewportPixels,
+                                     cursorPixels, radiusPixels);
+  }
+  if (kind != MeasurementSnapKind::BoundsCorner) {
+    return std::nullopt;
+  }
+
+  std::optional<MeasurementSnapPoint> best;
+  for (const double x : {min.x, max.x}) {
+    for (const double y : {min.y, max.y}) {
+      for (const double z : {min.z, max.z}) {
+        const auto candidate = MeasureSnapScreenDistance(
+            kind, {x, y, z}, viewProjection, viewportPixels, cursorPixels, radiusPixels);
+        if (candidate && (!best || candidate->screenDistancePixels < best->screenDistancePixels)) {
+          best = candidate;
+        }
+      }
+    }
+  }
+  return best;
 }
 
 } // namespace container::renderer

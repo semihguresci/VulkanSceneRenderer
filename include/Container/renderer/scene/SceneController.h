@@ -68,6 +68,8 @@ struct SceneNodePickHit {
   bool hit{false};
 };
 
+struct MeasurementSurfaceHit;
+
 struct SceneNodeWorldBounds {
   bool valid{false};
   glm::vec3 min{0.0f};
@@ -399,6 +401,12 @@ class SceneController {
       bool sectionPlaneEnabled = false,
       glm::vec4 sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f},
       const container::gpu::SceneClipState& boxClip = {}) const;
+  [[nodiscard]] SceneNodePickHit pickMeasurementSurface(
+      const container::gpu::CameraData& cameraData, VkExtent2D viewportExtent,
+      double cursorX, double cursorY, bool sectionPlaneEnabled,
+      glm::vec4 sectionPlane, const container::gpu::SceneClipState& boxClip,
+      std::optional<uint32_t> visibleObjectIndex,
+      MeasurementSurfaceHit& surface) const;
   [[nodiscard]] uint32_t nodeIndexForObject(uint32_t objectIndex) const;
   [[nodiscard]] uint32_t canonicalNodeIndexForObject(uint32_t objectIndex) const;
   [[nodiscard]] SceneNodeWorldBounds nodeWorldBounds(uint32_t nodeIndex) const;
@@ -506,7 +514,9 @@ class SceneController {
       bool includeTransparent,
       bool sectionPlaneEnabled,
       glm::vec4 sectionPlane,
-      const container::gpu::SceneClipState& boxClip) const;
+      const container::gpu::SceneClipState& boxClip,
+      std::optional<uint32_t> visibleObjectIndex = {},
+      MeasurementSurfaceHit* measurementSurface = nullptr) const;
 
   std::shared_ptr<container::gpu::VulkanDevice>  device_;
   container::gpu::AllocationManager&             allocationManager_;

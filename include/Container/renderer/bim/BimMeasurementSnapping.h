@@ -2,7 +2,9 @@
 
 #include "Container/common/CommonMath.h"
 
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
@@ -62,5 +64,72 @@ struct BimBoundsSnapInput {
 
 [[nodiscard]] std::vector<BimSnapCandidate>
 BuildBimBoundsSnapCandidates(const BimBoundsSnapInput &bounds);
+
+enum class MeasurementSnapKind : uint32_t {
+  HitPoint,
+  Vertex,
+  Edge,
+  EdgeMidpoint,
+  FaceInterior,
+  BoundsCorner,
+  BoundsCenter,
+};
+
+enum class MeasurementTriangleCullMode {
+  None,
+  Back,
+  Front,
+};
+
+struct MeasurementSurfaceHit {
+  std::array<glm::dvec3, 3> triangle{};
+  glm::dvec3 worldPosition{0.0};
+  double distance{std::numeric_limits<double>::infinity()};
+  glm::dvec3 barycentric{0.0};
+};
+
+struct MeasurementSnapPoint {
+  MeasurementSnapKind kind{MeasurementSnapKind::HitPoint};
+  glm::dvec3 worldPosition{0.0};
+  double screenDistancePixels{0.0};
+};
+
+struct MeasurementProjectedPoint {
+  glm::dvec2 screenPixels{0.0};
+  double depth{0.0};
+};
+
+struct MeasurementPickRay {
+  glm::dvec3 origin{0.0};
+  glm::dvec3 direction{0.0};
+};
+
+[[nodiscard]] std::optional<MeasurementPickRay> MakeMeasurementPickRay(
+    const glm::dmat4 &inverseViewProjection, glm::dvec2 viewportPixels,
+    glm::dvec2 cursorPixels);
+
+[[nodiscard]] bool MeasurementRayMayReachSphere(
+    const MeasurementPickRay &ray, glm::vec4 worldSphere, double nearestDistance);
+
+[[nodiscard]] std::optional<MeasurementSurfaceHit> IntersectMeasurementTriangle(
+    glm::dvec3 rayOrigin, glm::dvec3 rayDirection,
+    const std::array<glm::dvec3, 3> &localTriangle,
+    const glm::dmat4 &worldFromLocal,
+    MeasurementTriangleCullMode cullMode = MeasurementTriangleCullMode::None);
+
+[[nodiscard]] std::optional<MeasurementProjectedPoint> ProjectMeasurementPoint(
+    const glm::dmat4 &viewProjection, glm::dvec2 viewportPixels,
+    glm::dvec3 worldPosition);
+
+[[nodiscard]] std::optional<MeasurementSnapPoint> ResolveMeasurementSnap(
+    const MeasurementSurfaceHit &surface, MeasurementSnapKind kind,
+    const glm::dmat4 &viewProjection, glm::dvec2 viewportPixels,
+    glm::dvec2 cursorPixels, double radiusPixels,
+    const std::function<bool(glm::dvec3)> &isVisible = {});
+
+[[nodiscard]] std::optional<MeasurementSnapPoint> ResolveMeasurementBoundsSnap(
+    MeasurementSnapKind kind, glm::dvec3 min, glm::dvec3 max,
+    const glm::dmat4 &viewProjection, glm::dvec2 viewportPixels,
+    glm::dvec2 cursorPixels, double radiusPixels);
 
 } // namespace container::renderer

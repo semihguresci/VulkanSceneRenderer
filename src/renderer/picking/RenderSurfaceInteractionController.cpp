@@ -35,6 +35,12 @@ bool escapePressed(const container::window::InputFrameSnapshot& input) {
   return input.keyPressed(GLFW_KEY_ESCAPE);
 }
 
+bool isTransformTool(container::ui::ViewportTool tool) {
+  return tool == container::ui::ViewportTool::Translate ||
+         tool == container::ui::ViewportTool::Rotate ||
+         tool == container::ui::ViewportTool::Scale;
+}
+
 float wheelSpeedScale(const container::window::InputFrameSnapshot& input) {
   if (anyControlKeyDown(input)) {
     return 0.25f;
@@ -200,6 +206,8 @@ void RenderSurfaceInteractionController::process(Context context) {
         context.setStatusMessage("Viewport gesture cancelled");
       }
     } else if (state_.tool != container::ui::ViewportTool::Select) {
+      if (state_.tool == container::ui::ViewportTool::Measure && context.cancelMeasurement)
+        context.cancelMeasurement();
       setTool(container::ui::ViewportTool::Select);
       if (context.setStatusMessage) {
         context.setStatusMessage("Viewport tool: Select");
@@ -290,6 +298,22 @@ void RenderSurfaceInteractionController::handleToolShortcuts(
     }
   };
 
+  const bool commandModifier = anyControlKeyDown(input) || anyAltKeyDown(input) ||
+      input.keyDown(GLFW_KEY_LEFT_SUPER) || input.keyDown(GLFW_KEY_RIGHT_SUPER);
+  if (!commandModifier && input.keyPressed(GLFW_KEY_M)) {
+    if (state_.tool == container::ui::ViewportTool::Measure)
+      setToolWithStatus(container::ui::ViewportTool::Select, "Select");
+    else
+      setToolWithStatus(container::ui::ViewportTool::Measure, "Measure");
+    return;
+  }
+  if (state_.tool == container::ui::ViewportTool::Measure && !commandModifier &&
+      (input.keyPressed(GLFW_KEY_ENTER) || input.keyPressed(GLFW_KEY_KP_ENTER))) {
+    if (context.finishMeasurement && context.finishMeasurement())
+      setTool(container::ui::ViewportTool::Select);
+    return;
+  }
+
   if (input.keyPressed(GLFW_KEY_W)) {
     setToolWithStatus(container::ui::ViewportTool::Translate, "Move");
   } else if (input.keyPressed(GLFW_KEY_E)) {
@@ -298,7 +322,7 @@ void RenderSurfaceInteractionController::handleToolShortcuts(
     setToolWithStatus(container::ui::ViewportTool::Scale, "Scale");
   }
 
-  if (input.keyPressed(GLFW_KEY_L)) {
+  if (state_.tool != container::ui::ViewportTool::Measure && input.keyPressed(GLFW_KEY_L)) {
     setTransformSpace(state_.transformSpace ==
                               container::ui::TransformSpace::Local
                           ? container::ui::TransformSpace::World
@@ -325,10 +349,7 @@ void RenderSurfaceInteractionController::handleToolShortcuts(
   };
 
   // Modified editor shortcuts must not also change the active transform axis.
-  const bool commandModifier = input.keyDown(GLFW_KEY_LEFT_CONTROL) ||
-      input.keyDown(GLFW_KEY_RIGHT_CONTROL) || input.keyDown(GLFW_KEY_LEFT_SUPER) ||
-      input.keyDown(GLFW_KEY_RIGHT_SUPER);
-  if (state_.tool != container::ui::ViewportTool::Select && !commandModifier) {
+  if (isTransformTool(state_.tool) && !commandModifier) {
     if (input.keyPressed(GLFW_KEY_X)) {
       toggleAxisWithStatus(container::ui::TransformAxis::X, "X");
     } else if (input.keyPressed(GLFW_KEY_Y)) {
@@ -388,7 +409,7 @@ void RenderSurfaceInteractionController::handleLookOwnership(
   }
 
   if (input.mouseButtonPressed(GLFW_MOUSE_BUTTON_LEFT) &&
-      state_.tool != container::ui::ViewportTool::Select &&
+      isTransformTool(state_.tool) &&
       context.hasSelection &&
       context.transformSelectedByDrag &&
       context.pickTransformGizmoAxisAtCursor) {
@@ -481,7 +502,7 @@ void RenderSurfaceInteractionController::handleViewportActions(
   state_.hoverTransformAxis = container::ui::TransformAxis::Free;
   if (state_.gesture == container::ui::ViewportGesture::None &&
       !anyPointerButtonDown(input) &&
-      state_.tool != container::ui::ViewportTool::Select &&
+      isTransformTool(state_.tool) &&
       context.hasSelection &&
       context.pickTransformGizmoAxisAtCursor) {
     if (const auto pickedAxis = context.pickTransformGizmoAxisAtCursor(
@@ -495,6 +516,16 @@ void RenderSurfaceInteractionController::handleViewportActions(
       state_.tool == container::ui::ViewportTool::Select &&
       !anyAltKeyDown(input) && context.selectAtCursor) {
     context.selectAtCursor(input.framebufferCursorX, input.framebufferCursorY);
+  } else if (input.mouseButtonPressed(GLFW_MOUSE_BUTTON_LEFT) &&
+             state_.tool == container::ui::ViewportTool::Measure &&
+             state_.gesture == container::ui::ViewportGesture::None &&
+             !anyAltKeyDown(input) && context.selectAtCursor) {
+    const auto press = std::ranges::find_if(input.leftButtonMotions,
+        [](const auto& motion) { return motion.pressed; });
+    if (press != input.leftButtonMotions.end())
+      context.selectAtCursor(press->pressX, press->pressY);
+    else
+      context.selectAtCursor(input.framebufferCursorX, input.framebufferCursorY);
   }
 
   if (state_.gesture == container::ui::ViewportGesture::None &&

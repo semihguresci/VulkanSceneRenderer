@@ -51,6 +51,8 @@ class RenderSurfaceInteractionController {
     std::function<void(std::string)> setStatusMessage{};
     std::function<void()> onCullingUnfrozen{};
     TransformGestureCallbacks transformGestureCallbacks{};
+    std::function<void()> cancelMeasurement{};
+    std::function<bool()> finishMeasurement{};
   };
 
   void process(Context context);

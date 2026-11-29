@@ -748,7 +748,8 @@ bool RendererFrontend::applyLightGizmoControls(container::ui::ViewportTool tool,
     if(edited.type==EditableLightType::Area) edited.areaHalfSize=glm::max(edited.areaHalfSize*factor,glm::vec2(.001f));
     break;
   }
-  case container::ui::ViewportTool::Select:return false;
+  case container::ui::ViewportTool::Select:
+  case container::ui::ViewportTool::Measure:return false;
   }
   auto patch=LightEditPatchFrom(lightEditGesture_->start,edited);
   if(!patch.fields && (!lightEditGesture_->history || !lightEditGesture_->history->command)) return false;
