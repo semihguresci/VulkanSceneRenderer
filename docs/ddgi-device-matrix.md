@@ -84,9 +84,9 @@ and capture adapter matches. Keep the other files alongside it.
   and the result latency must fit within the settling interval. Timing captures
   require validation off.
 
-The startup probe and timing sweep decode each PNG and check its capture
-sidecar against the telemetry before accepting the sample. Their reports retain
-the paths and SHA-256 hashes of both files.
+The startup probe, native runtime sequences, and timing sweep decode each PNG
+and check its capture sidecar against the telemetry before accepting the
+sample. The matrix retains the paths and SHA-256 hashes of both files.
 
 A test with skipped cases carries those cases and their reasons. Mixed coverage
 is marked `partial`. If native DDGI is unavailable, Forward and Deferred must
