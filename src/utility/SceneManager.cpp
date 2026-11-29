@@ -40,6 +40,7 @@
 #include "Container/utility/GltfSceneInstancing.h"
 #include "Container/utility/GltfSourceMaterialExport.h"
 #include "Container/utility/SceneManager.h"
+#include "Container/renderer/lighting/LightLinkingGltf.h"
 #include "Container/utility/SourceMaterialMapping.h"
 #include "Container/utility/SourcePrimitiveMapping.h"
 #include "Container/renderer/temporal/TemporalMaterialRevision.h"
@@ -108,6 +109,7 @@ container::geometry::GltfLoadResult prepareSceneGltfAsset(
   options.retainEncodedImages = true;
   auto result = container::geometry::gltf::LoadModelWithSource(
       container::util::pathToUtf8(path), options);
+  (void)container::renderer::readGltfLightReceiverCollections(result.gltfModel, path);
   (void)container::geometry::gltf::ParseMaterialVariants(result.gltfModel, options.stop);
   (void)BuildGltfSceneCatalog(result.gltfModel, {}, options.stop);
   container::util::checkModelImportCancellation(options.stop);
@@ -2035,6 +2037,13 @@ bool SceneManager::reloadModel(
             config_.experimentalGltfLinkedAssets, false, experimental, deviceWrapper_->opacityMicromapsEnabled());
         prepared = &*locallyPrepared;
         incomingTextures = nullptr;
+      } else {
+        // A caller can supply a detached model without using prepareGltfModel.
+        // Reject malformed linking before the existing commit callback runs.
+        auto resolvedPath = container::util::pathFromUtf8(path);
+        if (resolvedPath.is_relative() && !std::filesystem::exists(resolvedPath))
+          resolvedPath = resolveSceneAssetPath(path);
+        (void)container::renderer::readGltfLightReceiverCollections(prepared->gltfModel, resolvedPath);
       }
       incomingSamplerKeys = container::material::CollectGltfMaterialSamplerKeys(prepared->gltfModel);
       (void)container::geometry::gltf::ParseMaterialVariants(prepared->gltfModel);
@@ -3782,6 +3791,7 @@ AuthoredSceneLights SceneManager::evaluateAuthoredSceneLights(
   }
   for (const auto& [nodeIndex, sceneLocalTransform] : lightNodes) {
         const auto& node = gltfModel_.nodes[size_t(nodeIndex)];
+        const auto receiverCollection = container::renderer::readGltfEmitterReceiverCollection(node);
 
         using namespace container::geometry::gltf;
         bool authoredIes = false;
@@ -3795,6 +3805,7 @@ AuthoredSceneLights SceneManager::evaluateAuthoredSceneLights(
             light.directionInnerCos = glm::vec4(gltfDirectionalLightDirection(sceneLocalTransform), 1.0f);
             light.iesTangent = glm::vec4(gltfAreaLightTangent(sceneLocalTransform), 1.0f);
             light.iesProfileAddress = residentProfile->address;
+            light.receiverCollection = receiverCollection;
             result.points.push_back(light);
             result.pointBindings.push_back({nodeIndex, kGltfIesExtension});
             authoredIes = true;
@@ -3805,9 +3816,10 @@ AuthoredSceneLights SceneManager::evaluateAuthoredSceneLights(
             node.light < static_cast<int>(gltfModel_.lights.size())) {
           const tinygltf::Light& lightDefinition =
               gltfModel_.lights[static_cast<size_t>(node.light)];
-          if (const std::optional<container::gpu::AreaLightData> areaLight =
+          if (auto areaLight =
                   makeGltfAreaLightData(lightDefinition, sceneLocalTransform,
                                         config_.importScale)) {
+            areaLight->receiverCollection = receiverCollection;
             result.areas.push_back(*areaLight);
             result.areaBindings.push_back({nodeIndex, {}});
           } else if (lightDefinition.type == "point") {
@@ -3822,6 +3834,7 @@ AuthoredSceneLights SceneManager::evaluateAuthoredSceneLights(
             pointLight.colorIntensity =
                 glm::vec4(pointLightColorOrDefault(lightDefinition),
                           pointLightIntensityOrDefault(lightDefinition));
+            pointLight.receiverCollection = receiverCollection;
             result.points.push_back(pointLight);
             result.pointBindings.push_back({nodeIndex, {}});
           } else if (lightDefinition.type == "directional") {
@@ -3832,6 +3845,7 @@ AuthoredSceneLights SceneManager::evaluateAuthoredSceneLights(
             directionalLight.colorIntensity =
                 glm::vec4(pointLightColorOrDefault(lightDefinition),
                           pointLightIntensityOrDefault(lightDefinition));
+            directionalLight.receiverCollection = receiverCollection;
             result.directionals.push_back(directionalLight);
             result.directionalBindings.push_back({nodeIndex, {}});
           } else if (lightDefinition.type == "spot") {
@@ -3855,6 +3869,7 @@ AuthoredSceneLights SceneManager::evaluateAuthoredSceneLights(
                 glm::vec4(sceneLocalDirection, innerCos);
             spotLight.coneOuterCosType =
                 glm::vec4(outerCos, container::gpu::kLightTypeSpot, 0.0f, 0.0f);
+            spotLight.receiverCollection = receiverCollection;
             result.points.push_back(spotLight);
             result.pointBindings.push_back({nodeIndex, {}});
           }
@@ -3881,9 +3896,10 @@ AuthoredSceneLights SceneManager::evaluateAuthoredSceneLights(
 
           const tinygltf::Light areaDefinition =
               areaLightDefinitionFromValue(*areaLightValue);
-          if (const std::optional<container::gpu::AreaLightData> areaLight =
+          if (auto areaLight =
                   makeGltfAreaLightData(areaDefinition, sceneLocalTransform,
                                         config_.importScale)) {
+            areaLight->receiverCollection = receiverCollection;
             result.areas.push_back(*areaLight);
             result.areaBindings.push_back({nodeIndex, extensionName});
           }

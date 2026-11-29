@@ -400,7 +400,8 @@ struct PointLightData {
   // IES C0 tangent in world space, with .w set only for a resident profile.
   alignas(16) glm::vec4 iesTangent{0.0f};
   uint64_t iesProfileAddress{};
-  std::array<uint32_t, 2> iesPadding{};
+  uint32_t receiverCollection{};
+  uint32_t receiverPadding{};
 };
 
 struct AreaLightData {
@@ -415,6 +416,8 @@ struct AreaLightData {
   alignas(16) glm::vec4 tangentHalfSize{1.0f, 0.0f, 0.0f, 0.5f};
   // bitangentHalfSize.w stores rectangle half-height or disk radius.
   alignas(16) glm::vec4 bitangentHalfSize{0.0f, 1.0f, 0.0f, 0.5f};
+  alignas(16) uint32_t receiverCollection{};
+  std::array<uint32_t, 3> receiverPadding{};
 };
 
 inline constexpr uint32_t kExposureModeManual = 0u;
@@ -486,6 +489,9 @@ struct LightingData {
   alignas(16) glm::vec4 aerialGeometry{0.0f};
   alignas(16) glm::vec4 aerialDensity{0.0f};
   alignas(16) renderer::AtmosphereLut atmosphereLut{};
+  alignas(16) uint64_t lightReceiverLinks{};
+  uint32_t directionalReceiverCollection{};
+  uint32_t lightReceiverLinksReady{};
 };
 
 struct TileLightGrid {
@@ -705,9 +711,9 @@ static_assert(offsetof(PointLightData, coneOuterCosType) == 48,
               "PointLightData.coneOuterCosType offset");
 static_assert(offsetof(PointLightData, iesTangent) == 64 &&
               offsetof(PointLightData, iesProfileAddress) == 80 &&
-              offsetof(PointLightData, iesPadding) == 88);
+              offsetof(PointLightData, receiverCollection) == 88);
 
-static_assert(sizeof(AreaLightData) == 80,
+static_assert(sizeof(AreaLightData) == 96,
               "AreaLightData size mismatch with shader AreaLightData.");
 static_assert(alignof(AreaLightData) == 16,
               "AreaLightData must be 16-byte aligned.");
@@ -721,8 +727,9 @@ static_assert(offsetof(AreaLightData, tangentHalfSize) == 48,
               "AreaLightData.tangentHalfSize offset");
 static_assert(offsetof(AreaLightData, bitangentHalfSize) == 64,
               "AreaLightData.bitangentHalfSize offset");
+static_assert(offsetof(AreaLightData, receiverCollection) == 80);
 
-static_assert(sizeof(LightingData) == 2224,
+static_assert(sizeof(LightingData) == 2240,
               "LightingData size mismatch with shaders/lighting_structs.slang "
               "LightingBuffer. Update shader layout in lockstep.");
 static_assert(alignof(LightingData) == 16,
@@ -762,6 +769,9 @@ static_assert(offsetof(LightingData, environmentSunRadiance) == 128);
 static_assert(offsetof(LightingData, aerialGeometry) == 144);
 static_assert(offsetof(LightingData, aerialDensity) == 160);
 static_assert(offsetof(LightingData, atmosphereLut) == 176);
+static_assert(offsetof(LightingData, lightReceiverLinks) == 2224);
+static_assert(offsetof(LightingData, directionalReceiverCollection) == 2232);
+static_assert(offsetof(LightingData, lightReceiverLinksReady) == 2236);
 static_assert(sizeof(ShadowCascadeData) == 80,
               "ShadowCascadeData size mismatch with shader ShadowCascadeData.");
 static_assert(alignof(ShadowCascadeData) == 16,

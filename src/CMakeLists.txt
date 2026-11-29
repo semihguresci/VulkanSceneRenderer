@@ -44,6 +44,7 @@ target_link_libraries(VulkanSceneRenderer_bim_ui_support PUBLIC
 add_library(VulkanSceneRenderer_light_edit_support
     renderer/lighting/EditableLight.cpp
     renderer/lighting/LightEditReceipt.cpp
+    renderer/lighting/LightLinking.cpp
 )
 target_compile_features(VulkanSceneRenderer_light_edit_support PUBLIC cxx_std_23)
 target_include_directories(VulkanSceneRenderer_light_edit_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
@@ -97,6 +98,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontendRetirement.cpp
     renderer/core/RendererFrontendMerge.cpp
     renderer/core/RendererFrontendLights.cpp
+    renderer/core/RendererFrontendLightLinking.cpp
     renderer/core/RendererFrontendMaterials.cpp
     renderer/core/RendererFrontendAnimation.cpp
     renderer/core/RendererFrontendInteractivity.cpp
@@ -342,6 +344,7 @@ target_link_libraries(VulkanSceneRenderer_renderer PRIVATE
     VulkanSceneRenderer_robotics_scene VulkanSceneRenderer_robotics_sensors
     VulkanSceneRenderer_robotics_twin)
 add_subdirectory(utility)
+target_sources(VulkanSceneRenderer_scene PRIVATE renderer/lighting/LightLinkingGltf.cpp)
 add_subdirectory(ecs)
 
 # One TinyEXR implementation shared by environment loading and volume export.

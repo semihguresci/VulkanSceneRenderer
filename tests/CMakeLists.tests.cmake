@@ -1571,6 +1571,26 @@ set_tests_properties(gltf_ies_gpu_regression PROPERTIES
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 650
     LABELS "requires-vulkan;requires-display;gltf;lighting;visual-regression")
 
+set(light_linking_validation_args)
+if(VK_KHRONOS_VALIDATION_JSON)
+    list(APPEND light_linking_validation_args --validation-manifest "${VK_KHRONOS_VALIDATION_JSON}")
+endif()
+add_test(NAME light_linking_raster_gpu_regression
+    COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/light_linking_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>" --output "${TEST_RESULTS_DIR}/light-linking-raster"
+            --technique deferred-raster --technique forward-raster --managed-output ${light_linking_validation_args})
+set_tests_properties(light_linking_raster_gpu_regression PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 900
+    LABELS "requires-vulkan;requires-display;lighting;visual-regression")
+
+add_test(NAME light_linking_reference_gpu_regression
+    COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/light_linking_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>" --output "${TEST_RESULTS_DIR}/light-linking-reference"
+            --technique path-tracing --technique ray-tracing --managed-output ${light_linking_validation_args})
+set_tests_properties(light_linking_reference_gpu_regression PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 1800
+    LABELS "requires-vulkan;requires-display;ray-query;ray-tracing-pipeline;lighting;visual-regression")
+
 add_custom_test(volumetric_fog_settings_tests
     ${TEST_RENDERER_DIR}/effects/volumetric_fog_settings_tests.cpp "" ${TEST_RESULTS_DIR}
     Dep_VulkanCore)

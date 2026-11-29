@@ -26,12 +26,14 @@
 [[vk::binding(20, 0)]] SamplerComparisonState gLocalShadowSampler;
 [[vk::binding(21, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gMaterialLayersTexture;
 [[vk::binding(22, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gMaterialSheenTexture;
+[[vk::binding(27, 0)]] DEFERRED_GBUFFER_TEXTURE(uint) gReceiverIds;
 // Bindings 7-9 remain reserved for directional shadow inputs.
 
 // Set 1: tile resources.
 [[vk::binding(0, 1)]] StructuredBuffer<PointLightData> uLights;
 [[vk::binding(1, 1)]] StructuredBuffer<TileLightGrid> uTileGrid;
 [[vk::binding(2, 1)]] StructuredBuffer<uint> uLightIndexList;
+[[vk::binding(3, 1)]] ConstantBuffer<LightingBuffer> uLighting;
 [[vk::binding(3, 2)]] StructuredBuffer<GpuMaterial> uMaterials;
 
 [[vk::push_constant]]
@@ -180,12 +182,16 @@ float4 fragMain(VSOutput input DEFERRED_GBUFFER_SAMPLE_INPUT) : SV_Target0
         saturate(layerTerms.transmissionFactor * (1.0 - metallic));
 
     float3 totalLighting = 0.0.xxx;
+    uint receiverKey = uLighting.lightReceiverLinksReady != 0u
+        ? DEFERRED_GBUFFER_LOAD(gReceiverIds, pixelCoord) : 0u;
 
     for (uint i = 0; i < lightCount; ++i)
     {
         uint lightIdx = uLightIndexList[tile.offset + i];
         PointLightData light = uLights[lightIdx];
-        if (!PointLightHasRenderableIntensity(light))
+        if (!PointLightHasRenderableIntensity(light) ||
+            !LightAffectsReceiver(uLighting.lightReceiverLinks, uLighting.lightReceiverLinksReady,
+                                  light.receiverCollection, receiverKey))
         {
             continue;
         }

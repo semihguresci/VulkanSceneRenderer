@@ -81,6 +81,7 @@
 #include "Container/renderer/forward/ForwardRasterPipelineBridge.h"
 #include "Container/renderer/lighting/EnvironmentManager.h"
 #include "Container/renderer/lighting/LightingManager.h"
+#include "Container/renderer/lighting/LightLinkingGltf.h"
 #include "Container/renderer/picking/RenderSurfaceInteractionController.h"
 #include "Container/renderer/picking/DepthReadback.h"
 #include "Container/renderer/pipeline/GraphicsPipelineBuilder.h"
@@ -1564,6 +1565,12 @@ void RendererFrontend::initialize() {
   sceneState_.indexType = subs_.sceneManager->indexType();
   activePrimaryModelPath_ = svc_.config.modelPath;
   activePrimaryImportScale_ = svc_.config.importScale;
+  if (!activePrimaryModelPath_.empty()) {
+    lightReceiverCollections_ = readGltfLightReceiverCollections(
+        std::as_const(*subs_.sceneManager).animationSource(),
+        subs_.sceneManager->loadedPrimarySourcePath());
+    onLightReceiverCollectionsChanged();
+  }
 
   if (!svc_.config.bimModelPath.empty()) {
     subs_.bimManager = std::make_unique<BimManager>(
@@ -2508,6 +2515,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   glm::vec4 plane{};
   const bool planeEnabled = effectiveSectionPlaneEquation(plane);
   hashClip(planeEnabled);
+  hashClip(lightReceiverCollectionRevision_);
   if (planeEnabled)
     hashClip(plane);
   const auto boxClip = effectiveSceneBoxClip();
@@ -2527,7 +2535,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     hashClip(ray.debugLayer);
   }
   if (temporalClipRevision_ && *temporalClipRevision_ != clipRevision)
-    temporal.reset("section coverage or ray shadow controls changed");
+    temporal.reset("section coverage, shadows, or light receiver membership changed");
   temporalClipRevision_ = clipRevision;
   container::temporal::validateSettings(
       temporal.settings(), static_cast<uint32_t>(msaaSampleCount_));
@@ -2648,8 +2656,12 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
 
   if(!frameTemporalSettings.enabled && gpuHierarchyPrepared_)
     uploadPreparedObjectData(imageIndex,subs_.sceneController->objectData());
+  prepareLightReceiverLinks(imageIndex);
   if (subs_.lightingManager && subs_.cameraController) {
     subs_.lightingManager->updateLightingDataForActiveCamera();
+    auto& lightData = subs_.lightingManager->lightingData();
+    lightData.lightReceiverLinks = lightReceiverFrameAddress_;
+    lightData.lightReceiverLinksReady = lightReceiverFrameAddress_ != 0;
     applyLightingOverrides();
   }
 
@@ -6057,6 +6069,8 @@ bool RendererFrontend::reloadSceneModel(const std::string &path,
 
     activePrimaryModelPath_.clear();
     activePrimaryImportScale_ = 1.0f;
+    lightReceiverCollections_.clear();
+    onLightReceiverCollectionsChanged();
     activeAuxiliaryModelPath_ = path;
     activeAuxiliaryImportScale_ = importScale;
     refreshSceneState(true);
@@ -6077,6 +6091,9 @@ bool RendererFrontend::reloadSceneModel(const std::string &path,
   if (result) {
     activePrimaryModelPath_ = path;
     activePrimaryImportScale_ = importScale;
+    lightReceiverCollections_ = readGltfLightReceiverCollections(
+        std::as_const(*subs_.sceneManager).animationSource(), subs_.sceneManager->loadedPrimarySourcePath());
+    onLightReceiverCollectionsChanged();
     activeAuxiliaryModelPath_.clear();
     activeAuxiliaryImportScale_ = 1.0f;
 
@@ -11051,6 +11068,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
   p.services.telemetry = subs_.rendererTelemetry.get();
   p.services.gpuProfiler = subs_.renderPassGpuProfiler.get();
   p.services.lightingManager = subs_.lightingManager.get();
+  p.services.lightReceiverLinksActive = lightReceiverFrameAddress_ != 0;
   p.services.renderGraph = subs_.frameRecorder ? &subs_.frameRecorder->graph() : nullptr;
   p.services.rayShadowManager = subs_.rayShadowManager.get();
   p.services.ddgiManager = subs_.ddgiManager.get();

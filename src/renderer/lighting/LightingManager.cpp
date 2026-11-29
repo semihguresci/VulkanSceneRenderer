@@ -91,14 +91,17 @@ bool poseMatrix(const glm::mat4& a,const glm::mat4& b) noexcept {
 bool posePayload(const PointLightData& a,const PointLightData& b) noexcept {
   return poseVector(a.positionRadius,b.positionRadius) && poseVector(a.colorIntensity,b.colorIntensity) &&
       poseVector(a.directionInnerCos,b.directionInnerCos) && poseVector(a.coneOuterCosType,b.coneOuterCosType) &&
-      poseVector(a.iesTangent,b.iesTangent) && a.iesProfileAddress==b.iesProfileAddress;
+      poseVector(a.iesTangent,b.iesTangent) && a.iesProfileAddress==b.iesProfileAddress &&
+      a.receiverCollection==b.receiverCollection;
 }
 bool posePayload(const AreaLightData& a,const AreaLightData& b) noexcept {
   return poseVector(a.positionRange,b.positionRange) && poseVector(a.colorIntensity,b.colorIntensity) && poseVector(a.directionType,b.directionType) &&
-      poseVector(a.tangentHalfSize,b.tangentHalfSize) && poseVector(a.bitangentHalfSize,b.bitangentHalfSize);
+      poseVector(a.tangentHalfSize,b.tangentHalfSize) && poseVector(a.bitangentHalfSize,b.bitangentHalfSize) &&
+      a.receiverCollection==b.receiverCollection;
 }
 bool posePayload(const container::scene::AuthoredDirectionalLight& a,const container::scene::AuthoredDirectionalLight& b) noexcept {
-  return poseVector(a.direction,b.direction) && poseVector(a.colorIntensity,b.colorIntensity);
+  return poseVector(a.direction,b.direction) && poseVector(a.colorIntensity,b.colorIntensity) &&
+      a.receiverCollection==b.receiverCollection;
 }
 bool posePayload(const container::scene::AuthoredLightBinding& a,const container::scene::AuthoredLightBinding& b) noexcept {
   return a.sourceNode==b.sourceNode && a.extension==b.extension;
@@ -125,7 +128,7 @@ bool poseEditable(const std::optional<EditableLightEntity>& a,const std::optiona
       poseFloat(a->intensity,b->intensity) && poseFloat(a->range,b->range) && poseFloat(a->innerConeDegrees,b->innerConeDegrees) &&
       poseFloat(a->outerConeDegrees,b->outerConeDegrees) && poseVector(a->areaHalfSize,b->areaHalfSize) &&
       poseFloat(a->areaShape,b->areaShape) && a->iesProfileAddress==b->iesProfileAddress &&
-      a->selected==b->selected && a->editable==b->editable;
+      a->selected==b->selected && a->editable==b->editable && a->receiverCollection==b->receiverCollection;
 }
 bool poseData(const LightingData& a,const LightingData& b) noexcept {
   return poseVector(a.directionalDirection,b.directionalDirection) && poseVector(a.directionalColorIntensity,b.directionalColorIntensity) &&
@@ -140,7 +143,8 @@ bool poseData(const LightingData& a,const LightingData& b) noexcept {
       poseVector(a.environmentSunDirection,b.environmentSunDirection) &&
       poseVector(a.environmentSunRadiance,b.environmentSunRadiance) &&
       poseVector(a.aerialGeometry,b.aerialGeometry) &&
-      poseVector(a.aerialDensity,b.aerialDensity) && a.atmosphereLut == b.atmosphereLut;
+      poseVector(a.aerialDensity,b.aerialDensity) && a.atmosphereLut == b.atmosphereLut &&
+      a.directionalReceiverCollection==b.directionalReceiverCollection;
 }
 bool poseBounds(const container::scene::ModelBounds& a,const container::scene::ModelBounds& b) noexcept {
   return a.valid==b.valid && poseVector(a.min,b.min) && poseVector(a.max,b.max) && poseVector(a.center,b.center) &&
@@ -238,6 +242,7 @@ glm::vec3 rotateVector(const glm::vec3 &value, const glm::vec3 &axis,
 
 void writeTiledDescriptors(VkDevice device,
     VkDescriptorSet tileCullSet1_, VkDescriptorSet tileCullSet2_, VkDescriptorSet tiledDescriptorSet_,
+    const container::gpu::AllocatedBuffer& lightingUniform,
     const container::gpu::AllocatedBuffer& lightSsbo_,
     const container::gpu::AllocatedBuffer& tileGridSsbo_,
     const container::gpu::AllocatedBuffer& lightIndexListSsbo_,
@@ -246,6 +251,7 @@ void writeTiledDescriptors(VkDevice device,
   if (!capacity.available() || tileCullSet1_ == VK_NULL_HANDLE ||
       tileCullSet2_ == VK_NULL_HANDLE ||
       tiledDescriptorSet_ == VK_NULL_HANDLE ||
+      lightingUniform.buffer == VK_NULL_HANDLE ||
       lightSsbo_.buffer == VK_NULL_HANDLE ||
       tileGridSsbo_.buffer == VK_NULL_HANDLE ||
       lightIndexListSsbo_.buffer == VK_NULL_HANDLE ||
@@ -261,8 +267,9 @@ void writeTiledDescriptors(VkDevice device,
                                        capacity.lightIndexListBytes};
   VkDescriptorBufferInfo statsInfo{lightStatsBuffer_.buffer, 0,
                                    sizeof(uint32_t) * 4};
+  VkDescriptorBufferInfo lightingInfo{lightingUniform.buffer, 0, sizeof(LightingData)};
 
-  std::array<VkWriteDescriptorSet, 7> writes{};
+  std::array<VkWriteDescriptorSet, 8> writes{};
   writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
   writes[0].dstSet = tileCullSet1_;
   writes[0].dstBinding = 0;
@@ -311,6 +318,8 @@ void writeTiledDescriptors(VkDevice device,
   writes[6].descriptorCount = 1;
   writes[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
   writes[6].pBufferInfo = &indexListInfo;
+  writes[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, tiledDescriptorSet_, 3, 0, 1,
+               VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &lightingInfo};
 
   vkUpdateDescriptorSets(device,
                          static_cast<uint32_t>(writes.size()), writes.data(), 0,
@@ -1068,7 +1077,7 @@ void LightingManager::createTiledFrameDescriptors(LightingManager& target, uint3
   const uint32_t setsPerImage = msaaCull ? 5 : 4;
   const uint32_t depthSetsPerImage = msaaCull ? 2 : 1;
   const std::array<VkDescriptorPoolSize, 3> sizes{{
-      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, imageCount * depthSetsPerImage},
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, imageCount * (depthSetsPerImage + 1)},
       {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, imageCount * depthSetsPerImage},
       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, imageCount * 7}}};
   const std::array layouts{tileCullSet0Layout_, tileCullSet1Layout_, tileCullSet2Layout_,
@@ -1477,6 +1486,7 @@ bool LightingManager::applyAuthoredDirectionalLight(
       fallbackDirection);
   lightingData_.directionalDirection = glm::vec4(worldDirection, 0.0f);
   lightingData_.directionalColorIntensity = authoredLight.colorIntensity;
+  lightingData_.directionalReceiverCollection = authoredLight.receiverCollection;
   return true;
 }
 
@@ -1792,7 +1802,10 @@ void LightingManager::applyEditableLightOverrides(
           auto& light = pointLightsSsbo_[i];
           const auto& edited = *overrides[i];
           if (light.iesProfileAddress) {
-            if (edited.iesProfileAddress == light.iesProfileAddress) light.colorIntensity = edited.colorIntensity;
+            if (edited.iesProfileAddress == light.iesProfileAddress) {
+              light.colorIntensity = edited.colorIntensity;
+              light.receiverCollection = edited.receiverCollection;
+            }
           } else if (!edited.iesProfileAddress) {
             light = edited;
           }
@@ -2138,7 +2151,8 @@ void LightingManager::writeTiledResourceDescriptors(const LightingManager& targe
     return;
   for (size_t image = 0; image < target.tiledSets_.size(); ++image) {
     const auto& sets = target.tiledSets_[image];
-    writeTiledDescriptors(device_->device(), sets[1], sets[2], sets[3], target.pointLightBuffers_[image],
+    writeTiledDescriptors(device_->device(), sets[1], sets[2], sets[3], target.lightingBuffers_[image],
+        target.pointLightBuffers_[image],
         tileGridBuffers_[image], lightIndexListSsbo_, clusterReadbacks_[image].buffer, clusteredLightCapacity_);
   }
 }
@@ -2216,15 +2230,16 @@ void LightingManager::createTiledResources(
         {bindings.begin(), bindings.end()}, flags);
   }
 
-  // Tiled lighting fragment shader descriptor set (set 1 for the lighting
-  // pipeline): 3 SSBO bindings: light SSBO, tile grid, light index list.
+  // Tiled surface lighting shares the frame uniform used by ordinary lighting.
   {
-    const std::array<VkDescriptorSetLayoutBinding, 3> bindings = {{
+    const std::array<VkDescriptorSetLayoutBinding, 4> bindings = {{
         {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
          nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
          nullptr},
         {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
+         nullptr},
+        {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT,
          nullptr},
     }};
     const std::vector<VkDescriptorBindingFlags> flags(bindings.size(), 0);
@@ -2643,6 +2658,7 @@ std::optional<LightEditValues> LightingManager::lightOverrideValues(EditableLigh
     v.bitangent=normalizeOr(glm::vec3(data->bitangentHalfSize),normalizeOr(glm::cross(v.direction,v.tangent),glm::vec3(0,0,1)));
     v.areaHalfSize={std::max(data->tangentHalfSize.w,.001f),std::max(data->bitangentHalfSize.w,.001f)};
     v.areaShape=data->directionType.w>=container::gpu::kAreaLightTypeDisk-.5f?container::gpu::kAreaLightTypeDisk:container::gpu::kAreaLightTypeRectangle;
+    v.receiverCollection=data->receiverCollection;
   } else {
     const PointLightData* data{};
     if(id.source==EditableLightSource::Manual) {if(id.index<manualPointLights_.size()) data=&manualPointLights_[id.index];}
@@ -2654,6 +2670,7 @@ std::optional<LightEditValues> LightingManager::lightOverrideValues(EditableLigh
     v.direction=normalizeOr(glm::vec3(data->directionInnerCos),glm::vec3(0,-1,0));
     if(id.type==EditableLightType::Spot) {v.innerConeDegrees=glm::degrees(std::acos(std::clamp(data->directionInnerCos.w,-1.f,1.f)));
       v.outerConeDegrees=glm::degrees(std::acos(std::clamp(data->coneOuterCosType.x,-1.f,1.f)));}
+    v.receiverCollection=data->receiverCollection;
   }
   return v;
 }

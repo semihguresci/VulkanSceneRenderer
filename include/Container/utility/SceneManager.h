@@ -91,6 +91,7 @@ struct ModelBounds {
 struct AuthoredDirectionalLight {
   glm::vec4 direction{0.0f, 0.0f, -1.0f, 0.0f};
   glm::vec4 colorIntensity{1.0f, 1.0f, 1.0f, 1.0f};
+  uint32_t receiverCollection{};
 };
 
 // A node binding remains distinct when several nodes share one light resource.

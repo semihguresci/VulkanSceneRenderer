@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
@@ -29,6 +30,16 @@ constexpr RenderTechniqueId kDeferredRasterTechnique =
     RenderTechniqueId::DeferredRaster;
 constexpr RenderTechniqueId kForwardRasterTechnique =
     RenderTechniqueId::ForwardRaster;
+constexpr uint32_t kOpaqueReceiverIdBinding = 27;
+constexpr VkImageUsageFlags kOpaqueReceiverIdUsage =
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+
+void bindOpaqueReceiverIdView(VkDevice device, VkDescriptorSet set, VkImageView view) {
+  const VkDescriptorImageInfo image{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+      set, kOpaqueReceiverIdBinding, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &image};
+  vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+}
 
 constexpr std::array<std::string_view, 6> kForwardRasterSharedImageNames = {
     "depth-stencil", "depth-sampling-view", "scene-color", "pick-id",
@@ -254,7 +265,7 @@ FrameResourceManager::~FrameResourceManager() {
 // -----------------------------------------------------------------------
 void FrameResourceManager::createDescriptorSetLayouts() {
   if (lightingLayout_ == VK_NULL_HANDLE) {
-    std::array<VkDescriptorSetLayoutBinding, 27> b = {{
+    std::array<VkDescriptorSetLayoutBinding, 28> b = {{
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,  1,
          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_SAMPLER,          1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -287,6 +298,8 @@ void FrameResourceManager::createDescriptorSetLayouts() {
         {25, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // resolved contact depth
         {26, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // resolved contact normal
     }};
+    b[kOpaqueReceiverIdBinding] = {kOpaqueReceiverIdBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
+                                   VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     for (const auto binding : {0, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17, 21, 22, 23, 24})
       b[binding].stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
     const std::vector<VkDescriptorBindingFlags> flags(b.size(), 0);
@@ -508,7 +521,9 @@ void FrameResourceManager::create(
   deferredLightingMsaaPass_ =
       deferredLightingMsaaPass != VK_NULL_HANDLE &&
               supportsDeferredMsaaLighting(device_->physicalDevice(), formats_,
-                                           sampleCount_, sceneExtent_)
+                                           sampleCount_, sceneExtent_) &&
+              supportsSampledMsaaSceneColor(device_->physicalDevice(), formats_.pickId,
+                                            sampleCount_, sceneExtent_)
           ? deferredLightingMsaaPass
           : VK_NULL_HANDLE;
   pickIdMsaaUsage_ = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -533,7 +548,7 @@ void FrameResourceManager::create(
     std::array<VkDescriptorPoolSize, 3> sizes = {{
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, lightingSetCapacity * 3},
         {VK_DESCRIPTOR_TYPE_SAMPLER, lightingSetCapacity * 6},
-        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, lightingSetCapacity * 18},
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, lightingSetCapacity * 19},
     }};
     VkDescriptorPoolCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     ci.maxSets       = lightingSetCapacity;
@@ -636,6 +651,8 @@ void FrameResourceManager::create(
     f.materialLayers = createAttachment(formats_.materialLayers,
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                    VK_IMAGE_ASPECT_COLOR_BIT);
+    f.opaqueReceiverIds = createAttachment(formats_.pickId, kOpaqueReceiverIdUsage, VK_IMAGE_ASPECT_COLOR_BIT);
+    bindOpaqueReceiverIdView(dev, f.lightingDescriptorSet, f.opaqueReceiverIds.view);
     f.materialSheen = createAttachment(formats_.materialSheen,
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                    VK_IMAGE_ASPECT_COLOR_BIT);
@@ -933,10 +950,12 @@ void FrameResourceManager::create(
       fallbackLocalShadowAtlas_.image == VK_NULL_HANDLE ||
       fallbackLocalShadowAtlas_.format != formats_.depthStencil;
   try {
-    if (frames_.front().depthSamplingViewMsaa != VK_NULL_HANDLE) {
+    if (deferredLightingMsaaPass_ && frames_.front().depthSamplingViewMsaa != VK_NULL_HANDLE) {
       const auto lightingMsaaSets = allocSets(lightingPool_, lightingLayout_, n);
-      for (uint32_t i = 0; i < n; ++i)
+      for (uint32_t i = 0; i < n; ++i) {
         frames_[i].lightingMsaaDescriptorSet = lightingMsaaSets[i];
+        bindOpaqueReceiverIdView(dev, lightingMsaaSets[i], frames_[i].pickIdMsaa.view);
+      }
     }
     ensureFallbackShadowResources();
     ensureFallbackLocalShadowResources();
@@ -989,6 +1008,7 @@ void FrameResourceManager::destroy() {
     destroyAttachment(f.specularMsaa);
     destroyAttachment(f.pickId);
     destroyAttachment(f.pickIdMsaa);
+    destroyAttachment(f.opaqueReceiverIds);
     destroyAttachment(f.materialLayers);
     destroyAttachment(f.materialLayersMsaa);
     destroyAttachment(f.materialSheen);
@@ -1018,6 +1038,7 @@ void FrameResourceManager::destroy() {
     allocationMgr_->destroyBuffer(f.linearCaptureFallback);
     allocationMgr_->destroyBuffer(f.oitCounterBuffer);
     allocationMgr_->destroyBuffer(f.oitMetadataBuffer);
+    allocationMgr_->destroyBuffer(f.lightReceiverLinks);
 
     f.lightingDescriptorSet    = VK_NULL_HANDLE;
     f.postProcessDescriptorSet = VK_NULL_HANDLE;
@@ -1101,6 +1122,86 @@ const FrameResources* FrameResourceManager::frame(uint32_t imageIndex) const {
 
 FrameResources* FrameResourceManager::frame(uint32_t imageIndex) {
   return imageIndex < frames_.size() ? &frames_[imageIndex] : nullptr;
+}
+
+VkDeviceAddress FrameResourceManager::publishLightReceiverLinks(
+    uint32_t imageIndex, uint64_t generation, std::span<const uint32_t> words) {
+  auto* slot = frame(imageIndex);
+  if (!slot || words.empty()) return 0;
+  if (slot->lightReceiverLinksGeneration == generation && slot->lightReceiverLinksAddress)
+    return slot->lightReceiverLinksAddress;
+
+  const VkDeviceSize bytes = words.size_bytes();
+  auto* target = &slot->lightReceiverLinks;
+  container::gpu::AllocatedBuffer replacement{};
+  if (bytes > slot->lightReceiverLinksCapacity) {
+    const auto families = device_->asyncComputeSharingFamilies();
+    replacement = allocationMgr_->createBuffer(bytes,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+        families.empty() ? VK_SHARING_MODE_EXCLUSIVE : VK_SHARING_MODE_CONCURRENT, families);
+    target = &replacement;
+  }
+  try {
+    if (!target->allocation_info.pMappedData)
+      throw std::runtime_error("The light receiver table has no mapped buffer");
+    const VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, target->buffer};
+    const auto address = vkGetBufferDeviceAddress(device_->device(), &info);
+    if (!address)
+      throw std::runtime_error("The light receiver table has no device address");
+    std::memcpy(target->allocation_info.pMappedData, words.data(), words.size_bytes());
+    if (vmaFlushAllocation(allocationMgr_->memoryManager()->allocator(), target->allocation, 0, bytes) != VK_SUCCESS)
+      throw std::runtime_error("Could not publish the light receiver table");
+    if (replacement.buffer) {
+      allocationMgr_->destroyBuffer(slot->lightReceiverLinks);
+      slot->lightReceiverLinks = replacement;
+      slot->lightReceiverLinksCapacity = bytes;
+    }
+    slot->lightReceiverLinksAddress = address;
+    slot->lightReceiverLinksGeneration = generation;
+    return address;
+  } catch (...) {
+    allocationMgr_->destroyBuffer(replacement);
+    throw;
+  }
+}
+
+void copyOpaqueRasterIds(VkCommandBuffer command, VkImage pickIds, VkImage snapshot,
+                         VkExtent2D extent, VkPipelineStageFlags2 readStage) {
+  constexpr auto sampled = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  constexpr auto source = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+  constexpr auto destination = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+  constexpr auto copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+  const auto barrier = [](VkImage image, VkImageLayout oldLayout, VkImageLayout newLayout,
+                          VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+                          VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
+    return VkImageMemoryBarrier2{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = srcStage, .srcAccessMask = srcAccess,
+        .dstStageMask = dstStage, .dstAccessMask = dstAccess,
+        .oldLayout = oldLayout, .newLayout = newLayout,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+  };
+  const auto transition = [command](const std::array<VkImageMemoryBarrier2, 2>& barriers) {
+    const VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 2, .pImageMemoryBarriers = barriers.data()};
+    vkCmdPipelineBarrier2(command, &dependency);
+  };
+  transition({barrier(pickIds, sampled, source, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                      VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                      copy, VK_ACCESS_2_TRANSFER_READ_BIT),
+              barrier(snapshot, VK_IMAGE_LAYOUT_UNDEFINED, destination, VK_PIPELINE_STAGE_2_NONE,
+                      0, copy, VK_ACCESS_2_TRANSFER_WRITE_BIT)});
+  constexpr VkImageSubresourceLayers layer{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  const VkImageCopy region{layer, {}, layer, {}, {extent.width, extent.height, 1}};
+  vkCmdCopyImage(command, pickIds, source, snapshot, destination, 1, &region);
+  transition({barrier(pickIds, source, sampled, copy, VK_ACCESS_2_TRANSFER_READ_BIT,
+                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT),
+              barrier(snapshot, destination, sampled, copy, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      readStage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)});
 }
 
 // -----------------------------------------------------------------------
@@ -1619,7 +1720,7 @@ void FrameResourceManager::initializeFrameImages(
     for (VkImage image : {frame.albedo.image, frame.normal.image,
                           frame.material.image, frame.emissive.image,
                           frame.specular.image, frame.sceneColor.image,
-                          frame.pickId.image, frame.materialLayers.image,
+                          frame.pickId.image, frame.opaqueReceiverIds.image, frame.materialLayers.image,
                           frame.materialSheen.image}) {
       recordInitialTransition(image, VK_IMAGE_ASPECT_COLOR_BIT,
                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -1642,6 +1743,10 @@ void FrameResourceManager::initializeFrameImages(
                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                            0, 0, nullptr, 0, nullptr, 1, &shaderRead);
     }
+    if (frame.lightingMsaaDescriptorSet != VK_NULL_HANDLE)
+      recordInitialTransition(frame.pickIdMsaa.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     recordInitialTransition(frame.oitHeadPointers.image, VK_IMAGE_ASPECT_COLOR_BIT,
                             VK_IMAGE_LAYOUT_GENERAL,
                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
@@ -1800,6 +1905,7 @@ void FrameResourceManager::publishFrameResourceBindings() {
     bindSharedImage("scene-color", f.sceneColor,
               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+    bindImage("opaque-receiver-ids", f.opaqueReceiverIds, kOpaqueReceiverIdUsage);
     if ((sceneColorMsaaUsage_ & VK_IMAGE_USAGE_SAMPLED_BIT) != 0) {
       bindImageBinding(kForwardRasterTechnique,
                        forwardRasterImageKey(ForwardRasterImageId::SceneColorMsaa),

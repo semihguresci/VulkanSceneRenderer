@@ -2,6 +2,7 @@
 #include "RendererLightCachePublication.h"
 #include "RendererScenePublicationProof.h"
 
+#include <Container/renderer/bim/BimManager.h>
 #include <Container/renderer/effects/OpenVdbVolumeRenderer.h>
 #include <Container/renderer/lighting/DdgiManager.h>
 #include <Container/renderer/lighting/LightingManager.h>
@@ -12,6 +13,7 @@
 #include <Container/renderer/temporal/TemporalManager.h>
 #include <Container/renderer/temporal/TemporalCapture.h>
 #include <Container/utility/GuiManager.h>
+#include <Container/utility/Platform.h>
 #include <Container/utility/SceneManager.h>
 #include <Container/utility/SwapChainManager.h>
 #include <Container/utility/TransformScale.h>
@@ -23,6 +25,8 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace container::renderer {
@@ -41,7 +45,75 @@ std::string lightLabel(uint32_t fields) {
   if(fields==LightEditFieldBit(LightEditField::SpotCone)) return "Spot light beam";
   if(fields==LightEditFieldBit(LightEditField::AreaSize)) return "Area light size";
   if(fields==LightEditFieldBit(LightEditField::AreaShape)) return "Area light shape";
+  if(fields==LightEditFieldBit(LightEditField::ReceiverCollection)) return "Light receivers";
   return "Edit light";
+}
+
+std::string receiverBimDocument(const BimManager& bim) {
+  return container::util::pathToUtf8(bim.loadedSourcePath().lexically_normal());
+}
+
+std::optional<BimElementMetadataView> bimReceiverMetadata(
+    const BimManager& bim, std::string_view key) {
+  const bool byGuid = key.starts_with("guid:");
+  const auto matches = byGuid ? bim.objectIndicesForGuid(key.substr(5))
+      : key.starts_with("source:") ? bim.objectIndicesForSourceId(key.substr(7))
+      : std::span<const uint32_t>{};
+  std::optional<BimElementMetadataView> first;
+  for (const auto index : matches) {
+    const auto metadata = bim.metadataForObject(index);
+    if (!metadata || metadata->geometryKind != BimGeometryKind::Mesh)
+      continue;
+    if (byGuid)
+      return metadata;
+    // Several render objects can represent one semantic product. A source ID
+    // is ambiguous only when it resolves to separate semantic products.
+    if (first && first->productIdentityId != metadata->productIdentityId)
+      return std::nullopt;
+    if (!first)
+      first = metadata;
+  }
+  return first;
+}
+
+std::optional<LightReceiverMember> bimLightReceiver(
+    const BimManager& bim, const BimElementMetadataView& element,
+    const std::string& document) {
+  if (document.empty() || element.geometryKind != BimGeometryKind::Mesh)
+    return std::nullopt;
+  if (!element.guid.empty()) {
+    return LightReceiverMember{LightReceiverKind::BimElement, 0, document,
+                               "guid:" + std::string(element.guid)};
+  }
+  if (!element.sourceId.empty()) {
+    std::string key = "source:" + std::string(element.sourceId);
+    if (bimReceiverMetadata(bim, key))
+      return LightReceiverMember{LightReceiverKind::BimElement, 0, document, std::move(key)};
+  }
+  return std::nullopt;
+}
+
+std::string bimReceiverLabel(const BimElementMetadataView& element) {
+  if (!element.displayName.empty())
+    return lightMessage(element.displayName);
+  if (!element.type.empty())
+    return lightMessage(element.type);
+  return "BIM element";
+}
+
+std::string sceneReceiverLabel(const container::scene::SceneNode& node) {
+  return node.name.empty() ? "Scene node" : lightMessage(node.name);
+}
+
+std::string receiverCollectionName(std::string_view input, LightReceiverCollectionId id) {
+  const auto first = input.find_first_not_of(" \t\r\n");
+  if (first == std::string_view::npos)
+    return "Receiver collection " + std::to_string(id);
+  const auto last = input.find_last_not_of(" \t\r\n");
+  const auto name = input.substr(first, last - first + 1);
+  if (name.size() > 256 || std::ranges::any_of(name, [](unsigned char c) { return c < 0x20; }))
+    throw std::invalid_argument("Enter a receiver collection name of up to 256 bytes");
+  return std::string(name);
 }
 void requireEditableLinkedLight(const container::scene::SceneManager& scene,EditableLightId id) {
   if(id.source!=EditableLightSource::Imported) return;
@@ -149,6 +221,91 @@ void RendererFrontend::refreshLightEditInspector() {
     snapshot={};snapshot.reason=lightMessage(error.what());snapshot.error=lightMessage(lightEditError_);
     subs_.guiManager->setLightEditSnapshot(std::move(snapshot));
   }
+  refreshLightReceiverEditor();
+}
+
+void RendererFrontend::refreshLightReceiverEditor() {
+  auto& gui = *subs_.guiManager;
+  const auto* bim = subs_.bimManager.get();
+  const std::string document = bim && bim->hasScene() ? receiverBimDocument(*bim) : std::string{};
+  container::ui::LightReceiverEditorContext context{
+      .graphIdentity = sceneGraph_.identity(),
+      .hierarchyRevision = sceneGraph_.hierarchyRevision(),
+      .bimIdentity = bim ? bim->geometryAssetId().value() : 0,
+      .collectionRevision = lightReceiverCollectionRevision_,
+      .bimModelAvailable = !document.empty() && !bim->elementMetadata().empty()};
+  const auto& previous = gui.lightReceiverEditorContext();
+  const bool rowsChanged = previous.graphIdentity != context.graphIdentity ||
+      previous.hierarchyRevision != context.hierarchyRevision ||
+      previous.bimIdentity != context.bimIdentity ||
+      previous.collectionRevision != context.collectionRevision;
+
+  uint32_t nodeIndex = sceneState_.selectedMeshNode;
+  if (const auto* node = sceneGraph_.getNode(nodeIndex); node && !node->retired) {
+    // Imported primitives are synthesized children of the authored node.
+    if (const auto* owner = sceneGraph_.getNode(node->meshOwnerGraphNode);
+        node->sourceNodeIndex < 0 && owner && !owner->retired) {
+      nodeIndex = node->meshOwnerGraphNode;
+      node = owner;
+    }
+    if (node->sourceNodeIndex >= 0) {
+      context.selectedReceiver = LightReceiverMember{
+          LightReceiverKind::SourceNode, static_cast<uint32_t>(node->sourceNodeIndex)};
+    } else {
+      context.selectedReceiver = LightReceiverMember{LightReceiverKind::RuntimeNode, nodeIndex};
+      context.nodeIncarnation = sceneGraph_.nodeIncarnation(nodeIndex);
+    }
+    context.selectedReceiverLabel = sceneReceiverLabel(*node);
+  } else if (context.bimModelAvailable) {
+    if (const auto element = bim->metadataForObject(selectedBimObjectIndex_)) {
+      context.selectedReceiver = bimLightReceiver(*bim, *element, document);
+      context.selectedReceiverLabel = context.selectedReceiver
+          ? bimReceiverLabel(*element) : "Selection has no unique BIM receiver identity";
+    }
+  }
+
+  if (rowsChanged) {
+    std::unordered_map<uint32_t, const container::scene::SceneNode*> sources;
+    if (!lightReceiverCollections_.empty()) {
+      for (uint32_t i = 0; i < sceneGraph_.nodeCount(); ++i) {
+        const auto* node = sceneGraph_.getNode(i);
+        if (!node->retired && node->sourceNodeIndex >= 0)
+          sources.try_emplace(static_cast<uint32_t>(node->sourceNodeIndex), node);
+      }
+    }
+    std::vector<container::ui::LightReceiverCollectionRow> rows;
+    rows.reserve(lightReceiverCollections_.size());
+    for (const auto& collection : lightReceiverCollections_) {
+      auto& row = rows.emplace_back(collection.id, collection.name);
+      row.memberLabels.reserve(collection.members.size());
+      for (const auto& member : collection.members) {
+        if (member.kind == LightReceiverKind::BimElement) {
+          const bool sameDocument = context.bimModelAvailable && member.bimDocument == document;
+          if (sameDocument) {
+            if (const auto element = bimReceiverMetadata(*bim, member.bimElement)) {
+              row.memberLabels.push_back(bimReceiverLabel(*element));
+              continue;
+            }
+          }
+          row.memberLabels.push_back(lightMessage(member.bimElement) + " (unresolved)");
+          continue;
+        }
+        const container::scene::SceneNode* node = nullptr;
+        if (member.kind == LightReceiverKind::SourceNode) {
+          if (const auto found = sources.find(member.nodeIndex); found != sources.end())
+            node = found->second;
+        } else if (member.kind == LightReceiverKind::RuntimeNode) {
+          node = sceneGraph_.getNode(member.nodeIndex);
+        }
+        row.memberLabels.push_back(node && !node->retired ? sceneReceiverLabel(*node)
+                                                         : "Scene node (unresolved)");
+      }
+    }
+    gui.setLightReceiverEditorContext(std::move(context));
+    gui.setLightReceiverCollectionRows(std::move(rows));
+    return;
+  }
+  gui.setLightReceiverEditorContext(std::move(context));
 }
 
 bool RendererFrontend::publishLightEdit(LightEditPublication& publication) {
@@ -260,6 +417,16 @@ bool RendererFrontend::authorLightEditRequest(const LightEditRequest& request) {
   if(!request.patch.fields || (request.patch.fields&~kAllLightEditFields) ||
       (request.phase==LightEditPhase::Commit ? request.gesture!=0 : request.gesture==0))
     throw std::invalid_argument("The light edit intent is invalid");
+  if (request.patch.fields & LightEditFieldBit(LightEditField::ReceiverCollection)) {
+    if (request.phase != LightEditPhase::Commit ||
+        request.target.id.source == EditableLightSource::Generated)
+      throw std::invalid_argument("Assign receivers to an imported or manually added light");
+    const auto id = request.patch.values.receiverCollection;
+    if (id != kAllLightReceivers &&
+        std::ranges::find(lightReceiverCollections_, id, &LightReceiverCollection::id) ==
+            lightReceiverCollections_.end())
+      throw std::invalid_argument("The receiver collection is unavailable");
+  }
   if(subs_.sceneManager) requireEditableLinkedLight(*subs_.sceneManager,request.target.id);
   if(lightEditGesture_ && lightEditGesture_->cancelRequested) finishLightEditGesture(true);
   finishMaterialGesture();
@@ -345,10 +512,133 @@ void RendererFrontend::finishLightEditGesture(bool cancel) {
   lightEditGesture_.reset();lightEditError_.clear();
 }
 
+bool RendererFrontend::authorLightReceiverEdit(const container::ui::LightReceiverEditRequest& request) {
+  using Kind = container::ui::LightReceiverEditKind;
+  finishLightEditGesture();
+  finishMaterialGesture();
+  if (pendingSceneRetirement_ || sceneEditPublicationPending_)
+    publishSceneEdit();
+  ensureSceneEditHistory();
+  sceneEdits_->finishGesture();
+
+  const auto graphIdentity = sceneGraph_.identity();
+  const auto* bim = subs_.bimManager.get();
+  const auto bimIdentity = bim ? bim->geometryAssetId().value() : 0;
+  if (request.context.graphIdentity != graphIdentity ||
+      request.context.hierarchyRevision != sceneGraph_.hierarchyRevision() ||
+      request.context.bimIdentity != bimIdentity ||
+      request.context.collectionRevision != lightReceiverCollectionRevision_)
+    throw std::invalid_argument("The scene or receiver collections changed. Repeat the edit.");
+
+  const bool create = request.kind == Kind::Create;
+  const auto old = std::ranges::find(lightReceiverCollections_, request.collection,
+                                     &LightReceiverCollection::id);
+  if (!create && old == lightReceiverCollections_.end())
+    throw std::invalid_argument("Select a receiver collection");
+  LightReceiverCollection next;
+  if (create) {
+    LightReceiverCollectionId last = kAllLightReceivers;
+    for (const auto& collection : lightReceiverCollections_)
+      last = std::max(last, collection.id);
+    if (last == UINT32_MAX)
+      throw std::overflow_error("Receiver collection IDs are exhausted");
+    next.id = last + 1;
+  } else {
+    next = *old;
+  }
+
+  const char* historyLabel = "Edit receiver collection";
+  switch (request.kind) {
+  case Kind::Create:
+  case Kind::Rename:
+    next.name = receiverCollectionName(request.name, next.id);
+    historyLabel = create ? "Create receiver collection" : "Rename receiver collection";
+    break;
+  case Kind::AddSelection: {
+    if (!request.context.selectedReceiver)
+      throw std::invalid_argument("Select a scene node or BIM element");
+    const auto& receiver = *request.context.selectedReceiver;
+    if (receiver.kind == LightReceiverKind::RuntimeNode &&
+        (sceneGraph_.isNodeRetired(receiver.nodeIndex) ||
+         sceneGraph_.nodeIncarnation(receiver.nodeIndex) != request.context.nodeIncarnation))
+      throw std::invalid_argument("The selected receiver changed. Select it again.");
+    if (std::ranges::find(next.members, receiver) == next.members.end())
+      next.members.push_back(receiver);
+    historyLabel = "Add receiver";
+    break;
+  }
+  case Kind::AddBimModel:
+  case Kind::AddFilteredBim: {
+    const std::string document = bim && bim->hasScene() ? receiverBimDocument(*bim) : std::string{};
+    if (document.empty())
+      throw std::invalid_argument("Load a BIM model to add its elements");
+    std::unordered_set<std::string> existing;
+    for (const auto& member : next.members)
+      if (member.kind == LightReceiverKind::BimElement && member.bimDocument == document)
+        existing.insert(member.bimElement);
+    const auto filter = currentBimDrawFilter();
+    for (const auto element : bim->elementMetadata()) {
+      if (request.kind == Kind::AddFilteredBim &&
+          (!bim->objectMatchesFilter(element.objectIndex, filter) ||
+           !bimObjectVisibleByLayer(element.objectIndex)))
+        continue;
+      if (auto member = bimLightReceiver(*bim, element, document);
+          member && existing.insert(member->bimElement).second)
+        next.members.push_back(std::move(*member));
+    }
+    historyLabel = "Add BIM receivers";
+    break;
+  }
+  case Kind::RemoveMember:
+    if (request.memberIndex >= next.members.size())
+      throw std::invalid_argument("The receiver is no longer in this collection");
+    next.members.erase(next.members.begin() + request.memberIndex);
+    historyLabel = "Remove receiver";
+    break;
+  }
+  if (!create && next == *old)
+    return false;
+
+  const auto id = next.id;
+  auto stored = std::make_shared<LightReceiverCollection>(std::move(next));
+  const auto exchange = [this, stored, graphIdentity, create, id](bool applied) {
+    if (sceneGraph_.identity() != graphIdentity)
+      return false;
+    const auto current = std::ranges::find(lightReceiverCollections_, id, &LightReceiverCollection::id);
+    if (!create) {
+      if (current == lightReceiverCollections_.end())
+        return false;
+      std::swap(*current, *stored);
+    } else if (applied) {
+      if (current != lightReceiverCollections_.end())
+        return false;
+      lightReceiverCollections_.push_back(std::move(*stored));
+    } else {
+      if (current == lightReceiverCollections_.end())
+        return false;
+      *stored = std::move(*current);
+      lightReceiverCollections_.erase(current);
+    }
+    onLightReceiverCollectionsChanged();
+    lightEditError_.clear();
+    return true;
+  };
+  container::util::EditHistory::Command history{historyLabel,
+      [exchange] { return exchange(false); }, [exchange] { return exchange(true); }};
+  if (!history.redo())
+    return false;
+  if (!sceneEdits_->recordAppliedPublished(std::move(history))) {
+    static_cast<void>(exchange(false));
+    throw std::runtime_error("The receiver edit could not be recorded in Undo");
+  }
+  return true;
+}
+
 void RendererFrontend::processLightEditRequests() {
   if(!subs_.guiManager || !subs_.lightingManager) return;
   try {
     auto requests=subs_.guiManager->consumeLightEditRequests();
+    const auto receiverEdit=subs_.guiManager->consumeLightReceiverEdit();
     const auto selection=std::exchange(pendingLightSelection_,{});
     const auto add=subs_.guiManager->consumeLightAddRequest();
     const auto capturedRevision=subs_.lightingManager->lightEditRevision();auto ownedRevision=capturedRevision;
@@ -363,6 +653,8 @@ void RendererFrontend::processLightEditRequests() {
       if(!authorLightEditRequest(request)) throw std::runtime_error("The light edit was not published");
       ownedRevision=subs_.lightingManager->lightEditRevision();
     }
+    if (receiverEdit)
+      static_cast<void>(authorLightReceiverEdit(*receiverEdit));
     if(selection) selectLightForEditing(*selection);
     if(add) {
       if(!authorManualLightAdd(*add)) throw std::runtime_error("The manual light could not be added");
@@ -599,6 +891,11 @@ void RendererFrontend::appendLightEditTelemetry(nlohmann::json& json) const {
   auto& out=json["lightEdits"];
   out={{"publications",lightEditPublications_},{"commits",lightEditHistoryCommits_},{"replays",lightEditHistoryReplays_},
       {"gesture",lightEditGesture_?lightEditGesture_->id:0},{"error",lightEditError_}};
+  out["receiverCollections"] = nlohmann::json::array();
+  for (const auto& collection : lightReceiverCollections_) {
+    out["receiverCollections"].push_back({{"id", collection.id},
+        {"name", collection.name}, {"memberCount", collection.members.size()}});
+  }
   if(!subs_.lightingManager) return;
   out["revision"]=subs_.lightingManager->lightEditRevision();out["lights"]=nlohmann::json::array();
   const auto& lights=subs_.lightingManager->editableLights();
@@ -611,6 +908,7 @@ void RendererFrontend::appendLightEditTelemetry(nlohmann::json& json) const {
         {"color",{values.color.x,values.color.y,values.color.z}},{"intensity",values.intensity},{"range",values.range},
         {"cones",{values.innerConeDegrees,values.outerConeDegrees}},
         {"halfSize",{values.areaHalfSize.x,values.areaHalfSize.y}},{"shape",values.areaShape},
+        {"receiverCollection",values.receiverCollection},
         {"tangent",{values.tangent.x,values.tangent.y,values.tangent.z}},
         {"bitangent",{values.bitangent.x,values.bitangent.y,values.bitangent.z}},
         {"selected",light.id==subs_.lightingManager->selectedEditableLightId()}});

@@ -795,24 +795,8 @@ bool ScreenReflectionPass::historyReprojected() const {
 void ScreenReflectionPass::recordSurfaceIds(VkCommandBuffer command, const FrameRecordParams& frame) {
   const auto& state = *impl_;
   const auto& slot = state.images[frame.runtime.imageIndex];
-  constexpr auto readOnly = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  constexpr auto copy = VK_PIPELINE_STAGE_2_COPY_BIT;
-  constexpr auto transferRead = VK_ACCESS_2_TRANSFER_READ_BIT;
-  constexpr auto transferWrite = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-  // Transparent picking reuses the G-buffer ID image after this copy.
-  imageBarrier(command, slot.pickIds, readOnly, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT,
-      copy, transferRead);
-  imageBarrier(command, slot.surfaceIds.handle, VK_IMAGE_LAYOUT_UNDEFINED,
-      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0, copy, transferWrite);
-  const VkImageCopy region{kColorLayers, {}, kColorLayers, {}, {state.extent.width, state.extent.height, 1}};
-  vkCmdCopyImage(command, slot.pickIds, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-      slot.surfaceIds.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-  imageBarrier(command, slot.pickIds, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readOnly,
-      copy, transferRead, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-  imageBarrier(command, slot.surfaceIds.handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, readOnly,
-      copy, transferWrite, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+  copyOpaqueRasterIds(command, slot.pickIds, slot.surfaceIds.handle, state.extent,
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 }
 
 void ScreenReflectionPass::record(VkCommandBuffer command, const FrameRecordParams& frame) {

@@ -34,6 +34,7 @@
 [[vk::binding(20, 0)]] SamplerComparisonState gLocalShadowSampler;
 [[vk::binding(21, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gMaterialLayersTexture;
 [[vk::binding(22, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gMaterialSheenTexture;
+[[vk::binding(27, 0)]] DEFERRED_GBUFFER_TEXTURE(uint) gReceiverIds;
 [[vk::binding(0, 1)]] ConstantBuffer<LightingBuffer> uLighting;
 [[vk::binding(2, 1)]] StructuredBuffer<AreaLightData> uAreaLights;
 [[vk::binding(3, 2)]] StructuredBuffer<GpuMaterial> uMaterials;
@@ -384,6 +385,10 @@ float4 fragMain(VSOutput input DEFERRED_GBUFFER_SAMPLE_INPUT) : SV_Target0
         max(DeferredFinite3Or(uLighting.directionalColorIntensity.rgb, 0.0.xxx),
             0.0.xxx) *
         max(DeferredFiniteOr(uLighting.directionalColorIntensity.a, 0.0), 0.0);
+    uint receiverKey = uLighting.lightReceiverLinksReady != 0u
+        ? DEFERRED_GBUFFER_LOAD(gReceiverIds, pixelCoord) : 0u;
+    bool receivesDirectional = LightAffectsReceiver(uLighting.lightReceiverLinks,
+        uLighting.lightReceiverLinksReady, uLighting.directionalReceiverCollection, receiverKey);
     float directionalRadiance = max(max(lightColor.r, lightColor.g), lightColor.b);
     float NdotV = max(dot(normal, V), 0.0);
 
@@ -403,7 +408,7 @@ float4 fragMain(VSOutput input DEFERRED_GBUFFER_SAMPLE_INPUT) : SV_Target0
     float NdotLForShadow = dot(shadowNormal, L);
     bool coatFacesLight = layerTerms.clearcoatFactor > 0.0 &&
         dot(coatNormal, V) > 0.0 && dot(coatNormal, L) > 0.0;
-    if (!RayDirectionalSelected() && uLighting.shadowEnabled != 0u &&
+    if (receivesDirectional && !RayDirectionalSelected() && uLighting.shadowEnabled != 0u &&
         (NdotLForShadow > 0.0 || thinSurface || coatFacesLight))
     {
         shadowFactor = ComputeShadowFactor(
@@ -428,22 +433,26 @@ float4 fragMain(VSOutput input DEFERRED_GBUFFER_SAMPLE_INPUT) : SV_Target0
         albedo.rgb, metallic, specularSample.rgb,
         layerTerms.iridescenceFactor, materialData.iridescenceIor,
         iridescenceThickness, NdotV);
-    if (RayDirectionalSelected()) shadowFactor = RayShadowVisibility(input.pos, 0u);
+    if (receivesDirectional && RayDirectionalSelected()) shadowFactor = RayShadowVisibility(input.pos, 0u);
     float directShadowVisibility = shadowFactor * contactVisibility;
-    float3 directLighting = EvaluateExtendedPbrLayeredDirectLight(
-        albedo.rgb, F0, metallic, roughness, normal, V, L, lightColor,
-        layerTerms.clearcoatFactor, layerTerms.clearcoatRoughness,
-        layerTerms.sheenColor, layerTerms.sheenRoughness, extended,
-        coatNormal) * directShadowVisibility;
-    directLighting += EvaluateDiffuseBounceLight(
-        albedo.rgb * diffuseReflectionWeight, metallic,
-        normal, geometricNormal, V, L, lightColor,
-        shadowFactor, occlusion, bounceIntensity);
+    float3 directLighting = 0.0.xxx;
+    if (receivesDirectional)
+    {
+        directLighting = EvaluateExtendedPbrLayeredDirectLight(
+            albedo.rgb, F0, metallic, roughness, normal, V, L, lightColor,
+            layerTerms.clearcoatFactor, layerTerms.clearcoatRoughness,
+            layerTerms.sheenColor, layerTerms.sheenRoughness, extended,
+            coatNormal) * directShadowVisibility;
+        directLighting += EvaluateDiffuseBounceLight(
+            albedo.rgb * diffuseReflectionWeight, metallic,
+            normal, geometricNormal, V, L, lightColor,
+            shadowFactor, occlusion, bounceIntensity);
+    }
 
     float transmissionWeight =
         saturate(DeferredFiniteOr(layerTerms.transmissionFactor, 0.0) *
                  (1.0 - metallic));
-    if (extended.diffuseTransmissionFactor <= 0.0 &&
+    if (receivesDirectional && extended.diffuseTransmissionFactor <= 0.0 &&
         (thinSurface || transmissionWeight > 0.0))
     {
         float transmissionAlpha =
@@ -460,8 +469,12 @@ float4 fragMain(VSOutput input DEFERRED_GBUFFER_SAMPLE_INPUT) : SV_Target0
     uint areaLightCount = min(uLighting.areaLightCount, MAX_AREA_LIGHTS);
     for (uint areaIndex = 0u; areaIndex < areaLightCount; ++areaIndex)
     {
+        AreaLightData light = uAreaLights[areaIndex];
+        if (!LightAffectsReceiver(uLighting.lightReceiverLinks, uLighting.lightReceiverLinksReady,
+                                  light.receiverCollection, receiverKey))
+            continue;
         directLighting += EvaluateDeferredAreaLight(
-            areaIndex, uAreaLights[areaIndex], albedo.rgb, F0, metallic, roughness,
+            areaIndex, light, albedo.rgb, F0, metallic, roughness,
             geometricNormal, normal, coatNormal, V, worldPosition,
             layerTerms, extended, thinSurface,
             albedo.a, occlusion, bounceIntensity, input.pos);

@@ -2268,15 +2268,16 @@ TEST(RenderingConventionTests, AreaLightDataLayoutMatchesShaderContract) {
   EXPECT_FLOAT_EQ(container::gpu::kAreaLightTypeRectangle, 0.0f);
   EXPECT_FLOAT_EQ(container::gpu::kAreaLightTypeDisk, 1.0f);
 
-  EXPECT_EQ(sizeof(AreaLightData), 80u);
+  EXPECT_EQ(sizeof(AreaLightData), 96u);
   EXPECT_EQ(alignof(AreaLightData), 16u);
   EXPECT_EQ(offsetof(AreaLightData, positionRange), 0u);
   EXPECT_EQ(offsetof(AreaLightData, colorIntensity), 16u);
   EXPECT_EQ(offsetof(AreaLightData, directionType), 32u);
   EXPECT_EQ(offsetof(AreaLightData, tangentHalfSize), 48u);
   EXPECT_EQ(offsetof(AreaLightData, bitangentHalfSize), 64u);
+  EXPECT_EQ(offsetof(AreaLightData, receiverCollection), 80u);
 
-  EXPECT_EQ(sizeof(LightingData), 2224u);
+  EXPECT_EQ(sizeof(LightingData), 2240u);
   EXPECT_EQ(offsetof(LightingData, environmentOrientation), 80u);
   EXPECT_EQ(offsetof(LightingData, environmentBackground), 96u);
   EXPECT_EQ(offsetof(LightingData, environmentSunDirection), 112u);
@@ -2284,6 +2285,9 @@ TEST(RenderingConventionTests, AreaLightDataLayoutMatchesShaderContract) {
   EXPECT_EQ(offsetof(LightingData, aerialGeometry), 144u);
   EXPECT_EQ(offsetof(LightingData, aerialDensity), 160u);
   EXPECT_EQ(offsetof(LightingData, atmosphereLut), 176u);
+  EXPECT_EQ(offsetof(LightingData, lightReceiverLinks), 2224u);
+  EXPECT_EQ(offsetof(LightingData, directionalReceiverCollection), 2232u);
+  EXPECT_EQ(offsetof(LightingData, lightReceiverLinksReady), 2236u);
   EXPECT_EQ(offsetof(LightingData, areaLightCount), 56u);
   EXPECT_EQ(offsetof(LightingData, localShadowEnabled), 60u);
   EXPECT_EQ(offsetof(LightingData, bounceIntensity), 64u);

@@ -1069,6 +1069,18 @@ public:
   [[nodiscard]] bool hasPendingLightEditRequests() const noexcept {return lightEditControls_.hasPending();}
   void queueLightAddRequest(container::renderer::EditableLightType type) {lightEditControls_.queueAdd(type);}
   [[nodiscard]] std::optional<container::renderer::EditableLightType> consumeLightAddRequest() noexcept {return lightEditControls_.consumeAdd();}
+  [[nodiscard]] const LightReceiverEditorContext& lightReceiverEditorContext() const noexcept {
+    return lightEditControls_.receiverContext();
+  }
+  void setLightReceiverEditorContext(LightReceiverEditorContext context) {
+    lightEditControls_.setReceiverContext(std::move(context));
+  }
+  void setLightReceiverCollectionRows(std::vector<LightReceiverCollectionRow> rows) {
+    lightEditControls_.setReceiverRows(std::move(rows));
+  }
+  [[nodiscard]] std::optional<LightReceiverEditRequest> consumeLightReceiverEdit() {
+    return lightEditControls_.consumeReceiverEdit();
+  }
   void setMaterialInspectorSnapshot(MaterialInspectorSnapshot snapshot);
   [[nodiscard]] const MaterialInspectorSnapshot& materialInspectorSnapshot() const { return materialInspector_; }
   // Widget-only entry point; also used by drawSceneControls.

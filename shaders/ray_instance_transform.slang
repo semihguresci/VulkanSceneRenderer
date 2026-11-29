@@ -49,7 +49,8 @@ void computeMain(uint3 tid : SV_DispatchThreadID)
         surfaces.Store4(surface+32,asuint(float4(c,0)));
         surfaces.Store4(surface+48,asuint(float4(row0.w,row1.w,row2.w,1)));
         surfaces.Store4(surface+64,asuint(float4(cross(b,c)/determinant,determinant<0 ? -1.0 : 1.0)));
-        surfaces.Store4(surface+80,asuint(float4(cross(c,a)/determinant,0)));
+        // The CPU-authored receiver key occupies this column's fourth word.
+        surfaces.Store3(surface+80,asuint(cross(c,a)/determinant));
         surfaces.Store4(surface+96,asuint(float4(cross(a,b)/determinant,0)));
     }
 }

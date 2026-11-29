@@ -149,7 +149,9 @@ float3 reflectionHitRadiance(RaySurfacePoint hit, float3 view, float2 gradients)
     float3 radiance = emission;
     float3 direction = SafeNormalize(-lights.directionalDirection.xyz, float3(0, 1, 0));
     float3 incident = max(lights.directionalColorIntensity.rgb * lights.directionalColorIntensity.a, 0.0.xxx);
-    if (any(incident > 0.0.xxx) && dot(normal, direction) > 0.0)
+    if (any(incident > 0.0.xxx) && dot(normal, direction) > 0.0 &&
+        LightAffectsReceiver(lights.lightReceiverLinks, lights.lightReceiverLinksReady,
+                             lights.directionalReceiverCollection, hit.receiverKey))
         radiance += EvaluatePbrDirectLight(color, f0, metallic, roughness, normal, view, direction, incident) *
             reflectionDirectVisibility(hit.position, geometricNormal, direction, kMaxDistance);
     uint lightBudget = settings.maxSteps <= 24u ? 4u : 8u;
@@ -158,7 +160,10 @@ float3 reflectionHitRadiance(RaySurfacePoint hit, float3 view, float2 gradients)
         PointLightData light = reflectionPointLights[i];
         float3 delta = light.positionRadius.xyz - hit.position;
         float distanceSq = dot(delta, delta);
-        if (!PointLightHasRenderableIntensity(light) || distanceSq <= 1e-10 || !isfinite(distanceSq)) continue;
+        if (!PointLightHasRenderableIntensity(light) || distanceSq <= 1e-10 || !isfinite(distanceSq) ||
+            !LightAffectsReceiver(lights.lightReceiverLinks, lights.lightReceiverLinksReady,
+                                  light.receiverCollection, hit.receiverKey))
+            continue;
         float distance = sqrt(distanceSq);
         direction = delta / distance;
         float attenuation = PointLightAttenuation(distanceSq, light.positionRadius.w) * LocalLightAngularIntensity(light, direction);
@@ -170,7 +175,10 @@ float3 reflectionHitRadiance(RaySurfacePoint hit, float3 view, float2 gradients)
     for (uint i = 0u; i < min(lights.areaLightCount, lightBudget / 2u); ++i)
     {
         AreaLightData light = reflectionAreaLights[i];
-        if (!AreaLightHasRenderableRadiance(light)) continue;
+        if (!AreaLightHasRenderableRadiance(light) ||
+            !LightAffectsReceiver(lights.lightReceiverLinks, lights.lightReceiverLinksReady,
+                                  light.receiverCollection, hit.receiverKey))
+            continue;
         AreaLightFrame area = BuildAreaLightFrame(light);
         float attenuation = AreaLightPositionContributionWeight(light, area, hit.position, area.position, 1.0, direction);
         if (attenuation <= 0.0 || dot(normal, direction) <= 0.0) continue;

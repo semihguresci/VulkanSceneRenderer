@@ -18,7 +18,7 @@ struct RaySurfaceTriangleData
 struct RaySurfaceInstanceData
 {
     column_major float4x4 model;
-    // Inverse-transpose columns; normalColumns[0].w is model handedness.
+    // The w lanes of columns zero and one carry handedness and the uint receiver key.
     float4 normalColumns[3];
 };
 struct RaySurfacePoint
@@ -38,6 +38,7 @@ struct RaySurfacePoint
     float2 texelDensity;
     uint materialIndex;
     uint objectFlags;
+    uint receiverKey;
     uint frontFace;
     uint valid;
     // Local reconstruction diagnostics only; this point is never a buffer ABI.
@@ -100,6 +101,7 @@ RaySurfacePoint ReconstructRaySurface(RayTriangleData uv,
     RaySurfacePoint result = (RaySurfacePoint)0;
     result.materialIndex = metadata.info.y;
     result.objectFlags = metadata.info.z;
+    result.receiverKey = asuint(instance.normalColumns[1].w);
     result.frontFace = frontFace ? 1u : 0u;
     if (!all(isfinite(barycentrics))) { result.reconstructionFault = 8192u; return result; }
     if (any(barycentrics < 0.0.xx)) { result.reconstructionFault = 16384u; return result; }
@@ -107,7 +109,9 @@ RaySurfacePoint ReconstructRaySurface(RayTriangleData uv,
     for (uint column = 0u; column < 4u; ++column)
         if (!all(isfinite(instance.model[column]))) { result.reconstructionFault = 65536u; return result; }
     for (uint column = 0u; column < 3u; ++column)
-        if (!all(isfinite(instance.normalColumns[column]))) { result.reconstructionFault = 131072u; return result; }
+        if (!all(isfinite(instance.normalColumns[column].xyz)) ||
+            (column != 1u && !isfinite(instance.normalColumns[column].w)))
+        { result.reconstructionFault = 131072u; return result; }
 
     float3 weights = float3(1.0 - barycentrics.x - barycentrics.y,
                             barycentrics.x, barycentrics.y);

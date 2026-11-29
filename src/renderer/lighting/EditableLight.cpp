@@ -127,6 +127,7 @@ EditableLightEntity editableDirectionalLight(
       nonNegativeFiniteColor(glm::vec3(lightingData.directionalColorIntensity));
   entity.intensity =
       nonNegativeFinite(lightingData.directionalColorIntensity.a, 1.0f);
+  entity.receiverCollection = lightingData.directionalReceiverCollection;
   entity.range = 0.0f;
   entity.selected = selected;
   return entity;
@@ -150,6 +151,7 @@ EditableLightEntity editablePointLight(
   entity.color = nonNegativeFiniteColor(glm::vec3(light.colorIntensity));
   entity.intensity = nonNegativeFinite(light.colorIntensity.a, 1.0f);
   entity.range = nonNegativeFinite(light.positionRadius.w, 1.0f);
+  entity.receiverCollection = light.receiverCollection;
   entity.iesProfileAddress = light.iesProfileAddress;
   if (entity.iesProfileAddress) {
     entity.label = "IES " + entity.label;
@@ -187,6 +189,7 @@ EditableLightEntity editableAreaLight(
   entity.color = nonNegativeFiniteColor(glm::vec3(light.colorIntensity));
   entity.intensity = nonNegativeFinite(light.colorIntensity.a, 1.0f);
   entity.range = nonNegativeFinite(light.positionRange.w, 0.0f);
+  entity.receiverCollection = light.receiverCollection;
   entity.areaHalfSize = {
       std::max(finiteOr(light.tangentHalfSize.w, 0.5f), 0.001f),
       std::max(finiteOr(light.bitangentHalfSize.w, 0.5f), 0.001f)};
@@ -210,12 +213,14 @@ container::gpu::LightingData directionalLightDataFromEditable(
       glm::vec4(nonNegativeFiniteColor(entity.color),
                 nonNegativeFinite(entity.intensity,
                                   fallback.directionalColorIntensity.a));
+  data.directionalReceiverCollection = entity.receiverCollection;
   return data;
 }
 
 container::gpu::PointLightData
 pointLightDataFromEditable(const EditableLightEntity &entity) {
   container::gpu::PointLightData light{};
+  light.receiverCollection = entity.receiverCollection;
   light.positionRadius =
       glm::vec4(isFiniteVec3(entity.position) ? entity.position
                                               : glm::vec3(0.0f),
@@ -253,6 +258,7 @@ pointLightDataFromEditable(const EditableLightEntity &entity) {
 container::gpu::AreaLightData
 areaLightDataFromEditable(const EditableLightEntity &entity) {
   container::gpu::AreaLightData light{};
+  light.receiverCollection = entity.receiverCollection;
   const glm::vec3 direction =
       normalizeOr(entity.direction, glm::vec3(0.0f, -1.0f, 0.0f));
   glm::vec3 tangent =

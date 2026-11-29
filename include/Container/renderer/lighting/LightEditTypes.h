@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Container/renderer/lighting/EditableLight.h"
+#include "Container/renderer/lighting/LightLinking.h"
 
 #include <bit>
 #include <cstdint>
@@ -21,17 +22,18 @@ struct LightEditTarget {
 enum class LightEditField : uint32_t {
   Position=1u<<0, Direction=1u<<1, Color=1u<<2, Intensity=1u<<3,
   Range=1u<<4, SpotCone=1u<<5, AreaSize=1u<<6, AreaShape=1u<<7,
-  AreaBasis=1u<<8
+  AreaBasis=1u<<8, ReceiverCollection=1u<<9
 };
 [[nodiscard]] constexpr uint32_t LightEditFieldBit(LightEditField field) noexcept {
   return static_cast<uint32_t>(field);
 }
-inline constexpr uint32_t kAllLightEditFields=(1u<<9)-1;
+inline constexpr uint32_t kAllLightEditFields=(1u<<10)-1;
 struct LightEditValues {
   glm::vec3 position{0},direction{0,-1,0},tangent{1,0,0},bitangent{0,0,1},color{1};
   float intensity{1},range{1},innerConeDegrees{},outerConeDegrees{};
   glm::vec2 areaHalfSize{.5f};
   float areaShape{container::gpu::kAreaLightTypeRectangle};
+  LightReceiverCollectionId receiverCollection{kAllLightReceivers};
 };
 struct LightEditPatch { uint32_t fields{}; LightEditValues values; };
 enum class LightEditPhase : uint8_t { Commit,Begin,Update,End,Cancel };
@@ -49,7 +51,8 @@ struct LightEditSnapshot {
 };
 [[nodiscard]] inline LightEditValues LightEditValuesFrom(const EditableLightEntity& light) noexcept {
   return {light.position,light.direction,light.tangent,light.bitangent,light.color,
-      light.intensity,light.range,light.innerConeDegrees,light.outerConeDegrees,light.areaHalfSize,light.areaShape};
+      light.intensity,light.range,light.innerConeDegrees,light.outerConeDegrees,light.areaHalfSize,
+      light.areaShape,light.receiverCollection};
 }
 [[nodiscard]] inline bool SameLightEditIdentity(const LightEditTarget& a,const LightEditTarget& b) noexcept {
   auto left=a,right=b;left.revision=right.revision=0;left.id.index=right.id.index=0;return left==right;
@@ -70,6 +73,7 @@ struct LightEditSnapshot {
   changed(LightEditField::AreaSize,vector(before.areaHalfSize,after.areaHalfSize));
   changed(LightEditField::AreaShape,scalar(before.areaShape,after.areaShape));
   changed(LightEditField::AreaBasis,vector(before.tangent,after.tangent)&&vector(before.bitangent,after.bitangent));
+  changed(LightEditField::ReceiverCollection,before.receiverCollection==after.receiverCollection);
   return patch;
 }
 

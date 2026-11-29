@@ -256,6 +256,10 @@ void registerDeferredRasterFrameResources(FrameResourceRegistry &registry) {
                      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT});
   registry.registerImage(
+      kDeferredRasterTechnique, "opaque-receiver-ids",
+      FrameImageDesc{.format = VK_FORMAT_R32_UINT, .extent = {0, 0, 1},
+                     .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
+  registry.registerImage(
       kDeferredRasterTechnique, "pick-depth",
       FrameImageDesc{.format = VK_FORMAT_UNDEFINED,
                      .extent = {0, 0, 1},
@@ -1741,10 +1745,20 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
 
   graph.addPass(RenderPassId::ReflectionSurfaceIds, {RenderPassId::GBuffer},
       [](VkCommandBuffer cmd, const FrameRecordParams& p) {
-        p.services.screenReflectionPass->recordSurfaceIds(cmd, p);
+        if (p.services.lightReceiverLinksActive) {
+          const auto* pickIds = p.imageBinding(kDeferredRasterTechnique, "pick-id");
+          const auto* receiverIds = p.imageBinding(kDeferredRasterTechnique, "opaque-receiver-ids");
+          if (pickIds && receiverIds)
+            copyOpaqueRasterIds(cmd, pickIds->image, receiverIds->image, p.runtime.sceneExtent,
+                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+        }
+        if (auto* reflections = p.services.screenReflectionPass;
+            reflections && reflections->wantsSurfaceIds(p))
+          reflections->recordSurfaceIds(cmd, p);
       });
   graph.setPassReadiness(RenderPassId::ReflectionSurfaceIds, [](const FrameRecordParams& p) {
-    return p.services.screenReflectionPass && p.services.screenReflectionPass->wantsSurfaceIds(p)
+    return p.services.lightReceiverLinksActive ||
+           (p.services.screenReflectionPass && p.services.screenReflectionPass->wantsSurfaceIds(p))
         ? renderPassReady() : renderPassNotNeeded();
   });
   graph.setPassResourceAccess(RenderPassId::ReflectionSurfaceIds, {RenderResourceId::PickId}, {},

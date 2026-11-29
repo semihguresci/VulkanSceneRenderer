@@ -20,6 +20,7 @@
 #include "Container/geometry/GltfSceneExport.h"
 #include "Container/geometry/GltfNodeExportCompaction.h"
 #include "Container/renderer/scene/SceneLightExport.h"
+#include "Container/renderer/lighting/LightLinkingGltf.h"
 #if CONTAINER_HAS_JOLT
 #include "Container/physics/PhysicsElementBindings.h"
 #include "Container/physics/PhysicsScene.h"
@@ -352,7 +353,9 @@ void RendererFrontend::saveSceneModel(const std::filesystem::path& outputPath, b
         std::ranges::any_of(gltfSceneLightEdits_, [&](const auto& entry) {
           return entry.first != active && hasEdits(*entry.second);
         });
-    if (!hasLightEdits && manager.trySaveLinkedSceneManifest(sceneGraph_, outputPath)) return;
+    if (!hasLightEdits && lightReceiverCollections_.empty() &&
+        !hasGltfLightReceiverMetadata(manager.animationSource()) &&
+        manager.trySaveLinkedSceneManifest(sceneGraph_, outputPath)) return;
   }
   std::optional<LinkedExportPlan> linked;
   GltfLinkedPortableExportOptions projection;
@@ -368,12 +371,28 @@ void RendererFrontend::saveSceneModel(const std::filesystem::path& outputPath, b
     projection = {linked->linkedGraphNodes, linked->omittedAnimations, &linked->resources};
   }
   auto snapshot = manager.buildSceneExport(exportGraph, linked ? &projection : nullptr, baseGeometry);
+  if (snapshot.nodes.size() < exportGraph.nodeCount())
+    throw std::runtime_error("Scene export lost the runtime node index mapping");
+  std::vector<int32_t> sourceNodes;
+  sourceNodes.reserve(snapshot.nodes.size());
+  for (uint32_t i = 0; i < exportGraph.nodeCount(); ++i)
+    sourceNodes.push_back(exportGraph.getNode(i)->sourceNodeIndex);
+  sourceNodes.resize(snapshot.nodes.size(), -1);
+  const auto runtimeToSource = std::span<const int32_t>{sourceNodes}.first(exportGraph.nodeCount());
+  if (linked) {
+    // A linked source subtree is replaced by its external reference on save.
+    // A receiver marker placed on one of its nodes would otherwise disappear.
+    for (const auto& collection : lightReceiverCollections_) {
+      for (const auto& member : collection.members) {
+        const bool linkedMember = member.kind == LightReceiverKind::RuntimeNode
+            ? member.nodeIndex < linked->linkedGraphNodes.size() && linked->linkedGraphNodes[member.nodeIndex]
+            : member.kind == LightReceiverKind::SourceNode && manager.isLinkedSourceNodeReadOnly(member.nodeIndex);
+        if (linkedMember)
+          throw std::runtime_error("Save linked receivers with portable Save As to retain their collection membership");
+      }
+    }
+  }
   if (subs_.lightingManager) {
-    std::vector<int32_t> sourceNodes;
-    sourceNodes.reserve(sceneGraph_.nodeCount());
-    for (uint32_t i = 0; i < sceneGraph_.nodeCount(); ++i)
-      sourceNodes.push_back(sceneGraph_.getNode(i)->sourceNodeIndex);
-    sourceNodes.resize(snapshot.nodes.size(), -1);
     std::vector<std::vector<EditableLightEntity>> sceneLights(snapshot.scenes.size());
     std::vector<container::scene::AuthoredSceneLights> sceneBindings(snapshot.scenes.size());
     std::vector<container::scene::AuthoredSceneLights> visibleSceneBindings(snapshot.scenes.size());
@@ -395,6 +414,8 @@ void RendererFrontend::saveSceneModel(const std::filesystem::path& outputPath, b
         &subs_.sceneManager->animationSource(),sourceNodes,subs_.sceneManager->importScale(),
         sceneBindings,visibleSceneBindings);
   }
+  if (!lightReceiverCollections_.empty() || hasGltfLightReceiverMetadata(snapshot))
+    writeGltfLightReceiverCollections(snapshot, lightReceiverCollections_, runtimeToSource, outputPath);
   if (linked) {
     const auto retiredMaterials = manager.retiredMaterialIndices();
     writeLinkedHybridScene(std::move(snapshot), {*composition, linked->carriers, linked->prunedGraphNodes,

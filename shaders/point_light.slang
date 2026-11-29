@@ -21,6 +21,8 @@
 [[vk::binding(20, 0)]] SamplerComparisonState gLocalShadowSampler;
 [[vk::binding(21, 0)]] Texture2D<float4> gMaterialLayersTexture;
 [[vk::binding(22, 0)]] Texture2D<float4> gMaterialSheenTexture;
+[[vk::binding(27, 0)]] Texture2D<uint> gReceiverIds;
+[[vk::binding(0, 1)]] ConstantBuffer<LightingBuffer> uLighting;
 [[vk::binding(1, 1)]] StructuredBuffer<PointLightData> uPointLights;
 [[vk::binding(3, 2)]] StructuredBuffer<GpuMaterial> uMaterials;
 
@@ -89,6 +91,12 @@ float4 fragMain(VSOutput input) : SV_Target0
     {
         return 0.0.xxxx;
     }
+    PointLightData lightData = uPointLights[pc.padding2];
+    uint receiverKey = uLighting.lightReceiverLinksReady != 0u
+        ? gReceiverIds.Load(int3(pixelCoord, 0)) : 0u;
+    if (!LightAffectsReceiver(uLighting.lightReceiverLinks, uLighting.lightReceiverLinksReady,
+                              lightData.receiverCollection, receiverKey))
+        return 0.0.xxxx;
 
     float4 normalSample = gNormalTexture.Load(int3(pixelCoord, 0));
     float3 normal = SafeNormalize(normalSample.xyz * 2.0 - 1.0,
@@ -151,7 +159,6 @@ float4 fragMain(VSOutput input) : SV_Target0
         bounceIntensity *= 1.0 - saturate(ddgi.coverage);
     }
     float attenuation = PointLightAttenuation(distanceSq, lightRadius);
-    PointLightData lightData = uPointLights[pc.padding2];
     float coneAttenuation = LocalLightAngularIntensity(lightData, L);
     float3 radiance =
         pc.colorIntensity.rgb * pc.colorIntensity.a * attenuation *

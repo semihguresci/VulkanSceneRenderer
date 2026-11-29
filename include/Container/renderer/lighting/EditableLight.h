@@ -57,6 +57,7 @@ struct EditableLightEntity {
   uint64_t iesProfileAddress{};
   bool selected{false};
   bool editable{true};
+  uint32_t receiverCollection{};
 };
 
 [[nodiscard]] const char *editableLightTypeLabel(EditableLightType type);
