@@ -36,6 +36,7 @@ add_library(VulkanSceneRenderer_bim_ui_support
     renderer/bim/BimSunHours.cpp
     renderer/bim/MeasurementPlanarArea.cpp
     renderer/bim/MeasurementRegionBoxGizmo.cpp
+    renderer/bim/MeasurementRegionClip.cpp
     renderer/bim/MeasurementRegionSelection.cpp
     renderer/bim/MeasurementSolidIntersection.cpp
     renderer/bim/MeasurementSolidVolume.cpp
@@ -265,6 +266,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/bim/BimManager.cpp
     renderer/bim/BimDerivedCache.cpp
     renderer/bim/BimHardClash.cpp
+    renderer/bim/MeasurementRegionVolume.cpp
     renderer/bim/BimDdgiRooms.cpp
     renderer/bim/BimMetadataCatalog.cpp
     renderer/bim/BimMetadataIndex.cpp

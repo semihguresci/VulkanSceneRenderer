@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Container/renderer/bim/MeasurementSolidIntersection.h"
+
 #include <glm/vec3.hpp>
 
 #include <array>
@@ -42,6 +44,18 @@ struct MeasurementSolidVolumeReport {
   size_t matchedSeams{};
 };
 
+struct MeasurementValidatedMaterialSolid {
+  uint32_t seedFace{};
+  std::vector<MeasurementSolidTriangle> exterior;
+  // Each cavity is stored with outward winding about its own enclosed void.
+  std::vector<std::vector<MeasurementSolidTriangle>> cavities;
+};
+
+struct MeasurementValidatedSolidSelection {
+  MeasurementSolidVolumeReport report;
+  std::vector<MeasurementValidatedMaterialSolid> solids;
+};
+
 [[nodiscard]] std::string_view MeasurementSolidVolumeStatusText(
     MeasurementSolidVolumeStatus status);
 
@@ -50,6 +64,10 @@ struct MeasurementSolidVolumeReport {
 // are accepted. Closed, disjoint shells nested within this occurrence use
 // even-odd parity. Shell contact invalidates ambiguous containment.
 [[nodiscard]] MeasurementSolidVolumeReport MeasureSelectedSolidVolume(
+    const MeasurementSurfaceTopology &topology, std::span<const uint32_t> faceIds);
+
+// Retain only the validated material boundary meshes for downstream CSG.
+[[nodiscard]] MeasurementValidatedSolidSelection ValidateSelectedSolidVolume(
     const MeasurementSurfaceTopology &topology, std::span<const uint32_t> faceIds);
 
 } // namespace container::renderer

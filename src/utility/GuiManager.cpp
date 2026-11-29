@@ -5445,6 +5445,8 @@ constexpr ImU32 kSurfaceSelectionFill = IM_COL32(58, 197, 211, 64);
 constexpr ImU32 kSurfaceBoundaryColor = IM_COL32(255, 180, 69, 255);
 constexpr ImU32 kSurfaceNonManifoldColor = IM_COL32(248, 80, 104, 255);
 constexpr ImU32 kSurfaceVolumeIssueColor = IM_COL32(237, 151, 255, 255);
+constexpr ImU32 kBoxClippedSurfaceFill = IM_COL32(56, 214, 240, 118);
+constexpr ImU32 kBoxClippedSolidFill = IM_COL32(171, 124, 248, 62);
 constexpr ImU32 kSurfaceHoverColor = IM_COL32(229, 242, 255, 255);
 
 constexpr std::array kMeasurementSnaps{
@@ -5512,6 +5514,13 @@ std::string MeasurementVolumeLabel(double volumeWorld, renderer::MeasurementDisp
   const auto units = renderer::GetMeasurementVolumeDisplayUnits(unit, scale.metersPerRendererUnit.has_value());
   const double factor = scale.metersPerRendererUnit.value_or(1.0);
   return MeasurementMagnitudeLabel(volumeWorld * factor * factor * factor, units);
+}
+
+renderer::MeasurementScale ApplyMeasurementScaleDeclaration(
+    renderer::MeasurementScale scale, std::optional<double> declaredScale) {
+  if (!scale.metersPerRendererUnit && declaredScale)
+    return {MeasurementUnitStatus::Declared, declaredScale};
+  return scale;
 }
 
 bool DrawMeasurementScaleDeclaration(renderer::MeasurementScale scale,
@@ -5637,8 +5646,31 @@ void GuiManager::setSurfaceSelectionSummary(SurfaceSelectionSummary summary) {
 }
 
 void GuiManager::setMeasurementRegionBox(renderer::MeasurementRegionBox box) {
-  if (renderer::MeasurementRegionBoxAxes(box))
-    surfaceSelectionControls_.regionBox = box;
+  const auto &previous = surfaceSelectionControls_.regionBox;
+  if (box.center == previous.center && box.rotationDegrees == previous.rotationDegrees &&
+      box.dimensions == previous.dimensions)
+    return;
+  if (!renderer::MeasurementRegionBoxAxes(box))
+    return;
+  surfaceSelectionControls_.regionBox = box;
+  invalidateMeasurementBoxResult();
+}
+
+void GuiManager::setMeasurementBoxResult(MeasurementBoxSummary summary) {
+  measurementBoxSummary_ = std::move(summary);
+  measurementBoxResultStale_ = false;
+}
+
+void GuiManager::invalidateMeasurementBoxResult() {
+  if (measurementBoxSummary_) {
+    measurementBoxSummary_.reset();
+    measurementBoxResultStale_ = true;
+  }
+}
+
+bool GuiManager::showsMeasurementBoxPreview() const {
+  return surfaceSelectionControls_.regionMode == renderer::MeasurementRegionMode::Box &&
+         measurementBoxSummary_ && measurementBoxSummary_->state != MeasurementBoxResultState::Invalid;
 }
 
 glm::dvec4 GuiManager::measurementRegionFramebufferBounds(
@@ -5932,6 +5964,8 @@ void GuiManager::resetMeasurements() {
   surfaceSelectionAction_.reset();
   surfaceSelectionSummary_ = {};
   surfaceSelectionControls_.regionBox = {};
+  measurementBoxSummary_.reset();
+  measurementBoxResultStale_ = false;
   planarOutline_ = {};
   planarHistory_.clear();
   planarResult_.reset();
@@ -6082,10 +6116,20 @@ void GuiManager::drawSurfaceSelectionControls(bool active) {
     const auto dimensions = surfaceSelectionControls_.regionBox.dimensions;
     const double volume = dimensions.x * dimensions.y * dimensions.z;
     ImGui::TextWrapped("Selection box volume  %s", MeasurementVolumeLabel(volume, measurementDisplayUnit_, scale).c_str());
+    if (ImGui::TreeNode("Box-local bounds")) {
+      ImGui::TextWrapped("Ranges in renderer units from the box center, along the rotated axes.");
+      constexpr std::array axes{'X', 'Y', 'Z'};
+      for (int axis = 0; axis < static_cast<int>(axes.size()); ++axis) {
+        const double half = dimensions[axis] * 0.5;
+        ImGui::TextWrapped("%c  %.9g to %.9g", axes[axis], -half, half);
+      }
+      ImGui::TreePop();
+    }
     if (active)
       ImGui::TextWrapped("Drag the center to move, squares to resize, or diamonds to rotate.");
     if (ImGui::Button("Select from box"))
       surfaceSelectionAction_ = SurfaceSelectionAction::ApplyBox;
+    ShowItemTooltip("Select whole faces or occurrences using Box inclusion.");
     if (ImGui::Button("Fit box to model"))
       surfaceSelectionAction_ = SurfaceSelectionAction::FitBox;
   }
@@ -6112,6 +6156,20 @@ void GuiManager::drawSurfaceSelectionControls(bool active) {
     ImGui::EndTable();
   }
 
+  const bool hasSurfaceQuantities = summary.faces != 0 || !summary.solids.empty();
+  if (mode == MeasurementRegionMode::Box || hasSurfaceQuantities) {
+    drawMeasurementDisplayUnits();
+    const bool hasBoxResult = mode == MeasurementRegionMode::Box && measurementBoxSummary_.has_value();
+    if (hasSurfaceQuantities || hasBoxResult) {
+      const auto scale = ApplyMeasurementScaleDeclaration(
+          hasBoxResult ? measurementBoxSummary_->measurementScale : summary.measurementScale,
+          declaredMeasurementScale_);
+      DrawMeasurementScaleDeclaration(scale, declaredMeasurementScale_, measurementScaleInput_);
+    }
+  }
+  if (mode == MeasurementRegionMode::Box)
+    drawMeasurementBoxResult();
+
   ImGui::SeparatorText("Selected surface");
   ImGui::TextWrapped("Faces  %zu  |  Occurrences  %zu", summary.faces, summary.occurrences);
   ImGui::TextWrapped("Connected components  %zu", summary.connectedComponents);
@@ -6124,17 +6182,8 @@ void GuiManager::drawSurfaceSelectionControls(bool active) {
   ImGui::SeparatorText("Source shells");
   ImGui::TextWrapped("Open %zu  |  Closed %zu  |  Non-manifold %zu", summary.openSourceComponents,
                      summary.closedSourceComponents, summary.nonManifoldSourceComponents);
-  if (summary.faces != 0 || !summary.solids.empty()) {
-    const auto resolveScale = [&] {
-      auto scale = summary.measurementScale;
-      if (!scale.metersPerRendererUnit && declaredMeasurementScale_)
-        scale = {MeasurementUnitStatus::Declared, declaredMeasurementScale_};
-      return scale;
-    };
-    auto scale = resolveScale();
-    drawMeasurementDisplayUnits();
-    if (DrawMeasurementScaleDeclaration(scale, declaredMeasurementScale_, measurementScaleInput_))
-      scale = resolveScale();
+  if (hasSurfaceQuantities) {
+    const auto scale = ApplyMeasurementScaleDeclaration(summary.measurementScale, declaredMeasurementScale_);
     if (summary.faces != 0)
       drawSurfaceAreaValues(scale);
     if (!summary.solids.empty())
@@ -6185,10 +6234,14 @@ void GuiManager::drawSurfaceVolumeValues(const renderer::MeasurementScale &scale
   const size_t matchedSeams = surfaceSelectionSummary_.volumeMatchedSeams;
   if (matchedSeams > 0)
     ImGui::TextWrapped("Volume matched %zu exact source %s.", matchedSeams, matchedSeams == 1 ? "seam" : "seams");
-  const auto &solids = surfaceSelectionSummary_.solids;
+  drawMeasurementSolidValues(surfaceSelectionSummary_.solids, scale);
+}
+
+void GuiManager::drawMeasurementSolidValues(std::span<const SurfaceSolidVolumeSummary> solids,
+                                            const renderer::MeasurementScale &scale, bool insideBox) {
   const auto validVolume = [](const SurfaceSolidVolumeSummary &solid) {
     return solid.materialVolumeWorld && std::isfinite(*solid.materialVolumeWorld) &&
-           *solid.materialVolumeWorld > 0.0;
+           *solid.materialVolumeWorld >= 0.0;
   };
   size_t validCount = 0;
   double total = 0.0;
@@ -6210,12 +6263,61 @@ void GuiManager::drawSurfaceVolumeValues(const renderer::MeasurementScale &scale
       ImGui::TextWrapped("%s  |  %s", label,
                          MeasurementVolumeLabel(*solid.materialVolumeWorld, measurementDisplayUnit_, scale).c_str());
       if (solid.cavityCount > 0)
-        ImGui::TextWrapped("%zu %s", solid.cavityCount, solid.cavityCount == 1 ? "cavity" : "cavities");
+        ImGui::TextWrapped("%zu %s%s", solid.cavityCount, insideBox ? "source " : "",
+                           solid.cavityCount == 1 ? "cavity" : "cavities");
     } else {
       ImGui::TextWrapped("%s  |  Unavailable", label);
       const char *reason = solid.diagnostic.empty() ? "Volume is unavailable for this selection." : solid.diagnostic.c_str();
       ImGui::TextWrapped("%s", reason);
     }
+  }
+}
+
+void GuiManager::drawMeasurementBoxResult() {
+  ImGui::SeparatorText("Clipped quantities");
+  const bool hasFaces = surfaceSelectionSummary_.faces > 0;
+  ImGui::BeginDisabled(!hasFaces);
+  if (ImGui::Button("Measure inside box"))
+    surfaceSelectionAction_ = SurfaceSelectionAction::MeasureBox;
+  ImGui::EndDisabled();
+  ShowItemTooltip("Measure the portions of the selected geometry inside the oriented box.",
+                  ImGuiHoveredFlags_AllowWhenDisabled);
+  if (!hasFaces)
+    ImGui::TextWrapped("Select source faces or occurrences to measure inside the box.");
+  if (!measurementBoxSummary_) {
+    if (measurementBoxResultStale_)
+      ImGui::TextWrapped("Box or source selection changed. Measure inside the box again.");
+    return;
+  }
+
+  const auto &result = *measurementBoxSummary_;
+  if (result.state == MeasurementBoxResultState::Invalid)
+    ImGui::TextWrapped("Box measurement unavailable.");
+  else if (result.state == MeasurementBoxResultState::Empty)
+    ImGui::TextWrapped("No measurable surface area or material volume inside this box.");
+  if (!result.diagnostic.empty())
+    ImGui::TextWrapped("%s", result.diagnostic.c_str());
+  if (result.state == MeasurementBoxResultState::Invalid)
+    return;
+
+  const auto scale = ApplyMeasurementScaleDeclaration(result.measurementScale, declaredMeasurementScale_);
+  ImGui::TextWrapped("Surface area inside box  %s",
+                     MeasurementAreaLabel(result.clippedSurfaceAreaWorld, measurementDisplayUnit_, scale).c_str());
+  ImGui::TextWrapped("Clipped source faces  %zu", result.clippedFaceCount);
+  if (result.boundaryToleranceWorld > 0.0 && std::isfinite(result.boundaryToleranceWorld)) {
+    const auto units = renderer::GetMeasurementDisplayUnits(measurementDisplayUnit_, scale.metersPerRendererUnit.has_value());
+    const auto tolerance = MeasurementMagnitudeLabel(
+        result.boundaryToleranceWorld * scale.metersPerRendererUnit.value_or(1.0), units);
+    ImGui::TextWrapped("Maximum boundary tolerance  %s", tolerance.c_str());
+  }
+  ImGui::TextWrapped("Surface area uses the selected source faces. Material volume uses the intersection of validated solids with the box.");
+  if (result.state == MeasurementBoxResultState::Ready)
+    ImGui::TextWrapped("Cyan shows clipped source faces. Violet shows the solid intersection boundary.");
+  if (result.previewTruncated)
+    ImGui::TextWrapped("Viewport preview shows a subset of the intersection.");
+  if (!result.solids.empty()) {
+    ImGui::SeparatorText("Material volume inside box");
+    drawMeasurementSolidValues(result.solids, scale, true);
   }
 }
 
@@ -6783,8 +6885,10 @@ void GuiManager::drawSurfaceSelectionOverlay(
 
   // Do not stroke the tessellation's internal edges. A shared diagonal should
   // read as one selected surface, with its boundary shown independently.
-  for (const auto &triangle : triangles)
-    DrawProjectedMeasurementTriangle(*draw, *viewport, viewProjection, triangle, kSurfaceSelectionFill);
+  if (!showsMeasurementBoxPreview()) {
+    for (const auto &triangle : triangles)
+      DrawProjectedMeasurementTriangle(*draw, *viewport, viewProjection, triangle, kSurfaceSelectionFill);
+  }
   if (hover)
     DrawProjectedMeasurementTriangle(*draw, *viewport, viewProjection, *hover, IM_COL32(159, 211, 252, 70));
   draw->Flags = savedFlags | ImDrawListFlags_AntiAliasedLines;
@@ -6813,7 +6917,9 @@ void GuiManager::drawSurfaceSelectionOverlay(
 
 void GuiManager::drawMeasurementRegionOverlay(
     const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection, ViewportTool tool,
-    std::span<const glm::dvec2> framebufferPath, glm::dvec2 framebufferExtent) const {
+    std::span<const glm::dvec2> framebufferPath, glm::dvec2 framebufferExtent,
+    std::span<const std::array<glm::dvec3, 3>> clippedSourceTriangles,
+    std::span<const std::array<glm::dvec3, 3>> clippedSolidBoundary) const {
   using renderer::MeasurementRegionMode;
   const auto mode = surfaceSelectionControls_.regionMode;
   if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() ||
@@ -6840,9 +6946,18 @@ void GuiManager::drawMeasurementRegionOverlay(
   if (mode == MeasurementRegionMode::Box) {
     const auto &box = surfaceSelectionControls_.regionBox;
     if (const auto gizmo = renderer::BuildMeasurementRegionBoxGizmo(box)) {
+      if (showsMeasurementBoxPreview()) {
+        draw->Flags &= ~ImDrawListFlags_AntiAliasedFill;
+        for (const auto &triangle : clippedSolidBoundary)
+          DrawProjectedMeasurementTriangle(*draw, *viewport, viewProjection, triangle, kBoxClippedSolidFill);
+        for (const auto &triangle : clippedSourceTriangles)
+          DrawProjectedMeasurementTriangle(*draw, *viewport, viewProjection, triangle, kBoxClippedSurfaceFill);
+        draw->Flags = savedFlags | ImDrawListFlags_AntiAliasedLines;
+      }
       constexpr ImU32 boxColor = IM_COL32(214, 229, 241, 255);
       constexpr std::array axisColors{IM_COL32(248, 107, 108, 255), IM_COL32(111, 223, 144, 255),
                                       IM_COL32(102, 177, 255, 255)};
+      constexpr std::array axisLabels{"X", "Y", "Z"};
       const auto project = [&](glm::dvec3 world) -> std::optional<ImVec2> {
         const auto point = renderer::ProjectMeasurementPoint(viewProjection, viewportSize, world);
         return point ? std::optional{screenPoint(point->screenPixels)} : std::nullopt;
@@ -6897,6 +7012,12 @@ void GuiManager::drawMeasurementRegionOverlay(
           const float outer = 6.5f * dpi, inner = 4.6f * dpi;
           draw->AddRectFilled({x - outer, y - outer}, {x + outer, y + outer}, outline, 2.0f * dpi);
           draw->AddRectFilled({x - inner, y - inner}, {x + inner, y + inner}, axisColors[face / 2], 1.0f * dpi);
+          if (face % 2 == 1) {
+            const ImVec2 label{x + outer + 3.0f * dpi, y - 0.5f * ImGui::GetTextLineHeight()};
+            const auto name = axisLabels[face / 2];
+            draw->AddText({label.x + dpi, label.y + dpi}, outline, name);
+            draw->AddText(label, axisColors[face / 2], name);
+          }
         }
       }
       for (size_t axis = 0; axis < axisColors.size(); ++axis) {
