@@ -1,7 +1,10 @@
 from collections import Counter
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+from textwrap import dedent
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -51,6 +54,43 @@ TELEMETRY = {"gpu": "Example Adapter", "vendorId": 0x1002, "deviceId": 0x1234,
 
 
 class DeviceMatrixTests(unittest.TestCase):
+    def test_only_exr_validation_requires_opencv(self):
+        program = dedent("""\
+            import contextlib
+            import io
+            from pathlib import Path
+            import sys
+            from unittest.mock import patch
+
+            sys.modules["cv2"] = None
+            import run_device_matrix as matrix
+            import ddgi_queue_runtime_regression as queues
+
+            help_output = io.StringIO()
+            with patch.object(sys, "argv", ["matrix", "--help"]), contextlib.redirect_stdout(help_output):
+                try:
+                    matrix.main()
+                except SystemExit as error:
+                    assert error.code == 0
+            assert "--mode" in help_output.getvalue()
+
+            for mode in ("cpu", "timing"):
+                args = ["matrix", "--mode", mode, "--build-dir", ".", "--output", "unused"]
+                with patch.object(sys, "argv", args), patch.object(matrix, "run_matrix", return_value=0) as run:
+                    assert matrix.main() == 0
+                    assert run.call_args.args[0].mode == mode
+
+            try:
+                queues.read_sample(Path("unused.exr"), (640, 480), "deferred-raster", "test")
+            except ValueError as error:
+                assert "requires OpenCV with OpenEXR support" in str(error)
+            else:
+                raise AssertionError("Reading an EXR did not require OpenCV")
+            """)
+        check = subprocess.run([sys.executable, "-B", "-c", program], cwd=Path(__file__).resolve().parent,
+                               capture_output=True, text=True, timeout=30)
+        self.assertEqual(check.returncode, 0, check.stderr)
+
     def test_full_inventory_retains_limits_formats_and_queue_caps(self):
         device = select_device(parse_vulkaninfo(GPU), "01234567-89ab-cdef-0123-456789abcdef")
         self.assertEqual(device["identity"]["raw"]["driverVersion"], "7.8.9 (12345)")
