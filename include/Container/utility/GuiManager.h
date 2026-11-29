@@ -42,6 +42,7 @@
 #include "Container/renderer/bim/BimServiceRouteOverlay.h"
 #include "Container/renderer/bim/BimSunHours.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/ViewportMeasurementAngle.h"
 #include "Container/renderer/bim/ViewportMeasurementUnits.h"
 #include "Container/renderer/lighting/EditableLight.h"
 #include "Container/renderer/temporal/TemporalState.h"
@@ -142,6 +143,8 @@ struct MeasurementCandidate {
   std::string occurrenceLabel{};
   std::optional<double> metersPerRendererUnit{};
   std::optional<glm::dvec3> projectCoordinates{};
+  std::optional<std::array<glm::dvec3, 2>> worldEdge{};
+  std::optional<std::array<glm::dvec3, 3>> worldFace{};
 };
 
 enum class TransformSpace : uint32_t {
@@ -1574,12 +1577,19 @@ private:
   void drawRendererDiagnosticsTiming();
   void drawRendererDiagnosticsPasses();
   void drawRendererDiagnosticsAssets();
-  enum class MeasurementMode { TwoPoint, Chained };
+  enum class MeasurementMode { TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle };
   struct MeasurementAnchor;
+  using MeasurementResult = std::variant<container::renderer::ViewportRulerDistance,
+                                         container::renderer::ViewportMeasurementAngle>;
   void clearMeasurementDraft();
   void editSavedMeasurement(size_t index);
   void drawMeasurementAnchors();
-  [[nodiscard]] bool measurementIsChained() const;
+  void drawMeasurementResults();
+  [[nodiscard]] MeasurementMode measurementDraftMode() const;
+  [[nodiscard]] static bool isAngleMeasurement(MeasurementMode mode);
+  [[nodiscard]] static size_t measurementMinimumPointCount(MeasurementMode mode);
+  [[nodiscard]] static std::string measurementAnchorLabel(MeasurementMode mode, size_t index);
+  [[nodiscard]] static const char *measurementAngleDescription(MeasurementMode mode);
   [[nodiscard]] bool canPlaceMeasurementPoint() const;
   bool setMeasurementAnchor(MeasurementAnchor anchor,
                             std::optional<size_t> replacement = std::nullopt);
@@ -1587,6 +1597,14 @@ private:
       const MeasurementCandidate *prospective = nullptr) const;
   [[nodiscard]] std::optional<container::renderer::ViewportRulerDistance>
   measureDraftPath(double unitsToMeters) const;
+  [[nodiscard]] std::optional<container::renderer::ViewportMeasurementAngle> measureDraftAngle() const;
+  [[nodiscard]] static std::optional<container::renderer::ViewportMeasurementAngle>
+  measureAngle(MeasurementMode mode, std::span<const MeasurementCandidate> points);
+  [[nodiscard]] static std::string angleValueLabel(double radians);
+  void drawAngleMeasurementOverlay(const GuiPanelBounds &clipBounds,
+                                   const glm::dmat4 &viewProjection,
+                                   std::span<const MeasurementCandidate> points,
+                                   MeasurementMode mode, std::optional<size_t> activePoint) const;
   void drawDdgiControls();
   void drawDdgiRoomPlanControls();
   void drawBimHardClashPanel(const BimInspectionState &inspection);
@@ -1611,7 +1629,7 @@ private:
     uint32_t id{0};
     MeasurementMode mode{MeasurementMode::TwoPoint};
     std::vector<MeasurementAnchor> points{};
-    container::renderer::ViewportRulerDistance path{};
+    MeasurementResult result{};
     container::renderer::MeasurementScale scale{};
   };
 

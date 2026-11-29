@@ -1,6 +1,7 @@
 #include "Container/geometry/GltfModelLoader.h"
 #include "Container/geometry/IfcTessellatedLoader.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/ViewportMeasurementAngle.h"
 #include "Container/renderer/bim/ViewportMeasurementUnits.h"
 #include "Container/utility/GltfSceneInstancing.h"
 
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <filesystem>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <string>
@@ -36,6 +38,7 @@ using container::renderer::MeasurementSnapKind;
 using container::renderer::MeasurementSurfaceHit;
 using container::renderer::MeasurementTriangleCullMode;
 using container::renderer::ProjectMeasurementPoint;
+using container::renderer::ProjectMeasurementSegment;
 using container::renderer::ResolveMeasurementBoundsSnap;
 using container::renderer::ResolveMeasurementSnap;
 
@@ -292,6 +295,8 @@ TEST(BimMeasurementSnappingTests, VertexRadiusUsesPresentationPixelsAtBothScales
                                                baseCursor * scale, 9.0 * scale);
     ASSERT_TRUE(vertex);
     EXPECT_EQ(vertex->worldPosition, kObliqueTriangle[0]);
+    EXPECT_FALSE(vertex->worldEdge);
+    EXPECT_FALSE(vertex->worldFace);
     EXPECT_NEAR(vertex->screenDistancePixels, std::hypot(7.0, 4.0) * scale, 1.0e-12);
     EXPECT_FALSE(ResolveMeasurementSnap(hit, MeasurementSnapKind::Vertex,
                                          projection, kViewport * scale,
@@ -315,6 +320,9 @@ TEST(BimMeasurementSnappingTests, PerspectiveEdgeUsesActualClosestPointAndWorldM
                                             kViewport, cursor, 2.0);
   ASSERT_TRUE(edge);
   EXPECT_EQ(edge->kind, MeasurementSnapKind::Edge);
+  ASSERT_TRUE(edge->worldEdge);
+  EXPECT_EQ(*edge->worldEdge, (std::array{hit.triangle[0], hit.triangle[1]}));
+  EXPECT_FALSE(edge->worldFace);
   EXPECT_NEAR(edge->worldPosition.x, -0.4, 1.0e-12);
   EXPECT_NEAR(edge->worldPosition.z, -3.2, 1.0e-12);
   EXPECT_FALSE(ResolveMeasurementSnap(hit, MeasurementSnapKind::EdgeMidpoint,
@@ -328,6 +336,7 @@ TEST(BimMeasurementSnappingTests, PerspectiveEdgeUsesActualClosestPointAndWorldM
       screenMidpoint->screenPixels, 2.0);
   ASSERT_TRUE(snapMidpoint);
   EXPECT_EQ(snapMidpoint->worldPosition, midpoint);
+  EXPECT_EQ(snapMidpoint->worldEdge, edge->worldEdge);
 }
 
 TEST(BimMeasurementSnappingTests, EdgeRemainsUsableWhenOneEndpointIsBehindCamera) {
@@ -344,6 +353,64 @@ TEST(BimMeasurementSnappingTests, EdgeRemainsUsableWhenOneEndpointIsBehindCamera
                                                  projected->screenPixels, 1.0);
   ASSERT_TRUE(candidate);
   EXPECT_NEAR(glm::length(candidate->worldPosition - edgePoint), 0.0, 1.0e-12);
+  ASSERT_TRUE(candidate->worldEdge);
+  EXPECT_EQ(*candidate->worldEdge, (std::array{hit.triangle[0], hit.triangle[1]}));
+
+  EXPECT_FALSE(ProjectMeasurementPoint(projection, kViewport, hit.triangle[0]));
+  const auto visibleEdge = ProjectMeasurementSegment(projection, kViewport,
+                                                      hit.triangle[0], hit.triangle[1]);
+  ASSERT_TRUE(visibleEdge);
+  EXPECT_NEAR(visibleEdge->front().screenPixels.x, 0.0, 1.0e-12);
+  const auto end = ProjectMeasurementPoint(projection, kViewport, hit.triangle[1]);
+  ASSERT_TRUE(end);
+  EXPECT_EQ(visibleEdge->back().screenPixels, end->screenPixels);
+}
+
+TEST(BimMeasurementSnappingTests, PickedGeometryMeasuresRotatedScaledEdgesAndFacesInWorldSpace) {
+  using namespace container::renderer;
+  const std::array triangle{glm::dvec3(0, 0, 0), glm::dvec3(1, 0, 0), glm::dvec3(0, 1, 0)};
+  const glm::dmat4 plain = glm::translate(glm::dmat4(1.0), glm::dvec3(-1, 0, -4));
+  const glm::dmat4 rotated = glm::scale(
+      glm::rotate(glm::translate(glm::dmat4(1.0), glm::dvec3(1, 0, -4)),
+                  std::numbers::pi_v<double> / 2.0, glm::dvec3(0, 1, 0)),
+      glm::dvec3(2, 1, 0.5));
+  const glm::dmat4 projection(container::math::orthoRH_ReverseZ(
+      -4.0f, 4.0f, -4.0f, 4.0f, 0.1f, 100.0f));
+  const glm::dmat4 view = glm::lookAt(glm::dvec3(5, 2, 3), glm::dvec3(0, 0, -4), glm::dvec3(0, 1, 0));
+  const glm::dmat4 viewProjection = projection * view;
+  std::array<MeasurementSnapPoint, 2> faces;
+  std::array<MeasurementSnapPoint, 2> edges;
+  const std::array placements{plain, rotated};
+  for (size_t index = 0; index < placements.size(); ++index) {
+    const auto& placement = placements[index];
+    const auto facePoint = glm::dvec3(placement * glm::dvec4(0.25, 0.25, 0, 1));
+    const auto faceCursor = ProjectMeasurementPoint(viewProjection, kViewport, facePoint);
+    ASSERT_TRUE(faceCursor);
+    const auto ray = MakeMeasurementPickRay(glm::inverse(viewProjection), kViewport, faceCursor->screenPixels);
+    ASSERT_TRUE(ray);
+    const auto hit = IntersectMeasurementTriangle(ray->origin, ray->direction, triangle, placement);
+    ASSERT_TRUE(hit);
+    const auto face = ResolveMeasurementSnap(*hit, MeasurementSnapKind::FaceInterior,
+        viewProjection, kViewport, faceCursor->screenPixels, 1.0);
+    ASSERT_TRUE(face && face->worldFace);
+    EXPECT_FALSE(face->worldEdge);
+    EXPECT_EQ(*face->worldFace, hit->triangle);
+    faces[index] = *face;
+
+    const auto edgePoint = glm::dvec3(placement * glm::dvec4(0.5, 0, 0, 1));
+    const auto edgeCursor = ProjectMeasurementPoint(viewProjection, kViewport, edgePoint);
+    ASSERT_TRUE(edgeCursor);
+    const auto edge = ResolveMeasurementSnap(*hit, MeasurementSnapKind::Edge,
+        viewProjection, kViewport, edgeCursor->screenPixels, 1.0);
+    ASSERT_TRUE(edge && edge->worldEdge);
+    EXPECT_EQ(*edge->worldEdge, (std::array{hit->triangle[0], hit->triangle[1]}));
+    edges[index] = *edge;
+  }
+  const auto edgeAngle = MeasureViewportEdgeAngle(*edges[0].worldEdge, *edges[1].worldEdge);
+  const auto faceAngle = MeasureViewportFaceAngle(*faces[0].worldFace, *faces[1].worldFace);
+  ASSERT_TRUE(edgeAngle && faceAngle);
+  EXPECT_NEAR(edgeAngle->radians, std::numbers::pi_v<double> / 2.0, 1.0e-12);
+  EXPECT_NEAR(faceAngle->radians, std::numbers::pi_v<double> / 2.0, 1.0e-12);
 }
 
 TEST(BimMeasurementSnappingTests, InfiniteReverseZCameraMakesFinitePickRay) {
@@ -384,12 +451,17 @@ void VerifyImportedRuler(std::span<const ImportedRulerTriangle> triangles,
   using namespace container::renderer;
   const std::array expected{glm::dvec3(1, 1, -2), glm::dvec3(4, 1, -2), glm::dvec3(4, 5, -2)};
   const std::array names{"Anchor A", "Anchor B", "Anchor C"};
+  const std::array risingEdges{
+      std::array{glm::dvec3(0.75, 0.75, -2), glm::dvec3(1, 1.5, -2)},
+      std::array{glm::dvec3(3.5, 0.875, -2), glm::dvec3(4, 1.25, -2)}};
   const glm::dmat4 projection(container::math::orthoRH_ReverseZ(
       -8.0f, 8.0f, -8.0f, 8.0f, 0.1f, 100.0f));
   const auto view = glm::lookAt(glm::dvec3(5, 6, 16), glm::dvec3(5, 6, -4), glm::dvec3(0, 1, 0));
   const auto viewProjection = projection * view;
   const auto inverseViewProjection = glm::inverse(viewProjection);
   std::array<glm::dvec3, 3> points;
+  std::array<std::array<glm::dvec3, 2>, 2> edges;
+  std::array<std::array<glm::dvec3, 3>, 2> faces;
   for (size_t index = 0; index < expected.size(); ++index) {
     SCOPED_TRACE(names[index]);
     const glm::dvec3 expectedWorld = expected[index] * double(kRulerImportScale);
@@ -414,7 +486,31 @@ void VerifyImportedRuler(std::span<const ImportedRulerTriangle> triangles,
         viewProjection, kViewport, pixel->screenPixels, 12.0);
     ASSERT_TRUE(snap);
     EXPECT_LT(glm::length(snap->worldPosition - expectedWorld), 1e-5);
+    EXPECT_FALSE(snap->worldEdge);
+    EXPECT_FALSE(snap->worldFace);
     points[index] = snap->worldPosition;
+
+    if (index < risingEdges.size()) {
+      const auto face = ResolveMeasurementSnap(*nearest, MeasurementSnapKind::FaceInterior,
+          viewProjection, kViewport, pixel->screenPixels, 1.0);
+      ASSERT_TRUE(face && face->worldFace);
+      EXPECT_EQ(*face->worldFace, nearest->triangle);
+      faces[index] = *face->worldFace;
+
+      const auto expectedStart = risingEdges[index][0] * double(kRulerImportScale);
+      const auto expectedEnd = risingEdges[index][1] * double(kRulerImportScale);
+      const auto edgePixel = ProjectMeasurementPoint(viewProjection, kViewport,
+                                                      glm::mix(expectedStart, expectedEnd, 0.5));
+      ASSERT_TRUE(edgePixel);
+      const auto edge = ResolveMeasurementSnap(*nearest, MeasurementSnapKind::Edge,
+          viewProjection, kViewport, edgePixel->screenPixels, 1.0);
+      ASSERT_TRUE(edge && edge->worldEdge);
+      const auto& [start, end] = *edge->worldEdge;
+      const double errorForward = glm::length(start - expectedStart) + glm::length(end - expectedEnd);
+      const double errorBackward = glm::length(start - expectedEnd) + glm::length(end - expectedStart);
+      EXPECT_LT(std::min(errorForward, errorBackward), 1e-5);
+      edges[index] = *edge->worldEdge;
+    }
   }
 
   const std::array chain{points[0], points[1], points[1], points[2]};
@@ -440,6 +536,12 @@ void VerifyImportedRuler(std::span<const ImportedRulerTriangle> triangles,
   EXPECT_NEAR(ruler->endpointSpan.distance * centimeters.multiplier, 500.0, tolerance * 100.0);
   EXPECT_NEAR(ruler->endpointSpan.distance * millimeters.multiplier, 5000.0, tolerance * 1000.0);
   EXPECT_NEAR(ruler->endpointSpan.distance, 5.0, tolerance);
+
+  const auto edgeAngle = MeasureViewportEdgeAngle(edges[0], edges[1]);
+  const auto faceAngle = MeasureViewportFaceAngle(faces[1], faces[0]);
+  ASSERT_TRUE(edgeAngle && faceAngle);
+  EXPECT_NEAR(edgeAngle->radians, std::atan2(0.75, 0.25) - std::atan2(0.375, 0.5), tolerance);
+  EXPECT_NEAR(faceAngle->radians, 0.0, tolerance);
 }
 
 TEST(BimMeasurementSnappingTests, ImportedGltfMetreRulerUsesScaledOccurrences) {

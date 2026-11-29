@@ -1,6 +1,8 @@
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/ViewportMeasurementAngle.h"
 
 #include <glm/geometric.hpp>
+#include <glm/trigonometric.hpp>
 
 #include <algorithm>
 #include <array>
@@ -57,9 +59,14 @@ ProjectMeasurementClipPoint(glm::dvec4 clip, glm::dvec2 viewportPixels) {
           point.w - point.y, point.z, point.w - point.z};
 }
 
-[[nodiscard]] std::optional<glm::dvec3> ClosestMeasurementEdgePoint(
-    glm::dvec3 a, glm::dvec3 b, const glm::dmat4 &viewProjection,
-    glm::dvec2 viewportPixels, glm::dvec2 cursorPixels) {
+struct ClippedMeasurementSegment {
+  std::array<MeasurementProjectedPoint, 2> endpoints;
+  glm::dvec2 sourceRange;
+  glm::dvec2 clipWeights;
+};
+
+[[nodiscard]] std::optional<ClippedMeasurementSegment> ClipProjectMeasurementSegment(
+    const glm::dmat4 &viewProjection, glm::dvec2 viewportPixels, glm::dvec3 a, glm::dvec3 b) {
   const glm::dvec4 clipA = viewProjection * glm::dvec4(a, 1.0);
   const glm::dvec4 clipB = viewProjection * glm::dvec4(b, 1.0);
   const auto distancesA = ClipPlaneDistances(clipA);
@@ -90,21 +97,31 @@ ProjectMeasurementClipPoint(glm::dvec4 clip, glm::dvec2 viewportPixels) {
   if (!screenFirst || !screenLast) {
     return std::nullopt;
   }
+  return ClippedMeasurementSegment{{*screenFirst, *screenLast}, {first, last},
+                                   {clipFirst.w, clipLast.w}};
+}
 
-  const glm::dvec2 screenVector = screenLast->screenPixels - screenFirst->screenPixels;
+[[nodiscard]] std::optional<glm::dvec3> ClosestMeasurementEdgePoint(
+    glm::dvec3 a, glm::dvec3 b, const glm::dmat4 &viewProjection,
+    glm::dvec2 viewportPixels, glm::dvec2 cursorPixels) {
+  const auto segment = ClipProjectMeasurementSegment(viewProjection, viewportPixels, a, b);
+  if (!segment) return std::nullopt;
+  const auto& [screenFirst, screenLast] = segment->endpoints;
+  const glm::dvec2 screenVector = screenLast.screenPixels - screenFirst.screenPixels;
   const double screenLengthSquared = glm::dot(screenVector, screenVector);
   if (screenLengthSquared == 0.0) {
-    return glm::mix(a, b, screenFirst->depth >= screenLast->depth ? first : last);
+    return glm::mix(a, b, screenFirst.depth >= screenLast.depth ? segment->sourceRange.x
+                                                               : segment->sourceRange.y);
   }
   const double screenFraction = std::clamp(
-      glm::dot(cursorPixels - screenFirst->screenPixels, screenVector) /
+      glm::dot(cursorPixels - screenFirst.screenPixels, screenVector) /
           screenLengthSquared,
       0.0, 1.0);
   // Undo the perspective divide when mapping the closest screen point back to
   // the edge. A screen midpoint is generally not the world-space midpoint.
-  const double worldFraction = screenFraction * clipFirst.w /
-      std::lerp(clipLast.w, clipFirst.w, screenFraction);
-  return glm::mix(a, b, std::lerp(first, last, worldFraction));
+  const double worldFraction = screenFraction * segment->clipWeights.x /
+      std::lerp(segment->clipWeights.y, segment->clipWeights.x, screenFraction);
+  return glm::mix(a, b, std::lerp(segment->sourceRange.x, segment->sourceRange.y, worldFraction));
 }
 
 [[nodiscard]] std::optional<MeasurementSnapPoint> MeasureSnapScreenDistance(
@@ -245,21 +262,8 @@ BimMeasurementResult ComputeBimMeasurement(glm::vec3 a, glm::vec3 b) {
 }
 
 float ComputeBimAngleDegrees(glm::vec3 a, glm::vec3 vertex, glm::vec3 c) {
-  if (!IsFinite(a) || !IsFinite(vertex) || !IsFinite(c)) {
-    return 0.0f;
-  }
-
-  const glm::vec3 ab = a - vertex;
-  const glm::vec3 cb = c - vertex;
-  const float abLength = Length(ab);
-  const float cbLength = Length(cb);
-  if (abLength <= 0.0f || cbLength <= 0.0f) {
-    return 0.0f;
-  }
-
-  const float dot =
-      (ab.x * cb.x + ab.y * cb.y + ab.z * cb.z) / (abLength * cbLength);
-  return std::acos(std::clamp(dot, -1.0f, 1.0f)) * kRadiansToDegrees;
+  const auto angle = MeasureViewportPointAngle(ToDvec3(a), ToDvec3(vertex), ToDvec3(c));
+  return angle ? static_cast<float>(glm::degrees(angle->radians)) : 0.0f;
 }
 
 float ComputeBimPolygonArea(std::span<const glm::vec3> points,
@@ -458,6 +462,14 @@ std::optional<MeasurementProjectedPoint> ProjectMeasurementPoint(
                                      viewportPixels);
 }
 
+std::optional<std::array<MeasurementProjectedPoint, 2>> ProjectMeasurementSegment(
+    const glm::dmat4 &viewProjection, glm::dvec2 viewportPixels,
+    glm::dvec3 worldStart, glm::dvec3 worldEnd) {
+  if (!IsValidViewport(viewportPixels)) return std::nullopt;
+  const auto segment = ClipProjectMeasurementSegment(viewProjection, viewportPixels, worldStart, worldEnd);
+  return segment ? std::optional{segment->endpoints} : std::nullopt;
+}
+
 std::optional<MeasurementSnapPoint> ResolveMeasurementSnap(
     const MeasurementSurfaceHit &surface, MeasurementSnapKind kind,
     const glm::dmat4 &viewProjection, glm::dvec2 viewportPixels,
@@ -475,7 +487,9 @@ std::optional<MeasurementSnapPoint> ResolveMeasurementSnap(
     if (candidate && (!best || candidate->screenDistancePixels < best->screenDistancePixels) &&
         (!isVisible || isVisible(point))) {
       best = candidate;
+      return true;
     }
+    return false;
   };
 
   switch (kind) {
@@ -485,8 +499,9 @@ std::optional<MeasurementSnapPoint> ResolveMeasurementSnap(
   case MeasurementSnapKind::FaceInterior:
     if (surface.barycentric.x > kMeasurementTolerance &&
         surface.barycentric.y > kMeasurementTolerance &&
-        surface.barycentric.z > kMeasurementTolerance) {
-      consider(surface.worldPosition);
+        surface.barycentric.z > kMeasurementTolerance &&
+        consider(surface.worldPosition)) {
+      best->worldFace = surface.triangle;
     }
     break;
   case MeasurementSnapKind::Vertex:
@@ -499,11 +514,11 @@ std::optional<MeasurementSnapPoint> ResolveMeasurementSnap(
     for (size_t i = 0; i < surface.triangle.size(); ++i) {
       const glm::dvec3 a = surface.triangle[i];
       const glm::dvec3 b = surface.triangle[(i + 1u) % surface.triangle.size()];
-      if (kind == MeasurementSnapKind::EdgeMidpoint) {
-        consider(a + (b - a) * 0.5);
-      } else if (const auto closest = ClosestMeasurementEdgePoint(
-                     a, b, viewProjection, viewportPixels, cursorPixels)) {
-        consider(*closest);
+      const auto point = kind == MeasurementSnapKind::EdgeMidpoint
+          ? std::optional{a + (b - a) * 0.5}
+          : ClosestMeasurementEdgePoint(a, b, viewProjection, viewportPixels, cursorPixels);
+      if (point && consider(*point)) {
+        best->worldEdge = std::array{a, b};
       }
     }
     break;
