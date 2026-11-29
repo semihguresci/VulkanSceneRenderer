@@ -12,6 +12,17 @@ These images describe the current source branch. The published v0.2.0 TAA
 preview is an older prerelease, and local validation packages are not published
 releases.
 
+## Docked editor captures
+
+`editor-docked.png` shows the pinned buildingSMART Tekla House STEP IFC with
+source-elevation floor-plan linework. `robot-sensors-docked.png` uses the
+project's inspection-room IFC with the simulator publishing RGB, depth, and
+telemetry. Both are 1600 × 1000 window PNGs from the inline Vulkan ray-query
+path tracer, using six bounces, AgX tone mapping, and OptiX display denoising.
+The Tekla image uses 512 samples per pixel and a 1,024 MiB ray-surface metadata
+limit. The robot image uses 256 samples per pixel. The live RGB and depth panels
+show the simulator's sensor images beside the path-traced viewport. [Workflow audit](../../workflow-audit.md) · [Live robot sensor setup](../../bim-live-robot-sensors.md)
+
 ## Models and credits
 
 The two glTF assets come from Khronos glTF Sample Assets at

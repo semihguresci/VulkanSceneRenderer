@@ -1,6 +1,6 @@
 {
   "name": "imgui",
-  "description": "Pinned latest project dependency; see source pin in portfile.cmake",
+  "description": "Dear ImGui with docking and the project's GLFW and Vulkan backends",
   "license": "MIT",
   "version": "1.93.0",
   "dependencies": [

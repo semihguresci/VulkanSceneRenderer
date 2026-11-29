@@ -9831,7 +9831,6 @@ void RendererFrontend::presentSceneControls() {
       });
   subs_.guiManager->drawEditorStatusBar();
   const auto workspace = subs_.guiManager->workspaceLayout(showSensors, showReplay);
-  const float rightInset = std::max(workspace.sensor.size.x, workspace.replay.size.x);
 
   syncCameraSelectionPivotOverride();
   container::ui::ViewportNavigationState navigationState{};
@@ -9849,7 +9848,7 @@ void RendererFrontend::presentSceneControls() {
     }
   }
   subs_.guiManager->drawViewportNavigationOverlay(
-      navigationState,
+      workspace.center, navigationState,
       [this](container::ui::CameraViewPreset preset) {
         if (!subs_.cameraController) {
           return;
@@ -9881,7 +9880,7 @@ void RendererFrontend::presentSceneControls() {
         subs_.cameraController->toggleProjectionMode(
             sceneState_.selectedMeshNode);
         refreshCameraData();
-      }, rightInset);
+      });
   drawBimTwinReplay(workspace.replay);
   drawLiveRobotSensors(workspace.sensor);
   drawLiveRobotOverlay();

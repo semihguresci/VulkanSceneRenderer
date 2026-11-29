@@ -326,6 +326,8 @@ private:
   uint32_t materialCatalogRuntime_{UINT32_MAX};
   uint64_t materialCatalogAsset_{};
   std::string materialCatalogError_;
+  std::optional<container::ui::MaterialInspectorTarget> materialEditErrorTarget_;
+  std::string materialEditError_;
   std::optional<container::ui::ResourceCatalogTarget> resourceCatalogSelection_;
   std::string resourceCatalogError_;
   std::string materialTextureError_;

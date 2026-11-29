@@ -71,6 +71,9 @@ using container::renderer::EditableLightType;
 using container::renderer::ScenePrimitiveKind;
 
 namespace {
+constexpr const char* kEditorDockspace = "VulkanSceneRenderer Workspace";
+constexpr float kEditorCommandPadding = 5.0f;
+constexpr float kEditorStatusPadding = 4.0f;
 
 // The backend writes widget vertex colors directly to the color attachment.
 // Author the palette in display sRGB and let sRGB attachments do the encoding.
@@ -107,6 +110,7 @@ void ApplyEditorStyle(VkFormat colorFormat, float dpiScale) {
   style.TabRounding = 4.f;
   style.SeparatorTextPadding = {0.f, 6.f};
   style.SeparatorTextBorderSize = 1.f;
+  style.DockingSeparatorSize = 3.f;
   style.WindowBorderSize = 1.f;
   style.PopupBorderSize = 1.f;
   constexpr uint32_t canvas = 0x14181E;
@@ -155,6 +159,9 @@ void ApplyEditorStyle(VkFormat colorFormat, float dpiScale) {
   colors[ImGuiCol_TabSelectedOverline] = color(accent);
   colors[ImGuiCol_TabDimmed] = color(canvas);
   colors[ImGuiCol_TabDimmedSelected] = color(control);
+  colors[ImGuiCol_TabDimmedSelectedOverline] = color(0x699CE5);
+  colors[ImGuiCol_DockingPreview] = color(accent, 0.55f);
+  colors[ImGuiCol_DockingEmptyBg] = color(canvas);
   colors[ImGuiCol_TableHeaderBg] = color(control);
   colors[ImGuiCol_TableBorderStrong] = color(divider);
   colors[ImGuiCol_TableBorderLight] = color(divider, 0.48f);
@@ -2251,6 +2258,7 @@ void validateMaterialSnapshot(const MaterialInspectorSnapshot& snapshot) {
   if(snapshot.name.size()>4096 || snapshot.error.size()>4096 || snapshot.choices.size()>65536 ||
       snapshot.bindingOperationsError.size()>4096 || snapshot.assignmentChoices.size()>65536 ||
       snapshot.textureEditingError.size()>4096 || snapshot.textureChoices.size()>65536 ||
+      snapshot.editBlockedReason.size()>4096 || snapshot.editError.size()>4096 ||
       snapshot.catalogChoices.size()>65536 || snapshot.materialRetirementReason.size()>4096 || snapshot.materialCatalogError.size()>4096)
     throw std::invalid_argument("Material inspector metadata exceeds its limits");
   size_t bytes=0;
@@ -2409,6 +2417,8 @@ void GuiManager::queueMaterialEditRequest(QueuedMaterialEdit queued) {
   if(!materialInspector_.available || queued.target!=materialInspector_.target ||
       queued.request.sourceMaterial!=queued.target.sourceMaterial)
     throw std::invalid_argument("This material selection has changed; refresh it before editing");
+  if (!materialInspector_.editBlockedReason.empty() && queued.request.phase != MaterialPhase::Cancel)
+    throw std::invalid_argument(materialInspector_.editBlockedReason);
   const auto& patch=queued.request.patch;
   const bool emptyPatch=patch.values.empty() && patch.extensions.empty() && !patch.alphaMode && !patch.doubleSided && !patch.name && patch.textures.empty();
   if(resourceCatalogActionPending() && (queued.request.phase!=MaterialPhase::End || !emptyPatch))
@@ -2431,20 +2441,40 @@ std::vector<QueuedMaterialEdit> GuiManager::consumeMaterialEditRequests() {
 }
 
 void GuiManager::finishMaterialInspectorGesture(bool cancel) {
-  if(!materialDraftProperty_) return;
+  const auto property = std::exchange(materialDraftProperty_, std::nullopt);
+  const auto gesture = std::exchange(materialGesture_, 0);
+  if (!property) return;
+  const auto& number = materialInspector_.numeric[size_t(*property)];
+  if (!gesture && (cancel || materialNumericDraft_ == number.authored)) return;
+
   container::material::GltfMaterialEditRequest request;
-  request.sourceMaterial=materialInspector_.target.sourceMaterial;request.gestureId=materialGesture_;
-  request.phase=cancel?MaterialPhase::Cancel:MaterialPhase::End;
-  if(!cancel) request.patch.values.push_back({*materialDraftProperty_,materialNumericValue(materialNumericDraft_,
-      materialInspector_.numeric[size_t(*materialDraftProperty_)].components)});
-  queueMaterialEditRequest({materialInspector_.target,std::move(request)});
-  materialDraftProperty_.reset();materialGesture_=0;
+  request.sourceMaterial = materialInspector_.target.sourceMaterial;
+  if (gesture) {
+    request.gestureId = gesture;
+    request.phase = cancel ? MaterialPhase::Cancel : MaterialPhase::End;
+  }
+  if (!cancel)
+    request.patch.values.push_back({*property, materialNumericValue(materialNumericDraft_, number.components)});
+  try {
+    queueMaterialEditRequest({materialInspector_.target, std::move(request)});
+  } catch (const std::invalid_argument&) {
+    // A typed value can lie outside the material domain. Discard it and
+    // restore any renderer preview from earlier in the same interaction.
+    if (gesture && !cancel) {
+      container::material::GltfMaterialEditRequest restore;
+      restore.sourceMaterial = materialInspector_.target.sourceMaterial;
+      restore.gestureId = gesture;
+      restore.phase = MaterialPhase::Cancel;
+      queueMaterialEditRequest({materialInspector_.target, std::move(restore)});
+    }
+    throw;
+  }
 }
 
 void GuiManager::setMaterialInspectorSnapshot(MaterialInspectorSnapshot snapshot) {
   validateMaterialSnapshot(snapshot);
   const bool changedBinding=!sameMaterialBinding(materialInspector_.target,snapshot.target);
-  if(!snapshot.available || changedBinding) {
+  if(!snapshot.available || changedBinding || !snapshot.editBlockedReason.empty()) {
     finishMaterialInspectorGesture(true);
     materialNameActive_=false;materialNameEdited_=false;materialInspectorError_.clear();
   }
@@ -2661,7 +2691,6 @@ void GuiManager::drawResourceCatalog(std::span<const tinygltf::Image> gltfArchiv
 }
 
 void GuiManager::drawMaterialInspector(std::span<const tinygltf::Image> gltfArchiveImages) {
-  drawResourceCatalog(gltfArchiveImages);
   const auto& snapshot=materialInspector_;
   ImGui::PushID("MaterialInspector");
   const std::array<uint64_t,6> ids{snapshot.target.graphIdentity,snapshot.target.assetIdentity,
@@ -2675,16 +2704,29 @@ void GuiManager::drawMaterialInspector(std::span<const tinygltf::Image> gltfArch
     container::material::GltfMaterialEditRequest request;request.sourceMaterial=snapshot.target.sourceMaterial;request.patch=std::move(patch);
     queueMaterialEditRequest({snapshot.target,std::move(request)});
   };
-  if(materialDraftProperty_ && ImGui::IsKeyPressed(ImGuiKey_Escape,false)) {
+  const bool cancelNumeric = materialDraftProperty_ &&
+      ImGui::IsKeyPressed(ImGuiKey_Escape, ImGuiInputFlags_None, ImGui::GetActiveID());
+  if(cancelNumeric) {
     report([&] {finishMaterialInspectorGesture(true);});ImGui::ClearActiveID();
   }
   if(materialDraftProperty_ && ImGui::GetActiveID()==0 && ImGui::GetCurrentContext()->ActiveIdPreviousFrame==0)
     report([&] {finishMaterialInspectorGesture(false);});
+  const bool factorsBlocked = !snapshot.editBlockedReason.empty();
+  const auto setLabeledWidth = [](const char* label) {
+    const float textWidth = ImGui::CalcTextSize(label).x;
+    ImGui::SetNextItemWidth(std::max(1.0f, ImGui::GetContentRegionAvail().x - textWidth -
+        ImGui::GetStyle().ItemInnerSpacing.x));
+  };
   ImGui::SeparatorText("Material");
-  if(!snapshot.catalogChoices.empty()) {
+  const auto drawCatalog = [&] {
+    if (snapshot.catalogChoices.empty()) {
+      if (!snapshot.materialCatalogError.empty()) ImGui::TextWrapped("%s", snapshot.materialCatalogError.c_str());
+      return;
+    }
     ImGui::BeginDisabled(materialTextureEditRequest_.has_value() || materialBindingOperationRequest_.has_value() ||
         materialBindingSelectionRequest_.has_value() || materialCatalogSelectionRequest_.has_value() || materialRetirementRequest_.has_value() || resourceCatalogActionPending());
     const auto selected=std::ranges::find(snapshot.catalogChoices,snapshot.catalogTarget.runtimeMaterial,&MaterialAssignmentChoice::runtimeMaterial);
+    setLabeledWidth("Material catalog");
     if(ImGui::BeginCombo("Material catalog",selected==snapshot.catalogChoices.end()?"Choose a material":selected->label.c_str())) {
       ImGuiListClipper clipper;clipper.Begin(int(snapshot.catalogChoices.size()));
       while(clipper.Step()) for(int row=clipper.DisplayStart;row<clipper.DisplayEnd;++row) {
@@ -2700,13 +2742,14 @@ void GuiManager::drawMaterialInspector(std::span<const tinygltf::Image> gltfArch
     ImGui::EndDisabled();ImGui::EndDisabled();
     if(!snapshot.materialRetirementReason.empty()) ImGui::TextWrapped("%s",snapshot.materialRetirementReason.c_str());
     if(!snapshot.materialCatalogError.empty()) ImGui::TextWrapped("%s",snapshot.materialCatalogError.c_str());
-    ImGui::TextDisabled("Deletion is undoable. Material selection here does not assign it to a surface.");
+    ShowItemTooltip("Catalog selection leaves surface assignments as they are. Deleted materials can be restored with Undo.");
     gltfXmpInspector_->drawCatalogMaterial(snapshot.catalogTarget.sourceMaterial);
-  } else if(!snapshot.materialCatalogError.empty()) ImGui::TextWrapped("%s",snapshot.materialCatalogError.c_str());
+  };
   if(!snapshot.choices.empty()) {
     const auto selected=std::ranges::find(snapshot.choices,snapshot.target.bindingGraphNode,&MaterialBindingChoice::graphNode);
     const auto* label=selected==snapshot.choices.end()?"Choose a surface":selected->label.c_str();
     ImGui::BeginDisabled(materialBindingOperationRequest_.has_value() || materialTextureEditRequest_.has_value() || materialRetirementRequest_.has_value() || materialCatalogSelectionRequest_.has_value() || resourceCatalogActionPending());
+    setLabeledWidth("Surface");
     if(ImGui::BeginCombo("Surface",label)) {
       ImGuiListClipper clipper;clipper.Begin(int(snapshot.choices.size()));
       while(clipper.Step()) for(int row=clipper.DisplayStart;row<clipper.DisplayEnd;++row) {
@@ -2719,46 +2762,65 @@ void GuiManager::drawMaterialInspector(std::span<const tinygltf::Image> gltfArch
     }
     ImGui::EndDisabled();
   }
-  gltfXmpInspector_->drawSurfaceMaterial(snapshot.target.sourceMaterial);
-  const bool bindingDisabled=!snapshot.bindingOperationsAvailable || materialBindingOperationRequest_.has_value() ||
+  const auto drawAssignment = [&] {
+    gltfXmpInspector_->drawSurfaceMaterial(snapshot.target.sourceMaterial);
+    const bool bindingDisabled=!snapshot.bindingOperationsAvailable || materialBindingOperationRequest_.has_value() ||
       materialBindingSelectionRequest_.has_value() || materialTextureEditRequest_.has_value() || materialRetirementRequest_.has_value() || materialCatalogSelectionRequest_.has_value() || resourceCatalogActionPending();
-  ImGui::BeginDisabled(bindingDisabled);
-  const auto destination=std::ranges::find_if(snapshot.assignmentChoices,[&](const auto& choice) {
-    return materialAssignmentDraft_ && *materialAssignmentDraft_==std::pair{choice.sourceMaterial,choice.runtimeMaterial};
-  });
-  if(ImGui::BeginCombo("Assign material",destination==snapshot.assignmentChoices.end()?"Choose a material":destination->label.c_str())) {
-    ImGuiListClipper clipper;clipper.Begin(int(snapshot.assignmentChoices.size()));
-    while(clipper.Step()) for(int row=clipper.DisplayStart;row<clipper.DisplayEnd;++row) {
-      const auto& choice=snapshot.assignmentChoices[size_t(row)];ImGui::PushID(int(choice.runtimeMaterial));
-      if(ImGui::Selectable(choice.label.c_str(),destination!=snapshot.assignmentChoices.end() &&
-          destination->runtimeMaterial==choice.runtimeMaterial))
-        materialAssignmentDraft_=std::pair{choice.sourceMaterial,choice.runtimeMaterial};
-      ImGui::PopID();
+    ImGui::BeginDisabled(bindingDisabled);
+    const auto destination=std::ranges::find_if(snapshot.assignmentChoices,[&](const auto& choice) {
+      return materialAssignmentDraft_ && *materialAssignmentDraft_==std::pair{choice.sourceMaterial,choice.runtimeMaterial};
+    });
+    setLabeledWidth("Assign material");
+    if(ImGui::BeginCombo("Assign material",destination==snapshot.assignmentChoices.end()?"Choose a material":destination->label.c_str())) {
+      ImGuiListClipper clipper;clipper.Begin(int(snapshot.assignmentChoices.size()));
+      while(clipper.Step()) for(int row=clipper.DisplayStart;row<clipper.DisplayEnd;++row) {
+        const auto& choice=snapshot.assignmentChoices[size_t(row)];ImGui::PushID(int(choice.runtimeMaterial));
+        if(ImGui::Selectable(choice.label.c_str(),destination!=snapshot.assignmentChoices.end() &&
+            destination->runtimeMaterial==choice.runtimeMaterial))
+          materialAssignmentDraft_=std::pair{choice.sourceMaterial,choice.runtimeMaterial};
+        ImGui::PopID();
+      }
+      ImGui::EndCombo();
     }
-    ImGui::EndCombo();
-  }
-  ImGui::BeginDisabled(!materialAssignmentDraft_ || materialAssignmentDraft_->second==snapshot.target.runtimeMaterial);
-  if(ImGui::Button("Assign")) report([&] {
-    queueMaterialBindingOperationRequest({snapshot.target,MaterialBindingOperation::Assign,
-        materialAssignmentDraft_->first,materialAssignmentDraft_->second,{}});
-  });
-  ImGui::EndDisabled();ImGui::SameLine();
-  ImGui::BeginDisabled(!snapshot.makeUniqueAvailable);
-  if(ImGui::Button("Make unique")) report([&] {
-    queueMaterialBindingOperationRequest({snapshot.target,MaterialBindingOperation::MakeUnique,
-        snapshot.target.sourceMaterial,snapshot.target.runtimeMaterial,{}});
-  });
-  ImGui::EndDisabled();
-  ImGui::EndDisabled();
-  if(!snapshot.bindingOperationsError.empty()) ImGui::TextWrapped("%s",snapshot.bindingOperationsError.c_str());
+    ImGui::BeginDisabled(!materialAssignmentDraft_ || materialAssignmentDraft_->second==snapshot.target.runtimeMaterial);
+    if(ImGui::Button("Assign")) report([&] {
+      queueMaterialBindingOperationRequest({snapshot.target,MaterialBindingOperation::Assign,
+          materialAssignmentDraft_->first,materialAssignmentDraft_->second,{}});
+    });
+    ImGui::EndDisabled();ImGui::SameLine();
+    ImGui::BeginDisabled(!snapshot.makeUniqueAvailable);
+    if(ImGui::Button("Make unique")) report([&] {
+      queueMaterialBindingOperationRequest({snapshot.target,MaterialBindingOperation::MakeUnique,
+          snapshot.target.sourceMaterial,snapshot.target.runtimeMaterial,{}});
+    });
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    if(!snapshot.bindingOperationsError.empty()) ImGui::TextWrapped("%s",snapshot.bindingOperationsError.c_str());
+  };
+  const auto drawLibraries = [&] {
+    if ((!snapshot.catalogChoices.empty() || !snapshot.materialCatalogError.empty()) &&
+        ImGui::CollapsingHeader("Material library", snapshot.available ? 0 : ImGuiTreeNodeFlags_DefaultOpen))
+      drawCatalog();
+    ImGui::PopID();
+    ImGui::PopID();
+    if ((resourceCatalog_.available || !resourceCatalog_.error.empty()) &&
+        ImGui::CollapsingHeader("Resource library", snapshot.available ? 0 : ImGuiTreeNodeFlags_DefaultOpen))
+      drawResourceCatalog(gltfArchiveImages);
+  };
   if(!snapshot.available) {
     ImGui::TextDisabled("Select a surface with an editable material.");
     if(!snapshot.error.empty()) ImGui::TextWrapped("%s",snapshot.error.c_str());
     if(!materialInspectorError_.empty()) ImGui::TextWrapped("%s",materialInspectorError_.c_str());
-    ImGui::PopID();ImGui::PopID();return;
+    if (snapshot.bindingOperationsAvailable || !snapshot.bindingOperationsError.empty()) drawAssignment();
+    drawLibraries();
+    return;
   }
-  ImGui::Text("Shared by %u surface%s",snapshot.sharedUsers,snapshot.sharedUsers==1?"":"s");
-  ImGui::TextDisabled("Changes affect every surface using this material.");
+  if (snapshot.sharedUsers > 1) ImGui::TextDisabled("Shared by %u surfaces", snapshot.sharedUsers);
+  if (factorsBlocked) ImGui::TextWrapped("%s", snapshot.editBlockedReason.c_str());
+  if (!snapshot.editError.empty()) ImGui::TextWrapped("%s", snapshot.editError.c_str());
+  if (!materialInspectorError_.empty()) ImGui::TextWrapped("%s", materialInspectorError_.c_str());
+  ImGui::BeginDisabled(factorsBlocked);
+  setLabeledWidth("Name");
   const bool nameEscape=materialNameActive_ && ImGui::IsKeyPressed(ImGuiKey_Escape,false);
   const bool nameEnter=ImGui::InputText("Name",materialNameDraft_.data(),materialNameDraft_.size(),ImGuiInputTextFlags_EnterReturnsTrue);
   if(ImGui::IsItemActivated()) {materialNameActive_=true;materialNameEdited_=false;}
@@ -2772,16 +2834,159 @@ void GuiManager::drawMaterialInspector(std::span<const tinygltf::Image> gltfArch
       report([&] {MaterialPatch patch;patch.name=materialNameDraft_.data();commit(std::move(patch));});
     materialNameActive_=false;materialNameEdited_=false;
   }
-  int alpha=int(snapshot.alphaMode);
-  if(ImGui::Combo("Alpha mode",&alpha,"Opaque\0Mask\0Blend\0"))
-    report([&] {MaterialPatch patch;patch.alphaMode=container::geometry::gltf::GltfMaterialAlphaMode(alpha);commit(std::move(patch));});
-  bool sided=snapshot.doubleSided;
-  if(ImGui::Checkbox("Double-sided",&sided)) report([&] {MaterialPatch patch;patch.doubleSided=sided;commit(std::move(patch));});
-  if(ImGui::TreeNode("Texture slots")) {
+  ImGui::EndDisabled();
+
+  using TextureSlot = container::geometry::gltf::GltfMaterialTextureSlot;
+  const auto missingTexture = [&](MaterialProperty property) -> const char* {
+    TextureSlot slot;
+    const char* message;
+    switch (property) {
+    case MaterialProperty::NormalScale:
+      slot = TextureSlot::Normal; message = "Bind a normal map in Texture slots"; break;
+    case MaterialProperty::OcclusionStrength:
+      slot = TextureSlot::Occlusion; message = "Bind an occlusion map in Texture slots"; break;
+    case MaterialProperty::ClearcoatNormalScale:
+      slot = TextureSlot::ClearcoatNormal; message = "Bind a clearcoat normal map in Texture slots"; break;
+    default: return nullptr;
+    }
+    return snapshot.textureSlots[size_t(slot)].bound ? nullptr : message;
+  };
+  bool draftDrawn = false;
+  const auto drawFactor = [&](MaterialProperty property) {
+    const auto index = size_t(property);
+    const auto& number = snapshot.numeric[index];
+    const char* label = kMaterialPropertyLabels[index];
+    const auto* dependency = missingTexture(property);
+    const bool color = number.components > 1;
+    const auto& style = ImGui::GetStyle();
+    const float font = ImGui::GetFontSize();
+    const float resetWidth = ImGui::CalcTextSize("Reset").x + 2.f * style.FramePadding.x;
+    const float rowWidth = ImGui::GetContentRegionAvail().x;
+    const float labelColumn = std::max(10.f * font, ImGui::CalcTextSize(label).x + style.ItemSpacing.x);
+    const float minimumEditorWidth = (color ? float(number.components) * 3.6f : 8.f) * font;
+    const bool inlineLabel = rowWidth >= labelColumn + minimumEditorWidth + resetWidth + style.ItemSpacing.x;
+    ImGui::PushID(int(index));
+    if (inlineLabel) {
+      const float start = ImGui::GetCursorPosX();
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted(label);
+      ImGui::SameLine(start + labelColumn);
+    } else {
+      ImGui::TextWrapped("%s", label);
+    }
+    ImGui::BeginDisabled(factorsBlocked || dependency != nullptr);
+    auto value = materialDraftProperty_ == property ? materialNumericDraft_ : number.authored;
+    if (property == MaterialProperty::AttenuationDistance && !std::isfinite(value[0])) {
+      ImGui::TextDisabled("Unlimited");
+      ImGui::SameLine();
+      if (ImGui::Button("Set distance")) report([&] {
+        MaterialPatch patch;
+        patch.values.push_back({property, 1.0});
+        commit(std::move(patch));
+      });
+    } else {
+      const float width = ImGui::GetContentRegionAvail().x;
+      const bool inlineReset = width >= minimumEditorWidth * .7f + resetWidth + style.ItemSpacing.x;
+      ImGui::SetNextItemWidth(std::max(1.0f, width - (inlineReset ? resetWidth + style.ItemSpacing.x : 0.f)));
+      constexpr double zero = 0.0, one = 1.0;
+      constexpr auto flags = ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoRoundToFormat;
+      const bool bounded = unitMaterialProperty(property);
+      bool changed;
+      if (color) {
+        changed = ImGui::DragScalarN("##Value", ImGuiDataType_Double, value.data(), number.components,
+                                    .003f, &zero, &one, "%.6g", flags | ImGuiSliderFlags_ColorMarkers);
+      } else if (bounded) {
+        changed = ImGui::SliderScalarN("##Value", ImGuiDataType_Double, value.data(), 1, &zero, &one, "%.6g", flags);
+      } else {
+        changed = ImGui::InputScalarN("##Value", ImGuiDataType_Double, value.data(), 1, nullptr, nullptr, "%.9g");
+      }
+      const bool activated = ImGui::IsItemActivated();
+      const bool deactivated = ImGui::IsItemDeactivated();
+      const bool typing = !bounded || ImGui::TempInputIsActive(ImGui::GetItemID());
+      if (!cancelNumeric && (activated || changed) && materialDraftProperty_ != property) report([&] {
+        finishMaterialInspectorGesture(false);
+        materialDraftProperty_ = property;
+        materialNumericDraft_ = value;
+      });
+      if (!cancelNumeric && materialDraftProperty_ == property) {
+        draftDrawn = true;
+        materialNumericDraft_ = value;
+        if (changed && !typing && !deactivated) report([&] {
+          if (!materialGesture_ && nextMaterialGesture_ > ((uint64_t(1) << 53) - 1))
+            throw std::overflow_error("Material gesture identities exhausted");
+          container::material::GltfMaterialEditRequest request;
+          request.sourceMaterial = snapshot.target.sourceMaterial;
+          request.gestureId = materialGesture_ ? materialGesture_ : nextMaterialGesture_;
+          request.phase = materialGesture_ ? MaterialPhase::Update : MaterialPhase::Begin;
+          request.patch.values.push_back({property, materialNumericValue(value, number.components)});
+          queueMaterialEditRequest({snapshot.target, std::move(request)});
+          if (!materialGesture_) materialGesture_ = nextMaterialGesture_++;
+        });
+        if (deactivated) report([&] {finishMaterialInspectorGesture(false);});
+      }
+      if (bounded)
+        ShowItemTooltip(color ? "Drag a channel or Ctrl+click to type a value" : "Drag the slider or Ctrl+click to type a value");
+      if (inlineReset) ImGui::SameLine();
+    }
+    if (ImGui::Button("Reset")) report([&] {
+      MaterialPatch patch;
+      patch.values.push_back({property, std::monostate{}});
+      commit(std::move(patch));
+    });
+    if (ImGui::IsItemHovered()) {
+      ImGui::BeginTooltip();
+      ImGui::TextUnformatted("Restore the default");
+      for (size_t component = 0; component < number.components; ++component) {
+        if (component) ImGui::SameLine();
+        if (std::isfinite(number.defaults[component])) ImGui::Text("%.6g", number.defaults[component]);
+        else ImGui::TextUnformatted("Unlimited");
+      }
+      ImGui::EndTooltip();
+    }
+    ImGui::EndDisabled();
+    if (dependency) ImGui::TextDisabled("%s", dependency);
+    if (number.animated) {
+      std::string evaluated = "Playback value";
+      for (size_t component = 0; component < number.components; ++component) {
+        char formatted[48];
+        std::snprintf(formatted, sizeof(formatted), "  %.6g", number.evaluated[component]);
+        evaluated += formatted;
+      }
+      ImGui::TextWrapped("%s", evaluated.c_str());
+    }
+    ImGui::PopID();
+  };
+
+  ImGui::SeparatorText("Surface appearance");
+  for (const auto property : {MaterialProperty::BaseColor, MaterialProperty::Metallic,
+                              MaterialProperty::Roughness, MaterialProperty::Emissive})
+    drawFactor(property);
+
+  if (ImGui::CollapsingHeader("Opacity and surface detail", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::BeginDisabled(factorsBlocked);
+    setLabeledWidth("Alpha mode");
+    int alpha = int(snapshot.alphaMode);
+    if (ImGui::Combo("Alpha mode", &alpha, "Opaque\0Mask\0Blend\0")) report([&] {
+      MaterialPatch patch;
+      patch.alphaMode = container::geometry::gltf::GltfMaterialAlphaMode(alpha);
+      commit(std::move(patch));
+    });
+    bool sided = snapshot.doubleSided;
+    if (ImGui::Checkbox("Double-sided", &sided)) report([&] {
+      MaterialPatch patch;
+      patch.doubleSided = sided;
+      commit(std::move(patch));
+    });
+    ImGui::EndDisabled();
+    for (const auto property : {MaterialProperty::AlphaCutoff, MaterialProperty::NormalScale, MaterialProperty::OcclusionStrength})
+      drawFactor(property);
+  }
+
+  if(ImGui::TreeNodeEx("Texture slots", ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_SpanAvailWidth)) {
     using TextureSlot=container::geometry::gltf::GltfMaterialTextureSlot;
     using TextureOperation=container::material::MaterialTextureEditOperation;
     using TextureRequest=container::material::GltfMaterialTextureEditRequest;
-    const bool transactionPending=materialTextureEditRequest_ || materialBindingOperationRequest_ || materialBindingSelectionRequest_ || materialRetirementRequest_ || materialCatalogSelectionRequest_ || resourceCatalogActionPending();
+    const bool transactionPending=factorsBlocked || materialTextureEditRequest_ || materialBindingOperationRequest_ || materialBindingSelectionRequest_ || materialRetirementRequest_ || materialCatalogSelectionRequest_ || resourceCatalogActionPending();
     if(!snapshot.textureEditingError.empty()) ImGui::TextWrapped("%s",snapshot.textureEditingError.c_str());
     if(!snapshot.textureEditingAvailable) ImGui::TextDisabled("Texture editing is unavailable for this material.");
     for(const auto& info:container::geometry::gltf::GltfMaterialTextureSlotRegistry()) {
@@ -2911,79 +3116,33 @@ void GuiManager::drawMaterialInspector(std::span<const tinygltf::Image> gltfArch
     }
     ImGui::TreePop();
   }
-  for(const auto& info:container::geometry::gltf::GltfMaterialPropertyRegistry()) {
-    const auto index=size_t(info.property);const auto& number=snapshot.numeric[index];
-    ImGui::PushID(int(index));
-    ImGui::TextWrapped("%s",kMaterialPropertyLabels[index]);
-    auto value=materialDraftProperty_==info.property?materialNumericDraft_:number.authored;
-    if(info.property==MaterialProperty::AttenuationDistance && !std::isfinite(value[0])) {
-      ImGui::TextUnformatted("Unlimited");ImGui::SameLine();
-      if(ImGui::SmallButton("Set distance")) report([&] {MaterialPatch patch;patch.values.push_back({info.property,1.});commit(std::move(patch));});
-    } else {
-      double minimum=unitMaterialProperty(info.property)?0.:-std::numeric_limits<float>::max();
-      double maximum=unitMaterialProperty(info.property)?1.:std::numeric_limits<float>::max();
-      ImGui::SetNextItemWidth(std::max(80.f,ImGui::GetContentRegionAvail().x-60.f));
-      const bool changed=ImGui::DragScalarN("##Value",ImGuiDataType_Double,value.data(),number.components,
-          .01f,&minimum,&maximum,"%.6g",ImGuiSliderFlags_AlwaysClamp);
-      const bool activated=ImGui::IsItemActivated(),deactivated=ImGui::IsItemDeactivated();
-      if(activated && materialDraftProperty_!=info.property) report([&] {
-        finishMaterialInspectorGesture(false);
-        if(nextMaterialGesture_>((uint64_t(1)<<53)-1)) throw std::overflow_error("Material gesture identities exhausted");
-        container::material::GltfMaterialEditRequest request;
-        request.sourceMaterial=snapshot.target.sourceMaterial;request.gestureId=nextMaterialGesture_;request.phase=MaterialPhase::Begin;
-        request.patch.values.push_back({info.property,materialNumericValue(value,number.components)});
-        queueMaterialEditRequest({snapshot.target,std::move(request)});
-        materialDraftProperty_=info.property;materialNumericDraft_=value;materialGesture_=nextMaterialGesture_++;
-      });
-      if(materialDraftProperty_==info.property) {
-        if(changed) {
-          materialNumericDraft_=value;
-          if(!activated) report([&] {
-            container::material::GltfMaterialEditRequest request;
-            request.sourceMaterial=snapshot.target.sourceMaterial;request.gestureId=materialGesture_;request.phase=MaterialPhase::Update;
-            request.patch.values.push_back({info.property,materialNumericValue(value,number.components)});
-            queueMaterialEditRequest({snapshot.target,std::move(request)});
-          });
-        }
-        if(deactivated) report([&] {finishMaterialInspectorGesture(false);});
-      }
-    }
-    ImGui::SameLine();
-    if(ImGui::SmallButton("Reset")) report([&] {MaterialPatch patch;patch.values.push_back({info.property,std::monostate{}});commit(std::move(patch));});
-    if(ImGui::IsItemHovered()) {
-      ImGui::BeginTooltip();ImGui::TextUnformatted("Restore this value's default:");
-      for(size_t component=0;component<number.components;++component) {
-        if(component) ImGui::SameLine();
-        if(std::isfinite(number.defaults[component])) ImGui::Text("%.6g",number.defaults[component]);
-        else ImGui::TextUnformatted("unlimited");
-      }
-      ImGui::EndTooltip();
-    }
-    if(!number.present) {ImGui::SameLine();ImGui::TextDisabled("default");}
-    if(number.animated) {
-      ImGui::TextDisabled("Animated; playback uses the curve. Current:");ImGui::SameLine();
-      for(size_t component=0;component<number.components;++component) {
-        if(component) ImGui::SameLine();ImGui::TextDisabled("%.6g",number.evaluated[component]);
-      }
-    }
-    ImGui::PopID();
-  }
-  if(ImGui::TreeNode("Material features")) {
-    for(size_t i=0;i<snapshot.extensions.size();++i) {
-      ImGui::PushID(int(i));bool enabled=snapshot.extensions[i];
-      ImGui::BeginDisabled(enabled && snapshot.animatedExtensions[i]);
-      if(ImGui::Checkbox(kMaterialExtensionLabels[i],&enabled)) report([&] {
-        MaterialPatch patch;patch.extensions.push_back({MaterialExtension(i),enabled});commit(std::move(patch));
+  if (ImGui::CollapsingHeader("Advanced shading")) {
+    for (size_t i = 0; i < snapshot.extensions.size(); ++i) {
+      bool enabled = snapshot.extensions[i];
+      if (!ImGui::TreeNodeEx(kMaterialExtensionLabels[i], enabled ? ImGuiTreeNodeFlags_DefaultOpen : 0))
+        continue;
+      ImGui::BeginDisabled(factorsBlocked || (enabled && snapshot.animatedExtensions[i]));
+      if (ImGui::Checkbox("Enabled", &enabled)) report([&] {
+        MaterialPatch patch;
+        patch.extensions.push_back({MaterialExtension(i), enabled});
+        commit(std::move(patch));
       });
       ImGui::EndDisabled();
-      if(snapshot.animatedExtensions[i]) {ImGui::SameLine();ImGui::TextDisabled("animated");}
-      ImGui::PopID();
+      if (snapshot.animatedExtensions[i]) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("Used by animation");
+      }
+      for (const auto& info : container::geometry::gltf::GltfMaterialPropertyRegistry())
+        if (info.extension == MaterialExtension(i)) drawFactor(info.property);
+      ImGui::TreePop();
     }
-    ImGui::TreePop();
   }
-  if(!materialInspectorError_.empty()) ImGui::TextWrapped("%s",materialInspectorError_.c_str());
-  if(!snapshot.error.empty()) ImGui::TextWrapped("%s",snapshot.error.c_str());
-  ImGui::PopID();ImGui::PopID();
+  if (materialDraftProperty_ && !draftDrawn)
+    report([&] {finishMaterialInspectorGesture(false);});
+  if ((snapshot.bindingOperationsAvailable || !snapshot.bindingOperationsError.empty()) &&
+      ImGui::CollapsingHeader("Material assignment"))
+    drawAssignment();
+  drawLibraries();
 }
 
 GuiPanelBounds constrainGuiPanelToWorkArea(glm::vec2 workPosition,
@@ -4153,7 +4312,7 @@ CaptureBimMeasurementPointFromSelection(
 GuiManager::GuiManager()
     : openVdbAuthoring_(std::make_unique<OpenVdbAuthoringPanel>()),
       gltfXmpInspector_(std::make_unique<detail::GltfXmpInspector>()) {}
-GuiManager::~GuiManager() = default;
+GuiManager::~GuiManager() { modelFolderScanStop_.request_stop(); }
 
 std::span<const container::renderer::BimCoordinationOverlayIssuePin>
 GuiManager::bimIssueOverlayPins() const {
@@ -4227,6 +4386,7 @@ void GuiManager::initialize(VkInstance instance, VkDevice device,
 
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
+  ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_DockingEnable;
   LoadEditorFont();
   const float dpiScale = std::clamp(ImGui_ImplGlfw_GetContentScaleForWindow(window), 0.75f, 2.5f);
   ApplyEditorStyle(renderPass->colorFormats.front(), dpiScale);
@@ -4705,7 +4865,7 @@ void GuiManager::drawModelLoadingProgress(std::string_view label,
       ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
       ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs |
       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
-      ImGuiWindowFlags_NoBringToFrontOnFocus;
+      ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoDocking;
   ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
@@ -4789,7 +4949,7 @@ void GuiManager::drawViewportInteractionControls(
     return;
 
   const auto& style = ImGui::GetStyle();
-  const float padding = 5.f * style.FontScaleDpi;
+  const float padding = kEditorCommandPadding * style.FontScaleDpi;
   const float height = ImGui::GetFrameHeight() + 2.f * padding;
   constexpr auto flags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
       ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoFocusOnAppearing;
@@ -4899,7 +5059,7 @@ void GuiManager::drawViewportInteractionControls(
 
 void GuiManager::drawEditorStatusBar() {
   const auto& style = ImGui::GetStyle();
-  const float padding = 4.f * style.FontScaleDpi;
+  const float padding = kEditorStatusPadding * style.FontScaleDpi;
   const float height = ImGui::GetTextLineHeight() + 2.f * padding;
   constexpr auto flags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
       ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
@@ -4943,54 +5103,66 @@ GuiWorkspaceLayout GuiManager::workspaceLayout(bool showSensors,
   const auto *viewport =
       static_cast<const ImGuiViewportP *>(ImGui::GetMainViewport());
   const ImRect workArea = viewport->GetBuildWorkRect();
-  return buildGuiWorkspaceLayout(
+  auto layout = buildGuiWorkspaceLayout(
       {workArea.Min.x, workArea.Min.y}, {workArea.GetWidth(), workArea.GetHeight()},
       ImGui::GetStyle().FontScaleDpi, showSensors, showReplay);
+  if (const auto* center = ImGui::DockBuilderGetCentralNode(ImHashStr(kEditorDockspace));
+      center && center->Size.x > 0.0f && center->Size.y > 0.0f) {
+    layout.center = {{center->Pos.x, center->Pos.y}, {center->Size.x, center->Size.y}};
+  }
+  return layout;
+}
+
+GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay,
+                                               bool resetLayout) {
+  const auto* viewport = ImGui::GetMainViewport();
+  const ImGuiID dockspace = ImHashStr(kEditorDockspace);
+  constexpr auto flags = ImGuiDockNodeFlags_PassthruCentralNode | ImGuiDockNodeFlags_NoDockingOverCentralNode;
+  if (resetLayout || !ImGui::DockBuilderGetNode(dockspace)) {
+    ImGui::DockBuilderRemoveNode(dockspace);
+    ImGui::DockBuilderAddNode(dockspace, ImGuiDockNodeFlags_DockSpace | flags);
+    ImGui::DockBuilderSetNodePos(dockspace, viewport->WorkPos);
+    ImGui::DockBuilderSetNodeSize(dockspace, viewport->WorkSize);
+    const float panelWidth = std::clamp(380.0f * ImGui::GetStyle().FontScaleDpi /
+                                           std::max(1.0f, viewport->WorkSize.x), 0.23f, 0.43f);
+    const ImGuiID sidebar = ImGui::DockBuilderSplitNode(dockspace, ImGuiDir_Right, panelWidth, nullptr, nullptr);
+    ImGuiID tools = sidebar;
+    ImGuiID replay = sidebar;
+    if (showSensors && showReplay)
+      replay = ImGui::DockBuilderSplitNode(sidebar, ImGuiDir_Down, 0.40f, nullptr, &tools);
+    ImGui::DockBuilderDockWindow("Scene Controls", tools);
+    ImGui::DockBuilderDockWindow("Folder Assets", tools);
+    ImGui::DockBuilderDockWindow("Renderer Telemetry", tools);
+    ImGui::DockBuilderDockWindow("Robot Sensors", tools);
+    ImGui::DockBuilderDockWindow("BIM Twin Replay", replay);
+    ImGui::DockBuilderFinish(dockspace);
+  }
+  ImGui::DockSpaceOverViewport(dockspace, viewport, flags);
+  return {{viewport->WorkPos.x, viewport->WorkPos.y}, {viewport->WorkSize.x, viewport->WorkSize.y}};
 }
 
 bool GuiManager::beginWorkspacePanel(const char *name,
                                      const GuiPanelBounds &panel) const {
-  const ImVec2 start{panel.position.x, panel.position.y};
-  const ImVec2 size{panel.size.x, panel.size.y};
-  ImGui::SetNextWindowPos(start, ImGuiCond_Always);
-  ImGui::SetNextWindowSize(size, ImGuiCond_Always);
-  ImGui::SetNextWindowBgAlpha(1.0f);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0f, 1.0f));
-  constexpr auto flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove |
-                         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
-                         ImGuiWindowFlags_NoSavedSettings |
-                         ImGuiWindowFlags_NoFocusOnAppearing;
-  const bool visible = ImGui::Begin(name, nullptr, flags);
-  ImGui::PopStyleVar(3);
-  if (visible) {
-    auto *drawList = ImGui::GetWindowDrawList();
-    const ImVec2 end{start.x + size.x, start.y + size.y};
-    drawList->PushClipRect(start, end);
-    drawList->AddLine(start, {start.x, end.y}, ImGui::GetColorU32(ImGuiCol_Border));
-    drawList->AddLine(start, {end.x, start.y}, ImGui::GetColorU32(ImGuiCol_Border));
-    drawList->PopClipRect();
-  }
-  return visible;
+  ImGui::SetNextWindowPos({panel.position.x, panel.position.y}, ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowSize({panel.size.x, panel.size.y}, ImGuiCond_FirstUseEver);
+  return ImGui::Begin(name);
 }
 
 void GuiManager::drawViewportNavigationOverlay(
+    const GuiPanelBounds &workArea,
     const ViewportNavigationState &state,
     const std::function<void(CameraViewPreset)> &setViewPreset,
     const std::function<void(float, float)> &freeRotate,
     const std::function<void(float, float)> &panView,
-    const std::function<void()> &toggleProjectionMode,
-    float rightInset) {
+    const std::function<void()> &toggleProjectionMode) {
   if (!initialized_)
     return;
 
-  const auto* viewport = static_cast<ImGuiViewportP*>(ImGui::GetMainViewport());
-  const ImRect work = viewport->GetBuildWorkRect();
   const float scale = ImGui::GetStyle().FontScaleDpi;
   const ImVec2 widgetSize{152.f * scale, 166.f * scale};
-  const ImVec2 windowPos{std::max(work.Min.x, work.Max.x - widgetSize.x - 12.f * scale - rightInset),
-                         work.Min.y + 9.f * scale};
+  if (workArea.size.x < widgetSize.x || workArea.size.y < widgetSize.y) return;
+  const ImVec2 windowPos{workArea.position.x + std::max(0.f, workArea.size.x - widgetSize.x - 12.f * scale),
+                         workArea.position.y + 9.f * scale};
   ImGui::SetNextWindowPos(windowPos, ImGuiCond_Always);
   ImGui::SetNextWindowSize(widgetSize, ImGuiCond_Always);
   ImGui::SetNextWindowBgAlpha(0.0f);
@@ -5000,7 +5172,7 @@ void GuiManager::drawViewportNavigationOverlay(
   const ImGuiWindowFlags flags =
       ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
       ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
-      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing;
+      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoDocking;
   if (ImGui::Begin("Viewport Navigation", nullptr, flags)) {
     ImDrawList *drawList = ImGui::GetWindowDrawList();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
@@ -5429,6 +5601,7 @@ void GuiManager::drawSceneControls(
   ControlsSection requestedSection = ControlsSection::None;
   std::optional<bool> expandControls;
   bool openModel = false, openMerge = false, saveAs = false, openImageExport = false, focusTelemetry = false;
+  bool pickFile = false, pickFolder = false, resetLayout = false;
   const auto navigate = [&](ControlsSection section) {
     requestedSection = section;
     expandControls = true;
@@ -5440,7 +5613,9 @@ void GuiManager::drawSceneControls(
   };
   if (ImGui::BeginMainMenuBar()) {
     if (ImGui::BeginMenu("File")) {
-      if (ImGui::MenuItem("Open model...")) openModel = true;
+      if (ImGui::MenuItem("Open file…")) pickFile = true;
+      if (ImGui::MenuItem("Open folder…")) pickFolder = true;
+      if (ImGui::MenuItem("Open by path…")) openModel = true;
       if (ImGui::MenuItem("Merge glTF...")) openMerge = true;
       ImGui::Separator();
       if (ImGui::MenuItem("Save scene", "Ctrl+S", false, !savedScenePath_.empty()))
@@ -5468,7 +5643,12 @@ void GuiManager::drawSceneControls(
       if (ImGui::MenuItem("BIM inspection", nullptr, false, bimInspection.hasScene))
         navigate(ControlsSection::Bim);
       ImGui::Separator();
-      if (ImGui::MenuItem("Renderer telemetry")) focusTelemetry = true;
+      if (ImGui::MenuItem("Folder Assets", nullptr, modelFolderVisible_)) modelFolderVisible_ = !modelFolderVisible_;
+      if (ImGui::MenuItem("Renderer telemetry", nullptr, rendererTelemetryVisible_)) {
+        rendererTelemetryVisible_ = !rendererTelemetryVisible_;
+        focusTelemetry = rendererTelemetryVisible_;
+      }
+      if (ImGui::MenuItem("Reset workspace layout")) resetLayout = true;
       ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Render")) {
@@ -5500,18 +5680,30 @@ void GuiManager::drawSceneControls(
     }
     ImGui::EndMainMenuBar();
   }
-  if (openModel || openMerge || saveAs)
+  if (pickFile) {
+    if (auto path = chooseModelFile()) {
+      modelPathInput_ = std::move(*path);
+      selectedSampleModelIndex_ = sampleModelIndexForPath(modelPathInput_);
+      queueModelLoadRequest(modelPathInput_, importScale_, modelPathInput_);
+    }
+  }
+  if (pickFolder) chooseModelFolder();
+  if (resetLayout) expandControls = true;
+  pendingOpenModel_ |= openModel;
+  pendingMergeModel_ |= openMerge;
+  pendingSaveAs_ |= saveAs;
+  pendingImageExport_ |= openImageExport;
+  if (requestedSection != ControlsSection::None) pendingEditorSection_ = static_cast<uint8_t>(requestedSection);
+  // Selecting a different dock tab can take a frame before the inspector
+  // becomes visible. Keep its menu action pending until it can draw it.
+  if (pendingOpenModel_ || pendingMergeModel_ || pendingSaveAs_ || pendingImageExport_ || pendingEditorSection_)
     expandControls = true;
-  const auto *viewport = ImGui::GetMainViewport();
+  const auto workArea = drawEditorDockspace(showSensors, showReplay, resetLayout);
+  drawModelFolderBrowser(activeModelPath);
+  const auto* viewport = ImGui::GetMainViewport();
   const float scale = ImGui::GetStyle().FontScaleDpi;
-  const auto workArea = buildGuiWorkspaceLayout(
-      {viewport->WorkPos.x, viewport->WorkPos.y},
-      {viewport->WorkSize.x, viewport->WorkSize.y}, scale, showSensors,
-      showReplay).center;
   const auto drawTelemetry = [&] {
-    constexpr const char* name = "Renderer Telemetry";
-    const auto* window = ImGui::FindWindowByName(name);
-    if (!focusTelemetry && (!window || window->Collapsed)) {
+    if (!rendererTelemetryVisible_) {
       assetStreamingDetailsOpen_ = false;
       return;
     }
@@ -5541,37 +5733,35 @@ void GuiManager::drawSceneControls(
         std::min(660.0f * scale, workSize.y * 0.88f)}});
   const GuiPanelBounds limits = constrainGuiPanelToWorkArea(
       workPosition, workSize, {workPosition, workSize});
-  const glm::vec2 minimum = glm::min(limits.size, glm::vec2(360.0f, 180.0f));
   ImGui::SetNextWindowPos(ImVec2(defaults.position.x, defaults.position.y),
                           ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSize(ImVec2(defaults.size.x, defaults.size.y),
                            ImGuiCond_FirstUseEver);
-  ImGui::SetNextWindowSizeConstraints(ImVec2(minimum.x, minimum.y),
-                                     ImVec2(limits.size.x, limits.size.y));
   if (expandControls.value_or(false)) {
     ImGui::SetNextWindowCollapsed(false);
     ImGui::SetNextWindowFocus();
   }
   const bool controlsVisible = ImGui::Begin("Scene Controls", &*sceneControlsVisible_,
                                            ImGuiWindowFlags_MenuBar);
-  const ImVec2 position = ImGui::GetWindowPos();
-  const ImVec2 size = ImGui::GetWindowSize();
-  const GuiPanelBounds constrained = constrainGuiPanelToWorkArea(
-      workPosition, workSize, {{position.x, position.y}, {size.x, size.y}});
-  if (constrained.position != glm::vec2(position.x, position.y))
-    ImGui::SetWindowPos(ImVec2(constrained.position.x, constrained.position.y));
-  if (controlsVisible && constrained.size != glm::vec2(size.x, size.y))
-    ImGui::SetWindowSize(ImVec2(constrained.size.x, constrained.size.y));
   if (!controlsVisible) {
     ImGui::End();
     drawTelemetry();
     return;
   }
+  openModel = std::exchange(pendingOpenModel_, false);
+  openMerge = std::exchange(pendingMergeModel_, false);
+  saveAs = std::exchange(pendingSaveAs_, false);
+  openImageExport = std::exchange(pendingImageExport_, false);
+  requestedSection = static_cast<ControlsSection>(std::exchange(pendingEditorSection_, uint8_t{}));
   if (openModel) ImGui::OpenPopup("Open model");
   if (ImGui::BeginPopupModal("Open model", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
     ImGui::SetNextItemWidth(std::min(workSize.x * .75f, 360.f * ImGui::GetStyle().FontScaleDpi));
     if (openModel) ImGui::SetKeyboardFocusHere();
     ImGui::InputTextWithHint("Model path", "IFC, glTF, GLB, PLY, USD or VDB", &modelPathInput_);
+    ImGui::SameLine();
+    if (ImGui::Button("Browse…")) {
+      if (auto path = chooseModelFile()) modelPathInput_ = std::move(*path);
+    }
     ImGui::TextDisabled("Import scale  %s", ImportScaleLabel(importScale_).c_str());
     ImGui::BeginDisabled(modelPathInput_.empty());
     if (ImGui::Button("Open")) {
@@ -5641,7 +5831,10 @@ void GuiManager::drawSceneControls(
         ShowItemTooltip("Load a BIM model to use its inspection tools.",
                         ImGuiHoveredFlags_AllowWhenDisabled);
       sectionItem("Diagnostics / render passes", ControlsSection::Diagnostics);
-      if (ImGui::MenuItem("Renderer telemetry")) focusTelemetry = true;
+      if (ImGui::MenuItem("Renderer telemetry")) {
+        rendererTelemetryVisible_ = true;
+        focusTelemetry = true;
+      }
       ImGui::EndMenu();
     }
     if (ImGui::SmallButton("Selection"))
@@ -10617,22 +10810,11 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
   ImGui::SetNextWindowSize({defaults.size.x, defaults.size.y},
                            ImGuiCond_FirstUseEver);
   const auto &telemetry = rendererTelemetry_;
-  const bool visible = ImGui::Begin("Renderer Telemetry");
-  const ImVec2 windowPos = ImGui::GetWindowPos();
-  const ImVec2 windowSize = ImGui::GetWindowSize();
-  const auto constrained = constrainGuiPanelToWorkArea(
-      workArea.position, workArea.size,
-      {{windowPos.x, windowPos.y}, {windowSize.x, windowSize.y}});
-  if (constrained.position != glm::vec2(windowPos.x, windowPos.y)) {
-    ImGui::SetWindowPos({constrained.position.x, constrained.position.y});
-  }
+  const bool visible = ImGui::Begin("Renderer Telemetry", &rendererTelemetryVisible_);
   if (!visible) {
     assetStreamingDetailsOpen_ = false;
     ImGui::End();
     return;
-  }
-  if (constrained.size != glm::vec2(windowSize.x, windowSize.y)) {
-    ImGui::SetWindowSize({constrained.size.x, constrained.size.y});
   }
 
   const auto &latest = telemetry.latest;

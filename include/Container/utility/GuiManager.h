@@ -14,10 +14,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <span>
 #include <string>
 #include <string_view>
@@ -299,6 +302,8 @@ struct MaterialInspectorSnapshot {
   uint64_t resourceRevision{};
   bool textureEditingAvailable{};
   std::string textureEditingError;
+  std::string editBlockedReason;
+  std::string editError;
 };
 // Reads only registered numeric leaves, flags and a bounded name/choice list.
 // No raw metadata, resource table or source-record pointers survive this call.
@@ -982,12 +987,12 @@ public:
                                          const GuiPanelBounds &panel) const;
 
   void drawViewportNavigationOverlay(
+      const GuiPanelBounds &workArea,
       const ViewportNavigationState &state,
       const std::function<void(CameraViewPreset)> &setViewPreset,
       const std::function<void(float, float)> &freeRotate,
       const std::function<void(float, float)> &panView,
-      const std::function<void()> &toggleProjectionMode,
-      float rightInset = 0.0f);
+      const std::function<void()> &toggleProjectionMode);
 
   void drawSceneControls(
       const container::scene::SceneGraph &sceneGraph,
@@ -1477,6 +1482,8 @@ private:
   bool temporalResetRequested_{false};
   void ensureInitialized() const;
   void discoverSampleModels();
+  [[nodiscard]] GuiPanelBounds drawEditorDockspace(bool showSensors, bool showReplay,
+                                                  bool resetLayout);
   void drawRendererTelemetryWindow(const GuiPanelBounds &workArea);
   void drawDdgiControls();
   void drawDdgiRoomPlanControls();
@@ -1560,6 +1567,28 @@ private:
   WireframeSettings wireframeSettings_{};
   container::gpu::NormalValidationSettings normalValidationSettings_{};
   std::string modelPathInput_{};
+  struct FolderModel {
+    std::string path, label, searchKey;
+  };
+  struct FolderModels {
+    std::vector<FolderModel> files;
+    size_t skipped{};
+    bool truncated{};
+  };
+  void chooseModelFolder();
+  void requestModelFolderScan(std::filesystem::path folder);
+  void drawModelFolderBrowser(std::string_view activeModelPath);
+  [[nodiscard]] std::optional<std::string> chooseModelFile();
+  bool modelFolderVisible_{};
+  std::filesystem::path modelFolder_;
+  std::optional<std::filesystem::path> pendingModelFolder_;
+  std::stop_source modelFolderScanStop_;
+  std::future<FolderModels> modelFolderScan_;
+  FolderModels modelFolderContents_;
+  std::string modelFolderInput_, modelFolderFilter_, modelFolderError_;
+  std::vector<size_t> filteredFolderModels_;
+  size_t selectedFolderModel_{std::numeric_limits<size_t>::max()};
+  bool folderFilterDirty_{};
   std::string mergeModelPathInput_{};
   std::string mergeParentNameInput_{"Imported scene"};
   std::string mergeModelFilter_{};
@@ -1600,6 +1629,9 @@ private:
       pendingRenderEngineChange_{};
   std::optional<ModelLoadRequest> pendingModelLoadRequest_{};
   std::optional<bool> sceneControlsVisible_;
+  bool rendererTelemetryVisible_{};
+  uint8_t pendingEditorSection_{};
+  bool pendingOpenModel_{}, pendingMergeModel_{}, pendingSaveAs_{}, pendingImageExport_{};
   GuiRenderTechniqueDebugState renderTechniqueDebugState_{};
   PhysicsPanelState physicsPanelState_{};
   PhysicsPanelOptions physicsPanelOptions_{};
