@@ -8050,7 +8050,7 @@ void GuiManager::drawMeasurementAnnotationsOverlay(const GuiPanelBounds &clipBou
     }
     const auto size = ImGui::CalcTextSize(label.c_str());
     const float width = std::min(size.x, std::max(0.0f, clipBounds.size.x - 8.0f * dpi));
-    const float x = std::max(min.x + 4.0f * dpi, std::min(labelAnchor->x + 8.0f * dpi, max.x - width - 4.0f * dpi));
+    const float x = std::max(min.x + 4.0f * dpi, std::min(labelAnchor->x - width * 0.5f, max.x - width - 4.0f * dpi));
     const float y = std::max(min.y + 2.0f * dpi, std::min(labelAnchor->y + 10.0f * dpi, max.y - size.y - 2.0f * dpi));
     draw->AddRectFilled({x - 4.0f * dpi, y - 2.0f * dpi},
                         {x + width + 4.0f * dpi, y + size.y + 2.0f * dpi}, backdrop, 3.0f * dpi);
