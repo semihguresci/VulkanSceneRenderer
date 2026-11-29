@@ -6,9 +6,11 @@ cmake/vcpkg-overlay-ports/tinygltf/copyright whitespace=-blank-at-eof
 
 # Preserve captured preset bytes, including their original line endings.
 docs/images/readme/grades/*.json -text whitespace=cr-at-eol
-# Preserve the published byte identities of the prepared gallery scene.
+# Preserve the published byte identities of prepared gallery scenes.
 docs/images/readme/scenes/ABeautifulGame-studio-prepared.gltf text eol=lf
 docs/images/readme/scenes/ABeautifulGame-studio-NOTICE.txt text eol=lf
+docs/images/readme/scenes/bim-service-elevation.ifc text eol=lf
+docs/images/readme/scenes/bim-service-elevation-camera.gltf text eol=lf
 
 # Policy benchmarks record exact IFC bytes as native scene identities.
 tests/fixtures/robotics/doorway.ifc text eol=lf

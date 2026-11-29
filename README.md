@@ -53,12 +53,13 @@ licenses, scene preparation and reproducible settings.
 ![Ray-traced pavilion cutaway with floor-plan linework at the source storey heights](docs/images/readme/bim-section-ray.png)
 
 The pavilion cutaway uses native Vulkan ray tracing and draws the plans at their
-source storey heights. The orthographic views use path tracing to show the plan
-from above and compare the water and electrical routes from the side.
+source storey heights. The path-traced orthographic views show the plan from
+above and the service room from the front, with cyan plumbing and amber
+electrical centerlines at their modeled heights.
 
 | Orthographic floor plan | Orthographic service elevation |
 | --- | --- |
-| ![Path-traced orthographic plan through the pavilion's upper storey](docs/images/readme/bim-level-plan-path.png) | ![Path-traced side elevation showing water and electrical routes at their modeled heights](docs/images/readme/bim-services-elevation-path.png) |
+| ![Path-traced orthographic plan through the pavilion's upper storey](docs/images/readme/bim-level-plan-path.png) | ![Path-traced service-room elevation with cyan water and amber electrical centerlines](docs/images/readme/bim-services-elevation-path.png) |
 
 [BIM capture settings and sample models](docs/images/readme/README.md#traced-bim-plans-and-elevations)
 
