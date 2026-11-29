@@ -633,12 +633,13 @@ BimPickHit pickVisibleBimCurveStroke(
     const BimManager *manager, bool curvesVisible,
     const container::gpu::CameraData &camera, VkExtent2D viewportExtent,
     double cursorX, double cursorY, const BimDrawFilter &filter,
-    bool sectionPlaneEnabled, glm::vec4 sectionPlane) {
+    bool sectionPlaneEnabled, glm::vec4 sectionPlane,
+    const container::gpu::SceneClipState &boxClip) {
   if (!manager || !curvesVisible || !manager->hasScene())
     return {};
   return manager->pickNativeCurveStroke(camera, viewportExtent, cursorX,
                                         cursorY, filter, sectionPlaneEnabled,
-                                        sectionPlane);
+                                        sectionPlane, boxClip);
 }
 
 bool hasTransparentCommands(const std::vector<DrawCommand> &draws,
@@ -916,18 +917,26 @@ void sectionPlaneBasis(const glm::vec3 &normal, glm::vec3 &axisX,
   axisZ = normalizedOr(glm::cross(axisX, axisY), {0.0f, 0.0f, 1.0f});
 }
 
-std::array<glm::vec4, 6>
-makeBoxClipPlanes(const container::ui::BimBoxClipUiState &boxClip) {
-  const glm::vec3 minBounds = glm::min(boxClip.min, boxClip.max);
-  const glm::vec3 maxBounds = glm::max(boxClip.min, boxClip.max);
-  return {{
-      {1.0f, 0.0f, 0.0f, -minBounds.x},
-      {-1.0f, 0.0f, 0.0f, maxBounds.x},
-      {0.0f, 1.0f, 0.0f, -minBounds.y},
-      {0.0f, -1.0f, 0.0f, maxBounds.y},
-      {0.0f, 0.0f, 1.0f, -minBounds.z},
-      {0.0f, 0.0f, -1.0f, maxBounds.z},
-  }};
+container::gpu::SceneClipState makeSceneBoxClip(
+    bool enabled, bool invert, const glm::vec3 &min, const glm::vec3 &max) {
+  if (!enabled)
+    return {};
+
+  const glm::vec3 minBounds = glm::min(min, max);
+  const glm::vec3 maxBounds = glm::max(min, max);
+  return {
+      .boxClipEnabled = 1u,
+      .boxClipInvert = invert ? 1u : 0u,
+      .boxClipPlaneCount = 6u,
+      .boxClipPlanes = {
+          {1.0f, 0.0f, 0.0f, -minBounds.x},
+          {-1.0f, 0.0f, 0.0f, maxBounds.x},
+          {0.0f, 1.0f, 0.0f, -minBounds.y},
+          {0.0f, -1.0f, 0.0f, maxBounds.y},
+          {0.0f, 0.0f, 1.0f, -minBounds.z},
+          {0.0f, 0.0f, -1.0f, maxBounds.z},
+      },
+  };
 }
 
 void includeBoundingSphere(const glm::vec4 &sphere, glm::vec3 &boundsMin,
@@ -1393,6 +1402,15 @@ FrameFeatureReadiness evaluateFrameFeatureReadiness(
 
 bool sameVec4(const glm::vec4 &lhs, const glm::vec4 &rhs) {
   return lhs.x == rhs.x && lhs.y == rhs.y && lhs.z == rhs.z && lhs.w == rhs.w;
+}
+
+bool sameSceneBoxClip(const container::gpu::SceneClipState &lhs,
+                      const container::gpu::SceneClipState &rhs) {
+  return lhs.boxClipEnabled == rhs.boxClipEnabled &&
+         (!lhs.boxClipEnabled ||
+          (lhs.boxClipInvert == rhs.boxClipInvert &&
+           lhs.boxClipPlaneCount == rhs.boxClipPlaneCount &&
+           std::ranges::equal(lhs.boxClipPlanes, rhs.boxClipPlanes, sameVec4)));
 }
 
 bool sameMat4(const glm::mat4 &lhs, const glm::mat4 &rhs) {
@@ -2487,15 +2505,12 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   hashClip(planeEnabled);
   if (planeEnabled)
     hashClip(plane);
-  if (subs_.guiManager) {
-    const auto &box = subs_.guiManager->bimBoxClipState();
-    hashClip(box.enabled);
-    if (box.enabled) {
-      hashClip(box.invert);
-      const auto planes = makeBoxClipPlanes(box);
-      for (const auto &equation : planes)
-        hashClip(equation);
-    }
+  const auto boxClip = effectiveSceneBoxClip();
+  hashClip(boxClip.boxClipEnabled);
+  if (boxClip.boxClipEnabled) {
+    hashClip(boxClip.boxClipInvert);
+    for (const auto &equation : boxClip.boxClipPlanes)
+      hashClip(equation);
   }
   if (subs_.rayShadowManager) {
     const auto &ray = subs_.guiManager ? subs_.guiManager->rayShadowSettings()
@@ -3472,6 +3487,8 @@ void RendererFrontend::applyTemporalCapture(
   capturePresentSuboptimal_ = event.presentSuboptimal;
   if (event.sectionPlane)
     captureSectionPlane_ = *event.sectionPlane;
+  if (const auto &box = event.bimBoxClip)
+    captureBoxClip_ = makeSceneBoxClip(box->enabled, box->invert, box->min, box->max);
   if (event.bimAnnotations)
     captureBimAnnotations_ =
         std::make_shared<const container::temporal::CaptureBimAnnotations>(*event.bimAnnotations);
@@ -3656,6 +3673,16 @@ bool RendererFrontend::effectiveSectionPlaneEquation(glm::vec4 &plane) const {
     return true;
   }
   return false;
+}
+
+container::gpu::SceneClipState RendererFrontend::effectiveSceneBoxClip() const {
+  if (captureBoxClip_)
+    return *captureBoxClip_;
+  if (subs_.guiManager) {
+    const auto &box = subs_.guiManager->bimBoxClipState();
+    return makeSceneBoxClip(box.enabled, box.invert, box.min, box.max);
+  }
+  return {};
 }
 
 void RendererFrontend::appendBimFloorPlanTelemetry(
@@ -4500,7 +4527,8 @@ void RendererFrontend::writeCaptureTelemetry(
       glm::vec4 sectionPlane{0, 1, 0, 0};
       const bool sectionEnabled = effectiveSectionPlaneEquation(sectionPlane);
       const auto cpuHit = subs_.sceneController->pickRenderableNodeHit(buffers_.cameraData,
-          svc_.swapChainManager.extent(), depthProbe->x, depthProbe->y, sectionEnabled, sectionPlane);
+          svc_.swapChainManager.extent(), depthProbe->x, depthProbe->y, sectionEnabled, sectionPlane,
+          effectiveSceneBoxClip());
       auto& interaction = probe["sceneInteraction"];
       interaction["cpu"] = routes(cpuHit.hit ? cpuHit.nodeIndex : container::scene::SceneGraph::kInvalidNode);
       interaction["gpu"] = nullptr;
@@ -4914,12 +4942,13 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
   const BimDrawFilter bimFilter = currentBimDrawFilter();
   glm::vec4 activeSectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
   const bool sectionPlaneEnabled = effectiveSectionPlaneEquation(activeSectionPlane);
+  const auto boxClip = effectiveSceneBoxClip();
   const bool curvesVisible = !subs_.guiManager ||
       subs_.guiManager->bimLayerVisibilityState().curvesVisible;
   const BimPickHit strokeHit = pickVisibleBimCurveStroke(
       subs_.bimManager.get(), curvesVisible, buffers_.cameraData,
       svc_.swapChainManager.extent(), cursorX, cursorY, bimFilter,
-      sectionPlaneEnabled, activeSectionPlane);
+      sectionPlaneEnabled, activeSectionPlane, boxClip);
   uint32_t gpuPickId = container::gpu::kPickIdNone;
   const bool hasGpuPick = samplePickIdAtCursor(cursorX, cursorY, gpuPickId);
   if (hasGpuPick) {
@@ -4973,12 +5002,12 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
 
   SceneNodePickHit sceneHit = subs_.sceneController->pickRenderableNodeHit(
       buffers_.cameraData, svc_.swapChainManager.extent(), cursorX, cursorY,
-      sectionPlaneEnabled, activeSectionPlane);
+      sectionPlaneEnabled, activeSectionPlane, boxClip);
   BimPickHit bimHit =
       (subs_.bimManager && subs_.bimManager->hasScene())
           ? subs_.bimManager->pickRenderableObject(
                 buffers_.cameraData, svc_.swapChainManager.extent(), cursorX,
-                cursorY, sectionPlaneEnabled, activeSectionPlane, true)
+                cursorY, sectionPlaneEnabled, activeSectionPlane, true, boxClip)
           : BimPickHit{};
 
   float sampledDepth = 0.0f;
@@ -5037,6 +5066,8 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
                        : container::ui::BimLayerVisibilityState{};
   glm::vec4 activeSectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
   const bool sectionPlaneEnabled = effectiveSectionPlaneEquation(activeSectionPlane);
+  const auto boxClip = effectiveSceneBoxClip();
+  const bool boxClipChanged = !sameSceneBoxClip(hoverPickCache_.boxClip, boxClip);
   if (hoverPickCache_.valid && hoverPickCache_.cursorX == cursorX &&
       hoverPickCache_.cursorY == cursorY &&
       hoverPickCache_.selectedMeshNode == sceneState_.selectedMeshNode &&
@@ -5088,10 +5119,15 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
       hoverPickCache_.sectionPlaneEnabled == sectionPlaneEnabled &&
       (!sectionPlaneEnabled ||
        sameVec4(hoverPickCache_.sectionPlane, activeSectionPlane)) &&
+      !boxClipChanged &&
       sameCameraData(hoverPickCache_.cameraData, buffers_.cameraData)) {
     return;
   }
 
+  const auto *pickFrame = depthVisibilityFrameSlot(depthVisibility_.latestFrameSlot);
+  const bool refreshWithBoxClipReadback =
+      hoverPickCache_.refreshWithBoxClipReadback || boxClipChanged ||
+      (pickFrame && !sameSceneBoxClip(pickFrame->boxClip, boxClip));
   hoverPickCache_ = HoverPickCache{
       .valid = true,
       .cursorX = cursorX,
@@ -5133,6 +5169,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
       .bimCurvesVisible = currentBimLayers.curvesVisible,
       .sectionPlaneEnabled = sectionPlaneEnabled,
       .sectionPlane = activeSectionPlane,
+      .boxClip = boxClip,
       .cameraData = buffers_.cameraData,
   };
 
@@ -5142,9 +5179,10 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
   const BimPickHit strokeHit = pickVisibleBimCurveStroke(
       subs_.bimManager.get(), currentBimLayers.curvesVisible, buffers_.cameraData,
       svc_.swapChainManager.extent(), cursorX, cursorY, bimFilter,
-      sectionPlaneEnabled, activeSectionPlane);
+      sectionPlaneEnabled, activeSectionPlane, boxClip);
   uint32_t gpuPickId = container::gpu::kPickIdNone;
   const bool hasGpuPick = samplePickIdAtCursor(cursorX, cursorY, gpuPickId);
+  hoverPickCache_.refreshWithBoxClipReadback = refreshWithBoxClipReadback && !hasGpuPick;
   if (hasGpuPick) {
     const GpuPickTarget target = decodeGpuPickId(gpuPickId);
     float depth = 0.0f;
@@ -5168,12 +5206,12 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
     const SceneNodePickHit sceneHit =
         subs_.sceneController->pickRenderableNodeHit(
             buffers_.cameraData, svc_.swapChainManager.extent(), cursorX,
-            cursorY, sectionPlaneEnabled, activeSectionPlane);
+            cursorY, sectionPlaneEnabled, activeSectionPlane, boxClip);
     BimPickHit bimHit =
         (subs_.bimManager && subs_.bimManager->hasScene())
             ? subs_.bimManager->pickRenderableObject(
                   buffers_.cameraData, svc_.swapChainManager.extent(), cursorX,
-                  cursorY, sectionPlaneEnabled, activeSectionPlane, true)
+                  cursorY, sectionPlaneEnabled, activeSectionPlane, true, boxClip)
             : BimPickHit{};
     if (bimHit.hit && subs_.bimManager &&
         (!subs_.bimManager->objectMatchesFilter(bimHit.objectIndex,
@@ -8046,6 +8084,8 @@ void RendererFrontend::markDepthVisibilityFrameComplete(uint32_t imageIndex,
           : 0u;
   frame.sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f};
   frame.sectionPlaneEnabled = effectiveSectionPlaneEquation(frame.sectionPlane);
+  frame.boxClip = subs_.sceneManager ? subs_.sceneManager->sceneClipState()
+                                    : container::gpu::SceneClipState{};
   const BimDrawFilter bimFilter = currentBimDrawFilter();
   frame.bimTypeFilterEnabled = bimFilter.typeFilterEnabled;
   frame.bimFilterType = bimFilter.type;
@@ -8144,6 +8184,12 @@ void RendererFrontend::markDepthVisibilityFrameComplete(uint32_t imageIndex,
   frame.renderFence = frame_.imagesInFlight[imageIndex];
   frame.pickIdValid = pickIdWritten;
   frame.valid = true;
+  if (pickIdWritten && hoverPickCache_.refreshWithBoxClipReadback &&
+      sameSceneBoxClip(hoverPickCache_.boxClip, frame.boxClip)) {
+    // The hover may have used CPU picking while the new box was awaiting a frame.
+    hoverPickCache_.valid = false;
+    hoverPickCache_.refreshWithBoxClipReadback = false;
+  }
 }
 
 bool RendererFrontend::depthVisibilityFrameMatchesCurrentState() const {
@@ -8172,6 +8218,9 @@ bool RendererFrontend::depthVisibilityFrameMatchesCurrentState() const {
   }
   if (currentSectionPlaneEnabled &&
       !sameVec4(frame->sectionPlane, currentSectionPlane)) {
+    return false;
+  }
+  if (!sameSceneBoxClip(frame->boxClip, effectiveSceneBoxClip())) {
     return false;
   }
 
@@ -10275,10 +10324,12 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
   const bool rasterTechnique = p.runtime.activeTechnique == RenderTechniqueId::DeferredRaster ||
                                p.runtime.activeTechnique == RenderTechniqueId::ForwardRaster;
   const auto* gui = subs_.guiManager.get();
-  const bool exactGeometry = captureSectionPlane_.has_value() ||
+  const auto sceneClipState = effectiveSceneBoxClip();
+  const bool boxClipActive = sceneClipState.boxClipEnabled != 0u;
+  const bool exactGeometry = captureSectionPlane_.has_value() || boxClipActive ||
       (captureBimAnnotations_ && (captureBimAnnotations_->hiddenLines ||
                                   captureBimAnnotations_->technicalLines.has_value())) ||
-      (gui && (gui->sectionPlaneState().enabled || gui->bimBoxClipState().enabled ||
+      (gui && (gui->sectionPlaneState().enabled ||
                gui->wireframeSettings().enabled || gui->appliedBimElevationStyle() ==
                    container::ui::BimElevationTechnicalStyle::HiddenLine));
   const float rasterLodError = rasterTechnique && !referencePathActive() && !exactGeometry
@@ -10600,23 +10651,6 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
   const bool sectionPlaneActive = effectiveSectionPlaneEquation(activeSectionPlane);
   pushConstants_.bindless.sectionPlaneEnabled = sectionPlaneActive ? 1u : 0u;
   pushConstants_.bindless.sectionPlane = activeSectionPlane;
-  container::gpu::SceneClipState sceneClipState{};
-  bool boxClipActive = false;
-  std::array<glm::vec4, 6> activeBoxClipPlanes{};
-  if (subs_.guiManager != nullptr) {
-    const auto &boxClip = subs_.guiManager->bimBoxClipState();
-    if (boxClip.enabled) {
-      boxClipActive = true;
-      activeBoxClipPlanes = makeBoxClipPlanes(boxClip);
-      sceneClipState.boxClipEnabled = 1u;
-      sceneClipState.boxClipInvert = boxClip.invert ? 1u : 0u;
-      sceneClipState.boxClipPlaneCount =
-          static_cast<uint32_t>(activeBoxClipPlanes.size());
-      for (size_t i = 0; i < activeBoxClipPlanes.size(); ++i) {
-        sceneClipState.boxClipPlanes[i] = activeBoxClipPlanes[i];
-      }
-    }
-  }
   if (subs_.sceneManager != nullptr) {
     subs_.sceneManager->updateSceneClipState(imageIndex, sceneClipState);
   }
@@ -10694,7 +10728,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
     p.bim.sectionClipCaps.boxClip.enabled = boxClipActive;
     p.bim.sectionClipCaps.boxClip.invert = sceneClipState.boxClipInvert != 0u;
     p.bim.sectionClipCaps.boxClip.planeCount = sceneClipState.boxClipPlaneCount;
-    p.bim.sectionClipCaps.boxClip.planes = activeBoxClipPlanes;
+    std::ranges::copy(sceneClipState.boxClipPlanes, p.bim.sectionClipCaps.boxClip.planes.begin());
     const bool invertedBoxClipCapsUnsupported =
         boxClipActive && p.bim.sectionClipCaps.boxClip.invert;
     if (capStyleEnabled && !invertedBoxClipCapsUnsupported) {
@@ -10705,7 +10739,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
         capOptions.sectionPlane = activeSectionPlane;
       }
       if (boxClipActive) {
-        for (const glm::vec4& boxClipPlane : activeBoxClipPlanes) {
+        for (const glm::vec4& boxClipPlane : sceneClipState.boxClipPlanes) {
           appendBimSectionCapClipPlane(capOptions, boxClipPlane);
         }
       }

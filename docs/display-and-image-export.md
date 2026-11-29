@@ -46,6 +46,9 @@ The filter is empty when viewing all storeys. `enabled` means the overlay
 was requested and the selected elevation has draw commands under that filter.
 Capture sequences can set `bimStoreyFilter` to an exact storey label or clear
 it with an empty string.
+Capture sequences can set `bimBoxClip` with `enabled`, `invert`, `min`, and
+`max` fields. The bounds are world-space coordinates in metres. The same
+box applies to rendering, viewport picking, and depth probes.
 `pipeline` and `pipelineReady` describe the standard floor-plan pipeline for
 those settings and whether it is available. The captured frame's
 `recordedRoute` can be `scene-color`, `oit` (order-independent transparency),

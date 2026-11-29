@@ -341,6 +341,48 @@ TEST(TemporalCapture, EditorDiagnosticsAreTypedAndOneShot) {
   }
 }
 
+TEST(TemporalCapture, BimBoxClipEventSetsAndDisablesTheBoxOnExactFrames) {
+  const CaptureSequence sequence(json::parse(R"({"schemaVersion":1,"frames":5,"events":[
+    {"frame":1,"bimBoxClip":{"enabled":true,"invert":false,"min":[-3,-2,1],"max":[3,2,-1]}},
+    {"frame":3,"bimBoxClip":{"enabled":true,"invert":true,"min":[-3,-2,-1],"max":[3,2,1]}},
+    {"frame":5,"bimBoxClip":{"enabled":false,"invert":false,"min":[0,0,0],"max":[0,0,0]}}
+  ]})"));
+  const auto box = sequence.sample(1).event.bimBoxClip;
+  ASSERT_TRUE(box);
+  EXPECT_TRUE(box->enabled);
+  EXPECT_FALSE(box->invert);
+  EXPECT_EQ(box->min, glm::vec3(-3, -2, 1));
+  EXPECT_EQ(box->max, glm::vec3(3, 2, -1));
+  EXPECT_FALSE(sequence.sample(2).event.bimBoxClip);
+  const auto inverted = sequence.sample(3).event.bimBoxClip;
+  ASSERT_TRUE(inverted);
+  EXPECT_TRUE(inverted->enabled);
+  EXPECT_TRUE(inverted->invert);
+  EXPECT_FALSE(sequence.sample(4).event.bimBoxClip);
+  const auto disabled = sequence.sample(5).event.bimBoxClip;
+  ASSERT_TRUE(disabled);
+  EXPECT_FALSE(disabled->enabled);
+}
+
+TEST(TemporalCapture, BimBoxClipRejectsIncompleteNonNumericAndNonFiniteBounds) {
+  auto input = json::parse(R"({"schemaVersion":1,"frames":1,"events":[{"frame":1}]})");
+  const auto valid = json::parse(R"({"enabled":true,"invert":false,"min":[-1,-2,-3],"max":[1,2,3]})");
+  for (const char *field : {"enabled", "invert", "min", "max"}) {
+    auto invalid = valid;
+    invalid.erase(field);
+    input["events"][0]["bimBoxClip"] = invalid;
+    EXPECT_THROW(CaptureSequence{input}, std::invalid_argument) << field;
+  }
+  for (const auto &change : {
+           json{{"enabled", 1}}, json{{"invert", "true"}}, json{{"min", {1, 2}}},
+           json{{"max", {1, 2, false}}}, json{{"max", {1e39, 2, 3}}}, json{{"extra", true}}}) {
+    auto invalid = valid;
+    invalid.update(change);
+    input["events"][0]["bimBoxClip"] = invalid;
+    EXPECT_THROW(CaptureSequence{input}, std::invalid_argument) << invalid;
+  }
+}
+
 TEST(TemporalCapture, BimAnnotationPreviewEventCarriesIndependentRoutes) {
   const CaptureSequence sequence(json::parse(R"({"schemaVersion":1,"frames":6,"events":[
     {"frame":1,"sectionPlane":[0,0,-1,0],"bimAnnotations":{"issuePin":[1,2,3],

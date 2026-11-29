@@ -200,6 +200,12 @@ struct CaptureBimAnnotations {
   // A value enables Technical elevation lines and selects depth testing.
   std::optional<bool> technicalLines;
 };
+struct CaptureBimBoxClip {
+  bool enabled{};
+  bool invert{};
+  glm::vec3 min{};
+  glm::vec3 max{};
+};
 struct CaptureBimClash {
   enum class Action { Start, Cancel, Wait, Select, Export };
   Action action{};
@@ -273,6 +279,7 @@ struct CaptureEvent {
   std::optional<CaptureWireframe> wireframe;
   std::optional<CaptureEditorDiagnostics> editorDiagnostics;
   std::optional<glm::vec4> sectionPlane;
+  std::optional<CaptureBimBoxClip> bimBoxClip;
   std::optional<glm::vec3> areaLightPosition;
   std::optional<float> exposure;
   std::optional<glm::uvec2> resize;
@@ -678,6 +685,8 @@ public:
               "Section plane must have a finite nonzero normal");
         event.sectionPlane = equation / glm::length(glm::vec3(equation));
       }
+      if (value.contains("bimBoxClip"))
+        event.bimBoxClip = bimBoxClip(value.at("bimBoxClip"));
       if (value.contains("areaLightPosition"))
         event.areaLightPosition = vec3(value.at("areaLightPosition"));
       event.rayShadows = value.value("rayShadows", std::string{});
@@ -1225,6 +1234,21 @@ private:
       throw std::invalid_argument("Unknown capture bimClash action");
     }
     return request;
+  }
+
+  static CaptureBimBoxClip bimBoxClip(const nlohmann::json &value) {
+    nodeFields(value, {"enabled", "invert", "min", "max"}, "bimBoxClip");
+    if (!value.contains("enabled") || !value["enabled"].is_boolean() ||
+        !value.contains("invert") || !value["invert"].is_boolean())
+      throw std::invalid_argument("Capture bimBoxClip requires boolean enabled and invert fields");
+    const auto bounds = [&value](const char *field) {
+      const auto components = value.find(field);
+      if (components == value.end() || !components->is_array() || components->size() != 3 ||
+          !std::ranges::all_of(*components, [](const auto &component) { return component.is_number(); }))
+        throw std::invalid_argument(std::string("Capture bimBoxClip ") + field + " requires three numeric components");
+      return vec3(*components);
+    };
+    return {value["enabled"].get<bool>(), value["invert"].get<bool>(), bounds("min"), bounds("max")};
   }
 
   static CaptureBimAnnotations bimAnnotations(const nlohmann::json &value) {

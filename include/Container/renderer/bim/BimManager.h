@@ -978,16 +978,19 @@ public:
                        VkExtent2D viewportExtent, double cursorX,
                        double cursorY, bool sectionPlaneEnabled = false,
                        glm::vec4 sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f},
-                       bool skipNativeCurveStrokes = false) const;
+                       bool skipNativeCurveStrokes = false,
+                       const container::gpu::SceneClipState &boxClip = {}) const;
   [[nodiscard]] BimPickHit
   pickNativeCurveStroke(const container::gpu::CameraData &cameraData,
                         VkExtent2D viewportExtent, double cursorX,
                         double cursorY, const BimDrawFilter &filter,
-                        bool sectionPlaneEnabled, glm::vec4 sectionPlane) const;
+                        bool sectionPlaneEnabled, glm::vec4 sectionPlane,
+                        const container::gpu::SceneClipState &boxClip = {}) const;
   [[nodiscard]] BimPickHit pickTransparentRenderableObject(
       const container::gpu::CameraData &cameraData, VkExtent2D viewportExtent,
       double cursorX, double cursorY, bool sectionPlaneEnabled = false,
-      glm::vec4 sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f}) const;
+      glm::vec4 sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f},
+      const container::gpu::SceneClipState &boxClip = {}) const;
   void
   collectDrawCommandsForObject(uint32_t objectIndex,
                                std::vector<DrawCommand> &outCommands) const;
@@ -1045,8 +1048,8 @@ private:
       const container::gpu::CameraData &cameraData, VkExtent2D viewportExtent,
       double cursorX, double cursorY, bool includeOpaque,
       bool includeTransparent, bool sectionPlaneEnabled, glm::vec4 sectionPlane,
-      bool skipNativeCurveStrokes = false,
-      const BimDrawFilter *nativeCurveStrokeFilter = nullptr) const;
+      bool skipNativeCurveStrokes, const BimDrawFilter *nativeCurveStrokeFilter,
+      const container::gpu::SceneClipState &boxClip) const;
   void uploadGeometry(std::span<const container::geometry::Vertex> vertices,
                       std::span<const uint32_t> indices,
                       std::optional<size_t> sourceIndexCount = std::nullopt);
