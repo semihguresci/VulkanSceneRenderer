@@ -808,10 +808,15 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace
 
 #if defined(OIT_MULTISAMPLED_GATHER)
     const uint sampleFlags = OitSampleFlags(sampleIndex);
+    // Intersecting surfaces can change order inside a pixel. Project the
+    // sample-interpolated position to get the depth of this fragment sample.
+    const float4 samplePosition = mul(uCamera.viewProj, float4(vertIn.worldPos, 1.0));
+    const float nodeDepth = samplePosition.z / samplePosition.w;
 #else
     const uint sampleFlags = 0u;
+    const float nodeDepth = vertIn.pos.z;
 #endif
-    AppendOitNode(pixelCoord, nodeIndex, vertIn.pos.z,
+    AppendOitNode(pixelCoord, nodeIndex, nodeDepth,
                   float4(ApplyAerialPerspective(lighting, vertIn.worldPos, uCamera, uLighting), baseAlpha),
                   sampleFlags);
     return 0.0.xxxx;
