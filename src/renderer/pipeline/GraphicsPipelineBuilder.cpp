@@ -3,6 +3,7 @@
 #include "Container/renderer/bim/BimLightingOverlayRecorder.h"
 #include "Container/renderer/bim/BimSunHoursOverlay.h"
 #include "Container/renderer/debug/DebugOverlayRenderer.h"
+#include "Container/renderer/deferred/DeferredRasterDebugOverlayRecorder.h"
 #include "Container/renderer/forward/ForwardRasterPipelineBridge.h"
 #include "Container/renderer/lighting/LightPushConstants.h"
 #include "Container/utility/FileLoader.h"
@@ -145,9 +146,11 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   const auto sunHoursFrag = loadModule("spv_shaders/bim_sun_hours.frag.spv");
   VkShaderModule dbgVert = loadModule("spv_shaders/geometry_debug.vert.spv");
   VkShaderModule dbgFrag = loadModule("spv_shaders/geometry_debug.frag.spv");
+  const auto dbgOitFrag = loadModule("spv_shaders/geometry_debug_oit.frag.spv");
   VkShaderModule nvVert = loadModule("spv_shaders/normal_validation.vert.spv");
   VkShaderModule nvGeom = loadModule("spv_shaders/normal_validation.geom.spv");
   VkShaderModule nvFrag = loadModule("spv_shaders/normal_validation.frag.spv");
+  const auto nvOitFrag = loadModule("spv_shaders/normal_validation_oit.frag.spv");
   VkShaderModule wfVert = loadModule("spv_shaders/wireframe_debug.vert.spv");
   VkShaderModule wfFrag = loadModule("spv_shaders/wireframe_debug.frag.spv");
   const auto bimNativeOitFrag = loadModule("spv_shaders/bim_native_oit.frag.spv");
@@ -167,6 +170,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   VkShaderModule snVert = loadModule("spv_shaders/surface_normals.vert.spv");
   VkShaderModule snGeom = loadModule("spv_shaders/surface_normals.geom.spv");
   VkShaderModule snFrag = loadModule("spv_shaders/surface_normals.frag.spv");
+  const auto snOitFrag = loadModule("spv_shaders/surface_normals_oit.frag.spv");
   VkShaderModule onVert = loadModule("spv_shaders/object_normals.vert.spv");
   VkShaderModule onFrag = loadModule("spv_shaders/object_normals.frag.spv");
   VkShaderModule lgVert = loadModule("spv_shaders/light_gizmo.vert.spv");
@@ -697,6 +701,15 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
       pipelineManager_.createPipelineLayout({descriptorLayouts.scene}, {nvPCR});
   layouts.surfaceNormal =
       pipelineManager_.createPipelineLayout({descriptorLayouts.scene}, {snPCR});
+  const auto createDebugOverlayOitLayout = [&](const char *name, VkPushConstantRange pushRange) {
+    const auto layout = pipelineManager_.createPipelineLayout(
+        {descriptorLayouts.scene, descriptorLayouts.oit}, {pushRange});
+    layouts.extraLayouts.push_back({.key = {RenderTechniqueId::ForwardRaster, name}, .layout = layout});
+    return layout;
+  };
+  const auto geometryDebugOitLayout = createDebugOverlayOitLayout(kGeometryDebugOit, scenePCR);
+  const auto normalValidationOitLayout = createDebugOverlayOitLayout(kNormalValidationOit, nvPCR);
+  const auto surfaceNormalOitLayout = createDebugOverlayOitLayout(kSurfaceNormalOit, snPCR);
   layouts.transformGizmo = pipelineManager_.createPipelineLayout(
       {descriptorLayouts.lighting}, {transformGizmoPCR});
   layouts.layoutRegistry = buildGraphicsPipelineLayoutRegistry(layouts);
@@ -1056,6 +1069,16 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   sunHoursPCI.layout = layouts.bimSunHours;
   pipelines.bimSunHours = pipelineManager_.createGraphicsPipeline(sunHoursPCI, kBimSunHoursPipeline);
 
+  const auto createDebugOverlayOitPipeline = [&](RenderingGraphicsPipelineCreateInfo info, auto stages,
+                                                const char *name, VkPipelineLayout layout, VkShaderModule fragment) {
+    stages.back() = makeStage(fragment, VK_SHADER_STAGE_FRAGMENT_BIT);
+    info.pStages = stages.data();
+    info.layout = layout;
+    info.pColorBlendState = &noColorBlend;
+    pipelines.extraHandles.push_back({.key = {RenderTechniqueId::ForwardRaster, name},
+        .pipeline = pipelineManager_.createGraphicsPipeline(info, name)});
+  };
+
   // Geometry debug
   const float vertexMarkerSize = device_->enabledFeatures().largePoints == VK_TRUE
       ? 4.0f : 1.0f;
@@ -1073,6 +1096,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   dbgPCI.layout = layouts.scene;
   pipelines.geometryDebug = pipelineManager_.createGraphicsPipeline(
       dbgPCI, "geometry_debug_pipeline");
+  createDebugOverlayOitPipeline(dbgPCI, dbgStages, kGeometryDebugOit, geometryDebugOitLayout, dbgOitFrag);
 
   // Normal validation
   RenderingGraphicsPipelineCreateInfo nvPCI = meshPCI;
@@ -1096,6 +1120,11 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   nvNoCullPCI.pRasterizationState = &noCullRaster;
   pipelines.normalValidationNoCull = pipelineManager_.createGraphicsPipeline(
       nvNoCullPCI, "normal_validation_no_cull_pipeline");
+  createDebugOverlayOitPipeline(nvPCI, nvStages, kNormalValidationOit, normalValidationOitLayout, nvOitFrag);
+  createDebugOverlayOitPipeline(nvFrontCullPCI, nvStages, kNormalValidationOitFrontCull,
+                                normalValidationOitLayout, nvOitFrag);
+  createDebugOverlayOitPipeline(nvNoCullPCI, nvStages, kNormalValidationOitNoCull,
+                                normalValidationOitLayout, nvOitFrag);
 
   // Wireframe depth + wireframe no-depth
   const bool useNativeWireframe =
@@ -1390,6 +1419,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   snPCI.renderPass = renderPasses.lighting;
   pipelines.surfaceNormalLine = pipelineManager_.createGraphicsPipeline(
       snPCI, "surface_normal_line_pipeline");
+  createDebugOverlayOitPipeline(snPCI, snStages, kSurfaceNormalOit, surfaceNormalOitLayout, snOitFrag);
 
   // Object normals debug
   RenderingGraphicsPipelineCreateInfo onPCI = meshPCI;

@@ -8,6 +8,12 @@
 
 namespace container::renderer {
 
+inline constexpr char kGeometryDebugOit[] = "geometry-debug-oit";
+inline constexpr char kNormalValidationOit[] = "normal-validation-oit";
+inline constexpr char kNormalValidationOitFrontCull[] = "normal-validation-oit-front-cull";
+inline constexpr char kNormalValidationOitNoCull[] = "normal-validation-oit-no-cull";
+inline constexpr char kSurfaceNormalOit[] = "surface-normal-oit";
+
 struct DeferredDebugOverlayGeometryBinding {
   VkDescriptorSet descriptorSet{VK_NULL_HANDLE};
   container::gpu::BufferSlice vertexSlice{};
@@ -66,13 +72,18 @@ struct DeferredDebugOverlayRecordInputs {
     VkCommandBuffer cmd, const DeferredDebugOverlayRecordInputs &inputs);
 
 [[nodiscard]] bool recordDeferredDebugOverlayGeometryCommands(
-    VkCommandBuffer cmd, const DeferredDebugOverlayRecordInputs &inputs);
+    VkCommandBuffer cmd, const DeferredDebugOverlayRecordInputs &inputs,
+    VkDescriptorSet oitSet = VK_NULL_HANDLE);
 
+enum class NormalValidationDrawRange { All, Opaque, Transparent };
 [[nodiscard]] bool recordDeferredDebugOverlayNormalValidationCommands(
-    VkCommandBuffer cmd, const DeferredDebugOverlayRecordInputs &inputs);
+    VkCommandBuffer cmd, const DeferredDebugOverlayRecordInputs &inputs,
+    NormalValidationDrawRange range = NormalValidationDrawRange::All,
+    VkDescriptorSet oitSet = VK_NULL_HANDLE);
 
 [[nodiscard]] bool recordDeferredDebugOverlaySurfaceNormalCommands(
-    VkCommandBuffer cmd, const DeferredDebugOverlayRecordInputs &inputs);
+    VkCommandBuffer cmd, const DeferredDebugOverlayRecordInputs &inputs,
+    VkDescriptorSet oitSet = VK_NULL_HANDLE);
 
 [[nodiscard]] bool recordDeferredDebugOverlayWireframeOverlayCommands(
     VkCommandBuffer cmd, const DeferredDebugOverlayRecordInputs &inputs,

@@ -22,6 +22,17 @@ namespace {
   return commands != nullptr && !commands->empty();
 }
 
+[[nodiscard]] bool canSortRasterDisplayOverlays(const FrameRecordParams &p,
+                                                VkDescriptorSet oitSet) {
+  const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
+  const bool reflectionDiagnostic =
+      p.runtime.activeTechnique == RenderTechniqueId::DeferredRaster &&
+      screenReflectionDebugView(p.debug.screenReflections) != 0u;
+  return oitSet != VK_NULL_HANDLE && !p.screenshot.sceneLinear &&
+         (mode == ui::GBufferViewMode::Lit || mode == ui::GBufferViewMode::Overview) &&
+         !reflectionDiagnostic;
+}
+
 [[nodiscard]] bool presentsBimXrayClash(const FrameRecordParams &p) {
   const auto technique = p.runtime.activeTechnique;
   const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
@@ -525,11 +536,9 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
       inputs.nativeOitSet != VK_NULL_HANDLE
           ? p.pipelineLayout(RenderTechniqueId::ForwardRaster, kBimNativeOitLayout)
           : VK_NULL_HANDLE;
-  const bool reflectionDiagnostic = p.runtime.activeTechnique == RenderTechniqueId::DeferredRaster &&
-      screenReflectionDebugView(p.debug.screenReflections) != 0u;
-  const bool sortDisplayOverlays = oitLayout != VK_NULL_HANDLE && !p.screenshot.sceneLinear &&
-      (displayMode == ui::GBufferViewMode::Lit || displayMode == ui::GBufferViewMode::Overview) &&
-      !reflectionDiagnostic && inputs.wireframePushConstants && inputs.debugOverlay;
+  const bool sortDisplayOverlays = oitLayout != VK_NULL_HANDLE &&
+      canSortRasterDisplayOverlays(p, inputs.nativeOitSet) &&
+      inputs.wireframePushConstants && inputs.debugOverlay;
 
   const auto capStyle = sectionClipCapStyle(bim, lineListWideLinesSupported);
   if (capStyle.enabled) {
@@ -956,15 +965,65 @@ bool presentsBimTechnicalLines(const FrameRecordParams &p) {
          p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimDisplayWireframePipeline) != VK_NULL_HANDLE;
 }
 
+void recordRasterEditorDiagnostics(VkCommandBuffer cmd, const FrameRecordParams &p,
+                                   const DeferredDebugOverlayRecordInputs &inputs,
+                                   VkDescriptorSet oitSet) {
+  if (inputs.plan == nullptr ||
+      (inputs.plan->geometryOverlaySourceCount == 0u &&
+       inputs.plan->normalValidationSourceCount == 0u &&
+       inputs.plan->surfaceNormalSourceCount == 0u)) {
+    return;
+  }
+
+  const bool sort = canSortRasterDisplayOverlays(p, oitSet);
+  auto sorted = inputs;
+  if (sort) {
+    const auto layout = [&p](const char *name) {
+      return p.pipelineLayout(RenderTechniqueId::ForwardRaster, name);
+    };
+    const auto pipeline = [&p](const char *name) {
+      return p.pipelineHandle(RenderTechniqueId::ForwardRaster, name);
+    };
+    sorted.sceneLayout = layout(kGeometryDebugOit);
+    sorted.normalValidationLayout = layout(kNormalValidationOit);
+    sorted.surfaceNormalLayout = layout(kSurfaceNormalOit);
+    sorted.pipelines.geometryDebug = pipeline(kGeometryDebugOit);
+    sorted.pipelines.normalValidation = pipeline(kNormalValidationOit);
+    sorted.pipelines.normalValidationFrontCull = pipeline(kNormalValidationOitFrontCull);
+    sorted.pipelines.normalValidationNoCull = pipeline(kNormalValidationOitNoCull);
+    sorted.pipelines.surfaceNormalLine = pipeline(kSurfaceNormalOit);
+  }
+
+  const bool sortVertices = sort && sorted.sceneLayout != VK_NULL_HANDLE &&
+                            sorted.pipelines.geometryDebug != VK_NULL_HANDLE;
+  (void)recordDeferredDebugOverlayGeometryCommands(
+      cmd, sortVertices ? sorted : inputs, sortVertices ? oitSet : VK_NULL_HANDLE);
+
+  if (sort && sorted.normalValidationLayout != VK_NULL_HANDLE &&
+      sorted.pipelines.normalValidation != VK_NULL_HANDLE &&
+      sorted.pipelines.normalValidationFrontCull != VK_NULL_HANDLE &&
+      sorted.pipelines.normalValidationNoCull != VK_NULL_HANDLE) {
+    // The opaque depth attachment already orders face tint on opaque surfaces.
+    // Reserve transparency nodes for tint on transparent surfaces.
+    (void)recordDeferredDebugOverlayNormalValidationCommands(
+        cmd, inputs, NormalValidationDrawRange::Opaque);
+    (void)recordDeferredDebugOverlayNormalValidationCommands(
+        cmd, sorted, NormalValidationDrawRange::Transparent, oitSet);
+  } else {
+    (void)recordDeferredDebugOverlayNormalValidationCommands(cmd, inputs);
+  }
+
+  const bool sortNormalLines = sort && sorted.surfaceNormalLayout != VK_NULL_HANDLE &&
+                               sorted.pipelines.surfaceNormalLine != VK_NULL_HANDLE;
+  (void)recordDeferredDebugOverlaySurfaceNormalCommands(
+      cmd, sortNormalLines ? sorted : inputs, sortNormalLines ? oitSet : VK_NULL_HANDLE);
+}
+
 bool recordDepthTestedWireframeOitOverlay(
     VkCommandBuffer cmd, const FrameRecordParams &p,
     const DeferredDebugOverlayRecordInputs &inputs, bool depthTest,
     VkDescriptorSet oitSet) {
-  const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
-  if (oitSet == VK_NULL_HANDLE || p.screenshot.sceneLinear || !depthTest ||
-      (mode != ui::GBufferViewMode::Lit && mode != ui::GBufferViewMode::Overview) ||
-      (p.runtime.activeTechnique == RenderTechniqueId::DeferredRaster &&
-       screenReflectionDebugView(p.debug.screenReflections) != 0u)) {
+  if (!depthTest || !canSortRasterDisplayOverlays(p, oitSet)) {
     return false;
   }
 

@@ -2,6 +2,7 @@
 #include "push_constants_common.slang"
 #include "object_data_common.slang"
 #include "material_data_common.slang"
+#include "debug_overlay_oit_common.slang"
 
 [[vk::binding(0, 0)]] ConstantBuffer<CameraBuffer> uCamera;
 [[vk::binding(1, 0)]] StructuredBuffer<ObjectBuffer> uObjects;
@@ -124,9 +125,18 @@ void geomMain(triangle VSOutput input[3], inout LineStream<GSOutput> stream)
                kFaceTipColor);
 }
 
+#if defined(DEBUG_OVERLAY_OIT)
+// Reject fragments behind opaque geometry before writing transparency nodes.
+[earlydepthstencil]
+#endif
 [shader("fragment")]
 float4 fragMain(GSOutput input) : SV_Target0
 {
+#if defined(DEBUG_OVERLAY_OIT)
+    AppendDebugOverlayOit(input.pos, input.color, input.pos.z);
+    return 0.0.xxxx;
+#else
     return input.color;
+#endif
 }
 

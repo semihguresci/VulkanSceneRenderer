@@ -1,6 +1,7 @@
 #include "lighting_structs.slang"
 #include "push_constants_common.slang"
 #include "object_data_common.slang"
+#include "debug_overlay_oit_common.slang"
 
 [[vk::binding(0, 0)]] ConstantBuffer<CameraBuffer> uCamera;
 [[vk::binding(1, 0)]] StructuredBuffer<ObjectBuffer> uObjects;
@@ -67,5 +68,11 @@ float4 fragMain(PSInput input) : SV_Target0
         discard;
     }
 
+#if defined(DEBUG_OVERLAY_OIT)
+    // Vertex markers keep their no-depth overlay behavior in reverse-Z order.
+    AppendDebugOverlayOit(input.pos, float4(input.color, 1.0), 1.0);
+    return 0.0.xxxx;
+#else
     return float4(input.color, 1.0);
+#endif
 }

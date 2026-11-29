@@ -68,6 +68,7 @@ set(SLANG_INCLUDE_SHADER_NAMES
     oit_common.slang
     oit_select_common.slang
     oit_write_common.slang
+    debug_overlay_oit_common.slang
     push_constants_common.slang
     display_tone_curves.slang
     scene_clip_common.slang
@@ -264,6 +265,12 @@ add_slang_output(
 add_slang_output(
     SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_fallback.slang" "fragMain"
     "${COMPILED_SHADERS_DIR}/bim_issue_marker_oit.frag.spv" -DBIM_ISSUE_MARKER_OIT=1)
+
+foreach(DEBUG_OVERLAY_SHADER geometry_debug normal_validation surface_normals)
+    add_slang_output(
+        SLANG_OUTPUTS "${SHADERS_DIR}/${DEBUG_OVERLAY_SHADER}.slang" "fragMain"
+        "${COMPILED_SHADERS_DIR}/${DEBUG_OVERLAY_SHADER}_oit.frag.spv" -DDEBUG_OVERLAY_OIT=1)
+endforeach()
 
 # Optional forward fragment queries handle opaque MSAA receivers that differ
 # from the single resolved-depth visibility buffer. Baseline lighting shaders
