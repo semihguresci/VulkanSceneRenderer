@@ -21,6 +21,7 @@ public:
     auto operator<=>(const Occurrence&) const = default;
   };
   using FaceIds = std::vector<uint32_t>;
+  using Picks = std::map<Occurrence, FaceIds>;
   // Undo snapshots share unchanged sets, including large selected shells.
   using Selection = std::map<Occurrence, std::shared_ptr<const FaceIds>>;
 
@@ -30,33 +31,38 @@ public:
   // Pick results are sorted, unique source face IDs within this occurrence.
   bool apply(Occurrence occurrence, FaceIds picked, MeasurementSurfaceOperation operation) {
     if (picked.empty()) return false;
-    const auto existing = selected_.find(occurrence);
-    if (operation == MeasurementSurfaceOperation::Replace) {
-      if (selected_.size() == 1u && existing != selected_.end() && *existing->second == picked)
-        return false;
-      Selection next;
-      next.emplace(occurrence, std::make_shared<const FaceIds>(std::move(picked)));
-      return commit(std::move(next));
-    }
+    Picks batch;
+    batch.emplace(occurrence, std::move(picked));
+    return apply(std::move(batch), operation);
+  }
 
-    if (existing != selected_.end()) {
-      const auto& previous = *existing->second;
-      FaceIds edited;
-      if (operation == MeasurementSurfaceOperation::Add)
-        std::set_union(previous.begin(), previous.end(), picked.begin(), picked.end(), std::back_inserter(edited));
-      else
-        std::set_difference(previous.begin(), previous.end(), picked.begin(), picked.end(), std::back_inserter(edited));
-      if (edited == previous) return false;
-      picked = std::move(edited);
-    } else if (operation == MeasurementSurfaceOperation::Remove) {
-      return false;
+  // A region can hit several occurrences. Publish one undo snapshot per region.
+  bool apply(Picks picked, MeasurementSurfaceOperation operation) {
+    auto next = operation == MeasurementSurfaceOperation::Replace ? Selection{} : selected_;
+    for (auto& [occurrence, faces] : picked) {
+      if (faces.empty()) continue;
+      const auto existing = selected_.find(occurrence);
+      if (operation != MeasurementSurfaceOperation::Replace) {
+        if (existing != selected_.end()) {
+          const auto& previous = *existing->second;
+          FaceIds edited;
+          if (operation == MeasurementSurfaceOperation::Add)
+            std::set_union(previous.begin(), previous.end(), faces.begin(), faces.end(), std::back_inserter(edited));
+          else
+            std::set_difference(previous.begin(), previous.end(), faces.begin(), faces.end(), std::back_inserter(edited));
+          faces = std::move(edited);
+        } else if (operation == MeasurementSurfaceOperation::Remove) {
+          continue;
+        }
+      }
+      if (faces.empty()) {
+        next.erase(occurrence);
+      } else if (existing != selected_.end() && faces == *existing->second) {
+        next.insert_or_assign(occurrence, existing->second);
+      } else {
+        next.insert_or_assign(occurrence, std::make_shared<const FaceIds>(std::move(faces)));
+      }
     }
-
-    auto next = selected_;
-    if (picked.empty())
-      next.erase(occurrence);
-    else
-      next.insert_or_assign(occurrence, std::make_shared<const FaceIds>(std::move(picked)));
     return commit(std::move(next));
   }
 

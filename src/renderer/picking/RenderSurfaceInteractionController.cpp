@@ -190,6 +190,12 @@ void RenderSurfaceInteractionController::process(Context context) {
   const bool cancelPressed = escapePressed(input);
   const bool hadActiveGesture =
       state_.gesture != container::ui::ViewportGesture::None;
+  if (state_.gesture == container::ui::ViewportGesture::MeasurementRegion &&
+      (!input.focused || cancelPressed || state_.tool != container::ui::ViewportTool::Measure ||
+       !context.measurementRegion.begin)) {
+    if (context.measurementRegion.cancel) context.measurementRegion.cancel();
+    stopMeasurementRegionGesture();
+  }
   processTransformGestureLifecycle(input, context.transformGestureCallbacks,
                                    context.hasSelection, context.transformSelectedByDrag);
   if (!input.focused) {
@@ -224,6 +230,15 @@ void RenderSurfaceInteractionController::process(Context context) {
   handleDebugShortcuts(input, context, shortcutsAllowed);
   handleToolShortcuts(input, context, shortcutsAllowed);
 
+  const bool canBeginRegion = input.focused && !cancelPressed &&
+      !context.guiCapturingMouse && !context.guiCapturingKeyboard && !anyAltKeyDown(input) &&
+      !input.mouseButtonDown(GLFW_MOUSE_BUTTON_MIDDLE) && !input.mouseButtonDown(GLFW_MOUSE_BUTTON_RIGHT);
+  if (processMeasurementRegionGesture(input, context, canBeginRegion)) {
+    if (context.clearHover) context.clearHover();
+    context.inputManager.endFrame();
+    return;
+  }
+
   handleLookOwnership(input, context);
 
   const bool viewportInputAllowed =
@@ -237,6 +252,44 @@ void RenderSurfaceInteractionController::process(Context context) {
   } else {
     context.inputManager.endFrame();
   }
+}
+
+void RenderSurfaceInteractionController::stopMeasurementRegionGesture() {
+  if (state_.gesture != container::ui::ViewportGesture::MeasurementRegion) return;
+  setGesture(container::ui::ViewportGesture::None);
+  activeLeftButtonPressId_ = 0;
+}
+
+bool RenderSurfaceInteractionController::processMeasurementRegionGesture(
+    const container::window::InputFrameSnapshot& input, Context& context, bool beginAllowed) {
+  using container::ui::ViewportGesture;
+  using container::ui::ViewportTool;
+  if (!context.measurementRegion.begin || state_.tool != ViewportTool::Measure) return false;
+
+  bool handled = state_.gesture == ViewportGesture::MeasurementRegion;
+  for (const auto& motion : input.leftButtonMotions) {
+    if (state_.gesture == ViewportGesture::None && beginAllowed && motion.pressed) {
+      handled = true;
+      if (!context.measurementRegion.begin(motion.pressX, motion.pressY)) continue;
+      activeLeftButtonPressId_ = motion.pressId;
+      setGesture(ViewportGesture::MeasurementRegion);
+    }
+    if (state_.gesture != ViewportGesture::MeasurementRegion || motion.pressId != activeLeftButtonPressId_)
+      continue;
+    if (context.measurementRegion.update) {
+      for (const auto& sample : motion.cursorSamples)
+        context.measurementRegion.update(sample[0], sample[1]);
+    }
+    if (motion.released) {
+      if (context.measurementRegion.commit) context.measurementRegion.commit();
+      stopMeasurementRegionGesture();
+    }
+  }
+  if (state_.gesture == ViewportGesture::MeasurementRegion && !input.mouseButtonDown(GLFW_MOUSE_BUTTON_LEFT)) {
+    if (context.measurementRegion.cancel) context.measurementRegion.cancel();
+    stopMeasurementRegionGesture();
+  }
+  return handled;
 }
 
 void RenderSurfaceInteractionController::handleDebugShortcuts(
@@ -525,7 +578,7 @@ void RenderSurfaceInteractionController::handleViewportActions(
   } else if (input.mouseButtonPressed(GLFW_MOUSE_BUTTON_LEFT) &&
              state_.tool == container::ui::ViewportTool::Measure &&
              state_.gesture == container::ui::ViewportGesture::None &&
-             !anyAltKeyDown(input) && context.selectAtCursor) {
+             !context.measurementRegion.begin && !anyAltKeyDown(input) && context.selectAtCursor) {
     for (const auto& motion : input.leftButtonMotions) {
       if (motion.pressed)
         context.selectAtCursor(motion.pressX, motion.pressY);

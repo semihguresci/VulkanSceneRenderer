@@ -15,12 +15,12 @@
 
 namespace container::renderer {
 
-void AppendMeasurementSurfaceTriangles(
-    std::vector<MeasurementSurfaceTriangle> &triangles,
+void VisitMeasurementSurfaceTriangles(
     std::span<const container::geometry::Vertex> vertices,
     std::span<const uint32_t> indices, uint32_t drawFirstIndex, uint32_t indexCount,
     uint32_t sourceFirstIndex, const glm::dmat4 &worldFromLocal,
     std::span<const uint32_t> sourceIndices,
+    const std::function<void(const MeasurementSurfaceTriangle &)> &visitor,
     std::span<const uint32_t> topologyVertexIds) {
   if (drawFirstIndex >= indices.size() || sourceFirstIndex >= sourceIndices.size())
     return;
@@ -50,8 +50,21 @@ void AppendMeasurementSurfaceTriangles(
       }
       triangle.worldPositions[corner] = position;
     }
-    if (valid) triangles.push_back(triangle);
+    if (valid) visitor(triangle);
   }
+}
+
+void AppendMeasurementSurfaceTriangles(
+    std::vector<MeasurementSurfaceTriangle> &triangles,
+    std::span<const container::geometry::Vertex> vertices,
+    std::span<const uint32_t> indices, uint32_t drawFirstIndex, uint32_t indexCount,
+    uint32_t sourceFirstIndex, const glm::dmat4 &worldFromLocal,
+    std::span<const uint32_t> sourceIndices,
+    std::span<const uint32_t> topologyVertexIds) {
+  VisitMeasurementSurfaceTriangles(vertices, indices, drawFirstIndex, indexCount,
+      sourceFirstIndex, worldFromLocal, sourceIndices,
+      [&](const MeasurementSurfaceTriangle &triangle) { triangles.push_back(triangle); },
+      topologyVertexIds);
 }
 
 namespace {

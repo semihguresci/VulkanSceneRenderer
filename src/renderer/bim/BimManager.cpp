@@ -14,6 +14,7 @@
 #include "Container/renderer/bim/BimDrawFilterState.h"
 #include "Container/renderer/bim/BimFrameDrawRoutingPlanner.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/MeasurementRegionSelection.h"
 #include "Container/renderer/bim/MeasurementSurfaceTopology.h"
 #include "Container/renderer/bim/BimMetadataCatalog.h"
 #include "Container/renderer/bim/BimMetadataIndex.h"
@@ -3459,6 +3460,60 @@ std::vector<MeasurementSurfaceTriangle> BimManager::measurementSurfaceTriangles(
       gather(static_cast<uint32_t>(object));
   }
   return triangles;
+}
+
+std::vector<MeasurementRegionFace> BimManager::measurementRegionFaces(
+    const BimDrawFilter &filter) const {
+  struct Object {
+    uint32_t occurrence{std::numeric_limits<uint32_t>::max()};
+    bool displayed{};
+    bool occurrenceDisplayed{};
+  };
+  std::vector<Object> objects(elementMetadata_.size());
+  for (const auto metadata : elementMetadata_) {
+    if (metadata.geometryKind != BimGeometryKind::Mesh) continue;
+    const uint32_t object = metadata.objectIndex;
+    const uint32_t occurrence = object < measurementSurfaceOccurrences_.size()
+        ? measurementSurfaceOccurrences_[object] : object;
+    objects[object].occurrence = occurrence;
+    objects[object].displayed = objectMatchesFilter(object, filter);
+    if (objects[object].displayed) objects[occurrence].occurrenceDisplayed = true;
+  }
+
+  std::vector<MeasurementRegionFace> faces;
+  const auto gather = [&](const std::vector<DrawCommand> &commands, TriangleCullMode cull) {
+    for (const auto &command : commands) {
+      for (uint32_t instance = 0; instance < std::max(command.instanceCount, 1u); ++instance) {
+        const size_t index = size_t(command.objectIndex) + instance;
+        if (index >= objects.size() || index >= objectData_.size()) break;
+        const auto &object = objects[index];
+        if (object.occurrence >= objects.size() || !objects[object.occurrence].occurrenceDisplayed)
+          continue;
+        VisitMeasurementSurfaceTriangles(vertices_, indices_, command.firstIndex,
+            command.indexCount, command.firstIndex, glm::dmat4(objectData_[index].model), indices_,
+            [&](const MeasurementSurfaceTriangle &triangle) {
+              faces.push_back({{true, object.occurrence}, triangle.id, triangle.worldPositions,
+                               cull, true, object.displayed});
+            });
+      }
+    }
+  };
+  const bool hasSidedDraws =
+      !opaqueSingleSidedDrawCommands_.empty() || !opaqueWindingFlippedDrawCommands_.empty() ||
+      !opaqueDoubleSidedDrawCommands_.empty() || !transparentSingleSidedDrawCommands_.empty() ||
+      !transparentWindingFlippedDrawCommands_.empty() || !transparentDoubleSidedDrawCommands_.empty();
+  if (hasSidedDraws) {
+    gather(opaqueSingleSidedDrawCommands_, TriangleCullMode::Back);
+    gather(opaqueWindingFlippedDrawCommands_, TriangleCullMode::Front);
+    gather(opaqueDoubleSidedDrawCommands_, TriangleCullMode::None);
+    gather(transparentSingleSidedDrawCommands_, TriangleCullMode::Back);
+    gather(transparentWindingFlippedDrawCommands_, TriangleCullMode::Front);
+    gather(transparentDoubleSidedDrawCommands_, TriangleCullMode::None);
+  } else {
+    gather(opaqueDrawCommands_, TriangleCullMode::None);
+    gather(transparentDrawCommands_, TriangleCullMode::None);
+  }
+  return faces;
 }
 
 BimPickHit BimManager::pickRenderableObjectForDraws(

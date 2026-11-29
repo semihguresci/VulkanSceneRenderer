@@ -185,6 +185,31 @@ reconnect a UV or index seam. Fully detached pieces retain separate topology eve
 when they touch. Closure describes the surface edge counts. Solid validity and
 enclosed volume require further geometric checks.
 
+### Select a measurement region
+
+In **Surface selection**, set **Region** to **Rectangle**, **Lasso**, or
+**3D box**, then choose **Faces** or **Whole occurrences** under **Target**.
+For a rectangle or lasso, drag from the viewport and release to apply the
+selection. The lasso closes on release and uses the even-odd rule if it crosses
+itself. **Through** includes faces whose projected geometry touches or crosses
+the outline. **Visible only** selects the front source face at each covered
+framebuffer pixel, using geometric depth and face sidedness before texture alpha
+and blending. Screen regions respect the active section and clip box.
+
+Choose **Fit box to model** to place a box around eligible source geometry.
+Drag the center in the view plane, drag a square to resize against its opposite
+face, or drag a diamond along its arc to rotate around the corresponding local
+axis. You can enter the center, rotation, and dimensions numerically. The box
+volume describes the region itself. Choose **Intersects** or **Fully contained**
+and use **Select from box** or **Enter** to apply the selection. Full containment
+of a whole occurrence checks all its source faces. The spatial box operates on
+eligible source geometry independently of the viewport section and clip box.
+
+**Replace**, **Add**, and **Remove** apply the region in one step. **Undo**
+restores the previous selection, and **Clear** empties it. The highlights and
+surface diagnostics use the resulting source face IDs, so they follow the
+geometry as you orbit or edit the camera.
+
 For a linked asset, right-click a placement or a node inside it and choose
 **Make Editable**. This detaches its shared placement family in one history
 step alongside earlier scene edits. **Undo** restores the read-only links

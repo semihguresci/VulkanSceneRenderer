@@ -32,6 +32,12 @@ class RenderSurfaceInteractionController {
   using TransformGestureUpdate = std::function<void(
       container::ui::ViewportTool, container::ui::TransformSpace,
       container::ui::TransformAxis, bool, double, double)>;
+  struct MeasurementRegionCallbacks {
+    std::function<bool(double, double)> begin{};
+    std::function<void(double, double)> update{};
+    std::function<void()> commit{};
+    std::function<void()> cancel{};
+  };
   struct Context {
     container::window::InputManager& inputManager;
     CameraController& cameraController;
@@ -54,6 +60,7 @@ class RenderSurfaceInteractionController {
     std::function<void()> cancelMeasurement{};
     std::function<bool()> finishMeasurement{};
     std::function<void()> undoMeasurementPoint{};
+    MeasurementRegionCallbacks measurementRegion{};
   };
 
   void process(Context context);
@@ -65,6 +72,7 @@ class RenderSurfaceInteractionController {
   void setTransformAxis(container::ui::TransformAxis transformAxis);
   void setNavigationStyle(container::ui::ViewportNavigationStyle style);
   void setTransformSnapEnabled(bool enabled);
+  void stopMeasurementRegionGesture();
 
   // The same lifecycle path is usable with detached input snapshots, without
   // constructing navigation/GPU services. Callbacks run before ownership is
@@ -78,6 +86,8 @@ class RenderSurfaceInteractionController {
       const TransformGestureUpdate& update = {});
 
  private:
+  bool processMeasurementRegionGesture(const container::window::InputFrameSnapshot& input,
+                                       Context& context, bool beginAllowed);
   void handleDebugShortcuts(const container::window::InputFrameSnapshot& input,
                             Context& context, bool shortcutsAllowed);
   void handleToolShortcuts(const container::window::InputFrameSnapshot& input,

@@ -945,6 +945,8 @@ private:
   std::unique_ptr<MeasurementCursorState> measurementCursorState_{};
   struct SurfaceSelectionState;
   std::unique_ptr<SurfaceSelectionState> surfaceSelection_{};
+  glm::dvec4 measurementRegionViewport_{};
+  glm::ivec2 measurementRegionExtent_{};
   std::vector<DrawCommand> hoveredBimDrawCommands_{};
   std::vector<DrawCommand> selectedBimDrawCommands_{};
   std::vector<DrawCommand> hoveredBimNativePointDrawCommands_{};
@@ -1364,6 +1366,13 @@ private:
   void selectMeasurementSurface(bool bim, uint32_t nodeOrObject, uint32_t firstIndex);
   void editMeasurementSurfaceSelection(container::ui::SurfaceSelectionAction action);
   void refreshSurfaceSelectionPresentation();
+  [[nodiscard]] std::vector<MeasurementRegionFace> measurementRegionFaces() const;
+  bool beginMeasurementRegion(glm::dvec2 pointer);
+  void updateMeasurementRegion(glm::dvec2 pointer);
+  void commitMeasurementRegion();
+  void cancelMeasurementRegion();
+  void editMeasurementRegionBox(container::ui::SurfaceSelectionAction action);
+  void applyMeasurementRegionHits(MeasurementRegionHits hits, MeasurementSurfaceOperation operation);
   [[nodiscard]] std::optional<double> gltfMeasurementScale() const;
   [[nodiscard]] std::optional<double> measurementSceneScale() const;
   void selectBimObject(uint32_t objectIndex,

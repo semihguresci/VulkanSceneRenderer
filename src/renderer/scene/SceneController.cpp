@@ -3,6 +3,7 @@
 #include "Container/ecs/World.h"
 #include "Container/geometry/GltfAuthoredLod.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/MeasurementRegionSelection.h"
 #include "Container/renderer/bim/MeasurementSurfaceTopology.h"
 #include "Container/renderer/picking/PickClip.h"
 #include "Container/renderer/scene/AuthoredLodSelection.h"
@@ -2573,6 +2574,60 @@ std::vector<MeasurementSurfaceTriangle> SceneController::measurementSurfaceTrian
     }
   }
   return triangles;
+}
+
+std::vector<MeasurementRegionFace> SceneController::measurementRegionFaces() const {
+  struct Primitive {
+    uint32_t node;
+    uint32_t occurrence;
+    bool displayed;
+  };
+  const auto &sourceRanges = sceneManager_.primitiveRanges();
+  const auto &nodes = sceneGraph_.renderableNodes();
+  std::vector<Primitive> primitives;
+  primitives.reserve(nodes.size());
+  std::unordered_set<uint32_t> displayedOccurrences;
+  for (const uint32_t nodeId : nodes) {
+    const auto *node = sceneGraph_.getNode(nodeId);
+    if (!node || node->primitiveIndex >= sourceRanges.size() ||
+        sourceRanges[node->primitiveIndex].indexCount < 3u)
+      continue;
+    const uint32_t occurrence = measurementSurfaceOccurrenceForNode(nodeId);
+    if (occurrence == container::scene::SceneGraph::kInvalidNode) continue;
+    const bool displayed = sceneGraph_.isNodeEffectivelyVisible(nodeId);
+    if (displayed) displayedOccurrences.insert(occurrence);
+    primitives.push_back({nodeId, occurrence, displayed});
+  }
+
+  std::vector<MeasurementRegionFace> faces;
+  const auto vertices = geometryVertices();
+  const auto drawIndices = geometryIndices();
+  const auto &sourceIndices = sceneManager_.indices();
+  for (const auto &primitive : primitives) {
+    if (!displayedOccurrences.contains(primitive.occurrence)) continue;
+    const auto &node = *sceneGraph_.getNode(primitive.node);
+    const auto &source = sourceRanges[node.primitiveIndex];
+    const auto *deformation = deformationScene_ ? deformationScene_->drawRange(primitive.node) : nullptr;
+    const auto properties = sceneManager_.materialRenderProperties(node.materialIndex);
+    const bool doubleSided = properties.doubleSided || source.disableBackfaceCulling ||
+        (deformation && deformation->orientation == GltfDeformationOrientation::MixedOrDegenerate);
+    const bool flipped = transformFlipsWinding(node.worldTransform) !=
+        (deformation && deformation->orientation == GltfDeformationOrientation::Reversed);
+    const auto cull = doubleSided ? TriangleCullMode::None
+        : flipped ? TriangleCullMode::Front : TriangleCullMode::Back;
+    const bool selectable = sceneGraph_.isNodeEffectivelySelectable(primitive.node);
+    // Hidden active siblings are available for occurrence expansion and
+    // containment. The displayed bit restricts screen projection to live draws.
+    VisitMeasurementSurfaceTriangles(vertices, drawIndices,
+        deformation ? deformation->firstIndex : source.firstIndex,
+        deformation ? std::min(deformation->indexCount, source.indexCount) : source.indexCount,
+        source.firstIndex, glm::dmat4(node.worldTransform), sourceIndices,
+        [&](const MeasurementSurfaceTriangle &triangle) {
+          faces.push_back({{false, primitive.occurrence}, triangle.id, triangle.worldPositions,
+                           cull, selectable, primitive.displayed});
+        });
+  }
+  return faces;
 }
 
 uint32_t SceneController::nodeIndexForObject(uint32_t objectIndex) const {

@@ -36,6 +36,7 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <span>
@@ -59,6 +60,7 @@
 #include "Container/renderer/bim/BimLightingOverlayRecorder.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/MeasurementRegionBoxGizmo.h"
 #include "Container/renderer/bim/MeasurementSurfaceSelection.h"
 #include "Container/renderer/bim/MeasurementSurfaceTopology.h"
 #include "Container/renderer/core/FrameConcurrencyPolicy.h"
@@ -174,12 +176,20 @@ struct RendererFrontend::MeasurementCursorState {
 
 struct RendererFrontend::SurfaceSelectionState {
   using Occurrence = MeasurementSurfaceSelection::Occurrence;
+  struct RegionDrag {
+    container::ui::SurfaceSelectionControls controls;
+    glm::ivec2 framebufferExtent{};
+    glm::dvec4 viewport{};
+    std::vector<glm::dvec2> path;
+    std::optional<MeasurementRegionBoxDrag> box;
+  };
   MeasurementSurfaceSelection selection;
   std::map<Occurrence, MeasurementSurfaceTopology> topologies;
   std::optional<std::array<uint64_t, 3>> sourceRevisions;
   std::array<uint64_t, 4> placementRevisions{};
   std::optional<BimDrawFilter> displayedBimFilter;
   std::optional<std::array<glm::dvec3, 3>> hover;
+  std::optional<RegionDrag> regionDrag;
   std::vector<std::array<glm::dvec3, 3>> triangles;
   std::vector<std::array<glm::dvec3, 2>> boundaryEdges;
   std::vector<std::array<glm::dvec3, 2>> nonManifoldEdges;
@@ -5214,6 +5224,8 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
     aslPoseReplay_->tick(deltaTime, svc_.nativeWindow);
   advanceBimTwinReplay(deltaTime);
   if (!subs_.cameraController) {
+    cancelMeasurementRegion();
+    interactionController_.stopMeasurementRegionGesture();
     svc_.inputManager.endFrame();
     return;
   }
@@ -5223,6 +5235,8 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
   syncCameraSelectionPivotOverride();
   subs_.cameraController->updateViewAnimation(deltaTime);
   if (!useViewportInput) {
+    cancelMeasurementRegion();
+    interactionController_.stopMeasurementRegionGesture();
     if (measurementCursorState_) clearMeasurementCandidate();
     svc_.inputManager.endFrame();
     return;
@@ -5234,6 +5248,14 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
       subs_.guiManager &&
       subs_.guiManager->sectionPlaneState().enabled &&
       subs_.guiManager->sectionPlaneState().visualPlaneEditable;
+  RenderSurfaceInteractionController::MeasurementRegionCallbacks regionCallbacks{
+      .cancel = [this] { cancelMeasurementRegion(); }};
+  if (subs_.guiManager && subs_.guiManager->measurementSelectsSurfaces() &&
+      subs_.guiManager->surfaceSelectionControls().regionMode != MeasurementRegionMode::Click) {
+    regionCallbacks.begin = [this](double x, double y) { return beginMeasurementRegion({x, y}); };
+    regionCallbacks.update = [this](double x, double y) { updateMeasurementRegion({x, y}); };
+    regionCallbacks.commit = [this] { commitMeasurementRegion(); };
+  }
   try {
   interactionController_.process(RenderSurfaceInteractionController::Context{
       .inputManager = svc_.inputManager,
@@ -5261,6 +5283,11 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
           [this](double cursorX, double cursorY) {
             if (interactionController_.state().tool == container::ui::ViewportTool::Measure) {
               clearHoveredMeshNode();
+              if (subs_.guiManager && subs_.guiManager->measurementSelectsSurfaces() &&
+                  subs_.guiManager->surfaceSelectionControls().regionMode != MeasurementRegionMode::Click) {
+                if (measurementCursorState_) clearMeasurementCandidate();
+                return;
+              }
               updateMeasurementAtCursor(cursorX, cursorY, false);
             } else {
               if (measurementCursorState_) clearMeasurementCandidate();
@@ -5316,6 +5343,11 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
         clearMeasurementCandidate();
       },
       .finishMeasurement = [this]() {
+        if (subs_.guiManager && subs_.guiManager->measurementSelectsSurfaces() &&
+            subs_.guiManager->surfaceSelectionControls().regionMode == MeasurementRegionMode::Box) {
+          editMeasurementRegionBox(container::ui::SurfaceSelectionAction::ApplyBox);
+          return false;
+        }
         if (!subs_.guiManager || !subs_.guiManager->finishMeasurement()) return false;
         clearMeasurementCandidate();
         return true;
@@ -5326,6 +5358,7 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
         else if (subs_.guiManager && subs_.guiManager->undoMeasurementPoint())
           clearMeasurementCandidate();
       },
+      .measurementRegion = std::move(regionCallbacks),
   });
   } catch (const std::exception& error) {
     if(!hasSelectedEditableLight && !lightEditGestureActive()) throw;
@@ -5422,10 +5455,14 @@ void RendererFrontend::selectMeasurementSurface(bool bim, uint32_t nodeOrObject,
 }
 
 void RendererFrontend::editMeasurementSurfaceSelection(container::ui::SurfaceSelectionAction action) {
+  using Action = container::ui::SurfaceSelectionAction;
+  if (action == Action::ApplyBox || action == Action::FitBox) {
+    editMeasurementRegionBox(action);
+    return;
+  }
   if (!surfaceSelection_ || !subs_.guiManager) return;
   synchronizeSurfaceSelection();
   auto& state = *surfaceSelection_;
-  using Action = container::ui::SurfaceSelectionAction;
   if (action == Action::Undo) {
     if (state.selection.undo()) state.presentationDirty = true;
     return;
@@ -5449,6 +5486,170 @@ void RendererFrontend::editMeasurementSurfaceSelection(container::ui::SurfaceSel
     ++entry;
   }
   if (state.selection.commit(std::move(next))) state.presentationDirty = true;
+}
+
+std::vector<MeasurementRegionFace> RendererFrontend::measurementRegionFaces() const {
+  auto faces = subs_.sceneController ? subs_.sceneController->measurementRegionFaces()
+                                     : std::vector<MeasurementRegionFace>{};
+  if (subs_.bimManager && subs_.bimManager->hasScene()) {
+    auto bim = subs_.bimManager->measurementRegionFaces(currentBimDrawFilter());
+    faces.reserve(faces.size() + bim.size());
+    faces.insert(faces.end(), std::make_move_iterator(bim.begin()), std::make_move_iterator(bim.end()));
+  }
+  return faces;
+}
+
+bool RendererFrontend::beginMeasurementRegion(glm::dvec2 pointer) {
+  if (!subs_.guiManager) return false;
+  const auto controls = subs_.guiManager->surfaceSelectionControls();
+  if (controls.regionMode == MeasurementRegionMode::Click) return false;
+  const auto extent = svc_.swapChainManager.extent();
+  const glm::ivec2 framebuffer(extent.width, extent.height);
+  if (framebuffer.x <= 0 || framebuffer.y <= 0) return false;
+  const auto viewport = measurementRegionExtent_ == framebuffer ? measurementRegionViewport_ :
+      glm::dvec4(0.0, 0.0, framebuffer.x, framebuffer.y);
+  if (!std::isfinite(pointer.x) || !std::isfinite(pointer.y) ||
+      pointer.x < viewport.x || pointer.y < viewport.y || pointer.x > viewport.z || pointer.y > viewport.w)
+    return false;
+
+  SurfaceSelectionState::RegionDrag drag{.controls = controls, .framebufferExtent = framebuffer,
+                                          .viewport = viewport};
+  if (controls.regionMode == MeasurementRegionMode::Box) {
+    int windowWidth = 0, windowHeight = 0;
+    if (svc_.nativeWindow) glfwGetWindowSize(svc_.nativeWindow, &windowWidth, &windowHeight);
+    const double framebufferScale = windowWidth > 0 && windowHeight > 0
+        ? std::max(double(framebuffer.x) / windowWidth, double(framebuffer.y) / windowHeight) : 1.0;
+    drag.box = BeginMeasurementRegionBoxDrag(controls.regionBox, glm::dmat4(buffers_.cameraData.viewProj),
+        glm::dvec2(framebuffer), pointer, 11.0 * framebufferScale);
+    if (!drag.box) return false;
+  } else {
+    drag.path.push_back(pointer);
+    if (controls.regionMode == MeasurementRegionMode::Rectangle) drag.path.push_back(pointer);
+  }
+  if (!surfaceSelection_) surfaceSelection_ = std::make_unique<SurfaceSelectionState>();
+  synchronizeSurfaceSelection();
+  clearMeasurementCandidate();
+  surfaceSelection_->regionDrag = std::move(drag);
+  return true;
+}
+
+void RendererFrontend::updateMeasurementRegion(glm::dvec2 pointer) {
+  if (!surfaceSelection_ || !surfaceSelection_->regionDrag || !subs_.guiManager) return;
+  auto& drag = *surfaceSelection_->regionDrag;
+  const auto extent = svc_.swapChainManager.extent();
+  if (drag.framebufferExtent != glm::ivec2(extent.width, extent.height) ||
+      drag.controls.regionMode != subs_.guiManager->surfaceSelectionControls().regionMode) {
+    cancelMeasurementRegion();
+    return;
+  }
+  if (drag.box) {
+    if (const auto box = UpdateMeasurementRegionBoxDrag(*drag.box, pointer))
+      subs_.guiManager->setMeasurementRegionBox(*box);
+    return;
+  }
+  if (!std::isfinite(pointer.x) || !std::isfinite(pointer.y)) return;
+  pointer = glm::clamp(pointer, glm::dvec2(drag.viewport), glm::dvec2(drag.viewport.z, drag.viewport.w));
+  if (drag.controls.regionMode == MeasurementRegionMode::Rectangle)
+    drag.path.back() = pointer;
+  else if (drag.path.back() != pointer)
+    drag.path.push_back(pointer);
+}
+
+void RendererFrontend::cancelMeasurementRegion() {
+  if (!surfaceSelection_ || !surfaceSelection_->regionDrag) return;
+  const auto& drag = *surfaceSelection_->regionDrag;
+  if (drag.box && subs_.guiManager) subs_.guiManager->setMeasurementRegionBox(drag.box->initial);
+  surfaceSelection_->regionDrag.reset();
+}
+
+void RendererFrontend::commitMeasurementRegion() {
+  if (!surfaceSelection_ || !subs_.guiManager) return;
+  synchronizeSurfaceSelection();
+  if (!surfaceSelection_->regionDrag) return;
+  auto drag = std::move(*surfaceSelection_->regionDrag);
+  surfaceSelection_->regionDrag.reset();
+  if (drag.box) return;
+  auto& polygon = drag.path;
+  if (drag.controls.regionMode == MeasurementRegionMode::Rectangle) {
+    const auto low = glm::min(polygon.front(), polygon.back());
+    const auto high = glm::max(polygon.front(), polygon.back());
+    if (high.x - low.x < 1.0 || high.y - low.y < 1.0) return;
+    polygon = {low, {high.x, low.y}, high, {low.x, high.y}};
+  }
+  if (polygon.size() < 3) return;
+  const auto first = polygon.front();
+  const auto edge = polygon[1] - first;
+  if (!std::ranges::any_of(polygon, [&](glm::dvec2 point) {
+        const auto offset = point - first;
+        return std::abs(edge.x * offset.y - edge.y * offset.x) > 0.0;
+      })) return;
+
+  std::array<glm::dvec4, 7> keep{};
+  std::array<glm::dvec4, 6> excluded{};
+  size_t keepCount = 0, excludedCount = 0;
+  glm::vec4 sectionPlane;
+  if (effectiveSectionPlaneEquation(sectionPlane)) keep[keepCount++] = glm::dvec4(sectionPlane);
+  const auto clip = effectiveSceneBoxClip();
+  if (clip.boxClipEnabled) {
+    const size_t count = std::min<size_t>(clip.boxClipPlaneCount, std::size(clip.boxClipPlanes));
+    if (clip.boxClipInvert && count == 0) {
+      applyMeasurementRegionHits({}, drag.controls.operation);
+      return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+      if (clip.boxClipInvert)
+        excluded[excludedCount++] = glm::dvec4(clip.boxClipPlanes[i]);
+      else
+        keep[keepCount++] = glm::dvec4(clip.boxClipPlanes[i]);
+    }
+  }
+  const auto faces = measurementRegionFaces();
+  auto hits = SelectMeasurementScreenRegion(faces, polygon, glm::dmat4(buffers_.cameraData.viewProj),
+      drag.framebufferExtent, drag.controls.regionTarget, drag.controls.regionVisibility,
+      std::span{keep}.first(keepCount), std::span{excluded}.first(excludedCount));
+  applyMeasurementRegionHits(std::move(hits), drag.controls.operation);
+}
+
+void RendererFrontend::editMeasurementRegionBox(container::ui::SurfaceSelectionAction action) {
+  if (!subs_.guiManager || !subs_.guiManager->measurementSelectsSurfaces()) return;
+  auto& gui = *subs_.guiManager;
+  const auto controls = gui.surfaceSelectionControls();
+  if (controls.regionMode != MeasurementRegionMode::Box) return;
+  const auto faces = measurementRegionFaces();
+  if (action == container::ui::SurfaceSelectionAction::ApplyBox) {
+    if (!MeasurementRegionBoxAxes(controls.regionBox)) return;
+    auto hits = SelectMeasurementBox(faces, controls.regionBox, controls.regionTarget, controls.boxRule);
+    applyMeasurementRegionHits(std::move(hits), controls.operation);
+    return;
+  }
+
+  glm::dvec3 min(std::numeric_limits<double>::max());
+  glm::dvec3 max(std::numeric_limits<double>::lowest());
+  for (const auto& face : faces) {
+    if (!face.selectable) continue;
+    for (const auto& point : face.worldPositions) {
+      min = glm::min(min, point);
+      max = glm::max(max, point);
+    }
+  }
+  if (glm::any(glm::greaterThan(min, max))) {
+    gui.setStatusMessage("No eligible source faces to fit");
+    return;
+  }
+  const auto span = max - min;
+  const double thickness = std::max({span.x, span.y, span.z}) * 0.01;
+  if (!std::isfinite(thickness) || thickness <= 0.0) return;
+  gui.setMeasurementRegionBox({.center = min + span * 0.5,
+                               .dimensions = glm::max(span, glm::dvec3(thickness))});
+}
+
+void RendererFrontend::applyMeasurementRegionHits(MeasurementRegionHits hits, MeasurementSurfaceOperation operation) {
+  if (!surfaceSelection_) surfaceSelection_ = std::make_unique<SurfaceSelectionState>();
+  synchronizeSurfaceSelection();
+  auto& selection = *surfaceSelection_;
+  const bool anyHits = !hits.empty();
+  if (selection.selection.apply(std::move(hits), operation)) selection.presentationDirty = true;
+  subs_.guiManager->setStatusMessage(anyHits ? "Measurement region applied" : "No source faces in the measurement region");
 }
 
 void RendererFrontend::refreshSurfaceSelectionPresentation() {
@@ -10791,8 +10992,11 @@ void RendererFrontend::presentSceneControls() {
       interactionController_.state(),
       [this](container::ui::ViewportTool tool) {
         interactionController_.setTool(tool);
-        if (tool != container::ui::ViewportTool::Measure && measurementCursorState_)
-          clearMeasurementCandidate();
+        if (tool != container::ui::ViewportTool::Measure) {
+          cancelMeasurementRegion();
+          interactionController_.stopMeasurementRegionGesture();
+          if (measurementCursorState_) clearMeasurementCandidate();
+        }
       },
       [this](container::ui::TransformSpace transformSpace) {
         interactionController_.setTransformSpace(transformSpace);
@@ -10861,6 +11065,10 @@ void RendererFrontend::presentSceneControls() {
   subs_.guiManager->setMeasurementSceneScale(measurementSceneScale());
   const auto measurementTool = interactionController_.state().tool;
   const glm::dmat4 measurementViewProjection(buffers_.cameraData.viewProj);
+  const auto framebuffer = svc_.swapChainManager.extent();
+  measurementRegionExtent_ = glm::ivec2(framebuffer.width, framebuffer.height);
+  measurementRegionViewport_ = subs_.guiManager->measurementRegionFramebufferBounds(
+      workspace.center, glm::dvec2(measurementRegionExtent_));
   if (subs_.guiManager->measurementSelectsSurfaces())
     refreshSurfaceSelectionPresentation();
   subs_.guiManager->drawMeasurementsWindow(workspace.center, measurementTool);
@@ -10875,6 +11083,10 @@ void RendererFrontend::presentSceneControls() {
   } else {
     subs_.guiManager->drawMeasurementOverlay(workspace.center, measurementViewProjection, measurementTool);
   }
+  const auto regionPath = surfaceSelection_ && surfaceSelection_->regionDrag
+      ? std::span<const glm::dvec2>(surfaceSelection_->regionDrag->path) : std::span<const glm::dvec2>{};
+  subs_.guiManager->drawMeasurementRegionOverlay(workspace.center, measurementViewProjection,
+      measurementTool, regionPath, glm::dvec2(measurementRegionExtent_));
   drawBimTwinReplay(workspace.replay);
   drawLiveRobotSensors(workspace.sensor);
   drawLiveRobotOverlay();
