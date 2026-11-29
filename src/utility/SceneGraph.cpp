@@ -473,6 +473,7 @@ bool SceneGraph::publishRetirement(PreparedRetirement& prepared) noexcept {
   activeMembership_.swap(candidate.activeMembership_); activeRenderables_.swap(candidate.activeRenderables_);
   ++revision_; ++hierarchyRevision_;
   activeMembershipRevision_ = hierarchyRevision_;
+  discardInactiveIsolation();
   state.consumed = true;
   return true;
 }
@@ -661,6 +662,7 @@ bool SceneGraph::publishAppend(PreparedAppend& prepared) noexcept {
   // The old cache is invalidated by replacement; the prepared view is already
   // complete for this topology, so the first reader need not allocate either.
   activeMembershipRevision_ = hierarchyRevision_;
+  discardInactiveIsolation();
   state.consumed = true;
   return true;
 }
@@ -672,7 +674,7 @@ SceneGraph::SceneGraph(const SceneGraph &other)
       renderableNodes_(other.renderableNodes_), revision_(other.revision_),
       identity_(nextSceneGraphIdentity()),
       hierarchyRevision_(other.hierarchyRevision_),activeRoots_(other.activeRoots_),
-      previewVisibility_(other.previewVisibility_) {}
+      previewVisibility_(other.previewVisibility_), isolatedOccurrence_(other.isolatedOccurrence_) {}
 
 SceneGraph &SceneGraph::operator=(const SceneGraph &other) {
   if (this != &other) {
@@ -697,6 +699,7 @@ SceneGraph &SceneGraph::operator=(SceneGraph &&other) noexcept {
     hierarchyRevision_ = other.hierarchyRevision_;
     activeRoots_=std::move(other.activeRoots_);
     previewVisibility_=std::move(other.previewVisibility_);
+    isolatedOccurrence_ = std::exchange(other.isolatedOccurrence_, std::nullopt);
     activeMembershipRevision_=std::numeric_limits<uint64_t>::max();
     activeMembership_.clear(); activeRenderables_.clear();
     identity_ = nextSceneGraphIdentity();
@@ -802,6 +805,7 @@ bool SceneGraph::setParent(uint32_t child, std::optional<uint32_t> parentIndex) 
   }
   ++revision_;
   ++hierarchyRevision_;
+  discardInactiveIsolation();
   return true;
 }
 
@@ -840,7 +844,7 @@ bool SceneGraph::isDescendant(uint32_t ancestor, uint32_t candidate) const {
   if (ancestor >= nodes_.size() || candidate >= nodes_.size()) return false;
 
   uint32_t current = candidate;
-  while (current != kInvalidNode && current < nodes_.size()) {
+  for (size_t steps = 0; current < nodes_.size() && steps < nodes_.size(); ++steps) {
     if (current == ancestor) return true;
     current = nodes_[current].parent;
   }
@@ -929,6 +933,7 @@ bool SceneGraph::publishPlacement(PreparedPlacement& prepared) noexcept {
   renderableNodes_.swap(candidate.renderableNodes_); activeRoots_.swap(candidate.activeRoots_);
   activeMembership_.swap(candidate.activeMembership_); activeRenderables_.swap(candidate.activeRenderables_);
   ++revision_; ++hierarchyRevision_; activeMembershipRevision_ = hierarchyRevision_;
+  discardInactiveIsolation();
   state.consumed = true;
   return true;
 }
@@ -971,6 +976,51 @@ bool SceneGraph::previewLocalVisible(uint32_t nodeIndex) const noexcept {
   if (nodeIndex >= nodes_.size()) return false;
   const auto value = nodeIndex < previewVisibility_.size() ? previewVisibility_[nodeIndex] : int8_t{-1};
   return value < 0 ? nodes_[nodeIndex].visible : value != 0;
+}
+
+bool SceneGraph::canIsolateSubtree(uint32_t nodeIndex) const {
+  const auto *node = getNode(nodeIndex);
+  return node && !node->editorSceneRoot &&
+         (!node->interactionRootBoundary || node->sourceNodeIndex >= 0) &&
+         isNodeActive(nodeIndex);
+}
+
+bool SceneGraph::setIsolatedSubtree(std::optional<uint32_t> root) {
+  if (root && !canIsolateSubtree(*root))
+    throw std::invalid_argument("Choose an active glTF hierarchy occurrence to isolate");
+  if (root ? root == isolatedSubtreeRoot() : !isolatedOccurrence_) return false;
+  if (root)
+    isolatedOccurrence_ = IsolatedOccurrence{*root, nodeIncarnation(*root)};
+  else
+    isolatedOccurrence_.reset();
+  ++revision_;
+  return true;
+}
+
+std::optional<uint32_t> SceneGraph::isolatedSubtreeRoot() const {
+  if (!isolatedOccurrence_) return std::nullopt;
+  const auto [root, incarnation] = *isolatedOccurrence_;
+  if (nodeIncarnation(root) != incarnation || !isNodeActive(root)) return std::nullopt;
+  return root;
+}
+
+bool SceneGraph::isNodeInIsolatedSubtree(uint32_t nodeIndex) const {
+  const auto root = isolatedSubtreeRoot();
+  return isNodeActive(nodeIndex) && (!root || isDescendant(*root, nodeIndex));
+}
+
+void SceneGraph::discardInactiveIsolation() noexcept {
+  if (!isolatedOccurrence_) return;
+  const auto [root, incarnation] = *isolatedOccurrence_;
+  if (nodeIncarnation(root) != incarnation || isNodeRetired(root) ||
+      (activeMembershipRevision_ == hierarchyRevision_ &&
+       activeMembership_[root] != 1) ||
+      (activeMembershipRevision_ != hierarchyRevision_ && activeRoots_ &&
+       std::ranges::none_of(*activeRoots_, [this, root](uint32_t activeRoot) {
+         return !isNodeRetired(activeRoot) && isDescendant(activeRoot, root);
+       }))) {
+    isolatedOccurrence_.reset();
+  }
 }
 
 void SceneGraph::setSelectable(uint32_t nodeIndex, bool selectable) {
@@ -1185,6 +1235,7 @@ bool SceneGraph::publishTailChange(PreparedTailChange& prepared) noexcept {
   activeMembership_.swap(candidate.activeMembership_); activeRenderables_.swap(candidate.activeRenderables_);
   ++revision_; ++hierarchyRevision_;
   activeMembershipRevision_ = hierarchyRevision_;
+  discardInactiveIsolation();
   state.consumed = true;
   return true;
 }
@@ -1201,10 +1252,17 @@ bool SceneGraph::restoreTail(const DetachedTail& tail) {
 }
 
 bool SceneGraph::isNodeEffectivelyVisible(uint32_t nodeIndex) const {
+  if (!isNodeEffectivelyVisibleWithoutIsolation(nodeIndex)) return false;
+  const auto root = isolatedSubtreeRoot();
+  return !root || isDescendant(*root, nodeIndex);
+}
+
+bool SceneGraph::isNodeEffectivelyVisibleWithoutIsolation(uint32_t nodeIndex) const {
   if (!isNodeActive(nodeIndex)) return false;
 
   uint32_t current = nodeIndex;
-  while (current != kInvalidNode && current < nodes_.size()) {
+  for (size_t steps = 0; current != kInvalidNode; ++steps) {
+    if (current >= nodes_.size() || steps >= nodes_.size()) return false;
     const SceneNode& node = nodes_[current];
     if (node.retired || !previewLocalVisible(current)) return false;
     current = node.parent;
@@ -1264,6 +1322,7 @@ void SceneGraph::setActiveRoots(std::span<const uint32_t> roots) {
   activeRoots_=std::move(selected);
   ++revision_; ++hierarchyRevision_;
   activeMembershipRevision_=std::numeric_limits<uint64_t>::max();
+  discardInactiveIsolation();
 }
 
 void SceneGraph::clearActiveRoots() {

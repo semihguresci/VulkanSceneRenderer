@@ -64,6 +64,10 @@ void RendererFrontend::appendGltfDeformationTelemetry(nlohmann::json& json) cons
   const auto graphId = [](uint32_t id) -> int64_t {
     return id == container::scene::SceneGraph::kInvalidNode ? -1 : int64_t(id);
   };
+  const auto isolationRoot = sceneGraph_.isolatedSubtreeRoot();
+  json["subtreeIsolation"] = {
+      {"rootGraphNode", isolationRoot ? int64_t(*isolationRoot) : -1},
+      {"rootSourceNode", isolationRoot ? sceneGraph_.getNode(*isolationRoot)->sourceNodeIndex : -1}};
   auto& flags = json["gltfNodeFlags"];
   flags = {{"nodes", nlohmann::json::array()}, {"probes", nlohmann::json::array()},
            {"cameraSourceNodes", nlohmann::json::array()}, {"nodeCount", sceneGraph_.nodeCount()}};
@@ -77,6 +81,7 @@ void RendererFrontend::appendGltfDeformationTelemetry(nlohmann::json& json) cons
         {"linkedReadOnly", subs_.sceneManager && subs_.sceneManager->isLinkedNodeReadOnly(sceneGraph_, id)},
         {"localVisible", node.visible}, {"localSelectable", node.selectable}, {"localHoverable", node.hoverable},
         {"retired", node.retired},
+        {"inheritedVisible", sceneGraph_.isNodeEffectivelyVisibleWithoutIsolation(id)},
         {"effectiveVisible", sceneGraph_.isNodeEffectivelyVisible(id)},
         {"effectiveSelectable", sceneGraph_.isNodeEffectivelySelectable(id)},
         {"effectiveHoverable", sceneGraph_.isNodeEffectivelyHoverable(id)}});

@@ -74,6 +74,16 @@ The same section has read-only **glTF asset metadata** and **glTF scene metadata
 
 Open **Go to → Scene hierarchy**. Select a row to inspect it. The hierarchy's visibility, selectability and hoverability controls have different meanings; parent state can affect a child.
 
+Choose **Isolate selection** in the hierarchy or use the row's context menu to
+inspect one glTF occurrence and its descendants. The hierarchy names the active
+subtree and distinguishes inherited visibility from rows outside isolation.
+Local **Visible** flags still apply. Select another row and invoke **Isolate
+selection** again to switch subtrees. **Exit isolation** restores the full view
+with each row's authored visibility. Deleting the isolated row, switching or
+replacing the scene, or activating a **Render Setup** also exits isolation.
+**Save As** writes the scene's authored visibility. The isolated viewport uses
+source geometry for drawing and picking.
+
 - Press **F2** on a selected hierarchy item for inline rename; Enter commits and Escape cancels. The context menu also offers **Rename...**.
 - Use the context menu for **Add empty child...**, **Duplicate subtree...** and **Delete subtree...**. **Add empty node** is also available in the hierarchy panel.
 - Hierarchy dialogs close when the active scene changes or the hierarchy changes while the dialog is open. Reopen the action on the current node to continue.

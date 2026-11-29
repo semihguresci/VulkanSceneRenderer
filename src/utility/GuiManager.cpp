@@ -559,6 +559,7 @@ struct SceneHierarchyPanelActions {
   const std::function<void()>* cancelInlineRename{nullptr};
   const std::function<bool(uint32_t)>* linkedReadOnly{nullptr};
   const std::function<bool(uint32_t)>* canMakeLinkedEditable{nullptr};
+  const std::function<void(std::optional<uint32_t>)> &setSceneIsolation;
   bool visibilityReadOnly{};
 };
 
@@ -723,6 +724,23 @@ void DrawSceneHierarchyRow(
       if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Unlock all placements of this linked source and clear the scene edit history");
     }
+    if (actions.setSceneIsolation) {
+      ImGui::Separator();
+      const auto isolatedRoot = sceneGraph.isolatedSubtreeRoot();
+      const bool canIsolate = !actions.visibilityReadOnly &&
+                              isolatedRoot != nodeIndex &&
+                              sceneGraph.canIsolateSubtree(nodeIndex);
+      if (ImGui::MenuItem("Isolate selection", nullptr, false, canIsolate)) {
+        actions.setSceneIsolation(nodeIndex);
+      }
+      if (actions.visibilityReadOnly) {
+        ShowItemTooltip("Deactivate the render setup before isolating a subtree.",
+                        ImGuiHoveredFlags_AllowWhenDisabled);
+      }
+      if (isolatedRoot && ImGui::MenuItem("Exit isolation")) {
+        actions.setSceneIsolation(std::nullopt);
+      }
+    }
     ImGui::EndPopup();
   }
   if (ImGui::IsItemHovered()) {
@@ -769,10 +787,22 @@ void DrawSceneHierarchyRow(
   if (actions.visibilityReadOnly) {
     ShowItemTooltip("Deactivate the render setup before editing node visibility.",
                     ImGuiHoveredFlags_AllowWhenDisabled);
+  } else {
+    ShowItemTooltip(linkedReadOnly ? "Linked asset visibility is read-only"
+                                   : "Authored visibility",
+                    ImGuiHoveredFlags_AllowWhenDisabled);
   }
-  if (!sceneGraph.isNodeEffectivelyVisible(nodeIndex) && localVisible) {
+  const bool hiddenByParent = localVisible && sceneGraph.isNodeActive(nodeIndex) &&
+                              !sceneGraph.isNodeEffectivelyVisibleWithoutIsolation(nodeIndex);
+  const bool outsideIsolation = sceneGraph.isolatedSubtreeRoot() &&
+                                !sceneGraph.isNodeInIsolatedSubtree(nodeIndex);
+  if (hiddenByParent || outsideIsolation) {
     ImGui::SameLine();
-    ImGui::TextDisabled("parent");
+    ImGui::TextDisabled("%s", hiddenByParent ? "parent" : "outside");
+    ShowItemTooltip(hiddenByParent
+        ? (outsideIsolation ? "Hidden by a parent and outside the isolated subtree"
+                            : "Hidden by a parent")
+        : "Outside the isolated subtree");
   }
 
   ImGui::TableNextColumn();
@@ -827,6 +857,10 @@ void DrawSceneHierarchyPanel(
     return;
   }
   if (!ImGui::TreeNode("Scene Hierarchy")) {
+    if (sceneGraph.isolatedSubtreeRoot()) {
+      ImGui::SameLine();
+      ImGui::TextDisabled("Isolation active");
+    }
     candidateCache.popupOpen = false;
     if (actions.cancelInlineRename) (*actions.cancelInlineRename)();
     return;
@@ -845,6 +879,42 @@ void DrawSceneHierarchyPanel(
         ? actions.selectedMeshNode : actions.rootSceneNode;
     (*actions.authorSceneNode)(parent, SceneNodeAuthoringAction::CreateEmpty);
   }
+  if (actions.setSceneIsolation) {
+    const auto placeBesidePreviousButton = [](const char *label) {
+      const auto &style = ImGui::GetStyle();
+      const float rightEdge = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+      const float buttonWidth = ImGui::CalcTextSize(label).x + 2.0f * style.FramePadding.x;
+      if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + buttonWidth <= rightEdge) {
+        ImGui::SameLine();
+      }
+    };
+    const auto isolatedRoot = sceneGraph.isolatedSubtreeRoot();
+    if (actions.authorSceneNode) placeBesidePreviousButton("Isolate selection");
+    const bool canIsolate = !actions.visibilityReadOnly &&
+                            isolatedRoot != actions.selectedMeshNode &&
+                            sceneGraph.canIsolateSubtree(actions.selectedMeshNode);
+    ImGui::BeginDisabled(!canIsolate);
+    if (ImGui::Button("Isolate selection")) {
+      actions.setSceneIsolation(actions.selectedMeshNode);
+    }
+    ImGui::EndDisabled();
+    if (actions.visibilityReadOnly) {
+      ShowItemTooltip("Deactivate the render setup before isolating a subtree.",
+                      ImGuiHoveredFlags_AllowWhenDisabled);
+    } else if (!canIsolate && isolatedRoot != actions.selectedMeshNode) {
+      ShowItemTooltip("Select an active scene occurrence to isolate its subtree.",
+                      ImGuiHoveredFlags_AllowWhenDisabled);
+    }
+    if (isolatedRoot) {
+      placeBesidePreviousButton("Exit isolation");
+      if (ImGui::Button("Exit isolation")) {
+        actions.setSceneIsolation(std::nullopt);
+      }
+    }
+  }
+  if (const auto isolatedRoot = sceneGraph.isolatedSubtreeRoot()) {
+    ImGui::TextWrapped("Isolating %s", SceneHierarchyNodeName(sceneGraph, *isolatedRoot).c_str());
+  }
 
   if (ImGui::BeginTable("SceneHierarchyTable", 6,
                         ImGuiTableFlags_BordersInnerV |
@@ -856,8 +926,11 @@ void DrawSceneHierarchyPanel(
                         ImVec2(0.0f, 300.0f), 720.0f)) {
     SceneHierarchyParentChange parentChange{};
     ImGui::TableSetupColumn("Node", ImGuiTableColumnFlags_WidthStretch, 0.48f);
+    const float visibilityWidth = std::max(
+        82.0f, ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x +
+                   ImGui::CalcTextSize("outside").x);
     ImGui::TableSetupColumn("Visible", ImGuiTableColumnFlags_WidthFixed,
-                            82.0f);
+                            visibilityWidth);
     ImGui::TableSetupColumn("Focus", ImGuiTableColumnFlags_WidthFixed, 72.0f);
     ImGui::TableSetupColumn("Parent", ImGuiTableColumnFlags_WidthStretch,
                             0.32f);
@@ -3355,7 +3428,8 @@ void GuiManager::drawSceneHierarchy(
     const std::function<void(uint32_t, std::optional<uint32_t>)>
         &reparentSceneNode,
     const std::function<void(uint32_t, bool)> &setSceneNodeSelectable,
-    const std::function<void(uint32_t, bool)> &setSceneNodeHoverable) {
+    const std::function<void(uint32_t, bool)> &setSceneNodeHoverable,
+    const std::function<void(std::optional<uint32_t>)> &setSceneIsolation) {
   if (sceneHierarchyRowPopup_.popupId &&
       (sceneHierarchyRowPopup_.graphIdentity != sceneGraph.identity() ||
        sceneHierarchyRowPopup_.nodeIncarnation != sceneGraph.nodeIncarnation(sceneHierarchyRowPopup_.nodeIndex) ||
@@ -3478,6 +3552,7 @@ void GuiManager::drawSceneHierarchy(
                                  .cancelInlineRename = &cancelInline,
                                  .linkedReadOnly = &linkedNodeReadOnly_,
                                  .canMakeLinkedEditable = &canMakeLinkedNodeEditable_,
+                                 .setSceneIsolation = setSceneIsolation,
                                  .visibilityReadOnly = !renderSetupState_.activeName.empty()},
       sceneHierarchyParentCandidateCache_, sceneHierarchyCache_,
       sceneHierarchySubmittedRows_);
@@ -5576,7 +5651,8 @@ void GuiManager::drawSceneControls(
     const std::function<void(uint32_t, bool)> &setSceneNodeSelectable,
     const std::function<void(uint32_t, bool)> &setSceneNodeHoverable,
     const GltfInspectorSource &gltfSource, std::string_view activeModelPath,
-    bool showSensors, bool showReplay) {
+    bool showSensors, bool showReplay,
+    const std::function<void(std::optional<uint32_t>)> &setSceneIsolation) {
   if (!initialized_)
     return;
   if (!sceneControlsVisible_) {
@@ -6420,7 +6496,8 @@ void GuiManager::drawSceneControls(
     ImGui::SetNextItemOpen(true);
   drawSceneHierarchy(sceneGraph, rootSceneNode, selectedMeshNode, selectMeshNode,
                      focusSceneNode, setSceneNodeVisible, reparentSceneNode,
-                     setSceneNodeSelectable, setSceneNodeHoverable);
+                     setSceneNodeSelectable, setSceneNodeHoverable,
+                     setSceneIsolation);
 
   if (!bimInspection.hasScene) {
     bimMeasurementModelPath_.clear();

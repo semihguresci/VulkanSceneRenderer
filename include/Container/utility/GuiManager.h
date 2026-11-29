@@ -1073,7 +1073,8 @@ public:
       const std::function<void(uint32_t, bool)> &setSceneNodeHoverable = {},
       const GltfInspectorSource& gltfSource = {},
       std::string_view activeModelPath = {}, bool showSensors = false,
-      bool showReplay = false);
+      bool showReplay = false,
+      const std::function<void(std::optional<uint32_t>)> &setSceneIsolation = {});
 
   // Widget-only entry point; caller owns the current ImGui frame/window.
   // The transform snapshot belongs to selectedNode; picker changes wait for
@@ -1094,7 +1095,8 @@ public:
       const std::function<void(uint32_t, std::optional<uint32_t>)>
           &reparentSceneNode,
       const std::function<void(uint32_t, bool)> &setSceneNodeSelectable = {},
-      const std::function<void(uint32_t, bool)> &setSceneNodeHoverable = {});
+      const std::function<void(uint32_t, bool)> &setSceneNodeHoverable = {},
+      const std::function<void(std::optional<uint32_t>)> &setSceneIsolation = {});
   void
   setSceneHierarchyNodeExpanded(const container::scene::SceneGraph &sceneGraph,
                                 uint32_t nodeIndex, bool expanded);

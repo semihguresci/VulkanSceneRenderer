@@ -3478,6 +3478,11 @@ void RendererFrontend::applyTemporalCapture(
       throw std::invalid_argument("Capture node reference does not identify an active hierarchy node");
     return target;
   };
+  if (const auto &isolation = event.subtreeIsolation) {
+    setSceneIsolation(isolation->node
+        ? std::optional<uint32_t>{resolveNode(*isolation->node)}
+        : std::nullopt);
+  }
   if(event.nodeReparent) {
     const auto node=resolveNode(event.nodeReparent->node),parent=resolveNode(event.nodeReparent->parent);
     if(sceneGraph_.getNode(node)->parent!=parent && !reparentSceneNode(node,parent))
@@ -4890,9 +4895,12 @@ void RendererFrontend::writeCaptureTelemetry(
       };
       const auto routes = [&](uint32_t id) -> nlohmann::json {
         const bool visible = sceneGraph_.isNodeEffectivelyVisible(id);
+        const auto describeTarget = [&](uint32_t target) {
+          return sceneGraph_.isNodeInIsolatedSubtree(target) ? describe(target) : nlohmann::json(nullptr);
+        };
         return {{"hit", describe(id)},
-                {"selection", visible ? describe(sceneGraph_.nearestSelectableAncestor(id)) : nullptr},
-                {"hover", visible ? describe(sceneGraph_.nearestHoverableAncestor(id)) : nullptr}};
+                {"selection", visible ? describeTarget(sceneGraph_.nearestSelectableAncestor(id)) : nullptr},
+                {"hover", visible ? describeTarget(sceneGraph_.nearestHoverableAncestor(id)) : nullptr}};
       };
       glm::vec4 sectionPlane{0, 1, 0, 0};
       const bool sectionEnabled = effectiveSectionPlaneEquation(sectionPlane);
@@ -5279,7 +5287,7 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
     // Both GPU IDs and CPU rays resolve the nearest geometric hit first.
     // Reference parity routes an excluded subtree to its eligible ancestor.
     nodeIndex = sceneGraph_.nearestSelectableAncestor(nodeIndex);
-    if (nodeIndex == container::scene::SceneGraph::kInvalidNode) {
+    if (!sceneGraph_.isNodeInIsolatedSubtree(nodeIndex)) {
       clearSelectedMeshNode();
       return;
     }
@@ -5624,6 +5632,8 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
   }
 
   hoveredNode = sceneGraph_.nearestHoverableAncestor(hoveredNode);
+  if (!sceneGraph_.isNodeInIsolatedSubtree(hoveredNode))
+    hoveredNode = container::scene::SceneGraph::kInvalidNode;
   updateGltfInteractivityHover(hoveredNode);
   if (hoveredNode == sceneState_.selectedMeshNode) {
     hoveredNode = container::scene::SceneGraph::kInvalidNode;
@@ -10240,7 +10250,14 @@ void RendererFrontend::presentSceneControls() {
           &gltfSceneManager->animationSource(), gltfSceneManager->authoredMaterialResources().images,
           gltfSceneManager->generationEpoch()} : container::ui::GltfInspectorSource{},
       activeAuxiliaryModelPath_.empty() ? activePrimaryModelPath_ : activeAuxiliaryModelPath_,
-      showSensors, showReplay);
+      showSensors, showReplay,
+      [this](std::optional<uint32_t> root) {
+        try {
+          setSceneIsolation(root);
+        } catch (const std::exception &error) {
+          subs_.guiManager->setStatusMessage(error.what());
+        }
+      });
 
   processLightEditRequests();
   processMaterialEditRequests();

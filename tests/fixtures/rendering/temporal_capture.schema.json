@@ -166,6 +166,15 @@
       "physicsJointMotorVelocity": {"type": "number", "description": "Update the selected joint velocity motor without reanchoring"},
       "gltfScene": {"type": "integer", "minimum": 0, "maximum": 2147483647},
       "nodeFlags": {"type": "object", "additionalProperties": false, "required": ["sourceNode"], "minProperties": 2, "properties": {"sourceNode": {"type": "integer", "minimum": 0, "maximum": 2147483647}, "visible": {"type": "boolean"}, "selectable": {"type": "boolean"}, "hoverable": {"type": "boolean"}}},
+      "subtreeIsolation": {
+        "type": "object", "additionalProperties": false, "maxProperties": 1,
+        "properties": {
+          "sourceNode": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+          "graphNode": {"type": "integer", "minimum": 0, "maximum": 4294967294},
+          "exit": {"const": true}
+        },
+        "oneOf": [{"required": ["sourceNode"]}, {"required": ["graphNode"]}, {"required": ["exit"]}]
+      },
       "materialVariant": {"type": "integer", "minimum": -1, "maximum": 2147483647},
       "materialEdit": {"$ref": "#/$defs/materialEdit"},
       "materialBinding": {"$ref": "#/$defs/materialBinding"},
