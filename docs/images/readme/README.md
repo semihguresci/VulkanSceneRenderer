@@ -25,7 +25,7 @@ show the simulator's sensor images beside the path-traced viewport. [Workflow au
 
 ## Traced BIM plans and elevations
 
-These 1600 × 1000 viewport PNGs use eight bounces and OptiX display denoising on
+These 1920 × 1200 viewport PNGs use eight bounces and OptiX display denoising on
 an NVIDIA GeForce RTX 2080 SUPER. The dotBIM pavilion cutaway combines native
 Vulkan ray tracing with a vertical section and teal floor-plan lines at the
 source storey elevations. The orthographic plan uses a horizontal cut through
@@ -37,9 +37,9 @@ measured at their centerlines.
 
 | PNG | Model | Backend | Samples per pixel |
 | --- | --- | --- | --- |
-| [Pavilion cutaway](bim-section-ray.png) | [Pavilion](scenes/bim-section-pavilion.bim) | Native Vulkan ray tracing | 256 |
-| [Pavilion floor plan](bim-level-plan-path.png) | [Pavilion](scenes/bim-section-pavilion.bim) | Inline ray-query path tracing | 256 |
-| [Service elevation](bim-services-elevation-path.png) | [Service room](scenes/bim-service-elevation.ifc) | Inline ray-query path tracing | 512 |
+| [Pavilion cutaway](bim-section-ray.png) | [Pavilion](scenes/bim-section-pavilion.bim) | Native Vulkan ray tracing | 512 |
+| [Pavilion floor plan](bim-level-plan-path.png) | [Pavilion](scenes/bim-section-pavilion.bim) | Inline ray-query path tracing | 512 |
+| [Service elevation](bim-services-elevation-path.png) | [Service room](scenes/bim-service-elevation.ifc) | Inline ray-query path tracing | 1024 |
 
 [Capture settings](bim-traced-captures.json) record the CLI arguments, sequences,
 and receipts from local Release builds. To reproduce the cutaway, run this

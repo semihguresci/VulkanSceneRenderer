@@ -2,7 +2,7 @@
   "captures": {
     "bim-section-ray": {
       "image": "bim-section-ray.png",
-      "imageSha256": "0192b8aa58fb1b5fedc4bc8b3cf9c5f6b12430a89fc27be0f7fb554b0f51e9f9",
+      "imageSha256": "0b73cbad6fbcb93a80dffd9fc13ece1d50a4e7cdcefb01b33cd2b332533df985",
       "model": "scenes/bim-section-pavilion.bim",
       "modelSha256": "7087087050e23cc01671db00e279725fd978e5dc92a155a95d504e7debc1358a",
       "arguments": [
@@ -11,9 +11,9 @@
         "--hidden",
         "--validation",
         "--width",
-        "1600",
+        "1920",
         "--height",
-        "1000",
+        "1200",
         "--msaa",
         "1",
         "--no-taa",
@@ -59,12 +59,12 @@
         "--path-spp",
         "8",
         "--path-samples",
-        "256",
+        "512",
         "--path-bounces",
         "8",
         "--path-optix",
         "--path-denoise-interval",
-        "256",
+        "512",
         "--background-color",
         "0.72",
         "0.79",
@@ -75,9 +75,9 @@
       ],
       "sequence": {
         "schemaVersion": 1,
-        "frames": 44,
+        "frames": 78,
         "sampleFrames": [
-          44
+          78
         ],
         "events": [
           {
@@ -98,7 +98,7 @@
                 0.19
               ],
               "opacity": 0.98,
-              "lineWidth": 3
+              "lineWidth": 4
             },
             "bimAnnotations": {
               "capFill": true,
@@ -108,15 +108,15 @@
         ]
       },
       "receipt": {
-        "width": 1600,
-        "height": 1000,
+        "width": 1920,
+        "height": 1200,
         "source": "viewport",
         "technique": "ray-tracing",
         "backend": "vulkan-ray-tracing-pipeline",
-        "attemptedSamplesPerPixel": 256,
+        "attemptedSamplesPerPixel": 512,
         "unsupportedSamples": 0,
         "rejectedSamples": 0,
-        "optixDisplaySamples": 256,
+        "optixDisplaySamples": 512,
         "floorPlan": {
           "color": [
             0.012000000104308128,
@@ -127,12 +127,12 @@
           "drawCount": 1,
           "elevation": "source-elevation",
           "enabled": true,
-          "lineWidth": 3.0,
+          "lineWidth": 4.0,
           "opacity": 0.9800000190734863,
           "pipeline": "bim-floor-plan-display-no-depth",
           "pipelineReady": true,
           "projectedGroundDrawCount": 1,
-          "rasterLineWidth": 3.0,
+          "rasterLineWidth": 4.0,
           "recordedPipeline": "bim-floor-plan-display-no-depth",
           "recordedRoute": "presentation",
           "requested": true,
@@ -166,11 +166,17 @@
             28.071033477783203
           ]
         ]
-      }
+      },
+      "build": {
+        "compiler": "MSVC-19.51.36260.0",
+        "configuration": "Release",
+        "revision": "bc06b22a517c40fa7d596a1504c12ab990b8fdcd-dirty"
+      },
+      "executableSha256": "60364eb8e2844422409898119a3411a85949ecefbce2fc13c7df60c64316afb8"
     },
     "bim-level-plan-path": {
       "image": "bim-level-plan-path.png",
-      "imageSha256": "71efd8ee1ed12a930c92894188a59dfa93336a0c7e1e682ddd88bec295adcd10",
+      "imageSha256": "6f701fb61f01288debe96a65bd7f08aad7373bfd9fcaf377c97293ccf195db98",
       "model": "scenes/bim-section-pavilion.bim",
       "modelSha256": "7087087050e23cc01671db00e279725fd978e5dc92a155a95d504e7debc1358a",
       "arguments": [
@@ -179,9 +185,9 @@
         "--hidden",
         "--validation",
         "--width",
-        "1600",
+        "1920",
         "--height",
-        "1000",
+        "1200",
         "--msaa",
         "1",
         "--no-taa",
@@ -227,12 +233,12 @@
         "--path-spp",
         "8",
         "--path-samples",
-        "256",
+        "512",
         "--path-bounces",
         "8",
         "--path-optix",
         "--path-denoise-interval",
-        "256",
+        "512",
         "--background-color",
         "0.72",
         "0.79",
@@ -243,9 +249,9 @@
       ],
       "sequence": {
         "schemaVersion": 1,
-        "frames": 44,
+        "frames": 78,
         "sampleFrames": [
-          44
+          78
         ],
         "events": [
           {
@@ -266,7 +272,7 @@
                 0.19
               ],
               "opacity": 0.98,
-              "lineWidth": 3.5
+              "lineWidth": 4.5
             },
             "bimAnnotations": {
               "sectionVisual": false
@@ -280,15 +286,15 @@
         ]
       },
       "receipt": {
-        "width": 1600,
-        "height": 1000,
+        "width": 1920,
+        "height": 1200,
         "source": "viewport",
         "technique": "path-tracing",
         "backend": "inline-ray-query",
-        "attemptedSamplesPerPixel": 256,
+        "attemptedSamplesPerPixel": 512,
         "unsupportedSamples": 0,
         "rejectedSamples": 0,
-        "optixDisplaySamples": 256,
+        "optixDisplaySamples": 512,
         "floorPlan": {
           "color": [
             0.012000000104308128,
@@ -299,12 +305,12 @@
           "drawCount": 1,
           "elevation": "source-elevation",
           "enabled": true,
-          "lineWidth": 3.5,
+          "lineWidth": 4.5,
           "opacity": 0.9800000190734863,
           "pipeline": "bim-floor-plan-display-no-depth",
           "pipelineReady": true,
           "projectedGroundDrawCount": 1,
-          "rasterLineWidth": 3.5,
+          "rasterLineWidth": 4.5,
           "recordedPipeline": "bim-floor-plan-display-no-depth",
           "recordedRoute": "presentation",
           "requested": true,
@@ -338,11 +344,17 @@
             1.0
           ]
         ]
-      }
+      },
+      "build": {
+        "compiler": "MSVC-19.51.36260.0",
+        "configuration": "Release",
+        "revision": "bc06b22a517c40fa7d596a1504c12ab990b8fdcd-dirty"
+      },
+      "executableSha256": "60364eb8e2844422409898119a3411a85949ecefbce2fc13c7df60c64316afb8"
     },
     "bim-services-elevation-path": {
       "image": "bim-services-elevation-path.png",
-      "imageSha256": "a835d5b507dd6c7a1d1731e9ec3bfcf07f07e676b1957b13b30845608a7bfd56",
+      "imageSha256": "39c50181f32aff459b548e86ba558b5c5a98e375f49a51cbe574de7721942d41",
       "model": "scenes/bim-service-elevation.ifc",
       "modelSha256": "61bb506e784a20dbbc4f9a8a1feefc7834d7ba68dc4d2a180d9513167d5aaa5d",
       "camera": "scenes/bim-service-elevation-camera.gltf",
@@ -353,9 +365,9 @@
         "--hidden",
         "--validation",
         "--width",
-        "1600",
+        "1920",
         "--height",
-        "1000",
+        "1200",
         "--msaa",
         "1",
         "--no-taa",
@@ -391,12 +403,12 @@
         "--path-spp",
         "8",
         "--path-samples",
-        "512",
+        "1024",
         "--path-bounces",
         "8",
         "--path-optix",
         "--path-denoise-interval",
-        "512",
+        "1024",
         "--background-color",
         ".81",
         ".86",
@@ -409,9 +421,9 @@
       ],
       "sequence": {
         "schemaVersion": 1,
-        "frames": 78,
+        "frames": 142,
         "sampleFrames": [
-          78
+          142
         ],
         "events": [
           {
@@ -426,15 +438,15 @@
         ]
       },
       "receipt": {
-        "width": 1600,
-        "height": 1000,
+        "width": 1920,
+        "height": 1200,
         "source": "viewport",
         "technique": "path-tracing",
         "backend": "inline-ray-query",
-        "attemptedSamplesPerPixel": 512,
+        "attemptedSamplesPerPixel": 1024,
         "unsupportedSamples": 0,
-        "rejectedSamples": 0,
-        "optixDisplaySamples": 512,
+        "rejectedSamples": 3,
+        "optixDisplaySamples": 1024,
         "floorPlan": {
           "color": [
             0.019999999552965164,
@@ -504,17 +516,17 @@
       "build": {
         "compiler": "MSVC-19.51.36260.0",
         "configuration": "Release",
-        "revision": "cea69a456551b65afff961fff9f9fa55fc6d079b-dirty"
+        "revision": "bc06b22a517c40fa7d596a1504c12ab990b8fdcd-dirty"
       },
-      "executableSha256": "308f639a87f8d404c22f61c70a2e7e6875fc369cacfe0b016c31506492bf8c9b"
+      "executableSha256": "60364eb8e2844422409898119a3411a85949ecefbce2fc13c7df60c64316afb8"
     }
   },
   "build": {
     "compiler": "MSVC-19.51.36260.0",
     "configuration": "Release",
-    "revision": "f3836cf0e19a7f4780f8f350bfcdbc4d6349d128-dirty"
+    "revision": "bc06b22a517c40fa7d596a1504c12ab990b8fdcd-dirty"
   },
-  "executableSha256": "ca5592a901cf6d1efea0c5d4fdae5ca49043216a5f2aad96ae9aeb0c4fc514fb",
+  "executableSha256": "60364eb8e2844422409898119a3411a85949ecefbce2fc13c7df60c64316afb8",
   "gpu": "NVIDIA GeForce RTX 2080 SUPER",
   "vulkanApiVersion": 4211029
 }

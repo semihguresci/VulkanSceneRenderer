@@ -55,7 +55,8 @@ licenses, scene preparation and reproducible settings.
 The pavilion cutaway uses native Vulkan ray tracing and draws the plans at their
 source storey heights. The path-traced orthographic views show the plan from
 above and the service room from the front, with cyan plumbing and amber
-electrical centerlines at their modeled heights.
+electrical centerlines at their modeled heights. All three viewport captures are
+1920 × 1200 with OptiX denoising.
 
 | Orthographic floor plan | Orthographic service elevation |
 | --- | --- |
