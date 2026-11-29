@@ -2,8 +2,15 @@
 """Pure CPU checks for native DDGI performance capture validation/statistics."""
 
 import copy
+import hashlib
+import json
 from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+
+from PIL import Image
 
 import run_performance as perf
 
@@ -78,6 +85,82 @@ class PerformanceHarnessTests(unittest.TestCase):
         self.case = perf.Case("deferred-raster", "paused", 0)
         self.frames = [perf.compact_frame(frame, telemetry(frame, paused=frame > 120))
                        for frame in [120, *self.config.measurement_frames]]
+
+    def capture_artifacts(self, root, mutate=None, *, stale_sidecar=False):
+        config = perf.Config(samples=2, repeats=1, width=8, height=6)
+        paths = list(perf.paths_for(self.case, config, root))
+        if stale_sidecar:
+            for _, image, _ in paths:
+                Path(f"{image}.capture.json").write_text("stale", encoding="utf-8")
+
+        def invoke(*_, **__):
+            for frame, image, state_path in paths:
+                sidecar = Path(f"{image}.capture.json")
+                self.assertFalse(sidecar.exists(), "capture must remove a prior sidecar before launching")
+                state = telemetry(frame, paused=frame > config.warmup)
+                state.update(resolution=[config.width, config.height],
+                             build={"configuration": "Release", "revision": "verified"})
+                metadata = {"schemaVersion": 1, "build": state["build"],
+                            "width": config.width, "height": config.height, "source": "window",
+                            "includesUi": False, "displayMode": 0, "colorSpace": "sRGB"}
+                Image.new("RGB", (config.width, config.height), (40, 80, 120)).save(image)
+                if mutate:
+                    mutate(image, metadata)
+                if metadata:
+                    sidecar.write_text(json.dumps(metadata), encoding="utf-8")
+                state_path.write_text(json.dumps(state), encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with patch.object(perf.subprocess, "run", side_effect=invoke), patch("builtins.print"):
+            record = perf.capture(self.case, config, root / "renderer", root / "scene.gltf", root, {}, 1)
+        return record, config, paths
+
+    def test_capture_rejects_truncated_png_despite_valid_gpu_timestamps(self):
+        for name, mutate in (
+                ("signature only", lambda image, _: image.write_bytes(b"\x89PNG\r\n\x1a\n")),
+                ("missing end checksum", lambda image, _: image.write_bytes(image.read_bytes()[:-4]))):
+            with self.subTest(image=name), tempfile.TemporaryDirectory() as directory:
+                record, _, paths = self.capture_artifacts(Path(directory), mutate)
+                self.assertEqual(record["returnCode"], 0)
+                self.assertEqual(record["validationErrors"], [])
+                self.assertFalse(record["passed"])
+                self.assertTrue(any(str(paths[0][1]) in error for error in record["failures"]), record["failures"])
+
+    def test_capture_requires_matching_sidecar(self):
+        for name, mutate in (
+                ("missing", lambda _, metadata: metadata.clear()),
+                ("build mismatch", lambda _, metadata: metadata.update(build={"revision": "another"}))):
+            with self.subTest(sidecar=name), tempfile.TemporaryDirectory() as directory:
+                record, _, paths = self.capture_artifacts(Path(directory), mutate)
+                self.assertFalse(record["passed"])
+                self.assertTrue(any(str(paths[0][1]) + ".capture.json" in error
+                                    for error in record["failures"]), record["failures"])
+
+    def test_capture_records_artifacts_and_preserves_public_timing_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            record, config, paths = self.capture_artifacts(Path(directory), stale_sidecar=True)
+            self.assertTrue(record["passed"], record["failures"])
+            self.assertEqual(record["name"], self.case.name)
+            self.assertEqual(record["mode"], self.case.mode)
+            self.assertEqual(record["technique"], self.case.technique)
+            self.assertEqual(record["repeat"], 1)
+            self.assertEqual(record["returnCode"], 0)
+            self.assertEqual(record["summary"]["gpuKnownMs"]["median"], 2.3)
+            expected = []
+            for frame, image, state_path in paths:
+                state = json.loads(state_path.read_bytes())
+                expected.append(perf.compact_frame(frame, state))
+            self.assertEqual(record["frames"], expected)
+            perf.check_frames(self.case, config, record["frames"])
+            self.assertEqual(len(record["artifacts"]), len(paths))
+            for artifact, (frame, image, state_path) in zip(record["artifacts"], paths):
+                self.assertEqual(artifact["frame"], frame)
+                self.assertEqual(artifact["telemetry"], str(state_path))
+                self.assertEqual(artifact["image"], str(image))
+                self.assertEqual(artifact["sidecar"], f"{image}.capture.json")
+                for path_key, digest_key in (("image", "imageSha256"), ("sidecar", "sidecarSha256")):
+                    self.assertEqual(artifact[digest_key],
+                                     hashlib.sha256(Path(artifact[path_key]).read_bytes()).hexdigest())
 
     def test_percentile_interpolates_and_preserves_signed_delta(self):
         stats = perf.statistic(list(range(1, 21)))

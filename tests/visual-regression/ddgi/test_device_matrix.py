@@ -1,4 +1,5 @@
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -8,6 +9,8 @@ from textwrap import dedent
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+from PIL import Image
 
 import device_matrix_correctness as correctness_lane
 import run_device_matrix as matrix
@@ -54,6 +57,55 @@ TELEMETRY = {"gpu": "Example Adapter", "vendorId": 0x1002, "deviceId": 0x1234,
 
 
 class DeviceMatrixTests(unittest.TestCase):
+    def startup_capture(self, root, mutate=None):
+        state = dict(TELEMETRY, resolution=[160, 120], ddgi={"active": True, "supported": True})
+
+        def execute(command, log, **_):
+            image = root / "startup.png"
+            sidecar = Path(f"{image}.capture.json")
+            Image.new("RGB", (160, 120), (40, 80, 120)).save(image)
+            metadata = {"schemaVersion": 1, "build": state["build"], "width": 160, "height": 120,
+                        "source": "viewport", "includesUi": False, "displayMode": 0, "colorSpace": "sRGB"}
+            if mutate:
+                mutate(image, metadata)
+            if metadata:
+                sidecar.write_text(json.dumps(metadata), encoding="utf-8")
+            image.with_suffix(".telemetry.json").write_text(json.dumps(state), encoding="utf-8")
+            log.write_text('Inserted device layer "VK_LAYER_KHRONOS_validation"\n', encoding="utf-8")
+            return {"command": command, "log": str(log), "status": "passed", "exitCode": 0}
+
+        return matrix.probe_renderer(root / "renderer", root / "scene.bim", root, {}, True, execute)
+
+    def test_startup_requires_decoded_png_and_matching_sidecar(self):
+        mutations = {
+            "missing PNG": lambda image, _: image.unlink(),
+            "empty PNG": lambda image, _: image.write_bytes(b""),
+            "signature only": lambda image, _: image.write_bytes(b"\x89PNG\r\n\x1a\n"),
+            "missing sidecar": lambda _, metadata: metadata.clear(),
+            "another build": lambda _, metadata: metadata.update(build={"revision": "another"}),
+            "different dimensions": lambda _, metadata: metadata.update(width=159),
+            "wrong capture source": lambda _, metadata: metadata.update(source="window"),
+            "UI included": lambda _, metadata: metadata.update(includesUi=True),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(artifact=name), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaises(ValueError):
+                    self.startup_capture(Path(directory), mutate)
+
+    def test_startup_preserves_receipt_and_records_valid_artifact_hashes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result, state = self.startup_capture(root)
+            self.assertEqual(result["status"], "passed")
+            self.assertEqual(result["build"], TELEMETRY["build"])
+            self.assertEqual(result["ddgi"], state["ddgi"])
+            self.assertEqual(result["telemetry"], str(root / "startup.telemetry.json"))
+            artifact = result["capture"]
+            self.assertEqual(artifact["image"], str(root / "startup.png"))
+            self.assertEqual(artifact["sidecar"], str(root / "startup.png.capture.json"))
+            for path_key, digest_key in (("image", "imageSha256"), ("sidecar", "sidecarSha256")):
+                self.assertEqual(artifact[digest_key], hashlib.sha256(Path(artifact[path_key]).read_bytes()).hexdigest())
+
     def test_only_exr_validation_requires_opencv(self):
         program = dedent("""\
             import contextlib
