@@ -5,6 +5,7 @@
 #include <Container/geometry/GltfNodeExportCompaction.h>
 #include <Container/geometry/GltfMaterialExportCompaction.h>
 #include <Container/geometry/GltfAnimation.h>
+#include <Container/geometry/GltfAuthoredLod.h>
 #include <Container/geometry/GltfInteractivity.h>
 #include <Container/geometry/GltfDeformation.h>
 #include <Container/geometry/GltfDeformationFrames.h>
@@ -2614,6 +2615,154 @@ TEST(GltfSceneExport, RemapsAlternateVariantMaterialsWhileSavingCurrentDefaultAn
     EXPECT_TRUE(loaded.gltfModel.extensions.at("KHR_materials_variants").Get("extras").Get("keep").Get<bool>());
   }
   EXPECT_EQ(source.meshes[0].primitives[0].material,0);
+}
+
+TEST(GltfSceneExport, PreservesDetachedAuthoredTiersAcrossNodeAndMaterialIndexSpaces) {
+  namespace gltf = container::geometry::gltf;
+  using Value = tinygltf::Value;
+  const auto cube = Model::MakeCube();
+  auto source = buildExportModel({cubeGraph(),cube});
+  source.extensionsUsed.push_back(gltf::kAuthoredGltfLodExtension);
+  source.nodes.resize(4);
+  source.nodes[2].name = "Far tier";
+  source.nodes[3].name = "Middle tier";
+  source.nodes[2].mesh = source.nodes[3].mesh = 0;
+  const Value coverage(Value::Array{Value(.5),Value(.2),Value(.01)});
+  source.nodes[1].extras = Value(Value::Object{{"MSFT_screencoverage",coverage}});
+  const Value metadata(Value::Object{{"authoredIndex",Value(3)}});
+  source.nodes[1].extensions[gltf::kAuthoredGltfLodExtension] = Value(Value::Object{
+      {"ids",Value(Value::Array{Value(3),Value(2)})},{"extras",metadata}});
+  source.materials.resize(3);
+  source.materials[1].name = "Far material";
+  source.materials[2].name = "Middle material";
+  source.materials[0].lods = {2,1};
+  const auto before = source;
+
+  constexpr std::array<uint32_t,3> runtimeMaterialIds{4,6,2};
+  constexpr std::array<int32_t,3> materialMap{4,6,2};
+  tinygltf::Model archive;
+  auto retained = gltf::appendExportResources(archive,source,{},runtimeMaterialIds);
+  std::vector<tinygltf::Material> materials(7);
+  for (size_t i=0;i<retained.size();++i) materials[runtimeMaterialIds[i]] = std::move(retained[i]);
+  const auto graph = container::scene::BuildGltfSceneHierarchy(source,{},std::array<uint32_t,1>{4},
+      glm::scale(glm::mat4(1),glm::vec3(2)),{},container::scene::GltfHierarchyScope::CompleteAsset);
+  std::vector<int32_t> graphToSource;
+  std::array<int32_t,4> sourceToGraph{-1,-1,-1,-1};
+  for (uint32_t i=0;i<graph.nodeCount();++i) {
+    const auto id=graph.getNode(i)->sourceNodeIndex;
+    graphToSource.push_back(id);
+    if (id>=0) sourceToGraph[size_t(id)] = int32_t(i);
+  }
+  ASSERT_TRUE(std::ranges::all_of(sourceToGraph,[](int32_t id){return id>=0;}));
+  ASSERT_NE(sourceToGraph[3],3);
+  const std::vector<std::vector<uint32_t>> roots{{uint32_t(sourceToGraph[0])}};
+  auto output = buildExportModel({graph,cube,&source,{},graphToSource,materials,materialMap,nullptr,roots});
+  const auto materialCompaction = gltf::PlanGltfMaterialExportCompaction(output,std::array<int32_t,2>{0,5});
+  gltf::ApplyGltfMaterialExportCompaction(output,materialCompaction);
+  const auto inspect = [&](const tinygltf::Model& model) {
+    const auto lod = gltf::BuildAuthoredGltfLodCatalog(model);
+    ASSERT_EQ(lod.nodes.size(),1u);
+    ASSERT_EQ(lod.materials.size(),1u);
+    EXPECT_EQ(lod.nodes[0].levels,(std::vector<uint32_t>{uint32_t(sourceToGraph[1]),
+        uint32_t(sourceToGraph[3]),uint32_t(sourceToGraph[2])}));
+    EXPECT_EQ(lod.materials[0].levels,(std::vector<uint32_t>{3,1,4}));
+    EXPECT_EQ(model.materials[1].name,"Middle material");
+    EXPECT_EQ(model.materials[4].name,"Far material");
+    const auto& high = model.nodes[lod.nodes[0].root];
+    EXPECT_EQ(high.extras.Get("MSFT_screencoverage"),coverage);
+    EXPECT_EQ(high.extensions.at(gltf::kAuthoredGltfLodExtension).Get("extras"),metadata);
+    ASSERT_EQ(model.scenes.size(),1u);
+    ASSERT_EQ(model.scenes[0].nodes.size(),1u);
+    EXPECT_FALSE(lod.isNodeTarget(uint32_t(model.scenes[0].nodes[0])));
+  };
+  inspect(output);
+  ExportDirectory directory;
+  for (const auto* name : {"authored-lods.gltf","authored-lods.glb"}) {
+    const auto path = directory.root/name;
+    writeExportModel(output,path);
+    inspect(LoadModelWithSource(path.string()).gltfModel);
+  }
+  EXPECT_EQ(source,before);
+}
+
+TEST(GltfSceneExport, RetainsEditedOwnerPlacementForSharedAnimatedLodDonorAcrossReload) {
+  namespace gltf = container::geometry::gltf;
+  const auto cube = Model::MakeCube();
+  auto source = buildExportModel({cubeGraph(),cube});
+  source.extensionsUsed.push_back(gltf::kAuthoredGltfLodExtension);
+  source.nodes.assign(3,tinygltf::Node{});
+  source.scenes[0].nodes = {0,1};
+  source.nodes[0].name = "Edited high tier";
+  source.nodes[1].name = "Second high tier";
+  source.nodes[2].name = "Shared low tier";
+  source.nodes[0].translation = {1,.5,0};
+  source.nodes[0].scale = {1.5,1,1};
+  source.nodes[1].translation = {-3,1,0};
+  source.nodes[2].translation = {1,0,0};
+  for (auto& node : source.nodes) node.mesh = 0;
+  gltf::SetAuthoredGltfLodIds(source.nodes[0].extensions,source.nodes[0].lods,std::array<uint32_t,1>{2});
+  gltf::SetAuthoredGltfLodIds(source.nodes[1].extensions,source.nodes[1].lods,std::array<uint32_t,1>{2});
+  sourceTrack(source,2,"translation",TINYGLTF_TYPE_VEC3,{1,0,0, 3,0,0});
+
+  auto graph = container::scene::BuildGltfSceneHierarchy(source,{},std::array<uint32_t,1>{0},
+      glm::scale(glm::mat4(1),glm::vec3(2)),{},container::scene::GltfHierarchyScope::CompleteAsset);
+  std::vector<int32_t> graphToSource;
+  std::array<int32_t,3> ids{-1,-1,-1};
+  for (uint32_t i=0;i<graph.nodeCount();++i) {
+    const auto id=graph.getNode(i)->sourceNodeIndex;
+    graphToSource.push_back(id);
+    if (id>=0) ids[size_t(id)] = int32_t(i);
+  }
+  ASSERT_TRUE(std::ranges::all_of(ids,[](int32_t id){return id>=0;}));
+  auto ownerEdit = glm::translate(glm::mat4(1),glm::vec3(4,1,0));
+  ownerEdit[1][0] = .25f;
+  graph.setLocalTransform(ids[0],ownerEdit*nodeMatrix(source.nodes[0]));
+  const auto donorEdit = glm::translate(glm::mat4(1),glm::vec3(0,.75f,.5f));
+  graph.setLocalTransform(ids[2],donorEdit*nodeMatrix(source.nodes[2]));
+  graph.updateWorldTransforms();
+  const std::vector<std::vector<uint32_t>> roots{{uint32_t(ids[0]),uint32_t(ids[1])}};
+  const auto snapshot = SceneExportSnapshot{graph,cube,&source,{},graphToSource,{}, {},nullptr,roots};
+  const auto inspect = [&](tinygltf::Model model) {
+    const auto catalog = gltf::BuildAuthoredGltfLodCatalog(model);
+    ASSERT_EQ(catalog.nodes.size(),2u);
+    const auto target = catalog.nodes[0].levels[1];
+    EXPECT_EQ(catalog.nodes[1].levels[1],target);
+    ASSERT_NE(target,uint32_t(ids[2]));
+    EXPECT_EQ(nodeMatrix(model.nodes[ids[0]]),nodeMatrix(source.nodes[0]));
+    EXPECT_EQ(nodeMatrix(model.nodes[ids[1]]),nodeMatrix(source.nodes[1]));
+    EXPECT_EQ(model.animations[0].channels[0].target_node,ids[2]);
+    const auto library = gltf::ParseAnimations(model);
+    ASSERT_TRUE(library.diagnostics.empty());
+    gltf::ApplyAnimationPose(model,gltf::SampleAnimation(library.clips[0],2));
+
+    glm::mat4 donorLocal(1);
+    for (auto tier=target;;) {
+      donorLocal *= nodeMatrix(model.nodes[tier]);
+      if (tier == uint32_t(ids[2])) break;
+      ASSERT_EQ(model.nodes[tier].children.size(),1u);
+      tier = uint32_t(model.nodes[tier].children[0]);
+    }
+    const auto worlds = worldMatrices(model);
+    const auto animatedDonorLocal = donorEdit * glm::translate(glm::mat4(1),glm::vec3(3,0,0));
+    for (size_t i=0;i<2;++i) {
+      const auto editedWorld = graph.getNode(ids[i])->worldTransform;
+      const auto expectedLod = editedWorld * glm::inverse(nodeMatrix(source.nodes[i])) * animatedDonorLocal;
+      const auto actualLod = worlds[ids[i]] * glm::inverse(nodeMatrix(model.nodes[ids[i]])) * donorLocal;
+      for (int column=0;column<4;++column) for (int row=0;row<4;++row) {
+        EXPECT_NEAR(worlds[ids[i]][column][row],editedWorld[column][row],1e-5);
+        EXPECT_NEAR(actualLod[column][row],expectedLod[column][row],1e-5);
+      }
+    }
+  };
+
+  const auto output = buildExportModel(snapshot);
+  inspect(output);
+  ExportDirectory directory;
+  for (const auto* name : {"edited-lods.gltf","edited-lods.glb"}) {
+    const auto path = directory.root/name;
+    writeExportModel(output,path);
+    inspect(LoadModelWithSource(path.string()).gltfModel);
+  }
 }
 
 TEST(GltfSceneExport, RetainsEncodedImagesWhenExternalFileIsMissingAndRecognizesDdsAndKtx1) {

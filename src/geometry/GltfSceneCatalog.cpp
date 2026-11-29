@@ -1,4 +1,5 @@
 #include <Container/geometry/GltfSceneCatalog.h>
+#include <Container/geometry/GltfAuthoredLod.h>
 #include <Container/utility/ModelImportCancellation.h>
 
 #include <algorithm>
@@ -68,7 +69,17 @@ GltfSceneCatalog BuildGltfSceneCatalog(const tinygltf::Model& source,
     }
     result.entries.push_back({std::move(name),{sourceRoots.begin(),sourceRoots.end()}});
   };
-  if(source.scenes.empty()) append("Scene",roots);
+  if(source.scenes.empty()) {
+    if (std::ranges::any_of(source.nodes, [](const auto& node) {
+          return !node.lods.empty() || node.extensions.contains(geometry::gltf::kAuthoredGltfLodExtension);
+        })) {
+      const auto lod = geometry::gltf::BuildAuthoredGltfLodCatalog(source, stop);
+      // These roots exist only through an LOD reference. Keep their source
+      // nodes and meshes for authoring and use authored roots for real scenes.
+      std::erase_if(roots, [&](int32_t root) { return lod.isNodeTarget(static_cast<uint32_t>(root)); });
+    }
+    append("Scene",roots);
+  }
   else for(size_t i=0;i<source.scenes.size();++i) {
     if(i%1024==0) checkModelImportCancellation(stop);
     const auto& scene=source.scenes[i];

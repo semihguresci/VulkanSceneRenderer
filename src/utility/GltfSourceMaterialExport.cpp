@@ -1,5 +1,6 @@
 #include <Container/utility/GltfSourceMaterialExport.h>
 
+#include <Container/geometry/GltfAuthoredLod.h>
 #include <Container/geometry/GltfLegacyMaterialSerialization.h>
 #include <Container/geometry/GltfXmpMetadata.h>
 #include <Container/utility/GltfRuntimeMaterialAuthoring.h>
@@ -71,7 +72,7 @@ void requireRemappableMetadata(const tinygltf::Material& material) {
  textureExtensions(material.normalTexture.extensions);textureExtensions(material.occlusionTexture.extensions);textureExtensions(material.emissiveTexture.extensions);
  if(!material.pbrMetallicRoughness.extensions.empty()) fail("unknown normative PBR extension needs an explicit source-ID remapper");
  for(const auto& [name,body]:material.extensions) {
-  if(name==geometry::gltf::kGltfXmpExtension) continue; // References the retained packet table, never textures.
+  if(name==geometry::gltf::kGltfXmpExtension || name==geometry::gltf::kAuthoredGltfLodExtension) continue;
   bool known=false;for(size_t e=0;e<size_t(geometry::gltf::GltfMaterialExtension::Count);++e)
    known|=geometry::gltf::GltfMaterialExtensionName(geometry::gltf::GltfMaterialExtension(e))==name;
   if(!known || !body.IsObject()) fail("unknown normative material extension needs an explicit source-ID remapper");
@@ -124,7 +125,8 @@ void remap(tinygltf::Material& material,std::span<const int32_t> inverse) {
 
 tinygltf::Material ExportSourceBackedGltfMaterial(const Material& runtime,const tinygltf::Material& authored,
     const tinygltf::Material& evaluated,GltfMaterialConversionContext archive,GltfMaterialConversionContext live,
-    std::span<const int32_t> mapping,const GltfSourceMaterialExportLimits& limits) {
+    std::span<const int32_t> mapping,const GltfSourceMaterialExportLimits& limits,
+    std::span<const int32_t> sourceMaterialToOutput) {
  if(!limits.maxOwnedBytes || limits.maxOwnedBytes==UINT64_MAX || !limits.conversion.maxSourceTextures || limits.conversion.maxSourceTextures==UINT64_MAX ||
      !limits.conversion.maxRuntimeResources || limits.conversion.maxRuntimeResources==UINT64_MAX || mapping.size()!=archive.textureCount ||
      archive.textureCount>limits.conversion.maxSourceTextures || live.textureCount>limits.conversion.maxSourceTextures ||
@@ -135,7 +137,6 @@ tinygltf::Material ExportSourceBackedGltfMaterial(const Material& runtime,const 
   fail("source map shape or finite export capacity is invalid");
  if(!runtime.specularGlossinessWorkflow || !authored.extensions.contains(std::string(sg)) || !evaluated.extensions.contains(std::string(sg)))
   fail("an exact retained SG source is required");
- if(!authored.lods.empty() || !evaluated.lods.empty()) fail("material LOD export requires an explicit material mapping");
  const auto aBytes=geometry::gltf::GltfMaterialRecordStorageBytes(authored,limits.conversion.validation);
  const auto eBytes=geometry::gltf::GltfMaterialRecordStorageBytes(evaluated,limits.conversion.validation);
  const auto reservation=add(add(mul(add(aBytes,eBytes),12),mul(live.textureCount,sizeof(int32_t))),4*1024);
@@ -158,6 +159,21 @@ tinygltf::Material ExportSourceBackedGltfMaterial(const Material& runtime,const 
  if(!RuntimeMaterialsEqual(converted.value,runtime)) fail("archive source roles do not exactly reproduce the runtime material");
  if(ReadGltfMaterialSourceTextures(authored,archive.textureCount,limits.conversion).indices!=converted.sourceTextures)
   fail("authored and evaluated material bindings do not share the proved source identity pairs");
+ using namespace geometry::gltf;
+ if (!authored.lods.empty() || !evaluated.lods.empty() ||
+     authored.extensions.contains(kAuthoredGltfLodExtension) || evaluated.extensions.contains(kAuthoredGltfLodExtension)) {
+  if (sourceMaterialToOutput.empty()) fail("material LOD export requires an explicit material mapping");
+  auto lods = ReadAuthoredGltfLodIds(result.extensions, result.lods, sourceMaterialToOutput.size());
+  if (lods != ReadAuthoredGltfLodIds(authored.extensions, authored.lods, sourceMaterialToOutput.size()))
+   fail("authored and evaluated material LOD references disagree");
+  for (auto& lod : lods) {
+   const auto destination = sourceMaterialToOutput[lod];
+   if (destination < 0) fail("material LOD reference has no output material");
+   lod = uint32_t(destination);
+  }
+  SetAuthoredGltfLodIds(result.extensions, result.lods, lods);
+  result.extensions_json_string.clear();
+ }
  return result;
 }
 } // namespace container::material

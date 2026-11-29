@@ -114,6 +114,24 @@ TEST(GltfSourceMaterialExport, ClearedPackedSgWithNewDiffuseBindingExportsWithou
  EXPECT_THROW((void)exportMaterial(f.runtime(),{}),std::runtime_error);
 }
 
+TEST(GltfSourceMaterialExport, RemapsAuthoredMaterialLodsIndependentlyOfTextureIds) {
+ Fixture f;
+ f.declarations.push_back("MSFT_lod");
+ const V metadata(O{{"opaqueMaterialIndex",V(1)}});
+ for (auto* record : {&f.authored,&f.evaluated}) {
+  record->lods = {2,1};
+  record->extensions["MSFT_lod"] = V(O{{"ids",V(A{V(2),V(1)})},{"extras",metadata}});
+ }
+ const std::array<int32_t,3> materialMap{6,2,5};
+ const auto exported = ExportSourceBackedGltfMaterial(f.runtime(),f.authored,f.evaluated,
+     f.archive(),f.live(),f.mapping,{},materialMap);
+ EXPECT_EQ(exported.lods,(std::vector<int>{5,2}));
+ EXPECT_EQ(exported.extensions.at("MSFT_lod").Get("ids"),V(A{V(5),V(2)}));
+ EXPECT_EQ(exported.extensions.at("MSFT_lod").Get("extras"),metadata);
+ EXPECT_EQ(exported.extensions.at(sg).Get("diffuseTexture").Get("index").Get<int>(),1);
+ EXPECT_THROW((void)f.save(),std::runtime_error);
+}
+
 TEST(GltfSourceMaterialExport, MixedSgWithoutPackedTextureKeepsStandaloneLegacyRoughnessData) {
  Fixture f;for(auto* record:{&f.authored,&f.evaluated}) record->extensions.at(sg).Get<O>().erase("specularGlossinessTexture");
  const auto runtime=f.runtime();EXPECT_EQ(runtime.specularColorTextureIndex,UINT32_MAX);

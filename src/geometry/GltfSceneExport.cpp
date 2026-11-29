@@ -1,9 +1,11 @@
 #include <Container/geometry/GltfSceneExport.h>
+#include <Container/geometry/GltfAuthoredLod.h>
 #include <Container/geometry/GltfMaterialVariants.h>
 #include <Container/geometry/GltfMaterialExport.h>
 #include <Container/geometry/GltfMaterialTextureAuthoring.h>
 #include <Container/geometry/GltfModelLoader.h>
 #include <Container/geometry/GltfAnimation.h>
+#include <Container/geometry/GltfAnimationRuntime.h>
 #include <Container/geometry/GltfCameraMotion.h>
 #include <Container/geometry/GltfInteractivity.h>
 #include <Container/geometry/GltfDeformation.h>
@@ -1595,6 +1597,8 @@ tinygltf::Model buildExportModel(const SceneExportSnapshot& snapshot) {
   const auto sourceInstancing=snapshot.source ? ParseMeshGpuInstancing(*snapshot.source) : GltfInstancingData{};
   std::map<std::pair<int,uint32_t>,int> singletonAttributes;
   std::map<int, glm::dmat4> corrections;
+  std::vector<uint32_t> lodOwners;
+  std::vector<uint8_t> lodTargets;
   std::vector<PostSkinExport> postSkinEdits;
   for (uint32_t i = 0; i < snapshot.graph.nodeCount(); ++i) {
     const auto& current = *snapshot.graph.getNode(i);
@@ -1604,30 +1608,40 @@ tinygltf::Model buildExportModel(const SceneExportSnapshot& snapshot) {
       if (!snapshot.source || sourceIndex >= snapshot.source->nodes.size())
         fail("source node mapping has an invalid source index");
       node = snapshot.source->nodes[sourceIndex];
-      for (auto& lod : node.lods) {
+      auto lods = ReadAuthoredGltfLodIds(node.extensions, node.lods, snapshot.source->nodes.size());
+      if (!lods.empty() && lodTargets.empty()) lodTargets.resize(snapshot.graph.nodeCount());
+      for (auto& lod : lods) {
         const auto mapped = sourceToRuntime.find(lod);
         if (mapped == sourceToRuntime.end())
           fail("source level-of-detail reference is outside the exported scene");
         lod = mapped->second;
+        lodTargets[lod] = 1;
+      }
+      if (!lods.empty()) {
+        lodOwners.push_back(i);
+        SetAuthoredGltfLodIds(node.extensions, node.lods, lods);
       }
     }
     node.name = current.name;
     node.children.assign(current.children.begin(), current.children.end());
     const int sourceIndex = snapshot.sourceNodeIndices.empty() ? -1 : snapshot.sourceNodeIndices[i];
-    if (animatedTransforms.contains(sourceIndex)) {
-      if (!node.matrix.empty()) fail("animated TRS target cannot retain a source matrix");
-      const auto pose = sourceTransform(node);
+    const bool animated = animatedTransforms.contains(sourceIndex);
+    const bool lodOwner = !node.lods.empty();
+    if (animated || lodOwner) {
+      if (animated && !node.matrix.empty()) fail("animated TRS target cannot retain a source matrix");
+      const auto pose = lodOwner ? glm::dmat4(EvaluateAnimatedNodeLocalTransform(node)) : sourceTransform(node);
       const glm::dmat4 edited(current.localTransform);
-      if (!snapshot.graph.isNodeRetired(i) && !matrixNear(edited, pose)) {
+      const bool transformChanged = lodOwner ? edited != pose : !matrixNear(edited, pose);
+      if (!snapshot.graph.isNodeRetired(i) && transformChanged) {
         const auto inverse = inverseAffine(pose);
-        if (!matrixFinite(inverse)) fail("edited animated transform cannot be corrected at a singular pose");
+        if (!matrixFinite(inverse)) fail("edited node transform cannot be corrected at a singular source pose");
         const auto correction = edited * inverse;
-        if (!matrixFinite(correction)) fail("animated editor correction is outside the finite runtime range");
+        if (!matrixFinite(correction)) fail("editor correction is outside the finite runtime range");
         corrections.emplace(static_cast<int>(i), correction);
       }
-      // Keep a TRS target at the stable original runtime index. A separate
-      // constant parent carries editor changes, including arbitrary shear.
-      node.matrix.clear();
+      // Lower tiers share the owner's parent space. Keep the authored local
+      // pose and put the edit above it so shared donors retain that placement.
+      if (animated) node.matrix.clear();
     } else {
       // GLM/glTF share the same column-major, right-handed +Y-up convention.
       setMatrix(node, glm::dmat4(current.localTransform));
@@ -1807,11 +1821,32 @@ tinygltf::Model buildExportModel(const SceneExportSnapshot& snapshot) {
   for (const auto& [nodeIndex, correction] : corrections) {
     tinygltf::Node wrapper;
     wrapper.name = output.nodes[size_t(nodeIndex)].name + " editor transform";
-    setMatrix(wrapper, correction);
     wrapper.children = {nodeIndex};
-    const auto* parent = snapshot.graph.getNode(snapshot.graph.getNode(uint32_t(nodeIndex))->parent);
-    if (parent && parent->sourceNodeIndex >= 0 && parent->interactionRootBoundary)
-      markScenePlacementBoundary(wrapper);
+    const auto parentIndex = snapshot.graph.getNode(uint32_t(nodeIndex))->parent;
+    const auto* parent = snapshot.graph.getNode(parentIndex);
+    const bool boundary = (parent && parent->sourceNodeIndex >= 0 && parent->interactionRootBoundary) ||
+        scenePlacements.contains(uint32_t(nodeIndex)) ||
+        (snapshot.runtimeSceneRoots.empty() && parentIndex == scene::SceneGraph::kInvalidNode);
+    if (boundary) markScenePlacementBoundary(wrapper);
+    if (!output.nodes[size_t(nodeIndex)].lods.empty() || (!lodTargets.empty() && lodTargets[size_t(nodeIndex)])) {
+      auto affine = correction;
+      if (std::abs(affine[3].w - 1) <= 8 * std::numeric_limits<float>::epsilon()) affine[3].w = 1;
+      const auto factors = detail::factorSkinExportAffine(affine);
+      if (!factors) fail("edited LOD transform cannot be expressed as finite glTF TRS nodes");
+      setMatrix(wrapper, (*factors)[0]);
+      if ((*factors)[1] != glm::dmat4(1)) {
+        tinygltf::Node basis;
+        basis.name = wrapper.name + " basis";
+        basis.children = {nodeIndex};
+        setMatrix(basis, (*factors)[1]);
+        if (boundary) markScenePlacementBoundary(basis);
+        if (output.nodes.size() >= size_t(std::numeric_limits<int>::max())) fail("too many correction nodes");
+        wrapper.children.front() = static_cast<int>(output.nodes.size());
+        output.nodes.push_back(std::move(basis));
+      }
+    } else {
+      setMatrix(wrapper, correction);
+    }
     if (output.nodes.size() >= size_t(std::numeric_limits<int>::max())) fail("too many correction nodes");
     entries[nodeIndex] = static_cast<int>(output.nodes.size());
     output.nodes.push_back(std::move(wrapper));
@@ -1819,6 +1854,18 @@ tinygltf::Model buildExportModel(const SceneExportSnapshot& snapshot) {
   for (size_t i = 0; i < snapshot.graph.nodeCount(); ++i)
     for (auto& child : output.nodes[i].children)
       if (const auto wrapper = entries.find(child); wrapper != entries.end()) child = wrapper->second;
+  for (const auto owner : lodOwners) {
+    auto& node = output.nodes[owner];
+    auto lods = ReadAuthoredGltfLodIds(node.extensions, node.lods, output.nodes.size());
+    bool changed = false;
+    for (auto& target : lods) {
+      if (const auto wrapper = entries.find(int(target)); wrapper != entries.end()) {
+        target = uint32_t(wrapper->second);
+        changed = true;
+      }
+    }
+    if (changed) SetAuthoredGltfLodIds(node.extensions, node.lods, lods);
+  }
   if (snapshot.runtimeSceneRoots.empty()) {
     tinygltf::Scene scene;
     if (snapshot.source && snapshot.source->defaultScene >= 0 &&

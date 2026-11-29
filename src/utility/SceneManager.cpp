@@ -2295,7 +2295,7 @@ void SceneManager::rememberExportMaterials(
   if(!sameEvaluatedSource)
     evaluatedDefinitions=container::geometry::gltf::appendExportResources(gltfModel_,source,sourcePath);
   auto definitions = container::geometry::gltf::appendExportResources(
-      exportSource_, source, sourcePath);
+      exportSource_, source, sourcePath, sourceMaterialToRuntime);
   archiveTextureResources_.color.resize(exportSource_.textures.size(),UINT32_MAX);
   archiveTextureResources_.data.resize(exportSource_.textures.size(),UINT32_MAX);
   archiveTextureToEvaluated_.resize(exportSource_.textures.size(),-1);
@@ -2468,6 +2468,7 @@ tinygltf::Model SceneManager::buildSceneExport(const SceneGraph& graph,
   // Unused provider materials can contain authoring-format-specific inputs.
   // Only materials actually referenced by this primary scene need conversion.
   std::vector<bool> converted(materials.size(), false);
+  std::vector<uint32_t> pendingLodMaterials;
   const auto convert=[&](uint32_t materialIndex) {
     if (materialIndex >= materials.size())
       throw std::runtime_error("Scene save references an invalid material");
@@ -2489,7 +2490,7 @@ tinygltf::Model SceneManager::buildSceneExport(const SceneGraph& graph,
       materials[materialIndex]=container::material::ExportSourceBackedGltfMaterial(*material,exportSource_.materials[source],gltfModel_.materials[source],
           {exportSource_.textures.size(),exportSource_.extensionsUsed,archiveTextureResources_.color,archiveTextureResources_.data,textureManager_.textureCount()},
           {gltfModel_.textures.size(),gltfModel_.extensionsUsed,gltfTextureResources_.color,gltfTextureResources_.data,textureManager_.textureCount()},
-          archiveTextureToEvaluated_);
+          archiveTextureToEvaluated_, {}, sourceMaterials);
     } else {
       using namespace container::geometry::gltf;
       using Slot = GltfMaterialTextureSlot;
@@ -2552,9 +2553,11 @@ tinygltf::Model SceneManager::buildSceneExport(const SceneGraph& graph,
         ((*detached).*slot.transform).channel = slot.channel;
       }
       materials[materialIndex] = exportMaterial(detached ? *detached : *material,
-                                                textureMapping, original, bindings);
+                                                textureMapping, original, bindings, materialActive);
     }
     converted[materialIndex] = true;
+    for (const auto target : materials[materialIndex].lods)
+      pendingLodMaterials.push_back(uint32_t(target));
   };
   for (uint32_t index=0;index<graph.nodeCount();++index)
     if(!graph.isNodeRetired(index) && (!linked || !linked->linkedGraphNodes[index]) &&
@@ -2563,6 +2566,12 @@ tinygltf::Model SceneManager::buildSceneExport(const SceneGraph& graph,
   if (materialVariants_.hasVariants())
     for (const auto runtime : sourceMaterialToRuntime_)
       if(materialIsActive(runtime) && (!linked || !isLinkedMaterialReadOnly(runtime))) convert(runtime);
+  while (!pendingLodMaterials.empty()) {
+    const auto tier = pendingLodMaterials.back();
+    pendingLodMaterials.pop_back();
+    if (linked && isLinkedMaterialReadOnly(tier)) continue;
+    convert(tier);
+  }
   std::vector<int32_t> sourceNodes;
   sourceNodes.reserve(graph.nodeCount());
   for (uint32_t i = 0; i < graph.nodeCount(); ++i)

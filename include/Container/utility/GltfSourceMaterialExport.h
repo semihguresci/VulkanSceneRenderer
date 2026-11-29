@@ -15,10 +15,12 @@ struct GltfSourceMaterialExportLimits {
 // reversed. Both forward conversions must reproduce the complete runtime value.
 // Unknown normative metadata rejects when source IDs require remapping; extras
 // remain opaque annotations. Only selected records and compact ID scratch copy.
+// The optional source-to-output material map is required when exporting LODs.
 [[nodiscard]] tinygltf::Material ExportSourceBackedGltfMaterial(
     const Material& runtime,const tinygltf::Material& authored,const tinygltf::Material& evaluated,
     GltfMaterialConversionContext archiveContext,GltfMaterialConversionContext evaluatedContext,
     std::span<const int32_t> archiveTextureToEvaluated,
-    const GltfSourceMaterialExportLimits& limits={});
+    const GltfSourceMaterialExportLimits& limits={},
+    std::span<const int32_t> sourceMaterialToOutput={});
 
 } // namespace container::material

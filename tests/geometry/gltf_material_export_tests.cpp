@@ -73,6 +73,23 @@ TEST(GltfMaterialExport, RejectsNonfiniteAndUnrepresentableMaterialState) {
   EXPECT_THROW(exportMaterial(material, {}), std::runtime_error);
 }
 
+TEST(GltfMaterialExport, KeepsProjectedLodReferencesWhileApplyingRuntimeMaterialEdits) {
+  tinygltf::Material imported;
+  imported.lods = {3,1};
+  const Value extras(Object{{"authoredIndex",Value(2)}});
+  imported.extensions["MSFT_lod"] = Value(Object{
+      {"ids",Value(Value::Array{Value(3),Value(1)})},{"extras",extras}});
+  Material material;
+  material.roughnessFactor = .375f;
+  EXPECT_THROW((void)exportMaterial(material,{},&imported),std::runtime_error);
+  EXPECT_THROW((void)exportMaterial(material,{},&imported,nullptr,std::array<uint8_t,4>{1,0,1,1}),
+      std::runtime_error);
+  const auto exported=exportMaterial(material,{},&imported,nullptr,std::array<uint8_t,4>{1,1,1,1});
+  EXPECT_EQ(exported.lods,imported.lods);
+  EXPECT_EQ(exported.extensions.at("MSFT_lod"),imported.extensions.at("MSFT_lod"));
+  EXPECT_DOUBLE_EQ(exported.pbrMetallicRoughness.roughnessFactor,.375);
+}
+
 TEST(GltfMaterialExport, RetainsTextureTransformMetadataWhileReplacingCurrentParameters) {
   const Value retained(Object{{"author", Value(std::string("preserve"))}});
   const Value original(Object{{"offset", Value(Value::Array{Value(.6), Value(.4)})},

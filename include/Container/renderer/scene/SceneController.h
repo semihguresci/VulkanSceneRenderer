@@ -57,6 +57,7 @@ class GuiManager;
 namespace container::renderer {
 
 enum class ScenePrimitiveKind : uint32_t;
+class TextureMipDemandView;
 
 struct SceneNodePickHit {
   uint32_t nodeIndex{std::numeric_limits<uint32_t>::max()};
@@ -301,6 +302,31 @@ class SceneController {
   // the scene graph. Appends the diagnostic cube entry when enabled.
   void syncObjectDataFromSceneGraph(bool showDiagCube);
 
+  struct AuthoredLodSnapshot {
+    std::vector<container::gpu::ObjectData> objects;
+    std::vector<uint32_t> pickNodes;
+    std::vector<uint64_t> temporalKeys;
+    std::vector<DrawCommand> opaqueDrawCommands, transparentDrawCommands;
+    std::vector<DrawCommand> opaqueSingleSidedDrawCommands, transparentSingleSidedDrawCommands;
+    std::vector<DrawCommand> opaqueWindingFlippedDrawCommands, transparentWindingFlippedDrawCommands;
+    std::vector<DrawCommand> opaqueDoubleSidedDrawCommands, transparentDoubleSidedDrawCommands;
+    uint32_t diagCubeObjectIndex{std::numeric_limits<uint32_t>::max()};
+  };
+  struct AuthoredLodActiveTier {
+    uint32_t ownerNode{}, sourceOwner{}, tier{};
+    bool material{}, offscreen{};
+  };
+
+  // Prepares the view-dependent raster rows before updating the object SSBO.
+  // The underlying authoring graph, ECS bindings and geometry assets stay canonical.
+  void updateAuthoredLodView(const TextureMipDemandView* view);
+  [[nodiscard]] const AuthoredLodSnapshot* authoredLodSnapshot() const noexcept;
+  [[nodiscard]] bool hasRasterAuthoredNodeLods() const noexcept;
+  [[nodiscard]] std::span<const AuthoredLodActiveTier> authoredLodActiveTiers() const noexcept;
+  [[nodiscard]] const std::vector<container::gpu::ObjectData>& rasterObjectData() const noexcept;
+  [[nodiscard]] uint64_t rasterObjectDataRevision() const noexcept;
+  [[nodiscard]] uint32_t rasterDiagCubeObjectIndex() const noexcept;
+
   // Calls sync then uploads objectData to objectBuffer; recreates the buffer
   // if needed. Returns true when the buffer was recreated (caller must
   // re-update descriptor sets). Deferred GPU publication suppresses CPU writes
@@ -374,6 +400,7 @@ class SceneController {
       glm::vec4 sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f},
       const container::gpu::SceneClipState& boxClip = {}) const;
   [[nodiscard]] uint32_t nodeIndexForObject(uint32_t objectIndex) const;
+  [[nodiscard]] uint32_t canonicalNodeIndexForObject(uint32_t objectIndex) const;
   [[nodiscard]] SceneNodeWorldBounds nodeWorldBounds(uint32_t nodeIndex) const;
   void collectDrawCommandsForNode(uint32_t nodeIndex,
                                   std::vector<DrawCommand>& outCommands) const;
@@ -519,6 +546,8 @@ class SceneController {
   std::vector<PrimitiveBounds> primitiveBounds_;
   std::vector<uint32_t> objectNodeIndices_;
   std::unordered_map<VkBuffer, uint64_t> objectBufferUploadRevisions_;
+  struct AuthoredLodRuntime;
+  std::unique_ptr<AuthoredLodRuntime> authoredLod_;
 
   uint64_t cachedSceneGraphRevision_{std::numeric_limits<uint64_t>::max()};
   uint64_t cachedGeometryRevision_{std::numeric_limits<uint64_t>::max()};
