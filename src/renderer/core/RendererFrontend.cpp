@@ -5532,6 +5532,8 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
     }
     if (point) {
       result.worldPosition = point->worldPosition;
+      result.worldEdge = point->worldEdge;
+      result.worldFace = point->worldFace;
       candidate = std::move(result);
     }
   }

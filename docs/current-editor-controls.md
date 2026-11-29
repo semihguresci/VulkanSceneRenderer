@@ -102,10 +102,10 @@ Use **Undo (Ctrl+Z)** and **Redo (Ctrl+Y)** at the top of Scene Controls for rec
 ### Measure model geometry
 
 Choose **Measure** in the command bar or press **M** with the viewport active.
-The **Measurements** panel can dock alongside Scene Controls. In **Two-point**
+The **Measurements** panel can dock alongside Scene Controls. In **Two-point ruler**
 mode, pick a start point and hover over a second point on the same occurrence or
 another one. The viewport previews the line, snap, and distance before you
-click to place the end point. In **Chained** mode, keep clicking to add segments.
+click to place the end point. In **Chained ruler** mode, keep clicking to add segments.
 The panel shows each segment, the total length, and the straight-line distance,
 horizontal projection, and elevation difference between the end points.
 
@@ -136,6 +136,24 @@ readouts retain the scale and measured values from the time you finished the
 measurement.
 
 [glTF coordinate system and units](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#coordinate-system-and-units)
+
+Under **Measurement type**, choose an angle mode for IFC or glTF geometry.
+
+- **Three-point angle** measures the interior angle from 0° to 180°. Pick A, B,
+  and C in order. The diamond at B marks the vertex. Picks at the vertex cannot
+  define an arm.
+- **Edge angle** measures the smaller angle between two straight mesh edges,
+  from 0° to 90°. The viewport highlights both source edges and shows their
+  directions at the first pick.
+- **Face angle** measures the smaller angle between two planar mesh facets,
+  from 0° to 90°. The arc compares their normals. On a curved surface, choose
+  the individual facet that defines the plane you want to compare.
+
+The viewport shows an arc and a degree readout once the picks define an angle.
+The tool applies each occurrence's world transform, including nonuniform scale,
+before computing directions. To revise an angle, select an anchor and choose
+**Pick replacement**. **Edit saved measurement** opens a session angle for
+replacement with the same **Finish** and **Cancel** controls as the ruler.
 
 For a linked asset, right-click a placement or a node inside it and choose
 **Make Editable**. This detaches its shared placement family in one history

@@ -92,6 +92,10 @@ struct MeasurementSnapPoint {
   MeasurementSnapKind kind{MeasurementSnapKind::HitPoint};
   glm::dvec3 worldPosition{0.0};
   double screenDistancePixels{0.0};
+  // Full source geometry in world space. Screen clipping only affects the
+  // snap position, not the direction of a picked edge or planar facet.
+  std::optional<std::array<glm::dvec3, 2>> worldEdge{};
+  std::optional<std::array<glm::dvec3, 3>> worldFace{};
 };
 
 struct MeasurementProjectedPoint {
@@ -120,6 +124,10 @@ struct MeasurementPickRay {
 [[nodiscard]] std::optional<MeasurementProjectedPoint> ProjectMeasurementPoint(
     const glm::dmat4 &viewProjection, glm::dvec2 viewportPixels,
     glm::dvec3 worldPosition);
+
+[[nodiscard]] std::optional<std::array<MeasurementProjectedPoint, 2>> ProjectMeasurementSegment(
+    const glm::dmat4 &viewProjection, glm::dvec2 viewportPixels,
+    glm::dvec3 worldStart, glm::dvec3 worldEnd);
 
 [[nodiscard]] std::optional<MeasurementSnapPoint> ResolveMeasurementSnap(
     const MeasurementSurfaceHit &surface, MeasurementSnapKind kind,
