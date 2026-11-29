@@ -234,7 +234,7 @@ void expectProjectTopic(const bcf::BcfTopicFolder& actual,
   EXPECT_EQ(viewpoint.markup.snapshotFile, "preview.png");
   ASSERT_TRUE(viewpoint.snapshot);
   EXPECT_EQ(viewpoint.snapshot->camera.position,
-            glm::vec3(expected.position, expected.position + 1, expected.position + 2));
+            glm::vec3(expected.position, expected.position + 2, -(expected.position + 1)));
   EXPECT_EQ(viewpoint.snapshot->selectedBimGuid, expected.componentGuid);
   EXPECT_EQ(viewpoint.snapshot->selectedBimSourceId, expected.sourceId);
   ASSERT_EQ(viewpoint.snapshot->additionalBimSelections.size(), 1u);
@@ -488,17 +488,21 @@ TEST(BimMeasurementCapture, AppliesConfiguredSnapModeToSelectedBounds) {
   EXPECT_EQ(captured->center, glm::vec3(2.0f, 9.5f, 24.0f));
 }
 
-TEST(BcfViewpoint, RoundTripsContainerSnapshotFields) {
+TEST_F(BcfProjectArchiveTest, RoundTripsContainerSnapshotFields) {
   auto snapshot = sampleSnapshot();
+  snapshot.selectedBimGuid = "2n1$example00000000000";
   snapshot.additionalBimSelections.push_back({"second-guid", "#456"});
   const std::string xml =
       container::ui::bcf::ExportVisualizationInfo(snapshot);
 
-  EXPECT_NE(xml.find("<VisualizationInfo>"), std::string::npos);
+  EXPECT_NE(xml.find("<VisualizationInfo Guid="), std::string::npos);
   EXPECT_NE(xml.find("<PerspectiveCamera>"), std::string::npos);
-  EXPECT_NE(xml.find("IfcGuid=\"2n1$example\""), std::string::npos);
+  EXPECT_NE(xml.find("IfcGuid=\"" + snapshot.selectedBimGuid + "\""), std::string::npos);
+  EXPECT_EQ(xml.find("ContainerSnapshot"), std::string::npos);
 
-  const auto imported = container::ui::bcf::ImportVisualizationInfo(xml);
+  const auto path = directory / "review.bcfv";
+  ASSERT_TRUE(bcf::SaveVisualizationInfo(snapshot, path));
+  const auto imported = bcf::LoadVisualizationInfo(path);
   ASSERT_TRUE(imported.has_value());
   EXPECT_EQ(imported->label, snapshot.label);
   EXPECT_FLOAT_EQ(imported->camera.position.x, snapshot.camera.position.x);
@@ -535,7 +539,7 @@ TEST(BcfViewpoint, RoundTripsContainerSnapshotFields) {
   EXPECT_TRUE(imported->phaseTimeline.ghostFuture);
 }
 
-TEST(BcfViewpoint, RoundTripsBimFilterDisciplinePresetValues) {
+TEST_F(BcfProjectArchiveTest, RoundTripsBimFilterDisciplinePresetValues) {
   using container::renderer::BimDisciplinePreset;
 
   const std::array presets{
@@ -549,8 +553,9 @@ TEST(BcfViewpoint, RoundTripsBimFilterDisciplinePresetValues) {
     auto snapshot = sampleSnapshot();
     snapshot.bimFilter.disciplinePreset = preset;
 
-    const auto imported = container::ui::bcf::ImportVisualizationInfo(
-        container::ui::bcf::ExportVisualizationInfo(snapshot));
+    const auto path = directory / "discipline.bcfv";
+    ASSERT_TRUE(bcf::SaveVisualizationInfo(snapshot, path));
+    const auto imported = bcf::LoadVisualizationInfo(path);
 
     ASSERT_TRUE(imported.has_value());
     EXPECT_EQ(imported->bimFilter.disciplinePreset, preset);
@@ -570,6 +575,7 @@ TEST(BcfViewpoint, SavesAndLoadsVisualizationInfoFile) {
 
   std::error_code ec;
   std::filesystem::remove(path, ec);
+  std::filesystem::remove(path.string() + ".container.xml", ec);
 }
 
 TEST(BcfViewpoint, SavesAndLoadsStandaloneVisualizationInfoWithMarkup) {
@@ -605,6 +611,7 @@ TEST(BcfViewpoint, SavesAndLoadsStandaloneVisualizationInfoWithMarkup) {
   const auto loaded = bcf::LoadVisualizationInfoWithMarkup(path);
   std::error_code ec;
   std::filesystem::remove(path, ec);
+  std::filesystem::remove(path.string() + ".container.xml", ec);
 
   ASSERT_TRUE(legacySnapshot.has_value());
   EXPECT_EQ(legacySnapshot->selectedBimGuid, snapshot.selectedBimGuid);
@@ -698,30 +705,31 @@ TEST(BcfViewpoint, PreservesViewpointWhenMarkupCoordinatesAreOutOfRange) {
 
 TEST(BcfViewpoint, ImportsStandardPerspectiveCameraWithoutContainerSnapshot) {
   constexpr const char* kStandardBcf = R"xml(
-<VisualizationInfo>
+<VisualizationInfo Guid="2eef5bf7-652e-48c9-8f78-ee8cefbeb73e">
+  <Components>
+    <Selection>
+      <Component IfcGuid="3abc000000000000000000"><AuthoringToolId>#123</AuthoringToolId></Component>
+    </Selection>
+  </Components>
   <PerspectiveCamera>
     <CameraViewPoint>
       <X>10</X>
-      <Y>2</Y>
-      <Z>-5</Z>
+      <Y>5</Y>
+      <Z>2</Z>
     </CameraViewPoint>
     <CameraDirection>
       <X>0</X>
-      <Y>0</Y>
-      <Z>-1</Z>
+      <Y>1</Y>
+      <Z>0</Z>
     </CameraDirection>
     <CameraUpVector>
       <X>0</X>
-      <Y>1</Y>
-      <Z>0</Z>
+      <Y>0</Y>
+      <Z>1</Z>
     </CameraUpVector>
     <FieldOfView>60</FieldOfView>
+    <AspectRatio>1.5</AspectRatio>
   </PerspectiveCamera>
-  <Components>
-    <Selection>
-      <Component IfcGuid="3abc" AuthoringToolId="#123"/>
-    </Selection>
-  </Components>
 </VisualizationInfo>
 )xml";
 
@@ -733,8 +741,11 @@ TEST(BcfViewpoint, ImportsStandardPerspectiveCameraWithoutContainerSnapshot) {
   EXPECT_FLOAT_EQ(imported->camera.position.z, -5.0f);
   EXPECT_NEAR(imported->camera.rotationDegrees.x, 0.0f, 1.0e-5f);
   EXPECT_NEAR(imported->camera.rotationDegrees.y, 90.0f, 1.0e-5f);
-  EXPECT_EQ(imported->selectedBimGuid, "3abc");
+  EXPECT_EQ(imported->selectedBimGuid, "3abc000000000000000000");
   EXPECT_EQ(imported->selectedBimSourceId, "#123");
+  EXPECT_TRUE(imported->standardMetricCoordinates);
+  ASSERT_TRUE(imported->clippingPlanes);
+  EXPECT_TRUE(imported->clippingPlanes->empty());
 
   const std::filesystem::path path = std::filesystem::temp_directory_path() /
                                      "container_bcf_standard_perspective.bcfv";
@@ -851,7 +862,7 @@ TEST(BcfViewpoint, RoundTripsTopicCommentsAndViewpointPins) {
             container::ui::bcf::StablePinGuid("3n1$frame", "#43", "topic-1"));
 }
 
-TEST(BcfViewpoint, VisualizationInfoPinsDoNotBreakSnapshotImport) {
+TEST_F(BcfProjectArchiveTest, VisualizationInfoPinsDoNotBreakSnapshotImport) {
   const auto snapshot = sampleSnapshot();
   container::ui::bcf::BcfViewpointMarkup markup{};
   markup.guid = "viewpoint-1";
@@ -864,27 +875,24 @@ TEST(BcfViewpoint, VisualizationInfoPinsDoNotBreakSnapshotImport) {
       .sourceId = snapshot.selectedBimSourceId,
   });
 
-  const std::string xml =
-      container::ui::bcf::ExportVisualizationInfo(snapshot, markup);
-
-  const auto importedSnapshot =
-      container::ui::bcf::ImportVisualizationInfo(xml);
+  const auto path = directory / "with-pins.bcfv";
+  ASSERT_TRUE(bcf::SaveVisualizationInfo(snapshot, markup, path));
+  const auto importedSnapshot = bcf::LoadVisualizationInfo(path);
   ASSERT_TRUE(importedSnapshot.has_value());
   EXPECT_EQ(importedSnapshot->label, snapshot.label);
   EXPECT_EQ(importedSnapshot->selectedBimGuid, snapshot.selectedBimGuid);
   EXPECT_EQ(importedSnapshot->selectedBimSourceId,
             snapshot.selectedBimSourceId);
 
-  const auto importedMarkup =
-      container::ui::bcf::ImportVisualizationInfoMarkup(xml);
-  ASSERT_TRUE(importedMarkup.has_value());
-  EXPECT_EQ(importedMarkup->guid, "viewpoint-1");
-  ASSERT_EQ(importedMarkup->pins.size(), 1u);
-  EXPECT_TRUE(importedMarkup->pins.front().hasLocation);
-  EXPECT_EQ(importedMarkup->pins.front().ifcGuid, snapshot.selectedBimGuid);
-  EXPECT_EQ(importedMarkup->pins.front().sourceId,
+  const auto imported = bcf::LoadVisualizationInfoWithMarkup(path);
+  ASSERT_TRUE(imported.has_value());
+  EXPECT_EQ(imported->markup.guid, "viewpoint-1");
+  ASSERT_EQ(imported->markup.pins.size(), 1u);
+  EXPECT_TRUE(imported->markup.pins.front().hasLocation);
+  EXPECT_EQ(imported->markup.pins.front().ifcGuid, snapshot.selectedBimGuid);
+  EXPECT_EQ(imported->markup.pins.front().sourceId,
             snapshot.selectedBimSourceId);
-  EXPECT_FLOAT_EQ(importedMarkup->pins.front().location.x, 4.0f);
+  EXPECT_FLOAT_EQ(imported->markup.pins.front().location.x, 4.0f);
 }
 
 TEST(BcfViewpoint, SavesAndLoadsUnpackedTopicFolder) {
@@ -1338,10 +1346,9 @@ TEST(BcfViewpoint, SanitizesUnsafeDotDotTopicGuidInArchivePath) {
   ASSERT_TRUE(container::ui::bcf::SaveBcfArchive(archive, path));
   const std::vector<std::string> entries = archiveEntryNames(path);
   ASSERT_FALSE(entries.empty());
-  EXPECT_NE(std::find(entries.begin(), entries.end(), "topic/markup.bcf"),
-            entries.end());
-  EXPECT_NE(std::find(entries.begin(), entries.end(), "topic/viewpoint.bcfv"),
-            entries.end());
+  EXPECT_NE(std::ranges::find(entries, "bcf.version"), entries.end());
+  EXPECT_TRUE(std::ranges::any_of(entries, [](auto& name) { return name.ends_with("/markup.bcf"); }));
+  EXPECT_TRUE(std::ranges::any_of(entries, [](auto& name) { return name.ends_with("/viewpoint.bcfv"); }));
   for (const std::string& entry : entries) {
     EXPECT_EQ(entry.find(".."), std::string::npos);
     EXPECT_FALSE(entry.starts_with("./"));
@@ -1489,19 +1496,9 @@ TEST(BcfViewpoint, RoundTripsMarkupPolylineAndSnapshot) {
 
   const std::string visualizationXml =
       container::ui::bcf::ExportVisualizationInfo(snapshot, viewpoint.markup);
-  EXPECT_NE(visualizationXml.find("<MarkupLine"), std::string::npos);
-  const auto visualizationMarkup =
-      container::ui::bcf::ImportVisualizationInfoMarkup(visualizationXml);
-  ASSERT_TRUE(visualizationMarkup.has_value());
-  ASSERT_EQ(visualizationMarkup->lines.size(), 2u);
-  EXPECT_EQ(visualizationMarkup->lines.front().guid, "line-a");
-  EXPECT_EQ(visualizationMarkup->lines.front().label, "Clearance path A");
-  EXPECT_EQ(visualizationMarkup->lines.front().start,
-            glm::vec3(1.0f, 2.0f, 3.0f));
-  EXPECT_EQ(visualizationMarkup->lines.front().end,
-            glm::vec3(4.0f, 5.0f, 6.0f));
-  EXPECT_EQ(visualizationMarkup->lines.front().color,
-            glm::vec3(0.2f, 0.4f, 0.8f));
+  EXPECT_NE(visualizationXml.find("<Lines>"), std::string::npos);
+  EXPECT_NE(visualizationXml.find("<StartPoint>"), std::string::npos);
+  EXPECT_EQ(visualizationXml.find("<MarkupLine"), std::string::npos);
 
   const std::filesystem::path folderPath =
       std::filesystem::temp_directory_path() / "container_bcf_polyline_folder";
@@ -1518,6 +1515,12 @@ TEST(BcfViewpoint, RoundTripsMarkupPolylineAndSnapshot) {
   ASSERT_EQ(loadedFolder->viewpoints.front().markup.lines.size(), 2u);
   EXPECT_EQ(loadedFolder->viewpoints.front().markup.lines.back().guid,
             "line-b");
+  const auto& firstLine = loadedFolder->viewpoints.front().markup.lines.front();
+  EXPECT_EQ(firstLine.guid, "line-a");
+  EXPECT_EQ(firstLine.label, "Clearance path A");
+  EXPECT_EQ(firstLine.start, glm::vec3(1.0f, 2.0f, 3.0f));
+  EXPECT_EQ(firstLine.end, glm::vec3(4.0f, 5.0f, 6.0f));
+  EXPECT_EQ(firstLine.color, glm::vec3(0.2f, 0.4f, 0.8f));
 
   const std::filesystem::path archivePath =
       std::filesystem::temp_directory_path() /
@@ -1538,4 +1541,144 @@ TEST(BcfViewpoint, RoundTripsMarkupPolylineAndSnapshot) {
 
   std::filesystem::remove_all(folderPath, ec);
   std::filesystem::remove(archivePath, ec);
+}
+
+TEST_F(BcfProjectArchiveTest, StandardClippingUsesMetresAndTheInvisibleDirection) {
+  auto snapshot = sampleSnapshot();
+  snapshot.metresPerRendererUnit = 0.001;
+  snapshot.selectedBimGuid = "2n1$beam00000000000000";
+  snapshot.projection = container::ui::ViewpointProjectionState{
+      .orthographic = true, .orthographicViewHeight = 3500.0f, .aspectRatio = 1.5f};
+  snapshot.visibility = container::ui::ViewpointComponentVisibility{
+      .defaultVisibility = false, .exceptions = {{snapshot.selectedBimGuid, "#42"}}};
+
+  for (const double sign : {-1.0, 1.0}) {
+    snapshot.clippingPlanes = std::vector<glm::dvec4>{{0.0, sign, 0.0, -12000.0 * sign}};
+    const auto exported = bcf::ExportVisualizationInfo(snapshot);
+    ASSERT_FALSE(exported.empty());
+    const auto imported = bcf::ImportVisualizationInfo(exported);
+    ASSERT_TRUE(imported);
+    ASSERT_TRUE(imported->standardMetricCoordinates);
+    EXPECT_EQ(imported->camera.position, glm::vec3(0.001f, 0.002f, 0.003f));
+    ASSERT_TRUE(imported->projection);
+    EXPECT_FLOAT_EQ(imported->projection->orthographicViewHeight, 3.5f);
+    EXPECT_EQ(imported->selectedBimGuid, snapshot.selectedBimGuid);
+    ASSERT_TRUE(imported->visibility);
+    EXPECT_FALSE(imported->visibility->defaultVisibility);
+    ASSERT_EQ(imported->visibility->exceptions.size(), 1u);
+    EXPECT_EQ(imported->visibility->exceptions.front().guid, snapshot.selectedBimGuid);
+    ASSERT_TRUE(imported->clippingPlanes);
+    ASSERT_EQ(imported->clippingPlanes->size(), 1u);
+    const auto plane = imported->clippingPlanes->front();
+    EXPECT_EQ(glm::dvec3(plane), glm::dvec3(0.0, sign, 0.0));
+    EXPECT_DOUBLE_EQ(plane.w, -12.0 * sign);
+    EXPECT_GT(glm::dot(plane, glm::dvec4(0.0, 12.0 + sign, 0.0, 1.0)), 0.0);
+    EXPECT_LT(glm::dot(plane, glm::dvec4(0.0, 12.0 - sign, 0.0, 1.0)), 0.0);
+  }
+}
+
+TEST_F(BcfProjectArchiveTest, PreservesSectionBoxAndEditorStateThroughFolderAndArchive) {
+  auto snapshot = sampleSnapshot();
+  snapshot.metresPerRendererUnit = 0.001;
+  snapshot.clippingPlanes = std::vector<glm::dvec4>{
+      {1, 0, 0, -1000}, {-1, 0, 0, 5000}, {0, 1, 0, -2000},
+      {0, -1, 0, 6000}, {0, 0, 1, -3000}, {0, 0, -1, 7000}};
+  snapshot.bimModelSourceFingerprints = {{std::string(64, 'c'), 1135}, {std::string(64, 'd'), 48410}};
+  snapshot.presentation.emplace();
+  snapshot.presentation->boxClip = {.enabled = true, .min = {1000, 2000, 3000}, .max = {5000, 6000, 7000}};
+  snapshot.presentation->floorPlan.enabled = true;
+  snapshot.presentation->floorPlan.elevationMode = container::ui::BimFloorPlanElevationMode::SourceElevation;
+  snapshot.presentation->clipCapHatching.hatchingPreview = true;
+  snapshot.presentation->clipCapHatching.hatchSpacing = 0.75f;
+  snapshot.presentation->layers.spaceLayerVisible = true;
+  snapshot.presentation->componentVisibility = container::ui::ViewpointComponentVisibility{
+      .defaultVisibility = true, .exceptions = {{"hidden-guid", "#51"}}};
+
+  const auto standard = bcf::ImportVisualizationInfo(bcf::ExportVisualizationInfo(snapshot));
+  ASSERT_TRUE(standard);
+  ASSERT_TRUE(standard->clippingPlanes);
+  ASSERT_EQ(standard->clippingPlanes->size(), 6u);
+  for (const auto& plane : *standard->clippingPlanes) {
+    EXPECT_GT(glm::dot(plane, glm::dvec4(2, 3, 4, 1)), 0.0);
+  }
+  EXPECT_LT(glm::dot((*standard->clippingPlanes)[0], glm::dvec4(0, 3, 4, 1)), 0.0);
+
+  bcf::BcfTopicFolder topic;
+  topic.markup.topic.guid = "box-topic";
+  topic.markup.topic.title = "Section box";
+  topic.viewpoints.push_back({.snapshot = snapshot});
+  const auto folderPath = directory / "topic";
+  const auto archivePath = directory / "topic.bcfzip";
+  ASSERT_TRUE(bcf::SaveTopicFolder(topic, folderPath));
+  ASSERT_TRUE(bcf::SaveBcfArchive(topic, archivePath));
+  for (const auto& stored : {bcf::LoadTopicFolder(folderPath), bcf::LoadBcfArchive(archivePath)}) {
+    ASSERT_TRUE(stored);
+    EXPECT_EQ(stored->markup.topic.guid, topic.markup.topic.guid);
+    ASSERT_EQ(stored->viewpoints.size(), 1u);
+    ASSERT_TRUE(stored->viewpoints.front().snapshot);
+    const auto& actual = *stored->viewpoints.front().snapshot;
+    EXPECT_EQ(actual.bimModelSourceFingerprints, snapshot.bimModelSourceFingerprints);
+    ASSERT_TRUE(actual.clippingPlanes);
+    ASSERT_EQ(actual.clippingPlanes->size(), 6u);
+    for (size_t i = 0; i < actual.clippingPlanes->size(); ++i)
+      EXPECT_DOUBLE_EQ((*actual.clippingPlanes)[i].w, (*snapshot.clippingPlanes)[i].w);
+    EXPECT_FALSE(actual.standardMetricCoordinates);
+    EXPECT_DOUBLE_EQ(actual.metresPerRendererUnit, 0.001);
+    ASSERT_TRUE(actual.presentation);
+    EXPECT_TRUE(actual.presentation->boxClip.enabled);
+    EXPECT_EQ(actual.presentation->boxClip.max, snapshot.presentation->boxClip.max);
+    EXPECT_TRUE(actual.presentation->floorPlan.enabled);
+    EXPECT_EQ(actual.presentation->floorPlan.elevationMode,
+              container::ui::BimFloorPlanElevationMode::SourceElevation);
+    EXPECT_TRUE(actual.presentation->clipCapHatching.hatchingPreview);
+    EXPECT_FLOAT_EQ(actual.presentation->clipCapHatching.hatchSpacing, 0.75f);
+    EXPECT_TRUE(actual.presentation->layers.spaceLayerVisible);
+    ASSERT_TRUE(actual.presentation->componentVisibility);
+    ASSERT_EQ(actual.presentation->componentVisibility->exceptions.size(), 1u);
+    EXPECT_EQ(actual.presentation->componentVisibility->exceptions.front().sourceId, "#51");
+  }
+  snapshot.presentation->boxClip.invert = true;
+  EXPECT_TRUE(bcf::ExportVisualizationInfo(snapshot).empty());
+}
+
+TEST_F(BcfProjectArchiveTest, StandardClippingWinsOverAStaleCompanion) {
+  auto snapshot = sampleSnapshot();
+  snapshot.metresPerRendererUnit = 0.001;
+  snapshot.clippingPlanes = std::vector<glm::dvec4>{{0.0, -1.0, 0.0, 12000.0}};
+  snapshot.presentation.emplace();
+  snapshot.presentation->sectionPlane = {.enabled = true, .normal = {0, -1, 0}, .offset = 12000.0f};
+  const auto path = directory / "changed.bcfv";
+  ASSERT_TRUE(bcf::SaveVisualizationInfo(snapshot, path));
+  std::string xml = bcf::ExportVisualizationInfo(snapshot);
+  const auto height = xml.find("<Z>12</Z>");
+  ASSERT_NE(height, std::string::npos);
+  xml.replace(height, std::string_view("<Z>12</Z>").size(), "<Z>15</Z>");
+  {
+    std::ofstream changed(path, std::ios::binary);
+    changed << xml;
+    ASSERT_TRUE(changed);
+  }
+  const auto independentlyChanged = bcf::LoadVisualizationInfo(path);
+  ASSERT_TRUE(independentlyChanged);
+  EXPECT_TRUE(independentlyChanged->standardMetricCoordinates);
+  EXPECT_FALSE(independentlyChanged->presentation);
+  ASSERT_TRUE(independentlyChanged->clippingPlanes);
+  ASSERT_EQ(independentlyChanged->clippingPlanes->size(), 1u);
+  EXPECT_DOUBLE_EQ(independentlyChanged->clippingPlanes->front().w, 15.0);
+}
+
+TEST_F(BcfProjectArchiveTest, RestoresPreviousCompanionIfVisualizationPublicationFails) {
+  auto snapshot = sampleSnapshot();
+  const auto path = directory / "protected.bcfv";
+  ASSERT_TRUE(bcf::SaveVisualizationInfo(snapshot, path));
+  const auto previousXml = directory / "previous.bcfv";
+  std::filesystem::rename(path, previousXml);
+  ASSERT_TRUE(std::filesystem::create_directory(path));
+  snapshot.label = "Should not replace the previous metadata";
+  EXPECT_FALSE(bcf::SaveVisualizationInfo(snapshot, path));
+  ASSERT_TRUE(std::filesystem::remove(path));
+  std::filesystem::rename(previousXml, path);
+  const auto restored = bcf::LoadVisualizationInfo(path);
+  ASSERT_TRUE(restored);
+  EXPECT_EQ(restored->label, sampleSnapshot().label);
 }

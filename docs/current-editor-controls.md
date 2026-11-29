@@ -218,11 +218,38 @@ and checks that failed. Select a result to frame both elements. In Forward and
 Deferred raster, the clash marker appears through scene geometry in Lit and in
 Overview's Lit tile. Use **Save BCF viewpoint** to share the selected pair and camera.
 
+In **Viewpoints**, use **Capture viewpoint** after setting the camera, selecting
+an IFC element, and positioning a cut. **Restore viewpoint** reapplies the
+projection, selected element, clipping, and BIM review settings. **Export
+current BCF** and **Export selected BCF** write a BCF 3.0 `.bcfv` plus a
+`.bcfv.container.xml` companion. Keep both files together to retain floor-plan
+style, cap and hatching settings, layer choices, and the BIM source fingerprint
+when reopening in this editor. A standard `.bcfv` on its own restores camera,
+selection, component visibility, and the represented cut.
+
+The standard file stores positions and orthographic view height in metres in
+the IFC model's local Z-up axes. Its clipping directions point toward the
+removed half-space. The editor supports a section plane, an axis-aligned box,
+and their intersection. An inverted box is available in the editor and must be
+changed to a representable cut before BCF export. For imports with undeclared
+length units, BCF exchange treats the source coordinate unit as a metre. The
+renderer import scale is removed when writing the standard view. [buildingSMART BCF 3.0 visualization format](https://github.com/buildingSMART/BCF-XML/blob/release_3_0/Documentation/README.md#clippingplanes-optional)
+
+Imported cameras use the editor's yaw and pitch controls. External viewers
+that resolve only IFC GUIDs may treat IFCX occurrences that share a GUID as
+one product for visibility.
+
+A viewpoint with a source fingerprint works with a byte-identical model at a
+different path, including its composed source layers. An incompatible revision
+is flagged before the view is applied. Use **Clear all BIM filters** to remove
+component visibility applied by a standard viewpoint.
+
 Under **Viewpoints → BCF Topics**, enter a `.bcfzip` path and choose **Load
 topic archive**. Pick an **Archived topic**, then choose a **Topic viewpoint**
 if the topic contains several views. **Restore archived topic viewpoint**
 applies the camera and resolves the referenced selection against the loaded
-model. To package topics together, mark each with **Include in archive export**
+model. The archive also carries the section and its editor companion when
+available. To package topics together, mark each with **Include in archive export**
 or use **Mark all for export**, enter the destination archive path, and choose
 **Export selected topics**.
 

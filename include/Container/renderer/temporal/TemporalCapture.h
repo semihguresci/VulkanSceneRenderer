@@ -186,6 +186,12 @@ struct CaptureBimFloorPlan {
   float opacity{};
   float lineWidth{};
 };
+struct CaptureBimViewpoint {
+  enum class Action { Capture, Restore, Export, Import };
+  Action action{};
+  std::string path;
+};
+
 struct CaptureBimAnnotations {
   struct Clash {
     std::array<uint32_t, 2> objects{};
@@ -281,7 +287,9 @@ struct CaptureEvent {
   std::optional<CaptureWireframe> wireframe;
   std::optional<CaptureEditorDiagnostics> editorDiagnostics;
   std::optional<glm::vec4> sectionPlane;
+  std::optional<bool> sectionPlaneEnabled;
   std::optional<CaptureBimBoxClip> bimBoxClip;
+  std::optional<CaptureBimViewpoint> bimViewpoint;
   std::optional<glm::vec3> areaLightPosition;
   std::optional<float> exposure;
   std::optional<glm::uvec2> resize;
@@ -696,6 +704,36 @@ public:
       }
       if (value.contains("bimBoxClip"))
         event.bimBoxClip = bimBoxClip(value.at("bimBoxClip"));
+      if (value.contains("sectionPlaneEnabled")) {
+        if (!value.at("sectionPlaneEnabled").is_boolean())
+          throw std::invalid_argument("Capture sectionPlaneEnabled must be a boolean");
+        event.sectionPlaneEnabled = value.at("sectionPlaneEnabled").get<bool>();
+        if (!*event.sectionPlaneEnabled && event.sectionPlane)
+          throw std::invalid_argument("Capture sectionPlane and disabled sectionPlaneEnabled conflict");
+      }
+      if (value.contains("bimViewpoint")) {
+        const auto &viewpoint = value.at("bimViewpoint");
+        nodeFields(viewpoint, {"action", "path"}, "bimViewpoint");
+        if (!viewpoint.contains("action") || !viewpoint.at("action").is_string())
+          throw std::invalid_argument("Capture bimViewpoint requires an action");
+        const std::string action = viewpoint.at("action").get<std::string>();
+        CaptureBimViewpoint request{};
+        using Action = CaptureBimViewpoint::Action;
+        if (action == "capture") request.action = Action::Capture;
+        else if (action == "restore") request.action = Action::Restore;
+        else if (action == "export") request.action = Action::Export;
+        else if (action == "import") request.action = Action::Import;
+        else throw std::invalid_argument("Capture bimViewpoint action requires capture, restore, export or import");
+        const bool needsPath = request.action == Action::Export || request.action == Action::Import;
+        if (needsPath) {
+          request.path = viewpoint.value("path", std::string{});
+          if (request.path.empty())
+            throw std::invalid_argument("Capture bimViewpoint export/import requires a path");
+        } else if (viewpoint.contains("path")) {
+          throw std::invalid_argument("Capture bimViewpoint capture/restore uses the in-memory snapshot");
+        }
+        event.bimViewpoint = std::move(request);
+      }
       if (value.contains("areaLightPosition"))
         event.areaLightPosition = vec3(value.at("areaLightPosition"));
       event.rayShadows = value.value("rayShadows", std::string{});

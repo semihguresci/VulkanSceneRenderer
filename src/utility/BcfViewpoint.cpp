@@ -3,18 +3,25 @@
 #include "Container/renderer/bim/BimCoordinationOverlay.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/utility/AtomicFile.h"
+#include "Container/utility/ContentFingerprint.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
+#include <chrono>
 #include <cmath>
+#include <concepts>
 #include <cstdlib>
 #include <cstdint>
 #include <fstream>
+#include <format>
 #include <iomanip>
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <locale>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -37,11 +44,14 @@ struct BcfArchiveTopicSource {
   struct Viewpoint {
     std::string xml;
     std::string canonicalXml;
+    std::string sidecar;
+    std::string canonicalSidecar;
   };
 
   std::shared_ptr<const BcfArchiveSource> archive;
   std::string folder;
   std::string markupXml;
+  std::string markupSidecar;
   std::string canonicalMarkupXml;
   std::vector<Viewpoint> viewpoints;
 };
@@ -49,6 +59,23 @@ struct BcfArchiveTopicSource {
 namespace {
 
 constexpr uint32_t kInvalidIndex = std::numeric_limits<uint32_t>::max();
+constexpr std::string_view kViewpointSidecarSuffix = ".container.xml";
+constexpr std::string_view kTopicSidecarName = "markup.bcf.container.xml";
+constexpr std::string_view kVersionXml =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<Version VersionId=\"3.0\"/>\n";
+
+struct ViewpointFiles {
+  std::string visualization;
+  std::string sidecar;
+};
+
+ViewpointFiles exportViewpointFiles(const ViewpointSnapshotState& snapshot,
+                                    const BcfViewpointMarkup& markup,
+                                    std::string_view standardGuid = {});
+std::optional<BcfVisualizationInfo> importViewpointFiles(
+    std::string_view visualization, std::string_view sidecar,
+    std::string_view topicGuid = {});
 
 std::string escapeXml(std::string_view value) {
   std::string escaped;
@@ -95,9 +122,11 @@ std::string unescapeXml(std::string value) {
   return value;
 }
 
-std::string scalar(float value) {
+template <std::floating_point Scalar>
+std::string scalar(Scalar value) {
   std::ostringstream stream;
-  stream << std::setprecision(9) << value;
+  stream.imbue(std::locale::classic());
+  stream << std::setprecision(std::numeric_limits<Scalar>::max_digits10) << value;
   return stream.str();
 }
 
@@ -151,9 +180,21 @@ glm::vec3 cameraUp(const glm::vec3& forward) {
   return glm::normalize(glm::cross(right, forward));
 }
 
-bool finiteVector(const glm::vec3& value) {
-  return std::isfinite(value.x) && std::isfinite(value.y) &&
-         std::isfinite(value.z);
+// IFC and BCF use Z-up local model coordinates. The renderer uses Y-up.
+glm::dvec3 toBcfAxes(const glm::dvec3& vector) {
+  return {vector.x, -vector.z, vector.y};
+}
+
+glm::dvec3 fromBcfAxes(const glm::dvec3& vector) {
+  return {vector.x, vector.z, -vector.y};
+}
+
+template <glm::length_t Length, std::floating_point Scalar>
+bool finiteVector(const glm::vec<Length, Scalar>& value) {
+  for (glm::length_t index = 0; index < Length; ++index) {
+    if (!std::isfinite(value[index])) return false;
+  }
+  return true;
 }
 
 bool nonDefaultVector(const glm::vec3& value) {
@@ -198,8 +239,9 @@ container::renderer::BimDisciplinePreset disciplinePresetFromString(
   return fallback;
 }
 
+template <std::floating_point Scalar>
 void writeVector(std::ostringstream& stream, std::string_view tag,
-                 const glm::vec3& value, int indent) {
+                 const glm::vec<3, Scalar>& value, int indent) {
   const std::string spaces(static_cast<size_t>(indent), ' ');
   stream << spaces << '<' << tag << ">\n";
   stream << spaces << "  <X>" << scalar(value.x) << "</X>\n";
@@ -252,8 +294,45 @@ void writeAttribute(std::ostringstream& stream, std::string_view name,
 }
 
 void writeAttribute(std::ostringstream& stream, std::string_view name,
+                    double value) {
+  writeAttribute(stream, name, scalar(value));
+}
+
+void writeAttribute(std::ostringstream& stream, std::string_view name,
                     uint32_t value) {
   writeAttribute(stream, name, scalar(value));
+}
+
+std::string textDigest(std::string_view text) {
+  return container::util::FingerprintContent(
+      {reinterpret_cast<const unsigned char*>(text.data()), text.size()}).digest;
+}
+
+bool isHexDigit(char digit) {
+  return (digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f');
+}
+
+bool isBcfUuid(std::string_view value) {
+  if (value.size() != 36) return false;
+  for (size_t i = 0; i < value.size(); ++i) {
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (value[i] != '-') return false;
+    } else if (!isHexDigit(value[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string bcfUuid(std::string_view preferred, std::string_view identity) {
+  const std::string normalized = lowerAscii(preferred);
+  if (isBcfUuid(normalized)) return normalized;
+  std::string hex = textDigest(identity).substr(0, 32);
+  // The UUIDv8 variant lets a stable content identity stand in for a missing ID.
+  hex[12] = '8';
+  hex[16] = '8';
+  for (const size_t index : {20, 16, 12, 8}) hex.insert(index, 1, '-');
+  return hex;
 }
 
 bool hasContainerMarkup(const BcfViewpointMarkup& markup) {
@@ -339,6 +418,8 @@ void writeFilter(std::ostringstream& stream, const BimFilterState& filter) {
   writeAttribute(stream, "LoadBearing", filter.loadBearing);
   writeAttribute(stream, "StatusEnabled", filter.statusFilterEnabled);
   writeAttribute(stream, "Status", filter.status);
+  writeAttribute(stream, "DrawBudgetEnabled", filter.drawBudgetEnabled);
+  writeAttribute(stream, "DrawBudgetMaxObjects", filter.drawBudgetMaxObjects);
   writeAttribute(stream, "IsolateSelection", filter.isolateSelection);
   writeAttribute(stream, "HideSelection", filter.hideSelection);
   stream << "/>\n";
@@ -354,6 +435,127 @@ void writePhaseTimeline(std::ostringstream& stream,
   writeAttribute(stream, "ShowDemolished", timeline.showDemolished);
   writeAttribute(stream, "GhostFuture", timeline.ghostFuture);
   stream << "/>\n";
+}
+
+bool isIfcGuid(std::string_view guid) {
+  return guid.size() == 22 && std::ranges::all_of(guid, [](char value) {
+    return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'Z') ||
+           (value >= 'a' && value <= 'z') || value == '_' || value == '$';
+  });
+}
+
+void writeComponent(std::ostringstream& stream, std::string_view guid,
+                    std::string_view sourceId, int indent, bool standard) {
+  if (standard && !isIfcGuid(guid)) {
+    if (sourceId.empty()) sourceId = guid;
+    guid = {};
+  }
+  if (guid.empty() && sourceId.empty()) return;
+  const std::string spaces(static_cast<size_t>(indent), ' ');
+  stream << spaces << "<Component";
+  writeOptionalAttribute(stream, "IfcGuid", guid);
+  if (standard && !sourceId.empty()) {
+    stream << ">\n";
+    writeTextElement(stream, "AuthoringToolId", sourceId, indent + 2);
+    stream << spaces << "</Component>\n";
+  } else {
+    writeOptionalAttribute(stream, "AuthoringToolId", sourceId);
+    stream << "/>\n";
+  }
+}
+
+void writeComponentVisibility(std::ostringstream& stream, std::string_view tag,
+                              const ViewpointComponentVisibility& visibility,
+                              int indent, bool standard) {
+  const std::string spaces(static_cast<size_t>(indent), ' ');
+  stream << spaces << '<' << tag;
+  writeAttribute(stream, "DefaultVisibility", visibility.defaultVisibility);
+  if (visibility.exceptions.empty()) {
+    stream << "/>\n";
+    return;
+  }
+  stream << ">\n" << spaces << "  <Exceptions>\n";
+  for (const auto& component : visibility.exceptions)
+    writeComponent(stream, component.guid, component.sourceId, indent + 4, standard);
+  stream << spaces << "  </Exceptions>\n" << spaces << "</" << tag << ">\n";
+}
+
+void writeVectorAttributes(std::ostringstream& stream, std::string_view name,
+                           const glm::vec3& value) {
+  const std::string prefix(name);
+  writeAttribute(stream, prefix + "X", value.x);
+  writeAttribute(stream, prefix + "Y", value.y);
+  writeAttribute(stream, prefix + "Z", value.z);
+}
+
+void writePresentation(std::ostringstream& stream,
+                       const ViewpointPresentationState& presentation) {
+  stream << "    <ViewpointPresentation>\n";
+  const auto& section = presentation.sectionPlane;
+  stream << "      <SectionPlane";
+  writeAttribute(stream, "Enabled", section.enabled);
+  writeVectorAttributes(stream, "Normal", section.normal);
+  writeAttribute(stream, "Offset", section.offset);
+  writeAttribute(stream, "GridVisible", section.visualPlaneVisible);
+  writeAttribute(stream, "GridEditable", section.visualPlaneEditable);
+  writeAttribute(stream, "GridSize", section.visualPlaneSize);
+  writeVectorAttributes(stream, "GridColor", section.visualPlaneColor);
+  writeAttribute(stream, "GridOpacity", section.visualPlaneOpacity);
+  writeAttribute(stream, "GridLineWidth", section.visualPlaneLineWidth);
+  stream << "/>\n";
+
+  const auto& box = presentation.boxClip;
+  stream << "      <BoxClip";
+  writeAttribute(stream, "Enabled", box.enabled);
+  writeAttribute(stream, "Invert", box.invert);
+  writeVectorAttributes(stream, "Min", box.min);
+  writeVectorAttributes(stream, "Max", box.max);
+  stream << "/>\n";
+
+  const auto& plan = presentation.floorPlan;
+  stream << "      <FloorPlan";
+  writeAttribute(stream, "Enabled", plan.enabled);
+  writeAttribute(stream, "DepthTest", plan.depthTest);
+  writeAttribute(stream, "SourceElevation",
+                 plan.elevationMode == BimFloorPlanElevationMode::SourceElevation);
+  writeVectorAttributes(stream, "Color", plan.color);
+  writeAttribute(stream, "Opacity", plan.opacity);
+  writeAttribute(stream, "LineWidth", plan.lineWidth);
+  stream << "/>\n";
+
+  const auto& cap = presentation.clipCapHatching;
+  stream << "      <ClipCapHatching";
+  writeAttribute(stream, "CapPreview", cap.capPreview);
+  writeAttribute(stream, "HatchingPreview", cap.hatchingPreview);
+  writeVectorAttributes(stream, "CapColor", cap.capColor);
+  writeAttribute(stream, "CapOpacity", cap.capOpacity);
+  writeAttribute(stream, "HatchSpacing", cap.hatchSpacing);
+  writeAttribute(stream, "HatchAngleDegrees", cap.hatchAngleDegrees);
+  writeAttribute(stream, "HatchLineWidth", cap.hatchLineWidth);
+  writeVectorAttributes(stream, "HatchColor", cap.hatchColor);
+  writeAttribute(stream, "PerMaterialCutStyles", cap.perMaterialCutStyles);
+  writeAttribute(stream, "ConcreteMaterialIndex", cap.concreteMaterialIndex);
+  writeAttribute(stream, "ConcreteHatchSpacing", cap.concreteHatchSpacing);
+  writeAttribute(stream, "GlassMaterialIndex", cap.glassMaterialIndex);
+  writeAttribute(stream, "GlassHatchSpacing", cap.glassHatchSpacing);
+  writeAttribute(stream, "SectionMarkersPreview", cap.sectionMarkersPreview);
+  writeVectorAttributes(stream, "SectionMarkerColor", cap.sectionMarkerColor);
+  writeAttribute(stream, "SectionMarkerLineWidth", cap.sectionMarkerLineWidth);
+  stream << "/>\n";
+
+  const auto& layers = presentation.layers;
+  stream << "      <Layers";
+  writeAttribute(stream, "PointCloudVisible", layers.pointCloudVisible);
+  writeAttribute(stream, "CurvesVisible", layers.curvesVisible);
+  writeAttribute(stream, "SpaceLayerVisible", layers.spaceLayerVisible);
+  writeAttribute(stream, "XrayLayerVisible", layers.xrayLayerVisible);
+  writeAttribute(stream, "ClashLayerVisible", layers.clashLayerVisible);
+  writeAttribute(stream, "MarkupLayerVisible", layers.markupLayerVisible);
+  stream << "/>\n";
+  if (presentation.componentVisibility)
+    writeComponentVisibility(stream, "EditorVisibility",
+                             *presentation.componentVisibility, 6, false);
+  stream << "    </ViewpointPresentation>\n";
 }
 
 std::optional<std::string_view> openTag(std::string_view xml,
@@ -511,6 +713,8 @@ void readFilter(std::string_view tag, BimFilterState& filter) {
   filter.loadBearing = stringAttribute(tag, "LoadBearing");
   filter.statusFilterEnabled = boolAttribute(tag, "StatusEnabled", false);
   filter.status = stringAttribute(tag, "Status");
+  filter.drawBudgetEnabled = boolAttribute(tag, "DrawBudgetEnabled", false);
+  filter.drawBudgetMaxObjects = uintAttribute(tag, "DrawBudgetMaxObjects", 0u);
   filter.isolateSelection = boolAttribute(tag, "IsolateSelection", false);
   filter.hideSelection = boolAttribute(tag, "HideSelection", false);
 }
@@ -732,26 +936,28 @@ void ensurePinGuids(BcfMarkup& markup) {
   }
 }
 
-std::optional<float> floatElement(std::string_view xml,
-                                  std::string_view tag) {
+std::optional<double> doubleElement(std::string_view xml,
+                                   std::string_view tag) {
   const auto body = tagBody(xml, tag);
   if (!body) {
     return std::nullopt;
   }
-  std::string text(*body);
-  char* end = nullptr;
-  const double parsed = std::strtod(text.c_str(), &end);
-  if (end == text.c_str() || end == nullptr || !std::isfinite(parsed) ||
-      std::abs(parsed) > std::numeric_limits<float>::max()) {
+  const std::string text = trim(*body);
+  const char* begin = text.data() + (text.starts_with('+') ? 1 : 0);
+  const char* end = text.data() + text.size();
+  double value = 0.0;
+  const auto result = std::from_chars(begin, end, value);
+  if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(value))
     return std::nullopt;
-  }
-  while (*end != '\0') {
-    if (std::isspace(static_cast<unsigned char>(*end)) == 0) {
-      return std::nullopt;
-    }
-    ++end;
-  }
-  return static_cast<float>(parsed);
+  return value;
+}
+
+std::optional<float> floatElement(std::string_view xml,
+                                  std::string_view tag) {
+  const auto value = doubleElement(xml, tag);
+  if (!value || std::abs(*value) > std::numeric_limits<float>::max())
+    return std::nullopt;
+  return static_cast<float>(*value);
 }
 
 std::optional<glm::vec3> vectorElement(std::string_view xml,
@@ -769,6 +975,17 @@ std::optional<glm::vec3> vectorElement(std::string_view xml,
   return glm::vec3{*x, *y, *z};
 }
 
+std::optional<glm::dvec3> doubleVectorElement(std::string_view xml,
+                                              std::string_view tag) {
+  const auto body = tagBody(xml, tag);
+  if (!body) return std::nullopt;
+  const auto x = doubleElement(*body, "X");
+  const auto y = doubleElement(*body, "Y");
+  const auto z = doubleElement(*body, "Z");
+  if (!x || !y || !z) return std::nullopt;
+  return glm::dvec3{*x, *y, *z};
+}
+
 bool readStandardCamera(std::string_view xml, ViewpointSnapshotState& snapshot) {
   ViewpointProjectionState projection{};
   auto cameraBody = tagBody(xml, "PerspectiveCamera");
@@ -780,12 +997,12 @@ bool readStandardCamera(std::string_view xml, ViewpointSnapshotState& snapshot) 
     return false;
   }
   const auto position = vectorElement(*cameraBody, "CameraViewPoint");
-  const auto direction = vectorElement(*cameraBody, "CameraDirection");
+  const auto direction = doubleVectorElement(*cameraBody, "CameraDirection");
   if (!position || !direction) {
     return false;
   }
 
-  const float directionLength = glm::length(*direction);
+  const double directionLength = std::hypot(direction->x, direction->y, direction->z);
   if (!std::isfinite(directionLength) || directionLength <= 1.0e-6f) {
     return false;
   }
@@ -812,15 +1029,32 @@ bool readStandardCamera(std::string_view xml, ViewpointSnapshotState& snapshot) 
   }
 
   TransformControls& camera = snapshot.camera;
-  const glm::vec3 forward = *direction / directionLength;
-  camera.position = *position;
+  const glm::dvec3 forward = fromBcfAxes(*direction / directionLength);
+  glm::dvec3 heading = forward;
+  if (std::hypot(forward.x, forward.z) <= 1.0e-6) {
+    if (const auto up = doubleVectorElement(*cameraBody, "CameraUpVector"))
+      heading = -std::copysign(1.0, forward.y) * fromBcfAxes(*up);
+  }
+  camera.position = glm::vec3(fromBcfAxes(*position));
   camera.rotationDegrees.x =
-      glm::degrees(std::asin(std::clamp(forward.y, -1.0f, 1.0f)));
-  camera.rotationDegrees.y = glm::degrees(std::atan2(-forward.z, forward.x));
+      static_cast<float>(glm::degrees(std::asin(std::clamp(forward.y, -1.0, 1.0))));
+  camera.rotationDegrees.y =
+      static_cast<float>(glm::degrees(std::atan2(-heading.z, heading.x)));
   camera.rotationDegrees.z = 0.0f;
   camera.scale = {1.0f, 1.0f, 1.0f};
   snapshot.projection = projection;
+  snapshot.standardMetricCoordinates = true;
   return true;
+}
+
+ViewpointBimComponent readComponent(const XmlElementView& component) {
+  ViewpointBimComponent identity;
+  identity.guid = firstStringAttribute(component.tag, {"IfcGuid", "ifcGuid"});
+  identity.sourceId = stringAttribute(component.tag, "AuthoringToolId");
+  if (identity.sourceId.empty()) {
+    identity.sourceId = stringElement(component.body, "AuthoringToolId");
+  }
+  return identity;
 }
 
 void readStandardComponentSelection(std::string_view xml,
@@ -830,18 +1064,7 @@ void readStandardComponentSelection(std::string_view xml,
     return;
   }
   for (const auto& component : elements(*selection, "Component")) {
-    ViewpointBimComponent identity;
-    identity.guid = firstStringAttribute(component.tag, {"IfcGuid", "ifcGuid"});
-    identity.sourceId = stringAttribute(component.tag, "AuthoringToolId");
-    if (identity.sourceId.empty()) {
-      identity.sourceId = stringElement(component.body, "AuthoringToolId");
-    }
-    if (identity.sourceId.empty()) {
-      identity.sourceId = stringAttribute(component.tag, "OriginatingSystem");
-    }
-    if (identity.sourceId.empty()) {
-      identity.sourceId = stringElement(component.body, "OriginatingSystem");
-    }
+    ViewpointBimComponent identity = readComponent(component);
     if (identity.guid.empty() && identity.sourceId.empty()) continue;
     if (snapshot.selectedBimGuid.empty() && snapshot.selectedBimSourceId.empty()) {
       snapshot.selectedBimGuid = std::move(identity.guid);
@@ -850,6 +1073,243 @@ void readStandardComponentSelection(std::string_view xml,
       snapshot.additionalBimSelections.push_back(std::move(identity));
     }
   }
+}
+
+std::optional<ViewpointComponentVisibility> readComponentVisibility(
+    std::string_view xml, std::string_view name) {
+  const auto tag = openTag(xml, name);
+  if (!tag) return std::nullopt;
+  ViewpointComponentVisibility visibility{
+      .defaultVisibility = boolAttribute(*tag, "DefaultVisibility", false)};
+  if (const auto body = tagBody(xml, name)) {
+    if (const auto exceptions = tagBody(*body, "Exceptions")) {
+      for (const auto& element : elements(*exceptions, "Component")) {
+        auto component = readComponent(element);
+        if (!component.guid.empty() || !component.sourceId.empty())
+          visibility.exceptions.push_back(std::move(component));
+      }
+    }
+  }
+  return visibility;
+}
+
+bool readClippingPlanes(std::string_view xml, ViewpointSnapshotState& snapshot) {
+  snapshot.clippingPlanes.emplace();
+  const auto body = tagBody(xml, "ClippingPlanes");
+  if (!body) {
+    const auto tag = openTag(xml, "ClippingPlanes");
+    return !tag || tag->ends_with("/>");
+  }
+  for (const auto& plane : elements(*body, "ClippingPlane")) {
+    const auto location = doubleVectorElement(plane.body, "Location");
+    const auto direction = doubleVectorElement(plane.body, "Direction");
+    if (!location || !direction) return false;
+    const double length = std::hypot(direction->x, direction->y, direction->z);
+    if (!std::isfinite(length) || length <= 0.0) return false;
+    // BCF's direction enters the clipped half-space. Vulkan keeps the side
+    // where the inward plane equation is positive.
+    const glm::dvec3 inward = -fromBcfAxes(*direction) / length;
+    const double offset = -glm::dot(inward, fromBcfAxes(*location));
+    if (!std::isfinite(offset)) return false;
+    snapshot.clippingPlanes->emplace_back(inward, offset);
+  }
+  return true;
+}
+
+glm::vec3 readVectorAttributes(std::string_view tag, std::string_view name,
+                              glm::vec3 fallback) {
+  const std::string prefix(name);
+  return {floatAttribute(tag, prefix + "X", fallback.x),
+          floatAttribute(tag, prefix + "Y", fallback.y),
+          floatAttribute(tag, prefix + "Z", fallback.z)};
+}
+
+ViewpointPresentationState readPresentation(std::string_view xml) {
+  ViewpointPresentationState presentation;
+  if (const auto tag = openTag(xml, "SectionPlane")) {
+    auto& section = presentation.sectionPlane;
+    section.enabled = boolAttribute(*tag, "Enabled", section.enabled);
+    section.normal = readVectorAttributes(*tag, "Normal", section.normal);
+    section.offset = floatAttribute(*tag, "Offset", section.offset);
+    section.visualPlaneVisible = boolAttribute(*tag, "GridVisible", section.visualPlaneVisible);
+    section.visualPlaneEditable = boolAttribute(*tag, "GridEditable", section.visualPlaneEditable);
+    section.visualPlaneSize = floatAttribute(*tag, "GridSize", section.visualPlaneSize);
+    section.visualPlaneColor = readVectorAttributes(*tag, "GridColor", section.visualPlaneColor);
+    section.visualPlaneOpacity = floatAttribute(*tag, "GridOpacity", section.visualPlaneOpacity);
+    section.visualPlaneLineWidth = floatAttribute(*tag, "GridLineWidth", section.visualPlaneLineWidth);
+  }
+  if (const auto tag = openTag(xml, "BoxClip")) {
+    auto& box = presentation.boxClip;
+    box.enabled = boolAttribute(*tag, "Enabled", box.enabled);
+    box.invert = boolAttribute(*tag, "Invert", box.invert);
+    box.min = readVectorAttributes(*tag, "Min", box.min);
+    box.max = readVectorAttributes(*tag, "Max", box.max);
+  }
+  if (const auto tag = openTag(xml, "FloorPlan")) {
+    auto& plan = presentation.floorPlan;
+    plan.enabled = boolAttribute(*tag, "Enabled", plan.enabled);
+    plan.depthTest = boolAttribute(*tag, "DepthTest", plan.depthTest);
+    plan.elevationMode = boolAttribute(*tag, "SourceElevation", false)
+                             ? BimFloorPlanElevationMode::SourceElevation
+                             : BimFloorPlanElevationMode::ProjectedGround;
+    plan.color = readVectorAttributes(*tag, "Color", plan.color);
+    plan.opacity = floatAttribute(*tag, "Opacity", plan.opacity);
+    plan.lineWidth = floatAttribute(*tag, "LineWidth", plan.lineWidth);
+  }
+  if (const auto tag = openTag(xml, "ClipCapHatching")) {
+    auto& cap = presentation.clipCapHatching;
+    cap.capPreview = boolAttribute(*tag, "CapPreview", cap.capPreview);
+    cap.hatchingPreview = boolAttribute(*tag, "HatchingPreview", cap.hatchingPreview);
+    cap.capColor = readVectorAttributes(*tag, "CapColor", cap.capColor);
+    cap.capOpacity = floatAttribute(*tag, "CapOpacity", cap.capOpacity);
+    cap.hatchSpacing = floatAttribute(*tag, "HatchSpacing", cap.hatchSpacing);
+    cap.hatchAngleDegrees = floatAttribute(*tag, "HatchAngleDegrees", cap.hatchAngleDegrees);
+    cap.hatchLineWidth = floatAttribute(*tag, "HatchLineWidth", cap.hatchLineWidth);
+    cap.hatchColor = readVectorAttributes(*tag, "HatchColor", cap.hatchColor);
+    cap.perMaterialCutStyles = boolAttribute(*tag, "PerMaterialCutStyles", cap.perMaterialCutStyles);
+    cap.concreteMaterialIndex = uintAttribute(*tag, "ConcreteMaterialIndex", cap.concreteMaterialIndex);
+    cap.concreteHatchSpacing = floatAttribute(*tag, "ConcreteHatchSpacing", cap.concreteHatchSpacing);
+    cap.glassMaterialIndex = uintAttribute(*tag, "GlassMaterialIndex", cap.glassMaterialIndex);
+    cap.glassHatchSpacing = floatAttribute(*tag, "GlassHatchSpacing", cap.glassHatchSpacing);
+    cap.sectionMarkersPreview = boolAttribute(*tag, "SectionMarkersPreview", cap.sectionMarkersPreview);
+    cap.sectionMarkerColor = readVectorAttributes(*tag, "SectionMarkerColor", cap.sectionMarkerColor);
+    cap.sectionMarkerLineWidth = floatAttribute(*tag, "SectionMarkerLineWidth", cap.sectionMarkerLineWidth);
+  }
+  if (const auto tag = openTag(xml, "Layers")) {
+    auto& layers = presentation.layers;
+    layers.pointCloudVisible = boolAttribute(*tag, "PointCloudVisible", layers.pointCloudVisible);
+    layers.curvesVisible = boolAttribute(*tag, "CurvesVisible", layers.curvesVisible);
+    layers.spaceLayerVisible = boolAttribute(*tag, "SpaceLayerVisible", layers.spaceLayerVisible);
+    layers.xrayLayerVisible = boolAttribute(*tag, "XrayLayerVisible", layers.xrayLayerVisible);
+    layers.clashLayerVisible = boolAttribute(*tag, "ClashLayerVisible", layers.clashLayerVisible);
+    layers.markupLayerVisible = boolAttribute(*tag, "MarkupLayerVisible", layers.markupLayerVisible);
+  }
+  presentation.componentVisibility = readComponentVisibility(xml, "EditorVisibility");
+  return presentation;
+}
+
+void writeNativeSnapshot(std::ostringstream& stream,
+                         const ViewpointSnapshotState& snapshot) {
+  stream << "  <ContainerSnapshot";
+  writeAttribute(stream, "StandardMetricCoordinates", snapshot.standardMetricCoordinates);
+  writeAttribute(stream, "MetresPerRendererUnit", snapshot.metresPerRendererUnit);
+  writeAttribute(stream, "HasClippingPlanes", snapshot.clippingPlanes.has_value());
+  stream << ">\n";
+  stream << "    <Label Value=\"" << escapeXml(snapshot.label) << "\"/>\n";
+  stream << "    <Camera";
+  writeVectorAttributes(stream, "Position", snapshot.camera.position);
+  writeVectorAttributes(stream, "Rotation", snapshot.camera.rotationDegrees);
+  writeVectorAttributes(stream, "Scale", snapshot.camera.scale);
+  stream << "/>\n";
+  if (snapshot.projection) {
+    const auto& projection = *snapshot.projection;
+    stream << "    <Projection";
+    writeAttribute(stream, "Orthographic", projection.orthographic);
+    writeAttribute(stream, "VerticalFieldOfView", projection.verticalFieldOfViewDegrees);
+    writeAttribute(stream, "OrthographicViewHeight", projection.orthographicViewHeight);
+    writeAttribute(stream, "AspectRatio", projection.aspectRatio);
+    stream << "/>\n";
+  }
+  stream << "    <SelectionState";
+  writeAttribute(stream, "MeshNode", snapshot.selectedMeshNode);
+  writeAttribute(stream, "BimObjectIndex", snapshot.selectedBimObjectIndex);
+  writeAttribute(stream, "BimGuid", snapshot.selectedBimGuid);
+  writeAttribute(stream, "BimType", snapshot.selectedBimType);
+  writeAttribute(stream, "BimSourceId", snapshot.selectedBimSourceId);
+  writeAttribute(stream, "BimModelPath", snapshot.bimModelPath);
+  stream << "/>\n";
+  stream << "    <AdditionalBimSelections>\n";
+  for (const auto& component : snapshot.additionalBimSelections)
+    writeComponent(stream, component.guid, component.sourceId, 6, false);
+  stream << "    </AdditionalBimSelections>\n";
+  for (const auto& proof : snapshot.bimModelSourceFingerprints) {
+    stream << "    <BimModelSource";
+    writeAttribute(stream, "Sha256", proof.digest);
+    writeAttribute(stream, "ByteSize", std::to_string(proof.byteSize));
+    stream << "/>\n";
+  }
+  if (snapshot.presentation) writePresentation(stream, *snapshot.presentation);
+  writeFilter(stream, snapshot.bimFilter);
+  writePhaseTimeline(stream, snapshot.phaseTimeline);
+  stream << "  </ContainerSnapshot>\n";
+}
+
+std::optional<double> doubleAttribute(std::string_view tag, std::string_view name) {
+  const auto text = attribute(tag, name);
+  if (!text || text->empty()) return std::nullopt;
+  double value = 0.0;
+  const auto end = text->data() + text->size();
+  const auto result = std::from_chars(text->data(), end, value);
+  if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(value))
+    return std::nullopt;
+  return value;
+}
+
+bool readNativeSnapshot(std::string_view body, std::string_view metadataTag,
+                        ViewpointSnapshotState& snapshot, bool sidecar) {
+  const double scale = doubleAttribute(metadataTag, "MetresPerRendererUnit").value_or(1.0);
+  if (scale <= 0.0) return false;
+  snapshot.metresPerRendererUnit = scale;
+  snapshot.standardMetricCoordinates = boolAttribute(metadataTag, "StandardMetricCoordinates", false);
+  if (sidecar && !boolAttribute(metadataTag, "HasClippingPlanes", false)) {
+    snapshot.clippingPlanes.reset();
+  } else if (snapshot.clippingPlanes && !snapshot.standardMetricCoordinates) {
+    for (auto& plane : *snapshot.clippingPlanes) {
+      plane.w /= scale;
+      if (!std::isfinite(plane.w)) return false;
+    }
+  }
+  if (const auto tag = openTag(body, "Label"))
+    snapshot.label = stringAttribute(*tag, "Value");
+  const auto cameraTag = openTag(body, "Camera");
+  if (!cameraTag) return false;
+  snapshot.camera.position = readVectorAttributes(*cameraTag, "Position", glm::vec3(0.0f));
+  snapshot.camera.rotationDegrees = readVectorAttributes(*cameraTag, "Rotation", glm::vec3(0.0f));
+  snapshot.camera.scale = readVectorAttributes(*cameraTag, "Scale", glm::vec3(1.0f));
+  snapshot.projection.reset();
+  if (const auto tag = openTag(body, "Projection")) {
+    ViewpointProjectionState projection{};
+    projection.orthographic = boolAttribute(*tag, "Orthographic", projection.orthographic);
+    projection.verticalFieldOfViewDegrees = floatAttribute(
+        *tag, "VerticalFieldOfView", projection.verticalFieldOfViewDegrees);
+    projection.orthographicViewHeight = floatAttribute(
+        *tag, "OrthographicViewHeight", projection.orthographicViewHeight);
+    projection.aspectRatio = floatAttribute(*tag, "AspectRatio", projection.aspectRatio);
+    if (projection.verticalFieldOfViewDegrees <= 0.0f ||
+        projection.verticalFieldOfViewDegrees >= 180.0f ||
+        projection.orthographicViewHeight <= 0.0f || projection.aspectRatio <= 0.0f)
+      return false;
+    snapshot.projection = projection;
+  }
+  if (const auto tag = openTag(body, "SelectionState")) {
+    snapshot.selectedMeshNode = uintAttribute(*tag, "MeshNode", kInvalidIndex);
+    snapshot.selectedBimObjectIndex = uintAttribute(*tag, "BimObjectIndex", kInvalidIndex);
+    snapshot.selectedBimGuid = stringAttribute(*tag, "BimGuid");
+    snapshot.selectedBimType = stringAttribute(*tag, "BimType");
+    snapshot.selectedBimSourceId = stringAttribute(*tag, "BimSourceId");
+    snapshot.bimModelPath = stringAttribute(*tag, "BimModelPath");
+  }
+  if (const auto selections = tagBody(body, "AdditionalBimSelections")) {
+    snapshot.additionalBimSelections.clear();
+    for (const auto& component : elements(*selections, "Component"))
+      snapshot.additionalBimSelections.push_back(readComponent(component));
+  }
+  for (const auto& element : elements(body, "BimModelSource")) {
+    auto hash = stringAttribute(element.tag, "Sha256");
+    const auto size = stringAttribute(element.tag, "ByteSize");
+    if (hash.size() != 64 || !std::ranges::all_of(hash, isHexDigit) || size.empty())
+      return false;
+    uint64_t byteSize = 0;
+    const auto end = size.data() + size.size();
+    const auto result = std::from_chars(size.data(), end, byteSize);
+    if (result.ec != std::errc{} || result.ptr != end) return false;
+    snapshot.bimModelSourceFingerprints.push_back({std::move(hash), byteSize});
+  }
+  if (const auto presentation = tagBody(body, "ViewpointPresentation"))
+    snapshot.presentation = readPresentation(*presentation);
+  if (const auto tag = openTag(body, "BimFilter")) readFilter(*tag, snapshot.bimFilter);
+  if (const auto tag = openTag(body, "PhaseTimeline")) readPhaseTimeline(*tag, snapshot.phaseTimeline);
+  return true;
 }
 
 std::optional<std::string> readTextFile(const std::filesystem::path& path) {
@@ -863,22 +1323,6 @@ std::optional<std::string> readTextFile(const std::filesystem::path& path) {
   } catch (const std::ios_base::failure&) {
     return std::nullopt;
   }
-}
-
-bool writeTextFile(const std::filesystem::path& path, std::string_view text) {
-  if (path.has_parent_path()) {
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    if (ec) {
-      return false;
-    }
-  }
-  std::ofstream file(path, std::ios::binary);
-  if (!file) {
-    return false;
-  }
-  file << text;
-  return static_cast<bool>(file);
 }
 
 bool safeRelativePath(const std::filesystem::path& path) {
@@ -967,19 +1411,7 @@ std::string archiveEntryKey(std::string_view name) {
 }
 
 std::string archiveTopicFolderName(std::string_view topicGuid) {
-  std::string folder;
-  folder.reserve(topicGuid.empty() ? 5u : topicGuid.size());
-  for (const unsigned char c : topicGuid) {
-    if (std::isalnum(c) != 0 || c == '-' || c == '_' || c == '.') {
-      folder.push_back(static_cast<char>(c));
-    } else {
-      folder.push_back('_');
-    }
-  }
-  if (folder.empty() || folder == "." || folder == "..") {
-    return "topic";
-  }
-  return folder;
+  return bcfUuid(topicGuid, "topic:" + std::string(topicGuid));
 }
 
 std::string archiveJoin(std::string_view folder, std::string_view relativePath) {
@@ -1018,6 +1450,105 @@ BcfMarkup normalizedTopicMarkup(const BcfTopicFolder& topic, bool project) {
   return markup;
 }
 
+struct StandardTopicMarkup {
+  std::string xml;
+  std::vector<std::string> viewpointGuids;
+};
+
+std::string standardViewpointGuid(const BcfMarkup& markup, size_t index) {
+  const std::string& guid = markup.viewpoints[index].guid;
+  return bcfUuid(guid, archiveTopicFolderName(markup.topic.guid) +
+                          "/viewpoint/" + std::to_string(index) + "/" + guid);
+}
+
+StandardTopicMarkup exportStandardMarkup(const BcfMarkup& markup) {
+  const std::string topicGuid = archiveTopicFolderName(markup.topic.guid);
+  const std::string creationDate = markup.topic.creationDate.empty()
+      ? std::format("{:%FT%TZ}", std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()))
+      : markup.topic.creationDate;
+  const std::string creationAuthor = trim(markup.topic.creationAuthor).empty()
+      ? "Container" : markup.topic.creationAuthor;
+  StandardTopicMarkup result;
+  result.viewpointGuids.reserve(markup.viewpoints.size());
+  std::unordered_map<std::string, std::string_view> viewpointIds;
+  for (size_t i = 0; i < markup.viewpoints.size(); ++i) {
+    const auto& viewpoint = markup.viewpoints[i];
+    result.viewpointGuids.push_back(standardViewpointGuid(markup, i));
+    if (!viewpoint.guid.empty()) viewpointIds.try_emplace(viewpoint.guid, result.viewpointGuids.back());
+  }
+
+  std::ostringstream stream;
+  stream << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Markup>\n  <Topic";
+  writeAttribute(stream, "Guid", topicGuid);
+  writeAttribute(stream, "TopicType", trim(markup.topic.type).empty() ? "Issue" : markup.topic.type);
+  writeAttribute(stream, "TopicStatus", trim(markup.topic.status).empty() ? "Open" : markup.topic.status);
+  stream << ">\n";
+  writeTextElement(stream, "Title", trim(markup.topic.title).empty() ? "BIM issue" : markup.topic.title, 4);
+  if (!trim(markup.topic.priority).empty()) writeTextElement(stream, "Priority", markup.topic.priority, 4);
+  if (std::ranges::any_of(markup.topic.labels, [](const auto& value) { return !trim(value).empty(); })) {
+    stream << "    <Labels>\n";
+    for (const auto& label : markup.topic.labels) {
+      if (!trim(label).empty()) writeTextElement(stream, "Label", label, 6);
+    }
+    stream << "    </Labels>\n";
+  }
+  writeTextElement(stream, "CreationDate", creationDate, 4);
+  writeTextElement(stream, "CreationAuthor", creationAuthor, 4);
+  if (!markup.comments.empty()) {
+    stream << "    <Comments>\n";
+    for (size_t i = 0; i < markup.comments.size(); ++i) {
+      const auto& comment = markup.comments[i];
+      stream << "      <Comment";
+      writeAttribute(stream, "Guid", bcfUuid(comment.guid,
+          topicGuid + "/comment/" + std::to_string(i) + "/" + comment.guid));
+      stream << ">\n";
+      writeTextElement(stream, "Date", comment.date.empty() ? creationDate : comment.date, 8);
+      writeTextElement(stream, "Author", trim(comment.author).empty() ? creationAuthor : comment.author, 8);
+      if (!trim(comment.text).empty()) writeTextElement(stream, "Comment", comment.text, 8);
+      if (const auto viewpoint = viewpointIds.find(comment.viewpointGuid); viewpoint != viewpointIds.end()) {
+        stream << "        <Viewpoint";
+        writeAttribute(stream, "Guid", viewpoint->second);
+        stream << "/>\n";
+      }
+      stream << "      </Comment>\n";
+    }
+    stream << "    </Comments>\n";
+  }
+  if (!markup.viewpoints.empty()) {
+    stream << "    <Viewpoints>\n";
+    for (size_t i = 0; i < markup.viewpoints.size(); ++i) {
+      const auto& viewpoint = markup.viewpoints[i];
+      stream << "      <ViewPoint";
+      writeAttribute(stream, "Guid", result.viewpointGuids[i]);
+      stream << ">\n";
+      if (!viewpoint.viewpointFile.empty()) writeTextElement(stream, "Viewpoint", viewpoint.viewpointFile, 8);
+      if (!viewpoint.snapshotFile.empty()) writeTextElement(stream, "Snapshot", viewpoint.snapshotFile, 8);
+      stream << "      </ViewPoint>\n";
+    }
+    stream << "    </Viewpoints>\n";
+  }
+  stream << "  </Topic>\n</Markup>\n";
+  result.xml = std::move(stream).str();
+  return result;
+}
+
+std::string exportTopicSidecar(std::string_view standard, const BcfMarkup& native) {
+  const std::string legacyMarkup = ExportMarkup(native);
+  const size_t root = legacyMarkup.find("<Markup>");
+  return "<ContainerTopic Version=\"1\" MarkupSha256=\"" + textDigest(standard) +
+         "\">\n" + legacyMarkup.substr(root) + "</ContainerTopic>\n";
+}
+
+std::optional<BcfMarkup> importTopicMarkup(std::string_view standard, std::string_view sidecar) {
+  if (const auto tag = openTag(sidecar, "ContainerTopic")) {
+    if (stringAttribute(*tag, "Version") == "1" &&
+        stringAttribute(*tag, "MarkupSha256") == textDigest(standard)) {
+      if (auto native = ImportMarkup(sidecar)) return native;
+    }
+  }
+  return ImportMarkup(standard);
+}
+
 void archiveError(std::string* error, std::string message) {
   if (error) {
     *error = std::move(message);
@@ -1041,6 +1572,7 @@ bool writeArchiveTopic(mz_zip_archive& zip, const BcfTopicFolder& topic,
   const std::string markupName = archiveJoin(folder, "markup.bcf");
   std::unordered_map<std::string, std::optional<std::string_view>> files;
   files.emplace("markup.bcf", std::nullopt);
+  files.emplace(kTopicSidecarName, std::nullopt);
   for (size_t i = 0; i < markup.viewpoints.size(); ++i) {
     BcfViewpointMarkup& viewpoint = markup.viewpoints[i];
     const BcfTopicViewpoint* entry =
@@ -1060,17 +1592,35 @@ bool writeArchiveTopic(mz_zip_archive& zip, const BcfTopicFolder& topic,
                                   *relativePath + "'.");
           return false;
         }
-        const std::string generated =
-            ExportVisualizationInfo(*entry->snapshot, viewpoint);
-        std::string_view data = generated;
-        if (topic.archiveSource && i < topic.archiveSource->viewpoints.size()) {
+        const auto generated = preserveSourceMarkup
+            ? exportViewpointFiles(*entry->snapshot, viewpoint)
+            : exportViewpointFiles(*entry->snapshot, viewpoint, standardViewpointGuid(markup, i));
+        std::string_view data = generated.visualization;
+        std::string_view sidecar = generated.sidecar;
+        if (preserveSourceMarkup && i < topic.archiveSource->viewpoints.size()) {
           const auto& source = topic.archiveSource->viewpoints[i];
-          if (source.canonicalXml == generated) {
+          if (source.canonicalXml == generated.visualization &&
+              source.canonicalSidecar == generated.sidecar) {
             data = source.xml;
+            sidecar = source.sidecar;
           }
+        }
+        if (data.empty()) {
+          archiveError(error, markupName + ": cannot represent the viewpoint in '" +
+                                  *relativePath + "'.");
+          return false;
         }
         if (!addArchiveEntry(zip, archiveJoin(folder, *relativePath), data, error)) {
           return false;
+        }
+        if (!sidecar.empty()) {
+          const std::string sidecarPath = *relativePath + std::string(kViewpointSidecarSuffix);
+          if (!files.try_emplace(archiveEntryKey(sidecarPath)).second) {
+            archiveError(error, markupName + ": duplicate archive entry '" + sidecarPath + "'.");
+            return false;
+          }
+          if (!addArchiveEntry(zip, archiveJoin(folder, sidecarPath), sidecar, error))
+            return false;
         }
       } else if (project) {
         archiveError(error, markupName + ": missing viewpoint data for '" +
@@ -1114,9 +1664,16 @@ bool writeArchiveTopic(mz_zip_archive& zip, const BcfTopicFolder& topic,
     }
   }
 
-  const std::string markupXml =
-      preserveSourceMarkup ? topic.archiveSource->markupXml : ExportMarkup(markup);
-  return addArchiveEntry(zip, markupName, markupXml, error);
+  if (preserveSourceMarkup) {
+    return addArchiveEntry(zip, markupName, topic.archiveSource->markupXml, error) &&
+           (topic.archiveSource->markupSidecar.empty() ||
+            addArchiveEntry(zip, archiveJoin(folder, kTopicSidecarName),
+                            topic.archiveSource->markupSidecar, error));
+  }
+  const auto standard = exportStandardMarkup(markup);
+  return addArchiveEntry(zip, markupName, standard.xml, error) &&
+         addArchiveEntry(zip, archiveJoin(folder, kTopicSidecarName),
+                         exportTopicSidecar(standard.xml, markup), error);
 }
 
 std::optional<std::string> extractArchiveText(mz_zip_archive& zip,
@@ -1217,8 +1774,8 @@ bool archiveTopicIsUnchanged(const BcfTopicFolder& topic) {
     const auto& viewpoint = topic.viewpoints[i];
     const auto& original = source->viewpoints[i];
     if (viewpoint.snapshot) {
-      if (ExportVisualizationInfo(*viewpoint.snapshot, markup.viewpoints[i]) !=
-          original.canonicalXml) {
+      const auto files = exportViewpointFiles(*viewpoint.snapshot, markup.viewpoints[i]);
+      if (files.visualization != original.canonicalXml || files.sidecar != original.canonicalSidecar) {
         return false;
       }
     } else if (!original.xml.empty()) {
@@ -1263,7 +1820,13 @@ std::optional<BcfTopicFolder> readArchiveTopic(
     std::string* error) {
   auto markupText =
       extractArchiveText(zip, index.files.at(archiveEntryKey(markupName)));
-  auto markup = markupText ? ImportMarkup(*markupText) : std::nullopt;
+  std::optional<std::string> markupSidecar;
+  const std::string markupSidecarName = archiveJoin(archiveParentFolder(markupName), kTopicSidecarName);
+  if (const auto file = index.files.find(archiveEntryKey(markupSidecarName)); file != index.files.end())
+    markupSidecar = extractArchiveText(zip, file->second);
+  auto markup = markupText
+      ? importTopicMarkup(*markupText, markupSidecar ? *markupSidecar : std::string_view{})
+      : std::nullopt;
   if (!markup) {
     archiveError(error, markupName + ": cannot read BCF topic markup.");
     return std::nullopt;
@@ -1277,6 +1840,7 @@ std::optional<BcfTopicFolder> readArchiveTopic(
     source->folder = archiveParentFolder(markupName);
     if (archive) {
       source->markupXml = std::move(*markupText);
+      source->markupSidecar = markupSidecar ? std::move(*markupSidecar) : std::string{};
     }
     source->viewpoints.resize(markup->viewpoints.size());
   }
@@ -1288,20 +1852,29 @@ std::optional<BcfTopicFolder> readArchiveTopic(
       auto text = readArchiveReference(
           zip, index, markupName, viewpoint.viewpointFile, "viewpoint", error);
       if (text) {
-        entry.snapshot = ImportVisualizationInfo(*text);
+        std::optional<std::string> sidecar;
+        if (const auto relativePath = archiveRelativePath(viewpoint.viewpointFile)) {
+          const std::string name = archiveJoin(archiveParentFolder(markupName),
+              *relativePath + std::string(kViewpointSidecarSuffix));
+          if (const auto file = index.files.find(archiveEntryKey(name)); file != index.files.end())
+            sidecar = extractArchiveText(zip, file->second);
+        }
+        if (auto imported = importViewpointFiles(*text, sidecar ? *sidecar : std::string_view{},
+                                                 topic.markup.topic.guid)) {
+          entry.snapshot = std::move(imported->snapshot);
+          entry.markup = mergedViewpointMarkup(viewpoint, imported->markup,
+                                               topic.viewpoints.size());
+          entry.markup.snapshotFile = viewpoint.snapshotFile;
+        }
         if (project && !entry.snapshot) {
           archiveError(error, markupName + ": cannot parse viewpoint file '" +
                                   viewpoint.viewpointFile + "'.");
           return std::nullopt;
         }
-        if (const auto data =
-                ImportVisualizationInfoMarkup(*text, topic.markup.topic.guid)) {
-          entry.markup = mergedViewpointMarkup(viewpoint, *data,
-                                               topic.viewpoints.size());
-          entry.markup.snapshotFile = viewpoint.snapshotFile;
-        }
         if (source) {
-          source->viewpoints[topic.viewpoints.size()].xml = std::move(*text);
+          auto& original = source->viewpoints[topic.viewpoints.size()];
+          original.xml = std::move(*text);
+          original.sidecar = sidecar ? std::move(*sidecar) : std::string{};
         }
       } else if (project) {
         return std::nullopt;
@@ -1324,8 +1897,9 @@ std::optional<BcfTopicFolder> readArchiveTopic(
     }
     for (size_t i = 0; i < topic.viewpoints.size(); ++i) {
       if (topic.viewpoints[i].snapshot) {
-        source->viewpoints[i].canonicalXml = ExportVisualizationInfo(
-            *topic.viewpoints[i].snapshot, canonical.viewpoints[i]);
+        auto files = exportViewpointFiles(*topic.viewpoints[i].snapshot, canonical.viewpoints[i]);
+        source->viewpoints[i].canonicalXml = std::move(files.visualization);
+        source->viewpoints[i].canonicalSidecar = std::move(files.sidecar);
       }
     }
     topic.archiveSource = std::move(source);
@@ -1351,149 +1925,142 @@ std::string StablePinGuid(std::string_view ifcGuid, std::string_view sourceId,
   return "container-pin-" + hex64(hash);
 }
 
+namespace {
+
+std::string exportStandardVisualization(const ViewpointSnapshotState& snapshot,
+                                        const BcfViewpointMarkup& markup,
+                                        std::string_view standardGuid = {}) {
+  if (snapshot.presentation &&
+      ((snapshot.presentation->boxClip.enabled && snapshot.presentation->boxClip.invert) ||
+       ((snapshot.presentation->sectionPlane.enabled || snapshot.presentation->boxClip.enabled) &&
+        (!snapshot.clippingPlanes || snapshot.clippingPlanes->empty()))))
+    return {};
+
+  const double scale = snapshot.standardMetricCoordinates ? 1.0 : snapshot.metresPerRendererUnit;
+  const glm::dvec3 position = toBcfAxes(glm::dvec3(snapshot.camera.position) * scale);
+  const auto direction = cameraDirection(snapshot.camera);
+  const auto projection = snapshot.projection.value_or(ViewpointProjectionState{});
+  const double viewHeight = projection.orthographicViewHeight * scale;
+  if (!std::isfinite(scale) || scale <= 0.0 || !finiteVector(position) ||
+      !finiteVector(snapshot.camera.rotationDegrees) ||
+      !std::isfinite(projection.aspectRatio) || projection.aspectRatio <= 0.0f ||
+      (projection.orthographic ? !std::isfinite(viewHeight) || viewHeight <= 0.0
+                              : !std::isfinite(projection.verticalFieldOfViewDegrees) ||
+                                    projection.verticalFieldOfViewDegrees <= 0.0f ||
+                                    projection.verticalFieldOfViewDegrees >= 180.0f))
+    return {};
+
+  std::ostringstream body;
+  body << "  <Components>\n";
+  body << "    <Selection>\n";
+  writeComponent(body, snapshot.selectedBimGuid, snapshot.selectedBimSourceId, 6, true);
+  for (const auto& component : snapshot.additionalBimSelections)
+    writeComponent(body, component.guid, component.sourceId, 6, true);
+  body << "    </Selection>\n";
+  if (snapshot.visibility)
+    writeComponentVisibility(body, "Visibility", *snapshot.visibility, 4, true);
+  else
+    body << "    <Visibility DefaultVisibility=\"true\"/>\n";
+  body << "  </Components>\n";
+
+  const std::string_view cameraTag =
+      projection.orthographic ? "OrthogonalCamera" : "PerspectiveCamera";
+  body << "  <" << cameraTag << ">\n";
+  writeVector(body, "CameraViewPoint", position, 4);
+  writeVector(body, "CameraDirection", toBcfAxes(direction), 4);
+  writeVector(body, "CameraUpVector", toBcfAxes(cameraUp(direction)), 4);
+  if (projection.orthographic) {
+    body << "    <ViewToWorldScale>" << scalar(viewHeight)
+         << "</ViewToWorldScale>\n";
+  } else {
+    body << "    <FieldOfView>" << scalar(projection.verticalFieldOfViewDegrees)
+         << "</FieldOfView>\n";
+  }
+  body << "    <AspectRatio>" << scalar(projection.aspectRatio) << "</AspectRatio>\n";
+  body << "  </" << cameraTag << ">\n";
+
+  if (!markup.lines.empty()) {
+    body << "  <Lines>\n";
+    for (const auto& line : markup.lines) {
+      const glm::dvec3 start = toBcfAxes(glm::dvec3(line.start) * scale);
+      const glm::dvec3 end = toBcfAxes(glm::dvec3(line.end) * scale);
+      if (!finiteVector(start) || !finiteVector(end)) continue;
+      body << "    <Line>\n";
+      writeVector(body, "StartPoint", start, 6);
+      writeVector(body, "EndPoint", end, 6);
+      body << "    </Line>\n";
+    }
+    body << "  </Lines>\n";
+  }
+  if (snapshot.clippingPlanes && !snapshot.clippingPlanes->empty()) {
+    body << "  <ClippingPlanes>\n";
+    for (const auto& plane : *snapshot.clippingPlanes) {
+      const double length = std::hypot(plane.x, plane.y, plane.z);
+      if (!std::isfinite(length) || length <= 0.0 || !std::isfinite(plane.w))
+        return {};
+      const glm::dvec3 inward = glm::dvec3(plane) / length;
+      const glm::dvec3 location = toBcfAxes(inward * (-plane.w / length * scale));
+      if (!finiteVector(location)) return {};
+      body << "    <ClippingPlane>\n";
+      writeVector(body, "Location", location, 6);
+      writeVector(body, "Direction", -toBcfAxes(inward), 6);
+      body << "    </ClippingPlane>\n";
+    }
+    body << "  </ClippingPlanes>\n";
+  }
+
+  const std::string payload = std::move(body).str();
+  const std::string guid = standardGuid.empty()
+      ? bcfUuid(markup.guid, markup.guid + "\n" + payload) : std::string(standardGuid);
+  return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+         "<VisualizationInfo Guid=\"" + guid + "\">\n" + payload +
+         "</VisualizationInfo>\n";
+}
+
+ViewpointFiles exportViewpointFiles(const ViewpointSnapshotState& snapshot,
+                                    const BcfViewpointMarkup& markup,
+                                    std::string_view standardGuid) {
+  ViewpointFiles files{.visualization = exportStandardVisualization(snapshot, markup, standardGuid)};
+  if (!files.visualization.empty()) {
+    std::ostringstream sidecar;
+    sidecar << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            << "<ContainerViewpoint Version=\"1\" VisualizationSha256=\""
+            << textDigest(files.visualization) << "\">\n";
+    writeNativeSnapshot(sidecar, snapshot);
+    if (hasContainerMarkup(markup)) writeContainerMarkup(sidecar, markup, 2);
+    sidecar << "</ContainerViewpoint>\n";
+    files.sidecar = std::move(sidecar).str();
+  }
+  return files;
+}
+
+}  // namespace
+
 std::string ExportVisualizationInfo(const ViewpointSnapshotState& snapshot) {
   return ExportVisualizationInfo(snapshot, BcfViewpointMarkup{});
 }
 
 std::string ExportVisualizationInfo(const ViewpointSnapshotState& snapshot,
                                     const BcfViewpointMarkup& markup) {
-  std::ostringstream stream;
-  const glm::vec3 direction = cameraDirection(snapshot.camera);
-  const glm::vec3 up = cameraUp(direction);
-  const auto projection = snapshot.projection.value_or(ViewpointProjectionState{});
-  const std::string_view cameraTag =
-      projection.orthographic ? "OrthogonalCamera" : "PerspectiveCamera";
-
-  stream << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
-  stream << "<VisualizationInfo>\n";
-  stream << "  <" << cameraTag << ">\n";
-  writeVector(stream, "CameraViewPoint", snapshot.camera.position, 4);
-  writeVector(stream, "CameraDirection", direction, 4);
-  writeVector(stream, "CameraUpVector", up, 4);
-  if (projection.orthographic) {
-    stream << "    <ViewToWorldScale>" << projection.orthographicViewHeight
-           << "</ViewToWorldScale>\n";
-  } else {
-    stream << "    <FieldOfView>" << projection.verticalFieldOfViewDegrees
-           << "</FieldOfView>\n";
-  }
-  if (snapshot.projection) {
-    stream << "    <AspectRatio>" << projection.aspectRatio << "</AspectRatio>\n";
-  }
-  stream << "  </" << cameraTag << ">\n";
-  stream << "  <Components>\n";
-  stream << "    <Selection>\n";
-  const auto writeComponent = [&](std::string_view guid, std::string_view sourceId) {
-    if (guid.empty() && sourceId.empty()) return;
-    stream << "      <Component";
-    writeAttribute(stream, "IfcGuid", guid);
-    writeAttribute(stream, "AuthoringToolId", sourceId);
-    stream << "/>\n";
-  };
-  writeComponent(snapshot.selectedBimGuid, snapshot.selectedBimSourceId);
-  for (const auto& component : snapshot.additionalBimSelections)
-    writeComponent(component.guid, component.sourceId);
-  stream << "    </Selection>\n";
-  stream << "    <Visibility DefaultVisibility=\"true\"/>\n";
-  stream << "  </Components>\n";
-  if (hasContainerMarkup(markup)) {
-    writeContainerMarkup(stream, markup, 2);
-  }
-  stream << "  <ContainerSnapshot>\n";
-  stream << "    <Label Value=\"" << escapeXml(snapshot.label) << "\"/>\n";
-  stream << "    <Camera";
-  writeAttribute(stream, "PositionX", snapshot.camera.position.x);
-  writeAttribute(stream, "PositionY", snapshot.camera.position.y);
-  writeAttribute(stream, "PositionZ", snapshot.camera.position.z);
-  writeAttribute(stream, "RotationX", snapshot.camera.rotationDegrees.x);
-  writeAttribute(stream, "RotationY", snapshot.camera.rotationDegrees.y);
-  writeAttribute(stream, "RotationZ", snapshot.camera.rotationDegrees.z);
-  writeAttribute(stream, "ScaleX", snapshot.camera.scale.x);
-  writeAttribute(stream, "ScaleY", snapshot.camera.scale.y);
-  writeAttribute(stream, "ScaleZ", snapshot.camera.scale.z);
-  stream << "/>\n";
-  if (snapshot.projection) {
-    stream << "    <Projection";
-    writeAttribute(stream, "Orthographic", projection.orthographic);
-    writeAttribute(stream, "VerticalFieldOfView", projection.verticalFieldOfViewDegrees);
-    writeAttribute(stream, "OrthographicViewHeight", projection.orthographicViewHeight);
-    writeAttribute(stream, "AspectRatio", projection.aspectRatio);
-    stream << "/>\n";
-  }
-  stream << "    <SelectionState";
-  writeAttribute(stream, "MeshNode", snapshot.selectedMeshNode);
-  writeAttribute(stream, "BimObjectIndex", snapshot.selectedBimObjectIndex);
-  writeAttribute(stream, "BimGuid", snapshot.selectedBimGuid);
-  writeAttribute(stream, "BimType", snapshot.selectedBimType);
-  writeAttribute(stream, "BimSourceId", snapshot.selectedBimSourceId);
-  writeAttribute(stream, "BimModelPath", snapshot.bimModelPath);
-  stream << "/>\n";
-  writeFilter(stream, snapshot.bimFilter);
-  writePhaseTimeline(stream, snapshot.phaseTimeline);
-  stream << "  </ContainerSnapshot>\n";
-  stream << "</VisualizationInfo>\n";
-  return stream.str();
+  return exportStandardVisualization(snapshot, markup);
 }
 
 std::optional<ViewpointSnapshotState> ImportVisualizationInfo(
     std::string_view xml) {
-  if (!tagBody(xml, "VisualizationInfo")) {
-    return std::nullopt;
-  }
+  const auto visualization = tagBody(xml, "VisualizationInfo");
+  if (!visualization) return std::nullopt;
 
-  ViewpointSnapshotState snapshot{};
-  if (const auto tag = openTag(xml, "Label")) {
-    snapshot.label = stringAttribute(*tag, "Value");
-  }
-  if (const auto tag = openTag(xml, "Camera")) {
-    snapshot.camera.position.x = floatAttribute(*tag, "PositionX", 0.0f);
-    snapshot.camera.position.y = floatAttribute(*tag, "PositionY", 0.0f);
-    snapshot.camera.position.z = floatAttribute(*tag, "PositionZ", 0.0f);
-    snapshot.camera.rotationDegrees.x =
-        floatAttribute(*tag, "RotationX", 0.0f);
-    snapshot.camera.rotationDegrees.y =
-        floatAttribute(*tag, "RotationY", 0.0f);
-    snapshot.camera.rotationDegrees.z =
-        floatAttribute(*tag, "RotationZ", 0.0f);
-    snapshot.camera.scale.x = floatAttribute(*tag, "ScaleX", 1.0f);
-    snapshot.camera.scale.y = floatAttribute(*tag, "ScaleY", 1.0f);
-    snapshot.camera.scale.z = floatAttribute(*tag, "ScaleZ", 1.0f);
-    if (const auto projectionTag = openTag(xml, "Projection")) {
-      ViewpointProjectionState projection{};
-      projection.orthographic = boolAttribute(*projectionTag, "Orthographic", false);
-      projection.verticalFieldOfViewDegrees = floatAttribute(
-          *projectionTag, "VerticalFieldOfView", projection.verticalFieldOfViewDegrees);
-      projection.orthographicViewHeight = floatAttribute(
-          *projectionTag, "OrthographicViewHeight", projection.orthographicViewHeight);
-      projection.aspectRatio =
-          floatAttribute(*projectionTag, "AspectRatio", projection.aspectRatio);
-      if (projection.verticalFieldOfViewDegrees <= 0.0f ||
-          projection.verticalFieldOfViewDegrees >= 180.0f ||
-          projection.orthographicViewHeight <= 0.0f ||
-          projection.aspectRatio <= 0.0f) {
-        return std::nullopt;
-      }
-      snapshot.projection = projection;
-    }
-  } else if (!readStandardCamera(xml, snapshot)) {
+  ViewpointSnapshotState snapshot;
+  if (!readClippingPlanes(*visualization, snapshot)) return std::nullopt;
+  snapshot.visibility = readComponentVisibility(*visualization, "Visibility");
+  if (const auto native = tagBody(*visualization, "ContainerSnapshot")) {
+    if (!openTag(*visualization, "ClippingPlanes")) snapshot.clippingPlanes.reset();
+    const auto nativeTag = openTag(*visualization, "ContainerSnapshot");
+    if (!readNativeSnapshot(*native, *nativeTag, snapshot, false)) return std::nullopt;
+  } else if (!readStandardCamera(*visualization, snapshot)) {
     return std::nullopt;
   }
-  if (const auto tag = openTag(xml, "SelectionState")) {
-    snapshot.selectedMeshNode = uintAttribute(*tag, "MeshNode", kInvalidIndex);
-    snapshot.selectedBimObjectIndex =
-        uintAttribute(*tag, "BimObjectIndex", kInvalidIndex);
-    snapshot.selectedBimGuid = stringAttribute(*tag, "BimGuid");
-    snapshot.selectedBimType = stringAttribute(*tag, "BimType");
-    snapshot.selectedBimSourceId = stringAttribute(*tag, "BimSourceId");
-    snapshot.bimModelPath = stringAttribute(*tag, "BimModelPath");
-  }
-  readStandardComponentSelection(xml, snapshot);
-  if (const auto tag = openTag(xml, "BimFilter")) {
-    readFilter(*tag, snapshot.bimFilter);
-  }
-  if (const auto tag = openTag(xml, "PhaseTimeline")) {
-    readPhaseTimeline(*tag, snapshot.phaseTimeline);
-  }
+  readStandardComponentSelection(*visualization, snapshot);
   return snapshot;
 }
 
@@ -1502,12 +2069,10 @@ std::optional<BcfViewpointMarkup> ImportVisualizationInfoMarkup(
   return ImportVisualizationInfoMarkup(xml, std::string_view{});
 }
 
-std::optional<BcfViewpointMarkup> ImportVisualizationInfoMarkup(
-    std::string_view xml, std::string_view topicGuid) {
-  if (xml.find("<VisualizationInfo") == std::string_view::npos) {
-    return std::nullopt;
-  }
+namespace {
 
+std::optional<BcfViewpointMarkup> readContainerViewpointMarkup(
+    std::string_view xml, std::string_view topicGuid) {
   const auto markupTag = openTag(xml, "ContainerMarkup");
   if (!markupTag) {
     return std::nullopt;
@@ -1524,6 +2089,83 @@ std::optional<BcfViewpointMarkup> ImportVisualizationInfoMarkup(
   return markup;
 }
 
+std::optional<BcfVisualizationInfo> importViewpointFiles(
+    std::string_view visualization, std::string_view sidecar,
+    std::string_view topicGuid) {
+  auto snapshot = ImportVisualizationInfo(visualization);
+  if (!snapshot) return std::nullopt;
+  auto markup = ImportVisualizationInfoMarkup(visualization, topicGuid);
+  // The standards document remains authoritative if an independent viewer
+  // changed it, or if publishing one of the two files was interrupted.
+  if (const auto tag = openTag(sidecar, "ContainerViewpoint")) {
+    if (stringAttribute(*tag, "Version") == "1" &&
+        stringAttribute(*tag, "VisualizationSha256") == textDigest(visualization)) {
+      const auto sidecarBody = tagBody(sidecar, "ContainerViewpoint");
+      if (sidecarBody) {
+        const auto payload = tagBody(*sidecarBody, "ContainerSnapshot");
+        if (payload) {
+          auto native = *snapshot;
+          const auto metadataTag = openTag(*sidecarBody, "ContainerSnapshot");
+          if (readNativeSnapshot(*payload, *metadataTag, native, true)) {
+            snapshot = std::move(native);
+            if (auto nativeMarkup = readContainerViewpointMarkup(*sidecarBody, topicGuid))
+              markup = std::move(nativeMarkup);
+          }
+        }
+      }
+    }
+  }
+  return BcfVisualizationInfo{std::move(*snapshot), markup.value_or(BcfViewpointMarkup{})};
+}
+
+std::filesystem::path viewpointSidecarPath(std::filesystem::path path) {
+  path += kViewpointSidecarSuffix;
+  return path;
+}
+
+bool savePairedXml(const std::filesystem::path& path, std::string_view xml,
+                   const std::filesystem::path& sidecarPath, std::string_view sidecar) {
+  if (xml.empty()) return false;
+  static std::mutex publicationMutex;
+  const std::lock_guard lock(publicationMutex);
+  std::error_code stateError;
+  const bool hadSidecar = std::filesystem::exists(sidecarPath, stateError);
+  const auto previousSidecar = hadSidecar ? readTextFile(sidecarPath) : std::nullopt;
+  bool publishedSidecar = false;
+  try {
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+    container::util::writeFileAtomically(sidecarPath, sidecar);
+    publishedSidecar = true;
+    container::util::writeFileAtomically(path, xml);
+  } catch (const std::runtime_error&) {
+    if (publishedSidecar) {
+      const auto current = readTextFile(sidecarPath);
+      if (current && *current == sidecar) {
+        try {
+          if (previousSidecar) {
+            container::util::writeFileAtomically(sidecarPath, *previousSidecar);
+          } else if (!hadSidecar && !stateError) {
+            std::filesystem::remove(sidecarPath);
+          }
+        } catch (const std::runtime_error&) {
+          // The unchanged standard XML still rejects an unmatched companion.
+        }
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+std::optional<BcfViewpointMarkup> ImportVisualizationInfoMarkup(
+    std::string_view xml, std::string_view topicGuid) {
+  if (const auto visualization = tagBody(xml, "VisualizationInfo"))
+    return readContainerViewpointMarkup(*visualization, topicGuid);
+  return std::nullopt;
+}
+
 bool SaveVisualizationInfo(const ViewpointSnapshotState& snapshot,
                            const std::filesystem::path& path) {
   return SaveVisualizationInfo(snapshot, BcfViewpointMarkup{}, path);
@@ -1532,19 +2174,14 @@ bool SaveVisualizationInfo(const ViewpointSnapshotState& snapshot,
 bool SaveVisualizationInfo(const ViewpointSnapshotState& snapshot,
                            const BcfViewpointMarkup& markup,
                            const std::filesystem::path& path) {
-  std::ofstream file(path, std::ios::binary);
-  if (!file) {
-    return false;
-  }
-  file << ExportVisualizationInfo(snapshot, markup);
-  file.close();
-  return static_cast<bool>(file);
+  const auto files = exportViewpointFiles(snapshot, markup);
+  return savePairedXml(path, files.visualization, viewpointSidecarPath(path), files.sidecar);
 }
 
 std::optional<ViewpointSnapshotState> LoadVisualizationInfo(
     const std::filesystem::path& path) {
-  const auto xml = readTextFile(path);
-  return xml ? ImportVisualizationInfo(*xml) : std::nullopt;
+  auto viewpoint = LoadVisualizationInfoWithMarkup(path);
+  return viewpoint ? std::optional(std::move(viewpoint->snapshot)) : std::nullopt;
 }
 
 std::optional<BcfVisualizationInfo> LoadVisualizationInfoWithMarkup(
@@ -1553,15 +2190,8 @@ std::optional<BcfVisualizationInfo> LoadVisualizationInfoWithMarkup(
   if (!xml) {
     return std::nullopt;
   }
-  auto snapshot = ImportVisualizationInfo(*xml);
-  if (!snapshot) {
-    return std::nullopt;
-  }
-  return BcfVisualizationInfo{
-      .snapshot = std::move(*snapshot),
-      .markup =
-          ImportVisualizationInfoMarkup(*xml).value_or(BcfViewpointMarkup{}),
-  };
+  const auto sidecar = readTextFile(viewpointSidecarPath(path));
+  return importViewpointFiles(*xml, sidecar ? *sidecar : std::string_view{});
 }
 
 std::string ExportMarkup(const BcfMarkup& markup) {
@@ -1570,6 +2200,7 @@ std::string ExportMarkup(const BcfMarkup& markup) {
   stream << "<Markup>\n";
   stream << "  <Topic";
   writeOptionalAttribute(stream, "Guid", markup.topic.guid);
+  writeOptionalAttribute(stream, "TopicType", markup.topic.type);
   writeOptionalAttribute(stream, "TopicStatus", markup.topic.status);
   stream << ">\n";
   writeTextElement(stream, "Title", markup.topic.title, 4);
@@ -1578,6 +2209,10 @@ std::string ExportMarkup(const BcfMarkup& markup) {
   }
   writeTextElements(stream, "Labels", "Label", markup.topic.labels, 4);
   writeTextElements(stream, "ContainerTags", "Tag", markup.topic.tags, 4);
+  if (!markup.topic.creationDate.empty())
+    writeTextElement(stream, "CreationDate", markup.topic.creationDate, 4);
+  if (!markup.topic.creationAuthor.empty())
+    writeTextElement(stream, "CreationAuthor", markup.topic.creationAuthor, 4);
   stream << "  </Topic>\n";
 
   for (const BcfComment& comment : markup.comments) {
@@ -1641,6 +2276,9 @@ std::optional<BcfMarkup> ImportMarkup(std::string_view xml) {
   markup.topic.guid = stringAttribute(topicElement.tag, "Guid");
   markup.topic.status =
       firstStringAttribute(topicElement.tag, {"TopicStatus", "Status"});
+  markup.topic.type = stringAttribute(topicElement.tag, "TopicType");
+  markup.topic.creationDate = stringElement(topicElement.body, "CreationDate");
+  markup.topic.creationAuthor = stringElement(topicElement.body, "CreationAuthor");
   markup.topic.title = stringElement(topicElement.body, "Title");
   if (markup.topic.title.empty()) {
     markup.topic.title = stringAttribute(topicElement.tag, "Title");
@@ -1697,22 +2335,16 @@ std::optional<BcfMarkup> ImportMarkup(std::string_view xml) {
 }
 
 bool SaveMarkup(const BcfMarkup& markup, const std::filesystem::path& path) {
-  std::ofstream file(path, std::ios::binary);
-  if (!file) {
-    return false;
-  }
-  file << ExportMarkup(markup);
-  return static_cast<bool>(file);
+  const auto files = exportStandardMarkup(markup);
+  return savePairedXml(path, files.xml, viewpointSidecarPath(path),
+                       exportTopicSidecar(files.xml, markup));
 }
 
 std::optional<BcfMarkup> LoadMarkup(const std::filesystem::path& path) {
-  std::ifstream file(path, std::ios::binary);
-  if (!file) {
-    return std::nullopt;
-  }
-  std::string text((std::istreambuf_iterator<char>(file)),
-                   std::istreambuf_iterator<char>());
-  return ImportMarkup(text);
+  const auto standard = readTextFile(path);
+  if (!standard) return std::nullopt;
+  const auto sidecar = readTextFile(viewpointSidecarPath(path));
+  return importTopicMarkup(*standard, sidecar ? *sidecar : std::string_view{});
 }
 
 bool SaveTopicFolder(const BcfTopicFolder& topic,
@@ -1739,7 +2371,7 @@ bool SaveTopicFolder(const BcfTopicFolder& topic,
   }
   ensurePinGuids(markup);
 
-  if (!writeTextFile(folder / "markup.bcf", ExportMarkup(markup))) {
+  if (!SaveMarkup(markup, folder / "markup.bcf")) {
     return false;
   }
 
@@ -1749,9 +2381,10 @@ bool SaveTopicFolder(const BcfTopicFolder& topic,
     }
     const BcfViewpointMarkup& viewpoint = markup.viewpoints[i];
     const std::filesystem::path viewpointPath = folder / viewpoint.viewpointFile;
-    if (!writeTextFile(viewpointPath,
-                       ExportVisualizationInfo(*topic.viewpoints[i].snapshot,
-                                               viewpoint))) {
+    const auto files = exportViewpointFiles(*topic.viewpoints[i].snapshot, viewpoint,
+                                           standardViewpointGuid(markup, i));
+    if (!savePairedXml(viewpointPath, files.visualization, viewpointSidecarPath(viewpointPath),
+                       files.sidecar)) {
       return false;
     }
   }
@@ -1778,10 +2411,11 @@ std::optional<BcfTopicFolder> LoadTopicFolder(
       const std::filesystem::path viewpointPath =
           folder / entry.markup.viewpointFile;
       if (const auto text = readTextFile(viewpointPath)) {
-        entry.snapshot = ImportVisualizationInfo(*text);
-        if (auto viewpointMarkup =
-                ImportVisualizationInfoMarkup(*text, topic.markup.topic.guid)) {
-          entry.markup = mergedViewpointMarkup(entry.markup, *viewpointMarkup,
+        const auto sidecar = readTextFile(viewpointSidecarPath(viewpointPath));
+        if (auto imported = importViewpointFiles(*text, sidecar ? *sidecar : std::string_view{},
+                                                 topic.markup.topic.guid)) {
+          entry.snapshot = std::move(imported->snapshot);
+          entry.markup = mergedViewpointMarkup(entry.markup, imported->markup,
                                                topic.viewpoints.size());
         }
       }
@@ -1836,6 +2470,8 @@ bool saveBcfArchive(std::span<const BcfTopicFolder* const> topics,
         return false;
       }
     }
+  } else if (!addArchiveEntry(zip, "bcf.version", kVersionXml, error)) {
+    return false;
   }
 
   std::unordered_set<std::string> guids;

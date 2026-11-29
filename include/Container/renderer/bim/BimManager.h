@@ -274,6 +274,12 @@ enum class BimDisciplinePreset : uint32_t {
   MepXray = 2,
 };
 
+[[nodiscard]] inline bool bimComponentVisible(
+    const std::shared_ptr<const std::vector<uint8_t>> &visibility,
+    uint32_t objectIndex) noexcept {
+  return !visibility || objectIndex >= visibility->size() || (*visibility)[objectIndex] != 0u;
+}
+
 struct BimDrawFilter {
   bool typeFilterEnabled{false};
   std::string type{};
@@ -303,6 +309,9 @@ struct BimDrawFilter {
   bool phaseTimelineShowNew{true};
   bool phaseTimelineShowDemolished{false};
   bool phaseTimelineGhostFuture{false};
+  // Immutable occurrence-indexed visibility. A zero byte hides that occurrence
+  // in addition to the regular editor filters.
+  std::shared_ptr<const std::vector<uint8_t>> componentVisibility;
 
   [[nodiscard]] bool active() const {
     return (typeFilterEnabled && !type.empty()) ||
@@ -317,12 +326,12 @@ struct BimDrawFilter {
            ((isolateSelection || hideSelection) &&
             selectedObjectIndex != std::numeric_limits<uint32_t>::max()) ||
            disciplinePreset != BimDisciplinePreset::None ||
-           phaseTimelineEnabled;
+           phaseTimelineEnabled || componentVisibility != nullptr;
   }
 
   [[nodiscard]] bool requiresCpuFiltering() const {
     return disciplinePreset != BimDisciplinePreset::None ||
-           phaseTimelineEnabled;
+           phaseTimelineEnabled || componentVisibility != nullptr;
   }
 };
 
@@ -671,7 +680,7 @@ public:
   // CPU-only staging. The optional observer runs inline and may request a stop.
   // It must not access live renderer state or Vulkan resources.
   // The profiling observer receives one notification at the start of each stage.
-  // Sensor capture can retain fingerprints from the exact imported source bytes.
+  // Native BIM paths retain fingerprints from the exact imported source bytes.
   [[nodiscard]] static PreparedScene prepareScene(const std::string &path,
                                                   float importScale,
       std::shared_ptr<const container::geometry::vdb::ImportOptions> openVdbOptions = {},
@@ -679,8 +688,7 @@ public:
       const std::function<void(std::string_view)> &progress = {},
       const std::function<void(std::string_view)> &profileStage = {},
       bool generateGeometryLods = false,
-      const std::filesystem::path &derivedCacheDirectory = {},
-      bool recordSourceFingerprints = false);
+      const std::filesystem::path &derivedCacheDirectory = {});
   [[nodiscard]] const auto& openVdbOptions() const { return openVdbOptions_; }
   [[nodiscard]] const BimDerivedCacheReport &derivedCacheReport() const noexcept { return derivedCacheReport_; }
   // Optional raster ranges may be dropped when the source geometry fits alone.
@@ -733,6 +741,12 @@ public:
   [[nodiscard]] bool hasScene() const;
   [[nodiscard]] const std::string &modelPath() const { return modelPath_; }
   [[nodiscard]] const std::filesystem::path &loadedSourcePath() const { return loadedSourcePath_; }
+  [[nodiscard]] std::span<const util::ContentFingerprint> modelSourceFingerprints() const noexcept {
+    return modelSourceFingerprints_;
+  }
+  [[nodiscard]] std::optional<double> modelMetersPerRendererUnit() const noexcept {
+    return modelMetersPerRendererUnit_;
+  }
   [[nodiscard]] const container::geometry::ImportReport &importReport() const {
     return importReport_;
   }
@@ -966,8 +980,9 @@ public:
   [[nodiscard]] bool hasFloorPlanOverlay() const {
     return floorPlanGround_.valid() || floorPlanSourceElevation_.valid();
   }
-  bool rebuildSectionClipCapGeometry(const BimSectionCapBuildOptions &options,
-                                     const RetireOverlayReaders& retireReaders);
+  bool rebuildSectionClipCapGeometry(
+      const BimSectionCapBuildOptions &options, const RetireOverlayReaders &retireReaders,
+      const std::shared_ptr<const std::vector<uint8_t>> &componentVisibility = {});
   void clearSectionClipCapGeometry(const RetireOverlayReaders& retireReaders);
   [[nodiscard]] const BimSectionClipCapDrawData &
   sectionClipCapDrawData() const {
@@ -979,7 +994,8 @@ public:
                        double cursorY, bool sectionPlaneEnabled = false,
                        glm::vec4 sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f},
                        bool skipNativeCurveStrokes = false,
-                       const container::gpu::SceneClipState &boxClip = {}) const;
+                       const container::gpu::SceneClipState &boxClip = {},
+                       const BimDrawFilter *filter = nullptr) const;
   [[nodiscard]] BimPickHit
   pickNativeCurveStroke(const container::gpu::CameraData &cameraData,
                         VkExtent2D viewportExtent, double cursorX,
@@ -1021,6 +1037,8 @@ private:
                   container::scene::SceneManager &sceneManager);
   void loadIfc(const std::filesystem::path &path, float importScale,
                container::scene::SceneManager &sceneManager);
+  void loadIfcx(const std::filesystem::path &path, float importScale,
+                container::scene::SceneManager &sceneManager);
   void loadIfcWithPreparedSidecarFallback(
       const std::filesystem::path &path, float importScale,
       container::scene::SceneManager &sceneManager);
@@ -1048,7 +1066,7 @@ private:
       const container::gpu::CameraData &cameraData, VkExtent2D viewportExtent,
       double cursorX, double cursorY, bool includeOpaque,
       bool includeTransparent, bool sectionPlaneEnabled, glm::vec4 sectionPlane,
-      bool skipNativeCurveStrokes, const BimDrawFilter *nativeCurveStrokeFilter,
+      bool skipNativeCurveStrokes, bool nativeCurveStrokesOnly, const BimDrawFilter *filter,
       const container::gpu::SceneClipState &boxClip) const;
   void uploadGeometry(std::span<const container::geometry::Vertex> vertices,
                       std::span<const uint32_t> indices,
@@ -1091,6 +1109,8 @@ private:
   container::gpu::PipelineManager &pipelineManager_;
   std::string modelPath_{};
   std::filesystem::path loadedSourcePath_;
+  std::vector<util::ContentFingerprint> modelSourceFingerprints_;
+  std::optional<double> modelMetersPerRendererUnit_;
   std::string sensorLabelNamespace_;
   std::optional<double> sensorLabelMetersPerRendererUnit_;
   std::optional<robotics::SensorAppearanceSettings> sensorAppearance_;
@@ -1226,6 +1246,7 @@ private:
   container::gpu::AllocatedBuffer sectionClipCapVertexBuffer_{};
   container::gpu::AllocatedBuffer sectionClipCapIndexBuffer_{};
   BimSectionCapBuildOptions sectionClipCapBuildOptions_{};
+  std::shared_ptr<const std::vector<uint8_t>> sectionClipCapComponentVisibility_;
   bool sectionClipCapBuildOptionsValid_{false};
   std::vector<container::geometry::Vertex> coordinationMarkerVertices_{};
   std::vector<uint32_t> coordinationMarkerIndices_{};

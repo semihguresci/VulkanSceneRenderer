@@ -107,6 +107,30 @@ std::filesystem::path sourceIdentityPath(const std::filesystem::path &path) {
   return error ? absolute.lexically_normal() : canonical;
 }
 
+geometry::dotbim::Model loadIfcxWithSourceFingerprints(
+    const std::filesystem::path &path, float importScale,
+    std::vector<util::ContentFingerprint> &fingerprints, std::stop_token stop = {}) {
+  auto snapshot = geometry::ifcx::PrepareSource(path, stop);
+  auto model = geometry::ifcx::LoadFromSnapshot(snapshot, importScale, stop);
+  fingerprints.reserve(snapshot.layers.size());
+  for (auto &layer : snapshot.layers)
+    fingerprints.push_back(std::move(layer.fingerprint));
+  return model;
+}
+
+std::optional<double> metersPerImportedUnit(const geometry::dotbim::Model &model) {
+  if (model.semanticUnitContext) {
+    const auto value = model.semanticUnitContext->metersPerImportedUnit;
+    return value && std::isfinite(*value) && *value > 0.0 ? value : std::nullopt;
+  }
+  const auto &units = model.unitMetadata;
+  if (!units.hasMetersPerUnit || !units.hasEffectiveImportScale ||
+      !std::isfinite(units.metersPerUnit) || units.metersPerUnit <= 0.0f ||
+      !std::isfinite(units.effectiveImportScale) || units.effectiveImportScale <= 0.0f)
+    return std::nullopt;
+  return double(units.metersPerUnit) / units.effectiveImportScale;
+}
+
 std::string normalizedElementType(std::string_view value) {
   size_t begin = 0;
   while (begin < value.size() &&
@@ -1889,6 +1913,8 @@ void BimManager::clear() {
   semanticColorIdsDirty_ = true;
   modelPath_.clear();
   loadedSourcePath_.clear();
+  modelSourceFingerprints_.clear();
+  modelMetersPerRendererUnit_.reset();
   openVdbOptions_.reset();
   importReport_ = {};
   ++objectDataRevision_;
@@ -1931,6 +1957,7 @@ void BimManager::clearSectionClipCapGeometry(const RetireOverlayReaders& retireR
   sectionClipCapDrawData_ = {};
   sectionClipCapVertices_.clear();
   sectionClipCapIndices_.clear();
+  sectionClipCapComponentVisibility_.reset();
   sectionClipCapBuildOptionsValid_ = false;
 }
 
@@ -2219,9 +2246,11 @@ bool BimManager::rebuildSectionPlaneVisualGeometry(glm::vec4 plane, float size,
 }
 
 bool BimManager::rebuildSectionClipCapGeometry(
-    const BimSectionCapBuildOptions &options, const RetireOverlayReaders& retireReaders) {
+    const BimSectionCapBuildOptions &options, const RetireOverlayReaders &retireReaders,
+    const std::shared_ptr<const std::vector<uint8_t>> &componentVisibility) {
   if (sectionClipCapBuildOptionsValid_ &&
       sameSectionCapBuildOptions(sectionClipCapBuildOptions_, options) &&
+      sectionClipCapComponentVisibility_ == componentVisibility &&
       sectionClipCapDrawData_.valid()) {
     return true;
   }
@@ -2365,6 +2394,7 @@ bool BimManager::rebuildSectionClipCapGeometry(
        ++objectIndex) {
     const BimElementMetadataView &metadata = elementMetadata_[objectIndex];
     if (metadata.geometryKind != BimGeometryKind::Mesh ||
+        !bimComponentVisible(componentVisibility, objectIndex) ||
         objectIndex >= objectData_.size() ||
         objectIndex >= objectDrawCommandOffsets_.size() ||
         objectIndex >= objectDrawCommandCounts_.size()) {
@@ -2442,6 +2472,7 @@ bool BimManager::rebuildSectionClipCapGeometry(
   sectionClipCapDrawData_.indexSlice = container::gpu::BufferSlice{
       sectionClipCapIndexBuffer_.buffer, 0, indexBufferSize};
   sectionClipCapBuildOptions_ = options;
+  sectionClipCapComponentVisibility_ = componentVisibility;
   sectionClipCapBuildOptionsValid_ = sectionClipCapDrawData_.valid();
   return sectionClipCapBuildOptionsValid_;
 }
@@ -2858,10 +2889,10 @@ BimPickHit BimManager::pickRenderableObject(
     const container::gpu::CameraData &cameraData, VkExtent2D viewportExtent,
     double cursorX, double cursorY, bool sectionPlaneEnabled,
     glm::vec4 sectionPlane, bool skipNativeCurveStrokes,
-    const container::gpu::SceneClipState &boxClip) const {
+    const container::gpu::SceneClipState &boxClip, const BimDrawFilter *filter) const {
   return pickRenderableObjectForDraws(cameraData, viewportExtent, cursorX,
                                       cursorY, true, true, sectionPlaneEnabled,
-                                      sectionPlane, skipNativeCurveStrokes, nullptr,
+                                      sectionPlane, skipNativeCurveStrokes, false, filter,
                                       boxClip);
 }
 
@@ -2874,7 +2905,7 @@ BimPickHit BimManager::pickNativeCurveStroke(
     return {};
   return pickRenderableObjectForDraws(cameraData, viewportExtent, cursorX,
                                       cursorY, true, true, sectionPlaneEnabled,
-                                      sectionPlane, false, &filter, boxClip);
+                                      sectionPlane, false, true, &filter, boxClip);
 }
 
 BimPickHit BimManager::pickTransparentRenderableObject(
@@ -2883,15 +2914,14 @@ BimPickHit BimManager::pickTransparentRenderableObject(
     glm::vec4 sectionPlane, const container::gpu::SceneClipState &boxClip) const {
   return pickRenderableObjectForDraws(cameraData, viewportExtent, cursorX,
                                       cursorY, false, true, sectionPlaneEnabled,
-                                      sectionPlane, false, nullptr, boxClip);
+                                      sectionPlane, false, false, nullptr, boxClip);
 }
 
 BimPickHit BimManager::pickRenderableObjectForDraws(
     const container::gpu::CameraData &cameraData, VkExtent2D viewportExtent,
     double cursorX, double cursorY, bool includeOpaque, bool includeTransparent,
     bool sectionPlaneEnabled, glm::vec4 sectionPlane,
-    bool skipNativeCurveStrokes,
-    const BimDrawFilter *nativeCurveStrokeFilter,
+    bool skipNativeCurveStrokes, bool nativeCurveStrokesOnly, const BimDrawFilter *filter,
     const container::gpu::SceneClipState &boxClip) const {
   if (objectData_.empty() || vertices_.empty() || indices_.empty()) {
     return {};
@@ -2903,7 +2933,7 @@ BimPickHit BimManager::pickRenderableObjectForDraws(
   }
 
   // The renderer suppresses section caps when box clipping is inverted.
-  const bool allowSectionCap = !nativeCurveStrokeFilter && sectionPlaneEnabled &&
+  const bool allowSectionCap = !nativeCurveStrokesOnly && sectionPlaneEnabled &&
       (boxClip.boxClipEnabled == 0u || boxClip.boxClipInvert == 0u);
   BimPickHit nearest{};
   auto testDrawCommands = [&](const std::vector<DrawCommand> &commands,
@@ -2938,8 +2968,7 @@ BimPickHit BimManager::pickRenderableObjectForDraws(
              sphereDistance > nearest.distance)) {
           continue;
         }
-        if (nativeCurveStrokeFilter &&
-            !objectMatchesFilter(objectIndex, *nativeCurveStrokeFilter))
+        if (filter && !objectMatchesFilter(objectIndex, *filter))
           continue;
 
         const glm::mat4 &model = objectData_[objectIndex].model;
@@ -3016,7 +3045,7 @@ BimPickHit BimManager::pickRenderableObjectForDraws(
     }
   };
 
-  if (nativeCurveStrokeFilter) {
+  if (nativeCurveStrokesOnly) {
     testDrawCommands(nativeCurveStrokeDrawLists_.opaqueDrawCommands,
                      TriangleCullMode::None);
     testDrawCommands(nativeCurveStrokeDrawLists_.transparentDrawCommands,
@@ -3277,8 +3306,7 @@ BimManager::PreparedScene BimManager::prepareScene(const std::string &path,
     std::shared_ptr<const container::geometry::vdb::ImportOptions> openVdbOptions,
     std::stop_token stop, const std::function<void(std::string_view)> &progress,
     const std::function<void(std::string_view)> &profileStage,
-    bool generateGeometryLods, const std::filesystem::path &derivedCacheDirectory,
-    bool recordSourceFingerprints) {
+    bool generateGeometryLods, const std::filesystem::path &derivedCacheDirectory) {
   container::util::checkModelImportCancellation(stop);
   if (profileStage)
     profileStage("parse");
@@ -3289,17 +3317,6 @@ BimManager::PreparedScene BimManager::prepareScene(const std::string &path,
   prepared.openVdbOptions = std::move(openVdbOptions);
   const auto extension = lowerAscii(prepared.assetPath.extension().string());
   util::ContentFingerprint nativeFingerprint;
-  auto* nativeEvidence = recordSourceFingerprints ? &nativeFingerprint : nullptr;
-  const auto loadIfcx = [&](const std::filesystem::path& input) {
-    if (!recordSourceFingerprints)
-      return geometry::ifcx::LoadFromFile(input, importScale, stop);
-    auto snapshot = geometry::ifcx::PrepareSource(input, stop);
-    auto model = geometry::ifcx::LoadFromSnapshot(snapshot, importScale, stop);
-    prepared.sourceLayerFingerprints.reserve(snapshot.layers.size());
-    for (auto& layer : snapshot.layers)
-      prepared.sourceLayerFingerprints.push_back(std::move(layer.fingerprint));
-    return model;
-  };
   auto requireGeometry = [&]() {
     if (!hasRenderableSourceGeometry(prepared.model)) {
       const auto &report = prepared.model.importReport;
@@ -3313,19 +3330,18 @@ BimManager::PreparedScene BimManager::prepareScene(const std::string &path,
   };
   if (extension == ".bim") {
     prepared.format = "dotbim";
-    prepared.model = geometry::dotbim::LoadFromFile(prepared.assetPath, importScale, stop, nativeEvidence);
-    if (nativeEvidence)
-      prepared.sourceLayerFingerprints.push_back(std::move(nativeFingerprint));
+    prepared.model = geometry::dotbim::LoadFromFile(prepared.assetPath, importScale, stop, &nativeFingerprint);
+    prepared.sourceLayerFingerprints.push_back(std::move(nativeFingerprint));
   } else if (extension == ".ifcx") {
     prepared.format = "IFCX";
-    prepared.model = loadIfcx(prepared.assetPath);
+    prepared.model = loadIfcxWithSourceFingerprints(
+        prepared.assetPath, importScale, prepared.sourceLayerFingerprints, stop);
   } else if (extension == ".ifc") {
     prepared.format = "IFC";
     try {
-      prepared.model = geometry::ifc::LoadFromFile(prepared.assetPath, importScale, stop, nativeEvidence);
+      prepared.model = geometry::ifc::LoadFromFile(prepared.assetPath, importScale, stop, &nativeFingerprint);
       requireGeometry();
-      if (nativeEvidence)
-        prepared.sourceLayerFingerprints.push_back(std::move(nativeFingerprint));
+      prepared.sourceLayerFingerprints.push_back(std::move(nativeFingerprint));
     } catch (const std::exception &error) {
       container::util::checkModelImportCancellation(stop);
       const auto sidecar = preparedIfcSidecarPath(prepared.assetPath);
@@ -3337,7 +3353,8 @@ BimManager::PreparedScene BimManager::prepareScene(const std::string &path,
         originalReport.diagnostics.push_back({"IFC_FILE", 0, 0, {}, error.what()});
         originalReport.representationWarnings["IFC_FILE"] = 1;
       }
-      prepared.model = loadIfcx(*sidecar);
+      prepared.model = loadIfcxWithSourceFingerprints(
+          *sidecar, importScale, prepared.sourceLayerFingerprints, stop);
       originalReport.fallbackSource = sidecar->string();
       prepared.model.importReport = std::move(originalReport);
       prepared.assetPath = *sidecar;
@@ -3491,6 +3508,7 @@ void BimManager::loadPreparedScene(PreparedScene &&prepared,
   loadPreparedModel(prepared.model, prepared.assetPath, prepared.format,
                     sceneManager, &prepared, stagedGeometry);
   modelPath_ = prepared.requestedPath;
+  modelSourceFingerprints_ = std::move(prepared.sourceLayerFingerprints);
   openVdbOptions_ = prepared.openVdbOptions;
   derivedCacheReport_ = std::move(prepared.derivedCache);
 }
@@ -3513,8 +3531,7 @@ void BimManager::loadModel(const std::string &path, float importScale,
        !derivedCacheDirectory.empty() || !sensorLabelNamespace_.empty()) &&
       extension != ".gltf" && extension != ".glb") {
     auto prepared = prepareScene(path, importScale, std::move(openVdbOptions),
-                                 {}, {}, {}, generateGeometryLods, derivedCacheDirectory,
-                                 !sensorLabelNamespace_.empty());
+                                 {}, {}, {}, generateGeometryLods, derivedCacheDirectory);
     loadPreparedScene(std::move(prepared), sceneManager);
     return;
   }
@@ -3525,9 +3542,7 @@ void BimManager::loadModel(const std::string &path, float importScale,
     loadIfcWithPreparedSidecarFallback(resolvedPath, importScale,
                                        sceneManager);
   } else if (extension == ".ifcx") {
-    loadPreparedModel(
-        container::geometry::ifcx::LoadFromFile(resolvedPath, importScale),
-        resolvedPath, "IFCX", sceneManager);
+    loadIfcx(resolvedPath, importScale, sceneManager);
   } else if (extension == ".usd" || extension == ".usda" ||
              extension == ".usdc" || extension == ".usdz") {
     loadPreparedModel(
@@ -3565,15 +3580,27 @@ void BimManager::loadModel(const std::string &path, float importScale,
 void BimManager::loadDotBim(const std::filesystem::path &path,
                             float importScale,
                             container::scene::SceneManager &sceneManager) {
+  util::ContentFingerprint fingerprint;
   const auto model =
-      container::geometry::dotbim::LoadFromFile(path, importScale);
+      container::geometry::dotbim::LoadFromFile(path, importScale, {}, &fingerprint);
   loadPreparedModel(model, path, "dotbim", sceneManager);
+  modelSourceFingerprints_.push_back(std::move(fingerprint));
 }
 
 void BimManager::loadIfc(const std::filesystem::path &path, float importScale,
                          container::scene::SceneManager &sceneManager) {
-  const auto model = container::geometry::ifc::LoadFromFile(path, importScale);
+  util::ContentFingerprint fingerprint;
+  const auto model = container::geometry::ifc::LoadFromFile(path, importScale, {}, &fingerprint);
   loadPreparedModel(model, path, "IFC", sceneManager);
+  modelSourceFingerprints_.push_back(std::move(fingerprint));
+}
+
+void BimManager::loadIfcx(const std::filesystem::path &path, float importScale,
+                          container::scene::SceneManager &sceneManager) {
+  std::vector<util::ContentFingerprint> fingerprints;
+  const auto model = loadIfcxWithSourceFingerprints(path, importScale, fingerprints);
+  loadPreparedModel(model, path, "IFCX", sceneManager);
+  modelSourceFingerprints_ = std::move(fingerprints);
 }
 
 void BimManager::loadIfcWithPreparedSidecarFallback(
@@ -3598,9 +3625,7 @@ void BimManager::loadIfcWithPreparedSidecarFallback(
       originalReport.representationWarnings["IFC_FILE"] = 1;
     }
     clear();
-    loadPreparedModel(container::geometry::ifcx::LoadFromFile(*sidecar,
-                                                              importScale),
-                      *sidecar, "IFCX", sceneManager);
+    loadIfcx(*sidecar, importScale, sceneManager);
     originalReport.fallbackSource = sidecar->string();
     importReport_ = std::move(originalReport);
   }
@@ -3655,7 +3680,7 @@ void BimManager::loadPreparedModel(
         throw std::logic_error("BIM sensor labels require prepared source evidence");
       if (!prepared->sourceLayerFingerprints.empty())
         labels->sceneSource = robotics::makeBimSceneSource(
-            std::move(prepared->sourceLayerFingerprints), scene.frame);
+            prepared->sourceLayerFingerprints, scene.frame);
     }
   }
   notifyLoadProgress("Preparing BIM upload metadata");
@@ -3709,6 +3734,7 @@ void BimManager::loadPreparedModel(
   }
   rebuildSceneStatisticsCache();
   loadedSourcePath_ = sourceIdentityPath(path);
+  modelMetersPerRendererUnit_ = metersPerImportedUnit(model);
   sensorLabels_ = std::move(labels);
 }
 

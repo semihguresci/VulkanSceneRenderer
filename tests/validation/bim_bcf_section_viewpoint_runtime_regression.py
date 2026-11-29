@@ -1,0 +1,465 @@
+"""Verify restored IFC sections against a native framebuffer and an independent BCF reader."""
+
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+from uuid import UUID
+
+import numpy as np
+
+from bim_native_transparency_runtime_regression import require, sample_path, save
+from display_capture_test_support import validation_log_error
+from frame_resource_initialization_runtime_regression import capture_command
+from ifc_area_profiles_runtime_regression import StepFixture
+from ifc_spherical_edge_loops_runtime_regression import placement
+from msaa_attachment_capabilities_runtime_regression import (
+    VALIDATION, layer_environment, layer_files, verify_layers,
+)
+
+
+WIDTH, HEIGHT = 480, 360
+IMPORT_SCALE = 2
+CAMERA = (0, 1, 16)
+TARGET = (0, 1, 0)
+CENTER = [WIDTH // 2, HEIGHT // 2]
+BEAM, BLOCKER, FIN, REAR = (f"{index:022d}" for index in (1, 2, 3, 4))
+WITNESSES = {
+    BEAM: (0., 1., -1.1),
+    BLOCKER: (0., 1., 1.1),
+    FIN: (1.34, 1., -.85),
+    REAR: (-1.34, 1., -1.1),
+}
+SECTION = [0, 0, -1, -.5]
+REVERSED_SECTION = [0, 0, 1, .5]
+BOX = {"enabled": True, "invert": False, "min": [-1.17, .45, -2.5], "max": [1.17, 1.55, -.5]}
+NO_BOX = {**BOX, "enabled": False}
+PLAN = {"enabled": True, "elevation": "source-elevation", "depthTest": False,
+        "color": [.9, .12, .7], "opacity": .78, "lineWidth": 2.}
+ANNOTATIONS = {"capFill": True, "capHatch": True}
+TECHNIQUES = ("deferred-raster", "forward-raster")
+OPT_IN = "CONTAINER_RUN_GPU_BIM_VIEWPOINTS"
+
+
+def write_ifc(path):
+    step = StepFixture()
+    unit = step.add("IFCSIUNIT", "*", ".LENGTHUNIT.", ".MILLI.", ".METRE.")
+    units = step.add("IFCUNITASSIGNMENT", f"({unit})")
+    x_axis, z_axis = (1., 0., 0.), (0., 0., 1.)
+    frame = placement(step, (0., 0., 0.), z_axis, x_axis)
+    context = step.add("IFCGEOMETRICREPRESENTATIONCONTEXT", "$", "'Model'", 3, 1e-6, frame, "$")
+    step.add("IFCPROJECT", "'0000000000000000000009'", "$", "'Section witness'", "$", "$", "$", "$",
+             f"({context})", units)
+    local = step.add("IFCLOCALPLACEMENT", "$", frame)
+
+    def solid(kind, guid, name, low, high, color):
+        # The bounds are expressed in renderer units for the test probes.
+        # Author the geometry in millimetre, Z-up IFC coordinates.
+        mm = 1000. / IMPORT_SCALE
+        minimum = (mm * low[0], -mm * high[2], mm * low[1])
+        maximum = (mm * high[0], -mm * low[2], mm * high[1])
+        center = tuple((a + b) / 2 for a, b in zip(minimum, maximum))
+        size = tuple(b - a for a, b in zip(minimum, maximum))
+        profile = step.add("IFCRECTANGLEPROFILEDEF", ".AREA.", "$", step.profile_placement(center[:2]), *size[:2])
+        bottom = placement(step, (0., 0., minimum[2]), z_axis, x_axis)
+        extrusion = step.add("IFCEXTRUDEDAREASOLID", profile, bottom, step.direction(*z_axis), size[2])
+        rgb = step.add("IFCCOLOURRGB", "$", *color)
+        shade = step.add("IFCSURFACESTYLESHADING", rgb, 0.)
+        style = step.add("IFCSURFACESTYLE", "$", ".BOTH.", f"({shade})")
+        step.add("IFCSTYLEDITEM", extrusion, f"({style})", "$")
+        representation = step.add("IFCSHAPEREPRESENTATION", context, "'Body'", "'SweptSolid'", f"({extrusion})")
+        shape = step.add("IFCPRODUCTDEFINITIONSHAPE", "$", "$", f"({representation})")
+        step.add(kind, f"'{guid}'", "$", f"'{name}'", "$", "$", local, shape, "$", "$")
+
+    solid("IFCBEAM", BEAM, "Selected rear beam", (-1.06, .75, -1.3), (1.06, 1.25, -.9), (.11, .56, .82))
+    solid("IFCWALL", BLOCKER, "Foreground blocker", (-1.1, .50, .9), (1.1, 1.50, 1.3), (.81, .17, .12))
+    # This solid crosses the section and sits outside the test section box.
+    solid("IFCWALL", FIN, "Lateral section fin", (1.22, .65, -1.3), (1.47, 1.35, 1.3), (.20, .78, .28))
+    # No foreground geometry covers this rear witness. A reversed cut must
+    # remove it, while an unsectioned view must display it.
+    solid("IFCWALL", REAR, "Rear side witness", (-1.47, .65, -1.3), (-1.22, 1.35, -.9), (.67, .33, .73))
+    header = ("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('ViewDefinition [DesignTransferView]'),'2;1');\n"
+              "FILE_NAME('beam-section.ifc','2026-11-29T00:00:00',(''),(''),'Container','','');\n"
+              "FILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n")
+    path.write_text(header + "\n".join(step.elements) + "\nENDSEC;\nEND-ISO-10303-21;\n", encoding="ascii")
+
+
+def sequence(path, samples, actions):
+    frames = {}
+    for frame, changes in actions.items():
+        frames.setdefault(frame, {}).update(changes)
+    for frame, (_, pixel) in samples.items():
+        frames.setdefault(frame, {})["depthProbe"] = pixel
+    save(path, {"schemaVersion": 1, "frames": max(samples), "sampleFrames": sorted(samples),
+                "events": [dict(frame=frame, **entries) for frame, entries in sorted(frames.items())]})
+
+
+def viewpoint(action, path=None):
+    event = {"action": action}
+    if path is not None:
+        event["path"] = str(path)
+    return {"bimViewpoint": event}
+
+
+def original_sequence(path, exports):
+    samples = {7: ("section", CENTER), 11: ("changed", CENTER), 15: ("local-restore", CENTER),
+               21: ("reversed", CENTER), 28: ("box", CENTER), 34: ("open", CENTER),
+               40: ("sidecar-reimport", CENTER), 45: ("hatching-off", CENTER)}
+    pick = {"viewportPointer": {"action": "select", "pixel": CENTER}}
+    overlays_off = {"bimFloorPlan": {**PLAN, "enabled": False}, "bimAnnotations": {}}
+    sequence(path, samples, {
+        1: {"orthographic": True, "sectionPlane": SECTION, "bimFloorPlan": PLAN,
+            "bimAnnotations": ANNOTATIONS},
+        3: pick,
+        4: viewpoint("capture"),
+        6: viewpoint("export", exports["section"]),
+        8: {"orthographic": False, "sectionPlaneEnabled": False, **overlays_off},
+        10: pick,
+        13: viewpoint("restore"),
+        17: {"sectionPlane": REVERSED_SECTION, **overlays_off},
+        19: pick,
+        20: viewpoint("export", exports["reversed"]),
+        23: {"sectionPlaneEnabled": False, "bimBoxClip": BOX},
+        25: pick,
+        27: viewpoint("export", exports["box"]),
+        30: {"bimBoxClip": NO_BOX},
+        32: pick,
+        33: viewpoint("export", exports["open"]),
+        36: viewpoint("import", exports["section"]),
+        42: {"bimAnnotations": {"capFill": True}},
+    })
+    return samples
+
+
+def run(renderer, model_path, spec, output, technique, layer_env):
+    image = output / "viewport.png"
+    command = capture_command(renderer, model_path, spec, image, technique)
+    command.remove("--no-ui")
+    for flag, values in (("--import-scale", (IMPORT_SCALE,)), ("--width", (WIDTH,)),
+                         ("--height", (HEIGHT,)), ("--camera-position", CAMERA), ("--camera-target", TARGET),
+                         ("--environment-intensity", (.4,))):
+        start = command.index(flag) + 1
+        command[start:start + len(values)] = list(map(str, values))
+    command.extend(["--tone-map", "neutral"])
+    save(output / "command.json", command)
+    log = output / "renderer.log"
+    with log.open("w", encoding="utf-8") as stream:
+        process = subprocess.run(command, cwd=renderer.parent, stdout=stream, stderr=subprocess.STDOUT, env=layer_env,
+                                 timeout=180, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return image, log, process.returncode
+
+
+def validate_run(output, validation_layer):
+    _, log, exit_code = output
+    messages = log.read_text(encoding="utf-8", errors="replace")
+    require(exit_code == 0 and not validation_log_error(messages), f"Vulkan capture failed ({exit_code}): {log}")
+    verify_layers(messages, validation_layer, None)
+
+
+def captures(target, frames, technique, model):
+    from PIL import Image
+
+    result = {}
+    for frame, (name, pixel) in frames.items():
+        image = sample_path(target, frame, max(frames))
+        state = json.loads(image.with_suffix(".telemetry.json").read_bytes())
+        receipt = json.loads(Path(f"{image}.capture.json").read_bytes())
+        require(state["technique"] == technique and state["validationEnabled"] and state["msaaSamples"] == 1
+                and not state["taa"]["enabled"] and Path(state["scene"]["auxiliary"]).resolve() == model.resolve(),
+                f"Unexpected renderer state: {image}")
+        imported = state["scene"]["import"]
+        require(imported["status"] == "Complete" and imported["sourceProducts"] == imported["importedProducts"] == 4,
+                f"Incomplete IFC fixture import: {imported}")
+        require((receipt["width"], receipt["height"], receipt["source"], receipt["includesUi"]) ==
+                (WIDTH, HEIGHT, "viewport", False), f"Unexpected capture route: {receipt}")
+        probe = state["depthProbe"]
+        require(probe["pixel"] == pixel and probe["sceneInteraction"]["rawGpuId"] is not None,
+                f"Missing independent GPU query: {probe}")
+        hit = probe["sceneInteraction"]["bim"]
+        with Image.open(image) as png:
+            require(png.format == "PNG" and png.size == (WIDTH, HEIGHT), f"Invalid capture: {image}")
+            rgb = np.asarray(png.convert("RGB"))
+        result[name] = {"image": str(image), "pixels": rgb, "camera": state["camera"],
+                        "hit": hit, "selected": state["gui"]["selectedBimObjectIndex"],
+                        "floorPlan": state["bim"]["floorPlan"]}
+    return result
+
+
+def matching_camera(first, second):
+    for key in ("position", "unjitteredViewProjColumns"):
+        np.testing.assert_allclose(first[key], second[key], rtol=0., atol=2.e-5, err_msg=f"Viewpoint changed {key}")
+
+
+def matching_view(first, second, compare_pixels=True):
+    matching_camera(first["camera"], second["camera"])
+    require(first["hit"]["guid"] == second["hit"]["guid"], f"Viewpoint changed clip result: {second['image']}")
+    if compare_pixels:
+        delta = np.abs(first["pixels"].astype(np.int16) - second["pixels"].astype(np.int16))
+        require(np.count_nonzero(np.max(delta, axis=-1) > 2) <= WIDTH * HEIGHT * .002,
+                f"Viewpoint changed visible coverage or editor presentation: {second['image']}")
+
+
+def require_hit(sample, guid, selected=False):
+    hit = sample["hit"]
+    require((hit["guid"] if hit else None) == guid,
+            f"Wrong geometry at viewpoint probe: {sample['image']}: {hit}")
+    if selected:
+        require(hit["objectIndex"] == sample["selected"],
+                f"BCF or local restore lost selected IFC GUID {guid}: {sample['image']}")
+
+
+def vec(element, path):
+    result = np.array([float(element.findtext(f"{path}/{axis}", "nan")) for axis in ("X", "Y", "Z")])
+    require(np.isfinite(result).all(), f"Incomplete BCF coordinates in {path}")
+    return result
+
+
+def renderer_to_bcf(point, *, direction=False):
+    # The IFC axes are X right, Y along renderer -Z and Z along renderer Y.
+    # IMPORT_SCALE world units per physical metre is independent of STEP's millimetre authoring.
+    x, y, z = point
+    return np.array([x, -z, y]) / (1. if direction else IMPORT_SCALE)
+
+
+def expected_planes(kind):
+    if kind == "section":
+        return [((0., -1., 0.), -.25)]
+    if kind == "reversed":
+        return [((0., 1., 0.), .25)]
+    if kind == "box":
+        lower = (-.585, .25, .225)
+        upper = (.585, 1.25, .775)
+        return [(tuple(np.eye(3)[axis] * sign), limit)
+                for axis in range(3) for sign, limit in ((-1, -lower[axis]), (1, upper[axis]))]
+    return []
+
+
+def standard_xml(path, kind, sample, schema=None, hidden=()):
+    if schema is not None:
+        from lxml import etree
+
+        parser = etree.XMLParser(no_network=True, resolve_entities=False)
+        xsd = etree.XMLSchema(etree.parse(str(schema), parser))
+        xsd.assertValid(etree.parse(str(path), parser))
+    root = ET.parse(path).getroot()
+    require(root.tag == "VisualizationInfo" and str(UUID(root.attrib["Guid"])) == root.attrib["Guid"],
+            f"Missing standard BCF viewpoint GUID: {path}")
+    camera = root.find("OrthogonalCamera")
+    require(camera is not None, f"Missing standard orthographic camera: {path}")
+    np.testing.assert_allclose(vec(camera, "CameraViewPoint"), renderer_to_bcf(sample["camera"]["position"]),
+                               rtol=0., atol=2.e-5)
+    np.testing.assert_allclose(vec(camera, "CameraDirection"), (0., 1., 0.), rtol=0., atol=2.e-5)
+    np.testing.assert_allclose(vec(camera, "CameraUpVector"), (0., 0., 1.), rtol=0., atol=2.e-5)
+    world_height = 2. / np.linalg.norm(np.asarray(sample["camera"]["unjitteredViewProjColumns"])[:3, 1])
+    np.testing.assert_allclose(float(camera.findtext("ViewToWorldScale")), world_height / IMPORT_SCALE,
+                               rtol=1.e-5, atol=0.)
+    np.testing.assert_allclose(float(camera.findtext("AspectRatio")), WIDTH / HEIGHT, rtol=1.e-5, atol=0.)
+    selected = tuple(item.attrib.get("IfcGuid") for item in root.findall("Components/Selection/Component"))
+    require(selected == (sample["hit"]["guid"],), f"Standard BCF lost selected IFC GUID: {path}: {selected}")
+    visibility = root.find("Components/Visibility")
+    require(visibility is not None and visibility.attrib["DefaultVisibility"] == "true",
+            f"Wrong standard BCF visibility mode: {path}")
+    exceptions = {node.attrib["IfcGuid"] for node in visibility.findall("Exceptions/Component")}
+    require(exceptions == set(hidden), f"Wrong standard BCF visibility exceptions: {path}: {exceptions}")
+    planes = []
+    for node in root.findall("ClippingPlanes/ClippingPlane"):
+        location, direction = vec(node, "Location"), vec(node, "Direction")
+        length = np.linalg.norm(direction)
+        require(length > 0. and math.isfinite(length), f"Invalid BCF clipping direction: {path}")
+        direction /= length
+        planes.append((direction, float(np.dot(direction, location))))
+    expected = expected_planes(kind)
+    require(len(planes) == len(expected), f"Wrong BCF clipping plane count: {path}: {len(planes)}")
+    for direction, offset in expected:
+        require(any(np.allclose(actual, direction, rtol=0., atol=2.e-5) and math.isclose(limit, offset, abs_tol=2.e-5)
+                    for actual, limit in planes), f"Wrong BCF plane direction or IFC metre offset: {path}: {planes}")
+    kept = {guid for guid, point in WITNESSES.items()
+            if all(np.dot(direction, renderer_to_bcf(point)) <= limit for direction, limit in planes)}
+    kept_expected = {"section": {BEAM, FIN, REAR}, "reversed": {BLOCKER}, "box": {BEAM}, "open": set(WITNESSES)}
+    require(kept == kept_expected[kind], f"Independent BCF reader retained the wrong IFC half-space: {path}: {kept}")
+    return {"selected": list(selected), "retainedWitnesses": sorted(kept),
+            "planes": [[*direction, limit] for direction, limit in planes], "visibilityExceptions": sorted(exceptions)}
+
+
+def project_witness(camera, guid):
+    matrix = np.asarray(camera["unjitteredViewProjColumns"]).T
+    clip = matrix @ [*WITNESSES[guid], 1.]
+    x, y = clip[:2] / clip[3]
+    require(abs(x) < .98 and abs(y) < .98, f"Fixture witness {guid} is outside the viewport: {(x, y)}")
+    return [math.floor((x * .5 + .5) * WIDTH), math.floor((.5 - y * .5) * HEIGHT)]
+
+
+def partner_sequence(path, exported, copies, lateral, rear):
+    samples = {5: ("relocated", CENTER), 10: ("standard-section", CENTER), 11: ("section-fin", lateral),
+               16: ("standard-reversed", CENTER), 17: ("reversed-rear", rear),
+               21: ("standard-box", CENTER), 22: ("box-fin", lateral),
+               26: ("standard-open", CENTER), 27: ("open-rear", rear), 32: ("standard-hidden", CENTER),
+               33: ("hidden-fin", lateral)}
+    sequence(path, samples, {
+        2: viewpoint("import", exported["section"]),
+        7: viewpoint("import", copies["section"]),
+        13: viewpoint("import", copies["reversed"]),
+        18: viewpoint("import", copies["box"]),
+        23: viewpoint("import", copies["open"]),
+        29: viewpoint("import", copies["hidden"]),
+        31: viewpoint("export", copies["reexported"]),
+    })
+    return samples
+
+
+def run_witness(renderer, output, technique, validation_bin, schema, generate_only):
+    model = output / "beam-section.ifc"
+    original = output / "original"
+    original.mkdir()
+    write_ifc(model)
+    spec = original / "sequence.json"
+    exported = {kind: original / f"{kind}.bcfv" for kind in ("section", "reversed", "box", "open")}
+    phases = original_sequence(spec, exported)
+    report = {"fixture": str(model), "technique": technique, "passed": False, "generateOnly": generate_only}
+    if generate_only:
+        return report
+    validation_layer, layer_receipt = layer_files(validation_bin, VALIDATION)
+    layer_env = layer_environment(output, {}, validation_bin, None)
+    report["validationLayer"] = layer_receipt
+    report["bimSha256"] = hashlib.sha256(model.read_bytes()).hexdigest()
+    report["rendererSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
+    first = run(renderer, model, spec, original, technique, layer_env)
+    validate_run(first, validation_layer)
+    local = captures(first[0], phases, technique, model)
+    require_hit(local["section"], BEAM, selected=True)
+    require_hit(local["changed"], BLOCKER, selected=True)
+    require_hit(local["local-restore"], BEAM, selected=True)
+    require_hit(local["reversed"], BLOCKER, selected=True)
+    require_hit(local["box"], BEAM, selected=True)
+    require_hit(local["open"], BLOCKER, selected=True)
+    require_hit(local["sidecar-reimport"], BEAM, selected=True)
+    require(not np.allclose(local["section"]["camera"]["unjitteredViewProjColumns"],
+                            local["changed"]["camera"]["unjitteredViewProjColumns"]),
+            "The intervening view did not change the camera projection")
+    baseline_plan = local["section"]["floorPlan"]
+    require(baseline_plan["requested"] and not local["changed"]["floorPlan"]["requested"],
+            "The intervening view did not change the floor-plan presentation")
+    for key in ("local-restore", "sidecar-reimport"):
+        matching_view(local["section"], local[key])
+        require(local[key]["floorPlan"] == baseline_plan, f"{key} did not restore floor-plan settings")
+    matching_view(local["section"], local["hatching-off"], compare_pixels=False)
+    require_hit(local["hatching-off"], BEAM, selected=True)
+    reference_pixels = local["section"]["pixels"].astype(np.int16)
+    hatching_delta = np.abs(reference_pixels - local["hatching-off"]["pixels"].astype(np.int16))
+    hatch_mask = np.max(hatching_delta, axis=-1) > 5
+    report["hatchingWitnessPixels"] = int(np.count_nonzero(hatch_mask))
+    require(report["hatchingWitnessPixels"] > 8, "The section fixture did not expose cap hatching")
+
+    def require_hatching(sample):
+        delta = np.abs(reference_pixels[hatch_mask] - sample["pixels"][hatch_mask].astype(np.int16))
+        require(np.mean(np.max(delta, axis=-1) <= 2) >= .9, f"Viewpoint did not restore cap hatching: {sample['image']}")
+
+    for key in ("local-restore", "sidecar-reimport"):
+        require_hatching(local[key])
+    report["standard"] = {kind: standard_xml(path, kind, local[kind], schema) for kind, path in exported.items()}
+
+    partner = output / "partner"
+    partner.mkdir()
+    relocated = partner / "relocated.ifc"
+    shutil.copyfile(model, relocated)
+    require(hashlib.sha256(relocated.read_bytes()).hexdigest() == report["bimSha256"],
+            "Relocated fixture is not byte-identical")
+    # Hand only the standard documents to the independent reader. The
+    # visibility witness is authored without Container's project metadata.
+    copies = {kind: partner / f"{kind}.bcfv" for kind in exported}
+    for kind, path in exported.items():
+        shutil.copyfile(path, copies[kind])
+    copies["hidden"], copies["reexported"] = (partner / f"{name}.bcfv" for name in ("hidden", "reexported"))
+    hidden = ET.parse(copies["section"])
+    visibility = hidden.find("Components/Visibility")
+    ET.SubElement(ET.SubElement(visibility, "Exceptions"), "Component", {"IfcGuid": FIN})
+    hidden.write(copies["hidden"], encoding="utf-8", xml_declaration=True)
+    standard_xml(copies["hidden"], "section", local["section"], schema, hidden=(FIN,))
+    partner_spec = partner / "sequence.json"
+    lateral = project_witness(local["section"]["camera"], FIN)
+    rear = project_witness(local["section"]["camera"], REAR)
+    phases = partner_sequence(partner_spec, exported, copies, lateral, rear)
+    second = run(renderer, relocated, partner_spec, partner, technique, layer_env)
+    validate_run(second, validation_layer)
+    restored = captures(second[0], phases, technique, relocated)
+    matching_view(local["section"], restored["relocated"])
+    require_hit(restored["relocated"], BEAM, selected=True)
+    require_hatching(restored["relocated"])
+    for kind in exported:
+        sample = restored[f"standard-{kind}"]
+        matching_view(local[kind], sample, compare_pixels=False)
+        require_hit(sample, local[kind]["hit"]["guid"], selected=True)
+    matching_view(local["section"], restored["standard-hidden"], compare_pixels=False)
+    require_hit(restored["standard-hidden"], BEAM, selected=True)
+    for key, expected in (("section-fin", FIN), ("reversed-rear", None), ("box-fin", None),
+                          ("open-rear", REAR), ("hidden-fin", None)):
+        require_hit(restored[key], expected)
+    report["standard"]["reexported"] = standard_xml(copies["reexported"], "section", restored["standard-hidden"],
+                                                   schema, hidden=(FIN,))
+
+    revision = output / "incompatible"
+    revision.mkdir()
+    revision_spec = revision / "sequence.json"
+    sequence(revision_spec, {8: ("must-not-capture", CENTER)}, {2: viewpoint("import", exported["section"])})
+    # Exercise a new revision at the very same path, even with all IFC GUIDs
+    # still present, and preserve the original generated fixture afterwards.
+    data = model.read_bytes()
+    try:
+        model.write_bytes(data.replace(b"'Section witness'", b"'Changed IFC revision'", 1))
+        require(model.read_bytes() != data, "Fixture bytes did not change")
+        third = run(renderer, model, revision_spec, revision, technique, layer_env)
+        error = third[1].read_text(encoding="utf-8", errors="replace").lower()
+        require(third[2] != 0 and not third[0].exists() and "viewpoint" in error
+                and any(word in error for word in ("incompatib", "match", "revision", "fingerprint", "different model")),
+                f"Incompatible model was not explicitly rejected before capture: {third[1]}")
+    finally:
+        model.write_bytes(data)
+    report["incompatibleRevisionRejected"] = True
+    for label, lane in (("local", local), ("partner", restored)):
+        report[label] = {key: {k: v for k, v in sample.items() if k != "pixels"}
+                         for key, sample in lane.items()}
+    report["xsdValidated"] = schema is not None
+    report["passed"] = True
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--renderer", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--validation-layer", "--layer-dir", type=Path)
+    parser.add_argument("--bcf-schema", type=Path, help="Offline buildingSMART 3.0 visinfo.xsd alongside shared-types.xsd")
+    parser.add_argument("--technique", choices=TECHNIQUES, action="append")
+    parser.add_argument("--generate-only", action="store_true")
+    args = parser.parse_args()
+    if not args.generate_only and os.environ.get(OPT_IN) != "1":
+        print(f"SKIP: set {OPT_IN}=1 to run GPU captures")
+        return 77
+    if not args.generate_only and (args.renderer is None or args.validation_layer is None):
+        parser.error("--renderer and --validation-layer are required for GPU captures")
+    renderer = args.renderer.resolve(strict=True) if args.renderer else None
+    validation = args.validation_layer.resolve(strict=True) if args.validation_layer else None
+    schema = args.bcf_schema.resolve(strict=True) if args.bcf_schema else None
+    args.output.mkdir(parents=True, exist_ok=True)
+    output = Path(tempfile.mkdtemp(prefix="run-", dir=args.output.resolve()))
+    for technique in args.technique or TECHNIQUES:
+        lane = output / technique
+        lane.mkdir()
+        try:
+            report = run_witness(renderer, lane, technique, validation, schema, args.generate_only)
+        except Exception:
+            print(f"{technique} evidence: {lane}", flush=True)
+            raise
+        save(lane / "results.json", report)
+        print(f"{technique}: {lane / 'results.json'}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

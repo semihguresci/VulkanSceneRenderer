@@ -12,7 +12,6 @@
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <fstream>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -310,10 +309,8 @@ void RendererFrontend::saveBimClashViewpoint(size_t row, const std::filesystem::
   markup.pins.push_back({.guid = container::ui::bcf::StablePinGuid(first.guid, first.sourceId, snapshot.label),
                          .label = snapshot.label, .hasLocation = true, .location = glm::vec3(hit.position),
                          .ifcGuid = std::string(first.guid), .sourceId = std::string(first.sourceId)});
-  std::ofstream output(path, std::ios::binary);
-  output << container::ui::bcf::ExportVisualizationInfo(snapshot, markup);
-  output.close();
-  if (!output) throw std::runtime_error("Could not write the BCF clash viewpoint");
+  if (!container::ui::bcf::SaveVisualizationInfo(snapshot, markup, path))
+    throw std::runtime_error("Could not write the BCF clash viewpoint");
 }
 
 void RendererFrontend::applyCaptureBimClash(const container::temporal::CaptureBimClash& request) {

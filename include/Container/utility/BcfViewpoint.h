@@ -19,6 +19,9 @@ struct BcfTopic {
   std::string priority{};
   std::vector<std::string> labels{};
   std::vector<std::string> tags{};
+  std::string type{};
+  std::string creationDate{};
+  std::string creationAuthor{};
 };
 
 struct BcfComment {
@@ -83,6 +86,7 @@ struct BcfTopicFolder {
                                         std::string_view sourceId,
                                         std::string_view topicGuid = {});
 
+// The standards XML is available independently of the paired Container state.
 [[nodiscard]] std::string ExportVisualizationInfo(
     const ViewpointSnapshotState& snapshot);
 

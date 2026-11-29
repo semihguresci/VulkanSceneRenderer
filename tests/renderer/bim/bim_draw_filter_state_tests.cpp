@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <initializer_list>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -59,6 +61,44 @@ TEST(BimDrawFilterStateTests, FiltersAndMergesInstancedSurfaceCommands) {
   EXPECT_EQ(lists.opaqueSingleSidedDrawCommands[0].instanceCount, 2u);
   EXPECT_TRUE(state.objectMatchesFilter(1u, filter, inputs));
   EXPECT_FALSE(state.objectMatchesFilter(2u, filter, inputs));
+}
+
+TEST(BimDrawFilterStateTests, ComponentVisibilityFiltersInstancesAndInvalidatesCachedDraws) {
+  std::vector<BimElementMetadata> metadata(3u);
+  for (uint32_t i = 0; i < metadata.size(); ++i) {
+    metadata[i].objectIndex = i;
+    metadata[i].type = i == 2u ? "IfcDoor" : "IfcWall";
+  }
+  const std::vector<DrawCommand> surfaceDraws{
+      {.objectIndex = 0u, .firstIndex = 12u, .indexCount = 6u, .instanceCount = 3u},
+  };
+  container::renderer::BimGeometryDrawLists nativeCurves;
+  nativeCurves.opaqueDrawCommands = surfaceDraws;
+  auto inputs = makeInputs(1u, metadata, surfaceDraws);
+  inputs.nativeCurveDrawLists = &nativeCurves;
+
+  BimDrawFilter filter{};
+  filter.typeFilterEnabled = true;
+  filter.type = "IfcWall";
+  filter.componentVisibility = std::make_shared<const std::vector<uint8_t>>(
+      std::initializer_list<uint8_t>{0, 1, 1});
+  BimDrawFilterState state;
+  EXPECT_TRUE(filter.active());
+  EXPECT_TRUE(filter.requiresCpuFiltering());
+  EXPECT_FALSE(state.objectMatchesFilter(0u, filter, inputs));
+  EXPECT_TRUE(state.objectMatchesFilter(1u, filter, inputs));
+  EXPECT_FALSE(state.objectMatchesFilter(2u, filter, inputs));
+  const auto &first = state.filteredDrawLists(filter, inputs);
+  ASSERT_EQ(first.opaqueSingleSidedDrawCommands.size(), 1u);
+  EXPECT_EQ(first.opaqueSingleSidedDrawCommands.front().objectIndex, 1u);
+  ASSERT_EQ(first.nativeCurves.opaqueDrawCommands.size(), 1u);
+  EXPECT_EQ(first.nativeCurves.opaqueDrawCommands.front().objectIndex, 1u);
+
+  filter.componentVisibility = std::make_shared<const std::vector<uint8_t>>(
+      std::initializer_list<uint8_t>{1, 0, 1});
+  const auto &updated = state.filteredDrawLists(filter, inputs);
+  ASSERT_EQ(updated.opaqueSingleSidedDrawCommands.size(), 1u);
+  EXPECT_EQ(updated.opaqueSingleSidedDrawCommands.front().objectIndex, 0u);
 }
 
 TEST(BimDrawFilterStateTests, SelectionFiltersUseProductIdentity) {
