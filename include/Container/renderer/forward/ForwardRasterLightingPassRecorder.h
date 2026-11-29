@@ -14,6 +14,14 @@ hasForwardRasterNativePrimitiveDraws(const FrameRecordParams &p);
 [[nodiscard]] RenderPassReadiness
 checkForwardRasterLightingPassReadiness(const FrameRecordParams& p);
 
+[[nodiscard]] bool hasForwardRasterReflectionLightingInputs(const FrameRecordParams& p);
+
+[[nodiscard]] bool recordForwardRasterReflectionLightingPassCommands(
+    VkCommandBuffer commandBuffer, const FrameRecordParams& p);
+
+[[nodiscard]] bool recordForwardRasterPostReflectionLightingPassCommands(
+    VkCommandBuffer commandBuffer, const FrameRecordParams& p, bool oitActive);
+
 [[nodiscard]] bool
 recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
                                         const FrameRecordParams& p,

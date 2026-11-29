@@ -1,4 +1,4 @@
-"""Compare a known reflected target against the deferred raster IBL fallback."""
+"""Compare a known reflected target against the raster IBL fallback."""
 
 import argparse
 import json
@@ -14,7 +14,7 @@ from PIL import Image
 
 from gltf_accessor_runtime_regression import Asset
 from gltf_extended_materials_runtime_regression import validation_log_error
-from graphics_concurrency_benchmark import file_identity, validation_environment
+from graphics_concurrency_benchmark import file_identity, measurement, stats, validation_environment
 
 
 WIDTH, HEIGHT = 480, 360
@@ -31,6 +31,8 @@ ODD_EXTENT = (483, 363)
 WIDE_EXTENT = (1920, 1080)
 VALIDATION_INSERTED = re.compile(r'Insert instance layer "VK_LAYER_KHRONOS_validation" \(([^\r\n]+)\)')
 GPU_OPT_IN = "CONTAINER_RUN_GPU_VISUAL_REGRESSION"
+RASTER_TECHNIQUES = ("deferred-raster", "forward-raster")
+FORWARD_TRACE_SHADER = "screen_reflections_forward.comp.spv"
 
 
 def fixture(path, roughness, card_color=(1, .015, .008, 1), *, card_center=CARD_CENTER,
@@ -268,26 +270,31 @@ def verify_marcher(output, capture, evidence, fallback_renderer):
     result["roughness"] = dict(smoothConfidence=smooth_confidence, roughConfidence=rough_confidence,
                                ineligibleReason=int(rough_codes[y, x]))
 
-    offscreen_center = np.array([.35, 2.8, -1.5])
+    result["offscreen"] = verify_screen_exit(output, diagnostic)
     down = np.array([0., -.5, 0.])
-    (x, y), receiver, hit_pixel, distance = analytic_hit(offscreen_center, down)
-    assert 0 <= x < WIDTH and 0 <= y < HEIGHT and hit_pixel[1] < 0 and 0 < distance < TRACE_LIMIT
-    # Keep only the receiver under the test pixel. The bias and first step leave
-    # this one-row patch, so no other surface can supersede the clipped exit.
-    fixture(output / "marcher-offscreen.gltf", .045, card_center=offscreen_center, card_size=(.45, .30),
-            floor_patch=(float(receiver[0]), float(receiver[2]), .08, .01))
-    outside, reason = (diagnostic(f"marcher-offscreen-{mode}", mode, model="marcher-offscreen.gltf", target=down)
-                       for mode in ("hit-uv", "miss-reason"))
-    reason_code = int(miss_codes(reason)[y, x])
-    assert np.all(outside[y, x] == 0) and reason_code == MISS_SCREEN_EXIT, (x, y, outside[y, x], reason_code)
     capture("marcher-offscreen-miss-display", "miss-reason", model="marcher-offscreen.gltf", target=down, no_query=True)
-    result["offscreen"] = dict(receiverPixel=[x, y], projectedHitPixel=hit_pixel.tolist(), reason=reason_code)
     result["longLow"] = verify_long_low(output, capture, evidence)
 
     if fallback_renderer is not None:
         fallback = diagnostic("marcher-mip-zero-hit", "hit-uv", alternate=fallback_renderer)
         result["mipZeroFallback"] = checked_hit(fallback)
     return result
+
+
+def verify_screen_exit(output, capture):
+    offscreen_center = np.array([.35, 2.8, -1.5])
+    target = np.array([0., -.5, 0.])
+    (x, y), receiver, hit_pixel, distance = analytic_hit(offscreen_center, target)
+    assert 0 <= x < WIDTH and 0 <= y < HEIGHT and hit_pixel[1] < 0 and 0 < distance < TRACE_LIMIT
+    # Keep the receiver under the probe. The bias and first step leave this
+    # one-row patch, so no other surface can supersede the clipped exit.
+    fixture(output / "marcher-offscreen.gltf", .045, card_center=offscreen_center, card_size=(.45, .30),
+            floor_patch=(float(receiver[0]), float(receiver[2]), .08, .01))
+    outside, reason = (capture(f"marcher-offscreen-{mode}", mode, model="marcher-offscreen.gltf", target=target)
+                       for mode in ("hit-uv", "miss-reason"))
+    reason_code = int(miss_codes(reason)[y, x])
+    assert np.all(outside[y, x] == 0) and reason_code == MISS_SCREEN_EXIT, (x, y, outside[y, x], reason_code)
+    return dict(receiverPixel=[x, y], projectedHitPixel=hit_pixel.tolist(), reason=reason_code)
 
 
 def verify_furnace(output, capture, environments):
@@ -633,7 +640,7 @@ def verify_denoise_lifecycle(output, capture):
     frames, samples = capture("denoise-lifecycle", "history", sequence=sequence, no_query=True)
     observed = {frame: sample["route"]["historyReprojected"] for frame, sample in samples.items()}
     assert observed == expected, (observed, expected)
-    assert not samples[8]["pass"] or not samples[8]["pass"]["active"], samples[8]
+    assert samples[8]["pass"]["active"], samples[8]
     assert samples[9]["pass"]["active"], samples[9]
     assert frames[12].shape[:2] == (HEIGHT, WIDTH) and frames[13].shape[:2] == ODD_EXTENT[::-1]
     assert samples[13]["route"]["historyAllocationBytes"] >= math.prod(ODD_EXTENT) * 32
@@ -645,7 +652,7 @@ def verify_denoising(output, capture):
                 lifecycle=verify_denoise_lifecycle(output, capture))
 
 
-def verify_bim_overlay(output, capture):
+def verify_bim_overlay(output, capture, technique="deferred-raster"):
     from bim_floor_plan_runtime_regression import panel, settings
 
     # The wall's floor-plan line is on the same view ray as the visible card,
@@ -685,16 +692,19 @@ def verify_bim_overlay(output, capture):
             plan = state["bim"]["floorPlan"]
             enabled = name in ("no-depth", "depth")
             assert metadata["source"] == "viewport" and not metadata["includesUi"] and metadata["displayMode"] == 0, metadata
-            assert (metadata["width"], metadata["height"]) == (WIDTH, HEIGHT) and state["technique"] == "deferred-raster"
+            assert (metadata["width"], metadata["height"]) == (WIDTH, HEIGHT) and state["technique"] == technique
             assert plan["requested"] == enabled and plan["enabled"] == enabled, (mode, name, plan)
             if enabled:
-                assert plan["viewportRoute"] == "scene-color" and plan["depthTest"] == (name == "depth"), (mode, name, plan)
+                depth = name == "depth"
+                assert plan["depthTest"] == depth, (mode, name, plan)
+                assert plan["viewportRoute"] == ("scene-color" if depth else "presentation-overlay"), (mode, name, plan)
+                assert plan["recordedRoute"] == ("scene-color" if depth else "presentation"), (mode, name, plan)
             reflection_pass = frame_evidence["pass"]
             assert bool(reflection_pass and reflection_pass["active"]) == (mode == "high"), (mode, name, reflection_pass)
             post_pass = next((entry for entry in state["passes"] if entry["name"] == "BimReflectionDisplayOverlays"), None)
             if mode == "off":
                 assert not post_pass or not post_pass["active"], (mode, name, post_pass)
-            elif enabled:
+            elif name == "depth":
                 assert post_pass and post_pass["active"] and post_pass["gpuTimed"], (mode, name, post_pass)
             if mode == "high":
                 route = frame_evidence["route"]
@@ -722,6 +732,132 @@ def verify_bim_overlay(output, capture):
         assert visible["greenPixels"] >= 3 and visible["maxGreenGain"] > 24, (mode, deltas)
         assert deltas["depth"]["card"]["changedPixels"] == 0, (mode, deltas)
         assert all(phase["mirror"]["maximumRgbDelta"] == 0 for phase in deltas.values()), (mode, deltas)
+    return result
+
+
+def verify_raster_history(capture, technique):
+    other = next(name for name in RASTER_TECHNIQUES if name != technique)
+    cut = (EYE + [6, 0, 0]).tolist()
+    expected = {1: False, 3: True, 5: False, 7: False, 8: True, 9: False, 11: True,
+                13: False, 14: True, 15: False, 17: True}
+    plan = {
+        "schemaVersion": 1, "frames": max(expected), "sampleFrames": list(expected),
+        "camera": [{"frame": frame, "position": position, "target": TARGET.tolist()}
+                   for frame, position in ((1, EYE.tolist()), (4, EYE.tolist()), (5, cut),
+                                           (6, cut), (7, EYE.tolist()))],
+        "events": [{"frame": 9, "resize": list(ODD_EXTENT)}, {"frame": 13, "technique": other},
+                   {"frame": 15, "technique": technique}],
+    }
+    images, samples = capture("parity-history", "history", sequence=plan, no_query=True, linear=True)
+    for frame, state in samples.items():
+        route = state["route"]
+        extent = (WIDTH, HEIGHT) if frame < 9 else ODD_EXTENT
+        assert state["technique"] == (other if frame in (13, 14) else technique), state
+        assert state["pass"]["active"] and route["recordedSamples"] == 1, state
+        assert route["historyAvailable"] and route["historyReprojected"] == expected[frame], state
+        assert images[frame].shape[:2] == extent[::-1], (frame, images[frame].shape)
+        assert bool(np.any(images[frame][..., 0])) == expected[frame], frame
+    return dict(historyAfterEvents=expected, resizedExtent=list(ODD_EXTENT))
+
+
+def reflection_gpu_timing(samples, warmup, count):
+    state = json.loads(Path(samples[max(samples)]["telemetry"]).read_bytes())
+    assert all(sample["technique"] == state["technique"] for sample in samples.values()), samples
+    rows = [row for row in state["frameHistory"] if warmup <= row["frameIndex"] < warmup + count]
+    assert [row["frameIndex"] for row in rows] == list(range(warmup, warmup + count)), rows
+    assert all(row["cpuPhasesMs"]["Screenshot"] == 0 for row in rows), rows
+    assert all(row.get("gpuFrameIndex") == row["frameIndex"] and measurement(row.get("gpuGraphicsMs"))
+               and row["gpuGraphicsMs"] > 0 for row in rows), rows
+    assert len({row["gpuRecordingSerial"] for row in rows}) == count, rows
+    timings, serials = {}, set()
+    for sample in samples.values():
+        probe = json.loads(Path(sample["telemetry"]).read_bytes())
+        profiler = probe["gpuProfiler"]
+        serial = profiler["recordingSerial"]
+        assert profiler["available"] and serial > 0, profiler
+        if serial in serials:
+            continue
+        serials.add(serial)
+        for entry in probe["passes"]:
+            if entry["name"] in ("Lighting", "ReflectionSurfaceIds", "ScreenReflections") and entry["active"]:
+                assert entry["gpuTimed"] and measurement(entry["gpuMs"]) and entry["gpuMs"] > 0, entry
+                timings.setdefault(entry["name"], []).append(entry["gpuMs"])
+    assert len(serials) >= 4 and len(timings["Lighting"]) == len(serials), (serials, timings)
+    if samples[max(samples)]["route"]:
+        assert len(timings["ScreenReflections"]) == len(serials), (serials, timings)
+    return dict(build=state["build"], gpu=state["gpu"], driverVersion=state["driverVersion"],
+                graphicsScopeMs=stats(row["gpuGraphicsMs"] for row in rows),
+                passMs={name: stats(values) for name, values in timings.items()})
+
+
+def verify_forward_parity(output, capture, evidence, *, expect_unavailable, missing_forward=None):
+    if expect_unavailable:
+        off = capture("forward-baseline-off", "off", forward=True, no_query=True, linear=True)
+        high = capture("forward-baseline-high", "high", forward=True, no_query=True, linear=True)
+        np.testing.assert_array_equal(high, off)
+        observed = evidence["forward-baseline-high"]
+        assert not observed["pass"] or not observed["pass"]["active"], observed
+        assert not observed["resources"].get("recordedSamples", 0), observed
+        return {"unavailableBaseline": True}
+
+    result = {}
+    warmup, count = 8, 24
+    timing_frames = list(range(warmup + count + 2, warmup + count + 13, 2))
+    steady = {"schemaVersion": 1, "frames": timing_frames[-1], "sampleFrames": timing_frames}
+    (x, y), _, _, _ = analytic_hit()
+    patch = np.s_[y - 3:y + 4, x - 3:x + 4]
+    for technique in RASTER_TECHNIQUES:
+        def render(label, mode, **options):
+            return capture(f"{technique}-{label}", mode, forward=technique == "forward-raster", **options)
+
+        row = result[technique] = {"receiverPixel": [x, y], "timing": {}, "redGain": {}}
+        for mode in ("off", "low", "high"):
+            frames, records = render(f"parity-mirror-{mode}", mode, no_query=True, linear=True, sequence=steady)
+            image = frames[timing_frames[-1]]
+            for record in records.values():
+                route = record["route"]
+                assert record["technique"] == technique, record
+                if mode == "off":
+                    assert not record["pass"] or not record["pass"]["active"], record
+                else:
+                    assert record["pass"]["active"] and route["recordedSamples"] == 1, record
+                    assert route["mode"] == (1 if mode == "low" else 2), record
+                    assert route["depthPyramidUsed"] and route["historyReprojected"] and not route["rayFallbackActive"], record
+                    assert not route.get("unavailableReason"), record
+            row["timing"][mode] = reflection_gpu_timing(records, warmup, count)
+            if mode == "off":
+                mirror_off = image
+                continue
+            gain = float((image[patch] - mirror_off[patch])[..., 0].mean())
+            assert gain > .08, (technique, mode, gain)
+            row["redGain"][mode] = gain
+        if technique == "forward-raster" and missing_forward:
+            fallback = render("parity-unavailable-shader", "high", no_query=True, linear=True, alternate=missing_forward)
+            fallback_state = evidence[f"{technique}-parity-unavailable-shader"]
+            reason = fallback_state["resources"].get("unavailableReason", "")
+            assert FORWARD_TRACE_SHADER in reason and not fallback_state["resources"]["recordedSamples"], fallback_state
+            state = json.loads(Path(fallback_state["telemetry"]).read_bytes())
+            assert any(entry["name"] == "Lighting" and entry["active"] for entry in state["passes"]), state["passes"]
+            np.testing.assert_array_equal(fallback, mirror_off)
+            row["missingForwardShader"] = reason
+
+        rough = {mode: render(f"parity-rough-{mode}", mode, model="rough.gltf", no_query=True, linear=True)
+                 for mode in ("off", "low", "high")}
+        for mode in ("low", "high"):
+            np.testing.assert_allclose(rough[mode], rough["off"], atol=.002, rtol=0,
+                                       err_msg=f"{technique}: {mode} reflected on the rough receiver")
+
+        def diagnostic(label, mode, **options):
+            return render(label, mode, no_query=True, linear=True, **options)
+
+        row["hit"] = checked_hit(diagnostic("parity-mirror-hit", "hit-uv"))
+        row["screenExit"] = verify_screen_exit(output, diagnostic)
+        screen_only = render("parity-screen-only", "high", no_query=True, no_history=True, linear=True)
+        unavailable = render("parity-ray-unavailable", "high", no_query=True, no_history=True, linear=True, hybrid=True)
+        np.testing.assert_array_equal(screen_only, unavailable)
+        row["rayFallbackUnavailable"] = True
+        row["history"] = verify_raster_history(render, technique)
+        row["bimOverlay"] = verify_bim_overlay(output, render, technique)
     return result
 
 
@@ -1008,6 +1144,12 @@ def main():
     parser.add_argument("--denoise", action="store_true", help="Measure scene-linear disocclusion trails and denoising")
     parser.add_argument("--marcher", action="store_true", help="Run the focused raster-only Hi-Z and numeric EXR checks")
     parser.add_argument("--energy", action="store_true", help="Check scene-linear furnace energy and screen-edge fading")
+    parser.add_argument("--forward-parity", action="store_true",
+                        help="Check both raster engines for trace, cut/resize, overlay isolation and GPU cost")
+    parser.add_argument("--expect-forward-unavailable", action="store_true",
+                        help="With --forward-parity, verify the old Forward inactive SSR control")
+    parser.add_argument("--missing-forward-renderer", type=Path,
+                        help="With --forward-parity, check an identical staged runtime without the Forward trace shader")
     parser.add_argument("--mip-zero-renderer", type=Path,
                         help="Also check a staged renderer with the optional reflection depth-pyramid shader omitted")
     parser.add_argument("--validation-manifest", type=Path, help="Use this Khronos synchronization validation layer")
@@ -1034,7 +1176,15 @@ def main():
         parser.error("--missing-ray-renderer requires --ray-policy")
     if args.mip_zero_renderer and not args.marcher:
         parser.error("--mip-zero-renderer requires --marcher")
+    if args.expect_forward_unavailable and not args.forward_parity:
+        parser.error("--expect-forward-unavailable requires --forward-parity")
+    if args.missing_forward_renderer and (not args.forward_parity or args.expect_forward_unavailable):
+        parser.error("--missing-forward-renderer requires --forward-parity on a Forward SSR build")
+    if args.forward_parity and (args.marcher or args.energy or args.ray_policy or args.ray_shadow_facing
+                                or args.denoise or args.bim_overlay or args.temporal or args.ray_fallback):
+        parser.error("--forward-parity is a focused run separate from the other suites")
     renderer, output = args.renderer.resolve(), args.output.resolve()
+    missing_forward = args.missing_forward_renderer.resolve(strict=True) if args.missing_forward_renderer else None
     output.mkdir(parents=True, exist_ok=args.managed_output)
     if args.managed_output:
         output = Path(tempfile.mkdtemp(prefix="run-", dir=output))
@@ -1095,7 +1245,8 @@ def main():
         log_path.write_text(log, encoding="utf-8")
         assert run.returncode == 0 and not validation_log_error(log), log_path
         layer = None
-        if args.marcher or args.energy or args.ray_policy or args.ray_shadow_facing or args.denoise or args.bim_overlay or validation:
+        if (args.marcher or args.energy or args.ray_policy or args.ray_shadow_facing or args.denoise or args.bim_overlay
+                or args.forward_parity or validation):
             matched = VALIDATION_INSERTED.search(log)
             assert matched, f"Could not confirm Khronos validation layer insertion: {log_path}"
             layer = file_identity(executable.parent / Path(matched[1]))
@@ -1117,25 +1268,31 @@ def main():
                 receipt = read_receipt(path)
                 route = receipt.get("screenReflections")
                 pass_state = next((p for p in receipt["passes"] if p["name"] == "ScreenReflections"), None)
-                routes[frame] = {"route": route, "pass": pass_state}
+                routes[frame] = {"route": route, "pass": pass_state, "technique": receipt["technique"]}
                 if args.denoise:
                     routes[frame].update(msaaSamples=receipt["msaaSamples"], supportedMsaaSamples=receipt["supportedMsaaSamples"])
                     routes[frame]["surfaceIdPass"] = next(
                         (p for p in receipt["passes"] if p["name"] == "ReflectionSurfaceIds"), None)
-                if linear or args.denoise or args.bim_overlay:
+                if linear or args.denoise or args.bim_overlay or args.forward_parity:
                     assert receipt["validationEnabled"], receipt
                     routes[frame].update(image=str(path), telemetry=str(path.with_suffix(".telemetry.json")),
                                          log=str(log_path), command=command, validationLayer=layer)
                 if linear:
-                    assert receipt["resolution"] == list(extent), receipt
-                    images[frame] = read_linear(path, extent)
+                    frame_extent = extent
+                    for event in sequence.get("events", ()):
+                        if event["frame"] <= frame and "resize" in event:
+                            frame_extent = tuple(event["resize"])
+                    assert receipt["resolution"] == list(frame_extent), receipt
+                    images[frame] = read_linear(path, frame_extent)
                 else:
                     with Image.open(path) as result:
                         images[frame] = np.array(result.convert("RGB"))
             evidence[label] = routes
             return images, routes
         receipt = read_receipt(image)
-        active = mode != "off" and not forward
+        missing_forward_route = forward and (args.expect_forward_unavailable or
+                                             (missing_forward is not None and executable == missing_forward))
+        active = mode != "off" and not missing_forward_route
         pass_state = next((entry for entry in receipt["passes"] if entry["name"] == "ScreenReflections"), None)
         assert bool(pass_state and pass_state["active"]) == active, (label, pass_state)
         if active:
@@ -1157,7 +1314,8 @@ def main():
         with Image.open(image) as result:
             return np.array(result.convert("RGB"))
 
-    if args.marcher or args.energy or args.ray_policy or args.ray_shadow_facing or args.denoise or args.bim_overlay:
+    if (args.marcher or args.energy or args.ray_policy or args.ray_shadow_facing or args.denoise or args.bim_overlay
+            or args.forward_parity):
         fallback = args.mip_zero_renderer.resolve(strict=True) if args.mip_zero_renderer else None
         missing = args.missing_ray_renderer.resolve(strict=True) if args.missing_ray_renderer else None
         renderer_id = file_identity(renderer)
@@ -1178,7 +1336,21 @@ def main():
                     staged = file_identity(missing.parent / "spv_shaders" / shader)
                     assert original["sha256"] == staged["sha256"], (original, staged)
                 result["missingRayRenderer"] = missing_id
-            if args.marcher:
+            if missing_forward:
+                missing_forward_id = file_identity(missing_forward)
+                assert missing_forward_id["sha256"] == renderer_id["sha256"], "The Forward fallback uses another executable"
+                source_shaders = renderer.parent / "spv_shaders"
+                staged_shaders = missing_forward.parent / "spv_shaders"
+                assert (source_shaders / FORWARD_TRACE_SHADER).is_file() and not (staged_shaders / FORWARD_TRACE_SHADER).exists()
+                original = file_identity(source_shaders / "screen_reflections.comp.spv")
+                staged = file_identity(staged_shaders / "screen_reflections.comp.spv")
+                assert original["sha256"] == staged["sha256"], (original, staged)
+                result["missingForwardRenderer"] = missing_forward_id
+            if args.forward_parity:
+                result["forwardParity"] = verify_forward_parity(output, capture, evidence,
+                                                               expect_unavailable=args.expect_forward_unavailable,
+                                                               missing_forward=missing_forward)
+            elif args.marcher:
                 result["marcher"] = verify_marcher(output, capture, evidence, fallback)
             elif args.energy:
                 result["energy"] = verify_energy(output, capture, evidence)
@@ -1195,13 +1367,18 @@ def main():
                 assert file_identity(fallback) == fallback_id, "Staged mip-zero executable changed during capture"
             if missing:
                 assert file_identity(missing) == missing_id, "Staged missing-ray executable changed during capture"
+            if missing_forward:
+                assert file_identity(missing_forward) == missing_forward_id, "Staged Forward fallback executable changed during capture"
             result["passed"] = True
         except Exception as error:
             result["error"] = str(error)
             raise
         finally:
             (output / "results.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-        if args.marcher:
+        if args.forward_parity:
+            print("PASS Forward SSR inactive baseline" if args.expect_forward_unavailable else
+                  "PASS SSR trace, history, BIM overlay isolation, and GPU timestamps in both raster engines")
+        elif args.marcher:
             print("PASS analytic SSR hit UV/distance, roughness, clipped exit, and Hi-Z at even and odd extents")
         elif args.energy:
             print("PASS constant-radiance dielectric and metal energy, roughness, and screen-edge fading")
@@ -1232,7 +1409,7 @@ def main():
     roi = np.s_[y - 8:y + 9, x - 12:x + 13]
     assert np.array_equal(raster_only, mirror)
     assert np.array_equal(rough_off, rough_on)
-    assert np.array_equal(forward_off, forward_on)
+    assert forward_on[roi][..., 0].mean() > forward_off[roi][..., 0].mean() + 60
     assert mirror[roi][..., 0].mean() > base[roi][..., 0].mean() + 60, (x, y, mirror[roi].mean(axis=(0, 1)))
     assert mirror[roi][..., 0].mean() > mirror[roi][..., 1].mean() + 60
     assert confidence[roi][..., 0].mean() > 65 and distance[roi][..., 0].max() > 0
@@ -1324,7 +1501,7 @@ def main():
         expected = {1: False, 3: True, 5: False, 6: True, 7: False, 8: False, 9: False,
                     10: True, 11: False, 12: True, 13: False, 15: True, 16: False, 17: True}
         assert {frame: state["route"]["historyReprojected"] for frame, state in routes.items()} == expected, routes
-        assert not routes[8]["pass"] or not routes[8]["pass"]["active"], routes[8]
+        assert routes[8]["pass"]["active"], routes[8]
 
         roughness = {}
         for level in (.16, .30, .44, .58):

@@ -3,6 +3,7 @@
 #include "Container/common/CommonVulkan.h"
 #include "Container/renderer/effects/ScreenReflectionSettings.h"
 
+#include <array>
 #include <filesystem>
 #include <memory>
 
@@ -14,7 +15,12 @@ class VulkanDevice;
 
 namespace container::renderer {
 class FrameResourceManager;
+enum class RenderTechniqueId;
 struct FrameRecordParams;
+
+inline constexpr std::array kForwardScreenReflectionInputFormats{
+    VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+    VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32G32_UINT};
 
 [[nodiscard]] bool capturesRawScreenReflectionDiagnostic(const FrameRecordParams& frame);
 
@@ -30,8 +36,12 @@ class ScreenReflectionPass {
   void createResources(const std::filesystem::path& shaderRoot,
                        const FrameResourceManager& frames, VkExtent2D extent,
                        VkDescriptorSetLayout lightLayout, VkDescriptorSetLayout sceneLayout,
-                       ScreenReflectionMode mode, bool requestRayFallback, bool enableHistory);
+                       RenderTechniqueId technique, ScreenReflectionMode mode,
+                       bool requestRayFallback, bool enableHistory);
   [[nodiscard]] bool ready(const FrameRecordParams& frame) const;
+  [[nodiscard]] std::array<VkImageView, kForwardScreenReflectionInputFormats.size()>
+  forwardInputViews(uint32_t imageIndex) const;
+  void prepareForwardInputs(VkCommandBuffer command, uint32_t imageIndex);
   [[nodiscard]] bool multisampleColorReady(const FrameRecordParams& frame) const;
   [[nodiscard]] VkImage multisampleColorImage(uint32_t imageIndex) const;
   [[nodiscard]] VkImageView multisampleColorView(uint32_t imageIndex) const;

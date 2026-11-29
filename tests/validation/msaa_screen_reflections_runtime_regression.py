@@ -17,7 +17,7 @@ from bim_native_transparency_runtime_regression import sample_path, save
 from display_capture_test_support import validation_log_error
 from frame_resource_initialization_runtime_regression import capture_command, require
 from screen_reflections_runtime_regression import (
-    Asset, CARD_CENTER, EYE, FOV, HEIGHT, TARGET, WIDTH, analytic_hit, camera_axes, card_point,
+    Asset, CARD_CENTER, EYE, FOV, HEIGHT, RASTER_TECHNIQUES, TARGET, WIDTH, analytic_hit, camera_axes, card_point,
     fixture as reflection_fixture, history_trail, project, project_point, read_linear,
 )
 
@@ -149,7 +149,7 @@ def capture_linear(renderer, output, model, sequence, name, mode, args, row, *, 
                    target=TARGET, history=False, ray=False, extra_options=()):
     image = output / f"ssr-{name}.exr"
     log = image.with_suffix(".log")
-    command = capture_command(renderer, model, sequence, image, TECHNIQUE, startup_samples=startup_samples)
+    command = capture_command(renderer, model, sequence, image, args.technique, startup_samples=startup_samples)
     option_values = {"--width": [WIDTH], "--height": [HEIGHT], "--directional-intensity": [0],
                      "--camera-position": EYE, "--camera-target": target, "--camera-fov": [FOV]}
     for flag, values in option_values.items():
@@ -197,12 +197,16 @@ def capture(renderer, output, model, sequence, mode, args, row, *, extra_options
         reflection = state.get("screenReflections") or {}
         nodes = {entry["sourceIndex"]: entry for entry in state["gltfNodeFlags"]["nodes"] if entry["sourceIndex"] >= 0}
         visible = tuple(sorted(src for src, node in nodes.items() if node["effectiveVisible"]))
-        require(state["technique"] == TECHNIQUE and state["validationEnabled"] and state["msaaSamples"] == samples
+        require(state["technique"] == args.technique and state["validationEnabled"] and state["msaaSamples"] == samples
                 and not state["taa"]["enabled"] and not state["oit"]["overflowed"]
                 and ("ScreenReflections" in passes) == (mode != "off")
                 and not reflection.get("historyAvailable") and not reflection.get("rayFallbackActive")
+                and not reflection.get("unavailableReason")
                 and ("OitClear" in passes) == bool(visible_panes) and ("OitResolve" in passes) == bool(visible_panes),
                 f"Unexpected SSR or transparency runtime state: {state_path}, {reflection}, {sorted(passes)}")
+        if mode != "off":
+            require(reflection.get("mode") == (1 if mode == "low" else 2),
+                    f"Unexpected SSR quality at {state_path}: {reflection}")
         if not args.expect_legacy or args.medium:
             recorded_samples = 0 if mode == "off" else 1 if args.expect_legacy else samples
             require(reflection.get("recordedSamples", 0) == recorded_samples,
@@ -231,11 +235,11 @@ def capture(renderer, output, model, sequence, mode, args, row, *, extra_options
     return images
 
 
-def compare(images, receiver_pixel, evidence, expect_legacy):
+def compare(images, receiver_pixel, evidence, expect_legacy, quality):
     x, y = receiver_pixel
     rows = slice(y - 4, y + 5)
     red_channel, green_channel = 0, 1
-    delta = {label: images["high"][label] - images["off"][label] for label in FRAMES}
+    delta = {label: images[quality][label] - images["off"][label] for label in FRAMES}
     for label in ("clear1", "clear4"):
         require(float(np.min(delta[label][rows, x - 4, red_channel])) > .15,
                 f"{label}: Missing red SSR contribution on the fully reflective control")
@@ -250,7 +254,7 @@ def compare(images, receiver_pixel, evidence, expect_legacy):
         np.testing.assert_allclose(images["off"][label][rows, x, green_channel], expected_green,
                                    atol=GREEN_TOLERANCE, rtol=0, err_msg=f"{label}: expected half-glass coverage")
 
-    greens = {label: images["high"][label][rows, x, green_channel] for label in ("mirror-glass4", "rough-glass4")}
+    greens = {label: images[quality][label][rows, x, green_channel] for label in ("mirror-glass4", "rough-glass4")}
     mirror_error = float(np.max(np.abs(mirror_glass - (1. - GLASS_ALPHA) * clear)))
     rough_error = float(np.max(np.abs(rough_glass - clear)))
     evidence.update(comparedPixels=len(clear), unoccludedDelta=clear.tolist(), mirrorCoveredDelta=mirror_glass.tolist(),
@@ -348,7 +352,7 @@ def focus_capture(renderer, output, model, plan, name, mode, args, row, *, targe
         state = json.loads(telemetry.read_bytes())
         passes = {entry["name"] for entry in state["passes"] if entry["active"]}
         reflection = state.get("screenReflections", {})
-        require(state["technique"] == TECHNIQUE and state["validationEnabled"] and state["msaaSamples"] == 4
+        require(state["technique"] == args.technique and state["validationEnabled"] and state["msaaSamples"] == 4
                 and not state["taa"]["enabled"] and "ScreenReflections" in passes
                 and reflection.get("recordedSamples") == 4 and reflection.get("mode") == mode_id
                 and reflection.get("historyAvailable") == history and reflection.get("rayFallbackRequested") == ray
@@ -457,6 +461,9 @@ def main():
     parser.add_argument("--renderer", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--layer-dir", type=Path)
+    parser.add_argument("--technique", choices=RASTER_TECHNIQUES, default=TECHNIQUE)
+    parser.add_argument("--quality", choices=("low", "high", "both"), default="high",
+                        help="SSR quality for the mirror/glass edge regression")
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--managed-output", action="store_true")
     parser.add_argument("--expect-legacy", action="store_true", help="verify the resolved-depth legacy route")
@@ -471,6 +478,8 @@ def main():
     args = parser.parse_args()
     if args.expect_legacy and (args.history or args.ray):
         parser.error("--expect-legacy applies only to the mirror/glass edge regression")
+    if args.quality != "high" and (args.expect_legacy or args.medium or args.history or args.ray):
+        parser.error("--quality applies to the mirror/glass edge regression without optional media or legacy mode")
     if args.medium and (args.history or args.ray):
         parser.error("--medium applies only to the mirror/glass edge regression")
     if args.medium in ("openvdb", "both") and not args.tool:
@@ -487,7 +496,8 @@ def main():
     print(f"Captures: {output}", flush=True)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
     report = dict(rendererSha256=None if args.generate_only else hashlib.sha256(renderer.read_bytes()).hexdigest(),
-                  generatedOnly=args.generate_only, expectedLegacy=args.expect_legacy, medium=args.medium,
+                  generatedOnly=args.generate_only, technique=args.technique, expectedLegacy=args.expect_legacy,
+                  medium=args.medium,
                   runs={}, comparisons={}, passed=False)
     try:
         for selected, verify in ((args.history, verify_history), (args.ray, verify_ray_fallback)):
@@ -499,8 +509,9 @@ def main():
             report["fixture"] = write_fixture(model)
             write_sequence(sequence)
             extra_options = medium_options(args, output, report["fixture"]) if args.medium else ()
+            qualities = ("low", "high") if args.quality == "both" else (args.quality,)
             images = {}
-            for mode in ("off", "high"):
+            for mode in ("off", *qualities):
                 row = report["runs"][mode] = {}
                 images[mode] = capture(renderer, output, model, sequence, mode, args, row,
                                        extra_options=extra_options)
@@ -510,7 +521,9 @@ def main():
                 if args.medium:
                     compare_medium(images, receiver_pixel, report["comparisons"], args.medium, args.expect_legacy)
                 else:
-                    compare(images, receiver_pixel, report["comparisons"], args.expect_legacy)
+                    for quality in qualities:
+                        evidence = report["comparisons"].setdefault(quality, {}) if len(qualities) > 1 else report["comparisons"]
+                        compare(images, receiver_pixel, evidence, args.expect_legacy, quality)
         if not args.generate_only:
             require(hashlib.sha256(renderer.read_bytes()).hexdigest() == report["rendererSha256"],
                     "Renderer changed across captures")

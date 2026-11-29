@@ -10,6 +10,7 @@
 #include "Container/renderer/deferred/DeferredRasterFrameState.h"
 #include "Container/renderer/deferred/DeferredRasterLighting.h"
 #include "Container/renderer/effects/OitManager.h"
+#include "Container/renderer/effects/ScreenReflectionPass.h"
 #include "Container/renderer/forward/ForwardRasterPipelineBridge.h"
 #include "Container/renderer/forward/ForwardRasterResourceBridge.h"
 #include "Container/renderer/raytracing/RayShadowManager.h"
@@ -20,8 +21,10 @@
 #include "Container/renderer/scene/SceneTransparentDrawRecorder.h"
 #include "Container/renderer/scene/SceneViewport.h"
 
+#include <algorithm>
 #include <array>
 #include <span>
+#include <vector>
 
 namespace container::renderer {
 
@@ -174,7 +177,8 @@ primitiveDrawLists(const FrameDrawLists &draws) {
 
 void recordForwardEditorOverlays(
     VkCommandBuffer cmd, const FrameRecordParams &p,
-    const BimRasterOverlayRecordInputs &overlay, bool multisample) {
+    const BimRasterOverlayRecordInputs &overlay, bool multisample,
+    bool sortOpaqueTint) {
   const auto &style = p.bim.technicalElevation;
   const auto &debug = p.debug;
   if (p.runtime.activeTechnique != RenderTechniqueId::ForwardRaster ||
@@ -297,7 +301,7 @@ void recordForwardEditorOverlays(
        .debugOverlay = overlay.debugOverlay};
   if (multisample) {
     if (hasMultisampleRasterEditorDiagnosticDraws(p))
-      recordMultisampleRasterEditorDiagnostics(cmd, p, inputs, overlay.nativeOitSet);
+      recordMultisampleRasterEditorDiagnostics(cmd, p, inputs, overlay.nativeOitSet, sortOpaqueTint);
     if (state.wireframeOverlayMode && hasMultisampleRasterWireframeOverlayDraws(p))
       (void)recordWireframeOitOverlay(cmd, p, inputs, wireframe.depthTest, overlay.nativeOitSet, true);
     return;
@@ -313,7 +317,8 @@ void recordForwardEditorOverlays(
 void recordForwardBimOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
                               const DebugOverlayRenderer &debugOverlay,
                               VkExtent2D extent, VkDescriptorSet nativeOitSet,
-                              bool multisample = false) {
+                              bool multisample = false,
+                              bool sortOpaqueTint = false) {
   if (p.pushConstants.wireframe == nullptr) {
     return;
   }
@@ -362,7 +367,7 @@ void recordForwardBimOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
       .debugOverlay = &debugOverlay,
       .nativeOitSet = nativeOitSet};
 
-  recordForwardEditorOverlays(cmd, p, overlay, multisample);
+  recordForwardEditorOverlays(cmd, p, overlay, multisample, sortOpaqueTint);
   if (!multisample)
     recordBimRasterOverlays(cmd, p, overlay);
 }
@@ -393,7 +398,17 @@ void recordForwardBimOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
 }
 
 [[nodiscard]] std::array<ForwardRasterPipelineId, 3>
-forwardOpaquePipelineIds(const FrameRecordParams& p) {
+forwardOpaquePipelineIds(const FrameRecordParams& p, bool reflectionInputs = false) {
+  if (reflectionInputs) {
+    if (usesForwardRayQueries(p)) {
+      return {ForwardRasterPipelineId::ForwardOpaqueSsrRay,
+              ForwardRasterPipelineId::ForwardOpaqueSsrRayFrontCull,
+              ForwardRasterPipelineId::ForwardOpaqueSsrRayNoCull};
+    }
+    return {ForwardRasterPipelineId::ForwardOpaqueSsr,
+            ForwardRasterPipelineId::ForwardOpaqueSsrFrontCull,
+            ForwardRasterPipelineId::ForwardOpaqueSsrNoCull};
+  }
   if (usesForwardRayQueries(p)) {
     return {ForwardRasterPipelineId::ForwardOpaqueRay,
             ForwardRasterPipelineId::ForwardOpaqueRayFrontCull,
@@ -485,6 +500,7 @@ void bindForwardOpaqueLightingSets(VkCommandBuffer cmd, VkPipelineLayout layout,
 
 void recordSceneOpaque(VkCommandBuffer cmd, const FrameRecordParams& p,
                        VkPipelineLayout layout,
+                       const std::array<ForwardRasterPipelineId, 3>& pipelineIds,
                        const DebugOverlayRenderer& debugOverlay) {
   if (!hasSceneOpaqueDraws(p)) {
     return;
@@ -498,7 +514,6 @@ void recordSceneOpaque(VkCommandBuffer cmd, const FrameRecordParams& p,
               p.services.gpuCullManager->occlusionDrawsValid(p.runtime.imageIndex),
           .preferOccludedGpuIndirect = true,
           .draws = sceneOpaqueDrawLists(p.draws)});
-  const auto pipelineIds = forwardOpaquePipelineIds(p);
   const VkPipeline pipeline = forwardRasterPipelineHandle(p, pipelineIds[0]);
   bindForwardOpaqueLightingSets(cmd, layout, p);
   (void)recordSceneOpaqueDrawCommands(
@@ -618,10 +633,11 @@ void recordForwardTransparent(VkCommandBuffer cmd, const FrameRecordParams& p,
 }
 
 void recordForwardOpaqueAndSky(VkCommandBuffer cmd, const FrameRecordParams& p,
-                               const DebugOverlayRenderer& debugOverlay) {
+                               const DebugOverlayRenderer& debugOverlay,
+                               bool reflectionInputs = false) {
   const auto opaqueLayout = forwardOpaquePipelineLayout(p);
-  const auto opaquePipelineIds = forwardOpaquePipelineIds(p);
-  recordSceneOpaque(cmd, p, opaqueLayout, debugOverlay);
+  const auto opaquePipelineIds = forwardOpaquePipelineIds(p, reflectionInputs);
+  recordSceneOpaque(cmd, p, opaqueLayout, opaquePipelineIds, debugOverlay);
   recordBimSurface(cmd, p, BimSurfacePassKind::OpaqueLighting,
                    hasBimOpaqueDraws(p.bim),
                    forwardRasterPipelineHandle(p, opaquePipelineIds[0]),
@@ -637,7 +653,8 @@ void recordForwardOpaqueAndSky(VkCommandBuffer cmd, const FrameRecordParams& p,
   const auto environmentSet = forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::FrameLighting);
   const auto layout = forwardRasterPipelineLayout(p, ForwardRasterPipelineLayoutId::Transparent);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                    forwardRasterPipelineHandle(p, ForwardRasterPipelineId::Sky));
+                    forwardRasterPipelineHandle(p, reflectionInputs
+                        ? ForwardRasterPipelineId::SkySsr : ForwardRasterPipelineId::Sky));
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                           layout, 0, 1, &cameraSet, 0, nullptr);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -645,6 +662,39 @@ void recordForwardOpaqueAndSky(VkCommandBuffer cmd, const FrameRecordParams& p,
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                           layout, 3, 1, &environmentSet, 0, nullptr);
   vkCmdDraw(cmd, 3, 1, 0, 0);
+}
+
+void recordForwardMultisampleTransparency(
+    VkCommandBuffer cmd, const FrameRecordParams& p, VkExtent2D extent,
+    const DebugOverlayRenderer& debugOverlay, bool sortOpaqueTint) {
+  const auto oitSet = forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit);
+  recordForwardTransparent(cmd, p, true, debugOverlay);
+  recordMultisampleBimOverlays(cmd, p, oitSet, debugOverlay);
+  if (hasMultisampleRasterWireframeOverlayDraws(p) || hasMultisampleRasterEditorDiagnosticDraws(p))
+    recordForwardBimOverlays(cmd, p, debugOverlay, extent, oitSet, true, sortOpaqueTint);
+}
+
+bool recordForwardResolvedTransparency(
+    VkCommandBuffer cmd, const FrameRecordParams& p,
+    const DebugOverlayRenderer& debugOverlay, bool recordOit, bool multisample,
+    bool drawOverlays = true) {
+  const auto* target = forwardRasterFramebufferBinding(p, ForwardRasterFramebufferId::TransparentLighting);
+  const auto clearValues = lightingClearValues();
+  if (!target || !recordRenderPassBeginCommands(
+          cmd, {.renderPass = target->renderPass,
+                .framebuffer = target->framebuffer, .renderArea = {{0, 0}, target->extent},
+                .clearValues = clearValues})) {
+    return false;
+  }
+  recordSceneViewportAndScissor(cmd, target->extent);
+  const bool singleSampleOit = recordOit && !multisample;
+  if (singleSampleOit)
+    recordForwardTransparent(cmd, p, false, debugOverlay);
+  if (!multisample && drawOverlays) {
+    recordForwardBimOverlays(cmd, p, debugOverlay, target->extent,
+        singleSampleOit ? forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit) : VK_NULL_HANDLE);
+  }
+  return recordRenderPassEndCommands(cmd);
 }
 
 }  // namespace
@@ -752,6 +802,99 @@ checkForwardRasterLightingPassReadiness(const FrameRecordParams& p) {
   return ready();
 }
 
+bool hasForwardRasterReflectionLightingInputs(const FrameRecordParams& p) {
+  if (!hasLightingFramebuffer(p, ForwardRasterFramebufferId::Lighting) ||
+      !forwardRasterPipelineReady(p, ForwardRasterPipelineId::SkySsr)) {
+    return false;
+  }
+  return std::ranges::all_of(forwardOpaquePipelineIds(p, true), [&p](auto id) {
+    return forwardRasterPipelineReady(p, id);
+  });
+}
+
+bool recordForwardRasterReflectionLightingPassCommands(
+    VkCommandBuffer cmd, const FrameRecordParams& p) {
+  auto* reflections = p.services.screenReflectionPass;
+  const auto* target = forwardRasterFramebufferBinding(p, ForwardRasterFramebufferId::Lighting);
+  if (!target || !reflections || !hasForwardRasterReflectionLightingInputs(p))
+    return false;
+
+  const auto inputViews = reflections->forwardInputViews(p.runtime.imageIndex);
+  if (!std::ranges::all_of(inputViews, [](VkImageView view) { return view != VK_NULL_HANDLE; }))
+    return false;
+
+  auto pass = *target->renderPass;
+  auto attachments = *target->framebuffer;
+  std::vector<VkClearValue> clearValues(pass.attachments.size() + inputViews.size());
+  std::ranges::copy(lightingClearValues(), clearValues.begin());
+  clearValues[pass.attachments.size() + 1u].color.float32[3] = 1.0f;
+  for (size_t i = 0; i < inputViews.size(); ++i) {
+    const auto format = kForwardScreenReflectionInputFormats[i];
+    pass.colors.push_back({static_cast<uint32_t>(pass.attachments.size()),
+                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
+    pass.colorFormats.push_back(format);
+    pass.attachments.push_back({.format = format, .samples = pass.samples,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
+    attachments.attachments.push_back(inputViews[i]);
+  }
+  reflections->prepareForwardInputs(cmd, p.runtime.imageIndex);
+  if (!recordRenderPassBeginCommands(
+          cmd, {.renderPass = &pass, .framebuffer = &attachments,
+                .renderArea = {{0, 0}, target->extent}, .clearValues = clearValues})) {
+    return false;
+  }
+  recordSceneViewportAndScissor(cmd, target->extent);
+  recordForwardOpaqueAndSky(cmd, p, DebugOverlayRenderer{}, true);
+  return recordRenderPassEndCommands(cmd);
+}
+
+bool recordForwardRasterPostReflectionLightingPassCommands(
+    VkCommandBuffer cmd, const FrameRecordParams& p, bool oitActive) {
+  const DebugOverlayRenderer debugOverlay{};
+  // The raw diagnostic keeps the reflection payload intact but still needs
+  // the resolved depth layout used by the post-process descriptor.
+  if (capturesRawScreenReflectionDiagnostic(p))
+    return recordForwardResolvedTransparency(cmd, p, debugOverlay, false, false, false);
+
+  const bool recordOit = oitActive && rasterFrameAllowsOit(p);
+  const bool multisample = usesMultisampleOit(p);
+  if (recordOit && multisample) {
+    const auto* target = forwardRasterFramebufferBinding(p, ForwardRasterFramebufferId::Lighting);
+    if (!target)
+      return false;
+
+    // The reflected HDR and its resolved scene color already exist. Gather
+    // covered fragments using the original MSAA depth without resolving over
+    // either output. All display color, including normal tint, enters OIT.
+    auto pass = *target->renderPass;
+    pass.resolves.clear();
+    pass.attachments.resize(2);
+    auto& color = pass.attachments[0];
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    color.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    auto& depth = pass.attachments[pass.depth.attachment];
+    depth.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+    depth.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_NONE;
+    depth.stencilStoreOp = VK_ATTACHMENT_STORE_OP_NONE;
+    pass.depth.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    if (!recordRenderPassBeginCommands(
+            cmd, {.renderPass = &pass, .framebuffer = target->framebuffer,
+                  .renderArea = {{0, 0}, target->extent}})) {
+      return false;
+    }
+    recordSceneViewportAndScissor(cmd, target->extent);
+    recordForwardMultisampleTransparency(cmd, p, target->extent, debugOverlay, true);
+    if (!recordRenderPassEndCommands(cmd))
+      return false;
+  }
+  return recordForwardResolvedTransparency(cmd, p, debugOverlay, recordOit, multisample);
+}
+
 bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
                                              const FrameRecordParams& p,
                                              bool oitActive) {
@@ -762,10 +905,7 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
 
   const FrameFramebufferBinding* framebuffer =
       forwardRasterFramebufferBinding(p, ForwardRasterFramebufferId::Lighting);
-  const FrameFramebufferBinding* transparentFramebuffer =
-      forwardRasterFramebufferBinding(
-          p, ForwardRasterFramebufferId::TransparentLighting);
-  if (framebuffer == nullptr || transparentFramebuffer == nullptr) {
+  if (framebuffer == nullptr) {
     return false;
   }
 
@@ -786,39 +926,13 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
   const bool fullWireframe = p.debug.fullWireframe();
   if (!fullWireframe)
     recordForwardOpaqueAndSky(commandBuffer, p, debugOverlay);
-  if (recordOit && multisample) {
-    const auto oitSet = forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit);
-    recordForwardTransparent(commandBuffer, p, true, debugOverlay);
-    recordMultisampleBimOverlays(commandBuffer, p, oitSet, debugOverlay);
-    if (hasMultisampleRasterWireframeOverlayDraws(p) || hasMultisampleRasterEditorDiagnosticDraws(p))
-      recordForwardBimOverlays(commandBuffer, p, debugOverlay, framebuffer->extent, oitSet, true);
-  }
+  if (recordOit && multisample)
+    recordForwardMultisampleTransparency(commandBuffer, p, framebuffer->extent, debugOverlay, false);
   (void)recordRenderPassEndCommands(commandBuffer);
 
   // This scope prepares resolved depth for post-processing and handles
   // overlays and transparency on the single-sample route.
-  if (!recordRenderPassBeginCommands(
-          commandBuffer,
-          {.renderPass = transparentFramebuffer->renderPass,
-           .framebuffer = transparentFramebuffer->framebuffer,
-           .renderArea = {.offset = {0, 0},
-                          .extent = transparentFramebuffer->extent},
-           .clearValues = clearValues})) {
-    return false;
-  }
-  recordSceneViewportAndScissor(commandBuffer, transparentFramebuffer->extent);
-
-  const bool singleSampleOit = recordOit && !multisample;
-  if (singleSampleOit)
-    recordForwardTransparent(commandBuffer, p, false, debugOverlay);
-  if (!multisample) {
-    recordForwardBimOverlays(commandBuffer, p, debugOverlay,
-        transparentFramebuffer->extent, singleSampleOit
-            ? forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit) : VK_NULL_HANDLE);
-  }
-
-  (void)recordRenderPassEndCommands(commandBuffer);
-  return true;
+  return recordForwardResolvedTransparency(commandBuffer, p, debugOverlay, recordOit, multisample);
 }
 
 }  // namespace container::renderer

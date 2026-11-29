@@ -1,6 +1,10 @@
 #include "lighting_structs.slang"
 #include "environment_sky_common.slang"
 
+#ifndef FORWARD_SSR_INPUTS
+#define FORWARD_SSR_INPUTS 0
+#endif
+
 [[vk::binding(0, 0)]] ConstantBuffer<CameraBuffer> uCamera;
 [[vk::binding(0, 1)]] ConstantBuffer<LightingBuffer> uLighting;
 [[vk::binding(11, 3)]] TextureCube<float4> environment;
@@ -19,13 +23,25 @@ VSOutput vertMain(uint vertexIndex : SV_VertexID)
     output.pos = float4(positions[vertexIndex], 0, 1);
     return output;
 }
+#if FORWARD_SSR_INPUTS
+#include "forward_reflection_inputs.slang"
+#endif
 [shader("fragment")]
+#if FORWARD_SSR_INPUTS
+ForwardReflectionOutputs fragMain(VSOutput input)
+#else
 float4 fragMain(VSOutput input) : SV_Target0
+#endif
 {
     float2 uv = (floor(input.pos.xy) + 0.5.xx) * uCamera.renderExtent.zw;
-    return float4(SampleEnvironmentBackground(uv, uCamera.inverseViewProj,
+    float4 color = float4(SampleEnvironmentBackground(uv, uCamera.inverseViewProj,
         uLighting.environmentIntensity, uLighting.environmentOrientation,
         uLighting.environmentBackground, uLighting.prefilteredMipCount,
         uLighting.environmentSunDirection, uLighting.environmentSunRadiance.rgb,
         environment, environmentSampler), 1);
+#if FORWARD_SSR_INPUTS
+    return EmptyForwardReflectionOutputs(color);
+#else
+    return color;
+#endif
 }

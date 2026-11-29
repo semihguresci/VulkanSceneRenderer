@@ -24,6 +24,7 @@
 #include "Container/renderer/effects/OpenVdbVolumeRenderer.h"
 #include "Container/renderer/effects/ExposureManager.h"
 #include "Container/renderer/effects/OitManager.h"
+#include "Container/renderer/effects/ScreenReflectionPass.h"
 #include "Container/renderer/effects/VolumetricFogPass.h"
 #include "Container/renderer/forward/ForwardRasterLightingPassRecorder.h"
 #include "Container/renderer/forward/ForwardRasterPipelineBridge.h"
@@ -239,10 +240,29 @@ void registerForwardRasterPipelineRecipes(PipelineRegistry &registry) {
                             "spv_shaders/forward_opaque_ray.frag.spv"},
                            "forward-ray");
   }
+  for (const auto pipeline : {ForwardRasterPipelineId::ForwardOpaqueSsr,
+                              ForwardRasterPipelineId::ForwardOpaqueSsrFrontCull,
+                              ForwardRasterPipelineId::ForwardOpaqueSsrNoCull}) {
+    registerGraphicsRecipe(forwardRasterPipelineName(pipeline),
+                           {"spv_shaders/forward_opaque.vert.spv",
+                            "spv_shaders/forward_opaque_ssr.frag.spv"},
+                           "transparent");
+  }
+  for (const auto pipeline : {ForwardRasterPipelineId::ForwardOpaqueSsrRay,
+                              ForwardRasterPipelineId::ForwardOpaqueSsrRayFrontCull,
+                              ForwardRasterPipelineId::ForwardOpaqueSsrRayNoCull}) {
+    registerGraphicsRecipe(forwardRasterPipelineName(pipeline),
+                           {"spv_shaders/forward_opaque.vert.spv",
+                            "spv_shaders/forward_opaque_ssr_ray.frag.spv"},
+                           "forward-ray");
+  }
   registerTransparentRecipe("forward-transparent");
   registerGraphicsRecipe(
       "forward-sky",
       {"spv_shaders/forward_sky.vert.spv", "spv_shaders/forward_sky.frag.spv"},
+      "transparent");
+  registerGraphicsRecipe(forwardRasterPipelineName(ForwardRasterPipelineId::SkySsr),
+      {"spv_shaders/forward_sky.vert.spv", "spv_shaders/forward_sky_ssr.frag.spv"},
       "transparent");
   registerTransparentRecipe("forward-transparent-front-cull");
   registerTransparentRecipe("forward-transparent-no-cull");
@@ -1447,6 +1467,10 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
   }
   graph.addPass(RenderPassId::Lighting, {RenderPassId::OitClear},
                 [sharedContext = context.deferredRaster](VkCommandBuffer cmd, const FrameRecordParams &p) {
+                  if (sharedContext && sharedContext->isPassActive(RenderPassId::ScreenReflections)) {
+                    static_cast<void>(recordForwardRasterReflectionLightingPassCommands(cmd, p));
+                    return;
+                  }
                   const bool oitActive = sharedContext && sharedContext->isPassActive(RenderPassId::OitClear) &&
                                          sharedContext->isPassActive(RenderPassId::OitResolve);
                   static_cast<void>(recordForwardRasterLightingPassCommands(cmd, p, oitActive));
@@ -1468,6 +1492,40 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
        RenderResourceId::OcclusionCullDraws},
       {RenderResourceId::SceneColor, RenderResourceId::OitStorage});
   graph.setPassResourceTransitions(RenderPassId::Lighting, {});
+  const auto canRecordReflections = [](const FrameRecordParams& p) {
+    const auto* reflections = p.services.screenReflectionPass;
+    return reflections && !p.debug.fullWireframe() && reflections->ready(p) &&
+           checkForwardRasterLightingPassReadiness(p).ready;
+  };
+  graph.addPass(RenderPassId::ScreenReflections, {RenderPassId::Lighting},
+                [](VkCommandBuffer cmd, const FrameRecordParams& p) {
+                  p.services.screenReflectionPass->record(cmd, p);
+                });
+  graph.setPassReadiness(RenderPassId::ScreenReflections,
+                         [canRecordReflections](const FrameRecordParams& p) {
+                           return canRecordReflections(p) ? renderPassReady() : renderPassNotNeeded();
+                         });
+  graph.setPassResourceAccess(RenderPassId::ScreenReflections,
+      {RenderResourceId::SceneColor, RenderResourceId::SceneDepth,
+       RenderResourceId::CameraBuffer, RenderResourceId::LightingData,
+       RenderResourceId::EnvironmentMaps},
+      {RenderResourceId::RayScene}, {RenderResourceId::SceneColor});
+
+  // Opaque MRTs are complete before tracing. The original transparent and BIM
+  // drawing paths then consume their usual depth and OIT inputs.
+  graph.addPass(RenderPassId::BimReflectionDisplayOverlays, {RenderPassId::ScreenReflections},
+      [sharedContext = context.deferredRaster](VkCommandBuffer cmd, const FrameRecordParams& p) {
+        const bool oitActive = sharedContext && sharedContext->isPassActive(RenderPassId::OitClear) &&
+                               sharedContext->isPassActive(RenderPassId::OitResolve);
+        static_cast<void>(recordForwardRasterPostReflectionLightingPassCommands(cmd, p, oitActive));
+      });
+  graph.setPassReadiness(RenderPassId::BimReflectionDisplayOverlays,
+      [canRecordReflections](const FrameRecordParams& p) {
+        return canRecordReflections(p) ? renderPassReady() : renderPassNotNeeded();
+      });
+  graph.setPassResourceAccess(RenderPassId::BimReflectionDisplayOverlays,
+      {RenderResourceId::SceneColor, RenderResourceId::SceneDepth},
+      {RenderResourceId::OitStorage}, {RenderResourceId::SceneColor, RenderResourceId::OitStorage});
   RenderGraphBuilder temporalGraph(graph);
   registerVolumetricFogPreparePass(temporalGraph, RenderPassId::Lighting, context.deferredRaster);
   graph.addPass(RenderPassId::OpenVdbVolume,

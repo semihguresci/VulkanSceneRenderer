@@ -11,6 +11,12 @@
 #include "object_data_common.slang"
 #include "material_data_common.slang"
 #include "ddgi_lighting_common.slang"
+#ifndef FORWARD_SSR_INPUTS
+#define FORWARD_SSR_INPUTS 0
+#endif
+#if FORWARD_SSR_INPUTS
+#include "forward_reflection_inputs.slang"
+#endif
 
 [[vk::binding(0, 0)]] ConstantBuffer<CameraBuffer> uCamera;
 [[vk::binding(1, 0)]] StructuredBuffer<ObjectBuffer> uObjects;
@@ -387,7 +393,11 @@ VSOutput vertMain(VSInput input, uint instanceID : SV_InstanceID,
 }
 
 [shader("fragment")]
+#if FORWARD_SSR_INPUTS
+ForwardReflectionOutputs fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace)
+#else
 float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace) : SV_Target0
+#endif
 {
     float3 rayReceiverNormal = 0.0.xxx;
 #ifdef FORWARD_RAY_QUERY
@@ -408,8 +418,8 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace) : SV_Target0
         discard;
     }
 
-    GpuMaterial material =
-        uMaterials[uObjects[vertIn.objectIndex].objectInfo.x];
+    uint4 objectInfo = uObjects[vertIn.objectIndex].objectInfo;
+    GpuMaterial material = uMaterials[objectInfo.x];
     float2 baseColorTexCoord = ApplyGpuTextureTransform(
         vertIn.texCoord, vertIn.texCoord1,
         material.baseColorTextureTransform);
@@ -654,6 +664,9 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace) : SV_Target0
         (1.0 - ddgiCoverage);
     float3 lighting = diffuseWeight * max(diffuseIBL, ambientFloor) +
         max(prefilteredColor, 0.0.xxx) * specularReflectance * specularOcclusion;
+#if FORWARD_SSR_INPUTS
+    float3 baseSpecularWeight = specularReflectance * specularOcclusion;
+#endif
     if (extendedTerms.diffuseTransmissionFactor > 0.0)
     {
         float3 backsideIrradiance = LambertIrradiance(gIrradianceCubemap.Sample(envSampler,
@@ -980,6 +993,9 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace) : SV_Target0
                     clearcoatPrefiltered, clearcoatF0, clearcoatBrdf);
             lighting = lighting * (1.0 - clearcoat * 0.04) +
                        clearcoatIbl * clearcoat;
+#if FORWARD_SSR_INPUTS
+            baseSpecularWeight *= 1.0 - clearcoat * 0.04;
+#endif
         }
 
         float sheenWeight = MaxComponent(sheenColor);
@@ -989,6 +1005,9 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace) : SV_Target0
             float sheenScale = grazing * (1.0 - 0.35 * sheenRoughness);
             lighting = lighting * (1.0 - saturate(sheenWeight * 0.25)) +
                        sheenColor * irradiance * sheenScale * 0.35;
+#if FORWARD_SSR_INPUTS
+            baseSpecularWeight *= 1.0 - saturate(sheenWeight * 0.25);
+#endif
         }
         lighting += directLighting;
     }
@@ -1064,6 +1083,30 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace) : SV_Target0
     }
 
     if (RayDirectionalSelected() && uRayShadowRead.options.y != 0u)
+#if FORWARD_SSR_INPUTS
+        return EmptyForwardReflectionOutputs(float4(RayShadowDebug(vertIn.pos), 1.0));
+
+    ForwardReflectionOutputs output = EmptyForwardReflectionOutputs(float4(
+        ApplyAerialPerspective(lighting, vertIn.worldPos, uCamera, uLighting), 1.0));
+    output.normalAndDirection.xy = EncodeForwardReflectionDirection(surfaceNormal.shadingNormal);
+    output.surfaceIds = uint2(objectInfo.z | (vertIn.objectIndex + 1u), objectInfo.x);
+    // All opaque geometry can be hit. Only lit opaque base lobes receive reflections.
+    if ((vertIn.flags & kPbrObjectFlagUnlit) == 0u && transmissionFactor <= 0.0 &&
+        uLighting.aerialGeometry.w <= 0.0)
+    {
+        // The environment lobe uses V. Screen-space rays are parallel for an orthographic camera.
+        bool orthographic = all(uCamera.viewProj[3].xyz == 0.0);
+        float3 traceDirection = orthographic ? reflect(uCamera.cameraForward.xyz,
+            ExtendedPbrIblNormal(surfaceNormal.shadingNormal, -uCamera.cameraForward.xyz,
+                roughness, extendedTerms)) : R;
+        output.normalAndDirection.zw = EncodeForwardReflectionDirection(traceDirection);
+        output.specularWeightRoughness = float4(baseSpecularWeight, roughness);
+        output.originalSpecularLobe.rgb = min(max(prefilteredColor, 0.0.xxx) * baseSpecularWeight,
+                                             65504.0.xxx);
+    }
+    return output;
+#else
         return float4(RayShadowDebug(vertIn.pos), 1.0);
     return float4(ApplyAerialPerspective(lighting, vertIn.worldPos, uCamera, uLighting), 1.0);
+#endif
 }

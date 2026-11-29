@@ -1324,7 +1324,8 @@ void recordRasterEditorDiagnostics(VkCommandBuffer cmd, const FrameRecordParams 
 
 void recordMultisampleRasterEditorDiagnostics(
     VkCommandBuffer cmd, const FrameRecordParams &p,
-    const DeferredDebugOverlayRecordInputs &inputs, VkDescriptorSet oitSet) {
+    const DeferredDebugOverlayRecordInputs &inputs, VkDescriptorSet oitSet,
+    bool sortOpaqueTint) {
   if (!inputs.plan || !canSortRasterDisplayOverlays(p, oitSet))
     return;
 
@@ -1343,16 +1344,22 @@ void recordMultisampleRasterEditorDiagnostics(
   if (inputs.plan->normalValidationSourceCount != 0u && drawsNormalValidationFill(inputs.normalValidationSettings)) {
     // Opaque face tint blends into the lighting attachment without allocating
     // an OIT node for every covered sample of the selected face.
-    multisample.pipelines.normalValidation = pipeline(kNormalValidationMsaa);
-    multisample.pipelines.normalValidationFrontCull = pipeline(kNormalValidationMsaaFrontCull);
-    multisample.pipelines.normalValidationNoCull = pipeline(kNormalValidationMsaaNoCull);
-    (void)recordDeferredDebugOverlayNormalValidationCommands(
-        cmd, multisample, NormalValidationDrawRange::Opaque);
+    if (!sortOpaqueTint) {
+      multisample.pipelines.normalValidation = pipeline(kNormalValidationMsaa);
+      multisample.pipelines.normalValidationFrontCull = pipeline(kNormalValidationMsaaFrontCull);
+      multisample.pipelines.normalValidationNoCull = pipeline(kNormalValidationMsaaNoCull);
+      (void)recordDeferredDebugOverlayNormalValidationCommands(
+          cmd, multisample, NormalValidationDrawRange::Opaque);
+    }
 
     multisample.normalValidationLayout = oitLayout(kNormalValidationOit);
     multisample.pipelines.normalValidation = pipeline(kNormalValidationOitMsaa);
     multisample.pipelines.normalValidationFrontCull = pipeline(kNormalValidationOitMsaaFrontCull);
     multisample.pipelines.normalValidationNoCull = pipeline(kNormalValidationOitMsaaNoCull);
+    if (sortOpaqueTint) {
+      (void)recordDeferredDebugOverlayNormalValidationCommands(
+          cmd, multisample, NormalValidationDrawRange::Opaque, oitSet);
+    }
     (void)recordDeferredDebugOverlayNormalValidationCommands(
         cmd, multisample, NormalValidationDrawRange::Transparent, oitSet);
   }

@@ -19,7 +19,14 @@ enum class ForwardRasterPipelineId {
   ForwardOpaqueRay,
   ForwardOpaqueRayFrontCull,
   ForwardOpaqueRayNoCull,
+  ForwardOpaqueSsr,
+  ForwardOpaqueSsrFrontCull,
+  ForwardOpaqueSsrNoCull,
+  ForwardOpaqueSsrRay,
+  ForwardOpaqueSsrRayFrontCull,
+  ForwardOpaqueSsrRayNoCull,
   Sky,
+  SkySsr,
   Transparent,
   TransparentFrontCull,
   TransparentNoCull,
@@ -85,8 +92,22 @@ forwardRasterPipelineName(ForwardRasterPipelineId id) {
     return "forward-opaque-ray-front-cull";
   case ForwardRasterPipelineId::ForwardOpaqueRayNoCull:
     return "forward-opaque-ray-no-cull";
+  case ForwardRasterPipelineId::ForwardOpaqueSsr:
+    return "forward-opaque-ssr";
+  case ForwardRasterPipelineId::ForwardOpaqueSsrFrontCull:
+    return "forward-opaque-ssr-front-cull";
+  case ForwardRasterPipelineId::ForwardOpaqueSsrNoCull:
+    return "forward-opaque-ssr-no-cull";
+  case ForwardRasterPipelineId::ForwardOpaqueSsrRay:
+    return "forward-opaque-ssr-ray";
+  case ForwardRasterPipelineId::ForwardOpaqueSsrRayFrontCull:
+    return "forward-opaque-ssr-ray-front-cull";
+  case ForwardRasterPipelineId::ForwardOpaqueSsrRayNoCull:
+    return "forward-opaque-ssr-ray-no-cull";
   case ForwardRasterPipelineId::Sky:
     return "forward-sky";
+  case ForwardRasterPipelineId::SkySsr:
+    return "forward-sky-ssr";
   case ForwardRasterPipelineId::Transparent:
     return "forward-transparent";
   case ForwardRasterPipelineId::TransparentFrontCull:

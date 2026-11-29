@@ -43,6 +43,7 @@ file(GLOB SLANG_SOURCES CONFIGURE_DEPENDS "${SHADERS_DIR}/*.slang")
 set(SLANG_INCLUDE_SHADER_NAMES
     depth_normal_common.slang
     deferred_gbuffer_common.slang
+    forward_reflection_inputs.slang
     ltc_path_profile.slang
     surface_normal_common.slang
     pbr_material_common.slang
@@ -304,6 +305,13 @@ add_slang_output(
     SLANG_OUTPUTS "${SHADERS_DIR}/forward_opaque.slang" "fragMain"
     "${COMPILED_SHADERS_DIR}/forward_opaque_ray.frag.spv"
     -DFORWARD_RAY_QUERY=1 -capability spvRayQueryKHR)
+foreach(FORWARD_SSR_SHADER forward_opaque forward_sky)
+    add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/${FORWARD_SSR_SHADER}.slang" "fragMain"
+        "${COMPILED_SHADERS_DIR}/${FORWARD_SSR_SHADER}_ssr.frag.spv" -DFORWARD_SSR_INPUTS=1)
+endforeach()
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/forward_opaque.slang" "fragMain"
+    "${COMPILED_SHADERS_DIR}/forward_opaque_ssr_ray.frag.spv"
+    -DFORWARD_SSR_INPUTS=1 -DFORWARD_RAY_QUERY=1 -capability spvRayQueryKHR)
 
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/screen_reflections.slang" "computeMain"
     "${COMPILED_SHADERS_DIR}/screen_reflections_ray.comp.spv"
@@ -313,6 +321,18 @@ add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/screen_reflections.slang" "comput
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/screen_reflections.slang" "computeMain"
     "${COMPILED_SHADERS_DIR}/screen_reflections_msaa_ray.comp.spv"
     -DSCREEN_REFLECTION_MSAA=1 -DSCREEN_REFLECTION_RAY_QUERY=1 -capability spvRayQueryKHR)
+foreach(FORWARD_SSR_VARIANT forward forward_ray forward_msaa forward_msaa_ray)
+    set(FORWARD_SSR_DEFINES -DSCREEN_REFLECTION_FORWARD=1)
+    if(FORWARD_SSR_VARIANT MATCHES "_msaa")
+        list(APPEND FORWARD_SSR_DEFINES -DSCREEN_REFLECTION_MSAA=1)
+    endif()
+    if(FORWARD_SSR_VARIANT MATCHES "_ray$")
+        list(APPEND FORWARD_SSR_DEFINES -DSCREEN_REFLECTION_RAY_QUERY=1 -capability spvRayQueryKHR)
+    endif()
+    add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/screen_reflections.slang" "computeMain"
+        "${COMPILED_SHADERS_DIR}/screen_reflections_${FORWARD_SSR_VARIANT}.comp.spv"
+        ${FORWARD_SSR_DEFINES})
+endforeach()
 
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/hiz_generate.slang" "computeMain"
     "${COMPILED_SHADERS_DIR}/screen_reflections_hiz.comp.spv" -DHIZ_REFLECTION_NEAREST=1)
@@ -363,6 +383,12 @@ add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/tile_light_cull.slang" "computeMa
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/forward_opaque.slang" "fragMain"
     "${COMPILED_SHADERS_DIR}/forward_opaque_ray_no_ddgi.frag.spv"
     -DDDGI_DISABLED=1 -DFORWARD_RAY_QUERY=1 -capability spvRayQueryKHR)
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/forward_opaque.slang" "fragMain"
+    "${COMPILED_SHADERS_DIR}/forward_opaque_ssr_no_ddgi.frag.spv"
+    -DFORWARD_SSR_INPUTS=1 -DDDGI_DISABLED=1)
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/forward_opaque.slang" "fragMain"
+    "${COMPILED_SHADERS_DIR}/forward_opaque_ssr_ray_no_ddgi.frag.spv"
+    -DFORWARD_SSR_INPUTS=1 -DDDGI_DISABLED=1 -DFORWARD_RAY_QUERY=1 -capability spvRayQueryKHR)
 
 # Keep diagnostic SPIR-V out of both default staging and runtime reload.
 set(LTC_PROFILE_OUTPUTS)

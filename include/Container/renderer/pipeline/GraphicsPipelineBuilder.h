@@ -31,7 +31,8 @@ class GraphicsPipelineBuilder {
       const std::filesystem::path&         shaderDir,
       const PipelineDescriptorLayouts&     descriptorLayouts,
       const PipelineRenderPasses&          renderPasses,
-      VkSampleCountFlagBits                sceneSampleCount) const;
+      VkSampleCountFlagBits                sceneSampleCount,
+      bool enableForwardReflections = false) const;
   void destroy(PipelineBuildResult& result) const noexcept;
 
  private:

@@ -1,6 +1,9 @@
 #ifndef SCREEN_REFLECTION_MSAA
 #define SCREEN_REFLECTION_MSAA 0
 #endif
+#ifndef SCREEN_REFLECTION_FORWARD
+#define SCREEN_REFLECTION_FORWARD 0
+#endif
 
 #if SCREEN_REFLECTION_MSAA
 #define DEFERRED_MSAA_GBUFFER 1
@@ -15,24 +18,31 @@
 #include "material_data_common.slang"
 #include "pbr_extended_deferred_common.slang"
 #include "temporal_common.slang"
+#if SCREEN_REFLECTION_FORWARD
+#include "forward_reflection_inputs.slang"
+#endif
 
 #ifndef SCREEN_REFLECTION_RAY_QUERY
 #define SCREEN_REFLECTION_RAY_QUERY 0
 #endif
 
 [[vk::binding(0, 0)]] ConstantBuffer<CameraBuffer> camera;
+#if !SCREEN_REFLECTION_FORWARD
 [[vk::binding(2, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) albedoImage;
 [[vk::binding(3, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) normalImage;
 [[vk::binding(4, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) materialImage;
+#endif
 [[vk::binding(11, 0)]] TextureCube<float4> environmentSpecular;
 [[vk::binding(12, 0)]] Texture2D<float2> brdfLut;
 [[vk::binding(13, 0)]] SamplerState environmentSampler;
 [[vk::binding(14, 0)]] SamplerState brdfSampler;
+#if !SCREEN_REFLECTION_FORWARD
 [[vk::binding(15, 0)]] Texture2D<float> ambientOcclusion;
 [[vk::binding(16, 0)]] SamplerState aoSampler;
 [[vk::binding(17, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) specularImage;
 [[vk::binding(21, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) materialLayers;
 [[vk::binding(22, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) materialSheen;
+#endif
 [[vk::binding(0, 1)]] ConstantBuffer<LightingBuffer> lights;
 [[vk::binding(3, 2)]] StructuredBuffer<GpuMaterial> materials;
 [[vk::binding(0, 3)]] DEFERRED_GBUFFER_TEXTURE(float4) opaqueColor;
@@ -44,7 +54,14 @@
 [[vk::binding(12, 3)]] [[vk::image_format("rgba16f")]] RWTexture2DArray<float4> reflectedSamples;
 #endif
 [[vk::binding(10, 3)]] Texture2D<float2> depthIntervals;
+#if SCREEN_REFLECTION_FORWARD
+[[vk::binding(13, 3)]] DEFERRED_GBUFFER_TEXTURE(float4) forwardNormalAndDirection;
+[[vk::binding(14, 3)]] DEFERRED_GBUFFER_TEXTURE(float4) forwardSpecularWeightRoughness;
+[[vk::binding(15, 3)]] DEFERRED_GBUFFER_TEXTURE(float4) forwardOriginalSpecularLobe;
+[[vk::binding(16, 3)]] DEFERRED_GBUFFER_TEXTURE(uint2) forwardSurfaceIds;
+#else
 [[vk::binding(11, 3)]] DEFERRED_GBUFFER_TEXTURE(uint) opaqueObjectIds;
+#endif
 
 struct ScreenReflectionConstants
 {
@@ -122,8 +139,30 @@ float2 reflectionPixelUv(int2 pixel, ReflectionSample sample)
 
 float3 reflectionNormal(int2 pixel, ReflectionSample sample)
 {
+#if SCREEN_REFLECTION_FORWARD
+    return DecodeForwardReflectionDirection(REFLECTION_LOAD(forwardNormalAndDirection, pixel, sample).xy);
+#else
     return SafeNormalize(REFLECTION_LOAD(normalImage, pixel, sample).xyz * 2.0 - 1.0,
         float3(0.0, 1.0, 0.0));
+#endif
+}
+
+uint reflectionObjectId(int2 pixel, ReflectionSample sample)
+{
+#if SCREEN_REFLECTION_FORWARD
+    return REFLECTION_LOAD(forwardSurfaceIds, pixel, sample).x;
+#else
+    return REFLECTION_LOAD(opaqueObjectIds, pixel, sample);
+#endif
+}
+
+uint reflectionMaterialIndex(int2 pixel, ReflectionSample sample)
+{
+#if SCREEN_REFLECTION_FORWARD
+    return REFLECTION_LOAD(forwardSurfaceIds, pixel, sample).y;
+#else
+    return DecodeGBufferMaterialIndex(REFLECTION_LOAD(materialImage, pixel, sample).w);
+#endif
 }
 
 bool reflectionPosition(int2 pixel, ReflectionSample sample, out float3 world)
@@ -341,6 +380,11 @@ bool testReflectionHit(ProjectedReflectionRay ray, int2 pixel, float reverseDept
             hit.reason = kReflectionThickness;
         return false;
     }
+#if SCREEN_REFLECTION_FORWARD
+    // Depth can be present from the prepass even where no Forward color was shaded.
+    if (reflectionObjectId(pixel, ray.sample) == 0u)
+        return false;
+#endif
     if (dot(reflectionNormal(pixel, ray.sample), ray.direction) >= -0.015)
     {
         hit.reason = kReflectionBackFace;
@@ -527,13 +571,13 @@ float3 roughReflectionColor(ReflectionHit hit, float roughness, ReflectionSample
     float3 center;
     if (!reflectionPosition(hit.pixel, sample, center))
         return result;
-    bool hasOpaqueIds = settings.history.w != 0u;
-    uint centerObject = hasOpaqueIds ? REFLECTION_LOAD(opaqueObjectIds, hit.pixel, sample) : 0u;
+    bool hasOpaqueIds = SCREEN_REFLECTION_FORWARD || settings.history.w != 0u;
+    uint centerObject = hasOpaqueIds ? reflectionObjectId(hit.pixel, sample) : 0u;
     if (hasOpaqueIds && centerObject == 0u)
         return result;
     float centerDepth = reflectionViewDepth(center);
     float3 centerNormal = reflectionNormal(hit.pixel, sample);
-    uint centerMaterial = DecodeGBufferMaterialIndex(REFLECTION_LOAD(materialImage, hit.pixel, sample).w);
+    uint centerMaterial = reflectionMaterialIndex(hit.pixel, sample);
     float weight = 1.0;
     const int2 offsets[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
     for (uint i = 0; i < 4; ++i)
@@ -541,13 +585,13 @@ float3 roughReflectionColor(ReflectionHit hit, float roughness, ReflectionSample
         int2 pixel = hit.pixel + offsets[i] * radius;
         if (any(pixel < 0) || any(pixel >= int2(settings.extent)))
             continue;
-        if (hasOpaqueIds && REFLECTION_LOAD(opaqueObjectIds, pixel, sample) != centerObject)
+        if (hasOpaqueIds && reflectionObjectId(pixel, sample) != centerObject)
             continue;
         float3 world;
         if (!reflectionPosition(pixel, sample, world) ||
             abs(reflectionViewDepth(world) - centerDepth) > 0.03 + centerDepth * 0.01 ||
             dot(reflectionNormal(pixel, sample), centerNormal) < 0.85 ||
-            DecodeGBufferMaterialIndex(REFLECTION_LOAD(materialImage, pixel, sample).w) != centerMaterial)
+            reflectionMaterialIndex(pixel, sample) != centerMaterial)
             continue;
         result += REFLECTION_LOAD(opaqueColor, pixel, sample).rgb * 0.5;
         weight += 0.5;
@@ -565,6 +609,17 @@ float4 shadeReflection(int2 pixel, ReflectionSample sample, out uint4 stored)
         result.rgb = reflectionReasonColor(kReflectionIneligible);
     stored = uint4(0);
     float3 world;
+#if SCREEN_REFLECTION_FORWARD
+    float4 weightAndRoughness = REFLECTION_LOAD(forwardSpecularWeightRoughness, pixel, sample);
+    if (weightAndRoughness.w < kMaxRoughness && reflectionObjectId(pixel, sample) != 0u &&
+        reflectionPosition(pixel, sample, world))
+    {
+        float roughness = clamp(weightAndRoughness.w, 0.045, 1.0);
+        float4 normalAndDirection = REFLECTION_LOAD(forwardNormalAndDirection, pixel, sample);
+        float3 normal = DecodeForwardReflectionDirection(normalAndDirection.xy);
+        float3 direction = DecodeForwardReflectionDirection(normalAndDirection.zw);
+        const bool replacesBaseLobe = true;
+#else
     float4 albedo = REFLECTION_LOAD(albedoImage, pixel, sample);
     float4 parameters = REFLECTION_LOAD(materialImage, pixel, sample);
     if (albedo.a > 0.0 && parameters.y < kMaxRoughness &&
@@ -572,7 +627,7 @@ float4 shadeReflection(int2 pixel, ReflectionSample sample, out uint4 stored)
     {
         float roughness = clamp(parameters.y, 0.045, 1.0);
         float metallic = saturate(parameters.x);
-        uint materialIndex = DecodeGBufferMaterialIndex(parameters.w);
+        uint materialIndex = reflectionMaterialIndex(pixel, sample);
         GpuMaterial material = materials[materialIndex];
         DeferredMaterialLayerTerms layers = DecodeDeferredMaterialLayerTerms(material,
             REFLECTION_LOAD(materialLayers, pixel, sample), REFLECTION_LOAD(materialSheen, pixel, sample));
@@ -583,10 +638,12 @@ float4 shadeReflection(int2 pixel, ReflectionSample sample, out uint4 stored)
         bool orthographic = all(camera.viewProj[3].xyz == 0.0);
         float3 traceView = orthographic ? -camera.cameraForward.xyz : view;
         float3 direction = reflect(-traceView, ExtendedPbrIblNormal(normal, traceView, roughness, extended));
+        const bool replacesBaseLobe = layers.transmissionFactor <= 0.0;
+#endif
         direction = sampleRoughDirection(direction, roughness, uint2(pixel));
         // Opaque/alpha-masked base lobes only. With aerial perspective the HDR
         // input contains distance-dependent eye-path in-scattering.
-        if (layers.transmissionFactor <= 0.0 && lights.aerialGeometry.w <= 0.0 && dot(normal, direction) > 0.0)
+        if (replacesBaseLobe && lights.aerialGeometry.w <= 0.0 && dot(normal, direction) > 0.0)
         {
             ReflectionHit hit = traceScreenReflection(world + normal * 0.008, direction, roughness, sample);
             if (settings.debugView == 5u || settings.debugView == 6u)
@@ -634,6 +691,19 @@ float4 shadeReflection(int2 pixel, ReflectionSample sample, out uint4 stored)
             {
                 // Replace precisely the base specular IBL already in the HDR
                 // input. Direct, diffuse, clearcoat, and sheen remain intact.
+#if SCREEN_REFLECTION_FORWARD
+                float rayShare = fallbackConfidence / replacementConfidence;
+                float3 reflected = 0.0.xxx;
+                if (hit.confidence > 0.0)
+                    reflected += (1.0 - rayShare) * max(Finite3Or(
+                        roughReflectionColor(hit, roughness, sample), 0.0.xxx), 0.0.xxx);
+#if SCREEN_REFLECTION_RAY_QUERY
+                if (fallbackConfidence > 0.0)
+                    reflected += rayShare * rayHit.radiance;
+#endif
+                float3 correction = reflected * weightAndRoughness.rgb -
+                    REFLECTION_LOAD(forwardOriginalSpecularLobe, pixel, sample).rgb;
+#else
                 float nDotV = max(dot(normal, view), 0.0);
                 float3 dielectric = REFLECTION_LOAD(specularImage, pixel, sample).rgb;
                 float3 f0 = EvaluateDeferredPbrF0FromDielectricColor(albedo.rgb, metallic,
@@ -665,17 +735,19 @@ float4 shadeReflection(int2 pixel, ReflectionSample sample, out uint4 stored)
                     change += rayShare * (rayHit.radiance - originalRadiance);
 #endif
                 float3 correction = change * SpecularIblReflectance(f0, brdf) * scale;
+#endif
                 if (all(isfinite(correction)))
                 {
                     bool accepted = false;
                     if (settings.history.x != 0u && settings.history.w != 0u)
                     {
-                        uint2 receiverKey = uint2(REFLECTION_LOAD(opaqueObjectIds, pixel, sample), materialIndex);
+                        uint2 receiverKey = uint2(reflectionObjectId(pixel, sample),
+                            reflectionMaterialIndex(pixel, sample));
                         uint2 screenKey = uint2(0u);
                         if (hit.confidence > 0.0)
                         {
-                            screenKey = uint2(REFLECTION_LOAD(opaqueObjectIds, hit.pixel, sample),
-                                DecodeGBufferMaterialIndex(REFLECTION_LOAD(materialImage, hit.pixel, sample).w));
+                            screenKey = uint2(reflectionObjectId(hit.pixel, sample),
+                                reflectionMaterialIndex(hit.pixel, sample));
                         }
                         if (receiverKey.x != 0u && (hit.confidence <= 0.0 || screenKey.x != 0u))
                         {

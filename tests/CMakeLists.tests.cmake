@@ -1627,6 +1627,26 @@ set_tests_properties(screen_reflections_bim_overlay_gpu_regression PROPERTIES
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 900
     LABELS "requires-vulkan;requires-display;lighting;visual-regression")
 
+add_test(NAME screen_reflections_forward_parity_gpu_regression
+    COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/screen_reflections_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+            --output "${TEST_RESULTS_DIR}/screen-reflections-forward-parity"
+            --forward-parity --managed-output --require-opt-in)
+set_tests_properties(screen_reflections_forward_parity_gpu_regression PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 1200
+    LABELS "requires-vulkan;requires-display;lighting;visual-regression")
+
+foreach(technique IN ITEMS forward-raster deferred-raster)
+    string(REPLACE "-" "_" test_technique "${technique}")
+    add_test(NAME msaa_screen_reflections_${test_technique}_gpu_regression
+        COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/msaa_screen_reflections_runtime_regression.py"
+                --renderer "$<TARGET_FILE:VulkanSceneRenderer>" --technique "${technique}" --quality both
+                --output "${TEST_RESULTS_DIR}/msaa-screen-reflections-${technique}" --managed-output)
+    set_tests_properties(msaa_screen_reflections_${test_technique}_gpu_regression PROPERTIES
+        SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 900
+        LABELS "requires-vulkan;requires-display;lighting;visual-regression")
+endforeach()
+
 add_test(NAME volumetric_fog_gpu_regression
     COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/volumetric_fog_runtime_regression.py"
             --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
