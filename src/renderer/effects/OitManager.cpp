@@ -20,6 +20,28 @@
 #include <utility>
 
 namespace container::renderer {
+namespace {
+
+bool passEnabled(const FrameRecordParams& frame, RenderPassId id) {
+  const auto* graph = frame.services.renderGraph;
+  const auto* pass = graph ? graph->findPass(id) : nullptr;
+  return pass && pass->enabled;
+}
+
+bool fogScheduled(const FrameRecordParams& frame) {
+  const auto* fog = frame.services.volumetricFogPass;
+  return passEnabled(frame, RenderPassId::VolumetricFog) && fog && fog->ready(frame);
+}
+
+bool canCombineVolumeFog(const FrameRecordParams& frame) {
+  const auto mode = frame.volumetricFog.settings.mode;
+  const auto* volume = frame.services.openVdbVolumeRenderer;
+  return (mode == VolumetricFogMode::Low || mode == VolumetricFogMode::High) &&
+      passEnabled(frame, RenderPassId::VolumetricFogPrepare) && passEnabled(frame, RenderPassId::OpenVdbVolume) &&
+      volume && volume->supportsCombinedFog(frame);
+}
+
+} // namespace
 
 bool usesMultisampleOit(const FrameRecordParams& frame) {
   constexpr auto forward = RenderTechniqueId::ForwardRaster;
@@ -38,29 +60,21 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
       (color->usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0)
     return false;
 
-  // These consumers still use the single-sample list or modify the resolved
-  // opaque color. Keep the existing route for their frames.
-  const auto* graph = frame.services.renderGraph;
-  const auto passEnabled = [graph](RenderPassId id) {
-    const auto* pass = graph ? graph->findPass(id) : nullptr;
-    return pass && pass->enabled;
-  };
-  if (!passEnabled(RenderPassId::Lighting))
+  const auto enabled = [&frame](RenderPassId id) { return passEnabled(frame, id); };
+  if (!enabled(RenderPassId::Lighting))
     return false;
   const auto* fog = frame.services.volumetricFogPass;
-  const bool fogScheduled = passEnabled(RenderPassId::VolumetricFog) && fog && fog->ready(frame);
+  const bool fogActive = fogScheduled(frame);
   const auto* volume = frame.services.openVdbVolumeRenderer;
-  const bool volumeScheduled = volume && volume->records(frame) &&
-      (technique == forward || passEnabled(RenderPassId::OpenVdbVolume));
-  if (fogScheduled && (!passEnabled(RenderPassId::DepthPrepass) ||
-                       !fog->supportsMultisampleComposite(frame)))
+  const bool volumeActive = enabled(RenderPassId::OpenVdbVolume) && volume && volume->records(frame);
+  if (fogActive && (!enabled(RenderPassId::DepthPrepass) || !fog->supportsMultisampleComposite(frame)))
     return false;
-  if (volumeScheduled && (fogScheduled || !passEnabled(RenderPassId::DepthPrepass) ||
-                          !volume->supportsMultisampleComposite(frame)))
+  if (volumeActive && (!enabled(RenderPassId::DepthPrepass) || !volume->supportsMultisampleComposite(frame) ||
+                       (fogActive && !canCombineVolumeFog(frame))))
     return false;
 
   const bool multisampleBimOverlays =
-      passEnabled(RenderPassId::OitClear) && passEnabled(RenderPassId::OitResolve);
+      enabled(RenderPassId::OitClear) && enabled(RenderPassId::OitResolve);
   const bool displayOverlay = !frame.screenshot.sceneLinear &&
       (frame.debug.wireframe.enabled || frame.debug.geometryOverlay ||
        frame.debug.normalValidation.enabled || frame.bim.technicalElevation.enabled ||
@@ -74,13 +88,13 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
            forwardRasterPipelineReady(frame, ForwardRasterPipelineId::TransparentMsaaNoCull);
 
   const auto* reflections = frame.services.screenReflectionPass;
-  const bool reflectionsScheduled = passEnabled(RenderPassId::ScreenReflections) &&
+  const bool reflectionsScheduled = enabled(RenderPassId::ScreenReflections) &&
       !frame.debug.fullWireframe() && reflections && reflections->ready(frame);
   if (reflectionsScheduled && !reflections->multisampleColorReady(frame))
     return false;
 
-  if (!passEnabled(RenderPassId::DepthPrepass) || !passEnabled(RenderPassId::GBuffer) ||
-      !passEnabled(RenderPassId::DepthToReadOnly) ||
+  if (!enabled(RenderPassId::DepthPrepass) || !enabled(RenderPassId::GBuffer) ||
+      !enabled(RenderPassId::DepthToReadOnly) ||
       !frame.imageBinding(deferred, "scene-depth-msaa") ||
       !frame.framebuffer(deferred, "lighting-framebuffer-msaa") ||
       !frame.descriptorSet(deferred, "frame-lighting-msaa-descriptor-set") ||
@@ -91,7 +105,7 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
     return false;
 
   const auto* auxiliary = frame.services.pbrAuxiliaryPass;
-  if (auxiliary && auxiliary->ready() && (!passEnabled(RenderPassId::PbrAuxiliary) ||
+  if (auxiliary && auxiliary->ready() && (!enabled(RenderPassId::PbrAuxiliary) ||
                                           !auxiliary->anisotropyMsaaView(frame.runtime.imageIndex) ||
                                           !auxiliary->diffuseTransmissionMsaaView(frame.runtime.imageIndex)))
     return false;
@@ -99,10 +113,14 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
   const auto* lighting = frame.services.lightingManager;
   return frame.debug.debugDirectionalOnly || (lighting &&
       (lighting->pointLightsSsbo().empty() ||
-       (passEnabled(RenderPassId::TileCull) && lighting->isTiledLightingReady() &&
+       (enabled(RenderPassId::TileCull) && lighting->isTiledLightingReady() &&
         lighting->supportsMultisampledTileCull() &&
         frame.descriptorSet(deferred, "tiled-lighting-descriptor-set") &&
         deferredRasterMultisampleTiledPipeline(frame))));
+}
+
+bool usesCombinedVolumeFog(const FrameRecordParams& frame) {
+  return fogScheduled(frame) && canCombineVolumeFog(frame) && usesMultisampleOit(frame);
 }
 
 OitSampleColor oitSampleColor(const FrameRecordParams& frame) {
@@ -131,11 +149,7 @@ bool multisampleEffectCompositesOit(const FrameRecordParams& frame) {
     return usesMultisampleOit(frame);
 
   const auto* volume = frame.services.openVdbVolumeRenderer;
-  // Forward records the volume at the end of Lighting. Deferred has a
-  // separate volume pass so it can schedule screen-space reflections first.
-  const auto volumePass = frame.runtime.activeTechnique == RenderTechniqueId::ForwardRaster
-      ? RenderPassId::Lighting : RenderPassId::OpenVdbVolume;
-  return volume && graph->isPassActive(volumePass) && volume->supportsMultisampleComposite(frame) &&
+  return volume && graph->isPassActive(RenderPassId::OpenVdbVolume) && volume->supportsMultisampleComposite(frame) &&
          usesMultisampleOit(frame);
 }
 

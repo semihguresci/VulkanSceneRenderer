@@ -1165,6 +1165,7 @@ TEST(RenderGraphTests, PresentationOverlaysAndOpenVdbFollowScreenReflections) {
   graph.addPass(RenderPassId::VolumetricFog, {RenderPassId::OpenVdbVolume},
                 noopRecord());
   graph.addPass(RenderPassId::OpenVdbVolume, noopRecord());
+  graph.addPass(RenderPassId::VolumetricFogPrepare, {RenderPassId::Lighting}, noopRecord());
   graph.addPass(RenderPassId::BimReflectionDisplayOverlays, {RenderPassId::ScreenReflections}, noopRecord());
   graph.addPass(RenderPassId::ScreenReflections, {RenderPassId::Lighting},
                 noopRecord());
@@ -1182,6 +1183,10 @@ TEST(RenderGraphTests, PresentationOverlaysAndOpenVdbFollowScreenReflections) {
   ASSERT_TRUE(graph.setPassResourceAccess(
       RenderPassId::VolumetricFog, {RenderResourceId::SceneColor},
       {RenderResourceId::OitStorage}, {RenderResourceId::SceneColor}));
+  ASSERT_TRUE(graph.setPassResourceAccess(RenderPassId::VolumetricFogPrepare, {}, {},
+                                          {RenderResourceId::VolumetricFogFroxels}));
+  ASSERT_TRUE(graph.setPassReadiness(RenderPassId::VolumetricFogPrepare,
+                                     [](const FrameRecordParams&) { return notNeeded(); }));
 
   EXPECT_EQ(execute(graph), (std::vector{RenderPassId::Lighting,
                                         RenderPassId::ScreenReflections,
@@ -1206,6 +1211,21 @@ TEST(RenderGraphTests, PresentationOverlaysAndOpenVdbFollowScreenReflections) {
                                         RenderPassId::BimReflectionDisplayOverlays,
                                         RenderPassId::VolumetricFog,
                                         RenderPassId::OitResolve}));
+
+  ASSERT_TRUE(graph.setPassReadiness(RenderPassId::VolumetricFogPrepare,
+                                     [](const FrameRecordParams&) { return RenderPassReadiness{}; }));
+  ASSERT_TRUE(graph.setPassReadiness(RenderPassId::OpenVdbVolume,
+                                     [](const FrameRecordParams&) { return RenderPassReadiness{}; }));
+  ASSERT_TRUE(graph.setPassReadiness(RenderPassId::VolumetricFog,
+                                     [](const FrameRecordParams&) { return notNeeded(); }));
+  const auto combined = execute(graph);
+  const auto position = [&combined](RenderPassId pass) {
+    return std::ranges::find(combined, pass);
+  };
+  EXPECT_LT(position(RenderPassId::VolumetricFogPrepare), position(RenderPassId::OpenVdbVolume));
+  EXPECT_LT(position(RenderPassId::ScreenReflections), position(RenderPassId::OpenVdbVolume));
+  EXPECT_LT(position(RenderPassId::OpenVdbVolume), position(RenderPassId::OitResolve));
+  EXPECT_EQ(position(RenderPassId::VolumetricFog), combined.end());
 }
 
 TEST(RenderGraphTests, CullStatsReadbackRunsWhenCullingIsDisabledOrSkipped) {

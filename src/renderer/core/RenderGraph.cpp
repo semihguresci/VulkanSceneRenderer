@@ -4,6 +4,7 @@
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/bim/BimLightingOverlayRecorder.h"
 #include "Container/renderer/deferred/DeferredRasterLightingPassRecorder.h"
+#include "Container/renderer/effects/OitManager.h"
 #include "Container/renderer/effects/OpenVdbVolumeRenderer.h"
 
 #include <algorithm>
@@ -69,6 +70,7 @@ constexpr std::array<std::string_view, kRenderPassIdCount> kRenderPassNames = {
     "OpenVdbVolume",
     "ReflectionSurfaceIds",
     "BimReflectionDisplayOverlays",
+    "VolumetricFogPrepare",
 };
 
 static_assert(kRenderPassNames.size() == kRenderPassIdCount);
@@ -121,6 +123,7 @@ constexpr std::array<std::string_view, kRenderResourceIdCount>
         "GBufferAnisotropy",
         "GBufferDiffuseTransmission",
         "ReflectionSurfaceIds",
+        "VolumetricFogFroxels",
 };
 
 static_assert(kRenderResourceNames.size() == kRenderResourceIdCount);
@@ -233,6 +236,7 @@ constexpr std::array kOpenVdbVolumeDependencies{RenderPassId::Lighting};
 constexpr std::array kOpenVdbVolumeOptionalScheduleDependencies{
     RenderPassId::ScreenReflections,
     RenderPassId::BimReflectionDisplayOverlays,
+    RenderPassId::VolumetricFogPrepare,
 };
 constexpr std::array kTransformGizmosScheduleDependencies{
     RenderPassId::Lighting,
@@ -495,6 +499,7 @@ constexpr std::array kOpenVdbVolumeOptionalReads{
     RenderResourceId::LocalShadowData,
     RenderResourceId::LocalShadowAtlas,
     RenderResourceId::OitStorage,
+    RenderResourceId::VolumetricFogFroxels,
 };
 constexpr std::array kOpenVdbVolumeWrites{
     RenderResourceId::SceneColor,
@@ -1651,6 +1656,7 @@ uint64_t RenderGraph::computePreparedFrameSignature(
   mixFloat(params.volumetricFog.settings.albedo);
   mixFloat(params.volumetricFog.settings.anisotropy);
   mixFloat(params.volumetricFog.settings.distance);
+  mix(usesCombinedVolumeFog(params));
   // The auxiliary pass is fully created before publication and replaced when
   // its depth/extent changes. Its identity invalidates a cached NotNeeded plan.
   mixPointer(params.services.pbrAuxiliaryPass);

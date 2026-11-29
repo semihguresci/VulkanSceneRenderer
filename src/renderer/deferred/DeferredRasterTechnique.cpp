@@ -1940,6 +1940,7 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
   graph.setPassResourceAccess(RenderPassId::BimReflectionDisplayOverlays,
       {RenderResourceId::SceneColor, RenderResourceId::SceneDepth}, {}, {RenderResourceId::SceneColor});
 
+  registerVolumetricFogPreparePass(graph, RenderPassId::Lighting, deferred);
   graph.addPass(RenderPassId::OpenVdbVolume, recordVolume);
   graph.setPassReadiness(RenderPassId::OpenVdbVolume,
                          [volumeBeforeReflectionDebug](const FrameRecordParams &p) {

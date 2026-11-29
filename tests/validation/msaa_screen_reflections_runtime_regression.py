@@ -211,7 +211,10 @@ def capture(renderer, output, model, sequence, mode, args, row, *, extra_options
             fog = state.get("volumetricFog", {})
             expect_fog = args.medium in ("fog", "both")
             expect_vdb = args.medium in ("openvdb", "both")
-            require(("VolumetricFog" in passes) == expect_fog and bool(fog.get("active")) == expect_fog
+            combined = args.medium == "both" and samples > 1 and not args.expect_legacy
+            require(("VolumetricFog" in passes) == (expect_fog and not combined)
+                    and ("VolumetricFogPrepare" in passes) == combined
+                    and bool(fog.get("combined")) == combined and bool(fog.get("active")) == expect_fog
                     and (not expect_fog or math.isclose(fog["density"], FOG_DENSITY, abs_tol=1e-6))
                     and ("OpenVdbVolume" in passes) == expect_vdb,
                     f"Wrong medium passes at {state_path}: {fog}, {sorted(passes)}")
@@ -222,6 +225,8 @@ def capture(renderer, output, model, sequence, mode, args, row, *, extra_options
                                       samples=samples, activePasses=sorted(passes), screenReflections=reflection,
                                       cameraProjection=state["camera"]["unjitteredViewProjColumns"],
                                       visibleSourceNodes=visible)
+        if args.medium:
+            row["captures"][label]["volumetricFog"] = fog
         images[label] = read_linear(path, (WIDTH, HEIGHT))
     return images
 

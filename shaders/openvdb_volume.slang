@@ -226,7 +226,17 @@ struct VolumeRay {
     float3 direction;
     float start;
     float end;
+#if defined(OPENVDB_COMBINED_FOG)
+    float stop;
+#endif
 };
+
+#if defined(OPENVDB_COMBINED_FOG)
+#include "openvdb_fog_intervals.slang"
+#define IntegrateOpenVdbInterval(...) IntegrateFogVolumeInterval(fog, __VA_ARGS__)
+#else
+#define IntegrateOpenVdbInterval IntegrateVolumeLayeredInterval
+#endif
 
 bool FindVolumeRay(float2 uv, float depth, out VolumeRay ray) {
     float3 nearWorld, referenceWorld;
@@ -237,7 +247,13 @@ bool FindVolumeRay(float2 uv, float depth, out VolumeRay ray) {
     }
     ray.origin = pc.extentFlags.z != 0u ? nearWorld : camera.cameraWorldPosition.xyz;
     ray.direction = SafeNormalize(referenceWorld - ray.origin, float3(0.0, 0.0, -1.0));
+#if defined(OPENVDB_COMBINED_FOG)
+    bool volumeHit = IntersectVolume(ray.origin, ray.direction, ray.start, ray.end);
+    float volumeEnd = ray.end;
+    ray.end = 1e30;
+#else
     if (!IntersectVolume(ray.origin, ray.direction, ray.start, ray.end)) return false;
+#endif
     ray.start = max(ray.start, max(dot(nearWorld - ray.origin, ray.direction), 0.0));
     float2 ndc = uv * 2.0 - 1.0;
     ndc.y = -ndc.y;
@@ -249,7 +265,19 @@ bool FindVolumeRay(float2 uv, float depth, out VolumeRay ray) {
     float3 opaqueWorld;
     if (depth > 0.0 && TryReconstructWorldPosition(uv, depth, camera.inverseViewProj, opaqueWorld))
         ray.end = min(ray.end, dot(opaqueWorld - ray.origin, ray.direction));
+#if defined(OPENVDB_COMBINED_FOG)
+    // Retain a valid ray for fog even when the VDB bounds are missed or
+    // occluded. Its empty VDB interval keeps all contribution on the fog tail.
+    ray.stop = max(ray.end, 0.0);
+    ray.end = min(volumeEnd, ray.stop);
+    if (!volumeHit || ray.end <= ray.start) {
+        ray.start = 0.0;
+        ray.end = 0.0;
+    }
+    return true;
+#else
     return ray.end > ray.start;
+#endif
 }
 
 float4 CompositeVolumeRay(uint2 pixel, float2 uv, VolumeRay ray, float3 background,
@@ -269,9 +297,16 @@ float4 CompositeVolumeRay(uint2 pixel, float2 uv, VolumeRay ray, float3 backgrou
     float transmittance = 1.0;
     float3 integrated = 0.0.xxx;
     bool contributes = false;
+#if defined(OPENVDB_COMBINED_FOG)
+    FogRayIntervals fog = BuildVolumeFogIntervals(uv, ray);
+    float frontStart = min(0.0, fog.nearDistance);
+    IntegrateOpenVdbInterval(frontStart, start - frontStart, 0.0, 0.0.xxx, uv, origin, direction,
+                             transparentLayers, integrated, transmittance, contributes);
+#else
     // Glass in front of the volume attenuates all later medium/opaque radiance.
-    IntegrateVolumeLayeredInterval(0.0, start, 0.0, 0.0.xxx, uv, origin, direction,
-                                  transparentLayers, integrated, transmittance, contributes);
+    IntegrateOpenVdbInterval(0.0, start, 0.0, 0.0.xxx, uv, origin, direction,
+                             transparentLayers, integrated, transmittance, contributes);
+#endif
     float3 toLight = -SafeNormalize(lighting.directionalDirection.xyz, float3(0.0, -1.0, 0.0));
     float3 directional = max(lighting.directionalColorIntensity.rgb, 0.0.xxx) *
                          max(lighting.directionalColorIntensity.a, 0.0);
@@ -286,8 +321,8 @@ float4 CompositeVolumeRay(uint2 pixel, float2 uv, VolumeRay ray, float3 backgrou
                     jump = min(jump, MediumEmptyDistance(mediumIndex, origin + direction * rayDistance, direction));
             if (jump > baseStep) {
                 float nextDistance = min(end, rayDistance + jump);
-                IntegrateVolumeLayeredInterval(rayDistance, nextDistance - rayDistance, 0.0, 0.0.xxx,
-                                              uv, origin, direction, transparentLayers, integrated, transmittance, contributes);
+                IntegrateOpenVdbInterval(rayDistance, nextDistance - rayDistance, 0.0, 0.0.xxx,
+                                         uv, origin, direction, transparentLayers, integrated, transmittance, contributes);
                 rayDistance = nextDistance;
                 continue;
             }
@@ -321,8 +356,8 @@ float4 CompositeVolumeRay(uint2 pixel, float2 uv, VolumeRay ray, float3 backgrou
             emitted += density * emission;
         }
         if (extinction <= 0.0 && !any(emitted > 0.0.xxx)) {
-            IntegrateVolumeLayeredInterval(segmentStart, step, 0.0, 0.0.xxx,
-                                          uv, origin, direction, transparentLayers, integrated, transmittance, contributes);
+            IntegrateOpenVdbInterval(segmentStart, step, 0.0, 0.0.xxx,
+                                     uv, origin, direction, transparentLayers, integrated, transmittance, contributes);
             continue;
         }
         float3 source = totalScattering * ambient + emitted;
@@ -342,13 +377,33 @@ float4 CompositeVolumeRay(uint2 pixel, float2 uv, VolumeRay ray, float3 backgrou
         }
         // Sum all extinction and source coefficients BEFORE integration. This
         // makes overlapping media independent of source submission order.
-        IntegrateVolumeLayeredInterval(segmentStart, step, extinction, source, uv, origin, direction,
-                                      transparentLayers, integrated, transmittance, contributes);
+        IntegrateOpenVdbInterval(segmentStart, step, extinction, source, uv, origin, direction,
+                                 transparentLayers, integrated, transmittance, contributes);
     }
+#if defined(OPENVDB_COMBINED_FOG)
+    // A primary VDB march can finish, miss completely, or exhaust its budget
+    // before the fog stops. That rear interval still contains fog and surfaces.
+    if (rayDistance < fog.farDistance)
+        IntegrateOpenVdbInterval(rayDistance, fog.farDistance - rayDistance, 0.0, 0.0.xxx,
+                                 uv, origin, direction, transparentLayers, integrated, transmittance, contributes);
+#endif
     FinishVolumeTransparentLayers(pixel, transparentLayers, integrated, transmittance);
+#if defined(OPENVDB_COMBINED_FOG)
+    float3 safeBackground = all(isfinite(background)) ? background : 0.0.xxx;
+    float3 composite = integrated + transmittance * safeBackground;
+    float3 color = all(isfinite(composite)) ? composite : safeBackground;
+    bool intersectsVolume = end > start;
+    // Fog-only rays retain the ordinary signed HDR range and leave the OpenVDB
+    // coverage flag clear even when they blend transparent geometry.
+    if (intersectsVolume) color = clamp(color, 0.0.xxx, 65000.0.xxx);
+    return float4(color, intersectsVolume && (contributes || transparentLayers.sorted.count > 0u) ? 1.0 : 0.0);
+#else
     return float4(clamp(integrated + transmittance * background, 0.0.xxx, 65000.0.xxx),
                   contributes || transparentLayers.sorted.count > 0u ? 1.0 : 0.0);
+#endif
 }
+
+#undef IntegrateOpenVdbInterval
 
 #if defined(OPENVDB_MSAA)
 float4 CompositeVolumeSample(uint2 pixel, uint samples, uint sampleIndex) {

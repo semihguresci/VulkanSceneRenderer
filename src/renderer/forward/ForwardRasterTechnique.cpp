@@ -1443,8 +1443,7 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
                 [sharedContext = context.deferredRaster](VkCommandBuffer cmd, const FrameRecordParams &p) {
                   const bool oitActive = sharedContext && sharedContext->isPassActive(RenderPassId::OitClear) &&
                                          sharedContext->isPassActive(RenderPassId::OitResolve);
-                  if (recordForwardRasterLightingPassCommands(cmd, p, oitActive) && p.services.openVdbVolumeRenderer)
-                    p.services.openVdbVolumeRenderer->record(cmd, p, oitActive);
+                  static_cast<void>(recordForwardRasterLightingPassCommands(cmd, p, oitActive));
                 });
   graph.setPassReadiness(RenderPassId::Lighting,
                          [](const FrameRecordParams &p) {
@@ -1464,7 +1463,18 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
       {RenderResourceId::SceneColor, RenderResourceId::OitStorage});
   graph.setPassResourceTransitions(RenderPassId::Lighting, {});
   RenderGraphBuilder temporalGraph(graph);
-  registerVolumetricFogPass(temporalGraph, RenderPassId::Lighting, context.deferredRaster);
+  registerVolumetricFogPreparePass(temporalGraph, RenderPassId::Lighting, context.deferredRaster);
+  graph.addPass(RenderPassId::OpenVdbVolume,
+                [sharedContext = context.deferredRaster](VkCommandBuffer cmd, const FrameRecordParams& p) {
+                  const bool oitActive = sharedContext && sharedContext->isPassActive(RenderPassId::OitClear) &&
+                                         sharedContext->isPassActive(RenderPassId::OitResolve);
+                  p.services.openVdbVolumeRenderer->record(cmd, p, oitActive);
+                });
+  graph.setPassReadiness(RenderPassId::OpenVdbVolume, [](const FrameRecordParams& p) {
+    const auto* volume = p.services.openVdbVolumeRenderer;
+    return volume && volume->records(p) ? renderPassReady() : renderPassNotNeeded();
+  });
+  registerVolumetricFogPass(temporalGraph, RenderPassId::OpenVdbVolume, context.deferredRaster);
   registerTemporalPasses(temporalGraph, RenderPassId::VolumetricFog, context.deferredRaster);
   registerRayShadowPasses(temporalGraph);
   registerDdgiPasses(temporalGraph);

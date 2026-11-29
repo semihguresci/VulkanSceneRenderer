@@ -79,6 +79,7 @@ set(SLANG_INCLUDE_SHADER_NAMES
     openvdb_multiple_scattering.slang
     openvdb_transparency.slang
     openvdb_sparse.slang
+    openvdb_fog_intervals.slang
     draw_indirect_common.slang
     frustum_sphere_common.slang
     bim_residency_flags_common.slang
@@ -325,6 +326,12 @@ add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/openvdb_volume.slang" "computeMai
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/openvdb_volume.slang" "computeMain"
     "${COMPILED_SHADERS_DIR}/openvdb_volume_msaa_layers.comp.spv"
     -DOPENVDB_MSAA=1 -DOPENVDB_VOLUME_LAYERED_SAMPLES=1)
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/openvdb_volume.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/openvdb_volume_msaa_fog.comp.spv"
+    -DOPENVDB_MSAA=1 -DOPENVDB_COMBINED_FOG=1)
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/openvdb_volume.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/openvdb_volume_msaa_fog_layers.comp.spv"
+    -DOPENVDB_MSAA=1 -DOPENVDB_COMBINED_FOG=1 -DOPENVDB_VOLUME_LAYERED_SAMPLES=1)
 
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/oit_native_compose_msaa.slang" "computeMain"
     "${COMPILED_SHADERS_DIR}/oit_native_compose_msaa_layers.comp.spv" -DOIT_OPAQUE_SAMPLE_ARRAY=1)

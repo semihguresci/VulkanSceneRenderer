@@ -275,6 +275,8 @@ set(expected_outputs
         openvdb_volume.comp.spv
         openvdb_volume_msaa.comp.spv
         openvdb_volume_msaa_layers.comp.spv
+        openvdb_volume_msaa_fog.comp.spv
+        openvdb_volume_msaa_fog_layers.comp.spv
         deferred_directional.vert.spv
         deferred_directional.frag.spv
         deferred_directional_no_ddgi.frag.spv

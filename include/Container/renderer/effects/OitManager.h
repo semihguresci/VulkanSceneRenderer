@@ -55,6 +55,7 @@ struct OitNativeComposeInputs {
 };
 
 [[nodiscard]] bool usesMultisampleOit(const FrameRecordParams& frame);
+[[nodiscard]] bool usesCombinedVolumeFog(const FrameRecordParams& frame);
 [[nodiscard]] OitSampleColor oitSampleColor(const FrameRecordParams& frame);
 [[nodiscard]] bool multisampleEffectCompositesOit(const FrameRecordParams& frame);
 [[nodiscard]] OitNativeComposeInputs

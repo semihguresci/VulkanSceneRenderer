@@ -358,7 +358,8 @@ $requiredFiles = @(
 if ($openVdbEnabled -or $nanoIoEnabled) {
     $requiredFiles += 'OpenVdbTool.exe'
     $requiredFiles += @('spv_shaders/openvdb_volume.comp.spv', 'spv_shaders/openvdb_volume_msaa.comp.spv',
-        'spv_shaders/openvdb_volume_msaa_layers.comp.spv')
+        'spv_shaders/openvdb_volume_msaa_layers.comp.spv', 'spv_shaders/openvdb_volume_msaa_fog.comp.spv',
+        'spv_shaders/openvdb_volume_msaa_fog_layers.comp.spv')
 }
 if ($gltfCompressionEnabled['DRACO']) {
     $requiredFiles += 'ContainerDracoWorker.exe'

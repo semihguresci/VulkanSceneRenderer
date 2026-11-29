@@ -328,6 +328,8 @@ TEST(ForwardRasterTechniqueTests, BuildsForwardGraphWithoutGBufferOnlyPasses) {
 
   const RenderGraphDebugModel model = recorder.graph().debugModel();
   EXPECT_TRUE(hasPass(model, "DepthPrepass"));
+  EXPECT_TRUE(hasPass(model, "VolumetricFogPrepare"));
+  EXPECT_TRUE(hasPass(model, "OpenVdbVolume"));
   EXPECT_TRUE(hasPass(model, "FrustumCull"));
   EXPECT_TRUE(hasPass(model, "HiZGenerate"));
   EXPECT_TRUE(hasPass(model, "OcclusionCull"));

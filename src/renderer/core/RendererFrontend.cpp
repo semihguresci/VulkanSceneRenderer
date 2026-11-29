@@ -2814,7 +2814,8 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
         subs_.deferredRasterFrameGraphContext->isPassActive(RenderPassId::ScreenReflections));
   if (subs_.volumetricFogPass)
     subs_.volumetricFogPass->onSubmitted(
-        subs_.deferredRasterFrameGraphContext->isPassActive(RenderPassId::VolumetricFog));
+        subs_.deferredRasterFrameGraphContext->isPassActive(RenderPassId::VolumetricFog) ||
+        subs_.deferredRasterFrameGraphContext->isPassActive(RenderPassId::VolumetricFogPrepare));
   if (gpuHierarchyPrepared_ && subs_.gpuHierarchyPass)
     subs_.gpuHierarchyPass->commitFrame(imageIndex);
   commitGltfDeformationFrame();
@@ -4472,10 +4473,13 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
             subs_.screenReflectionPass->rayFallbackActive()}};
   }
   if (volumetricFogSettings_.mode != VolumetricFogMode::Off || volumetricFogSettings_ != svc_.config.volumetricFog) {
+    const auto* graph = subs_.deferredRasterFrameGraphContext.get();
+    const bool combined = subs_.volumetricFogPass && graph &&
+        graph->isPassActive(RenderPassId::VolumetricFogPrepare) && graph->isPassActive(RenderPassId::OpenVdbVolume);
     json["volumetricFog"] = {{"mode", static_cast<uint32_t>(volumetricFogSettings_.mode)},
         {"density", volumetricFogSettings_.density},
-        {"active", subs_.volumetricFogPass && subs_.deferredRasterFrameGraphContext &&
-            subs_.deferredRasterFrameGraphContext->isPassActive(RenderPassId::VolumetricFog)},
+        {"active", combined || (subs_.volumetricFogPass && graph && graph->isPassActive(RenderPassId::VolumetricFog))},
+        {"combined", combined},
         {"historyReprojected", subs_.volumetricFogPass && subs_.volumetricFogPass->historyReprojected()},
         {"allocationBytes", subs_.volumetricFogPass ? subs_.volumetricFogPass->allocationBytes() : 0}};
   }
@@ -7299,13 +7303,17 @@ void RendererFrontend::createFrameResources() {
     }
   }
   createVolumetricFogResources();
-  if (subs_.openVdbVolumeRenderer)
+  if (subs_.openVdbVolumeRenderer) {
     subs_.openVdbVolumeRenderer->prepare(
         *subs_.frameResourceManager, buffers_.cameras,
         subs_.lightingManager->lightingBuffers(),
         subs_.sceneManager->sceneClipBuffers(),
         subs_.lightingManager->pointLightBuffers(),
         subs_.lightingManager->areaLightBuffers(), *subs_.shadowManager);
+    if (subs_.volumetricFogPass &&
+        (volumetricFogSettings_.mode == VolumetricFogMode::Low || volumetricFogSettings_.mode == VolumetricFogMode::High))
+      subs_.openVdbVolumeRenderer->prepareCombinedFogPipelines();
+  }
   if (subs_.rayShadowManager)
     subs_.rayShadowManager->prepare(
         sceneExtent,
@@ -7350,6 +7358,9 @@ void RendererFrontend::applyVolumetricFogSettings(const VolumetricFogSettings& s
     createVolumetricFogResources();
   else if (!settings.enabled())
     volumetricFogStatus_.clear();
+  if (subs_.openVdbVolumeRenderer && subs_.volumetricFogPass &&
+      (settings.mode == VolumetricFogMode::Low || settings.mode == VolumetricFogMode::High))
+    subs_.openVdbVolumeRenderer->prepareCombinedFogPipelines();
   subs_.temporalManager->reset("volumetric fog settings changed");
 }
 

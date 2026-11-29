@@ -160,6 +160,9 @@ struct VolumetricFogPass::Impl {
     bool reprojected;
     uint32_t currentIndex;
     uint32_t ordinal;
+    uint32_t imageIndex;
+    uint32_t frameSlot;
+    FogGrid grid;
   };
 
   std::shared_ptr<gpu::VulkanDevice> device;
@@ -377,21 +380,20 @@ bool VolumetricFogPass::supportsMultisampleComposite(const FrameRecordParams& fr
       color->samples != VK_SAMPLE_COUNT_1_BIT && color->samples == depth->samples;
 }
 
-void VolumetricFogPass::record(VkCommandBuffer command, const FrameRecordParams& frame, bool transparentOitActive) {
-  if (!ready(frame)) return;
+void VolumetricFogPass::recordFroxelCommands(VkCommandBuffer command, const FrameRecordParams& frame,
+    bool transparentOitActive, VkImageView sampleColorView) {
   auto& state = *impl_;
   auto& slot = state.slots[frame.runtime.imageIndex];
-  const auto sampleColor = oitSampleColor(frame);
   const auto& input = frame.volumetricFog;
   const auto grid = gridFor(state.extent, input.settings.mode);
   const float distance = limitDistance(frame);
   const bool reproject = state.canReproject(frame, distance);
   const uint32_t parity = state.previous ? 1u - state.previous->currentIndex : 0u;
   const uint32_t ordinal = state.previous ? state.previous->ordinal + 1u : 0u;
-  if (sampleColor.view) {
+  if (sampleColorView) {
     // The slot has retired, so the sampled-color view can follow the actual
     // producer of this frame's opaque samples before binding the parity set.
-    const VkDescriptorImageInfo color{{}, sampleColor.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo color{{}, sampleColorView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
         slot.sets[parity], 15, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &color};
     vkUpdateDescriptorSets(state.device->device(), 1, &write, 0, nullptr);
@@ -426,6 +428,39 @@ void VolumetricFogPass::record(VkCommandBuffer command, const FrameRecordParams&
   vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, state.injection);
   vkCmdDispatch(command, groups(grid.x, 4), groups(grid.y, 4), groups(grid.z, 4));
   memoryBarrier(command, compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, compute, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+
+  state.pending = Impl::History{input.cameraData->viewProj, input.cameraData->cameraWorldPosition,
+      input.cameraData->cameraForward, input.settings, frame.runtime.activeTechnique, state.injection.contentIdentity(),
+      input.historyRevision, frame.camera.nearPlane, distance, frame.camera.orthographic, reproject, parity, ordinal,
+      frame.runtime.imageIndex, frame.runtime.frameSlot, grid};
+}
+
+FogFroxelBinding VolumetricFogPass::recordFroxels(VkCommandBuffer command,
+    const FrameRecordParams& frame, bool transparentOitActive) {
+  if (!command || !ready(frame)) return {};
+  recordFroxelCommands(command, frame, transparentOitActive, VK_NULL_HANDLE);
+  return preparedFroxels(frame);
+}
+
+FogFroxelBinding VolumetricFogPass::preparedFroxels(const FrameRecordParams& frame) const {
+  const auto& state = *impl_;
+  if (!state.pending || state.pending->imageIndex != frame.runtime.imageIndex ||
+      state.pending->frameSlot != frame.runtime.frameSlot)
+    return {};
+  const auto& prepared = *state.pending;
+  return {
+      .parameters = {state.slots[prepared.imageIndex].parameters.buffer, 0, sizeof(FogUniform)},
+      .coefficients = {state.froxels[prepared.currentIndex].buffer, 0, prepared.grid.cells() * sizeof(glm::vec4)}};
+}
+
+void VolumetricFogPass::record(VkCommandBuffer command, const FrameRecordParams& frame, bool transparentOitActive) {
+  if (!command || !ready(frame)) return;
+  auto& state = *impl_;
+  auto& slot = state.slots[frame.runtime.imageIndex];
+  const auto sampleColor = oitSampleColor(frame);
+  recordFroxelCommands(command, frame, transparentOitActive, sampleColor.view);
+  const auto& grid = state.pending->grid;
+  constexpr auto compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
   vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, state.integration);
   vkCmdDispatch(command, groups(grid.x, 8), groups(grid.y, 8), 1);
   memoryBarrier(command, compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, compute, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
@@ -440,15 +475,11 @@ void VolumetricFogPass::record(VkCommandBuffer command, const FrameRecordParams&
   // surface nodes on the single-sample route, where this pass shades them in place.
   if (rawSamples) multisampleColorBarrier(command, sampleColor.image, false);
   colorBarrier(command, slot.color, false, sampleColor.view ? VK_NULL_HANDLE : slot.oitNodes);
-
-  state.pending = Impl::History{input.cameraData->viewProj, input.cameraData->cameraWorldPosition,
-      input.cameraData->cameraForward, input.settings, frame.runtime.activeTechnique, state.injection.contentIdentity(),
-      input.historyRevision, frame.camera.nearPlane, distance, frame.camera.orthographic, reproject, parity, ordinal};
 }
 
 void VolumetricFogPass::onSubmitted(bool recorded) noexcept {
   auto& state = *impl_;
-  if (recorded) state.previous = std::move(state.pending);
+  if (recorded && state.pending) state.previous = std::move(state.pending);
   else state.previous.reset();
   state.pending.reset();
 }
@@ -457,6 +488,24 @@ VkDeviceSize VolumetricFogPass::allocationBytes() const { return impl_->bytes; }
 
 bool VolumetricFogPass::historyReprojected() const noexcept {
   return impl_->previous && impl_->previous->reprojected;
+}
+
+void registerVolumetricFogPreparePass(RenderGraphBuilder& graph, RenderPassId predecessor,
+    const DeferredRasterFrameGraphContext* context) {
+  graph.addPass(RenderPassId::VolumetricFogPrepare, {predecessor},
+      [context](VkCommandBuffer cmd, const FrameRecordParams& frame) {
+        const bool transparentOitActive = context && context->isPassActive(RenderPassId::OitClear) &&
+            context->isPassActive(RenderPassId::OitResolve);
+        static_cast<void>(frame.services.volumetricFogPass->recordFroxels(cmd, frame, transparentOitActive));
+      });
+  graph.setPassReadiness(RenderPassId::VolumetricFogPrepare, [](const FrameRecordParams& frame) {
+    return usesCombinedVolumeFog(frame) ? renderPassReady() : renderPassNotNeeded();
+  });
+  graph.setPassResourceAccess(RenderPassId::VolumetricFogPrepare,
+      {RenderResourceId::CameraBuffer, RenderResourceId::LightingData},
+      {RenderResourceId::ShadowAtlas, RenderResourceId::LocalShadowAtlas},
+      {RenderResourceId::VolumetricFogFroxels});
+  graph.setPassResourceTransitions(RenderPassId::VolumetricFogPrepare, {});
 }
 
 void registerVolumetricFogPass(RenderGraphBuilder& graph, RenderPassId predecessor,
@@ -468,7 +517,8 @@ void registerVolumetricFogPass(RenderGraphBuilder& graph, RenderPassId predecess
         frame.services.volumetricFogPass->record(cmd, frame, transparentOitActive);
       });
   graph.setPassReadiness(RenderPassId::VolumetricFog, [](const FrameRecordParams& frame) {
-    return frame.services.volumetricFogPass && frame.services.volumetricFogPass->ready(frame)
+    return frame.services.volumetricFogPass && frame.services.volumetricFogPass->ready(frame) &&
+        !usesCombinedVolumeFog(frame)
         ? renderPassReady() : renderPassNotNeeded();
   });
   graph.setPassResourceAccess(RenderPassId::VolumetricFog,
