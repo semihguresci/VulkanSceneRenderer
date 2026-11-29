@@ -1,4 +1,4 @@
-"""Compare PNG and EXR captures across native Win32 visibility and region changes."""
+"""Compare PNG and EXR captures across native Win32 and X11 visibility changes."""
 
 import argparse
 import ctypes as ct
@@ -10,6 +10,7 @@ from pathlib import Path
 import secrets
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -29,8 +30,10 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-class Desktop:
+class Win32Desktop:
     """Cover or crop the test renderer HWND and verify the resulting desktop state."""
+
+    wsi = "Win32"
 
     def __init__(self, window_origin=None, *, monitor_edge=False):
         user32 = ct.WinDLL("user32", use_last_error=True)
@@ -260,23 +263,28 @@ class Desktop:
             sample["coverRect"] = [cover.left, cover.top, cover.right, cover.bottom]
             require(sample["coverRect"] == [x + width // 2, y, x + width, y + height] and self.is_visible(self.cover),
                     f"Test occluder is not shown at the intended bounds: {sample}")
+            if matches:
+                dc = self.desktop_dc(None)
+                require(dc, "Could not sample the desktop pixels covered by the test window")
+                try:
+                    colors = [self.get_pixel(dc, x + 3 * width // 4, y + row * height // 4) for row in (1, 2, 3)]
+                    sample["coveredDesktopColors"] = colors
+                    matches = colors == [0, 0, 0]
+                finally:
+                    self.release_dc(None, dc)
         return matches, sample
 
     def observe(self, hwnd, state):
         matches, sample = self.sample(hwnd, state)
-        if not matches:
-            return None
-        if state == "covered":
-            x, y, width, height = sample["clientRect"]
-            dc = self.desktop_dc(None)
-            require(dc, "Could not sample the desktop pixels covered by the test window")
-            try:
-                colors = [self.get_pixel(dc, x + 3 * width // 4, y + row * height // 4) for row in (1, 2, 3)]
-                require(colors == [0, 0, 0], f"Test occluder is not opaque black on screen: {colors}")
-                sample["coveredDesktopColors"] = colors
-            finally:
-                self.release_dc(None, dc)
-        return sample
+        return sample if matches else None
+
+    def finish(self, hwnd):
+        self.show(self.cover, 0)
+        if hwnd:
+            self.post(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+
+    def close(self):
+        self.destroy(self.cover)
 
 
 def read_image(path, *, viewport, includes_ui, allow_nonfinite=False):
@@ -412,14 +420,14 @@ def clipping_provenance(log_text, log, layer_name):
     return {"swapchains": swapchains, "scissorsObserved": len(scissors), "scissorMutations": 0}
 
 
-def renderer_identity(log_text):
+def renderer_identity(log_text, wsi):
     import re
 
     gpu = re.search(r"\[Renderer\] \[info\] Vulkan ([\d.]+) on (.+?): dynamic rendering", log_text)
     device = gpu[2] if gpu else None
     driver = next((library for name, library in re.findall(r'Using "(.+?)" with driver: "(.+?)"', log_text)
                    if name == device), None)
-    return {"wsi": "Win32", "vulkanApiVersion": gpu[1] if gpu else None, "device": device, "driverLibrary": driver}
+    return {"wsi": wsi, "vulkanApiVersion": gpu[1] if gpu else None, "device": device, "driverLibrary": driver}
 
 
 def run_technique(renderer, output, technique, desktop, report, *, clipping_control=None, production_visible=None):
@@ -442,9 +450,13 @@ def run_technique(renderer, output, technique, desktop, report, *, clipping_cont
                VK_LAYER_SETTINGS_PATH=str(output), VK_LOADER_DEBUG="layer", VK_LOADER_LAYERS_DISABLE="~implicit~")
     env.pop("VK_INSTANCE_LAYERS", None)
     env.pop("VK_LOADER_LAYERS_ENABLE", None)
+    if desktop.wsi == "X11":
+        env.pop("WAYLAND_DISPLAY", None)
+        env.pop("WAYLAND_SOCKET", None)
+        env["XDG_SESSION_TYPE"] = "x11"
     if clipping_control:
-        # The fixture's visible mode forwards every scissor unchanged. Desktop
-        # visibility below comes from Win32, independently of that mode name.
+        # In visible mode the fixture forwards every scissor unchanged. The
+        # desktop controller supplies the actual occlusion.
         env.update(VK_LOADER_LAYERS_ENABLE=clipping_control["layerName"], CONTAINER_CLIP_TEST_MODE="visible",
                    CONTAINER_CLIP_TEST_FORCE_TRUE="1", CONTAINER_CLIP_TEST_START_FRAME="1")
         search_variable = "VK_LAYER_PATH" if env.get("VK_LAYER_PATH") else "VK_ADD_LAYER_PATH"
@@ -476,19 +488,20 @@ def run_technique(renderer, output, technique, desktop, report, *, clipping_cont
                                                              viewport=viewport, includes_ui=not viewport)
                     row["captures"].append({"state": state, "kind": name, **evidence})
         finally:
-            desktop.show(desktop.cover, 0)
-            hwnd = hwnd or desktop.find(process.pid)
-            if hwnd and process.poll() is None:
-                desktop.post(hwnd, 0x0010, 0, 0)  # WM_CLOSE
             try:
-                row["exitCode"] = process.wait(timeout=12)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                row["exitCode"] = process.wait(timeout=10)
+                if process.poll() is None:
+                    hwnd = hwnd or desktop.find(process.pid)
+                desktop.finish(hwnd if process.poll() is None else None)
+            finally:
+                try:
+                    row["exitCode"] = process.wait(timeout=12)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    row["exitCode"] = process.wait(timeout=10)
     log_text = log.read_text(encoding="utf-8", errors="replace")
     require(row["exitCode"] == 0 and not validation_log_error(log_text)
             and 'Insert instance layer "VK_LAYER_KHRONOS_validation"' in log_text, f"Renderer or Vulkan validation failed: {log}")
-    row["renderer"] = renderer_identity(log_text)
+    row["renderer"] = renderer_identity(log_text, desktop.wsi)
     if clipping_control:
         row["clippingProvenance"] = clipping_provenance(log_text, log, clipping_control["layerName"])
         native_clipping_pixels(images, production_visible, row, desktop.states)
@@ -510,7 +523,7 @@ def main():
     parser.add_argument("--window-origin", nargs=2, type=int, metavar=("X", "Y"),
                         help="physical screen coordinates for the test window's upper-left corner")
     parser.add_argument("--probe-monitor-edge", action="store_true",
-                        help="move half of the test window beyond the desktop's rightmost monitor")
+                        help="move half of the test window beyond the Win32 desktop or X11 screen edge")
     parser.add_argument("--clipping-control-layer-dir", type=Path,
                         help="run an additional real-window VK_TRUE control using the pass-through fixture")
     parser.add_argument("--require-native-clipping", action="store_true",
@@ -518,8 +531,9 @@ def main():
     args = parser.parse_args()
     if args.require_native_clipping and args.clipping_control_layer_dir is None:
         parser.error("--require-native-clipping requires --clipping-control-layer-dir")
-    if os.name != "nt" or os.environ.get("CONTAINER_RUN_GPU_CAPTURE_VISIBILITY") != "1":
-        print("SKIP: requires Windows desktop and CONTAINER_RUN_GPU_CAPTURE_VISIBILITY=1")
+    x11 = sys.platform.startswith("linux") and bool(os.environ.get("DISPLAY"))
+    if (os.name != "nt" and not x11) or os.environ.get("CONTAINER_RUN_GPU_CAPTURE_VISIBILITY") != "1":
+        print("SKIP: requires a Win32 or Linux X11 desktop and CONTAINER_RUN_GPU_CAPTURE_VISIBILITY=1")
         return 77
     os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
     renderer, output = args.renderer.resolve(strict=True), args.output.resolve()
@@ -551,7 +565,12 @@ def main():
                    "librarySha256": hashlib.sha256(library.read_bytes()).hexdigest(),
                    "qualificationRequired": args.require_native_clipping, "techniques": []}
         report["nativeClippingControl"] = control
-    desktop = Desktop(args.window_origin, monitor_edge=args.probe_monitor_edge)
+    if x11:
+        from scene_linear_capture_x11 import X11Desktop
+        desktop = X11Desktop(WIDTH, HEIGHT, window_origin=args.window_origin, monitor_edge=args.probe_monitor_edge)
+    else:
+        desktop = Win32Desktop(args.window_origin, monitor_edge=args.probe_monitor_edge)
+    report["desktopStates"] = desktop.states
     try:
         visible = {}
         for technique in TECHNIQUES:
@@ -567,7 +586,7 @@ def main():
         require(hashlib.sha256(renderer.read_bytes()).hexdigest() == renderer_hash, "Renderer executable changed during the run")
         report["passed"] = True
     finally:
-        desktop.destroy(desktop.cover)
+        desktop.close()
         (output / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return 0
 

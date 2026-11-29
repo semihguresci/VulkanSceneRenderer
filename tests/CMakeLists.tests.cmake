@@ -3623,10 +3623,13 @@ if(ENABLE_PHYSICS)
     endif()
 endif()
 
-if(WIN32 AND Python3_Interpreter_FOUND)
+if((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND Python3_Interpreter_FOUND)
     add_library(swapchain_capture_clip_layer MODULE EXCLUDE_FROM_ALL
-        "${TEST_VALIDATION_DIR}/fixtures/swapchain_capture_clip_layer.cpp"
-        "${TEST_VALIDATION_DIR}/fixtures/swapchain_capture_clip_layer.def")
+        "${TEST_VALIDATION_DIR}/fixtures/swapchain_capture_clip_layer.cpp")
+    if(WIN32)
+        target_sources(swapchain_capture_clip_layer PRIVATE
+            "${TEST_VALIDATION_DIR}/fixtures/swapchain_capture_clip_layer.def")
+    endif()
     target_include_directories(swapchain_capture_clip_layer PRIVATE ${Vulkan_INCLUDE_DIRS})
     set_target_properties(swapchain_capture_clip_layer PROPERTIES
         PREFIX ""
@@ -3645,7 +3648,9 @@ if(WIN32 AND Python3_Interpreter_FOUND)
     set_tests_properties(swapchain_capture_clipping_gpu_regression PROPERTIES
         LABELS "requires-vulkan;requires-display;visual-regression"
         RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 1200)
+endif()
 
+if(WIN32 AND Python3_Interpreter_FOUND)
     add_test(NAME swapchain_retirement_gpu_regression
         COMMAND "${Python3_EXECUTABLE}" -B
             "${TEST_VALIDATION_DIR}/swapchain_retirement_runtime_regression.py"
@@ -3657,7 +3662,7 @@ if(WIN32 AND Python3_Interpreter_FOUND)
 endif()
 
 if(ENABLE_RENDERER_MCP)
-    if(WIN32 AND Python3_Interpreter_FOUND)
+    if((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND Python3_Interpreter_FOUND)
         add_test(NAME scene_linear_capture_visibility_gpu_regression
             COMMAND "${Python3_EXECUTABLE}" -B
                 "${TEST_VALIDATION_DIR}/scene_linear_capture_visibility_runtime_regression.py"
