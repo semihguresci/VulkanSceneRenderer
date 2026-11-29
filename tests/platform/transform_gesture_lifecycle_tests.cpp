@@ -14,6 +14,8 @@
 
 #include <array>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -248,6 +250,66 @@ TEST_F(ViewportMeasurementInput, BackspaceRespectsKeyboardCaptureAndActiveTool) 
   backspace();
   EXPECT_EQ(undos, 1);
   EXPECT_EQ(controller.state().tool, ViewportTool::Measure);
+}
+
+TEST_F(ViewportMeasurementInput, EditorReviewChordsLeaveTheViewportUnchanged) {
+  std::vector<std::string> messages;
+  context.setStatusMessage = [&](std::string message) { messages.push_back(std::move(message)); };
+  input.handleKey(GLFW_KEY_LEFT_CONTROL, GLFW_PRESS);
+  input.handleKey(GLFW_KEY_F, GLFW_PRESS);
+  input.handleKey(GLFW_KEY_F, GLFW_RELEASE);
+  input.handleKey(GLFW_KEY_LEFT_CONTROL, GLFW_RELEASE);
+  controller.process(context);
+  input.handleKey(GLFW_KEY_LEFT_CONTROL, GLFW_PRESS);
+  input.handleKey(GLFW_KEY_LEFT_SHIFT, GLFW_PRESS);
+  input.handleKey(GLFW_KEY_E, GLFW_PRESS);
+  input.handleKey(GLFW_KEY_E, GLFW_RELEASE);
+  controller.process(context);
+  EXPECT_TRUE(messages.empty());
+  EXPECT_EQ(controller.state().tool, ViewportTool::Select);
+
+  input.handleKey(GLFW_KEY_LEFT_SHIFT, GLFW_RELEASE);
+  input.handleKey(GLFW_KEY_LEFT_CONTROL, GLFW_RELEASE);
+  controller.process(context);
+  input.handleKey(GLFW_KEY_E, GLFW_PRESS);
+  controller.process(context);
+  EXPECT_EQ(controller.state().tool, ViewportTool::Rotate);
+}
+
+TEST_F(ViewportMeasurementInput, FocusedPanelDoesNotSwallowClicksInTheViewport) {
+  controller.setTool(ViewportTool::Measure);
+  int picks = 0;
+  context.selectAtCursor = [&](double, double) { ++picks; };
+  context.guiCapturingKeyboard = true;
+  const auto click = [&] {
+    input.handleMouseButton(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
+    input.handleMouseButton(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE);
+    controller.process(context);
+  };
+
+  click();
+  EXPECT_EQ(picks, 1);
+  context.guiCapturingMouse = true;
+  click();
+  EXPECT_EQ(picks, 1);
+}
+
+TEST_F(ViewportMeasurementInput, ReleasedKeyboardFocusAllowsFramingWhilePointerIsOverAPanel) {
+  std::vector<std::string> messages;
+  context.setStatusMessage = [&](std::string message) { messages.push_back(std::move(message)); };
+  context.guiCapturingMouse = true;
+  context.guiCapturingKeyboard = true;
+  const auto frame = [&] {
+    input.handleKey(GLFW_KEY_F, GLFW_PRESS);
+    input.handleKey(GLFW_KEY_F, GLFW_RELEASE);
+    controller.process(context);
+  };
+
+  frame();
+  EXPECT_TRUE(messages.empty());
+  context.guiCapturingKeyboard = false;
+  frame();
+  EXPECT_EQ(messages, (std::vector<std::string>{"Camera framed selection"}));
 }
 
 TEST_F(ViewportMeasurementInput, RegionKeepsEveryBufferedCursorSampleAndOwnsUiCrossing) {

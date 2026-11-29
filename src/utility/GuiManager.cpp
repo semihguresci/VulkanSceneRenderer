@@ -175,7 +175,8 @@ void ApplyEditorStyle(VkFormat colorFormat, float dpiScale) {
   colors[ImGuiCol_TableBorderLight] = color(divider, 0.48f);
   colors[ImGuiCol_TableRowBgAlt] = color(control, 0.55f);
   colors[ImGuiCol_TextSelectedBg] = color(selection);
-  colors[ImGuiCol_NavCursor] = color(accent);
+  colors[ImGuiCol_NavCursor] = color(0xBFE2FF);
+  colors[ImGuiCol_NavWindowingHighlight] = color(0xBFE2FF);
   colors[ImGuiCol_NavWindowingDimBg] = color(canvas, 0.36f);
   colors[ImGuiCol_ModalWindowDimBg] = color(canvas, 0.70f);
   style.ScaleAllSizes(dpiScale);
@@ -413,6 +414,18 @@ const void *BimElementMetadataSource(const BimInspectionState &inspection) {
     return nullptr;
   return inspection.metadataSource != nullptr ? inspection.metadataSource
                                               : inspection.elements.data();
+}
+
+void ScrollBimInputIntoViewOnFocusRequest() {
+  const ImGuiContext &gui = *ImGui::GetCurrentContext();
+  // Resolve the jump after navigation has activated the input. The focus
+  // request itself only scrolls far enough to reveal the field.
+  if (ImGui::IsItemActivated() && gui.NavActivateId == ImGui::GetItemID() &&
+      (gui.NavActivateFlags & ImGuiActivateFlags_FromFocusApi)) {
+    const float labelY = ImGui::GetItemRectMin().y - ImGui::GetWindowPos().y -
+                         ImGui::GetTextLineHeightWithSpacing() - ImGui::GetStyle().ItemSpacing.y;
+    ImGui::SetScrollFromPosY(labelY, 0.0f);
+  }
 }
 
 void TextWrappedPathValue(std::string_view label, std::string_view value) {
@@ -3788,22 +3801,75 @@ void GuiManager::drawRenderSetupControls() {
   ImGui::TreePop();
 }
 
-void GuiManager::drawBimElementBrowser(const BimInspectionState &inspection) {
+void GuiManager::drawBimElementBrowser(const BimInspectionState &inspection,
+                                       bool focusSearch) {
   const void *source = BimElementMetadataSource(inspection);
+  if (focusSearch) ImGui::SetNextItemOpen(true);
   if (!inspection.hasScene || !ImGui::TreeNode("BIM Elements")) {
     bimElementSearchCache_.invalidateIfStale(
         source, inspection.metadataRevision, inspection.elements);
     return;
   }
-  ImGui::InputTextWithHint("##BimElementSearch",
-                           "Search identity, type, name, storey or material",
-                           &bimElementSearch_);
-  bimElementSearchCache_.refresh(source, inspection.metadataRevision,
-                                inspection.elements);
+  ImGui::TextUnformatted("Find BIM element");
+  if (focusSearch) {
+    ImGui::SetKeyboardFocusHere();
+    ImGui::SetNavCursorVisible(true);
+  }
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  int resultMove = 0;
+  const bool confirmResult = ImGui::InputTextWithHint(
+      "##BimElementSearch", "Name, type, GUID or storey",
+      &bimElementSearch_, ImGuiInputTextFlags_EnterReturnsTrue |
+                              ImGuiInputTextFlags_AutoSelectAll |
+                              ImGuiInputTextFlags_CallbackHistory,
+      [](ImGuiInputTextCallbackData *event) {
+        *static_cast<int *>(event->UserData) =
+            event->EventKey == ImGuiKey_UpArrow ? -1 : 1;
+        return 0;
+      }, &resultMove);
+  ScrollBimInputIntoViewOnFocusRequest();
+  const bool navigatingResults = ImGui::IsItemActive() || confirmResult;
+  const bool newMetadata = bimElementSearchCache_.refresh(
+      source, inspection.metadataRevision, inspection.elements);
+  const auto lastMatchBuild = bimElementSearchCache_.matchBuildCount();
   const auto matches = bimElementSearchCache_.matches(bimElementSearch_);
+  const bool newResults = newMetadata ||
+      bimElementSearchCache_.matchBuildCount() != lastMatchBuild;
+  if (newResults || matches.empty()) bimElementSearchResult_ = 0;
+  const auto elementIdentity = [](const auto &element) {
+    if (!element.guid.empty()) return std::string(element.guid);
+    if (!element.sourceId.empty()) return std::string(element.sourceId);
+    return "Object " + std::to_string(element.objectIndex);
+  };
+  const auto canSelectElement = [&](const auto &element) {
+    return inspection.selectObject &&
+           element.objectIndex != std::numeric_limits<uint32_t>::max();
+  };
   ImGui::Text("%zu / %zu elements", matches.size(), inspection.elements.size());
-  if (matches.empty())
+  if (matches.empty()) {
     ImGui::TextDisabled("No matching elements");
+  } else if (navigatingResults) {
+    if (resultMove < 0 && bimElementSearchResult_ > 0) {
+      --bimElementSearchResult_;
+    } else if (resultMove > 0 && bimElementSearchResult_ + 1 < matches.size()) {
+      ++bimElementSearchResult_;
+    }
+    const auto &element = inspection.elements[matches[bimElementSearchResult_]];
+    const auto identity = elementIdentity(element);
+    const std::string name = SingleLineDisplayText(element.displayName);
+    ImGui::TextWrapped("Result %zu of %zu: %s", bimElementSearchResult_ + 1,
+                       matches.size(), name.empty() ? identity.c_str() : name.c_str());
+    if (canSelectElement(element)) {
+      ImGui::TextDisabled("Up / Down to browse, Enter to select");
+      if (confirmResult) {
+        inspection.selectObject(element.objectIndex);
+        statusMessage_ = "Selected BIM element " +
+                         (name.empty() ? identity : name);
+      }
+    } else {
+      ImGui::TextDisabled("Selection is unavailable for this result");
+    }
+  }
   if (ImGui::BeginTable("BimElementsTable", 7,
                         ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg |
                             ImGuiTableFlags_Resizable |
@@ -3826,6 +3892,12 @@ void GuiManager::drawBimElementBrowser(const BimInspectionState &inspection) {
     clipper.Begin(static_cast<int>(std::min<size_t>(
         matches.size(), static_cast<size_t>(std::numeric_limits<int>::max()))),
         ImGui::GetFrameHeight() + ImGui::GetStyle().CellPadding.y * 2.0f);
+    const bool followResult = navigatingResults && !matches.empty() &&
+                              (newResults || resultMove != 0) &&
+                              bimElementSearchResult_ < static_cast<size_t>(
+                                  std::numeric_limits<int>::max());
+    if (followResult)
+      clipper.IncludeItemByIndex(static_cast<int>(bimElementSearchResult_));
     while (clipper.Step()) {
       for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
         const auto &element = inspection.elements[matches[static_cast<size_t>(row)]];
@@ -3833,17 +3905,17 @@ void GuiManager::drawBimElementBrowser(const BimInspectionState &inspection) {
         ImGui::TableNextRow();
         ImGui::TableNextColumn();
         const bool valid = element.objectIndex != std::numeric_limits<uint32_t>::max();
-        const std::string identity =
-            !element.guid.empty()
-                ? std::string(element.guid)
-                : (!element.sourceId.empty()
-                       ? std::string(element.sourceId)
-                       : "Object " + std::to_string(element.objectIndex));
+        const std::string identity = elementIdentity(element);
         const std::string singleLineIdentity =
             identity.find_first_of("\r\n\t") == std::string::npos
                 ? std::string{}
                 : SingleLineDisplayText(identity);
-        ImGui::BeginDisabled(!valid || !inspection.selectObject);
+        const bool currentResult = navigatingResults &&
+                                   static_cast<size_t>(row) == bimElementSearchResult_;
+        if (currentResult)
+          ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0,
+                               ImGui::GetColorU32(ImGuiCol_Header));
+        ImGui::BeginDisabled(!canSelectElement(element));
         if (ImGui::Selectable(
                 singleLineIdentity.empty() ? identity.c_str()
                                            : singleLineIdentity.c_str(),
@@ -3853,6 +3925,7 @@ void GuiManager::drawBimElementBrowser(const BimInspectionState &inspection) {
                 ImVec2(0.0f, ImGui::GetFrameHeight())))
           inspection.selectObject(element.objectIndex);
         ImGui::EndDisabled();
+        if (followResult && currentResult) ImGui::SetScrollHereY(0.5f);
         ShowItemTooltip(identity);
         ImGui::TableNextColumn();
         ImGui::BeginDisabled(!valid || !inspection.focusObject);
@@ -5172,7 +5245,8 @@ void GuiManager::initialize(VkInstance instance, VkDevice device,
 
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
-  ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+  auto &io = ImGui::GetIO();
+  io.ConfigFlags |= ImGuiConfigFlags_DockingEnable | ImGuiConfigFlags_NavEnableKeyboard;
   LoadEditorFont();
   const float dpiScale = std::clamp(ImGui_ImplGlfw_GetContentScaleForWindow(window), 0.75f, 2.5f);
   ApplyEditorStyle(renderPass->colorFormats.front(), dpiScale);
@@ -5644,28 +5718,49 @@ void GuiManager::startFrame() {
   ImGui_ImplGlfw_NewFrame();
   ImGui::NewFrame();
   imguiFrameOpen_ = true;
-  if (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F5, false))
-    shaderReloadRequested_ = true;
   sceneEditGestureActive_ = false;
   lightEditControls_.processInput();
-  // Text inputs keep their own text undo; scene shortcuts are routed globally
-  // only when no text editor is consuming them.
-  if (!ImGui::GetIO().WantTextInput) {
-    if (rendererDiagnosticsReportDraft_.empty() &&
-        ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_D, ImGuiInputFlags_RouteGlobal))
-      toggleRendererDiagnostics();
-    if (!savedScenePath_.empty() &&
-        ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_S, ImGuiInputFlags_RouteGlobal))
-      sceneSaveRequest_ = savedScenePath_;
-    if (canRedoEdit_ &&
-        (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Y, ImGuiInputFlags_RouteGlobal) ||
-         ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z,
-                         ImGuiInputFlags_RouteGlobal)))
-      editHistoryRequest_ = EditHistoryRequest::Redo;
-    else if (canUndoEdit_ &&
-             ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_Z, ImGuiInputFlags_RouteGlobal))
-      editHistoryRequest_ = EditHistoryRequest::Undo;
+  processEditorKeyboardShortcuts();
+}
+
+void GuiManager::processEditorKeyboardShortcuts() {
+  if (ImGui::GetIO().WantTextInput || ImGui::IsAnyItemActive() || ImGui::IsAnyMouseDown() ||
+      ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))
+    return;
+
+  constexpr auto reviewModifiers = ImGuiMod_Ctrl | ImGuiMod_Shift;
+  if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O))
+    pendingOpenModel_ = true;
+  if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_F))
+    pendingEditorSection_ = ControlsSection::BimFind;
+  if (ImGui::IsKeyChordPressed(reviewModifiers | ImGuiKey_P))
+    pendingEditorSection_ = ControlsSection::BimProperties;
+  if (ImGui::IsKeyChordPressed(reviewModifiers | ImGuiKey_V))
+    pendingEditorSection_ = ControlsSection::BimViewpoints;
+  if (ImGui::IsKeyChordPressed(reviewModifiers | ImGuiKey_M)) {
+    measurementsVisible_ = true;
+    measurementsFocusRequested_ = true;
+    measurementsKeyboardEntryRequested_ = true;
   }
+  if (ImGui::IsKeyChordPressed(reviewModifiers | ImGuiKey_E))
+    pendingImageExport_ = true;
+  if (ImGui::IsKeyChordPressed(ImGuiKey_F10))
+    pendingKeyboardFileMenu_ = true;
+  if (ImGui::IsKeyChordPressed(ImGuiKey_F4))
+    pendingKeyboardViewportFocus_ = true;
+
+  if (ImGui::IsKeyChordPressed(ImGuiKey_F5))
+    shaderReloadRequested_ = true;
+  if (rendererDiagnosticsReportDraft_.empty() &&
+      ImGui::IsKeyChordPressed(reviewModifiers | ImGuiKey_D))
+    toggleRendererDiagnostics();
+  if (!savedScenePath_.empty() && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S))
+    sceneSaveRequest_ = savedScenePath_;
+  if (canRedoEdit_ && (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Y) ||
+                       ImGui::IsKeyChordPressed(reviewModifiers | ImGuiKey_Z)))
+    editHistoryRequest_ = EditHistoryRequest::Redo;
+  else if (canUndoEdit_ && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z))
+    editHistoryRequest_ = EditHistoryRequest::Undo;
 }
 
 void GuiManager::endFrame() {
@@ -6025,6 +6120,12 @@ void DrawMeasurementCoordinates(const char *id, glm::dvec3 &position) {
   ImGui::SetNextItemWidth(-FLT_MIN);
   ImGui::InputScalarN(id, ImGuiDataType_Double, glm::value_ptr(position),
                      3, nullptr, nullptr, "%.10g");
+}
+
+bool MeasurementItemActivatedByNavigation() {
+  const auto &gui = *ImGui::GetCurrentContext();
+  const ImGuiID id = ImGui::GetItemID();
+  return id != 0 && (gui.NavActivateId == id || gui.NavActivatePressedId == id);
 }
 
 std::string PlanarLoopLabel(size_t index) {
@@ -6647,6 +6748,7 @@ void GuiManager::clearMeasurementDraft() {
   measurementSelectedAnchor_.reset();
   measurementNumericAppend_ = glm::dvec3(0.0);
   measurementNumericEdit_ = glm::dvec3(0.0);
+  measurementFocus_ = MeasurementFocus::None;
   measurementEditingIndex_.reset();
   measurementEditObservationChanged_ = false;
   measurementEditDeclaredScale_.reset();
@@ -7520,6 +7622,14 @@ void GuiManager::drawPlanarAreaControls(bool active) {
   ImGui::EndDisabled();
 }
 
+void GuiManager::focusMeasurementItem(MeasurementFocus target) {
+  if (measurementFocus_ == target) {
+    measurementFocus_ = MeasurementFocus::None;
+    ImGui::SetKeyboardFocusHere();
+    ImGui::SetNavCursorVisible(true);
+  }
+}
+
 void GuiManager::drawMeasurementAnchors() {
   const auto mode = measurementDraftMode();
   const bool geometryAngle = mode == MeasurementMode::EdgeAngle || mode == MeasurementMode::FaceAngle;
@@ -7537,6 +7647,8 @@ void GuiManager::drawMeasurementAnchors() {
         } else {
           measurementSelectedAnchor_ = index;
           measurementNumericEdit_ = anchor.point.worldPosition;
+          if (!geometryAngle && MeasurementItemActivatedByNavigation())
+            measurementFocus_ = MeasurementFocus::EditCoordinates;
         }
       }
       ImGui::EndDisabled();
@@ -7565,28 +7677,47 @@ void GuiManager::drawMeasurementAnchors() {
         measurementToolChange_ = ViewportTool::Measure;
       }
       if (!geometryAngle) {
+        focusMeasurementItem(MeasurementFocus::EditCoordinates);
         DrawMeasurementCoordinates("##EditMeasurementAnchor", measurementNumericEdit_);
-        ImGui::BeginDisabled(anchor.point.worldPosition == measurementNumericEdit_ ||
-                             !FiniteMeasurementPosition(measurementNumericEdit_));
+        const bool changed = anchor.point.worldPosition != measurementNumericEdit_;
+        const bool valid = FiniteMeasurementPosition(measurementNumericEdit_);
+        ImGui::BeginDisabled(!changed || !valid);
         if (ImGui::SmallButton("Use coordinates")) {
+          const bool keyboard = MeasurementItemActivatedByNavigation();
           const MeasurementCandidate point{.worldPosition = measurementNumericEdit_,
                                            .occurrenceLabel = "Entered coordinates"};
-          setMeasurementAnchor({point, false}, measurementSelectedAnchor_);
+          if (setMeasurementAnchor({point, false}, measurementSelectedAnchor_) && keyboard && canFinishMeasurement())
+            measurementFocus_ = MeasurementFocus::Finish;
         }
         ImGui::EndDisabled();
+        if (!valid)
+          ImGui::TextWrapped("Enter finite coordinates within the supported range.");
+        else if (!changed)
+          ShowItemTooltip("Change a coordinate to apply it.", ImGuiHoveredFlags_AllowWhenDisabled);
       }
     }
   }
-  if (!geometryAngle && !measurementMovingAnchor_ && canPlaceMeasurementPoint() &&
-      ImGui::CollapsingHeader("Numeric coordinates")) {
-    DrawMeasurementCoordinates("##AppendMeasurementAnchor", measurementNumericAppend_);
-    ImGui::BeginDisabled(!FiniteMeasurementPosition(measurementNumericAppend_));
-    if (ImGui::SmallButton("Add point")) {
-      const MeasurementCandidate point{.worldPosition = measurementNumericAppend_,
-                                       .occurrenceLabel = "Entered coordinates"};
-      setMeasurementAnchor({point, false});
+  if (!geometryAngle && !measurementMovingAnchor_ && canPlaceMeasurementPoint()) {
+    if (measurementFocus_ == MeasurementFocus::AppendCoordinates)
+      ImGui::SetNextItemOpen(true);
+    if (ImGui::CollapsingHeader("Numeric coordinates", ImGuiTreeNodeFlags_DefaultOpen)) {
+      ImGui::Text("Add %s", measurementAnchorLabel(mode, measurementPoints_.size()).c_str());
+      focusMeasurementItem(MeasurementFocus::AppendCoordinates);
+      DrawMeasurementCoordinates("##AppendMeasurementAnchor", measurementNumericAppend_);
+      const bool valid = FiniteMeasurementPosition(measurementNumericAppend_);
+      ImGui::BeginDisabled(!valid);
+      if (ImGui::SmallButton("Add point")) {
+        const bool keyboard = MeasurementItemActivatedByNavigation();
+        const MeasurementCandidate point{.worldPosition = measurementNumericAppend_,
+                                         .occurrenceLabel = "Entered coordinates"};
+        if (setMeasurementAnchor({point, false}) && keyboard)
+          measurementFocus_ = canPlaceMeasurementPoint() ? MeasurementFocus::AppendCoordinates
+                                                          : MeasurementFocus::Finish;
+      }
+      ImGui::EndDisabled();
+      if (!valid)
+        ImGui::TextWrapped("Enter finite coordinates within the supported range.");
     }
-    ImGui::EndDisabled();
   }
 }
 
@@ -7616,6 +7747,9 @@ void GuiManager::drawMeasurementSnapControls(MeasurementMode mode) {
   ImGui::SliderFloat("Snap radius (px)", &measureSnapRadiusPixels_, 1.0f, 64.0f,
                      "%.0f", ImGuiSliderFlags_AlwaysClamp);
   ImGui::EndDisabled();
+  if (!radiusUsed)
+    ShowItemTooltip("Choose a vertex, edge, midpoint or bounds corner snap to adjust the radius.",
+                    ImGuiHoveredFlags_AllowWhenDisabled);
 }
 
 void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
@@ -7629,12 +7763,16 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
   }
   measureToolWasActive_ = active;
   if (!measurementsVisible_) {
+    measurementsKeyboardEntryRequested_ = false;
+    measurementFocus_ = MeasurementFocus::None;
     if (active)
       measurementToolChange_ = ViewportTool::Select;
     return;
   }
-  if (std::exchange(measurementsFocusRequested_, false))
+  if (std::exchange(measurementsFocusRequested_, false)) {
+    ImGui::SetNextWindowCollapsed(false);
     ImGui::SetNextWindowFocus();
+  }
   const float dpi = ImGui::GetStyle().FontScaleDpi;
   ImGui::SetNextWindowPos({workArea.position.x + 16.0f * dpi,
                            workArea.position.y + 16.0f * dpi}, ImGuiCond_FirstUseEver);
@@ -7644,6 +7782,11 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
     return;
   }
 
+  const bool keyboardEntry = std::exchange(measurementsKeyboardEntryRequested_, false);
+  const bool editingWidget = ImGui::IsAnyItemActive();
+  const bool escape = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+      !editingWidget && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) &&
+      ImGui::IsKeyPressed(ImGuiKey_Escape, false);
   if (!active && ImGui::Button("Pick in viewport"))
     measurementToolChange_ = ViewportTool::Measure;
   int modeIndex = static_cast<int>(measurementDraftMode());
@@ -7657,6 +7800,9 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
     planarMovingVertex_.reset();
   }
   ImGui::EndDisabled();
+  if (!measurementPoints_.empty() || measurementEditingIndex_)
+    ShowItemTooltip("Finish or cancel the current draft before changing measurement type.",
+                    ImGuiHoveredFlags_AllowWhenDisabled);
   const auto mode = measurementDraftMode();
   if (mode == MeasurementMode::SurfaceSelection || mode == MeasurementMode::PlanarArea) {
     if (mode == MeasurementMode::SurfaceSelection)
@@ -7670,6 +7816,14 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
     return;
   }
   const bool angle = isAngleMeasurement(mode);
+  if (keyboardEntry && mode != MeasurementMode::EdgeAngle && mode != MeasurementMode::FaceAngle) {
+    if (measurementSelectedAnchor_ && !measurementMovingAnchor_)
+      measurementFocus_ = MeasurementFocus::EditCoordinates;
+    else if (canPlaceMeasurementPoint() && !measurementMovingAnchor_)
+      measurementFocus_ = MeasurementFocus::AppendCoordinates;
+    else if (canFinishMeasurement())
+      measurementFocus_ = MeasurementFocus::Finish;
+  }
   if (angle) {
     ImGui::TextWrapped("%s", measurementAngleDescription(mode));
     if (mode == MeasurementMode::FaceAngle)
@@ -7699,17 +7853,44 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
       ImGui::Dummy({0.0f, ImGui::GetTextLineHeight()});
   }
 
-  ImGui::BeginDisabled(!canFinishMeasurement());
-  if (ImGui::Button("Finish") && finishMeasurement() && active)
-    measurementToolChange_ = ViewportTool::Select;
+  const bool canFinish = canFinishMeasurement();
+  ImGui::BeginDisabled(!canFinish);
+  if (canFinish)
+    focusMeasurementItem(MeasurementFocus::Finish);
+  if (ImGui::Button("Finish")) {
+    const bool keyboard = MeasurementItemActivatedByNavigation();
+    if (finishMeasurement()) {
+      if (active)
+        measurementToolChange_ = ViewportTool::Select;
+      if (keyboard)
+        measurementFocus_ = MeasurementFocus::Annotation;
+    }
+  }
   ImGui::EndDisabled();
-  ShowItemTooltip("Finish the measurement annotation (Enter).");
+  ShowItemTooltip(canFinish ? "Save the measurement annotation." : "Complete the required points or replace unresolved anchors.",
+                  ImGuiHoveredFlags_AllowWhenDisabled);
   ImGui::SameLine();
-  ImGui::BeginDisabled(!active && measurementPoints_.empty() && !measurementEditingIndex_);
-  if (ImGui::Button("Cancel")) {
-    cancelMeasurement();
-    if (active)
-      measurementToolChange_ = ViewportTool::Select;
+  const bool canCancel = active || !measurementPoints_.empty() || measurementEditingIndex_;
+  ImGui::BeginDisabled(!canCancel);
+  const bool cancel = ImGui::Button("Cancel");
+  if (canCancel && (cancel || escape)) {
+    if (measurementMovingAnchor_ && escape) {
+      measurementMovingAnchor_.reset();
+      if (mode != MeasurementMode::EdgeAngle && mode != MeasurementMode::FaceAngle)
+        measurementFocus_ = MeasurementFocus::EditCoordinates;
+    } else {
+      const bool returnToAnnotation = measurementEditingIndex_.has_value();
+      const bool keyboard = escape || MeasurementItemActivatedByNavigation();
+      cancelMeasurement();
+      if (active)
+        measurementToolChange_ = ViewportTool::Select;
+      if (keyboard) {
+        if (returnToAnnotation)
+          measurementFocus_ = MeasurementFocus::Annotation;
+        else if (mode != MeasurementMode::EdgeAngle && mode != MeasurementMode::FaceAngle)
+          measurementFocus_ = MeasurementFocus::AppendCoordinates;
+      }
+    }
   }
   ImGui::EndDisabled();
   const float contentRight = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
@@ -7732,8 +7913,11 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
 }
 
 void GuiManager::drawMeasurementAnnotations() {
-  if ((savedMeasurements_.empty() && measurementAnnotationUndo_.empty() && measurementAnnotationRedo_.empty()) ||
-      !ImGui::CollapsingHeader("Annotations", ImGuiTreeNodeFlags_DefaultOpen))
+  if (savedMeasurements_.empty() && measurementAnnotationUndo_.empty() && measurementAnnotationRedo_.empty())
+    return;
+  if (measurementFocus_ == MeasurementFocus::Annotation)
+    ImGui::SetNextItemOpen(true);
+  if (!ImGui::CollapsingHeader("Annotations", ImGuiTreeNodeFlags_DefaultOpen))
     return;
 
   const bool editing = measurementEditingIndex_.has_value();
@@ -7761,9 +7945,11 @@ void GuiManager::drawMeasurementAnnotations() {
     if (!record.visible)
       label += "  |  Hidden";
     ImGui::PushID(static_cast<int>(record.id));
+    if (!editing && selectedMeasurement_ == index)
+      focusMeasurementItem(MeasurementFocus::Annotation);
     if (ImGui::Selectable((label + "###SavedMeasurement").c_str(), selectedMeasurement_ == index))
       selectedMeasurement_ = index;
-    ShowItemTooltip(label);
+    ShowItemTooltip(label, ImGuiHoveredFlags_ForTooltip);
     ImGui::PopID();
   }
   ImGui::EndDisabled();
@@ -7775,6 +7961,11 @@ void GuiManager::drawMeasurementAnnotations() {
     const bool editableOutline = record.kind == ReviewMeasurementKind::PlanarArea;
     const bool meshQuantity = record.kind > ReviewMeasurementKind::PlanarArea;
     ImGui::PushID(static_cast<int>(record.id));
+    ImGui::TextWrapped("%s", record.name.c_str());
+    if (record.status != ReviewMeasurementStatus::Verified) {
+      const auto reviewStatus = util::ReviewMeasurementStatusLabel(record.status);
+      ImGui::TextWrapped("Review status: %.*s", static_cast<int>(reviewStatus.size()), reviewStatus.data());
+    }
     if (needsRebind) {
       ImGui::TextWrapped("Last verified value  %s", AnnotationValueLabel(record).c_str());
       ImGui::TextWrapped("%s", meshQuantity ? "Select replacement source geometry to update this annotation."
@@ -7832,8 +8023,13 @@ void GuiManager::drawMeasurementAnnotations() {
       if (ImGui::SmallButton("Re-anchor selection"))
         beginSurfaceAnnotationRebind(record);
     } else {
-      if (ImGui::SmallButton(editableOutline ? "Edit saved outline" : "Edit saved measurement"))
+      if (ImGui::SmallButton(editableOutline ? "Edit saved outline" : "Edit saved measurement")) {
+        const bool keyboard = MeasurementItemActivatedByNavigation();
         editSavedMeasurement(index);
+        if (keyboard && measurementEditingIndex_ && !editableOutline &&
+            measurementDraftMode() != MeasurementMode::EdgeAngle && measurementDraftMode() != MeasurementMode::FaceAngle)
+          measurementFocus_ = MeasurementFocus::EditCoordinates;
+      }
       if (ImGui::SmallButton("Re-anchor")) {
         editSavedMeasurement(index);
         if (measurementEditingIndex_ && editableOutline) {
@@ -7857,6 +8053,7 @@ void GuiManager::drawMeasurementAnnotations() {
   }
 
   if (!savedMeasurements_.empty() && ImGui::TreeNode("Export annotations")) {
+    ImGui::TextUnformatted("Measurement CSV file");
     ImGui::SetNextItemWidth(-FLT_MIN);
     ImGui::InputText("##MeasurementCsvPath", &measurementCsvPath_);
     ImGui::BeginDisabled(measurementCsvPath_.empty() || measurementCsvExportRequest_.has_value());
@@ -9253,6 +9450,62 @@ void GuiManager::drawViewportNavigationOverlay(
   ImGui::PopStyleVar(2);
 }
 
+void GuiManager::drawOpenModelDialog(const GuiPanelBounds &workArea) {
+  const bool opening = std::exchange(pendingOpenModel_, false);
+  if (opening) {
+    modelOpenPathDraft_ = modelPathInput_;
+    ImGui::OpenPopup("Open model");
+  }
+  if (!ImGui::BeginPopupModal("Open model", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+    return;
+
+  const auto &style = ImGui::GetStyle();
+  ImGui::TextUnformatted("Model path");
+  ImGui::SetNextItemWidth(std::max(1.0f, std::min(workArea.size.x * .77f, 360.f * style.FontScaleDpi)));
+  if (opening) {
+    ImGui::SetKeyboardFocusHere();
+    ImGui::SetNavCursorVisible(true);
+  }
+  const bool acceptPath = ImGui::InputTextWithHint("##OpenModelPath", "IFC, glTF, GLB, PLY, USD or VDB",
+      &modelOpenPathDraft_, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+  ImGui::TextDisabled("Import scale  %s", ImportScaleLabel(importScale_).c_str());
+
+  const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+  const auto sameLineIfFits = [&](const char *label) {
+    const float width = ImGui::CalcTextSize(label).x + 2.0f * style.FramePadding.x;
+    if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right)
+      ImGui::SameLine();
+  };
+  bool refocus = false;
+  if (ImGui::Button("Browse…")) {
+    if (auto path = chooseModelFile()) {
+      modelOpenPathDraft_ = std::move(*path);
+      refocus = true;
+    }
+  }
+  std::string path = TrimAscii(modelOpenPathDraft_);
+  if (path.size() >= 2 && path.front() == '"' && path.back() == '"')
+    path = path.substr(1, path.size() - 2);
+
+  sameLineIfFits("Open");
+  ImGui::BeginDisabled(path.empty());
+  if (refocus) ImGui::SetKeyboardFocusHere();
+  const bool openClicked = ImGui::Button("Open");
+  ImGui::EndDisabled();
+  sameLineIfFits("Cancel");
+  const bool cancel = ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+  if (cancel) {
+    ImGui::CloseCurrentPopup();
+  } else if (!path.empty() && (acceptPath || openClicked)) {
+    modelPathInput_ = std::move(path);
+    selectedSampleModelIndex_ = sampleModelIndexForPath(modelPathInput_);
+    queueModelLoadRequest(modelPathInput_, importScale_, modelPathInput_);
+    statusMessage_ = "Model load requested: " + modelPathInput_;
+    ImGui::CloseCurrentPopup();
+  }
+  ImGui::EndPopup();
+}
+
 void GuiManager::drawSceneControls(
     const container::scene::SceneGraph &sceneGraph,
     const std::function<void(ScenePrimitiveKind)> &addScenePrimitive,
@@ -9318,16 +9571,11 @@ void GuiManager::drawSceneControls(
           ? bimInspection.selectedObjectIndex
           : std::numeric_limits<uint32_t>::max());
 
-  enum class ControlsSection {
-    None, Project, GltfScene, Hierarchy, Selection, Material, Variants,
-    Animation, RenderSetups, Physics, Volumes,
-    Rendering, Lighting, Shadows, VolumetricFog, Ddgi, PostProcess,
-    Transforms, Bim
-  };
   ControlsSection requestedSection = ControlsSection::None;
   std::optional<bool> expandControls;
   bool openModel = false, openMerge = false, saveAs = false, openImageExport = false;
   bool pickFile = false, pickFolder = false, resetLayout = false;
+  bool focusViewport = std::exchange(pendingKeyboardViewportFocus_, false);
   const auto navigate = [&](ControlsSection section) {
     requestedSection = section;
     expandControls = true;
@@ -9338,6 +9586,10 @@ void GuiManager::drawSceneControls(
       statusMessage_ = "Rendering engine change pending: " + option.label;
   };
   if (ImGui::BeginMainMenuBar()) {
+    if (std::exchange(pendingKeyboardFileMenu_, false)) {
+      ImGui::OpenPopup("File");
+      ImGui::SetNavCursorVisible(true);
+    }
     if (ImGui::BeginMenu("File")) {
       const bool projectIdle = !reviewProjectUiState_.busy && !reviewProjectRequest_;
       const bool canSaveProject = projectIdle && reviewProjectUiState_.canSave;
@@ -9359,17 +9611,14 @@ void GuiManager::drawSceneControls(
       ImGui::Separator();
       if (ImGui::MenuItem("Open file…")) pickFile = true;
       if (ImGui::MenuItem("Open folder…")) pickFolder = true;
-      if (ImGui::MenuItem("Open by path…")) openModel = true;
+      if (ImGui::MenuItem("Open by path…", "Ctrl+O")) openModel = true;
       if (ImGui::MenuItem("Merge glTF...")) openMerge = true;
       if (ImGui::MenuItem("Merge BCF review archives…")) openBcfArchiveMerge();
       ImGui::Separator();
       if (ImGui::MenuItem("Save scene", "Ctrl+S", false, !savedScenePath_.empty()))
         sceneSaveRequest_ = savedScenePath_;
       if (ImGui::MenuItem("Save scene as...")) saveAs = true;
-      if (ImGui::MenuItem("Export image...")) {
-        openImageExport = true;
-        navigate(ControlsSection::Project);
-      }
+      if (ImGui::MenuItem("Export image…", "Ctrl+Shift+E")) openImageExport = true;
       ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Edit")) {
@@ -9387,11 +9636,19 @@ void GuiManager::drawSceneControls(
       if (ImGui::MenuItem("Materials")) navigate(ControlsSection::Material);
       if (ImGui::MenuItem("BIM inspection", nullptr, false, bimInspection.hasScene))
         navigate(ControlsSection::Bim);
-      if (ImGui::MenuItem("Measurements", nullptr, measurementsVisible_)) {
+      if (ImGui::MenuItem("Find BIM element", "Ctrl+F", false, bimInspection.hasScene))
+        navigate(ControlsSection::BimFind);
+      if (ImGui::MenuItem("BIM properties", "Ctrl+Shift+P", false, bimInspection.hasScene))
+        navigate(ControlsSection::BimProperties);
+      if (ImGui::MenuItem("BIM viewpoints", "Ctrl+Shift+V", false, bimInspection.hasScene))
+        navigate(ControlsSection::BimViewpoints);
+      if (!bimInspection.hasScene) ImGui::TextDisabled("Load a BIM model to use its review tools.");
+      if (ImGui::MenuItem("Measurements", "Ctrl+Shift+M", measurementsVisible_)) {
         measurementsVisible_ = !measurementsVisible_;
         measurementsFocusRequested_ = measurementsVisible_;
       }
       ImGui::Separator();
+      if (ImGui::MenuItem("Focus viewport", "F4")) focusViewport = true;
       if (ImGui::MenuItem("Folder Assets", nullptr, modelFolderVisible_)) modelFolderVisible_ = !modelFolderVisible_;
       if (ImGui::MenuItem("Renderer Diagnostics", kRendererDiagnosticsShortcut, rendererTelemetryVisible_))
         toggleRendererDiagnostics();
@@ -9440,6 +9697,10 @@ void GuiManager::drawSceneControls(
     }
     ImGui::EndMainMenuBar();
   }
+  if (focusViewport) {
+    ImGui::SetWindowFocus(nullptr);
+    ImGui::SetNavCursorVisible(false);
+  }
   if (pickFile) {
     if (auto path = chooseModelFile()) {
       modelPathInput_ = std::move(*path);
@@ -9453,10 +9714,15 @@ void GuiManager::drawSceneControls(
   pendingMergeModel_ |= openMerge;
   pendingSaveAs_ |= saveAs;
   pendingImageExport_ |= openImageExport;
-  if (requestedSection != ControlsSection::None) pendingEditorSection_ = static_cast<uint8_t>(requestedSection);
+  if (requestedSection != ControlsSection::None) pendingEditorSection_ = requestedSection;
+  if (!bimInspection.hasScene && (pendingEditorSection_ == ControlsSection::BimFind ||
+      pendingEditorSection_ == ControlsSection::BimProperties || pendingEditorSection_ == ControlsSection::BimViewpoints)) {
+    statusMessage_ = "Load a BIM model to use its element search, properties and viewpoints.";
+    pendingEditorSection_ = ControlsSection::None;
+  }
   // Selecting a different dock tab can take a frame before the inspector
   // becomes visible. Keep its menu action pending until it can draw it.
-  if (pendingOpenModel_ || pendingMergeModel_ || pendingSaveAs_ || pendingImageExport_ || pendingEditorSection_)
+  if (pendingMergeModel_ || pendingSaveAs_ || pendingImageExport_ || pendingEditorSection_ != ControlsSection::None)
     expandControls = true;
   const auto workArea = drawEditorDockspace(showSensors, showReplay, resetLayout);
   drawModelFolderBrowser(activeModelPath);
@@ -9465,6 +9731,7 @@ void GuiManager::drawSceneControls(
   drawReviewProjectFileDialog();
   drawReviewProjectRelinkDialog();
   drawReviewRecoveryCenter(workArea);
+  drawOpenModelDialog(workArea);
   const auto* viewport = ImGui::GetMainViewport();
   const float scale = ImGui::GetStyle().FontScaleDpi;
 
@@ -9502,33 +9769,10 @@ void GuiManager::drawSceneControls(
     drawRendererTelemetryWindow(workArea);
     return;
   }
-  openModel = std::exchange(pendingOpenModel_, false);
   openMerge = std::exchange(pendingMergeModel_, false);
   saveAs = std::exchange(pendingSaveAs_, false);
   openImageExport = std::exchange(pendingImageExport_, false);
-  requestedSection = static_cast<ControlsSection>(std::exchange(pendingEditorSection_, uint8_t{}));
-  if (openModel) ImGui::OpenPopup("Open model");
-  if (ImGui::BeginPopupModal("Open model", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-    ImGui::SetNextItemWidth(std::min(workSize.x * .75f, 360.f * ImGui::GetStyle().FontScaleDpi));
-    if (openModel) ImGui::SetKeyboardFocusHere();
-    ImGui::InputTextWithHint("Model path", "IFC, glTF, GLB, PLY, USD or VDB", &modelPathInput_);
-    ImGui::SameLine();
-    if (ImGui::Button("Browse…")) {
-      if (auto path = chooseModelFile()) modelPathInput_ = std::move(*path);
-    }
-    ImGui::TextDisabled("Import scale  %s", ImportScaleLabel(importScale_).c_str());
-    ImGui::BeginDisabled(modelPathInput_.empty());
-    if (ImGui::Button("Open")) {
-      selectedSampleModelIndex_ = sampleModelIndexForPath(modelPathInput_);
-      queueModelLoadRequest(modelPathInput_, importScale_, modelPathInput_);
-      statusMessage_ = "Model load requested: " + modelPathInput_;
-      ImGui::CloseCurrentPopup();
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
-    ImGui::EndPopup();
-  }
+  requestedSection = std::exchange(pendingEditorSection_, ControlsSection::None);
   if (saveAs) ImGui::OpenPopup("Save scene as");
   if (ImGui::BeginPopupModal("Save scene as", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
     ImGui::SetNextItemWidth(std::min(workSize.x * .75f, 360.f * ImGui::GetStyle().FontScaleDpi));
@@ -9753,19 +9997,37 @@ void GuiManager::drawSceneControls(
   if (linkedSceneSaveAvailable_)
     ImGui::TextWrapped("Save Linked As writes a companion .gltf beside the primary model. Save As makes a portable editable copy.");
   ImGui::TextWrapped("Exports all scenes in the primary asset. BIM/USD/VDB sidecars, physics setup and renderer settings use their own formats.");
-  if (openImageExport) ImGui::SetNextItemOpen(true);
+  if (openImageExport) {
+    ImGui::SetNextItemOpen(true);
+    ImGui::SetScrollFromPosY(ImGui::GetCursorScreenPos().y -
+        ImGui::GetWindowPos().y - ImGui::GetStyle().WindowPadding.y, 0.0f);
+  }
   if (ImGui::TreeNode("Export Image")) {
-    ImGui::InputText("Output path without extension", &imageExportPathInput_);
+    ImGui::TextUnformatted("Output path without extension");
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (openImageExport) {
+      ImGui::SetKeyboardFocusHere();
+      ImGui::SetNavCursorVisible(true);
+    }
+    ImGui::InputText("##ImageExportPath", &imageExportPathInput_, ImGuiInputTextFlags_AutoSelectAll);
+    const auto &style = ImGui::GetStyle();
+    const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    const auto sameLineIfFits = [&](const char *label) {
+      const float width = ImGui::CalcTextSize(label).x + 2.0f * style.FramePadding.x;
+      if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right)
+        ImGui::SameLine();
+    };
     ImGui::BeginDisabled(imageExportPathInput_.empty());
     if (ImGui::Button("Scene EXR"))
       imageExportRequest_ = {imageExportPathInput_ + ".exr", false};
-    ImGui::SameLine();
+    sameLineIfFits("Viewport PNG");
     if (ImGui::Button("Viewport PNG"))
       imageExportRequest_ = {imageExportPathInput_ + "-viewport.png", true};
-    ImGui::SameLine();
+    sameLineIfFits("Window PNG");
     if (ImGui::Button("Window PNG"))
       imageExportRequest_ = {imageExportPathInput_ + "-window.png", false};
     ImGui::EndDisabled();
+    if (imageExportPathInput_.empty()) ImGui::TextWrapped("Enter an output path to enable export.");
     ImGui::TreePop();
   }
   if (ImGui::Button("Reload Shaders (F5)"))
@@ -10163,9 +10425,13 @@ void GuiManager::drawSceneControls(
 
   if (bimInspection.hasScene) {
     ImGui::Separator();
-    if (sectionAnchor(ControlsSection::Bim)) ImGui::SetNextItemOpen(true);
+    const bool focusBimSearch = requestedSection == ControlsSection::BimFind;
+    const bool focusBimProperties = requestedSection == ControlsSection::BimProperties;
+    const bool focusBimViewpoints = requestedSection == ControlsSection::BimViewpoints;
+    if (sectionAnchor(ControlsSection::Bim) || focusBimSearch || focusBimProperties || focusBimViewpoints)
+      ImGui::SetNextItemOpen(true);
     if (ImGui::TreeNode("BIM")) {
-      drawBimElementBrowser(bimInspection);
+      drawBimElementBrowser(bimInspection, focusBimSearch);
       ImGui::Text("Objects: %zu", bimInspection.objectCount);
       ImGui::Text("Objects by geometry: %zu mesh, %zu point-cloud, %zu curve",
                   bimInspection.meshObjectCount, bimInspection.pointObjectCount,
@@ -11077,8 +11343,82 @@ void GuiManager::drawSceneControls(
       drawBimHardClashPanel(bimInspection);
       drawBimSunHoursPanel(bimInspection);
 
+      if (focusBimProperties) {
+        ImGui::SetNextItemOpen(true);
+        if (!bimInspection.hasSelection || bimInspection.properties.empty()) {
+          ImGui::SetKeyboardFocusHere();
+          ImGui::SetNavCursorVisible(true);
+        }
+      }
       if (ImGui::TreeNode("Property Browser")) {
         if (bimInspection.hasSelection) {
+          if (focusBimProperties) ImGui::SetNextItemOpen(true);
+          if (ImGui::TreeNode("Extended properties")) {
+            if (bimInspection.properties.empty()) {
+              ImGui::TextDisabled(
+                  "No generic element properties are exposed for this element");
+            } else {
+              ImGui::TextUnformatted("Property search");
+              if (focusBimProperties) {
+                ImGui::SetKeyboardFocusHere();
+                ImGui::SetNavCursorVisible(true);
+              }
+              ImGui::SetNextItemWidth(-FLT_MIN);
+              ImGui::InputText("##PropertySearch", &bimPropertySearch_,
+                               ImGuiInputTextFlags_AutoSelectAll);
+              ScrollBimInputIntoViewOnFocusRequest();
+              ImGui::BeginDisabled(bimPropertySearch_.empty());
+              if (ImGui::SmallButton("Clear property search")) {
+                bimPropertySearch_.clear();
+              }
+              ImGui::EndDisabled();
+              const auto matchedProperties =
+                  bimRelationshipBrowserCache_.filteredPropertyIndices(
+                      bimInspection.selectedObjectIndex,
+                      bimInspection.properties, bimPropertySearch_,
+                      PropertyMatchesSearch);
+              auto &propertyPage =
+                  bimRelationshipBrowserCache_.extendedPropertiesPage;
+              DrawBimBrowserPageControls(
+                  "BimExtendedPropertiesPage", propertyPage,
+                  matchedProperties.size());
+              if (ImGui::BeginTable(
+                      "BimExtendedProperties", 4,
+                      ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                          ImGuiTableFlags_SizingStretchProp |
+                          ImGuiTableFlags_ScrollY,
+                      ImVec2(0.0f, 220.0f * ImGui::GetStyle().FontScaleDpi))) {
+                if (propertyPage.takeScrollReset()) {
+                  ImGui::SetScrollY(0.0f);
+                }
+                ImGui::TableSetupColumn("Set", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+                ImGui::TableSetupColumn("Category", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableHeadersRow();
+                for (size_t i = propertyPage.begin(matchedProperties.size());
+                     i < propertyPage.end(matchedProperties.size()); ++i) {
+                  const container::renderer::BimElementProperty &property =
+                      bimInspection.properties[matchedProperties[i]];
+                  ImGui::TableNextRow();
+                  ImGui::TableNextColumn();
+                  ImGui::TextWrapped("%s", property.set.c_str());
+                  ImGui::TableNextColumn();
+                  ImGui::TextWrapped("%s", property.name.c_str());
+                  ImGui::TableNextColumn();
+                  ImGui::TextWrapped("%s", property.value.c_str());
+                  ImGui::TableNextColumn();
+                  ImGui::TextWrapped("%s", property.category.c_str());
+                }
+                ImGui::EndTable();
+                if (matchedProperties.empty()) {
+                  ImGui::TextDisabled("No properties match the search");
+                }
+              }
+            }
+            ImGui::TreePop();
+          }
           auto drawPropertyRow = [](const char *label,
                                     const std::string &value) {
             if (value.empty()) {
@@ -11132,63 +11472,6 @@ void GuiManager::drawSceneControls(
                                  bimInspection.materialIndex);
             drawPropertyIndexRow("Semantic type", bimInspection.semanticTypeId);
             ImGui::EndTable();
-          }
-          if (ImGui::TreeNode("Extended properties")) {
-            if (bimInspection.properties.empty()) {
-              ImGui::TextDisabled(
-                  "No generic element properties are exposed for this element");
-            } else {
-              ImGui::InputText("Property search", &bimPropertySearch_);
-              ImGui::SameLine();
-              if (ImGui::SmallButton("Clear property search")) {
-                bimPropertySearch_.clear();
-              }
-              const auto matchedProperties =
-                  bimRelationshipBrowserCache_.filteredPropertyIndices(
-                      bimInspection.selectedObjectIndex,
-                      bimInspection.properties, bimPropertySearch_,
-                      PropertyMatchesSearch);
-              auto &propertyPage =
-                  bimRelationshipBrowserCache_.extendedPropertiesPage;
-              DrawBimBrowserPageControls(
-                  "BimExtendedPropertiesPage", propertyPage,
-                  matchedProperties.size());
-              if (ImGui::BeginTable(
-                      "BimExtendedProperties", 4,
-                      ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-                          ImGuiTableFlags_SizingStretchProp |
-                          ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX,
-                      ImVec2(0.0f, 220.0f), 1000.0f)) {
-                if (propertyPage.takeScrollReset()) {
-                  ImGui::SetScrollY(0.0f);
-                }
-                ImGui::TableSetupColumn("Set");
-                ImGui::TableSetupColumn("Name");
-                ImGui::TableSetupColumn("Value");
-                ImGui::TableSetupColumn("Category");
-                ImGui::TableSetupScrollFreeze(0, 1);
-                ImGui::TableHeadersRow();
-                for (size_t i = propertyPage.begin(matchedProperties.size());
-                     i < propertyPage.end(matchedProperties.size()); ++i) {
-                  const container::renderer::BimElementProperty &property =
-                      bimInspection.properties[matchedProperties[i]];
-                  ImGui::TableNextRow();
-                  ImGui::TableNextColumn();
-                  ImGui::TextWrapped("%s", property.set.c_str());
-                  ImGui::TableNextColumn();
-                  ImGui::TextWrapped("%s", property.name.c_str());
-                  ImGui::TableNextColumn();
-                  ImGui::TextWrapped("%s", property.value.c_str());
-                  ImGui::TableNextColumn();
-                  ImGui::TextWrapped("%s", property.category.c_str());
-                }
-                ImGui::EndTable();
-                if (matchedProperties.empty()) {
-                  ImGui::TextDisabled("No properties match the search");
-                }
-              }
-            }
-            ImGui::TreePop();
           }
         } else {
           ImGui::TextDisabled("No selected BIM element");
@@ -12726,7 +13009,16 @@ void GuiManager::drawSceneControls(
       }
 
       ImGui::Separator();
+      if (focusBimViewpoints) ImGui::SetNextItemOpen(true);
       if (ImGui::TreeNode("Viewpoints")) {
+        const auto sameLineForViewpointButton = [](const char *label) {
+          const ImGuiStyle &style = ImGui::GetStyle();
+          const float rightEdge = ImGui::GetCursorScreenPos().x +
+                                  ImGui::GetContentRegionAvail().x;
+          const float width = ImGui::CalcTextSize(label).x + 2.0f * style.FramePadding.x;
+          if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= rightEdge)
+            ImGui::SameLine();
+        };
         if (ImGui::SmallButton("Capture viewpoint")) {
           ViewpointSnapshotState snapshot = currentViewpoint();
           snapshot.label =
@@ -12756,21 +13048,23 @@ void GuiManager::drawSceneControls(
         };
         auto saveBcfViewpoint = [&](const ViewpointSnapshotState &snapshot,
                                     const bcf::BcfViewpointMarkup &markup) {
-          const std::filesystem::path path{bcfViewpointPath_};
-          if (path.has_parent_path()) {
-            std::error_code directoryError;
-            std::filesystem::create_directories(path.parent_path(),
-                                                directoryError);
-            if (directoryError) {
-              statusMessage_ = "Failed to create BCF viewpoint directory: " +
-                               path.parent_path().string();
-              return;
+          try {
+            const auto path = container::util::pathFromUtf8(bcfViewpointPath_);
+            if (path.has_parent_path()) {
+              std::error_code directoryError;
+              std::filesystem::create_directories(path.parent_path(), directoryError);
+              if (directoryError) {
+                statusMessage_ = "Failed to create BCF viewpoint directory: " +
+                                 container::util::pathToUtf8(path.parent_path());
+                return;
+              }
             }
+            statusMessage_ = bcf::SaveVisualizationInfo(snapshot, markup, path)
+                ? "Exported BCF viewpoint: " + bcfViewpointPath_
+                : "Failed to export BCF viewpoint: " + bcfViewpointPath_;
+          } catch (const std::filesystem::filesystem_error &) {
+            statusMessage_ = "Could not use the BCF export path: " + bcfViewpointPath_;
           }
-          statusMessage_ =
-              bcf::SaveVisualizationInfo(snapshot, markup, path)
-                  ? "Exported BCF viewpoint: " + path.string()
-                  : "Failed to export BCF viewpoint: " + path.string();
         };
         auto makeBcfTopicFolder = [&](const ViewpointSnapshotState &snapshot,
                                       uint32_t topicId) {
@@ -12899,35 +13193,54 @@ void GuiManager::drawSceneControls(
               showBcfTopicPins(bcfTopicArchiveEntries_[first]);
             };
 
-        ImGui::InputText("BCF viewpoint file", &bcfViewpointPath_);
-        const bool hasBcfPath = !bcfViewpointPath_.empty();
-        if (!hasBcfPath) {
-          ImGui::BeginDisabled();
+        ImGui::TextUnformatted("BCF viewpoint file");
+        if (focusBimViewpoints) {
+          ImGui::SetKeyboardFocusHere();
+          ImGui::SetNavCursorVisible(true);
         }
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        const bool confirmBcfPath = ImGui::InputText(
+            "##BcfViewpointPath", &bcfViewpointPath_,
+            ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue);
+        ScrollBimInputIntoViewOnFocusRequest();
+        ShowItemTooltip(bcfViewpointPath_, ImGuiHoveredFlags_ForTooltip);
+        const bool hasBcfPath = !TrimAscii(bcfViewpointPath_).empty();
+        bool focusImportedViewpoint = false;
+        ImGui::BeginDisabled(!hasBcfPath);
+        if (confirmBcfPath && hasBcfPath) {
+          ImGui::SetKeyboardFocusHere();
+          ImGui::SetNavCursorVisible(true);
+        }
+        if (ImGui::SmallButton("Import BCF")) {
+          try {
+            const auto path = container::util::pathFromUtf8(bcfViewpointPath_);
+            if (auto viewpoint = bcf::LoadVisualizationInfoWithMarkup(path)) {
+              if (viewpoint->snapshot.label.empty()) {
+                viewpoint->snapshot.label =
+                    "Imported viewpoint " +
+                    std::to_string(nextViewpointSnapshotId_++);
+              }
+              storedViewpoints_.push_back(
+                  std::make_unique<bcf::BcfVisualizationInfo>(
+                      std::move(*viewpoint)));
+              selectedViewpointSnapshotIndex_ =
+                  static_cast<int>(storedViewpoints_.size()) - 1;
+              focusImportedViewpoint = ImGui::GetCurrentContext()->NavActivateId == ImGui::GetItemID();
+              statusMessage_ = "Imported BCF viewpoint: " + bcfViewpointPath_;
+            } else {
+              statusMessage_ = "Failed to import BCF viewpoint: " + bcfViewpointPath_;
+            }
+          } catch (const std::filesystem::filesystem_error &) {
+            statusMessage_ = "Could not use the BCF import path: " + bcfViewpointPath_;
+          }
+        }
+        sameLineForViewpointButton("Export current BCF");
         if (ImGui::SmallButton("Export current BCF")) {
           saveBcfViewpoint(normalizedCurrentViewpoint(), {});
         }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Import BCF")) {
-          const std::filesystem::path path{bcfViewpointPath_};
-          if (auto viewpoint = bcf::LoadVisualizationInfoWithMarkup(path)) {
-            if (viewpoint->snapshot.label.empty()) {
-              viewpoint->snapshot.label =
-                  "Imported viewpoint " +
-                  std::to_string(nextViewpointSnapshotId_++);
-            }
-            storedViewpoints_.push_back(
-                std::make_unique<bcf::BcfVisualizationInfo>(
-                    std::move(*viewpoint)));
-            selectedViewpointSnapshotIndex_ =
-                static_cast<int>(storedViewpoints_.size()) - 1;
-            statusMessage_ = "Imported BCF viewpoint: " + path.string();
-          } else {
-            statusMessage_ = "Failed to import BCF viewpoint: " + path.string();
-          }
-        }
+        ImGui::EndDisabled();
         if (!hasBcfPath) {
-          ImGui::EndDisabled();
+          ImGui::TextDisabled("Enter a .bcfv file path to import or export a viewpoint");
         }
 
         if (ImGui::TreeNode("BCF Topics")) {
@@ -13192,7 +13505,16 @@ void GuiManager::drawSceneControls(
               storedViewpoints_[static_cast<size_t>(
                   selectedViewpointSnapshotIndex_)]->snapshot,
               static_cast<size_t>(selectedViewpointSnapshotIndex_));
-          if (ImGui::BeginCombo("Stored viewpoint", preview.c_str())) {
+          ImGui::TextUnformatted("Stored viewpoint");
+          if (focusImportedViewpoint &&
+              (!restoreViewpoint || ViewpointSnapshotModelMismatch(
+                  storedViewpoints_[static_cast<size_t>(selectedViewpointSnapshotIndex_)]->snapshot,
+                  bimInspection))) {
+            ImGui::SetKeyboardFocusHere();
+            ImGui::SetNavCursorVisible(true);
+          }
+          ImGui::SetNextItemWidth(-FLT_MIN);
+          if (ImGui::BeginCombo("##StoredViewpoint", preview.c_str())) {
             for (size_t i = 0; i < storedViewpoints_.size(); ++i) {
               const bool selected =
                   static_cast<int>(i) == selectedViewpointSnapshotIndex_;
@@ -13212,12 +13534,13 @@ void GuiManager::drawSceneControls(
           }
 
           bcf::BcfVisualizationInfo &selectedViewpoint =
-              *storedViewpoints_[static_cast<size_t>(
-                  selectedViewpointSnapshotIndex_)];
+              *storedViewpoints_[static_cast<size_t>(selectedViewpointSnapshotIndex_)];
           ViewpointSnapshotState &selectedSnapshot = selectedViewpoint.snapshot;
           const bool modelMismatch =
               ViewpointSnapshotModelMismatch(selectedSnapshot, bimInspection);
-          ImGui::InputText("Viewpoint name", &selectedSnapshot.label);
+          ImGui::TextUnformatted("Viewpoint name");
+          ImGui::SetNextItemWidth(-FLT_MIN);
+          ImGui::InputText("##ViewpointName", &selectedSnapshot.label);
           if (modelMismatch) {
             ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.2f, 1.0f),
                                "Snapshot belongs to a different BIM model or revision");
@@ -13242,13 +13565,28 @@ void GuiManager::drawSceneControls(
           if (selectedSnapshot.bimFilter.isolateSelection) {
             ImGui::TextDisabled("Isolate selected");
           }
+          if (selectedSnapshot.clippingPlanes &&
+              !selectedSnapshot.clippingPlanes->empty()) {
+            ImGui::Text("Clipping planes: %zu", selectedSnapshot.clippingPlanes->size());
+          } else if (selectedSnapshot.presentation &&
+                     (selectedSnapshot.presentation->sectionPlane.enabled ||
+                      selectedSnapshot.presentation->boxClip.enabled)) {
+            ImGui::TextUnformatted("Clipping: enabled");
+          } else if (selectedSnapshot.clippingPlanes || selectedSnapshot.presentation) {
+            ImGui::TextUnformatted("Clipping: off");
+          } else {
+            ImGui::TextDisabled("Clipping: unchanged by this viewpoint");
+          }
 
+          const bool canRestore = !modelMismatch && restoreViewpoint;
+          if (focusImportedViewpoint && canRestore) {
+            ImGui::SetKeyboardFocusHere();
+            ImGui::SetNavCursorVisible(true);
+          }
+          ImGui::BeginDisabled(!canRestore);
           if (ImGui::Button("Restore viewpoint")) {
-            statusMessage_ = modelMismatch
-                ? "Viewpoint belongs to a different BIM model or revision"
-                : "Failed to restore viewpoint";
-            const bool restored =
-                !modelMismatch && restoreViewpoint && restoreViewpoint(selectedSnapshot);
+            statusMessage_ = "Failed to restore viewpoint";
+            const bool restored = restoreViewpoint(selectedSnapshot);
             if (restored) {
               clearStandaloneBcfIssuePins();
               auto pins = container::renderer::exportBcfPinsAsIssueOverlayMarkers(
@@ -13265,7 +13603,8 @@ void GuiManager::drawSceneControls(
               statusMessage_ += ". Enable Issue markers under Layer Visibility.";
             }
           }
-          ImGui::SameLine();
+          ImGui::EndDisabled();
+          sameLineForViewpointButton("Export selected BCF");
           if (!hasBcfPath) {
             ImGui::BeginDisabled();
           }
@@ -13275,7 +13614,7 @@ void GuiManager::drawSceneControls(
           if (!hasBcfPath) {
             ImGui::EndDisabled();
           }
-          ImGui::SameLine();
+          sameLineForViewpointButton("Delete viewpoint");
           if (ImGui::SmallButton("Delete viewpoint")) {
             const size_t removedIndex =
                 static_cast<size_t>(selectedViewpointSnapshotIndex_);
@@ -15279,8 +15618,10 @@ bool GuiManager::isCapturingMouse() const {
 bool GuiManager::isCapturingKeyboard() const {
   if (!initialized_)
     return false;
-  const ImGuiIO &io = ImGui::GetIO();
-  return io.WantCaptureKeyboard;
+  const auto &gui = *ImGui::GetCurrentContext();
+  // A mouse-focused panel alone must not steal the viewport's keyboard.
+  return gui.IO.WantTextInput || gui.ActiveId != 0 || gui.OpenPopupStack.Size != 0 ||
+      (gui.IO.NavActive && (gui.NavCursorVisible || gui.NavWindowingTarget != nullptr));
 }
 
 void GuiManager::setWireframeCapabilities(bool supported,
