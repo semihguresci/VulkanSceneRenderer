@@ -134,6 +134,7 @@
 #include "Container/utility/FrameSyncManager.h"
 #include "Container/utility/GeometryUploadBatch.h"
 #include "Container/utility/GuiManager.h"
+#include "Container/utility/ReviewProjectRecovery.h"
 #include "Container/utility/InputManager.h"
 #include "Container/utility/Logger.h"
 #include "Container/utility/PipelineManager.h"
@@ -2101,8 +2102,17 @@ void RendererFrontend::initialize() {
   subs_.rendererTelemetry = std::make_unique<RendererTelemetry>();
 
   initializeScene();
-  if (!svc_.config.reviewProjectPath.empty())
-    openReviewProject(container::util::pathFromUtf8(svc_.config.reviewProjectPath));
+  initializeReviewRecovery();
+  if (!svc_.config.reviewProjectPath.empty()) {
+    const auto project = container::util::pathFromUtf8(svc_.config.reviewProjectPath);
+    try {
+      openReviewProject(project);
+    } catch (const std::exception& error) {
+      if (!svc_.config.saveReviewProjectPath.empty() ||
+          !offerRecoveryForUnavailableStartupProject(project, error.what()))
+        throw;
+    }
+  }
   if (!svc_.config.saveReviewProjectPath.empty())
     saveReviewProject(container::util::pathFromUtf8(svc_.config.saveReviewProjectPath));
   initializeComfyUi();
@@ -7169,8 +7179,12 @@ void RendererFrontend::requestScreenshot(std::filesystem::path outputPath, bool 
 
 bool RendererFrontend::reloadSceneModel(const std::string &path,
                                         float importScale) {
+  updateReviewRecovery(true);
   const bool loaded = replaceSceneModel(path, importScale, nullptr);
-  if (loaded) reviewProject_.reset();
+  if (loaded) {
+    reviewProject_.reset();
+    beginReviewRecoveryContext({});
+  }
   return loaded;
 }
 
@@ -7829,6 +7843,7 @@ void RendererFrontend::drawModelLoadProgressFrame() {
 }
 
 void RendererFrontend::shutdown() {
+  finishReviewRecovery(false);
   preparedNativePath_ = {};
   preparedInlinePath_ = {};
   bimSunHours_.stop.request_stop();

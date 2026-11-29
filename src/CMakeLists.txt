@@ -18,7 +18,9 @@ target_compile_features(VulkanSceneRenderer_render_setup PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_render_setup PUBLIC VulkanSceneRenderer_fingerprint
     PRIVATE nlohmann_json::nlohmann_json)
 
-add_library(VulkanSceneRenderer_review_project utility/ReviewProject.cpp)
+add_library(VulkanSceneRenderer_review_project
+    utility/ReviewProject.cpp
+    utility/ReviewProjectRecovery.cpp)
 target_compile_features(VulkanSceneRenderer_review_project PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_review_project PUBLIC VulkanSceneRenderer_fingerprint
     PRIVATE nlohmann_json::nlohmann_json)
@@ -107,6 +109,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererMsaa.cpp
     renderer/core/RendererFrontend.cpp
     renderer/core/RendererFrontendReviewProject.cpp
+    renderer/core/RendererFrontendReviewRecovery.cpp
     renderer/core/RendererFrontendMeasurementAnnotations.cpp
     renderer/core/RendererFrontendMeasurementQuantities.cpp
     renderer/core/RendererFrontendGaussianSplats.cpp

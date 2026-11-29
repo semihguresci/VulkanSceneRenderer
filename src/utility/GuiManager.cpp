@@ -4747,6 +4747,174 @@ void GuiManager::openReviewProjectSources() {
   reviewProjectSourcesFocus_ = true;
 }
 
+void GuiManager::setReviewRecoveryUiState(ReviewRecoveryUiState state) {
+  const bool present = state.offerOnStartup && !state.candidates.empty() && !reviewRecoveryStartupPresented_;
+  if (std::ranges::find(state.candidates, selectedReviewRecoveryCandidate_, &ReviewRecoveryCandidateRow::id) ==
+      state.candidates.end()) {
+    selectedReviewRecoveryCandidate_ = state.candidates.empty() ? std::string{} : state.candidates.front().id;
+  }
+  if (!state.diagnostic.empty() && state.diagnostic != reviewRecoveryUiState_.diagnostic)
+    statusMessage_ = state.diagnostic;
+  reviewRecoveryUiState_ = std::move(state);
+  if (present) {
+    reviewRecoveryStartupPresented_ = true;
+    if (!reviewRecoveryVisible_)
+      openReviewRecoveryCenter();
+  }
+}
+
+void GuiManager::openReviewRecoveryCenter(bool refresh) {
+  reviewRecoveryVisible_ = true;
+  reviewRecoveryFocus_ = true;
+  if (refresh && !reviewRecoveryUiState_.busy && !reviewRecoveryRequest_)
+    reviewRecoveryRequest_ = ReviewRecoveryRequest{ReviewRecoveryCommand::Refresh, {}};
+}
+
+void GuiManager::drawReviewRecoveryCenter(const GuiPanelBounds &workArea) {
+  if (!reviewRecoveryVisible_)
+    return;
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  const glm::vec2 size{540.0f * dpi, 430.0f * dpi};
+  const auto initial = constrainGuiPanelToWorkArea(workArea.position, workArea.size,
+      {workArea.position + (workArea.size - size) * 0.5f, size});
+  ImGui::SetNextWindowPos({initial.position.x, initial.position.y}, ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowSize({initial.size.x, initial.size.y}, ImGuiCond_FirstUseEver);
+  if (std::exchange(reviewRecoveryFocus_, false)) {
+    ImGui::SetNextWindowCollapsed(false);
+    ImGui::SetNextWindowFocus();
+  }
+
+  const auto &state = reviewRecoveryUiState_;
+  const auto displayName = [](const ReviewRecoveryCandidateRow &row) -> std::string_view {
+    if (!row.label.empty()) return row.label;
+    if (!row.projectPath.empty()) return row.projectPath;
+    return "Unsaved review session";
+  };
+  const bool busy = state.busy || reviewRecoveryRequest_.has_value();
+  if (ImGui::Begin("Project Recovery", &reviewRecoveryVisible_)) {
+    if (state.busy)
+      ImGui::TextDisabled("Recovery operation in progress");
+    if (!state.diagnostic.empty())
+      ImGui::TextWrapped("%s", state.diagnostic.c_str());
+    if (state.candidates.empty() && !state.busy) {
+      ImGui::TextWrapped("No complete recovery checkpoints found.");
+    } else if (!state.candidates.empty()) {
+      const float rows = static_cast<float>(std::min<size_t>(state.candidates.size() + 1, 6));
+      constexpr auto flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp;
+      if (ImGui::BeginTable("RecoveryCheckpoints", 2, flags, {0.0f, rows * ImGui::GetFrameHeightWithSpacing()})) {
+        ImGui::TableSetupColumn("Project or session", ImGuiTableColumnFlags_WidthStretch, 0.58f);
+        ImGui::TableSetupColumn("Checkpoint time", ImGuiTableColumnFlags_WidthStretch, 0.42f);
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableHeadersRow();
+        for (const auto &row : state.candidates) {
+          ImGui::PushID(row.id.c_str());
+          ImGui::TableNextColumn();
+          const std::string label = std::string(displayName(row)) + "###RecoveryCheckpoint";
+          if (ImGui::Selectable(label.c_str(), selectedReviewRecoveryCandidate_ == row.id, ImGuiSelectableFlags_SpanAllColumns))
+            selectedReviewRecoveryCandidate_ = row.id;
+          ShowItemTooltip(row.projectPath.empty() ? displayName(row) : std::string_view(row.projectPath));
+          ImGui::TableNextColumn();
+          ImGui::TextWrapped("%s", row.timestamp.c_str());
+          ImGui::PopID();
+        }
+        ImGui::EndTable();
+      }
+    }
+
+    const auto selection = std::ranges::find(state.candidates, selectedReviewRecoveryCandidate_, &ReviewRecoveryCandidateRow::id);
+    if (selection != state.candidates.end()) {
+      ImGui::SeparatorText("Selected checkpoint");
+      if (!selection->projectPath.empty())
+        TextWrappedPathValue("Project file", selection->projectPath);
+      if (!selection->diagnostic.empty())
+        ImGui::TextWrapped("%s", selection->diagnostic.c_str());
+      if (state.inspection && state.inspection->candidateId == selection->id) {
+        const auto &inspection = *state.inspection;
+        if (!inspection.diagnostic.empty())
+          ImGui::TextWrapped("%s", inspection.diagnostic.c_str());
+        if (!inspection.sourceIssues.empty()) {
+          ImGui::TextUnformatted("Source mappings to review");
+          for (const auto &issue : inspection.sourceIssues) {
+            ImGui::Bullet();
+            ImGui::TextWrapped("%s", issue.c_str());
+          }
+        } else if (inspection.diagnostic.empty()) {
+          ImGui::TextWrapped("Checkpoint inspection complete.");
+        }
+      }
+
+      const float contentRight = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+      const auto sameLineIfFits = [&](const char *label) {
+        const auto &style = ImGui::GetStyle();
+        const float nextWidth = ImGui::CalcTextSize(label).x + 2.0f * style.FramePadding.x;
+        if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + nextWidth <= contentRight)
+          ImGui::SameLine();
+      };
+      ImGui::BeginDisabled(busy);
+      if (ImGui::Button("Inspect checkpoint"))
+        reviewRecoveryRequest_ = ReviewRecoveryRequest{ReviewRecoveryCommand::Inspect, selection->id};
+      sameLineIfFits("Recover checkpoint");
+      if (ImGui::Button("Recover checkpoint"))
+        reviewRecoveryRequest_ = ReviewRecoveryRequest{ReviewRecoveryCommand::Recover, selection->id};
+      ShowItemTooltip("Open the selected checkpoint as an unsaved review. You can inspect it first.");
+      sameLineIfFits("Discard…");
+      if (ImGui::Button("Discard…")) {
+        reviewRecoveryDiscardCandidate_ = selection->id;
+        ImGui::OpenPopup("Discard recovery checkpoints");
+      }
+      ImGui::EndDisabled();
+    }
+
+    ImGui::Spacing();
+    ImGui::BeginDisabled(busy);
+    if (ImGui::SmallButton("Refresh checkpoints"))
+      reviewRecoveryRequest_ = ReviewRecoveryRequest{ReviewRecoveryCommand::Refresh, {}};
+    ImGui::EndDisabled();
+    if (ImGui::SmallButton("Dismiss"))
+      reviewRecoveryVisible_ = false;
+
+    if (!reviewRecoveryDiscardCandidate_.empty()) {
+      ImGui::SetNextWindowSize({ReviewProjectDialogWidth(), 0.0f}, ImGuiCond_Appearing);
+      if (ImGui::BeginPopupModal("Discard recovery checkpoints", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const auto target = std::ranges::find(state.candidates, reviewRecoveryDiscardCandidate_, &ReviewRecoveryCandidateRow::id);
+        if (target != state.candidates.end()) {
+          const auto name = displayName(*target);
+          ImGui::TextWrapped("Discard all recovery checkpoints for this session?");
+          ImGui::TextWrapped("%.*s", static_cast<int>(name.size()), name.data());
+          if (!target->projectPath.empty())
+            TextWrappedPathValue("Project file", target->projectPath);
+          ImGui::TextWrapped("Latest complete checkpoint  %s", target->timestamp.c_str());
+        } else {
+          ImGui::TextWrapped("This recovery session is no longer available.");
+        }
+        const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+        ImGui::BeginDisabled(busy || target == state.candidates.end());
+        const bool confirm = ImGui::Button("Discard checkpoints");
+        ImGui::EndDisabled();
+        const auto &style = ImGui::GetStyle();
+        const float cancelWidth = ImGui::CalcTextSize("Cancel").x + 2.0f * style.FramePadding.x;
+        if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + cancelWidth <= right)
+          ImGui::SameLine();
+        const bool cancel = ImGui::Button("Cancel");
+        if (confirm)
+          reviewRecoveryRequest_ = ReviewRecoveryRequest{ReviewRecoveryCommand::Discard, reviewRecoveryDiscardCandidate_};
+        if (confirm || cancel) {
+          reviewRecoveryDiscardCandidate_.clear();
+          ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+      }
+    }
+  }
+  ImGui::End();
+  if (!reviewRecoveryVisible_) {
+    reviewRecoveryStartupPresented_ = true;
+    reviewRecoveryDiscardCandidate_.clear();
+    if (!reviewRecoveryRequest_)
+      reviewRecoveryRequest_ = ReviewRecoveryRequest{ReviewRecoveryCommand::Dismiss, {}};
+  }
+}
+
 void GuiManager::drawReviewProjectSources(const GuiPanelBounds &workArea) {
   if (!reviewProjectSourcesVisible_)
     return;
@@ -4764,6 +4932,10 @@ void GuiManager::drawReviewProjectSources(const GuiPanelBounds &workArea) {
     const auto &state = reviewProjectUiState_;
     if (!state.path.empty())
       TextWrappedPathValue("Project file", state.path);
+    if (reviewRecoveryUiState_.recovered)
+      ImGui::TextWrapped("Recovered review edits awaiting manual save");
+    else if (reviewRecoveryUiState_.dirty)
+      ImGui::TextWrapped("Unsaved review edits");
     if (state.busy)
       ImGui::TextDisabled("Project operation in progress");
     if (!state.diagnostic.empty())
@@ -9180,6 +9352,8 @@ void GuiManager::drawSceneControls(
         openReviewProjectFileDialog(ReviewProjectCommand::Save);
       if (ImGui::MenuItem("Project sources"))
         openReviewProjectSources();
+      if (ImGui::MenuItem("Project Recovery…"))
+        openReviewRecoveryCenter(true);
       ImGui::Separator();
       if (ImGui::MenuItem("Open file…")) pickFile = true;
       if (ImGui::MenuItem("Open folder…")) pickFolder = true;
@@ -9236,17 +9410,30 @@ void GuiManager::drawSceneControls(
       ImGui::EndMenu();
     }
 
-    const auto divider = activeModelPath.find_last_of("/\\");
-    const auto modelName = divider == std::string_view::npos ? activeModelPath : activeModelPath.substr(divider + 1);
-    if (!modelName.empty()) {
+    const std::string_view documentPath = reviewProjectUiState_.path.empty() ? activeModelPath : reviewProjectUiState_.path;
+    const auto divider = documentPath.find_last_of("/\\");
+    std::string documentName(divider == std::string_view::npos ? documentPath : documentPath.substr(divider + 1));
+    if (documentName.empty() && (reviewRecoveryUiState_.dirty || reviewRecoveryUiState_.recovered))
+      documentName = "Review project";
+    if (reviewRecoveryUiState_.recovered) documentName += " (Recovered)";
+    if (reviewRecoveryUiState_.dirty) documentName += " *";
+    if (!documentName.empty()) {
       const auto spacing = ImGui::GetStyle().ItemSpacing.x;
       const auto right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - spacing;
-      const auto width = ImGui::CalcTextSize(modelName.data(), modelName.data() + modelName.size()).x;
+      const auto width = ImGui::CalcTextSize(documentName.c_str()).x;
       if (right - width > ImGui::GetCursorPosX() + spacing) {
         ImGui::SameLine(right - width);
-        ImGui::Text("%.*s", static_cast<int>(modelName.size()), modelName.data());
-        if (ImGui::IsItemHovered())
-          ShowWrappedTooltip(activeModelPath);
+        ImGui::TextUnformatted(documentName.c_str());
+        if (ImGui::IsItemHovered()) {
+          std::string summary(documentPath);
+          const char *reviewState = reviewRecoveryUiState_.recovered ? "Recovered review edits awaiting manual save"
+              : reviewRecoveryUiState_.dirty ? "Unsaved review edits" : nullptr;
+          if (reviewState) {
+            if (!summary.empty()) summary += '\n';
+            summary += reviewState;
+          }
+          ShowWrappedTooltip(summary);
+        }
       }
     }
     ImGui::EndMainMenuBar();
@@ -9275,6 +9462,7 @@ void GuiManager::drawSceneControls(
   drawReviewProjectSources(workArea);
   drawReviewProjectFileDialog();
   drawReviewProjectRelinkDialog();
+  drawReviewRecoveryCenter(workArea);
   const auto* viewport = ImGui::GetMainViewport();
   const float scale = ImGui::GetStyle().FontScaleDpi;
 
