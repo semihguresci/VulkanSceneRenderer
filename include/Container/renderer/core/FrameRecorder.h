@@ -35,6 +35,7 @@ enum class FsrFrameStage : uint8_t;
 class PbrAuxiliaryPass;
 class ScreenReflectionPass;
 class VolumetricFogPass;
+class LightingManager;
 class RayShadowManager;
 class DdgiManager;
 class BimManager;
@@ -405,6 +406,8 @@ struct FramePassServices {
   TemporalManager *temporalManager{nullptr};
   RendererTelemetry *telemetry{nullptr};
   RenderPassGpuProfiler *gpuProfiler{nullptr};
+  const LightingManager *lightingManager{nullptr};
+  const RenderGraph *renderGraph{nullptr};
 };
 
 struct FramePostProcessState {

@@ -6669,7 +6669,8 @@ PipelineBuildResult RendererFrontend::buildGraphicsPipelines(
                                 resources_.renderPasses.lighting,
                                 resources_.renderPasses.transformGizmos,
                                 postProcessPass,
-                                resources_.renderPasses.forwardLighting};
+                                resources_.renderPasses.forwardLighting,
+                                resources_.renderPasses.deferredLightingMsaa};
   auto result = subs_.pipelineBuilder->build(shaderDirectory, descLayouts, rp, msaaSampleCount_);
   result.pipelines.layoutRegistry = result.layouts.layoutRegistry;
   return result;
@@ -7239,6 +7240,7 @@ void RendererFrontend::createFrameResources() {
         resources_.renderPasses.bimDepthPrepass, resources_.renderPasses.gBuffer,
         resources_.renderPasses.bimGBuffer,
         resources_.renderPasses.transparentPick, resources_.renderPasses.lighting,
+        resources_.renderPasses.deferredLightingMsaa,
         resources_.renderPasses.forwardLighting, resources_.renderPasses.forwardTransparent,
         resources_.renderPasses.transformGizmos, msaaSampleCount_, buffers_.cameras,
         objectBuffer, sceneExtent);
@@ -7679,11 +7681,14 @@ void RendererFrontend::updateFrameDescriptorSets(
           subs_.exposureManager->exposureStateBufferSize();
     }
     std::vector<VkImageView> anisotropyViews, diffuseTransmissionViews;
+    std::vector<VkImageView> anisotropyMsaaViews, diffuseTransmissionMsaaViews;
     if (subs_.pbrAuxiliaryPass && subs_.pbrAuxiliaryPass->ready()) {
       for (uint32_t i = 0; i < subs_.pbrAuxiliaryPass->frameCount(); ++i) {
         anisotropyViews.push_back(subs_.pbrAuxiliaryPass->anisotropyView(i));
         diffuseTransmissionViews.push_back(
             subs_.pbrAuxiliaryPass->diffuseTransmissionView(i));
+        anisotropyMsaaViews.push_back(subs_.pbrAuxiliaryPass->anisotropyMsaaView(i));
+        diffuseTransmissionMsaaViews.push_back(subs_.pbrAuxiliaryPass->diffuseTransmissionMsaaView(i));
       }
     }
     const auto objectBuffer = sceneObjectBuffer(0);
@@ -7694,7 +7699,8 @@ void RendererFrontend::updateFrameDescriptorSets(
         brdfLutSampler, aoTextureViews, aoSampler, bloomTextureViews,
         bloomSampler, tileGridBuffers, tileGridBufferSize, exposureStateBuffers,
         exposureStateBufferSize, anisotropyViews, diffuseTransmissionViews,
-        imageIndex == UINT32_MAX ? std::nullopt : std::optional(imageIndex));
+        imageIndex == UINT32_MAX ? std::nullopt : std::optional(imageIndex),
+        anisotropyMsaaViews, diffuseTransmissionMsaaViews);
   }
   if (subs_.temporalManager && preparedParams &&
       imageIndex < buffers_.cameras.size()) {
@@ -10246,12 +10252,15 @@ void RendererFrontend::ensureExtendedPbrResources() {
   }
   auto pass = std::make_unique<PbrAuxiliaryPass>(
       svc_.ctx.deviceWrapper, svc_.allocationManager, svc_.pipelineManager);
+  const auto* firstFrame = subs_.frameResourceManager->frame(0);
+  const bool retainSamples = firstFrame && firstFrame->deferredLightingMsaaFramebuffer &&
+                             firstFrame->depthSamplingViewMsaa;
   pass->createResources(activeShaderReload_ ? activeShaderReload_->directory
                                            : container::util::executableDirectory(),
                         subs_.sceneManager->descriptorSetLayout(),
                         resources_.gBufferFormats.depthStencil,
                         msaaSampleCount_, depthViews,
-                        sceneRenderExtent());
+                        sceneRenderExtent(), retainSamples);
   subs_.pbrAuxiliaryPass = std::move(pass);
 }
 
@@ -10947,6 +10956,8 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
   p.services.openVdbVolumeRenderer = subs_.openVdbVolumeRenderer.get();
   p.services.telemetry = subs_.rendererTelemetry.get();
   p.services.gpuProfiler = subs_.renderPassGpuProfiler.get();
+  p.services.lightingManager = subs_.lightingManager.get();
+  p.services.renderGraph = subs_.frameRecorder ? &subs_.frameRecorder->graph() : nullptr;
   p.services.rayShadowManager = subs_.rayShadowManager.get();
   p.services.ddgiManager = subs_.ddgiManager.get();
   p.services.ddgiReadDescriptorSet = subs_.ddgiManager

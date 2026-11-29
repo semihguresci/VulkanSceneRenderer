@@ -91,7 +91,9 @@ FrameFramebufferBinding frameFramebufferBinding(RenderingTargetHandle framebuffe
 struct FrameResourceManager::PreparedAuxiliaryBindings::State {
   struct Frame {
     VkDescriptorSet set{VK_NULL_HANDLE};
+    VkDescriptorSet msaaSet{VK_NULL_HANDLE};
     std::array<VkDescriptorImageInfo,2> images{};
+    std::array<VkDescriptorImageInfo,2> msaaImages{};
   };
   const FrameResourceManager* owner{};
   std::shared_ptr<const uint8_t> identity;
@@ -99,6 +101,7 @@ struct FrameResourceManager::PreparedAuxiliaryBindings::State {
   VkDescriptorPool pool{VK_NULL_HANDLE};
   VkDescriptorSetLayout layout{VK_NULL_HANDLE};
   bool anisotropyFallback{},diffuseFallback{};
+  bool anisotropyMsaaFallback{},diffuseMsaaFallback{};
   std::vector<Frame> frames;
 };
 
@@ -114,18 +117,28 @@ FrameResourceManager::PreparedAuxiliaryBindings::operator bool() const noexcept 
 
 FrameResourceManager::PreparedAuxiliaryBindings FrameResourceManager::prepareAuxiliaryBindings(
     std::span<const VkImageView> anisotropyViews,
-    std::span<const VkImageView> diffuseTransmissionViews) const {
+    std::span<const VkImageView> diffuseTransmissionViews,
+    std::span<const VkImageView> anisotropyMsaaViews,
+    std::span<const VkImageView> diffuseTransmissionMsaaViews) const {
   if(!device_ || device_->device()==VK_NULL_HANDLE || !lightingPool_ || !lightingLayout_ ||
       frames_.empty() || frames_.size()>64 || descriptorBindingEpoch_==UINT64_MAX)
     throw std::invalid_argument("Auxiliary scene bindings require an initialized bounded frame table");
   if((!anisotropyViews.empty() && anisotropyViews.size()!=frames_.size()) ||
-      (!diffuseTransmissionViews.empty() && diffuseTransmissionViews.size()!=frames_.size()))
+      (!diffuseTransmissionViews.empty() && diffuseTransmissionViews.size()!=frames_.size()) ||
+      (!anisotropyMsaaViews.empty() && anisotropyMsaaViews.size()!=frames_.size()) ||
+      (!diffuseTransmissionMsaaViews.empty() && diffuseTransmissionMsaaViews.size()!=frames_.size()))
     throw std::invalid_argument("Auxiliary image views must be empty or cover every frame");
+  const auto auxiliaryView = [](std::span<const VkImageView> views, size_t index, VkImageView fallback) {
+    return views.empty() ? fallback : views[index];
+  };
   // Validate the complete table before copying any prepared rows.
   for(size_t i=0;i<frames_.size();++i) {
-    if(!frames_[i].lightingDescriptorSet ||
-        !(anisotropyViews.empty()?frames_[i].normal.view:anisotropyViews[i]) ||
-        !(diffuseTransmissionViews.empty()?frames_[i].normal.view:diffuseTransmissionViews[i]))
+    const auto& frame = frames_[i];
+    if(!frame.lightingDescriptorSet || !auxiliaryView(anisotropyViews, i, frame.normal.view) ||
+        !auxiliaryView(diffuseTransmissionViews, i, frame.normal.view) ||
+        (frame.lightingMsaaDescriptorSet &&
+         (!auxiliaryView(anisotropyMsaaViews, i, frame.normalMsaa.view) ||
+          !auxiliaryView(diffuseTransmissionMsaaViews, i, frame.normalMsaa.view))))
       throw std::invalid_argument("Auxiliary binding contains a null descriptor set or image view");
   }
   PreparedAuxiliaryBindings result;
@@ -134,14 +147,23 @@ FrameResourceManager::PreparedAuxiliaryBindings FrameResourceManager::prepareAux
   state.owner=this;state.identity=descriptorBindingOwner_;state.epoch=descriptorBindingEpoch_;
   state.pool=lightingPool_;state.layout=lightingLayout_;
   state.anisotropyFallback=anisotropyViews.empty();state.diffuseFallback=diffuseTransmissionViews.empty();
+  state.anisotropyMsaaFallback=anisotropyMsaaViews.empty();state.diffuseMsaaFallback=diffuseTransmissionMsaaViews.empty();
   state.frames.reserve(frames_.size());
   for(size_t i=0;i<frames_.size();++i) {
+    const auto& frame = frames_[i];
     PreparedAuxiliaryBindings::State::Frame row;
-    row.set=frames_[i].lightingDescriptorSet;
-    row.images[0]={VK_NULL_HANDLE,anisotropyViews.empty()?frames_[i].normal.view:anisotropyViews[i],
+    row.set=frame.lightingDescriptorSet;
+    row.images[0]={VK_NULL_HANDLE,auxiliaryView(anisotropyViews, i, frame.normal.view),
                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    row.images[1]={VK_NULL_HANDLE,diffuseTransmissionViews.empty()?frames_[i].normal.view:diffuseTransmissionViews[i],
+    row.images[1]={VK_NULL_HANDLE,auxiliaryView(diffuseTransmissionViews, i, frame.normal.view),
                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    row.msaaSet=frame.lightingMsaaDescriptorSet;
+    if (row.msaaSet) {
+      row.msaaImages[0]={VK_NULL_HANDLE,auxiliaryView(anisotropyMsaaViews, i, frame.normalMsaa.view),
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      row.msaaImages[1]={VK_NULL_HANDLE,auxiliaryView(diffuseTransmissionMsaaViews, i, frame.normalMsaa.view),
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    }
     state.frames.push_back(row);
   }
   return result;
@@ -153,23 +175,38 @@ bool FrameResourceManager::canPublishAuxiliaryBindings(const PreparedAuxiliaryBi
   if(state.owner!=this || state.identity!=descriptorBindingOwner_ || state.epoch!=descriptorBindingEpoch_ ||
       descriptorBindingEpoch_==UINT64_MAX || state.pool!=lightingPool_ || state.layout!=lightingLayout_ ||
       state.frames.size()!=frames_.size()) return false;
-  for(size_t i=0;i<frames_.size();++i)
-    if(state.frames[i].set!=frames_[i].lightingDescriptorSet ||
-        (state.anisotropyFallback && state.frames[i].images[0].imageView!=frames_[i].normal.view) ||
-        (state.diffuseFallback && state.frames[i].images[1].imageView!=frames_[i].normal.view)) return false;
+  for(size_t i=0;i<frames_.size();++i) {
+    const auto& row = state.frames[i];
+    const auto& frame = frames_[i];
+    if(row.set!=frame.lightingDescriptorSet || row.msaaSet!=frame.lightingMsaaDescriptorSet ||
+        (state.anisotropyFallback && row.images[0].imageView!=frame.normal.view) ||
+        (state.diffuseFallback && row.images[1].imageView!=frame.normal.view) ||
+        (row.msaaSet && ((state.anisotropyMsaaFallback && row.msaaImages[0].imageView!=frame.normalMsaa.view) ||
+                        (state.diffuseMsaaFallback && row.msaaImages[1].imageView!=frame.normalMsaa.view)))) return false;
+  }
   return true;
 }
 
 bool FrameResourceManager::publishAuxiliaryBindings(PreparedAuxiliaryBindings& value) noexcept {
   if(!canPublishAuxiliaryBindings(value)) return false;
-  for(const auto& row:value.state_->frames) {
-    std::array<VkWriteDescriptorSet,2> writes{};
-    for(uint32_t i=0;i<writes.size();++i) {
-      auto& write=writes[i];write.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-      write.dstSet=row.set;write.dstBinding=23+i;write.descriptorCount=1;
-      write.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;write.pImageInfo=&row.images[i];
-    }
-    vkUpdateDescriptorSets(device_->device(),static_cast<uint32_t>(writes.size()),writes.data(),0,nullptr);
+  for (const auto& row : value.state_->frames) {
+    std::array<VkWriteDescriptorSet, 4> writes{};
+    uint32_t count = 0;
+    const auto appendWrites = [&](VkDescriptorSet set, const auto& images) {
+      if (!set) return;
+      for (uint32_t i = 0; i < images.size(); ++i) {
+        auto& write = writes[count++];
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = set;
+        write.dstBinding = 23 + i;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        write.pImageInfo = &images[i];
+      }
+    };
+    appendWrites(row.set, row.images);
+    appendWrites(row.msaaSet, row.msaaImages);
+    vkUpdateDescriptorSets(device_->device(), count, writes.data(), 0, nullptr);
   }
   std::fill(descriptorUpdateKeys_.begin(), descriptorUpdateKeys_.end(), std::nullopt);
   ++descriptorBindingEpoch_;
@@ -217,7 +254,7 @@ FrameResourceManager::~FrameResourceManager() {
 // -----------------------------------------------------------------------
 void FrameResourceManager::createDescriptorSetLayouts() {
   if (lightingLayout_ == VK_NULL_HANDLE) {
-    std::array<VkDescriptorSetLayoutBinding, 25> b = {{
+    std::array<VkDescriptorSetLayoutBinding, 27> b = {{
         {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,  1,
          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_SAMPLER,          1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -247,6 +284,8 @@ void FrameResourceManager::createDescriptorSetLayouts() {
         {22, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // material sheen
         {23, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // anisotropy tangent/strength
         {24, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // diffuse transmission color/factor
+        {25, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // resolved contact depth
+        {26, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,    1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, // resolved contact normal
     }};
     for (const auto binding : {0, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17, 21, 22, 23, 24})
       b[binding].stageFlags |= VK_SHADER_STAGE_COMPUTE_BIT;
@@ -413,6 +452,7 @@ void FrameResourceManager::create(
     RenderingPassHandle                             bimGBufferPass,
     RenderingPassHandle                             transparentPickPass,
     RenderingPassHandle                             lightingPass,
+    RenderingPassHandle                             deferredLightingMsaaPass,
     RenderingPassHandle                             forwardLightingPass,
     RenderingPassHandle                             forwardTransparentPass,
     RenderingPassHandle                             transformGizmoPass,
@@ -465,6 +505,12 @@ void FrameResourceManager::create(
                                     sampleCount_, sceneExtent_)) {
     sceneColorMsaaUsage_ |= VK_IMAGE_USAGE_SAMPLED_BIT;
   }
+  deferredLightingMsaaPass_ =
+      deferredLightingMsaaPass != VK_NULL_HANDLE &&
+              supportsDeferredMsaaLighting(device_->physicalDevice(), formats_,
+                                           sampleCount_, sceneExtent_)
+          ? deferredLightingMsaaPass
+          : VK_NULL_HANDLE;
 
   validateOitFormatSupport();
   validatePickIdFormatSupport();
@@ -478,13 +524,15 @@ void FrameResourceManager::create(
 
   // --- Descriptor pools ---
   {
+    const uint32_t lightingSetCapacity = sampleCount_ != VK_SAMPLE_COUNT_1_BIT &&
+        device_->enabledFeatures().sampleRateShading ? 2 * n : n;
     std::array<VkDescriptorPoolSize, 3> sizes = {{
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, n * 3},
-        {VK_DESCRIPTOR_TYPE_SAMPLER, n * 6},    // gbuf + shadow + local shadow + env + BRDF LUT + AO
-        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, n * 16}, // G-buffer, extended PBR, shadows, IBL, AO
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, lightingSetCapacity * 3},
+        {VK_DESCRIPTOR_TYPE_SAMPLER, lightingSetCapacity * 6},
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, lightingSetCapacity * 18},
     }};
     VkDescriptorPoolCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    ci.maxSets       = n;
+    ci.maxSets       = lightingSetCapacity;
     ci.poolSizeCount = static_cast<uint32_t>(sizes.size());
     ci.pPoolSizes    = sizes.data();
     if (createOwnedDescriptorPool(dev, &ci, nullptr, &lightingPool_) != VK_SUCCESS)
@@ -585,29 +633,32 @@ void FrameResourceManager::create(
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                    VK_IMAGE_ASPECT_COLOR_BIT);
     if (useMsaa) {
+      const VkImageUsageFlags gbufferMsaaUsage =
+          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+          (deferredLightingMsaaPass_ != VK_NULL_HANDLE ? VK_IMAGE_USAGE_SAMPLED_BIT : 0);
       f.albedoMsaa = createAttachment(formats_.albedo,
-                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                   gbufferMsaaUsage,
                    VK_IMAGE_ASPECT_COLOR_BIT, sampleCount_);
       f.normalMsaa = createAttachment(formats_.normal,
-                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                   gbufferMsaaUsage,
                    VK_IMAGE_ASPECT_COLOR_BIT, sampleCount_);
       f.materialMsaa = createAttachment(formats_.material,
-                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                   gbufferMsaaUsage,
                    VK_IMAGE_ASPECT_COLOR_BIT, sampleCount_);
       f.emissiveMsaa = createAttachment(formats_.emissive,
-                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                   gbufferMsaaUsage,
                    VK_IMAGE_ASPECT_COLOR_BIT, sampleCount_);
       f.specularMsaa = createAttachment(formats_.specular,
-                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                   gbufferMsaaUsage,
                    VK_IMAGE_ASPECT_COLOR_BIT, sampleCount_);
       f.pickIdMsaa = createAttachment(formats_.pickId,
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                    VK_IMAGE_ASPECT_COLOR_BIT, sampleCount_);
       f.materialLayersMsaa = createAttachment(formats_.materialLayers,
-                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                   gbufferMsaaUsage,
                    VK_IMAGE_ASPECT_COLOR_BIT, sampleCount_);
       f.materialSheenMsaa = createAttachment(formats_.materialSheen,
-                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                   gbufferMsaaUsage,
                    VK_IMAGE_ASPECT_COLOR_BIT, sampleCount_);
     }
     f.sceneColor = createAttachment(formats_.sceneColor,
@@ -663,8 +714,11 @@ void FrameResourceManager::create(
                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                    VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
     if (useMsaa) {
+      const VkImageUsageFlags depthMsaaUsage =
+          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+          (deferredLightingMsaaPass_ != VK_NULL_HANDLE ? VK_IMAGE_USAGE_SAMPLED_BIT : 0);
       f.depthStencilMsaa = createAttachment(
-          formats_.depthStencil, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+          formats_.depthStencil, depthMsaaUsage,
           VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
           sampleCount_);
     }
@@ -683,6 +737,11 @@ void FrameResourceManager::create(
       vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
       if (createVulkanImageView(dev, &vi, nullptr, &f.depthSamplingView) != VK_SUCCESS)
         throw std::runtime_error("failed to create depth sampling view");
+      if (deferredLightingMsaaPass_ != VK_NULL_HANDLE) {
+        vi.image = f.depthStencilMsaa.image;
+        if (createVulkanImageView(dev, &vi, nullptr, &f.depthSamplingViewMsaa) != VK_SUCCESS)
+          throw std::runtime_error("failed to create multisample depth sampling view");
+      }
     }
 
     writeOitMetadata(f);
@@ -804,6 +863,20 @@ void FrameResourceManager::create(
         throw std::runtime_error("failed to create lighting framebuffer");
     }
 
+    if (deferredLightingMsaaPass_ != VK_NULL_HANDLE) {
+      const std::array views{f.sceneColorMsaa.view, f.depthStencilMsaa.view,
+                             f.sceneColor.view};
+      RenderingTargetCreateInfo fbi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+      fbi.renderPass = deferredLightingMsaaPass_;
+      fbi.attachmentCount = static_cast<uint32_t>(views.size());
+      fbi.pAttachments = views.data();
+      fbi.width = ext.width;
+      fbi.height = ext.height;
+      fbi.layers = 1;
+      if (createRenderingTarget(dev, &fbi, nullptr, &f.deferredLightingMsaaFramebuffer) != VK_SUCCESS)
+        throw std::runtime_error("failed to create deferred MSAA lighting framebuffer");
+    }
+
     // Forward opaque and transparency targets
     {
       const std::array views{
@@ -853,6 +926,11 @@ void FrameResourceManager::create(
       fallbackLocalShadowAtlas_.image == VK_NULL_HANDLE ||
       fallbackLocalShadowAtlas_.format != formats_.depthStencil;
   try {
+    if (frames_.front().depthSamplingViewMsaa != VK_NULL_HANDLE) {
+      const auto lightingMsaaSets = allocSets(lightingPool_, lightingLayout_, n);
+      for (uint32_t i = 0; i < n; ++i)
+        frames_[i].lightingMsaaDescriptorSet = lightingMsaaSets[i];
+    }
     ensureFallbackShadowResources();
     ensureFallbackLocalShadowResources();
     initializeFrameImages(
@@ -887,6 +965,7 @@ void FrameResourceManager::destroy() {
     destroyFB(f.bimGBufferFramebuffer);
     destroyFB(f.transparentPickFramebuffer);
     destroyFB(f.lightingFramebuffer);
+    destroyFB(f.deferredLightingMsaaFramebuffer);
     destroyFB(f.forwardLightingFramebuffer);
     destroyFB(f.forwardTransparentFramebuffer);
     destroyFB(f.transformGizmoFramebuffer);
@@ -911,6 +990,10 @@ void FrameResourceManager::destroy() {
     if (f.depthSamplingView != VK_NULL_HANDLE) {
       destroyVulkanImageView(dev, f.depthSamplingView, nullptr);
       f.depthSamplingView = VK_NULL_HANDLE;
+    }
+    if (f.depthSamplingViewMsaa != VK_NULL_HANDLE) {
+      destroyVulkanImageView(dev, f.depthSamplingViewMsaa, nullptr);
+      f.depthSamplingViewMsaa = VK_NULL_HANDLE;
     }
     destroyAttachment(f.depthStencil);
     destroyAttachment(f.depthStencilMsaa);
@@ -1059,7 +1142,9 @@ void FrameResourceManager::updateDescriptorSets(
     VkDeviceSize exposureStateBufferSize,
     std::span<const VkImageView> anisotropyViews,
     std::span<const VkImageView> diffuseTransmissionViews,
-    std::optional<uint32_t> retiredImage) {
+    std::optional<uint32_t> retiredImage,
+    std::span<const VkImageView> anisotropyMsaaViews,
+    std::span<const VkImageView> diffuseTransmissionMsaaViews) {
   (void)objectBuffer;  // reserved for future per-frame object buffer binding
   if (cameraBuffers.empty()) return;
 
@@ -1103,6 +1188,8 @@ void FrameResourceManager::updateDescriptorSets(
     nextKey.exposureStateBuffer = bufferAt(exposureStateBuffers);
     nextKey.anisotropyView = viewAt(anisotropyViews, f.normal.view);
     nextKey.diffuseTransmissionView = viewAt(diffuseTransmissionViews, f.normal.view);
+    nextKey.anisotropyMsaaView = viewAt(anisotropyMsaaViews, f.normalMsaa.view);
+    nextKey.diffuseTransmissionMsaaView = viewAt(diffuseTransmissionMsaaViews, f.normalMsaa.view);
     if (previousKey == nextKey) continue;
     previousKey = nextKey;
     if (descriptorBindingEpoch_ != UINT64_MAX) ++descriptorBindingEpoch_;
@@ -1135,7 +1222,8 @@ void FrameResourceManager::updateDescriptorSets(
 
     // Lighting set
     {
-      std::array<VkWriteDescriptorSet, 25> w{};
+      constexpr uint32_t legacyBindingCount = 25;
+      std::array<VkWriteDescriptorSet, 27> w{};
       auto set = f.lightingDescriptorSet;
       auto buf = [&](int b, VkDescriptorType t, const VkDescriptorBufferInfo* i) {
         w[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1271,7 +1359,37 @@ void FrameResourceManager::updateDescriptorSets(
       img(23, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &anisotropy);
       img(24, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &diffuseTransmission);
 
-      vkUpdateDescriptorSets(dev, static_cast<uint32_t>(w.size()), w.data(), 0, nullptr);
+      vkUpdateDescriptorSets(dev, legacyBindingCount, w.data(), 0, nullptr);
+      if (f.lightingMsaaDescriptorSet != VK_NULL_HANDLE) {
+        set = f.lightingMsaaDescriptorSet;
+        for (auto& write : w) write.dstSet = set;
+        const auto msaaColor = [&](VkImageView view) {
+          return imgInfo(view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        };
+        const auto albedoMsaa = msaaColor(f.albedoMsaa.view);
+        const auto normalMsaa = msaaColor(f.normalMsaa.view);
+        const auto materialMsaa = msaaColor(f.materialMsaa.view);
+        const auto emissiveMsaa = msaaColor(f.emissiveMsaa.view);
+        const auto depthMsaa = imgInfo(f.depthSamplingViewMsaa, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        const auto specularMsaa = msaaColor(f.specularMsaa.view);
+        const auto materialLayersMsaa = msaaColor(f.materialLayersMsaa.view);
+        const auto materialSheenMsaa = msaaColor(f.materialSheenMsaa.view);
+        const auto anisotropyMsaa = msaaColor(nextKey.anisotropyMsaaView);
+        const auto diffuseTransmissionMsaa = msaaColor(nextKey.diffuseTransmissionMsaaView);
+        img(2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &albedoMsaa);
+        img(3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &normalMsaa);
+        img(4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &materialMsaa);
+        img(5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &emissiveMsaa);
+        img(6, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &depthMsaa);
+        img(17, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &specularMsaa);
+        img(21, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &materialLayersMsaa);
+        img(22, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &materialSheenMsaa);
+        img(23, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &anisotropyMsaa);
+        img(24, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &diffuseTransmissionMsaa);
+        img(25, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &depthImg);
+        img(26, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &normal);
+        vkUpdateDescriptorSets(dev, static_cast<uint32_t>(w.size()), w.data(), 0, nullptr);
+      }
     }
 
     // Post-process set
@@ -1680,6 +1798,24 @@ void FrameResourceManager::publishFrameResourceBindings() {
                        forwardRasterImageKey(ForwardRasterImageId::SceneColorMsaa),
                        frameImageBinding(f.sceneColorMsaa, ext, sceneColorMsaaUsage_));
     }
+    if (deferredLightingMsaaPass_ != VK_NULL_HANDLE) {
+      constexpr auto colorUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                  VK_IMAGE_USAGE_SAMPLED_BIT;
+      constexpr auto depthUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                  VK_IMAGE_USAGE_SAMPLED_BIT;
+      bindImage("scene-color-msaa", f.sceneColorMsaa, sceneColorMsaaUsage_);
+      bindImageBinding(kDeferredRasterTechnique, "scene-depth-msaa",
+                       frameImageBinding(f.depthStencilMsaa.image, f.depthSamplingViewMsaa,
+                                         f.depthStencilMsaa.format, ext, depthUsage,
+                                         f.depthStencilMsaa.samples));
+      bindImage("gbuffer-albedo-msaa", f.albedoMsaa, colorUsage);
+      bindImage("gbuffer-normal-msaa", f.normalMsaa, colorUsage);
+      bindImage("gbuffer-material-msaa", f.materialMsaa, colorUsage);
+      bindImage("gbuffer-emissive-msaa", f.emissiveMsaa, colorUsage);
+      bindImage("gbuffer-specular-msaa", f.specularMsaa, colorUsage);
+      bindImage("gbuffer-material-layers-msaa", f.materialLayersMsaa, colorUsage);
+      bindImage("gbuffer-material-sheen-msaa", f.materialSheenMsaa, colorUsage);
+    }
     bindImage("albedo", f.albedo,
               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                   VK_IMAGE_USAGE_SAMPLED_BIT);
@@ -1726,6 +1862,8 @@ void FrameResourceManager::publishFrameResourceBindings() {
 
     bindSharedDescriptorSet("frame-lighting-descriptor-set",
                       f.lightingDescriptorSet);
+    if (f.lightingMsaaDescriptorSet != VK_NULL_HANDLE)
+      bindSharedDescriptorSet("frame-lighting-msaa-descriptor-set", f.lightingMsaaDescriptorSet);
     bindSharedDescriptorSet("post-process-descriptor-set",
                       f.postProcessDescriptorSet);
     bindSharedDescriptorSet("oit-descriptor-set", f.oitDescriptorSet);
@@ -1748,6 +1886,10 @@ void FrameResourceManager::publishFrameResourceBindings() {
                     f.transparentPickFramebuffer, transparentPickPass_, 2u);
     bindSharedFramebuffer("lighting-framebuffer", f.lightingFramebuffer,
                     lightingPass_, 2u);
+    if (deferredLightingMsaaPass_ != VK_NULL_HANDLE) {
+      bindFramebuffer("lighting-framebuffer-msaa", f.deferredLightingMsaaFramebuffer,
+                      deferredLightingMsaaPass_, 3u);
+    }
     bindFramebufferBinding(kForwardRasterTechnique, "lighting-framebuffer",
         frameFramebufferBinding(f.forwardLightingFramebuffer,
                                 forwardLightingPass_, ext,

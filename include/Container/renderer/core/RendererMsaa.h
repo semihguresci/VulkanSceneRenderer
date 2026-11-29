@@ -59,5 +59,8 @@ rendererMsaaAttachments(const GBufferFormats &formats);
 [[nodiscard]] bool supportsSampledMsaaSceneColor(
     VkPhysicalDevice physicalDevice, VkFormat format,
     VkSampleCountFlagBits samples, VkExtent2D extent = {});
+[[nodiscard]] bool supportsDeferredMsaaLighting(
+    VkPhysicalDevice physicalDevice, const GBufferFormats &formats,
+    VkSampleCountFlagBits samples, VkExtent2D extent = {});
 
 } // namespace container::renderer

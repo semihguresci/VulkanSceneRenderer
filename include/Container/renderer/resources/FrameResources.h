@@ -37,6 +37,7 @@ struct FrameResources {
   AttachmentImage depthStencil{};
   AttachmentImage depthStencilMsaa{};
   VkImageView     depthSamplingView{VK_NULL_HANDLE};
+  VkImageView     depthSamplingViewMsaa{VK_NULL_HANDLE};
   AttachmentImage sceneColor{};
   AttachmentImage sceneColorMsaa{};
   AttachmentImage bimSelectionStroke{};
@@ -58,10 +59,12 @@ struct FrameResources {
   RenderingTargetHandle bimGBufferFramebuffer{VK_NULL_HANDLE};
   RenderingTargetHandle transparentPickFramebuffer{VK_NULL_HANDLE};
   RenderingTargetHandle lightingFramebuffer{VK_NULL_HANDLE};
+  RenderingTargetHandle deferredLightingMsaaFramebuffer{VK_NULL_HANDLE};
   RenderingTargetHandle forwardLightingFramebuffer{VK_NULL_HANDLE};
   RenderingTargetHandle forwardTransparentFramebuffer{VK_NULL_HANDLE};
   RenderingTargetHandle transformGizmoFramebuffer{VK_NULL_HANDLE};
   VkDescriptorSet lightingDescriptorSet{VK_NULL_HANDLE};
+  VkDescriptorSet lightingMsaaDescriptorSet{VK_NULL_HANDLE};
   VkDescriptorSet postProcessDescriptorSet{VK_NULL_HANDLE};
   VkDescriptorSet oitDescriptorSet{VK_NULL_HANDLE};
 };

@@ -42,6 +42,7 @@ endif()
 file(GLOB SLANG_SOURCES CONFIGURE_DEPENDS "${SHADERS_DIR}/*.slang")
 set(SLANG_INCLUDE_SHADER_NAMES
     depth_normal_common.slang
+    deferred_gbuffer_common.slang
     ltc_path_profile.slang
     surface_normal_common.slang
     pbr_material_common.slang
@@ -305,6 +306,16 @@ foreach(DDGI_LIGHTING_SHADER forward_opaque deferred_directional point_light til
     add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/${DDGI_LIGHTING_SHADER}.slang" "fragMain"
         "${COMPILED_SHADERS_DIR}/${DDGI_LIGHTING_SHADER}_no_ddgi.frag.spv" -DDDGI_DISABLED=1)
 endforeach()
+foreach(DEFERRED_MSAA_LIGHTING_SHADER deferred_directional tiled_lighting)
+    add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/${DEFERRED_MSAA_LIGHTING_SHADER}.slang" "fragMain"
+        "${COMPILED_SHADERS_DIR}/${DEFERRED_MSAA_LIGHTING_SHADER}_msaa.frag.spv" -DDEFERRED_MSAA_GBUFFER=1)
+    add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/${DEFERRED_MSAA_LIGHTING_SHADER}.slang" "fragMain"
+        "${COMPILED_SHADERS_DIR}/${DEFERRED_MSAA_LIGHTING_SHADER}_msaa_no_ddgi.frag.spv"
+        -DDEFERRED_MSAA_GBUFFER=1 -DDDGI_DISABLED=1)
+endforeach()
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/tile_light_cull.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/tile_light_cull_msaa.comp.spv" -DDEFERRED_MSAA_GBUFFER=1)
+
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/forward_opaque.slang" "fragMain"
     "${COMPILED_SHADERS_DIR}/forward_opaque_ray_no_ddgi.frag.spv"
     -DDDGI_DISABLED=1 -DFORWARD_RAY_QUERY=1 -capability spvRayQueryKHR)

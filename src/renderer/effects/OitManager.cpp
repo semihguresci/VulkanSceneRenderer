@@ -1,10 +1,14 @@
 #include "Container/renderer/effects/OitManager.h"
 #include "Container/renderer/bim/BimLightingOverlayRecorder.h"
 #include "Container/renderer/core/FrameRecorder.h"
+#include "Container/renderer/deferred/DeferredRasterPipelineBridge.h"
 #include "Container/renderer/effects/OpenVdbVolumeRenderer.h"
+#include "Container/renderer/effects/ScreenReflectionPass.h"
 #include "Container/renderer/forward/ForwardRasterLightingPassRecorder.h"
 #include "Container/renderer/forward/ForwardRasterPipelineBridge.h"
+#include "Container/renderer/lighting/LightingManager.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
+#include "Container/renderer/scene/PbrAuxiliaryPass.h"
 #include "Container/renderer/temporal/TemporalManager.h"
 #include "Container/utility/PipelineManager.h"
 
@@ -18,12 +22,14 @@ namespace container::renderer {
 
 bool usesMultisampleOit(const FrameRecordParams& frame) {
   constexpr auto forward = RenderTechniqueId::ForwardRaster;
-  if (frame.runtime.activeTechnique != forward || frame.debug.displayMode != 0 ||
+  constexpr auto deferred = RenderTechniqueId::DeferredRaster;
+  const auto technique = frame.runtime.activeTechnique;
+  if ((technique != forward && technique != deferred) || frame.debug.displayMode != 0 ||
       frame.volumetricFog.settings.enabled() ||
       temporalSceneColorLayout(frame) == VK_IMAGE_LAYOUT_GENERAL)
     return false;
 
-  const auto* color = frame.imageBinding(forward, "scene-color-msaa");
+  const auto* color = frame.imageBinding(technique, "scene-color-msaa");
   if (color == nullptr || color->image == VK_NULL_HANDLE || color->view == VK_NULL_HANDLE ||
       color->samples == VK_SAMPLE_COUNT_1_BIT || color->format != VK_FORMAT_R16G16B16A16_SFLOAT ||
       (color->usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0)
@@ -37,10 +43,44 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
        hasBimRasterDisplayOverlays(frame));
   const bool volume = frame.services.openVdbVolumeRenderer &&
                       frame.services.openVdbVolumeRenderer->records(frame);
-  return !displayOverlay && !volume && !hasForwardRasterNativePrimitiveDraws(frame) &&
-         forwardRasterPipelineReady(frame, ForwardRasterPipelineId::TransparentMsaa) &&
-         forwardRasterPipelineReady(frame, ForwardRasterPipelineId::TransparentMsaaFrontCull) &&
-         forwardRasterPipelineReady(frame, ForwardRasterPipelineId::TransparentMsaaNoCull);
+  if (displayOverlay || volume || hasForwardRasterNativePrimitiveDraws(frame))
+    return false;
+
+  if (technique == forward)
+    return forwardRasterPipelineReady(frame, ForwardRasterPipelineId::TransparentMsaa) &&
+           forwardRasterPipelineReady(frame, ForwardRasterPipelineId::TransparentMsaaFrontCull) &&
+           forwardRasterPipelineReady(frame, ForwardRasterPipelineId::TransparentMsaaNoCull);
+
+  const auto* graph = frame.services.renderGraph;
+  const auto passEnabled = [graph](RenderPassId id) {
+    const auto* pass = graph ? graph->findPass(id) : nullptr;
+    return pass && pass->enabled;
+  };
+  if ((frame.services.screenReflectionPass && frame.services.screenReflectionPass->ready(frame)) ||
+      !passEnabled(RenderPassId::DepthPrepass) || !passEnabled(RenderPassId::GBuffer) ||
+      !passEnabled(RenderPassId::DepthToReadOnly) || !passEnabled(RenderPassId::Lighting) ||
+      !frame.imageBinding(deferred, "scene-depth-msaa") ||
+      !frame.framebuffer(deferred, "lighting-framebuffer-msaa") ||
+      !frame.descriptorSet(deferred, "frame-lighting-msaa-descriptor-set") ||
+      !deferredRasterMultisampleDirectionalPipeline(frame) ||
+      !frame.pipelineHandle(deferred, "transparent-msaa") ||
+      !frame.pipelineHandle(deferred, "transparent-msaa-front-cull") ||
+      !frame.pipelineHandle(deferred, "transparent-msaa-no-cull"))
+    return false;
+
+  const auto* auxiliary = frame.services.pbrAuxiliaryPass;
+  if (auxiliary && auxiliary->ready() && (!passEnabled(RenderPassId::PbrAuxiliary) ||
+                                          !auxiliary->anisotropyMsaaView(frame.runtime.imageIndex) ||
+                                          !auxiliary->diffuseTransmissionMsaaView(frame.runtime.imageIndex)))
+    return false;
+
+  const auto* lighting = frame.services.lightingManager;
+  return frame.debug.debugDirectionalOnly || (lighting &&
+      (lighting->pointLightsSsbo().empty() ||
+       (passEnabled(RenderPassId::TileCull) && lighting->isTiledLightingReady() &&
+        lighting->supportsMultisampledTileCull() &&
+        frame.descriptorSet(deferred, "tiled-lighting-descriptor-set") &&
+        deferredRasterMultisampleTiledPipeline(frame))));
 }
 
 OitNativeComposeInputs oitNativeComposeInputs(const FrameRecordParams& frame) {

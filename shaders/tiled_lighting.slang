@@ -15,17 +15,17 @@
 #include "screen_space_light_shadow_common.slang"
 
 [[vk::binding(0, 0)]] ConstantBuffer<CameraBuffer> uCamera;
-[[vk::binding(2, 0)]] Texture2D<float4> gAlbedoTexture;
-[[vk::binding(3, 0)]] Texture2D<float4> gNormalTexture;
-[[vk::binding(4, 0)]] Texture2D<float4> gMaterialTexture;
-[[vk::binding(5, 0)]] Texture2D<float4> gEmissiveTexture;
-[[vk::binding(6, 0)]] Texture2D<float> gDepthTexture;
-[[vk::binding(17, 0)]] Texture2D<float4> gSpecularTexture;
+[[vk::binding(2, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gAlbedoTexture;
+[[vk::binding(3, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gNormalTexture;
+[[vk::binding(4, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gMaterialTexture;
+[[vk::binding(5, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gEmissiveTexture;
+[[vk::binding(6, 0)]] DEFERRED_GBUFFER_TEXTURE(float) gDepthTexture;
+[[vk::binding(17, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gSpecularTexture;
 [[vk::binding(18, 0)]] ConstantBuffer<LocalShadowBuffer> uLocalShadow;
 [[vk::binding(19, 0)]] Texture2DArray<float> gLocalShadowAtlas;
 [[vk::binding(20, 0)]] SamplerComparisonState gLocalShadowSampler;
-[[vk::binding(21, 0)]] Texture2D<float4> gMaterialLayersTexture;
-[[vk::binding(22, 0)]] Texture2D<float4> gMaterialSheenTexture;
+[[vk::binding(21, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gMaterialLayersTexture;
+[[vk::binding(22, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gMaterialSheenTexture;
 // Bindings 7-9 remain reserved for directional shadow inputs.
 
 // Set 1: tile resources.
@@ -79,16 +79,21 @@ bool ShouldTracePointLightContactShadow(float3 radiance, float lightVisibility)
 }
 
 [shader("fragment")]
-float4 fragMain(VSOutput input) : SV_Target0
+float4 fragMain(VSOutput input DEFERRED_GBUFFER_SAMPLE_INPUT) : SV_Target0
 {
     if (RayDirectionalSelected() && uRayShadowRead.options.y != 0u) return 0.0.xxxx;
     uint width = 0u;
     uint height = 0u;
+#if defined(DEFERRED_MSAA_GBUFFER)
+    uint sampleCount;
+    gDepthTexture.GetDimensions(width, height, sampleCount);
+#else
     gDepthTexture.GetDimensions(width, height);
+#endif
     uint2 pixelCoord = uint2(input.pos.xy);
     pixelCoord = min(pixelCoord, uint2(max(width, 1u) - 1u, max(height, 1u) - 1u));
 
-    float depth = gDepthTexture.Load(int3(pixelCoord, 0));
+    float depth = DEFERRED_GBUFFER_LOAD(gDepthTexture, pixelCoord);
     if (!isfinite(depth) || depth <= 0.0 || depth > 1.0)
     {
         return 0.0.xxxx;
@@ -111,34 +116,35 @@ float4 fragMain(VSOutput input) : SV_Target0
         return 0.0.xxxx;
     }
 
-    float4 albedo = gAlbedoTexture.Load(int3(pixelCoord, 0));
+    float4 albedo = DEFERRED_GBUFFER_LOAD(gAlbedoTexture, pixelCoord);
     if (albedo.a <= 0.0)
     {
         return 0.0.xxxx;
     }
 
-    float4 normalSample = gNormalTexture.Load(int3(pixelCoord, 0));
+    float4 normalSample = DEFERRED_GBUFFER_LOAD(gNormalTexture, pixelCoord);
     float3 normal = SafeNormalize(normalSample.xyz * 2.0 - 1.0,
                                   float3(0.0, 1.0, 0.0));
-    float4 material = gMaterialTexture.Load(int3(pixelCoord, 0));
-    float4 specularSample = gSpecularTexture.Load(int3(pixelCoord, 0));
+    float4 material = DEFERRED_GBUFFER_LOAD(gMaterialTexture, pixelCoord);
+    float4 specularSample = DEFERRED_GBUFFER_LOAD(gSpecularTexture, pixelCoord);
     uint materialIndex = DecodeGBufferMaterialIndex(material.w);
     GpuMaterial materialData = uMaterials[materialIndex];
     DeferredMaterialLayerTerms layerTerms =
         DecodeDeferredMaterialLayerTerms(materialData,
-            gMaterialLayersTexture.Load(int3(pixelCoord, 0)),
-            gMaterialSheenTexture.Load(int3(pixelCoord, 0)));
+            DEFERRED_GBUFFER_LOAD(gMaterialLayersTexture, pixelCoord),
+            DEFERRED_GBUFFER_LOAD(gMaterialSheenTexture, pixelCoord));
     float3 coatNormal = normal;
     [branch]
     if (layerTerms.clearcoatFactor > 0.0)
     {
-        float coatNormalZ = gEmissiveTexture.Load(int3(pixelCoord, 0)).a;
+        float coatNormalZ = DEFERRED_GBUFFER_LOAD(gEmissiveTexture, pixelCoord).a;
         coatNormal = DecodeDeferredClearcoatNormal(
             float3(normalSample.a, specularSample.a, coatNormalZ),
             layerTerms.clearcoatFactor, normal);
     }
 
-    float2 uv = (float2(pixelCoord) + 0.5.xx) / float2(max(width, 1u), max(height, 1u));
+    float2 sampleOffset = DEFERRED_GBUFFER_SAMPLE_OFFSET(input.pos.xy);
+    float2 uv = (float2(pixelCoord) + sampleOffset) / float2(max(width, 1u), max(height, 1u));
     float3 worldPosition;
     if (!TryReconstructWorldPosition(uv, depth, uCamera.inverseViewProj,
                                      worldPosition))
@@ -147,13 +153,13 @@ float4 fragMain(VSOutput input) : SV_Target0
     }
     float3 geometricNormal = ReconstructDepthGeometricNormal(
         pixelCoord, uint2(width, height), worldPosition, normal,
-        gDepthTexture, uCamera.inverseViewProj);
+        gDepthTexture, uCamera.inverseViewProj DEFERRED_DEPTH_SAMPLE_ARGS);
 
     float metallic = saturate(material.x);
     float roughness = clamp(material.y, 0.045, 1.0);
     bool thinSurface = IsThinSurfaceGpuMaterial(materialData.flags);
     ExtendedPbrTerms extended = LoadDeferredExtendedPbrTerms(
-        materialData, int2(pixelCoord), layerTerms.transmissionFactor);
+        materialData, int2(pixelCoord), layerTerms.transmissionFactor DEFERRED_GBUFFER_SAMPLE_ARGS);
     float3 V = SafeNormalize(uCamera.cameraWorldPosition.xyz - worldPosition, float3(0.0, 0.0, 1.0));
     float bounceIntensity = pc.bounceIntensity;
     if (bounceIntensity > 0.0)
@@ -217,8 +223,8 @@ float4 fragMain(VSOutput input) : SV_Target0
             ShouldTracePointLightContactShadow(radiance, lightVisibility))
         {
             lightVisibility *= ScreenSpacePointLightContactVisibility(
-                worldPosition, shadowNormal, light.positionRadius.xyz, gDepthTexture,
-                gNormalTexture, uCamera.viewProj, uCamera.inverseViewProj);
+                worldPosition, shadowNormal, light.positionRadius.xyz, gContactDepthTexture,
+                gContactNormalTexture, uCamera.viewProj, uCamera.inverseViewProj);
         }
         if (RayPointSelected(lightIdx)) lightVisibility = RayShadowVisibility(input.pos, 1u + lightIdx);
         radiance *= lightVisibility;

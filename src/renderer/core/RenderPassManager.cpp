@@ -1,6 +1,7 @@
 #include "Container/renderer/core/RenderPassManager.h"
 
 #include "Container/renderer/core/RendererMsaa.h"
+#include "Container/renderer/resources/FrameResourceManager.h"
 
 #include <array>
 #include <cstddef>
@@ -876,6 +877,42 @@ void RenderPassManager::create(VkFormat swapchainFormat,
     throw std::runtime_error("failed to create forward lighting pass");
   }
 
+  const GBufferFormats lightingFormats{
+      .depthStencil = depthStencilFormat,
+      .sceneColor = sceneColorFormat,
+      .albedo = albedoFormat,
+      .normal = normalFormat,
+      .material = materialFormat,
+      .emissive = emissiveFormat,
+      .specular = specularFormat,
+      .materialLayers = materialLayersFormat,
+      .materialSheen = materialSheenFormat};
+  if (useMsaa && device_->enabledFeatures().sampleRateShading &&
+      supportsDeferredMsaaLighting(device_->physicalDevice(), lightingFormats,
+                                   msaaSamples)) {
+    auto sampledDepth = forwardDepth;
+    // The sample lighting shader reads the same depth used by the transparent
+    // draws. Neither attachment aspect may be modified in this scope.
+    sampledDepth.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    sampledDepth.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    sampledDepth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+    sampledDepth.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_NONE;
+    sampledDepth.stencilStoreOp = VK_ATTACHMENT_STORE_OP_NONE;
+    const std::array deferredMsaaAttachments{forwardColor, sampledDepth,
+                                              forwardResolve};
+    const VkAttachmentReference sampledDepthRef{
+        1u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
+    auto deferredMsaaSubpass = forwardSubpass;
+    deferredMsaaSubpass.pDepthStencilAttachment = &sampledDepthRef;
+    rpInfo.attachmentCount = static_cast<uint32_t>(deferredMsaaAttachments.size());
+    rpInfo.pAttachments = deferredMsaaAttachments.data();
+    rpInfo.pSubpasses = &deferredMsaaSubpass;
+    if (createRenderingPass(dev, &rpInfo, nullptr, &passes_.deferredLightingMsaa) !=
+        VK_SUCCESS) {
+      throw std::runtime_error("failed to create deferred MSAA lighting pass");
+    }
+  }
+
   auto forwardTransparentColor = lightColor;
   forwardTransparentColor.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
   forwardTransparentColor.initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1040,6 +1077,7 @@ void RenderPassManager::destroy() {
   destroyPass(passes_.transparentPick);
   destroyPass(passes_.shadow);
   destroyPass(passes_.lighting);
+  destroyPass(passes_.deferredLightingMsaa);
   destroyPass(passes_.forwardLighting);
   destroyPass(passes_.forwardTransparent);
   destroyPass(passes_.transformGizmos);

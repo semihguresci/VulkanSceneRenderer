@@ -1023,32 +1023,41 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   pipelines.transparentNoCull = pipelineManager_.createGraphicsPipeline(
       transparentNoCullPCI, "transparent_no_cull_pipeline");
 
-  const bool multisampleOit = sceneSampleCount != VK_SAMPLE_COUNT_1_BIT &&
-      device_->enabledFeatures().sampleRateShading &&
-      renderPasses.forwardLighting != VK_NULL_HANDLE &&
-      renderPasses.forwardLighting->samples == sceneSampleCount &&
-      renderPasses.forwardLighting->depthFormat != VK_FORMAT_UNDEFINED;
-  if (multisampleOit) {
+  const auto supportsMultisampleGather = [&](RenderingPassHandle pass) {
+    return sceneSampleCount != VK_SAMPLE_COUNT_1_BIT &&
+        device_->enabledFeatures().sampleRateShading && pass != VK_NULL_HANDLE &&
+        pass->samples == sceneSampleCount && pass->depthFormat != VK_FORMAT_UNDEFINED;
+  };
+  const bool multisampleForward = supportsMultisampleGather(renderPasses.forwardLighting);
+  const bool multisampleDeferred = supportsMultisampleGather(renderPasses.deferredLightingMsaa);
+  if (multisampleForward || multisampleDeferred) {
     const auto fragment = loadModule("spv_shaders/forward_transparent_msaa.frag.spv");
     const std::array stages{makeStage(transVert, VK_SHADER_STAGE_VERTEX_BIT),
                             makeStage(fragment, VK_SHADER_STAGE_FRAGMENT_BIT)};
-    const auto addMultisampledGather = [&](const char *name,
+    const auto addMultisampledGather = [&](RenderTechniqueId technique, RenderingPassHandle pass,
+                                           const char *name,
                                            const VkPipelineRasterizationStateCreateInfo &raster) {
       // Gather inside the opaque scope to use the original depth samples.
       // The transparent shader writes nodes only, never the opaque HDR target.
       auto gather = meshPCI;
-      gather.renderPass = renderPasses.forwardLighting;
+      gather.renderPass = pass;
       gather.pMultisampleState = &sceneMsaa;
       gather.pRasterizationState = &raster;
       gather.stageCount = static_cast<uint32_t>(stages.size());
       gather.pStages = stages.data();
       pipelines.extraHandles.push_back({
-          .key = {RenderTechniqueId::ForwardRaster, name},
+          .key = {technique, name},
           .pipeline = pipelineManager_.createGraphicsPipeline(gather, name)});
     };
-    addMultisampledGather("transparent-msaa", sceneRaster);
-    addMultisampledGather("transparent-msaa-front-cull", frontCullRaster);
-    addMultisampledGather("transparent-msaa-no-cull", noCullRaster);
+    const auto addGatherVariants = [&](RenderTechniqueId technique, RenderingPassHandle pass) {
+      addMultisampledGather(technique, pass, "transparent-msaa", sceneRaster);
+      addMultisampledGather(technique, pass, "transparent-msaa-front-cull", frontCullRaster);
+      addMultisampledGather(technique, pass, "transparent-msaa-no-cull", noCullRaster);
+    };
+    if (multisampleForward)
+      addGatherVariants(RenderTechniqueId::ForwardRaster, renderPasses.forwardLighting);
+    if (multisampleDeferred)
+      addGatherVariants(RenderTechniqueId::DeferredRaster, renderPasses.deferredLightingMsaa);
   }
 
   // Transparent picking
@@ -1547,6 +1556,31 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   tlPCI.renderPass = renderPasses.lighting;
   pipelines.tiledPointLight = pipelineManager_.createGraphicsPipeline(
       tlPCI, "tiled_point_light_pipeline");
+
+  if (multisampleDeferred) {
+    const bool hasDdgi = descriptorLayouts.ddgiRead != VK_NULL_HANDLE;
+    const auto addMultisampleDeferredLighting = [&](RenderingGraphicsPipelineCreateInfo info,
+                                                    VkShaderModule vertex, const char *fragmentPath,
+                                                    const char *name) {
+      const std::array stages{makeStage(vertex, VK_SHADER_STAGE_VERTEX_BIT),
+                              makeStage(loadModule(fragmentPath), VK_SHADER_STAGE_FRAGMENT_BIT)};
+      info.renderPass = renderPasses.deferredLightingMsaa;
+      info.pMultisampleState = &sceneMsaa;
+      info.stageCount = static_cast<uint32_t>(stages.size());
+      info.pStages = stages.data();
+      pipelines.extraHandles.push_back({
+          .key = {RenderTechniqueId::DeferredRaster, name},
+          .pipeline = pipelineManager_.createGraphicsPipeline(info, name)});
+    };
+    addMultisampleDeferredLighting(fsPCI, dirVert,
+        hasDdgi ? "spv_shaders/deferred_directional_msaa.frag.spv"
+                : "spv_shaders/deferred_directional_msaa_no_ddgi.frag.spv",
+        hasDdgi ? "deferred-directional-msaa" : "deferred-directional-msaa-no-ddgi");
+    addMultisampleDeferredLighting(tlPCI, tlVert,
+        hasDdgi ? "spv_shaders/tiled_lighting_msaa.frag.spv"
+                : "spv_shaders/tiled_lighting_msaa_no_ddgi.frag.spv",
+        hasDdgi ? "deferred-tiled-msaa" : "deferred-tiled-msaa-no-ddgi");
+  }
 
   pipelines.handleRegistry = buildGraphicsPipelineHandleRegistry(pipelines);
 

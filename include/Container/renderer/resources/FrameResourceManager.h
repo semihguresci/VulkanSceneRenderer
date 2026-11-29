@@ -126,6 +126,7 @@ class FrameResourceManager {
               RenderingPassHandle                             bimGBufferPass,
               RenderingPassHandle                             transparentPickPass,
               RenderingPassHandle                             lightingPass,
+              RenderingPassHandle                             deferredLightingMsaaPass,
               RenderingPassHandle                             forwardLightingPass,
               RenderingPassHandle                             forwardTransparentPass,
               RenderingPassHandle                             transformGizmoPass,
@@ -162,7 +163,9 @@ class FrameResourceManager {
                             VkDeviceSize exposureStateBufferSize = 0,
                             std::span<const VkImageView> anisotropyViews = {},
                             std::span<const VkImageView> diffuseTransmissionViews = {},
-                            std::optional<uint32_t> retiredImage = std::nullopt);
+                            std::optional<uint32_t> retiredImage = std::nullopt,
+                            std::span<const VkImageView> anisotropyMsaaViews = {},
+                            std::span<const VkImageView> diffuseTransmissionMsaaViews = {});
 
   // Detached CPU preparation for deferred lighting bindings 23/24. Each span
   // is empty (the current normal-view fallback) or covers every frame. Views
@@ -170,7 +173,9 @@ class FrameResourceManager {
   // Preparation neither writes live sets nor changes the normal update cache.
   [[nodiscard]] PreparedAuxiliaryBindings prepareAuxiliaryBindings(
       std::span<const VkImageView> anisotropyViews,
-      std::span<const VkImageView> diffuseTransmissionViews) const;
+      std::span<const VkImageView> diffuseTransmissionViews,
+      std::span<const VkImageView> anisotropyMsaaViews = {},
+      std::span<const VkImageView> diffuseTransmissionMsaaViews = {}) const;
   [[nodiscard]] bool canPublishAuxiliaryBindings(const PreparedAuxiliaryBindings&) const noexcept;
   // Retire graphics/DDGI readers first. Refuses stale/foreign/consumed tokens
   // before any write; success uses fixed stack writes, invalidates the regular
@@ -245,6 +250,8 @@ class FrameResourceManager {
     VkDeviceSize exposureStateBufferSize{0};
     VkImageView anisotropyView{VK_NULL_HANDLE};
     VkImageView diffuseTransmissionView{VK_NULL_HANDLE};
+    VkImageView anisotropyMsaaView{VK_NULL_HANDLE};
+    VkImageView diffuseTransmissionMsaaView{VK_NULL_HANDLE};
 
     bool operator==(const DescriptorUpdateKey&) const = default;
   };
@@ -279,6 +286,7 @@ class FrameResourceManager {
   RenderingPassHandle   bimGBufferPass_{VK_NULL_HANDLE};
   RenderingPassHandle   transparentPickPass_{VK_NULL_HANDLE};
   RenderingPassHandle   lightingPass_{VK_NULL_HANDLE};
+  RenderingPassHandle   deferredLightingMsaaPass_{VK_NULL_HANDLE};
   RenderingPassHandle   forwardLightingPass_{VK_NULL_HANDLE};
   RenderingPassHandle   forwardTransparentPass_{VK_NULL_HANDLE};
   RenderingPassHandle   transformGizmoPass_{VK_NULL_HANDLE};

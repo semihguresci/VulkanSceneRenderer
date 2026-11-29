@@ -133,6 +133,7 @@ struct PipelineRenderPasses {
   RenderingPassHandle transformGizmos{VK_NULL_HANDLE};
   RenderingPassHandle postProcess{VK_NULL_HANDLE};
   RenderingPassHandle forwardLighting{VK_NULL_HANDLE};
+  RenderingPassHandle deferredLightingMsaa{VK_NULL_HANDLE};
 };
 
 // All outputs returned by a single build() call.

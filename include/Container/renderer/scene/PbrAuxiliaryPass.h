@@ -36,6 +36,8 @@ class PbrAuxiliaryPass {
   // and one layer. With MSAA, pass the original multisampled G-buffer depth,
   // rather than its single-sample resolve. Depth enters and leaves this pass
   // in DEPTH_STENCIL_ATTACHMENT_OPTIMAL and is read-only inside the scope.
+  // Retain multisampled outputs when Deferred lighting reads individual
+  // samples. The resolved views remain available for other passes.
   // Caller retires all frame-slot readers before recreation/destruction, and
   // keeps allocator, pipelines, scene layout, and depth views alive meanwhile.
   void createResources(const std::filesystem::path& shaderDir,
@@ -43,7 +45,8 @@ class PbrAuxiliaryPass {
                        VkFormat depthFormat,
                        VkSampleCountFlagBits msaa,
                        std::span<const VkImageView> depthViews,
-                       VkExtent2D extent);
+                       VkExtent2D extent,
+                       bool retainMultisampledOutputs = false);
   [[nodiscard]] PreparedGraphicsPipelines prepareShaderReload(const std::filesystem::path& root);
   void publishShaderReload(PreparedGraphicsPipelines& candidate) noexcept;
 
@@ -62,6 +65,8 @@ class PbrAuxiliaryPass {
   [[nodiscard]] VkImageView anisotropyView(uint32_t frameIndex) const;
   // RGBA16F: scene-linear color.rgb * sampled factor, plus sampled factor.a.
   [[nodiscard]] VkImageView diffuseTransmissionView(uint32_t frameIndex) const;
+  [[nodiscard]] VkImageView anisotropyMsaaView(uint32_t frameIndex) const;
+  [[nodiscard]] VkImageView diffuseTransmissionMsaaView(uint32_t frameIndex) const;
   [[nodiscard]] bool ready() const;
   [[nodiscard]] size_t frameCount() const;
   [[nodiscard]] VkExtent2D extent() const;

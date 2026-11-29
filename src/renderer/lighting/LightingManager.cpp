@@ -1064,17 +1064,21 @@ void LightingManager::createLightingFrameResources(LightingManager& target, uint
 }
 
 void LightingManager::createTiledFrameDescriptors(LightingManager& target, uint32_t imageCount) const {
-  constexpr uint32_t setsPerImage = 4;
+  const bool msaaCull = device_->enabledFeatures().sampleRateShading;
+  const uint32_t setsPerImage = msaaCull ? 5 : 4;
+  const uint32_t depthSetsPerImage = msaaCull ? 2 : 1;
   const std::array<VkDescriptorPoolSize, 3> sizes{{
-      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, imageCount},
-      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, imageCount},
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, imageCount * depthSetsPerImage},
+      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, imageCount * depthSetsPerImage},
       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, imageCount * 7}}};
-  const std::array layouts{tileCullSet0Layout_, tileCullSet1Layout_, tileCullSet2Layout_, tiledDescriptorSetLayout_};
+  const std::array layouts{tileCullSet0Layout_, tileCullSet1Layout_, tileCullSet2Layout_,
+                           tiledDescriptorSetLayout_, tileCullSet0Layout_};
   const auto device = device_->device();
   target.tiledSets_.resize(imageCount);
   target.tileCullDescriptorPool_ = createFrameDescriptorPool(device, sizes, imageCount * setsPerImage);
   for (auto& sets : target.tiledSets_)
-    allocateFrameDescriptorSets(device, target.tileCullDescriptorPool_, layouts, sets);
+    allocateFrameDescriptorSets(device, target.tileCullDescriptorPool_,
+                                std::span(layouts).first(setsPerImage), std::span(sets).first(setsPerImage));
 }
 
 bool LightingManager::ltcReady() const {
@@ -2246,6 +2250,11 @@ void LightingManager::createTiledResources(
         shaderDir / "spv_shaders" / "tile_light_cull.comp.spv";
     tileCullPipeline_ = pipelineManager_.createComputePipeline(
         compPath, tileCullPipelineLayout_, "tile_light_cull");
+    if (device_->enabledFeatures().sampleRateShading) {
+      tileCullMsaaPipeline_ = pipelineManager_.createComputePipeline(
+          shaderDir / "spv_shaders" / "tile_light_cull_msaa.comp.spv",
+          tileCullPipelineLayout_, "tile_light_cull_msaa");
+    }
   }
 
   resizeTiledResources(initialExtent);
@@ -2259,11 +2268,13 @@ void LightingManager::dispatchTileCull(VkCommandBuffer cmd, uint32_t imageIndex,
                                        VkBuffer cameraBuffer,
                                        VkDeviceSize cameraBufferSize,
                                        VkImageView depthView, float cameraNear,
-                                       float cameraFar) const {
+                                       float cameraFar, VkImageView depthMsaaView) const {
   if (!isTiledLightingReady() || imageIndex >= tiledSets_.size())
     return;
 
   const auto& sets = tiledSets_[imageIndex];
+  const bool useMsaaDepth = depthMsaaView != VK_NULL_HANDLE && supportsMultisampledTileCull() && sets[4];
+  const std::array cullSets{useMsaaDepth ? sets[4] : sets[0], sets[1], sets[2]};
   auto& slot = clusterReadbacks_[imageIndex];
   const auto dispatch = planClusteredLightCapacity(
       screenExtent, clusteredStorageRangeLimit_, clusteredDispatchLimits_);
@@ -2327,20 +2338,20 @@ void LightingManager::dispatchTileCull(VkCommandBuffer cmd, uint32_t imageIndex,
   {
     VkDescriptorBufferInfo camInfo{cameraBuffer, 0, cameraBufferSize};
     VkDescriptorImageInfo depthInfo{};
-    depthInfo.imageView = depthView;
-    depthInfo.imageLayout =
-        VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+    depthInfo.imageView = useMsaaDepth ? depthMsaaView : depthView;
+    depthInfo.imageLayout = useMsaaDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL :
+                                          VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
 
     std::array<VkWriteDescriptorSet, 2> w{};
     w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    w[0].dstSet = sets[0];
+    w[0].dstSet = cullSets[0];
     w[0].dstBinding = 0;
     w[0].descriptorCount = 1;
     w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     w[0].pBufferInfo = &camInfo;
 
     w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    w[1].dstSet = sets[0];
+    w[1].dstSet = cullSets[0];
     w[1].dstBinding = 1;
     w[1].descriptorCount = 1;
     w[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
@@ -2358,10 +2369,11 @@ void LightingManager::dispatchTileCull(VkCommandBuffer cmd, uint32_t imageIndex,
   pc.cameraNear = cameraNear;
   pc.cameraFar = cameraFar;
 
-  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tileCullPipeline_);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                    useMsaaDepth ? tileCullMsaaPipeline_ : tileCullPipeline_);
 
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tileCullPipelineLayout_, 0,
-                          3, sets.data(), 0, nullptr);
+                          static_cast<uint32_t>(cullSets.size()), cullSets.data(), 0, nullptr);
 
   vkCmdPushConstants(cmd, tileCullPipelineLayout_, VK_SHADER_STAGE_COMPUTE_BIT,
                      0, sizeof(TileCullPushConstants), &pc);

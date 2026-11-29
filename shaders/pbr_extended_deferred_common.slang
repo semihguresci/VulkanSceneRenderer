@@ -1,9 +1,10 @@
 #pragma once
 #include "material_data_common.slang"
 #include "pbr_extended_common.slang"
+#include "deferred_gbuffer_common.slang"
 
-[[vk::binding(23, 0)]] Texture2D<float4> gAnisotropyTexture;
-[[vk::binding(24, 0)]] Texture2D<float4> gDiffuseTransmissionTexture;
+[[vk::binding(23, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gAnisotropyTexture;
+[[vk::binding(24, 0)]] DEFERRED_GBUFFER_TEXTURE(float4) gDiffuseTransmissionTexture;
 
 float3 DecodeDeferredClearcoatNormal(float3 weightedNormal,
                                      float clearcoatFactor, float3 fallback)
@@ -14,7 +15,7 @@ float3 DecodeDeferredClearcoatNormal(float3 weightedNormal,
 }
 
 ExtendedPbrTerms LoadDeferredExtendedPbrTerms(
-    GpuMaterial material, int2 pixel, float specularTransmission)
+    GpuMaterial material, int2 pixel, float specularTransmission DEFERRED_GBUFFER_SAMPLE_PARAMS)
 {
     float4 anisotropy = 0.0.xxxx;
     float4 diffuseTransmission = 0.0.xxxx;
@@ -24,8 +25,8 @@ ExtendedPbrTerms LoadDeferredExtendedPbrTerms(
     // ordinary G-buffer fallbacks and never sample them here.
     if (material.anisotropyDiffuseFactors.w > 0.0)
     {
-        anisotropy = gAnisotropyTexture.Load(int3(pixel, 0));
-        diffuseTransmission = gDiffuseTransmissionTexture.Load(int3(pixel, 0));
+        anisotropy = DEFERRED_GBUFFER_LOAD(gAnisotropyTexture, pixel);
+        diffuseTransmission = DEFERRED_GBUFFER_LOAD(gDiffuseTransmissionTexture, pixel);
     }
     return MakeExtendedPbrTerms(anisotropy.xyz, anisotropy.w,
         DecodeExtendedPbrDiffuseStorageColor(diffuseTransmission),
