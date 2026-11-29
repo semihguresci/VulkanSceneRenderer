@@ -1014,7 +1014,8 @@ TEST_F(SceneControllerGenerationGpu, BimSurfaceSelectionUsesInstalledIfcFaceIdsA
   ASSERT_EQ(frameTriangles.size(), 8u);
   const auto lengthScale = bim.modelMetersPerRendererUnit();
   ASSERT_TRUE(lengthScale);
-  EXPECT_NEAR(*lengthScale, 0.5, 1e-9);
+  // The IFC provider stores the applied import scale in single precision.
+  EXPECT_NEAR(*lengthScale, 0.5, 1e-7);
   const double areaScale = *lengthScale * *lengthScale;
 
   const auto verifyPick = [&](glm::vec3 target, uint32_t occurrence,
