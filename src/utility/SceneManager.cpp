@@ -1969,6 +1969,7 @@ container::geometry::GltfLoadResult SceneManager::prepareGltfModel(
   options.mergeInput = mergeInput;
   options.stop = stop;
   options.fingerprintPrimarySource = !mergeInput;
+  options.inventorySourceFiles = !mergeInput;
   return prepareSceneGltfAsset(resolvedPath, std::move(options));
 }
 
@@ -3416,6 +3417,7 @@ void SceneManager::loadGltfAssets(int requestedScene,
   }
   sourcePath_.clear();
   renderSetupSourceFingerprint_.reset();
+  projectSourceInventory_.reset();
   renderSetupSourceSceneCount_ = 0;
   renderSetupSourceNodeCount_ = 0;
   renderSetupSourceVariantCount_ = 0;
@@ -3540,6 +3542,10 @@ void SceneManager::loadGltfAssets(int requestedScene,
         renderSetupSourceSceneCount_ = std::max<size_t>(1, gltfModel_.scenes.size());
         renderSetupSourceNodeCount_ = gltfModel_.nodes.size();
         renderSetupSourceVariantCount_ = materialVariants_.names().size();
+      }
+      if (result.sourceInventory) {
+        projectSourceInventory_ = std::make_shared<const container::geometry::GltfSourceInventory>(
+            std::move(*result.sourceInventory));
       }
     } catch (const std::exception& e) {
       std::println(stderr, "glTF load failed: {}", e.what());
@@ -4607,6 +4613,7 @@ void SceneManager::resetLoadedAssets() {
   gltfTextureResources_ = {};
   sourcePath_.clear();
   renderSetupSourceFingerprint_.reset();
+  projectSourceInventory_.reset();
   renderSetupSourceSceneCount_ = 0;
   renderSetupSourceNodeCount_ = 0;
   renderSetupSourceVariantCount_ = 0;

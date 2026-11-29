@@ -18,6 +18,11 @@ target_compile_features(VulkanSceneRenderer_render_setup PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_render_setup PUBLIC VulkanSceneRenderer_fingerprint
     PRIVATE nlohmann_json::nlohmann_json)
 
+add_library(VulkanSceneRenderer_review_project utility/ReviewProject.cpp)
+target_compile_features(VulkanSceneRenderer_review_project PUBLIC cxx_std_23)
+target_link_libraries(VulkanSceneRenderer_review_project PUBLIC VulkanSceneRenderer_fingerprint
+    PRIVATE nlohmann_json::nlohmann_json)
+
 # ASL exchange validation stays independently testable without Vulkan startup.
 add_library(VulkanSceneRenderer_asl_pose asl/PoseReplay.cpp asl/HandKinematics.cpp)
 target_compile_features(VulkanSceneRenderer_asl_pose PUBLIC cxx_std_23)
@@ -101,6 +106,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/FrameRecorder.cpp
     renderer/core/RendererMsaa.cpp
     renderer/core/RendererFrontend.cpp
+    renderer/core/RendererFrontendReviewProject.cpp
     renderer/core/RendererFrontendGaussianSplats.cpp
     renderer/core/RendererFrontendAssetDiagnostics.cpp
     renderer/core/RendererFrontendGeometryLod.cpp
@@ -341,7 +347,7 @@ target_link_libraries(VulkanSceneRenderer_renderer PUBLIC
     VulkanSceneRenderer_bim_ui_support
     VulkanSceneRenderer_ecs
 )
-target_link_libraries(VulkanSceneRenderer_renderer PRIVATE manifold::manifold)
+target_link_libraries(VulkanSceneRenderer_renderer PRIVATE manifold::manifold VulkanSceneRenderer_review_project)
 
 # Add subdirectories
 # CPU image decoding has no scene/UI dependency. Geometry image-source

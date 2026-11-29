@@ -862,6 +862,7 @@ SceneManager::PreparedMergeGeneration SceneManager::prepareMergeGeneration(
   candidate.sceneClipState_=sceneClipState_;
   candidate.sourcePath_=sourcePath_; // Secondary URI resolution never uses this path.
   candidate.renderSetupSourceFingerprint_ = renderSetupSourceFingerprint_;
+  candidate.projectSourceInventory_ = projectSourceInventory_;
   candidate.renderSetupSourceSceneCount_ = renderSetupSourceSceneCount_;
   candidate.renderSetupSourceNodeCount_ = renderSetupSourceNodeCount_;
   candidate.renderSetupSourceVariantCount_ = renderSetupSourceVariantCount_;
@@ -1249,6 +1250,7 @@ SceneManager::PreparedMergeGeneration SceneManager::prepareSubtreeCloneGeneratio
   candidate.gltfModel_=plan.evaluatedSource;candidate.exportSource_=plan.authoredSource;candidate.sourcePath_=sourcePath_;
   candidate.gaussianSplatAsset_ = gaussianSplatAsset_;
   candidate.renderSetupSourceFingerprint_ = renderSetupSourceFingerprint_;
+  candidate.projectSourceInventory_ = projectSourceInventory_;
   candidate.renderSetupSourceSceneCount_ = renderSetupSourceSceneCount_;
   candidate.renderSetupSourceNodeCount_ = renderSetupSourceNodeCount_;
   candidate.renderSetupSourceVariantCount_ = renderSetupSourceVariantCount_;
@@ -1373,6 +1375,7 @@ void SceneManager::exchangeMergeGeneration(PreparedMergeGeneration& prepared,con
   EXCHANGE_ASSET(importedMaterialNormalTexCoords_);
   swapSourceModel(exportSource_,other.exportSource_); EXCHANGE_ASSET(sourcePath_);
   EXCHANGE_ASSET(renderSetupSourceFingerprint_); EXCHANGE_ASSET(renderSetupSourceSceneCount_);
+  EXCHANGE_ASSET(projectSourceInventory_);
   EXCHANGE_ASSET(renderSetupSourceNodeCount_); EXCHANGE_ASSET(renderSetupSourceVariantCount_);
   EXCHANGE_ASSET(exportMaterialSources_); EXCHANGE_ASSET(exportMaterialTextureBindings_); EXCHANGE_ASSET(exportTextureIndices_);
   EXCHANGE_ASSET(vertices_); EXCHANGE_ASSET(indices_); EXCHANGE_ASSET(geometryRevision_); EXCHANGE_ASSET(materialRevision_);

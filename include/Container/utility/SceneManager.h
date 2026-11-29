@@ -670,6 +670,11 @@ class SceneManager {
   [[nodiscard]] const GltfSceneCatalog& sceneCatalog() const { return sceneCatalog_; }
   [[nodiscard]] size_t selectedScene() const { return selectedScene_; }
   [[nodiscard]] std::optional<container::renderer::RenderSetupSource> renderSetupSource() const;
+  // Source bytes of the current load, including external dependencies.
+  // Runtime merges/clones need a native export and reopen to become a source.
+  [[nodiscard]] const container::geometry::GltfSourceInventory* projectSourceInventory() const noexcept {
+    return mergedAssets_ ? nullptr : projectSourceInventory_.get();
+  }
   [[nodiscard]] const std::filesystem::path& loadedPrimarySourcePath() const noexcept { return sourcePath_; }
   [[nodiscard]] size_t renderSetupSourceNodeCount() const { return renderSetupSourceNodeCount_; }
   [[nodiscard]] size_t renderSetupSourceVariantCount() const { return renderSetupSourceVariantCount_; }
@@ -1202,6 +1207,7 @@ class SceneManager {
   std::vector<MaterialTextureSourceRequest> materialTextureSourceRequests_{};
   std::filesystem::path sourcePath_{};
   std::optional<container::util::ContentFingerprint> renderSetupSourceFingerprint_;
+  std::shared_ptr<const container::geometry::GltfSourceInventory> projectSourceInventory_;
   size_t renderSetupSourceSceneCount_{};
   size_t renderSetupSourceNodeCount_{};
   size_t renderSetupSourceVariantCount_{};

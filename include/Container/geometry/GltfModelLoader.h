@@ -12,6 +12,7 @@
 
 #include <string>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -25,6 +26,20 @@ namespace container::geometry {
 
 namespace gltf { struct GltfLinkedCompositionInfo; }
 
+struct GltfSourceDependency {
+  // Path relative to the primary source's directory. Includes any required
+  // relative traversal, so the original package layout can be relocated.
+  std::filesystem::path relativePath;
+  container::util::ContentFingerprint fingerprint;
+  bool operator==(const GltfSourceDependency &) const = default;
+};
+
+struct GltfSourceInventory {
+  container::util::ContentFingerprint primary;
+  std::vector<GltfSourceDependency> dependencies;
+  bool operator==(const GltfSourceInventory &) const = default;
+};
+
 struct GltfLoadResult {
   Model model;
   tinygltf::Model gltfModel;
@@ -35,6 +50,7 @@ struct GltfLoadResult {
   std::shared_ptr<const gltf::GltfLinkedCompositionInfo> linkedComposition;
   std::optional<container::util::ContentFingerprint> sourceFingerprint;
   std::shared_ptr<const container::scene::GaussianSplatAsset> gaussianSplats;
+  std::optional<GltfSourceInventory> sourceInventory;
 };
 
 namespace gltf {
@@ -69,6 +85,9 @@ struct LoadOptions {
   std::stop_token stop;
   // Identify the exact primary file read by the parser before source rewriting.
   bool fingerprintPrimarySource{false};
+  // Retain the exact successfully imported primary and external file bytes'
+  // fingerprints, with locations relative to the primary source.
+  bool inventorySourceFiles{false};
 };
 
 // Capability policy for consumers of static mesh primitives without materials

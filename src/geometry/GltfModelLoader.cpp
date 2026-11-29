@@ -1544,13 +1544,54 @@ void discardOpacityMicromapMetadata(nlohmann::json& document) {
   }
 }
 
+class GltfInventoryBuilder {
+public:
+  explicit GltfInventoryBuilder(const std::filesystem::path &source)
+      : directory_(std::filesystem::weakly_canonical(
+            std::filesystem::absolute(source).parent_path())) {}
+
+  void observe(const std::filesystem::path &file, std::span<const unsigned char> bytes,
+               std::stop_token stop) {
+    std::error_code error;
+    // Linked glTF and external IES readers already resolve real OS paths.
+    // Normalize ordinary reads the same way so Windows path casing or
+    // directory aliases do not turn a sibling into a spurious outside path.
+    const auto path = std::filesystem::canonical(file, error);
+    const auto relative = path.lexically_relative(directory_);
+    if (error || relative.empty()) {
+      portable_ = false;
+      return;
+    }
+    auto fingerprint = container::util::FingerprintContent(bytes, stop);
+    const auto [existing, inserted] = files_.try_emplace(relative, std::move(fingerprint));
+    if (!inserted && existing->second != fingerprint)
+      throw std::runtime_error("glTF dependency changed during the import");
+  }
+
+  [[nodiscard]] std::optional<GltfSourceInventory> finish(
+      const container::util::ContentFingerprint &primary) && {
+    if (!portable_) return std::nullopt;
+    GltfSourceInventory result{.primary = primary};
+    result.dependencies.reserve(files_.size());
+    for (auto &[path, fingerprint] : files_)
+      result.dependencies.push_back({path, std::move(fingerprint)});
+    return result;
+  }
+
+private:
+  std::filesystem::path directory_;
+  std::map<std::filesystem::path, container::util::ContentFingerprint> files_;
+  bool portable_{true};
+};
+
 tinygltf::Model loadGltfModel(const std::string& path,
                              const LoadOptions& options = {},
                              std::vector<CapabilityDiagnostic>* diagnostics = nullptr,
                              const GltfLinkedReadContext* linkedContext = nullptr,
                              GltfLinkedManifest* linkedManifest = nullptr,
                              uintmax_t* linkedBudget = nullptr,
-                             std::optional<container::util::ContentFingerprint>* fingerprint = nullptr) {
+                             std::optional<container::util::ContentFingerprint>* fingerprint = nullptr,
+                             GltfInventoryBuilder* inventory = nullptr) {
   const auto& stop = options.stop;
   checkModelImportCancellation(stop);
   tinygltf::TinyGLTF loader;
@@ -1673,6 +1714,10 @@ tinygltf::Model loadGltfModel(const std::string& path,
             return false;
           }
           remainingBytes -= bytes;
+          // Synthetic placeholders are returned above and data URIs never
+          // enter this callback. Only physical file payloads become witnesses.
+          if (inventory && (sourceRead || (linkedRead && linkedRead->child)))
+            inventory->observe(filePath, *output, stop);
           auto* linkedComposition = linkedContext ? linkedContext->composition : nullptr;
           if (sourceRead && linkedRead && linkedComposition && !linkedComposition->source.empty())
             linkedRead->observe(filePath, *output);
@@ -1942,8 +1987,13 @@ tinygltf::Model loadGltfModel(const std::string& path,
     (void)ParseMeshGpuInstancing(model, options.instancing, stop);
     (void)ParseGltfNodeFlags(model);
     const bool iesRequired = std::ranges::find(model.extensionsRequired, kGltfIesExtension) != model.extensionsRequired.end();
+    const GltfIesFileObserver observeIes = inventory ? GltfIesFileObserver{
+        [&](const std::filesystem::path& file, std::string_view bytes) {
+          inventory->observe(file,
+              {reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()}, stop);
+        }} : GltfIesFileObserver{};
     for (const auto& message : PrepareGltfIesProfiles(model, std::filesystem::u8path(path).parent_path(),
-             !options.requireSelfContained && !linkedRead, remainingBytes)) {
+             !options.requireSelfContained && !linkedRead, remainingBytes, observeIes)) {
       if (iesRequired) throw std::invalid_argument(message);
       CapabilityDiagnostic diagnostic{CapabilitySeverity::Warning, "unsupported_ies_profile", path, message};
       std::clog << formatCapabilityDiagnostic(diagnostic) << std::endl;
@@ -2041,12 +2091,13 @@ void discardOpacityMicromapMetadata(tinygltf::Model& model) {
 tinygltf::Model loadGltfComposition(const std::string& path, const LoadOptions& options,
                                   std::vector<CapabilityDiagnostic>* diagnostics = nullptr,
                                   GltfLinkedCompositionInfo* composition = nullptr,
-                                  std::optional<container::util::ContentFingerprint>* fingerprint = nullptr) {
+                                  std::optional<container::util::ContentFingerprint>* fingerprint = nullptr,
+                                  GltfInventoryBuilder* inventory = nullptr) {
   checkModelImportCancellation(options.stop);
   if (options.requireSelfContained && options.enableLinkedAssets)
     throw gltfError("glTF asset '" + path + "'", "self-contained loading cannot enable linked assets");
   if (!options.enableLinkedAssets)
-    return loadGltfModel(path, options, diagnostics, nullptr, nullptr, nullptr, fingerprint);
+    return loadGltfModel(path, options, diagnostics, nullptr, nullptr, nullptr, fingerprint, inventory);
   uintmax_t remaining = std::min<uintmax_t>(options.maxInputBytes, 512ull * 1024 * 1024);
   const auto reader = [&](const GltfLinkedReadContext& context) {
     if (context.child && !remaining)
@@ -2058,7 +2109,7 @@ tinygltf::Model loadGltfComposition(const std::string& path, const LoadOptions& 
     result.binary = isBinaryGltf(documentPath);
     result.model = loadGltfModel(documentPath, options,
         diagnostics ? &documentDiagnostics : nullptr, &context, &result.manifest, &remaining,
-        context.child ? nullptr : fingerprint);
+        context.child ? nullptr : fingerprint, inventory);
     if (diagnostics)
       diagnostics->insert(diagnostics->end(), std::make_move_iterator(documentDiagnostics.begin()),
                           std::make_move_iterator(documentDiagnostics.end()));
@@ -2124,8 +2175,11 @@ GltfLoadResult LoadModelWithSource(const std::string& path,
   std::vector<CapabilityDiagnostic> diagnostics;
   auto linked = options.enableLinkedAssets ? std::make_shared<GltfLinkedCompositionInfo>() : nullptr;
   std::optional<container::util::ContentFingerprint> fingerprint;
+  std::optional<GltfInventoryBuilder> inventory;
+  if (options.inventorySourceFiles) inventory.emplace(filePath);
   auto gltfModel = loadGltfComposition(path, options, &diagnostics, linked.get(),
-                                      options.fingerprintPrimarySource ? &fingerprint : nullptr);
+      options.fingerprintPrimarySource || inventory ? &fingerprint : nullptr,
+      inventory ? &*inventory : nullptr);
   try {
     checkModelImportCancellation(options.stop);
     std::shared_ptr<const GaussianSplatAsset> splats;
@@ -2171,7 +2225,8 @@ GltfLoadResult LoadModelWithSource(const std::string& path,
                           std::move(gltfModel), std::move(diagnostics)};
     result.opacityMicromaps = std::move(micromaps);
     if (linked && !linked->placements.empty()) result.linkedComposition = std::move(linked);
-    result.sourceFingerprint = std::move(fingerprint);
+    if (inventory && fingerprint) result.sourceInventory = std::move(*inventory).finish(*fingerprint);
+    if (options.fingerprintPrimarySource) result.sourceFingerprint = std::move(fingerprint);
     result.gaussianSplats = std::move(splats);
     const bool hasMorphs = std::ranges::any_of(result.gltfModel.meshes, [](const auto& mesh) {
       return std::ranges::any_of(mesh.primitives, [](const auto& primitive) {

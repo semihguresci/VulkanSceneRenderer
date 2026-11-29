@@ -95,6 +95,7 @@ struct SceneNodeAuthoringRequest;
 struct LightReceiverEditRequest;
 enum class SurfaceSelectionAction;
 }
+namespace container::util { struct ReviewProjectSource; }
 namespace container::asl { class PoseReplayScene; }
 namespace container::geometry {
 struct GltfLoadResult;
@@ -283,6 +284,9 @@ private:
   void updateOpenVdbSequence();
   struct ModelLoadState;
   std::unique_ptr<ModelLoadState> modelLoad_;
+  struct ReviewProjectSession;
+  struct PreparedReviewProjectSource;
+  std::shared_ptr<ReviewProjectSession> reviewProject_;
   struct SceneMergeHistory;
   struct SceneMergeBudget;
   std::shared_ptr<SceneMergeBudget> mergeBudget_;
@@ -1284,6 +1288,19 @@ private:
   void applyCaptureBimSunHours(const container::temporal::CaptureBimSunHours&);
   void appendBimSunHoursTelemetry(nlohmann::json&) const;
   void processRenderSetupUi();
+  void processReviewProjectUi();
+  void openReviewProject(const std::filesystem::path& path);
+  void saveReviewProject(const std::filesystem::path& path);
+  void restoreReviewProjectView();
+  void publishReviewProjectUi();
+  void appendReviewProjectTelemetry(nlohmann::json&) const;
+  [[nodiscard]] PreparedReviewProjectSource prepareReviewProjectSource(
+      const container::util::ReviewProjectSource& source, const std::filesystem::path& candidate) const;
+  [[nodiscard]] container::util::ReviewProjectSource captureReviewProjectSource(bool bim) const;
+  void installReviewPrimarySource(PreparedReviewProjectSource* candidate);
+  void installReviewBimSource(PreparedReviewProjectSource& candidate);
+  bool replaceSceneModel(const std::string& path, float importScale,
+                         container::geometry::GltfLoadResult* projectPrimary);
   void publishRenderSetupUi();
   void handleRenderSetup(const container::ui::RenderSetupRequest&);
   void applyCaptureRenderSetup(const container::temporal::CaptureRenderSetup&);

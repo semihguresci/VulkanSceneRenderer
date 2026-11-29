@@ -277,6 +277,44 @@ struct ModelLoadRequest {
   std::optional<ModelMergeRequest> merge{};
 };
 
+enum class ReviewProjectCommand { Open, Save, InspectRelink, ConfirmRelink, CancelRelink, AttachAnnotation };
+
+struct ReviewProjectRequest {
+  ReviewProjectCommand command{ReviewProjectCommand::Open};
+  std::string path;
+  std::string sourceKey;
+};
+
+enum class ReviewProjectSourceStatus { Ready, Missing, Changed, Unsupported, Failed, Pending };
+
+struct ReviewProjectSourceRow {
+  std::string key;
+  std::string label;
+  std::string path;
+  ReviewProjectSourceStatus status{ReviewProjectSourceStatus::Pending};
+  std::string diagnostic;
+};
+
+enum class ReviewProjectRelinkMatch { Identical, Changed, Invalid };
+
+struct ReviewProjectRelinkUiState {
+  std::string sourceKey;
+  std::string replacementPath;
+  ReviewProjectRelinkMatch match{ReviewProjectRelinkMatch::Invalid};
+  std::string diagnostic;
+};
+
+struct ReviewProjectUiState {
+  std::string path;
+  bool busy{};
+  bool canSave{};
+  std::string diagnostic;
+  std::vector<ReviewProjectSourceRow> sources;
+  std::optional<ReviewProjectRelinkUiState> pendingRelink;
+  std::vector<std::string> unresolvedReferences;
+  std::vector<std::string> annotationReferences;
+};
+
 enum class SceneNodeAuthoringAction { Rename, CreateEmpty, DeleteSubtree, DuplicateSubtree, MakeEditable };
 
 struct SceneNodeAuthoringRequest {
@@ -984,6 +1022,10 @@ public:
   [[nodiscard]] std::optional<std::string> consumeLinkedSceneSaveRequest() {
     return std::exchange(linkedSceneSaveRequest_, std::nullopt);
   }
+  void setReviewProjectUiState(ReviewProjectUiState state);
+  [[nodiscard]] std::optional<ReviewProjectRequest> consumeReviewProjectRequest() {
+    return std::exchange(reviewProjectRequest_, std::nullopt);
+  }
   void setRenderSetupState(RenderSetupUiState state);
   [[nodiscard]] std::optional<RenderSetupRequest> consumeRenderSetupRequest() {
     return std::exchange(renderSetupRequest_, std::nullopt);
@@ -1623,6 +1665,16 @@ private:
   MaterialVariantControls gltfSceneControls_{};
   std::optional<std::string> sceneSaveRequest_{};
   std::optional<std::string> linkedSceneSaveRequest_{};
+  ReviewProjectUiState reviewProjectUiState_{};
+  std::optional<ReviewProjectRequest> reviewProjectRequest_{};
+  std::optional<ReviewProjectCommand> reviewProjectFileDialog_{};
+  bool reviewProjectFileDialogRequested_{};
+  std::string reviewProjectFilePathInput_, reviewProjectFileError_;
+  bool reviewProjectSourcesVisible_{}, reviewProjectSourcesFocus_{};
+  std::string selectedReviewProjectSource_;
+  bool reviewProjectRelinkDialogRequested_{};
+  std::string reviewProjectRelinkKey_, reviewProjectRelinkPathInput_, reviewProjectRelinkError_;
+  std::optional<std::string> reviewProjectRelinkInspectedInput_{};
   RenderSetupUiState renderSetupState_{};
   std::optional<RenderSetupRequest> renderSetupRequest_{};
   std::string renderSetupNameInput_{};
@@ -1800,6 +1852,11 @@ private:
   struct BcfArchiveMergePanel;
   void openBcfArchiveMerge();
   void drawBcfArchiveMerge();
+  void openReviewProjectFileDialog(ReviewProjectCommand command);
+  void drawReviewProjectFileDialog();
+  void openReviewProjectSources();
+  void drawReviewProjectSources(const GuiPanelBounds &workArea);
+  void drawReviewProjectRelinkDialog();
 
   void applyBimElevationDisplayIntent();
   void initializeVulkanBackend(RenderingPassHandle renderPass, uint32_t imageCount);

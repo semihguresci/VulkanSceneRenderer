@@ -31,7 +31,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-enum class PickerMode { OpenModel, SelectFolder, OpenBcfArchive };
+enum class PickerMode { OpenModel, SelectFolder, OpenBcfArchive, OpenReviewProject, SaveReviewProject };
 
 constexpr std::array<std::string_view, 11> modelExtensions{
     ".gltf", ".glb", ".ply", ".ifc", ".ifcx", ".bim",
@@ -87,28 +87,37 @@ void releasePickerInterface(Interface* instance) { instance->Release(); }
 
 std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   const PickerApartment apartment;
-  IFileOpenDialog* rawDialog = nullptr;
-  checkPickerResult(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+  const bool saving = mode == PickerMode::SaveReviewProject;
+  const bool project = saving || mode == PickerMode::OpenReviewProject;
+  IFileDialog* rawDialog = nullptr;
+  checkPickerResult(CoCreateInstance(saving ? CLSID_FileSaveDialog : CLSID_FileOpenDialog,
+                                     nullptr, CLSCTX_INPROC_SERVER,
                                      IID_PPV_ARGS(&rawDialog)), "Create the Windows file picker");
-  const std::unique_ptr<IFileOpenDialog, decltype(&releasePickerInterface<IFileOpenDialog>)>
-      dialog(rawDialog, releasePickerInterface<IFileOpenDialog>);
+  const std::unique_ptr<IFileDialog, decltype(&releasePickerInterface<IFileDialog>)>
+      dialog(rawDialog, releasePickerInterface<IFileDialog>);
 
   const bool folder = mode == PickerMode::SelectFolder;
   const bool bcf = mode == PickerMode::OpenBcfArchive;
   FILEOPENDIALOGOPTIONS options{};
   checkPickerResult(dialog->GetOptions(&options), "Read file picker options");
   options |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
-  options |= folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST;
+  options |= folder ? FOS_PICKFOLDERS : saving ? FOS_OVERWRITEPROMPT | FOS_STRICTFILETYPES : FOS_FILEMUSTEXIST;
   checkPickerResult(dialog->SetOptions(options), "Configure file picker options");
-  const auto title = folder ? L"Choose a model folder"
-                           : bcf ? L"Open BCF review archive" : L"Open model";
+  const auto title = folder ? L"Choose a model folder" : bcf ? L"Open BCF review archive" :
+      saving ? L"Save Project As" : project ? L"Open Project" : L"Open model";
   checkPickerResult(dialog->SetTitle(title),
                     "Set the file picker title");
   if (!folder) {
-    const auto pattern = bcf ? std::string("*.bcfzip;*.bcf") : modelFilter(';');
+    const auto pattern = bcf ? std::string("*.bcfzip;*.bcf") : project
+        ? std::string("*") + kReviewProjectExtension : modelFilter(';');
     const std::wstring widePattern(pattern.begin(), pattern.end());
-    const COMDLG_FILTERSPEC filter{bcf ? L"BCF archives" : L"Scene models", widePattern.c_str()};
+    const COMDLG_FILTERSPEC filter{bcf ? L"BCF archives" : project ? L"Review projects" : L"Scene models",
+                                 widePattern.c_str()};
     checkPickerResult(dialog->SetFileTypes(1, &filter), "Set file picker filter");
+    if (saving) {
+      const auto extension = widePattern.substr(2);
+      checkPickerResult(dialog->SetDefaultExtension(extension.c_str()), "Set the project file extension");
+    }
   }
 
   const HRESULT shown = dialog->Show(owner ? glfwGetWin32Window(owner) : nullptr);
@@ -156,12 +165,22 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   std::string selector = "--file-selection";
   const bool folder = mode == PickerMode::SelectFolder;
   const bool bcf = mode == PickerMode::OpenBcfArchive;
-  std::string title = folder ? "--title=Choose a model folder"
-                            : bcf ? "--title=Open BCF review archive" : "--title=Open model";
+  const bool saving = mode == PickerMode::SaveReviewProject;
+  const bool project = saving || mode == PickerMode::OpenReviewProject;
+  std::string title = folder ? "--title=Choose a model folder" : bcf ? "--title=Open BCF review archive" :
+      saving ? "--title=Save Project As" : project ? "--title=Open Project" : "--title=Open model";
   std::string option = folder ? "--directory"
       : bcf ? "--file-filter=BCF archives | *.bcfzip *.bcf"
+      : project ? std::string("--file-filter=Review projects | *") + kReviewProjectExtension
             : "--file-filter=Scene models | " + modelFilter(' ');
-  std::array argv{name.data(), selector.data(), title.data(), option.data(), static_cast<char*>(nullptr)};
+  char save[] = "--save";
+  char overwrite[] = "--confirm-overwrite";
+  std::vector argv{name.data(), selector.data(), title.data(), option.data()};
+  if (saving) {
+    argv.push_back(save);
+    argv.push_back(overwrite);
+  }
+  argv.push_back(nullptr);
 
   posix_spawn_file_actions_t actions;
   int error = posix_spawn_file_actions_init(&actions);
@@ -252,12 +271,34 @@ std::optional<fs::path> PickNativeModelPath(GLFWwindow* owner, NativeModelPicker
 std::optional<fs::path> PickNativeBcfArchivePath(GLFWwindow* owner) {
   auto path = pickDialog(owner, PickerMode::OpenBcfArchive);
   if (!path) return std::nullopt;
-  auto extension = container::util::pathToUtf8(path->extension());
+  if (!IsBcfArchivePath(*path) || !fs::is_regular_file(*path))
+    throw std::invalid_argument("Choose an existing BCF review archive");
+  return path;
+}
+
+bool IsBcfArchivePath(const fs::path& path) {
+  auto extension = container::util::pathToUtf8(path.extension());
   for (char& ch : extension) {
     if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
   }
-  if ((extension != ".bcfzip" && extension != ".bcf") || !fs::is_regular_file(*path))
-    throw std::invalid_argument("Choose an existing BCF review archive");
+  return extension == ".bcfzip" || extension == ".bcf";
+}
+
+bool IsReviewProjectPath(const fs::path& path) {
+  auto extension = container::util::pathToUtf8(path.extension());
+  for (char& ch : extension) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  return extension == kReviewProjectExtension;
+}
+
+std::optional<fs::path> PickNativeReviewProjectPath(GLFWwindow* owner, NativeReviewProjectPickerMode mode) {
+  const bool saving = mode == NativeReviewProjectPickerMode::Save;
+  auto path = pickDialog(owner, saving ? PickerMode::SaveReviewProject : PickerMode::OpenReviewProject);
+  if (!path) return std::nullopt;
+  if (saving && path->extension().empty()) *path += kReviewProjectExtension;
+  if (!IsReviewProjectPath(*path) || (!saving && !fs::is_regular_file(*path)))
+    throw std::invalid_argument(saving ? "Choose a .vsrproject destination" : "Choose an existing .vsrproject file");
   return path;
 }
 

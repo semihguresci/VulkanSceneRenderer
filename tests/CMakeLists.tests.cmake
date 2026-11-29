@@ -555,6 +555,11 @@ add_custom_test(persistent_pipeline_cache_tests
     VulkanSceneRenderer_fingerprint Threads::Threads)
 set_tests_properties(persistent_pipeline_cache_tests PROPERTIES LABELS "cpu;vulkan")
 
+add_custom_test(review_project_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/review_project_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_review_project)
+set_tests_properties(review_project_tests PROPERTIES LABELS "cpu;editor;project")
+
 add_custom_test(geometry_upload_plan_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/geometry_upload_plan_tests.cpp "" ${TEST_RESULTS_DIR}
     Dep_VulkanCore)

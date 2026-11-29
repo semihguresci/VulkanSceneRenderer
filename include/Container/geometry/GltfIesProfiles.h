@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -37,8 +38,10 @@ struct GltfIesBinding {
 
 [[nodiscard]] IesProfile ParseIesProfile(std::string_view text);
 [[nodiscard]] GltfIesBinding ParseGltfIesBinding(const tinygltf::Value& value, size_t profileCount);
+using GltfIesFileObserver = std::function<void(const std::filesystem::path&, std::string_view)>;
 [[nodiscard]] std::vector<std::string> PrepareGltfIesProfiles(tinygltf::Model& model,
-    const std::filesystem::path& directory, bool allowExternal, uintmax_t& remainingInputBytes);
+    const std::filesystem::path& directory, bool allowExternal, uintmax_t& remainingInputBytes,
+    const GltfIesFileObserver& observeFile = {});
 [[nodiscard]] const std::string* GltfIesEmbeddedProfileUri(const tinygltf::Model& model, size_t index);
 [[nodiscard]] std::string DecodeGltfIesProfileUri(std::string_view uri);
 

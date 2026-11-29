@@ -129,7 +129,8 @@ double number(const Value& value, double limit, std::string_view label) {
 }
 
 std::string readExternalProfile(std::string_view uri, const std::filesystem::path& directory,
-    bool allowExternal, uintmax_t& remainingInputBytes) {
+    bool allowExternal, uintmax_t& remainingInputBytes,
+    std::optional<std::filesystem::path>& loadedFile) {
   if (!allowExternal) fail("External IES files are disabled for embedded-only import");
   if (uri.empty() || uri.size() > 4096 || uri.contains('\0') || uri.find_first_of(":\\?#") != std::string_view::npos)
     fail("IES URI must name a relative local file");
@@ -162,11 +163,13 @@ std::string readExternalProfile(std::string_view uri, const std::filesystem::pat
   std::string text(static_cast<size_t>(size), '\0');
   if (!stream.read(text.data(), static_cast<std::streamsize>(text.size())) || stream.peek() != EOF || stream.bad())
     fail("Could not read the complete IES file");
+  loadedFile = path;
   return text;
 }
 
 std::string readGltfProfile(const tinygltf::Model& model, const Value& entry,
-    const std::filesystem::path& directory, bool allowExternal, uintmax_t& remainingInputBytes) {
+    const std::filesystem::path& directory, bool allowExternal, uintmax_t& remainingInputBytes,
+    std::optional<std::filesystem::path>& loadedFile) {
   const auto* uri = field(entry, "uri");
   const auto* view = field(entry, "bufferView");
   if (bool(uri) == bool(view)) fail("IES profile requires exactly one URI or buffer view");
@@ -174,7 +177,7 @@ std::string readGltfProfile(const tinygltf::Model& model, const Value& entry,
     if (!uri->IsString()) fail("IES URI must be a string");
     const auto& path = uri->Get<std::string>();
     return path.starts_with("data:") ? DecodeGltfIesProfileUri(path) :
-        readExternalProfile(path, directory, allowExternal, remainingInputBytes);
+        readExternalProfile(path, directory, allowExternal, remainingInputBytes, loadedFile);
   }
   const auto* mime = field(entry, "mimeType");
   if (!mime || !mime->IsString() || mime->Get<std::string>() != kIesMimeType)
@@ -327,7 +330,8 @@ const std::string* GltfIesEmbeddedProfileUri(const tinygltf::Model& model, size_
 }
 
 std::vector<std::string> PrepareGltfIesProfiles(tinygltf::Model& model,
-    const std::filesystem::path& directory, bool allowExternal, uintmax_t& remainingInputBytes) {
+    const std::filesystem::path& directory, bool allowExternal, uintmax_t& remainingInputBytes,
+    const GltfIesFileObserver& observeFile) {
   std::vector<std::string> diagnostics;
   const auto root = model.extensions.find(kGltfIesExtension);
   const auto* lights = root == model.extensions.end() ? nullptr : field(root->second, "lights");
@@ -341,8 +345,10 @@ std::vector<std::string> PrepareGltfIesProfiles(tinygltf::Model& model,
   size_t total = 0;
   for (size_t i = 0; i < count; ++i) {
     auto entry = lights->Get(static_cast<int>(i));
+    std::optional<std::filesystem::path> loadedFile;
+    std::string text;
     try {
-      const auto text = readGltfProfile(model, entry, directory, allowExternal, remainingInputBytes);
+      text = readGltfProfile(model, entry, directory, allowExternal, remainingInputBytes, loadedFile);
       if (text.size() > kMaxCombinedProfileBytes - total) fail("IES profile table exceeds the combined byte budget");
       (void)ParseIesProfile(text);
       total += text.size();
@@ -355,6 +361,8 @@ std::vector<std::string> PrepareGltfIesProfiles(tinygltf::Model& model,
     } catch (const std::exception& error) {
       diagnostics.push_back("EXT_lights_ies profile " + std::to_string(i) + ": " + error.what());
     }
+    if (observeFile && loadedFile && profileMap[i] >= 0)
+      observeFile(*loadedFile, text);
   }
   for (size_t i = 0; i < model.nodes.size(); ++i) {
     auto& node = model.nodes[i];

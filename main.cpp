@@ -233,6 +233,8 @@ void printCommandLineHelp() {
   std::println(R"(Usage: VulkanSceneRenderer [model] [options]
   --model PATH                  glTF model or auxiliary BIM/IFC/USD/VDB model
   --bim-model PATH              Additional BIM/IFC/USD/VDB model
+  --review-project PATH         Open a saved review project
+  --save-review-project PATH    Save the initial review to a project file
   --import-scale F              Model import scale
   --bim-import-scale F          Auxiliary model import scale
   --geometry-lod-error F        Maximum raster geometry LOD error in display pixels (0 disables)
@@ -946,6 +948,14 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
   };
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i] ? std::string_view(argv[i]) : "";
+    if (arg == "--review-project") {
+      config.reviewProjectPath = std::string(requireValue(argc, argv, i, arg));
+      continue;
+    }
+    if (arg == "--save-review-project") {
+      config.saveReviewProjectPath = std::string(requireValue(argc, argv, i, arg));
+      continue;
+    }
     if (parseRasterEffectsOption(arg, i)) continue;
     if (parseExtendedPreviewOption(arg,i))continue;
     if (parseVolumeOption(arg, i)) continue;
@@ -1581,6 +1591,11 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       config.vdbAdditionalVolumePaths.size() + (!config.vdbSequenceDirectory.empty() ? 1u : 0u);
   if (vdbSourceCount > 4)
     throw std::invalid_argument("at most four OpenVDB volumes, including a sequence, are supported");
+  if (!config.reviewProjectPath.empty()) {
+    if (positionalModelConsumed || explicitBimModel || vdbSourceCount != 0)
+      throw std::invalid_argument("--review-project supplies the source models for the review");
+    config.modelPath.clear();
+  }
   if (vdbSourceCount && !positionalModelConsumed && !explicitBimModel)
     config.modelPath.clear();
   if (!explicitBimModel && isAuxiliaryRenderModelPath(config.modelPath)) {
