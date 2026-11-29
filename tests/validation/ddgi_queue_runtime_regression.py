@@ -9,8 +9,6 @@ import statistics
 import subprocess
 import sys
 
-os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
-import cv2
 import numpy as np
 from PIL import Image
 
@@ -87,6 +85,12 @@ def make_inputs(output):
 
 
 def read_sample(image, expected_size, technique, revision, source="raster-scene-composite"):
+    os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
+    try:
+        import cv2
+    except ImportError as error:
+        raise ValueError("DDGI queue EXR validation requires OpenCV with OpenEXR support") from error
+
     metadata_path = Path(str(image) + ".capture.json")
     telemetry_path = image.with_suffix(".telemetry.json")
     metadata = json.loads(metadata_path.read_bytes())
@@ -99,8 +103,13 @@ def read_sample(image, expected_size, technique, revision, source="raster-scene-
     require(metadata["source"] == source and metadata["colorSpace"] == "linear-sRGB" and
             not any(metadata[key] for key in ("includesUi", "exposureApplied", "toneMappingApplied")),
             f"Capture did not use raw viewport radiance: {image.name}")
-    rgb = cv2.imdecode(np.frombuffer(image.read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED)
-    require(rgb is not None and rgb.shape == (height, width, 3) and rgb.dtype == np.float32 and
+    try:
+        rgb = cv2.imdecode(np.frombuffer(image.read_bytes(), np.uint8), cv2.IMREAD_UNCHANGED)
+    except cv2.error as error:
+        raise ValueError(f"Could not decode {image.name} with OpenCV. Check OpenEXR support and "
+                         "OPENCV_IO_ENABLE_OPENEXR=1.") from error
+    require(rgb is not None, f"Could not decode {image.name} with OpenCV's OpenEXR reader")
+    require(rgb.shape == (height, width, 3) and rgb.dtype == np.float32 and
             np.isfinite(rgb).all(), f"Invalid EXR pixels in {image.name}")
     region = rgb[height//3:2*height//3, width//3:2*width//3, ::-1]
     return state, region.mean(axis=(0, 1), dtype=np.float64).tolist(), {

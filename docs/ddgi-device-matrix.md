@@ -6,6 +6,9 @@ ray-scene, and the raster lighting recorders in the same build directory. The
 runner reports missing registrations or missing test binaries as failures.
 Use Python 3.10 or newer with NumPy and Pillow, CTest, and a Vulkan SDK with
 `vulkaninfo`, `spirv-val`, and Khronos validation.
+Native correctness on devices with active DDGI also uses OpenCV with OpenEXR
+support to read the queue lifecycle captures. The CPU and Release timing
+modes can run without OpenCV.
 
 On Developer PowerShell, for a Ninja Release build, run this from the
 repository root.
