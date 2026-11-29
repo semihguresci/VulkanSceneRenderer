@@ -404,5 +404,6 @@ void compositeFog(uint3 id : SV_DispatchThreadID)
         node.color.rgb = fog.viewport.z == kFogFroxels ? FroxelGridColor(uv, nodeDepth) :
             FoggedColor(node.color.rgb, nodeDepth, ray.distancePerViewDepth, columns, columns.weights);
         oitNodes[index].color = node.color;
+        oitNodes[index].fogSortRank = i + 1u;
     }
 }

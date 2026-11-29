@@ -30,7 +30,7 @@ struct OitNode {
   alignas(4)  float     depth{0.0f};
   alignas(4)  uint32_t  next{~0u};
   alignas(4)  uint32_t  flags{0u};
-  alignas(4)  uint32_t  padding{0u};
+  alignas(4)  uint32_t  fogSortRank{0u};
 };
 
 // Uniform uploaded per-frame for the OIT resolve pass.
@@ -47,7 +47,7 @@ static_assert(offsetof(OitNode, color) == 0, "OitNode.color offset");
 static_assert(offsetof(OitNode, depth) == 16, "OitNode.depth offset");
 static_assert(offsetof(OitNode, next) == 20, "OitNode.next offset");
 static_assert(offsetof(OitNode, flags) == 24, "OitNode.flags offset");
-static_assert(offsetof(OitNode, padding) == 28, "OitNode.padding offset");
+static_assert(offsetof(OitNode, fogSortRank) == 28, "OitNode.fogSortRank offset");
 static_assert(sizeof(OitMetadata) == 16,
               "OitMetadata must match shaders/oit_common.slang OitMetadataBuffer.");
 static_assert(offsetof(OitMetadata, nodeCapacity) == 0,
