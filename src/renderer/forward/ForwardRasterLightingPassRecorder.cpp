@@ -897,7 +897,8 @@ bool recordForwardRasterPostReflectionLightingPassCommands(
 
 bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
                                              const FrameRecordParams& p,
-                                             bool oitActive) {
+                                             bool oitActive,
+                                             bool deferTransparency) {
   if (commandBuffer == VK_NULL_HANDLE ||
       !checkForwardRasterLightingPassReadiness(p).ready) {
     return false;
@@ -926,6 +927,8 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
   const bool fullWireframe = p.debug.fullWireframe();
   if (!fullWireframe)
     recordForwardOpaqueAndSky(commandBuffer, p, debugOverlay);
+  if (deferTransparency)
+    return recordRenderPassEndCommands(commandBuffer);
   if (recordOit && multisample)
     recordForwardMultisampleTransparency(commandBuffer, p, framebuffer->extent, debugOverlay, false);
   (void)recordRenderPassEndCommands(commandBuffer);

@@ -11275,6 +11275,18 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
       subs_.guiManager->setRayShadowSupport(true, std::move(status));
     }
   }
+  if (p.runtime.activeTechnique == RenderTechniqueId::ForwardRaster ||
+      p.runtime.activeTechnique == RenderTechniqueId::DeferredRaster) {
+    auto& frameResources = *subs_.frameResourceManager;
+    const bool refraction = p.debug.displayMode == static_cast<uint32_t>(container::ui::GBufferViewMode::Lit) &&
+        rasterFrameAllowsOit(p) && screenReflectionDebugView(p.debug.screenReflections) == 0u &&
+        (hasTransparentDrawCommands(p) || hasBimTransparentGeometry(p)) &&
+        subs_.sceneManager->hasTransmittingMaterials();
+    p.runtime.sceneRefraction = {
+        .colorSnapshot = frameResources.prepareSceneRefraction(imageIndex, refraction,
+                                                               refraction && usesMultisampleOit(p)),
+        .availability = frameResources.frame(imageIndex)->sceneRefractionAvailability.buffer};
+  }
   return p;
 }
 

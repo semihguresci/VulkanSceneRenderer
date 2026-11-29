@@ -41,6 +41,11 @@ struct FrameResources {
   VkImageView     depthSamplingViewMsaa{VK_NULL_HANDLE};
   AttachmentImage sceneColor{};
   AttachmentImage sceneColorMsaa{};
+  AttachmentImage sceneRefractionColor{};
+  container::gpu::AllocatedBuffer sceneRefractionAvailability{};
+  bool sceneRefractionSnapshotBound{false};
+  bool sceneRefractionDepthBound{false};
+  bool sceneRefractionAllocationFailed{false};
   AttachmentImage bimSelectionStroke{};
   AttachmentImage
       temporalMotion{}; // signed UV, expected previous depth, validity

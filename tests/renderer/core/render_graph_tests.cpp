@@ -39,14 +39,13 @@ RenderPassReadiness notNeeded() {
   return readiness;
 }
 
-std::vector<RenderPassId> execute(RenderGraph &graph) {
+std::vector<RenderPassId> execute(RenderGraph &graph, const FrameRecordParams& params = {}) {
   std::vector<RenderPassId> recorded;
   for (const auto &pass : graph.passes()) {
     const RenderPassId id = pass.id;
     graph.setPassRecord(id, recordPass(recorded, id));
   }
 
-  FrameRecordParams params{};
   graph.execute(VK_NULL_HANDLE, params);
   return recorded;
 }
@@ -1166,7 +1165,10 @@ TEST(RenderGraphTests, PresentationOverlaysAndOpenVdbFollowScreenReflections) {
                 noopRecord());
   graph.addPass(RenderPassId::OpenVdbVolume, noopRecord());
   graph.addPass(RenderPassId::VolumetricFogPrepare, {RenderPassId::Lighting}, noopRecord());
-  graph.addPass(RenderPassId::BimReflectionDisplayOverlays, {RenderPassId::ScreenReflections}, noopRecord());
+  graph.addPass(RenderPassId::BimReflectionDisplayOverlays,
+                {RenderPassId::ScreenReflections, RenderPassId::SceneRefractionSnapshot}, noopRecord());
+  graph.addPass(RenderPassId::SceneRefractionSnapshot,
+                {RenderPassId::Lighting, RenderPassId::ScreenReflections}, noopRecord());
   graph.addPass(RenderPassId::ScreenReflections, {RenderPassId::Lighting},
                 noopRecord());
   graph.addPass(RenderPassId::Lighting, {}, noopRecord());
@@ -1177,6 +1179,8 @@ TEST(RenderGraphTests, PresentationOverlaysAndOpenVdbFollowScreenReflections) {
   ASSERT_TRUE(graph.setPassResourceAccess(RenderPassId::ScreenReflections,
                                           {RenderResourceId::SceneColor}, {},
                                           {RenderResourceId::SceneColor}));
+  ASSERT_TRUE(graph.setPassResourceAccess(RenderPassId::SceneRefractionSnapshot,
+                                          {RenderResourceId::SceneColor}, {}, {}));
   ASSERT_TRUE(graph.setPassResourceAccess(RenderPassId::BimReflectionDisplayOverlays,
                                           {RenderResourceId::SceneColor}, {},
                                           {RenderResourceId::SceneColor}));
@@ -1187,6 +1191,16 @@ TEST(RenderGraphTests, PresentationOverlaysAndOpenVdbFollowScreenReflections) {
                                           {RenderResourceId::VolumetricFogFroxels}));
   ASSERT_TRUE(graph.setPassReadiness(RenderPassId::VolumetricFogPrepare,
                                      [](const FrameRecordParams&) { return notNeeded(); }));
+  const auto hasSnapshot = [](const FrameRecordParams& params) {
+    return params.runtime.sceneRefraction.colorSnapshot != VK_NULL_HANDLE;
+  };
+  bool reflections = true;
+  ASSERT_TRUE(graph.setPassReadiness(RenderPassId::SceneRefractionSnapshot, [hasSnapshot](const FrameRecordParams& params) {
+    return hasSnapshot(params) ? RenderPassReadiness{} : notNeeded();
+  }));
+  ASSERT_TRUE(graph.setPassReadiness(RenderPassId::BimReflectionDisplayOverlays, [&](const FrameRecordParams& params) {
+    return reflections || hasSnapshot(params) ? RenderPassReadiness{} : notNeeded();
+  }));
 
   EXPECT_EQ(execute(graph), (std::vector{RenderPassId::Lighting,
                                         RenderPassId::ScreenReflections,
@@ -1195,13 +1209,34 @@ TEST(RenderGraphTests, PresentationOverlaysAndOpenVdbFollowScreenReflections) {
                                         RenderPassId::VolumetricFog,
                                         RenderPassId::OitResolve}));
 
+  reflections = false;
   ASSERT_TRUE(graph.setPassEnabled(RenderPassId::ScreenReflections, false));
   EXPECT_EQ(execute(graph), (std::vector{RenderPassId::Lighting,
                                         RenderPassId::OpenVdbVolume,
                                         RenderPassId::VolumetricFog,
                                         RenderPassId::OitResolve}));
+  FrameRecordParams refraction{};
+  refraction.runtime.sceneRefraction.colorSnapshot = reinterpret_cast<VkImage>(1u);
+  EXPECT_FALSE(passSpanContains(graph.lastFrameActiveExecutionPassIds(), RenderPassId::SceneRefractionSnapshot));
+  graph.prepareFrame(refraction);
+  EXPECT_TRUE(passSpanContains(graph.lastFrameActiveExecutionPassIds(), RenderPassId::SceneRefractionSnapshot));
+  EXPECT_TRUE(passSpanContains(graph.lastFrameActiveExecutionPassIds(), RenderPassId::BimReflectionDisplayOverlays));
+  EXPECT_EQ(execute(graph, refraction), (std::vector{RenderPassId::Lighting,
+                                                    RenderPassId::SceneRefractionSnapshot,
+                                                    RenderPassId::BimReflectionDisplayOverlays,
+                                                    RenderPassId::OpenVdbVolume,
+                                                    RenderPassId::VolumetricFog,
+                                                    RenderPassId::OitResolve}));
 
+  reflections = true;
   ASSERT_TRUE(graph.setPassEnabled(RenderPassId::ScreenReflections, true));
+  EXPECT_EQ(execute(graph, refraction), (std::vector{RenderPassId::Lighting,
+                                                    RenderPassId::ScreenReflections,
+                                                    RenderPassId::SceneRefractionSnapshot,
+                                                    RenderPassId::BimReflectionDisplayOverlays,
+                                                    RenderPassId::OpenVdbVolume,
+                                                    RenderPassId::VolumetricFog,
+                                                    RenderPassId::OitResolve}));
   ASSERT_TRUE(graph.setPassReadiness(RenderPassId::OpenVdbVolume,
                                      [](const FrameRecordParams &) {
                                        return notNeeded();

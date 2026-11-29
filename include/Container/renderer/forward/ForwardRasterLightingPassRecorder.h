@@ -25,6 +25,7 @@ checkForwardRasterLightingPassReadiness(const FrameRecordParams& p);
 [[nodiscard]] bool
 recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
                                         const FrameRecordParams& p,
-                                        bool oitActive = false);
+                                        bool oitActive = false,
+                                        bool deferTransparency = false);
 
 }  // namespace container::renderer

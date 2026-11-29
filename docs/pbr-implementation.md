@@ -355,7 +355,7 @@ Current renderer support for the requested PBR stack:
 | Specular | `KHR_materials_specular` intensity/color import; forward keeps color F0, deferred stores per-pixel dielectric F0 color in a dedicated specular G-buffer attachment |
 | Clearcoat | Sampled factor and roughness with an independent normal for direct and environment specular in Deferred and Forward raster shading |
 | Sheen | Sampled color/roughness with grazing-angle cloth approximation in deferred and forward direct/environment lighting |
-| Transmission + volume | Thin-surface transmission, thickness texture/factor, attenuation color/distance, and Beer-Lambert absorption in forward transparent path |
+| Transmission + volume | Screen-space sampling of the opaque HDR scene, with roughness, Fresnel, thickness texture/factor, IOR, and Beer-Lambert absorption in both raster modes |
 | Iridescence | Sampled factor/thickness with angle/thickness tint approximation on dielectric and metallic reflectance |
 | Dispersion | Optional per-channel IOR spread for transmitted forward transparent sampling |
 | Multiple scattering compensation | GGX specular IBL compensation in deferred and forward paths, including clearcoat IBL |
@@ -419,12 +419,30 @@ Sheen:
   separate attachment. Deferred direct and environment lighting evaluate these
   values without baking sheen into base colour or emission.
 
-Transmission and volume:
+**Raster glass**
 
-- Transmission is treated as glTF thin-surface transmission, not generic
-  refraction.
-- Volume adds thickness and Beer-Lambert attenuation.
-- The high-quality path is currently forward transparent/OIT.
+Forward and Deferred share the transparent pass. For scenes with optical
+transmission, it reads the opaque HDR scene before transparent compositing. A
+smooth thin surface samples behind the corresponding viewport pixel. A rough
+surface filters nearby background samples. For positive thickness, the shader
+estimates the refracted ray's travel inside the material, applies Beer-Lambert
+attenuation over that distance, and traces from the estimated exit point.
+Dielectric Fresnel balances transmitted light with the surface's reflection.
+The glass's authored alpha still controls its coverage.
+
+The raster exit estimate assumes a locally parallel slab. It uses the sampled
+mesh-space thickness and the object's world transform. The source contains
+visible opaque geometry. Missing or off-screen samples fall back to the
+environment, and depth checks reject foreground samples. At native MSAA,
+tracing uses the current fragment's opaque depth sample. The filter also
+rejects resolved color texels that contain a foreground sample. The reference
+renderers trace the actual interfaces and can resolve refraction through
+multiple layers.
+
+The [raster glass regression](../tests/validation/raster_scene_refraction_runtime_regression.py)
+compares a closed slab against the path tracer and verifies screen-edge
+fallback, foreground rejection, Fresnel reflection, and OIT coverage in both
+raster modes at 1× and 4× MSAA.
 
 Iridescence:
 
@@ -461,8 +479,8 @@ Supported importer target:
 | `KHR_materials_pbrSpecularGlossiness` | diffuse, specular, glossiness, textures | Converted to metallic-roughness approximation; glossiness alpha converted to roughness |
 | `KHR_materials_specular` | specular intensity and specular color | Modifies dielectric F0 |
 | `KHR_materials_clearcoat` | clearcoat, roughness, normal | Independent coat normal for the direct and environment specular lobe in both raster modes |
-| `KHR_materials_transmission` | transmission factor/texture | Thin-surface transmission term |
-| `KHR_materials_volume` | thickness, attenuation color/distance | Beer-Lambert absorption for transmitted color |
+| `KHR_materials_transmission` | transmission factor/texture | Screen-space scene sampling and transmitted roughness blur |
+| `KHR_materials_volume` | thickness, attenuation color/distance | Refracted scene sampling and Beer-Lambert absorption over the estimated in-glass path |
 | `KHR_materials_sheen` | sheen color and roughness | Grazing-angle cloth reflection approximation |
 | `KHR_materials_iridescence` | factor, IOR, thickness range/texture | Angle/thickness color-shift approximation |
 | `KHR_materials_emissive_strength` | emissive multiplier | Multiplies emissive output beyond `[0, 1]` |
@@ -609,11 +627,11 @@ Phase 3 - Material SSBO (complete):
   tiled light passes now decode the G-buffer material index and fetch the same
   material record.
 
-Phase 4 - Better glass:
+Phase 4 - Raster glass
 
-- Add screen-space transmission/background sampling for thin glass.
-- Use volume thickness from mesh scale or thickness texture consistently.
-- Make dispersion optional and low-cost by default.
+- Sample the opaque HDR background for thin transmission and use thickness
+  and IOR to estimate displacement for closed volumes.
+- Trace independent color channels only when volume dispersion is authored.
 
 Phase 5 - Optimization:
 

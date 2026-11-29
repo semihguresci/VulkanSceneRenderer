@@ -50,6 +50,7 @@ set(SLANG_INCLUDE_SHADER_NAMES
     pbr_extended_common.slang
     pbr_extended_deferred_common.slang
     pbr_extended_sampling_common.slang
+    scene_refraction_common.slang
     ddgi_material_common.slang
     path_transport_common.slang
     path_dielectric_common.slang

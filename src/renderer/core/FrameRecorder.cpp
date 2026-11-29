@@ -1,4 +1,5 @@
 #include "Container/renderer/core/FrameRecorder.h"
+#include "Container/renderer/effects/SceneRefraction.h"
 
 #include "Container/renderer/core/CommandBufferScopeRecorder.h"
 #include "Container/renderer/core/RenderPassGpuProfiler.h"
@@ -124,6 +125,7 @@ void FrameRecorder::record(VkCommandBuffer commandBuffer,
   if (p.lifecycle.afterCommandBufferBegin) {
     p.lifecycle.afterCommandBufferBegin(commandBuffer, p);
   }
+  initializeSceneRefractionInputs(commandBuffer, p);
 
   if (p.services.telemetry || p.services.gpuProfiler) {
     RenderPassExecutionHooks hooks{};

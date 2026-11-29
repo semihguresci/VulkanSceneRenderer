@@ -20,6 +20,7 @@
 #include "Container/renderer/deferred/DeferredRasterScenePassRecorder.h"
 #include "Container/renderer/deferred/DeferredRasterTransformGizmo.h"
 #include "Container/renderer/deferred/DeferredTransparentOitRecorder.h"
+#include "Container/renderer/effects/SceneRefraction.h"
 #include "Container/renderer/effects/BloomManager.h"
 #include "Container/renderer/effects/OpenVdbVolumeRenderer.h"
 #include "Container/renderer/effects/ExposureManager.h"
@@ -1473,7 +1474,9 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
                   }
                   const bool oitActive = sharedContext && sharedContext->isPassActive(RenderPassId::OitClear) &&
                                          sharedContext->isPassActive(RenderPassId::OitResolve);
-                  static_cast<void>(recordForwardRasterLightingPassCommands(cmd, p, oitActive));
+                  const bool refraction = sharedContext &&
+                      sharedContext->isPassActive(RenderPassId::SceneRefractionSnapshot);
+                  static_cast<void>(recordForwardRasterLightingPassCommands(cmd, p, oitActive, refraction));
                 });
   graph.setPassReadiness(RenderPassId::Lighting,
                          [](const FrameRecordParams &p) {
@@ -1511,9 +1514,12 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
        RenderResourceId::EnvironmentMaps},
       {RenderResourceId::RayScene}, {RenderResourceId::SceneColor});
 
-  // Opaque MRTs are complete before tracing. The original transparent and BIM
-  // drawing paths then consume their usual depth and OIT inputs.
-  graph.addPass(RenderPassId::BimReflectionDisplayOverlays, {RenderPassId::ScreenReflections},
+  // Finish the transparent and BIM draws after any opaque reflection pass or
+  // refraction snapshot. Both modes reuse the original depth and OIT inputs.
+  RenderGraphBuilder temporalGraph(graph);
+  registerSceneRefractionSnapshotPass(temporalGraph);
+  graph.addPass(RenderPassId::BimReflectionDisplayOverlays,
+      {RenderPassId::ScreenReflections, RenderPassId::SceneRefractionSnapshot},
       [sharedContext = context.deferredRaster](VkCommandBuffer cmd, const FrameRecordParams& p) {
         const bool oitActive = sharedContext && sharedContext->isPassActive(RenderPassId::OitClear) &&
                                sharedContext->isPassActive(RenderPassId::OitResolve);
@@ -1521,12 +1527,13 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
       });
   graph.setPassReadiness(RenderPassId::BimReflectionDisplayOverlays,
       [canRecordReflections](const FrameRecordParams& p) {
-        return canRecordReflections(p) ? renderPassReady() : renderPassNotNeeded();
+        return (canRecordReflections(p) || (p.runtime.sceneRefraction.colorSnapshot &&
+                                            checkForwardRasterLightingPassReadiness(p).ready))
+            ? renderPassReady() : renderPassNotNeeded();
       });
   graph.setPassResourceAccess(RenderPassId::BimReflectionDisplayOverlays,
       {RenderResourceId::SceneColor, RenderResourceId::SceneDepth},
       {RenderResourceId::OitStorage}, {RenderResourceId::SceneColor, RenderResourceId::OitStorage});
-  RenderGraphBuilder temporalGraph(graph);
   registerVolumetricFogPreparePass(temporalGraph, RenderPassId::Lighting, context.deferredRaster);
   graph.addPass(RenderPassId::OpenVdbVolume,
                 [sharedContext = context.deferredRaster](VkCommandBuffer cmd, const FrameRecordParams& p) {

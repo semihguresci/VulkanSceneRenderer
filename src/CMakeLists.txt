@@ -164,6 +164,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/effects/BloomManager.cpp
     renderer/effects/ExposureManager.cpp
     renderer/effects/ScreenReflectionPass.cpp
+    renderer/effects/SceneRefraction.cpp
     renderer/effects/VolumetricFogPass.cpp
     renderer/effects/OitManager.cpp
     renderer/effects/OpenVdbVolumeRenderer.cpp

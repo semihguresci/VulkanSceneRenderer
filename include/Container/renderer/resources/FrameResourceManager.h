@@ -140,6 +140,9 @@ class FrameResourceManager {
 
   void destroy();
   void ensureTemporalAttachments();
+  // Call only for the acquired image after its previous submission retires.
+  [[nodiscard]] VkImage prepareSceneRefraction(uint32_t imageIndex, bool requested,
+                                               bool multisampled);
 
   // Supply the retired image for ordinary rendering. Omit it only when all
   // descriptor readers have been retired or the sets have just been created.
@@ -267,6 +270,7 @@ class FrameResourceManager {
   container::gpu::PipelineManager*            pipelineMgr_{nullptr};
   container::gpu::SwapChainManager*                     swapChain_{nullptr};
   VkCommandPool                                  commandPool_{VK_NULL_HANDLE};
+  AttachmentImage sceneRefractionDepthFallback_{};
 
   VkDescriptorSetLayout lightingLayout_{VK_NULL_HANDLE};
   VkDescriptorSetLayout postProcessLayout_{VK_NULL_HANDLE};

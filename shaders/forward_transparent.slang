@@ -40,6 +40,7 @@
 #include "surface_normal_common.slang"
 #include "pbr_extended_sampling_common.slang"
 #include "alpha_mask_common.slang"
+#include "scene_refraction_common.slang"
 
 [[vk::push_constant]]
 ConstantBuffer<BindlessPushConstants> pc;
@@ -80,6 +81,29 @@ float3 ComputeTransparentAmbientFloor(float3 baseColor,
     float diffuseOcclusion = saturate(TransparentFiniteOr(occlusion, 1.0));
     return max(TransparentFinite3Or(baseColor, 0.0.xxx), 0.0.xxx) *
         (kTransparentAmbientFloor * ambientFloorScale * diffuseOcclusion);
+}
+
+float3 SampleGlassTransmission(SceneRefractionRay ray, GpuMaterial material,
+                               float ior, float depth, uint sampleIndex,
+                               float roughness, float maxMipLevel,
+                               float environmentIntensity)
+{
+    if (!ray.valid)
+        return 0.0.xxx;
+    float3 fallback = max(TransparentFinite3Or(
+        gPrefilteredCubemap.SampleLevel(envSampler,
+            RotateEnvironmentDirection(ray.direction, uLighting.environmentOrientation.xy),
+            roughness * maxMipLevel).rgb, 0.0.xxx), 0.0.xxx) * environmentIntensity;
+    float3 transmitted = SampleSceneRefraction(ray, depth, sampleIndex, roughness,
+                                                ior, fallback);
+    if (ray.distanceInGlass <= 0.0 || material.attenuationDistance <= 0.0 ||
+        !isfinite(material.attenuationDistance) || !all(isfinite(material.attenuationColor.rgb)))
+        return transmitted;
+
+    float3 attenuation = saturate(material.attenuationColor.rgb);
+    float distanceRatio = min(ray.distanceInGlass / material.attenuationDistance, 1e30);
+    float3 throughput = exp(log(max(attenuation, 1e-30.xxx)) * distanceRatio);
+    return transmitted * select(attenuation > 0.0, throughput, 0.0.xxx);
 }
 
 struct VSInput
@@ -391,12 +415,22 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace
             material, surfaceNormal, vertIn.worldTangent,
             vertIn.texCoord, vertIn.texCoord1, transmissionFactor);
     }
+    const bool unlit = (vertIn.flags & kPbrObjectFlagUnlit) != 0u;
+    float transmissionWeight = unlit ? 0.0 : saturate(transmissionFactor * (1.0 - metallic));
     const bool hasExtendedPbr = HasExtendedPbrEffect(extendedTerms);
     float3 diffuseBaseColor = baseColor;
     if (hasExtendedPbr)
         diffuseBaseColor *= ExtendedPbrDiffuseReflectionWeight(extendedTerms);
+    else if (transmissionWeight > 0.0)
+        diffuseBaseColor *= 1.0 - transmissionFactor;
+    // Extended PBR splits its own diffuse input. For the base BRDF pass a
+    // reduced albedo, keeping the independently evaluated reflection F0.
+    float3 directBaseColor = hasExtendedPbr ? baseColor : diffuseBaseColor;
+    float3 areaBaseColor = transmissionWeight > 0.0 ? diffuseBaseColor : baseColor;
     float3 V = SafeNormalize(uCamera.cameraWorldPosition.xyz - vertIn.worldPos,
                              float3(0.0, 0.0, 1.0));
+    if (transmissionWeight > 0.0 && all(uCamera.viewProj[3].xyz == 0.0))
+        V = -SafeNormalize(uCamera.cameraForward.xyz, float3(0.0, 0.0, -1.0));
     float NdotV = max(dot(surfaceNormal.shadingNormal, V), 0.0);
     float3 iridescenceTint = ApproximateIridescenceTint(
         iridescence, material.iridescenceIor, iridescenceThickness, NdotV);
@@ -443,11 +477,8 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace
             ExtendedPbrDiffuseTransmissionWeight(extendedTerms);
     }
 
-    if ((vertIn.flags & kPbrObjectFlagUnlit) != 0u)
-    {
+    if (unlit)
         lighting = baseColor;
-        baseAlpha *= lerp(1.0, 0.35, transmissionFactor);
-    }
 
     float3 directLighting = 0.0.xxx;
     float3 directionalL = SafeNormalize(-uLighting.directionalDirection.xyz,
@@ -455,7 +486,7 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace
     float3 directionalRadiance =
         uLighting.directionalColorIntensity.rgb * uLighting.directionalColorIntensity.a;
     const bool thinSurface = IsThinSurfaceGpuMaterial(vertIn.flags);
-    const bool useLegacyThinTransmission = thinSurface &&
+    const bool useLegacyThinTransmission = thinSurface && transmissionWeight <= 0.0 &&
         extendedTerms.diffuseTransmissionFactor <= 0.0;
     float shadowFactor = 1.0;
     float contactVisibility = 1.0;
@@ -499,7 +530,7 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace
         }
         float directShadowVisibility = shadowFactor * contactVisibility;
         directLighting += EvaluateExtendedPbrLayeredDirectLight(
-            baseColor, F0, metallic, roughness, surfaceNormal.shadingNormal, V,
+            directBaseColor, F0, metallic, roughness, surfaceNormal.shadingNormal, V,
             directionalL, directionalRadiance * directShadowVisibility,
             clearcoat, clearcoatRoughness, sheenColor, sheenRoughness,
             extendedTerms, clearcoatNormal);
@@ -553,7 +584,7 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace
             }
             radiance *= lightVisibility;
             directLighting += EvaluateExtendedPbrLayeredDirectLight(
-                baseColor, F0, metallic, roughness, surfaceNormal.shadingNormal,
+                directBaseColor, F0, metallic, roughness, surfaceNormal.shadingNormal,
                 V, L, radiance, clearcoat, clearcoatRoughness, sheenColor,
                 sheenRoughness, extendedTerms, clearcoatNormal);
             directLighting += EvaluateDiffuseBounceLight(
@@ -621,7 +652,7 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace
             }
             AreaLightLtcTerms ltcTerms;
             bool useLtc = TryEvaluateAreaLightLtc(uLighting, light, frame,
-                vertIn.worldPos, baseColor, F0, metallic, roughness,
+                vertIn.worldPos, areaBaseColor, F0, metallic, roughness,
                 surfaceNormal.shadingNormal, V, clearcoat, clearcoatRoughness,
                 sheenColor, sheenRoughness,
                 thinSurface || transmissionFactor > 0.0 || hasExtendedPbr,
@@ -653,14 +684,14 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace
                 float3 directRadiance = radiance * lightVisibility;
                 if (!useLtc)
                     directLighting += EvaluateExtendedPbrLayeredDirectLight(
-                        baseColor, F0, metallic, roughness,
+                        directBaseColor, F0, metallic, roughness,
                         surfaceNormal.shadingNormal, V, L, directRadiance,
                         clearcoat, clearcoatRoughness, sheenColor, sheenRoughness,
                         extendedTerms, clearcoatNormal);
                 else if (sampleDirectTerms)
                 {
                     AreaLightDirectTerms sample = EvaluateAreaLightSampledDirectTerms(
-                        baseColor, F0, metallic, roughness,
+                        areaBaseColor, F0, metallic, roughness,
                         surfaceNormal.shadingNormal, V, L, directRadiance,
                         clearcoat, clearcoatRoughness, sheenColor, sheenRoughness,
                         clearcoatNormal);
@@ -692,7 +723,7 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace
                     ltcContribution = sampleDirectTerms ?
                         sampledTerms.stable + sampledTerms.fresnel :
                         EvaluateAreaLightSampledLayeredDirect(light,
-                            frame, vertIn.worldPos, integrationSampleCount, baseColor,
+                            frame, vertIn.worldPos, integrationSampleCount, areaBaseColor,
                             F0, metallic, roughness, surfaceNormal.shadingNormal, V,
                             clearcoat, clearcoatRoughness, sheenColor, sheenRoughness,
                             clearcoatNormal) *
@@ -743,71 +774,45 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace
 
     lighting += emissive;
 
-    float transmissionWeight = saturate(transmissionFactor * (1.0 - metallic));
+    float3 surfaceColor = ApplyAerialPerspective(lighting, vertIn.worldPos, uCamera, uLighting);
     if (transmissionWeight > 0.0)
     {
-        float3 transmittedColor = 0.0.xxx;
-        if (volumeThickness > 0.0)
+        float3x3 model = (float3x3)uObjects[vertIn.objectIndex].model;
+        float worldThickness = volumeThickness *
+            length(mul(transpose(model), surfaceNormal.geometricNormal));
+        const bool dispersive = worldThickness > 0.0 && material.dispersion > 0.0;
+        float3 iors = GpuMaterialChannelIors(material);
+        float4 entryClip = mul(uCamera.viewProj, float4(vertIn.worldPos, 1.0));
+        float depth = entryClip.z / entryClip.w;
+        uint refractionSample = 0u;
+#if defined(OIT_MULTISAMPLED_GATHER)
+        refractionSample = sampleIndex;
+#endif
+        float3 transmitted = 0.0.xxx;
+        // Compute one ray for non-dispersive surfaces. Dispersive volumes
+        // trace the authored RGB indices independently.
+        [loop]
+        for (uint channel = 0u; channel < (dispersive ? 3u : 1u); ++channel)
         {
-            float3 iors = GpuMaterialChannelIors(material);
-            float etaR = isFrontFace ? (1.0 / iors.r) : iors.r;
-            float etaG = isFrontFace ? (1.0 / iors.g) : iors.g;
-            float etaB = isFrontFace ? (1.0 / iors.b) : iors.b;
-            float3 refrR = refract(-V, surfaceNormal.shadingNormal, etaR);
-            float3 refrG = refract(-V, surfaceNormal.shadingNormal, etaG);
-            float3 refrB = refract(-V, surfaceNormal.shadingNormal, etaB);
-            bool refrRValid = dot(refrR, refrR) > 1e-6 && all(isfinite(refrR));
-            bool refrGValid = dot(refrG, refrG) > 1e-6 && all(isfinite(refrG));
-            bool refrBValid = dot(refrB, refrB) > 1e-6 && all(isfinite(refrB));
-            if (refrRValid)
-            {
-                transmittedColor.r = TransparentFiniteOr(
-                    gPrefilteredCubemap.SampleLevel(
-                        envSampler, RotateEnvironmentDirection(refrR, uLighting.environmentOrientation.xy), roughness * maxMipLevel).r,
-                    0.0);
-            }
-            if (refrGValid)
-            {
-                transmittedColor.g = TransparentFiniteOr(
-                    gPrefilteredCubemap.SampleLevel(
-                        envSampler, RotateEnvironmentDirection(refrG, uLighting.environmentOrientation.xy), roughness * maxMipLevel).g,
-                    0.0);
-            }
-            if (refrBValid)
-            {
-                transmittedColor.b = TransparentFiniteOr(
-                    gPrefilteredCubemap.SampleLevel(
-                        envSampler, RotateEnvironmentDirection(refrB, uLighting.environmentOrientation.xy), roughness * maxMipLevel).b,
-                    0.0);
-            }
-        }
-        else
-        {
-            transmittedColor = TransparentFinite3Or(
-                gPrefilteredCubemap.SampleLevel(
-                    envSampler, RotateEnvironmentDirection(-V, uLighting.environmentOrientation.xy), roughness * maxMipLevel).rgb,
-                0.0.xxx);
-        }
-        transmittedColor *= environmentIntensity;
-
-        if (dot(transmittedColor, transmittedColor) > 0.0 &&
-            all(isfinite(transmittedColor)))
-        {
-            transmittedColor = ApplyBeerLambert(
-                transmittedColor * baseColor, material.attenuationColor.rgb,
-                material.attenuationDistance, volumeThickness);
-            if (hasExtendedPbr)
-            {
-                // Reflection already has the shared (1-t)(1-d) diffuse split.
-                lighting += transmittedColor * (transmissionWeight * 0.75);
-            }
+            float ior = dispersive ? iors[channel] : iors.g;
+            SceneRefractionRay ray = MakeSceneRefractionRay(
+                vertIn.worldPos, -V, surfaceNormal.geometricNormal,
+                surfaceNormal.shadingNormal, worldThickness, ior, isFrontFace);
+            float3 color = SampleGlassTransmission(ray, material, ior, depth,
+                refractionSample, roughness, maxMipLevel, environmentIntensity);
+            if (dispersive)
+                transmitted[channel] = color[channel];
             else
-            {
-                lighting = lerp(lighting, transmittedColor + emissive,
-                                transmissionWeight * 0.75);
-            }
+                transmitted = color;
         }
-        baseAlpha *= lerp(1.0, 0.35, transmissionWeight);
+        float3 dielectricF0 = EvaluatePbrF0WithDielectricTint(baseColor, 0.0, specularFactor,
+            specularColor, material.ior, iridescenceTint);
+        float3 throughFresnel = 1.0.xxx - saturate(SpecularIblReflectance(dielectricF0, brdf));
+        float throughCoat = 1.0 - clearcoat *
+            FresnelSchlick(saturate(dot(clearcoatNormal, V)), IorToF0(1.5).xxx).x;
+        // OIT still uses authored coverage. Adding the shifted opaque scene to
+        // the covered fragment replaces that portion of the unshifted scene.
+        surfaceColor += transmitted * baseColor * throughFresnel * (transmissionWeight * throughCoat);
     }
 
     uint2 pixelCoord = uint2(vertIn.pos.xy);
@@ -826,7 +831,7 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace
     const float nodeDepth = vertIn.pos.z;
 #endif
     AppendOitNode(pixelCoord, nodeIndex, nodeDepth,
-                  float4(ApplyAerialPerspective(lighting, vertIn.worldPos, uCamera, uLighting), baseAlpha),
+                  float4(surfaceColor, baseAlpha),
                   sampleFlags);
     return 0.0.xxxx;
 }
