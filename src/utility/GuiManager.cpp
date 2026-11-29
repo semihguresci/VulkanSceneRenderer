@@ -76,6 +76,7 @@ using container::renderer::ScenePrimitiveKind;
 
 namespace {
 constexpr const char* kEditorDockspace = "VulkanSceneRenderer Workspace";
+constexpr const char* kRendererDiagnosticsWindow = "Renderer Diagnostics###Renderer Telemetry";
 constexpr float kEditorCommandPadding = 5.0f;
 constexpr float kEditorStatusPadding = 4.0f;
 
@@ -1497,10 +1498,6 @@ float PercentOf(float value, float total) {
   return total > 0.0f ? (value / total) * 100.0f : 0.0f;
 }
 
-void ImGuiTextStringView(const char *label, std::string_view value) {
-  ImGui::Text("%s: %.*s", label, static_cast<int>(value.size()), value.data());
-}
-
 bool DrawTransformControls(const char *label, TransformControls &transform,
                            bool allowMirroring = true, float dragSpeed = 0.05f,
                            std::optional<uint64_t> *gesture = nullptr,
@@ -1609,46 +1606,6 @@ const char *BimElevationTechnicalStyleLabel(BimElevationTechnicalStyle style) {
     return "Hidden line";
   }
   return "Technical";
-}
-
-void DrawRenderPassToggleEntry(RenderPassToggle &pass) {
-  if (pass.locked) {
-    ImGui::BeginDisabled();
-    ImGui::Checkbox(pass.name.c_str(), &pass.enabled);
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    ImGui::TextDisabled("core");
-    return;
-  }
-
-  ImGui::Checkbox(pass.name.c_str(), &pass.enabled);
-  if (pass.autoDisabled) {
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", pass.dependencyNote.empty()
-                                  ? "disabled by dependency"
-                                  : pass.dependencyNote.c_str());
-  }
-}
-
-std::string_view RenderPassSectionName(std::string_view passName) {
-  if (passName == "FrustumCull" || passName == "DepthPrepass" ||
-      passName == "HiZGenerate" || passName == "OcclusionCull" ||
-      passName == "CullStatsReadback" || passName == "GBuffer" ||
-      passName == "DepthToReadOnly") {
-    return "Culling";
-  }
-
-  if (passName == "ShadowCascade0" || passName == "ShadowCascade1" ||
-      passName == "ShadowCascade2" || passName == "ShadowCascade3") {
-    return "Shadows";
-  }
-
-  if (passName == "OitClear" || passName == "TileCull" || passName == "GTAO" ||
-      passName == "Lighting" || passName == "OitResolve") {
-    return "Lighting";
-  }
-
-  return "Post-process";
 }
 
 std::string ViewpointSnapshotDisplayName(const ViewpointSnapshotState &snapshot,
@@ -5143,6 +5100,47 @@ void GuiManager::setRenderTechniqueDebugState(
   }
 }
 
+void GuiManager::drawRasterDisplaySelector(const char *label) {
+  const auto &available = renderTechniqueDebugState_.displayModes;
+  const uint32_t mode = static_cast<uint32_t>(gBufferViewMode_);
+  const auto selected = std::ranges::find(available, mode, &GuiRenderTechniqueDisplayMode::value);
+  const auto selectedFallback = std::ranges::find(kDisplayModeDefinitions, gBufferViewMode_,
+                                                   &DisplayModeDefinition::mode);
+  const char *preview = selected != available.end() ? selected->label.c_str()
+      : available.empty() && selectedFallback != kDisplayModeDefinitions.end() ? selectedFallback->label
+      : "Lit";
+  if (!ImGui::BeginCombo(label, preview))
+    return;
+  const auto drawItem = [&](const char *name, GBufferViewMode value) {
+    const bool active = gBufferViewMode_ == value;
+    if (ImGui::Selectable(name, active))
+      gBufferViewMode_ = value;
+    if (active)
+      ImGui::SetItemDefaultFocus();
+  };
+  if (available.empty()) {
+    for (const auto &modeOption : kDisplayModeDefinitions)
+      drawItem(modeOption.label, modeOption.mode);
+  } else {
+    for (const auto &modeOption : available)
+      drawItem(modeOption.label.c_str(), static_cast<GBufferViewMode>(modeOption.value));
+  }
+  ImGui::EndCombo();
+}
+
+void GuiManager::drawReferenceDisplaySelector(const char *label) {
+  using Display = renderer::ReferencePathDisplayMode;
+  int pathDisplay = static_cast<int>(referencePathDisplay_);
+  if (ImGui::Combo(label, &pathDisplay, "Beauty\0Standard error\0"))
+    referencePathDisplay_ = static_cast<Display>(pathDisplay);
+  if (referencePathDisplay_ == Display::StandardError) {
+    if (referenceGround_.mode == renderer::ReferenceGroundMode::ShadowMatte)
+      ImGui::TextDisabled("Standard error is unavailable for shadow matte.");
+    else
+      ImGui::TextWrapped("Relative RGB error. Black = 0%%, cyan = 1%%, yellow = 10%%, red = 100%%+, gray = fewer than two samples.");
+  }
+}
+
 void GuiManager::setPhysicsPanelState(PhysicsPanelState state) {
   physicsPanelState_ = std::move(state);
 }
@@ -5874,7 +5872,7 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
       replay = ImGui::DockBuilderSplitNode(sidebar, ImGuiDir_Down, 0.40f, nullptr, &tools);
     ImGui::DockBuilderDockWindow("Scene Controls", tools);
     ImGui::DockBuilderDockWindow("Folder Assets", tools);
-    ImGui::DockBuilderDockWindow("Renderer Telemetry", tools);
+    ImGui::DockBuilderDockWindow(kRendererDiagnosticsWindow, tools);
     ImGui::DockBuilderDockWindow("Measurements", tools);
     ImGui::DockBuilderDockWindow("Robot Sensors", tools);
     ImGui::DockBuilderDockWindow("BIM Twin Replay", replay);
@@ -6340,11 +6338,11 @@ void GuiManager::drawSceneControls(
     None, Project, GltfScene, Hierarchy, Selection, Material, Variants,
     Animation, RenderSetups, Physics, Volumes,
     Rendering, Lighting, Shadows, VolumetricFog, Ddgi, PostProcess,
-    Transforms, Bim, Diagnostics
+    Transforms, Bim
   };
   ControlsSection requestedSection = ControlsSection::None;
   std::optional<bool> expandControls;
-  bool openModel = false, openMerge = false, saveAs = false, openImageExport = false, focusTelemetry = false;
+  bool openModel = false, openMerge = false, saveAs = false, openImageExport = false;
   bool pickFile = false, pickFolder = false, resetLayout = false;
   const auto navigate = [&](ControlsSection section) {
     requestedSection = section;
@@ -6393,9 +6391,11 @@ void GuiManager::drawSceneControls(
       }
       ImGui::Separator();
       if (ImGui::MenuItem("Folder Assets", nullptr, modelFolderVisible_)) modelFolderVisible_ = !modelFolderVisible_;
-      if (ImGui::MenuItem("Renderer telemetry", nullptr, rendererTelemetryVisible_)) {
-        rendererTelemetryVisible_ = !rendererTelemetryVisible_;
-        focusTelemetry = rendererTelemetryVisible_;
+      if (ImGui::MenuItem("Renderer Diagnostics", nullptr, rendererTelemetryVisible_)) {
+        if (rendererTelemetryVisible_)
+          rendererTelemetryVisible_ = false;
+        else
+          openRendererDiagnostics();
       }
       if (ImGui::MenuItem("Reset workspace layout")) resetLayout = true;
       ImGui::EndMenu();
@@ -6452,22 +6452,11 @@ void GuiManager::drawSceneControls(
   drawBcfArchiveMerge();
   const auto* viewport = ImGui::GetMainViewport();
   const float scale = ImGui::GetStyle().FontScaleDpi;
-  const auto drawTelemetry = [&] {
-    if (!rendererTelemetryVisible_) {
-      assetStreamingDetailsOpen_ = false;
-      return;
-    }
-    if (focusTelemetry) {
-      ImGui::SetNextWindowCollapsed(false);
-      ImGui::SetNextWindowFocus();
-    }
-    drawRendererTelemetryWindow(workArea);
-  };
 
   if (expandControls)
     sceneControlsVisible_ = *expandControls;
   if (!*sceneControlsVisible_) {
-    drawTelemetry();
+    drawRendererTelemetryWindow(workArea);
     return;
   }
 
@@ -6495,7 +6484,7 @@ void GuiManager::drawSceneControls(
                                            ImGuiWindowFlags_MenuBar);
   if (!controlsVisible) {
     ImGui::End();
-    drawTelemetry();
+    drawRendererTelemetryWindow(workArea);
     return;
   }
   openModel = std::exchange(pendingOpenModel_, false);
@@ -6580,11 +6569,10 @@ void GuiManager::drawSceneControls(
       if (!bimInspection.hasScene)
         ShowItemTooltip("Load a BIM model to use its inspection tools.",
                         ImGuiHoveredFlags_AllowWhenDisabled);
-      sectionItem("Diagnostics / render passes", ControlsSection::Diagnostics);
-      if (ImGui::MenuItem("Renderer telemetry")) {
-        rendererTelemetryVisible_ = true;
-        focusTelemetry = true;
-      }
+      if (ImGui::MenuItem("Diagnostics / render passes"))
+        openRendererDiagnostics(RendererDiagnosticsTab::Passes);
+      if (ImGui::MenuItem("Renderer telemetry"))
+        openRendererDiagnostics(RendererDiagnosticsTab::Timing);
       ImGui::EndMenu();
     }
     if (ImGui::SmallButton("Selection"))
@@ -6924,15 +6912,7 @@ void GuiManager::drawSceneControls(
 
   if (container::renderer::isReferenceRayTechnique(activeRenderEngine_)) {
     if (!referencePathStatus_.empty()) ImGui::TextWrapped("%s", referencePathStatus_.c_str());
-    int pathDisplay = static_cast<int>(referencePathDisplay_);
-    if (ImGui::Combo("Reference display", &pathDisplay, "Beauty\0Standard error\0"))
-      referencePathDisplay_ = static_cast<container::renderer::ReferencePathDisplayMode>(pathDisplay);
-    if (referencePathDisplay_ == container::renderer::ReferencePathDisplayMode::StandardError) {
-      if (referenceGround_.mode == container::renderer::ReferenceGroundMode::ShadowMatte)
-        ImGui::TextDisabled("Standard error is unavailable for shadow matte.");
-      else
-        ImGui::TextWrapped("Relative RGB error. Black = 0%%, cyan = 1%%, yellow = 10%%, red = 100%%+, gray = fewer than two samples.");
-    }
+    drawReferenceDisplaySelector("Reference display");
     if (ImGui::TreeNode("Reference camera lens")) {
       using Lens = container::renderer::ReferencePathLensSettings;
       auto lens = referencePathLens_;
@@ -7017,37 +6997,9 @@ void GuiManager::drawSceneControls(
     }
   }
 
-  std::vector<GBufferViewMode> displayModeValues;
-  std::vector<const char *> displayModeLabels;
-  if (!renderTechniqueDebugState_.displayModes.empty()) {
-    displayModeValues.reserve(renderTechniqueDebugState_.displayModes.size());
-    displayModeLabels.reserve(renderTechniqueDebugState_.displayModes.size());
-    for (const GuiRenderTechniqueDisplayMode &mode :
-         renderTechniqueDebugState_.displayModes) {
-      displayModeValues.push_back(static_cast<GBufferViewMode>(mode.value));
-      displayModeLabels.push_back(mode.label.c_str());
-    }
-  } else {
-    displayModeValues.reserve(kDisplayModeDefinitions.size());
-    displayModeLabels.reserve(kDisplayModeDefinitions.size());
-    for (const DisplayModeDefinition &mode : kDisplayModeDefinitions) {
-      displayModeValues.push_back(mode.mode);
-      displayModeLabels.push_back(mode.label);
-    }
-  }
-  int displayModeIndex = 0;
-  for (size_t i = 0; i < displayModeValues.size(); ++i) {
-    if (displayModeValues[i] == gBufferViewMode_) {
-      displayModeIndex = static_cast<int>(i);
-      break;
-    }
-  }
-  if (!displayModeLabels.empty() &&
-      ImGui::Combo("Display", &displayModeIndex, displayModeLabels.data(),
-                   static_cast<int>(displayModeLabels.size()))) {
-    gBufferViewMode_ =
-        displayModeValues[static_cast<size_t>(displayModeIndex)];
-  }
+  drawRasterDisplaySelector("Display");
+  if (ImGui::SmallButton("Open renderer diagnostics"))
+    openRendererDiagnostics(RendererDiagnosticsTab::Viewport);
   static constexpr const char *kSceneViewportModeLabels[] = {"Editor",
                                                              "Render Preview"};
   int sceneViewportMode = static_cast<int>(sceneViewportMode_);
@@ -10415,89 +10367,6 @@ void GuiManager::drawSceneControls(
     }
   }
 
-  sectionAnchor(ControlsSection::Diagnostics);
-  if (cullStatsTotal_ > 0) {
-    ImGui::Separator();
-    ImGui::Text("GPU Culling");
-    ImGui::Checkbox("Freeze culling camera (F8)", &freezeCulling_);
-    if (freezeCulling_)
-      ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f), "CULLING FROZEN");
-    ImGui::BulletText("Input: %u", cullStatsTotal_);
-    ImGui::BulletText("Frustum passed: %u", cullStatsFrustum_);
-    ImGui::BulletText("Occlusion passed: %u", cullStatsOcclusion_);
-    ImGui::BulletText("Frustum culled: %u",
-                      cullStatsTotal_ - cullStatsFrustum_);
-    if (cullStatsFrustum_ > 0)
-      ImGui::BulletText("Occlusion culled: %u",
-                        cullStatsFrustum_ - cullStatsOcclusion_);
-  }
-
-  if (!renderTechniqueDebugState_.panels.empty()) {
-    ImGui::Separator();
-    const std::string title =
-        renderTechniqueDebugState_.displayName.empty()
-            ? std::string{"Render Technique"}
-            : "Render Technique: " + renderTechniqueDebugState_.displayName;
-    if (ImGui::TreeNode(title.c_str())) {
-      for (const GuiRenderTechniqueDebugPanel &panel :
-           renderTechniqueDebugState_.panels) {
-        const char *panelTitle =
-            panel.title.empty() ? panel.id.c_str() : panel.title.c_str();
-        if (ImGui::TreeNode(panelTitle)) {
-          for (const GuiRenderTechniqueDebugControl &control :
-               panel.controls) {
-            ImGui::BulletText("%s", control.label.c_str());
-            ShowItemTooltip(control.kind);
-          }
-          ImGui::TreePop();
-        }
-      }
-      ImGui::TreePop();
-    }
-  }
-
-  if (!renderPassToggles_.empty()) {
-    ImGui::Separator();
-    if (requestedSection == ControlsSection::Diagnostics) ImGui::SetNextItemOpen(true);
-    if (ImGui::TreeNode("Render Passes")) {
-      if (ImGui::SmallButton("Enable All")) {
-        for (auto &p : renderPassToggles_)
-          p.enabled = true;
-      }
-      ImGui::SameLine();
-      if (ImGui::SmallButton("Disable All")) {
-        // Keep PostProcess always on so the UI remains visible.
-        for (auto &p : renderPassToggles_) {
-          p.enabled = p.locked;
-        }
-      }
-
-      auto drawRenderPassSection = [&](std::string_view sectionName) {
-        if (!ImGui::TreeNode(std::string(sectionName).c_str())) {
-          return;
-        }
-
-        for (auto &p : renderPassToggles_) {
-          if (RenderPassSectionName(p.name) == sectionName) {
-            DrawRenderPassToggleEntry(p);
-          }
-        }
-
-        ImGui::TreePop();
-      };
-
-      drawRenderPassSection("Culling");
-      drawRenderPassSection("Shadows");
-      drawRenderPassSection("Lighting");
-      drawRenderPassSection("Post-process");
-
-      ShowItemTooltip(
-          "Protected passes are shown as locked. Optional passes may be "
-          "auto-disabled when a dependency is off.");
-      ImGui::TreePop();
-    }
-  }
-
   ImGui::Separator();
   sectionAnchor(ControlsSection::PostProcess);
   ImGui::Text("Post-process");
@@ -11089,7 +10958,7 @@ void GuiManager::drawSceneControls(
 
   ImGui::End();
 
-  drawTelemetry();
+  drawRendererTelemetryWindow(workArea);
 }
 
 std::string GuiManager::consumeEnvironmentRequest() {
@@ -11549,109 +11418,368 @@ void GuiManager::drawAssetStreamingOverlay(
                    IM_COL32(226, 234, 243, 255), legend);
 }
 
+void GuiManager::openRendererDiagnostics(std::optional<RendererDiagnosticsTab> tab) {
+  rendererTelemetryVisible_ = true;
+  rendererDiagnosticsFocusRequested_ = true;
+  if (tab)
+    requestedRendererDiagnosticsTab_ = *tab;
+}
+
 void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
-  if (!initialized_)
+  assetStreamingDetailsOpen_ = false;
+  if (!initialized_ || !rendererTelemetryVisible_)
     return;
 
   const float scale = ImGui::GetStyle().FontScaleDpi;
-  const glm::vec2 size{std::min(400.0f * scale, workArea.size.x * 0.40f),
-                       std::min(540.0f * scale, workArea.size.y * 0.75f)};
+  const glm::vec2 size{std::min(480.0f * scale, workArea.size.x * 0.46f),
+                       std::min(630.0f * scale, workArea.size.y * 0.84f)};
   const auto defaults = constrainGuiPanelToWorkArea(
       workArea.position, workArea.size,
-      {workArea.position + glm::vec2(workArea.size.x - size.x - 12.0f, 90.0f) *
-                               glm::vec2(1.0f, scale),
-       size});
-  ImGui::SetNextWindowPos({defaults.position.x, defaults.position.y},
-                         ImGuiCond_FirstUseEver);
-  ImGui::SetNextWindowSize({defaults.size.x, defaults.size.y},
-                           ImGuiCond_FirstUseEver);
-  const auto &telemetry = rendererTelemetry_;
-  const bool visible = ImGui::Begin("Renderer Telemetry", &rendererTelemetryVisible_);
-  if (!visible) {
-    assetStreamingDetailsOpen_ = false;
-    ImGui::End();
+      {workArea.position + glm::vec2(workArea.size.x - size.x - 12.0f * scale,
+                                    90.0f * scale), size});
+  ImGui::SetNextWindowPos({defaults.position.x, defaults.position.y}, ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowSize({defaults.size.x, defaults.size.y}, ImGuiCond_FirstUseEver);
+  if (std::exchange(rendererDiagnosticsFocusRequested_, false)) {
+    ImGui::SetNextWindowCollapsed(false);
+    ImGui::SetNextWindowFocus();
+  }
+  if (ImGui::Begin(kRendererDiagnosticsWindow, &rendererTelemetryVisible_, ImGuiWindowFlags_NoScrollbar)) {
+    struct Section {
+      RendererDiagnosticsTab id;
+      const char *label;
+      void (GuiManager::*draw)();
+    };
+    static constexpr std::array sections{
+        Section{RendererDiagnosticsTab::Viewport, "Viewport", &GuiManager::drawRendererDiagnosticsViewport},
+        Section{RendererDiagnosticsTab::Timing, "Timing", &GuiManager::drawRendererDiagnosticsTiming},
+        Section{RendererDiagnosticsTab::Passes, "Passes", &GuiManager::drawRendererDiagnosticsPasses},
+        Section{RendererDiagnosticsTab::AssetStreaming, "Asset streaming", &GuiManager::drawRendererDiagnosticsAssets}};
+    constexpr auto flags = ImGuiTabBarFlags_FittingPolicyScroll | ImGuiTabBarFlags_TabListPopupButton;
+    if (ImGui::BeginTabBar("##RendererDiagnosticsTabs", flags)) {
+      for (const auto &section : sections) {
+        const bool requested = requestedRendererDiagnosticsTab_ == section.id;
+        if (ImGui::BeginTabItem(section.label, nullptr,
+                               requested ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None)) {
+          if (requested)
+            requestedRendererDiagnosticsTab_.reset();
+          if (ImGui::BeginChild("##DiagnosticBody", {}))
+            (this->*section.draw)();
+          ImGui::EndChild();
+          ImGui::EndTabItem();
+        }
+      }
+      ImGui::EndTabBar();
+    }
+  }
+  ImGui::End();
+}
+
+void GuiManager::drawRendererDiagnosticsViewport() {
+  const auto technique = renderer::renderTechniqueDisplayName(activeRenderEngine_);
+  if (renderTechniqueDebugState_.displayName.empty())
+    ImGui::TextWrapped("Active renderer  %.*s", static_cast<int>(technique.size()), technique.data());
+  else
+    ImGui::TextWrapped("Active renderer  %s", renderTechniqueDebugState_.displayName.c_str());
+  ImGui::Spacing();
+  ImGui::TextUnformatted("Display mode");
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  if (renderer::isReferenceRayTechnique(activeRenderEngine_)) {
+    drawReferenceDisplaySelector("##DiagnosticReferenceDisplay");
+    ImGui::BeginDisabled(referencePathDisplay_ == renderer::ReferencePathDisplayMode::Beauty);
+    if (ImGui::Button("Return to Beauty"))
+      referencePathDisplay_ = renderer::ReferencePathDisplayMode::Beauty;
+    ImGui::EndDisabled();
+    if (!referencePathStatus_.empty())
+      ImGui::TextWrapped("%s", referencePathStatus_.c_str());
+  } else {
+    drawRasterDisplaySelector("##DiagnosticRasterDisplay");
+    ImGui::BeginDisabled(gBufferViewMode_ == GBufferViewMode::Lit);
+    if (ImGui::Button("Return to Lit"))
+      gBufferViewMode_ = GBufferViewMode::Lit;
+    ImGui::EndDisabled();
+  }
+
+  if (ImGui::CollapsingHeader("GPU culling", ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::Checkbox("Freeze culling camera (F8)", &freezeCulling_);
+    if (freezeCulling_)
+      ImGui::TextColored(ImVec4(1.0f, 0.68f, 0.22f, 1.0f), "Culling is frozen");
+    const uint32_t frustumCulled = cullStatsTotal_ - std::min(cullStatsTotal_, cullStatsFrustum_);
+    const uint32_t occlusionCulled = cullStatsFrustum_ - std::min(cullStatsFrustum_, cullStatsOcclusion_);
+    ImGui::Text("Input  %u", cullStatsTotal_);
+    ImGui::TextWrapped("Frustum  %u passed / %u culled", cullStatsFrustum_, frustumCulled);
+    ImGui::TextWrapped("Occlusion  %u passed / %u culled", cullStatsOcclusion_, occlusionCulled);
+  }
+  if (!renderTechniqueDebugState_.panels.empty() && ImGui::CollapsingHeader("Technique diagnostics")) {
+    for (const auto &panel : renderTechniqueDebugState_.panels) {
+      const char *title = panel.title.empty() ? panel.id.c_str() : panel.title.c_str();
+      ImGui::PushID(panel.id.c_str());
+      if (ImGui::TreeNode(title)) {
+        for (const auto &control : panel.controls) {
+          ImGui::TextWrapped("%s", control.label.c_str());
+          ShowItemTooltip(control.kind);
+        }
+        ImGui::TreePop();
+      }
+      ImGui::PopID();
+    }
+  }
+}
+
+namespace {
+const char *RenderPassStateLabel(GuiRenderPassState state) {
+  switch (state) {
+    case GuiRenderPassState::Pending: return "Pending";
+    case GuiRenderPassState::Active: return "Active";
+    case GuiRenderPassState::Disabled: return "Disabled";
+    case GuiRenderPassState::Blocked: return "Blocked";
+    case GuiRenderPassState::NotNeeded: return "Not needed";
+  }
+  return "Pending";
+}
+
+bool SameRenderPass(const RenderPassToggle &pass, std::optional<uint32_t> id,
+                    std::string_view name) {
+  return pass.passId && id ? pass.passId == id : pass.name == name;
+}
+} // namespace
+
+void GuiManager::drawRendererDiagnosticsPasses() {
+  if (renderPassToggles_.empty()) {
+    ImGui::TextDisabled("No render passes available");
+    return;
+  }
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  ImGui::InputTextWithHint("##PassSearch", "Search passes", &rendererDiagnosticsPassSearch_);
+  ImGui::TextUnformatted("Pass status");
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  ImGui::Combo("##PassStatus", &rendererDiagnosticsPassFilter_,
+               "All states\0Active\0Disabled\0Blocked\0Not needed\0Pending\0");
+  constexpr std::array filters{GuiRenderPassState::Pending, GuiRenderPassState::Active,
+      GuiRenderPassState::Disabled, GuiRenderPassState::Blocked,
+      GuiRenderPassState::NotNeeded, GuiRenderPassState::Pending};
+  const auto matches = [&](const RenderPassToggle &pass) {
+    return (rendererDiagnosticsPassFilter_ == 0 || pass.state == filters[rendererDiagnosticsPassFilter_]) &&
+           (ContainsCaseInsensitive(pass.name, rendererDiagnosticsPassSearch_) ||
+            ContainsCaseInsensitive(pass.dependencyNote, rendererDiagnosticsPassSearch_));
+  };
+  const auto count = std::ranges::count_if(renderPassToggles_, matches);
+  ImGui::TextDisabled("%td of %zu passes", count, renderPassToggles_.size());
+  const auto &latest = rendererTelemetry_.latest;
+  if (latest.valid) {
+    ImGui::TextWrapped("Last frame  %u active / %u skipped", latest.graph.activePasses,
+                       latest.graph.skippedPasses);
+  }
+  if (ImGui::SmallButton("Enable all passes")) {
+    for (auto &pass : renderPassToggles_)
+      pass.enabled = true;
+  }
+  const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+  const float disableWidth = ImGui::CalcTextSize("Disable optional").x +
+                             2.0f * ImGui::GetStyle().FramePadding.x;
+  if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + disableWidth <= right)
+    ImGui::SameLine();
+  if (ImGui::SmallButton("Disable optional")) {
+    for (auto &pass : renderPassToggles_)
+      pass.enabled = pass.locked;
+  }
+
+  if (count > 0) {
+    const float dpi = ImGui::GetStyle().FontScaleDpi;
+    const float rowHeight = ImGui::GetTextLineHeightWithSpacing();
+    const float height = std::min(rowHeight * (static_cast<float>(count) + 1.3f),
+                                  std::clamp(ImGui::GetContentRegionAvail().y * 0.48f,
+                                             rowHeight * 4.0f, 240.0f * dpi));
+    constexpr auto flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
+        ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp;
+    if (ImGui::BeginTable("##DiagnosticsPasses", 2, flags, {0.0f, height})) {
+      ImGui::TableSetupColumn("Pass", ImGuiTableColumnFlags_WidthStretch);
+      ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed,
+                              ImGui::CalcTextSize("Not needed").x);
+      ImGui::TableSetupScrollFreeze(0, 1);
+      ImGui::TableHeadersRow();
+      for (const auto &pass : renderPassToggles_) {
+        if (!matches(pass))
+          continue;
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        const bool selected = SameRenderPass(pass, rendererDiagnosticsSelectedPassId_,
+                                             rendererDiagnosticsSelectedPassName_);
+        if (ImGui::Selectable(pass.name.c_str(), selected, ImGuiSelectableFlags_SpanAllColumns)) {
+          rendererDiagnosticsSelectedPassId_ = pass.passId;
+          rendererDiagnosticsSelectedPassName_ = pass.name;
+        }
+        ShowItemTooltip(pass.name);
+        ImGui::TableNextColumn();
+        const auto *state = RenderPassStateLabel(pass.state);
+        if (pass.state == GuiRenderPassState::Blocked)
+          ImGui::TextColored(ImVec4(1.0f, 0.68f, 0.22f, 1.0f), "%s", state);
+        else
+          ImGui::TextUnformatted(state);
+      }
+      ImGui::EndTable();
+    }
+  } else {
+    ImGui::TextDisabled("No passes match the filters");
+  }
+
+  const auto selected = std::ranges::find_if(renderPassToggles_, [&](const auto &pass) {
+    return SameRenderPass(pass, rendererDiagnosticsSelectedPassId_, rendererDiagnosticsSelectedPassName_);
+  });
+  if (selected == renderPassToggles_.end()) {
+    ImGui::TextDisabled("Select a pass for details");
     return;
   }
 
+  ImGui::SeparatorText("Selected pass");
+  ImGui::TextWrapped("%s", selected->name.c_str());
+  ImGui::Text("State  %s", RenderPassStateLabel(selected->state));
+  ImGui::BeginDisabled(selected->locked);
+  ImGui::Checkbox("Enabled (requested)", &selected->enabled);
+  ImGui::EndDisabled();
+  if (selected->locked && selected->dependencyNote.empty())
+    ImGui::TextWrapped("Protected core pass");
+  if (!selected->dependencyNote.empty())
+    ImGui::TextWrapped("%s", selected->dependencyNote.c_str());
+
+  const auto sample = std::ranges::find(latest.passes, selected->name,
+                                        &GuiRendererPassTelemetry::name);
+  if (latest.valid && sample != latest.passes.end()) {
+    if (!sample->status.empty() && sample->status != RenderPassStateLabel(selected->state))
+      ImGui::TextWrapped("Last frame  %s", sample->status.c_str());
+    if (!sample->blocker.empty() && !ContainsCaseInsensitive(selected->dependencyNote, sample->blocker))
+      ImGui::TextWrapped("Last frame blocker  %s", sample->blocker.c_str());
+    if (sample->cpuTimed)
+      ImGui::Text("CPU record  %.3f ms", sample->cpuRecordMs);
+    else
+      ImGui::TextDisabled("CPU record  Unavailable");
+    if (sample->gpuTimed)
+      ImGui::Text("Known GPU  %.3f ms", sample->gpuKnownMs);
+    else
+      ImGui::TextDisabled("Known GPU  Unavailable");
+  } else {
+    ImGui::TextDisabled("Waiting for pass telemetry");
+  }
+}
+
+void GuiManager::drawRendererDiagnosticsAssets() {
+  assetStreamingDetailsOpen_ = true;
+  int overlay = static_cast<int>(assetStreamingOverlay_);
+  ImGui::TextUnformatted("Viewport markers");
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  if (ImGui::Combo("##StreamingMarkers", &overlay, "Off\0Geometry LOD\0Texture residency\0"))
+    assetStreamingOverlay_ = static_cast<renderer::AssetStreamingOverlay>(overlay);
+
+  const auto &summary = assetStreamingSummary_;
+  constexpr double mib = 1024.0 * 1024.0;
+  constexpr double kib = 1024.0;
+  const auto memory = [](const char *label, uint64_t used, uint64_t peak, uint64_t limit) {
+    ImGui::TextUnformatted(label);
+    if (limit) {
+      ImGui::TextWrapped("%.2f / %.2f MiB (peak %.2f)", used / mib, limit / mib, peak / mib);
+      ImGui::ProgressBar(static_cast<float>(double(used) / double(limit)),
+                         ImVec2(-FLT_MIN, 4.0f * ImGui::GetStyle().FontScaleDpi), "");
+    } else {
+      ImGui::TextWrapped("%.2f MiB (peak %.2f)", used / mib, peak / mib);
+    }
+  };
+  ImGui::SeparatorText("Memory and transfers");
+  memory("Resident assets", summary.budget.used.residentBytes, summary.budget.peak.residentBytes,
+         summary.budget.limits.residentBytes);
+  memory("Staging", summary.budget.used.uploadBytes, summary.budget.peak.uploadBytes,
+         summary.budget.limits.uploadBytes);
+  if (summary.geometryPendingBytes || summary.texturePendingBytes)
+    ImGui::TextWrapped("Copy remaining  Geometry %.1f KiB / Textures %.1f KiB",
+                       summary.geometryPendingBytes / kib, summary.texturePendingBytes / kib);
+  ImGui::TextWrapped("Peak copy per frame  Geometry %.1f KiB / Textures %.1f KiB",
+                     summary.geometryPeakCopyBytes / kib, summary.texturePeakCopyBytes / kib);
+  ImGui::Text("Derived asset cache  %s", summary.assetCacheEnabled ? "Enabled" : "Off");
+
+  ImGui::SeparatorText("Geometry and textures");
+  ImGui::TextWrapped("Triangles  %llu / %llu", static_cast<unsigned long long>(summary.submittedTriangles),
+                     static_cast<unsigned long long>(summary.baseTriangles));
+  ImGui::TextWrapped("LOD instances  %llu full / %llu reduced / %llu coarse",
+                     static_cast<unsigned long long>(summary.geometryLevels[0]),
+                     static_cast<unsigned long long>(summary.geometryLevels[1]),
+                     static_cast<unsigned long long>(summary.geometryLevels[2]));
+  ImGui::TextWrapped("Streamed images  %llu total / %llu fallback / %llu waiting",
+                     static_cast<unsigned long long>(summary.textureImages),
+                     static_cast<unsigned long long>(summary.textureFallbackImages),
+                     static_cast<unsigned long long>(summary.textureWaitingImages));
+  ImGui::TextWrapped("Texture changes  %llu promotions / %llu evictions",
+                     static_cast<unsigned long long>(summary.texturePromotions),
+                     static_cast<unsigned long long>(summary.textureEvictions));
+}
+
+void GuiManager::drawRendererDiagnosticsTiming() {
+  const auto &telemetry = rendererTelemetry_;
   const auto &latest = telemetry.latest;
   if (!latest.valid) {
-    ImGui::TextDisabled("No renderer telemetry captured yet");
-    ImGui::End();
+    ImGui::TextDisabled("Waiting for the first completed frame");
     return;
   }
 
-  assetStreamingDetailsOpen_ = ImGui::CollapsingHeader("Asset streaming");
-  if (assetStreamingDetailsOpen_) {
-    int overlay = static_cast<int>(assetStreamingOverlay_);
-    if (ImGui::Combo("Viewport markers", &overlay, "Off\0Geometry LOD\0Texture residency\0"))
-      assetStreamingOverlay_ = static_cast<container::renderer::AssetStreamingOverlay>(overlay);
-    const auto& summary = assetStreamingSummary_;
-    constexpr auto mib = 1024.0 * 1024.0;
-    constexpr auto kib = 1024.0;
-    const auto memory = [](const char* label, uint64_t used, uint64_t peak, uint64_t limit) {
-      if (limit) {
-        ImGui::Text("%s  %.2f / %.2f MiB  (peak %.2f)", label, used / mib, limit / mib, peak / mib);
-        ImGui::ProgressBar(static_cast<float>(double(used) / double(limit)), ImVec2(-1, 4), "");
-      } else {
-        ImGui::Text("%s  %.2f MiB  (peak %.2f)", label, used / mib, peak / mib);
-      }
-    };
-    memory("Resident assets", summary.budget.used.residentBytes, summary.budget.peak.residentBytes,
-           summary.budget.limits.residentBytes);
-    memory("Staging", summary.budget.used.uploadBytes, summary.budget.peak.uploadBytes,
-           summary.budget.limits.uploadBytes);
-    if (summary.geometryPendingBytes || summary.texturePendingBytes)
-      ImGui::Text("Copy remaining   Geometry %.1f KiB   Textures %.1f KiB",
-                  summary.geometryPendingBytes / kib, summary.texturePendingBytes / kib);
-    ImGui::Text("Triangles   %llu / %llu", static_cast<unsigned long long>(summary.submittedTriangles),
-                static_cast<unsigned long long>(summary.baseTriangles));
-    ImGui::Text("LOD instances   %llu full   %llu reduced   %llu coarse",
-                static_cast<unsigned long long>(summary.geometryLevels[0]),
-                static_cast<unsigned long long>(summary.geometryLevels[1]),
-                static_cast<unsigned long long>(summary.geometryLevels[2]));
-    ImGui::Text("Streamed images   %llu total   %llu fallback   %llu waiting",
-                static_cast<unsigned long long>(summary.textureImages),
-                static_cast<unsigned long long>(summary.textureFallbackImages),
-                static_cast<unsigned long long>(summary.textureWaitingImages));
-    ImGui::Text("Texture changes   %llu promotions   %llu evictions",
-                static_cast<unsigned long long>(summary.texturePromotions),
-                static_cast<unsigned long long>(summary.textureEvictions));
-    ImGui::Text("Peak copy per frame   Geometry %.1f KiB   Textures %.1f KiB",
-                summary.geometryPeakCopyBytes / kib, summary.texturePeakCopyBytes / kib);
-    ImGui::Text("Derived asset cache   %s", summary.assetCacheEnabled ? "enabled" : "off");
-    ImGui::Separator();
-  }
-
-  const float frameMs =
-      TelemetryPhaseMs(latest, GuiRendererTelemetryPhase::Frame);
-  const float fps = frameMs > 0.0f ? 1000.0f / frameMs : 0.0f;
+  const float frameMs = TelemetryPhaseMs(latest, GuiRendererTelemetryPhase::Frame);
   const float gpuKnownMs = latest.timing.gpuKnownMs;
-
-  if (ImGui::BeginTable("TelemetrySummary", 4,
-                        ImGuiTableFlags_BordersInnerV |
-                            ImGuiTableFlags_SizingStretchSame)) {
+  const bool gpuMeasured = latest.graph.gpuTimedPasses > 0u || gpuKnownMs > 0.0f;
+  const float density = ImGui::GetStyle().FontScaleDpi;
+  const float available = ImGui::GetContentRegionAvail().x;
+  const int columns = available >= 400.0f * density ? 4 : available >= 196.0f * density ? 2 : 1;
+  if (ImGui::BeginTable("DiagnosticsSummary", columns, ImGuiTableFlags_SizingStretchSame)) {
     ImGui::TableNextColumn();
     ImGui::TextDisabled("FPS");
-    ImGui::Text("%.1f", fps);
+    if (frameMs > 0.0f)
+      ImGui::Text("%.1f", 1000.0f / frameMs);
+    else
+      ImGui::TextDisabled("Unavailable");
     ImGui::TableNextColumn();
     ImGui::TextDisabled("CPU frame");
-    ImGui::Text("%.3f ms", frameMs);
-    if (ImGui::IsItemHovered())
-      ImGui::SetTooltip("Elapsed draw-frame time, including GPU/image waits, presentation and screenshots. See CPU phases for processing costs.");
+    ImGui::TextWrapped("%.3f ms", frameMs);
+    ShowItemTooltip("Draw-frame elapsed time including waits, presentation and screenshots.");
     ImGui::TableNextColumn();
-    ImGui::TextDisabled("GPU known");
-    ImGui::Text("%.3f ms", gpuKnownMs);
+    ImGui::TextDisabled("Known GPU");
+    if (gpuMeasured)
+      ImGui::TextWrapped("%.3f ms", gpuKnownMs);
+    else
+      ImGui::TextDisabled("Unavailable");
     ImGui::TableNextColumn();
     ImGui::TextDisabled("CPU p95");
-    ImGui::Text("%.3f ms", telemetry.summary.p95CpuFrameMs);
+    if (telemetry.summary.frameCount > 0)
+      ImGui::TextWrapped("%.3f ms", telemetry.summary.p95CpuFrameMs);
+    else
+      ImGui::TextDisabled("Unavailable");
     ImGui::EndTable();
   }
 
-  ImGui::Text("Frame: %llu  Image: %u  Slot: %u / %u",
+  if (!telemetry.history.empty()) {
+    const auto plot = [&](const char *id, const char *label,
+                         float GuiRendererTelemetryHistorySample::*measure, float ymax) {
+      struct HistoryView {
+        const std::vector<GuiRendererTelemetryHistorySample> &samples;
+        float GuiRendererTelemetryHistorySample::*measure;
+      } view{telemetry.history, measure};
+      const auto sample = [](void *data, int index) -> float {
+        const auto &view = *static_cast<const HistoryView *>(data);
+        return view.samples[static_cast<size_t>(index)].*view.measure;
+      };
+      ImGui::TextUnformatted(label);
+      ImGui::PlotLines(id, sample, &view, static_cast<int>(telemetry.history.size()),
+                       0, nullptr, 0.0f, ymax, {ImGui::GetContentRegionAvail().x, 68.0f * density});
+    };
+    plot("##CpuHistory", "CPU frame history (ms)", &GuiRendererTelemetryHistorySample::cpuFrameMs,
+         std::max({16.67f, telemetry.summary.maxCpuFrameMs, frameMs}));
+    if (gpuMeasured || telemetry.summary.maxGpuKnownMs > 0.0f)
+      plot("##GpuHistory", "Known GPU history (ms)", &GuiRendererTelemetryHistorySample::gpuKnownMs,
+           std::max({1.0f, telemetry.summary.maxGpuKnownMs, gpuKnownMs}));
+  }
+
+  ImGui::TextWrapped("Frame: %llu  Image: %u  Slot: %u / %u",
               static_cast<unsigned long long>(latest.frameIndex),
               latest.imageIndex, latest.sync.frameSlot,
               latest.sync.maxFramesInFlight);
-  ImGuiTextStringView("GPU timing source", latest.timing.gpuSource);
+  ImGui::TextWrapped("GPU timing source  %s", latest.timing.gpuSource.empty()
+                        ? "Unavailable" : latest.timing.gpuSource.c_str());
+  ImGui::TextWrapped("Passes timed  %u CPU / %u GPU", latest.graph.cpuTimedPasses,
+                     latest.graph.gpuTimedPasses);
   ImGui::Text("GPU profiler: %s",
               latest.gpuProfiler.available ? "available" : "unavailable");
   if (latest.gpuProfiler.resultLatencyFrames > 0u) {
@@ -11702,7 +11830,7 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
     }
     ImGui::TreePop();
   }
-  ImGui::Text("Swapchain: %ux%u, %u images", latest.resources.swapchainWidth,
+  ImGui::TextWrapped("Swapchain: %ux%u, %u images", latest.resources.swapchainWidth,
               latest.resources.swapchainHeight,
               latest.resources.swapchainImageCount);
   if (latest.sync.serializedConcurrency) {
@@ -11712,29 +11840,7 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
       ImGui::TextWrapped("%s", latest.sync.concurrencyReason.c_str());
     }
   } else {
-    ImGui::Text("Concurrency: current frame fence");
-  }
-
-  if (!telemetry.history.empty()) {
-    std::vector<float> cpuHistory;
-    std::vector<float> gpuHistory;
-    cpuHistory.reserve(telemetry.history.size());
-    gpuHistory.reserve(telemetry.history.size());
-    for (const auto &sample : telemetry.history) {
-      cpuHistory.push_back(sample.cpuFrameMs);
-      gpuHistory.push_back(sample.gpuKnownMs);
-    }
-
-    const float cpuScaleMax =
-        std::max({16.67f, telemetry.summary.maxCpuFrameMs, frameMs});
-    ImGui::PlotLines("CPU frame ms", cpuHistory.data(),
-                     static_cast<int>(cpuHistory.size()), 0, nullptr, 0.0f,
-                     cpuScaleMax, ImVec2(0.0f, 72.0f));
-    const float gpuScaleMax =
-        std::max({1.0f, telemetry.summary.maxGpuKnownMs, gpuKnownMs});
-    ImGui::PlotLines("Known GPU ms", gpuHistory.data(),
-                     static_cast<int>(gpuHistory.size()), 0, nullptr, 0.0f,
-                     gpuScaleMax, ImVec2(0.0f, 72.0f));
+    ImGui::TextWrapped("Concurrency: current frame fence");
   }
 
   if (ImGui::CollapsingHeader("CPU phases", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -11767,22 +11873,26 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
         "Present",
     }};
 
-    if (ImGui::BeginTable("TelemetryCpuPhases", 3,
+    const bool showPercentage = available >= 245.0f * density;
+    if (ImGui::BeginTable("TelemetryCpuPhases", showPercentage ? 3 : 2,
                           ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                               ImGuiTableFlags_SizingStretchProp)) {
       ImGui::TableSetupColumn("Phase");
       ImGui::TableSetupColumn("CPU ms");
-      ImGui::TableSetupColumn("Frame %");
+      if (showPercentage)
+        ImGui::TableSetupColumn("Frame %");
       ImGui::TableHeadersRow();
       for (size_t i = 0; i < kPhases.size(); ++i) {
         const float phaseMs = TelemetryPhaseMs(latest, kPhases[i]);
         ImGui::TableNextRow();
         ImGui::TableNextColumn();
-        ImGui::TextUnformatted(kLabels[i]);
+        ImGui::TextWrapped("%s", kLabels[i]);
         ImGui::TableNextColumn();
         ImGui::Text("%.3f", phaseMs);
-        ImGui::TableNextColumn();
-        ImGui::Text("%.1f%%", PercentOf(phaseMs, frameMs));
+        if (showPercentage) {
+          ImGui::TableNextColumn();
+          ImGui::Text("%.1f%%", PercentOf(phaseMs, frameMs));
+        }
       }
       ImGui::EndTable();
     }
@@ -11790,18 +11900,18 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
 
   if (ImGui::CollapsingHeader("Workload and culling",
                               ImGuiTreeNodeFlags_DefaultOpen)) {
-    ImGui::Text("Objects: %u / capacity %u", latest.workload.objectCount,
+    ImGui::TextWrapped("Objects: %u / capacity %u", latest.workload.objectCount,
                 latest.resources.objectBufferCapacity);
-    ImGui::Text("Draws: %u total, %u opaque, %u transparent",
+    ImGui::TextWrapped("Draws: %u total, %u opaque, %u transparent",
                 latest.workload.totalDrawCount, latest.workload.opaqueDrawCount,
                 latest.workload.transparentDrawCount);
     ImGui::Text("OIT nodes: %u", latest.resources.oitNodeCapacity);
     if (latest.resources.oitStorageRangeLimited)
-      ImGui::TextUnformatted("Transparency storage is limited by the GPU buffer range.");
+      ImGui::TextWrapped("Transparency storage is limited by the GPU buffer range.");
     if (latest.resources.oitPoolOverflowed)
-      ImGui::TextUnformatted("Transparency exceeded the node pool. Some fragments were dropped.");
+      ImGui::TextWrapped("Transparency exceeded the node pool. Some fragments were dropped.");
     if (latest.resources.clusteredLightingFallback)
-      ImGui::Text("Clustered lighting unavailable at this resolution. Using up to %u fullscreen point lights.",
+      ImGui::TextWrapped("Clustered lighting unavailable at this resolution. Using up to %u fullscreen point lights.",
                   kMaxDeferredPointLights);
 
     const uint32_t frustumCulled =
@@ -11835,51 +11945,6 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
                 latest.lightCulling.clusteredLightingMs);
   }
 
-  if (ImGui::CollapsingHeader("Render graph", ImGuiTreeNodeFlags_DefaultOpen)) {
-    ImGui::Text("Passes: %u total, %u enabled, %u active, %u skipped",
-                latest.graph.totalPasses, latest.graph.enabledPasses,
-                latest.graph.activePasses, latest.graph.skippedPasses);
-    ImGui::Text("Timed passes: %u CPU, %u GPU", latest.graph.cpuTimedPasses,
-                latest.graph.gpuTimedPasses);
-    if (ImGui::BeginTable("TelemetryRenderGraph", 6,
-                          ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-                              ImGuiTableFlags_ScrollY,
-                          ImVec2(0.0f, 220.0f))) {
-      ImGui::TableSetupColumn("Pass");
-      ImGui::TableSetupColumn("Enabled");
-      ImGui::TableSetupColumn("State");
-      ImGui::TableSetupColumn("CPU ms");
-      ImGui::TableSetupColumn("Known GPU ms");
-      ImGui::TableSetupColumn("Blocker");
-      ImGui::TableHeadersRow();
-      for (const auto &pass : latest.passes) {
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn();
-        ImGui::TextUnformatted(pass.name.c_str());
-        ImGui::TableNextColumn();
-        ImGui::TextUnformatted(pass.enabled ? "yes" : "no");
-        ImGui::TableNextColumn();
-        if (pass.active) {
-          ImGui::TextColored(ImVec4(0.25f, 0.85f, 0.38f, 1.0f), "Active");
-        } else {
-          ImGui::TextColored(ImVec4(0.9f, 0.55f, 0.18f, 1.0f), "%s",
-                             pass.status.c_str());
-        }
-        ImGui::TableNextColumn();
-        ImGui::Text("%.3f", pass.cpuRecordMs);
-        ImGui::TableNextColumn();
-        if (pass.gpuTimed) {
-          ImGui::Text("%.3f", pass.gpuKnownMs);
-        } else {
-          ImGui::TextDisabled("-");
-        }
-        ImGui::TableNextColumn();
-        ImGui::TextUnformatted(pass.blocker.c_str());
-      }
-      ImGui::EndTable();
-    }
-  }
-
   if (ImGui::CollapsingHeader("Synchronization")) {
     ImGui::Text(
         "Wait for frame: %.3f ms",
@@ -11899,8 +11964,6 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
         "Device wait idle calls: %llu",
         static_cast<unsigned long long>(latest.sync.deviceWaitIdleCount));
   }
-
-  ImGui::End();
 }
 
 bool GuiManager::isCapturingInput() const {
@@ -11972,25 +12035,19 @@ void GuiManager::setBloomSettings(bool enabled, float threshold, float knee,
 
 void GuiManager::setRenderPassList(
     const std::vector<RenderPassToggle> &passes) {
-  // Rebuild the toggle list, preserving existing enabled states by name.
-  std::vector<RenderPassToggle> updated;
-  updated.reserve(passes.size());
-  for (const auto &incoming : passes) {
-    bool found = false;
-    for (const auto &existing : renderPassToggles_) {
-      if (existing.name == incoming.name) {
-        RenderPassToggle merged = existing;
-        merged.locked = incoming.locked;
-        merged.autoDisabled = incoming.autoDisabled;
-        merged.dependencyNote = incoming.dependencyNote;
-        updated.push_back(std::move(merged));
-        found = true;
-        break;
-      }
+  // Effective telemetry follows each publication. The UI owns only the user's
+  // enable request, and a protected pass always stays enabled.
+  auto updated = passes;
+  for (auto &pass : updated) {
+    if (pass.locked) {
+      pass.enabled = true;
+      continue;
     }
-    if (!found) {
-      updated.push_back(incoming);
-    }
+    const auto existing = std::ranges::find_if(renderPassToggles_, [&](const auto &oldPass) {
+      return SameRenderPass(oldPass, pass.passId, pass.name);
+    });
+    if (existing != renderPassToggles_.end())
+      pass.enabled = existing->enabled;
   }
   renderPassToggles_ = std::move(updated);
 }

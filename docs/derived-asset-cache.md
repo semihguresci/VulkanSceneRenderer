@@ -21,7 +21,7 @@ prepared data. Hardware acceleration structures are rebuilt on the device.
 
 ## Live diagnostics
 
-Open **Renderer Telemetry** and expand **Asset streaming** to inspect resident and
+Open **Renderer Diagnostics → Asset streaming** to inspect resident and
 staging usage, peaks and limits, submitted LODs, and pending uploads. The
 **Viewport markers** control shows active mesh LODs or the coarsest streamed mip
 bound by each material. An amber mip marker indicates that screen demand calls

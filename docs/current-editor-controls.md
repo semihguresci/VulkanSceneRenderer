@@ -24,7 +24,7 @@ Use **Reload Shaders (F5)** to load rebuilt shader files into an open editor.
 The editor uses the same **File**, **Edit**, **View**, and **Render** menus and
 command bar when robot sensors are active. **Inspector** on the command bar
 shows or hides **Scene Controls**. Drag panel tabs to dock or float Scene
-Controls, Folder Assets, Renderer Telemetry, Robot Sensors, and BIM Twin Replay.
+Controls, Folder Assets, Renderer Diagnostics, Robot Sensors, and BIM Twin Replay.
 Dear ImGui restores the saved arrangement when you reopen the app. Choose
 **View → Reset workspace layout** to rebuild the default docks. [Live robot sensors](bim-live-robot-sensors.md)
 
@@ -34,7 +34,7 @@ The **Scene Controls** panel has its own navigation shortcuts.
 - **Selection** jumps directly to the selected object's controls and opens its transform section.
 - **Material** jumps directly to the material inspector, including Assign and Make unique.
 
-The rest of the window remains one scrollable panel. Resize or move it as needed. Go to remains available while scrolling. **Renderer telemetry** focuses and expands the existing telemetry window. Unavailable glTF scene, material-variant and BIM routes explain what must be loaded.
+The rest of the window remains one scrollable panel. Resize or move it as needed. Go to remains available while scrolling. **View → Renderer Diagnostics** opens the dockable debug window. Unavailable glTF scene, material-variant and BIM routes explain what must be loaded.
 
 ## Load, merge and save
 
@@ -63,7 +63,7 @@ Use **Go to → glTF scenes** to select a scene from a loaded glTF asset. That c
 
 In Forward and Deferred raster, `MSFT_lod` switches authored geometry and
 material tiers as their projected coverage changes. Picking an alternate tier
-selects the original authored node. In **Renderer Telemetry → Asset streaming**,
+selects the original authored node. In **Renderer Diagnostics → Asset streaming**,
 the **Geometry LOD** viewport markers show the active geometry tier. The
 `geometryLod.authored` entries in PNG capture telemetry also report material
 tiers. Save As preserves the authored tier chain and its coverage hints.
@@ -391,8 +391,8 @@ preview before editing node visibility, authored cameras, or color grading.
 | **Shadows** | Choose supported Raster, Ray hard or Ray soft visibility and tune the existing quality/bias/budget settings. The panel reports ray-query support/effective status. |
 | **Global illumination (DDGI)** | Inspect support/activity, enable or pause probe GI, adjust tracing and volume settings, and use the existing volume Apply/Cancel/fit controls. Keep unapplied volume drafts distinct from active settings. |
 | **Exposure / anti-aliasing / bloom** | Edit manual/automatic exposure, TAA and bloom. TAA requires MSAA 1x; use **Reset temporal history** when needed. DDGI sits between the TAA and bloom sections in the existing scroll layout. |
-| **Diagnostics / render passes** | Inspect culling and technique information; enable/disable optional render passes. Protected passes stay locked and dependencies can disable optional passes. **F8** freezes the culling camera. |
-| **Renderer telemetry** | Read CPU phases, workload/culling, render graph and synchronization measurements in the separate window. GPU timing describes completed work and may have limited coverage. |
+| **Diagnostics / render passes** | Open the searchable **Passes** tab. Select a pass to see its execution state, blocker and available timings. Optional passes can be toggled here. **F8** freezes the culling camera. |
+| **Renderer telemetry** | Open the **Timing** tab in Renderer Diagnostics for CPU phases, workload, culling, and synchronization. GPU timings describe completed work and may have limited coverage. |
 
 Use `--bounce-intensity F` in `[0,2]` to override the artistic raster fill at
 startup and across scene reloads. `--bounce-intensity 0` removes that fill while

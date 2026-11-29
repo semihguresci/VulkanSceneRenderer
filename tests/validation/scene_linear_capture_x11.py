@@ -219,10 +219,10 @@ class X11Desktop:
 
     def find(self, pid):
         matches = [window for window in self._children()
-                   if self._pid(window) == pid and self._title(window) == b"Vulkan"]
+                   if self._pid(window) == pid and self._title(window) == b"VulkanSceneRenderer"]
         # A root child may disappear between querying the tree and its properties.
         self._sync(allow_bad_window=True)
-        require(len(matches) <= 1, f"Multiple Vulkan windows belong to process {pid}")
+        require(len(matches) <= 1, f"Multiple renderer windows belong to process {pid}")
         return matches[0] if matches else None
 
     def _attributes(self, window):

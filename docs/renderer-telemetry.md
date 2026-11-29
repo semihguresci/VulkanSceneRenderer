@@ -1,36 +1,29 @@
-# Renderer Telemetry
+# Renderer Diagnostics
 
 Renderer telemetry captures per-frame CPU timing, GPU pass timing, render graph
 state, synchronization state, workload size, culling counters, and resource
 capacity. It is intended for live debugging first, with enough structure to be
 useful in automated smoke runs.
 
-## Runtime View
+## Runtime view
 
-The live ImGui window is named `Renderer Telemetry`. It shows:
+Open **View → Renderer Diagnostics**. Dock it alongside Scene Controls or drag
+its tab into a floating panel within the editor. The Windows title bar identifies
+the app as **VulkanSceneRenderer** and follows the system dark-mode setting on
+supported versions of Windows.
 
-- FPS, CPU frame time, known GPU time, and CPU p95 over the recent history.
-- Current frame index, swapchain image index, frame slot, and max frames in
-  flight.
-- GPU timing source and profiler status.
-- Swapchain dimensions and image count.
-- Concurrency mode and the reason serialized frame submission is still active.
-- CPU phase timings for frame wait, readbacks, image acquire, image fence wait,
-  resource growth, GUI, scene update, descriptor updates, command recording,
-  queue submit, screenshot capture, and present.
-- Workload counts: objects, draw calls, submitted lights, and OIT node
-  capacity.
-- Culling counters for frustum and occlusion results.
-- Light clustering counters, including active clusters, max lights per cluster,
-  dropped light references, and the legacy tile-light timing fallback.
-- Render graph pass state, including enabled/active/skipped state, skip reason,
-  CPU record time, GPU timing availability, and blocker resource or pass.
-- Synchronization counters for swapchain recreates and `vkDeviceWaitIdle`
-  calls.
-- The **Asset streaming** section shows memory and staging peaks, geometry LOD,
-  texture residency, and pending copies. Its viewport markers and the capture
-  fields for startup, cache events, and AS builds are described in
-  [Derived asset cache and streaming diagnostics](derived-asset-cache.md).
+- **Viewport** lists debug views supported by the active rendering technique.
+  Use **Return to Lit** or **Return to Beauty** to restore the regular viewport.
+- **Timing** shows frame history, CPU phases, GPU timing availability, profiler
+  status, swapchain and synchronization details, culling, workload and GPU
+  hardware sensors.
+- **Passes** filters by name and status. Select a row to find the full pass name,
+  execution reason, CPU record time, and any GPU result. Optional passes can be
+  toggled here. A blocked pass keeps its requested setting and can resume when
+  its required pass becomes active again. Protected passes stay enabled.
+- **Asset streaming** shows memory and staging peaks, geometry LOD, texture
+  residency, and pending copies. It also controls the viewport markers.
+  [Derived asset cache and streaming diagnostics](derived-asset-cache.md)
 
 ## Code Ownership
 
@@ -93,9 +86,8 @@ signals. The GUI reports the collection latency in frames. With serialized
 graphics this normally takes one frame. The overlapping policy can collect
 later, depending on completion and slot reuse.
 
-The pass table distinguishes between missing GPU data and a valid zero-duration
-query result. A pass with a valid GPU query result displays `0.000`; a pass
-without GPU timing displays `-`.
+The selected-pass details distinguish between missing GPU data and a valid
+zero-duration query result.
 
 ## Validation
 

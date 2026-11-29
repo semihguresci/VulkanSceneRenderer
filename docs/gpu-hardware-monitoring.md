@@ -1,7 +1,7 @@
 # GPU hardware monitoring
 
 Set `CONTAINER_MONITOR_GPU=1` before launching the viewer, then expand **GPU
-hardware sensors** in **Renderer Telemetry**. Monitoring starts only in the
+hardware sensors** in **Renderer Diagnostics → Timing**. Monitoring starts only in the
 interactive viewer with that environment setting. To include it in capture or
 benchmark telemetry, pass `--gpu-hardware-telemetry`. This also works with
 `--no-ui`. The panel and capture export share one worker when both are active.

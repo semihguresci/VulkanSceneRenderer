@@ -3,6 +3,9 @@ add_library(VulkanSceneRenderer_Core
     app/Application.cpp
     app/ApplicationSensorCamera.cpp
 )
+if(WIN32)
+    target_link_libraries(VulkanSceneRenderer_Core PRIVATE dwmapi)
+endif()
 
 add_library(VulkanSceneRenderer_fingerprint
     utility/ContentFingerprint.cpp utility/DerivedAssetCache.cpp

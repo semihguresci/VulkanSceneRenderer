@@ -312,6 +312,12 @@ class RenderGraph {
   [[nodiscard]] std::span<const RenderPassExecutionStatus> executionStatuses() const;
   [[nodiscard]] std::span<const RenderPassId> lastFrameActiveExecutionPassIds() const;
   [[nodiscard]] std::span<const RenderPassExecutionStatus> lastFrameExecutionStatuses() const;
+  // The last-frame accessors fall back to the static plan before a frame is
+  // prepared. A toggle or graph edit can also invalidate a retained frame.
+  [[nodiscard]] bool hasCurrentPreparedFrame() const {
+    return !preparedFramePlanDirty_ && !executionOrderDirty_ && !activePlanDirty_ &&
+           !lastFrameExecutionStatuses_.empty();
+  }
   [[nodiscard]] const RenderPassExecutionStatus* executionStatus(RenderPassId id) const;
   [[nodiscard]] bool isPassActive(RenderPassId id) const;
   [[nodiscard]] std::span<const RenderResourceEdge> resourceEdges() const;

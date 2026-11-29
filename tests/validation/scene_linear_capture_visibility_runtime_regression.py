@@ -140,7 +140,7 @@ class Win32Desktop:
             if owner.value == pid:
                 title = ct.create_unicode_buffer(32)
                 self.title(hwnd, title, len(title))
-                if title.value == "Vulkan":
+                if title.value == "VulkanSceneRenderer":
                     found.append(hwnd)
             return True
 
