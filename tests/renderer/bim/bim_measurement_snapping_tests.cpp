@@ -1,12 +1,22 @@
+#include "Container/geometry/GltfModelLoader.h"
+#include "Container/geometry/IfcTessellatedLoader.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/ViewportMeasurementUnits.h"
+#include "Container/utility/GltfSceneInstancing.h"
 
 #include <gtest/gtest.h>
+#include <glm/gtc/matrix_transform.hpp>
 
 #include <array>
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <limits>
 #include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using container::renderer::BestBimSnapCandidate;
@@ -353,3 +363,134 @@ TEST(BimMeasurementSnappingTests, InfiniteReverseZCameraMakesFinitePickRay) {
       ((point.z - ray->origin.z) / ray->direction.z);
   EXPECT_NEAR(glm::length(hit - point), 0.0, 1.0e-12);
 }
+
+namespace {
+
+struct ImportedRulerTriangle {
+  std::string occurrence;
+  std::array<glm::dvec3, 3> vertices;
+  glm::dmat4 placement;
+};
+
+constexpr float kRulerImportScale = 2.0f;
+
+std::filesystem::path RulerFixture(const char* name) {
+  return std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
+         "fixtures" / "measurement" / name;
+}
+
+void VerifyImportedRuler(std::span<const ImportedRulerTriangle> triangles,
+                         double metersPerRendererUnit) {
+  using namespace container::renderer;
+  const std::array expected{glm::dvec3(1, 1, -2), glm::dvec3(4, 1, -2), glm::dvec3(4, 5, -2)};
+  const std::array names{"Anchor A", "Anchor B", "Anchor C"};
+  const glm::dmat4 projection(container::math::orthoRH_ReverseZ(
+      -8.0f, 8.0f, -8.0f, 8.0f, 0.1f, 100.0f));
+  const auto view = glm::lookAt(glm::dvec3(5, 6, 16), glm::dvec3(5, 6, -4), glm::dvec3(0, 1, 0));
+  const auto viewProjection = projection * view;
+  const auto inverseViewProjection = glm::inverse(viewProjection);
+  std::array<glm::dvec3, 3> points;
+  for (size_t index = 0; index < expected.size(); ++index) {
+    SCOPED_TRACE(names[index]);
+    const glm::dvec3 expectedWorld = expected[index] * double(kRulerImportScale);
+    const auto pixel = ProjectMeasurementPoint(viewProjection, kViewport, expectedWorld);
+    ASSERT_TRUE(pixel);
+    const auto ray = MakeMeasurementPickRay(inverseViewProjection, kViewport, pixel->screenPixels);
+    ASSERT_TRUE(ray);
+
+    std::optional<MeasurementSurfaceHit> nearest;
+    std::string_view occurrence;
+    for (const auto& triangle : triangles) {
+      const auto hit = IntersectMeasurementTriangle(ray->origin, ray->direction,
+                                                   triangle.vertices, triangle.placement);
+      if (hit && (!nearest || hit->distance < nearest->distance)) {
+        nearest = hit;
+        occurrence = triangle.occurrence;
+      }
+    }
+    ASSERT_TRUE(nearest);
+    EXPECT_EQ(occurrence, names[index]);
+    const auto snap = ResolveMeasurementSnap(*nearest, MeasurementSnapKind::HitPoint,
+        viewProjection, kViewport, pixel->screenPixels, 12.0);
+    ASSERT_TRUE(snap);
+    EXPECT_LT(glm::length(snap->worldPosition - expectedWorld), 1e-5);
+    points[index] = snap->worldPosition;
+  }
+
+  const std::array chain{points[0], points[1], points[1], points[2]};
+  const auto ruler = MeasureViewportRuler(chain, metersPerRendererUnit);
+  ASSERT_TRUE(ruler);
+  ASSERT_EQ(ruler->segments.size(), 3u);
+  constexpr double tolerance = 1e-5;
+  EXPECT_NEAR(ruler->segments[0].distance, 3.0, tolerance);
+  EXPECT_DOUBLE_EQ(ruler->segments[1].distance, 0.0);
+  EXPECT_DOUBLE_EQ(ruler->segments[1].horizontalDistance, 0.0);
+  EXPECT_DOUBLE_EQ(ruler->segments[1].elevationDelta, 0.0);
+  EXPECT_NEAR(ruler->segments[2].distance, 4.0, tolerance);
+  EXPECT_NEAR(ruler->segments[2].horizontalDistance, 0.0, tolerance);
+  EXPECT_NEAR(ruler->segments[2].elevationDelta, 4.0, tolerance);
+  EXPECT_NEAR(ruler->total.distance, 7.0, tolerance);
+  EXPECT_NEAR(ruler->total.horizontalDistance, 3.0, tolerance);
+  EXPECT_NEAR(ruler->total.elevationDelta, 4.0, tolerance);
+  EXPECT_NEAR(ruler->endpointSpan.distance, 5.0, tolerance);
+  EXPECT_NEAR(ruler->endpointSpan.horizontalDistance, 3.0, tolerance);
+  EXPECT_NEAR(ruler->endpointSpan.elevationDelta, 4.0, tolerance);
+  const auto centimeters = GetMeasurementDisplayUnits(MeasurementDisplayUnit::Centimeters, true);
+  const auto millimeters = GetMeasurementDisplayUnits(MeasurementDisplayUnit::Millimeters, true);
+  EXPECT_NEAR(ruler->endpointSpan.distance * centimeters.multiplier, 500.0, tolerance * 100.0);
+  EXPECT_NEAR(ruler->endpointSpan.distance * millimeters.multiplier, 5000.0, tolerance * 1000.0);
+  EXPECT_NEAR(ruler->endpointSpan.distance, 5.0, tolerance);
+}
+
+TEST(BimMeasurementSnappingTests, ImportedGltfMetreRulerUsesScaledOccurrences) {
+  const auto model = container::geometry::gltf::LoadModelWithSource(RulerFixture("ruler-metres.gltf").string());
+  ASSERT_EQ(model.model.primitiveRanges().size(), 1u);
+  const std::array materials{0u};
+  const auto graph = container::scene::BuildGltfSceneHierarchy(model.gltfModel, model.instancing,
+      materials, glm::scale(glm::mat4(1.0f), glm::vec3(kRulerImportScale)));
+  ASSERT_EQ(graph.renderableNodes().size(), 3u);
+  std::vector<ImportedRulerTriangle> triangles;
+  for (const uint32_t id : graph.renderableNodes()) {
+    const auto* node = graph.getNode(id);
+    ASSERT_NE(node, nullptr);
+    const auto* occurrence = graph.getNode(node->parent);
+    ASSERT_NE(occurrence, nullptr);
+    ASSERT_EQ(node->primitiveIndex, 0u);
+    const auto& range = model.model.primitiveRanges().front();
+    ASSERT_EQ(range.indexCount, 3u);
+    ImportedRulerTriangle triangle{.occurrence = occurrence->name, .placement = glm::dmat4(node->worldTransform)};
+    for (size_t corner = 0; corner < triangle.vertices.size(); ++corner) {
+      const auto vertex = model.model.indices().at(range.firstIndex + corner);
+      triangle.vertices[corner] = glm::dvec3(model.model.vertices().at(vertex).position);
+    }
+    triangles.push_back(std::move(triangle));
+  }
+  VerifyImportedRuler(triangles, 1.0 / kRulerImportScale);
+}
+
+TEST(BimMeasurementSnappingTests, ImportedIfcMillimetreRulerUsesMappedPlacements) {
+  const auto model = container::geometry::ifc::LoadFromFile(RulerFixture("ruler-millimetres.ifc"),
+                                                            kRulerImportScale);
+  ASSERT_EQ(model.elements.size(), 3u);
+  ASSERT_EQ(model.meshRanges.size(), 1u);
+  ASSERT_TRUE(model.unitMetadata.hasMetersPerUnit);
+  EXPECT_NEAR(model.unitMetadata.metersPerUnit, 0.001, 1e-9);
+  ASSERT_TRUE(model.semanticUnitContext);
+  ASSERT_TRUE(model.semanticUnitContext->metersPerImportedUnit);
+  const auto& range = model.meshRanges.front();
+  ASSERT_EQ(range.indexCount, 3u);
+  std::vector<ImportedRulerTriangle> triangles;
+  for (const auto& occurrence : model.elements) {
+    ASSERT_EQ(occurrence.meshId, range.meshId);
+    ImportedRulerTriangle triangle{.occurrence = occurrence.displayName,
+                                  .placement = glm::dmat4(occurrence.transform)};
+    for (size_t corner = 0; corner < triangle.vertices.size(); ++corner) {
+      const auto vertex = model.indices.at(range.firstIndex + corner);
+      triangle.vertices[corner] = glm::dvec3(model.vertices.at(vertex).position);
+    }
+    triangles.push_back(std::move(triangle));
+  }
+  VerifyImportedRuler(triangles, *model.semanticUnitContext->metersPerImportedUnit);
+}
+
+} // namespace

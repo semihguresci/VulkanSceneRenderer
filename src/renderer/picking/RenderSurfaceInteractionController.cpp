@@ -307,11 +307,17 @@ void RenderSurfaceInteractionController::handleToolShortcuts(
       setToolWithStatus(container::ui::ViewportTool::Measure, "Measure");
     return;
   }
-  if (state_.tool == container::ui::ViewportTool::Measure && !commandModifier &&
-      (input.keyPressed(GLFW_KEY_ENTER) || input.keyPressed(GLFW_KEY_KP_ENTER))) {
-    if (context.finishMeasurement && context.finishMeasurement())
-      setTool(container::ui::ViewportTool::Select);
-    return;
+  if (state_.tool == container::ui::ViewportTool::Measure && !commandModifier) {
+    if (input.keyPressed(GLFW_KEY_ENTER) || input.keyPressed(GLFW_KEY_KP_ENTER)) {
+      if (context.finishMeasurement && context.finishMeasurement())
+        setTool(container::ui::ViewportTool::Select);
+      return;
+    }
+    if (input.keyPressed(GLFW_KEY_BACKSPACE)) {
+      if (context.undoMeasurementPoint)
+        context.undoMeasurementPoint();
+      return;
+    }
   }
 
   if (input.keyPressed(GLFW_KEY_W)) {
@@ -520,12 +526,10 @@ void RenderSurfaceInteractionController::handleViewportActions(
              state_.tool == container::ui::ViewportTool::Measure &&
              state_.gesture == container::ui::ViewportGesture::None &&
              !anyAltKeyDown(input) && context.selectAtCursor) {
-    const auto press = std::ranges::find_if(input.leftButtonMotions,
-        [](const auto& motion) { return motion.pressed; });
-    if (press != input.leftButtonMotions.end())
-      context.selectAtCursor(press->pressX, press->pressY);
-    else
-      context.selectAtCursor(input.framebufferCursorX, input.framebufferCursorY);
+    for (const auto& motion : input.leftButtonMotions) {
+      if (motion.pressed)
+        context.selectAtCursor(motion.pressX, motion.pressY);
+    }
   }
 
   if (state_.gesture == container::ui::ViewportGesture::None &&

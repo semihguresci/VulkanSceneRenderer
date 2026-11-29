@@ -1039,6 +1039,7 @@ public:
   void setMeasurementSceneScale(std::optional<double> metersPerRendererUnit);
   void updateMeasurementCandidate(std::optional<MeasurementCandidate> candidate);
   bool commitMeasurementCandidate();
+  bool undoMeasurementPoint();
   bool finishMeasurement();
   void cancelMeasurement();
   void resetMeasurements();
@@ -1573,8 +1574,19 @@ private:
   void drawRendererDiagnosticsTiming();
   void drawRendererDiagnosticsPasses();
   void drawRendererDiagnosticsAssets();
-  void drawMeasurementPointInput(size_t index);
-  [[nodiscard]] container::renderer::MeasurementScale measurementDraftScale() const;
+  enum class MeasurementMode { TwoPoint, Chained };
+  struct MeasurementAnchor;
+  void clearMeasurementDraft();
+  void editSavedMeasurement(size_t index);
+  void drawMeasurementAnchors();
+  [[nodiscard]] bool measurementIsChained() const;
+  [[nodiscard]] bool canPlaceMeasurementPoint() const;
+  bool setMeasurementAnchor(MeasurementAnchor anchor,
+                            std::optional<size_t> replacement = std::nullopt);
+  [[nodiscard]] container::renderer::MeasurementScale measurementDraftScale(
+      const MeasurementCandidate *prospective = nullptr) const;
+  [[nodiscard]] std::optional<container::renderer::ViewportRulerDistance>
+  measureDraftPath(double unitsToMeters) const;
   void drawDdgiControls();
   void drawDdgiRoomPlanControls();
   void drawBimHardClashPanel(const BimInspectionState &inspection);
@@ -1590,16 +1602,16 @@ private:
     container::renderer::BimSnapKind snapKind{};
   };
 
-  struct MeasurementPointEntry {
-    std::optional<MeasurementCandidate> point{};
-    glm::dvec3 numericPosition{0.0};
+  struct MeasurementAnchor {
+    MeasurementCandidate point{};
     bool fromGeometry{false};
   };
 
   struct SavedMeasurement {
     uint32_t id{0};
-    std::array<MeasurementCandidate, 2> points{};
-    container::renderer::ViewportDistance distance{};
+    MeasurementMode mode{MeasurementMode::TwoPoint};
+    std::vector<MeasurementAnchor> points{};
+    container::renderer::ViewportRulerDistance path{};
     container::renderer::MeasurementScale scale{};
   };
 
@@ -1938,7 +1950,17 @@ private:
   std::optional<double> declaredMeasurementScale_{};
   double measurementScaleInput_{1.0};
   std::optional<MeasurementCandidate> measurementCandidate_{};
-  std::array<MeasurementPointEntry, 2> measurementPoints_{};
+  MeasurementMode measurementMode_{MeasurementMode::TwoPoint};
+  container::renderer::MeasurementDisplayUnit measurementDisplayUnit_{
+      container::renderer::MeasurementDisplayUnit::Meters};
+  std::vector<MeasurementAnchor> measurementPoints_{};
+  std::optional<size_t> measurementMovingAnchor_{};
+  std::optional<size_t> measurementSelectedAnchor_{};
+  glm::dvec3 measurementNumericAppend_{0.0};
+  glm::dvec3 measurementNumericEdit_{0.0};
+  std::optional<size_t> measurementEditingIndex_{};
+  std::optional<double> measurementEditDeclaredScale_{};
+  double measurementEditScaleInput_{1.0};
   std::vector<SavedMeasurement> savedMeasurements_{};
   uint32_t nextMeasurementId_{1};
   std::optional<size_t> selectedMeasurement_{};

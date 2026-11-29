@@ -102,11 +102,19 @@ Use **Undo (Ctrl+Z)** and **Redo (Ctrl+Y)** at the top of Scene Controls for rec
 ### Measure model geometry
 
 Choose **Measure** in the command bar or press **M** with the viewport active.
-The **Measurements** panel can dock alongside Scene Controls. Hover over BIM or
-glTF geometry to preview the point, snap kind and occurrence. Click to place each
-endpoint, or enter its X, Y and Z coordinates in the panel. **Finish** or
-**Enter** saves the measurement to the session. **Cancel** or **Esc** discards
-the draft when the viewport has focus.
+The **Measurements** panel can dock alongside Scene Controls. In **Two-point**
+mode, pick a start point and hover over a second point on the same occurrence or
+another one. The viewport previews the line, snap, and distance before you
+click to place the end point. In **Chained** mode, keep clicking to add segments.
+The panel shows each segment, the total length, and the straight-line distance,
+horizontal projection, and elevation difference between the end points.
+
+Choose **Undo last point** or press **Backspace** while the viewport has focus.
+Select an anchor and choose **Pick replacement** to move it onto another surface,
+or enter X, Y and Z coordinates and choose **Use coordinates**. **Finish** or
+**Enter** saves the measurement to the session. Select a saved measurement and
+choose **Edit saved measurement** to revise it. Choose **Cancel** or press **Esc**
+from the viewport to discard the draft.
 
 **Visible surface hit** measures the geometry under the pointer. Choose **Mesh
 vertex**, **Mesh edge**, **Mesh edge midpoint** or **Face interior** to pick mesh
@@ -114,14 +122,18 @@ features. **Bounds center** and **Bounds corner** measure the occurrence's box.
 The snap radius uses display pixels and is independent of the renderer's internal
 resolution scale.
 
-Coordinates are in the renderer's local, Y-up frame. Measurements use canonical
-mesh positions with the occurrence's transforms applied. Physical readouts use
-the IFC length unit or glTF's metre convention and account for the import scale.
+Coordinates are in the renderer's local, Y-up frame. IFC's source Z axis maps
+to the project up direction in this frame, and glTF uses Y up. Measurements use
+canonical mesh positions with the occurrence's transforms applied. Physical
+readouts use the IFC length unit or glTF's metre convention and account for the
+import scale. Use **Display units** to show metres, centimetres, or millimetres
+at millimetre precision.
 When the scale is unknown, enter **Metres per renderer unit** to obtain a physical
-readout. If two sources use different calibrations, a shared scale must be declared
-for their common renderer frame. Distances use double-precision local differences
-before any displayed BIM origin offset is added. Saved readouts retain the scale
-and measured values from the time you finished the measurement.
+readout. If sources in one measurement use different calibrations, declare a
+shared scale for their common renderer frame. Distances use double-precision
+local differences before any displayed BIM origin offset is added. Saved
+readouts retain the scale and measured values from the time you finished the
+measurement.
 
 [glTF coordinate system and units](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#coordinate-system-and-units)
 

@@ -69,4 +69,52 @@ MeasureViewportDistance(glm::dvec3 a, glm::dvec3 b, double unitsToMeters) {
   return ViewportDistance{distance, horizontal, delta.y};
 }
 
+std::optional<ViewportRulerDistance>
+MeasureViewportRuler(std::span<const glm::dvec3> positions, double unitsToMeters) {
+  if (positions.size() < 2u) {
+    return std::nullopt;
+  }
+
+  const auto endpointSpan = MeasureViewportDistance(positions.front(), positions.back(),
+                                                     unitsToMeters);
+  if (!endpointSpan) {
+    return std::nullopt;
+  }
+
+  ViewportRulerDistance result{};
+  result.endpointSpan = *endpointSpan;
+  result.total.elevationDelta = endpointSpan->elevationDelta;
+  result.segments.reserve(positions.size() - 1u);
+  for (size_t index = 1; index < positions.size(); ++index) {
+    const auto segment = MeasureViewportDistance(positions[index - 1u], positions[index],
+                                                 unitsToMeters);
+    if (!segment) {
+      return std::nullopt;
+    }
+    result.segments.push_back(*segment);
+    result.total.distance += segment->distance;
+    result.total.horizontalDistance += segment->horizontalDistance;
+  }
+  if (!std::isfinite(result.total.distance) || !std::isfinite(result.total.horizontalDistance)) {
+    return std::nullopt;
+  }
+  return result;
+}
+
+MeasurementDisplayUnits GetMeasurementDisplayUnits(MeasurementDisplayUnit unit,
+                                                   bool hasPhysicalScale) {
+  if (!hasPhysicalScale) {
+    return {1.0, "renderer units"};
+  }
+  switch (unit) {
+  case MeasurementDisplayUnit::Meters:
+    return {1.0, "m"};
+  case MeasurementDisplayUnit::Centimeters:
+    return {100.0, "cm"};
+  case MeasurementDisplayUnit::Millimeters:
+    return {1000.0, "mm"};
+  }
+  return {};
+}
+
 } // namespace container::renderer
