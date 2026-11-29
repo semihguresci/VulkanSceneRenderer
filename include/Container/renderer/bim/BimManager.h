@@ -73,6 +73,7 @@ class BimMetadataIndex;
 class BimStatisticsCache;
 struct BimDrawFilterStateInputs;
 struct BimFrameMeshDrawLists;
+struct MeasurementSurfaceHit;
 
 struct BimDerivedCacheReport {
   util::DerivedAssetCacheStatus status{util::DerivedAssetCacheStatus::Disabled};
@@ -324,6 +325,8 @@ struct BimDrawFilter {
   // Immutable occurrence-indexed visibility. A zero byte hides that occurrence
   // in addition to the regular editor filters.
   std::shared_ptr<const std::vector<uint8_t>> componentVisibility;
+
+  bool operator==(const BimDrawFilter &) const = default;
 
   [[nodiscard]] bool active() const {
     return (typeFilterEnabled && !type.empty()) ||
@@ -1039,6 +1042,12 @@ public:
       double cursorX, double cursorY, bool sectionPlaneEnabled = false,
       glm::vec4 sectionPlane = {0.0f, 1.0f, 0.0f, 0.0f},
       const container::gpu::SceneClipState &boxClip = {}) const;
+  [[nodiscard]] BimPickHit pickMeasurementSurface(
+      const container::gpu::CameraData &cameraData, VkExtent2D viewportExtent,
+      double cursorX, double cursorY, bool sectionPlaneEnabled,
+      glm::vec4 sectionPlane, const container::gpu::SceneClipState &boxClip,
+      const BimDrawFilter &filter, std::optional<uint32_t> visibleObjectIndex,
+      MeasurementSurfaceHit &surface) const;
   void
   collectDrawCommandsForObject(uint32_t objectIndex,
                                std::vector<DrawCommand> &outCommands) const;
@@ -1108,7 +1117,9 @@ private:
       double cursorX, double cursorY, bool includeOpaque,
       bool includeTransparent, bool sectionPlaneEnabled, glm::vec4 sectionPlane,
       bool skipNativeCurveStrokes, bool nativeCurveStrokesOnly, const BimDrawFilter *filter,
-      const container::gpu::SceneClipState &boxClip) const;
+      const container::gpu::SceneClipState &boxClip,
+      std::optional<uint32_t> visibleObjectIndex = {},
+      MeasurementSurfaceHit *measurementSurface = nullptr) const;
   void uploadGeometry(std::span<const container::geometry::Vertex> vertices,
                       std::span<const uint32_t> indices,
                       std::optional<size_t> sourceIndexCount = std::nullopt);

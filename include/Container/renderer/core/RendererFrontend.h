@@ -940,6 +940,8 @@ private:
     container::gpu::CameraData cameraData{};
   };
   HoverPickCache hoverPickCache_{};
+  struct MeasurementCursorState;
+  std::unique_ptr<MeasurementCursorState> measurementCursorState_{};
   std::vector<DrawCommand> hoveredBimDrawCommands_{};
   std::vector<DrawCommand> selectedBimDrawCommands_{};
   std::vector<DrawCommand> hoveredBimNativePointDrawCommands_{};
@@ -1353,6 +1355,10 @@ private:
   uint64_t bimViewpointVisibilityGeneration_{};
   void presentSceneControls();
   void selectMeshNodeAtCursor(double cursorX, double cursorY);
+  void updateMeasurementAtCursor(double cursorX, double cursorY, bool commit);
+  void clearMeasurementCandidate();
+  [[nodiscard]] std::optional<double> gltfMeasurementScale() const;
+  [[nodiscard]] std::optional<double> measurementSceneScale() const;
   void selectBimObject(uint32_t objectIndex,
                        std::optional<glm::vec3> anchorPoint = std::nullopt);
   void hoverMeshNodeAtCursor(double cursorX, double cursorY);

@@ -92,12 +92,38 @@ source geometry for drawing and picking.
 
 Click **Selection** for the selected node's numeric transform. The **Mesh** chooser selects a renderable node. **Go to → Camera / scene transforms** exposes camera and whole-scene transforms.
 
-The command bar provides **Select**, **Move**, **Rotate**, and **Scale**. **Tool
+The command bar provides **Select**, **Move**, **Rotate**, **Scale**, and **Measure**. **Tool
 settings** opens local and world space, axis constraints, snapping, and the
 Revit and Blender navigation presets. Hover the navigation control for the
 mouse gestures.
 
 Use **Undo (Ctrl+Z)** and **Redo (Ctrl+Y)** at the top of Scene Controls for recorded edits. Hover their buttons to see the action names. Simulation transport and renderer quality settings are separate from scene-edit history.
+
+### Measure model geometry
+
+Choose **Measure** in the command bar or press **M** with the viewport active.
+The **Measurements** panel can dock alongside Scene Controls. Hover over BIM or
+glTF geometry to preview the point, snap kind and occurrence. Click to place each
+endpoint, or enter its X, Y and Z coordinates in the panel. **Finish** or
+**Enter** saves the measurement to the session. **Cancel** or **Esc** discards
+the draft when the viewport has focus.
+
+**Visible surface hit** measures the geometry under the pointer. Choose **Mesh
+vertex**, **Mesh edge**, **Mesh edge midpoint** or **Face interior** to pick mesh
+features. **Bounds center** and **Bounds corner** measure the occurrence's box.
+The snap radius uses display pixels and is independent of the renderer's internal
+resolution scale.
+
+Coordinates are in the renderer's local, Y-up frame. Measurements use canonical
+mesh positions with the occurrence's transforms applied. Physical readouts use
+the IFC length unit or glTF's metre convention and account for the import scale.
+When the scale is unknown, enter **Metres per renderer unit** to obtain a physical
+readout. If two sources use different calibrations, a shared scale must be declared
+for their common renderer frame. Distances use double-precision local differences
+before any displayed BIM origin offset is added. Saved readouts retain the scale
+and measured values from the time you finished the measurement.
+
+[glTF coordinate system and units](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#coordinate-system-and-units)
 
 For a linked asset, right-click a placement or a node inside it and choose
 **Make Editable**. This detaches its shared placement family in one history

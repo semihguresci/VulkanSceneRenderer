@@ -13,6 +13,7 @@
 #include "Container/renderer/bim/BimDerivedCache.h"
 #include "Container/renderer/bim/BimDrawFilterState.h"
 #include "Container/renderer/bim/BimFrameDrawRoutingPlanner.h"
+#include "Container/renderer/bim/BimMeasurementSnapping.h"
 #include "Container/renderer/bim/BimMetadataCatalog.h"
 #include "Container/renderer/bim/BimMetadataIndex.h"
 #include "Container/renderer/bim/BimStatisticsCache.h"
@@ -253,11 +254,7 @@ bool intersectRaySphere(const glm::vec3 &origin, const glm::vec3 &direction,
   return true;
 }
 
-enum class TriangleCullMode {
-  None,
-  Back,
-  Front,
-};
+using TriangleCullMode = MeasurementTriangleCullMode;
 
 struct PickRay {
   glm::vec3 origin{0.0f};
@@ -3412,23 +3409,44 @@ BimPickHit BimManager::pickTransparentRenderableObject(
                                       sectionPlane, false, false, nullptr, boxClip);
 }
 
+BimPickHit BimManager::pickMeasurementSurface(
+    const container::gpu::CameraData &cameraData, VkExtent2D viewportExtent,
+    double cursorX, double cursorY, bool sectionPlaneEnabled,
+    glm::vec4 sectionPlane, const container::gpu::SceneClipState &boxClip,
+    const BimDrawFilter &filter, std::optional<uint32_t> visibleObjectIndex,
+    MeasurementSurfaceHit &surface) const {
+  return pickRenderableObjectForDraws(cameraData, viewportExtent, cursorX,
+      cursorY, true, true, sectionPlaneEnabled, sectionPlane, true, false,
+      &filter, boxClip, visibleObjectIndex, &surface);
+}
+
 BimPickHit BimManager::pickRenderableObjectForDraws(
     const container::gpu::CameraData &cameraData, VkExtent2D viewportExtent,
     double cursorX, double cursorY, bool includeOpaque, bool includeTransparent,
     bool sectionPlaneEnabled, glm::vec4 sectionPlane,
     bool skipNativeCurveStrokes, bool nativeCurveStrokesOnly, const BimDrawFilter *filter,
-    const container::gpu::SceneClipState &boxClip) const {
+    const container::gpu::SceneClipState &boxClip,
+    std::optional<uint32_t> visibleObjectIndex,
+    MeasurementSurfaceHit *measurementSurface) const {
   if (objectData_.empty() || vertices_.empty() || indices_.empty()) {
     return {};
   }
 
-  const PickRay ray = makePickRay(cameraData, viewportExtent, cursorX, cursorY);
-  if (!ray.valid) {
+  const auto viewProjection = measurementSurface ? glm::dmat4(cameraData.viewProj)
+                                                  : glm::dmat4(1.0);
+  const glm::dvec2 viewportPixels(viewportExtent.width, viewportExtent.height);
+  const auto preciseRay = measurementSurface
+      ? MakeMeasurementPickRay(glm::inverse(viewProjection), viewportPixels,
+                               {cursorX, cursorY})
+      : std::nullopt;
+  const PickRay ray = measurementSurface ? PickRay{}
+      : makePickRay(cameraData, viewportExtent, cursorX, cursorY);
+  if (!preciseRay && !ray.valid) {
     return {};
   }
 
   // The renderer suppresses section caps when box clipping is inverted.
-  const bool allowSectionCap = !nativeCurveStrokesOnly && sectionPlaneEnabled &&
+  const bool allowSectionCap = !measurementSurface && !nativeCurveStrokesOnly && sectionPlaneEnabled &&
       (boxClip.boxClipEnabled == 0u || boxClip.boxClipInvert == 0u);
   BimPickHit nearest{};
   auto testDrawCommands = [&](const std::vector<DrawCommand> &commands,
@@ -3451,22 +3469,28 @@ BimPickHit BimManager::pickRenderableObjectForDraws(
           break;
         }
         const uint32_t objectIndex = command.objectIndex + instanceOffset;
-        if (objectIndex >= objectData_.size()) {
+        if (objectIndex >= objectData_.size() ||
+            (visibleObjectIndex && objectIndex != *visibleObjectIndex)) {
           continue;
         }
 
         const glm::vec4 sphere = objectData_[objectIndex].boundingSphere;
         float sphereDistance = 0.0f;
-        if (sphere.w > 0.0f &&
-            (!intersectRaySphere(ray.origin, ray.direction, glm::vec3(sphere),
-                                 sphere.w, sphereDistance) ||
-             sphereDistance > nearest.distance)) {
+        if (preciseRay && !MeasurementRayMayReachSphere(*preciseRay, sphere,
+              nearest.hit ? measurementSurface->distance : std::numeric_limits<double>::infinity())) {
+          continue;
+        }
+        if (!preciseRay && sphere.w > 0.0f &&
+            (!intersectRaySphere(ray.origin, ray.direction, glm::vec3(sphere), sphere.w,
+                                 sphereDistance) || sphereDistance > nearest.distance)) {
           continue;
         }
         if (filter && !objectMatchesFilter(objectIndex, *filter))
           continue;
 
         const glm::mat4 &model = objectData_[objectIndex].model;
+        const glm::dmat4 preciseModel = measurementSurface ? glm::dmat4(model)
+                                                           : glm::dmat4(1.0);
         const auto metadata = metadataForObject(objectIndex);
         float sectionCapHitDistance = 0.0f;
         glm::vec3 sectionCapHitPosition{0.0f};
@@ -3489,6 +3513,24 @@ BimPickHit BimManager::pickRenderableObjectForDraws(
           const uint32_t i2 = indices_[index + 2u];
           if (i0 >= vertices_.size() || i1 >= vertices_.size() ||
               i2 >= vertices_.size()) {
+            continue;
+          }
+
+          if (preciseRay) {
+            const auto hit = IntersectMeasurementTriangle(preciseRay->origin,
+                preciseRay->direction,
+                {glm::dvec3(vertices_[i0].position), glm::dvec3(vertices_[i1].position),
+                 glm::dvec3(vertices_[i2].position)}, preciseModel, cullMode);
+            if (!hit || (nearest.hit && hit->distance >= measurementSurface->distance) ||
+                !ProjectMeasurementPoint(viewProjection, viewportPixels, hit->worldPosition)) {
+              continue;
+            }
+            const glm::vec3 point(hit->worldPosition);
+            if (sectionPlaneClips(point, sectionPlaneEnabled, sectionPlane) ||
+                boxClipPlanesClip(point, boxClip)) continue;
+            *measurementSurface = *hit;
+            nearest = {objectIndex, static_cast<float>(hit->distance),
+                       projectDepth(cameraData, point), point, true, true};
             continue;
           }
 
@@ -3599,6 +3641,7 @@ BimPickHit BimManager::pickRenderableObjectForDraws(
                   transparentSingleSidedDrawCommands_,
                   transparentWindingFlippedDrawCommands_,
                   transparentDoubleSidedDrawCommands_);
+  if (measurementSurface) return nearest;
   testGeometryDrawLists(pointDrawLists_);
   testGeometryDrawLists(curveDrawLists_);
 
