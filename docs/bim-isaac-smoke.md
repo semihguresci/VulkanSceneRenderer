@@ -71,9 +71,11 @@ recognizes this exact stamp as 6.2.0 GA.
 
 The simulator checks query world-space robot poses at the selected timeline
 times. Real PhysX rays must hit the expected wall and slab proxies at the
-native distances and miss in the open direction. Collider ownership maps each
-hit to its original IFC GUID. The semantic camera check verifies that
-Replicator consumes the authored class labels. [Semantic label schema](https://nvidia.github.io/simready-foundation/latest/guides/semantic_labels/semantic_labels.html)
+native distances and miss in the open direction. Each hit must carry a finite
+world-space normal whose signed components match the native witness within
+`2e-5`. Collider ownership maps each hit to its original IFC GUID. The semantic
+camera check verifies that Replicator consumes the authored class labels.
+[Semantic label schema](https://nvidia.github.io/simready-foundation/latest/guides/semantic_labels/semantic_labels.html)
 
 The harness configures DLSS Quality for the 256×256 camera in both SDK backends.
 The receipt records the setting read back from Kit. NVIDIA documents edge

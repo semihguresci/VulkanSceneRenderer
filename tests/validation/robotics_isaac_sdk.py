@@ -22,6 +22,7 @@ import zlib
 POSITION_TOLERANCE_METERS = 2e-5
 ANGLE_TOLERANCE_RADIANS = 2e-5
 RAY_TOLERANCE_METERS = 2e-5
+RAY_NORMAL_COMPONENT_TOLERANCE = 2e-5
 RESOLUTION = (256, 256)
 MAX_LOAD_UPDATES = 180
 MAX_QUERY_UPDATES = 180
@@ -225,6 +226,7 @@ def _physics_witnesses(app, bundle, verified, report):
     import carb
     import omni.physx
     import omni.timeline
+    from robotics_isaac_compare import vector
 
     timeline = omni.timeline.get_timeline_interface()
     query = omni.physx.get_physx_scene_query_interface()
@@ -253,10 +255,8 @@ def _physics_witnesses(app, bundle, verified, report):
         for ray in bundle["rays"]:
             hit = cast(ray)
             actual = _json_value(hit)
-            if hit.get("hit", False):
-                for key in ("position", "normal"):
-                    if key in hit:
-                        actual[key] = [float(component) for component in hit[key]]
+            if hit.get("hit", False) and "position" in hit:
+                actual["position"] = [float(component) for component in hit["position"]]
             witness = {"name": ray["name"], "expected": ray, "actual": actual}
             witnesses.append(witness)
             report["rayWitnesses"] = witnesses
@@ -274,6 +274,16 @@ def _physics_witnesses(app, bundle, verified, report):
                                  for origin, component in zip(ray["originMeters"], ray["direction"])]
             _check_vector(hit["position"], expected_position, RAY_TOLERANCE_METERS,
                           f"PhysX {ray['name']} hit position")
+            # Both queries use the authored Z-up world. Preserve the sign and
+            # magnitude so a flipped or nonunit normal cannot pass.
+            raw_normal = hit.get("normal")
+            try:
+                components = list(raw_normal) if not isinstance(raw_normal, (str, bytes, bytearray, dict)) else None
+            except TypeError:
+                components = None
+            label = f"PhysX {ray['name']} hit normal"
+            actual["normal"] = vector(components, label)
+            _check_vector(actual["normal"], ray["normalWorld"], RAY_NORMAL_COMPONENT_TOLERANCE, label)
     finally:
         timeline.pause()
         timeline.commit()
@@ -439,7 +449,8 @@ def run_sdk(backend: str, bundle: dict, report_dir: Path) -> dict:
               "sdkPython": sys.version, "pythonExecutable": sys.executable, "references": REFERENCES,
               "inputFingerprints": {name: _fingerprint(value) for name, value in source_paths.items()},
               "tolerances": {"positionMeters": POSITION_TOLERANCE_METERS,
-                             "yawRadians": ANGLE_TOLERANCE_RADIANS, "rayMeters": RAY_TOLERANCE_METERS},
+                             "yawRadians": ANGLE_TOLERANCE_RADIANS, "rayMeters": RAY_TOLERANCE_METERS,
+                             "rayNormalComponent": RAY_NORMAL_COMPONENT_TOLERANCE},
               "integrationScope": "Actual Kit stage, timeline, PhysX queries and Replicator via the selected official launcher",
               "limitations": ["ReplayRobot is an authored visual proxy; robot dynamics and Lab RL tasks are not tested",
                               "RGB checks test red material consumption, not cross-renderer photometric equality"],
