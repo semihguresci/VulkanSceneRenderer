@@ -307,7 +307,7 @@ $requiredFiles = @(
     'spv_shaders/brdf_lut.comp.spv', 'spv_shaders/equirect_to_cubemap.comp.spv',
     'spv_shaders/irradiance_convolution.comp.spv', 'spv_shaders/prefilter_specular.comp.spv',
     'VulkanSceneRenderer.exe', 'OpenVdbTransportRender.exe', 'fmt.dll', 'glfw3.dll',
-    'MaterialXCore.dll', 'MaterialXFormat.dll', 'miniz.dll',
+    'MaterialXCore.dll', 'MaterialXFormat.dll', 'miniz.dll', 'tinyxml2.dll',
     'spdlog.dll', 'vulkan-1.dll', 'manifold.dll', 'models/basic_cube.gltf',
     'models/basic_triangle.gltf',
     'models/validation/cornell_box_local_light.gltf',
@@ -396,7 +396,6 @@ if ($fsrEnabled -or $dlssEnabled) {
 }
 $roboticsExecutables = @()
 $roboticsFiles = @()
-$roboticsUrdfNotice = ''
 if ($IncludeRoboticsPreview) {
     $roboticsExecutables = @('BimRoboticsSim.exe', 'BimRoboticsNavMap.exe',
         'BimRoboticsCollision.exe', 'BimRoboticsDataset.exe')
@@ -406,15 +405,6 @@ if ($IncludeRoboticsPreview) {
     foreach ($relativePath in $roboticsFiles) {
         if (-not (Test-Path -LiteralPath (Join-Path $sourceDirectory $relativePath) -PathType Leaf)) {
             throw "Missing robotics preview source file: $relativePath"
-        }
-    }
-    $urdfOption = @(Select-String -LiteralPath $cachePath -Pattern '^ENABLE_ROBOTICS_URDF:BOOL=(.*)$')
-    if ($urdfOption.Count -eq 1 -and
-        $urdfOption[0].Matches[0].Groups[1].Value -notmatch '^(|0|OFF|NO|FALSE|N|IGNORE|NOTFOUND)$' -and
-        $urdfOption[0].Matches[0].Groups[1].Value -notmatch '-NOTFOUND$') {
-        $roboticsUrdfNotice = Join-Path $dependencyDirectory 'tinyxml2/copyright'
-        if (-not (Test-Path -LiteralPath $roboticsUrdfNotice -PathType Leaf)) {
-            throw 'The URDF-enabled robotics preview requires the tinyxml2 copyright in the selected vcpkg installed directory.'
         }
     }
 }
@@ -571,9 +561,6 @@ if ($nanoVdbEnabled) {
 if ($physicsEnabled) {
     Copy-Item -LiteralPath $joltLicense -Destination (Join-Path $licensesDirectory 'Jolt-MIT.txt')
 }
-if ($roboticsUrdfNotice) {
-    Copy-Item -LiteralPath $roboticsUrdfNotice -Destination (Join-Path $licensesDirectory 'tinyxml2.txt')
-}
 if ($openVdbEnabled -or $nanoCodecNotices.Count -gt 0) {
     # Preserve the notices of all transitive vcpkg dependencies, including the
     # Boost and compression components selected by the installed OpenVDB port.
@@ -586,7 +573,7 @@ if ($openVdbEnabled -or $nanoCodecNotices.Count -gt 0) {
             }
         }
 }
-foreach ($package in @('mikktspace', 'shader-slang', 'vulkan', 'vulkan-headers', 'vulkan-loader')) {
+foreach ($package in @('mikktspace', 'shader-slang', 'tinyxml2', 'vulkan', 'vulkan-headers', 'vulkan-loader')) {
     Copy-Item -LiteralPath (Join-Path $dependencyDirectory "$package/copyright") -Destination (Join-Path $licensesDirectory "$package.txt")
 }
 Copy-Item -LiteralPath (Join-Path $sourceDirectory 'src/third_party/mikktspace_bounded/LICENSE.txt') -Destination (Join-Path $licensesDirectory 'MikkTSpace-bounded-zlib.txt')

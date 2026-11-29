@@ -1,7 +1,9 @@
 #include "Container/renderer/bim/BimCoordinationOverlay.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/utility/BcfArchiveMerge.h"
 #include "Container/utility/BcfViewpoint.h"
+#include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/GuiManager.h"
 
 #include <gtest/gtest.h>
@@ -13,6 +15,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -278,6 +281,216 @@ void expectProjectTopics(std::span<const bcf::BcfTopicFolder> topics) {
   }
 }
 
+struct ReturnedReviewSample {
+  ProjectTopicSample addition;
+  std::string_view sharedComment;
+  std::string_view addedCommentDate;
+};
+
+constexpr std::array kReturnedReviews{
+    ReturnedReviewSample{
+        {"30cc9e12-7d99-44af-8863-d37671e8822c", "Door review", "InProgress",
+         "8df20f06-50ea-4544-91ff-32a5e0ad6274", "2n1$east00000000000000", "#44",
+         "c5fd2905-349d-4136-893a-c0f2d4fa056c", "East reviewer",
+         "East swing needs a larger clearance.", 5, {10, 44, 173}, {}},
+        "Leave the threshold action open.", "2026-05-04T10:15:00Z"},
+    ReturnedReviewSample{
+        {"30cc9e12-7d99-44af-8863-d37671e8822c", "Door clearance review", "Closed",
+         "1233362e-ce51-4cd7-9edc-9333cb7265be", "2n1$west00000000000000", "#45",
+         "ac43b915-56dc-4a9e-be33-12f2f566bb44", "West reviewer",
+         "West jamb matches the revised model.", 7, {200, 137, 19}, {}},
+        "Close the threshold action.", "2026-05-04T12:25:00Z"},
+};
+
+std::vector<ArchiveFixtureFile> makeReturnedReviewFixture(size_t index) {
+  const auto& base = kProjectTopics.front();
+  const auto& review = kReturnedReviews[index];
+  const auto& added = review.addition;
+  auto files = makeProjectArchiveFixture();
+  files.front().bytes = std::format(R"xml(
+<Markup>
+  <Topic Guid="{}" TopicType="Issue" TopicStatus="{}">
+    <Title>{}</Title>
+    <CreationDate>2026-05-03T12:00:00Z</CreationDate>
+    <CreationAuthor>{}</CreationAuthor>
+    <Description>Verify the opening and threshold on the model.</Description>
+    <Comments>
+      <Comment Guid="{}">
+        <Date>2026-05-03T12:00:00Z</Date><Author>{}</Author>
+        <Comment>{}</Comment><Viewpoint Guid="{}"/>
+        <ModifiedDate>2026-05-04T08:00:00Z</ModifiedDate><ModifiedAuthor>Coordinator</ModifiedAuthor>
+      </Comment>
+      <Comment Guid="{}">
+        <Date>{}</Date><Author>{}</Author>
+        <Comment>{}</Comment><Viewpoint Guid="{}"/>
+      </Comment>
+    </Comments>
+    <Viewpoints>
+      <ViewPoint Guid="{}"><Viewpoint>review.bcfv</Viewpoint><Snapshot>preview.png</Snapshot></ViewPoint>
+      <ViewPoint Guid="{}"><Viewpoint>notes/review.bcfv</Viewpoint><Snapshot>notes/preview.png</Snapshot></ViewPoint>
+    </Viewpoints>
+  </Topic>
+</Markup>)xml",
+      base.guid, added.status, added.title, base.author, base.commentGuid, base.author,
+      review.sharedComment, base.viewpointGuid, added.commentGuid, review.addedCommentDate,
+      added.author, added.comment, added.viewpointGuid, base.viewpointGuid, added.viewpointGuid);
+  files.push_back({projectFile(added, "notes/review.bcfv"), std::format(R"xml(
+<VisualizationInfo Guid="{}">
+  <Components>
+    <Selection><Component IfcGuid="{}"><AuthoringToolId>{}</AuthoringToolId></Component></Selection>
+  </Components>
+  <PerspectiveCamera>
+    <CameraViewPoint><X>{}</X><Y>3</Y><Z>4</Z></CameraViewPoint>
+    <CameraDirection><X>0</X><Y>0</Y><Z>-1</Z></CameraDirection>
+    <CameraUpVector><X>0</X><Y>1</Y><Z>0</Z></CameraUpVector>
+    <FieldOfView>55</FieldOfView><AspectRatio>1.5</AspectRatio>
+  </PerspectiveCamera>
+</VisualizationInfo>)xml",
+      added.viewpointGuid, added.componentGuid, added.sourceId, added.position)});
+  files.push_back({projectFile(added, "notes/preview.png"), snapshotBytes(added)});
+  files.push_back({"bcf.version", "<Version VersionId=\"3.0\"/>"});
+  if (index != 0) std::ranges::reverse(files);
+  return files;
+}
+
+std::optional<std::string> readArchiveFixtureEntry(const std::filesystem::path& path,
+                                                   const std::string& entry) {
+  mz_zip_archive zip{};
+  if (!mz_zip_reader_init_file(&zip, path.string().c_str(), 0)) return std::nullopt;
+  size_t size = 0;
+  void* data = mz_zip_reader_extract_file_to_heap(&zip, entry.c_str(), &size, 0);
+  std::optional<std::string> result;
+  if (data) result.emplace(static_cast<const char*>(data), size);
+  mz_free(data);
+  mz_zip_reader_end(&zip);
+  return result;
+}
+
+void expectResolvedReviewArchive(const std::filesystem::path& path) {
+  std::string error;
+  const auto archive = bcf::LoadBcfProjectArchive(path, &error);
+  ASSERT_TRUE(archive) << error;
+  ASSERT_EQ(archive->size(), 2u);
+  const auto findTopic = [&](std::string_view guid) {
+    return std::ranges::find_if(*archive, [guid](const auto& topic) {
+      return topic.markup.topic.guid == guid;
+    });
+  };
+  const auto& base = kProjectTopics.front();
+  const auto reviewed = findTopic(base.guid);
+  ASSERT_NE(reviewed, archive->end());
+  EXPECT_EQ(reviewed->markup.topic.status, kReturnedReviews.back().addition.status);
+  EXPECT_EQ(reviewed->markup.topic.title, kReturnedReviews.back().addition.title);
+  EXPECT_EQ(reviewed->markup.topic.creationAuthor, base.author);
+  EXPECT_EQ(reviewed->markup.topic.creationDate, "2026-05-03T12:00:00Z");
+  ASSERT_EQ(reviewed->markup.comments.size(), 3u);
+  ASSERT_EQ(reviewed->viewpoints.size(), 3u);
+
+  const auto file = readArchiveFixtureEntry(path, projectFile(base, "markup.bcf"));
+  ASSERT_TRUE(file);
+  EXPECT_NE(file->find("Verify the opening and threshold on the model."), std::string::npos);
+  EXPECT_NE(file->find("2026-05-04T08:00:00Z"), std::string::npos);
+  EXPECT_NE(file->find("Coordinator"), std::string::npos);
+  const auto findComment = [&](std::string_view guid) {
+    return std::ranges::find_if(reviewed->markup.comments, [guid](const auto& comment) {
+      return comment.guid == guid;
+    });
+  };
+  const auto shared = findComment(base.commentGuid);
+  ASSERT_NE(shared, reviewed->markup.comments.end());
+  EXPECT_EQ(shared->text, kReturnedReviews.front().sharedComment);
+  EXPECT_EQ(shared->viewpointGuid, base.viewpointGuid);
+  EXPECT_EQ(shared->date, "2026-05-03T12:00:00Z");
+
+  std::array<std::string, 2> viewpointPaths, snapshotPaths;
+  for (size_t i = 0; i < kReturnedReviews.size(); ++i) {
+    const auto& review = kReturnedReviews[i];
+    const auto& witness = review.addition;
+    SCOPED_TRACE(witness.author);
+    const auto comment = findComment(witness.commentGuid);
+    ASSERT_NE(comment, reviewed->markup.comments.end());
+    EXPECT_EQ(comment->author, witness.author);
+    EXPECT_EQ(comment->date, review.addedCommentDate);
+    EXPECT_EQ(comment->text, witness.comment);
+    EXPECT_EQ(comment->viewpointGuid, witness.viewpointGuid);
+
+    const auto viewpoint = std::ranges::find_if(reviewed->viewpoints, [&](const auto& entry) {
+      return entry.markup.guid == witness.viewpointGuid;
+    });
+    ASSERT_NE(viewpoint, reviewed->viewpoints.end());
+    ASSERT_TRUE(viewpoint->snapshot);
+    EXPECT_EQ(viewpoint->snapshot->selectedBimGuid, witness.componentGuid);
+    EXPECT_EQ(viewpoint->snapshot->selectedBimSourceId, witness.sourceId);
+    EXPECT_EQ(viewpoint->snapshot->camera.position.x, witness.position);
+    ASSERT_TRUE(viewpoint->snapshotImage);
+    EXPECT_EQ(*viewpoint->snapshotImage, snapshotBytes(witness));
+    viewpointPaths[i] = viewpoint->markup.viewpointFile;
+    snapshotPaths[i] = viewpoint->markup.snapshotFile;
+    EXPECT_EQ(std::filesystem::path(viewpointPaths[i]).parent_path().generic_string(), "notes");
+    EXPECT_EQ(std::filesystem::path(snapshotPaths[i]).parent_path().generic_string(), "notes");
+    const auto rawSnapshot = readArchiveFixtureEntry(path, projectFile(base, snapshotPaths[i]));
+    ASSERT_TRUE(rawSnapshot);
+    EXPECT_EQ(*rawSnapshot, snapshotBytes(witness));
+  }
+  EXPECT_NE(viewpointPaths[0], viewpointPaths[1]);
+  EXPECT_NE(snapshotPaths[0], snapshotPaths[1]);
+  EXPECT_TRUE(std::ranges::any_of(viewpointPaths, [](const auto& path) {
+    return path == "notes/review.bcfv";
+  }));
+  EXPECT_TRUE(std::ranges::any_of(snapshotPaths, [](const auto& path) {
+    return path == "notes/preview.png";
+  }));
+
+  const auto untouched = findTopic(kProjectTopics.back().guid);
+  ASSERT_NE(untouched, archive->end());
+  expectProjectTopic(*untouched, kProjectTopics.back());
+}
+
+constexpr std::array<std::string_view, 2> kLocalDocumentGuids{
+    "87041f1e-ae3c-47f6-ad46-dd3acb987052",
+    "922aed2f-ece6-47cf-a42c-c089745f8152"};
+const std::array<std::string, 2> kLocalDocumentBytes{
+    std::string("east\0note", 9), std::string("west\0note", 9)};
+
+std::vector<ArchiveFixtureFile> makeLocalDocumentFixture(size_t index) {
+  auto files = makeProjectArchiveFixture();
+  auto& markup = files.front().bytes;
+  markup.insert(markup.find("</Topic>"), std::format(R"xml(
+    <DocumentReference Guid="{}" isExternal="false">
+      <ReferencedDocument>attachments/site-note.bin</ReferencedDocument>
+      <Description>{}</Description>
+    </DocumentReference>
+  )xml", kLocalDocumentGuids[index], kReturnedReviews[index].addition.author));
+  files.push_back({projectFile(kProjectTopics.front(), "attachments/site-note.bin"),
+                   kLocalDocumentBytes[index]});
+  // Independent topic-local data remains at its original path.
+  const auto& topic = kProjectTopics.back();
+  const auto secondMarkup = std::ranges::find_if(files, [&](const auto& entry) {
+    return entry.name == projectFile(topic, "markup.bcf");
+  });
+  if (secondMarkup == files.end()) {
+    ADD_FAILURE() << "Second fixture topic is missing";
+    return {};
+  }
+  secondMarkup->bytes = std::format(R"xml(
+<Markup>
+  <Topic Guid="{}" TopicType="Issue" TopicStatus="{}">
+    <Title>{}</Title>
+    <CreationDate>2026-05-03T12:00:00Z</CreationDate><CreationAuthor>{}</CreationAuthor>
+  </Topic>
+  <Comment Guid="{}">
+    <Date>2026-05-03T12:00:00Z</Date><Author>{}</Author><Comment>{}</Comment>
+    <Viewpoint Guid="{}"/>
+  </Comment>
+  <Viewpoints Guid="{}"><Viewpoint>review.bcfv</Viewpoint><Snapshot>preview.png</Snapshot></Viewpoints>
+</Markup>)xml",
+      topic.guid, topic.status, topic.title, topic.author, topic.commentGuid,
+      topic.author, topic.comment, topic.viewpointGuid, topic.viewpointGuid);
+  files.push_back({projectFile(topic, "references/original-note.txt"), "Inspection record for the second topic.\n"});
+  files.push_back({"bcf.version", "<Version VersionId=\"2.1\"/>"});
+  return files;
+}
+
 class BcfProjectArchiveTest : public ::testing::Test {
 protected:
   void SetUp() override {
@@ -299,6 +512,172 @@ protected:
 };
 
 }  // namespace
+
+TEST_F(BcfProjectArchiveTest, MergesReturnedReviewsWithExplicitChoicesAndPreservesBothInputs) {
+  using container::util::FingerprintFileContent;
+  const auto first = directory / "east-returned.bcfzip";
+  const auto second = directory / "west-returned.bcfzip";
+  const auto output = directory / "resolved.bcfzip";
+  ASSERT_TRUE(writeArchiveFixture(first, makeReturnedReviewFixture(0)));
+  ASSERT_TRUE(writeArchiveFixture(second, makeReturnedReviewFixture(1)));
+  const auto firstFingerprint = FingerprintFileContent(first);
+  const auto secondFingerprint = FingerprintFileContent(second);
+  std::string error;
+  const auto left = bcf::LoadBcfArchiveEntries(first, &error);
+  ASSERT_TRUE(left) << error;
+  const auto right = bcf::LoadBcfArchiveEntries(second, &error);
+  ASSERT_TRUE(right) << error;
+
+  for (bool reverse : {false, true}) {
+    SCOPED_TRACE(reverse);
+    const auto& a = reverse ? *right : *left;
+    const auto& b = reverse ? *left : *right;
+    const auto preview = bcf::MergeBcfArchiveEntries(a, b);
+    EXPECT_FALSE(preview.added.empty());
+    EXPECT_FALSE(preview.unchanged.empty());
+    EXPECT_TRUE(preview.unresolved.empty());
+    EXPECT_TRUE(preview.files.empty());
+    ASSERT_EQ(preview.conflicts.size(), 3u);
+    std::vector<bcf::BcfMergeChoice> choices;
+    for (const auto& conflict : preview.conflicts) {
+      EXPECT_FALSE(conflict.location.empty());
+      const bool status = conflict.key.ends_with("/@TopicStatus");
+      const bool title = conflict.key.ends_with("/Title");
+      ASSERT_TRUE(status || title || conflict.key.ends_with("/Comment")) << conflict.key;
+      const std::string_view firstValue = status ? kReturnedReviews[0].addition.status
+                                               : title ? kReturnedReviews[0].addition.title
+                                                  : kReturnedReviews[0].sharedComment;
+      const std::string_view secondValue = status ? kReturnedReviews[1].addition.status
+                                                : title ? kReturnedReviews[1].addition.title
+                                                   : kReturnedReviews[1].sharedComment;
+      EXPECT_NE(conflict.left.find(reverse ? secondValue : firstValue), std::string::npos);
+      EXPECT_NE(conflict.right.find(reverse ? firstValue : secondValue), std::string::npos);
+      // Select the west topic fields and the east edit to the shared comment.
+      choices.push_back({conflict.key, (status || title) != reverse ? bcf::BcfMergeSide::Right
+                                                                  : bcf::BcfMergeSide::Left});
+    }
+
+    const auto partial = bcf::MergeBcfArchiveEntries(a, b, std::span(choices).first(1));
+    EXPECT_TRUE(partial.files.empty());
+    const auto resolved = bcf::MergeBcfArchiveEntries(a, b, choices);
+    ASSERT_FALSE(resolved.files.empty());
+    ASSERT_TRUE(resolved.unresolved.empty());
+    const auto destination = reverse ? directory / "resolved-reversed.bcfzip" : output;
+    ASSERT_TRUE(bcf::SaveMergedBcfArchive(resolved.files, destination, &error)) << error;
+    ASSERT_NO_FATAL_FAILURE(expectResolvedReviewArchive(destination));
+
+    const auto outputFingerprint = FingerprintFileContent(destination);
+    EXPECT_FALSE(bcf::SaveMergedBcfArchive(resolved.files, destination, &error));
+    EXPECT_EQ(FingerprintFileContent(destination), outputFingerprint);
+    EXPECT_FALSE(bcf::SaveMergedBcfArchive(resolved.files, first, &error));
+    EXPECT_FALSE(bcf::SaveMergedBcfArchive(resolved.files, second, &error));
+  }
+
+  const auto alreadyMerged = bcf::LoadBcfArchiveEntries(output, &error);
+  ASSERT_TRUE(alreadyMerged) << error;
+  const auto replayPreview = bcf::MergeBcfArchiveEntries(*alreadyMerged, *left);
+  ASSERT_TRUE(replayPreview.unresolved.empty());
+  ASSERT_EQ(replayPreview.conflicts.size(), 2u);
+  std::vector<bcf::BcfMergeChoice> preserveResolution;
+  for (const auto& conflict : replayPreview.conflicts) {
+    ASSERT_TRUE(conflict.key.ends_with("/@TopicStatus") || conflict.key.ends_with("/Title"))
+        << conflict.key;
+    preserveResolution.push_back({conflict.key, bcf::BcfMergeSide::Left});
+  }
+  const auto replay = bcf::MergeBcfArchiveEntries(*alreadyMerged, *left, preserveResolution);
+  ASSERT_FALSE(replay.files.empty());
+  const auto replayPath = directory / "reapplied.bcfzip";
+  ASSERT_TRUE(bcf::SaveMergedBcfArchive(replay.files, replayPath, &error)) << error;
+  ASSERT_NO_FATAL_FAILURE(expectResolvedReviewArchive(replayPath));
+  for (const auto& path : {directory / "resolved-reversed.bcfzip", replayPath}) {
+    const auto entries = bcf::LoadBcfArchiveEntries(path, &error);
+    ASSERT_TRUE(entries) << error;
+    EXPECT_TRUE(std::ranges::equal(*entries, *alreadyMerged, {},
+                                   &bcf::BcfArchiveFile::path, &bcf::BcfArchiveFile::path));
+  }
+  EXPECT_EQ(FingerprintFileContent(first), firstFingerprint);
+  EXPECT_EQ(FingerprintFileContent(second), secondFingerprint);
+}
+
+TEST_F(BcfProjectArchiveTest, PreservesAndRewritesCollidingLocalDocumentReferences) {
+  const auto first = directory / "local-east.bcfzip";
+  const auto second = directory / "local-west.bcfzip";
+  const auto output = directory / "local-merged.bcfzip";
+  ASSERT_TRUE(writeArchiveFixture(first, makeLocalDocumentFixture(0)));
+  ASSERT_TRUE(writeArchiveFixture(second, makeLocalDocumentFixture(1)));
+  std::string error;
+  const auto left = bcf::LoadBcfArchiveEntries(first, &error);
+  ASSERT_TRUE(left) << error;
+  const auto right = bcf::LoadBcfArchiveEntries(second, &error);
+  ASSERT_TRUE(right) << error;
+  const auto result = bcf::MergeBcfArchiveEntries(*left, *right);
+  ASSERT_TRUE(result.unresolved.empty());
+  ASSERT_TRUE(result.conflicts.empty());
+  ASSERT_FALSE(result.files.empty());
+  ASSERT_TRUE(bcf::SaveMergedBcfArchive(result.files, output, &error)) << error;
+
+  const auto& topic = kProjectTopics.front();
+  const auto markup = readArchiveFixtureEntry(output, projectFile(topic, "markup.bcf"));
+  ASSERT_TRUE(markup);
+  std::array<std::string, 2> relativePaths;
+  for (size_t i = 0; i < kLocalDocumentGuids.size(); ++i) {
+    const auto guid = markup->find(kLocalDocumentGuids[i]);
+    ASSERT_NE(guid, std::string::npos);
+    const auto closeReference = markup->find("</DocumentReference>", guid);
+    ASSERT_NE(closeReference, std::string::npos);
+    constexpr std::string_view pathTag = "<ReferencedDocument>";
+    const auto start = markup->find(pathTag, guid);
+    ASSERT_LT(start, closeReference);
+    const auto end = markup->find("</ReferencedDocument>", start);
+    ASSERT_LT(end, closeReference);
+    relativePaths[i] = markup->substr(start + pathTag.size(), end - start - pathTag.size());
+    const auto document = readArchiveFixtureEntry(output, projectFile(topic, relativePaths[i]));
+    ASSERT_TRUE(document) << relativePaths[i];
+    EXPECT_EQ(*document, kLocalDocumentBytes[i]);
+    EXPECT_EQ(std::filesystem::path(relativePaths[i]).parent_path().generic_string(), "attachments");
+  }
+  EXPECT_NE(relativePaths[0], relativePaths[1]);
+  EXPECT_TRUE(std::ranges::any_of(relativePaths, [](const auto& path) {
+    return path == "attachments/site-note.bin";
+  }));
+  const auto untouched = readArchiveFixtureEntry(
+      output, projectFile(kProjectTopics.back(), "references/original-note.txt"));
+  ASSERT_TRUE(untouched);
+  EXPECT_EQ(*untouched, "Inspection record for the second topic.\n");
+  const auto reopened = bcf::LoadBcfProjectArchive(output, &error);
+  ASSERT_TRUE(reopened) << error;
+  expectProjectTopics(*reopened);
+}
+
+TEST_F(BcfProjectArchiveTest, MergeLeavesInvalidReviewUnresolved) {
+  const auto first = directory / "valid-review.bcfzip";
+  const auto second = directory / "incomplete-review.bcfzip";
+  auto incomplete = makeReturnedReviewFixture(1);
+  const auto removed = std::erase_if(incomplete, [](const auto& entry) {
+    return entry.name == projectFile(kProjectTopics.front(), "notes/preview.png");
+  });
+  ASSERT_EQ(removed, 1u);
+  ASSERT_TRUE(writeArchiveFixture(first, makeReturnedReviewFixture(0)));
+  ASSERT_TRUE(writeArchiveFixture(second, incomplete));
+  std::string error;
+  const auto left = bcf::LoadBcfArchiveEntries(first, &error);
+  ASSERT_TRUE(left) << error;
+  const auto right = bcf::LoadBcfArchiveEntries(second, &error);
+  ASSERT_TRUE(right) << error;
+  const auto preview = bcf::MergeBcfArchiveEntries(*left, *right);
+  EXPECT_FALSE(preview.unresolved.empty());
+  EXPECT_TRUE(preview.files.empty());
+  std::vector<bcf::BcfMergeChoice> choices;
+  for (const auto& conflict : preview.conflicts) {
+    choices.push_back({conflict.key, bcf::BcfMergeSide::Left});
+  }
+  const auto resolved = bcf::MergeBcfArchiveEntries(*left, *right, choices);
+  EXPECT_FALSE(resolved.unresolved.empty());
+  EXPECT_TRUE(resolved.files.empty());
+  const auto blocked = directory / "blocked-output.bcfzip";
+  EXPECT_FALSE(bcf::SaveMergedBcfArchive(resolved.files, blocked, &error));
+  EXPECT_FALSE(std::filesystem::exists(blocked));
+}
 
 TEST_F(BcfProjectArchiveTest, RoundTripsTopicLocalViewpointsSnapshotsAndComments) {
   const auto input = directory / "input.bcfzip";

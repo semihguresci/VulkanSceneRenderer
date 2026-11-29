@@ -1596,6 +1596,10 @@ private:
     bool includeInExport{false};
   };
 
+  struct BcfArchiveMergePanel;
+  void openBcfArchiveMerge();
+  void drawBcfArchiveMerge();
+
   void applyBimElevationDisplayIntent();
   void initializeVulkanBackend(RenderingPassHandle renderPass, uint32_t imageCount);
 
@@ -1805,6 +1809,9 @@ private:
   std::string bcfTopicLabelsInput_{};
   std::string bcfTopicCommentInput_{};
   std::vector<BcfTopicArchiveEntryState> bcfTopicArchiveEntries_{};
+  std::unique_ptr<BcfArchiveMergePanel> bcfArchiveMerge_{};
+  bool bcfArchiveMergeVisible_{false};
+  bool bcfArchiveMergeFocus_{false};
   std::vector<container::renderer::BimCoordinationOverlayIssuePin>
       bcfIssueOverlayPins_{};
   int selectedBcfTopicArchiveIndex_{-1};

@@ -270,6 +270,14 @@ available. To package topics together, mark each with **Include in archive expor
 or use **Mark all for export**, enter the destination archive path, and choose
 **Export selected topics**.
 
+Use **File → Merge BCF review archives** or **Merge review archives** under
+**BCF Topics** to combine two returned archives. Browse to each `.bcfzip` or
+`.bcf` file and choose **Preview merge**. The preview lists additions and
+unchanged entries and shows both versions of each conflicting field. Choose
+**Use first** or **Use second** for every conflict, address any unresolved
+issues shown, and choose a new path for **Export merged archive**. Opening a
+BIM model is optional for this workflow.
+
 Open **Sun Hours** to study direct sunlight on a horizontal grid. Fit the
 grid to the BIM model or edit its world coordinates and elevation. Set the
 location, date, UTC offset, and local study window. Model north starts at

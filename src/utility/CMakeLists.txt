@@ -140,9 +140,11 @@ elseif(CMAKE_DL_LIBS)
     target_link_libraries(VulkanSceneRenderer_gpu_hardware_monitor PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
+find_package(tinyxml2 CONFIG REQUIRED)
 add_library(VulkanSceneRenderer_ui
     GltfAnimationControls.cpp
     LightEditControls.cpp
+    BcfArchiveMerge.cpp
     BcfViewpoint.cpp
     BimElementSearchCache.cpp
     DisplayGradePreset.cpp
@@ -168,7 +170,7 @@ target_link_libraries(VulkanSceneRenderer_ui PUBLIC
     VulkanSceneRenderer_scene
     VulkanSceneRenderer_bim_ui_support
     VulkanSceneRenderer_openvdb_processing
-    PRIVATE nlohmann_json::nlohmann_json VulkanSceneRenderer_gpu_hardware_monitor
+    PRIVATE nlohmann_json::nlohmann_json tinyxml2::tinyxml2 VulkanSceneRenderer_gpu_hardware_monitor
 )
 if(WIN32)
     target_link_libraries(VulkanSceneRenderer_ui PRIVATE ole32 uuid)
