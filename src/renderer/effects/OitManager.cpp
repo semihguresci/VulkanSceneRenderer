@@ -4,12 +4,14 @@
 #include "Container/renderer/deferred/DeferredRasterPipelineBridge.h"
 #include "Container/renderer/effects/OpenVdbVolumeRenderer.h"
 #include "Container/renderer/effects/ScreenReflectionPass.h"
+#include "Container/renderer/effects/VolumetricFogPass.h"
 #include "Container/renderer/forward/ForwardRasterLightingPassRecorder.h"
 #include "Container/renderer/forward/ForwardRasterPipelineBridge.h"
 #include "Container/renderer/lighting/LightingManager.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
 #include "Container/renderer/scene/PbrAuxiliaryPass.h"
 #include "Container/renderer/temporal/TemporalManager.h"
+#include "Container/utility/GuiManager.h"
 #include "Container/utility/PipelineManager.h"
 
 #include <algorithm>
@@ -24,8 +26,10 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
   constexpr auto forward = RenderTechniqueId::ForwardRaster;
   constexpr auto deferred = RenderTechniqueId::DeferredRaster;
   const auto technique = frame.runtime.activeTechnique;
-  if ((technique != forward && technique != deferred) || frame.debug.displayMode != 0 ||
-      frame.volumetricFog.settings.enabled() ||
+  using View = container::ui::GBufferViewMode;
+  const auto mode = static_cast<View>(frame.debug.displayMode);
+  if ((technique != forward && technique != deferred) ||
+      (mode != View::Lit && mode != View::Overview && mode != View::Transparency && mode != View::Revealage) ||
       temporalSceneColorLayout(frame) == VK_IMAGE_LAYOUT_GENERAL)
     return false;
 
@@ -42,12 +46,19 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
     const auto* pass = graph ? graph->findPass(id) : nullptr;
     return pass && pass->enabled;
   };
-  const bool multisampleFloorPlan = hasMultisampleBimFloorPlanDraws(frame) &&
+  if (!passEnabled(RenderPassId::Lighting))
+    return false;
+  const auto* fog = frame.services.volumetricFogPass;
+  if (passEnabled(RenderPassId::VolumetricFog) && fog && fog->ready(frame) &&
+      (!passEnabled(RenderPassId::DepthPrepass) || !fog->supportsMultisampleComposite(frame)))
+    return false;
+
+  const bool multisampleBimOverlays = hasMultisampleBimOverlayDraws(frame) &&
       passEnabled(RenderPassId::OitClear) && passEnabled(RenderPassId::OitResolve);
   const bool displayOverlay = !frame.screenshot.sceneLinear &&
       (frame.debug.wireframe.enabled || frame.debug.geometryOverlay ||
        frame.debug.normalValidation.enabled || frame.bim.technicalElevation.enabled ||
-       hasBimRasterDisplayOverlays(frame, multisampleFloorPlan));
+       hasBimRasterDisplayOverlays(frame, multisampleBimOverlays));
   const bool volume = frame.services.openVdbVolumeRenderer &&
                       frame.services.openVdbVolumeRenderer->records(frame);
   if (displayOverlay || volume || hasForwardRasterNativePrimitiveDraws(frame))
@@ -60,7 +71,7 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
 
   if ((frame.services.screenReflectionPass && frame.services.screenReflectionPass->ready(frame)) ||
       !passEnabled(RenderPassId::DepthPrepass) || !passEnabled(RenderPassId::GBuffer) ||
-      !passEnabled(RenderPassId::DepthToReadOnly) || !passEnabled(RenderPassId::Lighting) ||
+      !passEnabled(RenderPassId::DepthToReadOnly) ||
       !frame.imageBinding(deferred, "scene-depth-msaa") ||
       !frame.framebuffer(deferred, "lighting-framebuffer-msaa") ||
       !frame.descriptorSet(deferred, "frame-lighting-msaa-descriptor-set") ||
@@ -83,6 +94,12 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
         lighting->supportsMultisampledTileCull() &&
         frame.descriptorSet(deferred, "tiled-lighting-descriptor-set") &&
         deferredRasterMultisampleTiledPipeline(frame))));
+}
+
+bool multisampleFogCompositesOit(const FrameRecordParams& frame) {
+  const auto* graph = frame.services.renderGraph;
+  return frame.volumetricFog.settings.enabled() && graph &&
+         graph->isPassActive(RenderPassId::VolumetricFog) && usesMultisampleOit(frame);
 }
 
 OitNativeComposeInputs oitNativeComposeInputs(const FrameRecordParams& frame) {

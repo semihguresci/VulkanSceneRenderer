@@ -40,15 +40,22 @@ bool supportsSampledMsaaSceneColor(VkPhysicalDevice physicalDevice,
                                        samples, extent);
 }
 
+bool supportsSampledMsaaDepthStencil(VkPhysicalDevice physicalDevice,
+                                     VkFormat format,
+                                     VkSampleCountFlagBits samples,
+                                     VkExtent2D extent) {
+  return supportsSampledMsaaAttachment(physicalDevice, format,
+                                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                       samples, extent);
+}
+
 bool supportsDeferredMsaaLighting(VkPhysicalDevice physicalDevice,
                                  const GBufferFormats &formats,
                                  VkSampleCountFlagBits samples, VkExtent2D extent) {
   const std::array colors{formats.sceneColor, formats.albedo, formats.normal,
                           formats.material, formats.emissive, formats.specular,
                           formats.materialLayers, formats.materialSheen};
-  return supportsSampledMsaaAttachment(physicalDevice, formats.depthStencil,
-                                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                                       samples, extent) &&
+  return supportsSampledMsaaDepthStencil(physicalDevice, formats.depthStencil, samples, extent) &&
          std::ranges::all_of(colors, [&](VkFormat format) {
            return supportsSampledMsaaSceneColor(physicalDevice, format, samples, extent);
          });

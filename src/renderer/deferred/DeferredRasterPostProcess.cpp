@@ -1,6 +1,8 @@
 #include "Container/renderer/deferred/DeferredRasterPostProcess.h"
 
 #include "Container/renderer/deferred/DeferredRasterFrameState.h"
+#include "Container/renderer/effects/OitManager.h"
+#include "Container/renderer/resources/FrameResourceRegistry.h"
 #include "Container/renderer/scene/SceneViewport.h"
 #include "Container/utility/GuiManager.h"
 
@@ -98,8 +100,19 @@ container::gpu::PostProcessPushConstants buildDeferredPostProcessPushConstants(
     pushConstants.depthSliceCount = 1u;
   }
 
-  pushConstants.oitEnabled = inputs.oitEnabled ? 1u : 0u;
+  pushConstants.oitSampleCount = inputs.oitSampleCount;
   return pushConstants;
+}
+
+uint32_t postProcessOitSampleCount(const FrameRecordParams &frame,
+                                   bool oitResolveActive) {
+  if (!oitResolveActive)
+    return 0u;
+  if (!usesMultisampleOit(frame))
+    return 1u;
+  const auto *color = frame.imageBinding(frame.runtime.activeTechnique,
+                                         "scene-color-msaa");
+  return color ? static_cast<uint32_t>(color->samples) : 1u;
 }
 
 float resolvePostProcessExposure(
@@ -142,7 +155,7 @@ DeferredPostProcessFrameState DeferredPostProcessStateBuilder::build() const {
                tileCountXForFramebufferWidth(inputs_.framebufferWidth),
            .totalLights = inputs_.pointLightCount,
            .depthSliceCount = container::gpu::kClusterDepthSlices,
-           .oitEnabled = inputs_.transparentOitActive}),
+           .oitSampleCount = inputs_.oitSampleCount}),
       .bloomActive = bloomActive,
       .tileCullActive = tileCullActive,
   };

@@ -449,7 +449,7 @@ struct PostProcessPushConstants {
   uint32_t tileCountX{0};
   uint32_t totalLights{0};
   uint32_t depthSliceCount{kClusterDepthSlices};
-  uint32_t oitEnabled{0};
+  uint32_t oitSampleCount{0}; // Zero when OIT did not record a list.
   uint32_t exposureMode{kExposureModeManual};
   float targetLuminance{0.18f};
   float minExposure{0.03125f};
@@ -982,8 +982,8 @@ static_assert(offsetof(PostProcessPushConstants, totalLights) == 44,
               "PostProcessPushConstants.totalLights offset");
 static_assert(offsetof(PostProcessPushConstants, depthSliceCount) == 48,
               "PostProcessPushConstants.depthSliceCount offset");
-static_assert(offsetof(PostProcessPushConstants, oitEnabled) == 52,
-              "PostProcessPushConstants.oitEnabled offset");
+static_assert(offsetof(PostProcessPushConstants, oitSampleCount) == 52,
+              "PostProcessPushConstants.oitSampleCount offset");
 static_assert(offsetof(PostProcessPushConstants, exposureMode) == 56,
               "PostProcessPushConstants.exposureMode offset");
 static_assert(offsetof(PostProcessPushConstants, targetLuminance) == 60,

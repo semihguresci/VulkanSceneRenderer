@@ -37,28 +37,25 @@ struct OitResolveResult
     float revealage;
 };
 
-OitResolveResult ResolveOitPixel(uint2 pixelCoord, float3 sceneColor,
-                                 bool includeDisplayOverlays)
+uint LoadOitHead(uint2 pixelCoord)
+{
+    if (pixelCoord.x >= uOit.viewportWidth || pixelCoord.y >= uOit.viewportHeight)
+        return INVALID_NODE_INDEX;
+    return headPointerImage.Load(int2(pixelCoord));
+}
+
+OitResolveResult ResolveOitList(uint head, float3 sceneColor,
+                                bool includeDisplayOverlays, uint sampleFlags = 0u)
 {
     OitResolveResult result;
     result.compositedColor = FiniteColorOr(sceneColor, 0.0.xxx);
     result.transparentColor = 0.0.xxx;
     result.revealage = 1.0;
 
-    if (pc.oitEnabled == 0u ||
-        pixelCoord.x >= uOit.viewportWidth ||
-        pixelCoord.y >= uOit.viewportHeight)
-    {
+    if (head == INVALID_NODE_INDEX)
         return result;
-    }
 
-    uint current = headPointerImage.Load(int2(pixelCoord));
-    if (current == INVALID_NODE_INDEX)
-    {
-        return result;
-    }
-
-    OitSortedNodes selected = SelectNearestOitNodes(current, uOit.nodeCapacity, includeDisplayOverlays);
+    OitSortedNodes selected = SelectNearestOitNodes(head, uOit.nodeCapacity, includeDisplayOverlays, sampleFlags);
     if (selected.count > 0u)
     {
         float4 composited = CompositeFrontToBack(
@@ -67,5 +64,11 @@ OitResolveResult ResolveOitPixel(uint2 pixelCoord, float3 sceneColor,
         result.compositedColor = composited.rgb;
     }
     return result;
+}
+
+OitResolveResult ResolveOitPixel(uint2 pixelCoord, float3 sceneColor,
+                                 bool includeDisplayOverlays)
+{
+    return ResolveOitList(LoadOitHead(pixelCoord), sceneColor, includeDisplayOverlays);
 }
 

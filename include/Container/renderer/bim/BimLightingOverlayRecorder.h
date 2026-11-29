@@ -20,8 +20,12 @@ inline constexpr char kBimFloorPlanOitPipeline[] = "bim-floor-plan-oit";
 inline constexpr char kBimFloorPlanOitMsaaPipeline[] = "bim-floor-plan-oit-msaa";
 inline constexpr char kBimSectionCapFillOitPipeline[] = "bim-section-cap-fill-oit";
 inline constexpr char kBimSectionCapHatchOitPipeline[] = "bim-section-cap-hatch-oit";
+inline constexpr char kBimSectionCapFillOitMsaaPipeline[] = "bim-section-cap-fill-oit-msaa";
+inline constexpr char kBimSectionCapHatchOitMsaaPipeline[] = "bim-section-cap-hatch-oit-msaa";
 inline constexpr char kBimIssueMarkerOitPipeline[] = "bim-issue-marker-oit";
+inline constexpr char kBimIssueMarkerOitMsaaPipeline[] = "bim-issue-marker-oit-msaa";
 inline constexpr char kBimDepthWireframeOitPipeline[] = "bim-depth-wireframe-oit";
+inline constexpr char kBimDepthWireframeOitMsaaPipeline[] = "bim-depth-wireframe-oit-msaa";
 inline constexpr char kBimDepthWireframeOitFrontCullPipeline[] = "bim-depth-wireframe-oit-front-cull";
 inline constexpr char kBimNoDepthWireframeOitPipeline[] = "bim-no-depth-wireframe-oit";
 inline constexpr char kBimNoDepthWireframeOitFrontCullPipeline[] = "bim-no-depth-wireframe-oit-front-cull";
@@ -145,7 +149,6 @@ struct BimRasterOverlayRecordInputs {
   const WireframePushConstants *wireframePushConstants{nullptr};
   const DebugOverlayRenderer *debugOverlay{nullptr};
   VkDescriptorSet nativeOitSet{VK_NULL_HANDLE};
-  bool omitMultisampleFloorPlan{false};
 };
 
 [[nodiscard]] BimLightingOverlayInputs buildBimLightingOverlayFramePlanInputs(
@@ -162,13 +165,13 @@ recordBimLightingOverlayCommands(VkCommandBuffer cmd,
 [[nodiscard]] bool recordBimLightingOverlayFrameCommands(
     VkCommandBuffer cmd, const BimLightingOverlayFrameRecordInputs &inputs);
 
-enum class BimRasterOverlayPhase { All, Native, Display };
+enum class BimRasterOverlayPhase { All, Native, Display, MultisampleOit };
 
 [[nodiscard]] bool hasBimRasterDisplayOverlays(
-    const FrameRecordParams &p, bool omitMultisampleFloorPlan = false);
+    const FrameRecordParams &p, bool omitSupportedMultisampleOverlays = false);
 [[nodiscard]] bool hasBimNativeOitDrawCommands(const FrameRecordParams &p);
-[[nodiscard]] bool hasMultisampleBimFloorPlanDraws(const FrameRecordParams &p);
-[[nodiscard]] bool recordMultisampleBimFloorPlan(
+[[nodiscard]] bool hasMultisampleBimOverlayDraws(const FrameRecordParams &p);
+void recordMultisampleBimOverlays(
     VkCommandBuffer cmd, const FrameRecordParams &p, VkDescriptorSet oitSet,
     const DebugOverlayRenderer &debugOverlay);
 

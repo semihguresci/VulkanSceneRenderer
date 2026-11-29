@@ -177,7 +177,7 @@ bool shouldRecordTransparentOit(
 
   return !p.debug.fullWireframe() &&
          (hasTransparentDrawCommands(p) || hasBimNativeOitDrawCommands(p) ||
-          (hasMultisampleBimFloorPlanDraws(p) && usesMultisampleOit(p)));
+          (hasMultisampleBimOverlayDraws(p) && usesMultisampleOit(p)));
 }
 
 RenderPassReadiness renderPassReady() { return {}; }

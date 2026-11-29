@@ -6,9 +6,6 @@
 [[vk::binding(3, 0)]] ConstantBuffer<OitMetadataBuffer> uOit;
 [[vk::binding(4, 0)]] Texture2DMS<float4> opaqueSamples;
 
-struct NativeComposeOptions { uint oitEnabled; };
-static const NativeComposeOptions pc = {1u};
-
 float FiniteOr(float value, float fallback) { return isfinite(value) ? value : fallback; }
 float3 FiniteColorOr(float3 value, float3 fallback) { return all(isfinite(value)) ? value : fallback; }
 #include "oit_resolve_common.slang"
@@ -18,9 +15,7 @@ float3 FiniteColorOr(float3 value, float3 fallback) { return all(isfinite(value)
 void computeMain(uint3 id : SV_DispatchThreadID)
 {
     uint2 pixel = id.xy;
-    if (pixel.x >= uOit.viewportWidth || pixel.y >= uOit.viewportHeight)
-        return;
-    uint head = headPointerImage.Load(int2(pixel));
+    uint head = LoadOitHead(pixel);
     if (head == INVALID_NODE_INDEX)
         return;
 
@@ -36,10 +31,7 @@ void computeMain(uint3 id : SV_DispatchThreadID)
     [loop] for (uint sampleIndex = 0u; sampleIndex < samples; ++sampleIndex)
     {
         float3 opaque = opaqueSamples.Load(int2(pixel), int(sampleIndex)).rgb;
-        OitSortedNodes selected = SelectNearestOitNodes(head, uOit.nodeCapacity, true, OitSampleFlags(sampleIndex));
-        float3 transparentColor;
-        float revealage;
-        resolved += CompositeFrontToBack(opaque, selected.indices, selected.count, transparentColor, revealage).rgb;
+        resolved += ResolveOitList(head, opaque, true, OitSampleFlags(sampleIndex)).compositedColor;
     }
     sceneColor[pixel] = float4(clamp(resolved / float(samples), -65504.0.xxx, 65504.0.xxx), sceneColor[pixel].a);
 }

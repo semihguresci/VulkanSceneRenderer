@@ -121,7 +121,7 @@ struct PostProcessPushConstants
     uint tileCountX;
     uint totalLights;
     uint depthSliceCount;
-    uint oitEnabled;
+    uint oitSampleCount;
     uint exposureMode;
     float targetLuminance;
     float minExposure;

@@ -30,6 +30,7 @@ class VolumetricFogPass {
   void createResources(const std::filesystem::path& shaderRoot, const FrameResourceManager&, VkExtent2D,
       const ShadowManager&, VkDescriptorSetLayout lightLayout);
   [[nodiscard]] bool ready(const FrameRecordParams&) const;
+  [[nodiscard]] bool supportsMultisampleComposite(const FrameRecordParams&) const;
   void record(VkCommandBuffer, const FrameRecordParams&, bool transparentOitActive);
   void onSubmitted(bool recorded) noexcept;
   [[nodiscard]] VkDeviceSize allocationBytes() const;

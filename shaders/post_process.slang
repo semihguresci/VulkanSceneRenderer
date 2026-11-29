@@ -427,9 +427,30 @@ float3 TileLightHeatViewColor(uint2 pixelCoord, uint width, uint height,
     return onTileBorder ? lerp(result, float3(0.3, 0.3, 0.3), 0.5) : result;
 }
 
+float3 OitDiagnosticColor(uint mode, float2 uv)
+{
+    uint samples = pc.oitSampleCount;
+    if (samples == 0u)
+        return 0.0.xxx;
+
+    uint head = LoadOitHead(OitPixelFromUV(uv));
+    if (head == INVALID_NODE_INDEX)
+        return mode == 6u ? 0.0.xxx : 1.0.xxx;
+
+    // Revealage and premultiplied color are linear across sample coverage.
+    // Each uncovered sample contributes full revealage and zero color.
+    float3 resolved = 0.0.xxx;
+    [loop] for (uint sampleIndex = 0u; sampleIndex < samples; ++sampleIndex)
+    {
+        uint sampleFlags = samples == 1u ? 0u : OitSampleFlags(sampleIndex);
+        OitResolveResult oit = ResolveOitList(head, 0.0.xxx, false, sampleFlags);
+        resolved += mode == 6u ? oit.transparentColor : oit.revealage.xxx;
+    }
+    return resolved / float(samples);
+}
+
 float3 DebugTextureViewColor(uint mode, float2 uv, uint2 pixelCoord,
-                             uint width, uint height, float resolvedExposure,
-                             bool oitAvailable)
+                             uint width, uint height, float resolvedExposure)
 {
     if (mode == 0u)
     {
@@ -465,12 +486,7 @@ float3 DebugTextureViewColor(uint mode, float2 uv, uint2 pixelCoord,
     }
     if (mode == 6u || mode == 7u)
     {
-        if (!oitAvailable)
-        {
-            return 0.0.xxx;
-        }
-        OitResolveResult oit = ResolveOitPixel(pixelCoord, 0.0.xxx, false);
-        return mode == 6u ? oit.transparentColor : oit.revealage.xxx;
+        return OitDiagnosticColor(mode, uv);
     }
     if (mode == 11u)
     {
@@ -545,7 +561,6 @@ float4 DisplayLinearColor(VSOutput input)
 
     bool captureSceneLinear = (pc.outputMode & 0x80000000u) != 0u;
     uint outputMode = pc.outputMode & 0x3fffffffu;
-    bool oitAvailable = pc.oitEnabled != 0u;
 #ifdef CONTAINER_PROFILE_LTC_PATHS
     if (captureSceneLinear)
     {
@@ -587,8 +602,7 @@ float4 DisplayLinearColor(VSOutput input)
         outputMode == 13u || outputMode == 14u)
     {
         return float4(DebugTextureViewColor(outputMode, screenUV, pixelCoord,
-                                            width, height, resolvedExposure,
-                                            oitAvailable),
+                                            width, height, resolvedExposure),
                       1.0);
     }
 
@@ -642,13 +656,8 @@ float4 DisplayLinearColor(VSOutput input)
 
             float2 panelUV = RectUV(screenUV, panelInner);
             uint2 panelPixel = TexturePixelFromUV(panelUV, width, height);
-            if (panelMode == 6u || panelMode == 7u)
-            {
-                panelPixel = OitPixelFromUV(panelUV);
-            }
             return float4(DebugTextureViewColor(panelMode, panelUV, panelPixel,
-                                                width, height, resolvedExposure,
-                                                oitAvailable), 1.0);
+                                                width, height, resolvedExposure), 1.0);
         }
 
         float3 overviewBackground = MapSceneColor(sceneColor.rgb * resolvedExposure);

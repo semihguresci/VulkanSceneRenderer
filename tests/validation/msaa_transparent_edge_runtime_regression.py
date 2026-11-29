@@ -235,7 +235,7 @@ def main():
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--managed-output", action="store_true", help="write to a fresh directory under --output")
     parser.add_argument("--technique", choices=TECHNIQUES, action="append")
-    parser.add_argument("--crossing", action="store_true", help="check intersecting sheets, in Forward raster by default")
+    parser.add_argument("--crossing", action="store_true", help="check intersecting sheets in both raster techniques")
     parser.add_argument("--expect", choices=("covered-edge", "edge-hole"), default="covered-edge",
                         help="use edge-hole only to check the known behavior on a baseline renderer")
     args = parser.parse_args()
@@ -272,8 +272,7 @@ def main():
               "crossing": args.crossing, "fallbackProfile": FALLBACK_PROFILE if profile_libraries else None,
               "passed": False}
     try:
-        default_techniques = ("forward-raster",) if args.crossing else TECHNIQUES
-        for technique in args.technique or default_techniques:
+        for technique in args.technique or TECHNIQUES:
             row = report["runs"][technique] = {}
             captures = capture(technique, renderer, model, sequence, output, args, env, profile_libraries, row)
             if not args.generate_only:

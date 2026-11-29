@@ -589,6 +589,9 @@ void FrameResourceManager::create(
   descriptorUpdateKeys_.resize(n);
   const VkExtent2D ext = sceneExtent_;
   const bool useMsaa = sampleCount_ != VK_SAMPLE_COUNT_1_BIT;
+  const bool retainDepthSamples = (sceneColorMsaaUsage_ & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 &&
+      supportsSampledMsaaDepthStencil(device_->physicalDevice(), formats_.depthStencil,
+                                     sampleCount_, sceneExtent_);
 
   for (uint32_t i = 0; i < n; ++i) {
     auto& f = frames_[i];
@@ -716,7 +719,7 @@ void FrameResourceManager::create(
     if (useMsaa) {
       const VkImageUsageFlags depthMsaaUsage =
           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-          (deferredLightingMsaaPass_ != VK_NULL_HANDLE ? VK_IMAGE_USAGE_SAMPLED_BIT : 0);
+          (retainDepthSamples ? VK_IMAGE_USAGE_SAMPLED_BIT : 0);
       f.depthStencilMsaa = createAttachment(
           formats_.depthStencil, depthMsaaUsage,
           VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
@@ -737,7 +740,7 @@ void FrameResourceManager::create(
       vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
       if (createVulkanImageView(dev, &vi, nullptr, &f.depthSamplingView) != VK_SUCCESS)
         throw std::runtime_error("failed to create depth sampling view");
-      if (deferredLightingMsaaPass_ != VK_NULL_HANDLE) {
+      if (retainDepthSamples) {
         vi.image = f.depthStencilMsaa.image;
         if (createVulkanImageView(dev, &vi, nullptr, &f.depthSamplingViewMsaa) != VK_SUCCESS)
           throw std::runtime_error("failed to create multisample depth sampling view");
@@ -1798,16 +1801,19 @@ void FrameResourceManager::publishFrameResourceBindings() {
                        forwardRasterImageKey(ForwardRasterImageId::SceneColorMsaa),
                        frameImageBinding(f.sceneColorMsaa, ext, sceneColorMsaaUsage_));
     }
+    if (f.depthSamplingViewMsaa != VK_NULL_HANDLE) {
+      constexpr auto depthUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                  VK_IMAGE_USAGE_SAMPLED_BIT;
+      const auto depthBinding = frameImageBinding(f.depthStencilMsaa.image, f.depthSamplingViewMsaa,
+                                                  f.depthStencilMsaa.format, ext, depthUsage,
+                                                  f.depthStencilMsaa.samples);
+      bindImageBinding(kForwardRasterTechnique, "scene-depth-msaa", depthBinding);
+      bindImageBinding(kDeferredRasterTechnique, "scene-depth-msaa", depthBinding);
+    }
     if (deferredLightingMsaaPass_ != VK_NULL_HANDLE) {
       constexpr auto colorUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                   VK_IMAGE_USAGE_SAMPLED_BIT;
-      constexpr auto depthUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                                  VK_IMAGE_USAGE_SAMPLED_BIT;
       bindImage("scene-color-msaa", f.sceneColorMsaa, sceneColorMsaaUsage_);
-      bindImageBinding(kDeferredRasterTechnique, "scene-depth-msaa",
-                       frameImageBinding(f.depthStencilMsaa.image, f.depthSamplingViewMsaa,
-                                         f.depthStencilMsaa.format, ext, depthUsage,
-                                         f.depthStencilMsaa.samples));
       bindImage("gbuffer-albedo-msaa", f.albedoMsaa, colorUsage);
       bindImage("gbuffer-normal-msaa", f.normalMsaa, colorUsage);
       bindImage("gbuffer-material-msaa", f.materialMsaa, colorUsage);

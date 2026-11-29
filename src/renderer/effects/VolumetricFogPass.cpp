@@ -1,9 +1,12 @@
 #include "Container/renderer/effects/VolumetricFogPass.h"
 
 #include "Container/renderer/core/FrameRecorder.h"
+#include "Container/renderer/core/RendererMsaa.h"
 #include "Container/renderer/deferred/DeferredRasterFrameGraphContext.h"
 #include "Container/renderer/deferred/DeferredRasterFrameState.h"
+#include "Container/renderer/effects/OitManager.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
+#include "Container/renderer/resources/FrameResourceRegistry.h"
 #include "Container/renderer/shadow/ShadowManager.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/PipelineManager.h"
@@ -103,6 +106,28 @@ void colorBarrier(VkCommandBuffer cmd, VkImage image, bool begin, VkBuffer oitNo
   vkCmdPipelineBarrier2(cmd, &dependency);
 }
 
+void multisampleColorBarrier(VkCommandBuffer cmd, VkImage image, bool begin) {
+  constexpr auto attachmentStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+  constexpr auto compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+  constexpr auto attachmentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  constexpr auto sampledLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  const VkImageMemoryBarrier2 barrier{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = begin ? attachmentStage : compute,
+      .srcAccessMask = begin ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+      .dstStageMask = begin ? compute : attachmentStage,
+      .dstAccessMask = begin ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .oldLayout = begin ? attachmentLayout : sampledLayout,
+      .newLayout = begin ? sampledLayout : attachmentLayout,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = image,
+      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+  const VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier};
+  vkCmdPipelineBarrier2(cmd, &dependency);
+}
+
 float limitDistance(const FrameRecordParams& frame) {
   const float distance = frame.volumetricFog.settings.distance;
   const float far = frame.camera.farPlane;
@@ -115,6 +140,8 @@ struct VolumetricFogPass::Impl {
   struct Slot {
     gpu::AllocatedBuffer parameters;
     VkImage color{VK_NULL_HANDLE};
+    VkImage multisampleColor{VK_NULL_HANDLE};
+    VkImage multisampleDepth{VK_NULL_HANDLE};
     VkBuffer oitNodes{VK_NULL_HANDLE};
     std::array<VkDescriptorSet, 2> sets{};
   };
@@ -144,6 +171,7 @@ struct VolumetricFogPass::Impl {
   gpu::ComputePipeline injection;
   gpu::ComputePipeline integration;
   gpu::ComputePipeline composition;
+  gpu::ComputePipeline multisampleComposition;
   std::vector<Slot> slots;
   std::array<gpu::AllocatedBuffer, 2> froxels;
   gpu::AllocatedBuffer cumulative;
@@ -157,6 +185,7 @@ struct VolumetricFogPass::Impl {
       : device(std::move(deviceIn)), allocator(allocatorIn), pipelines(pipelinesIn) {}
 
   ~Impl() {
+    pipelines.destroyPipeline(multisampleComposition);
     pipelines.destroyPipeline(composition);
     pipelines.destroyPipeline(integration);
     pipelines.destroyPipeline(injection);
@@ -175,6 +204,10 @@ struct VolumetricFogPass::Impl {
       throw std::runtime_error("volumetric fog requires resolved HDR, depth, transparency and raster shadow resources");
     auto& slot = slots[index];
     slot.color = frame.sceneColor.image;
+    if (multisampleComposition && frame.sceneColorMsaa.view && frame.depthSamplingViewMsaa) {
+      slot.multisampleColor = frame.sceneColorMsaa.image;
+      slot.multisampleDepth = frame.depthStencilMsaa.image;
+    }
     slot.oitNodes = frame.oitNodeBuffer.buffer;
     slot.parameters = allocator.createBuffer(sizeof(FogUniform), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
         VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT);
@@ -189,12 +222,14 @@ struct VolumetricFogPass::Impl {
     if (vkAllocateDescriptorSets(device->device(), &allocate, slot.sets.data()) != VK_SUCCESS)
       throw std::runtime_error("could not allocate volumetric fog descriptors");
 
-    const std::array<VkDescriptorImageInfo, 5> images{{
+    const std::array<VkDescriptorImageInfo, 7> images{{
         {{}, frame.depthSamplingView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
         {{}, frame.sceneColor.view, VK_IMAGE_LAYOUT_GENERAL},
         {{}, shadows.shadowAtlasArrayView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {{}, shadows.localShadowAtlasArrayView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {{}, frame.oitHeadPointers.view, VK_IMAGE_LAYOUT_GENERAL}}};
+        {{}, frame.oitHeadPointers.view, VK_IMAGE_LAYOUT_GENERAL},
+        {{}, frame.depthSamplingViewMsaa, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+        {{}, frame.sceneColorMsaa.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}}};
     for (uint32_t parity = 0; parity < 2; ++parity) {
       const std::array<VkDescriptorBufferInfo, 8> buffers{{
           {slot.parameters.buffer, 0, sizeof(FogUniform)},
@@ -202,7 +237,7 @@ struct VolumetricFogPass::Impl {
           {cumulative.buffer, 0, range}, {shadows.shadowUbo(index).buffer, 0, sizeof(gpu::ShadowData)},
           {shadows.localShadowUbo(index).buffer, 0, sizeof(gpu::LocalShadowData)},
           {slot.oitNodes, 0, VK_WHOLE_SIZE}, {frame.oitMetadataBuffer.buffer, 0, sizeof(OitMetadata)}}};
-      std::array<VkWriteDescriptorSet, 13> writes{};
+      std::array<VkWriteDescriptorSet, 15> writes{};
       uint32_t cursor = 0;
       auto write = [&](uint32_t binding, VkDescriptorType type, const VkDescriptorImageInfo* image,
                        const VkDescriptorBufferInfo* buffer) {
@@ -226,6 +261,10 @@ struct VolumetricFogPass::Impl {
       write(11, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &images[2], nullptr);
       write(12, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &buffers[5]);
       write(13, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &images[3], nullptr);
+      if (slot.multisampleColor && slot.multisampleDepth) {
+        write(14, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &images[5], nullptr);
+        write(15, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &images[6], nullptr);
+      }
       vkUpdateDescriptorSets(device->device(), cursor, writes.data(), 0, nullptr);
     }
   }
@@ -262,7 +301,16 @@ void VolumetricFogPass::createResources(const std::filesystem::path& shaderRoot,
       !(format.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
     throw std::runtime_error("volumetric fog requires storage-capable RGBA16F and raster shadow atlases");
   state.extent = extent;
-  const std::vector<VkDescriptorSetLayoutBinding> bindings{
+  const auto& firstFrame = *frames.frame(0);
+  const auto samples = firstFrame.sceneColorMsaa.samples;
+  constexpr VkSampleCountFlags standardCounts = VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT |
+      VK_SAMPLE_COUNT_8_BIT | VK_SAMPLE_COUNT_16_BIT;
+  const auto physicalDevice = state.device->physicalDevice();
+  const bool multisample = firstFrame.depthSamplingViewMsaa && firstFrame.sceneColorMsaa.view &&
+      (standardCounts & samples) && state.device->enabledFeatures().sampleRateShading &&
+      queryRendererMsaaDeviceSupport(physicalDevice).standardSampleLocations &&
+      supportsSampledMsaaSceneColor(physicalDevice, kSceneColorFormat, samples, extent);
+  std::vector<VkDescriptorSetLayoutBinding> bindings{
       {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -276,15 +324,23 @@ void VolumetricFogPass::createResources(const std::filesystem::path& shaderRoot,
       {11, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       {12, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
       {13, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+  if (multisample) {
+    bindings.push_back({14, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+    bindings.push_back({15, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+  }
   state.setLayout = state.pipelines.createDescriptorSetLayout(bindings, std::vector<VkDescriptorBindingFlags>(bindings.size()));
   state.layout = state.pipelines.createPipelineLayout({state.setLayout, lightLayout}, {});
   const auto shaders = shaderRoot / "spv_shaders";
   state.injection = state.pipelines.createComputePipeline(shaders / "volumetric_fog_inject.comp.spv", state.layout, "fog-injection");
   state.integration = state.pipelines.createComputePipeline(shaders / "volumetric_fog_integrate.comp.spv", state.layout, "fog-integration");
   state.composition = state.pipelines.createComputePipeline(shaders / "volumetric_fog_composite.comp.spv", state.layout, "fog-composition");
+  if (multisample)
+    state.multisampleComposition = state.pipelines.createComputePipeline(
+        shaders / "volumetric_fog_composite_msaa.comp.spv", state.layout, "fog-composition-msaa");
   const uint32_t setCount = frameCount * 2;
   state.pool = state.pipelines.createDescriptorPool({{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4 * setCount},
-      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 3 * setCount}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * setCount},
+      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, (multisample ? 5u : 3u) * setCount},
+      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * setCount},
       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 * setCount}}, setCount);
   const VkDeviceSize range = std::max(gridFor(extent, VolumetricFogMode::High).cells(),
       gridFor(extent, VolumetricFogMode::Low).cells()) * sizeof(glm::vec4);
@@ -304,10 +360,26 @@ bool VolumetricFogPass::ready(const FrameRecordParams& frame) const {
       limitDistance(frame) > frame.camera.nearPlane;
 }
 
+bool VolumetricFogPass::supportsMultisampleComposite(const FrameRecordParams& frame) const {
+  if (!impl_->multisampleComposition || !ready(frame)) return false;
+  const auto& slot = impl_->slots[frame.runtime.imageIndex];
+  const auto technique = frame.runtime.activeTechnique;
+  const auto* color = frame.imageBinding(technique, "scene-color-msaa");
+  const auto* depth = frame.imageBinding(technique, "scene-depth-msaa");
+  const auto hasSampledImage = [extent = impl_->extent](const FrameImageBinding* binding, VkImage image) {
+    return binding && image && binding->image == image && binding->view &&
+        (binding->usage & VK_IMAGE_USAGE_SAMPLED_BIT) && binding->extent.width == extent.width &&
+        binding->extent.height == extent.height;
+  };
+  return hasSampledImage(color, slot.multisampleColor) && hasSampledImage(depth, slot.multisampleDepth) &&
+      color->samples != VK_SAMPLE_COUNT_1_BIT && color->samples == depth->samples;
+}
+
 void VolumetricFogPass::record(VkCommandBuffer command, const FrameRecordParams& frame, bool transparentOitActive) {
   if (!ready(frame)) return;
   auto& state = *impl_;
   auto& slot = state.slots[frame.runtime.imageIndex];
+  const bool multisample = supportsMultisampleComposite(frame) && usesMultisampleOit(frame);
   const auto& input = frame.volumetricFog;
   const auto grid = gridFor(state.extent, input.settings.mode);
   const float distance = limitDistance(frame);
@@ -333,7 +405,7 @@ void VolumetricFogPass::record(VkCommandBuffer command, const FrameRecordParams&
 
   // The same graphics queue owns all fog buffers. This dependency retires
   // previous readers and makes the submitted history, raster shadows and
-  // resolved scene depth available to compute.
+  // opaque scene depth and transparency available to compute.
   constexpr auto compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
   constexpr VkAccessFlags2 storage = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
   memoryBarrier(command, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -348,11 +420,14 @@ void VolumetricFogPass::record(VkCommandBuffer command, const FrameRecordParams&
   vkCmdDispatch(command, groups(grid.x, 8), groups(grid.y, 8), 1);
   memoryBarrier(command, compute, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, compute, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
   colorBarrier(command, slot.color, true);
-  vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, state.composition);
+  if (multisample) multisampleColorBarrier(command, slot.multisampleColor, true);
+  vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE,
+      multisample ? state.multisampleComposition : state.composition);
   vkCmdDispatch(command, groups(state.extent.width, 8), groups(state.extent.height, 8), 1);
   // Both the early temporal resolve and the later native resolve read the
-  // surface nodes. Their original barriers cover the raster producer only.
-  colorBarrier(command, slot.color, false, slot.oitNodes);
+  // surface nodes on the single-sample route, where this pass shades them in place.
+  if (multisample) multisampleColorBarrier(command, slot.multisampleColor, false);
+  colorBarrier(command, slot.color, false, multisample ? VK_NULL_HANDLE : slot.oitNodes);
 
   state.pending = Impl::History{input.cameraData->viewProj, input.cameraData->cameraWorldPosition,
       input.cameraData->cameraForward, input.settings, frame.runtime.activeTechnique, state.injection.contentIdentity(),

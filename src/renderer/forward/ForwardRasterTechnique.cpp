@@ -308,12 +308,17 @@ void registerForwardRasterPipelineRecipes(PipelineRegistry &registry) {
     registerGraphicsRecipe(pipeline, {"spv_shaders/wireframe_debug.vert.spv",
                                       "spv_shaders/bim_native_oit.frag.spv"}, kBimNativeOitLayout);
   }
-  registerGraphicsRecipe(kBimFloorPlanOitMsaaPipeline,
-                         {"spv_shaders/wireframe_debug.vert.spv", "spv_shaders/bim_floor_plan_oit_msaa.frag.spv"},
-                         kBimNativeOitLayout);
+  for (const auto *pipeline : {kBimFloorPlanOitMsaaPipeline, kBimSectionCapFillOitMsaaPipeline,
+                               kBimSectionCapHatchOitMsaaPipeline}) {
+    registerGraphicsRecipe(pipeline, {"spv_shaders/wireframe_debug.vert.spv",
+                                      "spv_shaders/bim_native_oit_msaa.frag.spv"}, kBimNativeOitLayout);
+  }
   registerGraphicsRecipe(kBimIssueMarkerOitPipeline,
                          {"spv_shaders/wireframe_fallback.vert.spv", "spv_shaders/wireframe_fallback.geom.spv",
                           "spv_shaders/bim_issue_marker_oit.frag.spv"}, kBimNativeOitLayout);
+  registerGraphicsRecipe(kBimIssueMarkerOitMsaaPipeline,
+                         {"spv_shaders/wireframe_fallback.vert.spv", "spv_shaders/wireframe_fallback.geom.spv",
+                          "spv_shaders/bim_issue_marker_oit_msaa.frag.spv"}, kBimNativeOitLayout);
   registerGraphicsRecipe("selection-outline",
                          {"spv_shaders/selection_outline.vert.spv",
                           "spv_shaders/selection_outline.frag.spv"},
@@ -749,7 +754,7 @@ forwardRasterPostProcessDescriptorSets(const FrameRecordParams &p) {
 [[nodiscard]] bool forwardRasterHasTransparentWork(const FrameRecordParams &p) {
   return rasterFrameAllowsOit(p) &&
          (hasTransparentDrawCommands(p) || hasBimTransparentGeometry(p) || hasBimNativeOitDrawCommands(p) ||
-          (hasMultisampleBimFloorPlanDraws(p) && usesMultisampleOit(p)));
+          (hasMultisampleBimOverlayDraws(p) && usesMultisampleOit(p)));
 }
 
 [[nodiscard]] DeferredTransparentOitFrameResourceInputs
@@ -1045,8 +1050,8 @@ void recordForwardRasterPostProcessPass(
                     ? static_cast<uint32_t>(
                           lightingManager->pointLightsSsbo().size())
                     : 0u,
-            .transparentOitActive =
-                sharedContext.isPassActive(RenderPassId::OitResolve)},
+            .oitSampleCount = postProcessOitSampleCount(
+                p, sharedContext.isPassActive(RenderPassId::OitResolve))},
        .captureSceneLinear = p.screenshot.sceneLinear,
        .encodeSrgbOutput = p.postProcess.encodeSrgbOutput,
        .recordAfterFullscreenDraw = [&sharedContext, &p, extent,
@@ -1495,7 +1500,8 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
                   [sharedContext = context.deferredRaster](
                       VkCommandBuffer cmd, const FrameRecordParams &p) {
                     if (!recordForwardRasterOitResolvePreparation(cmd, p, *sharedContext) ||
-                        temporalSceneColorLayout(p) == VK_IMAGE_LAYOUT_GENERAL) {
+                        temporalSceneColorLayout(p) == VK_IMAGE_LAYOUT_GENERAL ||
+                        multisampleFogCompositesOit(p)) {
                       return;
                     }
                     static_cast<void>(sharedContext->oitManager()->recordNativeComposition(

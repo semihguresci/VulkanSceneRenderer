@@ -46,6 +46,7 @@ struct OitNativeComposeInputs {
 };
 
 [[nodiscard]] bool usesMultisampleOit(const FrameRecordParams& frame);
+[[nodiscard]] bool multisampleFogCompositesOit(const FrameRecordParams& frame);
 [[nodiscard]] OitNativeComposeInputs
 oitNativeComposeInputs(const FrameRecordParams& frame);
 

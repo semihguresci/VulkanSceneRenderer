@@ -734,8 +734,8 @@ void DeferredRasterLightingPassRecorder::record(
 
   if (multisample) {
     if (oitActive && services_.debugOverlay) {
-      static_cast<void>(recordMultisampleBimFloorPlan(cmd, p,
-          deferredRasterDescriptorSet(p, DeferredRasterDescriptorSetId::Oit), *services_.debugOverlay));
+      recordMultisampleBimOverlays(cmd, p,
+          deferredRasterDescriptorSet(p, DeferredRasterDescriptorSetId::Oit), *services_.debugOverlay);
     }
     static_cast<void>(recordRenderPassEndCommands(cmd));
     finishDeferredResolvedDepth(cmd, p);

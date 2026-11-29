@@ -3610,7 +3610,7 @@ TEST(RenderingConventionTests,
   EXPECT_EQ(offsetof(PostProcessPushConstants, tileCountX), 40u);
   EXPECT_EQ(offsetof(PostProcessPushConstants, totalLights), 44u);
   EXPECT_EQ(offsetof(PostProcessPushConstants, depthSliceCount), 48u);
-  EXPECT_EQ(offsetof(PostProcessPushConstants, oitEnabled), 52u);
+  EXPECT_EQ(offsetof(PostProcessPushConstants, oitSampleCount), 52u);
   EXPECT_EQ(offsetof(PostProcessPushConstants, exposureMode), 56u);
   EXPECT_EQ(offsetof(PostProcessPushConstants, targetLuminance), 60u);
   EXPECT_EQ(offsetof(PostProcessPushConstants, minExposure), 64u);

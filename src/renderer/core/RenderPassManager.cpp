@@ -859,8 +859,9 @@ void RenderPassManager::create(VkFormat swapchainFormat,
   forwardDepth.initialLayout = useMsaa
       ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
       : VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
-  forwardDepth.finalLayout =
-      VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
+  forwardDepth.finalLayout = useMsaa
+      ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+      : VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL;
   auto forwardResolve = lightColor;
   forwardResolve.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
   const std::array forwardAttachments{forwardColor, forwardDepth,

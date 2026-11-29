@@ -1225,6 +1225,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
       ? bimNativeOitFrag : bimIssueMarkerOitFrag;
   // The shader-edge fallback already tags its fragments as display overlays.
   const uint32_t wireframeOitFlags = useNativeWireframe ? displayOverlay : 0u;
+  const auto depthWireframePCI = wfPCI;
   createBimOitPipeline(wfPCI, kBimDepthWireframeOitPipeline, wireframeOitFlags, wireframeOitFragment);
 
   // Sorted issue pins use shader edges so their requested width works without
@@ -1431,20 +1432,6 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   createBimOitPipeline(curvePCI, kBimNativeCurveOitPipeline);
   createBimOitPipeline(curveStrokePCI, kBimNativeCurveStrokeOitPipeline);
   createBimOitPipeline(floorPlanPCI, kBimFloorPlanOitPipeline, displayOverlay);
-  if (multisampleForward || multisampleDeferred) {
-    const auto fragment = loadModule("spv_shaders/bim_floor_plan_oit_msaa.frag.spv");
-    auto floorPlanMsaa = floorPlanPCI;
-    floorPlanMsaa.pMultisampleState = &sceneMsaa;
-    if (multisampleForward) {
-      floorPlanMsaa.renderPass = renderPasses.forwardLighting;
-      createBimOitPipeline(floorPlanMsaa, "bim-floor-plan-oit-msaa", displayOverlay, fragment);
-    }
-    if (multisampleDeferred) {
-      floorPlanMsaa.renderPass = renderPasses.deferredLightingMsaa;
-      createBimOitPipeline(floorPlanMsaa, "bim-floor-plan-oit-msaa", displayOverlay, fragment,
-                            false, RenderTechniqueId::DeferredRaster);
-    }
-  }
   createBimOitPipeline(pointCloudPCI, kBimPointHighlightOitPipeline, displayOverlay);
   createBimOitPipeline(curveStrokePCI, kBimCurveStrokeHighlightOitPipeline, displayOverlay);
   createBimOitPipeline(pointCloudPCI, kBimPointSelectionOitPipeline, selectionOverlay);
@@ -1467,6 +1454,29 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   pipelines.bimSectionClipCapHatch = pipelineManager_.createGraphicsPipeline(
       capHatchPCI, "bim_section_clip_cap_hatch_pipeline");
   createBimOitPipeline(capHatchPCI, kBimSectionCapHatchOitPipeline, sectionCapHatchOverlay);
+
+  if (multisampleForward || multisampleDeferred) {
+    const auto fragment = loadModule("spv_shaders/bim_native_oit_msaa.frag.spv");
+    const auto edgeFragment = loadModule("spv_shaders/bim_issue_marker_oit_msaa.frag.spv");
+    const auto buildOverlays = [&](RenderTechniqueId technique, RenderingPassHandle renderingPass) {
+      const auto build = [&](RenderingGraphicsPipelineCreateInfo info, const char *name,
+                             uint32_t flags, VkShaderModule shader) {
+        info.pMultisampleState = &sceneMsaa;
+        info.renderPass = renderingPass;
+        createBimOitPipeline(info, name, flags, shader, false, technique);
+      };
+      build(floorPlanPCI, kBimFloorPlanOitMsaaPipeline, displayOverlay, fragment);
+      build(capFillPCI, kBimSectionCapFillOitMsaaPipeline, sectionCapFillOverlay, fragment);
+      build(capHatchPCI, kBimSectionCapHatchOitMsaaPipeline, sectionCapHatchOverlay, fragment);
+      build(issueMarkerOitPCI, kBimIssueMarkerOitMsaaPipeline, 0u, edgeFragment);
+      build(depthWireframePCI, kBimDepthWireframeOitMsaaPipeline, wireframeOitFlags,
+            useNativeWireframe ? fragment : edgeFragment);
+    };
+    if (multisampleForward)
+      buildOverlays(RenderTechniqueId::ForwardRaster, renderPasses.forwardLighting);
+    if (multisampleDeferred)
+      buildOverlays(RenderTechniqueId::DeferredRaster, renderPasses.deferredLightingMsaa);
+  }
 
   // Surface normal lines
   RenderingGraphicsPipelineCreateInfo snPCI = meshPCI;

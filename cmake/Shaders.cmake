@@ -90,6 +90,7 @@ set(SLANG_INCLUDE_SHADER_NAMES
     aerial_perspective.slang
     ray_shadow_data.slang
     ray_shadow_receiver_common.slang
+    standard_msaa_locations.slang
     ray_shadow_read.slang
     ray_visibility_common.slang
     ray_scene_data.slang
@@ -271,11 +272,15 @@ add_slang_output(
     "${COMPILED_SHADERS_DIR}/bim_native_oit.frag.spv" -DBIM_NATIVE_OIT=1)
 add_slang_output(
     SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_debug.slang" "fragMain"
-    "${COMPILED_SHADERS_DIR}/bim_floor_plan_oit_msaa.frag.spv"
+    "${COMPILED_SHADERS_DIR}/bim_native_oit_msaa.frag.spv"
     -DBIM_NATIVE_OIT=1 -DOIT_MULTISAMPLED_GATHER=1)
 add_slang_output(
     SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_fallback.slang" "fragMain"
     "${COMPILED_SHADERS_DIR}/bim_issue_marker_oit.frag.spv" -DBIM_ISSUE_MARKER_OIT=1)
+add_slang_output(
+    SLANG_OUTPUTS "${SHADERS_DIR}/wireframe_fallback.slang" "fragMain"
+    "${COMPILED_SHADERS_DIR}/bim_issue_marker_oit_msaa.frag.spv"
+    -DBIM_ISSUE_MARKER_OIT=1 -DOIT_MULTISAMPLED_GATHER=1)
 
 foreach(DEBUG_OVERLAY_SHADER geometry_debug normal_validation surface_normals)
     add_slang_output(
@@ -298,7 +303,7 @@ add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/screen_reflections.slang" "comput
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/hiz_generate.slang" "computeMain"
     "${COMPILED_SHADERS_DIR}/screen_reflections_hiz.comp.spv" -DHIZ_REFLECTION_NEAREST=1)
 
-foreach(FOG_STAGE inject integrate composite)
+foreach(FOG_STAGE inject integrate composite composite_msaa)
     string(TOUPPER "${FOG_STAGE}" FOG_DEFINE)
     add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/volumetric_fog.slang" "computeMain"
         "${COMPILED_SHADERS_DIR}/volumetric_fog_${FOG_STAGE}.comp.spv" "-DFOG_${FOG_DEFINE}=1")

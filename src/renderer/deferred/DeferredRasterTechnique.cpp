@@ -350,15 +350,22 @@ void registerDeferredRasterPipelineRecipes(PipelineRegistry &registry) {
         .shaderStages = {"spv_shaders/wireframe_debug.vert.spv", "spv_shaders/bim_native_oit.frag.spv"},
         .layoutName = kBimNativeOitLayout});
   }
-  registry.registerRecipe(PipelineRecipe{
-      .key = {kDeferredRasterTechnique, kBimFloorPlanOitMsaaPipeline},
-      .kind = PipelineRecipeKind::Graphics,
-      .shaderStages = {"spv_shaders/wireframe_debug.vert.spv", "spv_shaders/bim_floor_plan_oit_msaa.frag.spv"},
-      .layoutName = kBimNativeOitLayout});
+  for (const auto *pipeline : {kBimFloorPlanOitMsaaPipeline, kBimSectionCapFillOitMsaaPipeline,
+                               kBimSectionCapHatchOitMsaaPipeline}) {
+    registry.registerRecipe(PipelineRecipe{
+        .key = {kDeferredRasterTechnique, pipeline}, .kind = PipelineRecipeKind::Graphics,
+        .shaderStages = {"spv_shaders/wireframe_debug.vert.spv", "spv_shaders/bim_native_oit_msaa.frag.spv"},
+        .layoutName = kBimNativeOitLayout});
+  }
   registry.registerRecipe(PipelineRecipe{
       .key = {kDeferredRasterTechnique, kBimIssueMarkerOitPipeline}, .kind = PipelineRecipeKind::Graphics,
       .shaderStages = {"spv_shaders/wireframe_fallback.vert.spv", "spv_shaders/wireframe_fallback.geom.spv",
                        "spv_shaders/bim_issue_marker_oit.frag.spv"},
+      .layoutName = kBimNativeOitLayout});
+  registry.registerRecipe(PipelineRecipe{
+      .key = {kDeferredRasterTechnique, kBimIssueMarkerOitMsaaPipeline}, .kind = PipelineRecipeKind::Graphics,
+      .shaderStages = {"spv_shaders/wireframe_fallback.vert.spv", "spv_shaders/wireframe_fallback.geom.spv",
+                       "spv_shaders/bim_issue_marker_oit_msaa.frag.spv"},
       .layoutName = kBimNativeOitLayout});
   registry.registerRecipe(
       PipelineRecipe{.key = {kDeferredRasterTechnique, "bim-depth-prepass"},
@@ -1810,7 +1817,8 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
     const DeferredRasterTileCullPlan tileCullPlan =
         buildDeferredRasterTileCullPlan(
             {.tileCullDisplayMode =
-                 displayModeRecordsTileCull(deferred->displayMode()),
+                 displayModeRecordsTileCull(deferred->displayMode()) ||
+                 usesMultisampleOit(p),
              .tiledLightingReady =
                  deferred->lightingManager() != nullptr &&
                  deferred->lightingManager()->isTiledLightingReady(),
@@ -1960,7 +1968,8 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
                 [deferred, transparentOit](VkCommandBuffer cmd,
                                            const FrameRecordParams &p) {
     if (!transparentOit.recordResolvePreparation(cmd, p) ||
-        temporalSceneColorLayout(p) == VK_IMAGE_LAYOUT_GENERAL) {
+        temporalSceneColorLayout(p) == VK_IMAGE_LAYOUT_GENERAL ||
+        multisampleFogCompositesOit(p)) {
       return;
     }
     static_cast<void>(deferred->oitManager()->recordNativeComposition(
@@ -2074,8 +2083,8 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
                       ? static_cast<uint32_t>(
                             lightingManager->pointLightsSsbo().size())
                       : 0u,
-              .transparentOitActive =
-                  deferred->isPassActive(RenderPassId::OitResolve)},
+              .oitSampleCount = postProcessOitSampleCount(
+                  p, deferred->isPassActive(RenderPassId::OitResolve))},
          .captureSceneLinear = p.screenshot.sceneLinear,
          .encodeSrgbOutput = p.postProcess.encodeSrgbOutput,
          .recordAfterFullscreenDraw = [deferred, &p, extent,
@@ -2314,7 +2323,8 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
         const bool frameAvailable = depthSamplingView != VK_NULL_HANDLE;
         return buildDeferredRasterTileCullPlan(
                    {.tileCullDisplayMode =
-                        displayModeRecordsTileCull(deferred->displayMode()),
+                        displayModeRecordsTileCull(deferred->displayMode()) ||
+                        usesMultisampleOit(p),
                     .tiledLightingReady =
                         deferred->lightingManager() != nullptr &&
                         deferred->lightingManager()->isTiledLightingReady(),

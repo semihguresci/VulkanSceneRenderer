@@ -305,8 +305,7 @@ void recordForwardEditorOverlays(
 
 void recordForwardBimOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
                               const DebugOverlayRenderer &debugOverlay,
-                              VkExtent2D extent, VkDescriptorSet nativeOitSet,
-                              bool omitMultisampleFloorPlan) {
+                              VkExtent2D extent, VkDescriptorSet nativeOitSet) {
   if (p.pushConstants.wireframe == nullptr) {
     return;
   }
@@ -353,8 +352,7 @@ void recordForwardBimOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
       .capHatch = pipeline(ForwardRasterPipelineId::BimSectionClipCapHatch),
       .wireframePushConstants = &pushConstants,
       .debugOverlay = &debugOverlay,
-      .nativeOitSet = nativeOitSet,
-      .omitMultisampleFloorPlan = omitMultisampleFloorPlan};
+      .nativeOitSet = nativeOitSet};
 
   recordForwardEditorOverlays(cmd, p, overlay);
   recordBimRasterOverlays(cmd, p, overlay);
@@ -779,10 +777,9 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
   const bool fullWireframe = p.debug.fullWireframe();
   if (!fullWireframe)
     recordForwardOpaqueAndSky(commandBuffer, p, debugOverlay);
-  bool multisampleFloorPlanRecorded = false;
   if (multisampleOit) {
     recordForwardTransparent(commandBuffer, p, true, debugOverlay);
-    multisampleFloorPlanRecorded = recordMultisampleBimFloorPlan(commandBuffer, p,
+    recordMultisampleBimOverlays(commandBuffer, p,
         forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit), debugOverlay);
   }
   (void)recordRenderPassEndCommands(commandBuffer);
@@ -803,10 +800,11 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
   const bool singleSampleOit = recordOit && !multisampleOit;
   if (singleSampleOit)
     recordForwardTransparent(commandBuffer, p, false, debugOverlay);
-  recordForwardBimOverlays(commandBuffer, p, debugOverlay,
-      transparentFramebuffer->extent, singleSampleOit
-          ? forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit) : VK_NULL_HANDLE,
-      multisampleFloorPlanRecorded);
+  if (!multisampleOit) {
+    recordForwardBimOverlays(commandBuffer, p, debugOverlay,
+        transparentFramebuffer->extent, singleSampleOit
+            ? forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit) : VK_NULL_HANDLE);
+  }
 
   (void)recordRenderPassEndCommands(commandBuffer);
   return true;
