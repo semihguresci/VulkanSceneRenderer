@@ -36,7 +36,8 @@ individual splat layers to linear color as part of media integration.
 Viewport exposure and tone mapping apply to the combined image.
 
 Reopen the source PLY or glTF to load the dataset again. Portable scene export
-for these assets requires a splat exporter.
+for these assets requires a splat exporter. Subtree duplication currently
+copies the node without its splat data.
 
 [Khronos Gaussian Splatting extension](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_gaussian_splatting/README.md)
 
@@ -47,3 +48,16 @@ payloads. `tests/validation/gaussian_splats_runtime_regression.py` checks
 the assets in both raster engines, including the projected footprint, camera
 orbit, depth occlusion, and capture. The runtime regression reports splat
 buffer bytes and raster pass timing for the two generated scan sizes.
+
+### Reference performance
+
+The Release build at `4d650b9` rendered the generated SH degree 0 grids on an
+NVIDIA GeForce RTX 2080 SUPER at 480 × 360 with 1× MSAA, three swapchain images,
+and Khronos synchronization validation enabled. GPU frame time is the median
+of 24 steady-state samples for each render technique. The transparency node
+pool is shared with other transparent objects and sized per swapchain image.
+
+| Splats | Resident splat buffers | Transparency pool per image | Forward GPU frame | Deferred GPU frame |
+| ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 600,000 bytes | 27,178,208 bytes | 6.99 ms | 6.77 ms |
+| 100,000 | 6,000,000 bytes | 47,926,592 bytes | 14.41 ms | 14.71 ms |
