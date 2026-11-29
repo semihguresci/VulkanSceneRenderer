@@ -3,7 +3,9 @@
 #include "Container/utility/GuiManager.h"
 
 #include <filesystem>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -66,11 +68,15 @@ struct BcfMarkup {
 struct BcfTopicViewpoint {
   BcfViewpointMarkup markup{};
   std::optional<ViewpointSnapshotState> snapshot{};
+  std::optional<std::string> snapshotImage{};
 };
+
+struct BcfArchiveTopicSource;
 
 struct BcfTopicFolder {
   BcfMarkup markup{};
   std::vector<BcfTopicViewpoint> viewpoints{};
+  std::shared_ptr<const BcfArchiveTopicSource> archiveSource{};
 };
 
 [[nodiscard]] std::string StablePinGuid(std::string_view ifcGuid,
@@ -123,5 +129,15 @@ bool SaveBcfArchive(const BcfTopicFolder& topic,
 
 [[nodiscard]] std::optional<BcfTopicFolder> LoadBcfArchive(
     const std::filesystem::path& path);
+
+[[nodiscard]] std::optional<std::vector<BcfTopicFolder>> LoadBcfProjectArchive(
+    const std::filesystem::path& path, std::string* error = nullptr);
+
+bool SaveBcfProjectArchive(std::span<const BcfTopicFolder> topics,
+                           const std::filesystem::path& path,
+                           std::string* error = nullptr);
+bool SaveBcfProjectArchive(std::span<const BcfTopicFolder* const> topics,
+                           const std::filesystem::path& path,
+                           std::string* error = nullptr);
 
 }  // namespace container::ui::bcf

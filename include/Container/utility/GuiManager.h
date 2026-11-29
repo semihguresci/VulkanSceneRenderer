@@ -75,7 +75,10 @@ struct RendererTelemetryView;
 namespace container::ui {
 
 class OpenVdbAuthoringPanel;
-namespace bcf { struct BcfVisualizationInfo; }
+namespace bcf {
+struct BcfVisualizationInfo;
+struct BcfTopicFolder;
+}
 namespace detail { class GltfXmpInspector; }
 
 struct GltfInspectorSource {
@@ -714,9 +717,17 @@ struct ViewpointBimComponent {
   std::string sourceId;
 };
 
+struct ViewpointProjectionState {
+  bool orthographic{false};
+  float verticalFieldOfViewDegrees{60.0f};
+  float orthographicViewHeight{10.0f};
+  float aspectRatio{1.0f};
+};
+
 struct ViewpointSnapshotState {
   std::string label{};
   TransformControls camera{};
+  std::optional<ViewpointProjectionState> projection{};
   uint32_t selectedMeshNode{std::numeric_limits<uint32_t>::max()};
   uint32_t selectedBimObjectIndex{std::numeric_limits<uint32_t>::max()};
   std::string selectedBimGuid{};
@@ -1483,14 +1494,10 @@ private:
 
   struct BcfTopicArchiveEntryState {
     uint32_t id{0};
-    std::string label{};
-    std::string status{};
-    std::string priority{};
+    std::unique_ptr<bcf::BcfTopicFolder> topic{};
     std::string path{};
-    std::vector<container::renderer::BimCoordinationOverlayIssuePin>
-        issuePins{};
-    bool hasSnapshot{false};
-    ViewpointSnapshotState snapshot{};
+    size_t viewpointIndex{0};
+    bool includeInExport{false};
   };
 
   void applyBimElevationDisplayIntent();

@@ -2,6 +2,7 @@
 
 #include "Container/renderer/bim/BimCoordinationOverlay.h"
 #include "Container/renderer/bim/BimManager.h"
+#include "Container/utility/AtomicFile.h"
 
 #include <algorithm>
 #include <cctype>
@@ -13,8 +14,12 @@
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -23,6 +28,24 @@
 #include <miniz/miniz.h>
 
 namespace container::ui::bcf {
+
+struct BcfArchiveSource {
+  std::vector<std::pair<std::string, std::string>> rootFiles;
+};
+
+struct BcfArchiveTopicSource {
+  struct Viewpoint {
+    std::string xml;
+    std::string canonicalXml;
+  };
+
+  std::shared_ptr<const BcfArchiveSource> archive;
+  std::string folder;
+  std::string markupXml;
+  std::string canonicalMarkupXml;
+  std::vector<Viewpoint> viewpoints;
+};
+
 namespace {
 
 constexpr uint32_t kInvalidIndex = std::numeric_limits<uint32_t>::max();
@@ -369,24 +392,37 @@ std::string trim(std::string_view value) {
 
 std::optional<std::string> attribute(std::string_view tag,
                                      std::string_view name) {
-  const std::string pattern = std::string(name) + "=\"";
-  size_t begin = tag.find(pattern);
-  while (begin != std::string_view::npos) {
-    if (begin == 0u ||
-        std::isspace(static_cast<unsigned char>(tag[begin - 1u])) != 0 ||
-        tag[begin - 1u] == '<') {
+  constexpr std::string_view whitespace = " \t\r\n";
+  size_t position = tag.find_first_of(whitespace);
+  while ((position = tag.find_first_not_of(whitespace, position)) !=
+         std::string_view::npos) {
+    if (tag[position] == '/' || tag[position] == '>') {
       break;
     }
-    begin = tag.find(pattern, begin + 1u);
+    const size_t nameEnd = tag.find_first_of(" \t\r\n=/>", position);
+    if (nameEnd == std::string_view::npos) {
+      break;
+    }
+    const std::string_view foundName = tag.substr(position, nameEnd - position);
+    const size_t equals = tag.find_first_not_of(whitespace, nameEnd);
+    if (equals == std::string_view::npos || tag[equals] != '=') {
+      break;
+    }
+    const size_t quote = tag.find_first_not_of(whitespace, equals + 1u);
+    if (quote == std::string_view::npos ||
+        (tag[quote] != '"' && tag[quote] != '\'')) {
+      break;
+    }
+    const size_t end = tag.find(tag[quote], quote + 1u);
+    if (end == std::string_view::npos) {
+      break;
+    }
+    if (foundName == name) {
+      return unescapeXml(std::string(tag.substr(quote + 1u, end - quote - 1u)));
+    }
+    position = end + 1u;
   }
-  if (begin == std::string_view::npos) return std::nullopt;
-
-  const size_t valueBegin = begin + pattern.size();
-  const size_t valueEnd = tag.find('"', valueBegin);
-  if (valueEnd == std::string_view::npos) {
-    return std::nullopt;
-  }
-  return unescapeXml(std::string(tag.substr(valueBegin, valueEnd - valueBegin)));
+  return std::nullopt;
 }
 
 float floatAttribute(std::string_view tag, std::string_view name,
@@ -659,6 +695,12 @@ BcfViewpointMarkup readViewpointMarkup(std::string_view tag,
   markup.guid = stringAttribute(tag, "Guid");
   markup.viewpointFile = stringAttribute(tag, "Viewpoint");
   markup.snapshotFile = stringAttribute(tag, "Snapshot");
+  if (markup.viewpointFile.empty()) {
+    markup.viewpointFile = stringElement(body, "Viewpoint");
+  }
+  if (markup.snapshotFile.empty()) {
+    markup.snapshotFile = stringElement(body, "Snapshot");
+  }
   if (const auto containerBody = tagBody(body, "ContainerMarkup")) {
     if (const auto containerTag = openTag(body, "ContainerMarkup")) {
       if (markup.guid.empty()) {
@@ -727,9 +769,13 @@ std::optional<glm::vec3> vectorElement(std::string_view xml,
   return glm::vec3{*x, *y, *z};
 }
 
-bool readStandardPerspectiveCamera(std::string_view xml,
-                                   TransformControls& camera) {
-  const auto cameraBody = tagBody(xml, "PerspectiveCamera");
+bool readStandardCamera(std::string_view xml, ViewpointSnapshotState& snapshot) {
+  ViewpointProjectionState projection{};
+  auto cameraBody = tagBody(xml, "PerspectiveCamera");
+  if (!cameraBody) {
+    cameraBody = tagBody(xml, "OrthogonalCamera");
+    projection.orthographic = true;
+  }
   if (!cameraBody) {
     return false;
   }
@@ -743,6 +789,29 @@ bool readStandardPerspectiveCamera(std::string_view xml,
   if (!std::isfinite(directionLength) || directionLength <= 1.0e-6f) {
     return false;
   }
+  const auto aspectRatio = floatElement(*cameraBody, "AspectRatio");
+  if (openTag(*cameraBody, "AspectRatio") &&
+      (!aspectRatio || *aspectRatio <= 0.0f)) {
+    return false;
+  }
+  projection.aspectRatio = aspectRatio.value_or(projection.aspectRatio);
+  if (projection.orthographic) {
+    const auto height = floatElement(*cameraBody, "ViewToWorldScale");
+    if (!height || *height <= 0.0f) {
+      return false;
+    }
+    projection.orthographicViewHeight = *height;
+  } else {
+    const auto fov = floatElement(*cameraBody, "FieldOfView");
+    if (openTag(*cameraBody, "FieldOfView") &&
+        (!fov || *fov <= 0.0f || *fov >= 180.0f)) {
+      return false;
+    }
+    projection.verticalFieldOfViewDegrees =
+        fov.value_or(projection.verticalFieldOfViewDegrees);
+  }
+
+  TransformControls& camera = snapshot.camera;
   const glm::vec3 forward = *direction / directionLength;
   camera.position = *position;
   camera.rotationDegrees.x =
@@ -750,16 +819,29 @@ bool readStandardPerspectiveCamera(std::string_view xml,
   camera.rotationDegrees.y = glm::degrees(std::atan2(-forward.z, forward.x));
   camera.rotationDegrees.z = 0.0f;
   camera.scale = {1.0f, 1.0f, 1.0f};
+  snapshot.projection = projection;
   return true;
 }
 
 void readStandardComponentSelection(std::string_view xml,
                                     ViewpointSnapshotState& snapshot) {
   const auto selection = tagBody(xml, "Selection");
-  for (const auto& component : elements(selection.value_or(xml), "Component")) {
+  if (!selection) {
+    return;
+  }
+  for (const auto& component : elements(*selection, "Component")) {
     ViewpointBimComponent identity;
-    identity.guid = attribute(component.tag, "IfcGuid").value_or(stringAttribute(component.tag, "ifcGuid"));
-    identity.sourceId = attribute(component.tag, "AuthoringToolId").value_or(stringAttribute(component.tag, "OriginatingSystem"));
+    identity.guid = firstStringAttribute(component.tag, {"IfcGuid", "ifcGuid"});
+    identity.sourceId = stringAttribute(component.tag, "AuthoringToolId");
+    if (identity.sourceId.empty()) {
+      identity.sourceId = stringElement(component.body, "AuthoringToolId");
+    }
+    if (identity.sourceId.empty()) {
+      identity.sourceId = stringAttribute(component.tag, "OriginatingSystem");
+    }
+    if (identity.sourceId.empty()) {
+      identity.sourceId = stringElement(component.body, "OriginatingSystem");
+    }
     if (identity.guid.empty() && identity.sourceId.empty()) continue;
     if (snapshot.selectedBimGuid.empty() && snapshot.selectedBimSourceId.empty()) {
       snapshot.selectedBimGuid = std::move(identity.guid);
@@ -844,16 +926,14 @@ BcfViewpointMarkup mergedViewpointMarkup(const BcfViewpointMarkup& markup,
   return result;
 }
 
-std::optional<std::string> archiveRelativePath(
-    const std::filesystem::path& path) {
-  if (!safeRelativePath(path)) {
-    return std::nullopt;
-  }
-
-  std::string value = path.generic_string();
+std::optional<std::string> archiveRelativePath(std::string_view path) {
+  std::string value(path);
   std::replace(value.begin(), value.end(), '\\', '/');
   if (value.empty() || value.front() == '/' ||
-      value.find(':') != std::string::npos) {
+      value.find(':') != std::string::npos ||
+      std::any_of(value.begin(), value.end(), [](unsigned char c) {
+        return c < 0x20u || c == 0x7fu;
+      })) {
     return std::nullopt;
   }
 
@@ -874,6 +954,16 @@ std::optional<std::string> archiveRelativePath(
   }
 
   return value;
+}
+
+std::string archiveEntryKey(std::string_view name) {
+  std::string key(name);
+  for (char& c : key) {
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<char>(c - 'A' + 'a');
+    }
+  }
+  return key;
 }
 
 std::string archiveTopicFolderName(std::string_view topicGuid) {
@@ -899,122 +989,348 @@ std::string archiveJoin(std::string_view folder, std::string_view relativePath) 
   return std::string(folder) + "/" + std::string(relativePath);
 }
 
-BcfMarkup normalizedTopicMarkup(const BcfTopicFolder& topic) {
+BcfMarkup normalizedTopicMarkup(const BcfTopicFolder& topic, bool project) {
   BcfMarkup markup = topic.markup;
   const size_t viewpointCount =
       std::max(markup.viewpoints.size(), topic.viewpoints.size());
   markup.viewpoints.resize(viewpointCount);
   for (size_t i = 0; i < viewpointCount; ++i) {
-    const BcfViewpointMarkup fallback =
+    const BcfViewpointMarkup& fallback =
         i < topic.viewpoints.size() ? topic.viewpoints[i].markup
                                     : BcfViewpointMarkup{};
-    markup.viewpoints[i] =
-        mergedViewpointMarkup(markup.viewpoints[i], fallback, i);
+    BcfViewpointMarkup& viewpoint = markup.viewpoints[i];
+    const bool hasCamera =
+        i < topic.viewpoints.size() && topic.viewpoints[i].snapshot;
+    const bool hasReference =
+        !viewpoint.viewpointFile.empty() || !fallback.viewpointFile.empty();
+    viewpoint = mergedViewpointMarkup(viewpoint, fallback, i);
+    if (project && !hasCamera && !hasReference) {
+      viewpoint.viewpointFile.clear();
+    }
+    if (const auto path = archiveRelativePath(viewpoint.viewpointFile)) {
+      viewpoint.viewpointFile = *path;
+    }
+    if (const auto path = archiveRelativePath(viewpoint.snapshotFile)) {
+      viewpoint.snapshotFile = *path;
+    }
   }
   ensurePinGuids(markup);
   return markup;
 }
 
-struct BcfArchiveEntry {
-  std::string name;
-  std::string text;
-};
-
-bool containsEntryName(const std::vector<BcfArchiveEntry>& entries,
-                       std::string_view name) {
-  return std::any_of(entries.begin(), entries.end(),
-                     [name](const BcfArchiveEntry& entry) {
-                       return entry.name == name;
-                     });
+void archiveError(std::string* error, std::string message) {
+  if (error) {
+    *error = std::move(message);
+  }
 }
 
-std::optional<std::vector<BcfArchiveEntry>> topicArchiveEntries(
-    const BcfTopicFolder& topic) {
-  const BcfMarkup markup = normalizedTopicMarkup(topic);
-  const std::string topicFolder = archiveTopicFolderName(markup.topic.guid);
-  for (const BcfViewpointMarkup& viewpoint : markup.viewpoints) {
-    if (!archiveRelativePath(viewpoint.viewpointFile)) {
-      return std::nullopt;
-    }
+bool addArchiveEntry(mz_zip_archive& zip, const std::string& name,
+                     std::string_view data, std::string* error) {
+  if (!mz_zip_writer_add_mem(&zip, name.c_str(), data.data(), data.size(),
+                             MZ_BEST_COMPRESSION)) {
+    archiveError(error, "Cannot write archive entry '" + name + "'.");
+    return false;
   }
+  return true;
+}
 
-  std::vector<BcfArchiveEntry> entries;
-  entries.push_back({archiveJoin(topicFolder, "markup.bcf"),
-                     ExportMarkup(markup)});
+bool writeArchiveTopic(mz_zip_archive& zip, const BcfTopicFolder& topic,
+                       std::string_view folder, bool project,
+                       bool preserveSourceMarkup, std::string* error) {
+  BcfMarkup markup = normalizedTopicMarkup(topic, project);
+  const std::string markupName = archiveJoin(folder, "markup.bcf");
+  std::unordered_map<std::string, std::optional<std::string_view>> files;
+  files.emplace("markup.bcf", std::nullopt);
+  for (size_t i = 0; i < markup.viewpoints.size(); ++i) {
+    BcfViewpointMarkup& viewpoint = markup.viewpoints[i];
+    const BcfTopicViewpoint* entry =
+        i < topic.viewpoints.size() ? &topic.viewpoints[i] : nullptr;
 
-  for (size_t i = 0; i < topic.viewpoints.size(); ++i) {
-    if (!topic.viewpoints[i].snapshot) {
+    if (!viewpoint.viewpointFile.empty()) {
+      const auto relativePath = archiveRelativePath(viewpoint.viewpointFile);
+      if (!relativePath) {
+        archiveError(error, markupName + ": invalid viewpoint path '" +
+                                viewpoint.viewpointFile + "'.");
+        return false;
+      }
+      viewpoint.viewpointFile = *relativePath;
+      if (entry && entry->snapshot) {
+        if (!files.try_emplace(archiveEntryKey(*relativePath)).second) {
+          archiveError(error, markupName + ": duplicate archive entry '" +
+                                  *relativePath + "'.");
+          return false;
+        }
+        const std::string generated =
+            ExportVisualizationInfo(*entry->snapshot, viewpoint);
+        std::string_view data = generated;
+        if (topic.archiveSource && i < topic.archiveSource->viewpoints.size()) {
+          const auto& source = topic.archiveSource->viewpoints[i];
+          if (source.canonicalXml == generated) {
+            data = source.xml;
+          }
+        }
+        if (!addArchiveEntry(zip, archiveJoin(folder, *relativePath), data, error)) {
+          return false;
+        }
+      } else if (project) {
+        archiveError(error, markupName + ": missing viewpoint data for '" +
+                                *relativePath + "'.");
+        return false;
+      }
+    }
+
+    const bool hasImage = entry && entry->snapshotImage;
+    if (viewpoint.snapshotFile.empty() && !hasImage) {
       continue;
     }
-    const auto relativePath =
-        archiveRelativePath(markup.viewpoints[i].viewpointFile);
+    if (!hasImage && !project) {
+      continue;
+    }
+    const auto relativePath = archiveRelativePath(viewpoint.snapshotFile);
     if (!relativePath) {
-      return std::nullopt;
+      archiveError(error, markupName + ": invalid snapshot path '" +
+                              viewpoint.snapshotFile + "'.");
+      return false;
     }
-    const std::string entryName = archiveJoin(topicFolder, *relativePath);
-    if (containsEntryName(entries, entryName)) {
-      return std::nullopt;
+    viewpoint.snapshotFile = *relativePath;
+    if (!hasImage || entry->snapshotImage->empty()) {
+      archiveError(error, markupName + ": missing snapshot data for '" +
+                              *relativePath + "'.");
+      return false;
     }
-    entries.push_back(
-        {entryName, ExportVisualizationInfo(*topic.viewpoints[i].snapshot,
-                                            markup.viewpoints[i])});
+    const std::string_view image = *entry->snapshotImage;
+    const auto [file, inserted] =
+        files.try_emplace(archiveEntryKey(*relativePath), image);
+    if (!inserted) {
+      if (file->second != image) {
+        archiveError(error, markupName + ": duplicate archive entry '" +
+                                *relativePath + "'.");
+        return false;
+      }
+      continue;
+    }
+    if (!addArchiveEntry(zip, archiveJoin(folder, *relativePath), image, error)) {
+      return false;
+    }
   }
 
-  return entries;
+  const std::string markupXml =
+      preserveSourceMarkup ? topic.archiveSource->markupXml : ExportMarkup(markup);
+  return addArchiveEntry(zip, markupName, markupXml, error);
 }
 
 std::optional<std::string> extractArchiveText(mz_zip_archive& zip,
                                               mz_uint fileIndex) {
   size_t size = 0u;
-  void* data = mz_zip_reader_extract_to_heap(&zip, fileIndex, &size, 0);
-  if (data == nullptr) {
+  const std::unique_ptr<void, decltype(&mz_free)> data(
+      mz_zip_reader_extract_to_heap(&zip, fileIndex, &size, 0), mz_free);
+  if (!data) {
     return std::nullopt;
   }
-  std::string text(static_cast<const char*>(data), size);
-  mz_free(data);
-  return text;
+  return std::string(static_cast<const char*>(data.get()), size);
 }
 
-std::string normalizeArchiveEntryName(std::string_view value) {
-  std::string normalized(value);
-  std::replace(normalized.begin(), normalized.end(), '\\', '/');
-  return normalized;
-}
+struct BcfArchiveIndex {
+  std::unordered_map<std::string, mz_uint> files;
+  std::vector<std::string> markups;
+};
 
-std::optional<mz_uint> findArchiveEntry(mz_zip_archive& zip,
-                                        std::string_view name) {
-  const mz_uint fileCount = mz_zip_reader_get_num_files(&zip);
-  for (mz_uint i = 0; i < fileCount; ++i) {
-    mz_zip_archive_file_stat stat{};
-    if (mz_zip_reader_is_file_a_directory(&zip, i) ||
-        !mz_zip_reader_file_stat(&zip, i, &stat)) {
+std::optional<BcfArchiveIndex> indexBcfArchive(mz_zip_archive& zip,
+                                               std::string* error) {
+  BcfArchiveIndex index;
+  const mz_uint entryCount = mz_zip_reader_get_num_files(&zip);
+  index.files.reserve(entryCount);
+  for (mz_uint i = 0; i < entryCount; ++i) {
+    if (mz_zip_reader_is_file_a_directory(&zip, i)) {
       continue;
     }
-    if (normalizeArchiveEntryName(stat.m_filename) == name) {
-      return i;
+    const mz_uint size = mz_zip_reader_get_filename(&zip, i, nullptr, 0);
+    std::string name(size, '\0');
+    if (size == 0 ||
+        mz_zip_reader_get_filename(&zip, i, name.data(), size) != size) {
+      archiveError(error, "Cannot read a ZIP entry name.");
+      return std::nullopt;
+    }
+    name.pop_back();
+    const auto path = archiveRelativePath(name);
+    if (!path) {
+      archiveError(error, "Invalid ZIP entry path '" + name + "'.");
+      return std::nullopt;
+    }
+    const std::string key = archiveEntryKey(*path);
+    if (!index.files.try_emplace(key, i).second) {
+      archiveError(error, "Duplicate ZIP entry '" + *path + "'.");
+      return std::nullopt;
+    }
+    if (key == "markup.bcf" || key.ends_with("/markup.bcf")) {
+      index.markups.push_back(*path);
     }
   }
-  return std::nullopt;
+  return index;
 }
 
-std::optional<mz_uint> findArchiveMarkup(mz_zip_archive& zip,
-                                         std::string& baseFolder) {
-  const mz_uint fileCount = mz_zip_reader_get_num_files(&zip);
-  for (mz_uint i = 0; i < fileCount; ++i) {
-    mz_zip_archive_file_stat stat{};
-    if (mz_zip_reader_is_file_a_directory(&zip, i) ||
-        !mz_zip_reader_file_stat(&zip, i, &stat)) {
-      continue;
-    }
-    const std::string name = normalizeArchiveEntryName(stat.m_filename);
-    if (name == "markup.bcf" || name.ends_with("/markup.bcf")) {
-      const size_t slash = name.rfind('/');
-      baseFolder = slash == std::string::npos ? std::string{}
-                                               : name.substr(0, slash);
-      return i;
+std::string_view archiveParentFolder(std::string_view name) {
+  const size_t slash = name.rfind('/');
+  return slash == std::string_view::npos ? std::string_view{}
+                                         : name.substr(0, slash);
+}
+
+std::shared_ptr<const BcfArchiveSource> readArchiveSource(
+    mz_zip_archive& zip, const BcfArchiveIndex& index) {
+  const auto versionFile = index.files.find("bcf.version");
+  if (versionFile == index.files.end()) {
+    return {};
+  }
+  auto versionXml = extractArchiveText(zip, versionFile->second);
+  const auto versionTag = versionXml ? openTag(*versionXml, "Version") : std::nullopt;
+  const auto version = versionTag ? attribute(*versionTag, "VersionId") : std::nullopt;
+  if (version != "2.1" && version != "3.0") {
+    return {};
+  }
+
+  auto source = std::make_shared<BcfArchiveSource>();
+  source->rootFiles.emplace_back("bcf.version", std::move(*versionXml));
+  for (const std::string_view name : {"project.bcfp", "extensions.xml", "extensions.xsd"}) {
+    const auto file = index.files.find(std::string(name));
+    if (file != index.files.end()) {
+      if (auto data = extractArchiveText(zip, file->second)) {
+        source->rootFiles.emplace_back(name, std::move(*data));
+      } else {
+        return {};
+      }
     }
   }
-  return std::nullopt;
+  return source;
+}
+
+bool archiveTopicIsUnchanged(const BcfTopicFolder& topic) {
+  const auto& source = topic.archiveSource;
+  if (!source || !source->archive ||
+      source->viewpoints.size() != topic.viewpoints.size()) {
+    return false;
+  }
+  const BcfMarkup markup = normalizedTopicMarkup(topic, true);
+  if (ExportMarkup(markup) != source->canonicalMarkupXml) {
+    return false;
+  }
+  for (size_t i = 0; i < topic.viewpoints.size(); ++i) {
+    const auto& viewpoint = topic.viewpoints[i];
+    const auto& original = source->viewpoints[i];
+    if (viewpoint.snapshot) {
+      if (ExportVisualizationInfo(*viewpoint.snapshot, markup.viewpoints[i]) !=
+          original.canonicalXml) {
+        return false;
+      }
+    } else if (!original.xml.empty()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<std::string> readArchiveReference(
+    mz_zip_archive& zip, const BcfArchiveIndex& index,
+    std::string_view markupName, const std::string& path,
+    std::string_view kind, std::string* error) {
+  const auto relativePath = archiveRelativePath(path);
+  const std::string prefix = std::string(markupName) + ": ";
+  if (!relativePath) {
+    archiveError(error, prefix + "invalid " + std::string(kind) +
+                            " path '" + path + "'.");
+    return std::nullopt;
+  }
+  const std::string name =
+      archiveJoin(archiveParentFolder(markupName), *relativePath);
+  const auto file = index.files.find(archiveEntryKey(name));
+  if (file == index.files.end()) {
+    archiveError(error, prefix + "missing " + std::string(kind) +
+                            " file '" + path + "'.");
+    return std::nullopt;
+  }
+  auto data = extractArchiveText(zip, file->second);
+  if (!data || data->empty()) {
+    archiveError(error, prefix + "cannot read " + std::string(kind) +
+                            " file '" + path + "'.");
+    return std::nullopt;
+  }
+  return data;
+}
+
+std::optional<BcfTopicFolder> readArchiveTopic(
+    mz_zip_archive& zip, const BcfArchiveIndex& index,
+    const std::string& markupName,
+    const std::shared_ptr<const BcfArchiveSource>& archive, bool project,
+    std::string* error) {
+  auto markupText =
+      extractArchiveText(zip, index.files.at(archiveEntryKey(markupName)));
+  auto markup = markupText ? ImportMarkup(*markupText) : std::nullopt;
+  if (!markup) {
+    archiveError(error, markupName + ": cannot read BCF topic markup.");
+    return std::nullopt;
+  }
+
+  BcfTopicFolder topic{};
+  std::shared_ptr<BcfArchiveTopicSource> source;
+  if (project) {
+    source = std::make_shared<BcfArchiveTopicSource>();
+    source->archive = archive;
+    source->folder = archiveParentFolder(markupName);
+    if (archive) {
+      source->markupXml = std::move(*markupText);
+    }
+    source->viewpoints.resize(markup->viewpoints.size());
+  }
+  topic.markup = std::move(*markup);
+  topic.viewpoints.reserve(topic.markup.viewpoints.size());
+  for (BcfViewpointMarkup& viewpoint : topic.markup.viewpoints) {
+    BcfTopicViewpoint entry{.markup = viewpoint};
+    if (!viewpoint.viewpointFile.empty()) {
+      auto text = readArchiveReference(
+          zip, index, markupName, viewpoint.viewpointFile, "viewpoint", error);
+      if (text) {
+        entry.snapshot = ImportVisualizationInfo(*text);
+        if (project && !entry.snapshot) {
+          archiveError(error, markupName + ": cannot parse viewpoint file '" +
+                                  viewpoint.viewpointFile + "'.");
+          return std::nullopt;
+        }
+        if (const auto data =
+                ImportVisualizationInfoMarkup(*text, topic.markup.topic.guid)) {
+          entry.markup = mergedViewpointMarkup(viewpoint, *data,
+                                               topic.viewpoints.size());
+          entry.markup.snapshotFile = viewpoint.snapshotFile;
+        }
+        if (source) {
+          source->viewpoints[topic.viewpoints.size()].xml = std::move(*text);
+        }
+      } else if (project) {
+        return std::nullopt;
+      }
+    }
+    if (!viewpoint.snapshotFile.empty()) {
+      entry.snapshotImage = readArchiveReference(
+          zip, index, markupName, viewpoint.snapshotFile, "snapshot", error);
+      if (project && !entry.snapshotImage) {
+        return std::nullopt;
+      }
+    }
+    viewpoint = entry.markup;
+    topic.viewpoints.push_back(std::move(entry));
+  }
+  if (source) {
+    const BcfMarkup canonical = normalizedTopicMarkup(topic, true);
+    if (archive) {
+      source->canonicalMarkupXml = ExportMarkup(canonical);
+    }
+    for (size_t i = 0; i < topic.viewpoints.size(); ++i) {
+      if (topic.viewpoints[i].snapshot) {
+        source->viewpoints[i].canonicalXml = ExportVisualizationInfo(
+            *topic.viewpoints[i].snapshot, canonical.viewpoints[i]);
+      }
+    }
+    topic.archiveSource = std::move(source);
+  }
+  return topic;
 }
 
 }  // namespace
@@ -1044,15 +1360,27 @@ std::string ExportVisualizationInfo(const ViewpointSnapshotState& snapshot,
   std::ostringstream stream;
   const glm::vec3 direction = cameraDirection(snapshot.camera);
   const glm::vec3 up = cameraUp(direction);
+  const auto projection = snapshot.projection.value_or(ViewpointProjectionState{});
+  const std::string_view cameraTag =
+      projection.orthographic ? "OrthogonalCamera" : "PerspectiveCamera";
 
   stream << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
   stream << "<VisualizationInfo>\n";
-  stream << "  <PerspectiveCamera>\n";
+  stream << "  <" << cameraTag << ">\n";
   writeVector(stream, "CameraViewPoint", snapshot.camera.position, 4);
   writeVector(stream, "CameraDirection", direction, 4);
   writeVector(stream, "CameraUpVector", up, 4);
-  stream << "    <FieldOfView>60</FieldOfView>\n";
-  stream << "  </PerspectiveCamera>\n";
+  if (projection.orthographic) {
+    stream << "    <ViewToWorldScale>" << projection.orthographicViewHeight
+           << "</ViewToWorldScale>\n";
+  } else {
+    stream << "    <FieldOfView>" << projection.verticalFieldOfViewDegrees
+           << "</FieldOfView>\n";
+  }
+  if (snapshot.projection) {
+    stream << "    <AspectRatio>" << projection.aspectRatio << "</AspectRatio>\n";
+  }
+  stream << "  </" << cameraTag << ">\n";
   stream << "  <Components>\n";
   stream << "    <Selection>\n";
   const auto writeComponent = [&](std::string_view guid, std::string_view sourceId) {
@@ -1084,6 +1412,14 @@ std::string ExportVisualizationInfo(const ViewpointSnapshotState& snapshot,
   writeAttribute(stream, "ScaleY", snapshot.camera.scale.y);
   writeAttribute(stream, "ScaleZ", snapshot.camera.scale.z);
   stream << "/>\n";
+  if (snapshot.projection) {
+    stream << "    <Projection";
+    writeAttribute(stream, "Orthographic", projection.orthographic);
+    writeAttribute(stream, "VerticalFieldOfView", projection.verticalFieldOfViewDegrees);
+    writeAttribute(stream, "OrthographicViewHeight", projection.orthographicViewHeight);
+    writeAttribute(stream, "AspectRatio", projection.aspectRatio);
+    stream << "/>\n";
+  }
   stream << "    <SelectionState";
   writeAttribute(stream, "MeshNode", snapshot.selectedMeshNode);
   writeAttribute(stream, "BimObjectIndex", snapshot.selectedBimObjectIndex);
@@ -1101,7 +1437,7 @@ std::string ExportVisualizationInfo(const ViewpointSnapshotState& snapshot,
 
 std::optional<ViewpointSnapshotState> ImportVisualizationInfo(
     std::string_view xml) {
-  if (xml.find("<VisualizationInfo") == std::string_view::npos) {
+  if (!tagBody(xml, "VisualizationInfo")) {
     return std::nullopt;
   }
 
@@ -1122,7 +1458,24 @@ std::optional<ViewpointSnapshotState> ImportVisualizationInfo(
     snapshot.camera.scale.x = floatAttribute(*tag, "ScaleX", 1.0f);
     snapshot.camera.scale.y = floatAttribute(*tag, "ScaleY", 1.0f);
     snapshot.camera.scale.z = floatAttribute(*tag, "ScaleZ", 1.0f);
-  } else if (!readStandardPerspectiveCamera(xml, snapshot.camera)) {
+    if (const auto projectionTag = openTag(xml, "Projection")) {
+      ViewpointProjectionState projection{};
+      projection.orthographic = boolAttribute(*projectionTag, "Orthographic", false);
+      projection.verticalFieldOfViewDegrees = floatAttribute(
+          *projectionTag, "VerticalFieldOfView", projection.verticalFieldOfViewDegrees);
+      projection.orthographicViewHeight = floatAttribute(
+          *projectionTag, "OrthographicViewHeight", projection.orthographicViewHeight);
+      projection.aspectRatio =
+          floatAttribute(*projectionTag, "AspectRatio", projection.aspectRatio);
+      if (projection.verticalFieldOfViewDegrees <= 0.0f ||
+          projection.verticalFieldOfViewDegrees >= 180.0f ||
+          projection.orthographicViewHeight <= 0.0f ||
+          projection.aspectRatio <= 0.0f) {
+        return std::nullopt;
+      }
+      snapshot.projection = projection;
+    }
+  } else if (!readStandardCamera(xml, snapshot)) {
     return std::nullopt;
   }
   if (const auto tag = openTag(xml, "SelectionState")) {
@@ -1281,24 +1634,32 @@ std::optional<BcfMarkup> ImportMarkup(std::string_view xml) {
   BcfMarkup markup{};
   const std::vector<XmlElementView> topicElements =
       elements(*markupBody, "Topic");
-  if (!topicElements.empty()) {
-    const XmlElementView topicElement = topicElements.front();
-    markup.topic.guid = stringAttribute(topicElement.tag, "Guid");
-    markup.topic.status =
-        firstStringAttribute(topicElement.tag, {"TopicStatus", "Status"});
-    markup.topic.title = stringElement(topicElement.body, "Title");
-    if (markup.topic.title.empty()) {
-      markup.topic.title = stringAttribute(topicElement.tag, "Title");
-    }
-    markup.topic.priority = stringElement(topicElement.body, "Priority");
-    if (markup.topic.priority.empty()) {
-      markup.topic.priority = stringAttribute(topicElement.tag, "Priority");
-    }
-    markup.topic.labels =
-        groupedStringElements(topicElement.body, "Labels", "Label");
-    markup.topic.tags =
-        groupedStringElements(topicElement.body, "ContainerTags", "Tag");
+  if (topicElements.size() != 1) {
+    return std::nullopt;
   }
+  const XmlElementView topicElement = topicElements.front();
+  markup.topic.guid = stringAttribute(topicElement.tag, "Guid");
+  markup.topic.status =
+      firstStringAttribute(topicElement.tag, {"TopicStatus", "Status"});
+  markup.topic.title = stringElement(topicElement.body, "Title");
+  if (markup.topic.title.empty()) {
+    markup.topic.title = stringAttribute(topicElement.tag, "Title");
+  }
+  markup.topic.priority = stringElement(topicElement.body, "Priority");
+  if (markup.topic.priority.empty()) {
+    markup.topic.priority = stringAttribute(topicElement.tag, "Priority");
+  }
+  for (const XmlElementView labels : elements(topicElement.body, "Labels")) {
+    if (const auto values = stringElements(labels.body, "Label");
+        !values.empty()) {
+      markup.topic.labels.insert(markup.topic.labels.end(), values.begin(),
+                                 values.end());
+    } else if (const auto label = trim(labels.body); !label.empty()) {
+      markup.topic.labels.push_back(unescapeXml(label));
+    }
+  }
+  markup.topic.tags =
+      groupedStringElements(topicElement.body, "ContainerTags", "Tag");
 
   for (const XmlElementView commentElement : elements(*markupBody, "Comment")) {
     BcfComment comment{};
@@ -1319,11 +1680,15 @@ std::optional<BcfMarkup> ImportMarkup(std::string_view xml) {
     markup.comments.push_back(std::move(comment));
   }
 
-  if (const auto viewpointsBody = tagBody(*markupBody, "Viewpoints")) {
-    for (const XmlElementView viewpointElement :
-         elements(*viewpointsBody, "ViewPoint")) {
+  for (const XmlElementView group : elements(*markupBody, "Viewpoints")) {
+    const auto viewpoints = elements(group.body, "ViewPoint");
+    for (const XmlElementView viewpointElement : viewpoints) {
       markup.viewpoints.push_back(
           readViewpointMarkup(viewpointElement.tag, viewpointElement.body));
+    }
+    // BCF 2.1 uses a separate Viewpoints element for each viewpoint.
+    if (viewpoints.empty() && attribute(group.tag, "Guid")) {
+      markup.viewpoints.push_back(readViewpointMarkup(group.tag, group.body));
     }
   }
 
@@ -1434,110 +1799,225 @@ std::optional<BcfTopicFolder> LoadTopicFolder(
   return topic;
 }
 
-bool SaveBcfArchive(const BcfTopicFolder& topic,
-                    const std::filesystem::path& path) {
-  const auto entries = topicArchiveEntries(topic);
-  if (!entries) {
+namespace {
+
+bool saveBcfArchive(std::span<const BcfTopicFolder* const> topics,
+                    const std::filesystem::path& path, bool project,
+                    std::string* error) {
+  if (error) {
+    error->clear();
+  }
+  if (topics.empty()) {
+    archiveError(error, "No BCF topics to export.");
     return false;
   }
 
-  if (path.has_parent_path()) {
-    std::error_code directoryError;
-    std::filesystem::create_directories(path.parent_path(), directoryError);
-    if (directoryError) {
+  mz_zip_archive zip{};
+  if (!mz_zip_writer_init_heap(&zip, 0, 0)) {
+    archiveError(error, "Cannot create the BCF ZIP archive.");
+    return false;
+  }
+  std::unique_ptr<mz_zip_archive, decltype(&mz_zip_writer_end)> writer(
+      &zip, mz_zip_writer_end);
+  std::shared_ptr<const BcfArchiveSource> source;
+  if (project && topics.front() && topics.front()->archiveSource) {
+    source = topics.front()->archiveSource->archive;
+  }
+  if (source && !std::ranges::all_of(topics, [&source](const auto* topic) {
+        return topic && topic->archiveSource &&
+               topic->archiveSource->archive == source &&
+               archiveTopicIsUnchanged(*topic);
+      })) {
+    source.reset();
+  }
+  if (source) {
+    for (const auto& [name, data] : source->rootFiles) {
+      if (!addArchiveEntry(zip, name, data, error)) {
+        return false;
+      }
+    }
+  }
+
+  std::unordered_set<std::string> guids;
+  std::unordered_set<std::string> folders;
+  for (const BcfTopicFolder* topic : topics) {
+    if (!topic) {
+      archiveError(error, "Missing BCF topic to export.");
+      return false;
+    }
+    const std::string& guid = topic->markup.topic.guid;
+    if (topics.size() > 1 && guid.empty()) {
+      archiveError(error, "Topic '" + topic->markup.topic.title +
+                              "' has no BCF topic GUID.");
+      return false;
+    }
+    if (!guids.insert(archiveEntryKey(guid)).second) {
+      archiveError(error, "Duplicate BCF topic GUID '" + guid + "'.");
+      return false;
+    }
+    const std::string folder =
+        source ? topic->archiveSource->folder : archiveTopicFolderName(guid);
+    if (!folders.insert(archiveEntryKey(folder)).second) {
+      archiveError(error, "Duplicate BCF topic folder '" + folder +
+                              "' for topic '" + guid + "'.");
+      return false;
+    }
+    if (!writeArchiveTopic(zip, *topic, folder, project,
+                           static_cast<bool>(source), error)) {
       return false;
     }
   }
 
-  std::error_code removeError;
-  std::filesystem::remove(path, removeError);
-
-  mz_zip_archive zip{};
-  const std::string archivePath = path.string();
-  if (!mz_zip_writer_init_file(&zip, archivePath.c_str(), 0)) {
+  void* buffer = nullptr;
+  size_t size = 0;
+  if (!mz_zip_writer_finalize_heap_archive(&zip, &buffer, &size)) {
+    archiveError(error, "Cannot finalize the BCF ZIP archive.");
     return false;
   }
+  const std::unique_ptr<void, decltype(&mz_free)> contents(buffer, mz_free);
+  if (!mz_zip_writer_end(writer.release())) {
+    archiveError(error, "Cannot close the BCF ZIP writer.");
+    return false;
+  }
+  try {
+    if (path.has_parent_path()) {
+      std::filesystem::create_directories(path.parent_path());
+    }
+    container::util::writeFileAtomically(
+        path, std::string_view(static_cast<const char*>(contents.get()), size));
+  } catch (const std::runtime_error& failure) {
+    archiveError(error, std::string("Cannot publish BCF archive. ") +
+                            failure.what());
+    return false;
+  }
+  return true;
+}
 
-  bool ok = true;
-  for (const BcfArchiveEntry& entry : *entries) {
-    if (!mz_zip_writer_add_mem(&zip, entry.name.c_str(), entry.text.data(),
-                               entry.text.size(), MZ_BEST_COMPRESSION)) {
-      ok = false;
-      break;
+std::optional<std::vector<BcfTopicFolder>> loadBcfArchive(
+    const std::filesystem::path& path, bool project, std::string* error) {
+  if (error) {
+    error->clear();
+  }
+
+  std::ifstream input(path, std::ios::binary | std::ios::ate);
+  if (!input) {
+    archiveError(error, "Cannot open the BCF archive file.");
+    return std::nullopt;
+  }
+  const std::streamoff size = input.tellg();
+  if (size < 0) {
+    archiveError(error, "Cannot determine the BCF archive size.");
+    return std::nullopt;
+  }
+  mz_zip_archive zip{};
+  // Keep the stream in this module when miniz uses a different Windows CRT.
+  zip.m_pIO_opaque = &input;
+  zip.m_pRead = [](void* file, mz_uint64 offset, void* buffer,
+                  size_t count) -> size_t {
+    if (offset > std::numeric_limits<std::streamoff>::max() ||
+        count > std::numeric_limits<std::streamsize>::max()) {
+      return 0;
+    }
+    auto& stream = *static_cast<std::ifstream*>(file);
+    stream.clear();
+    stream.seekg(static_cast<std::streamoff>(offset));
+    stream.read(static_cast<char*>(buffer), static_cast<std::streamsize>(count));
+    return static_cast<size_t>(stream.gcount());
+  };
+  if (!mz_zip_reader_init(&zip, static_cast<mz_uint64>(size), 0)) {
+    archiveError(error, "Cannot read the BCF ZIP archive.");
+    return std::nullopt;
+  }
+  const std::unique_ptr<mz_zip_archive, decltype(&mz_zip_reader_end)> reader(
+      &zip, mz_zip_reader_end);
+
+  const auto index = indexBcfArchive(zip, error);
+  if (!index) {
+    return std::nullopt;
+  }
+  if (index->markups.empty()) {
+    archiveError(error, "The BCF archive has no markup.bcf topic files.");
+    return std::nullopt;
+  }
+  if (!project && index->markups.size() != 1) {
+    return std::nullopt;
+  }
+
+  std::unordered_set<std::string> markupNames;
+  for (const std::string& markupName : index->markups) {
+    markupNames.insert(archiveEntryKey(markupName));
+  }
+  for (const std::string& markupName : index->markups) {
+    for (std::string_view folder = archiveParentFolder(markupName);
+         !folder.empty();) {
+      folder = archiveParentFolder(folder);
+      if (markupNames.contains(archiveEntryKey(archiveJoin(folder, "markup.bcf")))) {
+        archiveError(error, markupName + ": nested BCF topic folders overlap.");
+        return std::nullopt;
+      }
     }
   }
-  if (ok && !mz_zip_writer_finalize_archive(&zip)) {
-    ok = false;
+
+  std::vector<BcfTopicFolder> topics;
+  topics.reserve(index->markups.size());
+  const auto source = project ? readArchiveSource(zip, *index) : nullptr;
+  std::unordered_set<std::string> guids;
+  for (const std::string& markupName : index->markups) {
+    auto topic = readArchiveTopic(zip, *index, markupName, source, project, error);
+    if (!topic) {
+      return std::nullopt;
+    }
+    const std::string& guid = topic->markup.topic.guid;
+    if (index->markups.size() > 1 && guid.empty()) {
+      archiveError(error, markupName + ": missing BCF topic GUID.");
+      return std::nullopt;
+    }
+    if (!guids.insert(archiveEntryKey(guid)).second) {
+      archiveError(error, markupName + ": duplicate BCF topic GUID '" + guid +
+                              "'.");
+      return std::nullopt;
+    }
+    topics.push_back(std::move(*topic));
   }
-  if (!mz_zip_writer_end(&zip)) {
-    ok = false;
-  }
-  return ok;
+  return topics;
+}
+
+}  // namespace
+
+bool SaveBcfArchive(const BcfTopicFolder& topic,
+                    const std::filesystem::path& path) {
+  const BcfTopicFolder* topics[] = {&topic};
+  return saveBcfArchive(topics, path, false, nullptr);
 }
 
 std::optional<BcfTopicFolder> LoadBcfArchive(
     const std::filesystem::path& path) {
-  mz_zip_archive zip{};
-  const std::string archivePath = path.string();
-  if (!mz_zip_reader_init_file(&zip, archivePath.c_str(), 0)) {
-    return std::nullopt;
+  if (auto topics = loadBcfArchive(path, false, nullptr)) {
+    return std::move(topics->front());
   }
+  return std::nullopt;
+}
 
-  std::string baseFolder;
-  const auto markupIndex = findArchiveMarkup(zip, baseFolder);
-  if (!markupIndex) {
-    mz_zip_reader_end(&zip);
-    return std::nullopt;
+std::optional<std::vector<BcfTopicFolder>> LoadBcfProjectArchive(
+    const std::filesystem::path& path, std::string* error) {
+  return loadBcfArchive(path, true, error);
+}
+
+bool SaveBcfProjectArchive(std::span<const BcfTopicFolder> topics,
+                           const std::filesystem::path& path,
+                           std::string* error) {
+  std::vector<const BcfTopicFolder*> pointers;
+  pointers.reserve(topics.size());
+  for (const BcfTopicFolder& topic : topics) {
+    pointers.push_back(&topic);
   }
+  return SaveBcfProjectArchive(pointers, path, error);
+}
 
-  const auto markupText = extractArchiveText(zip, *markupIndex);
-  auto markup = markupText ? ImportMarkup(*markupText)
-                           : std::optional<BcfMarkup>{};
-  if (!markup) {
-    mz_zip_reader_end(&zip);
-    return std::nullopt;
-  }
-
-  BcfTopicFolder topic{};
-  topic.markup = std::move(*markup);
-  topic.viewpoints.reserve(topic.markup.viewpoints.size());
-
-  for (BcfViewpointMarkup& viewpoint : topic.markup.viewpoints) {
-    BcfTopicViewpoint entry{};
-    entry.markup = viewpoint;
-
-    if (!entry.markup.viewpointFile.empty()) {
-      const auto relativePath =
-          archiveRelativePath(entry.markup.viewpointFile);
-      if (relativePath) {
-        const std::string entryName = archiveJoin(baseFolder, *relativePath);
-        if (const auto viewpointIndex = findArchiveEntry(zip, entryName)) {
-          if (const auto text = extractArchiveText(zip, *viewpointIndex)) {
-            entry.snapshot = ImportVisualizationInfo(*text);
-            if (auto viewpointMarkup = ImportVisualizationInfoMarkup(
-                    *text, topic.markup.topic.guid)) {
-              entry.markup = mergedViewpointMarkup(
-                  entry.markup, *viewpointMarkup, topic.viewpoints.size());
-            }
-          }
-        }
-      }
-    }
-
-    for (BcfPin& pin : entry.markup.pins) {
-      if (pin.guid.empty()) {
-        pin.guid =
-            StablePinGuid(pin.ifcGuid, pin.sourceId, topic.markup.topic.guid);
-      }
-    }
-    viewpoint = entry.markup;
-    topic.viewpoints.push_back(std::move(entry));
-  }
-
-  if (!mz_zip_reader_end(&zip)) {
-    return std::nullopt;
-  }
-  return topic;
+bool SaveBcfProjectArchive(std::span<const BcfTopicFolder* const> topics,
+                           const std::filesystem::path& path,
+                           std::string* error) {
+  return saveBcfArchive(topics, path, true, error);
 }
 
 }  // namespace container::ui::bcf

@@ -8386,6 +8386,7 @@ RendererFrontend::currentViewpointSnapshot() const {
   container::ui::ViewpointSnapshotState snapshot{};
   if (subs_.cameraController) {
     snapshot.camera = subs_.cameraController->cameraTransformControls();
+    snapshot.projection = subs_.cameraController->captureViewpointProjection();
   }
   snapshot.selectedMeshNode = sceneState_.selectedMeshNode;
   snapshot.selectedBimObjectIndex = selectedBimObjectIndex_;
@@ -8413,6 +8414,11 @@ bool RendererFrontend::restoreViewpointSnapshot(
   }
   finishEditGestures();
 
+  if (snapshot.projection &&
+      !subs_.cameraController->restoreViewpointProjection(
+          sceneState_.selectedMeshNode, *snapshot.projection)) {
+    return false;
+  }
   subs_.cameraController->applyCameraTransform(
       snapshot.camera, buffers_.cameraData, {});
   refreshCameraData();

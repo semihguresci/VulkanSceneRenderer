@@ -241,6 +241,50 @@ TEST(BimCoordinationOverlayTests, SupportsManualBcfIssuePins) {
   EXPECT_EQ(marker.label, "BCF-17");
 }
 
+TEST(BimCoordinationOverlayTests, ResolvesUnpositionedBcfPinsAtElementCenters) {
+  const std::array elements{
+      BimCoordinationOverlayElement{.objectIndex = 17u,
+                                    .guid = "window-guid",
+                                    .bounds = bounds({2.0f, 4.0f, 6.0f},
+                                                     {8.0f, 12.0f, 16.0f})},
+      BimCoordinationOverlayElement{.objectIndex = 19u, .guid = "no-bounds-guid"},
+  };
+  const std::array pins{
+      BimCoordinationOverlayIssuePin{.label = "Window review",
+                                     .ifcGuid = "window-guid",
+                                     .sourceId = "#17",
+                                     .primaryObjectIndex = 17u,
+                                     .hasPosition = false},
+      BimCoordinationOverlayIssuePin{.label = "Missing geometry",
+                                     .ifcGuid = "no-bounds-guid",
+                                     .primaryObjectIndex = 19u,
+                                     .hasPosition = false},
+      BimCoordinationOverlayIssuePin{.label = "Unresolved component",
+                                     .ifcGuid = "unknown-guid",
+                                     .hasPosition = false},
+      BimCoordinationOverlayIssuePin{.position = {3.0f, 9.0f, 1.0f},
+                                     .label = "Authored window pin",
+                                     .ifcGuid = "window-guid",
+                                     .primaryObjectIndex = 17u,
+                                     .hasPosition = true},
+  };
+  const auto overlay = buildBimCoordinationOverlay(
+      {.elements = elements, .issuePins = pins, .options = onlyIssuePins()});
+
+  ASSERT_EQ(overlay.markers.size(), 2u);
+  const auto& resolved = overlay.markers.front();
+  EXPECT_EQ(resolved.kind, BimCoordinationOverlayKind::IssuePin);
+  EXPECT_EQ(resolved.label, "Window review");
+  EXPECT_EQ(resolved.position, glm::vec3(5.0f, 8.0f, 11.0f));
+  EXPECT_EQ(resolved.ifcGuid, "window-guid");
+  EXPECT_EQ(resolved.sourceId, "#17");
+  EXPECT_EQ(resolved.primaryObjectIndex, 17u);
+  const auto& authored = overlay.markers.back();
+  EXPECT_EQ(authored.label, "Authored window pin");
+  EXPECT_EQ(authored.position, pins.back().position);
+  EXPECT_EQ(authored.primaryObjectIndex, 17u);
+}
+
 TEST(BimCoordinationOverlayTests,
      BuildsGpuRenderableMarkerWirePrimitivesFromIssueAndClashPins) {
   const std::array markers{

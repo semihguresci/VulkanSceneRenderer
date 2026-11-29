@@ -186,6 +186,14 @@ and checks that failed. Select a result to frame both elements. In Forward and
 Deferred raster, the clash marker appears through scene geometry in Lit and in
 Overview's Lit tile. Use **Save BCF viewpoint** to share the selected pair and camera.
 
+Under **Viewpoints → BCF Topics**, enter a `.bcfzip` path and choose **Load
+topic archive**. Pick an **Archived topic**, then choose a **Topic viewpoint**
+if the topic contains several views. **Restore archived topic viewpoint**
+applies the camera and resolves the referenced selection against the loaded
+model. To package topics together, mark each with **Include in archive export**
+or use **Mark all for export**, enter the destination archive path, and choose
+**Export selected topics**.
+
 Open **Sun Hours** to study direct sunlight on a horizontal grid. Fit the
 grid to the BIM model or edit its world coordinates and elevation. Set the
 location, date, UTC offset, and local study window. Model north starts at
