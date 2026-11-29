@@ -244,6 +244,17 @@ $env:CONTAINER_RUN_GPU_SCENE_CONTROLLER = '1'
   --gtest_output=xml:out/measurement-review/geometry.xml
 ```
 
+Run the project check from the Visual Studio developer shell used for the Ninja
+Release build. It saves geometry-bound IFC and glTF rulers, moves the project,
+relinks a byte-identical IFC, and interrupts a hidden test editor just before
+the second checkpoint is published. The check recovers the previous complete
+checkpoint and reopens the resulting project in the Release executable.
+
+```powershell
+python tests/validation/review_project_windows_runtime_regression.py `
+  --build-dir $measurementBuild --output-dir out/measurement-review/project
+```
+
 For the sectioned BCF exchange, the regression exports standard documents
 and reads them independently of the editor. Its reader checks the selected
 IFC GUID, projection and camera, and retained geometry for the section,

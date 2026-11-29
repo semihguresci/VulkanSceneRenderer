@@ -61,6 +61,12 @@ added after this audit. [Tracker #498](https://github.com/semihguresci/VulkanSce
   a 90° edge and point angle, and 6 m² of open sheet with a 10 m boundary.
   The closed box had 52 m² of surface area, zero boundary loops, and
   24 m³ of enclosed material volume.
+- One mixed-source project kept its geometry-bound 2 m IFC and glTF rulers
+  through a folder move and a byte-identical IFC relink. An interrupted second
+  checkpoint recovered the first complete edit. The saved recovery reopened
+  with both sets of anchors, millimetre and centimetre display units, the
+  selected IFC element, and its section. The source and manual-save hashes
+  still matched. [Project recovery regression](../tests/validation/review_project_windows_runtime_regression.py)
 - The keyboard-only Release check ran at native 144 DPI and restored a 2 m
   ruler after a 3 m correction. Its CSV and BCF exports confirmed the restored
   value, IFC selection, and 0.25 m clipping plane. [Keyboard review](build-and-test.md#windows-keyboard-review)
