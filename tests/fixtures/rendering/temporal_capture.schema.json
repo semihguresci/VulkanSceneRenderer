@@ -46,7 +46,7 @@
         }},
       "resize": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 1, "maximum": 16384}},
       "swapchainFormat": {"enum": ["bgra8-srgb", "rgba8-srgb", "bgra8-unorm", "rgba8-unorm"], "description": "Request a supported SDR swapchain image format"},
-      "technique": {"enum": ["forward-raster", "deferred-raster", "path-tracing"]}, "reload": {"type": "string"},
+      "technique": {"enum": ["forward-raster", "deferred-raster", "path-tracing", "ray-tracing"]}, "reload": {"type": "string"},
       "gaussianSplatFilter": {"enum": ["off", "pixel"], "description": "Select a Gaussian splat footprint filter until the next gaussianSplatFilter event."},
       "guiReload": {"type": "string", "description": "Queue a model load through the Scene Controls request path"},
       "guiSampleModel": {"type": "string", "description": "Select a discovered Sample model by its UI label"},

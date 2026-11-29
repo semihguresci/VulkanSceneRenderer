@@ -1137,6 +1137,8 @@ add_custom_test(temporal_capture_tests
     ${TEST_RENDERER_CORE_DIR}/temporal_capture_tests.cpp "" ${TEST_RESULTS_DIR}
     Dep_Math nlohmann_json::nlohmann_json VulkanSceneRenderer_scene VulkanSceneRenderer_bim_ui_support
 )
+target_compile_definitions(temporal_capture_tests PRIVATE
+    CONTAINER_TEMPORAL_CAPTURE_SCHEMA_FILE="${TESTS_DIR}/fixtures/rendering/temporal_capture.schema.json")
 
 add_custom_test(scene_lighting_defaults_tests
     ${TEST_RENDERER_LIGHTING_DIR}/scene_lighting_defaults_tests.cpp "" ${TEST_RESULTS_DIR}

@@ -1,11 +1,15 @@
 #include "Container/renderer/temporal/TemporalCapture.h"
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <bit>
 #include <array>
 #include <cstdint>
+#include <fstream>
 #include <limits>
 #include <cmath>
+#include <string>
+#include <vector>
 
 namespace {
 using container::temporal::CaptureSequence;
@@ -83,13 +87,43 @@ TEST(TemporalCapture, DdgiRoomPlanActionsHaveStrictAndOneShotInputs) {
 }
 
 TEST(TemporalCapture, ReferenceRendererSwitchIsOneShotAndRejectsUnknownNames) {
-  const json input{{"schemaVersion",1},{"frames",3},{"events",json::array({{{"frame",2},{"technique","path-tracing"}}})}};
-  CaptureSequence sequence(input);
-  EXPECT_TRUE(sequence.sample(1).event.technique.empty());
-  EXPECT_EQ(sequence.sample(2).event.technique,"path-tracing");
-  EXPECT_TRUE(sequence.sample(3).event.technique.empty());
-  auto invalid=input;invalid["events"][0]["technique"]="missing-renderer";
-  EXPECT_THROW(CaptureSequence{invalid},std::invalid_argument);
+  const auto input = json::parse(R"({"schemaVersion":1,"frames":12,"events":[
+    {"frame":5,"technique":"ray-tracing"},
+    {"frame":9,"technique":"path-tracing"}
+  ]})");
+  const CaptureSequence sequence(input);
+  EXPECT_TRUE(sequence.sample(4).event.technique.empty());
+  EXPECT_EQ(sequence.sample(5).event.technique, "ray-tracing");
+  EXPECT_TRUE(sequence.sample(6).event.technique.empty());
+  EXPECT_TRUE(sequence.sample(8).event.technique.empty());
+  EXPECT_EQ(sequence.sample(9).event.technique, "path-tracing");
+  EXPECT_TRUE(sequence.sample(10).event.technique.empty());
+
+  auto invalid = input;
+  invalid["events"][0]["technique"] = "missing-renderer";
+  EXPECT_THROW((void)CaptureSequence{invalid}, std::invalid_argument);
+}
+
+TEST(TemporalCapture, TechniqueSchemaMatchesCaptureParser) {
+  std::ifstream schemaFile(CONTAINER_TEMPORAL_CAPTURE_SCHEMA_FILE);
+  ASSERT_TRUE(schemaFile) << CONTAINER_TEMPORAL_CAPTURE_SCHEMA_FILE;
+  const auto schema = json::parse(schemaFile);
+  const auto& techniqueEnum = schema.at(
+      json::json_pointer("/properties/events/items/properties/technique/enum"));
+  auto schemaNames = techniqueEnum.get<std::vector<std::string>>();
+  std::ranges::sort(schemaNames);
+
+  constexpr auto& captureNames = container::temporal::kCaptureTechniqueNames;
+  std::vector<std::string> parserNames(captureNames.begin(), captureNames.end());
+  std::ranges::sort(parserNames);
+  EXPECT_EQ(schemaNames, parserNames);
+
+  auto input = json::parse(R"({"schemaVersion":1,"frames":12,"events":[{"frame":5}]})");
+  for (const auto& name : schemaNames) {
+    SCOPED_TRACE(name);
+    input["events"][0]["technique"] = name;
+    EXPECT_EQ(CaptureSequence(input).sample(5).event.technique, name);
+  }
 }
 
 TEST(TemporalCapture, LocalShadowLayerBudgetAcceptsIntegerBoundsAndIsOneShot) {
