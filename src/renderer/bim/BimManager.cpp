@@ -3432,6 +3432,34 @@ uint32_t BimManager::measurementSurfaceOccurrenceForObject(uint32_t objectIndex)
       ? measurementSurfaceOccurrences_[objectIndex] : objectIndex;
 }
 
+std::optional<uint32_t> BimManager::measurementSourceTriangleOrdinal(
+    uint32_t objectIndex, uint32_t sourceFirstIndex) const {
+  const auto metadata = metadataForObject(objectIndex);
+  if (!metadata || metadata->geometryKind != BimGeometryKind::Mesh ||
+      objectDrawCommandCounts_[objectIndex] != 1u)
+    return std::nullopt;
+  // Source meshes have one canonical raw command per material piece. LODs
+  // and overlay geometry live in separate draw tables.
+  const auto &draw = objectDrawCommands_[objectDrawCommandOffsets_[objectIndex]];
+  if (sourceFirstIndex < draw.firstIndex) return std::nullopt;
+  const uint32_t offset = sourceFirstIndex - draw.firstIndex;
+  if (offset % 3u != 0u || offset / 3u >= draw.indexCount / 3u) return std::nullopt;
+  return offset / 3u;
+}
+
+std::optional<MeasurementSourceFace> BimManager::measurementSourceFace(
+    uint32_t objectIndex, uint32_t triangleOrdinal) const {
+  const auto metadata = metadataForObject(objectIndex);
+  if (!metadata || metadata->geometryKind != BimGeometryKind::Mesh ||
+      objectDrawCommandCounts_[objectIndex] != 1u)
+    return std::nullopt;
+  const auto &draw = objectDrawCommands_[objectDrawCommandOffsets_[objectIndex]];
+  if (triangleOrdinal >= draw.indexCount / 3u) return std::nullopt;
+  const size_t firstIndex = draw.firstIndex + size_t(triangleOrdinal) * 3u;
+  return ReadMeasurementSourceFace(vertices_, indices_, firstIndex, vertices_, indices_,
+      firstIndex, glm::dmat4(objectData_[objectIndex].model));
+}
+
 std::vector<MeasurementSurfaceTriangle> BimManager::measurementSurfaceTriangles(
     uint32_t occurrence) const {
   std::vector<MeasurementSurfaceTriangle> triangles;

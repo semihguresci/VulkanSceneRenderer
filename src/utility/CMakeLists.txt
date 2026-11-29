@@ -176,6 +176,7 @@ target_link_libraries(VulkanSceneRenderer_ui PUBLIC
     tinyxml2::tinyxml2
     VulkanSceneRenderer_gpu_hardware_monitor
     VulkanSceneRenderer_log
+    VulkanSceneRenderer_review_project
 )
 if(WIN32)
     target_link_libraries(VulkanSceneRenderer_ui PRIVATE ole32 uuid)

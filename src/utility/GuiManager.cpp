@@ -5907,6 +5907,102 @@ void DrawMeasurementPath(const renderer::ViewportRulerDistance &path, bool chain
     ImGui::TreePop();
   }
 }
+
+using util::ReviewMeasurement;
+using util::ReviewMeasurementAnchor;
+using util::ReviewMeasurementCanonicalUnit;
+using util::ReviewMeasurementDisplayUnit;
+using util::ReviewMeasurementKind;
+using util::ReviewMeasurementStatus;
+
+bool MeasurementNeedsRebind(ReviewMeasurementStatus status) {
+  return status == ReviewMeasurementStatus::SourceChanged || status == ReviewMeasurementStatus::Unresolved ||
+         status == ReviewMeasurementStatus::Ambiguous;
+}
+
+std::optional<renderer::MeasurementDisplayUnit> RulerDisplayUnit(ReviewMeasurementDisplayUnit unit) {
+  switch (unit) {
+  case ReviewMeasurementDisplayUnit::Meters: return renderer::MeasurementDisplayUnit::Meters;
+  case ReviewMeasurementDisplayUnit::Centimeters: return renderer::MeasurementDisplayUnit::Centimeters;
+  case ReviewMeasurementDisplayUnit::Millimeters: return renderer::MeasurementDisplayUnit::Millimeters;
+  default: return std::nullopt;
+  }
+}
+
+renderer::MeasurementScale AnnotationScale(const ReviewMeasurement &annotation) {
+  return {static_cast<MeasurementUnitStatus>(annotation.calibrationStatus), annotation.metersPerRendererUnit};
+}
+
+util::ReviewMeasurementPoint MeasurementStoragePoint(glm::dvec3 point) {
+  return {point.x, point.y, point.z};
+}
+
+glm::dvec3 MeasurementWorldPoint(const util::ReviewMeasurementPoint &point) {
+  return {point[0], point[1], point[2]};
+}
+
+template<typename To, typename From, size_t Count, typename Convert>
+std::optional<std::array<To, Count>> ConvertMeasurementVertices(
+    const std::optional<std::array<From, Count>> &vertices, Convert convert) {
+  if (!vertices)
+    return std::nullopt;
+  std::array<To, Count> result;
+  std::ranges::transform(*vertices, result.begin(), convert);
+  return result;
+}
+
+MeasurementCandidate AnnotationCandidate(const ReviewMeasurementAnchor &anchor) {
+  return {.kind = static_cast<MeasurementSnapKind>(anchor.snapKind),
+          .worldPosition = MeasurementWorldPoint(anchor.worldPosition), .occurrenceLabel = anchor.occurrenceLabel,
+          .metersPerRendererUnit = anchor.metersPerRendererUnit,
+          .worldEdge = ConvertMeasurementVertices<glm::dvec3>(anchor.worldEdge, MeasurementWorldPoint),
+          .worldFace = ConvertMeasurementVertices<glm::dvec3>(anchor.worldFace, MeasurementWorldPoint),
+          .annotationSource = anchor.source};
+}
+
+void ApplyMeasurementAnnotationObservation(ReviewMeasurement &record, const ReviewMeasurement &observation) {
+  record.status = observation.status;
+  if (MeasurementNeedsRebind(record.status)) {
+    // The witness and recorded geometry remain intact until an exact
+    // observation succeeds or the reviewer explicitly replaces the anchor.
+    for (size_t index = 0; index < std::min(record.anchors.size(), observation.anchors.size()); ++index)
+      record.anchors[index].status = observation.anchors[index].status;
+    return;
+  }
+  record.anchors = observation.anchors;
+  record.canonicalUnit = observation.canonicalUnit;
+  record.canonicalValue = observation.canonicalValue;
+  record.horizontalDistance = observation.horizontalDistance;
+  record.elevationDelta = observation.elevationDelta;
+  record.calibrationStatus = observation.calibrationStatus;
+  record.metersPerRendererUnit = observation.metersPerRendererUnit;
+}
+
+std::string AnnotationValueLabel(const ReviewMeasurement &annotation) {
+  const auto unit = RulerDisplayUnit(annotation.displayUnit).value_or(renderer::MeasurementDisplayUnit::Meters);
+  switch (annotation.canonicalUnit) {
+  case ReviewMeasurementCanonicalUnit::Meters:
+  case ReviewMeasurementCanonicalUnit::RendererUnits:
+    return MeasurementLengthLabel(annotation.canonicalValue, unit,
+                                  annotation.canonicalUnit == ReviewMeasurementCanonicalUnit::Meters);
+  case ReviewMeasurementCanonicalUnit::SquareMeters:
+  case ReviewMeasurementCanonicalUnit::SquareRendererUnits:
+    return MeasurementMagnitudeLabel(annotation.canonicalValue, renderer::GetMeasurementAreaDisplayUnits(
+        unit, annotation.canonicalUnit == ReviewMeasurementCanonicalUnit::SquareMeters));
+  case ReviewMeasurementCanonicalUnit::CubicMeters:
+  case ReviewMeasurementCanonicalUnit::CubicRendererUnits:
+    return MeasurementMagnitudeLabel(annotation.canonicalValue, renderer::GetMeasurementVolumeDisplayUnits(
+        unit, annotation.canonicalUnit == ReviewMeasurementCanonicalUnit::CubicMeters));
+  case ReviewMeasurementCanonicalUnit::Radians: {
+    const bool radians = annotation.displayUnit == ReviewMeasurementDisplayUnit::Radians;
+    char label[64];
+    std::snprintf(label, sizeof(label), radians ? "%.6g rad" : "%.2f\xc2\xb0",
+                  radians ? annotation.canonicalValue : glm::degrees(annotation.canonicalValue));
+    return label;
+  }
+  }
+  return "Unavailable";
+}
 } // namespace
 
 renderer::MeasurementSnapKind GuiManager::measureSnapMode() const {
@@ -6005,6 +6101,11 @@ void GuiManager::updateMeasurementCandidate(
   measurementCandidate_ = std::move(candidate);
 }
 
+void GuiManager::setMeasurementCandidateAnnotationSource(std::optional<util::ReviewMeasurementAnchorSource> source) {
+  if (measurementCandidate_)
+    measurementCandidate_->annotationSource = std::move(source);
+}
+
 bool GuiManager::commitMeasurementCandidate() {
   if (!measurementCandidate_)
     return false;
@@ -6014,7 +6115,7 @@ bool GuiManager::commitMeasurementCandidate() {
 }
 
 GuiManager::MeasurementMode GuiManager::measurementDraftMode() const {
-  return measurementEditingIndex_ ? savedMeasurements_[*measurementEditingIndex_].mode
+  return measurementEditingIndex_ ? static_cast<MeasurementMode>(savedMeasurements_[*measurementEditingIndex_].record.kind)
                                   : measurementMode_;
 }
 
@@ -6065,6 +6166,7 @@ bool GuiManager::setMeasurementAnchor(MeasurementAnchor anchor,
       (mode == MeasurementMode::EdgeAngle && !anchor.point.worldEdge) ||
       (mode == MeasurementMode::FaceAngle && !anchor.point.worldFace))
     return false;
+  anchor.status = anchor.point.annotationSource ? ReviewMeasurementStatus::Verified : ReviewMeasurementStatus::Unverified;
   if (replacement) {
     if (*replacement >= measurementPoints_.size())
       return false;
@@ -6114,7 +6216,7 @@ renderer::MeasurementScale GuiManager::measurementDraftScale(
   if (prospective && !measurementMovingAnchor_)
     points.push_back({true, prospective->metersPerRendererUnit});
   if (measurementEditingIndex_) {
-    const auto &scale = savedMeasurements_[*measurementEditingIndex_].scale;
+    const auto scale = AnnotationScale(savedMeasurements_[*measurementEditingIndex_].record);
     // Preserve the saved calibration for all-coordinate paths. New geometry
     // still participates in the scale checks, including incompatibility.
     const auto sceneScale = scale.status == MeasurementUnitStatus::Known
@@ -6165,45 +6267,81 @@ std::string GuiManager::angleValueLabel(double radians) {
   return label;
 }
 
+bool GuiManager::canFinishMeasurement() const {
+  return !measurementEditObservationChanged_ && !measurementMovingAnchor_ &&
+         measurementPoints_.size() >= measurementMinimumPointCount(measurementDraftMode()) &&
+         std::ranges::none_of(measurementPoints_, [](const auto &anchor) { return MeasurementNeedsRebind(anchor.status); });
+}
+
 bool GuiManager::finishMeasurement() {
   const auto mode = measurementDraftMode();
   if (mode == MeasurementMode::PlanarArea) {
     closePlanarAreaLoop();
     return false; // The viewport remains in Measure for holes and adjustments.
   }
-  if (mode == MeasurementMode::SurfaceSelection || measurementMovingAnchor_ ||
-      measurementPoints_.size() < measurementMinimumPointCount(mode))
+  if (mode == MeasurementMode::SurfaceSelection || !canFinishMeasurement())
     return false;
-  renderer::MeasurementScale scale;
-  MeasurementResult result;
+
+  ReviewMeasurement record = measurementEditingIndex_ ? savedMeasurements_[*measurementEditingIndex_].record : ReviewMeasurement{};
+  record.kind = static_cast<ReviewMeasurementKind>(mode);
   if (isAngleMeasurement(mode)) {
     const auto angle = measureDraftAngle();
     if (!angle) {
       statusMessage_ = "Replace the coincident or degenerate angle pick";
       return false;
     }
-    result = *angle;
+    record.canonicalUnit = ReviewMeasurementCanonicalUnit::Radians;
+    record.canonicalValue = angle->radians;
+    if (!measurementEditingIndex_)
+      record.displayUnit = ReviewMeasurementDisplayUnit::Degrees;
   } else {
-    scale = measurementDraftScale();
-    auto path = measureDraftPath(scale.metersPerRendererUnit.value_or(1.0));
+    const auto scale = measurementDraftScale();
+    const auto path = measureDraftPath(scale.metersPerRendererUnit.value_or(1.0));
     if (!path) {
       statusMessage_ = "Measurement coordinates or scale exceed the supported range";
       return false;
     }
-    result = std::move(*path);
+    const auto &value = mode == MeasurementMode::Chained ? path->total : path->endpointSpan;
+    record.canonicalUnit = scale.metersPerRendererUnit ? ReviewMeasurementCanonicalUnit::Meters
+                                                     : ReviewMeasurementCanonicalUnit::RendererUnits;
+    record.canonicalValue = value.distance;
+    record.horizontalDistance = value.horizontalDistance;
+    record.elevationDelta = value.elevationDelta;
+    record.calibrationStatus = static_cast<util::ReviewMeasurementCalibrationStatus>(scale.status);
+    record.metersPerRendererUnit = scale.metersPerRendererUnit;
+    record.displayUnit = static_cast<ReviewMeasurementDisplayUnit>(
+        measurementEditingIndex_ ? measurementEditDisplayUnit_ : measurementDisplayUnit_);
   }
+  record.anchors.clear();
+  record.anchors.reserve(measurementPoints_.size());
+  for (const auto &anchor : measurementPoints_) {
+    const auto &point = anchor.point;
+    record.anchors.push_back({.worldPosition = MeasurementStoragePoint(point.worldPosition), .fromGeometry = anchor.fromGeometry,
+        .snapKind = static_cast<util::ReviewMeasurementSnapKind>(point.kind), .occurrenceLabel = point.occurrenceLabel,
+        .metersPerRendererUnit = point.metersPerRendererUnit,
+        .worldEdge = ConvertMeasurementVertices<util::ReviewMeasurementPoint>(point.worldEdge, MeasurementStoragePoint),
+        .worldFace = ConvertMeasurementVertices<util::ReviewMeasurementPoint>(point.worldFace, MeasurementStoragePoint),
+        .source = point.annotationSource, .status = anchor.status});
+  }
+  record.status = std::ranges::all_of(record.anchors, [](const auto &anchor) {
+    return anchor.status == ReviewMeasurementStatus::Verified;
+  }) ? ReviewMeasurementStatus::Verified : ReviewMeasurementStatus::Unverified;
+  rememberMeasurementAnnotationEdit();
   if (measurementEditingIndex_) {
     auto &saved = savedMeasurements_[*measurementEditingIndex_];
-    saved.points = std::move(measurementPoints_);
-    saved.result = std::move(result);
-    saved.scale = scale;
+    saved = {std::move(record), measurementAnnotationRevision_};
     selectedMeasurement_ = measurementEditingIndex_;
-    statusMessage_ = "Updated measurement " + std::to_string(saved.id);
+    statusMessage_ = "Updated " + saved.record.name;
   } else {
-    const uint32_t id = nextMeasurementId_++;
-    savedMeasurements_.push_back({id, mode, std::move(measurementPoints_), std::move(result), scale});
+    do {
+      record.id = nextMeasurementId_++;
+    } while (record.id == 0 || std::ranges::any_of(savedMeasurements_, [&](const auto &saved) {
+      return saved.record.id == record.id;
+    }));
+    record.name = "Measurement " + std::to_string(record.id);
+    statusMessage_ = "Saved " + record.name;
+    savedMeasurements_.push_back({std::move(record), measurementAnnotationRevision_});
     selectedMeasurement_ = savedMeasurements_.size() - 1;
-    statusMessage_ = "Saved measurement " + std::to_string(id);
   }
   clearMeasurementDraft();
   return true;
@@ -6216,7 +6354,9 @@ void GuiManager::clearMeasurementDraft() {
   measurementNumericAppend_ = glm::dvec3(0.0);
   measurementNumericEdit_ = glm::dvec3(0.0);
   measurementEditingIndex_.reset();
+  measurementEditObservationChanged_ = false;
   measurementEditDeclaredScale_.reset();
+  measurementEditDisplayUnit_ = measurementDisplayUnit_;
   measurementEditScaleInput_ = 1.0;
   measurementCandidate_.reset();
 }
@@ -6224,15 +6364,116 @@ void GuiManager::clearMeasurementDraft() {
 void GuiManager::editSavedMeasurement(size_t index) {
   if (!measurementPoints_.empty() || measurementEditingIndex_ || index >= savedMeasurements_.size())
     return;
+  const auto &record = savedMeasurements_[index].record;
+  if (record.kind > ReviewMeasurementKind::FaceAngle || record.anchors.empty())
+    return;
+  const auto mode = static_cast<MeasurementMode>(record.kind);
+  if (mode != MeasurementMode::Chained && record.anchors.size() != measurementMinimumPointCount(mode))
+    return;
   clearMeasurementDraft();
-  const auto &saved = savedMeasurements_[index];
-  measurementPoints_ = saved.points;
+  measurementPoints_.reserve(record.anchors.size());
+  for (const auto &anchor : record.anchors)
+    measurementPoints_.push_back({AnnotationCandidate(anchor), anchor.fromGeometry, anchor.status});
+  if (MeasurementNeedsRebind(record.status) && std::ranges::none_of(measurementPoints_, [](const auto &anchor) {
+        return MeasurementNeedsRebind(anchor.status);
+      })) {
+    measurementPoints_.front().status = record.status;
+  }
   measurementEditingIndex_ = index;
-  if (saved.scale.status == MeasurementUnitStatus::Declared)
-    measurementEditDeclaredScale_ = saved.scale.metersPerRendererUnit;
-  measurementEditScaleInput_ = saved.scale.metersPerRendererUnit.value_or(1.0);
-  measurementSelectedAnchor_ = measurementPoints_.size() - 1;
-  measurementNumericEdit_ = measurementPoints_.back().point.worldPosition;
+  const auto scale = AnnotationScale(record);
+  if (scale.status == MeasurementUnitStatus::Declared)
+    measurementEditDeclaredScale_ = scale.metersPerRendererUnit;
+  measurementEditScaleInput_ = scale.metersPerRendererUnit.value_or(1.0);
+  measurementEditDisplayUnit_ = RulerDisplayUnit(record.displayUnit).value_or(measurementDisplayUnit_);
+  const auto unresolved = std::ranges::find_if(measurementPoints_, [](const auto &anchor) {
+    return MeasurementNeedsRebind(anchor.status);
+  });
+  measurementSelectedAnchor_ = unresolved == measurementPoints_.end() ? measurementPoints_.size() - 1
+      : static_cast<size_t>(unresolved - measurementPoints_.begin());
+  measurementNumericEdit_ = measurementPoints_[*measurementSelectedAnchor_].point.worldPosition;
+}
+
+std::vector<ReviewMeasurement> GuiManager::measurementAnnotations() const {
+  std::vector<ReviewMeasurement> records;
+  records.reserve(savedMeasurements_.size());
+  for (const auto &saved : savedMeasurements_)
+    records.push_back(saved.record);
+  return records;
+}
+
+void GuiManager::restoreMeasurementAnnotations(std::span<const ReviewMeasurement> records) {
+  clearMeasurementDraft();
+  ++measurementAnnotationRevision_;
+  savedMeasurements_.clear();
+  savedMeasurements_.reserve(records.size());
+  nextMeasurementId_ = 1;
+  for (const auto &record : records) {
+    savedMeasurements_.push_back({record, measurementAnnotationRevision_});
+    if (record.id < std::numeric_limits<uint32_t>::max())
+      nextMeasurementId_ = std::max(nextMeasurementId_, record.id + 1);
+  }
+  selectedMeasurement_ = records.empty() ? std::nullopt : std::optional<size_t>{0};
+  measurementAnnotationNameId_.reset();
+  measurementAnnotationUndo_.clear();
+  measurementAnnotationRedo_.clear();
+}
+
+void GuiManager::updateMeasurementAnnotationObservations(std::span<const ReviewMeasurement> records) {
+  for (const auto &observation : records) {
+    const auto saved = std::ranges::find_if(savedMeasurements_, [&](const auto &entry) {
+      return entry.record.id == observation.id && entry.record.kind == observation.kind;
+    });
+    if (saved == savedMeasurements_.end())
+      continue;
+    if (measurementEditingIndex_ == static_cast<size_t>(saved - savedMeasurements_.begin())) {
+      measurementEditObservationChanged_ |= saved->record.status != observation.status ||
+          !std::ranges::equal(saved->record.anchors, observation.anchors, [](const auto &a, const auto &b) {
+            return a.status == b.status && a.worldPosition == b.worldPosition && a.worldEdge == b.worldEdge &&
+                   a.worldFace == b.worldFace && a.metersPerRendererUnit == b.metersPerRendererUnit;
+          });
+    }
+    ApplyMeasurementAnnotationObservation(saved->record, observation);
+  }
+}
+
+void GuiManager::rememberMeasurementAnnotationEdit() {
+  constexpr size_t maxUndoSteps = 32;
+  if (measurementAnnotationUndo_.size() == maxUndoSteps)
+    measurementAnnotationUndo_.erase(measurementAnnotationUndo_.begin());
+  measurementAnnotationUndo_.push_back(savedMeasurements_);
+  measurementAnnotationRedo_.clear();
+  ++measurementAnnotationRevision_;
+}
+
+void GuiManager::stepMeasurementAnnotationHistory(bool redo) {
+  auto &history = redo ? measurementAnnotationRedo_ : measurementAnnotationUndo_;
+  auto &opposite = redo ? measurementAnnotationUndo_ : measurementAnnotationRedo_;
+  if (history.empty() || measurementEditingIndex_)
+    return;
+  const auto selectedId = selectedMeasurement_ ? savedMeasurements_[*selectedMeasurement_].record.id : 0;
+  auto restored = std::move(history.back());
+  history.pop_back();
+  for (auto &saved : restored) {
+    const auto observed = std::ranges::find_if(savedMeasurements_, [&](const auto &current) {
+      return current.record.id == saved.record.id && current.bindingRevision == saved.bindingRevision;
+    });
+    if (observed != savedMeasurements_.end()) {
+      ApplyMeasurementAnnotationObservation(saved.record, observed->record);
+    } else {
+      // Reinstated anchor bindings need a new observation against this scene.
+      if (saved.record.status == ReviewMeasurementStatus::Verified)
+        saved.record.status = ReviewMeasurementStatus::Unverified;
+      for (auto &anchor : saved.record.anchors)
+        if (anchor.status == ReviewMeasurementStatus::Verified) anchor.status = ReviewMeasurementStatus::Unverified;
+    }
+  }
+  opposite.push_back(std::move(savedMeasurements_));
+  savedMeasurements_ = std::move(restored);
+  const auto selected = std::ranges::find_if(savedMeasurements_, [&](const auto &saved) { return saved.record.id == selectedId; });
+  selectedMeasurement_ = selected == savedMeasurements_.end() ? std::nullopt
+      : std::optional{static_cast<size_t>(selected - savedMeasurements_.begin())};
+  measurementAnnotationNameId_.reset();
+  ++measurementAnnotationRevision_;
 }
 
 void GuiManager::cancelMeasurement() {
@@ -6247,15 +6488,22 @@ void GuiManager::cancelMeasurement() {
   clearMeasurementDraft();
 }
 
-void GuiManager::resetMeasurements() {
+void GuiManager::resetMeasurements(bool keepAnnotations) {
   clearMeasurementDraft();
   measurementToolChange_.reset();
   measurementSceneScale_.reset();
   declaredMeasurementScale_.reset();
   measurementScaleInput_ = 1.0;
-  savedMeasurements_.clear();
-  selectedMeasurement_.reset();
-  nextMeasurementId_ = 1;
+  if (!keepAnnotations) {
+    savedMeasurements_.clear();
+    selectedMeasurement_.reset();
+    nextMeasurementId_ = 1;
+    measurementAnnotationUndo_.clear();
+    measurementAnnotationRedo_.clear();
+    measurementAnnotationNameId_.reset();
+    measurementCsvExportRequest_.reset();
+    ++measurementAnnotationRevision_;
+  }
   surfaceSelectionAction_.reset();
   surfaceSelectionSummary_ = {};
   surfaceSelectionControls_.regionBox = {};
@@ -6824,6 +7072,11 @@ void GuiManager::drawMeasurementAnchors() {
           ImGui::TextWrapped("%.12g, %.12g, %.12g", project->x, project->y, project->z);
         }
       }
+      if (MeasurementNeedsRebind(anchor.status)) {
+        const auto status = util::ReviewMeasurementStatusLabel(anchor.status);
+        ImGui::TextWrapped("%.*s. %s", static_cast<int>(status.size()), status.data(),
+                           geometryAngle ? "Pick a replacement." : "Pick a replacement or enter fixed coordinates.");
+      }
       if (measurementMovingAnchor_) {
         if (ImGui::SmallButton("Cancel move"))
           measurementMovingAnchor_.reset();
@@ -6858,9 +7111,10 @@ void GuiManager::drawMeasurementAnchors() {
 }
 
 void GuiManager::drawMeasurementDisplayUnits() {
-  int displayUnit = static_cast<int>(measurementDisplayUnit_);
+  auto &preference = measurementEditingIndex_ ? measurementEditDisplayUnit_ : measurementDisplayUnit_;
+  int displayUnit = static_cast<int>(preference);
   if (ImGui::Combo("Display units", &displayUnit, "Metres (m)\0Centimetres (cm)\0Millimetres (mm)\0"))
-    measurementDisplayUnit_ = static_cast<renderer::MeasurementDisplayUnit>(displayUnit);
+    preference = static_cast<renderer::MeasurementDisplayUnit>(displayUnit);
 }
 
 void GuiManager::drawMeasurementSnapControls(MeasurementMode mode) {
@@ -6927,6 +7181,7 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
       drawSurfaceSelectionControls(active);
     else
       drawPlanarAreaControls(active);
+    drawMeasurementAnnotations();
     ImGui::End();
     if (!measurementsVisible_ && active)
       measurementToolChange_ = ViewportTool::Select;
@@ -6943,7 +7198,9 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
   drawMeasurementSnapControls(mode);
 
   if (measurementEditingIndex_)
-    ImGui::TextDisabled("Editing measurement %u", savedMeasurements_[*measurementEditingIndex_].id);
+    ImGui::TextWrapped("Editing %s", savedMeasurements_[*measurementEditingIndex_].record.name.c_str());
+  if (measurementEditObservationChanged_)
+    ImGui::TextWrapped("The source changed during this edit. Cancel and reopen the annotation to edit its current anchors.");
   if (active) {
     if (measurementMovingAnchor_) {
       ImGui::TextDisabled("Click to replace %s", measurementAnchorLabel(mode, *measurementMovingAnchor_).c_str());
@@ -6960,12 +7217,11 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
       ImGui::Dummy({0.0f, ImGui::GetTextLineHeight()});
   }
 
-  ImGui::BeginDisabled(measurementPoints_.size() < measurementMinimumPointCount(mode) ||
-                       measurementMovingAnchor_.has_value());
+  ImGui::BeginDisabled(!canFinishMeasurement());
   if (ImGui::Button("Finish") && finishMeasurement() && active)
     measurementToolChange_ = ViewportTool::Select;
   ImGui::EndDisabled();
-  ShowItemTooltip("Save the measurement to this session (Enter).");
+  ShowItemTooltip("Finish the measurement annotation (Enter).");
   ImGui::SameLine();
   ImGui::BeginDisabled(!active && measurementPoints_.empty() && !measurementEditingIndex_);
   if (ImGui::Button("Cancel")) {
@@ -6987,55 +7243,153 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
 
   drawMeasurementAnchors();
   drawMeasurementResults();
-
-  if (!savedMeasurements_.empty() && ImGui::CollapsingHeader("Session measurements", ImGuiTreeNodeFlags_DefaultOpen)) {
-    for (size_t index = 0; index < savedMeasurements_.size(); ++index) {
-      const auto &saved = savedMeasurements_[index];
-      const auto *path = std::get_if<renderer::ViewportRulerDistance>(&saved.result);
-      const std::string value = path ? MeasurementLengthLabel(path->total.distance, measurementDisplayUnit_,
-                                                              saved.scale.metersPerRendererUnit.has_value())
-          : angleValueLabel(std::get<renderer::ViewportMeasurementAngle>(saved.result).radians);
-      const std::string label = "Measurement " + std::to_string(saved.id) + "  |  " + value + "###SavedMeasurement";
-      ImGui::PushID(static_cast<int>(saved.id));
-      if (ImGui::Selectable(label.c_str(), selectedMeasurement_ == index)) {
-        if (selectedMeasurement_ == index)
-          selectedMeasurement_.reset();
-        else
-          selectedMeasurement_ = index;
-      }
-      ImGui::PopID();
-    }
-    if (selectedMeasurement_ && *selectedMeasurement_ < savedMeasurements_.size()) {
-      const auto &saved = savedMeasurements_[*selectedMeasurement_];
-      ImGui::PushID(static_cast<int>(saved.id));
-      if (const auto *path = std::get_if<renderer::ViewportRulerDistance>(&saved.result)) {
-        DrawMeasurementPath(*path, saved.mode == MeasurementMode::Chained,
-                            measurementDisplayUnit_, saved.scale.metersPerRendererUnit.has_value());
-      } else {
-        ImGui::TextWrapped("%s", measurementAngleDescription(saved.mode));
-        ImGui::TextUnformatted(angleValueLabel(std::get<renderer::ViewportMeasurementAngle>(saved.result).radians).c_str());
-      }
-      ImGui::PopID();
-      ImGui::BeginDisabled(!measurementPoints_.empty() || measurementEditingIndex_.has_value());
-      if (ImGui::SmallButton("Edit saved measurement"))
-        editSavedMeasurement(*selectedMeasurement_);
-      ImGui::EndDisabled();
-      ImGui::BeginDisabled(measurementEditingIndex_.has_value());
-      if (ImGui::SmallButton("Delete selected measurement")) {
-        savedMeasurements_.erase(savedMeasurements_.begin() +
-                                 static_cast<ptrdiff_t>(*selectedMeasurement_));
-        selectedMeasurement_.reset();
-      }
-      ImGui::EndDisabled();
-    }
-  }
+  drawMeasurementAnnotations();
   ImGui::End();
   if (!measurementsVisible_ && active)
     measurementToolChange_ = ViewportTool::Select;
 }
 
+void GuiManager::drawMeasurementAnnotations() {
+  if ((savedMeasurements_.empty() && measurementAnnotationUndo_.empty() && measurementAnnotationRedo_.empty()) ||
+      !ImGui::CollapsingHeader("Annotations", ImGuiTreeNodeFlags_DefaultOpen))
+    return;
+
+  const bool editing = measurementEditingIndex_.has_value();
+  const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+  ImGui::BeginDisabled(editing || measurementAnnotationUndo_.empty());
+  if (ImGui::SmallButton("Undo annotation"))
+    stepMeasurementAnnotationHistory(false);
+  ImGui::EndDisabled();
+  const float redoWidth = ImGui::CalcTextSize("Redo annotation").x + 2.0f * ImGui::GetStyle().FramePadding.x;
+  if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + redoWidth <= right)
+    ImGui::SameLine();
+  ImGui::BeginDisabled(editing || measurementAnnotationRedo_.empty());
+  if (ImGui::SmallButton("Redo annotation"))
+    stepMeasurementAnnotationHistory(true);
+  ImGui::EndDisabled();
+
+  ImGui::BeginDisabled(editing);
+  for (size_t index = 0; index < savedMeasurements_.size(); ++index) {
+    const auto &record = savedMeasurements_[index].record;
+    std::string label = record.name + "  |  " + AnnotationValueLabel(record);
+    if (record.status != ReviewMeasurementStatus::Verified) {
+      label += "  |  ";
+      label += util::ReviewMeasurementStatusLabel(record.status);
+    }
+    if (!record.visible)
+      label += "  |  Hidden";
+    ImGui::PushID(static_cast<int>(record.id));
+    if (ImGui::Selectable((label + "###SavedMeasurement").c_str(), selectedMeasurement_ == index))
+      selectedMeasurement_ = index;
+    ShowItemTooltip(label);
+    ImGui::PopID();
+  }
+  ImGui::EndDisabled();
+
+  if (selectedMeasurement_ && *selectedMeasurement_ < savedMeasurements_.size()) {
+    const size_t index = *selectedMeasurement_;
+    auto &record = savedMeasurements_[index].record;
+    const bool needsRebind = MeasurementNeedsRebind(record.status);
+    ImGui::PushID(static_cast<int>(record.id));
+    if (needsRebind) {
+      ImGui::TextWrapped("Last verified value  %s", AnnotationValueLabel(record).c_str());
+      ImGui::TextWrapped("Re-anchor the affected points to update this annotation.");
+    } else if (record.kind == ReviewMeasurementKind::TwoPoint || record.kind == ReviewMeasurementKind::Chained) {
+      std::vector<glm::dvec3> positions;
+      positions.reserve(record.anchors.size());
+      for (const auto &anchor : record.anchors)
+        positions.push_back(MeasurementWorldPoint(anchor.worldPosition));
+      const auto scale = AnnotationScale(record);
+      if (auto path = renderer::MeasureViewportRuler(positions, scale.metersPerRendererUnit.value_or(1.0))) {
+        auto &value = record.kind == ReviewMeasurementKind::Chained ? path->total : path->endpointSpan;
+        value.distance = record.canonicalValue;
+        value.horizontalDistance = record.horizontalDistance.value_or(value.horizontalDistance);
+        value.elevationDelta = record.elevationDelta.value_or(value.elevationDelta);
+        DrawMeasurementPath(*path, record.kind == ReviewMeasurementKind::Chained,
+                            RulerDisplayUnit(record.displayUnit).value_or(measurementDisplayUnit_),
+                            record.canonicalUnit == ReviewMeasurementCanonicalUnit::Meters);
+      }
+    } else if (record.kind <= ReviewMeasurementKind::FaceAngle) {
+      ImGui::TextWrapped("%s", measurementAngleDescription(static_cast<MeasurementMode>(record.kind)));
+    }
+
+    if (measurementAnnotationNameId_ != record.id) {
+      measurementAnnotationNameId_ = record.id;
+      measurementAnnotationNameInput_ = record.name;
+    }
+    ImGui::BeginDisabled(editing);
+    ImGui::InputText("Annotation name", &measurementAnnotationNameInput_);
+    const bool validName = !measurementAnnotationNameInput_.empty() && measurementAnnotationNameInput_.size() <= 512 &&
+        std::ranges::none_of(measurementAnnotationNameInput_, [](unsigned char ch) { return ch < 0x20 || ch == 0x7f; });
+    ImGui::BeginDisabled(!validName || measurementAnnotationNameInput_ == record.name);
+    if (ImGui::SmallButton("Apply name")) {
+      rememberMeasurementAnnotationEdit();
+      record.name = measurementAnnotationNameInput_;
+    }
+    ImGui::EndDisabled();
+    if (!validName)
+      ShowItemTooltip("Enter a name of up to 512 UTF-8 bytes without control characters.", ImGuiHoveredFlags_AllowWhenDisabled);
+    bool visible = record.visible;
+    if (ImGui::Checkbox("Show in viewport", &visible)) {
+      rememberMeasurementAnnotationEdit();
+      record.visible = visible;
+    }
+    const bool angle = record.canonicalUnit == ReviewMeasurementCanonicalUnit::Radians;
+    int displayUnit = angle ? record.displayUnit == ReviewMeasurementDisplayUnit::Radians
+        : static_cast<int>(RulerDisplayUnit(record.displayUnit).value_or(renderer::MeasurementDisplayUnit::Meters));
+    if (ImGui::Combo("Annotation units", &displayUnit, angle ? "Degrees\0Radians\0" : "Metres\0Centimetres\0Millimetres\0")) {
+      rememberMeasurementAnnotationEdit();
+      record.displayUnit = angle ? (displayUnit == 0 ? ReviewMeasurementDisplayUnit::Degrees : ReviewMeasurementDisplayUnit::Radians)
+                                 : static_cast<ReviewMeasurementDisplayUnit>(displayUnit);
+    }
+    ImGui::BeginDisabled(!measurementPoints_.empty() || record.kind > ReviewMeasurementKind::FaceAngle);
+    if (ImGui::SmallButton("Edit saved measurement"))
+      editSavedMeasurement(index);
+    if (ImGui::SmallButton("Re-anchor")) {
+      editSavedMeasurement(index);
+      if (measurementSelectedAnchor_) {
+        measurementMovingAnchor_ = measurementSelectedAnchor_;
+        measurementToolChange_ = ViewportTool::Measure;
+      }
+    }
+    ImGui::EndDisabled();
+    if (ImGui::SmallButton("Delete selected measurement")) {
+      rememberMeasurementAnnotationEdit();
+      savedMeasurements_.erase(savedMeasurements_.begin() + index);
+      selectedMeasurement_.reset();
+      measurementAnnotationNameId_.reset();
+    }
+    ImGui::EndDisabled();
+    ImGui::PopID();
+  }
+
+  if (!savedMeasurements_.empty() && ImGui::TreeNode("Export annotations")) {
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::InputText("##MeasurementCsvPath", &measurementCsvPath_);
+    ImGui::BeginDisabled(measurementCsvPath_.empty() || measurementCsvExportRequest_.has_value());
+    if (ImGui::SmallButton("Export measurement CSV")) {
+      try {
+        auto path = container::util::pathFromUtf8(measurementCsvPath_);
+        if (path.extension().empty()) path += ".csv";
+        if (ToLowerAscii(container::util::pathToUtf8(path.extension())) == ".csv")
+          measurementCsvExportRequest_ = container::util::pathToUtf8(path);
+        else
+          statusMessage_ = "Enter a .csv file path for the measurement table.";
+      } catch (const std::exception &error) {
+        statusMessage_ = error.what();
+      }
+    }
+    ImGui::EndDisabled();
+    ImGui::TreePop();
+  }
+}
+
 void GuiManager::drawMeasurementResults() {
   const auto mode = measurementDraftMode();
+  if (measurementEditObservationChanged_ || (measurementEditingIndex_ && std::ranges::any_of(measurementPoints_, [](const auto &anchor) {
+        return MeasurementNeedsRebind(anchor.status);
+      })))
+    return;
   if (isAngleMeasurement(mode)) {
     if (measurementPoints_.size() >= measurementMinimumPointCount(mode)) {
       ImGui::SeparatorText("Results");
@@ -7062,7 +7416,8 @@ void GuiManager::drawMeasurementResults() {
     const auto path = measureDraftPath(scale.metersPerRendererUnit.value_or(1.0));
     if (path) {
       ImGui::PushID("DraftMeasurementResults");
-      DrawMeasurementPath(*path, mode == MeasurementMode::Chained, measurementDisplayUnit_,
+      DrawMeasurementPath(*path, mode == MeasurementMode::Chained,
+                          measurementEditingIndex_ ? measurementEditDisplayUnit_ : measurementDisplayUnit_,
                           scale.metersPerRendererUnit.has_value());
       ImGui::PopID();
     } else {
@@ -7367,7 +7722,7 @@ void GuiManager::drawMeasurementRegionOverlay(
 void GuiManager::drawAngleMeasurementOverlay(
     const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection,
     std::span<const MeasurementCandidate> points, MeasurementMode mode,
-    std::optional<size_t> activePoint) const {
+    std::optional<size_t> activePoint, bool showReadout) const {
   const bool pointAngle = mode == MeasurementMode::PointAngle;
   const bool edgeAngle = mode == MeasurementMode::EdgeAngle;
   if ((!pointAngle && !edgeAngle && mode != MeasurementMode::FaceAngle) ||
@@ -7496,7 +7851,7 @@ void GuiManager::drawAngleMeasurementOverlay(
           auto labelPoint = project(vertex + radius * directionAt(measured->radians * 0.5));
           if (!labelPoint)
             labelPoint = project(vertex);
-          if (labelPoint) {
+          if (showReadout && labelPoint) {
             const char *description = pointAngle ? "Interior" : edgeAngle ? "Smaller edge angle" : "Smaller normal angle";
             labelAt(*labelPoint, std::string(description) + "  " + angleValueLabel(measured->radians), 10.0f, 10.0f);
           }
@@ -7523,6 +7878,8 @@ void GuiManager::drawAngleMeasurementOverlay(
     }
     if (activePoint == i)
       draw->AddCircle(*screen, 10.0f * dpi, color, 0, 1.7f * dpi);
+    if (!showReadout)
+      continue;
     std::string label;
     if (pointAngle)
       label = vertex ? "Vertex B" : i == 0 ? "A" : "C";
@@ -7619,6 +7976,94 @@ void GuiManager::drawPlanarAreaOverlay(const GuiPanelBounds &clipBounds,
   draw->PopClipRect();
 }
 
+void GuiManager::drawMeasurementAnnotationsOverlay(const GuiPanelBounds &clipBounds,
+                                                    const glm::dmat4 &viewProjection) const {
+  if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() || savedMeasurements_.empty() ||
+      clipBounds.size.x <= 0.0f || clipBounds.size.y <= 0.0f)
+    return;
+  auto *viewport = ImGui::GetMainViewport();
+  const glm::dvec2 viewportPixels(viewport->Size.x, viewport->Size.y);
+  const ImVec2 min{clipBounds.position.x, clipBounds.position.y};
+  const ImVec2 max{min.x + clipBounds.size.x, min.y + clipBounds.size.y};
+  auto *draw = ImGui::GetBackgroundDrawList(viewport);
+  draw->PushClipRect(min, max, true);
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  const auto screenPoint = [&](const renderer::MeasurementProjectedPoint &point) {
+    return ImVec2{viewport->Pos.x + static_cast<float>(point.screenPixels.x),
+                  viewport->Pos.y + static_cast<float>(point.screenPixels.y)};
+  };
+  const auto project = [&](glm::dvec3 point) -> std::optional<ImVec2> {
+    if (const auto projected = renderer::ProjectMeasurementPoint(viewProjection, viewportPixels, point))
+      return screenPoint(*projected);
+    return std::nullopt;
+  };
+  const auto drawAnnotation = [&](size_t index) {
+    const auto &record = savedMeasurements_[index].record;
+    if (!record.visible || measurementEditingIndex_ == index || record.anchors.empty())
+      return;
+    const bool stale = MeasurementNeedsRebind(record.status);
+    const ImU32 color = stale ? IM_COL32(255, 180, 69, 255) : ImGui::GetColorU32(ImGuiCol_CheckMark);
+    const ImU32 backdrop = IM_COL32(10, 16, 22, 240);
+    std::optional<ImVec2> labelAnchor;
+    if (record.kind == ReviewMeasurementKind::TwoPoint || record.kind == ReviewMeasurementKind::Chained) {
+      double visibleSpan = -1.0;
+      for (size_t i = 0; i < record.anchors.size(); ++i) {
+        const auto world = MeasurementWorldPoint(record.anchors[i].worldPosition);
+        if (const auto point = project(world)) {
+          draw->AddCircleFilled(*point, 4.5f * dpi, backdrop);
+          draw->AddCircleFilled(*point, 2.5f * dpi, color);
+          if (!labelAnchor) labelAnchor = point;
+        }
+        if (i == 0)
+          continue;
+        const auto segment = renderer::ProjectMeasurementSegment(viewProjection, viewportPixels,
+            MeasurementWorldPoint(record.anchors[i - 1].worldPosition), world);
+        if (!segment)
+          continue;
+        const auto a = screenPoint((*segment)[0]);
+        const auto b = screenPoint((*segment)[1]);
+        draw->AddLine(a, b, backdrop, 4.0f * dpi);
+        draw->AddLine(a, b, color, (selectedMeasurement_ == index ? 2.2f : 1.5f) * dpi);
+        const ImVec2 center{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f};
+        const double span = glm::length((*segment)[1].screenPixels - (*segment)[0].screenPixels);
+        if (span > visibleSpan && ImRect(min, max).Contains(center)) {
+          visibleSpan = span;
+          labelAnchor = center;
+        }
+      }
+    } else if (record.kind <= ReviewMeasurementKind::FaceAngle && record.anchors.size() <= 3) {
+      std::array<MeasurementCandidate, 3> points;
+      std::ranges::transform(record.anchors, points.begin(), AnnotationCandidate);
+      drawAngleMeasurementOverlay(clipBounds, viewProjection, std::span{points}.first(record.anchors.size()),
+                                  static_cast<MeasurementMode>(record.kind), std::nullopt, false);
+      const size_t vertex = record.kind == ReviewMeasurementKind::PointAngle && record.anchors.size() >= 2 ? 1 : 0;
+      labelAnchor = project(points[vertex].worldPosition);
+    } else {
+      labelAnchor = project(MeasurementWorldPoint(record.anchors.front().worldPosition));
+    }
+    if (!labelAnchor || !ImRect(min, max).Contains(*labelAnchor))
+      return;
+    std::string label = record.name + "  |  " + AnnotationValueLabel(record);
+    if (record.status != ReviewMeasurementStatus::Verified) {
+      label += "  |  ";
+      label += util::ReviewMeasurementStatusLabel(record.status);
+    }
+    const auto size = ImGui::CalcTextSize(label.c_str());
+    const float width = std::min(size.x, std::max(0.0f, clipBounds.size.x - 8.0f * dpi));
+    const float x = std::max(min.x + 4.0f * dpi, std::min(labelAnchor->x + 8.0f * dpi, max.x - width - 4.0f * dpi));
+    const float y = std::max(min.y + 2.0f * dpi, std::min(labelAnchor->y + 10.0f * dpi, max.y - size.y - 2.0f * dpi));
+    draw->AddRectFilled({x - 4.0f * dpi, y - 2.0f * dpi},
+                        {x + width + 4.0f * dpi, y + size.y + 2.0f * dpi}, backdrop, 3.0f * dpi);
+    ImGui::RenderTextEllipsis(draw, {x, y}, {x + width, y + size.y}, x + width,
+                               label.data(), label.data() + label.size(), nullptr);
+  };
+  for (size_t index = 0; index < savedMeasurements_.size(); ++index)
+    if (selectedMeasurement_ != index) drawAnnotation(index);
+  if (selectedMeasurement_ && *selectedMeasurement_ < savedMeasurements_.size())
+    drawAnnotation(*selectedMeasurement_);
+  draw->PopClipRect();
+}
+
 void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
                                         const glm::dmat4 &viewProjection,
                                         ViewportTool tool) const {
@@ -7630,20 +8075,15 @@ void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
     drawPlanarAreaOverlay(clipBounds, viewProjection, tool == ViewportTool::Measure);
     return;
   }
-  const SavedMeasurement *saved = nullptr;
-  if (tool != ViewportTool::Measure && measurementPoints_.empty() && !measurementEditingIndex_ &&
-      selectedMeasurement_ && *selectedMeasurement_ < savedMeasurements_.size())
-    saved = &savedMeasurements_[*selectedMeasurement_];
-  const auto &points = saved ? saved->points : measurementPoints_;
-  const auto mode = saved ? saved->mode : measurementDraftMode();
-  const bool preview = !saved && tool == ViewportTool::Measure && measurementCandidate_ &&
-                       canPlaceMeasurementPoint();
+  const auto &points = measurementPoints_;
+  const auto mode = measurementDraftMode();
+  const bool preview = tool == ViewportTool::Measure && measurementCandidate_ && canPlaceMeasurementPoint();
   if (isAngleMeasurement(mode)) {
     std::array<MeasurementCandidate, 3> anglePoints;
     size_t count = points.size();
     for (size_t index = 0; index < count; ++index)
       anglePoints[index] = points[index].point;
-    auto activePoint = saved ? std::nullopt : measurementSelectedAnchor_;
+    auto activePoint = measurementSelectedAnchor_;
     if (preview) {
       const size_t index = measurementMovingAnchor_.value_or(count);
       anglePoints[index] = *measurementCandidate_;
@@ -7651,7 +8091,7 @@ void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
       activePoint = index;
     }
     drawAngleMeasurementOverlay(clipBounds, viewProjection, std::span{anglePoints}.first(count),
-                                mode, activePoint);
+                                mode, activePoint, !measurementEditingIndex_ || canFinishMeasurement());
     return;
   }
 
@@ -7669,6 +8109,7 @@ void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
   ImDrawList *draw = ImGui::GetBackgroundDrawList(viewport);
   draw->PushClipRect(min, max, true);
   const float dpi = ImGui::GetStyle().FontScaleDpi;
+  const auto unit = measurementEditingIndex_ ? measurementEditDisplayUnit_ : measurementDisplayUnit_;
   const ImU32 accent = ImGui::GetColorU32(ImGuiCol_CheckMark);
   const ImU32 outline = IM_COL32(10, 16, 22, 240);
   const auto marker = [&](ImVec2 screen, bool selected) {
@@ -7699,7 +8140,7 @@ void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
     if (screen) {
       if (previous)
         line(*previous, *screen, false);
-      marker(*screen, !saved && measurementSelectedAnchor_ == index);
+      marker(*screen, measurementSelectedAnchor_ == index);
     }
     previous = screen;
   }
@@ -7716,9 +8157,9 @@ void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
       line(*screen, *hover, true);
       if (const auto distance = renderer::MeasureViewportDistance(
               anchor.point.worldPosition, measurementCandidate_->worldPosition,
-              scale.metersPerRendererUnit.value_or(1.0))) {
+              scale.metersPerRendererUnit.value_or(1.0)); distance && !MeasurementNeedsRebind(anchor.status)) {
         labelAt(midpoint(*screen, *hover),
-                MeasurementLengthLabel(distance->distance, measurementDisplayUnit_,
+                MeasurementLengthLabel(distance->distance, unit,
                                        scale.metersPerRendererUnit.has_value()));
       }
     };
@@ -7734,17 +8175,16 @@ void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
     draw->AddCircle(*hover, 8.0f * dpi, accent, 0, 2.0f * dpi);
     labelAt(*hover, std::string(MeasurementSnapLabel(measurementCandidate_->kind)) +
                     "  |  " + measurementCandidate_->occurrenceLabel);
-  } else if (points.size() == 2) {
+  } else if (points.size() == 2 && canFinishMeasurement()) {
     const auto first = project(points.front().point);
     const auto last = project(points.back().point);
     if (first && last) {
-      const auto scale = saved ? saved->scale : measurementDraftScale();
-      const auto distance = saved ? std::optional{std::get<renderer::ViewportRulerDistance>(saved->result).endpointSpan} :
-          renderer::MeasureViewportDistance(points.front().point.worldPosition,
+      const auto scale = measurementDraftScale();
+      const auto distance = renderer::MeasureViewportDistance(points.front().point.worldPosition,
               points.back().point.worldPosition, scale.metersPerRendererUnit.value_or(1.0));
       if (distance)
         labelAt(midpoint(*first, *last), MeasurementLengthLabel(distance->distance,
-            measurementDisplayUnit_, scale.metersPerRendererUnit.has_value()));
+            unit, scale.metersPerRendererUnit.has_value()));
     }
   }
   draw->PopClipRect();

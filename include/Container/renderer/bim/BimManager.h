@@ -75,6 +75,7 @@ struct BimDrawFilterStateInputs;
 struct BimFrameMeshDrawLists;
 struct MeasurementRegionFace;
 struct MeasurementSurfaceHit;
+struct MeasurementSourceFace;
 struct MeasurementSurfaceTriangle;
 
 struct BimDerivedCacheReport {
@@ -1051,6 +1052,10 @@ public:
       const BimDrawFilter &filter, std::optional<uint32_t> visibleObjectIndex,
       MeasurementSurfaceHit &surface) const;
   [[nodiscard]] uint32_t measurementSurfaceOccurrenceForObject(uint32_t objectIndex) const;
+  [[nodiscard]] std::optional<uint32_t> measurementSourceTriangleOrdinal(
+      uint32_t objectIndex, uint32_t sourceFirstIndex) const;
+  [[nodiscard]] std::optional<MeasurementSourceFace> measurementSourceFace(
+      uint32_t objectIndex, uint32_t triangleOrdinal) const;
   [[nodiscard]] std::vector<MeasurementSurfaceTriangle>
   measurementSurfaceTriangles(uint32_t occurrence) const;
   [[nodiscard]] std::vector<MeasurementRegionFace>

@@ -2515,6 +2515,22 @@ uint32_t SceneController::measurementSurfaceOccurrenceForNode(uint32_t nodeIndex
   return nodeIndex;
 }
 
+std::optional<MeasurementSourceFace> SceneController::measurementSourceFace(
+    uint32_t nodeIndex, uint32_t triangleOrdinal) const {
+  const auto *node = sceneGraph_.getNode(nodeIndex);
+  const auto &ranges = sceneManager_.primitiveRanges();
+  if (!node || !sceneGraph_.isNodeActive(nodeIndex) || node->primitiveIndex >= ranges.size())
+    return std::nullopt;
+  const auto &range = ranges[node->primitiveIndex];
+  if (triangleOrdinal >= range.indexCount / 3u) return std::nullopt;
+  const size_t cornerOffset = size_t(triangleOrdinal) * 3u;
+  const auto *posed = deformationScene_ ? deformationScene_->drawRange(nodeIndex) : nullptr;
+  if (posed && triangleOrdinal >= posed->indexCount / 3u) return std::nullopt;
+  return ReadMeasurementSourceFace(sceneManager_.vertices(), sceneManager_.indices(),
+      range.firstIndex + cornerOffset, geometryVertices(), geometryIndices(),
+      (posed ? posed->firstIndex : range.firstIndex) + cornerOffset, glm::dmat4(node->worldTransform));
+}
+
 std::vector<MeasurementSurfaceTriangle> SceneController::measurementSurfaceTriangles(
     uint32_t occurrence) const {
   std::vector<MeasurementSurfaceTriangle> triangles;

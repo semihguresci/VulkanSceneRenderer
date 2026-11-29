@@ -415,6 +415,15 @@ TEST_F(SceneControllerGenerationGpu, SurfaceSelectionKeepsInstancedMaterialPrimi
     ASSERT_TRUE(pick.hit);
     EXPECT_EQ(controller->measurementSurfaceOccurrenceForNode(pick.nodeIndex), occurrence);
     EXPECT_EQ(face.firstIndex, seed);
+    const auto sourceFace = controller->measurementSourceFace(pick.nodeIndex, 0);
+    ASSERT_TRUE(sourceFace);
+    EXPECT_EQ(sourceFace->localPositions, (std::array{glm::dvec3(0, 0, 0),
+        glm::dvec3(1, 0, 0), glm::dvec3(0, 1, 0)}));
+    EXPECT_EQ(sourceFace->worldPositions, face.triangle);
+    EXPECT_FALSE(controller->measurementSourceFace(pick.nodeIndex, 2));
+    const auto reconstructed = sourceFace->worldPositions[0] +
+        sourceFace->worldEdges[0] * face.barycentric[1] + sourceFace->worldEdges[1] * face.barycentric[2];
+    EXPECT_LT(glm::length(reconstructed - face.worldPosition), 1e-12);
 
     const MeasurementSurfaceSelection::Occurrence regionOccurrence{false, occurrence};
     const auto regionFaces = controller->measurementRegionFaces();
@@ -1098,6 +1107,22 @@ TEST_F(SceneControllerGenerationGpu, BimSurfaceSelectionUsesInstalledIfcFaceIdsA
     ASSERT_NE(triangle, triangles.end());
     EXPECT_EQ(triangle->worldPositions, face.triangle);
     EXPECT_LT(glm::length(face.worldPosition - glm::dvec3(target)), 1e-5);
+    const auto ordinal = bim.measurementSourceTriangleOrdinal(pick.objectIndex, face.firstIndex);
+    ASSERT_TRUE(ordinal);
+    const auto sourceFace = bim.measurementSourceFace(pick.objectIndex, *ordinal);
+    ASSERT_TRUE(sourceFace);
+    EXPECT_EQ(sourceFace->worldPositions, face.triangle);
+    EXPECT_FALSE(bim.measurementSourceTriangleOrdinal(pick.objectIndex, face.firstIndex + 1));
+    EXPECT_FALSE(bim.measurementSourceFace(pick.objectIndex, UINT32_MAX));
+    const glm::vec3 placement(1.5f, -4.0f, 2.0f);
+    bim.setRootTranslation(placement);
+    const auto movedFace = bim.measurementSourceFace(pick.objectIndex, *ordinal);
+    ASSERT_TRUE(movedFace);
+    EXPECT_EQ(movedFace->localPositions, sourceFace->localPositions);
+    for (size_t corner = 0; corner < movedFace->worldPositions.size(); ++corner)
+      EXPECT_LT(glm::length(movedFace->worldPositions[corner] - sourceFace->worldPositions[corner] -
+                            glm::dvec3(placement)), 1e-6);
+    bim.setRootTranslation(glm::vec3(0.0f));
 
     const MeasurementSurfaceTopology topology(triangles);
     const auto filter = boundaryLoops == 0 ? MeasurementSurfaceFilter::ClosedOnly

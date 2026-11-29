@@ -107,6 +107,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererMsaa.cpp
     renderer/core/RendererFrontend.cpp
     renderer/core/RendererFrontendReviewProject.cpp
+    renderer/core/RendererFrontendMeasurementAnnotations.cpp
     renderer/core/RendererFrontendGaussianSplats.cpp
     renderer/core/RendererFrontendAssetDiagnostics.cpp
     renderer/core/RendererFrontendGeometryLod.cpp

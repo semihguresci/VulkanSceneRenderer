@@ -7,10 +7,15 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <fstream>
+#include <iomanip>
 #include <limits>
+#include <locale>
+#include <numbers>
 #include <ranges>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
@@ -22,12 +27,25 @@ namespace {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
 constexpr std::string_view kFormat = "VulkanSceneRendererReviewProject";
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;
 constexpr size_t kMaxProjectBytes = 32 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxSources = 1024;
 constexpr size_t kMaxDependencies = 65536;
 constexpr size_t kMaxAnnotations = 4096;
+constexpr size_t kMaxMeasurements = 16384;
+constexpr size_t kMaxMeasurementAnchors = 65536;
+
+using namespace std::string_view_literals;
+constexpr std::array kMeasurementKinds{"twoPoint"sv, "chained"sv, "pointAngle"sv, "edgeAngle"sv,
+    "faceAngle"sv, "planarArea"sv, "surfaceArea"sv, "solidVolume"sv, "regionArea"sv, "regionVolume"sv};
+constexpr std::array kMeasurementStatuses{"verified"sv, "unverified"sv, "sourceChanged"sv, "unresolved"sv, "ambiguous"sv};
+constexpr std::array kMeasurementStatusLabels{"Verified"sv, "Unverified"sv, "Source changed"sv, "Unresolved"sv, "Ambiguous"sv};
+constexpr std::array kDisplayUnits{"m"sv, "cm"sv, "mm"sv, "deg"sv, "rad"sv};
+constexpr std::array kCanonicalUnits{"m"sv, "scene units"sv, "rad"sv, "m^2"sv, "scene units^2"sv, "m^3"sv, "scene units^3"sv};
+constexpr std::array kCalibrationStatuses{"known"sv, "declared"sv, "unknown"sv, "incompatible"sv};
+constexpr std::array kSnapKinds{"hitPoint"sv, "vertex"sv, "edge"sv, "edgeMidpoint"sv,
+    "faceInterior"sv, "boundsCorner"sv, "boundsCenter"sv};
 
 [[noreturn]] void Invalid(std::string_view reason) {
   throw std::invalid_argument("Review project: " + std::string(reason));
@@ -111,6 +129,25 @@ double ReadNumber(const Json &value) {
   const double number = value.get<double>();
   if (!std::isfinite(number)) Invalid("expected a finite number");
   return number;
+}
+
+std::optional<double> ReadOptionalNumber(const Json &value) {
+  if (value.is_null()) return std::nullopt;
+  return ReadNumber(value);
+}
+
+template <typename Enum, size_t Size>
+std::string_view EnumName(Enum value, const std::array<std::string_view, Size> &names) {
+  const auto index = static_cast<size_t>(value);
+  if (index >= names.size()) Invalid("invalid measurement enum value");
+  return names[index];
+}
+
+template <typename Enum, size_t Size>
+Enum ReadEnum(const Json &value, const std::array<std::string_view, Size> &names) {
+  const auto entry = std::ranges::find(names, value.get_ref<const std::string &>());
+  if (entry == names.end()) Invalid("unknown measurement kind, status, or unit");
+  return static_cast<Enum>(entry - names.begin());
 }
 
 template <typename T>
@@ -203,6 +240,212 @@ Json WriteSelection(const ReviewProjectSelection &selection) {
           {"gltfInstance", WriteOptional(selection.gltfInstance)}, {"gltfScene", WriteOptional(selection.gltfScene)}};
 }
 
+ReviewMeasurementPoint ReadPoint(const Json &value) {
+  if (!value.is_array() || value.size() != 3) Invalid("measurement point requires three coordinates");
+  return {ReadNumber(value[0]), ReadNumber(value[1]), ReadNumber(value[2])};
+}
+
+template <size_t Size>
+std::array<ReviewMeasurementPoint, Size> ReadPoints(const Json &value) {
+  if (!value.is_array() || value.size() != Size) Invalid("invalid measurement edge or face corners");
+  std::array<ReviewMeasurementPoint, Size> points;
+  for (size_t index = 0; index < points.size(); ++index) points[index] = ReadPoint(value[index]);
+  return points;
+}
+
+ReviewMeasurementAnchorSource ReadAnchorSource(const Json &value) {
+  Fields(value, 6, "measurement source witness");
+  ReviewMeasurementAnchorSource source{
+      .object = ReadSelection(value.at("object")), .triangle = ReadUnsigned<uint32_t>(value.at("triangle")),
+      .ifcSourceElement = ReadIndex(value.at("ifcSourceElement")), .localFace = ReadPoints<3>(value.at("localFace")),
+      .barycentric = ReadPoint(value.at("barycentric"))};
+  const auto &edge = value.at("edgeCorners");
+  if (!edge.is_null()) {
+    if (!edge.is_array() || edge.size() != 2) Invalid("measurement edge witness requires two corner indices");
+    source.edgeCorners = std::array{ReadUnsigned<uint32_t>(edge[0]), ReadUnsigned<uint32_t>(edge[1])};
+  }
+  return source;
+}
+
+Json WriteAnchorSource(const ReviewMeasurementAnchorSource &source) {
+  return {{"object", WriteSelection(source.object)}, {"triangle", source.triangle},
+          {"ifcSourceElement", WriteOptional(source.ifcSourceElement)}, {"localFace", source.localFace},
+          {"barycentric", source.barycentric}, {"edgeCorners", WriteOptional(source.edgeCorners)}};
+}
+
+ReviewMeasurementAnchor ReadAnchor(const Json &value) {
+  Fields(value, 9, "measurement anchor");
+  ReviewMeasurementAnchor anchor{
+      .worldPosition = ReadPoint(value.at("worldPosition")), .fromGeometry = value.at("fromGeometry").get<bool>(),
+      .snapKind = ReadEnum<ReviewMeasurementSnapKind>(value.at("snapKind"), kSnapKinds),
+      .occurrenceLabel = value.at("occurrenceLabel").get<std::string>(),
+      .metersPerRendererUnit = ReadOptionalNumber(value.at("metersPerRendererUnit")),
+      .status = ReadEnum<ReviewMeasurementStatus>(value.at("status"), kMeasurementStatuses)};
+  if (const auto &edge = value.at("worldEdge"); !edge.is_null()) anchor.worldEdge = ReadPoints<2>(edge);
+  if (const auto &face = value.at("worldFace"); !face.is_null()) anchor.worldFace = ReadPoints<3>(face);
+  if (const auto &source = value.at("source"); !source.is_null()) anchor.source = ReadAnchorSource(source);
+  return anchor;
+}
+
+Json WriteAnchor(const ReviewMeasurementAnchor &anchor) {
+  return {{"worldPosition", anchor.worldPosition}, {"fromGeometry", anchor.fromGeometry},
+          {"snapKind", EnumName(anchor.snapKind, kSnapKinds)}, {"occurrenceLabel", anchor.occurrenceLabel},
+          {"metersPerRendererUnit", WriteOptional(anchor.metersPerRendererUnit)},
+          {"worldEdge", WriteOptional(anchor.worldEdge)}, {"worldFace", WriteOptional(anchor.worldFace)},
+          {"source", anchor.source ? WriteAnchorSource(*anchor.source) : Json(nullptr)},
+          {"status", EnumName(anchor.status, kMeasurementStatuses)}};
+}
+
+Json WriteAnchors(std::span<const ReviewMeasurementAnchor> anchors) {
+  Json result = Json::array();
+  for (const auto &anchor : anchors) result.push_back(WriteAnchor(anchor));
+  return result;
+}
+
+ReviewMeasurement ReadMeasurement(const Json &value, size_t &remainingAnchors) {
+  Fields(value, 13, "measurement annotation");
+  ReviewMeasurement result{
+      .id = ReadUnsigned<uint32_t>(value.at("id")), .name = value.at("name").get<std::string>(),
+      .kind = ReadEnum<ReviewMeasurementKind>(value.at("kind"), kMeasurementKinds), .visible = value.at("visible").get<bool>(),
+      .displayUnit = ReadEnum<ReviewMeasurementDisplayUnit>(value.at("displayUnit"), kDisplayUnits),
+      .canonicalUnit = ReadEnum<ReviewMeasurementCanonicalUnit>(value.at("canonicalUnit"), kCanonicalUnits),
+      .canonicalValue = ReadNumber(value.at("canonicalValue")),
+      .horizontalDistance = ReadOptionalNumber(value.at("horizontalDistance")),
+      .elevationDelta = ReadOptionalNumber(value.at("elevationDelta")),
+      .calibrationStatus = ReadEnum<ReviewMeasurementCalibrationStatus>(value.at("calibrationStatus"), kCalibrationStatuses),
+      .metersPerRendererUnit = ReadOptionalNumber(value.at("metersPerRendererUnit")),
+      .status = ReadEnum<ReviewMeasurementStatus>(value.at("status"), kMeasurementStatuses)};
+  const auto &anchors = value.at("anchors");
+  if (!anchors.is_array() || anchors.size() > remainingAnchors) Invalid("too many measurement anchors");
+  remainingAnchors -= anchors.size();
+  result.anchors.reserve(anchors.size());
+  for (const auto &anchor : anchors) result.anchors.push_back(ReadAnchor(anchor));
+  return result;
+}
+
+Json WriteMeasurement(const ReviewMeasurement &measurement) {
+  return {{"id", measurement.id}, {"name", measurement.name}, {"kind", EnumName(measurement.kind, kMeasurementKinds)},
+          {"visible", measurement.visible}, {"displayUnit", EnumName(measurement.displayUnit, kDisplayUnits)},
+          {"canonicalUnit", EnumName(measurement.canonicalUnit, kCanonicalUnits)}, {"canonicalValue", measurement.canonicalValue},
+          {"horizontalDistance", WriteOptional(measurement.horizontalDistance)},
+          {"elevationDelta", WriteOptional(measurement.elevationDelta)},
+          {"calibrationStatus", EnumName(measurement.calibrationStatus, kCalibrationStatuses)},
+          {"metersPerRendererUnit", WriteOptional(measurement.metersPerRendererUnit)},
+          {"anchors", WriteAnchors(measurement.anchors)}, {"status", EnumName(measurement.status, kMeasurementStatuses)}};
+}
+
+ReviewProjectSourceKind ObjectReferenceKind(const ReviewProjectSelection &object) {
+  if (!SafeText(object.sourceKey, 128)) Invalid("object reference requires a source key");
+  ValidateFingerprint(object.fingerprint);
+  const bool hasBim = !object.ifcGuid.empty() || !object.ifcSourceId.empty();
+  const bool hasGltf = object.gltfSourceNode || object.gltfPrimitive || object.gltfInstance || object.gltfScene;
+  if (object.gltfSourceNode && !hasBim) return ReviewProjectSourceKind::PrimaryGltf;
+  if (hasBim && !hasGltf &&
+      (object.ifcGuid.empty() || SafeText(object.ifcGuid, 256)) &&
+      (object.ifcSourceId.empty() || SafeText(object.ifcSourceId, 1024))) return ReviewProjectSourceKind::BimModel;
+  Invalid("object reference requires an authored glTF node, IFC GUID or BIM source ID");
+}
+
+bool FinitePoint(const ReviewMeasurementPoint &point) {
+  return std::ranges::all_of(point, [](double component) { return std::isfinite(component); });
+}
+
+bool PositiveScale(std::optional<double> scale) {
+  return !scale || (std::isfinite(*scale) && *scale > 0.0);
+}
+
+void ValidateMeasurementAnchor(const ReviewMeasurementAnchor &anchor) {
+  (void)EnumName(anchor.snapKind, kSnapKinds);
+  (void)EnumName(anchor.status, kMeasurementStatuses);
+  if (!FinitePoint(anchor.worldPosition) || !PositiveScale(anchor.metersPerRendererUnit) ||
+      (!anchor.occurrenceLabel.empty() && !SafeText(anchor.occurrenceLabel, 4096)) ||
+      (anchor.worldEdge && !std::ranges::all_of(*anchor.worldEdge, FinitePoint)) ||
+      (anchor.worldFace && !std::ranges::all_of(*anchor.worldFace, FinitePoint)))
+    Invalid("invalid measurement anchor coordinates, scale or label");
+  if (!anchor.source) return;
+  const auto &source = *anchor.source;
+  const auto kind = ObjectReferenceKind(source.object);
+  if (!anchor.fromGeometry || !std::ranges::all_of(source.localFace, FinitePoint) ||
+      (source.ifcSourceElement && kind != ReviewProjectSourceKind::BimModel))
+    Invalid("invalid measurement source face witness");
+  constexpr double tolerance = 1e-8;
+  const auto &weights = source.barycentric;
+  if (!FinitePoint(weights) || std::abs(weights[0] + weights[1] + weights[2] - 1.0) > tolerance ||
+      std::ranges::any_of(weights, [](double weight) { return weight < -tolerance || weight > 1.0 + tolerance; }))
+    Invalid("measurement barycentric weights must lie on the source triangle");
+  if (source.edgeCorners) {
+    const auto [first, second] = *source.edgeCorners;
+    if (first > 2 || second > 2 || first == second) Invalid("invalid measurement edge corner indices");
+  }
+}
+
+enum class Quantity { Length, Angle, Area, Volume };
+
+Quantity MeasurementQuantity(ReviewMeasurementKind kind) {
+  switch (kind) {
+    case ReviewMeasurementKind::TwoPoint:
+    case ReviewMeasurementKind::Chained: return Quantity::Length;
+    case ReviewMeasurementKind::PointAngle:
+    case ReviewMeasurementKind::EdgeAngle:
+    case ReviewMeasurementKind::FaceAngle: return Quantity::Angle;
+    case ReviewMeasurementKind::PlanarArea:
+    case ReviewMeasurementKind::SurfaceArea:
+    case ReviewMeasurementKind::RegionArea: return Quantity::Area;
+    case ReviewMeasurementKind::SolidVolume:
+    case ReviewMeasurementKind::RegionVolume: return Quantity::Volume;
+  }
+  Invalid("unsupported measurement kind");
+}
+
+ReviewMeasurementCanonicalUnit CanonicalUnit(Quantity quantity, bool calibrated) {
+  using Unit = ReviewMeasurementCanonicalUnit;
+  switch (quantity) {
+    case Quantity::Length: return calibrated ? Unit::Meters : Unit::RendererUnits;
+    case Quantity::Angle: return Unit::Radians;
+    case Quantity::Area: return calibrated ? Unit::SquareMeters : Unit::SquareRendererUnits;
+    case Quantity::Volume: return calibrated ? Unit::CubicMeters : Unit::CubicRendererUnits;
+  }
+  Invalid("unsupported measurement quantity");
+}
+
+void ValidateMeasurements(std::span<const ReviewMeasurement> measurements) {
+  if (measurements.size() > kMaxMeasurements) Invalid("too many measurement annotations");
+  size_t remainingAnchors = kMaxMeasurementAnchors;
+  std::unordered_set<uint32_t> ids;
+  for (const auto &measurement : measurements) {
+    if (!measurement.id || !ids.insert(measurement.id).second || !SafeText(measurement.name, 512))
+      Invalid("measurement IDs must be unique and positive, with a nonempty name");
+    const auto quantity = MeasurementQuantity(measurement.kind);
+    (void)EnumName(measurement.displayUnit, kDisplayUnits);
+    (void)EnumName(measurement.calibrationStatus, kCalibrationStatuses);
+    (void)EnumName(measurement.status, kMeasurementStatuses);
+    const bool angleDisplay = measurement.displayUnit == ReviewMeasurementDisplayUnit::Degrees ||
+                              measurement.displayUnit == ReviewMeasurementDisplayUnit::Radians;
+    const bool calibrated = measurement.calibrationStatus == ReviewMeasurementCalibrationStatus::Known ||
+                            measurement.calibrationStatus == ReviewMeasurementCalibrationStatus::Declared;
+    if (angleDisplay != (quantity == Quantity::Angle) || calibrated != measurement.metersPerRendererUnit.has_value() ||
+        !PositiveScale(measurement.metersPerRendererUnit) || measurement.canonicalUnit != CanonicalUnit(quantity, calibrated))
+      Invalid("inconsistent measurement units or calibration");
+    if (!std::isfinite(measurement.canonicalValue) || measurement.canonicalValue < 0.0 ||
+        (measurement.horizontalDistance && (!std::isfinite(*measurement.horizontalDistance) || *measurement.horizontalDistance < 0.0)) ||
+        (measurement.elevationDelta && !std::isfinite(*measurement.elevationDelta)) ||
+        (quantity != Quantity::Length && (measurement.horizontalDistance || measurement.elevationDelta)))
+      Invalid("invalid canonical measurement value");
+    const size_t count = measurement.anchors.size();
+    if (count > remainingAnchors) Invalid("too many measurement anchors");
+    remainingAnchors -= count;
+    using Kind = ReviewMeasurementKind;
+    if (((measurement.kind == Kind::TwoPoint || measurement.kind == Kind::EdgeAngle || measurement.kind == Kind::FaceAngle) && count != 2) ||
+        (measurement.kind == Kind::Chained && count < 2) || (measurement.kind == Kind::PointAngle && count != 3) ||
+        (measurement.kind == Kind::PlanarArea && count < 3)) Invalid("invalid anchor count for measurement kind");
+    for (const auto &anchor : measurement.anchors) {
+      ValidateMeasurementAnchor(anchor);
+      if ((measurement.kind == Kind::EdgeAngle && !anchor.worldEdge) ||
+          (measurement.kind == Kind::FaceAngle && !anchor.worldFace)) Invalid("angle measurement lacks its source edge or face");
+    }
+  }
+}
+
 void ValidateProject(const ReviewProject &project) {
   if (project.sources.size() > kMaxSources || project.annotationPaths.size() > kMaxAnnotations)
     Invalid("too many sources or annotation references");
@@ -237,20 +480,12 @@ void ValidateProject(const ReviewProject &project) {
     }
   }
   for (const auto &annotation : project.annotationPaths) ValidatePath(annotation);
+  ValidateMeasurements(project.measurements);
   if (!project.selection) return;
   const auto &selection = *project.selection;
   const auto source = sourceKinds.find(selection.sourceKey);
   if (source == sourceKinds.end()) Invalid("selection references an unknown source key");
-  ValidateFingerprint(selection.fingerprint);
-  if (source->second == ReviewProjectSourceKind::PrimaryGltf) {
-    if (!selection.gltfSourceNode || !selection.ifcGuid.empty() || !selection.ifcSourceId.empty())
-      Invalid("glTF selection requires an authored source node");
-  } else if ((selection.ifcGuid.empty() && selection.ifcSourceId.empty()) ||
-             (!selection.ifcGuid.empty() && !SafeText(selection.ifcGuid, 256)) ||
-             (!selection.ifcSourceId.empty() && !SafeText(selection.ifcSourceId, 1024)) ||
-             selection.gltfSourceNode || selection.gltfPrimitive || selection.gltfInstance || selection.gltfScene) {
-    Invalid("BIM selection requires an IFC GUID or a source ID");
-  }
+  if (source->second != ObjectReferenceKind(selection)) Invalid("selection does not match its source kind");
 }
 
 bool FileAlias(const fs::path &first, const fs::path &second) {
@@ -398,10 +633,11 @@ ReviewProject LoadReviewProject(const fs::path &path) {
   const auto file = ProjectFile(path);
   try {
     const auto root = ReadDocument(file);
-    Fields(root, 7, "manifest");
-    if (root.at("format").get_ref<const std::string &>() != kFormat ||
-        ReadUnsigned<uint32_t>(root.at("version")) != kVersion)
+    if (!root.is_object()) Invalid("invalid manifest fields");
+    const auto version = ReadUnsigned<uint32_t>(root.at("version"));
+    if (root.at("format").get_ref<const std::string &>() != kFormat || (version != 1 && version != kVersion))
       Invalid("unsupported project format or version");
+    Fields(root, version == 1 ? 7 : 8, "manifest");
     const auto &sources = root.at("sources");
     const auto &annotations = root.at("annotationPaths");
     if (!sources.is_array() || sources.size() > kMaxSources || !annotations.is_array() || annotations.size() > kMaxAnnotations)
@@ -414,6 +650,14 @@ ReviewProject LoadReviewProject(const fs::path &path) {
     size_t remainingDeps = kMaxDependencies;
     for (const auto &source : sources) project.sources.push_back(ReadSource(source, file.parent_path(), remainingDeps));
     for (const auto &annotation : annotations) project.annotationPaths.push_back(ResolvePath(ReadPath(annotation), file.parent_path()));
+    if (version == kVersion) {
+      const auto &measurements = root.at("measurements");
+      if (!measurements.is_array() || measurements.size() > kMaxMeasurements) Invalid("too many measurement annotations");
+      size_t remainingAnchors = kMaxMeasurementAnchors;
+      project.measurements.reserve(measurements.size());
+      for (const auto &measurement : measurements)
+        project.measurements.push_back(ReadMeasurement(measurement, remainingAnchors));
+    }
     ValidateProject(project);
     return project;
   } catch (const Json::exception &error) {
@@ -428,18 +672,108 @@ void SaveReviewProject(const fs::path &path, const ReviewProject &project) {
   try {
     Json sources = Json::array();
     Json annotations = Json::array();
+    Json measurements = Json::array();
     for (const auto &source : project.sources) sources.push_back(WriteSource(source, file.parent_path()));
     for (const auto &annotation : project.annotationPaths) annotations.push_back(StorePath(annotation, file.parent_path()));
+    for (const auto &measurement : project.measurements) measurements.push_back(WriteMeasurement(measurement));
     const Json root{{"format", kFormat}, {"version", kVersion}, {"sources", std::move(sources)},
                     {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
                     {"selection", project.selection ? WriteSelection(*project.selection) : Json(nullptr)},
-                    {"annotationPaths", std::move(annotations)}};
+                    {"annotationPaths", std::move(annotations)}, {"measurements", std::move(measurements)}};
     const auto bytes = root.dump(2) + '\n';
     if (bytes.size() > kMaxProjectBytes) Invalid("the file exceeds the 32 MiB size limit");
     writeFileAtomically(file, bytes);
   } catch (const Json::exception &error) {
     Invalid(error.what());
   }
+}
+
+namespace {
+
+void WriteCsvText(std::ostream &out, std::string_view text, bool userText = false) {
+  out << '"';
+  if (userText) {
+    const auto first = text.find_first_not_of(' ');
+    if (first != std::string_view::npos && std::string_view("=+-@").find(text[first]) != std::string_view::npos)
+      out << '\'';
+  }
+  for (const char character : text) {
+    if (character == '"') out << '"';
+    out << character;
+  }
+  out << '"';
+}
+
+struct DisplayedMeasurement {
+  double value{};
+  std::string unit;
+};
+
+DisplayedMeasurement DisplayMeasurement(const ReviewMeasurement &measurement) {
+  using Unit = ReviewMeasurementDisplayUnit;
+  const auto quantity = MeasurementQuantity(measurement.kind);
+  if (quantity == Quantity::Angle) {
+    if (measurement.displayUnit == Unit::Degrees)
+      return {measurement.canonicalValue * (180.0 / std::numbers::pi), "deg"};
+    return {measurement.canonicalValue, "rad"};
+  }
+  if (!measurement.metersPerRendererUnit)
+    return {measurement.canonicalValue, std::string(EnumName(measurement.canonicalUnit, kCanonicalUnits))};
+  constexpr std::array factors{1.0, 100.0, 1000.0};
+  const double linear = factors[static_cast<size_t>(measurement.displayUnit)];
+  auto label = std::string(EnumName(measurement.displayUnit, kDisplayUnits));
+  if (quantity == Quantity::Area) return {measurement.canonicalValue * linear * linear, label + "^2"};
+  if (quantity == Quantity::Volume) return {measurement.canonicalValue * linear * linear * linear, label + "^3"};
+  return {measurement.canonicalValue * linear, std::move(label)};
+}
+
+}  // namespace
+
+std::string_view ReviewMeasurementStatusLabel(ReviewMeasurementStatus status) {
+  return EnumName(status, kMeasurementStatusLabels);
+}
+
+std::string ExportReviewMeasurementsCsv(std::span<const ReviewMeasurement> measurements) {
+  ValidateMeasurements(measurements);
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << std::setprecision(std::numeric_limits<double>::max_digits10)
+      << "id,name,kind,visible,status,canonical_value,canonical_unit,display_value,display_unit,"
+         "horizontal_canonical,elevation_canonical,calibration,meters_per_renderer_unit,anchors_json\r\n";
+  for (const auto &measurement : measurements) {
+    const auto display = DisplayMeasurement(measurement);
+    out << measurement.id << ',';
+    WriteCsvText(out, measurement.name, true);
+    out << ',' << EnumName(measurement.kind, kMeasurementKinds) << ',' << (measurement.visible ? "yes" : "no") << ',';
+    WriteCsvText(out, ReviewMeasurementStatusLabel(measurement.status));
+    out << ',' << measurement.canonicalValue << ',';
+    WriteCsvText(out, EnumName(measurement.canonicalUnit, kCanonicalUnits));
+    out << ',';
+    if (std::isfinite(display.value)) out << display.value;
+    out << ',';
+    WriteCsvText(out, display.unit);
+    out << ',';
+    if (measurement.horizontalDistance) out << *measurement.horizontalDistance;
+    out << ',';
+    if (measurement.elevationDelta) out << *measurement.elevationDelta;
+    out << ',' << EnumName(measurement.calibrationStatus, kCalibrationStatuses) << ',';
+    if (measurement.metersPerRendererUnit) out << *measurement.metersPerRendererUnit;
+    out << ',';
+    WriteCsvText(out, WriteAnchors(measurement.anchors).dump());
+    out << "\r\n";
+  }
+  auto csv = std::move(out).str();
+  if (csv.size() > kMaxProjectBytes) Invalid("the measurement table exceeds the 32 MiB size limit");
+  return csv;
+}
+
+void SaveReviewMeasurementsCsv(const fs::path &path, const ReviewProject &project) {
+  const auto file = ProjectFile(path);
+  auto extension = GenericPath(file.extension());
+  std::ranges::transform(extension, extension.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (extension != ".csv") Invalid("measurement table destination requires a .csv extension");
+  ValidateSaveTarget(file, project);
+  writeFileAtomically(file, ExportReviewMeasurementsCsv(project.measurements));
 }
 
 }  // namespace container::util

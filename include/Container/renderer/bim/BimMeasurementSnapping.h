@@ -95,6 +95,12 @@ struct MeasurementSurfaceHit {
   uint32_t firstIndex{std::numeric_limits<uint32_t>::max()};
 };
 
+struct MeasurementSourceFace {
+  std::array<glm::dvec3, 3> localPositions;
+  std::array<glm::dvec3, 3> worldPositions;
+  std::array<glm::dvec3, 2> worldEdges;
+};
+
 struct MeasurementSnapPoint {
   MeasurementSnapKind kind{MeasurementSnapKind::HitPoint};
   glm::dvec3 worldPosition{0.0};
@@ -127,6 +133,13 @@ struct MeasurementPickRay {
     const std::array<glm::dvec3, 3> &localTriangle,
     const glm::dmat4 &worldFromLocal,
     MeasurementTriangleCullMode cullMode = MeasurementTriangleCullMode::None);
+
+[[nodiscard]] std::optional<MeasurementSourceFace> ReadMeasurementSourceFace(
+    std::span<const container::geometry::Vertex> sourceVertices,
+    std::span<const uint32_t> sourceIndices, size_t sourceFirstIndex,
+    std::span<const container::geometry::Vertex> posedVertices,
+    std::span<const uint32_t> posedIndices, size_t posedFirstIndex,
+    const glm::dmat4 &worldFromLocal);
 
 // Draw geometry may contain pose-expanded indices. Its corresponding source
 // range provides stable face IDs and glTF connectivity independently of pose.

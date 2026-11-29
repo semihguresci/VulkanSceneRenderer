@@ -7,9 +7,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <numbers>
 #include <stdexcept>
 
 namespace container::util {
@@ -237,11 +239,182 @@ TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   writeFileAtomically(manifest, "{\"version\":1," + bytes.substr(1));
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
   auto future = bytes;
-  const auto version = future.find("\"version\": 1");
+  const auto version = future.find("\"version\": 2");
   ASSERT_NE(version, std::string::npos);
-  future[version + std::string_view("\"version\": ").size()] = '2';
+  future[version + std::string_view("\"version\": ").size()] = '3';
   writeFileAtomically(manifest, future);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+}
+
+ReviewMeasurementAnchor GeometryAnchor(const ReviewProjectSource &source, double scale, double x) {
+  ReviewMeasurementAnchorSource witness{
+      .object = {.sourceKey = source.key, .fingerprint = ReviewProjectSourceRevision(source)},
+      .triangle = 37,
+      .localFace = {{{0, 0, 0}, {4, 0, 0}, {0, 4, 0}}},
+      .barycentric = {0.5, 0.25, 0.25},
+  };
+  if (source.kind == ReviewProjectSourceKind::PrimaryGltf) {
+    witness.object.gltfSourceNode = 12;
+    witness.object.gltfPrimitive = 3;
+    witness.object.gltfInstance = 5;
+    witness.object.gltfScene = source.gltfScene;
+  } else {
+    witness.object.ifcGuid = "2kRTs98J1DoyIGseRfnQys";
+    witness.object.ifcSourceId = "#737";
+    witness.ifcSourceElement = 5;
+  }
+  return {.worldPosition = {x, 1.25, -8.5}, .fromGeometry = true, .snapKind = ReviewMeasurementSnapKind::FaceInterior,
+          .occurrenceLabel = "North frame", .metersPerRendererUnit = scale,
+          .source = std::move(witness), .status = ReviewMeasurementStatus::Verified};
+}
+
+ReviewMeasurement VerifiedRuler(const ReviewProjectSource &source, uint32_t id, double scale) {
+  return {.id = id, .name = "Clear span", .canonicalUnit = ReviewMeasurementCanonicalUnit::Meters,
+          .canonicalValue = 2.0, .horizontalDistance = 2.0, .elevationDelta = 0.0,
+          .calibrationStatus = ReviewMeasurementCalibrationStatus::Known, .metersPerRendererUnit = scale,
+          .anchors = {GeometryAnchor(source, scale, 4.0), GeometryAnchor(source, scale, 4.0 + 2.0 / scale)},
+          .status = ReviewMeasurementStatus::Verified};
+}
+
+TEST_F(ReviewProjectTest, OpensVersionOneAsAProjectWithoutMeasurements) {
+  SaveReviewProject(manifest, Project());
+  auto legacy = ReadText(manifest);
+  constexpr std::string_view measurements = "  \"measurements\": [],\n";
+  const auto field = legacy.find(measurements);
+  ASSERT_NE(field, std::string::npos);
+  legacy.erase(field, measurements.size());
+  const auto version = legacy.find("\"version\": 2");
+  ASSERT_NE(version, std::string::npos);
+  legacy[version + std::string_view("\"version\": ").size()] = '1';
+  writeFileAtomically(manifest, legacy);
+  const auto loaded = LoadReviewProject(manifest);
+  EXPECT_EQ(loaded.sources.size(), 2u);
+  EXPECT_TRUE(loaded.measurements.empty());
+}
+
+TEST_F(ReviewProjectTest, PreservesTwoMeterIfcAndGltfAnchorsAndPreciseChainAcrossMove) {
+  auto project = Project();
+  project.measurements.push_back(VerifiedRuler(project.sources[1], 32, 0.001));
+  project.measurements.push_back(VerifiedRuler(project.sources[0], 33, 1.0));
+  auto chain = VerifiedRuler(project.sources[0], 41, 1.0);
+  chain.kind = ReviewMeasurementKind::Chained;
+  chain.visible = false;
+  chain.displayUnit = ReviewMeasurementDisplayUnit::Millimeters;
+  chain.canonicalValue = std::nextafter(2.0, 3.0);
+  chain.anchors.push_back({.worldPosition = {9.25, 3.5, -8}, .status = ReviewMeasurementStatus::Verified});
+  project.measurements.push_back(chain);
+  SaveReviewProject(manifest, project);
+
+  const auto moved = fixture / "review-moved";
+  fs::rename(folder, moved);
+  const auto reopened = LoadReviewProject(moved / manifest.filename());
+  ASSERT_EQ(reopened.measurements.size(), 3u);
+  for (size_t i = 0; i < 2; ++i) {
+    const auto &ruler = reopened.measurements[i];
+    EXPECT_EQ(ruler.canonicalValue, 2.0);
+    EXPECT_EQ(ruler.canonicalUnit, ReviewMeasurementCanonicalUnit::Meters);
+    EXPECT_EQ(ruler.status, ReviewMeasurementStatus::Verified);
+    ASSERT_EQ(ruler.anchors.size(), 2u);
+    EXPECT_EQ(ruler.anchors[1].worldPosition, project.measurements[i].anchors[1].worldPosition);
+    ASSERT_TRUE(ruler.anchors[1].source);
+    EXPECT_EQ(ruler.anchors[1].source->triangle, 37u);
+    EXPECT_EQ(ruler.anchors[1].source->barycentric, (ReviewMeasurementPoint{0.5, 0.25, 0.25}));
+    EXPECT_EQ(ruler.anchors[1].source->object.fingerprint, ReviewProjectSourceRevision(reopened.sources[1 - i]));
+  }
+  EXPECT_EQ(reopened.measurements[0].anchors[0].source->object.ifcSourceId, "#737");
+  EXPECT_EQ(reopened.measurements[0].anchors[0].source->ifcSourceElement, 5u);
+  EXPECT_EQ(reopened.measurements[1].anchors[0].source->object.gltfSourceNode, 12u);
+  EXPECT_EQ(reopened.measurements[1].anchors[0].source->object.gltfInstance, 5u);
+  const auto &loaded = reopened.measurements.back();
+  EXPECT_EQ(loaded.id, 41u);
+  EXPECT_FALSE(loaded.visible);
+  EXPECT_EQ(loaded.kind, ReviewMeasurementKind::Chained);
+  EXPECT_EQ(loaded.displayUnit, ReviewMeasurementDisplayUnit::Millimeters);
+  EXPECT_EQ(loaded.canonicalValue, chain.canonicalValue);
+  ASSERT_EQ(loaded.anchors.size(), 3u);
+  EXPECT_FALSE(loaded.anchors.back().fromGeometry);
+}
+
+TEST_F(ReviewProjectTest, PersistsStaleFaceWitnessAndItsLastVerifiedValue) {
+  auto project = Project();
+  auto ruler = VerifiedRuler(project.sources[0], 17, 1.0);
+  ruler.status = ReviewMeasurementStatus::SourceChanged;
+  ruler.anchors.back().status = ReviewMeasurementStatus::SourceChanged;
+  project.measurements.push_back(ruler);
+  project.sources.erase(project.sources.begin());
+  SaveReviewProject(manifest, project);
+  const auto reopened = LoadReviewProject(manifest);
+  ASSERT_EQ(reopened.measurements.size(), 1u);
+  ASSERT_EQ(reopened.sources.size(), 1u);
+  const auto &saved = reopened.measurements.front();
+  EXPECT_EQ(saved.status, ReviewMeasurementStatus::SourceChanged);
+  EXPECT_EQ(saved.canonicalValue, 2.0);
+  ASSERT_TRUE(saved.anchors.back().source);
+  EXPECT_EQ(saved.anchors.back().status, ReviewMeasurementStatus::SourceChanged);
+  EXPECT_EQ(saved.anchors.back().source->object.sourceKey, "primary");
+  EXPECT_EQ(saved.anchors.back().source->object.fingerprint, ruler.anchors.back().source->object.fingerprint);
+  EXPECT_EQ(saved.anchors.back().source->localFace, ruler.anchors.back().source->localFace);
+}
+
+TEST_F(ReviewProjectTest, RetainsEdgeAngleWitnessAndExportsExactValuesWithProvenance) {
+  auto project = Project();
+  auto ruler = VerifiedRuler(project.sources[1], 7, 0.001);
+  ruler.name = "=Clear span, \"south\"";
+  ruler.displayUnit = ReviewMeasurementDisplayUnit::Millimeters;
+  ruler.status = ReviewMeasurementStatus::Ambiguous;
+  ruler.canonicalValue = std::nextafter(2.0, 3.0);
+  auto angle = VerifiedRuler(project.sources[0], 8, 1.0);
+  angle.kind = ReviewMeasurementKind::EdgeAngle;
+  angle.displayUnit = ReviewMeasurementDisplayUnit::Degrees;
+  angle.canonicalUnit = ReviewMeasurementCanonicalUnit::Radians;
+  angle.canonicalValue = std::numbers::pi / 2.0;
+  angle.horizontalDistance.reset();
+  angle.elevationDelta.reset();
+  for (auto &anchor : angle.anchors) {
+    anchor.snapKind = ReviewMeasurementSnapKind::Edge;
+    anchor.worldEdge = std::array{ReviewMeasurementPoint{0, 0, 0}, ReviewMeasurementPoint{0, 1, 0}};
+    anchor.source->edgeCorners = std::array{0u, 2u};
+  }
+  project.measurements = {ruler, angle};
+  SaveReviewProject(manifest, project);
+  const auto loaded = LoadReviewProject(manifest);
+  ASSERT_EQ(loaded.measurements.size(), 2u);
+  ASSERT_TRUE(loaded.measurements[1].anchors.front().source);
+  EXPECT_EQ(loaded.measurements[1].anchors.front().source->edgeCorners, (std::array{0u, 2u}));
+  EXPECT_EQ(loaded.measurements[1].anchors.front().worldEdge, angle.anchors.front().worldEdge);
+
+  const auto table = folder / "measurements.csv";
+  SaveReviewMeasurementsCsv(table, loaded);
+  const auto csv = ReadText(table);
+  EXPECT_NE(csv.find("canonical_value,canonical_unit,display_value,display_unit"), std::string::npos);
+  EXPECT_NE(csv.find("\"'=Clear span, \"\"south\"\"\""), std::string::npos);
+  EXPECT_NE(csv.find("\"Ambiguous\",2.0000000000000004,\"m\""), std::string::npos);
+  EXPECT_NE(csv.find("90,\"deg\""), std::string::npos);
+  EXPECT_NE(csv.find("\"\"sourceKey\"\":\"\"bim\"\""), std::string::npos);
+  EXPECT_NE(csv.find(project.sources[1].fingerprint.digest), std::string::npos);
+}
+
+TEST_F(ReviewProjectTest, RejectsInvalidMeasurementWritesAndProtectsReferencedCsv) {
+  auto project = Project();
+  project.measurements.push_back(VerifiedRuler(project.sources[0], 4, 1.0));
+  SaveReviewProject(manifest, project);
+  const auto original = ReadText(manifest);
+  auto broken = project;
+  broken.measurements.front().anchors.front().source->barycentric = {0.75, 0.75, -0.5};
+  EXPECT_THROW(SaveReviewProject(manifest, broken), std::invalid_argument);
+  broken = project;
+  broken.measurements.push_back(broken.measurements.front());
+  EXPECT_THROW(SaveReviewProject(manifest, broken), std::invalid_argument);
+  broken = project;
+  broken.measurements.front().canonicalUnit = ReviewMeasurementCanonicalUnit::Radians;
+  EXPECT_THROW(SaveReviewProject(manifest, broken), std::invalid_argument);
+  EXPECT_EQ(ReadText(manifest), original);
+
+  const auto table = folder / "linked-annotation.csv";
+  project.annotationPaths.push_back(table);
+  writeFileAtomically(table, "existing review artifact");
+  EXPECT_THROW(SaveReviewMeasurementsCsv(table, project), std::invalid_argument);
+  EXPECT_EQ(ReadText(table), "existing review artifact");
 }
 
 }  // namespace

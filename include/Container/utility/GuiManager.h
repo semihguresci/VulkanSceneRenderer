@@ -54,6 +54,7 @@
 #include "Container/utility/BimElementSearchCache.h"
 #include "Container/utility/BimRelationshipBrowserCache.h"
 #include "Container/utility/ContentFingerprint.h"
+#include "Container/utility/ReviewProject.h"
 #include "Container/utility/GuiDebugState.h"
 #include "Container/utility/RendererDiagnosticsLogs.h"
 #include "Container/utility/PhysicsControls.h"
@@ -150,6 +151,7 @@ struct MeasurementCandidate {
   std::optional<glm::dvec3> projectCoordinates{};
   std::optional<std::array<glm::dvec3, 2>> worldEdge{};
   std::optional<std::array<glm::dvec3, 3>> worldFace{};
+  std::optional<container::util::ReviewMeasurementAnchorSource> annotationSource{};
 };
 
 using SurfaceSelectionOperation = container::renderer::MeasurementSurfaceOperation;
@@ -1170,11 +1172,21 @@ public:
       std::span<const std::array<glm::dvec3, 2>> volumeOffendingEdges = {}) const;
   void setMeasurementSceneScale(std::optional<double> metersPerRendererUnit);
   void updateMeasurementCandidate(std::optional<MeasurementCandidate> candidate);
+  void setMeasurementCandidateAnnotationSource(std::optional<container::util::ReviewMeasurementAnchorSource> source);
   bool commitMeasurementCandidate();
   bool undoMeasurementPoint();
   bool finishMeasurement();
   void cancelMeasurement();
-  void resetMeasurements();
+  void resetMeasurements(bool keepAnnotations = false);
+  [[nodiscard]] std::vector<container::util::ReviewMeasurement> measurementAnnotations() const;
+  void restoreMeasurementAnnotations(std::span<const container::util::ReviewMeasurement> records);
+  void updateMeasurementAnnotationObservations(std::span<const container::util::ReviewMeasurement> records);
+  [[nodiscard]] uint64_t measurementAnnotationRevision() const { return measurementAnnotationRevision_; }
+  [[nodiscard]] std::optional<std::string> consumeMeasurementCsvExportRequest() {
+    return std::exchange(measurementCsvExportRequest_, std::nullopt);
+  }
+  void drawMeasurementAnnotationsOverlay(const GuiPanelBounds &clipBounds,
+                                         const glm::dmat4 &viewProjection) const;
   void drawMeasurementsWindow(const GuiPanelBounds &workArea, ViewportTool tool);
   void drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
                               const glm::dmat4 &viewProjection,
@@ -1724,10 +1736,13 @@ private:
     TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, SurfaceSelection, PlanarArea
   };
   struct MeasurementAnchor;
-  using MeasurementResult = std::variant<container::renderer::ViewportRulerDistance,
-                                         container::renderer::ViewportMeasurementAngle>;
+  struct SavedMeasurement;
   void clearMeasurementDraft();
   void editSavedMeasurement(size_t index);
+  void drawMeasurementAnnotations();
+  void rememberMeasurementAnnotationEdit();
+  void stepMeasurementAnnotationHistory(bool redo);
+  [[nodiscard]] bool canFinishMeasurement() const;
   void drawMeasurementAnchors();
   void drawSurfaceSelectionControls(bool active);
   void drawSurfaceAreaValues(const container::renderer::MeasurementScale &scale);
@@ -1769,7 +1784,8 @@ private:
   void drawAngleMeasurementOverlay(const GuiPanelBounds &clipBounds,
                                    const glm::dmat4 &viewProjection,
                                    std::span<const MeasurementCandidate> points,
-                                   MeasurementMode mode, std::optional<size_t> activePoint) const;
+                                   MeasurementMode mode, std::optional<size_t> activePoint,
+                                   bool showReadout = true) const;
   void drawDdgiControls();
   void drawDdgiRoomPlanControls();
   void drawBimHardClashPanel(const BimInspectionState &inspection);
@@ -1788,6 +1804,7 @@ private:
   struct MeasurementAnchor {
     MeasurementCandidate point{};
     bool fromGeometry{false};
+    container::util::ReviewMeasurementStatus status{container::util::ReviewMeasurementStatus::Unverified};
   };
 
   struct PlanarMeasurementLoop {
@@ -1803,11 +1820,8 @@ private:
   };
 
   struct SavedMeasurement {
-    uint32_t id{0};
-    MeasurementMode mode{MeasurementMode::TwoPoint};
-    std::vector<MeasurementAnchor> points{};
-    MeasurementResult result{};
-    container::renderer::MeasurementScale scale{};
+    container::util::ReviewMeasurement record;
+    uint64_t bindingRevision{};
   };
 
   struct BimMeasurementAnnotationState {
@@ -2179,11 +2193,19 @@ private:
   glm::dvec3 measurementNumericAppend_{0.0};
   glm::dvec3 measurementNumericEdit_{0.0};
   std::optional<size_t> measurementEditingIndex_{};
+  bool measurementEditObservationChanged_{};
   std::optional<double> measurementEditDeclaredScale_{};
+  container::renderer::MeasurementDisplayUnit measurementEditDisplayUnit_{
+      container::renderer::MeasurementDisplayUnit::Meters};
   double measurementEditScaleInput_{1.0};
   std::vector<SavedMeasurement> savedMeasurements_{};
+  std::vector<std::vector<SavedMeasurement>> measurementAnnotationUndo_, measurementAnnotationRedo_;
+  uint64_t measurementAnnotationRevision_{};
   uint32_t nextMeasurementId_{1};
   std::optional<size_t> selectedMeasurement_{};
+  std::optional<uint32_t> measurementAnnotationNameId_{};
+  std::string measurementAnnotationNameInput_, measurementCsvPath_{"measurements.csv"};
+  std::optional<std::string> measurementCsvExportRequest_{};
   bool viewportNavFreeRotateActive_{false};
   bool viewportNavPanActive_{false};
 };
