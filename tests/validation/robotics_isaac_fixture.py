@@ -6,6 +6,7 @@ from shutil import copyfile
 import sys
 from tempfile import TemporaryDirectory
 
+from robotics_isaac_compare import BUNDLE_SCHEMA, BUNDLE_VERSION, RAYS, RAY_LENGTH, RAY_ORIGIN, load_rays
 from robotics_usd_roundtrip import FIXTURE, SOURCE_NAMESPACE, export_corner, require
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
@@ -17,15 +18,6 @@ from robotics_preview_dataset import read_object, run_stage, write_json
 SCENARIO = FIXTURE.with_name("lidar-corner-isaac-smoke.json")
 TICKS_PER_SECOND = 60
 WITNESS_TICKS = (0, 30, 60, 90)
-PROBE_ORIGIN = (0, 0, 1)
-PROBE_RANGE = 8
-# Source STEP ID, direction in REP-103 coordinates, and analytic range in metres.
-PROBES = (
-    (27, (1, 0, 0), 4),
-    (37, (0, 1, 0), 3),
-    (17, (0, 0, -1), 1),
-    (None, (-1, 0, 0), None),
-)
 
 
 def identity(path):
@@ -61,30 +53,6 @@ def motion_witness(report, source):
     return {"translatedMetres": forward, "turnedRadians": yaw}
 
 
-def collision_witness(report, queries):
-    rows = report.get("raycasts", [])
-    require(report.get("schema") == "container.bim-collision-report" and report.get("version") == 1
-            and report.get("coordinates") == "ROS REP-103, metres"
-            and report.get("sourceNamespace") == SOURCE_NAMESPACE
-            and len(rows) == len(PROBES), "Native collision report differs from the metric fixture")
-    for row, query, (source_id, direction, distance) in zip(rows, queries, PROBES):
-        require(row.get("from") == query["from"] and row.get("to") == query["to"],
-                f"Native segment for {direction} differs from the requested probe")
-        hit = row.get("hit")
-        if source_id is None:
-            require(hit is None, f"Native clear ray {direction} hit {hit}")
-            continue
-        guid = f"{source_id:022d}"
-        entity_id = f"bim/{len(SOURCE_NAMESPACE)}:{SOURCE_NAMESPACE}/guid/{len(guid)}:{guid}"
-        point = [value + distance * component for value, component in zip(PROBE_ORIGIN, direction)]
-        require(hit and hit.get("entityId") == entity_id
-                and math.isclose(hit["fraction"] * PROBE_RANGE, distance, rel_tol=0, abs_tol=2e-5)
-                and math.dist(hit["position"], point) <= 2e-5
-                and math.dist(hit["normal"], [-component for component in direction]) <= 2e-5
-                and hit.get("walkableSupport") is (source_id == 17),
-                f"Native ray {direction} expected STEP #{source_id} at {distance} m, got {hit}")
-
-
 def prepare_bundle(exporter, simulator, collision, output: Path) -> dict:
     """Prepare the reference bundle in an existing empty directory using native tools only."""
     output = Path(output).resolve(strict=True)
@@ -101,12 +69,12 @@ def prepare_bundle(exporter, simulator, collision, output: Path) -> dict:
         copyfile(scaled_scene, scene)
     copyfile(SCENARIO, output / "scenario.json")
     source_identity = identity(source)
-    queries = [
-        {"from": list(PROBE_ORIGIN),
-         "to": [value + PROBE_RANGE * component for value, component in zip(PROBE_ORIGIN, direction)]}
-        for _, direction, _ in PROBES
-    ]
-    write_json(output / "queries.json", {"version": 1, "raycasts": queries})
+    queries = {"version": 1, "raycasts": [
+        {"from": list(RAY_ORIGIN),
+         "to": [value + RAY_LENGTH * component for value, component in zip(RAY_ORIGIN, direction)]}
+        for _, direction, _, _, _ in RAYS
+    ]}
+    write_json(output / "queries.json", queries)
     arguments = {
         "exporter": [source.name, scene.name, SOURCE_NAMESPACE, "--import-scale", "2.5"],
         "simulator": [source.name, "simulation.json", SOURCE_NAMESPACE, "scenario.json"],
@@ -119,11 +87,11 @@ def prepare_bundle(exporter, simulator, collision, output: Path) -> dict:
 
     report = read_object(output / "simulation.json")
     motion = motion_witness(report, source_identity)
-    collision_witness(read_object(output / "collision.json"), queries)
+    load_rays(queries, read_object(output / "collision.json"), bundle_version=BUNDLE_VERSION)
     write_replay_stage(output / "replay.usda", scene.name, report)
     manifest = {
-        "schema": "container.bim-robotics-isaac-smoke",
-        "version": 1,
+        "schema": BUNDLE_SCHEMA,
+        "version": BUNDLE_VERSION,
         "sourceNamespace": SOURCE_NAMESPACE,
         "witnessTicks": list(WITNESS_TICKS),
         "ticksPerSecond": TICKS_PER_SECOND,

@@ -24,8 +24,10 @@ On Linux, use the Linux Release preset and executable names without `.exe`.
 Keep the entire bundle together when copying it to another host. Its manifest
 records the native tool hashes, input and payload hashes, sample ticks and
 commands for reference. The archived IFC adds a red material and rotates one
-wall's local frame while preserving its world bounds. `replay.usda` composes
-the neighboring `scene.usda` by relative path. With physics enabled,
+wall's local frame while preserving its world bounds. New bundles use version
+2, which adds a ray striking the X wall at an angle. Version 1 bundles still
+run with their original four rays. `replay.usda` composes the neighboring
+`scene.usda` by relative path. With physics enabled,
 `ctest -R '^robotics_isaac_compare_tests$'`
 exercises native preparation and relocation as part of the CPU validation suite.
 
@@ -33,9 +35,11 @@ exercises native preparation and relocation as part of the CPU validation suite.
 
 Use a Python environment containing `usd-core`. This checks scale, the
 composed stage, material bindings and semantic labels, and compares all USD
-replay samples with the native trajectory. It also verifies the native ray
-receipts against independent metric witnesses in the IFC corner and checks the
-archived payload fingerprints against the manifest.
+replay samples with the native trajectory. It casts the bundle's rays against
+the actual USD collider triangles and compares the nearest front-facing hit,
+distance, and signed normal with the native result. The angled ray hits a
+different X-wall triangle from the perpendicular ray. Archived payload
+fingerprints are checked against the manifest. [OpenUSD triangle intersection](https://openusd.org/dev/api/class_gf_ray.html)
 
 ```powershell
 python -B tests/validation/robotics_isaac_smoke.py check `
