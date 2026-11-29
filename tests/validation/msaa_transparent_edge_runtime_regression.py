@@ -1,4 +1,4 @@
-"""Check scene-linear OIT color at a partially covered 4x MSAA opaque edge."""
+"""Check scene-linear OIT at a 4x MSAA opaque edge or transparent intersection."""
 
 import argparse
 import hashlib
@@ -15,6 +15,7 @@ from frame_resource_initialization_runtime_regression import TECHNIQUES, capture
 
 WIDTH, HEIGHT = 768, 576
 FRAMES = {"both1": 2, "opaque1": 4, "opaque4": 8, "both4": 11, "glass4": 14, "clear4": 18}
+CROSSING_FRAMES = {"crossing-opaque4": 5, "crossing-glass4": 12}
 EDGE_PIXEL = (384, 287)
 FULL_OPAQUE = (slice(335, 355), slice(425, 455))
 FULL_GLASS = (slice(210, 235), slice(280, 310))
@@ -23,22 +24,34 @@ GPU_OPT_IN = "CONTAINER_RUN_GPU_MSAA_TRANSPARENT_EDGE"
 RADIANCE_TOLERANCE = .003
 
 
-def write_model(path):
+def write_model(path, *, crossing=False):
     asset = Asset()
-    asset.model["nodes"] = [dict(name="Opaque red diagonal", mesh=0), dict(name="Transparent green pane", mesh=1)]
-    asset.model["scenes"][0]["nodes"] = [0, 1]
     asset.model["extensionsUsed"] = ["KHR_materials_unlit"]
-    asset.model["materials"] = [
-        dict(doubleSided=True, pbrMetallicRoughness=dict(baseColorFactor=[1, 0, 0, 1]),
-             extensions={"KHR_materials_unlit": {}}),
-        dict(doubleSided=True, alphaMode="BLEND", pbrMetallicRoughness=dict(baseColorFactor=[0, 1, 0, .75]),
-             extensions={"KHR_materials_unlit": {}}),
-    ]
-    shapes = (
-        ([(-.75, -.749, 1), (.75, -.749, 1), (.75, .751, 1)], [0, 1, 2]),
-        ([(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)], [0, 1, 2, 0, 2, 3]),
-    )
-    for i, (positions, indices) in enumerate(shapes):
+    if crossing:
+        # The startup orthographic frame has 80 pixels per scene unit. Place the
+        # crossing halfway across pixel 384 and measure the actual sample split.
+        intersection = .5 / 80.
+        corners = [(-1, -1), (1, -1), (1, 1), (-1, 1)]
+        shapes = [
+            (f"{mode} {name} pane", [*rgb, alpha], [(x, y, sign * (x - intersection)) for x, y in corners],
+             [0, 1, 2, 0, 2, 3])
+            for mode, alpha in (("Opaque", 1.), ("Transparent", .5))
+            for name, rgb, sign in (("red", (1, 0, 0), 1), ("blue", (0, 0, 1), -1))
+        ]
+    else:
+        shapes = [
+            ("Opaque red diagonal", [1, 0, 0, 1], [(-.75, -.749, 1), (.75, -.749, 1), (.75, .751, 1)], [0, 1, 2]),
+            ("Transparent green pane", [0, 1, 0, .75], [(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)],
+             [0, 1, 2, 0, 2, 3]),
+        ]
+    asset.model["nodes"] = [dict(name=shape[0], mesh=i) for i, shape in enumerate(shapes)]
+    asset.model["scenes"][0]["nodes"] = list(range(len(shapes)))
+    for i, (_, color, positions, indices) in enumerate(shapes):
+        material = dict(doubleSided=True, pbrMetallicRoughness=dict(baseColorFactor=color),
+                        extensions={"KHR_materials_unlit": {}})
+        if color[3] < 1:
+            material["alphaMode"] = "BLEND"
+        asset.model["materials"].append(material)
         position = asset.accessor("VEC3", positions)
         normals = asset.accessor("VEC3", [(0, 0, 1)] * len(positions))
         index = asset.accessor("SCALAR", indices, 5123, indices=True)
@@ -47,18 +60,30 @@ def write_model(path):
     asset.write(path)
 
 
-def write_sequence(path):
-    events = {
-        1: {"orthographic": True},
-        3: {"nodeFlags": {"sourceNode": 1, "visible": False}},
-        6: {"samples": 4},
-        9: {"nodeFlags": {"sourceNode": 1, "visible": True}},
-        12: {"nodeFlags": {"sourceNode": 0, "visible": False}},
-        16: {"nodeFlags": {"sourceNode": 1, "visible": False}},
-    }
-    for frame in FRAMES.values():
-        events[frame] = {"depthProbe": list(EDGE_PIXEL)}
-    save(path, {"schemaVersion": 1, "frames": max(FRAMES.values()), "sampleFrames": list(FRAMES.values()),
+def write_sequence(path, *, crossing=False):
+    if crossing:
+        frames = CROSSING_FRAMES
+        events = {
+            1: {"orthographic": True, "nodeFlags": {"sourceNode": 2, "visible": False}},
+            2: {"nodeFlags": {"sourceNode": 3, "visible": False}},
+            6: {"nodeFlags": {"sourceNode": 0, "visible": False}},
+            7: {"nodeFlags": {"sourceNode": 1, "visible": False}},
+            8: {"nodeFlags": {"sourceNode": 2, "visible": True}},
+            9: {"nodeFlags": {"sourceNode": 3, "visible": True}},
+        }
+    else:
+        frames = FRAMES
+        events = {
+            1: {"orthographic": True},
+            3: {"nodeFlags": {"sourceNode": 1, "visible": False}},
+            6: {"samples": 4},
+            9: {"nodeFlags": {"sourceNode": 1, "visible": True}},
+            12: {"nodeFlags": {"sourceNode": 0, "visible": False}},
+            16: {"nodeFlags": {"sourceNode": 1, "visible": False}},
+        }
+        for frame in frames.values():
+            events[frame] = {"depthProbe": list(EDGE_PIXEL)}
+    save(path, {"schemaVersion": 1, "frames": max(frames.values()), "sampleFrames": list(frames.values()),
                 "events": [dict(frame=frame, **controls) for frame, controls in sorted(events.items())]})
 
 
@@ -71,21 +96,25 @@ def read_capture(image, technique, label, row):
     state = json.loads(telemetry.read_bytes())
     receipt = json.loads(receipt_path.read_bytes())
     passes = {entry["name"] for entry in state["passes"] if entry["active"]}
-    glass_visible = label.startswith(("both", "glass"))
+    crossing = label.startswith("crossing-")
+    glass_visible = label.startswith(("both", "glass", "crossing-glass"))
     samples = int(label[-1])
     projection = state["camera"]["unjitteredViewProjColumns"]
-    depth = state["depthProbe"]
-    expected_depth = 0. if label in ("glass4", "clear4") else (projection[2][2] + projection[3][2])
     row.update(image=str(image), telemetry=str(telemetry), receipt=str(receipt_path), build=state["build"],
-               samples=samples, depthResolve=state["msaaDepthResolveMode"], opaqueDepth=depth["opaque"],
-               expectedOpaqueDepth=expected_depth, cameraProjection=projection, oit=state["oit"],
+               samples=samples, depthResolve=state["msaaDepthResolveMode"], cameraProjection=projection, oit=state["oit"],
                activePasses=sorted(passes))
     require(state["technique"] == technique and state["validationEnabled"] and state["msaaSamples"] == samples
-            and not state["taa"]["enabled"] and (samples == 1 or state["msaaDepthResolveMode"] == MAX_DEPTH_RESOLVE)
+            and not state["taa"]["enabled"]
+            and (crossing or samples == 1 or state["msaaDepthResolveMode"] == MAX_DEPTH_RESOLVE)
             and ("OitResolve" in passes) == glass_visible and (not glass_visible or "OitClear" in passes)
             and not state["oit"]["overflowed"], f"Unexpected renderer state for {image}: {row}")
-    require([column[3] for column in projection] == [0, 0, 0, 1] and depth["pixel"] == list(EDGE_PIXEL)
-            and abs(depth["opaque"] - expected_depth) < 2e-6, f"Unexpected opaque edge depth for {image}: {row}")
+    require([column[3] for column in projection] == [0, 0, 0, 1], f"Expected orthographic projection for {image}")
+    if not crossing:
+        depth = state["depthProbe"]
+        expected_depth = 0. if label in ("glass4", "clear4") else (projection[2][2] + projection[3][2])
+        row.update(opaqueDepth=depth["opaque"], expectedOpaqueDepth=expected_depth)
+        require(depth["pixel"] == list(EDGE_PIXEL) and abs(depth["opaque"] - expected_depth) < 2e-6,
+                f"Unexpected opaque edge depth for {image}: {row}")
     require((receipt["width"], receipt["height"], receipt["source"], receipt["colorSpace"], receipt["includesUi"])
             == (WIDTH, HEIGHT, "raster-scene-composite", "linear-sRGB", False) and not receipt["exposureApplied"]
             and not receipt["toneMappingApplied"], f"Expected raw scene-linear EXR for {image}: {receipt}")
@@ -132,10 +161,35 @@ def compare(technique, captures, comparison, baseline):
                 f"{technique}: 4x edge color must include glass on uncovered samples: {comparison}")
 
 
+def compare_crossing(technique, captures, comparison):
+    import numpy as np
+
+    x, y = EDGE_PIXEL
+    region = (slice(y - 10, y + 11), slice(x - 1, x + 2))
+    opaque = captures["crossing-opaque4"][region]
+    glass = captures["crossing-glass4"][region]
+    center = opaque[:, 1]
+    tolerance = RADIANCE_TOLERANCE
+    require(np.max(np.abs(opaque[:, 0] - [0., 0., 1.])) <= tolerance and
+            np.max(np.abs(opaque[:, 2] - [1., 0., 0.])) <= tolerance,
+            f"{technique}: crossing controls must show pure blue on the left and pure red on the right")
+    require(np.min(center[:, [0, 2]]) >= .25 - tolerance and np.max(np.abs(center[:, 1])) <= tolerance
+            and np.max(np.abs(center[:, 0] + center[:, 2] - 1.)) <= tolerance,
+            f"{technique}: opaque reference did not measure a mixed sample split in column {x}: {center.tolist()}")
+    # Each sample receives .25 of both panes, then .25 more of its nearer pane.
+    # The opaque draw supplies the nearer-pane fractions for this device.
+    expected = np.array([.25, 0., .25], dtype=np.float32) + .25 * opaque
+    error = float(np.max(np.abs(glass - expected)))
+    comparison.update(comparedPixels=int(glass.size // 3), opaqueMiddleRow=opaque[10].tolist(),
+                      glassMiddleRow=glass[10].tolist(), expectedMiddleRow=expected[10].tolist(),
+                      maxLinearCompositeError=error)
+    require(error <= tolerance, f"{technique}: crossing glass must resolve in each sample's depth order: {comparison}")
+
+
 def capture(technique, renderer, model, sequence, output, args, row):
     image = output / f"{technique}.exr"
     log = image.with_suffix(".log")
-    command = capture_command(renderer, model, sequence, image, technique)
+    command = capture_command(renderer, model, sequence, image, technique, startup_samples=4 if args.crossing else 1)
     command[command.index("--width") + 1] = str(WIDTH)
     command[command.index("--height") + 1] = str(HEIGHT)
     row.update(command=command, log=str(log), captures={})
@@ -154,9 +208,10 @@ def capture(technique, renderer, model, sequence, output, args, row):
     row["validationClean"] = True
     captures = {}
     projection = None
-    for label, frame in FRAMES.items():
+    frames = CROSSING_FRAMES if args.crossing else FRAMES
+    for label, frame in frames.items():
         receipt = row["captures"][label] = {}
-        captures[label] = read_capture(sample_path(image, frame, max(FRAMES.values())), technique, label, receipt)
+        captures[label] = read_capture(sample_path(image, frame, max(frames.values())), technique, label, receipt)
         if projection is None:
             projection = receipt["cameraProjection"]
         require(projection == receipt["cameraProjection"], f"Camera changed during {technique} 4x comparison")
@@ -171,9 +226,12 @@ def main():
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--managed-output", action="store_true", help="write to a fresh directory under --output")
     parser.add_argument("--technique", choices=TECHNIQUES, action="append")
+    parser.add_argument("--crossing", action="store_true", help="check intersecting sheets, in Forward raster by default")
     parser.add_argument("--expect", choices=("covered-edge", "edge-hole"), default="covered-edge",
                         help="use edge-hole only to check the known behavior on a baseline renderer")
     args = parser.parse_args()
+    if args.crossing and args.expect == "edge-hole":
+        parser.error("--expect edge-hole applies only to the opaque-edge check")
     if not args.generate_only and os.environ.get(GPU_OPT_IN) != "1":
         print(f"SKIP: set {GPU_OPT_IN}=1 to run GPU captures")
         return 77
@@ -183,20 +241,25 @@ def main():
     if args.managed_output:
         output = Path(tempfile.mkdtemp(prefix="run-", dir=output)).resolve()
     print(f"Captures: {output}", flush=True)
-    model, sequence = output / "edge.gltf", output / "events.json"
-    write_model(model)
-    write_sequence(sequence)
+    model = output / ("crossing.gltf" if args.crossing else "edge.gltf")
+    sequence = output / "events.json"
+    write_model(model, crossing=args.crossing)
+    write_sequence(sequence, crossing=args.crossing)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
     report = {"rendererSha256": None if args.generate_only else hashlib.sha256(renderer.read_bytes()).hexdigest(),
               "runs": {}, "comparisons": {}, "generatedOnly": args.generate_only, "expect": args.expect,
-              "passed": False}
+              "crossing": args.crossing, "passed": False}
     try:
-        for technique in args.technique or TECHNIQUES:
+        default_techniques = ("forward-raster",) if args.crossing else TECHNIQUES
+        for technique in args.technique or default_techniques:
             row = report["runs"][technique] = {}
             captures = capture(technique, renderer, model, sequence, output, args, row)
             if not args.generate_only:
                 stats = report["comparisons"][technique] = {}
-                compare(technique, captures, stats, args.expect == "edge-hole")
+                if args.crossing:
+                    compare_crossing(technique, captures, stats)
+                else:
+                    compare(technique, captures, stats, args.expect == "edge-hole")
                 print(f"{technique}: {stats}", flush=True)
         report["passed"] = not args.generate_only
     finally:
