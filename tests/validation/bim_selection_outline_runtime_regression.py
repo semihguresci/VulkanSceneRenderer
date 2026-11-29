@@ -45,13 +45,14 @@ def write_sequence(path, mode):
     return frames
 
 
-def checkpoint(path, technique, mode, model):
+def checkpoint(path, technique, mode, model, samples):
     import numpy as np
     from PIL import Image
 
     state = json.loads(path.with_suffix(".telemetry.json").read_bytes())
     sidecar = json.loads(Path(f"{path}.capture.json").read_bytes())
-    require(state["technique"] == technique and state["validationEnabled"] and not state["taa"]["enabled"]
+    require(state["technique"] == technique and state["validationEnabled"] and state["msaaSamples"] == samples
+            and not state["taa"]["enabled"]
             and Path(state["scene"]["auxiliary"]).resolve() == model, f"Wrong renderer state: {path}")
     require(sidecar["source"] == "viewport" and sidecar["displayMode"] == DISPLAY_MODES[mode]
             and not sidecar["includesUi"] and (sidecar["width"], sidecar["height"]) == (WIDTH, HEIGHT)
@@ -110,14 +111,14 @@ def check_outlines(images, technique, mode):
     return {"coveredOutlinePixels": covered, "clearOutlinePixels": clear, "diagnostics": diagnostics}
 
 
-def run_lane(renderer, output, model, technique, mode, *, generate_only):
+def run_lane(renderer, output, model, technique, mode, *, samples, generate_only):
     lane = output / f"{technique}-{mode}"
     lane.mkdir()
     sequence = lane / "events.json"
     frames = write_sequence(sequence, mode)
     image = lane / "selection.png"
     command = [str(renderer), "--model", str(model), "--import-scale", "1", "--hidden", "--validation",
-               "--width", str(WIDTH), "--height", str(HEIGHT), "--msaa", "1", "--no-taa", "--no-bloom",
+               "--width", str(WIDTH), "--height", str(HEIGHT), "--msaa", str(samples), "--no-taa", "--no-bloom",
                "--no-ddgi", "--no-ray-query", "--render-technique", technique, "--display-mode", mode,
                "--camera-position", "0", "1.675", "8", "--camera-target", "0", "1.675", "0", "--camera-fov", "45",
                "--tone-map", "neutral", "--exposure", "1", "--sky", "plain", "--sky-horizon", ".15", ".15", ".15",
@@ -141,7 +142,7 @@ def run_lane(renderer, output, model, technique, mode, *, generate_only):
     images, states, paths = {}, {}, {}
     for label, frame in frames.items():
         path = image if frame == max(frames.values()) else lane / f"selection.frame-{frame:04d}.png"
-        images[label], states[label] = checkpoint(path, technique, mode, model)
+        images[label], states[label] = checkpoint(path, technique, mode, model, samples)
         paths[label] = str(path)
     projection = states["baseline"]["camera"]["unjitteredViewProjColumns"]
     require([column[3] for column in projection] == [0, 0, 0, 1] and
@@ -171,6 +172,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--managed-output", action="store_true")
     parser.add_argument("--generate-only", action="store_true")
+    parser.add_argument("--msaa", type=int, choices=(1, 4), default=1)
     args = parser.parse_args()
     if not args.generate_only and os.environ.get(OPT_IN) != "1":
         print(f"SKIP: set {OPT_IN}=1 to run Vulkan BIM selection captures")
@@ -185,12 +187,12 @@ def main():
     model = output / "selection-behind-transparent-roofs.bim"
     overview_transparency_fixture(model)
     identity = hashlib.sha256(renderer.read_bytes()).hexdigest()
-    report = {"passed": False, "rendererSha256": identity, "fixture": str(model), "runs": {}}
+    report = {"passed": False, "rendererSha256": identity, "msaaSamples": args.msaa, "fixture": str(model), "runs": {}}
     try:
         for technique in TECHNIQUES:
             for mode in DISPLAY_MODES:
                 report["runs"][f"{technique}-{mode}"] = run_lane(renderer, output, model, technique, mode,
-                                                               generate_only=args.generate_only)
+                                                               samples=args.msaa, generate_only=args.generate_only)
         require(hashlib.sha256(renderer.read_bytes()).hexdigest() == identity, "Renderer changed during the test")
         if not args.generate_only:
             projections = {json.dumps(row["cameraProjection"]) for row in report["runs"].values()}

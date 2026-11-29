@@ -53,7 +53,7 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
       (!passEnabled(RenderPassId::DepthPrepass) || !fog->supportsMultisampleComposite(frame)))
     return false;
 
-  const bool multisampleBimOverlays = hasMultisampleBimOverlayDraws(frame) &&
+  const bool multisampleBimOverlays =
       passEnabled(RenderPassId::OitClear) && passEnabled(RenderPassId::OitResolve);
   const bool displayOverlay = !frame.screenshot.sceneLinear &&
       (frame.debug.wireframe.enabled || frame.debug.geometryOverlay ||

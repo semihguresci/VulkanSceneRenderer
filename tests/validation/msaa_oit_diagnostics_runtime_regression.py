@@ -14,8 +14,9 @@ from frame_resource_initialization_runtime_regression import TECHNIQUES, capture
 
 
 WIDTH, HEIGHT = 768, 576
-MODES = {"transparency": 6, "revealage": 7, "overview": 8}
-PHASES = {"multisample": (4, 4, True), "single-sample": (8, 1, True), "inactive": (13, 1, False)}
+MODES = {"transparency": 6, "revealage": 7, "overview": 8, "lit": 0}
+PHASES = {"multisample": (4, 4, True), "deselected": (8, 4, True),
+          "single-sample": (12, 1, True), "inactive": (17, 1, False)}
 WORLD_PROBES = {"opaque": (.43, -.47, 1.), "glass": (-.51, .51, 0.), "dense": (1.35, 1.50, .5)}
 RGB_TOLERANCE = 2
 GPU_OPT_IN = "CONTAINER_RUN_GPU_MSAA_OIT_DIAGNOSTICS"
@@ -61,9 +62,11 @@ def write_model(path):
 def write_sequence(path):
     save(path, {"schemaVersion": 1, "frames": PHASES["inactive"][0],
                 "sampleFrames": [phase[0] for phase in PHASES.values()],
-                "events": [{"frame": 1, "orthographic": True}, {"frame": 5, "samples": 1},
+                "events": [{"frame": 1, "orthographic": True},
+                           {"frame": 5, "viewportPointer": {"action": "select", "pixel": [8, 8]}},
+                           {"frame": 9, "samples": 1},
                            *[{"frame": frame, "nodeFlags": {"sourceNode": node, "visible": False}}
-                             for frame, node in zip(range(9, 12), range(1, 4))]]})
+                             for frame, node in zip(range(13, 16), range(1, 4))]]})
 
 
 def capture(renderer, output, model, sequence, env, technique, mode, row):
@@ -95,12 +98,15 @@ def capture(renderer, output, model, sequence, env, technique, mode, row):
                 f"Unexpected render state for {path}: {state['oit']}, {sorted(passes)}")
         require((receipt["width"], receipt["height"], receipt["displayMode"], receipt["source"], receipt["includesUi"])
                 == (WIDTH, HEIGHT, MODES[mode], "viewport", False), f"Wrong capture receipt for {path}")
+        selection = state["gui"]["selectedMeshNodeId"]
+        require((selection not in (-1, 2 ** 32 - 1)) == (label == "multisample"),
+                f"Expected the original import selection only in the first capture: {path}, {selection}")
         projection = state["camera"]["unjitteredViewProjColumns"]
         with Image.open(path) as decoded:
             require(decoded.format == "PNG" and decoded.size == (WIDTH, HEIGHT), f"Invalid image: {path}")
             captures[label] = np.asarray(decoded.convert("RGB"), dtype=np.int16)
         row["captures"][label] = dict(image=str(path), build=state["build"], samples=samples, oit=state["oit"],
-                                      activePasses=sorted(passes), projection=projection)
+                                      activePasses=sorted(passes), projection=projection, selectedMeshNodeId=selection)
     return captures
 
 
@@ -161,6 +167,29 @@ def compare_overview(captures, report):
             require(delta <= RGB_TOLERANCE, f"Overview {mode} {label} differs from the standalone view by {delta}")
 
 
+def compare_selection(captures, report):
+    import numpy as np
+
+    for mode in MODES:
+        selected = captures[mode]["multisample"]
+        deselected = captures[mode]["deselected"]
+        changed = np.max(np.abs(selected - deselected), axis=-1) > RGB_TOLERANCE
+        if mode == "overview":
+            # The post-process outline is restricted to the Overview Lit tile.
+            outside_lit = np.ones((HEIGHT, WIDTH), dtype=bool)
+            outside_lit[int(.04 * HEIGHT):int(.27 * HEIGHT) + 1,
+                        int(.02 * WIDTH):int(.34 * WIDTH) + 1] = False
+            require(not np.any(changed[outside_lit]), "Primary outline escaped the Overview Lit tile")
+        red, green, blue = np.moveaxis(selected, -1, 0)
+        outline = int(np.count_nonzero(changed & (red > green + 30) & (green > blue + 18)))
+        if mode in ("lit", "overview"):
+            require(outline >= (50 if mode == "overview" else 150),
+                    f"Primary selection disappeared in {mode}: {outline} changed outline pixels")
+        else:
+            require(not np.any(changed), f"Primary selection changed the standalone {mode} view")
+        report[f"selection-{mode}"] = dict(outlinePixels=outline, changedPixels=int(np.count_nonzero(changed)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path, required=True)
@@ -198,7 +227,8 @@ def main():
                     f"Camera projection changed during {technique} captures")
             compare_standalone(captures, projection, stats)
             compare_overview(captures, stats)
-            print(f"{technique}: Transparency, Revealage and Overview passed", flush=True)
+            compare_selection(captures, stats)
+            print(f"{technique}: OIT diagnostics and Lit/Overview selection passed", flush=True)
         results["passed"] = True
     finally:
         save(output / "results.json", results)

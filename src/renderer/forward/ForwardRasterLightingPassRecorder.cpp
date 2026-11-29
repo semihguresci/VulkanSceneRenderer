@@ -773,11 +773,11 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
   recordSceneViewportAndScissor(commandBuffer, framebuffer->extent);
   const DebugOverlayRenderer debugOverlay{};
   const bool recordOit = oitActive && rasterFrameAllowsOit(p);
-  const bool multisampleOit = recordOit && usesMultisampleOit(p);
+  const bool multisample = usesMultisampleOit(p);
   const bool fullWireframe = p.debug.fullWireframe();
   if (!fullWireframe)
     recordForwardOpaqueAndSky(commandBuffer, p, debugOverlay);
-  if (multisampleOit) {
+  if (recordOit && multisample) {
     recordForwardTransparent(commandBuffer, p, true, debugOverlay);
     recordMultisampleBimOverlays(commandBuffer, p,
         forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit), debugOverlay);
@@ -797,10 +797,10 @@ bool recordForwardRasterLightingPassCommands(VkCommandBuffer commandBuffer,
   }
   recordSceneViewportAndScissor(commandBuffer, transparentFramebuffer->extent);
 
-  const bool singleSampleOit = recordOit && !multisampleOit;
+  const bool singleSampleOit = recordOit && !multisample;
   if (singleSampleOit)
     recordForwardTransparent(commandBuffer, p, false, debugOverlay);
-  if (!multisampleOit) {
+  if (!multisample) {
     recordForwardBimOverlays(commandBuffer, p, debugOverlay,
         transparentFramebuffer->extent, singleSampleOit
             ? forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Oit) : VK_NULL_HANDLE);

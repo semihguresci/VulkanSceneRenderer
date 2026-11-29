@@ -6,6 +6,7 @@
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/deferred/DeferredRasterDebugOverlayRecorder.h"
 #include "Container/renderer/deferred/DeferredRasterLighting.h"
+#include "Container/renderer/effects/OitManager.h"
 #include "Container/renderer/forward/ForwardRasterPipelineBridge.h"
 #include "Container/renderer/forward/ForwardRasterResourceBridge.h"
 #include "Container/renderer/scene/SceneViewport.h"
@@ -43,12 +44,48 @@ namespace {
          hasDrawCommands(p.bim.coordinationClashMarkerDrawCommands);
 }
 
-[[nodiscard]] bool presentsBimMeshSelection(const FrameRecordParams &p) {
+[[nodiscard]] bool meshSelectionPresentationView(const FrameRecordParams &p) {
   const auto technique = p.runtime.activeTechnique;
   const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
   return (technique == RenderTechniqueId::ForwardRaster || technique == RenderTechniqueId::DeferredRaster) &&
          (mode == ui::GBufferViewMode::Lit || mode == ui::GBufferViewMode::Overview) &&
-         !p.screenshot.sceneLinear && hasDrawCommands(p.bim.draws.selectedDrawCommands);
+         !p.screenshot.sceneLinear;
+}
+
+[[nodiscard]] bool meshSelectionPresentationReady(const FrameRecordParams &p) {
+  if (!meshSelectionPresentationView(p) || !p.pushConstants.wireframe || !p.postProcess.renderPass)
+    return false;
+
+  const auto *graph = p.services.renderGraph;
+  const auto *postProcess = graph ? graph->findPass(RenderPassId::PostProcess) : nullptr;
+  const auto *targets = p.swapchain.swapChainFramebuffers;
+  if (!postProcess || !postProcess->enabled || !targets || p.runtime.imageIndex >= targets->size())
+    return false;
+
+  constexpr auto forward = RenderTechniqueId::ForwardRaster;
+  const auto technique = p.runtime.activeTechnique;
+  const auto *target = (*targets)[p.runtime.imageIndex];
+  const auto *mask = p.imageBinding(forward, kBimSelectionStrokeImage);
+  return target && target->width > 0u && target->height > 0u &&
+         mask && mask->image && mask->view &&
+         mask->extent.width == target->width && mask->extent.height == target->height &&
+         p.pipelineLayout(technique, "wireframe") && p.pipelineLayout(technique, "post-process") &&
+         p.pipelineHandle(technique, "post-process") && p.descriptorSet(technique, "post-process-descriptor-set") &&
+         p.descriptorSet(technique, "oit-descriptor-set") &&
+         p.pipelineHandle(forward, kBimSelectionClearSilhouettePipeline) &&
+         p.pipelineHandle(forward, kBimSelectionExpandSilhouettePipeline) &&
+         p.pipelineHandle(forward, kBimSelectionDisplayPipeline);
+}
+
+[[nodiscard]] bool hasSelectedMeshGeometry(const FrameRecordParams &p, bool bim) {
+  const auto &geometry = bim ? p.bim.scene : p.scene;
+  const auto &draws = bim ? p.bim.draws : p.draws;
+  return hasDrawCommands(draws.selectedDrawCommands) && geometry.vertexSlice.buffer && geometry.indexSlice.buffer &&
+         p.descriptorSet(p.runtime.activeTechnique, bim ? "bim-scene-descriptor-set" : "scene-descriptor-set");
+}
+
+[[nodiscard]] bool presentsBimMeshSelection(const FrameRecordParams &p) {
+  return hasSelectedMeshGeometry(p, true) && meshSelectionPresentationReady(p);
 }
 
 BimLightingOverlayGeometryBinding overlayGeometry(
@@ -551,10 +588,16 @@ bool hasBimRasterDisplayOverlays(const FrameRecordParams &p, bool omitSupportedM
        hasBimPrimitivePassDrawCommands(curveDraws)))
     return true;
 
-  const std::array drawLists{&p.draws, &bim.nativePointDraws,
-                             &bim.nativeCurveDraws, &bim.nativeCurveStrokeDraws};
-  return hasDrawCommands(bim.draws.selectedDrawCommands) ||
-      std::ranges::any_of(drawLists, [](const auto *draws) {
+  const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
+  const bool selectionHidden = mode == ui::GBufferViewMode::Transparency || mode == ui::GBufferViewMode::Revealage;
+  if (!selectionHidden &&
+      ((hasDrawCommands(p.draws.selectedDrawCommands) &&
+        !(omitSupportedMultisampleOverlays && hasSelectedMeshGeometry(p, false) && meshSelectionPresentationReady(p))) ||
+       (hasDrawCommands(bim.draws.selectedDrawCommands) && !presentsBimMeshSelection(p))))
+    return true;
+
+  const std::array drawLists{&bim.nativePointDraws, &bim.nativeCurveDraws, &bim.nativeCurveStrokeDraws};
+  return hasDrawCommands(p.draws.hoveredDrawCommands) || std::ranges::any_of(drawLists, [](const auto *draws) {
     return hasDrawCommands(draws->hoveredDrawCommands) ||
            hasDrawCommands(draws->selectedDrawCommands);
   });
@@ -1200,7 +1243,12 @@ void recordBimTechnicalPresentationLines(VkCommandBuffer cmd, const FrameRecordP
 
 bool recordBimSelectionStrokeMask(VkCommandBuffer cmd, const FrameRecordParams &p,
                                   VkExtent2D extent, const DebugOverlayRenderer *debugOverlay) {
-  if (!presentsBimMeshSelection(p) || !p.pushConstants.wireframe || !debugOverlay)
+  if (cmd == VK_NULL_HANDLE || !debugOverlay || !meshSelectionPresentationReady(p))
+    return false;
+
+  const bool primarySelected = hasSelectedMeshGeometry(p, false) && usesMultisampleOit(p);
+  const bool bimSelected = hasSelectedMeshGeometry(p, true);
+  if (!primarySelected && !bimSelected)
     return false;
 
   const auto technique = p.runtime.activeTechnique;
@@ -1208,11 +1256,18 @@ bool recordBimSelectionStrokeMask(VkCommandBuffer cmd, const FrameRecordParams &
   const auto clearSilhouette = p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimSelectionClearSilhouettePipeline);
   const auto expandSilhouette = p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimSelectionExpandSilhouettePipeline);
   const auto *mask = p.imageBinding(RenderTechniqueId::ForwardRaster, kBimSelectionStrokeImage);
-  const auto geometry = overlayGeometry(p.descriptorSet(technique, "bim-scene-descriptor-set"), p.bim.scene);
-  if (!mask || !mask->image || !mask->view || !layout || !clearSilhouette || !expandSilhouette ||
-      mask->extent.width != extent.width || mask->extent.height != extent.height ||
-      !bindGeometryIfReady(cmd, geometry, layout))
+  if (mask->extent.width != extent.width || mask->extent.height != extent.height)
     return false;
+
+  struct SelectionSource {
+    const std::vector<DrawCommand> *draws;
+    BimLightingOverlayGeometryBinding geometry;
+  };
+  const std::array sources{
+      SelectionSource{primarySelected ? p.draws.selectedDrawCommands : nullptr,
+                      overlayGeometry(p.descriptorSet(technique, "scene-descriptor-set"), p.scene)},
+      SelectionSource{bimSelected ? p.bim.draws.selectedDrawCommands : nullptr,
+                      overlayGeometry(p.descriptorSet(technique, "bim-scene-descriptor-set"), p.bim.scene)}};
 
   const bool overview = p.debug.displayMode == static_cast<uint32_t>(ui::GBufferViewMode::Overview);
   if (overview) {
@@ -1250,12 +1305,17 @@ bool recordBimSelectionStrokeMask(VkCommandBuffer cmd, const FrameRecordParams &
   // Use the full display extent so Overview scales the stroke with the scene tile.
   pushConstants.padding7 = static_cast<float>(extent.width);
   pushConstants.padding8 = static_cast<float>(extent.height);
-  const auto &commands = *p.bim.draws.selectedDrawCommands;
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, expandSilhouette);
-  debugOverlay->drawSelectionStroke(cmd, layout, commands, glm::vec3(1.0f), pushConstants);
+  for (const auto &source : sources) {
+    if (source.draws && bindGeometryIfReady(cmd, source.geometry, layout))
+      debugOverlay->drawSelectionStroke(cmd, layout, *source.draws, glm::vec3(1.0f), pushConstants);
+  }
   // Erase the entire original union after all expanded triangles are drawn.
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, clearSilhouette);
-  debugOverlay->drawWireframe(cmd, layout, commands, glm::vec3(0.0f), 1.0f, 1.0f, pushConstants);
+  for (const auto &source : sources) {
+    if (source.draws && bindGeometryIfReady(cmd, source.geometry, layout))
+      debugOverlay->drawWireframe(cmd, layout, *source.draws, glm::vec3(0.0f), 1.0f, 1.0f, pushConstants);
+  }
   vkCmdEndRendering(cmd);
 
   barrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
