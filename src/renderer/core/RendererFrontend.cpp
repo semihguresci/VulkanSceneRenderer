@@ -46,6 +46,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -5668,6 +5669,19 @@ void RendererFrontend::refreshSurfaceSelectionPresentation() {
   const auto& selected = state.selection.selected();
   container::ui::SurfaceSelectionSummary summary{.occurrences = selected.size(),
                                                  .canUndo = state.selection.canUndo()};
+  std::unordered_set<uint32_t> visibleBimOccurrences;
+  if (subs_.bimManager && std::ranges::any_of(selected, [](const auto& entry) { return entry.first.bim; })) {
+    const auto& bim = *subs_.bimManager;
+    for (const auto row : bim.elementMetadata()) {
+      const auto occurrence = bim.measurementSurfaceOccurrenceForObject(row.objectIndex);
+      if (selected.contains({true, occurrence}) &&
+          !visibleBimOccurrences.contains(occurrence) &&
+          bimObjectVisibleByLayer(row.objectIndex) && bim.objectMatchesFilter(row.objectIndex, filter))
+        visibleBimOccurrences.insert(occurrence);
+    }
+  }
+  std::vector<MeasurementPointUnits> selectedUnits;
+  selectedUnits.reserve(selected.size());
   std::vector<uint32_t> isolationAncestors;
   if (const auto isolation = sceneGraph_.isolatedSubtreeRoot()) {
     for (auto index = *isolation; const auto* node = sceneGraph_.getNode(index); index = node->parent)
@@ -5677,6 +5691,20 @@ void RendererFrontend::refreshSurfaceSelectionPresentation() {
     const auto& faces = *faceIds;
     const auto& topology = state.topology(occurrence, subs_.sceneController.get(), subs_.bimManager.get());
     const auto report = topology.analyze(faces);
+    std::optional<double> occurrenceScale;
+    if (occurrence.bim && subs_.bimManager) {
+      occurrenceScale = subs_.bimManager->modelMetersPerRendererUnit();
+    } else if (subs_.sceneManager) {
+      const auto* node = sceneGraph_.getNode(occurrence.index);
+      const auto& source = std::as_const(*subs_.sceneManager).animationSource();
+      const bool authoredOwner = node && node->sourceNodeIndex >= 0 &&
+          static_cast<size_t>(node->sourceNodeIndex) < source.nodes.size() &&
+          source.nodes[node->sourceNodeIndex].mesh >= 0;
+      if (node && (node->sourceMeshIndex >= 0 || authoredOwner))
+        occurrenceScale = gltfMeasurementScale();
+    }
+    if (report.selectedFaces > 0)
+      selectedUnits.push_back({true, occurrenceScale});
     summary.faces += report.selectedFaces;
     summary.connectedComponents += report.selectedComponents;
     summary.openComponents += report.selectedOpenComponents;
@@ -5688,6 +5716,11 @@ void RendererFrontend::refreshSurfaceSelectionPresentation() {
     summary.boundaryLoops += report.boundaryLoops;
     summary.boundaryEdges += report.boundaryEdges.size();
     summary.nonManifoldEdges += report.nonManifoldEdges.size();
+    summary.surfaceAreaWorld += report.surfaceArea;
+    for (size_t axis = 0; axis < report.projectedAreas.size(); ++axis)
+      summary.projectedAreasWorld[axis] += report.projectedAreas[axis];
+    summary.boundaryLoopLengthsWorld.insert(summary.boundaryLoopLengthsWorld.end(),
+        report.boundaryLoopLengths.begin(), report.boundaryLoopLengths.end());
     uint32_t visibilityNode = occurrence.index;
     if (!occurrence.bim) {
       const auto* node = sceneGraph_.getNode(occurrence.index);
@@ -5695,7 +5728,7 @@ void RendererFrontend::refreshSurfaceSelectionPresentation() {
         visibilityNode = node->meshOwnerGraphNode;
     }
     const bool visible = occurrence.bim
-        ? bimObjectVisibleByLayer(occurrence.index) && subs_.bimManager->objectMatchesFilter(occurrence.index, filter)
+        ? visibleBimOccurrences.contains(occurrence.index)
         : sceneGraph_.isNodeEffectivelyVisibleWithoutIsolation(visibilityNode) &&
               (sceneGraph_.isNodeInIsolatedSubtree(visibilityNode) ||
                std::ranges::find(isolationAncestors, visibilityNode) != isolationAncestors.end());
@@ -5706,7 +5739,8 @@ void RendererFrontend::refreshSurfaceSelectionPresentation() {
     state.nonManifoldEdges.insert(state.nonManifoldEdges.end(), report.nonManifoldEdges.begin(), report.nonManifoldEdges.end());
   }
   std::erase_if(state.topologies, [&](const auto& entry) { return !selected.contains(entry.first); });
-  subs_.guiManager->setSurfaceSelectionSummary(summary);
+  summary.measurementScale = ResolveMeasurementScale(selectedUnits, std::nullopt, std::nullopt);
+  subs_.guiManager->setSurfaceSelectionSummary(std::move(summary));
   state.presentationDirty = false;
 }
 

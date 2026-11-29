@@ -42,6 +42,7 @@
 #include "Container/renderer/bim/BimServiceRouteOverlay.h"
 #include "Container/renderer/bim/BimSunHours.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/MeasurementPlanarArea.h"
 #include "Container/renderer/bim/MeasurementRegionSelection.h"
 #include "Container/renderer/bim/MeasurementSurfaceSelection.h"
 #include "Container/renderer/bim/MeasurementSurfaceTopology.h"
@@ -181,6 +182,10 @@ struct SurfaceSelectionSummary {
   size_t nonManifoldEdges{};
   size_t occurrences{};
   bool canUndo{false};
+  double surfaceAreaWorld{};
+  std::array<double, 3> projectedAreasWorld{};
+  std::vector<double> boundaryLoopLengthsWorld;
+  container::renderer::MeasurementScale measurementScale{};
 };
 
 enum class TransformSpace : uint32_t {
@@ -1631,7 +1636,9 @@ private:
   void drawRendererDiagnosticsTiming();
   void drawRendererDiagnosticsPasses();
   void drawRendererDiagnosticsAssets();
-  enum class MeasurementMode { TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, SurfaceSelection };
+  enum class MeasurementMode {
+    TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, SurfaceSelection, PlanarArea
+  };
   struct MeasurementAnchor;
   using MeasurementResult = std::variant<container::renderer::ViewportRulerDistance,
                                          container::renderer::ViewportMeasurementAngle>;
@@ -1639,6 +1646,19 @@ private:
   void editSavedMeasurement(size_t index);
   void drawMeasurementAnchors();
   void drawSurfaceSelectionControls(bool active);
+  void drawSurfaceAreaValues();
+  void drawPlanarAreaControls(bool active);
+  void drawPlanarAreaOverlay(const GuiPanelBounds &clipBounds,
+                             const glm::dmat4 &viewProjection, bool active) const;
+  void drawMeasurementSnapControls(MeasurementMode mode);
+  void drawMeasurementDisplayUnits();
+  void rememberPlanarAreaEdit();
+  void resetPlanarVertexSelection();
+  bool closePlanarAreaLoop();
+  bool setPlanarAreaVertex(MeasurementAnchor anchor,
+                           std::optional<size_t> replacement = std::nullopt);
+  [[nodiscard]] const container::renderer::PlanarAreaResult *planarAreaResult() const;
+  [[nodiscard]] container::renderer::MeasurementScale planarAreaScale() const;
   void drawMeasurementResults();
   [[nodiscard]] MeasurementMode measurementDraftMode() const;
   [[nodiscard]] static bool isAngleMeasurement(MeasurementMode mode);
@@ -1678,6 +1698,18 @@ private:
   struct MeasurementAnchor {
     MeasurementCandidate point{};
     bool fromGeometry{false};
+  };
+
+  struct PlanarMeasurementLoop {
+    std::vector<MeasurementAnchor> vertices;
+    bool closed{};
+  };
+
+  struct PlanarMeasurementOutline {
+    std::vector<PlanarMeasurementLoop> loops{1};
+    size_t activeLoop{};
+    container::renderer::MeasurementAreaPlane plane{
+        container::renderer::MeasurementAreaPlane::AsDrawn};
   };
 
   struct SavedMeasurement {
@@ -2027,6 +2059,15 @@ private:
   SurfaceSelectionControls surfaceSelectionControls_{};
   SurfaceSelectionSummary surfaceSelectionSummary_{};
   std::optional<SurfaceSelectionAction> surfaceSelectionAction_{};
+  container::renderer::MeasurementAreaPlane surfaceProjection_{
+      container::renderer::MeasurementAreaPlane::AsDrawn};
+  PlanarMeasurementOutline planarOutline_{};
+  std::vector<PlanarMeasurementOutline> planarHistory_;
+  std::optional<size_t> planarSelectedVertex_{};
+  std::optional<size_t> planarMovingVertex_{};
+  glm::dvec3 planarNumericAppend_{0.0};
+  glm::dvec3 planarNumericEdit_{0.0};
+  mutable std::optional<container::renderer::PlanarAreaResult> planarResult_{};
   container::renderer::MeasurementDisplayUnit measurementDisplayUnit_{
       container::renderer::MeasurementDisplayUnit::Meters};
   std::vector<MeasurementAnchor> measurementPoints_{};

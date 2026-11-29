@@ -9,6 +9,7 @@
 #include <Container/renderer/bim/BimMeasurementSnapping.h>
 #include <Container/renderer/bim/MeasurementRegionSelection.h>
 #include <Container/renderer/bim/MeasurementSurfaceTopology.h>
+#include <Container/renderer/bim/ViewportMeasurementUnits.h>
 #include <Container/renderer/scene/SceneController.h>
 #include <Container/renderer/scene/ScenePrimitives.h>
 #include <glm/gtc/matrix_transform.hpp>
@@ -21,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -462,12 +464,19 @@ TEST_F(SceneControllerGenerationGpu, SurfaceSelectionKeepsInstancedMaterialPrimi
     EXPECT_EQ(patch.selectedOpenComponents, 1u);
     EXPECT_EQ(patch.sourceClosedComponents, 1u);
     EXPECT_EQ(patch.boundaryLoops, 1u);
+    const double lengthScale = 1.0 / manager->importScale();
+    const double areaScale = lengthScale * lengthScale;
+    EXPECT_NEAR(patch.surfaceArea * areaScale, 0.5, 1e-6);
+    ASSERT_EQ(patch.boundaryLoopLengths.size(), 1u);
+    const double facePerimeter = instanceIndex == 0 ? 2.0 + std::sqrt(2.0) : 2.5 + std::sqrt(4.25);
+    EXPECT_NEAR(patch.boundaryLoopLengths.front() * lengthScale, facePerimeter, 1e-6);
     const auto shell = topology.pick(face.firstIndex, MeasurementSurfacePickMode::Shell,
                                      MeasurementSurfaceFilter::ClosedOnly, 30.0);
     ASSERT_EQ(shell.size(), 4u);
     const auto closed = topology.analyze(shell);
     EXPECT_EQ(closed.selectedClosedComponents, 1u);
     EXPECT_TRUE(closed.boundaryEdges.empty());
+    EXPECT_NEAR(closed.surfaceArea * areaScale, instanceIndex == 0 ? 1.5 + std::sqrt(3.0) / 2.0 : 4.0, 1e-6);
   }
   EXPECT_NE(occurrences[0], occurrences[1]);
 }
@@ -1003,6 +1012,11 @@ TEST_F(SceneControllerGenerationGpu, BimSurfaceSelectionUsesInstalledIfcFaceIdsA
   const auto frameTriangles = bim.measurementSurfaceTriangles(frame);
   ASSERT_EQ(boxTriangles.size(), 12u);
   ASSERT_EQ(frameTriangles.size(), 8u);
+  const auto lengthScale = bim.modelMetersPerRendererUnit();
+  ASSERT_TRUE(lengthScale);
+  // The IFC provider stores the applied import scale in single precision.
+  EXPECT_NEAR(*lengthScale, 0.5, 1e-7);
+  const double areaScale = *lengthScale * *lengthScale;
 
   const auto verifyPick = [&](glm::vec3 target, uint32_t occurrence,
                               const std::vector<MeasurementSurfaceTriangle> &triangles,
@@ -1030,6 +1044,20 @@ TEST_F(SceneControllerGenerationGpu, BimSurfaceSelectionUsesInstalledIfcFaceIdsA
     EXPECT_EQ(report.boundaryLoops, boundaryLoops);
     EXPECT_EQ(report.sourceClosedComponents, boundaryLoops == 0 ? 1u : 0u);
     EXPECT_EQ(report.sourceOpenComponents, boundaryLoops == 0 ? 0u : 1u);
+    const auto centimeters = GetMeasurementAreaDisplayUnits(MeasurementDisplayUnit::Centimeters, true);
+    if (boundaryLoops == 0) {
+      EXPECT_TRUE(report.boundaryLoopLengths.empty());
+      EXPECT_NEAR(report.surfaceArea * areaScale, 7.0, 1e-6);
+      EXPECT_NEAR(report.surfaceArea * areaScale * centimeters.multiplier, 70000.0, 1e-4);
+      EXPECT_NEAR(report.projectedAreas[1] * areaScale, 4.0, 1e-6);
+    } else {
+      auto loops = report.boundaryLoopLengths;
+      ASSERT_EQ(loops.size(), 2u);
+      std::ranges::sort(loops);
+      EXPECT_NEAR(loops[0] * *lengthScale, 8.0, 1e-6);
+      EXPECT_NEAR(loops[1] * *lengthScale, 16.0, 1e-6);
+      EXPECT_NEAR(report.surfaceArea * areaScale, 12.0, 1e-6);
+    }
   };
 
   uint32_t firstBoxDraw = UINT32_MAX, secondBoxDraw = UINT32_MAX, frameHitDraw = UINT32_MAX;
@@ -1042,7 +1070,9 @@ TEST_F(SceneControllerGenerationGpu, BimSurfaceSelectionUsesInstalledIfcFaceIdsA
   ASSERT_NE(firstBoxDraw, UINT32_MAX);
   ASSERT_NE(secondBoxDraw, UINT32_MAX);
   auto layerVisibility = std::make_shared<std::vector<uint8_t>>(bim.objectData().size(), 1);
-  (*layerVisibility)[secondBoxDraw] = 0;
+  // The other material row keeps the selected occurrence visible when the
+  // raw row used as its canonical identity is hidden.
+  (*layerVisibility)[box] = 0;
   (*layerVisibility)[frameDraw] = 0;
   BimDrawFilter regionFilter;
   regionFilter.componentVisibility = layerVisibility;

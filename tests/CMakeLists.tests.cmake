@@ -3041,6 +3041,11 @@ add_custom_test(measurement_region_selection_tests
     VulkanSceneRenderer_bim_ui_support
 )
 
+add_custom_test(measurement_planar_area_tests
+    ${TEST_RENDERER_BIM_DIR}/measurement_planar_area_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_bim_ui_support
+)
+
 add_custom_test(bim_schedule_extractor_tests
     ${TEST_RENDERER_BIM_DIR}/bim_schedule_extractor_tests.cpp  ""  ${TEST_RESULTS_DIR}
     Dep_Math

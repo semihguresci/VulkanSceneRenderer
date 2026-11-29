@@ -34,6 +34,7 @@ add_library(VulkanSceneRenderer_bim_ui_support
     renderer/bim/BimMeasurementSnapping.cpp
     renderer/bim/BimModelCompare.cpp
     renderer/bim/BimSunHours.cpp
+    renderer/bim/MeasurementPlanarArea.cpp
     renderer/bim/MeasurementRegionBoxGizmo.cpp
     renderer/bim/MeasurementRegionSelection.cpp
     renderer/bim/MeasurementSurfaceTopology.cpp
@@ -47,6 +48,7 @@ target_include_directories(VulkanSceneRenderer_bim_ui_support PUBLIC
 )
 target_link_libraries(VulkanSceneRenderer_bim_ui_support PUBLIC
     Dep_Math
+    PRIVATE earcut_hpp::earcut_hpp
 )
 
 # CPU light intents and selected receipts are shared by UI and renderer.
