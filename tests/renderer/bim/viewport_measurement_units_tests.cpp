@@ -211,5 +211,24 @@ TEST(ViewportMeasurementUnits, AreaDisplayAppliesTheSquareOfTheLengthConversion)
   EXPECT_DOUBLE_EQ(rendererArea * unknown.multiplier, 24.0);
 }
 
+TEST(ViewportMeasurementUnits, MaterialVolumeAppliesTheCubeOfTheLengthConversion) {
+  constexpr double rendererVolume = 192.0;
+  constexpr double metersPerRendererUnit = 0.5;
+  constexpr double cubicMeters = rendererVolume * metersPerRendererUnit *
+                                 metersPerRendererUnit * metersPerRendererUnit;
+  const auto meters = GetMeasurementVolumeDisplayUnits(MeasurementDisplayUnit::Meters, true);
+  const auto centimeters = GetMeasurementVolumeDisplayUnits(MeasurementDisplayUnit::Centimeters, true);
+  const auto millimeters = GetMeasurementVolumeDisplayUnits(MeasurementDisplayUnit::Millimeters, true);
+  const auto unknown = GetMeasurementVolumeDisplayUnits(MeasurementDisplayUnit::Millimeters, false);
+  EXPECT_STREQ(meters.suffix, "m\xC2\xB3");
+  EXPECT_STREQ(centimeters.suffix, "cm\xC2\xB3");
+  EXPECT_STREQ(millimeters.suffix, "mm\xC2\xB3");
+  EXPECT_STREQ(unknown.suffix, "renderer units\xC2\xB3");
+  EXPECT_DOUBLE_EQ(cubicMeters * meters.multiplier, 24.0);
+  EXPECT_DOUBLE_EQ(cubicMeters * centimeters.multiplier, 24'000'000.0);
+  EXPECT_DOUBLE_EQ(cubicMeters * millimeters.multiplier, 24'000'000'000.0);
+  EXPECT_DOUBLE_EQ(rendererVolume * unknown.multiplier, 192.0);
+}
+
 } // namespace
 } // namespace container::renderer

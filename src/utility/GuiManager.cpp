@@ -5444,6 +5444,7 @@ using renderer::MeasurementAreaPlane;
 constexpr ImU32 kSurfaceSelectionFill = IM_COL32(58, 197, 211, 64);
 constexpr ImU32 kSurfaceBoundaryColor = IM_COL32(255, 180, 69, 255);
 constexpr ImU32 kSurfaceNonManifoldColor = IM_COL32(248, 80, 104, 255);
+constexpr ImU32 kSurfaceVolumeIssueColor = IM_COL32(237, 151, 255, 255);
 constexpr ImU32 kSurfaceHoverColor = IM_COL32(229, 242, 255, 255);
 
 constexpr std::array kMeasurementSnaps{
@@ -5490,16 +5491,27 @@ std::string MeasurementLengthLabel(double distance, renderer::MeasurementDisplay
   return label;
 }
 
-std::string MeasurementAreaLabel(double areaWorld, renderer::MeasurementDisplayUnit unit,
-                                 const renderer::MeasurementScale &scale) {
-  const auto units = renderer::GetMeasurementAreaDisplayUnits(unit, scale.metersPerRendererUnit.has_value());
-  const double factor = scale.metersPerRendererUnit.value_or(1.0);
-  const double value = areaWorld * factor * factor * units.multiplier;
+std::string MeasurementMagnitudeLabel(double magnitude, renderer::MeasurementDisplayUnits units) {
+  const double value = magnitude * units.multiplier;
   if (!std::isfinite(value))
     return "Unavailable";
   char label[96];
   std::snprintf(label, sizeof(label), "%.6g %s", value, units.suffix);
   return label;
+}
+
+std::string MeasurementAreaLabel(double areaWorld, renderer::MeasurementDisplayUnit unit,
+                                 const renderer::MeasurementScale &scale) {
+  const auto units = renderer::GetMeasurementAreaDisplayUnits(unit, scale.metersPerRendererUnit.has_value());
+  const double factor = scale.metersPerRendererUnit.value_or(1.0);
+  return MeasurementMagnitudeLabel(areaWorld * factor * factor, units);
+}
+
+std::string MeasurementVolumeLabel(double volumeWorld, renderer::MeasurementDisplayUnit unit,
+                                   const renderer::MeasurementScale &scale) {
+  const auto units = renderer::GetMeasurementVolumeDisplayUnits(unit, scale.metersPerRendererUnit.has_value());
+  const double factor = scale.metersPerRendererUnit.value_or(1.0);
+  return MeasurementMagnitudeLabel(volumeWorld * factor * factor * factor, units);
 }
 
 bool DrawMeasurementScaleDeclaration(renderer::MeasurementScale scale,
@@ -6067,14 +6079,9 @@ void GuiManager::drawSurfaceSelectionControls(bool active) {
     if (changed)
       setMeasurementRegionBox(box);
     const auto scale = renderer::ResolveMeasurementScale({}, measurementSceneScale_, declaredMeasurementScale_);
-    const auto dimensions = surfaceSelectionControls_.regionBox.dimensions * scale.metersPerRendererUnit.value_or(1.0);
+    const auto dimensions = surfaceSelectionControls_.regionBox.dimensions;
     const double volume = dimensions.x * dimensions.y * dimensions.z;
-    if (std::isfinite(volume)) {
-      const char *unit = scale.metersPerRendererUnit ? "m\u00b3" : "renderer units\u00b3";
-      ImGui::TextWrapped("Box volume  %.6g %s", volume, unit);
-    } else {
-      ImGui::TextDisabled("Box volume  Unavailable");
-    }
+    ImGui::TextWrapped("Selection box volume  %s", MeasurementVolumeLabel(volume, measurementDisplayUnit_, scale).c_str());
     if (active)
       ImGui::TextWrapped("Drag the center to move, squares to resize, or diamonds to rotate.");
     if (ImGui::Button("Select from box"))
@@ -6117,30 +6124,38 @@ void GuiManager::drawSurfaceSelectionControls(bool active) {
   ImGui::SeparatorText("Source shells");
   ImGui::TextWrapped("Open %zu  |  Closed %zu  |  Non-manifold %zu", summary.openSourceComponents,
                      summary.closedSourceComponents, summary.nonManifoldSourceComponents);
-  if (summary.faces != 0)
-    drawSurfaceAreaValues();
+  if (summary.faces != 0 || !summary.solids.empty()) {
+    const auto resolveScale = [&] {
+      auto scale = summary.measurementScale;
+      if (!scale.metersPerRendererUnit && declaredMeasurementScale_)
+        scale = {MeasurementUnitStatus::Declared, declaredMeasurementScale_};
+      return scale;
+    };
+    auto scale = resolveScale();
+    drawMeasurementDisplayUnits();
+    if (DrawMeasurementScaleDeclaration(scale, declaredMeasurementScale_, measurementScaleInput_))
+      scale = resolveScale();
+    if (summary.faces != 0)
+      drawSurfaceAreaValues(scale);
+    if (!summary.solids.empty())
+      drawSurfaceVolumeValues(scale);
+  }
   if (ImGui::CollapsingHeader("Surface selection rules")) {
     ImGui::TextWrapped("Connected patch follows shared edges within the crease angle. Connected shell follows the full source component.");
     ImGui::TextWrapped("Rectangle and lasso include faces crossing the region. A lasso is closed automatically and uses even-odd fill.");
     ImGui::TextWrapped("Exact seam copies can connect within the same source shell. Separate touching pieces and instances keep their identities.");
-    ImGui::TextWrapped("Gold edges outline the selected surface. Red edges mark non-manifold junctions touched by the selection. "
-                       "The highlight shows all selected faces, including faces behind other geometry.");
+    ImGui::TextWrapped("Gold edges outline the selected surface. Red edges mark non-manifold junctions. "
+                       "Magenta edges show other solid-volume defects where a location is available.");
+    ImGui::TextWrapped("The highlight shows all selected faces, including faces behind other geometry.");
+    ImGui::TextWrapped("Volume uses complete selected shells. Within an occurrence, nested shells alternate "
+                       "between material and cavities. Whole-occurrence selection includes the inner shells.");
+    ImGui::TextWrapped("Volume uses consistent outward winding for orientable shells, including mirrored instances.");
   }
 }
 
-void GuiManager::drawSurfaceAreaValues() {
+void GuiManager::drawSurfaceAreaValues(const renderer::MeasurementScale &scale) {
   const auto &summary = surfaceSelectionSummary_;
-  const auto resolveScale = [&] {
-    auto scale = summary.measurementScale;
-    if (!scale.metersPerRendererUnit && declaredMeasurementScale_)
-      scale = {MeasurementUnitStatus::Declared, declaredMeasurementScale_};
-    return scale;
-  };
-  auto scale = resolveScale();
   ImGui::SeparatorText("Area and boundaries");
-  drawMeasurementDisplayUnits();
-  if (DrawMeasurementScaleDeclaration(scale, declaredMeasurementScale_, measurementScaleInput_))
-    scale = resolveScale();
   ImGui::TextWrapped("True surface area  %s",
                      MeasurementAreaLabel(summary.surfaceAreaWorld, measurementDisplayUnit_, scale).c_str());
   int plane = static_cast<int>(surfaceProjection_);
@@ -6162,6 +6177,45 @@ void GuiManager::drawSurfaceAreaValues() {
                                                 measurementDisplayUnit_, scale.metersPerRendererUnit.has_value()).c_str());
     }
     ImGui::TreePop();
+  }
+}
+
+void GuiManager::drawSurfaceVolumeValues(const renderer::MeasurementScale &scale) {
+  ImGui::SeparatorText("Enclosed material volume");
+  const size_t matchedSeams = surfaceSelectionSummary_.volumeMatchedSeams;
+  if (matchedSeams > 0)
+    ImGui::TextWrapped("Volume matched %zu exact source %s.", matchedSeams, matchedSeams == 1 ? "seam" : "seams");
+  const auto &solids = surfaceSelectionSummary_.solids;
+  const auto validVolume = [](const SurfaceSolidVolumeSummary &solid) {
+    return solid.materialVolumeWorld && std::isfinite(*solid.materialVolumeWorld) &&
+           *solid.materialVolumeWorld > 0.0;
+  };
+  size_t validCount = 0;
+  double total = 0.0;
+  for (const auto &solid : solids) {
+    if (validVolume(solid)) {
+      total += *solid.materialVolumeWorld;
+      ++validCount;
+    }
+  }
+  if (validCount > 1) {
+    ImGui::TextWrapped("Sum of %zu solids  %s", validCount,
+                       MeasurementVolumeLabel(total, measurementDisplayUnit_, scale).c_str());
+    ImGui::TextWrapped("Overlapping solids count separately.");
+  }
+
+  for (const auto &solid : solids) {
+    const char *label = solid.label.empty() ? "Solid selection" : solid.label.c_str();
+    if (validVolume(solid)) {
+      ImGui::TextWrapped("%s  |  %s", label,
+                         MeasurementVolumeLabel(*solid.materialVolumeWorld, measurementDisplayUnit_, scale).c_str());
+      if (solid.cavityCount > 0)
+        ImGui::TextWrapped("%zu %s", solid.cavityCount, solid.cavityCount == 1 ? "cavity" : "cavities");
+    } else {
+      ImGui::TextWrapped("%s  |  Unavailable", label);
+      const char *reason = solid.diagnostic.empty() ? "Volume is unavailable for this selection." : solid.diagnostic.c_str();
+      ImGui::TextWrapped("%s", reason);
+    }
   }
 }
 
@@ -6706,7 +6760,8 @@ void GuiManager::drawSurfaceSelectionOverlay(
     std::span<const std::array<glm::dvec3, 3>> triangles,
     std::span<const std::array<glm::dvec3, 2>> boundaryEdges,
     std::span<const std::array<glm::dvec3, 2>> nonManifoldEdges,
-    const std::optional<std::array<glm::dvec3, 3>> &hover) const {
+    const std::optional<std::array<glm::dvec3, 3>> &hover,
+    std::span<const std::array<glm::dvec3, 2>> volumeOffendingEdges) const {
   if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() ||
       tool != ViewportTool::Measure || !measurementSelectsSurfaces() ||
       clipBounds.size.x <= 0.0f || clipBounds.size.y <= 0.0f)
@@ -6746,6 +6801,8 @@ void GuiManager::drawSurfaceSelectionOverlay(
     for (size_t i = 0; i < hover->size(); ++i)
       stroke((*hover)[i], (*hover)[(i + 1) % hover->size()], kSurfaceHoverColor, 1.75f);
   }
+  for (const auto &edge : volumeOffendingEdges)
+    stroke(edge[0], edge[1], kSurfaceVolumeIssueColor, 2.4f);
   for (const auto &edge : boundaryEdges)
     stroke(edge[0], edge[1], kSurfaceBoundaryColor, 2.1f);
   for (const auto &edge : nonManifoldEdges)

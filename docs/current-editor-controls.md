@@ -236,6 +236,31 @@ The same tolerance applies to edge contact. A self-crossing loop, a touching or
 nested hole, or a hole outside the outer boundary prevents an area result until
 the picks are edited.
 
+### Measure enclosed material volume
+
+In **Surface selection**, use **Shell** to pick a connected surface. To include
+all the shell boundaries of an occurrence, use a region with **Occurrences** as
+its target. **Enclosed material volume** lists each solid in cubic display units.
+**Volume (bounds)** in BIM inspection remains the product's bounding-box volume.
+**Selection box volume** describes the dimensions of the region tool.
+
+The calculation uses selected triangles after their world transforms, including
+nonuniform scale and reflection. It normalizes orientable winding before
+measuring. The volume check can join unique, exactly coincident, oppositely
+directed boundary edges within a selection, including edges split by hard
+normals or materials. The panel reports these seam matches. Open, non-manifold,
+degenerate and self-intersecting components show
+why a solid volume is unavailable. Their surface area remains available. Gold
+marks open boundaries, red marks non-manifold edges and magenta identifies
+other offending geometry where the calculation can locate it.
+
+Disjoint selected shells within one occurrence use an even-odd containment
+rule. An outer shell encloses material, its direct inner shells subtract cavities,
+and a solid within a cavity adds material again. Include the inner shell faces
+to subtract their voids. Touching or crossing shells and ambiguous containment
+are reported. Each occurrence is measured independently. The displayed sum
+adds individual solids, so overlapping occurrences contribute separately.
+
 For a linked asset, right-click a placement or a node inside it and choose
 **Make Editable**. This detaches its shared placement family in one history
 step alongside earlier scene edits. **Undo** restores the read-only links

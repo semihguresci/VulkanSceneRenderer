@@ -9,6 +9,7 @@
 #include <Container/renderer/bim/BimMeasurementSnapping.h>
 #include <Container/renderer/bim/MeasurementRegionSelection.h>
 #include <Container/renderer/bim/MeasurementSurfaceTopology.h>
+#include <Container/renderer/bim/MeasurementSolidVolume.h>
 #include <Container/renderer/bim/ViewportMeasurementUnits.h>
 #include <Container/renderer/scene/SceneController.h>
 #include <Container/renderer/scene/ScenePrimitives.h>
@@ -466,10 +467,15 @@ TEST_F(SceneControllerGenerationGpu, SurfaceSelectionKeepsInstancedMaterialPrimi
     EXPECT_EQ(patch.boundaryLoops, 1u);
     const double lengthScale = 1.0 / manager->importScale();
     const double areaScale = lengthScale * lengthScale;
+    const double volumeScale = areaScale * lengthScale;
     EXPECT_NEAR(patch.surfaceArea * areaScale, 0.5, 1e-6);
     ASSERT_EQ(patch.boundaryLoopLengths.size(), 1u);
     const double facePerimeter = instanceIndex == 0 ? 2.0 + std::sqrt(2.0) : 2.5 + std::sqrt(4.25);
     EXPECT_NEAR(patch.boundaryLoopLengths.front() * lengthScale, facePerimeter, 1e-6);
+    const auto openVolume = MeasureSelectedSolidVolume(topology, oneFace);
+    ASSERT_EQ(openVolume.entries.size(), 1u);
+    EXPECT_EQ(openVolume.entries.front().status, MeasurementSolidVolumeStatus::Open);
+    EXPECT_FALSE(openVolume.entries.front().materialVolumeWorld);
     const auto shell = topology.pick(face.firstIndex, MeasurementSurfacePickMode::Shell,
                                      MeasurementSurfaceFilter::ClosedOnly, 30.0);
     ASSERT_EQ(shell.size(), 4u);
@@ -477,6 +483,25 @@ TEST_F(SceneControllerGenerationGpu, SurfaceSelectionKeepsInstancedMaterialPrimi
     EXPECT_EQ(closed.selectedClosedComponents, 1u);
     EXPECT_TRUE(closed.boundaryEdges.empty());
     EXPECT_NEAR(closed.surfaceArea * areaScale, instanceIndex == 0 ? 1.5 + std::sqrt(3.0) / 2.0 : 4.0, 1e-6);
+    const auto volume = MeasureSelectedSolidVolume(topology, shell);
+    ASSERT_EQ(volume.entries.size(), 1u);
+    ASSERT_TRUE(volume.entries.front().materialVolumeWorld) << MeasurementSolidVolumeStatusText(volume.entries.front().status);
+    EXPECT_NEAR(*volume.entries.front().materialVolumeWorld * volumeScale,
+                instanceIndex == 0 ? 1.0 / 6.0 : 0.25, 1e-6);
+
+    auto splitNormals = triangles;
+    for (uint32_t index = 0; index < splitNormals.size(); ++index) {
+      splitNormals[index].vertexIds = {3u * index, 3u * index + 1u, 3u * index + 2u};
+    }
+    const MeasurementSurfaceTopology splitTopology(std::move(splitNormals));
+    EXPECT_EQ(splitTopology.analyze(shell).selectedOpenComponents, 4u);
+    const auto splitVolume = MeasureSelectedSolidVolume(splitTopology, shell);
+    EXPECT_EQ(splitVolume.matchedSeams, 6u);
+    ASSERT_EQ(splitVolume.entries.size(), 1u);
+    ASSERT_TRUE(splitVolume.entries.front().materialVolumeWorld)
+        << MeasurementSolidVolumeStatusText(splitVolume.entries.front().status);
+    EXPECT_NEAR(*splitVolume.entries.front().materialVolumeWorld,
+                *volume.entries.front().materialVolumeWorld, 1e-6);
   }
   EXPECT_NE(occurrences[0], occurrences[1]);
 }
@@ -1017,6 +1042,7 @@ TEST_F(SceneControllerGenerationGpu, BimSurfaceSelectionUsesInstalledIfcFaceIdsA
   // The IFC provider stores the applied import scale in single precision.
   EXPECT_NEAR(*lengthScale, 0.5, 1e-7);
   const double areaScale = *lengthScale * *lengthScale;
+  const double volumeScale = areaScale * *lengthScale;
 
   const auto verifyPick = [&](glm::vec3 target, uint32_t occurrence,
                               const std::vector<MeasurementSurfaceTriangle> &triangles,
@@ -1045,11 +1071,15 @@ TEST_F(SceneControllerGenerationGpu, BimSurfaceSelectionUsesInstalledIfcFaceIdsA
     EXPECT_EQ(report.sourceClosedComponents, boundaryLoops == 0 ? 1u : 0u);
     EXPECT_EQ(report.sourceOpenComponents, boundaryLoops == 0 ? 0u : 1u);
     const auto centimeters = GetMeasurementAreaDisplayUnits(MeasurementDisplayUnit::Centimeters, true);
+    const auto volume = MeasureSelectedSolidVolume(topology, shell);
+    ASSERT_EQ(volume.entries.size(), 1u);
     if (boundaryLoops == 0) {
       EXPECT_TRUE(report.boundaryLoopLengths.empty());
       EXPECT_NEAR(report.surfaceArea * areaScale, 7.0, 1e-6);
       EXPECT_NEAR(report.surfaceArea * areaScale * centimeters.multiplier, 70000.0, 1e-4);
       EXPECT_NEAR(report.projectedAreas[1] * areaScale, 4.0, 1e-6);
+      ASSERT_TRUE(volume.entries.front().materialVolumeWorld) << MeasurementSolidVolumeStatusText(volume.entries.front().status);
+      EXPECT_NEAR(*volume.entries.front().materialVolumeWorld * volumeScale, 1.0, 1e-6);
     } else {
       auto loops = report.boundaryLoopLengths;
       ASSERT_EQ(loops.size(), 2u);
@@ -1057,6 +1087,8 @@ TEST_F(SceneControllerGenerationGpu, BimSurfaceSelectionUsesInstalledIfcFaceIdsA
       EXPECT_NEAR(loops[0] * *lengthScale, 8.0, 1e-6);
       EXPECT_NEAR(loops[1] * *lengthScale, 16.0, 1e-6);
       EXPECT_NEAR(report.surfaceArea * areaScale, 12.0, 1e-6);
+      EXPECT_EQ(volume.entries.front().status, MeasurementSolidVolumeStatus::Open);
+      EXPECT_FALSE(volume.entries.front().materialVolumeWorld);
     }
   };
 

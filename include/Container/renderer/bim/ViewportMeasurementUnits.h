@@ -64,5 +64,7 @@ struct MeasurementDisplayUnits {
     MeasurementDisplayUnit unit, bool hasPhysicalScale);
 [[nodiscard]] MeasurementDisplayUnits GetMeasurementAreaDisplayUnits(
     MeasurementDisplayUnit unit, bool hasPhysicalScale);
+[[nodiscard]] MeasurementDisplayUnits GetMeasurementVolumeDisplayUnits(
+    MeasurementDisplayUnit unit, bool hasPhysicalScale);
 
 } // namespace container::renderer

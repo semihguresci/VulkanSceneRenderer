@@ -1,4 +1,5 @@
 #include "Container/renderer/bim/BimHardClash.h"
+#include "Container/renderer/bim/BimSolidBounds.h"
 
 #include <glm/geometric.hpp>
 #include <manifold/manifold.h>
@@ -12,7 +13,6 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
-#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <tuple>
@@ -25,22 +25,7 @@ namespace {
 constexpr uint8_t kGroups = kBimHardClashGroupA | kBimHardClashGroupB;
 using ObjectPair = std::array<uint32_t, 2>;
 
-struct Bounds {
-  glm::dvec3 min{std::numeric_limits<double>::infinity()};
-  glm::dvec3 max{-std::numeric_limits<double>::infinity()};
-
-  void Include(const glm::dvec3& point) {
-    for (int axis = 0; axis < 3; ++axis) {
-      min[axis] = std::min(min[axis], point[axis]);
-      max[axis] = std::max(max[axis], point[axis]);
-    }
-  }
-
-  [[nodiscard]] glm::dvec3 Center() const {
-    return {std::midpoint(min.x, max.x), std::midpoint(min.y, max.y),
-            std::midpoint(min.z, max.z)};
-  }
-};
+using Bounds = detail::BimSolidBounds;
 
 struct Solid {
   uint32_t objectIndex;
@@ -98,11 +83,6 @@ struct PositionHash {
 
 bool IsFinite(const glm::dvec3& point) {
   return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
-}
-
-bool HasPositiveExtent(const Bounds& bounds) {
-  return bounds.min.x < bounds.max.x && bounds.min.y < bounds.max.y &&
-         bounds.min.z < bounds.max.z;
 }
 
 Bounds Overlap(const Bounds& first, const Bounds& second) {
@@ -163,7 +143,7 @@ std::string BuildSolid(const BimHardClashElement& element, std::stop_token stop,
     }
   }
 
-  if (!HasPositiveExtent(solid.bounds)) {
+  if (!solid.bounds.HasPositiveExtent()) {
     return "Geometry has no three-dimensional bounds";
   }
   solid.origin = solid.bounds.Center();
@@ -326,7 +306,7 @@ BimHardClashResult FindBimHardClashes(std::span<const BimHardClashElement> eleme
       }
       ++candidates;
       const auto overlap = Overlap(first.bounds, second.bounds);
-      if (!HasPositiveExtent(overlap)) {
+      if (!overlap.HasPositiveExtent()) {
         continue;
       }
       if (booleans == limits.maxBooleanPairs) {
