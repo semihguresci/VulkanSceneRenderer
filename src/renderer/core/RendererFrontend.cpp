@@ -62,6 +62,8 @@
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
 #include "Container/renderer/bim/MeasurementRegionBoxGizmo.h"
+#include "Container/renderer/bim/MeasurementRegionClip.h"
+#include "Container/renderer/bim/MeasurementRegionVolume.h"
 #include "Container/renderer/bim/MeasurementSurfaceSelection.h"
 #include "Container/renderer/bim/MeasurementSurfaceTopology.h"
 #include "Container/renderer/bim/MeasurementSolidVolume.h"
@@ -203,6 +205,10 @@ struct RendererFrontend::SurfaceSelectionState {
     std::vector<glm::dvec2> path;
     std::optional<MeasurementRegionBoxDrag> box;
   };
+  struct BoxPreview {
+    std::vector<std::array<glm::dvec3, 3>> sourceTriangles;
+    std::vector<std::array<glm::dvec3, 3>> solidBoundary;
+  };
   MeasurementSurfaceSelection selection;
   std::map<Occurrence, OccurrenceTopology> topologies;
   std::optional<std::array<uint64_t, 3>> sourceRevisions;
@@ -214,7 +220,18 @@ struct RendererFrontend::SurfaceSelectionState {
   std::vector<std::array<glm::dvec3, 2>> boundaryEdges;
   std::vector<std::array<glm::dvec3, 2>> nonManifoldEdges;
   std::vector<std::array<glm::dvec3, 2>> volumeOffendingEdges;
+  std::map<Occurrence, BoxPreview> boxPreviews;
+  std::vector<std::array<glm::dvec3, 3>> clippedSourceTriangles;
+  std::vector<std::array<glm::dvec3, 3>> clippedSolidBoundary;
   bool presentationDirty{true};
+
+  void selectionChanged(container::ui::GuiManager* gui) {
+    presentationDirty = true;
+    boxPreviews.clear();
+    clippedSourceTriangles.clear();
+    clippedSolidBoundary.clear();
+    if (gui) gui->invalidateMeasurementBoxResult();
+  }
 
   OccurrenceTopology& topology(Occurrence occurrence,
       const SceneController* scene, const BimManager* bim) {
@@ -5435,8 +5452,10 @@ void RendererFrontend::synchronizeSurfaceSelection() {
   const std::array sourceRevisions{sceneGraph_.identity(),
       subs_.sceneManager ? subs_.sceneManager->geometryRevision() : uint64_t{0},
       bim ? bim->geometryRevision() : uint64_t{0}};
-  if (state.sourceRevisions && *state.sourceRevisions != sourceRevisions)
+  if (state.sourceRevisions && *state.sourceRevisions != sourceRevisions) {
+    state.selectionChanged(subs_.guiManager.get());
     state = SurfaceSelectionState{};
+  }
   state.sourceRevisions = sourceRevisions;
 
   const std::array placementRevisions{sceneGraph_.revision(),
@@ -5447,7 +5466,7 @@ void RendererFrontend::synchronizeSurfaceSelection() {
     state.placementRevisions = placementRevisions;
     state.topologies.clear();
     state.hover.reset();
-    state.presentationDirty = true;
+    state.selectionChanged(subs_.guiManager.get());
   }
 }
 
@@ -5472,11 +5491,15 @@ void RendererFrontend::selectMeasurementSurface(bool bim, uint32_t nodeOrObject,
     return;
   }
   if (state.selection.apply(occurrence, std::move(picked), controls.operation))
-    state.presentationDirty = true;
+    state.selectionChanged(&gui);
 }
 
 void RendererFrontend::editMeasurementSurfaceSelection(container::ui::SurfaceSelectionAction action) {
   using Action = container::ui::SurfaceSelectionAction;
+  if (action == Action::MeasureBox) {
+    measureSelectionInBox();
+    return;
+  }
   if (action == Action::ApplyBox || action == Action::FitBox) {
     editMeasurementRegionBox(action);
     return;
@@ -5485,11 +5508,11 @@ void RendererFrontend::editMeasurementSurfaceSelection(container::ui::SurfaceSel
   synchronizeSurfaceSelection();
   auto& state = *surfaceSelection_;
   if (action == Action::Undo) {
-    if (state.selection.undo()) state.presentationDirty = true;
+    if (state.selection.undo()) state.selectionChanged(subs_.guiManager.get());
     return;
   }
   if (action == Action::Clear) {
-    if (state.selection.commit({})) state.presentationDirty = true;
+    if (state.selection.commit({})) state.selectionChanged(subs_.guiManager.get());
     return;
   }
   const double crease = subs_.guiManager->surfaceSelectionControls().creaseDegrees;
@@ -5506,7 +5529,7 @@ void RendererFrontend::editMeasurementSurfaceSelection(container::ui::SurfaceSel
       entry->second = std::make_shared<const MeasurementSurfaceSelection::FaceIds>(std::move(edited));
     ++entry;
   }
-  if (state.selection.commit(std::move(next))) state.presentationDirty = true;
+  if (state.selection.commit(std::move(next))) state.selectionChanged(subs_.guiManager.get());
 }
 
 std::vector<MeasurementRegionFace> RendererFrontend::measurementRegionFaces() const {
@@ -5664,13 +5687,147 @@ void RendererFrontend::editMeasurementRegionBox(container::ui::SurfaceSelectionA
                                .dimensions = glm::max(span, glm::dvec3(thickness))});
 }
 
+void RendererFrontend::measureSelectionInBox() {
+  if (!subs_.guiManager || !subs_.guiManager->measurementSelectsSurfaces()) return;
+  auto& gui = *subs_.guiManager;
+  const auto controls = gui.surfaceSelectionControls();
+  if (controls.regionMode != MeasurementRegionMode::Box) return;
+  synchronizeSurfaceSelection();
+
+  using ResultState = container::ui::MeasurementBoxResultState;
+  container::ui::MeasurementBoxSummary summary;
+  if (surfaceSelection_) {
+    surfaceSelection_->boxPreviews.clear();
+    surfaceSelection_->clippedSourceTriangles.clear();
+    surfaceSelection_->clippedSolidBoundary.clear();
+  }
+  const auto frame = MakeMeasurementRegionClipFrame(controls.regionBox);
+  if (!frame || !surfaceSelection_ || surfaceSelection_->selection.selected().empty()) {
+    summary.state = ResultState::Invalid;
+    summary.diagnostic = frame ? "Select source faces or shells before measuring inside the box."
+                               : "The measurement box needs finite coordinates and positive dimensions.";
+    gui.setMeasurementBoxResult(std::move(summary));
+    return;
+  }
+
+  constexpr size_t previewLimit = 8192;
+  auto& state = *surfaceSelection_;
+  summary.boundaryToleranceWorld = std::max({frame->boundaryTolerance.x, frame->boundaryTolerance.y,
+                                             frame->boundaryTolerance.z});
+  std::vector<MeasurementPointUnits> selectedUnits;
+  selectedUnits.reserve(state.selection.selected().size());
+  size_t availableFaces = 0;
+  size_t unavailableFaces = 0;
+  size_t sourcePreviewCount = 0;
+  size_t solidPreviewCount = 0;
+  bool positiveVolume = false;
+  bool unsupportedVolumeRegion = false;
+  for (const auto& [occurrence, selectedFaces] : state.selection.selected()) {
+    const auto& topology = state.topology(occurrence, subs_.sceneController.get(), subs_.bimManager.get()).surface;
+    std::vector<std::array<glm::dvec3, 3>> faces;
+    faces.reserve(selectedFaces->size());
+    for (const uint32_t id : *selectedFaces) {
+      if (const auto* triangle = topology.triangle(id)) faces.push_back(triangle->worldPositions);
+    }
+    if (!faces.empty())
+      selectedUnits.push_back({true, measurementOccurrenceScale(occurrence.bim, occurrence.index)});
+
+    auto clipped = ClipMeasurementRegionSurface(faces, *frame, previewLimit - sourcePreviewCount);
+    unavailableFaces += selectedFaces->size() - faces.size() + clipped.invalidFaceCount;
+    availableFaces += faces.size() - clipped.invalidFaceCount;
+    summary.clippedFaceCount += clipped.clippedFaceCount;
+    summary.clippedSurfaceAreaWorld += clipped.area;
+    summary.previewTruncated |= clipped.previewTruncated;
+    sourcePreviewCount += clipped.previewTriangles.size();
+
+    const auto validated = ValidateSelectedSolidVolume(topology, *selectedFaces);
+    auto volume = MeasureRegionMaterialVolume(validated, controls.regionBox, previewLimit - solidPreviewCount);
+    unsupportedVolumeRegion |= !volume.validRegion;
+    summary.boundaryToleranceWorld = std::max({summary.boundaryToleranceWorld,
+        volume.boundaryTolerance.x, volume.boundaryTolerance.y, volume.boundaryTolerance.z});
+    summary.previewTruncated |= volume.previewTruncated;
+    solidPreviewCount += volume.clippedBoundaryTriangles.size();
+    if (!clipped.previewTriangles.empty() || !volume.clippedBoundaryTriangles.empty()) {
+      state.boxPreviews.emplace(occurrence, SurfaceSelectionState::BoxPreview{
+          std::move(clipped.previewTriangles), std::move(volume.clippedBoundaryTriangles)});
+    }
+    if (volume.entries.empty()) continue;
+
+    const std::string label = measurementOccurrenceLabel(occurrence.bim, occurrence.index);
+    for (size_t index = 0; index < volume.entries.size(); ++index) {
+      const auto& entry = volume.entries[index];
+      container::ui::SurfaceSolidVolumeSummary row{
+          .label = label, .materialVolumeWorld = entry.materialVolumeWorld, .cavityCount = entry.cavityCount};
+      if (volume.entries.size() > 1)
+        row.label += " · Component " + std::to_string(index + 1);
+      if (entry.materialVolumeWorld) {
+        positiveVolume |= *entry.materialVolumeWorld > 0.0;
+      } else {
+        row.diagnostic = entry.status == MeasurementRegionVolumeStatus::InvalidSource
+            ? MeasurementSolidVolumeStatusText(entry.sourceStatus)
+            : MeasurementRegionVolumeStatusText(entry.status);
+      }
+      summary.solids.push_back(std::move(row));
+    }
+  }
+
+  summary.measurementScale = ResolveMeasurementScale(selectedUnits, std::nullopt, std::nullopt);
+  if (availableFaces == 0 && !positiveVolume) {
+    summary.state = ResultState::Invalid;
+    summary.diagnostic = "The selected source faces are unavailable for this box measurement.";
+  } else {
+    if (summary.clippedFaceCount == 0 && !positiveVolume)
+      summary.state = ResultState::Empty;
+    if (!std::isfinite(summary.clippedSurfaceAreaWorld))
+      summary.diagnostic = "The clipped surface area exceeds the numeric range.";
+    else if (unavailableFaces > 0)
+      summary.diagnostic = "Some selected source faces were unavailable. The area covers the measurable faces.";
+  }
+  if (unsupportedVolumeRegion) {
+    if (!summary.diagnostic.empty()) summary.diagnostic += ' ';
+    summary.diagnostic += "The box is outside the supported numeric range for solid intersections.";
+  }
+  state.presentationDirty = true;
+  gui.setMeasurementBoxResult(std::move(summary));
+}
+
 void RendererFrontend::applyMeasurementRegionHits(MeasurementRegionHits hits, MeasurementSurfaceOperation operation) {
   if (!surfaceSelection_) surfaceSelection_ = std::make_unique<SurfaceSelectionState>();
   synchronizeSurfaceSelection();
   auto& selection = *surfaceSelection_;
   const bool anyHits = !hits.empty();
-  if (selection.selection.apply(std::move(hits), operation)) selection.presentationDirty = true;
+  if (selection.selection.apply(std::move(hits), operation))
+    selection.selectionChanged(subs_.guiManager.get());
   subs_.guiManager->setStatusMessage(anyHits ? "Measurement region applied" : "No source faces in the measurement region");
+}
+
+std::string RendererFrontend::measurementOccurrenceLabel(bool bim, uint32_t index) const {
+  std::string label = bim ? "BIM occurrence " : "Scene occurrence ";
+  label += std::to_string(index);
+  std::string_view name;
+  if (bim && subs_.bimManager) {
+    if (const auto metadata = subs_.bimManager->metadataForObject(index))
+      name = metadata->displayName;
+  } else if (!bim) {
+    if (const auto* node = sceneGraph_.getNode(index)) {
+      const auto* owner = sceneGraph_.getNode(node->meshOwnerGraphNode);
+      name = owner && !owner->name.empty() ? owner->name : node->name;
+    }
+  }
+  return name.empty() ? label : std::string(name) + " · " + label;
+}
+
+std::optional<double> RendererFrontend::measurementOccurrenceScale(bool bim, uint32_t index) const {
+  if (bim)
+    return subs_.bimManager ? subs_.bimManager->modelMetersPerRendererUnit() : std::nullopt;
+  if (!subs_.sceneManager) return std::nullopt;
+  const auto* node = sceneGraph_.getNode(index);
+  if (!node) return std::nullopt;
+  const auto& nodes = std::as_const(*subs_.sceneManager).animationSource().nodes;
+  const bool authoredOwner = node->sourceNodeIndex >= 0 &&
+      static_cast<size_t>(node->sourceNodeIndex) < nodes.size() &&
+      nodes[node->sourceNodeIndex].mesh >= 0;
+  return node->sourceMeshIndex >= 0 || authoredOwner ? gltfMeasurementScale() : std::nullopt;
 }
 
 void RendererFrontend::refreshSurfaceSelectionPresentation() {
@@ -5687,6 +5844,8 @@ void RendererFrontend::refreshSurfaceSelectionPresentation() {
   state.boundaryEdges.clear();
   state.nonManifoldEdges.clear();
   state.volumeOffendingEdges.clear();
+  state.clippedSourceTriangles.clear();
+  state.clippedSolidBoundary.clear();
   const auto& selected = state.selection.selected();
   container::ui::SurfaceSelectionSummary summary{.occurrences = selected.size(),
                                                  .canUndo = state.selection.canUndo()};
@@ -5716,28 +5875,8 @@ void RendererFrontend::refreshSurfaceSelectionPresentation() {
     const auto& volume = occurrenceTopology.measureVolume(faceIds);
     summary.volumeMatchedSeams += volume.matchedSeams;
     const auto* node = occurrence.bim ? nullptr : sceneGraph_.getNode(occurrence.index);
-    std::optional<double> occurrenceScale;
-    std::string_view occurrenceName;
-    if (occurrence.bim && subs_.bimManager) {
-      occurrenceScale = subs_.bimManager->modelMetersPerRendererUnit();
-      if (const auto metadata = subs_.bimManager->metadataForObject(occurrence.index))
-        occurrenceName = metadata->displayName;
-    } else if (subs_.sceneManager) {
-      const auto& source = std::as_const(*subs_.sceneManager).animationSource();
-      const bool authoredOwner = node && node->sourceNodeIndex >= 0 &&
-          static_cast<size_t>(node->sourceNodeIndex) < source.nodes.size() &&
-          source.nodes[node->sourceNodeIndex].mesh >= 0;
-      if (node && (node->sourceMeshIndex >= 0 || authoredOwner))
-        occurrenceScale = gltfMeasurementScale();
-      if (node) {
-        const auto* owner = sceneGraph_.getNode(node->meshOwnerGraphNode);
-        occurrenceName = owner && !owner->name.empty() ? owner->name : node->name;
-      }
-    }
     if (!volume.entries.empty()) {
-      std::string label = occurrence.bim ? "BIM occurrence " : "Scene occurrence ";
-      label += std::to_string(occurrence.index);
-      if (!occurrenceName.empty()) label = std::string(occurrenceName) + " · " + label;
+      const std::string label = measurementOccurrenceLabel(occurrence.bim, occurrence.index);
       for (size_t index = 0; index < volume.entries.size(); ++index) {
         const auto& entry = volume.entries[index];
         container::ui::SurfaceSolidVolumeSummary row{
@@ -5751,7 +5890,7 @@ void RendererFrontend::refreshSurfaceSelectionPresentation() {
       }
     }
     if (report.selectedFaces > 0)
-      selectedUnits.push_back({true, occurrenceScale});
+      selectedUnits.push_back({true, measurementOccurrenceScale(occurrence.bim, occurrence.index)});
     summary.faces += report.selectedFaces;
     summary.connectedComponents += report.selectedComponents;
     summary.openComponents += report.selectedOpenComponents;
@@ -5777,6 +5916,11 @@ void RendererFrontend::refreshSurfaceSelectionPresentation() {
               (sceneGraph_.isNodeInIsolatedSubtree(visibilityNode) ||
                std::ranges::find(isolationAncestors, visibilityNode) != isolationAncestors.end());
     if (!visible) continue;
+    if (const auto preview = state.boxPreviews.find(occurrence); preview != state.boxPreviews.end()) {
+      const auto& [sourceTriangles, solidBoundary] = preview->second;
+      state.clippedSourceTriangles.insert(state.clippedSourceTriangles.end(), sourceTriangles.begin(), sourceTriangles.end());
+      state.clippedSolidBoundary.insert(state.clippedSolidBoundary.end(), solidBoundary.begin(), solidBoundary.end());
+    }
     for (const auto face : faces)
       if (const auto* triangle = topology.triangle(face)) state.triangles.push_back(triangle->worldPositions);
     state.boundaryEdges.insert(state.boundaryEdges.end(), report.boundaryEdges.begin(), report.boundaryEdges.end());
@@ -11166,8 +11310,11 @@ void RendererFrontend::presentSceneControls() {
   }
   const auto regionPath = surfaceSelection_ && surfaceSelection_->regionDrag
       ? std::span<const glm::dvec2>(surfaceSelection_->regionDrag->path) : std::span<const glm::dvec2>{};
+  using PreviewTriangles = std::span<const std::array<glm::dvec3, 3>>;
+  const auto clippedSource = surfaceSelection_ ? PreviewTriangles(surfaceSelection_->clippedSourceTriangles) : PreviewTriangles{};
+  const auto clippedSolid = surfaceSelection_ ? PreviewTriangles(surfaceSelection_->clippedSolidBoundary) : PreviewTriangles{};
   subs_.guiManager->drawMeasurementRegionOverlay(workspace.center, measurementViewProjection,
-      measurementTool, regionPath, glm::dvec2(measurementRegionExtent_));
+      measurementTool, regionPath, glm::dvec2(measurementRegionExtent_), clippedSource, clippedSolid);
   drawBimTwinReplay(workspace.replay);
   drawLiveRobotSensors(workspace.sensor);
   drawLiveRobotOverlay();

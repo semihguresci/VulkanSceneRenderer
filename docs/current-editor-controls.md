@@ -261,6 +261,31 @@ to subtract their voids. Touching or crossing shells and ambiguous containment
 are reported. Each occurrence is measured independently. The displayed sum
 adds individual solids, so overlapping occurrences contribute separately.
 
+### Measure quantities inside an oriented box
+
+Select the source faces or complete shells you want to measure. In **Surface
+selection**, choose the **3D box** region, position its center and adjust its
+angles and dimensions, then choose **Measure inside box**. **Select from box** remains
+the selection operation for faces or occurrences. The box gizmo shows its local
+X, Y and Z axes. The controls show the numeric bounds along those axes.
+
+Cyan preview triangles and **Surface area inside box** cover the parts of
+selected source faces inside the box. A selected open sheet can contribute
+surface area. **Material volume inside box** intersects each validated solid
+with the box, including its cavities. The violet preview shows the boundary of
+the resulting solid, including the cut faces on the box. A box completely
+inside a solid can have enclosed material volume and zero clipped source area.
+The readout uses the selected display units and adds independent solids
+individually when they overlap. BIM display filters control which selected
+occurrences appear in the preview. The quantities follow the selected geometry.
+
+Each box plane snaps points within `64 × double precision epsilon × local
+half-extent` to its boundary. The panel reports the maximum axis tolerance,
+including the Boolean solver's effective tolerance when used, and
+shows empty results, unavailable volume for invalid shells, and preview limits.
+Editing the box, the selection, or the source geometry marks the result stale.
+Choose **Measure inside box** again to update the quantities and previews.
+
 For a linked asset, right-click a placement or a node inside it and choose
 **Make Editable**. This detaches its shared placement family in one history
 step alongside earlier scene edits. **Undo** restores the read-only links

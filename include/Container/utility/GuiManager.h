@@ -153,7 +153,7 @@ struct MeasurementCandidate {
 };
 
 using SurfaceSelectionOperation = container::renderer::MeasurementSurfaceOperation;
-enum class SurfaceSelectionAction { Grow, Shrink, Clear, Undo, ApplyBox, FitBox };
+enum class SurfaceSelectionAction { Grow, Shrink, Clear, Undo, ApplyBox, FitBox, MeasureBox };
 
 struct SurfaceSelectionControls {
   container::renderer::MeasurementSurfacePickMode mode{
@@ -196,6 +196,19 @@ struct SurfaceSelectionSummary {
   container::renderer::MeasurementScale measurementScale{};
   std::vector<SurfaceSolidVolumeSummary> solids;
   size_t volumeMatchedSeams{};
+};
+
+enum class MeasurementBoxResultState { Ready, Empty, Invalid };
+
+struct MeasurementBoxSummary {
+  MeasurementBoxResultState state{MeasurementBoxResultState::Ready};
+  double clippedSurfaceAreaWorld{};
+  double boundaryToleranceWorld{};
+  size_t clippedFaceCount{};
+  bool previewTruncated{};
+  std::vector<SurfaceSolidVolumeSummary> solids;
+  container::renderer::MeasurementScale measurementScale{};
+  std::string diagnostic;
 };
 
 enum class TransformSpace : uint32_t {
@@ -1096,12 +1109,16 @@ public:
   [[nodiscard]] std::optional<SurfaceSelectionAction> consumeSurfaceSelectionAction();
   void setSurfaceSelectionSummary(SurfaceSelectionSummary summary);
   void setMeasurementRegionBox(container::renderer::MeasurementRegionBox box);
+  void setMeasurementBoxResult(MeasurementBoxSummary summary);
+  void invalidateMeasurementBoxResult();
   [[nodiscard]] glm::dvec4 measurementRegionFramebufferBounds(
       const GuiPanelBounds &clipBounds, glm::dvec2 framebufferExtent) const;
   void drawMeasurementRegionOverlay(const GuiPanelBounds &clipBounds,
                                     const glm::dmat4 &viewProjection, ViewportTool tool,
                                     std::span<const glm::dvec2> framebufferPath,
-                                    glm::dvec2 framebufferExtent) const;
+                                    glm::dvec2 framebufferExtent,
+                                    std::span<const std::array<glm::dvec3, 3>> clippedSourceTriangles = {},
+                                    std::span<const std::array<glm::dvec3, 3>> clippedSolidBoundary = {}) const;
   void drawSurfaceSelectionOverlay(
       const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection, ViewportTool tool,
       std::span<const std::array<glm::dvec3, 3>> triangles,
@@ -1663,6 +1680,11 @@ private:
   void drawSurfaceSelectionControls(bool active);
   void drawSurfaceAreaValues(const container::renderer::MeasurementScale &scale);
   void drawSurfaceVolumeValues(const container::renderer::MeasurementScale &scale);
+  void drawMeasurementSolidValues(std::span<const SurfaceSolidVolumeSummary> solids,
+                                  const container::renderer::MeasurementScale &scale,
+                                  bool insideBox = false);
+  void drawMeasurementBoxResult();
+  [[nodiscard]] bool showsMeasurementBoxPreview() const;
   void drawPlanarAreaControls(bool active);
   void drawPlanarAreaOverlay(const GuiPanelBounds &clipBounds,
                              const glm::dmat4 &viewProjection, bool active) const;
@@ -2080,6 +2102,8 @@ private:
   MeasurementMode measurementMode_{MeasurementMode::TwoPoint};
   SurfaceSelectionControls surfaceSelectionControls_{};
   SurfaceSelectionSummary surfaceSelectionSummary_{};
+  std::optional<MeasurementBoxSummary> measurementBoxSummary_{};
+  bool measurementBoxResultStale_{};
   std::optional<SurfaceSelectionAction> surfaceSelectionAction_{};
   container::renderer::MeasurementAreaPlane surfaceProjection_{
       container::renderer::MeasurementAreaPlane::AsDrawn};

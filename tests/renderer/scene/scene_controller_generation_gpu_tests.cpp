@@ -10,6 +10,8 @@
 #include <Container/renderer/bim/MeasurementRegionSelection.h>
 #include <Container/renderer/bim/MeasurementSurfaceTopology.h>
 #include <Container/renderer/bim/MeasurementSolidVolume.h>
+#include <Container/renderer/bim/MeasurementRegionClip.h>
+#include <Container/renderer/bim/MeasurementRegionVolume.h>
 #include <Container/renderer/bim/ViewportMeasurementUnits.h>
 #include <Container/renderer/scene/SceneController.h>
 #include <Container/renderer/scene/ScenePrimitives.h>
@@ -502,6 +504,42 @@ TEST_F(SceneControllerGenerationGpu, SurfaceSelectionKeepsInstancedMaterialPrimi
         << MeasurementSolidVolumeStatusText(splitVolume.entries.front().status);
     EXPECT_NEAR(*splitVolume.entries.front().materialVolumeWorld,
                 *volume.entries.front().materialVolumeWorld, 1e-6);
+
+    glm::dvec3 lower(std::numeric_limits<double>::max());
+    glm::dvec3 upper(std::numeric_limits<double>::lowest());
+    for (const auto &triangle : triangles) {
+      for (const auto &point : triangle.worldPositions) {
+        lower = glm::min(lower, point);
+        upper = glm::max(upper, point);
+      }
+    }
+    const double cut = (lower.x + upper.x) * 0.5;
+    // Keep the half nearest the right-angle corner. The removed tetrahedron
+    // is similar at half scale, and its triangular base has one quarter area.
+    if (instanceIndex == 0)
+      upper.x = cut;
+    else
+      lower.x = cut;
+    const MeasurementRegionBox region{.center = (lower + upper) * 0.5,
+                                       .dimensions = upper - lower + glm::dvec3(0, 2, 2)};
+    const auto frame = MakeMeasurementRegionClipFrame(region);
+    ASSERT_TRUE(frame);
+    const std::array<std::array<glm::dvec3, 3>, 1> base{front->worldPositions};
+    const auto clippedFace = ClipMeasurementRegionSurface(base, *frame);
+    EXPECT_NEAR(clippedFace.area * areaScale, 0.375, 1e-6);
+    const auto openRegion = MeasureRegionMaterialVolume(ValidateSelectedSolidVolume(topology, oneFace), region);
+    ASSERT_EQ(openRegion.entries.size(), 1u);
+    EXPECT_EQ(openRegion.entries.front().status, MeasurementRegionVolumeStatus::InvalidSource);
+    EXPECT_EQ(openRegion.entries.front().sourceStatus, MeasurementSolidVolumeStatus::Open);
+    EXPECT_FALSE(openRegion.entries.front().materialVolumeWorld);
+
+    const auto clippedSolid = MeasureRegionMaterialVolume(ValidateSelectedSolidVolume(topology, shell), region);
+    ASSERT_TRUE(clippedSolid.validRegion);
+    ASSERT_EQ(clippedSolid.entries.size(), 1u);
+    ASSERT_TRUE(clippedSolid.entries.front().materialVolumeWorld);
+    EXPECT_NEAR(*clippedSolid.entries.front().materialVolumeWorld * volumeScale,
+                (instanceIndex == 0 ? 1.0 / 6.0 : 0.25) * 0.875, 1e-6);
+    EXPECT_FALSE(clippedSolid.clippedBoundaryTriangles.empty());
   }
   EXPECT_NE(occurrences[0], occurrences[1]);
 }
@@ -1080,6 +1118,29 @@ TEST_F(SceneControllerGenerationGpu, BimSurfaceSelectionUsesInstalledIfcFaceIdsA
       EXPECT_NEAR(report.projectedAreas[1] * areaScale, 4.0, 1e-6);
       ASSERT_TRUE(volume.entries.front().materialVolumeWorld) << MeasurementSolidVolumeStatusText(volume.entries.front().status);
       EXPECT_NEAR(*volume.entries.front().materialVolumeWorld * volumeScale, 1.0, 1e-6);
+
+      glm::dvec3 lower(std::numeric_limits<double>::max());
+      glm::dvec3 upper(std::numeric_limits<double>::lowest());
+      std::vector<std::array<glm::dvec3, 3>> faces;
+      faces.reserve(triangles.size());
+      for (const auto &triangle : triangles) {
+        faces.push_back(triangle.worldPositions);
+        for (const auto &point : triangle.worldPositions) {
+          lower = glm::min(lower, point);
+          upper = glm::max(upper, point);
+        }
+      }
+      upper.x = (upper.x + lower.x) * 0.5;
+      const MeasurementRegionBox region{.center = (lower + upper) * 0.5,
+                                         .dimensions = upper - lower + glm::dvec3(0, 2, 2)};
+      const auto frame = MakeMeasurementRegionClipFrame(region);
+      ASSERT_TRUE(frame);
+      EXPECT_NEAR(ClipMeasurementRegionSurface(faces, *frame).area * areaScale, 3.5, 1e-6);
+      const auto clipped = MeasureRegionMaterialVolume(ValidateSelectedSolidVolume(topology, shell), region);
+      ASSERT_TRUE(clipped.validRegion);
+      ASSERT_EQ(clipped.entries.size(), 1u);
+      ASSERT_TRUE(clipped.entries.front().materialVolumeWorld);
+      EXPECT_NEAR(*clipped.entries.front().materialVolumeWorld * volumeScale, 0.5, 1e-6);
     } else {
       auto loops = report.boundaryLoopLengths;
       ASSERT_EQ(loops.size(), 2u);

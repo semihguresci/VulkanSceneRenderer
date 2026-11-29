@@ -198,8 +198,9 @@ std::string_view MeasurementSolidVolumeStatusText(MeasurementSolidVolumeStatus s
   return {};
 }
 
-MeasurementSolidVolumeReport MeasureSelectedSolidVolume(
-    const MeasurementSurfaceTopology &topology, std::span<const uint32_t> faceIds) {
+static MeasurementSolidVolumeReport AnalyzeSelectedSolidVolume(
+    const MeasurementSurfaceTopology &topology, std::span<const uint32_t> faceIds,
+    std::vector<MeasurementValidatedMaterialSolid> *validated) {
   MeasurementSolidVolumeReport report;
   auto faces = topology.selectedTopologyFaces(faceIds);
   report.matchedSeams = detail::RepairMeasurementVolumeSeams(faces);
@@ -387,6 +388,8 @@ MeasurementSolidVolumeReport MeasureSelectedSolidVolume(
 
   std::vector<VolumeSum> material(shells.size());
   std::vector<size_t> cavities(shells.size());
+  std::vector<size_t> solidIndices;
+  if (validated) solidIndices.resize(shells.size(), kMissing);
   for (size_t index = 0; index < shells.size(); ++index) {
     const auto &shell = shells[index];
     if (shell.status != Status::Valid) continue;
@@ -398,20 +401,46 @@ MeasurementSolidVolumeReport MeasureSelectedSolidVolume(
     }
   }
   for (size_t index = 0; index < shells.size(); ++index) {
-    const auto &shell = shells[index];
+    auto &shell = shells[index];
     const uint32_t seed = faces[shell.faces.front()].id;
     if (shell.status != Status::Valid) {
       report.entries.push_back({seed, std::nullopt, 0, shell.status});
     } else if (shell.containers.size() % 2u == 0u) {
       const double volume = material[index].value();
-      if (std::isfinite(volume) && volume > 0.0)
+      if (std::isfinite(volume) && volume > 0.0) {
         report.entries.push_back({seed, volume, cavities[index], Status::Valid});
-      else
+        if (validated) {
+          solidIndices[index] = validated->size();
+          validated->push_back({.seedFace = seed, .exterior = std::move(shell.oriented)});
+          validated->back().cavities.reserve(cavities[index]);
+        }
+      } else {
         report.entries.push_back({seed, std::nullopt, cavities[index], Status::IndeterminateContainment});
+      }
+    }
+  }
+  if (validated) {
+    for (auto &shell : shells) {
+      if (shell.status != Status::Valid || shell.containers.size() % 2u == 0u ||
+          shell.parent == kMissing || solidIndices[shell.parent] == kMissing)
+        continue;
+      (*validated)[solidIndices[shell.parent]].cavities.push_back(std::move(shell.oriented));
     }
   }
   std::ranges::sort(report.entries, {}, &MeasurementSolidVolumeEntry::seedFace);
   return report;
+}
+
+MeasurementSolidVolumeReport MeasureSelectedSolidVolume(
+    const MeasurementSurfaceTopology &topology, std::span<const uint32_t> faceIds) {
+  return AnalyzeSelectedSolidVolume(topology, faceIds, nullptr);
+}
+
+MeasurementValidatedSolidSelection ValidateSelectedSolidVolume(
+    const MeasurementSurfaceTopology &topology, std::span<const uint32_t> faceIds) {
+  MeasurementValidatedSolidSelection selection;
+  selection.report = AnalyzeSelectedSolidVolume(topology, faceIds, &selection.solids);
+  return selection;
 }
 
 } // namespace container::renderer
