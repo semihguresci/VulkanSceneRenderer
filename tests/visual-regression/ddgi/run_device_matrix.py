@@ -20,6 +20,9 @@ from device_matrix_capabilities import match_capture_device, parse_vulkaninfo, s
 from device_matrix_correctness import run_correctness
 from device_matrix_ctest import CPU_TESTS, DEVICE_UUID_ENV, GPU_TESTS, SPIRV_TESTS, run_registered_tests
 from device_matrix_timing import run_timing
+from device_matrix_validation import (clean_validation_environment, require_no_validation_layer,
+                                      require_sync_validation, timing_environment, validation_environment,
+                                      write_validation_settings)
 from run_performance import Config, ERROR_PATTERN, read_capture_telemetry, validate_config, validate_png_capture
 
 
@@ -72,9 +75,9 @@ def dependencies(model):
 def environment_for_run():
     # Ignore inherited validation forcing and GoogleTest filters. Preserve the
     # caller's driver/ICD selection so inventory, captures and tests see it.
-    removed = {"VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE", "VK_LAYER_SETTINGS_PATH",
-               "CONTAINER_DDGI_ASYNC_QUEUE", "CONTAINER_RUN_GPU_DDGI", "CONTAINER_RUN_GPU_RAY_QUERY"}
-    return {k: v for k, v in os.environ.items() if k not in removed and not k.startswith("GTEST_")}
+    removed = {"CONTAINER_DDGI_ASYNC_QUEUE", "CONTAINER_RUN_GPU_DDGI", "CONTAINER_RUN_GPU_RAY_QUERY"}
+    return {k: v for k, v in clean_validation_environment(os.environ).items()
+            if k.upper() not in removed and not k.upper().startswith("GTEST_")}
 
 
 def invoke(command, log, *, cwd, environment, timeout, attached_console=False):
@@ -122,8 +125,15 @@ def probe_renderer(exe, scene, output, environment, validated, execute):
     log = Path(result["log"]).read_text(encoding="utf-8", errors="replace")
     if ERROR_PATTERN.search(log):
         raise RuntimeError(f"Renderer startup reported a validation or runtime error. See {result['log']}")
-    if validated and 'Inserted device layer "VK_LAYER_KHRONOS_validation"' not in log:
-        raise RuntimeError(f"The loader did not confirm Khronos device validation. See {result['log']}")
+    try:
+        if validated:
+            if 'Inserted device layer "VK_LAYER_KHRONOS_validation"' not in log:
+                raise ValueError("The loader did not confirm Khronos device validation")
+            result["synchronizationValidationInstances"] = require_sync_validation(log)
+        else:
+            require_no_validation_layer(log)
+    except ValueError as error:
+        raise RuntimeError(f"{error}. See {result['log']}") from error
     path = image.with_suffix(".telemetry.json")
     telemetry = read_capture_telemetry(path)
     if telemetry.get("validationEnabled") is not validated:
@@ -280,14 +290,13 @@ def run_matrix(args):
                                          "deviceIndex": requested_adapter["index"]}
 
         validated = args.mode != "timing"
-        validation_env = renderer_env.copy()
         if validated:
             manifest, report["validationLayer"] = read_validation_manifest(args.validation_layer)
-            settings = output / "vk_layer_settings.txt"
-            settings.write_text("khronos_validation.validate_sync = true\n", encoding="ascii", newline="\n")
-            validation_env.update(VK_LAYER_PATH=str(manifest.parent), VK_LAYER_SETTINGS_PATH=str(output),
-                                  VK_LOADER_DEBUG="layer", CONTAINER_RUN_GPU_DDGI="1", CONTAINER_RUN_GPU_RAY_QUERY="1")
-        startup, telemetry = probe_renderer(exe, scene, output, validation_env, validated, execute)
+            write_validation_settings(output)
+            validation_env = validation_environment(renderer_env, layer_dir=manifest.parent, settings_dir=output)
+            validation_env.update(CONTAINER_RUN_GPU_DDGI="1", CONTAINER_RUN_GPU_RAY_QUERY="1")
+        startup_env = validation_env if validated else timing_environment(renderer_env)
+        startup, telemetry = probe_renderer(exe, scene, output, startup_env, validated, execute)
         report["startup"] = startup
         device = match_renderer_device(hardware, telemetry, intended_device,
                                        require_uuid=pinned_uuid is not None)

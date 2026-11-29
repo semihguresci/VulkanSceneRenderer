@@ -10,12 +10,12 @@ import platform
 from uuid import UUID
 
 from device_matrix_ctest import DEVICE_UUID_ENV
+from device_matrix_validation import require_no_validation_layer, timing_environment
 import run_performance as perf
 
 
 _ADAPTER_IDS = ("vendorId", "deviceId")
 _ADAPTER_FIELDS = (*_ADAPTER_IDS, "gpu", "driverVersion", "vulkanApiVersion")
-_LAYER_OVERRIDES = ("VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE", "VK_LAYER_SETTINGS_PATH")
 _DRIVER_OVERRIDES = ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT",
                      "VK_LOADER_DRIVERS_DISABLE", "VK_LOADER_DEVICE_SELECT", "MESA_VK_DEVICE_SELECT", "DRI_PRIME",
                      DEVICE_UUID_ENV)
@@ -88,9 +88,7 @@ def run_timing(exe: Path, scene: Path, output: Path, environment: dict, expected
     inputs = _inputs(exe, scene)
     output = Path(output).resolve()
     output.mkdir(parents=True)
-    env = dict(environment)
-    for key in _LAYER_OVERRIDES:
-        env.pop(key, None)
+    env = timing_environment(environment)
 
     raw_path = output / "performance-results.json"
     summary_path = output / "timing-summary.json"
@@ -130,9 +128,11 @@ def run_timing(exe: Path, scene: Path, output: Path, environment: dict, expected
         report["captures"].extend(record["captureTelemetry"])
         report["cases"].append(record)
         try:
+            if record["passed"]:
+                require_no_validation_layer(Path(record["log"]).read_text(encoding="utf-8"))
             for path in captures:
                 identity = _verify_capture(path, expected, identity)
-        except ValueError as error:
+        except (OSError, ValueError) as error:
             record["failures"].append(str(error))
             record["passed"] = False
         if not record["passed"]:

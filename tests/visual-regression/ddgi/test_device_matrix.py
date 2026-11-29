@@ -54,10 +54,15 @@ Format Properties:
 TELEMETRY = {"gpu": "Example Adapter", "vendorId": 0x1002, "deviceId": 0x1234,
              "driverVersion": 12345, "vulkanApiVersion": 4210693,
              "validationEnabled": True, "build": {"configuration": "Release", "revision": "verified"}}
+LAYER_LOG = ('Insert instance layer "VK_LAYER_KHRONOS_validation"\n'
+             'Inserted device layer "VK_LAYER_KHRONOS_validation"\n')
+VALIDATION_STATUS = ('Validation Information: [ CURRENT-VALIDATION-ENABLED ] | MessageID = 0xfd7b2292\n'
+                     'vkCreateInstance(): Current Validation Enabled:\n  - Core Checks\n')
+SYNC_STATUS = VALIDATION_STATUS + '  - Synchronization\n'
 
 
 class DeviceMatrixTests(unittest.TestCase):
-    def startup_capture(self, root, mutate=None):
+    def startup_capture(self, root, mutate=None, log_text=LAYER_LOG + SYNC_STATUS):
         state = dict(TELEMETRY, resolution=[160, 120], ddgi={"active": True, "supported": True})
 
         def execute(command, log, **_):
@@ -71,7 +76,7 @@ class DeviceMatrixTests(unittest.TestCase):
             if metadata:
                 sidecar.write_text(json.dumps(metadata), encoding="utf-8")
             image.with_suffix(".telemetry.json").write_text(json.dumps(state), encoding="utf-8")
-            log.write_text('Inserted device layer "VK_LAYER_KHRONOS_validation"\n', encoding="utf-8")
+            log.write_text(log_text, encoding="utf-8")
             return {"command": command, "log": str(log), "status": "passed", "exitCode": 0}
 
         return matrix.probe_renderer(root / "renderer", root / "scene.bim", root, {}, True, execute)
@@ -97,6 +102,7 @@ class DeviceMatrixTests(unittest.TestCase):
             root = Path(directory)
             result, state = self.startup_capture(root)
             self.assertEqual(result["status"], "passed")
+            self.assertEqual(result["synchronizationValidationInstances"], 1)
             self.assertEqual(result["build"], TELEMETRY["build"])
             self.assertEqual(result["ddgi"], state["ddgi"])
             self.assertEqual(result["telemetry"], str(root / "startup.telemetry.json"))
@@ -105,6 +111,11 @@ class DeviceMatrixTests(unittest.TestCase):
             self.assertEqual(artifact["sidecar"], str(root / "startup.png.capture.json"))
             for path_key, digest_key in (("image", "imageSha256"), ("sidecar", "sidecarSha256")):
                 self.assertEqual(artifact[digest_key], hashlib.sha256(Path(artifact[path_key]).read_bytes()).hexdigest())
+
+    def test_startup_rejects_loaded_layer_with_synchronization_disabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(RuntimeError, "without synchronization validation"):
+                self.startup_capture(Path(directory), log_text=LAYER_LOG + VALIDATION_STATUS)
 
     def test_only_exr_validation_requires_opencv(self):
         program = dedent("""\
@@ -310,11 +321,11 @@ class DeviceMatrixTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             inventory = {"gpu-contract": {"command": ["contract", "--gtest_output=xml:original.xml"]}}
-            layer_log = ('Insert instance layer "VK_LAYER_KHRONOS_validation"\n'
-                         'Inserted device layer "VK_LAYER_KHRONOS_validation"\n')
-            for label, log_contents, expected in (("clean", layer_log, "passed"),
+            for label, log_contents, expected in (("clean", LAYER_LOG + SYNC_STATUS, "passed"),
                                                   ("missing-layer", "", "failed"),
-                                                  ("hazard", layer_log + "SYNC-HAZARD-WRITE-AFTER-READ", "failed")):
+                                                  ("missing-status", LAYER_LOG, "failed"),
+                                                  ("sync-disabled", LAYER_LOG + VALIDATION_STATUS, "failed"),
+                                                  ("hazard", LAYER_LOG + SYNC_STATUS + "SYNC-HAZARD-WRITE-AFTER-READ", "failed")):
                 with self.subTest(label=label):
                     def invoke(command, log, **_):
                         report = Path(command[-1].removeprefix("--gtest_output=xml:"))
@@ -373,8 +384,7 @@ class DeviceMatrixTests(unittest.TestCase):
                 else:
                     self.assertEqual(command, [gpu_test])
                     observed.append(("gpu-contract", environment[DEVICE_UUID_ENV]))
-                    log.write_text('Insert instance layer "VK_LAYER_KHRONOS_validation"\n'
-                                   'Inserted device layer "VK_LAYER_KHRONOS_validation"\n'
+                    log.write_text(LAYER_LOG + SYNC_STATUS +
                                    f'Vulkan device UUID selected: {SECOND_UUID}\n', encoding="utf-8")
                 return {"log": str(log), "status": "passed"}
 

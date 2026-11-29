@@ -3,6 +3,7 @@
 from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
+from device_matrix_validation import VALIDATION_INSERTION, require_sync_validation
 
 
 CPU_TESTS = (
@@ -27,7 +28,6 @@ GPU_TESTS = (
 DEVICE_UUID_ENV = "CONTAINER_VULKAN_DEVICE_UUID"
 DEVICE_UUID_SELECTION = re.compile(r"Vulkan device UUID selected:[ \t]*([^\r\n]*)")
 VALIDATION_ERROR = re.compile(r"VUID-|SYNC-HAZARD|\bValidation Error\b", re.IGNORECASE)
-VALIDATION_INSERTION = re.compile(r'Insert(?:ed)? (instance|device) layer "VK_LAYER_KHRONOS_validation"')
 
 
 def read_gtest_xml(path):
@@ -112,8 +112,13 @@ def run_registered_tests(names, inventory, build, output, invoke, fingerprint, e
             if errors:
                 result.update(status="failed", reason="Vulkan validation errors in the contract log",
                               firstValidationErrors=errors[:8])
-            elif result["status"] in {"passed", "partial"} and result["validationLayerInsertions"] != ["device", "instance"]:
-                result.update(status="failed", reason="The loader did not confirm Khronos validation in the contract")
+            elif result["status"] in {"passed", "partial"}:
+                try:
+                    if result["validationLayerInsertions"] != ["device", "instance"]:
+                        raise ValueError("The loader did not confirm Khronos validation in the contract")
+                    result["synchronizationValidationInstances"] = require_sync_validation(log)
+                except ValueError as error:
+                    result.update(status="failed", reason=str(error))
         if expected_device_uuid is not None:
             observed = sorted({value.strip() for value in DEVICE_UUID_SELECTION.findall(log)})
             verified = observed == [expected_device_uuid]
