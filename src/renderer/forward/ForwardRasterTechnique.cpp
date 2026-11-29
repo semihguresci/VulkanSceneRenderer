@@ -311,7 +311,10 @@ void registerForwardRasterPipelineRecipes(PipelineRegistry &registry) {
   for (const auto *pipeline : {kBimNativePointOitMsaaPipeline, kBimNativeCurveOitMsaaPipeline,
                                kBimNativeCurveStrokeOitMsaaPipeline, kBimFloorPlanOitMsaaPipeline,
                                kBimSectionCapFillOitMsaaPipeline,
-                               kBimSectionCapHatchOitMsaaPipeline}) {
+                               kBimSectionCapHatchOitMsaaPipeline,
+                               kBimPointHighlightOitMsaaPipeline, kBimCurveStrokeHighlightOitMsaaPipeline,
+                               kBimPointSelectionOitMsaaPipeline, kBimCurveSelectionOitMsaaPipeline,
+                               kBimCurveStrokeSelectionOitMsaaPipeline}) {
     registerGraphicsRecipe(pipeline, {"spv_shaders/wireframe_debug.vert.spv",
                                       "spv_shaders/bim_native_oit_msaa.frag.spv"}, kBimNativeOitLayout);
   }

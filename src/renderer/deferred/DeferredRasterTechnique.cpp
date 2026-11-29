@@ -354,7 +354,10 @@ void registerDeferredRasterPipelineRecipes(PipelineRegistry &registry) {
   for (const auto *pipeline : {kBimNativePointOitMsaaPipeline, kBimNativeCurveOitMsaaPipeline,
                                kBimNativeCurveStrokeOitMsaaPipeline, kBimFloorPlanOitMsaaPipeline,
                                kBimSectionCapFillOitMsaaPipeline,
-                               kBimSectionCapHatchOitMsaaPipeline}) {
+                               kBimSectionCapHatchOitMsaaPipeline,
+                               kBimPointHighlightOitMsaaPipeline, kBimCurveStrokeHighlightOitMsaaPipeline,
+                               kBimPointSelectionOitMsaaPipeline, kBimCurveSelectionOitMsaaPipeline,
+                               kBimCurveStrokeSelectionOitMsaaPipeline}) {
     registry.registerRecipe(PipelineRecipe{
         .key = {kDeferredRasterTechnique, pipeline}, .kind = PipelineRecipeKind::Graphics,
         .shaderStages = {"spv_shaders/wireframe_debug.vert.spv", "spv_shaders/bim_native_oit_msaa.frag.spv"},

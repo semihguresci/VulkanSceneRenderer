@@ -386,6 +386,29 @@ struct BimDepthOverlayAvailability {
   bool needsSingleSample{false};
 };
 
+struct NativeHighlightRoute {
+  BimLightingOverlayDrawPlan BimLightingOverlayPlan::* plan;
+  FrameDrawLists FrameBimResources::* draws;
+  bool selection;
+  const char *pipeline;
+  const char *multisamplePipeline;
+};
+
+constexpr std::array kNativeHighlightRoutes{
+    NativeHighlightRoute{&BimLightingOverlayPlan::nativePointHover, &FrameBimResources::nativePointDraws,
+                         false, kBimPointHighlightOitPipeline, kBimPointHighlightOitMsaaPipeline},
+    NativeHighlightRoute{&BimLightingOverlayPlan::nativeCurveHover, &FrameBimResources::nativeCurveDraws,
+                         false, kBimFloorPlanOitPipeline, kBimFloorPlanOitMsaaPipeline},
+    NativeHighlightRoute{&BimLightingOverlayPlan::nativeCurveStrokeHover, &FrameBimResources::nativeCurveStrokeDraws,
+                         false, kBimCurveStrokeHighlightOitPipeline, kBimCurveStrokeHighlightOitMsaaPipeline},
+    NativeHighlightRoute{&BimLightingOverlayPlan::nativePointSelection, &FrameBimResources::nativePointDraws,
+                         true, kBimPointSelectionOitPipeline, kBimPointSelectionOitMsaaPipeline},
+    NativeHighlightRoute{&BimLightingOverlayPlan::nativeCurveSelection, &FrameBimResources::nativeCurveDraws,
+                         true, kBimCurveSelectionOitPipeline, kBimCurveSelectionOitMsaaPipeline},
+    NativeHighlightRoute{&BimLightingOverlayPlan::nativeCurveStrokeSelection, &FrameBimResources::nativeCurveStrokeDraws,
+                         true, kBimCurveStrokeSelectionOitPipeline, kBimCurveStrokeSelectionOitMsaaPipeline},
+};
+
 BimDepthOverlayAvailability bimDepthOverlayAvailability(const FrameRecordParams &p,
                                                          bool allowMultisample) {
   BimDepthOverlayAvailability result{};
@@ -427,6 +450,11 @@ BimDepthOverlayAvailability bimDepthOverlayAvailability(const FrameRecordParams 
   add(hasDrawCommands(bim.draws.hoveredDrawCommands), true, bim.scene, bimSet, kBimIssueMarkerOitMsaaPipeline);
   add(!transparencyDiagnostic(displayMode) && hasDrawCommands(p.draws.hoveredDrawCommands), true, p.scene,
       p.descriptorSet(technique, "scene-descriptor-set"), kBimDepthWireframeOitMsaaPipeline);
+  for (const auto &route : kNativeHighlightRoutes) {
+    const auto &draws = bim.*route.draws;
+    const auto *commands = route.selection ? draws.selectedDrawCommands : draws.hoveredDrawCommands;
+    add(hasDrawCommands(commands), true, bim.scene, bimSet, route.multisamplePipeline);
+  }
   return result;
 }
 
@@ -608,11 +636,7 @@ bool hasBimRasterDisplayOverlays(const FrameRecordParams &p, bool omitSupportedM
        (hasDrawCommands(bim.draws.selectedDrawCommands) && !presentsBimMeshSelection(p))))
     return true;
 
-  const std::array drawLists{&bim.nativePointDraws, &bim.nativeCurveDraws, &bim.nativeCurveStrokeDraws};
-  return std::ranges::any_of(drawLists, [](const auto *draws) {
-    return hasDrawCommands(draws->hoveredDrawCommands) ||
-           hasDrawCommands(draws->selectedDrawCommands);
-  });
+  return false;
 }
 
 bool hasBimNativeOitDrawCommands(const FrameRecordParams &p) {
@@ -662,9 +686,18 @@ void recordMultisampleBimOverlays(VkCommandBuffer cmd, const FrameRecordParams &
     pushConstants.sectionPlane = p.pushConstants.bindless->sectionPlane;
   }
   const auto technique = p.runtime.activeTechnique;
+  const auto nativePipeline = [&](const char *hover, const char *selection) {
+    return choosePipeline(p.pipelineHandle(technique, hover), p.pipelineHandle(technique, selection));
+  };
   recordBimRasterOverlays(cmd, p,
       {.sceneDescriptorSet = p.descriptorSet(technique, "scene-descriptor-set"),
        .bimDescriptorSet = p.descriptorSet(technique, "bim-scene-descriptor-set"),
+       .wireframeLayout = p.pipelineLayout(RenderTechniqueId::ForwardRaster, kBimNativeOitLayout),
+       .pipelines = {.bimPointCloudDepth = nativePipeline(kBimPointHighlightOitMsaaPipeline,
+                                                        kBimPointSelectionOitMsaaPipeline),
+                     .bimCurveDepth = nativePipeline(kBimFloorPlanOitMsaaPipeline, kBimCurveSelectionOitMsaaPipeline),
+                     .bimCurveStrokeDepth = nativePipeline(kBimCurveStrokeHighlightOitMsaaPipeline,
+                                                           kBimCurveStrokeSelectionOitMsaaPipeline)},
        .wireframePushConstants = &pushConstants, .debugOverlay = &debugOverlay, .nativeOitSet = oitSet},
       BimRasterOverlayPhase::MultisampleOit);
 }
@@ -909,9 +942,6 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
                         p.debug.wireframeRasterModeSupported, &planePush);
     planeStyle.enabled = false;
   }
-  if (multisample)
-    return;
-
   const VkClearAttachment selectionClear{
       .aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT,
       .clearValue = {.depthStencil = {0.0f, 0u}}};
@@ -983,24 +1013,18 @@ void recordBimRasterOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
     .lineListWideLinesSupported = lineListWideLinesSupported};
   auto plan = buildBimLightingOverlayFramePlan(overlay);
   if (sortDisplayOverlays) {
-    const auto sortHighlight = [&](BimLightingOverlayDrawPlan &highlight,
-                                   const char *pipelineName) {
+    for (const auto &route : kNativeHighlightRoutes) {
+      auto &highlight = plan.*route.plan;
       const BimLightingOverlayFrameStyleState style{
           .enabled = highlight.active, .color = highlight.color,
           .opacity = highlight.opacity, .lineWidth = highlight.drawLineWidth};
       const auto pipeline = sortedOverlayPipeline(style, bimGeometry,
-                                                  highlight.commands, pipelineName, nullptr);
+                                                  highlight.commands, route.pipeline, route.multisamplePipeline);
       recordSortedOverlay(pipeline, style, bimGeometry, highlight.commands,
                           highlight.rasterLineWidthApplies);
       if (pipeline != VK_NULL_HANDLE)
         highlight.active = false;
-    };
-    sortHighlight(plan.nativePointHover, kBimPointHighlightOitPipeline);
-    sortHighlight(plan.nativeCurveHover, kBimFloorPlanOitPipeline);
-    sortHighlight(plan.nativeCurveStrokeHover, kBimCurveStrokeHighlightOitPipeline);
-    sortHighlight(plan.nativePointSelection, kBimPointSelectionOitPipeline);
-    sortHighlight(plan.nativeCurveSelection, kBimCurveSelectionOitPipeline);
-    sortHighlight(plan.nativeCurveStrokeSelection, kBimCurveStrokeSelectionOitPipeline);
+    }
   }
   if (display) {
     bool floorPlanRecorded = false;

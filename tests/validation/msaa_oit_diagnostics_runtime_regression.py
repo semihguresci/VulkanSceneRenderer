@@ -17,6 +17,8 @@ WIDTH, HEIGHT = 768, 576
 MODES = {"transparency": 6, "revealage": 7, "overview": 8, "lit": 0}
 PHASES = {"multisample": (4, 4, True), "deselected": (8, 4, True),
           "single-sample": (12, 1, True), "inactive": (17, 1, False)}
+EDITOR_PHASES = {"baseline": (4, 4, True), "wireframe-overlay": (8, 4, True),
+                 "editor-diagnostics": (12, 4, True), "inactive": (16, 4, False)}
 WORLD_PROBES = {"opaque": (.43, -.47, 1.), "glass": (-.51, .51, 0.), "dense": (1.35, 1.50, .5)}
 RGB_TOLERANCE = 2
 GPU_OPT_IN = "CONTAINER_RUN_GPU_MSAA_OIT_DIAGNOSTICS"
@@ -59,7 +61,22 @@ def write_model(path):
     asset.write(path)
 
 
-def write_sequence(path):
+def write_sequence(path, *, editor_overlays=False):
+    if editor_overlays:
+        wireframe = {"enabled": True, "mode": "overlay", "depthTest": True,
+                     "color": [0., 1., 1.], "intensity": 1., "lineWidth": 1.}
+        wireframe_off = dict(wireframe, enabled=False)
+        diagnostics_off = {"vertices": False, "normalValidation": False}
+        save(path, {"schemaVersion": 1, "frames": EDITOR_PHASES["inactive"][0],
+                    "sampleFrames": [phase[0] for phase in EDITOR_PHASES.values()],
+                    "events": [{"frame": 1, "orthographic": True, "wireframe": wireframe_off,
+                                "editorDiagnostics": diagnostics_off},
+                               {"frame": 5, "wireframe": wireframe},
+                               {"frame": 9, "wireframe": wireframe_off,
+                                "editorDiagnostics": {"vertices": True, "normalValidation": True}},
+                               {"frame": 13, "wireframe": dict(wireframe, mode="full"),
+                                "editorDiagnostics": diagnostics_off}]})
+        return
     save(path, {"schemaVersion": 1, "frames": PHASES["inactive"][0],
                 "sampleFrames": [phase[0] for phase in PHASES.values()],
                 "events": [{"frame": 1, "orthographic": True},
@@ -69,16 +86,21 @@ def write_sequence(path):
                              for frame, node in zip(range(13, 16), range(1, 4))]]})
 
 
-def capture(renderer, output, model, sequence, env, technique, mode, row):
-    import numpy as np
-    from PIL import Image
-
+def capture(renderer, output, model, sequence, env, technique, mode, row, *, editor_overlays, generate_only):
     image = output / f"{technique}-{mode}.png"
     log = image.with_suffix(".log")
     command = capture_command(renderer, model, sequence, image, technique, startup_samples=4)
+    if editor_overlays:
+        command.remove("--no-ui")
     for flag, value in (("--width", WIDTH), ("--height", HEIGHT), ("--display-mode", mode)):
         command[command.index(flag) + 1] = str(value)
     row.update(command=command, log=str(log), captures={})
+    if generate_only:
+        return {}
+
+    import numpy as np
+    from PIL import Image
+
     with log.open("w", encoding="utf-8") as stream:
         result = subprocess.run(command, cwd=renderer.parent, env=env, stdout=stream, stderr=subprocess.STDOUT,
                                 timeout=180, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -87,8 +109,9 @@ def capture(renderer, output, model, sequence, env, technique, mode, row):
             and 'Insert instance layer "VK_LAYER_KHRONOS_validation"' in log_text,
             f"Vulkan capture failed: {log}")
     captures = {}
-    for label, (frame, samples, active) in PHASES.items():
-        path = sample_path(image, frame, PHASES["inactive"][0])
+    phases = EDITOR_PHASES if editor_overlays else PHASES
+    for label, (frame, samples, active) in phases.items():
+        path = sample_path(image, frame, phases["inactive"][0])
         receipt = json.loads(Path(f"{path}.capture.json").read_bytes())
         state = json.loads(path.with_suffix(".telemetry.json").read_bytes())
         passes = {entry["name"] for entry in state["passes"] if entry["active"]}
@@ -99,8 +122,8 @@ def capture(renderer, output, model, sequence, env, technique, mode, row):
         require((receipt["width"], receipt["height"], receipt["displayMode"], receipt["source"], receipt["includesUi"])
                 == (WIDTH, HEIGHT, MODES[mode], "viewport", False), f"Wrong capture receipt for {path}")
         selection = state["gui"]["selectedMeshNodeId"]
-        require((selection not in (-1, 2 ** 32 - 1)) == (label == "multisample"),
-                f"Expected the original import selection only in the first capture: {path}, {selection}")
+        require((selection not in (-1, 2 ** 32 - 1)) == (editor_overlays or label == "multisample"),
+                f"Unexpected primary selection for {path}: {selection}")
         projection = state["camera"]["unjitteredViewProjColumns"]
         with Image.open(path) as decoded:
             require(decoded.format == "PNG" and decoded.size == (WIDTH, HEIGHT), f"Invalid image: {path}")
@@ -190,6 +213,17 @@ def compare_selection(captures, report):
         report[f"selection-{mode}"] = dict(outlinePixels=outline, changedPixels=int(np.count_nonzero(changed)))
 
 
+def compare_editor_overlays(captures, report):
+    import numpy as np
+
+    for mode, images in captures.items():
+        for label in ("wireframe-overlay", "editor-diagnostics"):
+            delta = int(np.max(np.abs(images[label] - images["baseline"])))
+            report[f"{mode}-{label}"]["maxRgbDeltaFromBaseline"] = delta
+            require(delta <= RGB_TOLERANCE, f"{mode}: {label} changed the diagnostic view by {delta}")
+        require(not np.any(images["inactive"]), f"{mode}: Full wireframe left transparent diagnostic pixels")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path, required=True)
@@ -197,11 +231,14 @@ def main():
     parser.add_argument("--layer-dir", type=Path)
     parser.add_argument("--technique", choices=TECHNIQUES, action="append")
     parser.add_argument("--managed-output", action="store_true")
+    parser.add_argument("--editor-overlays-only", action="store_true",
+                        help="verify standalone OIT views with live editor overlays and Full wireframe")
+    parser.add_argument("--generate-only", action="store_true")
     args = parser.parse_args()
-    if os.environ.get(GPU_OPT_IN) != "1":
+    if not args.generate_only and os.environ.get(GPU_OPT_IN) != "1":
         print(f"SKIP: set {GPU_OPT_IN}=1 to run GPU captures")
         return 77
-    renderer, output = args.renderer.resolve(strict=True), args.output.resolve()
+    renderer, output = args.renderer.resolve(strict=not args.generate_only), args.output.resolve()
     output.mkdir(parents=True, exist_ok=args.managed_output)
     if args.managed_output:
         output = Path(tempfile.mkdtemp(prefix="run-", dir=output))
@@ -209,27 +246,38 @@ def main():
 
     model, sequence = output / "diagnostics.gltf", output / "events.json"
     write_model(model)
-    write_sequence(sequence)
+    write_sequence(sequence, editor_overlays=args.editor_overlays_only)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
     env = dict(os.environ, VK_LAYER_SETTINGS_PATH=str(output), VK_LOADER_DEBUG="layer")
     if args.layer_dir:
         env["VK_LAYER_PATH"] = str(args.layer_dir.resolve(strict=True))
-    results = dict(rendererSha256=hashlib.sha256(renderer.read_bytes()).hexdigest(), runs={}, comparisons={}, passed=False)
+    modes = ("transparency", "revealage") if args.editor_overlays_only else MODES
+    results = dict(rendererSha256=None if args.generate_only else hashlib.sha256(renderer.read_bytes()).hexdigest(),
+                   generatedOnly=args.generate_only, editorOverlaysOnly=args.editor_overlays_only,
+                   runs={}, comparisons={}, passed=False)
     try:
         for technique in args.technique or TECHNIQUES:
-            runs = results["runs"][technique] = {mode: {} for mode in MODES}
+            runs = results["runs"][technique] = {mode: {} for mode in modes}
             captures = {}
             for mode, run in runs.items():
-                captures[mode] = capture(renderer, output, model, sequence, env, technique, mode, run)
+                captures[mode] = capture(renderer, output, model, sequence, env, technique, mode, run,
+                                         editor_overlays=args.editor_overlays_only, generate_only=args.generate_only)
+            if args.generate_only:
+                continue
             stats = results["comparisons"][technique] = {}
-            projection = runs["transparency"]["captures"]["multisample"]["projection"]
+            baseline = "baseline" if args.editor_overlays_only else "multisample"
+            projection = runs["transparency"]["captures"][baseline]["projection"]
             require(all(sample["projection"] == projection for run in runs.values() for sample in run["captures"].values()),
                     f"Camera projection changed during {technique} captures")
             compare_standalone(captures, projection, stats)
-            compare_overview(captures, stats)
-            compare_selection(captures, stats)
-            print(f"{technique}: OIT diagnostics and Lit/Overview selection passed", flush=True)
-        results["passed"] = True
+            if args.editor_overlays_only:
+                compare_editor_overlays(captures, stats)
+                print(f"{technique}: standalone OIT diagnostics with editor overlays passed", flush=True)
+            else:
+                compare_overview(captures, stats)
+                compare_selection(captures, stats)
+                print(f"{technique}: OIT diagnostics and Lit/Overview selection passed", flush=True)
+        results["passed"] = not args.generate_only
     finally:
         save(output / "results.json", results)
     return 0

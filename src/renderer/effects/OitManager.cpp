@@ -51,6 +51,7 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
   const auto mode = static_cast<View>(frame.debug.displayMode);
   if ((technique != forward && technique != deferred) ||
       (mode != View::Lit && mode != View::Overview && mode != View::Transparency && mode != View::Revealage) ||
+      frame.debug.fullWireframe() ||
       temporalSceneColorLayout(frame) == VK_IMAGE_LAYOUT_GENERAL)
     return false;
 
@@ -75,7 +76,9 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
 
   const bool multisampleBimOverlays =
       enabled(RenderPassId::OitClear) && enabled(RenderPassId::OitResolve);
-  const bool displayOverlay = !frame.screenshot.sceneLinear &&
+  // The standalone Transparency and Revealage views resolve only the scene's
+  // transparent layers. Display-only linework and highlights cannot affect them.
+  const bool displayOverlay = !frame.screenshot.sceneLinear && (mode == View::Lit || mode == View::Overview) &&
       (frame.debug.wireframe.enabled || frame.debug.geometryOverlay ||
        frame.debug.normalValidation.enabled || frame.bim.technicalElevation.enabled ||
        hasBimRasterDisplayOverlays(frame, multisampleBimOverlays));

@@ -1681,6 +1681,9 @@ uint64_t RenderGraph::computePreparedFrameSignature(
   mixDrawList(params.bim.draws.transparentWindingFlippedDrawCommands);
   mixDrawList(params.bim.draws.transparentDoubleSidedDrawCommands);
   mix(hasBimNativeOitDrawCommands(params));
+  const bool multisampleOit = usesMultisampleOit(params);
+  mix(multisampleOit);
+  mix(multisampleOit && hasMultisampleBimOverlayDraws(params));
   if (isReferenceRayTechnique(params.runtime.activeTechnique)) {
     mix(params.screenshot.sceneLinear);
     mix(params.bim.floorPlan.enabled);

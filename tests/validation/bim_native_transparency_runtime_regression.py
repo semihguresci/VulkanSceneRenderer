@@ -16,6 +16,10 @@ SAMPLES = {6: "deferred-raster", 14: "forward-raster", 22: "deferred-raster"}
 ZONES = (("front-roof", -1.06, (1.2, 1.5)), ("rear-roof", 0., (-1.2, -1.5)), ("clear", 1.06, ()))
 LIT_TILE = (slice(round(.046 * HEIGHT), round(.264 * HEIGHT)),
             slice(round(.026 * WIDTH), round(.334 * WIDTH)))
+HIGHLIGHT_EDGE_PROBE = (505, 260)
+HIGHLIGHT_EDGE_DEPTH = 2.
+HIGHLIGHT_GLASS_ALPHA = 250 / 255
+MAX_DEPTH_RESOLVE = 8
 
 
 def require(condition, message):
@@ -32,12 +36,16 @@ def position(x, y, z):
     return [x, -z, y]
 
 
-def panel_mesh(center, depths, bottom=.85, top=2.47):
+def panel_quad(left, right, bottom, top, depth):
+    return [(left, bottom, depth), (right, bottom, depth), (right, top, depth), (left, top, depth)]
+
+
+def panel_mesh(center, depths, bottom=.85, top=2.47, *, extra_quads=()):
     points, indices = [], []
-    for z in depths:
+    quads = [panel_quad(center - .4, center + .4, bottom, top, z) for z in depths]
+    for quad in (*quads, *extra_quads):
         base = len(points)
-        points.extend(position(x, y, z) for x, y in (
-            (center - .4, bottom), (center + .4, bottom), (center + .4, top), (center - .4, top)))
+        points.extend(position(*point) for point in quad)
         indices.extend(base + index for index in (0, 1, 2, 0, 2, 3))
     return dict(points=points, faceVertexIndices=indices, faceVertexCounts=[3] * (len(indices) // 3))
 
@@ -57,12 +65,12 @@ def primitive_nodes(label, center, point_rows=(1.15, 1.265, 1.38, 1.495), curve_
     ]
 
 
-def panel_node(label, center, depths, opacity, bottom=.85, top=2.47):
+def panel_node(label, center, depths, opacity, bottom=.85, top=2.47, *, extra_quads=()):
     return {"path": label, "attributes": {
         "bsi::ifc::globalId": label, "bsi::ifc::class": "IfcRoof",
         "bsi::ifc::presentation::diffuseColor": [.60, .60, .60],
         "bsi::ifc::presentation::opacity": opacity,
-        "usd::usdgeom::mesh": panel_mesh(center, depths, bottom, top)}}
+        "usd::usdgeom::mesh": panel_mesh(center, depths, bottom, top, extra_quads=extra_quads)}}
 
 
 def fixture(path, *, native_only=False):
@@ -82,12 +90,23 @@ def fixture(path, *, native_only=False):
 
 def highlight_panels():
     yield "clear-backdrop", 1.06, (-1.5,), 1., .85, 2.47
-    yield "opaque-front", 1.06, (2.,), 1., 2.4, 2.82
+    yield "opaque-front", 1.06, (HIGHLIGHT_EDGE_DEPTH,), 1., 2.4, 2.82
     for name, center, depths in ZONES[:2]:
-        yield name, center, depths, 250 / 255, .85, 2.47
+        yield name, center, depths, HIGHLIGHT_GLASS_ALPHA, .85, 2.47
 
 
-def highlight_ifcx(path):
+def highlight_edge_quads(name, depth):
+    # Add two quads to existing products to preserve the native object indices.
+    # The opaque edge bisects pixel 505, clear below the glass and covered above.
+    edge = (HIGHLIGHT_EDGE_PROBE[0] + .5 - WIDTH / 2) * 2.4 / HEIGHT
+    if name == "opaque-front":
+        return (panel_quad(.445, edge, 1.04, 2.27, depth),)
+    if name == "rear-roof" and depth == ZONES[1][2][0]:
+        return (panel_quad(.435, .60, 1.42, 2.27, depth),)
+    return ()
+
+
+def highlight_ifcx(path, *, edge=False):
     # A single IFCX point product and a single line product each cross all
     # four controls. The two opaque meshes sort before native object IDs.
     parts = [primitive_nodes(name, center) for name, center, _ in ZONES]
@@ -102,11 +121,12 @@ def highlight_ifcx(path):
             "bsi::ifc::globalId": "highlight-lines", "bsi::ifc::presentation::diffuseColor": [.6] * 3,
             "usd::usdgeom::basiscurves": {"points": curves, "curveVertexCounts": [2] * (len(curves) // 2)}}},
     ]
-    nodes.extend(panel_node(*panel) for panel in highlight_panels())
+    nodes.extend(panel_node(*panel, extra_quads=highlight_edge_quads(panel[0], panel[2][0]) if edge else ())
+                 for panel in highlight_panels())
     save(path, {"data": [{"path": "root", "children": {node["path"]: node["path"] for node in nodes}}, *nodes]})
 
 
-def highlight_ifc(path, *, stroke_centers=None, panels=None):
+def highlight_ifc(path, *, stroke_centers=None, panels=None, edge=False):
     from ifc_area_profiles_runtime_regression import StepFixture
     from ifc_spherical_edge_loops_runtime_regression import placement
 
@@ -142,11 +162,14 @@ def highlight_ifc(path, *, stroke_centers=None, panels=None):
         shader = step.add("IFCSURFACESTYLESHADING", gray, f"{1 - alpha:.7f}")
         style = step.add("IFCSURFACESTYLE", "$", ".BOTH.", f"({shader})")
         for z in depths:
-            points = ",".join(f"({x * 1000.},{y * 1000.},{z * 1000.})" for x, y in
-                              ((center - .4, bottom), (center + .4, bottom),
-                               (center + .4, top), (center - .4, top)))
+            quad = panel_quad(center - .4, center + .4, bottom, top, z)
+            quads = (quad, *highlight_edge_quads(name, z)) if edge else (quad,)
+            points = ",".join(f"({x * 1000.},{y * 1000.},{depth * 1000.})"
+                              for corners in quads for x, y, depth in corners)
+            faces = ",".join(f"({i+1},{i+2},{i+3}),({i+1},{i+3},{i+4})"
+                             for i in range(0, len(quads) * 4, 4))
             listing = step.add("IFCCARTESIANPOINTLIST3D", f"({points})")
-            mesh = step.add("IFCTRIANGULATEDFACESET", listing, "$", ".F.", "((1,2,3),(1,3,4))", "$")
+            mesh = step.add("IFCTRIANGULATEDFACESET", listing, "$", ".F.", f"({faces})", "$")
             step.add("IFCSTYLEDITEM", mesh, f"({style})", "$")
             product(index, name, "Tessellation", mesh)
             index += 1
@@ -156,7 +179,7 @@ def highlight_ifc(path, *, stroke_centers=None, panels=None):
     path.write_text(header + "\n".join(step.elements) + "\nENDSEC;\nEND-ISO-10303-21;\n", encoding="ascii")
 
 
-def highlight_sequence(path, kind, techniques, *, overview=False):
+def highlight_sequence(path, kind, techniques, *, overview=False, edge=False):
     blank = [5, 5]
     pixels_per_metre = HEIGHT / 2.4
     exposed = [round(WIDTH / 2 + 1.06 * pixels_per_metre),
@@ -182,6 +205,9 @@ def highlight_sequence(path, kind, techniques, *, overview=False):
             samples[base + 8] = (technique, "stroke", 4)
         events.append({"frame": base + 11, "viewportPointer": {"action": "select", "pixel": blank}})
         samples[base + 12] = (technique, "off-again", -1)
+    if edge:
+        events.extend({"frame": frame, "depthProbe": HIGHLIGHT_EDGE_PROBE} for frame in samples)
+        events.sort(key=lambda event: event["frame"])
     save(path, {"schemaVersion": 1, "frames": max(samples), "sampleFrames": list(samples), "events": events})
     return samples
 
@@ -340,7 +366,7 @@ def read_capture(image, mode, technique, model, *, samples=1, stroke_only=False)
 
 
 def record(renderer, output, lane_name, model, spec, mode, technique, report, *,
-           layer_dir, generate_only, extension="png", samples=1):
+           layer_dir, generate_only, extension="png", samples=1, tone_map="neutral"):
     lane = output / lane_name
     lane.mkdir()
     target, log = lane / f"depth-sorting.{extension}", lane / "renderer.log"
@@ -348,7 +374,7 @@ def record(renderer, output, lane_name, model, spec, mode, technique, report, *,
                "--width", str(WIDTH), "--height", str(HEIGHT), "--msaa", str(samples), "--no-taa", "--no-bloom",
                "--no-ddgi", "--no-ray-query", "--render-technique", technique, "--display-mode", mode,
                "--camera-position", "0", "1.675", "8", "--camera-target", "0", "1.675", "0", "--camera-fov", "45",
-               "--tone-map", "neutral", "--exposure", "1", "--sky", "plain", "--sky-horizon", ".15", ".15", ".15",
+               "--tone-map", tone_map, "--exposure", "1", "--sky", "plain", "--sky-horizon", ".15", ".15", ".15",
                "--directional-intensity", "4", "--directional-direction", "-.2", "-.25", "-1",
                "--environment-intensity", ".5", "--bounce-intensity", ".25", "--fixed-dt", ".016666667",
                "--capture-sequence", str(spec), "--screenshot", str(target), "--screenshot-viewport"]
@@ -436,7 +462,51 @@ def highlight_stats(off, on, stage, mode):
     return zones
 
 
-def inspect_highlights(images, row, mode):
+def inspect_highlight_edge(off, pixels, label, mode, receipt):
+    import numpy as np
+
+    if mode == "overview":
+        # Revealage tile samples source pixels 499, 505 and 515. The first is
+        # opaque, the middle has two uncovered samples and the last is all glass.
+        value = pixels[344:360, [419, 421, 424], 0].astype(np.int16)
+        remaining = 1. - HIGHLIGHT_GLASS_ALPHA
+        expected = np.array([1., (1. + remaining) / 2., remaining])
+        expected = np.rint(255 * (1.055 * expected ** (1 / 2.4) - .055))
+        max_error = float(np.max(np.abs(value - expected)))
+        receipt.update(revealagePixels=value.shape[0], revealageBytes=value[0].tolist(),
+                       maxRevealageByteError=max_error)
+        require(max_error <= 2, f"{label}: glass revealage lost the 2/4 depth split: {receipt}")
+        return
+
+    # Clip tonemapping keeps the three measured colors below display clipping.
+    # The samples left and right of the edge directly measure opaque and glass
+    # radiance on each scanline. In the lower band glass is absent.
+    x = HIGHLIGHT_EDGE_PROBE[0]
+    controls = {}
+    for name, rows in (("rearGlass", slice(230, 310)), ("clear", slice(365, 415))):
+        srgb = pixels[rows, x - 4:x + 5].astype(np.float64) / 255.
+        linear = np.where(srgb > .04045, ((srgb + .055) / 1.055) ** 2.4, srgb / 12.92)
+        opaque = np.median(linear[:, :4], axis=1)
+        uncovered = np.median(linear[:, 5:], axis=1)
+        expected = .5 * (opaque + uncovered)
+        actual = linear[:, 4]
+        max_error = float(np.max(np.abs(actual - expected)))
+        off_delta = int(np.max(np.abs(pixels[rows, x].astype(np.int16) - off[rows, x])))
+        controls[name] = float(uncovered.mean())
+        receipt[name] = dict(comparedPixels=len(actual), center=actual[len(actual) // 2].tolist(),
+                             expectedCenter=expected[len(expected) // 2].tolist(), maxLinearError=max_error,
+                             maxByteDeltaFromHighlightOff=off_delta)
+        require(srgb.max() < .996 and max_error <= .03,
+                f"{label}: wrong 2/4 opaque-edge composite in {name}: {receipt[name]}")
+        require(off_delta <= 1, f"{label}: highlight changed independent {name} edge coverage: {receipt[name]}")
+    control_difference = controls["rearGlass"] - controls["clear"]
+    receipt["glassControlLinearContrast"] = control_difference
+    # Two uncovered samples must add at least .05 to the mixed pixel, above
+    # the .03 composite tolerance even with shadowed glass.
+    require(control_difference > .10, f"{label}: the rear glass control is missing: {controls}")
+
+
+def inspect_highlights(images, row, mode, *, msaa=1):
     import numpy as np
 
     errors = []
@@ -456,7 +526,17 @@ def inspect_highlights(images, row, mode):
                 errors.append(f"{technique}/{stage} changed scene-linear radiance: {result}")
             continue
         if stage == "off-again":
-            if not np.array_equal(off, selected):
+            if msaa == 4 and mode == "lit":
+                # Resolved Lit captures can vary by one display code at a few
+                # unrelated pixels. The independent edge check still runs on
+                # every frame, including this one.
+                delta = np.max(np.abs(off.astype(np.int16) - selected.astype(np.int16)), axis=2)
+                changed = int(np.count_nonzero(delta))
+                max_delta = int(delta.max())
+                row.setdefault("restoration", {})[technique] = dict(changedPixels=changed, maxByteDelta=max_delta)
+                if max_delta > 1 or changed > 16:
+                    errors.append(f"{technique}/{mode}/{stage} changed {changed} unselected pixels by up to {max_delta}")
+            elif not np.array_equal(off, selected):
                 errors.append(f"{technique}/{mode}/{stage} changed the unselected capture")
             continue
         zones = highlight_stats(off, selected, stage, mode)
@@ -488,17 +568,19 @@ def inspect_highlights(images, row, mode):
     return errors
 
 
-def run_highlights(renderer, output, model, kind, mode, report, *, layer_dir, generate_only):
+def run_highlights(renderer, output, model, kind, mode, report, *, layer_dir, generate_only, msaa=1):
     import numpy as np
     from PIL import Image
 
     techniques = ("deferred-raster", "forward-raster")
     lane = f"highlight-{kind}-{mode}"
     spec = output / f"{lane}.json"
-    samples = highlight_sequence(spec, kind, techniques, overview=mode == "overview")
+    edge = msaa == 4
+    samples = highlight_sequence(spec, kind, techniques, overview=mode == "overview", edge=edge)
     target, row = record(renderer, output, lane, model, spec, "lit" if mode == "exr" else mode, techniques[0],
                          report, layer_dir=layer_dir, generate_only=generate_only,
-                         extension="exr" if mode == "exr" else "png")
+                         extension="exr" if mode == "exr" else "png", samples=msaa,
+                         tone_map="clip" if edge else "neutral")
     row.update(highlight={}, modelSha256=hashlib.sha256(model.read_bytes()).hexdigest())
     if generate_only:
         return []
@@ -511,7 +593,7 @@ def run_highlights(renderer, output, model, kind, mode, report, *, layer_dir, ge
         current = state["camera"]["unjitteredViewProjColumns"]
         if projection is None:
             projection = current
-        require(state["technique"] == technique and state["validationEnabled"] and state["msaaSamples"] == 1
+        require(state["technique"] == technique and state["validationEnabled"] and state["msaaSamples"] == msaa
                 and not state["taa"]["enabled"]
                 and current == projection and [column[3] for column in current] == [0, 0, 0, 1]
                 and abs(current[0][0] - .625) < 1e-5 and abs(current[1][1] - 5 / 6) < 1e-5
@@ -545,10 +627,21 @@ def run_highlights(renderer, output, model, kind, mode, report, *, layer_dir, ge
                 require(decoded.format == "PNG" and decoded.size == (WIDTH, HEIGHT), f"Invalid viewport image: {image}")
                 pixels = np.asarray(decoded.convert("RGB"))
         images[technique, stage] = pixels
-        row["samples"][str(frame)] = dict(technique=technique, stage=stage, image=str(image),
-                                          selectedBimObjectIndex=selected_index, revision=state["build"]["revision"],
-                                          sha256=hashlib.sha256(pixels.tobytes()).hexdigest())
-    return inspect_highlights(images, row, mode)
+        sample = row["samples"][str(frame)] = dict(
+            technique=technique, stage=stage, image=str(image), selectedBimObjectIndex=selected_index,
+            revision=state["build"]["revision"], sha256=hashlib.sha256(pixels.tobytes()).hexdigest())
+        if edge:
+            probe = state["depthProbe"]
+            depth = HIGHLIGHT_EDGE_DEPTH * current[2][2] + current[3][2]
+            require(state["msaaDepthResolveMode"] == MAX_DEPTH_RESOLVE
+                    and probe["pixel"] == list(HIGHLIGHT_EDGE_PROBE)
+                    and probe["opaque"] is not None and abs(probe["opaque"] - depth) < 2e-6
+                    and not capture["bim"]["floorPlan"]["requested"],
+                    f"Expected resolved opaque depth at the mixed pixel: {image}: {probe}")
+            sample.update(msaaSamples=msaa, depthResolve=state["msaaDepthResolveMode"], depthProbe=probe,
+                          activePasses=sorted(active_passes), oit=state["oit"], edge={})
+            inspect_highlight_edge(images[technique, "off"], pixels, f"{technique}/{mode}/{stage}", mode, sample["edge"])
+    return inspect_highlights(images, row, mode, msaa=msaa)
 
 
 def main():
@@ -560,6 +653,8 @@ def main():
     parser.add_argument("--generate-only", action="store_true")
     focused = parser.add_mutually_exclusive_group()
     focused.add_argument("--highlight-only", action="store_true")
+    focused.add_argument("--msaa-highlight-only", action="store_true",
+                         help="Check native highlight depth ordering and glass coverage at 4× MSAA")
     focused.add_argument("--reactive-only", action="store_true")
     focused.add_argument("--msaa-depth-only", action="store_true",
                          help="Check native depth ordering and diagnostic coverage at 4× MSAA")
@@ -580,7 +675,8 @@ def main():
     fixture(native_only_model, native_only=True)
     sequence(spec)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
-    samples = 4 if args.msaa_depth_only else 1
+    highlight_only = args.highlight_only or args.msaa_highlight_only
+    samples = 4 if args.msaa_depth_only or args.msaa_highlight_only else 1
     report = dict(passed=False, generatedOnly=args.generate_only, lanes={}, primitiveZ=0, msaaSamples=samples,
                   roofZByScreenZone={label: depths for label, _, depths in ZONES}, opaqueForegroundZ=2.)
     if not args.generate_only:
@@ -590,7 +686,7 @@ def main():
     report["sequenceSha256"] = hashlib.sha256(spec.read_bytes()).hexdigest()
     try:
         errors = []
-        if not args.highlight_only and not args.reactive_only:
+        if not highlight_only and not args.reactive_only:
             for mode in ("lit", "overview"):
                 run(renderer, output, model, spec, mode, report, layer_dir=args.layer_dir,
                     generate_only=args.generate_only, samples=samples)
@@ -601,7 +697,7 @@ def main():
             highlight_ifc(stroke_model, panels=())
             run(renderer, output, stroke_model, spec, "transparency", report, layer_dir=args.layer_dir,
                 generate_only=args.generate_only, samples=samples, stroke_only=True)
-        if not args.highlight_only and not args.msaa_depth_only:
+        if not highlight_only and not args.msaa_depth_only:
             reactive_errors = run_reactive(renderer, output, report, layer_dir=args.layer_dir,
                                            generate_only=args.generate_only)
             report["reactiveFailures"] = reactive_errors
@@ -610,10 +706,12 @@ def main():
             highlight_errors = []
             for kind, write_fixture in (("ifcx", highlight_ifcx), ("ifc", highlight_ifc)):
                 highlight_model = output / f"native-highlight-depth-order.{kind}"
-                write_fixture(highlight_model)
-                for mode in ("lit", "overview", "exr"):
+                write_fixture(highlight_model, edge=args.msaa_highlight_only)
+                modes = ("lit", "overview") if args.msaa_highlight_only else ("lit", "overview", "exr")
+                for mode in modes:
                     highlight_errors.extend(run_highlights(renderer, output, highlight_model, kind, mode, report,
-                                                           layer_dir=args.layer_dir, generate_only=args.generate_only))
+                                                           layer_dir=args.layer_dir, generate_only=args.generate_only,
+                                                           msaa=samples))
             report["highlightFailures"] = highlight_errors
             errors.extend(highlight_errors)
         require(not errors, "\n".join(errors))
