@@ -860,10 +860,11 @@ TEST(RenderingConventionTests, DeferredRasterDebugOverlaysUsePlanner) {
       readRepoTextFile("tests/CMakeLists.tests.cmake");
 
   const size_t lightingPass = lightingPassRecorder.find(
-      "void DeferredRasterLightingPassRecorder::record");
+      "void DeferredRasterLightingPassRecorder::record(");
   ASSERT_NE(lightingPass, std::string::npos);
   const size_t lightingPassEnd = lightingPassRecorder.find(
-      "recordBimSectionClipCapFramePassCommands", lightingPass);
+      "void DeferredRasterLightingPassRecorder::recordBimDisplayOverlays(",
+      lightingPass);
   ASSERT_NE(lightingPassEnd, std::string::npos);
   const std::string lightingBlock =
       lightingPassRecorder.substr(lightingPass, lightingPassEnd - lightingPass);
@@ -885,8 +886,14 @@ TEST(RenderingConventionTests, DeferredRasterDebugOverlaysUsePlanner) {
                        "recordDeferredDebugOverlayNormalValidationCommands"));
   EXPECT_TRUE(contains(lightingBlock,
                        "recordDeferredDebugOverlaySurfaceNormalCommands"));
-  EXPECT_TRUE(contains(lightingBlock,
-                       "recordDeferredDebugOverlayWireframeOverlayCommands"));
+  const size_t sortedWireframe =
+      lightingBlock.find("!recordDepthTestedWireframeOitOverlay(");
+  const size_t directWireframe =
+      lightingBlock.find("recordDeferredDebugOverlayWireframeOverlayCommands(");
+  ASSERT_NE(sortedWireframe, std::string::npos);
+  ASSERT_NE(directWireframe, std::string::npos);
+  EXPECT_LT(sortedWireframe, directWireframe);
+  EXPECT_TRUE(contains(lightingBlock, "recordBimRasterOverlays("));
   EXPECT_FALSE(contains(lightingBlock, "pipelineForDeferredDebugOverlay"));
   EXPECT_FALSE(contains(lightingBlock, "drawWireframeSource"));
   EXPECT_FALSE(contains(lightingBlock, "drawSceneDebugRoute"));
@@ -1853,9 +1860,17 @@ TEST(RenderingConventionTests,
   EXPECT_TRUE(contains(deferredDirectional, "ComputeDiffuseAmbientFloor"));
   EXPECT_TRUE(contains(deferredDirectional, "kDiffuseAmbientFloor"));
   EXPECT_TRUE(contains(deferredDirectional,
-                       "ambientLighting += ComputeDiffuseAmbientFloor"));
+                       "float3 diffuseFloor = ComputeDiffuseAmbientFloor("));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      deferredDirectional,
+      "float3 ambientLighting = kD_ibl * max(diffuseIBL * diffuseAO, diffuseFloor) +"));
   EXPECT_TRUE(contains(forwardTransparent, "ComputeTransparentAmbientFloor"));
   EXPECT_TRUE(contains(forwardTransparent, "kTransparentAmbientFloor"));
+  EXPECT_TRUE(contains(forwardTransparent,
+                       "float3 ambientFloor = ComputeTransparentAmbientFloor("));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      forwardTransparent,
+      "float3 lighting = diffuseWeight * max(diffuseIBL, ambientFloor) +"));
   EXPECT_FALSE(contains(localShadow, "LOCAL_SHADOW_MIN_VISIBILITY"));
   EXPECT_FALSE(contains(localShadow, "ApplyLocalShadowVisibilityFloor"));
   EXPECT_FALSE(contains(shadowCommon, "SHADOW_MIN_VISIBILITY"));
@@ -2328,15 +2343,31 @@ TEST(RenderingConventionTests, RectangularAndDiskAreaLightsImportToCpuBuffers) {
   EXPECT_TRUE(contains(lightingManagerHeader, "areaLightsSsbo() const"));
   EXPECT_TRUE(contains(lightingManagerHeader, "appendAuthoredAreaLights"));
   EXPECT_TRUE(contains(lightingManagerHeader, "publishAreaLights"));
-  EXPECT_TRUE(contains(lightingManagerHeader, "uploadAreaLightSsbo"));
+  EXPECT_TRUE(contains(lightingManagerHeader, "uploadLightingData(uint32_t imageIndex) const"));
   EXPECT_TRUE(contains(lightingManager, "sceneManager_->authoredAreaLights()"));
+  EXPECT_TRUE(contains(lightingManager, "areaLightsSsbo_.push_back(light)"));
   EXPECT_TRUE(contains(lightingManager, "lightingData.areaLightCount"));
-  EXPECT_TRUE(contains(lightingManager, "areaLightSsbo_"));
-  EXPECT_TRUE(
-      contains(lightingManager, "sizeof(AreaLightData) * kMaxAreaLights"));
-  EXPECT_TRUE(contains(lightingManager, "writeLightDescriptorStorageBuffers"));
-  EXPECT_TRUE(contains(lightingManager, "dstBinding = 2"));
-  EXPECT_TRUE(contains(lightingManager, "uploadAreaLightSsbo()"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      lightingManager, "auto& area = target.areaLightBuffers_[image];"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      lightingManager,
+      "writeLightDescriptorSet(device, target.lightDescriptorSets_[image],"
+      "uniform.buffer, point.buffer, area.buffer,"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      lightingManager,
+      "const std::array<VkDescriptorBufferInfo, 3> buffers{{"
+      "{uniform, 0, sizeof(LightingData)},"
+      "{point, 0, sizeof(PointLightData) * kMaxClusteredLights},"
+      "{area, 0, sizeof(AreaLightData) * kMaxAreaLights}}};"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      lightingManager,
+      "if (index < buffers.size()) { write.dstBinding = index;"
+      "write.descriptorType = index == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER"
+      ": VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; write.pBufferInfo = &buffers[index];"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      lightingManager,
+      "SceneController::writeToBuffer(allocationManager_, areaLightBuffers_[imageIndex],"
+      "source.areaLightsSsbo_.data(), sizeof(AreaLightData) * areas);"));
 }
 
 TEST(RenderingConventionTests, AreaLightShadersUseSampledIntegration) {
@@ -4055,14 +4086,14 @@ TEST(RenderingConventionTests,
   EXPECT_TRUE(contains(sceneManagerHeader,
                        "std::span<const container::gpu::AllocatedBuffer> "
                        "objectBuffers"));
-  EXPECT_TRUE(contains(sceneManager,
-                       "const auto& objectBuffer = objectBuffers[std::min("));
-  EXPECT_TRUE(contains(sceneManager,
-                       "writeDescriptorSetContents(descriptorSets_[i], "
-                       "cameraBuffers[i], objectBuffer)"));
-  EXPECT_TRUE(contains(sceneManager,
-                       "writeDescriptorSetContents(auxiliaryDescriptorSets_[i], "
-                       "cameraBuffers[i],"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      sceneManager,
+      "const auto& objectBuffer = objectBuffers[std::min(i, objectBuffers.size() - 1u)];"
+      "writeDescriptorSetContents(descriptorSets_[i], i, cameraBuffers[i], objectBuffer);"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      sceneManager,
+      "const auto& objectBuffer = objectBuffers[std::min(i, objectBuffers.size() - 1u)];"
+      "writeDescriptorSetContents(auxiliaryDescriptorSets_[i], i, cameraBuffers[i], objectBuffer);"));
   EXPECT_TRUE(contains(sceneManager,
                        "std::span<const container::gpu::AllocatedBuffer>("
                        "&objectBuffer, 1u)"));
@@ -4121,26 +4152,28 @@ TEST(RenderingConventionTests,
                        "resizePerImageBufferState(imageCount)"));
   EXPECT_TRUE(contains(shadowCullManager,
                        "pc.objectCount  = objectCounts_[imageIndex]"));
-  EXPECT_TRUE(contains(shadowFramePassRecorder,
-                       "ensureBufferCapacity(\n"
-                       "        params.runtime.imageIndex"));
-  EXPECT_TRUE(contains(shadowFramePassRecorder,
-                       "uploadDrawCommands(\n"
-                       "        params.runtime.imageIndex"));
-  EXPECT_TRUE(contains(shadowFramePassRecorder,
-                       "indirectDrawBuffer(\n"
-                       "                  p.runtime.imageIndex"));
-  EXPECT_TRUE(contains(shadowFramePassRecorder,
-                       "drawCountBuffer(\n"
-                       "                  p.runtime.imageIndex"));
-  EXPECT_TRUE(contains(shadowFramePassRecorder,
-                       "canDispatchCascadeCull(\n"
-                       "          params.runtime.imageIndex"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      shadowFramePassRecorder, "ensureBufferCapacity(params.runtime.imageIndex,"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      shadowFramePassRecorder, "uploadDrawCommands(params.runtime.imageIndex,"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      shadowFramePassRecorder, "indirectDrawBuffer(p.runtime.imageIndex, cascadeIndex)"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      shadowFramePassRecorder, "drawCountBuffer(p.runtime.imageIndex, cascadeIndex)"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      shadowFramePassRecorder, "canDispatchCascadeCull(params.runtime.imageIndex, cascadeIndex)"));
   EXPECT_FALSE(contains(shadowCullHeader, "VkBuffer objectSsboBuffer_"));
   EXPECT_FALSE(contains(shadowCullHeader,
                         "container::gpu::AllocatedBuffer inputDrawBuffer_{}"));
-  EXPECT_FALSE(contains(shadowCullManager,
-                        "objectSsboBuffers_.assign(setCount"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      shadowCullManager,
+      "objectSsboBuffers_.resize(setCount, fallbackObjectBuffer);"
+      "objectSsboSizes_.resize(setCount, fallbackObjectSize);"
+      "objectCounts_.resize(setCount, fallbackObjectCount);"
+      "} else { objectSsboBuffers_.assign(setCount, VK_NULL_HANDLE);"
+      "objectSsboSizes_.assign(setCount, 0); objectCounts_.assign(setCount, 0); }"));
+  EXPECT_EQ(countOccurrences(stripAsciiWhitespace(shadowCullManager),
+                            "objectSsboBuffers_.assign(setCount,"), 1u);
 }
 
 TEST(RenderingConventionTests,
@@ -4187,19 +4220,34 @@ TEST(RenderingConventionTests,
   const std::string rendererFrontend =
       readRepoTextFile("src/renderer/core/RendererFrontend.cpp");
 
-  EXPECT_TRUE(
-      contains(rendererFrontendHeader, "void updateObjectBuffer(uint32_t imageIndex,"));
+  EXPECT_TRUE(contains(rendererFrontendHeader,
+                       "bool updateObjectBuffer(uint32_t imageIndex,"));
   EXPECT_TRUE(contains(rendererFrontendHeader, "void updateAllObjectBuffers()"));
   EXPECT_TRUE(contains(rendererFrontendHeader, "void refreshSceneObjectData()"));
-  EXPECT_TRUE(contains(rendererFrontend, "updateObjectBuffer(imageIndex,gpuObjectUploadDeferred_);"));
+  const auto frameStart = rendererFrontend.find("bool RendererFrontend::drawFrame(");
+  const auto frameEnd = rendererFrontend.find(
+      "void RendererFrontend::applyTemporalCapture(", frameStart);
+  ASSERT_NE(frameStart, std::string::npos);
+  ASSERT_NE(frameEnd, std::string::npos);
+  const auto frame = std::string_view(rendererFrontend).substr(frameStart, frameEnd - frameStart);
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      frame,
+      "if (updateObjectBuffer(imageIndex, gpuObjectUploadDeferred_)) publishSceneObjectDescriptors();"));
+  EXPECT_FALSE(containsIgnoringWhitespace(frame, "updateAllObjectBuffers("));
+  EXPECT_EQ(countOccurrences(stripAsciiWhitespace(frame), "updateObjectBuffer("), 1u);
   EXPECT_TRUE(contains(rendererFrontend, "updateAllObjectBuffers();"));
   EXPECT_TRUE(contains(rendererFrontend, "refreshSceneObjectData();"));
   EXPECT_TRUE(contains(rendererFrontend,
-                       "void RendererFrontend::updateObjectBuffer("
+                       "bool RendererFrontend::updateObjectBuffer("
                        "uint32_t imageIndex,"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      rendererFrontend,
+      "subs_.sceneController->updateObjectBuffer(buffers_.objects[imageIndex],"
+      "buffers_.objectCapacities[imageIndex], cameraBuffer, deferUploadToGpu);"));
   EXPECT_TRUE(contains(rendererFrontend,
                        "void RendererFrontend::updateAllObjectBuffers()"));
-  EXPECT_FALSE(contains(rendererFrontend, "void RendererFrontend::updateObjectBuffer()"));
+  EXPECT_FALSE(containsIgnoringWhitespace(rendererFrontend,
+                                          "RendererFrontend::updateObjectBuffer()"));
 }
 
 TEST(RenderingConventionTests,
@@ -8793,17 +8841,16 @@ TEST(RenderingConventionTests, BimPointCurveStylesAreRendererPlumbed) {
   EXPECT_TRUE(contains(frameRecorderHeader, "pointCurveStyle"));
 
   EXPECT_FALSE(contains(frameRecorder, "buildBimLightingOverlayPlan"));
-  EXPECT_TRUE(contains(lightingPassRecorder, "bimLightingOverlayDrawLists"));
-  EXPECT_TRUE(
-      contains(lightingPassRecorder, "recordBimLightingOverlayFrameCommands"));
+  EXPECT_TRUE(contains(bimLightingOverlayRecorder,
+                       ".points = overlayDrawLists(bim.pointDraws)"));
+  EXPECT_TRUE(contains(bimLightingOverlayRecorder,
+                       ".curves = overlayDrawLists(bim.curveDraws)"));
   EXPECT_TRUE(contains(bimLightingOverlayRecorder, "plan.pointStyle"));
   EXPECT_TRUE(contains(bimLightingOverlayRecorder, "plan.curveStyle"));
-  EXPECT_TRUE(contains(lightingPassRecorder, "p.bim.pointDraws"));
-  EXPECT_TRUE(contains(lightingPassRecorder, "p.bim.curveDraws"));
-  EXPECT_TRUE(
-      contains(lightingPassRecorder, "p.bim.pointCurveStyle.points.pointSize"));
-  EXPECT_TRUE(
-      contains(lightingPassRecorder, "p.bim.pointCurveStyle.curves.lineWidth"));
+  EXPECT_TRUE(contains(bimLightingOverlayRecorder, "pointStyle = bim.pointCurveStyle.points"));
+  EXPECT_TRUE(contains(bimLightingOverlayRecorder, "curveStyle = bim.pointCurveStyle.curves"));
+  EXPECT_TRUE(contains(bimLightingOverlayRecorder, ".lineWidth = pointStyle.pointSize"));
+  EXPECT_TRUE(contains(bimLightingOverlayRecorder, ".lineWidth = curveStyle.lineWidth"));
   EXPECT_TRUE(contains(bimLightingOverlayRecorder, "bindWireframePipeline"));
   EXPECT_TRUE(
       contains(bimLightingOverlayRecorder, "debugOverlay->drawWireframe"));
@@ -8823,6 +8870,8 @@ TEST(RenderingConventionTests, BimLightingOverlaysUsePlanner) {
       readRepoTextFile("src/renderer/core/FrameRecorder.cpp");
   const std::string lightingPassRecorder = readRepoTextFile(
       "src/renderer/deferred/DeferredRasterLightingPassRecorder.cpp");
+  const std::string forwardLighting = readRepoTextFile(
+      "src/renderer/forward/ForwardRasterLightingPassRecorder.cpp");
   const std::string plannerHeader = readRepoTextFile(
       "include/Container/renderer/bim/BimLightingOverlayPlanner.h");
   const std::string plannerSource =
@@ -8838,16 +8887,22 @@ TEST(RenderingConventionTests, BimLightingOverlaysUsePlanner) {
       readRepoTextFile("tests/CMakeLists.tests.cmake");
 
   const size_t lightingPass = lightingPassRecorder.find(
-      "void DeferredRasterLightingPassRecorder::record");
+      "void DeferredRasterLightingPassRecorder::record(");
   ASSERT_NE(lightingPass, std::string::npos);
   const std::string lightingBlock = lightingPassRecorder.substr(lightingPass);
 
   EXPECT_FALSE(contains(frameRecorder, "BimLightingOverlayPlanner.h"));
   EXPECT_TRUE(contains(lightingPassRecorder, "BimLightingOverlayRecorder.h"));
   EXPECT_FALSE(contains(lightingBlock, "bimLightingOverlayInputs"));
-  EXPECT_TRUE(contains(lightingBlock, "bimLightingOverlayFrameDrawSources"));
+  EXPECT_TRUE(contains(lightingBlock, "recordBimRasterOverlays(cmd, p, bimOverlays"));
+  EXPECT_TRUE(contains(lightingBlock,
+                       "recordBimRasterOverlays(cmd, p, overlays, BimRasterOverlayPhase::Display)"));
+  EXPECT_TRUE(contains(forwardLighting, "recordBimRasterOverlays(cmd, p, overlay)"));
   EXPECT_FALSE(contains(lightingBlock, "buildBimLightingOverlayPlan"));
-  EXPECT_TRUE(contains(lightingBlock, "recordBimLightingOverlayFrameCommands"));
+  EXPECT_FALSE(contains(forwardLighting, "buildBimLightingOverlayPlan"));
+  EXPECT_TRUE(contains(recorderSource, "buildBimLightingOverlayFramePlan(overlay)"));
+  EXPECT_TRUE(contains(recorderSource,
+                       "recordBimLightingOverlayFramePlanCommands(cmd, overlay, plan"));
   EXPECT_FALSE(contains(lightingBlock, "pipelineForBimLightingOverlay"));
   EXPECT_FALSE(contains(lightingBlock, "drawStyleOverlayRoutes"));
   EXPECT_FALSE(contains(lightingBlock, "drawOverlayPlan"));
@@ -8905,8 +8960,6 @@ TEST(RenderingConventionTests, BimIssueAndClashMarkersAreRendererPlumbed) {
       "include/Container/renderer/bim/BimLightingOverlayPlanner.h");
   const std::string lightingRecorder =
       readRepoTextFile("src/renderer/bim/BimLightingOverlayRecorder.cpp");
-  const std::string deferredLighting = readRepoTextFile(
-      "src/renderer/deferred/DeferredRasterLightingPassRecorder.cpp");
 
   EXPECT_TRUE(
       contains(frameRecorderHeader, "coordinationMarkerScene"));
@@ -8929,8 +8982,13 @@ TEST(RenderingConventionTests, BimIssueAndClashMarkersAreRendererPlumbed) {
   EXPECT_TRUE(contains(rendererFrontend, "coordinationOverlay"));
   EXPECT_TRUE(contains(lightingHeader, "CoordinationIssueMarker"));
   EXPECT_TRUE(contains(lightingHeader, "CoordinationClashMarker"));
-  EXPECT_TRUE(contains(lightingRecorder, "coordinationMarkers"));
-  EXPECT_TRUE(contains(deferredLighting, "coordinationMarkerScene"));
+  EXPECT_TRUE(contains(lightingRecorder,
+                       "overlayGeometry(inputs.bimDescriptorSet, bim.coordinationMarkerScene)"));
+  EXPECT_TRUE(contains(lightingRecorder, ".coordinationMarkers = markerGeometry"));
+  EXPECT_TRUE(contains(lightingRecorder,
+                       ".coordinationIssueMarkers = bim.coordinationIssueMarkerDrawCommands"));
+  EXPECT_TRUE(contains(lightingRecorder,
+                       ".coordinationClashMarkers = bim.coordinationClashMarkerDrawCommands"));
 }
 
 TEST(RenderingConventionTests,
@@ -8941,6 +8999,8 @@ TEST(RenderingConventionTests,
       readRepoTextFile("src/renderer/core/FrameRecorder.cpp");
   const std::string lightingPassRecorder = readRepoTextFile(
       "src/renderer/deferred/DeferredRasterLightingPassRecorder.cpp");
+  const std::string lightingOverlayRecorder =
+      readRepoTextFile("src/renderer/bim/BimLightingOverlayRecorder.cpp");
   const std::string sectionClipCapPlanner =
       readRepoTextFile("src/renderer/bim/BimSectionClipCapPassPlanner.cpp");
   const std::string pipelineTypes =
@@ -8973,16 +9033,14 @@ TEST(RenderingConventionTests,
       contains(frameRecorderHeader, "recordBimPointCloudPrimitivePass"));
   EXPECT_FALSE(contains(frameRecorderHeader, "recordBimCurvePrimitivePass"));
 
-  EXPECT_TRUE(
-      contains(lightingPassRecorder, "recordBimPrimitiveFramePassCommands"));
-  EXPECT_TRUE(
-      contains(lightingPassRecorder, "p.bim.primitivePasses.pointCloud"));
-  EXPECT_TRUE(contains(lightingPassRecorder, "p.bim.primitivePasses.curves"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder, "recordBimPrimitiveFramePassCommands"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder, "bim.primitivePasses.pointCloud"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder, "bim.primitivePasses.curves"));
   EXPECT_FALSE(contains(frameRecorder, "buildBimPrimitivePassPlan"));
-  EXPECT_TRUE(contains(lightingPassRecorder, "BimPrimitivePassKind::Points"));
-  EXPECT_TRUE(contains(lightingPassRecorder, "BimPrimitivePassKind::Curves"));
-  EXPECT_TRUE(contains(lightingPassRecorder, "primitivePassDrawLists"));
-  EXPECT_TRUE(contains(lightingPassRecorder, "BimPrimitivePassRecorder.h"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder, "BimPrimitivePassKind::Points"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder, "BimPrimitivePassKind::Curves"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder, "BimPrimitivePassKind::CurveStrokes"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder, "BimPrimitivePassRecorder.h"));
   EXPECT_FALSE(contains(frameRecorder, "recordBimPrimitivePassCommands"));
   EXPECT_TRUE(contains(lightingPassRecorder,
                        "DeferredRasterPipelineId::BimPointCloudDepth"));
@@ -9018,12 +9076,13 @@ TEST(RenderingConventionTests,
   EXPECT_TRUE(contains(primitivePlanner, "cpuDrawSources"));
   EXPECT_TRUE(contains(primitivePlanner, "draws.opaqueDrawCommands"));
   EXPECT_TRUE(contains(primitivePlanner, "draws.transparentDrawCommands"));
-  EXPECT_TRUE(
-      contains(lightingPassRecorder, "draws.opaqueSingleSidedDrawCommands"));
-  EXPECT_TRUE(contains(lightingPassRecorder,
-                       "draws.transparentSingleSidedDrawCommands"));
-  EXPECT_TRUE(contains(lightingPassRecorder, "p.bim.nativePointDraws"));
-  EXPECT_TRUE(contains(lightingPassRecorder, "p.bim.nativeCurveDraws"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder,
+                       ".opaqueSingleSidedDrawCommands = draws.opaqueSingleSidedDrawCommands"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder,
+                       ".transparentSingleSidedDrawCommands = draws.transparentSingleSidedDrawCommands"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder, "primitiveDrawLists(bim.nativePointDraws)"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder, "primitiveDrawLists(bim.nativeCurveDraws)"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder, "primitiveDrawLists(bim.nativeCurveStrokeDraws)"));
 
   EXPECT_TRUE(contains(bimFrameRoutingPlanner,
                        "plan.pointPrimitivePassEnabled = hasAnyGeometry"));
@@ -9064,16 +9123,14 @@ TEST(RenderingConventionTests,
       readRepoTextFile("src/renderer/core/FrameRecorder.cpp");
   const std::string deferredFrameGraphContext = readRepoTextFile(
       "src/renderer/deferred/DeferredRasterFrameGraphContext.cpp");
-  const std::string lightingPassRecorder = readRepoTextFile(
-      "src/renderer/deferred/DeferredRasterLightingPassRecorder.cpp");
+  const std::string lightingOverlayRecorder =
+      readRepoTextFile("src/renderer/bim/BimLightingOverlayRecorder.cpp");
   const std::string gpuVisibilityRecorder =
       readRepoTextFile("src/renderer/bim/BimFrameGpuVisibilityRecorder.cpp");
   const std::string primitivePlanner =
       readRepoTextFile("src/renderer/bim/BimPrimitivePassPlanner.cpp");
   const std::string primitiveRecorder =
       readRepoTextFile("src/renderer/bim/BimPrimitivePassRecorder.cpp");
-  const std::string rendererFrontend =
-      readRepoTextFile("src/renderer/core/RendererFrontend.cpp");
 
   const size_t slotStart =
       bimManagerHeader.find("enum class BimDrawCompactionSlot");
@@ -9082,59 +9139,52 @@ TEST(RenderingConventionTests,
   ASSERT_NE(slotEnd, std::string::npos);
   const std::string slotBlock =
       bimManagerHeader.substr(slotStart, slotEnd - slotStart);
-  const bool nativePrimitiveCompactionSlots =
-      contains(slotBlock, "NativePoint") || contains(slotBlock, "NativeCurve");
 
-  const size_t pointPass =
-      lightingPassRecorder.find("bimPointCloudPrimitivePassStyle");
+  const size_t rasterPass = lightingOverlayRecorder.find("void recordBimRasterOverlays(");
+  ASSERT_NE(rasterPass, std::string::npos);
+  const size_t pointPass = lightingOverlayRecorder.find(
+      "const auto &points = bim.primitivePasses.pointCloud;", rasterPass);
   ASSERT_NE(pointPass, std::string::npos);
-  const size_t curvePass =
-      lightingPassRecorder.find("bimCurvePrimitivePassStyle", pointPass);
+  const size_t curvePass = lightingOverlayRecorder.find(
+      "const auto &curves = bim.primitivePasses.curves;", pointPass);
   ASSERT_NE(curvePass, std::string::npos);
-  const size_t curveEnd =
-      lightingPassRecorder.find("BimSectionClipCapFramePassStyle", curvePass);
-  ASSERT_NE(curveEnd, std::string::npos);
+  const size_t displayPass = lightingOverlayRecorder.find(
+      "const auto &pointStyle = bim.pointCurveStyle.points;", curvePass);
+  ASSERT_NE(displayPass, std::string::npos);
   const std::string pointBlock =
-      lightingPassRecorder.substr(pointPass, curvePass - pointPass);
+      lightingOverlayRecorder.substr(pointPass, curvePass - pointPass);
   const std::string curveBlock =
-      lightingPassRecorder.substr(curvePass, curveEnd - curvePass);
+      lightingOverlayRecorder.substr(curvePass, displayPass - curvePass);
 
   EXPECT_TRUE(contains(slotBlock, "NativePointOpaque"));
   EXPECT_TRUE(contains(slotBlock, "NativePointTransparent"));
   EXPECT_TRUE(contains(slotBlock, "NativeCurveOpaque"));
   EXPECT_TRUE(contains(slotBlock, "NativeCurveTransparent"));
+  EXPECT_TRUE(contains(slotBlock, "NativeCurveStrokeOpaque"));
+  EXPECT_TRUE(contains(slotBlock, "NativeCurveStrokeTransparent"));
   EXPECT_FALSE(contains(frameRecorder, "prepareBimFrameGpuVisibility"));
   EXPECT_TRUE(
       contains(deferredFrameGraphContext, "prepareBimFrameGpuVisibility"));
   EXPECT_TRUE(contains(gpuVisibilityRecorder, "prepareDrawCompaction"));
   EXPECT_TRUE(contains(primitiveRecorder, "plan.cpuDrawSources"));
   EXPECT_TRUE(contains(primitiveRecorder, "plan.gpuSlots"));
-  EXPECT_FALSE(contains(pointBlock, "p.bim.draws"));
-  EXPECT_FALSE(contains(curveBlock, "p.bim.draws"));
-  EXPECT_TRUE(nativePrimitiveCompactionSlots);
-  const bool recorderConsumesNativePrimitiveCompaction =
-      contains(primitiveRecorder, "drawCompacted") &&
-      contains(primitiveRecorder, "drawCompactionReady") &&
-      contains(pointBlock, "p.bim.nativePointDrawsUseGpuVisibility") &&
-      contains(curveBlock, "p.bim.nativeCurveDrawsUseGpuVisibility");
-  if (recorderConsumesNativePrimitiveCompaction) {
-    EXPECT_TRUE(contains(primitiveRecorder, "plan.gpuSlots"));
-    EXPECT_TRUE(
-        contains(primitivePlanner, "BimDrawCompactionSlot::NativePointOpaque"));
-    EXPECT_TRUE(contains(primitivePlanner,
-                         "BimDrawCompactionSlot::NativePointTransparent"));
-    EXPECT_TRUE(
-        contains(primitivePlanner, "BimDrawCompactionSlot::NativeCurveOpaque"));
-    EXPECT_TRUE(contains(primitivePlanner,
-                         "BimDrawCompactionSlot::NativeCurveTransparent"));
-  } else {
-    EXPECT_TRUE(
-        contains(rendererFrontend, "gpuFilteredNativePrimitiveDrawSources"));
-    EXPECT_TRUE(contains(rendererFrontend, "return {};"))
-        << "RendererFrontend must keep CPU filtering enabled until "
-           "FrameRecorder "
-           "can consume native primitive GPU visibility.";
-  }
+  EXPECT_FALSE(contains(pointBlock, "bim.draws"));
+  EXPECT_FALSE(contains(curveBlock, "bim.draws"));
+  EXPECT_TRUE(contains(pointBlock,
+                       ".nativeDrawsUseGpuVisibility = bim.nativePointDrawsUseGpuVisibility"));
+  EXPECT_TRUE(contains(curveBlock,
+                       ".nativeDrawsUseGpuVisibility = bim.nativeCurveDrawsUseGpuVisibility"));
+  EXPECT_TRUE(contains(curveBlock,
+                       ".nativeDrawsUseGpuVisibility = bim.nativeCurveStrokeDrawsUseGpuVisibility"));
+  EXPECT_TRUE(contains(primitiveRecorder, "if (plan.gpuCompaction)"));
+  EXPECT_TRUE(contains(primitiveRecorder, "drawCompactionReady(slot)"));
+  EXPECT_TRUE(contains(primitiveRecorder, "drawCompacted(slot, cmd)"));
+  EXPECT_TRUE(contains(primitivePlanner, "BimDrawCompactionSlot::NativePointOpaque"));
+  EXPECT_TRUE(contains(primitivePlanner, "BimDrawCompactionSlot::NativePointTransparent"));
+  EXPECT_TRUE(contains(primitivePlanner, "BimDrawCompactionSlot::NativeCurveOpaque"));
+  EXPECT_TRUE(contains(primitivePlanner, "BimDrawCompactionSlot::NativeCurveTransparent"));
+  EXPECT_TRUE(contains(primitivePlanner, "BimDrawCompactionSlot::NativeCurveStrokeOpaque"));
+  EXPECT_TRUE(contains(primitivePlanner, "BimDrawCompactionSlot::NativeCurveStrokeTransparent"));
 }
 
 TEST(RenderingConventionTests,
@@ -9226,8 +9276,15 @@ TEST(RenderingConventionTests,
   EXPECT_TRUE(
       contains(deferredFrameState,
                "Native point/curve ranges are submitted by the dedicated"));
-  EXPECT_TRUE(
-      contains(lightingPassRecorder, ".nativeDraws = primitivePassDrawLists"));
+  EXPECT_TRUE(contains(lightingPassRecorder, "recordBimRasterOverlays"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      lightingOverlayRecorder,
+      "const auto nativePointDraws = primitiveDrawLists(bim.nativePointDraws);"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder, ".nativeDraws = nativePointDraws"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      lightingOverlayRecorder,
+      "const auto nativeCurveDraws = primitiveDrawLists(bim.nativeCurveDraws);"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder, ".nativeDraws = nativeCurveDraws"));
   EXPECT_TRUE(
       contains(primitivePlanner, "hasNativeDraws ? inputs_.nativeDraws"));
   EXPECT_TRUE(
@@ -9246,17 +9303,17 @@ TEST(RenderingConventionTests,
   EXPECT_TRUE(contains(lightingOverlayRecorder,
                        ".bimSelectionCommands = inputs.draws.bimSelection"));
   EXPECT_TRUE(
-      contains(lightingPassRecorder, "p.bim.draws.selectedDrawCommands"));
+      contains(lightingOverlayRecorder, "bim.draws.selectedDrawCommands"));
   EXPECT_TRUE(contains(lightingOverlayRecorder,
                        ".nativePointSelectionCommands = "
                        "inputs.draws.nativePointSelection"));
-  EXPECT_TRUE(contains(lightingPassRecorder,
-                       "p.bim.nativePointDraws.selectedDrawCommands"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder,
+                       ".nativePointSelection = bim.nativePointDraws.selectedDrawCommands"));
   EXPECT_TRUE(contains(lightingOverlayRecorder,
                        ".nativeCurveSelectionCommands = "
                        "inputs.draws.nativeCurveSelection"));
-  EXPECT_TRUE(contains(lightingPassRecorder,
-                       "p.bim.nativeCurveDraws.selectedDrawCommands"));
+  EXPECT_TRUE(contains(lightingOverlayRecorder,
+                       ".nativeCurveSelection = bim.nativeCurveDraws.selectedDrawCommands"));
   EXPECT_TRUE(contains(lightingOverlayRecorder, "plan.bimSelectionOutline"));
   EXPECT_TRUE(contains(lightingOverlayRecorder, "plan.nativePointSelection"));
   EXPECT_TRUE(contains(lightingOverlayRecorder, "plan.nativeCurveSelection"));
@@ -10392,7 +10449,12 @@ TEST(RenderingConventionTests, BimSectionClipCapsExposeShaderStyleContract) {
   EXPECT_TRUE(contains(pipelineBuilder, "bim_section_clip_cap_fill_pipeline"));
   EXPECT_TRUE(contains(pipelineBuilder, "bim_section_clip_cap_hatch_pipeline"));
   EXPECT_TRUE(contains(rendererFrontend, "bimClipCapHatchingUiState()"));
-  EXPECT_TRUE(contains(rendererFrontend, "makeBoxClipPlanes"));
+  EXPECT_TRUE(contains(rendererFrontend, "makeSceneBoxClip"));
+  EXPECT_TRUE(contains(rendererFrontend, ".boxClipPlaneCount = 6u"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      rendererFrontend,
+      "return makeSceneBoxClip(box.enabled, box.invert, box.min, box.max);"));
+  EXPECT_TRUE(contains(rendererFrontend, "const auto sceneClipState = effectiveSceneBoxClip()"));
   EXPECT_TRUE(contains(rendererFrontend, "updateSceneClipState"));
   EXPECT_TRUE(contains(rendererFrontend, "appendBimSectionCapClipPlane"));
   EXPECT_TRUE(contains(rendererFrontend, "invertedBoxClipCapsUnsupported"));
@@ -10481,7 +10543,18 @@ TEST(RenderingConventionTests, BimElevationViewUiReusesCameraAndRenderState) {
 
   EXPECT_TRUE(contains(rendererFrontend, "consumeBimElevationViewRequest"));
   EXPECT_TRUE(contains(rendererFrontend, "setBimElevationView"));
-  EXPECT_TRUE(contains(rendererFrontend, "uploadCameraBuffers()"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      rendererFrontend,
+      "subs_.cameraController->setBimElevationView(sceneState_.selectedMeshNode, "
+      "*elevationRequest); refreshCameraData();"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      rendererFrontend,
+      "subs_.cameraController->updateCameraBuffer(buffers_.cameraData, {});"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      rendererFrontend,
+      "refreshCameraData(); "
+      "SceneController::writeToBuffer(svc_.allocationManager, buffers_.cameras[imageIndex], "
+      "&buffers_.cameraData, sizeof(buffers_.cameraData));"));
 }
 
 TEST(RenderingConventionTests, BimTechnicalElevationRendererComposesPasses) {
@@ -10493,8 +10566,18 @@ TEST(RenderingConventionTests, BimTechnicalElevationRendererComposesPasses) {
       readRepoTextFile("src/renderer/deferred/DeferredRasterLighting.cpp");
   const std::string lightingPassRecorder = readRepoTextFile(
       "src/renderer/deferred/DeferredRasterLightingPassRecorder.cpp");
+  const std::string overlayRecorder =
+      readRepoTextFile("src/renderer/bim/BimLightingOverlayRecorder.cpp");
   const std::string rendererFrontend =
       readRepoTextFile("src/renderer/core/RendererFrontend.cpp");
+
+  const size_t capStyleStart = overlayRecorder.find(
+      "BimSectionClipCapFramePassStyle sectionClipCapStyle(");
+  ASSERT_NE(capStyleStart, std::string::npos);
+  const size_t capStyleEnd = overlayRecorder.find("[[nodiscard]] bool", capStyleStart);
+  ASSERT_NE(capStyleEnd, std::string::npos);
+  const std::string capStyleBlock =
+      overlayRecorder.substr(capStyleStart, capStyleEnd - capStyleStart);
 
   EXPECT_TRUE(contains(frameRecorderHeader, "FrameBimTechnicalElevationState"));
   EXPECT_TRUE(contains(frameRecorderHeader, "technicalElevation"));
@@ -10505,25 +10588,34 @@ TEST(RenderingConventionTests, BimTechnicalElevationRendererComposesPasses) {
                        "DeferredLightingBimTechnicalElevationSettings"));
   EXPECT_TRUE(contains(deferredLightingHeader, "bimTechnicalElevationEnabled"));
   EXPECT_TRUE(
-      contains(deferredLighting, "applyBimTechnicalElevationHiddenLineStyle"));
-  EXPECT_TRUE(
-      contains(deferredLighting, "state.wireframeSettings.depthTest = true"));
+      contains(deferredLighting, "applyBimTechnicalElevationStyle"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      deferredLighting, "state.wireframeSettings.depthTest = style.depthTestLines;"));
+  EXPECT_TRUE(contains(deferredLighting,
+                       "(!style.hiddenLineOverlay || style.depthTestLines)"));
   EXPECT_TRUE(
       contains(deferredLighting, "DeferredLightingWireframeMode::Overlay"));
 
   EXPECT_TRUE(contains(lightingPassRecorder, "p.bim.technicalElevation"));
-  EXPECT_TRUE(
-      contains(lightingPassRecorder, "technicalElevation.sectionCapsEnabled"));
-  EXPECT_TRUE(
-      contains(lightingPassRecorder, "technicalElevation.capHatchingEnabled"));
+  EXPECT_TRUE(contains(capStyleBlock, "const auto &elevation = bim.technicalElevation"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      capStyleBlock,
+      "const bool technicalCaps = elevation.enabled && elevation.sectionCapsEnabled;"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      capStyleBlock,
+      ".hatchEnabled = technicalCaps ? elevation.capHatchingEnabled : style.hatchEnabled"));
   EXPECT_TRUE(contains(lightingPassRecorder,
                        "recordDeferredDebugOverlayWireframeOverlayCommands"));
-  EXPECT_TRUE(contains(lightingPassRecorder,
+  EXPECT_TRUE(contains(lightingPassRecorder, "recordBimRasterOverlays"));
+  EXPECT_TRUE(contains(overlayRecorder,
                        "recordBimSectionClipCapFramePassCommands"));
   EXPECT_TRUE(
       contains(rendererFrontend, "BimElevationTechnicalStyle::HiddenLine"));
-  EXPECT_TRUE(
-      contains(rendererFrontend, "p.bim.technicalElevation.depthTestLines"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      rendererFrontend, "auto& technical = p.bim.technicalElevation;"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      rendererFrontend,
+      "technical.depthTestLines = technical.hiddenLineOverlay || wireframe.depthTest;"));
   EXPECT_TRUE(contains(rendererFrontend, "technicalCapsEnabled"));
   EXPECT_TRUE(contains(rendererFrontend, "capUi.capPreview"));
   EXPECT_TRUE(contains(rendererFrontend, "capUi.hatchingPreview"));
@@ -10624,9 +10716,34 @@ TEST(RenderingConventionTests, BimFramePassRecordingFacadesAreBimOwned) {
 
   for (const std::string *bimRecorder :
        {&surfaceHeader, &surfaceRecorder, &primitiveHeader, &primitiveRecorder,
-        &sectionHeader, &sectionRecorder, &lightingHeader, &lightingRecorder}) {
+        &sectionHeader, &sectionRecorder}) {
     EXPECT_EQ(bimRecorder->find("FrameRecordParams"), std::string::npos);
   }
+
+  // Shared raster orchestration consumes FrameRecordParams. The drawing
+  // facade and planner still consume only their dedicated inputs.
+  const auto lightingInputBegin =
+      lightingHeader.find("struct BimLightingOverlayGeometryBinding");
+  const auto lightingInputEnd =
+      lightingHeader.find("enum class BimRasterOverlayPhase", lightingInputBegin);
+  const auto lightingFacadeBegin = lightingRecorder.find(
+      "BimLightingOverlayInputs buildBimLightingOverlayFramePlanInputs(");
+  const auto lightingFacadeEnd = lightingRecorder.find(
+      "bool hasBimRasterDisplayOverlays(", lightingFacadeBegin);
+  ASSERT_NE(lightingInputBegin, std::string::npos);
+  ASSERT_NE(lightingInputEnd, std::string::npos);
+  ASSERT_NE(lightingFacadeBegin, std::string::npos);
+  ASSERT_NE(lightingFacadeEnd, std::string::npos);
+  EXPECT_FALSE(contains(lightingHeader.substr(
+                            lightingInputBegin, lightingInputEnd - lightingInputBegin),
+                        "FrameRecordParams"));
+  EXPECT_FALSE(contains(lightingRecorder.substr(
+                            lightingFacadeBegin, lightingFacadeEnd - lightingFacadeBegin),
+                        "FrameRecordParams"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      lightingHeader, "recordBimRasterOverlays(VkCommandBuffer cmd, "
+                      "const FrameRecordParams &p, "
+                      "const BimRasterOverlayRecordInputs &inputs,"));
 }
 
 TEST(RenderingConventionTests, BimGenericPropertiesAndGeoreferenceReachUi) {
@@ -10718,7 +10835,8 @@ TEST(RenderingConventionTests, BimSectionPlaneVisualIsEditableAndRendered) {
   EXPECT_TRUE(contains(bimManager, "sectionPlaneVisualGeometrySignature_"));
   EXPECT_TRUE(contains(overlayPlannerHeader, "SectionPlaneVisual ="));
   EXPECT_TRUE(contains(overlayRecorder, "sectionPlaneVisualGeometryReady"));
-  EXPECT_TRUE(contains(lightingPassRecorder, "sectionPlaneVisualScene"));
+  EXPECT_TRUE(contains(lightingPassRecorder, "recordBimRasterOverlays"));
+  EXPECT_TRUE(contains(overlayRecorder, "bim.sectionPlaneVisualScene"));
   EXPECT_TRUE(contains(rendererFrontend, "rebuildSectionPlaneVisualGeometry"));
   EXPECT_TRUE(contains(rendererFrontend, "transformingSectionPlane"));
 }
