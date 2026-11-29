@@ -1,5 +1,11 @@
+#include <Container/ecs/World.h>
+#include <Container/renderer/debug/DebugRenderState.h>
 #include <Container/renderer/picking/RenderSurfaceInteractionController.h>
+#include <Container/renderer/scene/CameraController.h>
+#include <Container/utility/AllocationManager.h>
 #include <Container/utility/InputManager.h>
+#include <Container/utility/SceneGraph.h>
+#include <Container/utility/SwapChainManager.h>
 #include <Container/common/CommonGLFW.h>
 
 #include <gtest/gtest.h>
@@ -187,5 +193,58 @@ TEST(TransformGestureLifecycle, DefaultCallbacksPreserveOrdinaryObjectGestureBeh
   input.handleMouseButton(GLFW_MOUSE_BUTTON_LEFT,GLFW_RELEASE);
   controller.processTransformGestureLifecycle(input.frameSnapshot(),{});
   EXPECT_EQ(controller.state().gesture,ViewportGesture::None);
+}
+
+class ViewportMeasurementInput : public testing::Test {
+protected:
+  container::gpu::AllocationManager allocation;
+  container::gpu::SwapChainManager swapchain{nullptr, VK_NULL_HANDLE,
+                                             VK_NULL_HANDLE, VK_NULL_HANDLE, {}};
+  container::scene::SceneGraph graph;
+  container::ecs::World world;
+  InputManager input;
+  container::renderer::CameraController camera{nullptr, allocation, swapchain,
+      graph, nullptr, nullptr, world, input};
+  container::renderer::DebugRenderState debug;
+  Controller controller;
+  Controller::Context context{input, camera, debug};
+};
+
+TEST_F(ViewportMeasurementInput, RoutesEveryQueuedPressAtItsOwnPosition) {
+  controller.setTool(ViewportTool::Measure);
+  std::vector<std::array<double, 2>> points;
+  context.selectAtCursor = [&](double x, double y) { points.push_back({x, y}); };
+  input.enqueueMouseDelta(17, 29);
+  input.handleMouseButton(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
+  input.handleMouseButton(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE);
+  input.enqueueMouseDelta(61, 35);
+  input.handleMouseButton(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS);
+  input.handleMouseButton(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE);
+  input.enqueueMouseDelta(64, 39);
+
+  controller.process(context);
+  controller.process(context);
+  EXPECT_EQ(points, (std::vector<std::array<double, 2>>{{17, 29}, {61, 35}}));
+}
+
+TEST_F(ViewportMeasurementInput, BackspaceRespectsKeyboardCaptureAndActiveTool) {
+  int undos = 0;
+  context.undoMeasurementPoint = [&] { ++undos; };
+  const auto backspace = [&] {
+    input.handleKey(GLFW_KEY_BACKSPACE, GLFW_PRESS);
+    input.handleKey(GLFW_KEY_BACKSPACE, GLFW_RELEASE);
+    controller.process(context);
+  };
+
+  backspace();
+  EXPECT_EQ(undos, 0);
+  controller.setTool(ViewportTool::Measure);
+  context.guiCapturingKeyboard = true;
+  backspace();
+  EXPECT_EQ(undos, 0);
+  context.guiCapturingKeyboard = false;
+  backspace();
+  EXPECT_EQ(undos, 1);
+  EXPECT_EQ(controller.state().tool, ViewportTool::Measure);
 }
 } // namespace

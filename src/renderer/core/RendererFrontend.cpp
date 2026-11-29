@@ -5293,6 +5293,10 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
         clearMeasurementCandidate();
         return true;
       },
+      .undoMeasurementPoint = [this]() {
+        if (subs_.guiManager && subs_.guiManager->undoMeasurementPoint())
+          clearMeasurementCandidate();
+      },
   });
   } catch (const std::exception& error) {
     if(!hasSelectedEditableLight && !lightEditGestureActive()) throw;

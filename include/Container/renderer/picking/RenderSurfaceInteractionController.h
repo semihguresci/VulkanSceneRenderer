@@ -53,6 +53,7 @@ class RenderSurfaceInteractionController {
     TransformGestureCallbacks transformGestureCallbacks{};
     std::function<void()> cancelMeasurement{};
     std::function<bool()> finishMeasurement{};
+    std::function<void()> undoMeasurementPoint{};
   };
 
   void process(Context context);

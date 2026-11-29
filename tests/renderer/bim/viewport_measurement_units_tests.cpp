@@ -1,6 +1,7 @@
 #include "Container/renderer/bim/ViewportMeasurementUnits.h"
 
 #include <gtest/gtest.h>
+#include <glm/mat4x4.hpp>
 
 #include <algorithm>
 #include <array>
@@ -79,6 +80,117 @@ TEST(ViewportMeasurementUnits, KeepsSmallSpansAtLargeOriginsAndRejectsNonfiniteI
   EXPECT_FALSE(MeasureViewportDistance(a, b, -1.0));
   EXPECT_FALSE(MeasureViewportDistance(a,
       {std::numeric_limits<double>::infinity(), 0, 0}, 1.0));
+}
+
+TEST(ViewportMeasurementUnits, TransformedRulerSeparatesChainFromDirectEndpointSpan) {
+  // Nonuniform scale, a quarter turn about project up, and a site placement.
+  const glm::dmat4 rendererFromLocal{{0.0, 0.0, -3.0, 0.0},
+                                    {0.0, 4.0, 0.0, 0.0},
+                                    {2.0, 0.0, 0.0, 0.0},
+                                    {260000.0, 150.0, -6160000.0, 1.0}};
+  const std::array local{glm::dvec3(0.0, 0.0, 0.0), glm::dvec3(1.0, 0.0, 0.0),
+                         glm::dvec3(1.0, 1.0, 0.0)};
+  std::array<glm::dvec3, 3> world{};
+  std::ranges::transform(local, world.begin(), [&](glm::dvec3 point) {
+    return glm::dvec3(rendererFromLocal * glm::dvec4(point, 1.0));
+  });
+
+  const auto result = MeasureViewportRuler(world, 1.0);
+  ASSERT_TRUE(result);
+  ASSERT_EQ(result->segments.size(), 2u);
+  EXPECT_DOUBLE_EQ(result->segments[0].distance, 3.0);
+  EXPECT_DOUBLE_EQ(result->segments[0].horizontalDistance, 3.0);
+  EXPECT_DOUBLE_EQ(result->segments[0].elevationDelta, 0.0);
+  EXPECT_DOUBLE_EQ(result->segments[1].distance, 4.0);
+  EXPECT_DOUBLE_EQ(result->segments[1].horizontalDistance, 0.0);
+  EXPECT_DOUBLE_EQ(result->segments[1].elevationDelta, 4.0);
+  EXPECT_DOUBLE_EQ(result->total.distance, 7.0);
+  EXPECT_DOUBLE_EQ(result->total.horizontalDistance, 3.0);
+  EXPECT_DOUBLE_EQ(result->total.elevationDelta, 4.0);
+  EXPECT_DOUBLE_EQ(result->endpointSpan.distance, 5.0);
+  EXPECT_DOUBLE_EQ(result->endpointSpan.horizontalDistance, 3.0);
+  EXPECT_DOUBLE_EQ(result->endpointSpan.elevationDelta, 4.0);
+}
+
+TEST(ViewportMeasurementUnits, IfcMillimetresAndGltfMetresShareCanonicalRulerValues) {
+  const std::array ifcCoordinates{glm::dvec3(0.0, 0.0, 0.0), glm::dvec3(3000.0, 0.0, 0.0),
+                                 glm::dvec3(3000.0, 0.0, 4000.0)};
+  const std::array gltfWorld{glm::dvec3(0.0, 0.0, 0.0), glm::dvec3(3.0, 0.0, 0.0),
+                             glm::dvec3(3.0, 4.0, 0.0)};
+  const double ifcMetresPerSourceUnit = 0.001;
+  const double ifcImportScale = 2.0;
+  std::array<glm::dvec3, 3> ifcWorld{};
+  std::ranges::transform(ifcCoordinates, ifcWorld.begin(), [&](glm::dvec3 point) {
+    // The IFC import normalizes the declared Z-up and millimetre units before
+    // applying the user's import scale. Measurement reverses only that scale.
+    return glm::dvec3(point.x, point.z, -point.y) * ifcMetresPerSourceUnit * ifcImportScale;
+  });
+  const std::array ifcPointScales{MeasurementPointUnits{true, 1.0 / ifcImportScale},
+                                 MeasurementPointUnits{true, 1.0 / ifcImportScale},
+                                 MeasurementPointUnits{true, 1.0 / ifcImportScale}};
+  const auto ifcScale = ResolveMeasurementScale(ifcPointScales, {}, {});
+  ASSERT_EQ(ifcScale.status, MeasurementUnitStatus::Known);
+  ASSERT_TRUE(ifcScale.metersPerRendererUnit);
+  const auto ifc = MeasureViewportRuler(ifcWorld, *ifcScale.metersPerRendererUnit);
+  const auto gltf = MeasureViewportRuler(gltfWorld, 1.0);
+  ASSERT_TRUE(ifc && gltf);
+  ASSERT_EQ(ifc->segments.size(), gltf->segments.size());
+  for (size_t index = 0; index < ifc->segments.size(); ++index) {
+    EXPECT_DOUBLE_EQ(ifc->segments[index].distance, gltf->segments[index].distance);
+    EXPECT_DOUBLE_EQ(ifc->segments[index].horizontalDistance, gltf->segments[index].horizontalDistance);
+    EXPECT_DOUBLE_EQ(ifc->segments[index].elevationDelta, gltf->segments[index].elevationDelta);
+  }
+  EXPECT_DOUBLE_EQ(ifc->total.distance, gltf->total.distance);
+  EXPECT_DOUBLE_EQ(ifc->endpointSpan.distance, gltf->endpointSpan.distance);
+}
+
+TEST(ViewportMeasurementUnits, RulerKeepsZeroSegmentsAndSignsElevationAcrossAChain) {
+  const std::array points{glm::dvec3(0.0, 0.0, 0.0), glm::dvec3(3.0, 0.0, 0.0),
+                          glm::dvec3(3.0, 0.0, 0.0), glm::dvec3(3.0, 4.0, 0.0),
+                          glm::dvec3(3.0, -2.0, 0.0)};
+  const auto result = MeasureViewportRuler(points, 1.0);
+  ASSERT_TRUE(result);
+  ASSERT_EQ(result->segments.size(), 4u);
+  EXPECT_DOUBLE_EQ(result->segments[1].distance, 0.0);
+  EXPECT_DOUBLE_EQ(result->segments[1].horizontalDistance, 0.0);
+  EXPECT_DOUBLE_EQ(result->segments[1].elevationDelta, 0.0);
+  EXPECT_DOUBLE_EQ(result->segments[3].elevationDelta, -6.0);
+  EXPECT_DOUBLE_EQ(result->total.distance, 13.0);
+  EXPECT_DOUBLE_EQ(result->total.elevationDelta, -2.0);
+  EXPECT_DOUBLE_EQ(result->endpointSpan.elevationDelta, -2.0);
+}
+
+TEST(ViewportMeasurementUnits, RulerRejectsIncompleteInvalidAndOverflowingInputs) {
+  const std::array invalid{glm::dvec3(0.0),
+                            glm::dvec3(std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0),
+                            glm::dvec3(1.0, 1.0, 0.0)};
+  const std::array tooLong{glm::dvec3(0.0), glm::dvec3(8.0e307, 0.0, 0.0),
+                            glm::dvec3(0.0), glm::dvec3(8.0e307, 0.0, 0.0)};
+  EXPECT_FALSE(MeasureViewportRuler({}, 1.0));
+  EXPECT_FALSE(MeasureViewportRuler(std::span{invalid}.first(1), 1.0));
+  EXPECT_FALSE(MeasureViewportRuler(invalid, 1.0));
+  EXPECT_FALSE(MeasureViewportRuler(tooLong, 1.0));
+  EXPECT_FALSE(MeasureViewportRuler(tooLong, 0.0));
+}
+
+TEST(ViewportMeasurementUnits, DisplayPreferenceKeepsCanonicalMetresAndUncalibratedUnits) {
+  const std::array anchors{glm::dvec3(0.0), glm::dvec3(3.0, 4.0, 0.0)};
+  const auto ruler = MeasureViewportRuler(anchors, 1.0);
+  ASSERT_TRUE(ruler);
+  const auto meters = GetMeasurementDisplayUnits(MeasurementDisplayUnit::Meters, true);
+  const auto centimeters = GetMeasurementDisplayUnits(MeasurementDisplayUnit::Centimeters, true);
+  const auto millimeters = GetMeasurementDisplayUnits(MeasurementDisplayUnit::Millimeters, true);
+  EXPECT_STREQ(meters.suffix, "m");
+  EXPECT_STREQ(centimeters.suffix, "cm");
+  EXPECT_STREQ(millimeters.suffix, "mm");
+  EXPECT_DOUBLE_EQ(ruler->total.distance * meters.multiplier, 5.0);
+  EXPECT_DOUBLE_EQ(ruler->total.distance * centimeters.multiplier, 500.0);
+  EXPECT_DOUBLE_EQ(ruler->total.distance * millimeters.multiplier, 5000.0);
+  EXPECT_DOUBLE_EQ(ruler->total.distance, 5.0);
+
+  const auto unknown = GetMeasurementDisplayUnits(MeasurementDisplayUnit::Millimeters, false);
+  EXPECT_STREQ(unknown.suffix, "renderer units");
+  EXPECT_DOUBLE_EQ(unknown.multiplier, 1.0);
 }
 
 } // namespace
