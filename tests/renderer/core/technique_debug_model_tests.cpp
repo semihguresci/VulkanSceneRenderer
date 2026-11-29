@@ -1,4 +1,6 @@
 #include "Container/renderer/deferred/DeferredRasterTechnique.h"
+#include "Container/renderer/core/FrameRecorder.h"
+#include "Container/renderer/core/RenderGraph.h"
 #include "Container/renderer/core/RenderTechnique.h"
 #include "Container/renderer/core/TechniqueDebugModel.h"
 #include "Container/renderer/debug/DebugUiPresenter.h"
@@ -674,12 +676,12 @@ TEST(TechniqueDebugModelTests,
   container::renderer::RenderGraphDebugModel debugModel{};
   debugModel.passes.push_back(
       {.passName = "Lighting",
-       .enabled = false,
+       .enabled = true,
        .active = false,
        .locked = true,
        .autoDisabled = true,
-       .skipReason = "Disabled",
-       .dependencyNote = "inactive: disabled by test"});
+       .skipReason = "missing resource",
+       .dependencyNote = "Missing SceneColor."});
 
   container::renderer::DebugUiPresenter::publishRenderGraphDebugModel(
       guiManager, debugModel);
@@ -688,10 +690,100 @@ TEST(TechniqueDebugModelTests,
   const container::ui::RenderPassToggle& toggle =
       guiManager.renderPassToggles().front();
   EXPECT_EQ(toggle.name, "Lighting");
-  EXPECT_FALSE(toggle.enabled);
+  EXPECT_EQ(toggle.passId, static_cast<uint32_t>(container::renderer::RenderPassId::Lighting));
+  EXPECT_EQ(toggle.state, container::ui::GuiRenderPassState::Blocked);
+  EXPECT_TRUE(toggle.enabled);
   EXPECT_TRUE(toggle.locked);
   EXPECT_TRUE(toggle.autoDisabled);
-  EXPECT_EQ(toggle.dependencyNote, "inactive: disabled by test");
+  EXPECT_EQ(toggle.dependencyNote, "Missing SceneColor. This pass is protected by the renderer.");
+}
+
+TEST(TechniqueDebugModelTests, DiagnosticsWindowKeepsExistingDockIdentity) {
+  EXPECT_EQ(ImHashStr("Renderer Diagnostics###Renderer Telemetry"),
+            ImHashStr("Renderer Telemetry"));
+}
+
+TEST(TechniqueDebugModelTests, DebugPresenterDistinguishesPreparedAndStalePassStates) {
+  using namespace container::renderer;
+  using container::ui::GuiRenderPassState;
+  const auto noop = [](VkCommandBuffer, const FrameRecordParams&) {};
+  RenderGraph graph;
+  graph.addPass(RenderPassId::Lighting, {}, noop);
+  graph.addPass(RenderPassId::Bloom, {RenderPassId::Lighting}, noop);
+  ASSERT_TRUE(graph.setPassResourceAccess(RenderPassId::Lighting, {}, {}, {}));
+  ASSERT_TRUE(graph.setPassResourceAccess(RenderPassId::Bloom, {}, {}, {}));
+  ASSERT_TRUE(graph.setPassReadiness(RenderPassId::Lighting, [](const FrameRecordParams&) {
+    return RenderPassReadiness{.ready = false, .skipReason = RenderPassSkipReason::NotNeeded};
+  }));
+
+  container::ui::GuiManager gui;
+  const auto& rows = gui.renderPassToggles();
+  DebugUiPresenter::publishRenderPasses(gui, graph);
+  ASSERT_EQ(rows.size(), 2u);
+  EXPECT_EQ(rows[0].state, GuiRenderPassState::Pending);
+  EXPECT_TRUE(rows[0].locked);
+  EXPECT_EQ(rows[1].state, GuiRenderPassState::Pending);
+  EXPECT_FALSE(graph.hasCurrentPreparedFrame());
+
+  graph.execute(VK_NULL_HANDLE, {});
+  ASSERT_TRUE(graph.hasCurrentPreparedFrame());
+  DebugUiPresenter::publishRenderPasses(gui, graph);
+  EXPECT_EQ(rows[0].state, GuiRenderPassState::NotNeeded);
+  EXPECT_FALSE(rows[0].autoDisabled);
+  EXPECT_TRUE(contains(rows[0].dependencyNote, "protected"));
+  EXPECT_EQ(rows[1].state, GuiRenderPassState::Blocked);
+  EXPECT_EQ(rows[1].dependencyNote, "Requires Lighting.");
+
+  ASSERT_TRUE(graph.setPassReadiness(RenderPassId::Lighting, {}));
+  EXPECT_FALSE(graph.hasCurrentPreparedFrame());
+  DebugUiPresenter::publishRenderPasses(gui, graph);
+  EXPECT_EQ(rows[0].state, GuiRenderPassState::Pending);
+  EXPECT_EQ(rows[1].state, GuiRenderPassState::Pending);
+
+  graph.execute(VK_NULL_HANDLE, {});
+  DebugUiPresenter::publishRenderPasses(gui, graph);
+  EXPECT_EQ(rows[0].state, GuiRenderPassState::Active);
+  EXPECT_EQ(rows[1].state, GuiRenderPassState::Active);
+  EXPECT_TRUE(rows[1].dependencyNote.empty());
+}
+
+TEST(TechniqueDebugModelTests, DebugPresenterPreservesRequestedDependentToggles) {
+  using namespace container::renderer;
+  using container::ui::GuiRenderPassState;
+  const auto noop = [](VkCommandBuffer, const FrameRecordParams&) {};
+  RenderGraph graph;
+  graph.addPass(RenderPassId::FrustumCull, {}, noop);
+  graph.addPass(RenderPassId::OcclusionCull, {RenderPassId::FrustumCull}, noop);
+  ASSERT_TRUE(graph.setPassResourceAccess(RenderPassId::FrustumCull, {}, {}, {}));
+  ASSERT_TRUE(graph.setPassResourceAccess(RenderPassId::OcclusionCull, {}, {}, {}));
+
+  container::ui::GuiManager gui;
+  auto& rows = gui.renderPassToggles();
+  DebugUiPresenter::publishRenderPasses(gui, graph);
+  ASSERT_EQ(rows.size(), 2u);
+
+  rows[0].enabled = false;
+  EXPECT_TRUE(DebugUiPresenter::applyRenderPassToggles(gui, graph));
+  EXPECT_FALSE(graph.findPass(RenderPassId::OcclusionCull)->enabled);
+  EXPECT_EQ(rows[0].state, GuiRenderPassState::Disabled);
+  EXPECT_TRUE(rows[1].enabled);
+  EXPECT_EQ(rows[1].state, GuiRenderPassState::Blocked);
+  EXPECT_EQ(rows[1].dependencyNote, "Requires FrustumCull.");
+  EXPECT_FALSE(DebugUiPresenter::applyRenderPassToggles(gui, graph));
+
+  rows[0].enabled = true;
+  DebugUiPresenter::applyRenderPassToggles(gui, graph);
+  EXPECT_TRUE(graph.findPass(RenderPassId::OcclusionCull)->enabled);
+  EXPECT_EQ(rows[1].state, GuiRenderPassState::Pending);
+
+  rows[0].enabled = false;
+  DebugUiPresenter::applyRenderPassToggles(gui, graph);
+  rows[1].enabled = false;
+  rows[0].enabled = true;
+  DebugUiPresenter::applyRenderPassToggles(gui, graph);
+  EXPECT_FALSE(graph.findPass(RenderPassId::OcclusionCull)->enabled);
+  EXPECT_FALSE(rows[1].enabled);
+  EXPECT_EQ(rows[1].state, GuiRenderPassState::Disabled);
 }
 
 TEST(TechniqueDebugModelTests,

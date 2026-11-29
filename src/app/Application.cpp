@@ -33,7 +33,11 @@
 #include <utility>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
+#include <dwmapi.h>
+#else
 #include <sys/file.h>
 #endif
 
@@ -266,7 +270,7 @@ void Application::initWindow() {
   container::window::WindowManager::WindowConfig windowConfig{};
   windowConfig.width = config_.windowWidth;
   windowConfig.height = config_.windowHeight;
-  windowConfig.title = "Vulkan";
+  windowConfig.title = "VulkanSceneRenderer";
   windowConfig.visible = config_.windowVisible;
   windowConfig.decorated = config_.windowDecorated;
   windowConfig.focused = config_.windowVisible;
@@ -274,6 +278,14 @@ void Application::initWindow() {
   window_ = windowManager_->createWindow(windowConfig);
 
   GLFWwindow* nativeWindow = window_->getNativeWindow();
+#ifdef _WIN32
+  if (windowConfig.visible && windowConfig.decorated) {
+    const BOOL followDarkMode = TRUE;
+    (void)DwmSetWindowAttribute(glfwGetWin32Window(nativeWindow),
+                                DWMWA_USE_IMMERSIVE_DARK_MODE, &followDarkMode,
+                                sizeof(followDarkMode));
+  }
+#endif
   inputManager_ = std::make_unique<container::window::InputManager>();
   inputManager_->setWindow(nativeWindow);
   windowInputBridge_ = std::make_unique<container::renderer::WindowInputBridge>(

@@ -1564,7 +1564,15 @@ private:
   void discoverSampleModels();
   [[nodiscard]] GuiPanelBounds drawEditorDockspace(bool showSensors, bool showReplay,
                                                   bool resetLayout);
+  enum class RendererDiagnosticsTab { Viewport, Timing, Passes, AssetStreaming };
+  void openRendererDiagnostics(std::optional<RendererDiagnosticsTab> tab = std::nullopt);
   void drawRendererTelemetryWindow(const GuiPanelBounds &workArea);
+  void drawRasterDisplaySelector(const char *label);
+  void drawReferenceDisplaySelector(const char *label);
+  void drawRendererDiagnosticsViewport();
+  void drawRendererDiagnosticsTiming();
+  void drawRendererDiagnosticsPasses();
+  void drawRendererDiagnosticsAssets();
   void drawMeasurementPointInput(size_t index);
   [[nodiscard]] container::renderer::MeasurementScale measurementDraftScale() const;
   void drawDdgiControls();
@@ -1731,6 +1739,12 @@ private:
   std::optional<ModelLoadRequest> pendingModelLoadRequest_{};
   std::optional<bool> sceneControlsVisible_;
   bool rendererTelemetryVisible_{};
+  bool rendererDiagnosticsFocusRequested_{};
+  std::optional<RendererDiagnosticsTab> requestedRendererDiagnosticsTab_{};
+  int rendererDiagnosticsPassFilter_{0};
+  std::string rendererDiagnosticsPassSearch_{};
+  std::string rendererDiagnosticsSelectedPassName_{};
+  std::optional<uint32_t> rendererDiagnosticsSelectedPassId_{};
   uint8_t pendingEditorSection_{};
   bool pendingOpenModel_{}, pendingMergeModel_{}, pendingSaveAs_{}, pendingImageExport_{};
   GuiRenderTechniqueDebugState renderTechniqueDebugState_{};

@@ -3,17 +3,29 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace container::ui {
 
+enum class GuiRenderPassState : uint8_t {
+  Pending,
+  Active,
+  Disabled,
+  Blocked,
+  NotNeeded,
+};
+
 struct RenderPassToggle {
   std::string name;
+  // The editor request survives a temporary dependency block.
   bool enabled{true};
   bool locked{false};
   bool autoDisabled{false};
   std::string dependencyNote{};
+  std::optional<uint32_t> passId{};
+  GuiRenderPassState state{GuiRenderPassState::Pending};
 };
 
 struct GuiRenderTechniqueDisplayMode {
