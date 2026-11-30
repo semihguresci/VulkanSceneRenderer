@@ -241,7 +241,7 @@ TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   auto future = bytes;
   const auto version = future.find("\"version\": 3");
   ASSERT_NE(version, std::string::npos);
-  future[version + std::string_view("\"version\": ").size()] = '9';
+  future.replace(version + std::string_view("\"version\": ").size(), 1, "10");
   writeFileAtomically(manifest, future);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
 }
@@ -469,6 +469,108 @@ TEST_F(ReviewProjectTest, PartsListBudgetsCoverAllSavedScenes) {
     first.itemNumbers.push_back({"occurrence:" + std::to_string(item), item});
   EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
   EXPECT_FALSE(fs::exists(manifest));
+}
+
+BimConstructionSchedule ConstructionSchedule(const ReviewProjectSource &source) {
+  const auto date = ParseBimScheduleDate;
+  const BimScheduleBinding column{"2kRTs98J1DoyIGseRfnQys", "architecture"};
+  const BimScheduleBinding temporary{"0BBBBBBBBBBBBBBBBBBBBB", "temporary"};
+  return {.sourceKey = source.key, .sourceRevision = ReviewProjectSourceRevision(source),
+          .tasks = {
+              {.id = "Install column", .action = BimTaskAction::Install,
+               .plannedStart = date("2028-02-29"), .plannedFinish = date("2028-03-03"),
+               .actualStart = date("2028-03-01"), .actualFinish = date("2028-03-04"), .bindings = {column}},
+              {.id = "Remove column", .action = BimTaskAction::Remove,
+               .plannedStart = date("2028-03-02"), .plannedFinish = date("2028-03-07"),
+               .actualFinish = date("2028-03-09"), .bindings = {column}},
+              {.id = "Temporary access", .action = BimTaskAction::Temporary,
+               .plannedStart = date("2028-03-02"), .plannedFinish = date("2028-03-05"), .bindings = {temporary}},
+          },
+          .date = date("2028-02-28"), .track = BimScheduleTrack::Actual, .enabled = true};
+}
+
+TEST_F(ReviewProjectTest, ConstructionScheduleRoundTripsTimelineAndKeepsItsOriginalIfcRevision) {
+  auto project = Project();
+  project.explosionViews = {FastenerExplosion(project.sources.front())};
+  project.assemblyParts = {FastenerParts(project.sources.front())};
+  SaveReviewProject(manifest, project);
+  EXPECT_NE(ReadText(manifest).find("\"version\": 8"), std::string::npos);
+  EXPECT_EQ(ReadText(manifest).find("\"constructionSchedule\""), std::string::npos);
+  EXPECT_FALSE(LoadReviewProject(manifest).constructionSchedule);
+
+  project.constructionSchedule = ConstructionSchedule(project.sources[1]);
+  const auto fingerprint = FingerprintReviewProject(project);
+  SaveReviewProject(manifest, project);
+  const auto bytes = ReadText(manifest);
+  EXPECT_NE(bytes.find("\"version\": 9"), std::string::npos);
+  EXPECT_NE(bytes.find("\"date\": \"2028-02-28\""), std::string::npos);
+  EXPECT_NE(bytes.find("\"plannedStart\": \"2028-02-29\""), std::string::npos);
+  EXPECT_NE(bytes.find("\"actualStart\": null"), std::string::npos);
+  EXPECT_NE(bytes.find("\"actualFinish\": null"), std::string::npos);
+  auto reopened = LoadReviewProject(manifest);
+  ASSERT_EQ(reopened.constructionSchedule, project.constructionSchedule);
+  EXPECT_EQ(reopened.assemblyParts, project.assemblyParts);
+  EXPECT_EQ(reopened.explosionViews, project.explosionViews);
+  EXPECT_EQ(FingerprintReviewProject(reopened), fingerprint);
+
+  auto edited = reopened;
+  edited.constructionSchedule->date = ParseBimScheduleDate("2028-04-01");
+  edited.constructionSchedule->track = BimScheduleTrack::Planned;
+  edited.constructionSchedule->enabled = false;
+  EXPECT_NE(FingerprintReviewProject(edited), fingerprint);
+  SaveReviewProject(manifest, edited);
+  EXPECT_EQ(LoadReviewProject(manifest).constructionSchedule, edited.constructionSchedule);
+
+  writeFileAtomically(bim, "revised IFC");
+  reopened.sources[1].fingerprint = FingerprintFileContent(bim);
+  SaveReviewProject(manifest, reopened);
+  const auto relinked = LoadReviewProject(manifest);
+  ASSERT_EQ(relinked.constructionSchedule, project.constructionSchedule);
+  EXPECT_NE(relinked.constructionSchedule->sourceRevision, ReviewProjectSourceRevision(relinked.sources[1]));
+}
+
+TEST_F(ReviewProjectTest, RejectsInvalidConstructionSchedulesBeforePublishingAndWhenOpening) {
+  auto project = Project();
+  project.constructionSchedule = ConstructionSchedule(project.sources[1]);
+  SaveReviewProject(manifest, project);
+  const auto saved = ReadText(manifest);
+  const auto rejectSchedule = [&](auto edit) {
+    auto invalid = project;
+    edit(*invalid.constructionSchedule);
+    EXPECT_THROW(SaveReviewProject(manifest, invalid), std::invalid_argument);
+    EXPECT_EQ(ReadText(manifest), saved);
+  };
+  rejectSchedule([](auto &schedule) { schedule.sourceKey = "primary"; });
+  rejectSchedule([](auto &schedule) { schedule.sourceKey = "absent"; });
+  rejectSchedule([](auto &schedule) { schedule.sourceRevision.digest = "invalid"; });
+  rejectSchedule([](auto &schedule) { schedule.date = std::numeric_limits<int32_t>::max(); });
+  rejectSchedule([](auto &schedule) { schedule.track = static_cast<BimScheduleTrack>(9); });
+  rejectSchedule([](auto &schedule) { schedule.tasks.push_back(schedule.tasks.front()); });
+  rejectSchedule([](auto &schedule) {
+    auto &task = schedule.tasks.front();
+    task.actualFinish = *task.actualStart - 1;
+  });
+  rejectSchedule([](auto &schedule) {
+    auto &task = schedule.tasks.front();
+    task.bindings.push_back(task.bindings.front());
+  });
+  rejectSchedule([](auto &schedule) { schedule.tasks.front().bindings.resize(kMaxBimScheduleBindingsPerTask + 1); });
+  rejectSchedule([](auto &schedule) { schedule.tasks.resize(kMaxBimScheduleTasks + 1); });
+
+  const auto rejectJson = [&](std::string_view token, std::string_view replacement) {
+    auto malformed = saved;
+    const auto position = malformed.find(token);
+    ASSERT_NE(position, std::string::npos);
+    malformed.replace(position, token.size(), replacement);
+    writeFileAtomically(manifest, malformed);
+    EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+  };
+  rejectJson("\"date\": \"2028-02-28\"", "\"date\": \"2027-02-29\"");
+  rejectJson("\"actualStart\": null", "\"actualStart\": 123");
+  rejectJson("\"track\": \"actual\"", "\"track\": \"other\"");
+  rejectJson("\"action\": \"install\"", "\"action\": \"other\"");
+  rejectJson("\"enabled\": true", "\"enabled\": 1");
+  rejectJson("\"version\": 9", "\"version\": 8");
 }
 
 ReviewMeasurementAnchor GeometryAnchor(const ReviewProjectSource &source, double scale, double x) {

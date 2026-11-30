@@ -12971,6 +12971,7 @@ void GuiManager::drawSceneControls(
                         &bimPhaseTimelineUiState_.ghostFuture);
         ImGui::TreePop();
       }
+      drawBimConstructionSchedule();
       drawStringFilterCombo("Fire rating filter", "All fire ratings",
                             bimInspection.elementFireRatings,
                             bimFilterState_.fireRatingFilterEnabled,

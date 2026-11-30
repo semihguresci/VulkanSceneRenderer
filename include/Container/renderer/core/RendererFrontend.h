@@ -5,6 +5,7 @@
 #include "Container/robotics/TwinTelemetry.h"
 
 #include "Container/renderer/core/AssetStreamingDiagnostics.h"
+#include "Container/utility/BimConstructionSchedule.h"
 
 #include <chrono>
 
@@ -959,6 +960,7 @@ private:
     bool bimPhaseTimelineShowNew{true};
     bool bimPhaseTimelineShowDemolished{false};
     bool bimPhaseTimelineGhostFuture{false};
+    std::shared_ptr<const std::vector<uint8_t>> bimComponentVisibility;
     bool bimFireRatingFilterEnabled{false};
     std::string bimFilterFireRating{};
     bool bimLoadBearingFilterEnabled{false};
@@ -1177,6 +1179,7 @@ private:
     bool bimPhaseTimelineShowNew{true};
     bool bimPhaseTimelineShowDemolished{false};
     bool bimPhaseTimelineGhostFuture{false};
+    std::shared_ptr<const std::vector<uint8_t>> bimComponentVisibility;
     bool bimFireRatingFilterEnabled{false};
     std::string bimFilterFireRating{};
     bool bimLoadBearingFilterEnabled{false};
@@ -1453,10 +1456,10 @@ private:
                                           uint32_t &outPickId);
   [[nodiscard]] bool depthVisibilityFrameMatchesCurrentState() const;
   void processPendingGuiModelLoadRequest();
-  [[nodiscard]] BimDrawFilter currentBimDrawFilter() const;
+  [[nodiscard]] BimDrawFilter currentBimDrawFilter(bool includeConstructionSchedule = true) const;
   [[nodiscard]] bool bimObjectVisibleByLayer(uint32_t objectIndex) const;
   [[nodiscard]] container::ui::ViewpointSnapshotState
-  currentViewpointSnapshot() const;
+  currentViewpointSnapshot(bool includeConstructionSchedule = true) const;
   bool restoreViewpointSnapshot(
       const container::ui::ViewpointSnapshotState &snapshot);
   void applyCaptureBimViewpoint(const container::temporal::CaptureBimViewpoint &event);
@@ -1466,6 +1469,32 @@ private:
   std::shared_ptr<const std::vector<uint8_t>> bimViewpointVisibilityMask_{};
   uint64_t bimViewpointVisibilityRevision_{};
   uint64_t bimViewpointVisibilityGeneration_{};
+  struct ConstructionScheduleTaskTargets {
+    std::vector<uint32_t> objects;
+    size_t resolved{};
+    size_t missing{};
+    size_t ambiguous{};
+  };
+  struct ConstructionSchedulePlayback {
+    std::optional<util::BimConstructionSchedule> document;
+    std::string csvName;
+    std::string error;
+    bool sourceAvailable{};
+    uint64_t metadataRevision{};
+    std::vector<ConstructionScheduleTaskTargets> taskTargets;
+    std::map<uint32_t, std::vector<size_t>> tasksByObject;
+    std::shared_ptr<const std::vector<uint8_t>> mask;
+    std::shared_ptr<const std::vector<uint8_t>> combinedMask;
+    uint64_t visibilityGeneration{};
+  } constructionSchedule_;
+  [[nodiscard]] std::optional<util::ReviewProjectSelection> currentConstructionScheduleSource() const;
+  void restoreConstructionSchedule(const std::optional<util::BimConstructionSchedule>& document);
+  void processConstructionScheduleUi();
+  void refreshConstructionSchedule(bool changed = false, bool resolve = false);
+  void resolveConstructionScheduleTasks();
+  void composeConstructionScheduleVisibility();
+  void publishConstructionScheduleUi();
+  void focusBimObject(uint32_t objectIndex);
   void presentSceneControls();
   void selectMeshNodeAtCursor(double cursorX, double cursorY);
   void updateMeasurementAtCursor(double cursorX, double cursorY, bool commit);

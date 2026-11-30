@@ -445,6 +445,25 @@ std::optional<util::ReviewProjectSelection> RendererFrontend::reviewMeasurementS
   }
 }
 
+std::optional<util::ReviewProjectSelection> RendererFrontend::currentConstructionScheduleSource() const {
+  if (!subs_.bimManager || !subs_.bimManager->hasScene() || activeAuxiliaryModelPath_.empty()) return std::nullopt;
+  try {
+    const auto live = captureReviewProjectSource(true);
+    auto key = live.key;
+    if (reviewProject_) {
+      const auto source = std::ranges::find(reviewProject_->project.sources, SourceKind::BimModel, &ReviewProjectSource::kind);
+      if (source != reviewProject_->project.sources.end()) {
+        const auto row = std::ranges::find(reviewProject_->rows, source->key, &ui::ReviewProjectSourceRow::key);
+        if (row == reviewProject_->rows.end() || row->status != UiStatus::Ready) return std::nullopt;
+        key = source->key;
+      }
+    }
+    return util::ReviewProjectSelection{.sourceKey = std::move(key), .fingerprint = util::ReviewProjectSourceRevision(live)};
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
 void RendererFrontend::revalidateReviewMeasurements(std::vector<util::ReviewMeasurement>& measurements,
                                                      bool forceMeshQuantities) const {
   if (measurements.empty()) return;
@@ -985,6 +1004,7 @@ void RendererFrontend::installReviewProjectSnapshot(util::ReviewProject project,
   restoreExplodedAssemblyViews(reviewProject_->project);
   restoreAssemblyPartsReview(reviewProject_->project);
   restoreReviewProjectView();
+  restoreConstructionSchedule(reviewProject_->project.constructionSchedule);
   revalidateReviewMeasurements(reviewProject_->project.measurements);
   restoreReviewInspectionChecks(reviewProject_->project.inspectionChecks);
   if (subs_.guiManager) subs_.guiManager->restoreMeasurementAnnotations(reviewProject_->project.measurements);
@@ -1070,12 +1090,13 @@ RendererFrontend::CapturedReviewProject RendererFrontend::captureReviewProjectSn
   if (reviewInspection_) project.inspectionChecks = reviewInspection_->checks;
   captureExplodedAssemblyViews(project);
   captureAssemblyPartsReview(project);
+  project.constructionSchedule = constructionSchedule_.document;
   if (project.sources.empty() && project.inspectionChecks.empty() && !reviewInspection_ && !reviewProject_)
     throw std::runtime_error("Open a model or add an inspection characteristic before saving a review project.");
   if (subs_.guiManager) project.measurements = subs_.guiManager->measurementAnnotations();
   if (forceRevalidation) revalidateReviewMeasurements(project.measurements);
 
-  auto view = currentViewpointSnapshot();
+  auto view = currentViewpointSnapshot(false);
   const auto bim = std::ranges::find(project.sources, SourceKind::BimModel, &ReviewProjectSource::kind);
   const auto primary = std::ranges::find(project.sources, SourceKind::PrimaryGltf, &ReviewProjectSource::kind);
   bool preserveUnresolvedSelection = reviewProject_ && reviewProject_->unresolvedSelection;
@@ -1233,6 +1254,7 @@ void RendererFrontend::appendReviewProjectTelemetry(nlohmann::json& json) const 
 void RendererFrontend::processReviewProjectUi() {
   if (!subs_.guiManager) return;
   auto& gui = *subs_.guiManager;
+  processConstructionScheduleUi();
   refreshReviewMeasurementObservations();
   processReviewInspectionUi();
   processReviewRecoveryUi();
@@ -1373,6 +1395,7 @@ void RendererFrontend::processReviewProjectUi() {
         session.diagnostic = changed ? "Loaded new source revision. Save Project to keep the relink."
                                      : "Relinked matching source. Save Project to keep the new location.";
         restoreReviewProjectView();
+        refreshConstructionSchedule();
         refreshReviewMeasurementObservations(true);
       }
     }
