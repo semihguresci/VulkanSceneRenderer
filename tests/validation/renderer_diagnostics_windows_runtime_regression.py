@@ -42,6 +42,8 @@ def observe_navigation_widgets(source):
         'ImGui::CollapsingHeader("Vulkan presentation")': '"Vulkan presentation"',
         'ImGui::CollapsingHeader("Device and session")': '"Device and session"',
         'ImGui::CollapsingHeader(historyHeading.c_str())': '"Presentation changes"',
+        'ImGui::SmallButton("View changes")': '"View changes"',
+        'ImGui::SmallButton("Back to summary")': '"Back to summary"',
         'ImGui::MenuItem("Float Renderer Diagnostics")': '"Float Renderer Diagnostics"',
         'ImGui::MenuItem("Dock Renderer Diagnostics")': '"Dock Renderer Diagnostics"',
         'ImGui::MenuItem("Expand Renderer Diagnostics")': '"Expand Renderer Diagnostics"',
@@ -68,7 +70,13 @@ def observe_navigation_widgets(source):
               '    };\n'
               '    metric("Window client", window.client);')
     source = replace_once(source, metric, metric.replace('    };\n',
-        '      keyboard_review_test::ObserveNativeWidget(label, false);\n    };\n'))
+        '      keyboard_review_test::ObserveDiagnosticsWindowMetric(label, value);\n    };\n'))
+    latest_change = 'ImGui::TextWrapped("%s", caption.c_str());'
+    source = replace_once(source, latest_change, latest_change +
+        '\n    keyboard_review_test::ObserveDiagnosticsLatestChange(caption);')
+    history_row = 'detail(change.title.c_str(), description.c_str());'
+    source = replace_once(source, history_row, history_row +
+        '\n        keyboard_review_test::ObserveDiagnosticsHistoryRow(change.title, description);')
     search = 'ImGui::InputTextWithHint("##PassSearch", "Search passes", &rendererDiagnosticsPassSearch_));\n'
     source = replace_once(source, search, search + '  keyboard_review_test::ObservePassSearch(rendererDiagnosticsPassSearch_);\n')
     detail = '    ImGui::TextWrapped("%s", selected->name.c_str());\n'
@@ -170,6 +178,20 @@ def exercise(editor, expected_revision):
         assert generation and int(generation[1]) > 0, report
         return int(generation[1])
 
+    def check_window_summary():
+        def matches(state):
+            summary = state.get('diagnosticsWindowDetails', {}).get('summary', {})
+            return state if {'Display', 'Present mode'} <= summary.keys() else None
+
+        state = editor.observe('display and present mode in the Window summary', matches)
+        summary = state['diagnosticsWindowDetails']['summary']
+        assert summary['Display'] and 'Unavailable' not in summary['Display'], summary
+        if 'nativeMonitorRefreshHz' in state:
+            assert summary['Display'].endswith(f" {state['nativeMonitorRefreshHz']} Hz"), summary
+        present_mode = re.search(r'^Present mode: (\S+) \([12]\)$', state['diagnosticsClipboard'], re.MULTILINE)
+        assert present_mode and summary['Present mode'] == present_mode[1], summary
+        return state['nativeWidgets']
+
     def copy_window_details(name, through_actions=False, mode='Windowed'):
         native = window_details()
         telemetry = capture_telemetry(name)
@@ -187,6 +209,13 @@ def exercise(editor, expected_revision):
         assert native['nativeWindowDecorated'] == (mode == 'Windowed'), native
         assert not native['nativeWindowVisible'], native
         assert f'Window mode: {mode}\n' in report and 'Window visibility: Hidden\n' in report, report
+        assert f"Windows window DPI: {native['nativeDpi']}\n" in report, report
+        for label, key in [('Monitor mode', 'nativeMonitorMode'), ('Monitor work area', 'nativeMonitorWorkArea')]:
+            if key in native:
+                size = ' x '.join(map(str, native[key]))
+                assert f'{label}: {size} screen units' in report, report
+        if 'nativeMonitorRefreshHz' in native and 'nativeMonitorMode' in native:
+            assert re.search(rf"^Monitor mode: .* at {native['nativeMonitorRefreshHz']} Hz$", report, re.MULTILINE), report
         assert 'Presentation status: Framebuffer and back buffer match' in report, report
         assert 'Device and session' in report and 'Render passes (last published frame)' not in report, report
         (editor.work / f'{name}.txt').write_text(report, encoding='utf-8')
@@ -309,7 +338,7 @@ def exercise(editor, expected_revision):
     editor.capture('diagnostics-overview.png')
     click('Window details')
     assert copy_window_details('diagnostics-window-expanded') == frame_generation
-    wide_summary = window_details()['nativeWidgets']
+    wide_summary = check_window_summary()
     assert wide_summary['Vulkan back buffer'][0] > wide_summary['Framebuffer'][0] > wide_summary['Window client'][0]
     assert abs(wide_summary['Vulkan back buffer'][1] - wide_summary['Framebuffer'][1]) <= 1, wide_summary
     editor.capture('diagnostics-window-details.png')
@@ -333,7 +362,7 @@ def exercise(editor, expected_revision):
     editor.observe('compact Overview opens Timing', lambda state: state.get('diagnosticsSection') == 'Timing')
     choose_section('Overview')
     click('Window details')
-    compact_summary = window_details()['nativeWidgets']
+    compact_summary = check_window_summary()
     assert compact_summary['Vulkan back buffer'][1] > compact_summary['Window client'][1], compact_summary
     editor.capture('diagnostics-window-compact.png')
     choose_section('Passes')
@@ -376,11 +405,30 @@ def exercise(editor, expected_revision):
     changes = presentation_history()
     old_extent = ' x '.join(map(str, first_window['nativeFramebufferSize']))
     new_extent = ' x '.join(map(str, resized_window['nativeFramebufferSize']))
-    assert any(f'Swapchain recreated | Generation {frame_generation} -> {resized_generation}, '
-               f'Back buffer {old_extent} px -> {new_extent} px' in change for change in changes), changes
+    resize_change = (f'Generation {frame_generation} -> {resized_generation}, '
+                     f'Back buffer {old_extent} px -> {new_extent} px')
+    assert any(f'Swapchain recreated | {resize_change}' in change for change in changes), changes
     editor.command('wait', frames=8)
     assert copy_window_details('diagnostics-window-after-settle') == resized_generation
     assert presentation_history() == changes
+    editor.observe('latest resize is previewed in the Window summary', lambda state:
+        state.get('diagnosticsWindowDetails', {}).get('latestChange', '').startswith('Swapchain recreated'))
+    click('Vulkan presentation')
+    click('Monitor details')
+    editor.observe('open details put the history below the fold', lambda state:
+        'View changes' in state.get('nativeWidgets', {}) and 'Presentation changes' not in state['nativeWidgets'])
+    click('View changes')
+    editor.observe('View changes opens and reveals the native resize entry', lambda state:
+        'Back to summary' in state.get('nativeWidgets', {}) and
+        any(row['title'] == 'Swapchain recreated' and resize_change in row['description']
+            for row in state.get('diagnosticsWindowDetails', {}).get('historyRows', [])))
+    editor.capture('diagnostics-window-resize-history.png')
+    click('Back to summary')
+    editor.observe('Back to summary reveals the live Window metrics', lambda state:
+        {'Display', 'Present mode'} <= state.get('diagnosticsWindowDetails', {}).get('summary', {}).keys())
+    click('Monitor details')
+    click('Vulkan presentation')
+    click('Presentation changes')
 
     # Toggle the actual HWND decoration without raising the private test window.
     editor.command('window-decoration', decorated=False)
@@ -395,6 +443,17 @@ def exercise(editor, expected_revision):
     click('Presentation changes')
     editor.command('window-decoration', decorated=True)
     copy_window_details('diagnostics-window-restored')
+    original = window_details()
+    original_position = original['nativeWindowPosition']
+    offscreen = [original['nativeVirtualDesktopLeft'] - original['nativeClientSize'][0] - 100, original_position[1]]
+    try:
+        editor.command('window-position', position=offscreen)
+        editor.observe('private Windows client is outside all monitor bounds', lambda state:
+            state.get('nativeWindowPosition') == offscreen and 'nativeMonitorMode' in state)
+        copy_window_details('diagnostics-window-offscreen')
+        check_window_summary()
+    finally:
+        editor.command('window-position', position=original_position)
     check_filter(choose_section('Passes'), name)
     check_selection(detail(name, False), first_details)
     resized_back = resize_expanded(native_size)

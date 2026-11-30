@@ -108,6 +108,22 @@ inline void ObserveDiagnosticsWindow(const auto &window, std::string_view change
   diagnosticsWindowDetailsFrame = ImGui::GetFrameCount();
 }
 
+inline void ObserveDiagnosticsWindowMetric(std::string_view label, std::string_view value) {
+  ObserveNativeWidget(label, false);
+  if (ImGui::IsItemVisible())
+    diagnosticsWindowDetails["summary"][std::string(label)] = value;
+}
+
+inline void ObserveDiagnosticsLatestChange(std::string_view caption) {
+  if (ImGui::IsItemVisible())
+    diagnosticsWindowDetails["latestChange"] = caption;
+}
+
+inline void ObserveDiagnosticsHistoryRow(std::string_view title, std::string_view description) {
+  if (ImGui::IsItemVisible())
+    diagnosticsWindowDetails["historyRows"].push_back({{"title", title}, {"description", description}});
+}
+
 inline void ObserveProperty(std::string_view guid, std::string_view filter,
                             std::string_view label, std::string_view value) {
   if (label == "ReviewCheckRating" && filter == label && ImGui::IsItemVisible()) {
