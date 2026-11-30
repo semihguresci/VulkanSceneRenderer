@@ -122,7 +122,7 @@ def camera_pose(tick):
             (x + cosine * mx - sine * my, y + sine * mx + cosine * my, z + mz, 1))
 
 
-def read_exr(path, *, include_ground_truth=False, expected_channels=None):
+def read_exr(path, *, include_ground_truth=False, expected_channels=None, width=WIDTH, height=HEIGHT):
     # OpenEXR v2 scanlines. Decode IDs directly as UINT; a float image loader
     # can silently change instance IDs above the exact binary32 integer range.
     def c_string(data, start):
@@ -141,7 +141,7 @@ def read_exr(path, *, include_ground_truth=False, expected_channels=None):
         assert name not in attributes and size <= len(payload) - position, (path, name)
         attributes[name] = kind, payload[position:position + size]
         position += size
-    window = struct.pack("<iiii", 0, 0, WIDTH - 1, HEIGHT - 1)
+    window = struct.pack("<iiii", 0, 0, width - 1, height - 1)
     assert attributes["dataWindow"] == attributes["displayWindow"] == ("box2i", window), path
     assert attributes["compression"] == ("compression", b"\0"), path
     kind, channel_list = attributes["channels"]
@@ -160,18 +160,18 @@ def read_exr(path, *, include_ground_truth=False, expected_channels=None):
         expected_channels = dict(expected_channels, GroundTruthZ=2)
     assert cursor == len(channel_list) - 1 and channels == expected_channels, (path, channels)
 
-    planes = {name: [None] * HEIGHT for name in channels}
-    offsets = struct.unpack_from(f"<{HEIGHT}Q", payload, position + 1)
-    scanline_size = WIDTH * 4 * len(channels)
-    first_offset = position + 1 + 8 * HEIGHT
+    planes = {name: [None] * height for name in channels}
+    offsets = struct.unpack_from(f"<{height}Q", payload, position + 1)
+    scanline_size = width * 4 * len(channels)
+    first_offset = position + 1 + 8 * height
     for offset in offsets:
         assert first_offset <= offset <= len(payload) - 8 - scanline_size, (path, offset)
         row, size = struct.unpack_from("<iI", payload, offset)
-        assert 0 <= row < HEIGHT and size == scanline_size, (path, row, size)
+        assert 0 <= row < height and size == scanline_size, (path, row, size)
         for index, (channel, pixel_type) in enumerate(channels.items()):
             assert planes[channel][row] is None, (path, row, channel)
-            fmt = f"<{WIDTH}" + ("I" if pixel_type == 0 else "f")
-            planes[channel][row] = struct.unpack_from(fmt, payload, offset + 8 + index * WIDTH * 4)
+            fmt = f"<{width}" + ("I" if pixel_type == 0 else "f")
+            planes[channel][row] = struct.unpack_from(fmt, payload, offset + 8 + index * width * 4)
     return planes
 
 

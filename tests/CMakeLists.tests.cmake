@@ -3628,6 +3628,12 @@ add_custom_test(sensor_camera_tests
     VulkanSceneRenderer_robotics_sensors nlohmann_json::nlohmann_json
 )
 
+add_custom_test(camera_placement_tests
+    ${TESTS_DIR}/robotics/camera_placement_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_sensors
+)
+set_tests_properties(camera_placement_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
+
 add_custom_test(gltf_sensor_label_tests
     ${TESTS_DIR}/robotics/gltf_sensor_label_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_robotics_sensors

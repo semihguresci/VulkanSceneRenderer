@@ -59,6 +59,15 @@ class Playback {
       replayMousePosition = ImVec2(origin.x + position[0], origin.y + position[1]);
       if (frame_ == 1) SendMessageW(native, WM_LBUTTONDOWN, MK_LBUTTON, location);
       if (frame_ == 2) SendMessageW(native, WM_LBUTTONUP, 0, location);
+    } else if (action_ == "wheel") {
+      const auto position = command_->at("position").get<std::array<int, 2>>();
+      const auto origin = ImGui::GetMainViewport()->Pos;
+      replayMousePosition = ImVec2(origin.x + position[0], origin.y + position[1]);
+      POINT screen{position[0], position[1]};
+      ClientToScreen(native, &screen);
+      if (frame_ == 1)
+        SendMessageW(native, WM_MOUSEWHEEL, MAKEWPARAM(0, command_->at("delta").get<int>() * WHEEL_DELTA),
+                     MAKELPARAM(screen.x, screen.y));
     } else if (action_ == "text") {
       SendText(native, command_->at("text").get<std::string>());
     } else if (action_ == "seed-diagnostics-logs" && frame_ == 0) {
@@ -101,7 +110,7 @@ class Playback {
     if (!command_) return;
     ++frame_;
     if (action_ == "keys" && frame_ < 2) return;
-    if (action_ == "click" && frame_ < 3) return;
+    if ((action_ == "click" || action_ == "wheel") && frame_ < 3) return;
     if (action_ == "wait" && frame_ < command_->value("frames", 1u)) return;
     if (action_ == "telemetry") renderer.writeCaptureTelemetry(command_->at("path").get<std::string>());
 
@@ -134,6 +143,8 @@ class Playback {
         result["diagnosticsOverview"] = diagnosticsOverview;
       if (diagnosticsLogsFrame == context->FrameCount)
         result["diagnosticsLogs"] = diagnosticsLogs;
+      if (cameraPlacementFrame == context->FrameCount)
+        result["cameraPlacement"] = cameraPlacement;
       if (diagnosticsWindowDetailsFrame == context->FrameCount) {
         int framebufferWidth = 0, framebufferHeight = 0;
         glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);

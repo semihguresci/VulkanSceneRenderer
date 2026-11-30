@@ -80,7 +80,7 @@ def observe_diagnostics_widgets(source):
 
 
 def build_probe(build, work, smoke_only, diagnostics_workflow=False, diagnostics_extension=None,
-                diagnostics_logs_extension=None):
+                diagnostics_logs_extension=None, additional_ui_probes=()):
     cache = (build / 'CMakeCache.txt').read_text(encoding='utf-8')
     if 'CMAKE_BUILD_TYPE:STRING=Release' not in cache:
         raise RuntimeError('This workflow requires a Ninja Release build')
@@ -153,6 +153,14 @@ def build_probe(build, work, smoke_only, diagnostics_workflow=False, diagnostics
         target = 'src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/GuiManager.cpp.obj'
         objects.append(compile_copy(ninja, build, work, gui_src, source, target))
 
+    for filename, instrument in additional_ui_probes:
+        ui_source = REPO / 'src/utility' / filename
+        code = ui_source.read_text(encoding='utf-8')
+        code = replace_once(code, '#include <imgui_stdlib.h>',
+                            '#include <imgui_stdlib.h>\n#include "' + OBSERVATION_HEADER.as_posix() + '"')
+        target = f'src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/{filename}.obj'
+        objects.append(compile_copy(ninja, build, work, ui_source, instrument(code), target))
+
     rule = 'CXX_EXECUTABLE_LINKER__VulkanSceneRenderer_Release'
     db = json.loads(subprocess.check_output([ninja, '-t', 'compdb', '-x', rule], cwd=build, text=True))
     command = next(row['command'] for row in db if row['output'] == 'VulkanSceneRenderer.exe')
@@ -172,7 +180,7 @@ def build_probe(build, work, smoke_only, diagnostics_workflow=False, diagnostics
 
 
 class Editor:
-    def __init__(self, exe, work):
+    def __init__(self, exe, work, extra_args=()):
         self.work = work
         self.sequence = 0
         self.log = work / 'editor.log'
@@ -182,7 +190,7 @@ class Editor:
         args = [str(exe), '--hidden', '--validation', '--width', '1280', '--height', '900',
                 '--msaa', '1', '--no-taa', '--no-ddgi', '--no-ray-query', '--no-native-ray-cache',
                 '--render-technique', 'deferred-raster', '--sky', 'plain',
-                '--asset-cache-dir', str(work / 'cache')]
+                '--asset-cache-dir', str(work / 'cache'), *extra_args]
         with self.log.open('wb') as log:
             self.process = subprocess.Popen(args, cwd=work, env=environment, stdout=log, stderr=subprocess.STDOUT)
 

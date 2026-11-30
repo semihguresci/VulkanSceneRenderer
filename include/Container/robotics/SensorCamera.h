@@ -82,6 +82,8 @@ void validateSensorCameraFrame(const SensorCameraFrame& frame);
 // poses by tick. A static spec defaults to one capture at the first tick.
 // JSON poses use xyz in metres and fixed-axis rpy in radians. Mount rpy
 // rotates the default camera basis in the base coordinate system.
+// A static spec can instead supply its exact metric column-major
+// worldFromCamera matrix in place of the base pose and mount.
 [[nodiscard]] SensorCameraPlayback parseSensorCameraPlayback(
     std::string_view specJson, std::optional<std::string_view> trajectoryJson = std::nullopt);
 [[nodiscard]] SensorCameraPlayback loadSensorCameraPlayback(

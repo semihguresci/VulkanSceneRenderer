@@ -2532,6 +2532,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   const auto frameStart = TelemetryClock::now();
   processInteractiveNativePath();
   applyPendingRenderTechniqueChange();
+  updateCameraPlacementView();
   const auto concurrencyPolicy = graphicsConcurrencyPolicy();
   const bool serializedGraphics =
       concurrencyPolicy.mode() == FrameConcurrencyMode::SerializedGpuResources;
@@ -2546,6 +2547,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   concurrencyPolicy.waitBeforeAcquire(*subs_.frameSyncManager,
                                       frame_.currentFrame);
   retireSensorCameraFrame(frame_.currentFrame);
+  retireCameraPlacementReadback(frame_.currentFrame);
   if (subs_.renderPassGpuProfiler)
     subs_.renderPassGpuProfiler->markFenceComplete(frame_.currentFrame);
   processEnvironmentLoad();
@@ -2883,7 +2885,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
       temporalCamera->projectionMatrix(float(displayExtent.width) / float(displayExtent.height));
   const auto view = renderCamera ? renderCamera->view : temporalCamera->viewMatrix();
   const auto technique = subs_.activeTechnique->id();
-  const bool authoredLodEnabled = !svc_.config.sensorGltfLabels &&
+  const bool authoredLodEnabled = !svc_.config.sensorGltfLabels && !cameraPlacementViewActive() &&
       (technique == RenderTechniqueId::ForwardRaster || technique == RenderTechniqueId::DeferredRaster);
   const TextureMipDemandView authoredLodView(view, projection,
                                              {displayExtent.width, displayExtent.height});
@@ -3065,7 +3067,8 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     subs_.frameResourceManager->setLinearCaptureTarget(
         imageIndex, frameRecordParams.screenshot.readbackBuffer);
   if (screenshotThisFrame && (screenshot_.sceneData || sensorCameraCapture_.requested))
-    prepareSceneDataCapture(frameRecordParams, projection);
+    prepareSceneDataCapture(frameRecordParams, projection, frameRecordParams.screenshot.extent);
+  const auto placementReadback = prepareCameraPlacementReadback(frameRecordParams, projection);
   if (telemetry) {
     telemetry->setCpuPhase(RendererTelemetryPhase::DescriptorUpdate,
                            elapsedMilliseconds(phaseStart));
@@ -3195,6 +3198,8 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     referenceSeriesSamples_ += batch;
   }
 
+  if (placementReadback)
+    submitCameraPlacementReadback(frame_.currentFrame, *placementReadback);
   if (screenshotThisFrame && sensorCameraCapture_.requested) {
     submitSensorCameraFrame(frame_.currentFrame);
   } else if (screenshotThisFrame) {
@@ -9481,8 +9486,8 @@ void RendererFrontend::refreshCameraData() {
   // UI actions, viewpoint snapshots and the active ECS camera need the CPU
   // view immediately. The image fence owns publication to the GPU buffer.
   subs_.cameraController->updateCameraBuffer(buffers_.cameraData, {});
-  if (sensorCameraCapture_.camera) {
-    const auto& camera = *sensorCameraCapture_.camera;
+  if (sensorCameraCapture_.camera || cameraPlacementViewActive()) {
+    const auto& camera = *renderCameraOverride();
     buffers_.cameraData = camera.data;
     if (subs_.sceneController)
       (void)subs_.sceneController->world().setActiveCamera(
@@ -12095,7 +12100,7 @@ void RendererFrontend::presentSceneControls() {
           navigationState.cameraForward, navigationState.cameraUp);
     }
   }
-  subs_.guiManager->drawViewportNavigationOverlay(
+  if (!cameraPlacementViewActive()) subs_.guiManager->drawViewportNavigationOverlay(
       workspace.center, navigationState,
       [this](container::ui::CameraViewPreset preset) {
         if (!subs_.cameraController) {
@@ -12139,7 +12144,7 @@ void RendererFrontend::presentSceneControls() {
   measurementRegionExtent_ = glm::ivec2(framebuffer.width, framebuffer.height);
   measurementRegionViewport_ = subs_.guiManager->measurementRegionFramebufferBounds(
       workspace.center, glm::dvec2(measurementRegionExtent_));
-  const bool measurementsAllowed = !explodedAssemblyActive();
+  const bool measurementsAllowed = !explodedAssemblyActive() && !cameraPlacementViewActive();
   if (measurementsAllowed && !componentAlignmentPicking() && subs_.guiManager->measurementSelectsSurfaces())
     refreshSurfaceSelectionPresentation();
   subs_.guiManager->drawMeasurementsWindow(workspace.center, measurementTool);
@@ -12174,6 +12179,7 @@ void RendererFrontend::presentSceneControls() {
   drawBimTwinReplay(workspace.replay);
   drawLiveRobotSensors(workspace.sensor);
   drawLiveRobotOverlay();
+  drawCameraPlacementWorkspace(workspace.center);
 
   applyGaussianSplatFootprintFilter(subs_.guiManager->gaussianSplatFilter());
   if (subs_.guiManager->consumeClearBcfVisibilityRequest()) {
@@ -12688,6 +12694,7 @@ void RendererFrontend::ensureExtendedPbrResources() {
 
 FrameRecordParams
 RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
+  const bool placementImage = cameraPlacementViewActive();
   bool bimOverlayReadersRetired = false;
   const BimManager::RetireOverlayReaders retireBimOverlayReaders = [&] {
     if (bimOverlayReadersRetired) return;
@@ -12755,12 +12762,12 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
   p.draws.transparentDoubleSidedDrawCommands =
       authoredLod ? &authoredLod->transparentDoubleSidedDrawCommands
                   : &scene.transparentDoubleSidedDrawCommands();
-  subs_.sceneController->collectDrawCommandsForNode(hoveredMeshNode_,
-                                                    hoveredDrawCommands_);
-  p.draws.hoveredDrawCommands = &hoveredDrawCommands_;
-  subs_.sceneController->collectDrawCommandsForNode(
-      sceneState_.selectedMeshNode, selectedDrawCommands_);
-  p.draws.selectedDrawCommands = &selectedDrawCommands_;
+  if (!placementImage) {
+    subs_.sceneController->collectDrawCommandsForNode(hoveredMeshNode_, hoveredDrawCommands_);
+    p.draws.hoveredDrawCommands = &hoveredDrawCommands_;
+    subs_.sceneController->collectDrawCommandsForNode(sceneState_.selectedMeshNode, selectedDrawCommands_);
+    p.draws.selectedDrawCommands = &selectedDrawCommands_;
+  }
   p.scene.objectData = &scene.rasterObjectData();
   p.scene.objectDataRevision = scene.rasterObjectDataRevision();
   const bool rasterTechnique = p.runtime.activeTechnique == RenderTechniqueId::DeferredRaster ||
@@ -12774,7 +12781,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
       (gui && (gui->sectionPlaneState().enabled ||
                gui->wireframeSettings().enabled || gui->appliedBimElevationStyle() ==
                    container::ui::BimElevationTechnicalStyle::HiddenLine));
-  const float rasterLodError = rasterTechnique && !referencePathActive() && !exactGeometry
+  const float rasterLodError = rasterTechnique && !referencePathActive() && !exactGeometry && !cameraPlacementViewActive()
       ? svc_.config.geometryLodErrorPixels : 0.0f;
   const float bimLodError = rasterTechnique && !referencePathActive() && !exactGeometry && hasVisibleIfcTerrain()
       ? (rasterLodError > 0.0f ? rasterLodError : 1.5f) : rasterLodError;
@@ -13079,7 +13086,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
       subs_.bimManager->clearCoordinationMarkerGeometry(retireBimOverlayReaders);
     }
   }
-  p.transformGizmo = buildTransformGizmoState();
+  if (!placementImage) p.transformGizmo = buildTransformGizmoState();
   p.registries.pipelineHandles =
       resources_.builtPipelines.pipelines.handleRegistry.get();
   p.registries.pipelineLayouts =
@@ -13089,7 +13096,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
       debugState_.visualizePointLightStencil;
   p.debug.debugFreezeCulling = debugState_.freezeCulling;
   const RenderTechniqueId technique = p.runtime.activeTechnique;
-  if (subs_.guiManager && subs_.guiManager->editorOverlaysEnabled() &&
+  if (!placementImage && subs_.guiManager && subs_.guiManager->editorOverlaysEnabled() &&
       subs_.guiManager->wireframeSupported() &&
       !(screenshot_.pending && screenshot_.sceneLinear) &&
       (technique == RenderTechniqueId::ForwardRaster ||
@@ -13296,7 +13303,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
   }
   const auto displayMode = frontendDisplayMode(
       subs_.guiManager.get(), configuredDisplayMode(svc_.config));
-  if (subs_.guiManager) {
+  if (subs_.guiManager && !placementImage) {
     p.debug.geometryOverlay = subs_.guiManager->showGeometryOverlay();
     p.debug.normalValidation = subs_.guiManager->normalValidationSettings();
     p.debug.normalValidation.enabled = subs_.guiManager->showNormalValidation();
