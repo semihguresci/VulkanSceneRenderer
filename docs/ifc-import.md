@@ -4,6 +4,9 @@ The native implementation for [#61](https://github.com/semihguresci/VulkanSceneR
 adds conversion, solid operations and explicit import diagnostics. It is a
 subset of IFC geometry, with a Manifold mesh Boolean kernel.
 
+Mechanical CAD assemblies can be converted to portable GLB with the optional
+[mechanical STEP importer](mechanical-step-import.md).
+
 ## Export a semantic scene for robotics
 
 `BimRoboticsScene` reads native IFC STEP or IFCX on the CPU and writes a
