@@ -1935,6 +1935,11 @@ add_custom_test(scene_graph_edit_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/scene_graph_edit_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_scene
 )
+add_custom_test(geometry_alignment_tests
+    ${CMAKE_SOURCE_DIR}/tests/geometry/geometry_alignment_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_scene
+)
+set_tests_properties(geometry_alignment_tests PROPERTIES LABELS "cpu;editor;scene")
 add_custom_test(scene_node_authoring_policy_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/scene_node_authoring_policy_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_scene

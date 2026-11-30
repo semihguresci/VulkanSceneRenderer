@@ -382,10 +382,10 @@ class SceneGraph {
   [[nodiscard]] uint32_t nearestHoverableAncestor(uint32_t nodeIndex) const;
   [[nodiscard]] bool isNodeEffectivelySelectable(uint32_t nodeIndex) const;
   [[nodiscard]] bool isNodeEffectivelyHoverable(uint32_t nodeIndex) const;
+  // True when the candidate is the ancestor itself or lies under it.
+  [[nodiscard]] bool isDescendant(uint32_t ancestor, uint32_t candidate) const;
 
 private:
-  [[nodiscard]] bool isDescendant(uint32_t ancestor,
-                                  uint32_t candidate) const;
   void updateWorldRecursive(uint32_t nodeIndex,
                             const glm::mat4& parentTransform);
   void registerRenderable(uint32_t nodeIndex);

@@ -3393,6 +3393,8 @@ void GuiManager::drawSceneNodeControls(
               true, 0.05f, &sceneEditGesture_, &nextSceneEditGesture_,
               &sceneEditGestureActive_))
         applyTransform(selectedNode, editable);
+      if (selected->renderable && ImGui::SmallButton("Align components…"))
+        openComponentAlignment();
       ImGui::EndDisabled();
     }
   }
@@ -5879,13 +5881,17 @@ void GuiManager::drawViewportInteractionControls(
 
   const auto activateTool = [&](ViewportTool tool) {
     if (tool == ViewportTool::Measure) {
+      if (componentAlignmentOwnsViewport()) {
+        openComponentAlignment();
+        return;
+      }
       measurementsVisible_ = true;
       measurementsFocusRequested_ = true;
     }
     if (setTool)
       setTool(tool);
   };
-  if (measurementToolChange_) {
+  if (measurementToolChange_ && !componentAlignmentOwnsViewport()) {
     activateTool(*measurementToolChange_);
     measurementToolChange_.reset();
   }
@@ -5925,12 +5931,13 @@ void GuiManager::drawViewportInteractionControls(
     const char* label;
     const char* tooltip;
   };
-  constexpr std::array tools{
+  const std::array tools{
       ToolOption{ViewportTool::Select, "Select", "Select visible geometry."},
       ToolOption{ViewportTool::Translate, "Move", "Drag an arrow or the center box to move the selection."},
       ToolOption{ViewportTool::Rotate, "Rotate", "Drag a ring to rotate the selection."},
       ToolOption{ViewportTool::Scale, "Scale", "Drag a box handle to scale the selection."},
-      ToolOption{ViewportTool::Measure, "Measure", "Pick two points on geometry (M)."}};
+      ToolOption{ViewportTool::Measure, componentAlignmentOwnsViewport() ? "Align pick" : "Measure",
+                 componentAlignmentOwnsViewport() ? "Focus Align components." : "Pick two points on geometry (M)."}};
   const float optionsWidth = ImGui::CalcTextSize("Tool settings").x + 2.f * style.FramePadding.x;
   const float available = ImGui::GetContentRegionAvail().x;
   float toolRowWidth = optionsWidth;
@@ -8158,12 +8165,14 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
                                         ViewportTool tool) {
   if (!initialized_ || !imguiFrameOpen_)
     return;
-  const bool active = tool == ViewportTool::Measure;
+  const bool alignmentPick = componentAlignmentOwnsViewport();
+  const bool active = !alignmentPick && tool == ViewportTool::Measure;
   if (active && !measureToolWasActive_) {
     measurementsVisible_ = true;
     measurementsFocusRequested_ = true;
   }
-  measureToolWasActive_ = active;
+  if (!alignmentPick)
+    measureToolWasActive_ = active;
   if (!measurementsVisible_) {
     measurementsKeyboardEntryRequested_ = false;
     measurementFocus_ = MeasurementFocus::None;
@@ -8171,7 +8180,7 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
       measurementToolChange_ = ViewportTool::Select;
     return;
   }
-  if (std::exchange(measurementsFocusRequested_, false)) {
+  if (!alignmentPick && std::exchange(measurementsFocusRequested_, false)) {
     ImGui::SetNextWindowCollapsed(false);
     ImGui::SetNextWindowFocus();
   }
@@ -8180,6 +8189,11 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
                            workArea.position.y + 16.0f * dpi}, ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSize({360.0f * dpi, 540.0f * dpi}, ImGuiCond_FirstUseEver);
   if (!ImGui::Begin("Measurements", &measurementsVisible_)) {
+    ImGui::End();
+    return;
+  }
+  if (alignmentPick) {
+    ImGui::TextWrapped("Align components is using the viewport picker.");
     ImGui::End();
     return;
   }
@@ -8820,7 +8834,7 @@ void GuiManager::drawSurfaceSelectionOverlay(
     std::span<const std::array<glm::dvec3, 2>> nonManifoldEdges,
     const std::optional<std::array<glm::dvec3, 3>> &hover,
     std::span<const std::array<glm::dvec3, 2>> volumeOffendingEdges) const {
-  if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() ||
+  if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() || componentAlignmentOwnsViewport() ||
       tool != ViewportTool::Measure || !measurementSelectsSurfaces() ||
       clipBounds.size.x <= 0.0f || clipBounds.size.y <= 0.0f)
     return;
@@ -8887,7 +8901,7 @@ void GuiManager::drawMeasurementRegionOverlay(
     std::span<const std::array<glm::dvec3, 3>> clippedSolidBoundary) const {
   using renderer::MeasurementRegionMode;
   const auto mode = surfaceSelectionControls_.regionMode;
-  if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() ||
+  if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() || componentAlignmentOwnsViewport() ||
       tool != ViewportTool::Measure || !measurementSelectsSurfaces() ||
       mode == MeasurementRegionMode::Click || clipBounds.size.x <= 0.0f || clipBounds.size.y <= 0.0f)
     return;
@@ -9525,7 +9539,7 @@ void GuiManager::drawMeasurementThicknessOverlay(const GuiPanelBounds &clipBound
 void GuiManager::drawMeasurementOverlay(const GuiPanelBounds &clipBounds,
                                         const glm::dmat4 &viewProjection,
                                         ViewportTool tool) const {
-  if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() ||
+  if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() || componentAlignmentOwnsViewport() ||
       clipBounds.size.x <= 0.0f || clipBounds.size.y <= 0.0f ||
       measurementSelectsSurfaces() || (!measurementsVisible_ && tool != ViewportTool::Measure))
     return;
@@ -9764,6 +9778,7 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
     ImGui::DockBuilderDockWindow("Folder Assets", tools);
     ImGui::DockBuilderDockWindow(kRendererDiagnosticsWindow, tools);
     ImGui::DockBuilderDockWindow("Measurements", tools);
+    ImGui::DockBuilderDockWindow("Align components", tools);
     ImGui::DockBuilderDockWindow("Robot Sensors", tools);
     ImGui::DockBuilderDockWindow("BIM Twin Replay", replay);
     ImGui::DockBuilderFinish(dockspace);
@@ -10358,6 +10373,8 @@ void GuiManager::drawSceneControls(
       }
       if (ImGui::MenuItem("Inspection sheet"))
         openReviewInspectionSheet();
+      if (ImGui::MenuItem("Align components"))
+        openComponentAlignment();
       ImGui::Separator();
       if (ImGui::MenuItem("Focus viewport", "F4")) focusViewport = true;
       if (ImGui::MenuItem("Folder Assets", nullptr, modelFolderVisible_)) modelFolderVisible_ = !modelFolderVisible_;
@@ -10440,6 +10457,7 @@ void GuiManager::drawSceneControls(
   drawBcfArchiveMerge();
   drawReviewProjectSources(workArea);
   drawReviewInspectionSheet(workArea);
+  drawComponentAlignment(workArea);
   drawReviewProjectFileDialog();
   drawReviewProjectRelinkDialog();
   drawReviewRecoveryCenter(workArea);

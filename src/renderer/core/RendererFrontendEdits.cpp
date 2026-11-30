@@ -11,6 +11,7 @@
 #include "Container/utility/FrameSyncManager.h"
 #include "Container/renderer/temporal/TemporalManager.h"
 #include "Container/utility/GuiManager.h"
+#include "Container/utility/SceneAlignmentEdit.h"
 #include "Container/utility/SceneManager.h"
 #include "Container/utility/SceneNodeAuthoringPolicy.h"
 #include "Container/utility/SourceMaterialMapping.h"
@@ -515,6 +516,82 @@ void RendererFrontend::ensureSceneEditHistory() {
 void RendererFrontend::requireEditableSceneNode(uint32_t node) const {
   if (subs_.sceneManager && subs_.sceneManager->isLinkedNodeReadOnly(sceneGraph_, node))
     throw std::invalid_argument("This linked asset is read-only. Use Make Editable first.");
+}
+
+uint32_t RendererFrontend::assemblyAlignmentMovingOccurrence(uint32_t pickedNode, std::string& reason) const {
+  using container::scene::SceneGraph;
+  reason.clear();
+  const auto reject = [&](const char* message) {
+    reason = message;
+    return SceneGraph::kInvalidNode;
+  };
+  if (renderSetupPreview_)
+    return reject("Deactivate the render setup preview before aligning an occurrence.");
+  if (!subs_.sceneManager || !subs_.sceneController || modelLoadPending())
+    return reject("Finish loading an editable glTF scene before aligning an occurrence.");
+  const auto* picked = sceneGraph_.getNode(pickedNode);
+  if (!picked || !sceneGraph_.isNodeEffectivelyVisible(pickedNode) || !sceneGraph_.isNodeEffectivelySelectable(pickedNode))
+    return reject("The moving occurrence is unavailable, hidden, or locked for selection.");
+  const auto& manager = std::as_const(*subs_.sceneManager);
+  const bool instance = picked->sourceInstanceIndex >= 0;
+  const uint32_t occurrence = instance ? pickedNode : subs_.sceneController->measurementSurfaceOccurrenceForNode(pickedNode);
+  const uint32_t ownerIndex = instance ? picked->meshOwnerGraphNode : occurrence;
+  const auto* owner = sceneGraph_.getNode(ownerIndex);
+  const auto& source = manager.animationSource();
+  if (!owner || owner->editorSceneRoot || owner->interactionRootBoundary || owner->sourceNodeIndex < 0 ||
+      static_cast<size_t>(owner->sourceNodeIndex) >= source.nodes.size())
+    return reject("Choose an independently editable glTF mesh occurrence.");
+  if (manager.isLinkedNodeReadOnly(sceneGraph_, pickedNode) || manager.isLinkedNodeReadOnly(sceneGraph_, ownerIndex))
+    return reject("This linked asset is read-only. Use Make Editable first.");
+  if (!sceneGraph_.isNodeEffectivelyVisible(ownerIndex) || !sceneGraph_.isNodeEffectivelySelectable(ownerIndex))
+    return reject("The authored moving node is hidden or locked for selection.");
+  if (!sceneGraph_.isDescendant(ownerIndex, pickedNode))
+    return reject("This primitive is no longer under its authored moving occurrence.");
+
+  const auto& authored = source.nodes[static_cast<size_t>(owner->sourceNodeIndex)];
+  if (authored.mesh < 0 || static_cast<size_t>(authored.mesh) >= source.meshes.size())
+    return reject("Choose an independently editable glTF mesh occurrence.");
+  const auto& mesh = source.meshes[static_cast<size_t>(authored.mesh)];
+  if (instance && mesh.primitives.size() != 1)
+    return reject("This GPU instance has multiple primitive transforms. Choose a separately authored node.");
+  if (!instance && authored.extensions.contains("EXT_mesh_gpu_instancing"))
+    return reject("Choose a single editable GPU instance instead of the whole instanced group.");
+  return occurrence;
+}
+
+std::optional<glm::mat4> RendererFrontend::assemblyAlignmentLocalTransform(
+    uint32_t occurrence, const scene::GeometryAlignmentResult& alignment, std::string& reason) const {
+  if (assemblyAlignmentMovingOccurrence(occurrence, reason) != occurrence ||
+      occurrence == scene::SceneGraph::kInvalidNode) {
+    if (reason.empty()) reason = "The moving occurrence changed. Select it again.";
+    return std::nullopt;
+  }
+  const auto& moving = *sceneGraph_.getNode(occurrence);
+  const auto parent = util::SceneEditHistory::evaluateWorldTransform(sceneGraph_, moving.parent);
+  if (!parent) {
+    reason = "The moving occurrence's parent transform is unavailable.";
+    return std::nullopt;
+  }
+  return scene::SceneAlignmentLocalTransform(moving.localTransform, *parent, alignment, reason);
+}
+
+bool RendererFrontend::applyAssemblyAlignmentTransform(
+    uint32_t occurrence, const scene::GeometryAlignmentResult& alignment, std::string& reason) {
+  try {
+    const auto local = assemblyAlignmentLocalTransform(occurrence, alignment, reason);
+    if (!local) return false;
+    if (*local == sceneGraph_.getNode(occurrence)->localTransform) {
+      reason = "The occurrence is already aligned at editor precision.";
+      return false;
+    }
+    ensureSceneEditHistory();
+    finishEditGestures();
+    if (sceneEdits_->setTransform(occurrence, *local, std::nullopt, "Align assembly")) return true;
+    reason = "The moving occurrence could not accept the alignment.";
+  } catch (const std::exception& error) {
+    reason = error.what();
+  }
+  return false;
 }
 
 void RendererFrontend::processSceneNodeAuthoringRequest() {

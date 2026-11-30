@@ -178,6 +178,43 @@ mouse gestures.
 
 Use **Undo (Ctrl+Z)** and **Redo (Ctrl+Y)** at the top of Scene Controls for recorded edits. Hover their buttons to see the action names. Simulation transport and renderer quality settings are separate from scene-edit history.
 
+### Align components by geometry
+
+1. Select the editable glTF occurrence you want to move. Open **View → Align
+   components**, or choose **Align components…** below its transform in
+   **Selection**. In the alignment panel beside Scene Controls, click **Start
+   alignment**.
+2. Choose **Points**, **Straight edges**, or **Planar faces** under **Reference
+   type**. Click **Pick moving geometry** and pick on the named occurrence.
+   Click **Pick fixed geometry** and pick on a different glTF or BIM occurrence
+   outside the moving component. For faces, click inside a planar mesh facet.
+3. Inspect the two references and the preview. The viewport shows the moved
+   bounds as a wire outline and the panel shows the world translation and
+   rotation. Choose **Apply alignment** to commit one **Align assembly** undo
+   step. **Cancel** or closing the panel discards the draft. **Esc** in the
+   viewport cancels the current pick.
+
+**Points** translates the picked points into coincidence and keeps the original
+rotation. **Straight edges** matches the picked edge directions by default.
+**Planar faces** mates opposing geometric normals by default. Use **Reverse edge
+direction** or **Reverse normal** to flip that orientation. Edge and face modes
+use the shortest rotation and place the picked moving point at the fixed point
+plus any offset. A 180° turn uses a deterministic perpendicular axis.
+
+The signed offset uses metres, centimetres, or millimetres and requires a shared
+physical calibration. Uncalibrated translation previews use renderer units.
+A positive offset follows the fixed edge's direction or the fixed face's
+winding normal, regardless of reversal. Edge direction runs from the smaller to
+the larger endpoint by world X, then Y, then Z. Leave the offset
+at zero for a flush face alignment. Changing the display units preserves the
+offset. Changing the reference type clears both picks.
+
+The moving occurrence retains its scale, and separate occurrences sharing its
+mesh keep their placements. For GPU-instanced geometry, select one editable
+instance of a single-primitive mesh. Use **Make Editable** on a read-only
+linked moving asset. The panel reports invalid picks and transforms that would
+introduce local shear or change the moving occurrence's scale under its parent.
+
 ### Measure model geometry
 
 Choose **Measure** in the command bar or press **M** with the viewport active.

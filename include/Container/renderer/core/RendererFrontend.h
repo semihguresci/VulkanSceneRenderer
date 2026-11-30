@@ -96,6 +96,7 @@ struct SceneNodeAuthoringRequest;
 struct LightReceiverEditRequest;
 struct MeasurementThicknessPreview;
 struct ReviewInspectionRequest;
+struct ComponentAlignmentRequest;
 enum class SurfaceSelectionAction;
 }
 namespace container::util {
@@ -208,6 +209,7 @@ namespace container::scene {
 class SceneGraph;
 class SceneManager;
 struct AuthoredLightBinding;
+struct GeometryAlignmentResult;
 class SceneProviderRegistry;
 } // namespace container::scene
 
@@ -978,6 +980,8 @@ private:
   std::unique_ptr<SurfaceSelectionState> surfaceSelection_{};
   struct MeasurementThicknessState;
   mutable std::unique_ptr<MeasurementThicknessState> measurementThickness_{};
+  struct ComponentAlignmentState;
+  std::unique_ptr<ComponentAlignmentState> componentAlignment_{};
   glm::dvec4 measurementRegionViewport_{};
   glm::ivec2 measurementRegionExtent_{};
   std::vector<DrawCommand> hoveredBimDrawCommands_{};
@@ -1318,6 +1322,19 @@ private:
   void appendBimSunHoursTelemetry(nlohmann::json&) const;
   void processRenderSetupUi();
   void processReviewProjectUi();
+  void processComponentAlignmentUi();
+  void applyComponentAlignmentRequest(const ui::ComponentAlignmentRequest& request);
+  [[nodiscard]] bool componentAlignmentPicking() const;
+  void stopComponentAlignmentPick(bool restoreTool);
+  void captureComponentAlignmentPick();
+  void refreshComponentAlignment();
+  [[nodiscard]] std::optional<scene::GeometryAlignmentResult> solveComponentAlignment(
+      std::optional<double>& metersPerRendererUnit, std::string& reason) const;
+  [[nodiscard]] uint32_t assemblyAlignmentMovingOccurrence(uint32_t pickedNode, std::string& reason) const;
+  [[nodiscard]] std::optional<glm::mat4> assemblyAlignmentLocalTransform(
+      uint32_t occurrence, const scene::GeometryAlignmentResult& alignment, std::string& reason) const;
+  bool applyAssemblyAlignmentTransform(uint32_t occurrence, const scene::GeometryAlignmentResult& alignment,
+                                       std::string& reason);
   void restoreReviewInspectionChecks(std::span<const util::InspectionCharacteristic> checks);
   [[nodiscard]] bool hasReviewInspectionChecks() const;
   void reserveReviewInspectionMeasurementIds();
@@ -1438,7 +1455,7 @@ private:
   void selectMeshNodeAtCursor(double cursorX, double cursorY);
   void updateMeasurementAtCursor(double cursorX, double cursorY, bool commit);
   void clearMeasurementCandidate();
-  [[nodiscard]] std::array<uint64_t, 5> measurementThicknessRevision(bool bim) const;
+  [[nodiscard]] std::array<uint64_t, 5> measurementPlacementRevision(bool bim) const;
   [[nodiscard]] ui::MeasurementThicknessPreview probeThicknessAtFace(
       bool bim, uint32_t drawIndex, uint32_t firstIndex, glm::dvec3 barycentric,
       util::ReviewMeasurementThicknessMode mode, glm::dvec3 worldDirection,
