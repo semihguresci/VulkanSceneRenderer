@@ -3686,6 +3686,15 @@ add_custom_test(twin_ingest_tests
 set_tests_properties(twin_ingest_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
 
 if(Python3_Interpreter_FOUND)
+    add_test(NAME sensor_annotation_formats_tests
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${TESTS_DIR}/robotics/sensor_annotation_formats_tests.py")
+    add_test(NAME sensor_annotation_export_tests
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${TESTS_DIR}/robotics/sensor_annotation_export_tests.py")
+    set_tests_properties(sensor_annotation_formats_tests sensor_annotation_export_tests PROPERTIES
+        LABELS "robotics;cpu" TIMEOUT 60)
+
     add_test(NAME robotics_usd_roundtrip
         COMMAND "${Python3_EXECUTABLE}" -B
             "${TEST_VALIDATION_DIR}/robotics_usd_roundtrip.py"

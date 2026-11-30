@@ -48,7 +48,7 @@ def _header_attributes(prefix, path):
         position = end
 
 
-def _channel_positions(data, path, channel_bytes):
+def _channel_positions(data, path, channel_bytes, pixel_types):
     position = 0
     channels = {}
     while True:
@@ -57,32 +57,32 @@ def _channel_positions(data, path, channel_bytes):
             if position != len(data):
                 raise ValueError(f"{path}: unexpected bytes after EXR channel list")
             break
-        if name not in _PIXEL_TYPES or name in channels:
+        if name not in pixel_types or name in channels:
             raise ValueError(f"{path}: unexpected or duplicated EXR channel {name}")
         if len(data) - position < 16:
             raise ValueError(f"{path}: truncated EXR channel {name}")
         pixel_type, linear, reserved, x_sampling, y_sampling = struct.unpack_from("<iB3sii", data, position)
-        if pixel_type != _PIXEL_TYPES[name]:
-            expected = "UINT" if _PIXEL_TYPES[name] == 0 else "FLOAT"
+        if pixel_type != pixel_types[name]:
+            expected = "UINT" if pixel_types[name] == 0 else "FLOAT"
             raise ValueError(f"{path}: EXR channel {name} must use {expected} pixels")
         if linear not in (0, 1) or reserved != bytes(3) or (x_sampling, y_sampling) != (1, 1):
             raise ValueError(f"{path}: unsupported sampling or flags for EXR channel {name}")
         channels[name] = _CHUNK_HEADER.size + len(channels) * channel_bytes
         position += 16
-    if missing := _PIXEL_TYPES.keys() - channels.keys():
+    if missing := pixel_types.keys() - channels.keys():
         raise ValueError(f"{path}: missing EXR channels {', '.join(sorted(missing))}")
     return channels
 
 
 class _CameraFrame:
-    def __init__(self, stream, path, width, height):
+    def __init__(self, stream, path, width, height, pixel_types=_PIXEL_TYPES):
         if (type(width) is not int or type(height) is not int or
                 not 0 < width <= 8192 or not 0 < height <= 8192 or width * height > 8_388_608):
             raise ValueError(f"{path}: invalid robotics camera dimensions {width}×{height}")
         self.stream = stream
         self.path = path
         self.channel_bytes = width * _SAMPLE_BYTES
-        self.row_bytes = self.channel_bytes * len(_PIXEL_TYPES)
+        self.row_bytes = self.channel_bytes * len(pixel_types)
         self.chunk_bytes = _CHUNK_HEADER.size + self.row_bytes
         actual_size = stream.seek(0, 2)
         stream.seek(0)
@@ -98,7 +98,7 @@ class _CameraFrame:
         kind, channels = attributes.get("channels", (None, b""))
         if kind != "chlist":
             raise ValueError(f"{path}: missing or invalid EXR channel list")
-        self.channels = _channel_positions(channels, path, self.channel_bytes)
+        self.channels = _channel_positions(channels, path, self.channel_bytes, pixel_types)
 
         table_bytes = height * 8
         self.first_row = table_start + table_bytes
@@ -128,6 +128,18 @@ class _CameraFrame:
     def channel(self, chunk, name):
         start = self.channels[name]
         return memoryview(chunk)[start:start + self.channel_bytes]
+
+
+def iter_camera_rows(path, width, height, pixel_types, selected_channels):
+    """Yield tuples of selected scanline channels, keeping UINT IDs as integers."""
+    path = Path(path)
+    with path.open("rb") as stream:
+        frame = _CameraFrame(stream, path, width, height, pixel_types)
+        layouts = tuple((name, struct.Struct(f"<{width}{'I' if pixel_types[name] == 0 else 'f'}"))
+                        for name in selected_channels)
+        for row in range(height):
+            chunk = frame.read_row(row)
+            yield tuple(layout.unpack(frame.channel(chunk, name)) for name, layout in layouts)
 
 
 def compare_camera_frames(reference_path, candidate_path, width, height) -> float:

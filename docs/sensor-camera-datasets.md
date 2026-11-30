@@ -230,6 +230,9 @@ filename patterns, label manifest, colour space and surface policy. Treat this
 file as the completion marker. A directory left without it is incomplete.
 Choose a fresh destination for another run.
 
+Use the [offline annotation exporter](sensor-annotation-export.md) to write
+COCO visible-instance masks and YOLO detection boxes from these frames.
+
 ## Simulate camera observations
 
 Add optional fields to the camera spec to vary the appearance and sensor
