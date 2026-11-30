@@ -483,6 +483,8 @@ void PrepareSurveyChange(FederationDocument& document, const ui::IfcSourcesReque
     survey.registration.visible = request.visible;
     return;
   }
+  if (!request.sourceKey.empty() && request.sourceKey != survey.sourceKey)
+    throw std::runtime_error("This survey is bound to a different IFC source. Load the XYZ against the intended source.");
   auto& registration = survey.registration;
   registration.landmarks = request.surveyLandmarks;
   if (request.command == Command::FitSurvey) {

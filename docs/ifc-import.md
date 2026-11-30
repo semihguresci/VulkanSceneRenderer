@@ -175,6 +175,8 @@ and enter metres per source unit. Use `1` for metres or `0.001` for millimetres.
 **Load XYZ** reads the file. Each data line contains whitespace-separated
 finite `X Y Z` values, with optional integer `R G B` in the range 0 to 255.
 Use a file up to 256 MiB, with at most 2,000,000 samples and 256 bytes per line.
+The Registration tab shows the bound IFC source. Load the XYZ again to
+register the same samples against a different source.
 
 In **Registration**, choose **Add landmark** and enter the original sample's
 zero-based index and its corresponding project XYZ in metres. You can pick

@@ -240,8 +240,10 @@ void GuiManager::drawSurveyRegistration(const GuiPanelBounds& workArea) {
   ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
   if (registration) {
     bool visible = registration->visible;
+    ImGui::BeginDisabled(!survey.bindingValid);
     if (ImGui::Checkbox("Show survey points", &visible))
       submit({.command = IfcSourcesCommand::SetSurveyVisibility, .visible = visible});
+    ImGui::EndDisabled();
   }
   if (survey.canUndo || survey.canRedo) {
     if (registration) SameLineIfSurveyButtonFits("Undo");
@@ -255,7 +257,7 @@ void GuiManager::drawSurveyRegistration(const GuiPanelBounds& workArea) {
   }
   ImGui::EndDisabled();
 
-  ImGui::TextUnformatted("Target IFC source");
+  ImGui::TextUnformatted(registration ? "IFC source for import or open" : "Target IFC source");
   ImGui::SetNextItemWidth(-FLT_MIN);
   const auto* current = target();
   ImGui::BeginDisabled(placedCount == 0 || state.busy || ifcSourcesRequest_.has_value());
@@ -353,8 +355,10 @@ void GuiManager::drawSurveyRegistration(const GuiPanelBounds& workArea) {
     }
     ImGui::EndDisabled();
 
-    current = target();
-    const bool canUsePickedPoint = current && current->key == boundKey && survey.pickedTargetProjectMetres;
+    const auto bound = std::ranges::find(state.rows, boundKey, &IfcSourcesUiRow::key);
+    if (bound != state.rows.end()) ImGui::TextWrapped("Bound IFC source  %s", bound->name.c_str());
+    const bool canAlign = survey.bindingValid && bound != state.rows.end();
+    const bool canUsePickedPoint = canAlign && survey.pickedTargetProjectMetres;
     const bool canUseInspectedSample = local.sampleIndex < sampleCount;
     for (size_t index = 0; index < local.landmarks.size(); ++index) {
       auto& landmark = local.landmarks[index];
@@ -395,20 +399,20 @@ void GuiManager::drawSurveyRegistration(const GuiPanelBounds& workArea) {
     ImGui::TextWrapped("%zu fit pairs   |   %zu held-out checks", fitCount, local.landmarks.size() - fitCount);
     if (fitCount < 3) ImGui::TextWrapped("Use at least three non-collinear fit pairs.");
     if (!usableLandmarks) ImGui::TextWrapped("Check sample indices and finite target coordinates.");
-    ImGui::BeginDisabled(!current || !usableLandmarks || fitCount < 3);
+    ImGui::BeginDisabled(!canAlign || !usableLandmarks || fitCount < 3);
     if (ImGui::Button("Fit landmarks"))
-      submit({.command = IfcSourcesCommand::FitSurvey, .sourceKey = current->key, .surveyLandmarks = local.landmarks});
+      submit({.command = IfcSourcesCommand::FitSurvey, .sourceKey = survey.sourceKey, .surveyLandmarks = local.landmarks});
     ImGui::EndDisabled();
 
     if (ImGui::CollapsingHeader("Supplied pose")) {
       EditSurveyPoint("Origin translation XYZ (m)", local.translationMetres);
       EditSurveyPoint("Rotation XYZ (degrees)", local.rotationDegrees);
       ImGui::TextWrapped("Rotations apply about X, then Y, then Z.");
-      ImGui::BeginDisabled(!current || !usableLandmarks ||
+      ImGui::BeginDisabled(!canAlign || !usableLandmarks ||
           !FiniteSurveyPoint(local.translationMetres) || !FiniteSurveyPoint(local.rotationDegrees));
       if (ImGui::Button("Apply supplied pose")) {
         try {
-          submit({.command = IfcSourcesCommand::SetSurveyPose, .sourceKey = current->key,
+          submit({.command = IfcSourcesCommand::SetSurveyPose, .sourceKey = survey.sourceKey,
               .surveyLandmarks = local.landmarks,
               .surveyTransform = util::MakeSurveyPose(local.translationMetres, local.rotationDegrees)});
         } catch (const std::exception& error) {
