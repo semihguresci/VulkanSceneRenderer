@@ -27,6 +27,20 @@ target_compile_features(VulkanSceneRenderer_review_project PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_review_project PUBLIC VulkanSceneRenderer_fingerprint
     PRIVATE nlohmann_json::nlohmann_json)
 
+find_package(tinyxml2 CONFIG REQUIRED)
+add_library(VulkanSceneRenderer_bim_ids
+    utility/BimIdsValidation.cpp
+    utility/BimIdsReport.cpp)
+target_compile_features(VulkanSceneRenderer_bim_ids PUBLIC cxx_std_23)
+target_include_directories(VulkanSceneRenderer_bim_ids PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(VulkanSceneRenderer_bim_ids PUBLIC VulkanSceneRenderer_fingerprint
+    PRIVATE VulkanSceneRenderer_geometry tinyxml2::tinyxml2 nlohmann_json::nlohmann_json)
+
+add_executable(BimIdsValidator ${CMAKE_SOURCE_DIR}/tools/bim_ids_validator.cpp)
+set_target_properties(BimIdsValidator PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+target_link_libraries(BimIdsValidator PRIVATE VulkanSceneRenderer_bim_ids)
+container_stage_runtime_dlls(BimIdsValidator)
+
 # ASL exchange validation stays independently testable without Vulkan startup.
 add_library(VulkanSceneRenderer_asl_pose asl/PoseReplay.cpp asl/HandKinematics.cpp)
 target_compile_features(VulkanSceneRenderer_asl_pose PUBLIC cxx_std_23)
@@ -114,6 +128,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontend.cpp
     renderer/core/RendererFrontendReviewProject.cpp
     renderer/core/RendererFrontendConstructionSchedule.cpp
+    renderer/core/RendererFrontendBimIdsValidation.cpp
     renderer/core/RendererFrontendBimRevisionCompare.cpp
     renderer/core/RendererFrontendExplodedAssembly.cpp
     renderer/core/RendererFrontendAssemblyParts.cpp
@@ -364,7 +379,8 @@ target_link_libraries(VulkanSceneRenderer_renderer PUBLIC
     VulkanSceneRenderer_bim_ui_support
     VulkanSceneRenderer_ecs
 )
-target_link_libraries(VulkanSceneRenderer_renderer PRIVATE manifold::manifold VulkanSceneRenderer_review_project)
+target_link_libraries(VulkanSceneRenderer_renderer PRIVATE manifold::manifold
+    VulkanSceneRenderer_review_project VulkanSceneRenderer_bim_ids)
 
 # Add subdirectories
 # CPU image decoding has no scene/UI dependency. Geometry image-source

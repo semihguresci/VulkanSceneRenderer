@@ -402,6 +402,18 @@ python tests/validation/bim_revision_compare_windows_runtime_regression.py `
   --build-dir out/build/windows-release --output-dir out/bim-revision-compare
 ```
 
+For IDS validation, build the renderer and `BimIdsValidator` in the same
+Windows Release build. The editor replay checks finding selection, BCF
+viewpoint export, and JSON parity with the CLI.
+
+```powershell
+python tests/validation/bim_ids_editor_windows_runtime_regression.py `
+  --build-dir out/build/windows-release --output-dir out/bim-ids-validation
+```
+
+The [IDS coverage table](bim-ids-validation.md#coverage) lists the tested
+buildingSMART v1.0.0 cases and the command to replay them offline.
+
 The frame-resource initialization regression checks startup, resize, and a
 live 1× → 4× → 1× MSAA change with transparency and GPU picking in both raster
 techniques. Run it with the Khronos validation layer available on a device

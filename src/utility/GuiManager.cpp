@@ -11547,6 +11547,7 @@ void GuiManager::drawSceneControls(
       }
 
       drawBimRevisionComparePanel();
+      drawBimIdsValidationPanel();
 
       const std::string semanticColorLabel(
           container::renderer::bimSemanticColorModeLabel(

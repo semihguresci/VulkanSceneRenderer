@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ids xmlns="http://standards.buildingsmart.org/IDS">
+  <info><title>Wall material requirement</title></info>
+  <specifications>
+    <specification name="Walls are steel" identifier="steel-walls" ifcVersion="IFC4">
+      <applicability minOccurs="1" maxOccurs="unbounded">
+        <entity><name><simpleValue>IFCWALL</simpleValue></name></entity>
+      </applicability>
+      <requirements>
+        <material><value><simpleValue>Steel</simpleValue></value></material>
+      </requirements>
+    </specification>
+  </specifications>
+</ids>

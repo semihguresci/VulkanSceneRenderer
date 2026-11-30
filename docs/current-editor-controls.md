@@ -742,6 +742,10 @@ revision, and inspect placement, shape, and property findings. Review them
 with before and after overlays and export a report that identifies both IFC
 files. [Compare IFC revisions](bim-revision-comparison.md)
 
+Use **BIM inspection → IDS Validation** to check a loaded IFC against an IDS
+file. Filter the findings, frame a failed element, and export a JSON report or a
+BCF viewpoint for that finding. [Check IFC information requirements](bim-ids-validation.md)
+
 In **Viewpoints**, use **Capture viewpoint** after setting the camera, selecting
 an IFC element, and positioning a cut. **Restore viewpoint** reapplies the
 projection, selected element, clipping, and BIM review settings. **Export
