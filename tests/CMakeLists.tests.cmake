@@ -3128,6 +3128,16 @@ target_sources(bim_model_compare_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/renderer/bim/BimModelCompare.cpp
 )
 
+add_custom_test(bim_revision_snapshot_tests
+    ${TEST_RENDERER_BIM_DIR}/bim_revision_snapshot_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_geometry VulkanSceneRenderer_bim_ui_support VulkanSceneRenderer_fingerprint
+)
+target_sources(bim_revision_snapshot_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/renderer/bim/BimRevisionSnapshot.cpp
+)
+target_compile_definitions(bim_revision_snapshot_tests PRIVATE CONTAINER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+set_tests_properties(bim_revision_snapshot_tests PROPERTIES LABELS "cpu;bim")
+
 add_custom_test(bim_inspection_cache_tests
     ${TEST_RENDERER_BIM_DIR}/bim_inspection_cache_tests.cpp  ""  ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_renderer

@@ -758,6 +758,39 @@ struct BimConstructionScheduleUiRequests {
   std::optional<uint32_t> selectObjectIndex;
 };
 
+enum class BimRevisionDisplay { Before, After, Both };
+
+struct BimRevisionCompareStart {
+  double lengthToleranceMeters{};
+  std::string propertySet;
+};
+
+struct BimRevisionCompareUiRequests {
+  bool captureBaseline{}, cancel{}, clear{};
+  std::optional<std::string> loadRevisedPath;
+  std::optional<BimRevisionCompareStart> compare;
+  std::optional<size_t> selectRow, frameRow;
+  std::optional<BimRevisionDisplay> display;
+  std::optional<bool> isolate;
+  std::optional<std::string> exportPath;
+};
+
+struct BimRevisionCompareUiRow {
+  renderer::BimModelCompareChange change;
+  std::string displayName;
+  bool beforeGeometry{}, afterGeometry{};
+};
+
+struct BimRevisionCompareUiState {
+  bool canCaptureBaseline{}, canCompare{}, running{}, reportReady{};
+  std::string baselinePath, revisedPath, diagnostic;
+  bool diagnosticIsError{};
+  std::vector<BimRevisionCompareUiRow> rows;
+  std::optional<size_t> selectedRow;
+  BimRevisionDisplay display{BimRevisionDisplay::Both};
+  bool isolated{};
+};
+
 enum class BimFloorPlanElevationMode : uint32_t {
   ProjectedGround = 0,
   SourceElevation = 1,
@@ -1020,8 +1053,6 @@ struct BimInspectionState {
       scheduleByTypeAndStoreyRows{};
   std::span<const container::renderer::BimScheduleRow>
       scheduleByMaterialRows{};
-  std::span<const container::renderer::BimModelCompareElement>
-      modelCompareElements{};
   bool hasSelectedCoordinateReadout{false};
   container::renderer::BimCoordinateReadout selectedCoordinateReadout{};
   bool hasOriginRebaseRecommendation{false};
@@ -1669,6 +1700,11 @@ public:
   }
   void setBimConstructionScheduleUiState(BimConstructionScheduleUiState state);
   [[nodiscard]] BimConstructionScheduleUiRequests consumeBimConstructionScheduleUiRequests();
+  void setBimRevisionCompareUiState(BimRevisionCompareUiState state);
+  [[nodiscard]] BimRevisionCompareUiRequests consumeBimRevisionCompareUiRequests();
+  void drawBimRevisionCompareOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection,
+                                     std::span<const std::array<glm::dvec3, 2>> before,
+                                     std::span<const std::array<glm::dvec3, 2>> after) const;
   [[nodiscard]] const BimFloorPlanOverlayState &
   bimFloorPlanOverlayState() const {
     return bimFloorPlanOverlayState_;
@@ -2040,6 +2076,7 @@ private:
   void openRendererDiagnosticsWarnings();
   void drawRendererTelemetryWindow(const GuiPanelBounds &workArea);
   void drawBimConstructionSchedule();
+  void drawBimRevisionComparePanel();
   [[nodiscard]] std::pair<std::string_view, std::string_view> rendererDiagnosticsCurrentDisplay() const;
   void drawRendererDiagnosticsReportMenu();
   void drawRendererDiagnosticsSaveDialog();
@@ -2488,11 +2525,12 @@ private:
       bcfIssueOverlayPins_{};
   int selectedBcfTopicArchiveIndex_{-1};
   uint32_t nextBcfTopicArchiveId_{1};
-  std::vector<container::renderer::BimModelCompareElement>
-      bimCompareBaseline_{};
-  std::string bimCompareBaselineModelPath_{};
-  std::vector<container::renderer::BimModelCompareChange>
-      bimCompareChanges_{};
+  BimRevisionCompareUiState bimRevisionCompareUiState_;
+  BimRevisionCompareUiRequests bimRevisionCompareUiRequests_;
+  double bimRevisionToleranceMm_{1.0};
+  std::string bimRevisionPropertySet_;
+  std::string bimRevisionExportPath_{"bim-revision-comparison.json"};
+  std::string bimRevisionPickerError_;
   SceneHierarchyParentCandidateCacheState sceneHierarchyParentCandidateCache_{};
   SceneHierarchyCache sceneHierarchyCache_{};
   SceneHierarchyRowPopupState sceneHierarchyRowPopup_{};

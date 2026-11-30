@@ -1822,26 +1822,6 @@ captureBimMeasurementPointFromSelection(
   return captured;
 }
 
-const char *BimModelCompareChangeKindLabel(
-    container::renderer::BimModelCompareChangeKind kind) {
-  using container::renderer::BimModelCompareChangeKind;
-  switch (kind) {
-  case BimModelCompareChangeKind::Added:
-    return "Added";
-  case BimModelCompareChangeKind::Removed:
-    return "Removed";
-  case BimModelCompareChangeKind::ChangedType:
-    return "Type";
-  case BimModelCompareChangeKind::ChangedStorey:
-    return "Storey";
-  case BimModelCompareChangeKind::ChangedMaterial:
-    return "Material";
-  case BimModelCompareChangeKind::ChangedBounds:
-    return "Bounds";
-  }
-  return "Changed";
-}
-
 void DrawBimCoordinateReadout(
     const container::renderer::BimCoordinateReadout &readout) {
   ImGui::Text("Renderer: %.3f, %.3f, %.3f", readout.rendererWorld.x,
@@ -11566,62 +11546,7 @@ void GuiManager::drawSceneControls(
         ImGui::TreePop();
       }
 
-      if (ImGui::TreeNode("Model Compare")) {
-        ImGui::Text("Current comparable elements: %zu",
-                    bimInspection.modelCompareElements.size());
-        if (ImGui::SmallButton("Capture compare baseline")) {
-          bimCompareBaseline_.assign(bimInspection.modelCompareElements.begin(),
-                                     bimInspection.modelCompareElements.end());
-          bimCompareBaselineModelPath_ = bimInspection.modelPath;
-          bimCompareChanges_.clear();
-          statusMessage_ = "Captured BIM compare baseline";
-        }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Compare current model")) {
-          const auto result = container::renderer::compareBimModels(
-              bimCompareBaseline_, bimInspection.modelCompareElements);
-          bimCompareChanges_ = result.changes;
-          statusMessage_ = "Compared current BIM model";
-        }
-        if (bimCompareBaseline_.empty()) {
-          ImGui::TextDisabled("No compare baseline captured");
-        } else {
-          ImGui::Text("Baseline elements: %zu", bimCompareBaseline_.size());
-          if (!bimCompareBaselineModelPath_.empty()) {
-            TextWrappedPathValue("Baseline model", bimCompareBaselineModelPath_);
-          }
-          if (bimCompareChanges_.empty()) {
-            ImGui::TextDisabled("No detected changes");
-          } else if (ImGui::BeginTable("BimModelCompareChanges", 4,
-                                       ImGuiTableFlags_BordersInnerV |
-                                           ImGuiTableFlags_RowBg |
-                                           ImGuiTableFlags_SizingStretchProp |
-                                           ImGuiTableFlags_ScrollY |
-                                           ImGuiTableFlags_ScrollX,
-                                       ImVec2(0.0f, 240.0f), 1000.0f)) {
-            ImGui::TableSetupColumn("Kind");
-            ImGui::TableSetupColumn("Element");
-            ImGui::TableSetupColumn("Before");
-            ImGui::TableSetupColumn("After");
-            ImGui::TableSetupScrollFreeze(0, 1);
-            ImGui::TableHeadersRow();
-            for (size_t i = 0; i < bimCompareChanges_.size(); ++i) {
-              const auto &change = bimCompareChanges_[i];
-              ImGui::TableNextRow();
-              ImGui::TableNextColumn();
-              ImGui::Text("%s", BimModelCompareChangeKindLabel(change.kind));
-              ImGui::TableNextColumn();
-              ImGui::TextWrapped("%s", change.identity.c_str());
-              ImGui::TableNextColumn();
-              ImGui::TextWrapped("%s", change.beforeValue.c_str());
-              ImGui::TableNextColumn();
-              ImGui::TextWrapped("%s", change.afterValue.c_str());
-            }
-            ImGui::EndTable();
-          }
-        }
-        ImGui::TreePop();
-      }
+      drawBimRevisionComparePanel();
 
       const std::string semanticColorLabel(
           container::renderer::bimSemanticColorModeLabel(

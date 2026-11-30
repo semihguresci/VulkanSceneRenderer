@@ -1459,10 +1459,10 @@ private:
                                           uint32_t &outPickId);
   [[nodiscard]] bool depthVisibilityFrameMatchesCurrentState() const;
   void processPendingGuiModelLoadRequest();
-  [[nodiscard]] BimDrawFilter currentBimDrawFilter(bool includeConstructionSchedule = true) const;
+  [[nodiscard]] BimDrawFilter currentBimDrawFilter(bool includeTransientVisibility = true) const;
   [[nodiscard]] bool bimObjectVisibleByLayer(uint32_t objectIndex) const;
   [[nodiscard]] container::ui::ViewpointSnapshotState
-  currentViewpointSnapshot(bool includeConstructionSchedule = true) const;
+  currentViewpointSnapshot(bool includeTransientVisibility = true) const;
   bool restoreViewpointSnapshot(
       const container::ui::ViewpointSnapshotState &snapshot);
   void applyCaptureBimViewpoint(const container::temporal::CaptureBimViewpoint &event);
@@ -1497,6 +1497,16 @@ private:
   void resolveConstructionScheduleTasks();
   void composeConstructionScheduleVisibility();
   void publishConstructionScheduleUi();
+  struct BimRevisionComparison;
+  std::shared_ptr<BimRevisionComparison> bimRevisionComparison_;
+  uint64_t bimRevisionVisibilityGeneration_{};
+  void pollBimRevisionComparison();
+  void stopBimRevisionComparison();
+  void processBimRevisionComparisonUi();
+  void publishBimRevisionComparisonUi();
+  void drawBimRevisionComparison(const container::ui::GuiPanelBounds&, const glm::dmat4&);
+  [[nodiscard]] std::shared_ptr<const std::vector<uint8_t>> bimRevisionVisibility(
+      std::shared_ptr<const std::vector<uint8_t>> inherited, uint64_t revision) const;
   void focusBimObject(uint32_t objectIndex);
   void presentSceneControls();
   void selectMeshNodeAtCursor(double cursorX, double cursorY);

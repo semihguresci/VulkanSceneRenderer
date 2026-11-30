@@ -114,6 +114,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontend.cpp
     renderer/core/RendererFrontendReviewProject.cpp
     renderer/core/RendererFrontendConstructionSchedule.cpp
+    renderer/core/RendererFrontendBimRevisionCompare.cpp
     renderer/core/RendererFrontendExplodedAssembly.cpp
     renderer/core/RendererFrontendAssemblyParts.cpp
     renderer/core/RendererFrontendReviewRecovery.cpp
@@ -285,6 +286,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/bim/BimManager.cpp
     renderer/bim/BimDerivedCache.cpp
     renderer/bim/BimHardClash.cpp
+    renderer/bim/BimRevisionSnapshot.cpp
     renderer/bim/BimClearance.cpp
     renderer/bim/BimClearanceTriangle.cpp
     renderer/bim/MeasurementRegionVolume.cpp

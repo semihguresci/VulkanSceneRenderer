@@ -13,6 +13,24 @@ namespace container::geometry::ifc {
 // polyline-profile extrusions. Model::importReport records omitted shapes.
 using Model = container::geometry::dotbim::Model;
 
+struct RevisionSourceEvidence {
+  struct Product {
+    uint32_t stepId{};
+    std::string objectType;
+    std::string storey;
+    std::string material;
+    std::vector<dotbim::ElementProperty> properties;
+    bool implicitPlacement{};
+    bool expectsGeometry{};
+  };
+  // Entries correspond to Model::semanticProducts and Model::elements.
+  std::vector<Product> products;
+  std::vector<glm::mat4> productFromDrawable;
+  glm::dmat4 commonFromProjectMeters{1.0};
+  std::string coordinateReference;
+  std::string coordinateDiagnostic;
+};
+
 [[nodiscard]] Model LoadFromFile(const std::filesystem::path& path,
                                  float importScale = 1.0f,
                                  std::stop_token stop = {},
@@ -20,5 +38,10 @@ using Model = container::geometry::dotbim::Model;
 [[nodiscard]] Model LoadFromStep(std::string_view stepText,
                                  float importScale = 1.0f,
                                  std::stop_token stop = {});
+
+// Retains authored product evidence even when no drawable row exists.
+[[nodiscard]] Model LoadRevisionFromStep(std::string_view stepText,
+                                         RevisionSourceEvidence& evidence,
+                                         std::stop_token stop = {});
 
 }  // namespace container::geometry::ifc
