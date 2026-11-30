@@ -665,8 +665,13 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
   case Command::RedoSurvey:
   case Command::RemoveSurvey: {
     const bool wasVisible = SurveyVisible(document);
+    const bool undoOrRedo = request.command == Command::UndoSurvey || request.command == Command::RedoSurvey;
+    auto before = undoOrRedo && document.deviation.result ? document.survey : std::nullopt;
     PrepareSurveyChange(document, request, std::move(surveyHistory), stop);
-    if (request.command != Command::SetSurveyVisibility) document.deviation = {};
+    if (before && document.survey) before->registration.visible = document.survey->registration.visible;
+    const bool sameRegistration = before && document.survey && before->sourceKey == document.survey->sourceKey &&
+        before->cloud == document.survey->cloud && before->registration == document.survey->registration;
+    if (request.command != Command::SetSurveyVisibility && !sameRegistration) document.deviation = {};
     if (!wasVisible && !SurveyVisible(document)) {
       if (document.survey) document.survey->displayedSamples = 0;
       return {.document = std::move(document), .replaceGeometry = false};
