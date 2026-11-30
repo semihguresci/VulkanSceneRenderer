@@ -1,14 +1,15 @@
 """Replay the IFC Sources workflow against a native Windows Release editor.
 
 The private renderer probe uses normal IFC Sources requests and viewport picking.
-The run verifies exact source identities, shared positioning, workspace reopen,
-visibility, source-only reload, and rollback with Vulkan synchronization validation.
+The run verifies scoped IFC selection, transactional reload, and persisted site
+coordinates and control checks with Vulkan synchronization validation.
 """
 
 import argparse
 import json
 import math
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from shutil import copyfile
 from tempfile import mkdtemp
@@ -70,6 +71,9 @@ REQUEST = r'''
           if (action == "save") return Command::Save;
           if (action == "visibility") return Command::SetVisibility;
           if (action == "reload") return Command::Reload;
+          if (action == "set-site-frame") return Command::SetSiteFrame;
+          if (action == "add-site-layer") return Command::AddSiteLayer;
+          if (action == "save-site-check") return Command::SaveSiteCheck;
           throw std::runtime_error("Unknown IFC federation probe action");
         };
         request = ui::IfcSourcesRequest{
@@ -79,6 +83,34 @@ REQUEST = r'''
             .path = data.value("path", std::string{}),
             .name = data.value("name", std::string{}),
             .visible = data.value("visible", true)};
+        if (request->command == Command::SetSiteFrame) {
+          request->siteFrame = util::SiteFrame{
+              .horizontalReference = data.at("horizontalReference").get<std::string>(),
+              .verticalReference = data.at("verticalReference").get<std::string>(),
+              .originMetres = data.at("originMetres").get<util::SitePoint>(),
+              .projectXAngleDegrees = data.at("projectXAngleDegrees").get<double>()};
+        } else if (request->command == Command::AddSiteLayer) {
+          auto layer = util::SiteLayer{
+              .name = request->name,
+              .kind = util::SiteLayerKind::Survey,
+              .horizontalReference = data.at("horizontalReference").get<std::string>(),
+              .verticalReference = data.at("verticalReference").get<std::string>(),
+              .axisOrder = data.at("axisOrder") == "NEH" ? util::SiteAxisOrder::NorthingEastingHeight
+                                                           : util::SiteAxisOrder::EastingNorthingHeight,
+              .metresPerUnit = data.at("metresPerUnit").get<double>()};
+          if (data.contains("heightOffsetMetres")) {
+            layer.heightConversion = util::SiteVerticalConversion{
+                .offsetMetres = data.at("heightOffsetMetres").get<double>(),
+                .method = data.at("heightMethod").get<std::string>()};
+          }
+          request->siteLayer = std::move(layer);
+        } else if (request->command == Command::SaveSiteCheck) {
+          request->siteCheck = util::SiteCheckPoint{
+              .name = request->name,
+              .layerKey = data.at("layerKey").get<std::string>(),
+              .layerCoordinates = data.at("layerCoordinates").get<util::SitePoint>()};
+          request->useSitePick = true;
+        }
       }
     } catch (const std::exception& failure) {
       probeError = failure.what();
@@ -100,6 +132,8 @@ OBSERVATION = r'''
           {"visible", row.visible}, {"status", row.status}, {"placed", row.placed},
           {"sourceDiagnostic", row.diagnostic}, {"coordinateEvidence", row.coordinateEvidence},
           {"coordinateReference", saved.coordinateReference}, {"fingerprint", fingerprint(saved.fingerprint)},
+          {"horizontalReference", row.horizontalReference}, {"verticalReference", row.verticalReference},
+          {"mapMetresPerUnit", row.mapMetresPerUnit ? Json(*row.mapMetresPerUnit) : Json(nullptr)},
           {"metresPerSourceUnit", row.metresPerSourceUnit ? Json(*row.metresPerSourceUnit) : Json(nullptr)},
           {"projectFromSourceMeters", saved.projectFromSourceMeters ? Json(*saved.projectFromSourceMeters) : Json(nullptr)}});
     }
@@ -122,12 +156,61 @@ OBSERVATION = r'''
         objects.push_back(std::move(row));
       }
     }
+    Json site = nullptr, residuals = Json::array(), coordinates = nullptr;
+    if (state.site) {
+      const auto& frame = state.site->frame;
+      Json layers = Json::array(), checks = Json::array();
+      for (const auto& layer : state.site->layers) {
+        Json heightConversion = nullptr;
+        if (layer.heightConversion) {
+          heightConversion = {{"offsetMetres", layer.heightConversion->offsetMetres},
+                              {"method", layer.heightConversion->method}};
+        }
+        layers.push_back({{"key", layer.key}, {"name", layer.name}, {"path", util::pathToUtf8(layer.path)},
+            {"horizontalReference", layer.horizontalReference}, {"verticalReference", layer.verticalReference},
+            {"axisOrder", layer.axisOrder == util::SiteAxisOrder::NorthingEastingHeight ? "NEH" : "ENH"},
+            {"metresPerUnit", layer.metresPerUnit}, {"heightConversion", heightConversion},
+            {"fingerprint", fingerprint(layer.fingerprint)}, {"projectFromSource", layer.projectFromSource}});
+      }
+      for (const auto& check : state.site->checks) {
+        checks.push_back({{"name", check.name}, {"layerKey", check.layerKey},
+            {"layerFingerprint", fingerprint(check.layerFingerprint)},
+            {"ifcSourceKey", check.ifcSourceKey},
+            {"ifcFingerprint", check.ifcFingerprint ? fingerprint(*check.ifcFingerprint) : Json(nullptr)},
+            {"ifcProjectFromSourceMetres", check.ifcProjectFromSourceMetres ? Json(*check.ifcProjectFromSourceMetres) : Json(nullptr)},
+            {"projectMetres", check.projectMetres}, {"layerCoordinates", check.layerCoordinates}});
+      }
+      site = {{"frame", {{"horizontalReference", frame.horizontalReference}, {"verticalReference", frame.verticalReference},
+                         {"originMetres", frame.originMetres}, {"projectXAngleDegrees", frame.projectXAngleDegrees}}},
+              {"layers", layers}, {"checks", checks}};
+      for (const auto& residual : state.siteCheckResiduals) {
+        if (!residual) {
+          residuals.push_back(nullptr);
+          continue;
+        }
+        residuals.push_back({{"east", residual->deltaEastMetres}, {"north", residual->deltaNorthMetres},
+            {"horizontal", residual->horizontalMetres},
+            {"vertical", residual->verticalMetres ? Json(*residual->verticalMetres) : Json(nullptr)},
+            {"verticalDiagnostic", residual->verticalDiagnostic}});
+      }
+      BimCoordinateReadout readout;
+      if (state.pickedProjectMetres && readIfcFederationSitePoint(selectedBimObjectIndex_, {}, readout)) {
+        const auto point = [](glm::dvec3 value) { return Json::array({value.x, value.y, value.z}); };
+        coordinates = {{"project", point(readout.projectCoordinates)},
+            {"siteMetres", readout.siteCoordinatesMetres ? point(*readout.siteCoordinatesMetres) : Json(nullptr)},
+            {"horizontalReference", readout.crsLabel}, {"verticalReference", readout.siteVerticalReference},
+            {"heightVerified", readout.siteHeightVerified}, {"pickedPoint", readout.pickedPoint}};
+      }
+    }
     Json response{{"action", action}, {"error", probeError}, {"build", rendererBuildMetadata()},
         {"generation", state.documentGeneration}, {"workspaceKey", session.active.workspace.key},
         {"workspacePath", state.workspacePath}, {"busy", state.busy}, {"failed", state.diagnosticIsError},
         {"diagnostic", state.diagnostic}, {"sources", sources}, {"objects", objects},
         {"selected", selected}, {"installedFingerprints", installed},
         {"materialCount", subs_.sceneManager ? subs_.sceneManager->materialCount() : 0},
+        {"site", site}, {"siteResiduals", residuals}, {"siteLayerDiagnostics", state.siteLayerDiagnostics},
+        {"pickedProjectMetres", state.pickedProjectMetres ? Json(*state.pickedProjectMetres) : Json(nullptr)},
+        {"pickedCoordinates", coordinates},
         {"viewpointRestored", viewpointRestored ? Json(*viewpointRestored) : Json(nullptr)},
         {"gpuPickId", pickId ? Json(*pickId) : Json(nullptr)}};
     std::ofstream output("project-response-" + std::to_string(sequence++) + ".json", std::ios::binary);
@@ -172,9 +255,9 @@ def selected_wall(state, source_key, rating):
     return selected
 
 
-def point(actual, expected):
+def point(actual, expected, tolerance=1e-4):
     assert len(actual) == len(expected) == 3, (actual, expected)
-    assert all(math.isclose(value, target, rel_tol=0.0, abs_tol=1e-4)
+    assert all(math.isclose(value, target, rel_tol=0.0, abs_tol=tolerance)
                for value, target in zip(actual, expected, strict=True)), (actual, expected)
 
 
@@ -211,15 +294,21 @@ def wait_operation(editor, action, **fields):
     return result
 
 
-def pick_wall(editor, eye, yaw, expected_key, rating):
+def pick_wall_state(editor, eye, yaw, expected_key, rating):
     editor.command('aim', eye=eye, yaw=yaw)
     editor.command('snapshot')
-    return selected_wall(editor.command('pick'), expected_key, rating)
+    state = editor.command('pick')
+    selected_wall(state, expected_key, rating)
+    return state
+
+
+def pick_wall(editor, eye, yaw, expected_key, rating):
+    return pick_wall_state(editor, eye, yaw, expected_key, rating)['selected']
 
 
 def verify_saved(path, arch, structure, arch_key, structure_key):
     saved = json.loads(path.read_bytes())
-    assert saved['format'] == 'VulkanSceneRendererIfcFederation' and saved['version'] == 1, saved
+    assert saved['format'] == 'VulkanSceneRendererIfcFederation' and saved['version'] == 2, saved
     rows = {row['key']: row for row in saved['sources']}
     assert rows.keys() == {arch_key, structure_key}, rows
     for key, model, visible, unit in ((arch_key, arch, True, 0.001), (structure_key, structure, False, 1.0)):
@@ -236,6 +325,30 @@ def verify_saved(path, arch, structure, arch_key, structure_key):
     return saved
 
 
+def editor_settings(work):
+    (work / 'vk_layer_settings.txt').write_text('khronos_validation.validate_sync = true\n', encoding='ascii')
+    environment = {**os.environ, 'VK_LAYER_SETTINGS_PATH': str(work), 'VK_LOADER_DEBUG': 'layer',
+                   'VK_LOADER_LAYERS_DISABLE': '~implicit~'}
+    flags = ['--hidden', '--validation', '--width', '1280', '--height', '900', '--msaa', '1',
+             '--no-taa', '--no-bloom', '--no-ddgi', '--no-ray-query', '--no-native-ray-cache',
+             '--render-technique', 'deferred-raster', '--sky', 'plain',
+             '--asset-cache-dir', str(work / 'cache'), '--review-recovery-dir', str(work / 'recovery')]
+    return environment, flags
+
+
+@contextmanager
+def running_editor(probe, directory, settings, expected_revision):
+    editor = ReviewEditor(probe, directory, *settings)
+    try:
+        verify_build(editor.command('snapshot'), expected_revision)
+        yield editor
+        editor.close()
+    finally:
+        if editor.process.poll() is None:
+            editor.process.kill()
+            editor.process.wait(30)
+
+
 def exercise(probe, work, expected_revision):
     models = work / 'models'
     models.mkdir()
@@ -246,17 +359,9 @@ def exercise(probe, work, expected_revision):
     copyfile(FIXTURES / 'federation-architecture-millimetres.ifc', arch)
     copyfile(FIXTURES / 'federation-structure-metres.ifc', structure)
     workspace = project / 'coordination-épreuve.vsrfederation'
-    (work / 'vk_layer_settings.txt').write_text('khronos_validation.validate_sync = true\n', encoding='ascii')
-    environment = {**os.environ, 'VK_LAYER_SETTINGS_PATH': str(work), 'VK_LOADER_DEBUG': 'layer',
-                   'VK_LOADER_LAYERS_DISABLE': '~implicit~'}
-    flags = ['--hidden', '--validation', '--width', '1280', '--height', '900', '--msaa', '1',
-             '--no-taa', '--no-bloom', '--no-ddgi', '--no-ray-query', '--no-native-ray-cache',
-             '--render-technique', 'deferred-raster', '--sky', 'plain',
-             '--asset-cache-dir', str(work / 'cache'), '--review-recovery-dir', str(work / 'recovery')]
+    settings = editor_settings(work)
 
-    first = ReviewEditor(probe, work / 'editor-create', environment, flags)
-    try:
-        verify_build(first.command('snapshot'), expected_revision)
+    with running_editor(probe, work / 'editor-create', settings, expected_revision) as first:
         one = wait_operation(first, 'add', path=str(arch), name='Architecture')
         assert len(one['objects']) == 2, one
         two = wait_operation(first, 'add', path=str(structure), name='Structure')
@@ -278,16 +383,9 @@ def exercise(probe, work, expected_revision):
         saved_state = wait_operation(first, 'save', path=str(workspace))
         assert Path(saved_state['workspacePath']) == workspace, saved_state
         saved = verify_saved(workspace, arch, structure, arch_key, structure_key)
-        first.close()
-    finally:
-        if first.process.poll() is None:
-            first.process.kill()
-            first.process.wait(30)
 
-    reopened = ReviewEditor(probe, work / 'editor-reopen', environment, flags)
-    try:
+    with running_editor(probe, work / 'editor-reopen', settings, expected_revision) as reopened:
         initial = reopened.command('snapshot')
-        verify_build(initial, expected_revision)
         assert not initial['workspaceKey'] and not initial['objects'], initial
         restored = wait_operation(reopened, 'open', path=str(workspace))
         assert restored['workspaceKey'] == saved['key'], restored
@@ -361,12 +459,178 @@ def exercise(probe, work, expected_revision):
         screenshot = work / 'ifc-federation-after-failed-reload.png'
         reopened.command('screenshot', path=str(screenshot))
         reopened.wait('federated IFC viewport image', lambda: screenshot.is_file() and screenshot.stat().st_size > 0)
-        reopened.close()
-    finally:
-        if reopened.process.poll() is None:
-            reopened.process.kill()
-            reopened.process.wait(30)
     print('Verified scoped IFC picks, surveyed alignment, restart, one-source reload, and failed-reload retention.', flush=True)
+
+
+SITE_FRAME = {'horizontalReference': 'EPSG:25832', 'verticalReference': 'SITE DATUM A',
+              'originMetres': [450000, 5410000, 25], 'projectXAngleDegrees': 0}
+
+
+def write_revised_ifc(destination, base, vertical_reference, new_height=None):
+    content = base.read_bytes()
+    original = b"'EPSG:25832',$,'ETRS89',$"
+    assert content.count(original) == 1, base
+    content = content.replace(original, b"'EPSG:25832',$,'ETRS89','" + vertical_reference.encode('ascii') + b"'")
+    if new_height is not None:
+        original = b'450012.,5409998.,25.,'
+        assert content.count(original) == 1, base
+        content = content.replace(original, f'450012.,5409998.,{new_height},'.encode('ascii'))
+    destination.write_bytes(content)
+
+
+def write_survey(path, axes, *rows):
+    with path.open('w', encoding='ascii', newline='\n') as output:
+        output.write(f'point,{axes}\n')
+        for index, row in enumerate(rows, 1):
+            coordinates = ','.join(str(value) for value in row)
+            output.write(f'CP{index},{coordinates}\n')
+
+
+def check_site_pick(state, expected_local, vertical_reference, height_verified):
+    assert state['gpuPickId'] is not None, state
+    coordinates = state['pickedCoordinates']
+    assert coordinates and coordinates['pickedPoint'], state
+    assert coordinates['project'] == state['pickedProjectMetres'], state
+    assert coordinates['horizontalReference'] == 'EPSG:25832', state
+    assert coordinates['verticalReference'] == vertical_reference, state
+    assert coordinates['heightVerified'] is height_verified, state
+    project = coordinates['project']
+    # The centre ray hits the near face of a 250 mm thick modelled wall.
+    # Pixel-centre/depth quantization can shift its off-normal axes slightly.
+    point(project, expected_local, tolerance=0.025)
+    site = (450000 + project[0], 5410000 - project[2], 25 + project[1])
+    point(coordinates['siteMetres'], site, tolerance=1e-8)
+    return site
+
+
+def check_residual(residual, observed, picked, compare_height, method=None):
+    east, north, height = (source_value - project_value for source_value, project_value in
+                           zip(observed, picked, strict=True))
+    point((residual['east'], residual['north'], residual['horizontal']),
+          (east, north, math.hypot(east, north)), tolerance=1e-7)
+    if compare_height:
+        assert math.isclose(residual['vertical'], height, abs_tol=1e-8), residual
+        assert residual['verticalDiagnostic'] == (method or ''), residual
+    else:
+        assert residual['vertical'] is None and residual['verticalDiagnostic'], residual
+
+
+def apply_site_layer(matrix, raw):
+    return [math.fsum(matrix[column * 4 + row] * value for column, value in enumerate((*raw, 1)))
+            for row in range(3)]
+
+
+def exercise_site(probe, work, expected_revision):
+    models = work / 'models'
+    surveys = work / 'surveys'
+    reviews = work / 'review'
+    for directory in (models, surveys, reviews):
+        directory.mkdir(parents=True)
+    arch = models / 'architecture-datum-a.ifc'
+    structure = models / 'structure-datum-b.ifc'
+    write_revised_ifc(arch, FIXTURES / 'federation-architecture-millimetres.ifc', 'Site Datum A')
+    write_revised_ifc(structure, FIXTURES / 'federation-structure-metres.ifc', 'Site Datum B', '70.')
+    registered = surveys / 'registered-contrôle.csv'
+    unknown = surveys / 'unknown-height.csv'
+    converted = surveys / 'benchmarks.csv'
+    survey_a = (5410000375, 450000250, 26375)  # northing, easting, height in mm
+    survey_b = (5410002250, 450012375, 27000)
+    unknown_a = (449999.75, 5410000.125, 80)
+    converted_a = (450000.125, 5409999.75, 24)
+    write_survey(registered, 'northing_mm,easting_mm,height_mm', survey_a, survey_b)
+    write_survey(unknown, 'easting_m,northing_m,height_m', unknown_a)
+    write_survey(converted, 'easting_m,northing_m,height_m', converted_a)
+    workspace = reviews / 'site-épreuve.vsrfederation'
+    settings = editor_settings(work)
+    method = 'Local benchmark transfer, control BM-27'
+
+    with running_editor(probe, work / 'editor-site-create', settings, expected_revision) as editor:
+        native = wait_operation(editor, 'add', path=str(arch), name='Architecture')
+        assert native['site']['frame'] == SITE_FRAME, native
+        installed = wait_operation(editor, 'add', path=str(structure), name='Structure')
+        arch_row, structure_row = source(installed, 'Architecture'), source(installed, 'Structure')
+        arch_key, structure_key = arch_row['key'], structure_row['key']
+        check_installation(installed, arch_key, structure_key)
+        for layer, datum, scale in ((arch_row, 'SITE DATUM A', 0.001), (structure_row, 'SITE DATUM B', 1.0)):
+            assert layer['horizontalReference'] == 'EPSG:25832' and layer['verticalReference'] == datum, layer
+            assert layer['mapMetresPerUnit'] == 1 and layer['metresPerSourceUnit'] == scale, layer
+        assert 'engineering height was retained' in structure_row['sourceDiagnostic'], structure_row
+
+        typed_frame = {**SITE_FRAME, 'horizontalReference': ' epsg : 25832 ', 'verticalReference': ' Site Datum A '}
+        explicit = wait_operation(editor, 'set-site-frame', **typed_frame)
+        assert explicit['site']['frame'] == SITE_FRAME, explicit
+
+        common = {'horizontalReference': ' epsg:25832 ', 'axisOrder': 'ENH', 'metresPerUnit': 1}
+        wait_operation(editor, 'add-site-layer', **{**common, 'axisOrder': 'NEH', 'metresPerUnit': 0.001},
+                       name='Registered millimetres', path=str(registered), verticalReference='Site Datum A')
+        wait_operation(editor, 'add-site-layer', **common, name='Unknown height', path=str(unknown),
+                       verticalReference='')
+        layers = wait_operation(editor, 'add-site-layer', **common, name='Converted benchmark', path=str(converted),
+                                verticalReference='SITE DATUM C', heightOffsetMetres=2.5, heightMethod=method)
+        assert layers['siteLayerDiagnostics'] == ['', '', ''], layers
+        known, missing, offset = layers['site']['layers']
+        assert known['axisOrder'] == 'NEH' and known['metresPerUnit'] == 0.001 and not missing['verticalReference'], layers
+        assert offset['heightConversion'] == {'offsetMetres': 2.5, 'method': method}, offset
+        point(apply_site_layer(known['projectFromSource'], survey_a), (0.25, 1.375, -0.375), tolerance=1e-8)
+        point(apply_site_layer(offset['projectFromSource'], converted_a), (0.125, 1.5, 0.25), tolerance=1e-8)
+
+        a = pick_wall_state(editor, (0, 1.25, 8), 90, arch_key, 'EI 60')
+        arch_site = check_site_pick(a, (0, 1.25, 0.125), 'SITE DATUM A', True)
+        wait_operation(editor, 'save-site-check', name='Same datum', layerKey=known['key'], layerCoordinates=survey_a)
+        wait_operation(editor, 'save-site-check', name='Unknown datum', layerKey=missing['key'],
+                       layerCoordinates=unknown_a)
+        wait_operation(editor, 'save-site-check', name='Known conversion', layerKey=offset['key'],
+                       layerCoordinates=converted_a)
+
+        b = pick_wall_state(editor, (18, 1.25, -2), 180, structure_key, 'EI 90')
+        struct_site = check_site_pick(b, (12.125, 1.25, -2), 'SITE DATUM B', False)
+        checked = wait_operation(editor, 'save-site-check', name='Mismatched IFC datum', layerKey=known['key'],
+                                 layerCoordinates=survey_b)
+        residuals = checked['siteResiduals']
+        check_residual(residuals[0], (450000.25, 5410000.375, 26.375), arch_site, True)
+        check_residual(residuals[1], unknown_a, arch_site, False)
+        check_residual(residuals[2], (450000.125, 5409999.75, 26.5), arch_site, True, method)
+        check_residual(residuals[3], (450012.375, 5410002.25, 27), struct_site, False)
+
+        published = wait_operation(editor, 'save', path=str(workspace))
+        assert published['site'] == checked['site'] and published['siteResiduals'] == residuals, published
+        on_disk = json.loads(workspace.read_bytes())
+        assert on_disk['version'] == 2 and on_disk['site']['frame'] == SITE_FRAME, on_disk
+        assert on_disk['site']['checks'] == checked['site']['checks'], on_disk
+        for stored, live in zip(on_disk['sources'], (arch_row, structure_row), strict=True):
+            for key in ('horizontalReference', 'verticalReference', 'mapMetresPerUnit', 'metresPerSourceUnit'):
+                assert stored[key] == live[key], stored
+        for stored, live, path in zip(on_disk['site']['layers'], checked['site']['layers'],
+                                      (registered, unknown, converted), strict=True):
+            assert not Path(stored['path']).is_absolute(), stored
+            assert (workspace.parent / stored['path']).resolve() == path, stored
+            assert stored['fingerprint'] == live['fingerprint'] == fingerprint(path), stored
+            assert len(stored['projectFromSource']) == 16 and stored['projectFromSource'] == live['projectFromSource'], stored
+            assert stored['axisOrder'] == ('northingEastingHeight' if live['axisOrder'] == 'NEH' else 'eastingNorthingHeight'), stored
+        for check, expected_key, path in zip(on_disk['site']['checks'], (arch_key, arch_key, arch_key, structure_key),
+                                             (arch, arch, arch, structure), strict=True):
+            row = next(source for source in on_disk['sources'] if source['key'] == expected_key)
+            assert check['ifcSourceKey'] == expected_key and check['ifcFingerprint'] == fingerprint(path), check
+            assert check['ifcProjectFromSourceMetres'] == row['projectFromSourceMeters'], check
+
+    with running_editor(probe, work / 'editor-site-reopen', settings, expected_revision) as editor:
+        reopened = wait_operation(editor, 'open', path=str(workspace))
+        assert reopened['site'] == checked['site'] and reopened['siteResiduals'] == residuals, reopened
+        assert reopened['siteLayerDiagnostics'] == ['', '', ''], reopened
+        selected_wall(reopened, structure_key, 'EI 90')
+        a = pick_wall_state(editor, (0, 1.25, 8), 90, arch_key, 'EI 60')
+        point(check_site_pick(a, (0, 1.25, 0.125), 'SITE DATUM A', True), arch_site, tolerance=1e-4)
+        b = pick_wall_state(editor, (18, 1.25, -2), 180, structure_key, 'EI 90')
+        point(check_site_pick(b, (12.125, 1.25, -2), 'SITE DATUM B', False), struct_site, tolerance=1e-4)
+
+        unknown.write_bytes(unknown.read_bytes() + b'CP2,450001,5410001,90\n')
+        changed = wait_operation(editor, 'open', path=str(workspace))
+        assert changed['site'] == checked['site'], changed
+        known_issue, unknown_issue, converted_issue = changed['siteLayerDiagnostics']
+        assert not known_issue and unknown_issue and not converted_issue, changed
+        assert changed['siteResiduals'] == [residuals[0], None, residuals[2], residuals[3]], changed
+
+    print('Verified scoped site picks, independent horizontal and vertical residuals, site reopen, and changed layer handling.', flush=True)
 
 
 def main():
@@ -375,6 +639,7 @@ def main():
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--probe-exe', type=Path)
     parser.add_argument('--expected-revision')
+    parser.add_argument('--site-only', action='store_true', help='Skip the independent IFC source lifecycle replay')
     args = parser.parse_args()
     if os.name != 'nt':
         raise RuntimeError('This check requires Windows')
@@ -382,7 +647,10 @@ def main():
     work = Path(mkdtemp(prefix='bim-ifc-federation-', dir=args.output_dir.resolve()))
     print(f'Evidence {work}', flush=True)
     executable = args.probe_exe or build_probe(args.build_dir.resolve(strict=True), work)
-    exercise(executable.resolve(strict=True), work, args.expected_revision)
+    executable = executable.resolve(strict=True)
+    if not args.site_only:
+        exercise(executable, work, args.expected_revision)
+    exercise_site(executable, work / 'site', args.expected_revision)
 
 
 if __name__ == '__main__':

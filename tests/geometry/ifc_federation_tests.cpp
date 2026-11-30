@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 
@@ -22,6 +25,29 @@ using container::geometry::dotbim::Model;
 const auto kFixtures = std::filesystem::path(CONTAINER_SOURCE_DIR) / "tests/fixtures/bim";
 const auto kArchitecture = kFixtures / "federation-architecture-millimetres.ifc";
 const auto kStructure = kFixtures / "federation-structure-metres.ifc";
+
+class RevisedFixture {
+public:
+  RevisedFixture(const std::filesystem::path& fixture,
+                 std::initializer_list<std::pair<std::string_view, std::string_view>> edits)
+      : path(std::filesystem::temp_directory_path() / ("vsr-federation-site-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()) + ".ifc")) {
+    std::ifstream original(fixture, std::ios::binary);
+    std::string step((std::istreambuf_iterator<char>(original)), std::istreambuf_iterator<char>{});
+    for (const auto& [text, replacement] : edits) {
+      const auto position = step.find(text);
+      if (position == std::string::npos || step.find(text, position + text.size()) != std::string::npos)
+        throw std::runtime_error("Expected one IFC fixture revision target");
+      step.replace(position, text.size(), replacement);
+    }
+    std::ofstream output(path, std::ios::binary);
+    output.exceptions(std::ios::badbit | std::ios::failbit);
+    output << step;
+  }
+
+  ~RevisedFixture() { std::error_code error; std::filesystem::remove(path, error); }
+  const std::filesystem::path path;
+};
 
 const Element& occurrence(const Model& model, std::string_view sourceId) {
   const auto found = std::ranges::find(model.elements, sourceId, &Element::sourceId);
@@ -44,6 +70,9 @@ TEST(IfcFederation, AlignsProjectedSourcesInMetresAndKeepsRawGuidCollisionsScope
   for (const auto& source : combined.sources) {
     EXPECT_TRUE(source.federationFromProjectMetres);
     EXPECT_TRUE(source.coordinateReference.starts_with("EPSG:25832"));
+    EXPECT_EQ(source.horizontalReference, "EPSG:25832");
+    EXPECT_TRUE(source.verticalReference.empty());
+    EXPECT_EQ(source.mapMetresPerUnit, 1.0);
   }
   EXPECT_EQ(combined.sources[0].metresPerSourceUnit, 0.001);
   EXPECT_EQ(combined.sources[1].metresPerSourceUnit, 1.0);
@@ -82,6 +111,77 @@ TEST(IfcFederation, AlignsProjectedSourcesInMetresAndKeepsRawGuidCollisionsScope
     ASSERT_TRUE(from);
     ASSERT_TRUE(to);
     EXPECT_EQ(from->sourceKey, to->sourceKey);
+  }
+}
+
+TEST(IfcFederation, SeparatesHorizontalAlignmentFromHeightEvidence) {
+  const RevisedFixture architecture(kArchitecture, {
+      {"'EPSG:25832',$,'ETRS89',$", "'  epsg : 25832  ',$,'ETRS89','  Site   Datum A  '"},
+      {"450000.,5410000.,25.", "450000.125,5410000.25,25."},
+  });
+  const auto anchor = LoadIfcFederationSource(architecture.path);
+  ASSERT_EQ(anchor.horizontalReference, "EPSG:25832");
+  ASSERT_EQ(anchor.verticalReference, "SITE DATUM A");
+  ASSERT_EQ(anchor.mapMetresPerUnit, 1.0);
+
+  for (const std::string_view datum : {"'site datum a'", "'Site Datum B'", "$"}) {
+    SCOPED_TRACE(datum);
+    const std::string crs = "'EPSG:25832',$,'ETRS89'," + std::string(datum);
+    const RevisedFixture structure(kStructure, {
+        {"'EPSG:25832',$,'ETRS89',$", crs},
+        {"#60=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);", "#60=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);"},
+        {"450012.,5409998.,25.,0.,1.,1.", "450012375.,5409998425.,67000.,0.,1.,1000."},
+        {"#20=IFCCARTESIANPOINT((4.,0.,0.));", "#20=IFCCARTESIANPOINT((4.,0.,1.75));"},
+    });
+    const auto layer = LoadIfcFederationSource(structure.path);
+    std::array inputs{IfcFederationInput{.key = "architecture", .source = &anchor},
+                      IfcFederationInput{.key = "structure", .source = &layer}};
+    const auto result = ComposeIfcFederation(inputs);
+    const auto& receipt = result.sources[1];
+    ASSERT_TRUE(receipt.federationFromProjectMetres);
+    EXPECT_EQ(receipt.horizontalReference, "EPSG:25832");
+    EXPECT_EQ(receipt.metresPerSourceUnit, 1.0);
+    EXPECT_EQ(receipt.mapMetresPerUnit, 0.001);
+    const bool sameDatum = datum == "'site datum a'";
+    EXPECT_EQ(receipt.verticalReference, sameDatum ? "SITE DATUM A" : datum == "$" ? "" : "SITE DATUM B");
+    const auto wall = origin(occurrence(result.model, QualifyIfcFederationSourceId("structure", "#27")));
+    EXPECT_NEAR(wall.x, 12.25, 1e-8);
+    EXPECT_NEAR(wall.z, -2.175, 1e-8);
+    EXPECT_NEAR(wall.y, sameDatum ? 43.75 : 1.75, 1e-8);
+    EXPECT_EQ(receipt.diagnostic.contains("engineering height was retained"), !sameDatum);
+
+    if (!sameDatum) {
+      inputs[1].federationFromProjectMetres = glm::translate(glm::dmat4(1), glm::dvec3(7, 8, 9));
+      const auto retained = ComposeIfcFederation(inputs);
+      EXPECT_EQ(retained.sources[1].federationFromProjectMetres, inputs[1].federationFromProjectMetres);
+      EXPECT_TRUE(retained.sources[1].diagnostic.contains("lack a verified common vertical reference"));
+    }
+  }
+}
+
+TEST(IfcFederation, RejectsTiltedOrInvertedMapFramesForAutomaticAlignment) {
+  const auto anchor = LoadIfcFederationSource(kArchitecture);
+  for (const std::string_view up : {"(0.,0.6,0.8)", "(0.,0.,-1.)"}) {
+    SCOPED_TRACE(up);
+    const std::string map = "#70=IFCDIRECTION(" + std::string(up) + ");\n"
+        "#71=IFCAXIS2PLACEMENT3D(#4,#70,#6);\n#61=IFCPROJECTEDCRS";
+    const RevisedFixture fixture(kStructure, {
+        {"#9=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#7,$);",
+         "#9=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#71,$);"},
+        {"#61=IFCPROJECTEDCRS", map},
+    });
+    const auto layer = LoadIfcFederationSource(fixture.path);
+    EXPECT_TRUE(layer.coordinateReference.starts_with("EPSG:25832"));
+    EXPECT_TRUE(layer.horizontalReference.empty());
+    EXPECT_FALSE(layer.mapMetresPerUnit);
+    EXPECT_TRUE(layer.diagnostic.contains("finite level engineering frame"));
+    std::array inputs{IfcFederationInput{.key = "architecture", .source = &anchor},
+                      IfcFederationInput{.key = "structure", .source = &layer}};
+    const auto result = ComposeIfcFederation(inputs);
+    EXPECT_FALSE(result.sources[1].federationFromProjectMetres);
+    EXPECT_EQ(result.model.elements.size(), 2u);
+    inputs[1].federationFromProjectMetres = glm::dmat4(1.0);
+    EXPECT_EQ(ComposeIfcFederation(inputs).model.elements.size(), 4u);
   }
 }
 

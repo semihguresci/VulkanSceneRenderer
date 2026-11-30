@@ -89,6 +89,7 @@ TEST_F(IfcFederationWorkspaceTests, RelocatesRelativeFilesWithDurableIdentityAnd
   EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), original);
 
   const auto serialized = ReadText(manifest_);
+  EXPECT_NE(serialized.find("\"version\": 1"), std::string::npos);
   EXPECT_NE(serialized.find("../models/architecture-\xc3\xa9" "chelle.ifc"), std::string::npos);
   EXPECT_NE(serialized.find("../models/services.ifc"), std::string::npos);
 
@@ -115,6 +116,83 @@ TEST_F(IfcFederationWorkspaceTests, RelocatesRelativeFilesWithDurableIdentityAnd
       (placement[0] * rawSourcePoint[0] + placement[4] * rawSourcePoint[1] +
        placement[8] * rawSourcePoint[2]);
   EXPECT_DOUBLE_EQ(easting, 500003.000031);
+}
+
+TEST_F(IfcFederationWorkspaceTests, ReopensSiteRegistrationAndExactResidualsAfterRelocation) {
+  auto captured = workspace();
+  captured.sources[0].horizontalReference = "EPSG:25832";
+  captured.sources[0].verticalReference = "DHHN2016";
+  captured.sources[0].mapMetresPerUnit = 1.0;
+  captured.sources[1].horizontalReference = "EPSG:25832";
+  const auto surveyFile = current_ / "models" / pathFromUtf8("contrôle.csv");
+  writeFileAtomically(surveyFile, "northing,easting,height");
+
+  SiteFrame frame{.horizontalReference = "EPSG:25832", .verticalReference = "DHHN2016",
+                  .originMetres = {512345.000023, 5789012.000045, 72.25},
+                  .projectXAngleDegrees = 21.1375};
+  SiteLayer layer{.key = "site-survey", .name = "Survey control", .path = surveyFile,
+      .fingerprint = FingerprintFileContent(surveyFile), .horizontalReference = "EPSG:25832",
+      .verticalReference = "LOCAL BENCHMARK", .axisOrder = SiteAxisOrder::NorthingEastingHeight,
+      .metresPerUnit = 0.001, .heightConversion = SiteVerticalConversion{1.5, "Benchmark A offset"}};
+  layer.projectFromSource = BuildSiteLayerTransform(frame, layer);
+  const SitePoint local{3.14, 8.7, -5.2};
+  const auto tie = SiteCoordinates(frame, local);
+  const SiteCheckPoint check{.name = "Benchmark A", .layerKey = layer.key,
+      .layerFingerprint = layer.fingerprint, .ifcSourceKey = captured.sources[0].key,
+      .ifcFingerprint = captured.sources[0].fingerprint, .projectMetres = local,
+      .layerCoordinates = {(tie[1] - 0.16) * 1000, (tie[0] + 0.12) * 1000, (tie[2] - 1.56) * 1000},
+      .ifcProjectFromSourceMetres = kSurveyPlacement};
+  captured.site = SiteWorkspace{.frame = frame, .layers = {layer}, .checks = {check}};
+  const auto initial = CompareSitePoint(frame, layer, local, check.layerCoordinates,
+                                        captured.sources[0].verticalReference);
+  ASSERT_TRUE(initial.verticalMetres);
+  EXPECT_NEAR(initial.horizontalMetres, 0.20, 2e-9);
+  EXPECT_NEAR(*initial.verticalMetres, -0.06, 1e-12);
+  EXPECT_FALSE(CompareSitePoint(frame, layer, local, check.layerCoordinates,
+                               captured.sources[1].verticalReference).verticalMetres);
+
+  SaveIfcFederationWorkspace(manifest_, captured);
+  const auto bytes = ReadText(manifest_);
+  EXPECT_NE(bytes.find("\"version\": 2"), std::string::npos);
+  EXPECT_NE(bytes.find("\"axisOrder\": \"ifcEngineeringXYZ\""), std::string::npos);
+  EXPECT_NE(bytes.find("\"mapAxisOrder\": \"eastingNorthingHeight\""), std::string::npos);
+  EXPECT_NE(bytes.find("../models/contr\xc3\xb4" "le.csv"), std::string::npos);
+
+  const auto moved = fixture_ / "moved-site";
+  fs::rename(current_, moved);
+  const auto opened = LoadIfcFederationWorkspace(moved / "review" / manifest_.filename());
+  ASSERT_TRUE(opened.site);
+  const auto& reopenedSite = *opened.site;
+  ASSERT_EQ(reopenedSite.layers.size(), 1u);
+  ASSERT_EQ(reopenedSite.checks.size(), 1u);
+  EXPECT_EQ(reopenedSite.layers[0].path, moved / "models" / surveyFile.filename());
+  EXPECT_EQ(reopenedSite.layers[0].fingerprint, layer.fingerprint);
+  EXPECT_EQ(reopenedSite.layers[0].projectFromSource, layer.projectFromSource);
+  EXPECT_EQ(reopenedSite.checks[0], check);
+  EXPECT_EQ(reopenedSite.frame, frame);
+  EXPECT_EQ(opened.sources[0].horizontalReference, captured.sources[0].horizontalReference);
+  EXPECT_EQ(opened.sources[0].verticalReference, captured.sources[0].verticalReference);
+  EXPECT_EQ(opened.sources[0].mapMetresPerUnit, captured.sources[0].mapMetresPerUnit);
+  EXPECT_TRUE(opened.sources[1].verticalReference.empty());
+  EXPECT_FALSE(opened.sources[1].mapMetresPerUnit);
+  EXPECT_EQ(CompareSitePoint(reopenedSite.frame, reopenedSite.layers[0], reopenedSite.checks[0].projectMetres,
+                            reopenedSite.checks[0].layerCoordinates, opened.sources[0].verticalReference),
+            initial);
+}
+
+TEST_F(IfcFederationWorkspaceTests, SavesIfcReferenceEvidenceWithoutASiteAndRejectsOtherAxisOrders) {
+  auto captured = workspace();
+  captured.sources[0].horizontalReference = "EPSG:25832";
+  captured.sources[0].mapMetresPerUnit = 0.3048;
+  SaveIfcFederationWorkspace(manifest_, captured);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+
+  auto corrupt = ReadText(manifest_);
+  const auto axis = corrupt.find("ifcEngineeringXYZ");
+  ASSERT_NE(axis, std::string::npos);
+  corrupt.replace(axis, std::string_view("ifcEngineeringXYZ").size(), "northingEastingHeight");
+  writeFileAtomically(manifest_, corrupt);
+  EXPECT_THROW((void)LoadIfcFederationWorkspace(manifest_), std::invalid_argument);
 }
 
 TEST_F(IfcFederationWorkspaceTests, KeepsUnknownEvidenceAndEmptyWorkspacePortable) {

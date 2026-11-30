@@ -146,6 +146,7 @@ class RayShadowManager;
 class ReferencePathTracePass;
 class DdgiManager;
 class BimManager;
+struct BimCoordinateReadout;
 enum class BimDrawingExportMode;
 enum class BimDisciplinePreset : uint32_t;
 struct BimDrawFilter;
@@ -1366,6 +1367,8 @@ private:
   void stopIfcFederation();
   [[nodiscard]] std::string_view ifcFederationWorkspaceKey() const noexcept;
   [[nodiscard]] bool ifcFederationOwnsBimSlot() const noexcept;
+  bool readIfcFederationSitePoint(uint32_t objectIndex, glm::dvec3 projectPoint,
+                                 BimCoordinateReadout& readout) const;
   void applyReviewInspectionRequest(const ui::ReviewInspectionRequest& request);
   void publishReviewInspectionUi();
   void openReviewProject(const std::filesystem::path& path);

@@ -1,0 +1,101 @@
+#pragma once
+
+#include "Container/utility/ContentFingerprint.h"
+#include "Container/utility/SiteReferenceLabel.h"
+
+#include <array>
+#include <cstddef>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace container::util {
+
+using SitePoint = std::array<double, 3>;
+using SiteMatrix = std::array<double, 16>;
+
+enum class SiteAxisOrder { EastingNorthingHeight, NorthingEastingHeight };
+enum class SiteLayerKind { Terrain, Imagery, Survey };
+
+struct SiteFrame {
+  std::string horizontalReference;
+  // Empty means the height reference is explicitly unknown.
+  std::string verticalReference;
+  SitePoint originMetres{};
+  // Positive rotation from easting toward northing for project +X.
+  double projectXAngleDegrees{};
+  bool operator==(const SiteFrame&) const = default;
+};
+
+struct SiteVerticalConversion {
+  // Add this offset to the source height in metres to reach the site datum.
+  double offsetMetres{};
+  std::string method;
+  bool operator==(const SiteVerticalConversion&) const = default;
+};
+
+struct SiteLayer {
+  std::string key;
+  std::string name;
+  SiteLayerKind kind{SiteLayerKind::Survey};
+  std::filesystem::path path;
+  ContentFingerprint fingerprint;
+  std::string horizontalReference;
+  std::string verticalReference;
+  SiteAxisOrder axisOrder{SiteAxisOrder::EastingNorthingHeight};
+  double metresPerUnit{1.0};
+  std::optional<SiteVerticalConversion> heightConversion;
+  // Column-major raw layer coordinates to Y-up project metres.
+  SiteMatrix projectFromSource{};
+  bool operator==(const SiteLayer&) const = default;
+};
+
+struct SiteCheckPoint {
+  std::string name;
+  std::string layerKey;
+  ContentFingerprint layerFingerprint;
+  std::string ifcSourceKey;
+  std::optional<ContentFingerprint> ifcFingerprint;
+  SitePoint projectMetres{};
+  SitePoint layerCoordinates{};
+  std::optional<SiteMatrix> ifcProjectFromSourceMetres;
+  bool operator==(const SiteCheckPoint&) const = default;
+};
+
+struct SiteWorkspace {
+  SiteFrame frame;
+  std::vector<SiteLayer> layers;
+  std::vector<SiteCheckPoint> checks;
+  bool operator==(const SiteWorkspace&) const = default;
+};
+
+struct SiteResidual {
+  double deltaEastMetres{};
+  double deltaNorthMetres{};
+  double horizontalMetres{};
+  // Signed layer minus project height. Absent when the datum is unqualified.
+  std::optional<double> verticalMetres;
+  std::string verticalDiagnostic;
+  bool operator==(const SiteResidual&) const = default;
+};
+
+inline constexpr std::size_t kMaxSiteLayers = 32;
+inline constexpr std::size_t kMaxSiteChecks = 256;
+
+[[nodiscard]] bool CompatibleSiteHeights(std::string_view first, std::string_view second);
+[[nodiscard]] bool IsRigidSiteTransform(const SiteMatrix& matrix);
+
+// The site origin and SiteCoordinates use easting, northing and height in
+// metres. Project coordinates use renderer +X right, +Y up and -Z forward.
+[[nodiscard]] SitePoint SiteCoordinates(const SiteFrame& frame, SitePoint project);
+[[nodiscard]] SitePoint ProjectCoordinates(const SiteFrame& frame, SitePoint enh);
+[[nodiscard]] SiteMatrix BuildSiteLayerTransform(const SiteFrame& frame, const SiteLayer& layer);
+[[nodiscard]] SiteResidual CompareSitePoint(const SiteFrame& frame, const SiteLayer& layer,
+    SitePoint projectMetres, SitePoint layerCoordinates, std::string_view projectVerticalReference);
+
+void ValidateSiteFrame(const SiteFrame& frame);
+void ValidateSiteWorkspace(const SiteWorkspace& workspace);
+
+} // namespace container::util

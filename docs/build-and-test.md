@@ -420,6 +420,11 @@ reopened in a fresh process, and a failed replacement that leaves the previous
 geometry and selection available. The renderer and test fixtures must be built
 from the same checkout.
 
+The replay also checks picked coordinates at survey-scale eastings and
+northings, registered layer units and axis order, and saved residuals across
+reopen. It exercises compatible, incompatible and unknown height references
+and a documented layer offset.
+
 ```powershell
 python tests/validation/bim_ifc_federation_windows_runtime_regression.py `
   --build-dir out/build/windows-release --output-dir out/ifc-federation

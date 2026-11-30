@@ -11763,8 +11763,11 @@ void RendererFrontend::presentSceneControls() {
         bimInspection.selectionBoundsRadius = elementBounds.radius;
         bimInspection.selectionFloorElevation = elementBounds.floorElevation;
         bimInspection.hasSelectedCoordinateReadout = true;
-        bimInspection.selectedCoordinateReadout = buildBimCoordinateReadout(
-            glm::dvec3(elementBounds.center), coordinateReadoutMetadata);
+        if (!readIfcFederationSitePoint(selectedBimObjectIndex_, glm::dvec3(elementBounds.center),
+                                        bimInspection.selectedCoordinateReadout)) {
+          bimInspection.selectedCoordinateReadout = buildBimCoordinateReadout(
+              glm::dvec3(elementBounds.center), coordinateReadoutMetadata);
+        }
         bimInspection.hasOriginRebaseRecommendation = true;
         bimInspection.originRebaseRecommendation = recommendBimOriginRebase(
             glm::dvec3(elementBounds.center), coordinateReadoutMetadata);

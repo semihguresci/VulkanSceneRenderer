@@ -23,7 +23,8 @@ using Json = nlohmann::json;
 using namespace std::string_view_literals;
 
 constexpr auto kFormat = "VulkanSceneRendererIfcFederation"sv;
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kFederationVersion = 1;
+constexpr uint32_t kSiteVersion = 2;
 constexpr size_t kMaxWorkspaceBytes = 2 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxKeyBytes = 128;
@@ -32,6 +33,8 @@ constexpr size_t kMaxReferenceBytes = 1024;
 constexpr size_t kMaxEvidenceBytes = 4096;
 constexpr std::array kUnitEvidence{"unknown"sv, "ifc"sv, "manual"sv};
 constexpr std::array kCoordinateEvidence{"unknown"sv, "sharedEngineering"sv, "ifcMapConversion"sv, "manual"sv};
+constexpr std::array kSiteLayerKinds{"terrain"sv, "imagery"sv, "survey"sv};
+constexpr std::array kSiteAxisOrders{"eastingNorthingHeight"sv, "northingEastingHeight"sv};
 
 [[noreturn]] void Invalid(std::string_view reason) {
   throw std::invalid_argument("IFC federation workspace: " + std::string(reason));
@@ -105,7 +108,7 @@ void ValidateFingerprint(const ContentFingerprint& fingerprint) {
 template <typename Enum, size_t Count>
 [[nodiscard]] std::string_view EnumName(Enum value, const std::array<std::string_view, Count>& names) {
   const auto index = static_cast<size_t>(value);
-  if (index >= names.size()) Invalid("unknown alignment or unit evidence");
+  if (index >= names.size()) Invalid("unknown workspace enumeration value");
   return names[index];
 }
 
@@ -113,7 +116,7 @@ template <typename Enum, size_t Count>
 [[nodiscard]] Enum ReadEnum(const Json& value, const std::array<std::string_view, Count>& names) {
   const auto& name = value.get_ref<const std::string&>();
   const auto found = std::ranges::find(names, name);
-  if (found == names.end()) Invalid("unknown alignment or unit evidence");
+  if (found == names.end()) Invalid("unknown workspace enumeration value");
   return static_cast<Enum>(found - names.begin());
 }
 
@@ -137,26 +140,39 @@ template <typename T>
   return value ? Json(*value) : Json(nullptr);
 }
 
-[[nodiscard]] std::optional<double> ReadScale(const Json& value) {
-  if (value.is_null()) return std::nullopt;
-  if (!value.is_number()) Invalid("a source unit scale must be numeric");
+[[nodiscard]] double ReadNumber(const Json& value) {
+  if (!value.is_number()) Invalid("expected a numeric workspace value");
   return value.get<double>();
 }
 
-[[nodiscard]] std::optional<IfcFederationMatrix> ReadMatrix(const Json& value) {
-  if (value.is_null()) return std::nullopt;
-  IfcFederationMatrix matrix;
-  if (!value.is_array() || value.size() != matrix.size())
-    Invalid("a source placement matrix must have 16 column-major entries");
-  for (size_t index = 0; index < matrix.size(); ++index) {
-    if (!value[index].is_number()) Invalid("a matrix entry must be numeric");
-    matrix[index] = value[index].get<double>();
-  }
-  return matrix;
+[[nodiscard]] std::optional<double> ReadScale(const Json& value) {
+  return value.is_null() ? std::nullopt : std::optional{ReadNumber(value)};
 }
 
-[[nodiscard]] Json WriteSource(const IfcFederationSource& source, const fs::path& directory) {
-  return {{"key", source.key}, {"name", source.name}, {"path", StorePath(source.path, directory)},
+template <size_t Count>
+[[nodiscard]] std::array<double, Count> ReadNumbers(const Json& value) {
+  if (!value.is_array() || value.size() != Count) Invalid("invalid numeric array length");
+  std::array<double, Count> result;
+  for (size_t index = 0; index < result.size(); ++index)
+    result[index] = ReadNumber(value[index]);
+  return result;
+}
+
+[[nodiscard]] std::optional<SiteMatrix> ReadMatrix(const Json& value) {
+  return value.is_null() ? std::nullopt : std::optional{ReadNumbers<16>(value)};
+}
+
+[[nodiscard]] fs::path ReadSourcePath(const Json& value, const fs::path& directory) {
+  const auto& storedPath = value.get_ref<const std::string&>();
+  if (!SafeText(storedPath, kMaxPathBytes)) Invalid("invalid source path");
+  const auto path = pathFromUtf8(storedPath);
+  ValidatePath(path);
+  return ResolvePath(path, directory);
+}
+
+[[nodiscard]] Json WriteSource(const IfcFederationSource& source, const fs::path& directory,
+                               bool includeSiteReferences) {
+  Json encoded{{"key", source.key}, {"name", source.name}, {"path", StorePath(source.path, directory)},
           {"fingerprint", WriteFingerprint(source.fingerprint)}, {"visible", source.visible},
           {"metresPerSourceUnit", WriteOptional(source.metresPerSourceUnit)},
           {"unitEvidence", EnumName(source.unitEvidence, kUnitEvidence)},
@@ -164,18 +180,23 @@ template <typename T>
           {"coordinateReference", source.coordinateReference},
           {"projectFromSourceMeters", WriteOptional(source.projectFromSourceMeters)},
           {"evidenceNote", source.evidenceNote}};
+  if (includeSiteReferences) {
+    encoded["horizontalReference"] = source.horizontalReference;
+    encoded["verticalReference"] = source.verticalReference;
+    encoded["mapMetresPerUnit"] = WriteOptional(source.mapMetresPerUnit);
+    encoded["axisOrder"] = "ifcEngineeringXYZ";
+    encoded["mapAxisOrder"] = source.mapMetresPerUnit ? Json("eastingNorthingHeight") : Json(nullptr);
+  }
+  return encoded;
 }
 
-[[nodiscard]] IfcFederationSource ReadSource(const Json& value, const fs::path& directory) {
-  Fields(value, 11);
-  const auto& storedPath = value.at("path").get_ref<const std::string&>();
-  if (!SafeText(storedPath, kMaxPathBytes)) Invalid("invalid IFC path");
-  const auto path = pathFromUtf8(storedPath);
-  ValidatePath(path);
-  return {
+[[nodiscard]] IfcFederationSource ReadSource(const Json& value, const fs::path& directory,
+                                             bool includeSiteReferences) {
+  Fields(value, includeSiteReferences ? 16 : 11);
+  IfcFederationSource source{
       .key = value.at("key").get<std::string>(),
       .name = value.at("name").get<std::string>(),
-      .path = ResolvePath(path, directory),
+      .path = ReadSourcePath(value.at("path"), directory),
       .fingerprint = ReadFingerprint(value.at("fingerprint")),
       .visible = value.at("visible").get<bool>(),
       .metresPerSourceUnit = ReadScale(value.at("metresPerSourceUnit")),
@@ -185,6 +206,16 @@ template <typename T>
       .projectFromSourceMeters = ReadMatrix(value.at("projectFromSourceMeters")),
       .evidenceNote = value.at("evidenceNote").get<std::string>(),
   };
+  if (includeSiteReferences) {
+    source.horizontalReference = value.at("horizontalReference").get<std::string>();
+    source.verticalReference = value.at("verticalReference").get<std::string>();
+    source.mapMetresPerUnit = ReadScale(value.at("mapMetresPerUnit"));
+    const auto& mapAxisOrder = value.at("mapAxisOrder");
+    if (value.at("axisOrder") != "ifcEngineeringXYZ" ||
+        (source.mapMetresPerUnit ? mapAxisOrder != "eastingNorthingHeight" : !mapAxisOrder.is_null()))
+      Invalid("unsupported IFC site or map axis order");
+  }
+  return source;
 }
 
 [[nodiscard]] Json WriteSelection(const IfcFederationSelection& selected) {
@@ -198,6 +229,90 @@ template <typename T>
           .fingerprint = ReadFingerprint(value.at("fingerprint")),
           .ifcGuid = value.at("ifcGuid").get<std::string>(),
           .ifcSourceId = value.at("ifcSourceId").get<std::string>()};
+}
+
+[[nodiscard]] Json WriteSite(const SiteWorkspace& site, const fs::path& directory) {
+  auto layers = Json::array();
+  for (const auto& layer : site.layers) {
+    Json conversion = nullptr;
+    if (layer.heightConversion)
+      conversion = {{"offsetMetres", layer.heightConversion->offsetMetres}, {"method", layer.heightConversion->method}};
+    layers.push_back({{"key", layer.key}, {"name", layer.name}, {"kind", EnumName(layer.kind, kSiteLayerKinds)},
+        {"path", StorePath(layer.path, directory)}, {"fingerprint", WriteFingerprint(layer.fingerprint)},
+        {"horizontalReference", layer.horizontalReference}, {"verticalReference", layer.verticalReference},
+        {"axisOrder", EnumName(layer.axisOrder, kSiteAxisOrders)}, {"metresPerUnit", layer.metresPerUnit},
+        {"heightConversion", std::move(conversion)}, {"projectFromSource", layer.projectFromSource}});
+  }
+  auto checks = Json::array();
+  for (const auto& check : site.checks) {
+    checks.push_back({{"name", check.name}, {"layerKey", check.layerKey},
+        {"layerFingerprint", WriteFingerprint(check.layerFingerprint)}, {"ifcSourceKey", check.ifcSourceKey},
+        {"ifcFingerprint", check.ifcFingerprint ? WriteFingerprint(*check.ifcFingerprint) : Json(nullptr)},
+        {"projectMetres", check.projectMetres}, {"layerCoordinates", check.layerCoordinates},
+        {"ifcProjectFromSourceMetres", WriteOptional(check.ifcProjectFromSourceMetres)}});
+  }
+  return {{"frame", {{"horizontalReference", site.frame.horizontalReference},
+                    {"verticalReference", site.frame.verticalReference},
+                    {"originMetres", site.frame.originMetres},
+                    {"projectXAngleDegrees", site.frame.projectXAngleDegrees}}},
+          {"layers", std::move(layers)}, {"checks", std::move(checks)}};
+}
+
+[[nodiscard]] SiteWorkspace ReadSite(const Json& value, const fs::path& directory) {
+  Fields(value, 3);
+  const auto& frame = value.at("frame");
+  Fields(frame, 4);
+  SiteWorkspace site{.frame = {
+      .horizontalReference = frame.at("horizontalReference").get<std::string>(),
+      .verticalReference = frame.at("verticalReference").get<std::string>(),
+      .originMetres = ReadNumbers<3>(frame.at("originMetres")),
+      .projectXAngleDegrees = ReadNumber(frame.at("projectXAngleDegrees")),
+  }};
+  const auto& layers = value.at("layers");
+  const auto& checks = value.at("checks");
+  if (!layers.is_array() || !checks.is_array() ||
+      layers.size() > kMaxSiteLayers || checks.size() > kMaxSiteChecks)
+    Invalid("invalid site layer or control check list");
+  site.layers.reserve(layers.size());
+  for (const auto& entry : layers) {
+    Fields(entry, 11);
+    SiteLayer layer{
+        .key = entry.at("key").get<std::string>(),
+        .name = entry.at("name").get<std::string>(),
+        .kind = ReadEnum<SiteLayerKind>(entry.at("kind"), kSiteLayerKinds),
+        .path = ReadSourcePath(entry.at("path"), directory),
+        .fingerprint = ReadFingerprint(entry.at("fingerprint")),
+        .horizontalReference = entry.at("horizontalReference").get<std::string>(),
+        .verticalReference = entry.at("verticalReference").get<std::string>(),
+        .axisOrder = ReadEnum<SiteAxisOrder>(entry.at("axisOrder"), kSiteAxisOrders),
+        .metresPerUnit = ReadNumber(entry.at("metresPerUnit")),
+        .projectFromSource = ReadNumbers<16>(entry.at("projectFromSource")),
+    };
+    const auto& conversion = entry.at("heightConversion");
+    if (!conversion.is_null()) {
+      Fields(conversion, 2);
+      layer.heightConversion = SiteVerticalConversion{ReadNumber(conversion.at("offsetMetres")),
+          conversion.at("method").get<std::string>()};
+    }
+    site.layers.push_back(std::move(layer));
+  }
+  site.checks.reserve(checks.size());
+  for (const auto& entry : checks) {
+    Fields(entry, 8);
+    SiteCheckPoint check{
+        .name = entry.at("name").get<std::string>(),
+        .layerKey = entry.at("layerKey").get<std::string>(),
+        .layerFingerprint = ReadFingerprint(entry.at("layerFingerprint")),
+        .ifcSourceKey = entry.at("ifcSourceKey").get<std::string>(),
+        .projectMetres = ReadNumbers<3>(entry.at("projectMetres")),
+        .layerCoordinates = ReadNumbers<3>(entry.at("layerCoordinates")),
+        .ifcProjectFromSourceMetres = ReadMatrix(entry.at("ifcProjectFromSourceMetres")),
+    };
+    const auto& fingerprint = entry.at("ifcFingerprint");
+    if (!fingerprint.is_null()) check.ifcFingerprint = ReadFingerprint(fingerprint);
+    site.checks.push_back(std::move(check));
+  }
+  return site;
 }
 
 [[nodiscard]] Json ReadDocument(const fs::path& path) {
@@ -225,36 +340,21 @@ template <typename T>
 }
 
 void GuardSaveDestination(const fs::path& target, const IfcFederationWorkspace& workspace) {
-  for (const auto& source : workspace.sources) {
-    const auto resolved = ResolvePath(source.path, target.parent_path());
+  const auto guard = [&](const fs::path& source) {
+    const auto resolved = ResolvePath(source, target.parent_path());
     std::error_code error;
     if (resolved == target || (resolved.is_absolute() && fs::equivalent(target, resolved, error)))
-      Invalid("the workspace destination aliases an IFC source file");
-  }
+      Invalid("the workspace destination aliases an IFC or site layer source file");
+  };
+  for (const auto& source : workspace.sources) guard(source.path);
+  if (workspace.site)
+    for (const auto& layer : workspace.site->layers) guard(layer.path);
 }
 
 } // namespace
 
 bool IsRigidIfcFederationPlacement(const IfcFederationMatrix& matrix) {
-  if (!std::ranges::all_of(matrix, [](double value) { return std::isfinite(value); }) ||
-      matrix[3] != 0.0 || matrix[7] != 0.0 || matrix[11] != 0.0 || matrix[15] != 1.0)
-    return false;
-
-  constexpr double tolerance = 1e-8;
-  for (size_t column = 0; column < 3; ++column) {
-    for (size_t other = column; other < 3; ++other) {
-      double dot = 0.0;
-      for (size_t row = 0; row < 3; ++row)
-        dot += matrix[4 * column + row] * matrix[4 * other + row];
-      if (!(std::abs(dot - (column == other ? 1.0 : 0.0)) <= tolerance))
-        return false;
-    }
-  }
-  const double determinant =
-      matrix[0] * (matrix[5] * matrix[10] - matrix[6] * matrix[9]) +
-      matrix[1] * (matrix[6] * matrix[8] - matrix[4] * matrix[10]) +
-      matrix[2] * (matrix[4] * matrix[9] - matrix[5] * matrix[8]);
-  return determinant > 0.0;
+  return IsRigidSiteTransform(matrix);
 }
 
 void ValidateIfcFederationWorkspace(const IfcFederationWorkspace& workspace) {
@@ -281,8 +381,13 @@ void ValidateIfcFederationWorkspace(const IfcFederationWorkspace& workspace) {
 
     (void)EnumName(source.coordinateEvidence, kCoordinateEvidence);
     if (!SafeText(source.coordinateReference, kMaxReferenceBytes, true) ||
+        !SafeText(source.horizontalReference, kMaxReferenceBytes, true) ||
+        !SafeText(source.verticalReference, kMaxReferenceBytes, true) ||
         !SafeText(source.evidenceNote, kMaxEvidenceBytes, true))
       Invalid("invalid coordinate evidence text");
+    if (source.mapMetresPerUnit &&
+        (!std::isfinite(*source.mapMetresPerUnit) || *source.mapMetresPerUnit <= 0.0))
+      Invalid("the IFC map unit scale must be positive and finite");
     const bool placed = source.coordinateEvidence != IfcFederationCoordinateEvidence::Unknown;
     if (source.projectFromSourceMeters.has_value() != placed)
       Invalid("coordinate evidence and the source placement do not agree");
@@ -299,26 +404,36 @@ void ValidateIfcFederationWorkspace(const IfcFederationWorkspace& workspace) {
         (selection.ifcGuid.empty() && selection.ifcSourceId.empty()))
       Invalid("the selection requires a source-qualified IFC occurrence");
   }
+  if (workspace.site) {
+    ValidateSiteWorkspace(*workspace.site);
+    for (const auto& layer : workspace.site->layers) ValidatePath(layer.path);
+  }
 }
 
 IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
   const auto file = WorkspaceFile(path);
   try {
     const auto root = ReadDocument(file);
-    Fields(root, 5);
     const auto& version = root.at("version");
     if (root.at("format").get_ref<const std::string&>() != kFormat ||
-        !version.is_number_unsigned() || version.get<uint64_t>() != kVersion)
+        !version.is_number_unsigned())
       Invalid("unsupported format or version");
+    const auto edition = version.get<uint64_t>();
+    if (edition != kFederationVersion && edition != kSiteVersion)
+      Invalid("unsupported format or version");
+    const bool hasSiteReferences = edition == kSiteVersion;
+    Fields(root, hasSiteReferences ? 6 : 5);
     const auto& sources = root.at("sources");
     if (!sources.is_array() || sources.size() > kMaxIfcFederationSources)
       Invalid("invalid source list or too many IFC sources");
     IfcFederationWorkspace workspace{.key = root.at("key").get<std::string>()};
     workspace.sources.reserve(sources.size());
     for (const auto& source : sources)
-      workspace.sources.push_back(ReadSource(source, file.parent_path()));
+      workspace.sources.push_back(ReadSource(source, file.parent_path(), hasSiteReferences));
     const auto& selection = root.at("selection");
     if (!selection.is_null()) workspace.selection = ReadSelection(selection);
+    if (hasSiteReferences && !root.at("site").is_null())
+      workspace.site = ReadSite(root.at("site"), file.parent_path());
     ValidateIfcFederationWorkspace(workspace);
     return workspace;
   } catch (const Json::exception&) {
@@ -330,12 +445,18 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
   const auto file = WorkspaceFile(path);
   ValidateIfcFederationWorkspace(workspace);
   GuardSaveDestination(file, workspace);
+  const bool includeSiteReferences = workspace.site || std::ranges::any_of(workspace.sources, [](const auto& source) {
+    return !source.horizontalReference.empty() || !source.verticalReference.empty() || source.mapMetresPerUnit.has_value();
+  });
   auto sources = Json::array();
   for (const auto& source : workspace.sources)
-    sources.push_back(WriteSource(source, file.parent_path()));
-  const Json root{{"format", kFormat}, {"version", kVersion}, {"key", workspace.key},
+    sources.push_back(WriteSource(source, file.parent_path(), includeSiteReferences));
+  Json root{{"format", kFormat}, {"version", includeSiteReferences ? kSiteVersion : kFederationVersion},
+                  {"key", workspace.key},
                   {"sources", std::move(sources)},
                   {"selection", workspace.selection ? WriteSelection(*workspace.selection) : Json(nullptr)}};
+  if (includeSiteReferences)
+    root["site"] = workspace.site ? WriteSite(*workspace.site, file.parent_path()) : Json(nullptr);
   const auto bytes = root.dump(2) + '\n';
   if (bytes.size() > kMaxWorkspaceBytes) Invalid("the workspace file exceeds the 2 MiB limit");
   writeFileAtomically(file, bytes);

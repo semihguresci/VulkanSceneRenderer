@@ -41,6 +41,30 @@ BCF selections and visibility exceptions in a federation require the
 source-qualified `AuthoringToolId` that the editor writes. Close the federation
 before opening a standalone model or `.vsrproject` review.
 
+### Register site layers and check alignment
+
+Expand **Site frame** in **IFC Sources**. A verified projected map conversion
+from the first IFC can supply the initial frame. Use **Apply site frame** to
+set the projected reference, easting, northing, height, and +X orientation
+from your survey control. Leave the height reference blank if it is unknown.
+In the BIM inspector, pick a point to read its project position and projected
+site coordinates. Verified heights are identified separately.
+
+Under **Layer references**, register a terrain, imagery, or survey data file.
+Provide its projected reference, easting/northing axis order, and metres per
+input unit. For a different horizontal reference, reproject the data to the
+site reference before registration. The registration records the file
+fingerprint and the applied project transform for use by site layer importers.
+For a layer in a different known height datum, enter a surveyed offset in
+metres and document the conversion method.
+
+Under **Control checks**, use a viewport pick or enter the project position.
+Enter the corresponding observed point in the layer's original axis order
+and units. The check displays horizontal distance and signed easting and
+northing residuals. A signed height residual appears when the references can
+be compared. Save the workspace to keep the control points and their source
+revisions. A changed layer file or IFC placement marks its saved checks stale.
+
 ## Export a semantic scene for robotics
 
 `BimRoboticsScene` reads native IFC STEP or IFCX on the CPU and writes a

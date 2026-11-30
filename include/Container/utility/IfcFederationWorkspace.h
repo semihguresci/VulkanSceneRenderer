@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Container/utility/ContentFingerprint.h"
+#include "Container/utility/SiteReferenceFrame.h"
 
 #include <array>
 #include <cstddef>
@@ -35,6 +36,9 @@ struct IfcFederationSource {
   std::string coordinateReference;
   std::optional<IfcFederationMatrix> projectFromSourceMeters;
   std::string evidenceNote;
+  std::string horizontalReference;
+  std::string verticalReference;
+  std::optional<double> mapMetresPerUnit;
   bool operator==(const IfcFederationSource&) const = default;
 };
 
@@ -51,6 +55,7 @@ struct IfcFederationWorkspace {
   std::string key;
   std::vector<IfcFederationSource> sources;
   std::optional<IfcFederationSelection> selection;
+  std::optional<SiteWorkspace> site;
   bool operator==(const IfcFederationWorkspace&) const = default;
 };
 

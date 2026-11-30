@@ -7,6 +7,7 @@
 #include "Container/geometry/SweptDiskGeometry.h"
 #include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/Platform.h"
+#include "Container/utility/SiteReferenceLabel.h"
 #include "IfcAreaProfileGeometry.h"
 #include "IfcBrepFaceGeometry.h"
 #include "IfcBrepPcurveLift.h"
@@ -2331,7 +2332,9 @@ private:
     const double axisY = directionY.value_or(0.0);
     const double axisLength = std::hypot(axisX, axisY);
     if (!crsName || crsName->empty() || !wcs || !projectUnit || !mapUnit ||
-        !easting || !northing || !height || directionX.has_value() != directionY.has_value() ||
+        !easting || !northing || !height || !std::isfinite(*easting) ||
+        !std::isfinite(*northing) || !std::isfinite(*height) ||
+        directionX.has_value() != directionY.has_value() ||
         !std::isfinite(axisLength) || axisLength <= 0.0 ||
         !std::isfinite(scale) || scale <= 0.0) {
       revision_->coordinateDiagnostic = "The IFC projected CRS has incomplete coordinate or unit metadata.";
@@ -2362,6 +2365,23 @@ private:
       if (const auto label = stringValue(argAt(*target, index + 2)); label && !label->empty())
         revision_->coordinateReference += std::string(" | ") + datumFields[index] + " " + upperAscii(*label);
     }
+
+    // IfcMapConversion relates parallel up axes. Keep the full authored
+    // matrix for revision evidence, but do not infer site plan placement from
+    // a tilted or upside-down engineering frame.
+    const auto& map = revision_->commonFromProjectMeters;
+    const auto origin = glm::dvec3(map[3]);
+    const double upError = glm::length(glm::dvec3(map[1]) - glm::dvec3(0.0, 1.0, 0.0));
+    if (!std::isfinite(upError) || upError > 1e-8 || !std::isfinite(origin.x) ||
+        !std::isfinite(origin.y) || !std::isfinite(origin.z)) {
+      revision_->coordinateDiagnostic = "The IFC map conversion does not provide a finite level engineering frame.";
+      return;
+    }
+    revision_->horizontalReference = util::NormalizeSiteReference(*crsName);
+    revision_->verticalReference = util::NormalizeSiteReference(stringValue(argAt(*target, 3)).value_or(""));
+    revision_->mapMetresPerUnit = mapUnit;
+    if (revision_->horizontalReference.empty())
+      revision_->coordinateDiagnostic = "The IFC map conversion lacks a supported horizontal CRS identifier.";
   }
 
   glm::mat4 importUnitTransform() const {

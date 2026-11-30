@@ -73,6 +73,29 @@ handle scaled or mirrored local coordinates separately. Georeference metadata
 is retained for provenance. The frame carries no inferred north alignment or
 geographic reprojection. [Export a semantic scene](ifc-import.md#export-a-semantic-scene-for-robotics)
 
+### Shared site reference
+
+An IFC federation site frame maps project `(X, Y, Z)` in metres to projected
+easting, northing, and height in metres. At zero orientation the mapping is
+`origin + (X, -Z, Y)`. A positive orientation turns project +X from east
+toward north. The site origin and transform use double precision. IFC geometry
+is converted to local renderer coordinates at the rendering boundary.
+
+A layer registration declares a projected horizontal reference, the input
+axis order, and metres per input unit. The workspace saves the raw-axis to
+project transform. Use an offline reprojection into the site's projected
+reference before registering a file from a different horizontal reference.
+An IFC map conversion describes an engineering-to-map transformation within
+its declared coordinate system. [buildingSMART IfcMapConversion](https://standards.buildingsmart.org/IFC/RELEASE/IFC4_3/HTML/lexical/IfcMapConversion.htm)
+
+Store height reference separately from the horizontal reference. Unknown
+heights can accompany horizontal observations. A vertical residual requires
+compatible named height references or a documented layer height offset. The
+offset adds to the source height in metres. New automatic IFC alignments
+keep each file's engineering elevation when the height references differ or
+are unknown. Previously saved placements keep their authored transforms.
+[buildingSMART IfcProjectedCRS](https://standards.buildingsmart.org/IFC/RELEASE/IFC4_3/HTML/lexical/IfcProjectedCRS.htm)
+
 ## 2. Clip Space and Reverse-Z
 
 Vulkan uses `Zc` in the clip volume `0 <= Zc <= Wc` by default. After

@@ -66,6 +66,7 @@
 #include "Container/utility/SceneHierarchyCache.h"
 #include "Container/utility/ResourceCatalogControls.h"
 #include "Container/utility/LightEditControls.h"
+#include "Container/utility/SiteReferenceFrame.h"
 
 struct GLFWwindow;
 namespace tinygltf { class Model; }
@@ -815,7 +816,10 @@ struct BimIdsValidationUiRequests {
   std::optional<std::string> exportJsonPath, exportBcfPath;
 };
 
-enum class IfcSourcesCommand { Add, Rename, SetVisibility, Reload, ApplyPlacement, Open, Save, Cancel, Close };
+enum class IfcSourcesCommand {
+  Add, Rename, SetVisibility, Reload, ApplyPlacement, Open, Save, Cancel, Close,
+  SetSiteFrame, AddSiteLayer, RemoveSiteLayer, SaveSiteCheck, RemoveSiteCheck
+};
 
 struct IfcSourcesRequest {
   IfcSourcesCommand command{IfcSourcesCommand::Add};
@@ -824,6 +828,11 @@ struct IfcSourcesRequest {
   bool visible{};
   std::optional<glm::dmat4> projectFromSourceMetres;
   std::optional<double> declaredMetresPerSourceUnit;
+  std::optional<util::SiteFrame> siteFrame;
+  std::optional<util::SiteLayer> siteLayer;
+  std::optional<util::SiteCheckPoint> siteCheck;
+  size_t siteCheckIndex{};
+  bool useSitePick{};
 };
 
 struct IfcSourcesUiRow {
@@ -834,6 +843,8 @@ struct IfcSourcesUiRow {
   bool unitManual{};
   std::string coordinateEvidence;
   std::optional<glm::dmat4> projectFromSourceMetres;
+  std::string horizontalReference, verticalReference;
+  std::optional<double> mapMetresPerUnit;
 };
 
 struct IfcSourcesUiState {
@@ -843,6 +854,10 @@ struct IfcSourcesUiState {
   bool busy{};
   std::string diagnostic;
   bool diagnosticIsError{};
+  std::optional<util::SiteWorkspace> site;
+  std::optional<util::SitePoint> pickedProjectMetres;
+  std::vector<std::optional<util::SiteResidual>> siteCheckResiduals;
+  std::vector<std::string> siteLayerDiagnostics;
 };
 
 enum class BimFloorPlanElevationMode : uint32_t {
@@ -2141,6 +2156,10 @@ private:
   void openIfcSources();
   void drawIfcSources(const GuiPanelBounds &workArea);
   void selectIfcSource(const IfcSourcesUiRow &source);
+  void queueIfcSourcesRequest(IfcSourcesRequest request);
+  void drawIfcSiteFrame();
+  void drawIfcSiteLayers(const util::SiteWorkspace &site);
+  void drawIfcSiteChecks(const util::SiteWorkspace &site);
   [[nodiscard]] std::string_view ifcSourceLabel(std::string_view scopedSourceId) const;
   [[nodiscard]] std::pair<std::string_view, std::string_view> rendererDiagnosticsCurrentDisplay() const;
   void drawRendererDiagnosticsActionsMenu(bool canDock);
@@ -2615,6 +2634,12 @@ private:
   std::array<double, 3> ifcTranslationMetres_{}, ifcRotationDegrees_{};
   double ifcMetresPerSourceUnit_{};
   bool ifcDeclareUnits_{}, ifcRotationEdited_{};
+  util::SiteFrame ifcSiteFrameDraft_;
+  util::SiteLayer ifcSiteLayerDraft_;
+  std::string ifcSiteLayerPath_;
+  std::string ifcSiteCheckLayerKey_;
+  util::SiteCheckPoint ifcSiteCheckDraft_;
+  bool ifcSiteCheckUsePick_{};
   SceneHierarchyParentCandidateCacheState sceneHierarchyParentCandidateCache_{};
   SceneHierarchyCache sceneHierarchyCache_{};
   SceneHierarchyRowPopupState sceneHierarchyRowPopup_{};

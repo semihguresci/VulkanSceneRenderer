@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 
 #include <glm/vec3.hpp>
@@ -31,6 +32,10 @@ struct BimCoordinateReadout {
   glm::dvec3 surveyCoordinates{0.0};
   std::string crsLabel{};
   bool hasSurveyCoordinates{false};
+  std::optional<glm::dvec3> siteCoordinatesMetres;
+  std::string siteVerticalReference;
+  bool siteHeightVerified{};
+  bool pickedPoint{};
 };
 
 struct BimOriginRebaseOptions {

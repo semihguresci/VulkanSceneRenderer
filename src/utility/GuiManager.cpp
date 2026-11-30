@@ -1848,6 +1848,24 @@ captureBimMeasurementPointFromSelection(
 
 void DrawBimCoordinateReadout(
     const container::renderer::BimCoordinateReadout &readout) {
+  if (const auto &site = readout.siteCoordinatesMetres) {
+    const auto &project = readout.projectCoordinates;
+    ImGui::TextWrapped("%s project XYZ (m, +Y up): %.12g, %.12g, %.12g",
+        readout.pickedPoint ? "Picked" : "Selection center", project.x, project.y, project.z);
+    if (!readout.crsLabel.empty())
+      ImGui::TextWrapped("Site CRS: %s", readout.crsLabel.c_str());
+    ImGui::TextWrapped("Site easting: %.12g m", site->x);
+    ImGui::TextWrapped("Site northing: %.12g m", site->y);
+    if (readout.siteHeightVerified) {
+      ImGui::TextWrapped("Site height: %.12g m (%s)", site->z, readout.siteVerticalReference.c_str());
+    } else if (readout.siteVerticalReference.empty()) {
+      ImGui::TextWrapped("Site height unavailable. The vertical reference is unknown.");
+    } else {
+      ImGui::TextWrapped("Site height unavailable. The source height is unverified in %s.",
+          readout.siteVerticalReference.c_str());
+    }
+    return;
+  }
   ImGui::Text("Renderer: %.3f, %.3f, %.3f", readout.rendererWorld.x,
               readout.rendererWorld.y, readout.rendererWorld.z);
   ImGui::Text("Project: %.3f, %.3f, %.3f", readout.projectCoordinates.x,
