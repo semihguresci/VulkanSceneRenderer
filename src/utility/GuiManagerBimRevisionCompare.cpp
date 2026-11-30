@@ -214,7 +214,7 @@ void GuiManager::drawBimRevisionComparePanel() {
     }
 
     if (change.kind == BimModelCompareChangeKind::AmbiguousIdentity) {
-      ImGui::TextWrapped("This identity matches multiple elements. Select a unique finding to inspect its geometry.");
+      ImGui::TextWrapped("This element has no unique IFC GlobalId. Select a unique finding to inspect its geometry.");
     } else if (!row.beforeGeometry && !row.afterGeometry) {
       ImGui::TextWrapped("No review geometry is available for this finding.");
       ImGui::SetItemTooltip("Preview requires supported tessellated geometry within the review limits.");
@@ -246,6 +246,8 @@ void GuiManager::drawBimRevisionComparePanel() {
       if (ImGui::Checkbox("Isolate finding", &isolate)) requests.isolate = isolate;
       sameLineIfFits("Frame finding");
       if (ImGui::Button("Frame finding")) requests.frameRow = state.selectedRow;
+      sameLineIfFits("Close overlay");
+      if (ImGui::Button("Close overlay")) requests.selectRow = state.selectedRow;
     }
   }
 

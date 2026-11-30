@@ -17,8 +17,8 @@ namespace container::renderer {
 
 struct BimModelCompareBounds {
   bool valid{false};
-  glm::vec3 min{0.0f};
-  glm::vec3 max{0.0f};
+  glm::dvec3 min{0.0};
+  glm::dvec3 max{0.0};
 };
 
 struct BimModelCompareProperty {
@@ -63,7 +63,7 @@ enum class BimModelCompareChangeKind : uint32_t {
 
 struct BimModelCompareOptions {
   // Bounds use their input coordinate units. Pose and mesh use metres/radians.
-  float boundsTolerance{0.001f};
+  double boundsTolerance{0.001};
   double lengthToleranceMeters{0.001};
   double angleToleranceRadians{0.0001745329252};
   std::string propertySet{};

@@ -7,11 +7,13 @@
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/Platform.h"
+#include "Container/utility/SwapChainManager.h"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
+#include <imgui.h>
 #include <nlohmann/json.hpp>
 
 namespace container::renderer {
@@ -177,18 +179,27 @@ struct RendererFrontend::BimRevisionComparison {
   // masks. Stable pointers keep draw-compaction and picking caches valid.
   std::shared_ptr<const std::vector<uint8_t>> inheritedMask, combinedMask;
 
-  bool clearRevision() {
-    const bool hadMask = static_cast<bool>(mask);
-    revision.reset();
+  [[nodiscard]] bool hasRevisionCandidate() const {
+    return baseline && activeSource &&
+        (activeSource->path != baseline->path || activeSource->fingerprint != baseline->fingerprint);
+  }
+
+  void clearSelection() {
     selected.reset();
-    result = {};
     isolated = false;
-    display = ui::BimRevisionDisplay::Both;
     beforeLines.clear();
     afterLines.clear();
     beforeRenderer.clear();
     afterRenderer.clear();
     projected = false;
+  }
+
+  bool clearRevision() {
+    const bool hadMask = static_cast<bool>(mask);
+    clearSelection();
+    revision.reset();
+    result = {};
+    display = ui::BimRevisionDisplay::Both;
     mask.reset();
     inheritedMask.reset();
     combinedMask.reset();
@@ -200,6 +211,11 @@ struct RendererFrontend::BimRevisionComparison {
       throw std::runtime_error("This comparison finding is no longer available.");
     if (selected == index) return;
     const auto& row = result.changes[index];
+    if (row.kind == BimModelCompareChangeKind::AmbiguousIdentity) {
+      clearSelection();
+      selected = index;
+      return;
+    }
     auto before = BuildPreview(ElementAt(*baseline, row.beforeIndex));
     auto after = BuildPreview(ElementAt(*revision, row.afterIndex));
     selected = index;
@@ -264,13 +280,13 @@ void RendererFrontend::publishBimRevisionComparisonUi() {
   ui::BimRevisionCompareUiState state;
   state.running = comparison.job.valid();
   state.canCaptureBaseline = comparison.activeSource && !comparison.modelLoading && !state.running;
-  state.canCompare = state.canCaptureBaseline && bool(comparison.baseline);
+  state.canCompare = state.canCaptureBaseline && comparison.hasRevisionCandidate();
   state.reportReady = bool(comparison.revision);
   state.selectedRow = comparison.selected;
   state.display = comparison.display;
   state.isolated = comparison.isolated;
   if (comparison.baseline) state.baselinePath = util::pathToUtf8(comparison.baseline->path);
-  if (comparison.activeSource) state.revisedPath = util::pathToUtf8(comparison.activeSource->path);
+  if (comparison.hasRevisionCandidate()) state.revisedPath = util::pathToUtf8(comparison.activeSource->path);
   state.diagnostic = comparison.diagnostic;
   state.diagnosticIsError = comparison.diagnosticIsError;
   if (state.diagnostic.empty() && !comparison.activeSource)
@@ -281,8 +297,9 @@ void RendererFrontend::publishBimRevisionComparisonUi() {
       const auto* before = ElementAt(*comparison.baseline, change.beforeIndex);
       const auto* after = ElementAt(*comparison.revision, change.afterIndex);
       const auto* display = after ? after : before;
+      const bool uniqueIdentity = change.kind != BimModelCompareChangeKind::AmbiguousIdentity;
       state.rows.push_back({change, display ? display->displayName : std::string{},
-                            HasPreview(before), HasPreview(after)});
+                            uniqueIdentity && HasPreview(before), uniqueIdentity && HasPreview(after)});
     }
   }
   subs_.guiManager->setBimRevisionCompareUiState(std::move(state));
@@ -381,8 +398,8 @@ void RendererFrontend::processBimRevisionComparisonUi() {
     }
     if (request.captureBaseline || request.compare) {
       if (state.job.valid() || !state.activeSource || state.modelLoading ||
-          (!request.captureBaseline && !state.baseline))
-        throw std::runtime_error("Load the IFC source and finish pending work before comparing revisions.");
+          (!request.captureBaseline && !state.hasRevisionCandidate()))
+        throw std::runtime_error("Load the baseline and revised IFC files before comparing.");
       BimModelCompareOptions options;
       options.allowSourceIdFallback = false;
       options.reportUnavailableGeometry = true;
@@ -391,7 +408,7 @@ void RendererFrontend::processBimRevisionComparisonUi() {
         if (!std::isfinite(options.lengthToleranceMeters) || options.lengthToleranceMeters < kMinimumLengthTolerance ||
             options.lengthToleranceMeters > kMaximumLengthTolerance)
           throw std::runtime_error("Set the length tolerance between 0.001 mm and 1000 mm.");
-        options.boundsTolerance = static_cast<float>(options.lengthToleranceMeters);
+        options.boundsTolerance = options.lengthToleranceMeters;
         options.propertySet = request.compare->propertySet;
       }
       state.stop = {};
@@ -415,7 +432,10 @@ void RendererFrontend::processBimRevisionComparisonUi() {
       state.diagnostic = state.capturingBaseline ? "Reading the IFC baseline…" : "Comparing the IFC revisions…";
       state.diagnosticIsError = false;
     }
-    if (request.selectRow) state.select(*request.selectRow);
+    if (request.selectRow) {
+      if (state.selected == request.selectRow) state.clearSelection();
+      else state.select(*request.selectRow);
+    }
     if (request.frameRow) state.select(*request.frameRow);
     if (request.display) state.display = *request.display;
     if (request.isolate)
@@ -432,10 +452,28 @@ void RendererFrontend::processBimRevisionComparisonUi() {
             hi = glm::max(hi, point);
           }
       const auto center = glm::vec3((lo + hi) * 0.5);
-      const auto radius = static_cast<float>(glm::length(hi - lo) * 0.5);
+      const auto viewport = gui.workspaceLayout(false, false).center;
+      const auto* main = ImGui::GetMainViewport();
+      const glm::vec2 viewportSize(main->Size.x, main->Size.y);
+      const glm::vec2 fit = viewportSize / glm::max(viewport.size, glm::vec2(1.0f));
+      const auto radius = static_cast<float>(glm::length(hi - lo) * 0.5) * std::max({1.0f, fit.x, fit.y});
       if (std::isfinite(radius) && radius > 0.0f) {
         subs_.cameraController->setSelectionPivotOverride({.center = center, .radius = radius, .valid = true});
         subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
+        if (auto* camera = subs_.cameraController->camera(); camera && viewportSize.x > 0.0f && viewportSize.y > 0.0f) {
+          // The scene projection spans the framebuffer. Shift the framed
+          // centre into the unobscured viewport while keeping its depth.
+          const glm::vec2 origin(main->Pos.x, main->Pos.y);
+          const glm::vec2 normalized = (viewport.position + viewport.size * 0.5f - origin) / viewportSize;
+          const glm::dvec2 ndc(2.0 * normalized.x - 1.0, 1.0 - 2.0 * normalized.y);
+          const auto extent = svc_.swapChainManager.extent();
+          const glm::dmat4 projection(camera->viewProjection(
+              static_cast<float>(extent.width) / std::max(extent.height, 1u)));
+          const auto clip = projection * glm::dvec4(center, 1.0);
+          const auto target = glm::inverse(projection) * glm::dvec4(ndc * clip.w, clip.z, clip.w);
+          if (std::isfinite(target.w) && std::abs(target.w) > 1e-12)
+            camera->setPosition(camera->position() + center - glm::vec3(glm::dvec3(target) / target.w));
+        }
         refreshCameraData();
       }
     }

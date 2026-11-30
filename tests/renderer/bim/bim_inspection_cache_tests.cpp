@@ -61,7 +61,7 @@ TEST(BimInspectionCacheTests, PreservesScheduleGroupingAndCompareMetadata) {
   EXPECT_EQ(comparison.storey, "Level 02");
   EXPECT_EQ(comparison.material, "Concrete");
   EXPECT_TRUE(comparison.bounds.valid);
-  EXPECT_EQ(comparison.bounds.max, glm::vec3(1.0f, 2.0f, 3.0f));
+  EXPECT_EQ(comparison.bounds.max, glm::dvec3(1.0, 2.0, 3.0));
 }
 
 TEST(BimInspectionCacheTests, ReusesAllTablesAcrossUnchangedFrames) {
@@ -140,9 +140,9 @@ TEST(BimInspectionCacheTests, RevisedBoundsRefreshQuantitiesAndComparison) {
   EXPECT_FLOAT_EQ(cache.byClassAndStorey()[0].estimatedArea, 52.0f);
   EXPECT_FLOAT_EQ(cache.byClassAndStorey()[0].estimatedVolume, 24.0f);
   EXPECT_EQ(cache.compareElements()[0].bounds.min,
-            glm::vec3(10.0f, 20.0f, 30.0f));
+            glm::dvec3(10.0, 20.0, 30.0));
   EXPECT_EQ(cache.compareElements()[0].bounds.max,
-            glm::vec3(12.0f, 23.0f, 34.0f));
+            glm::dvec3(12.0, 23.0, 34.0));
 }
 
 TEST(BimInspectionCacheTests, GuardsAgainstMetadataStorageOrSizeReplacement) {

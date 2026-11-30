@@ -48,6 +48,7 @@ REQUEST = r'''
         request.isolate = data.at("isolate").get<bool>();
       } else if (action == "export") request.exportPath = data.at("path").get<std::string>();
       else if (action == "screenshot") requestScreenshot(data.at("path").get<std::string>());
+      else if (action == "close-overlay") request.selectRow = state.selected;
       else if (action == "clear") request.clear = true;
       else if (action == "close") glfwSetWindowShouldClose(svc_.nativeWindow, GLFW_TRUE);
       else if (action != "snapshot") throw std::runtime_error("Unknown revision test action");
@@ -60,7 +61,7 @@ REQUEST = r'''
 OBSERVATION = r'''
   if (probe) {
     using Json = nlohmann::json;
-    Json findings = Json::array(), camera = Json::array(), visible = Json::object();
+    Json findings = Json::array(), camera = Json::array(), visible = Json::object(), projectedCentre = nullptr;
     for (const auto& item : state.result.changes)
       findings.push_back({{"kind", FindingCode(item.kind)}, {"identity", item.identity}});
     for (glm::length_t col = 0; col < 4; ++col)
@@ -77,7 +78,22 @@ OBSERVATION = r'''
         if (bimObjectVisibleByLayer(index) && bim.objectMatchesFilter(index, filter))
           count = count.get<unsigned>() + 1u;
       }
+      if (state.toRenderer(bim)) {
+        glm::dvec3 lo(std::numeric_limits<double>::infinity()), hi(-std::numeric_limits<double>::infinity());
+        for (const auto* lines : {&state.beforeRenderer, &state.afterRenderer})
+          for (const auto& line : *lines)
+            for (const auto& point : line) {
+              lo = glm::min(lo, point);
+              hi = glm::max(hi, point);
+            }
+        const auto* main = ImGui::GetMainViewport();
+        const auto projected = ProjectMeasurementPoint(glm::dmat4(buffers_.cameraData.viewProj),
+            glm::dvec2(main->Size.x, main->Size.y), (lo + hi) * 0.5);
+        if (projected) projectedCentre = {projected->screenPixels.x + main->Pos.x,
+                                          projected->screenPixels.y + main->Pos.y};
+      }
     }
+    const auto viewport = gui.workspaceLayout(false, false).center;
     Json response{{"action", action}, {"error", error}, {"build", rendererBuildMetadata()},
                   {"loading", modelLoadPending()}, {"working", state.job.valid()},
                   {"active", state.activeSource ? util::pathToUtf8(state.activeSource->path) : ""},
@@ -85,6 +101,9 @@ OBSERVATION = r'''
                   {"revision", state.revision ? util::pathToUtf8(state.revision->path) : ""},
                   {"diagnostic", state.diagnostic}, {"failed", state.diagnosticIsError},
                   {"findings", findings}, {"camera", camera}, {"visible", visible},
+                  {"projectedCentre", projectedCentre},
+                  {"viewportCentre", {viewport.position.x + viewport.size.x * 0.5f,
+                                      viewport.position.y + viewport.size.y * 0.5f}},
                   {"beforeEdges", state.beforeLines.size()}, {"afterEdges", state.afterLines.size()}};
     std::ofstream output("project-response-" + std::to_string(sequence++) + ".json", std::ios::binary);
     output << response.dump() << '\n';
@@ -103,6 +122,7 @@ def build_probe(build, work):
     code = replace_once(code, end, '  publishBimRevisionComparisonUi();\n' + OBSERVATION
                         + '}\n\nstd::shared_ptr<const std::vector<uint8_t>>')
     code = ('#include "Container/renderer/core/RendererBuildMetadata.h"\n'
+            '#include "Container/renderer/bim/BimMeasurementSnapping.h"\n'
             '#include <fstream>\n#include <GLFW/glfw3.h>\n' + code)
     target = 'src/CMakeFiles/VulkanSceneRenderer_renderer.dir/renderer/core/' + unit.name + '.obj'
     return link_probe(ninja, build, work, [compile_copy(ninja, build, work, unit, code, target)])
@@ -169,6 +189,8 @@ def exercise(probe, work, expected_revision):
 
         framed = editor.command('frame', row=row)
         assert 0 < framed['beforeEdges'] < framed['afterEdges'], framed
+        assert framed['projectedCentre'] and all(abs(a - b) <= 2.0 for a, b in
+                zip(framed['projectedCentre'], framed['viewportCentre'], strict=True)), framed
         for side in ('before', 'after', 'both'):
             active = editor.command('display', side=side, isolate=True)
             assert active['camera'] == framed['camera'], active
@@ -177,6 +199,10 @@ def exercise(probe, work, expected_revision):
             image = work / f'wall-{side}.png'
             editor.command('screenshot', path=str(image))
             editor.wait(f'the {side} overlay screenshot', lambda: image.is_file() and image.stat().st_size > 0)
+        closed = editor.command('close-overlay')
+        assert closed['revision'] and closed['findings'] == checked['findings'], closed
+        assert not closed['beforeEdges'] and not closed['afterEdges'], closed
+        assert all(closed['visible'][guid] > 0 for guid in WALLS), closed
         cleared = editor.command('clear')
         assert not cleared['baseline'] and not cleared['revision'] and not cleared['findings'], cleared
         assert all(cleared['visible'][guid] > 0 for guid in WALLS), cleared

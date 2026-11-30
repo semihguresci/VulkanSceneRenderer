@@ -168,6 +168,10 @@ BimRevisionSnapshot LoadBimRevisionSnapshot(
     product.properties.reserve(authored.properties.size());
     for (auto& property : authored.properties) {
       util::checkModelImportCancellation(stop);
+      // The inspector also exposes generated relationship rows containing
+      // file-local STEP references. Only compare actual named property sets.
+      if (property.category != "pset" || property.set.empty() || property.set.starts_with('#'))
+        continue;
       product.properties.push_back({std::move(property.set), std::move(property.name), std::move(property.value)});
     }
     snapshot.elements.push_back(std::move(product));
@@ -257,11 +261,8 @@ BimRevisionSnapshot LoadBimRevisionSnapshot(
     auto& product = snapshot.elements[index];
     const auto& state = productGeometry[index];
     product.shapeAvailable = !state.incomplete && !product.triangles.empty();
-    if (state.hasBounds && !state.incomplete) {
-      const glm::vec3 min(state.min), max(state.max);
-      if (finite(glm::dvec3(min)) && finite(glm::dvec3(max)))
-        product.bounds = {true, min, max};
-    }
+    if (state.hasBounds && !state.incomplete)
+      product.bounds = {true, state.min, state.max};
   }
   if (incompleteExtraction)
     appendDiagnostic(snapshot.diagnostic, "Some authored mesh triangles could not be extracted for comparison.");

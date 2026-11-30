@@ -18,7 +18,7 @@ using container::renderer::BimModelCompareElement;
 using container::renderer::BimModelCompareOptions;
 using container::renderer::compareBimModels;
 
-[[nodiscard]] BimModelCompareBounds bounds(glm::vec3 min, glm::vec3 max) {
+[[nodiscard]] BimModelCompareBounds bounds(glm::dvec3 min, glm::dvec3 max) {
   return {.valid = true, .min = min, .max = max};
 }
 
@@ -110,6 +110,26 @@ TEST(BimModelCompareTests, IgnoresBoundsWithinTolerance) {
   EXPECT_TRUE(result.changes.empty());
 }
 
+TEST(BimModelCompareTests, MillimetreBoundsToleranceHoldsAtProjectedEasting) {
+  constexpr double easting = 500000.0155;
+  const std::array before{
+      BimModelCompareElement{.guid = "wall",
+                             .bounds = bounds({easting, 0.0, 0.0},
+                                              {easting + 3.0, 2.0, 1.0})},
+  };
+  auto after = before;
+  after[0].bounds.min.x += 0.0003;
+  after[0].bounds.max.x += 0.0003;
+  EXPECT_TRUE(compareBimModels(before, after).changes.empty());
+
+  after[0].bounds.min.x += 0.001;
+  after[0].bounds.max.x += 0.001;
+  const auto result = compareBimModels(before, after);
+  ASSERT_EQ(result.changes.size(), 1u);
+  EXPECT_TRUE(hasChange(result.changes, BimModelCompareChangeKind::ChangedBounds,
+                        "wall"));
+}
+
 TEST(BimModelCompareTests, MatchesChangedGuidByStableSourceId) {
   const std::array before{
       BimModelCompareElement{.guid = "old-guid",
@@ -196,6 +216,34 @@ TEST(BimModelCompareTests, IfcGuidMatchingDoesNotReuseFileLocalStepLabels) {
   ASSERT_EQ(result.changes.size(), 2u);
   EXPECT_TRUE(hasChange(result.changes, BimModelCompareChangeKind::Removed, "old"));
   EXPECT_TRUE(hasChange(result.changes, BimModelCompareChangeKind::Added, "new"));
+}
+
+TEST(BimModelCompareTests, MissingIfcGuidsRetainSideQualifiedEvidenceWithoutMatching) {
+  const std::array before{
+      BimModelCompareElement{.sourceId = "#42", .type = "IfcWall"},
+      BimModelCompareElement{.type = "IfcBuilding"},
+  };
+  const std::array after{
+      BimModelCompareElement{.sourceId = "#42", .type = "IfcDoor"},
+  };
+  const auto result = compareBimModels(
+      before, after, {.allowSourceIdFallback = false});
+
+  ASSERT_EQ(result.changes.size(), 3u);
+  EXPECT_TRUE(std::ranges::all_of(result.changes, [](const auto& change) {
+    return change.kind == BimModelCompareChangeKind::AmbiguousIdentity;
+  }));
+  const auto& missingBefore = result.changes[0];
+  const auto& missingAfter = result.changes[2];
+  const size_t absent = std::numeric_limits<size_t>::max();
+  EXPECT_EQ(missingBefore.identity, "Missing IFC GlobalId (#42)");
+  EXPECT_EQ(missingBefore.beforeIndex, 0u);
+  EXPECT_EQ(missingBefore.afterIndex, absent);
+  EXPECT_EQ(result.changes[1].identity, "Missing IFC GlobalId");
+  EXPECT_EQ(result.changes[1].beforeIndex, 1u);
+  EXPECT_EQ(missingAfter.identity, "Missing IFC GlobalId (#42)");
+  EXPECT_EQ(missingAfter.beforeIndex, absent);
+  EXPECT_EQ(missingAfter.afterIndex, 0u);
 }
 
 TEST(BimModelCompareTests, KnownGuidDoesNotMakeSharedFallbackIdUnique) {

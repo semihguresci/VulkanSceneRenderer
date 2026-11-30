@@ -39,7 +39,7 @@ template <typename Vector>
 
 [[nodiscard]] bool boundsChanged(const BimModelCompareBounds& before,
                                  const BimModelCompareBounds& after,
-                                 float tolerance) {
+                                 double tolerance) {
   const bool beforeValid = validBounds(before);
   const bool afterValid = validBounds(after);
   if (beforeValid != afterValid) {
@@ -48,12 +48,10 @@ template <typename Vector>
   if (!beforeValid) {
     return false;
   }
-  const double clampedTolerance = std::max(0.0f, tolerance);
+  const double clampedTolerance = std::max(0.0, tolerance);
   for (glm::length_t axis = 0; axis < 3; ++axis) {
-    if (std::abs(static_cast<double>(before.min[axis]) - after.min[axis]) >
-            clampedTolerance ||
-        std::abs(static_cast<double>(before.max[axis]) - after.max[axis]) >
-            clampedTolerance) {
+    if (std::abs(before.min[axis] - after.min[axis]) > clampedTolerance ||
+        std::abs(before.max[axis] - after.max[axis]) > clampedTolerance) {
       return true;
     }
   }
@@ -87,15 +85,12 @@ struct MatchPlan {
 void matchIdentityGroups(
     MatchPlan& plan,
     const std::array<std::span<const BimModelCompareElement>, 2>& revisions,
-    bool useGuid, bool allowSourceIdFallback, std::stop_token stop) {
+    bool useGuid, std::stop_token stop) {
   IdentityGroups groups;
   for (size_t side = 0; side < revisions.size(); ++side) {
     for (size_t index = 0; index < revisions[side].size(); ++index) {
       checkCancelled(stop);
       const auto& element = revisions[side][index];
-      if (!useGuid && !allowSourceIdFallback && !element.guid.empty()) {
-        continue;
-      }
       const auto& key = useGuid ? element.guid : element.sourceId;
       if (!key.empty()) {
         groups[key][side].push_back(index);
@@ -130,8 +125,7 @@ void matchIdentityGroups(
           plan.handled[side][index] = true;
         }
       }
-    } else if ((useGuid || allowSourceIdFallback) &&
-               unmatched[0] != kNoIndex && unmatched[1] != kNoIndex) {
+    } else if (unmatched[0] != kNoIndex && unmatched[1] != kNoIndex) {
       plan.pairs.emplace_back(identity, unmatched);
       for (size_t side = 0; side < revisions.size(); ++side) {
         plan.handled[side][unmatched[side]] = true;
@@ -448,8 +442,10 @@ BimModelCompareResult compareBimModels(
   MatchPlan plan{.handled = {std::vector<bool>(before.size()),
                             std::vector<bool>(after.size())}};
   const std::array revisions{before, after};
-  matchIdentityGroups(plan, revisions, true, options.allowSourceIdFallback, stop);
-  matchIdentityGroups(plan, revisions, false, options.allowSourceIdFallback, stop);
+  matchIdentityGroups(plan, revisions, true, stop);
+  if (options.allowSourceIdFallback) {
+    matchIdentityGroups(plan, revisions, false, stop);
+  }
   BimModelCompareResult result{.changes = std::move(plan.ambiguous)};
   const double lengthTolerance = std::max(0.0, options.lengthToleranceMeters);
   const double angleTolerance = std::max(0.0, options.angleToleranceRadians);
@@ -540,7 +536,21 @@ BimModelCompareResult compareBimModels(
     for (size_t index = 0; index < revisions[side].size(); ++index) {
       checkCancelled(stop);
       const auto& element = revisions[side][index];
-      if (!plan.handled[side][index] && !identityKey(element).empty()) {
+      if (plan.handled[side][index]) {
+        continue;
+      }
+      if (!options.allowSourceIdFallback && element.guid.empty()) {
+        const std::string reason = "Missing IFC GlobalId";
+        result.changes.push_back({
+            .kind = ChangeKind::AmbiguousIdentity,
+            .identity = element.sourceId.empty()
+                ? reason : reason + " (" + element.sourceId + ")",
+            .beforeIndex = isBefore ? index : kNoIndex,
+            .afterIndex = isBefore ? kNoIndex : index,
+            .beforeValue = isBefore ? reason : std::string{},
+            .afterValue = isBefore ? std::string{} : reason,
+        });
+      } else if (!identityKey(element).empty()) {
         result.changes.push_back({
             .kind = isBefore ? ChangeKind::Removed : ChangeKind::Added,
             .identity = identityKey(element),

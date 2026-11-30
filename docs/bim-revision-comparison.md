@@ -12,13 +12,15 @@
 4. Enable **Isolate finding** to hide unrelated BIM geometry. Select **Before**
    to see the baseline wireframe alone. **After** and **Both** can also show the
    revised element's shaded geometry, subject to the current visibility filters.
+   **Close overlay** restores the regular viewport and keeps the findings.
 5. Enter a local `.json` path and choose **Export JSON**. The report records
    both source paths with SHA-256 and byte size, the tolerances, and the
    element identities and values for each finding. Keep both IFC files to
    reproduce the comparison.
 
-The default length tolerance is 1 mm, with a 0.01° rotation tolerance. Source
-length units are normalized to metres. The comparison uses unique IFC GlobalId
+The default length tolerance is 1 mm, with a 0.01° rotation tolerance. Placement
+and shape lengths are normalized to metres, and named property sets are
+compared using their authored values. The comparison uses unique IFC GlobalId
 values. Duplicate or missing IDs are reported as ambiguous. STEP entity numbers
 are included as file-local references. Placement, local tessellated shape, and
 properties are evaluated independently. A moved element may also have different

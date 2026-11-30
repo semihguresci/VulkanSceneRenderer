@@ -47,8 +47,8 @@ bool BimInspectionCache::refresh(
          .storey = std::string(storey),
          .material = std::string(material),
          .bounds = {.valid = element.bounds.valid,
-                    .min = element.bounds.min,
-                    .max = element.bounds.max}});
+                    .min = glm::dvec3(element.bounds.min),
+                    .max = glm::dvec3(element.bounds.max)}});
   }
   replacement.byClassAndStorey_ =
       buildBimScheduleByIfcClassAndStorey(scheduleElements);
