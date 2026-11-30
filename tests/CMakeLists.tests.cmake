@@ -3701,6 +3701,12 @@ if(Python3_Interpreter_FOUND)
             --output "${TEST_RESULTS_DIR}/sensor-capture-recipe-cpu")
     set_tests_properties(sensor_capture_recipe_tests PROPERTIES
         LABELS "robotics;cpu" TIMEOUT 60)
+    add_test(NAME sensor_capture_batch_tests
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${TEST_VALIDATION_DIR}/sensor_capture_batch_regression.py"
+            --output "${TEST_RESULTS_DIR}/sensor-capture-batch-cpu")
+    set_tests_properties(sensor_capture_batch_tests PROPERTIES
+        LABELS "robotics;cpu" TIMEOUT 120)
 
     add_test(NAME robotics_usd_roundtrip
         COMMAND "${Python3_EXECUTABLE}" -B
@@ -3768,6 +3774,14 @@ if(Python3_Interpreter_FOUND)
             --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
             --output "${TEST_RESULTS_DIR}/sensor-capture-recipe-gpu")
     set_tests_properties(sensor_capture_recipe_gpu_regression PROPERTIES
+        LABELS "robotics;requires-vulkan;requires-display"
+        RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
+    add_test(NAME sensor_capture_batch_gpu_regression
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${TEST_VALIDATION_DIR}/sensor_capture_batch_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+            --output "${TEST_RESULTS_DIR}/sensor-capture-batch-gpu")
+    set_tests_properties(sensor_capture_batch_gpu_regression PROPERTIES
         LABELS "robotics;requires-vulkan;requires-display"
         RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
     if(ENABLE_PHYSICS)

@@ -268,6 +268,49 @@ Use the same renderer build, GPU and driver for a byte-for-byte check. The
 single-frame dataset carries its recipe split through to the
 [annotation exporter](sensor-annotation-export.md).
 
+## Run and resume a capture batch
+
+Use `sampleCount` in each recipe source to request multiple views. The batch
+runner validates the complete recipe and processes samples in source ID and
+sample index order. It runs one Vulkan process and publishes one sample at a
+time. The output directory must be new and its parent must exist.
+
+```powershell
+python tools/run_sensor_capture_batch.py validate out/recipe/capture.json --renderer $renderer
+python tools/run_sensor_capture_batch.py run out/recipe/capture.json `
+    --renderer $renderer --output out/assembly-batch
+```
+
+`run` and `resume` print JSON progress records as each sample starts and
+commits. Use `inspect` from a second terminal for the latest saved status.
+Add `--samples` to include the state, split, frame directory and log path
+for each sample. Add `--validation` to a capture command to enable Vulkan
+validation and check the renderer log for errors.
+
+```powershell
+python tools/run_sensor_capture_batch.py inspect out/assembly-batch --samples
+python tools/run_sensor_capture_batch.py cancel out/assembly-batch
+python tools/run_sensor_capture_batch.py resume out/recipe/capture.json `
+    --renderer $renderer --output out/assembly-batch
+```
+
+`cancel` and Ctrl+C let the active renderer finish and commit its sample,
+then stop before launching the next one. A cancelled runner exits with code
+130. `resume` verifies committed samples against their receipts and captures
+the remaining IDs. It also recovers a verified sample published just before
+an interrupted checkpoint. Use the same recipe inputs, renderer executable,
+and compiled shaders. A job allows one writer at a time.
+
+`batch.json` records the immutable recipe, input receipts, renderer fingerprint
+and sample count. `progress.json` records the latest checkpoint. Each directory
+under `samples/source-<id>/<eight-digit index>` contains the native capture
+and `sample.json` with file fingerprints. A sample appears at its final
+path after all of its files are ready. The corresponding renderer log is
+under `logs/source-<id>/`. Use `inspect` to find the sample and log for a
+failed write or renderer invocation. The batch is finished when its progress
+state reads `complete`. A forced stop can leave private `.capture-*`
+directories. Resume verifies the sample directories under `samples/`.
+
 ## Replay fixed-tick base poses
 
 With `ENABLE_PHYSICS=ON`, generate a trajectory using `BimRoboticsSim`:
