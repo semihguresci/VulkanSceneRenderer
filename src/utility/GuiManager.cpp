@@ -10439,6 +10439,7 @@ void GuiManager::drawSceneControls(
   drawModelFolderBrowser(activeModelPath);
   drawBcfArchiveMerge();
   drawReviewProjectSources(workArea);
+  drawReviewInspectionSheet(workArea);
   drawReviewProjectFileDialog();
   drawReviewProjectRelinkDialog();
   drawReviewRecoveryCenter(workArea);
