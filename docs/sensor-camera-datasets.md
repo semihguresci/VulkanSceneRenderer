@@ -134,7 +134,9 @@ use the existing calibrated camera rules. With `GroundTruthZ`, the labels
 and normals align to that channel's surface.
 
 `dataset.json` version 2 references the canonical `labels.json`
-and records the source receipt, units, and channel policy. Frame JSON
+and records the source receipt, units, and channel policy. The
+`materialVariantIndex` field records the zero-based glTF variant selected with
+`--gltf-variant`, or `null` for the asset's default materials. Frame JSON
 records intrinsics, pose, and top-left pixel convention. Existing BIM
 datasets retain version 1 and their `SemanticID` channel. Lighting
 variation is supported for glTF. Captured materials use their authored

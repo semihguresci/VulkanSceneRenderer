@@ -65,7 +65,9 @@ const geometry::GltfSourceInventory& cameraGltfSource(const scene::SceneManager&
 }
 
 std::vector<std::optional<robotics::GltfSensorLabelIdentity>> cameraGltfObjectIdentities(
-    const scene::SceneManager& scene, const SceneController& controller, const scene::SceneGraph& graph) {
+    const SceneController& controller, const scene::SceneGraph& graph) {
+  if (!controller.transparentDrawCommands().empty())
+    throw std::runtime_error("A glTF camera dataset does not support active alpha-blended or transmissive surfaces");
   const auto count = controller.objectData().size();
   std::vector<std::optional<robotics::GltfSensorLabelIdentity>> identities(count);
   bool anyAuthoredSurface = false;
@@ -73,8 +75,6 @@ std::vector<std::optional<robotics::GltfSensorLabelIdentity>> cameraGltfObjectId
     const auto graphNode = controller.canonicalNodeIndexForObject(index);
     const auto* node = graph.getNode(graphNode);
     if (!node || !node->renderable || node->retired || !graph.isNodeEffectivelyVisible(graphNode)) continue;
-    if (scene.isMaterialTransparent(node->materialIndex))
-      throw std::runtime_error("A glTF camera dataset does not support active alpha-blended or transmissive surfaces");
     const auto* owner = graph.getNode(node->meshOwnerGraphNode);
     const auto sourceNode = owner ? owner->sourceNodeIndex : node->sourceNodeIndex;
     if (sourceNode < 0) continue;
@@ -297,10 +297,21 @@ void RendererFrontend::initializeSensorCameraBenchmark() {
   benchmark.timestampStatus = "using camera readback timestamps";
 }
 
-void RendererFrontend::writeGltfSensorLabelTemplate(const std::filesystem::path& destination) const {
+void RendererFrontend::prepareGltfSensorScene() {
+  // Resolve the startup scene and variant before fingerprinting its draw
+  // table. Geometry publication invalidates the object cache during loading.
+  updateGltfSceneState();
+  updateMaterialVariantState();
+  updateGltfDeformation();
+  refreshSceneObjectData();
+  syncSceneProviders();
+}
+
+void RendererFrontend::writeGltfSensorLabelTemplate(const std::filesystem::path& destination) {
+  prepareGltfSensorScene();
   const auto& scene = *subs_.sceneManager;
   const auto& source = cameraGltfSource(scene);
-  auto objects = cameraGltfObjectIdentities(scene, *subs_.sceneController, sceneGraph_);
+  auto objects = cameraGltfObjectIdentities(*subs_.sceneController, sceneGraph_);
   std::ranges::sort(objects);
   objects.erase(std::unique(objects.begin(), objects.end()), objects.end());
   robotics::GltfSensorLabelMap labels{
@@ -324,12 +335,13 @@ void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& dir
     throw std::logic_error("Sensor camera playback is unavailable or has already started");
   std::string labelManifest;
   if (const auto& labels = svc_.config.sensorGltfLabels) {
+    prepareGltfSensorScene();
     const auto& scene = *subs_.sceneManager;
     const auto& controller = *subs_.sceneController;
     const auto& inventory = cameraGltfSource(scene);
     robotics::validateGltfSensorLabelsSource(*labels, inventory, scene.importScale(),
                                             static_cast<uint32_t>(scene.selectedScene()));
-    const auto objects = cameraGltfObjectIdentities(scene, controller, sceneGraph_);
+    const auto objects = cameraGltfObjectIdentities(controller, sceneGraph_);
     capture.gltfLabels.resize(objects.size());
     std::vector<bool> seen(labels->instances.size());
     for (size_t index = 0; index < objects.size(); ++index) {
@@ -537,6 +549,8 @@ void RendererFrontend::finishSensorCameraCapture() {
       {"surfacePolicy", "opaque-and-alpha-mask"}};
   if (gltfLabels) {
     manifest["sourceKind"] = "gltf";
+    const auto variant = subs_.sceneManager->selectedMaterialVariant();
+    manifest["materialVariantIndex"] = variant ? nlohmann::json(*variant) : nlohmann::json(nullptr);
     manifest["pixelOrigin"] = "top-left";
     manifest["depthConvention"] = "positive optical-axis distance in metres";
     manifest["transparencyPolicy"] = "Active alpha-blended and transmissive surfaces are rejected";

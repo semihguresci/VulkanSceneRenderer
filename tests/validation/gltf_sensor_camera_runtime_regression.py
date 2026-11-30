@@ -20,6 +20,8 @@ CASE_CLASS, CAP_CLASS = 0xF0090021, 0xC7FF0001
 CHANNELS = {"B": 2, "ClassID": 0, "G": 2, "InstanceID": 0, "R": 2, "Z": 2}
 NORMAL_CHANNELS = ("N.X", "N.Y", "N.Z")
 INSTANCING = "EXT_mesh_gpu_instancing"
+MATERIAL_VARIANTS = "KHR_materials_variants"
+BLENDED_SURFACE_ERROR = "does not support active alpha-blended or transmissive surfaces"
 TICK_RATE = 12
 BASE_POSES = (((0.0, 0.0, 0.0), 0.0), ((0.18, 0.16, 0.08), 0.09))
 GLB_METRES_PER_UNIT = 0.25
@@ -90,6 +92,7 @@ def write_fixture(path, *, blend=False, meters_per_source_unit=1):
                 "pbrMetallicRoughness": {"baseColorFactor": [0, 0, 0, alpha], "metallicFactor": 0}}
 
     meshes = [mesh(FIRST, 0), mesh(OCCLUDER, 1)]
+    meshes[1]["primitives"][0]["extensions"] = {MATERIAL_VARIANTS: {"mappings": [{"material": 2, "variants": [0]}]}}
     translated = accessor([position(*panel.center) for panel in (FIRST, SECOND)], vectors=True)
     model = {
         "asset": {"version": "2.0", "generator": "Container calibrated glTF fixture"},
@@ -102,10 +105,12 @@ def write_fixture(path, *, blend=False, meters_per_source_unit=1):
             {"name": "Repeated panel", "mesh": 0, "translation": position(*PLAIN.center)},
             {"name": "Occluder", "mesh": 1, "translation": position(*OCCLUDER.center)},
         ],
-        "extensionsUsed": [INSTANCING],
+        "extensions": {MATERIAL_VARIANTS: {"variants": [{"name": "Opaque occluder" if blend else "Blended occluder"}]}},
+        "extensionsUsed": [INSTANCING, MATERIAL_VARIANTS],
         "extensionsRequired": [INSTANCING],
         "meshes": meshes,
-        "materials": [material([1, 0, 0], 1), material([0, 1, 0], 0.5 if blend else 1)],
+        "materials": [material([1, 0, 0], 1), material([0, 1, 0], 0.5 if blend else 1),
+                      material([0, 1, 0], 1 if blend else 0.5)],
         "bufferViews": views,
         "accessors": accessors,
     }
@@ -240,12 +245,13 @@ def verify_frame(directory, index, tick, authored_pose, normals):
                     "unlabelledSurfacePixels": unlabelled}
 
 
-def verify_dataset(directory, sidecar, poses, normals):
+def verify_dataset(directory, sidecar, poses, normals, variant=None):
     dataset = json.loads((directory / "dataset.json").read_bytes())
     assert (dataset["schema"], dataset["version"], dataset["sourceKind"]) == ("container.sensor-camera-dataset", 2, "gltf"), dataset
     assert dataset["frameCount"] == len(poses) and dataset["labels"] == "labels.json", dataset
     assert dataset["colorSpace"] == "linear-sRGB" and dataset["depthUnits"] == "metres", dataset
     assert dataset["surfacePolicy"] == "opaque-and-alpha-mask", dataset
+    assert dataset["materialVariantIndex"] == variant, dataset
     assert all(dataset["sceneSource"][key] == value for key, value in sidecar["source"].items()), dataset["sceneSource"]
     labels = json.loads((directory / dataset["labels"]).read_bytes())
     assert (labels["schema"], labels["version"], labels["backgroundId"]) == ("container.gltf-sensor-labels", 1, 0), labels
@@ -275,7 +281,7 @@ def run_validated(renderer, work, arguments, name, failure=None):
 
 
 def capture(renderer, work, model, sidecar, settings, name, *, normals=False,
-            trajectory=None, import_scale=1, failure=None):
+            trajectory=None, import_scale=1, variant=None, failure=None):
     output = work / name
     command = ["--model", str(model), "--import-scale", str(import_scale), "--hidden", "--no-ui", "--validation",
                "--render-technique", "deferred-raster", "--msaa", "1", "--no-taa", "--no-bloom",
@@ -286,6 +292,8 @@ def capture(renderer, work, model, sidecar, settings, name, *, normals=False,
         command.append("--sensor-normals")
     if trajectory:
         command.extend(("--sensor-trajectory", str(trajectory)))
+    if variant is not None:
+        command.extend(("--gltf-variant", str(variant)))
     run_validated(renderer, work, command, name, failure)
     if failure:
         assert not (output / "dataset.json").exists(), f"Rejected dataset was published: {output}"
@@ -352,7 +360,7 @@ def main():
     # A binary-exact import scale also gives an independent units witness.
     binary_dependencies = write_fixture(model_binary, meters_per_source_unit=GLB_METRES_PER_UNIT)
     binary_mapping = write_sidecar(labels_binary, model_binary, binary_dependencies, meters_per_source_unit=GLB_METRES_PER_UNIT)
-    write_sidecar(labels_blended, blended, write_fixture(blended, blend=True))
+    blended_mapping = write_sidecar(labels_blended, blended, write_fixture(blended, blend=True))
     spec = {"schema": "container.sensor-camera", "version": 1, "intrinsics": INTRINSICS,
             "baseFromCamera": {"xyz": [0, 0, 0]}}
     static, moving, trajectory = (work / name for name in ("static.json", "moving.json", "trajectory.json"))
@@ -381,12 +389,17 @@ def main():
     binary_image, binary_stats = verify_dataset(binary, binary_mapping, BASE_POSES[:1], normals=False)[0]
     assert binary_image == {name: baseline_image[name] for name in CHANNELS}, "GLB or normals toggle changed shared channels"
     verify_stale(renderer, work, model, labels, static)
-    capture(renderer, work, blended, labels_blended, static, "rejected-blend", failure="blend")
+    capture(renderer, work, blended, labels_blended, static, "rejected-blend", failure=BLENDED_SURFACE_ERROR)
+    capture(renderer, work, model, labels, static, "rejected-blend-variant", variant=0, failure=BLENDED_SURFACE_ERROR)
+    opaque_variant = capture(renderer, work, blended, labels_blended, static, "opaque-variant", normals=True, variant=0)
+    variant_image, variant_stats = verify_dataset(opaque_variant, blended_mapping, BASE_POSES[:1], normals=True, variant=0)[0]
+    assert variant_image == baseline_image, "Selecting the opaque material did not restore the same calibrated frame"
 
     write_json(work / "results.json", {"passed": True, "ids": [panel.ids for panel in PANELS],
                                       "templateInstances": generated, "static": baseline_stats,
-                                      "moving": [stats for _, stats in sequence], "binary": binary_stats})
-    print("PASS glTF and GLB calibrated RGB, metric depth, integer IDs, normals, occlusion, replay and stale mapping",
+                                      "moving": [stats for _, stats in sequence], "binary": binary_stats,
+                                      "opaqueVariant": variant_stats})
+    print("PASS glTF and GLB calibrated RGB, metric depth, integer IDs, normals, occlusion, replay, stale mapping and variants",
           flush=True)
     return 0
 

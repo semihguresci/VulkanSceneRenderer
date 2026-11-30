@@ -270,7 +270,7 @@ public:
                          std::optional<uint32_t> referenceSampleTarget = std::nullopt,
                          bool sceneData = false);
   void beginSensorCameraCapture(const std::filesystem::path& directory);
-  void writeGltfSensorLabelTemplate(const std::filesystem::path& destination) const;
+  void writeGltfSensorLabelTemplate(const std::filesystem::path& destination);
   void requestSensorCameraFrame(const container::robotics::SensorCameraFrame& frame);
   void finishSensorCameraCapture();
   void saveSceneModel(const std::filesystem::path& outputPath, bool keepLinks = false);
@@ -1465,6 +1465,7 @@ private:
                                       VkFormat format);
   void writePendingScreenshot(uint32_t frameSlot, const FrameRecordParams& params);
   void prepareSceneDataCapture(FrameRecordParams& frame, const glm::mat4& projection);
+  void prepareGltfSensorScene();
   void writeSceneDataCapture(uint32_t frameSlot);
   void destroySceneDataCapture();
   void initializeSensorCameraBenchmark();
