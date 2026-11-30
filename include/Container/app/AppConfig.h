@@ -33,7 +33,7 @@
 #include "Container/utility/TextureMemoryBudget.h"
 
 namespace container::geometry::vdb { struct ImportOptions; }
-namespace container::robotics { struct SensorCameraPlayback; class TwinReplay; }
+namespace container::robotics { struct GltfSensorLabelMap; struct SensorCameraPlayback; class TwinReplay; }
 
 namespace container::app {
 
@@ -153,6 +153,9 @@ struct AppConfig {
   bool screenshotViewportOnly{false};
   bool screenshotSceneData{false};
   std::shared_ptr<const container::robotics::SensorCameraPlayback> sensorCameraPlayback;
+  std::shared_ptr<const container::robotics::GltfSensorLabelMap> sensorGltfLabels;
+  bool sensorIncludeNormals{false};
+  std::filesystem::path sensorGltfLabelTemplate;
   std::filesystem::path sensorDatasetPath;
   std::filesystem::path sensorBenchmarkPath;
   std::string sensorSourceNamespace;

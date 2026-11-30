@@ -6,7 +6,7 @@
 #include <Container/geometry/GltfCompression.h>
 #include <Container/geometry/GltfInstancing.h>
 #include <Container/geometry/GltfOpacityMicromaps.h>
-#include <Container/utility/ContentFingerprint.h>
+#include <Container/geometry/GltfSourceInventory.h>
 
 #include <tiny_gltf.h>
 
@@ -25,20 +25,6 @@ namespace container::scene { struct GaussianSplatAsset; }
 namespace container::geometry {
 
 namespace gltf { struct GltfLinkedCompositionInfo; }
-
-struct GltfSourceDependency {
-  // Path relative to the primary source's directory. Includes any required
-  // relative traversal, so the original package layout can be relocated.
-  std::filesystem::path relativePath;
-  container::util::ContentFingerprint fingerprint;
-  bool operator==(const GltfSourceDependency &) const = default;
-};
-
-struct GltfSourceInventory {
-  container::util::ContentFingerprint primary;
-  std::vector<GltfSourceDependency> dependencies;
-  bool operator==(const GltfSourceInventory &) const = default;
-};
 
 struct GltfLoadResult {
   Model model;

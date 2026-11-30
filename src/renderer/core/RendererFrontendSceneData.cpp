@@ -8,7 +8,9 @@
 #include "Container/renderer/core/RendererBuildMetadata.h"
 #include "Container/renderer/core/SceneDataCapture.h"
 #include "Container/renderer/core/SensorCameraDataset.h"
+#include "Container/renderer/scene/SceneController.h"
 #include "Container/robotics/BimSceneSourceManifest.h"
+#include "Container/robotics/GltfSensorLabels.h"
 #include "Container/renderer/deferred/DeferredRasterResourceBridge.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
 #include "Container/renderer/temporal/TemporalManager.h"
@@ -17,6 +19,7 @@
 #include "Container/utility/FrameSyncManager.h"
 #include "Container/utility/PipelineManager.h"
 #include "Container/utility/Platform.h"
+#include "Container/utility/SceneManager.h"
 
 #include <algorithm>
 #include <array>
@@ -50,12 +53,45 @@ struct SceneDataPushConstants {
 static_assert(offsetof(SceneDataPushConstants, width) == 64);
 static_assert(offsetof(SceneDataPushConstants, height) == 68);
 
+const geometry::GltfSourceInventory& cameraGltfSource(const scene::SceneManager& scene) {
+  const auto* inventory = scene.loadedPrimaryFileInventory();
+  if (!inventory || scene.hasLinkedScene())
+    throw std::runtime_error("A glTF dataset requires a directly loaded asset with retained source fingerprints");
+  if (scene.selectedScene() > std::numeric_limits<uint32_t>::max())
+    throw std::runtime_error("The glTF scene index exceeds the label identity range");
+  return *inventory;
+}
+
+std::vector<std::optional<robotics::GltfSensorLabelIdentity>> cameraGltfObjectIdentities(
+    const SceneController& controller, const scene::SceneGraph& graph) {
+  const auto count = controller.objectData().size();
+  std::vector<std::optional<robotics::GltfSensorLabelIdentity>> identities(count);
+  bool anyAuthoredSurface = false;
+  for (uint32_t index = 0; index < count; ++index) {
+    const auto graphNode = controller.canonicalNodeIndexForObject(index);
+    const auto* node = graph.getNode(graphNode);
+    if (!node || !node->renderable || node->retired || !graph.isNodeEffectivelyVisible(graphNode)) continue;
+    const auto* owner = graph.getNode(node->meshOwnerGraphNode);
+    const auto sourceNode = owner ? owner->sourceNodeIndex : node->sourceNodeIndex;
+    if (sourceNode < 0) continue;
+    identities[index] = robotics::GltfSensorLabelIdentity{static_cast<uint32_t>(sourceNode),
+        node->sourceInstanceIndex >= 0 ? std::optional{static_cast<uint32_t>(node->sourceInstanceIndex)}
+                                       : std::nullopt};
+    anyAuthoredSurface = true;
+  }
+  if (!anyAuthoredSurface)
+    throw std::runtime_error("A glTF camera dataset requires visible authored geometry in the active scene");
+  return identities;
+}
+
 }  // namespace
 
 void RendererFrontend::prepareSceneDataCapture(FrameRecordParams& frame,
                                               const glm::mat4& projection) {
   const auto extent = frame.screenshot.extent;
   const bool sensorFrame = sensorCameraCapture_.requested.has_value();
+  const bool gltfSensor = sensorFrame && svc_.config.sensorGltfLabels;
+  const bool bimSensor = sensorFrame && !gltfSensor;
   if (frame.runtime.activeTechnique != RenderTechniqueId::DeferredRaster ||
       msaaSampleCount_ != VK_SAMPLE_COUNT_1_BIT || subs_.temporalManager->settings().enabled ||
       subs_.temporalManager->upscalingActive() ||
@@ -66,15 +102,19 @@ void RendererFrontend::prepareSceneDataCapture(FrameRecordParams& frame,
   std::ranges::transform(extension, extension.begin(), [](unsigned char c) {
     return static_cast<char>(std::tolower(c));
   });
-  if (!sensorFrame && ((extension != ".gltf" && extension != ".glb") ||
+  if (!bimSensor && ((extension != ".gltf" && extension != ".glb") ||
       (subs_.bimManager && subs_.bimManager->hasScene()) || frame.debug.fullWireframe() ||
       frame.scene.diagCubeObjectIndex != std::numeric_limits<uint32_t>::max()))
     throw std::runtime_error("Scene data requires a filled primary glTF scene without auxiliary models");
-  if (sensorFrame &&
-      (extent.width != svc_.config.sensorCameraPlayback->settings.width ||
-       extent.height != svc_.config.sensorCameraPlayback->settings.height ||
-       !subs_.bimManager || subs_.bimManager->metadataRevision() != sensorCameraCapture_.bimRevision))
-    throw std::runtime_error("Camera dataset resolution or BIM model changed during capture");
+  if (sensorFrame && (extent.width != svc_.config.sensorCameraPlayback->settings.width ||
+                      extent.height != svc_.config.sensorCameraPlayback->settings.height))
+    throw std::runtime_error("Camera dataset resolution changed during capture");
+  if (bimSensor && (!subs_.bimManager || subs_.bimManager->metadataRevision() != sensorCameraCapture_.bimRevision))
+    throw std::runtime_error("The BIM model changed during sensor camera capture");
+  if (gltfSensor && (sceneGraph_.identity() != sensorCameraCapture_.gltfGraphIdentity ||
+      sceneGraph_.revision() != sensorCameraCapture_.gltfGraphRevision ||
+      subs_.sceneController->objectDataRevision() != sensorCameraCapture_.gltfObjectRevision))
+    throw std::runtime_error("The glTF scene changed during sensor camera capture");
 
   auto& capture = sceneDataCapture_;
   const auto device = svc_.ctx.deviceWrapper->device();
@@ -165,7 +205,7 @@ void RendererFrontend::prepareSceneDataCapture(FrameRecordParams& frame,
   vkUpdateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
   const auto depthScale = sensorFrame ? static_cast<float>(sensorCameraCapture_.metersPerRendererUnit) : 1.0f;
   const SceneDataPushConstants push{glm::inverse(projection), extent.width, extent.height, depthScale,
-                                    sensorFrame ? 1u : 0u};
+                                    bimSensor ? 1u : 0u};
   frame.services.sceneDataCapture = [this, push, frameSlot](VkCommandBuffer command, const FrameRecordParams&) {
     auto& state = sceneDataCapture_;
     auto& frameData = state.slots[frameSlot];
@@ -253,39 +293,106 @@ void RendererFrontend::initializeSensorCameraBenchmark() {
   benchmark.timestampStatus = "using camera readback timestamps";
 }
 
+void RendererFrontend::prepareGltfSensorScene() {
+  // Resolve the startup scene and variant before fingerprinting its draw
+  // table. Geometry publication invalidates the object cache during loading.
+  updateGltfSceneState();
+  updateMaterialVariantState();
+  updateGltfDeformation();
+  refreshSceneObjectData();
+  syncSceneProviders();
+}
+
+void RendererFrontend::writeGltfSensorLabelTemplate(const std::filesystem::path& destination) {
+  prepareGltfSensorScene();
+  const auto& scene = *subs_.sceneManager;
+  const auto& source = cameraGltfSource(scene);
+  auto objects = cameraGltfObjectIdentities(*subs_.sceneController, sceneGraph_);
+  std::ranges::sort(objects);
+  objects.erase(std::unique(objects.begin(), objects.end()), objects.end());
+  robotics::GltfSensorLabelMap labels{
+      .source = source,
+      .metersPerSourceUnit = scene.importScale(),
+      .sceneIndex = static_cast<uint32_t>(scene.selectedScene()),
+      .classes = {{1, "part"}}};
+  for (const auto& object : objects) {
+    if (object)
+      labels.instances.push_back({*object, static_cast<uint32_t>(labels.instances.size() + 1), 1});
+  }
+  const auto target = std::filesystem::absolute(destination).lexically_normal();
+  const auto document = robotics::serializeGltfSensorLabelManifest(labels);
+  std::filesystem::create_directories(target.parent_path());
+  container::util::writeFileAtomically(target, document, container::util::AtomicFilePublication::CreateNew);
+}
+
 void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& directory) {
   auto& capture = sensorCameraCapture_;
   if (!svc_.config.sensorCameraPlayback || !capture.directory.empty())
     throw std::logic_error("Sensor camera playback is unavailable or has already started");
-  const auto* bim = subs_.bimManager.get();
-  const auto* labels = bim ? bim->sensorLabels() : nullptr;
-  if (!labels || !labels->metersPerRendererUnit)
-    throw std::runtime_error("Sensor camera capture requires BIM length units or --sensor-meters-per-renderer-unit");
-  if (!labels->sceneSource)
-    throw std::runtime_error("Sensor camera capture requires BIM source fingerprints");
-  if (bim->objectData().empty())
-    throw std::runtime_error("Sensor camera capture requires drawable BIM objects");
-
-  capture.labels.resize(bim->objectData().size());
-  for (uint32_t index = 0; index < capture.labels.size(); ++index) {
-    const auto metadata = bim->metadataForObject(index);
-    if (metadata && metadata->sourceElementIndex < labels->elements.size())
-      capture.labels[index] = labels->elements[metadata->sourceElementIndex];
+  std::string labelManifest;
+  if (const auto& gltfLabels = svc_.config.sensorGltfLabels) {
+    prepareGltfSensorScene();
+    const auto& scene = *subs_.sceneManager;
+    const auto& controller = *subs_.sceneController;
+    const auto& inventory = cameraGltfSource(scene);
+    robotics::validateGltfSensorLabelsSource(*gltfLabels, inventory, scene.importScale(),
+                                            static_cast<uint32_t>(scene.selectedScene()));
+    if (scene.gaussianSplatAsset())
+      throw std::runtime_error("A glTF camera dataset requires opaque and alpha-mask triangle surfaces");
+    if (!controller.transparentDrawCommands().empty())
+      throw std::runtime_error("A glTF camera dataset does not support active alpha-blended or transmissive surfaces");
+    const auto objects = cameraGltfObjectIdentities(controller, sceneGraph_);
+    capture.gltfLabels.resize(objects.size());
+    std::vector<bool> seen(gltfLabels->instances.size());
+    for (size_t index = 0; index < objects.size(); ++index) {
+      if (!objects[index]) continue;
+      if (const auto* instance = robotics::findGltfSensorInstance(*gltfLabels, *objects[index])) {
+        capture.gltfLabels[index] = {instance->instanceId, instance->semanticId};
+        seen[static_cast<size_t>(instance - gltfLabels->instances.data())] = true;
+      }
+    }
+    for (size_t index = 0; index < seen.size(); ++index) {
+      if (seen[index]) continue;
+      const auto source = gltfLabels->instances[index].source;
+      throw std::runtime_error(std::format("glTF sensor label for node {}{} has no visible drawable in the active scene",
+          source.nodeIndex, source.instanceIndex ? std::format(" instance {}", *source.instanceIndex) : ""));
+    }
+    // The glTF scene root already applies import-scale in metres. The camera
+    // pose and axial depth therefore use a one-to-one renderer metre scale.
+    capture.gltfGraphIdentity = sceneGraph_.identity();
+    capture.gltfGraphRevision = sceneGraph_.revision();
+    capture.gltfObjectRevision = controller.objectDataRevision();
+    labelManifest = robotics::serializeGltfSensorLabelManifest(*gltfLabels);
+  } else {
+    const auto* bim = subs_.bimManager.get();
+    const auto* labels = bim ? bim->sensorLabels() : nullptr;
+    if (!labels || !labels->metersPerRendererUnit)
+      throw std::runtime_error("Sensor camera capture requires BIM length units or --sensor-meters-per-renderer-unit");
+    if (!labels->sceneSource)
+      throw std::runtime_error("Sensor camera capture requires BIM source fingerprints");
+    if (bim->objectData().empty())
+      throw std::runtime_error("Sensor camera capture requires drawable BIM objects");
+    capture.labels.resize(bim->objectData().size());
+    for (uint32_t index = 0; index < capture.labels.size(); ++index) {
+      const auto metadata = bim->metadataForObject(index);
+      if (metadata && metadata->sourceElementIndex < labels->elements.size())
+        capture.labels[index] = labels->elements[metadata->sourceElementIndex];
+    }
+    capture.metersPerRendererUnit = *labels->metersPerRendererUnit;
+    capture.sceneSource = *labels->sceneSource;
+    capture.bimRevision = bim->metadataRevision();
+    labelManifest = robotics::serializeBimSensorLabelManifest(*labels);
   }
-  capture.metersPerRendererUnit = *labels->metersPerRendererUnit;
-  capture.sceneSource = *labels->sceneSource;
   if (const auto& appearance = svc_.config.sensorCameraPlayback->settings.appearance)
     capture.lighting = robotics::sampleSensorLighting(*appearance);
   const auto depthScale = static_cast<float>(capture.metersPerRendererUnit);
   if (!std::isfinite(depthScale) || depthScale <= 0.0f)
-    throw std::runtime_error("BIM metric scale cannot be represented in the camera pass");
-  capture.bimRevision = bim->metadataRevision();
+    throw std::runtime_error("The metric scale cannot be represented in the camera pass");
   capture.inFlight.resize(svc_.config.maxFramesInFlight);
   capture.directory = directory;
   if (!svc_.config.sensorBenchmarkPath.empty())
     initializeSensorCameraBenchmark();
-  container::util::writeFileAtomically(directory / "labels.json",
-      container::robotics::serializeBimSensorLabelManifest(*labels),
+  container::util::writeFileAtomically(directory / "labels.json", labelManifest,
       container::util::AtomicFilePublication::CreateNew);
 }
 
@@ -375,9 +482,10 @@ void RendererFrontend::retireSensorCameraFrame(uint32_t frameSlot) {
   const auto depthStart = timeNow();
   const auto* depthLabels = static_cast<const SceneDataCapturePixel*>(mappedReadback(surfaces));
   const auto encodeStart = timeNow();
-  const auto encoded = encodeSensorCameraFrame(
-      {rgb, pixels * 4}, {depthLabels, pixels},
-      capture.labels, settings, frame);
+  const auto encoded = svc_.config.sensorGltfLabels
+      ? encodeGltfSensorCameraFrame({rgb, pixels * 4}, {depthLabels, pixels}, capture.gltfLabels,
+                                   settings, frame, svc_.config.sensorIncludeNormals)
+      : encodeSensorCameraFrame({rgb, pixels * 4}, {depthLabels, pixels}, capture.labels, settings, frame);
   const auto writeStart = timeNow();
   const auto stem = std::format("frame-{:08}", frame.sampleIndex);
   const auto publish = container::util::AtomicFilePublication::CreateNew;
@@ -428,15 +536,31 @@ void RendererFrontend::finishSensorCameraCapture() {
   if (capture.requested || capture.completed != svc_.config.sensorCameraPlayback->frames.size())
     throw std::runtime_error("Sensor camera dataset stopped before capturing every scheduled frame");
   const auto& simulationReportSha256 = svc_.config.sensorCameraPlayback->simulationReportSha256;
+  const auto& gltfLabels = svc_.config.sensorGltfLabels;
   nlohmann::json manifest{
-      {"schema", "container.sensor-camera-dataset"}, {"version", 1},
+      {"schema", "container.sensor-camera-dataset"}, {"version", gltfLabels ? 2 : 1},
       {"frameCount", capture.completed}, {"labels", "labels.json"},
-      {"sceneSource", robotics::bimSceneSourceJson(capture.sceneSource)},
+      {"sceneSource", gltfLabels ? robotics::gltfSensorLabelSourceJson(*gltfLabels)
+                                 : robotics::bimSceneSourceJson(capture.sceneSource)},
       {"simulationReportSha256", simulationReportSha256
           ? nlohmann::json(*simulationReportSha256) : nlohmann::json(nullptr)},
       {"frameImagePattern", "frame-%08d.exr"}, {"frameMetadataPattern", "frame-%08d.json"},
       {"colorSpace", "linear-sRGB"}, {"depthUnits", "metres"},
       {"surfacePolicy", "opaque-and-alpha-mask"}};
+  if (gltfLabels) {
+    manifest["sourceKind"] = "gltf";
+    const auto variant = subs_.sceneManager->selectedMaterialVariant();
+    manifest["materialVariantIndex"] = variant ? nlohmann::json(*variant) : nlohmann::json(nullptr);
+    manifest["pixelOrigin"] = "top-left";
+    manifest["depthConvention"] = "positive optical-axis distance in metres";
+    manifest["transparencyPolicy"] = "Active alpha-blended and transmissive surfaces are rejected";
+    manifest["unlabelledSurfacePolicy"] = "Retain RGB, depth and optional normals with zero instance and class IDs";
+    manifest["idChannels"] = {{"instance", "InstanceID"}, {"class", "ClassID"}, {"type", "UINT"},
+                              {"background", 0}};
+    if (svc_.config.sensorIncludeNormals)
+      manifest["normals"] = {{"channels", {"N.X", "N.Y", "N.Z"}}, {"type", "FLOAT"},
+                              {"space", "REP-103 world"}, {"kind", "G-buffer shading normal"}};
+  }
   if (const auto& appearance = svc_.config.sensorCameraPlayback->settings.appearance) {
     manifest["appearance"] = {{"algorithm", "splitmix64-v1"}, {"seed", appearance->seed},
         {"lightingVariation", appearance->lightingVariation}, {"materialVariation", appearance->materialVariation},

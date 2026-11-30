@@ -36,6 +36,7 @@
 #include "Container/renderer/core/PushConstantBlock.h"
 #include "Container/renderer/core/RendererDeviceCapabilities.h"
 #include "Container/renderer/core/RendererMsaa.h"
+#include "Container/renderer/core/SensorCameraDataset.h"
 #include "Container/renderer/debug/DebugRenderState.h"
 #include "Container/renderer/effects/GaussianSplatFootprintFilter.h"
 #include "Container/renderer/effects/VolumetricFogSettings.h"
@@ -269,6 +270,7 @@ public:
                          std::optional<uint32_t> referenceSampleTarget = std::nullopt,
                          bool sceneData = false);
   void beginSensorCameraCapture(const std::filesystem::path& directory);
+  void writeGltfSensorLabelTemplate(const std::filesystem::path& destination);
   void requestSensorCameraFrame(const container::robotics::SensorCameraFrame& frame);
   void finishSensorCameraCapture();
   void saveSceneModel(const std::filesystem::path& outputPath, bool keepLinks = false);
@@ -1141,11 +1143,15 @@ private:
     std::optional<container::geometry::gltf::AnimatedCameraState> camera;
     std::vector<std::optional<container::robotics::SensorCameraFrame>> inFlight;
     std::vector<container::robotics::BimSensorLabel> labels;
+    std::vector<GltfSensorObjectLabel> gltfLabels;
     container::robotics::BimSceneSource sceneSource;
     container::robotics::SensorLightingGains lighting;
     std::optional<SensorCameraBenchmark> benchmark;
     double metersPerRendererUnit{1.0};
     uint64_t bimRevision{};
+    uint64_t gltfGraphIdentity{};
+    uint64_t gltfGraphRevision{};
+    uint64_t gltfObjectRevision{};
     size_t completed{};
   } sensorCameraCapture_{};
   [[nodiscard]] const container::geometry::gltf::AnimatedCameraState* renderCameraOverride() const noexcept;
@@ -1459,6 +1465,7 @@ private:
                                       VkFormat format);
   void writePendingScreenshot(uint32_t frameSlot, const FrameRecordParams& params);
   void prepareSceneDataCapture(FrameRecordParams& frame, const glm::mat4& projection);
+  void prepareGltfSensorScene();
   void writeSceneDataCapture(uint32_t frameSlot);
   void destroySceneDataCapture();
   void initializeSensorCameraBenchmark();

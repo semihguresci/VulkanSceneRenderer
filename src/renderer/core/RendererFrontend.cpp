@@ -2883,8 +2883,8 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
       temporalCamera->projectionMatrix(float(displayExtent.width) / float(displayExtent.height));
   const auto view = renderCamera ? renderCamera->view : temporalCamera->viewMatrix();
   const auto technique = subs_.activeTechnique->id();
-  const bool authoredLodEnabled = technique == RenderTechniqueId::ForwardRaster ||
-                                 technique == RenderTechniqueId::DeferredRaster;
+  const bool authoredLodEnabled = !svc_.config.sensorGltfLabels &&
+      (technique == RenderTechniqueId::ForwardRaster || technique == RenderTechniqueId::DeferredRaster);
   const TextureMipDemandView authoredLodView(view, projection,
                                              {displayExtent.width, displayExtent.height});
   subs_.sceneController->updateAuthoredLodView(authoredLodEnabled ? &authoredLodView
