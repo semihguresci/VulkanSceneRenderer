@@ -93,10 +93,18 @@ struct SiteCheckPoint {
   bool operator==(const SiteCheckPoint&) const = default;
 };
 
+struct SiteSection {
+  std::string terrainLayerKey;
+  // Easting and northing in site metres, in order from station zero.
+  std::array<double, 2> startEastNorthMetres{}, endEastNorthMetres{};
+  bool operator==(const SiteSection&) const = default;
+};
+
 struct SiteWorkspace {
   SiteFrame frame;
   std::vector<SiteLayer> layers;
   std::vector<SiteCheckPoint> checks;
+  std::optional<SiteSection> section;
   bool operator==(const SiteWorkspace&) const = default;
 };
 

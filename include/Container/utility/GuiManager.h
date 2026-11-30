@@ -819,7 +819,13 @@ struct BimIdsValidationUiRequests {
 enum class IfcSourcesCommand {
   Add, Rename, SetVisibility, Reload, ApplyPlacement, Open, Save, Cancel, Close,
   SetSiteFrame, AddSiteLayer, RemoveSiteLayer, SaveSiteCheck, RemoveSiteCheck,
-  SetTerrainWindow, SetTerrainVisibility, ExportTerrainSamples
+  SetTerrainWindow, SetTerrainVisibility, ExportTerrainSamples, SetSiteSection, LocateSiteSection
+};
+
+struct IfcSiteSectionLocate {
+  uint64_t revision{};
+  double stationMetres{}, elevationMetres{};
+  std::optional<size_t> ifcSegment;
 };
 
 struct IfcSourcesRequest {
@@ -835,6 +841,8 @@ struct IfcSourcesRequest {
   size_t siteCheckIndex{};
   bool useSitePick{};
   std::optional<util::SiteTerrainSettings> terrainSettings;
+  std::optional<util::SiteSection> siteSection;
+  std::optional<IfcSiteSectionLocate> siteSectionLocate;
 };
 
 struct IfcSourcesUiRow {
@@ -863,6 +871,28 @@ struct IfcTerrainPickUiState {
   bool heightVerified{};
 };
 
+struct IfcSiteSectionSegmentUi {
+  double fromStationMetres{}, toStationMetres{}, fromElevationMetres{}, toElevationMetres{};
+  std::string occurrenceLabel;
+};
+
+struct IfcSiteSectionProfileUi {
+  uint64_t revision{};
+  double lengthMetres{};
+  std::string terrainName, verticalReference, diagnostic;
+  std::vector<IfcSiteSectionSegmentUi> terrain, ifc;
+  bool terrainHeightQualified{}, ifcHeightsQualified{};
+  util::SitePoint startProjectMetres{}, endProjectMetres{};
+};
+
+struct IfcSiteSectionProbeUi {
+  double stationMetres{};
+  util::SitePoint siteMetres{}, projectMetres{};
+  std::string occurrenceLabel;
+  std::optional<double> terrainElevationMetres, clearanceMetres;
+  std::string verticalDiagnostic;
+};
+
 struct IfcSourcesUiState {
   std::vector<IfcSourcesUiRow> rows;
   uint64_t documentGeneration{};
@@ -876,6 +906,9 @@ struct IfcSourcesUiState {
   std::vector<std::string> siteLayerDiagnostics;
   std::vector<IfcTerrainLayerUiState> terrainLayers;
   std::optional<IfcTerrainPickUiState> terrainPick;
+  std::shared_ptr<const IfcSiteSectionProfileUi> siteSectionProfile;
+  std::optional<IfcSiteSectionProbeUi> siteSectionProbe;
+  std::optional<util::SitePoint> siteSectionPickedProjectMetres;
 };
 
 enum class BimFloorPlanElevationMode : uint32_t {
@@ -1515,6 +1548,7 @@ public:
     return componentAlignmentState_.picking != ComponentAlignmentTarget::None;
   }
   void drawComponentAlignmentOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const;
+  void drawIfcSiteSectionOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const;
   void setExplodedAssemblyUiState(ExplodedAssemblyUiState state);
   [[nodiscard]] std::optional<ExplodedAssemblyRequest> consumeExplodedAssemblyRequest() {
     return std::exchange(explodedAssemblyRequest_, std::nullopt);
@@ -2178,6 +2212,7 @@ private:
   void drawIfcSiteFrame();
   void drawIfcSiteLayers(const util::SiteWorkspace &site);
   void drawIfcSiteChecks(const util::SiteWorkspace &site);
+  void drawIfcSiteSection(const util::SiteWorkspace &site);
   void drawIfcTerrainLayer(const util::SiteLayer &layer);
   void drawIfcTerrainPick();
   [[nodiscard]] std::string_view ifcSourceLabel(std::string_view scopedSourceId) const;
@@ -2661,6 +2696,8 @@ private:
   std::string ifcSiteCheckLayerKey_;
   util::SiteCheckPoint ifcSiteCheckDraft_;
   bool ifcSiteCheckUsePick_{};
+  util::SiteSection ifcSiteSectionDraft_;
+  std::optional<util::SiteSection> ifcSiteSectionDraftApplied_;
   struct IfcTerrainLayerDraft {
     std::string key;
     std::optional<util::SiteTerrainSettings> applied;

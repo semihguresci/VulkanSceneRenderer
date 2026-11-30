@@ -143,6 +143,66 @@ TEST(BimDrawingGeometryTests, TranslatedObliqueSectionMergesTriangleSplits) {
   EXPECT_EQ(segmentCount, 4u);
 }
 
+TEST(BimDrawingGeometryTests, FiniteSiteSectionClipsAndReversesPhysicalStations) {
+  using container::renderer::bim_drawing::SectionContours;
+  using container::renderer::bim_drawing::SiteSectionProjection;
+  const glm::dvec3 origin{2000000.0, 45.0, -4000000.0};
+  const glm::dvec3 right{0.8, 0.0, -0.6};
+  const glm::dvec3 normal{0.6, 0.0, 0.8};
+  const glm::dvec2 start{origin.x, origin.z};
+  const glm::dvec2 end = start + 2.0 * glm::dvec2{right.x, right.z};
+  const auto world = [&](glm::vec3 point) {
+    return origin + (static_cast<double>(point.x) + 0.25) * right +
+           glm::dvec3{0.0, point.y, 0.0} + static_cast<double>(point.z) * normal;
+  };
+
+  for (const bool reversed : {false, true}) {
+    const auto projection = SiteSectionProjection::make(reversed ? end : start, reversed ? start : end);
+    ASSERT_TRUE(projection);
+    SectionContours contours{{0.0, 0.0, 1.0, 0.0}, 1.0e-8};
+    for (const auto &triangle : cubeTriangles(0u, 0u)) {
+      contours.addTriangle({projection->project(world(triangle.p0)),
+                            projection->project(world(triangle.p1)),
+                            projection->project(world(triangle.p2))});
+    }
+    std::size_t horizontalCount = 0;
+    std::size_t verticalCount = 0;
+    contours.emit([&](const glm::dvec3 &a, const glm::dvec3 &b) {
+      const auto line = projection->clip(a, b);
+      if (!line) return;
+      const auto &[first, last] = *line;
+      if (std::abs(first.y - last.y) < 1.0e-8) {
+        ++horizontalCount;
+        EXPECT_NEAR(first.x, reversed ? 0.75 : 0.0, 1.0e-8);
+        EXPECT_NEAR(last.x, reversed ? 2.0 : 1.25, 1.0e-8);
+        EXPECT_NEAR(std::abs(first.y - 45.0), 1.0, 1.0e-8);
+      } else {
+        ++verticalCount;
+        EXPECT_NEAR(first.x, reversed ? 0.75 : 1.25, 1.0e-8);
+        EXPECT_NEAR(first.x, last.x, 1.0e-8);
+        EXPECT_NEAR(std::abs(last.y - first.y), 2.0, 1.0e-8);
+      }
+    });
+    EXPECT_EQ(horizontalCount, 2u);
+    EXPECT_EQ(verticalCount, 1u);
+  }
+}
+
+TEST(BimDrawingGeometryTests, FiniteSiteSectionRejectsSeparatedSphereAndPointContact) {
+  using container::renderer::bim_drawing::SiteSectionProjection;
+  EXPECT_FALSE(SiteSectionProjection::make({1.0, 2.0}, {1.0, 2.0}));
+  const auto projection = SiteSectionProjection::make({0.0, 0.0}, {6.0, 0.0});
+  ASSERT_TRUE(projection);
+  EXPECT_TRUE(projection->mayIntersectSphere({3.0f, 4.0f, 2.0f, 2.0f}));
+  EXPECT_FALSE(projection->mayIntersectSphere({3.0f, 4.0f, 2.1f, 2.0f}));
+  EXPECT_FALSE(projection->mayIntersectSphere({8.1f, 4.0f, 0.0f, 2.0f}));
+  EXPECT_FALSE(projection->clip({-1.0, 2.0, 0.0}, {0.0, 4.0, 0.0}));
+  const auto slope = projection->clip({-1.0, 2.0, 0.0}, {7.0, 10.0, 0.0});
+  ASSERT_TRUE(slope);
+  EXPECT_EQ((*slope)[0], glm::dvec2(0.0, 3.0));
+  EXPECT_EQ((*slope)[1], glm::dvec2(6.0, 9.0));
+}
+
 TEST(BimDrawingGeometryTests, ElevationKeepsTheSilhouetteWithoutTriangleDiagonals) {
   const glm::dvec3 a{-1.0, -1.0, 0.0};
   const glm::dvec3 b{1.0, -1.0, 0.0};

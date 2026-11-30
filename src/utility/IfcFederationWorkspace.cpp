@@ -26,6 +26,7 @@ constexpr auto kFormat = "VulkanSceneRendererIfcFederation"sv;
 constexpr uint32_t kFederationVersion = 1;
 constexpr uint32_t kSiteVersion = 2;
 constexpr uint32_t kTerrainVersion = 3;
+constexpr uint32_t kSectionVersion = 4;
 constexpr size_t kMaxWorkspaceBytes = 2 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxKeyBytes = 128;
@@ -292,15 +293,22 @@ template <size_t Count>
         {"projectMetres", check.projectMetres}, {"layerCoordinates", check.layerCoordinates},
         {"ifcProjectFromSourceMetres", WriteOptional(check.ifcProjectFromSourceMetres)}});
   }
-  return {{"frame", {{"horizontalReference", site.frame.horizontalReference},
+  Json result{{"frame", {{"horizontalReference", site.frame.horizontalReference},
                     {"verticalReference", site.frame.verticalReference},
                     {"originMetres", site.frame.originMetres},
                     {"projectXAngleDegrees", site.frame.projectXAngleDegrees}}},
           {"layers", std::move(layers)}, {"checks", std::move(checks)}};
+  if (const auto& section = site.section) {
+    result["section"] = {{"terrainLayerKey", section->terrainLayerKey},
+        {"startEastNorthMetres", section->startEastNorthMetres},
+        {"endEastNorthMetres", section->endEastNorthMetres}};
+  }
+  return result;
 }
 
-[[nodiscard]] SiteWorkspace ReadSite(const Json& value, const fs::path& directory, bool includeTerrain) {
-  Fields(value, 3);
+[[nodiscard]] SiteWorkspace ReadSite(const Json& value, const fs::path& directory, uint64_t edition) {
+  const bool includeTerrain = edition >= kTerrainVersion;
+  Fields(value, edition >= kSectionVersion ? 4 : 3);
   const auto& frame = value.at("frame");
   Fields(frame, 4);
   SiteWorkspace site{.frame = {
@@ -309,6 +317,13 @@ template <size_t Count>
       .originMetres = ReadNumbers<3>(frame.at("originMetres")),
       .projectXAngleDegrees = ReadNumber(frame.at("projectXAngleDegrees")),
   }};
+  if (edition >= kSectionVersion) {
+    const auto& section = value.at("section");
+    Fields(section, 3);
+    site.section = SiteSection{.terrainLayerKey = section.at("terrainLayerKey").get<std::string>(),
+        .startEastNorthMetres = ReadNumbers<2>(section.at("startEastNorthMetres")),
+        .endEastNorthMetres = ReadNumbers<2>(section.at("endEastNorthMetres"))};
+  }
   const auto& layers = value.at("layers");
   const auto& checks = value.at("checks");
   if (!layers.is_array() || !checks.is_array() ||
@@ -462,7 +477,7 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
         !version.is_number_unsigned())
       Invalid("unsupported format or version");
     const auto edition = version.get<uint64_t>();
-    if (edition != kFederationVersion && edition != kSiteVersion && edition != kTerrainVersion)
+    if (edition < kFederationVersion || edition > kSectionVersion)
       Invalid("unsupported format or version");
     const bool hasSiteReferences = edition >= kSiteVersion;
     Fields(root, hasSiteReferences ? 6 : 5);
@@ -476,7 +491,9 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
     const auto& selection = root.at("selection");
     if (!selection.is_null()) workspace.selection = ReadSelection(selection);
     if (hasSiteReferences && !root.at("site").is_null())
-      workspace.site = ReadSite(root.at("site"), file.parent_path(), edition == kTerrainVersion);
+      workspace.site = ReadSite(root.at("site"), file.parent_path(), edition);
+    if (edition >= kSectionVersion && !workspace.site)
+      Invalid("the section version requires a site section");
     ValidateIfcFederationWorkspace(workspace);
     return workspace;
   } catch (const Json::exception&) {
@@ -496,7 +513,8 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
   auto sources = Json::array();
   for (const auto& source : workspace.sources)
     sources.push_back(WriteSource(source, file.parent_path(), includeSiteReferences));
-  const auto version = includeTerrain ? kTerrainVersion : includeSiteReferences ? kSiteVersion : kFederationVersion;
+  const auto version = workspace.site && workspace.site->section ? kSectionVersion :
+      includeTerrain ? kTerrainVersion : includeSiteReferences ? kSiteVersion : kFederationVersion;
   Json root{{"format", kFormat}, {"version", version},
                   {"key", workspace.key},
                   {"sources", std::move(sources)},

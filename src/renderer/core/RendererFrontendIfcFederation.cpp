@@ -9,6 +9,7 @@
 #include "Container/renderer/lighting/DdgiManager.h"
 #include "Container/renderer/picking/PickClip.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
+#include "Container/renderer/scene/CameraController.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/IfcFederationWorkspace.h"
 #include "Container/utility/Platform.h"
@@ -24,6 +25,7 @@
 #include <future>
 #include <random>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 #include <glm/gtc/type_ptr.hpp>
@@ -307,6 +309,8 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
                               *document.terrainRasters[index], stop);
       return {.document = std::move(document), .replaceGeometry = false};
     } else {
+      if (site.section && site.section->terrainLayerKey == layer.key)
+        throw std::runtime_error("Clear the site section before removing its terrain layer.");
       if (std::ranges::any_of(site.checks, [&](const auto& check) { return check.layerKey == request.sourceKey; }))
         throw std::runtime_error("Remove the control checks for this site layer first.");
       const bool hadTerrain = layer.terrain && document.terrainRasters[index];
@@ -467,6 +471,113 @@ std::optional<uint32_t> ResolveSelection(const FederationDocument& document, con
   return resolved;
 }
 
+struct SiteSectionProfile {
+  std::shared_ptr<const ui::IfcSiteSectionProfileUi> display;
+  std::vector<geometry::TerrainSectionSegment> terrain;
+  std::vector<BimSiteSectionLine> ifc;
+  std::vector<bool> qualifiedIfcHeights;
+};
+
+struct SiteSectionCacheKey {
+  uint64_t generation{}, geometry{}, transforms{}, metadata{};
+  BimDrawFilter filter;
+  bool operator==(const SiteSectionCacheKey&) const = default;
+};
+
+SiteSectionProfile BuildSiteSectionProfile(const FederationDocument& document, const BimManager* manager,
+                                          const BimDrawFilter& filter, uint64_t revision) {
+  const auto& site = *document.workspace.site;
+  const auto& section = *site.section;
+  auto profile = std::make_shared<ui::IfcSiteSectionProfileUi>();
+  profile->revision = revision;
+  profile->verticalReference = site.frame.verticalReference;
+  const auto start = util::ProjectCoordinates(site.frame,
+      {section.startEastNorthMetres[0], section.startEastNorthMetres[1], site.frame.originMetres[2]});
+  const auto end = util::ProjectCoordinates(site.frame,
+      {section.endEastNorthMetres[0], section.endEastNorthMetres[1], site.frame.originMetres[2]});
+  const glm::dvec2 startXZ{start[0], start[2]}, endXZ{end[0], end[2]};
+  profile->lengthMetres = std::hypot(endXZ.x - startXZ.x, endXZ.y - startXZ.y);
+  profile->startProjectMetres = start;
+  profile->endProjectMetres = end;
+
+  const auto layerIndex = SiteLayerPosition(site, section.terrainLayerKey);
+  const auto& layer = site.layers[layerIndex];
+  profile->terrainName = layer.name;
+  SiteSectionProfile result;
+  const auto& raster = document.terrainRasters[layerIndex];
+  if (raster) {
+    profile->terrainHeightQualified = HasQualifiedTerrainHeight(site.frame, layer);
+    result.terrain = geometry::BuildTerrainSectionProfile(
+        raster->grid(), glm::make_mat4(layer.projectFromSource.data()), startXZ, endXZ);
+    profile->terrain.reserve(result.terrain.size());
+    for (const auto& line : result.terrain) {
+      profile->terrain.push_back({line.fromStationMetres, line.toStationMetres,
+          site.frame.originMetres[2] + line.fromProjectHeightMetres,
+          site.frame.originMetres[2] + line.toProjectHeightMetres});
+    }
+    if (!result.terrain.empty()) {
+      profile->startProjectMetres[1] = result.terrain.front().fromProjectHeightMetres;
+      profile->endProjectMetres[1] = profile->startProjectMetres[1];
+    } else {
+      profile->diagnostic = "No complete terrain samples intersect this line.";
+    }
+  } else {
+    profile->diagnostic = "The referenced terrain crop is unavailable.";
+  }
+
+  if (manager) {
+    auto sectionDrawing = manager->siteSectionDrawingLines(startXZ, endXZ, filter);
+    if (!sectionDrawing.diagnostic.empty()) {
+      if (!profile->diagnostic.empty()) profile->diagnostic += ' ';
+      profile->diagnostic += sectionDrawing.diagnostic;
+    }
+    std::vector<bool> qualifiedSources;
+    qualifiedSources.reserve(document.workspace.sources.size());
+    for (size_t index = 0; index < document.workspace.sources.size(); ++index)
+      qualifiedSources.push_back(HasVerifiedIfcSiteHeight(document, index));
+    struct OccurrenceInfo {
+      std::string label;
+      bool qualified{};
+    };
+    std::unordered_map<uint32_t, OccurrenceInfo> occurrences;
+    result.ifc.reserve(sectionDrawing.lines.size());
+    result.qualifiedIfcHeights.reserve(sectionDrawing.lines.size());
+    profile->ifc.reserve(sectionDrawing.lines.size());
+    for (const auto& line : sectionDrawing.lines) {
+      auto [occurrence, inserted] = occurrences.try_emplace(line.objectIndex);
+      if (inserted) {
+        const auto metadata = manager->metadataForObject(line.objectIndex);
+        if (metadata) {
+          if (const auto id = ifc::SplitIfcFederationSourceId(metadata->sourceId)) {
+            const auto index = SourcePosition(document, id->sourceKey);
+            const auto& source = document.workspace.sources[index];
+            occurrence->second.label = std::format("{} / {} ({})", source.name,
+                metadata->displayName.empty() ? metadata->type : metadata->displayName, id->rawSourceId);
+            occurrence->second.qualified = qualifiedSources[index];
+          }
+        }
+      }
+      if (occurrence->second.label.empty()) continue;
+      profile->ifc.push_back({line.a.x, line.b.x, site.frame.originMetres[2] + line.a.y,
+          site.frame.originMetres[2] + line.b.y, occurrence->second.label});
+      result.ifc.push_back(line);
+      result.qualifiedIfcHeights.push_back(occurrence->second.qualified);
+    }
+    profile->ifcHeightsQualified = !result.ifc.empty() &&
+        std::ranges::all_of(result.qualifiedIfcHeights, [](bool qualified) { return qualified; });
+  }
+  result.display = std::move(profile);
+  return result;
+}
+
+std::optional<double> SiteSectionGroundHeight(const SiteSectionProfile& section, double station) {
+  const auto hit = std::ranges::lower_bound(section.terrain, station, {},
+                                            &geometry::TerrainSectionSegment::toStationMetres);
+  if (hit == section.terrain.end() || station < hit->fromStationMetres) return std::nullopt;
+  const double blend = (station - hit->fromStationMetres) / (hit->toStationMetres - hit->fromStationMetres);
+  return std::lerp(hit->fromProjectHeightMetres, hit->toProjectHeightMetres, blend);
+}
+
 } // namespace
 
 struct RendererFrontend::IfcFederationSession {
@@ -477,6 +588,10 @@ struct RendererFrontend::IfcFederationSession {
   uint64_t siteResidualGeneration{UINT64_MAX};
   std::vector<std::optional<util::SiteResidual>> siteResiduals;
   std::optional<ui::IfcTerrainPickUiState> terrainPick;
+  uint64_t sectionRevision{};
+  std::optional<SiteSectionCacheKey> sectionKey;
+  SiteSectionProfile sectionProfile;
+  std::optional<ui::IfcSiteSectionProbeUi> sectionProbe;
   Command preparing{};
   std::string affectedSource;
   std::string diagnostic;
@@ -589,6 +704,90 @@ void RendererFrontend::processIfcFederationUi() {
     const auto identity = ifc::SplitIfcFederationSourceId(metadata->sourceId);
     if (!identity) return std::nullopt;
     return SourcePosition(session.active, identity->sourceKey);
+  };
+
+  const auto refreshSection = [&] {
+    const auto& site = session.active.workspace.site;
+    if (!site || !site->section) {
+      session.sectionKey.reset();
+      session.sectionProfile = {};
+      session.sectionProbe.reset();
+      return;
+    }
+    const auto* manager = subs_.bimManager.get();
+    auto filter = currentBimDrawFilter();
+    if (!filter.isolateSelection && !filter.hideSelection) filter.selectedObjectIndex = UINT32_MAX;
+    SiteSectionCacheKey key{session.generation, manager ? manager->geometryRevision() : 0,
+        manager ? manager->transformRevision() : 0, manager ? manager->metadataRevision() : 0, std::move(filter)};
+    if (session.sectionKey == key) return;
+    session.sectionProbe.reset();
+    try {
+      session.sectionProfile = BuildSiteSectionProfile(session.active, manager, key.filter, ++session.sectionRevision);
+    } catch (const std::exception& error) {
+      auto failed = std::make_shared<ui::IfcSiteSectionProfileUi>();
+      failed->diagnostic = error.what();
+      session.sectionProfile = {.display = std::move(failed)};
+    }
+    session.sectionKey = std::move(key);
+  };
+
+  const auto locateSection = [&](const ui::IfcSiteSectionLocate& location) {
+    refreshSection();
+    const auto& section = session.sectionProfile;
+    const auto& display = section.display;
+    if (!display || display->revision != location.revision || display->lengthMetres <= 0.0 ||
+        !std::isfinite(location.stationMetres) || !std::isfinite(location.elevationMetres) ||
+        location.stationMetres < 0.0 || location.stationMetres > display->lengthMetres ||
+        (location.ifcSegment && *location.ifcSegment >= section.ifc.size()))
+      throw std::runtime_error("The site section changed. Select a location in the current profile.");
+    const auto& frame = session.active.workspace.site->frame;
+    ui::IfcSiteSectionProbeUi probe{.stationMetres = location.stationMetres};
+    double height = location.elevationMetres - frame.originMetres[2];
+    std::optional<uint32_t> object;
+    if (location.ifcSegment) {
+      const auto index = *location.ifcSegment;
+      const auto& line = section.ifc[index];
+      const auto delta = line.b - line.a;
+      const glm::dvec2 cursor{location.stationMetres, height};
+      const double span = glm::dot(delta, delta);
+      if (!(span > 0.0) || !std::isfinite(span))
+        throw std::runtime_error("The selected IFC cut is too small or too large to locate.");
+      const double fraction = std::clamp(glm::dot(cursor - line.a, delta) / span, 0.0, 1.0);
+      const auto point = line.a + fraction * delta;
+      probe.stationMetres = point.x;
+      height = point.y;
+      probe.occurrenceLabel = display->ifc[index].occurrenceLabel;
+      object = line.objectIndex;
+    }
+    const auto ground = SiteSectionGroundHeight(section, probe.stationMetres);
+    if (ground) {
+      probe.terrainElevationMetres = frame.originMetres[2] + *ground;
+      if (!object) height = *ground;
+    }
+    if (location.ifcSegment && (!display->terrainHeightQualified ||
+                                  !section.qualifiedIfcHeights[*location.ifcSegment])) {
+      probe.verticalDiagnostic = "Terrain and this IFC occurrence have no verified common height reference.";
+    } else if (!ground) {
+      probe.verticalDiagnostic = "Terrain is unavailable at this station.";
+    } else if (object) {
+      probe.clearanceMetres = height - *ground;
+    }
+
+    const double fraction = probe.stationMetres / display->lengthMetres;
+    probe.projectMetres = {std::lerp(display->startProjectMetres[0], display->endProjectMetres[0], fraction),
+        height, std::lerp(display->startProjectMetres[2], display->endProjectMetres[2], fraction)};
+    probe.siteMetres = util::SiteCoordinates(frame, probe.projectMetres);
+    const glm::vec3 world(SitePointTo(probe.projectMetres));
+    if (!std::isfinite(world.x) || !std::isfinite(world.y) || !std::isfinite(world.z))
+      throw std::runtime_error("The selected location exceeds the viewport coordinate range.");
+    if (object) selectBimObject(*object, world);
+    const glm::vec4 clip = buffers_.cameraData.unjitteredViewProj * glm::vec4(world, 1.0f);
+    if (subs_.cameraController && (clip.w <= 0.f || clip.z < 0.f || clip.z > clip.w ||
+                                    std::abs(clip.x) > clip.w || std::abs(clip.y) > clip.w)) {
+      subs_.cameraController->setSelectionPivotOverride({.center = world, .radius = 1.f, .valid = true});
+      subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
+    }
+    session.sectionProbe = std::move(probe);
   };
 
   const auto install = [&](std::optional<BimManager::PreparedScene>& scene, bool keepView) {
@@ -756,6 +955,22 @@ void RendererFrontend::processIfcFederationUi() {
         session.diagnostic = "Removed site control check.";
         break;
       }
+      case Command::SetSiteSection: {
+        auto proposed = session.active.workspace;
+        if (!proposed.site) throw std::runtime_error("Set the site frame first.");
+        if (proposed.site->section != request->siteSection) {
+          proposed.site->section = request->siteSection;
+          util::ValidateIfcFederationWorkspace(proposed);
+          session.active.workspace = std::move(proposed);
+          ++session.generation;
+        }
+        session.diagnostic = request->siteSection ? "Updated site section." : "Cleared site section.";
+        break;
+      }
+      case Command::LocateSiteSection:
+        if (!request->siteSectionLocate) throw std::runtime_error("Select a location in the site section.");
+        locateSection(*request->siteSectionLocate);
+        break;
       default: {
         session.stop = std::stop_source{};
         session.preparing = request->command;
@@ -780,6 +995,9 @@ void RendererFrontend::processIfcFederationUi() {
       .diagnostic = session.diagnostic, .diagnosticIsError = session.error};
   state.site = session.active.workspace.site;
   state.siteLayerDiagnostics = session.active.siteLayerDiagnostics;
+  refreshSection();
+  state.siteSectionProfile = session.sectionProfile.display;
+  state.siteSectionProbe = session.sectionProbe;
   if (state.site) {
     if (pickedSource()) state.pickedProjectMetres = SitePointFrom(glm::dvec3(selectionNavigationAnchor_.point));
     if (session.siteResidualGeneration != session.generation) {
@@ -823,6 +1041,8 @@ void RendererFrontend::processIfcFederationUi() {
       if (selected && IfcTerrainLayerKey(selected->sourceId) == session.terrainPick->key)
         state.terrainPick = session.terrainPick;
     }
+    state.siteSectionPickedProjectMetres = state.terrainPick ? std::optional{state.terrainPick->projectMetres}
+                                                         : state.pickedProjectMetres;
   }
   for (size_t index = 0; index < session.active.workspace.sources.size(); ++index) {
     const auto& source = session.active.workspace.sources[index];

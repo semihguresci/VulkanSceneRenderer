@@ -2,6 +2,7 @@
 
 #include "BimSectionIntersection.h"
 
+#include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
 #include <glm/vec4.hpp>
 
@@ -9,7 +10,9 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -72,6 +75,8 @@ public:
     }
   }
 
+  [[nodiscard]] std::size_t edgeCount() const { return edges_.size(); }
+
   template <typename Emit> void emit(Emit append) const {
     std::vector<std::vector<std::size_t>> adjacent(vertices_.size());
     for (const auto &[a, b] : edges_) {
@@ -113,6 +118,65 @@ private:
   double distanceEpsilon_;
   EdgeVertices vertices_;
   std::set<Edge> edges_;
+};
+
+class SiteSectionProjection {
+public:
+  [[nodiscard]] static std::optional<SiteSectionProjection> make(
+      glm::dvec2 startXZ, glm::dvec2 endXZ) {
+    const glm::dvec2 delta = endXZ - startXZ;
+    const double length = std::hypot(delta.x, delta.y);
+    if (!std::isfinite(length) || length == 0.0) return std::nullopt;
+    return SiteSectionProjection{startXZ, delta / length, length};
+  }
+
+  // Stations and side distances are relative to the line start, even when
+  // the project origin is far from the cut. Height remains project Y.
+  [[nodiscard]] glm::dvec3 project(glm::dvec3 position) const {
+    const glm::dvec2 relative = glm::dvec2{position.x, position.z} - startXZ_;
+    return {glm::dot(direction_, relative), position.y,
+            glm::dot(glm::dvec2{-direction_.y, direction_.x}, relative)};
+  }
+
+  [[nodiscard]] bool mayIntersectSphere(glm::vec4 sphere) const {
+    if (sphere.w <= 0.0f || !std::isfinite(sphere.w) ||
+        !std::isfinite(sphere.x) || !std::isfinite(sphere.z)) return true;
+    const auto center = project(glm::dvec3{sphere.x, 0.0, sphere.z});
+    // Expand the float renderer bound to account for rounded world centres.
+    const double padding = std::max({1.0f, std::abs(sphere.x), std::abs(sphere.z), sphere.w}) *
+                           (16.0 * std::numeric_limits<float>::epsilon());
+    const double radius = static_cast<double>(sphere.w) + padding;
+    return std::abs(center.z) <= radius && center.x + radius >= 0.0 && center.x - radius <= length_;
+  }
+
+  [[nodiscard]] bool overlapsStationRange(const Triangle &triangle) const {
+    return std::max({triangle[0].x, triangle[1].x, triangle[2].x}) >= 0.0 &&
+           std::min({triangle[0].x, triangle[1].x, triangle[2].x}) <= length_;
+  }
+
+  [[nodiscard]] std::optional<std::array<glm::dvec2, 2>> clip(
+      const glm::dvec3 &a, const glm::dvec3 &b) const {
+    const auto [left, right] = a.x <= b.x ? std::pair{glm::dvec2{a}, glm::dvec2{b}}
+                                        : std::pair{glm::dvec2{b}, glm::dvec2{a}};
+    if (right.x < 0.0 || left.x > length_) return std::nullopt;
+    glm::dvec2 clippedLeft = left;
+    glm::dvec2 clippedRight = right;
+    const double span = right.x - left.x;
+    if (left.x < 0.0)
+      clippedLeft = {0.0, std::lerp(left.y, right.y, -left.x / span)};
+    if (right.x > length_)
+      clippedRight = {length_, std::lerp(left.y, right.y, (length_ - left.x) / span)};
+    if (clippedLeft == clippedRight) return std::nullopt;
+    return std::array{clippedLeft, clippedRight};
+  }
+
+private:
+  SiteSectionProjection(glm::dvec2 startXZ, glm::dvec2 direction, double length)
+      : startXZ_(startXZ), direction_(direction), length_(length) {}
+
+  glm::dvec2 startXZ_;
+  glm::dvec2 direction_;
+  double length_;
 };
 
 class ElevationEdges {

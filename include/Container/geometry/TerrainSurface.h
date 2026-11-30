@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <glm/mat4x4.hpp>
+#include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
 
 namespace container::geometry {
@@ -40,6 +41,11 @@ struct TerrainSurfaceHit {
   double rayParameter{};
 };
 
+struct TerrainSectionSegment {
+  double fromStationMetres{}, toStationMetres{};
+  double fromProjectHeightMetres{}, toProjectHeightMetres{};
+};
+
 // The supplied affine maps raw (easting, northing, elevation) to rebased
 // project Y-up metres. It accounts for both horizontal and vertical units.
 [[nodiscard]] TerrainSurface BuildTerrainSurface(const TerrainGridView& grid,
@@ -55,5 +61,12 @@ struct TerrainSurfaceHit {
 // direction need not be normalized. The parameter is relative to that direction.
 [[nodiscard]] std::optional<TerrainSurfaceHit> PickTerrainSurface(const TerrainGridView& grid,
     const glm::dmat4& projectFromGrid, glm::dvec3 rayOrigin, glm::dvec3 rayDirection);
+
+// Intersect a finite project X/Z line with the original terrain triangles.
+// Station zero is the specified start, even when it is outside the crop.
+// Missing intervals have no segments. The affine must keep raw elevation
+// parallel to project Y so height is single-valued over the horizontal grid.
+[[nodiscard]] std::vector<TerrainSectionSegment> BuildTerrainSectionProfile(const TerrainGridView& grid,
+    const glm::dmat4& projectFromGrid, glm::dvec2 projectStartXZ, glm::dvec2 projectEndXZ);
 
 } // namespace container::geometry
