@@ -1309,6 +1309,7 @@ public:
   void setMeasurementThicknessPreview(MeasurementThicknessPreview preview);
   void invalidateMeasurementThicknessPreview();
   [[nodiscard]] std::optional<double> measurementDeclaredScale() const;
+  [[nodiscard]] std::optional<double> projectMeasurementDeclaredScale() const { return declaredMeasurementScale_; }
   void setMeasurementRegionBox(container::renderer::MeasurementRegionBox box);
   void setMeasurementBoxResult(MeasurementBoxSummary summary);
   void invalidateMeasurementBoxResult();

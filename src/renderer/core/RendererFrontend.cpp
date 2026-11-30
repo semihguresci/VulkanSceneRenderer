@@ -275,6 +275,15 @@ struct RendererFrontend::MeasurementThicknessState {
 };
 
 struct RendererFrontend::ComponentAlignmentState {
+  struct SuspendedTool {
+    ui::ViewportTool tool;
+    ui::TransformAxis axis;
+
+    void restore(RenderSurfaceInteractionController& controller) const {
+      controller.setTool(tool);
+      controller.setTransformAxis(axis);
+    }
+  };
   struct Feature {
     scene::GeometryAlignmentFeature geometry;
     ui::ComponentAlignmentWitness witness;
@@ -285,8 +294,9 @@ struct RendererFrontend::ComponentAlignmentState {
   ui::ComponentAlignmentOptions options;
   uint32_t movingOccurrence{scene::SceneGraph::kInvalidNode};
   uint64_t sceneIdentity{};
+  uint64_t movingIncarnation{};
   ui::ComponentAlignmentTarget picking{ui::ComponentAlignmentTarget::None};
-  std::optional<ui::ViewportTool> previousTool;
+  std::optional<SuspendedTool> previousTool;
   std::optional<Feature> moving, fixed;
   std::string diagnostic;
   bool diagnosticIsError{};
@@ -5385,7 +5395,7 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
     regionCallbacks.update = [this](double x, double y) { updateMeasurementRegion({x, y}); };
     regionCallbacks.commit = [this] { commitMeasurementRegion(); };
   }
-  std::optional<ui::ViewportTool> escapedAlignmentTool;
+  std::optional<ComponentAlignmentState::SuspendedTool> escapedAlignmentTool;
   try {
   interactionController_.process(RenderSurfaceInteractionController::Context{
       .inputManager = svc_.inputManager,
@@ -5504,7 +5514,7 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
     reportLightEditError(error.what());
   }
   if (escapedAlignmentTool)
-    interactionController_.setTool(*escapedAlignmentTool);
+    escapedAlignmentTool->restore(interactionController_);
   else if (componentAlignmentPicking() && interactionController_.state().tool != ui::ViewportTool::Measure)
     stopComponentAlignmentPick(false);
   if (transformDragSession_.active && interactionController_.state().gesture !=
@@ -6337,7 +6347,7 @@ void RendererFrontend::stopComponentAlignmentPick(bool restoreTool) {
   auto& state = *componentAlignment_;
   state.picking = ui::ComponentAlignmentTarget::None;
   if (restoreTool && state.previousTool && interactionController_.state().tool == ui::ViewportTool::Measure)
-    interactionController_.setTool(*state.previousTool);
+    state.previousTool->restore(interactionController_);
   state.previousTool.reset();
   clearMeasurementCandidate();
 }
@@ -6348,6 +6358,7 @@ void RendererFrontend::refreshComponentAlignment() {
   auto& state = *componentAlignment_;
   std::string reason;
   if (modelLoadPending() || state.sceneIdentity != sceneGraph_.identity() ||
+      state.movingIncarnation != sceneGraph_.nodeIncarnation(state.movingOccurrence) ||
       assemblyAlignmentMovingOccurrence(state.movingOccurrence, reason) != state.movingOccurrence) {
     stopComponentAlignmentPick(true);
     state.movingOccurrence = scene::SceneGraph::kInvalidNode;
@@ -6446,7 +6457,7 @@ std::optional<scene::GeometryAlignmentResult> RendererFrontend::solveComponentAl
   const std::array units{MeasurementPointUnits{true, state.moving->metersPerRendererUnit},
                          MeasurementPointUnits{true, state.fixed->metersPerRendererUnit}};
   metersPerRendererUnit = ResolveMeasurementScale(units, std::nullopt,
-      subs_.guiManager->measurementDeclaredScale()).metersPerRendererUnit;
+      subs_.guiManager->projectMeasurementDeclaredScale()).metersPerRendererUnit;
   const auto mode = AlignmentGeometryMode(state.options.mode);
   double offset = 0.0;
   if (mode != scene::GeometryAlignmentMode::Point && state.options.offsetMeters != 0.0) {
@@ -6467,6 +6478,10 @@ void RendererFrontend::applyComponentAlignmentRequest(const ui::ComponentAlignme
   using Target = ui::ComponentAlignmentTarget;
   if (!componentAlignment_) componentAlignment_ = std::make_unique<ComponentAlignmentState>();
   auto& state = *componentAlignment_;
+  if (request.command != Command::Begin && request.command != Command::Cancel) {
+    refreshComponentAlignment();
+    if (state.movingOccurrence == scene::SceneGraph::kInvalidNode) return;
+  }
   const auto reject = [&](std::string message) {
     state.diagnostic = std::move(message);
     state.diagnosticIsError = true;
@@ -6492,10 +6507,10 @@ void RendererFrontend::applyComponentAlignmentRequest(const ui::ComponentAlignme
     }
     stopComponentAlignmentPick(true);
     state = ComponentAlignmentState{.options = request.options, .movingOccurrence = occurrence,
-                                    .sceneIdentity = sceneGraph_.identity()};
+                                    .sceneIdentity = sceneGraph_.identity(),
+                                    .movingIncarnation = sceneGraph_.nodeIncarnation(occurrence)};
     return;
   }
-  if (state.movingOccurrence == scene::SceneGraph::kInvalidNode) return;
   if (state.options.mode != request.options.mode) {
     stopComponentAlignmentPick(true);
     state.moving.reset();
@@ -6503,7 +6518,10 @@ void RendererFrontend::applyComponentAlignmentRequest(const ui::ComponentAlignme
   }
   state.options = request.options;
   if (request.command == Command::PickMoving || request.command == Command::PickFixed) {
-    if (!componentAlignmentPicking()) state.previousTool = interactionController_.state().tool;
+    if (!componentAlignmentPicking()) {
+      const auto& interaction = interactionController_.state();
+      state.previousTool = ComponentAlignmentState::SuspendedTool{interaction.tool, interaction.transformAxis};
+    }
     state.picking = request.command == Command::PickMoving ? Target::Moving : Target::Fixed;
     cancelMeasurementRegion();
     interactionController_.stopMeasurementRegionGesture();
@@ -6571,11 +6589,14 @@ void RendererFrontend::processComponentAlignmentUi() {
         const auto candidate = alignment ? assemblyAlignmentLocalTransform(state.movingOccurrence, *alignment, reason)
                                          : std::nullopt;
         if (candidate) {
-          view.canApply = !componentAlignmentPicking();
+          const auto* node = sceneGraph_.getNode(state.movingOccurrence);
+          const bool alreadyAligned = *candidate == node->localTransform;
+          view.canApply = !componentAlignmentPicking() && !alreadyAligned;
+          if (alreadyAligned && !componentAlignmentPicking() && view.diagnostic.empty())
+            view.diagnostic = "The occurrence is already aligned at editor precision.";
           const auto movePoint = [&](glm::dvec3 point) {
             return alignment->targetAnchor + alignment->rotation * (point - alignment->movingAnchor);
           };
-          const auto* node = sceneGraph_.getNode(state.movingOccurrence);
           const glm::dvec3 origin(node->worldTransform[3]);
           const auto& rotation = alignment->rotation;
           const double cosine = std::clamp((rotation[0][0] + rotation[1][1] + rotation[2][2] - 1.0) * 0.5, -1.0, 1.0);
