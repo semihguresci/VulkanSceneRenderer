@@ -3,6 +3,7 @@
 #include "Container/geometry/DotBimLoader.h"
 
 #include <filesystem>
+#include <optional>
 #include <stop_token>
 #include <string_view>
 
@@ -29,6 +30,11 @@ struct RevisionSourceEvidence {
   glm::dmat4 commonFromProjectMeters{1.0};
   std::string coordinateReference;
   std::string coordinateDiagnostic;
+  // Plain normalized identifiers for a usable level map conversion. An empty
+  // vertical reference means the file supplied no usable datum evidence.
+  std::string horizontalReference;
+  std::string verticalReference;
+  std::optional<double> mapMetresPerUnit;
 };
 
 [[nodiscard]] Model LoadFromFile(const std::filesystem::path& path,

@@ -3150,6 +3150,12 @@ add_custom_test(ifc_federation_workspace_tests
 )
 set_tests_properties(ifc_federation_workspace_tests PROPERTIES LABELS "cpu;bim")
 
+add_custom_test(site_reference_frame_tests
+    ${TESTS_DIR}/utility/site_reference_frame_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_ifc_federation
+)
+set_tests_properties(site_reference_frame_tests PROPERTIES LABELS "cpu;bim")
+
 add_custom_test(ifc_federation_tests
     ${TEST_GEOMETRY_DIR}/ifc_federation_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_geometry

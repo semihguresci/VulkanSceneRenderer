@@ -27,7 +27,8 @@ target_compile_features(VulkanSceneRenderer_review_project PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_review_project PUBLIC VulkanSceneRenderer_fingerprint
     PRIVATE nlohmann_json::nlohmann_json)
 
-add_library(VulkanSceneRenderer_ifc_federation utility/IfcFederationWorkspace.cpp)
+add_library(VulkanSceneRenderer_ifc_federation
+    utility/IfcFederationWorkspace.cpp utility/SiteReferenceFrame.cpp)
 target_compile_features(VulkanSceneRenderer_ifc_federation PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_ifc_federation PUBLIC VulkanSceneRenderer_fingerprint
     PRIVATE nlohmann_json::nlohmann_json)

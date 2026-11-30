@@ -141,15 +141,26 @@ std::optional<double> sourceMetres(const IfcFederationSource& source) {
 
 bool canApplyMap(const IfcFederationSource& source, std::optional<double> usedMetres) {
   const auto authored = sourceMetres(source);
-  return !source.coordinateReference.empty() && authored && usedMetres &&
-         *authored == *usedMetres && rigid(source.commonFromProjectMetres);
+  const auto& map = source.commonFromProjectMetres;
+  return !source.horizontalReference.empty() && source.mapMetresPerUnit &&
+         finitePositive(*source.mapMetresPerUnit) && authored && usedMetres &&
+         *authored == *usedMetres && rigid(map) &&
+         glm::length(glm::dvec3(map[1]) - glm::dvec3(0.0, 1.0, 0.0)) <= 1e-8;
 }
 
 // Subtract survey origins in double precision before rotating the difference.
-glm::dmat4 withinCommonFrame(const glm::dmat4& anchor, const glm::dmat4& source) {
-  const glm::dmat3 fromCommon = glm::transpose(glm::dmat3(anchor));
-  glm::dmat4 fromSource(fromCommon * glm::dmat3(source));
-  fromSource[3] = glm::dvec4(fromCommon * glm::dvec3(source[3] - anchor[3]), 1.0);
+glm::dmat4 withinCommonFrame(const glm::dmat4& anchor, const glm::dmat4& source, bool alignHeight) {
+  const auto yaw = [](const glm::dmat4& map) {
+    const glm::dvec3 x = glm::normalize(glm::dvec3(map[0].x, 0.0, map[0].z));
+    const glm::dvec3 up(0.0, 1.0, 0.0);
+    return glm::dmat3(x, up, glm::cross(x, up));
+  };
+  const glm::dmat3 fromCommon = glm::transpose(yaw(anchor));
+  glm::dmat4 fromSource(fromCommon * yaw(source));
+  const glm::dvec3 mapDelta(source[3].x - anchor[3].x,
+                           alignHeight ? source[3].y - anchor[3].y : 0.0,
+                           source[3].z - anchor[3].z);
+  fromSource[3] = glm::dvec4(fromCommon * mapDelta, 1.0);
   return fromSource;
 }
 
@@ -165,6 +176,9 @@ IfcFederationSourceReceipt alignmentReceipt(const IfcFederationInput& input,
   receipt.path = source.path;
   receipt.fingerprint = source.fingerprint;
   receipt.coordinateReference = source.coordinateReference;
+  receipt.horizontalReference = source.horizontalReference;
+  receipt.verticalReference = source.verticalReference;
+  receipt.mapMetresPerUnit = source.mapMetresPerUnit;
   receipt.diagnostic = source.diagnostic;
   receipt.productCount = source.model.semanticProducts.size();
   receipt.meshCount = source.model.meshRanges.size();
@@ -187,6 +201,12 @@ IfcFederationSourceReceipt alignmentReceipt(const IfcFederationInput& input,
   if (!source.authoredPlacementsComplete)
     return receipt;
 
+  const bool sharedHorizontal = anchor.source && anchorReceipt && anchorReceipt->federationFromProjectMetres &&
+      anchorReceipt->horizontalReference == receipt.horizontalReference &&
+      canApplyMap(*anchor.source, anchorReceipt->metresPerSourceUnit) &&
+      canApplyMap(source, receipt.metresPerSourceUnit);
+  const bool sharedVertical = sharedHorizontal && !receipt.verticalReference.empty() &&
+      anchorReceipt->verticalReference == receipt.verticalReference;
   if (input.federationFromProjectMetres) {
     if (rigid(*input.federationFromProjectMetres))
       receipt.federationFromProjectMetres = input.federationFromProjectMetres;
@@ -194,14 +214,16 @@ IfcFederationSourceReceipt alignmentReceipt(const IfcFederationInput& input,
       appendDiagnostic(receipt.diagnostic, "The IFC source alignment must be a finite rigid transform.");
   } else if (!anchorReceipt) {
     receipt.federationFromProjectMetres = glm::dmat4(1.0);
-  } else if (anchor.source && anchorReceipt->federationFromProjectMetres &&
-             anchorReceipt->coordinateReference == receipt.coordinateReference &&
-             canApplyMap(*anchor.source, anchorReceipt->metresPerSourceUnit) &&
-             canApplyMap(source, receipt.metresPerSourceUnit)) {
+  } else if (sharedHorizontal) {
     const auto fromProject = *anchorReceipt->federationFromProjectMetres *
-        withinCommonFrame(anchor.source->commonFromProjectMetres, source.commonFromProjectMetres);
+        withinCommonFrame(anchor.source->commonFromProjectMetres, source.commonFromProjectMetres, sharedVertical);
     if (rigid(fromProject))
       receipt.federationFromProjectMetres = fromProject;
+  }
+  if (receipt.federationFromProjectMetres && sharedHorizontal && !sharedVertical) {
+    appendDiagnostic(receipt.diagnostic, input.federationFromProjectMetres
+        ? "The supplied alignment was retained. These IFC sources lack a verified common vertical reference."
+        : "The shared horizontal CRS aligned this IFC source. Its engineering height was retained because the vertical reference is missing or differs.");
   }
   if (!receipt.federationFromProjectMetres && !input.federationFromProjectMetres)
     appendDiagnostic(receipt.diagnostic, "Automatic alignment requires a shared IFC coordinate reference. Supply a rigid alignment.");
@@ -497,6 +519,9 @@ IfcFederationSource LoadIfcFederationSource(const std::filesystem::path& path,
     throw std::runtime_error("The native IFC source has no drawable geometry to federate.");
   result.commonFromProjectMetres = evidence.commonFromProjectMeters;
   result.coordinateReference = std::move(evidence.coordinateReference);
+  result.horizontalReference = std::move(evidence.horizontalReference);
+  result.verticalReference = std::move(evidence.verticalReference);
+  result.mapMetresPerUnit = evidence.mapMetresPerUnit;
   if (!evidence.coordinateDiagnostic.empty())
     appendDiagnostic(result.diagnostic, evidence.coordinateDiagnostic);
   if (result.model.importReport.completeness == ImportCompleteness::Partial)

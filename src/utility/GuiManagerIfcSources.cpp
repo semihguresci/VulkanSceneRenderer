@@ -44,14 +44,18 @@ std::optional<std::string> BrowseIfcSource(std::string &errorMessage) {
   return std::nullopt;
 }
 
-bool EditIfcVector(const char *id, std::array<double, 3> &values) {
+constexpr std::array kProjectAxes{"X", "Y", "Z"};
+constexpr std::array kSiteAxes{"East", "North", "Height"};
+constexpr std::array kNorthFirstAxes{"North", "East", "Height"};
+
+bool EditIfcVector(const char *id, std::array<double, 3> &values,
+                   const std::array<const char *, 3> &axes = kProjectAxes) {
   ImGui::PushID(id);
   bool edited{};
   if (ImGui::GetContentRegionAvail().x >= ImGui::GetFontSize() * 24.0f) {
     ImGui::SetNextItemWidth(-1.0f);
     edited = ImGui::InputScalarN("##XYZ", ImGuiDataType_Double, values.data(), 3, nullptr, nullptr, "%.15g");
   } else {
-    constexpr std::array axes{"X", "Y", "Z"};
     for (size_t index = 0; index < axes.size(); ++index) {
       ImGui::SetNextItemWidth(-ImGui::CalcTextSize(axes[index]).x - ImGui::GetStyle().ItemInnerSpacing.x);
       edited |= ImGui::InputDouble(axes[index], &values[index], 0.0, 0.0, "%.15g");
@@ -60,6 +64,33 @@ bool EditIfcVector(const char *id, std::array<double, 3> &values) {
   ImGui::PopID();
   return edited;
 }
+
+bool FiniteSitePoint(const util::SitePoint &point) {
+  return std::ranges::all_of(point, [](double value) { return std::isfinite(value); });
+}
+
+bool HasSiteText(std::string_view text) {
+  return text.find_first_not_of(" \r\t\n") != std::string_view::npos;
+}
+
+void SiteTextInput(const char *label, std::string &value) {
+  ImGui::TextWrapped("%s", label);
+  ImGui::PushID(label);
+  ImGui::SetNextItemWidth(-1.0f);
+  ImGui::InputText("##Value", &value);
+  ImGui::PopID();
+}
+
+void SiteNumberInput(const char *label, double &value) {
+  ImGui::TextWrapped("%s", label);
+  ImGui::PushID(label);
+  ImGui::SetNextItemWidth(-1.0f);
+  ImGui::InputDouble("##Value", &value, 0.0, 0.0, "%.15g");
+  ImGui::PopID();
+}
+
+constexpr std::array kSiteLayerNames{"Terrain", "Imagery", "Survey"};
+constexpr std::array kSiteAxisLabels{"Easting, northing, height", "Northing, easting, height"};
 
 } // namespace
 
@@ -104,11 +135,35 @@ void GuiManager::setIfcSourcesUiState(IfcSourcesUiState state) {
     ifcRelinkPath_.clear();
     ifcRelinkPickerError_.clear();
   }
+  const bool sourceWorkspaceChanged = state.rows.empty() != ifcSourcesUiState_.rows.empty() ||
+      (!state.rows.empty() && state.rows.front().key != ifcSourcesUiState_.rows.front().key);
+  const auto &oldSite = ifcSourcesUiState_.site;
+  const bool siteWorkspaceChanged = sourceWorkspaceChanged || state.site.has_value() != oldSite.has_value() ||
+      (!state.workspacePath.empty() && !ifcSourcesUiState_.workspacePath.empty() &&
+       state.workspacePath != ifcSourcesUiState_.workspacePath);
+  const bool frameChanged = state.site && oldSite && state.site->frame != oldSite->frame;
+  if (siteWorkspaceChanged || frameChanged) {
+    ifcSiteFrameDraft_ = state.site ? state.site->frame : util::SiteFrame{};
+  }
+  if (siteWorkspaceChanged) {
+    ifcSiteLayerDraft_ = {};
+    ifcSiteLayerPath_.clear();
+    ifcSiteCheckDraft_ = {};
+    ifcSiteCheckLayerKey_.clear();
+    ifcSiteCheckUsePick_ = false;
+  }
+  if (state.site && (siteWorkspaceChanged || frameChanged) && ifcSiteLayerDraft_.horizontalReference.empty())
+    ifcSiteLayerDraft_.horizontalReference = state.site->frame.horizontalReference;
   ifcSourcesUiState_ = std::move(state);
 }
 
 std::optional<IfcSourcesRequest> GuiManager::consumeIfcSourcesRequest() {
   return std::exchange(ifcSourcesRequest_, std::nullopt);
+}
+
+void GuiManager::queueIfcSourcesRequest(IfcSourcesRequest request) {
+  request.documentGeneration = ifcSourcesUiState_.documentGeneration;
+  ifcSourcesRequest_ = std::move(request);
 }
 
 void GuiManager::drawIfcSources(const GuiPanelBounds &workArea) {
@@ -140,10 +195,6 @@ void GuiManager::drawIfcSources(const GuiPanelBounds &workArea) {
   const float width = ImGui::GetContentRegionAvail().x;
   const float right = ImGui::GetCursorScreenPos().x + width;
   const auto &style = ImGui::GetStyle();
-  const auto submit = [&](IfcSourcesRequest request) {
-    request.documentGeneration = state.documentGeneration;
-    ifcSourcesRequest_ = std::move(request);
-  };
   const auto sameLineIfFits = [&](const char *label) {
     if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + ImGui::CalcTextSize(label).x +
         2.0f * style.FramePadding.x <= right)
@@ -157,7 +208,7 @@ void GuiManager::drawIfcSources(const GuiPanelBounds &workArea) {
   if (ImGui::Button("Browse IFC...")) {
     if (auto path = BrowseIfcSource(ifcSourcesPickerError_)) {
       ifcAddPath_ = std::move(*path);
-      submit({.command = IfcSourcesCommand::Add, .path = ifcAddPath_, .visible = true});
+      queueIfcSourcesRequest({.command = IfcSourcesCommand::Add, .path = ifcAddPath_, .visible = true});
     }
   }
   sameLineIfFits("Add IFC");
@@ -166,7 +217,7 @@ void GuiManager::drawIfcSources(const GuiPanelBounds &workArea) {
   ImGui::EndDisabled();
   if ((addClicked || addByPath) && !ifcAddPath_.empty()) {
     if (HasSourceExtension(ifcAddPath_, ".ifc")) {
-      submit({.command = IfcSourcesCommand::Add, .path = ifcAddPath_, .visible = true});
+      queueIfcSourcesRequest({.command = IfcSourcesCommand::Add, .path = ifcAddPath_, .visible = true});
       ifcSourcesPickerError_.clear();
     } else {
       ifcSourcesPickerError_ = "Choose an IFC (.ifc) file.";
@@ -179,10 +230,10 @@ void GuiManager::drawIfcSources(const GuiPanelBounds &workArea) {
     ImGui::TextWrapped("%s", state.diagnostic.c_str());
     if (state.diagnosticIsError) ImGui::PopStyleColor();
   }
-  if (state.busy && ImGui::Button("Cancel")) submit({.command = IfcSourcesCommand::Cancel});
+  if (state.busy && ImGui::Button("Cancel")) queueIfcSourcesRequest({.command = IfcSourcesCommand::Cancel});
 
   if (state.rows.empty()) {
-    ImGui::TextWrapped("Add an IFC source or open a federation workspace.");
+    ImGui::TextWrapped(state.site ? "Add an IFC source to this site workspace." : "Add an IFC source or open a federation workspace.");
   } else {
     const bool showStatus = width >= ImGui::GetFontSize() * 21.0f;
     const auto rowCount = std::min(state.rows.size() + 1, size_t{7});
@@ -207,7 +258,7 @@ void GuiManager::drawIfcSources(const GuiPanelBounds &workArea) {
           bool visible = source.visible;
           ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
           if (ImGui::Checkbox("##IfcSourceVisible", &visible))
-            submit({.command = IfcSourcesCommand::SetVisibility, .sourceKey = source.key, .visible = visible});
+            queueIfcSourcesRequest({.command = IfcSourcesCommand::SetVisibility, .sourceKey = source.key, .visible = visible});
           ImGui::EndDisabled();
           ImGui::SetItemTooltip("Show %s", label.c_str());
           ImGui::TableNextColumn();
@@ -249,9 +300,9 @@ void GuiManager::drawIfcSources(const GuiPanelBounds &workArea) {
     const bool renameClicked = ImGui::Button("Rename");
     ImGui::EndDisabled();
     if (canRename && (renameClicked || renameByEnter))
-      submit({.command = IfcSourcesCommand::Rename, .sourceKey = source.key, .name = ifcSourceName_});
+      queueIfcSourcesRequest({.command = IfcSourcesCommand::Rename, .sourceKey = source.key, .name = ifcSourceName_});
     sameLineIfFits("Reload source");
-    if (ImGui::Button("Reload source")) submit({.command = IfcSourcesCommand::Reload, .sourceKey = source.key});
+    if (ImGui::Button("Reload source")) queueIfcSourcesRequest({.command = IfcSourcesCommand::Reload, .sourceKey = source.key});
     if (ImGui::TreeNode("Relink source...")) {
       ImGui::SetNextItemWidth(-1.0f);
       const bool relinkByEnter = ImGui::InputTextWithHint("##IfcRelinkPath", "Replacement IFC file path",
@@ -266,7 +317,7 @@ void GuiManager::drawIfcSources(const GuiPanelBounds &workArea) {
       const bool relinkClicked = ImGui::Button("Relink source");
       ImGui::EndDisabled();
       if (canRelink && (relinkClicked || relinkByEnter))
-        submit({.command = IfcSourcesCommand::Reload, .sourceKey = source.key, .path = ifcRelinkPath_});
+        queueIfcSourcesRequest({.command = IfcSourcesCommand::Reload, .sourceKey = source.key, .path = ifcRelinkPath_});
       if (!ifcRelinkPickerError_.empty()) {
         ImGui::TextWrapped("%s", ifcRelinkPickerError_.c_str());
       } else if (!ifcRelinkPath_.empty() && !canRelink) {
@@ -283,6 +334,12 @@ void GuiManager::drawIfcSources(const GuiPanelBounds &workArea) {
       else
         ImGui::TextWrapped("Source length units are unavailable. Declare metres per source unit to place this model.");
       ImGui::TextWrapped("%s", source.coordinateEvidence.empty() ? "Coordinate evidence unavailable" : source.coordinateEvidence.c_str());
+      if (!source.horizontalReference.empty())
+        ImGui::TextWrapped("Map CRS: %s", source.horizontalReference.c_str());
+      if (!source.horizontalReference.empty() || !source.verticalReference.empty())
+        ImGui::TextWrapped("Map height reference: %s", source.verticalReference.empty() ? "Unknown" : source.verticalReference.c_str());
+      if (source.mapMetresPerUnit)
+        ImGui::TextWrapped("Map units: %.12g metres per unit", *source.mapMetresPerUnit);
 
       ImGui::BeginDisabled(state.busy || source.busy || ifcSourcesRequest_.has_value());
       ImGui::Checkbox("Declare source units", &ifcDeclareUnits_);
@@ -312,7 +369,7 @@ void GuiManager::drawIfcSources(const GuiPanelBounds &workArea) {
           placement = glm::mat4_cast(glm::dquat(glm::radians(rotation)));
         }
         placement[3] = {ifcTranslationMetres_[0], ifcTranslationMetres_[1], ifcTranslationMetres_[2], 1.0};
-        submit({.command = IfcSourcesCommand::ApplyPlacement, .sourceKey = source.key,
+        queueIfcSourcesRequest({.command = IfcSourcesCommand::ApplyPlacement, .sourceKey = source.key,
                 .projectFromSourceMetres = placement,
                 .declaredMetresPerSourceUnit = ifcDeclareUnits_ ? std::optional{ifcMetresPerSourceUnit_} : std::nullopt});
       }
@@ -322,26 +379,256 @@ void GuiManager::drawIfcSources(const GuiPanelBounds &workArea) {
     }
   }
 
+  drawIfcSiteFrame();
+
   if (ImGui::CollapsingHeader("Federation workspace", ImGuiTreeNodeFlags_DefaultOpen)) {
     ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
     ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputTextWithHint("##IfcWorkspacePath", "Workspace path (.vsrfederation)", &ifcWorkspacePath_);
     const bool validPath = HasSourceExtension(ifcWorkspacePath_, kIfcWorkspaceExtension);
     ImGui::BeginDisabled(!validPath);
-    if (ImGui::Button("Open workspace")) submit({.command = IfcSourcesCommand::Open, .path = ifcWorkspacePath_});
+    if (ImGui::Button("Open workspace")) queueIfcSourcesRequest({.command = IfcSourcesCommand::Open, .path = ifcWorkspacePath_});
     sameLineIfFits("Save workspace");
-    ImGui::BeginDisabled(state.rows.empty());
-    if (ImGui::Button("Save workspace")) submit({.command = IfcSourcesCommand::Save, .path = ifcWorkspacePath_});
+    ImGui::BeginDisabled(state.rows.empty() && !state.site);
+    if (ImGui::Button("Save workspace")) queueIfcSourcesRequest({.command = IfcSourcesCommand::Save, .path = ifcWorkspacePath_});
     ImGui::EndDisabled();
     ImGui::EndDisabled();
-    if (!state.rows.empty() || !state.workspacePath.empty()) {
+    if (!state.rows.empty() || state.site || !state.workspacePath.empty()) {
       sameLineIfFits("Close workspace");
-      if (ImGui::Button("Close workspace")) submit({.command = IfcSourcesCommand::Close});
+      if (ImGui::Button("Close workspace")) queueIfcSourcesRequest({.command = IfcSourcesCommand::Close});
     }
     ImGui::EndDisabled();
     if (!validPath) ImGui::TextWrapped("Enter a .vsrfederation path.");
   }
   ImGui::End();
+}
+
+void GuiManager::drawIfcSiteFrame() {
+  if (!ImGui::CollapsingHeader("Site frame")) return;
+
+  const auto &state = ifcSourcesUiState_;
+  if (state.site) {
+    const auto &frame = state.site->frame;
+    ImGui::TextWrapped("Projected CRS: %s", frame.horizontalReference.c_str());
+    ImGui::TextWrapped("Vertical reference: %s", frame.verticalReference.empty() ? "Unknown" : frame.verticalReference.c_str());
+    ImGui::TextWrapped("Origin (m): E %.12g, N %.12g, H %.12g",
+        frame.originMetres[0], frame.originMetres[1], frame.originMetres[2]);
+    ImGui::TextWrapped("Project +X: %.12g degrees from east toward north", frame.projectXAngleDegrees);
+  }
+  if (ImGui::TreeNodeEx("Frame definition", state.site ? 0 : ImGuiTreeNodeFlags_DefaultOpen)) {
+    ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
+    auto &draft = ifcSiteFrameDraft_;
+    SiteTextInput("Projected horizontal CRS", draft.horizontalReference);
+    SiteTextInput("Vertical reference (empty if unknown)", draft.verticalReference);
+    ImGui::TextWrapped("Site origin East, North, Height (m)");
+    EditIfcVector("Site origin", draft.originMetres, kSiteAxes);
+    SiteNumberInput("Project +X angle (degrees)", draft.projectXAngleDegrees);
+    ImGui::SetItemTooltip("Positive angles turn from easting toward northing. Project coordinates use +Y up.");
+    const bool valid = HasSiteText(draft.horizontalReference) && FiniteSitePoint(draft.originMetres) &&
+        std::isfinite(draft.projectXAngleDegrees);
+    ImGui::BeginDisabled(!valid);
+    if (ImGui::Button("Apply site frame"))
+      queueIfcSourcesRequest({.command = IfcSourcesCommand::SetSiteFrame, .siteFrame = draft});
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    ImGui::TreePop();
+  }
+
+  if (!state.site) return;
+  if (ImGui::TreeNode("Layer references")) {
+    drawIfcSiteLayers(*state.site);
+    ImGui::TreePop();
+  }
+  if (ImGui::TreeNode("Control checks")) {
+    drawIfcSiteChecks(*state.site);
+    ImGui::TreePop();
+  }
+}
+
+void GuiManager::drawIfcSiteLayers(const util::SiteWorkspace &site) {
+  const auto &state = ifcSourcesUiState_;
+  ImGui::TextWrapped("Register local terrain, imagery, or survey files in the site's projected CRS. "
+                     "Reproject data in another CRS before registering it.");
+  for (size_t index = 0; index < site.layers.size(); ++index) {
+    const auto &layer = site.layers[index];
+    ImGui::PushID(layer.key.c_str());
+    std::string label = layer.name.empty() ? util::pathToUtf8(layer.path.filename()) : layer.name;
+    if (label.empty()) label = layer.key;
+    const bool open = ImGui::TreeNodeEx("LayerReference", 0, "%s", label.c_str());
+    if (open) {
+      ImGui::TextWrapped("%s", util::pathToUtf8(layer.path).c_str());
+      if (index < state.siteLayerDiagnostics.size() && !state.siteLayerDiagnostics[index].empty())
+        ImGui::TextWrapped("%s", state.siteLayerDiagnostics[index].c_str());
+      ImGui::TextWrapped("%s: %s", kSiteLayerNames[static_cast<size_t>(layer.kind)], layer.horizontalReference.c_str());
+      ImGui::TextWrapped("Axis order: %s", kSiteAxisLabels[static_cast<size_t>(layer.axisOrder)]);
+      ImGui::TextWrapped("Scale: %.12g metres per unit", layer.metresPerUnit);
+      ImGui::TextWrapped("Vertical reference: %s", layer.verticalReference.empty() ? "Unknown" : layer.verticalReference.c_str());
+      if (layer.heightConversion)
+        ImGui::TextWrapped("Height offset to site: %+.12g m (%s)",
+            layer.heightConversion->offsetMetres, layer.heightConversion->method.c_str());
+      if (!layer.fingerprint.digest.empty() && ImGui::TreeNode("Source fingerprint and placement")) {
+        ImGui::TextWrapped("SHA-256: %s", layer.fingerprint.digest.c_str());
+        ImGui::TextWrapped("Transform from layer coordinates to project XYZ (m)");
+        const auto &matrix = layer.projectFromSource;
+        for (size_t row = 0; row < 3; ++row)
+          ImGui::TextWrapped("%s: %.12g, %.12g, %.12g, %.12g", kProjectAxes[row],
+              matrix[row], matrix[4 + row], matrix[8 + row], matrix[12 + row]);
+        ImGui::TreePop();
+      }
+      ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
+      if (ImGui::SmallButton("Remove layer"))
+        queueIfcSourcesRequest({.command = IfcSourcesCommand::RemoveSiteLayer, .sourceKey = layer.key});
+      ImGui::EndDisabled();
+      ImGui::TreePop();
+    }
+    ImGui::PopID();
+  }
+
+  if (site.layers.size() >= util::kMaxSiteLayers || !ImGui::TreeNodeEx("Register layer", site.layers.empty() ? ImGuiTreeNodeFlags_DefaultOpen : 0))
+    return;
+  ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
+  auto &draft = ifcSiteLayerDraft_;
+  SiteTextInput("Local file path", ifcSiteLayerPath_);
+  SiteTextInput("Layer name (optional)", draft.name);
+  ImGui::TextUnformatted("Layer kind");
+  int kind = static_cast<int>(draft.kind);
+  ImGui::SetNextItemWidth(-1.0f);
+  if (ImGui::Combo("##LayerKind", &kind, kSiteLayerNames.data(), static_cast<int>(kSiteLayerNames.size())))
+    draft.kind = static_cast<util::SiteLayerKind>(kind);
+  SiteTextInput("Layer horizontal CRS", draft.horizontalReference);
+  SiteTextInput("Layer vertical reference (empty if unknown)", draft.verticalReference);
+  ImGui::TextUnformatted("Source coordinate order");
+  int axisOrder = static_cast<int>(draft.axisOrder);
+  ImGui::SetNextItemWidth(-1.0f);
+  if (ImGui::Combo("##AxisOrder", &axisOrder, kSiteAxisLabels.data(), static_cast<int>(kSiteAxisLabels.size())))
+    draft.axisOrder = static_cast<util::SiteAxisOrder>(axisOrder);
+  SiteNumberInput("Metres per layer unit", draft.metresPerUnit);
+
+  const bool knownVerticalReferences = HasSiteText(site.frame.verticalReference) && HasSiteText(draft.verticalReference);
+  const bool compatibleHeight = util::CompatibleSiteHeights(site.frame.verticalReference, draft.verticalReference);
+  const bool canConvertHeight = knownVerticalReferences && !compatibleHeight;
+  if (canConvertHeight) {
+    bool convert = draft.heightConversion.has_value();
+    if (ImGui::Checkbox("Document a height offset", &convert)) {
+      if (convert) draft.heightConversion.emplace();
+      else draft.heightConversion.reset();
+    }
+    if (auto &conversion = draft.heightConversion) {
+      SiteNumberInput("Add to layer height (m)", conversion->offsetMetres);
+      SiteTextInput("Offset method or evidence", conversion->method);
+    }
+  }
+  if (!compatibleHeight && !(canConvertHeight && draft.heightConversion))
+    ImGui::TextWrapped("Height comparisons are unavailable with these references.");
+
+  const bool matchingCrs = HasSiteText(draft.horizontalReference) &&
+      util::NormalizeSiteReference(draft.horizontalReference) == util::NormalizeSiteReference(site.frame.horizontalReference);
+  if (HasSiteText(draft.horizontalReference) && !matchingCrs)
+    ImGui::TextWrapped("Use a file in the site CRS or reproject it first.");
+  const bool validConversion = !canConvertHeight || !draft.heightConversion ||
+      (std::isfinite(draft.heightConversion->offsetMetres) && HasSiteText(draft.heightConversion->method));
+  const bool canRegister = matchingCrs && HasSiteText(ifcSiteLayerPath_) &&
+      draft.metresPerUnit > 0.0 && std::isfinite(draft.metresPerUnit) && validConversion;
+  ImGui::BeginDisabled(!canRegister);
+  if (ImGui::Button("Register layer")) {
+    auto layer = draft;
+    if (!canConvertHeight) layer.heightConversion.reset();
+    queueIfcSourcesRequest({.command = IfcSourcesCommand::AddSiteLayer, .path = ifcSiteLayerPath_, .siteLayer = std::move(layer)});
+  }
+  ImGui::EndDisabled();
+  ImGui::EndDisabled();
+  ImGui::TreePop();
+}
+
+void GuiManager::drawIfcSiteChecks(const util::SiteWorkspace &site) {
+  const auto &state = ifcSourcesUiState_;
+  for (size_t index = 0; index < site.checks.size(); ++index) {
+    const auto &check = site.checks[index];
+    ImGui::PushID(static_cast<int>(index));
+    if (ImGui::TreeNodeEx("SavedControlCheck", 0, "%s", check.name.c_str())) {
+      const auto layer = std::ranges::find(site.layers, check.layerKey, &util::SiteLayer::key);
+      if (layer != site.layers.end())
+        ImGui::TextWrapped("Layer: %s", layer->name.c_str());
+      if (index < state.siteCheckResiduals.size() && state.siteCheckResiduals[index]) {
+        const auto &residual = *state.siteCheckResiduals[index];
+        ImGui::TextWrapped("Horizontal residual: %.9g m", residual.horizontalMetres);
+        ImGui::TextWrapped("Layer minus project: E %+.9g m, N %+.9g m",
+            residual.deltaEastMetres, residual.deltaNorthMetres);
+        if (residual.verticalMetres)
+          ImGui::TextWrapped("Vertical residual (layer minus project): %+.9g m", *residual.verticalMetres);
+        else
+          ImGui::TextWrapped("Vertical residual unavailable. %s", residual.verticalDiagnostic.c_str());
+      } else {
+        ImGui::TextWrapped("Stale control check. Its layer or IFC witness could not be verified.");
+      }
+      ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
+      if (ImGui::SmallButton("Remove control check"))
+        queueIfcSourcesRequest({.command = IfcSourcesCommand::RemoveSiteCheck, .siteCheckIndex = index});
+      ImGui::EndDisabled();
+      ImGui::TreePop();
+    }
+    ImGui::PopID();
+  }
+
+  if (site.layers.empty()) {
+    ImGui::TextWrapped("Register a layer to compare a project point with a surveyed point.");
+    return;
+  }
+  if (site.checks.size() >= util::kMaxSiteChecks || !ImGui::TreeNodeEx("New control check", site.checks.empty() ? ImGuiTreeNodeFlags_DefaultOpen : 0))
+    return;
+  ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
+  auto layer = std::ranges::find(site.layers, ifcSiteCheckLayerKey_, &util::SiteLayer::key);
+  if (layer == site.layers.end()) {
+    layer = site.layers.begin();
+    ifcSiteCheckLayerKey_ = layer->key;
+  }
+  ImGui::TextUnformatted("Source layer");
+  ImGui::SetNextItemWidth(-1.0f);
+  if (ImGui::BeginCombo("##CheckLayer", layer->name.c_str())) {
+    for (auto entry = site.layers.begin(); entry != site.layers.end(); ++entry) {
+      ImGui::PushID(entry->key.c_str());
+      if (ImGui::Selectable(entry->name.c_str(), entry == layer)) {
+        layer = entry;
+        ifcSiteCheckLayerKey_ = entry->key;
+      }
+      ImGui::PopID();
+    }
+    ImGui::EndCombo();
+  }
+  const auto layerIndex = static_cast<size_t>(layer - site.layers.begin());
+  const bool usableLayer = layerIndex >= state.siteLayerDiagnostics.size() || state.siteLayerDiagnostics[layerIndex].empty();
+  if (!usableLayer) ImGui::TextWrapped("%s", state.siteLayerDiagnostics[layerIndex].c_str());
+
+  auto &draft = ifcSiteCheckDraft_;
+  SiteTextInput("Control check name", draft.name);
+  ImGui::BeginDisabled(!state.pickedProjectMetres && !ifcSiteCheckUsePick_);
+  ImGui::Checkbox("Use BIM pick", &ifcSiteCheckUsePick_);
+  ImGui::EndDisabled();
+  if (ifcSiteCheckUsePick_ && !state.pickedProjectMetres)
+    ImGui::TextWrapped("Pick an IFC point in the viewport.");
+  const auto &project = ifcSiteCheckUsePick_ && state.pickedProjectMetres ? *state.pickedProjectMetres : draft.projectMetres;
+  if (ifcSiteCheckUsePick_) {
+    if (state.pickedProjectMetres)
+      ImGui::TextWrapped("Picked project XYZ (m): %.12g, %.12g, %.12g", project[0], project[1], project[2]);
+  } else {
+    ImGui::TextUnformatted("Project XYZ (m, +Y up)");
+    EditIfcVector("Project check point", draft.projectMetres);
+  }
+  ImGui::TextWrapped("Observation in layer units (%s)", kSiteAxisLabels[static_cast<size_t>(layer->axisOrder)]);
+  EditIfcVector("Layer check point", draft.layerCoordinates,
+      layer->axisOrder == util::SiteAxisOrder::EastingNorthingHeight ? kSiteAxes : kNorthFirstAxes);
+  const bool valid = usableLayer && HasSiteText(draft.name) && FiniteSitePoint(project) && FiniteSitePoint(draft.layerCoordinates) &&
+      (!ifcSiteCheckUsePick_ || state.pickedProjectMetres.has_value());
+  ImGui::BeginDisabled(!valid);
+  if (ImGui::Button("Save control check")) {
+    auto check = draft;
+    check.projectMetres = project;
+    check.layerKey = layer->key;
+    queueIfcSourcesRequest({.command = IfcSourcesCommand::SaveSiteCheck, .siteCheck = std::move(check), .useSitePick = ifcSiteCheckUsePick_});
+  }
+  ImGui::EndDisabled();
+  ImGui::EndDisabled();
+  ImGui::TreePop();
 }
 
 } // namespace container::ui

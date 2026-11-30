@@ -2,6 +2,7 @@
 
 #include "Container/app/AppConfig.h"
 #include "Container/geometry/IfcFederation.h"
+#include "Container/renderer/bim/BimGeoreferenceTransform.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/lighting/DdgiManager.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <format>
 #include <future>
 #include <random>
@@ -43,11 +45,13 @@ struct FederationDocument {
     std::string diagnostic;
   };
   std::vector<SourceState> states;
+  std::vector<std::string> siteLayerDiagnostics;
 };
 
 struct PreparedFederation {
   FederationDocument document;
   std::optional<BimManager::PreparedScene> scene;
+  bool replaceGeometry{true};
 };
 
 fs::path AbsoluteIfcPath(std::string_view text) {
@@ -74,11 +78,101 @@ std::optional<glm::dmat4> ReadMatrix(const util::IfcFederationSource& source) {
   return glm::make_mat4(source.projectFromSourceMeters->data());
 }
 
+util::SitePoint SitePointFrom(glm::dvec3 point) {
+  return {point.x, point.y, point.z};
+}
+
+glm::dvec3 SitePointTo(const util::SitePoint& point) {
+  return {point[0], point[1], point[2]};
+}
+
+bool UsesAuthoredIfcUnits(const util::IfcFederationSource& saved, const ifc::IfcFederationSource& source) {
+  return saved.metresPerSourceUnit && source.model.semanticUnitContext &&
+         saved.metresPerSourceUnit == source.model.semanticUnitContext->sourceMetersPerUnit;
+}
+
+std::optional<util::SiteFrame> SiteFrameFromAnchor(const FederationDocument& document) {
+  if (document.states.empty() || !document.states.front().placed) return std::nullopt;
+  const auto& anchor = *document.states.front().retained;
+  const auto& saved = document.workspace.sources.front();
+  const auto placed = ReadMatrix(saved);
+  if (!placed || anchor.horizontalReference.empty() || !anchor.mapMetresPerUnit ||
+      !UsesAuthoredIfcUnits(saved, anchor)) return std::nullopt;
+  // The verified IFC map is right-handed and Y-up here. Remove the IFC's
+  // workspace placement before expressing the workspace origin in ENH.
+  const glm::dmat4 mapFromProject = anchor.commonFromProjectMetres * glm::inverse(*placed);
+  constexpr double tolerance = 1e-8;
+  if (glm::length(glm::dvec3(mapFromProject[1]) - glm::dvec3(0, 1, 0)) > tolerance)
+    return std::nullopt;
+  const auto origin = mapFromProject[3];
+  const auto angle = glm::degrees(std::atan2(-mapFromProject[0].z, mapFromProject[0].x));
+  if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z) ||
+      !std::isfinite(angle)) return std::nullopt;
+  return util::SiteFrame{anchor.horizontalReference, anchor.verticalReference,
+                         {origin.x, -origin.z, origin.y}, angle};
+}
+
 size_t SourcePosition(const FederationDocument& document, std::string_view key) {
   const auto& sources = document.workspace.sources;
   const auto found = std::ranges::find(sources, key, &util::IfcFederationSource::key);
   if (found == sources.end()) throw std::runtime_error("The IFC source is no longer in this workspace.");
   return static_cast<size_t>(found - sources.begin());
+}
+
+size_t SiteLayerPosition(const util::SiteWorkspace& site, std::string_view key) {
+  const auto found = std::ranges::find(site.layers, key, &util::SiteLayer::key);
+  if (found == site.layers.end()) throw std::runtime_error("The site layer is no longer registered.");
+  return static_cast<size_t>(found - site.layers.begin());
+}
+
+bool HasVerifiedIfcSiteHeight(const FederationDocument& document, size_t index) {
+  const auto& source = document.workspace.sources[index];
+  const auto& state = document.states[index];
+  if (!document.workspace.site || !state.placed || !state.retained || !source.projectFromSourceMeters)
+    return false;
+  const auto& frame = document.workspace.site->frame;
+  if (!util::CompatibleSiteHeights(frame.verticalReference, source.verticalReference) ||
+      state.retained->horizontalReference.empty() || !UsesAuthoredIfcUnits(source, *state.retained)) return false;
+  const glm::dmat4 placed = *ReadMatrix(source);
+  if (glm::length(glm::dvec3(placed[1]) - glm::dvec3(0, 1, 0)) > 1e-8) return false;
+  const double siteHeight = frame.originMetres[2] + placed[3].y;
+  return std::abs(siteHeight - state.retained->commonFromProjectMetres[3].y) <= 1e-6;
+}
+
+std::optional<util::SiteResidual> SiteCheckResidual(const FederationDocument& document,
+                                                    const util::SiteCheckPoint& check) {
+  const auto& site = *document.workspace.site;
+  const auto layerIndex = SiteLayerPosition(site, check.layerKey);
+  const auto& layer = site.layers[layerIndex];
+  if (layer.fingerprint != check.layerFingerprint || !document.siteLayerDiagnostics[layerIndex].empty())
+    return std::nullopt;
+  std::string_view reference = site.frame.verticalReference;
+  if (!check.ifcSourceKey.empty()) {
+    const auto& sources = document.workspace.sources;
+    const auto source = std::ranges::find(sources, check.ifcSourceKey, &util::IfcFederationSource::key);
+    if (source == sources.end() || !check.ifcFingerprint || source->fingerprint != *check.ifcFingerprint ||
+        source->projectFromSourceMeters != check.ifcProjectFromSourceMetres)
+      return std::nullopt;
+    const auto index = static_cast<size_t>(source - sources.begin());
+    if (!document.states[index].placed) return std::nullopt;
+    if (!HasVerifiedIfcSiteHeight(document, index)) reference = {};
+  }
+  return util::CompareSitePoint(site.frame, layer, check.projectMetres, check.layerCoordinates, reference);
+}
+
+void InspectSiteLayers(FederationDocument& document, std::stop_token stop) {
+  document.siteLayerDiagnostics.clear();
+  if (!document.workspace.site) return;
+  for (const auto& layer : document.workspace.site->layers) {
+    auto& diagnostic = document.siteLayerDiagnostics.emplace_back();
+    try {
+      if (util::FingerprintFileContent(layer.path, stop) != layer.fingerprint)
+        diagnostic = "The file differs from the registered revision.";
+    } catch (const std::exception& error) {
+      if (stop.stop_requested()) throw;
+      diagnostic = error.what();
+    }
+  }
 }
 
 std::string_view CoordinateLabel(Coordinates evidence) {
@@ -117,7 +211,28 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
         document.states[index].diagnostic = error.what();
       }
     }
+    InspectSiteLayers(document, stop);
     break;
+  case Command::AddSiteLayer: {
+    if (!request.siteLayer || !document.workspace.site)
+      throw std::runtime_error("Set the site frame before registering a layer.");
+    if (document.workspace.site->layers.size() >= util::kMaxSiteLayers)
+      throw std::runtime_error("The workspace has reached its site layer limit.");
+    auto layer = *request.siteLayer;
+    if (!request.path.empty()) layer.path = util::pathFromUtf8(request.path);
+    if (layer.path.empty()) throw std::runtime_error("Choose a local site layer file.");
+    layer.path = fs::absolute(layer.path).lexically_normal();
+    layer.key = NewWorkspaceKey();
+    if (layer.name.empty()) layer.name = util::pathToUtf8(layer.path.stem());
+    layer.horizontalReference = util::NormalizeSiteReference(layer.horizontalReference);
+    layer.verticalReference = util::NormalizeSiteReference(layer.verticalReference);
+    layer.projectFromSource = util::BuildSiteLayerTransform(document.workspace.site->frame, layer);
+    layer.fingerprint = util::FingerprintFileContent(layer.path, stop);
+    document.workspace.site->layers.push_back(std::move(layer));
+    document.siteLayerDiagnostics.emplace_back();
+    util::ValidateIfcFederationWorkspace(document.workspace);
+    return {.document = std::move(document), .replaceGeometry = false};
+  }
   case Command::Add: {
     if (sources.size() >= util::kMaxIfcFederationSources)
       throw std::runtime_error("The IFC workspace has reached its source limit.");
@@ -185,6 +300,9 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
       source.metresPerSourceUnit = receipt.metresPerSourceUnit;
       source.unitEvidence = source.metresPerSourceUnit ? Units::Ifc : Units::Unknown;
     }
+    source.horizontalReference = receipt.horizontalReference;
+    source.verticalReference = receipt.verticalReference;
+    source.mapMetresPerUnit = receipt.mapMetresPerUnit;
     if (state.placed && !source.projectFromSourceMeters) {
       source.projectFromSourceMeters = SaveMatrix(*receipt.federationFromProjectMetres);
       source.coordinateEvidence = receipt.coordinateReference.empty()
@@ -193,6 +311,10 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
     }
     source.evidenceNote = state.diagnostic;
     if (state.placed && source.visible) fingerprints.push_back(source.fingerprint);
+  }
+  if (!document.workspace.site) {
+    if (auto frame = SiteFrameFromAnchor(document))
+      document.workspace.site = util::SiteWorkspace{.frame = std::move(*frame)};
   }
   util::ValidateIfcFederationWorkspace(document.workspace);
   PreparedFederation prepared{std::move(document)};
@@ -256,6 +378,8 @@ struct RendererFrontend::IfcFederationSession {
   std::future<PreparedFederation> pending;
   std::stop_source stop;
   uint64_t generation{};
+  uint64_t siteResidualGeneration{UINT64_MAX};
+  std::vector<std::optional<util::SiteResidual>> siteResiduals;
   Command preparing{};
   std::string affectedSource;
   std::string diagnostic;
@@ -268,6 +392,27 @@ std::string_view RendererFrontend::ifcFederationWorkspaceKey() const noexcept {
 
 bool RendererFrontend::ifcFederationOwnsBimSlot() const noexcept {
   return ifcFederation_ && (!ifcFederationWorkspaceKey().empty() || ifcFederation_->pending.valid());
+}
+
+bool RendererFrontend::readIfcFederationSitePoint(uint32_t objectIndex, glm::dvec3 projectPoint,
+                                                  BimCoordinateReadout& readout) const {
+  if (!ifcFederation_ || !ifcFederation_->active.workspace.site || !subs_.bimManager) return false;
+  const auto& document = ifcFederation_->active;
+  const auto metadata = subs_.bimManager->metadataForObject(objectIndex);
+  if (!metadata) return false;
+  const auto identity = ifc::SplitIfcFederationSourceId(metadata->sourceId);
+  if (!identity) return false;
+  const auto index = SourcePosition(document, identity->sourceKey);
+  const bool picked = selectionNavigationAnchor_.valid && selectionNavigationAnchor_.bimObject == objectIndex;
+  if (picked) projectPoint = glm::dvec3(selectionNavigationAnchor_.point);
+  const auto& frame = document.workspace.site->frame;
+  readout = buildBimCoordinateReadout(projectPoint, {});
+  readout.crsLabel = frame.horizontalReference;
+  readout.siteCoordinatesMetres = SitePointTo(util::SiteCoordinates(frame, SitePointFrom(projectPoint)));
+  readout.siteVerticalReference = document.workspace.sources[index].verticalReference;
+  readout.siteHeightVerified = HasVerifiedIfcSiteHeight(document, index);
+  readout.pickedPoint = picked;
+  return true;
 }
 
 void RendererFrontend::stopIfcFederation() {
@@ -284,6 +429,15 @@ void RendererFrontend::processIfcFederationUi() {
   if (!request && !ifcFederation_) return;
   if (!ifcFederation_) ifcFederation_ = std::make_shared<IfcFederationSession>();
   auto& session = *ifcFederation_;
+  const auto pickedSource = [&]() -> std::optional<size_t> {
+    if (!subs_.bimManager || !selectionNavigationAnchor_.valid ||
+        selectionNavigationAnchor_.bimObject != selectedBimObjectIndex_) return std::nullopt;
+    const auto metadata = subs_.bimManager->metadataForObject(selectedBimObjectIndex_);
+    if (!metadata) return std::nullopt;
+    const auto identity = ifc::SplitIfcFederationSourceId(metadata->sourceId);
+    if (!identity) return std::nullopt;
+    return SourcePosition(session.active, identity->sourceKey);
+  };
 
   const auto install = [&](std::optional<BimManager::PreparedScene>& scene, bool keepView) {
     finishEditGestures();
@@ -349,11 +503,11 @@ void RendererFrontend::processIfcFederationUi() {
       } else {
         auto candidate = session.pending.get();
         const bool opening = session.preparing == Command::Open || ifcFederationWorkspaceKey().empty();
-        if (!opening)
+        if (candidate.replaceGeometry && !opening)
           candidate.document.workspace.selection = CaptureSelection(session.active, subs_.bimManager.get(), selectedBimObjectIndex_);
         const bool entering = ifcFederationWorkspaceKey().empty();
         if (entering) updateReviewRecovery(true);
-        install(candidate.scene, !opening);
+        if (candidate.replaceGeometry) install(candidate.scene, !opening);
         session.active = std::move(candidate.document);
         if (entering) {
           reviewProject_.reset();
@@ -361,10 +515,11 @@ void RendererFrontend::processIfcFederationUi() {
           restoreConstructionSchedule(std::nullopt);
         }
         ++session.generation;
-        if (subs_.bimManager) {
+        if (candidate.replaceGeometry && subs_.bimManager) {
           if (const auto object = ResolveSelection(session.active, *subs_.bimManager)) selectBimObject(*object);
         }
-        session.diagnostic = session.preparing == Command::Reload ? "Reloaded IFC source." : "Updated IFC workspace.";
+        session.diagnostic = session.preparing == Command::Reload ? "Reloaded IFC source." :
+            session.preparing == Command::AddSiteLayer ? "Registered site layer." : "Updated IFC workspace.";
       }
     }
 
@@ -405,6 +560,81 @@ void RendererFrontend::processIfcFederationUi() {
         session.diagnostic = "Saved IFC workspace.";
         break;
       }
+      case Command::SetSiteFrame: {
+        if (!request->siteFrame) throw std::runtime_error("Enter the site reference and origin.");
+        auto frame = *request->siteFrame;
+        frame.horizontalReference = util::NormalizeSiteReference(frame.horizontalReference);
+        frame.verticalReference = util::NormalizeSiteReference(frame.verticalReference);
+        auto proposed = session.active.workspace;
+        const bool entering = proposed.key.empty();
+        if (entering) proposed.key = NewWorkspaceKey();
+        if (!proposed.site) proposed.site.emplace();
+        proposed.site->frame = std::move(frame);
+        for (auto& layer : proposed.site->layers)
+          layer.projectFromSource = util::BuildSiteLayerTransform(proposed.site->frame, layer);
+        util::ValidateIfcFederationWorkspace(proposed);
+        if (entering) {
+          updateReviewRecovery(true);
+          std::optional<BimManager::PreparedScene> empty;
+          install(empty, false);
+          reviewProject_.reset();
+          reviewInspection_.reset();
+          restoreConstructionSchedule(std::nullopt);
+        }
+        session.active.workspace = std::move(proposed);
+        ++session.generation;
+        session.diagnostic = "Applied site frame.";
+        break;
+      }
+      case Command::SaveSiteCheck: {
+        if (!request->siteCheck || !session.active.workspace.site)
+          throw std::runtime_error("Enter a design point and a registered layer observation for the control check.");
+        auto proposed = session.active.workspace;
+        auto check = *request->siteCheck;
+        const auto layerIndex = SiteLayerPosition(*proposed.site, check.layerKey);
+        if (!session.active.siteLayerDiagnostics[layerIndex].empty())
+          throw std::runtime_error("The registered site layer's original file is unavailable.");
+        check.layerFingerprint = proposed.site->layers[layerIndex].fingerprint;
+        check.ifcSourceKey.clear();
+        check.ifcFingerprint.reset();
+        check.ifcProjectFromSourceMetres.reset();
+        if (request->useSitePick) {
+          const auto picked = pickedSource();
+          if (!picked) throw std::runtime_error("Pick an IFC point in the viewport first.");
+          const auto& source = proposed.sources[*picked];
+          check.ifcSourceKey = source.key;
+          check.ifcFingerprint = source.fingerprint;
+          check.ifcProjectFromSourceMetres = source.projectFromSourceMeters;
+          check.projectMetres = SitePointFrom(glm::dvec3(selectionNavigationAnchor_.point));
+        }
+        proposed.site->checks.push_back(std::move(check));
+        util::ValidateIfcFederationWorkspace(proposed);
+        session.active.workspace = std::move(proposed);
+        ++session.generation;
+        session.diagnostic = "Saved site control check.";
+        break;
+      }
+      case Command::RemoveSiteLayer: {
+        if (!session.active.workspace.site) throw std::runtime_error("Set the site frame first.");
+        auto& site = *session.active.workspace.site;
+        const auto index = SiteLayerPosition(site, request->sourceKey);
+        if (std::ranges::any_of(site.checks, [&](const auto& check) { return check.layerKey == request->sourceKey; }))
+          throw std::runtime_error("Remove the control checks for this site layer first.");
+        site.layers.erase(site.layers.begin() + index);
+        session.active.siteLayerDiagnostics.erase(session.active.siteLayerDiagnostics.begin() + index);
+        ++session.generation;
+        session.diagnostic = "Removed site layer reference.";
+        break;
+      }
+      case Command::RemoveSiteCheck: {
+        if (!session.active.workspace.site || request->siteCheckIndex >= session.active.workspace.site->checks.size())
+          throw std::runtime_error("The site control check is no longer available.");
+        auto& checks = session.active.workspace.site->checks;
+        checks.erase(checks.begin() + request->siteCheckIndex);
+        ++session.generation;
+        session.diagnostic = "Removed site control check.";
+        break;
+      }
       default: {
         session.stop = std::stop_source{};
         session.preparing = request->command;
@@ -427,6 +657,18 @@ void RendererFrontend::processIfcFederationUi() {
   ui::IfcSourcesUiState state{.documentGeneration = session.generation,
       .workspacePath = util::pathToUtf8(session.active.path), .busy = session.pending.valid(),
       .diagnostic = session.diagnostic, .diagnosticIsError = session.error};
+  state.site = session.active.workspace.site;
+  state.siteLayerDiagnostics = session.active.siteLayerDiagnostics;
+  if (state.site) {
+    if (pickedSource()) state.pickedProjectMetres = SitePointFrom(glm::dvec3(selectionNavigationAnchor_.point));
+    if (session.siteResidualGeneration != session.generation) {
+      session.siteResiduals.clear();
+      for (const auto& check : state.site->checks)
+        session.siteResiduals.push_back(SiteCheckResidual(session.active, check));
+      session.siteResidualGeneration = session.generation;
+    }
+    state.siteCheckResiduals = session.siteResiduals;
+  }
   for (size_t index = 0; index < session.active.workspace.sources.size(); ++index) {
     const auto& source = session.active.workspace.sources[index];
     const auto& imported = session.active.states[index];
@@ -438,7 +680,8 @@ void RendererFrontend::processIfcFederationUi() {
         .diagnostic = imported.diagnostic, .metresPerSourceUnit = source.metresPerSourceUnit,
         .unitManual = source.unitEvidence == Units::Manual,
         .coordinateEvidence = std::string(CoordinateLabel(source.coordinateEvidence)),
-        .projectFromSourceMetres = ReadMatrix(source)});
+        .projectFromSourceMetres = ReadMatrix(source), .horizontalReference = source.horizontalReference,
+        .verticalReference = source.verticalReference, .mapMetresPerUnit = source.mapMetresPerUnit});
   }
   gui.setIfcSourcesUiState(std::move(state));
 }

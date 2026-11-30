@@ -1,0 +1,278 @@
+#include "Container/utility/SiteReferenceFrame.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numbers>
+#include <ranges>
+#include <stdexcept>
+#include <unordered_map>
+
+namespace container::util {
+namespace {
+
+[[noreturn]] void Invalid(std::string_view reason) {
+  throw std::invalid_argument("Site reference: " + std::string(reason));
+}
+
+[[nodiscard]] bool Finite(const SitePoint& point) {
+  return std::ranges::all_of(point, [](double value) { return std::isfinite(value); });
+}
+
+[[nodiscard]] bool SiteSpace(char c) {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+[[nodiscard]] bool SafeText(std::string_view text, size_t maximum, bool allowEmpty = false) {
+  return (allowEmpty || !text.empty()) && text.size() <= maximum &&
+      std::ranges::none_of(text, [](unsigned char c) { return c < 0x20 || c == 0x7f; });
+}
+
+void ValidateFingerprint(const ContentFingerprint& value) {
+  if (value.byteSize == 0 || value.digest.size() != 64 ||
+      !std::ranges::all_of(value.digest, [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+      }))
+    Invalid("a source witness requires a nonempty file and a lowercase SHA-256 digest");
+}
+
+struct Rotation {
+  double cosine;
+  double sine;
+};
+
+[[nodiscard]] Rotation SiteRotation(double degrees) {
+  const double angle = std::remainder(degrees, 360.0);
+  if (angle == 0.0) return {1.0, 0.0};
+  if (angle == 90.0) return {0.0, 1.0};
+  if (angle == -90.0) return {0.0, -1.0};
+  if (std::abs(angle) == 180.0) return {-1.0, 0.0};
+  const double radians = angle * (std::numbers::pi / 180.0);
+  return {std::cos(radians), std::sin(radians)};
+}
+
+// Used in both directions: the orthogonal two-dimensional map includes
+// renderer Z pointing south when the project X angle is zero.
+[[nodiscard]] std::array<double, 2> RotateHorizontal(Rotation rotation, double first, double second) {
+  return {std::fma(rotation.cosine, first, rotation.sine * second),
+          std::fma(rotation.sine, first, -rotation.cosine * second)};
+}
+
+[[nodiscard]] std::array<size_t, 2> EastNorthAxisOrder(SiteAxisOrder order) {
+  switch (order) {
+  case SiteAxisOrder::EastingNorthingHeight: return {0, 1};
+  case SiteAxisOrder::NorthingEastingHeight: return {1, 0};
+  }
+  Invalid("unknown site layer axis order");
+}
+
+void ValidateLayerCoordinates(const SiteFrame& frame, const SiteLayer& layer) {
+  if (!SafeText(layer.horizontalReference, 1024) ||
+      NormalizeSiteReference(layer.horizontalReference) != NormalizeSiteReference(frame.horizontalReference))
+    Invalid("layer and site need the same named projected horizontal reference");
+  if (!SafeText(layer.verticalReference, 1024, true))
+    Invalid("invalid layer height reference");
+  if (!std::isfinite(layer.metresPerUnit) || layer.metresPerUnit <= 0.0)
+    Invalid("site layer units require a positive finite metre scale");
+  if (layer.heightConversion &&
+      (!std::isfinite(layer.heightConversion->offsetMetres) ||
+       !SafeText(layer.heightConversion->method, 4096) ||
+       std::ranges::all_of(layer.heightConversion->method, SiteSpace)))
+    Invalid("a height conversion requires a finite offset and a documented method");
+}
+
+[[nodiscard]] double QualifiedHeightOffset(const SiteFrame& frame, const SiteLayer& layer) {
+  if (!layer.heightConversion || NormalizeSiteReference(frame.verticalReference).empty() ||
+      NormalizeSiteReference(layer.verticalReference).empty())
+    return 0.0;
+  return layer.heightConversion->offsetMetres;
+}
+
+[[nodiscard]] bool MatchesReceipt(const SiteMatrix& actual, const SiteMatrix& expected,
+                                  const SiteFrame& frame, const SiteLayer& layer) {
+  // Small library trigonometry differences can be amplified by a large site
+  // origin even when its rotated translation is close to zero.
+  constexpr double tolerance = 8.0 * std::numeric_limits<double>::epsilon();
+  const double translationScale = (std::max)({std::abs(frame.originMetres[0]),
+      std::abs(frame.originMetres[1]), std::abs(frame.originMetres[2]),
+      std::abs(QualifiedHeightOffset(frame, layer))});
+  for (size_t index = 0; index < actual.size(); ++index) {
+    if (!std::isfinite(actual[index])) return false;
+    if (index % 4 == 3) {
+      if (actual[index] != expected[index]) return false;
+    } else {
+      const double magnitude = (std::max)(std::abs(expected[index]),
+          index < 12 ? layer.metresPerUnit : translationScale);
+      if (std::abs(actual[index] - expected[index]) > tolerance * magnitude)
+        return false;
+    }
+  }
+  return true;
+}
+
+} // namespace
+
+bool CompatibleSiteHeights(std::string_view first, std::string_view second) {
+  const auto normalized = NormalizeSiteReference(first);
+  return !normalized.empty() && normalized == NormalizeSiteReference(second);
+}
+
+bool IsRigidSiteTransform(const SiteMatrix& matrix) {
+  if (!std::ranges::all_of(matrix, [](double value) { return std::isfinite(value); }) ||
+      matrix[3] != 0.0 || matrix[7] != 0.0 || matrix[11] != 0.0 || matrix[15] != 1.0)
+    return false;
+
+  constexpr double tolerance = 1e-8;
+  for (size_t column = 0; column < 3; ++column) {
+    for (size_t other = column; other < 3; ++other) {
+      double dot = 0.0;
+      for (size_t row = 0; row < 3; ++row)
+        dot += matrix[4 * column + row] * matrix[4 * other + row];
+      if (!(std::abs(dot - (column == other ? 1.0 : 0.0)) <= tolerance))
+        return false;
+    }
+  }
+  const double determinant =
+      matrix[0] * (matrix[5] * matrix[10] - matrix[6] * matrix[9]) +
+      matrix[1] * (matrix[6] * matrix[8] - matrix[4] * matrix[10]) +
+      matrix[2] * (matrix[4] * matrix[9] - matrix[5] * matrix[8]);
+  return determinant > 0.0;
+}
+
+void ValidateSiteFrame(const SiteFrame& frame) {
+  if (!SafeText(frame.horizontalReference, 1024) ||
+      NormalizeSiteReference(frame.horizontalReference).empty())
+    Invalid("a site frame needs a named projected horizontal reference");
+  if (!SafeText(frame.verticalReference, 1024, true))
+    Invalid("invalid site height reference");
+  if (!Finite(frame.originMetres) || !std::isfinite(frame.projectXAngleDegrees))
+    Invalid("site origin and orientation must be finite");
+}
+
+SitePoint SiteCoordinates(const SiteFrame& frame, SitePoint project) {
+  ValidateSiteFrame(frame);
+  if (!Finite(project)) Invalid("project coordinates must be finite");
+  const auto [east, north] = RotateHorizontal(SiteRotation(frame.projectXAngleDegrees), project[0], project[2]);
+  const SitePoint result{frame.originMetres[0] + east, frame.originMetres[1] + north,
+                         frame.originMetres[2] + project[1]};
+  if (!Finite(result)) Invalid("site coordinates exceed the finite numeric range");
+  return result;
+}
+
+SitePoint ProjectCoordinates(const SiteFrame& frame, SitePoint enh) {
+  ValidateSiteFrame(frame);
+  if (!Finite(enh)) Invalid("site coordinates must be finite");
+  const auto [x, z] = RotateHorizontal(SiteRotation(frame.projectXAngleDegrees),
+      enh[0] - frame.originMetres[0], enh[1] - frame.originMetres[1]);
+  const SitePoint result{x, enh[2] - frame.originMetres[2], z};
+  if (!Finite(result)) Invalid("project coordinates exceed the finite numeric range");
+  return result;
+}
+
+SiteMatrix BuildSiteLayerTransform(const SiteFrame& frame, const SiteLayer& layer) {
+  ValidateSiteFrame(frame);
+  ValidateLayerCoordinates(frame, layer);
+  const auto [eastAxis, northAxis] = EastNorthAxisOrder(layer.axisOrder);
+  const auto rotation = SiteRotation(frame.projectXAngleDegrees);
+  const auto [x, z] = RotateHorizontal(rotation, -frame.originMetres[0], -frame.originMetres[1]);
+  const auto scale = layer.metresPerUnit;
+  SiteMatrix matrix{};
+  matrix[4 * eastAxis] = rotation.cosine * scale;
+  matrix[4 * eastAxis + 2] = rotation.sine * scale;
+  matrix[4 * northAxis] = rotation.sine * scale;
+  matrix[4 * northAxis + 2] = -rotation.cosine * scale;
+  matrix[9] = scale;
+  matrix[12] = x;
+  matrix[13] = QualifiedHeightOffset(frame, layer) - frame.originMetres[2];
+  matrix[14] = z;
+  matrix[15] = 1.0;
+  if (!std::ranges::all_of(matrix, [](double value) { return std::isfinite(value); }))
+    Invalid("site layer placement exceeds the finite numeric range");
+  return matrix;
+}
+
+SiteResidual CompareSitePoint(const SiteFrame& frame, const SiteLayer& layer,
+    SitePoint projectMetres, SitePoint layerCoordinates, std::string_view projectVerticalReference) {
+  ValidateSiteFrame(frame);
+  ValidateLayerCoordinates(frame, layer);
+  if (!Finite(projectMetres) || !Finite(layerCoordinates)) Invalid("control point coordinates must be finite");
+  const auto [eastAxis, northAxis] = EastNorthAxisOrder(layer.axisOrder);
+  const auto [east, north] = RotateHorizontal(SiteRotation(frame.projectXAngleDegrees),
+                                               projectMetres[0], projectMetres[2]);
+  const SitePoint projectAtSite{frame.originMetres[0] + east, frame.originMetres[1] + north,
+                                frame.originMetres[2] + projectMetres[1]};
+  const SitePoint layerAtSite{layerCoordinates[eastAxis] * layer.metresPerUnit,
+      layerCoordinates[northAxis] * layer.metresPerUnit,
+      std::fma(layerCoordinates[2], layer.metresPerUnit, QualifiedHeightOffset(frame, layer))};
+  if (!Finite(projectAtSite) || !Finite(layerAtSite))
+    Invalid("control point coordinates exceed the finite site range");
+  const double deltaEast = std::fma(layerCoordinates[eastAxis], layer.metresPerUnit, -frame.originMetres[0]) - east;
+  const double deltaNorth = std::fma(layerCoordinates[northAxis], layer.metresPerUnit, -frame.originMetres[1]) - north;
+  SiteResidual result{.deltaEastMetres = deltaEast, .deltaNorthMetres = deltaNorth,
+                      .horizontalMetres = std::hypot(deltaEast, deltaNorth)};
+  if (!std::isfinite(result.horizontalMetres)) Invalid("horizontal residual exceeds the finite numeric range");
+
+  const auto siteHeight = NormalizeSiteReference(frame.verticalReference);
+  const auto projectHeight = NormalizeSiteReference(projectVerticalReference);
+  const auto layerHeight = NormalizeSiteReference(layer.verticalReference);
+  if (siteHeight.empty()) {
+    result.verticalDiagnostic = "Site height reference is unknown.";
+  } else if (projectHeight.empty()) {
+    result.verticalDiagnostic = "Project point height reference is unknown.";
+  } else if (projectHeight != siteHeight) {
+    result.verticalDiagnostic = "Project point and site use different height references.";
+  } else if (layerHeight.empty()) {
+    result.verticalDiagnostic = "Layer height reference is unknown.";
+  } else if (layerHeight != siteHeight && !layer.heightConversion) {
+    result.verticalDiagnostic = "Layer and site use different height references without a documented conversion.";
+  } else {
+    const double height = std::fma(layerCoordinates[2], layer.metresPerUnit, -frame.originMetres[2]);
+    const double residual = (height - projectMetres[1]) + QualifiedHeightOffset(frame, layer);
+    if (!std::isfinite(residual)) Invalid("vertical residual exceeds the finite numeric range");
+    result.verticalMetres = residual;
+    if (layer.heightConversion) result.verticalDiagnostic = layer.heightConversion->method;
+  }
+  return result;
+}
+
+void ValidateSiteWorkspace(const SiteWorkspace& workspace) {
+  ValidateSiteFrame(workspace.frame);
+  if (workspace.layers.size() > kMaxSiteLayers || workspace.checks.size() > kMaxSiteChecks)
+    Invalid("too many site layers or control checks");
+
+  std::unordered_map<std::string_view, const SiteLayer*> layers;
+  for (const auto& layer : workspace.layers) {
+    if (!SafeText(layer.key, 128) || !layers.try_emplace(layer.key, &layer).second ||
+        !SafeText(layer.name, 512, true))
+      Invalid("site layer keys must be unique and nonempty and names must be valid");
+    if (layer.kind != SiteLayerKind::Terrain && layer.kind != SiteLayerKind::Imagery &&
+        layer.kind != SiteLayerKind::Survey)
+      Invalid("unknown site layer kind");
+    if (layer.path.empty() || layer.path.filename().empty() ||
+        layer.path.filename() == "." || layer.path.filename() == "..")
+      Invalid("a site layer needs a file path");
+    ValidateFingerprint(layer.fingerprint);
+    if (!MatchesReceipt(layer.projectFromSource, BuildSiteLayerTransform(workspace.frame, layer),
+                        workspace.frame, layer))
+      Invalid("the stored site layer transform does not match its registration");
+  }
+  for (const auto& check : workspace.checks) {
+    const auto layer = layers.find(check.layerKey);
+    if (!SafeText(check.name, 512) || layer == layers.end() ||
+        !Finite(check.projectMetres) || !Finite(check.layerCoordinates))
+      Invalid("a control check needs a name, a known layer and finite coordinates");
+    ValidateFingerprint(check.layerFingerprint);
+    const bool hasIfc = !check.ifcSourceKey.empty();
+    if (hasIfc != check.ifcFingerprint.has_value() || hasIfc != check.ifcProjectFromSourceMetres.has_value())
+      Invalid("an IFC control check needs the source key, revision and placement witness together");
+    if (hasIfc) {
+      if (!SafeText(check.ifcSourceKey, 128) || !IsRigidSiteTransform(*check.ifcProjectFromSourceMetres))
+        Invalid("invalid IFC control check source or placement witness");
+      ValidateFingerprint(*check.ifcFingerprint);
+    }
+    (void)CompareSitePoint(workspace.frame, *layer->second, check.projectMetres,
+                          check.layerCoordinates, workspace.frame.verticalReference);
+  }
+}
+
+} // namespace container::util

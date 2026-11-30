@@ -16,7 +16,8 @@ namespace container::geometry::ifc {
 
 // One native IFC file, retained independently of the published model. The
 // engineering frame uses the renderer axes. commonFromProjectMetres applies an
-// authored map conversion when coordinateReference is nonempty.
+// authored map conversion when coordinateReference is nonempty. Automatic
+// federation uses the separate, validated horizontal and vertical evidence.
 struct IfcFederationSource {
   std::filesystem::path path;
   util::ContentFingerprint fingerprint;
@@ -25,6 +26,9 @@ struct IfcFederationSource {
   std::string coordinateReference;
   std::string diagnostic;
   bool authoredPlacementsComplete{true};
+  std::string horizontalReference;
+  std::string verticalReference;
+  std::optional<double> mapMetresPerUnit;
 };
 
 struct IfcFederationInput {
@@ -49,6 +53,9 @@ struct IfcFederationSourceReceipt {
   std::string diagnostic;
   size_t productCount{};
   size_t meshCount{};
+  std::string horizontalReference;
+  std::string verticalReference;
+  std::optional<double> mapMetresPerUnit;
 };
 
 struct IfcFederationResult {
