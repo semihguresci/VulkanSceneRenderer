@@ -66,6 +66,11 @@
 #include "Container/utility/SceneGraph.h"
 #include "Container/utility/SceneNodeAuthoringPolicy.h"
 
+#ifdef _WIN32
+#define GLFW_EXPOSE_NATIVE_WIN32
+#include <GLFW/glfw3native.h>
+#endif
+
 namespace container::ui {
 
 using container::gpu::kMaxDeferredPointLights;
@@ -15761,9 +15766,11 @@ struct DiagnosticWindowContext {
   std::string client{kDiagnosticUnavailable};
   std::string framebuffer{kDiagnosticUnavailable};
   std::string contentScale{kDiagnosticUnavailable};
+  std::string nativeDpi{kDiagnosticUnavailable};
   std::string uiScale{kDiagnosticUnavailable};
   std::string backBuffer{kDiagnosticUnavailable};
   const void *monitorIdentity{};
+  std::optional<uint32_t> refreshRate;
   std::optional<bool> framebufferMatchesBackBuffer;
 };
 
@@ -15798,6 +15805,76 @@ GLFWmonitor *DiagnosticWindowedMonitor(GLFWwindow *window, int width, int height
   return selected;
 }
 
+void ReadGlfwDiagnosticMonitor(GLFWmonitor *monitor, DiagnosticWindowContext &context) {
+  if (!monitor)
+    return;
+  context.monitorIdentity = monitor;
+  if (const auto *name = glfwGetMonitorName(monitor); name && *name)
+    context.monitor = name;
+  if (const auto *mode = glfwGetVideoMode(monitor); mode && mode->width > 0 && mode->height > 0) {
+    context.monitorMode = DiagnosticExtent(mode->width, mode->height, "screen units");
+    if (mode->refreshRate > 0)
+      context.refreshRate = static_cast<uint32_t>(mode->refreshRate);
+  }
+  int workWidth = 0, workHeight = 0;
+  glfwGetMonitorWorkarea(monitor, nullptr, nullptr, &workWidth, &workHeight);
+  if (workWidth > 0 && workHeight > 0)
+    context.monitorWorkArea = DiagnosticExtent(workWidth, workHeight, "screen units");
+}
+
+#ifdef _WIN32
+bool ReadWindowsDiagnosticMonitor(GLFWwindow *window, DiagnosticWindowContext &context) {
+  const HWND hwnd = glfwGetWin32Window(window);
+  if (!hwnd)
+    return false;
+
+  // GetDpiForWindow was added in Windows 10 version 1607. Resolve it at
+  // runtime so that older systems can still report GLFW content scale.
+  using QueryDpi = UINT(WINAPI *)(HWND);
+  static const auto queryDpi = reinterpret_cast<QueryDpi>(
+      GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+  if (const UINT dpi = queryDpi ? queryDpi(hwnd) : 0; dpi)
+    context.nativeDpi = std::to_string(dpi);
+
+  // Win32 uses the restore rectangle for an iconic window and the nearest
+  // display when the entire window is offscreen.
+  const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+  MONITORINFOEXA info{};
+  info.cbSize = sizeof(info);
+  if (!monitor || !GetMonitorInfoA(monitor, &info))
+    return false;
+
+  context.monitor = info.szDevice;
+  int count = 0;
+  GLFWmonitor **monitors = glfwGetMonitors(&count);
+  for (int index = 0; monitors && index < count; ++index) {
+    const auto *adapter = glfwGetWin32Adapter(monitors[index]);
+    if (adapter && std::string_view(adapter) == info.szDevice) {
+      if (const auto *name = glfwGetMonitorName(monitors[index]); name && *name)
+        context.monitor = name;
+      break;
+    }
+  }
+  context.monitorIdentity = monitor;
+
+  const auto extent = [](const RECT &rect) {
+    const int64_t width = static_cast<int64_t>(rect.right) - rect.left;
+    const int64_t height = static_cast<int64_t>(rect.bottom) - rect.top;
+    return DiagnosticExtent(static_cast<uint32_t>(std::max<int64_t>(0, width)),
+                            static_cast<uint32_t>(std::max<int64_t>(0, height)), "screen units");
+  };
+  context.monitorMode = extent(info.rcMonitor);
+  context.monitorWorkArea = extent(info.rcWork);
+  DEVMODEA mode{};
+  mode.dmSize = sizeof(mode);
+  if (EnumDisplaySettingsA(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+      (mode.dmFields & DM_DISPLAYFREQUENCY) && mode.dmDisplayFrequency > 1) {
+    context.refreshRate = mode.dmDisplayFrequency;
+  }
+  return true;
+}
+#endif
+
 DiagnosticWindowContext ReadDiagnosticWindowContext(const GuiRendererTelemetrySnapshot &snapshot) {
   DiagnosticWindowContext context;
   if (snapshot.valid) {
@@ -15825,21 +15902,15 @@ DiagnosticWindowContext ReadDiagnosticWindowContext(const GuiRendererTelemetrySn
   glfwGetWindowSize(window, &width, &height);
   if (width > 0 && height > 0)
     context.client = DiagnosticExtent(width, height, "screen units");
-  if (!monitor && !minimized) monitor = DiagnosticWindowedMonitor(window, width, height);
-  if (monitor) {
-    context.monitorIdentity = monitor;
-    if (const auto *name = glfwGetMonitorName(monitor); name && *name)
-      context.monitor = name;
-    if (const auto *mode = glfwGetVideoMode(monitor); mode && mode->width > 0 && mode->height > 0) {
-      context.monitorMode = DiagnosticExtent(mode->width, mode->height, "screen units");
-      if (mode->refreshRate > 0)
-        context.monitorMode += " at " + std::to_string(mode->refreshRate) + " Hz";
-    }
-    int workWidth = 0, workHeight = 0;
-    glfwGetMonitorWorkarea(monitor, nullptr, nullptr, &workWidth, &workHeight);
-    if (workWidth > 0 && workHeight > 0)
-      context.monitorWorkArea = DiagnosticExtent(workWidth, workHeight, "screen units");
+#ifdef _WIN32
+  if (!ReadWindowsDiagnosticMonitor(window, context))
+#endif
+  {
+    if (!monitor && !minimized) monitor = DiagnosticWindowedMonitor(window, width, height);
+    ReadGlfwDiagnosticMonitor(monitor, context);
   }
+  if (context.refreshRate && context.monitorMode != kDiagnosticUnavailable)
+    context.monitorMode += " at " + std::to_string(*context.refreshRate) + " Hz";
   glfwGetFramebufferSize(window, &width, &height);
   if (width > 0 && height > 0) {
     context.framebuffer = DiagnosticExtent(width, height, "px");
@@ -15873,6 +15944,9 @@ auto DiagnosticLiveWindowRows(const DiagnosticWindowContext &window) {
       Row{"Monitor mode", window.monitorMode}, Row{"Monitor work area", window.monitorWorkArea},
       Row{"Window client", window.client},
       Row{"Framebuffer", window.framebuffer}, Row{"Window content scale", window.contentScale},
+#ifdef _WIN32
+      Row{"Windows window DPI", window.nativeDpi},
+#endif
       Row{"Editor UI scale", window.uiScale}};
 }
 
@@ -16737,7 +16811,7 @@ void GuiManager::drawRendererDiagnosticsWindow() {
   const float summaryWidth = ImGui::GetContentRegionAvail().x;
   const float metricWidth = std::max(ImGui::CalcTextSize("Vulkan back buffer").x,
                                      ImGui::CalcTextSize("Window / UI scale").x) + 2.0f * style.CellPadding.x;
-  const int columns = summaryWidth >= 4.0f * metricWidth ? 4 : (summaryWidth >= 2.0f * metricWidth ? 2 : 1);
+  const int columns = summaryWidth >= 3.0f * metricWidth ? 3 : (summaryWidth >= 2.0f * metricWidth ? 2 : 1);
   if (ImGui::BeginTable("##DiagnosticsWindowSummary", columns, ImGuiTableFlags_SizingStretchSame |
                         ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInner)) {
     const auto metric = [&](const char *label, const std::string &value) {
@@ -16754,7 +16828,29 @@ void GuiManager::drawRendererDiagnosticsWindow() {
         std::format("{} window / {} UI", window.contentScale, window.uiScale);
     metric("Window / UI scale", scale);
     ShowItemTooltip("Native window content scale and the scale applied to the editor UI.");
+    const auto display = window.refreshRate ? std::format("{}  |  {} Hz", window.monitor, *window.refreshRate)
+                                           : window.monitor;
+    metric("Display", display);
+    const auto &presentation = snapshot.resources.presentation;
+    const auto presentMode = snapshot.valid && presentation
+        ? vk::to_string(static_cast<vk::PresentModeKHR>(presentation->presentMode)) : kDiagnosticUnavailable;
+    metric("Present mode", presentMode);
+    ShowItemTooltip("Presentation mode of the Vulkan swapchain from the last submitted frame.");
     ImGui::EndTable();
+  }
+
+  bool viewHistory = false;
+  if (!rendererPresentationChanges_.empty()) {
+    ImGui::SeparatorText("Latest change");
+    const auto &change = rendererPresentationChanges_.front();
+    const auto caption = std::format("{}  |  {}", change.title, change.frame);
+    const float actionWidth = ImGui::CalcTextSize("View changes").x + 2.0f * style.FramePadding.x;
+    const bool inlineAction = ImGui::GetContentRegionAvail().x >=
+        ImGui::CalcTextSize(caption.c_str()).x + style.ItemSpacing.x + actionWidth;
+    ImGui::TextWrapped("%s", caption.c_str());
+    if (inlineAction)
+      ImGui::SameLine();
+    viewHistory = ImGui::SmallButton("View changes");
   }
   ImGui::Spacing();
 
@@ -16786,6 +16882,9 @@ void GuiManager::drawRendererDiagnosticsWindow() {
     detail("Monitor", window.monitor.c_str());
     detail("Monitor mode", window.monitorMode.c_str());
     detail("Monitor work area", window.monitorWorkArea.c_str());
+#ifdef _WIN32
+    detail("Windows window DPI", window.nativeDpi.c_str());
+#endif
     ImGui::EndTable();
   }
 
@@ -16805,7 +16904,13 @@ void GuiManager::drawRendererDiagnosticsWindow() {
 
   const auto historyHeading = std::format("Recent changes ({})###DiagnosticsWindowHistory",
                                           rendererPresentationChanges_.size());
+  if (viewHistory)
+    ImGui::SetNextItemOpen(true, ImGuiCond_Always);
   if (ImGui::CollapsingHeader(historyHeading.c_str())) {
+    if (viewHistory)
+      ImGui::SetScrollHereY(0.08f);
+    if (!rendererPresentationChanges_.empty() && ImGui::SmallButton("Back to summary"))
+      ImGui::SetScrollY(0.0f);
     if (rendererPresentationChanges_.empty()) {
       ImGui::TextDisabled("No changes recorded.");
     } else if (beginDetails("##DiagnosticsPresentationHistory")) {

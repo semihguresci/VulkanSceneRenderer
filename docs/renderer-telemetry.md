@@ -40,13 +40,16 @@ before sharing the report.
   Inspect camera culling and the active technique here.
 - **Window** compares the live framebuffer with the last submitted Vulkan
   back buffer. Its summary shows window mode and visibility, client and buffer
-  sizes, and the window and editor scales. It wraps into fewer columns in a
-  narrow dock. Open **Monitor details** for the active display's refresh rate
-  and work area, **Vulkan presentation** for the swapchain generation, present
-  mode, surface format, color space and image count, or **Device and session**
-  for the GPU, driver, build revision, and validation status. **Recent changes**
-  keeps up to 12 observed changes to the swapchain, window mode or visibility,
-  display, or DPI. Rebuilds from a continuous resize can share an entry.
+  sizes, window and editor scales, the active display and refresh rate, and
+  the Vulkan present mode. It wraps into fewer columns in a narrow dock. Open
+  **Monitor details** for display resolution, work area, and native window DPI
+  on Windows. Open **Vulkan presentation** for swapchain generation, surface
+  format, color space, and image count, or **Device and session** for the GPU,
+  driver, build revision, and validation status. **View changes** takes you from
+  the latest event to **Recent changes**. It keeps up to 12 observed changes to
+  the swapchain, window mode or visibility, display, or DPI. Rebuilds from a
+  continuous resize can share an entry. Use **Back to summary** to return to the
+  top.
   **Copy window details** includes these sections and their history even when
   their headers are closed.
 - **Timing** shows frame history, CPU phases, GPU timing availability, profiler

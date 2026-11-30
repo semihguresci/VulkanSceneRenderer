@@ -72,6 +72,9 @@ class Playback {
     } else if (action_ == "window-size") {
       const auto size = command_->at("size").get<std::array<int, 2>>();
       glfwSetWindowSize(window, size[0], size[1]);
+    } else if (action_ == "window-position") {
+      const auto position = command_->at("position").get<std::array<int, 2>>();
+      glfwSetWindowPos(window, position[0], position[1]);
     } else if (action_ == "window-decoration") {
       glfwSetWindowAttrib(window, GLFW_DECORATED, command_->at("decorated").get<bool>() ? GLFW_TRUE : GLFW_FALSE);
     } else if (action_ == "diagnostics-size") {
@@ -138,6 +141,24 @@ class Playback {
         const auto native = glfwGetWin32Window(window);
         result["nativeWindowDecorated"] = (GetWindowLongPtrW(native, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
         result["nativeWindowVisible"] = IsWindowVisible(native) != FALSE;
+        int windowX = 0, windowY = 0;
+        glfwGetWindowPos(window, &windowX, &windowY);
+        result["nativeWindowPosition"] = {windowX, windowY};
+        result["nativeVirtualDesktopLeft"] = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const auto display = MonitorFromWindow(native, MONITOR_DEFAULTTONEAREST);
+        MONITORINFOEXW monitor{};
+        monitor.cbSize = sizeof(monitor);
+        if (display && GetMonitorInfoW(display, reinterpret_cast<MONITORINFO *>(&monitor))) {
+          result["nativeMonitorMode"] = {monitor.rcMonitor.right - monitor.rcMonitor.left,
+                                         monitor.rcMonitor.bottom - monitor.rcMonitor.top};
+          result["nativeMonitorWorkArea"] = {monitor.rcWork.right - monitor.rcWork.left,
+                                             monitor.rcWork.bottom - monitor.rcWork.top};
+          DEVMODEW mode{};
+          mode.dmSize = sizeof(mode);
+          if (EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+              (mode.dmFields & DM_DISPLAYFREQUENCY) && mode.dmDisplayFrequency > 1)
+            result["nativeMonitorRefreshHz"] = mode.dmDisplayFrequency;
+        }
         result["diagnosticsWindowDetails"] = diagnosticsWindowDetails;
       }
       if (nativeWidgetsFrame == context->FrameCount) {

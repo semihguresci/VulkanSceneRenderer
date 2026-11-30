@@ -46,10 +46,11 @@ commands are also in **View**. Narrow docks use a section picker beside
 and history when the panel is wide enough. If a debug view is active, choose **Return to Lit** or
 **Return to Beauty**. Use **Blocked passes** or **Warnings and errors** to jump
 to the corresponding filtered list. **Window** shows native window state,
-DPI, and current client, framebuffer, and back-buffer sizes at the top.
-Expand the headers for device, display, and Vulkan details or recent changes.
-Use **Actions → Copy window details**
-to copy these fields. In **Timing**,
+display and refresh rate, UI scale, Vulkan present mode, and current client,
+framebuffer, and back-buffer sizes. **View changes** jumps from the latest
+event to the full history. Use **Back to summary** to return to the top.
+Expand the headers for device, display, Windows window DPI, and Vulkan details.
+Use **Actions → Copy window details** to copy these fields. In **Timing**,
 use **Pause timing** to inspect one frame and its history while rendering
 continues. **Actions** also copies live frame details or saves a text report
 using the system file picker. [Renderer Diagnostics](renderer-telemetry.md)
