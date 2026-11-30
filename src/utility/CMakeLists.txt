@@ -156,6 +156,7 @@ add_library(VulkanSceneRenderer_ui
     GuiManagerBimIdsValidation.cpp
     GuiManagerIfcSources.cpp
     GuiManagerSiteMap.cpp
+    GuiManagerSurveyRegistration.cpp
     GuiManagerBimRevisionCompare.cpp
     GuiManagerExplosion.cpp
     GuiManagerInspection.cpp
@@ -188,6 +189,7 @@ target_link_libraries(VulkanSceneRenderer_ui PUBLIC
     VulkanSceneRenderer_log
     VulkanSceneRenderer_review_project
     VulkanSceneRenderer_ifc_federation
+    VulkanSceneRenderer_survey
 )
 if(WIN32)
     target_link_libraries(VulkanSceneRenderer_ui PRIVATE ole32 uuid)

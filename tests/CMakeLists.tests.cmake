@@ -3156,6 +3156,16 @@ add_custom_test(site_reference_frame_tests
 )
 set_tests_properties(site_reference_frame_tests PROPERTIES LABELS "cpu;bim")
 
+add_custom_test(survey_registration_tests
+    ${TESTS_DIR}/utility/survey_registration_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_survey)
+set_tests_properties(survey_registration_tests PROPERTIES LABELS "cpu;bim")
+
+add_custom_test(survey_workspace_tests
+    ${TESTS_DIR}/utility/survey_workspace_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_survey)
+set_tests_properties(survey_workspace_tests PROPERTIES LABELS "cpu;bim")
+
 add_custom_test(ifc_federation_tests
     ${TEST_GEOMETRY_DIR}/ifc_federation_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_geometry

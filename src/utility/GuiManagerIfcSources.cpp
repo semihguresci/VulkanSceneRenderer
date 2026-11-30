@@ -684,6 +684,7 @@ void GuiManager::drawIfcSources(const GuiPanelBounds &workArea) {
     }
   }
 
+  if (ImGui::SmallButton("Survey Registration...")) openSurveyRegistration();
   drawIfcSiteFrame();
 
   if (ImGui::CollapsingHeader("Federation workspace", ImGuiTreeNodeFlags_DefaultOpen)) {

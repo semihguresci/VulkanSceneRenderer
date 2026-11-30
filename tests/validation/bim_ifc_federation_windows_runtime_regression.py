@@ -2,8 +2,8 @@
 
 The private renderer probe uses normal IFC Sources requests and viewport picking.
 The run verifies scoped IFC selection, transactional reload, persisted site
-coordinates and control checks, terrain crops, an entrance section, and linked
-offline site-map picks with Vulkan validation.
+coordinates and control checks, terrain crops, an entrance section, linked
+offline site-map picks, and measured survey registration with Vulkan validation.
 """
 
 import argparse
@@ -39,11 +39,14 @@ REQUEST = r'''
   std::string action, probeError;
   std::optional<uint32_t> pickId;
   std::optional<bool> viewpointRestored;
+  static std::vector<uint32_t> observedSurveySamples;
   static std::unordered_map<std::string, ui::ViewpointSnapshotState> viewpoints;
   if (probe) {
     try {
       const auto data = nlohmann::json::parse(input);
       action = data.at("action").get<std::string>();
+      if (data.contains("observedSurveySamples"))
+        observedSurveySamples = data.at("observedSurveySamples").get<std::vector<uint32_t>>();
       if (action == "aim") {
         auto* camera = subs_.cameraController ? subs_.cameraController->camera() : nullptr;
         if (!camera) throw std::runtime_error("The probe could not find the active camera.");
@@ -95,6 +98,16 @@ REQUEST = r'''
           if (action == "set-site-map-layer") return Command::SetSiteMapLayer;
           if (action == "move-site-map-layer") return Command::MoveSiteMapLayer;
           if (action == "locate-site-map") return Command::LocateSiteMap;
+          if (action == "import-survey") return Command::ImportSurvey;
+          if (action == "open-survey") return Command::OpenSurvey;
+          if (action == "save-survey") return Command::SaveSurvey;
+          if (action == "fit-survey") return Command::FitSurvey;
+          if (action == "set-survey-pose") return Command::SetSurveyPose;
+          if (action == "survey-visibility") return Command::SetSurveyVisibility;
+          if (action == "locate-survey-sample") return Command::LocateSurveySample;
+          if (action == "undo-survey") return Command::UndoSurvey;
+          if (action == "redo-survey") return Command::RedoSurvey;
+          if (action == "remove-survey") return Command::RemoveSurvey;
           throw std::runtime_error("Unknown IFC federation probe action");
         };
         request = ui::IfcSourcesRequest{
@@ -182,6 +195,25 @@ REQUEST = r'''
           request->siteMapLocate = ui::IfcSiteMapLocate{
               .eastNorthMetres = locate.at("eastNorthMetres").get<std::array<double, 2>>(),
               .toleranceMetres = locate.at("toleranceMetres").get<double>()};
+        } else if (request->command == Command::ImportSurvey) {
+          const auto& profile = data.at("surveyProfile");
+          const auto axes = profile.at("axes").get<std::string>();
+          if (axes != "enh" && axes != "xyz-y-up") throw std::runtime_error("Unknown survey probe axis order");
+          request->surveyProfile = {.axes = axes == "enh" ? util::SurveyAxisOrder::EastingNorthingHeight
+                                                         : util::SurveyAxisOrder::XyzYUp,
+                                    .metresPerUnit = profile.at("metresPerUnit").get<double>()};
+        } else if (request->command == Command::FitSurvey || request->command == Command::SetSurveyPose) {
+          if (request->command == Command::SetSurveyPose)
+            request->surveyTransform = data.at("surveyTransform").get<util::SiteMatrix>();
+          if (data.contains("surveyLandmarks")) {
+            for (const auto& landmark : data.at("surveyLandmarks")) {
+              request->surveyLandmarks.push_back({.sampleIndex = landmark.at("sampleIndex").get<uint32_t>(),
+                  .projectMetres = landmark.at("projectMetres").get<util::SitePoint>(),
+                  .checkOnly = landmark.at("checkOnly").get<bool>()});
+            }
+          }
+        } else if (request->command == Command::LocateSurveySample) {
+          request->surveySampleIndex = data.at("surveySampleIndex").get<uint32_t>();
         }
       }
     } catch (const std::exception& failure) {
@@ -198,6 +230,7 @@ OBSERVATION = r'''
     };
     Json sources = Json::array(), objects = Json::array(), selected = nullptr, installed = Json::array();
     Json terrainObjects = Json::array(), terrainSelected = nullptr;
+    Json surveyObjects = Json::array();
     for (size_t i = 0; i < state.rows.size(); ++i) {
       const auto& row = state.rows[i];
       const auto& saved = session.active.workspace.sources[i];
@@ -222,6 +255,17 @@ OBSERVATION = r'''
           Json row{{"index", object}, {"key", std::string(terrainKey)}, {"visible", visible}};
           if (object == selectedBimObjectIndex_) terrainSelected = row;
           terrainObjects.push_back(std::move(row));
+          continue;
+        }
+        if (metadata->sourceId == "survey:measured-points") {
+          std::vector<DrawCommand> draws;
+          manager.collectNativePointDrawCommandsForObject(object, draws);
+          size_t points = 0;
+          for (const auto& draw : draws) points += size_t(draw.indexCount) * draw.instanceCount;
+          const auto origin = manager.objectData()[object].model[3];
+          surveyObjects.push_back({{"index", object}, {"sourceId", "survey:measured-points"},
+              {"visible", bimObjectVisibleByLayer(object) && manager.objectMatchesFilter(object, filter)},
+              {"nativeDraws", draws.size()}, {"nativePoints", points}, {"origin", {origin.x, origin.y, origin.z}}});
           continue;
         }
         const auto source = ifc::SplitIfcFederationSourceId(metadata->sourceId);
@@ -362,6 +406,54 @@ OBSERVATION = r'''
           {"featureName", pick.featureName}, {"featureLayer", pick.featureLayer},
           {"imagePixel", pick.imagePixel ? Json(*pick.imagePixel) : Json(nullptr)}, {"attributes", pick.attributes}};
     }
+    const auto& survey = state.survey;
+    Json surveyStatus{{"sourceKey", survey.sourceKey}, {"registrationPath", survey.registrationPath},
+        {"bindingValid", survey.bindingValid}, {"bindingDiagnostic", survey.bindingDiagnostic},
+        {"canUndo", survey.canUndo}, {"canRedo", survey.canRedo}, {"displayedSamples", survey.displayedSamples},
+        {"sampleCount", survey.cloud ? survey.cloud->samples.size() : 0}, {"registration", nullptr}, {"fit", nullptr},
+        {"samples", Json::array()}};
+    if (survey.registration) {
+      const auto& registration = *survey.registration;
+      const auto& target = registration.target;
+      Json landmarks = Json::array();
+      for (const auto& landmark : registration.landmarks)
+        landmarks.push_back({{"sampleIndex", landmark.sampleIndex}, {"projectMetres", landmark.projectMetres},
+                             {"checkOnly", landmark.checkOnly}});
+      surveyStatus["registration"] = {
+          {"surveyPath", util::pathToUtf8(registration.surveyPath)},
+          {"surveyFingerprint", fingerprint(registration.surveyFingerprint)},
+          {"target", {{"ifcPath", util::pathToUtf8(target.ifcPath)}, {"fingerprint", fingerprint(target.fingerprint)},
+                      {"projectFromIfcMetres", target.projectFromIfcMetres}, {"metresPerIfcUnit", target.metresPerIfcUnit}}},
+          {"profile", {{"axes", registration.profile.axes == util::SurveyAxisOrder::EastingNorthingHeight
+                                   ? "enh" : "xyz-y-up"},
+                       {"metresPerUnit", registration.profile.metresPerUnit}}},
+          {"origin", registration.origin}, {"projectFromRebasedMetres", registration.projectFromRebasedMetres},
+          {"method", registration.method == util::SurveyRegistrationMethod::LandmarkFit ? "landmark-fit" :
+                     registration.method == util::SurveyRegistrationMethod::Manual ? "manual" : "unregistered"},
+          {"landmarks", landmarks}, {"visible", registration.visible}};
+      if (survey.cloud) {
+        const auto shown = survey.displayedSamples
+            ? util::SurveyDisplayIndices(survey.cloud->samples.size()) : std::vector<uint32_t>{};
+        for (const auto index : observedSurveySamples) {
+          if (index >= survey.cloud->samples.size()) continue;
+          const auto& sample = survey.cloud->samples[index];
+          const auto project = registration.method == util::SurveyRegistrationMethod::Unregistered ? Json(nullptr)
+              : Json(util::SurveyProjectPoint(registration, sample.xyz));
+          surveyStatus["samples"].push_back({{"index", index}, {"rawXyz", sample.xyz},
+              {"rgb", sample.rgb ? Json(*sample.rgb) : Json(nullptr)}, {"projectMetres", project},
+              {"inPreview", std::ranges::binary_search(shown, index)}});
+        }
+      }
+    }
+    if (survey.fit) {
+      const auto& fit = *survey.fit;
+      Json residuals = Json::array();
+      for (const auto& row : fit.residuals)
+        residuals.push_back({{"deltaMetres", row.deltaMetres}, {"distanceMetres", row.distanceMetres}});
+      surveyStatus["fit"] = {{"residuals", residuals}, {"maximumMetres", fit.maximumMetres},
+          {"fitRmsMetres", fit.fitRmsMetres ? Json(*fit.fitRmsMetres) : Json(nullptr)},
+          {"checkRmsMetres", fit.checkRmsMetres ? Json(*fit.checkRmsMetres) : Json(nullptr)}};
+    }
     const auto extent = svc_.swapChainManager.extent();
     Json response{{"action", action}, {"error", probeError}, {"build", rendererBuildMetadata()},
         {"generation", state.documentGeneration}, {"workspaceKey", session.active.workspace.key},
@@ -375,6 +467,7 @@ OBSERVATION = r'''
         {"terrainLayers", terrainLayers}, {"terrainObjects", terrainObjects},
         {"terrainSelected", terrainSelected}, {"terrainPick", terrainPick},
         {"siteSectionProfile", sectionProfile}, {"siteSectionProbe", sectionProbe},
+        {"survey", surveyStatus}, {"surveyObjects", surveyObjects},
         {"siteMap", {{"textureId", map.textureId}, {"diagnostic", map.diagnostic}, {"layers", mapLayers}, {"pick", mapPick},
                      {"boundsMetres", map.boundsMetres ? Json(*map.boundsMetres) : Json(nullptr)},
                      {"terrainOutlines", map.terrainOutlines}}},
@@ -1377,6 +1470,225 @@ def exercise_site_map(probe, work, expected_revision):
           'and world-file revision detection.', flush=True)
 
 
+def check_survey_draw(state, sample_count, displayed_count):
+    survey = state['survey']
+    assert survey['sampleCount'] == sample_count and survey['displayedSamples'] == displayed_count, survey
+    objects = state['surveyObjects']
+    if displayed_count:
+        assert len(objects) == 1, objects
+        draw = objects[0]
+        assert draw['sourceId'] == 'survey:measured-points' and draw['visible'], draw
+        assert draw['nativeDraws'] > 0 and draw['nativePoints'] == displayed_count, draw
+        assert survey['registration']['surveyFingerprint'] in state['installedFingerprints'], state
+    else:
+        assert not objects, objects
+    return survey
+
+
+def expect_survey_rollback(editor, committed, action, diagnostic, **fields):
+    editor.command(action, **fields)
+    rejected = editor.state(action, lambda state: not state['busy'] and state['failed'])
+    assert diagnostic in rejected['diagnostic'] and rejected['generation'] == committed['generation'], rejected
+    for field in ('survey', 'surveyObjects', 'installedFingerprints'):
+        assert rejected[field] == committed[field], (field, rejected, committed)
+
+
+def exercise_survey(probe, work, expected_revision):
+    models = work / 'models'
+    measurements = work / 'measurements'
+    reviews = work / 'review'
+    for directory in (models, measurements, reviews):
+        directory.mkdir(parents=True)
+    design = models / 'design.ifc'
+    revised = models / 'design-revised.ifc'
+    measured = measurements / 'commissioning-échantillon.xyz'
+    dense = measurements / 'dense-preview.xyz'
+    sidecar = reviews / 'commissioning.vsrsurvey'
+    copyfile(FIXTURES / 'federation-architecture-millimetres.ifc', design)
+    changed_ifc = design.read_bytes().replace(b'EI 60', b'EI 90')
+    assert changed_ifc != design.read_bytes() and len(changed_ifc) == design.stat().st_size
+    revised.write_bytes(changed_ifc)
+    settings = editor_settings(work)
+
+    raw_origin = (6_400_000_000_000.125, 5_300_000_000_000.25, 850_000_000.5)
+    translation = (2.5, 2, 3)
+    # Column-major proper +90 degree Y rotation, after ENH -> X east, Y height, Z south.
+    pose = [0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, *translation, 1]
+    profile = {'axes': 'enh', 'metresPerUnit': 0.001}
+
+    def raw(delta):
+        return tuple(coordinate + change for coordinate, change in zip(raw_origin, delta, strict=True))
+
+    def project(delta):
+        east, north, height = delta
+        return (translation[0] - 0.001 * north, translation[1] + 0.001 * height, translation[2] - 0.001 * east)
+
+    def record(output, delta, color):
+        output.write(' '.join([*(format(value, '.17g') for value in raw(delta)), *map(str, color)]) + '\n')
+
+    omitted = 100001
+    dense_count = 100003
+    omitted_delta = (1750.125, -650.25, 1375.5)
+    omitted_color = (233, 139, 17)
+    with dense.open('w', encoding='ascii', newline='\n') as output:
+        for index in range(dense_count):
+            if index == omitted:
+                record(output, omitted_delta, omitted_color)
+            else:
+                record(output, (index % 17 * 10, index % 53 * 20, index % 41 * 15), (12, 173, 229))
+
+    control_deltas = [(0, 0, 0), (2000, 0, 0), (0, 2000, 0), (0, 0, 2000), omitted_delta, (-1200, 1750, -500)]
+    landmarks = [{'sampleIndex': index, 'projectMetres': list(project(delta)), 'checkOnly': index >= 4}
+                 for index, delta in enumerate(control_deltas)]
+    with measured.open('w', encoding='ascii', newline='\n') as output:
+        for delta in control_deltas:
+            record(output, delta, (220, 50, 35))
+        for row in range(16):
+            for column in range(30):
+                record(output, (2600, 125 * column - 600, 125 * row - 1750), (30, 215, 220))
+    sample_count = len(control_deltas) + 16 * 30
+    observed = [0, 4, 5]
+
+    with running_editor(probe, work / 'editor-survey-create', settings, expected_revision) as editor:
+        initial = wait_operation(editor, 'add', path=str(design), name='Design')
+        target = source(initial, 'Design')
+        assert target['placed'] and target['metresPerSourceUnit'] == 0.001, target
+        target_key = target['key']
+
+        imported = wait_operation(editor, 'import-survey', sourceKey=target_key, path=str(dense),
+                                  surveyProfile=profile, observedSurveySamples=[0, omitted])
+        pending = check_survey_draw(imported, dense_count, 0)
+        assert pending['bindingValid'] and pending['registration']['method'] == 'unregistered', pending
+        assert pending['registration']['origin'] == list(raw_origin), pending
+        assert pending['registration']['surveyFingerprint'] == fingerprint(dense), pending
+        dense_pose = wait_operation(editor, 'set-survey-pose', surveyTransform=pose)
+        dense_render = check_survey_draw(dense_pose, dense_count, 100000)
+        scan_origin, withheld = dense_render['samples']
+        assert scan_origin['rawXyz'] == list(raw_origin) and scan_origin['inPreview'], scan_origin
+        assert withheld['index'] == omitted and not withheld['inPreview'], withheld
+        assert withheld['rawXyz'] == list(raw(omitted_delta)) and withheld['rgb'] == list(omitted_color), withheld
+        point(withheld['projectMetres'], project(omitted_delta), tolerance=1e-8)
+        located = editor.command('locate-survey-sample', surveySampleIndex=omitted)
+        assert not located['failed'] and located['survey']['samples'][1] == withheld, located
+
+        small = wait_operation(editor, 'import-survey', sourceKey=target_key, path=str(measured),
+                               surveyProfile=profile, observedSurveySamples=observed)
+        assert check_survey_draw(small, sample_count, 0)['registration']['profile'] == profile
+        fitted = wait_operation(editor, 'fit-survey', surveyLandmarks=landmarks)
+        fit = check_survey_draw(fitted, sample_count, sample_count)
+        assert fit['bindingValid'] and fit['sourceKey'] == target_key and fit['canUndo'], fit
+        registration = fit['registration']
+        assert registration['method'] == 'landmark-fit' and registration['landmarks'] == landmarks, registration
+        assert registration['target']['fingerprint'] == target['fingerprint'], registration
+        assert registration['target']['projectFromIfcMetres'] == target['projectFromSourceMeters'], registration
+        assert all(math.isclose(actual, expected, abs_tol=1e-8, rel_tol=0)
+                   for actual, expected in zip(registration['projectFromRebasedMetres'], pose, strict=True)), registration
+        assert fit['fit']['fitRmsMetres'] < 1e-8 and fit['fit']['checkRmsMetres'] < 1e-8, fit
+        for row in fit['samples']:
+            delta = control_deltas[row['index']]
+            assert row['rawXyz'] == list(raw(delta)) and row['rgb'] == [220, 50, 35], row
+            point(row['projectMetres'], project(delta), tolerance=1e-8)
+        point(fitted['surveyObjects'][0]['origin'], translation, tolerance=1e-6)
+        expect_survey_rollback(editor, fitted, 'fit-survey', 'different IFC source',
+                               sourceKey='other-source', surveyLandmarks=landmarks)
+
+        def capture_survey_view(name):
+            editor.command('aim', eye=(1, 1.6, 7.25), yaw=90)
+            editor.command('snapshot')
+            screenshot = work / name
+            editor.command('screenshot', path=str(screenshot))
+            editor.wait(name, lambda: screenshot.is_file() and screenshot.read_bytes().endswith(b'IEND\xaeB\x60\x82'))
+            return screenshot
+
+        screenshot = capture_survey_view('registered-ifc-survey-points.png')
+
+        bad_landmarks = [*landmarks]
+        bad_target = list(landmarks[3]['projectMetres'])
+        bad_target[0] += 0.75
+        bad_landmarks[3] = {**landmarks[3], 'projectMetres': bad_target}
+        bad = wait_operation(editor, 'fit-survey', surveyLandmarks=bad_landmarks)['survey']
+        assert bad['fit']['fitRmsMetres'] > 0.15 and bad['fit']['residuals'][3]['distanceMetres'] > 0.2, bad
+        recovered = wait_operation(editor, 'undo-survey')
+        assert recovered['survey']['registration'] == registration and recovered['survey']['canRedo'], recovered
+
+        degenerate = [{'sampleIndex': index, 'projectMetres': [index, 0, 0], 'checkOnly': False}
+                      for index in range(3)]
+        expect_survey_rollback(editor, recovered, 'fit-survey', 'non-collinear', surveyLandmarks=degenerate)
+        supplied = list(pose)
+        supplied[12] += 0.75
+        manual = wait_operation(editor, 'set-survey-pose', surveyTransform=supplied, surveyLandmarks=landmarks)
+        manual_state = check_survey_draw(manual, sample_count, sample_count)
+        assert manual_state['registration']['method'] == 'manual', manual_state
+        assert manual_state['registration']['projectFromRebasedMetres'] == supplied, manual_state
+        assert math.isclose(manual_state['fit']['checkRmsMetres'], 0.75, abs_tol=1e-8), manual_state
+        point(manual_state['samples'][0]['projectMetres'], (3.25, 2, 3), tolerance=1e-8)
+        undo = wait_operation(editor, 'undo-survey')['survey']
+        assert undo['registration'] == registration and undo['canRedo'], undo
+        redo = wait_operation(editor, 'redo-survey')['survey']
+        assert redo['registration'] == manual_state['registration'] and redo['canUndo'], redo
+        back = wait_operation(editor, 'undo-survey')
+        assert back['survey']['registration'] == registration, back
+        hidden = wait_operation(editor, 'survey-visibility', visible=False)
+        assert not check_survey_draw(hidden, sample_count, 0)['registration']['visible'], hidden
+        hidden_screenshot = capture_survey_view('ifc-survey-hidden.png')
+        from PIL import Image
+        with Image.open(screenshot) as colored, Image.open(hidden_screenshot) as baseline:
+            assert colored.size == baseline.size
+            width, height = colored.size
+            region = (width // 6, height // 5, width * 5 // 6, height * 4 // 5)
+            def rgb_pixels(image):
+                channels = iter(image.convert('RGB').crop(region).tobytes())
+                return zip(channels, channels, channels, strict=True)
+
+            scan_pixels = rgb_pixels(colored)
+            base_pixels = rgb_pixels(baseline)
+            colored_witnesses = sum(
+                green > red + 25 and blue > red + 25 and
+                max(abs(value - base) for value, base in zip((red, green, blue), unadorned, strict=True)) > 20
+                for (red, green, blue), unadorned in zip(scan_pixels, base_pixels, strict=True)
+            )
+            assert colored_witnesses >= 40, (colored_witnesses, screenshot, hidden_screenshot)
+        shown = wait_operation(editor, 'survey-visibility', visible=True)
+        assert check_survey_draw(shown, sample_count, sample_count)['registration'] == registration, shown
+
+        wait_operation(editor, 'save-survey', path=str(sidecar))
+        saved = json.loads(sidecar.read_bytes())
+        assert saved['format'] == 'VulkanSceneRendererSurveyRegistration' and saved['version'] == 1, saved
+        assert saved['method'] == 'landmark-fit' and saved['landmarks'] == landmarks, saved
+        assert saved['origin'] == list(raw_origin) and saved['surveyFingerprint'] == fingerprint(measured), saved
+        assert saved['target']['fingerprint'] == fingerprint(design) and saved['target']['metresPerIfcUnit'] == 0.001, saved
+        assert saved['projectFromRebasedMetres'] == registration['projectFromRebasedMetres'], saved
+        for reference, original in ((saved['surveyPath'], measured), (saved['target']['ifcPath'], design)):
+            relative = Path(reference)
+            assert not relative.is_absolute() and (sidecar.parent / relative).resolve() == original, saved
+
+    with running_editor(probe, work / 'editor-survey-reopen', settings, expected_revision) as editor:
+        wrong = wait_operation(editor, 'add', path=str(revised), name='Revised design')
+        expect_survey_rollback(editor, wrong, 'open-survey', 'Open the recorded IFC revision', path=str(sidecar))
+        right = wait_operation(editor, 'add', path=str(design), name='Exact design')
+        exact_key = source(right, 'Exact design')['key']
+        opened = wait_operation(editor, 'open-survey', sourceKey=exact_key, path=str(sidecar),
+                                observedSurveySamples=observed)
+        restored = check_survey_draw(opened, sample_count, sample_count)
+        assert restored['bindingValid'] and restored['sourceKey'] == exact_key, restored
+        assert Path(restored['registrationPath']) == sidecar and restored['registration'] == registration, restored
+        assert restored['fit']['checkRmsMetres'] < 1e-8, restored
+
+        exact_xyz = measured.read_bytes()
+        changed_xyz = exact_xyz.replace(b'220 50 35', b'221 50 35', 1)
+        assert changed_xyz != exact_xyz and len(changed_xyz) == len(exact_xyz)
+        measured.write_bytes(changed_xyz)
+        try:
+            expect_survey_rollback(editor, opened, 'open-survey', 'XYZ file differs',
+                                   sourceKey=exact_key, path=str(sidecar))
+        finally:
+            measured.write_bytes(exact_xyz)
+
+    print('Survey replay verified measured XYZ/RGB retention above the native draw cap, known rigid fit with '
+          'withheld controls, bad and degenerate correspondences, supplied pose and undo/redo, and relative sidecar '
+          'reopen with independent stale IFC and XYZ rejection.', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-dir', type=Path, required=True)
@@ -1388,6 +1700,7 @@ def main():
     workflow.add_argument('--terrain-only', action='store_true', help='Run only the terrain crop replay')
     workflow.add_argument('--section-only', action='store_true', help='Run only the shared entrance section replay')
     workflow.add_argument('--site-map-only', action='store_true', help='Run only the linked offline site map replay')
+    workflow.add_argument('--survey-only', action='store_true', help='Run only the measured survey registration replay')
     parser.add_argument('--large-terrain', action='store_true', help='Also check a 2048×2048 source through the renderer')
     args = parser.parse_args()
     if os.name != 'nt':
@@ -1397,8 +1710,12 @@ def main():
     print(f'Evidence {work}', flush=True)
     executable = args.probe_exe or build_probe(args.build_dir.resolve(strict=True), work)
     executable = executable.resolve(strict=True)
+    if args.survey_only:
+        exercise_survey(executable, work / 'survey', args.expected_revision)
+        return
     if not (args.site_only or args.terrain_only or args.section_only or args.site_map_only):
         exercise(executable, work, args.expected_revision)
+        exercise_survey(executable, work / 'survey', args.expected_revision)
     if not (args.terrain_only or args.section_only or args.site_map_only):
         exercise_site(executable, work / 'site', args.expected_revision)
     if not (args.site_only or args.section_only or args.site_map_only):

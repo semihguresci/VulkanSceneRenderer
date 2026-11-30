@@ -34,7 +34,7 @@ namespace fs = std::filesystem;
 enum class PickerMode {
   OpenModel, SelectFolder, OpenBcfArchive, OpenReviewProject, SaveReviewProject, SaveDiagnosticsReport,
   OpenInspectionSurvey, SaveInspectionCsv, SaveAssemblyPartsCsv, OpenBimScheduleCsv, OpenBimIds, OpenTerrain,
-  OpenSiteMap
+  OpenSiteMap, OpenSurveyXyz, OpenSurveyRegistration, SaveSurveyRegistration
 };
 
 constexpr std::array<std::string_view, 11> modelExtensions{
@@ -43,6 +43,14 @@ constexpr std::array<std::string_view, 11> modelExtensions{
 
 bool modelExtensionAvailable(std::string_view extension) {
   return extension != ".vdb" || container::geometry::vdb::IsAvailable();
+}
+
+bool hasPickerExtension(const fs::path& path, std::string_view expected) {
+  const auto extension = container::util::pathToUtf8(path.extension());
+  return std::ranges::equal(extension, expected, [](char actual, char desired) {
+    if (actual >= 'A' && actual <= 'Z') actual = static_cast<char>(actual - 'A' + 'a');
+    return actual == desired;
+  });
 }
 
 std::string modelFilter(char separator) {
@@ -97,10 +105,13 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   const bool ids = mode == PickerMode::OpenBimIds;
   const bool terrain = mode == PickerMode::OpenTerrain;
   const bool siteMap = mode == PickerMode::OpenSiteMap;
+  const bool surveyXyz = mode == PickerMode::OpenSurveyXyz;
+  const bool saveSurveyRegistration = mode == PickerMode::SaveSurveyRegistration;
+  const bool surveyRegistration = saveSurveyRegistration || mode == PickerMode::OpenSurveyRegistration;
   const bool saveCsv = assemblyParts || mode == PickerMode::SaveInspectionCsv;
   const bool csv = schedule || saveCsv;
   const bool survey = mode == PickerMode::OpenInspectionSurvey;
-  const bool saving = report || saveCsv || mode == PickerMode::SaveReviewProject;
+  const bool saving = report || saveCsv || saveSurveyRegistration || mode == PickerMode::SaveReviewProject;
   const bool project = mode == PickerMode::SaveReviewProject || mode == PickerMode::OpenReviewProject;
   IFileDialog* rawDialog = nullptr;
   checkPickerResult(CoCreateInstance(saving ? CLSID_FileSaveDialog : CLSID_FileOpenDialog,
@@ -121,6 +132,8 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
       ids ? L"Open IFC Information Requirements" :
       terrain ? L"Choose a local elevation GeoTIFF" :
       siteMap ? L"Open site map overlay" :
+      surveyXyz ? L"Open measured XYZ points" :
+      surveyRegistration ? (saveSurveyRegistration ? L"Save survey registration" : L"Open survey registration") :
       assemblyParts ? L"Export Assembly Parts" : saveCsv ? L"Export Inspection Results" :
       survey ? L"Open Registered Survey Observation" : saving ? L"Save Project As" :
       project ? L"Open Project" : L"Open model";
@@ -130,6 +143,8 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
     const auto pattern = report ? std::string("*.txt") : csv ? std::string("*.csv") :
         survey ? std::string("*.json") : ids ? std::string("*.ids") : terrain ? std::string("*.tif;*.tiff") :
         siteMap ? std::string("*.png;*.geojson") :
+        surveyXyz ? std::string("*.xyz") :
+        surveyRegistration ? std::string("*") + kSurveyRegistrationExtension :
         bcf ? std::string("*.bcfzip;*.bcf") :
         project ? std::string("*") + kReviewProjectExtension : modelFilter(';');
     const std::wstring widePattern(pattern.begin(), pattern.end());
@@ -137,6 +152,8 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
                                   ids ? L"buildingSMART IDS" :
                                   terrain ? L"Elevation GeoTIFF" :
                                   siteMap ? L"PNG or projected GeoJSON" :
+                                  surveyXyz ? L"Survey XYZ points" :
+                                  surveyRegistration ? L"Survey registration sidecars" :
                                   bcf ? L"BCF archives" : project ? L"Review projects" : L"Scene models",
                                   widePattern.c_str()};
     checkPickerResult(dialog->SetFileTypes(1, &filter), "Set file picker filter");
@@ -148,6 +165,8 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
       if (saveCsv)
         checkPickerResult(dialog->SetFileName(assemblyParts ? L"assembly-parts.csv" : L"inspection-results.csv"),
                           "Set the default CSV name");
+      if (saveSurveyRegistration)
+        checkPickerResult(dialog->SetFileName(L"survey-registration.vsrsurvey"), "Set the default survey sidecar name");
     }
   }
 
@@ -202,16 +221,21 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   const bool ids = mode == PickerMode::OpenBimIds;
   const bool terrain = mode == PickerMode::OpenTerrain;
   const bool siteMap = mode == PickerMode::OpenSiteMap;
+  const bool surveyXyz = mode == PickerMode::OpenSurveyXyz;
+  const bool saveSurveyRegistration = mode == PickerMode::SaveSurveyRegistration;
+  const bool surveyRegistration = saveSurveyRegistration || mode == PickerMode::OpenSurveyRegistration;
   const bool saveCsv = assemblyParts || mode == PickerMode::SaveInspectionCsv;
   const bool csv = schedule || saveCsv;
   const bool survey = mode == PickerMode::OpenInspectionSurvey;
-  const bool saving = report || saveCsv || mode == PickerMode::SaveReviewProject;
+  const bool saving = report || saveCsv || saveSurveyRegistration || mode == PickerMode::SaveReviewProject;
   const bool project = mode == PickerMode::SaveReviewProject || mode == PickerMode::OpenReviewProject;
   std::string title = folder ? "--title=Choose a model folder" : bcf ? "--title=Open BCF review archive" :
       report ? "--title=Save Renderer Diagnostics" : assemblyParts ? "--title=Export Assembly Parts" :
       schedule ? "--title=Open Construction Schedule" : ids ? "--title=Open IFC Information Requirements" :
       terrain ? "--title=Choose a local elevation GeoTIFF" :
       siteMap ? "--title=Open site map overlay" :
+      surveyXyz ? "--title=Open measured XYZ points" :
+      surveyRegistration ? (saveSurveyRegistration ? "--title=Save survey registration" : "--title=Open survey registration") :
       saveCsv ? "--title=Export Inspection Results" :
       survey ? "--title=Open Registered Survey Observation" : saving ? "--title=Save Project As" :
       project ? "--title=Open Project" : "--title=Open model";
@@ -222,6 +246,8 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
       : ids ? "--file-filter=buildingSMART IDS | *.ids"
       : terrain ? "--file-filter=Elevation GeoTIFF | *.tif *.tiff *.TIF *.TIFF"
       : siteMap ? "--file-filter=PNG or projected GeoJSON | *.png *.geojson *.PNG *.GEOJSON"
+      : surveyXyz ? "--file-filter=Survey XYZ points | *.xyz *.XYZ"
+      : surveyRegistration ? "--file-filter=Survey registration sidecars | *.vsrsurvey *.VSRSURVEY"
       : bcf ? "--file-filter=BCF archives | *.bcfzip *.bcf"
       : project ? std::string("--file-filter=Review projects | *") + kReviewProjectExtension
             : "--file-filter=Scene models | " + modelFilter(' ');
@@ -230,6 +256,7 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   char reportName[] = "--filename=renderer-diagnostics.txt";
   char csvName[] = "--filename=inspection-results.csv";
   char assemblyPartsName[] = "--filename=assembly-parts.csv";
+  char surveyRegistrationName[] = "--filename=survey-registration.vsrsurvey";
   std::vector argv{name.data(), selector.data(), title.data(), option.data()};
   if (saving) {
     argv.push_back(save);
@@ -237,6 +264,7 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   }
   if (report) argv.push_back(reportName);
   if (saveCsv) argv.push_back(assemblyParts ? assemblyPartsName : csvName);
+  if (saveSurveyRegistration) argv.push_back(surveyRegistrationName);
   argv.push_back(nullptr);
 
   posix_spawn_file_actions_t actions;
@@ -413,6 +441,23 @@ std::optional<fs::path> PickNativeSiteMapPath(GLFWwindow* owner) {
   }
   if ((extension != ".png" && extension != ".geojson") || !fs::is_regular_file(*path))
     throw std::invalid_argument("Choose an existing PNG or projected GeoJSON file");
+  return path;
+}
+
+std::optional<fs::path> PickNativeSurveyXyzPath(GLFWwindow* owner) {
+  auto path = pickDialog(owner, PickerMode::OpenSurveyXyz);
+  if (path && (!hasPickerExtension(*path, ".xyz") || !fs::is_regular_file(*path)))
+    throw std::invalid_argument("Choose an existing survey XYZ file");
+  return path;
+}
+
+std::optional<fs::path> PickNativeSurveyRegistrationPath(GLFWwindow* owner, NativeSurveyRegistrationPickerMode mode) {
+  const bool saving = mode == NativeSurveyRegistrationPickerMode::Save;
+  auto path = pickDialog(owner, saving ? PickerMode::SaveSurveyRegistration : PickerMode::OpenSurveyRegistration);
+  if (!path) return std::nullopt;
+  if (saving && path->extension().empty()) *path += kSurveyRegistrationExtension;
+  if (!hasPickerExtension(*path, kSurveyRegistrationExtension) || (!saving && !fs::is_regular_file(*path)))
+    throw std::invalid_argument(saving ? "Choose a .vsrsurvey destination" : "Choose an existing .vsrsurvey file");
   return path;
 }
 

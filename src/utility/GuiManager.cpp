@@ -10552,6 +10552,8 @@ void GuiManager::drawSceneControls(
         openIfcSources();
       if (ImGui::MenuItem("Site Map"))
         openIfcSiteMap();
+      if (ImGui::MenuItem("Survey Registration"))
+        openSurveyRegistration();
       if (ImGui::MenuItem("Find BIM element", "Ctrl+F", false, bimInspection.hasScene))
         navigate(ControlsSection::BimFind);
       if (ImGui::MenuItem("BIM properties", "Ctrl+Shift+P", false, bimInspection.hasScene))
@@ -10682,6 +10684,7 @@ void GuiManager::drawSceneControls(
   drawAssemblyParts(workArea);
   drawIfcSources(workArea);
   drawIfcSiteMap(workArea);
+  drawSurveyRegistration(workArea);
   drawReviewProjectFileDialog();
   drawReviewProjectRelinkDialog();
   drawReviewRecoveryCenter(workArea);
