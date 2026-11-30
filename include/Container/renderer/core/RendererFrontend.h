@@ -97,6 +97,7 @@ struct LightReceiverEditRequest;
 struct MeasurementThicknessPreview;
 struct ReviewInspectionRequest;
 struct ComponentAlignmentRequest;
+struct GuiPanelBounds;
 enum class SurfaceSelectionAction;
 }
 namespace container::util {
@@ -316,6 +317,8 @@ private:
   std::shared_ptr<ReviewInspectionSession> reviewInspection_;
   struct ExplodedAssemblyState;
   std::shared_ptr<ExplodedAssemblyState> explodedAssembly_;
+  struct AssemblyPartsState;
+  std::shared_ptr<AssemblyPartsState> assemblyParts_;
   std::shared_ptr<ReviewRecoveryState> reviewRecovery_;
   std::optional<std::array<uint64_t, 7>> reviewMeasurementObservationWitness_;
   struct SceneMergeHistory;
@@ -1329,6 +1332,12 @@ private:
   [[nodiscard]] bool explodedAssemblyActive() const noexcept;
   void captureExplodedAssemblyViews(util::ReviewProject& project) const;
   void restoreExplodedAssemblyViews(const util::ReviewProject& project);
+  void processAssemblyPartsUi();
+  void assemblyPartsViewportSelectionChanged() noexcept;
+  void drawAssemblyPartsOverlay(const ui::GuiPanelBounds& viewport, const glm::dmat4& viewProjection) const;
+  void captureAssemblyPartsReview(util::ReviewProject& project) const;
+  void restoreAssemblyPartsReview(const util::ReviewProject& project);
+  void validateAssemblyPartsExportPath(const std::filesystem::path& output) const;
   void applyComponentAlignmentRequest(const ui::ComponentAlignmentRequest& request);
   [[nodiscard]] bool componentAlignmentPicking() const;
   void stopComponentAlignmentPick(bool restoreTool);

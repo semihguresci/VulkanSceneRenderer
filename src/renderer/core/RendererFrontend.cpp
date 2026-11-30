@@ -6891,6 +6891,7 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
       return;
     }
     sceneState_.selectedMeshNode = nodeIndex;
+    assemblyPartsViewportSelectionChanged();
     queueGltfInteractivitySelection(nodeIndex, anchorPoint);
     selectedBimObjectIndex_ = std::numeric_limits<uint32_t>::max();
     if (subs_.lightingManager) {
@@ -7278,6 +7279,7 @@ void RendererFrontend::clearHoveredMeshNode() {
 }
 
 void RendererFrontend::clearSelectedMeshNode() {
+  assemblyPartsViewportSelectionChanged();
   selectionNavigationAnchor_ = {};
   const bool hasSelectedEditableLight =
       subs_.lightingManager &&
@@ -11913,6 +11915,7 @@ void RendererFrontend::presentSceneControls() {
 
   processReviewProjectUi();
   processExplodedAssemblyUi();
+  processAssemblyPartsUi();
   processComponentAlignmentUi();
 
   if (auto requested = subs_.guiManager->consumeRenderEngineChange()) {
@@ -12040,6 +12043,7 @@ void RendererFrontend::presentSceneControls() {
   subs_.guiManager->setMeasurementSceneScale(measurementSceneScale());
   const auto measurementTool = interactionController_.state().tool;
   const glm::dmat4 measurementViewProjection(buffers_.cameraData.viewProj);
+  drawAssemblyPartsOverlay(workspace.center, measurementViewProjection);
   const auto framebuffer = svc_.swapChainManager.extent();
   measurementRegionExtent_ = glm::ivec2(framebuffer.width, framebuffer.height);
   measurementRegionViewport_ = subs_.guiManager->measurementRegionFramebufferBounds(

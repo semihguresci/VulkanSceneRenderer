@@ -73,6 +73,35 @@ struct ReviewExplosionView {
   bool operator==(const ReviewExplosionView &) const = default;
 };
 
+inline constexpr size_t kMaxReviewAssemblyPartsScopes = 128;
+inline constexpr size_t kMaxReviewAssemblyPartMappings = 16384;
+inline constexpr size_t kMaxReviewAssemblyItemNumbers = 65536;
+inline constexpr size_t kMaxReviewAssemblyPartIdBytes = 512;
+inline constexpr size_t kMaxReviewAssemblyItemKeyBytes = 1024;
+
+struct ReviewAssemblyPartMapping {
+  uint32_t mesh{};
+  std::string partId;
+  bool operator==(const ReviewAssemblyPartMapping &) const = default;
+};
+
+struct ReviewAssemblyItemNumber {
+  std::string key;
+  uint32_t itemNumber{};
+  bool operator==(const ReviewAssemblyItemNumber &) const = default;
+};
+
+struct ReviewAssemblyParts {
+  std::string sourceKey;
+  // Snapshot of the source revision that owns these mesh ordinals and item keys.
+  ContentFingerprint revision;
+  uint32_t scene{};
+  bool calloutsVisible{};
+  std::vector<ReviewAssemblyPartMapping> mappings;
+  std::vector<ReviewAssemblyItemNumber> itemNumbers;
+  bool operator==(const ReviewAssemblyParts &) const = default;
+};
+
 enum class ReviewMeasurementKind {
   TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, PlanarArea, SurfaceArea, SolidVolume, RegionArea, RegionVolume,
   Circle, Thickness
@@ -184,6 +213,7 @@ struct ReviewProject {
   std::vector<ReviewMeasurement> measurements;
   std::vector<InspectionCharacteristic> inspectionChecks;
   std::vector<ReviewExplosionView> explosionViews;
+  std::vector<ReviewAssemblyParts> assemblyParts;
 };
 
 enum class ReviewProjectSourceStatus { Identical, Missing, Changed, Unreadable };

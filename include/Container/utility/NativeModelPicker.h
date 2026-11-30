@@ -38,6 +38,8 @@ PickNativeDiagnosticsReportPath(GLFWwindow* owner);
 PickNativeInspectionSurveyPath(GLFWwindow* owner);
 [[nodiscard]] std::optional<std::filesystem::path>
 PickNativeInspectionCsvPath(GLFWwindow* owner);
+[[nodiscard]] std::optional<std::filesystem::path>
+PickNativeAssemblyPartsCsvPath(GLFWwindow* owner);
 
 // Checks the extension against the loader capabilities of the current build.
 [[nodiscard]] bool IsSupportedModelFile(const std::filesystem::path& path);

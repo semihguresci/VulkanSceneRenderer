@@ -1090,6 +1090,12 @@ set_tests_properties(scene_controller_generation_gpu_tests PROPERTIES
     LABELS "requires-vulkan;requires-display;gltf;scene;merge"
     TIMEOUT 120 RUN_SERIAL TRUE)
 
+add_custom_test(assembly_parts_list_tests
+    ${TEST_RENDERER_SCENE_DIR}/assembly_parts_list_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_renderer
+)
+set_tests_properties(assembly_parts_list_tests PROPERTIES LABELS "cpu;editor;gltf;scene")
+
 add_custom_test(gui_model_merge_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/gui_model_merge_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_renderer

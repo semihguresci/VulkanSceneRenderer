@@ -218,6 +218,45 @@ struct ExplodedAssemblyUiState {
   bool diagnosticIsError{}, busy{};
 };
 
+struct AssemblyPartsRowUi {
+  std::string key, name, partId;
+  std::optional<uint32_t> itemNumber;
+  uint32_t total{}, visible{}, unresolved{};
+};
+
+struct AssemblyPartsHierarchyRowUi {
+  AssemblyPartsRowUi row;
+  std::optional<std::string> branchScope;
+  uint32_t depth{};
+  bool branch{};
+};
+
+enum class AssemblyPartsCommand { SelectRow, MapSelected, RestartNumbering, ExportCsv, SetCallouts };
+
+struct AssemblyPartsRequest {
+  AssemblyPartsCommand command{AssemblyPartsCommand::SelectRow};
+  uint64_t documentGeneration{};
+  std::string rowKey;
+  std::optional<std::string> branchScope;
+  std::string partId, path;
+  bool replaceExisting{}, showCallouts{};
+};
+
+struct AssemblyPartsUiState {
+  uint64_t documentGeneration{};
+  std::vector<AssemblyPartsRowUi> flatRows;
+  std::vector<AssemblyPartsHierarchyRowUi> hierarchyRows;
+  std::string selectedRowKey, selectedOccurrenceLabel, selectionDiagnostic, diagnostic;
+  std::optional<std::string> selectedBranchScope;
+  bool canMapSelected{}, numberingNeedsRestart{}, canExport{}, diagnosticIsError{}, busy{}, showCallouts{};
+};
+
+struct AssemblyPartsOverlayOccurrence {
+  std::optional<uint32_t> itemNumber;
+  glm::dvec3 worldBoundsMin{0.0}, worldBoundsMax{0.0};
+  bool highlighted{};
+};
+
 struct MeasurementCandidate {
   container::renderer::MeasurementSnapKind kind{};
   glm::dvec3 worldPosition{0.0};
@@ -1333,6 +1372,15 @@ public:
   }
   void openExplodedAssembly();
   [[nodiscard]] bool explodedAssemblyVisible() const { return explodedAssemblyVisible_; }
+  void setAssemblyPartsUiState(AssemblyPartsUiState state);
+  [[nodiscard]] std::optional<AssemblyPartsRequest> consumeAssemblyPartsRequest() {
+    return std::exchange(assemblyPartsRequest_, std::nullopt);
+  }
+  void openAssemblyParts();
+  [[nodiscard]] bool assemblyPartsVisible() const { return assemblyPartsVisible_; }
+  [[nodiscard]] bool assemblyPartsShowCallouts() const { return assemblyPartsUiState_.showCallouts; }
+  void drawAssemblyPartsOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection,
+                                std::span<const AssemblyPartsOverlayOccurrence> occurrences) const;
   [[nodiscard]] container::renderer::MeasurementSnapKind measureSnapMode() const;
   [[nodiscard]] float measureSnapRadiusPixels() const;
   [[nodiscard]] bool measurementSelectsSurfaces() const;
@@ -2136,6 +2184,12 @@ private:
   void drawExplodedAssemblyRules();
   void drawExplodedAssemblyViews();
   void queueExplodedAssemblyRequest(ExplodedAssemblyRequest request);
+  void drawAssemblyParts(const GuiPanelBounds &workArea);
+  void drawAssemblyPartsTable();
+  bool drawAssemblyPartsRow(const AssemblyPartsRowUi &row, const std::optional<std::string> &scope,
+                            uint32_t depth, bool branch, bool reveal);
+  void drawAssemblyPartsExportDialog();
+  void queueAssemblyPartsRequest(AssemblyPartsRequest request);
   static constexpr char kExplosionMeasurementNote[] =
       "Source-space dimensions. Set explosion to zero to measure the assembled model.";
   void openReviewRecoveryCenter(bool refresh = false);
@@ -2459,6 +2513,13 @@ private:
   std::string explodedAssemblyViewChoice_, explodedAssemblyViewName_;
   std::optional<ExplodedAssemblyRequest> explodedAssemblyConfirmation_;
   bool explodedAssemblyVisible_{}, explodedAssemblyFocus_{};
+  AssemblyPartsUiState assemblyPartsUiState_;
+  std::optional<AssemblyPartsRequest> assemblyPartsRequest_;
+  std::string assemblyPartsMappingId_, assemblyPartsExportPath_, assemblyPartsExportError_;
+  int assemblyPartsSort_{};
+  bool assemblyPartsVisible_{}, assemblyPartsFocus_{}, assemblyPartsHierarchical_{}, assemblyPartsRevealSelection_{};
+  std::optional<AssemblyPartsCommand> assemblyPartsModal_;
+  bool assemblyPartsOpenModal_{}, assemblyPartsReplaceExport_{};
   std::optional<ViewportTool> measurementToolChange_{};
   container::renderer::MeasurementSnapKind measureSnapMode_{
       container::renderer::MeasurementSnapKind::HitPoint};

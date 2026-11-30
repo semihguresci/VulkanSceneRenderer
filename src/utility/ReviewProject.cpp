@@ -34,6 +34,7 @@ constexpr uint32_t kCircleVersion = 4;
 constexpr uint32_t kThicknessVersion = 5;
 constexpr uint32_t kInspectionVersion = 6;
 constexpr uint32_t kExplosionVersion = 7;
+constexpr uint32_t kAssemblyPartsVersion = 8;
 constexpr size_t kMaxProjectBytes = 32 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxSources = 1024;
@@ -285,6 +286,46 @@ Json WriteExplosionView(const ReviewExplosionView &view) {
                      {"distance", rule.distance}});
   }
   return {{"name", view.name}, {"amount", view.amount}, {"rules", std::move(rules)}};
+}
+
+ReviewAssemblyParts ReadAssemblyParts(const Json &value, size_t &remainingMappings, size_t &remainingItems) {
+  Fields(value, 6, "assembly parts scope");
+  ReviewAssemblyParts scope{
+      .sourceKey = value.at("sourceKey").get<std::string>(),
+      .revision = ReadFingerprint(value.at("revision")),
+      .scene = ReadUnsigned<uint32_t>(value.at("scene")),
+      .calloutsVisible = value.at("calloutsVisible").get<bool>()};
+  const auto &mappings = value.at("mappings");
+  const auto &items = value.at("itemNumbers");
+  if (!mappings.is_array() || mappings.size() > remainingMappings) Invalid("too many assembly part mappings");
+  if (!items.is_array() || items.size() > remainingItems) Invalid("too many assembly item numbers");
+  remainingMappings -= mappings.size();
+  remainingItems -= items.size();
+  scope.mappings.reserve(mappings.size());
+  for (const auto &mapping : mappings) {
+    Fields(mapping, 2, "assembly part mapping");
+    scope.mappings.push_back({.mesh = ReadUnsigned<uint32_t>(mapping.at("mesh")),
+                              .partId = mapping.at("partId").get<std::string>()});
+  }
+  scope.itemNumbers.reserve(items.size());
+  for (const auto &item : items) {
+    Fields(item, 2, "assembly item number");
+    scope.itemNumbers.push_back({.key = item.at("key").get<std::string>(),
+                                 .itemNumber = ReadUnsigned<uint32_t>(item.at("itemNumber"))});
+  }
+  return scope;
+}
+
+Json WriteAssemblyParts(const ReviewAssemblyParts &scope) {
+  Json mappings = Json::array();
+  for (const auto &mapping : scope.mappings)
+    mappings.push_back({{"mesh", mapping.mesh}, {"partId", mapping.partId}});
+  Json items = Json::array();
+  for (const auto &item : scope.itemNumbers)
+    items.push_back({{"key", item.key}, {"itemNumber", item.itemNumber}});
+  return {{"sourceKey", scope.sourceKey}, {"revision", WriteFingerprint(scope.revision)},
+          {"scene", scope.scene}, {"calloutsVisible", scope.calloutsVisible},
+          {"mappings", std::move(mappings)}, {"itemNumbers", std::move(items)}};
 }
 
 ReviewMeasurementPoint ReadPoint(const Json &value) {
@@ -817,6 +858,44 @@ void ValidateExplosionViews(std::span<const ReviewExplosionView> views,
   }
 }
 
+void ValidateAssemblyParts(std::span<const ReviewAssemblyParts> scopes,
+                           const std::unordered_map<std::string_view, ReviewProjectSourceKind> &sourceKinds) {
+  if (scopes.size() > kMaxReviewAssemblyPartsScopes) Invalid("too many assembly parts scopes");
+  std::set<std::pair<std::string_view, uint32_t>> scopeKeys;
+  size_t remainingMappings = kMaxReviewAssemblyPartMappings;
+  size_t remainingItems = kMaxReviewAssemblyItemNumbers;
+  for (const auto &scope : scopes) {
+    const auto source = sourceKinds.find(scope.sourceKey);
+    if (source == sourceKinds.end() || source->second != ReviewProjectSourceKind::PrimaryGltf)
+      Invalid("assembly parts require a project glTF source and source scene");
+    if (!scopeKeys.emplace(scope.sourceKey, scope.scene).second) Invalid("duplicate assembly parts scope");
+    // A historical revision is valid. The editor keeps its mappings unbound
+    // when the active source no longer has the same content fingerprint.
+    ValidateFingerprint(scope.revision);
+    if (scope.mappings.size() > remainingMappings) Invalid("too many assembly part mappings");
+    if (scope.itemNumbers.size() > remainingItems) Invalid("too many assembly item numbers");
+    remainingMappings -= scope.mappings.size();
+    remainingItems -= scope.itemNumbers.size();
+
+    std::unordered_set<uint32_t> meshes;
+    for (const auto &mapping : scope.mappings) {
+      if (!meshes.insert(mapping.mesh).second) Invalid("duplicate assembly part mesh mapping");
+      if (!SafeText(mapping.partId, kMaxReviewAssemblyPartIdBytes) ||
+          mapping.partId.find_first_not_of(' ') == std::string::npos)
+        Invalid("invalid assembly part ID");
+    }
+    std::unordered_set<std::string_view> itemKeys;
+    std::unordered_set<uint32_t> itemNumbers;
+    for (const auto &item : scope.itemNumbers) {
+      if (!SafeText(item.key, kMaxReviewAssemblyItemKeyBytes) || item.key.find_first_not_of(' ') == std::string::npos ||
+          !itemKeys.insert(item.key).second)
+        Invalid("assembly item keys must be unique and nonempty");
+      if (!item.itemNumber || !itemNumbers.insert(item.itemNumber).second)
+        Invalid("assembly item numbers must be positive and unique");
+    }
+  }
+}
+
 void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes = false) {
   if (project.sources.size() > kMaxSources || project.annotationPaths.size() > kMaxAnnotations)
     Invalid("too many sources or annotation references");
@@ -854,6 +933,7 @@ void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes 
   ValidateMeasurements(project.measurements, legacyMeasurementShapes);
   ValidateInspectionCharacteristics(project.inspectionChecks);
   ValidateExplosionViews(project.explosionViews, sourceKinds);
+  ValidateAssemblyParts(project.assemblyParts, sourceKinds);
   if (!project.selection) return;
   const auto &selection = *project.selection;
   const auto source = sourceKinds.find(selection.sourceKey);
@@ -930,6 +1010,7 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
   }
   if (!project.inspectionChecks.empty()) version = kInspectionVersion;
   if (!project.explosionViews.empty()) version = kExplosionVersion;
+  if (!project.assemblyParts.empty()) version = kAssemblyPartsVersion;
   Json root{{"format", kFormat}, {"version", version}, {"sources", std::move(sources)},
                   {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
                   {"selection", project.selection ? WriteSelection(*project.selection) : Json(nullptr)},
@@ -943,6 +1024,11 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
     auto &views = root["explosionViews"];
     views = Json::array();
     for (const auto &view : project.explosionViews) views.push_back(WriteExplosionView(view));
+  }
+  if (version >= kAssemblyPartsVersion) {
+    auto &scopes = root["assemblyParts"];
+    scopes = Json::array();
+    for (const auto &scope : project.assemblyParts) scopes.push_back(WriteAssemblyParts(scope));
   }
   auto bytes = root.dump(indent) + '\n';
   if (bytes.size() > kMaxProjectBytes) Invalid("the file exceeds the 32 MiB size limit");
@@ -1048,9 +1134,10 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     const auto root = ReadDocument(file, fileFingerprint ? &observed : nullptr);
     if (!root.is_object()) Invalid("invalid manifest fields");
     const auto version = ReadUnsigned<uint32_t>(root.at("version"));
-    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kExplosionVersion)
+    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kAssemblyPartsVersion)
       Invalid("unsupported project format or version");
-    Fields(root, 7 + (version >= 2) + (version >= kInspectionVersion) + (version >= kExplosionVersion), "manifest");
+    Fields(root, 7 + (version >= 2) + (version >= kInspectionVersion) +
+           (version >= kExplosionVersion) + (version >= kAssemblyPartsVersion), "manifest");
     const auto &sources = root.at("sources");
     const auto &annotations = root.at("annotationPaths");
     if (!sources.is_array() || sources.size() > kMaxSources || !annotations.is_array() || annotations.size() > kMaxAnnotations)
@@ -1083,6 +1170,16 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
       project.explosionViews.reserve(views.size());
       size_t remainingRules = kMaxReviewExplosionRules;
       for (const auto &view : views) project.explosionViews.push_back(ReadExplosionView(view, remainingRules));
+    }
+    if (version >= kAssemblyPartsVersion) {
+      const auto &scopes = root.at("assemblyParts");
+      if (!scopes.is_array() || scopes.size() > kMaxReviewAssemblyPartsScopes)
+        Invalid("too many assembly parts scopes");
+      project.assemblyParts.reserve(scopes.size());
+      size_t remainingMappings = kMaxReviewAssemblyPartMappings;
+      size_t remainingItems = kMaxReviewAssemblyItemNumbers;
+      for (const auto &scope : scopes)
+        project.assemblyParts.push_back(ReadAssemblyParts(scope, remainingMappings, remainingItems));
     }
     ValidateProject(project, version == 2);
     if (fileFingerprint) *fileFingerprint = std::move(observed);

@@ -235,6 +235,30 @@ source geometry. Reset the explosion before measuring or aligning parts.
 **Save scene** and **Save As** write the assembled model while the preview is
 on screen.
 
+### Assembly parts list
+
+Open **View → Assembly parts** for a glTF or GLB assembly. The flat list shows
+each part's total and visible quantities. The hierarchy shows each branch's
+descendant counts and the parts directly below it. Hidden parts count toward
+quantity. A mesh with several primitives counts once per occurrence, and GPU
+instances count individually.
+
+The editor reads `extras.partId` and `extras.partNumber` from the glTF node,
+then from its mesh. Display names do not determine part identity. Occurrences
+without a declared ID stay separate until you select one and map its mesh to
+a part ID. The mapping applies to other undeclared occurrences of that mesh.
+
+Select a row to highlight its visible occurrences, or pick an occurrence in the
+viewport to find its row. Turn on **Show callouts** to see numbered leaders.
+The leaders follow the displayed parts while an exploded view is active.
+**Export CSV** writes each part's item number, ID, total and visible quantities,
+and its assembly paths and occurrence references.
+
+Use **Save Project** to preserve mappings, item numbers and callout visibility
+for the current scene. Sorting the list leaves each assigned number intact.
+If the source revision changes, review the new list before restarting numbering.
+Projects containing a parts list use project format version 8.
+
 ### Measure model geometry
 
 Choose **Measure** in the command bar or press **M** with the viewport active.

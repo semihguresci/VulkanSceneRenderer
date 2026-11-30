@@ -241,7 +241,7 @@ TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   auto future = bytes;
   const auto version = future.find("\"version\": 3");
   ASSERT_NE(version, std::string::npos);
-  future[version + std::string_view("\"version\": ").size()] = '8';
+  future[version + std::string_view("\"version\": ").size()] = '9';
   writeFileAtomically(manifest, future);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
 }
@@ -357,6 +357,116 @@ TEST_F(ReviewProjectTest, ExplosionViewsHaveABoundedProjectRuleBudget) {
     project.explosionViews.push_back(std::move(view));
     remaining -= count;
   }
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  EXPECT_FALSE(fs::exists(manifest));
+}
+
+ReviewAssemblyParts FastenerParts(const ReviewProjectSource &source) {
+  return {.sourceKey = source.key, .revision = ReviewProjectSourceRevision(source),
+          .scene = source.gltfScene.value_or(0), .calloutsVisible = true,
+          .mappings = {{3, "Boulon-Ø20"}, {5, "Boulon-Ø20"}, {9, "Raised head"}},
+          .itemNumbers = {{"part:Boulon-Ø20", 21}, {"part:Raised head", 4},
+                          {"occurrence:10/instance:2", 87}}};
+}
+
+TEST_F(ReviewProjectTest, PartsListsRoundTripPerSourceSceneAndStayOnTheirRecordedRevision) {
+  auto project = Project();
+  project.explosionViews = {FastenerExplosion(project.sources.front())};
+  SaveReviewProject(manifest, project);
+  EXPECT_NE(ReadText(manifest).find("\"version\": 7"), std::string::npos);
+  EXPECT_EQ(ReadText(manifest).find("\"assemblyParts\""), std::string::npos);
+  EXPECT_TRUE(LoadReviewProject(manifest).assemblyParts.empty());
+
+  auto secondScene = FastenerParts(project.sources.front());
+  secondScene.scene = 12;
+  secondScene.calloutsVisible = false;
+  secondScene.mappings[0].partId = "Secondary scheme";
+  project.assemblyParts = {FastenerParts(project.sources.front()), secondScene};
+  const auto fingerprint = FingerprintReviewProject(project);
+  SaveReviewProject(manifest, project);
+  EXPECT_NE(ReadText(manifest).find("\"version\": 8"), std::string::npos);
+  auto reopened = LoadReviewProject(manifest);
+  EXPECT_EQ(reopened.assemblyParts, project.assemblyParts);
+  EXPECT_EQ(reopened.explosionViews, project.explosionViews);
+  EXPECT_EQ(FingerprintReviewProject(reopened), fingerprint);
+
+  reopened.assemblyParts[0].calloutsVisible = false;
+  EXPECT_NE(FingerprintReviewProject(reopened), fingerprint);
+  reopened.assemblyParts[0].calloutsVisible = true;
+
+  writeFileAtomically(dependency, "new vertex payload");
+  reopened.sources[0].dependencies[0].fingerprint = FingerprintFileContent(dependency);
+  SaveReviewProject(manifest, reopened);
+  const auto relinked = LoadReviewProject(manifest);
+  EXPECT_EQ(relinked.assemblyParts, project.assemblyParts);
+  EXPECT_NE(relinked.assemblyParts[0].revision, ReviewProjectSourceRevision(relinked.sources[0]));
+}
+
+TEST_F(ReviewProjectTest, InvalidPartsListsCannotPublishOrReopen) {
+  auto project = Project();
+  project.assemblyParts = {FastenerParts(project.sources.front())};
+  SaveReviewProject(manifest, project);
+  const auto saved = ReadText(manifest);
+
+  const auto rejectScope = [&](auto edit) {
+    auto invalid = project;
+    edit(invalid.assemblyParts.front());
+    EXPECT_THROW(SaveReviewProject(manifest, invalid), std::invalid_argument);
+    EXPECT_EQ(ReadText(manifest), saved);
+  };
+  rejectScope([](auto &scope) { scope.sourceKey = "bim"; });
+  rejectScope([](auto &scope) { scope.sourceKey = "missing"; });
+  rejectScope([](auto &scope) { scope.revision.digest[0] = 'G'; });
+  rejectScope([](auto &scope) { scope.mappings[1].mesh = scope.mappings.front().mesh; });
+  rejectScope([](auto &scope) { scope.mappings[0].partId = " "; });
+  rejectScope([](auto &scope) { scope.mappings[0].partId.resize(kMaxReviewAssemblyPartIdBytes + 1, 'x'); });
+  rejectScope([](auto &scope) { scope.itemNumbers[0].key = "part:\nBad"; });
+  rejectScope([](auto &scope) { scope.itemNumbers[0].key.resize(kMaxReviewAssemblyItemKeyBytes + 1, 'x'); });
+  rejectScope([](auto &scope) { scope.itemNumbers[1].key = scope.itemNumbers.front().key; });
+  rejectScope([](auto &scope) { scope.itemNumbers[1].itemNumber = scope.itemNumbers.front().itemNumber; });
+  rejectScope([](auto &scope) { scope.itemNumbers[0].itemNumber = 0; });
+
+  auto duplicate = project.assemblyParts.front();
+  duplicate.revision = FingerprintFileContent(dependency);
+  project.assemblyParts.push_back(std::move(duplicate));
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  EXPECT_EQ(ReadText(manifest), saved);
+
+  const auto rejectJson = [&](std::string_view token, std::string_view replacement) {
+    auto malformed = saved;
+    const auto position = malformed.find(token);
+    ASSERT_NE(position, std::string::npos);
+    malformed.replace(position, token.size(), replacement);
+    writeFileAtomically(manifest, malformed);
+    EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+  };
+  rejectJson("\"calloutsVisible\": true", "\"calloutsVisible\": 1");
+  rejectJson("\"itemNumber\": 21", "\"itemNumber\": 4");
+  rejectJson("\"mesh\": 3", "\"mesh\": -1");
+  rejectJson("\"version\": 8", "\"version\": 7");
+}
+
+TEST_F(ReviewProjectTest, PartsListBudgetsCoverAllSavedScenes) {
+  auto project = Project();
+  project.assemblyParts = {FastenerParts(project.sources.front())};
+  project.assemblyParts.resize(kMaxReviewAssemblyPartsScopes + 1);
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+
+  project.assemblyParts = {FastenerParts(project.sources.front()), FastenerParts(project.sources.front())};
+  auto &first = project.assemblyParts[0];
+  auto &second = project.assemblyParts[1];
+  second.scene = first.scene + 1;
+  first.mappings.clear();
+  first.mappings.reserve(kMaxReviewAssemblyPartMappings);
+  for (uint32_t mesh = 0; mesh < kMaxReviewAssemblyPartMappings; ++mesh)
+    first.mappings.push_back({mesh, "Shared mapped part"});
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+
+  first.mappings.clear();
+  first.itemNumbers.clear();
+  first.itemNumbers.reserve(kMaxReviewAssemblyItemNumbers);
+  for (uint32_t item = 1; item <= kMaxReviewAssemblyItemNumbers; ++item)
+    first.itemNumbers.push_back({"occurrence:" + std::to_string(item), item});
   EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
   EXPECT_FALSE(fs::exists(manifest));
 }
