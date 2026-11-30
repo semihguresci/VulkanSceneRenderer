@@ -10307,6 +10307,7 @@ void GuiManager::drawSceneControls(
 
   ControlsSection requestedSection = ControlsSection::None;
   std::optional<bool> expandControls;
+  bool floatRendererDiagnostics = false;
   bool openModel = false, openMerge = false, saveAs = false, openImageExport = false;
   bool pickFile = false, pickFolder = false, resetLayout = false;
   bool focusViewport = std::exchange(pendingKeyboardViewportFocus_, false);
@@ -10394,6 +10395,11 @@ void GuiManager::drawSceneControls(
       if (ImGui::MenuItem("Folder Assets", nullptr, modelFolderVisible_)) modelFolderVisible_ = !modelFolderVisible_;
       if (ImGui::MenuItem("Renderer Diagnostics", kRendererDiagnosticsShortcut))
         openRendererDiagnostics();
+      if (ImGui::MenuItem("Float Renderer Diagnostics")) {
+        floatRendererDiagnostics = true;
+        openRendererDiagnostics();
+      }
+      ShowItemTooltip("Open Diagnostics in a floating panel centered in the editor.");
       if (ImGui::MenuItem("Reset workspace layout")) resetLayout = true;
       ImGui::EndMenu();
     }
@@ -10484,7 +10490,7 @@ void GuiManager::drawSceneControls(
   if (expandControls)
     sceneControlsVisible_ = *expandControls;
   if (!*sceneControlsVisible_) {
-    drawRendererTelemetryWindow(workArea);
+    drawRendererTelemetryWindow(workArea, floatRendererDiagnostics);
     return;
   }
 
@@ -10512,7 +10518,7 @@ void GuiManager::drawSceneControls(
                                            ImGuiWindowFlags_MenuBar);
   if (!controlsVisible) {
     ImGui::End();
-    drawRendererTelemetryWindow(workArea);
+    drawRendererTelemetryWindow(workArea, floatRendererDiagnostics);
     return;
   }
   openMerge = std::exchange(pendingMergeModel_, false);
@@ -15058,7 +15064,7 @@ void GuiManager::drawSceneControls(
 
   ImGui::End();
 
-  drawRendererTelemetryWindow(workArea);
+  drawRendererTelemetryWindow(workArea, floatRendererDiagnostics);
 }
 
 std::string GuiManager::consumeEnvironmentRequest() {
@@ -15858,7 +15864,7 @@ void GuiManager::drawRendererDiagnosticsSaveDialog() {
   ImGui::EndPopup();
 }
 
-void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
+void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea, bool floatPanel) {
   assetStreamingDetailsOpen_ = false;
   if (!initialized_ || !rendererTelemetryVisible_)
     return;
@@ -15872,7 +15878,15 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
                                     90.0f * scale), size});
   ImGui::SetNextWindowPos({defaults.position.x, defaults.position.y}, ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSize({defaults.size.x, defaults.size.y}, ImGuiCond_FirstUseEver);
-  if (workArea.size.x >= 1.0f && workArea.size.y >= 1.0f) {
+  if (floatPanel) {
+    const float padding = std::min(16.0f * scale, 0.04f * std::min(workArea.size.x, workArea.size.y));
+    const glm::vec2 floatingSize = glm::max(glm::vec2(1.0f), glm::min(
+        glm::vec2(900.0f, 640.0f) * scale, workArea.size - glm::vec2(2.0f * padding)));
+    const glm::vec2 center = workArea.position + workArea.size * 0.5f;
+    ImGui::SetNextWindowDockID(0, ImGuiCond_Always);
+    ImGui::SetNextWindowSize({floatingSize.x, floatingSize.y}, ImGuiCond_Always);
+    ImGui::SetNextWindowPos({center.x, center.y}, ImGuiCond_Always, {0.5f, 0.5f});
+  } else if (workArea.size.x >= 1.0f && workArea.size.y >= 1.0f) {
     const auto fitFloating = [&](glm::vec2 position, glm::vec2 fullSize) {
       const glm::vec2 fittedSize = glm::min(fullSize, workArea.size);
       const glm::vec2 fittedPosition = glm::clamp(
@@ -15994,11 +16008,33 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
 
 void GuiManager::drawRendererDiagnosticsOverview() {
   const auto [rendererName, viewName] = rendererDiagnosticsCurrentDisplay();
-  ImGui::TextDisabled("Current renderer and display");
-  ImGui::TextWrapped("%.*s / %.*s", static_cast<int>(rendererName.size()), rendererName.data(),
-                     static_cast<int>(viewName.size()), viewName.data());
+  ImGui::TextWrapped("%.*s", static_cast<int>(rendererName.size()), rendererName.data());
+  ImGui::TextWrapped("Viewport  %.*s", static_cast<int>(viewName.size()), viewName.data());
 
   const auto &latest = rendererTelemetry_.latest;
+  ImGui::SeparatorText("Last completed frame");
+  if (!latest.valid) {
+    ImGui::TextWrapped("Waiting for the first frame snapshot.");
+  } else {
+    const auto &summary = rendererTelemetry_.summary;
+    const float cpuFrame = TelemetryPhaseMs(latest, GuiRendererTelemetryPhase::Frame);
+    const float cellPadding = 2.0f * ImGui::GetStyle().CellPadding.x;
+    const float metricWidth = ImGui::CalcTextSize(kDiagnosticUnavailable).x + cellPadding;
+    const int columns = ImGui::GetContentRegionAvail().x >= 3.0f * metricWidth ? 3 : 1;
+    if (ImGui::BeginTable("##OverviewTiming", columns, ImGuiTableFlags_SizingStretchSame)) {
+      const auto metric = [](const char *label, float milliseconds, bool recorded) {
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("%s", label);
+        ImGui::TextWrapped("%s", DiagnosticTiming(milliseconds, recorded).c_str());
+      };
+      metric("CPU frame", cpuFrame, cpuFrame > 0.0f);
+      metric("CPU p95", summary.p95CpuFrameMs, summary.frameCount > 0);
+      metric("Known GPU", latest.timing.gpuKnownMs, DiagnosticsHasGpuTiming(latest));
+      ImGui::EndTable();
+    }
+    ImGui::TextWrapped("Frame %llu  |  %u active passes / %u skipped",
+        static_cast<unsigned long long>(latest.frameIndex), latest.graph.activePasses, latest.graph.skippedPasses);
+  }
   const auto &resources = latest.resources;
   const auto blocked = std::ranges::count_if(renderPassToggles_, [](const RenderPassToggle &pass) {
     return pass.enabled && pass.state == GuiRenderPassState::Blocked;
@@ -16036,32 +16072,11 @@ void GuiManager::drawRendererDiagnosticsOverview() {
   if (blocked == 0 && !workloadWarning && warnings == 0 && errors == 0)
     ImGui::TextWrapped("No blocked passes, warnings, or errors in the available data.");
 
-  ImGui::SeparatorText("Frame timing");
-  if (!latest.valid) {
-    ImGui::TextWrapped("Waiting for the first frame snapshot.");
-    return;
-  }
-  ImGui::TextWrapped("Last published frame %llu", static_cast<unsigned long long>(latest.frameIndex));
-  const auto &summary = rendererTelemetry_.summary;
-  const float cpuFrame = TelemetryPhaseMs(latest, GuiRendererTelemetryPhase::Frame);
-  const float cellPadding = 2.0f * ImGui::GetStyle().CellPadding.x;
-  const float metricWidth = ImGui::CalcTextSize(kDiagnosticUnavailable).x + cellPadding;
-  const int columns = ImGui::GetContentRegionAvail().x >= 3.0f * metricWidth ? 3 : 1;
-  if (ImGui::BeginTable("##OverviewTiming", columns, ImGuiTableFlags_SizingStretchSame)) {
-    const auto metric = [](const char *label, float milliseconds, bool recorded) {
-      ImGui::TableNextColumn();
-      ImGui::TextDisabled("%s", label);
-      ImGui::TextWrapped("%s", DiagnosticTiming(milliseconds, recorded).c_str());
-    };
-    metric("CPU frame", cpuFrame, cpuFrame > 0.0f);
-    metric("CPU p95", summary.p95CpuFrameMs, summary.frameCount > 0);
-    metric("Known GPU", latest.timing.gpuKnownMs, DiagnosticsHasGpuTiming(latest));
-    ImGui::EndTable();
-  }
   const auto &history = rendererTelemetry_.history;
   if (history.size() > 1) {
+    ImGui::SeparatorText("Frame history");
     PlotDiagnosticsHistory("##OverviewCpuHistory", "CPU frame history (ms)", history,
-        &GuiRendererTelemetryHistorySample::cpuFrameMs, std::max({16.67f, summary.maxCpuFrameMs, cpuFrame}),
+        &GuiRendererTelemetryHistorySample::cpuFrameMs, std::max(16.67f, rendererTelemetry_.summary.maxCpuFrameMs),
         3.0f * ImGui::GetTextLineHeightWithSpacing());
   }
 }
@@ -16169,106 +16184,111 @@ void GuiManager::drawRendererDiagnosticsPasses() {
     ImGui::TextDisabled("No render passes available");
     return;
   }
-  ImGui::SetNextItemWidth(-FLT_MIN);
-  ImGui::InputTextWithHint("##PassSearch", "Search passes", &rendererDiagnosticsPassSearch_);
-  ImGui::TextUnformatted("Pass status");
-  ImGui::SetNextItemWidth(-FLT_MIN);
-  ImGui::Combo("##PassStatus", &rendererDiagnosticsPassFilter_,
-               "All states\0Active\0Disabled\0Blocked\0Not needed\0Pending\0");
-  ImGui::BeginDisabled(rendererDiagnosticsPassFilter_ == 0 && rendererDiagnosticsPassSearch_.empty());
-  if (ImGui::SmallButton("Reset filters")) {
-    rendererDiagnosticsPassFilter_ = 0;
-    rendererDiagnosticsPassSearch_.clear();
-  }
-  ImGui::EndDisabled();
+
+  auto selected = std::ranges::find_if(renderPassToggles_, [&](const auto &pass) {
+    return SameRenderPass(pass, rendererDiagnosticsSelectedPassId_, rendererDiagnosticsSelectedPassName_);
+  });
   const auto matches = [&](const RenderPassToggle &pass) {
     return (rendererDiagnosticsPassFilter_ == 0 || pass.state == kDiagnosticsPassFilters[rendererDiagnosticsPassFilter_]) &&
            (rendererDiagnosticsPassFilter_ != kDiagnosticsBlockedPassFilter || pass.enabled) &&
            (ContainsCaseInsensitive(pass.name, rendererDiagnosticsPassSearch_) ||
             ContainsCaseInsensitive(pass.dependencyNote, rendererDiagnosticsPassSearch_));
   };
-  const auto count = std::ranges::count_if(renderPassToggles_, matches);
-  ImGui::TextDisabled("%td of %zu passes", count, renderPassToggles_.size());
-  const auto &latest = rendererTelemetry_.latest;
-  if (latest.valid) {
-    ImGui::TextWrapped("Last frame  %u active / %u skipped", latest.graph.activePasses,
-                       latest.graph.skippedPasses);
-  }
-  if (ImGui::SmallButton("Enable all passes")) {
-    for (auto &pass : renderPassToggles_)
-      pass.enabled = true;
-  }
-  const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
-  const float disableWidth = ImGui::CalcTextSize("Disable optional").x +
-                             2.0f * ImGui::GetStyle().FramePadding.x;
-  if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + disableWidth <= right)
+
+  const auto &style = ImGui::GetStyle();
+  const float width = ImGui::GetContentRegionAvail().x;
+  const float rowHeight = ImGui::GetFrameHeightWithSpacing();
+  const float optionsWidth = ImGui::CalcTextSize("Options").x + 2.0f * style.FramePadding.x;
+  const float statusWidth = ImGui::CalcTextSize("Not needed").x + 2.0f * style.FramePadding.x + ImGui::GetFrameHeight();
+  const float searchMin = ImGui::CalcTextSize("Search passes").x + 2.0f * style.FramePadding.x;
+  const bool inlineStatus = width >= searchMin + statusWidth + optionsWidth + 2.0f * style.ItemSpacing.x;
+  const bool inlineOptions = width >= searchMin + optionsWidth + style.ItemSpacing.x;
+  const auto drawStatus = [&](float itemWidth) {
+    ImGui::SetNextItemWidth(itemWidth);
+    ImGui::Combo("##PassStatus", &rendererDiagnosticsPassFilter_,
+                 "All states\0Active\0Disabled\0Blocked\0Not needed\0Pending\0");
+    ShowItemTooltip("Filter by effective pass state");
+  };
+
+  const float searchWidth = width - (inlineOptions ? optionsWidth + style.ItemSpacing.x : 0.0f) -
+      (inlineStatus ? statusWidth + style.ItemSpacing.x : 0.0f);
+  ImGui::SetNextItemWidth(std::max(1.0f, searchWidth));
+  ImGui::InputTextWithHint("##PassSearch", "Search passes", &rendererDiagnosticsPassSearch_);
+  if (inlineStatus) {
     ImGui::SameLine();
-  if (ImGui::SmallButton("Disable optional")) {
-    for (auto &pass : renderPassToggles_)
-      pass.enabled = pass.locked;
+    drawStatus(statusWidth);
   }
+  if (inlineOptions)
+    ImGui::SameLine();
+  if (ImGui::Button("Options##PassOptions"))
+    ImGui::OpenPopup("##PassOptions");
+  ShowItemTooltip("Filters and pass controls");
 
-  if (count > 0) {
-    const float dpi = ImGui::GetStyle().FontScaleDpi;
-    const float rowHeight = ImGui::GetTextLineHeightWithSpacing();
-    const float height = std::min(rowHeight * (static_cast<float>(count) + 1.3f),
-                                  std::clamp(ImGui::GetContentRegionAvail().y * 0.48f,
-                                             rowHeight * 4.0f, 240.0f * dpi));
-    constexpr auto flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
-        ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp;
-    if (ImGui::BeginTable("##DiagnosticsPasses", 2, flags, {0.0f, height})) {
-      ImGui::TableSetupColumn("Pass", ImGuiTableColumnFlags_WidthStretch);
-      ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed,
-                              ImGui::CalcTextSize("Not needed").x);
-      ImGui::TableSetupScrollFreeze(0, 1);
-      ImGui::TableHeadersRow();
-      for (const auto &pass : renderPassToggles_) {
-        if (!matches(pass))
-          continue;
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn();
-        const bool selected = SameRenderPass(pass, rendererDiagnosticsSelectedPassId_,
-                                             rendererDiagnosticsSelectedPassName_);
-        if (ImGui::Selectable(pass.name.c_str(), selected, ImGuiSelectableFlags_SpanAllColumns)) {
-          rendererDiagnosticsSelectedPassId_ = pass.passId;
-          rendererDiagnosticsSelectedPassName_ = pass.name;
-        }
-        ShowItemTooltip(pass.name);
-        ImGui::TableNextColumn();
-        const auto *state = RenderPassStateLabel(pass.state);
-        if (pass.state == GuiRenderPassState::Blocked)
-          ImGui::TextColored(ImVec4(1.0f, 0.68f, 0.22f, 1.0f), "%s", state);
-        else
-          ImGui::TextUnformatted(state);
-      }
-      ImGui::EndTable();
+  const auto &latest = rendererTelemetry_.latest;
+  const auto drawCount = [&] {
+    ImGui::TextDisabled("%td of %zu passes", std::ranges::count_if(renderPassToggles_, matches),
+                        renderPassToggles_.size());
+  };
+  const bool showCount = ImGui::GetContentRegionAvail().y >= 10.0f * rowHeight;
+  bool openDetails = false;
+  if (ImGui::BeginPopup("##PassOptions")) {
+    if (!inlineStatus) {
+      drawStatus(-FLT_MIN);
+      ImGui::Separator();
     }
-  } else {
-    ImGui::TextDisabled("No passes match the filters");
+    if (!showCount)
+      drawCount();
+    if (ImGui::MenuItem("Reset filters", nullptr, false,
+                        rendererDiagnosticsPassFilter_ != 0 || !rendererDiagnosticsPassSearch_.empty())) {
+      rendererDiagnosticsPassFilter_ = 0;
+      rendererDiagnosticsPassSearch_.clear();
+    }
+    openDetails = ImGui::MenuItem("Inspect selected pass", nullptr, false, selected != renderPassToggles_.end());
+    ImGui::Separator();
+    if (ImGui::MenuItem("Enable all passes")) {
+      for (auto &pass : renderPassToggles_)
+        pass.enabled = true;
+    }
+    if (ImGui::MenuItem("Disable optional")) {
+      for (auto &pass : renderPassToggles_)
+        pass.enabled = pass.locked;
+    }
+    ImGui::EndPopup();
+  }
+  if (showCount) {
+    drawCount();
+    if (latest.valid) {
+      const auto text = std::format("Last frame  {} active / {} skipped",
+                                    latest.graph.activePasses, latest.graph.skippedPasses);
+      if (ImGui::GetItemRectSize().x + style.ItemSpacing.x + ImGui::CalcTextSize(text.c_str()).x <= width)
+        ImGui::SameLine();
+      ImGui::TextWrapped("%s", text.c_str());
+    }
   }
 
-  const auto selected = std::ranges::find_if(renderPassToggles_, [&](const auto &pass) {
-    return SameRenderPass(pass, rendererDiagnosticsSelectedPassId_, rendererDiagnosticsSelectedPassName_);
-  });
-  if (selected == renderPassToggles_.end()) {
-    ImGui::TextDisabled("Select a pass for details");
-    return;
-  }
+  const auto drawDetails = [&] {
+    if (selected == renderPassToggles_.end()) {
+      ImGui::TextWrapped("Select a pass for details.");
+      return;
+    }
+    ImGui::SeparatorText("Selected pass");
+    ImGui::TextWrapped("%s", selected->name.c_str());
+    if (!matches(*selected))
+      ImGui::TextDisabled("Outside the current filters");
+    ImGui::TextWrapped("State  %s", RenderPassStateLabel(selected->state));
+    ImGui::BeginDisabled(selected->locked);
+    ImGui::Checkbox("Enabled (requested)", &selected->enabled);
+    ImGui::EndDisabled();
+    if (selected->locked && selected->dependencyNote.empty())
+      ImGui::TextWrapped("Protected core pass");
+    if (!selected->dependencyNote.empty())
+      ImGui::TextWrapped("%s", selected->dependencyNote.c_str());
 
-  ImGui::SeparatorText("Selected pass");
-  ImGui::TextWrapped("%s", selected->name.c_str());
-  ImGui::Text("State  %s", RenderPassStateLabel(selected->state));
-  ImGui::BeginDisabled(selected->locked);
-  ImGui::Checkbox("Enabled (requested)", &selected->enabled);
-  ImGui::EndDisabled();
-  if (selected->locked && selected->dependencyNote.empty())
-    ImGui::TextWrapped("Protected core pass");
-  if (!selected->dependencyNote.empty())
-    ImGui::TextWrapped("%s", selected->dependencyNote.c_str());
-
-  const auto sample = std::ranges::find(latest.passes, selected->name,
-                                        &GuiRendererPassTelemetry::name);
-  if (latest.valid && sample != latest.passes.end()) {
+    const auto sample = std::ranges::find(latest.passes, selected->name, &GuiRendererPassTelemetry::name);
+    if (!latest.valid || sample == latest.passes.end()) {
+      ImGui::TextDisabled("Waiting for pass telemetry");
+      return;
+    }
     if (!sample->status.empty() && sample->status != RenderPassStateLabel(selected->state))
       ImGui::TextWrapped("Last frame  %s", sample->status.c_str());
     if (!sample->blocker.empty() && !ContainsCaseInsensitive(selected->dependencyNote, sample->blocker))
@@ -16281,8 +16301,82 @@ void GuiManager::drawRendererDiagnosticsPasses() {
       ImGui::Text("Known GPU  %.3f ms", sample->gpuKnownMs);
     else
       ImGui::TextDisabled("Known GPU  Unavailable");
+  };
+
+  const auto available = ImGui::GetContentRegionAvail();
+  const bool sideBySide = available.x >= 34.0f * ImGui::GetFontSize() && available.y >= 5.0f * rowHeight;
+  const bool stacked = !sideBySide && available.y >= 9.0f * rowHeight;
+  const bool inlineDetails = sideBySide || stacked;
+  const float bodyHeight = std::max(rowHeight, available.y);
+  const float listHeight = stacked ? bodyHeight * 0.5f : bodyHeight;
+  const float listWidth = sideBySide ? (available.x - style.ItemSpacing.x) * 0.55f : 0.0f;
+  const ImVec2 listSize(listWidth, listHeight);
+
+  if (std::ranges::none_of(renderPassToggles_, matches)) {
+    if (ImGui::BeginChild("##DiagnosticsPassEmptyList", listSize))
+      ImGui::TextWrapped("No passes match the filters.");
+    ImGui::EndChild();
   } else {
-    ImGui::TextDisabled("Waiting for pass telemetry");
+    constexpr auto flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
+        ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp;
+    if (ImGui::BeginTable("##DiagnosticsPasses", 2, flags, listSize)) {
+      ImGui::TableSetupColumn("Pass", ImGuiTableColumnFlags_WidthStretch);
+      ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthFixed,
+                              ImGui::CalcTextSize("Not needed").x);
+      if (listHeight >= 2.0f * rowHeight) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableHeadersRow();
+      }
+      for (auto passIt = renderPassToggles_.begin(); passIt != renderPassToggles_.end(); ++passIt) {
+        const auto &pass = *passIt;
+        if (!matches(pass))
+          continue;
+        if (pass.passId)
+          ImGui::PushID(static_cast<int>(*pass.passId));
+        else
+          ImGui::PushID(pass.name.c_str());
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        const bool isSelected = passIt == selected;
+        if (ImGui::Selectable(pass.name.c_str(), isSelected, ImGuiSelectableFlags_SpanAllColumns)) {
+          selected = passIt;
+          rendererDiagnosticsSelectedPassId_ = pass.passId;
+          rendererDiagnosticsSelectedPassName_ = pass.name;
+          openDetails = !inlineDetails;
+        }
+        ShowItemTooltip(pass.name);
+        ImGui::TableNextColumn();
+        const auto *state = RenderPassStateLabel(pass.state);
+        if (pass.state == GuiRenderPassState::Blocked)
+          ImGui::TextColored(ImVec4(1.0f, 0.68f, 0.22f, 1.0f), "%s", state);
+        else
+          ImGui::TextUnformatted(state);
+        ImGui::PopID();
+      }
+      ImGui::EndTable();
+    }
+  }
+
+  if (inlineDetails) {
+    if (sideBySide)
+      ImGui::SameLine();
+    const float detailHeight = sideBySide ? bodyHeight : std::max(rowHeight, ImGui::GetContentRegionAvail().y);
+    if (ImGui::BeginChild("##DiagnosticsPassDetails", {0.0f, detailHeight}, ImGuiChildFlags_Borders))
+      drawDetails();
+    ImGui::EndChild();
+  }
+
+  if (openDetails)
+    ImGui::OpenPopup("##DiagnosticsPassDetailsPopup");
+  if (ImGui::IsPopupOpen("##DiagnosticsPassDetailsPopup")) {
+    const auto size = ImGui::GetMainViewport()->WorkSize;
+    const float maxWidth = std::max(1.0f, std::min(420.0f * style.FontScaleDpi, size.x));
+    const float minWidth = std::min(260.0f * style.FontScaleDpi, maxWidth);
+    ImGui::SetNextWindowSizeConstraints({minWidth, 0.0f}, {maxWidth, std::max(1.0f, size.y)});
+    if (ImGui::BeginPopup("##DiagnosticsPassDetailsPopup")) {
+      drawDetails();
+      ImGui::EndPopup();
+    }
   }
 }
 

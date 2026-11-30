@@ -3,6 +3,8 @@
 #include <imgui_internal.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -14,10 +16,47 @@ inline nlohmann::json inspectedProperty;
 inline nlohmann::json renderedMeasurement;
 inline nlohmann::json diagnosticsTiming;
 inline int diagnosticsTimingGuiFrame{};
+inline std::unordered_map<std::string, ImRect> nativeWidgets;
+inline int nativeWidgetsFrame{};
+inline nlohmann::json passDetails;
+inline int passDetailsFrame{};
+inline std::optional<ImVec2> replayMousePosition;
+
+inline void ApplyReplayMousePosition() {
+  if (replayMousePosition)
+    ImGui::GetIO().AddMousePosEvent(replayMousePosition->x, replayMousePosition->y);
+}
 
 inline bool ObserveWidget(std::string_view label, bool result) {
   if (const auto id = ImGui::GetItemID()) widgetLabels.insert_or_assign(id, label);
   return result;
+}
+
+inline bool ObserveNativeWidget(std::string_view label, bool result) {
+  ObserveWidget(label, result);
+  const int frame = ImGui::GetFrameCount();
+  if (nativeWidgetsFrame != frame) {
+    nativeWidgetsFrame = frame;
+    nativeWidgets.clear();
+  }
+  if (ImGui::IsItemVisible() && !(GImGui->LastItemData.ItemFlags & ImGuiItemFlags_Disabled)) {
+    const auto origin = ImGui::GetMainViewport()->Pos;
+    const auto lower = ImGui::GetItemRectMin(), upper = ImGui::GetItemRectMax();
+    const auto clip = ImGui::GetCurrentWindow()->ClipRect;
+    const ImRect target({std::max(lower.x, clip.Min.x) - origin.x, std::max(lower.y, clip.Min.y) - origin.y},
+                        {std::min(upper.x, clip.Max.x) - origin.x, std::min(upper.y, clip.Max.y) - origin.y});
+    if (target.GetWidth() > 0 && target.GetHeight() > 0)
+      nativeWidgets.insert_or_assign(std::string(label), target);
+  }
+  return result;
+}
+
+inline void ObservePassDetails(const auto &pass) {
+  const auto *window = ImGui::GetCurrentWindow();
+  passDetailsFrame = ImGui::GetFrameCount();
+  passDetails = {{"name", pass.name}, {"requested", pass.enabled}, {"protected", pass.locked},
+                 {"popup", (window->RootWindow->Flags & ImGuiWindowFlags_Popup) != 0},
+                 {"visible", ImGui::IsItemVisible()}};
 }
 
 inline void ObserveProperty(std::string_view guid, std::string_view filter,

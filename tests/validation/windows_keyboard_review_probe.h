@@ -1,7 +1,7 @@
 #pragma once
 
 // This header is included exclusively by the private Application.cpp copy
-// built by the Windows release regression. It sends keyboard messages through
+// built by the Windows release regression. It sends input messages through
 // the running GLFW window and records passive observations after real frames.
 #include <imgui_internal.h>
 #include <nlohmann/json.hpp>
@@ -48,6 +48,15 @@ class Playback {
       } else {
         for (auto key = keys.rbegin(); key != keys.rend(); ++key) DispatchKey(native, *key, false);
       }
+    } else if (action_ == "click") {
+      const auto position = command_->at("position").get<std::array<int, 2>>();
+      const auto location = MAKELPARAM(position[0], position[1]);
+      // GLFW polls the real cursor for a hidden window. Supply the intended
+      // client position after backend polling without moving the desktop cursor.
+      const auto origin = ImGui::GetMainViewport()->Pos;
+      replayMousePosition = ImVec2(origin.x + position[0], origin.y + position[1]);
+      if (frame_ == 1) SendMessageW(native, WM_LBUTTONDOWN, MK_LBUTTON, location);
+      if (frame_ == 2) SendMessageW(native, WM_LBUTTONUP, 0, location);
     } else if (action_ == "text") {
       SendText(native, command_->at("text").get<std::string>());
     } else if (action_ == "screenshot") {
@@ -59,6 +68,10 @@ class Playback {
       if (panel->DockId)
         ImGui::DockContextProcessUndockWindow(ImGui::GetCurrentContext(), panel);
       ImGui::SetWindowSize("###Renderer Telemetry", {size[0], size[1]});
+      if (command_->contains("position")) {
+        const auto position = command_->at("position").get<std::array<float, 2>>();
+        ImGui::SetWindowPos("###Renderer Telemetry", {position[0], position[1]});
+      }
       ImGui::GetPlatformIO().Platform_SetClipboardTextFn = [](ImGuiContext *, const char *text) {
         diagnosticsClipboard = text;
       };
@@ -71,6 +84,7 @@ class Playback {
     if (!command_) return;
     ++frame_;
     if (action_ == "keys" && frame_ < 2) return;
+    if (action_ == "click" && frame_ < 3) return;
     if (action_ == "wait" && frame_ < command_->value("frames", 1u)) return;
     if (action_ == "telemetry") renderer.writeCaptureTelemetry(command_->at("path").get<std::string>());
 
@@ -87,11 +101,25 @@ class Playback {
         result["diagnosticsVisible"] = diagnostics->LastFrameActive == context->FrameCount &&
             !diagnostics->Hidden && !diagnostics->Collapsed;
         result["diagnosticsSize"] = {diagnostics->Size.x, diagnostics->Size.y};
+        result["diagnosticsPosition"] = {diagnostics->Pos.x, diagnostics->Pos.y};
         result["diagnosticsDocked"] = diagnostics->DockId != 0;
         result["diagnosticsMinSize"] = {context->Style.WindowMinSize.x, context->Style.WindowMinSize.y};
       }
       if (diagnosticsTimingGuiFrame == context->FrameCount)
         result["diagnosticsTiming"] = diagnosticsTiming;
+      if (nativeWidgetsFrame == context->FrameCount) {
+        const auto *viewport = ImGui::GetMainViewport();
+        result["editorWorkRect"] = {viewport->WorkPos.x, viewport->WorkPos.y, viewport->WorkSize.x, viewport->WorkSize.y};
+        for (const auto &[label, rectangle] : nativeWidgets) {
+          const auto center = rectangle.GetCenter();
+          result["nativeWidgets"][label] = {center.x, center.y};
+        }
+        if (const auto *controls = ImGui::FindWindowByName("Scene Controls"))
+          result["sceneControlsGeometry"] = {controls->DockId, controls->Pos.x, controls->Pos.y,
+                                              controls->Size.x, controls->Size.y};
+      }
+      if (passDetailsFrame == context->FrameCount)
+        result["passDetails"] = passDetails;
       if (const auto focus = widgetLabels.find(context->NavId); focus != widgetLabels.end())
         result["focusedWidget"] = focus->second;
       result["frame"] = context->FrameCount;
@@ -101,6 +129,7 @@ class Playback {
     if (!diagnosticsClipboard.empty()) result["diagnosticsClipboard"] = diagnosticsClipboard;
     std::ofstream reply("keyboard-result-" + std::to_string(sequence_) + ".json", std::ios::binary);
     reply << result.dump() << '\n';
+    replayMousePosition.reset();
     command_.reset();
     ++sequence_;
   }
