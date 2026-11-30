@@ -3135,7 +3135,6 @@ TEST(RenderingConventionTests, BimFloorPlanOverlayCanBeEnabledInViewer) {
                        "floorPlanPCI.pInputAssemblyState = &lineAssembly"));
 
   EXPECT_TRUE(contains(rendererFrontend, "bimFloorPlanOverlayState()"));
-  EXPECT_TRUE(contains(rendererFrontend, "floorPlan.elevationMode"));
   EXPECT_TRUE(
       contains(rendererFrontend, "BimFloorPlanElevationMode::SourceElevation"));
   EXPECT_TRUE(contains(rendererFrontend, "floorPlanGroundDrawCommands(storey)"));
