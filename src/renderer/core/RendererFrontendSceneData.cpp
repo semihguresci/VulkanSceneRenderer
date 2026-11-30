@@ -57,8 +57,6 @@ const geometry::GltfSourceInventory& cameraGltfSource(const scene::SceneManager&
   const auto* inventory = scene.loadedPrimaryFileInventory();
   if (!inventory || scene.hasLinkedScene())
     throw std::runtime_error("A glTF dataset requires a directly loaded asset with retained source fingerprints");
-  if (scene.gaussianSplatAsset())
-    throw std::runtime_error("A glTF camera dataset requires opaque and alpha-mask triangle surfaces");
   if (scene.selectedScene() > std::numeric_limits<uint32_t>::max())
     throw std::runtime_error("The glTF scene index exceeds the label identity range");
   return *inventory;
@@ -66,8 +64,6 @@ const geometry::GltfSourceInventory& cameraGltfSource(const scene::SceneManager&
 
 std::vector<std::optional<robotics::GltfSensorLabelIdentity>> cameraGltfObjectIdentities(
     const SceneController& controller, const scene::SceneGraph& graph) {
-  if (!controller.transparentDrawCommands().empty())
-    throw std::runtime_error("A glTF camera dataset does not support active alpha-blended or transmissive surfaces");
   const auto count = controller.objectData().size();
   std::vector<std::optional<robotics::GltfSensorLabelIdentity>> identities(count);
   bool anyAuthoredSurface = false;
@@ -341,6 +337,10 @@ void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& dir
     const auto& inventory = cameraGltfSource(scene);
     robotics::validateGltfSensorLabelsSource(*gltfLabels, inventory, scene.importScale(),
                                             static_cast<uint32_t>(scene.selectedScene()));
+    if (scene.gaussianSplatAsset())
+      throw std::runtime_error("A glTF camera dataset requires opaque and alpha-mask triangle surfaces");
+    if (!controller.transparentDrawCommands().empty())
+      throw std::runtime_error("A glTF camera dataset does not support active alpha-blended or transmissive surfaces");
     const auto objects = cameraGltfObjectIdentities(controller, sceneGraph_);
     capture.gltfLabels.resize(objects.size());
     std::vector<bool> seen(gltfLabels->instances.size());

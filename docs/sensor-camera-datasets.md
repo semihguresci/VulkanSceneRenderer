@@ -103,10 +103,10 @@ from the authored glTF and an optional zero-based `instanceIndex` from
 All primitives in one selected occurrence share its label. The order of
 GPU object slots and the camera viewpoint have no effect on these IDs.
 
-The template gives every visible authored occurrence an `instanceId`
-and the class `part` with `semanticId` 1. Edit `classes` to name your
-classes and give each one a positive UINT32 `semanticId`. Assign each
-selected occurrence's `semanticId` and unique positive UINT32 `instanceId`
+The template gives every visible authored triangle occurrence an `instanceId`
+and the class `part` with `semanticId` 1, regardless of its material. Edit
+`classes` to name your classes and give each one a positive UINT32 `semanticId`.
+Assign each selected occurrence's `semanticId` and unique positive UINT32 `instanceId`
 in `instances`. Remove rows for objects you want to leave unlabelled.
 Capture rejects a stale source receipt, scene or unit mismatch, and a
 label whose authored occurrence has no visible geometry in the selected

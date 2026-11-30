@@ -305,7 +305,7 @@ def capture(renderer, work, model, sidecar, settings, name, *, normals=False,
 
 
 def verify_template(renderer, work, model, source, identities, *, scene=None):
-    name = "template" if scene is None else f"template-scene-{scene}"
+    name = f"{model.stem}-template" if scene is None else f"{model.stem}-template-scene-{scene}"
     path = work / f"label-{name}.json"
     arguments = ["--model", str(model), "--import-scale", "1", "--hidden", "--no-ui", "--validation",
                  "--no-ray-query", "--no-ddgi", "--write-sensor-gltf-labels", str(path)]
@@ -323,7 +323,7 @@ def verify_template(renderer, work, model, source, identities, *, scene=None):
     assert sorted(row["instanceId"] for row in rows) == list(range(1, len(identities) + 1)), rows
     assert {row["semanticId"] for row in rows} == {1}, rows
     if scene is None:
-        run_validated(renderer, work, arguments, "existing-template", failure="exists")
+        run_validated(renderer, work, arguments, f"existing-{name}", failure="exists")
         assert path.read_bytes() == saved, "Rejected template publication overwrote the existing mapping"
     return rows
 
@@ -399,6 +399,7 @@ def main():
     binary_image, binary_stats = verify_dataset(binary, binary_mapping, BASE_POSES[:1], normals=False)[0]
     assert binary_image == {name: baseline_image[name] for name in CHANNELS}, "GLB or normals toggle changed shared channels"
     verify_stale(renderer, work, model, labels, static)
+    verify_template(renderer, work, blended, blended_mapping["source"], identities | {(1, None)})
     capture(renderer, work, blended, labels_blended, static, "rejected-blend", failure=BLENDED_SURFACE_ERROR)
     capture(renderer, work, model, labels, static, "rejected-blend-variant", variant=0, failure=BLENDED_SURFACE_ERROR)
     opaque_variant = capture(renderer, work, blended, labels_blended, static, "opaque-variant", normals=True, variant=0)
