@@ -334,26 +334,26 @@ void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& dir
   if (!svc_.config.sensorCameraPlayback || !capture.directory.empty())
     throw std::logic_error("Sensor camera playback is unavailable or has already started");
   std::string labelManifest;
-  if (const auto& labels = svc_.config.sensorGltfLabels) {
+  if (const auto& gltfLabels = svc_.config.sensorGltfLabels) {
     prepareGltfSensorScene();
     const auto& scene = *subs_.sceneManager;
     const auto& controller = *subs_.sceneController;
     const auto& inventory = cameraGltfSource(scene);
-    robotics::validateGltfSensorLabelsSource(*labels, inventory, scene.importScale(),
+    robotics::validateGltfSensorLabelsSource(*gltfLabels, inventory, scene.importScale(),
                                             static_cast<uint32_t>(scene.selectedScene()));
     const auto objects = cameraGltfObjectIdentities(controller, sceneGraph_);
     capture.gltfLabels.resize(objects.size());
-    std::vector<bool> seen(labels->instances.size());
+    std::vector<bool> seen(gltfLabels->instances.size());
     for (size_t index = 0; index < objects.size(); ++index) {
       if (!objects[index]) continue;
-      if (const auto* instance = robotics::findGltfSensorInstance(*labels, *objects[index])) {
+      if (const auto* instance = robotics::findGltfSensorInstance(*gltfLabels, *objects[index])) {
         capture.gltfLabels[index] = {instance->instanceId, instance->semanticId};
-        seen[static_cast<size_t>(instance - labels->instances.data())] = true;
+        seen[static_cast<size_t>(instance - gltfLabels->instances.data())] = true;
       }
     }
     for (size_t index = 0; index < seen.size(); ++index) {
       if (seen[index]) continue;
-      const auto source = labels->instances[index].source;
+      const auto source = gltfLabels->instances[index].source;
       throw std::runtime_error(std::format("glTF sensor label for node {}{} has no visible drawable in the active scene",
           source.nodeIndex, source.instanceIndex ? std::format(" instance {}", *source.instanceIndex) : ""));
     }
@@ -362,7 +362,7 @@ void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& dir
     capture.gltfGraphIdentity = sceneGraph_.identity();
     capture.gltfGraphRevision = sceneGraph_.revision();
     capture.gltfObjectRevision = controller.objectDataRevision();
-    labelManifest = robotics::serializeGltfSensorLabelManifest(*labels);
+    labelManifest = robotics::serializeGltfSensorLabelManifest(*gltfLabels);
   } else {
     const auto* bim = subs_.bimManager.get();
     const auto* labels = bim ? bim->sensorLabels() : nullptr;
