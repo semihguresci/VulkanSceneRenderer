@@ -58,7 +58,28 @@ def compile_copy(ninja, build, work, original, code, target):
     return obj
 
 
-def build_probe(build, work, smoke_only):
+def observe_diagnostics_widgets(source):
+    controls = {
+        'ImGui::Button(section.label)': 'section.label',
+        'ImGui::BeginCombo("##DiagnosticsSection", current->label)': '"Diagnostics section"',
+        'ImGui::Selectable(section.label, selected)': 'section.label',
+        'ImGui::Button("Report##DiagnosticReport")': '"Report"',
+        'ImGui::MenuItem("Copy frame report")': '"Copy frame report"',
+        'ImGui::Button(paused ? "Resume live###TimingPlayback" : "Pause timing###TimingPlayback")':
+            'paused ? "Resume live" : "Pause timing"',
+    }
+    for expression, label in controls.items():
+        source = replace_once(source, expression, f'keyboard_review_test::ObserveWidget({label}, {expression})')
+    snapshot = ('  const auto &telemetry = rendererDiagnosticsPausedTiming_ ? '
+                '*rendererDiagnosticsPausedTiming_ : rendererTelemetry_;\n')
+    return replace_once(source, snapshot, snapshot +
+        '  keyboard_review_test::diagnosticsTimingGuiFrame = ImGui::GetFrameCount();\n'
+        '  keyboard_review_test::diagnosticsTiming = {{"shown", telemetry.latest.frameIndex},\n'
+        '      {"live", rendererTelemetry_.latest.frameIndex}, {"valid", telemetry.latest.valid},\n'
+        '      {"paused", rendererDiagnosticsPausedTiming_.has_value()}};\n')
+
+
+def build_probe(build, work, smoke_only, diagnostics_workflow=False):
     cache = (build / 'CMakeCache.txt').read_text(encoding='utf-8')
     if 'CMAKE_BUILD_TYPE:STRING=Release' not in cache:
         raise RuntimeError('This workflow requires a Ninja Release build')
@@ -81,11 +102,15 @@ def build_probe(build, work, smoke_only):
                         '    if (renderer_->gfxCaptureComplete()) break;')
     target = 'src/CMakeFiles/VulkanSceneRenderer_Core.dir/app/Application.cpp.obj'
     objects = [compile_copy(ninja, build, work, src, code, target)]
-    if not smoke_only:
+    if diagnostics_workflow or not smoke_only:
         gui_src = REPO / 'src/utility/GuiManager.cpp'
         source = gui_src.read_text(encoding='utf-8')
         source = replace_once(source, '#include <imgui_stdlib.h>',
                               '#include <imgui_stdlib.h>\n#include "' + OBSERVATION_HEADER.as_posix() + '"')
+    if diagnostics_workflow:
+        target = 'src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/GuiManager.cpp.obj'
+        objects.append(compile_copy(ninja, build, work, gui_src, observe_diagnostics_widgets(source), target))
+    elif not smoke_only:
         property_row = ('                  ImGui::TextWrapped("%s", property.value.c_str());\n'
                         '                  ImGui::TableNextColumn();\n'
                         '                  ImGui::TextWrapped("%s", property.category.c_str());')
@@ -411,11 +436,68 @@ def keyboard_review(editor, work, expected_revision=None):
     print('Restored and exported the sectioned viewpoint with the selected IFC GUID.', flush=True)
 
 
+def diagnostics_workflow(editor):
+    def size(width, height):
+        state = editor.command('diagnostics-size', size=[width, height])
+        min_width, min_height = state['diagnosticsMinSize']
+        assert width >= min_width and height >= min_height, state
+        editor.observe('requested floating diagnostics window size', lambda state:
+            not state['diagnosticsDocked'] and state['diagnosticsSize'] == [width, height])
+
+    def choose(label):
+        editor.tab_to(label)
+        editor.keys('Enter')
+
+    def timing(expect_paused):
+        def matching(state):
+            sample = state.get('diagnosticsTiming', {})
+            return sample if sample.get('valid') and sample['paused'] == expect_paused else None
+        return editor.observe('valid paused timing' if expect_paused else 'valid live timing', matching)
+
+    editor.keys('Ctrl', 'Shift', 'D')
+    editor.observe('Renderer Diagnostics after native shortcut', lambda state: state.get('diagnosticsVisible'))
+    size(980, 620)
+    choose('Timing')
+    before = timing(False)
+    choose('Pause timing')
+    paused = timing(True)
+    assert paused['shown'] >= before['shown'], (before, paused)
+    later = editor.command('wait', frames=12)['diagnosticsTiming']
+    assert later['paused'] and later['shown'] == paused['shown'] and later['live'] > paused['live'], later
+
+    size(320, 420)
+    assert timing(True)['shown'] == paused['shown']
+    choose('Diagnostics section')
+    editor.keys('Down')
+    editor.widget_focus('Passes')
+    editor.keys('Enter')
+    editor.observe('leaving Timing in the compact selector', lambda state: 'diagnosticsTiming' not in state)
+    choose('Diagnostics section')
+    editor.keys('Up')
+    editor.widget_focus('Timing')
+    editor.keys('Enter')
+    assert timing(True)['shown'] == paused['shown']
+    editor.capture('diagnostics-timing-paused.png')
+    choose('Resume live')
+    resumed = timing(False)
+    assert resumed['shown'] > paused['shown'] and resumed['shown'] == resumed['live'], resumed
+
+    size(235, 125)
+    choose('Report')
+    choose('Copy frame report')
+    report = editor.observe('copied frame report', lambda state: state.get('diagnosticsClipboard'))
+    assert all(field in report for field in ('Renderer Diagnostics', 'Window client', 'Framebuffer')), report
+    (editor.work / 'diagnostics-frame-report.txt').write_text(report, encoding='utf-8')
+    print('Verified wide and compact Diagnostics navigation, held timing and resume, and a reachable Report menu.', flush=True)
+
+
 def main():
     arguments = argparse.ArgumentParser(description=__doc__)
     arguments.add_argument('--build-dir', required=True, type=Path)
     arguments.add_argument('--output-dir', required=True, type=Path)
-    arguments.add_argument('--smoke-only', action='store_true', help='Verify native playback without running the review')
+    workflows = arguments.add_mutually_exclusive_group()
+    workflows.add_argument('--smoke-only', action='store_true', help='Verify native playback without running the review')
+    workflows.add_argument('--diagnostics-workflow', action='store_true', help='Exercise responsive diagnostics and timing playback')
     arguments.add_argument('--probe-exe', type=Path, help='Reuse a matching private test executable')
     arguments.add_argument('--expected-revision', help='Require a clean renderer build at this commit or prefix')
     args = arguments.parse_args()
@@ -427,11 +509,12 @@ def main():
     work = root / f'keyboard-review-{when}'
     work.mkdir(parents=True)
     print(f'Windows {platform.version()}\nEvidence {work}', flush=True)
-    exe = args.probe_exe.resolve(strict=True) if args.probe_exe else build_probe(build, work, args.smoke_only)
+    exe = args.probe_exe.resolve(strict=True) if args.probe_exe else build_probe(
+        build, work, args.smoke_only, args.diagnostics_workflow)
     print(f'Playback executable {exe}', flush=True)
     editor = Editor(exe, work)
     try:
-        if args.smoke_only:
+        if args.smoke_only or args.diagnostics_workflow:
             ready = editor.command('wait', frames=3)
             if args.expected_revision:
                 telemetry = work / 'startup-telemetry.json'
@@ -440,12 +523,15 @@ def main():
                 revision = build_info['revision']
                 assert revision.startswith(args.expected_revision) and not revision.endswith('-dirty'), build_info
             print(f'Windows window DPI {ready["nativeDpi"]}, editor scale {ready["styleScale"]}', flush=True)
-            for attempt in ('open', 'refocus'):
-                editor.keys('Ctrl', 'Shift', 'D')
-                editor.observe(f'Renderer Diagnostics {attempt} after native shortcut',
-                    lambda state: state if state.get('diagnosticsVisible') and
-                        'Renderer Diagnostics' in state['navWindow'] else None)
-            editor.capture('diagnostics.png')
+            if args.diagnostics_workflow:
+                diagnostics_workflow(editor)
+            else:
+                for attempt in ('open', 'refocus'):
+                    editor.keys('Ctrl', 'Shift', 'D')
+                    editor.observe(f'Renderer Diagnostics {attempt} after native shortcut',
+                        lambda state: state if state.get('diagnosticsVisible') and
+                            'Renderer Diagnostics' in state['navWindow'] else None)
+                editor.capture('diagnostics.png')
         else:
             keyboard_review(editor, work, args.expected_revision)
         editor.close()
