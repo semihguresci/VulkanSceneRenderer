@@ -5380,6 +5380,8 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
     svc_.inputManager.endFrame();
     return;
   }
+  if (componentAlignmentPicking() && subs_.guiManager && !subs_.guiManager->componentAlignmentVisible())
+    stopComponentAlignmentPick(true);
   const bool hasSelectedEditableLight =
       subs_.lightingManager &&
       subs_.lightingManager->selectedEditableLight().has_value();
@@ -6517,6 +6519,10 @@ void RendererFrontend::applyComponentAlignmentRequest(const ui::ComponentAlignme
     state.fixed.reset();
   }
   state.options = request.options;
+  if (request.command == Command::PickFixed && !state.moving) {
+    reject("Pick the moving geometry before choosing the fixed reference.");
+    return;
+  }
   if (request.command == Command::PickMoving || request.command == Command::PickFixed) {
     if (!componentAlignmentPicking()) {
       const auto& interaction = interactionController_.state();
