@@ -887,6 +887,8 @@ private:
     std::future<BimHardClashResult> job;
     BimHardClashResult result;
     std::optional<size_t> selected;
+    std::optional<double> minimumClearanceMeters;
+    double clearanceMetresPerWorldUnit{1.0};
     bool guiDirty{};
   } bimClash_;
   struct BimSunHoursState {
@@ -1315,6 +1317,7 @@ private:
   void saveBimClashViewpoint(size_t row, const std::filesystem::path& path);
   void applyCaptureBimClash(const container::temporal::CaptureBimClash&);
   [[nodiscard]] bool bimClashMatchesScene() const;
+  void drawBimClearanceReview(const ui::GuiPanelBounds& viewport, const glm::mat4& viewProjection) const;
   [[nodiscard]] bool selectedBimClashMarker(BimCoordinationOverlayClashPair&) const;
   void appendBimClashTelemetry(nlohmann::json&) const;
   void startBimSunHours(const BimSunHoursSettings&);

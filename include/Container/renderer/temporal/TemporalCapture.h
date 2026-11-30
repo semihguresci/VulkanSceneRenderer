@@ -237,6 +237,7 @@ struct CaptureBimClash {
   std::vector<std::string> guidsA, guidsB;
   size_t result{};
   bool wait{};
+  std::optional<double> minimumClearanceMeters;
 };
 struct CaptureBimSunHours {
   enum class Action { Start, Cancel, Wait, Select, Export, Overlay };
@@ -1280,11 +1281,13 @@ private:
 
   static CaptureBimClash bimClash(const nlohmann::json& value) {
     using Action = CaptureBimClash::Action;
-    nodeFields(value, {"action", "categoryA", "categoryB", "guidsA", "guidsB", "wait", "result", "path"}, "bimClash");
+    nodeFields(value, {"action", "categoryA", "categoryB", "guidsA", "guidsB", "wait", "result", "path",
+                       "minimumClearanceMeters"}, "bimClash");
     CaptureBimClash request;
     const auto action = value.at("action").get<std::string>();
     if (action == "start") {
-      nodeFields(value, {"action", "categoryA", "categoryB", "guidsA", "guidsB", "wait"}, "bimClash start");
+      nodeFields(value, {"action", "categoryA", "categoryB", "guidsA", "guidsB", "wait", "minimumClearanceMeters"},
+                 "bimClash start");
       request.action = Action::Start;
       const auto group = [&](const char* categoryKey, const char* guidsKey, std::string& category,
                              std::vector<std::string>& guids) {
@@ -1302,6 +1305,11 @@ private:
       group("categoryA", "guidsA", request.categoryA, request.guidsA);
       group("categoryB", "guidsB", request.categoryB, request.guidsB);
       request.wait = value.value("wait", false);
+      if (const auto threshold = value.find("minimumClearanceMeters"); threshold != value.end()) {
+        if (!threshold->is_number() || !std::isfinite(threshold->get<double>()) || threshold->get<double>() <= 0.0)
+          throw std::invalid_argument("Capture BIM clearance requires a positive finite minimumClearanceMeters");
+        request.minimumClearanceMeters = threshold->get<double>();
+      }
     } else if (action == "select") {
       nodeFields(value, {"action", "result"}, "bimClash select");
       const auto& index = value.at("result");

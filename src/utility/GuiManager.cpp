@@ -3953,7 +3953,7 @@ void GuiManager::drawBimElementBrowser(const BimInspectionState &inspection,
 }
 
 void GuiManager::drawBimHardClashPanel(const BimInspectionState &inspection) {
-  if (!ImGui::TreeNode("Hard Clashes")) {
+  if (!ImGui::TreeNode("Hard Clashes and Clearance###Hard Clashes")) {
     return;
   }
 
@@ -4032,6 +4032,18 @@ void GuiManager::drawBimHardClashPanel(const BimInspectionState &inspection) {
   };
   const bool running = bimHardClashState_.running;
   ImGui::BeginDisabled(running);
+  int mode = bimHardClashClearanceMode_ ? 1 : 0;
+  if (ImGui::Combo("Analysis", &mode, "Hard clash\0Clearance\0"))
+    bimHardClashClearanceMode_ = mode == 1;
+  if (bimHardClashClearanceMode_) {
+    ImGui::TextUnformatted("Minimum clearance (mm)");
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputDouble("##MinimumClearanceMm", &bimHardClashMinimumClearanceMm_, 0.0, 0.0, "%.6g");
+  }
+  const double clearanceMeters = bimHardClashMinimumClearanceMm_ / 1000.0;
+  const bool validClearance = std::isfinite(clearanceMeters) && clearanceMeters > 0.0;
+  if (bimHardClashClearanceMode_ && !validClearance)
+    ImGui::TextWrapped("Enter a positive clearance in millimetres.");
   drawGroup("Group A", bimHardClashFirstGroup_);
   drawGroup("Group B", bimHardClashSecondGroup_);
 
@@ -4043,8 +4055,10 @@ void GuiManager::drawBimHardClashPanel(const BimInspectionState &inspection) {
     return std::holds_alternative<std::string>(choice);
   };
   ImGui::BeginDisabled(!usable(bimHardClashFirstGroup_) ||
-                       !usable(bimHardClashSecondGroup_));
-  if (ImGui::Button("Run clash check")) {
+                       !usable(bimHardClashSecondGroup_) ||
+                       (bimHardClashClearanceMode_ && !validClearance));
+  const float runRowWidth = ImGui::GetContentRegionAvail().x;
+  if (ImGui::Button(bimHardClashClearanceMode_ ? "Run clearance check" : "Run clash check")) {
     const auto snapshot = [&](const BimHardClashGroupChoice &choice)
         -> BimHardClashGroup {
       if (const auto *type = std::get_if<std::string>(&choice)) {
@@ -4061,18 +4075,25 @@ void GuiManager::drawBimHardClashPanel(const BimInspectionState &inspection) {
       return {std::move(refs)};
     };
     bimHardClashRunRequest_ = BimHardClashRunRequest{
-        snapshot(bimHardClashFirstGroup_), snapshot(bimHardClashSecondGroup_)};
+        snapshot(bimHardClashFirstGroup_), snapshot(bimHardClashSecondGroup_),
+        bimHardClashClearanceMode_ ? std::optional{clearanceMeters} : std::nullopt};
   }
   ImGui::EndDisabled();
   ImGui::EndDisabled();
   if (running) {
-    ImGui::SameLine();
+    const auto &style = ImGui::GetStyle();
+    if (ImGui::GetItemRectSize().x + style.ItemSpacing.x + ImGui::CalcTextSize("Cancel").x +
+        style.FramePadding.x * 2.0f <= runRowWidth)
+      ImGui::SameLine();
     if (ImGui::Button("Cancel")) {
       bimHardClashCancelRequest_ = true;
     }
   }
 
   const auto &state = bimHardClashState_;
+  const bool clearanceResults = state.minimumClearanceMeters.has_value();
+  if (clearanceResults)
+    ImGui::TextWrapped("Clearance threshold  %.6g mm", *state.minimumClearanceMeters * 1000.0);
   if (!state.status.empty()) {
     ImGui::TextWrapped("%s", state.status.c_str());
   }
@@ -4082,18 +4103,20 @@ void GuiManager::drawBimHardClashPanel(const BimInspectionState &inspection) {
   if (!state.status.empty() && !running) {
     ImGui::Text("Checked pairs %zu", state.scannedPairs);
     ImGui::Text("Skipped elements %zu", state.invalidElements);
-    ImGui::Text("Failed intersections %zu", state.failedPairs);
-    ImGui::Text("Clashes %zu", state.rows.size());
+    ImGui::Text(clearanceResults ? "Failed distance checks %zu" : "Failed intersections %zu", state.failedPairs);
+    ImGui::Text(clearanceResults ? "Clearance violations %zu" : "Clashes %zu", state.rows.size());
   }
 
+  const bool showRelation = clearanceResults && ImGui::GetContentRegionAvail().x >= ImGui::GetFontSize() * 25.0f;
   if (!state.rows.empty() && ImGui::BeginTable(
-          "BimHardClashResults", 3,
+          clearanceResults ? "BimClearanceResults" : "BimHardClashResults", showRelation ? 4 : 3,
           ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg |
               ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
           ImVec2(0.0f, 180.0f))) {
     ImGui::TableSetupColumn("Element A");
     ImGui::TableSetupColumn("Element B");
-    ImGui::TableSetupColumn("Overlap (m\xC2\xB3)", ImGuiTableColumnFlags_WidthFixed);
+    ImGui::TableSetupColumn(clearanceResults ? "Gap (mm)" : "Overlap (m\xC2\xB3)", ImGuiTableColumnFlags_WidthFixed);
+    if (showRelation) ImGui::TableSetupColumn("Relation", ImGuiTableColumnFlags_WidthFixed);
     ImGui::TableSetupScrollFreeze(0, 1);
     ImGui::TableHeadersRow();
     ImGui::PushID("ClashRows");
@@ -4118,7 +4141,16 @@ void GuiManager::drawBimHardClashPanel(const BimInspectionState &inspection) {
         ImGui::TableNextColumn();
         DrawSingleLineBimText(row.secondId);
         ImGui::TableNextColumn();
-        ImGui::Text("%.6g", row.overlapM3);
+        if (!clearanceResults)
+          ImGui::Text("%.6g", row.overlapM3);
+        else if (row.clearanceMeters)
+          ImGui::Text("%.6g", *row.clearanceMeters * 1000.0);
+        else
+          ImGui::TextDisabled("Unavailable");
+        if (showRelation) {
+          ImGui::TableNextColumn();
+          DrawSingleLineBimText(row.clearanceRelation);
+        }
         ImGui::PopID();
       }
     }
@@ -4126,6 +4158,17 @@ void GuiManager::drawBimHardClashPanel(const BimInspectionState &inspection) {
     ImGui::EndTable();
   }
   if (!state.rows.empty()) {
+    if (clearanceResults && bimHardClashSelectedRow_) {
+      const auto &row = state.rows[*bimHardClashSelectedRow_];
+      ImGui::TextWrapped("A  %s", row.firstId.c_str());
+      ImGui::TextWrapped("B  %s", row.secondId.c_str());
+      if (row.clearanceMeters)
+        ImGui::TextWrapped("%.6g mm free clearance  |  %s", *row.clearanceMeters * 1000.0, row.clearanceRelation.c_str());
+      if (ImGui::Button("Go to gap")) {
+        bimHardClashSelectRequest_ = bimHardClashSelectedRow_;
+        bimLayerVisibilityState_.clashLayerVisible = true;
+      }
+    }
     ImGui::InputText("BCF viewpoint file", &bcfViewpointPath_);
     const std::string path = TrimAscii(bcfViewpointPath_);
     ImGui::BeginDisabled(!bimHardClashSelectedRow_ || path.empty());
@@ -4167,6 +4210,8 @@ void GuiManager::setBimHardClashState(BimHardClashUiState state) {
   if (bimHardClashSelectedRow_) {
     const size_t index = *bimHardClashSelectedRow_;
     if (index >= state.rows.size() ||
+        index >= bimHardClashState_.rows.size() ||
+        state.minimumClearanceMeters != bimHardClashState_.minimumClearanceMeters ||
         state.rows[index].firstObjectIndex !=
             bimHardClashState_.rows[index].firstObjectIndex ||
         state.rows[index].secondObjectIndex !=
@@ -4177,6 +4222,87 @@ void GuiManager::setBimHardClashState(BimHardClashUiState state) {
     }
   }
   bimHardClashState_ = std::move(state);
+}
+
+void GuiManager::drawBimClearanceOverlay(const GuiPanelBounds &clipBounds, const glm::mat4 &viewProjection,
+                                        const glm::vec3 &first, const glm::vec3 &second,
+                                        double clearanceMeters, const char *relation) const {
+  const double clearanceMm = clearanceMeters * 1000.0;
+  if (!std::isfinite(clearanceMm) || clearanceMm < 0.0 ||
+      !(clipBounds.size.x > 0.0f && clipBounds.size.y > 0.0f))
+    return;
+
+  auto *viewport = ImGui::GetMainViewport();
+  const glm::dmat4 projection(viewProjection);
+  const glm::dvec2 viewportSize(viewport->Size.x, viewport->Size.y);
+  const glm::dvec2 viewportOrigin(viewport->Pos.x, viewport->Pos.y);
+  const glm::dvec2 lower(clipBounds.position), upper = lower + glm::dvec2(clipBounds.size);
+  const auto segment = renderer::ProjectMeasurementSegment(projection, viewportSize, first, second);
+  if (!segment) return;
+
+  // The camera projects across the whole viewport, including docks. Clip the
+  // projected segment again so the callout stays on its visible portion.
+  const glm::dvec2 start = viewportOrigin + (*segment)[0].screenPixels;
+  const glm::dvec2 delta = (*segment)[1].screenPixels - (*segment)[0].screenPixels;
+  double begin = 0.0, end = 1.0;
+  for (int axis = 0; axis < 2; ++axis) {
+    if (delta[axis] == 0.0) {
+      if (start[axis] < lower[axis] || start[axis] > upper[axis]) return;
+      continue;
+    }
+    const double t1 = (lower[axis] - start[axis]) / delta[axis];
+    const double t2 = (upper[axis] - start[axis]) / delta[axis];
+    begin = std::max(begin, std::min(t1, t2));
+    end = std::min(end, std::max(t1, t2));
+    if (begin > end) return;
+  }
+
+  const auto pixel = [](glm::dvec2 position) {
+    return ImVec2(static_cast<float>(position.x), static_cast<float>(position.y));
+  };
+  const auto a = pixel(start + begin * delta);
+  const auto b = pixel(start + end * delta);
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  constexpr ImU32 outline = IM_COL32(12, 19, 29, 245);
+  constexpr ImU32 interval = IM_COL32(187, 235, 255, 255);
+  constexpr ImU32 firstColor = IM_COL32(87, 221, 242, 255);
+  constexpr ImU32 secondColor = IM_COL32(255, 197, 111, 255);
+  auto *draw = ImGui::GetBackgroundDrawList(viewport);
+  draw->PushClipRect(pixel(lower), pixel(upper), true);
+  if (a.x != b.x || a.y != b.y) {
+    draw->AddLine(a, b, outline, 5.0f * dpi);
+    draw->AddLine(a, b, interval, 2.0f * dpi);
+  }
+  if (const auto point = renderer::ProjectMeasurementPoint(projection, viewportSize, first)) {
+    const auto center = pixel(viewportOrigin + point->screenPixels);
+    draw->AddCircle(center, 6.5f * dpi, outline, 0, 4.0f * dpi);
+    draw->AddCircle(center, 6.5f * dpi, firstColor, 0, 2.0f * dpi);
+  }
+  if (const auto point = renderer::ProjectMeasurementPoint(projection, viewportSize, second)) {
+    const auto center = pixel(viewportOrigin + point->screenPixels);
+    const auto diamond = [&](float radius, ImU32 color) {
+      draw->AddQuadFilled({center.x, center.y - radius}, {center.x + radius, center.y},
+                          {center.x, center.y + radius}, {center.x - radius, center.y}, color);
+    };
+    diamond(5.5f * dpi, outline);
+    diamond(4.0f * dpi, secondColor);
+  }
+
+  const std::string_view relationName = relation ? relation : "";
+  const auto text = relationName.empty() || relationName == "Gap"
+      ? std::format("Gap {:.6g} mm", clearanceMm)
+      : std::format("{:.6g} mm free clearance  |  {}", clearanceMm, relationName);
+  const auto size = ImGui::CalcTextSize(text.c_str());
+  const ImVec2 padding(6.0f * dpi, 3.0f * dpi);
+  const ImVec2 boxSize(size.x + 2.0f * padding.x, size.y + 2.0f * padding.y);
+  if (boxSize.x <= clipBounds.size.x && boxSize.y <= clipBounds.size.y) {
+    const auto anchor = glm::clamp(glm::dvec2((a.x + b.x - boxSize.x) * 0.5f,
+                                            (a.y + b.y) * 0.5f + 10.0f * dpi),
+                                   lower, upper - glm::dvec2(boxSize.x, boxSize.y));
+    draw->AddRectFilled(pixel(anchor), pixel(anchor + glm::dvec2(boxSize.x, boxSize.y)), outline, 4.0f * dpi);
+    draw->AddText(pixel(anchor + glm::dvec2(padding.x, padding.y)), interval, text.c_str());
+  }
+  draw->PopClipRect();
 }
 
 namespace {

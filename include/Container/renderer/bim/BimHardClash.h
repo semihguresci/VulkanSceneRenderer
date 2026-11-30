@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -26,11 +27,20 @@ struct BimHardClashElement {
   std::string unavailableReason;
 };
 
+enum class BimClearanceRelation { Gap, Contact, Penetration };
+
+struct BimClearanceWitness {
+  glm::dvec3 first{}, second{}; // closest surfaces, ordered by the result object indices
+  double distance{}; // free gap in world units; zero for contact and penetration
+  BimClearanceRelation relation{BimClearanceRelation::Gap};
+};
+
 struct BimHardClashHit {
   uint32_t firstObjectIndex{}, secondObjectIndex{};
   double volume{}; // world units cubed
   glm::dvec3 position{}; // centre of the intersection bounds for the viewport marker
   glm::dvec3 boundsMin{}, boundsMax{}; // union of the two element bounds
+  std::optional<BimClearanceWitness> clearance{};
 };
 
 struct BimHardClashSkipped {
@@ -42,9 +52,14 @@ struct BimHardClashResult {
   std::vector<BimHardClashHit> hits;
   std::vector<BimHardClashSkipped> skipped;
   std::vector<std::array<uint32_t, 2>> failedPairs;
-  size_t checkedPairs{}; // completed solid intersections, including empty intersections
+  size_t checkedPairs{}; // completed intersections (hard clash) or surface checks (clearance)
   bool cancelled{};
   bool pairLimitReached{};
+  size_t candidateTests{};
+  size_t candidatePairs{};
+  size_t triangleTests{};
+  size_t booleanPairs{};
+  size_t clearanceBvhTests{};
 };
 
 struct BimHardClashLimits {
@@ -54,6 +69,8 @@ struct BimHardClashLimits {
   size_t maxTriangles{8'000'000};
   size_t maxCandidateTests{10'000'000};
   size_t maxBooleanPairs{100'000};
+  size_t maxClearanceBvhTests{80'000'000};
+  size_t maxClearanceTriangleTests{30'000'000};
 };
 
 // Only A/B pairs are checked. Group overlap cannot duplicate pairs or compare

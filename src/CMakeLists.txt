@@ -285,6 +285,8 @@ add_library(VulkanSceneRenderer_renderer
     renderer/bim/BimManager.cpp
     renderer/bim/BimDerivedCache.cpp
     renderer/bim/BimHardClash.cpp
+    renderer/bim/BimClearance.cpp
+    renderer/bim/BimClearanceTriangle.cpp
     renderer/bim/MeasurementRegionVolume.cpp
     renderer/bim/BimDdgiRooms.cpp
     renderer/bim/BimMetadataCatalog.cpp
