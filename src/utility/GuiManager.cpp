@@ -5885,6 +5885,7 @@ void GuiManager::startFrame() {
   ImGui_ImplVulkan_NewFrame();
   ImGui_ImplGlfw_NewFrame();
   ImGui::NewFrame();
+  recordRendererPresentationChanges();
   imguiFrameOpen_ = true;
   sceneEditGestureActive_ = false;
   lightEditControls_.processInput();
@@ -15755,6 +15756,7 @@ struct DiagnosticWindowContext {
   std::string contentScale{kDiagnosticUnavailable};
   std::string uiScale{kDiagnosticUnavailable};
   std::string backBuffer{kDiagnosticUnavailable};
+  const void *monitorIdentity{};
   std::optional<bool> framebufferMatchesBackBuffer;
 };
 
@@ -15817,6 +15819,7 @@ DiagnosticWindowContext ReadDiagnosticWindowContext(const GuiRendererTelemetrySn
     context.client = DiagnosticExtent(width, height, "screen units");
   if (!monitor && !minimized) monitor = DiagnosticWindowedMonitor(window, width, height);
   if (monitor) {
+    context.monitorIdentity = monitor;
     if (const auto *name = glfwGetMonitorName(monitor); name && *name)
       context.monitor = name;
     if (const auto *mode = glfwGetVideoMode(monitor); mode && mode->width > 0 && mode->height > 0) {
@@ -15870,6 +15873,23 @@ const char *DiagnosticFramebufferComparison(const DiagnosticWindowContext &windo
       "Differs from the current framebuffer. The window and back buffer are sampled at different times.";
 }
 
+const char *DiagnosticPresentationStatus(const DiagnosticWindowContext &window,
+                                         const GuiRendererTelemetrySnapshot &snapshot) {
+  if (window.mode == kDiagnosticUnavailable) return "Window unavailable";
+  if (window.mode == "Minimized") return "Window minimized";
+  if (window.framebuffer == kDiagnosticUnavailable) return "Framebuffer unavailable";
+  if (!snapshot.valid) return "Waiting for a submitted frame";
+  if (!window.framebufferMatchesBackBuffer) return "Back buffer unavailable";
+  if (!*window.framebufferMatchesBackBuffer) return "Extent mismatch (resize may be pending)";
+  return snapshot.resources.presentation ? "Framebuffer and back buffer match" : "Presentation data unavailable";
+}
+
+void AppendPresentationTransition(std::string &text, std::string_view label,
+                                  std::string_view before, std::string_view after) {
+  if (!text.empty()) text += ", ";
+  text.append(label).append(" ").append(before).append(" -> ").append(after);
+}
+
 template <typename VulkanEnum>
 std::string DiagnosticVulkanEnum(int32_t code) {
   return std::format("{} ({})", vk::to_string(static_cast<VulkanEnum>(code)), code);
@@ -15883,6 +15903,7 @@ auto DiagnosticPresentationRows(const GuiRendererTelemetrySnapshot &snapshot,
   const bool hasImages = snapshot.valid && resources.swapchainImageCount > 0;
   return std::array{
       Row{"Frame snapshot", snapshot.valid ? std::to_string(snapshot.frameIndex) : "Pending"},
+      Row{"Presentation status", DiagnosticPresentationStatus(window, snapshot)},
       Row{"Back buffer", window.backBuffer},
       Row{"Back buffer comparison", DiagnosticFramebufferComparison(window)},
       Row{"Present mode", presentation ? DiagnosticVulkanEnum<vk::PresentModeKHR>(presentation->presentMode)
@@ -15899,7 +15920,8 @@ auto DiagnosticPresentationRows(const GuiRendererTelemetrySnapshot &snapshot,
 
 std::string BuildWindowDiagnosticReport(const GuiRendererTelemetrySnapshot &snapshot,
                                        const DiagnosticWindowContext &window,
-                                       std::string_view sessionContext) {
+                                       std::string_view sessionContext,
+                                       std::string_view presentationHistory) {
   std::string report = "Current window\n";
   for (const auto &[label, value] : DiagnosticLiveWindowRows(window))
     report.append(label).append(": ").append(value).append("\n");
@@ -15907,6 +15929,7 @@ std::string BuildWindowDiagnosticReport(const GuiRendererTelemetrySnapshot &snap
   for (const auto &[label, value] : DiagnosticPresentationRows(snapshot, window))
     report.append(label).append(": ").append(value).append("\n");
   if (!sessionContext.empty()) report.append(sessionContext);
+  report.append(presentationHistory);
   return report;
 }
 
@@ -15917,7 +15940,8 @@ std::string DiagnosticOptionalTiming(std::optional<float> value) {
 std::string BuildRendererDiagnosticReport(std::string_view rendererName, std::string_view viewName,
                                           const GuiRendererTelemetryView &telemetry,
                                           const DiagnosticWindowContext &window,
-                                          std::string_view sessionContext) {
+                                          std::string_view sessionContext,
+                                          std::string_view presentationHistory) {
   const auto &snapshot = telemetry.latest;
   std::string report = "Renderer Diagnostics\n\nCurrent editor state\n";
   const auto line = [&](std::string_view label, std::string_view value) {
@@ -15930,7 +15954,7 @@ std::string BuildRendererDiagnosticReport(std::string_view rendererName, std::st
   line("Renderer", rendererName);
   line("Viewport display", viewName);
   report += '\n';
-  report += BuildWindowDiagnosticReport(snapshot, window, sessionContext);
+  report += BuildWindowDiagnosticReport(snapshot, window, sessionContext, presentationHistory);
   if (!snapshot.valid)
     return report;
   report += "\nFrame timing and pass state\n";
@@ -15987,6 +16011,114 @@ std::string BuildRendererDiagnosticReport(std::string_view rendererName, std::st
 }
 } // namespace
 
+void GuiManager::recordRendererPresentationChanges() {
+  constexpr size_t historyLimit = 12;
+  constexpr double windowSampleInterval = 0.2;
+  constexpr double resizeMergeInterval = 0.25;
+  const double now = glfwGetTime();
+  const auto &snapshot = rendererTelemetry_.latest;
+  const auto push = [&](RendererPresentationChange change) {
+    if (rendererPresentationChanges_.size() == historyLimit)
+      rendererPresentationChanges_.pop_back();
+    rendererPresentationChanges_.insert(rendererPresentationChanges_.begin(), std::move(change));
+  };
+
+  if (now >= rendererWindowNextSample_) {
+    rendererWindowNextSample_ = now + windowSampleInterval;
+    const auto window = ReadDiagnosticWindowContext(snapshot);
+    if (window.mode != kDiagnosticUnavailable) {
+      RendererWindowObservation observed{window.mode, window.monitor, window.contentScale,
+                                         window.uiScale, window.monitorIdentity};
+      if (const auto &last = rendererWindowObservation_) {
+        std::string details;
+        const auto observe = [&](std::string_view label, const std::string &prior, std::string &current) {
+          if (current == kDiagnosticUnavailable) current = prior;
+          if (prior != kDiagnosticUnavailable && prior != current)
+            AppendPresentationTransition(details, label, prior, current);
+        };
+        observe("Window mode", last->mode, observed.mode);
+        if (!observed.monitorIdentity) {
+          observed.monitorIdentity = last->monitorIdentity;
+          observed.monitor = last->monitor;
+        } else if (last->monitorIdentity && observed.monitorIdentity != last->monitorIdentity) {
+          if (observed.monitor == last->monitor) {
+            if (!details.empty()) details += ", ";
+            details += std::format("Monitor changed ({})", observed.monitor);
+          } else {
+            AppendPresentationTransition(details, "Monitor", last->monitor, observed.monitor);
+          }
+        }
+        observe("Content scale", last->contentScale, observed.contentScale);
+        observe("UI scale", last->uiScale, observed.uiScale);
+        if (!details.empty()) {
+          push({snapshot.valid ? std::format("After submitted frame {}", snapshot.frameIndex) : "Frame unavailable",
+                "Window and display changed", std::move(details)});
+          rendererSwapchainResizeStart_.reset();
+        }
+      }
+      rendererWindowObservation_ = std::move(observed);
+    }
+  }
+
+  const auto &resources = snapshot.resources;
+  const auto &presentation = resources.presentation;
+  if (!snapshot.valid || !presentation || !resources.swapchainWidth || !resources.swapchainHeight) return;
+  const RendererSwapchainObservation observed{presentation->generation, resources.swapchainWidth,
+      resources.swapchainHeight, presentation->presentMode, presentation->format, presentation->colorSpace};
+  const auto last = std::exchange(rendererSwapchainObservation_, observed);
+  if (!last || *last == observed) return;
+
+  const bool configurationChanged = last->presentMode != observed.presentMode ||
+      last->format != observed.format || last->colorSpace != observed.colorSpace;
+  const bool recreated = last->generation != observed.generation;
+  const bool mergeableRecreate = observed.generation > last->generation && !configurationChanged;
+  const bool merge = mergeableRecreate && rendererSwapchainResizeStart_ &&
+                     now - rendererSwapchainLastResize_ <= resizeMergeInterval;
+  const auto &start = merge ? *rendererSwapchainResizeStart_ : *last;
+  std::string details;
+  if (start.generation != observed.generation) {
+    AppendPresentationTransition(details, "Generation", std::to_string(start.generation),
+                                 std::to_string(observed.generation));
+  }
+  if (start.width != observed.width || start.height != observed.height) {
+    AppendPresentationTransition(details, "Back buffer", DiagnosticExtent(start.width, start.height, "px"),
+                                 DiagnosticExtent(observed.width, observed.height, "px"));
+  }
+  if (start.presentMode != observed.presentMode) {
+    AppendPresentationTransition(details, "Present mode", DiagnosticVulkanEnum<vk::PresentModeKHR>(start.presentMode),
+                                 DiagnosticVulkanEnum<vk::PresentModeKHR>(observed.presentMode));
+  }
+  if (start.format != observed.format) {
+    AppendPresentationTransition(details, "Surface format", DiagnosticVulkanEnum<vk::Format>(start.format),
+                                 DiagnosticVulkanEnum<vk::Format>(observed.format));
+  }
+  if (start.colorSpace != observed.colorSpace) {
+    AppendPresentationTransition(details, "Color space", DiagnosticVulkanEnum<vk::ColorSpaceKHR>(start.colorSpace),
+                                 DiagnosticVulkanEnum<vk::ColorSpaceKHR>(observed.colorSpace));
+  }
+  RendererPresentationChange event{std::format("Submitted frame {}", snapshot.frameIndex),
+      recreated ? "Swapchain recreated" : "Presentation changed", std::move(details)};
+  if (merge) {
+    rendererPresentationChanges_.front() = std::move(event);
+  } else {
+    push(std::move(event));
+  }
+  if (mergeableRecreate) {
+    if (!merge) rendererSwapchainResizeStart_ = *last;
+    rendererSwapchainLastResize_ = now;
+  } else {
+    rendererSwapchainResizeStart_.reset();
+  }
+}
+
+std::string GuiManager::rendererPresentationChangesReport() const {
+  std::string report = "\nRecent presentation changes\n";
+  if (rendererPresentationChanges_.empty()) return report + "No changes recorded.\n";
+  for (const auto &change : rendererPresentationChanges_)
+    report += std::format("{} | {} | {}\n", change.frame, change.title, change.detail);
+  return report;
+}
+
 std::pair<std::string_view, std::string_view> GuiManager::rendererDiagnosticsCurrentDisplay() const {
   const std::string_view rendererName = renderTechniqueDebugState_.displayName.empty()
       ? renderer::renderTechniqueDisplayName(activeRenderEngine_) : renderTechniqueDebugState_.displayName;
@@ -15999,7 +16131,8 @@ std::pair<std::string_view, std::string_view> GuiManager::rendererDiagnosticsCur
 void GuiManager::copyRendererDiagnosticsWindowDetails() {
   const auto &snapshot = rendererTelemetry_.latest;
   const auto report = "Renderer Diagnostics - Window details\n\n" +
-      BuildWindowDiagnosticReport(snapshot, ReadDiagnosticWindowContext(snapshot), rendererDiagnosticsSessionReport());
+      BuildWindowDiagnosticReport(snapshot, ReadDiagnosticWindowContext(snapshot),
+                                  rendererDiagnosticsSessionReport(), rendererPresentationChangesReport());
   ImGui::SetClipboardText(report.c_str());
   setStatusMessage("Window details copied");
 }
@@ -16024,7 +16157,7 @@ void GuiManager::drawRendererDiagnosticsActionsMenu(bool canDock) {
       place(RendererDiagnosticsWindowAction::Dock);
 
     ImGui::SeparatorText("Report");
-    if (rendererDiagnosticsTab_ == RendererDiagnosticsTab::Window && ImGui::MenuItem("Copy window details"))
+    if (ImGui::MenuItem("Copy window details"))
       copyRendererDiagnosticsWindowDetails();
     const bool copy = ImGui::MenuItem("Copy frame report");
     const bool save = ImGui::MenuItem("Save diagnostics report…");
@@ -16032,7 +16165,7 @@ void GuiManager::drawRendererDiagnosticsActionsMenu(bool canDock) {
       const auto [rendererName, viewName] = rendererDiagnosticsCurrentDisplay();
       auto report = BuildRendererDiagnosticReport(rendererName, viewName, rendererTelemetry_,
                                                    ReadDiagnosticWindowContext(rendererTelemetry_.latest),
-                                                   rendererDiagnosticsSessionReport());
+                                                   rendererDiagnosticsSessionReport(), rendererPresentationChangesReport());
       if (copy) {
         ImGui::SetClipboardText(report.c_str());
         setStatusMessage("Frame report copied");
@@ -16236,6 +16369,7 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
       return ImGui::CalcTextSize(label).x + 2.0f * style.FramePadding.x;
     };
     const float available = ImGui::GetContentRegionAvail().x;
+    const float toolbarRight = ImGui::GetCursorPosX() + available;
     const float actionsWidth = buttonWidth("Actions");
     float allButtonsWidth = actionsWidth;
     float longestLabel = 0.0f;
@@ -16269,6 +16403,7 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
         ImGui::SameLine();
       }
       ImGui::PopID();
+      ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), toolbarRight - actionsWidth));
     } else {
       const float comboWidth = available - buttonWidth("Actions") - style.ItemSpacing.x;
       // The current caption may clip at narrow widths. Keep the navigation and
@@ -16331,22 +16466,50 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
 
 void GuiManager::drawRendererDiagnosticsOverview() {
   const auto [rendererName, viewName] = rendererDiagnosticsCurrentDisplay();
-  ImGui::SeparatorText("Rendering");
+  const bool ray = renderer::isReferenceRayTechnique(activeRenderEngine_);
+  const bool debugDisplay = ray ? referencePathDisplay_ != renderer::ReferencePathDisplayMode::Beauty
+                                : gBufferViewMode_ != GBufferViewMode::Lit;
+  const auto &style = ImGui::GetStyle();
+  const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+  const auto sameLineIfFits = [&](const char *label) {
+    const float width = ImGui::CalcTextSize(label, nullptr, true).x + 2.0f * style.FramePadding.x;
+    if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right)
+      ImGui::SameLine();
+  };
+  const ImVec4 caution{1.0f, 0.73f, 0.35f, 1.0f};
+
+  ImGui::SeparatorText("Viewport");
   ImGui::TextWrapped("%.*s", static_cast<int>(rendererName.size()), rendererName.data());
-  ImGui::TextWrapped("Viewport  %.*s", static_cast<int>(viewName.size()), viewName.data());
+  if (debugDisplay)
+    ImGui::PushStyleColor(ImGuiCol_Text, caution);
+  ImGui::TextWrapped("Viewport display  %.*s", static_cast<int>(viewName.size()), viewName.data());
+  if (debugDisplay)
+    ImGui::PopStyleColor();
+  if (ImGui::SmallButton("Inspect viewport"))
+    requestedRendererDiagnosticsTab_ = RendererDiagnosticsTab::Viewport;
+  if (debugDisplay) {
+    const char *reset = ray ? "Return to Beauty###OverviewResetDisplay" : "Return to Lit###OverviewResetDisplay";
+    sameLineIfFits(reset);
+    if (ImGui::SmallButton(reset)) {
+      if (ray)
+        referencePathDisplay_ = renderer::ReferencePathDisplayMode::Beauty;
+      else
+        gBufferViewMode_ = GBufferViewMode::Lit;
+    }
+  }
+  sameLineIfFits("Window details");
   if (ImGui::SmallButton("Window details"))
     requestedRendererDiagnosticsTab_ = RendererDiagnosticsTab::Window;
 
   const auto &latest = rendererTelemetry_.latest;
-  ImGui::SeparatorText("Latest frame snapshot");
+  ImGui::SeparatorText("Frame performance");
   if (!latest.valid) {
     ImGui::TextWrapped("Waiting for the first frame snapshot.");
   } else {
     const auto &summary = rendererTelemetry_.summary;
     const auto &retired = rendererTelemetry_.latestRetiredGraphics;
     const float cpuFrame = TelemetryPhaseMs(latest, GuiRendererTelemetryPhase::Frame);
-    const float cellPadding = 2.0f * ImGui::GetStyle().CellPadding.x;
-    const float metricWidth = ImGui::CalcTextSize(kDiagnosticUnavailable).x + cellPadding;
+    const float metricWidth = ImGui::CalcTextSize("Graphics span").x + 2.0f * style.CellPadding.x;
     const int columns = ImGui::GetContentRegionAvail().x >= 3.0f * metricWidth ? 3 : 1;
     if (ImGui::BeginTable("##OverviewTiming", columns, ImGuiTableFlags_SizingStretchSame |
                           ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
@@ -16357,14 +16520,17 @@ void GuiManager::drawRendererDiagnosticsOverview() {
       };
       metric("CPU frame", cpuFrame, cpuFrame > 0.0f);
       metric("CPU p95", summary.p95CpuFrameMs, summary.frameCount > 0);
-      metric("GPU span", retired && retired->gpuGraphicsMs ? *retired->gpuGraphicsMs : 0.0f,
+      metric("Graphics span", retired && retired->gpuGraphicsMs ? *retired->gpuGraphicsMs : 0.0f,
              retired && retired->gpuGraphicsMs.has_value());
       ImGui::EndTable();
     }
-    ImGui::TextWrapped("CPU frame %llu  |  %u active passes / %u skipped",
+    ImGui::TextWrapped("Frame %llu  |  %u active passes / %u skipped",
         static_cast<unsigned long long>(latest.frameIndex), latest.graph.activePasses, latest.graph.skippedPasses);
     if (retired && retired->gpuGraphicsMs)
-      ImGui::TextDisabled("GPU span from frame %llu", static_cast<unsigned long long>(retired->frameIndex));
+      ImGui::TextWrapped("Graphics span from completed frame %llu",
+                         static_cast<unsigned long long>(retired->frameIndex));
+    if (ImGui::SmallButton("Inspect timing"))
+      requestedRendererDiagnosticsTab_ = RendererDiagnosticsTab::Timing;
   }
   const auto &resources = latest.resources;
   const auto blocked = std::ranges::count_if(renderPassToggles_, [](const RenderPassToggle &pass) {
@@ -16374,6 +16540,14 @@ void GuiManager::drawRendererDiagnosticsOverview() {
   const bool workloadWarning = latest.valid &&
       (resources.oitPoolOverflowed || resources.oitStorageRangeLimited || resources.clusteredLightingFallback);
   ImGui::SeparatorText("Attention");
+  if (warnings > 0 || errors > 0) {
+    ImGui::PushStyleColor(ImGuiCol_Text, errors > 0 ? ImVec4(1.0f, 0.48f, 0.49f, 1.0f) : caution);
+    ImGui::TextWrapped("Recent logs  %zu %s / %zu %s", warnings, warnings == 1 ? "warning" : "warnings",
+                       errors, errors == 1 ? "error" : "errors");
+    ImGui::PopStyleColor();
+    if (ImGui::SmallButton("Warnings and errors"))
+      openRendererDiagnosticsWarnings();
+  }
   if (blocked > 0) {
     ImGui::TextWrapped("%td requested %s blocked", blocked, blocked == 1 ? "pass is" : "passes are");
     if (ImGui::SmallButton("Blocked passes")) {
@@ -16383,7 +16557,7 @@ void GuiManager::drawRendererDiagnosticsOverview() {
     }
   }
   if (workloadWarning) {
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.73f, 0.35f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Text, caution);
     if (resources.oitPoolOverflowed)
       ImGui::TextWrapped("Transparency node pool overflow");
     else if (resources.oitStorageRangeLimited)
@@ -16394,13 +16568,14 @@ void GuiManager::drawRendererDiagnosticsOverview() {
     if (ImGui::SmallButton("Timing and workload"))
       requestedRendererDiagnosticsTab_ = RendererDiagnosticsTab::Timing;
   }
-  if (warnings > 0 || errors > 0) {
-    ImGui::TextWrapped("Recent logs  %zu %s / %zu %s", warnings, warnings == 1 ? "warning" : "warnings",
-                       errors, errors == 1 ? "error" : "errors");
-    if (ImGui::SmallButton("Warnings and errors"))
-      openRendererDiagnosticsWarnings();
+  if (freezeCulling_) {
+    ImGui::PushStyleColor(ImGuiCol_Text, caution);
+    ImGui::TextWrapped("Culling camera is frozen");
+    ImGui::PopStyleColor();
+    if (ImGui::SmallButton("Resume culling"))
+      freezeCulling_ = false;
   }
-  if (blocked == 0 && !workloadWarning && warnings == 0 && errors == 0)
+  if (latest.valid && blocked == 0 && !workloadWarning && warnings == 0 && errors == 0 && !freezeCulling_)
     ImGui::TextWrapped("No blocked passes, warnings, or errors in the available data.");
 
   const auto &history = rendererTelemetry_.history;
@@ -16479,12 +16654,27 @@ void GuiManager::drawRendererDiagnosticsViewport() {
 
 void GuiManager::drawRendererDiagnosticsWindow() {
   const auto window = ReadDiagnosticWindowContext(rendererTelemetry_.latest);
-  if (ImGui::GetContentRegionAvail().y >= ImGui::GetFrameHeight()) {
+  const auto &style = ImGui::GetStyle();
+  const char *status = DiagnosticPresentationStatus(window, rendererTelemetry_.latest);
+  const bool statusInline = ImGui::CalcTextSize("Copy window details").x + ImGui::CalcTextSize(status).x +
+                            2.0f * style.FramePadding.x + style.ItemSpacing.x <= ImGui::GetContentRegionAvail().x;
+  const bool showCopy = ImGui::GetContentRegionAvail().y >= ImGui::GetFrameHeight();
+  if (showCopy) {
     if (ImGui::Button("Copy window details"))
       copyRendererDiagnosticsWindowDetails();
     ShowItemTooltip("Copy window, device, and swapchain information to the clipboard.");
+    if (statusInline) {
+      ImGui::SameLine();
+      ImGui::AlignTextToFramePadding();
+    }
   }
-  const auto &style = ImGui::GetStyle();
+  const bool mismatch = window.framebufferMatchesBackBuffer == false && window.mode != "Minimized";
+  if (mismatch)
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.68f, 0.22f, 1.0f));
+  ImGui::TextWrapped("%s", status);
+  if (mismatch)
+    ImGui::PopStyleColor();
+
   const float labelWidth = ImGui::CalcTextSize("Driver version (Vulkan code)").x;
   const float minimumTableWidth = labelWidth + ImGui::CalcTextSize("1920 x 1080 screen units").x +
                                   4.0f * style.CellPadding.x;
@@ -16505,7 +16695,7 @@ void GuiManager::drawRendererDiagnosticsWindow() {
     }
     return true;
   };
-  const auto detail = [&](const char *label, const char *value, bool warning = false) {
+  const auto detail = [&](const char *label, const char *value) {
     ImGui::TableNextRow();
     ImGui::TableNextColumn();
     ImGui::PushStyleColor(ImGuiCol_Text, style.Colors[ImGuiCol_TextDisabled]);
@@ -16513,11 +16703,7 @@ void GuiManager::drawRendererDiagnosticsWindow() {
     ImGui::PopStyleColor();
     if (sideBySide)
       ImGui::TableNextColumn();
-    if (warning)
-      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.68f, 0.22f, 1.0f));
     ImGui::TextWrapped("%s", value);
-    if (warning)
-      ImGui::PopStyleColor();
   };
 
   ImGui::SeparatorText("Window and display");
@@ -16543,9 +16729,19 @@ void GuiManager::drawRendererDiagnosticsWindow() {
   ImGui::SeparatorText("Vulkan presentation");
   if (beginDetails("##DiagnosticsPresentationDetails")) {
     for (const auto &[label, value] : DiagnosticPresentationRows(rendererTelemetry_.latest, window)) {
-      const bool mismatch = std::string_view{label} == "Back buffer comparison" &&
-                            window.framebufferMatchesBackBuffer == false;
-      detail(label, value.c_str(), mismatch);
+      if (std::string_view{label} != "Presentation status" && std::string_view{label} != "Back buffer comparison")
+        detail(label, value.c_str());
+    }
+    ImGui::EndTable();
+  }
+
+  ImGui::SeparatorText("Recent presentation changes");
+  if (rendererPresentationChanges_.empty()) {
+    ImGui::TextDisabled("No changes recorded.");
+  } else if (beginDetails("##DiagnosticsPresentationHistory")) {
+    for (const auto &change : rendererPresentationChanges_) {
+      const auto description = std::format("{} | {}", change.frame, change.detail);
+      detail(change.title.c_str(), description.c_str());
     }
     ImGui::EndTable();
   }

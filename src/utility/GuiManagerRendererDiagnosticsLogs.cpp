@@ -1,6 +1,7 @@
 #include "Container/utility/GuiManager.h"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <imgui_stdlib.h>
 
 #include <algorithm>
@@ -50,6 +51,12 @@ std::string LogTimestamp(const RendererDiagnosticsLogEntry &entry) {
   return std::format("{:%F %T} UTC", time);
 }
 
+std::string LogTime(const RendererDiagnosticsLogEntry &entry) {
+  const std::chrono::sys_time<std::chrono::milliseconds> time{
+      std::chrono::milliseconds{entry.epochMilliseconds}};
+  return std::format("{:%T}", std::chrono::floor<std::chrono::seconds>(time));
+}
+
 std::string FormatLogEntry(const RendererDiagnosticsLogEntry &entry) {
   return std::format("{} [{}] [{}] {}", LogTimestamp(entry), SeverityLabel(entry.severity),
                      entry.source, entry.message);
@@ -57,6 +64,26 @@ std::string FormatLogEntry(const RendererDiagnosticsLogEntry &entry) {
 
 const char *LogSourceLabel(const std::string &source) {
   return source.empty() ? "Unknown source" : source.c_str();
+}
+
+void DrawLogPreview(std::string_view text) {
+  if (text.empty()) {
+    ImGui::TextUnformatted("");
+    return;
+  }
+  const float width = ImGui::GetContentRegionAvail().x;
+  const auto size = ImGui::CalcTextSize(text.data(), text.data() + text.size());
+  if (size.x <= width) {
+    ImGui::TextUnformatted(text.data(), text.data() + text.size());
+    return;
+  }
+  const auto position = ImGui::GetCursorScreenPos();
+  ImGui::Dummy({std::max(0.0f, width), ImGui::GetTextLineHeight()});
+  if (width <= 0.0f)
+    return;
+  const auto right = position.x + width;
+  ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), position, {right, position.y + size.y}, right,
+                           text.data(), text.data() + text.size(), &size);
 }
 
 bool SameLogEvent(const RendererDiagnosticsLogEntry &first, const RendererDiagnosticsLogEntry &second) {
@@ -236,25 +263,39 @@ void GuiManager::drawRendererDiagnosticsLogs() {
     if (shallow) ImGui::EndPopup();
   }
 
-  if (matches.empty()) {
-    ImGui::TextWrapped("%s", rendererDiagnosticsLogs_.entries.empty()
-                           ? "Waiting for renderer messages."
-                           : "No messages match the current filters.");
-  }
+  const auto available = ImGui::GetContentRegionAvail();
+  const float fontSize = ImGui::GetFontSize();
+  const bool sideBySide = !shallow && available.x >= 60.0f * fontSize && available.y >= 8.0f * rowHeight;
+  const bool stacked = !sideBySide && !shallow && available.y >= 5.0f * rowHeight;
+  const bool inlineDetails = sideBySide || stacked;
+  const float bodyHeight = std::max(rowHeight, available.y);
+  const float listHeight = stacked ? bodyHeight * 0.55f : bodyHeight;
+  const float listWidth = sideBySide ? (available.x - style.ItemSpacing.x) * 0.60f : 0.0f;
+  const ImVec2 listSize(listWidth, listHeight);
+  const bool showCount = rendererDiagnosticsLogGroupRepeats_ &&
+      (sideBySide || available.x >= ImGui::CalcTextSize("WarningCountMessage").x * 1.8f);
 
   constexpr auto flags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
       ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp;
-  const float availableHeight = ImGui::GetContentRegionAvail().y;
-  const float height = std::max(rowHeight, shallow ? availableHeight : availableHeight * 0.55f);
-  const bool showCount = rendererDiagnosticsLogGroupRepeats_ &&
-      ImGui::GetContentRegionAvail().x >= ImGui::CalcTextSize("WarningCountMessage").x * 1.8f;
   bool openDetails = false;
-  if (!matches.empty() && ImGui::BeginTable("##RendererLogEntries", showCount ? 3 : 2, flags, {0.0f, height})) {
+  bool selectionChanged = false;
+  if (matches.empty()) {
+    if (ImGui::BeginChild("##RendererLogEmptyList", listSize)) {
+      ImGui::TextWrapped("%s", entries.empty() ? "Waiting for renderer messages."
+                                             : "No messages match the current filters.");
+    }
+    ImGui::EndChild();
+  } else if (ImGui::BeginTable("##RendererLogEntries", 2 + (sideBySide ? 2 : 0) + (showCount ? 1 : 0), flags, listSize)) {
     ImGui::TableSetupColumn("Level", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("Warning").x);
+    if (sideBySide) {
+      ImGui::TableSetupColumn("Time (UTC)", ImGuiTableColumnFlags_WidthFixed,
+                              std::max(ImGui::CalcTextSize("Time (UTC)").x, ImGui::CalcTextSize("00:00:00").x));
+      ImGui::TableSetupColumn("Source", ImGuiTableColumnFlags_WidthFixed, 8.0f * fontSize);
+    }
     if (showCount)
       ImGui::TableSetupColumn("Count", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("Count").x);
     ImGui::TableSetupColumn("Message", ImGuiTableColumnFlags_WidthStretch);
-    if (!shallow || height >= rowHeight * 2.0f) {
+    if (listHeight >= rowHeight * 2.0f) {
       ImGui::TableSetupScrollFreeze(0, 1);
       ImGui::TableHeadersRow();
     }
@@ -291,26 +332,38 @@ void GuiManager::drawRendererDiagnosticsLogs() {
                                                          : ImVec4(1.0f, 0.48f, 0.49f, 1.0f));
         if (ImGui::Selectable(SeverityLabel(entry.severity), selected,
                               ImGuiSelectableFlags_SpanAllColumns)) {
+          selectionChanged = rendererDiagnosticsLogSelection_ != entry.sequence;
           rendererDiagnosticsLogSelection_ = entry.sequence;
           rendererDiagnosticsLogFollow_ = false;
-          openDetails = shallow;
+          openDetails = !inlineDetails;
         }
         if (isWarning || isError)
           ImGui::PopStyleColor();
         if (scrollToLatest && (jumpToLatest || rendererDiagnosticsLogFollow_) && row == count - 1)
           ImGui::SetScrollHereY(1.0f);
 
+        if (sideBySide) {
+          ImGui::TableNextColumn();
+          ImGui::TextUnformatted(LogTime(entry).c_str());
+          ImGui::TableNextColumn();
+          DrawLogPreview(LogSourceLabel(entry.source));
+        }
         if (showCount) {
-          ImGui::TableSetColumnIndex(1);
+          ImGui::TableNextColumn();
           ImGui::TextDisabled("%zu", occurrences);
         }
-        ImGui::TableSetColumnIndex(showCount ? 2 : 1);
+        ImGui::TableNextColumn();
         const std::string_view message = entry.message;
         const std::string_view firstLine = message.substr(0, message.find_first_of("\r\n"));
-        const std::string line = !showCount && occurrences > 1
-            ? std::format("{}x  {}  {}", occurrences, LogSourceLabel(entry.source), firstLine)
-            : std::format("{}  {}", LogSourceLabel(entry.source), firstLine);
-        ImGui::TextUnformatted(line.c_str());
+        const auto suffix = firstLine.size() < message.size() ? "…" : "";
+        if (sideBySide && firstLine.size() == message.size())
+          DrawLogPreview(firstLine);
+        else if (sideBySide)
+          DrawLogPreview(std::format("{}{}", firstLine, suffix));
+        else if (!showCount && occurrences > 1)
+          DrawLogPreview(std::format("{}x  {}  {}{}", occurrences, LogSourceLabel(entry.source), firstLine, suffix));
+        else
+          DrawLogPreview(std::format("{}  {}{}", LogSourceLabel(entry.source), firstLine, suffix));
         ImGui::PopID();
       }
     }
@@ -322,8 +375,11 @@ void GuiManager::drawRendererDiagnosticsLogs() {
            rendererDiagnosticsLogSelection_ <= entries[group.last].sequence;
   });
   const auto drawDetails = [&] {
+    ImGui::SeparatorText("Selected message");
     if (selected == groups.end()) {
-      ImGui::TextWrapped("The selected message is no longer in the matching history.");
+      ImGui::TextWrapped("%s", rendererDiagnosticsLogSelection_
+                                  ? "The selected message is no longer in the matching history."
+                                  : "Select a log entry to read its full message.");
       return;
     }
     const auto &first = entries[selected->first];
@@ -331,7 +387,6 @@ void GuiManager::drawRendererDiagnosticsLogs() {
     const auto pinned = std::ranges::lower_bound(entries.begin() + selected->first, entries.begin() + selected->last + 1,
                                                  rendererDiagnosticsLogSelection_, {}, &RendererDiagnosticsLogEntry::sequence);
     const auto &entry = *pinned;
-    ImGui::SeparatorText("Selected message");
     if (selected->first == selected->last) {
       ImGui::TextWrapped("%s | %s | %s", LogSourceLabel(entry.source), SeverityLabel(entry.severity),
                          LogTimestamp(entry).c_str());
@@ -359,8 +414,15 @@ void GuiManager::drawRendererDiagnosticsLogs() {
       drawDetails();
       ImGui::EndPopup();
     }
-  } else if (!shallow && selected != groups.end()) {
-    drawDetails();
+  } else if (inlineDetails) {
+    if (sideBySide)
+      ImGui::SameLine();
+    if (selectionChanged)
+      ImGui::SetNextWindowScroll({0.0f, 0.0f});
+    const float detailHeight = sideBySide ? bodyHeight : std::max(rowHeight, ImGui::GetContentRegionAvail().y);
+    if (ImGui::BeginChild("##RendererLogDetails", {0.0f, detailHeight}, ImGuiChildFlags_Borders))
+      drawDetails();
+    ImGui::EndChild();
   }
 }
 
