@@ -469,6 +469,7 @@ void printCommandLineHelp() {
   --capture-data                Add depth, normals and object IDs to a glTF Scene EXR capture
   --sensor-camera FILE          Capture a calibrated BIM or glTF camera dataset from a JSON spec
   --sensor-gltf-labels FILE     Use this required label sidecar for a glTF or GLB sensor capture
+  --sensor-gltf-object-pose FILE  Apply fixed REP-103 world pose offsets to a glTF sensor scene
   --sensor-normals              Add REP-103 world shading normals to glTF sensor frames
   --write-sensor-gltf-labels FILE  Write a new editable label sidecar for the active glTF scene
   --sensor-trajectory FILE      Use fixed-tick BimRoboticsSim poses for the sensor camera
@@ -536,6 +537,7 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
   bool handoffOptix = false;
   std::filesystem::path sensorCameraSpec;
   std::filesystem::path sensorGltfLabelPath;
+  std::filesystem::path sensorGltfObjectPosePath;
   std::optional<std::filesystem::path> sensorTrajectory;
   std::filesystem::path bimTwinReplayPath;
   bool bimTwinFollow = false;
@@ -1052,6 +1054,12 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       sensorGltfLabelPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
       if (sensorGltfLabelPath.empty())
         throw std::invalid_argument("--sensor-gltf-labels requires a file path");
+      continue;
+    }
+    if (arg == "--sensor-gltf-object-pose") {
+      sensorGltfObjectPosePath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
+      if (sensorGltfObjectPosePath.empty())
+        throw std::invalid_argument("--sensor-gltf-object-pose requires a file path");
       continue;
     }
     if (arg == "--sensor-normals") {
@@ -1701,8 +1709,8 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
   if (sensorCameraSpec.empty()) {
     if (sensorTrajectory || !config.sensorDatasetPath.empty() || !config.sensorBenchmarkPath.empty() ||
         !config.sensorSourceNamespace.empty() || config.sensorMetersPerRendererUnit ||
-        !sensorGltfLabelPath.empty() || config.sensorIncludeNormals)
-      throw std::invalid_argument("Sensor trajectory, output, benchmark and label options require --sensor-camera");
+        !sensorGltfLabelPath.empty() || !sensorGltfObjectPosePath.empty() || config.sensorIncludeNormals)
+      throw std::invalid_argument("Sensor trajectory, output, benchmark, labels and poses require --sensor-camera");
   } else {
     if (config.sensorDatasetPath.empty())
       throw std::invalid_argument("--sensor-camera requires --sensor-output DIRECTORY");
@@ -1720,6 +1728,8 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       throw std::invalid_argument("Use the glTF label sidecar and --import-scale to declare glTF identities and units");
     if (bimCapture && (!sensorGltfLabelPath.empty() || config.sensorIncludeNormals))
       throw std::invalid_argument("--sensor-gltf-labels and --sensor-normals require a glTF or GLB model");
+    if (!sensorGltfObjectPosePath.empty() && (!gltfCapture || config.gltfAnimationClip >= 0))
+      throw std::invalid_argument("--sensor-gltf-object-pose requires a glTF or GLB model without --animation-clip");
     if (config.renderTechnique != "deferred-raster" || config.msaaSamples != 1 ||
         config.taa.enabled || config.upscaling.mode != container::renderer::UpscaleMode::Native ||
         (!config.displayModeOverride.empty() && config.displayModeOverride != "lit"))
@@ -1732,6 +1742,9 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     if (gltfCapture) {
       config.sensorGltfLabels = std::make_shared<const container::robotics::GltfSensorLabelMap>(
           container::robotics::readGltfSensorLabels(sensorGltfLabelPath));
+      if (!sensorGltfObjectPosePath.empty())
+        config.sensorGltfObjectPoses = std::make_shared<const container::robotics::GltfSensorObjectPoses>(
+            container::robotics::loadGltfSensorObjectPoses(sensorGltfObjectPosePath));
       config.gltfAnimationPlaying = false;
       config.geometryLodErrorPixels = 0.0f;
     } else if (config.sensorSourceNamespace.empty()) {

@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <limits>
 #include <numbers>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -462,6 +463,42 @@ SensorCameraPlayback loadSensorCameraPlayback(const std::filesystem::path& specP
   auto playback = makePlayback(spec, &trajectory);
   playback.simulationReportSha256 = std::move(digest.digest);
   return playback;
+}
+
+GltfSensorObjectPoses loadGltfSensorObjectPoses(const std::filesystem::path& path) {
+  constexpr std::string_view context = "glTF object pose";
+  constexpr size_t maxBytes = 1024 * 1024;
+  constexpr size_t maxTargets = 1024;
+  const auto spec = parseJson(readText(path, context, maxBytes), context, maxBytes);
+  checkKeys(spec, context, {"schema", "version", "poses"});
+  requireSchema(spec, context, "container.sensor-gltf-object-pose");
+  const auto& poses = required(spec, context, "poses");
+  if (!poses.is_array() || poses.empty() || poses.size() > maxTargets)
+    invalid(field(context, "poses"), "must contain between 1 and 1024 targets");
+
+  GltfSensorObjectPoses result;
+  result.targets.reserve(poses.size());
+  std::set<uint32_t> nodeIndices;
+  for (const auto& entry : poses) {
+    const auto targetContext = field(context, "poses[" + std::to_string(result.targets.size()) + "]");
+    checkKeys(entry, targetContext, {"nodeIndex", "xyz", "rpy"});
+    std::optional<uint32_t> sourceNode;
+    if (const auto index = entry.find("nodeIndex"); index != entry.end()) {
+      sourceNode = static_cast<uint32_t>(natural(*index, field(targetContext, "nodeIndex"),
+          std::numeric_limits<int32_t>::max()));
+      if (!nodeIndices.insert(*sourceNode).second)
+        invalid(targetContext, "repeats an authored node target");
+    } else if (poses.size() > 1) {
+      invalid(targetContext, "cannot combine the assembly root with another pose target");
+    }
+    const auto xyzKey = field(targetContext, "xyz");
+    const auto translation = vector(required(entry, targetContext, "xyz"), xyzKey);
+    for (glm::length_t axis = 0; axis < 3; ++axis)
+      if (!fitsFloat(translation[axis])) invalid(xyzKey, "exceeds renderer precision");
+    const auto rpy = vector(required(entry, targetContext, "rpy"), field(targetContext, "rpy"));
+    result.targets.push_back({sourceNode, {translation, fromRpy(rpy)}});
+  }
+  return result;
 }
 
 } // namespace container::robotics

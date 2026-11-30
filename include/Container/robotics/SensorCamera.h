@@ -64,6 +64,20 @@ struct SensorCameraPlayback {
   std::optional<std::string> simulationReportSha256;
 };
 
+struct GltfSensorObjectPoses {
+  struct Target {
+    // An omitted index applies to the entire assembly. Authored node indices
+    // apply to that node and its descendants, including GPU instances.
+    std::optional<uint32_t> nodeIndex;
+    // Translation in metres and a fixed-axis XYZ rotation about the target's
+    // original world origin, both in metric REP-103 world axes.
+    SensorCameraPose perturbation;
+  };
+  std::vector<Target> targets;
+};
+
+[[nodiscard]] GltfSensorObjectPoses loadGltfSensorObjectPoses(const std::filesystem::path& path);
+
 void validateSensorCameraSettings(const SensorCameraSettings& settings);
 void validateSensorCameraFrame(const SensorCameraFrame& frame);
 
