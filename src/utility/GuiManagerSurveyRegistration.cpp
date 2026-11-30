@@ -421,7 +421,12 @@ void GuiManager::drawSurveyRegistration(const GuiPanelBounds& workArea) {
   if (survey.cloud) {
     const auto name = util::pathToUtf8(survey.cloud->path.filename());
     ImGui::TextWrapped("%s", name.c_str());
-    ImGui::TextWrapped("%zu recorded samples   |   %zu in display subset", sampleCount, survey.displayedSamples);
+    if (survey.deviation && survey.deviationDisplay != SurveyDeviationDisplay::Original) {
+      const char* shown = survey.deviationDisplay == SurveyDeviationDisplay::Coverage ? "coverage probes" : "comparison points";
+      ImGui::TextWrapped("%zu recorded samples   |   %zu %s in viewport", sampleCount, survey.deviationDisplayedPoints, shown);
+    } else {
+      ImGui::TextWrapped("%zu recorded samples   |   %zu in display subset", sampleCount, survey.displayedSamples);
+    }
   }
   if (state.busy || state.diagnosticIsError) ImGui::TextWrapped("%s", state.diagnostic.c_str());
   if (!survey.bindingDiagnostic.empty()) ImGui::TextWrapped("%s", survey.bindingDiagnostic.c_str());
@@ -723,10 +728,8 @@ void GuiManager::drawSurveyRegistration(const GuiPanelBounds& workArea) {
     if (!survey.deviationOccurrence.empty() && ImGui::SmallButton("Show all comparison points"))
       setDisplay(survey.deviationDisplay, {});
     ImGui::EndDisabled();
-    if (survey.deviationDisplay != SurveyDeviationDisplay::Original) {
+    if (survey.deviationDisplay != SurveyDeviationDisplay::Original)
       DrawDeviationLegend(survey.deviationDisplay);
-      ImGui::TextDisabled("%zu points in viewport preview", survey.deviationDisplayedPoints);
-    }
 
     ImGui::TextUnformatted("Filter occurrences by name or identity");
     if (local.deviationFilter.Draw("##DeviationFilter", -FLT_MIN) || changedResult) {
