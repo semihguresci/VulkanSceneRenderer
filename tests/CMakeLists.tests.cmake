@@ -3212,6 +3212,16 @@ add_custom_test(terrain_surface_tests
 )
 set_tests_properties(terrain_surface_tests PROPERTIES LABELS "cpu;terrain")
 
+add_custom_test(terrain_earthworks_tests
+    ${TEST_GEOMETRY_DIR}/terrain_earthworks_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_geometry)
+set_tests_properties(terrain_earthworks_tests PROPERTIES LABELS "cpu;terrain")
+
+add_custom_test(terrain_earthworks_report_tests
+    ${TESTS_DIR}/utility/terrain_earthworks_report_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_ifc_federation VulkanSceneRenderer_geometry nlohmann_json::nlohmann_json)
+set_tests_properties(terrain_earthworks_report_tests PROPERTIES LABELS "cpu;terrain")
+
 if(Python3_Interpreter_FOUND)
     add_test(NAME bim_ids_cli_regression
         COMMAND "${Python3_EXECUTABLE}" "${TESTS_DIR}/validation/bim_ids_cli_regression.py"

@@ -94,6 +94,35 @@ samples** writes the original crop to a new CSV with the raw elevations,
 units, sample coordinates, and validity flags. Picks and exports show a site
 height only with a verified height reference or documented conversion.
 
+### Compare existing and proposed ground
+
+Register two **Ground (DTM)** crops in the same projected CRS and horizontal
+units. Each crop needs a named height reference that matches the site datum
+or has a documented constant offset to it. In **View → IFC Sources → Site
+frame → Cut and fill**, assign the **Existing** and **Proposed** roles. Edit
+the site boundary as a simple polygon in easting and northing metres. **Use
+raster overlap** starts with the overlapping crop bounds. With rotated
+rasters, the bounds can include areas outside the actual crop footprint.
+
+Choose the reporting cell size in metres, and optionally set a vertical
+tolerance. The north-up grid starts at the southwest corner of the boundary
+bounds. The analysis clips both original piecewise-linear surfaces to the
+boundary and reporting cells, including partial cells. It uses the same
+triangles as a full-detail terrain pick. Both crops need four valid samples
+in each contributing raster cell. Uncovered ground inside the boundary is
+reported as unknown area and contributes no volume. Area uses the horizontal
+projection in m². Changing the reporting cell size changes the map's
+aggregation. Terrain visibility and render level of detail have no effect.
+
+The map shows mean **proposed minus existing** elevation in metres over each
+cell's covered area. Cut and fill volumes are integrated separately in m³,
+and net volume is fill minus cut. At or within the optional tolerance, a
+depth contributes zero volume. Outside the tolerance, the full depth counts.
+The map's mean still shows the measured difference. A change to an input
+crop or the site frame clears the current comparison. The JSON report
+records the ordered inputs and crop SHA-256 receipts, coordinate references,
+height conversion, boundary, grid, settings, and per-cell quantities.
+
 ### Open the linked Site Map
 
 Set the site frame in **IFC Sources**, then open **View → Site Map**. Use

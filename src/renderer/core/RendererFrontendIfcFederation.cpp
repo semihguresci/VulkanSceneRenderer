@@ -28,6 +28,7 @@
 #include "Container/utility/SurveyRegistration.h"
 #include "Container/utility/SurveySection.h"
 #include "Container/utility/SurveySectionExport.h"
+#include "Container/utility/TerrainEarthworksReport.h"
 #include "Container/utility/TextureImageData.h"
 
 #include <algorithm>
@@ -76,6 +77,12 @@ struct SurveyDeviationDocument {
   size_t displayedPoints{};
 };
 
+struct EarthworksComparison {
+  util::SiteFrame frame;
+  util::EarthworksSource existing, proposed;
+  geometry::TerrainEarthworksResult result;
+};
+
 class SurveyHistory {
  public:
   [[nodiscard]] bool empty() const noexcept { return used_ == 0; }
@@ -116,6 +123,7 @@ struct FederationDocument {
   std::string mapDiagnostic;
   std::optional<SurveyDocument> survey;
   SurveyDeviationDocument deviation;
+  std::shared_ptr<const EarthworksComparison> earthworks;
 };
 
 struct PreparedFederation {
@@ -303,6 +311,78 @@ void GrowMapBounds(std::optional<std::array<double, 4>>& bounds, const util::Sit
   auto& b = *bounds;
   b = {std::min(b[0], point[0]), std::min(b[1], point[1]),
        std::max(b[2], point[0]), std::max(b[3], point[1])};
+}
+
+bool EarthworksOperation(Command command) {
+  return command == Command::AnalyzeEarthworks || command == Command::ExportEarthworks ||
+      command == Command::CancelEarthworks;
+}
+
+bool EarthworksRasterAvailable(const FederationDocument& document, size_t index) {
+  const auto& site = *document.workspace.site;
+  const auto& layer = site.layers[index];
+  const auto& raster = document.terrainRasters[index];
+  return raster && raster->samples.bounds.width >= 2 && raster->samples.bounds.height >= 2 &&
+      layer.terrain && layer.terrain->role == util::SiteTerrainRole::Ground &&
+      layer.terrain->metresPerElevationUnit && document.siteLayerDiagnostics[index].empty() &&
+      layer.axisOrder == util::SiteAxisOrder::EastingNorthingHeight &&
+      util::NormalizeSiteReference(layer.horizontalReference) ==
+          util::NormalizeSiteReference(site.frame.horizontalReference) &&
+      HasQualifiedTerrainHeight(site.frame, layer);
+}
+
+util::EarthworksSource ReadEarthworksSource(const FederationDocument& document, size_t index) {
+  const auto& layer = document.workspace.site->layers[index];
+  auto affine = document.terrainRasters[index]->cropAffine;
+  for (auto& coordinate : affine) coordinate *= layer.metresPerUnit;
+  return {.layer = layer, .cropPixelCenterTransformMetres = affine};
+}
+
+bool HasCurrentEarthworksInputs(const FederationDocument& document) {
+  const auto& comparison = *document.earthworks;
+  if (!document.workspace.site || comparison.frame != document.workspace.site->frame) return false;
+  const auto& layers = document.workspace.site->layers;
+  const auto matches = [&](const util::EarthworksSource& source) {
+    const auto found = std::ranges::find(layers, source.layer.key, &util::SiteLayer::key);
+    if (found == layers.end()) return false;
+    const auto index = static_cast<size_t>(found - layers.begin());
+    if (!EarthworksRasterAvailable(document, index)) return false;
+    auto current = ReadEarthworksSource(document, index);
+    // Layer labels and display visibility never affect the measured quantities.
+    current.layer.name = source.layer.name;
+    current.layer.terrain->visible = source.layer.terrain->visible;
+    return current.layer == source.layer &&
+        current.cropPixelCenterTransformMetres == source.cropPixelCenterTransformMetres;
+  };
+  return matches(comparison.existing) && matches(comparison.proposed);
+}
+
+void AnalyzeEarthworks(FederationDocument& document, const ui::IfcEarthworksRequest& request, std::stop_token stop) {
+  if (!document.workspace.site || request.existingLayerKey.empty() || request.proposedLayerKey.empty() ||
+      request.existingLayerKey == request.proposedLayerKey)
+    throw std::runtime_error("Choose two distinct ground rasters as existing and proposed.");
+  const auto& site = *document.workspace.site;
+  const auto existing = SiteLayerPosition(site, request.existingLayerKey);
+  const auto proposed = SiteLayerPosition(site, request.proposedLayerKey);
+  if (!EarthworksRasterAvailable(document, existing) || !EarthworksRasterAvailable(document, proposed))
+    throw std::runtime_error("Both crops need loaded ground rasters in the site's horizontal and height references.");
+  if (site.layers[existing].metresPerUnit != site.layers[proposed].metresPerUnit)
+    throw std::runtime_error("The ground rasters use different horizontal units for the same CRS. Check their registrations.");
+  EarthworksComparison comparison{.frame = site.frame, .existing = ReadEarthworksSource(document, existing),
+      .proposed = ReadEarthworksSource(document, proposed)};
+  const auto surface = [&](size_t index, const util::EarthworksSource& source) {
+    auto grid = document.terrainRasters[index]->grid();
+    grid.pixelCenterTransform = source.cropPixelCenterTransformMetres;
+    const auto& layer = source.layer;
+    return geometry::TerrainEarthworksSurface{grid, *layer.terrain->metresPerElevationUnit,
+        layer.heightConversion ? layer.heightConversion->offsetMetres : 0.0};
+  };
+  std::string error;
+  const bool completed = geometry::AnalyzeTerrainEarthworks(surface(existing, comparison.existing),
+      surface(proposed, comparison.proposed), request.settings, comparison.result, error, stop);
+  util::checkModelImportCancellation(stop);
+  if (!completed) throw std::runtime_error(error);
+  document.earthworks = std::make_shared<const EarthworksComparison>(std::move(comparison));
 }
 
 void PrepareMapAtlas(FederationDocument& document, std::stop_token stop) {
@@ -648,6 +728,7 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
     document.workspace = util::LoadIfcFederationWorkspace(document.path);
     document.survey.reset();
     document.deviation = {};
+    document.earthworks.reset();
     document.states.assign(sources.size(), {});
     for (size_t index = 0; index < sources.size(); ++index) {
       try {
@@ -659,6 +740,19 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
     }
     InspectSiteLayers(document, stop);
     break;
+  case Command::AnalyzeEarthworks:
+    if (!request.earthworks)
+      throw std::runtime_error("Choose existing and proposed ground and enter an analysis boundary.");
+    AnalyzeEarthworks(document, *request.earthworks, stop);
+    return {.document = std::move(document), .replaceGeometry = false};
+  case Command::ExportEarthworks: {
+    if (!document.earthworks || !HasCurrentEarthworksInputs(document))
+      throw std::runtime_error("Recompute cut and fill before exporting the current comparison.");
+    const auto& comparison = *document.earthworks;
+    util::SaveTerrainEarthworksReport(util::pathFromUtf8(request.path), comparison.result, comparison.frame,
+                                      comparison.existing, comparison.proposed, stop);
+    return {.document = std::move(document), .replaceGeometry = false};
+  }
   case Command::ImportSurvey:
   case Command::OpenSurvey:
   case Command::FitSurvey:
@@ -1286,6 +1380,9 @@ struct RendererFrontend::IfcFederationSession {
   SiteSectionProfile sectionProfile;
   std::optional<ui::IfcSiteSectionProbeUi> sectionProbe;
   SiteSectionSurveyWork sectionSurvey;
+  uint64_t earthworksRevision{};
+  std::string earthworksDiagnostic;
+  bool earthworksError{};
   uint64_t mapPickGeneration{UINT64_MAX};
   std::optional<ui::IfcSiteMapPickUi> mapPick;
   std::optional<util::SiteMapSelection> mapPickSelection;
@@ -1705,14 +1802,21 @@ void RendererFrontend::processIfcFederationUi() {
     if (!keepView && subs_.bimManager) resetCameraForActiveScene();
   };
 
+  bool handlingEarthworks = false;
   try {
-    if (request && request->documentGeneration == session.generation && request->command == Command::Cancel) {
-      if (session.pending.valid()) session.stop.request_stop();
+    if (request && request->documentGeneration == session.generation && session.pending.valid() &&
+        (request->command == Command::Cancel ||
+         (request->command == Command::CancelEarthworks && EarthworksOperation(session.preparing)))) {
+      session.stop.request_stop();
     }
     if (session.pending.valid() && session.pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-      if (session.stop.stop_requested()) {
+      handlingEarthworks = EarthworksOperation(session.preparing);
+      // An atomic export can already be published when cancellation arrives.
+      // Use its actual outcome in that case.
+      if (session.stop.stop_requested() && session.preparing != Command::ExportEarthworks) {
         session.pending = {};
-        session.diagnostic = "IFC source operation cancelled.";
+        if (handlingEarthworks) session.earthworksDiagnostic = "Cut-and-fill comparison cancelled.";
+        else session.diagnostic = "IFC source operation cancelled.";
       } else {
         auto candidate = session.pending.get();
         const bool opening = session.preparing == Command::Open || ifcFederationWorkspaceKey().empty();
@@ -1751,6 +1855,15 @@ void RendererFrontend::processIfcFederationUi() {
           session.surveyUndo.push(std::move(session.active.survey));
           session.surveyRedo.clear();
         }
+        if (candidate.document.earthworks && !HasCurrentEarthworksInputs(candidate.document)) {
+          candidate.document.earthworks.reset();
+          session.earthworksDiagnostic = "A ground crop or the site frame changed. Run the comparison again.";
+          session.earthworksError = false;
+        } else if (opening) {
+          session.earthworksDiagnostic.clear();
+          session.earthworksError = false;
+        }
+        if (session.active.earthworks != candidate.document.earthworks) ++session.earthworksRevision;
         session.active = std::move(candidate.document);
         if (entering) {
           reviewProject_.reset();
@@ -1768,6 +1881,10 @@ void RendererFrontend::processIfcFederationUi() {
         case Command::RemoveSiteLayer: session.diagnostic = "Removed site layer reference."; break;
         case Command::ExportTerrainSamples: session.diagnostic = "Exported terrain samples."; break;
         case Command::ExportSiteSectionObservations: session.diagnostic = "Exported survey section observations."; break;
+        case Command::AnalyzeEarthworks:
+          session.earthworksDiagnostic = "Computed cut and fill from the original ground samples."; break;
+        case Command::ExportEarthworks:
+          session.earthworksDiagnostic = "Saved the cut-and-fill report."; break;
         case Command::ImportSurvey: session.diagnostic = "Loaded the original XYZ samples. Enter a pose or fit landmarks."; break;
         case Command::OpenSurvey: session.diagnostic = "Opened the registration for the recorded survey and IFC revision."; break;
         case Command::FitSurvey: session.diagnostic = "Applied the fitted rigid survey pose."; break;
@@ -1786,17 +1903,29 @@ void RendererFrontend::processIfcFederationUi() {
       }
     }
 
-    if (request && request->documentGeneration == session.generation && request->command != Command::Cancel) {
+    if (request && request->documentGeneration == session.generation &&
+        request->command != Command::Cancel && request->command != Command::CancelEarthworks) {
+      handlingEarthworks = EarthworksOperation(request->command);
       if (session.pending.valid() || modelLoadPending())
         throw std::runtime_error("Finish the current model operation first.");
       session.error = false;
       session.diagnostic.clear();
+      if (handlingEarthworks) {
+        session.earthworksError = false;
+        session.earthworksDiagnostic.clear();
+        if (request->command == Command::ExportEarthworks &&
+            (!session.active.earthworks || request->earthworksRevision != session.earthworksRevision))
+          throw std::runtime_error("Use the current cut-and-fill comparison to export a report.");
+      }
       switch (request->command) {
       case Command::Close: {
         if (!ifcFederationWorkspaceKey().empty()) {
           std::optional<BimManager::PreparedScene> empty;
           install(empty, false);
+          if (session.active.earthworks) ++session.earthworksRevision;
           session.active = {};
+          session.earthworksDiagnostic.clear();
+          session.earthworksError = false;
           session.surveyUndo.clear();
           session.surveyRedo.clear();
           beginReviewRecoveryContext({});
@@ -1961,9 +2090,16 @@ void RendererFrontend::processIfcFederationUi() {
       }
     }
   } catch (const std::exception& error) {
-    session.error = true;
-    session.diagnostic = error.what();
-    gui.setStatusMessage("IFC Sources: " + session.diagnostic);
+    if (handlingEarthworks) {
+      const bool cancelled = dynamic_cast<const util::ModelImportCancelled*>(&error) != nullptr;
+      session.earthworksError = !cancelled;
+      session.earthworksDiagnostic = cancelled ? "Cut-and-fill export cancelled." : error.what();
+      if (!cancelled) gui.setStatusMessage("Cut and fill: " + session.earthworksDiagnostic);
+    } else {
+      session.error = true;
+      session.diagnostic = error.what();
+      gui.setStatusMessage("IFC Sources: " + session.diagnostic);
+    }
   }
 
   const auto& atlas = session.active.mapAtlas;
@@ -2032,6 +2168,15 @@ void RendererFrontend::processIfcFederationUi() {
   state.siteSectionSurveyBusy = session.sectionSurvey.key && !session.sectionSurvey.result &&
       session.sectionSurvey.pending.valid();
   state.siteSectionSurveyDiagnostic = session.sectionSurvey.diagnostic;
+  state.earthworksRevision = session.earthworksRevision;
+  state.earthworksBusy = state.busy && EarthworksOperation(session.preparing);
+  state.earthworksDiagnostic = session.earthworksDiagnostic;
+  state.earthworksDiagnosticIsError = session.earthworksError;
+  if (const auto& analysis = session.active.earthworks) {
+    state.earthworks = {analysis, &analysis->result};
+    state.earthworksExistingLayerKey = analysis->existing.layer.key;
+    state.earthworksProposedLayerKey = analysis->proposed.layer.key;
+  }
   if (state.site) {
     auto& map = state.siteMap;
     map.textureId = reinterpret_cast<uint64_t>(session.mapDescriptor);
@@ -2070,6 +2215,12 @@ void RendererFrontend::processIfcFederationUi() {
               !layer.terrain->visible ? "Hidden" : "Loaded",
           .diagnostic = session.active.siteLayerDiagnostics[index]};
       if (raster) {
+        if (EarthworksRasterAvailable(session.active, index)) {
+          auto& candidate = state.earthworksTerrainLayers.emplace_back();
+          candidate.key = layer.key;
+          for (const auto& point : TerrainOutline(layer, *raster))
+            GrowMapBounds(candidate.eastNorthBoundsMetres, point);
+        }
         if (layer.terrain->visible) {
           const auto outline = TerrainOutline(layer, *raster);
           map.terrainOutlines.push_back(outline);

@@ -10,7 +10,7 @@ from zlib import compress
 Band = namedtuple('Band', 'width height format bits predictor kind pixels mask')
 
 
-def write_raster(path, profile):
+def write_raster(path, profile, *, elevation_adjustment=None):
     big = profile == 'point'
     endian = '>' if big else '<'
     directory_count = 'Q' if big else 'H'
@@ -26,7 +26,8 @@ def write_raster(path, profile):
     def elevation(x, y):
         if (x, y) == (16, 7):
             return -9999
-        return -30 + x + y if profile == 'integer' else 25 + 0.5 * x + 0.25 * y
+        height = -30 + x + y if profile == 'integer' else 25 + 0.5 * x + 0.25 * y
+        return height if elevation_adjustment is None else height + elevation_adjustment(x, y)
 
     width, height = (2048, 2048) if profile == 'large' else (32, 16)
     sample_format = 2 if profile == 'integer' else 3

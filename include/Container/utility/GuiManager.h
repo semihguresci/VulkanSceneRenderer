@@ -32,6 +32,7 @@
 #include "Container/common/CommonMath.h"
 #include "Container/common/CommonVulkan.h"
 #include "Container/geometry/ImportReport.h"
+#include "Container/geometry/TerrainEarthworks.h"
 #include "Container/renderer/core/AssetStreamingDiagnostics.h"
 #include "Container/renderer/bim/BimCoordinationOverlay.h"
 #include "Container/renderer/bim/BimDrawingExport.h"
@@ -826,7 +827,8 @@ enum class IfcSourcesCommand {
   SetSiteMapLayer, MoveSiteMapLayer, LocateSiteMap,
   ImportSurvey, OpenSurvey, SaveSurvey, FitSurvey, SetSurveyPose, SetSurveyVisibility,
   LocateSurveySample, UndoSurvey, RedoSurvey, RemoveSurvey,
-  AnalyzeSurveyDeviation, SetSurveyDeviationDisplay, ExportSurveyDeviation, ExportSiteSectionObservations
+  AnalyzeSurveyDeviation, SetSurveyDeviationDisplay, ExportSurveyDeviation, ExportSiteSectionObservations,
+  AnalyzeEarthworks, CancelEarthworks, ExportEarthworks
 };
 
 enum class SurveyDeviationDisplay { Original, Tolerance, Coverage };
@@ -843,6 +845,11 @@ struct IfcSiteSectionLocate {
   std::optional<uint32_t> surveySampleIndex;
   uint64_t surveyRevision{};
   bool snapToTerrain{true};
+};
+
+struct IfcEarthworksRequest {
+  std::string existingLayerKey, proposedLayerKey;
+  geometry::TerrainEarthworksSettings settings;
 };
 
 struct IfcSourcesRequest {
@@ -872,6 +879,8 @@ struct IfcSourcesRequest {
   std::string surveyDeviationOccurrence;
   bool surveyDeviationPair{};
   bool sectionSurveyMatchedOnly{};
+  std::optional<IfcEarthworksRequest> earthworks;
+  uint64_t earthworksRevision{};
 };
 
 struct IfcSourcesUiRow {
@@ -966,6 +975,12 @@ struct IfcSurveyUiState {
   bool deviationBusy{};
 };
 
+struct IfcEarthworksTerrainUi {
+  std::string key;
+  // West, south, east and north limits of the sample-centre footprint.
+  std::optional<std::array<double, 4>> eastNorthBoundsMetres;
+};
+
 struct IfcSourcesUiState {
   std::vector<IfcSourcesUiRow> rows;
   uint64_t documentGeneration{};
@@ -988,6 +1003,11 @@ struct IfcSourcesUiState {
   std::optional<util::SitePoint> siteSectionPickedProjectMetres;
   IfcSiteMapUiState siteMap;
   IfcSurveyUiState survey;
+  std::vector<IfcEarthworksTerrainUi> earthworksTerrainLayers;
+  std::shared_ptr<const geometry::TerrainEarthworksResult> earthworks;
+  std::string earthworksExistingLayerKey, earthworksProposedLayerKey, earthworksDiagnostic;
+  uint64_t earthworksRevision{};
+  bool earthworksBusy{}, earthworksDiagnosticIsError{};
 };
 
 enum class BimFloorPlanElevationMode : uint32_t {
@@ -2298,6 +2318,7 @@ private:
   void drawIfcSiteLayers(const util::SiteWorkspace &site);
   void drawIfcSiteChecks(const util::SiteWorkspace &site);
   void drawIfcSiteSection(const util::SiteWorkspace &site);
+  void drawIfcSiteEarthworks(const util::SiteWorkspace &site);
   void drawIfcTerrainLayer(const util::SiteLayer &layer);
   void drawIfcTerrainPick();
   [[nodiscard]] std::string_view ifcSourceLabel(std::string_view scopedSourceId) const;
@@ -2788,6 +2809,8 @@ private:
   bool bimIdsMatchesDirty_{true};
   std::vector<size_t> bimIdsMatches_;
   IfcSourcesUiState ifcSourcesUiState_;
+  struct IfcEarthworksPanelState;
+  std::shared_ptr<IfcEarthworksPanelState> ifcEarthworksPanel_;
   std::optional<IfcSourcesRequest> ifcSourcesRequest_;
   bool ifcSourcesVisible_{}, ifcSourcesFocus_{};
   std::string selectedIfcSourceKey_, ifcAddPath_, ifcSourceName_, ifcSourcesPickerError_;

@@ -87,6 +87,7 @@ add_library(VulkanSceneRenderer_geometry
     IfcxLoader.cpp
     IfcTessellatedLoader.cpp
     IfcFederation.cpp
+    TerrainEarthworks.cpp
     TerrainSurface.cpp
     IfcAreaProfileGeometry.cpp
     IfcStructuralAreaShapes.cpp

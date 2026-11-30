@@ -3,7 +3,8 @@
 The private renderer probe uses normal IFC Sources requests and viewport picking.
 The run verifies scoped IFC selection, transactional reload, persisted site
 coordinates and control checks, terrain crops, an entrance section, linked
-offline site-map picks, and measured survey registration and sections with Vulkan validation.
+offline site-map picks, measured survey registration and sections, and
+terrain cut and fill with Vulkan validation.
 """
 
 import argparse
@@ -11,6 +12,7 @@ import csv
 import json
 import math
 import os
+import runpy
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -93,6 +95,9 @@ REQUEST = r'''
           if (action == "set-terrain-window") return Command::SetTerrainWindow;
           if (action == "terrain-visibility") return Command::SetTerrainVisibility;
           if (action == "export-terrain") return Command::ExportTerrainSamples;
+          if (action == "remove-site-layer") return Command::RemoveSiteLayer;
+          if (action == "analyze-earthworks") return Command::AnalyzeEarthworks;
+          if (action == "export-earthworks") return Command::ExportEarthworks;
           if (action == "set-site-section") return Command::SetSiteSection;
           if (action == "locate-site-section") return Command::LocateSiteSection;
           if (action == "export-site-section-survey") return Command::ExportSiteSectionObservations;
@@ -178,6 +183,15 @@ REQUEST = r'''
           request->useSitePick = true;
         } else if (request->command == Command::SetTerrainWindow) {
           request->terrainSettings = terrainSettings(data.at("terrain"));
+        } else if (request->command == Command::AnalyzeEarthworks) {
+          request->earthworks = ui::IfcEarthworksRequest{
+              .existingLayerKey = data.at("existingLayerKey").get<std::string>(),
+              .proposedLayerKey = data.at("proposedLayerKey").get<std::string>(),
+              .settings = {.boundaryMetres = data.at("boundaryMetres").get<std::vector<std::array<double, 2>>>(),
+                  .cellSizeMetres = data.at("cellSizeMetres").get<double>(),
+                  .toleranceMetres = data.value("toleranceMetres", 0.0)}};
+        } else if (request->command == Command::ExportEarthworks) {
+          request->earthworksRevision = data.at("revision").get<uint64_t>();
         } else if (request->command == Command::SetSiteSection) {
           const auto& section = data.at("section");
           if (!section.is_null()) request->siteSection = util::SiteSection{
@@ -392,6 +406,20 @@ OBSERVATION = r'''
       terrainPick = {{"key", pick.key}, {"name", pick.name}, {"projectMetres", pick.projectMetres},
           {"siteMetres", pick.siteMetres}, {"rawElevation", pick.rawElevation}, {"heightVerified", pick.heightVerified}};
     }
+    std::vector<std::string> earthworksSources;
+    for (const auto& row : state.earthworksTerrainLayers) earthworksSources.push_back(row.key);
+    Json earthworks{{"busy", state.earthworksBusy}, {"revision", state.earthworksRevision},
+        {"diagnostic", state.earthworksDiagnostic}, {"failed", state.earthworksDiagnosticIsError},
+        {"sources", earthworksSources}, {"result", nullptr}};
+    if (const auto& analysis = state.earthworks) {
+      const auto& totals = analysis->totals;
+      earthworks["result"] = {{"existingLayerKey", state.earthworksExistingLayerKey},
+          {"proposedLayerKey", state.earthworksProposedLayerKey}, {"size", {analysis->width, analysis->height}},
+          {"boundaryAreaSquareMetres", totals.boundaryAreaSquareMetres},
+          {"coveredAreaSquareMetres", totals.coveredAreaSquareMetres},
+          {"unknownAreaSquareMetres", totals.unknownAreaSquareMetres}, {"cutCubicMetres", totals.cutCubicMetres},
+          {"fillCubicMetres", totals.fillCubicMetres}, {"meanDifferenceMetres", totals.meanDifferenceMetres}};
+    }
     Json sectionProfile = nullptr, sectionProbe = nullptr;
     if (const auto& profile = state.siteSectionProfile) {
       const auto segments = [](const std::vector<ui::IfcSiteSectionSegmentUi>& lines) {
@@ -552,6 +580,7 @@ OBSERVATION = r'''
         {"site", site}, {"siteResiduals", residuals}, {"siteLayerDiagnostics", state.siteLayerDiagnostics},
         {"terrainLayers", terrainLayers}, {"terrainObjects", terrainObjects},
         {"terrainSelected", terrainSelected}, {"terrainPick", terrainPick},
+        {"earthworks", earthworks},
         {"siteSectionProfile", sectionProfile}, {"siteSectionProbe", sectionProbe}, {"siteSectionSurvey", sectionSurvey},
         {"survey", surveyStatus}, {"surveyObjects", surveyObjects},
         {"siteMap", {{"textureId", map.textureId}, {"diagnostic", map.diagnostic}, {"layers", mapLayers}, {"pick", mapPick},
@@ -652,9 +681,12 @@ def verify_build(state, expected_revision):
 def wait_operation(editor, action, **fields):
     previous = editor.command('snapshot')['generation']
     editor.command(action, **fields)
-    result = editor.state(action, lambda state: not state['busy'] and
-                          (state['failed'] or state['generation'] > previous))
-    assert not result['failed'] and result['generation'] == previous + 1, result
+
+    def failed(state):
+        return state['failed'] or (action in ('analyze-earthworks', 'export-earthworks') and state['earthworks']['failed'])
+
+    result = editor.state(action, lambda state: not state['busy'] and (failed(state) or state['generation'] > previous))
+    assert not failed(result) and result['generation'] == previous + 1, result
     return result
 
 
@@ -1194,6 +1226,95 @@ SECTION_WEST = 27.0
 SECTION_EAST = 43.0
 THRESHOLD_X = 39.0
 THRESHOLD_ELEVATION = 36.5
+
+
+def exercise_earthworks(probe, work, expected_revision):
+    work.mkdir()
+    write_raster = runpy.run_path(str(TERRAIN_FIXTURES / 'make_elevation_fixture.py'))['write_raster']
+    original = TERRAIN_FIXTURES / 'ramp-cross-tile.tif'
+    lowered, graded = work / 'lowered.tif', work / 'graded.tif'
+    write_raster(lowered, 'ramp', elevation_adjustment=lambda x, y: -0.5)
+    write_raster(graded, 'ramp', elevation_adjustment=lambda x, y: 0.25 * (x - 6))
+    frame = {**SITE_FRAME, 'verticalReference': 'EPSG:5783'}
+    crop = {'role': 'ground', 'window': [0, 0, 12, 7]}
+    registration = {'horizontalReference': '', 'verticalReference': '', 'axisOrder': 'ENH', 'metresPerUnit': 1}
+    boundary = [[450003, 5409987], [450023, 5409987], [450023, 5409997], [450003, 5409997]]
+    settings = {'boundaryMetres': boundary, 'cellSizeMetres': 3.0}
+    run, export = 'analyze-earthworks', 'export-earthworks'
+
+    def compare(editor, first, second, **options):
+        state = wait_operation(editor, run, existingLayerKey=first, proposedLayerKey=second,
+                               **{**settings, **options})
+        comparison = state['earthworks']
+        result = comparison['result']
+        assert not comparison['failed'] and result, comparison
+        assert (result['existingLayerKey'], result['proposedLayerKey']) == (first, second), result
+        return comparison
+
+    def quantities(result, cut, fill, covered=200, unknown=0):
+        for field, value in (('boundaryAreaSquareMetres', 200), ('coveredAreaSquareMetres', covered),
+                             ('unknownAreaSquareMetres', unknown), ('cutCubicMetres', cut), ('fillCubicMetres', fill)):
+            close_number(result[field], value)
+
+    with running_editor(probe, work / 'editor-earthworks', editor_settings(work), expected_revision) as editor:
+        wait_operation(editor, 'set-site-frame', **frame)
+        layers = []
+        for name, path, terrain in (('Existing ground', original, crop), ('Lowered ground', lowered, crop),
+                                    ('Graded ground', graded, crop), ('Above-ground surface', graded, {**crop, 'role': 'surface'})):
+            state = wait_operation(editor, 'add-site-layer', **registration, name=name, path=str(path), terrain=terrain)
+            layers.append(state['site']['layers'][-1])
+        existing_key, lowered_key, graded_key, surface_key = (layer['key'] for layer in layers)
+        assert state['earthworks']['sources'] == [existing_key, lowered_key, graded_key], state
+
+        cut = compare(editor, existing_key, lowered_key)
+        quantities(cut['result'], 100, 0)
+        close_number(cut['result']['meanDifferenceMetres'], -0.5)
+        assert cut['result']['size'] == [7, 4], cut
+        report = work / 'cut-report.json'
+        wait_operation(editor, export, path=str(report), revision=cut['revision'])
+        evidence = json.loads(report.read_text(encoding='utf-8'))
+        assert (evidence['format'], evidence['version']) == ('VulkanSceneRendererTerrainEarthworks', 1), evidence
+        assert evidence['settings']['boundaryEastNorthMetres'] == boundary, evidence['settings']
+        assert evidence['grid']['originEastNorthMetres'] == boundary[0], evidence['grid']
+        assert len(evidence['cells']) == 28, evidence['grid']
+        for role, layer in zip(('existing', 'proposed'), layers):
+            record = evidence['sources'][role]
+            assert record['layerKey'] == layer['key'], record
+            assert record['cropFingerprint']['sha256'] == layer['fingerprint']['sha256'], record
+        assert evidence['sources']['existing']['cropFingerprint'] != evidence['sources']['proposed']['cropFingerprint']
+        quantities(evidence['totals'], 100, 0)
+        close_number(evidence['totals']['netCubicMetres'], -100)
+
+        fill = compare(editor, lowered_key, existing_key)
+        quantities(fill['result'], 0, 100)
+        hidden = wait_operation(editor, 'terrain-visibility', sourceKey=lowered_key, visible=False)
+        assert hidden['earthworks'] == fill, hidden['earthworks']
+        quantities(compare(editor, lowered_key, existing_key, cellSizeMetres=2.5)['result'], 0, 100)
+        quantities(compare(editor, existing_key, lowered_key, toleranceMetres=0.5)['result'], 0, 0)
+        mixed = compare(editor, existing_key, graded_key)
+        quantities(mixed['result'], 62.5, 62.5)
+        close_number(mixed['result']['meanDifferenceMetres'], 0)
+
+        editor.command(run, existingLayerKey=existing_key, proposedLayerKey=surface_key, **settings)
+        rejected = editor.state(run, lambda value: not value['busy'] and value['earthworks']['failed'])
+        assert rejected['earthworks']['result'] == mixed['result'], rejected['earthworks']
+        assert 'ground' in rejected['earthworks']['diagnostic'], rejected['earthworks']
+        recropped = wait_operation(editor, 'set-terrain-window', sourceKey=lowered_key,
+                                   terrain={**crop, 'window': [0, 2, 12, 5]})
+        assert recropped['earthworks']['result'] == mixed['result'], recropped['earthworks']
+        partial = compare(editor, existing_key, lowered_key)
+        quantities(partial['result'], 80, 0, 160, 40)
+
+        removed = wait_operation(editor, 'remove-site-layer', sourceKey=lowered_key)
+        assert removed['earthworks']['result'] is None, removed['earthworks']
+        stale = work / 'stale.json'
+        editor.command(export, path=str(stale), revision=partial['revision'])
+        rejected = editor.state(export, lambda value: value['earthworks']['failed'])
+        assert 'current' in rejected['earthworks']['diagnostic'] and not stale.exists(), rejected['earthworks']
+
+        compare(editor, existing_key, graded_key)
+        unqualified = wait_operation(editor, 'set-site-frame', **{**frame, 'verticalReference': ''})
+        assert not unqualified['earthworks']['sources'] and unqualified['earthworks']['result'] is None, unqualified
 
 
 def section_line(layer_key, project_z, reverse=False):
@@ -2149,6 +2270,7 @@ def main():
     workflow = parser.add_mutually_exclusive_group()
     workflow.add_argument('--site-only', action='store_true', help='Run only the site reference frame replay')
     workflow.add_argument('--terrain-only', action='store_true', help='Run only the terrain crop replay')
+    workflow.add_argument('--earthworks-only', action='store_true', help='Run only the terrain cut and fill replay')
     workflow.add_argument('--section-only', action='store_true', help='Run only the shared entrance section replay')
     workflow.add_argument('--survey-section-only', action='store_true', help='Run only registered observations in site sections')
     workflow.add_argument('--site-map-only', action='store_true', help='Run only the linked offline site map replay')
@@ -2172,6 +2294,9 @@ def main():
     if args.survey_only:
         exercise_survey(executable, work / 'survey', args.expected_revision)
         return
+    if args.earthworks_only:
+        exercise_earthworks(executable, work / 'earthworks', args.expected_revision)
+        return
     if not (args.site_only or args.terrain_only or args.section_only or args.site_map_only):
         exercise(executable, work, args.expected_revision)
         exercise_survey(executable, work / 'survey', args.expected_revision)
@@ -2180,6 +2305,7 @@ def main():
         exercise_site(executable, work / 'site', args.expected_revision)
     if not (args.site_only or args.section_only or args.site_map_only):
         exercise_terrain(executable, work / 'terrain', args.expected_revision, args.large_terrain)
+        exercise_earthworks(executable, work / 'earthworks', args.expected_revision)
     if not (args.site_only or args.terrain_only or args.site_map_only):
         exercise_site_section(executable, work / 'section', args.expected_revision)
         exercise_section_survey(executable, work / 'section-survey', args.expected_revision)
