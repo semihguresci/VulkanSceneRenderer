@@ -147,6 +147,127 @@ with an explicit `worldFromCamera` pose. This form uses the same column-major
 metric matrix as frame metadata and takes the place of `worldFromBase` and
 `baseFromCamera` in a single-view capture.
 
+## Capture from a seeded recipe
+
+Keep the recipe, class map, labelled assets, and glTF sidecars in one portable
+directory. Every asset reference is relative to the recipe. Keep external
+glTF buffers and textures at the paths expected by each asset. A recipe uses
+the same calibrated glTF capture route as a standalone sensor spec.
+
+For example, with `assembly.glb` and `assembly-labels.json` in `out/recipe`,
+save `classes.json` alongside them. Give each class the ID and name used in
+your label sidecars.
+
+```json
+{
+  "schema": "container.sensor-class-map",
+  "version": 1,
+  "classes": [{ "semanticId": 1, "name": "part" }]
+}
+```
+
+Save this recipe as `out/recipe/capture.json` and adjust the scene, import
+scale and poses to fit your assembly. The camera faces REP-103 +X at zero
+rotation. Each pose axis is an inclusive `[minimum, maximum]` pair. Use equal
+endpoints to hold an axis fixed.
+
+```json
+{
+  "schema": "container.sensor-capture-recipe",
+  "version": 1,
+  "units": { "length": "meters", "angle": "radians", "worldFrame": "REP-103" },
+  "seed": "17020371460024343411",
+  "classMap": "classes.json",
+  "channels": ["RGB", "Z", "InstanceID", "ClassID", "N"],
+  "camera": {
+    "intrinsics": {
+      "width": 640, "height": 480, "fx": 500, "fy": 500,
+      "cx": 320, "cy": 240, "nearMeters": 0.05, "farMeters": 15
+    },
+    "worldFromBase": {
+      "xyz": [[-3.5, -2.8], [-0.15, 0.15], [1.2, 1.2]],
+      "rpy": [[0, 0], [0, 0], [-0.08, 0.08]]
+    }
+  },
+  "sources": [{
+    "id": "assembly",
+    "group": "assembly-family",
+    "asset": "assembly.glb",
+    "labels": "assembly-labels.json",
+    "sceneIndex": 0,
+    "metersPerSourceUnit": 1,
+    "sampleCount": 4,
+    "materialVariants": [-1],
+    "objectPoses": [{
+      "xyz": [[0, 0.1], [0, 0], [0, 0]],
+      "rpy": [[0, 0], [0, 0], [-0.1, 0.1]]
+    }]
+  }],
+  "splits": { "assembly-family": "train" },
+  "appearance": {
+    "lighting": [
+      { "name": "default" },
+      { "name": "warm-key", "direction": [-0.4, -0.4, 0.8],
+        "color": [1, 0.85, 0.7], "intensity": 2.5, "environmentIntensity": 0.6 }
+    ],
+    "backgrounds": [null, [0.08, 0.12, 0.18]]
+  }
+}
+```
+
+`RGB`, `Z`, `InstanceID` and `ClassID` are required. Include `N` for shading
+normals. Object poses translate in REP-103 world axes and rotate about the
+target's origin using `Rz(yaw) × Ry(pitch) × Rx(roll)`. Omit `nodeIndex` to
+move the assembly, or specify the authored glTF node index to move its
+subtree and any mesh instances it owns. Pose targets must be disjoint. The
+native glTF file, unit scale and occurrence IDs are retained. If a skinned
+mesh uses joints outside its subtree, move the common ancestor of the mesh
+and its joints or move the assembly. Position and angle endpoints are
+bounded by ±1,000,000 metres and ±2π radians. Material
+variant `-1` selects authored defaults. Nonnegative indices refer to the
+asset's `KHR_materials_variants` definitions. Select only variants compatible
+with opaque and alpha-mask sensor capture.
+
+Lighting choices use scene-linear RGB colours, REP-103 directions and
+intensities between 0 and 16. `{"name":"default"}` uses the renderer's
+defaults with its procedural gradient sky. A `null` background shows that
+gradient. An RGB background changes presentation independently of lighting.
+Use `train`, `val` or `test` for each group. Put all related views and asset
+revisions in the same group to keep them together when splitting the data.
+Identical assets must share a group. The combined `sampleCount` across all
+sources is limited to 1,000,000.
+
+Optionally add `depthNoise` and `rgbNoise` inside `camera`. Depth noise takes
+`stdDevMeters` in `[0, 10]` and `dropoutProbability` in `[0, 1]`. RGB noise
+takes `stdDevLinear` in `[0, 1]`. Supply each as a `[minimum, maximum]` pair.
+The recipe derives the noise seeds from the sample seed and records the exact
+settings in the resolved camera spec. RGB noise or depth dropout also records
+the unperturbed surface in `GroundTruthZ` under the calibrated camera rules.
+
+Validate or preview the sampled jobs without starting Vulkan. Render any
+sample in the plan by its stable `source:index` ID. The parent of `--output`
+must exist and the sample directory must be new.
+
+```powershell
+python tools/run_sensor_capture_recipe.py validate out/recipe/capture.json
+python tools/run_sensor_capture_recipe.py plan out/recipe/capture.json > out/plan.json
+python tools/run_sensor_capture_recipe.py capture-sample out/recipe/capture.json assembly:2 `
+    --renderer $renderer --output out/assembly-sample-2
+python tools/run_sensor_capture_recipe.py capture-sample out/recipe/capture.json assembly:2 `
+    --renderer $renderer --output out/assembly-sample-2-replay `
+    --expect-receipt out/assembly-sample-2/sample.json
+```
+
+Each sample seed is derived independently from the recipe seed and sample ID.
+Capturing samples in a different order preserves their sampled parameters.
+Keep `sample.json` with each EXR. It records the recipe and class-map hashes,
+asset and dependency hashes, sampled parameters, split, renderer build and
+binary hash, and output fingerprints. `--expect-receipt` verifies the input
+receipt and only publishes the replay if all recorded output bytes match.
+Use the same renderer build, GPU and driver for a byte-for-byte check. The
+single-frame dataset carries its recipe split through to the
+[annotation exporter](sensor-annotation-export.md).
+
 ## Replay fixed-tick base poses
 
 With `ENABLE_PHYSICS=ON`, generate a trajectory using `BimRoboticsSim`:

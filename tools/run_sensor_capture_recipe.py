@@ -1,0 +1,194 @@
+"""Validate, plan and capture individual samples from a portable camera recipe."""
+
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from sensor_capture_recipe import fingerprint, load_recipe
+
+
+DATASET_FILES = ("labels.json", "frame-00000000.json", "frame-00000000.exr", "dataset.json")
+
+
+def read_object(path):
+    with path.open(encoding="utf-8") as stream:
+        document = json.load(stream)
+    if not isinstance(document, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    return document
+
+
+def write_json(path, document):
+    with path.open("x", encoding="utf-8", newline="\n") as stream:
+        json.dump(document, stream, ensure_ascii=False, allow_nan=False, indent=2)
+        stream.write("\n")
+
+
+def write_plan(recipe, stream):
+    stream.write('{"schema":"container.sensor-capture-plan","version":1,"samples":[\n')
+    separator = ""
+    for sample_id in recipe.sample_ids():
+        stream.write(separator)
+        json.dump(recipe.sample(sample_id).receipt, stream, ensure_ascii=True, allow_nan=False)
+        separator = ",\n"
+    stream.write("\n]}\n")
+
+
+def renderer_args(renderer, sample, staged_labels, camera, pose, output, validation):
+    arguments = [
+        str(renderer), "--model", str(sample.asset_path), "--gltf-scene", str(sample.scene_index),
+        "--import-scale", str(sample.meters_per_source_unit), "--gltf-variant", str(sample.material_variant),
+        "--sensor-camera", str(camera), "--sensor-gltf-labels", str(staged_labels),
+        "--sensor-output", str(output), "--render-technique", "deferred-raster", "--msaa", "1", "--no-taa",
+        # Use the renderer's procedural environment so the sample has no implicit HDR file input.
+        "--sky", "gradient", "--validation" if validation else "--no-validation",
+    ]
+    if sample.include_normals:
+        arguments.append("--sensor-normals")
+    if sample.object_pose_spec is not None:
+        arguments.extend(("--sensor-gltf-object-pose", str(pose)))
+    if sample.background is not None:
+        arguments.extend(("--background-color", *map(str, sample.background)))
+    lighting = sample.lighting
+    if "direction" in lighting:
+        x, y, z = lighting["direction"]
+        arguments.extend(("--directional-direction", str(-y), str(z), str(-x)))
+    if "color" in lighting:
+        arguments.extend(("--directional-color", *map(str, lighting["color"])))
+    if "intensity" in lighting:
+        arguments.extend(("--directional-intensity", str(lighting["intensity"])))
+    if "environmentIntensity" in lighting:
+        arguments.extend(("--environment-intensity", str(lighting["environmentIntensity"])))
+    return arguments
+
+
+def verify_dataset(manifest, sample):
+    if (manifest.get("schema"), manifest.get("version"), manifest.get("sourceKind"),
+            manifest.get("frameCount"), manifest.get("labels")) != (
+                "container.sensor-camera-dataset", 2, "gltf", 1, "labels.json"):
+        raise ValueError("renderer did not produce a one-frame glTF dataset")
+    sources = []
+    for source in (manifest.get("sceneSource"), sample.scene_source):
+        if not isinstance(source, dict) or not isinstance(source.get("dependencies"), list) or not all(
+                isinstance(entry, dict) and isinstance(entry.get("path"), str) for entry in source["dependencies"]):
+            raise ValueError("renderer dataset has an invalid scene source receipt")
+        # The native filesystem's path order can differ from the portable recipe order.
+        sources.append({**source, "dependencies": sorted(source["dependencies"], key=lambda entry: entry["path"])})
+    if sources[0] != sources[1]:
+        raise ValueError("rendered source fingerprints, scene index or units differ from the recipe")
+    variant = None if sample.material_variant == -1 else sample.material_variant
+    if ("materialVariantIndex" not in manifest or manifest["materialVariantIndex"] != variant or
+            ("normals" in manifest) != sample.include_normals):
+        raise ValueError("rendered material variant or normals differ from the recipe")
+    build = manifest.get("build")
+    if not isinstance(build, dict) or not all(isinstance(build.get(key), str) and build[key]
+                                               for key in ("revision", "configuration", "compiler")):
+        raise ValueError("dataset has no renderer build metadata; build the current VulkanSceneRenderer")
+    return build
+
+
+def publish_sample(staging, output):
+    # Exclusive directory creation protects existing and concurrent captures. The receipt is the
+    # completion marker and is installed only once the complete dataset is in place.
+    output.mkdir()
+    published = []
+    try:
+        for name in (*DATASET_FILES, "sample.json"):
+            target = output / name
+            (staging / name).rename(target)
+            published.append(target)
+    except OSError:
+        for target in reversed(published):
+            target.unlink()
+        output.rmdir()
+        raise
+
+
+def capture_sample(sample, renderer, output, validation=False, expected_receipt=None):
+    """Render a sampled job and publish it only after its provenance has been verified."""
+    renderer = renderer.resolve(strict=True)
+    output = output.absolute()
+    output = output.parent.resolve(strict=True) / output.name
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(f"output directory already exists: {output}")
+    executable = fingerprint(renderer)
+    receipt = {"schema": "container.sensor-capture-sample", "version": 1, **sample.receipt}
+    expected = read_object(expected_receipt) if expected_receipt is not None else None
+    if expected is not None:
+        expected_input = {key: value for key, value in expected.items() if key not in ("renderer", "outputs")}
+        expected_renderer = expected.get("renderer")
+        if (expected_input != receipt or not isinstance(expected_renderer, dict) or
+                any(expected_renderer.get(key) != value for key, value in executable.items())):
+            raise ValueError("replay receipt does not match the sampled inputs or renderer executable")
+    with tempfile.TemporaryDirectory(prefix=".sensor-capture-", dir=output.parent) as directory:
+        work = Path(directory)
+        camera = work / "camera.json"
+        pose = work / "object-pose.json"
+        staged_labels = work / "input-labels.json"
+        dataset = work / "dataset"
+        write_json(camera, sample.camera_spec)
+        if sample.object_pose_spec is not None:
+            write_json(pose, sample.object_pose_spec)
+        shutil.copyfile(sample.labels_path, staged_labels)
+        label_receipt = sample.receipt["source"]["labels"]
+        if fingerprint(staged_labels) != {"sha256": label_receipt["sha256"], "byteSize": label_receipt["byteSize"]}:
+            raise ValueError("source label sidecar changed after recipe validation")
+        arguments = renderer_args(renderer, sample, staged_labels, camera, pose, dataset, validation)
+        result = subprocess.run(arguments, cwd=renderer.parent,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
+        if result.returncode:
+            raise ValueError(f"renderer exited with status {result.returncode} for {sample.receipt['sampleId']}")
+        manifest_path = dataset / "dataset.json"
+        manifest = read_object(manifest_path)
+        build = verify_dataset(manifest, sample)
+        if fingerprint(renderer) != executable:
+            raise ValueError("renderer executable changed during capture")
+        # Keep the frame in its recipe split when opened by existing dataset readers.
+        manifest["splits"] = {sample.receipt["split"]: [0]}
+        manifest_path.unlink()
+        write_json(manifest_path, manifest)
+        receipt["renderer"] = {"build": build, **executable}
+        receipt["outputs"] = {name: fingerprint(dataset / name) for name in DATASET_FILES}
+        if expected is not None and expected != receipt:
+            raise ValueError("replay output or renderer build differs from the recorded sample")
+        write_json(dataset / "sample.json", receipt)
+        publish_sample(dataset, output)
+    return receipt
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("validate", help="validate the recipe and all referenced input files")
+    commands.add_parser("plan", help="write sampled jobs as JSON to stdout")
+    capture = commands.add_parser("capture-sample", help="render one stable sample ID into a new directory")
+    for command in commands.choices.values():
+        command.add_argument("recipe", type=Path)
+    capture.add_argument("sample_id")
+    capture.add_argument("--renderer", type=Path, required=True)
+    capture.add_argument("--output", type=Path, required=True)
+    capture.add_argument("--validation", action="store_true", help="enable Vulkan validation")
+    capture.add_argument("--expect-receipt", type=Path, help="verify inputs and output bytes against a prior sample.json")
+    args = parser.parse_args(argv)
+
+    try:
+        recipe = load_recipe(args.recipe)
+        if args.command == "validate":
+            print("Capture recipe is valid.")
+        elif args.command == "plan":
+            write_plan(recipe, sys.stdout)
+        else:
+            capture_sample(recipe.sample(args.sample_id), args.renderer, args.output,
+                           args.validation, args.expect_receipt)
+    except (OSError, ValueError) as error:
+        print(f"Capture recipe: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
