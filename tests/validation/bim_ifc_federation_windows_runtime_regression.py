@@ -1080,7 +1080,7 @@ def exercise_site_section(probe, work, expected_revision):
         moved = section_line(layer_key, moved_z)
         moved_profile = check_section_profile(wait_operation(editor, 'set-site-section', section=moved), moved, moved_z)
         moved_probe = locate_threshold(editor, moved_profile, source_key, moved_z)
-        close_number(moved_probe['clearanceMetres'], 0.15625)
+        close_number(moved_probe['clearanceMetres'], 0.15625, 1e-6)
         committed = wait_operation(editor, 'save', path=str(workspace))
         saved = json.loads(workspace.read_bytes())
         assert saved['version'] == 4 and saved['site']['section'] == moved, saved
