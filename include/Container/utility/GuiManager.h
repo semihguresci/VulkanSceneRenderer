@@ -56,6 +56,7 @@
 #include "Container/utility/BimElementSearchCache.h"
 #include "Container/utility/BimRelationshipBrowserCache.h"
 #include "Container/utility/ContentFingerprint.h"
+#include "Container/utility/SurveyDeviation.h"
 #include "Container/utility/SurveyRegistration.h"
 #include "Container/utility/ReviewProject.h"
 #include "Container/utility/GuiDebugState.h"
@@ -823,8 +824,11 @@ enum class IfcSourcesCommand {
   SetTerrainWindow, SetTerrainVisibility, ExportTerrainSamples, SetSiteSection, LocateSiteSection,
   SetSiteMapLayer, MoveSiteMapLayer, LocateSiteMap,
   ImportSurvey, OpenSurvey, SaveSurvey, FitSurvey, SetSurveyPose, SetSurveyVisibility,
-  LocateSurveySample, UndoSurvey, RedoSurvey, RemoveSurvey
+  LocateSurveySample, UndoSurvey, RedoSurvey, RemoveSurvey,
+  AnalyzeSurveyDeviation, SetSurveyDeviationDisplay, ExportSurveyDeviation
 };
+
+enum class SurveyDeviationDisplay { Original, Tolerance, Coverage };
 
 struct IfcSiteMapLocate {
   std::array<double, 2> eastNorthMetres{};
@@ -859,6 +863,10 @@ struct IfcSourcesRequest {
   std::vector<util::SurveyLandmark> surveyLandmarks;
   std::optional<util::SiteMatrix> surveyTransform;
   uint32_t surveySampleIndex{};
+  std::optional<util::SurveyDeviationSettings> surveyDeviationSettings;
+  SurveyDeviationDisplay surveyDeviationDisplay{SurveyDeviationDisplay::Original};
+  std::string surveyDeviationOccurrence;
+  bool surveyDeviationPair{};
 };
 
 struct IfcSourcesUiRow {
@@ -946,6 +954,11 @@ struct IfcSurveyUiState {
   bool bindingValid{}, canUndo{}, canRedo{};
   size_t displayedSamples{};
   std::optional<util::SitePoint> pickedTargetProjectMetres;
+  std::shared_ptr<const util::SurveyDeviationResult> deviation;
+  SurveyDeviationDisplay deviationDisplay{SurveyDeviationDisplay::Original};
+  std::string deviationOccurrence;
+  size_t deviationDisplayedPoints{};
+  bool deviationBusy{};
 };
 
 struct IfcSourcesUiState {

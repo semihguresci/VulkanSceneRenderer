@@ -427,6 +427,17 @@ northings, registered layer units and axis order, and saved residuals across
 reopen. It exercises compatible, incompatible and unknown height references
 and a documented layer offset.
 
+The survey deviation replay compares an analytic 20 mm offset against an IFC
+wall authored in millimetres. It also checks an in-tolerance wall, an outlier,
+ambiguous and unmatched samples, and a wall with unknown coverage. It captures
+the tolerance and coverage layers and checks reproduction settings in the JSON
+report. Run just this workflow from the same Windows Release build as the editor.
+
+```powershell
+python tests/validation/bim_ifc_federation_windows_runtime_regression.py `
+  --build-dir out/build/windows-release --output-dir out/survey-deviation --survey-deviation-only
+```
+
 Run `geotiff_elevation_tests` and `terrain_surface_tests` to check tile reads,
 sample-centre georeferencing, validity masks, and shared mesh boundaries.
 The fixture generator can also make a larger raster locally.

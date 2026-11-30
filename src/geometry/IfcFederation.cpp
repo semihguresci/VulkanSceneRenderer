@@ -1,6 +1,7 @@
 #include "Container/geometry/IfcFederation.h"
 
 #include "Container/geometry/CoordinateSystem.h"
+#include "Container/geometry/IfcFederationPlacement.h"
 #include "Container/geometry/IfcTessellatedLoader.h"
 #include "Container/utility/ModelImportCancellation.h"
 
@@ -26,31 +27,9 @@ bool finitePositive(double value) {
   return std::isfinite(value) && value > 0.0;
 }
 
-bool finite(glm::dvec3 vector) {
-  return std::isfinite(vector.x) && std::isfinite(vector.y) && std::isfinite(vector.z);
-}
-
-bool affine(const glm::dmat4& matrix) {
-  for (int column = 0; column < 4; ++column) {
-    if (!finite(glm::dvec3(matrix[column])) || !std::isfinite(matrix[column].w) ||
-        std::abs(matrix[column].w - (column == 3 ? 1.0 : 0.0)) > 1e-10)
-      return false;
-  }
-  return true;
-}
-
-bool rigid(const glm::dmat4& matrix) {
-  if (!affine(matrix))
-    return false;
-  constexpr double tolerance = 1e-8;
-  const glm::dmat3 rotation(matrix);
-  const auto gram = glm::transpose(rotation) * rotation;
-  for (int column = 0; column < 3; ++column)
-    for (int row = 0; row < 3; ++row)
-      if (std::abs(gram[column][row] - double(column == row)) > tolerance)
-        return false;
-  return std::abs(glm::determinant(rotation) - 1.0) <= tolerance;
-}
+using detail::affine;
+using detail::finite;
+using detail::rigid;
 
 glm::dmat4 scaleToMetres(double metresPerUnit) {
   return glm::scale(glm::dmat4(1.0), glm::dvec3(metresPerUnit));
@@ -189,15 +168,11 @@ IfcFederationSourceReceipt alignmentReceipt(const IfcFederationInput& input,
     return receipt;
   }
   receipt.metresPerSourceUnit = *raw;
-  const auto& units = source.model.unitMetadata;
-  const auto effective = units.effectiveImportScale;
-  const auto metresPerImportedUnit = *raw / effective;
-  if (!units.hasEffectiveImportScale || !finitePositive(effective) ||
-      !finitePositive(metresPerImportedUnit)) {
+  receipt.metresPerImportedUnit = detail::metresPerImportedUnit(source.model.unitMetadata, *raw);
+  if (!receipt.metresPerImportedUnit) {
     appendDiagnostic(receipt.diagnostic, "The native IFC coordinate scale is unavailable.");
     return receipt;
   }
-  receipt.metresPerImportedUnit = metresPerImportedUnit;
   if (!source.authoredPlacementsComplete)
     return receipt;
 
@@ -257,7 +232,8 @@ public:
   SourceRemap(const IfcFederationSource& source, const IfcFederationSourceReceipt& receipt,
               dotbim::Model& result, GeometryIds& ids, std::stop_token stop)
       : source_(source.model), result_(result), key_(receipt.key), ids_(ids), stop_(stop),
-        worldFromImported_(*receipt.federationFromProjectMetres * scaleToMetres(*receipt.metresPerImportedUnit)),
+        worldFromImported_(detail::federationFromImported(*receipt.federationFromProjectMetres,
+                                                        *receipt.metresPerImportedUnit)),
         vertexBase_(result.vertices.size()), indexBase_(result.indices.size()),
         materialBase_(result.materials.size()) {}
 
@@ -384,9 +360,7 @@ private:
       row.sourceId = qualify(row.sourceId);
       row.semanticSourceId = qualify(row.semanticSourceId);
       row.storeyId = storeyId(row.storeyId);
-      const auto& authored = row.authoredPlacement;
-      const auto fromDrawable = worldFromImported_ *
-          (authored && authored->rendererWorldFromLocal ? *authored->rendererWorldFromLocal : glm::dmat4(row.transform));
+      const auto fromDrawable = detail::federationFromDrawable(worldFromImported_, row);
       row.transform = glm::mat4(fromDrawable);
       if (!affine(fromDrawable) || !affine(glm::dmat4(row.transform)) ||
           glm::determinant(glm::dmat3(row.transform)) == 0.0)

@@ -207,6 +207,46 @@ transform. Reopen it with the matching IFC source placed in **IFC Sources**.
 If more than one placement matches, choose the intended target before
 opening the sidecar.
 
+### Compare measured points with IFC surfaces
+
+Open **Survey Registration → Deviations** after applying a registered pose.
+Enter the comparison settings in millimetres and select **Analyze deviations**.
+The worker uses the bound IFC revision and placement, including a retained
+target you have hidden. Each point is compared in project metres to the
+closest point on an eligible IFC triangle within the search radius. The
+distance is unsigned. If a different IFC occurrence is within the ambiguity
+margin of the closest distance, both design points remain inspectable and
+the sample is excluded from the per-occurrence distance statistics and
+coverage. Samples outside the search radius remain unmatched.
+
+Choose **Tolerance heatmap** to see how far measured points are from the
+design. Choose **Surface coverage** to see design locations that have nearby
+unique measured evidence for the same occurrence. A probe counts as observed
+when that evidence is within the coverage radius in 3D. The comparison uses
+deterministic area-weighted probes with nominal area `radius² / 4` and at least
+one probe per eligible triangle. Large surfaces may use a coarser probe density
+at the 2,000,000-probe limit, while the requested evidence radius still applies.
+Coverage is a sampling estimate. A wall with zero observed probes reads as
+**Unknown**. The solver accepts up to 1,000,000 source triangles and diagnoses
+queries that exceed its distance-test limit.
+
+Select an IFC occurrence to see unique and ambiguous sample counts, number
+above tolerance, median, 95th percentile, maximum distance, and observed
+coverage. **Isolate occurrence evidence** filters the preview points and
+probes while the design stays visible for context. Inspect the largest
+deviation or enter an original sample index to read the measured and design
+positions. **Frame matched pair** locates them together in the viewport.
+The viewport draws up to 100,000 preview points for the selected layer.
+The inspector keeps access to every analyzed sample.
+
+**Export deviation report** writes a JSON summary with both input fingerprints,
+the registration and units, comparison settings, observed probe and area
+counts, representative samples per occurrence, and the inspected sample when
+selected. Keep the referenced XYZ and IFC files to reproduce the comparison.
+Reports record runtime and estimated solver working memory. An accepted pose
+edit or a change to the bound design revision, placement, or units clears
+the comparison so it can be recomputed against the new state.
+
 ## Export a semantic scene for robotics
 
 `BimRoboticsScene` reads native IFC STEP or IFCX on the CPU and writes a

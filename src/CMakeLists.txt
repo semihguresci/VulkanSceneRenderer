@@ -33,7 +33,8 @@ target_compile_features(VulkanSceneRenderer_ifc_federation PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_ifc_federation PUBLIC VulkanSceneRenderer_fingerprint
     PRIVATE nlohmann_json::nlohmann_json)
 
-add_library(VulkanSceneRenderer_survey utility/SurveyRegistration.cpp utility/SurveyWorkspace.cpp)
+add_library(VulkanSceneRenderer_survey
+    utility/SurveyDeviation.cpp utility/SurveyRegistration.cpp utility/SurveyWorkspace.cpp)
 target_compile_features(VulkanSceneRenderer_survey PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_survey PUBLIC VulkanSceneRenderer_ifc_federation
     PRIVATE Dep_Math nlohmann_json::nlohmann_json)

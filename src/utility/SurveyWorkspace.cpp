@@ -1,4 +1,5 @@
 #include "Container/utility/SurveyRegistration.h"
+#include "Container/utility/SurveyDeviationReport.h"
 
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/ModelImportCancellation.h"
@@ -345,18 +346,14 @@ SurveyRegistration LoadSurveyRegistration(const fs::path& path) {
   }
 }
 
-void SaveSurveyRegistration(const fs::path& path, const SurveyRegistration& value) {
-  ValidateSurveyRegistration(value);
-  const auto file = LocalFile(path, ".vsrsurvey");
-  GuardInputFile(file, value.surveyPath);
-  GuardInputFile(file, value.target.ifcPath);
-  const auto parent = file.parent_path();
+namespace {
+Json RegistrationJson(const SurveyRegistration& value, const fs::path& parent) {
   Json landmarks = Json::array();
   for (const auto& landmark : value.landmarks) {
     landmarks.push_back({{"sampleIndex", landmark.sampleIndex}, {"projectMetres", landmark.projectMetres},
                          {"checkOnly", landmark.checkOnly}});
   }
-  const Json root = {{"format", kRegistrationFormat}, {"version", kRegistrationVersion},
+  return {{"format", kRegistrationFormat}, {"version", kRegistrationVersion},
       {"surveyPath", StoreFile(value.surveyPath, parent)}, {"surveyFingerprint", WriteFingerprint(value.surveyFingerprint)},
       {"target", {{"ifcPath", StoreFile(value.target.ifcPath, parent)},
                   {"fingerprint", WriteFingerprint(value.target.fingerprint)},
@@ -365,9 +362,86 @@ void SaveSurveyRegistration(const fs::path& path, const SurveyRegistration& valu
       {"profile", {{"axes", EnumName(value.profile.axes, kAxisNames)}, {"metresPerUnit", value.profile.metresPerUnit}}},
       {"origin", value.origin}, {"projectFromRebasedMetres", value.projectFromRebasedMetres},
       {"method", EnumName(value.method, kMethodNames)}, {"landmarks", std::move(landmarks)}, {"visible", value.visible}};
-  const auto bytes = root.dump(2) + '\n';
+}
+
+Json OptionalDistance(std::optional<double> value) { return value ? Json(*value) : Json(nullptr); }
+
+Json SurveyEvidenceJson(const SurveyCloud& cloud, const SurveyDeviationResult& result, uint32_t index) {
+  const auto& sample = result.samples.at(index);
+  const auto matchJson = [&](const std::optional<SurveySurfaceMatch>& match) -> Json {
+    if (!match) return nullptr;
+    return {{"occurrenceId", result.elements.at(match->occurrenceIndex).occurrence.id},
+            {"surfaceProjectMetres", match->surfaceMetres}, {"unsignedDistanceMetres", match->distanceMetres}};
+  };
+  return {{"sampleIndex", index}, {"originalXyz", cloud.samples.at(index).xyz},
+          {"projectMetres", sample.projectMetres}, {"match", matchJson(sample.match)},
+          {"competingMatch", matchJson(sample.competingMatch)}};
+}
+} // namespace
+
+void SaveSurveyRegistration(const fs::path& path, const SurveyRegistration& value) {
+  ValidateSurveyRegistration(value);
+  const auto file = LocalFile(path, ".vsrsurvey");
+  GuardInputFile(file, value.surveyPath);
+  GuardInputFile(file, value.target.ifcPath);
+  const auto bytes = RegistrationJson(value, file.parent_path()).dump(2) + '\n';
   if (bytes.size() > kMaxSidecarBytes) Invalid("sidecar exceeds the 128 KiB limit");
   writeFileAtomically(file, bytes);
+}
+
+void SaveSurveyDeviationReport(const fs::path& path, const SurveyCloud& cloud,
+    const SurveyRegistration& registration, std::string_view targetSourceKey,
+    const SurveyDeviationResult& result, std::optional<uint32_t> inspectedSample, std::stop_token stop) {
+  ValidateSurveyRegistration(registration);
+  if (registration.method == SurveyRegistrationMethod::Unregistered ||
+      cloud.fingerprint != registration.surveyFingerprint || result.samples.size() != cloud.samples.size())
+    throw std::invalid_argument("The deviation report requires the recorded registered survey.");
+  const auto file = LocalFile(path, ".json");
+  GuardInputFile(file, cloud.path);
+  GuardInputFile(file, registration.target.ifcPath);
+  const auto& settings = result.settings;
+  const Json header = {{"format", "VulkanSceneRendererSurveyDeviation"}, {"version", 1},
+      {"targetSourceKey", targetSourceKey}, {"distanceConvention", "unsigned-project-metres"},
+      {"sampleIndexConvention", "zero-based data row in the original XYZ"},
+      {"coverageConvention", "area-weighted design probes supported by unique matches to the same occurrence"},
+      {"registration", RegistrationJson(registration, file.parent_path())},
+      {"settings", {{"toleranceMetres", settings.toleranceMetres}, {"searchRadiusMetres", settings.searchRadiusMetres},
+                     {"ambiguityMetres", settings.ambiguityMetres}, {"coverageRadiusMetres", settings.coverageRadiusMetres}}},
+      {"summary", {{"sampleCount", result.samples.size()}, {"matchedSampleCount", result.matchedSampleCount},
+                   {"ambiguousSampleCount", result.ambiguousSampleCount}, {"unmatchedSampleCount", result.unmatchedSampleCount},
+                   {"triangleCount", result.triangleCount}, {"degenerateTriangleCount", result.degenerateTriangleCount},
+                   {"coverageProbeCount", result.coverage.size()},
+                   {"coverageTargetAreaSquareMetres", result.coverageTargetAreaSquareMetres},
+                   {"elapsedMilliseconds", result.elapsedMilliseconds},
+                   {"estimatedPeakBytes", result.estimatedPeakBytes}}},
+      {"inspectedSample", inspectedSample ? SurveyEvidenceJson(cloud, result, *inspectedSample) : Json(nullptr)}};
+  streamFileAtomically(file, [&](const auto& append) {
+    auto prefix = header.dump(2);
+    prefix.pop_back(); // append the streamed element array before the closing brace
+    prefix.pop_back();
+    append(prefix);
+    append(",\n  \"elements\": [");
+    bool first = true;
+    for (const auto& element : result.elements) {
+      checkModelImportCancellation(stop);
+      const Json row = {{"occurrenceId", element.occurrence.id}, {"globalId", element.occurrence.globalId},
+          {"name", element.occurrence.name}, {"sampleCount", element.sampleCount},
+          {"aboveToleranceCount", element.aboveToleranceCount}, {"ambiguousCount", element.ambiguousCount},
+          {"medianMetres", OptionalDistance(element.medianMetres)}, {"p95Metres", OptionalDistance(element.p95Metres)},
+          {"maximumMetres", OptionalDistance(element.maximumMetres)},
+          {"coverage", {{"status", element.observedProbeCount ? "sampled" : "unknown"},
+                        {"observedProbes", element.observedProbeCount}, {"totalProbes", element.probeCount},
+                        {"observedAreaSquareMetres", element.observedAreaSquareMetres},
+                        {"totalAreaSquareMetres", element.totalAreaSquareMetres}}},
+          {"representativeSample", element.representativeSampleIndex
+              ? SurveyEvidenceJson(cloud, result, *element.representativeSampleIndex) : Json(nullptr)}};
+      append(first ? "\n    " : ",\n    ");
+      append(row.dump());
+      first = false;
+    }
+    checkModelImportCancellation(stop);
+    append("\n  ]\n}\n");
+  });
 }
 
 } // namespace container::util
