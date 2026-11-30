@@ -487,7 +487,7 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
   if (cameraPlacementViewActive() || !directGltf || !subs_.guiManager->cameraPlacementVisible() ||
       viewportBounds.size.x <= 0 || viewportBounds.size.y <= 0)
     return;
-  const auto* viewport = ImGui::GetMainViewport();
+  auto* viewport = ImGui::GetMainViewport();
   if (!viewport || viewport->Size.x <= 0 || viewport->Size.y <= 0) return;
   const glm::dvec2 pixels(viewport->Size.x, viewport->Size.y);
   const glm::dmat4 viewProjection(buffers_.cameraData.unjitteredViewProj);
