@@ -24,7 +24,8 @@ struct GeometryAlignmentResult {
   glm::dvec3 fixedAxis{0.0};
 };
 
-// Edge directions and face normals follow authored endpoint order or winding.
+// Edge directions use world X, Y and Z to order the endpoints. Face normals
+// follow triangle winding.
 // The shortest rotation maps the moving direction to the fixed one, optionally
 // reversed. Offset is signed in renderer units along the unchanged fixed axis.
 // A 180-degree turn uses the world basis axis least aligned with the moving

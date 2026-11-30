@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <utility>
 
 namespace container::scene {
 namespace {
@@ -53,6 +54,13 @@ TEST(GeometryAlignment, DirectedEdgeKeepsShortestRollAndDoesNotReverseOffset) {
   ASSERT_TRUE(reversed);
   ExpectPoint(reversed->rotation * glm::dvec3(1, 0, 0), {0, -1, 0});
   EXPECT_EQ(reversed->targetAnchor, aligned->targetAnchor);
+
+  std::swap((*moving.worldEdge)[0], (*moving.worldEdge)[1]);
+  std::swap((*fixed.worldEdge)[0], (*fixed.worldEdge)[1]);
+  const auto oppositeFacet = SolveGeometryAlignment(GeometryAlignmentMode::Edge, moving, fixed, false, 0.005);
+  ASSERT_TRUE(oppositeFacet);
+  EXPECT_EQ(oppositeFacet->rotation, aligned->rotation);
+  EXPECT_EQ(oppositeFacet->targetAnchor, aligned->targetAnchor);
 }
 
 TEST(GeometryAlignment, FacetsAlignFlushAndAtSignedFiveMillimetreGaps) {
@@ -85,7 +93,7 @@ TEST(GeometryAlignment, FacetsAlignFlushAndAtSignedFiveMillimetreGaps) {
 TEST(GeometryAlignment, HalfTurnUsesAStablePerpendicularWorldBasis) {
   const auto moving = Edge(glm::dvec3(0.0), {1, 0, 0});
   const auto fixed = Edge(glm::dvec3(0.0), {-1, 0, 0});
-  const auto result = SolveGeometryAlignment(GeometryAlignmentMode::Edge, moving, fixed);
+  const auto result = SolveGeometryAlignment(GeometryAlignmentMode::Edge, moving, fixed, true);
   ASSERT_TRUE(result);
   ExpectPoint(result->rotation[0], {-1, 0, 0});
   ExpectPoint(result->rotation[1], {0, -1, 0});
@@ -100,7 +108,7 @@ TEST(GeometryAlignment, NearParallelAndNearOppositeTurnsKeepTheirResolvedDirecti
   const auto moving = Edge(glm::dvec3(0.0), {1e200, 0, 0});
   for (const double sign : {1.0, -1.0}) {
     const auto fixed = Edge(glm::dvec3(0.0), {sign * 1e200, 1e192, 0.0});
-    const auto result = SolveGeometryAlignment(GeometryAlignmentMode::Edge, moving, fixed);
+    const auto result = SolveGeometryAlignment(GeometryAlignmentMode::Edge, moving, fixed, sign < 0.0);
     ASSERT_TRUE(result);
     ExpectPoint(result->rotation * glm::dvec3(1, 0, 0), glm::normalize(glm::dvec3(sign, 1e-8, 0)));
   }

@@ -138,7 +138,7 @@ void GuiManager::drawComponentAlignment(const GuiPanelBounds &workArea) {
     ImGui::EndDisabled();
     if (calibrated) {
       ImGui::TextWrapped("%s", faces ? "Positive offset follows the fixed face’s winding normal."
-                                    : "Positive offset follows the fixed edge’s authored direction.");
+                                    : "Positive offset follows the fixed edge’s world-coordinate order.");
     } else {
       ImGui::TextWrapped("A known shared scale is required for a nonzero offset.");
       if (options.offsetMeters != 0.0 && ImGui::SmallButton("Reset offset")) {

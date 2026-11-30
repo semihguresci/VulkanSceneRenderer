@@ -202,8 +202,9 @@ plus any offset. A 180° turn uses a deterministic perpendicular axis.
 
 The signed offset uses metres, centimetres, or millimetres and requires a shared
 physical calibration. Uncalibrated translation previews use renderer units.
-A positive offset follows the fixed edge's authored
-direction or the fixed face's winding normal, regardless of reversal. Leave it
+A positive offset follows the fixed edge's direction or the fixed face's
+winding normal, regardless of reversal. Edge direction runs from the smaller to
+the larger endpoint by world X, then Y, then Z. Leave the offset
 at zero for a flush face alignment. Changing the display units preserves the
 offset. Changing the reference type clears both picks.
 

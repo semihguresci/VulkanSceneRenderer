@@ -284,6 +284,18 @@ python tests/validation/inspection_sheet_windows_runtime_regression.py `
   --build-dir $measurementBuild --output-dir out/measurement-review/inspection
 ```
 
+The assembly alignment check picks the face of one of two brackets that share a
+mesh, then picks a tilted plate. It measures the world-space normals and signed
+gap after a flush fit and a +5 mm fit. It also checks the rotated parent,
+sibling pose, cancellation, undo and redo, and a nonuniform parent that would
+require shear.
+
+```powershell
+ctest --test-dir $measurementBuild -R '^(geometry_alignment_tests|scene_edit_history_tests)$' --output-on-failure
+python tests/validation/assembly_alignment_windows_runtime_regression.py `
+  --build-dir $measurementBuild --output-dir out/measurement-review/alignment
+```
+
 Run the project check from the Visual Studio developer shell used for the Ninja
 Release build. It saves geometry-bound IFC and glTF rulers, moves the project,
 relinks a byte-identical IFC, and interrupts a hidden test editor just before

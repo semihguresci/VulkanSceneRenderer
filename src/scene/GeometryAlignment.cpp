@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 #include <numbers>
+#include <tuple>
 
 namespace container::scene {
 namespace {
@@ -27,7 +28,9 @@ std::optional<glm::dvec3> UnitDirection(glm::dvec3 delta) {
 std::optional<glm::dvec3> FeatureAxis(GeometryAlignmentMode mode, const GeometryAlignmentFeature &feature) {
   if (mode == GeometryAlignmentMode::Edge && feature.worldEdge) {
     const auto &[a, b] = *feature.worldEdge;
-    return UnitDirection(b - a);
+    // Neighboring facets can list the same mesh edge in opposite directions.
+    const bool reverse = std::tie(b.x, b.y, b.z) < std::tie(a.x, a.y, a.z);
+    return UnitDirection(reverse ? a - b : b - a);
   }
   if (mode != GeometryAlignmentMode::Face || !feature.worldFace) return std::nullopt;
   const auto &[a, b, c] = *feature.worldFace;
