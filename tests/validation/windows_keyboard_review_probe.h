@@ -148,7 +148,7 @@ class Playback {
         const auto display = MonitorFromWindow(native, MONITOR_DEFAULTTONEAREST);
         MONITORINFOEXW monitor{};
         monitor.cbSize = sizeof(monitor);
-        if (display && GetMonitorInfoW(display, reinterpret_cast<MONITORINFO *>(&monitor))) {
+        if (display && GetMonitorInfoW(display, &monitor)) {
           result["nativeMonitorMode"] = {monitor.rcMonitor.right - monitor.rcMonitor.left,
                                          monitor.rcMonitor.bottom - monitor.rcMonitor.top};
           result["nativeMonitorWorkArea"] = {monitor.rcWork.right - monitor.rcWork.left,
