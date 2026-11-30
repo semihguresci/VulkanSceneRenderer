@@ -32,6 +32,10 @@ def observe_navigation_widgets(source):
         'ImGui::MenuItem("Dock panel", nullptr, false, canDock)': '"Dock panel"',
         'ImGui::MenuItem(restore ? "Restore panel" : "Expand panel")': 'restore ? "Restore panel" : "Expand panel"',
         'ImGui::SmallButton("Window details")': '"Window details"',
+        'ImGui::SmallButton("Inspect viewport")': '"Inspect viewport"',
+        'ImGui::SmallButton(reset)': 'ray ? "Return to Beauty" : "Return to Lit"',
+        'ImGui::BeginCombo(label, rasterDisplayLabel())': 'label',
+        'ImGui::Selectable(name, active)': '"Raster display: " + std::string(name)',
         'ImGui::Button("Copy window details")': '"Copy window details"',
         'ImGui::MenuItem("Float Renderer Diagnostics")': '"Float Renderer Diagnostics"',
         'ImGui::MenuItem("Dock Renderer Diagnostics")': '"Dock Renderer Diagnostics"',
@@ -46,6 +50,9 @@ def observe_navigation_widgets(source):
     }
     for expression, name in widgets.items():
         source = replace_once(source, expression, f'keyboard_review_test::ObserveNativeWidget({name}, {expression})')
+    overview = '  ImGui::TextWrapped("Viewport display  %.*s", static_cast<int>(viewName.size()), viewName.data());\n'
+    source = replace_once(source, overview, overview +
+        '  if (ImGui::IsItemVisible()) keyboard_review_test::ObserveDiagnosticsOverview(rendererName, viewName);\n')
     section = '    const auto section = std::ranges::find(sections, rendererDiagnosticsTab_, &Section::id);\n'
     source = replace_once(source, section, section + '    keyboard_review_test::ObserveDiagnosticsSection(section->label);\n')
     window = ('void GuiManager::drawRendererDiagnosticsWindow() {\n'
@@ -55,6 +62,27 @@ def observe_navigation_widgets(source):
     source = replace_once(source, search, search + '  keyboard_review_test::ObservePassSearch(rendererDiagnosticsPassSearch_);\n')
     detail = '    ImGui::TextWrapped("%s", selected->name.c_str());\n'
     return replace_once(source, detail, detail + '    keyboard_review_test::ObservePassDetails(*selected);\n')
+
+
+def observe_log_widgets(source):
+    controls = {
+        ('ImGui::InputTextWithHint(\n'
+         '      "##LogSearch", shallow ? "Search logs" : "Search source or message", &rendererDiagnosticsLogSearch_)'):
+            '"Log search"',
+        ('ImGui::Selectable(SeverityLabel(entry.severity), selected,\n'
+         '                              ImGuiSelectableFlags_SpanAllColumns)'):
+            '"Log row: " + std::to_string(entry.sequence)',
+        'ImGui::SmallButton("Copy message")': '"Copy message"',
+    }
+    for expression, name in controls.items():
+        source = replace_once(source, expression, f'keyboard_review_test::ObserveNativeWidget({name}, {expression})')
+    layout = '  const bool inlineDetails = sideBySide || stacked;\n'
+    source = replace_once(source, layout, layout +
+        '  keyboard_review_test::ObserveDiagnosticsLogs(rendererDiagnosticsLogSearch_, matches.size(), sideBySide);\n')
+    detail = '    const auto &entry = *pinned;\n'
+    return replace_once(source, detail, detail +
+        '    keyboard_review_test::ObserveDiagnosticsLogDetails(entry.sequence, entry.message, '
+        'selected->last - selected->first + 1);\n')
 
 
 def exercise(editor, expected_revision):
@@ -84,6 +112,10 @@ def exercise(editor, expected_revision):
         else:
             click(f'Section tab: {label}')
         return editor.observe(f'{label} section', lambda state: state if state.get('diagnosticsSection') == label else None)
+
+    def overview(display):
+        return editor.observe(f'Overview shows the active {display} display', lambda state:
+            state if state.get('diagnosticsOverview', {}).get('display') == display else None)
 
     def extent(value):
         return list(map(int, re.findall(r'\d+', value)))
@@ -141,12 +173,20 @@ def exercise(editor, expected_revision):
             match = re.search(rf'^{label}: (.+)$', report, re.MULTILINE)
             assert match and extent(match[1]) == size, (size, report)
         assert f"Editor UI scale: {native['styleScale'] * 100:.0f}%" in report, report
+        assert 'Presentation status: Framebuffer and back buffer match' in report, report
         assert 'Device and session' in report and 'Render passes (last published frame)' not in report, report
         (editor.work / f'{name}.txt').write_text(report, encoding='utf-8')
         return check_presentation(report, telemetry)
 
     def geometry(state):
         return [*state['diagnosticsPosition'], *state['diagnosticsSize']]
+
+    def presentation_history():
+        report = editor.command('wait', frames=2)['diagnosticsClipboard']
+        header = 'Recent presentation changes\n'
+        assert header in report, report
+        return [line for line in report.split(header, 1)[1].splitlines()
+                if re.match(r'^(?:After submitted|Submitted) frame ', line)]
 
     def same_bounds(a, b):
         return all(abs(x - y) <= 1 for x, y in zip(a, b, strict=True))
@@ -239,8 +279,19 @@ def exercise(editor, expected_revision):
     choose_section('Window')
     assert copy_window_details('diagnostics-window-compact', through_actions=True) == frame_generation
     expand_panel(controls, panel_action)
-    window_details()
+    first_window = window_details()
     choose_section('Overview')
+    overview('Lit')
+    click('Inspect viewport')
+    editor.observe('Overview opens Viewport', lambda state: state.get('diagnosticsSection') == 'Viewport')
+    click('##DiagnosticRasterDisplay')
+    click('Raster display: Normals')
+    choose_section('Overview')
+    overview('Normals')
+    editor.capture('diagnostics-overview-debug-display.png')
+    click('Return to Lit')
+    overview('Lit')
+    editor.capture('diagnostics-overview.png')
     click('Window details')
     assert copy_window_details('diagnostics-window-expanded') == frame_generation
     editor.capture('diagnostics-window-details.png')
@@ -284,8 +335,18 @@ def exercise(editor, expected_revision):
     check_filter(smaller, name)
     check_selection(detail(name, False), first_details)
     choose_section('Window')
-    assert window_details()['nativeClientSize'] == smaller['nativeClientSize'], smaller
-    assert copy_window_details('diagnostics-window-after-resize') > frame_generation
+    resized_window = window_details()
+    assert resized_window['nativeClientSize'] == smaller['nativeClientSize'], smaller
+    resized_generation = copy_window_details('diagnostics-window-after-resize')
+    assert resized_generation > frame_generation
+    changes = presentation_history()
+    old_extent = ' x '.join(map(str, first_window['nativeFramebufferSize']))
+    new_extent = ' x '.join(map(str, resized_window['nativeFramebufferSize']))
+    assert any(f'Swapchain recreated | Generation {frame_generation} -> {resized_generation}, '
+               f'Back buffer {old_extent} px -> {new_extent} px' in change for change in changes), changes
+    editor.command('wait', frames=8)
+    assert copy_window_details('diagnostics-window-after-settle') == resized_generation
+    assert presentation_history() == changes
     check_filter(choose_section('Passes'), name)
     check_selection(detail(name, False), first_details)
     resized_back = resize_expanded(native_size)
@@ -321,7 +382,56 @@ def exercise(editor, expected_revision):
     check_filter(docked_panel(dock_id, controls), name)
     check_selection(detail(name, False), first_details)
     editor.capture('diagnostics-redocked-pass.png')
-    print(f'Windows Diagnostics verified live window sizes, presentation data, report copy, and {name} state.', flush=True)
+
+    log_search = 'Diagnostics replay fixture'
+    log_message = f'{log_search}: repeated warning\nFull message detail'
+    editor.command('seed-diagnostics-logs')
+    choose_section('Overview')
+    click('Warnings and errors')
+    editor.observe('Overview opens Logs', lambda state: state.get('diagnosticsSection') == 'Logs')
+    log_panel = expand_panel(controls, panel_action)
+    starting_size = log_panel['nativeClientSize']
+    dpi = log_panel['styleScale']
+    resize_expanded([max(1500, round(1100 * dpi)), max(900, round(620 * dpi))])
+    click('Log search')
+    editor.text(log_search)
+
+    def logs_state(split, popup=None):
+        def matches(state):
+            log = state.get('diagnosticsLogs', {})
+            if log.get('search') != log_search or log.get('matches') != 2 or log.get('split') != split:
+                return None
+            if popup is not None:
+                detail = log.get('detail', {})
+                if detail.get('popup') != popup or detail.get('message') != log_message or detail.get('occurrences') != 2:
+                    return None
+            return state
+
+        return editor.observe('filtered Logs layout and selected message', matches)
+
+    wide_logs = logs_state(True)
+    row, = [label for label in wide_logs['nativeWidgets'] if label.startswith('Log row: ')]
+    click(row)
+    wide_detail = logs_state(True, False)
+    assert wide_detail['nativeWidgets']['Copy message'][0] > wide_detail['nativeWidgets'][row][0], wide_detail
+    sequence = wide_detail['diagnosticsLogs']['detail']['sequence']
+    copied_log = click('Copy message')
+    assert copied_log['diagnosticsClipboardCopies'] == wide_detail['diagnosticsClipboardCopies'] + 1, copied_log
+    assert copied_log['diagnosticsClipboard'].endswith(log_message), copied_log
+    editor.capture('diagnostics-wide-logs.png')
+
+    resize_expanded(starting_size)
+    panel_action('Restore')
+    editor.command('diagnostics-size', size=compact_size, position=[35, 130])
+    logs_state(False)
+    click(row)
+    narrow_detail = logs_state(False, True)
+    assert narrow_detail['diagnosticsLogs']['detail']['sequence'] == sequence, narrow_detail
+    editor.capture('diagnostics-compact-logs.png')
+    editor.keys('Escape')
+
+    print(f'Windows Diagnostics verified live presentation, viewport reset, grouped logs, reports, and {name} state.',
+          flush=True)
 
 
 def main():
@@ -339,7 +449,7 @@ def main():
     work.mkdir(parents=True)
     print(f'Evidence {work}', flush=True)
     probe = args.probe_exe.resolve(strict=True) if args.probe_exe else build_probe(
-        build, work, False, True, observe_navigation_widgets)
+        build, work, False, True, observe_navigation_widgets, observe_log_widgets)
     editor = Editor(probe, work)
     try:
         exercise(editor, args.expected_revision)

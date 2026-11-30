@@ -79,7 +79,8 @@ def observe_diagnostics_widgets(source):
         '      {"paused", rendererDiagnosticsPausedTiming_.has_value()}};\n')
 
 
-def build_probe(build, work, smoke_only, diagnostics_workflow=False, diagnostics_extension=None):
+def build_probe(build, work, smoke_only, diagnostics_workflow=False, diagnostics_extension=None,
+                diagnostics_logs_extension=None):
     cache = (build / 'CMakeCache.txt').read_text(encoding='utf-8')
     if 'CMAKE_BUILD_TYPE:STRING=Release' not in cache:
         raise RuntimeError('This workflow requires a Ninja Release build')
@@ -113,6 +114,12 @@ def build_probe(build, work, smoke_only, diagnostics_workflow=False, diagnostics
         if diagnostics_extension:
             source = diagnostics_extension(source)
         objects.append(compile_copy(ninja, build, work, gui_src, source, target))
+        if diagnostics_logs_extension:
+            logs_src = REPO / 'src/utility/GuiManagerRendererDiagnosticsLogs.cpp'
+            code = replace_once(logs_src.read_text(encoding='utf-8'), '#include <imgui_stdlib.h>',
+                                '#include <imgui_stdlib.h>\n#include "' + OBSERVATION_HEADER.as_posix() + '"')
+            target = 'src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/GuiManagerRendererDiagnosticsLogs.cpp.obj'
+            objects.append(compile_copy(ninja, build, work, logs_src, diagnostics_logs_extension(code), target))
     elif not smoke_only:
         property_row = ('                  ImGui::TextWrapped("%s", property.value.c_str());\n'
                         '                  ImGui::TableNextColumn();\n'

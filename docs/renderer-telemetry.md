@@ -15,10 +15,17 @@ current section, filters, and selected pass. Floating panels fit inside the
 editor after a resize or display scale change. In a narrow dock, use the
 section picker beside **Actions** to switch sections.
 
-**Overview** puts the current renderer, viewport display, CPU time, graphics
-span, and active and skipped pass counts at the top. **Attention** links to
-blocked passes, workload warnings, and recent warnings and errors when present.
-Open **Actions** to copy that frame to the clipboard or save a local text report.
+**Overview** shows which renderer and viewport display are active. Use
+**Inspect viewport** to choose a debug view, or **Return to Lit** or
+**Return to Beauty** when a debug view is active. **Frame performance** shows
+CPU frame time, CPU p95, graphics span from the latest completed GPU frame
+with timing, and active and skipped pass counts. **Inspect timing** opens the
+full timing history. **Attention** links to recent warnings and errors,
+blocked passes, and workload warnings. You can also resume a frozen culling
+camera here.
+
+Use **Actions** in any section to copy frame or window details to the clipboard,
+or save a local text report.
 **Save diagnostics report…** captures the frame when you open the dialog.
 **Save as…** opens the system file picker and proposes `renderer-diagnostics.txt`.
 The report includes window dimensions, display scale, Vulkan presentation,
@@ -34,10 +41,12 @@ before sharing the report.
   presentation** shows the submitted frame's swapchain generation, back
   buffer, present mode, surface format, color space, and image count. This
   section compares the submitted back buffer with the live framebuffer so
-  you can see when the sizes differ during a resize. **Device and session**
+  you can see when the sizes differ during a resize. **Recent presentation changes**
+  keeps up to 12 observed changes to the swapchain, display, window mode,
+  or DPI during this session. Rebuilds from a continuous window resize can
+  share a single entry. **Device and session**
   shows the GPU, driver and Vulkan versions, build revision, and validation
-  status. **Copy window details** copies these three sections for sharing. In a
-  short dock, use **Actions → Copy window details**.
+  status. **Copy window details** includes the recent changes in the report.
 - **Timing** shows frame history, CPU phases, GPU timing availability, profiler
   status, swapchain and synchronization details, culling, workload and GPU
   hardware sensors. It shows the latest retired graphics frame with its GPU
@@ -60,8 +69,10 @@ before sharing the report.
   [Derived asset cache and streaming diagnostics](derived-asset-cache.md)
 - **Logs** retains recent Renderer and Vulkan messages in memory, including
   validation warnings and errors when validation is enabled. Search by source or
-  message, filter by severity and source, and group consecutive identical
-  messages. In a narrow panel, open **Filters** to change these settings. In a
+  message, filter by severity and source, and group consecutive identical messages.
+  A wide floating or docked panel shows UTC time and source in the list and
+  opens the full message in a separately scrollable pane. In a narrow panel,
+  open **Filters** to change the visible messages. In a
   short dock, **Options** also contains follow, jump and copy controls so the
   list has more room. Select a row for the full message and timestamps. Short
   docks open the message in a popup. Scrolling or selecting an entry pauses

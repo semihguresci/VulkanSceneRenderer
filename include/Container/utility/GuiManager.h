@@ -2226,6 +2226,8 @@ private:
   void drawReferenceDisplaySelector(const char *label);
   void drawRendererDiagnosticsViewport();
   void drawRendererDiagnosticsWindow();
+  void recordRendererPresentationChanges();
+  [[nodiscard]] std::string rendererPresentationChangesReport() const;
   void drawRendererDiagnosticsTiming();
   void drawRendererDiagnosticsPasses();
   void drawRendererDiagnosticsAssets();
@@ -2546,6 +2548,25 @@ private:
   container::gpu::LightCullingStats lightCullingStats_{};
   GuiRendererTelemetryView rendererTelemetry_{};
   GuiRendererDiagnosticsSession rendererDiagnosticsSession_{};
+  struct RendererWindowObservation {
+    std::string mode, monitor, contentScale, uiScale;
+    const void *monitorIdentity{};
+  };
+  struct RendererSwapchainObservation {
+    uint64_t generation{};
+    uint32_t width{}, height{};
+    int32_t presentMode{}, format{}, colorSpace{};
+    bool operator==(const RendererSwapchainObservation &) const = default;
+  };
+  struct RendererPresentationChange {
+    std::string frame, title, detail;
+  };
+  std::optional<RendererWindowObservation> rendererWindowObservation_;
+  std::optional<RendererSwapchainObservation> rendererSwapchainObservation_;
+  std::optional<RendererSwapchainObservation> rendererSwapchainResizeStart_;
+  std::vector<RendererPresentationChange> rendererPresentationChanges_;
+  double rendererWindowNextSample_{};
+  double rendererSwapchainLastResize_{};
   container::renderer::AssetStreamingOverlay assetStreamingOverlay_{};
   container::renderer::AssetStreamingSummary assetStreamingSummary_{};
   bool assetStreamingDetailsOpen_{};

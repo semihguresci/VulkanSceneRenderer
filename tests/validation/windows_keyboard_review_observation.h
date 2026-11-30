@@ -4,6 +4,8 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -24,6 +26,10 @@ inline std::string passSearch;
 inline int passSearchFrame{};
 inline std::string diagnosticsSection;
 inline int diagnosticsSectionFrame{};
+inline nlohmann::json diagnosticsOverview;
+inline int diagnosticsOverviewFrame{};
+inline nlohmann::json diagnosticsLogs;
+inline int diagnosticsLogsFrame{};
 inline nlohmann::json diagnosticsWindowDetails;
 inline int diagnosticsWindowDetailsFrame{};
 inline std::optional<ImVec2> replayMousePosition;
@@ -77,6 +83,22 @@ inline void ObservePassSearch(std::string_view search) {
 inline void ObserveDiagnosticsSection(std::string_view section) {
   diagnosticsSection = section;
   diagnosticsSectionFrame = ImGui::GetFrameCount();
+}
+
+inline void ObserveDiagnosticsOverview(std::string_view renderer, std::string_view display) {
+  diagnosticsOverview = {{"renderer", renderer}, {"display", display}};
+  diagnosticsOverviewFrame = ImGui::GetFrameCount();
+}
+
+inline void ObserveDiagnosticsLogs(std::string_view search, std::size_t matches, bool split) {
+  diagnosticsLogs = {{"search", search}, {"matches", matches}, {"split", split}};
+  diagnosticsLogsFrame = ImGui::GetFrameCount();
+}
+
+inline void ObserveDiagnosticsLogDetails(uint64_t sequence, std::string_view message, std::size_t occurrences) {
+  const auto *window = ImGui::GetCurrentWindow();
+  diagnosticsLogs["detail"] = {{"sequence", sequence}, {"message", message}, {"occurrences", occurrences},
+                                {"popup", (window->RootWindow->Flags & ImGuiWindowFlags_Popup) != 0}};
 }
 
 inline void ObserveDiagnosticsWindow(const auto &window) {

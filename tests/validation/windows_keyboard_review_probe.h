@@ -6,6 +6,7 @@
 #include <imgui_internal.h>
 #include <nlohmann/json.hpp>
 
+#include "Container/utility/RendererDiagnosticsLogs.h"
 #include "windows_keyboard_review_observation.h"
 
 #include <Windows.h>
@@ -60,6 +61,12 @@ class Playback {
       if (frame_ == 2) SendMessageW(native, WM_LBUTTONUP, 0, location);
     } else if (action_ == "text") {
       SendText(native, command_->at("text").get<std::string>());
+    } else if (action_ == "seed-diagnostics-logs" && frame_ == 0) {
+      using container::log::RendererDiagnosticsSeverity;
+      using container::log::recordRendererDiagnosticsValidationMessage;
+      constexpr const char *message = "Diagnostics replay fixture: repeated warning\nFull message detail";
+      recordRendererDiagnosticsValidationMessage(RendererDiagnosticsSeverity::Warning, message);
+      recordRendererDiagnosticsValidationMessage(RendererDiagnosticsSeverity::Warning, message);
     } else if (action_ == "screenshot") {
       renderer.requestScreenshot(command_->at("path").get<std::string>());
     } else if (action_ == "window-size") {
@@ -118,6 +125,10 @@ class Playback {
         result["diagnosticsTiming"] = diagnosticsTiming;
       if (diagnosticsSectionFrame == context->FrameCount)
         result["diagnosticsSection"] = diagnosticsSection;
+      if (diagnosticsOverviewFrame == context->FrameCount)
+        result["diagnosticsOverview"] = diagnosticsOverview;
+      if (diagnosticsLogsFrame == context->FrameCount)
+        result["diagnosticsLogs"] = diagnosticsLogs;
       if (diagnosticsWindowDetailsFrame == context->FrameCount) {
         int framebufferWidth = 0, framebufferHeight = 0;
         glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
