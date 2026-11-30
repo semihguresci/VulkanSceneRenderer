@@ -153,6 +153,31 @@ TEST(BimIdsValidationTests, EnumerationsAndUserDefinedPredefinedTypesRespectCase
   EXPECT_EQ(Validate(wrongCustomCase, source).outcome, Outcome::Unsupported);
 }
 
+TEST(BimIdsValidationTests, RejectsDisjointEntityNamesBeforeEvaluatingTheModel) {
+  constexpr std::string_view slab = "<entity><name><simpleValue>IFCSLAB</simpleValue></name></entity>";
+  constexpr std::string_view beam = "<entity><name><simpleValue>IFCBEAM</simpleValue></name></entity>";
+  constexpr std::string_view wallOrSlab = R"(<entity><name><xs:restriction base="xs:string">
+      <xs:enumeration value="IFCWALL"/><xs:enumeration value="IFCSLAB"/></xs:restriction></name></entity>)";
+  const auto noMatch = Validate(ids(slab, kWall, "minOccurs=\"0\" maxOccurs=\"unbounded\""),
+                                ModelSource{.ifcVersion = "IFC4"});
+  ASSERT_EQ(noMatch.outcome, Outcome::InvalidIds);
+  ASSERT_EQ(noMatch.diagnostics.size(), 1u);
+  EXPECT_EQ(noMatch.diagnostics[0].reason, "disjoint-entity-classes");
+  EXPECT_GT(noMatch.diagnostics[0].line, 0);
+  EXPECT_EQ(Validate(ids(wallOrSlab, beam), model()).outcome, Outcome::InvalidIds);
+
+  const auto partiallyOverlapping = ids(kWall, wallOrSlab);
+  EXPECT_EQ(Validate(partiallyOverlapping, model()).outcome, Outcome::Pass);
+  auto slabModel = model();
+  slabModel.elements[0].entity = "IFCSLAB";
+  EXPECT_EQ(Validate(partiallyOverlapping, slabModel).outcome, Outcome::Fail);
+
+  constexpr std::string_view pattern = R"(<entity><name><xs:restriction base="xs:string">
+      <xs:pattern value="IFCBE.*"/></xs:restriction></name></entity>)";
+  EXPECT_EQ(Validate(ids(pattern, kWall), model()).outcome, Outcome::Unsupported);
+  EXPECT_EQ(Validate(ids(kWall, pattern), model()).outcome, Outcome::Unsupported);
+}
+
 TEST(BimIdsValidationTests, PropertyFacetsConstrainApplicabilityBeforeRequirements) {
   const auto match = property({}, kRequiredValue);
   const auto applicability = std::string(kWall) + match;
@@ -184,6 +209,13 @@ TEST(BimIdsValidationTests, TypedScalarComparisonsUseCanonicalLexicalSemantics) 
       model({fire(".F.", "IFCBOOLEAN")})).outcome, Outcome::Pass);
   EXPECT_EQ(Validate(ids(property("dataType=\"IFCBOOLEAN\"",
       "<value><simpleValue>FALSE</simpleValue></value>")), model()).outcome, Outcome::InvalidIds);
+  EXPECT_EQ(Validate(ids(property("dataType=\"IFCREAL\"",
+      "<value><simpleValue>+-42</simpleValue></value>")), model()).outcome, Outcome::InvalidIds);
+  EXPECT_EQ(Validate(ids(property("dataType=\"IFCREAL\"",
+      "<value><simpleValue>+INF</simpleValue></value>")), model()).outcome, Outcome::Unsupported);
+  EXPECT_EQ(Validate(ids(property("dataType=\"IFCLOGICAL\"",
+      "<value><xs:restriction base=\"xs:string\"><xs:enumeration value=\"true\"/></xs:restriction></value>")),
+      model({fire("true", "IFCLOGICAL")})).outcome, Outcome::Pass);
 }
 
 TEST(BimIdsValidationTests, AcceptsNamespacedIdsAndSchemaAliasesButRejectsPoisonedNamespaces) {

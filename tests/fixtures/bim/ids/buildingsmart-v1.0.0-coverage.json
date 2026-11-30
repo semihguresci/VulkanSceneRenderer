@@ -1,0 +1,73 @@
+{
+  "source": "https://github.com/buildingSMART/IDS/tree/v1.0.0/Documentation/testcases",
+  "revision": "1effec6f419798ce09617416d258a35bdc58320a",
+  "groups": {
+    "ids": {
+      "pairs": 12,
+      "unsupported": [
+        "fail-a_minimal_ids_can_check_a_minimal_ifc_1_2.ids",
+        "fail-a_specification_passes_only_if_all_requirements_pass_1_2.ids",
+        "fail-required_specifications_need_at_least_one_applicable_entity_2_2.ids",
+        "pass-a_minimal_ids_can_check_a_minimal_ifc_2_2.ids",
+        "pass-a_specification_passes_only_if_all_requirements_pass_2_2.ids",
+        "pass-optional_specifications_may_still_pass_if_nothing_is_applicable.ids",
+        "pass-required_specifications_need_at_least_one_applicable_entity_1_2.ids",
+        "pass-specification_optionality_and_facet_optionality_can_be_combined.ids",
+        "pass-specification_version_is_purely_metadata_and_does_not_impact_pass_or_fail_result.ids"
+      ],
+      "unpaired": []
+    },
+    "entity": {
+      "pairs": 24,
+      "unsupported": [
+        "fail-restrictions_can_be_specified_for_the_predefined_type_3_3.ids",
+        "invalid-entities_can_be_specified_as_a_xsd_regex_pattern_1_2.ids",
+        "pass-entities_can_be_specified_as_a_xsd_regex_pattern_2_2.ids",
+        "pass-restrictions_can_be_specified_for_the_predefined_type_1_3.ids",
+        "pass-restrictions_can_be_specified_for_the_predefined_type_2_3.ids"
+      ],
+      "unpaired": [
+        "pass-userdefuned_predefined_types_may_be_specified.ids"
+      ]
+    },
+    "property": {
+      "pairs": 74,
+      "unsupported": [
+        "fail-all_matching_properties_must_satisfy_requirements_3_3.ids",
+        "fail-all_matching_property_sets_must_satisfy_requirements_2_3.ids",
+        "fail-any_matching_value_in_a_bounded_property_will_pass_4_4.ids",
+        "fail-any_matching_value_in_a_list_property_will_pass_3_3.ids",
+        "fail-any_matching_value_in_a_table_property_will_pass_3_3.ids",
+        "fail-complex_properties_are_not_supported_1_2.ids",
+        "fail-if_multiple_properties_are_matched__all_values_must_satisfy_requirements_2_2.ids",
+        "fail-measures_are_used_to_specify_an_ifc_data_type_1_2.ids",
+        "fail-no_matching_value_in_an_enumerated_property_will_fail_3_3.ids",
+        "fail-predefined_properties_are_supported_but_discouraged_2_2.ids",
+        "fail-properties_can_be_associated_to_relevant_object_types.ids",
+        "fail-reference_properties_are_treated_as_objects_and_not_supported.ids",
+        "fail-unit_conversions_shall_take_place_to_ids_nominated_standard_units_1_2.ids",
+        "pass-all_matching_properties_must_satisfy_requirements_1_3.ids",
+        "pass-all_matching_properties_must_satisfy_requirements_2_3.ids",
+        "pass-all_matching_property_sets_must_satisfy_requirements_1_3.ids",
+        "pass-all_matching_property_sets_must_satisfy_requirements_3_3.ids",
+        "pass-any_matching_value_in_a_bounded_property_will_pass_1_4.ids",
+        "pass-any_matching_value_in_a_bounded_property_will_pass_2_4.ids",
+        "pass-any_matching_value_in_a_bounded_property_will_pass_3_4.ids",
+        "pass-any_matching_value_in_a_list_property_will_pass_1_3.ids",
+        "pass-any_matching_value_in_a_list_property_will_pass_2_3.ids",
+        "pass-any_matching_value_in_a_table_property_will_pass_1_3.ids",
+        "pass-any_matching_value_in_a_table_property_will_pass_2_3.ids",
+        "pass-any_matching_value_in_an_enumerated_property_will_pass_1_3.ids",
+        "pass-any_matching_value_in_an_enumerated_property_will_pass_2_3.ids",
+        "pass-if_multiple_properties_are_matched__all_values_must_satisfy_requirements_1_2.ids",
+        "pass-measures_are_used_to_specify_an_ifc_data_type_2_2.ids",
+        "pass-predefined_properties_are_supported_but_discouraged_1_2.ids",
+        "pass-unit_conversions_shall_take_place_to_ids_nominated_standard_units_2_2.ids"
+      ],
+      "unpaired": [
+        "pass-floating_point_numbers_are_compared_with_a_1e_6_tolerance_1_4.ids",
+        "pass-floating_point_numbers_are_compared_with_a_1e_6_tolerance_2_4.ids"
+      ]
+    }
+  }
+}

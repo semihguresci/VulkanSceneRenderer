@@ -24,6 +24,7 @@ constexpr std::string_view kIds = "http://standards.buildingsmart.org/IDS";
 constexpr std::string_view kXsd = "http://www.w3.org/2001/XMLSchema";
 constexpr std::string_view kXsi = "http://www.w3.org/2001/XMLSchema-instance";
 constexpr std::string_view kXml = "http://www.w3.org/XML/1998/namespace";
+constexpr std::string_view kXmlns = "http://www.w3.org/2000/xmlns/";
 constexpr size_t kMaxSpecifications = 256;
 constexpr size_t kMaxFacets = 128;
 constexpr size_t kMaxAlternatives = 128;
@@ -175,11 +176,24 @@ struct QualifiedName {
 
 void attributes(const XMLElement& node,
                 std::initializer_list<std::string_view> allowed) {
+  bool schemaLocationSeen = false;
   for (auto* attribute = node.FirstAttribute(); attribute; attribute = attribute->Next()) {
     const std::string_view key(attribute->Name());
-    if (key == "xmlns" || key.starts_with("xmlns:")) continue;
+    if (key == "xmlns" || key.starts_with("xmlns:")) {
+      const bool isDefault = key == "xmlns";
+      const auto prefix = isDefault ? std::string_view{} : key.substr(6);
+      const std::string_view uri(attribute->Value());
+      if ((!isDefault && (prefix.empty() || prefix.contains(':') || uri.empty())) ||
+          prefix == "xmlns" || uri == kXmlns || (prefix == "xml") != (uri == kXml))
+        invalid(node, "Invalid XML namespace declaration.");
+      continue;
+    }
     const auto name = resolveName(node, key, false);
-    if (name.nameSpace == kXsi && name.local == "schemaLocation") continue;
+    if (name.nameSpace == kXsi && name.local == "schemaLocation") {
+      if (schemaLocationSeen) invalid(node, "Duplicate XML schema location attribute.");
+      schemaLocationSeen = true;
+      continue;
+    }
     if (name.nameSpace.empty() && std::ranges::contains(allowed, name.local)) continue;
     invalid(node, "Unexpected XML attribute " + std::string(key) + ".");
   }
@@ -256,9 +270,10 @@ enum class BaseType { String, Boolean, Integer, Real, Other };
 
 [[nodiscard]] BaseType ifcBaseType(std::string_view type) {
   constexpr std::array strings{"IFCLABEL", "IFCTEXT", "IFCIDENTIFIER", "IFCURIREFERENCE",
-      "IFCGLOBALLYUNIQUEID", "IFCDATE", "IFCTIME", "IFCDATETIME", "IFCDURATION"};
+      "IFCGLOBALLYUNIQUEID", "IFCDATE", "IFCTIME", "IFCDATETIME", "IFCDURATION",
+      "IFCLOGICAL"};
   if (std::ranges::contains(strings, type) || type.ends_with("ENUM")) return BaseType::String;
-  if (type == "IFCBOOLEAN" || type == "IFCLOGICAL") return BaseType::Boolean;
+  if (type == "IFCBOOLEAN") return BaseType::Boolean;
   if (type == "IFCINTEGER" || type == "IFCPOSITIVEINTEGER") return BaseType::Integer;
   if (type == "IFCREAL") return BaseType::Real;
   return BaseType::Other;
@@ -294,7 +309,10 @@ struct Integer {
 }
 
 [[nodiscard]] std::optional<double> readReal(std::string_view value) {
-  if (value.starts_with("+")) value.remove_prefix(1);
+  if (value.starts_with("+")) {
+    value.remove_prefix(1);
+    if (value.starts_with("-")) return std::nullopt;
+  }
   if (value.empty()) return std::nullopt;
   double result{};
   const auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
@@ -394,9 +412,12 @@ void markUnsupported(Facet& facet, std::string message) {
     invalid(*value, "Expected an IDS simpleValue or an XML Schema restriction.");
   }
   const auto base = result.restrictionBase.value_or(expectedType);
-  if (!std::ranges::all_of(result.alternatives,
-          [base](std::string_view literal) { return validLiteral(literal, base); }))
-    invalid(*value, "An IDS value is invalid for its declared data type.");
+  for (const std::string_view literal : result.alternatives) {
+    if (base == BaseType::Real && (literal == "NaN" || literal == "+INF" || literal == "-INF"))
+      markUnsupported(facet, "Non-finite IDS numeric comparisons are unsupported.");
+    else if (!validLiteral(literal, base))
+      invalid(*value, "An IDS value is invalid for its declared data type.");
+  }
   return result;
 }
 
@@ -516,6 +537,23 @@ struct Specification {
   std::vector<Facet> requirements;
 };
 
+void validateEntityIntersection(const Specification& spec) {
+  const auto applicable = std::ranges::find(spec.applicability, "entity", &Facet::kind);
+  const auto required = std::ranges::find(spec.requirements, "entity", &Facet::kind);
+  if (applicable == spec.applicability.end() || required == spec.requirements.end() ||
+      !applicable->unsupported.empty() || !required->unsupported.empty())
+    return;
+
+  const bool hasCommonClass = std::ranges::any_of(applicable->name.alternatives,
+      [&](const std::string& name) {
+        return std::ranges::contains(required->name.alternatives, name);
+      });
+  if (!hasCommonClass)
+    throw XmlError{Outcome::InvalidIds, "disjoint-entity-classes",
+        "Entity applicability and the entity requirement have no IFC class in common.",
+        required->line};
+}
+
 [[nodiscard]] bool supportedVersion(std::string_view version) {
   return version == "IFC2X3" || version == "IFC4" || version == "IFC4X3_ADD2";
 }
@@ -555,6 +593,7 @@ struct Specification {
     attributes(*children[1], {"description"});
     result.requirements = parseFacets(*children[1], true, stop);
   }
+  validateEntityIntersection(result);
   return result;
 }
 
