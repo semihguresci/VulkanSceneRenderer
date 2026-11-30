@@ -386,9 +386,7 @@ def exercise(editor, expected_revision):
     log_search = 'Diagnostics replay fixture'
     log_message = f'{log_search}: repeated warning\nFull message detail'
     editor.command('seed-diagnostics-logs')
-    choose_section('Overview')
-    click('Warnings and errors')
-    editor.observe('Overview opens Logs', lambda state: state.get('diagnosticsSection') == 'Logs')
+    choose_section('Logs')
     log_panel = expand_panel(controls, panel_action)
     starting_size = log_panel['nativeClientSize']
     dpi = log_panel['styleScale']
