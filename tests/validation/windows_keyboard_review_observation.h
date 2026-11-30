@@ -12,6 +12,8 @@ namespace keyboard_review_test {
 inline std::unordered_map<ImGuiID, std::string> widgetLabels;
 inline nlohmann::json inspectedProperty;
 inline nlohmann::json renderedMeasurement;
+inline nlohmann::json diagnosticsTiming;
+inline int diagnosticsTimingGuiFrame{};
 
 inline bool ObserveWidget(std::string_view label, bool result) {
   if (const auto id = ImGui::GetItemID()) widgetLabels.insert_or_assign(id, label);

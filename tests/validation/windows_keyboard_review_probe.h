@@ -21,6 +21,8 @@
 
 namespace keyboard_review_test {
 
+inline std::string diagnosticsClipboard;
+
 class Playback {
  public:
   void beforeFrame(GLFWwindow *window, container::renderer::RendererFrontend &renderer) {
@@ -50,6 +52,16 @@ class Playback {
       SendText(native, command_->at("text").get<std::string>());
     } else if (action_ == "screenshot") {
       renderer.requestScreenshot(command_->at("path").get<std::string>());
+    } else if (action_ == "diagnostics-size") {
+      const auto size = command_->at("size").get<std::array<float, 2>>();
+      auto *panel = ImGui::FindWindowByName("###Renderer Telemetry");
+      if (!panel) throw std::runtime_error("The diagnostics test needs an open panel");
+      if (panel->DockId)
+        ImGui::DockContextProcessUndockWindow(ImGui::GetCurrentContext(), panel);
+      ImGui::SetWindowSize("###Renderer Telemetry", {size[0], size[1]});
+      ImGui::GetPlatformIO().Platform_SetClipboardTextFn = [](ImGuiContext *, const char *text) {
+        diagnosticsClipboard = text;
+      };
     } else if (action_ == "close") {
       glfwSetWindowShouldClose(window, GLFW_TRUE);
     }
@@ -74,13 +86,19 @@ class Playback {
       if (const auto *diagnostics = ImGui::FindWindowByName("###Renderer Telemetry")) {
         result["diagnosticsVisible"] = diagnostics->LastFrameActive == context->FrameCount &&
             !diagnostics->Hidden && !diagnostics->Collapsed;
+        result["diagnosticsSize"] = {diagnostics->Size.x, diagnostics->Size.y};
+        result["diagnosticsDocked"] = diagnostics->DockId != 0;
+        result["diagnosticsMinSize"] = {context->Style.WindowMinSize.x, context->Style.WindowMinSize.y};
       }
+      if (diagnosticsTimingGuiFrame == context->FrameCount)
+        result["diagnosticsTiming"] = diagnosticsTiming;
       if (const auto focus = widgetLabels.find(context->NavId); focus != widgetLabels.end())
         result["focusedWidget"] = focus->second;
       result["frame"] = context->FrameCount;
     }
     if (!inspectedProperty.is_null()) result["property"] = inspectedProperty;
     if (!renderedMeasurement.is_null()) result["measurement"] = renderedMeasurement;
+    if (!diagnosticsClipboard.empty()) result["diagnosticsClipboard"] = diagnosticsClipboard;
     std::ofstream reply("keyboard-result-" + std::to_string(sequence_) + ".json", std::ios::binary);
     reply << result.dump() << '\n';
     command_.reset();

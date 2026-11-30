@@ -15749,7 +15749,7 @@ std::pair<std::string_view, std::string_view> GuiManager::rendererDiagnosticsCur
 
 void GuiManager::drawRendererDiagnosticsReportMenu() {
   constexpr const char *reportMenu = "##RendererDiagnosticReportActions";
-  if (ImGui::TabItemButton("Report##DiagnosticReport", ImGuiTabItemFlags_Trailing))
+  if (ImGui::Button("Report##DiagnosticReport"))
     ImGui::OpenPopup(reportMenu);
   ShowItemTooltip("Copy or save diagnostics");
   if (ImGui::BeginPopup(reportMenu)) {
@@ -15780,14 +15780,15 @@ void GuiManager::drawRendererDiagnosticsSaveDialog() {
     ImGui::OpenPopup(title);
   }
   const float dpi = ImGui::GetStyle().FontScaleDpi;
-  const float width = std::min(430.0f * dpi, ImGui::GetMainViewport()->WorkSize.x * 0.90f);
-  ImGui::SetNextWindowSize({width, 0.0f}, ImGuiCond_Appearing);
+  const auto workSize = ImGui::GetMainViewport()->WorkSize;
+  const float width = std::min(430.0f * dpi, workSize.x * 0.90f);
+  ImGui::SetNextWindowSizeConstraints({width, 0.0f}, {width, workSize.y * 0.90f});
   if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
     return;
 
   ImGui::TextWrapped("Save the captured renderer settings, timings and pass states as a text file.");
-  ImGui::Checkbox("Include recent warnings and errors", &rendererDiagnosticsIncludeLogWarnings_);
-  ImGui::TextWrapped("Logs can contain local file paths. Review included messages before sharing.");
+  ImGui::Checkbox("Include logs", &rendererDiagnosticsIncludeLogWarnings_);
+  ImGui::TextWrapped("Includes recent warnings and errors. Review included messages for local file paths before sharing.");
   bool close = false;
   if (ImGui::Button("Save as…")) {
     rendererDiagnosticsReportError_.clear();
@@ -15809,7 +15810,10 @@ void GuiManager::drawRendererDiagnosticsSaveDialog() {
       rendererDiagnosticsReportError_ = error.what();
     }
   }
-  ImGui::SameLine();
+  const auto &style = ImGui::GetStyle();
+  if (ImGui::GetContentRegionAvail().x >= ImGui::CalcTextSize("Save as…").x +
+      ImGui::CalcTextSize("Cancel").x + 4.0f * style.FramePadding.x + style.ItemSpacing.x)
+    ImGui::SameLine();
   const bool cancel = ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
   if (close || cancel) {
     rendererDiagnosticsReportDraft_.clear();
@@ -15877,23 +15881,78 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
         Section{RendererDiagnosticsTab::Passes, "Passes", &GuiManager::drawRendererDiagnosticsPasses},
         Section{RendererDiagnosticsTab::AssetStreaming, "Asset streaming", &GuiManager::drawRendererDiagnosticsAssets},
         Section{RendererDiagnosticsTab::Logs, "Logs", &GuiManager::drawRendererDiagnosticsLogs}};
-    constexpr auto flags = ImGuiTabBarFlags_FittingPolicyScroll | ImGuiTabBarFlags_TabListPopupButton;
-    if (ImGui::BeginTabBar("##RendererDiagnosticsTabs", flags)) {
-      drawRendererDiagnosticsReportMenu();
-      for (const auto &section : sections) {
-        const bool requested = requestedRendererDiagnosticsTab_ == section.id;
-        if (ImGui::BeginTabItem(section.label, nullptr,
-                               requested ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None)) {
-          if (requested)
-            requestedRendererDiagnosticsTab_.reset();
-          if (ImGui::BeginChild(section.label, {}))
-            (this->*section.draw)();
-          ImGui::EndChild();
-          ImGui::EndTabItem();
-        }
-      }
-      ImGui::EndTabBar();
+    if (const auto requested = std::exchange(requestedRendererDiagnosticsTab_, std::nullopt))
+      rendererDiagnosticsTab_ = *requested;
+
+    const auto &style = ImGui::GetStyle();
+    const auto buttonWidth = [&](const char *label) {
+      return ImGui::CalcTextSize(label).x + 2.0f * style.FramePadding.x;
+    };
+    const float available = ImGui::GetContentRegionAvail().x;
+    const float reportWidth = buttonWidth("Report");
+    float allButtonsWidth = reportWidth;
+    float longestLabel = 0.0f;
+    for (const auto &section : sections) {
+      allButtonsWidth += buttonWidth(section.label) + style.ItemSpacing.x;
+      longestLabel = std::max(longestLabel, ImGui::CalcTextSize(section.label).x);
     }
+    if (available >= allButtonsWidth) {
+      ImGui::PushID("DiagnosticSection");
+      for (const auto &section : sections) {
+        const bool selected = rendererDiagnosticsTab_ == section.id;
+        if (selected)
+          ImGui::PushStyleColor(ImGuiCol_Button, style.Colors[ImGuiCol_ButtonActive]);
+        if (ImGui::Button(section.label))
+          rendererDiagnosticsTab_ = section.id;
+        if (selected)
+          ImGui::PopStyleColor();
+        ImGui::SameLine();
+      }
+      ImGui::PopID();
+    } else {
+      const float comboWidth = available - reportWidth - style.ItemSpacing.x;
+      const bool reportFits = comboWidth >= longestLabel + ImGui::GetFrameHeight() + 2.0f * style.FramePadding.x;
+      ImGui::SetNextItemWidth(reportFits ? comboWidth : -FLT_MIN);
+      const auto current = std::ranges::find(sections, rendererDiagnosticsTab_, &Section::id);
+      if (ImGui::BeginCombo("##DiagnosticsSection", current->label)) {
+        for (const auto &section : sections) {
+          const bool selected = rendererDiagnosticsTab_ == section.id;
+          if (ImGui::Selectable(section.label, selected))
+            rendererDiagnosticsTab_ = section.id;
+          if (selected)
+            ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+      }
+      if (reportFits)
+        ImGui::SameLine();
+    }
+    drawRendererDiagnosticsReportMenu();
+    ImGui::Separator();
+
+    const auto section = std::ranges::find(sections, rendererDiagnosticsTab_, &Section::id);
+    if (section->id == RendererDiagnosticsTab::Timing) {
+      const bool paused = rendererDiagnosticsPausedTiming_.has_value();
+      ImGui::BeginDisabled(!paused && !rendererTelemetry_.latest.valid);
+      if (ImGui::Button(paused ? "Resume live###TimingPlayback" : "Pause timing###TimingPlayback")) {
+        if (paused)
+          rendererDiagnosticsPausedTiming_.reset();
+        else
+          rendererDiagnosticsPausedTiming_ = rendererTelemetry_;
+      }
+      ImGui::EndDisabled();
+      ShowItemTooltip("Hold the frame data and history in Timing while rendering continues.");
+      if (const auto &held = rendererDiagnosticsPausedTiming_) {
+        const auto label = std::format("Paused on frame {}", held->latest.frameIndex);
+        if (ImGui::GetContentRegionAvail().x >= buttonWidth("Resume live") + style.ItemSpacing.x +
+                                                     ImGui::CalcTextSize(label.c_str()).x)
+          ImGui::SameLine();
+        ImGui::TextDisabled("%s", label.c_str());
+      }
+    }
+    if (ImGui::BeginChild(section->label, {}))
+      (this->*section->draw)();
+    ImGui::EndChild();
     drawRendererDiagnosticsSaveDialog();
   }
   ImGui::End();
@@ -16243,7 +16302,7 @@ void GuiManager::drawRendererDiagnosticsAssets() {
 }
 
 void GuiManager::drawRendererDiagnosticsTiming() {
-  const auto &telemetry = rendererTelemetry_;
+  const auto &telemetry = rendererDiagnosticsPausedTiming_ ? *rendererDiagnosticsPausedTiming_ : rendererTelemetry_;
   const auto &latest = telemetry.latest;
   if (!latest.valid) {
     ImGui::TextDisabled("Waiting for the first completed frame");
@@ -16299,7 +16358,7 @@ void GuiManager::drawRendererDiagnosticsTiming() {
   if (!latest.gpuProfiler.status.empty()) {
     ImGui::TextWrapped("%s", latest.gpuProfiler.status.c_str());
   }
-  if (gpuHardwareMonitor_ && ImGui::TreeNode("GPU hardware sensors")) {
+  if (gpuHardwareMonitor_ && ImGui::TreeNode("Live GPU hardware sensors###HardwareSensors")) {
     if (const auto sample = gpuHardwareMonitor_->trySnapshot()) {
       ImGui::TextWrapped("%s", container::renderer::gpuHardwareMonitorStatusText(sample->status).data());
       if (sample->pci) {

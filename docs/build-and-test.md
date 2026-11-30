@@ -335,6 +335,9 @@ evidence, screenshots, and measured results.
 
 Add `--smoke-only` to check that **Ctrl+Shift+D** opens and refocuses Renderer
 Diagnostics through the native GLFW window and captures its Overview.
+Use `--diagnostics-workflow` to check keyboard navigation at wide and narrow
+panel sizes, verify that held timing stays fixed as the renderer advances, and
+copy a diagnostic report from a 235 × 125 panel.
 
 On Windows build 26300 at 144 DPI, the MSVC Release check read the selected
 IFC element's `ReviewCheckRating` as `120 min`. It created a 2 m ruler,
