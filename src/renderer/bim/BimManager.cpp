@@ -2800,23 +2800,36 @@ BimManager::objectIndicesForSourceId(std::string_view sourceId) const {
 
 BimElementBounds
 BimManager::elementBoundsForObject(uint32_t objectIndex) const {
-  if (const auto metadata = metadataForObject(objectIndex);
-      metadata) {
+  const auto metadata = metadataForObject(objectIndex);
+  const auto guidObjects = metadata && !metadata->guid.empty()
+      ? objectIndicesForGuid(metadata->guid) : std::span<const uint32_t>{};
+  const bool qualifySource = metadata && !metadata->sourceId.empty() &&
+      std::ranges::any_of(guidObjects, [&](uint32_t index) {
+        const auto candidate = metadataForObject(index);
+        return candidate && !candidate->sourceId.empty() && candidate->sourceId != metadata->sourceId;
+      });
+  const auto occurrence = qualifySource ? measurementSurfaceOccurrenceForObject(objectIndex) : UINT32_MAX;
+  const auto matchesSource = [&](const BimElementMetadataView &candidate) {
+    return !qualifySource || candidate.sourceId == metadata->sourceId ||
+        (candidate.sourceId.empty() && occurrence != UINT32_MAX &&
+         measurementSurfaceOccurrenceForObject(candidate.objectIndex) == occurrence);
+  };
+  if (metadata) {
     glm::vec3 boundsMin{0.0f};
     glm::vec3 boundsMax{0.0f};
     bool hasBounds = false;
 
     auto includeIndexedBounds = [&](std::span<const uint32_t> objectIndices) {
       for (uint32_t candidateObjectIndex : objectIndices) {
-        if (const auto candidate =
-                metadataForObject(candidateObjectIndex)) {
+        if (const auto candidate = metadataForObject(candidateObjectIndex);
+            candidate && matchesSource(*candidate)) {
           includeBoundsBox(candidate->bounds, boundsMin, boundsMax, hasBounds);
         }
       }
     };
 
     if (!metadata->guid.empty()) {
-      includeIndexedBounds(objectIndicesForGuid(metadata->guid));
+      includeIndexedBounds(guidObjects);
     } else if (!metadata->sourceId.empty()) {
       includeIndexedBounds(objectIndicesForSourceId(metadata->sourceId));
     } else {
@@ -2860,6 +2873,10 @@ BimManager::elementBoundsForObject(uint32_t objectIndex) const {
       const uint32_t commandObjectIndex = command.objectIndex + instanceOffset;
       if (commandObjectIndex >= objectData_.size()) {
         continue;
+      }
+      if (qualifySource) {
+        const auto candidate = metadataForObject(commandObjectIndex);
+        if (!candidate || !matchesSource(*candidate)) continue;
       }
       const glm::mat4 &model = objectData_[commandObjectIndex].model;
       for (size_t index = firstIndex; index < endIndex; ++index) {

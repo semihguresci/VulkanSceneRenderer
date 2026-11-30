@@ -12860,6 +12860,17 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
             selectedBimObjectIndex_, selectedBimNativeCurveStrokeDrawCommands_);
       }
     }
+    if (bimFilter.componentVisibility) {
+      // A selection can collect several draw occurrences of one IFC product.
+      for (auto* draws : {&hoveredBimDrawCommands_, &hoveredBimNativePointDrawCommands_,
+                          &hoveredBimNativeCurveDrawCommands_, &hoveredBimNativeCurveStrokeDrawCommands_,
+                          &selectedBimDrawCommands_, &selectedBimNativePointDrawCommands_,
+                          &selectedBimNativeCurveDrawCommands_, &selectedBimNativeCurveStrokeDrawCommands_}) {
+        std::erase_if(*draws, [&](const auto& draw) {
+          return !bimComponentVisible(bimFilter.componentVisibility, draw.objectIndex);
+        });
+      }
+    }
     p.bim.draws.selectedDrawCommands = &selectedBimDrawCommands_;
     p.bim.nativePointDraws.selectedDrawCommands =
         &selectedBimNativePointDrawCommands_;
