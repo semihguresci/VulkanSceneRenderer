@@ -214,8 +214,10 @@ Enter the comparison settings in millimetres and select **Analyze deviations**.
 The worker uses the bound IFC revision and placement, including a retained
 target you have hidden. Each point is compared in project metres to the
 closest point on an eligible IFC triangle within the search radius. The
-distance is unsigned. If a different IFC occurrence is within the ambiguity
-margin of the closest distance, both design points remain inspectable and
+distance is unsigned. The occurrence identity uses the workspace source and
+the IFC occurrence in that recorded revision. If a different occurrence inside
+the search radius is within the ambiguity margin of the closest distance,
+both design points remain inspectable and
 the sample is excluded from the per-occurrence distance statistics and
 coverage. Samples outside the search radius remain unmatched.
 

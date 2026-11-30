@@ -1,6 +1,7 @@
 #include "Container/renderer/bim/BimPrimitivePassRecorder.h"
 
 #include "Container/renderer/bim/BimManager.h"
+#include "Container/renderer/bim/BimPointDisplay.h"
 
 #include <array>
 #include <limits>
@@ -97,7 +98,7 @@ bool recordBimPrimitivePassCommands(
   bindGeometry(cmd, inputs.vertexSlice, inputs.indexSlice, inputs.indexType);
 
   WireframePushConstants pc = *inputs.pushConstants;
-  pc.useObjectColor = plan.useObjectColor ? 1u : 0u;
+  pc.useObjectColor = plan.useObjectColor ? 1u : plan.nativeDrawsSelected ? kWireframeAuthoredPointColor : 0u;
   if (plan.gpuCompaction) {
     for (uint32_t slotIndex = 0; slotIndex < plan.gpuSlotCount; ++slotIndex) {
       const BimDrawCompactionSlot slot = plan.gpuSlots[slotIndex];

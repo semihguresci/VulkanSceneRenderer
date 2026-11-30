@@ -6,6 +6,7 @@
 #include "Container/renderer/bim/BimGeoreferenceTransform.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/BimPointDisplay.h"
 #include "Container/renderer/core/IfcTerrainLayer.h"
 #include "Container/renderer/core/SiteMapDrape.h"
 #include "Container/renderer/lighting/DdgiManager.h"
@@ -629,7 +630,7 @@ void AppendSurveyDeviationPreview(geometry::dotbim::Model& model, SurveyDeviatio
   if (AppendSurveyPointLayer(model, pivot, positions, colors,
       {.type = coverage ? "Survey coverage" : "Survey deviation",
        .displayName = coverage ? "Surface evidence probes" : "Sample-to-design distances",
-       .sourceId = coverage ? "survey:coverage-probes" : "survey:deviation-points"}, stop))
+       .sourceId = coverage ? kSurveyCoverageProbeSourceId : kSurveyDeviationPointSourceId}, stop))
     state.displayedPoints = shown.size();
 }
 

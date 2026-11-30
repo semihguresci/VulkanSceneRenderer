@@ -1824,7 +1824,7 @@ def exercise_survey_deviation(probe, work, expected_revision):
         assert unknown['median'] is None and shifted['observedProbes'] > 0 and inside['observedProbes'] > 0, elements
         # These walls have a plane at z=0 in project coordinates, independently of the engine's BVH.
         point((shifted['median'], shifted['p95'], shifted['maximum']), (0.020, 0.020, 0.2), tolerance=2e-6)
-        point((inside['median'], inside['p95']), (0.006, 0.006), tolerance=2e-6)
+        point((inside['median'], inside['p95'], inside['maximum']), (0.006, 0.006, 0.006), tolerance=2e-6)
         measured, _, isolated, tie, miss = result['samples']
         point(measured['measured'], rows[0], tolerance=1e-10)
         point(measured['match']['design'], (*rows[0][:2], 0.0), tolerance=2e-6)
@@ -1856,17 +1856,40 @@ def exercise_survey_deviation(probe, work, expected_revision):
         only_unknown = wait_operation(editor, 'survey-deviation-display', deviationDisplay='coverage',
                                       deviationOccurrence=unknown['id'])
         draw(only_unknown, 'survey:coverage-probes', unknown['totalProbes'])
+        unknown_image = capture('survey-coverage-unknown-wall.png')
         hidden = wait_operation(editor, 'survey-visibility', visible=False)
         assert hidden['survey']['deviation']['elements'] == result['elements'] and not hidden['surveyObjects'], hidden
         baseline = capture('survey-evidence-hidden.png')
+        visible_again = wait_operation(editor, 'undo-survey')
+        assert visible_again['survey']['deviation']['elements'] == result['elements'], visible_again
+        draw(visible_again, 'survey:coverage-probes', unknown['totalProbes'])
+        hidden_again = wait_operation(editor, 'redo-survey')
+        assert hidden_again['survey']['deviation']['elements'] == result['elements'] and not hidden_again['surveyObjects'], hidden_again
 
         from PIL import Image
-        with Image.open(baseline) as base, Image.open(tolerance_image) as tolerance, Image.open(coverage_image) as coverage:
-            base_pixels = list(base.convert('RGB').getdata())
-            for colored in (tolerance, coverage):
-                changed = sum(max(abs(a - b) for a, b in zip(pixel, reference, strict=True)) > 30
-                              for pixel, reference in zip(colored.convert('RGB').getdata(), base_pixels, strict=True))
-                assert changed >= 80, (colored.filename, changed)
+        def pixels(image):
+            values = iter(image.convert('RGB').tobytes())
+            return zip(values, values, values, strict=True)
+
+        def hues(path, base):
+            teal = orange = amber = 0
+            with Image.open(path) as layer:
+                for pixel, reference in zip(pixels(layer), pixels(base), strict=True):
+                    if max(abs(a - b) for a, b in zip(pixel, reference, strict=True)) <= 22:
+                        continue
+                    red, green, blue = pixel
+                    teal += green > red + 24 and blue > red + 24
+                    orange += red > green + 28 and green > blue + 16
+                    amber += red > blue + 30 and green > blue + 24 and red >= green
+            return teal, orange, amber
+
+        with Image.open(baseline) as base:
+            tolerance_colors = hues(tolerance_image, base)
+            coverage_colors = hues(coverage_image, base)
+            unknown_colors = hues(unknown_image, base)
+            assert tolerance_colors[0] >= 20 and tolerance_colors[1] >= 20, tolerance_colors
+            assert coverage_colors[0] >= 20 and coverage_colors[2] >= 20, coverage_colors
+            assert unknown_colors[2] >= 20 and unknown_colors[0] < unknown_colors[2] // 5, unknown_colors
 
         wait_operation(editor, 'export-survey-deviation', path=str(report),
                        surveySampleIndex=outlier_index, surveyDeviationPair=True)
