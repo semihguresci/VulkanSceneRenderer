@@ -144,6 +144,47 @@ enum class ViewportTool : uint32_t {
   Measure = 4,
 };
 
+enum class ComponentAlignmentMode { Points, StraightEdges, PlanarFaces };
+enum class ComponentAlignmentTarget { None, Moving, Fixed };
+enum class ComponentAlignmentCommand { Begin, Options, PickMoving, PickFixed, Apply, Cancel };
+
+struct ComponentAlignmentOptions {
+  ComponentAlignmentMode mode{ComponentAlignmentMode::Points};
+  bool reverse{};
+  double offsetMeters{};
+};
+
+struct ComponentAlignmentRequest {
+  ComponentAlignmentCommand command{ComponentAlignmentCommand::Begin};
+  ComponentAlignmentOptions options;
+};
+
+struct ComponentAlignmentWitness {
+  std::string occurrenceLabel;
+  glm::dvec3 worldPosition{0.0};
+  std::optional<glm::dvec3> worldDirection;
+  std::optional<std::array<glm::dvec3, 2>> worldEdge;
+  std::optional<std::array<glm::dvec3, 3>> worldFace;
+};
+
+struct ComponentAlignmentPreview {
+  glm::dvec3 translationWorld{0.0};
+  double rotationDegrees{};
+  std::optional<glm::dvec3> targetWorldPosition;
+  std::vector<std::array<glm::dvec3, 2>> previewEdges;
+};
+
+struct ComponentAlignmentUiState {
+  bool canStart{}, active{}, canApply{};
+  std::string selectedOccurrenceLabel, movingOccurrenceLabel, diagnostic;
+  bool diagnosticIsError{};
+  ComponentAlignmentTarget picking{ComponentAlignmentTarget::None};
+  ComponentAlignmentOptions options;
+  std::optional<ComponentAlignmentWitness> moving, fixed;
+  std::optional<ComponentAlignmentPreview> preview;
+  std::optional<double> metersPerRendererUnit;
+};
+
 struct MeasurementCandidate {
   container::renderer::MeasurementSnapKind kind{};
   glm::dvec3 worldPosition{0.0};
@@ -1243,6 +1284,16 @@ public:
       const std::function<void(TransformAxis)> &setTransformAxis,
       const std::function<void(ViewportNavigationStyle)> &setNavigationStyle,
       const std::function<void(bool)> &setTransformSnapEnabled);
+  void setComponentAlignmentUiState(ComponentAlignmentUiState state);
+  [[nodiscard]] std::optional<ComponentAlignmentRequest> consumeComponentAlignmentRequest() {
+    return std::exchange(componentAlignmentRequest_, std::nullopt);
+  }
+  void openComponentAlignment();
+  [[nodiscard]] bool componentAlignmentVisible() const { return componentAlignmentVisible_; }
+  [[nodiscard]] bool componentAlignmentOwnsViewport() const {
+    return componentAlignmentState_.picking != ComponentAlignmentTarget::None;
+  }
+  void drawComponentAlignmentOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const;
   [[nodiscard]] container::renderer::MeasurementSnapKind measureSnapMode() const;
   [[nodiscard]] float measureSnapRadiusPixels() const;
   [[nodiscard]] bool measurementSelectsSurfaces() const;
@@ -2040,6 +2091,7 @@ private:
   void openReviewInspectionFileDialog(ReviewInspectionCommand command, std::optional<uint32_t> id = {});
   void drawReviewInspectionFileDialog();
   void drawReviewInspectionMeasurementChoice(const char *id, std::optional<uint32_t> &measurementId, bool allowNone);
+  void drawComponentAlignment(const GuiPanelBounds &workArea);
   void openReviewRecoveryCenter(bool refresh = false);
   void drawReviewRecoveryCenter(const GuiPanelBounds &workArea);
 
@@ -2351,6 +2403,10 @@ private:
   bool measurementsKeyboardEntryRequested_{};
   MeasurementFocus measurementFocus_{MeasurementFocus::None};
   bool measureToolWasActive_{false};
+  ComponentAlignmentUiState componentAlignmentState_;
+  std::optional<ComponentAlignmentRequest> componentAlignmentRequest_;
+  renderer::MeasurementDisplayUnit componentAlignmentDisplayUnit_{renderer::MeasurementDisplayUnit::Millimeters};
+  bool componentAlignmentVisible_{}, componentAlignmentFocus_{};
   std::optional<ViewportTool> measurementToolChange_{};
   container::renderer::MeasurementSnapKind measureSnapMode_{
       container::renderer::MeasurementSnapKind::HitPoint};

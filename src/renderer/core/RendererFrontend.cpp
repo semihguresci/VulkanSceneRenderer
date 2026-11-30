@@ -68,6 +68,7 @@
 #include "Container/renderer/bim/MeasurementSurfaceTopology.h"
 #include "Container/renderer/bim/ViewportMeasurementCircle.h"
 #include "Container/renderer/bim/ViewportMeasurementThickness.h"
+#include "Container/scene/GeometryAlignment.h"
 #include "Container/renderer/bim/MeasurementSolidVolume.h"
 #include "Container/renderer/core/FrameConcurrencyPolicy.h"
 #include "Container/renderer/core/FrameRecorder.h"
@@ -184,6 +185,7 @@ struct RendererFrontend::MeasurementCursorState {
   bool sectionPlaneEnabled{};
   bool surfaceSelection{};
   bool thicknessProbe{};
+  bool componentAlignmentPick{};
   std::optional<SourcePick> sourcePick;
 
   [[nodiscard]] bool matches(const MeasurementCursorState& right) const;
@@ -270,6 +272,24 @@ struct RendererFrontend::MeasurementThicknessState {
   };
   std::array<Source, 2> sources;
   std::optional<std::pair<bool, Revision>> preview;
+};
+
+struct RendererFrontend::ComponentAlignmentState {
+  struct Feature {
+    scene::GeometryAlignmentFeature geometry;
+    ui::ComponentAlignmentWitness witness;
+    std::array<uint64_t, 5> revision{};
+    std::optional<double> metersPerRendererUnit;
+    bool bim{};
+  };
+  ui::ComponentAlignmentOptions options;
+  uint32_t movingOccurrence{scene::SceneGraph::kInvalidNode};
+  uint64_t sceneIdentity{};
+  ui::ComponentAlignmentTarget picking{ui::ComponentAlignmentTarget::None};
+  std::optional<ui::ViewportTool> previousTool;
+  std::optional<Feature> moving, fixed;
+  std::string diagnostic;
+  bool diagnosticIsError{};
 };
 
 struct RendererFrontend::ModelLoadState {
@@ -1722,7 +1742,7 @@ bool RendererFrontend::MeasurementCursorState::matches(const MeasurementCursorSt
       sceneObjectRevision == right.sceneObjectRevision && bimObjectRevision == right.bimObjectRevision &&
       kind == right.kind && radius == right.radius &&
       sectionPlaneEnabled == right.sectionPlaneEnabled && surfaceSelection == right.surfaceSelection &&
-      thicknessProbe == right.thicknessProbe;
+      thicknessProbe == right.thicknessProbe && componentAlignmentPick == right.componentAlignmentPick;
 }
 
 RendererFrontend::RendererFrontend(RendererFrontendCreateInfo info)
@@ -2755,7 +2775,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   updateGltfDeformation();
   if (measurementThickness_ && measurementThickness_->preview) {
     const auto& [bim, revision] = *measurementThickness_->preview;
-    if (revision != measurementThicknessRevision(bim)) {
+    if (revision != measurementPlacementRevision(bim)) {
       measurementThickness_->preview.reset();
       if (subs_.guiManager) subs_.guiManager->invalidateMeasurementThicknessPreview();
     }
@@ -5359,12 +5379,13 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
       subs_.guiManager->sectionPlaneState().visualPlaneEditable;
   RenderSurfaceInteractionController::MeasurementRegionCallbacks regionCallbacks{
       .cancel = [this] { cancelMeasurementRegion(); }};
-  if (subs_.guiManager && subs_.guiManager->measurementSelectsSurfaces() &&
+  if (!componentAlignmentPicking() && subs_.guiManager && subs_.guiManager->measurementSelectsSurfaces() &&
       subs_.guiManager->surfaceSelectionControls().regionMode != MeasurementRegionMode::Click) {
     regionCallbacks.begin = [this](double x, double y) { return beginMeasurementRegion({x, y}); };
     regionCallbacks.update = [this](double x, double y) { updateMeasurementRegion({x, y}); };
     regionCallbacks.commit = [this] { commitMeasurementRegion(); };
   }
+  std::optional<ui::ViewportTool> escapedAlignmentTool;
   try {
   interactionController_.process(RenderSurfaceInteractionController::Context{
       .inputManager = svc_.inputManager,
@@ -5392,7 +5413,7 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
           [this](double cursorX, double cursorY) {
             if (interactionController_.state().tool == container::ui::ViewportTool::Measure) {
               clearHoveredMeshNode();
-              if (subs_.guiManager && subs_.guiManager->measurementSelectsSurfaces() &&
+              if (!componentAlignmentPicking() && subs_.guiManager && subs_.guiManager->measurementSelectsSurfaces() &&
                   subs_.guiManager->surfaceSelectionControls().regionMode != MeasurementRegionMode::Click) {
                 if (measurementCursorState_) clearMeasurementCandidate();
                 return;
@@ -5447,11 +5468,19 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
             cancelLightGizmoGesture(reason);
             if (transformDragSession_.active) finishSceneTransformGesture(true);
           }},
-      .cancelMeasurement = [this]() {
+      .cancelMeasurement = [this, &escapedAlignmentTool]() {
+        if (componentAlignmentPicking()) {
+          escapedAlignmentTool = componentAlignment_->previousTool;
+          stopComponentAlignmentPick(false);
+          componentAlignment_->diagnostic = "Geometry pick cancelled.";
+          componentAlignment_->diagnosticIsError = false;
+          return;
+        }
         if (subs_.guiManager) subs_.guiManager->cancelMeasurement();
         clearMeasurementCandidate();
       },
       .finishMeasurement = [this]() {
+        if (componentAlignmentPicking()) return false;
         if (subs_.guiManager && subs_.guiManager->measurementSelectsSurfaces() &&
             subs_.guiManager->surfaceSelectionControls().regionMode == MeasurementRegionMode::Box) {
           editMeasurementRegionBox(container::ui::SurfaceSelectionAction::ApplyBox);
@@ -5462,6 +5491,7 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
         return true;
       },
       .undoMeasurementPoint = [this]() {
+        if (componentAlignmentPicking()) return;
         if (subs_.guiManager && subs_.guiManager->measurementSelectsSurfaces())
           editMeasurementSurfaceSelection(container::ui::SurfaceSelectionAction::Undo);
         else if (subs_.guiManager && subs_.guiManager->undoMeasurementPoint())
@@ -5473,6 +5503,10 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
     if(!hasSelectedEditableLight && !lightEditGestureActive()) throw;
     reportLightEditError(error.what());
   }
+  if (escapedAlignmentTool)
+    interactionController_.setTool(*escapedAlignmentTool);
+  else if (componentAlignmentPicking() && interactionController_.state().tool != ui::ViewportTool::Measure)
+    stopComponentAlignmentPick(false);
   if (transformDragSession_.active && interactionController_.state().gesture !=
       container::ui::ViewportGesture::TransformDrag)
     finishSceneTransformGesture();
@@ -6151,7 +6185,7 @@ std::optional<double> RendererFrontend::measurementSceneScale() const {
   return ResolveMeasurementScale(inputs, std::nullopt, std::nullopt).metersPerRendererUnit;
 }
 
-std::array<uint64_t, 5> RendererFrontend::measurementThicknessRevision(bool bim) const {
+std::array<uint64_t, 5> RendererFrontend::measurementPlacementRevision(bool bim) const {
   if (bim) {
     const auto* manager = subs_.bimManager.get();
     return manager ? std::array<uint64_t, 5>{manager->geometryAssetId().value(),
@@ -6185,7 +6219,7 @@ ui::MeasurementThicknessPreview RendererFrontend::probeThicknessAtFace(
   if (!measurementThickness_)
     measurementThickness_ = std::make_unique<MeasurementThicknessState>();
   auto& source = measurementThickness_->sources[bim];
-  const auto revision = measurementThicknessRevision(bim);
+  const auto revision = measurementPlacementRevision(bim);
   if (source.revision != revision) {
     source.revision = revision;
     source.occurrences.clear();
@@ -6283,6 +6317,296 @@ std::optional<util::ReviewMeasurement> RendererFrontend::probeReviewMeasurementT
       glm::dvec3(direction[0], direction[1], direction[2]), declaredScale).annotation;
 }
 
+namespace {
+scene::GeometryAlignmentMode AlignmentGeometryMode(ui::ComponentAlignmentMode mode) {
+  switch (mode) {
+  case ui::ComponentAlignmentMode::StraightEdges: return scene::GeometryAlignmentMode::Edge;
+  case ui::ComponentAlignmentMode::PlanarFaces: return scene::GeometryAlignmentMode::Face;
+  case ui::ComponentAlignmentMode::Points: return scene::GeometryAlignmentMode::Point;
+  }
+  return scene::GeometryAlignmentMode::Point;
+}
+} // namespace
+
+bool RendererFrontend::componentAlignmentPicking() const {
+  return componentAlignment_ && componentAlignment_->picking != ui::ComponentAlignmentTarget::None;
+}
+
+void RendererFrontend::stopComponentAlignmentPick(bool restoreTool) {
+  if (!componentAlignmentPicking()) return;
+  auto& state = *componentAlignment_;
+  state.picking = ui::ComponentAlignmentTarget::None;
+  if (restoreTool && state.previousTool && interactionController_.state().tool == ui::ViewportTool::Measure)
+    interactionController_.setTool(*state.previousTool);
+  state.previousTool.reset();
+  clearMeasurementCandidate();
+}
+
+void RendererFrontend::refreshComponentAlignment() {
+  if (!componentAlignment_ || componentAlignment_->movingOccurrence == scene::SceneGraph::kInvalidNode)
+    return;
+  auto& state = *componentAlignment_;
+  std::string reason;
+  if (modelLoadPending() || state.sceneIdentity != sceneGraph_.identity() ||
+      assemblyAlignmentMovingOccurrence(state.movingOccurrence, reason) != state.movingOccurrence) {
+    stopComponentAlignmentPick(true);
+    state.movingOccurrence = scene::SceneGraph::kInvalidNode;
+    state.moving.reset();
+    state.fixed.reset();
+    state.diagnostic = reason.empty() ? "The moving occurrence is no longer available. Start a new alignment." : reason;
+    state.diagnosticIsError = true;
+    return;
+  }
+  const auto stale = [&](const auto& feature) {
+    return feature && feature->revision != measurementPlacementRevision(feature->bim);
+  };
+  const bool movingChanged = stale(state.moving);
+  const bool fixedChanged = stale(state.fixed);
+  if (movingChanged || fixedChanged) {
+    if (movingChanged) state.moving.reset();
+    if (fixedChanged) state.fixed.reset();
+    state.diagnostic = "The picked geometry or its placement changed. Pick the affected reference again.";
+    state.diagnosticIsError = true;
+  }
+}
+
+void RendererFrontend::captureComponentAlignmentPick() {
+  refreshComponentAlignment();
+  if (!componentAlignmentPicking()) return;
+  auto& state = *componentAlignment_;
+  const auto reject = [&](std::string message) {
+    state.diagnostic = std::move(message);
+    state.diagnosticIsError = true;
+  };
+  const auto& pick = measurementCursorState_->sourcePick;
+  if (!pick || (pick->bim && !bimObjectVisibleByLayer(pick->index))) {
+    reject(state.options.mode == ui::ComponentAlignmentMode::PlanarFaces ? "Pick inside a visible planar face." :
+        state.options.mode == ui::ComponentAlignmentMode::StraightEdges ? "Pick a visible straight mesh edge." :
+        "Pick a visible geometry point.");
+    return;
+  }
+
+  const bool pickMoving = state.picking == ui::ComponentAlignmentTarget::Moving;
+  uint32_t occurrence{};
+  if (pickMoving) {
+    std::string reason;
+    if (pick->bim || assemblyAlignmentMovingOccurrence(pick->index, reason) != state.movingOccurrence) {
+      reject("Pick geometry on the moving occurrence named in the panel.");
+      return;
+    }
+    occurrence = state.movingOccurrence;
+  } else if (pick->bim) {
+    occurrence = subs_.bimManager->measurementSurfaceOccurrenceForObject(pick->index);
+  } else {
+    for (uint32_t ancestor = pick->index; ancestor != scene::SceneGraph::kInvalidNode;) {
+      if (ancestor == state.movingOccurrence) {
+        reject("Pick fixed geometry on an occurrence outside the moving component.");
+        return;
+      }
+      const auto* node = sceneGraph_.getNode(ancestor);
+      if (!node) break;
+      ancestor = node->parent;
+    }
+    occurrence = subs_.sceneController->measurementSurfaceOccurrenceForNode(pick->index);
+  }
+  if (occurrence == scene::SceneGraph::kInvalidNode) {
+    reject("The picked occurrence has no supported source geometry.");
+    return;
+  }
+  const scene::GeometryAlignmentFeature geometry{
+      pick->snap.worldPosition, pick->snap.worldEdge, pick->snap.worldFace};
+  const auto mode = AlignmentGeometryMode(state.options.mode);
+  const auto reference = scene::SolveGeometryAlignment(mode, geometry, geometry);
+  if (!reference) {
+    reject("The selected geometry is degenerate. Pick another reference.");
+    return;
+  }
+  ComponentAlignmentState::Feature captured{
+      .geometry = geometry,
+      .witness = {.occurrenceLabel = measurementOccurrenceLabel(pick->bim, occurrence),
+          .worldPosition = geometry.anchor,
+          .worldDirection = mode == scene::GeometryAlignmentMode::Point ? std::nullopt : std::optional{reference->fixedAxis},
+          .worldEdge = geometry.worldEdge, .worldFace = geometry.worldFace},
+      .revision = measurementPlacementRevision(pick->bim),
+      .metersPerRendererUnit = measurementOccurrenceScale(pick->bim, occurrence),
+      .bim = pick->bim};
+  (pickMoving ? state.moving : state.fixed) = std::move(captured);
+  stopComponentAlignmentPick(true);
+  state.diagnostic.clear();
+  state.diagnosticIsError = false;
+}
+
+std::optional<scene::GeometryAlignmentResult> RendererFrontend::solveComponentAlignment(
+    std::optional<double>& metersPerRendererUnit, std::string& reason) const {
+  const auto& state = *componentAlignment_;
+  if (!state.moving || !state.fixed) {
+    reason = "Pick both the moving and fixed geometry.";
+    return std::nullopt;
+  }
+  const std::array units{MeasurementPointUnits{true, state.moving->metersPerRendererUnit},
+                         MeasurementPointUnits{true, state.fixed->metersPerRendererUnit}};
+  metersPerRendererUnit = ResolveMeasurementScale(units, std::nullopt,
+      subs_.guiManager->measurementDeclaredScale()).metersPerRendererUnit;
+  const auto mode = AlignmentGeometryMode(state.options.mode);
+  double offset = 0.0;
+  if (mode != scene::GeometryAlignmentMode::Point && state.options.offsetMeters != 0.0) {
+    if (!metersPerRendererUnit) {
+      reason = "A signed offset requires a shared physical calibration for the two occurrences.";
+      return std::nullopt;
+    }
+    offset = state.options.offsetMeters / *metersPerRendererUnit;
+  }
+  const bool reverse = (mode == scene::GeometryAlignmentMode::Face) != state.options.reverse;
+  const auto solution = scene::SolveGeometryAlignment(mode, state.moving->geometry, state.fixed->geometry, reverse, offset);
+  if (!solution) reason = "The picked features do not define a finite alignment.";
+  return solution;
+}
+
+void RendererFrontend::applyComponentAlignmentRequest(const ui::ComponentAlignmentRequest& request) {
+  using Command = ui::ComponentAlignmentCommand;
+  using Target = ui::ComponentAlignmentTarget;
+  if (!componentAlignment_) componentAlignment_ = std::make_unique<ComponentAlignmentState>();
+  auto& state = *componentAlignment_;
+  const auto reject = [&](std::string message) {
+    state.diagnostic = std::move(message);
+    state.diagnosticIsError = true;
+  };
+  state.diagnostic.clear();
+  state.diagnosticIsError = false;
+  if (request.command == Command::Cancel) {
+    stopComponentAlignmentPick(true);
+    state = ComponentAlignmentState{.options = state.options};
+    state.diagnostic = "Alignment cancelled.";
+    return;
+  }
+  if (request.command == Command::Begin) {
+    if (modelLoadPending()) {
+      reject("Finish the current model operation before aligning components.");
+      return;
+    }
+    std::string reason;
+    const auto occurrence = assemblyAlignmentMovingOccurrence(sceneState_.selectedMeshNode, reason);
+    if (occurrence == scene::SceneGraph::kInvalidNode) {
+      reject(std::move(reason));
+      return;
+    }
+    stopComponentAlignmentPick(true);
+    state = ComponentAlignmentState{.options = request.options, .movingOccurrence = occurrence,
+                                    .sceneIdentity = sceneGraph_.identity()};
+    return;
+  }
+  if (state.movingOccurrence == scene::SceneGraph::kInvalidNode) return;
+  if (state.options.mode != request.options.mode) {
+    stopComponentAlignmentPick(true);
+    state.moving.reset();
+    state.fixed.reset();
+  }
+  state.options = request.options;
+  if (request.command == Command::PickMoving || request.command == Command::PickFixed) {
+    if (!componentAlignmentPicking()) state.previousTool = interactionController_.state().tool;
+    state.picking = request.command == Command::PickMoving ? Target::Moving : Target::Fixed;
+    cancelMeasurementRegion();
+    interactionController_.stopMeasurementRegionGesture();
+    interactionController_.setTool(ui::ViewportTool::Measure);
+    clearMeasurementCandidate();
+  } else if (request.command == Command::Apply) {
+    if (componentAlignmentPicking()) {
+      reject("Finish or cancel the current geometry pick first.");
+      return;
+    }
+    std::optional<double> scale;
+    std::string reason;
+    const auto solution = solveComponentAlignment(scale, reason);
+    if (!solution || !applyAssemblyAlignmentTransform(state.movingOccurrence, *solution, reason)) {
+      reject(std::move(reason));
+      return;
+    }
+    state = ComponentAlignmentState{.options = state.options};
+    state.diagnostic = "Alignment applied. Use Undo to restore the previous pose.";
+    subs_.guiManager->setStatusMessage(state.diagnostic);
+  }
+}
+
+void RendererFrontend::processComponentAlignmentUi() {
+  auto& gui = *subs_.guiManager;
+  const auto request = gui.consumeComponentAlignmentRequest();
+  if (!gui.componentAlignmentVisible()) {
+    if (componentAlignment_) {
+      stopComponentAlignmentPick(true);
+      componentAlignment_.reset();
+      gui.setComponentAlignmentUiState({});
+    }
+    return;
+  }
+  refreshComponentAlignment();
+  if (request) {
+    try {
+      applyComponentAlignmentRequest(*request);
+    } catch (const std::exception& error) {
+      if (componentAlignment_) {
+        componentAlignment_->diagnostic = error.what();
+        componentAlignment_->diagnosticIsError = true;
+      }
+    }
+  }
+  ui::ComponentAlignmentUiState view;
+  std::string selectionReason;
+  const auto selected = assemblyAlignmentMovingOccurrence(sceneState_.selectedMeshNode, selectionReason);
+  view.canStart = selected != scene::SceneGraph::kInvalidNode && !modelLoadPending();
+  if (view.canStart) view.selectedOccurrenceLabel = measurementOccurrenceLabel(false, selected);
+  if (componentAlignment_) {
+    const auto& state = *componentAlignment_;
+    view.active = state.movingOccurrence != scene::SceneGraph::kInvalidNode;
+    view.options = state.options;
+    view.picking = state.picking;
+    view.diagnostic = state.diagnostic;
+    view.diagnosticIsError = state.diagnosticIsError;
+    if (view.active) {
+      view.movingOccurrenceLabel = measurementOccurrenceLabel(false, state.movingOccurrence);
+      if (state.moving) view.moving = state.moving->witness;
+      if (state.fixed) view.fixed = state.fixed->witness;
+      if (state.moving && state.fixed) {
+        std::string reason;
+        const auto alignment = solveComponentAlignment(view.metersPerRendererUnit, reason);
+        const auto candidate = alignment ? assemblyAlignmentLocalTransform(state.movingOccurrence, *alignment, reason)
+                                         : std::nullopt;
+        if (candidate) {
+          view.canApply = !componentAlignmentPicking();
+          const auto movePoint = [&](glm::dvec3 point) {
+            return alignment->targetAnchor + alignment->rotation * (point - alignment->movingAnchor);
+          };
+          const auto* node = sceneGraph_.getNode(state.movingOccurrence);
+          const glm::dvec3 origin(node->worldTransform[3]);
+          const auto& rotation = alignment->rotation;
+          const double cosine = std::clamp((rotation[0][0] + rotation[1][1] + rotation[2][2] - 1.0) * 0.5, -1.0, 1.0);
+          ui::ComponentAlignmentPreview preview{
+              .translationWorld = movePoint(origin) - origin,
+              .rotationDegrees = glm::degrees(std::acos(cosine)), .targetWorldPosition = alignment->targetAnchor};
+          const auto bounds = subs_.sceneController->nodeWorldBounds(state.movingOccurrence);
+          if (bounds.valid) {
+            std::array<glm::dvec3, 8> corners;
+            for (uint32_t index = 0; index < corners.size(); ++index)
+              corners[index] = movePoint({index & 1u ? bounds.max.x : bounds.min.x,
+                                          index & 2u ? bounds.max.y : bounds.min.y,
+                                          index & 4u ? bounds.max.z : bounds.min.z});
+            preview.previewEdges.reserve(12);
+            for (uint32_t index = 0; index < corners.size(); ++index)
+              for (const uint32_t axis : {1u, 2u, 4u})
+                if (!(index & axis)) preview.previewEdges.push_back({corners[index], corners[index | axis]});
+          }
+          view.preview = std::move(preview);
+        } else if (view.diagnostic.empty()) {
+          view.diagnostic = std::move(reason);
+          view.diagnosticIsError = true;
+        }
+      }
+    }
+  }
+  if (view.diagnostic.empty() && !view.canStart && !view.active)
+    view.diagnostic = modelLoadPending() ? "Finish the current model operation first." : selectionReason;
+  gui.setComponentAlignmentUiState(std::move(view));
+}
+
 void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY, bool commit) {
   if (!subs_.guiManager || !subs_.sceneController) return;
   auto& gui = *subs_.guiManager;
@@ -6304,10 +6628,16 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
   glm::vec4 sectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
   const bool sectionEnabled = effectiveSectionPlaneEquation(sectionPlane);
   const auto boxClip = effectiveSceneBoxClip();
-  const auto kind = gui.measureSnapMode();
+  const bool alignmentPick = componentAlignmentPicking();
+  auto kind = gui.measureSnapMode();
+  if (alignmentPick) {
+    kind = componentAlignment_->options.mode == ui::ComponentAlignmentMode::StraightEdges ? MeasurementSnapKind::Edge :
+           componentAlignment_->options.mode == ui::ComponentAlignmentMode::PlanarFaces ? MeasurementSnapKind::FaceInterior :
+                                                                                          MeasurementSnapKind::HitPoint;
+  }
   const double radius = gui.measureSnapRadiusPixels();
-  const bool surfaceSelection = gui.measurementSelectsSurfaces();
-  const bool thicknessProbe = gui.measurementProbesThickness();
+  const bool surfaceSelection = !alignmentPick && gui.measurementSelectsSurfaces();
+  const bool thicknessProbe = !alignmentPick && gui.measurementProbesThickness();
   MeasurementCursorState state{
       .framebufferCursor = framebufferCursor, .framebufferSize = framebufferSize,
       .windowSize = windowSize, .viewProjection = buffers_.cameraData.viewProj,
@@ -6316,9 +6646,13 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
       .sceneObjectRevision = subs_.sceneController->rasterObjectDataRevision(),
       .bimObjectRevision = subs_.bimManager ? subs_.bimManager->objectDataRevision() : 0u,
       .kind = kind, .radius = radius, .sectionPlaneEnabled = sectionEnabled,
-      .surfaceSelection = surfaceSelection, .thicknessProbe = thicknessProbe,
+      .surfaceSelection = surfaceSelection, .thicknessProbe = thicknessProbe, .componentAlignmentPick = alignmentPick,
   };
   const auto commitCandidate = [&] {
+    if (alignmentPick) {
+      captureComponentAlignmentPick();
+      return;
+    }
     if (thicknessProbe) {
       const auto& pick = measurementCursorState_->sourcePick;
       if (pick && (!pick->bim || bimObjectVisibleByLayer(pick->index))) {
@@ -6326,7 +6660,7 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
         auto preview = probeThicknessAtFace(pick->bim, pick->index, pick->surface.firstIndex,
             pick->surface.barycentric, controls.directionMode, controls.worldDirection, gui.measurementDeclaredScale());
         if (measurementThickness_)
-          measurementThickness_->preview = std::pair{pick->bim, measurementThicknessRevision(pick->bim)};
+          measurementThickness_->preview = std::pair{pick->bim, measurementPlacementRevision(pick->bim)};
         gui.setMeasurementThicknessPreview(std::move(preview));
       } else {
         if (measurementThickness_) measurementThickness_->preview.reset();
@@ -6498,7 +6832,7 @@ void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY,
       candidate = std::move(result);
     }
   }
-  gui.updateMeasurementCandidate(std::move(candidate));
+  if (!alignmentPick) gui.updateMeasurementCandidate(std::move(candidate));
   if (commit) commitCandidate();
 }
 
@@ -11541,6 +11875,7 @@ void RendererFrontend::presentSceneControls() {
   }
 
   processReviewProjectUi();
+  processComponentAlignmentUi();
 
   if (auto requested = subs_.guiManager->consumeRenderEngineChange()) {
     requestRenderTechnique(*requested);
@@ -11590,6 +11925,7 @@ void RendererFrontend::presentSceneControls() {
       [this](container::ui::ViewportTool tool) {
         interactionController_.setTool(tool);
         if (tool != container::ui::ViewportTool::Measure) {
+          if (componentAlignmentPicking()) stopComponentAlignmentPick(false);
           cancelMeasurementRegion();
           interactionController_.stopMeasurementRegionGesture();
           if (measurementCursorState_) clearMeasurementCandidate();
@@ -11666,7 +12002,7 @@ void RendererFrontend::presentSceneControls() {
   measurementRegionExtent_ = glm::ivec2(framebuffer.width, framebuffer.height);
   measurementRegionViewport_ = subs_.guiManager->measurementRegionFramebufferBounds(
       workspace.center, glm::dvec2(measurementRegionExtent_));
-  if (subs_.guiManager->measurementSelectsSurfaces())
+  if (!componentAlignmentPicking() && subs_.guiManager->measurementSelectsSurfaces())
     refreshSurfaceSelectionPresentation();
   subs_.guiManager->drawMeasurementsWindow(workspace.center, measurementTool);
   if (const auto action = subs_.guiManager->consumeSurfaceSelectionAction()) {
@@ -11674,14 +12010,15 @@ void RendererFrontend::presentSceneControls() {
     refreshSurfaceSelectionPresentation();
   }
   processSurfaceMeasurementAnnotation();
-  if (surfaceSelection_ && subs_.guiManager->measurementSelectsSurfaces()) {
+  if (!componentAlignmentPicking() && surfaceSelection_ && subs_.guiManager->measurementSelectsSurfaces()) {
     const auto& selection = *surfaceSelection_;
     subs_.guiManager->drawSurfaceSelectionOverlay(workspace.center, measurementViewProjection, measurementTool,
         selection.triangles, selection.boundaryEdges, selection.nonManifoldEdges, selection.hover,
         selection.volumeOffendingEdges);
-  } else {
+  } else if (!componentAlignmentPicking()) {
     subs_.guiManager->drawMeasurementOverlay(workspace.center, measurementViewProjection, measurementTool);
   }
+  subs_.guiManager->drawComponentAlignmentOverlay(workspace.center, measurementViewProjection);
   subs_.guiManager->drawMeasurementAnnotationsOverlay(workspace.center, measurementViewProjection);
   const auto regionPath = surfaceSelection_ && surfaceSelection_->regionDrag
       ? std::span<const glm::dvec2>(surfaceSelection_->regionDrag->path) : std::span<const glm::dvec2>{};

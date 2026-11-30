@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -95,7 +96,8 @@ public:
   }
 
   bool setTransform(NodeIndex node, const glm::mat4 &transform,
-                    std::optional<MergeId> mergeId = std::nullopt) {
+                    std::optional<MergeId> mergeId = std::nullopt,
+                    std::string_view label = "Transform") {
     sync();
     const auto *current = graph_.getNode(node);
     if (!current || current->retired || current->localTransform == transform || !finite(transform))
@@ -104,7 +106,7 @@ public:
     const auto* start = transformGestureStart(node, mergeId);
     const glm::mat4 before = start ? *start : current->localTransform;
     EditHistory::Command command{
-        "Transform",
+        std::string(label),
         [this, node, incarnation, before] { return applyTransform(node, incarnation, before); },
         [this, node, incarnation, transform] { return applyTransform(node, incarnation, transform); }};
     if (!command.redo())
@@ -118,6 +120,23 @@ public:
     }
     changed();
     return true;
+  }
+
+  // Evaluate current locals without publishing changes or relying on world
+  // matrices cached before the previous edit.
+  [[nodiscard]] static std::optional<glm::mat4> evaluateWorldTransform(const scene::SceneGraph& graph, NodeIndex node) {
+    std::vector<NodeIndex> ancestry;
+    while (node != scene::SceneGraph::kInvalidNode) {
+      const auto *current = graph.getNode(node);
+      if (!current || current->retired || ancestry.size() == graph.nodeCount())
+        return std::nullopt;
+      ancestry.push_back(node);
+      node = current->parent;
+    }
+    glm::mat4 world(1.0f);
+    for (auto ancestor = ancestry.rbegin(); ancestor != ancestry.rend(); ++ancestor)
+      world *= graph.getNode(*ancestor)->localTransform;
+    return finite(world) ? std::optional<glm::mat4>(world) : std::nullopt;
   }
 
   // A live preview publishes normally while leaving the journal untouched.
@@ -167,9 +186,8 @@ public:
       return false;
     const Placement before{parentOf(*current), current->localTransform,
                            *graph_.siblingIndex(node)};
-    const auto world = worldTransform(node);
-    const auto parentWorld = parent ? worldTransform(*parent)
-                                    : std::optional<glm::mat4>(glm::mat4(1.0f));
+    const auto world = evaluateWorldTransform(graph_, node);
+    const auto parentWorld = evaluateWorldTransform(graph_, parent.value_or(scene::SceneGraph::kInvalidNode));
     if (!world || !parentWorld || !invertible(*parentWorld))
       return false;
     const Placement after{parent, glm::inverse(*parentWorld) * *world,
@@ -341,24 +359,6 @@ private:
                             maxColumnLength * 64.0f;
     return maxColumnLength > 0.0f && std::isfinite(determinant) &&
            std::abs(determinant) > threshold;
-  }
-
-  // Evaluate from local ancestry, including stale world caches, without
-  // mutating even cached graph state before a validation callback can reject.
-  std::optional<glm::mat4> worldTransform(NodeIndex node) const {
-    std::vector<NodeIndex> ancestry;
-    while (node != scene::SceneGraph::kInvalidNode) {
-      const auto *current = graph_.getNode(node);
-      if (!current || current->retired || ancestry.size() == graph_.nodeCount())
-        return std::nullopt;
-      ancestry.push_back(node);
-      node = current->parent;
-    }
-    glm::mat4 world(1.0f);
-    for (auto ancestor = ancestry.rbegin(); ancestor != ancestry.rend();
-         ++ancestor)
-      world *= graph_.getNode(*ancestor)->localTransform;
-    return finite(world) ? std::optional<glm::mat4>(world) : std::nullopt;
   }
 
   [[nodiscard]] bool matchesNode(NodeIndex node, std::uint64_t incarnation) const noexcept {

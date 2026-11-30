@@ -98,6 +98,7 @@ add_library(VulkanSceneRenderer_scene
     SceneManagerSourceResources.cpp
     ../renderer/bim/BimMetadata.cpp
     SceneGraph.cpp
+    ../scene/GeometryAlignment.cpp
     MaterialBindingAuthoring.cpp
     MaterialTailReferences.cpp
     ResourceLifecycle.cpp
@@ -149,6 +150,7 @@ add_library(VulkanSceneRenderer_ui
     BimElementSearchCache.cpp
     DisplayGradePreset.cpp
     GuiManager.cpp
+    GuiManagerAlignment.cpp
     GuiManagerInspection.cpp
     GuiManagerModelBrowser.cpp
     GuiManagerRendererDiagnosticsLogs.cpp

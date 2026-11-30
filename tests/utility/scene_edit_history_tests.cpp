@@ -1,4 +1,5 @@
 #include "Container/utility/SceneEditHistory.h"
+#include "Container/utility/SceneAlignmentEdit.h"
 
 #include <gtest/gtest.h>
 
@@ -58,6 +59,106 @@ TEST(SceneEditHistory, NoOpAndInvalidEditsDoNotCreateHistoryOrNotify) {
   EXPECT_EQ(graph.revision(), revision);
   EXPECT_EQ(notifications, 0);
   EXPECT_EQ(history.size(), 0u);
+}
+
+TEST(SceneEditHistory, AssemblyAlignmentPreservesSignedScaleAndOnlyJournalsTheMovingOccurrence) {
+  using namespace container::scene;
+  SceneGraph graph;
+  const auto parentPose = translated(1.25f, -2.0f, .5f) *
+      glm::rotate(glm::mat4(1.0f), glm::radians(30.0f), glm::vec3{0, 0, 1});
+  const auto parent = graph.createNode(parentPose, 0);
+  const auto local = glm::scale(translated(.1f, .3f, -.4f) *
+      glm::rotate(glm::mat4(1.0f), glm::radians(11.0f), glm::vec3{0, 1, 0}), glm::vec3{2, -.5f, 1.25f});
+  const auto moving = graph.createNode(local, 1, true, 7, "Moving bracket");
+  const auto sibling = graph.createNode(translated(2.0f), 1, true, 7, "Shared-mesh sibling");
+  ASSERT_TRUE(graph.setParent(moving, parent));
+  ASSERT_TRUE(graph.setParent(sibling, parent));
+  graph.updateWorldTransforms();
+  const auto originalWorld = graph.getNode(moving)->worldTransform;
+  const auto siblingBefore = *graph.getNode(sibling);
+  const glm::dvec3 sampleInLocal(.025, .06, -.02);
+  const glm::dvec3 movingAnchor(glm::dmat4(originalWorld) * glm::dvec4(sampleInLocal, 1));
+  const glm::dmat3 rotation(glm::rotate(glm::dmat4(1.0), glm::radians(34.0), glm::dvec3{1, 0, 0}));
+  const glm::dvec3 sourceNormal = glm::normalize(glm::cross(glm::dvec3(originalWorld[0]), glm::dvec3(originalWorld[1])));
+  const glm::dvec3 targetNormal = rotation * sourceNormal;
+  const glm::dvec3 fixedAnchor(.9, -2.4, .13);
+  const GeometryAlignmentResult alignment{.rotation = rotation, .movingAnchor = movingAnchor,
+      .targetAnchor = fixedAnchor + .005 * targetNormal, .fixedAxis = targetNormal};
+
+  int publications = 0;
+  History history(graph, {{}, {}, [&] { ++publications; }});
+  const auto revision = graph.revision();
+  std::string reason;
+  const auto parentWorld = History::evaluateWorldTransform(graph, parent);
+  ASSERT_TRUE(parentWorld);
+  const auto preview = SceneAlignmentLocalTransform(local, *parentWorld, alignment, reason);
+  ASSERT_TRUE(preview) << reason;
+  EXPECT_EQ(graph.revision(), revision); // Preview discarded without editing the graph or history.
+  EXPECT_EQ(history.size(), 0u);
+  EXPECT_EQ(graph.getNode(moving)->localTransform, local);
+  EXPECT_LT(glm::determinant(glm::dmat3(*preview)), 0.0);
+  const glm::dmat3 parentBasis(parentPose);
+  const auto localRotation = glm::inverse(parentBasis) * rotation * parentBasis;
+  for (int axis = 0; axis < 3; ++axis) {
+    EXPECT_NEAR(glm::length(glm::vec3((*preview)[axis])), glm::length(glm::vec3(local[axis])), 1e-6);
+    EXPECT_LT(glm::length(glm::dvec3((*preview)[axis]) - localRotation * glm::dvec3(local[axis])), 1e-6);
+  }
+
+  ASSERT_TRUE(history.setTransform(moving, *preview, std::nullopt, "Align assembly"));
+  EXPECT_EQ(history.size(), 1u);
+  EXPECT_EQ(history.undoLabel(), "Align assembly");
+  const auto alignedWorld = graph.getNode(moving)->worldTransform;
+  const glm::dvec3 alignedAnchor(glm::dmat4(alignedWorld) * glm::dvec4(sampleInLocal, 1));
+  const glm::dvec3 alignedNormal = glm::normalize(glm::cross(glm::dvec3(alignedWorld[0]), glm::dvec3(alignedWorld[1])));
+  EXPECT_LT(glm::length(alignedAnchor - alignment.targetAnchor), 3e-7);
+  EXPECT_NEAR(glm::dot(alignedAnchor - fixedAnchor, targetNormal), .005, 3e-7);
+  EXPECT_NEAR(glm::dot(alignedNormal, targetNormal), 1.0, 1e-12);
+  EXPECT_EQ(*graph.getNode(sibling), siblingBefore);
+  ASSERT_TRUE(history.undo());
+  EXPECT_EQ(graph.getNode(moving)->localTransform, local);
+  EXPECT_EQ(graph.getNode(moving)->worldTransform, originalWorld);
+  ASSERT_TRUE(history.redo());
+  EXPECT_EQ(graph.getNode(moving)->localTransform, *preview);
+  EXPECT_EQ(graph.getNode(moving)->worldTransform, alignedWorld);
+  EXPECT_EQ(*graph.getNode(sibling), siblingBefore);
+  EXPECT_EQ(publications, 3);
+}
+
+TEST(SceneEditHistory, AssemblyAlignmentRejectsShearAndSingularityWithNoChanges) {
+  using namespace container::scene;
+  SceneGraph graph;
+  const auto parent = graph.createNode(glm::mat4(1.0f), 0);
+  const auto moving = graph.createNode(translated(.1f, .2f), 0);
+  ASSERT_TRUE(graph.setParent(moving, parent));
+  graph.updateWorldTransforms();
+  const auto nonuniform = glm::scale(glm::mat4(1.0f), glm::vec3(2, 1, 1));
+  graph.setLocalTransform(parent, nonuniform);
+  const auto evaluated = History::evaluateWorldTransform(graph, parent);
+  ASSERT_TRUE(evaluated);
+  EXPECT_EQ(*evaluated, nonuniform); // Reject with the current, not cached, parent.
+  const auto before = graph.revision();
+  const auto local = graph.getNode(moving)->localTransform;
+  GeometryAlignmentResult alignment{.rotation = glm::dmat3(glm::rotate(glm::dmat4(1.0), glm::radians(20.0), glm::dvec3{0, 0, 1}))};
+  std::string reason;
+  EXPECT_FALSE(SceneAlignmentLocalTransform(local, *evaluated, alignment, reason));
+  EXPECT_NE(reason.find("shear"), std::string::npos);
+  auto singular = nonuniform;
+  singular[0] = glm::vec4(0.0f);
+  EXPECT_FALSE(SceneAlignmentLocalTransform(local, singular, alignment, reason));
+  EXPECT_NE(reason.find("singular"), std::string::npos);
+  EXPECT_FALSE(SceneAlignmentLocalTransform(sheared(), glm::mat4(1.0f), alignment, reason));
+  EXPECT_NE(reason.find("shear"), std::string::npos);
+  EXPECT_EQ(graph.revision(), before);
+  EXPECT_EQ(graph.getNode(moving)->localTransform, local);
+
+  alignment.rotation = glm::dmat3(glm::rotate(glm::dmat4(1.0), glm::radians(34.0), glm::dvec3{1, 0, 0}));
+  EXPECT_TRUE(SceneAlignmentLocalTransform(local, *evaluated, alignment, reason)) << reason;
+  alignment.rotation = glm::dmat3(1.0);
+  alignment.targetAnchor = {.01, .03, -.005};
+  const auto translatedLocal = SceneAlignmentLocalTransform(local, *evaluated, alignment, reason);
+  ASSERT_TRUE(translatedLocal) << reason;
+  EXPECT_EQ(glm::mat3(*translatedLocal), glm::mat3(local));
+  EXPECT_NEAR((*translatedLocal)[3].x, local[3].x + .005, 1e-7);
 }
 
 TEST(SceneEditHistory, RenameRoundTripsImportedEmptyNameAndPreservesSourcePayload) {
