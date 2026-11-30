@@ -323,7 +323,7 @@ def verify_template(renderer, work, model, source, identities, *, scene=None):
     assert sorted(row["instanceId"] for row in rows) == list(range(1, len(identities) + 1)), rows
     assert {row["semanticId"] for row in rows} == {1}, rows
     if scene is None:
-        run_validated(renderer, work, arguments, f"existing-{name}", failure="exists")
+        run_validated(renderer, work, arguments, f"existing-{name}", failure="publishing a new destination failed")
         assert path.read_bytes() == saved, "Rejected template publication overwrote the existing mapping"
     return rows
 
