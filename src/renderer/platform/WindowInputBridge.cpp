@@ -39,6 +39,8 @@ WindowInputBridge::WindowInputBridge(GLFWwindow*                   nativeWindow,
     auto* s = static_cast<BridgeState*>(glfwGetWindowUserPointer(w));
     if (s) s->inputManager->handleWindowFocus(focused == GLFW_TRUE);
   });
+  // A window can already be unfocused before the callback is installed.
+  inputManager.handleWindowFocus(glfwGetWindowAttrib(window_, GLFW_FOCUSED) == GLFW_TRUE);
 }
 
 WindowInputBridge::~WindowInputBridge() {

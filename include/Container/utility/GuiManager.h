@@ -2137,7 +2137,9 @@ private:
   std::optional<bool> sceneControlsVisible_;
   bool rendererTelemetryVisible_{};
   bool rendererDiagnosticsFocusRequested_{};
+  RendererDiagnosticsTab rendererDiagnosticsTab_{RendererDiagnosticsTab::Overview};
   std::optional<RendererDiagnosticsTab> requestedRendererDiagnosticsTab_{};
+  std::optional<GuiRendererTelemetryView> rendererDiagnosticsPausedTiming_{};
   bool rendererDiagnosticsSaveRequested_{};
   bool rendererDiagnosticsIncludeLogWarnings_{};
   std::string rendererDiagnosticsReportDraft_{};

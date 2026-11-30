@@ -39,12 +39,15 @@ needed. Go to remains available while scrolling. Unavailable glTF scene,
 material-variant and BIM routes explain what must be loaded.
 
 **View → Renderer Diagnostics** or **Ctrl+Shift+D** opens and focuses the
-dockable debug window. **Overview** shows the current renderer and display,
+dockable debug window. Narrow docks use a section picker that keeps every
+section available. **Overview** shows the current renderer and display,
 frame timings, and any blocked passes, renderer fallbacks, or retained warnings
 and errors. Use **Blocked passes** or **Warnings and errors** to jump to the
 corresponding filtered list. **Viewport → Window and back buffer** shows the
-display, DPI, framebuffer, and last published swapchain extent. The **Report**
-menu copies frame details or saves a text report using the system file picker.
+display, DPI, framebuffer, and last published swapchain extent. In **Timing**,
+use **Pause timing** to inspect one frame and its history while rendering
+continues. **Report** copies live frame details or saves a text report using the
+system file picker.
 
 ## Review by keyboard
 

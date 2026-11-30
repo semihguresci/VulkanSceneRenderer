@@ -10,9 +10,10 @@ useful in automated smoke runs.
 Open **View → Renderer Diagnostics** or press **Ctrl+Shift+D**. Dock it alongside
 Scene Controls or drag its tab into a floating panel within the editor. Floating
 panels stay reachable when the editor gets smaller or its display scale changes.
-Each tab keeps its own scroll position.
+In a narrow dock, the section picker keeps all sections available alongside
+**Report**. The active section and its scroll position carry across resizing.
 
-The header shows the current renderer and viewport display, plus the CPU time,
+**Overview** shows the current renderer and viewport display, plus the CPU time,
 known GPU time, and active pass count from the latest completed frame. Open
 **Report** to copy that frame to the clipboard or save a local text report.
 **Save diagnostics report…** captures the frame when you open the dialog.
@@ -30,7 +31,10 @@ before sharing the report.
   device API version, build revision, and the application's validation status.
 - **Timing** shows frame history, CPU phases, GPU timing availability, profiler
   status, swapchain and synchronization details, culling, workload and GPU
-  hardware sensors.
+  hardware sensors. Use **Pause timing** to hold the current frame data and
+  history for inspection while rendering continues. **Resume live** returns to
+  the latest data. Hardware sensors, logs and frame reports continue to use
+  current data.
 - **Passes** filters by name and status. Select a row to find the full pass name,
   execution reason, CPU record time, and any GPU result. Optional passes can be
   toggled here. A blocked pass keeps its requested setting and can resume when
@@ -41,11 +45,13 @@ before sharing the report.
 - **Logs** retains recent Renderer and Vulkan messages in memory, including
   validation warnings and errors when validation is enabled. Search by source or
   message, filter by severity and source, and group consecutive identical
-  messages. In a narrow panel, open **Filters** to change these settings.
-  Select a row for the full message and its timestamps. Scrolling or
-  selecting an entry pauses **Follow latest**. **Jump to latest** takes you to
-  the latest matching message. **Copy filtered** keeps each matching occurrence.
-  The history holds up to 384 messages from the current run.
+  messages. In a narrow panel, open **Filters** to change these settings. In a
+  short dock, **Options** also contains follow, jump and copy controls so the
+  list has more room. Select a row for the full message and timestamps. Short
+  docks open the message in a popup. Scrolling or selecting an entry pauses
+  **Follow latest**. **Jump to latest** takes you to the most recent match.
+  **Copy filtered** keeps each matching occurrence. The history holds up to 384
+  messages from the current run.
 
 ## Code Ownership
 
