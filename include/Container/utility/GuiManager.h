@@ -2612,7 +2612,7 @@ private:
   GuiRendererTelemetryView rendererTelemetry_{};
   GuiRendererDiagnosticsSession rendererDiagnosticsSession_{};
   struct RendererWindowObservation {
-    std::string mode, monitor, contentScale, uiScale;
+    std::string mode, visibility, monitor, contentScale, uiScale;
     const void *monitorIdentity{};
   };
   struct RendererSwapchainObservation {
