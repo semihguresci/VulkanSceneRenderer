@@ -14,6 +14,7 @@ namespace container::robotics {
 
 inline constexpr size_t kCameraPlacementMaxCandidates = 32;
 inline constexpr size_t kCameraPlacementMaxTargets = 512;
+inline constexpr size_t kCameraPlacementMaxTargetTriangles = 500'000;
 
 struct CameraPlacementCandidate {
   std::string name;

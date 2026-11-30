@@ -57,7 +57,9 @@ Select a candidate and use **Export camera spec** to write a
 `container.sensor-camera` file. The export uses the evaluated framebuffer
 calibration when available and can be passed directly to `--sensor-camera`.
 Use the same asset, scene, import scale, variant, and label sidecar for a
-matching capture. `--sensor-output` takes a new directory.
+matching capture. If you edit the geometry or materials, save the updated
+asset and refresh its label map before capturing it from the CLI.
+`--sensor-output` takes a new directory.
 
 ```powershell
 & $renderer --model assembly.gltf --sensor-camera clear-camera.json `

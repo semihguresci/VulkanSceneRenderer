@@ -3,7 +3,6 @@
 #include "Container/geometry/GltfAnimationRuntime.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
-#include "Container/renderer/bim/MeasurementSurfaceTopology.h"
 #include "Container/renderer/core/SceneDataCapture.h"
 #include "Container/renderer/scene/CameraController.h"
 #include "Container/renderer/scene/SceneController.h"
@@ -101,14 +100,19 @@ ui::CameraPlacementUiResult placementResult(uint32_t id, const CameraTargetVisib
 } // namespace
 
 struct RendererFrontend::CameraPlacementState {
+  struct TargetGeometry {
+    struct Draw { uint32_t node, triangleCount; };
+    std::vector<Draw> draws;
+    size_t triangleCount{};
+    glm::vec3 minimum, maximum;
+  };
   robotics::CameraPlacementRecipe recipe;
   std::optional<robotics::GltfSensorLabelMap> labels;
   ui::CameraPlacementUiState panel;
   std::vector<std::optional<CameraPlacementCandidate>> evaluated;
   std::vector<uint32_t> objectInstances;
-  std::unordered_map<uint32_t, uint32_t> targetOccurrences;
-  std::unordered_map<uint32_t, std::pair<glm::vec3, glm::vec3>> targetBounds;
-  uint64_t graphIdentity{}, graphRevision{}, objectRevision{};
+  std::unordered_map<uint32_t, TargetGeometry> targetGeometry;
+  uint64_t graphIdentity{}, graphRevision{}, objectRevision{}, materialRevision{};
   uint64_t generation{};
   VkExtent2D extent{};
   bool labelsMatch{};
@@ -143,7 +147,11 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
   if (!subs_.guiManager->cameraPlacementVisible()) {
     if (cameraPlacement_ && (cameraPlacement_->panel.busy || cameraPlacementViewActive())) {
       clearCameraPlacementView();
-      cameraPlacement_->clearResults();
+      if (cameraPlacement_->panel.busy) {
+        ++cameraPlacement_->generation;
+        cameraPlacement_->panel.busy = false;
+        cameraPlacement_->status("Camera evaluation cancelled");
+      }
     }
     return;
   }
@@ -163,18 +171,23 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
           subs_.cameraController && !subs_.cameraController->isOrthographic() && subs_.cameraController->camera());
   panel.authoredCameras.clear();
   if (directGltf) {
-    for (const auto& camera : subs_.guiManager->gltfAnimationControls().cameras)
-      panel.authoredCameras.push_back({camera.sourceNode, camera.name});
+    const auto& source = scene.animationSource();
+    for (const auto& camera : subs_.guiManager->gltfAnimationControls().cameras) {
+      if (camera.sourceNode >= source.nodes.size()) continue;
+      const auto index = source.nodes[camera.sourceNode].camera;
+      if (index >= 0 && size_t(index) < source.cameras.size() && source.cameras[index].type == "perspective")
+        panel.authoredCameras.push_back({camera.sourceNode, camera.name});
+    }
   }
 
   const auto publishBindings = [&] {
     state.graphIdentity = sceneGraph_.identity();
     state.graphRevision = sceneGraph_.revision();
     state.objectRevision = controller.objectDataRevision();
+    state.materialRevision = scene.materialRevision();
     state.labelsMatch = false;
     state.objectInstances.clear();
-    state.targetOccurrences.clear();
-    state.targetBounds.clear();
+    state.targetGeometry.clear();
     if (!state.labels || !directGltf)
       return;
     robotics::validateGltfSensorLabelsSource(*state.labels, cameraGltfSource(), scene.importScale(),
@@ -188,17 +201,21 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
       state.objectInstances[index] = label->instanceId;
       if (std::ranges::binary_search(state.recipe.targetInstanceIds, label->instanceId)) {
         const auto node = controller.canonicalNodeIndexForObject(static_cast<uint32_t>(index));
-        const auto occurrence = controller.measurementSurfaceOccurrenceForNode(node);
-        state.targetOccurrences.try_emplace(label->instanceId, occurrence);
+        const auto primitive = sceneGraph_.getNode(node)->primitiveIndex;
+        const auto& ranges = scene.primitiveRanges();
+        const auto triangleCount = primitive < ranges.size() ? ranges[primitive].indexCount / 3u : 0u;
         const auto sphere = controller.objectData()[index].boundingSphere;
         const glm::vec3 center{sphere};
         const glm::vec3 radius{std::max(0.0f, sphere.w)};
         const auto minimum = center - radius;
         const auto maximum = center + radius;
-        auto [bound, inserted] = state.targetBounds.try_emplace(label->instanceId, minimum, maximum);
+        auto [target, inserted] = state.targetGeometry.try_emplace(label->instanceId,
+            CameraPlacementState::TargetGeometry{.minimum = minimum, .maximum = maximum});
+        target->second.draws.push_back({node, triangleCount});
+        target->second.triangleCount += triangleCount;
         if (!inserted) {
-          bound->second.first = glm::min(bound->second.first, minimum);
-          bound->second.second = glm::max(bound->second.second, maximum);
+          target->second.minimum = glm::min(target->second.minimum, minimum);
+          target->second.maximum = glm::max(target->second.maximum, maximum);
         }
       }
     }
@@ -206,7 +223,7 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
   };
 
   if (state.graphIdentity != sceneGraph_.identity() || state.graphRevision != sceneGraph_.revision() ||
-      state.objectRevision != controller.objectDataRevision()) {
+      state.objectRevision != controller.objectDataRevision() || state.materialRevision != scene.materialRevision()) {
     if (panel.busy) clearCameraPlacementView();
     state.clearResults();
     try {
@@ -221,7 +238,8 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
       state.status("Framebuffer resized. Evaluate the cameras on the new pixel grid.");
     state.clearResults();
   }
-  panel.canEvaluate = directGltf && state.labelsMatch && !state.recipe.targetInstanceIds.empty();
+  panel.canEvaluate = directGltf && state.labelsMatch && !state.recipe.targetInstanceIds.empty() &&
+      panel.activeCandidate && *panel.activeCandidate < state.recipe.candidates.size();
 
   const auto activeCandidate = [&]() -> const CameraPlacementCandidate& {
     if (!panel.activeCandidate)
@@ -286,12 +304,12 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
   };
 
   const auto evaluate = [&] {
+    auto candidate = effectiveCandidate();
     if (!panel.canEvaluate)
       throw std::runtime_error("Load the matching labels and select at least one target");
     refreshSceneObjectData();
     publishBindings();
     const auto candidateIndex = panel.activeCandidate.value();
-    auto candidate = effectiveCandidate();
 
     const auto targetIds = state.recipe.targetInstanceIds;
     std::unordered_map<uint32_t, uint32_t> targetIndices;
@@ -305,12 +323,14 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
     const auto identity = state.graphIdentity;
     const auto revision = state.graphRevision;
     const auto objects = state.objectRevision;
+    const auto materials = state.materialRevision;
     const auto generation = ++state.generation;
     const auto settings = candidate.settings;
     const auto frame = candidate.frame;
     requestCameraPlacementReadback(settings, frame,
         [this, weak = std::weak_ptr<CameraPlacementState>(cameraPlacement_), generation, candidateIndex,
-         identity, revision, objects, candidate = std::move(candidate), targetIds, slotTargets = std::move(slotTargets)](
+         identity, revision, objects, materials, candidate = std::move(candidate), targetIds,
+         slotTargets = std::move(slotTargets)](
             std::span<const SceneDataCapturePixel> pixels, std::string_view error) {
       const auto review = weak.lock();
       if (!review || review->generation != generation) return;
@@ -320,7 +340,7 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
         return;
       }
       if (sceneGraph_.identity() != identity || sceneGraph_.revision() != revision ||
-          subs_.sceneController->objectDataRevision() != objects) {
+          subs_.sceneController->objectDataRevision() != objects || subs_.sceneManager->materialRevision() != materials) {
         review->status("Scene changed during camera evaluation. Evaluate the camera again.", true);
         return;
       }
@@ -338,15 +358,24 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
         const auto toRep103 = robotics::rendererToRosTransform(1.0);
         for (size_t index = 0; index < targetIds.size(); ++index) {
           std::vector<PlacementTriangle> triangles;
-          const auto occurrence = review->targetOccurrences.find(targetIds[index]);
-          if (visible[index] == 0 && occurrence != review->targetOccurrences.end()) {
-            for (const auto& face : subs_.sceneController->measurementSurfaceTriangles(occurrence->second)) {
-              if (!sceneGraph_.isNodeEffectivelyVisible(face.rawDrawIndex)) continue;
-              PlacementTriangle triangle;
-              for (size_t corner = 0; corner < 3; ++corner)
-                triangle[corner] = glm::dvec3(toRep103 * glm::dvec4(face.worldPositions[corner], 1.0));
-              triangles.push_back(triangle);
+          const auto geometry = review->targetGeometry.find(targetIds[index]);
+          if (visible[index] == 0 && geometry != review->targetGeometry.end()) {
+            if (geometry->second.triangleCount > robotics::kCameraPlacementMaxTargetTriangles) {
+              rows.push_back(placementResult(targetIds[index], {.analysisLimited = true}));
+              continue;
             }
+            triangles.reserve(geometry->second.triangleCount);
+            for (const auto& draw : geometry->second.draws) {
+              for (uint32_t ordinal = 0; ordinal < draw.triangleCount; ++ordinal) {
+                const auto face = subs_.sceneController->measurementSourceFace(draw.node, ordinal);
+                if (!face) continue;
+                PlacementTriangle triangle;
+                for (size_t corner = 0; corner < 3; ++corner)
+                  triangle[corner] = glm::dvec3(toRep103 * glm::dvec4(face->worldPositions[corner], 1.0));
+                triangles.push_back(triangle);
+              }
+            }
+            if (triangles.size() != geometry->second.triangleCount) triangles.clear();
           }
           const auto evidence = robotics::analyzeCameraTargetVisibility(candidate, triangles, depth, visible[index]);
           rows.push_back(placementResult(targetIds[index], evidence));
@@ -404,7 +433,8 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
             if (!camera || camera->orthographic)
               throw std::runtime_error("Select an active perspective glTF camera");
             const auto& node = source.nodes.at(action->sourceNode);
-            candidate = placementFromCamera(node.name.empty() ? "Authored camera" : node.name, extent,
+            const auto name = node.name.empty() || node.name.size() > 250 ? "Authored camera" : node.name;
+            candidate = placementFromCamera(name, extent,
                 camera->view, camera->projection, camera->nearPlane, camera->farPlane);
           } else {
             if (!panel.canAddViewport)
@@ -490,6 +520,7 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
   auto* viewport = ImGui::GetMainViewport();
   if (!viewport || viewport->Size.x <= 0 || viewport->Size.y <= 0) return;
   const glm::dvec2 pixels(viewport->Size.x, viewport->Size.y);
+  refreshCameraData();
   const glm::dmat4 viewProjection(buffers_.cameraData.unjitteredViewProj);
   const auto fromRep103 = glm::inverse(robotics::rendererToRosTransform(1.0));
   const auto screen = [&](glm::dvec2 point) {
@@ -503,8 +534,9 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
       draw->AddLine(screen((*segment)[0].screenPixels), screen((*segment)[1].screenPixels), shade, thickness);
   };
   constexpr auto selectionColor = IM_COL32(250, 188, 104, 235);
-  for (const auto& [id, bounds] : state.targetBounds) {
-    const auto& [minimum, maximum] = bounds;
+  for (const auto& [id, geometry] : state.targetGeometry) {
+    const auto& minimum = geometry.minimum;
+    const auto& maximum = geometry.maximum;
     for (uint32_t index = 0; index < 8; ++index) {
       const auto corner = [&](uint32_t mask) {
         return glm::dvec3(mask & 1 ? maximum.x : minimum.x, mask & 2 ? maximum.y : minimum.y,

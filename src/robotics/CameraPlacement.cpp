@@ -22,7 +22,6 @@ namespace {
 
 using Json = nlohmann::json;
 constexpr size_t kMaxRecipeBytes = 1024 * 1024;
-constexpr size_t kMaxTargetTriangles = 500'000;
 constexpr uint64_t kMaxPixelTests = 24'000'000;
 constexpr uint64_t kMinOcclusionSamples = 4;
 // Vulkan guarantees at least four subpixel bits. Keep every pixel centre
@@ -293,7 +292,7 @@ CameraTargetVisibilityResult analyzeCameraTargetVisibility(
     return result;
   }
   if (triangles.empty()) return result;
-  if (triangles.size() > kMaxTargetTriangles) {
+  if (triangles.size() > kCameraPlacementMaxTargetTriangles) {
     result.analysisLimited = true;
     return result;
   }
