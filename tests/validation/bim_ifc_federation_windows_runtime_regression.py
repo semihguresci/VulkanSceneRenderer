@@ -108,6 +108,9 @@ REQUEST = r'''
           if (action == "undo-survey") return Command::UndoSurvey;
           if (action == "redo-survey") return Command::RedoSurvey;
           if (action == "remove-survey") return Command::RemoveSurvey;
+          if (action == "analyze-survey-deviation") return Command::AnalyzeSurveyDeviation;
+          if (action == "survey-deviation-display") return Command::SetSurveyDeviationDisplay;
+          if (action == "export-survey-deviation") return Command::ExportSurveyDeviation;
           throw std::runtime_error("Unknown IFC federation probe action");
         };
         request = ui::IfcSourcesRequest{
@@ -212,8 +215,25 @@ REQUEST = r'''
                   .checkOnly = landmark.at("checkOnly").get<bool>()});
             }
           }
-        } else if (request->command == Command::LocateSurveySample) {
-          request->surveySampleIndex = data.at("surveySampleIndex").get<uint32_t>();
+        } else if (request->command == Command::AnalyzeSurveyDeviation ||
+                   request->command == Command::SetSurveyDeviationDisplay) {
+          const auto display = data.value("deviationDisplay", "original");
+          if (display != "original" && display != "tolerance" && display != "coverage")
+            throw std::runtime_error("Unknown survey deviation replay display");
+          request->surveyDeviationDisplay = display == "coverage" ? ui::SurveyDeviationDisplay::Coverage :
+              display == "tolerance" ? ui::SurveyDeviationDisplay::Tolerance : ui::SurveyDeviationDisplay::Original;
+          request->surveyDeviationOccurrence = data.value("deviationOccurrence", std::string{});
+          if (request->command == Command::AnalyzeSurveyDeviation) {
+            const auto& settings = data.at("deviationSettings");
+            request->surveyDeviationSettings = util::SurveyDeviationSettings{
+                .toleranceMetres = settings.at("toleranceMetres").get<double>(),
+                .coverageRadiusMetres = settings.at("coverageRadiusMetres").get<double>(),
+                .searchRadiusMetres = settings.at("searchRadiusMetres").get<double>(),
+                .ambiguityMetres = settings.at("ambiguityMetres").get<double>()};
+          }
+        } else if (request->command == Command::LocateSurveySample || request->command == Command::ExportSurveyDeviation) {
+          request->surveySampleIndex = data.value("surveySampleIndex", uint32_t{});
+          request->surveyDeviationPair = data.value("surveyDeviationPair", false);
         }
       }
     } catch (const std::exception& failure) {
@@ -257,13 +277,14 @@ OBSERVATION = r'''
           terrainObjects.push_back(std::move(row));
           continue;
         }
-        if (metadata->sourceId == "survey:measured-points") {
+        if (metadata->sourceId == "survey:measured-points" || metadata->sourceId == "survey:deviation-points" ||
+            metadata->sourceId == "survey:coverage-probes") {
           std::vector<DrawCommand> draws;
           manager.collectNativePointDrawCommandsForObject(object, draws);
           size_t points = 0;
           for (const auto& draw : draws) points += size_t(draw.indexCount) * draw.instanceCount;
           const auto origin = manager.objectData()[object].model[3];
-          surveyObjects.push_back({{"index", object}, {"sourceId", "survey:measured-points"},
+          surveyObjects.push_back({{"index", object}, {"sourceId", std::string(metadata->sourceId)},
               {"visible", bimObjectVisibleByLayer(object) && manager.objectMatchesFilter(object, filter)},
               {"nativeDraws", draws.size()}, {"nativePoints", points}, {"origin", {origin.x, origin.y, origin.z}}});
           continue;
@@ -411,7 +432,7 @@ OBSERVATION = r'''
         {"bindingValid", survey.bindingValid}, {"bindingDiagnostic", survey.bindingDiagnostic},
         {"canUndo", survey.canUndo}, {"canRedo", survey.canRedo}, {"displayedSamples", survey.displayedSamples},
         {"sampleCount", survey.cloud ? survey.cloud->samples.size() : 0}, {"registration", nullptr}, {"fit", nullptr},
-        {"samples", Json::array()}};
+        {"samples", Json::array()}, {"deviation", nullptr}};
     if (survey.registration) {
       const auto& registration = *survey.registration;
       const auto& target = registration.target;
@@ -453,6 +474,35 @@ OBSERVATION = r'''
       surveyStatus["fit"] = {{"residuals", residuals}, {"maximumMetres", fit.maximumMetres},
           {"fitRmsMetres", fit.fitRmsMetres ? Json(*fit.fitRmsMetres) : Json(nullptr)},
           {"checkRmsMetres", fit.checkRmsMetres ? Json(*fit.checkRmsMetres) : Json(nullptr)}};
+    }
+    if (survey.deviation) {
+      const auto& deviation = *survey.deviation;
+      Json elements = Json::array(), samples = Json::array();
+      for (const auto& row : deviation.elements) {
+        elements.push_back({{"id", row.occurrence.id}, {"name", row.occurrence.name}, {"globalId", row.occurrence.globalId},
+            {"samples", row.sampleCount}, {"outside", row.aboveToleranceCount}, {"ambiguous", row.ambiguousCount},
+            {"median", row.medianMetres ? Json(*row.medianMetres) : Json(nullptr)},
+            {"p95", row.p95Metres ? Json(*row.p95Metres) : Json(nullptr)},
+            {"maximum", row.maximumMetres ? Json(*row.maximumMetres) : Json(nullptr)},
+            {"observedProbes", row.observedProbeCount}, {"totalProbes", row.probeCount}});
+      }
+      const auto match = [&](const auto& hit) -> Json {
+        if (!hit) return nullptr;
+        return {{"id", deviation.elements.at(hit->occurrenceIndex).occurrence.id},
+                {"design", hit->surfaceMetres}, {"distance", hit->distanceMetres}};
+      };
+      for (const auto index : observedSurveySamples) {
+        if (index >= deviation.samples.size()) continue;
+        const auto& row = deviation.samples[index];
+        samples.push_back({{"index", index}, {"measured", row.projectMetres}, {"match", match(row.match)},
+                           {"competitor", match(row.competingMatch)}});
+      }
+      surveyStatus["deviation"] = {{"elements", std::move(elements)}, {"samples", std::move(samples)},
+          {"tolerance", deviation.settings.toleranceMetres}, {"matched", deviation.matchedSampleCount},
+          {"ambiguous", deviation.ambiguousSampleCount}, {"unmatched", deviation.unmatchedSampleCount},
+          {"displayedPoints", survey.deviationDisplayedPoints}, {"probeCount", deviation.coverage.size()},
+          {"occurrence", survey.deviationOccurrence}, {"elapsedMilliseconds", deviation.elapsedMilliseconds},
+          {"estimatedPeakBytes", deviation.estimatedPeakBytes}};
     }
     const auto extent = svc_.swapChainManager.extent();
     Json response{{"action", action}, {"error", probeError}, {"build", rendererBuildMetadata()},
@@ -523,6 +573,20 @@ def point(actual, expected, tolerance=1e-4):
     assert len(actual) == len(expected) == 3, (actual, expected)
     assert all(math.isclose(value, target, rel_tol=0.0, abs_tol=tolerance)
                for value, target in zip(actual, expected, strict=True)), (actual, expected)
+
+
+def wait_for_png(editor, path):
+    def complete():
+        try:
+            with path.open('rb') as image:
+                image.seek(-8, os.SEEK_END)
+                return image.read() == b'IEND\xaeB\x60\x82'
+        except OSError:
+            # On Windows the capture writer may still hold an exclusive handle.
+            return False
+
+    editor.wait(path.name, complete)
+    return path
 
 
 def fingerprint(path):
@@ -1597,8 +1661,7 @@ def exercise_survey(probe, work, expected_revision):
             editor.command('snapshot')
             screenshot = work / name
             editor.command('screenshot', path=str(screenshot))
-            editor.wait(name, lambda: screenshot.is_file() and screenshot.read_bytes().endswith(b'IEND\xaeB\x60\x82'))
-            return screenshot
+            return wait_for_png(editor, screenshot)
 
         screenshot = capture_survey_view('registered-ifc-survey-points.png')
 
@@ -1689,6 +1752,185 @@ def exercise_survey(probe, work, expected_revision):
           'reopen with independent stale IFC and XYZ rejection.', flush=True)
 
 
+def write_deviation_walls(path):
+    # An independent analytic fixture, with IFC millimetres and planar bodies.
+    lines = [
+        'ISO-10303-21;', 'HEADER;', "FILE_DESCRIPTION(('Survey comparison walls'),'2;1');",
+        "FILE_NAME('deviation-walls.ifc','2026-11-30T00:00:00',('Container'),('Container'),'Container','Container','');",
+        "FILE_SCHEMA(('IFC4'));", 'ENDSEC;', 'DATA;', '#1=IFCSIUNIT(*,.LENGTHUNIT.,.MILLI.,.METRE.);',
+        '#2=IFCUNITASSIGNMENT((#1));', "#3=IFCPROJECT('0AAAAAAAAAAAAAAAAAAAAA',$,'Site',$,$,$,$,(#14),#2);",
+        '#10=IFCCARTESIANPOINT((0.,0.,0.));', '#11=IFCDIRECTION((0.,0.,1.));', '#12=IFCDIRECTION((1.,0.,0.));',
+        '#13=IFCAXIS2PLACEMENT3D(#10,#11,#12);', "#14=IFCGEOMETRICREPRESENTATIONCONTEXT($,'Model',3,1.E-5,#13,$);",
+        '#15=IFCLOCALPLACEMENT($,#13);',
+    ]
+    panels = [('Offset wall', 0, 0), ('Within tolerance', 2000, 0), ('Unscanned wall', 4000, 0),
+              ('Nearby A', 6000, 0), ('Nearby B', 6000, -40)]
+    for index, (name, x, y) in enumerate(panels):
+        step = 100 + index * 10
+        guid = f'1{"A" * 19}{index:02}'
+        lines.extend([
+            f'#{step}=IFCCARTESIANPOINTLIST3D((({x}.,{y}.,0.),({x + 1400}.,{y}.,0.),'
+            f'({x + 1400}.,{y}.,2000.),({x}.,{y}.,2000.)));',
+            f'#{step + 1}=IFCTRIANGULATEDFACESET(#{step},$,.F.,((1,2,3),(1,3,4)),$);',
+            f"#{step + 2}=IFCSHAPEREPRESENTATION(#14,'Body','Tessellation',(#{step + 1}));",
+            f'#{step + 3}=IFCPRODUCTDEFINITIONSHAPE($,$,(#{step + 2}));',
+            f"#{step + 4}=IFCWALL('{guid}',$,'{name}',$,$,#15,#{step + 3},$,.NOTDEFINED.);",
+        ])
+    path.write_text('\n'.join([*lines, 'ENDSEC;', 'END-ISO-10303-21;', '']), encoding='ascii')
+
+
+def exercise_survey_deviation(probe, work, expected_revision):
+    work.mkdir(parents=True)
+    target_path = work / 'design.ifc'
+    other_path = work / 'adjacent-source.ifc'
+    scan = work / 'measured.xyz'
+    report = work / 'reports' / 'surface-comparison.json'
+    report.parent.mkdir()
+    write_deviation_walls(target_path)
+    copyfile(target_path, other_path)
+
+    def grid(x, offset):
+        return [(x + i * 0.075, j * 0.075, offset) for j in range(1, 27) for i in range(1, 19)]
+
+    offset = grid(0, 0.020)
+    within = grid(2, 0.006)
+    outlier = (0.7, 1.0, 0.2)
+    ambiguous = (6.7, 1.0, 0.020)
+    unmatched = (9.0, 1.0, 0.0)
+    rows = [*offset, *within, outlier, ambiguous, unmatched]
+    scan.write_text(''.join(' '.join(format(value, '.17g') for value in row) + '\n' for row in rows), encoding='ascii')
+    outlier_index = len(rows) - 3
+    watched = [0, len(offset), outlier_index, outlier_index + 1, outlier_index + 2]
+    settings = {'toleranceMetres': 0.010, 'coverageRadiusMetres': 0.12,
+                'searchRadiusMetres': 0.5, 'ambiguityMetres': 0.002}
+
+    def draw(state, source_id, count):
+        item, = state['surveyObjects']
+        assert item['sourceId'] == source_id and item['nativeDraws'] > 0 and item['visible'], item
+        assert item['nativePoints'] == count and state['survey']['deviation']['displayedPoints'] == count, state
+
+    with running_editor(probe, work / 'editor', editor_settings(work), expected_revision) as editor:
+        first = wait_operation(editor, 'add', path=str(target_path), name='Design')
+        target = source(first, 'Design')
+        assert target['placed'] and target['metresPerSourceUnit'] == 0.001, target
+        other = wait_operation(editor, 'add', path=str(other_path), name='Nearby source')
+        other_key = source(other, 'Nearby source')['key']
+        wait_operation(editor, 'import-survey', path=str(scan), sourceKey=target['key'],
+                       surveyProfile={'axes': 'xyz-y-up', 'metresPerUnit': 1.0}, observedSurveySamples=watched)
+        pose = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, *rows[0], 1]
+        registered = wait_operation(editor, 'set-survey-pose', surveyTransform=pose)
+        expect_survey_rollback(editor, registered, 'analyze-survey-deviation', 'different IFC source',
+                               sourceKey=other_key, deviationDisplay='tolerance', deviationSettings=settings)
+        analyzed = wait_operation(editor, 'analyze-survey-deviation', sourceKey=target['key'],
+                                  deviationDisplay='tolerance', deviationSettings=settings)
+        result = analyzed['survey']['deviation']
+        elements = {row['name']: row for row in result['elements']}
+        shifted = elements['Offset wall']
+        inside = elements['Within tolerance']
+        unknown = elements['Unscanned wall']
+        assert len(elements) == 5 and len({row['id'] for row in elements.values()}) == 5, elements
+        assert result['matched'] == len(offset) + len(within) + 1, result
+        assert result['ambiguous'] == result['unmatched'] == 1, result
+        assert shifted['samples'] == shifted['outside'] == len(offset) + 1, shifted
+        assert inside['samples'] == len(within) and inside['outside'] == 0, inside
+        assert unknown['samples'] == unknown['observedProbes'] == 0 and unknown['totalProbes'] > 0, unknown
+        assert unknown['median'] is None and shifted['observedProbes'] > 0 and inside['observedProbes'] > 0, elements
+        # These walls have a plane at z=0 in project coordinates, independently of the engine's BVH.
+        point((shifted['median'], shifted['p95'], shifted['maximum']), (0.020, 0.020, 0.2), tolerance=2e-6)
+        point((inside['median'], inside['p95'], inside['maximum']), (0.006, 0.006, 0.006), tolerance=2e-6)
+        measured, _, isolated, tie, miss = result['samples']
+        point(measured['measured'], rows[0], tolerance=1e-10)
+        point(measured['match']['design'], (*rows[0][:2], 0.0), tolerance=2e-6)
+        assert isolated['match']['id'] == shifted['id'], isolated
+        assert {tie['match']['id'], tie['competitor']['id']} == {elements['Nearby A']['id'], elements['Nearby B']['id']}, tie
+        assert miss['match'] is None and miss['competitor'] is None, miss
+        assert result['elapsedMilliseconds'] > 0 and result['estimatedPeakBytes'] > 0, result
+        draw(analyzed, 'survey:deviation-points', len(rows))
+
+        wait_operation(editor, 'visibility', sourceKey=other_key, visible=False)
+
+        def capture(name):
+            editor.command('aim', eye=(3.7, 1, 7), yaw=90)
+            editor.command('snapshot')
+            image = work / name
+            editor.command('screenshot', path=str(image))
+            return wait_for_png(editor, image)
+
+        tolerance_image = capture('survey-tolerance.png')
+        filtered = wait_operation(editor, 'survey-deviation-display', deviationDisplay='tolerance',
+                                  deviationOccurrence=shifted['id'])
+        draw(filtered, 'survey:deviation-points', len(offset) + 1)
+        framed = editor.command('locate-survey-sample', surveySampleIndex=outlier_index, surveyDeviationPair=True)
+        assert not framed['failed'], framed
+        covered = wait_operation(editor, 'survey-deviation-display', deviationDisplay='coverage')
+        draw(covered, 'survey:coverage-probes', result['probeCount'])
+        coverage_image = capture('survey-coverage.png')
+        only_unknown = wait_operation(editor, 'survey-deviation-display', deviationDisplay='coverage',
+                                      deviationOccurrence=unknown['id'])
+        draw(only_unknown, 'survey:coverage-probes', unknown['totalProbes'])
+        unknown_image = capture('survey-coverage-unknown-wall.png')
+        hidden = wait_operation(editor, 'survey-visibility', visible=False)
+        assert hidden['survey']['deviation']['elements'] == result['elements'] and not hidden['surveyObjects'], hidden
+        baseline = capture('survey-evidence-hidden.png')
+        visible_again = wait_operation(editor, 'undo-survey')
+        assert visible_again['survey']['deviation']['elements'] == result['elements'], visible_again
+        draw(visible_again, 'survey:coverage-probes', unknown['totalProbes'])
+        hidden_again = wait_operation(editor, 'redo-survey')
+        assert hidden_again['survey']['deviation']['elements'] == result['elements'] and not hidden_again['surveyObjects'], hidden_again
+
+        from PIL import Image
+        def pixels(image):
+            values = iter(image.convert('RGB').tobytes())
+            return zip(values, values, values, strict=True)
+
+        def hues(path, base):
+            teal = orange = amber = 0
+            with Image.open(path) as layer:
+                for pixel, reference in zip(pixels(layer), pixels(base), strict=True):
+                    if max(abs(a - b) for a, b in zip(pixel, reference, strict=True)) <= 22:
+                        continue
+                    red, green, blue = pixel
+                    teal += green > red + 24 and blue > red + 24
+                    orange += red > green + 28 and green > blue + 16
+                    amber += red > blue + 30 and green > blue + 24 and red >= green
+            return teal, orange, amber
+
+        with Image.open(baseline) as base:
+            tolerance_colors = hues(tolerance_image, base)
+            coverage_colors = hues(coverage_image, base)
+            unknown_colors = hues(unknown_image, base)
+            assert tolerance_colors[0] >= 20 and tolerance_colors[1] >= 20, tolerance_colors
+            assert coverage_colors[0] >= 20 and coverage_colors[2] >= 20, coverage_colors
+            assert unknown_colors[2] >= 20 and unknown_colors[0] < unknown_colors[2] // 5, unknown_colors
+
+        wait_operation(editor, 'export-survey-deviation', path=str(report),
+                       surveySampleIndex=outlier_index, surveyDeviationPair=True)
+        saved = json.loads(report.read_bytes())
+        assert saved['format'] == 'VulkanSceneRendererSurveyDeviation' and saved['settings'] == settings, saved
+        assert saved['targetSourceKey'] == target['key'] and saved['distanceConvention'] == 'unsigned-project-metres', saved
+        registration = saved['registration']
+        assert registration['surveyFingerprint'] == fingerprint(scan), registration
+        assert registration['target']['fingerprint'] == fingerprint(target_path), registration
+        for relative, original in ((registration['surveyPath'], scan), (registration['target']['ifcPath'], target_path)):
+            assert not Path(relative).is_absolute() and (report.parent / relative).resolve() == original, registration
+        inspected = saved['inspectedSample']
+        assert inspected['sampleIndex'] == outlier_index and inspected['originalXyz'] == list(outlier), inspected
+        point(inspected['match']['surfaceProjectMetres'], (0.7, 1, 0), tolerance=2e-6)
+        exported = {row['name']: row for row in saved['elements']}
+        assert exported['Unscanned wall']['coverage']['status'] == 'unknown', exported
+        widened = wait_operation(editor, 'analyze-survey-deviation', deviationDisplay='tolerance',
+                                 deviationSettings={**settings, 'toleranceMetres': 0.025})
+        widened_shift = next(row for row in widened['survey']['deviation']['elements'] if row['id'] == shifted['id'])
+        assert widened_shift['outside'] == 1 and widened_shift['median'] == shifted['median'], widened_shift
+        changed_pose = pose.copy()
+        changed_pose[14] += 0.01
+        invalidated = wait_operation(editor, 'set-survey-pose', surveyTransform=changed_pose)
+        assert invalidated['survey']['deviation'] is None, invalidated
+    print(f'Survey deviation native replay verified 20 mm shift, known surface, outlier, ambiguous and unknown coverage, '
+          f'color layers, isolation, JSON and pose invalidation. {result["elapsedMilliseconds"]:.1f} ms, '
+          f'{result["estimatedPeakBytes"]} estimated working bytes.', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-dir', type=Path, required=True)
@@ -1701,6 +1943,7 @@ def main():
     workflow.add_argument('--section-only', action='store_true', help='Run only the shared entrance section replay')
     workflow.add_argument('--site-map-only', action='store_true', help='Run only the linked offline site map replay')
     workflow.add_argument('--survey-only', action='store_true', help='Run only the measured survey registration replay')
+    workflow.add_argument('--survey-deviation-only', action='store_true', help='Run only scan-to-IFC deviation evidence')
     parser.add_argument('--large-terrain', action='store_true', help='Also check a 2048×2048 source through the renderer')
     args = parser.parse_args()
     if os.name != 'nt':
@@ -1710,12 +1953,16 @@ def main():
     print(f'Evidence {work}', flush=True)
     executable = args.probe_exe or build_probe(args.build_dir.resolve(strict=True), work)
     executable = executable.resolve(strict=True)
+    if args.survey_deviation_only:
+        exercise_survey_deviation(executable, work / 'survey-deviation', args.expected_revision)
+        return
     if args.survey_only:
         exercise_survey(executable, work / 'survey', args.expected_revision)
         return
     if not (args.site_only or args.terrain_only or args.section_only or args.site_map_only):
         exercise(executable, work, args.expected_revision)
         exercise_survey(executable, work / 'survey', args.expected_revision)
+        exercise_survey_deviation(executable, work / 'survey-deviation', args.expected_revision)
     if not (args.terrain_only or args.section_only or args.site_map_only):
         exercise_site(executable, work / 'site', args.expected_revision)
     if not (args.site_only or args.section_only or args.site_map_only):

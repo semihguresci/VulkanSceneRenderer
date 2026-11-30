@@ -13,6 +13,9 @@
 #include <cmath>
 #include <cstdio>
 #include <exception>
+#include <format>
+#include <iterator>
+#include <span>
 #include <utility>
 
 namespace container::ui {
@@ -25,10 +28,23 @@ struct GuiManager::SurveyRegistrationPanelState {
   std::string xyzPath, sidecarPath, previousSidecarPath, pickerError;
   util::SurveyProfile profile;
   uint32_t sampleIndex{};
-  std::optional<util::SitePoint> inspectedProjectMetres;
+  struct Inspection {
+    uint32_t index{};
+    util::SitePoint measured{};
+    std::optional<util::SitePoint> surface;
+  };
+  std::optional<Inspection> inspection;
   std::vector<util::SurveyLandmark> landmarks;
   std::optional<size_t> expandLandmark;
   util::SitePoint translationMetres{}, rotationDegrees{};
+  util::SurveyDeviationSettings deviationSettings;
+  std::weak_ptr<const util::SurveyDeviationResult> previousDeviation;
+  ImGuiTextFilter deviationFilter;
+  std::vector<size_t> deviationRows;
+  std::optional<size_t> deviationElement;
+  std::string deviationReportPath;
+  uint32_t deviationSample{};
+  bool deviationSampleActive{};
 };
 
 namespace {
@@ -36,6 +52,7 @@ namespace {
 constexpr char kSurveyWindow[] = "Survey Registration";
 constexpr ImU32 kMarkerColor = IM_COL32(255, 210, 126, 255);
 constexpr ImU32 kMarkerBackground = IM_COL32(15, 21, 30, 225);
+constexpr ImU32 kDesignMarkerColor = IM_COL32(139, 230, 221, 255);
 
 bool HasSurveyExtension(std::string_view path, std::string_view extension) {
   if (path.size() < extension.size()) return false;
@@ -79,6 +96,179 @@ const char* SurveyAxisLabel(util::SurveyAxisOrder axes) {
 void DrawSurveyPointValues(const char* label, const util::SitePoint& point) {
   ImGui::TextUnformatted(label);
   ImGui::TextWrapped("X %.15g   Y %.15g   Z %.15g", point[0], point[1], point[2]);
+}
+
+const char* DeviationDisplayLabel(SurveyDeviationDisplay display) {
+  switch (display) {
+  case SurveyDeviationDisplay::Original: return "Original survey";
+  case SurveyDeviationDisplay::Tolerance: return "Tolerance heatmap";
+  case SurveyDeviationDisplay::Coverage: return "Surface coverage";
+  }
+  return "Original survey";
+}
+
+const std::string& DeviationOccurrenceLabel(const util::SurveyDeviationOccurrence& occurrence) {
+  if (!occurrence.name.empty()) return occurrence.name;
+  return occurrence.globalId.empty() ? occurrence.id : occurrence.globalId;
+}
+
+void DrawDeviationDistanceInput(const char* label, double& metres, const char* description) {
+  ImGui::PushID(label);
+  ImGui::TextUnformatted(label);
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  double millimetres = metres * 1000.0;
+  if (ImGui::InputDouble("##Distance", &millimetres, 0.0, 0.0, "%.9g")) metres = millimetres / 1000.0;
+  ImGui::SetItemTooltip("%s", description);
+  ImGui::PopID();
+}
+
+void DrawDeviationSettings(util::SurveyDeviationSettings& settings) {
+  const int columns = ImGui::GetContentRegionAvail().x >= ImGui::GetFontSize() * 30.0f ? 2 : 1;
+  if (!ImGui::BeginTable("##DeviationSettings", columns)) return;
+  ImGui::TableNextColumn();
+  DrawDeviationDistanceInput("Tolerance (mm)", settings.toleranceMetres,
+      "Unsigned distances at or below this threshold are within tolerance.");
+  ImGui::TableNextColumn();
+  DrawDeviationDistanceInput("Coverage radius (mm)", settings.coverageRadiusMetres,
+      "Maximum separation between a design probe and unique measured evidence for the same occurrence.");
+  ImGui::TableNextColumn();
+  DrawDeviationDistanceInput("Search radius (mm)", settings.searchRadiusMetres,
+      "Points with no IFC surface inside this radius are unmatched.");
+  ImGui::TableNextColumn();
+  DrawDeviationDistanceInput("Ambiguity margin (mm)", settings.ambiguityMetres,
+      "Matches to different IFC occurrences within this distance difference are ambiguous.");
+  ImGui::EndTable();
+}
+
+std::string DeviationCoverageLabel(const util::SurveyDeviationElement& element) {
+  if (element.probeCount == 0) return "Unavailable";
+  if (element.observedProbeCount == 0) return "Unknown";
+  return std::format("{} / {}", element.observedProbeCount, element.probeCount);
+}
+
+void DrawDeviationLegend(SurveyDeviationDisplay display) {
+  if (display == SurveyDeviationDisplay::Tolerance) {
+    ImGui::TextWrapped("Teal within tolerance  |  Orange to red above tolerance  |  Violet ambiguous  |  Gray unmatched");
+  } else if (display == SurveyDeviationDisplay::Coverage) {
+    ImGui::TextWrapped("Turquoise observed  |  Pale amber unknown");
+    ImGui::TextWrapped("This view uses sampled locations on the design surface.");
+  }
+}
+
+std::optional<size_t> DrawDeviationOccurrences(const util::SurveyDeviationResult& result,
+    std::span<const size_t> rows, std::optional<size_t> selected) {
+  if (rows.empty()) {
+    ImGui::TextDisabled("No occurrences match the filter");
+    return std::nullopt;
+  }
+  const float font = ImGui::GetFontSize();
+  const float width = ImGui::GetContentRegionAvail().x;
+  const bool wide = width >= font * 30.0f;
+  const bool separateCoverage = width >= font * 16.0f;
+  const float height = ImGui::GetTextLineHeightWithSpacing() * static_cast<float>(std::min(rows.size() + 2, size_t{8}));
+  if (!ImGui::BeginTable("##DeviationOccurrences", wide ? 4 : separateCoverage ? 2 : 1,
+          ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY, {0.0f, height}))
+    return std::nullopt;
+
+  ImGui::TableSetupColumn("IFC occurrence", ImGuiTableColumnFlags_WidthStretch);
+  if (wide) {
+    ImGui::TableSetupColumn("Matches", ImGuiTableColumnFlags_WidthFixed, font * 4.5f);
+    ImGui::TableSetupColumn("Median (mm)", ImGuiTableColumnFlags_WidthFixed, font * 6.5f);
+  }
+  if (separateCoverage) ImGui::TableSetupColumn("Coverage", ImGuiTableColumnFlags_WidthFixed, font * 6.0f);
+  ImGui::TableSetupScrollFreeze(0, 1);
+  ImGui::TableHeadersRow();
+  std::optional<size_t> clicked;
+  ImGuiListClipper clipper;
+  clipper.Begin(static_cast<int>(rows.size()));
+  while (clipper.Step()) {
+    for (int visible = clipper.DisplayStart; visible < clipper.DisplayEnd; ++visible) {
+      const auto index = rows[static_cast<size_t>(visible)];
+      const auto& element = result.elements[index];
+      const auto& name = DeviationOccurrenceLabel(element.occurrence);
+      const auto coverage = DeviationCoverageLabel(element);
+      const auto caption = separateCoverage ? name : std::format("{}  |  {}", coverage, name);
+      ImGui::PushID(static_cast<int>(index));
+      ImGui::TableNextRow();
+      ImGui::TableNextColumn();
+      const auto position = ImGui::GetCursorScreenPos();
+      const float labelWidth = ImGui::GetContentRegionAvail().x;
+      if (ImGui::Selectable("##Occurrence", selected == index, ImGuiSelectableFlags_SpanAllColumns)) clicked = index;
+      ImGui::SetItemTooltip("%s\n%s", name.c_str(), element.occurrence.id.c_str());
+      auto* draw = ImGui::GetWindowDrawList();
+      draw->PushClipRect(position, {position.x + labelWidth, position.y + ImGui::GetTextLineHeight()}, true);
+      draw->AddText(position, ImGui::GetColorU32(ImGuiCol_Text), caption.c_str());
+      draw->PopClipRect();
+      if (wide) {
+        ImGui::TableNextColumn();
+        ImGui::Text("%zu", element.sampleCount);
+        ImGui::TableNextColumn();
+        if (element.medianMetres) ImGui::Text("%.6g", *element.medianMetres * 1000.0);
+        else ImGui::TextDisabled("Unknown");
+      }
+      if (separateCoverage) {
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(coverage.c_str());
+        ImGui::SetItemTooltip("Observed design probes / total probes");
+      }
+      ImGui::PopID();
+    }
+  }
+  ImGui::EndTable();
+  return clicked;
+}
+
+void DrawDeviationElementDetails(const util::SurveyDeviationElement& element) {
+  ImGui::SeparatorText("Selected occurrence");
+  ImGui::TextWrapped("%s", DeviationOccurrenceLabel(element.occurrence).c_str());
+  if (!element.occurrence.globalId.empty()) ImGui::TextWrapped("IFC GlobalId  %s", element.occurrence.globalId.c_str());
+  ImGui::TextWrapped("%zu unique matches   |   %zu above tolerance   |   %zu ambiguous candidates",
+      element.sampleCount, element.aboveToleranceCount, element.ambiguousCount);
+  if (element.medianMetres && element.p95Metres && element.maximumMetres) {
+    ImGui::TextWrapped("Median %.8g mm   |   P95 %.8g mm   |   Maximum %.8g mm",
+        *element.medianMetres * 1000.0, *element.p95Metres * 1000.0, *element.maximumMetres * 1000.0);
+  } else {
+    ImGui::TextDisabled("Deviation unknown without a unique match");
+  }
+  if (element.observedProbeCount > 0 && element.totalAreaSquareMetres > 0.0) {
+    ImGui::TextWrapped("Coverage %.1f%% by sampled surface area   |   %zu of %zu probes observed",
+        100.0 * element.observedAreaSquareMetres / element.totalAreaSquareMetres,
+        element.observedProbeCount, element.probeCount);
+  } else if (element.probeCount > 0) {
+    ImGui::TextWrapped("Coverage unknown   |   %zu design probes without evidence", element.probeCount);
+  } else {
+    ImGui::TextDisabled("Coverage unavailable without eligible design triangles");
+  }
+}
+
+void DrawDeviationMatch(const util::SurveyDeviationResult& result, const util::SurveySurfaceMatch& match,
+    const char* label) {
+  const auto& occurrence = result.elements[match.occurrenceIndex].occurrence;
+  ImGui::TextWrapped("%s   |   %.8g mm", DeviationOccurrenceLabel(occurrence).c_str(), match.distanceMetres * 1000.0);
+  ImGui::SetItemTooltip("%s", occurrence.id.c_str());
+  DrawSurveyPointValues(label, match.surfaceMetres);
+}
+
+void DrawDeviationSampleNavigation(const util::SurveyDeviationResult& result,
+    const util::SurveyDeviationElement& element, uint32_t& index, bool& active) {
+  if (element.sampleCount == 0) return;
+  const auto samples = std::span(result.elementSampleIndices).subspan(element.sampleIndexOffset, element.sampleCount);
+  const auto previous = std::ranges::lower_bound(samples, index);
+  const auto next = std::ranges::upper_bound(samples, index);
+  ImGui::BeginDisabled(!active || previous == samples.begin());
+  if (ImGui::SmallButton("Previous match")) index = *std::prev(previous);
+  ImGui::EndDisabled();
+  SameLineIfSurveyButtonFits("Next match");
+  ImGui::BeginDisabled(!active || next == samples.end());
+  if (ImGui::SmallButton("Next match")) index = *next;
+  ImGui::EndDisabled();
+  if (element.representativeSampleIndex) {
+    SameLineIfSurveyButtonFits("Largest deviation");
+    if (ImGui::SmallButton("Largest deviation")) {
+      index = *element.representativeSampleIndex;
+      active = true;
+    }
+  }
 }
 
 const char* SurveyMethodLabel(util::SurveyRegistrationMethod method) {
@@ -157,7 +347,7 @@ void GuiManager::openSurveyRegistration() {
 void GuiManager::drawSurveyRegistration(const GuiPanelBounds& workArea) {
   if (!initialized_ || !imguiFrameOpen_ || !surveyRegistrationVisible_ || !surveyRegistrationPanel_) return;
   auto& local = *surveyRegistrationPanel_;
-  local.inspectedProjectMetres.reset();
+  local.inspection.reset();
   const float dpi = ImGui::GetStyle().FontScaleDpi;
   const auto panel = constrainGuiPanelToWorkArea(workArea.position, workArea.size,
       {workArea.position + glm::vec2(25.0f, 30.0f) * dpi, glm::vec2(600.0f, 620.0f) * dpi});
@@ -231,7 +421,12 @@ void GuiManager::drawSurveyRegistration(const GuiPanelBounds& workArea) {
   if (survey.cloud) {
     const auto name = util::pathToUtf8(survey.cloud->path.filename());
     ImGui::TextWrapped("%s", name.c_str());
-    ImGui::TextWrapped("%zu recorded samples   |   %zu in display subset", sampleCount, survey.displayedSamples);
+    if (survey.deviation && survey.deviationDisplay != SurveyDeviationDisplay::Original) {
+      const char* shown = survey.deviationDisplay == SurveyDeviationDisplay::Coverage ? "coverage probes" : "comparison points";
+      ImGui::TextWrapped("%zu recorded samples   |   %zu %s in viewport", sampleCount, survey.deviationDisplayedPoints, shown);
+    } else {
+      ImGui::TextWrapped("%zu recorded samples   |   %zu in display subset", sampleCount, survey.displayedSamples);
+    }
   }
   if (state.busy || state.diagnosticIsError) ImGui::TextWrapped("%s", state.diagnostic.c_str());
   if (!survey.bindingDiagnostic.empty()) ImGui::TextWrapped("%s", survey.bindingDiagnostic.c_str());
@@ -446,13 +641,179 @@ void GuiManager::drawSurveyRegistration(const GuiPanelBounds& workArea) {
     }
     if (aligned) {
       try {
-        local.inspectedProjectMetres = util::SurveyProjectPoint(*registration, sample.xyz);
-        DrawSurveyPointValues("Project XYZ (metres)", *local.inspectedProjectMetres);
+        const auto project = util::SurveyProjectPoint(*registration, sample.xyz);
+        local.inspection = SurveyRegistrationPanelState::Inspection{local.sampleIndex, project};
+        DrawSurveyPointValues("Project XYZ (metres)", project);
         if (ImGui::Button("Frame sample"))
           submit({.command = IfcSourcesCommand::LocateSurveySample, .surveySampleIndex = local.sampleIndex});
       } catch (const std::exception& error) {
         ImGui::TextWrapped("%s", error.what());
       }
+    }
+  };
+
+  const auto drawDeviations = [&] {
+    if (!aligned) {
+      ImGui::TextWrapped("Align the measured XYZ survey to a placed IFC source to compare surfaces.");
+      return;
+    }
+
+    const auto& result = survey.deviation;
+    const bool changedResult = local.previousDeviation.lock() != result;
+    if (changedResult) {
+      local.previousDeviation = result;
+      local.deviationElement.reset();
+      local.deviationSampleActive = false;
+      local.deviationRows.clear();
+      if (result) local.deviationSettings = result->settings;
+    }
+    const bool busy = state.busy || ifcSourcesRequest_.has_value();
+    const auto bound = std::ranges::find(state.rows, boundKey, &IfcSourcesUiRow::key);
+    if (bound != state.rows.end()) ImGui::TextWrapped("Comparing with %s", bound->name.c_str());
+    if (!result || ImGui::CollapsingHeader("Comparison settings")) {
+      ImGui::BeginDisabled(busy);
+      DrawDeviationSettings(local.deviationSettings);
+      const std::string settingsError = [&]() -> std::string {
+        try {
+          util::ValidateSurveyDeviationSettings(local.deviationSettings);
+          return {};
+        } catch (const std::exception& error) {
+          return error.what();
+        }
+      }();
+      ImGui::BeginDisabled(!settingsError.empty());
+      if (ImGui::Button("Analyze deviations")) {
+        submit({.command = IfcSourcesCommand::AnalyzeSurveyDeviation,
+            .surveyDeviationSettings = local.deviationSettings,
+            .surveyDeviationDisplay = result ? survey.deviationDisplay : SurveyDeviationDisplay::Tolerance});
+      }
+      ImGui::EndDisabled();
+      ImGui::EndDisabled();
+      if (!settingsError.empty()) ImGui::TextWrapped("%s", settingsError.c_str());
+    }
+    if (survey.deviationBusy) {
+      SameLineIfSurveyButtonFits("Cancel survey job");
+      ImGui::BeginDisabled(ifcSourcesRequest_.has_value());
+      if (ImGui::SmallButton("Cancel survey job")) queueIfcSourcesRequest({.command = IfcSourcesCommand::Cancel});
+      ImGui::EndDisabled();
+    }
+    if (!state.busy && !state.diagnosticIsError && !state.diagnostic.empty())
+      ImGui::TextWrapped("%s", state.diagnostic.c_str());
+    if (!result) return;
+
+    ImGui::SeparatorText("Comparison results");
+    ImGui::TextWrapped("%zu unique matches   |   %zu ambiguous   |   %zu unmatched",
+        result->matchedSampleCount, result->ambiguousSampleCount, result->unmatchedSampleCount);
+    ImGui::TextWrapped("Applied tolerance %.8g mm   |   Coverage radius %.8g mm",
+        result->settings.toleranceMetres * 1000.0, result->settings.coverageRadiusMetres * 1000.0);
+    if (result->settings != local.deviationSettings)
+      ImGui::TextWrapped("Analyze again to apply the edited settings.");
+    const auto setDisplay = [&](SurveyDeviationDisplay display, std::string occurrence) {
+      submit({.command = IfcSourcesCommand::SetSurveyDeviationDisplay,
+          .surveyDeviationDisplay = display, .surveyDeviationOccurrence = std::move(occurrence)});
+    };
+    ImGui::TextUnformatted("Viewport display");
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::BeginDisabled(busy);
+    if (ImGui::BeginCombo("##SurveyDeviationDisplay", DeviationDisplayLabel(survey.deviationDisplay))) {
+      for (const auto display : {SurveyDeviationDisplay::Original, SurveyDeviationDisplay::Tolerance,
+                                 SurveyDeviationDisplay::Coverage}) {
+        const bool selected = survey.deviationDisplay == display;
+        if (ImGui::Selectable(DeviationDisplayLabel(display), selected) && !selected)
+          setDisplay(display, survey.deviationOccurrence);
+        if (selected) ImGui::SetItemDefaultFocus();
+      }
+      ImGui::EndCombo();
+    }
+    if (!survey.deviationOccurrence.empty() && ImGui::SmallButton("Show all comparison points"))
+      setDisplay(survey.deviationDisplay, {});
+    ImGui::EndDisabled();
+    if (survey.deviationDisplay != SurveyDeviationDisplay::Original)
+      DrawDeviationLegend(survey.deviationDisplay);
+
+    ImGui::TextUnformatted("Filter occurrences by name or identity");
+    if (local.deviationFilter.Draw("##DeviationFilter", -FLT_MIN) || changedResult) {
+      local.deviationRows.clear();
+      for (size_t index = 0; index < result->elements.size(); ++index) {
+        const auto& occurrence = result->elements[index].occurrence;
+        const auto searchable = std::format("{} {} {}", occurrence.name, occurrence.globalId, occurrence.id);
+        if (local.deviationFilter.PassFilter(searchable.c_str())) local.deviationRows.push_back(index);
+      }
+    }
+    if (const auto selected = DrawDeviationOccurrences(*result, local.deviationRows, local.deviationElement)) {
+      local.deviationElement = selected;
+      const auto sample = result->elements[*selected].representativeSampleIndex;
+      local.deviationSample = sample.value_or(0);
+      local.deviationSampleActive = sample.has_value();
+    }
+    if (local.deviationElement) {
+      const auto& element = result->elements[*local.deviationElement];
+      DrawDeviationElementDetails(element);
+      ImGui::BeginDisabled(busy || survey.deviationOccurrence == element.occurrence.id);
+      if (ImGui::SmallButton("Isolate occurrence evidence")) {
+        const bool hasMatches = element.sampleCount > 0 || element.ambiguousCount > 0;
+        const auto display = !hasMatches ? SurveyDeviationDisplay::Coverage :
+            survey.deviationDisplay == SurveyDeviationDisplay::Original ? SurveyDeviationDisplay::Tolerance :
+            survey.deviationDisplay;
+        setDisplay(display, element.occurrence.id);
+      }
+      ImGui::EndDisabled();
+      ImGui::SetItemTooltip("Filter comparison points and probes. The design remains visible for context.");
+      DrawDeviationSampleNavigation(*result, element, local.deviationSample, local.deviationSampleActive);
+    }
+
+    ImGui::SeparatorText("Sample evidence");
+    if (result->ambiguousSampleCount > 0 && ImGui::SmallButton("Inspect first ambiguous sample")) {
+      const auto ambiguous = std::ranges::find_if(result->samples, [](const auto& sample) {
+        return sample.competingMatch.has_value();
+      });
+      if (ambiguous != result->samples.end()) {
+        local.deviationSample = static_cast<uint32_t>(ambiguous - result->samples.begin());
+        local.deviationSampleActive = true;
+      }
+    }
+    ImGui::TextUnformatted("Original sample index");
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::InputScalar("##DeviationSample", ImGuiDataType_U32, &local.deviationSample))
+      local.deviationSampleActive = true;
+    ImGui::SetItemTooltip("Zero-based index in the recorded XYZ file.");
+    if (!local.deviationSampleActive && ImGui::SmallButton("Inspect sample")) local.deviationSampleActive = true;
+    const bool inspectable = local.deviationSampleActive && local.deviationSample < result->samples.size() &&
+        local.deviationSample < sampleCount;
+    if (local.deviationSampleActive && !inspectable) ImGui::TextWrapped("Enter a sample index in the recorded range.");
+    if (inspectable) {
+      const auto& sample = result->samples[local.deviationSample];
+      local.inspection = SurveyRegistrationPanelState::Inspection{local.deviationSample, sample.projectMetres,
+          sample.match ? std::optional{sample.match->surfaceMetres} : std::nullopt};
+      DrawSurveyPointValues("Original XYZ (source units)", survey.cloud->samples[local.deviationSample].xyz);
+      DrawSurveyPointValues("Measured project XYZ (m)", sample.projectMetres);
+      if (sample.match) DrawDeviationMatch(*result, *sample.match, "Matched IFC surface XYZ (m)");
+      else ImGui::TextWrapped("No IFC surface within the search radius.");
+      if (sample.competingMatch) {
+        ImGui::TextWrapped("Ambiguous match. This sample is excluded from statistics and coverage.");
+        DrawDeviationMatch(*result, *sample.competingMatch, "Competing surface XYZ (m)");
+      }
+      ImGui::BeginDisabled(busy || !registration->visible);
+      if (ImGui::Button(sample.match ? "Frame matched pair" : "Frame measured point"))
+        submit({.command = IfcSourcesCommand::LocateSurveySample, .surveySampleIndex = local.deviationSample,
+            .surveyDeviationPair = true});
+      ImGui::EndDisabled();
+      if (!registration->visible) ImGui::TextDisabled("Show survey points to frame this evidence");
+    }
+
+    if (ImGui::CollapsingHeader("Export deviation report")) {
+      ImGui::BeginDisabled(busy);
+      ImGui::SetNextItemWidth(-FLT_MIN);
+      if (ImGui::InputTextWithHint("##DeviationReportPath", "Local .json report path", &local.deviationReportPath))
+        local.pickerError.clear();
+      if (ImGui::SmallButton("Choose report path...")) browse(PickNativeSurveyDeviationReportPath, local.deviationReportPath);
+      SameLineIfSurveyButtonFits("Save deviation report");
+      ImGui::BeginDisabled(!HasSurveyExtension(local.deviationReportPath, ".json"));
+      if (ImGui::Button("Save deviation report"))
+        submit({.command = IfcSourcesCommand::ExportSurveyDeviation, .path = local.deviationReportPath,
+            .surveySampleIndex = local.deviationSample, .surveyDeviationPair = inspectable});
+      ImGui::EndDisabled();
+      ImGui::EndDisabled();
     }
   };
 
@@ -475,6 +836,10 @@ void GuiManager::drawSurveyRegistration(const GuiPanelBounds& workArea) {
       ImGui::EndDisabled();
       ImGui::EndTabItem();
     }
+    if (ImGui::BeginTabItem("Deviations")) {
+      drawDeviations();
+      ImGui::EndTabItem();
+    }
     ImGui::EndTabBar();
   }
   ImGui::End();
@@ -484,40 +849,61 @@ void GuiManager::drawSurveyRegistrationOverlay(const GuiPanelBounds& clipBounds,
     const glm::dmat4& viewProjection) const {
   const auto& survey = ifcSourcesUiState_.survey;
   if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() || !surveyRegistrationVisible_ ||
-      !surveyRegistrationPanel_ || !surveyRegistrationPanel_->inspectedProjectMetres ||
+      !surveyRegistrationPanel_ || !surveyRegistrationPanel_->inspection ||
       !survey.bindingValid || !survey.registration ||
       survey.registration->method == util::SurveyRegistrationMethod::Unregistered ||
       clipBounds.size.x <= 0.0f || clipBounds.size.y <= 0.0f)
     return;
-  const auto index = surveyRegistrationPanel_->sampleIndex;
-  const auto& project = *surveyRegistrationPanel_->inspectedProjectMetres;
+  const auto& inspection = *surveyRegistrationPanel_->inspection;
   auto* viewport = ImGui::GetMainViewport();
-  const auto point = renderer::ProjectMeasurementPoint(viewProjection, glm::dvec2(viewport->Size.x, viewport->Size.y),
-      glm::dvec3{project[0], project[1], project[2]});
-  if (!point) return;
-
   const ImRect clip({clipBounds.position.x, clipBounds.position.y},
       {clipBounds.position.x + clipBounds.size.x, clipBounds.position.y + clipBounds.size.y});
-  const ImVec2 pixel{viewport->Pos.x + static_cast<float>(point->screenPixels.x),
-      viewport->Pos.y + static_cast<float>(point->screenPixels.y)};
-  if (!clip.Contains(pixel)) return;
+  const auto projectPixel = [&](const util::SitePoint& project) -> std::optional<ImVec2> {
+    const auto point = renderer::ProjectMeasurementPoint(viewProjection, glm::dvec2(viewport->Size.x, viewport->Size.y),
+        glm::dvec3{project[0], project[1], project[2]});
+    if (!point) return std::nullopt;
+    return ImVec2{viewport->Pos.x + static_cast<float>(point->screenPixels.x),
+        viewport->Pos.y + static_cast<float>(point->screenPixels.y)};
+  };
+  const auto measured = projectPixel(inspection.measured);
+  const auto surface = inspection.surface ? projectPixel(*inspection.surface) : std::nullopt;
+  const bool showMeasured = measured && clip.Contains(*measured);
+  const bool showSurface = surface && clip.Contains(*surface);
+  if (!showMeasured && !showSurface) return;
 
   const float dpi = ImGui::GetStyle().FontScaleDpi;
   auto* draw = ImGui::GetBackgroundDrawList(viewport);
   draw->PushClipRect(clip.Min, clip.Max, true);
-  draw->AddCircle(pixel, 7.0f * dpi, kMarkerBackground, 0, 4.0f * dpi);
-  draw->AddCircle(pixel, 7.0f * dpi, kMarkerColor, 0, 1.8f * dpi);
-  draw->AddCircleFilled(pixel, 2.4f * dpi, kMarkerColor);
-  char label[40];
-  std::snprintf(label, sizeof label, "Survey sample %u", index);
-  const auto text = ImGui::CalcTextSize(label);
-  if (text.x + 8.0f * dpi < clipBounds.size.x && text.y + 4.0f * dpi < clipBounds.size.y) {
-    const float x = pixel.x + (text.x + 16.0f * dpi < clip.Max.x - pixel.x ? 12.0f * dpi : -text.x - 12.0f * dpi);
+  const auto drawLabel = [&](const char* label, ImVec2 pixel, ImU32 color, bool preferRight, float yOffset = 0.0f) {
+    const auto text = ImGui::CalcTextSize(label);
+    if (text.x + 8.0f * dpi >= clipBounds.size.x || text.y + 4.0f * dpi >= clipBounds.size.y) return;
+    const bool roomLeft = text.x + 16.0f * dpi < pixel.x - clip.Min.x;
+    const bool roomRight = text.x + 16.0f * dpi < clip.Max.x - pixel.x;
+    const float x = pixel.x + (roomRight && (preferRight || !roomLeft) ? 12.0f * dpi : -text.x - 12.0f * dpi);
     const ImVec2 start{std::clamp(x, clip.Min.x + 4.0f * dpi, clip.Max.x - text.x - 4.0f * dpi),
-        std::clamp(pixel.y - text.y * 0.5f, clip.Min.y + 2.0f * dpi, clip.Max.y - text.y - 2.0f * dpi)};
+        std::clamp(pixel.y + yOffset - text.y * 0.5f, clip.Min.y + 2.0f * dpi, clip.Max.y - text.y - 2.0f * dpi)};
     draw->AddRectFilled({start.x - 3.0f * dpi, start.y - dpi},
         {start.x + text.x + 3.0f * dpi, start.y + text.y + dpi}, kMarkerBackground, 3.0f * dpi);
-    draw->AddText(start, kMarkerColor, label);
+    draw->AddText(start, color, label);
+  };
+  if (showMeasured && showSurface) draw->AddLine(*measured, *surface, kDesignMarkerColor, 1.5f * dpi);
+  if (showMeasured) {
+    draw->AddCircle(*measured, 7.0f * dpi, kMarkerBackground, 0, 4.0f * dpi);
+    draw->AddCircle(*measured, 7.0f * dpi, kMarkerColor, 0, 1.8f * dpi);
+    draw->AddCircleFilled(*measured, 2.4f * dpi, kMarkerColor);
+    char label[40];
+    std::snprintf(label, sizeof label, "Survey sample %u", inspection.index);
+    drawLabel(label, *measured, kMarkerColor, true);
+  }
+  if (showSurface) {
+    const float radius = 5.0f * dpi;
+    const ImVec2 top{surface->x, surface->y - radius}, right{surface->x + radius, surface->y};
+    const ImVec2 bottom{surface->x, surface->y + radius}, left{surface->x - radius, surface->y};
+    draw->AddQuadFilled(top, right, bottom, left, kMarkerBackground);
+    draw->AddQuad(top, right, bottom, left, kDesignMarkerColor, 1.8f * dpi);
+    const bool nearby = showMeasured && std::abs(measured->x - surface->x) < 28.0f * dpi &&
+        std::abs(measured->y - surface->y) < ImGui::GetTextLineHeight();
+    drawLabel("Matched IFC surface", *surface, kDesignMarkerColor, false, nearby ? ImGui::GetTextLineHeight() : 0.0f);
   }
   draw->PopClipRect();
 }

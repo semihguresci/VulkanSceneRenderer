@@ -34,6 +34,7 @@ add_library(VulkanSceneRenderer_geometry
     ../scene/GaussianSplatAsset.cpp
     DotBimLoader.cpp
     IfcIdsModel.cpp
+    IfcSurveySurface.cpp
     GeometryLod.cpp
     GeometryLodCache.cpp
     GltfCapabilities.cpp

@@ -760,6 +760,12 @@ checks, and use **Point inspector** to read original samples and frame them
 in the viewport. Save the alignment as a `.vsrsurvey` sidecar.
 [Register measured survey points](ifc-import.md#register-measured-survey-points)
 
+After aligning a survey, open its **Deviations** tab to compare measured
+points with IFC surfaces. Inspect tolerance, ambiguous matches, and unknown
+coverage by occurrence. Frame a measured point and its matched design position
+or export the result as JSON.
+[Compare measured points with IFC surfaces](ifc-import.md#compare-measured-points-with-ifc-surfaces)
+
 Use **View → IFC Sources → Site frame → Site section** to create an A–B line
 across a registered terrain crop and IFC geometry. Click the profile to locate a
 station in the viewport or select an IFC occurrence. Save the workspace to keep

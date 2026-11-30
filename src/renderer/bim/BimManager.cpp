@@ -1,4 +1,5 @@
 #include "Container/renderer/bim/BimManager.h"
+#include "Container/renderer/bim/BimPointDisplay.h"
 #include "BimDrawingGeometry.h"
 
 #include "Container/common/VulkanObjects.h"
@@ -4676,6 +4677,9 @@ std::unique_ptr<BimManager::PreparedDrawData> BimManager::prepareDrawData(
     pending.object =
         makeObjectData(element.transform, kInvalidMaterialIndex, doubleSided,
                        range.boundsCenter, range.boundsRadius);
+    if (element.isRepresentationOnly && element.geometryKind == geometry::dotbim::GeometryKind::Points &&
+        (element.sourceId == kSurveyDeviationPointSourceId || element.sourceId == kSurveyCoverageProbeSourceId))
+      pending.object.objectInfo.y |= kBimObjectFlagPointVertexColor;
     pending.object.objectInfo.w = semanticTypeId + 1u;
     pending.metadata = BimElementMetadata{
         .sourceElementIndex = static_cast<uint32_t>(std::min<size_t>(

@@ -6,6 +6,7 @@
 #include "Container/renderer/bim/BimGeoreferenceTransform.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
+#include "Container/renderer/bim/BimPointDisplay.h"
 #include "Container/renderer/core/IfcTerrainLayer.h"
 #include "Container/renderer/core/SiteMapDrape.h"
 #include "Container/renderer/lighting/DdgiManager.h"
@@ -16,12 +17,14 @@
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/FrameSyncManager.h"
 #include "Container/utility/IfcFederationWorkspace.h"
+#include "Container/utility/IfcSurveySurface.h"
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/ReviewProjectRecovery.h"
 #include "Container/utility/SceneManager.h"
 #include "Container/utility/SiteMapData.h"
 #include "Container/utility/SwapChainManager.h"
+#include "Container/utility/SurveyDeviationReport.h"
 #include "Container/utility/SurveyRegistration.h"
 #include "Container/utility/TextureImageData.h"
 
@@ -46,6 +49,7 @@ namespace {
 namespace fs = std::filesystem;
 namespace ifc = geometry::ifc;
 using Command = ui::IfcSourcesCommand;
+using DeviationDisplay = ui::SurveyDeviationDisplay;
 using Coordinates = util::IfcFederationCoordinateEvidence;
 using Units = util::IfcFederationUnitEvidence;
 
@@ -61,6 +65,13 @@ struct SurveyDocument {
   std::string sourceKey;
   fs::path path;
   size_t displayedSamples{};
+};
+
+struct SurveyDeviationDocument {
+  std::shared_ptr<const util::SurveyDeviationResult> result;
+  DeviationDisplay display{DeviationDisplay::Original};
+  std::string occurrence;
+  size_t displayedPoints{};
 };
 
 class SurveyHistory {
@@ -102,6 +113,7 @@ struct FederationDocument {
   std::shared_ptr<const SiteMapAtlas> mapAtlas;
   std::string mapDiagnostic;
   std::optional<SurveyDocument> survey;
+  SurveyDeviationDocument deviation;
 };
 
 struct PreparedFederation {
@@ -391,6 +403,22 @@ bool SurveyVisible(const FederationDocument& document) {
          survey->registration.visible && SurveyBindingValid(document, *survey);
 }
 
+const SurveyDocument& RequireRegisteredSurvey(const FederationDocument& document) {
+  if (!document.survey || document.survey->registration.method == util::SurveyRegistrationMethod::Unregistered ||
+      !SurveyBindingValid(document, *document.survey))
+    throw std::runtime_error("Register the survey against the active IFC source before comparing surfaces.");
+  return *document.survey;
+}
+
+std::optional<uint32_t> DeviationOccurrenceIndex(const util::SurveyDeviationResult& result, std::string_view id) {
+  if (id.empty()) return std::nullopt;
+  const auto found = std::ranges::find(result.elements, id, [](const auto& element) -> std::string_view {
+    return element.occurrence.id;
+  });
+  if (found == result.elements.end()) throw std::runtime_error("The survey occurrence is no longer available.");
+  return static_cast<uint32_t>(found - result.elements.begin());
+}
+
 size_t ResolveSurveyTarget(const FederationDocument& document, const util::SurveyTarget& saved,
                            std::string_view preferredKey) {
   std::optional<size_t> result;
@@ -502,12 +530,30 @@ void PrepareSurveyChange(FederationDocument& document, const ui::IfcSourcesReque
   CheckSurveyCoordinateRange(survey, stop);
 }
 
-void AppendSurveyPreview(geometry::dotbim::Model& model, FederationDocument& document, std::stop_token stop) {
-  if (!document.survey) return;
-  auto& survey = *document.survey;
-  survey.displayedSamples = 0;
-  if (!SurveyVisible(document)) return;
+bool AppendSurveyPointLayer(geometry::dotbim::Model& model, glm::dvec3 pivot,
+                            std::span<const glm::vec3> positions, std::span<const glm::vec3> colors,
+                            geometry::dotbim::Element element, std::stop_token stop) {
+  if (positions.empty()) return false;
+  uint32_t meshId = 0;
+  for (const auto& drawable : model.elements) meshId = std::max(meshId, drawable.meshId);
+  for (const auto& range : model.meshRanges) meshId = std::max(meshId, range.meshId);
+  for (const auto& range : model.nativePointRanges) meshId = std::max(meshId, range.meshId);
+  for (const auto& range : model.nativeCurveRanges) meshId = std::max(meshId, range.meshId);
+  if (meshId == UINT32_MAX) throw std::runtime_error("No BIM mesh identifier remains for the survey preview.");
+  if (!geometry::ifcx::AppendReviewPointCloud(model, positions, colors, ++meshId, stop)) return false;
+  glm::dmat4 placed{1.0};
+  placed[3] = glm::dvec4(pivot, 1.0);
+  element.meshId = meshId;
+  element.geometryKind = geometry::dotbim::GeometryKind::Points;
+  element.transform = glm::mat4(placed);
+  element.color = glm::vec4(1.0f);
+  element.isRepresentationOnly = true;
+  element.authoredPlacement = geometry::dotbim::AuthoredDrawablePlacement{.rendererWorldFromLocal = placed};
+  model.elements.push_back(std::move(element));
+  return true;
+}
 
+void AppendSurveyPreview(geometry::dotbim::Model& model, SurveyDocument& survey, std::stop_token stop) {
   const auto& registration = survey.registration;
   const auto points = util::SurveyDisplayIndices(survey.cloud->samples.size());
   const auto pivot = SitePointTo(util::SurveyProjectPoint(registration, registration.origin));
@@ -527,24 +573,65 @@ void AppendSurveyPreview(geometry::dotbim::Model& model, FederationDocument& doc
       colors.emplace_back(0.22f, 0.82f, 1.0f);
     }
   }
-  uint32_t meshId = 0;
-  for (const auto& element : model.elements) meshId = std::max(meshId, element.meshId);
-  for (const auto& range : model.meshRanges) meshId = std::max(meshId, range.meshId);
-  for (const auto& range : model.nativePointRanges) meshId = std::max(meshId, range.meshId);
-  for (const auto& range : model.nativeCurveRanges) meshId = std::max(meshId, range.meshId);
-  if (meshId == UINT32_MAX) throw std::runtime_error("No BIM mesh identifier remains for the survey preview.");
-  ++meshId;
-  if (!geometry::ifcx::AppendReviewPointCloud(model, positions, colors, meshId, stop)) return;
-  glm::dmat4 placed{1.0};
-  placed[3] = glm::dvec4(pivot, 1.0);
-  model.elements.push_back({.meshId = meshId, .geometryKind = geometry::dotbim::GeometryKind::Points,
-      .transform = glm::mat4(placed), .color = glm::vec4(1.0f), .type = "Survey points",
+  if (AppendSurveyPointLayer(model, pivot, positions, colors, {.type = "Survey points",
       .displayName = util::pathToUtf8(registration.surveyPath.filename()), .sourceId = "survey:measured-points",
       .properties = {{.set = "Survey", .name = "Measured sample count", .value = std::to_string(survey.cloud->samples.size())},
-                     {.set = "Survey", .name = "Preview sample count", .value = std::to_string(points.size())}},
-      .isRepresentationOnly = true,
-      .authoredPlacement = geometry::dotbim::AuthoredDrawablePlacement{.rendererWorldFromLocal = placed}});
-  survey.displayedSamples = points.size();
+                     {.set = "Survey", .name = "Preview sample count", .value = std::to_string(points.size())}}}, stop))
+    survey.displayedSamples = points.size();
+}
+
+glm::vec3 SurveyDeviationColor(const util::SurveyDeviationSample& sample, double tolerance) {
+  if (sample.competingMatch) return {0.78f, 0.51f, 0.98f};
+  if (!sample.match) return {0.45f, 0.53f, 0.65f};
+  const double distance = sample.match->distanceMetres;
+  if (distance <= tolerance) return {0.08f, 0.88f, 0.79f};
+  if (tolerance == 0.0) return {1.0f, 0.15f, 0.12f};
+  const auto severity = static_cast<float>(std::clamp((distance / tolerance - 1.0) * 0.5, 0.0, 1.0));
+  return glm::mix(glm::vec3(1.0f, 0.53f, 0.10f), glm::vec3(1.0f, 0.15f, 0.12f), severity);
+}
+
+void AppendSurveyDeviationPreview(geometry::dotbim::Model& model, SurveyDeviationDocument& state,
+                                  std::stop_token stop) {
+  const auto& result = *state.result;
+  const auto occurrence = DeviationOccurrenceIndex(result, state.occurrence);
+  const bool coverage = state.display == DeviationDisplay::Coverage;
+  const auto count = coverage ? result.coverage.size() : result.samples.size();
+  std::vector<uint32_t> filtered;
+  if (occurrence) {
+    const auto matches = [&](const auto& hit) { return hit && hit->occurrenceIndex == *occurrence; };
+    for (uint32_t i = 0; i < count; ++i) {
+      if ((i & 4095u) == 0) util::checkModelImportCancellation(stop);
+      if (coverage ? result.coverage[i].occurrenceIndex == *occurrence :
+                     matches(result.samples[i].match) || matches(result.samples[i].competingMatch))
+        filtered.push_back(i);
+    }
+  }
+  const auto shown = util::SurveyDisplayIndices(occurrence ? filtered.size() : count);
+  if (shown.empty()) return;
+  const auto sourceIndex = [&](uint32_t index) { return occurrence ? filtered[index] : index; };
+  const auto point = [&](uint32_t index) {
+    return SitePointTo(coverage ? result.coverage[index].projectMetres : result.samples[index].projectMetres);
+  };
+  const auto pivot = point(sourceIndex(shown.front()));
+  std::vector<glm::vec3> positions, colors;
+  positions.reserve(shown.size());
+  colors.reserve(shown.size());
+  for (const auto subsetIndex : shown) {
+    if ((positions.size() & 1023u) == 0) util::checkModelImportCancellation(stop);
+    const auto index = sourceIndex(subsetIndex);
+    positions.emplace_back(point(index) - pivot);
+    if (coverage) {
+      colors.emplace_back(result.coverage[index].observed ? glm::vec3(0.10f, 0.82f, 0.78f) :
+                                                          glm::vec3(1.0f, 0.77f, 0.39f));
+    } else {
+      colors.emplace_back(SurveyDeviationColor(result.samples[index], result.settings.toleranceMetres));
+    }
+  }
+  if (AppendSurveyPointLayer(model, pivot, positions, colors,
+      {.type = coverage ? "Survey coverage" : "Survey deviation",
+       .displayName = coverage ? "Surface evidence probes" : "Sample-to-design distances",
+       .sourceId = coverage ? kSurveyCoverageProbeSourceId : kSurveyDeviationPointSourceId}, stop))
+    state.displayedPoints = shown.size();
 }
 
 PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcSourcesRequest& request,
@@ -558,6 +645,7 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
     document.path = fs::absolute(util::pathFromUtf8(request.path)).lexically_normal();
     document.workspace = util::LoadIfcFederationWorkspace(document.path);
     document.survey.reset();
+    document.deviation = {};
     document.states.assign(sources.size(), {});
     for (size_t index = 0; index < sources.size(); ++index) {
       try {
@@ -578,12 +666,60 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
   case Command::RedoSurvey:
   case Command::RemoveSurvey: {
     const bool wasVisible = SurveyVisible(document);
+    const bool undoOrRedo = request.command == Command::UndoSurvey || request.command == Command::RedoSurvey;
+    auto before = undoOrRedo && document.deviation.result ? document.survey : std::nullopt;
     PrepareSurveyChange(document, request, std::move(surveyHistory), stop);
+    if (before && document.survey) before->registration.visible = document.survey->registration.visible;
+    const bool sameRegistration = before && document.survey && before->sourceKey == document.survey->sourceKey &&
+        before->cloud == document.survey->cloud && before->registration == document.survey->registration;
+    if (request.command != Command::SetSurveyVisibility && !sameRegistration) document.deviation = {};
     if (!wasVisible && !SurveyVisible(document)) {
       if (document.survey) document.survey->displayedSamples = 0;
       return {.document = std::move(document), .replaceGeometry = false};
     }
     break;
+  }
+  case Command::AnalyzeSurveyDeviation: {
+    const auto& survey = RequireRegisteredSurvey(document);
+    if (!request.sourceKey.empty() && request.sourceKey != survey.sourceKey)
+      throw std::runtime_error("The survey is registered to a different IFC source.");
+    const auto index = SourcePosition(document, survey.sourceKey);
+    if (!document.states[index].retained || !request.surveyDeviationSettings)
+      throw std::runtime_error("Choose an available survey target and comparison settings.");
+    const auto settings = *request.surveyDeviationSettings;
+    util::ValidateSurveyDeviationSettings(settings);
+    auto surfaces = util::ExtractIfcSurveySurface(*document.states[index].retained, survey.registration,
+                                                  survey.sourceKey, stop);
+    const auto before = document.deviation.display;
+    auto result = std::make_shared<const util::SurveyDeviationResult>(util::BuildSurveyDeviation(
+        *survey.cloud, survey.registration, std::move(surfaces.occurrences), surfaces.triangles, settings, stop));
+    (void)DeviationOccurrenceIndex(*result, request.surveyDeviationOccurrence);
+    document.deviation = {std::move(result), request.surveyDeviationDisplay, request.surveyDeviationOccurrence};
+    if (!SurveyVisible(document) || (before == DeviationDisplay::Original &&
+                                     document.deviation.display == DeviationDisplay::Original))
+      return {.document = std::move(document), .replaceGeometry = false};
+    break;
+  }
+  case Command::SetSurveyDeviationDisplay: {
+    RequireRegisteredSurvey(document);
+    auto& state = document.deviation;
+    if (!state.result) throw std::runtime_error("Compare the survey to its IFC source before changing the evidence layer.");
+    (void)DeviationOccurrenceIndex(*state.result, request.surveyDeviationOccurrence);
+    const bool redraw = SurveyVisible(document) &&
+        (state.display != request.surveyDeviationDisplay ||
+         (state.display != DeviationDisplay::Original && state.occurrence != request.surveyDeviationOccurrence));
+    state.display = request.surveyDeviationDisplay;
+    state.occurrence = request.surveyDeviationOccurrence;
+    if (!redraw) return {.document = std::move(document), .replaceGeometry = false};
+    break;
+  }
+  case Command::ExportSurveyDeviation: {
+    const auto& survey = RequireRegisteredSurvey(document);
+    if (!document.deviation.result) throw std::runtime_error("Compare the survey to its IFC source before exporting.");
+    util::SaveSurveyDeviationReport(util::pathFromUtf8(request.path), *survey.cloud, survey.registration,
+        survey.sourceKey, *document.deviation.result,
+        request.surveyDeviationPair ? std::optional{request.surveySampleIndex} : std::nullopt, stop);
+    return {.document = std::move(document), .replaceGeometry = false};
   }
   case Command::AddSiteLayer: {
     if (!request.siteLayer || !document.workspace.site)
@@ -804,9 +940,20 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
     }
     if (drape) drapePixels = std::move(drape->pixels);
   }
-  AppendSurveyPreview(composition.model, document, stop);
-  if (document.survey && document.survey->displayedSamples)
-    fingerprints.push_back(document.survey->cloud->fingerprint);
+  if (document.deviation.result && (!document.survey || !SurveyBindingValid(document, *document.survey)))
+    document.deviation = {};
+  document.deviation.displayedPoints = 0;
+  if (document.survey) {
+    document.survey->displayedSamples = 0;
+    if (SurveyVisible(document)) {
+      if (document.deviation.result && document.deviation.display != DeviationDisplay::Original)
+        AppendSurveyDeviationPreview(composition.model, document.deviation, stop);
+      else
+        AppendSurveyPreview(composition.model, *document.survey, stop);
+    }
+    if (document.survey->displayedSamples || document.deviation.displayedPoints)
+      fingerprints.push_back(document.survey->cloud->fingerprint);
+  }
   PreparedFederation prepared{.document = std::move(document), .drapePixels = std::move(drapePixels)};
   if (!composition.model.elements.empty()) {
     const auto& key = prepared.document.workspace.key;
@@ -1524,6 +1671,12 @@ void RendererFrontend::processIfcFederationUi() {
         case Command::UndoSurvey: session.diagnostic = "Undid the survey registration edit."; break;
         case Command::RedoSurvey: session.diagnostic = "Restored the survey registration edit."; break;
         case Command::RemoveSurvey: session.diagnostic = "Removed the measured survey."; break;
+        case Command::AnalyzeSurveyDeviation:
+          session.diagnostic = "Compared registered survey points with the bound IFC surfaces."; break;
+        case Command::SetSurveyDeviationDisplay:
+          session.diagnostic = "Updated the survey evidence display."; break;
+        case Command::ExportSurveyDeviation:
+          session.diagnostic = "Saved the survey deviation report."; break;
         default: session.diagnostic = "Updated IFC workspace."; break;
         }
       }
@@ -1643,9 +1796,23 @@ void RendererFrontend::processIfcFederationUi() {
           throw std::runtime_error("Choose a sample from a visible registered survey.");
         const auto& sample = survey->cloud->samples[request->surveySampleIndex];
         const auto& registration = survey->registration;
-        const glm::vec3 point(SitePointTo(util::SurveyProjectPoint(registration, sample.xyz)));
+        auto center = SitePointTo(util::SurveyProjectPoint(registration, sample.xyz));
+        float radius = 1.f;
+        if (request->surveyDeviationPair) {
+          const auto& result = session.active.deviation.result;
+          if (!result) throw std::runtime_error("Run the survey comparison before framing its evidence.");
+          const auto& evidence = result->samples.at(request->surveySampleIndex);
+          if (evidence.match) {
+            const auto surface = SitePointTo(evidence.match->surfaceMetres);
+            const auto other = evidence.competingMatch ? SitePointTo(evidence.competingMatch->surfaceMetres) : surface;
+            const auto lower = glm::min(center, glm::min(surface, other));
+            const auto upper = glm::max(center, glm::max(surface, other));
+            center = (lower + upper) * 0.5;
+            radius = static_cast<float>(std::max(0.15, glm::length(upper - lower)));
+          }
+        }
         if (subs_.cameraController) {
-          subs_.cameraController->setSelectionPivotOverride({.center = point, .radius = 1.f, .valid = true});
+          subs_.cameraController->setSelectionPivotOverride({.center = glm::vec3(center), .radius = radius, .valid = true});
           subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
         }
         break;
@@ -1709,6 +1876,8 @@ void RendererFrontend::processIfcFederationUi() {
       .diagnostic = session.diagnostic, .diagnosticIsError = session.error};
   state.survey.canUndo = !session.surveyUndo.empty();
   state.survey.canRedo = !session.surveyRedo.empty();
+  state.survey.deviationBusy = state.busy && (session.preparing == Command::AnalyzeSurveyDeviation ||
+      session.preparing == Command::SetSurveyDeviationDisplay || session.preparing == Command::ExportSurveyDeviation);
   if (const auto& active = session.active.survey) {
     auto& survey = state.survey;
     survey.cloud = active->cloud;
@@ -1718,6 +1887,12 @@ void RendererFrontend::processIfcFederationUi() {
     survey.registrationPath = util::pathToUtf8(active->path);
     survey.bindingValid = SurveyBindingValid(session.active, *active);
     survey.displayedSamples = active->displayedSamples;
+    if (survey.bindingValid) {
+      survey.deviation = session.active.deviation.result;
+      survey.deviationDisplay = session.active.deviation.display;
+      survey.deviationOccurrence = session.active.deviation.occurrence;
+      survey.deviationDisplayedPoints = session.active.deviation.displayedPoints;
+    }
     if (!survey.bindingValid)
       survey.bindingDiagnostic = "The selected IFC revision, placement or units have changed.";
     if (const auto picked = pickedSource();

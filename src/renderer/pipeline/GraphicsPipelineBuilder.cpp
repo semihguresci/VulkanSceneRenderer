@@ -299,6 +299,8 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
       attribDescs[0], attribDescs[2], attribDescs[3], attribDescs[5], attribDescs[6]};
   std::array<VkVertexInputAttributeDescription, 3> posTexNormNoTex1Attribs = {
       attribDescs[0], attribDescs[2], attribDescs[3]};
+  const std::array<VkVertexInputAttributeDescription, 4> posColorTexNormNoTex1Attribs = {
+      attribDescs[0], attribDescs[1], attribDescs[2], attribDescs[3]};
   std::array<VkVertexInputAttributeDescription, 7>
       posColorTexNormTangentAttribs = {attribDescs[0], attribDescs[1],
                                        attribDescs[2], attribDescs[3],
@@ -322,6 +324,11 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
       static_cast<uint32_t>(posTexNormNoTex1Attribs.size());
   posTexNormNoTex1Input.pVertexAttributeDescriptions =
       posTexNormNoTex1Attribs.data();
+
+  auto wireframeVertexInput = fullVertexInput;
+  wireframeVertexInput.vertexAttributeDescriptionCount =
+      static_cast<uint32_t>(posColorTexNormNoTex1Attribs.size());
+  wireframeVertexInput.pVertexAttributeDescriptions = posColorTexNormNoTex1Attribs.data();
 
   VkPipelineVertexInputStateCreateInfo posColorTexNormTangentInput =
       fullVertexInput;
@@ -1262,7 +1269,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
       device_->enabledFeatures().fillModeNonSolid == VK_TRUE;
 
   RenderingGraphicsPipelineCreateInfo wfPCI = meshPCI;
-  wfPCI.pVertexInputState = &posTexNormNoTex1Input;
+  wfPCI.pVertexInputState = useNativeWireframe ? &wireframeVertexInput : &posTexNormNoTex1Input;
   wfPCI.pInputAssemblyState = &triAssembly;
   wfPCI.pColorBlendState = &overlayBlend;
   wfPCI.layout = layouts.wireframe;
@@ -1325,6 +1332,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   // Sorted issue pins use shader edges so their requested width works without
   // optional polygon wireframe or wide-line support.
   auto issueMarkerOitPCI = wfPCI;
+  issueMarkerOitPCI.pVertexInputState = &posTexNormNoTex1Input;
   issueMarkerOitPCI.stageCount = static_cast<uint32_t>(wfFbStages.size());
   issueMarkerOitPCI.pStages = wfFbStages.data();
   issueMarkerOitPCI.pRasterizationState = &wfFbDepthRaster;
@@ -1369,7 +1377,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   RenderingGraphicsPipelineCreateInfo selectionMaskPCI = meshPCI;
   selectionMaskPCI.stageCount = static_cast<uint32_t>(wfStages.size());
   selectionMaskPCI.pStages = wfStages.data();
-  selectionMaskPCI.pVertexInputState = &posTexNormNoTex1Input;
+  selectionMaskPCI.pVertexInputState = &wireframeVertexInput;
   selectionMaskPCI.pInputAssemblyState = &triAssembly;
   selectionMaskPCI.pRasterizationState = &noCullRaster;
   selectionMaskPCI.pColorBlendState = &noColorBlend;
@@ -1398,6 +1406,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   RenderingGraphicsPipelineCreateInfo floorPlanPCI = wfPCI;
   floorPlanPCI.stageCount = static_cast<uint32_t>(wfStages.size());
   floorPlanPCI.pStages = wfStages.data();
+  floorPlanPCI.pVertexInputState = &wireframeVertexInput;
   floorPlanPCI.pInputAssemblyState = &lineAssembly;
   floorPlanPCI.pRasterizationState = &normalLineRaster;
   floorPlanPCI.pColorBlendState = &overlayBlend;
@@ -1429,6 +1438,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
       .key = {RenderTechniqueId::ForwardRaster, kBimSelectionClearSilhouettePipeline},
       .pipeline = pipelineManager_.createGraphicsPipeline(selectionStrokePCI, kBimSelectionClearSilhouettePipeline)});
   selectionStrokePCI.pStages = selOutlineStages.data();
+  selectionStrokePCI.pVertexInputState = &posTexNormNoTex1Input;
   pipelines.extraHandles.push_back({
       .key = {RenderTechniqueId::ForwardRaster, kBimSelectionExpandSilhouettePipeline},
       .pipeline = pipelineManager_.createGraphicsPipeline(selectionStrokePCI, kBimSelectionExpandSilhouettePipeline)});
@@ -1502,7 +1512,7 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   RenderingGraphicsPipelineCreateInfo pointCloudPCI = meshPCI;
   pointCloudPCI.stageCount = static_cast<uint32_t>(pointCloudStages.size());
   pointCloudPCI.pStages = pointCloudStages.data();
-  pointCloudPCI.pVertexInputState = &posTexNormNoTex1Input;
+  pointCloudPCI.pVertexInputState = &wireframeVertexInput;
   pointCloudPCI.pInputAssemblyState = &pointAssembly;
   pointCloudPCI.pRasterizationState = &noCullRaster;
   pointCloudPCI.pColorBlendState = &overlayBlend;

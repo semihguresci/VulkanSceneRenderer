@@ -28,10 +28,14 @@
 ConstantBuffer<WireframePushConstants> pc;
 
 [[vk::constant_id(0)]] const uint kUseLargePoints = 1u;
+// Match BimPointDisplay.h. Other native point draws use the shared cloud tint.
+static const uint kBimObjectFlagPointVertexColor = 1u << 6;
+static const uint kWireframeAuthoredPointColor = 2u;
 
 struct VSInput
 {
     [[vk::location(0)]] float3 inPosition;
+    [[vk::location(1)]] float3 inColor;
     [[vk::location(2)]] float2 inTexCoord;
     [[vk::location(3)]] float3 inNormal;
 };
@@ -74,6 +78,11 @@ VSOutput vertMain(VSInput input, uint instanceID : SV_InstanceID,
     output.pointSize = kUseLargePoints != 0u ? max(pc.lineWidth, 1.0) : 1.0;
     output.worldPos = worldPos.xyz;
     output.objectColor = material.color;
+    if (pc.useObjectColor == kWireframeAuthoredPointColor)
+    {
+        output.objectColor = (obj.objectInfo.y & kBimObjectFlagPointVertexColor) != 0u
+            ? float4(input.inColor, 1.0) : float4(pc.colorIntensity.rgb, 1.0);
+    }
     return output;
 }
 
