@@ -146,8 +146,9 @@ def verify_author_manifest(project, dataset, readings):
 
 def verify_csv(path, checks, measurements, dataset, readings):
     with path.open(encoding='utf-8', newline='') as stream:
-        rows = {row['name']: row for row in csv.DictReader(stream)}
-    assert rows.keys() == checks.keys(), rows.keys()
+        ordered = list(csv.DictReader(stream))
+    rows = {row['name']: row for row in ordered}
+    assert rows.keys() == checks.keys() and len(rows) == len(ordered), rows.keys()
     for name, value, unit, outcome in SURVEY_CASES:
         row = rows[name]
         canonical = value / 1000.0 if unit == 'mm' else value
@@ -181,11 +182,13 @@ def verify_telemetry(report, missing_ifc=False):
     checks = {check['name']: check for check in report['inspectionChecks']}
     expected = {name: outcome for name, _, _, outcome in SURVEY_CASES}
     expected.update({MODEL_RULE: 'indeterminate' if missing_ifc else 'pass', REATTACHED_RULE: 'pass'})
-    assert checks.keys() == expected.keys(), checks.keys()
+    assert checks.keys() == expected.keys() and len(checks) == len(report['inspectionChecks']), checks.keys()
     for name, outcome in expected.items():
         check = checks[name]
         assert check['outcome'] == REPORT_OUTCOMES[outcome] and check['unit'] == 'mm', check
         assert check['differentSourceRevision'] is (name == REATTACHED_RULE), check
+        nominal = 2000.0 if name in (MODEL_RULE, REATTACHED_RULE) else 20.0
+        assert check['lowerLimit'] == nominal - .05 and check['upperLimit'] == nominal + .10, check
         if missing_ifc and name == MODEL_RULE:
             assert check['measured'] is None and check['signedDeviation'] is None, check
             assert check['reason'] == 'The measurement anchors could not be resolved', check
@@ -261,6 +264,10 @@ def exercise(probe, production, work, expected_revision):
     indeterminate = verify_telemetry(stale_telemetry['reviewProject'], missing_ifc=True)
     stale_manifest = manifest(stale)
     assert stale_manifest['version'] == 6 and stale_manifest['inspectionChecks'] == captured['inspectionChecks']
+    stale_ifc = next(record for record in stale_manifest['measurements'] if record['name'] == 'IFC ruler')
+    assert stale_ifc['status'] == 'unresolved' and all(anchor['status'] == 'unresolved' for anchor in stale_ifc['anchors'])
+    assert stale_ifc | {'status': 'verified', 'anchors': [anchor | {'status': 'verified'}
+            for anchor in stale_ifc['anchors']]} == annotations['IFC ruler'], stale_ifc
     assert inputs == {relative: digest(work / relative) for relative in inputs} and digest(project) == project_hash
     (work / 'proof-summary.json').write_text(json.dumps({
         'build': build, 'inputSha256': inputs, 'inspectionProjectSha256': project_hash,
