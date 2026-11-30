@@ -21,18 +21,23 @@ blocked passes, workload warnings, and recent warnings and errors when present.
 Open **Actions** to copy that frame to the clipboard or save a local text report.
 **Save diagnostics report…** captures the frame when you open the dialog.
 **Save as…** opens the system file picker and proposes `renderer-diagnostics.txt`.
-The report includes window dimensions, display scale, device and build details,
-timing coverage, and pass states. You can also include up to 40 recent warnings
-and errors from the current run. Review these messages for local file paths
+The report includes window dimensions, display scale, Vulkan presentation,
+device and build details, timing coverage, and pass states. You can also include
+up to 40 recent warnings and errors from the current run. Review these messages for local file paths
 before sharing the report.
 
 - **Viewport** lists debug views supported by the active rendering technique.
   Use **Return to Lit** or **Return to Beauty** to restore the regular viewport.
   Inspect camera culling and the active technique here.
-- **Window** compares the native window's client size, framebuffer size, DPI
-  scale, and last recorded swapchain extent. It also shows the monitor and
-  current refresh rate when available. **Device and session** shows the GPU,
-  driver and Vulkan versions, build revision, and validation status.
+- **Window** shows the native client and framebuffer sizes, DPI scale, and
+  the monitor's refresh rate and work area when available. **Vulkan
+  presentation** shows the submitted frame's swapchain generation, back
+  buffer, present mode, surface format, color space, and image count. This
+  section compares the submitted back buffer with the live framebuffer so
+  you can see when the sizes differ during a resize. **Device and session**
+  shows the GPU, driver and Vulkan versions, build revision, and validation
+  status. **Copy window details** copies these three sections for sharing. In a
+  short dock, use **Actions → Copy window details**.
 - **Timing** shows frame history, CPU phases, GPU timing availability, profiler
   status, swapchain and synchronization details, culling, workload and GPU
   hardware sensors. It shows the latest retired graphics frame with its GPU

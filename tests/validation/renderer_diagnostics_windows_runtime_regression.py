@@ -26,11 +26,13 @@ def observe_navigation_widgets(source):
         'ImGui::Selectable(section.label, selected)': '"Section option: " + std::string(section.label)',
         'ImGui::Button("Actions##DiagnosticActions")': '"Actions"',
         'ImGui::MenuItem("Copy frame report")': '"Copy frame report"',
+        'ImGui::MenuItem("Copy window details")': '"Copy window details action"',
         'ImGui::MenuItem("Save diagnostics report…")': '"Save diagnostics report"',
         'ImGui::MenuItem("Float panel")': '"Float panel"',
         'ImGui::MenuItem("Dock panel", nullptr, false, canDock)': '"Dock panel"',
         'ImGui::MenuItem(restore ? "Restore panel" : "Expand panel")': 'restore ? "Restore panel" : "Expand panel"',
         'ImGui::SmallButton("Window details")': '"Window details"',
+        'ImGui::Button("Copy window details")': '"Copy window details"',
         'ImGui::MenuItem("Float Renderer Diagnostics")': '"Float Renderer Diagnostics"',
         'ImGui::MenuItem("Dock Renderer Diagnostics")': '"Dock Renderer Diagnostics"',
         'ImGui::MenuItem("Expand Renderer Diagnostics")': '"Expand Renderer Diagnostics"',
@@ -58,7 +60,7 @@ def observe_navigation_widgets(source):
 def exercise(editor, expected_revision):
     def click(label):
         center = editor.observe(label, lambda state: state.get('nativeWidgets', {}).get(label))
-        editor.command('click', position=[round(point) for point in center])
+        return editor.command('click', position=[round(point) for point in center])
 
     def detail(name, popup):
         def matches(state):
@@ -83,10 +85,10 @@ def exercise(editor, expected_revision):
             click(f'Section tab: {label}')
         return editor.observe(f'{label} section', lambda state: state if state.get('diagnosticsSection') == label else None)
 
-    def window_details():
-        def extent(value):
-            return list(map(int, re.findall(r'\d+', value)))
+    def extent(value):
+        return list(map(int, re.findall(r'\d+', value)))
 
+    def window_details():
         def matches(state):
             context = state.get('diagnosticsWindowDetails')
             if state.get('diagnosticsSection') != 'Window' or not context:
@@ -100,6 +102,48 @@ def exercise(editor, expected_revision):
         state = editor.observe('live Window details and completed back buffer', matches)
         assert state['diagnosticsWindowDetails']['uiScale'] == f"{state['styleScale'] * 100:.0f}%", state
         return state
+
+    def capture_telemetry(name):
+        path = editor.work / f'{name}.json'
+        editor.command('telemetry', path=str(path))
+        return json.loads(path.read_bytes())
+
+    def check_presentation(report, telemetry):
+        def vulkan_code(label):
+            match = re.search(rf'^{label}: \S+ \((-?\d+)\)$', report, re.MULTILINE)
+            assert match, report
+            return int(match[1])
+
+        assert 'Vulkan presentation (last published frame)' in report, report
+        # SwapChainManager requests Mailbox when supported and falls back to FIFO.
+        assert vulkan_code('Present mode') in (1, 2), report
+        assert vulkan_code('Surface format') == telemetry['swapchainFormat'], report
+        assert vulkan_code('Color space') == telemetry['swapchainColorSpace'], report
+        count = telemetry['swapchainImages']
+        assert re.search(rf'^Swapchain images: {count}$', report, re.MULTILINE), report
+        image = re.search(rf'^Swapchain image: (\d+) of {count} \(zero-based index\)$', report, re.MULTILINE)
+        assert image and 0 <= int(image[1]) < count, report
+        generation = re.search(r'^Swapchain generation: (\d+)$', report, re.MULTILINE)
+        assert generation and int(generation[1]) > 0, report
+        return int(generation[1])
+
+    def copy_window_details(name, through_actions=False):
+        native = window_details()
+        telemetry = capture_telemetry(name)
+        if through_actions:
+            click('Actions')
+        copied = click('Copy window details action' if through_actions else 'Copy window details')
+        assert copied.get('diagnosticsClipboardCopies', 0) == native.get('diagnosticsClipboardCopies', 0) + 1, copied
+        report = copied['diagnosticsClipboard']
+        for label, size in [('Window client', native['nativeClientSize']),
+                            ('Framebuffer', native['nativeFramebufferSize']),
+                            ('Back buffer', native['nativeFramebufferSize'])]:
+            match = re.search(rf'^{label}: (.+)$', report, re.MULTILINE)
+            assert match and extent(match[1]) == size, (size, report)
+        assert f"Editor UI scale: {native['styleScale'] * 100:.0f}%" in report, report
+        assert 'Device and session' in report and 'Render passes (last published frame)' not in report, report
+        (editor.work / f'{name}.txt').write_text(report, encoding='utf-8')
+        return check_presentation(report, telemetry)
 
     def geometry(state):
         return [*state['diagnosticsPosition'], *state['diagnosticsSize']]
@@ -157,9 +201,7 @@ def exercise(editor, expected_revision):
             assert observed[key] == selected[key], observed
 
     if expected_revision:
-        telemetry = editor.work / 'startup-telemetry.json'
-        editor.command('telemetry', path=str(telemetry))
-        build = json.loads(telemetry.read_bytes())['build']
+        build = capture_telemetry('startup-telemetry')['build']
         assert build['revision'].startswith(expected_revision) and not build['revision'].endswith('-dirty'), build
 
     editor.keys('Ctrl', 'Shift', 'D')
@@ -191,14 +233,16 @@ def exercise(editor, expected_revision):
         cpu = re.search(r'^Frame snapshot: (\d+)$', report, re.MULTILINE)
         assert cpu and int(retired[1]) <= int(cpu[1]), report
         assert 'GPU graphics span' in report and 'Measured GPU pass sum' in report, report
+    frame_generation = check_presentation(report, capture_telemetry('frame-report-telemetry'))
     (editor.work / 'diagnostics-frame-report.txt').write_text(report, encoding='utf-8')
 
     choose_section('Window')
+    assert copy_window_details('diagnostics-window-compact', through_actions=True) == frame_generation
     expand_panel(controls, panel_action)
     window_details()
     choose_section('Overview')
     click('Window details')
-    window_details()
+    assert copy_window_details('diagnostics-window-expanded') == frame_generation
     editor.capture('diagnostics-window-details.png')
     choose_section('Timing')
     editor.capture('diagnostics-timing.png')
@@ -241,6 +285,7 @@ def exercise(editor, expected_revision):
     check_selection(detail(name, False), first_details)
     choose_section('Window')
     assert window_details()['nativeClientSize'] == smaller['nativeClientSize'], smaller
+    assert copy_window_details('diagnostics-window-after-resize') > frame_generation
     check_filter(choose_section('Passes'), name)
     check_selection(detail(name, False), first_details)
     resized_back = resize_expanded(native_size)
@@ -276,7 +321,7 @@ def exercise(editor, expected_revision):
     check_filter(docked_panel(dock_id, controls), name)
     check_selection(detail(name, False), first_details)
     editor.capture('diagnostics-redocked-pass.png')
-    print(f'Windows Diagnostics verified live Window details, report copy, and {name} state through View and Actions.', flush=True)
+    print(f'Windows Diagnostics verified live window sizes, presentation data, report copy, and {name} state.', flush=True)
 
 
 def main():

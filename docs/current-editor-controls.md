@@ -45,7 +45,8 @@ commands are also in **View**. Narrow docks use a section picker beside
 **Actions**. **Overview** shows the current renderer, viewport display, and
 frame timings. Use **Blocked passes** or **Warnings and errors** to jump to
 the corresponding filtered list. **Window** shows the monitor, DPI,
-framebuffer, last published swapchain extent, and device details. In **Timing**,
+framebuffer, Vulkan present mode and surface format, and device details.
+Use **Copy window details** to copy these fields. In **Timing**,
 use **Pause timing** to inspect one frame and its history while rendering
 continues. **Actions** also copies live frame details or saves a text report
 using the system file picker. [Renderer Diagnostics](renderer-telemetry.md)

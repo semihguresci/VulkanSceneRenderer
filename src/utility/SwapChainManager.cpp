@@ -228,6 +228,7 @@ void SwapChainManager::createSwapChain(std::optional<VkFormat> requestedFormat) 
 
   active_.handle = newSwapchain;
   active_.id = ++generationCounter_;
+  active_.presentMode = presentMode;
   surfaceFormat_ = surfaceFormat;
   swapChainExtent_ = extent;
   supportsTransferSrc_ = supportsTransferSrc;
