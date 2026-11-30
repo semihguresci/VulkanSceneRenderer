@@ -87,7 +87,8 @@ restore the placement bindings together with the hierarchy.
 Use **Save As** for a portable `.glb` or `.gltf` scene. A GLB stores its
 resources in one file. Keep the generated `.bin` beside its `.gltf` when
 moving a text glTF export. The saved scene contains the splats and any
-primary-scene triangle geometry, including meshes with both primitive types.
+primary-scene triangles. A mixed source mesh keeps its splats and editable
+triangle children in the same subtree.
 Reopen the export to recover it independently of the original PLY, SPZ,
 glTF or GLB. The CLI supports the same export with `--save-scene PATH`.
 

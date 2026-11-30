@@ -729,6 +729,20 @@ def saved_splat_mesh(model, name):
     return nodes[0]["mesh"]
 
 
+def exported_subtree_primitives(model, name):
+    pending = [i for i, node in enumerate(model["nodes"]) if node.get("name") == name]
+    require(len(pending) == 1, f"Missing portable subtree: {name}")
+    seen = set()
+    while pending:
+        index = pending.pop()
+        require(index not in seen, f"Repeated node in portable subtree: {name}")
+        seen.add(index)
+        node = model["nodes"][index]
+        pending.extend(node.get("children", []))
+        if "mesh" in node:
+            yield from model["meshes"][node["mesh"]]["primitives"]
+
+
 def run_portable(run, output, technique):
     source, truncated, unsupported, mixed, expected = write_portable_splat_fixtures(output)
     held = source.with_suffix(".withheld")
@@ -801,16 +815,23 @@ def run_portable(run, output, technique):
         measured[path.suffix] = dict(maxLinearImageError=error)
 
     mixed_export = output / "portable-mixed.glb"
-    mixed_before, _ = run("mixed-save", mixed, replay, technique, scene_save=mixed_export)
+    mixed_sequence = Sequence()
+    mixed_sequence.sample("original", settle=8)
+    mixed_copy_name = "Mixed mesh copy"
+    mixed_sequence.event(nodeAuthoring=dict(action="duplicate-subtree", sourceNode=0, name=mixed_copy_name))
+    mixed_sequence.sample("save", settle=8)
+    mixed_before, _ = run("mixed-save", mixed, mixed_sequence, technique, scene_save=mixed_export)
+    check_splat_state(mixed_before["save"], mixed, technique, count=7, fields=5, visible=6, visible_splats=8)
     mixed_relocated = output / "relocated-mixed.glb"
     copyfile(mixed_export, mixed_relocated)
     mixed_after, _ = run("mixed-reopen", mixed_relocated, replay, technique)
-    check_splat_state(mixed_after["capture"], mixed_relocated, technique, count=7, fields=5, visible=5)
+    check_splat_state(mixed_after["capture"], mixed_relocated, technique, count=7, fields=5, visible=6, visible_splats=8)
     mixed_doc, _ = load_asset(mixed_relocated)
-    primitives = mixed_doc["meshes"][saved_splat_mesh(mixed_doc, "Rotated anisotropic Gaussian")]["primitives"]
-    require(any(p.get("mode", 4) == 4 for p in primitives) and any(EXT in p.get("extensions", {}) for p in primitives),
-            "The mixed mesh lost a triangle or splat primitive")
-    mixed_error = float(np.max(np.abs(mixed_before["capture"].rgb - mixed_after["capture"].rgb)))
+    for name in ("Rotated anisotropic Gaussian", mixed_copy_name):
+        primitives = list(exported_subtree_primitives(mixed_doc, name))
+        require(any(p.get("mode", 4) == 4 for p in primitives) and any(EXT in p.get("extensions", {}) for p in primitives),
+                f"The mixed subtree lost a triangle or splat primitive: {name}")
+    mixed_error = float(np.max(np.abs(mixed_before["save"].rgb - mixed_after["capture"].rgb)))
     require(mixed_error <= .0003, ("Mixed scene image error", mixed_error))
     return dict(spzBytes=source.stat().st_size, glbBytes=exported.stat().st_size,
                 gltfBytes=sum(Path(file["path"]).stat().st_size for file in closure),
