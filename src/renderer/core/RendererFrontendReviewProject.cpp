@@ -20,8 +20,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <fstream>
 #include <limits>
 #include <nlohmann/json.hpp>
+#include <ranges>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -41,6 +44,71 @@ std::string LowerExtension(const std::filesystem::path& path) {
     return static_cast<char>(std::tolower(c));
   });
   return extension;
+}
+
+util::InspectionSurveyObservation ReadRegisteredInspectionSurvey(const std::filesystem::path& path) {
+  if (LowerExtension(path) != ".json" || !std::filesystem::is_regular_file(path))
+    throw std::runtime_error("Choose an existing registered survey observation in JSON format.");
+  std::ifstream input(path, std::ios::binary | std::ios::ate);
+  const auto size = input.tellg();
+  if (!input || size <= 0 || size > 64 * 1024)
+    throw std::runtime_error("The survey observation must be readable and at most 64 KiB.");
+  std::string bytes(static_cast<size_t>(size), '\0');
+  input.seekg(0);
+  if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) ||
+      input.peek() != std::char_traits<char>::eof())
+    throw std::runtime_error("The survey observation could not be read completely.");
+
+  using Json = nlohmann::json;
+  std::array<std::set<std::string>, 4> keys;
+  const auto document = Json::parse(bytes, [&](int depth, Json::parse_event_t event, Json& value) {
+    if (depth < 0 || static_cast<size_t>(depth + 1) >= keys.size())
+      throw std::runtime_error("Unexpected nesting in the survey observation.");
+    if (event == Json::parse_event_t::object_start) keys[depth + 1].clear();
+    if (event == Json::parse_event_t::key && !keys[depth].insert(value.get<std::string>()).second)
+      throw std::runtime_error("The survey observation contains a duplicate field.");
+    return true;
+  });
+  if (!document.is_object() || document.size() != 8 ||
+      document.at("format") != "container.registered-survey-observation" || document.at("version") != 1)
+    throw std::runtime_error("The survey observation must use the documented version 1 format.");
+
+  const auto text = [&](const char* field) -> std::string {
+    auto value = document.at(field).get<std::string>();
+    if (value.empty() || value.size() > 512 || value.find_first_not_of(" ") == std::string::npos ||
+        std::ranges::any_of(value, [](unsigned char c) { return c < 32 || c == 127; }))
+      throw std::runtime_error(std::string("Invalid survey ") + field + ".");
+    return value;
+  };
+
+  using Unit = util::InspectionUnit;
+  constexpr std::array units{
+      std::pair{"m", Unit::Meters}, std::pair{"cm", Unit::Centimeters}, std::pair{"mm", Unit::Millimeters},
+      std::pair{"m2", Unit::SquareMeters}, std::pair{"cm2", Unit::SquareCentimeters},
+      std::pair{"mm2", Unit::SquareMillimeters}, std::pair{"m3", Unit::CubicMeters},
+      std::pair{"cm3", Unit::CubicCentimeters}, std::pair{"mm3", Unit::CubicMillimeters},
+      std::pair{"deg", Unit::Degrees}, std::pair{"rad", Unit::Radians}};
+  const auto unitToken = text("unit");
+  const auto unit = std::ranges::find_if(units, [&](const auto& pair) { return pair.first == unitToken; });
+  const double value = document.at("value").get<double>();
+  if (unit == units.end() || value < 0.0 || !util::CanonicalInspectionValue(value, unit->second))
+    throw std::runtime_error("Choose a finite survey value and a supported physical unit.");
+
+  const auto& revision = document.at("datasetRevision");
+  if (!revision.is_object() || revision.size() != 2 || !revision.at("byteSize").is_number_unsigned())
+    throw std::runtime_error("The survey dataset revision needs a SHA-256 and byte count.");
+  auto digest = revision.at("sha256").get<std::string>();
+  const auto byteSize = revision.at("byteSize").get<uint64_t>();
+  if (digest.size() != 64 || byteSize == 0 || !std::ranges::all_of(digest, [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+      }))
+    throw std::runtime_error("The survey dataset revision needs a lowercase SHA-256 and positive byte count.");
+  auto manifest = util::FingerprintContent({reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()});
+  return {.value = value, .unit = unit->second, .verified = document.at("verified").get<bool>(),
+          .provenance = {.origin = util::InspectionObservationOrigin::RegisteredSurvey,
+             .sources = {{std::string(util::kInspectionSurveyDatasetSourceKey), {std::move(digest), byteSize}},
+                         {std::string(util::kInspectionSurveyObservationSourceKey), std::move(manifest)}},
+             .reference = text("reference"), .registration = text("registration")}};
 }
 
 bool IsProjectSourceFormat(SourceKind kind, const std::filesystem::path& path) {
@@ -267,6 +335,18 @@ struct RendererFrontend::ReviewProjectSession {
   }
 };
 
+struct RendererFrontend::ReviewInspectionSession {
+  std::vector<util::InspectionCharacteristic> checks;
+  std::map<uint32_t, std::filesystem::path> surveyInputs;
+  uint64_t documentGeneration{};
+  uint32_t nextId{1};
+  std::optional<uint32_t> focusId;
+  std::string statusMessage;
+  bool statusIsError{};
+  bool uiDirty{true};
+  bool publishedBusy{};
+};
+
 struct RendererFrontend::CapturedReviewProject {
   util::ReviewProject project;
   std::vector<ui::ReviewProjectSourceRow> rows;
@@ -469,6 +549,7 @@ void RendererFrontend::refreshReviewMeasurementObservations(bool forceMeshQuanti
   auto measurements = gui.measurementAnnotations();
   revalidateReviewMeasurements(measurements, forceMeshQuantities);
   gui.updateMeasurementAnnotationObservations(measurements);
+  if (reviewInspection_) reviewInspection_->uiDirty = true;
 }
 
 void RendererFrontend::processSurfaceMeasurementAnnotation() {
@@ -556,8 +637,7 @@ bool RendererFrontend::restoreReviewMeshSelection(const util::ReviewMeasurement&
   return true;
 }
 
-void RendererFrontend::exportReviewMeasurements(const std::filesystem::path& path) {
-  const auto output = std::filesystem::absolute(path).lexically_normal();
+util::ReviewProject RendererFrontend::captureReviewTableSnapshot(const std::filesystem::path& output) const {
   if ((reviewProject_ && MeasurementExportAliases(output, reviewProject_->path)) ||
       MeasurementExportAliases(output, util::pathFromUtf8(activePrimaryModelPath_)) ||
       MeasurementExportAliases(output, util::pathFromUtf8(activeAuxiliaryModelPath_)))
@@ -565,7 +645,7 @@ void RendererFrontend::exportReviewMeasurements(const std::filesystem::path& pat
 
   auto snapshot = reviewProject_ ? reviewProject_->project : util::ReviewProject{};
   snapshot.measurements = subs_.guiManager->measurementAnnotations();
-  if (snapshot.measurements.empty()) throw std::runtime_error("Finish a measurement before exporting a table.");
+  if (reviewInspection_) snapshot.inspectionChecks = reviewInspection_->checks;
   if (subs_.sceneManager) {
     const auto& primary = *subs_.sceneManager;
     if (const auto* inventory = primary.loadedPrimaryFileInventory()) {
@@ -577,8 +657,150 @@ void RendererFrontend::exportReviewMeasurements(const std::filesystem::path& pat
     }
   }
   revalidateReviewMeasurements(snapshot.measurements);
+  return snapshot;
+}
+
+void RendererFrontend::exportReviewMeasurements(const std::filesystem::path& path) {
+  const auto output = std::filesystem::absolute(path).lexically_normal();
+  const auto snapshot = captureReviewTableSnapshot(output);
+  if (snapshot.measurements.empty()) throw std::runtime_error("Finish a measurement before exporting a table.");
   util::SaveReviewMeasurementsCsv(output, snapshot);
   subs_.guiManager->setStatusMessage("Exported the measurement table.");
+}
+
+void RendererFrontend::restoreReviewInspectionChecks(std::span<const util::InspectionCharacteristic> checks) {
+  auto incoming = std::make_shared<ReviewInspectionSession>();
+  incoming->documentGeneration = reviewInspection_ ? reviewInspection_->documentGeneration + 1 : 1;
+  incoming->checks.assign(checks.begin(), checks.end());
+  for (const auto& check : checks)
+    if (check.id < UINT32_MAX) incoming->nextId = std::max(incoming->nextId, check.id + 1);
+  reviewInspection_ = std::move(incoming);
+  if (subs_.guiManager)
+    subs_.guiManager->setReviewInspectionUiState({.documentGeneration = reviewInspection_->documentGeneration});
+  reserveReviewInspectionMeasurementIds();
+}
+
+bool RendererFrontend::hasReviewInspectionChecks() const {
+  return reviewInspection_ && !reviewInspection_->checks.empty();
+}
+
+void RendererFrontend::reserveReviewInspectionMeasurementIds() {
+  if (!subs_.guiManager) return;
+  uint32_t largest{};
+  if (reviewInspection_)
+    for (const auto& check : reviewInspection_->checks)
+      largest = std::max(largest, check.measurementId.value_or(0));
+  subs_.guiManager->reserveMeasurementAnnotationIdsThrough(largest);
+}
+
+void RendererFrontend::applyReviewInspectionRequest(const ui::ReviewInspectionRequest& request) {
+  using Command = ui::ReviewInspectionCommand;
+  if (!reviewInspection_) reviewInspection_ = std::make_shared<ReviewInspectionSession>();
+  auto& sheet = *reviewInspection_;
+  sheet.statusIsError = false;
+  sheet.uiDirty = true;
+  if (modelLoadPending()) throw std::runtime_error("Finish the current model operation first.");
+  if (reviewProject_ && reviewProject_->recoveryFailed)
+    throw std::runtime_error("Reopen the review project before changing or exporting its inspection sheet.");
+
+  if (request.command == Command::ExportCsv) {
+    if (sheet.checks.empty()) throw std::runtime_error("Add a characteristic before exporting.");
+    if (request.path.empty()) throw std::runtime_error("Choose an inspection CSV destination.");
+    const auto output = std::filesystem::absolute(util::pathFromUtf8(request.path)).lexically_normal();
+    for (const auto& [id, input] : sheet.surveyInputs) {
+      if (MeasurementExportAliases(output, input))
+        throw std::runtime_error("Choose a CSV destination separate from the survey observation.");
+    }
+    const auto snapshot = captureReviewTableSnapshot(output);
+    const auto path = reviewProject_ ? reviewProject_->path : std::filesystem::path{};
+    util::SaveReviewInspectionCsv(output, snapshot, path, request.replaceExisting);
+    sheet.statusMessage = "Exported the inspection sheet.";
+    return;
+  }
+
+  const auto attachMeasurement = [&](util::InspectionCharacteristic& check) {
+    const auto* measurement = request.measurementId ? subs_.guiManager->measurementAnnotation(*request.measurementId) : nullptr;
+    if (!measurement || measurement->id == 0 || measurement->id == UINT32_MAX)
+      throw std::runtime_error("Choose a saved measurement to attach.");
+    auto provenance = util::InspectionProvenanceForMeasurement(*measurement);
+    if (!check.baseline && !provenance.sources.empty()) check.baseline = std::move(provenance);
+    check.measurementId = measurement->id;
+    check.survey.reset();
+  };
+  if (request.command == Command::AddCharacteristic) {
+    auto check = request.characteristic;
+    const bool nameValid = !check.name.empty() && check.name.size() <= 512 &&
+        check.name.find_first_not_of(' ') != std::string::npos &&
+        std::ranges::none_of(check.name, [](unsigned char c) { return c < 32 || c == 127; });
+    if (!nameValid || !util::IsValidInspectionRule(check))
+      throw std::runtime_error("Enter a name and valid signed tolerance limits in the selected unit.");
+    if (sheet.checks.size() >= util::kMaxInspectionChecks || sheet.nextId == UINT32_MAX)
+      throw std::runtime_error("The inspection sheet has reached its characteristic limit.");
+    check.id = sheet.nextId;
+    check.measurementId.reset();
+    check.survey.reset();
+    check.baseline.reset();
+    if (request.measurementId) attachMeasurement(check);
+    sheet.checks.push_back(std::move(check));
+    sheet.focusId = sheet.nextId++;
+    sheet.statusMessage = "Added characteristic. Save Project to keep the inspection sheet.";
+    reserveReviewInspectionMeasurementIds();
+    return;
+  }
+
+  auto selected = std::ranges::find(sheet.checks, request.characteristicId, &util::InspectionCharacteristic::id);
+  if (selected == sheet.checks.end()) throw std::runtime_error("The inspection characteristic is unavailable.");
+  if (request.command == Command::RemoveCharacteristic) {
+    sheet.surveyInputs.erase(selected->id);
+    sheet.checks.erase(selected);
+    sheet.statusMessage = "Removed characteristic.";
+  } else if (request.command == Command::AttachMeasurement) {
+    attachMeasurement(*selected);
+    sheet.surveyInputs.erase(selected->id);
+    sheet.statusMessage = "Attached saved measurement.";
+  } else if (request.command == Command::AttachSurvey) {
+    if (request.path.empty()) throw std::runtime_error("Choose a registered survey observation.");
+    const auto path = std::filesystem::absolute(util::pathFromUtf8(request.path)).lexically_normal();
+    auto survey = ReadRegisteredInspectionSurvey(path);
+    sheet.surveyInputs.insert_or_assign(selected->id, path);
+    if (!selected->baseline) selected->baseline = survey.provenance;
+    selected->measurementId.reset();
+    selected->survey = std::move(survey);
+    sheet.statusMessage = "Captured registered survey observation.";
+  }
+  reserveReviewInspectionMeasurementIds();
+}
+
+void RendererFrontend::processReviewInspectionUi() {
+  const auto request = subs_.guiManager->consumeReviewInspectionRequest();
+  if (!request) return;
+  if (!reviewInspection_) reviewInspection_ = std::make_shared<ReviewInspectionSession>();
+  try {
+    applyReviewInspectionRequest(*request);
+  } catch (const std::exception& error) {
+    reviewInspection_->statusIsError = true;
+    reviewInspection_->statusMessage = error.what();
+  }
+}
+
+void RendererFrontend::publishReviewInspectionUi() {
+  if (!subs_.guiManager->reviewInspectionSheetVisible()) return;
+  if (!reviewInspection_) reviewInspection_ = std::make_shared<ReviewInspectionSession>();
+  ui::ReviewInspectionUiState state{.busy = modelLoadPending()};
+  auto& sheet = *reviewInspection_;
+  if (!sheet.uiDirty && sheet.publishedBusy == state.busy) return;
+  state.documentGeneration = sheet.documentGeneration;
+  state.focusId = std::exchange(sheet.focusId, std::nullopt);
+  state.statusMessage = sheet.statusMessage;
+  state.statusIsError = sheet.statusIsError;
+  state.rows.reserve(sheet.checks.size());
+  for (const auto& check : sheet.checks) {
+    const auto* measurement = check.measurementId ? subs_.guiManager->measurementAnnotation(*check.measurementId) : nullptr;
+    state.rows.push_back({check, util::EvaluateInspectionCharacteristic(check, measurement)});
+  }
+  sheet.uiDirty = false;
+  sheet.publishedBusy = state.busy;
+  subs_.guiManager->setReviewInspectionUiState(std::move(state));
 }
 
 void RendererFrontend::installReviewPrimarySource(PreparedReviewProjectSource* candidate) {
@@ -735,6 +957,7 @@ void RendererFrontend::installReviewProjectSnapshot(util::ReviewProject project,
   reviewProject_->refreshAnnotations();
   restoreReviewProjectView();
   revalidateReviewMeasurements(reviewProject_->project.measurements);
+  restoreReviewInspectionChecks(reviewProject_->project.inspectionChecks);
   if (subs_.guiManager) subs_.guiManager->restoreMeasurementAnnotations(reviewProject_->project.measurements);
   reviewMeasurementObservationWitness_.reset();
 }
@@ -815,7 +1038,9 @@ RendererFrontend::CapturedReviewProject RendererFrontend::captureReviewProjectSn
   };
   if (!activePrimaryModelPath_.empty() && !subs_.sceneManager->isDefaultTestSceneActive()) capture(false);
   if (!activeAuxiliaryModelPath_.empty() && subs_.bimManager && subs_.bimManager->hasScene()) capture(true);
-  if (project.sources.empty()) throw std::runtime_error("Open a model before saving a review project.");
+  if (reviewInspection_) project.inspectionChecks = reviewInspection_->checks;
+  if (project.sources.empty() && project.inspectionChecks.empty() && !reviewInspection_ && !reviewProject_)
+    throw std::runtime_error("Open a model or add an inspection characteristic before saving a review project.");
   if (subs_.guiManager) project.measurements = subs_.guiManager->measurementAnnotations();
   if (forceRevalidation) revalidateReviewMeasurements(project.measurements);
 
@@ -862,6 +1087,10 @@ void RendererFrontend::saveReviewProject(const std::filesystem::path& path) {
   if (LowerExtension(path) != ".vsrproject")
     throw std::runtime_error("Save the review project to a .vsrproject file.");
   const auto output = std::filesystem::absolute(path).lexically_normal();
+  if (reviewInspection_)
+    for (const auto& input : reviewInspection_->surveyInputs | std::views::values)
+      if (MeasurementExportAliases(output, input))
+        throw std::runtime_error("Choose a project destination separate from the survey observation.");
   guardReviewRecoverySaveTarget(output);
   auto captured = captureReviewProjectSnapshot(true);
   util::ContentFingerprint fingerprint;
@@ -874,6 +1103,7 @@ void RendererFrontend::saveReviewProject(const std::filesystem::path& path) {
   reviewProject_->refreshAnnotations();
   reviewProject_->diagnostic = "Saved review project.";
   if (subs_.guiManager) subs_.guiManager->updateMeasurementAnnotationObservations(reviewProject_->project.measurements);
+  if (reviewInspection_) reviewInspection_->uiDirty = true;
   onReviewProjectManuallySaved({output, std::move(fingerprint)}, reviewProject_->project);
 }
 
@@ -883,7 +1113,8 @@ void RendererFrontend::publishReviewProjectUi() {
   state.busy = modelLoadPending();
   state.canSave = reviewProject_ ? !reviewProject_->recoveryFailed :
       (!activePrimaryModelPath_.empty() && subs_.sceneManager &&
-       !subs_.sceneManager->isDefaultTestSceneActive()) || !activeAuxiliaryModelPath_.empty();
+       !subs_.sceneManager->isDefaultTestSceneActive()) || !activeAuxiliaryModelPath_.empty() ||
+       hasReviewInspectionChecks();
   if (reviewProject_) {
     state.path = util::pathToUtf8(reviewProject_->path);
     state.diagnostic = reviewProject_->diagnostic;
@@ -894,6 +1125,7 @@ void RendererFrontend::publishReviewProjectUi() {
     state.unresolvedReferences = reviewProject_->unresolvedReferences();
   }
   subs_.guiManager->setReviewProjectUiState(std::move(state));
+  publishReviewInspectionUi();
 }
 
 void RendererFrontend::appendReviewProjectTelemetry(nlohmann::json& json) const {
@@ -949,12 +1181,29 @@ void RendererFrontend::appendReviewProjectTelemetry(nlohmann::json& json) const 
           {"direction", thickness.direction}};
     }
   }
+  if (reviewInspection_ && !reviewInspection_->checks.empty()) {
+    auto& checks = report["inspectionChecks"] = nlohmann::json::array();
+    const auto number = [](std::optional<double> value) {
+      return value ? nlohmann::json(*value) : nlohmann::json(nullptr);
+    };
+    for (const auto& check : reviewInspection_->checks) {
+      const auto attached = check.measurementId ? std::ranges::find(annotations, *check.measurementId,
+          &util::ReviewMeasurement::id) : annotations.end();
+      const auto result = util::EvaluateInspectionCharacteristic(check, attached == annotations.end() ? nullptr : &*attached);
+      checks.push_back({{"id", check.id}, {"name", check.name}, {"unit", util::InspectionUnitLabel(check.unit)},
+          {"outcome", util::InspectionOutcomeLabel(result.outcome)},
+          {"reason", util::InspectionIndeterminateReasonLabel(result.reason)}, {"measured", number(result.measured)},
+          {"signedDeviation", number(result.signedDeviation)}, {"lowerLimit", number(result.lowerLimit)},
+          {"upperLimit", number(result.upperLimit)}, {"differentSourceRevision", result.differentSourceRevision}});
+    }
+  }
 }
 
 void RendererFrontend::processReviewProjectUi() {
   if (!subs_.guiManager) return;
   auto& gui = *subs_.guiManager;
   refreshReviewMeasurementObservations();
+  processReviewInspectionUi();
   processReviewRecoveryUi();
   if (const auto exportPath = gui.consumeMeasurementCsvExportRequest()) {
     try {

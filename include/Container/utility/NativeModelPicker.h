@@ -34,6 +34,11 @@ PickNativeReviewProjectPath(GLFWwindow* owner, NativeReviewProjectPickerMode mod
 [[nodiscard]] std::optional<std::filesystem::path>
 PickNativeDiagnosticsReportPath(GLFWwindow* owner);
 
+[[nodiscard]] std::optional<std::filesystem::path>
+PickNativeInspectionSurveyPath(GLFWwindow* owner);
+[[nodiscard]] std::optional<std::filesystem::path>
+PickNativeInspectionCsvPath(GLFWwindow* owner);
+
 // Checks the extension against the loader capabilities of the current build.
 [[nodiscard]] bool IsSupportedModelFile(const std::filesystem::path& path);
 

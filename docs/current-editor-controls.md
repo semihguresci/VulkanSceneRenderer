@@ -292,6 +292,55 @@ result, the last verified value remains visible with unresolved status.
 **Re-probe saved measurement** updates the existing annotation with a new pick.
 Projects containing thickness measurements use project format version 5.
 
+### Check dimensions against tolerances
+
+Open **View → Inspection sheet**, or select **Check tolerance** on a saved
+measurement. Add a named characteristic with a nominal value, units, and
+signed lower and upper deviations. Both limits are inclusive by default.
+Clear **Include lower limit** or **Include upper limit** to make equality at
+that limit fail. For example, 20 mm with −0.05 mm and +0.10 mm allows
+19.95 through 20.10 mm with the default rule.
+
+Attach a saved geometry measurement, including a fitted diameter or local
+thickness. The sheet shows the measured value, signed deviation, allowed
+range, and outcome. It compares unrounded values converted to metres,
+square metres, cubic metres, or radians. An unresolved unit, a missing
+measurement, or an observation with stale or ambiguous anchors is
+**Indeterminate**.
+
+The first source evidence remains the baseline when you attach a verified
+measurement from an updated part. The original rule continues to apply, and
+the sheet shows the baseline and current source revisions. Save the review
+project to keep the sheet. Projects containing characteristics use format
+version 6. **Export CSV** writes the rules, outcomes, canonical values, and
+both sets of source evidence.
+
+To attach a value from an externally registered survey, open its observation
+JSON with **Attach registered survey**. Use the reference for the measured
+feature, the registration identifier, and the lowercase SHA-256 and byte
+count of the survey dataset. The project records the hash of the observation
+JSON alongside the dataset revision. The captured observation travels with
+the project. An observation declared unverified remains indeterminate.
+
+```json
+{
+  "format": "container.registered-survey-observation",
+  "version": 1,
+  "reference": "Bore A",
+  "registration": "Registered scan R12",
+  "datasetRevision": {
+    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "byteSize": 12000
+  },
+  "value": 20.104,
+  "unit": "mm",
+  "verified": true
+}
+```
+
+The survey unit codes are `m`, `cm`, `mm`, `m2`, `cm2`, `mm2`,
+`m3`, `cm3`, `mm3`, `deg`, and `rad`.
+
 ### Save and share measurement annotations
 
 Select an annotation in **Measurements** to name it, change its visibility,

@@ -95,6 +95,7 @@ struct CameraMotionRequest;
 struct SceneNodeAuthoringRequest;
 struct LightReceiverEditRequest;
 struct MeasurementThicknessPreview;
+struct ReviewInspectionRequest;
 enum class SurfaceSelectionAction;
 }
 namespace container::util {
@@ -106,6 +107,7 @@ struct ReviewProjectSource;
 struct ReviewMeasurement;
 struct ReviewMeasurementAnchor;
 struct ReviewMeasurementAnchorSource;
+struct InspectionCharacteristic;
 enum class ReviewMeasurementKind;
 enum class ReviewMeasurementPlane;
 enum class ReviewMeasurementStatus;
@@ -304,10 +306,12 @@ private:
   struct ModelLoadState;
   std::unique_ptr<ModelLoadState> modelLoad_;
   struct ReviewProjectSession;
+  struct ReviewInspectionSession;
   struct PreparedReviewProjectSource;
   struct CapturedReviewProject;
   struct ReviewRecoveryState;
   std::shared_ptr<ReviewProjectSession> reviewProject_;
+  std::shared_ptr<ReviewInspectionSession> reviewInspection_;
   std::shared_ptr<ReviewRecoveryState> reviewRecovery_;
   std::optional<std::array<uint64_t, 7>> reviewMeasurementObservationWitness_;
   struct SceneMergeHistory;
@@ -1314,6 +1318,12 @@ private:
   void appendBimSunHoursTelemetry(nlohmann::json&) const;
   void processRenderSetupUi();
   void processReviewProjectUi();
+  void restoreReviewInspectionChecks(std::span<const util::InspectionCharacteristic> checks);
+  [[nodiscard]] bool hasReviewInspectionChecks() const;
+  void reserveReviewInspectionMeasurementIds();
+  void processReviewInspectionUi();
+  void applyReviewInspectionRequest(const ui::ReviewInspectionRequest& request);
+  void publishReviewInspectionUi();
   void openReviewProject(const std::filesystem::path& path);
   void installReviewProjectSnapshot(container::util::ReviewProject project,
                                     const std::filesystem::path& manualPath);
@@ -1338,6 +1348,7 @@ private:
   void processSurfaceMeasurementAnnotation();
   bool restoreReviewMeshSelection(const container::util::ReviewMeasurement& measurement);
   void exportReviewMeasurements(const std::filesystem::path& path);
+  [[nodiscard]] util::ReviewProject captureReviewTableSnapshot(const std::filesystem::path& output) const;
   [[nodiscard]] std::optional<container::util::ReviewProjectSelection> reviewMeasurementSourceIdentity(bool bim) const;
   void publishReviewProjectUi();
   void appendReviewProjectTelemetry(nlohmann::json&) const;

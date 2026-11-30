@@ -32,7 +32,8 @@ namespace {
 namespace fs = std::filesystem;
 
 enum class PickerMode {
-  OpenModel, SelectFolder, OpenBcfArchive, OpenReviewProject, SaveReviewProject, SaveDiagnosticsReport
+  OpenModel, SelectFolder, OpenBcfArchive, OpenReviewProject, SaveReviewProject, SaveDiagnosticsReport,
+  OpenInspectionSurvey, SaveInspectionCsv
 };
 
 constexpr std::array<std::string_view, 11> modelExtensions{
@@ -90,7 +91,9 @@ void releasePickerInterface(Interface* instance) { instance->Release(); }
 std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   const PickerApartment apartment;
   const bool report = mode == PickerMode::SaveDiagnosticsReport;
-  const bool saving = report || mode == PickerMode::SaveReviewProject;
+  const bool csv = mode == PickerMode::SaveInspectionCsv;
+  const bool survey = mode == PickerMode::OpenInspectionSurvey;
+  const bool saving = report || csv || mode == PickerMode::SaveReviewProject;
   const bool project = mode == PickerMode::SaveReviewProject || mode == PickerMode::OpenReviewProject;
   IFileDialog* rawDialog = nullptr;
   checkPickerResult(CoCreateInstance(saving ? CLSID_FileSaveDialog : CLSID_FileOpenDialog,
@@ -107,16 +110,18 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   options |= folder ? FOS_PICKFOLDERS : saving ? FOS_OVERWRITEPROMPT | FOS_STRICTFILETYPES : FOS_FILEMUSTEXIST;
   checkPickerResult(dialog->SetOptions(options), "Configure file picker options");
   const auto title = folder ? L"Choose a model folder" : bcf ? L"Open BCF review archive" :
-      report ? L"Save Renderer Diagnostics" : saving ? L"Save Project As" :
+      report ? L"Save Renderer Diagnostics" : csv ? L"Export Inspection Results" :
+      survey ? L"Open Registered Survey Observation" : saving ? L"Save Project As" :
       project ? L"Open Project" : L"Open model";
   checkPickerResult(dialog->SetTitle(title),
                     "Set the file picker title");
   if (!folder) {
-    const auto pattern = report ? std::string("*.txt") : bcf ? std::string("*.bcfzip;*.bcf") : project
-        ? std::string("*") + kReviewProjectExtension : modelFilter(';');
+    const auto pattern = report ? std::string("*.txt") : csv ? std::string("*.csv") :
+        survey ? std::string("*.json") : bcf ? std::string("*.bcfzip;*.bcf") :
+        project ? std::string("*") + kReviewProjectExtension : modelFilter(';');
     const std::wstring widePattern(pattern.begin(), pattern.end());
-    const COMDLG_FILTERSPEC filter{report ? L"Text documents" : bcf ? L"BCF archives" :
-                                             project ? L"Review projects" : L"Scene models",
+    const COMDLG_FILTERSPEC filter{report ? L"Text documents" : csv ? L"CSV tables" : survey ? L"JSON observations" :
+                                  bcf ? L"BCF archives" : project ? L"Review projects" : L"Scene models",
                                   widePattern.c_str()};
     checkPickerResult(dialog->SetFileTypes(1, &filter), "Set file picker filter");
     if (saving) {
@@ -124,6 +129,8 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
       checkPickerResult(dialog->SetDefaultExtension(extension.c_str()), "Set the default file extension");
       if (report)
         checkPickerResult(dialog->SetFileName(L"renderer-diagnostics.txt"), "Set the default report name");
+      if (csv)
+        checkPickerResult(dialog->SetFileName(L"inspection-results.csv"), "Set the default CSV name");
     }
   }
 
@@ -173,25 +180,32 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   const bool folder = mode == PickerMode::SelectFolder;
   const bool bcf = mode == PickerMode::OpenBcfArchive;
   const bool report = mode == PickerMode::SaveDiagnosticsReport;
-  const bool saving = report || mode == PickerMode::SaveReviewProject;
+  const bool csv = mode == PickerMode::SaveInspectionCsv;
+  const bool survey = mode == PickerMode::OpenInspectionSurvey;
+  const bool saving = report || csv || mode == PickerMode::SaveReviewProject;
   const bool project = mode == PickerMode::SaveReviewProject || mode == PickerMode::OpenReviewProject;
   std::string title = folder ? "--title=Choose a model folder" : bcf ? "--title=Open BCF review archive" :
-      report ? "--title=Save Renderer Diagnostics" : saving ? "--title=Save Project As" :
+      report ? "--title=Save Renderer Diagnostics" : csv ? "--title=Export Inspection Results" :
+      survey ? "--title=Open Registered Survey Observation" : saving ? "--title=Save Project As" :
       project ? "--title=Open Project" : "--title=Open model";
   std::string option = folder ? "--directory"
       : report ? "--file-filter=Text documents | *.txt"
+      : csv ? "--file-filter=CSV tables | *.csv"
+      : survey ? "--file-filter=JSON observations | *.json"
       : bcf ? "--file-filter=BCF archives | *.bcfzip *.bcf"
       : project ? std::string("--file-filter=Review projects | *") + kReviewProjectExtension
             : "--file-filter=Scene models | " + modelFilter(' ');
   char save[] = "--save";
   char overwrite[] = "--confirm-overwrite";
   char reportName[] = "--filename=renderer-diagnostics.txt";
+  char csvName[] = "--filename=inspection-results.csv";
   std::vector argv{name.data(), selector.data(), title.data(), option.data()};
   if (saving) {
     argv.push_back(save);
     argv.push_back(overwrite);
   }
   if (report) argv.push_back(reportName);
+  if (csv) argv.push_back(csvName);
   argv.push_back(nullptr);
 
   posix_spawn_file_actions_t actions;
@@ -321,6 +335,16 @@ std::optional<fs::path> PickNativeReviewProjectPath(GLFWwindow* owner, NativeRev
 
 std::optional<fs::path> PickNativeDiagnosticsReportPath(GLFWwindow* owner) {
   return pickDialog(owner, PickerMode::SaveDiagnosticsReport);
+}
+
+std::optional<fs::path> PickNativeInspectionSurveyPath(GLFWwindow* owner) {
+  return pickDialog(owner, PickerMode::OpenInspectionSurvey);
+}
+
+std::optional<fs::path> PickNativeInspectionCsvPath(GLFWwindow* owner) {
+  auto path = pickDialog(owner, PickerMode::SaveInspectionCsv);
+  if (path && path->extension().empty()) *path += ".csv";
+  return path;
 }
 
 ModelFolderIndex IndexModelFolder(const fs::path& folder, std::stop_token stop, std::size_t maxFiles) {

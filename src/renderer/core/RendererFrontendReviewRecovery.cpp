@@ -209,7 +209,7 @@ void RendererFrontend::beginReviewRecoveryContext(const util::ReviewProjectRecov
     return;
   }
   try {
-    if (reviewProject_ || !activePrimaryModelPath_.empty() || !activeAuxiliaryModelPath_.empty())
+    if (reviewProject_ || reviewInspection_ || !activePrimaryModelPath_.empty() || !activeAuxiliaryModelPath_.empty())
       state.baseline = util::FingerprintReviewProject(captureReviewProjectRecoverySnapshot());
   } catch (const std::exception& error) {
     state.checkpointDiagnostic = "Review checkpoint unavailable. " + std::string(error.what());
@@ -258,7 +258,7 @@ void RendererFrontend::updateReviewRecovery(bool force) {
   state.settle(force);
   const auto now = Clock::now();
   if (state.checkpoint.valid() || (!force && (modelLoadPending() || now < state.nextProbe)) ||
-      (!reviewProject_ && activePrimaryModelPath_.empty() && activeAuxiliaryModelPath_.empty()))
+      (!reviewProject_ && !reviewInspection_ && activePrimaryModelPath_.empty() && activeAuxiliaryModelPath_.empty()))
     return;
   state.nextProbe = now + kProbeInterval;
   try {
@@ -270,7 +270,7 @@ void RendererFrontend::updateReviewRecovery(bool force) {
          recovered = state.recovered, due, project = std::move(snapshot)] {
           CheckpointResult result;
           result.signature = util::FingerprintReviewProject(project);
-          result.dirty = recovered || (baseline && *baseline != result.signature);
+          result.dirty = recovered || (baseline ? *baseline != result.signature : !project.inspectionChecks.empty());
           try {
             if (result.dirty && due && stored != result.signature)
               result.checkpoint = writer->checkpoint(project, base);

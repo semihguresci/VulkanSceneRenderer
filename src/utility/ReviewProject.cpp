@@ -15,9 +15,11 @@
 #include <locale>
 #include <numbers>
 #include <ranges>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -30,6 +32,7 @@ constexpr std::string_view kFormat = "VulkanSceneRendererReviewProject";
 constexpr uint32_t kVersionBeforeCircles = 3;
 constexpr uint32_t kCircleVersion = 4;
 constexpr uint32_t kThicknessVersion = 5;
+constexpr uint32_t kInspectionVersion = 6;
 constexpr size_t kMaxProjectBytes = 32 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxSources = 1024;
@@ -52,6 +55,15 @@ constexpr std::array kSnapKinds{"hitPoint"sv, "vertex"sv, "edge"sv, "edgeMidpoin
 constexpr std::array kMeasurementPlanes{"asDrawn"sv, "xy"sv, "xz"sv, "yz"sv};
 constexpr std::array kCircleModes{"rimPoints"sv, "closedBoundary"sv};
 constexpr std::array kThicknessModes{"inwardNormal"sv, "explicitWorld"sv};
+constexpr std::array kInspectionUnits{"m"sv, "cm"sv, "mm"sv, "m^2"sv, "cm^2"sv, "mm^2"sv,
+                                     "m^3"sv, "cm^3"sv, "mm^3"sv, "deg"sv, "rad"sv};
+constexpr std::array kInspectionCanonicalUnits{"m"sv, "m"sv, "m"sv, "m^2"sv, "m^2"sv, "m^2"sv,
+                                              "m^3"sv, "m^3"sv, "m^3"sv, "rad"sv, "rad"sv};
+constexpr std::array kInspectionOrigins{"modelGeometry"sv, "registeredSurvey"sv};
+constexpr std::array kInspectionOutcomes{"pass"sv, "belowLowerLimit"sv, "aboveUpperLimit"sv, "indeterminate"sv};
+constexpr std::array kInspectionReasons{"none"sv, "invalidRule"sv, "missingObservation"sv, "unverifiedObservation"sv,
+    "sourceChanged"sv, "unresolvedObservation"sv, "ambiguousObservation"sv, "unknownUnits"sv,
+    "incompatibleUnits"sv, "unregisteredSurvey"sv, "invalidValue"sv};
 
 [[noreturn]] void Invalid(std::string_view reason) {
   throw std::invalid_argument("Review project: " + std::string(reason));
@@ -407,6 +419,62 @@ Json WriteMeasurement(const ReviewMeasurement &measurement) {
   return result;
 }
 
+InspectionObservationProvenance ReadInspectionProvenance(const Json &value) {
+  Fields(value, 4, "inspection provenance");
+  InspectionObservationProvenance provenance{
+      .origin = ReadEnum<InspectionObservationOrigin>(value.at("origin"), kInspectionOrigins),
+      .reference = value.at("reference").get<std::string>(),
+      .registration = value.at("registration").get<std::string>()};
+  const auto &sources = value.at("sources");
+  if (!sources.is_array() || sources.size() > kMaxSources) Invalid("too many inspection source revisions");
+  for (const auto &source : sources) {
+    Fields(source, 2, "inspection source revision");
+    provenance.sources.push_back({source.at("sourceKey").get<std::string>(), ReadFingerprint(source.at("fingerprint"))});
+  }
+  return provenance;
+}
+
+Json WriteInspectionProvenance(const InspectionObservationProvenance &provenance) {
+  Json sources = Json::array();
+  for (const auto &source : provenance.sources)
+    sources.push_back({{"sourceKey", source.sourceKey}, {"fingerprint", WriteFingerprint(source.fingerprint)}});
+  return {{"origin", EnumName(provenance.origin, kInspectionOrigins)}, {"sources", std::move(sources)},
+          {"reference", provenance.reference}, {"registration", provenance.registration}};
+}
+
+InspectionSurveyObservation ReadInspectionSurvey(const Json &value) {
+  Fields(value, 4, "inspection survey observation");
+  return {.value = ReadNumber(value.at("value")), .unit = ReadEnum<InspectionUnit>(value.at("unit"), kInspectionUnits),
+          .verified = value.at("verified").get<bool>(), .provenance = ReadInspectionProvenance(value.at("provenance"))};
+}
+
+Json WriteInspectionSurvey(const InspectionSurveyObservation &survey) {
+  return {{"value", survey.value}, {"unit", EnumName(survey.unit, kInspectionUnits)}, {"verified", survey.verified},
+          {"provenance", WriteInspectionProvenance(survey.provenance)}};
+}
+
+InspectionCharacteristic ReadInspectionCharacteristic(const Json &value) {
+  Fields(value, 11, "inspection characteristic");
+  InspectionCharacteristic check{
+      .id = ReadUnsigned<uint32_t>(value.at("id")), .name = value.at("name").get<std::string>(),
+      .unit = ReadEnum<InspectionUnit>(value.at("unit"), kInspectionUnits), .nominal = ReadNumber(value.at("nominal")),
+      .lowerDeviation = ReadNumber(value.at("lowerDeviation")), .upperDeviation = ReadNumber(value.at("upperDeviation")),
+      .includeLower = value.at("includeLower").get<bool>(), .includeUpper = value.at("includeUpper").get<bool>(),
+      .measurementId = ReadIndex(value.at("measurementId"))};
+  if (const auto &survey = value.at("survey"); !survey.is_null()) check.survey = ReadInspectionSurvey(survey);
+  if (const auto &baseline = value.at("baseline"); !baseline.is_null()) check.baseline = ReadInspectionProvenance(baseline);
+  return check;
+}
+
+Json WriteInspectionCharacteristic(const InspectionCharacteristic &check) {
+  return {{"id", check.id}, {"name", check.name}, {"unit", EnumName(check.unit, kInspectionUnits)},
+          {"nominal", check.nominal}, {"lowerDeviation", check.lowerDeviation}, {"upperDeviation", check.upperDeviation},
+          {"includeLower", check.includeLower}, {"includeUpper", check.includeUpper},
+          {"measurementId", WriteOptional(check.measurementId)},
+          {"survey", check.survey ? WriteInspectionSurvey(*check.survey) : Json(nullptr)},
+          {"baseline", check.baseline ? WriteInspectionProvenance(*check.baseline) : Json(nullptr)}};
+}
+
 ReviewProjectSourceKind ObjectReferenceKind(const ReviewProjectSelection &object) {
   if (!SafeText(object.sourceKey, 128)) Invalid("object reference requires a source key");
   ValidateFingerprint(object.fingerprint);
@@ -641,6 +709,54 @@ void ValidateMeasurements(std::span<const ReviewMeasurement> measurements, bool 
   }
 }
 
+void ValidateInspectionProvenance(const InspectionObservationProvenance &provenance, size_t &remainingRevisions,
+                                  bool requireRegisteredSurvey) {
+  (void)EnumName(provenance.origin, kInspectionOrigins);
+  if ((!provenance.reference.empty() && !SafeText(provenance.reference, 4096)) ||
+      (!provenance.registration.empty() && !SafeText(provenance.registration, 4096)) ||
+      (provenance.origin == InspectionObservationOrigin::ModelGeometry && !provenance.registration.empty()))
+    Invalid("invalid inspection source reference or registration");
+  if (provenance.sources.size() > kMaxSources || provenance.sources.size() > remainingRevisions)
+    Invalid("too many inspection source revisions");
+  remainingRevisions -= provenance.sources.size();
+  std::set<std::tuple<std::string_view, std::string_view, uint64_t>> seen;
+  size_t surveyDatasets{}, surveyObservations{};
+  for (const auto &source : provenance.sources) {
+    if (!SafeText(source.sourceKey, 128)) Invalid("invalid inspection source key");
+    ValidateFingerprint(source.fingerprint);
+    if (!seen.emplace(source.sourceKey, source.fingerprint.digest, source.fingerprint.byteSize).second)
+      Invalid("duplicate inspection source revision");
+    surveyDatasets += source.sourceKey == kInspectionSurveyDatasetSourceKey;
+    surveyObservations += source.sourceKey == kInspectionSurveyObservationSourceKey;
+  }
+  if (requireRegisteredSurvey && (provenance.reference.empty() || provenance.registration.empty() ||
+                                  surveyDatasets != 1 || surveyObservations != 1))
+    Invalid("registered survey data requires the observation and dataset revisions, reference and registration");
+}
+
+void ValidateInspectionCharacteristics(std::span<const InspectionCharacteristic> checks) {
+  if (checks.size() > kMaxInspectionChecks) Invalid("too many inspection characteristics");
+  size_t remainingRevisions = kMaxDependencies;
+  std::unordered_set<uint32_t> ids;
+  for (const auto &check : checks) {
+    if (!check.id || check.id == std::numeric_limits<uint32_t>::max() || !ids.insert(check.id).second ||
+        !SafeText(check.name, 512) || !IsValidInspectionRule(check))
+      Invalid("invalid or duplicate inspection characteristic");
+    if (check.measurementId && (!*check.measurementId || *check.measurementId == std::numeric_limits<uint32_t>::max() || check.survey))
+      Invalid("inspection characteristic requires at most one observation attachment");
+    if (check.survey) {
+      const auto &survey = *check.survey;
+      (void)EnumName(survey.unit, kInspectionUnits);
+      if (!std::isfinite(survey.value) || survey.provenance.origin != InspectionObservationOrigin::RegisteredSurvey)
+        Invalid("invalid registered survey observation");
+      ValidateInspectionProvenance(survey.provenance, remainingRevisions, survey.verified);
+    }
+    if (check.baseline)
+      ValidateInspectionProvenance(*check.baseline, remainingRevisions,
+          check.baseline->origin == InspectionObservationOrigin::RegisteredSurvey);
+  }
+}
+
 void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes = false) {
   if (project.sources.size() > kMaxSources || project.annotationPaths.size() > kMaxAnnotations)
     Invalid("too many sources or annotation references");
@@ -676,6 +792,7 @@ void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes 
   }
   for (const auto &annotation : project.annotationPaths) ValidatePath(annotation);
   ValidateMeasurements(project.measurements, legacyMeasurementShapes);
+  ValidateInspectionCharacteristics(project.inspectionChecks);
   if (!project.selection) return;
   const auto &selection = *project.selection;
   const auto source = sourceKinds.find(selection.sourceKey);
@@ -750,10 +867,16 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
     if (measurement.thickness) version = kThicknessVersion;
     measurements.push_back(WriteMeasurement(measurement));
   }
-  const Json root{{"format", kFormat}, {"version", version}, {"sources", std::move(sources)},
+  if (!project.inspectionChecks.empty()) version = kInspectionVersion;
+  Json root{{"format", kFormat}, {"version", version}, {"sources", std::move(sources)},
                   {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
                   {"selection", project.selection ? WriteSelection(*project.selection) : Json(nullptr)},
                   {"annotationPaths", std::move(annotations)}, {"measurements", std::move(measurements)}};
+  if (version >= kInspectionVersion) {
+    auto &checks = root["inspectionChecks"];
+    checks = Json::array();
+    for (const auto &check : project.inspectionChecks) checks.push_back(WriteInspectionCharacteristic(check));
+  }
   auto bytes = root.dump(indent) + '\n';
   if (bytes.size() > kMaxProjectBytes) Invalid("the file exceeds the 32 MiB size limit");
   return bytes;
@@ -858,9 +981,9 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     const auto root = ReadDocument(file, fileFingerprint ? &observed : nullptr);
     if (!root.is_object()) Invalid("invalid manifest fields");
     const auto version = ReadUnsigned<uint32_t>(root.at("version"));
-    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kThicknessVersion)
+    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kInspectionVersion)
       Invalid("unsupported project format or version");
-    Fields(root, version == 1 ? 7 : 8, "manifest");
+    Fields(root, version == 1 ? 7 : (version >= kInspectionVersion ? 9 : 8), "manifest");
     const auto &sources = root.at("sources");
     const auto &annotations = root.at("annotationPaths");
     if (!sources.is_array() || sources.size() > kMaxSources || !annotations.is_array() || annotations.size() > kMaxAnnotations)
@@ -880,6 +1003,12 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
       project.measurements.reserve(measurements.size());
       for (const auto &measurement : measurements)
         project.measurements.push_back(ReadMeasurement(measurement, remainingAnchors, version));
+    }
+    if (version >= kInspectionVersion) {
+      const auto &checks = root.at("inspectionChecks");
+      if (!checks.is_array() || checks.size() > kMaxInspectionChecks) Invalid("too many inspection characteristics");
+      project.inspectionChecks.reserve(checks.size());
+      for (const auto &check : checks) project.inspectionChecks.push_back(ReadInspectionCharacteristic(check));
     }
     ValidateProject(project, version == 2);
     if (fileFingerprint) *fileFingerprint = std::move(observed);
@@ -1053,13 +1182,105 @@ std::string ExportReviewMeasurementsCsv(std::span<const ReviewMeasurement> measu
   return csv;
 }
 
-void SaveReviewMeasurementsCsv(const fs::path &path, const ReviewProject &project) {
+std::string ExportReviewInspectionCsv(const ReviewProject &project) {
+  ValidateMeasurements(project.measurements);
+  ValidateInspectionCharacteristics(project.inspectionChecks);
+  std::unordered_map<uint32_t, const ReviewMeasurement *> measurements;
+  for (const auto &measurement : project.measurements) measurements.emplace(measurement.id, &measurement);
+
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << std::setprecision(std::numeric_limits<double>::max_digits10)
+      << "id,name,unit,nominal,lower_deviation,upper_deviation,include_lower,include_upper,"
+         "lower_limit,upper_limit,measured,signed_deviation,canonical_unit,canonical_nominal,canonical_lower_limit,"
+         "canonical_upper_limit,canonical_measured,canonical_signed_deviation,outcome,indeterminate_reason,"
+         "observation_origin,measurement_id,measurement_kind,measurement_status,baseline_provenance_json,"
+         "current_provenance_json,different_source_revision\r\n";
+  const auto writeNumber = [&](std::optional<double> value) {
+    if (value) out << *value;
+    out << ',';
+  };
+  for (const auto &check : project.inspectionChecks) {
+    const auto found = check.measurementId ? measurements.find(*check.measurementId) : measurements.end();
+    const auto *measurement = found != measurements.end() ? found->second : nullptr;
+    const auto evaluation = EvaluateInspectionCharacteristic(check, measurement);
+    const auto canonical = [&](std::optional<double> value) {
+      return value ? CanonicalInspectionValue(*value, check.unit) : std::nullopt;
+    };
+    const auto nominalCanonical = canonical(check.nominal);
+    std::optional<double> measuredCanonical;
+    // Use the exact model observation used by the comparison. Converting back
+    // from the presentation unit can change a value close to either bound.
+    if (evaluation.measured) {
+      if (check.survey) measuredCanonical = CanonicalInspectionValue(check.survey->value, check.survey->unit);
+      else if (measurement) measuredCanonical = measurement->canonicalValue;
+    }
+    out << check.id << ',';
+    WriteCsvText(out, check.name, true);
+    out << ',';
+    WriteCsvText(out, EnumName(check.unit, kInspectionUnits));
+    out << ',' << check.nominal << ',' << check.lowerDeviation << ',' << check.upperDeviation << ','
+        << (check.includeLower ? "true" : "false") << ',' << (check.includeUpper ? "true" : "false") << ',';
+    writeNumber(evaluation.lowerLimit);
+    writeNumber(evaluation.upperLimit);
+    writeNumber(evaluation.measured);
+    writeNumber(evaluation.signedDeviation);
+    WriteCsvText(out, EnumName(check.unit, kInspectionCanonicalUnits));
+    out << ',';
+    writeNumber(nominalCanonical);
+    writeNumber(canonical(evaluation.lowerLimit));
+    writeNumber(canonical(evaluation.upperLimit));
+    writeNumber(measuredCanonical);
+    writeNumber(measuredCanonical && nominalCanonical ? std::optional{*measuredCanonical - *nominalCanonical}
+                                                     : std::nullopt);
+    out << EnumName(evaluation.outcome, kInspectionOutcomes) << ',' << EnumName(evaluation.reason, kInspectionReasons) << ',';
+    if (evaluation.provenance) out << EnumName(evaluation.provenance->origin, kInspectionOrigins);
+    else if (check.survey) out << EnumName(InspectionObservationOrigin::RegisteredSurvey, kInspectionOrigins);
+    else if (check.measurementId) out << EnumName(InspectionObservationOrigin::ModelGeometry, kInspectionOrigins);
+    out << ',';
+    if (check.measurementId) out << *check.measurementId;
+    out << ',';
+    if (measurement) out << EnumName(measurement->kind, kMeasurementKinds);
+    out << ',';
+    if (measurement) out << EnumName(measurement->status, kMeasurementStatuses);
+    out << ',';
+    if (check.baseline) WriteCsvText(out, WriteInspectionProvenance(*check.baseline).dump());
+    out << ',';
+    if (evaluation.provenance) WriteCsvText(out, WriteInspectionProvenance(*evaluation.provenance).dump());
+    out << ',';
+    if (check.baseline && evaluation.provenance) out << (evaluation.differentSourceRevision ? "true" : "false");
+    out << "\r\n";
+  }
+  auto csv = std::move(out).str();
+  if (csv.size() > kMaxProjectBytes) Invalid("the inspection table exceeds the 32 MiB size limit");
+  return csv;
+}
+
+namespace {
+
+fs::path ReviewCsvTarget(const fs::path &path, const ReviewProject &project) {
   const auto file = ProjectFile(path);
   auto extension = GenericPath(file.extension());
   std::ranges::transform(extension, extension.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  if (extension != ".csv") Invalid("measurement table destination requires a .csv extension");
+  if (extension != ".csv") Invalid("review table destination requires a .csv extension");
   ValidateSaveTarget(file, project);
+  return file;
+}
+
+}  // namespace
+
+void SaveReviewMeasurementsCsv(const fs::path &path, const ReviewProject &project) {
+  const auto file = ReviewCsvTarget(path, project);
   writeFileAtomically(file, ExportReviewMeasurementsCsv(project.measurements));
+}
+
+void SaveReviewInspectionCsv(const fs::path &path, const ReviewProject &project, const fs::path &projectPath,
+                             bool replaceExisting) {
+  const auto file = ReviewCsvTarget(path, project);
+  if (!projectPath.empty() && FileAlias(file, ProjectFile(projectPath)))
+    Invalid("the inspection table destination is the review project file");
+  writeFileAtomically(file, ExportReviewInspectionCsv(project),
+                      replaceExisting ? AtomicFilePublication::ReplaceExisting : AtomicFilePublication::CreateNew);
 }
 
 }  // namespace container::util

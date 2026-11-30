@@ -241,7 +241,7 @@ TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   auto future = bytes;
   const auto version = future.find("\"version\": 3");
   ASSERT_NE(version, std::string::npos);
-  future[version + std::string_view("\"version\": ").size()] = '6';
+  future[version + std::string_view("\"version\": ").size()] = '7';
   writeFileAtomically(manifest, future);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
 }
@@ -774,6 +774,169 @@ TEST_F(ReviewProjectTest, RejectsInvalidThicknessBeforePublishingOrThroughAnOlde
   old[version + std::string_view("\"version\": ").size()] = '4';
   writeFileAtomically(manifest, old);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+}
+
+InspectionCharacteristic BoreCheck(uint32_t id) {
+  return {.id = id, .name = "Bore", .unit = InspectionUnit::Millimeters, .nominal = 20.0,
+          .lowerDeviation = -.05, .upperDeviation = .10};
+}
+
+std::vector<std::string> InspectionCsvCells(std::string_view row) {
+  std::vector<std::string> cells(1);
+  bool quoted = false;
+  for (size_t index = 0; index < row.size(); ++index) {
+    const auto ch = row[index];
+    if (ch == '"') {
+      if (quoted && index + 1 < row.size() && row[index + 1] == '"') {
+        cells.back() += ch;
+        ++index;
+      } else {
+        quoted = !quoted;
+      }
+    } else if (!quoted && ch == ',') {
+      cells.emplace_back();
+    } else {
+      cells.back() += ch;
+    }
+  }
+  return cells;
+}
+
+TEST_F(ReviewProjectTest, PersistsBaselineAcrossReattachmentAndExportsUnroundedInspection) {
+  auto project = Project();
+  const auto originalMeasurement = VerifiedRuler(project.sources[0], 81, 1.0);
+  auto check = BoreCheck(1);
+  check.name = "=Bore, \"north\"";
+  check.includeLower = false;
+  check.baseline = InspectionProvenanceForMeasurement(originalMeasurement);
+  check.measurementId = 82;
+
+  // Explicitly attach an observation on a new source revision. Its millimetre
+  // display rounds to 20.10, but the exact metre value exceeds the upper bound.
+  writeFileAtomically(primary, "revised primary glTF");
+  project.sources[0].fingerprint = FingerprintFileContent(primary);
+  auto revised = VerifiedRuler(project.sources[0], *check.measurementId, 1.0);
+  revised.canonicalValue = .020104;
+  revised.horizontalDistance = revised.canonicalValue;
+  revised.anchors[1].worldPosition[0] = revised.anchors[0].worldPosition[0] + revised.canonicalValue;
+  project.measurements = {revised, CircleAnnotation(project.sources[1], 91, .001, ReviewMeasurementCircleMode::RimPoints, 7)};
+  auto missing = BoreCheck(2);
+  missing.measurementId = 99;
+  missing.baseline = check.baseline;
+  auto stale = revised;
+  stale.id = 83;
+  stale.status = ReviewMeasurementStatus::SourceChanged;
+  stale.anchors.front().status = ReviewMeasurementStatus::SourceChanged;
+  project.measurements.push_back(stale);
+  auto staleCheck = BoreCheck(3);
+  staleCheck.measurementId = stale.id;
+  staleCheck.baseline = check.baseline;
+  project.inspectionChecks = {check, missing, staleCheck};
+
+  SaveReviewProject(manifest, project);
+  const auto bytes = ReadText(manifest);
+  EXPECT_NE(bytes.find("\"version\": 6"), std::string::npos);
+  const auto loaded = LoadReviewProject(manifest);
+  EXPECT_EQ(loaded.inspectionChecks, project.inspectionChecks);
+  EXPECT_EQ(FingerprintReviewProject(loaded), FingerprintReviewProject(project));
+  ASSERT_EQ(loaded.measurements.size(), 3u);
+  EXPECT_EQ(loaded.measurements[1].circle, project.measurements[1].circle);
+
+  const auto csv = ExportReviewInspectionCsv(loaded);
+  const auto headerEnd = csv.find("\r\n");
+  ASSERT_NE(headerEnd, std::string::npos);
+  const auto rowEnd = csv.find("\r\n", headerEnd + 2);
+  ASSERT_NE(rowEnd, std::string::npos);
+  const auto columns = InspectionCsvCells(std::string_view(csv).substr(0, headerEnd));
+  const auto row = InspectionCsvCells(std::string_view(csv).substr(headerEnd + 2, rowEnd - headerEnd - 2));
+  ASSERT_EQ(row.size(), columns.size());
+  const auto cell = [&](std::string_view column) -> const std::string & {
+    const auto found = std::ranges::find(columns, column);
+    if (found == columns.end()) throw std::runtime_error("inspection CSV column missing");
+    return row.at(static_cast<size_t>(found - columns.begin()));
+  };
+  EXPECT_EQ(cell("name"), "'=Bore, \"north\"");
+  EXPECT_EQ(cell("include_lower"), "false");
+  EXPECT_EQ(cell("include_upper"), "true");
+  EXPECT_EQ(cell("canonical_unit"), "m");
+  EXPECT_DOUBLE_EQ(std::stod(cell("canonical_measured")), revised.canonicalValue);
+  EXPECT_DOUBLE_EQ(std::stod(cell("canonical_upper_limit")), .0201);
+  EXPECT_EQ(cell("outcome"), "aboveUpperLimit");
+  EXPECT_EQ(cell("observation_origin"), "modelGeometry");
+  EXPECT_EQ(cell("different_source_revision"), "true");
+  ASSERT_TRUE(check.baseline && !check.baseline->sources.empty());
+  EXPECT_NE(cell("baseline_provenance_json").find(check.baseline->sources.front().fingerprint.digest), std::string::npos);
+  const auto current = InspectionProvenanceForMeasurement(revised);
+  ASSERT_FALSE(current.sources.empty());
+  EXPECT_NE(cell("current_provenance_json").find(current.sources.front().fingerprint.digest), std::string::npos);
+  EXPECT_NE(csv.substr(rowEnd + 2).find("indeterminate,missingObservation,modelGeometry,99"), std::string::npos);
+  const auto staleStart = csv.rfind("\r\n", csv.size() - 3);
+  ASSERT_NE(staleStart, std::string::npos);
+  const auto staleRow = InspectionCsvCells(std::string_view(csv).substr(staleStart + 2, csv.size() - staleStart - 4));
+  ASSERT_EQ(staleRow.size(), columns.size());
+  EXPECT_EQ(staleRow.at(static_cast<size_t>(std::ranges::find(columns, "outcome") - columns.begin())), "indeterminate");
+  EXPECT_EQ(staleRow.at(static_cast<size_t>(std::ranges::find(columns, "indeterminate_reason") - columns.begin())), "sourceChanged");
+  EXPECT_TRUE(staleRow.at(static_cast<size_t>(std::ranges::find(columns, "canonical_measured") - columns.begin())).empty());
+
+  auto old = bytes;
+  const auto version = old.find("\"version\": 6");
+  ASSERT_NE(version, std::string::npos);
+  old[version + std::string_view("\"version\": ").size()] = '5';
+  writeFileAtomically(manifest, old);
+  EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+}
+
+TEST_F(ReviewProjectTest, RetainsPortableRegisteredSurveyAndProtectsInspectionExportTargets) {
+  auto project = Project();
+  auto check = BoreCheck(12);
+  check.survey = InspectionSurveyObservation{
+      .value = .0201, .unit = InspectionUnit::Meters, .verified = true,
+      .provenance = {.origin = InspectionObservationOrigin::RegisteredSurvey,
+          .sources = {{std::string(kInspectionSurveyDatasetSourceKey), FingerprintFileContent(dependency)},
+                      {std::string(kInspectionSurveyObservationSourceKey), FingerprintFileContent(annotation)}},
+          .reference = "Station B, observation 13", .registration = "RTN registry sample 2"}};
+  check.baseline = check.survey->provenance;
+  project.inspectionChecks = {check};
+  SaveReviewProject(manifest, project);
+  const auto bytes = ReadText(manifest);
+  const auto reopened = LoadReviewProject(manifest);
+  EXPECT_EQ(reopened.inspectionChecks, project.inspectionChecks);
+  const auto csv = ExportReviewInspectionCsv(reopened);
+  EXPECT_NE(csv.find("pass,none,registeredSurvey"), std::string::npos);
+  EXPECT_NE(csv.find(check.survey->provenance.reference), std::string::npos);
+  EXPECT_NE(csv.find(check.survey->provenance.registration), std::string::npos);
+  for (const auto &source : check.survey->provenance.sources)
+    EXPECT_NE(csv.find(source.fingerprint.digest), std::string::npos);
+
+  auto unsaved = reopened;
+  // A standalone table can receive incomplete source rows used only to
+  // protect loaded asset paths and dependencies from being overwritten.
+  unsaved.sources[0].key.clear();
+  const auto report = folder / "inspection.csv";
+  SaveReviewInspectionCsv(report, unsaved, manifest, false);
+  EXPECT_EQ(ReadText(report), csv);
+  EXPECT_THROW(SaveReviewInspectionCsv(report, reopened, manifest, false), std::runtime_error);
+  EXPECT_EQ(ReadText(report), csv);
+
+  const auto alias = folder / "project-alias.csv";
+  fs::create_hard_link(manifest, alias);
+  EXPECT_THROW(SaveReviewInspectionCsv(alias, reopened, manifest), std::invalid_argument);
+  EXPECT_EQ(ReadText(manifest), bytes);
+  const auto sourceAlias = folder / "model-alias.csv";
+  const auto originalSource = FingerprintFileContent(primary);
+  fs::create_hard_link(primary, sourceAlias);
+  EXPECT_THROW(SaveReviewInspectionCsv(sourceAlias, reopened, manifest), std::invalid_argument);
+  EXPECT_EQ(FingerprintFileContent(primary), originalSource);
+  auto invalid = reopened;
+  invalid.inspectionChecks[0].measurementId = 81;
+  EXPECT_THROW(SaveReviewProject(manifest, invalid), std::invalid_argument);
+  invalid = reopened;
+  invalid.inspectionChecks[0].survey->provenance.sources.pop_back();
+  EXPECT_THROW(SaveReviewProject(manifest, invalid), std::invalid_argument);
+  invalid = reopened;
+  invalid.inspectionChecks[0].id = std::numeric_limits<uint32_t>::max();
+  EXPECT_THROW(SaveReviewProject(manifest, invalid), std::invalid_argument);
+  EXPECT_EQ(ReadText(manifest), bytes);
 }
 
 TEST_F(ReviewProjectTest, RejectsInvalidLoopPartitionsAndFaceCountsBeforePublishing) {
