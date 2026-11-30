@@ -1589,6 +1589,8 @@ def exercise_survey(probe, work, expected_revision):
             assert row['rawXyz'] == list(raw(delta)) and row['rgb'] == [220, 50, 35], row
             point(row['projectMetres'], project(delta), tolerance=1e-8)
         point(fitted['surveyObjects'][0]['origin'], translation, tolerance=1e-6)
+        expect_survey_rollback(editor, fitted, 'fit-survey', 'different IFC source',
+                               sourceKey='other-source', surveyLandmarks=landmarks)
 
         def capture_survey_view(name):
             editor.command('aim', eye=(1, 1.6, 7.25), yaw=90)
@@ -1634,8 +1636,12 @@ def exercise_survey(probe, work, expected_revision):
             assert colored.size == baseline.size
             width, height = colored.size
             region = (width // 6, height // 5, width * 5 // 6, height * 4 // 5)
-            scan_pixels = colored.convert('RGB').crop(region).getdata()
-            base_pixels = baseline.convert('RGB').crop(region).getdata()
+            def rgb_pixels(image):
+                channels = iter(image.convert('RGB').crop(region).tobytes())
+                return zip(channels, channels, channels, strict=True)
+
+            scan_pixels = rgb_pixels(colored)
+            base_pixels = rgb_pixels(baseline)
             colored_witnesses = sum(
                 green > red + 25 and blue > red + 25 and
                 max(abs(value - base) for value, base in zip((red, green, blue), unadorned, strict=True)) > 20
