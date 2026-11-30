@@ -137,6 +137,20 @@ void RendererFrontend::processAssemblyPartsUi() {
   if (state.scene != context) {
     state.scene = context;
     state.liveSource = hasSource ? reviewMeasurementSourceIdentity(false) : std::nullopt;
+    if (hasSource && !state.liveSource && std::ranges::count(state.saved, activeScene, &util::ReviewAssemblyParts::scene) == 1) {
+      // A project can retain an unavailable old source while the user opens
+      // a newer glTF directly. Use its loaded fingerprint only to offer an
+      // explicit numbering restart, without applying the old mappings.
+      const auto saved = std::ranges::find(state.saved, activeScene, &util::ReviewAssemblyParts::scene);
+      try {
+        const auto source = captureReviewProjectSource(false);
+        const auto revision = util::ReviewProjectSourceRevision(source);
+        if (revision != saved->revision)
+          state.liveSource = util::ReviewProjectSelection{.sourceKey = saved->sourceKey, .fingerprint = revision};
+      } catch (const std::exception&) {
+        // The loaded scene does not have a portable source inventory.
+      }
+    }
     state.scope.reset();
     state.numberingNeedsRestart = false;
     state.showCallouts = false;
@@ -149,6 +163,7 @@ void RendererFrontend::processAssemblyPartsUi() {
     state.rebuild = true;
     state.hierarchyRevision = sceneGraph_.hierarchyRevision();
     ++state.generation;
+    if (!hasSource && !state.saved.empty()) state.numberingNeedsRestart = true;
     if (hasSource) {
       const auto scope = std::ranges::find_if(state.saved, [&](const auto& saved) {
         return saved.scene == activeScene && (!state.liveSource || saved.sourceKey == state.liveSource->sourceKey);
@@ -338,8 +353,10 @@ void RendererFrontend::processAssemblyPartsUi() {
   } else {
     view.selectionDiagnostic = "Select an occurrence to see its part row.";
   }
-  if (view.diagnostic.empty() && state.numberingNeedsRestart)
-    view.diagnostic = "The saved list belongs to another source revision. Review it before restarting numbering.";
+  if (view.diagnostic.empty() && state.numberingNeedsRestart) {
+    view.diagnostic = state.liveSource ? "The saved list belongs to another source revision. Review it before restarting numbering." :
+                                        "The saved parts list needs a verified glTF source before numbers can be used.";
+  }
   if (gui.assemblyPartsVisible()) {
     view.flatRows.reserve(state.catalog.rows.size());
     for (const auto& row : state.catalog.rows)
