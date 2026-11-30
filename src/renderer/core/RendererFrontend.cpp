@@ -3235,6 +3235,34 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     }
   }
 
+  if (telemetry) {
+    // A resize after Present can replace the swapchain before endFrame().
+    // Read the resources that belong to the submitted image and generation.
+    const auto &swapchain = svc_.swapChainManager;
+    const VkExtent2D extent = swapchain.extent();
+    const VkSurfaceFormatKHR surfaceFormat = swapchain.surfaceFormat();
+    RendererResourceTelemetry resources{};
+    resources.swapchainWidth = extent.width;
+    resources.swapchainHeight = extent.height;
+    resources.swapchainImageCount = saturatingU32(swapchain.imageCount());
+    resources.presentation = RendererSwapchainPresentationTelemetry{
+        .generation = swapchain.generationId(),
+        .format = static_cast<int32_t>(surfaceFormat.format),
+        .colorSpace = static_cast<int32_t>(surfaceFormat.colorSpace),
+        .presentMode = static_cast<int32_t>(swapchain.presentMode())};
+    resources.cameraBufferCount = saturatingU32(buffers_.cameras.size());
+    resources.objectBufferCapacity = saturatingU32(maxSceneObjectCapacity());
+    resources.oitNodeCapacity = deferredRasterRuntimeOitNodeCapacity(
+        subs_.frameResourceManager.get(), imageIndex);
+    resources.oitStorageRangeLimited =
+        subs_.frameResourceManager->oitStorageRangeLimited();
+    resources.oitPoolOverflowed = subs_.frameResourceManager->oitPoolOverflowed();
+    resources.clusteredLightingFallback =
+        subs_.activeTechnique->id() == RenderTechniqueId::DeferredRaster &&
+        !subs_.lightingManager->clusteredLightCapacity().available();
+    telemetry->setResources(resources);
+  }
+
   phaseStart = TelemetryClock::now();
   result = svc_.swapChainManager.present(
       svc_.ctx.deviceWrapper->presentQueue(), imageIndex);
@@ -3289,23 +3317,6 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     }
     telemetry->setWorkload(workload);
 
-    RendererResourceTelemetry resources{};
-    const VkExtent2D extent = svc_.swapChainManager.extent();
-    resources.swapchainWidth = extent.width;
-    resources.swapchainHeight = extent.height;
-    resources.swapchainImageCount =
-        saturatingU32(svc_.swapChainManager.imageCount());
-    resources.cameraBufferCount = saturatingU32(buffers_.cameras.size());
-    resources.objectBufferCapacity = saturatingU32(maxSceneObjectCapacity());
-    resources.oitNodeCapacity = deferredRasterRuntimeOitNodeCapacity(
-        subs_.frameResourceManager.get(), imageIndex);
-    resources.oitStorageRangeLimited =
-        subs_.frameResourceManager->oitStorageRangeLimited();
-    resources.oitPoolOverflowed = subs_.frameResourceManager->oitPoolOverflowed();
-    resources.clusteredLightingFallback =
-        subs_.activeTechnique->id() == RenderTechniqueId::DeferredRaster &&
-        !subs_.lightingManager->clusteredLightCapacity().available();
-    telemetry->setResources(resources);
     telemetry->setCpuPhase(RendererTelemetryPhase::Frame,
                            elapsedMilliseconds(frameStart));
     telemetry->endFrame();

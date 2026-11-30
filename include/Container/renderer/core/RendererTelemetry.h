@@ -64,10 +64,19 @@ struct RendererWorkloadTelemetry {
   uint32_t submittedLights{0};
 };
 
+struct RendererSwapchainPresentationTelemetry {
+  uint64_t generation{0};
+  // Numeric Vulkan enums keep the renderer telemetry interface independent of Vulkan headers.
+  int32_t format{0};
+  int32_t colorSpace{0};
+  int32_t presentMode{0};
+};
+
 struct RendererResourceTelemetry {
   uint32_t swapchainWidth{0};
   uint32_t swapchainHeight{0};
   uint32_t swapchainImageCount{0};
+  std::optional<RendererSwapchainPresentationTelemetry> presentation;
   uint32_t cameraBufferCount{0};
   uint32_t objectBufferCapacity{0};
   uint32_t oitNodeCapacity{0};

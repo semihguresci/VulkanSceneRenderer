@@ -52,6 +52,8 @@ class SwapChainManager {
   }
   [[nodiscard]] VkFormat imageFormat() const { return surfaceFormat_.format; }
   [[nodiscard]] VkSurfaceFormatKHR surfaceFormat() const { return surfaceFormat_; }
+  [[nodiscard]] VkPresentModeKHR presentMode() const { return active_.presentMode; }
+  [[nodiscard]] uint64_t generationId() const { return active_.id; }
   [[nodiscard]] VkExtent2D extent() const { return swapChainExtent_; }
   [[nodiscard]] bool supportsTransferSrc() const {
     return supportsTransferSrc_;
@@ -75,6 +77,7 @@ class SwapChainManager {
   struct Generation {
     VkSwapchainKHR handle{VK_NULL_HANDLE};
     uint64_t id{0};
+    VkPresentModeKHR presentMode{VK_PRESENT_MODE_MAX_ENUM_KHR};
     std::vector<PresentationImage> images;
     bool enqueuedPresent{false};
     bool outOfDate{false};

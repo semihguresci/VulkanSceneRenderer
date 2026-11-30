@@ -127,10 +127,18 @@ struct GuiRendererWorkloadTelemetry {
   uint32_t submittedLights{0};
 };
 
+struct GuiRendererSwapchainPresentationTelemetry {
+  uint64_t generation{0};
+  int32_t format{0};
+  int32_t colorSpace{0};
+  int32_t presentMode{0};
+};
+
 struct GuiRendererResourceTelemetry {
   uint32_t swapchainWidth{0};
   uint32_t swapchainHeight{0};
   uint32_t swapchainImageCount{0};
+  std::optional<GuiRendererSwapchainPresentationTelemetry> presentation;
   uint32_t cameraBufferCount{0};
   uint32_t objectBufferCapacity{0};
   uint32_t oitNodeCapacity{0};

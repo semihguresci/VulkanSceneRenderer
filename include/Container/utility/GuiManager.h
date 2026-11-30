@@ -2183,6 +2183,7 @@ private:
   [[nodiscard]] std::string_view ifcSourceLabel(std::string_view scopedSourceId) const;
   [[nodiscard]] std::pair<std::string_view, std::string_view> rendererDiagnosticsCurrentDisplay() const;
   void drawRendererDiagnosticsActionsMenu(bool canDock);
+  void copyRendererDiagnosticsWindowDetails();
   void drawRendererDiagnosticsSaveDialog();
   void drawRendererDiagnosticsOverview();
   [[nodiscard]] const char *rasterDisplayLabel() const;

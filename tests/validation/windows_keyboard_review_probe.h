@@ -22,6 +22,7 @@
 namespace keyboard_review_test {
 
 inline std::string diagnosticsClipboard;
+inline unsigned diagnosticsClipboardCopies{};
 
 class Playback {
  public:
@@ -77,6 +78,7 @@ class Playback {
       }
       ImGui::GetPlatformIO().Platform_SetClipboardTextFn = [](ImGuiContext *, const char *text) {
         diagnosticsClipboard = text;
+        ++diagnosticsClipboardCopies;
       };
     } else if (action_ == "close") {
       glfwSetWindowShouldClose(window, GLFW_TRUE);
@@ -143,7 +145,10 @@ class Playback {
     }
     if (!inspectedProperty.is_null()) result["property"] = inspectedProperty;
     if (!renderedMeasurement.is_null()) result["measurement"] = renderedMeasurement;
-    if (!diagnosticsClipboard.empty()) result["diagnosticsClipboard"] = diagnosticsClipboard;
+    if (diagnosticsClipboardCopies) {
+      result["diagnosticsClipboard"] = diagnosticsClipboard;
+      result["diagnosticsClipboardCopies"] = diagnosticsClipboardCopies;
+    }
     std::ofstream reply("keyboard-result-" + std::to_string(sequence_) + ".json", std::ios::binary);
     reply << result.dump() << '\n';
     replayMousePosition.reset();
