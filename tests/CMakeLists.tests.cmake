@@ -3144,6 +3144,19 @@ add_custom_test(bim_ids_validation_tests
 )
 set_tests_properties(bim_ids_validation_tests PROPERTIES LABELS "cpu;bim")
 
+add_custom_test(ifc_federation_workspace_tests
+    ${TESTS_DIR}/utility/ifc_federation_workspace_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_ifc_federation
+)
+set_tests_properties(ifc_federation_workspace_tests PROPERTIES LABELS "cpu;bim")
+
+add_custom_test(ifc_federation_tests
+    ${TEST_GEOMETRY_DIR}/ifc_federation_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_geometry
+)
+target_compile_definitions(ifc_federation_tests PRIVATE CONTAINER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+set_tests_properties(ifc_federation_tests PROPERTIES LABELS "cpu;bim")
+
 if(Python3_Interpreter_FOUND)
     add_test(NAME bim_ids_cli_regression
         COMMAND "${Python3_EXECUTABLE}" "${TESTS_DIR}/validation/bim_ids_cli_regression.py"

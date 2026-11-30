@@ -191,8 +191,10 @@ void BimRelationshipGraph::build(
     const std::string storey =
         firstNonEmpty({element.storeyName, element.storeyId});
     if (!storey.empty()) {
+      const std::string identity = isFederatedBimSourceId(element.storeyId)
+          ? std::string(element.storeyId) : storey;
       const uint32_t storeyNode =
-          syntheticNode("storey:" + storey, storey, "IfcBuildingStorey", {},
+          syntheticNode("storey:" + identity, storey, "IfcBuildingStorey", {},
                         std::string(element.storeyId));
       addEdge(storeyNode, elementNode, BimRelationshipKind::SpatialParent,
               defaultRelationshipLabel(BimRelationshipKind::SpatialParent));

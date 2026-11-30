@@ -194,6 +194,8 @@ struct BimModelGeoreferenceMetadata {
 [[nodiscard]] inline bool
 sameBimProductIdentity(const BimElementMetadataView &selected,
                        const BimElementMetadataView &candidate) {
+  if (isFederatedBimSourceId(selected.sourceId) || isFederatedBimSourceId(candidate.sourceId))
+    return selected.sourceId == candidate.sourceId;
   constexpr uint32_t invalidObjectIndex = std::numeric_limits<uint32_t>::max();
   if (selected.objectIndex != invalidObjectIndex &&
       selected.objectIndex == candidate.objectIndex) {
@@ -707,6 +709,10 @@ public:
       const std::function<void(std::string_view)> &profileStage = {},
       bool generateGeometryLods = false,
       const std::filesystem::path &derivedCacheDirectory = {});
+  [[nodiscard]] static PreparedScene prepareIfcFederation(
+      geometry::dotbim::Model model, const std::filesystem::path &identity,
+      std::vector<util::ContentFingerprint> fingerprints, bool generateGeometryLods,
+      std::stop_token stop = {});
   [[nodiscard]] const auto& openVdbOptions() const { return openVdbOptions_; }
   [[nodiscard]] const BimDerivedCacheReport &derivedCacheReport() const noexcept { return derivedCacheReport_; }
   // Optional raster ranges may be dropped when the source geometry fits alone.
@@ -1109,6 +1115,11 @@ private:
                          PreparedScene *prepared = nullptr,
                          gpu::GeometryUploadResult* stagedGeometry = nullptr);
   void adoptPreparedGeometry(PreparedScene&, gpu::GeometryUploadResult&);
+  static void prepareSceneGeometry(PreparedScene &prepared, const std::filesystem::path &sourcePath,
+      std::string_view extension, std::stop_token stop,
+      const std::function<void(std::string_view)> &progress,
+      const std::function<void(std::string_view)> &profileStage,
+      bool generateGeometryLods, const std::filesystem::path &derivedCacheDirectory);
   [[nodiscard]] static std::unique_ptr<PreparedDrawData> prepareDrawData(
       const container::geometry::dotbim::Model &model, std::stop_token stop,
       const std::function<void(std::string_view)> &progress = {},
@@ -1117,7 +1128,8 @@ private:
       std::vector<BimElementBounds>* builtBounds = nullptr);
   void installDrawData(const container::geometry::dotbim::Model &model,
                        PreparedDrawData &prepared,
-                       container::scene::SceneManager &sceneManager);
+                       container::scene::SceneManager &sceneManager,
+                       bool reuseIfcFederationMaterials);
   void installServiceRouteData(const geometry::dotbim::Model &model,
                                std::span<const uint32_t> sourceObjects,
                                uint32_t materialIndex);

@@ -2516,6 +2516,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   // Commit outside the ImGui frame and before acquiring a swapchain image:
   // cooperative loading frames must own their acquire/submit/present cycle.
   processPendingGuiModelLoadRequest();
+  processIfcFederationUi();
   refreshConstructionSchedule();
   pollBimRevisionComparison();
   pollBimIdsValidation();
@@ -7863,6 +7864,10 @@ void RendererFrontend::requestScreenshot(std::filesystem::path outputPath, bool 
 
 bool RendererFrontend::reloadSceneModel(const std::string &path,
                                         float importScale) {
+  if (ifcFederationOwnsBimSlot()) {
+    if (subs_.guiManager) subs_.guiManager->setStatusMessage("Close the IFC workspace before loading a standalone model.");
+    return false;
+  }
   updateReviewRecovery(true);
   const bool loaded = replaceSceneModel(path, importScale, nullptr);
   if (loaded) {
@@ -8132,6 +8137,12 @@ void RendererFrontend::processPendingGuiModelLoadRequest() {
   if (!queuedRequest && modelLoad_ && modelLoad_->queued) {
     queuedRequest = std::exchange(modelLoad_->queued, {});
     remote = std::exchange(modelLoad_->queuedRemote, false);
+  }
+  if (queuedRequest && ifcFederationOwnsBimSlot()) {
+    const std::string message = "Close the IFC workspace before loading a standalone model.";
+    if (remote) mcpModelStatus_ = message;
+    if (subs_.guiManager) subs_.guiManager->setStatusMessage(message);
+    return;
   }
   if (queuedRequest) {
     finishEditGestures();
@@ -8529,6 +8540,7 @@ void RendererFrontend::drawModelLoadProgressFrame() {
 
 void RendererFrontend::shutdown() {
   finishReviewRecovery(false);
+  stopIfcFederation();
   stopBimRevisionComparison();
   stopBimIdsValidation();
   preparedNativePath_ = {};
@@ -10464,10 +10476,13 @@ void RendererFrontend::setBimViewpointVisibility(
     return;
   }
   auto &bim = *subs_.bimManager;
+  const bool federated = !ifcFederationWorkspaceKey().empty();
   auto mask = std::make_shared<std::vector<uint8_t>>(bim.objectData().size(), visibility->defaultVisibility ? 1u : 0u);
   for (const auto &component : visibility->exceptions) {
-    const auto matches = !component.guid.empty() ? bim.objectIndicesForGuid(component.guid)
-                                                  : bim.objectIndicesForSourceId(component.sourceId);
+    const bool scoped = isFederatedBimSourceId(component.sourceId);
+    if (federated && !scoped) continue;
+    const auto matches = scoped || component.guid.empty() ? bim.objectIndicesForSourceId(component.sourceId)
+                                                           : bim.objectIndicesForGuid(component.guid);
     const auto sameSource = [&](uint32_t index) {
       const auto metadata = bim.metadataForObject(index);
       return metadata && metadata->sourceId == component.sourceId;
@@ -10475,6 +10490,10 @@ void RendererFrontend::setBimViewpointVisibility(
     const bool hasSourceMatch = !component.guid.empty() && !component.sourceId.empty() &&
         std::ranges::any_of(matches, sameSource);
     for (const uint32_t index : matches) {
+      if (scoped && !component.guid.empty()) {
+        const auto metadata = bim.metadataForObject(index);
+        if (!metadata || metadata->guid != component.guid) continue;
+      }
       if (index < mask->size() && (!hasSourceMatch || sameSource(index)))
         (*mask)[index] = visibility->defaultVisibility ? 0u : 1u;
     }
@@ -10614,7 +10633,28 @@ bool RendererFrontend::restoreViewpointSnapshot(
     return false;
   };
   const auto *bim = subs_.bimManager.get();
-  if (container::ui::viewpointModelMismatch(source, bim ? bim->modelPath() : std::string_view{},
+  const bool federated = !ifcFederationWorkspaceKey().empty();
+  std::optional<uint32_t> scopedBimObject;
+  if (isFederatedBimSourceId(source.selectedBimSourceId)) {
+    if (federated && bim) {
+      for (const uint32_t object : bim->objectIndicesForSourceId(source.selectedBimSourceId)) {
+        const auto row = bim->metadataForObject(object);
+        if (row && (source.selectedBimGuid.empty() || row->guid == source.selectedBimGuid)) {
+          scopedBimObject = object;
+          break;
+        }
+      }
+    }
+    if (!scopedBimObject) return fail("The selected IFC source occurrence is unavailable in this workspace.");
+  } else if (federated && (!source.selectedBimGuid.empty() || !source.selectedBimSourceId.empty())) {
+    return fail("This selection requires an IFC source identifier in the federated workspace.");
+  }
+  const auto &sourceVisibility = source.presentation ? source.presentation->componentVisibility : source.visibility;
+  if (federated && sourceVisibility && std::ranges::any_of(sourceVisibility->exceptions, [](const auto &component) {
+        return !isFederatedBimSourceId(component.sourceId);
+      }))
+    return fail("This viewpoint's visibility exceptions require IFC source identifiers.");
+  if (!scopedBimObject && container::ui::viewpointModelMismatch(source, bim ? bim->modelPath() : std::string_view{},
                                            bim ? bim->modelSourceFingerprints() : std::span<const container::util::ContentFingerprint>{}))
     return fail("Viewpoint belongs to a different BIM model or revision");
 
@@ -10696,8 +10736,8 @@ bool RendererFrontend::restoreViewpointSnapshot(
   };
 
   const uint32_t invalidObjectIndex = std::numeric_limits<uint32_t>::max();
-  uint32_t restoredBimObjectIndex = invalidObjectIndex;
-  if (subs_.bimManager && subs_.bimManager->hasScene()) {
+  uint32_t restoredBimObjectIndex = scopedBimObject.value_or(invalidObjectIndex);
+  if (!federated && subs_.bimManager && subs_.bimManager->hasScene()) {
     const bool allowObjectIndex = !snapshot.standardMetricCoordinates &&
         (!snapshot.bimModelPath.empty() || !snapshot.bimModelSourceFingerprints.empty());
     auto chooseIndexedObject =
@@ -11525,6 +11565,8 @@ void RendererFrontend::presentSceneControls() {
       subs_.lightingManager ? subs_.lightingManager->selectedEditableLightId()
                             : container::renderer::EditableLightId{};
   container::ui::BimInspectionState bimInspection{};
+  bimInspection.federationWorkspaceKey = ifcFederationWorkspaceKey();
+  bimInspection.federated = !bimInspection.federationWorkspaceKey.empty();
   if (!subs_.bimManager || !subs_.bimManager->hasScene())
     bimInspectionCache_.clear();
   if (subs_.bimManager && subs_.bimManager->hasScene()) {

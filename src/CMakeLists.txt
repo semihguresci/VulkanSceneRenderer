@@ -27,6 +27,11 @@ target_compile_features(VulkanSceneRenderer_review_project PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_review_project PUBLIC VulkanSceneRenderer_fingerprint
     PRIVATE nlohmann_json::nlohmann_json)
 
+add_library(VulkanSceneRenderer_ifc_federation utility/IfcFederationWorkspace.cpp)
+target_compile_features(VulkanSceneRenderer_ifc_federation PUBLIC cxx_std_23)
+target_link_libraries(VulkanSceneRenderer_ifc_federation PUBLIC VulkanSceneRenderer_fingerprint
+    PRIVATE nlohmann_json::nlohmann_json)
+
 find_package(tinyxml2 CONFIG REQUIRED)
 add_library(VulkanSceneRenderer_bim_ids
     utility/BimIdsValidation.cpp
@@ -129,6 +134,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontendReviewProject.cpp
     renderer/core/RendererFrontendConstructionSchedule.cpp
     renderer/core/RendererFrontendBimIdsValidation.cpp
+    renderer/core/RendererFrontendIfcFederation.cpp
     renderer/core/RendererFrontendBimRevisionCompare.cpp
     renderer/core/RendererFrontendExplodedAssembly.cpp
     renderer/core/RendererFrontendAssemblyParts.cpp
@@ -380,7 +386,7 @@ target_link_libraries(VulkanSceneRenderer_renderer PUBLIC
     VulkanSceneRenderer_ecs
 )
 target_link_libraries(VulkanSceneRenderer_renderer PRIVATE manifold::manifold
-    VulkanSceneRenderer_review_project VulkanSceneRenderer_bim_ids)
+    VulkanSceneRenderer_review_project VulkanSceneRenderer_bim_ids VulkanSceneRenderer_ifc_federation)
 
 # Add subdirectories
 # CPU image decoding has no scene/UI dependency. Geometry image-source

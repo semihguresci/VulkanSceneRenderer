@@ -6,6 +6,7 @@
 
 #include "Container/geometry/OpenVdbLoader.h"
 #include "Container/geometry/GltfMergePlacement.h"
+#include "Container/geometry/IfcFederationIdentity.h"
 #include "Container/renderer/bim/BimCoordinationOverlay.h"
 #include "Container/renderer/bim/BimFloorPlanDisplay.h"
 #include "Container/renderer/bim/BimManager.h"
@@ -414,6 +415,16 @@ const void *BimElementMetadataSource(const BimInspectionState &inspection) {
     return nullptr;
   return inspection.metadataSource != nullptr ? inspection.metadataSource
                                               : inspection.elements.data();
+}
+
+std::string_view BimSelectionSetScope(const BimInspectionState &inspection) {
+  return inspection.federated ? inspection.federationWorkspaceKey
+                              : std::string_view(inspection.modelPath);
+}
+
+std::string_view BimDisplayedSourceId(std::string_view sourceId) {
+  const auto scoped = container::geometry::ifc::SplitIfcFederationSourceId(sourceId);
+  return scoped ? scoped->rawSourceId : sourceId;
 }
 
 void ScrollBimInputIntoViewOnFocusRequest() {
@@ -1665,7 +1676,7 @@ ViewpointSnapshotSelectionLabel(const ViewpointSnapshotState &snapshot) {
   }
   if (!snapshot.selectedBimSourceId.empty()) {
     const std::string sourceId =
-        CompactIdentifier(snapshot.selectedBimSourceId);
+        CompactIdentifier(BimDisplayedSourceId(snapshot.selectedBimSourceId));
     return snapshot.selectedBimType.empty()
                ? sourceId
                : snapshot.selectedBimType + " [" + sourceId + "]";
@@ -1699,6 +1710,11 @@ std::string ViewpointModelPathKey(std::string_view value) {
 
 bool ViewpointSnapshotModelMismatch(const ViewpointSnapshotState &snapshot,
                                     const BimInspectionState &inspection) {
+  // The qualified occurrence can survive changes to unrelated source files.
+  // The renderer verifies the exact source ID and authored GUID on restore.
+  if (inspection.federated &&
+      container::geometry::ifc::SplitIfcFederationSourceId(snapshot.selectedBimSourceId))
+    return false;
   return viewpointModelMismatch(snapshot, inspection.modelPath,
                                 inspection.modelSourceFingerprints);
 }
@@ -1751,7 +1767,7 @@ std::string BimMeasurementSelectionLabel(const BimInspectionState &inspection) {
     label += "]";
   } else if (!inspection.sourceId.empty()) {
     label += " [";
-    label += CompactIdentifier(inspection.sourceId, 36u);
+    label += CompactIdentifier(BimDisplayedSourceId(inspection.sourceId), 36u);
     label += "]";
   }
   return label;
@@ -3609,11 +3625,14 @@ void GuiManager::setSceneHierarchyNodeExpanded(
 namespace {
 
 bool selectableAssetName(const char* id, std::string_view label, bool selected,
-                         ImGuiSelectableFlags flags = ImGuiSelectableFlags_None) {
-  const ImVec2 origin = ImGui::GetCursorScreenPos();
+                         ImGuiSelectableFlags flags = ImGuiSelectableFlags_None,
+                         float rowHeight = 0.0f) {
+  ImVec2 origin = ImGui::GetCursorScreenPos();
   // Draw authored names separately from ImGui's label/ID syntax.
   const ImVec2 size = ImGui::CalcTextSize(label.data(), label.data() + label.size(), false);
-  const bool chosen = ImGui::Selectable(id, selected, flags, size);
+  const bool chosen = ImGui::Selectable(
+      id, selected, flags, rowHeight > 0.0f ? ImVec2(0.0f, rowHeight) : size);
+  origin.y += std::max(0.0f, (rowHeight - size.y) * 0.5f);
   ImGui::GetWindowDrawList()->AddText(origin, ImGui::GetColorU32(ImGuiCol_Text),
                                      label.data(), label.data() + label.size());
   return chosen;
@@ -3791,6 +3810,14 @@ void GuiManager::drawRenderSetupControls() {
   ImGui::TreePop();
 }
 
+std::string_view GuiManager::ifcSourceLabel(std::string_view scopedSourceId) const {
+  const auto identity = container::geometry::ifc::SplitIfcFederationSourceId(scopedSourceId);
+  if (!identity) return {};
+  const auto source = std::ranges::find(ifcSourcesUiState_.rows, identity->sourceKey, &IfcSourcesUiRow::key);
+  return source != ifcSourcesUiState_.rows.end() && !source->name.empty()
+             ? std::string_view(source->name) : identity->sourceKey;
+}
+
 void GuiManager::drawBimElementBrowser(const BimInspectionState &inspection,
                                        bool focusSearch) {
   const void *source = BimElementMetadataSource(inspection);
@@ -3826,10 +3853,17 @@ void GuiManager::drawBimElementBrowser(const BimInspectionState &inspection,
   const bool newResults = newMetadata ||
       bimElementSearchCache_.matchBuildCount() != lastMatchBuild;
   if (newResults || matches.empty()) bimElementSearchResult_ = 0;
-  const auto elementIdentity = [](const auto &element) {
-    if (!element.guid.empty()) return std::string(element.guid);
-    if (!element.sourceId.empty()) return std::string(element.sourceId);
-    return "Object " + std::to_string(element.objectIndex);
+  const auto elementLabel = [&](const auto &element, bool preferName) {
+    std::string_view label = preferName ? element.displayName : std::string_view{};
+    if (label.empty()) label = element.guid;
+    if (label.empty()) label = BimDisplayedSourceId(element.sourceId);
+    std::string result = label.empty() ? "Object " + std::to_string(element.objectIndex)
+                                       : SingleLineDisplayText(label);
+    if (inspection.federated) {
+      const auto source = ifcSourceLabel(element.sourceId);
+      if (!source.empty()) result = SingleLineDisplayText(source) + " / " + result;
+    }
+    return result;
   };
   const auto canSelectElement = [&](const auto &element) {
     return inspection.selectObject &&
@@ -3845,16 +3879,14 @@ void GuiManager::drawBimElementBrowser(const BimInspectionState &inspection,
       ++bimElementSearchResult_;
     }
     const auto &element = inspection.elements[matches[bimElementSearchResult_]];
-    const auto identity = elementIdentity(element);
-    const std::string name = SingleLineDisplayText(element.displayName);
+    const std::string label = elementLabel(element, true);
     ImGui::TextWrapped("Result %zu of %zu: %s", bimElementSearchResult_ + 1,
-                       matches.size(), name.empty() ? identity.c_str() : name.c_str());
+                       matches.size(), label.c_str());
     if (canSelectElement(element)) {
       ImGui::TextDisabled("Up / Down to browse, Enter to select");
       if (confirmResult) {
         inspection.selectObject(element.objectIndex);
-        statusMessage_ = "Selected BIM element " +
-                         (name.empty() ? identity : name);
+        statusMessage_ = "Selected BIM element " + label;
       }
     } else {
       ImGui::TextDisabled("Selection is unavailable for this result");
@@ -3872,7 +3904,7 @@ void GuiManager::drawBimElementBrowser(const BimInspectionState &inspection,
     ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthFixed, 240.0f);
     ImGui::TableSetupColumn("Storey", ImGuiTableColumnFlags_WidthFixed, 160.0f);
     ImGui::TableSetupColumn("Material", ImGuiTableColumnFlags_WidthFixed, 180.0f);
-    ImGui::TableSetupColumn("Source", ImGuiTableColumnFlags_WidthFixed, 160.0f);
+    ImGui::TableSetupColumn("Source ID", ImGuiTableColumnFlags_WidthFixed, 160.0f);
     ImGui::TableSetupScrollFreeze(2, 1);
     ImGui::TableHeadersRow();
     // Table headers scope their IDs by column index. Keep row controls in a
@@ -3895,24 +3927,18 @@ void GuiManager::drawBimElementBrowser(const BimInspectionState &inspection,
         ImGui::TableNextRow();
         ImGui::TableNextColumn();
         const bool valid = element.objectIndex != std::numeric_limits<uint32_t>::max();
-        const std::string identity = elementIdentity(element);
-        const std::string singleLineIdentity =
-            identity.find_first_of("\r\n\t") == std::string::npos
-                ? std::string{}
-                : SingleLineDisplayText(identity);
+        const std::string identity = elementLabel(element, false);
         const bool currentResult = navigatingResults &&
                                    static_cast<size_t>(row) == bimElementSearchResult_;
         if (currentResult)
           ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0,
                                ImGui::GetColorU32(ImGuiCol_Header));
         ImGui::BeginDisabled(!canSelectElement(element));
-        if (ImGui::Selectable(
-                singleLineIdentity.empty() ? identity.c_str()
-                                           : singleLineIdentity.c_str(),
+        if (selectableAssetName(
+                "##BimElementIdentity", identity,
                 inspection.hasSelection &&
                     inspection.selectedObjectIndex == element.objectIndex,
-                ImGuiSelectableFlags_None,
-                ImVec2(0.0f, ImGui::GetFrameHeight())))
+                ImGuiSelectableFlags_None, ImGui::GetFrameHeight()))
           inspection.selectObject(element.objectIndex);
         ImGui::EndDisabled();
         if (followResult && currentResult) ImGui::SetScrollHereY(0.5f);
@@ -3930,7 +3956,7 @@ void GuiManager::drawBimElementBrowser(const BimInspectionState &inspection,
         ImGui::TableNextColumn();
         DrawSingleLineBimText(element.materialName);
         ImGui::TableNextColumn();
-        DrawSingleLineBimText(element.sourceId);
+        DrawSingleLineBimText(BimDisplayedSourceId(element.sourceId));
         ImGui::PopID();
       }
     }
@@ -3948,7 +3974,7 @@ void GuiManager::drawBimHardClashPanel(const BimInspectionState &inspection) {
   const auto findSet = [&](uint32_t id) -> const BimSelectionSetState * {
     const auto set = std::ranges::find(bimSelectionSets_, id,
                                        &BimSelectionSetState::id);
-    if (set == bimSelectionSets_.end() || set->modelPath != inspection.modelPath) {
+    if (set == bimSelectionSets_.end() || set->sourceScope != BimSelectionSetScope(inspection)) {
       return nullptr;
     }
     return &*set;
@@ -3994,7 +4020,7 @@ void GuiManager::drawBimHardClashPanel(const BimInspectionState &inspection) {
       ImGui::SeparatorText("Saved selection sets");
       ImGui::PushID("Selection sets");
       for (const BimSelectionSetState &option : bimSelectionSets_) {
-        if (option.modelPath != inspection.modelPath) {
+        if (option.sourceScope != BimSelectionSetScope(inspection)) {
           continue;
         }
         const auto *selectedId = std::get_if<uint32_t>(&choice);
@@ -5606,6 +5632,7 @@ void GuiManager::resetModelInspectionState() {
   bimBoxClipState_ = {};
   selectedBimStoreyRangeIndex_ = -1;
   bimSelectionSets_.clear();
+  bimSelectionSetFederationKey_.clear();
   selectedBimSelectionSetIndex_ = -1;
   nextBimSelectionSetId_ = 1;
   bimHardClashFirstGroup_ = {};
@@ -9903,6 +9930,7 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
     ImGui::DockBuilderDockWindow("Align components", tools);
     ImGui::DockBuilderDockWindow("Exploded assembly", tools);
     ImGui::DockBuilderDockWindow("Assembly parts", tools);
+    ImGui::DockBuilderDockWindow("IFC Sources", tools);
     ImGui::DockBuilderDockWindow("Robot Sensors", tools);
     ImGui::DockBuilderDockWindow("BIM Twin Replay", replay);
     ImGui::DockBuilderFinish(dockspace);
@@ -10394,6 +10422,16 @@ void GuiManager::drawSceneControls(
 
   // The Scene Controls window and BIM tree can both be closed during a model
   // publication. Retire stale browser data before those drawing gates.
+  const auto resetSelectionSets = [&] {
+    bimSelectionSets_.clear();
+    selectedBimSelectionSetIndex_ = -1;
+    nextBimSelectionSetId_ = 1u;
+  };
+  const auto federationKey = bimInspection.federated ? bimInspection.federationWorkspaceKey : std::string_view{};
+  if (bimSelectionSetFederationKey_ != federationKey) {
+    resetSelectionSets();
+    bimSelectionSetFederationKey_.assign(federationKey);
+  }
   const void *metadataSource = BimElementMetadataSource(bimInspection);
   if (metadataSource != bimHardClashMetadataSource_ ||
       bimInspection.metadataRevision != bimHardClashMetadataRevision_) {
@@ -10484,6 +10522,8 @@ void GuiManager::drawSceneControls(
       if (ImGui::MenuItem("Materials")) navigate(ControlsSection::Material);
       if (ImGui::MenuItem("BIM inspection", nullptr, false, bimInspection.hasScene))
         navigate(ControlsSection::Bim);
+      if (ImGui::MenuItem("IFC Sources"))
+        openIfcSources();
       if (ImGui::MenuItem("Find BIM element", "Ctrl+F", false, bimInspection.hasScene))
         navigate(ControlsSection::BimFind);
       if (ImGui::MenuItem("BIM properties", "Ctrl+Shift+P", false, bimInspection.hasScene))
@@ -10612,6 +10652,7 @@ void GuiManager::drawSceneControls(
   drawComponentAlignment(workArea);
   drawExplodedAssembly(workArea);
   drawAssemblyParts(workArea);
+  drawIfcSources(workArea);
   drawReviewProjectFileDialog();
   drawReviewProjectRelinkDialog();
   drawReviewRecoveryCenter(workArea);
@@ -11277,9 +11318,7 @@ void GuiManager::drawSceneControls(
     nextBimMeasurementAnnotationId_ = 1u;
     selectedBimMeasurementAnnotationIndex_ = -1;
     selectedBimStoreyRangeIndex_ = -1;
-    bimSelectionSets_.clear();
-    selectedBimSelectionSetIndex_ = -1;
-    nextBimSelectionSetId_ = 1u;
+    if (!bimInspection.federated) resetSelectionSets();
   } else {
     const float effectiveScale =
         bimInspection.hasEffectiveImportScale
@@ -11301,9 +11340,7 @@ void GuiManager::drawSceneControls(
       nextBimMeasurementAnnotationId_ = 1u;
       selectedBimMeasurementAnnotationIndex_ = -1;
       selectedBimStoreyRangeIndex_ = -1;
-      bimSelectionSets_.clear();
-      selectedBimSelectionSetIndex_ = -1;
-      nextBimSelectionSetId_ = 1u;
+      if (!bimInspection.federated) resetSelectionSets();
     }
   }
 
@@ -11315,6 +11352,7 @@ void GuiManager::drawSceneControls(
     if (sectionAnchor(ControlsSection::Bim) || focusBimSearch || focusBimProperties || focusBimViewpoints)
       ImGui::SetNextItemOpen(true);
     if (ImGui::TreeNode("BIM")) {
+      if (ImGui::SmallButton("IFC Sources...")) openIfcSources();
       drawBimElementBrowser(bimInspection, focusBimSearch);
       ImGui::Text("Objects: %zu", bimInspection.objectCount);
       ImGui::Text("Objects by geometry: %zu mesh, %zu point-cloud, %zu curve",
@@ -12008,9 +12046,9 @@ void GuiManager::drawSceneControls(
                                 ? bimInspection.materialName
                                 : bimInspection.materialCategory;
           member.snapshot = currentViewpoint();
-          member.snapshot.bimModelPath = bimInspection.modelPath;
-          member.snapshot.selectedBimObjectIndex =
-              bimInspection.selectedObjectIndex;
+          if (!bimInspection.federated) member.snapshot.bimModelPath = bimInspection.modelPath;
+          member.snapshot.selectedBimObjectIndex = bimInspection.federated
+              ? std::numeric_limits<uint32_t>::max() : bimInspection.selectedObjectIndex;
           member.snapshot.selectedBimGuid = bimInspection.guid;
           member.snapshot.selectedBimType = bimInspection.type;
           member.snapshot.selectedBimSourceId = bimInspection.sourceId;
@@ -12024,6 +12062,11 @@ void GuiManager::drawSceneControls(
               set.members, [&](const BimSelectionSetMemberState &existing) {
                 const auto &lhs = existing.snapshot;
                 const auto &rhs = member.snapshot;
+                if (bimInspection.federated) {
+                  // Runtime indices can be reassigned when a discipline is reloaded.
+                  return !lhs.selectedBimSourceId.empty() && lhs.selectedBimSourceId == rhs.selectedBimSourceId &&
+                      (lhs.selectedBimGuid.empty() || rhs.selectedBimGuid.empty() || lhs.selectedBimGuid == rhs.selectedBimGuid);
+                }
                 return lhs.selectedBimObjectIndex ==
                            rhs.selectedBimObjectIndex ||
                        (!lhs.selectedBimGuid.empty() &&
@@ -12043,7 +12086,7 @@ void GuiManager::drawSceneControls(
           BimSelectionSetState set{};
           set.id = nextBimSelectionSetId_++;
           set.label = makeSelectionSetLabel();
-          set.modelPath = bimInspection.modelPath;
+          set.sourceScope = BimSelectionSetScope(bimInspection);
           bimSelectionSets_.push_back(std::move(set));
           selectedBimSelectionSetIndex_ =
               static_cast<int>(bimSelectionSets_.size()) - 1;
@@ -12054,7 +12097,7 @@ void GuiManager::drawSceneControls(
             BimSelectionSetState set{};
             set.id = nextBimSelectionSetId_++;
             set.label = makeSelectionSetLabel();
-            set.modelPath = bimInspection.modelPath;
+            set.sourceScope = BimSelectionSetScope(bimInspection);
             set.members.push_back(makeSelectionSetMember());
             bimSelectionSets_.push_back(std::move(set));
             selectedBimSelectionSetIndex_ =
@@ -12138,6 +12181,12 @@ void GuiManager::drawSceneControls(
               ImGui::TableNextRow();
               ImGui::TableNextColumn();
               ImGui::TextWrapped("%s", member.label.c_str());
+              if (bimInspection.federated) {
+                const auto source = ifcSourceLabel(member.snapshot.selectedBimSourceId);
+                if (!source.empty()) {
+                  ImGui::TextDisabled("%.*s", static_cast<int>(source.size()), source.data());
+                }
+              }
               ImGui::TableNextColumn();
               ImGui::TextWrapped("%s", member.type.c_str());
               ImGui::TableNextColumn();
@@ -12250,7 +12299,7 @@ void GuiManager::drawSceneControls(
             ImGui::TreePop();
           }
           auto drawPropertyRow = [](const char *label,
-                                    const std::string &value) {
+                                    std::string_view value) {
             if (value.empty()) {
               return;
             }
@@ -12258,7 +12307,7 @@ void GuiManager::drawSceneControls(
             ImGui::TableNextColumn();
             ImGui::TextDisabled("%s", label);
             ImGui::TableNextColumn();
-            ImGui::TextWrapped("%s", value.c_str());
+            ImGui::TextWrapped("%.*s", static_cast<int>(value.size()), value.data());
           };
           auto drawPropertyIndexRow = [](const char *label, uint32_t value) {
             if (value == std::numeric_limits<uint32_t>::max()) {
@@ -12280,7 +12329,9 @@ void GuiManager::drawSceneControls(
             drawPropertyRow("IFC class / type", bimInspection.type);
             drawPropertyRow("Object type", bimInspection.objectType);
             drawPropertyRow("GUID", bimInspection.guid);
-            drawPropertyRow("Source ID", bimInspection.sourceId);
+            if (bimInspection.federated)
+              drawPropertyRow("IFC source", ifcSourceLabel(bimInspection.sourceId));
+            drawPropertyRow("Source ID", BimDisplayedSourceId(bimInspection.sourceId));
             drawPropertyRow("Storey", bimInspection.storeyName);
             drawPropertyRow("Storey ID", bimInspection.storeyId);
             drawPropertyRow("Material", bimInspection.materialName);
@@ -12363,7 +12414,7 @@ void GuiManager::drawSceneControls(
         }
         if (bimInspection.hasSelection) {
           auto drawRelationshipRow =
-              [&](const char *relationship, const std::string &value,
+              [&](const char *relationship, std::string_view value,
                   const char *actionLabel,
                   const std::function<void()> &applyAction) {
                 ImGui::TableNextRow();
@@ -12373,7 +12424,7 @@ void GuiManager::drawSceneControls(
                 if (value.empty()) {
                   ImGui::TextDisabled("not assigned");
                 } else {
-                  ImGui::TextWrapped("%s", value.c_str());
+                  ImGui::TextWrapped("%.*s", static_cast<int>(value.size()), value.data());
                 }
                 ImGui::TableNextColumn();
                 if (value.empty()) {
@@ -12479,22 +12530,22 @@ void GuiManager::drawSceneControls(
                                 });
             drawRelationshipRow(
                 "Identity",
-                !bimInspection.guid.empty() ? bimInspection.guid
-                                            : bimInspection.sourceId,
+                !bimInspection.guid.empty() ? std::string_view(bimInspection.guid)
+                                            : BimDisplayedSourceId(bimInspection.sourceId),
                 "Copy via selection set", [&]() {
                   BimSelectionSetState set{};
                   set.id = nextBimSelectionSetId_++;
                   set.label = "IFC relationship selection";
-                  set.modelPath = bimInspection.modelPath;
+                  set.sourceScope = BimSelectionSetScope(bimInspection);
                   BimSelectionSetMemberState member{};
                   member.label = BimMeasurementSelectionLabel(bimInspection);
                   member.type = bimInspection.type;
                   member.storey = selectedStorey;
                   member.material = selectedMaterial;
                   member.snapshot = currentViewpoint();
-                  member.snapshot.bimModelPath = bimInspection.modelPath;
-                  member.snapshot.selectedBimObjectIndex =
-                      bimInspection.selectedObjectIndex;
+                  if (!bimInspection.federated) member.snapshot.bimModelPath = bimInspection.modelPath;
+                  member.snapshot.selectedBimObjectIndex = bimInspection.federated
+                      ? std::numeric_limits<uint32_t>::max() : bimInspection.selectedObjectIndex;
                   member.snapshot.selectedBimGuid = bimInspection.guid;
                   member.snapshot.selectedBimType = bimInspection.type;
                   member.snapshot.selectedBimSourceId = bimInspection.sourceId;
@@ -14492,9 +14543,9 @@ void GuiManager::drawSceneControls(
             ImGui::Text("%s: %u", label, value);
           }
         };
-        auto drawTextLine = [](const char *label, const std::string &value) {
+        auto drawTextLine = [](const char *label, std::string_view value) {
           if (!value.empty()) {
-            ImGui::TextWrapped("%s: %s", label, value.c_str());
+            ImGui::TextWrapped("%s: %.*s", label, static_cast<int>(value.size()), value.data());
           }
         };
         auto drawVec3Line = [](const char *label, const glm::vec3 &value) {
@@ -14510,7 +14561,9 @@ void GuiManager::drawSceneControls(
         if (!bimInspection.guid.empty()) {
           ImGui::TextWrapped("GUID: %s", bimInspection.guid.c_str());
         }
-        drawTextLine("Source ID", bimInspection.sourceId);
+        if (bimInspection.federated)
+          drawTextLine("IFC source", ifcSourceLabel(bimInspection.sourceId));
+        drawTextLine("Source ID", BimDisplayedSourceId(bimInspection.sourceId));
         drawTextLine("Storey", bimInspection.storeyName);
         drawTextLine("Storey ID", bimInspection.storeyId);
         drawTextLine("Material", bimInspection.materialName);

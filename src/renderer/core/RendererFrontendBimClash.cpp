@@ -22,6 +22,7 @@ namespace container::renderer {
 namespace {
 
 std::string bimElementId(const BimElementMetadataView& element) {
+  if (isFederatedBimSourceId(element.sourceId)) return std::string(element.sourceId);
   if (!element.guid.empty()) return std::string(element.guid);
   if (!element.sourceId.empty()) return std::string(element.sourceId);
   return "Object " + std::to_string(element.objectIndex);
@@ -58,12 +59,13 @@ std::vector<uint8_t> clashMembership(const BimManager& model,
     }
     for (const auto& ref : std::get<ClashGroupMembers>(group.members)) {
       if (!ref.guid.empty() || !ref.sourceId.empty()) {
-        const auto objects = !ref.guid.empty() ? model.objectIndicesForGuid(ref.guid)
-                                               : model.objectIndicesForSourceId(ref.sourceId);
+        const bool scoped = isFederatedBimSourceId(ref.sourceId);
+        const auto objects = scoped || ref.guid.empty() ? model.objectIndicesForSourceId(ref.sourceId)
+                                                        : model.objectIndicesForGuid(ref.guid);
         for (const auto object : objects) {
-          if (request.minimumClearanceMeters && !ref.guid.empty() && !ref.sourceId.empty()) {
+          if ((scoped || request.minimumClearanceMeters) && !ref.guid.empty() && !ref.sourceId.empty()) {
             const auto element = model.metadataForObject(object);
-            if (!element || element->sourceId != ref.sourceId) continue;
+            if (!element || element->sourceId != ref.sourceId || element->guid != ref.guid) continue;
           }
           membership.at(object) |= bit;
         }

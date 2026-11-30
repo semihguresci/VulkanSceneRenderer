@@ -2261,16 +2261,28 @@ std::shared_ptr<const uint8_t> SceneManager::sceneClipFrameIdentity() const noex
 
 /* ---------- Material resolution ---------- */
 
-uint32_t SceneManager::createSolidMaterial(const glm::vec4& baseColor,
-                                           bool doubleSided,
-                                           container::material::AlphaMode alphaMode) {
+namespace {
+container::material::Material makeSolidMaterial(const glm::vec4& baseColor, bool doubleSided,
+                                                container::material::AlphaMode alphaMode) {
   container::material::Material material{};
   material.baseColor = baseColor;
   material.metallicFactor = 0.0f;
   material.roughnessFactor = 0.82f;
   material.doubleSided = doubleSided;
   material.alphaMode = alphaMode;
-  return createMaterial(material);
+  return material;
+}
+} // namespace
+
+uint32_t SceneManager::createSolidMaterial(const glm::vec4& baseColor,
+                                           bool doubleSided,
+                                           container::material::AlphaMode alphaMode) {
+  return createMaterial(makeSolidMaterial(baseColor, doubleSided, alphaMode));
+}
+
+uint32_t SceneManager::createIfcFederationSolidMaterial(const glm::vec4& baseColor,
+                                                        container::material::AlphaMode alphaMode) {
+  return createIfcFederationMaterial(makeSolidMaterial(baseColor, false, alphaMode), {});
 }
 
 void SceneManager::uploadMaterialResources() {

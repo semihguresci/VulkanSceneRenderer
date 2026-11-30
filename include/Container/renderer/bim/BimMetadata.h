@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Container/common/CommonMath.h"
+#include "Container/geometry/IfcFederationIdentity.h"
 
 #include <array>
 #include <cstddef>
@@ -14,6 +15,10 @@
 #include <vector>
 
 namespace container::renderer {
+
+[[nodiscard]] inline bool isFederatedBimSourceId(std::string_view id) noexcept {
+  return geometry::ifc::SplitIfcFederationSourceId(id).has_value();
+}
 
 struct BimElementBounds {
   bool valid{false};
