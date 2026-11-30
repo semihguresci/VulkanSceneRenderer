@@ -5,6 +5,7 @@
 #include "Container/renderer/pipeline/RuntimeShaderCompiler.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
+#include "Container/renderer/scene/SceneController.h"
 #include "Container/renderer/scene/SceneProviderSynchronizer.h"
 #include "Container/renderer/temporal/TemporalManager.h"
 #include "Container/scene/GaussianSplatAsset.h"
@@ -18,7 +19,8 @@ namespace container::renderer {
 namespace {
 
 std::vector<GaussianSplatInstance> collectGaussianSplatInstances(
-    const container::scene::SceneManager& manager, const container::scene::SceneGraph& graph) {
+    const container::scene::SceneManager& manager, const container::scene::SceneGraph& graph,
+    const SceneController* controller) {
   std::vector<GaussianSplatInstance> instances;
   const auto& asset = manager.gaussianSplatAsset();
   if (!asset)
@@ -30,7 +32,7 @@ std::vector<GaussianSplatInstance> collectGaussianSplatInstances(
     for (const auto& field : manager.gaussianSplatFieldsForNode(node.sourceNodeIndex)) {
       instances.push_back({
           .fieldIndex = static_cast<uint32_t>(&field - asset->fields.data()),
-          .world = node.worldTransform,
+          .world = controller ? controller->presentationWorldTransform(id) : node.worldTransform,
           .nodeIndex = id});
     }
   }
@@ -90,7 +92,7 @@ void RendererFrontend::prepareGaussianSplatFrame(FrameRecordParams& frame) {
     (void)subs_.gaussianSplatPass->captureFrame(frame.runtime.imageIndex, {});
     return;
   }
-  const auto instances = collectGaussianSplatInstances(*subs_.sceneManager, sceneGraph_);
+  const auto instances = collectGaussianSplatInstances(*subs_.sceneManager, sceneGraph_, subs_.sceneController.get());
   frame.gaussianSplats = subs_.gaussianSplatPass->captureFrame(frame.runtime.imageIndex, instances);
   frame.gaussianSplats.footprintFilter = gaussianSplatFilter_;
   frame.services.gaussianSplatPass = subs_.gaussianSplatPass.get();
@@ -113,7 +115,8 @@ GaussianSplatSceneProviderSyncInput RendererFrontend::gaussianSplatProviderInput
       continue;
     for (const auto& field : manager.gaussianSplatFieldsForNode(node.sourceNodeIndex))
       input.splatCount += field.splats.size();
-    const auto bounds = manager.gaussianSplatNodeBounds(node.sourceNodeIndex, node.worldTransform);
+    const auto world = subs_.sceneController ? subs_.sceneController->presentationWorldTransform(id) : node.worldTransform;
+    const auto bounds = manager.gaussianSplatNodeBounds(node.sourceNodeIndex, world);
     if (!bounds.valid)
       continue;
     input.bounds.min = input.bounds.valid ? glm::min(input.bounds.min, bounds.min) : bounds.min;
@@ -128,7 +131,7 @@ void RendererFrontend::appendGaussianSplatTelemetry(nlohmann::json& json) const 
     return;
   const auto& manager = *subs_.sceneManager;
   const auto& asset = *manager.gaussianSplatAsset();
-  const auto instances = collectGaussianSplatInstances(manager, sceneGraph_);
+  const auto instances = collectGaussianSplatInstances(manager, sceneGraph_, subs_.sceneController.get());
   size_t visibleSplats = 0;
   for (const auto& instance : instances)
     visibleSplats += asset.fields[instance.fieldIndex].splats.size();

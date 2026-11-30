@@ -215,6 +215,26 @@ instance of a single-primitive mesh. Use **Make Editable** on a read-only
 linked moving asset. The panel reports invalid picks and transforms that would
 introduce local shear or change the moving occurrence's scale under its parent.
 
+### Exploded assembly views
+
+Open **View → Exploded assembly**. Select a part in the viewport or select a
+subassembly in the scene hierarchy, then choose **Add selected**. Set the
+world direction and distance in renderer units and choose **Apply offset**.
+A rule moves its selected occurrence and descendants together. An additional
+rule on a nested branch adds that branch's displacement. Drag **Explosion
+factor** to scale all rules or choose **Reset to zero** to see the assembled
+model with the same visibility and selection.
+
+Enter a name and choose **Save view**, then use **Save Project** to keep it in
+the `.vsrproject` file. Projects reopen assembled. Choose **Load view** to
+apply a named layout from the same glTF source revision and scene. Projects
+containing named exploded views use project format version 7.
+
+Separated parts remain selectable. Saved dimensions refer to the assembled
+source geometry. Reset the explosion before measuring or aligning parts.
+**Save scene** and **Save As** write the assembled model while the preview is
+on screen.
+
 ### Measure model geometry
 
 Choose **Measure** in the command bar or press **M** with the viewport active.

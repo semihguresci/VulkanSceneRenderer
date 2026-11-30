@@ -2908,7 +2908,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   cpuObjectUploadBytes_=0;
   if(subs_.guiManager) gpuHierarchyEnabled_=subs_.guiManager->gpuHierarchyTransforms();
   gpuObjectUploadDeferred_ = gpuHierarchyEnabled_ &&
-                             !subs_.sceneController->authoredLodSnapshot();
+                             !explodedAssemblyActive() && !subs_.sceneController->authoredLodSnapshot();
   if (updateObjectBuffer(imageIndex, gpuObjectUploadDeferred_))
     publishSceneObjectDescriptors();
   prepareGpuHierarchyFrame(imageIndex);
@@ -5391,7 +5391,8 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
       subs_.guiManager->sectionPlaneState().visualPlaneEditable;
   RenderSurfaceInteractionController::MeasurementRegionCallbacks regionCallbacks{
       .cancel = [this] { cancelMeasurementRegion(); }};
-  if (!componentAlignmentPicking() && subs_.guiManager && subs_.guiManager->measurementSelectsSurfaces() &&
+  if (!explodedAssemblyActive() && !componentAlignmentPicking() && subs_.guiManager &&
+      subs_.guiManager->measurementSelectsSurfaces() &&
       subs_.guiManager->surfaceSelectionControls().regionMode != MeasurementRegionMode::Click) {
     regionCallbacks.begin = [this](double x, double y) { return beginMeasurementRegion({x, y}); };
     regionCallbacks.update = [this](double x, double y) { updateMeasurementRegion({x, y}); };
@@ -5416,14 +5417,14 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
           hasSelectedEditableLight || hasEditableSectionPlane,
       .selectAtCursor =
           [this](double cursorX, double cursorY) {
-            if (interactionController_.state().tool == container::ui::ViewportTool::Measure)
+            if (!explodedAssemblyActive() && interactionController_.state().tool == ui::ViewportTool::Measure)
               updateMeasurementAtCursor(cursorX, cursorY, true);
             else
               selectMeshNodeAtCursor(cursorX, cursorY);
           },
       .hoverAtCursor =
           [this](double cursorX, double cursorY) {
-            if (interactionController_.state().tool == container::ui::ViewportTool::Measure) {
+            if (!explodedAssemblyActive() && interactionController_.state().tool == ui::ViewportTool::Measure) {
               clearHoveredMeshNode();
               if (!componentAlignmentPicking() && subs_.guiManager && subs_.guiManager->measurementSelectsSurfaces() &&
                   subs_.guiManager->surfaceSelectionControls().regionMode != MeasurementRegionMode::Click) {
@@ -5492,7 +5493,7 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
         clearMeasurementCandidate();
       },
       .finishMeasurement = [this]() {
-        if (componentAlignmentPicking()) return false;
+        if (explodedAssemblyActive() || componentAlignmentPicking()) return false;
         if (subs_.guiManager && subs_.guiManager->measurementSelectsSurfaces() &&
             subs_.guiManager->surfaceSelectionControls().regionMode == MeasurementRegionMode::Box) {
           editMeasurementRegionBox(container::ui::SurfaceSelectionAction::ApplyBox);
@@ -5503,7 +5504,7 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
         return true;
       },
       .undoMeasurementPoint = [this]() {
-        if (componentAlignmentPicking()) return;
+        if (explodedAssemblyActive() || componentAlignmentPicking()) return;
         if (subs_.guiManager && subs_.guiManager->measurementSelectsSurfaces())
           editMeasurementSurfaceSelection(container::ui::SurfaceSelectionAction::Undo);
         else if (subs_.guiManager && subs_.guiManager->undoMeasurementPoint())
@@ -5519,6 +5520,8 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
     escapedAlignmentTool->restore(interactionController_);
   else if (componentAlignmentPicking() && interactionController_.state().tool != ui::ViewportTool::Measure)
     stopComponentAlignmentPick(false);
+  if (explodedAssemblyActive() && interactionController_.state().tool == ui::ViewportTool::Measure)
+    interactionController_.setTool(ui::ViewportTool::Select);
   if (transformDragSession_.active && interactionController_.state().gesture !=
       container::ui::ViewportGesture::TransformDrag)
     finishSceneTransformGesture();
@@ -6359,14 +6362,15 @@ void RendererFrontend::refreshComponentAlignment() {
     return;
   auto& state = *componentAlignment_;
   std::string reason;
-  if (modelLoadPending() || state.sceneIdentity != sceneGraph_.identity() ||
+  if (explodedAssemblyActive() || modelLoadPending() || state.sceneIdentity != sceneGraph_.identity() ||
       state.movingIncarnation != sceneGraph_.nodeIncarnation(state.movingOccurrence) ||
       assemblyAlignmentMovingOccurrence(state.movingOccurrence, reason) != state.movingOccurrence) {
     stopComponentAlignmentPick(true);
     state.movingOccurrence = scene::SceneGraph::kInvalidNode;
     state.moving.reset();
     state.fixed.reset();
-    state.diagnostic = reason.empty() ? "The moving occurrence is no longer available. Start a new alignment." : reason;
+    state.diagnostic = explodedAssemblyActive() ? "Reset the exploded assembly before aligning its parts." :
+        (reason.empty() ? "The moving occurrence is no longer available. Start a new alignment." : reason);
     state.diagnosticIsError = true;
     return;
   }
@@ -6497,6 +6501,10 @@ void RendererFrontend::applyComponentAlignmentRequest(const ui::ComponentAlignme
     return;
   }
   if (request.command == Command::Begin) {
+    if (explodedAssemblyActive()) {
+      reject("Reset the exploded assembly before aligning its parts.");
+      return;
+    }
     if (modelLoadPending()) {
       reject("Finish the current model operation before aligning components.");
       return;
@@ -6576,7 +6584,7 @@ void RendererFrontend::processComponentAlignmentUi() {
   ui::ComponentAlignmentUiState view;
   std::string selectionReason;
   const auto selected = assemblyAlignmentMovingOccurrence(sceneState_.selectedMeshNode, selectionReason);
-  view.canStart = selected != scene::SceneGraph::kInvalidNode && !modelLoadPending();
+  view.canStart = selected != scene::SceneGraph::kInvalidNode && !modelLoadPending() && !explodedAssemblyActive();
   if (view.canStart) view.selectedOccurrenceLabel = measurementOccurrenceLabel(false, selected);
   if (componentAlignment_) {
     const auto& state = *componentAlignment_;
@@ -6630,12 +6638,13 @@ void RendererFrontend::processComponentAlignmentUi() {
     }
   }
   if (view.diagnostic.empty() && !view.canStart && !view.active)
-    view.diagnostic = modelLoadPending() ? "Finish the current model operation first." : selectionReason;
+    view.diagnostic = explodedAssemblyActive() ? "Reset the exploded assembly before aligning its parts." :
+        (modelLoadPending() ? "Finish the current model operation first." : selectionReason);
   gui.setComponentAlignmentUiState(std::move(view));
 }
 
 void RendererFrontend::updateMeasurementAtCursor(double cursorX, double cursorY, bool commit) {
-  if (!subs_.guiManager || !subs_.sceneController) return;
+  if (!subs_.guiManager || !subs_.sceneController || explodedAssemblyActive()) return;
   auto& gui = *subs_.guiManager;
   const auto extent = svc_.swapChainManager.extent();
   glm::dvec2 framebufferSize(extent.width, extent.height);
@@ -7309,6 +7318,7 @@ void RendererFrontend::transformSelectedNodeByDrag(
   if (!subs_.cameraController) {
     return;
   }
+  if (explodedAssemblyActive() && sceneState_.selectedMeshNode != scene::SceneGraph::kInvalidNode) return;
 
   const std::optional<EditableLightEntity> selectedEditableLight =
       subs_.lightingManager ? subs_.lightingManager->selectedEditableLight()
@@ -9473,7 +9483,7 @@ void RendererFrontend::prepareGpuHierarchyFrame(uint32_t imageIndex) {
     if(imageIndex<gpuHierarchyObjectBuffers_.size()) gpuHierarchyObjectBuffers_[imageIndex] = VK_NULL_HANDLE;
     gpuObjectUploadDeferred_=false;
   };
-  if (!gpuHierarchyEnabled_ || !subs_.sceneController ||
+  if (!gpuHierarchyEnabled_ || !subs_.sceneController || explodedAssemblyActive() ||
       subs_.sceneController->authoredLodSnapshot()) {
     restoreCpu();
     gpuHierarchyStatus_ = "CPU";
@@ -11902,6 +11912,7 @@ void RendererFrontend::presentSceneControls() {
   }
 
   processReviewProjectUi();
+  processExplodedAssemblyUi();
   processComponentAlignmentUi();
 
   if (auto requested = subs_.guiManager->consumeRenderEngineChange()) {
@@ -11950,6 +11961,10 @@ void RendererFrontend::presentSceneControls() {
   subs_.guiManager->drawViewportInteractionControls(
       interactionController_.state(),
       [this](container::ui::ViewportTool tool) {
+        if (explodedAssemblyActive() && tool == ui::ViewportTool::Measure) {
+          subs_.guiManager->setStatusMessage("Reset the exploded assembly to measure the assembled model.");
+          return;
+        }
         interactionController_.setTool(tool);
         if (tool != container::ui::ViewportTool::Measure) {
           if (componentAlignmentPicking()) stopComponentAlignmentPick(false);
@@ -12029,31 +12044,35 @@ void RendererFrontend::presentSceneControls() {
   measurementRegionExtent_ = glm::ivec2(framebuffer.width, framebuffer.height);
   measurementRegionViewport_ = subs_.guiManager->measurementRegionFramebufferBounds(
       workspace.center, glm::dvec2(measurementRegionExtent_));
-  if (!componentAlignmentPicking() && subs_.guiManager->measurementSelectsSurfaces())
+  const bool measurementsAllowed = !explodedAssemblyActive();
+  if (measurementsAllowed && !componentAlignmentPicking() && subs_.guiManager->measurementSelectsSurfaces())
     refreshSurfaceSelectionPresentation();
   subs_.guiManager->drawMeasurementsWindow(workspace.center, measurementTool);
-  if (const auto action = subs_.guiManager->consumeSurfaceSelectionAction()) {
+  if (const auto action = subs_.guiManager->consumeSurfaceSelectionAction(); measurementsAllowed && action) {
     editMeasurementSurfaceSelection(*action);
     refreshSurfaceSelectionPresentation();
   }
   processSurfaceMeasurementAnnotation();
-  if (!componentAlignmentPicking() && surfaceSelection_ && subs_.guiManager->measurementSelectsSurfaces()) {
+  if (measurementsAllowed && !componentAlignmentPicking() && surfaceSelection_ && subs_.guiManager->measurementSelectsSurfaces()) {
     const auto& selection = *surfaceSelection_;
     subs_.guiManager->drawSurfaceSelectionOverlay(workspace.center, measurementViewProjection, measurementTool,
         selection.triangles, selection.boundaryEdges, selection.nonManifoldEdges, selection.hover,
         selection.volumeOffendingEdges);
-  } else if (!componentAlignmentPicking()) {
+  } else if (measurementsAllowed && !componentAlignmentPicking()) {
     subs_.guiManager->drawMeasurementOverlay(workspace.center, measurementViewProjection, measurementTool);
   }
-  subs_.guiManager->drawComponentAlignmentOverlay(workspace.center, measurementViewProjection);
-  subs_.guiManager->drawMeasurementAnnotationsOverlay(workspace.center, measurementViewProjection);
+  if (measurementsAllowed) {
+    subs_.guiManager->drawComponentAlignmentOverlay(workspace.center, measurementViewProjection);
+    subs_.guiManager->drawMeasurementAnnotationsOverlay(workspace.center, measurementViewProjection);
+  }
   const auto regionPath = surfaceSelection_ && surfaceSelection_->regionDrag
       ? std::span<const glm::dvec2>(surfaceSelection_->regionDrag->path) : std::span<const glm::dvec2>{};
   using PreviewTriangles = std::span<const std::array<glm::dvec3, 3>>;
   const auto clippedSource = surfaceSelection_ ? PreviewTriangles(surfaceSelection_->clippedSourceTriangles) : PreviewTriangles{};
   const auto clippedSolid = surfaceSelection_ ? PreviewTriangles(surfaceSelection_->clippedSolidBoundary) : PreviewTriangles{};
-  subs_.guiManager->drawMeasurementRegionOverlay(workspace.center, measurementViewProjection,
-      measurementTool, regionPath, glm::dvec2(measurementRegionExtent_), clippedSource, clippedSolid);
+  if (measurementsAllowed)
+    subs_.guiManager->drawMeasurementRegionOverlay(workspace.center, measurementViewProjection,
+        measurementTool, regionPath, glm::dvec2(measurementRegionExtent_), clippedSource, clippedSolid);
   drawBimTwinReplay(workspace.replay);
   drawLiveRobotSensors(workspace.sensor);
   drawLiveRobotOverlay();
@@ -12239,7 +12258,8 @@ FrameTransformGizmoState RendererFrontend::buildTransformGizmoState() const {
           : interaction.hoverTransformAxis;
 
   if (interaction.tool == container::ui::ViewportTool::Select ||
-      interaction.tool == container::ui::ViewportTool::Measure) {
+      interaction.tool == container::ui::ViewportTool::Measure ||
+      (explodedAssemblyActive() && sceneState_.selectedMeshNode != scene::SceneGraph::kInvalidNode)) {
     return gizmo;
   }
 
@@ -13675,6 +13695,10 @@ SceneProviderSyncInput RendererFrontend::buildSceneProviderSyncInput(const MeshS
     };
   }
 
+  if (!preparedMesh && explodedAssemblyActive()) {
+    const auto bounds = subs_.sceneController->nodeWorldBounds(sceneState_.rootNode);
+    if (bounds.valid) syncInput.mesh.bounds = {bounds.min, bounds.max, true};
+  }
   syncInput.gaussianSplats = gaussianSplatProviderInput();
   return syncInput;
 }

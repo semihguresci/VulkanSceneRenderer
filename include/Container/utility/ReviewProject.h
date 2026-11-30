@@ -52,6 +52,27 @@ struct ReviewProjectSelection {
   bool operator==(const ReviewProjectSelection &) const = default;
 };
 
+inline constexpr size_t kMaxReviewExplosionViews = 128;
+inline constexpr size_t kMaxReviewExplosionRulesPerView = 4096;
+inline constexpr size_t kMaxReviewExplosionRules = 16384;
+inline constexpr size_t kMaxReviewExplosionViewNameBytes = 512;
+
+struct ReviewExplosionRule {
+  ReviewProjectSelection occurrence;
+  // Renderer world axes. Applying a view normalizes the direction before
+  // multiplying by the distance in renderer units and the view amount.
+  std::array<double, 3> direction{1.0, 0.0, 0.0};
+  double distance{1.0};
+  bool operator==(const ReviewExplosionRule &) const = default;
+};
+
+struct ReviewExplosionView {
+  std::string name;
+  double amount{};
+  std::vector<ReviewExplosionRule> rules;
+  bool operator==(const ReviewExplosionView &) const = default;
+};
+
 enum class ReviewMeasurementKind {
   TwoPoint, Chained, PointAngle, EdgeAngle, FaceAngle, PlanarArea, SurfaceArea, SolidVolume, RegionArea, RegionVolume,
   Circle, Thickness
@@ -162,6 +183,7 @@ struct ReviewProject {
   std::vector<std::filesystem::path> annotationPaths;
   std::vector<ReviewMeasurement> measurements;
   std::vector<InspectionCharacteristic> inspectionChecks;
+  std::vector<ReviewExplosionView> explosionViews;
 };
 
 enum class ReviewProjectSourceStatus { Identical, Missing, Changed, Unreadable };

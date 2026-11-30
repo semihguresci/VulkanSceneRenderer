@@ -296,6 +296,17 @@ python tests/validation/assembly_alignment_windows_runtime_regression.py `
   --build-dir $measurementBuild --output-dir out/measurement-review/alignment
 ```
 
+The exploded assembly check uses nested brackets under a transformed root, two
+fasteners that share a mesh, and a hidden child. It verifies CPU and GPU picks
+at displaced positions, exact reset, named-view reopen, and reimport of the
+assembled GLB saved during the preview.
+
+```powershell
+ctest --test-dir $measurementBuild -R '^review_project_tests$' --output-on-failure
+python tests/validation/exploded_assembly_windows_runtime_regression.py `
+  --build-dir $measurementBuild --output-dir out/measurement-review/exploded-assembly
+```
+
 Run the project check from the Visual Studio developer shell used for the Ninja
 Release build. It saves geometry-bound IFC and glTF rulers, moves the project,
 relinks a byte-identical IFC, and interrupts a hidden test editor just before

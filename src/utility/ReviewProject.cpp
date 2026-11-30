@@ -33,6 +33,7 @@ constexpr uint32_t kVersionBeforeCircles = 3;
 constexpr uint32_t kCircleVersion = 4;
 constexpr uint32_t kThicknessVersion = 5;
 constexpr uint32_t kInspectionVersion = 6;
+constexpr uint32_t kExplosionVersion = 7;
 constexpr size_t kMaxProjectBytes = 32 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxSources = 1024;
@@ -256,6 +257,34 @@ Json WriteSelection(const ReviewProjectSelection &selection) {
           {"ifcGuid", selection.ifcGuid}, {"ifcSourceId", selection.ifcSourceId},
           {"gltfSourceNode", WriteOptional(selection.gltfSourceNode)}, {"gltfPrimitive", WriteOptional(selection.gltfPrimitive)},
           {"gltfInstance", WriteOptional(selection.gltfInstance)}, {"gltfScene", WriteOptional(selection.gltfScene)}};
+}
+
+ReviewExplosionView ReadExplosionView(const Json &value, size_t &remainingRules) {
+  Fields(value, 3, "exploded view");
+  ReviewExplosionView view{.name = value.at("name").get<std::string>(), .amount = ReadNumber(value.at("amount"))};
+  const auto &rules = value.at("rules");
+  if (!rules.is_array() || rules.size() > kMaxReviewExplosionRulesPerView || rules.size() > remainingRules)
+    Invalid("too many exploded view rules");
+  remainingRules -= rules.size();
+  view.rules.reserve(rules.size());
+  for (const auto &rule : rules) {
+    Fields(rule, 3, "exploded view rule");
+    const auto &direction = rule.at("direction");
+    if (!direction.is_array() || direction.size() != 3) Invalid("exploded view direction requires three coordinates");
+    view.rules.push_back({.occurrence = ReadSelection(rule.at("occurrence")),
+                          .direction = {ReadNumber(direction[0]), ReadNumber(direction[1]), ReadNumber(direction[2])},
+                          .distance = ReadNumber(rule.at("distance"))});
+  }
+  return view;
+}
+
+Json WriteExplosionView(const ReviewExplosionView &view) {
+  Json rules = Json::array();
+  for (const auto &rule : view.rules) {
+    rules.push_back({{"occurrence", WriteSelection(rule.occurrence)}, {"direction", rule.direction},
+                     {"distance", rule.distance}});
+  }
+  return {{"name", view.name}, {"amount", view.amount}, {"rules", std::move(rules)}};
 }
 
 ReviewMeasurementPoint ReadPoint(const Json &value) {
@@ -757,6 +786,37 @@ void ValidateInspectionCharacteristics(std::span<const InspectionCharacteristic>
   }
 }
 
+void ValidateExplosionViews(std::span<const ReviewExplosionView> views,
+                            const std::unordered_map<std::string_view, ReviewProjectSourceKind> &sourceKinds) {
+  if (views.size() > kMaxReviewExplosionViews) Invalid("too many named exploded views");
+  std::unordered_set<std::string_view> names;
+  size_t remainingRules = kMaxReviewExplosionRules;
+  for (const auto &view : views) {
+    if (!SafeText(view.name, kMaxReviewExplosionViewNameBytes) || view.name.find_first_not_of(' ') == std::string::npos ||
+        !names.insert(view.name).second) Invalid("exploded view names must be unique and nonempty");
+    if (!std::isfinite(view.amount) || view.amount < 0.0 || view.amount > 1.0)
+      Invalid("exploded view amount must be between zero and one");
+    if (view.rules.size() > kMaxReviewExplosionRulesPerView || view.rules.size() > remainingRules)
+      Invalid("too many exploded view rules");
+    remainingRules -= view.rules.size();
+    std::set<std::tuple<std::string_view, uint32_t, uint32_t, std::optional<uint32_t>, std::optional<uint32_t>>>
+        occurrences;
+    for (const auto &rule : view.rules) {
+      const auto &occurrence = rule.occurrence;
+      const auto source = sourceKinds.find(occurrence.sourceKey);
+      if (source == sourceKinds.end() || source->second != ReviewProjectSourceKind::PrimaryGltf ||
+          ObjectReferenceKind(occurrence) != ReviewProjectSourceKind::PrimaryGltf || !occurrence.gltfScene)
+        Invalid("exploded view rules require a project glTF source, source scene and authored node");
+      if (!occurrences.emplace(occurrence.sourceKey, *occurrence.gltfScene, *occurrence.gltfSourceNode,
+                               occurrence.gltfPrimitive, occurrence.gltfInstance).second)
+        Invalid("duplicate exploded view occurrence");
+      if (!FinitePoint(rule.direction) || !std::isfinite(rule.distance) || rule.distance < 0.0 ||
+          (rule.distance > 0.0 && rule.direction == std::array{0.0, 0.0, 0.0}))
+        Invalid("exploded view rules require finite directions and nonnegative distances, with a direction for movement");
+    }
+  }
+}
+
 void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes = false) {
   if (project.sources.size() > kMaxSources || project.annotationPaths.size() > kMaxAnnotations)
     Invalid("too many sources or annotation references");
@@ -793,6 +853,7 @@ void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes 
   for (const auto &annotation : project.annotationPaths) ValidatePath(annotation);
   ValidateMeasurements(project.measurements, legacyMeasurementShapes);
   ValidateInspectionCharacteristics(project.inspectionChecks);
+  ValidateExplosionViews(project.explosionViews, sourceKinds);
   if (!project.selection) return;
   const auto &selection = *project.selection;
   const auto source = sourceKinds.find(selection.sourceKey);
@@ -868,6 +929,7 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
     measurements.push_back(WriteMeasurement(measurement));
   }
   if (!project.inspectionChecks.empty()) version = kInspectionVersion;
+  if (!project.explosionViews.empty()) version = kExplosionVersion;
   Json root{{"format", kFormat}, {"version", version}, {"sources", std::move(sources)},
                   {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
                   {"selection", project.selection ? WriteSelection(*project.selection) : Json(nullptr)},
@@ -876,6 +938,11 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
     auto &checks = root["inspectionChecks"];
     checks = Json::array();
     for (const auto &check : project.inspectionChecks) checks.push_back(WriteInspectionCharacteristic(check));
+  }
+  if (version >= kExplosionVersion) {
+    auto &views = root["explosionViews"];
+    views = Json::array();
+    for (const auto &view : project.explosionViews) views.push_back(WriteExplosionView(view));
   }
   auto bytes = root.dump(indent) + '\n';
   if (bytes.size() > kMaxProjectBytes) Invalid("the file exceeds the 32 MiB size limit");
@@ -981,9 +1048,9 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     const auto root = ReadDocument(file, fileFingerprint ? &observed : nullptr);
     if (!root.is_object()) Invalid("invalid manifest fields");
     const auto version = ReadUnsigned<uint32_t>(root.at("version"));
-    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kInspectionVersion)
+    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kExplosionVersion)
       Invalid("unsupported project format or version");
-    Fields(root, version == 1 ? 7 : (version >= kInspectionVersion ? 9 : 8), "manifest");
+    Fields(root, 7 + (version >= 2) + (version >= kInspectionVersion) + (version >= kExplosionVersion), "manifest");
     const auto &sources = root.at("sources");
     const auto &annotations = root.at("annotationPaths");
     if (!sources.is_array() || sources.size() > kMaxSources || !annotations.is_array() || annotations.size() > kMaxAnnotations)
@@ -1009,6 +1076,13 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
       if (!checks.is_array() || checks.size() > kMaxInspectionChecks) Invalid("too many inspection characteristics");
       project.inspectionChecks.reserve(checks.size());
       for (const auto &check : checks) project.inspectionChecks.push_back(ReadInspectionCharacteristic(check));
+    }
+    if (version >= kExplosionVersion) {
+      const auto &views = root.at("explosionViews");
+      if (!views.is_array() || views.size() > kMaxReviewExplosionViews) Invalid("too many named exploded views");
+      project.explosionViews.reserve(views.size());
+      size_t remainingRules = kMaxReviewExplosionRules;
+      for (const auto &view : views) project.explosionViews.push_back(ReadExplosionView(view, remainingRules));
     }
     ValidateProject(project, version == 2);
     if (fileFingerprint) *fileFingerprint = std::move(observed);

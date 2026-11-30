@@ -307,6 +307,12 @@ class SceneController {
   // the scene graph. Appends the diagnostic cube entry when enabled.
   void syncObjectDataFromSceneGraph(bool showDiagCube);
 
+  // Sets renderer-world translations by graph node. Call before refreshing the
+  // frame objects. An empty or zero table restores the exact authored pose.
+  bool setPresentationOffsets(std::vector<glm::vec3> nodeWorldOffsets);
+  [[nodiscard]] bool hasPresentationOffsets() const noexcept;
+  [[nodiscard]] glm::mat4 presentationWorldTransform(uint32_t nodeIndex) const noexcept;
+
   struct AuthoredLodSnapshot {
     std::vector<container::gpu::ObjectData> objects;
     std::vector<uint32_t> pickNodes;
@@ -552,6 +558,10 @@ class SceneController {
   uint64_t geometryRevision_{0};
   container::scene::SceneAssetId geometryAssetId_{};
   bool deformationTopologyPending_{true};
+
+  std::vector<glm::vec3> presentationOffsets_;
+  uint64_t presentationGraphIdentity_{};
+  bool objectDataHasPresentation_{};
 
   std::vector<container::gpu::ObjectData>   objectData_;
   std::vector<DrawCommand>  opaqueDrawCommands_;

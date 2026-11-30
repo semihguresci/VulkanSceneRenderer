@@ -241,9 +241,124 @@ TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   auto future = bytes;
   const auto version = future.find("\"version\": 3");
   ASSERT_NE(version, std::string::npos);
-  future[version + std::string_view("\"version\": ").size()] = '7';
+  future[version + std::string_view("\"version\": ").size()] = '8';
   writeFileAtomically(manifest, future);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+}
+
+ReviewExplosionView FastenerExplosion(const ReviewProjectSource &source) {
+  const ReviewProjectSelection subassembly{.sourceKey = source.key,
+      .fingerprint = ReviewProjectSourceRevision(source), .gltfSourceNode = 0u, .gltfScene = source.gltfScene};
+  auto firstFastener = subassembly;
+  firstFastener.gltfSourceNode = 7;
+  firstFastener.gltfPrimitive = 0;
+  firstFastener.gltfInstance = 0;
+  auto secondFastener = firstFastener;
+  secondFastener.gltfInstance = 1;
+  return {.name = "Fastener layout", .amount = 0.625, .rules = {
+      {.occurrence = subassembly, .direction = {0.0, 2.0, 0.0}, .distance = 0.125},
+      {.occurrence = firstFastener, .direction = {1.0, -2.0, 3.0}, .distance = 0.03125},
+      {.occurrence = secondFastener, .direction = {-1.0, 2.0, -3.0}, .distance = 0.0625}}};
+}
+
+TEST_F(ReviewProjectTest, NamedExplosionViewsTravelWithProjectWithoutRebinding) {
+  auto project = Project();
+  SaveReviewProject(manifest, project);
+  EXPECT_TRUE(LoadReviewProject(manifest).explosionViews.empty());
+  EXPECT_EQ(ReadText(manifest).find("\"explosionViews\""), std::string::npos);
+
+  project.explosionViews = {FastenerExplosion(project.sources[0])};
+  auto assembled = project.explosionViews.front();
+  assembled.name = "Assembled layout";
+  assembled.amount = 0.0;
+  project.explosionViews.push_back(assembled);
+  const auto fingerprint = FingerprintReviewProject(project);
+  SaveReviewProject(manifest, project);
+  EXPECT_NE(ReadText(manifest).find("\"version\": 7"), std::string::npos);
+  EXPECT_NE(ReadText(manifest).find("\"assets/plant.gltf\""), std::string::npos);
+  EXPECT_EQ(FingerprintReviewProject(LoadReviewProject(manifest)), fingerprint);
+  auto edited = project;
+  edited.explosionViews.front().amount = 0.5;
+  EXPECT_NE(FingerprintReviewProject(edited), fingerprint);
+
+  const auto moved = fixture / "moved";
+  fs::rename(folder, moved);
+  const auto movedManifest = moved / manifest.filename();
+  auto reopened = LoadReviewProject(movedManifest);
+  EXPECT_EQ(reopened.explosionViews, project.explosionViews);
+  EXPECT_EQ(reopened.sources[0].path, moved / "assets" / primary.filename());
+  EXPECT_EQ(reopened.explosionViews[0].rules[0].occurrence.fingerprint, ReviewProjectSourceRevision(reopened.sources[0]));
+
+  writeFileAtomically(reopened.sources[0].path, "updated glTF source");
+  reopened.sources[0].fingerprint = FingerprintFileContent(reopened.sources[0].path);
+  SaveReviewProject(movedManifest, reopened);
+  const auto relinked = LoadReviewProject(movedManifest);
+  EXPECT_EQ(relinked.explosionViews, project.explosionViews);
+  EXPECT_NE(relinked.explosionViews[0].rules[0].occurrence.fingerprint, ReviewProjectSourceRevision(relinked.sources[0]));
+}
+
+TEST_F(ReviewProjectTest, InvalidExplosionRulesCannotReplaceSavedProject) {
+  auto project = Project();
+  project.explosionViews = {FastenerExplosion(project.sources[0])};
+  SaveReviewProject(manifest, project);
+  const auto expected = ReadText(manifest);
+
+  const auto rejectView = [&](auto edit) {
+    auto invalid = project;
+    edit(invalid.explosionViews.front());
+    EXPECT_THROW(SaveReviewProject(manifest, invalid), std::invalid_argument);
+    EXPECT_EQ(ReadText(manifest), expected);
+  };
+  rejectView([](auto &view) { view.name = " "; });
+  rejectView([](auto &view) { view.name.resize(kMaxReviewExplosionViewNameBytes + 1, 'x'); });
+  rejectView([](auto &view) { view.amount = 1.1; });
+  rejectView([](auto &view) { view.amount = std::numeric_limits<double>::quiet_NaN(); });
+  rejectView([](auto &view) { view.rules.front().direction = {}; });
+  rejectView([](auto &view) { view.rules.front().direction[1] = std::numeric_limits<double>::infinity(); });
+  rejectView([](auto &view) { view.rules.front().distance = -0.5; });
+  rejectView([](auto &view) { view.rules.front().occurrence.sourceKey = "missing"; });
+  rejectView([](auto &view) { view.rules.front().occurrence.sourceKey = "bim"; });
+  rejectView([](auto &view) { view.rules.front().occurrence.gltfSourceNode.reset(); });
+  rejectView([](auto &view) { view.rules.front().occurrence.gltfScene.reset(); });
+  rejectView([](auto &view) { view.rules.front().occurrence.fingerprint.digest = "invalid"; });
+  rejectView([](auto &view) {
+    auto duplicate = view.rules.front();
+    duplicate.occurrence.fingerprint.digest.assign(64, 'a');
+    view.rules.push_back(std::move(duplicate));
+  });
+  rejectView([](auto &view) { view.rules.resize(kMaxReviewExplosionRulesPerView + 1); });
+
+  project.explosionViews.push_back(project.explosionViews.front());
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  project.explosionViews.resize(kMaxReviewExplosionViews + 1);
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  EXPECT_EQ(ReadText(manifest), expected);
+
+  auto malformed = expected;
+  constexpr std::string_view savedAmount = "\"amount\": 0.625";
+  const auto amount = malformed.find(savedAmount);
+  ASSERT_NE(amount, std::string::npos);
+  malformed.replace(amount, savedAmount.size(), "\"amount\": 1.1");
+  writeFileAtomically(manifest, malformed);
+  EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+}
+
+TEST_F(ReviewProjectTest, ExplosionViewsHaveABoundedProjectRuleBudget) {
+  auto project = Project();
+  const auto occurrence = FastenerExplosion(project.sources[0]).rules.front().occurrence;
+  auto remaining = kMaxReviewExplosionRules + 1;
+  while (remaining > 0) {
+    ReviewExplosionView view{.name = "Layout " + std::to_string(project.explosionViews.size()), .amount = 1.0};
+    const auto count = std::min(remaining, kMaxReviewExplosionRulesPerView);
+    for (uint32_t node = 0; node < count; ++node) {
+      auto &rule = view.rules.emplace_back(ReviewExplosionRule{.occurrence = occurrence});
+      rule.occurrence.gltfSourceNode = node;
+    }
+    project.explosionViews.push_back(std::move(view));
+    remaining -= count;
+  }
+  EXPECT_THROW(SaveReviewProject(manifest, project), std::invalid_argument);
+  EXPECT_FALSE(fs::exists(manifest));
 }
 
 ReviewMeasurementAnchor GeometryAnchor(const ReviewProjectSource &source, double scale, double x) {

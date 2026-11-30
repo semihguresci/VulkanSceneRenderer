@@ -356,7 +356,7 @@ struct SceneController::PreparedGeneration::State {
   uint64_t cachedGeometryRevision_{std::numeric_limits<uint64_t>::max()};
   uint64_t cachedMaterialRevision_{std::numeric_limits<uint64_t>::max()};
   uint64_t objectDataRevision_{},objectBufferUploadRevision_{};
-  bool cachedShowDiagCube_{},objectDataCacheValid_{};
+  bool cachedShowDiagCube_{},objectDataCacheValid_{},objectDataHasPresentation_{};
   container::gpu::BufferSlice vertexSlice_{},indexSlice_{},diagCubeVertexSlice_{},diagCubeIndexSlice_{};
   uint32_t diagCubeIndexCount_{},diagCubeObjectIndex_{std::numeric_limits<uint32_t>::max()};
 };
@@ -805,7 +805,7 @@ void SceneController::swapGenerationState(PreparedGeneration::State& state) noex
   SCENE_EXCHANGE(cachedSceneGraphRevision_); SCENE_EXCHANGE(cachedGeometryRevision_);
   SCENE_EXCHANGE(cachedMaterialRevision_);
   SCENE_EXCHANGE(objectDataRevision_); SCENE_EXCHANGE(objectBufferUploadRevision_);
-  SCENE_EXCHANGE(cachedShowDiagCube_); SCENE_EXCHANGE(objectDataCacheValid_);
+  SCENE_EXCHANGE(cachedShowDiagCube_); SCENE_EXCHANGE(objectDataCacheValid_); SCENE_EXCHANGE(objectDataHasPresentation_);
   SCENE_EXCHANGE(vertexSlice_); SCENE_EXCHANGE(indexSlice_); SCENE_EXCHANGE(diagCubeVertexSlice_); SCENE_EXCHANGE(diagCubeIndexSlice_);
   SCENE_EXCHANGE(diagCubeIndexCount_); SCENE_EXCHANGE(diagCubeObjectIndex_);
 #undef SCENE_EXCHANGE
@@ -938,6 +938,8 @@ void SceneController::exchangeGeneration(PreparedGeneration& prepared,uint64_t p
   state.expectedGraphRevision=publishedGraphRevision; state.expectedSceneEpoch=publishedSceneEpoch;
   state.expectedControllerGeometry=geometryRevision_; state.expectedControllerObjects=objectDataRevision_;
   state.expectedControllerUpload=objectBufferUploadRevision_;
+  if (!hasPresentationOffsets()) presentationOffsets_.clear();
+  if (objectDataHasPresentation_ || hasPresentationOffsets()) invalidateObjectDataCache();
   if(state.graphPose) state.poseConsumed=true;
 }
 
@@ -1694,9 +1696,61 @@ void SceneController::createSceneBuffers(
 // syncObjectDataFromSceneGraph
 // ---------------------------------------------------------------------------
 
+bool SceneController::setPresentationOffsets(std::vector<glm::vec3> nodeWorldOffsets) {
+  if (!nodeWorldOffsets.empty() && nodeWorldOffsets.size() != sceneGraph_.nodeCount())
+    throw std::invalid_argument("Presentation offsets must address the current scene graph");
+  bool anyOffset = false;
+  for (size_t i = 0; i < nodeWorldOffsets.size(); ++i) {
+    const auto offset = nodeWorldOffsets[i];
+    if (offset == glm::vec3(0.0f)) continue;
+    const auto& world = sceneGraph_.getNode(static_cast<uint32_t>(i))->worldTransform;
+    const auto translation = glm::vec3(world[3]) + offset;
+    for (int axis = 0; axis < 3; ++axis) {
+      if (!std::isfinite(offset[axis]) || !std::isfinite(translation[axis]))
+        throw std::invalid_argument("Presentation placement exceeds the renderer's coordinate range");
+    }
+    anyOffset = true;
+  }
+  if (!anyOffset) nodeWorldOffsets.clear();
+
+  const auto identity = sceneGraph_.identity();
+  if (nodeWorldOffsets == presentationOffsets_ &&
+      (nodeWorldOffsets.empty() || presentationGraphIdentity_ == identity))
+    return false;
+  if (objectBufferUploadRevision_ == UINT64_MAX)
+    throw std::overflow_error("Scene object upload revision exhausted");
+  presentationOffsets_ = std::move(nodeWorldOffsets);
+  presentationGraphIdentity_ = identity;
+  // Invalidate upload and prepared generation witnesses before any caller can
+  // publish an object table computed for the previous preview placement.
+  ++objectBufferUploadRevision_;
+  invalidateObjectDataCache();
+  return true;
+}
+
+bool SceneController::hasPresentationOffsets() const noexcept {
+  return !presentationOffsets_.empty() && presentationGraphIdentity_ == sceneGraph_.identity() &&
+      presentationOffsets_.size() == sceneGraph_.nodeCount();
+}
+
+static glm::mat4 withPresentationOffset(glm::mat4 world, glm::vec3 offset) noexcept {
+  if (offset != glm::vec3(0.0f)) world[3] += glm::vec4(offset, 0.0f);
+  return world;
+}
+
+glm::mat4 SceneController::presentationWorldTransform(uint32_t nodeIndex) const noexcept {
+  const auto* node = sceneGraph_.getNode(nodeIndex);
+  if (!node) return glm::mat4(1.0f);
+  return hasPresentationOffsets()
+      ? withPresentationOffset(node->worldTransform, presentationOffsets_[nodeIndex])
+      : node->worldTransform;
+}
+
 void SceneController::syncObjectDataFromSceneGraph(bool showDiagCube) {
   sceneGraph_.updateWorldTransforms();
   updateDeformation();
+  const bool usePresentation = hasPresentationOffsets();
+  if (!usePresentation) presentationOffsets_.clear();
 
   // Sync ECS registry from the scene graph so views are up-to-date.
   world_->syncFromSceneGraph(sceneGraph_);
@@ -1724,7 +1778,7 @@ void SceneController::syncObjectDataFromSceneGraph(bool showDiagCube) {
   transparentDoubleSidedDrawCommands_.reserve(renderableCount);
 
   world_->forEachRenderableWithNode(
-      [this](const container::ecs::TransformComponent& transform,
+      [this, usePresentation](const container::ecs::TransformComponent& transform,
              const container::ecs::MeshComponent&      mesh,
              const container::ecs::MaterialComponent&   material,
              const container::ecs::SceneNodeRef&        nodeRef) {
@@ -1741,7 +1795,9 @@ void SceneController::syncObjectDataFromSceneGraph(bool showDiagCube) {
         const uint32_t materialIndex = materialProperties.gpuMaterialIndex;
 
         ObjectData object{};
-        object.model = transform.worldTransform;
+        object.model = usePresentation
+            ? withPresentationOffset(transform.worldTransform, presentationOffsets_[nodeRef.nodeIndex])
+            : transform.worldTransform;
         object.objectInfo.x = materialIndex;
         object.temporalInfo.z = nodeRef.nodeIndex;
         object.temporalInfo.w = mesh.primitiveIndex;
@@ -1771,7 +1827,7 @@ void SceneController::syncObjectDataFromSceneGraph(bool showDiagCube) {
             : primitiveBounds_[mesh.primitiveIndex];
           if (bounds.valid) {
             const glm::vec3 worldCenter = glm::vec3(
-                transform.worldTransform * glm::vec4(bounds.center, 1.0f));
+                object.model * glm::vec4(bounds.center, 1.0f));
             const float scaleMax = container::math::conservativeSphereScale(transform.worldTransform);
             const float heightInflation =
                 std::abs(materialProperties.heightScale) * scaleMax;
@@ -1844,6 +1900,7 @@ void SceneController::syncObjectDataFromSceneGraph(bool showDiagCube) {
   cachedGeometryRevision_ = geometryRevision_;
   cachedMaterialRevision_ = sceneManager_.materialRevision();
   cachedShowDiagCube_ = showDiagCube;
+  objectDataHasPresentation_ = usePresentation;
   objectDataCacheValid_ = true;
   ++objectDataRevision_;
   ++objectBufferUploadRevision_;
@@ -1854,7 +1911,8 @@ void SceneController::syncObjectDataFromSceneGraph(bool showDiagCube) {
 // ---------------------------------------------------------------------------
 
 const SceneController::AuthoredLodSnapshot* SceneController::authoredLodSnapshot() const noexcept {
-  return authoredLod_ && authoredLod_->active && authoredLod_->snapshotRevision == objectDataRevision_ &&
+  return !hasPresentationOffsets() && authoredLod_ && authoredLod_->active &&
+      authoredLod_->snapshotRevision == objectDataRevision_ &&
       authoredLod_->graph == sceneGraph_.identity() ? &authoredLod_->snapshot : nullptr;
 }
 
@@ -1890,9 +1948,9 @@ void SceneController::updateAuthoredLodView(const TextureMipDemandView* view) {
       objectBufferUploadRevisions_.clear();
     }
   };
-  // Isolation reviews the visible occurrences using their own source draws.
-  // A node LOD may substitute geometry from an occurrence outside the subtree.
-  if (!view || sceneGraph_.isolatedSubtreeRoot()) {
+  // A substitute subtree cannot preserve independently displaced children.
+  // Isolation also uses source draws to preserve the displayed occurrence IDs.
+  if (!view || sceneGraph_.isolatedSubtreeRoot() || hasPresentationOffsets()) {
     deactivate();
     if (authoredLod_) {
       authoredLod_->diagnostics.clear();
@@ -2695,7 +2753,8 @@ SceneNodeWorldBounds SceneController::nodeWorldBounds(uint32_t nodeIndex) const 
       if (!sceneGraph_.isNodeEffectivelyVisible(id))
         continue;
       const auto& node = *sceneGraph_.getNode(id);
-      const auto splats = sceneManager_.gaussianSplatNodeBounds(node.sourceNodeIndex, node.worldTransform);
+      const auto splats = sceneManager_.gaussianSplatNodeBounds(
+          node.sourceNodeIndex, presentationWorldTransform(id));
       if (!splats.valid)
         continue;
       expandBounds(boundsMin, boundsMax, splats.min);

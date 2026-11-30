@@ -185,6 +185,39 @@ struct ComponentAlignmentUiState {
   std::optional<double> metersPerRendererUnit;
 };
 
+enum class ExplodedAssemblyCommand { SetFactor, AddSelection, UpdateRule, RemoveRule, SaveView, LoadView, DeleteView };
+
+struct ExplodedAssemblyRequest {
+  ExplodedAssemblyCommand command{ExplodedAssemblyCommand::SetFactor};
+  uint64_t documentGeneration{};
+  double factor{};
+  uint32_t ruleId{};
+  glm::dvec3 worldDirection{1.0, 0.0, 0.0};
+  double distance{1.0};
+  std::string viewName;
+  bool replaceExisting{};
+};
+
+struct ExplodedAssemblyRuleUi {
+  uint32_t id{};
+  std::string occurrenceLabel;
+  glm::dvec3 worldDirection{1.0, 0.0, 0.0};
+  double distance{1.0};
+};
+
+struct ExplodedAssemblyUiState {
+  uint64_t documentGeneration{};
+  double factor{};
+  bool isExploded{};
+  std::string selectionLabel, selectionDiagnostic;
+  bool canAddSelection{};
+  std::vector<ExplodedAssemblyRuleUi> rules;
+  std::vector<std::string> viewNames;
+  std::optional<uint32_t> focusRuleId;
+  std::string diagnostic;
+  bool diagnosticIsError{}, busy{};
+};
+
 struct MeasurementCandidate {
   container::renderer::MeasurementSnapKind kind{};
   glm::dvec3 worldPosition{0.0};
@@ -1294,6 +1327,12 @@ public:
     return componentAlignmentState_.picking != ComponentAlignmentTarget::None;
   }
   void drawComponentAlignmentOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const;
+  void setExplodedAssemblyUiState(ExplodedAssemblyUiState state);
+  [[nodiscard]] std::optional<ExplodedAssemblyRequest> consumeExplodedAssemblyRequest() {
+    return std::exchange(explodedAssemblyRequest_, std::nullopt);
+  }
+  void openExplodedAssembly();
+  [[nodiscard]] bool explodedAssemblyVisible() const { return explodedAssemblyVisible_; }
   [[nodiscard]] container::renderer::MeasurementSnapKind measureSnapMode() const;
   [[nodiscard]] float measureSnapRadiusPixels() const;
   [[nodiscard]] bool measurementSelectsSurfaces() const;
@@ -1933,7 +1972,7 @@ private:
   struct SavedMeasurement;
   void clearMeasurementDraft();
   void editSavedMeasurement(size_t index);
-  void drawMeasurementAnnotations();
+  void drawMeasurementAnnotations(bool readOnly = false);
   bool saveMeasurementAnnotation(container::util::ReviewMeasurement record,
                                  std::optional<size_t> replacement = std::nullopt);
   void rememberMeasurementAnnotationEdit();
@@ -2093,6 +2132,12 @@ private:
   void drawReviewInspectionFileDialog();
   void drawReviewInspectionMeasurementChoice(const char *id, std::optional<uint32_t> &measurementId, bool allowNone);
   void drawComponentAlignment(const GuiPanelBounds &workArea);
+  void drawExplodedAssembly(const GuiPanelBounds &workArea);
+  void drawExplodedAssemblyRules();
+  void drawExplodedAssemblyViews();
+  void queueExplodedAssemblyRequest(ExplodedAssemblyRequest request);
+  static constexpr char kExplosionMeasurementNote[] =
+      "Source-space dimensions. Set explosion to zero to measure the assembled model.";
   void openReviewRecoveryCenter(bool refresh = false);
   void drawReviewRecoveryCenter(const GuiPanelBounds &workArea);
 
@@ -2408,6 +2453,12 @@ private:
   std::optional<ComponentAlignmentRequest> componentAlignmentRequest_;
   renderer::MeasurementDisplayUnit componentAlignmentDisplayUnit_{renderer::MeasurementDisplayUnit::Millimeters};
   bool componentAlignmentVisible_{}, componentAlignmentFocus_{};
+  ExplodedAssemblyUiState explodedAssemblyUiState_;
+  std::optional<ExplodedAssemblyRequest> explodedAssemblyRequest_;
+  std::optional<ExplodedAssemblyRuleUi> explodedAssemblyRuleDraft_;
+  std::string explodedAssemblyViewChoice_, explodedAssemblyViewName_;
+  std::optional<ExplodedAssemblyRequest> explodedAssemblyConfirmation_;
+  bool explodedAssemblyVisible_{}, explodedAssemblyFocus_{};
   std::optional<ViewportTool> measurementToolChange_{};
   container::renderer::MeasurementSnapKind measureSnapMode_{
       container::renderer::MeasurementSnapKind::HitPoint};

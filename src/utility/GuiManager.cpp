@@ -8192,6 +8192,13 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
     ImGui::End();
     return;
   }
+  if (explodedAssemblyUiState_.isExploded) {
+    ImGui::TextWrapped("%s", kExplosionMeasurementNote);
+    ImGui::TextWrapped("Saved annotations are read-only in this view.");
+    drawMeasurementAnnotations(true);
+    ImGui::End();
+    return;
+  }
   if (alignmentPick) {
     ImGui::TextWrapped("Align components is using the viewport picker.");
     ImGui::End();
@@ -8343,7 +8350,7 @@ void GuiManager::drawMeasurementsWindow(const GuiPanelBounds &workArea,
     measurementToolChange_ = ViewportTool::Select;
 }
 
-void GuiManager::drawMeasurementAnnotations() {
+void GuiManager::drawMeasurementAnnotations(bool readOnly) {
   if (savedMeasurements_.empty() && measurementAnnotationUndo_.empty() && measurementAnnotationRedo_.empty())
     return;
   if (measurementFocus_ == MeasurementFocus::Annotation)
@@ -8353,14 +8360,14 @@ void GuiManager::drawMeasurementAnnotations() {
 
   const bool editing = measurementEditingIndex_.has_value();
   const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
-  ImGui::BeginDisabled(editing || measurementAnnotationUndo_.empty());
+  ImGui::BeginDisabled(readOnly || editing || measurementAnnotationUndo_.empty());
   if (ImGui::SmallButton("Undo annotation"))
     stepMeasurementAnnotationHistory(false);
   ImGui::EndDisabled();
   const float redoWidth = ImGui::CalcTextSize("Redo annotation").x + 2.0f * ImGui::GetStyle().FramePadding.x;
   if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + redoWidth <= right)
     ImGui::SameLine();
-  ImGui::BeginDisabled(editing || measurementAnnotationRedo_.empty());
+  ImGui::BeginDisabled(readOnly || editing || measurementAnnotationRedo_.empty());
   if (ImGui::SmallButton("Redo annotation"))
     stepMeasurementAnnotationHistory(true);
   ImGui::EndDisabled();
@@ -8446,7 +8453,7 @@ void GuiManager::drawMeasurementAnnotations() {
       measurementAnnotationNameId_ = record.id;
       measurementAnnotationNameInput_ = record.name;
     }
-    ImGui::BeginDisabled(editing);
+    ImGui::BeginDisabled(readOnly || editing);
     ImGui::InputText("Annotation name", &measurementAnnotationNameInput_);
     const bool validName = !measurementAnnotationNameInput_.empty() && measurementAnnotationNameInput_.size() <= 512 &&
         std::ranges::none_of(measurementAnnotationNameInput_, [](unsigned char ch) { return ch < 0x20 || ch == 0x7f; });
@@ -9721,7 +9728,8 @@ void GuiManager::drawEditorStatusBar() {
                       ImGui::GetColorU32(ImGuiCol_Border));
 
     const ImGuiIO& io = ImGui::GetIO();
-    const std::string metrics = std::string(renderer::renderTechniqueDisplayName(activeRenderEngine_)) +
+    const std::string metrics = (explodedAssemblyUiState_.isExploded ? "Exploded    |    " : "") +
+        std::string(renderer::renderTechniqueDisplayName(activeRenderEngine_)) +
         "    |    " + std::to_string(std::lround(io.DisplaySize.x * io.DisplayFramebufferScale.x)) +
         " x " + std::to_string(std::lround(io.DisplaySize.y * io.DisplayFramebufferScale.y));
     const ImVec2 textStart = ImGui::GetCursorScreenPos();
@@ -9779,6 +9787,7 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
     ImGui::DockBuilderDockWindow(kRendererDiagnosticsWindow, tools);
     ImGui::DockBuilderDockWindow("Measurements", tools);
     ImGui::DockBuilderDockWindow("Align components", tools);
+    ImGui::DockBuilderDockWindow("Exploded assembly", tools);
     ImGui::DockBuilderDockWindow("Robot Sensors", tools);
     ImGui::DockBuilderDockWindow("BIM Twin Replay", replay);
     ImGui::DockBuilderFinish(dockspace);
@@ -10375,6 +10384,8 @@ void GuiManager::drawSceneControls(
         openReviewInspectionSheet();
       if (ImGui::MenuItem("Align components"))
         openComponentAlignment();
+      if (ImGui::MenuItem("Exploded assembly"))
+        openExplodedAssembly();
       ImGui::Separator();
       if (ImGui::MenuItem("Focus viewport", "F4")) focusViewport = true;
       if (ImGui::MenuItem("Folder Assets", nullptr, modelFolderVisible_)) modelFolderVisible_ = !modelFolderVisible_;
@@ -10458,6 +10469,7 @@ void GuiManager::drawSceneControls(
   drawReviewProjectSources(workArea);
   drawReviewInspectionSheet(workArea);
   drawComponentAlignment(workArea);
+  drawExplodedAssembly(workArea);
   drawReviewProjectFileDialog();
   drawReviewProjectRelinkDialog();
   drawReviewRecoveryCenter(workArea);
