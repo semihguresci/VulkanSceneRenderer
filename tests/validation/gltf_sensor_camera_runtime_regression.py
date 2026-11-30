@@ -75,30 +75,31 @@ def write_fixture(path, *, blend=False, meters_per_source_unit=1):
         views.append(view)
         return len(accessors) - 1
 
-    def mesh(panel, material):
+    def mesh(panel, material, *primitive_indices):
         w, h = panel.half_width, panel.half_height
         vertices = [position(0, left, up) for left, up in [(w, -h), (-w, -h), (-w, h), (w, h)]]
         attributes = {
             "POSITION": accessor(vertices, vectors=True, bounds=True),
             "NORMAL": accessor([(0, 0, 1)] * 4, vectors=True),
         }
-        return {"primitives": [{"attributes": attributes,
-                                "indices": accessor((0, 1, 2, 0, 2, 3), vectors=False, indices=True),
-                                "material": material}]}
+        return {"primitives": [{"attributes": attributes, "material": material,
+                                "indices": accessor(indices, vectors=False, indices=True)}
+                               for indices in primitive_indices]}
 
     def material(color, alpha):
         return {"alphaMode": "OPAQUE" if alpha == 1 else "BLEND",
                 "emissiveFactor": color,
                 "pbrMetallicRoughness": {"baseColorFactor": [0, 0, 0, alpha], "metallicFactor": 0}}
 
-    meshes = [mesh(FIRST, 0), mesh(OCCLUDER, 1)]
+    # Each half of a labelled quad has its own primitive and draw object.
+    meshes = [mesh(FIRST, 0, (0, 1, 2), (0, 2, 3)), mesh(OCCLUDER, 1, (0, 1, 2, 0, 2, 3))]
     meshes[1]["primitives"][0]["extensions"] = {MATERIAL_VARIANTS: {"mappings": [{"material": 2, "variants": [0]}]}}
     translated = accessor([position(*panel.center) for panel in (FIRST, SECOND)], vectors=True)
     model = {
         "asset": {"version": "2.0", "generator": "Container calibrated glTF fixture"},
         "extras": {"fixtureRevision": 1},
         "scene": 0,
-        "scenes": [{"nodes": [0, 1, 2]}],
+        "scenes": [{"nodes": [0, 1, 2]}, {"nodes": [0, 2]}],
         "nodes": [
             {"name": "Repeated panel", "mesh": 0,
              "extensions": {INSTANCING: {"attributes": {"TRANSLATION": translated}}}},
@@ -281,7 +282,7 @@ def run_validated(renderer, work, arguments, name, failure=None):
 
 
 def capture(renderer, work, model, sidecar, settings, name, *, normals=False,
-            trajectory=None, import_scale=1, variant=None, failure=None):
+            trajectory=None, import_scale=1, variant=None, scene=None, failure=None):
     output = work / name
     command = ["--model", str(model), "--import-scale", str(import_scale), "--hidden", "--no-ui", "--validation",
                "--render-technique", "deferred-raster", "--msaa", "1", "--no-taa", "--no-bloom",
@@ -294,6 +295,8 @@ def capture(renderer, work, model, sidecar, settings, name, *, normals=False,
         command.extend(("--sensor-trajectory", str(trajectory)))
     if variant is not None:
         command.extend(("--gltf-variant", str(variant)))
+    if scene is not None:
+        command.extend(("--gltf-scene", str(scene)))
     run_validated(renderer, work, command, name, failure)
     if failure:
         assert not (output / "dataset.json").exists(), f"Rejected dataset was published: {output}"
@@ -301,24 +304,27 @@ def capture(renderer, work, model, sidecar, settings, name, *, normals=False,
     return output
 
 
-def verify_template(renderer, work, model, expected):
-    path = work / "label-template.json"
+def verify_template(renderer, work, model, source, identities, *, scene=None):
+    name = "template" if scene is None else f"template-scene-{scene}"
+    path = work / f"label-{name}.json"
     arguments = ["--model", str(model), "--import-scale", "1", "--hidden", "--no-ui", "--validation",
                  "--no-ray-query", "--no-ddgi", "--write-sensor-gltf-labels", str(path)]
-    run_validated(renderer, work, arguments, "template")
+    if scene is not None:
+        arguments.extend(("--gltf-scene", str(scene)))
+    run_validated(renderer, work, arguments, name)
     saved = path.read_bytes()
     template = json.loads(saved)
     assert (template["schema"], template["version"], template["backgroundId"]) == (
         "container.gltf-sensor-labels", 1, 0), template
-    assert template["source"] == expected["source"], template["source"]
+    assert template["source"] == source, template["source"]
     rows = template["instances"]
     assert template["classes"] == [{"semanticId": 1, "name": "part"}], template
-    assert {(row["nodeIndex"], row.get("instanceIndex")) for row in rows} == {
-        (0, 0), (0, 1), (1, None), (2, None)}, rows
-    assert sorted(row["instanceId"] for row in rows) == [1, 2, 3, 4], rows
+    assert {(row["nodeIndex"], row.get("instanceIndex")) for row in rows} == identities, rows
+    assert sorted(row["instanceId"] for row in rows) == list(range(1, len(identities) + 1)), rows
     assert {row["semanticId"] for row in rows} == {1}, rows
-    run_validated(renderer, work, arguments, "existing-template", failure="exists")
-    assert path.read_bytes() == saved, "Rejected template publication overwrote the existing mapping"
+    if scene is None:
+        run_validated(renderer, work, arguments, "existing-template", failure="exists")
+        assert path.read_bytes() == saved, "Rejected template publication overwrote the existing mapping"
     return rows
 
 
@@ -376,7 +382,11 @@ def main():
         return 0
     (work / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="ascii")
 
-    generated = verify_template(renderer, work, model, mapping)
+    identities = {(0, 0), (0, 1), (2, None)}
+    generated = verify_template(renderer, work, model, mapping["source"], identities | {(1, None)})
+    selected = verify_template(renderer, work, model, dict(mapping["source"], sceneIndex=1), identities, scene=1)
+    capture(renderer, work, model, labels, static, "stale-scene", scene=1,
+            failure="the selected glTF scene differs")
     baseline = capture(renderer, work, model, labels, static, "static", normals=True)
     baseline_image, baseline_stats = verify_dataset(baseline, mapping, BASE_POSES[:1], normals=True)[0]
     replay = capture(renderer, work, model, labels, moving, "moving", normals=True, trajectory=trajectory)
@@ -396,7 +406,8 @@ def main():
     assert variant_image == baseline_image, "Selecting the opaque material did not restore the same calibrated frame"
 
     write_json(work / "results.json", {"passed": True, "ids": [panel.ids for panel in PANELS],
-                                      "templateInstances": generated, "static": baseline_stats,
+                                      "templateInstances": generated, "selectedSceneTemplateInstances": selected,
+                                      "static": baseline_stats,
                                       "moving": [stats for _, stats in sequence], "binary": binary_stats,
                                       "opaqueVariant": variant_stats})
     print("PASS glTF and GLB calibrated RGB, metric depth, integer IDs, normals, occlusion, replay, stale mapping and variants",
