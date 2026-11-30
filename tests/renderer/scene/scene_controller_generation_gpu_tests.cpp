@@ -15,6 +15,7 @@
 #include <Container/renderer/bim/ViewportMeasurementAngle.h>
 #include <Container/renderer/bim/ViewportMeasurementCircle.h>
 #include <Container/renderer/bim/ViewportMeasurementUnits.h>
+#include <Container/renderer/raytracing/RaySceneExtraction.h>
 #include <Container/renderer/scene/SceneController.h>
 #include <Container/renderer/scene/ScenePrimitives.h>
 #include <glm/gtc/matrix_transform.hpp>
@@ -32,6 +33,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <limits>
@@ -369,6 +372,175 @@ static_assert(std::is_nothrow_move_constructible_v<SceneController::PreparedGene
 static_assert(std::is_nothrow_move_assignable_v<SceneController::PreparedGeneration>);
 static_assert(noexcept(std::declval<SceneController&>().exchangeGeneration(
     std::declval<SceneController::PreparedGeneration&>(),0,0,0)));
+
+TEST_F(SceneControllerGenerationGpu, ExplodedAssemblyKeepsSourcePlacementsAndMovesPublishedDraws) {
+  auto source = triangle("Assembly", 128, false, false).gltfModel;
+  source.nodes.resize(6);
+  auto& assembly = source.nodes[0];
+  assembly.mesh = -1;
+  assembly.children = {1, 2};
+  assembly.translation = {1.0, 2.0, -3.0};
+  const double quarterTurnComponent = std::sqrt(0.5);
+  assembly.rotation = {0.0, 0.0, quarterTurnComponent, quarterTurnComponent};
+  source.nodes[1].name = "Left bracket";
+  source.nodes[1].children = {3, 5};
+  source.nodes[1].translation = {-2.0, 0.0, 0.0};
+  source.nodes[2].name = "Right bracket";
+  source.nodes[2].children = {4};
+  source.nodes[2].translation = {2.0, 0.0, 0.0};
+  for (int i = 3; i <= 5; ++i) {
+    source.nodes[i].mesh = 0;
+    source.nodes[i].name = i == 5 ? "Hidden fastener" : "Shared fastener";
+  }
+  source.nodes[5].translation = {0.0, 2.0, 0.0};
+  loadSource(source);
+  ASSERT_TRUE(controller);
+
+  std::array<uint32_t, 3> fasteners{};
+  fasteners.fill(SceneGraph::kInvalidNode);
+  for (const auto id : graph.renderableNodes()) {
+    const auto* node = graph.getNode(id);
+    const auto* owner = graph.getNode(node->meshOwnerGraphNode);
+    if (owner && owner->sourceNodeIndex >= 3 && owner->sourceNodeIndex <= 5)
+      fasteners[owner->sourceNodeIndex - 3] = id;
+  }
+  for (const auto id : fasteners) ASSERT_NE(id, SceneGraph::kInvalidNode);
+  graph.setVisible(graph.getNode(fasteners[2])->meshOwnerGraphNode, false);
+  controller->syncObjectDataFromSceneGraph(false);
+  const auto sceneRevision = graph.revision();
+  const auto geometryRevision = controller->geometryRevision();
+  const auto assetId = controller->geometryAssetId();
+  const auto before = controller->rasterObjectData();
+  const auto initialNodes = controller->objectNodeIndices();
+  const std::vector<uint32_t> drawNodes(initialNodes.begin(), initialNodes.end());
+  ASSERT_EQ(drawNodes.size(), 2u);
+  EXPECT_EQ(std::ranges::find(drawNodes, fasteners[2]), drawNodes.end());
+  ASSERT_EQ(before.size(), drawNodes.size());
+  const auto rowFor = [&](uint32_t id) {
+    return static_cast<size_t>(std::ranges::find(drawNodes, id) - drawNodes.begin());
+  };
+  const size_t left = rowFor(fasteners[0]), right = rowFor(fasteners[1]);
+  ASSERT_LT(left, before.size());
+  ASSERT_LT(right, before.size());
+
+  const auto sourceFace = controller->measurementSourceFace(fasteners[0], 0);
+  ASSERT_TRUE(sourceFace);
+  const auto assembled = temp / "assembled.glb";
+  manager->saveScene(graph, assembled);
+  const auto originalBounds = controller->nodeWorldBounds(fasteners[0]);
+  ASSERT_TRUE(originalBounds.valid);
+  const auto raySource = [&] {
+    return RaySceneProviderSource{.provider = SceneProviderId{"assembly"},
+        .geometryRevision = controller->geometryRevision(),
+        .vertices = controller->geometryVertices(), .indices = controller->geometryIndices(),
+        .objects = controller->rasterObjectData(), .draws = controller->opaqueDrawCommands(),
+        .assetId = controller->geometryAssetId()};
+  };
+  RaySceneExtractionCache rayCache;
+  const auto reference = rayCache.update(std::array{raySource()});
+  ASSERT_EQ(reference.instances.instances.size(), 2u);
+
+  const glm::vec3 parentDelta{0.0f, 6.0f, 0.0f};
+  const glm::vec3 leftDelta = parentDelta + glm::vec3(14.0f, 0.0f, 0.0f);
+  const glm::vec3 rightDelta = parentDelta + glm::vec3(-10.0f, 0.0f, 0.0f);
+  std::vector<glm::vec3> offsets(graph.nodeCount(), parentDelta);
+  offsets[fasteners[0]] = leftDelta;
+  offsets[fasteners[1]] = rightDelta;
+  offsets[fasteners[2]] = leftDelta;
+  ASSERT_TRUE(controller->setPresentationOffsets(offsets));
+  EXPECT_TRUE(controller->hasPresentationOffsets());
+  EXPECT_FALSE(controller->setPresentationOffsets(offsets));
+
+  // Read back the buffer that the raster object upload populated.
+  struct ObjectBuffer {
+    AllocationManager& allocation;
+    AllocatedBuffer value;
+    ~ObjectBuffer() { allocation.destroyBuffer(value); }
+  } buffer{*allocation, allocation->createBuffer(sizeof(ObjectData) * before.size(),
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+          VMA_ALLOCATION_CREATE_MAPPED_BIT)};
+  size_t capacity = before.size();
+  (void)controller->updateObjectBuffer(buffer.value, capacity, {});
+  const auto checkUpload = [&] {
+    const std::span<const ObjectData> objects = controller->rasterObjectData();
+    checkBytes(BufferSlice{buffer.value.buffer, 0, objects.size_bytes()}, objects);
+  };
+  checkUpload();
+
+  const auto& exploded = controller->rasterObjectData();
+  ASSERT_EQ(exploded.size(), before.size());
+  EXPECT_TRUE(std::ranges::equal(drawNodes, controller->objectNodeIndices()));
+  EXPECT_FALSE(graph.isNodeEffectivelyVisible(fasteners[2]));
+  const auto pickAt = [&](glm::vec3 position) {
+    CameraData camera{};
+    camera.viewProj = container::math::orthoRH_ReverseZ(-2.0f, 2.0f, -2.0f, 2.0f, 0.1f, 30.0f) *
+        glm::lookAt(position + glm::vec3(0, 0, 9), position, glm::vec3(0, 1, 0));
+    camera.inverseViewProj = glm::inverse(camera.viewProj);
+    return controller->pickRenderableNodeHit(camera, {96, 96}, 48.0, 48.0, false, glm::vec4(0), {});
+  };
+  for (const auto& [row, delta] : std::array{std::pair{left, leftDelta}, std::pair{right, rightDelta}}) {
+    const uint32_t node = drawNodes[row];
+    auto expectedModel = before[row].model;
+    expectedModel[3] += glm::vec4(delta, 0.0f);
+    EXPECT_EQ(exploded[row].model, expectedModel);
+    EXPECT_EQ(controller->presentationWorldTransform(node), expectedModel);
+    EXPECT_LT(glm::length(glm::vec3(exploded[row].boundingSphere - before[row].boundingSphere) - delta), 1e-5f);
+    EXPECT_EQ(exploded[row].boundingSphere.w, before[row].boundingSphere.w);
+    EXPECT_EQ(graph.getNode(node)->worldTransform, before[row].model);
+    const glm::vec3 target = glm::vec3(before[row].model * glm::vec4(0.2f, 0.2f, 0.0f, 1.0f));
+    EXPECT_FALSE(pickAt(target).hit);
+    const auto moved = pickAt(target + delta);
+    ASSERT_TRUE(moved.hit);
+    EXPECT_EQ(moved.nodeIndex, node);
+    EXPECT_LT(glm::length(moved.worldPosition - target - delta), 1e-5f);
+  }
+  const auto movedBounds = controller->nodeWorldBounds(fasteners[0]);
+  ASSERT_TRUE(movedBounds.valid);
+  EXPECT_LT(glm::length(movedBounds.min - originalBounds.min - leftDelta), 1e-5f);
+  EXPECT_LT(glm::length(movedBounds.max - originalBounds.max - leftDelta), 1e-5f);
+
+  const auto explodedRay = rayCache.update(std::array{raySource()});
+  EXPECT_EQ(explodedRay.geometry, reference.geometry);
+  ASSERT_EQ(explodedRay.instances.instances.size(), exploded.size());
+  for (const auto& instance : explodedRay.instances.instances) {
+    ASSERT_LT(instance.sourceObjectIndex, exploded.size());
+    EXPECT_EQ(instance.transform, exploded[instance.sourceObjectIndex].model);
+  }
+  EXPECT_EQ(controller->geometryRevision(), geometryRevision);
+  EXPECT_EQ(controller->geometryAssetId(), assetId);
+  EXPECT_EQ(graph.revision(), sceneRevision);
+  const auto afterFace = controller->measurementSourceFace(fasteners[0], 0);
+  ASSERT_TRUE(afterFace);
+  EXPECT_EQ(afterFace->worldPositions, sourceFace->worldPositions);
+  const auto saved = temp / "saved-during-explosion.glb";
+  manager->saveScene(graph, saved);
+  const auto readGlb = [](const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(input), {});
+  };
+  const auto assembledBytes = readGlb(assembled);
+  ASSERT_FALSE(assembledBytes.empty());
+  EXPECT_TRUE(readGlb(saved) == assembledBytes);
+
+  auto invalid = offsets;
+  invalid.front().x = std::numeric_limits<float>::infinity();
+  EXPECT_THROW(controller->setPresentationOffsets(std::move(invalid)), std::invalid_argument);
+  EXPECT_TRUE(controller->hasPresentationOffsets());
+  EXPECT_TRUE(controller->setPresentationOffsets(std::vector<glm::vec3>(graph.nodeCount(), glm::vec3(0))));
+  EXPECT_FALSE(controller->hasPresentationOffsets());
+  EXPECT_FALSE(controller->setPresentationOffsets({}));
+  (void)controller->updateObjectBuffer(buffer.value, capacity, {});
+  checkUpload();
+  const auto& restored = controller->rasterObjectData();
+  ASSERT_EQ(restored.size(), before.size());
+  for (size_t i = 0; i < restored.size(); ++i) {
+    EXPECT_EQ(restored[i].model, before[i].model);
+    EXPECT_EQ(restored[i].boundingSphere, before[i].boundingSphere);
+  }
+  const glm::vec3 target = glm::vec3(before[left].model * glm::vec4(0.2f, 0.2f, 0.0f, 1.0f));
+  EXPECT_EQ(pickAt(target).nodeIndex, fasteners[0]);
+}
 
 TEST_F(SceneControllerGenerationGpu, SurfaceSelectionKeepsInstancedMaterialPrimitivesInTheirOwnShell) {
   auto source = instancedSurfaceScene();
