@@ -33,10 +33,15 @@ def observe_navigation_widgets(source):
         'ImGui::MenuItem(restore ? "Restore panel" : "Expand panel")': 'restore ? "Restore panel" : "Expand panel"',
         'ImGui::SmallButton("Window details")': '"Window details"',
         'ImGui::SmallButton("Inspect viewport")': '"Inspect viewport"',
+        'ImGui::SmallButton("Inspect timing")': '"Inspect timing"',
         'ImGui::SmallButton(reset)': 'ray ? "Return to Beauty" : "Return to Lit"',
         'ImGui::BeginCombo(label, rasterDisplayLabel())': 'label',
         'ImGui::Selectable(name, active)': '"Raster display: " + std::string(name)',
         'ImGui::Button("Copy window details")': '"Copy window details"',
+        'ImGui::CollapsingHeader("Monitor details")': '"Monitor details"',
+        'ImGui::CollapsingHeader("Vulkan presentation")': '"Vulkan presentation"',
+        'ImGui::CollapsingHeader("Device and session")': '"Device and session"',
+        'ImGui::CollapsingHeader(historyHeading.c_str())': '"Presentation changes"',
         'ImGui::MenuItem("Float Renderer Diagnostics")': '"Float Renderer Diagnostics"',
         'ImGui::MenuItem("Dock Renderer Diagnostics")': '"Dock Renderer Diagnostics"',
         'ImGui::MenuItem("Expand Renderer Diagnostics")': '"Expand Renderer Diagnostics"',
@@ -50,14 +55,20 @@ def observe_navigation_widgets(source):
     }
     for expression, name in widgets.items():
         source = replace_once(source, expression, f'keyboard_review_test::ObserveNativeWidget({name}, {expression})')
-    overview = '  ImGui::TextWrapped("Viewport display  %.*s", static_cast<int>(viewName.size()), viewName.data());\n'
+    overview = '    ImGui::TextWrapped("Viewport display  %.*s", static_cast<int>(viewName.size()), viewName.data());\n'
     source = replace_once(source, overview, overview +
-        '  if (ImGui::IsItemVisible()) keyboard_review_test::ObserveDiagnosticsOverview(rendererName, viewName);\n')
+        '    if (ImGui::IsItemVisible()) keyboard_review_test::ObserveDiagnosticsOverview(rendererName, viewName);\n')
     section = '    const auto section = std::ranges::find(sections, rendererDiagnosticsTab_, &Section::id);\n'
     source = replace_once(source, section, section + '    keyboard_review_test::ObserveDiagnosticsSection(section->label);\n')
     window = ('void GuiManager::drawRendererDiagnosticsWindow() {\n'
               '  const auto window = ReadDiagnosticWindowContext(rendererTelemetry_.latest);\n')
-    source = replace_once(source, window, window + '  keyboard_review_test::ObserveDiagnosticsWindow(window);\n')
+    source = replace_once(source, window, window +
+        '  keyboard_review_test::ObserveDiagnosticsWindow(window, rendererPresentationChangesReport());\n')
+    metric = ('      ImGui::TextWrapped("%s", value.c_str());\n'
+              '    };\n'
+              '    metric("Window client", window.client);')
+    source = replace_once(source, metric, metric.replace('    };\n',
+        '      keyboard_review_test::ObserveNativeWidget(label, false);\n    };\n'))
     search = 'ImGui::InputTextWithHint("##PassSearch", "Search passes", &rendererDiagnosticsPassSearch_));\n'
     source = replace_once(source, search, search + '  keyboard_review_test::ObservePassSearch(rendererDiagnosticsPassSearch_);\n')
     detail = '    ImGui::TextWrapped("%s", selected->name.c_str());\n'
@@ -159,7 +170,7 @@ def exercise(editor, expected_revision):
         assert generation and int(generation[1]) > 0, report
         return int(generation[1])
 
-    def copy_window_details(name, through_actions=False):
+    def copy_window_details(name, through_actions=False, mode='Windowed'):
         native = window_details()
         telemetry = capture_telemetry(name)
         if through_actions:
@@ -173,6 +184,9 @@ def exercise(editor, expected_revision):
             match = re.search(rf'^{label}: (.+)$', report, re.MULTILINE)
             assert match and extent(match[1]) == size, (size, report)
         assert f"Editor UI scale: {native['styleScale'] * 100:.0f}%" in report, report
+        assert native['nativeWindowDecorated'] == (mode == 'Windowed'), native
+        assert not native['nativeWindowVisible'], native
+        assert f'Window mode: {mode}\n' in report and 'Window visibility: Hidden\n' in report, report
         assert 'Presentation status: Framebuffer and back buffer match' in report, report
         assert 'Device and session' in report and 'Render passes (last published frame)' not in report, report
         (editor.work / f'{name}.txt').write_text(report, encoding='utf-8')
@@ -281,7 +295,8 @@ def exercise(editor, expected_revision):
     expand_panel(controls, panel_action)
     first_window = window_details()
     choose_section('Overview')
-    overview('Lit')
+    wide_overview = overview('Lit')['nativeWidgets']
+    assert wide_overview['Inspect timing'][0] > wide_overview['Inspect viewport'][0] + 300, wide_overview
     click('Inspect viewport')
     editor.observe('Overview opens Viewport', lambda state: state.get('diagnosticsSection') == 'Viewport')
     click('##DiagnosticRasterDisplay')
@@ -294,7 +309,13 @@ def exercise(editor, expected_revision):
     editor.capture('diagnostics-overview.png')
     click('Window details')
     assert copy_window_details('diagnostics-window-expanded') == frame_generation
+    wide_summary = window_details()['nativeWidgets']
+    assert wide_summary['Vulkan back buffer'][0] > wide_summary['Framebuffer'][0] > wide_summary['Window client'][0]
+    assert abs(wide_summary['Vulkan back buffer'][1] - wide_summary['Framebuffer'][1]) <= 1, wide_summary
     editor.capture('diagnostics-window-details.png')
+    click('Device and session')
+    editor.capture('diagnostics-window-device-details.png')
+    click('Device and session')
     choose_section('Timing')
     editor.capture('diagnostics-timing.png')
     choose_section('Window')
@@ -302,6 +323,16 @@ def exercise(editor, expected_revision):
     editor.observe('Actions returns to the compact Window section', lambda state:
         state if state.get('diagnosticsSize') == tiny_size and state.get('diagnosticsSection') == 'Window'
         and same_bounds(geometry(state), geometry(tiny)) else None)
+    editor.command('diagnostics-size', size=[390, 520], position=[35, 130])
+    choose_section('Overview')
+    compact_overview = overview('Lit')['nativeWidgets']
+    assert abs(compact_overview['Inspect timing'][0] - compact_overview['Inspect viewport'][0]) < 30, compact_overview
+    assert compact_overview['Inspect timing'][1] > compact_overview['Inspect viewport'][1], compact_overview
+    editor.capture('diagnostics-overview-compact.png')
+    click('Window details')
+    compact_summary = window_details()['nativeWidgets']
+    assert compact_summary['Vulkan back buffer'][1] > compact_summary['Window client'][1], compact_summary
+    editor.capture('diagnostics-window-compact.png')
     choose_section('Passes')
 
     compact_size = [360, 235]
@@ -347,6 +378,20 @@ def exercise(editor, expected_revision):
     editor.command('wait', frames=8)
     assert copy_window_details('diagnostics-window-after-settle') == resized_generation
     assert presentation_history() == changes
+
+    # Toggle the actual HWND decoration without raising the private test window.
+    editor.command('window-decoration', decorated=False)
+    transition = 'Window mode Windowed -> Borderless'
+    editor.observe('native borderless transition', lambda state: state if
+        not state.get('nativeWindowDecorated', True) and state['diagnosticsWindowDetails']['mode'] == 'Borderless'
+        and transition in state['diagnosticsWindowDetails']['changes'] else None)
+    copy_window_details('diagnostics-window-borderless', mode='Borderless')
+    assert any(transition in change for change in presentation_history())
+    click('Presentation changes')
+    editor.capture('diagnostics-window-presentation-changes.png')
+    click('Presentation changes')
+    editor.command('window-decoration', decorated=True)
+    copy_window_details('diagnostics-window-restored')
     check_filter(choose_section('Passes'), name)
     check_selection(detail(name, False), first_details)
     resized_back = resize_expanded(native_size)

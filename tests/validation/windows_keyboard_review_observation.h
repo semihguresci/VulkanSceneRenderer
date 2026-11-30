@@ -101,9 +101,10 @@ inline void ObserveDiagnosticsLogDetails(uint64_t sequence, std::string_view mes
                                 {"popup", (window->RootWindow->Flags & ImGuiWindowFlags_Popup) != 0}};
 }
 
-inline void ObserveDiagnosticsWindow(const auto &window) {
+inline void ObserveDiagnosticsWindow(const auto &window, std::string_view changes) {
   diagnosticsWindowDetails = {{"client", window.client}, {"framebuffer", window.framebuffer},
-                              {"uiScale", window.uiScale}, {"backBuffer", window.backBuffer}};
+                              {"uiScale", window.uiScale}, {"backBuffer", window.backBuffer},
+                              {"mode", window.mode}, {"visibility", window.visibility}, {"changes", changes}};
   diagnosticsWindowDetailsFrame = ImGui::GetFrameCount();
 }
 

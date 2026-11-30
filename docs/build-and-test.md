@@ -376,7 +376,9 @@ copy a diagnostic report from a 235 × 125 panel.
 The Windows Diagnostics replay sends native mouse button messages at test
 coordinates in a hidden window. It checks the section picker and **Actions** in a
 235 × 125 panel, inspects a pass, and expands the panel before resizing the
-Windows client. It checks the live dimensions in **Window** and verifies that
+Windows client. It checks both Overview layouts, the **Window** summary and its
+device disclosure, and verifies that a native borderless-window change appears
+in the copied presentation history. It also verifies that
 restoring and docking recover the previous placement and keep the selected pass
 and search filter. It records the compact, floating, expanded, and docked layouts.
 

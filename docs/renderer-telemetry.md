@@ -22,7 +22,9 @@ CPU frame time, CPU p95, graphics span from the latest completed GPU frame
 with timing, and active and skipped pass counts. **Inspect timing** opens the
 full timing history. **Attention** links to recent warnings and errors,
 blocked passes, and workload warnings. You can also resume a frozen culling
-camera here.
+camera here. Wide panels place frame performance and CPU history beside the
+viewport and attention controls. Narrow panels place viewport and attention
+first so you can reach their controls before scrolling to frame history.
 
 Use **Actions** in any section to copy frame or window details to the clipboard,
 or save a local text report.
@@ -36,17 +38,17 @@ before sharing the report.
 - **Viewport** lists debug views supported by the active rendering technique.
   Use **Return to Lit** or **Return to Beauty** to restore the regular viewport.
   Inspect camera culling and the active technique here.
-- **Window** shows the native client and framebuffer sizes, DPI scale, and
-  the monitor's refresh rate and work area when available. **Vulkan
-  presentation** shows the submitted frame's swapchain generation, back
-  buffer, present mode, surface format, color space, and image count. This
-  section compares the submitted back buffer with the live framebuffer so
-  you can see when the sizes differ during a resize. **Recent presentation changes**
-  keeps up to 12 observed changes to the swapchain, display, window mode,
-  or DPI during this session. Rebuilds from a continuous window resize can
-  share a single entry. **Device and session**
-  shows the GPU, driver and Vulkan versions, build revision, and validation
-  status. **Copy window details** includes the recent changes in the report.
+- **Window** compares the live framebuffer with the last submitted Vulkan
+  back buffer. Its summary shows window mode and visibility, client and buffer
+  sizes, and the window and editor scales. It wraps into fewer columns in a
+  narrow dock. Open **Monitor details** for the active display's refresh rate
+  and work area, **Vulkan presentation** for the swapchain generation, present
+  mode, surface format, color space and image count, or **Device and session**
+  for the GPU, driver, build revision, and validation status. **Recent changes**
+  keeps up to 12 observed changes to the swapchain, window mode or visibility,
+  display, or DPI. Rebuilds from a continuous resize can share an entry.
+  **Copy window details** includes these sections and their history even when
+  their headers are closed.
 - **Timing** shows frame history, CPU phases, GPU timing availability, profiler
   status, swapchain and synchronization details, culling, workload and GPU
   hardware sensors. It shows the latest retired graphics frame with its GPU
