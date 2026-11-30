@@ -33,7 +33,7 @@ namespace fs = std::filesystem;
 
 enum class PickerMode {
   OpenModel, SelectFolder, OpenBcfArchive, OpenReviewProject, SaveReviewProject, SaveDiagnosticsReport,
-  OpenInspectionSurvey, SaveInspectionCsv
+  OpenInspectionSurvey, SaveInspectionCsv, SaveAssemblyPartsCsv
 };
 
 constexpr std::array<std::string_view, 11> modelExtensions{
@@ -91,7 +91,8 @@ void releasePickerInterface(Interface* instance) { instance->Release(); }
 std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   const PickerApartment apartment;
   const bool report = mode == PickerMode::SaveDiagnosticsReport;
-  const bool csv = mode == PickerMode::SaveInspectionCsv;
+  const bool assemblyParts = mode == PickerMode::SaveAssemblyPartsCsv;
+  const bool csv = assemblyParts || mode == PickerMode::SaveInspectionCsv;
   const bool survey = mode == PickerMode::OpenInspectionSurvey;
   const bool saving = report || csv || mode == PickerMode::SaveReviewProject;
   const bool project = mode == PickerMode::SaveReviewProject || mode == PickerMode::OpenReviewProject;
@@ -110,7 +111,7 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   options |= folder ? FOS_PICKFOLDERS : saving ? FOS_OVERWRITEPROMPT | FOS_STRICTFILETYPES : FOS_FILEMUSTEXIST;
   checkPickerResult(dialog->SetOptions(options), "Configure file picker options");
   const auto title = folder ? L"Choose a model folder" : bcf ? L"Open BCF review archive" :
-      report ? L"Save Renderer Diagnostics" : csv ? L"Export Inspection Results" :
+      report ? L"Save Renderer Diagnostics" : assemblyParts ? L"Export Assembly Parts" : csv ? L"Export Inspection Results" :
       survey ? L"Open Registered Survey Observation" : saving ? L"Save Project As" :
       project ? L"Open Project" : L"Open model";
   checkPickerResult(dialog->SetTitle(title),
@@ -130,7 +131,8 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
       if (report)
         checkPickerResult(dialog->SetFileName(L"renderer-diagnostics.txt"), "Set the default report name");
       if (csv)
-        checkPickerResult(dialog->SetFileName(L"inspection-results.csv"), "Set the default CSV name");
+        checkPickerResult(dialog->SetFileName(assemblyParts ? L"assembly-parts.csv" : L"inspection-results.csv"),
+                          "Set the default CSV name");
     }
   }
 
@@ -180,12 +182,14 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   const bool folder = mode == PickerMode::SelectFolder;
   const bool bcf = mode == PickerMode::OpenBcfArchive;
   const bool report = mode == PickerMode::SaveDiagnosticsReport;
-  const bool csv = mode == PickerMode::SaveInspectionCsv;
+  const bool assemblyParts = mode == PickerMode::SaveAssemblyPartsCsv;
+  const bool csv = assemblyParts || mode == PickerMode::SaveInspectionCsv;
   const bool survey = mode == PickerMode::OpenInspectionSurvey;
   const bool saving = report || csv || mode == PickerMode::SaveReviewProject;
   const bool project = mode == PickerMode::SaveReviewProject || mode == PickerMode::OpenReviewProject;
   std::string title = folder ? "--title=Choose a model folder" : bcf ? "--title=Open BCF review archive" :
-      report ? "--title=Save Renderer Diagnostics" : csv ? "--title=Export Inspection Results" :
+      report ? "--title=Save Renderer Diagnostics" : assemblyParts ? "--title=Export Assembly Parts" :
+      csv ? "--title=Export Inspection Results" :
       survey ? "--title=Open Registered Survey Observation" : saving ? "--title=Save Project As" :
       project ? "--title=Open Project" : "--title=Open model";
   std::string option = folder ? "--directory"
@@ -199,13 +203,14 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   char overwrite[] = "--confirm-overwrite";
   char reportName[] = "--filename=renderer-diagnostics.txt";
   char csvName[] = "--filename=inspection-results.csv";
+  char assemblyPartsName[] = "--filename=assembly-parts.csv";
   std::vector argv{name.data(), selector.data(), title.data(), option.data()};
   if (saving) {
     argv.push_back(save);
     argv.push_back(overwrite);
   }
   if (report) argv.push_back(reportName);
-  if (csv) argv.push_back(csvName);
+  if (csv) argv.push_back(assemblyParts ? assemblyPartsName : csvName);
   argv.push_back(nullptr);
 
   posix_spawn_file_actions_t actions;
@@ -343,6 +348,12 @@ std::optional<fs::path> PickNativeInspectionSurveyPath(GLFWwindow* owner) {
 
 std::optional<fs::path> PickNativeInspectionCsvPath(GLFWwindow* owner) {
   auto path = pickDialog(owner, PickerMode::SaveInspectionCsv);
+  if (path && path->extension().empty()) *path += ".csv";
+  return path;
+}
+
+std::optional<fs::path> PickNativeAssemblyPartsCsvPath(GLFWwindow* owner) {
+  auto path = pickDialog(owner, PickerMode::SaveAssemblyPartsCsv);
   if (path && path->extension().empty()) *path += ".csv";
   return path;
 }

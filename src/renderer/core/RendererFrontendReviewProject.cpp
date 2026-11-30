@@ -670,6 +670,31 @@ void RendererFrontend::exportReviewMeasurements(const std::filesystem::path& pat
   subs_.guiManager->setStatusMessage("Exported the measurement table.");
 }
 
+void RendererFrontend::validateAssemblyPartsExportPath(const std::filesystem::path& output) const {
+  const auto check = [&](const std::filesystem::path& input) {
+    if (MeasurementExportAliases(output, input))
+      throw std::invalid_argument("Choose a CSV destination separate from the project and its source files.");
+  };
+  check(util::pathFromUtf8(activePrimaryModelPath_));
+  check(util::pathFromUtf8(activeAuxiliaryModelPath_));
+  if (reviewProject_) {
+    check(reviewProject_->path);
+    for (const auto& source : reviewProject_->project.sources) {
+      check(source.path);
+      for (const auto& dependency : source.dependencies) check(source.path.parent_path() / dependency.path);
+    }
+    for (const auto& annotation : reviewProject_->project.annotationPaths) check(annotation);
+  }
+  if (subs_.sceneManager) {
+    const auto& primary = *subs_.sceneManager;
+    if (const auto* inventory = primary.loadedPrimaryFileInventory()) {
+      const auto path = std::filesystem::absolute(primary.loadedPrimarySourcePath());
+      check(path);
+      for (const auto& dependency : inventory->dependencies) check(path.parent_path() / dependency.relativePath);
+    }
+  }
+}
+
 void RendererFrontend::restoreReviewInspectionChecks(std::span<const util::InspectionCharacteristic> checks) {
   auto incoming = std::make_shared<ReviewInspectionSession>();
   incoming->documentGeneration = reviewInspection_ ? reviewInspection_->documentGeneration + 1 : 1;
@@ -958,6 +983,7 @@ void RendererFrontend::installReviewProjectSnapshot(util::ReviewProject project,
   reviewProject_->diagnostic = "Opened review project";
   reviewProject_->refreshAnnotations();
   restoreExplodedAssemblyViews(reviewProject_->project);
+  restoreAssemblyPartsReview(reviewProject_->project);
   restoreReviewProjectView();
   revalidateReviewMeasurements(reviewProject_->project.measurements);
   restoreReviewInspectionChecks(reviewProject_->project.inspectionChecks);
@@ -1043,6 +1069,7 @@ RendererFrontend::CapturedReviewProject RendererFrontend::captureReviewProjectSn
   if (!activeAuxiliaryModelPath_.empty() && subs_.bimManager && subs_.bimManager->hasScene()) capture(true);
   if (reviewInspection_) project.inspectionChecks = reviewInspection_->checks;
   captureExplodedAssemblyViews(project);
+  captureAssemblyPartsReview(project);
   if (project.sources.empty() && project.inspectionChecks.empty() && !reviewInspection_ && !reviewProject_)
     throw std::runtime_error("Open a model or add an inspection characteristic before saving a review project.");
   if (subs_.guiManager) project.measurements = subs_.guiManager->measurementAnnotations();

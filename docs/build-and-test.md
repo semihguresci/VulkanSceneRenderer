@@ -307,6 +307,17 @@ python tests/validation/exploded_assembly_windows_runtime_regression.py `
   --build-dir $measurementBuild --output-dir out/measurement-review/exploded-assembly
 ```
 
+The parts-list check uses two identical branches with three shared fasteners
+each and a differently identified fastener with the same display name. It
+checks counts, viewport picks, numbered leaders, the exported CSV, and item
+numbers after reopening the review project.
+
+```powershell
+ctest --test-dir $measurementBuild -R '^(assembly_parts_list_tests|review_project_tests)$' --output-on-failure
+python tests/validation/assembly_parts_windows_runtime_regression.py `
+  --build-dir $measurementBuild --output-dir out/measurement-review/assembly-parts
+```
+
 Run the project check from the Visual Studio developer shell used for the Ninja
 Release build. It saves geometry-bound IFC and glTF rulers, moves the project,
 relinks a byte-identical IFC, and interrupts a hidden test editor just before

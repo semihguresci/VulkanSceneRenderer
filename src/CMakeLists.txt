@@ -113,6 +113,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontend.cpp
     renderer/core/RendererFrontendReviewProject.cpp
     renderer/core/RendererFrontendExplodedAssembly.cpp
+    renderer/core/RendererFrontendAssemblyParts.cpp
     renderer/core/RendererFrontendReviewRecovery.cpp
     renderer/core/RendererFrontendMeasurementAnnotations.cpp
     renderer/core/RendererFrontendMeasurementQuantities.cpp
@@ -145,6 +146,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontendDeformationTelemetry.cpp
     renderer/scene/SceneLightExport.cpp
     renderer/scene/GltfDeformationPass.cpp
+    renderer/scene/AssemblyPartsList.cpp
     renderer/scene/GpuHierarchyPass.cpp
     renderer/raytracing/RayInstanceTransformPass.cpp
     renderer/scene/PbrAuxiliaryPass.cpp
