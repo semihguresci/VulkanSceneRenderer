@@ -123,6 +123,12 @@ crop or the site frame clears the current comparison. The JSON report
 records the ordered inputs and crop SHA-256 receipts, coordinate references,
 height conversion, boundary, grid, settings, and per-cell quantities.
 
+The synthetic terrain tests check quantities to within 10⁻⁹ m² or m³ and
+depths to within 10⁻⁹ m. The Windows GeoTIFF replay uses an absolute tolerance
+of 10⁻⁸ in those units. These tolerances check numerical integration of the
+fixtures. In practice, the survey accuracy, cell spacing in the source
+rasters, and height datum conversion determine the confidence in the result.
+
 ### Open the linked Site Map
 
 Set the site frame in **IFC Sources**, then open **View → Site Map**. Use
