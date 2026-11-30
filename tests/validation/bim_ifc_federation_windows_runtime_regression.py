@@ -575,6 +575,20 @@ def point(actual, expected, tolerance=1e-4):
                for value, target in zip(actual, expected, strict=True)), (actual, expected)
 
 
+def wait_for_png(editor, path):
+    def complete():
+        try:
+            with path.open('rb') as image:
+                image.seek(-8, os.SEEK_END)
+                return image.read() == b'IEND\xaeB\x60\x82'
+        except OSError:
+            # On Windows the capture writer may still hold an exclusive handle.
+            return False
+
+    editor.wait(path.name, complete)
+    return path
+
+
 def fingerprint(path):
     return {'sha256': digest(path), 'byteSize': path.stat().st_size}
 
@@ -1647,8 +1661,7 @@ def exercise_survey(probe, work, expected_revision):
             editor.command('snapshot')
             screenshot = work / name
             editor.command('screenshot', path=str(screenshot))
-            editor.wait(name, lambda: screenshot.is_file() and screenshot.read_bytes().endswith(b'IEND\xaeB\x60\x82'))
-            return screenshot
+            return wait_for_png(editor, screenshot)
 
         screenshot = capture_survey_view('registered-ifc-survey-points.png')
 
@@ -1841,8 +1854,7 @@ def exercise_survey_deviation(probe, work, expected_revision):
             editor.command('snapshot')
             image = work / name
             editor.command('screenshot', path=str(image))
-            editor.wait(name, lambda: image.is_file() and image.read_bytes().endswith(b'IEND\xaeB\x60\x82'))
-            return image
+            return wait_for_png(editor, image)
 
         tolerance_image = capture('survey-tolerance.png')
         filtered = wait_operation(editor, 'survey-deviation-display', deviationDisplay='tolerance',
