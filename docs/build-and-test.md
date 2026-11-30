@@ -438,6 +438,9 @@ Register `large-ramp.tif` as terrain and use first column **126**, first row
 window of the 2048 × 2048 raster decoded two tiles. The reader-controlled
 peak was 141,206 bytes, including crop, decoded cache, and decompression
 buffers. **Raster settings** shows the active crop's read and memory metrics.
+The Windows federation replay can run the terrain workflow on its own with
+`--terrain-only`. Add `--large-terrain` to generate the larger fixture and
+check the same crop through the editor.
 
 ```powershell
 python tests/validation/bim_ifc_federation_windows_runtime_regression.py `

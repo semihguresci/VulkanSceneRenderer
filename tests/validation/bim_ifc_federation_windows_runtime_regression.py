@@ -1,14 +1,17 @@
 """Replay the IFC Sources workflow against a native Windows Release editor.
 
 The private renderer probe uses normal IFC Sources requests and viewport picking.
-The run verifies scoped IFC selection, transactional reload, and persisted site
-coordinates and control checks with Vulkan synchronization validation.
+The run verifies scoped IFC selection, transactional reload, persisted site
+coordinates and control checks, and terrain crops with Vulkan validation.
 """
 
 import argparse
+import csv
 import json
 import math
 import os
+import subprocess
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from shutil import copyfile
@@ -19,6 +22,7 @@ from review_project_windows_runtime_regression import REPO, ReviewEditor, digest
 
 
 FIXTURES = REPO / 'tests/fixtures/bim'
+TERRAIN_FIXTURES = REPO / 'tests/fixtures/terrain'
 WALL_GUID = '3000000000000000000027'
 WALL_SOURCE_ID = '#27'
 CONTROL_POINT_SOURCE_ID = '#47'
@@ -74,6 +78,9 @@ REQUEST = r'''
           if (action == "set-site-frame") return Command::SetSiteFrame;
           if (action == "add-site-layer") return Command::AddSiteLayer;
           if (action == "save-site-check") return Command::SaveSiteCheck;
+          if (action == "set-terrain-window") return Command::SetTerrainWindow;
+          if (action == "terrain-visibility") return Command::SetTerrainVisibility;
+          if (action == "export-terrain") return Command::ExportTerrainSamples;
           throw std::runtime_error("Unknown IFC federation probe action");
         };
         request = ui::IfcSourcesRequest{
@@ -83,6 +90,15 @@ REQUEST = r'''
             .path = data.value("path", std::string{}),
             .name = data.value("name", std::string{}),
             .visible = data.value("visible", true)};
+        const auto terrainSettings = [](const auto& input) {
+          const auto bounds = input.at("window").template get<std::array<uint32_t, 4>>();
+          return util::SiteTerrainSettings{
+              .role = input.at("role") == "ground" ? util::SiteTerrainRole::Ground : util::SiteTerrainRole::Surface,
+              .window = {bounds[0], bounds[1], bounds[2], bounds[3]},
+              .visible = input.value("visible", true),
+              .metresPerElevationUnit = input.contains("metresPerElevationUnit")
+                  ? std::optional{input.at("metresPerElevationUnit").template get<double>()} : std::nullopt};
+        };
         if (request->command == Command::SetSiteFrame) {
           request->siteFrame = util::SiteFrame{
               .horizontalReference = data.at("horizontalReference").get<std::string>(),
@@ -103,6 +119,10 @@ REQUEST = r'''
                 .offsetMetres = data.at("heightOffsetMetres").get<double>(),
                 .method = data.at("heightMethod").get<std::string>()};
           }
+          if (data.contains("terrain")) {
+            layer.kind = util::SiteLayerKind::Terrain;
+            layer.terrain = terrainSettings(data.at("terrain"));
+          }
           request->siteLayer = std::move(layer);
         } else if (request->command == Command::SaveSiteCheck) {
           request->siteCheck = util::SiteCheckPoint{
@@ -110,6 +130,8 @@ REQUEST = r'''
               .layerKey = data.at("layerKey").get<std::string>(),
               .layerCoordinates = data.at("layerCoordinates").get<util::SitePoint>()};
           request->useSitePick = true;
+        } else if (request->command == Command::SetTerrainWindow) {
+          request->terrainSettings = terrainSettings(data.at("terrain"));
         }
       }
     } catch (const std::exception& failure) {
@@ -125,6 +147,7 @@ OBSERVATION = r'''
       return Json{{"sha256", revision.digest}, {"byteSize", revision.byteSize}};
     };
     Json sources = Json::array(), objects = Json::array(), selected = nullptr, installed = Json::array();
+    Json terrainObjects = Json::array(), terrainSelected = nullptr;
     for (size_t i = 0; i < state.rows.size(); ++i) {
       const auto& row = state.rows[i];
       const auto& saved = session.active.workspace.sources[i];
@@ -144,6 +167,13 @@ OBSERVATION = r'''
       for (uint32_t object = 0; object < manager.objectData().size(); ++object) {
         const auto metadata = manager.metadataForObject(object);
         if (!metadata) continue;
+        if (const auto terrainKey = IfcTerrainLayerKey(metadata->sourceId); !terrainKey.empty()) {
+          const bool visible = bimObjectVisibleByLayer(object) && manager.objectMatchesFilter(object, filter);
+          Json row{{"index", object}, {"key", std::string(terrainKey)}, {"visible", visible}};
+          if (object == selectedBimObjectIndex_) terrainSelected = row;
+          terrainObjects.push_back(std::move(row));
+          continue;
+        }
         const auto source = ifc::SplitIfcFederationSourceId(metadata->sourceId);
         if (!source) continue;
         const auto origin = manager.objectData()[object].model[3];
@@ -166,11 +196,29 @@ OBSERVATION = r'''
           heightConversion = {{"offsetMetres", layer.heightConversion->offsetMetres},
                               {"method", layer.heightConversion->method}};
         }
+        Json terrain = nullptr;
+        if (layer.terrain) {
+          const auto& settings = *layer.terrain;
+          const auto& window = settings.window;
+          Json raster = nullptr;
+          if (settings.raster) {
+            const auto& info = *settings.raster;
+            raster = {{"width", info.width}, {"height", info.height}, {"tileWidth", info.tileWidth},
+                {"tileHeight", info.tileHeight}, {"projectedFromSample", info.projectedFromSample},
+                {"pixelIsPoint", info.pixelIsPoint}, {"hasNoData", info.hasNoData},
+                {"noData", info.noData ? Json(*info.noData) : Json(nullptr)}};
+          }
+          terrain = {{"role", settings.role == util::SiteTerrainRole::Ground ? "ground" : "surface"},
+              {"window", {window.x, window.y, window.width, window.height}}, {"visible", settings.visible},
+              {"metresPerElevationUnit", settings.metresPerElevationUnit ? Json(*settings.metresPerElevationUnit) : Json(nullptr)},
+              {"raster", raster}};
+        }
         layers.push_back({{"key", layer.key}, {"name", layer.name}, {"path", util::pathToUtf8(layer.path)},
             {"horizontalReference", layer.horizontalReference}, {"verticalReference", layer.verticalReference},
             {"axisOrder", layer.axisOrder == util::SiteAxisOrder::NorthingEastingHeight ? "NEH" : "ENH"},
             {"metresPerUnit", layer.metresPerUnit}, {"heightConversion", heightConversion},
-            {"fingerprint", fingerprint(layer.fingerprint)}, {"projectFromSource", layer.projectFromSource}});
+            {"fingerprint", fingerprint(layer.fingerprint)}, {"projectFromSource", layer.projectFromSource},
+            {"terrain", terrain}});
       }
       for (const auto& check : state.site->checks) {
         checks.push_back({{"name", check.name}, {"layerKey", check.layerKey},
@@ -202,6 +250,19 @@ OBSERVATION = r'''
             {"heightVerified", readout.siteHeightVerified}, {"pickedPoint", readout.pickedPoint}};
       }
     }
+    Json terrainLayers = Json::array(), terrainPick = nullptr;
+    for (const auto& row : state.terrainLayers) {
+      terrainLayers.push_back({{"key", row.key}, {"status", row.status}, {"diagnostic", row.diagnostic},
+          {"tilesRead", row.tilesRead}, {"cacheHits", row.cacheHits}, {"peakWorkingBytes", row.peakWorkingBytes},
+          {"validSamples", row.validSamples}, {"totalSamples", row.totalSamples},
+          {"columnResolutionMetres", row.columnResolutionMetres}, {"rowResolutionMetres", row.rowResolutionMetres},
+          {"displayDetail", row.displayDetail}});
+    }
+    if (state.terrainPick) {
+      const auto& pick = *state.terrainPick;
+      terrainPick = {{"key", pick.key}, {"name", pick.name}, {"projectMetres", pick.projectMetres},
+          {"siteMetres", pick.siteMetres}, {"rawElevation", pick.rawElevation}, {"heightVerified", pick.heightVerified}};
+    }
     Json response{{"action", action}, {"error", probeError}, {"build", rendererBuildMetadata()},
         {"generation", state.documentGeneration}, {"workspaceKey", session.active.workspace.key},
         {"workspacePath", state.workspacePath}, {"busy", state.busy}, {"failed", state.diagnosticIsError},
@@ -209,6 +270,8 @@ OBSERVATION = r'''
         {"selected", selected}, {"installedFingerprints", installed},
         {"materialCount", subs_.sceneManager ? subs_.sceneManager->materialCount() : 0},
         {"site", site}, {"siteResiduals", residuals}, {"siteLayerDiagnostics", state.siteLayerDiagnostics},
+        {"terrainLayers", terrainLayers}, {"terrainObjects", terrainObjects},
+        {"terrainSelected", terrainSelected}, {"terrainPick", terrainPick},
         {"pickedProjectMetres", state.pickedProjectMetres ? Json(*state.pickedProjectMetres) : Json(nullptr)},
         {"pickedCoordinates", coordinates},
         {"viewpointRestored", viewpointRestored ? Json(*viewpointRestored) : Json(nullptr)},
@@ -229,6 +292,7 @@ def build_probe(build, work):
     publication = '  gui.setIfcSourcesUiState(std::move(state));\n'
     code = replace_once(code, publication, OBSERVATION + publication)
     code = ('#include "Container/renderer/core/RendererBuildMetadata.h"\n'
+            '#include "Container/renderer/core/IfcTerrainLayer.h"\n'
             '#include "Container/renderer/scene/CameraController.h"\n'
             '#include <fstream>\n#include <unordered_map>\n#include <GLFW/glfw3.h>\n' + code)
     target = 'src/CMakeFiles/VulkanSceneRenderer_renderer.dir/renderer/core/' + unit.name + '.obj'
@@ -633,13 +697,209 @@ def exercise_site(probe, work, expected_revision):
     print('Verified scoped site picks, independent horizontal and vertical residuals, site reopen, and changed layer handling.', flush=True)
 
 
+def terrain_row(state, key):
+    return next(row for row in state['terrainLayers'] if row['key'] == key)
+
+
+def visible_terrain(state):
+    return {row['key'] for row in state['terrainObjects'] if row['visible']}
+
+
+def terrain_pick_at(editor, project_position):
+    x, y, z = project_position
+    editor.command('aim', eye=(x, y + 12, z + 12), yaw=90, pitch=-45)
+    editor.command('snapshot')
+    return editor.command('pick')
+
+
+def check_terrain_pick(state, key, project, elevation):
+    selected = state['terrainSelected']
+    assert state['gpuPickId'] is not None and selected and selected['key'] == key, state
+    pick = state['terrainPick']
+    assert pick and pick['key'] == key and pick['heightVerified'], state
+    point(pick['projectMetres'], project, tolerance=3e-4)
+    point(pick['siteMetres'], (450000 + project[0], 5410000 - project[2], elevation), tolerance=3e-4)
+    assert math.isclose(pick['rawElevation'], elevation, rel_tol=0.0, abs_tol=3e-4), pick
+    return pick
+
+
+def expect_terrain_rollback(editor, committed, key, settings):
+    editor.command('set-terrain-window', sourceKey=key, terrain=settings)
+    failed = editor.state('failed terrain crop', lambda state: not state['busy'] and state['failed'])
+    assert failed['diagnostic'] and failed['generation'] == committed['generation'], failed
+    for field in ('site', 'terrainLayers', 'terrainObjects', 'terrainPick', 'objects', 'installedFingerprints'):
+        assert failed[field] == committed[field], failed
+
+
+def verify_terrain_csv(path, settings):
+    west, north, width, height = settings['window']
+    with path.open(encoding='ascii', newline='') as exported:
+        rows = list(csv.DictReader(exported))
+    assert len(rows) == width * height, len(rows)
+    for index, row in enumerate(rows):
+        y, x = divmod(index, width)
+        x, y = west + x, north + y
+        assert (int(row['column']), int(row['row'])) == (x, y), row
+        assert (float(row['easting_m']), float(row['northing_m'])) == (450001 + 2*x, 5409999 - 2*y), row
+        assert float(row['metres_per_elevation_unit']) == 1.0, row
+        valid = (x, y) not in ((16, 7), (15, 8))
+        assert int(row['valid']) == valid, row
+        if valid:
+            assert float(row['elevation_source_units']) == float(row['site_height_m']) == 25 + 0.5*x + 0.25*y, row
+        else:
+            assert row['elevation_source_units'] == row['site_height_m'] == '', row
+
+
+def verify_large_terrain_crop(editor, path, registration):
+    generator = TERRAIN_FIXTURES / 'make_elevation_fixture.py'
+    subprocess.run([sys.executable, generator, path, '--profile', 'large'], check=True)
+    terrain = {'role': 'ground', 'window': [126, 60, 8, 8]}
+    state = wait_operation(editor, 'add-site-layer', **registration, name='Large raster crop', path=str(path),
+                           terrain=terrain)
+    layer = state['site']['layers'][-1]
+    key = layer['key']
+    row = terrain_row(state, key)
+    info = layer['terrain']['raster']
+    assert (info['width'], info['height'], info['tileWidth'], info['tileHeight']) == (2048, 2048, 128, 128), info
+    assert (row['tilesRead'], row['validSamples'], row['totalSamples']) == (2, 64, 64), row
+    assert 128*1024 <= row['peakWorkingBytes'] <= 192*1024, row
+
+    wide = {**terrain, 'window': [96, 32, 64, 64]}
+    wait_operation(editor, 'set-terrain-window', sourceKey=key, terrain=wide)
+    editor.command('aim', eye=(255.5, 4000, 194), yaw=90, pitch=-89)
+    far = terrain_row(editor.command('snapshot'), key)['displayDetail']
+    near = terrain_pick_at(editor, (255.5, 79.1875, 125.5))
+    check_terrain_pick(near, key, (255.5, 79.1875, 125.5), 104.1875)
+    print(f'2048² terrain crop read two 128² tiles, peak {row["peakWorkingBytes"]} bytes, '
+          f'far display detail {far} with exact near source height.', flush=True)
+
+
+def exercise_terrain(probe, work, expected_revision, large_terrain=False):
+    models = work / 'models'
+    reviews = work / 'review'
+    models.mkdir(parents=True)
+    reviews.mkdir()
+    arch = models / 'architecture-height-reference.ifc'
+    ground = models / 'meyer-ground-élevation.tif'
+    surface = models / 'meyer-surface.tif'
+    workspace = reviews / 'terrain-épreuve.vsrfederation'
+    write_revised_ifc(arch, FIXTURES / 'federation-architecture-millimetres.ifc', 'EPSG:5783')
+    copyfile(TERRAIN_FIXTURES / 'ramp-cross-tile.tif', ground)
+    copyfile(TERRAIN_FIXTURES / 'point-rotated.tif', surface)
+    settings = editor_settings(work)
+    dtm = {'role': 'ground', 'window': [14, 4, 8, 8]}
+    dsm = {'role': 'surface', 'window': [2, 2, 8, 8]}
+    registration = {'horizontalReference': '', 'verticalReference': '', 'axisOrder': 'ENH', 'metresPerUnit': 1}
+    expected_dtm_point = (37.5, 10.4375, 11.5)  # Sample coordinates (18.25, 5.25).
+    expected_dsm_point = (11, 4.625, 13)        # Rotated sample coordinates (6.5, 5.5).
+
+    with running_editor(probe, work / 'editor-terrain-create', settings, expected_revision) as editor:
+        source_state = wait_operation(editor, 'add', path=str(arch), name='Architecture')
+        arch_key = source(source_state, 'Architecture')['key']
+        assert source_state['site']['frame'] == {**SITE_FRAME, 'verticalReference': 'EPSG:5783'}, source_state
+        wait_operation(editor, 'add-site-layer', **registration, name='Surveyed ground DTM', path=str(ground), terrain=dtm)
+        both = wait_operation(editor, 'add-site-layer', **registration, name='Roof-level DSM', path=str(surface), terrain=dsm)
+        authored_ground, authored_surface = both['site']['layers']
+        ground_key, surface_key = authored_ground['key'], authored_surface['key']
+        assert visible_terrain(both) == {ground_key, surface_key} and len(both['objects']) == 2, both
+        for layer, path, expected, point_interpretation in ((authored_ground, ground, dtm, False),
+                                                             (authored_surface, surface, dsm, True)):
+            assert layer['horizontalReference'] == 'EPSG:25832' and layer['verticalReference'] == 'EPSG:5783', layer
+            assert layer['fingerprint']['byteSize'] == path.stat().st_size and len(layer['fingerprint']['sha256']) == 64, layer
+            assert layer['terrain']['role'] == expected['role'] and layer['terrain']['window'] == expected['window'], layer
+            raster = layer['terrain']['raster']
+            assert raster['pixelIsPoint'] is point_interpretation and raster['hasNoData'] and raster['noData'] == -9999, layer
+            assert (raster['width'], raster['height'], raster['tileWidth'], raster['tileHeight']) == (32, 16, 16, 16), layer
+            assert layer['terrain']['metresPerElevationUnit'] == 1.0, layer
+        ground_stats = terrain_row(both, ground_key)
+        assert ground_stats['status'] == 'Loaded' and not ground_stats['diagnostic'], ground_stats
+        assert (ground_stats['tilesRead'], ground_stats['cacheHits'], ground_stats['validSamples'],
+                ground_stats['totalSamples']) == (2, 0, 62, 64), ground_stats
+        assert 0 < ground_stats['peakWorkingBytes'] <= 64*1024, ground_stats
+        assert ground_stats['columnResolutionMetres'] == ground_stats['rowResolutionMetres'] == 2.0, ground_stats
+        surface_row = terrain_row(both, surface_key)
+        assert (surface_row['tilesRead'], surface_row['validSamples'], surface_row['totalSamples']) == (1, 64, 64), surface_row
+
+        pick_wall_state(editor, (0, 1.25, 8), 90, arch_key, 'EI 60')
+        check_terrain_pick(terrain_pick_at(editor, expected_dtm_point), ground_key, expected_dtm_point, 35.4375)
+        hole = terrain_pick_at(editor, (33, 9.75, 15))  # Central NoData sample (16, 7).
+        assert hole['terrainPick'] is None and hole['terrainSelected'] is None, hole
+        original_csv = reviews / 'ground-original.csv'
+        wait_operation(editor, 'export-terrain', sourceKey=ground_key, path=str(original_csv))
+        verify_terrain_csv(original_csv, dtm)
+
+        hidden_ground = wait_operation(editor, 'terrain-visibility', sourceKey=ground_key, visible=False)
+        assert visible_terrain(hidden_ground) == {surface_key}, hidden_ground
+        assert terrain_row(hidden_ground, ground_key)['status'] == 'Hidden', hidden_ground
+        assert terrain_pick_at(editor, expected_dtm_point)['terrainPick'] is None
+        check_terrain_pick(terrain_pick_at(editor, expected_dsm_point), surface_key, expected_dsm_point, 29.625)
+        wait_operation(editor, 'terrain-visibility', sourceKey=ground_key, visible=True)
+        hidden_surface = wait_operation(editor, 'terrain-visibility', sourceKey=surface_key, visible=False)
+        assert visible_terrain(hidden_surface) == {ground_key}, hidden_surface
+        assert terrain_row(hidden_surface, surface_key)['status'] == 'Hidden', hidden_surface
+
+        different_crop = {**dtm, 'window': [12, 5, 10, 7]}
+        moved = wait_operation(editor, 'set-terrain-window', sourceKey=ground_key, terrain=different_crop)
+        new_ground, same_surface = moved['site']['layers']
+        assert new_ground['terrain']['window'] == different_crop['window'], new_ground
+        assert new_ground['fingerprint'] != authored_ground['fingerprint'] and not same_surface['terrain']['visible'], moved
+        stats = terrain_row(moved, ground_key)
+        assert (stats['tilesRead'], stats['validSamples'], stats['totalSamples']) == (2, 68, 70), stats
+        moved_csv = reviews / 'ground-cropped.csv'
+        wait_operation(editor, 'export-terrain', sourceKey=ground_key, path=str(moved_csv))
+        verify_terrain_csv(moved_csv, different_crop)
+        picked = terrain_pick_at(editor, expected_dtm_point)
+        check_terrain_pick(picked, ground_key, expected_dtm_point, 35.4375)
+        expect_terrain_rollback(editor, picked, ground_key, {**dtm, 'window': [29, 4, 8, 8]})
+
+        exact_bytes = ground.read_bytes()
+        try:
+            ground.write_bytes(b'This private fixture temporarily contains no TIFF imagery.\n')
+            expect_terrain_rollback(editor, picked, ground_key, dtm)
+        finally:
+            ground.write_bytes(exact_bytes)
+        pick_wall_state(editor, (0, 1.25, 8), 90, arch_key, 'EI 60')
+        committed = wait_operation(editor, 'save', path=str(workspace))
+        saved = json.loads(workspace.read_bytes())
+        assert saved['version'] == 3 and saved['selection']['ifcGuid'] == WALL_GUID, saved
+        for row, original, path in zip(saved['site']['layers'], committed['site']['layers'], (ground, surface), strict=True):
+            assert not Path(row['path']).is_absolute() and (workspace.parent / row['path']).resolve() == path, row
+            assert row['fingerprint'] == original['fingerprint'], row
+            assert row['terrain'] == original['terrain'] and row['projectFromSource'] == original['projectFromSource'], row
+
+    with running_editor(probe, work / 'editor-terrain-reopen', settings, expected_revision) as editor:
+        reopened = wait_operation(editor, 'open', path=str(workspace))
+        selected_wall(reopened, arch_key, 'EI 60')
+        assert reopened['site'] == committed['site'] and visible_terrain(reopened) == {ground_key}, reopened
+        assert reopened['siteLayerDiagnostics'] == ['', ''], reopened
+        reopened_stats = terrain_row(reopened, ground_key)
+        assert (reopened_stats['tilesRead'], reopened_stats['validSamples'], reopened_stats['totalSamples']) == (2, 68, 70), reopened_stats
+        check_terrain_pick(terrain_pick_at(editor, expected_dtm_point), ground_key, expected_dtm_point, 35.4375)
+        reopened_csv = reviews / 'ground-reopened.csv'
+        wait_operation(editor, 'export-terrain', sourceKey=ground_key, path=str(reopened_csv))
+        assert reopened_csv.read_bytes() == moved_csv.read_bytes(), reopened_csv
+        wait_operation(editor, 'terrain-visibility', sourceKey=surface_key, visible=True)
+        editor.command('aim', eye=(52, 36, 47), yaw=140, pitch=-25)
+        screenshot = work / 'ifc-and-surveyed-terrain.png'
+        editor.command('screenshot', path=str(screenshot))
+        editor.wait('IFC and terrain viewport image', lambda: screenshot.is_file() and screenshot.stat().st_size > 0)
+        if large_terrain:
+            verify_large_terrain_crop(editor, models / 'large-raster.tif', registration)
+
+    print(f'Verified IFC with DTM/DSM, exact masked picks and CSV, and terrain rollback/reopen. '
+          f'Two-tile crop peak {ground_stats["peakWorkingBytes"]} bytes.', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-dir', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--probe-exe', type=Path)
     parser.add_argument('--expected-revision')
-    parser.add_argument('--site-only', action='store_true', help='Skip the independent IFC source lifecycle replay')
+    workflow = parser.add_mutually_exclusive_group()
+    workflow.add_argument('--site-only', action='store_true', help='Run only the site reference frame replay')
+    workflow.add_argument('--terrain-only', action='store_true', help='Run only the terrain crop replay')
+    parser.add_argument('--large-terrain', action='store_true', help='Also check a 2048×2048 source through the renderer')
     args = parser.parse_args()
     if os.name != 'nt':
         raise RuntimeError('This check requires Windows')
@@ -648,9 +908,12 @@ def main():
     print(f'Evidence {work}', flush=True)
     executable = args.probe_exe or build_probe(args.build_dir.resolve(strict=True), work)
     executable = executable.resolve(strict=True)
-    if not args.site_only:
+    if not args.site_only and not args.terrain_only:
         exercise(executable, work, args.expected_revision)
-    exercise_site(executable, work / 'site', args.expected_revision)
+    if not args.terrain_only:
+        exercise_site(executable, work / 'site', args.expected_revision)
+    if not args.site_only:
+        exercise_terrain(executable, work / 'terrain', args.expected_revision, args.large_terrain)
 
 
 if __name__ == '__main__':

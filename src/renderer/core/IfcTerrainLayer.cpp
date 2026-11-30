@@ -86,6 +86,7 @@ geometry::TerrainGridView IfcTerrainRaster::grid() const noexcept {
 std::shared_ptr<const IfcTerrainRaster> LoadIfcTerrainRaster(util::SiteLayer& layer,
     const util::SiteFrame& frame, size_t availableSamples, bool verify, std::stop_token stop) {
   auto& settings = *layer.terrain;
+  const auto before = std::filesystem::last_write_time(layer.path);
   auto [metadata, samples] = [&] {
     terrain::GeoTiffElevation reader(layer.path, stop);
     auto metadata = reader.metadata();
@@ -109,6 +110,9 @@ std::shared_ptr<const IfcTerrainRaster> LoadIfcTerrainRaster(util::SiteLayer& la
     auto samples = reader.readWindow(crop, stop);
     return std::pair{std::move(metadata), std::move(samples)};
   }();
+  if (std::filesystem::last_write_time(layer.path) != before ||
+      std::filesystem::file_size(layer.path) != metadata.fileByteSize)
+    throw std::runtime_error("The terrain file changed while its window was being read.");
   const auto fingerprint = CropFingerprint(metadata, layer, samples, stop);
   if (verify && fingerprint != layer.fingerprint)
     throw std::runtime_error("The raster crop differs from the saved terrain revision.");
@@ -171,9 +175,13 @@ bool AppendIfcTerrainMesh(geometry::dotbim::Model& model,
   }
   model.vertices.insert(model.vertices.end(), std::make_move_iterator(surface.vertices.begin()),
                          std::make_move_iterator(surface.vertices.end()));
+  const auto centre = (glm::dvec3(low) + glm::dvec3(high)) * .5;
+  const double radius = glm::length(glm::dvec3(high) - glm::dvec3(low)) * .5;
+  if (radius > std::numeric_limits<float>::max())
+    throw std::runtime_error("The terrain crop is outside the renderer's local coordinate range.");
   model.meshRanges.push_back({.meshId = mesh, .firstIndex = indexBase,
-      .indexCount = static_cast<uint32_t>(surface.indices.size()), .boundsCenter = (low + high) * .5f,
-      .boundsRadius = glm::length(high - low) * .5f});
+      .indexCount = static_cast<uint32_t>(surface.indices.size()), .boundsCenter = glm::vec3(centre),
+      .boundsRadius = static_cast<float>(radius)});
   const bool ground = layer.terrain->role == util::SiteTerrainRole::Ground;
   model.elements.push_back({.meshId = mesh, .color = ground ? glm::vec4(.34f, .42f, .28f, 1.0f)
                                                             : glm::vec4(.48f, .38f, .27f, 1.0f),

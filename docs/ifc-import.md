@@ -73,6 +73,8 @@ with its own name and visibility. Enter a zero-based first column and row and
 the crop's width and height. Leave the crop size at zero to load up to
 256 × 256 samples from the requested start. Supply metres per elevation unit
 when the file omits the elevation units. **Raster settings** updates the crop.
+The workspace retains up to 1,048,576 source samples across its terrain crops,
+with up to 1,024 samples along either axis of a crop.
 The workspace saves the crop, raster metadata, and a SHA-256 receipt for the
 metadata and selected samples. Reopening checks that receipt using the same
 window reads.
