@@ -1999,7 +1999,7 @@ private:
   enum class RendererDiagnosticsTab { Overview, Viewport, Timing, Passes, AssetStreaming, Logs };
   void openRendererDiagnostics(std::optional<RendererDiagnosticsTab> tab = std::nullopt);
   void openRendererDiagnosticsWarnings();
-  void drawRendererTelemetryWindow(const GuiPanelBounds &workArea);
+  void drawRendererTelemetryWindow(const GuiPanelBounds &workArea, bool floatPanel);
   [[nodiscard]] std::pair<std::string_view, std::string_view> rendererDiagnosticsCurrentDisplay() const;
   void drawRendererDiagnosticsReportMenu();
   void drawRendererDiagnosticsSaveDialog();

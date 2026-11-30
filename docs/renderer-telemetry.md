@@ -8,14 +8,18 @@ useful in automated smoke runs.
 ## Runtime view
 
 Open **View → Renderer Diagnostics** or press **Ctrl+Shift+D**. Dock it alongside
-Scene Controls or drag its tab into a floating panel within the editor. Floating
-panels stay reachable when the editor gets smaller or its display scale changes.
+Scene Controls or choose **View → Float Renderer Diagnostics** to open a larger
+panel centered in the editor. The command keeps the current section and filters,
+so you can use it to recover a panel that is too small to work in. Drag the
+title bar back to a dock when you want more room for the viewport. Floating
+panels fit inside the editor after a resize or display scale change.
 In a narrow dock, the section picker keeps all sections available alongside
 **Report**. The active section and its scroll position carry across resizing.
 
-**Overview** shows the current renderer and viewport display, plus the CPU time,
-known GPU time, and active pass count from the latest completed frame. Open
-**Report** to copy that frame to the clipboard or save a local text report.
+**Overview** puts the current renderer, viewport display, CPU time, known GPU
+time, and active and skipped pass counts at the top. **Attention** links to
+blocked passes, workload warnings, and recent warnings and errors when present.
+Open **Report** to copy that frame to the clipboard or save a local text report.
 **Save diagnostics report…** captures the frame when you open the dialog.
 **Save as…** opens the system file picker and proposes `renderer-diagnostics.txt`.
 The report includes window dimensions, display scale, device and build details,
@@ -35,10 +39,14 @@ before sharing the report.
   history for inspection while rendering continues. **Resume live** returns to
   the latest data. Hardware sensors, logs and frame reports continue to use
   current data.
-- **Passes** filters by name and status. Select a row to find the full pass name,
-  execution reason, CPU record time, and any GPU result. Optional passes can be
-  toggled here. A blocked pass keeps its requested setting and can resume when
-  its required pass becomes active again. Protected passes stay enabled.
+- **Passes** searches pass names and dependency messages and filters by effective
+  state. Select a row to see its full name, execution reason, CPU record time,
+  and any GPU result. Details appear beside the list in a wide panel, below it
+  in a tall, narrow panel, and in a popup in a short panel. **Options** contains
+  filter reset and bulk enable or disable controls. When the status filter
+  moves into **Options**, it keeps its current value. A blocked pass keeps its
+  requested setting and can resume when its required pass becomes active again.
+  Protected passes stay enabled.
 - **Asset streaming** shows memory and staging peaks, geometry LOD, texture
   residency, and pending copies. It also controls the viewport markers.
   [Derived asset cache and streaming diagnostics](derived-asset-cache.md)

@@ -373,6 +373,16 @@ Use `--diagnostics-workflow` to check keyboard navigation at wide and narrow
 panel sizes, verify that held timing stays fixed as the renderer advances, and
 copy a diagnostic report from a 235 × 125 panel.
 
+The Windows Diagnostics replay sends native mouse button messages at test
+coordinates in a hidden window. It floats the panel from the View menu,
+inspects a pass in a compact popup, and checks that the selection carries over
+to the larger inspector. It records both layouts.
+
+```powershell
+python tests/validation/renderer_diagnostics_windows_runtime_regression.py `
+  --build-dir out/build/windows-release --output-dir out/diagnostics-review
+```
+
 On Windows build 26300 at 144 DPI, the MSVC Release check read the selected
 IFC element's `ReviewCheckRating` as `120 min`. It created a 2 m ruler,
 corrected it to 3 m, and confirmed undo and CSV export restored 2 m. The final
