@@ -2,6 +2,7 @@
 
 #include "Container/app/AppConfig.h"
 #include "Container/geometry/IfcFederation.h"
+#include "Container/geometry/IfcxLoader.h"
 #include "Container/renderer/bim/BimGeoreferenceTransform.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
@@ -15,11 +16,13 @@
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/FrameSyncManager.h"
 #include "Container/utility/IfcFederationWorkspace.h"
+#include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/ReviewProjectRecovery.h"
 #include "Container/utility/SceneManager.h"
 #include "Container/utility/SiteMapData.h"
 #include "Container/utility/SwapChainManager.h"
+#include "Container/utility/SurveyRegistration.h"
 #include "Container/utility/TextureImageData.h"
 
 #include <algorithm>
@@ -51,6 +54,37 @@ struct LoadedSiteMapLayer {
   std::shared_ptr<const util::SiteMapVector> vector;
 };
 
+struct SurveyDocument {
+  std::shared_ptr<const util::SurveyCloud> cloud;
+  util::SurveyRegistration registration;
+  std::optional<util::SurveyFit> fit;
+  std::string sourceKey;
+  fs::path path;
+  size_t displayedSamples{};
+};
+
+class SurveyHistory {
+ public:
+  [[nodiscard]] bool empty() const noexcept { return used_ == 0; }
+  [[nodiscard]] const std::optional<SurveyDocument>& top() const { return states_[used_ - 1]; }
+  void push(std::optional<SurveyDocument> survey) noexcept {
+    if (used_ == states_.size()) {
+      std::move(states_.begin() + 1, states_.end(), states_.begin());
+      --used_;
+    }
+    states_[used_++] = std::move(survey);
+  }
+  void pop() noexcept { states_[--used_].reset(); }
+  void clear() noexcept {
+    while (!empty()) pop();
+  }
+ private:
+  // History shares the immutable original cloud. Importing a different cloud
+  // starts a new history so earlier raw datasets can be released.
+  std::array<std::optional<SurveyDocument>, 16> states_;
+  size_t used_{};
+};
+
 struct FederationDocument {
   util::IfcFederationWorkspace workspace;
   fs::path path;
@@ -67,6 +101,7 @@ struct FederationDocument {
   std::vector<LoadedSiteMapLayer> mapLayers;
   std::shared_ptr<const SiteMapAtlas> mapAtlas;
   std::string mapDiagnostic;
+  std::optional<SurveyDocument> survey;
 };
 
 struct PreparedFederation {
@@ -328,8 +363,191 @@ void LoadSource(FederationDocument& document, size_t index, bool verify, std::st
   state.diagnostic.clear();
 }
 
+std::optional<util::SurveyTarget> SurveyTargetAt(const FederationDocument& document, size_t index) {
+  const auto& source = document.workspace.sources[index];
+  if (!document.states[index].placed || !source.projectFromSourceMeters || !source.metresPerSourceUnit)
+    return std::nullopt;
+  return util::SurveyTarget{source.path, source.fingerprint, *source.projectFromSourceMeters,
+                            *source.metresPerSourceUnit};
+}
+
+bool SameSurveyTarget(const util::SurveyTarget& expected, const util::SurveyTarget& active) {
+  return expected.fingerprint == active.fingerprint &&
+      expected.projectFromIfcMetres == active.projectFromIfcMetres &&
+      expected.metresPerIfcUnit == active.metresPerIfcUnit;
+}
+
+bool SurveyBindingValid(const FederationDocument& document, const SurveyDocument& survey) {
+  const auto& sources = document.workspace.sources;
+  const auto found = std::ranges::find(sources, survey.sourceKey, &util::IfcFederationSource::key);
+  if (found == sources.end()) return false;
+  const auto active = SurveyTargetAt(document, static_cast<size_t>(found - sources.begin()));
+  return active && SameSurveyTarget(survey.registration.target, *active);
+}
+
+bool SurveyVisible(const FederationDocument& document) {
+  const auto& survey = document.survey;
+  return survey && survey->registration.method != util::SurveyRegistrationMethod::Unregistered &&
+         survey->registration.visible && SurveyBindingValid(document, *survey);
+}
+
+size_t ResolveSurveyTarget(const FederationDocument& document, const util::SurveyTarget& saved,
+                           std::string_view preferredKey) {
+  std::optional<size_t> result;
+  const auto& sources = document.workspace.sources;
+  for (size_t i = 0; i < sources.size(); ++i) {
+    if (!preferredKey.empty() && sources[i].key != preferredKey) continue;
+    const auto active = SurveyTargetAt(document, i);
+    if (!active || !SameSurveyTarget(saved, *active)) continue;
+    if (result) throw std::runtime_error("Choose which matching IFC source to use for this registration.");
+    result = i;
+  }
+  if (!result) throw std::runtime_error("Open the recorded IFC revision with its saved placement and units.");
+  return *result;
+}
+
+void CheckSurveyCoordinateRange(const SurveyDocument& survey, std::stop_token stop) {
+  // Keep the preview within the range where the BIM float bounds can safely
+  // be formed. The retained source positions and registration are doubles.
+  constexpr double limit = 1e12;
+  const auto& registration = survey.registration;
+  const auto world = util::SurveyProjectPoint(registration, registration.origin);
+  const auto fits = [=](const util::SitePoint& point) {
+    return std::ranges::all_of(point, [=](double channel) { return std::abs(channel) <= limit; });
+  };
+  if (!fits(world)) throw std::runtime_error("The survey origin is outside the BIM preview coordinate range.");
+  for (size_t i = 0; i < survey.cloud->samples.size(); ++i) {
+    if ((i & 4095u) == 0) util::checkModelImportCancellation(stop);
+    if (!fits(util::RebasedSurveyMetres(registration.profile, registration.origin, survey.cloud->samples[i].xyz)))
+      throw std::runtime_error("The rebased sample extent is outside the BIM preview coordinate range.");
+  }
+}
+
+void PrepareSurveyChange(FederationDocument& document, const ui::IfcSourcesRequest& request,
+                         std::optional<SurveyDocument> history, std::stop_token stop) {
+  switch (request.command) {
+  case Command::ImportSurvey: {
+    const auto targetIndex = SourcePosition(document, request.sourceKey);
+    const auto target = SurveyTargetAt(document, targetIndex);
+    if (!target) throw std::runtime_error("Choose a placed IFC source with established units.");
+    util::ValidateSurveyProfile(request.surveyProfile);
+    auto cloud = std::make_shared<util::SurveyCloud>(util::ReadSurveyXyz(util::pathFromUtf8(request.path), stop));
+    util::SurveyRegistration registration{.surveyPath = cloud->path, .surveyFingerprint = cloud->fingerprint,
+        .target = *target, .profile = request.surveyProfile, .origin = cloud->samples.front().xyz,
+        .projectFromRebasedMetres = util::MakeSurveyPose({}, {})};
+    document.survey = SurveyDocument{.cloud = std::move(cloud), .registration = std::move(registration),
+        .sourceKey = document.workspace.sources[targetIndex].key};
+    return;
+  }
+  case Command::OpenSurvey: {
+    const auto path = fs::absolute(util::pathFromUtf8(request.path)).lexically_normal();
+    auto registration = util::LoadSurveyRegistration(path);
+    const auto index = ResolveSurveyTarget(document, registration.target, request.sourceKey);
+    auto cloud = std::make_shared<util::SurveyCloud>(util::ReadSurveyXyz(registration.surveyPath, stop));
+    if (cloud->fingerprint != registration.surveyFingerprint ||
+        cloud->samples.front().xyz != registration.origin)
+      throw std::runtime_error("The XYZ file differs from the survey revision recorded in this sidecar.");
+    registration.target.ifcPath = document.workspace.sources[index].path;
+    auto fit = util::EvaluateSurveyLandmarks(*cloud, registration);
+    if (registration.method == util::SurveyRegistrationMethod::LandmarkFit) {
+      const auto solved = util::FitSurveyLandmarks(*cloud, registration);
+      for (size_t i = 0; i < registration.projectFromRebasedMetres.size(); ++i) {
+        const double stored = registration.projectFromRebasedMetres[i];
+        const double tolerance = (i >= 12 && i < 15) ? 1e-6 + 5e-13 * std::abs(stored) : 1e-8;
+        if (std::abs(stored - solved.projectFromRebasedMetres[i]) > tolerance)
+          throw std::runtime_error("The saved survey pose does not match its fitted landmarks.");
+      }
+    }
+    SurveyDocument survey{.cloud = std::move(cloud), .registration = std::move(registration),
+        .fit = std::move(fit), .sourceKey = document.workspace.sources[index].key, .path = path};
+    CheckSurveyCoordinateRange(survey, stop);
+    document.survey = std::move(survey);
+    return;
+  }
+  case Command::UndoSurvey:
+  case Command::RedoSurvey:
+    document.survey = std::move(history);
+    return;
+  case Command::RemoveSurvey:
+    document.survey.reset();
+    return;
+  default:
+    break;
+  }
+
+  if (!document.survey) throw std::runtime_error("Import a measured XYZ file first.");
+  auto& survey = *document.survey;
+  if (!SurveyBindingValid(document, survey))
+    throw std::runtime_error("The IFC source changed. Import the XYZ against the current design before registering.");
+  if (request.command == Command::SetSurveyVisibility) {
+    survey.registration.visible = request.visible;
+    return;
+  }
+  auto& registration = survey.registration;
+  registration.landmarks = request.surveyLandmarks;
+  if (request.command == Command::FitSurvey) {
+    registration.method = util::SurveyRegistrationMethod::LandmarkFit;
+    survey.fit = util::FitSurveyLandmarks(*survey.cloud, registration);
+    registration.projectFromRebasedMetres = survey.fit->projectFromRebasedMetres;
+  } else if (request.command == Command::SetSurveyPose && request.surveyTransform) {
+    registration.method = util::SurveyRegistrationMethod::Manual;
+    registration.projectFromRebasedMetres = *request.surveyTransform;
+    survey.fit = util::EvaluateSurveyLandmarks(*survey.cloud, registration);
+  } else {
+    throw std::runtime_error("Enter a rigid survey pose or fit measured landmarks.");
+  }
+  util::ValidateSurveyRegistration(registration);
+  CheckSurveyCoordinateRange(survey, stop);
+}
+
+void AppendSurveyPreview(geometry::dotbim::Model& model, FederationDocument& document, std::stop_token stop) {
+  if (!document.survey) return;
+  auto& survey = *document.survey;
+  survey.displayedSamples = 0;
+  if (!SurveyVisible(document)) return;
+
+  const auto& registration = survey.registration;
+  const auto points = util::SurveyDisplayIndices(survey.cloud->samples.size());
+  const auto pivot = SitePointTo(util::SurveyProjectPoint(registration, registration.origin));
+  const glm::dmat3 rotate(glm::make_mat4(registration.projectFromRebasedMetres.data()));
+  std::vector<glm::vec3> positions, colors;
+  positions.reserve(points.size());
+  colors.reserve(points.size());
+  for (const auto index : points) {
+    if ((positions.size() & 1023u) == 0) util::checkModelImportCancellation(stop);
+    const auto& sample = survey.cloud->samples[index];
+    const auto rebased = SitePointTo(util::RebasedSurveyMetres(registration.profile, registration.origin, sample.xyz));
+    positions.emplace_back(rotate * rebased);
+    if (sample.rgb) {
+      const auto& rgb = *sample.rgb;
+      colors.emplace_back(glm::vec3(rgb[0], rgb[1], rgb[2]) / 255.0f);
+    } else {
+      colors.emplace_back(0.22f, 0.82f, 1.0f);
+    }
+  }
+  uint32_t meshId = 0;
+  for (const auto& element : model.elements) meshId = std::max(meshId, element.meshId);
+  for (const auto& range : model.meshRanges) meshId = std::max(meshId, range.meshId);
+  for (const auto& range : model.nativePointRanges) meshId = std::max(meshId, range.meshId);
+  for (const auto& range : model.nativeCurveRanges) meshId = std::max(meshId, range.meshId);
+  if (meshId == UINT32_MAX) throw std::runtime_error("No BIM mesh identifier remains for the survey preview.");
+  ++meshId;
+  if (!geometry::ifcx::AppendReviewPointCloud(model, positions, colors, meshId, stop)) return;
+  glm::dmat4 placed{1.0};
+  placed[3] = glm::dvec4(pivot, 1.0);
+  model.elements.push_back({.meshId = meshId, .geometryKind = geometry::dotbim::GeometryKind::Points,
+      .transform = glm::mat4(placed), .color = glm::vec4(1.0f), .type = "Survey points",
+      .displayName = util::pathToUtf8(registration.surveyPath.filename()), .sourceId = "survey:measured-points",
+      .properties = {{.set = "Survey", .name = "Measured sample count", .value = std::to_string(survey.cloud->samples.size())},
+                     {.set = "Survey", .name = "Preview sample count", .value = std::to_string(points.size())}},
+      .isRepresentationOnly = true,
+      .authoredPlacement = geometry::dotbim::AuthoredDrawablePlacement{.rendererWorldFromLocal = placed}});
+  survey.displayedSamples = points.size();
+}
+
 PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcSourcesRequest& request,
-                                     bool generateLods, std::stop_token stop) {
+                                     bool generateLods, std::stop_token stop,
+                                     std::optional<SurveyDocument> surveyHistory = std::nullopt) {
   auto& sources = document.workspace.sources;
   std::optional<size_t> reload;
   bool requirePlacedOnReload = false;
@@ -337,6 +555,7 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
   case Command::Open:
     document.path = fs::absolute(util::pathFromUtf8(request.path)).lexically_normal();
     document.workspace = util::LoadIfcFederationWorkspace(document.path);
+    document.survey.reset();
     document.states.assign(sources.size(), {});
     for (size_t index = 0; index < sources.size(); ++index) {
       try {
@@ -348,6 +567,22 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
     }
     InspectSiteLayers(document, stop);
     break;
+  case Command::ImportSurvey:
+  case Command::OpenSurvey:
+  case Command::FitSurvey:
+  case Command::SetSurveyPose:
+  case Command::SetSurveyVisibility:
+  case Command::UndoSurvey:
+  case Command::RedoSurvey:
+  case Command::RemoveSurvey: {
+    const bool wasVisible = SurveyVisible(document);
+    PrepareSurveyChange(document, request, std::move(surveyHistory), stop);
+    if (!wasVisible && !SurveyVisible(document)) {
+      if (document.survey) document.survey->displayedSamples = 0;
+      return {.document = std::move(document), .replaceGeometry = false};
+    }
+    break;
+  }
   case Command::AddSiteLayer: {
     if (!request.siteLayer || !document.workspace.site)
       throw std::runtime_error("Set the site frame before registering a layer.");
@@ -567,6 +802,9 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
     }
     if (drape) drapePixels = std::move(drape->pixels);
   }
+  AppendSurveyPreview(composition.model, document, stop);
+  if (document.survey && document.survey->displayedSamples)
+    fingerprints.push_back(document.survey->cloud->fingerprint);
   PreparedFederation prepared{.document = std::move(document), .drapePixels = std::move(drapePixels)};
   if (!composition.model.elements.empty()) {
     const auto& key = prepared.document.workspace.key;
@@ -810,6 +1048,7 @@ ui::IfcSiteMapPickUi ReadSiteMapSelection(const FederationDocument& document, co
 
 struct RendererFrontend::IfcFederationSession {
   FederationDocument active;
+  SurveyHistory surveyUndo, surveyRedo;
   std::future<PreparedFederation> pending;
   std::stop_source stop;
   uint64_t generation{};
@@ -1246,6 +1485,20 @@ void RendererFrontend::processIfcFederationUi() {
         if (entering) updateReviewRecovery(true);
         if (candidate.replaceGeometry)
           install(candidate.scene, !opening, candidate.document.mapAtlas.get(), &candidate.drapePixels);
+        if (opening || session.preparing == Command::ImportSurvey || session.preparing == Command::OpenSurvey) {
+          session.surveyUndo.clear();
+          session.surveyRedo.clear();
+        } else if (session.preparing == Command::UndoSurvey) {
+          session.surveyRedo.push(std::move(session.active.survey));
+          session.surveyUndo.pop();
+        } else if (session.preparing == Command::RedoSurvey) {
+          session.surveyUndo.push(std::move(session.active.survey));
+          session.surveyRedo.pop();
+        } else if (session.preparing == Command::FitSurvey || session.preparing == Command::SetSurveyPose ||
+                   session.preparing == Command::SetSurveyVisibility || session.preparing == Command::RemoveSurvey) {
+          session.surveyUndo.push(std::move(session.active.survey));
+          session.surveyRedo.clear();
+        }
         session.active = std::move(candidate.document);
         if (entering) {
           reviewProject_.reset();
@@ -1262,6 +1515,13 @@ void RendererFrontend::processIfcFederationUi() {
         case Command::AddSiteLayer: session.diagnostic = "Registered site layer."; break;
         case Command::RemoveSiteLayer: session.diagnostic = "Removed site layer reference."; break;
         case Command::ExportTerrainSamples: session.diagnostic = "Exported terrain samples."; break;
+        case Command::ImportSurvey: session.diagnostic = "Loaded the original XYZ samples. Enter a pose or fit landmarks."; break;
+        case Command::OpenSurvey: session.diagnostic = "Opened the registration for the recorded survey and IFC revision."; break;
+        case Command::FitSurvey: session.diagnostic = "Applied the fitted rigid survey pose."; break;
+        case Command::SetSurveyPose: session.diagnostic = "Applied the supplied rigid survey pose."; break;
+        case Command::UndoSurvey: session.diagnostic = "Undid the survey registration edit."; break;
+        case Command::RedoSurvey: session.diagnostic = "Restored the survey registration edit."; break;
+        case Command::RemoveSurvey: session.diagnostic = "Removed the measured survey."; break;
         default: session.diagnostic = "Updated IFC workspace."; break;
         }
       }
@@ -1278,6 +1538,8 @@ void RendererFrontend::processIfcFederationUi() {
           std::optional<BimManager::PreparedScene> empty;
           install(empty, false);
           session.active = {};
+          session.surveyUndo.clear();
+          session.surveyRedo.clear();
           beginReviewRecoveryContext({});
           ++session.generation;
         }
@@ -1361,14 +1623,47 @@ void RendererFrontend::processIfcFederationUi() {
         if (!request->siteMapLocate) throw std::runtime_error("Select a location in the site map.");
         locateMap(*request->siteMapLocate);
         break;
+      case Command::SaveSurvey: {
+        auto& survey = session.active.survey;
+        if (!survey || !SurveyBindingValid(session.active, *survey))
+          throw std::runtime_error("Register the survey against the active IFC source before saving.");
+        auto path = request->path.empty() ? survey->path :
+            fs::absolute(util::pathFromUtf8(request->path)).lexically_normal();
+        util::SaveSurveyRegistration(path, survey->registration);
+        survey->path = std::move(path);
+        ++session.generation;
+        session.diagnostic = "Saved the survey registration.";
+        break;
+      }
+      case Command::LocateSurveySample: {
+        const auto& survey = session.active.survey;
+        if (!survey || !SurveyVisible(session.active) || request->surveySampleIndex >= survey->cloud->samples.size())
+          throw std::runtime_error("Choose a sample from a visible registered survey.");
+        const auto& sample = survey->cloud->samples[request->surveySampleIndex];
+        const auto& registration = survey->registration;
+        const glm::vec3 point(SitePointTo(util::SurveyProjectPoint(registration, sample.xyz)));
+        if (subs_.cameraController) {
+          subs_.cameraController->setSelectionPivotOverride({.center = point, .radius = 1.f, .valid = true});
+          subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
+        }
+        break;
+      }
       default: {
+        std::optional<SurveyDocument> surveyHistory;
+        if (request->command == Command::UndoSurvey || request->command == Command::RedoSurvey) {
+          const auto& history = request->command == Command::UndoSurvey ? session.surveyUndo : session.surveyRedo;
+          if (history.empty()) throw std::runtime_error("No survey edit is available to restore.");
+          surveyHistory = history.top();
+          if (surveyHistory && session.active.survey && !session.active.survey->path.empty())
+            surveyHistory->path = session.active.survey->path;
+        }
         session.stop = std::stop_source{};
         session.preparing = request->command;
         session.affectedSource = request->sourceKey;
         session.pending = std::async(std::launch::async,
-            [document = session.active, input = *request,
+            [document = session.active, input = *request, history = std::move(surveyHistory),
              lods = svc_.config.geometryLodErrorPixels > 0.0f, stop = session.stop.get_token()]() mutable {
-              return PrepareFederation(std::move(document), input, lods, stop);
+              return PrepareFederation(std::move(document), input, lods, stop, std::move(history));
             });
         break;
       }
@@ -1410,6 +1705,23 @@ void RendererFrontend::processIfcFederationUi() {
   ui::IfcSourcesUiState state{.documentGeneration = session.generation,
       .workspacePath = util::pathToUtf8(session.active.path), .busy = session.pending.valid(),
       .diagnostic = session.diagnostic, .diagnosticIsError = session.error};
+  state.survey.canUndo = !session.surveyUndo.empty();
+  state.survey.canRedo = !session.surveyRedo.empty();
+  if (const auto& active = session.active.survey) {
+    auto& survey = state.survey;
+    survey.cloud = active->cloud;
+    survey.registration = active->registration;
+    survey.fit = active->fit;
+    survey.sourceKey = active->sourceKey;
+    survey.registrationPath = util::pathToUtf8(active->path);
+    survey.bindingValid = SurveyBindingValid(session.active, *active);
+    survey.displayedSamples = active->displayedSamples;
+    if (!survey.bindingValid)
+      survey.bindingDiagnostic = "The selected IFC revision, placement or units have changed.";
+    if (const auto picked = pickedSource();
+        picked && session.active.workspace.sources[*picked].key == active->sourceKey && survey.bindingValid)
+      survey.pickedTargetProjectMetres = SitePointFrom(glm::dvec3(selectionNavigationAnchor_.point));
+  }
   state.site = session.active.workspace.site;
   state.siteLayerDiagnostics = session.active.siteLayerDiagnostics;
   refreshSection();

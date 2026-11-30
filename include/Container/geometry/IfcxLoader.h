@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <stop_token>
 #include <string_view>
 
@@ -40,5 +41,10 @@ struct SourceSnapshot {
 [[nodiscard]] Model LoadFromJson(std::string_view jsonText,
                                  float importScale = 1.0f,
                                  std::stop_token stop = {});
+
+// Add native points and their metric triangle proxies to a shared BIM model.
+[[nodiscard]] bool AppendReviewPointCloud(Model&, std::span<const glm::vec3> positions,
+                                         std::span<const glm::vec3> colors,
+                                         uint32_t meshId, std::stop_token stop = {});
 
 }  // namespace container::geometry::ifcx

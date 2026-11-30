@@ -166,6 +166,45 @@ panel or changing viewport detail leaves the measured values in metres.
 Open the ready-to-use 500 m terrain crop and IFC section in the
 [offline Belval example](belval-site-section.md).
 
+### Register measured survey points
+
+Open **View → Survey Registration** and choose the placed IFC model as
+**Target IFC source**. In **Files**, browse or enter a local `.xyz` path.
+Set the input axis order to **Easting, northing, height** or **XYZ with Y up**
+and enter metres per source unit. Use `1` for metres or `0.001` for millimetres.
+**Load XYZ** reads the file. Each data line contains whitespace-separated
+finite `X Y Z` values, with optional integer `R G B` in the range 0 to 255.
+Use a file up to 256 MiB, with at most 2,000,000 samples and 256 bytes per line.
+
+In **Registration**, choose **Add landmark** and enter the original sample's
+zero-based index and its corresponding project XYZ in metres. You can pick
+geometry on the target IFC and use **Use picked IFC point** to fill the
+target. Add at least three non-collinear fit pairs and use **Fit landmarks**.
+Mark independent pairs as **Held-out check** to evaluate alignment at those
+locations. The rigid fit holds the entered unit scale fixed. The alignment
+report shows fit and check RMS separately and gives the signed survey-minus-target
+residual for each pair. [Horn's absolute orientation method](https://people.csail.mit.edu/bkph/papers/Absolute_Orientation.pdf)
+
+To enter a known alignment, expand **Supplied pose**. Translation places the
+first recorded sample in project metres. Rotation applies about the project X,
+Y and Z axes in that order after rebasing and converting the input axes and
+units. Use **Apply supplied pose** to use the entered transform. Any landmark
+pairs entered with that pose provide residuals for review.
+
+The editor rebases around the first sample in double precision. The viewport
+displays up to 100,000 samples. **Point inspector** reads every original
+sample by index and shows its recorded XYZ and, after alignment, its project
+XYZ. **Frame sample** moves the viewport to the inspected location, including
+samples outside the display subset. **Show survey points** controls the
+point cloud's visibility. Use **Undo** and **Redo** for registration edits.
+
+In **Files**, use **Save sidecar** to write the alignment to a `.vsrsurvey`
+file up to 128 KiB. The sidecar records the cloud and IFC paths, their
+fingerprints, the IFC placement, the units, the landmark pairs and the rigid
+transform. Reopen it with the matching IFC source placed in **IFC Sources**.
+If more than one placement matches, choose the intended target before
+opening the sidecar.
+
 ## Export a semantic scene for robotics
 
 `BimRoboticsScene` reads native IFC STEP or IFCX on the CPU and writes a

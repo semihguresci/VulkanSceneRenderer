@@ -193,7 +193,7 @@ container::geometry::Vertex makeVertex(const glm::vec3 &position,
 }
 
 std::pair<glm::vec3, float>
-computeBounds(const std::vector<glm::vec3> &points, std::stop_token stop) {
+computeBounds(std::span<const glm::vec3> points, std::stop_token stop) {
   if (points.empty()) {
     return {glm::vec3(0.0f), 0.0f};
   }
@@ -1215,10 +1215,11 @@ void appendQuad(Model &model, const glm::vec3 &a, const glm::vec3 &b,
   appendTriangle(model, a, c, d, color);
 }
 
-void appendNativePointRange(Model &model, const PointCloud &cloud,
+void appendNativePointRange(Model &model, std::span<const glm::vec3> positions,
+                            std::span<const glm::vec3> colors,
                             uint32_t meshId, const glm::vec3 &boundsCenter,
                             float boundsRadius, std::stop_token stop) {
-  if (cloud.positions.empty()) {
+  if (positions.empty()) {
     return;
   }
 
@@ -1227,13 +1228,13 @@ void appendNativePointRange(Model &model, const PointCloud &cloud,
   range.firstIndex = static_cast<uint32_t>(model.indices.size());
   range.boundsCenter = boundsCenter;
   range.boundsRadius = boundsRadius;
-  for (size_t i = 0; i < cloud.positions.size(); ++i) {
+  for (size_t i = 0; i < positions.size(); ++i) {
     if ((i % 1024u) == 0u)
       container::util::checkModelImportCancellation(stop);
     const glm::vec3 color =
-        i < cloud.colors.size() ? cloud.colors[i] : glm::vec3(1.0f);
+        i < colors.size() ? colors[i] : glm::vec3(1.0f);
     const uint32_t vertexIndex = static_cast<uint32_t>(model.vertices.size());
-    model.vertices.push_back(makeVertex(cloud.positions[i],
+    model.vertices.push_back(makeVertex(positions[i],
                                         glm::vec3(0.0f, 1.0f, 0.0f),
                                         glm::vec3(1.0f, 0.0f, 0.0f), color));
     model.indices.push_back(vertexIndex);
@@ -1916,27 +1917,27 @@ PointCloud readPcdBase64(const Json &value, std::stop_token stop) {
   return {};
 }
 
-bool appendPointCloud(Model &model, const PointCloud &cloud, uint32_t meshId,
-                      std::stop_token stop) {
-  if (cloud.positions.empty()) {
+bool appendPointCloud(Model &model, std::span<const glm::vec3> positions,
+                      std::span<const glm::vec3> colors, uint32_t meshId, std::stop_token stop) {
+  if (positions.empty()) {
     return false;
   }
 
   dotbim::MeshRange range{};
   range.meshId = meshId;
   range.firstIndex = static_cast<uint32_t>(model.indices.size());
-  const auto [center, radius] = computeBounds(cloud.positions, stop);
+  const auto [center, radius] = computeBounds(positions, stop);
   const float pointRadius =
       radius > 0.0f ? std::clamp(radius * 0.012f, 0.006f, 0.04f) : 0.02f;
   range.boundsCenter = center;
   range.boundsRadius = radius + pointRadius;
 
-  for (size_t i = 0; i < cloud.positions.size(); ++i) {
+  for (size_t i = 0; i < positions.size(); ++i) {
     if ((i % 1024u) == 0u)
       container::util::checkModelImportCancellation(stop);
     const glm::vec3 color =
-        i < cloud.colors.size() ? cloud.colors[i] : glm::vec3(1.0f);
-    const glm::vec3 p = cloud.positions[i];
+        i < colors.size() ? colors[i] : glm::vec3(1.0f);
+    const glm::vec3 p = positions[i];
     const glm::vec3 xp = p + glm::vec3(pointRadius, 0.0f, 0.0f);
     const glm::vec3 xn = p - glm::vec3(pointRadius, 0.0f, 0.0f);
     const glm::vec3 yp = p + glm::vec3(0.0f, pointRadius, 0.0f);
@@ -1960,7 +1961,7 @@ bool appendPointCloud(Model &model, const PointCloud &cloud, uint32_t meshId,
     return false;
   }
   model.meshRanges.push_back(range);
-  appendNativePointRange(model, cloud, meshId, center, radius, stop);
+  appendNativePointRange(model, positions, colors, meshId, center, radius, stop);
   return true;
 }
 
@@ -2434,7 +2435,7 @@ void traverseNode(SceneBuilder &builder, const std::string &path,
         const uint32_t meshId = builder.nextMeshId++;
         const PointCloud cloud = readPointsArray(
             node.attributes.at("points::array"), "points[" + logicalPath + "]", builder.stop);
-        if (appendPointCloud(builder.model, cloud, meshId, builder.stop)) {
+        if (appendPointCloud(builder.model, cloud.positions, cloud.colors, meshId, builder.stop)) {
           builder.geometryCache.emplace(key, meshId);
         }
       }
@@ -2448,7 +2449,7 @@ void traverseNode(SceneBuilder &builder, const std::string &path,
         const PointCloud cloud =
             readPointsBase64(node.attributes.at("points::base64"),
                              "points-base64[" + logicalPath + "]", builder.stop);
-        if (appendPointCloud(builder.model, cloud, meshId, builder.stop)) {
+        if (appendPointCloud(builder.model, cloud.positions, cloud.colors, meshId, builder.stop)) {
           builder.geometryCache.emplace(key, meshId);
         }
       }
@@ -2460,7 +2461,7 @@ void traverseNode(SceneBuilder &builder, const std::string &path,
         const uint32_t meshId = builder.nextMeshId++;
         const PointCloud cloud =
             readPcdBase64(node.attributes.at("pcd::base64"), builder.stop);
-        if (appendPointCloud(builder.model, cloud, meshId, builder.stop)) {
+        if (appendPointCloud(builder.model, cloud.positions, cloud.colors, meshId, builder.stop)) {
           builder.geometryCache.emplace(key, meshId);
         }
       }
@@ -2767,6 +2768,16 @@ Model loadFromRoot(const Json &root, float importScale,
 }
 
 } // namespace
+
+bool AppendReviewPointCloud(Model& model, std::span<const glm::vec3> positions,
+                            std::span<const glm::vec3> colors, uint32_t meshId, std::stop_token stop) {
+  // Each point contributes at most 24 proxy vertices and one native vertex.
+  const size_t limit = std::numeric_limits<uint32_t>::max();
+  if (model.vertices.size() > limit || model.indices.size() > limit ||
+      positions.size() > (limit - std::max(model.vertices.size(), model.indices.size())) / 25)
+    throw std::runtime_error("The survey point preview exceeds the BIM mesh index range.");
+  return appendPointCloud(model, positions, colors, meshId, stop);
+}
 
 struct SourceSnapshotData {
   Json root;

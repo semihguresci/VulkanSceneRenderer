@@ -56,6 +56,7 @@
 #include "Container/utility/BimElementSearchCache.h"
 #include "Container/utility/BimRelationshipBrowserCache.h"
 #include "Container/utility/ContentFingerprint.h"
+#include "Container/utility/SurveyRegistration.h"
 #include "Container/utility/ReviewProject.h"
 #include "Container/utility/GuiDebugState.h"
 #include "Container/utility/RendererDiagnosticsLogs.h"
@@ -820,7 +821,9 @@ enum class IfcSourcesCommand {
   Add, Rename, SetVisibility, Reload, ApplyPlacement, Open, Save, Cancel, Close,
   SetSiteFrame, AddSiteLayer, RemoveSiteLayer, SaveSiteCheck, RemoveSiteCheck,
   SetTerrainWindow, SetTerrainVisibility, ExportTerrainSamples, SetSiteSection, LocateSiteSection,
-  SetSiteMapLayer, MoveSiteMapLayer, LocateSiteMap
+  SetSiteMapLayer, MoveSiteMapLayer, LocateSiteMap,
+  ImportSurvey, OpenSurvey, SaveSurvey, FitSurvey, SetSurveyPose, SetSurveyVisibility,
+  LocateSurveySample, UndoSurvey, RedoSurvey, RemoveSurvey
 };
 
 struct IfcSiteMapLocate {
@@ -852,6 +855,10 @@ struct IfcSourcesRequest {
   std::optional<util::SiteMapLayerSettings> siteMapLayer;
   int siteMapMove{};
   std::optional<IfcSiteMapLocate> siteMapLocate;
+  util::SurveyProfile surveyProfile;
+  std::vector<util::SurveyLandmark> surveyLandmarks;
+  std::optional<util::SiteMatrix> surveyTransform;
+  uint32_t surveySampleIndex{};
 };
 
 struct IfcSourcesUiRow {
@@ -931,6 +938,16 @@ struct IfcSiteMapUiState {
   std::optional<IfcSiteMapPickUi> pick;
 };
 
+struct IfcSurveyUiState {
+  std::shared_ptr<const util::SurveyCloud> cloud;
+  std::optional<util::SurveyRegistration> registration;
+  std::optional<util::SurveyFit> fit;
+  std::string sourceKey, registrationPath, bindingDiagnostic;
+  bool bindingValid{}, canUndo{}, canRedo{};
+  size_t displayedSamples{};
+  std::optional<util::SitePoint> pickedTargetProjectMetres;
+};
+
 struct IfcSourcesUiState {
   std::vector<IfcSourcesUiRow> rows;
   uint64_t documentGeneration{};
@@ -948,6 +965,7 @@ struct IfcSourcesUiState {
   std::optional<IfcSiteSectionProbeUi> siteSectionProbe;
   std::optional<util::SitePoint> siteSectionPickedProjectMetres;
   IfcSiteMapUiState siteMap;
+  IfcSurveyUiState survey;
 };
 
 enum class BimFloorPlanElevationMode : uint32_t {
@@ -1589,6 +1607,7 @@ public:
   void drawComponentAlignmentOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const;
   void drawIfcSiteSectionOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const;
   void drawIfcSiteMapOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const;
+  void drawSurveyRegistrationOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const;
   void setExplodedAssemblyUiState(ExplodedAssemblyUiState state);
   [[nodiscard]] std::optional<ExplodedAssemblyRequest> consumeExplodedAssemblyRequest() {
     return std::exchange(explodedAssemblyRequest_, std::nullopt);
@@ -2249,6 +2268,8 @@ private:
   void drawIfcSources(const GuiPanelBounds &workArea);
   void openIfcSiteMap();
   void drawIfcSiteMap(const GuiPanelBounds &workArea);
+  void openSurveyRegistration();
+  void drawSurveyRegistration(const GuiPanelBounds &workArea);
   void selectIfcSource(const IfcSourcesUiRow &source);
   void queueIfcSourcesRequest(IfcSourcesRequest request);
   void drawIfcSiteFrame();
@@ -2764,6 +2785,9 @@ private:
   struct IfcSiteMapPanelState;
   std::shared_ptr<IfcSiteMapPanelState> ifcSiteMapPanel_;
   bool ifcSiteMapVisible_{};
+  struct SurveyRegistrationPanelState;
+  std::shared_ptr<SurveyRegistrationPanelState> surveyRegistrationPanel_;
+  bool surveyRegistrationVisible_{};
   struct IfcTerrainLayerDraft {
     std::string key;
     std::optional<util::SiteTerrainSettings> applied;

@@ -753,6 +753,12 @@ viewport. A terrain pick in the viewport locates the corresponding point on the
 map. Use the layer stack to control visibility, opacity and draw order.
 [Register and inspect site overlays](ifc-import.md#open-the-linked-site-map)
 
+Open **View → Survey Registration** to register measured XYZ samples to a
+placed IFC source. Supply a pose or fit landmark pairs, review held-out
+checks, and use **Point inspector** to read original samples and frame them
+in the viewport. Save the alignment as a `.vsrsurvey` sidecar.
+[Register measured survey points](ifc-import.md#register-measured-survey-points)
+
 Use **View → IFC Sources → Site frame → Site section** to create an A–B line
 across a registered terrain crop and IFC geometry. Click the profile to locate a
 station in the viewport or select an IFC occurrence. Save the workspace to keep

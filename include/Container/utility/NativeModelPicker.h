@@ -12,7 +12,9 @@ namespace container::ui {
 
 enum class NativeModelPickerMode { OpenModel, SelectFolder };
 enum class NativeReviewProjectPickerMode { Open, Save };
+enum class NativeSurveyRegistrationPickerMode { Open, Save };
 inline constexpr char kReviewProjectExtension[] = ".vsrproject";
+inline constexpr char kSurveyRegistrationExtension[] = ".vsrsurvey";
 
 // Opens a modal system dialog on the window thread. Cancellation returns no
 // path. Platform and filesystem failures are reported as exceptions.
@@ -50,6 +52,12 @@ PickNativeTerrainPath(GLFWwindow* owner);
 
 [[nodiscard]] std::optional<std::filesystem::path>
 PickNativeSiteMapPath(GLFWwindow* owner);
+
+[[nodiscard]] std::optional<std::filesystem::path>
+PickNativeSurveyXyzPath(GLFWwindow* owner);
+
+[[nodiscard]] std::optional<std::filesystem::path>
+PickNativeSurveyRegistrationPath(GLFWwindow* owner, NativeSurveyRegistrationPickerMode mode);
 
 // Checks the extension against the loader capabilities of the current build.
 [[nodiscard]] bool IsSupportedModelFile(const std::filesystem::path& path);
