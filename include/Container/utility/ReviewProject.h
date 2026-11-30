@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Container/utility/ContentFingerprint.h"
+#include "Container/utility/InspectionCharacteristics.h"
 
 #include <array>
 #include <cstddef>
@@ -160,6 +161,7 @@ struct ReviewProject {
   std::optional<ReviewProjectSelection> selection;
   std::vector<std::filesystem::path> annotationPaths;
   std::vector<ReviewMeasurement> measurements;
+  std::vector<InspectionCharacteristic> inspectionChecks;
 };
 
 enum class ReviewProjectSourceStatus { Identical, Missing, Changed, Unreadable };
@@ -195,5 +197,8 @@ void SaveReviewProject(const std::filesystem::path &path, const ReviewProject &p
 [[nodiscard]] std::string_view ReviewMeasurementStatusLabel(ReviewMeasurementStatus status);
 [[nodiscard]] std::string ExportReviewMeasurementsCsv(std::span<const ReviewMeasurement> measurements);
 void SaveReviewMeasurementsCsv(const std::filesystem::path &path, const ReviewProject &project);
+[[nodiscard]] std::string ExportReviewInspectionCsv(const ReviewProject &project);
+void SaveReviewInspectionCsv(const std::filesystem::path &path, const ReviewProject &project,
+                             const std::filesystem::path &projectPath = {}, bool replaceExisting = true);
 
 }  // namespace container::util

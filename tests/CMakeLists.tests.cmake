@@ -560,6 +560,11 @@ add_custom_test(review_project_tests
     VulkanSceneRenderer_review_project)
 set_tests_properties(review_project_tests PROPERTIES LABELS "cpu;editor;project")
 
+add_custom_test(inspection_characteristics_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/inspection_characteristics_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_review_project)
+set_tests_properties(inspection_characteristics_tests PROPERTIES LABELS "cpu;editor;project")
+
 add_custom_test(review_project_recovery_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/review_project_recovery_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_review_project)

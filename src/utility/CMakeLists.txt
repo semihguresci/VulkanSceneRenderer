@@ -149,6 +149,7 @@ add_library(VulkanSceneRenderer_ui
     BimElementSearchCache.cpp
     DisplayGradePreset.cpp
     GuiManager.cpp
+    GuiManagerInspection.cpp
     GuiManagerModelBrowser.cpp
     GuiManagerRendererDiagnosticsLogs.cpp
     GltfXmpInspector.cpp

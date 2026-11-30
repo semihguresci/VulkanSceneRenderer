@@ -272,6 +272,18 @@ python tests/validation/thickness_measurement_windows_runtime_regression.py `
   --build-dir $measurementBuild --output-dir out/measurement-review/thickness
 ```
 
+The inspection sheet check covers the 20 mm bore tolerance boundaries,
+including 20.104 mm, which displays as 20.10 mm at two decimal places. The
+Windows replay attaches actual IFC and glTF picks and externally registered
+survey observations, compares the exported CSV with the saved rules, and
+reopens the project after removing the IFC source.
+
+```powershell
+ctest --test-dir $measurementBuild -R '^(inspection_characteristics_tests|review_project_tests)$' --output-on-failure
+python tests/validation/inspection_sheet_windows_runtime_regression.py `
+  --build-dir $measurementBuild --output-dir out/measurement-review/inspection
+```
+
 Run the project check from the Visual Studio developer shell used for the Ninja
 Release build. It saves geometry-bound IFC and glTF rulers, moves the project,
 relinks a byte-identical IFC, and interrupts a hidden test editor just before

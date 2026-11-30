@@ -19,6 +19,7 @@ target_link_libraries(VulkanSceneRenderer_render_setup PUBLIC VulkanSceneRendere
     PRIVATE nlohmann_json::nlohmann_json)
 
 add_library(VulkanSceneRenderer_review_project
+    utility/InspectionCharacteristics.cpp
     utility/ReviewProject.cpp
     utility/ReviewProjectRecovery.cpp)
 target_compile_features(VulkanSceneRenderer_review_project PUBLIC cxx_std_23)

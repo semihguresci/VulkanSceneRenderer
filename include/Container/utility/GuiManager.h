@@ -317,6 +317,31 @@ struct ReviewProjectRequest {
   std::string sourceKey;
 };
 
+enum class ReviewInspectionCommand { AddCharacteristic, AttachMeasurement, AttachSurvey, ExportCsv, RemoveCharacteristic };
+
+struct ReviewInspectionRequest {
+  ReviewInspectionCommand command{ReviewInspectionCommand::AddCharacteristic};
+  util::InspectionCharacteristic characteristic;
+  uint32_t characteristicId{};
+  std::optional<uint32_t> measurementId;
+  std::string path;
+  bool replaceExisting{};
+};
+
+struct ReviewInspectionRow {
+  util::InspectionCharacteristic characteristic;
+  util::InspectionEvaluation evaluation;
+};
+
+struct ReviewInspectionUiState {
+  uint64_t documentGeneration{};
+  std::vector<ReviewInspectionRow> rows;
+  std::optional<uint32_t> focusId;
+  std::string statusMessage;
+  bool statusIsError{};
+  bool busy{};
+};
+
 enum class ReviewProjectSourceStatus { Ready, Missing, Changed, Unsupported, Failed, Pending };
 
 struct ReviewProjectSourceRow {
@@ -1089,6 +1114,13 @@ public:
   [[nodiscard]] std::optional<ReviewProjectRequest> consumeReviewProjectRequest() {
     return std::exchange(reviewProjectRequest_, std::nullopt);
   }
+  void setReviewInspectionUiState(ReviewInspectionUiState state);
+  [[nodiscard]] std::optional<ReviewInspectionRequest> consumeReviewInspectionRequest() {
+    return std::exchange(reviewInspectionRequest_, std::nullopt);
+  }
+  [[nodiscard]] bool reviewInspectionSheetVisible() const { return reviewInspectionVisible_; }
+  void openReviewInspectionSheet(std::optional<uint32_t> measurementId = {});
+  void drawReviewInspectionSheet(const GuiPanelBounds &workArea);
   void setReviewRecoveryUiState(ReviewRecoveryUiState state);
   [[nodiscard]] std::optional<ReviewRecoveryRequest> consumeReviewRecoveryRequest() {
     return std::exchange(reviewRecoveryRequest_, std::nullopt);
@@ -1254,6 +1286,7 @@ public:
   void resetMeasurements(bool keepAnnotations = false);
   [[nodiscard]] std::vector<container::util::ReviewMeasurement> measurementAnnotations() const;
   [[nodiscard]] const container::util::ReviewMeasurement* measurementAnnotation(uint32_t id) const;
+  void reserveMeasurementAnnotationIdsThrough(uint32_t largest);
   bool appendMeasurementAnnotation(container::util::ReviewMeasurement record,
                                   std::optional<uint32_t> replaceId = {});
   void restoreMeasurementAnnotations(std::span<const container::util::ReviewMeasurement> records);
@@ -1761,6 +1794,17 @@ private:
   std::optional<std::string> linkedSceneSaveRequest_{};
   ReviewProjectUiState reviewProjectUiState_{};
   std::optional<ReviewProjectRequest> reviewProjectRequest_{};
+  ReviewInspectionUiState reviewInspectionUiState_;
+  std::optional<ReviewInspectionRequest> reviewInspectionRequest_;
+  util::InspectionCharacteristic reviewInspectionDraft_;
+  std::optional<uint32_t> selectedInspectionCharacteristicId_, inspectionMeasurementChoice_;
+  bool reviewInspectionVisible_{}, reviewInspectionFocus_{}, reviewInspectionShowDraft_{}, reviewInspectionFocusDraft_{};
+  bool reviewInspectionAdding_{};
+  std::optional<ReviewInspectionCommand> reviewInspectionFileAction_;
+  std::optional<uint32_t> reviewInspectionFileCharacteristic_;
+  std::optional<uint32_t> reviewInspectionRemoveId_;
+  bool reviewInspectionFileRequested_{}, reviewInspectionReplaceExisting_{};
+  std::string reviewInspectionPathInput_, reviewInspectionPathError_;
   std::optional<ReviewProjectCommand> reviewProjectFileDialog_{};
   bool reviewProjectFileDialogRequested_{};
   std::string reviewProjectFilePathInput_, reviewProjectFileError_;
@@ -1838,7 +1882,7 @@ private:
   void clearMeasurementDraft();
   void editSavedMeasurement(size_t index);
   void drawMeasurementAnnotations();
-  void saveMeasurementAnnotation(container::util::ReviewMeasurement record,
+  bool saveMeasurementAnnotation(container::util::ReviewMeasurement record,
                                  std::optional<size_t> replacement = std::nullopt);
   void rememberMeasurementAnnotationEdit();
   void stepMeasurementAnnotationHistory(bool redo);
@@ -1991,6 +2035,11 @@ private:
   void openReviewProjectSources();
   void drawReviewProjectSources(const GuiPanelBounds &workArea);
   void drawReviewProjectRelinkDialog();
+  void drawReviewInspectionRuleDraft();
+  void drawReviewInspectionDetails(const ReviewInspectionRow &row);
+  void openReviewInspectionFileDialog(ReviewInspectionCommand command, std::optional<uint32_t> id = {});
+  void drawReviewInspectionFileDialog();
+  void drawReviewInspectionMeasurementChoice(const char *id, std::optional<uint32_t> &measurementId, bool allowNone);
   void openReviewRecoveryCenter(bool refresh = false);
   void drawReviewRecoveryCenter(const GuiPanelBounds &workArea);
 
@@ -2351,7 +2400,7 @@ private:
   std::vector<SavedMeasurement> savedMeasurements_{};
   std::vector<std::vector<SavedMeasurement>> measurementAnnotationUndo_, measurementAnnotationRedo_;
   uint64_t measurementAnnotationRevision_{};
-  uint32_t nextMeasurementId_{1};
+  uint64_t nextMeasurementId_{1}, reservedMeasurementIdFloor_{1};
   std::optional<size_t> selectedMeasurement_{};
   std::optional<uint32_t> measurementAnnotationNameId_{};
   std::string measurementAnnotationNameInput_, measurementCsvPath_{"measurements.csv"};

@@ -6814,18 +6814,17 @@ bool GuiManager::finishMeasurement() {
     return false;
 
   if (mode == MeasurementMode::Thickness) {
-    auto record = std::move(*measurementThicknessPreview_->annotation);
+    auto record = *measurementThicknessPreview_->annotation;
     if (measurementEditingIndex_) {
       const auto &saved = savedMeasurements_[*measurementEditingIndex_].record;
       record.id = saved.id;
       record.name = saved.name;
       record.visible = saved.visible;
-    } else if (record.name.empty()) {
-      record.name = "Local thickness " + std::to_string(nextMeasurementId_);
     }
     record.displayUnit = static_cast<ReviewMeasurementDisplayUnit>(
         measurementEditingIndex_ ? measurementEditDisplayUnit_ : measurementDisplayUnit_);
-    saveMeasurementAnnotation(std::move(record), measurementEditingIndex_);
+    if (!saveMeasurementAnnotation(std::move(record), measurementEditingIndex_))
+      return false;
     clearMeasurementDraft();
     return true;
   }
@@ -6854,8 +6853,6 @@ bool GuiManager::finishMeasurement() {
           .planarityMaximum = fit.planarityMaximum, .radialTolerance = fit.radialTolerance,
           .planarityTolerance = fit.planarityTolerance, .coverageDegrees = fit.coverageDegrees,
           .sampleCount = static_cast<uint32_t>(fit.sampleCount)};
-      if (!measurementEditingIndex_)
-        record.name = "Fitted circle " + std::to_string(nextMeasurementId_);
     } else {
       const auto path = measureDraftPath(factor);
       if (!path) {
@@ -6879,7 +6876,8 @@ bool GuiManager::finishMeasurement() {
   for (const auto &anchor : measurementPoints_)
     record.anchors.push_back(AnnotationAnchor(anchor.point, anchor.fromGeometry, anchor.status));
   record.status = AnnotationAnchorStatus(record.anchors);
-  saveMeasurementAnnotation(std::move(record), measurementEditingIndex_);
+  if (!saveMeasurementAnnotation(std::move(record), measurementEditingIndex_))
+    return false;
   clearMeasurementDraft();
   return true;
 }
@@ -6902,11 +6900,19 @@ bool GuiManager::appendMeasurementAnnotation(ReviewMeasurement record, std::opti
     record.visible = entry->record.visible;
     record.displayUnit = entry->record.displayUnit;
   }
-  saveMeasurementAnnotation(std::move(record), replacement);
-  return true;
+  return saveMeasurementAnnotation(std::move(record), replacement);
 }
 
-void GuiManager::saveMeasurementAnnotation(ReviewMeasurement record, std::optional<size_t> replacement) {
+void GuiManager::reserveMeasurementAnnotationIdsThrough(uint32_t largest) {
+  reservedMeasurementIdFloor_ = static_cast<uint64_t>(largest) + 1;
+}
+
+bool GuiManager::saveMeasurementAnnotation(ReviewMeasurement record, std::optional<size_t> replacement) {
+  const auto nextId = std::max(nextMeasurementId_, reservedMeasurementIdFloor_);
+  if (!replacement && nextId > std::numeric_limits<uint32_t>::max()) {
+    statusMessage_ = "This review has no available measurement IDs.";
+    return false;
+  }
   rememberMeasurementAnnotationEdit();
   if (replacement) {
     auto &saved = savedMeasurements_[*replacement];
@@ -6914,17 +6920,18 @@ void GuiManager::saveMeasurementAnnotation(ReviewMeasurement record, std::option
     selectedMeasurement_ = replacement;
     statusMessage_ = "Updated " + saved.record.name;
   } else {
-    do {
-      record.id = nextMeasurementId_++;
-    } while (record.id == 0 || std::ranges::any_of(savedMeasurements_, [&](const auto &saved) {
-      return saved.record.id == record.id;
-    }));
-    if (record.name.empty())
-      record.name = "Measurement " + std::to_string(record.id);
+    record.id = static_cast<uint32_t>(nextId);
+    nextMeasurementId_ = nextId + 1;
+    if (record.name.empty()) {
+      const char *prefix = record.kind == ReviewMeasurementKind::Circle ? "Fitted circle "
+          : record.kind == ReviewMeasurementKind::Thickness ? "Local thickness " : "Measurement ";
+      record.name = prefix + std::to_string(record.id);
+    }
     statusMessage_ = "Saved " + record.name;
     savedMeasurements_.push_back({std::move(record), measurementAnnotationRevision_});
     selectedMeasurement_ = savedMeasurements_.size() - 1;
   }
+  return true;
 }
 
 void GuiManager::clearMeasurementDraft() {
@@ -7011,8 +7018,7 @@ void GuiManager::restoreMeasurementAnnotations(std::span<const ReviewMeasurement
   nextMeasurementId_ = 1;
   for (const auto &record : records) {
     savedMeasurements_.push_back({record, measurementAnnotationRevision_});
-    if (record.id < std::numeric_limits<uint32_t>::max())
-      nextMeasurementId_ = std::max(nextMeasurementId_, record.id + 1);
+    nextMeasurementId_ = std::max(nextMeasurementId_, static_cast<uint64_t>(record.id) + 1);
   }
   selectedMeasurement_ = records.empty() ? std::nullopt : std::optional<size_t>{0};
   measurementAnnotationNameId_.reset();
@@ -7302,7 +7308,8 @@ bool GuiManager::savePlanarAreaAnnotation() {
   }
   record.status = AnnotationAnchorStatus(record.anchors);
   const bool editing = measurementEditingIndex_.has_value();
-  saveMeasurementAnnotation(std::move(record), measurementEditingIndex_);
+  if (!saveMeasurementAnnotation(std::move(record), measurementEditingIndex_))
+    return false;
   clearMeasurementDraft();
   if (!editing) {
     // Keep the chosen projection, ready for the next outline.
@@ -8450,6 +8457,8 @@ void GuiManager::drawMeasurementAnnotations() {
       record.displayUnit = angle ? (displayUnit == 0 ? ReviewMeasurementDisplayUnit::Degrees : ReviewMeasurementDisplayUnit::Radians)
                                  : static_cast<ReviewMeasurementDisplayUnit>(displayUnit);
     }
+    if (ImGui::SmallButton("Check tolerance…"))
+      openReviewInspectionSheet(record.id);
     ImGui::BeginDisabled(!measurementPoints_.empty() || ((meshQuantity || record.circle || record.thickness) && hasPlanarAreaDraft()));
     if (record.thickness) {
       if (ImGui::SmallButton("Repeat probe"))
@@ -10347,6 +10356,8 @@ void GuiManager::drawSceneControls(
         measurementsVisible_ = !measurementsVisible_;
         measurementsFocusRequested_ = measurementsVisible_;
       }
+      if (ImGui::MenuItem("Inspection sheet"))
+        openReviewInspectionSheet();
       ImGui::Separator();
       if (ImGui::MenuItem("Focus viewport", "F4")) focusViewport = true;
       if (ImGui::MenuItem("Folder Assets", nullptr, modelFolderVisible_)) modelFolderVisible_ = !modelFolderVisible_;
