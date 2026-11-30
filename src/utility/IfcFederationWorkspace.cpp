@@ -25,6 +25,7 @@ using namespace std::string_view_literals;
 constexpr auto kFormat = "VulkanSceneRendererIfcFederation"sv;
 constexpr uint32_t kFederationVersion = 1;
 constexpr uint32_t kSiteVersion = 2;
+constexpr uint32_t kTerrainVersion = 3;
 constexpr size_t kMaxWorkspaceBytes = 2 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxKeyBytes = 128;
@@ -35,6 +36,7 @@ constexpr std::array kUnitEvidence{"unknown"sv, "ifc"sv, "manual"sv};
 constexpr std::array kCoordinateEvidence{"unknown"sv, "sharedEngineering"sv, "ifcMapConversion"sv, "manual"sv};
 constexpr std::array kSiteLayerKinds{"terrain"sv, "imagery"sv, "survey"sv};
 constexpr std::array kSiteAxisOrders{"eastingNorthingHeight"sv, "northingEastingHeight"sv};
+constexpr std::array kTerrainRoles{"ground"sv, "surface"sv};
 
 [[noreturn]] void Invalid(std::string_view reason) {
   throw std::invalid_argument("IFC federation workspace: " + std::string(reason));
@@ -145,6 +147,12 @@ template <typename T>
   return value.get<double>();
 }
 
+[[nodiscard]] uint32_t ReadRasterIndex(const Json& value) {
+  if (!value.is_number_unsigned() || value.get<uint64_t>() > UINT32_MAX)
+    Invalid("invalid terrain raster dimension or index");
+  return value.get<uint32_t>();
+}
+
 [[nodiscard]] std::optional<double> ReadScale(const Json& value) {
   return value.is_null() ? std::nullopt : std::optional{ReadNumber(value)};
 }
@@ -231,17 +239,50 @@ template <size_t Count>
           .ifcSourceId = value.at("ifcSourceId").get<std::string>()};
 }
 
-[[nodiscard]] Json WriteSite(const SiteWorkspace& site, const fs::path& directory) {
+[[nodiscard]] Json WriteTerrain(const SiteTerrainSettings& terrain) {
+  const auto& window = terrain.window;
+  const auto& raster = *terrain.raster;
+  return {{"role", EnumName(terrain.role, kTerrainRoles)},
+      {"window", {window.x, window.y, window.width, window.height}},
+      {"visible", terrain.visible}, {"metresPerElevationUnit", *terrain.metresPerElevationUnit},
+      {"raster", {{"width", raster.width}, {"height", raster.height},
+          {"tileWidth", raster.tileWidth}, {"tileHeight", raster.tileHeight},
+          {"projectedFromSample", raster.projectedFromSample}, {"pixelIsPoint", raster.pixelIsPoint},
+          {"hasNoData", raster.hasNoData}, {"noData", WriteOptional(raster.noData)}}}};
+}
+
+[[nodiscard]] SiteTerrainSettings ReadTerrain(const Json& value) {
+  Fields(value, 5);
+  const auto& window = value.at("window");
+  if (!window.is_array() || window.size() != 4) Invalid("terrain window needs four indices");
+  const auto& raster = value.at("raster");
+  Fields(raster, 8);
+  return {.role = ReadEnum<SiteTerrainRole>(value.at("role"), kTerrainRoles),
+      .window = {ReadRasterIndex(window[0]), ReadRasterIndex(window[1]),
+                 ReadRasterIndex(window[2]), ReadRasterIndex(window[3])},
+      .visible = value.at("visible").get<bool>(),
+      .metresPerElevationUnit = ReadNumber(value.at("metresPerElevationUnit")),
+      .raster = SiteTerrainRasterMetadata{
+          .width = ReadRasterIndex(raster.at("width")), .height = ReadRasterIndex(raster.at("height")),
+          .tileWidth = ReadRasterIndex(raster.at("tileWidth")), .tileHeight = ReadRasterIndex(raster.at("tileHeight")),
+          .projectedFromSample = ReadNumbers<6>(raster.at("projectedFromSample")),
+          .pixelIsPoint = raster.at("pixelIsPoint").get<bool>(),
+          .hasNoData = raster.at("hasNoData").get<bool>(), .noData = ReadScale(raster.at("noData"))}};
+}
+
+[[nodiscard]] Json WriteSite(const SiteWorkspace& site, const fs::path& directory, bool includeTerrain) {
   auto layers = Json::array();
   for (const auto& layer : site.layers) {
     Json conversion = nullptr;
     if (layer.heightConversion)
       conversion = {{"offsetMetres", layer.heightConversion->offsetMetres}, {"method", layer.heightConversion->method}};
-    layers.push_back({{"key", layer.key}, {"name", layer.name}, {"kind", EnumName(layer.kind, kSiteLayerKinds)},
+    Json encoded{{"key", layer.key}, {"name", layer.name}, {"kind", EnumName(layer.kind, kSiteLayerKinds)},
         {"path", StorePath(layer.path, directory)}, {"fingerprint", WriteFingerprint(layer.fingerprint)},
         {"horizontalReference", layer.horizontalReference}, {"verticalReference", layer.verticalReference},
         {"axisOrder", EnumName(layer.axisOrder, kSiteAxisOrders)}, {"metresPerUnit", layer.metresPerUnit},
-        {"heightConversion", std::move(conversion)}, {"projectFromSource", layer.projectFromSource}});
+        {"heightConversion", std::move(conversion)}, {"projectFromSource", layer.projectFromSource}};
+    if (includeTerrain) encoded["terrain"] = layer.terrain ? WriteTerrain(*layer.terrain) : Json(nullptr);
+    layers.push_back(std::move(encoded));
   }
   auto checks = Json::array();
   for (const auto& check : site.checks) {
@@ -258,7 +299,7 @@ template <size_t Count>
           {"layers", std::move(layers)}, {"checks", std::move(checks)}};
 }
 
-[[nodiscard]] SiteWorkspace ReadSite(const Json& value, const fs::path& directory) {
+[[nodiscard]] SiteWorkspace ReadSite(const Json& value, const fs::path& directory, bool includeTerrain) {
   Fields(value, 3);
   const auto& frame = value.at("frame");
   Fields(frame, 4);
@@ -275,7 +316,7 @@ template <size_t Count>
     Invalid("invalid site layer or control check list");
   site.layers.reserve(layers.size());
   for (const auto& entry : layers) {
-    Fields(entry, 11);
+    Fields(entry, includeTerrain ? 12 : 11);
     SiteLayer layer{
         .key = entry.at("key").get<std::string>(),
         .name = entry.at("name").get<std::string>(),
@@ -294,6 +335,8 @@ template <size_t Count>
       layer.heightConversion = SiteVerticalConversion{ReadNumber(conversion.at("offsetMetres")),
           conversion.at("method").get<std::string>()};
     }
+    if (includeTerrain && !entry.at("terrain").is_null())
+      layer.terrain = ReadTerrain(entry.at("terrain"));
     site.layers.push_back(std::move(layer));
   }
   site.checks.reserve(checks.size());
@@ -419,9 +462,9 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
         !version.is_number_unsigned())
       Invalid("unsupported format or version");
     const auto edition = version.get<uint64_t>();
-    if (edition != kFederationVersion && edition != kSiteVersion)
+    if (edition != kFederationVersion && edition != kSiteVersion && edition != kTerrainVersion)
       Invalid("unsupported format or version");
-    const bool hasSiteReferences = edition == kSiteVersion;
+    const bool hasSiteReferences = edition >= kSiteVersion;
     Fields(root, hasSiteReferences ? 6 : 5);
     const auto& sources = root.at("sources");
     if (!sources.is_array() || sources.size() > kMaxIfcFederationSources)
@@ -433,7 +476,7 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
     const auto& selection = root.at("selection");
     if (!selection.is_null()) workspace.selection = ReadSelection(selection);
     if (hasSiteReferences && !root.at("site").is_null())
-      workspace.site = ReadSite(root.at("site"), file.parent_path());
+      workspace.site = ReadSite(root.at("site"), file.parent_path(), edition == kTerrainVersion);
     ValidateIfcFederationWorkspace(workspace);
     return workspace;
   } catch (const Json::exception&) {
@@ -448,15 +491,18 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
   const bool includeSiteReferences = workspace.site || std::ranges::any_of(workspace.sources, [](const auto& source) {
     return !source.horizontalReference.empty() || !source.verticalReference.empty() || source.mapMetresPerUnit.has_value();
   });
+  const bool includeTerrain = workspace.site && std::ranges::any_of(workspace.site->layers,
+      [](const auto& layer) { return layer.terrain.has_value(); });
   auto sources = Json::array();
   for (const auto& source : workspace.sources)
     sources.push_back(WriteSource(source, file.parent_path(), includeSiteReferences));
-  Json root{{"format", kFormat}, {"version", includeSiteReferences ? kSiteVersion : kFederationVersion},
+  const auto version = includeTerrain ? kTerrainVersion : includeSiteReferences ? kSiteVersion : kFederationVersion;
+  Json root{{"format", kFormat}, {"version", version},
                   {"key", workspace.key},
                   {"sources", std::move(sources)},
                   {"selection", workspace.selection ? WriteSelection(*workspace.selection) : Json(nullptr)}};
   if (includeSiteReferences)
-    root["site"] = workspace.site ? WriteSite(*workspace.site, file.parent_path()) : Json(nullptr);
+    root["site"] = workspace.site ? WriteSite(*workspace.site, file.parent_path(), includeTerrain) : Json(nullptr);
   const auto bytes = root.dump(2) + '\n';
   if (bytes.size() > kMaxWorkspaceBytes) Invalid("the workspace file exceeds the 2 MiB limit");
   writeFileAtomically(file, bytes);

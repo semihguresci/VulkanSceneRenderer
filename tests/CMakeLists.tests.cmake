@@ -3163,6 +3163,19 @@ add_custom_test(ifc_federation_tests
 target_compile_definitions(ifc_federation_tests PRIVATE CONTAINER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 set_tests_properties(ifc_federation_tests PROPERTIES LABELS "cpu;bim")
 
+add_custom_test(geotiff_elevation_tests
+    ${TEST_GEOMETRY_DIR}/geotiff_elevation_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_terrain_io
+)
+target_compile_definitions(geotiff_elevation_tests PRIVATE CONTAINER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+set_tests_properties(geotiff_elevation_tests PROPERTIES LABELS "cpu;terrain")
+
+add_custom_test(terrain_surface_tests
+    ${TEST_GEOMETRY_DIR}/terrain_surface_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_geometry
+)
+set_tests_properties(terrain_surface_tests PROPERTIES LABELS "cpu;terrain")
+
 if(Python3_Interpreter_FOUND)
     add_test(NAME bim_ids_cli_regression
         COMMAND "${Python3_EXECUTABLE}" "${TESTS_DIR}/validation/bim_ids_cli_regression.py"

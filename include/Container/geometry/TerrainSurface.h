@@ -1,0 +1,59 @@
+#pragma once
+
+#include "Container/geometry/GeometryLod.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <stop_token>
+#include <vector>
+
+#include <glm/mat4x4.hpp>
+#include <glm/vec3.hpp>
+
+namespace container::geometry {
+
+inline constexpr std::size_t kMaxTerrainGridSamples = 1'048'576;
+
+struct TerrainGridView {
+  uint32_t width{}, height{};
+  // (easting origin, easting per column, easting per row, northing origin,
+  // northing per column, northing per row). Integer crop-local coordinates
+  // address sample centres, independent of the raster's storage tiles.
+  std::array<double, 6> pixelCenterTransform{};
+  std::span<const double> elevations;
+  // Empty means all finite samples are present. Otherwise zero marks NoData.
+  std::span<const uint8_t> valid;
+};
+
+struct TerrainSurface {
+  std::vector<Vertex> vertices;
+  std::vector<uint32_t> indices;
+  std::vector<TriangleLod> lods;
+};
+
+struct TerrainSurfaceHit {
+  glm::dvec3 projectPosition;
+  double easting{}, northing{}, elevation{};
+  double rayParameter{};
+};
+
+// The supplied affine maps raw (easting, northing, elevation) to rebased
+// project Y-up metres. It accounts for both horizontal and vertical units.
+[[nodiscard]] TerrainSurface BuildTerrainSurface(const TerrainGridView& grid,
+    const glm::dmat4& projectFromGrid, std::stop_token stop = {});
+
+// Exact valid sample centres return the measured value. Elsewhere, evaluate
+// the original centre-to-centre triangles in complete four-sample cells.
+// No interpolation crosses a NoData cell, and no sampling extrapolates.
+[[nodiscard]] std::optional<double> SampleTerrainElevation(const TerrainGridView& grid,
+    double easting, double northing);
+
+// Pick the first intersection with the complete original raster cells. The
+// direction need not be normalized. The parameter is relative to that direction.
+[[nodiscard]] std::optional<TerrainSurfaceHit> PickTerrainSurface(const TerrainGridView& grid,
+    const glm::dmat4& projectFromGrid, glm::dvec3 rayOrigin, glm::dvec3 rayDirection);
+
+} // namespace container::geometry

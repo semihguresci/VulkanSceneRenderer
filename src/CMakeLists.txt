@@ -136,6 +136,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontendConstructionSchedule.cpp
     renderer/core/RendererFrontendBimIdsValidation.cpp
     renderer/core/RendererFrontendIfcFederation.cpp
+    renderer/core/IfcTerrainLayer.cpp
     renderer/core/RendererFrontendBimRevisionCompare.cpp
     renderer/core/RendererFrontendExplodedAssembly.cpp
     renderer/core/RendererFrontendAssemblyParts.cpp
@@ -387,7 +388,8 @@ target_link_libraries(VulkanSceneRenderer_renderer PUBLIC
     VulkanSceneRenderer_ecs
 )
 target_link_libraries(VulkanSceneRenderer_renderer PRIVATE manifold::manifold
-    VulkanSceneRenderer_review_project VulkanSceneRenderer_bim_ids VulkanSceneRenderer_ifc_federation)
+    VulkanSceneRenderer_review_project VulkanSceneRenderer_bim_ids VulkanSceneRenderer_ifc_federation
+    VulkanSceneRenderer_terrain_io)
 
 # Add subdirectories
 # CPU image decoding has no scene/UI dependency. Geometry image-source

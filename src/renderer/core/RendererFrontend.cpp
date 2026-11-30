@@ -5535,6 +5535,7 @@ void RendererFrontend::selectBimObject(uint32_t objectIndex,
                                       std::optional<glm::vec3> anchorPoint) {
   if (!subs_.bimManager || !subs_.bimManager->metadataForObject(objectIndex))
     return;
+  clearIfcTerrainPick();
   finishEditGestures();
   sceneState_.selectedMeshNode = container::scene::SceneGraph::kInvalidNode;
   selectedBimObjectIndex_ = objectIndex;
@@ -6929,6 +6930,7 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
   glm::vec4 activeSectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
   const bool sectionPlaneEnabled = effectiveSectionPlaneEquation(activeSectionPlane);
   const auto boxClip = effectiveSceneBoxClip();
+  const auto terrainSection = sectionPlaneEnabled ? std::optional{activeSectionPlane} : std::nullopt;
   const auto routeHit = pickBimServiceRoute(
       cursorX, cursorY, visibleBimServiceRouteSettings(), bimFilter,
       sectionPlaneEnabled, activeSectionPlane, boxClip);
@@ -6965,21 +6967,32 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
       selectBimObject(strokeHit.objectIndex, strokeHit.worldPosition);
       return;
     }
-    if (hasGpuPickDepth) {
-      if (const auto* depthFrame =
-              depthVisibilityFrameSlot(depthVisibility_.latestFrameSlot)) {
+    const auto* depthFrame = depthVisibilityFrameSlot(depthVisibility_.latestFrameSlot);
+    if (hasGpuPickDepth && depthFrame) {
         gpuPickWorldPoint = unprojectDepthAtCursor(
             depthFrame->cameraData, depthFrame->extent, cursorX, cursorY,
             gpuPickDepth);
-      }
     }
 
     if (target.kind == GpuPickTargetKind::Bim && subs_.bimManager &&
         target.objectIndex < subs_.bimManager->objectData().size() &&
         subs_.bimManager->objectMatchesFilter(target.objectIndex, bimFilter) &&
         bimObjectVisibleByLayer(target.objectIndex)) {
+      if (selectIfcTerrainAtCursor(target.objectIndex,
+            depthFrame ? depthFrame->cameraData : buffers_.cameraData,
+            depthFrame ? depthFrame->extent : svc_.swapChainManager.extent(),
+            cursorX, cursorY, boxClip, terrainSection)) return;
       selectBimObject(target.objectIndex, gpuPickWorldPoint);
       return;
+    }
+
+    if (target.kind == GpuPickTargetKind::None && hasVisibleIfcTerrain() && subs_.bimManager) {
+      const auto extent = depthFrame ? depthFrame->extent : svc_.swapChainManager.extent();
+      const auto &camera = depthFrame ? depthFrame->cameraData : buffers_.cameraData;
+      const auto hit = subs_.bimManager->pickRenderableObject(camera, extent, cursorX, cursorY,
+          sectionPlaneEnabled, activeSectionPlane, true, boxClip, &bimFilter);
+      if (hit.hit && (!hasGpuPickDepth || depthHitVisible(hit.depth, gpuPickDepth)) &&
+          selectIfcTerrainAtCursor(hit.objectIndex, camera, extent, cursorX, cursorY, boxClip, terrainSection)) return;
     }
     if (target.kind == GpuPickTargetKind::Scene) {
       const uint32_t nodeIndex =
@@ -7029,6 +7042,8 @@ void RendererFrontend::selectMeshNodeAtCursor(double cursorX, double cursorY) {
   }
 
   if (bimHit.hit && (!sceneHit.hit || bimHit.distance < sceneHit.distance)) {
+    if (selectIfcTerrainAtCursor(bimHit.objectIndex, buffers_.cameraData, svc_.swapChainManager.extent(),
+          cursorX, cursorY, boxClip, terrainSection)) return;
     selectBimObject(bimHit.objectIndex,
                     bimHit.hasWorldPosition
                         ? std::optional<glm::vec3>{bimHit.worldPosition}
@@ -12743,9 +12758,11 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
                    container::ui::BimElevationTechnicalStyle::HiddenLine));
   const float rasterLodError = rasterTechnique && !referencePathActive() && !exactGeometry
       ? svc_.config.geometryLodErrorPixels : 0.0f;
+  const float bimLodError = rasterTechnique && !referencePathActive() && !exactGeometry && hasVisibleIfcTerrain()
+      ? (rasterLodError > 0.0f ? rasterLodError : 1.5f) : rasterLodError;
   geometry::GeometryLodView lodView{};
   const auto* renderCamera = renderCameraOverride();
-  if (rasterLodError > 0.0f) {
+  if (bimLodError > 0.0f) {
     const auto extent = svc_.swapChainManager.extent();
     const auto* camera = subs_.cameraController ? subs_.cameraController->camera() : nullptr;
     if (camera && extent.width && extent.height) {
@@ -12826,7 +12843,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
     p.bim.nativeCurveStrokeDrawsUseGpuVisibility =
         bimRouting.nativeCurveStrokeDrawsUseGpuVisibility;
     const auto meshDraws = subs_.bimManager->renderGeometryLods(
-        bimRouting.meshDraws, imageIndex, lodView, rasterLodError,
+        bimRouting.meshDraws, imageIndex, lodView, bimLodError,
         selectedBimObjectIndex_);
     assignFrameDrawLists(p.bim.draws, meshDraws);
     p.bim.draws.sourceRevision = meshDraws.sourceRevision;

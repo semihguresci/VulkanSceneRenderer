@@ -65,6 +65,33 @@ northing residuals. A signed height residual appears when the references can
 be compared. Save the workspace to keep the control points and their source
 revisions. A changed layer file or IFC placement marks its saved checks stale.
 
+### Open a terrain elevation window
+
+In **Layer references**, choose **Terrain**, browse to a local `.tif` or
+`.tiff`, and choose **Ground (DTM)** or **Surface (DSM)**. Register each model
+with its own name and visibility. Enter a zero-based first column and row and
+the crop's width and height. Leave the crop size at zero to load up to
+256 × 256 samples from the requested start. Supply metres per elevation unit
+when the file omits the elevation units. **Raster settings** updates the crop.
+The workspace saves the crop, raster metadata, and a SHA-256 receipt for the
+metadata and selected samples. Reopening checks that receipt using the same
+window reads.
+
+The local reader supports tiled single-band projected GeoTIFF and COG
+elevation rasters, including classic TIFF and BigTIFF, uncompressed and DEFLATE
+tiles, declared NoData and an internal tiled validity mask. It reports
+unsupported layouts at registration. To prepare another layout locally, use
+an offline GDAL import or reprojection to produce a tiled, single-band,
+DEFLATE GeoTIFF in the site's projected reference. Preserve the source NoData
+and height reference when preparing it. [OGC GeoTIFF standard](https://docs.ogc.org/is/19-008r4/19-008r4.html) · [GDAL GeoTIFF driver](https://gdal.org/en/stable/drivers/raster/gtiff.html)
+
+Terrain draws use stitched levels of detail with the crop and NoData edges
+held fixed. A terrain pick intersects the original raster's centre-to-centre
+triangles. Only cells with four valid samples participate. **Export terrain
+samples** writes the original crop to a new CSV with the raw elevations,
+units, sample coordinates, and validity flags. Picks and exports show a site
+height only with a verified height reference or documented conversion.
+
 ## Export a semantic scene for robotics
 
 `BimRoboticsScene` reads native IFC STEP or IFCX on the CPU and writes a

@@ -195,6 +195,37 @@ TEST_F(IfcFederationWorkspaceTests, SavesIfcReferenceEvidenceWithoutASiteAndReje
   EXPECT_THROW((void)LoadIfcFederationWorkspace(manifest_), std::invalid_argument);
 }
 
+TEST_F(IfcFederationWorkspaceTests, ReopensTerrainCropWithIndependentElevationUnits) {
+  auto captured = workspace();
+  const auto rasterFile = current_ / "models" / "ground.tif";
+  writeFileAtomically(rasterFile, "terrain revision witness");
+  SiteWorkspace site{.frame = {.horizontalReference = "EPSG:25832", .verticalReference = "LOCAL DATUM",
+      .originMetres = {450000, 5410000, 30}}};
+  SiteLayer layer{.key = "ground", .name = "Ground crop", .kind = SiteLayerKind::Terrain,
+      .path = rasterFile, .fingerprint = FingerprintFileContent(rasterFile),
+      .horizontalReference = "EPSG:25832", .verticalReference = "LOCAL DATUM", .terrain = SiteTerrainSettings{
+          .role = SiteTerrainRole::Ground, .window = {14, 4, 8, 8}, .visible = false,
+          .metresPerElevationUnit = 0.3048, .raster = SiteTerrainRasterMetadata{
+              .width = 32, .height = 16, .tileWidth = 16, .tileHeight = 16,
+              .projectedFromSample = {450001, 2, 0, 5409999, 0, -2},
+              .pixelIsPoint = false, .hasNoData = true, .noData = -9999.0}}};
+  layer.projectFromSource = BuildSiteLayerTransform(site.frame, layer);
+  site.layers.push_back(layer);
+  captured.site = site;
+  SaveIfcFederationWorkspace(manifest_, captured);
+  EXPECT_NE(ReadText(manifest_).find("\"version\": 3"), std::string::npos);
+  const auto reopened = LoadIfcFederationWorkspace(manifest_);
+  EXPECT_EQ(reopened, captured);
+  ASSERT_TRUE(reopened.site);
+  const auto& saved = reopened.site->layers.front();
+  EXPECT_DOUBLE_EQ(saved.projectFromSource[9], 0.3048);
+  const auto residual = CompareSitePoint(site.frame, saved, {1.0, 0.0, 1.0},
+                                        {450001.0, 5409999.0, 100.0}, "LOCAL DATUM");
+  EXPECT_DOUBLE_EQ(residual.horizontalMetres, 0.0);
+  ASSERT_TRUE(residual.verticalMetres);
+  EXPECT_NEAR(*residual.verticalMetres, 0.48, 1e-12);
+}
+
 TEST_F(IfcFederationWorkspaceTests, KeepsUnknownEvidenceAndEmptyWorkspacePortable) {
   auto draft = workspace();
   auto& missing = draft.sources[0];

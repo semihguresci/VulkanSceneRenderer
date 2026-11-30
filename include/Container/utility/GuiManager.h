@@ -818,7 +818,8 @@ struct BimIdsValidationUiRequests {
 
 enum class IfcSourcesCommand {
   Add, Rename, SetVisibility, Reload, ApplyPlacement, Open, Save, Cancel, Close,
-  SetSiteFrame, AddSiteLayer, RemoveSiteLayer, SaveSiteCheck, RemoveSiteCheck
+  SetSiteFrame, AddSiteLayer, RemoveSiteLayer, SaveSiteCheck, RemoveSiteCheck,
+  SetTerrainWindow, SetTerrainVisibility, ExportTerrainSamples
 };
 
 struct IfcSourcesRequest {
@@ -833,6 +834,7 @@ struct IfcSourcesRequest {
   std::optional<util::SiteCheckPoint> siteCheck;
   size_t siteCheckIndex{};
   bool useSitePick{};
+  std::optional<util::SiteTerrainSettings> terrainSettings;
 };
 
 struct IfcSourcesUiRow {
@@ -847,6 +849,20 @@ struct IfcSourcesUiRow {
   std::optional<double> mapMetresPerUnit;
 };
 
+struct IfcTerrainLayerUiState {
+  std::string key, status, diagnostic;
+  uint64_t tilesRead{}, cacheHits{}, peakWorkingBytes{}, validSamples{}, totalSamples{};
+  double columnResolutionMetres{}, rowResolutionMetres{};
+  uint32_t displayDetail{};
+};
+
+struct IfcTerrainPickUiState {
+  std::string key, name;
+  util::SitePoint projectMetres{}, siteMetres{};
+  double rawElevation{};
+  bool heightVerified{};
+};
+
 struct IfcSourcesUiState {
   std::vector<IfcSourcesUiRow> rows;
   uint64_t documentGeneration{};
@@ -858,6 +874,8 @@ struct IfcSourcesUiState {
   std::optional<util::SitePoint> pickedProjectMetres;
   std::vector<std::optional<util::SiteResidual>> siteCheckResiduals;
   std::vector<std::string> siteLayerDiagnostics;
+  std::vector<IfcTerrainLayerUiState> terrainLayers;
+  std::optional<IfcTerrainPickUiState> terrainPick;
 };
 
 enum class BimFloorPlanElevationMode : uint32_t {
@@ -2160,6 +2178,8 @@ private:
   void drawIfcSiteFrame();
   void drawIfcSiteLayers(const util::SiteWorkspace &site);
   void drawIfcSiteChecks(const util::SiteWorkspace &site);
+  void drawIfcTerrainLayer(const util::SiteLayer &layer);
+  void drawIfcTerrainPick();
   [[nodiscard]] std::string_view ifcSourceLabel(std::string_view scopedSourceId) const;
   [[nodiscard]] std::pair<std::string_view, std::string_view> rendererDiagnosticsCurrentDisplay() const;
   void drawRendererDiagnosticsActionsMenu(bool canDock);
@@ -2640,6 +2660,14 @@ private:
   std::string ifcSiteCheckLayerKey_;
   util::SiteCheckPoint ifcSiteCheckDraft_;
   bool ifcSiteCheckUsePick_{};
+  struct IfcTerrainLayerDraft {
+    std::string key;
+    std::optional<util::SiteTerrainSettings> applied;
+    util::SiteTerrainSettings settings;
+    std::string exportPath;
+  };
+  std::vector<IfcTerrainLayerDraft> ifcTerrainLayerDrafts_;
+  std::string ifcTerrainPickerError_;
   SceneHierarchyParentCandidateCacheState sceneHierarchyParentCandidateCache_{};
   SceneHierarchyCache sceneHierarchyCache_{};
   SceneHierarchyRowPopupState sceneHierarchyRowPopup_{};
