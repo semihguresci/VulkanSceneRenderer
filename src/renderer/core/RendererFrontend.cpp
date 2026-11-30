@@ -12100,7 +12100,7 @@ void RendererFrontend::presentSceneControls() {
           navigationState.cameraForward, navigationState.cameraUp);
     }
   }
-  subs_.guiManager->drawViewportNavigationOverlay(
+  if (!cameraPlacementViewActive()) subs_.guiManager->drawViewportNavigationOverlay(
       workspace.center, navigationState,
       [this](container::ui::CameraViewPreset preset) {
         if (!subs_.cameraController) {
@@ -12144,7 +12144,7 @@ void RendererFrontend::presentSceneControls() {
   measurementRegionExtent_ = glm::ivec2(framebuffer.width, framebuffer.height);
   measurementRegionViewport_ = subs_.guiManager->measurementRegionFramebufferBounds(
       workspace.center, glm::dvec2(measurementRegionExtent_));
-  const bool measurementsAllowed = !explodedAssemblyActive();
+  const bool measurementsAllowed = !explodedAssemblyActive() && !cameraPlacementViewActive();
   if (measurementsAllowed && !componentAlignmentPicking() && subs_.guiManager->measurementSelectsSurfaces())
     refreshSurfaceSelectionPresentation();
   subs_.guiManager->drawMeasurementsWindow(workspace.center, measurementTool);
@@ -12694,6 +12694,7 @@ void RendererFrontend::ensureExtendedPbrResources() {
 
 FrameRecordParams
 RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
+  const bool placementImage = cameraPlacementViewActive();
   bool bimOverlayReadersRetired = false;
   const BimManager::RetireOverlayReaders retireBimOverlayReaders = [&] {
     if (bimOverlayReadersRetired) return;
@@ -12761,12 +12762,12 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
   p.draws.transparentDoubleSidedDrawCommands =
       authoredLod ? &authoredLod->transparentDoubleSidedDrawCommands
                   : &scene.transparentDoubleSidedDrawCommands();
-  subs_.sceneController->collectDrawCommandsForNode(hoveredMeshNode_,
-                                                    hoveredDrawCommands_);
-  p.draws.hoveredDrawCommands = &hoveredDrawCommands_;
-  subs_.sceneController->collectDrawCommandsForNode(
-      sceneState_.selectedMeshNode, selectedDrawCommands_);
-  p.draws.selectedDrawCommands = &selectedDrawCommands_;
+  if (!placementImage) {
+    subs_.sceneController->collectDrawCommandsForNode(hoveredMeshNode_, hoveredDrawCommands_);
+    p.draws.hoveredDrawCommands = &hoveredDrawCommands_;
+    subs_.sceneController->collectDrawCommandsForNode(sceneState_.selectedMeshNode, selectedDrawCommands_);
+    p.draws.selectedDrawCommands = &selectedDrawCommands_;
+  }
   p.scene.objectData = &scene.rasterObjectData();
   p.scene.objectDataRevision = scene.rasterObjectDataRevision();
   const bool rasterTechnique = p.runtime.activeTechnique == RenderTechniqueId::DeferredRaster ||
@@ -13085,7 +13086,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
       subs_.bimManager->clearCoordinationMarkerGeometry(retireBimOverlayReaders);
     }
   }
-  p.transformGizmo = buildTransformGizmoState();
+  if (!placementImage) p.transformGizmo = buildTransformGizmoState();
   p.registries.pipelineHandles =
       resources_.builtPipelines.pipelines.handleRegistry.get();
   p.registries.pipelineLayouts =
@@ -13095,7 +13096,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
       debugState_.visualizePointLightStencil;
   p.debug.debugFreezeCulling = debugState_.freezeCulling;
   const RenderTechniqueId technique = p.runtime.activeTechnique;
-  if (subs_.guiManager && subs_.guiManager->editorOverlaysEnabled() &&
+  if (!placementImage && subs_.guiManager && subs_.guiManager->editorOverlaysEnabled() &&
       subs_.guiManager->wireframeSupported() &&
       !(screenshot_.pending && screenshot_.sceneLinear) &&
       (technique == RenderTechniqueId::ForwardRaster ||
@@ -13302,7 +13303,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
   }
   const auto displayMode = frontendDisplayMode(
       subs_.guiManager.get(), configuredDisplayMode(svc_.config));
-  if (subs_.guiManager) {
+  if (subs_.guiManager && !placementImage) {
     p.debug.geometryOverlay = subs_.guiManager->showGeometryOverlay();
     p.debug.normalValidation = subs_.guiManager->normalValidationSettings();
     p.debug.normalValidation.enabled = subs_.guiManager->showNormalValidation();

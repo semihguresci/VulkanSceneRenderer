@@ -145,6 +145,7 @@ def exercise(editor, labels, work):
     observe_panel("selected repeated target", lambda item: item["selectedTargets"] == [TARGET])
 
     recipe = work / "saved-camera-placement.json"
+    click("Files", scroll=-3)
     save(recipe, "##PlacementRecipePath", "Save recipe")
     doc = json.loads(recipe.read_bytes())
     assert (doc["schema"], doc["version"], doc["targetInstanceIds"]) == ("container.camera-placement", 1, [TARGET]), doc

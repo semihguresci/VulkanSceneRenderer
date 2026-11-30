@@ -15,8 +15,8 @@ triangle passes as [calibrated glTF capture](sensor-camera-datasets.md#capture-a
    far distances. Use a new viewport candidate to try a different pose.
 3. Select the labelled targets. The overview marks the selected occurrences
    and shows each candidate's calibrated viewing volume. Choose **Camera
-   image** to see the selected view through the main renderer, or return to
-   **3D overview** for the saved editor viewpoint.
+   image** for the clean calibrated render. **3D overview** restores the
+   saved editor viewpoint and selection outlines.
 4. Select a candidate and choose **Evaluate visibility**. Repeat for the
    other candidates to compare their counts in the same panel. Rendered
    counts cover the full framebuffer. Docked controls can cover a part of
