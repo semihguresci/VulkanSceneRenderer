@@ -374,9 +374,11 @@ panel sizes, verify that held timing stays fixed as the renderer advances, and
 copy a diagnostic report from a 235 × 125 panel.
 
 The Windows Diagnostics replay sends native mouse button messages at test
-coordinates in a hidden window. It floats the panel from the View menu,
-inspects a pass in a compact popup, and checks that the selection carries over
-to the larger inspector. It records both layouts.
+coordinates in a hidden window. It checks the section and report menus in a
+235 × 125 panel, inspects a pass, and expands the panel before resizing the
+Windows client. It checks that restoring and docking recover the previous
+placement and keep the selected pass and search filter. It records the compact,
+floating, expanded, and docked layouts.
 
 ```powershell
 python tests/validation/renderer_diagnostics_windows_runtime_regression.py `

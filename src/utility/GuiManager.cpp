@@ -16046,8 +16046,11 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
       workArea.position, workArea.size,
       {workArea.position + glm::vec2(workArea.size.x - size.x - 12.0f * scale,
                                     90.0f * scale), size});
-  ImGui::SetNextWindowPos({defaults.position.x, defaults.position.y}, ImGuiCond_FirstUseEver);
-  ImGui::SetNextWindowSize({defaults.size.x, defaults.size.y}, ImGuiCond_FirstUseEver);
+  const auto action = std::exchange(rendererDiagnosticsWindowAction_, std::nullopt);
+  if (!action) {
+    ImGui::SetNextWindowPos({defaults.position.x, defaults.position.y}, ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize({defaults.size.x, defaults.size.y}, ImGuiCond_FirstUseEver);
+  }
 
   const auto *viewport = ImGui::GetMainViewport();
   const auto *window = ImGui::FindWindowByName(kRendererDiagnosticsWindow);
@@ -16074,7 +16077,6 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
     if (force || fittedPosition != bounds.position)
       ImGui::SetNextWindowPos({fittedPosition.x, fittedPosition.y}, ImGuiCond_Always);
   };
-  const auto action = std::exchange(rendererDiagnosticsWindowAction_, std::nullopt);
   if (action) {
     switch (*action) {
     case RendererDiagnosticsWindowAction::Dock:
@@ -16152,6 +16154,14 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
       allButtonsWidth += buttonWidth(section.label) + style.ItemSpacing.x;
       longestLabel = std::max(longestLabel, ImGui::CalcTextSize(section.label).x);
     }
+    const float pickerArrowWidth = ImGui::GetFrameHeight();
+    const float minimumPickerWidth = pickerArrowWidth + ImGui::CalcTextSize("Aa").x;
+    const bool tightenPadding = available < allButtonsWidth &&
+        available < reportWidth + style.ItemSpacing.x + minimumPickerWidth + 2.0f * style.FramePadding.x;
+    if (tightenPadding) {
+      const float compactPadding = std::min(style.FramePadding.x, 0.22f * ImGui::GetFontSize());
+      ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {compactPadding, style.FramePadding.y});
+    }
     if (available >= allButtonsWidth) {
       ImGui::PushID("DiagnosticSection");
       for (const auto &section : sections) {
@@ -16166,11 +16176,12 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
       }
       ImGui::PopID();
     } else {
-      const float comboWidth = available - reportWidth - style.ItemSpacing.x;
+      const float comboWidth = available - buttonWidth("Report") - style.ItemSpacing.x;
       // The current caption may clip at narrow widths. Keep the navigation and
-      // report on one row when the picker still has room for its arrow and text.
-      const float comboChrome = ImGui::GetFrameHeight() + 2.0f * style.FramePadding.x;
-      const bool singleRow = comboWidth >= comboChrome + ImGui::CalcTextSize("Aa").x;
+      // report on one row when the picker fits, or when stacking would hide Report.
+      const bool tooShortToStack = ImGui::GetContentRegionAvail().y < 2.0f * ImGui::GetFrameHeightWithSpacing();
+      const bool singleRow = comboWidth >= minimumPickerWidth + 2.0f * style.FramePadding.x ||
+                             (tooShortToStack && comboWidth >= pickerArrowWidth);
       ImGui::SetNextItemWidth(singleRow ? comboWidth : -FLT_MIN);
       const auto current = std::ranges::find(sections, rendererDiagnosticsTab_, &Section::id);
       const float chooserWidth = std::min(ImGui::GetMainViewport()->WorkSize.x,
@@ -16192,6 +16203,8 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
         ImGui::SameLine();
     }
     drawRendererDiagnosticsReportMenu();
+    if (tightenPadding)
+      ImGui::PopStyleVar();
     ImGui::Separator();
 
     const auto section = std::ranges::find(sections, rendererDiagnosticsTab_, &Section::id);

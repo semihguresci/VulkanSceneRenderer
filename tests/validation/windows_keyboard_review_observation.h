@@ -20,6 +20,8 @@ inline std::unordered_map<std::string, ImRect> nativeWidgets;
 inline int nativeWidgetsFrame{};
 inline nlohmann::json passDetails;
 inline int passDetailsFrame{};
+inline std::string passSearch;
+inline int passSearchFrame{};
 inline std::optional<ImVec2> replayMousePosition;
 
 inline void ApplyReplayMousePosition() {
@@ -57,6 +59,15 @@ inline void ObservePassDetails(const auto &pass) {
   passDetails = {{"name", pass.name}, {"requested", pass.enabled}, {"protected", pass.locked},
                  {"popup", (window->RootWindow->Flags & ImGuiWindowFlags_Popup) != 0},
                  {"visible", ImGui::IsItemVisible()}};
+  if (pass.passId)
+    passDetails["id"] = *pass.passId;
+}
+
+inline void ObservePassSearch(std::string_view search) {
+  if (ImGui::IsItemVisible()) {
+    passSearchFrame = ImGui::GetFrameCount();
+    passSearch = search;
+  }
 }
 
 inline void ObserveProperty(std::string_view guid, std::string_view filter,
