@@ -859,12 +859,15 @@ struct BimHardClashGroup {
 struct BimHardClashRunRequest {
   BimHardClashGroup first;
   BimHardClashGroup second;
+  std::optional<double> minimumClearanceMeters;
 };
 
 struct BimHardClashResultRow {
   uint32_t firstObjectIndex{}, secondObjectIndex{};
   std::string firstId, secondId;
   double overlapM3{};
+  std::optional<double> clearanceMeters;
+  std::string clearanceRelation;
 };
 
 struct BimHardClashSkippedRow {
@@ -877,6 +880,7 @@ struct BimHardClashUiState {
   size_t scannedPairs{}, invalidElements{}, failedPairs{};
   std::vector<BimHardClashResultRow> rows;
   std::vector<BimHardClashSkippedRow> skipped;
+  std::optional<double> minimumClearanceMeters;
 };
 
 struct BimHardClashSaveViewpointRequest {
@@ -1709,6 +1713,9 @@ public:
     return std::exchange(bimHardClashSaveViewpointRequest_, std::nullopt);
   }
   void setBimHardClashState(BimHardClashUiState state);
+  void drawBimClearanceOverlay(const GuiPanelBounds &clipBounds, const glm::mat4 &viewProjection,
+                               const glm::vec3 &first, const glm::vec3 &second,
+                               double clearanceMeters, const char *relation) const;
   [[nodiscard]] std::optional<container::renderer::BimSunHoursSettings>
   consumeBimSunHoursRunRequest() {
     return std::exchange(bimSunHoursRunRequest_, std::nullopt);
@@ -2437,6 +2444,8 @@ private:
   const void *bimHardClashMetadataSource_{};
   uint64_t bimHardClashMetadataRevision_{};
   BimHardClashGroupChoice bimHardClashFirstGroup_, bimHardClashSecondGroup_;
+  bool bimHardClashClearanceMode_{};
+  double bimHardClashMinimumClearanceMm_{50.0};
   BimHardClashUiState bimHardClashState_{};
   std::optional<size_t> bimHardClashSelectedRow_{};
   std::optional<BimHardClashRunRequest> bimHardClashRunRequest_{};

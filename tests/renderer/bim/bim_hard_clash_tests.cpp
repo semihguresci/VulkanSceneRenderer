@@ -1,7 +1,12 @@
-#include "Container/renderer/bim/BimHardClash.h"
+#include "Container/renderer/bim/BimClearance.h"
 
+#include <glm/common.hpp>
+#include <glm/geometric.hpp>
+#include <glm/vector_relational.hpp>
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -192,6 +197,191 @@ TEST(BimHardClash, RejectsAmbiguousSnapshotsAndStopsCancelledRuns) {
   EXPECT_TRUE(result.failedPairs.empty());
   EXPECT_EQ(result.checkedPairs, 0u);
 }
+
+BimHardClashElement Sheet(uint32_t id, uint8_t groups, std::array<glm::dvec3, 3> triangle) {
+  return {.objectIndex = id, .groups = groups,
+          .vertices = {triangle[0], triangle[1], triangle[2]}, .triangles = {{0, 1, 2}}};
+}
+
+constexpr std::array<glm::dvec3, 3> kSheet{{{-3, -3, 0}, {3, -3, 0}, {0, 3, 0}}};
+
+BimHardClashElement ParallelSheet(double height) {
+  auto sheet = Sheet(2, kBimHardClashGroupB, kSheet);
+  for (auto& point : sheet.vertices) point.z += height;
+  return sheet;
+}
+
+TEST(BimClearance, MeasuresParallelGapsAndUsesAStrictToleranceBand) {
+  const auto base = Sheet(1, kBimHardClashGroupA, kSheet);
+  constexpr double threshold = 0.25, tolerance = 0.0078125;
+  constexpr double limit = threshold - tolerance, increment = 1.0 / 65536.0;
+  auto below = FindBimClearanceViolations(std::array{base, ParallelSheet(limit - increment)}, threshold, tolerance);
+  ASSERT_EQ(below.hits.size(), 1u);
+  ASSERT_TRUE(below.hits[0].clearance);
+  const auto& gap = *below.hits[0].clearance;
+  EXPECT_EQ(gap.relation, BimClearanceRelation::Gap);
+  EXPECT_DOUBLE_EQ(gap.distance, limit - increment);
+  EXPECT_EQ(gap.first.z, 0.0);
+  EXPECT_DOUBLE_EQ(gap.second.z, limit - increment);
+  EXPECT_NEAR(glm::length(gap.second - gap.first), gap.distance, 1e-12);
+  for (double height : {limit, limit + increment, threshold})
+    EXPECT_TRUE(FindBimClearanceViolations(std::array{base, ParallelSheet(height)}, threshold, tolerance).hits.empty());
+  EXPECT_TRUE(FindBimClearanceViolations(std::array{base, ParallelSheet(threshold)}, threshold, 0.0).hits.empty());
+}
+
+TEST(BimClearance, PreservesTheGapBetweenNonparallelSurfacesAfterRotationAndLargePlacement) {
+  auto base = Sheet(1, kBimHardClashGroupA, kSheet);
+  auto slope = Sheet(2, kBimHardClashGroupB, {{{-.5, -.5, .125}, {.5, -.5, .125}, {0, .5, 1.125}}});
+  const auto rotation = [](const glm::dvec3& point) {
+    return glm::dvec3{point.x, 0.8 * point.y - 0.6 * point.z, 0.6 * point.y + 0.8 * point.z};
+  };
+  for (auto* surface : {&base, &slope})
+    for (auto& vertex : surface->vertices) vertex = rotation(vertex) + glm::dvec3{1e9, -2e9, 1e9};
+  const auto result = FindBimClearanceViolations(std::array{slope, base}, .18, 1e-6);
+  ASSERT_EQ(result.hits.size(), 1u);
+  ASSERT_TRUE(result.hits[0].clearance);
+  const auto& gap = *result.hits[0].clearance;
+  EXPECT_NEAR(gap.distance, .125, 3e-7);
+  EXPECT_NEAR(glm::length(gap.second - gap.first), gap.distance, 3e-7);
+  EXPECT_LT(glm::length((gap.second - gap.first) - rotation({0, 0, .125})), 4e-7);
+  EXPECT_EQ(result.hits[0].firstObjectIndex, 1u);
+  EXPECT_EQ(result.hits[0].secondObjectIndex, 2u);
+}
+
+TEST(BimClearance, OpenSurfacesCrossAndNearTouchAsContact) {
+  const auto base = Sheet(1, kBimHardClashGroupA, kSheet);
+  const auto crossing = Sheet(2, kBimHardClashGroupB, {{{-.5, 0, -1}, {.5, 0, 1}, {.5, 0, -1}}});
+  for (const auto& surface : {crossing, ParallelSheet(0.0), ParallelSheet(.001)}) {
+    const auto result = FindBimClearanceViolations(std::array{base, surface}, .1, .002);
+    ASSERT_EQ(result.hits.size(), 1u);
+    ASSERT_TRUE(result.hits[0].clearance);
+    const auto& gap = *result.hits[0].clearance;
+    EXPECT_EQ(gap.relation, BimClearanceRelation::Contact);
+    EXPECT_DOUBLE_EQ(gap.distance, 0.0);
+    EXPECT_DOUBLE_EQ(result.hits[0].volume, 0.0);
+    EXPECT_EQ(result.booleanPairs, 0u);
+    EXPECT_TRUE(result.skipped.empty());
+  }
+}
+
+TEST(BimClearance, MeasuresExactInteriorWitnessesForContainmentBeyondSearchDistance) {
+  const glm::dvec3 origin{1e9, -1e9, 1e9};
+  constexpr auto both = kBimHardClashGroupA | kBimHardClashGroupB;
+  const auto outer = Box(7, both, origin, origin + 8.0);
+  const auto inner = Box(3, both, origin + 2.0, origin + 4.0);
+  const auto result = FindBimClearanceViolations(std::array{outer, inner}, .1, .001);
+  ASSERT_EQ(result.hits.size(), 1u);
+  ASSERT_TRUE(result.hits[0].clearance);
+  const auto& hit = result.hits[0];
+  const auto& gap = *hit.clearance;
+  EXPECT_EQ(hit.firstObjectIndex, 3u);
+  EXPECT_EQ(hit.secondObjectIndex, 7u);
+  EXPECT_DOUBLE_EQ(hit.volume, 8.0);
+  EXPECT_EQ(hit.position, origin + 3.0);
+  EXPECT_EQ(gap.relation, BimClearanceRelation::Penetration);
+  EXPECT_DOUBLE_EQ(gap.distance, 0.0);
+  EXPECT_NEAR(glm::length(gap.second - gap.first), 2.0, 1e-8);
+  EXPECT_TRUE(glm::all(glm::greaterThanEqual(gap.first, origin + 2.0)));
+  EXPECT_EQ(result.candidatePairs, 1u);
+  EXPECT_EQ(result.booleanPairs, 1u);
+}
+
+TEST(BimClearance, DistinguishesClosedTouchFromPositiveIntersection) {
+  const auto base = Box(1, kBimHardClashGroupA, {0, 0, 0}, {1, 1, 1});
+  const auto touching = Box(2, kBimHardClashGroupB, {1, 0, 0}, {2, 1, 1});
+  const auto crossing = Box(3, kBimHardClashGroupB, {.5, .5, .5}, {1.5, 1.5, 1.5});
+  const auto result = FindBimClearanceViolations(std::array{base, touching, crossing}, .1, .001);
+  ASSERT_EQ(result.hits.size(), 2u);
+  ASSERT_TRUE(result.hits.front().clearance);
+  ASSERT_TRUE(result.hits.back().clearance);
+  EXPECT_EQ(result.hits.front().clearance->relation, BimClearanceRelation::Contact);
+  EXPECT_DOUBLE_EQ(result.hits.front().volume, 0.0);
+  EXPECT_EQ(result.hits.back().clearance->relation, BimClearanceRelation::Penetration);
+  EXPECT_DOUBLE_EQ(result.hits.back().volume, .125);
+  EXPECT_EQ(result.booleanPairs, 1u);
+}
+
+TEST(BimClearance, RejectsOverlappingAabbFalsePositiveAndFindsExactTetrahedronGap) {
+  const auto first = Tetrahedron(1, kBimHardClashGroupA);
+  const auto second = ReflectedTetrahedron({1, 1, 1});
+  const auto noViolation = FindBimClearanceViolations(std::array{first, second}, .5, .001);
+  EXPECT_TRUE(noViolation.hits.empty());
+  EXPECT_EQ(noViolation.candidatePairs, 1u);
+  EXPECT_EQ(noViolation.checkedPairs, 1u);
+  EXPECT_TRUE(noViolation.failedPairs.empty());
+  const auto violation = FindBimClearanceViolations(std::array{first, second}, .65, .001);
+  ASSERT_EQ(violation.hits.size(), 1u);
+  ASSERT_TRUE(violation.hits[0].clearance);
+  EXPECT_EQ(violation.hits[0].clearance->relation, BimClearanceRelation::Gap);
+  EXPECT_NEAR(violation.hits[0].clearance->distance, 1.0 / std::sqrt(3.0), 1e-12);
+}
+
+TEST(BimClearance, ReportsUnavailableGeometryAndBoundsWorkWithoutPartialWitnesses) {
+  const auto base = Sheet(1, kBimHardClashGroupA, kSheet);
+  const auto near = ParallelSheet(.125);
+  auto duplicate = near;
+  duplicate.objectIndex = 3;
+  auto damaged = duplicate;
+  damaged.objectIndex = 4;
+  damaged.triangles[0][0] = 9;
+  const BimHardClashElement unavailable{.objectIndex = 5, .groups = kBimHardClashGroupB,
+                                       .unavailableReason = "No source face geometry"};
+  BimHardClashLimits limits;
+  limits.maxCandidateTests = 1;
+  auto result = FindBimClearanceViolations(std::array{base, near, duplicate, damaged, unavailable}, .2, .001, {}, limits);
+  EXPECT_TRUE(result.pairLimitReached);
+  ASSERT_EQ(result.skipped.size(), 2u);
+  EXPECT_EQ(result.skipped[0].objectIndex, 4u);
+  EXPECT_EQ(result.skipped[1].reason, unavailable.unavailableReason);
+  ASSERT_EQ(result.hits.size(), 1u);
+  EXPECT_DOUBLE_EQ(result.hits[0].clearance->distance, .125);
+
+  limits.maxClearanceTriangleTests = 0;
+  result = FindBimClearanceViolations(std::array{base, near}, .2, .001, {}, limits);
+  EXPECT_TRUE(result.pairLimitReached);
+  EXPECT_TRUE(result.hits.empty());
+  EXPECT_EQ(result.checkedPairs, 0u);
+  EXPECT_THROW((void)FindBimClearanceViolations(std::array{base, base}, .2, .001), std::invalid_argument);
+  EXPECT_THROW((void)FindBimClearanceViolations(std::array{base, near}, .2, -1), std::invalid_argument);
+  std::stop_source stop;
+  stop.request_stop();
+  result = FindBimClearanceViolations(std::array{base, near}, .2, .001, stop.get_token());
+  EXPECT_TRUE(result.cancelled);
+  EXPECT_TRUE(result.hits.empty());
+  EXPECT_TRUE(result.skipped.empty());
+  EXPECT_EQ(result.candidateTests, 0u);
+}
+
+TEST(BimClearance, BenchmarksGroupedBroadPhaseOnOverlappingSweepIntervals) {
+  constexpr uint32_t count = 1024;
+  std::vector<BimHardClashElement> elements;
+  elements.reserve(count * 2);
+  for (uint32_t index = 0; index < count; ++index) {
+    const double y = 4.0 * index;
+    elements.push_back(Sheet(2 * index, kBimHardClashGroupA, {{{0, y, 0}, {10, y, 0}, {0, y, 1}}}));
+    elements.push_back(Sheet(2 * index + 1, kBimHardClashGroupB,
+        {{{0, y + .125, 0}, {10, y + .125, 0}, {0, y + .125, 1}}}));
+  }
+  const auto start = std::chrono::steady_clock::now();
+  const auto result = FindBimClearanceViolations(elements, .2, .001);
+  const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  RecordProperty("elements", count * 2);
+  RecordProperty("brute_force_pairs", count * count);
+  RecordProperty("candidate_tests", static_cast<int>(result.candidateTests));
+  RecordProperty("candidate_pairs", static_cast<int>(result.candidatePairs));
+  RecordProperty("triangle_tests", static_cast<int>(result.triangleTests));
+  RecordProperty("bounds_tests", static_cast<int>(result.clearanceBvhTests));
+  RecordProperty("elapsed_ms", std::to_string(elapsed));
+  EXPECT_FALSE(result.pairLimitReached);
+  EXPECT_TRUE(result.failedPairs.empty());
+  EXPECT_EQ(result.hits.size(), count);
+  EXPECT_EQ(result.checkedPairs, count);
+  EXPECT_EQ(result.candidatePairs, count);
+  EXPECT_LT(result.candidateTests, count * 8u);
+  EXPECT_EQ(result.triangleTests, count);
+  EXPECT_EQ(result.booleanPairs, 0u);
+}
+
 
 } // namespace
 } // namespace container::renderer

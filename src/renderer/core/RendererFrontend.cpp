@@ -12051,6 +12051,7 @@ void RendererFrontend::presentSceneControls() {
   const auto measurementTool = interactionController_.state().tool;
   const glm::dmat4 measurementViewProjection(buffers_.cameraData.viewProj);
   drawAssemblyPartsOverlay(workspace.center, measurementViewProjection);
+  drawBimClearanceReview(workspace.center, buffers_.cameraData.viewProj);
   const auto framebuffer = svc_.swapChainManager.extent();
   measurementRegionExtent_ = glm::ivec2(framebuffer.width, framebuffer.height);
   measurementRegionViewport_ = subs_.guiManager->measurementRegionFramebufferBounds(

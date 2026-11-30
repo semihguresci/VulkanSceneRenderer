@@ -1420,6 +1420,14 @@ set_tests_properties(bim_hard_clash_gpu_regression PROPERTIES
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 720
     LABELS "bim;requires-vulkan;requires-display;visual-regression")
 
+add_test(NAME bim_clearance_gpu_regression
+    COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/bim_clearance_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+            --output "${TEST_RESULTS_DIR}/bim-clearance" --managed-output)
+set_tests_properties(bim_clearance_gpu_regression PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240
+    LABELS "bim;requires-vulkan;requires-display;visual-regression")
+
 add_test(NAME bim_sun_hours_gpu_regression
     COMMAND "${Python3_EXECUTABLE}" -B "${TEST_VALIDATION_DIR}/bim_sun_hours_runtime_regression.py"
             --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
@@ -3152,7 +3160,18 @@ add_custom_test(bim_hard_clash_tests
 )
 target_sources(bim_hard_clash_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/renderer/bim/BimHardClash.cpp
+    ${CMAKE_SOURCE_DIR}/src/renderer/bim/BimClearance.cpp
+    ${CMAKE_SOURCE_DIR}/src/renderer/bim/BimClearanceTriangle.cpp
 )
+
+add_custom_test(bim_clearance_triangle_tests
+    ${TEST_RENDERER_BIM_DIR}/bim_clearance_triangle_tests.cpp "" ${TEST_RESULTS_DIR}
+    Dep_Math
+)
+target_sources(bim_clearance_triangle_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/renderer/bim/BimClearanceTriangle.cpp
+)
+set_tests_properties(bim_clearance_triangle_tests PROPERTIES LABELS "cpu;bim")
 
 add_custom_test(bim_sun_hours_tests
     ${TEST_RENDERER_BIM_DIR}/bim_sun_hours_tests.cpp "" ${TEST_RESULTS_DIR}

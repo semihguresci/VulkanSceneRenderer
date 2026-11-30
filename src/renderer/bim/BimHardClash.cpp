@@ -1,18 +1,10 @@
 #include "Container/renderer/bim/BimHardClash.h"
-#include "Container/renderer/bim/BimSolidBounds.h"
+#include "BimClashSolid.h"
 
 #include <glm/geometric.hpp>
-#include <manifold/manifold.h>
-#if __has_include(<manifold/version.h>)
-#include <manifold/version.h>
-#if MANIFOLD_VERSION >= MANIFOLD_VERSION_NUMBER(3, 5, 4)
-#define CONTAINER_MANIFOLD_EXECUTION_CONTEXT 1
-#endif
-#endif
 
 #include <algorithm>
 #include <cmath>
-#include <functional>
 #include <numeric>
 #include <stdexcept>
 #include <tuple>
@@ -27,48 +19,8 @@ using ObjectPair = std::array<uint32_t, 2>;
 
 using Bounds = detail::BimSolidBounds;
 
-struct Solid {
-  uint32_t objectIndex;
-  uint8_t groups;
-  Bounds bounds;
-  glm::dvec3 origin;
-  manifold::Manifold mesh;
-};
-
-// The vcpkg baseline's Manifold 3.0 checks cancellation between operations.
-// Newer Manifold builds can also observe the token during import and CSG.
-class BooleanOperations {
-public:
-  explicit BooleanOperations([[maybe_unused]] std::stop_token stop)
-#ifdef CONTAINER_MANIFOLD_EXECUTION_CONTEXT
-      : cancel_(stop, [this] { context_.Cancel(); })
-#endif
-  {}
-
-  manifold::Manifold FromMesh(const manifold::MeshGL64& mesh) {
-#ifdef CONTAINER_MANIFOLD_EXECUTION_CONTEXT
-    return context_.FromMeshGL(mesh);
-#else
-    return manifold::Manifold(mesh);
-#endif
-  }
-
-  manifold::Manifold Intersection(const manifold::Manifold& left,
-                                  const manifold::Manifold& right) {
-    auto intersection = left ^ right;
-#ifdef CONTAINER_MANIFOLD_EXECUTION_CONTEXT
-    return intersection.WithContext(context_);
-#else
-    return intersection;
-#endif
-  }
-
-private:
-#ifdef CONTAINER_MANIFOLD_EXECUTION_CONTEXT
-  manifold::ExecutionContext context_;
-  std::stop_callback<std::function<void()>> cancel_;
-#endif
-};
+using Solid = detail::BimClashSolid;
+using BooleanOperations = detail::BimClashBooleanOperations;
 
 struct PositionHash {
   size_t operator()(const std::array<double, 3>& position) const noexcept {
@@ -98,8 +50,10 @@ manifold::vec3 ToManifold(const glm::dvec3& translation) {
   return {translation.x, translation.y, translation.z};
 }
 
-std::string BuildSolid(const BimHardClashElement& element, std::stop_token stop,
-                       BooleanOperations& booleans, Solid& solid) {
+} // namespace
+
+std::string detail::BuildBimClashSolid(const BimHardClashElement& element, std::stop_token stop,
+                                    BooleanOperations& booleans, Solid& solid) {
   if (element.triangles.size() < 4) {
     return "Too few triangles for a closed solid";
   }
@@ -169,42 +123,45 @@ std::string BuildSolid(const BimHardClashElement& element, std::stop_token stop,
   return {};
 }
 
+std::optional<detail::BimClashIntersection> detail::IntersectBimClashSolids(
+    const Solid& first, const Solid& second, glm::dvec3 origin, BooleanOperations& booleans) {
+  // Rebase at the overlap so a distant world origin cannot set the CSG tolerance.
+  const auto left = first.mesh.Translate(ToManifold(first.origin - origin));
+  const auto right = second.mesh.Translate(ToManifold(second.origin - origin));
+  const auto intersection = booleans.Intersection(left, right);
+  if (intersection.Status() != manifold::Manifold::Error::NoError)
+    return std::nullopt;
+  if (intersection.IsEmpty())
+    return BimClashIntersection{};
+  const double volume = intersection.Volume();
+  if (!std::isfinite(volume) || volume < 0.0)
+    return std::nullopt;
+  if (volume == 0.0)
+    return BimClashIntersection{};
+  const auto bounds = intersection.BoundingBox();
+  const glm::dvec3 position =
+      origin + glm::dvec3{std::midpoint(bounds.min[0], bounds.max[0]),
+                          std::midpoint(bounds.min[1], bounds.max[1]),
+                          std::midpoint(bounds.min[2], bounds.max[2])};
+  return IsFinite(position) ? std::optional{BimClashIntersection{volume, position}} : std::nullopt;
+}
+
+namespace {
+
 void CheckPair(const Solid& first, const Solid& second, const glm::dvec3& origin,
                BooleanOperations& booleans, BimHardClashResult& result) {
   const ObjectPair pair{std::min(first.objectIndex, second.objectIndex),
                         std::max(first.objectIndex, second.objectIndex)};
-  // Rebase again at the overlap so the Boolean does not use a distant world
-  // origin to decide floating point tolerances.
-  const auto left = first.mesh.Translate(ToManifold(first.origin - origin));
-  const auto right = second.mesh.Translate(ToManifold(second.origin - origin));
-  const auto intersection = booleans.Intersection(left, right);
-  if (intersection.Status() != manifold::Manifold::Error::NoError) {
+  const auto intersection = detail::IntersectBimClashSolids(first, second, origin, booleans);
+  if (!intersection) {
     result.failedPairs.push_back(pair);
     return;
   }
-  if (intersection.IsEmpty()) {
-    ++result.checkedPairs;
-    return;
-  }
-  const double volume = intersection.Volume();
-  if (!std::isfinite(volume) || volume < 0.0) {
-    result.failedPairs.push_back(pair);
-    return;
-  }
-  if (volume > 0.0) {
-    const auto bounds = intersection.BoundingBox();
-    const glm::dvec3 position =
-        origin + glm::dvec3{std::midpoint(bounds.min[0], bounds.max[0]),
-                            std::midpoint(bounds.min[1], bounds.max[1]),
-                            std::midpoint(bounds.min[2], bounds.max[2])};
-    if (!IsFinite(position)) {
-      result.failedPairs.push_back(pair);
-      return;
-    }
+  if (intersection->volume > 0.0) {
     Bounds pairBounds = first.bounds;
     pairBounds.Include(second.bounds.min);
     pairBounds.Include(second.bounds.max);
-    result.hits.push_back({pair[0], pair[1], volume, position, pairBounds.min, pairBounds.max});
+    result.hits.push_back({pair[0], pair[1], intersection->volume, intersection->position, pairBounds.min, pairBounds.max});
   }
   ++result.checkedPairs;
 }
@@ -254,7 +211,7 @@ BimHardClashResult FindBimHardClashes(std::span<const BimHardClashElement> eleme
     triangles += elementTriangles;
     Solid solid{.objectIndex = element->objectIndex,
                 .groups = static_cast<uint8_t>(element->groups & kGroups)};
-    auto reason = BuildSolid(*element, stop, booleanOperations, solid);
+    auto reason = detail::BuildBimClashSolid(*element, stop, booleanOperations, solid);
     if (stop.stop_requested()) {
       return {.cancelled = true};
     }

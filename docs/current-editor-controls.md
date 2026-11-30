@@ -724,12 +724,16 @@ the underlying review view. [BIM construction schedule playback](bim-constructio
 The selected BIM mesh outline stays visible through transparent geometry in
 Lit and in Overview's Lit tile in both Forward and Deferred raster.
 
-Open **Hard Clashes** and choose a category or a saved selection set for each
+Open **Hard Clashes and Clearance** and choose a category or a saved selection set for each
 group. Run the check to find pairs of closed solids that overlap by a positive
 volume. The panel lists overlap in cubic metres and reports skipped geometry
 and checks that failed. Select a result to frame both elements. In Forward and
 Deferred raster, the clash marker appears through scene geometry in Lit and in
 Overview's Lit tile. Use **Save BCF viewpoint** to share the selected pair and camera.
+
+Choose **Clearance** and enter a minimum gap in millimetres to check spacing
+between the two groups. Select a finding to see the closest surface points and
+share the witness line through BCF. [BIM clearance review](bim-clearance.md)
 
 In **Viewpoints**, use **Capture viewpoint** after setting the camera, selecting
 an IFC element, and positioning a cut. **Restore viewpoint** reapplies the
