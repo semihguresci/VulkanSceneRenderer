@@ -538,7 +538,178 @@ std::optional<IfcSiteSectionLocate> DrawSiteSectionProfile(const IfcSiteSectionP
   return clicked ? locate : std::nullopt;
 }
 
+constexpr ImU32 kEarthworksCut = IM_COL32(238, 142, 91, 255);
+constexpr ImU32 kEarthworksFill = IM_COL32(68, 187, 211, 255);
+constexpr ImU32 kEarthworksLevel = IM_COL32(48, 65, 80, 255);
+constexpr ImU32 kEarthworksUnknown = IM_COL32(113, 119, 127, 255);
+constexpr ImU32 kEarthworksBackground = IM_COL32(22, 28, 36, 255);
+constexpr ImU32 kEarthworksBoundary = IM_COL32(212, 220, 231, 255);
+
+std::array<double, 4> EarthworksBoundaryBounds(const std::vector<std::array<double, 2>>& vertices) {
+  auto bounds = std::array{vertices.front()[0], vertices.front()[1], vertices.front()[0], vertices.front()[1]};
+  for (const auto& vertex : vertices) {
+    bounds[0] = std::min(bounds[0], vertex[0]);
+    bounds[1] = std::min(bounds[1], vertex[1]);
+    bounds[2] = std::max(bounds[2], vertex[0]);
+    bounds[3] = std::max(bounds[3], vertex[1]);
+  }
+  return bounds;
+}
+
+std::optional<std::array<double, 4>> EarthworksOverlap(const IfcEarthworksTerrainUi* existing,
+    const IfcEarthworksTerrainUi* proposed) {
+  if (!existing || !proposed || !existing->eastNorthBoundsMetres || !proposed->eastNorthBoundsMetres)
+    return std::nullopt;
+  const auto& a = *existing->eastNorthBoundsMetres;
+  const auto& b = *proposed->eastNorthBoundsMetres;
+  const auto bounds = std::array{std::max(a[0], b[0]), std::max(a[1], b[1]), std::min(a[2], b[2]), std::min(a[3], b[3])};
+  return bounds[2] > bounds[0] && bounds[3] > bounds[1] ? std::optional{bounds} : std::nullopt;
+}
+
+ImVec4 EarthworksDifferenceColor(double difference, double range) {
+  const float strength = range > 0.0 ? static_cast<float>(std::min(1.0, std::abs(difference) / range)) : 0.0f;
+  const auto neutral = ImGui::ColorConvertU32ToFloat4(kEarthworksLevel);
+  const auto end = ImGui::ColorConvertU32ToFloat4(difference < 0.0 ? kEarthworksCut : kEarthworksFill);
+  return ImLerp(neutral, end, strength);
+}
+
+void DrawEarthworksScale(double range, bool hasCoverage) {
+  ImGui::TextWrapped("Mean elevation change (m) · Proposed minus existing");
+  const float width = ImGui::GetContentRegionAvail().x;
+  if (width <= 0.0f) return;
+  const float height = ImGui::GetFontSize() * 0.58f;
+  const auto start = ImGui::GetCursorScreenPos();
+  auto* draw = ImGui::GetWindowDrawList();
+  const float halfway = start.x + width * 0.5f;
+  const ImU32 low = range > 0.0 ? kEarthworksCut : kEarthworksLevel;
+  const ImU32 high = range > 0.0 ? kEarthworksFill : kEarthworksLevel;
+  draw->AddRectFilledMultiColor(start, {halfway, start.y + height}, low, kEarthworksLevel, kEarthworksLevel, low);
+  draw->AddRectFilledMultiColor({halfway, start.y}, {start.x + width, start.y + height},
+      kEarthworksLevel, high, high, kEarthworksLevel);
+  ImGui::Dummy({width, height});
+  if (range > 0.0)
+    ImGui::TextWrapped("Cut  −%.5g m     ·     0 m     ·     Fill  +%.5g m", range, range);
+  else if (hasCoverage)
+    ImGui::TextUnformatted("0 m at covered cells");
+  else
+    ImGui::TextUnformatted("No shared ground elevations");
+  const auto swatch = ImGui::GetCursorScreenPos();
+  draw->AddRectFilled(swatch, {swatch.x + height, swatch.y + height}, kEarthworksUnknown);
+  ImGui::Dummy({height, height});
+  ImGui::SameLine();
+  ImGui::TextWrapped("Unknown from missing data");
+}
+
+void DrawEarthworksCell(const geometry::TerrainEarthworksResult& result, size_t index) {
+  const auto& cell = result.cells[index];
+  const size_t column = index % result.width;
+  const size_t row = index / result.width;
+  const double east = result.originMetres[0] + (column + 0.5) * result.settings.cellSizeMetres;
+  const double north = result.originMetres[1] + (row + 0.5) * result.settings.cellSizeMetres;
+  ImGui::TextWrapped("Cell %zu E, %zu N · Centre E %.12g, N %.12g m", column + 1, row + 1, east, north);
+  if (cell.coveredAreaSquareMetres > 0.0)
+    ImGui::TextWrapped("Mean %+.7g m · Cut %.7g m³ · Fill %.7g m³", cell.meanDifferenceMetres, cell.cutCubicMetres,
+        cell.fillCubicMetres);
+  else
+    ImGui::TextUnformatted("No shared ground elevations");
+  ImGui::TextWrapped("Covered %.7g m² · Unknown %.7g m²", cell.coveredAreaSquareMetres, cell.unknownAreaSquareMetres);
+}
+
+void DrawEarthworksMap(const geometry::TerrainEarthworksResult& result, std::optional<size_t>& selectedCell) {
+  const float width = ImGui::GetContentRegionAvail().x;
+  if (width <= 0.0f || result.width == 0 || result.height == 0 ||
+      result.cells.size() != size_t(result.width) * result.height)
+    return;
+
+  const float maxHeight = ImGui::GetFontSize() * 12.0f;
+  const float pixelsPerCell = std::min(width / static_cast<float>(result.width), maxHeight / static_cast<float>(result.height));
+  const ImVec2 plotSize{pixelsPerCell * result.width, pixelsPerCell * result.height};
+  const float height = std::max(plotSize.y, ImGui::GetFontSize() * 3.0f);
+  const bool clicked = ImGui::InvisibleButton("##EarthworksMap", {width, height});
+  const ImRect canvas(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+  const ImVec2 plotStart{canvas.Min.x + (width - plotSize.x) * 0.5f, canvas.Min.y + (height - plotSize.y) * 0.5f};
+  const ImRect plot(plotStart, {plotStart.x + plotSize.x, plotStart.y + plotSize.y});
+  const auto toPixel = [&](double column, double row) {
+    return ImVec2{plot.Min.x + static_cast<float>(column * pixelsPerCell),
+        plot.Max.y - static_cast<float>(row * pixelsPerCell)};
+  };
+
+  double range{};
+  for (const auto& cell : result.cells)
+    range = std::max(range, std::abs(cell.meanDifferenceMetres));
+
+  auto* draw = ImGui::GetWindowDrawList();
+  draw->AddRectFilled(canvas.Min, canvas.Max, kEarthworksBackground);
+  draw->PushClipRect(canvas.Min, canvas.Max, true);
+  // Combine sub-pixel or dense cells for display. Inspection and quantities keep the original grid.
+  const auto blockSize = [](uint32_t count, float span) {
+    return static_cast<uint32_t>(std::ceil(count / std::clamp(span, 1.0f, 80.0f)));
+  };
+  const uint32_t strideX = blockSize(result.width, plotSize.x);
+  const uint32_t strideY = blockSize(result.height, plotSize.y);
+  const auto unknownColor = ImGui::ColorConvertU32ToFloat4(kEarthworksUnknown);
+  for (uint32_t row = 0; row < result.height; row += strideY) {
+    const uint32_t top = std::min(row + strideY, result.height);
+    for (uint32_t column = 0; column < result.width; column += strideX) {
+      const uint32_t right = std::min(column + strideX, result.width);
+      double covered{}, unknown{}, signedIntegral{};
+      for (uint32_t y = row; y < top; ++y) {
+        for (uint32_t x = column; x < right; ++x) {
+          const auto& cell = result.cells[size_t(y) * result.width + x];
+          covered += cell.coveredAreaSquareMetres;
+          unknown += cell.unknownAreaSquareMetres;
+          signedIntegral += cell.meanDifferenceMetres * cell.coveredAreaSquareMetres;
+        }
+      }
+      if (covered + unknown <= 0.0) continue;
+      const auto tint = covered > 0.0
+          ? ImLerp(EarthworksDifferenceColor(signedIntegral / covered, range), unknownColor,
+                static_cast<float>(unknown / (covered + unknown)))
+          : unknownColor;
+      draw->AddRectFilled(toPixel(column, top), toPixel(right, row), ImGui::ColorConvertFloat4ToU32(tint));
+    }
+  }
+  std::vector<ImVec2> outline;
+  outline.reserve(result.settings.boundaryMetres.size());
+  for (const auto& vertex : result.settings.boundaryMetres) {
+    outline.push_back(toPixel((vertex[0] - result.originMetres[0]) / result.settings.cellSizeMetres,
+        (vertex[1] - result.originMetres[1]) / result.settings.cellSizeMetres));
+  }
+  if (!outline.empty())
+    draw->AddPolyline(outline.data(), static_cast<int>(outline.size()), kEarthworksBoundary, 1.0f, ImDrawFlags_Closed);
+
+  const auto mouse = ImGui::GetMousePos();
+  if (ImGui::IsItemHovered() && plot.Contains(mouse)) {
+    const auto column = std::min(static_cast<uint32_t>((mouse.x - plot.Min.x) / pixelsPerCell), result.width - 1);
+    const auto row = std::min(static_cast<uint32_t>((plot.Max.y - mouse.y) / pixelsPerCell), result.height - 1);
+    const size_t index = size_t(row) * result.width + column;
+    if (result.cells[index].boundaryAreaSquareMetres > 0.0) {
+      draw->AddRect(toPixel(column, row + 1), toPixel(column + 1, row), IM_COL32_WHITE);
+      if (clicked) selectedCell = index;
+      if (ImGui::BeginTooltip()) {
+        DrawEarthworksCell(result, index);
+        ImGui::EndTooltip();
+      }
+    }
+  }
+  if (selectedCell && *selectedCell < result.cells.size()) {
+    const size_t column = *selectedCell % result.width;
+    const size_t row = *selectedCell / result.width;
+    draw->AddRect(toPixel(column, row + 1), toPixel(column + 1, row), IM_COL32_WHITE, 0.0f, 2.0f);
+  }
+  draw->PopClipRect();
+  ImGui::TextWrapped("North up · %u × %u cells · %.7g m spacing", result.width, result.height, result.settings.cellSizeMetres);
+  DrawEarthworksScale(range, result.totals.coveredAreaSquareMetres > 0.0);
+  if (selectedCell && *selectedCell < result.cells.size()) DrawEarthworksCell(result, *selectedCell);
+}
+
 } // namespace
+
+struct GuiManager::IfcEarthworksPanelState {
+  IfcEarthworksRequest draft;
+  std::string exportPath, exportError;
+  std::optional<size_t> selectedCell;
+};
 
 void GuiManager::openIfcSources() {
   ifcSourcesVisible_ = true;
@@ -588,6 +759,11 @@ void GuiManager::setIfcSourcesUiState(IfcSourcesUiState state) {
       (!state.workspacePath.empty() && !ifcSourcesUiState_.workspacePath.empty() &&
        state.workspacePath != ifcSourcesUiState_.workspacePath);
   const bool frameChanged = state.site && oldSite && state.site->frame != oldSite->frame;
+  if (siteWorkspaceChanged || frameChanged) {
+    ifcEarthworksPanel_.reset();
+  } else if (ifcEarthworksPanel_ && state.earthworksRevision != ifcSourcesUiState_.earthworksRevision) {
+    ifcEarthworksPanel_->selectedCell.reset();
+  }
   if (siteWorkspaceChanged || frameChanged) {
     ifcSiteFrameDraft_ = state.site ? state.site->frame : util::SiteFrame{};
   }
@@ -918,10 +1094,230 @@ void GuiManager::drawIfcSiteFrame() {
     ImGui::TreePop();
   }
   drawIfcSiteSection(*state.site);
+  drawIfcSiteEarthworks(*state.site);
   if (ImGui::TreeNode("Control checks")) {
     drawIfcSiteChecks(*state.site);
     ImGui::TreePop();
   }
+}
+
+void GuiManager::drawIfcSiteEarthworks(const util::SiteWorkspace &site) {
+  const auto& state = ifcSourcesUiState_;
+  if (!ImGui::TreeNodeEx("Cut and fill", state.earthworks ? ImGuiTreeNodeFlags_DefaultOpen : 0)) return;
+  if (!ifcEarthworksPanel_) {
+    ifcEarthworksPanel_ = std::make_shared<IfcEarthworksPanelState>();
+    if (state.earthworks)
+      ifcEarthworksPanel_->draft = {state.earthworksExistingLayerKey, state.earthworksProposedLayerKey,
+          state.earthworks->settings};
+  }
+  auto& panel = *ifcEarthworksPanel_;
+  auto& draft = panel.draft;
+  auto& settings = draft.settings;
+  const bool pending = ifcSourcesRequest_.has_value();
+  const auto findTerrain = [&](std::string_view key) -> const IfcEarthworksTerrainUi* {
+    const auto found = std::ranges::find(state.earthworksTerrainLayers, key, &IfcEarthworksTerrainUi::key);
+    return found == state.earthworksTerrainLayers.end() ? nullptr : &*found;
+  };
+  const auto findLayer = [&](std::string_view key) -> const util::SiteLayer* {
+    const auto found = std::ranges::find(site.layers, key, &util::SiteLayer::key);
+    return found == site.layers.end() ? nullptr : &*found;
+  };
+  const auto sameLineIfFits = [](const char* label) {
+    const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    const float width = ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+    if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + width <= right) ImGui::SameLine();
+  };
+  const auto drawRole = [&](const char* label, std::string& key, std::string_view otherKey) {
+    ImGui::PushID(label);
+    ImGui::TextUnformatted(label);
+    const auto* active = findTerrain(key) ? findLayer(key) : nullptr;
+    ImGui::SetNextItemWidth(-1.0f);
+    bool changed{};
+    if (ImGui::BeginCombo("##GroundLayer", active ? active->name.c_str() : "Select loaded ground")) {
+      for (const auto& terrain : state.earthworksTerrainLayers) {
+        const auto* layer = findLayer(terrain.key);
+        if (!layer) continue;
+        ImGui::PushID(terrain.key.c_str());
+        ImGui::BeginDisabled(terrain.key == otherKey);
+        if (ImGui::Selectable(layer->name.c_str(), key == terrain.key)) {
+          key = terrain.key;
+          changed = true;
+        }
+        ImGui::SetItemTooltip("%s", util::pathToUtf8(layer->path).c_str());
+        ImGui::EndDisabled();
+        ImGui::PopID();
+      }
+      ImGui::EndCombo();
+    }
+    ImGui::PopID();
+    return changed;
+  };
+
+  if (state.earthworksTerrainLayers.size() < 2)
+    ImGui::TextWrapped("Load two Ground (DTM) rasters with a verified site height reference.");
+  ImGui::BeginDisabled(state.busy || state.earthworksBusy || pending);
+  const bool changedExisting = drawRole("Existing ground", draft.existingLayerKey, draft.proposedLayerKey);
+  const bool changedProposed = drawRole("Proposed ground", draft.proposedLayerKey, draft.existingLayerKey);
+  const auto* existing = findTerrain(draft.existingLayerKey);
+  const auto* proposed = findTerrain(draft.proposedLayerKey);
+  const bool havePair = existing && proposed && existing != proposed;
+  const auto overlap = havePair ? EarthworksOverlap(existing, proposed) : std::nullopt;
+  ImGui::BeginDisabled(!havePair);
+  if (ImGui::SmallButton("Swap existing and proposed"))
+    std::swap(draft.existingLayerKey, draft.proposedLayerKey);
+  ImGui::EndDisabled();
+  sameLineIfFits("Use raster overlap");
+  ImGui::BeginDisabled(!overlap.has_value());
+  const bool resetBoundary = ImGui::SmallButton("Use raster overlap");
+  ImGui::SetItemTooltip("Replace the boundary with the overlap of the two raster extents.");
+  ImGui::EndDisabled();
+  if (overlap && (resetBoundary || (settings.boundaryMetres.empty() && (changedExisting || changedProposed)))) {
+    const auto [west, south, east, north] = *overlap;
+    settings.boundaryMetres = {{west, south}, {east, south}, {east, north}, {west, north}};
+  }
+  if (havePair && !overlap)
+    ImGui::TextWrapped("The loaded raster bounds have no overlap. A boundary can still show unknown area.");
+
+  if (ImGui::TreeNodeEx("Boundary vertices", settings.boundaryMetres.empty() && havePair ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
+    auto& vertices = settings.boundaryMetres;
+    ImGui::TextWrapped("Enter ordered East and North coordinates in metres. The last vertex connects to the first.");
+    const bool canAppend = vertices.size() < geometry::kMaxTerrainEarthworksBoundaryVertices;
+    ImGui::BeginDisabled(!canAppend);
+    if (ImGui::SmallButton("Add vertex")) {
+      const std::array<double, 2> start{site.frame.originMetres[0], site.frame.originMetres[1]};
+      vertices.push_back(vertices.empty() ? start : vertices.back());
+    }
+    sameLineIfFits("Append viewport pick");
+    ImGui::BeginDisabled(!state.siteSectionPickedProjectMetres || vertices.size() >= geometry::kMaxTerrainEarthworksBoundaryVertices);
+    if (ImGui::SmallButton("Append viewport pick") && state.siteSectionPickedProjectMetres) {
+      const auto position = util::SiteCoordinates(site.frame, *state.siteSectionPickedProjectMetres);
+      vertices.push_back({position[0], position[1]});
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    const float rows = static_cast<float>(std::min<size_t>(6, vertices.size()));
+    const ImGuiTableFlags flags = ImGuiTableFlags_SizingStretchSame |
+        (vertices.size() > 6 ? ImGuiTableFlags_ScrollY : ImGuiTableFlags_None);
+    if (!vertices.empty() && ImGui::BeginTable("##EarthworksBoundary", 3, flags,
+            {0, (rows + 1.0f) * (ImGui::GetFrameHeight() + ImGui::GetStyle().CellPadding.y * 2.0f)})) {
+      ImGui::TableSetupColumn("East (m)");
+      ImGui::TableSetupColumn("North (m)");
+      ImGui::TableSetupColumn("##Remove", ImGuiTableColumnFlags_WidthFixed,
+          ImGui::CalcTextSize("Remove").x + ImGui::GetStyle().FramePadding.x * 2.0f);
+      ImGui::TableSetupScrollFreeze(0, 1);
+      ImGui::TableHeadersRow();
+      std::optional<size_t> remove;
+      for (size_t index = 0; index < vertices.size(); ++index) {
+        ImGui::PushID(static_cast<int>(index));
+        ImGui::TableNextColumn();
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        ImGui::InputDouble("##East", &vertices[index][0], 0.0, 0.0, "%.15g");
+        ImGui::TableNextColumn();
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        ImGui::InputDouble("##North", &vertices[index][1], 0.0, 0.0, "%.15g");
+        ImGui::TableNextColumn();
+        if (ImGui::SmallButton("Remove")) remove = index;
+        ImGui::PopID();
+      }
+      ImGui::EndTable();
+      if (remove) vertices.erase(vertices.begin() + static_cast<std::ptrdiff_t>(*remove));
+    }
+    ImGui::TreePop();
+  }
+  if (settings.boundaryMetres.size() < 3)
+    ImGui::TextWrapped("The analysis boundary needs at least three vertices.");
+  if (ImGui::BeginTable("##EarthworksSettings", 2, ImGuiTableFlags_SizingStretchSame)) {
+    ImGui::TableNextColumn();
+    SiteNumberInput("Grid spacing (m)", settings.cellSizeMetres);
+    ImGui::SetItemTooltip("Map cell size in projected metres.");
+    ImGui::TableNextColumn();
+    SiteNumberInput("Tolerance (m)", settings.toleranceMetres);
+    ImGui::SetItemTooltip("Depths at or below this absolute difference contribute zero volume.");
+    ImGui::EndTable();
+  }
+  const bool finiteBoundary = settings.boundaryMetres.size() >= 3 &&
+      std::ranges::all_of(settings.boundaryMetres, [](const auto& vertex) {
+        return std::isfinite(vertex[0]) && std::isfinite(vertex[1]);
+      });
+  const bool validSpacing = settings.cellSizeMetres > 0.0 && std::isfinite(settings.cellSizeMetres);
+  const bool validTolerance = settings.toleranceMetres >= 0.0 && std::isfinite(settings.toleranceMetres);
+  bool gridFits = false;
+  if (finiteBoundary && validSpacing) {
+    const auto [west, south, east, north] = EarthworksBoundaryBounds(settings.boundaryMetres);
+    const auto columns = std::ceil((east - west) / settings.cellSizeMetres);
+    const auto rows = std::ceil((north - south) / settings.cellSizeMetres);
+    gridFits = columns > 0.0 && rows > 0.0 && columns * rows <= geometry::kMaxTerrainEarthworksGridCells;
+    if (columns > 0.0 && rows > 0.0 && !gridFits)
+      ImGui::TextWrapped("Increase grid spacing to fit %zu reporting cells.", geometry::kMaxTerrainEarthworksGridCells);
+  }
+  ImGui::BeginDisabled(!havePair || !finiteBoundary || !gridFits || !validTolerance);
+  if (ImGui::Button("Run comparison"))
+    queueIfcSourcesRequest({.command = IfcSourcesCommand::AnalyzeEarthworks, .earthworks = draft});
+  ImGui::EndDisabled();
+  ImGui::EndDisabled();
+  if (state.earthworksBusy) {
+    sameLineIfFits("Cancel comparison");
+    ImGui::BeginDisabled(pending);
+    if (ImGui::Button("Cancel comparison"))
+      queueIfcSourcesRequest({.command = IfcSourcesCommand::CancelEarthworks});
+    ImGui::EndDisabled();
+  }
+  if (!state.earthworksDiagnostic.empty()) {
+    if (state.earthworksDiagnosticIsError) ImGui::PushStyleColor(ImGuiCol_Text, kSectionGapColor);
+    ImGui::TextWrapped("%s", state.earthworksDiagnostic.c_str());
+    if (state.earthworksDiagnosticIsError) ImGui::PopStyleColor();
+  }
+
+  if (const auto& result = state.earthworks) {
+    ImGui::SeparatorText("Comparison result");
+    const auto* appliedExisting = findLayer(state.earthworksExistingLayerKey);
+    const auto* appliedProposed = findLayer(state.earthworksProposedLayerKey);
+    ImGui::TextWrapped("Existing  %s", appliedExisting ? appliedExisting->name.c_str() : state.earthworksExistingLayerKey.c_str());
+    ImGui::TextWrapped("Proposed  %s", appliedProposed ? appliedProposed->name.c_str() : state.earthworksProposedLayerKey.c_str());
+    ImGui::TextWrapped("Applied volume tolerance  %.7g m", result->settings.toleranceMetres);
+    const auto& totals = result->totals;
+    if (ImGui::BeginTable("##EarthworksTotals", 2, ImGuiTableFlags_SizingStretchSame)) {
+      ImGui::TableNextColumn();
+      ImGui::TextWrapped("Cut  %.9g m³", totals.cutCubicMetres);
+      ImGui::TableNextColumn();
+      ImGui::TextWrapped("Fill  %.9g m³", totals.fillCubicMetres);
+      ImGui::TableNextColumn();
+      ImGui::TextWrapped("Net (fill − cut)  %+.9g m³", totals.fillCubicMetres - totals.cutCubicMetres);
+      ImGui::TableNextColumn();
+      ImGui::TextWrapped("Boundary  %.9g m²", totals.boundaryAreaSquareMetres);
+      ImGui::TableNextColumn();
+      ImGui::TextWrapped("Covered  %.9g m²", totals.coveredAreaSquareMetres);
+      ImGui::TableNextColumn();
+      ImGui::TextWrapped("Unknown  %.9g m²", totals.unknownAreaSquareMetres);
+      ImGui::EndTable();
+    }
+    DrawEarthworksMap(*result, panel.selectedCell);
+    if (ImGui::TreeNode("Export comparison")) {
+      ImGui::BeginDisabled(state.busy || state.earthworksBusy || ifcSourcesRequest_.has_value());
+      if (SiteTextInput("JSON destination", panel.exportPath)) panel.exportError.clear();
+      if (ImGui::SmallButton("Choose JSON path...")) {
+        try {
+          auto* owner = static_cast<GLFWwindow*>(ImGui::GetMainViewport()->PlatformHandle);
+          if (const auto path = PickNativeEarthworksReportPath(owner)) {
+            panel.exportPath = util::pathToUtf8(*path);
+            panel.exportError.clear();
+          }
+        } catch (const std::exception& error) {
+          panel.exportError = error.what();
+        }
+      }
+      sameLineIfFits("Export cut-and-fill report");
+      ImGui::BeginDisabled(!HasSourceExtension(panel.exportPath, ".json"));
+      if (ImGui::SmallButton("Export cut-and-fill report"))
+        queueIfcSourcesRequest({.command = IfcSourcesCommand::ExportEarthworks,
+            .path = panel.exportPath, .earthworksRevision = state.earthworksRevision});
+      ImGui::EndDisabled();
+      ImGui::EndDisabled();
+      if (!panel.exportError.empty()) ImGui::TextWrapped("%s", panel.exportError.c_str());
+      ImGui::TreePop();
+    }
+  }
+  ImGui::TreePop();
 }
 
 void GuiManager::drawIfcSiteSection(const util::SiteWorkspace &site) {
