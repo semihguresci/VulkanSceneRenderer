@@ -115,6 +115,9 @@ verified common height reference and terrain is present at that station.
 The displayed vertical exaggeration describes the chart scale. Resizing the
 panel or changing viewport detail leaves the measured values in metres.
 
+Open the ready-to-use 500 m terrain crop and IFC section in the
+[offline Belval example](belval-site-section.md).
+
 ## Export a semantic scene for robotics
 
 `BimRoboticsScene` reads native IFC STEP or IFCX on the CPU and writes a

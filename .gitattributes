@@ -18,5 +18,10 @@ tests/fixtures/robotics/lidar-corner.ifc text eol=lf
 tests/fixtures/robotics/room-connectivity.ifc text eol=lf
 tests/fixtures/robotics/navigation/offset-hall.ifc text eol=lf
 
+# The saved Belval workspace fingerprints its IFC sources by bytes.
+examples/belval/*.ifc text eol=lf
+examples/belval/*.vsrfederation text eol=lf
+examples/belval/*.tif binary
+
 # The STEP conversion report fingerprints the original fixture bytes.
 tests/fixtures/mechanical_step/shared-brackets-ap242.step text eol=lf whitespace=-blank-at-eol
