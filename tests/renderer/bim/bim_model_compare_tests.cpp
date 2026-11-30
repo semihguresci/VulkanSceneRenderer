@@ -1,9 +1,12 @@
 #include "Container/renderer/bim/BimModelCompare.h"
 
 #include <gtest/gtest.h>
+#include <glm/vec2.hpp>
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <stdexcept>
 #include <string_view>
 #include <vector>
 
@@ -12,6 +15,7 @@ namespace {
 using container::renderer::BimModelCompareBounds;
 using container::renderer::BimModelCompareChangeKind;
 using container::renderer::BimModelCompareElement;
+using container::renderer::BimModelCompareOptions;
 using container::renderer::compareBimModels;
 
 [[nodiscard]] BimModelCompareBounds bounds(glm::vec3 min, glm::vec3 max) {
@@ -129,7 +133,7 @@ TEST(BimModelCompareTests, MatchesChangedGuidByStableSourceId) {
                         "#stable-door"));
 }
 
-TEST(BimModelCompareTests, DuplicateIdentitiesAreMatchedByOccurrence) {
+TEST(BimModelCompareTests, DuplicateGuidsAreAmbiguousWithoutGuessing) {
   const std::array before{
       BimModelCompareElement{.guid = "dup-guid",
                              .type = "IfcWall",
@@ -151,13 +155,15 @@ TEST(BimModelCompareTests, DuplicateIdentitiesAreMatchedByOccurrence) {
 
   ASSERT_EQ(result.changes.size(), 1u);
   EXPECT_EQ(result.changes.front().kind,
-            BimModelCompareChangeKind::ChangedType);
-  EXPECT_EQ(result.changes.front().identity, "dup-guid#2");
-  EXPECT_EQ(result.changes.front().beforeIndex, 1u);
-  EXPECT_EQ(result.changes.front().afterIndex, 1u);
+            BimModelCompareChangeKind::AmbiguousIdentity);
+  EXPECT_EQ(result.changes.front().identity, "dup-guid");
+  EXPECT_EQ(result.changes.front().beforeIndex, std::numeric_limits<size_t>::max());
+  EXPECT_EQ(result.changes.front().afterIndex, std::numeric_limits<size_t>::max());
+  EXPECT_EQ(result.changes.front().beforeValue, "2 occurrences");
+  EXPECT_EQ(result.changes.front().afterValue, "2 occurrences");
 }
 
-TEST(BimModelCompareTests, DuplicateIdentityCountDifferencesAreReported) {
+TEST(BimModelCompareTests, DuplicateFallbackIdsAreAmbiguousWithDifferentCounts) {
   const std::array before{
       BimModelCompareElement{.sourceId = "#dup-source", .type = "IfcWall"},
       BimModelCompareElement{.sourceId = "#dup-source", .type = "IfcDoor"},
@@ -169,9 +175,253 @@ TEST(BimModelCompareTests, DuplicateIdentityCountDifferencesAreReported) {
   const auto result = compareBimModels(before, after);
 
   ASSERT_EQ(result.changes.size(), 1u);
-  EXPECT_EQ(result.changes.front().kind, BimModelCompareChangeKind::Removed);
-  EXPECT_EQ(result.changes.front().identity, "#dup-source#2");
-  EXPECT_EQ(result.changes.front().beforeIndex, 1u);
+  EXPECT_EQ(result.changes.front().kind, BimModelCompareChangeKind::AmbiguousIdentity);
+  EXPECT_EQ(result.changes.front().identity, "#dup-source");
+  EXPECT_EQ(result.changes.front().beforeValue, "2 occurrences");
+  EXPECT_EQ(result.changes.front().afterValue, "1 occurrence");
+}
+
+TEST(BimModelCompareTests, IfcGuidMatchingDoesNotReuseFileLocalStepLabels) {
+  const std::array before{
+      BimModelCompareElement{.guid = "old", .sourceId = "#12"},
+      BimModelCompareElement{.guid = "same", .sourceId = "#7"},
+  };
+  const std::array after{
+      BimModelCompareElement{.guid = "same", .sourceId = "#311"},
+      BimModelCompareElement{.guid = "new", .sourceId = "#12"},
+  };
+  const auto result = compareBimModels(
+      before, after, {.allowSourceIdFallback = false});
+
+  ASSERT_EQ(result.changes.size(), 2u);
+  EXPECT_TRUE(hasChange(result.changes, BimModelCompareChangeKind::Removed, "old"));
+  EXPECT_TRUE(hasChange(result.changes, BimModelCompareChangeKind::Added, "new"));
+}
+
+TEST(BimModelCompareTests, KnownGuidDoesNotMakeSharedFallbackIdUnique) {
+  const std::array before{
+      BimModelCompareElement{.guid = "same", .sourceId = "#12"},
+      BimModelCompareElement{.sourceId = "#12"},
+  };
+  const std::array after{
+      BimModelCompareElement{.guid = "same", .sourceId = "#311"},
+      BimModelCompareElement{.sourceId = "#12"},
+  };
+  const auto result = compareBimModels(before, after);
+
+  ASSERT_EQ(result.changes.size(), 1u);
+  EXPECT_TRUE(hasChange(result.changes, BimModelCompareChangeKind::AmbiguousIdentity,
+                        "#12"));
+}
+
+using Triangle = std::array<glm::dvec3, 3>;
+
+void addRectangle(std::vector<Triangle>& triangles, glm::dvec2 min,
+                  glm::dvec2 max) {
+  const glm::dvec3 a{min.x, min.y, 0.0};
+  const glm::dvec3 b{max.x, min.y, 0.0};
+  const glm::dvec3 c{max.x, max.y, 0.0};
+  const glm::dvec3 d{min.x, max.y, 0.0};
+  triangles.push_back({a, b, c});
+  triangles.push_back({a, c, d});
+}
+
+BimModelCompareElement wall() {
+  BimModelCompareElement element{
+      .guid = "wall",
+      .bounds = bounds({0.0f, 0.0f, 0.0f}, {4.0f, 3.0f, 0.0f}),
+      .placementMeters = glm::dmat4(1.0),
+      .shapeAvailable = true,
+  };
+  addRectangle(element.triangles, {0.0, 0.0}, {4.0, 3.0});
+  return element;
+}
+
+glm::dmat4 rotatedAboutZ(double radians) {
+  const double cosine = std::cos(radians);
+  const double sine = std::sin(radians);
+  glm::dmat4 transform(1.0);
+  transform[0] = {cosine, sine, 0.0, 0.0};
+  transform[1] = {-sine, cosine, 0.0, 0.0};
+  return transform;
+}
+
+TEST(BimModelCompareTests, RigidPlacementChangesLeaveLocalWallShapeUnchanged) {
+  const std::array before{wall()};
+  auto after = before;
+  after[0].placementMeters = rotatedAboutZ(0.4);
+  (*after[0].placementMeters)[3] = {0.2, 1.6, 3.0, 1.0};
+  after[0].bounds = bounds({-1.0f, 1.6f, 3.0f}, {4.0f, 6.0f, 3.0f});
+
+  const auto result = compareBimModels(before, after);
+  ASSERT_EQ(result.changes.size(), 2u);
+  EXPECT_TRUE(hasChange(result.changes, BimModelCompareChangeKind::ChangedPlacement,
+                        "wall"));
+  EXPECT_TRUE(hasChange(result.changes, BimModelCompareChangeKind::ChangedBounds,
+                        "wall"));
+}
+
+TEST(BimModelCompareTests, LengthAndAngleTolerancesAreIndependent) {
+  const std::array before{wall()};
+  auto after = before;
+  const BimModelCompareOptions options{.lengthToleranceMeters = 0.002,
+                                       .angleToleranceRadians = 0.01};
+  after[0].placementMeters = rotatedAboutZ(0.009);
+  (*after[0].placementMeters)[3].x = 0.0019;
+  EXPECT_TRUE(compareBimModels(before, after, options).changes.empty());
+
+  after[0].placementMeters = rotatedAboutZ(0.011);
+  EXPECT_TRUE(hasChange(compareBimModels(before, after, options).changes,
+                        BimModelCompareChangeKind::ChangedPlacement, "wall"));
+
+  after[0].placementMeters = rotatedAboutZ(0.009);
+  (*after[0].placementMeters)[3].x = 0.0021;
+  EXPECT_TRUE(hasChange(compareBimModels(before, after, options).changes,
+                        BimModelCompareChangeKind::ChangedPlacement, "wall"));
+}
+
+TEST(BimModelCompareTests, WallOpeningChangesLocalShapeAtSameOuterBounds) {
+  const std::array before{wall()};
+  auto after = before;
+  after[0].triangles.clear();
+  addRectangle(after[0].triangles, {0.0, 0.0}, {4.0, 1.0});
+  addRectangle(after[0].triangles, {0.0, 2.0}, {4.0, 3.0});
+  addRectangle(after[0].triangles, {0.0, 1.0}, {1.0, 2.0});
+  addRectangle(after[0].triangles, {3.0, 1.0}, {4.0, 2.0});
+
+  const auto result = compareBimModels(before, after);
+  ASSERT_EQ(result.changes.size(), 1u);
+  EXPECT_TRUE(hasChange(result.changes, BimModelCompareChangeKind::ChangedShape,
+                        "wall"));
+}
+
+TEST(BimModelCompareTests, LocalTriangleOrderWindingAndToleranceAreIndependent) {
+  const std::array before{wall()};
+  auto after = before;
+  std::ranges::reverse(after[0].triangles);
+  std::ranges::reverse(after[0].triangles[0]);
+  after[0].triangles[0][0].z = 0.0009;
+  EXPECT_TRUE(compareBimModels(before, after).changes.empty());
+
+  after[0].triangles[0][0].z = 0.0011;
+  const auto result = compareBimModels(before, after);
+  ASSERT_EQ(result.changes.size(), 1u);
+  EXPECT_TRUE(hasChange(result.changes, BimModelCompareChangeKind::ChangedShape,
+                        "wall"));
+}
+
+TEST(BimModelCompareTests, ReassignsCoincidentCandidatesToMatchEntireMultiset) {
+  const auto offsetTriangle = [](double x, double y) -> Triangle {
+    return {glm::dvec3(x, y, 0.0), glm::dvec3(x, y, 1.0),
+            glm::dvec3(x + 1.0, y, 0.0)};
+  };
+  std::array before{wall()};
+  before[0].triangles = {offsetTriangle(0.0, 0.001),
+                         offsetTriangle(0.0005, 0.0)};
+  auto after = before;
+  after[0].triangles = {offsetTriangle(0.0, 0.0),
+                        offsetTriangle(0.0009, 0.001)};
+
+  EXPECT_TRUE(compareBimModels(before, after).changes.empty());
+}
+
+TEST(BimModelCompareTests, DenseTriangleMatchingRemainsBounded) {
+  std::array before{wall()};
+  const Triangle triangle{glm::dvec3(0.0, 0.0, 0.0),
+                          glm::dvec3(1.0, 0.0, 0.0),
+                          glm::dvec3(1.0, 1.0, 0.0)};
+  before[0].triangles.assign(300, triangle);
+  auto after = before;
+  after[0].triangles.back()[1].x = 0.5; // Same bounds centre.
+
+  const auto result = compareBimModels(before, after);
+  ASSERT_EQ(result.changes.size(), 1u);
+  EXPECT_EQ(result.changes.front().kind, BimModelCompareChangeKind::ShapeUnavailable);
+  EXPECT_EQ(result.changes.front().beforeValue, "Triangle matching limit reached");
+}
+
+TEST(BimModelCompareTests, ComparesOnlyNamedPropertiesInSelectedSet) {
+  std::array before{wall()};
+  before[0].properties = {{"Pset_WallCommon", "FireRating", "60 min"},
+                          {"Pset_WallCommon", "LoadBearing", "True"},
+                          {"Dimensions", "Reference", "2"}};
+  auto after = before;
+  after[0].properties = {{"Dimensions", "Reference", "3"},
+                         {"Pset_WallCommon", "LoadBearing", "True"},
+                         {"Pset_WallCommon", "FireRating", "120 min"}};
+
+  const auto result = compareBimModels(
+      before, after, {.propertySet = "Pset_WallCommon"});
+  ASSERT_EQ(result.changes.size(), 1u);
+  const auto& change = result.changes.front();
+  EXPECT_EQ(change.kind, BimModelCompareChangeKind::ChangedProperty);
+  EXPECT_EQ(change.propertySet, "Pset_WallCommon");
+  EXPECT_EQ(change.propertyName, "FireRating");
+  EXPECT_EQ(change.beforeValue, "60 min");
+  EXPECT_EQ(change.afterValue, "120 min");
+}
+
+TEST(BimModelCompareTests, InsufficientOrInvalidGeometryStaysIndeterminate) {
+  const std::array before{wall()};
+  auto after = before;
+  (*after[0].placementMeters)[0].x = -1.0;
+  after[0].triangles[0][0].x = std::numeric_limits<double>::infinity();
+  const auto result = compareBimModels(before, after);
+  ASSERT_EQ(result.changes.size(), 2u);
+  EXPECT_TRUE(hasChange(result.changes, BimModelCompareChangeKind::PlacementUnavailable,
+                        "wall"));
+  EXPECT_TRUE(hasChange(result.changes, BimModelCompareChangeKind::ShapeUnavailable,
+                        "wall"));
+}
+
+TEST(BimModelCompareTests, SemanticObjectsCanComparePropertiesAndPlacementWithoutAShape) {
+  const std::array before{
+      BimModelCompareElement{.guid = "storey",
+                             .properties = {{"Pset", "Name", "First floor"}},
+                             .expectsGeometry = false},
+  };
+  auto after = before;
+  after[0].properties[0].value = "Second floor";
+  const BimModelCompareOptions options{.reportUnavailableGeometry = true};
+  const auto renamed = compareBimModels(before, after, options);
+  ASSERT_EQ(renamed.changes.size(), 1u);
+  EXPECT_EQ(renamed.changes.front().kind, BimModelCompareChangeKind::ChangedProperty);
+
+  auto placedBefore = before;
+  placedBefore[0].placementMeters = glm::dmat4(1.0);
+  after[0].placementMeters = glm::dmat4(1.0);
+  (*after[0].placementMeters)[3].y = 1.0;
+  const auto placed = compareBimModels(placedBefore, after, options);
+  ASSERT_EQ(placed.changes.size(), 2u);
+  EXPECT_TRUE(hasChange(placed.changes, BimModelCompareChangeKind::ChangedPlacement,
+                        "storey"));
+}
+
+TEST(BimModelCompareTests, MissingPlacementDoesNotTurnWorldMovementIntoChangedShape) {
+  std::array before{wall()};
+  before[0].placementMeters.reset();
+  auto after = before;
+  const auto unchanged = compareBimModels(before, after);
+  ASSERT_EQ(unchanged.changes.size(), 1u);
+  EXPECT_EQ(unchanged.changes.front().kind, BimModelCompareChangeKind::PlacementUnavailable);
+
+  for (Triangle& triangle : after[0].triangles) {
+    for (glm::dvec3& vertex : triangle) {
+      vertex.x += 1.0;
+    }
+  }
+  const auto moved = compareBimModels(before, after);
+  ASSERT_EQ(moved.changes.size(), 2u);
+  EXPECT_TRUE(hasChange(moved.changes, BimModelCompareChangeKind::ShapeUnavailable,
+                        "wall"));
+}
+
+TEST(BimModelCompareTests, HonoursCancellationWithoutPublishingAComparison) {
+  const std::array before{wall()};
+  std::stop_source source;
+  source.request_stop();
+  EXPECT_THROW((void)compareBimModels(before, before, {}, source.get_token()),
+               std::runtime_error);
 }
 
 } // namespace

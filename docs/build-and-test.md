@@ -391,6 +391,17 @@ corrected it to 3 m, and confirmed undo and CSV export restored 2 m. The final
 BCF selected Anchor B and contained the restored section 0.25 m above the IFC
 origin. The earlier export selected Anchor A and had no clipping plane.
 
+The Windows IFC revision comparison replay loads model files authored in
+millimetres and metres. It verifies an opening with unchanged outer bounds, a
+moved wall, a property edit, and reordered equivalent triangles. It captures
+the three overlay modes with a fixed camera and checks both source hashes in
+the exported report.
+
+```powershell
+python tests/validation/bim_revision_compare_windows_runtime_regression.py `
+  --build-dir out/build/windows-release --output-dir out/bim-revision-compare
+```
+
 The frame-resource initialization regression checks startup, resize, and a
 live 1× → 4× → 1× MSAA change with transparency and GPU picking in both raster
 techniques. Run it with the Khronos validation layer available on a device

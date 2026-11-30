@@ -737,6 +737,11 @@ Choose **Clearance** and enter a minimum gap in millimetres to check spacing
 between the two groups. Select a finding to see the closest surface points and
 share the witness line through BCF. [BIM clearance review](bim-clearance.md)
 
+Use **BIM inspection → Model Compare** to capture an IFC baseline, load a
+revision, and inspect placement, shape, and property findings. Review them
+with before and after overlays and export a report that identifies both IFC
+files. [Compare IFC revisions](bim-revision-comparison.md)
+
 In **Viewpoints**, use **Capture viewpoint** after setting the camera, selecting
 an IFC element, and positioning a cut. **Restore viewpoint** reapplies the
 projection, selected element, clipping, and BIM review settings. **Export

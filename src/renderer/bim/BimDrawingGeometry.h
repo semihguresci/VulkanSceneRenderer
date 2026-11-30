@@ -152,6 +152,15 @@ public:
     }
   }
 
+  // For a camera-independent comparison wireframe, omit the diagonals
+  // introduced when a planar face was triangulated.
+  template <typename Emit> void emitFeatureEdges(Emit append) const {
+    for (const auto &[endpoints, edge] : edges_) {
+      if (edge.faces != 2u || edge.nonCoplanar)
+        append(vertices_.point(endpoints.first), vertices_.point(endpoints.second));
+    }
+  }
+
 private:
   struct FaceAdjacency {
     glm::dvec3 normal{0.0};

@@ -2517,6 +2517,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   // cooperative loading frames must own their acquire/submit/present cycle.
   processPendingGuiModelLoadRequest();
   refreshConstructionSchedule();
+  pollBimRevisionComparison();
   refreshBimTwinBinding();
   processShaderReload(subs_.guiManager && subs_.guiManager->consumeShaderReloadRequest());
   if (subs_.guiManager && subs_.environmentManager) {
@@ -8527,6 +8528,7 @@ void RendererFrontend::drawModelLoadProgressFrame() {
 
 void RendererFrontend::shutdown() {
   finishReviewRecovery(false);
+  stopBimRevisionComparison();
   preparedNativePath_ = {};
   preparedInlinePath_ = {};
   bimSunHours_.stop.request_stop();
@@ -10381,14 +10383,16 @@ bool RendererFrontend::depthVisibilityFrameMatchesCurrentState() const {
   return frame->bimObjectDataRevision == bimRevision;
 }
 
-BimDrawFilter RendererFrontend::currentBimDrawFilter(bool includeConstructionSchedule) const {
+BimDrawFilter RendererFrontend::currentBimDrawFilter(bool includeTransientVisibility) const {
   BimDrawFilter filter{};
   if (subs_.bimManager) {
     const auto revision = subs_.bimManager->metadataRevision();
     if (bimViewpointVisibilityRevision_ == revision) filter.componentVisibility = bimViewpointVisibilityMask_;
-    if (includeConstructionSchedule && constructionSchedule_.sourceAvailable && constructionSchedule_.metadataRevision == revision &&
+    if (includeTransientVisibility && constructionSchedule_.sourceAvailable && constructionSchedule_.metadataRevision == revision &&
         constructionSchedule_.combinedMask)
       filter.componentVisibility = constructionSchedule_.combinedMask;
+    if (includeTransientVisibility)
+      filter.componentVisibility = bimRevisionVisibility(std::move(filter.componentVisibility), revision);
   }
   filter.storey = effectiveBimStoreyFilter();
   filter.storeyFilterEnabled = !filter.storey.empty();
@@ -10505,7 +10509,7 @@ bool RendererFrontend::bimObjectVisibleByLayer(uint32_t objectIndex) const {
 }
 
 container::ui::ViewpointSnapshotState
-RendererFrontend::currentViewpointSnapshot(bool includeConstructionSchedule) const {
+RendererFrontend::currentViewpointSnapshot(bool includeTransientVisibility) const {
   container::ui::ViewpointSnapshotState snapshot{};
   if (subs_.cameraController) {
     snapshot.camera = subs_.cameraController->cameraTransformControls();
@@ -10564,7 +10568,7 @@ RendererFrontend::currentViewpointSnapshot(bool includeConstructionSchedule) con
     if (bimViewpointVisibility_ && bimViewpointVisibilityRevision_ == bim.metadataRevision())
       presentation.componentVisibility = *bimViewpointVisibility_;
 
-    const auto filter = currentBimDrawFilter(includeConstructionSchedule);
+    const auto filter = currentBimDrawFilter(includeTransientVisibility);
     if (filter.active() || !presentation.layers.pointCloudVisible || !presentation.layers.curvesVisible) {
       // A BCF component describes the product. When a product has multiple
       // render occurrences, it is visible if any occurrence is visible.
@@ -11649,7 +11653,6 @@ void RendererFrontend::presentSceneControls() {
         bimInspectionCache_.byTypeAndStorey();
     bimInspection.scheduleByMaterialRows =
         bimInspectionCache_.byMaterial();
-    bimInspection.modelCompareElements = bimInspectionCache_.compareElements();
     bimInspection.hasOriginRebaseRecommendation =
         hasBimGeoreferenceReadoutMetadata(coordinateReadoutMetadata);
     bimInspection.originRebaseRecommendation =
@@ -11938,6 +11941,7 @@ void RendererFrontend::presentSceneControls() {
   }
 
   processBimClashUi();
+  processBimRevisionComparisonUi();
   processBimSunHoursUi();
   processRenderSetupUi();
   if (auto elevationRequest =
@@ -12052,6 +12056,7 @@ void RendererFrontend::presentSceneControls() {
   const glm::dmat4 measurementViewProjection(buffers_.cameraData.viewProj);
   drawAssemblyPartsOverlay(workspace.center, measurementViewProjection);
   drawBimClearanceReview(workspace.center, buffers_.cameraData.viewProj);
+  drawBimRevisionComparison(workspace.center, measurementViewProjection);
   const auto framebuffer = svc_.swapChainManager.extent();
   measurementRegionExtent_ = glm::ivec2(framebuffer.width, framebuffer.height);
   measurementRegionViewport_ = subs_.guiManager->measurementRegionFramebufferBounds(
@@ -13304,6 +13309,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
       combine(filter.drawBudgetEnabled ? filter.drawBudgetMaxObjects : 0u);
       combine(bimViewpointVisibilityGeneration_);
       combine(constructionSchedule_.visibilityGeneration);
+      combine(bimRevisionVisibilityGeneration_);
       if (subs_.guiManager) {
         const auto &layers = subs_.guiManager->bimLayerVisibilityState();
         combine(layers.pointCloudVisible);

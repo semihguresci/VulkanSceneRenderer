@@ -8209,6 +8209,7 @@ TEST(RenderingConventionTests, BimUiGapControlsExposeGracefulPlaceholders) {
   const std::string guiManagerHeader =
       readRepoTextFile("include/Container/utility/GuiManager.h");
   const std::string guiManager = readRepoTextFile("src/utility/GuiManager.cpp");
+  const std::string revisionPanel = readRepoTextFile("src/utility/GuiManagerBimRevisionCompare.cpp");
 
   EXPECT_TRUE(contains(guiManagerHeader, "BimLayerVisibilityState"));
   EXPECT_TRUE(contains(guiManagerHeader, "bimLayerVisibilityState()"));
@@ -8227,7 +8228,7 @@ TEST(RenderingConventionTests, BimUiGapControlsExposeGracefulPlaceholders) {
   EXPECT_TRUE(contains(guiManagerHeader, "BimClipCapHatchingUiState"));
   EXPECT_TRUE(contains(guiManagerHeader, "bimClipCapHatchingUiState_"));
   EXPECT_TRUE(contains(guiManagerHeader, "scheduleByClassAndStoreyRows"));
-  EXPECT_TRUE(contains(guiManagerHeader, "modelCompareElements"));
+  EXPECT_TRUE(contains(guiManagerHeader, "BimRevisionCompareUiState"));
   EXPECT_TRUE(contains(guiManagerHeader, "selectedCoordinateReadout"));
   EXPECT_TRUE(contains(guiManagerHeader, "bimIssueOverlayPins()"));
   EXPECT_TRUE(contains(guiManagerHeader, "screenErrorPixels"));
@@ -8253,9 +8254,10 @@ TEST(RenderingConventionTests, BimUiGapControlsExposeGracefulPlaceholders) {
   EXPECT_TRUE(contains(guiManager, "Schedules and Quantities"));
   EXPECT_TRUE(contains(guiManager, "BimScheduleClassStoreyRows"));
   EXPECT_TRUE(contains(guiManager, "Material totals"));
-  EXPECT_TRUE(contains(guiManager, "Model Compare"));
-  EXPECT_TRUE(contains(guiManager, "Capture compare baseline"));
-  EXPECT_TRUE(contains(guiManager, "compareBimModels"));
+  EXPECT_TRUE(contains(guiManager, "drawBimRevisionComparePanel"));
+  EXPECT_TRUE(contains(revisionPanel, "Model Compare"));
+  EXPECT_TRUE(contains(revisionPanel, "Capture baseline"));
+  EXPECT_TRUE(contains(revisionPanel, "drawBimRevisionCompareOverlay"));
   EXPECT_TRUE(contains(guiManager, "Search and Filters"));
   EXPECT_TRUE(contains(guiManager, "Search filter values"));
   EXPECT_TRUE(contains(guiManager, "Clear all BIM filters"));

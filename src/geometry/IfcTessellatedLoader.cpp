@@ -742,9 +742,11 @@ struct ReferenceWalkBudget {
 class IfcModelBuilder {
 public:
   IfcModelBuilder(std::unordered_map<uint32_t, Entity> entities,
-                  float importScale, std::stop_token stop, ProfileSchema schema)
+                  float importScale, std::stop_token stop, ProfileSchema schema,
+                  RevisionSourceEvidence *revision = nullptr)
       : entities_(std::move(entities)),
-        importScale_(sanitizeImportScale(importScale)), stop_(stop), profileSchema_(schema) {
+        importScale_(sanitizeImportScale(importScale)), stop_(stop), profileSchema_(schema),
+        revision_(revision) {
     sortedEntityIds_.reserve(entities_.size());
     for (const auto &[id, _] : entities_) {
       checkCancellation();
@@ -791,6 +793,8 @@ public:
     appendProductElements();
     appendFallbackElements();
     appendSemanticOpeningBounds();
+    if (revision_)
+      captureRevisionCoordinateFrame();
     finishImportReport();
     compactDrawableGeometry();
     checkCancellation();
@@ -2108,6 +2112,92 @@ private:
             sourceUnit.metersPerUnit / model_.unitMetadata.effectiveImportScale,
             sourceUnit.sourceUnits,
             assignment ? "IFCPROJECT.UnitsInContext" : "sole unassigned IFC SI length unit"};
+  }
+
+  void captureRevisionCoordinateFrame() {
+    const Entity *operation = nullptr;
+    for (const auto id : sortedEntityIds_) {
+      checkCancellation();
+      const auto *candidate = entity(id);
+      if (candidate->type == "IFCPROPERTYSET" &&
+          upperAscii(stringValue(argAt(*candidate, 2)).value_or("")) == "EPSET_MAPCONVERSION") {
+        revision_->coordinateDiagnostic = "Legacy IFC property-based map conversion is unsupported.";
+        return;
+      }
+      if (candidate->type != "IFCMAPCONVERSION" &&
+          candidate->type != "IFCMAPCONVERSIONSCALED" &&
+          candidate->type != "IFCRIGIDOPERATION")
+        continue;
+      if (operation || candidate->type != "IFCMAPCONVERSION") {
+        revision_->coordinateDiagnostic = "The IFC uses multiple or unsupported map coordinate operations.";
+        return;
+      }
+      operation = candidate;
+    }
+    if (!operation)
+      return;
+
+    const auto contextId = firstRef(*operation, 0);
+    const auto targetId = firstRef(*operation, 1);
+    const auto *context = contextId ? entity(*contextId) : nullptr;
+    const auto *target = targetId ? entity(*targetId) : nullptr;
+    if (!context || context->type != "IFCGEOMETRICREPRESENTATIONCONTEXT" ||
+        numberValue(argAt(*context, 2)) != 3 ||
+        !target || target->type != "IFCPROJECTEDCRS") {
+      revision_->coordinateDiagnostic = "The IFC map conversion requires a 3D context and projected CRS.";
+      return;
+    }
+    const auto crsName = stringValue(argAt(*target, 0));
+    const auto wcsId = firstRef(*context, 4);
+    const auto wcs = wcsId ? semanticAxisPlacement(*wcsId) : std::nullopt;
+    const auto projectUnit = model_.semanticUnitContext->sourceMetersPerUnit;
+    std::optional<double> mapUnit = projectUnit;
+    if (const auto unitId = firstRef(*target, 6)) {
+      const auto *unit = entity(*unitId);
+      const auto physical = unit ? semanticLengthUnit(*unit) : LengthUnitMetadata{};
+      mapUnit = physical.authored ? std::optional{physical.metersPerUnit} : std::nullopt;
+    }
+    const auto easting = numberValue(argAt(*operation, 2));
+    const auto northing = numberValue(argAt(*operation, 3));
+    const auto height = numberValue(argAt(*operation, 4));
+    const auto directionX = numberValue(argAt(*operation, 5));
+    const auto directionY = numberValue(argAt(*operation, 6));
+    const auto scale = numberValue(argAt(*operation, 7)).value_or(1.0);
+    const double axisX = directionX.value_or(1.0);
+    const double axisY = directionY.value_or(0.0);
+    const double axisLength = std::hypot(axisX, axisY);
+    if (!crsName || crsName->empty() || !wcs || !projectUnit || !mapUnit ||
+        !easting || !northing || !height || directionX.has_value() != directionY.has_value() ||
+        !std::isfinite(axisLength) || axisLength <= 0.0 ||
+        !std::isfinite(scale) || scale <= 0.0) {
+      revision_->coordinateDiagnostic = "The IFC projected CRS has incomplete coordinate or unit metadata.";
+      return;
+    }
+
+    // Compare physical metres. This IFC operation must account for the
+    // difference between project and map length units without deforming solids.
+    const double metricScale = scale * *mapUnit / *projectUnit;
+    if (!std::isfinite(metricScale) || std::abs(metricScale - 1.0) > 1e-8) {
+      revision_->coordinateDiagnostic = "The IFC map conversion scales physical geometry beyond its declared unit conversion.";
+      return;
+    }
+
+    glm::dmat4 mapFromWcs(1.0);
+    mapFromWcs[0] = {axisX / axisLength, axisY / axisLength, 0.0, 0.0};
+    mapFromWcs[1] = {-axisY / axisLength, axisX / axisLength, 0.0, 0.0};
+    mapFromWcs[3] = glm::dvec4(*mapUnit * glm::dvec3(*easting, *northing, *height), 1.0);
+    glm::dmat4 wcsInMetres = *wcs;
+    wcsInMetres[3] = glm::dvec4(*projectUnit * glm::dvec3((*wcs)[3]), 1.0);
+    const glm::dmat4 rendererAxes(container::geometry::zUpForwardYToRendererAxes());
+    revision_->commonFromProjectMeters =
+        rendererAxes * mapFromWcs * glm::inverse(wcsInMetres) * glm::transpose(rendererAxes);
+    revision_->coordinateReference = upperAscii(*crsName);
+    // Datum labels distinguish local vertical references with the same plan CRS.
+    constexpr std::array datumFields{"Geodetic datum", "Vertical datum", "Projection", "Zone"};
+    for (size_t index = 0; index < datumFields.size(); ++index) {
+      if (const auto label = stringValue(argAt(*target, index + 2)); label && !label->empty())
+        revision_->coordinateReference += std::string(" | ") + datumFields[index] + " " + upperAscii(*label);
+    }
   }
 
   glm::mat4 importUnitTransform() const {
@@ -7818,6 +7908,27 @@ private:
     // Raw geometry fixtures have no products; color groups are not products.
   }
 
+  void appendDrawable(dotbim::Element element, const glm::mat4 &productFromDrawable) {
+    model_.elements.push_back(std::move(element));
+    if (revision_)
+      revision_->productFromDrawable.push_back(productFromDrawable);
+  }
+
+  std::optional<glm::mat4> preciseOpeningPlacement(const Entity &host, const Entity &opening) {
+    const auto productPlacement = [&](const Entity &product) -> std::optional<glm::dmat4> {
+      const auto reference = firstRef(product, 5);
+      return reference ? semanticLocalPlacement(*reference) : std::optional{glm::dmat4(1.0)};
+    };
+    const auto hostPose = productPlacement(host);
+    const auto openingPose = productPlacement(opening);
+    if (!hostPose || !openingPose)
+      return std::nullopt;
+    const glm::dmat3 hostInverseRotation = glm::transpose(glm::dmat3(*hostPose));
+    glm::dmat4 relative(hostInverseRotation * glm::dmat3(*openingPose));
+    relative[3] = glm::dvec4(hostInverseRotation * glm::dvec3((*openingPose)[3] - (*hostPose)[3]), 1.0);
+    return glm::mat4(relative);
+  }
+
   bool appendVoidedProductElement(const Entity &product,
                                   const glm::mat4 &placement,
                                   std::span<const GeometryInstance> instances,
@@ -7868,9 +7979,16 @@ private:
       const glm::mat4 openingPlacement =
           openingPlacementRef.has_value() ? localPlacement(*openingPlacementRef)
                                           : glm::mat4(1.0f);
-      const glm::mat4 openingToHostGeometry =
+      glm::mat4 openingToHostGeometry =
           glm::inverse(hostInstance.transform) * glm::inverse(placement) *
           openingPlacement * openingInstances.front().transform;
+      if (revision_) {
+        const auto relative = preciseOpeningPlacement(product, *opening);
+        if (!relative)
+          return false;
+        openingToHostGeometry = glm::inverse(hostInstance.transform) * *relative *
+                                openingInstances.front().transform;
+      }
       // Transforming a rotated box to its AABB would over-cut the host. Only
       // axis-preserving transforms can use this analytic subtraction path.
       for (int column = 0; column < 3; ++column) {
@@ -7905,7 +8023,7 @@ private:
     element.color = group->color;
     element.type = product.type;
     applyProductMetadata(element, metadata);
-    model_.elements.push_back(std::move(element));
+    appendDrawable(std::move(element), hostInstance.transform);
     return true;
   }
 
@@ -7955,10 +8073,16 @@ private:
         return false;
       const auto openingPlacement =
           location ? localPlacement(*location) : glm::mat4(1);
+      std::optional<glm::mat4> relative;
+      if (revision_) {
+        relative = preciseOpeningPlacement(product, *opening);
+        if (!relative)
+          return false;
+      }
       for (const auto &instance : openingInstances) {
         auto cut = evaluateSolid(instance.geometryId, visiting);
-        const auto transform =
-            solidTransform(inverseHost * openingPlacement * instance.transform);
+        const auto transform = solidTransform(
+            (relative ? *relative : inverseHost * openingPlacement) * instance.transform);
         if (!cut || !transform)
           return false;
         for (auto original : cut->GetMeshGL64().runOriginalID)
@@ -7993,7 +8117,7 @@ private:
         element.transform = unitTransform * placement;
         element.type = product.type;
         applyProductMetadata(element, metadata);
-        model_.elements.push_back(std::move(element));
+        appendDrawable(std::move(element), glm::mat4(1.0f));
       }
     if (model_.elements.size() == start)
       reportGeometryIssue(
@@ -8096,7 +8220,7 @@ private:
             element.authoredServiceRouteSegmentPoints =
                 authoredServiceAxisSegments(instance.geometryId);
           }
-          model_.elements.push_back(std::move(element));
+          appendDrawable(std::move(element), instance.transform);
         }
       }
       if (model_.elements.size() == elementStart) {
@@ -8145,6 +8269,17 @@ private:
                                   product.type == "IFCOPENINGSTANDARDCASE"))
       openingsWithSemanticPlacement_.emplace_back(product.id,
                                                   model_.semanticProducts.size());
+    if (revision_) {
+      auto metadata = productMetadata(product);
+      const auto *placement = argAt(product, 5);
+      const bool hasRepresentation = firstRef(product, 6).has_value();
+      const bool expectsGeometry = hasRepresentation &&
+          product.type != "IFCOPENINGELEMENT" && product.type != "IFCOPENINGSTANDARDCASE";
+      revision_->products.push_back({product.id, std::move(metadata.objectType),
+          std::move(metadata.storeyName), std::move(metadata.materialName),
+          std::move(metadata.properties), (!placement || placement->kind == StepValue::Kind::Omitted) &&
+              hasRepresentation, expectsGeometry});
+    }
     model_.semanticProducts.push_back(std::move(semantic));
   }
 
@@ -8314,7 +8449,7 @@ private:
         element.type = entity(id)->type;
         element.sourceId = "#" + std::to_string(id);
         element.isRepresentationOnly = true;
-        model_.elements.push_back(std::move(element));
+        appendDrawable(std::move(element), glm::mat4(1.0f));
       }
     }
   }
@@ -8324,6 +8459,7 @@ private:
   float importScale_{1.0f};
   std::stop_token stop_;
   ProfileSchema profileSchema_{};
+  RevisionSourceEvidence *revision_{};
   LengthUnitMetadata unitMetadata_{};
   float unitScale_{1.0f};
   uint32_t nextMeshId_{1};
@@ -8371,6 +8507,16 @@ Model LoadFromStep(std::string_view stepText, float importScale,
   container::util::checkModelImportCancellation(stop);
   return IfcModelBuilder(parseEntities(stepText, stop), importScale, stop,
                         profileSchema(stepText, stop)).build();
+}
+
+Model LoadRevisionFromStep(std::string_view stepText, RevisionSourceEvidence &evidence,
+                           std::stop_token stop) {
+  container::util::checkModelImportCancellation(stop);
+  RevisionSourceEvidence captured;
+  auto model = IfcModelBuilder(parseEntities(stepText, stop), 1.0f, stop,
+                               profileSchema(stepText, stop), &captured).build();
+  evidence = std::move(captured);
+  return model;
 }
 
 Model LoadFromFile(const std::filesystem::path &path, float importScale,
