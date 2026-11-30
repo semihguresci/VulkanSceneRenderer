@@ -1,9 +1,10 @@
 # Capture calibrated camera datasets
 
 `VulkanSceneRenderer --sensor-camera` records aligned colour, depth and labels
-from one IFC, IFCX or BIM model. It renders through a hidden window without
-editor UI and exits after the scheduled captures. A Vulkan-capable GPU is
-required. The capture route uses Lit Deferred raster, native resolution,
+from one IFC, IFCX or BIM model. By default it renders through a hidden window
+without editor UI and exits after the scheduled captures. Use `--sensor-headless`
+to capture without a display server. A Vulkan device is required. The capture
+route uses Lit Deferred raster, native resolution,
 1× MSAA and disabled TAA. Depth and labels cover opaque and alpha-mask
 surfaces. Alpha-blended surfaces are unsupported. A glTF or GLB assembly
 uses an explicit [glTF label sidecar](#capture-a-labelled-gltf-assembly).
@@ -147,6 +148,62 @@ with an explicit `worldFromCamera` pose. This form uses the same column-major
 metric matrix as frame metadata and takes the place of `worldFromBase` and
 `baseFromCamera` in a single-view capture.
 
+## Capture without a display server
+
+Add `--sensor-headless` to `--sensor-camera` or `--write-sensor-gltf-labels`.
+The renderer allocates an offscreen image for each frame slot and retires it
+with the same submission fences that protect the color, depth and label
+readbacks. Each capture uses the dimensions in its camera spec.
+
+```bash
+renderer=./out/build/linux-release/VulkanSceneRenderer
+env -u DISPLAY -u WAYLAND_DISPLAY "$renderer" --sensor-headless \
+    --model assembly.glb --sensor-camera camera-static.json \
+    --sensor-gltf-labels assembly-labels.json --sensor-normals \
+    --sensor-output out/headless-camera --render-technique deferred-raster \
+    --msaa 1 --no-taa
+```
+
+Use a Vulkan 1.4 device with a graphics-and-compute queue, dynamic rendering,
+synchronization2, timeline semaphores, descriptor indexing with runtime arrays
+and partially bound variable-count bindings, nonuniform sampled-image and
+storage-buffer indexing, buffer device address, indirect draw counts, and
+maintenance4, 5 and 6. The renderer also uses geometry shaders, anisotropic
+samplers, fragment stores and atomics, shader draw parameters, host query
+reset, multi-draw indirect and indirect first instance, and helper-invocation
+demotion.
+The Deferred G-buffer needs eight color attachments and a `D32_SFLOAT_S8_UINT`
+or `D24_UNORM_S8_UINT` attachment with sampling and transfer support. It uses
+RGBA8 UNORM for albedo and RGBA32F for material data. RGBA16F scene color and
+R32 UINT IDs require color attachment, sampled, storage, and transfer
+support. The final offscreen target uses single-sample BGRA8 or RGBA8 with
+blending and transfer-source support. Ray queries are optional.
+
+Initialization and unsupported device or format failures exit with a nonzero
+status. An interrupted capture leaves its completed frame files in the output
+directory and only a complete capture publishes `dataset.json`. Start another
+capture in a fresh directory. The optional `--sensor-benchmark` report lists
+the physical device, driver and `captureTarget`.
+
+The Linux regression starts the renderer without X11 or Wayland environment
+variables and exercises multiple resolutions, interruption and a subsequent
+capture. Enable it on a Vulkan runner with the Khronos validation layer.
+
+```bash
+CONTAINER_RUN_GPU_SENSOR_CAMERA_HEADLESS=1 ctest --test-dir out/build/linux-release \
+    --output-on-failure -R '^headless_sensor_camera_gpu_regression$'
+```
+
+The matched-device Windows parity regression requires exact UINT instance and
+class labels and allows an absolute difference of 0.003 in scene-linear RGB
+and 0.0003 m in axial depth. Its normal tolerance is 0.003 per component.
+
+```powershell
+$env:CONTAINER_RUN_GPU_SENSOR_CAMERA = '1'
+ctest --test-dir out/build/windows-release -C Release --output-on-failure `
+    -R '^headless_sensor_camera_parity_regression$'
+```
+
 ## Capture from a seeded recipe
 
 Keep the recipe, class map, labelled assets, and glTF sidecars in one portable
@@ -268,6 +325,9 @@ Use the same renderer build, GPU and driver for a byte-for-byte check. The
 single-frame dataset carries its recipe split through to the
 [annotation exporter](sensor-annotation-export.md).
 
+Add `--headless` to `capture-sample` for the offscreen Vulkan route. Use the
+same capture target when verifying a replay against a prior receipt.
+
 ## Run and resume a capture batch
 
 Use `sampleCount` in each recipe source to request multiple views. The batch
@@ -300,6 +360,9 @@ then stop before launching the next one. A cancelled runner exits with code
 the remaining IDs. It also recovers a verified sample published just before
 an interrupted checkpoint. Use the same recipe inputs, renderer executable,
 and compiled shaders. A job allows one writer at a time.
+
+Use `--headless` on both `run` and `resume` for offscreen Vulkan captures.
+The batch records its capture target with its renderer fingerprint.
 
 `batch.json` records the immutable recipe, input receipts, renderer fingerprint
 and sample count. `progress.json` records the latest checkpoint. Each directory

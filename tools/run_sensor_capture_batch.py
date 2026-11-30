@@ -50,9 +50,12 @@ class RendererInputs:
             self._stamp = stamp
 
 
-def batch_manifest(recipe, renderer):
-    return {"schema": "container.sensor-capture-batch", "version": 1,
-            **recipe.batch_inputs(), "renderer": renderer.identity}
+def batch_manifest(recipe, renderer, headless=False):
+    manifest = {"schema": "container.sensor-capture-batch", "version": 1,
+                **recipe.batch_inputs(), "renderer": renderer.identity}
+    if headless:
+        manifest["captureTarget"] = "offscreen"
+    return manifest
 
 
 @contextmanager
@@ -84,8 +87,8 @@ def report_progress(batch):
     print(json.dumps(progress, ensure_ascii=True), flush=True)
 
 
-def run_batch(recipe, renderer, output, create, validation):
-    manifest = batch_manifest(recipe, renderer)
+def run_batch(recipe, renderer, output, create, validation, headless=False):
+    manifest = batch_manifest(recipe, renderer, headless)
     with cancel_on_signal() as signalled, open_batch(output, manifest, create=create) as batch:
         batch.reconcile(recipe)
         if batch.progress["state"] == "complete":
@@ -111,7 +114,8 @@ def run_batch(recipe, renderer, output, create, validation):
                 with tempfile.TemporaryDirectory(prefix=".capture-", dir=batch.root) as directory:
                     stage = Path(directory)
                     receipt = stage_sample(recipe.sample(sample_id), renderer.path, stage,
-                                           validation=validation, executable=renderer.identity["executable"], log=log)
+                                           validation=validation, executable=renderer.identity["executable"],
+                                           log=log, headless=headless)
                     renderer.check_shaders()
                     batch.publish_sample(stage / "dataset", sample_path(batch.root, sample_id), receipt)
                     batch.commit_sample(receipt)
@@ -140,7 +144,8 @@ def inspect_batch(output, include_samples, stream):
     progress.pop("runToken", None)
     document = {
         "batch": {"sampleCount": manifest["sampleCount"], "sourceCount": len(manifest["sources"]),
-                  "recipe": manifest["recipe"], "renderer": manifest["renderer"]["executable"]},
+                  "recipe": manifest["recipe"], "renderer": manifest["renderer"]["executable"],
+                  "captureTarget": manifest.get("captureTarget", "window")},
         "progress": progress, "cancelRequested": requested,
     }
     if not include_samples:
@@ -185,6 +190,7 @@ def main(argv=None):
     for command in (validate, run, resume):
         command.add_argument("recipe", type=Path)
         command.add_argument("--renderer", type=Path, required=True)
+        command.add_argument("--headless", action="store_true", help="capture without a window system or swapchain")
     for command in (run, resume):
         command.add_argument("--output", type=Path, required=True)
         command.add_argument("--validation", action="store_true", help="enable Vulkan validation for each capture")
@@ -205,9 +211,9 @@ def main(argv=None):
         recipe = load_recipe(args.recipe)
         renderer = RendererInputs(args.renderer)
         if args.command == "validate":
-            print(json.dumps(batch_manifest(recipe, renderer), ensure_ascii=True))
+            print(json.dumps(batch_manifest(recipe, renderer, args.headless), ensure_ascii=True))
             return 0
-        return run_batch(recipe, renderer, args.output, args.command == "run", args.validation)
+        return run_batch(recipe, renderer, args.output, args.command == "run", args.validation, args.headless)
     except (OSError, ValueError) as error:
         print(f"Capture batch: {error}", file=sys.stderr)
         return 1
