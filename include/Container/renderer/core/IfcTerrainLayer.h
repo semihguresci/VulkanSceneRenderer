@@ -10,6 +10,8 @@
 
 namespace container::renderer {
 
+struct SiteMapTerrainDrape;
+
 struct IfcTerrainRaster {
   geometry::terrain::RasterElevationWindow samples;
   std::array<double, 6> cropAffine;
@@ -23,7 +25,8 @@ struct IfcTerrainRaster {
 
 [[nodiscard]] bool AppendIfcTerrainMesh(geometry::dotbim::Model& model,
     std::unordered_map<uint32_t, std::vector<geometry::TriangleLod>>& lods,
-    const util::SiteLayer& layer, const IfcTerrainRaster& raster, std::stop_token stop);
+    const util::SiteLayer& layer, const IfcTerrainRaster& raster, std::stop_token stop,
+    SiteMapTerrainDrape* drape = nullptr);
 
 [[nodiscard]] std::string IfcTerrainSourceId(std::string_view layerKey);
 [[nodiscard]] std::string_view IfcTerrainLayerKey(std::string_view sourceId) noexcept;

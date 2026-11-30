@@ -740,6 +740,7 @@ void GuiManager::drawIfcSiteFrame() {
   }
 
   if (!state.site) return;
+  if (ImGui::SmallButton("Open Site Map")) openIfcSiteMap();
   drawIfcTerrainPick();
   if (ImGui::TreeNode("Layer references")) {
     drawIfcSiteLayers(*state.site);
@@ -922,6 +923,47 @@ void GuiManager::drawIfcSiteSectionOverlay(const GuiPanelBounds &clipBounds, con
   draw->PopClipRect();
 }
 
+void GuiManager::drawIfcSiteMapOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const {
+  const auto& state = ifcSourcesUiState_;
+  const auto& pick = state.siteMap.pick;
+  if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() || (!ifcSourcesVisible_ && !ifcSiteMapVisible_) ||
+      !state.site || !pick || clipBounds.size.x <= 0.0f || clipBounds.size.y <= 0.0f)
+    return;
+
+  const auto& frame = state.site->frame;
+  const auto& [east, north] = pick->selection.eastNorthMetres;
+  const auto project = pick->projectMetres ? *pick->projectMetres
+      : util::ProjectCoordinates(frame, {east, north, frame.originMetres[2]});
+  auto* viewport = ImGui::GetMainViewport();
+  const auto point = renderer::ProjectMeasurementPoint(viewProjection,
+      glm::dvec2(viewport->Size.x, viewport->Size.y), glm::dvec3(project[0], project[1], project[2]));
+  if (!point) return;
+  const ImVec2 pixel{viewport->Pos.x + static_cast<float>(point->screenPixels.x),
+                     viewport->Pos.y + static_cast<float>(point->screenPixels.y)};
+  const ImVec2 min{clipBounds.position.x, clipBounds.position.y};
+  const ImVec2 max{min.x + clipBounds.size.x, min.y + clipBounds.size.y};
+  if (!ImRect(min, max).Contains(pixel)) return;
+
+  auto* draw = ImGui::GetBackgroundDrawList(viewport);
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  draw->PushClipRect(min, max, true);
+  draw->AddCircle(pixel, 7.0f * dpi, kSectionMarkerBackground, 0, 4.0f * dpi);
+  draw->AddCircle(pixel, 7.0f * dpi, kSectionMarkerColor, 0, 1.8f * dpi);
+  if (pick->projectMetres)
+    draw->AddCircleFilled(pixel, 2.5f * dpi, kSectionMarkerColor);
+
+  const char* label = pick->projectMetres ? "Map point" : "Map point at site origin height";
+  const auto text = ImGui::CalcTextSize(label);
+  if (text.x + 8.0f * dpi < clipBounds.size.x) {
+    const float x = std::clamp(pixel.x + 12.0f * dpi, min.x + 4.0f * dpi, max.x - text.x - 4.0f * dpi);
+    const float y = pixel.y - text.y * 0.5f;
+    draw->AddRectFilled({x - 3.0f * dpi, y - dpi}, {x + text.x + 3.0f * dpi, y + text.y + dpi},
+                        kSectionMarkerBackground, 2.0f * dpi);
+    draw->AddText({x, y}, kSectionMarkerColor, label);
+  }
+  draw->PopClipRect();
+}
+
 void GuiManager::drawIfcSiteLayers(const util::SiteWorkspace &site) {
   const auto &state = ifcSourcesUiState_;
   ImGui::TextWrapped("Register local terrain, imagery, or survey files in the site's projected CRS. "
@@ -937,7 +979,9 @@ void GuiManager::drawIfcSiteLayers(const util::SiteWorkspace &site) {
       ImGui::TextWrapped("%s", util::pathToUtf8(layer.path).c_str());
       if (index < state.siteLayerDiagnostics.size() && !state.siteLayerDiagnostics[index].empty())
         ImGui::TextWrapped("%s", state.siteLayerDiagnostics[index].c_str());
-      ImGui::TextWrapped("%s: %s", kSiteLayerNames[static_cast<size_t>(layer.kind)], layer.horizontalReference.c_str());
+      const auto kindName = layer.kind == util::SiteLayerKind::Vector
+          ? "Vector" : kSiteLayerNames[static_cast<size_t>(layer.kind)];
+      ImGui::TextWrapped("%s: %s", kindName, layer.horizontalReference.c_str());
       ImGui::TextWrapped("Axis order: %s", kSiteAxisLabels[static_cast<size_t>(layer.axisOrder)]);
       ImGui::TextWrapped("Scale: %.12g metres per unit", layer.metresPerUnit);
       ImGui::TextWrapped("Vertical reference: %s", layer.verticalReference.empty() ? "Unknown" : layer.verticalReference.c_str());

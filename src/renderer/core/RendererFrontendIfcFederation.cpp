@@ -6,16 +6,21 @@
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
 #include "Container/renderer/core/IfcTerrainLayer.h"
+#include "Container/renderer/core/SiteMapDrape.h"
 #include "Container/renderer/lighting/DdgiManager.h"
 #include "Container/renderer/picking/PickClip.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
 #include "Container/renderer/scene/CameraController.h"
 #include "Container/utility/GuiManager.h"
+#include "Container/utility/AllocationManager.h"
+#include "Container/utility/FrameSyncManager.h"
 #include "Container/utility/IfcFederationWorkspace.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/ReviewProjectRecovery.h"
 #include "Container/utility/SceneManager.h"
+#include "Container/utility/SiteMapData.h"
 #include "Container/utility/SwapChainManager.h"
+#include "Container/utility/TextureImageData.h"
 
 #include <algorithm>
 #include <cctype>
@@ -23,8 +28,10 @@
 #include <cmath>
 #include <format>
 #include <future>
+#include <imgui_impl_vulkan.h>
 #include <random>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -39,6 +46,11 @@ using Command = ui::IfcSourcesCommand;
 using Coordinates = util::IfcFederationCoordinateEvidence;
 using Units = util::IfcFederationUnitEvidence;
 
+struct LoadedSiteMapLayer {
+  std::shared_ptr<const util::SiteMapImage> image;
+  std::shared_ptr<const util::SiteMapVector> vector;
+};
+
 struct FederationDocument {
   util::IfcFederationWorkspace workspace;
   fs::path path;
@@ -52,11 +64,15 @@ struct FederationDocument {
   std::vector<SourceState> states;
   std::vector<std::string> siteLayerDiagnostics;
   std::vector<std::shared_ptr<const IfcTerrainRaster>> terrainRasters;
+  std::vector<LoadedSiteMapLayer> mapLayers;
+  std::shared_ptr<const SiteMapAtlas> mapAtlas;
+  std::string mapDiagnostic;
 };
 
 struct PreparedFederation {
   FederationDocument document;
   std::optional<BimManager::PreparedScene> scene;
+  std::array<std::vector<std::byte>, 2> drapePixels;
   bool replaceGeometry{true};
 };
 
@@ -177,12 +193,102 @@ std::optional<util::SiteResidual> SiteCheckResidual(const FederationDocument& do
   return util::CompareSitePoint(site.frame, layer, check.projectMetres, check.layerCoordinates, reference);
 }
 
+LoadedSiteMapLayer ReadMapLayer(const FederationDocument& document, util::SiteLayer& layer,
+                                bool verify, std::stop_token stop) {
+  LoadedSiteMapLayer loaded;
+  util::ContentFingerprint fingerprint;
+  if (layer.kind == util::SiteLayerKind::Imagery) {
+    auto image = util::ReadSiteMapImage(layer.path, stop);
+    size_t pixels = size_t(image.width) * image.height;
+    for (const auto& active : document.mapLayers) {
+      if (active.image) pixels += size_t(active.image->width) * active.image->height;
+    }
+    if (pixels > util::kMaxSiteMapImagePixels)
+      throw std::runtime_error("The workspace exceeds its decoded orthophoto pixel budget.");
+    fingerprint = image.fingerprint;
+    loaded.image = std::make_shared<util::SiteMapImage>(std::move(image));
+  } else if (layer.kind == util::SiteLayerKind::Vector) {
+    auto vector = util::ReadSiteMapVector(layer.path, layer.horizontalReference, stop);
+    const auto countCoordinates = [](const util::SiteMapVector& map) {
+      size_t count = 0;
+      for (const auto& feature : map.features)
+        for (const auto& part : feature.parts)
+          for (const auto& path : part.paths) count += path.size();
+      return count;
+    };
+    size_t coordinates = countCoordinates(vector);
+    size_t features = vector.features.size();
+    for (const auto& active : document.mapLayers) {
+      if (active.vector) {
+        coordinates += countCoordinates(*active.vector);
+        features += active.vector->features.size();
+      }
+    }
+    if (coordinates > util::kMaxSiteMapCoordinateCount || features > util::kMaxSiteMapFeatureCount)
+      throw std::runtime_error("The workspace exceeds its vector feature budget.");
+    fingerprint = vector.fingerprint;
+    loaded.vector = std::make_shared<util::SiteMapVector>(std::move(vector));
+  } else {
+    throw std::runtime_error("Choose an orthophoto or projected GeoJSON layer.");
+  }
+  if (verify && fingerprint != layer.fingerprint)
+    throw std::runtime_error("The map layer differs from the registered revision.");
+  layer.fingerprint = std::move(fingerprint);
+  return loaded;
+}
+
+std::array<util::SiteMapPoint, 4> TerrainOutline(const util::SiteLayer& layer, const IfcTerrainRaster& raster) {
+  const auto grid = raster.grid();
+  const auto& affine = grid.pixelCenterTransform;
+  const auto at = [&](double column, double row) {
+    return util::SiteMapPoint{
+        layer.metresPerUnit * (affine[0] + affine[1] * column + affine[2] * row),
+        layer.metresPerUnit * (affine[3] + affine[4] * column + affine[5] * row)};
+  };
+  const double right = grid.width - 1.0, bottom = grid.height - 1.0;
+  return {at(0, 0), at(right, 0), at(right, bottom), at(0, bottom)};
+}
+
+void GrowMapBounds(std::optional<std::array<double, 4>>& bounds, const util::SiteMapPoint& point) {
+  if (!bounds) bounds = std::array{point[0], point[1], point[0], point[1]};
+  auto& b = *bounds;
+  b = {std::min(b[0], point[0]), std::min(b[1], point[1]),
+       std::max(b[2], point[0]), std::max(b[3], point[1])};
+}
+
+void PrepareMapAtlas(FederationDocument& document, std::stop_token stop) {
+  document.mapAtlas.reset();
+  document.mapDiagnostic.clear();
+  if (!document.workspace.site) return;
+  std::vector<SiteMapDrapeInput> inputs;
+  std::optional<std::array<double, 4>> terrainBounds;
+  const auto& layers = document.workspace.site->layers;
+  for (size_t index = 0; index < layers.size(); ++index) {
+    const auto& layer = layers[index];
+    const auto& map = document.mapLayers[index];
+    if (layer.map && layer.map->visible && layer.map->opacity > 0.0 && (map.image || map.vector)) {
+      inputs.push_back({*layer.map, map.image.get(), map.vector.get()});
+    }
+    const auto& loaded = document.terrainRasters[index];
+    if (!layer.terrain || !layer.terrain->visible || !loaded) continue;
+    for (const auto& point : TerrainOutline(layer, *loaded)) GrowMapBounds(terrainBounds, point);
+  }
+  if (!inputs.empty()) {
+    auto atlas = ComposeSiteMapAtlas(inputs, terrainBounds, stop);
+    if (!atlas.rgba.empty()) document.mapAtlas = std::make_shared<SiteMapAtlas>(std::move(atlas));
+  }
+}
+
 void InspectSiteLayers(FederationDocument& document, std::stop_token stop) {
   document.siteLayerDiagnostics.clear();
   document.terrainRasters.clear();
+  document.mapLayers.clear();
+  document.mapAtlas.reset();
+  document.mapDiagnostic.clear();
   if (!document.workspace.site) return;
   auto& site = *document.workspace.site;
   document.terrainRasters.resize(site.layers.size());
+  document.mapLayers.resize(site.layers.size());
   for (size_t index = 0; index < site.layers.size(); ++index) {
     auto& layer = site.layers[index];
     auto& diagnostic = document.siteLayerDiagnostics.emplace_back();
@@ -192,6 +298,8 @@ void InspectSiteLayers(FederationDocument& document, std::stop_token stop) {
         document.terrainRasters[index] = LoadIfcTerrainRaster(proposed, site.frame,
             AvailableTerrainSamples(site, index), true, stop);
         layer = std::move(proposed);
+      } else if (layer.map) {
+        document.mapLayers[index] = ReadMapLayer(document, layer, true, stop);
       } else if (util::FingerprintFileContent(layer.path, stop) != layer.fingerprint) {
         diagnostic = "The file differs from the registered revision.";
       }
@@ -255,17 +363,21 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
     layer.horizontalReference = util::NormalizeSiteReference(layer.horizontalReference);
     layer.verticalReference = util::NormalizeSiteReference(layer.verticalReference);
     std::shared_ptr<const IfcTerrainRaster> terrain;
+    LoadedSiteMapLayer map;
     if (layer.terrain) {
       terrain = LoadIfcTerrainRaster(layer, site.frame, AvailableTerrainSamples(site, site.layers.size()), false, stop);
     } else {
       layer.projectFromSource = util::BuildSiteLayerTransform(site.frame, layer);
-      layer.fingerprint = util::FingerprintFileContent(layer.path, stop);
+      if (layer.map) map = ReadMapLayer(document, layer, false, stop);
+      else layer.fingerprint = util::FingerprintFileContent(layer.path, stop);
     }
     site.layers.push_back(std::move(layer));
     document.siteLayerDiagnostics.emplace_back();
     document.terrainRasters.push_back(std::move(terrain));
+    document.mapLayers.push_back(std::move(map));
     util::ValidateIfcFederationWorkspace(document.workspace);
-    if (!site.layers.back().terrain) return {.document = std::move(document), .replaceGeometry = false};
+    if (!site.layers.back().terrain && !site.layers.back().map)
+      return {.document = std::move(document), .replaceGeometry = false};
     break;
   }
   case Command::SetSiteFrame: {
@@ -277,6 +389,8 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
     if (entering) document.workspace.key = NewWorkspaceKey();
     if (!document.workspace.site) document.workspace.site.emplace();
     auto& site = *document.workspace.site;
+    if (util::NormalizeSiteReference(site.frame.horizontalReference) != frame.horizontalReference)
+      site.mapSelection.reset();
     site.frame = std::move(frame);
     for (auto& layer : site.layers) layer.projectFromSource = util::BuildSiteLayerTransform(site.frame, layer);
     util::ValidateIfcFederationWorkspace(document.workspace);
@@ -287,6 +401,8 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
   case Command::SetTerrainWindow:
   case Command::SetTerrainVisibility:
   case Command::ExportTerrainSamples:
+  case Command::SetSiteMapLayer:
+  case Command::MoveSiteMapLayer:
   case Command::RemoveSiteLayer: {
     if (!document.workspace.site) throw std::runtime_error("Set the site frame first.");
     auto& site = *document.workspace.site;
@@ -308,16 +424,41 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
       ExportIfcTerrainSamples(util::pathFromUtf8(request.path), site.frame, layer,
                               *document.terrainRasters[index], stop);
       return {.document = std::move(document), .replaceGeometry = false};
+    } else if (request.command == Command::SetSiteMapLayer) {
+      if (!layer.map || !request.siteMapLayer) throw std::runtime_error("Choose a site map overlay.");
+      const auto& style = *request.siteMapLayer;
+      const bool paintAgain = layer.map->visible != style.visible || layer.map->opacity != style.opacity ||
+                              (layer.kind == util::SiteLayerKind::Vector && layer.map->color != style.color);
+      layer.map = *request.siteMapLayer;
+      util::ValidateIfcFederationWorkspace(document.workspace);
+      if (!paintAgain) return {.document = std::move(document), .replaceGeometry = false};
+    } else if (request.command == Command::MoveSiteMapLayer) {
+      if (!layer.map || (request.siteMapMove != -1 && request.siteMapMove != 1))
+        throw std::runtime_error("Choose a site map overlay and an order direction.");
+      auto other = static_cast<std::ptrdiff_t>(index) + request.siteMapMove;
+      while (other >= 0 && other < static_cast<std::ptrdiff_t>(site.layers.size()) &&
+             !site.layers[other].map) other += request.siteMapMove;
+      if (other < 0 || other >= static_cast<std::ptrdiff_t>(site.layers.size()))
+        return {.document = std::move(document), .replaceGeometry = false};
+      std::swap(site.layers[index], site.layers[other]);
+      std::swap(document.siteLayerDiagnostics[index], document.siteLayerDiagnostics[other]);
+      std::swap(document.terrainRasters[index], document.terrainRasters[other]);
+      std::swap(document.mapLayers[index], document.mapLayers[other]);
     } else {
       if (site.section && site.section->terrainLayerKey == layer.key)
         throw std::runtime_error("Clear the site section before removing its terrain layer.");
       if (std::ranges::any_of(site.checks, [&](const auto& check) { return check.layerKey == request.sourceKey; }))
         throw std::runtime_error("Remove the control checks for this site layer first.");
-      const bool hadTerrain = layer.terrain && document.terrainRasters[index];
+      const bool redraw = (layer.terrain && document.terrainRasters[index]) || layer.map.has_value();
+      if (site.mapSelection && site.mapSelection->layerKey == layer.key) {
+        site.mapSelection->layerKey.clear();
+        site.mapSelection->featureKey.clear();
+      }
       site.layers.erase(site.layers.begin() + index);
       document.siteLayerDiagnostics.erase(document.siteLayerDiagnostics.begin() + index);
       document.terrainRasters.erase(document.terrainRasters.begin() + index);
-      if (!hadTerrain) return {.document = std::move(document), .replaceGeometry = false};
+      document.mapLayers.erase(document.mapLayers.begin() + index);
+      if (!redraw) return {.document = std::move(document), .replaceGeometry = false};
     }
     break;
   }
@@ -406,17 +547,27 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
   }
   util::ValidateIfcFederationWorkspace(document.workspace);
   std::unordered_map<uint32_t, std::vector<geometry::TriangleLod>> terrainLods;
+  std::array<std::vector<std::byte>, 2> drapePixels;
   if (document.workspace.site) {
+    try {
+      PrepareMapAtlas(document, stop);
+    } catch (const std::exception& error) {
+      if (request.command != Command::Open || stop.stop_requested()) throw;
+      document.mapDiagnostic = error.what();
+    }
+    std::optional<SiteMapTerrainDrape> drape;
+    if (document.mapAtlas) drape.emplace(document.workspace.site->frame, *document.mapAtlas);
     const auto& layers = document.workspace.site->layers;
     for (size_t index = 0; index < layers.size(); ++index) {
       const auto& layer = layers[index];
       const auto& loaded = document.terrainRasters[index];
       if (layer.terrain && layer.terrain->visible && loaded &&
-          AppendIfcTerrainMesh(composition.model, terrainLods, layer, *loaded, stop))
+          AppendIfcTerrainMesh(composition.model, terrainLods, layer, *loaded, stop, drape ? &*drape : nullptr))
         fingerprints.push_back(layer.fingerprint);
     }
+    if (drape) drapePixels = std::move(drape->pixels);
   }
-  PreparedFederation prepared{std::move(document)};
+  PreparedFederation prepared{.document = std::move(document), .drapePixels = std::move(drapePixels)};
   if (!composition.model.elements.empty()) {
     const auto& key = prepared.document.workspace.key;
     const auto digest = util::FingerprintContent(std::span(
@@ -578,6 +729,83 @@ std::optional<double> SiteSectionGroundHeight(const SiteSectionProfile& section,
   return std::lerp(hit->fromProjectHeightMetres, hit->toProjectHeightMetres, blend);
 }
 
+util::SiteMapSelection SelectMapLocation(const FederationDocument& document, util::SiteMapPoint en, double tolerance) {
+  const auto& layers = document.workspace.site->layers;
+  for (size_t index = layers.size(); index-- > 0;) {
+    const auto& overlay = layers[index];
+    const auto& vector = document.mapLayers[index].vector;
+    if (overlay.map && overlay.map->visible && overlay.map->opacity > 0 && vector) {
+      if (const auto hit = util::HitSiteMapVector(*vector, en, tolerance))
+        return {hit->point, overlay.key, vector->features[hit->featureIndex].key};
+    }
+  }
+  return {.eastNorthMetres = en};
+}
+
+bool InsideTerrainCrop(const geometry::TerrainGridView& grid, double easting, double northing) {
+  const auto& a = grid.pixelCenterTransform;
+  const auto determinant = a[1] * a[5] - a[2] * a[4];
+  const double e = easting - a[0], n = northing - a[3];
+  const double column = (a[5] * e - a[2] * n) / determinant;
+  const double row = (a[1] * n - a[4] * e) / determinant;
+  return column >= 0 && column <= grid.width - 1.0 && row >= 0 && row <= grid.height - 1.0;
+}
+
+ui::IfcSiteMapPickUi ReadSiteMapSelection(const FederationDocument& document, const util::SiteMapSelection& selected) {
+  const auto& site = *document.workspace.site;
+  const auto& en = selected.eastNorthMetres;
+  ui::IfcSiteMapPickUi result{.selection = selected};
+  bool imageryVisible = false, imageryHasHole = false;
+  for (size_t index = site.layers.size(); index-- > 0;) {
+    const auto& layer = site.layers[index];
+    if (!layer.map) continue;
+    const auto& overlay = document.mapLayers[index];
+    if (layer.key == selected.layerKey) {
+      result.featureLayer = layer.name;
+      if (overlay.vector) {
+        const auto feature = std::ranges::find(overlay.vector->features, selected.featureKey, &util::SiteMapFeature::key);
+        if (feature != overlay.vector->features.end()) {
+          result.featureName = feature->id;
+          for (const auto& attribute : feature->attributes)
+            result.attributes.emplace_back(attribute.name, attribute.value);
+        }
+      }
+    }
+    if (!overlay.image || !layer.map->visible || layer.map->opacity <= 0 || result.imagePixel) continue;
+    imageryVisible = true;
+    const auto sample = util::SampleSiteMapImage(*overlay.image, en);
+    if (sample.coverage == util::SiteMapImageCoverage::NoData) imageryHasHole = true;
+    if (sample.coverage == util::SiteMapImageCoverage::Covered) {
+      result.imageryName = layer.name;
+      result.imagePixel = std::array{sample.column, sample.row};
+    }
+  }
+  result.imageryStatus = result.imagePixel ? "Orthophoto covered" : imageryHasHole ? "Imagery NoData" :
+                         imageryVisible ? "Outside imagery coverage" : "No visible orthophoto";
+
+  bool insideTerrain = false;
+  for (const auto role : {util::SiteTerrainRole::Ground, util::SiteTerrainRole::Surface}) {
+    for (size_t index = 0; index < site.layers.size() && !result.projectMetres; ++index) {
+      const auto& layer = site.layers[index];
+      const auto& raster = document.terrainRasters[index];
+      if (!raster || !layer.terrain || !layer.terrain->visible || layer.terrain->role != role) continue;
+      const auto grid = raster->grid();
+      const double e = en[0] / layer.metresPerUnit, n = en[1] / layer.metresPerUnit;
+      if (const auto sample = geometry::SampleTerrainElevation(grid, e, n)) {
+        const auto project = glm::make_mat4(layer.projectFromSource.data()) * glm::dvec4{e, n, *sample, 1.0};
+        result.projectMetres = SitePointFrom(glm::dvec3(project));
+        result.elevationMetres = util::SiteCoordinates(site.frame, *result.projectMetres)[2];
+        result.elevationQualified = HasQualifiedTerrainHeight(site.frame, layer);
+      } else {
+        insideTerrain |= InsideTerrainCrop(grid, e, n);
+      }
+    }
+  }
+  result.terrainStatus = result.projectMetres ? "Elevation available" : insideTerrain ? "Elevation NoData" :
+                         "Outside terrain coverage";
+  return result;
+}
+
 } // namespace
 
 struct RendererFrontend::IfcFederationSession {
@@ -592,6 +820,19 @@ struct RendererFrontend::IfcFederationSession {
   std::optional<SiteSectionCacheKey> sectionKey;
   SiteSectionProfile sectionProfile;
   std::optional<ui::IfcSiteSectionProbeUi> sectionProbe;
+  uint64_t mapPickGeneration{UINT64_MAX};
+  std::optional<ui::IfcSiteMapPickUi> mapPick;
+  std::optional<util::SiteMapSelection> mapPickSelection;
+  std::shared_ptr<const SiteMapAtlas> previewAtlas;
+  material::TextureResource mapTexture;
+  std::shared_ptr<const gpu::AllocationManager::TextureAllocationLease> mapTextureLease;
+  std::shared_ptr<const gpu::AllocationManager::TextureAllocationLease> drapeLease;
+  std::vector<scene::SceneManager::SiteMapTextureView> drapeViews;
+  std::tuple<uint64_t, uint64_t, uint64_t> drapeRevisions{};
+  VkDescriptorSet mapDescriptor{VK_NULL_HANDLE};
+  VkFormat mapFormat{VK_FORMAT_UNDEFINED};
+  std::string mapPreviewError;
+  std::string mapDrapeError;
   Command preparing{};
   std::string affectedSource;
   std::string diagnostic;
@@ -618,6 +859,32 @@ bool RendererFrontend::hasVisibleIfcTerrain() const {
 
 void RendererFrontend::clearIfcTerrainPick() {
   if (ifcFederation_) ifcFederation_->terrainPick.reset();
+}
+
+void RendererFrontend::locateIfcSiteMapFromViewport(glm::dvec3 project, uint32_t objectIndex) {
+  if (!ifcFederation_ || !ifcFederation_->active.workspace.site) return;
+  auto& document = ifcFederation_->active;
+  auto& site = *document.workspace.site;
+  if (!site.mapSelection &&
+      !std::ranges::any_of(site.layers, [](const auto& layer) { return layer.map.has_value(); })) return;
+  // The terrain picker calls again with its original double-precision hit.
+  if (objectIndex != UINT32_MAX && subs_.bimManager) {
+    const auto metadata = subs_.bimManager->metadataForObject(objectIndex);
+    if (metadata && !IfcTerrainLayerKey(metadata->sourceId).empty()) return;
+  }
+  const auto en = util::SiteCoordinates(site.frame, SitePointFrom(project));
+  const auto extent = svc_.swapChainManager.extent();
+  const glm::dvec4 clip = glm::dmat4(buffers_.cameraData.unjitteredViewProj) * glm::dvec4(project, 1.0);
+  double tolerance = 0.5;
+  if (extent.width > 0 && clip.w > 0) {
+    const auto nearby = glm::dmat4(buffers_.cameraData.inverseViewProj) *
+        (clip + glm::dvec4(8.0 * clip.w / extent.width, 0.0, 0.0, 0.0));
+    if (nearby.w != 0) {
+      const double step = std::hypot(nearby.x / nearby.w - project.x, nearby.z / nearby.w - project.z);
+      if (std::isfinite(step)) tolerance = std::clamp(step, 0.01, 20.0);
+    }
+  }
+  site.mapSelection = SelectMapLocation(document, {en[0], en[1]}, tolerance);
 }
 
 bool RendererFrontend::selectIfcTerrainAtCursor(uint32_t objectIndex, const container::gpu::CameraData& camera,
@@ -647,6 +914,7 @@ bool RendererFrontend::selectIfcTerrainAtCursor(uint32_t objectIndex, const cont
   ifcFederation_->terrainPick = ui::IfcTerrainPickUiState{.key = layer.key, .name = layer.name,
       .projectMetres = project, .siteMetres = util::SiteCoordinates(site.frame, project),
       .rawElevation = hit->elevation, .heightVerified = HasQualifiedTerrainHeight(site.frame, layer)};
+  locateIfcSiteMapFromViewport(hit->projectPosition, UINT32_MAX);
   return true;
 }
 
@@ -682,10 +950,49 @@ bool RendererFrontend::readIfcFederationSitePoint(uint32_t objectIndex, glm::dve
   return true;
 }
 
+void RendererFrontend::retireIfcSiteMapPreview() {
+  if (!ifcFederation_) return;
+  auto& session = *ifcFederation_;
+  if (session.mapDescriptor)
+    ImGui_ImplVulkan_RemoveTexture(std::exchange(session.mapDescriptor, VK_NULL_HANDLE));
+  session.mapTexture = {};
+  session.mapTextureLease.reset();
+  session.previewAtlas.reset();
+  session.mapFormat = VK_FORMAT_UNDEFINED;
+  session.mapPreviewError.clear();
+}
+
+void RendererFrontend::refreshIfcSiteMapDrapeViews() {
+  if (!ifcFederation_ || !ifcFederation_->drapeLease || !subs_.sceneManager) return;
+  auto& session = *ifcFederation_;
+  auto& scene = *subs_.sceneManager;
+  const auto revisions = [&] {
+    return std::tuple{scene.generationEpoch(), scene.materialResourceRevision(),
+                      scene.materialTextureDescriptorRevision()};
+  };
+  if (session.drapeRevisions == revisions()) return;
+  try {
+    subs_.frameSyncManager->waitForAllFrames();
+    if (subs_.ddgiManager) subs_.ddgiManager->synchronizeAsync();
+    scene.setSiteMapTextureViews(session.drapeViews);
+    session.mapDrapeError.clear();
+  } catch (const std::exception& error) {
+    session.mapDrapeError = error.what();
+  }
+  session.drapeRevisions = revisions();
+}
+
 void RendererFrontend::stopIfcFederation() {
   if (!ifcFederation_) return;
   ifcFederation_->stop.request_stop();
   if (ifcFederation_->pending.valid()) ifcFederation_->pending.wait();
+  if (ifcFederation_->mapDescriptor || ifcFederation_->drapeLease)
+    subs_.frameSyncManager->waitForAllFrames();
+  if (ifcFederation_->drapeLease) {
+    if (subs_.ddgiManager) subs_.ddgiManager->synchronizeAsync();
+    subs_.sceneManager->setSiteMapTextureViews({});
+  }
+  retireIfcSiteMapPreview();
   ifcFederation_.reset();
 }
 
@@ -790,11 +1097,68 @@ void RendererFrontend::processIfcFederationUi() {
     session.sectionProbe = std::move(probe);
   };
 
-  const auto install = [&](std::optional<BimManager::PreparedScene>& scene, bool keepView) {
+  const auto locateMap = [&](const ui::IfcSiteMapLocate& location) {
+    auto& site = session.active.workspace.site;
+    if (!site) throw std::runtime_error("Set the site frame first.");
+    const auto& en = location.eastNorthMetres;
+    if (!std::isfinite(location.toleranceMetres) || location.toleranceMetres < 0.0)
+      throw std::runtime_error("The site map pick tolerance is invalid.");
+    (void)util::ProjectCoordinates(site->frame, {en[0], en[1], site->frame.originMetres[2]});
+    auto selection = SelectMapLocation(session.active, en, std::min(location.toleranceMetres, 20.0));
+    const auto pick = ReadSiteMapSelection(session.active, selection);
+    if (pick.projectMetres && subs_.cameraController) {
+      const glm::vec3 world(SitePointTo(*pick.projectMetres));
+      if (std::isfinite(world.x) && std::isfinite(world.y) && std::isfinite(world.z)) {
+        const auto clip = buffers_.cameraData.unjitteredViewProj * glm::vec4(world, 1.0f);
+        if (clip.w <= 0.f || clip.z < 0.f || clip.z > clip.w ||
+            std::abs(clip.x) > clip.w || std::abs(clip.y) > clip.w) {
+          subs_.cameraController->setSelectionPivotOverride({.center = world, .radius = 1.f, .valid = true});
+          subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
+        }
+      }
+    }
+    site->mapSelection = std::move(selection);
+    session.mapPick = pick;
+    session.mapPickSelection = site->mapSelection;
+    session.mapPickGeneration = session.generation;
+  };
+
+  const auto install = [&](std::optional<BimManager::PreparedScene>& scene, bool keepView,
+                           const SiteMapAtlas* atlas = nullptr,
+                           std::array<std::vector<std::byte>, 2>* drapePixels = nullptr) {
     finishEditGestures();
     if (subs_.ddgiManager) subs_.ddgiManager->synchronizeAsync();
     if (vkDeviceWaitIdle(svc_.ctx.deviceWrapper->device()) != VK_SUCCESS)
       throw std::runtime_error("Could not retire the previous IFC scene's GPU work.");
+    std::shared_ptr<const gpu::AllocationManager::TextureAllocationLease> drapeLease;
+    auto& sceneManager = *subs_.sceneManager;
+    std::vector<scene::SceneManager::SiteMapTextureView> drapeViews;
+    if (atlas && drapePixels && (!(*drapePixels)[0].empty() || !(*drapePixels)[1].empty())) {
+      std::array<VkImageView, 2> views{};
+      auto batch = svc_.allocationManager.beginTextureAllocationBatch();
+      for (size_t role = 0; role < views.size(); ++role) {
+        auto& bytes = (*drapePixels)[role];
+        if (bytes.empty()) continue;
+        material::TextureImageData image{.format = VK_FORMAT_R8G8B8A8_SRGB, .authoredMipChain = true};
+        image.mips.push_back({atlas->width, atlas->height, std::move(bytes)});
+        const auto texture = svc_.allocationManager.createTextureFromImageData(
+            "IFC site map drape", image, svc_.ctx.deviceWrapper->asyncComputeSharingFamilies());
+        views[role] = texture.imageView;
+      }
+      drapeLease = batch.commit();
+      for (size_t role = 0; role < views.size(); ++role) {
+        if (!views[role]) continue;
+        const auto& anchor = SiteMapTerrainAnchorTexture(
+            role == 0 ? util::SiteTerrainRole::Ground : util::SiteTerrainRole::Surface);
+        const auto source = sceneManager.loadMaterialTextureSourceFromBytes(
+            anchor.name, anchor.encodedBytes, true, anchor.samplerIndex, false);
+        const auto index = source.runtimeResource();
+        const auto* resource = sceneManager.materialTextureResource(index);
+        if (!resource || !resource->allocationIdentity)
+          throw std::runtime_error("Could not bind the IFC terrain drape.");
+        drapeViews.push_back({index, resource->allocationIdentity, views[role]});
+      }
+    }
     std::unique_ptr<BimManager> candidate;
     const auto publishDescriptors = [&](const BimManager* manager) {
       publishSceneObjectDescriptors();
@@ -817,12 +1181,18 @@ void RendererFrontend::processIfcFederationUi() {
     subs_.bimManager.swap(candidate);
     try {
       syncSceneProviders();
+      if (session.drapeLease || drapeLease) sceneManager.setSiteMapTextureViews(drapeViews);
     } catch (...) {
       subs_.bimManager.swap(candidate);
       publishDescriptors(subs_.bimManager.get());
       syncSceneProviders();
       throw;
     }
+    session.drapeLease = std::move(drapeLease);
+    session.drapeViews = std::move(drapeViews);
+    session.drapeRevisions = {sceneManager.generationEpoch(), sceneManager.materialResourceRevision(),
+                              sceneManager.materialTextureDescriptorRevision()};
+    session.mapDrapeError.clear();
     const auto previousVisibility = bimViewpointVisibility_;
     setBimViewpointVisibility(keepView ? previousVisibility.get() : nullptr);
     activeAuxiliaryModelPath_.clear();
@@ -857,9 +1227,25 @@ void RendererFrontend::processIfcFederationUi() {
         const bool opening = session.preparing == Command::Open || ifcFederationWorkspaceKey().empty();
         if (candidate.replaceGeometry && !opening)
           candidate.document.workspace.selection = CaptureSelection(session.active, subs_.bimManager.get(), selectedBimObjectIndex_);
+        // A viewport click can arrive while an overlay is being rebuilt.
+        // Keep that location in the new snapshot and drop a removed feature's identity.
+        if (!opening && candidate.document.workspace.site && session.active.workspace.site) {
+          auto& site = *candidate.document.workspace.site;
+          const auto& before = *session.active.workspace.site;
+          if (util::NormalizeSiteReference(site.frame.horizontalReference) ==
+              util::NormalizeSiteReference(before.frame.horizontalReference)) {
+            site.mapSelection = before.mapSelection;
+            if (site.mapSelection && !site.mapSelection->layerKey.empty() &&
+                std::ranges::find(site.layers, site.mapSelection->layerKey, &util::SiteLayer::key) == site.layers.end()) {
+              site.mapSelection->layerKey.clear();
+              site.mapSelection->featureKey.clear();
+            }
+          }
+        }
         const bool entering = ifcFederationWorkspaceKey().empty();
         if (entering) updateReviewRecovery(true);
-        if (candidate.replaceGeometry) install(candidate.scene, !opening);
+        if (candidate.replaceGeometry)
+          install(candidate.scene, !opening, candidate.document.mapAtlas.get(), &candidate.drapePixels);
         session.active = std::move(candidate.document);
         if (entering) {
           reviewProject_.reset();
@@ -971,6 +1357,10 @@ void RendererFrontend::processIfcFederationUi() {
         if (!request->siteSectionLocate) throw std::runtime_error("Select a location in the site section.");
         locateSection(*request->siteSectionLocate);
         break;
+      case Command::LocateSiteMap:
+        if (!request->siteMapLocate) throw std::runtime_error("Select a location in the site map.");
+        locateMap(*request->siteMapLocate);
+        break;
       default: {
         session.stop = std::stop_source{};
         session.preparing = request->command;
@@ -990,6 +1380,33 @@ void RendererFrontend::processIfcFederationUi() {
     gui.setStatusMessage("IFC Sources: " + session.diagnostic);
   }
 
+  const auto& atlas = session.active.mapAtlas;
+  const VkFormat previewFormat = svc_.swapChainManager.needsShaderSrgbEncoding()
+      ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R8G8B8A8_SRGB;
+  if (session.previewAtlas != atlas || (atlas && session.mapFormat != previewFormat) ||
+      (session.mapDescriptor && !svc_.allocationManager.textureImageMatches(session.mapTexture))) {
+    if (session.mapDescriptor) subs_.frameSyncManager->waitForAllFrames();
+    retireIfcSiteMapPreview();
+    session.previewAtlas = atlas;
+    session.mapFormat = previewFormat;
+    if (atlas) {
+      VkDescriptorSet descriptor{};
+      try {
+        auto batch = svc_.allocationManager.beginTextureAllocationBatch();
+        auto texture = svc_.allocationManager.createTextureFromRgbaPixels("IFC site map",
+            std::as_bytes(std::span(atlas->rgba)), atlas->width, atlas->height, previewFormat);
+        descriptor = ImGui_ImplVulkan_AddTexture(texture.imageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (!descriptor) throw std::runtime_error("Could not allocate a map preview descriptor.");
+        session.mapTextureLease = batch.commit();
+        session.mapTexture = std::move(texture);
+        session.mapDescriptor = descriptor;
+      } catch (const std::exception& error) {
+        if (descriptor) ImGui_ImplVulkan_RemoveTexture(descriptor);
+        session.mapPreviewError = error.what();
+      }
+    }
+  }
+
   ui::IfcSourcesUiState state{.documentGeneration = session.generation,
       .workspacePath = util::pathToUtf8(session.active.path), .busy = session.pending.valid(),
       .diagnostic = session.diagnostic, .diagnosticIsError = session.error};
@@ -999,6 +1416,18 @@ void RendererFrontend::processIfcFederationUi() {
   state.siteSectionProfile = session.sectionProfile.display;
   state.siteSectionProbe = session.sectionProbe;
   if (state.site) {
+    auto& map = state.siteMap;
+    map.textureId = reinterpret_cast<uint64_t>(session.mapDescriptor);
+    if (atlas) map.boundsMetres = atlas->boundsMetres;
+    map.diagnostic = session.active.mapDiagnostic.empty() ? session.mapPreviewError : session.active.mapDiagnostic;
+    if (map.diagnostic.empty()) map.diagnostic = session.mapDrapeError;
+    if (session.mapPickGeneration != session.generation || session.mapPickSelection != state.site->mapSelection) {
+      session.mapPickSelection = state.site->mapSelection;
+      session.mapPick = session.mapPickSelection
+          ? std::optional{ReadSiteMapSelection(session.active, *session.mapPickSelection)} : std::nullopt;
+      session.mapPickGeneration = session.generation;
+    }
+    map.pick = session.mapPick;
     if (pickedSource()) state.pickedProjectMetres = SitePointFrom(glm::dvec3(selectionNavigationAnchor_.point));
     if (session.siteResidualGeneration != session.generation) {
       session.siteResiduals.clear();
@@ -1010,6 +1439,13 @@ void RendererFrontend::processIfcFederationUi() {
     const auto* manager = subs_.bimManager.get();
     for (size_t index = 0; index < state.site->layers.size(); ++index) {
       const auto& layer = state.site->layers[index];
+      if (layer.map) {
+        const auto& loaded = session.active.mapLayers[index];
+        map.layers.push_back({.key = layer.key, .name = layer.name,
+            .diagnostic = state.siteLayerDiagnostics[index], .kind = layer.kind, .settings = *layer.map,
+            .available = bool(loaded.image || loaded.vector),
+            .featureCount = loaded.vector ? loaded.vector->features.size() : 0});
+      }
       if (layer.kind != util::SiteLayerKind::Terrain) continue;
       const auto& raster = session.active.terrainRasters[index];
       ui::IfcTerrainLayerUiState row{.key = layer.key,
@@ -1017,6 +1453,11 @@ void RendererFrontend::processIfcFederationUi() {
               !layer.terrain->visible ? "Hidden" : "Loaded",
           .diagnostic = session.active.siteLayerDiagnostics[index]};
       if (raster) {
+        if (layer.terrain->visible) {
+          const auto outline = TerrainOutline(layer, *raster);
+          map.terrainOutlines.push_back(outline);
+          if (!atlas) for (const auto& point : outline) GrowMapBounds(map.boundsMetres, point);
+        }
         row.tilesRead = raster->samples.tilesRead;
         row.cacheHits = raster->samples.cacheHits;
         row.peakWorkingBytes = raster->samples.peakWorkingBytes;

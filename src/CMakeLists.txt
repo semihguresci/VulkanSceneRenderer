@@ -33,6 +33,12 @@ target_compile_features(VulkanSceneRenderer_ifc_federation PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_ifc_federation PUBLIC VulkanSceneRenderer_fingerprint
     PRIVATE nlohmann_json::nlohmann_json)
 
+add_library(VulkanSceneRenderer_site_map utility/SiteMapData.cpp renderer/core/SiteMapDrape.cpp)
+target_compile_features(VulkanSceneRenderer_site_map PUBLIC cxx_std_23)
+target_link_libraries(VulkanSceneRenderer_site_map PUBLIC VulkanSceneRenderer_fingerprint
+    PRIVATE VulkanSceneRenderer_ifc_federation VulkanSceneRenderer_gpu_resource
+    VulkanSceneRenderer_texture_codecs VulkanSceneRenderer_stb Dep_Math nlohmann_json::nlohmann_json)
+
 find_package(tinyxml2 CONFIG REQUIRED)
 add_library(VulkanSceneRenderer_bim_ids
     utility/BimIdsValidation.cpp
@@ -389,7 +395,7 @@ target_link_libraries(VulkanSceneRenderer_renderer PUBLIC
 )
 target_link_libraries(VulkanSceneRenderer_renderer PRIVATE manifold::manifold
     VulkanSceneRenderer_review_project VulkanSceneRenderer_bim_ids VulkanSceneRenderer_ifc_federation
-    VulkanSceneRenderer_terrain_io)
+    VulkanSceneRenderer_terrain_io VulkanSceneRenderer_site_map)
 
 # Add subdirectories
 # CPU image decoding has no scene/UI dependency. Geometry image-source

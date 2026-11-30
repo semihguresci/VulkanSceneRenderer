@@ -18,7 +18,7 @@ using SitePoint = std::array<double, 3>;
 using SiteMatrix = std::array<double, 16>;
 
 enum class SiteAxisOrder { EastingNorthingHeight, NorthingEastingHeight };
-enum class SiteLayerKind { Terrain, Imagery, Survey };
+enum class SiteLayerKind { Terrain, Imagery, Survey, Vector };
 
 enum class SiteTerrainRole { Ground, Surface };
 
@@ -63,6 +63,22 @@ struct SiteVerticalConversion {
   bool operator==(const SiteVerticalConversion&) const = default;
 };
 
+struct SiteMapLayerSettings {
+  bool visible{true};
+  double opacity{1.0};
+  std::array<uint8_t, 3> color{77, 181, 220};
+  std::string sourceDate, sourceScale;
+  bool operator==(const SiteMapLayerSettings&) const = default;
+};
+
+struct SiteMapSelection {
+  std::array<double, 2> eastNorthMetres{};
+  // A feature key retains the JSON identifier type. Both keys are empty for
+  // a point in the map with no vector feature selected.
+  std::string layerKey, featureKey;
+  bool operator==(const SiteMapSelection&) const = default;
+};
+
 struct SiteLayer {
   std::string key;
   std::string name;
@@ -78,6 +94,7 @@ struct SiteLayer {
   SiteMatrix projectFromSource{};
   // For a loaded raster, fingerprint covers its metadata and requested crop.
   std::optional<SiteTerrainSettings> terrain;
+  std::optional<SiteMapLayerSettings> map;
   bool operator==(const SiteLayer&) const = default;
 };
 
@@ -105,6 +122,7 @@ struct SiteWorkspace {
   std::vector<SiteLayer> layers;
   std::vector<SiteCheckPoint> checks;
   std::optional<SiteSection> section;
+  std::optional<SiteMapSelection> mapSelection;
   bool operator==(const SiteWorkspace&) const = default;
 };
 

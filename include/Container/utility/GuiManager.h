@@ -819,7 +819,13 @@ struct BimIdsValidationUiRequests {
 enum class IfcSourcesCommand {
   Add, Rename, SetVisibility, Reload, ApplyPlacement, Open, Save, Cancel, Close,
   SetSiteFrame, AddSiteLayer, RemoveSiteLayer, SaveSiteCheck, RemoveSiteCheck,
-  SetTerrainWindow, SetTerrainVisibility, ExportTerrainSamples, SetSiteSection, LocateSiteSection
+  SetTerrainWindow, SetTerrainVisibility, ExportTerrainSamples, SetSiteSection, LocateSiteSection,
+  SetSiteMapLayer, MoveSiteMapLayer, LocateSiteMap
+};
+
+struct IfcSiteMapLocate {
+  std::array<double, 2> eastNorthMetres{};
+  double toleranceMetres{};
 };
 
 struct IfcSiteSectionLocate {
@@ -843,6 +849,9 @@ struct IfcSourcesRequest {
   std::optional<util::SiteTerrainSettings> terrainSettings;
   std::optional<util::SiteSection> siteSection;
   std::optional<IfcSiteSectionLocate> siteSectionLocate;
+  std::optional<util::SiteMapLayerSettings> siteMapLayer;
+  int siteMapMove{};
+  std::optional<IfcSiteMapLocate> siteMapLocate;
 };
 
 struct IfcSourcesUiRow {
@@ -893,6 +902,35 @@ struct IfcSiteSectionProbeUi {
   std::string verticalDiagnostic;
 };
 
+struct IfcSiteMapLayerUi {
+  std::string key, name, diagnostic;
+  util::SiteLayerKind kind{};
+  util::SiteMapLayerSettings settings;
+  bool available{};
+  size_t featureCount{};
+};
+
+struct IfcSiteMapPickUi {
+  util::SiteMapSelection selection;
+  std::optional<util::SitePoint> projectMetres;
+  std::optional<double> elevationMetres;
+  bool elevationQualified{};
+  std::string terrainStatus, imageryStatus;
+  std::string imageryName, featureName, featureLayer;
+  std::optional<std::array<uint32_t, 2>> imagePixel;
+  std::vector<std::pair<std::string, std::string>> attributes;
+};
+
+struct IfcSiteMapUiState {
+  uint64_t textureId{};
+  // West, south, east, north in site metres. Texture rows run north to south.
+  std::optional<std::array<double, 4>> boundsMetres;
+  std::vector<std::array<std::array<double, 2>, 4>> terrainOutlines;
+  std::vector<IfcSiteMapLayerUi> layers;
+  std::string diagnostic;
+  std::optional<IfcSiteMapPickUi> pick;
+};
+
 struct IfcSourcesUiState {
   std::vector<IfcSourcesUiRow> rows;
   uint64_t documentGeneration{};
@@ -909,6 +947,7 @@ struct IfcSourcesUiState {
   std::shared_ptr<const IfcSiteSectionProfileUi> siteSectionProfile;
   std::optional<IfcSiteSectionProbeUi> siteSectionProbe;
   std::optional<util::SitePoint> siteSectionPickedProjectMetres;
+  IfcSiteMapUiState siteMap;
 };
 
 enum class BimFloorPlanElevationMode : uint32_t {
@@ -1549,6 +1588,7 @@ public:
   }
   void drawComponentAlignmentOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const;
   void drawIfcSiteSectionOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const;
+  void drawIfcSiteMapOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const;
   void setExplodedAssemblyUiState(ExplodedAssemblyUiState state);
   [[nodiscard]] std::optional<ExplodedAssemblyRequest> consumeExplodedAssemblyRequest() {
     return std::exchange(explodedAssemblyRequest_, std::nullopt);
@@ -2207,6 +2247,8 @@ private:
   void drawBimIdsValidationPanel();
   void openIfcSources();
   void drawIfcSources(const GuiPanelBounds &workArea);
+  void openIfcSiteMap();
+  void drawIfcSiteMap(const GuiPanelBounds &workArea);
   void selectIfcSource(const IfcSourcesUiRow &source);
   void queueIfcSourcesRequest(IfcSourcesRequest request);
   void drawIfcSiteFrame();
@@ -2719,6 +2761,9 @@ private:
   bool ifcSiteCheckUsePick_{};
   util::SiteSection ifcSiteSectionDraft_;
   std::optional<util::SiteSection> ifcSiteSectionDraftApplied_;
+  struct IfcSiteMapPanelState;
+  std::shared_ptr<IfcSiteMapPanelState> ifcSiteMapPanel_;
+  bool ifcSiteMapVisible_{};
   struct IfcTerrainLayerDraft {
     std::string key;
     std::optional<util::SiteTerrainSettings> applied;

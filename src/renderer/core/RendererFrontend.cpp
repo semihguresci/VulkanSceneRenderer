@@ -2781,6 +2781,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   publishDdgiBimRoomPlanUi();
   publishRenderSetupUi();
   presentSceneControls();
+  refreshIfcSiteMapDrapeViews();
   updateGltfAnimation();
   processCaptureLightEvent();
   advancePhysics();
@@ -5561,6 +5562,7 @@ void RendererFrontend::selectBimObject(uint32_t objectIndex,
         .radius = bounds.valid ? std::max(bounds.radius, 0.25f) : 1.0f,
         .sceneNode = container::scene::SceneGraph::kInvalidNode,
         .bimObject = objectIndex};
+    locateIfcSiteMapFromViewport(glm::dvec3(*anchorPoint), objectIndex);
   }
   clearHoveredMeshNode();
   selectedDrawCommands_.clear();
@@ -8769,6 +8771,7 @@ void RendererFrontend::updateSwapchainRendering(VkFormat previousFormat) {
       if (subs_.guiManager->swapchainImageCount() != imageCount) {
         retireComfyUiPreview();
         retireLiveRobotPreviews();
+        retireIfcSiteMapPreview();
       }
       subs_.guiManager->updateSwapchainRendering(pass, imageCount);
     }
@@ -8945,6 +8948,7 @@ void RendererFrontend::recreateMsaaResources(
   if (guiWasInitialized) {
     retireComfyUiPreview();
     retireLiveRobotPreviews();
+    retireIfcSiteMapPreview();
     subs_.guiManager->shutdown(svc_.ctx.deviceWrapper->device());
   }
 
@@ -12157,6 +12161,7 @@ void RendererFrontend::presentSceneControls() {
     subs_.guiManager->drawMeasurementAnnotationsOverlay(workspace.center, measurementViewProjection);
   }
   subs_.guiManager->drawIfcSiteSectionOverlay(workspace.center, measurementViewProjection);
+  subs_.guiManager->drawIfcSiteMapOverlay(workspace.center, measurementViewProjection);
   const auto regionPath = surfaceSelection_ && surfaceSelection_->regionDrag
       ? std::span<const glm::dvec2>(surfaceSelection_->regionDrag->path) : std::span<const glm::dvec2>{};
   using PreviewTriangles = std::span<const std::array<glm::dvec3, 3>>;

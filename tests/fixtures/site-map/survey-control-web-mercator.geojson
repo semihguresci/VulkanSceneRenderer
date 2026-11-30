@@ -1,0 +1,8 @@
+{
+  "type": "FeatureCollection",
+  "crs": {"type": "name", "properties": {"name": "urn:ogc:def:crs:EPSG::3857"}},
+  "features": [
+    {"type": "Feature", "id": "survey-control", "properties": {"name": "Control point"},
+     "geometry": {"type": "Point", "coordinates": [926075.798927947, 6247901.355323285]}}
+  ]
+}

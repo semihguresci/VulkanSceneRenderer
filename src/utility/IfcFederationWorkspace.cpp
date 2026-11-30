@@ -27,6 +27,7 @@ constexpr uint32_t kFederationVersion = 1;
 constexpr uint32_t kSiteVersion = 2;
 constexpr uint32_t kTerrainVersion = 3;
 constexpr uint32_t kSectionVersion = 4;
+constexpr uint32_t kMapVersion = 5;
 constexpr size_t kMaxWorkspaceBytes = 2 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxKeyBytes = 128;
@@ -35,7 +36,7 @@ constexpr size_t kMaxReferenceBytes = 1024;
 constexpr size_t kMaxEvidenceBytes = 4096;
 constexpr std::array kUnitEvidence{"unknown"sv, "ifc"sv, "manual"sv};
 constexpr std::array kCoordinateEvidence{"unknown"sv, "sharedEngineering"sv, "ifcMapConversion"sv, "manual"sv};
-constexpr std::array kSiteLayerKinds{"terrain"sv, "imagery"sv, "survey"sv};
+constexpr std::array kSiteLayerKinds{"terrain"sv, "imagery"sv, "survey"sv, "vector"sv};
 constexpr std::array kSiteAxisOrders{"eastingNorthingHeight"sv, "northingEastingHeight"sv};
 constexpr std::array kTerrainRoles{"ground"sv, "surface"sv};
 
@@ -271,7 +272,24 @@ template <size_t Count>
           .hasNoData = raster.at("hasNoData").get<bool>(), .noData = ReadScale(raster.at("noData"))}};
 }
 
-[[nodiscard]] Json WriteSite(const SiteWorkspace& site, const fs::path& directory, bool includeTerrain) {
+[[nodiscard]] Json WriteMapLayer(const SiteMapLayerSettings& map) {
+  return {{"visible", map.visible}, {"opacity", map.opacity}, {"color", map.color},
+          {"sourceDate", map.sourceDate}, {"sourceScale", map.sourceScale}};
+}
+
+[[nodiscard]] SiteMapLayerSettings ReadMapLayer(const Json& value) {
+  Fields(value, 5);
+  const auto color = ReadNumbers<3>(value.at("color"));
+  if (!std::ranges::all_of(color, [](double channel) {
+        return channel >= 0 && channel <= 255 && std::floor(channel) == channel;
+      })) Invalid("invalid site map layer color");
+  return {.visible = value.at("visible").get<bool>(), .opacity = ReadNumber(value.at("opacity")),
+          .color = {static_cast<uint8_t>(color[0]), static_cast<uint8_t>(color[1]), static_cast<uint8_t>(color[2])},
+          .sourceDate = value.at("sourceDate").get<std::string>(),
+          .sourceScale = value.at("sourceScale").get<std::string>()};
+}
+
+[[nodiscard]] Json WriteSite(const SiteWorkspace& site, const fs::path& directory, uint32_t edition) {
   auto layers = Json::array();
   for (const auto& layer : site.layers) {
     Json conversion = nullptr;
@@ -282,7 +300,8 @@ template <size_t Count>
         {"horizontalReference", layer.horizontalReference}, {"verticalReference", layer.verticalReference},
         {"axisOrder", EnumName(layer.axisOrder, kSiteAxisOrders)}, {"metresPerUnit", layer.metresPerUnit},
         {"heightConversion", std::move(conversion)}, {"projectFromSource", layer.projectFromSource}};
-    if (includeTerrain) encoded["terrain"] = layer.terrain ? WriteTerrain(*layer.terrain) : Json(nullptr);
+    if (edition >= kTerrainVersion) encoded["terrain"] = layer.terrain ? WriteTerrain(*layer.terrain) : Json(nullptr);
+    if (edition >= kMapVersion) encoded["map"] = layer.map ? WriteMapLayer(*layer.map) : Json(nullptr);
     layers.push_back(std::move(encoded));
   }
   auto checks = Json::array();
@@ -303,12 +322,22 @@ template <size_t Count>
         {"startEastNorthMetres", section->startEastNorthMetres},
         {"endEastNorthMetres", section->endEastNorthMetres}};
   }
+  if (edition >= kMapVersion) {
+    if (!site.section) result["section"] = nullptr;
+    if (const auto& pick = site.mapSelection) {
+      result["mapSelection"] = {{"eastNorthMetres", pick->eastNorthMetres},
+          {"layerKey", pick->layerKey}, {"featureKey", pick->featureKey}};
+    } else {
+      result["mapSelection"] = nullptr;
+    }
+  }
   return result;
 }
 
 [[nodiscard]] SiteWorkspace ReadSite(const Json& value, const fs::path& directory, uint64_t edition) {
   const bool includeTerrain = edition >= kTerrainVersion;
-  Fields(value, edition >= kSectionVersion ? 4 : 3);
+  const bool includeMap = edition >= kMapVersion;
+  Fields(value, includeMap ? 5 : edition >= kSectionVersion ? 4 : 3);
   const auto& frame = value.at("frame");
   Fields(frame, 4);
   SiteWorkspace site{.frame = {
@@ -317,12 +346,18 @@ template <size_t Count>
       .originMetres = ReadNumbers<3>(frame.at("originMetres")),
       .projectXAngleDegrees = ReadNumber(frame.at("projectXAngleDegrees")),
   }};
-  if (edition >= kSectionVersion) {
+  if (edition >= kSectionVersion && (!includeMap || !value.at("section").is_null())) {
     const auto& section = value.at("section");
     Fields(section, 3);
     site.section = SiteSection{.terrainLayerKey = section.at("terrainLayerKey").get<std::string>(),
         .startEastNorthMetres = ReadNumbers<2>(section.at("startEastNorthMetres")),
         .endEastNorthMetres = ReadNumbers<2>(section.at("endEastNorthMetres"))};
+  }
+  if (includeMap && !value.at("mapSelection").is_null()) {
+    const auto& pick = value.at("mapSelection");
+    Fields(pick, 3);
+    site.mapSelection = SiteMapSelection{.eastNorthMetres = ReadNumbers<2>(pick.at("eastNorthMetres")),
+        .layerKey = pick.at("layerKey").get<std::string>(), .featureKey = pick.at("featureKey").get<std::string>()};
   }
   const auto& layers = value.at("layers");
   const auto& checks = value.at("checks");
@@ -331,7 +366,7 @@ template <size_t Count>
     Invalid("invalid site layer or control check list");
   site.layers.reserve(layers.size());
   for (const auto& entry : layers) {
-    Fields(entry, includeTerrain ? 12 : 11);
+    Fields(entry, includeMap ? 13 : includeTerrain ? 12 : 11);
     SiteLayer layer{
         .key = entry.at("key").get<std::string>(),
         .name = entry.at("name").get<std::string>(),
@@ -352,6 +387,8 @@ template <size_t Count>
     }
     if (includeTerrain && !entry.at("terrain").is_null())
       layer.terrain = ReadTerrain(entry.at("terrain"));
+    if (includeMap && !entry.at("map").is_null())
+      layer.map = ReadMapLayer(entry.at("map"));
     site.layers.push_back(std::move(layer));
   }
   site.checks.reserve(checks.size());
@@ -405,8 +442,13 @@ void GuardSaveDestination(const fs::path& target, const IfcFederationWorkspace& 
       Invalid("the workspace destination aliases an IFC or site layer source file");
   };
   for (const auto& source : workspace.sources) guard(source.path);
-  if (workspace.site)
-    for (const auto& layer : workspace.site->layers) guard(layer.path);
+  if (workspace.site) {
+    for (const auto& layer : workspace.site->layers) {
+      guard(layer.path);
+      if (layer.map && layer.kind == SiteLayerKind::Imagery)
+        guard(fs::path(layer.path).replace_extension(".pgw"));
+    }
+  }
 }
 
 } // namespace
@@ -464,7 +506,11 @@ void ValidateIfcFederationWorkspace(const IfcFederationWorkspace& workspace) {
   }
   if (workspace.site) {
     ValidateSiteWorkspace(*workspace.site);
-    for (const auto& layer : workspace.site->layers) ValidatePath(layer.path);
+    for (const auto& layer : workspace.site->layers) {
+      ValidatePath(layer.path);
+      if (layer.map && !HasExtension(layer.path, layer.kind == SiteLayerKind::Imagery ? ".png" : ".geojson"))
+        Invalid("map layers need a PNG with .pgw or a projected .geojson file");
+    }
   }
 }
 
@@ -477,7 +523,7 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
         !version.is_number_unsigned())
       Invalid("unsupported format or version");
     const auto edition = version.get<uint64_t>();
-    if (edition < kFederationVersion || edition > kSectionVersion)
+    if (edition < kFederationVersion || edition > kMapVersion)
       Invalid("unsupported format or version");
     const bool hasSiteReferences = edition >= kSiteVersion;
     Fields(root, hasSiteReferences ? 6 : 5);
@@ -493,7 +539,7 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
     if (hasSiteReferences && !root.at("site").is_null())
       workspace.site = ReadSite(root.at("site"), file.parent_path(), edition);
     if (edition >= kSectionVersion && !workspace.site)
-      Invalid("the section version requires a site section");
+      Invalid("the workspace version requires a site frame");
     ValidateIfcFederationWorkspace(workspace);
     return workspace;
   } catch (const Json::exception&) {
@@ -510,17 +556,19 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
   });
   const bool includeTerrain = workspace.site && std::ranges::any_of(workspace.site->layers,
       [](const auto& layer) { return layer.terrain.has_value(); });
+  const bool includeMap = workspace.site && (workspace.site->mapSelection ||
+      std::ranges::any_of(workspace.site->layers, [](const auto& layer) { return layer.map.has_value(); }));
   auto sources = Json::array();
   for (const auto& source : workspace.sources)
     sources.push_back(WriteSource(source, file.parent_path(), includeSiteReferences));
-  const auto version = workspace.site && workspace.site->section ? kSectionVersion :
+  const auto version = includeMap ? kMapVersion : workspace.site && workspace.site->section ? kSectionVersion :
       includeTerrain ? kTerrainVersion : includeSiteReferences ? kSiteVersion : kFederationVersion;
   Json root{{"format", kFormat}, {"version", version},
                   {"key", workspace.key},
                   {"sources", std::move(sources)},
                   {"selection", workspace.selection ? WriteSelection(*workspace.selection) : Json(nullptr)}};
   if (includeSiteReferences)
-    root["site"] = workspace.site ? WriteSite(*workspace.site, file.parent_path(), includeTerrain) : Json(nullptr);
+    root["site"] = workspace.site ? WriteSite(*workspace.site, file.parent_path(), version) : Json(nullptr);
   const auto bytes = root.dump(2) + '\n';
   if (bytes.size() > kMaxWorkspaceBytes) Invalid("the workspace file exceeds the 2 MiB limit");
   writeFileAtomically(file, bytes);

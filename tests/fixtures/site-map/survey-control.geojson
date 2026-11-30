@@ -1,0 +1,9 @@
+{
+"type": "FeatureCollection",
+"name": "survey-control-web-mercator",
+"crs": { "type": "name", "properties": { "name": "urn:ogc:def:crs:EPSG::25832" } },
+"xy_coordinate_resolution": 1e-09,
+"features": [
+{ "type": "Feature", "properties": { "id": "survey-control", "name": "Control point" }, "geometry": { "type": "Point", "coordinates": [ 450037.5, 5409988.5 ] } }
+]
+}
