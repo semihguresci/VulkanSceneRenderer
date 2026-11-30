@@ -329,6 +329,9 @@ def exercise(editor, expected_revision):
     assert abs(compact_overview['Inspect timing'][0] - compact_overview['Inspect viewport'][0]) < 30, compact_overview
     assert compact_overview['Inspect timing'][1] > compact_overview['Inspect viewport'][1], compact_overview
     editor.capture('diagnostics-overview-compact.png')
+    click('Inspect timing')
+    editor.observe('compact Overview opens Timing', lambda state: state.get('diagnosticsSection') == 'Timing')
+    choose_section('Overview')
     click('Window details')
     compact_summary = window_details()['nativeWidgets']
     assert compact_summary['Vulkan back buffer'][1] > compact_summary['Window client'][1], compact_summary

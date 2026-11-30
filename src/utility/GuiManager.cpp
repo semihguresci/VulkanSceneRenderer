@@ -16571,14 +16571,23 @@ void GuiManager::drawRendererDiagnosticsOverview() {
       ImGui::TextWrapped("Waiting for the first frame snapshot.");
       return;
     }
+    if (ImGui::SmallButton("Inspect timing"))
+      requestedRendererDiagnosticsTab_ = RendererDiagnosticsTab::Timing;
 
     const auto &summary = rendererTelemetry_.summary;
     const auto &retired = rendererTelemetry_.latestRetiredGraphics;
     const float cpuFrame = TelemetryPhaseMs(latest, GuiRendererTelemetryPhase::Frame);
-    const float metricWidth = ImGui::CalcTextSize("Graphics span").x + 2.0f * style.CellPadding.x;
-    const int columns = ImGui::GetContentRegionAvail().x >= 3.0f * metricWidth ? 3 : 1;
-    if (ImGui::BeginTable("##OverviewTiming", columns, ImGuiTableFlags_SizingStretchSame |
-                          ImGuiTableFlags_BordersInnerV)) {
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float labelWidth = ImGui::CalcTextSize("Graphics span").x;
+    const bool tiles = width >= 3.0f * (labelWidth + 2.0f * style.CellPadding.x);
+    const bool inlineValue = !tiles && width >= labelWidth + ImGui::CalcTextSize(kDiagnosticUnavailable).x +
+                                                 4.0f * style.CellPadding.x;
+    const int columns = tiles ? 3 : inlineValue ? 2 : 1;
+    if (ImGui::BeginTable("##OverviewTiming", columns, ImGuiTableFlags_BordersInnerV)) {
+      if (inlineValue) {
+        ImGui::TableSetupColumn("Metric", ImGuiTableColumnFlags_WidthFixed, labelWidth);
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
+      }
       const auto metric = [&](const char *label, float milliseconds, bool recorded) {
         ImGui::TableNextColumn();
         if (ImGui::TableGetColumnIndex() == 0)
@@ -16586,9 +16595,13 @@ void GuiManager::drawRendererDiagnosticsOverview() {
         ImGui::PushStyleColor(ImGuiCol_Text, style.Colors[ImGuiCol_TextDisabled]);
         ImGui::TextWrapped("%s", label);
         ImGui::PopStyleColor();
-        ImGui::PushFont(nullptr, style.FontSizeBase * 1.18f);
+        if (inlineValue)
+          ImGui::TableNextColumn();
+        if (tiles)
+          ImGui::PushFont(nullptr, style.FontSizeBase * 1.18f);
         ImGui::TextWrapped("%s", DiagnosticTiming(milliseconds, recorded).c_str());
-        ImGui::PopFont();
+        if (tiles)
+          ImGui::PopFont();
       };
       metric("CPU frame", cpuFrame, cpuFrame > 0.0f);
       metric("CPU p95", summary.p95CpuFrameMs, summary.frameCount > 0);
@@ -16601,9 +16614,6 @@ void GuiManager::drawRendererDiagnosticsOverview() {
     if (retired && retired->gpuGraphicsMs)
       ImGui::TextWrapped("Graphics span from completed frame %llu",
                          static_cast<unsigned long long>(retired->frameIndex));
-    if (ImGui::SmallButton("Inspect timing"))
-      requestedRendererDiagnosticsTab_ = RendererDiagnosticsTab::Timing;
-
     const auto &history = rendererTelemetry_.history;
     if (history.size() > 1) {
       ImGui::Spacing();
