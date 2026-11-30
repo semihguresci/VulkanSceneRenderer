@@ -138,7 +138,8 @@ def capture_sample(sample, renderer, output, validation=False, expected_receipt=
         if fingerprint(staged_labels) != {"sha256": label_receipt["sha256"], "byteSize": label_receipt["byteSize"]}:
             raise ValueError("source label sidecar changed after recipe validation")
         arguments = renderer_args(renderer, sample, staged_labels, camera, pose, dataset, validation)
-        result = subprocess.run(arguments, cwd=renderer.parent,
+        # Redirect stdin to pass the inherited log handles to the Windows GUI executable too.
+        result = subprocess.run(arguments, cwd=renderer.parent, stdin=subprocess.DEVNULL,
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
         if result.returncode:
             raise ValueError(f"renderer exited with status {result.returncode} for {sample.receipt['sampleId']}")
