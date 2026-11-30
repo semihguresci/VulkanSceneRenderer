@@ -28,6 +28,7 @@ constexpr uint32_t kSiteVersion = 2;
 constexpr uint32_t kTerrainVersion = 3;
 constexpr uint32_t kSectionVersion = 4;
 constexpr uint32_t kMapVersion = 5;
+constexpr uint32_t kGeologyVersion = 6;
 constexpr size_t kMaxWorkspaceBytes = 2 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxKeyBytes = 128;
@@ -36,7 +37,7 @@ constexpr size_t kMaxReferenceBytes = 1024;
 constexpr size_t kMaxEvidenceBytes = 4096;
 constexpr std::array kUnitEvidence{"unknown"sv, "ifc"sv, "manual"sv};
 constexpr std::array kCoordinateEvidence{"unknown"sv, "sharedEngineering"sv, "ifcMapConversion"sv, "manual"sv};
-constexpr std::array kSiteLayerKinds{"terrain"sv, "imagery"sv, "survey"sv, "vector"sv};
+constexpr std::array kSiteLayerKinds{"terrain"sv, "imagery"sv, "survey"sv, "vector"sv, "geology"sv};
 constexpr std::array kSiteAxisOrders{"eastingNorthingHeight"sv, "northingEastingHeight"sv};
 constexpr std::array kTerrainRoles{"ground"sv, "surface"sv};
 
@@ -273,12 +274,15 @@ template <size_t Count>
 }
 
 [[nodiscard]] Json WriteMapLayer(const SiteMapLayerSettings& map) {
-  return {{"visible", map.visible}, {"opacity", map.opacity}, {"color", map.color},
-          {"sourceDate", map.sourceDate}, {"sourceScale", map.sourceScale}};
+  Json value{{"visible", map.visible}, {"opacity", map.opacity}, {"color", map.color},
+             {"sourceDate", map.sourceDate}, {"sourceScale", map.sourceScale}};
+  if (map.regionalGeology) value["regionalGeology"] = true;
+  return value;
 }
 
-[[nodiscard]] SiteMapLayerSettings ReadMapLayer(const Json& value) {
-  Fields(value, 5);
+[[nodiscard]] SiteMapLayerSettings ReadMapLayer(const Json& value, uint64_t edition) {
+  const bool hasGeologyRole = edition >= kGeologyVersion && value.contains("regionalGeology");
+  Fields(value, hasGeologyRole ? 6 : 5);
   const auto color = ReadNumbers<3>(value.at("color"));
   if (!std::ranges::all_of(color, [](double channel) {
         return channel >= 0 && channel <= 255 && std::floor(channel) == channel;
@@ -286,7 +290,8 @@ template <size_t Count>
   return {.visible = value.at("visible").get<bool>(), .opacity = ReadNumber(value.at("opacity")),
           .color = {static_cast<uint8_t>(color[0]), static_cast<uint8_t>(color[1]), static_cast<uint8_t>(color[2])},
           .sourceDate = value.at("sourceDate").get<std::string>(),
-          .sourceScale = value.at("sourceScale").get<std::string>()};
+          .sourceScale = value.at("sourceScale").get<std::string>(),
+          .regionalGeology = hasGeologyRole && value.at("regionalGeology").get<bool>()};
 }
 
 [[nodiscard]] Json WriteSite(const SiteWorkspace& site, const fs::path& directory, uint32_t edition) {
@@ -323,6 +328,8 @@ template <size_t Count>
         {"endEastNorthMetres", section->endEastNorthMetres}};
     if (section->surveyHalfWidthMetres != kDefaultSurveySectionHalfWidthMetres)
       result["section"]["surveyHalfWidthMetres"] = section->surveyHalfWidthMetres;
+    if (section->geologyHalfWidthMetres != kDefaultGeologySectionHalfWidthMetres)
+      result["section"]["geologyHalfWidthMetres"] = section->geologyHalfWidthMetres;
   }
   if (edition >= kMapVersion) {
     if (!site.section) result["section"] = nullptr;
@@ -350,13 +357,16 @@ template <size_t Count>
   }};
   if (edition >= kSectionVersion && (!includeMap || !value.at("section").is_null())) {
     const auto& section = value.at("section");
-    const bool hasCorridor = section.contains("surveyHalfWidthMetres");
-    Fields(section, hasCorridor ? 4 : 3);
+    const bool hasSurveyCorridor = section.contains("surveyHalfWidthMetres");
+    const bool hasGeologyCorridor = edition >= kGeologyVersion && section.contains("geologyHalfWidthMetres");
+    Fields(section, 3 + hasSurveyCorridor + hasGeologyCorridor);
     site.section = SiteSection{.terrainLayerKey = section.at("terrainLayerKey").get<std::string>(),
         .startEastNorthMetres = ReadNumbers<2>(section.at("startEastNorthMetres")),
         .endEastNorthMetres = ReadNumbers<2>(section.at("endEastNorthMetres")),
-        .surveyHalfWidthMetres = hasCorridor ? ReadNumber(section.at("surveyHalfWidthMetres")) :
-                                           kDefaultSurveySectionHalfWidthMetres};
+        .surveyHalfWidthMetres = hasSurveyCorridor ? ReadNumber(section.at("surveyHalfWidthMetres")) :
+                                                   kDefaultSurveySectionHalfWidthMetres,
+        .geologyHalfWidthMetres = hasGeologyCorridor ? ReadNumber(section.at("geologyHalfWidthMetres")) :
+                                                       kDefaultGeologySectionHalfWidthMetres};
   }
   if (includeMap && !value.at("mapSelection").is_null()) {
     const auto& pick = value.at("mapSelection");
@@ -384,6 +394,8 @@ template <size_t Count>
         .metresPerUnit = ReadNumber(entry.at("metresPerUnit")),
         .projectFromSource = ReadNumbers<16>(entry.at("projectFromSource")),
     };
+    if (layer.kind == SiteLayerKind::Geology && edition < kGeologyVersion)
+      Invalid("geology layers require workspace version 6");
     const auto& conversion = entry.at("heightConversion");
     if (!conversion.is_null()) {
       Fields(conversion, 2);
@@ -393,7 +405,7 @@ template <size_t Count>
     if (includeTerrain && !entry.at("terrain").is_null())
       layer.terrain = ReadTerrain(entry.at("terrain"));
     if (includeMap && !entry.at("map").is_null())
-      layer.map = ReadMapLayer(entry.at("map"));
+      layer.map = ReadMapLayer(entry.at("map"), edition);
     site.layers.push_back(std::move(layer));
   }
   site.checks.reserve(checks.size());
@@ -515,6 +527,8 @@ void ValidateIfcFederationWorkspace(const IfcFederationWorkspace& workspace) {
       ValidatePath(layer.path);
       if (layer.map && !HasExtension(layer.path, layer.kind == SiteLayerKind::Imagery ? ".png" : ".geojson"))
         Invalid("map layers need a PNG with .pgw or a projected .geojson file");
+      if (layer.kind == SiteLayerKind::Geology && !HasExtension(layer.path, ".vsrgeology"))
+        Invalid("geology layers need a .vsrgeology evidence file");
     }
   }
 }
@@ -528,7 +542,7 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
         !version.is_number_unsigned())
       Invalid("unsupported format or version");
     const auto edition = version.get<uint64_t>();
-    if (edition < kFederationVersion || edition > kMapVersion)
+    if (edition < kFederationVersion || edition > kGeologyVersion)
       Invalid("unsupported format or version");
     const bool hasSiteReferences = edition >= kSiteVersion;
     Fields(root, hasSiteReferences ? 6 : 5);
@@ -563,10 +577,16 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
       [](const auto& layer) { return layer.terrain.has_value(); });
   const bool includeMap = workspace.site && (workspace.site->mapSelection ||
       std::ranges::any_of(workspace.site->layers, [](const auto& layer) { return layer.map.has_value(); }));
+  const bool includeGeology = workspace.site &&
+      ((workspace.site->section && workspace.site->section->geologyHalfWidthMetres != kDefaultGeologySectionHalfWidthMetres) ||
+       std::ranges::any_of(workspace.site->layers, [](const auto& layer) {
+         return layer.kind == SiteLayerKind::Geology || (layer.map && layer.map->regionalGeology);
+       }));
   auto sources = Json::array();
   for (const auto& source : workspace.sources)
     sources.push_back(WriteSource(source, file.parent_path(), includeSiteReferences));
-  const auto version = includeMap ? kMapVersion : workspace.site && workspace.site->section ? kSectionVersion :
+  const auto version = includeGeology ? kGeologyVersion : includeMap ? kMapVersion :
+      workspace.site && workspace.site->section ? kSectionVersion :
       includeTerrain ? kTerrainVersion : includeSiteReferences ? kSiteVersion : kFederationVersion;
   Json root{{"format", kFormat}, {"version", version},
                   {"key", workspace.key},

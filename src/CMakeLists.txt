@@ -28,7 +28,8 @@ target_link_libraries(VulkanSceneRenderer_review_project PUBLIC VulkanSceneRende
     PRIVATE nlohmann_json::nlohmann_json)
 
 add_library(VulkanSceneRenderer_ifc_federation
-    utility/IfcFederationWorkspace.cpp utility/SiteReferenceFrame.cpp utility/TerrainEarthworksReport.cpp)
+    utility/IfcFederationWorkspace.cpp utility/SiteReferenceFrame.cpp utility/SiteGeologyData.cpp
+    utility/SiteSectionGeology.cpp utility/TerrainEarthworksReport.cpp)
 target_compile_features(VulkanSceneRenderer_ifc_federation PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_ifc_federation PUBLIC VulkanSceneRenderer_fingerprint
     PRIVATE Dep_Math Dep_VulkanCore nlohmann_json::nlohmann_json)

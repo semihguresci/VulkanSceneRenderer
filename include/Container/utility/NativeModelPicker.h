@@ -51,6 +51,9 @@ PickNativeBimIdsPath(GLFWwindow* owner);
 PickNativeTerrainPath(GLFWwindow* owner);
 
 [[nodiscard]] std::optional<std::filesystem::path>
+PickNativeSiteGeologyPath(GLFWwindow* owner);
+
+[[nodiscard]] std::optional<std::filesystem::path>
 PickNativeSiteMapPath(GLFWwindow* owner);
 
 [[nodiscard]] std::optional<std::filesystem::path>

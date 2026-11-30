@@ -3,8 +3,8 @@
 The private renderer probe uses normal IFC Sources requests and viewport picking.
 The run verifies scoped IFC selection, transactional reload, persisted site
 coordinates and control checks, terrain crops, an entrance section, linked
-offline site-map picks, measured survey registration and sections, and
-terrain cut and fill with Vulkan validation.
+offline site-map picks, measured survey registration and sections, geology
+evidence, and terrain cut and fill with Vulkan validation.
 """
 
 import argparse
@@ -27,6 +27,7 @@ from review_project_windows_runtime_regression import REPO, ReviewEditor, digest
 FIXTURES = REPO / 'tests/fixtures/bim'
 TERRAIN_FIXTURES = REPO / 'tests/fixtures/terrain'
 MAP_FIXTURES = REPO / 'tests/fixtures/site-map'
+GEOLOGY_FIXTURES = REPO / 'tests/fixtures/site-geology'
 WALL_GUID = '3000000000000000000027'
 WALL_SOURCE_ID = '#27'
 CONTROL_POINT_SOURCE_ID = '#47'
@@ -142,6 +143,7 @@ REQUEST = r'''
           settings.color = input.value("color", settings.color);
           settings.sourceDate = input.value("sourceDate", settings.sourceDate);
           settings.sourceScale = input.value("sourceScale", settings.sourceScale);
+          settings.regionalGeology = input.value("regionalGeology", settings.regionalGeology);
           return settings;
         };
         if (request->command == Command::SetSiteFrame) {
@@ -167,6 +169,8 @@ REQUEST = r'''
           if (data.contains("terrain")) {
             layer.kind = util::SiteLayerKind::Terrain;
             layer.terrain = terrainSettings(data.at("terrain"));
+          } else if (data.value("geology", false)) {
+            layer.kind = util::SiteLayerKind::Geology;
           } else if (data.contains("map")) {
             const auto& map = data.at("map");
             if (map.at("kind") == "imagery") layer.kind = util::SiteLayerKind::Imagery;
@@ -198,7 +202,8 @@ REQUEST = r'''
               .terrainLayerKey = section.at("terrainLayerKey").get<std::string>(),
               .startEastNorthMetres = section.at("startEastNorthMetres").get<std::array<double, 2>>(),
               .endEastNorthMetres = section.at("endEastNorthMetres").get<std::array<double, 2>>(),
-              .surveyHalfWidthMetres = section.value("surveyHalfWidthMetres", util::kDefaultSurveySectionHalfWidthMetres)};
+              .surveyHalfWidthMetres = section.value("surveyHalfWidthMetres", util::kDefaultSurveySectionHalfWidthMetres),
+              .geologyHalfWidthMetres = section.value("geologyHalfWidthMetres", util::kDefaultGeologySectionHalfWidthMetres)};
         } else if (request->command == Command::LocateSiteSection ||
                    request->command == Command::ExportSiteSectionObservations) {
           request->siteSectionLocate = ui::IfcSiteSectionLocate{
@@ -373,6 +378,8 @@ OBSERVATION = r'''
             {"startEastNorthMetres", section->startEastNorthMetres}, {"endEastNorthMetres", section->endEastNorthMetres}};
         if (section->surveyHalfWidthMetres != util::kDefaultSurveySectionHalfWidthMetres)
           site["section"]["surveyHalfWidthMetres"] = section->surveyHalfWidthMetres;
+        if (section->geologyHalfWidthMetres != util::kDefaultGeologySectionHalfWidthMetres)
+          site["section"]["geologyHalfWidthMetres"] = section->geologyHalfWidthMetres;
       }
       for (const auto& residual : state.siteCheckResiduals) {
         if (!residual) {
@@ -470,6 +477,55 @@ OBSERVATION = r'''
           {"stationCounts", result->stationCounts}, {"observations", std::move(observations)},
           {"hasDeviation", static_cast<bool>(result->deviation)}};
     }
+    Json geology{{"busy", state.siteSectionGeologyBusy}, {"diagnostic", state.siteSectionGeologyDiagnostic},
+        {"sources", Json::array()}, {"result", nullptr}};
+    for (const auto& layer : state.siteSectionGeologyLayers) {
+      Json source{{"key", layer.key}, {"diagnostic", layer.diagnostic}, {"available", bool(layer.data)}};
+      if (layer.data) {
+        source["fingerprint"] = fingerprint(layer.data->fingerprint);
+        source["records"] = Json::array();
+        for (const auto& entry : layer.data->diagnostics)
+          source["records"].push_back({{"record", entry.record}, {"message", entry.message}});
+      }
+      geology["sources"].push_back(std::move(source));
+    }
+    if (const auto& result = state.siteSectionGeology) {
+      Json datasets = Json::array();
+      for (const auto& dataset : result->datasets) {
+        const auto& source = *dataset.input.source;
+        Json holes = Json::array(), surfaces = Json::array();
+        for (const auto& projected : dataset.boreholes) {
+          const auto& hole = source.boreholes.at(projected.boreholeIndex);
+          Json intervals = Json::array();
+          for (const auto& interval : projected.intervals) {
+            const auto* row = interval.intervalIndex ? &hole.intervals.at(*interval.intervalIndex) : nullptr;
+            intervals.push_back({{"depth", {interval.fromDepthMetres, interval.toDepthMetres}},
+                {"height", {interval.fromElevationMetres, interval.toElevationMetres}},
+                {"row", row ? Json(row->sourceRow) : Json(nullptr)}, {"lithology", row ? row->lithology : ""}});
+          }
+          holes.push_back({{"id", hole.id}, {"reference", hole.source.reference}, {"station", projected.stationMetres},
+              {"offset", projected.lateralOffsetMetres}, {"collar", projected.collarElevationMetres},
+              {"intervals", std::move(intervals)}});
+        }
+        for (const auto& intersection : dataset.surfaces) {
+          const auto& surface = source.surfaces.at(intersection.surfaceIndex);
+          Json segments = Json::array();
+          for (const auto& segment : intersection.segments) {
+            segments.push_back({{"triangle", segment.triangleIndex},
+                {"station", {segment.fromStationMetres, segment.toStationMetres}},
+                {"height", {segment.fromElevationMetres, segment.toElevationMetres}}});
+          }
+          surfaces.push_back({{"id", surface.id}, {"reference", surface.source.reference},
+              {"scale", surface.source.scaleDenominator ? Json(*surface.source.scaleDenominator) : Json(nullptr)},
+              {"uncertainty", surface.source.verticalUncertaintyMetres ? Json(*surface.source.verticalUncertaintyMetres) : Json(nullptr)},
+              {"segments", std::move(segments)}});
+        }
+        datasets.push_back({{"layerKey", dataset.input.layerKey}, {"diagnostic", dataset.diagnostic},
+            {"boreholes", std::move(holes)}, {"surfaces", std::move(surfaces)}});
+      }
+      geology["result"] = {{"length", result->lengthMetres}, {"halfWidth", result->halfWidthMetres},
+          {"datasets", std::move(datasets)}};
+    }
     const auto& map = state.siteMap;
     Json mapLayers = Json::array(), mapPick = nullptr;
     for (const auto& row : map.layers) {
@@ -489,6 +545,7 @@ OBSERVATION = r'''
           {"elevationQualified", pick.elevationQualified}, {"terrainStatus", pick.terrainStatus},
           {"imageryStatus", pick.imageryStatus}, {"imageryName", pick.imageryName},
           {"featureName", pick.featureName}, {"featureLayer", pick.featureLayer},
+          {"regionalGeology", pick.regionalGeology},
           {"imagePixel", pick.imagePixel ? Json(*pick.imagePixel) : Json(nullptr)}, {"attributes", pick.attributes}};
     }
     const auto& survey = state.survey;
@@ -582,8 +639,10 @@ OBSERVATION = r'''
         {"terrainSelected", terrainSelected}, {"terrainPick", terrainPick},
         {"earthworks", earthworks},
         {"siteSectionProfile", sectionProfile}, {"siteSectionProbe", sectionProbe}, {"siteSectionSurvey", sectionSurvey},
+        {"siteSectionGeology", geology},
         {"survey", surveyStatus}, {"surveyObjects", surveyObjects},
         {"siteMap", {{"textureId", map.textureId}, {"diagnostic", map.diagnostic}, {"layers", mapLayers}, {"pick", mapPick},
+                     {"draped", bool(session.active.terrainDrapeAtlas)},
                      {"boundsMetres", map.boundsMetres ? Json(*map.boundsMetres) : Json(nullptr)},
                      {"terrainOutlines", map.terrainOutlines}}},
         {"framebufferSize", {extent.width, extent.height}},
@@ -1471,6 +1530,131 @@ def exercise_site_section(probe, work, expected_revision):
           'stable resize/LOD measurements, reversed and moved saved line, and unqualified clearance suppression.', flush=True)
 
 
+def exercise_section_geology(probe, work, expected_revision):
+    work.mkdir(parents=True)
+    fixture = FIXTURES / 'site-section-entrance-millimetres.ifc'
+    ground, evidence = work / 'entrance-ground.tif', work / 'field-evidence.vsrgeology'
+    copyfile(TERRAIN_FIXTURES / 'ramp-cross-tile.tif', ground)
+    copyfile(GEOLOGY_FIXTURES / 'entrance-geology.vsrgeology', evidence)
+    workspace = work / 'section-geology.vsrfederation'
+    settings = editor_settings(work)
+    registration = {'horizontalReference': '', 'verticalReference': '', 'axisOrder': 'ENH', 'metresPerUnit': 1}
+    project_z = 15.5
+
+    def projected(editor, width, count=1):
+        def accepts(state):
+            geology = state['siteSectionGeology']
+            assert not geology['diagnostic'], geology
+            result = geology['result']
+            return (not geology['busy'] and result and result['halfWidth'] == width
+                    and len(result['datasets']) == count)
+
+        state = editor.state('section geology projection', accepts)
+        return state['siteSectionGeology']['result']['datasets']
+
+    def check_surface(dataset, reverse=False):
+        surface, = dataset['surfaces']
+        assert surface['id'] == 'SURF-01' and 'independently' in surface['reference'], surface
+        assert surface['scale'] == 250 and surface['uncertainty'] == 0.35, surface
+        segments = sorted(surface['segments'], key=lambda segment: segment['station'][0])
+        assert len(segments) == 2 and {segment['triangle'] for segment in segments} == {0, 1}, segments
+        elevations = [31.65, 32.05, 32.45]
+        if reverse:
+            elevations.reverse()
+        for index, segment in enumerate(segments):
+            for actual, expected in zip(segment['station'], (8 * index, 8 * (index + 1)), strict=True):
+                close_number(actual, expected)
+            for actual, expected in zip(segment['height'], elevations[index:index + 2], strict=True):
+                close_number(actual, expected)
+
+    def check_holes(dataset, reverse=False):
+        first, second = ({hole['id']: hole for hole in dataset['boreholes']}[key] for key in ('BH-01', 'BH-02'))
+        assert len(dataset['boreholes']) == 2, dataset
+        for hole, collar, station, offset in ((first, 34.5, 3, 0.25), (second, 36.75, 14, -0.75)):
+            point((hole['collar'], hole['station'], hole['offset']),
+                  (collar, 16 - station if reverse else station, -offset if reverse else offset), 1e-8)
+            assert hole['id'] in hole['reference'], hole
+        assert [(row['depth'], row['height'], row['lithology']) for row in first['intervals']] == [
+            ([0, 1.25], [34.5, 33.25], 'Made ground'),
+            ([1.25, 2], [33.25, 32.5], ''),
+            ([2, 4.5], [32.5, 30], 'Weathered sandstone'),
+            ([4.5, 5], [30, 29.5], '')], first
+        assert [row['row'] is not None for row in first['intervals']] == [True, False, True, False], first
+        assert [row['height'] for row in second['intervals']] == [[36.75, 34.5], [34.5, 31.5]], second
+
+    with running_editor(probe, work / 'editor-geology-create', settings, expected_revision) as editor:
+        wait_operation(editor, 'add', path=str(fixture), name='Entrance IFC')
+        installed = wait_operation(editor, 'add-site-layer', name='Surveyed entrance ground', path=str(ground),
+                                   **registration, terrain={'role': 'ground', 'window': [12, 4, 16, 12]})
+        terrain_key = installed['site']['layers'][0]['key']
+        linked = wait_operation(editor, 'add-site-layer', name='Entrance geology', path=str(evidence),
+                                **registration, geology=True)
+        source_row, = linked['siteSectionGeology']['sources']
+        geology_key = source_row['key']
+        assert source_row['available'] and source_row['fingerprint'] == fingerprint(evidence), source_row
+        assert any('BH-03D' in item['record'] and 'unsupported' in item['message']
+                   for item in source_row['records']), source_row
+        line = {**section_line(terrain_key, project_z), 'geologyHalfWidthMetres': 1.0}
+        state = wait_operation(editor, 'set-site-section', section=line)
+        profile = check_section_profile(state, line, project_z)
+        assert profile['ifc'] and profile['terrain'], profile
+        dataset, = projected(editor, 1.0)
+        assert dataset['layerKey'] == geology_key and not dataset['diagnostic'], dataset
+        check_holes(dataset)
+        check_surface(dataset)
+
+        editor.command('aim', eye=(39.0, 1200.0, 36.5), yaw=90, pitch=-89)
+        editor.command('resize-window', size=(984, 716))
+        editor.state('far and resized view', lambda value: value['framebufferSize'] == [984, 716] and
+                     terrain_row(value, terrain_key)['displayDetail'] > 0)
+        assert projected(editor, 1.0) == [dataset]
+        wait_operation(editor, 'set-site-section', section={**line, 'geologyHalfWidthMetres': 0.5})
+        narrow, = projected(editor, 0.5)
+        assert narrow['boreholes'] == [next(hole for hole in dataset['boreholes'] if hole['id'] == 'BH-01')], narrow
+        assert narrow['surfaces'] == dataset['surfaces'], narrow
+        reversed_line = {**section_line(terrain_key, project_z, reverse=True), 'geologyHalfWidthMetres': 1.0}
+        wait_operation(editor, 'set-site-section', section=reversed_line)
+        reverse, = projected(editor, 1.0)
+        check_holes(reverse, reverse=True)
+        check_surface(reverse, reverse=True)
+        wait_operation(editor, 'set-site-section', section=line)
+        assert projected(editor, 1.0) == [dataset]
+
+        context = wait_operation(editor, 'add-site-layer', name='Regional geology',
+                                 path=str(GEOLOGY_FIXTURES / 'regional-geology.geojson'),
+                                 **{**registration, 'horizontalReference': 'EPSG:25832'},
+                                 map={'kind': 'vector', 'regionalGeology': True, 'sourceScale': '1:25,000'})
+        context = wait_site_map_preview(editor, context)
+        assert not context['siteMap']['draped'], context
+        picked = locate_site_map(editor, [450034, 5409984.5])
+        assert picked['regionalGeology'] and picked['featureName'] == 'synthetic-regional-unit', picked
+        assert projected(editor, 1.0) == [dataset]
+
+        committed = wait_operation(editor, 'save', path=str(workspace))
+        saved = json.loads(workspace.read_bytes())
+        assert saved['version'] == 6 and saved['site']['section'] == line, saved
+        assert saved['site']['layers'][1]['kind'] == 'geology', saved
+        assert saved['site']['layers'][1]['path'] == evidence.name, saved
+        assert saved['site']['layers'][2]['map']['regionalGeology'], saved
+
+    with running_editor(probe, work / 'editor-geology-reopen', settings, expected_revision) as editor:
+        reopened = wait_operation(editor, 'open', path=str(workspace))
+        assert reopened['site'] == committed['site'], reopened
+        assert projected(editor, 1.0) == [dataset]
+        original = evidence.read_bytes()
+        try:
+            evidence.write_bytes(original + b'\n')
+            stale = wait_operation(editor, 'open', path=str(workspace))['siteSectionGeology']
+            assert stale['result'] is None and not stale['busy'], stale
+            link, = stale['sources']
+            assert not link['available'] and 'registered revision' in link['diagnostic'], link
+        finally:
+            evidence.write_bytes(original)
+
+    print('Geology replay verified two vertical logs, explicit gaps, an unsupported deviated hole, '
+          'an independent clipped horizon, regional context, corridor changes and a stale source.', flush=True)
+
+
 def exercise_section_survey(probe, work, expected_revision):
     work.mkdir(parents=True)
     fixture = FIXTURES / 'site-section-entrance-millimetres.ifc'
@@ -2273,6 +2457,7 @@ def main():
     workflow.add_argument('--earthworks-only', action='store_true', help='Run only the terrain cut and fill replay')
     workflow.add_argument('--section-only', action='store_true', help='Run only the shared entrance section replay')
     workflow.add_argument('--survey-section-only', action='store_true', help='Run only registered observations in site sections')
+    workflow.add_argument('--geology-only', action='store_true', help='Run only geology evidence in site sections')
     workflow.add_argument('--site-map-only', action='store_true', help='Run only the linked offline site map replay')
     workflow.add_argument('--survey-only', action='store_true', help='Run only the measured survey registration replay')
     workflow.add_argument('--survey-deviation-only', action='store_true', help='Run only scan-to-IFC deviation evidence')
@@ -2287,6 +2472,9 @@ def main():
     executable = executable.resolve(strict=True)
     if args.survey_section_only:
         exercise_section_survey(executable, work / 'section-survey', args.expected_revision)
+        return
+    if args.geology_only:
+        exercise_section_geology(executable, work / 'section-geology', args.expected_revision)
         return
     if args.survey_deviation_only:
         exercise_survey_deviation(executable, work / 'survey-deviation', args.expected_revision)
@@ -2309,6 +2497,7 @@ def main():
     if not (args.site_only or args.terrain_only or args.site_map_only):
         exercise_site_section(executable, work / 'section', args.expected_revision)
         exercise_section_survey(executable, work / 'section-survey', args.expected_revision)
+        exercise_section_geology(executable, work / 'section-geology', args.expected_revision)
     if not (args.site_only or args.terrain_only or args.section_only):
         exercise_site_map(executable, work / 'site-map', args.expected_revision)
 

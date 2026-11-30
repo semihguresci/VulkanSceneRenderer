@@ -74,7 +74,11 @@
 struct GLFWwindow;
 namespace tinygltf { class Model; }
 namespace container::geometry::vdb { struct ImportOptions; }
-namespace container::util { struct SurveySectionResult; }
+namespace container::util {
+struct SiteGeologyData;
+struct SiteSectionGeologyResult;
+struct SurveySectionResult;
+}
 
 namespace container::scene {
 class SceneGraph;
@@ -946,6 +950,7 @@ struct IfcSiteMapPickUi {
   bool elevationQualified{};
   std::string terrainStatus, imageryStatus;
   std::string imageryName, featureName, featureLayer;
+  bool regionalGeology{};
   std::optional<std::array<uint32_t, 2>> imagePixel;
   std::vector<std::pair<std::string, std::string>> attributes;
 };
@@ -981,6 +986,12 @@ struct IfcEarthworksTerrainUi {
   std::optional<std::array<double, 4>> eastNorthBoundsMetres;
 };
 
+struct IfcSiteGeologyLayerUi {
+  std::string key;
+  std::shared_ptr<const util::SiteGeologyData> data;
+  std::string diagnostic;
+};
+
 struct IfcSourcesUiState {
   std::vector<IfcSourcesUiRow> rows;
   uint64_t documentGeneration{};
@@ -1000,6 +1011,10 @@ struct IfcSourcesUiState {
   uint64_t siteSectionSurveyRevision{};
   bool siteSectionSurveyBusy{};
   std::string siteSectionSurveyDiagnostic;
+  std::vector<IfcSiteGeologyLayerUi> siteSectionGeologyLayers;
+  std::shared_ptr<const util::SiteSectionGeologyResult> siteSectionGeology;
+  bool siteSectionGeologyBusy{};
+  std::string siteSectionGeologyDiagnostic;
   std::optional<util::SitePoint> siteSectionPickedProjectMetres;
   IfcSiteMapUiState siteMap;
   IfcSurveyUiState survey;
@@ -2318,6 +2333,7 @@ private:
   void drawIfcSiteLayers(const util::SiteWorkspace &site);
   void drawIfcSiteChecks(const util::SiteWorkspace &site);
   void drawIfcSiteSection(const util::SiteWorkspace &site);
+  void drawIfcSectionGeology(const util::SiteWorkspace& site);
   void drawIfcSiteEarthworks(const util::SiteWorkspace &site);
   void drawIfcTerrainLayer(const util::SiteLayer &layer);
   void drawIfcTerrainPick();
@@ -2809,6 +2825,8 @@ private:
   bool bimIdsMatchesDirty_{true};
   std::vector<size_t> bimIdsMatches_;
   IfcSourcesUiState ifcSourcesUiState_;
+  struct IfcSectionGeologyPanelState;
+  std::shared_ptr<IfcSectionGeologyPanelState> ifcSectionGeologyPanel_;
   struct IfcEarthworksPanelState;
   std::shared_ptr<IfcEarthworksPanelState> ifcEarthworksPanel_;
   std::optional<IfcSourcesRequest> ifcSourcesRequest_;

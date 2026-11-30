@@ -3222,6 +3222,17 @@ add_custom_test(terrain_earthworks_report_tests
     VulkanSceneRenderer_ifc_federation VulkanSceneRenderer_geometry nlohmann_json::nlohmann_json)
 set_tests_properties(terrain_earthworks_report_tests PROPERTIES LABELS "cpu;terrain")
 
+add_custom_test(site_geology_data_tests
+    ${TESTS_DIR}/utility/site_geology_data_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_ifc_federation nlohmann_json::nlohmann_json)
+target_compile_definitions(site_geology_data_tests PRIVATE CONTAINER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+set_tests_properties(site_geology_data_tests PROPERTIES LABELS "cpu;terrain;bim")
+
+add_custom_test(site_section_geology_tests
+    ${TESTS_DIR}/utility/site_section_geology_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_ifc_federation)
+set_tests_properties(site_section_geology_tests PROPERTIES LABELS "cpu;terrain;bim")
+
 if(Python3_Interpreter_FOUND)
     add_test(NAME bim_ids_cli_regression
         COMMAND "${Python3_EXECUTABLE}" "${TESTS_DIR}/validation/bim_ids_cli_regression.py"
