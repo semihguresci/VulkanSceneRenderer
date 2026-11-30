@@ -468,14 +468,10 @@ def diagnostics_workflow(editor):
     size(320, 420)
     assert timing(True)['shown'] == paused['shown']
     choose('Diagnostics section')
-    editor.keys('Down')
-    editor.widget_focus('Passes')
-    editor.keys('Enter')
+    choose('Passes')
     editor.observe('leaving Timing in the compact selector', lambda state: 'diagnosticsTiming' not in state)
     choose('Diagnostics section')
-    editor.keys('Up')
-    editor.widget_focus('Timing')
-    editor.keys('Enter')
+    choose('Timing')
     assert timing(True)['shown'] == paused['shown']
     editor.capture('diagnostics-timing-paused.png')
     choose('Resume live')
