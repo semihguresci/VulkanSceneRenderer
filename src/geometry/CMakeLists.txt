@@ -32,6 +32,7 @@ target_link_libraries(VulkanSceneRenderer_openvdb PUBLIC
 
 add_library(VulkanSceneRenderer_geometry
     ../scene/GaussianSplatAsset.cpp
+    ../scene/SpzGaussianSplat.cpp
     DotBimLoader.cpp
     IfcIdsModel.cpp
     IfcSurveySurface.cpp
@@ -131,6 +132,8 @@ target_link_libraries(VulkanSceneRenderer_geometry PUBLIC
     PRIVATE earcut_hpp::earcut_hpp
     manifold::manifold
     Dep_GltfCompression
+    miniz::miniz
+    ${CONTAINER_SPZ_ZSTD_TARGET}
 )
 
 if(ENABLE_GLTF_DRACO)

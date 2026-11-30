@@ -10,6 +10,7 @@
 #include <Container/geometry/GltfMerge.h>
 #include <Container/geometry/GltfXmpMetadata.h>
 #include <Container/scene/GaussianSplatAsset.h>
+#include <Container/scene/SpzGaussianSplat.h>
 
 #include "GltfSourceJson.h"
 
@@ -2158,8 +2159,12 @@ GltfLoadResult LoadModelWithSource(const std::string& path,
   auto extension = filePath.extension().string();
   std::ranges::transform(extension, extension.begin(),
       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  if (extension == ".ply" && options.enableGaussianSplats) {
-    auto splats = container::scene::loadGaussianSplatPly(filePath, options.maxInputBytes, options.stop);
+  if (extension == ".spz" && (!options.enableGaussianSplats || options.mergeInput))
+    throw std::runtime_error("SPZ Gaussian splats require opening the scene directly");
+  if ((extension == ".ply" || extension == ".spz") && options.enableGaussianSplats) {
+    auto splats = extension == ".spz"
+        ? container::scene::loadGaussianSplatSpz(filePath, options.maxInputBytes, options.stop)
+        : container::scene::loadGaussianSplatPly(filePath, options.maxInputBytes, options.stop);
     // Use the same authored hierarchy, scale, and visibility as a glTF node.
     GltfLoadResult result;
     result.gltfModel.asset.version = "2.0";

@@ -1167,7 +1167,11 @@ class SceneManager {
   std::vector<uint32_t> sourcePrimitiveToRuntime_{};
   std::vector<int32_t> runtimePrimitiveToSource_{};
   tinygltf::Model gltfModel_{};
+  [[nodiscard]] std::span<const int> gaussianSplatSourceNodeMeshes() const noexcept;
   std::shared_ptr<const GaussianSplatAsset> gaussianSplatAsset_;
+  // Duplication adds source-node bindings independently of the immutable
+  // splat fields. An empty override uses the asset's imported bindings.
+  std::vector<int> gaussianSplatNodeMeshes_;
   // Construct map sentinels during ordinary manager preparation. Generic
   // std::swap(Model) move-constructs a temporary and allocates on MSVC despite
   // TinyGLTF's declared noexcept moves; publication reuses this scratch instead.

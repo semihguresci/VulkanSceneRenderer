@@ -460,6 +460,9 @@ bool RendererFrontend::publishSceneMerge(SceneMergeHistory& state,
       .triangleBatchesAuthoritative=meshAsset.triangleBatchesAuthoritative,
       .geometryAssetId=controller.geometryAssetId()};
   auto providerInput=buildSceneProviderSyncInput(&preparedMesh);
+  providerInput.gaussianSplats = gaussianSplatProviderInput(manager, graph);
+  if (providerInput.gaussianSplats.available)
+    providerInput.gaussianSplats.geometryRevision = futureGeometry;
   SceneProviderSynchronizer providers;
   container::scene::SceneProviderRegistry registry;
   providers.sync(registry,providerInput);

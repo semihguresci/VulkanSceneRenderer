@@ -99,9 +99,16 @@ void RendererFrontend::prepareGaussianSplatFrame(FrameRecordParams& frame) {
 }
 
 GaussianSplatSceneProviderSyncInput RendererFrontend::gaussianSplatProviderInput() const {
-  if (!subs_.sceneManager || !subs_.sceneManager->gaussianSplatAsset())
+  if (!subs_.sceneManager)
     return {};
-  const auto& manager = *subs_.sceneManager;
+  return gaussianSplatProviderInput(*subs_.sceneManager, sceneGraph_, subs_.sceneController.get());
+}
+
+GaussianSplatSceneProviderSyncInput RendererFrontend::gaussianSplatProviderInput(
+    const container::scene::SceneManager& manager, const container::scene::SceneGraph& graph,
+    const SceneController* controller) const {
+  if (!manager.gaussianSplatAsset())
+    return {};
   const auto& asset = *manager.gaussianSplatAsset();
   GaussianSplatSceneProviderSyncInput input{
       .available = true,
@@ -109,13 +116,13 @@ GaussianSplatSceneProviderSyncInput RendererFrontend::gaussianSplatProviderInput
       .geometryRevision = manager.geometryRevision(),
       .displayName = container::util::pathToUtf8(
           container::util::pathFromUtf8(activePrimaryModelPath_).filename())};
-  for (uint32_t id = 0; id < sceneGraph_.nodeCount(); ++id) {
-    const auto& node = *sceneGraph_.getNode(id);
-    if (node.sourceNodeIndex < 0 || !sceneGraph_.isNodeEffectivelyVisible(id))
+  for (uint32_t id = 0; id < graph.nodeCount(); ++id) {
+    const auto& node = *graph.getNode(id);
+    if (node.sourceNodeIndex < 0 || !graph.isNodeEffectivelyVisible(id))
       continue;
     for (const auto& field : manager.gaussianSplatFieldsForNode(node.sourceNodeIndex))
       input.splatCount += field.splats.size();
-    const auto world = subs_.sceneController ? subs_.sceneController->presentationWorldTransform(id) : node.worldTransform;
+    const auto world = controller ? controller->presentationWorldTransform(id) : node.worldTransform;
     const auto bounds = manager.gaussianSplatNodeBounds(node.sourceNodeIndex, world);
     if (!bounds.valid)
       continue;

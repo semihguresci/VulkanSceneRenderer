@@ -13,11 +13,13 @@
 #include <Container/geometry/GltfInstancing.h>
 #include <Container/geometry/GltfNodeFlags.h>
 #include <Container/geometry/GltfXmpMetadata.h>
+#include <Container/scene/GaussianSplatAsset.h>
 #include <Container/utility/SourcePrimitiveMapping.h>
 
 #include "GltfExportCommon.h"
 #include "GltfSkinExportAffine.h"
 #include "GltfSkinExportAnimation.h"
+#include "../scene/GaussianSplatBounds.h"
 
 #include <stb_image_write.h>
 #include <glm/gtc/matrix_transform.hpp>
@@ -103,6 +105,98 @@ int appendAccessor(tinygltf::Model& model, Bytes bytes, size_t count,
   accessor.componentType = componentType;
   model.accessors.push_back(std::move(accessor));
   return static_cast<int>(model.accessors.size() - 1);
+}
+
+tinygltf::Primitive serializeGaussianSplatField(tinygltf::Model& model,
+    const scene::GaussianSplatField& field, uint64_t& remainingBytes) {
+  const auto coefficients = field.coefficientCount;
+  const auto count = field.splats.size();
+  if (!count || (coefficients != 1 && coefficients != 4 && coefficients != 9 && coefficients != 16) ||
+      field.coefficients.size() % count != 0 || field.coefficients.size() / count != coefficients)
+    fail("Gaussian splat fields need nonempty, complete spherical-harmonic degrees 0–3");
+  const auto bytesPerSplat = (11 + 3 * coefficients) * sizeof(float);
+  if (count > remainingBytes / bytesPerSplat)
+    fail("Gaussian splat export exceeds its 512 MiB attribute payload budget");
+  remainingBytes -= count * bytesPerSplat;
+  constexpr auto indexLimit = static_cast<size_t>(std::numeric_limits<int>::max());
+  if (model.accessors.size() > indexLimit - (4 + coefficients) ||
+      model.bufferViews.size() > indexLimit - (4 + coefficients))
+    fail("Gaussian splat accessor indices exceed the glTF range");
+
+  std::string colorSpace;
+  switch (field.colorSpace) {
+    case scene::GaussianSplatColorSpace::Linear: colorSpace = "lin_rec709_display"; break;
+    case scene::GaussianSplatColorSpace::Srgb: colorSpace = "srgb_rec709_display"; break;
+    default: fail("unknown Gaussian splat color space");
+  }
+  const std::string extension(scene::kGaussianSplatGltfExtension);
+  tinygltf::Primitive primitive;
+  primitive.mode = TINYGLTF_MODE_POINTS;
+  primitive.extensions.emplace(extension, tinygltf::Value(tinygltf::Value::Object{
+      {"kernel", tinygltf::Value(std::string("ellipse"))},
+      {"colorSpace", tinygltf::Value(std::move(colorSpace))}}));
+  glm::vec3 low(std::numeric_limits<float>::infinity()), high(-std::numeric_limits<float>::infinity());
+  const auto appendFloat = [](Bytes& bytes, float value) {
+    if (!std::isfinite(value)) fail("Gaussian splat attributes must be finite");
+    appendScalar(bytes, value);
+  };
+  const auto appendVec3 = [&](Bytes& bytes, const glm::vec3& value) {
+    appendFloat(bytes, value.x);
+    appendFloat(bytes, value.y);
+    appendFloat(bytes, value.z);
+  };
+  const auto addAttribute = [&](std::string name, int type, size_t components, const auto& writeElement) {
+    Bytes bytes;
+    bytes.reserve(count * components * sizeof(float));
+    for (size_t i = 0; i < count; ++i) writeElement(bytes, i);
+    const int accessor = appendAccessor(model, std::move(bytes), count, type,
+        TINYGLTF_COMPONENT_TYPE_FLOAT, TINYGLTF_TARGET_ARRAY_BUFFER);
+    primitive.attributes.emplace(std::move(name), accessor);
+    return accessor;
+  };
+  const auto position = addAttribute("POSITION", TINYGLTF_TYPE_VEC3, 3, [&](Bytes& bytes, size_t i) {
+    const auto& point = field.splats[i].position;
+    appendVec3(bytes, point);
+    low = glm::min(low, point);
+    high = glm::max(high, point);
+  });
+  model.accessors[position].minValues = {low.x, low.y, low.z};
+  model.accessors[position].maxValues = {high.x, high.y, high.z};
+  scene::SceneProviderBounds validatedBounds;
+  addAttribute(extension + ":SCALE", TINYGLTF_TYPE_VEC3, 3, [&](Bytes& bytes, size_t i) {
+    const auto& splat = field.splats[i];
+    if (glm::any(glm::lessThan(splat.scale, glm::vec3(0))))
+      fail("Gaussian splat scale must be nonnegative");
+    appendVec3(bytes, splat.scale);
+  });
+  addAttribute(extension + ":ROTATION", TINYGLTF_TYPE_VEC4, 4, [&](Bytes& bytes, size_t i) {
+    const auto& rotation = field.splats[i].rotation;
+    const double length = glm::length(glm::dquat(rotation));
+    if (!std::isfinite(length) || std::abs(length - 1.0) > 0.001)
+      fail("Gaussian splat rotation must be a unit quaternion");
+    auto normalized = field.splats[i];
+    normalized.rotation = glm::quat(glm::dquat(rotation) / length);
+    scene::detail::expandGaussianSplatBounds(validatedBounds, normalized);
+    appendFloat(bytes, rotation.x);
+    appendFloat(bytes, rotation.y);
+    appendFloat(bytes, rotation.z);
+    appendFloat(bytes, rotation.w);
+  });
+  addAttribute(extension + ":OPACITY", TINYGLTF_TYPE_SCALAR, 1, [&](Bytes& bytes, size_t i) {
+    const auto opacity = field.splats[i].opacity;
+    if (opacity < 0 || opacity > 1) fail("Gaussian splat opacity must be in [0, 1]");
+    appendFloat(bytes, opacity);
+  });
+  for (uint32_t degree = 0; degree * degree < coefficients; ++degree) {
+    for (uint32_t order = 0; order < 2 * degree + 1; ++order) {
+      const auto coefficient = degree * degree + order;
+      addAttribute(extension + ":SH_DEGREE_" + std::to_string(degree) + "_COEF_" + std::to_string(order),
+          TINYGLTF_TYPE_VEC3, 3, [&](Bytes& bytes, size_t i) {
+            appendVec3(bytes, field.coefficients[i * coefficients + coefficient]);
+          });
+    }
+  }
+  return primitive;
 }
 
 std::string imageMime(const Bytes& bytes, const std::string& declared) {
@@ -347,6 +441,75 @@ bool matrixFinite(const glm::dmat4& matrix) {
       if (!std::isfinite(matrix[c][r]) ||
           std::abs(matrix[c][r]) > std::numeric_limits<float>::max()) return false;
   return true;
+}
+
+void validateGaussianSplatTransform(const glm::dmat4& matrix) {
+  constexpr double epsilon = 1e-5;
+  if (!matrixFinite(matrix) || std::abs(matrix[0].w) > epsilon ||
+      std::abs(matrix[1].w) > epsilon || std::abs(matrix[2].w) > epsilon ||
+      std::abs(matrix[3].w - 1.0) > epsilon)
+    fail("Gaussian splat placement needs a finite affine transform");
+  glm::dmat3 axes(matrix);
+  for (int i = 0; i < 3; ++i) {
+    const auto length = glm::length(axes[i]);
+    if (length == 0) fail("Gaussian splat placement requires positive scale");
+    axes[i] /= length;
+  }
+  if (std::abs(glm::dot(axes[0], axes[1])) > epsilon ||
+      std::abs(glm::dot(axes[1], axes[2])) > epsilon ||
+      std::abs(glm::dot(axes[2], axes[0])) > epsilon ||
+      std::abs(glm::determinant(axes) - 1.0) > epsilon)
+    fail("Gaussian splat placement cannot be exported with shear or reflection");
+}
+
+void appendGaussianSplatMeshes(tinygltf::Model& output, const SceneExportSnapshot& snapshot) {
+  if (!snapshot.gaussianSplats) return;
+  const auto& fields = snapshot.gaussianSplats->fields;
+  if (!std::ranges::is_sorted(fields, {}, &scene::GaussianSplatField::sourceMesh))
+    fail("Gaussian splat fields must be ordered by source mesh");
+  // Splat attributes are immutable and can be shared across differently placed
+  // nodes. A node with both kinds of primitives gets its own mesh definition.
+  std::map<int32_t, std::vector<tinygltf::Primitive>> encoded;
+  std::map<std::pair<int32_t, int>, int> meshes;
+  uint64_t remainingBytes = 512ull * 1024 * 1024;
+  for (uint32_t i = 0; i < snapshot.graph.nodeCount(); ++i) {
+    const auto sourceMesh = snapshot.gaussianSplatSourceMeshes[i];
+    if (sourceMesh < 0 || snapshot.graph.isNodeRetired(i)) continue;
+    const auto& graphNode = *snapshot.graph.getNode(i);
+    validateGaussianSplatTransform(glm::dmat4(graphNode.localTransform));
+    validateGaussianSplatTransform(glm::dmat4(graphNode.worldTransform));
+    auto& node = output.nodes[i];
+    if ((!snapshot.omitNodeMeshes.empty() && snapshot.omitNodeMeshes[i]) ||
+        node.skin >= 0 || node.extensions.contains("EXT_mesh_gpu_instancing") || !node.weights.empty())
+      fail("this Gaussian splat placement cannot be represented by a portable mesh");
+    const auto key = std::pair{sourceMesh, node.mesh};
+    if (const auto same = meshes.find(key); same != meshes.end()) {
+      node.mesh = same->second;
+      continue;
+    }
+    auto [splatMesh, inserted] = encoded.try_emplace(sourceMesh);
+    if (inserted) {
+      const auto range = std::ranges::equal_range(fields, static_cast<size_t>(sourceMesh), {},
+                                                  &scene::GaussianSplatField::sourceMesh);
+      if (range.empty()) fail("Gaussian splat placement references an unavailable source mesh");
+      for (const auto& field : range)
+        splatMesh->second.push_back(serializeGaussianSplatField(output, field, remainingBytes));
+    }
+    auto mesh = node.mesh < 0 ? tinygltf::Mesh{} : output.meshes.at(node.mesh);
+    if (!mesh.weights.empty() ||
+        std::ranges::any_of(mesh.primitives, [](const auto& primitive) { return !primitive.targets.empty(); }))
+      fail("Gaussian splats cannot share a portable mesh with morph targets");
+    if (mesh.name.empty()) mesh.name = node.name;
+    mesh.primitives.insert(mesh.primitives.end(), splatMesh->second.begin(), splatMesh->second.end());
+    if (output.meshes.size() >= static_cast<size_t>(std::numeric_limits<int>::max()))
+      fail("too many exported Gaussian splat meshes");
+    node.mesh = static_cast<int>(output.meshes.size());
+    meshes.emplace(key, node.mesh);
+    output.meshes.push_back(std::move(mesh));
+  }
+  if (!meshes.empty() &&
+      std::ranges::find(output.extensionsUsed, scene::kGaussianSplatGltfExtension) == output.extensionsUsed.end())
+    output.extensionsUsed.emplace_back(scene::kGaussianSplatGltfExtension);
 }
 
 glm::dmat4 inverseAffine(const glm::dmat4& matrix) {
@@ -1483,6 +1646,10 @@ tinygltf::Model buildExportModel(const SceneExportSnapshot& snapshot) {
       (snapshot.omitNodeMeshes.size() != snapshot.graph.nodeCount() ||
        std::ranges::any_of(snapshot.omitNodeMeshes, [](uint8_t value) { return value > 1; })))
     fail("linked payload mask must cover every runtime node");
+  if ((snapshot.gaussianSplats && snapshot.gaussianSplatSourceMeshes.size() != snapshot.graph.nodeCount()) ||
+      (!snapshot.gaussianSplats && !snapshot.gaussianSplatSourceMeshes.empty()) ||
+      std::ranges::any_of(snapshot.gaussianSplatSourceMeshes, [](int32_t value) { return value < -1; }))
+    fail("Gaussian splat mesh mapping must cover every runtime node");
   if (snapshot.resourceIndexMaps) *snapshot.resourceIndexMaps = {};
   auto scenePlacements = validateSceneRoots(snapshot);
   tinygltf::Model output;
@@ -1817,6 +1984,7 @@ tinygltf::Model buildExportModel(const SceneExportSnapshot& snapshot) {
   }
   if (materialVariants)
     CopyMaterialVariantMetadataForExport(output,*materialVariants,snapshot.sourceMaterialToRuntimeIndices,variantExports);
+  appendGaussianSplatMeshes(output, snapshot);
   std::map<int, int> entries;
   for (const auto& [nodeIndex, correction] : corrections) {
     tinygltf::Node wrapper;

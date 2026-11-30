@@ -593,6 +593,7 @@ uint64_t SceneManager::mergeHistoryResidentBytes() const {
   bytes.add(checkedBytes(sourcePath_.native().size(),sizeof(std::filesystem::path::value_type)));
 #define RETAINED_MEMBER(member) retainedVector(bytes,member)
   RETAINED_MEMBER(sourcePrimitiveToRuntime_); RETAINED_MEMBER(runtimePrimitiveToSource_);
+  RETAINED_MEMBER(gaussianSplatNodeMeshes_);
   RETAINED_MEMBER(sourceMaterialToRuntime_); RETAINED_MEMBER(sourcePrimitiveImplicitMaterials_);
   RETAINED_MEMBER(materialEntryOwners_);
   RETAINED_MEMBER(runtimeMaterialProvenance_);RETAINED_MEMBER(archiveTextureResources_.color);RETAINED_MEMBER(archiveTextureResources_.data);
@@ -710,6 +711,7 @@ SceneManager::PreparedMergeGeneration SceneManager::prepareMergeGeneration(
   cpu.add(sizeof(SceneManager)+sizeof(PreparedMergeGeneration)+1024);
   cpu.add(result.sources_->peakResidentBytes);
   cpu.add(result.sources_->metadataBytes);
+  cpu.add(checkedBytes(gaussianSplatNodeMeshes_.size(), sizeof(int)));
   if(plan.model.textures.size()!=result.sources_->evaluatedSource.textures.size() ||
       plan.imported.textures.size()!=incoming.gltfModel.textures.size() ||
       plan.model.textures.size()!=checkedAdd(exportSource_.textures.size(),incoming.gltfModel.textures.size()) ||
@@ -869,6 +871,7 @@ SceneManager::PreparedMergeGeneration SceneManager::prepareMergeGeneration(
   candidate.exportSource_=plan.model;
   candidate.gltfModel_=result.sources_->evaluatedSource;
   candidate.gaussianSplatAsset_ = gaussianSplatAsset_;
+  candidate.gaussianSplatNodeMeshes_ = gaussianSplatNodeMeshes_;
   candidate.linkedComposition_=linkedComposition_;
   candidate.linkedAssetState_=prepareLinkedMergeOwnership(incoming,plan);
   cpu.add(candidate.linkedAssetStateBytes());
@@ -1249,6 +1252,26 @@ SceneManager::PreparedMergeGeneration SceneManager::prepareSubtreeCloneGeneratio
   candidate.sourcePrimitiveToRuntime_=sourcePrimitiveToRuntime_;candidate.runtimePrimitiveToSource_=runtimePrimitiveToSource_;
   candidate.gltfModel_=plan.evaluatedSource;candidate.exportSource_=plan.authoredSource;candidate.sourcePath_=sourcePath_;
   candidate.gaussianSplatAsset_ = gaussianSplatAsset_;
+  const auto splatBindings = gaussianSplatSourceNodeMeshes();
+  if (splatBindings.size() > plan.nodes.size())
+    mergeFailure("retained splat bindings exceed the source node table");
+  auto& clonedSplatBindings = candidate.gaussianSplatNodeMeshes_;
+  for (size_t source = 0; source < splatBindings.size(); ++source) {
+    const auto destination = plan.nodes[source];
+    // Splat-only visual owners have no triangle mesh binding in the
+    // projected source. Context nodes must remain transform-only for splats.
+    if (destination < 0 || projected.roles[source] != GltfCloneNodeRole::Visual ||
+        gaussianSplatFieldsForNode(static_cast<int32_t>(source)).empty())
+      continue;
+    if (clonedSplatBindings.empty()) {
+      cpu.add(checkedBytes(plan.evaluatedSource.nodes.size(), sizeof(int)));
+      clonedSplatBindings.resize(plan.evaluatedSource.nodes.size(), -1);
+      std::ranges::copy(splatBindings, clonedSplatBindings.begin());
+    }
+    clonedSplatBindings[static_cast<size_t>(destination)] = splatBindings[source];
+  }
+  if (clonedSplatBindings.empty())
+    clonedSplatBindings = gaussianSplatNodeMeshes_;
   candidate.renderSetupSourceFingerprint_ = renderSetupSourceFingerprint_;
   candidate.projectSourceInventory_ = projectSourceInventory_;
   candidate.renderSetupSourceSceneCount_ = renderSetupSourceSceneCount_;
@@ -1362,6 +1385,7 @@ void SceneManager::exchangeMergeGeneration(PreparedMergeGeneration& prepared,con
   EXCHANGE_ASSET(linkedComposition_); EXCHANGE_ASSET(linkedSceneBaseline_); EXCHANGE_ASSET(linkedAssetState_);
   swapSourceModel(gltfModel_,other.gltfModel_); EXCHANGE_ASSET(gltfInstancing_);
   EXCHANGE_ASSET(gaussianSplatAsset_);
+  EXCHANGE_ASSET(gaussianSplatNodeMeshes_);
   EXCHANGE_ASSET(gltfTextureResources_);
   EXCHANGE_ASSET(archiveResourcePhases_);EXCHANGE_ASSET(gltfResourcePhases_);
   EXCHANGE_ASSET(materialResourceOwnerIdentity_);EXCHANGE_ASSET(runtimeMaterialProvenance_);EXCHANGE_ASSET(archiveTextureResources_);

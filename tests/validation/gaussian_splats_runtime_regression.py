@@ -3,21 +3,25 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import gzip
 import json
 import math
 import os
 from pathlib import Path
 import re
+from shutil import copyfile
 import struct
 import subprocess
 import tempfile
+from time import perf_counter
 
 import numpy as np
 
 from bim_floor_plan_runtime_regression import panel
 from display_capture_test_support import validation_log_error
 from frame_resource_initialization_runtime_regression import capture_command, require
-from gltf_accessor_runtime_regression import Asset
+from gltf_accessor_runtime_regression import Asset, decode_accessor, load_asset
+from gltf_merge_runtime_regression import portable_copy
 from graphics_concurrency_benchmark import file_identity, stats
 from msaa_attachment_capabilities_runtime_regression import (
     VALIDATION, layer_environment, layer_files, verify_layers,
@@ -108,7 +112,7 @@ def add_splat_field(asset, name, points, transform=None, *, color_space=LINEAR, 
     return result
 
 
-def write_gltf(path, *, color_space=LINEAR, mixed=True, kernel="ellipse"):
+def write_gltf(path, *, color_space=LINEAR, mixed=True, kernel="ellipse", attach_occluder=False):
     asset = Asset()
     model = asset.model
     model["nodes"] = []
@@ -134,9 +138,12 @@ def write_gltf(path, *, color_space=LINEAR, mixed=True, kernel="ellipse"):
         model["extensionsUsed"].append("KHR_materials_unlit")
         model["materials"].append(dict(doubleSided=True, pbrMetallicRoughness=dict(baseColorFactor=[.08, .47, .18, 1.]),
                                        extensions={"KHR_materials_unlit": {}}))
-        nodes["mesh"] = len(model["nodes"])
-        model["nodes"].append(dict(name="Solid depth occluder", mesh=len(model["meshes"])))
-        model["meshes"].append(dict(primitives=[primitive]))
+        if attach_occluder:
+            model["meshes"][model["nodes"][nodes["ellipse"]]["mesh"]]["primitives"].append(primitive)
+        else:
+            nodes["mesh"] = len(model["nodes"])
+            model["nodes"].append(dict(name="Solid depth occluder", mesh=len(model["meshes"])))
+            model["meshes"].append(dict(primitives=[primitive]))
     nodes["front"] = len(model["nodes"])
     model["nodes"].append(dict(name="Front orbit camera", camera=0, translation=[0, 0, DISTANCE]))
     nodes["back"] = len(model["nodes"])
@@ -290,7 +297,7 @@ def mixed_sequence(nodes, techniques):
 
 
 def run_capture(renderer, output, name, model, sequence, technique, env, layer, row, *, png=False, bim=None, gui=False,
-                extent=(WIDTH, HEIGHT), capture_extents=None, footprint_filter=None):
+                extent=(WIDTH, HEIGHT), capture_extents=None, footprint_filter=None, scene_save=None):
     source = sequence.write(output / f"{name}.sequence.json")
     extension = ".png" if png else ".exr"
     base = output / name
@@ -305,11 +312,15 @@ def run_capture(renderer, output, name, model, sequence, technique, env, layer, 
         command.extend(("--gaussian-splat-filter", footprint_filter))
     if bim:
         command.extend(("--bim-model", str(bim)))
+    if scene_save is not None:
+        command.extend(("--save-scene", str(scene_save)))
     log_path = base.with_suffix(".log")
     row.update(command=command, log=str(log_path), captures={})
+    launch = perf_counter()
     with log_path.open("w", encoding="utf-8") as stream:
         child = subprocess.run(command, cwd=renderer.parent, stdout=stream, stderr=subprocess.STDOUT,
                                timeout=240, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    row["processWallMilliseconds"] = (perf_counter() - launch) * 1000
     log = log_path.read_text(encoding="utf-8", errors="replace")
     require(child.returncode == 0 and not validation_log_error(log), f"Capture failed ({child.returncode}): {log_path}")
     verify_layers(log, layer, None)
@@ -675,6 +686,140 @@ def run_lifetime(run, fixtures, technique):
     return evidence
 
 
+def write_portable_splat_fixtures(output):
+    # Start with authored quantized values, independent of the renderer decoder.
+    xyz = ((-4301, 1843, 0), (-2663, -3072, -1229))
+    alpha = (220, 176)
+    colors = ((190, 130, 75), (90, 183, 200))
+    scales = ((145, 120, 129), (139, 124, 126))
+    z_magnitudes = (203, -151)
+    harmonics = ((128,128,128, 150,116,132, 128,128,128),
+                 (128,128,128, 108,147,137, 128,128,128))
+    header = struct.pack("<III4B", 0x5053474e, 3, len(xyz), 1, 12, 0, 0)
+    coordinates = b"".join(value.to_bytes(3, "little", signed=True) for point in xyz for value in point)
+    rotations = b"".join(struct.pack("<I", (3 << 30) | (512 if z < 0 else 0) | abs(z))
+                         for z in z_magnitudes)
+    payload = (header + coordinates + bytes(alpha) + b"".join(map(bytes, colors)) +
+               b"".join(map(bytes, scales)) + rotations + b"".join(map(bytes, harmonics)))
+    model = output / "rotated-splats.spz"
+    model.write_bytes(gzip.compress(payload, mtime=0))
+    truncated = output / "truncated-splats.spz"
+    truncated.write_bytes(model.read_bytes()[:-6])
+    unsupported = output / "unsupported-splats.spz"
+    unsupported.write_bytes(gzip.compress(payload[:4] + struct.pack("<I", 99) + payload[8:], mtime=0))
+    expected = {
+        "POSITION": np.asarray(xyz) / 4096,
+        f"{EXT}:SCALE": np.exp((np.asarray(scales) - 160) / 16),
+        f"{EXT}:OPACITY": np.asarray(alpha).reshape(-1, 1) / 255,
+        f"{EXT}:SH_DEGREE_0_COEF_0": (np.asarray(colors) / 255 - .5) / .15,
+    }
+    rotz = np.asarray(z_magnitudes) / (511 * math.sqrt(2))
+    expected[f"{EXT}:ROTATION"] = np.column_stack((np.zeros((len(xyz), 2)), rotz, np.sqrt(1 - rotz**2)))
+    directional = (np.asarray(harmonics).reshape(len(xyz), 3, 3) - 128) / 128
+    for index in range(3):
+        expected[f"{EXT}:SH_DEGREE_1_COEF_{index}"] = directional[:, index]
+    mixed = output / "mixed-splat-mesh.glb"
+    write_gltf(mixed, attach_occluder=True)
+    return model, truncated, unsupported, mixed, expected
+
+
+def saved_splat_mesh(model, name):
+    nodes = [node for node in model["nodes"] if node.get("name") == name]
+    require(len(nodes) == 1 and "mesh" in nodes[0], f"Missing portable node or mesh: {name}")
+    return nodes[0]["mesh"]
+
+
+def run_portable(run, output, technique):
+    source, truncated, unsupported, mixed, expected = write_portable_splat_fixtures(output)
+    held = source.with_suffix(".withheld")
+    copy_name = "Independent splat copy"
+    move = [1,0,0,0, 0,1,0,0, 0,0,1,0, 1.8,0,0,1]
+    sequence = Sequence()
+    sequence.sample("original", settle=8)
+    for broken in (truncated, unsupported):
+        sequence.event(guiReload=str(broken), guiWaitForLoad=True)
+        sequence.sample(broken.stem, settle=5)
+    sequence.event(nodeAuthoring=dict(action="duplicate-subtree", sourceNode=0, name=copy_name))
+    sequence.sample("duplicate", settle=4)
+    sequence.event(nodeTransform=dict(node=dict(sourceNode=1), matrix=move))
+    sequence.sample("moved", settle=4)
+    sequence.event(sceneHistory="undo")
+    sequence.sample("undo-move", settle=4)
+    sequence.event(sceneHistory="undo")
+    sequence.sample("undo-duplicate", settle=4)
+    sequence.event(sceneHistory="redo")
+    sequence.event(sceneHistory="redo")
+    sequence.sample("save", settle=4)
+    exported = output / "portable-splats.glb"
+    images, log = run("spz-edits", source, sequence, technique, gui=True, scene_save=exported)
+    baseline = images["original"].state["gaussianSplats"]
+    for label, visible in (("original", 1), (truncated.stem, 1), (unsupported.stem, 1), ("duplicate", 2),
+                           ("moved", 2), ("undo-move", 2), ("undo-duplicate", 1), ("save", 2)):
+        receipt = check_splat_state(images[label], source, technique, count=2, fields=1, visible=visible,
+                                   visible_splats=visible * 2)
+        require(receipt["residentBytes"] == baseline["residentBytes"], f"Duplicated splat payload: {label}: {receipt}")
+    reference = images["original"].rgb
+    for broken in (truncated, unsupported):
+        require(re.search(r"Failed to load model '[^\r\n]*" + re.escape(broken.name) + r"': [^\r\n]*SPZ",
+                          log, re.I), f"Missing SPZ diagnostic for {broken.name}")
+        require(np.max(np.abs(images[broken.stem].rgb - reference)) <= .0003, "Rejected reload changed splats")
+    require(np.max(np.abs(images["undo-duplicate"].rgb - reference)) <= .0003, "Undo changed the original")
+    require(np.max(np.abs(images["moved"].rgb - images["duplicate"].rgb)) > .025, "Moving the copy had no image effect")
+    require(np.max(np.abs(images["moved"].rgb - images["save"].rgb)) <= .0003, "Redo changed the moved copy")
+    authored = images["save"].state["gltfMerge"]["authoringNodes"]
+    for name, translation in ((source.stem, [0, 0, 0]), (copy_name, [1.8, 0, 0])):
+        node, = [node for node in authored if node.get("name") == name]
+        require(np.allclose(node["worldColumns"][3][:3], translation, atol=2e-6), node)
+
+    ascii_file = output / "portable-splats.gltf"
+    replay = Sequence()
+    replay.sample("capture", settle=8)
+    with_duplicate = portable_copy(exported, output / "relocated-glb")[0]
+    source.replace(held)
+    try:
+        binary, _ = run("reopened-splats-glb", with_duplicate, replay, technique, scene_save=ascii_file)
+        with_ascii, closure = portable_copy(ascii_file, output / "relocated-gltf")
+        ascii, _ = run("reopened-splats-gltf", with_ascii, replay, technique)
+    finally:
+        held.replace(source)
+    measured = {}
+    for path, captures in ((with_duplicate, binary), (with_ascii, ascii)):
+        exported_model, _ = load_asset(path)
+        original_mesh = saved_splat_mesh(exported_model, source.stem)
+        copy_mesh = saved_splat_mesh(exported_model, copy_name)
+        require(original_mesh == copy_mesh, "Portable serialization repeated the shared fields")
+        primitive, = exported_model["meshes"][original_mesh]["primitives"]
+        require(primitive["mode"] == 0 and EXT in primitive["extensions"], primitive)
+        for name, values in expected.items():
+            accessor = primitive["attributes"][name]
+            require(exported_model["accessors"][accessor]["componentType"] == 5126, name)
+            recovered = decode_accessor(path, accessor)
+            require(recovered.shape == values.shape and np.max(np.abs(recovered - values)) <= 2e-6, (name, recovered, values))
+        check_splat_state(captures["capture"], path, technique, count=2, fields=1, visible=2, visible_splats=4)
+        error = float(np.max(np.abs(captures["capture"].rgb - images["save"].rgb)))
+        require(error <= .0003, (path, error))
+        measured[path.suffix] = dict(maxLinearImageError=error)
+
+    mixed_export = output / "portable-mixed.glb"
+    mixed_before, _ = run("mixed-save", mixed, replay, technique, scene_save=mixed_export)
+    mixed_relocated = output / "relocated-mixed.glb"
+    copyfile(mixed_export, mixed_relocated)
+    mixed_after, _ = run("mixed-reopen", mixed_relocated, replay, technique)
+    check_splat_state(mixed_after["capture"], mixed_relocated, technique, count=7, fields=5, visible=5)
+    mixed_doc, _ = load_asset(mixed_relocated)
+    primitives = mixed_doc["meshes"][saved_splat_mesh(mixed_doc, "Rotated anisotropic Gaussian")]["primitives"]
+    require(any(p.get("mode", 4) == 4 for p in primitives) and any(EXT in p.get("extensions", {}) for p in primitives),
+            "The mixed mesh lost a triangle or splat primitive")
+    mixed_error = float(np.max(np.abs(mixed_before["capture"].rgb - mixed_after["capture"].rgb)))
+    require(mixed_error <= .0003, ("Mixed scene image error", mixed_error))
+    return dict(spzBytes=source.stat().st_size, glbBytes=exported.stat().st_size,
+                gltfBytes=sum(Path(file["path"]).stat().st_size for file in closure),
+                mixedGlbBytes=mixed_export.stat().st_size, portableVariants=measured,
+                mixedMaxLinearImageError=mixed_error, residentBytes=baseline["residentBytes"],
+                visibleSplatsAfterRedo=4,
+                processTiming="Each run records wall time from renderer launch through validation, capture, optional save and shutdown")
+
+
 def run_performance(run, fixtures, techniques):
     evidence = {}
     for count, model in fixtures["performance"].items():
@@ -871,7 +1016,7 @@ def main():
     parser.add_argument("--renderer", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--validation-layer", type=Path, help="Vulkan SDK Bin with Khronos validation manifest")
-    parser.add_argument("--suite", choices=("appearance", "lifetime", "performance", "footprint"), action="append")
+    parser.add_argument("--suite", choices=("appearance", "lifetime", "performance", "footprint", "portable"), action="append")
     parser.add_argument("--technique", choices=TECHNIQUES, action="append")
     parser.add_argument("--generate-only", action="store_true")
     args = parser.parse_args()
@@ -880,7 +1025,9 @@ def main():
     suites = tuple(dict.fromkeys(args.suite or ("appearance", "lifetime", "performance")))
     if args.generate_only:
         output.mkdir(parents=True, exist_ok=True)
-        fixtures = write_fixtures(output) if any(suite != "footprint" for suite in suites) else {}
+        fixtures = write_fixtures(output) if any(suite in ("appearance", "lifetime", "performance") for suite in suites) else {}
+        if "portable" in suites:
+            fixtures["portable"] = write_portable_splat_fixtures(output)[:4]
         if "footprint" in suites:
             fixtures["footprint"] = write_footprint_fixture(output)
             sequence, _ = footprint_sequence(techniques, ("pixel", "off"), 1)
@@ -902,7 +1049,7 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="run-", dir=output))
     print(f"Captures: {output}", flush=True)
-    fixtures = write_fixtures(output) if any(suite != "footprint" for suite in suites) else {}
+    fixtures = write_fixtures(output) if any(suite in ("appearance", "lifetime", "performance") for suite in suites) else {}
     env = layer_environment(output, {}, validation, None)
     report = dict(renderer=file_identity(renderer), validationLayer=layer_receipt, techniques=techniques,
                   passed=False, runs={}, checks={})
@@ -922,6 +1069,8 @@ def main():
                 report["checks"][suite] = run_performance(run, fixtures, techniques)
             elif suite == "footprint":
                 report["checks"][suite] = run_footprint(run, write_footprint_fixture(output), output, techniques)
+            elif suite == "portable":
+                report["checks"][suite] = run_portable(run, output, techniques[0])
             print(f"PASS {suite}", flush=True)
         require(file_identity(renderer) == report["renderer"], "Renderer executable changed during the regression")
         report["passed"] = True

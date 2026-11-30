@@ -12,6 +12,10 @@
 #include <span>
 #include <vector>
 
+namespace container::scene {
+struct GaussianSplatAsset;
+}
+
 namespace container::geometry::gltf {
 
 struct GltfLinkedPortableExportOptions {
@@ -68,6 +72,10 @@ struct SceneExportSnapshot {
   // UV sets that can keep the authored tangent, per source-flat primitive.
   // Bindings outside this mask regenerate tangents after portable reload.
   std::span<const uint8_t> sourceAuthoredTangentUvMask{};
+  const scene::GaussianSplatAsset* gaussianSplats{nullptr};
+  // Runtime graph node -> source mesh in gaussianSplats, or -1. The source
+  // model's primitive table remains the triangle-only import representation.
+  std::span<const int32_t> gaussianSplatSourceMeshes{};
 };
 
 // Rebuilds current geometry and hierarchy in glTF-native coordinates. Images

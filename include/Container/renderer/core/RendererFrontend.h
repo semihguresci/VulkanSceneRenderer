@@ -1240,6 +1240,9 @@ private:
   void prepareGaussianSplatFrame(FrameRecordParams& frame);
   void appendGaussianSplatTelemetry(nlohmann::json& json) const;
   [[nodiscard]] GaussianSplatSceneProviderSyncInput gaussianSplatProviderInput() const;
+  [[nodiscard]] GaussianSplatSceneProviderSyncInput gaussianSplatProviderInput(
+      const container::scene::SceneManager& manager, const container::scene::SceneGraph& graph,
+      const SceneController* controller = nullptr) const;
   PipelineBuildResult buildGraphicsPipelines(
       const std::filesystem::path& shaderDirectory,
       RenderingPassHandle postProcessPass);

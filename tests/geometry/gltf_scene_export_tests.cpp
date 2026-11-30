@@ -14,6 +14,7 @@
 #include <Container/geometry/GltfNodeFlags.h>
 #include <Container/geometry/GltfImageSources.h>
 #include <Container/geometry/GltfXmpMetadata.h>
+#include <Container/scene/GaussianSplatAsset.h>
 #include <Container/utility/GltfSceneInstancing.h>
 #include <Container/utility/SceneEditHistory.h>
 
@@ -96,6 +97,138 @@ SceneGraph cubeGraph() {
   const auto cube = graph.createNode(glm::mat4(1), 0, true, 0, "Source cube");
   graph.setParent(cube, root);
   return graph;
+}
+
+container::scene::GaussianSplatAsset makeExportSplats() {
+  using namespace container::scene;
+  GaussianSplatAsset asset;
+  for (const uint32_t coefficients : {1u, 4u, 9u, 16u}) {
+    GaussianSplatField field{
+        .sourceMesh = 0, .sourcePrimitive = asset.fields.size(),
+        .colorSpace = coefficients == 1 ? GaussianSplatColorSpace::Linear : GaussianSplatColorSpace::Srgb,
+        .coefficientCount = coefficients};
+    field.splats = {
+        {.position = {-0.75f, 0.25f, 1.5f}, .scale = {0.25f, 0.125f, 0.5f},
+         .rotation = glm::angleAxis(0.7f, glm::normalize(glm::vec3(1, 2, 3))), .opacity = 0.375f},
+        {.position = {0.25f, 0.5f, -1.0f}, .scale = {0.5f, 0.0625f, 0.25f},
+         .rotation = glm::angleAxis(-0.4f, glm::vec3(0, 0, 1)), .opacity = 0.875f},
+    };
+    for (uint32_t sample = 0; sample < 2; ++sample)
+      for (uint32_t coefficient = 0; coefficient < coefficients; ++coefficient)
+        field.coefficients.emplace_back((int(coefficient) - 8) / 32.f, sample / 8.f, -0.25f);
+    asset.fields.push_back(std::move(field));
+  }
+  return asset;
+}
+
+TEST(GltfSceneExport, RoundTripsSharedGaussianFieldsAndTriangleGeometryInBothFormats) {
+  using namespace container::geometry::gltf;
+  const auto asset = makeExportSplats();
+  const auto cube = Model::MakeCube();
+  SceneGraph graph;
+  const auto root = graph.createNode(glm::translate(glm::mat4(1), {0.f, 2.f, 0.f}), 0);
+  const auto first = graph.createNode(glm::translate(glm::mat4(1), {1.f, 0.f, 0.f}), 0, true, 0, "Splat and cube");
+  const auto duplicatePose = glm::translate(glm::mat4(1), {4.f, 1.f, -3.f}) *
+      glm::rotate(glm::mat4(1), 0.4f, {0.f, 1.f, 0.f}) * glm::scale(glm::mat4(1), {1.f, 2.f, 3.f});
+  const auto duplicate = graph.createNode(duplicatePose, 0, true, 0, "Moved duplicate");
+  const auto regular = graph.createNode(glm::mat4(1), 0, true, 0, "Cube only");
+  const auto pure = graph.createNode(glm::mat4(1), 0, false, SceneGraph::kInvalidNode, "Splats only");
+  ASSERT_TRUE(graph.setParent(first, root));
+  ASSERT_TRUE(graph.setParent(duplicate, root));
+  const std::array<int32_t, 5> bindings{-1, 0, 0, -1, 0};
+  const SceneExportSnapshot snapshot{.graph = graph, .geometry = cube, .gaussianSplats = &asset,
+      .gaussianSplatSourceMeshes = bindings};
+  const auto portable = buildExportModel(snapshot);
+  EXPECT_EQ(portable.nodes[first].mesh, portable.nodes[duplicate].mesh);
+  EXPECT_NE(portable.nodes[first].mesh, portable.nodes[regular].mesh);
+  const auto& mixed = portable.meshes.at(portable.nodes[first].mesh).primitives;
+  const auto& splats = portable.meshes.at(portable.nodes[pure].mesh).primitives;
+  ASSERT_EQ(mixed.size(), 5u);
+  ASSERT_EQ(splats.size(), 4u);
+  EXPECT_EQ(mixed.front().mode, TINYGLTF_MODE_TRIANGLES);
+  for (size_t i = 0; i < splats.size(); ++i) {
+    EXPECT_EQ(splats[i].mode, TINYGLTF_MODE_POINTS);
+    EXPECT_EQ(splats[i].attributes, mixed[i + 1].attributes);
+    const auto& position = portable.accessors.at(splats[i].attributes.at("POSITION"));
+    EXPECT_EQ(position.minValues, (std::vector<double>{-0.75, 0.25, -1.0}));
+    EXPECT_EQ(position.maxValues, (std::vector<double>{0.25, 0.5, 1.5}));
+    EXPECT_EQ(position.componentType, TINYGLTF_COMPONENT_TYPE_FLOAT);
+  }
+
+  ExportDirectory files;
+  for (const char* extension : {".gltf", ".glb"}) {
+    SCOPED_TRACE(extension);
+    const auto output = files.root / (std::string("portable") + extension);
+    ASSERT_NO_THROW(writeSceneExport(snapshot, output));
+    if (std::string_view(extension) == ".gltf") {
+      const auto document = nlohmann::json::parse(readText(output));
+      const auto uri = document.at("buffers").at(0).at("uri").get<std::string>();
+      EXPECT_EQ(std::filesystem::path(uri).filename(), std::filesystem::path(uri));
+      EXPECT_TRUE(std::filesystem::is_regular_file(files.root / uri));
+    }
+    LoadOptions options;
+    options.enableGaussianSplats = true;
+    const auto reopened = LoadModelWithSource(output.string(), options);
+    ASSERT_TRUE(reopened.gaussianSplats);
+    ASSERT_EQ(reopened.model.meshes().size(), 2u);
+    const auto& restored = *reopened.gaussianSplats;
+    const auto firstMesh = restored.sourceNodeMeshes.at(first);
+    const auto pureMesh = restored.sourceNodeMeshes.at(pure);
+    EXPECT_EQ(firstMesh, restored.sourceNodeMeshes.at(duplicate));
+    EXPECT_LT(restored.sourceNodeMeshes.at(root), 0);
+    expectMatrix(reopened.gltfModel.nodes.at(duplicate), duplicatePose);
+    for (const auto mesh : {firstMesh, pureMesh}) {
+      const auto range = std::ranges::equal_range(restored.fields, static_cast<size_t>(mesh), {},
+                                                  &container::scene::GaussianSplatField::sourceMesh);
+      ASSERT_EQ(range.size(), asset.fields.size());
+      for (size_t fieldIndex = 0; fieldIndex < range.size(); ++fieldIndex) {
+        const auto& expected = asset.fields[fieldIndex];
+        const auto& actual = range.begin()[fieldIndex];
+        EXPECT_EQ(actual.coefficientCount, expected.coefficientCount);
+        EXPECT_EQ(actual.colorSpace, expected.colorSpace);
+        EXPECT_EQ(actual.coefficients, expected.coefficients);
+        ASSERT_EQ(actual.splats.size(), expected.splats.size());
+        for (size_t i = 0; i < actual.splats.size(); ++i) {
+          EXPECT_EQ(actual.splats[i].position, expected.splats[i].position);
+          EXPECT_EQ(actual.splats[i].scale, expected.splats[i].scale);
+          EXPECT_FLOAT_EQ(actual.splats[i].opacity, expected.splats[i].opacity);
+          EXPECT_NEAR(glm::dot(actual.splats[i].rotation, expected.splats[i].rotation), 1.f, 1e-6f);
+        }
+      }
+    }
+  }
+}
+
+TEST(GltfSceneExport, RejectsUnsupportedGaussianFieldsAndPlacementsBeforeReplacingAFile) {
+  Model geometry;
+  auto asset = makeExportSplats();
+  SceneGraph graph;
+  const auto node = graph.createNode(glm::mat4(1), 0);
+  std::array<int32_t, 1> binding{0};
+  SceneExportSnapshot snapshot{.graph = graph, .geometry = geometry, .gaussianSplats = &asset,
+      .gaussianSplatSourceMeshes = binding};
+  ExportDirectory directory;
+  const auto destination = directory.root / "existing.glb";
+  writeText(destination, "previous scene");
+  const auto verifyRejected = [&] {
+    EXPECT_THROW(writeSceneExport(snapshot, destination), std::runtime_error);
+    EXPECT_EQ(readText(destination), "previous scene");
+  };
+
+  binding[0] = 100;
+  verifyRejected();
+  binding[0] = 0;
+  asset.fields.back().coefficients.pop_back();
+  verifyRejected();
+  asset = makeExportSplats();
+  asset.fields.back().splats.front().opacity = -0.1f;
+  verifyRejected();
+  asset = makeExportSplats();
+  graph.setLocalTransform(node, glm::scale(glm::mat4(1), {-1.f, 1.f, 1.f}));
+  verifyRejected();
+  graph.setLocalTransform(node, glm::mat4(1));
+  EXPECT_NO_THROW(writeSceneExport(snapshot, destination));
+  EXPECT_NE(readText(destination), "previous scene");
 }
 
 void scalarBehavior(tinygltf::Model& model, const std::vector<std::string>& paths) {
