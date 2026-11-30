@@ -186,6 +186,7 @@ target_link_libraries(VulkanSceneRenderer_ui PUBLIC
     VulkanSceneRenderer_gpu_hardware_monitor
     VulkanSceneRenderer_log
     VulkanSceneRenderer_review_project
+    VulkanSceneRenderer_ifc_federation
 )
 if(WIN32)
     target_link_libraries(VulkanSceneRenderer_ui PRIVATE ole32 uuid)
