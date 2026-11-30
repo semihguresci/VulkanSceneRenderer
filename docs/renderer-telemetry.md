@@ -7,14 +7,14 @@ useful in automated smoke runs.
 
 ## Runtime view
 
-Open **View → Renderer Diagnostics** or press **Ctrl+Shift+D**. Dock it alongside
-Scene Controls or choose **View → Float Renderer Diagnostics** to open a larger
-panel centered in the editor. The command keeps the current section and filters,
-so you can use it to recover a panel that is too small to work in. Drag the
-title bar back to a dock when you want more room for the viewport. Floating
-panels fit inside the editor after a resize or display scale change.
-In a narrow dock, the section picker keeps all sections available alongside
-**Report**. The active section and its scroll position carry across resizing.
+Open **View → Renderer Diagnostics** or press **Ctrl+Shift+D**. Use the
+**View** menu to float the panel in the center of the editor, dock it back
+alongside the workspace tools, or expand it to fill the editor work area.
+**Restore Renderer Diagnostics** returns an expanded panel to its previous
+dock or floating size and position. These commands keep the current section,
+filters, and selected pass. Floating panels fit inside the editor after a
+resize or display scale change. In a narrow dock, use the section picker
+beside **Report** to switch sections.
 
 **Overview** puts the current renderer, viewport display, CPU time, known GPU
 time, and active and skipped pass counts at the top. **Attention** links to

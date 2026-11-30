@@ -10433,7 +10433,6 @@ void GuiManager::drawSceneControls(
 
   ControlsSection requestedSection = ControlsSection::None;
   std::optional<bool> expandControls;
-  bool floatRendererDiagnostics = false;
   bool openModel = false, openMerge = false, saveAs = false, openImageExport = false;
   bool pickFile = false, pickFolder = false, resetLayout = false;
   bool focusViewport = std::exchange(pendingKeyboardViewportFocus_, false);
@@ -10521,11 +10520,26 @@ void GuiManager::drawSceneControls(
       if (ImGui::MenuItem("Folder Assets", nullptr, modelFolderVisible_)) modelFolderVisible_ = !modelFolderVisible_;
       if (ImGui::MenuItem("Renderer Diagnostics", kRendererDiagnosticsShortcut))
         openRendererDiagnostics();
-      if (ImGui::MenuItem("Float Renderer Diagnostics")) {
-        floatRendererDiagnostics = true;
+      const auto placeDiagnostics = [&](RendererDiagnosticsWindowAction action) {
+        rendererDiagnosticsWindowAction_ = action;
         openRendererDiagnostics();
+      };
+      if (ImGui::MenuItem("Float Renderer Diagnostics")) {
+        placeDiagnostics(RendererDiagnosticsWindowAction::Float);
       }
       ShowItemTooltip("Open Diagnostics in a floating panel centered in the editor.");
+      if (ImGui::MenuItem("Dock Renderer Diagnostics"))
+        placeDiagnostics(RendererDiagnosticsWindowAction::Dock);
+      ShowItemTooltip("Return Diagnostics to its tools dock.");
+      if (rendererDiagnosticsExpandedFrom_) {
+        if (ImGui::MenuItem("Restore Renderer Diagnostics"))
+          placeDiagnostics(RendererDiagnosticsWindowAction::Restore);
+        ShowItemTooltip("Restore the panel's previous position and size or dock.");
+      } else {
+        if (ImGui::MenuItem("Expand Renderer Diagnostics"))
+          placeDiagnostics(RendererDiagnosticsWindowAction::Expand);
+        ShowItemTooltip("Fill the editor workspace with Diagnostics.");
+      }
       if (ImGui::MenuItem("Reset workspace layout")) resetLayout = true;
       ImGui::EndMenu();
     }
@@ -10583,7 +10597,11 @@ void GuiManager::drawSceneControls(
     }
   }
   if (pickFolder) chooseModelFolder();
-  if (resetLayout) expandControls = true;
+  if (resetLayout) {
+    expandControls = true;
+    rendererDiagnosticsExpandedFrom_.reset();
+    rendererDiagnosticsLastDockId_ = 0;
+  }
   pendingOpenModel_ |= openModel;
   pendingMergeModel_ |= openMerge;
   pendingSaveAs_ |= saveAs;
@@ -10616,7 +10634,7 @@ void GuiManager::drawSceneControls(
   if (expandControls)
     sceneControlsVisible_ = *expandControls;
   if (!*sceneControlsVisible_) {
-    drawRendererTelemetryWindow(workArea, floatRendererDiagnostics);
+    drawRendererTelemetryWindow(workArea);
     return;
   }
 
@@ -10644,7 +10662,7 @@ void GuiManager::drawSceneControls(
                                            ImGuiWindowFlags_MenuBar);
   if (!controlsVisible) {
     ImGui::End();
-    drawRendererTelemetryWindow(workArea, floatRendererDiagnostics);
+    drawRendererTelemetryWindow(workArea);
     return;
   }
   openMerge = std::exchange(pendingMergeModel_, false);
@@ -15191,7 +15209,7 @@ void GuiManager::drawSceneControls(
 
   ImGui::End();
 
-  drawRendererTelemetryWindow(workArea, floatRendererDiagnostics);
+  drawRendererTelemetryWindow(workArea);
 }
 
 std::string GuiManager::consumeEnvironmentRequest() {
@@ -15991,7 +16009,32 @@ void GuiManager::drawRendererDiagnosticsSaveDialog() {
   ImGui::EndPopup();
 }
 
-void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea, bool floatPanel) {
+namespace {
+bool IsDiagnosticsEditorDock(ImGuiID id) {
+  const auto *node = ImGui::DockBuilderGetNode(id);
+  if (!node || !node->IsLeafNode() || node->IsCentralNode())
+    return false;
+  while (node->ParentNode)
+    node = node->ParentNode;
+  return node->ID == ImHashStr(kEditorDockspace);
+}
+
+ImGuiID FindDiagnosticsEditorDock(ImGuiID previousDock) {
+  if (IsDiagnosticsEditorDock(previousDock))
+    return previousDock;
+  // Prefer the inspector's tools dock when the previous split was removed.
+  for (const char *name : {"Scene Controls", "Folder Assets", "Measurements", "Robot Sensors"}) {
+    const auto *window = ImGui::FindWindowByName(name);
+    const auto *saved = ImGui::FindWindowSettingsByID(ImHashStr(name));
+    const ImGuiID dock = window ? window->DockId : saved ? saved->DockId : 0;
+    if (IsDiagnosticsEditorDock(dock))
+      return dock;
+  }
+  return 0;
+}
+} // namespace
+
+void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
   assetStreamingDetailsOpen_ = false;
   if (!initialized_ || !rendererTelemetryVisible_)
     return;
@@ -16005,45 +16048,83 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea, boo
                                     90.0f * scale), size});
   ImGui::SetNextWindowPos({defaults.position.x, defaults.position.y}, ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSize({defaults.size.x, defaults.size.y}, ImGuiCond_FirstUseEver);
-  if (floatPanel) {
-    const float padding = std::min(16.0f * scale, 0.04f * std::min(workArea.size.x, workArea.size.y));
-    const glm::vec2 floatingSize = glm::max(glm::vec2(1.0f), glm::min(
-        glm::vec2(900.0f, 640.0f) * scale, workArea.size - glm::vec2(2.0f * padding)));
-    const glm::vec2 center = workArea.position + workArea.size * 0.5f;
-    ImGui::SetNextWindowDockID(0, ImGuiCond_Always);
-    ImGui::SetNextWindowSize({floatingSize.x, floatingSize.y}, ImGuiCond_Always);
-    ImGui::SetNextWindowPos({center.x, center.y}, ImGuiCond_Always, {0.5f, 0.5f});
-  } else if (workArea.size.x >= 1.0f && workArea.size.y >= 1.0f) {
-    const auto fitFloating = [&](glm::vec2 position, glm::vec2 fullSize) {
-      const glm::vec2 fittedSize = glm::min(fullSize, workArea.size);
-      const glm::vec2 fittedPosition = glm::clamp(
-          position, workArea.position, workArea.position + workArea.size - fittedSize);
-      if (fittedSize != fullSize)
-        ImGui::SetNextWindowSize({fittedSize.x, fittedSize.y}, ImGuiCond_Always);
-      if (fittedPosition != position)
-        ImGui::SetNextWindowPos({fittedPosition.x, fittedPosition.y}, ImGuiCond_Always);
-    };
 
-    // Recover floating panels after a native resize or monitor DPI change.
-    // Keep valid saved layouts and let dock nodes manage their own geometry.
-    const auto *viewport = ImGui::GetMainViewport();
-    if (const auto *window = ImGui::FindWindowByName(kRendererDiagnosticsWindow)) {
-      if (!window->DockId && window->Viewport == viewport &&
-          !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        fitFloating({window->Pos.x, window->Pos.y}, {window->SizeFull.x, window->SizeFull.y});
-      }
-    } else if (const auto *saved = ImGui::FindWindowSettingsByID(ImHashStr(kRendererDiagnosticsWindow));
-               saved && !saved->DockId && (!saved->ViewportId || saved->ViewportId == viewport->ID) &&
-               saved->Size.x > 0 && saved->Size.y > 0) {
-      fitFloating({viewport->Pos.x + saved->Pos.x, viewport->Pos.y + saved->Pos.y},
-                  {saved->Size.x, saved->Size.y});
+  const auto *viewport = ImGui::GetMainViewport();
+  const auto *window = ImGui::FindWindowByName(kRendererDiagnosticsWindow);
+  const auto *saved = ImGui::FindWindowSettingsByID(ImHashStr(kRendererDiagnosticsWindow));
+  RendererDiagnosticsPlacement previous{.bounds = defaults};
+  if (window) {
+    previous = {window->DockId, {{window->Pos.x, window->Pos.y}, {window->SizeFull.x, window->SizeFull.y}}};
+  } else if (saved) {
+    previous.dockId = saved->DockId;
+    if ((!saved->ViewportId || saved->ViewportId == viewport->ID) && saved->Size.x > 0 && saved->Size.y > 0) {
+      previous.bounds = {{viewport->Pos.x + saved->Pos.x, viewport->Pos.y + saved->Pos.y},
+                         {saved->Size.x, saved->Size.y}};
     }
+  }
+  if (IsDiagnosticsEditorDock(previous.dockId))
+    rendererDiagnosticsLastDockId_ = previous.dockId;
+
+  const auto fitFloating = [&](GuiPanelBounds bounds, bool force) {
+    const glm::vec2 fittedSize = glm::min(bounds.size, glm::max(workArea.size, glm::vec2(1.0f)));
+    const glm::vec2 fittedPosition = glm::clamp(
+        bounds.position, workArea.position, workArea.position + glm::max(workArea.size - fittedSize, glm::vec2(0.0f)));
+    if (force || fittedSize != bounds.size)
+      ImGui::SetNextWindowSize({fittedSize.x, fittedSize.y}, ImGuiCond_Always);
+    if (force || fittedPosition != bounds.position)
+      ImGui::SetNextWindowPos({fittedPosition.x, fittedPosition.y}, ImGuiCond_Always);
+  };
+  const auto action = std::exchange(rendererDiagnosticsWindowAction_, std::nullopt);
+  if (action) {
+    switch (*action) {
+    case RendererDiagnosticsWindowAction::Dock:
+      if (const auto dock = FindDiagnosticsEditorDock(rendererDiagnosticsLastDockId_)) {
+        rendererDiagnosticsExpandedFrom_.reset();
+        ImGui::SetNextWindowDockID(dock, ImGuiCond_Always);
+      } else {
+        setStatusMessage("No tools dock is available. Reset the workspace layout to restore it.");
+      }
+      break;
+    case RendererDiagnosticsWindowAction::Float: {
+      rendererDiagnosticsExpandedFrom_.reset();
+      const float padding = std::min(16.0f * scale, 0.04f * std::min(workArea.size.x, workArea.size.y));
+      const glm::vec2 floatingSize = glm::max(glm::vec2(1.0f), glm::min(
+          glm::vec2(900.0f, 640.0f) * scale, workArea.size - glm::vec2(2.0f * padding)));
+      ImGui::SetNextWindowDockID(0, ImGuiCond_Always);
+      fitFloating({workArea.position + (workArea.size - floatingSize) * 0.5f, floatingSize}, true);
+      break;
+    }
+    case RendererDiagnosticsWindowAction::Expand:
+      rendererDiagnosticsExpandedFrom_ = previous;
+      break;
+    case RendererDiagnosticsWindowAction::Restore:
+      if (auto placement = std::exchange(rendererDiagnosticsExpandedFrom_, std::nullopt)) {
+        const auto dock = placement->dockId ? FindDiagnosticsEditorDock(placement->dockId) : 0;
+        ImGui::SetNextWindowDockID(dock, ImGuiCond_Always);
+        if (!dock)
+          fitFloating(placement->bounds, true);
+      }
+      break;
+    }
+  } else if (!rendererDiagnosticsExpandedFrom_ && !previous.dockId &&
+             (!window || window->Viewport == viewport) && !ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+             workArea.size.x >= 1.0f && workArea.size.y >= 1.0f) {
+    // Recover a floating panel after a native resize or display scale change.
+    fitFloating(previous.bounds, false);
+  }
+
+  ImGuiWindowFlags windowFlags = ImGuiWindowFlags_NoScrollbar;
+  if (rendererDiagnosticsExpandedFrom_) {
+    ImGui::SetNextWindowDockID(0, ImGuiCond_Always);
+    fitFloating(workArea, true);
+    windowFlags |= ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+                   ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings;
   }
   if (std::exchange(rendererDiagnosticsFocusRequested_, false)) {
     ImGui::SetNextWindowCollapsed(false);
     ImGui::SetNextWindowFocus();
   }
-  if (ImGui::Begin(kRendererDiagnosticsWindow, &rendererTelemetryVisible_, ImGuiWindowFlags_NoScrollbar)) {
+  if (ImGui::Begin(kRendererDiagnosticsWindow, &rendererTelemetryVisible_, windowFlags)) {
     struct Section {
       RendererDiagnosticsTab id;
       const char *label;
@@ -16086,9 +16167,15 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea, boo
       ImGui::PopID();
     } else {
       const float comboWidth = available - reportWidth - style.ItemSpacing.x;
-      const bool reportFits = comboWidth >= longestLabel + ImGui::GetFrameHeight() + 2.0f * style.FramePadding.x;
-      ImGui::SetNextItemWidth(reportFits ? comboWidth : -FLT_MIN);
+      // The current caption may clip at narrow widths. Keep the navigation and
+      // report on one row when the picker still has room for its arrow and text.
+      const float comboChrome = ImGui::GetFrameHeight() + 2.0f * style.FramePadding.x;
+      const bool singleRow = comboWidth >= comboChrome + ImGui::CalcTextSize("Aa").x;
+      ImGui::SetNextItemWidth(singleRow ? comboWidth : -FLT_MIN);
       const auto current = std::ranges::find(sections, rendererDiagnosticsTab_, &Section::id);
+      const float chooserWidth = std::min(ImGui::GetMainViewport()->WorkSize.x,
+          longestLabel + 2.0f * style.WindowPadding.x + style.ScrollbarSize);
+      ImGui::SetNextWindowSizeConstraints({chooserWidth, 0.0f}, {FLT_MAX, FLT_MAX});
       if (ImGui::BeginCombo("##DiagnosticsSection", current->label)) {
         for (const auto &section : sections) {
           const bool selected = rendererDiagnosticsTab_ == section.id;
@@ -16098,8 +16185,10 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea, boo
             ImGui::SetItemDefaultFocus();
         }
         ImGui::EndCombo();
+      } else {
+        ImGui::SetItemTooltip("Diagnostics section  %s", current->label);
       }
-      if (reportFits)
+      if (singleRow)
         ImGui::SameLine();
     }
     drawRendererDiagnosticsReportMenu();

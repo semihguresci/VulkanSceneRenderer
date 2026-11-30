@@ -2031,9 +2031,14 @@ private:
   void processEditorKeyboardShortcuts();
   void drawOpenModelDialog(const GuiPanelBounds &workArea);
   enum class RendererDiagnosticsTab { Overview, Viewport, Timing, Passes, AssetStreaming, Logs };
+  enum class RendererDiagnosticsWindowAction { Dock, Float, Expand, Restore };
+  struct RendererDiagnosticsPlacement {
+    uint32_t dockId{};
+    GuiPanelBounds bounds;
+  };
   void openRendererDiagnostics(std::optional<RendererDiagnosticsTab> tab = std::nullopt);
   void openRendererDiagnosticsWarnings();
-  void drawRendererTelemetryWindow(const GuiPanelBounds &workArea, bool floatPanel);
+  void drawRendererTelemetryWindow(const GuiPanelBounds &workArea);
   void drawBimConstructionSchedule();
   [[nodiscard]] std::pair<std::string_view, std::string_view> rendererDiagnosticsCurrentDisplay() const;
   void drawRendererDiagnosticsReportMenu();
@@ -2324,6 +2329,9 @@ private:
   std::optional<bool> sceneControlsVisible_;
   bool rendererTelemetryVisible_{};
   bool rendererDiagnosticsFocusRequested_{};
+  uint32_t rendererDiagnosticsLastDockId_{};
+  std::optional<RendererDiagnosticsWindowAction> rendererDiagnosticsWindowAction_{};
+  std::optional<RendererDiagnosticsPlacement> rendererDiagnosticsExpandedFrom_{};
   RendererDiagnosticsTab rendererDiagnosticsTab_{RendererDiagnosticsTab::Overview};
   std::optional<RendererDiagnosticsTab> requestedRendererDiagnosticsTab_{};
   std::optional<GuiRendererTelemetryView> rendererDiagnosticsPausedTiming_{};
