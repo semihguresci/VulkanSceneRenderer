@@ -746,6 +746,13 @@ Use **BIM inspection → IDS Validation** to check a loaded IFC against an IDS
 file. Filter the findings, frame a failed element, and export a JSON report or a
 BCF viewpoint for that finding. [Check IFC information requirements](bim-ids-validation.md)
 
+Open **View → Site Map** to inspect a north-up plan of the IFC site frame,
+registered terrain crops, orthophotos and vector overlays. Scroll to zoom, drag
+with the middle mouse button to pan, and click to locate a point in the 3D
+viewport. A terrain pick in the viewport locates the corresponding point on the
+map. Use the layer stack to control visibility, opacity and draw order.
+[Register and inspect site overlays](ifc-import.md#open-the-linked-site-map)
+
 Use **View → IFC Sources → Site frame → Site section** to create an A–B line
 across a registered terrain crop and IFC geometry. Click the profile to locate a
 station in the viewport or select an IFC occurrence. Save the workspace to keep

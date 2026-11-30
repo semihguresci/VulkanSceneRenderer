@@ -35,4 +35,13 @@ namespace container::util {
   return "EPSG:" + std::string(code.substr(firstDigit));
 }
 
+// The map profile requires the author to declare a projected metre CRS. These
+// label checks reject common degree-based references without a CRS catalogue.
+[[nodiscard]] inline bool IsSiteMapEpsgLabel(std::string_view canonical) {
+  return canonical.starts_with("EPSG:") && canonical.size() > 5 && canonical.size() <= 11 &&
+      std::ranges::all_of(canonical.substr(5), [](char c) { return c >= '0' && c <= '9'; }) &&
+      canonical != "EPSG:4326" && canonical != "EPSG:4258" &&
+      canonical != "EPSG:4269" && canonical != "EPSG:4979";
+}
+
 } // namespace container::util

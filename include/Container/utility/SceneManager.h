@@ -260,6 +260,15 @@ class SceneManager {
   // Keep each replacement view alive until the next retired-reader update.
   void writeMaterialTextureImageDescriptors(
       std::span<const container::material::TextureMipViewOverride>) const;
+  struct SiteMapTextureView {
+    uint32_t slot{};
+    container::gpu::TextureAllocationIdentity fallback;
+    VkImageView view{VK_NULL_HANDLE};
+  };
+  // Replaces the two optional Site Map anchor views without changing texture
+  // slots or resource ownership. The caller retires all descriptor readers
+  // first and keeps the borrowed views alive until they are replaced.
+  void setSiteMapTextureViews(std::span<const SiteMapTextureView> views);
   [[nodiscard]] uint32_t textureStreamingFallbackExtent() const noexcept {
     return config_.textureStreamingFallbackExtent;
   }
@@ -1096,6 +1105,8 @@ class SceneManager {
       const container::gpu::AllocatedBuffer& cameraBuffer,
       const container::gpu::AllocatedBuffer& objectBuffer,
       const container::gpu::AllocatedBuffer& materialBuffer, size_t materialCount) const;
+  [[nodiscard]] bool siteMapTextureViewMatches(const SiteMapTextureView&) const noexcept;
+  void applySiteMapTextureViews(std::span<VkDescriptorImageInfo>) const noexcept;
   [[nodiscard]] static container::gpu::GpuMaterial packMaterial(const container::material::Material&);
   [[nodiscard]] bool materialGenerationMatches(const PreparedMaterialGeneration&,
       const container::geometry::gltf::AnimationPlayer*) const noexcept;
@@ -1280,6 +1291,7 @@ class SceneManager {
   size_t materialBufferCapacity_{0};
   std::vector<container::gpu::GpuTextureMetadata> textureMetadata_{};
   container::material::TextureSamplingPlan textureSamplingPlan_{};
+  std::array<SiteMapTextureView, 2> siteMapTextureViews_{};
   std::shared_ptr<const TextureSamplingFallback> textureSamplingFallback_{};
   container::gpu::AllocatedBuffer textureMetadataBuffer_{};
   size_t textureMetadataBufferCapacity_{0};

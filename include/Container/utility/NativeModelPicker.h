@@ -48,6 +48,9 @@ PickNativeBimIdsPath(GLFWwindow* owner);
 [[nodiscard]] std::optional<std::filesystem::path>
 PickNativeTerrainPath(GLFWwindow* owner);
 
+[[nodiscard]] std::optional<std::filesystem::path>
+PickNativeSiteMapPath(GLFWwindow* owner);
+
 // Checks the extension against the loader capabilities of the current build.
 [[nodiscard]] bool IsSupportedModelFile(const std::filesystem::path& path);
 

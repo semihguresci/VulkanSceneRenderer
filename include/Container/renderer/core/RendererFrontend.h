@@ -1365,6 +1365,9 @@ private:
   void processReviewInspectionUi();
   void processIfcFederationUi();
   void stopIfcFederation();
+  void retireIfcSiteMapPreview();
+  void refreshIfcSiteMapDrapeViews();
+  void locateIfcSiteMapFromViewport(glm::dvec3 project, uint32_t objectIndex);
   [[nodiscard]] std::string_view ifcFederationWorkspaceKey() const noexcept;
   [[nodiscard]] bool ifcFederationOwnsBimSlot() const noexcept;
   bool readIfcFederationSitePoint(uint32_t objectIndex, glm::dvec3 projectPoint,

@@ -2,8 +2,8 @@
 
 The private renderer probe uses normal IFC Sources requests and viewport picking.
 The run verifies scoped IFC selection, transactional reload, persisted site
-coordinates and control checks, terrain crops, and an entrance section with
-Vulkan validation.
+coordinates and control checks, terrain crops, an entrance section, and linked
+offline site-map picks with Vulkan validation.
 """
 
 import argparse
@@ -24,6 +24,7 @@ from review_project_windows_runtime_regression import REPO, ReviewEditor, digest
 
 FIXTURES = REPO / 'tests/fixtures/bim'
 TERRAIN_FIXTURES = REPO / 'tests/fixtures/terrain'
+MAP_FIXTURES = REPO / 'tests/fixtures/site-map'
 WALL_GUID = '3000000000000000000027'
 WALL_SOURCE_ID = '#27'
 CONTROL_POINT_SOURCE_ID = '#47'
@@ -69,6 +70,8 @@ REQUEST = r'''
         viewpointRestored = restoreViewpointSnapshot(viewpoints.at(data.at("name").get<std::string>()));
       } else if (action == "screenshot") {
         requestScreenshot(util::pathFromUtf8(data.at("path").get<std::string>()), true);
+      } else if (action == "albedo-display") {
+        gui.setGBufferViewMode(data.at("enabled").get<bool>() ? ui::GBufferViewMode::Albedo : ui::GBufferViewMode::Lit);
       } else if (action == "resize-window") {
         const auto size = data.at("size").get<std::array<int, 2>>();
         glfwSetWindowSize(svc_.nativeWindow, size[0], size[1]);
@@ -89,6 +92,9 @@ REQUEST = r'''
           if (action == "export-terrain") return Command::ExportTerrainSamples;
           if (action == "set-site-section") return Command::SetSiteSection;
           if (action == "locate-site-section") return Command::LocateSiteSection;
+          if (action == "set-site-map-layer") return Command::SetSiteMapLayer;
+          if (action == "move-site-map-layer") return Command::MoveSiteMapLayer;
+          if (action == "locate-site-map") return Command::LocateSiteMap;
           throw std::runtime_error("Unknown IFC federation probe action");
         };
         request = ui::IfcSourcesRequest{
@@ -106,6 +112,15 @@ REQUEST = r'''
               .visible = input.value("visible", true),
               .metresPerElevationUnit = input.contains("metresPerElevationUnit")
                   ? std::optional{input.at("metresPerElevationUnit").template get<double>()} : std::nullopt};
+        };
+        const auto mapSettings = [](const auto& input) {
+          auto settings = util::SiteMapLayerSettings{};
+          settings.visible = input.value("visible", settings.visible);
+          settings.opacity = input.value("opacity", settings.opacity);
+          settings.color = input.value("color", settings.color);
+          settings.sourceDate = input.value("sourceDate", settings.sourceDate);
+          settings.sourceScale = input.value("sourceScale", settings.sourceScale);
+          return settings;
         };
         if (request->command == Command::SetSiteFrame) {
           request->siteFrame = util::SiteFrame{
@@ -130,6 +145,12 @@ REQUEST = r'''
           if (data.contains("terrain")) {
             layer.kind = util::SiteLayerKind::Terrain;
             layer.terrain = terrainSettings(data.at("terrain"));
+          } else if (data.contains("map")) {
+            const auto& map = data.at("map");
+            if (map.at("kind") == "imagery") layer.kind = util::SiteLayerKind::Imagery;
+            else if (map.at("kind") == "vector") layer.kind = util::SiteLayerKind::Vector;
+            else throw std::runtime_error("Unknown site-map layer kind");
+            layer.map = mapSettings(map);
           }
           request->siteLayer = std::move(layer);
         } else if (request->command == Command::SaveSiteCheck) {
@@ -152,6 +173,15 @@ REQUEST = r'''
               .stationMetres = data.at("stationMetres").get<double>(),
               .elevationMetres = data.at("elevationMetres").get<double>(),
               .ifcSegment = data.contains("ifcSegment") ? std::optional{data.at("ifcSegment").get<size_t>()} : std::nullopt};
+        } else if (request->command == Command::SetSiteMapLayer) {
+          request->siteMapLayer = mapSettings(data.at("siteMapLayer"));
+        } else if (request->command == Command::MoveSiteMapLayer) {
+          request->siteMapMove = data.at("siteMapMove").get<int>();
+        } else if (request->command == Command::LocateSiteMap) {
+          const auto& locate = data.at("siteMapLocate");
+          request->siteMapLocate = ui::IfcSiteMapLocate{
+              .eastNorthMetres = locate.at("eastNorthMetres").get<std::array<double, 2>>(),
+              .toleranceMetres = locate.at("toleranceMetres").get<double>()};
         }
       }
     } catch (const std::exception& failure) {
@@ -311,6 +341,27 @@ OBSERVATION = r'''
           {"clearanceMetres", observed->clearanceMetres ? Json(*observed->clearanceMetres) : Json(nullptr)},
           {"verticalDiagnostic", observed->verticalDiagnostic}};
     }
+    const auto& map = state.siteMap;
+    Json mapLayers = Json::array(), mapPick = nullptr;
+    for (const auto& row : map.layers) {
+      const auto& settings = row.settings;
+      mapLayers.push_back({{"key", row.key}, {"name", row.name}, {"diagnostic", row.diagnostic},
+          {"kind", row.kind == util::SiteLayerKind::Imagery ? "imagery" : "vector"},
+          {"settings", {{"visible", settings.visible}, {"opacity", settings.opacity},
+                        {"color", settings.color}, {"sourceDate", settings.sourceDate}, {"sourceScale", settings.sourceScale}}},
+          {"available", row.available}, {"featureCount", row.featureCount}});
+    }
+    if (map.pick) {
+      const auto& pick = *map.pick;
+      mapPick = {{"selection", {{"eastNorthMetres", pick.selection.eastNorthMetres},
+                   {"layerKey", pick.selection.layerKey}, {"featureKey", pick.selection.featureKey}}},
+          {"projectMetres", pick.projectMetres ? Json(*pick.projectMetres) : Json(nullptr)},
+          {"elevationMetres", pick.elevationMetres ? Json(*pick.elevationMetres) : Json(nullptr)},
+          {"elevationQualified", pick.elevationQualified}, {"terrainStatus", pick.terrainStatus},
+          {"imageryStatus", pick.imageryStatus}, {"imageryName", pick.imageryName},
+          {"featureName", pick.featureName}, {"featureLayer", pick.featureLayer},
+          {"imagePixel", pick.imagePixel ? Json(*pick.imagePixel) : Json(nullptr)}, {"attributes", pick.attributes}};
+    }
     const auto extent = svc_.swapChainManager.extent();
     Json response{{"action", action}, {"error", probeError}, {"build", rendererBuildMetadata()},
         {"generation", state.documentGeneration}, {"workspaceKey", session.active.workspace.key},
@@ -318,10 +369,15 @@ OBSERVATION = r'''
         {"diagnostic", state.diagnostic}, {"sources", sources}, {"objects", objects},
         {"selected", selected}, {"installedFingerprints", installed},
         {"materialCount", subs_.sceneManager ? subs_.sceneManager->materialCount() : 0},
+        {"materialTextureRows", subs_.sceneManager ? subs_.sceneManager->materialTextureResourceCount() : 0},
+        {"sceneTextureAllocations", svc_.allocationManager.sceneTextureAssets().size()},
         {"site", site}, {"siteResiduals", residuals}, {"siteLayerDiagnostics", state.siteLayerDiagnostics},
         {"terrainLayers", terrainLayers}, {"terrainObjects", terrainObjects},
         {"terrainSelected", terrainSelected}, {"terrainPick", terrainPick},
         {"siteSectionProfile", sectionProfile}, {"siteSectionProbe", sectionProbe},
+        {"siteMap", {{"textureId", map.textureId}, {"diagnostic", map.diagnostic}, {"layers", mapLayers}, {"pick", mapPick},
+                     {"boundsMetres", map.boundsMetres ? Json(*map.boundsMetres) : Json(nullptr)},
+                     {"terrainOutlines", map.terrainOutlines}}},
         {"framebufferSize", {extent.width, extent.height}},
         {"pickedProjectMetres", state.pickedProjectMetres ? Json(*state.pickedProjectMetres) : Json(nullptr)},
         {"pickedCoordinates", coordinates},
@@ -1101,6 +1157,226 @@ def exercise_site_section(probe, work, expected_revision):
           'stable resize/LOD measurements, reversed and moved saved line, and unqualified clearance suppression.', flush=True)
 
 
+def wait_site_map_preview(editor, state):
+    if not state['siteMap']['textureId'] and not state['siteMap']['diagnostic']:
+        state = editor.state('site map preview texture', lambda sample:
+                             sample['siteMap']['textureId'] or sample['siteMap']['diagnostic'])
+    assert state['siteMap']['textureId'] and not state['siteMap']['diagnostic'], state
+    return state
+
+
+def locate_site_map(editor, east_north, tolerance=0.0):
+    state = editor.command('locate-site-map', siteMapLocate={
+        'eastNorthMetres': east_north, 'toleranceMetres': tolerance})
+    assert not state['failed'] and state['siteMap']['pick'], state
+    return state['siteMap']['pick']
+
+
+def check_map_location(pick, east_north, layer_key='', feature_key='', tolerance=1e-8):
+    selected = pick['selection']
+    assert (selected['layerKey'], selected['featureKey']) == (layer_key, feature_key), pick
+    assert all(math.isclose(actual, expected, rel_tol=0, abs_tol=tolerance)
+               for actual, expected in zip(selected['eastNorthMetres'], east_north, strict=True)), pick
+
+
+def check_site_map_drape_pixels(editor, work, raster_key, photo_settings, planning_key, planning_settings):
+    from PIL import Image
+
+    # The terrain samples lie on the same 2 m ramp on both sides of the image's
+    # alpha hole. Aim at the exact mapped pixel centres for a stable albedo sample.
+    witnesses = {'north': (40, 10.875, 10), 'south': (40, 11.375, 14), 'nodata': (38, 10.375, 10)}
+
+    def capture(prefix):
+        colors = {}
+        for name, (east, elevation, south) in witnesses.items():
+            editor.command('aim', eye=(east, elevation + 3, south + 3), yaw=90, pitch=-45)
+            path = work / f'drape-{prefix}-{name}.png'
+            editor.command('screenshot', path=str(path))
+            editor.wait(f'{prefix} orthophoto albedo at {name}', lambda: path.is_file())
+            with Image.open(path) as decoded:
+                image = decoded.convert('RGB')
+                x, y = image.width // 2, image.height // 2
+                pixels = [image.getpixel((column, row))
+                          for row in range(y - 2, y + 3) for column in range(x - 2, x + 3)]
+                colors[name] = tuple(sum(pixel[channel] for pixel in pixels) / len(pixels) for channel in range(3))
+        return colors
+
+    editor.command('albedo-display', enabled=True)
+    raster_only = wait_operation(editor, 'set-site-map-layer', sourceKey=planning_key,
+                                 siteMapLayer={**planning_settings, 'visible': False})
+    resource_counts = ('materialCount', 'materialTextureRows', 'sceneTextureAllocations')
+    for opacity in (0.22, 0.47, 0.68, photo_settings['opacity']):
+        edited = wait_operation(editor, 'set-site-map-layer', sourceKey=raster_key,
+                                siteMapLayer={**photo_settings, 'opacity': opacity})
+        assert {key: edited[key] for key in resource_counts} == {key: raster_only[key] for key in resource_counts}, edited
+    draped = capture('visible')
+    wait_operation(editor, 'set-site-map-layer', sourceKey=raster_key,
+                   siteMapLayer={**photo_settings, 'visible': False})
+    base = capture('hidden')
+    wait_operation(editor, 'set-site-map-layer', sourceKey=raster_key, siteMapLayer=photo_settings)
+    wait_operation(editor, 'set-site-map-layer', sourceKey=planning_key, siteMapLayer=planning_settings)
+    editor.command('albedo-display', enabled=False)
+
+    difference = {name: max(abs(actual - expected) for actual, expected in zip(draped[name], base[name], strict=True))
+                  for name in witnesses}
+    assert difference['north'] > 20 and difference['south'] > 8, (draped, base)
+    assert draped['south'][1] > draped['north'][1] + 15, (draped, base)
+    assert difference['nodata'] <= 4, (draped, base)
+
+
+def exercise_site_map(probe, work, expected_revision):
+    models = work / 'models'
+    reviews = work / 'review'
+    models.mkdir(parents=True)
+    reviews.mkdir()
+    arch = models / 'architecture-height-reference.ifc'
+    ground = models / 'ground.tif'
+    image = models / 'site-orthophoto.png'
+    planning = models / 'planning.geojson'
+    native = models / 'survey-control.geojson'
+    mercator = MAP_FIXTURES / 'survey-control-web-mercator.geojson'
+    workspace = reviews / 'site-map.vsrfederation'
+    write_revised_ifc(arch, FIXTURES / 'federation-architecture-millimetres.ifc', 'EPSG:5783')
+    copyfile(TERRAIN_FIXTURES / 'ramp-cross-tile.tif', ground)
+    for path in (image, image.with_suffix('.pgw'), planning, native):
+        copyfile(MAP_FIXTURES / path.name, path)
+    settings = editor_settings(work)
+    registration = {'horizontalReference': '', 'verticalReference': '', 'axisOrder': 'ENH', 'metresPerUnit': 1}
+    map_registration = {**registration, 'horizontalReference': 'EPSG:25832'}
+    photo_settings = {'visible': True, 'opacity': 0.8, 'color': [77, 181, 220],
+                      'sourceDate': '2026-10-08', 'sourceScale': '2 m/px'}
+    planning_settings = {**photo_settings, 'opacity': 0.45, 'color': [250, 170, 60], 'sourceScale': '1:500'}
+    control = (450037.5, 5409988.5)
+    project = (37.5, 10.4375, 11.5)
+
+    with running_editor(probe, work / 'editor-map-create', settings, expected_revision) as editor:
+        wait_operation(editor, 'add', path=str(arch), name='Architecture')
+        terrain = wait_operation(editor, 'add-site-layer', **registration, name='Ground DTM', path=str(ground),
+                                 terrain={'role': 'ground', 'window': [14, 4, 8, 8]})
+        ground_key = terrain['site']['layers'][0]['key']
+        raster = wait_operation(editor, 'add-site-layer', **map_registration, name='Orthophoto', path=str(image),
+                                map={'kind': 'imagery', **photo_settings})
+        raster_key = raster['siteMap']['layers'][0]['key']
+        assert raster['siteMap']['layers'][0]['available'], raster
+        wait_site_map_preview(editor, raster)
+
+        overlays = wait_operation(editor, 'add-site-layer', **map_registration, name='Planning review',
+                                   path=str(planning), map={'kind': 'vector', **planning_settings})
+        planning_key = overlays['siteMap']['layers'][-1]['key']
+        assert overlays['siteMap']['layers'][-1]['featureCount'] == 3, overlays
+        assert overlays['siteMap']['boundsMetres'] and overlays['siteMap']['terrainOutlines'], overlays
+        assert not overlays['siteMap']['diagnostic'], overlays
+
+        failed_crs = editor.command('add-site-layer', **map_registration, name='Unconverted survey', path=str(mercator),
+                                    map={'kind': 'vector'})
+        if failed_crs['busy'] or not failed_crs['failed']:
+            failed_crs = editor.state('reject mismatched vector CRS', lambda state: not state['busy'] and state['failed'])
+        assert 'CRS differs' in failed_crs['diagnostic'] and failed_crs['generation'] == overlays['generation'], failed_crs
+        assert failed_crs['siteMap']['layers'] == overlays['siteMap']['layers'], failed_crs
+        assert failed_crs['site']['layers'] == overlays['site']['layers'], failed_crs
+
+        plan = locate_site_map(editor, control)
+        check_map_location(plan, control, planning_key, '42')
+        assert (plan['imageryName'], plan['imageryStatus'], plan['imagePixel']) == (
+            'Orthophoto', 'Orthophoto covered', [2, 2]), plan
+        assert plan['elevationQualified'] and plan['elevationMetres'] == 35.4375, plan
+        assert (plan['featureLayer'], plan['featureName']) == ('Planning review', '42'), plan
+        assert {key: json.loads(value) for key, value in plan['attributes']} == {
+            'access': ['site', 'survey'], 'approved': False, 'name': 'Entrance overlay', 'status': 'review'}, plan
+        point(plan['projectMetres'], project)
+
+        picked_3d = terrain_pick_at(editor, project)
+        check_terrain_pick(picked_3d, ground_key, project, 35.4375)
+        marker = picked_3d['siteMap']['pick']
+        check_map_location(marker, control, planning_key, '42', tolerance=3e-4)
+        point(marker['projectMetres'], plan['projectMetres'], tolerance=3e-4)
+        assert marker['attributes'] == plan['attributes'] and marker['imagePixel'] == plan['imagePixel'], marker
+        screenshot = work / 'linked-orthophoto-viewport.png'
+        editor.command('screenshot', path=str(screenshot))
+        editor.wait('terrain draped with orthophoto', lambda: screenshot.is_file() and screenshot.stat().st_size > 0)
+        check_site_map_drape_pixels(editor, work, raster_key, photo_settings, planning_key, planning_settings)
+
+        west_edge = (450033, 5409988.75)
+        edge = locate_site_map(editor, west_edge)
+        check_map_location(edge, west_edge)
+        assert edge['imagePixel'] == [0, 2], edge
+        outside = locate_site_map(editor, (450032.999, west_edge[1]))
+        assert outside['imageryStatus'] == 'Outside imagery coverage', outside
+        assert outside['imagePixel'] is None and outside['terrainStatus'] == 'Elevation available', outside
+        east_edge = locate_site_map(editor, (450043, west_edge[1]))
+        assert east_edge['imageryStatus'] == 'Outside imagery coverage' and east_edge['imagePixel'] is None, east_edge
+        alpha_hole = locate_site_map(editor, (450038, 5409990))
+        assert alpha_hole['imageryStatus'] == 'Imagery NoData' and alpha_hole['imagePixel'] is None, alpha_hole
+        assert alpha_hole['elevationQualified'] and alpha_hole['terrainStatus'] == 'Elevation available', alpha_hole
+        terrain_hole = locate_site_map(editor, (450033, 5409985))
+        assert terrain_hole['terrainStatus'] == 'Elevation NoData' and terrain_hole['elevationMetres'] is None, terrain_hole
+        assert terrain_hole['imageryStatus'] == 'Orthophoto covered' and terrain_hole['imagePixel'] == [0, 4], terrain_hole
+        beyond_terrain = locate_site_map(editor, (450042.5, 5409992))
+        assert beyond_terrain['terrainStatus'] == 'Outside terrain coverage', beyond_terrain
+        assert beyond_terrain['imagePixel'] == [4, 0], beyond_terrain
+        polygon_hole = (450039.5, 5409988)
+        check_map_location(locate_site_map(editor, polygon_hole), polygon_hole)
+        pin = (450040.5, 5409990.25)
+        check_map_location(locate_site_map(editor, pin), pin, planning_key, '"42"')
+        line = locate_site_map(editor, (450033.5, 5409983.35), tolerance=0.2)
+        check_map_location(line, (450033.5, 5409983.5), planning_key, '"utility-route"')
+        assert ('service', '"water"') in [tuple(attribute) for attribute in line['attributes']], line
+
+        # The checked-in projected control reproduces an offline GDAL transformation of mercator.
+        converted = wait_operation(editor, 'add-site-layer', **map_registration, name='Converted survey',
+                                    path=str(native), map={'kind': 'vector'})
+        control_key = converted['siteMap']['layers'][-1]['key']
+        registered = locate_site_map(editor, control, tolerance=1e-7)
+        check_map_location(registered, control, control_key, '"survey-control"', tolerance=1e-7)
+        point(registered['projectMetres'], project)
+        assert registered['featureLayer'] == 'Converted survey' and registered['imagePixel'] == [2, 2], registered
+
+        ordered = wait_operation(editor, 'move-site-map-layer', sourceKey=control_key, siteMapMove=-1)
+        assert [row['key'] for row in ordered['siteMap']['layers']] == [raster_key, control_key, planning_key], ordered
+        check_map_location(locate_site_map(editor, control), control, planning_key, '42')
+        hidden = wait_operation(editor, 'set-site-map-layer', sourceKey=raster_key,
+                                siteMapLayer={**photo_settings, 'visible': False})
+        assert hidden['siteMap']['layers'][0]['settings']['visible'] is False, hidden
+        assert locate_site_map(editor, control)['imageryStatus'] == 'No visible orthophoto'
+        current = wait_operation(editor, 'set-site-map-layer', sourceKey=planning_key,
+                                 siteMapLayer={**planning_settings, 'opacity': 0.25})
+        final_selection = locate_site_map(editor, pin)
+        check_map_location(final_selection, pin, planning_key, '"42"')
+        wait_operation(editor, 'save', path=str(workspace))
+        saved = json.loads(workspace.read_bytes())
+        assert saved['version'] == 5 and saved['site']['mapSelection'] == final_selection['selection'], saved
+        saved_layers = saved['site']['layers']
+        assert [layer['key'] for layer in saved_layers] == [ground_key, raster_key, control_key, planning_key], saved
+        for layer, row, original in zip(saved_layers[1:], current['siteMap']['layers'],
+                                        (image, native, planning), strict=True):
+            assert layer['map'] == row['settings'], layer
+            path = Path(layer['path'])
+            assert not path.is_absolute() and (workspace.parent / path).resolve() == original, layer
+
+    with running_editor(probe, work / 'editor-map-reopen', settings, expected_revision) as editor:
+        restored = wait_site_map_preview(editor, wait_operation(editor, 'open', path=str(workspace)))
+        assert restored['siteMap']['layers'] == current['siteMap']['layers'], restored
+        assert restored['siteMap']['pick'] == final_selection, restored
+
+        # Moving a pixel origin without modifying the PNG or the world-file byte length must invalidate that layer.
+        sidecar = image.with_suffix('.pgw')
+        original_world_file = sidecar.read_bytes()
+        changed_world_file = original_world_file.replace(b'450034', b'450035')
+        assert changed_world_file != original_world_file and len(changed_world_file) == len(original_world_file)
+        sidecar.write_bytes(changed_world_file)
+        changed = wait_operation(editor, 'open', path=str(workspace))
+        bad_photo, *good_rows = changed['siteMap']['layers']
+        assert bad_photo['key'] == raster_key and not bad_photo['available'], bad_photo
+        assert 'differs from the registered revision' in bad_photo['diagnostic'], bad_photo
+        assert all(row['available'] for row in good_rows), good_rows
+        assert changed['siteMap']['pick'] == final_selection, changed
+        sidecar.write_bytes(original_world_file)
+
+    print('Site map replay verified linked plan and 3D terrain evidence, separate imagery and elevation gaps, '
+          'GIS-converted CRS alignment, typed feature attributes, persisted order, styles, and selection, '
+          'and world-file revision detection.', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-dir', type=Path, required=True)
@@ -1111,6 +1387,7 @@ def main():
     workflow.add_argument('--site-only', action='store_true', help='Run only the site reference frame replay')
     workflow.add_argument('--terrain-only', action='store_true', help='Run only the terrain crop replay')
     workflow.add_argument('--section-only', action='store_true', help='Run only the shared entrance section replay')
+    workflow.add_argument('--site-map-only', action='store_true', help='Run only the linked offline site map replay')
     parser.add_argument('--large-terrain', action='store_true', help='Also check a 2048×2048 source through the renderer')
     args = parser.parse_args()
     if os.name != 'nt':
@@ -1120,14 +1397,16 @@ def main():
     print(f'Evidence {work}', flush=True)
     executable = args.probe_exe or build_probe(args.build_dir.resolve(strict=True), work)
     executable = executable.resolve(strict=True)
-    if not args.site_only and not args.terrain_only and not args.section_only:
+    if not (args.site_only or args.terrain_only or args.section_only or args.site_map_only):
         exercise(executable, work, args.expected_revision)
-    if not args.terrain_only and not args.section_only:
+    if not (args.terrain_only or args.section_only or args.site_map_only):
         exercise_site(executable, work / 'site', args.expected_revision)
-    if not args.site_only and not args.section_only:
+    if not (args.site_only or args.section_only or args.site_map_only):
         exercise_terrain(executable, work / 'terrain', args.expected_revision, args.large_terrain)
-    if not args.site_only and not args.terrain_only:
+    if not (args.site_only or args.terrain_only or args.site_map_only):
         exercise_site_section(executable, work / 'section', args.expected_revision)
+    if not (args.site_only or args.terrain_only or args.section_only):
+        exercise_site_map(executable, work / 'site-map', args.expected_revision)
 
 
 if __name__ == '__main__':

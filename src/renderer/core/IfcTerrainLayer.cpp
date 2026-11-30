@@ -1,4 +1,5 @@
 #include "Container/renderer/core/IfcTerrainLayer.h"
+#include "Container/renderer/core/SiteMapDrape.h"
 
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/ModelImportCancellation.h"
@@ -147,7 +148,8 @@ bool HasQualifiedTerrainHeight(const util::SiteFrame& frame, const util::SiteLay
 
 bool AppendIfcTerrainMesh(geometry::dotbim::Model& model,
     std::unordered_map<uint32_t, std::vector<geometry::TriangleLod>>& lods,
-    const util::SiteLayer& layer, const IfcTerrainRaster& raster, std::stop_token stop) {
+    const util::SiteLayer& layer, const IfcTerrainRaster& raster, std::stop_token stop,
+    SiteMapTerrainDrape* drape) {
   auto surface = geometry::BuildTerrainSurface(raster.grid(), glm::make_mat4(layer.projectFromSource.data()), stop);
   if (surface.indices.empty()) return false;
   if (surface.vertices.size() > UINT32_MAX - model.vertices.size() ||
@@ -159,6 +161,13 @@ bool AppendIfcTerrainMesh(geometry::dotbim::Model& model,
   ++mesh;
   const uint32_t vertexBase = static_cast<uint32_t>(model.vertices.size());
   const uint32_t indexBase = static_cast<uint32_t>(model.indices.size());
+  const auto role = layer.terrain->role;
+  const bool ground = role == util::SiteTerrainRole::Ground;
+  const glm::vec4 color = ground ? glm::vec4(.34f, .42f, .28f, 1.0f)
+                                 : glm::vec4(.48f, .38f, .27f, 1.0f);
+  const uint32_t material = drape && !drape->atlas.rgba.empty()
+      ? ApplySiteMapTerrainDrape(model, surface.vertices, *drape, role, {color.r, color.g, color.b}, stop)
+      : UINT32_MAX;
   if (!model.topologyVertexIds.empty()) {
     uint32_t nextTopologyId = 0;
     for (const uint32_t id : model.topologyVertexIds) {
@@ -186,11 +195,9 @@ bool AppendIfcTerrainMesh(geometry::dotbim::Model& model,
   model.meshRanges.push_back({.meshId = mesh, .firstIndex = indexBase,
       .indexCount = static_cast<uint32_t>(surface.indices.size()), .boundsCenter = glm::vec3(centre),
       .boundsRadius = static_cast<float>(radius)});
-  const bool ground = layer.terrain->role == util::SiteTerrainRole::Ground;
-  model.elements.push_back({.meshId = mesh, .color = ground ? glm::vec4(.34f, .42f, .28f, 1.0f)
-                                                            : glm::vec4(.48f, .38f, .27f, 1.0f),
+  model.elements.push_back({.meshId = mesh, .color = color,
       .type = ground ? "Terrain DTM" : "Terrain DSM", .displayName = layer.name,
-      .sourceId = IfcTerrainSourceId(layer.key), .doubleSided = true});
+      .sourceId = IfcTerrainSourceId(layer.key), .doubleSided = true, .materialIndex = material});
   for (auto& level : surface.lods)
     for (auto& index : level.indices) index += vertexBase;
   // Keeping an empty authored list prevents generic simplification of a

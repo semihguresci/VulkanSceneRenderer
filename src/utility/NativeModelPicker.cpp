@@ -33,7 +33,8 @@ namespace fs = std::filesystem;
 
 enum class PickerMode {
   OpenModel, SelectFolder, OpenBcfArchive, OpenReviewProject, SaveReviewProject, SaveDiagnosticsReport,
-  OpenInspectionSurvey, SaveInspectionCsv, SaveAssemblyPartsCsv, OpenBimScheduleCsv, OpenBimIds, OpenTerrain
+  OpenInspectionSurvey, SaveInspectionCsv, SaveAssemblyPartsCsv, OpenBimScheduleCsv, OpenBimIds, OpenTerrain,
+  OpenSiteMap
 };
 
 constexpr std::array<std::string_view, 11> modelExtensions{
@@ -95,6 +96,7 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   const bool schedule = mode == PickerMode::OpenBimScheduleCsv;
   const bool ids = mode == PickerMode::OpenBimIds;
   const bool terrain = mode == PickerMode::OpenTerrain;
+  const bool siteMap = mode == PickerMode::OpenSiteMap;
   const bool saveCsv = assemblyParts || mode == PickerMode::SaveInspectionCsv;
   const bool csv = schedule || saveCsv;
   const bool survey = mode == PickerMode::OpenInspectionSurvey;
@@ -118,6 +120,7 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
       report ? L"Save Renderer Diagnostics" : schedule ? L"Open Construction Schedule" :
       ids ? L"Open IFC Information Requirements" :
       terrain ? L"Choose a local elevation GeoTIFF" :
+      siteMap ? L"Open site map overlay" :
       assemblyParts ? L"Export Assembly Parts" : saveCsv ? L"Export Inspection Results" :
       survey ? L"Open Registered Survey Observation" : saving ? L"Save Project As" :
       project ? L"Open Project" : L"Open model";
@@ -126,12 +129,14 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   if (!folder) {
     const auto pattern = report ? std::string("*.txt") : csv ? std::string("*.csv") :
         survey ? std::string("*.json") : ids ? std::string("*.ids") : terrain ? std::string("*.tif;*.tiff") :
+        siteMap ? std::string("*.png;*.geojson") :
         bcf ? std::string("*.bcfzip;*.bcf") :
         project ? std::string("*") + kReviewProjectExtension : modelFilter(';');
     const std::wstring widePattern(pattern.begin(), pattern.end());
     const COMDLG_FILTERSPEC filter{report ? L"Text documents" : csv ? L"CSV tables" : survey ? L"JSON observations" :
                                   ids ? L"buildingSMART IDS" :
                                   terrain ? L"Elevation GeoTIFF" :
+                                  siteMap ? L"PNG or projected GeoJSON" :
                                   bcf ? L"BCF archives" : project ? L"Review projects" : L"Scene models",
                                   widePattern.c_str()};
     checkPickerResult(dialog->SetFileTypes(1, &filter), "Set file picker filter");
@@ -196,6 +201,7 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   const bool schedule = mode == PickerMode::OpenBimScheduleCsv;
   const bool ids = mode == PickerMode::OpenBimIds;
   const bool terrain = mode == PickerMode::OpenTerrain;
+  const bool siteMap = mode == PickerMode::OpenSiteMap;
   const bool saveCsv = assemblyParts || mode == PickerMode::SaveInspectionCsv;
   const bool csv = schedule || saveCsv;
   const bool survey = mode == PickerMode::OpenInspectionSurvey;
@@ -205,6 +211,7 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
       report ? "--title=Save Renderer Diagnostics" : assemblyParts ? "--title=Export Assembly Parts" :
       schedule ? "--title=Open Construction Schedule" : ids ? "--title=Open IFC Information Requirements" :
       terrain ? "--title=Choose a local elevation GeoTIFF" :
+      siteMap ? "--title=Open site map overlay" :
       saveCsv ? "--title=Export Inspection Results" :
       survey ? "--title=Open Registered Survey Observation" : saving ? "--title=Save Project As" :
       project ? "--title=Open Project" : "--title=Open model";
@@ -214,6 +221,7 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
       : survey ? "--file-filter=JSON observations | *.json"
       : ids ? "--file-filter=buildingSMART IDS | *.ids"
       : terrain ? "--file-filter=Elevation GeoTIFF | *.tif *.tiff *.TIF *.TIFF"
+      : siteMap ? "--file-filter=PNG or projected GeoJSON | *.png *.geojson *.PNG *.GEOJSON"
       : bcf ? "--file-filter=BCF archives | *.bcfzip *.bcf"
       : project ? std::string("--file-filter=Review projects | *") + kReviewProjectExtension
             : "--file-filter=Scene models | " + modelFilter(' ');
@@ -393,6 +401,18 @@ std::optional<fs::path> PickNativeTerrainPath(GLFWwindow* owner) {
   }
   if ((extension != ".tif" && extension != ".tiff") || !fs::is_regular_file(*path))
     throw std::invalid_argument("Choose an existing elevation GeoTIFF (.tif or .tiff)");
+  return path;
+}
+
+std::optional<fs::path> PickNativeSiteMapPath(GLFWwindow* owner) {
+  auto path = pickDialog(owner, PickerMode::OpenSiteMap);
+  if (!path) return std::nullopt;
+  auto extension = container::util::pathToUtf8(path->extension());
+  for (char& ch : extension) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - ('a' - 'A'));
+  }
+  if ((extension != ".png" && extension != ".geojson") || !fs::is_regular_file(*path))
+    throw std::invalid_argument("Choose an existing PNG or projected GeoJSON file");
   return path;
 }
 

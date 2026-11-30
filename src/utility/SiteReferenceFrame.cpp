@@ -251,12 +251,25 @@ void ValidateSiteWorkspace(const SiteWorkspace& workspace) {
         !SafeText(layer.name, 512, true))
       Invalid("site layer keys must be unique and nonempty and names must be valid");
     if (layer.kind != SiteLayerKind::Terrain && layer.kind != SiteLayerKind::Imagery &&
-        layer.kind != SiteLayerKind::Survey)
+        layer.kind != SiteLayerKind::Survey && layer.kind != SiteLayerKind::Vector)
       Invalid("unknown site layer kind");
     if (layer.path.empty() || layer.path.filename().empty() ||
         layer.path.filename() == "." || layer.path.filename() == "..")
       Invalid("a site layer needs a file path");
     ValidateFingerprint(layer.fingerprint);
+    if (layer.kind == SiteLayerKind::Vector && !layer.map)
+      Invalid("a vector layer needs map presentation settings");
+    if (const auto& map = layer.map) {
+      if ((layer.kind != SiteLayerKind::Imagery && layer.kind != SiteLayerKind::Vector) ||
+          layer.terrain || layer.axisOrder != SiteAxisOrder::EastingNorthingHeight ||
+          layer.metresPerUnit != 1.0 || !layer.verticalReference.empty() || layer.heightConversion)
+        Invalid("map overlays need horizontal easting/northing coordinates in metres");
+      if (!IsSiteMapEpsgLabel(NormalizeSiteReference(layer.horizontalReference)))
+        Invalid("map overlays need a projected EPSG reference");
+      if (!std::isfinite(map->opacity) || map->opacity < 0.0 || map->opacity > 1.0 ||
+          !SafeText(map->sourceDate, 128, true) || !SafeText(map->sourceScale, 128, true))
+        Invalid("invalid site map appearance or source metadata");
+    }
     if (layer.terrain) {
       const auto& terrain = *layer.terrain;
       if (layer.kind != SiteLayerKind::Terrain || layer.axisOrder != SiteAxisOrder::EastingNorthingHeight ||
@@ -280,6 +293,18 @@ void ValidateSiteWorkspace(const SiteWorkspace& workspace) {
     if (!MatchesReceipt(layer.projectFromSource, BuildSiteLayerTransform(workspace.frame, layer),
                         workspace.frame, layer))
       Invalid("the stored site layer transform does not match its registration");
+  }
+  if (const auto& selection = workspace.mapSelection) {
+    const auto& en = selection->eastNorthMetres;
+    const auto projected = ProjectCoordinates(workspace.frame, {en[0], en[1], workspace.frame.originMetres[2]});
+    if (!Finite(projected) || selection->layerKey.empty() != selection->featureKey.empty())
+      Invalid("invalid site map selection");
+    if (!selection->layerKey.empty()) {
+      const auto layer = layers.find(selection->layerKey);
+      if (layer == layers.end() || layer->second->kind != SiteLayerKind::Vector ||
+          !SafeText(selection->featureKey, 2048))
+        Invalid("a selected map feature needs its registered vector layer and identifier");
+    }
   }
   if (const auto& section = workspace.section) {
     const auto layer = layers.find(section->terrainLayerKey);

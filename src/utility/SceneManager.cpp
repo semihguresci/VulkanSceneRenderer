@@ -4490,7 +4490,19 @@ void SceneManager::writeMaterialDescriptorSetContents(
 
   if(!textureSamplingStateValid())
     throw std::runtime_error("Scene texture descriptor metadata is stale or inconsistent");
-  const auto& imageInfos=textureSamplingPlan_.images;
+  const bool liveSet = descriptorSet == this->descriptorSet(static_cast<uint32_t>(imageIndex)) ||
+      descriptorSet == auxiliaryDescriptorSet(static_cast<uint32_t>(imageIndex));
+  std::span<const VkDescriptorImageInfo> imageInfos = textureSamplingPlan_.images;
+  std::vector<VkDescriptorImageInfo> siteMapImages;
+  // Detached generations do not retain these borrowed views. The renderer
+  // rebinds them to newly published live sets before submitting a frame.
+  if (liveSet && std::ranges::any_of(siteMapTextureViews_, [this](const auto& entry) {
+        return siteMapTextureViewMatches(entry);
+      })) {
+    siteMapImages = textureSamplingPlan_.images;
+    applySiteMapTextureViews(siteMapImages);
+    imageInfos = siteMapImages;
+  }
 
   if (!imageInfos.empty()) {
     VkWriteDescriptorSet imageWrite{};
@@ -4524,10 +4536,85 @@ void SceneManager::writeMaterialDescriptorSetContents(
   vkUpdateDescriptorSets(deviceWrapper_->device(),
                          static_cast<uint32_t>(writes.size()), writes.data(), 0,
                          nullptr);
-  if (descriptorSet == this->descriptorSet(static_cast<uint32_t>(imageIndex)) ||
-      descriptorSet == auxiliaryDescriptorSet(static_cast<uint32_t>(imageIndex))) {
+  if (liveSet) {
     ++materialTextureDescriptorRevision_;
   }
+}
+
+bool SceneManager::siteMapTextureViewMatches(const SiteMapTextureView& entry) const noexcept {
+  if (entry.view == VK_NULL_HANDLE || !entry.fallback ||
+      entry.slot >= textureSamplingPlan_.rows.size() ||
+      entry.slot >= textureSamplingPlan_.images.size())
+    return false;
+  const auto& row = textureSamplingPlan_.rows[entry.slot];
+  return row.active && row.allocationIdentity == entry.fallback;
+}
+
+void SceneManager::applySiteMapTextureViews(std::span<VkDescriptorImageInfo> images) const noexcept {
+  for (const auto& entry : siteMapTextureViews_)
+    if (entry.slot < images.size() && siteMapTextureViewMatches(entry))
+      images[entry.slot].imageView = entry.view;
+}
+
+void SceneManager::setSiteMapTextureViews(std::span<const SiteMapTextureView> views) {
+  if (views.size() > siteMapTextureViews_.size())
+    throw std::invalid_argument("Site Map supports at most two texture descriptor overrides");
+  if (views.empty() && std::ranges::none_of(siteMapTextureViews_, [](const auto& entry) {
+        return entry.view != VK_NULL_HANDLE;
+      }))
+    return;
+  if (!deviceWrapper_ || !allocationManager_ ||
+      textureSamplingPlan_.textureRevision != textureManager_.revision())
+    throw std::runtime_error("Site Map texture descriptors are unavailable");
+
+  std::array<SiteMapTextureView, 2> next{};
+  for (size_t i = 0; i < views.size(); ++i) {
+    const auto& entry = views[i];
+    const auto* resource = textureManager_.getTexture(entry.slot);
+    if (!siteMapTextureViewMatches(entry) || !resource ||
+        resource->allocationIdentity != entry.fallback ||
+        !allocationManager_->textureImageMatches(*resource) ||
+        (i != 0 && next[0].slot == entry.slot))
+      throw std::invalid_argument("Invalid or duplicate Site Map texture descriptor override");
+    next[i] = entry;
+  }
+
+  // Keep unrelated binding-5 slots untouched, including any streamed mip
+  // views. The mip-zero Site Map anchors restore their sampling-plan views.
+  std::array<uint32_t, 4> slots{};
+  size_t slotCount = 0;
+  const auto remember = [&](uint32_t slot) {
+    const auto affected = std::span(slots).first(slotCount);
+    if (std::ranges::find(affected, slot) == affected.end()) slots[slotCount++] = slot;
+  };
+  for (const auto& old : siteMapTextureViews_)
+    if (siteMapTextureViewMatches(old)) remember(old.slot);
+  for (const auto& entry : views) remember(entry.slot);
+
+  std::array<VkDescriptorImageInfo, 4> images{};
+  std::array<VkWriteDescriptorSet, 4> writes{};
+  for (size_t i = 0; i < slotCount; ++i) {
+    const auto slot = slots[i];
+    images[i] = textureSamplingPlan_.images[slot];
+    if (const auto replacement = std::ranges::find(views, slot, &SiteMapTextureView::slot);
+        replacement != views.end())
+      images[i].imageView = replacement->view;
+    writes[i] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                 .dstBinding = 5, .dstArrayElement = slot, .descriptorCount = 1,
+                 .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &images[i]};
+  }
+  if (slotCount != 0) {
+    const auto pending = std::span(writes).first(slotCount);
+    const auto device = deviceWrapper_->device();
+    for (const auto& sets : {std::span(descriptorSets_), std::span(auxiliaryDescriptorSets_)}) {
+      for (const auto set : sets) {
+        if (set == VK_NULL_HANDLE) continue;
+        for (auto& write : pending) write.dstSet = set;
+        vkUpdateDescriptorSets(device, static_cast<uint32_t>(pending.size()), pending.data(), 0, nullptr);
+      }
+    }
+  }
+  siteMapTextureViews_ = std::move(next);
 }
 
 void SceneManager::writeMaterialTextureImageDescriptors(
@@ -4553,6 +4640,7 @@ void SceneManager::writeMaterialTextureImageDescriptors(
       images[i].imageView = found->second->view;
     }
   }
+  applySiteMapTextureViews(images);
   std::vector<VkWriteDescriptorSet> writes;
   writes.reserve(descriptorSets_.size() + auxiliaryDescriptorSets_.size());
   for (const auto& sets : {std::span(descriptorSets_), std::span(auxiliaryDescriptorSets_)}) {
@@ -4600,6 +4688,7 @@ void SceneManager::resetLoadedAssets() {
   gpuMaterials_.clear();
   hasExtendedPbrMaterials_ = false;
   textureMetadata_.clear();
+  siteMapTextureViews_ = {};
   textureSamplingPlan_={};
   materialSamplerSlots_ = {};
   textureSamplingFallback_.reset();

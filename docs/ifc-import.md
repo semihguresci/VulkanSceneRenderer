@@ -94,6 +94,54 @@ samples** writes the original crop to a new CSV with the raw elevations,
 units, sample coordinates, and validity flags. Picks and exports show a site
 height only with a verified height reference or documented conversion.
 
+### Open the linked Site Map
+
+Set the site frame in **IFC Sources**, then open **View → Site Map**. Use
+**Register overlay** to browse to a local PNG or GeoJSON file. Enter the
+projected EPSG reference used by the site frame. Both file types use easting
+and northing in metres. The optional source date and scale appear in the
+layer legend.
+
+- Use an 8-bit RGB or RGBA PNG with a same-name `.pgw` world file in the same
+  folder. The six world-file values `A, D, B, E, C, F` locate pixel centres
+  and support rotation and skew. Fully transparent pixels represent imagery
+  NoData. Crop large images before import.
+- Use a projected GeoJSON `FeatureCollection` with a named EPSG CRS in the
+  top-level `crs` member. Give each feature a stable, unique string or numeric
+  `id` in the feature or its properties. The map accepts points, lines and
+  polygons, including multiparts. Feature attributes appear when you pick a
+  matching feature.
+
+Prepare files in the site CRS before import. For example, use GDAL locally
+to reproject an 8-bit RGB orthophoto and a vector layer with stable `id`
+values to EPSG:25832. Choose a crop and resolution that fit the map before
+exporting. [GDAL PNG driver](https://gdal.org/en/stable/drivers/raster/png.html) ·
+[GDAL GeoJSON driver](https://gdal.org/en/stable/drivers/vector/geojson.html)
+
+```powershell
+gdalwarp -t_srs EPSG:25832 -dstalpha input-rgb.tif orthophoto-utm.tif
+gdal_translate -of PNG -co WORLDFILE=YES orthophoto-utm.tif orthophoto.png
+Rename-Item -LiteralPath orthophoto.wld -NewName orthophoto.pgw
+ogr2ogr -f GeoJSON mapped.geojson input.gpkg -t_srs EPSG:25832 -dim XY -lco RFC7946=NO -lco ID_FIELD=id
+```
+
+PNGs are limited to 4,096 pixels per side and 64 MiB per file. The workspace
+can load up to 16,777,216 decoded orthophoto pixels. GeoJSON files are
+limited to 16 MiB each, with up to 16,384 features and 100,000 coordinate
+pairs across the workspace. Keep the visible overlay extent and resolution
+within the 4,096-pixel atlas dimensions.
+
+Zoom and pan the plan, or use **Fit map** to return to the full extent.
+**Centre on pick** brings the selected location back into view. The top
+layer draws over layers below it. Expand a layer to change opacity and order.
+
+Click the map to locate the matching easting and northing in the 3D viewport.
+A terrain pick in the viewport updates the map point. The point readout shows
+imagery coverage and elevation separately, with the source pixel and feature
+attributes when available. The same overlay stack is draped on valid terrain.
+Save the workspace to keep layer paths, presentation settings and the map
+selection. Keep the PNG and its world file together when moving the workspace.
+
 ### Inspect a terrain and IFC site section
 
 In **IFC Sources → Site frame → Site section**, expand **Section line** and

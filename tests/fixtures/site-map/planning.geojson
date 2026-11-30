@@ -1,0 +1,15 @@
+{
+  "type": "FeatureCollection",
+  "crs": {"type": "name", "properties": {"name": "urn:ogc:def:crs:EPSG::25832"}},
+  "features": [
+    {"type": "Feature", "id": 42,
+     "properties": {"name": "Entrance overlay", "status": "review", "approved": false, "access": ["site", "survey"]},
+     "geometry": {"type": "Polygon", "coordinates": [
+       [[450036.5, 5409987], [450041, 5409987], [450041, 5409989], [450036.5, 5409989], [450036.5, 5409987]],
+       [[450039, 5409987.5], [450039, 5409988.5], [450040, 5409988.5], [450040, 5409987.5], [450039, 5409987.5]]]}},
+    {"type": "Feature", "id": "42", "properties": {"name": "Survey pin"},
+     "geometry": {"type": "Point", "coordinates": [450040.5, 5409990.25]}},
+    {"type": "Feature", "id": "utility-route", "properties": {"name": "Service connection", "service": "water"},
+     "geometry": {"type": "LineString", "coordinates": [[450033.5, 5409983.5], [450042.5, 5409984.5]]}}
+  ]
+}

@@ -3170,6 +3170,16 @@ add_custom_test(geotiff_elevation_tests
 target_compile_definitions(geotiff_elevation_tests PRIVATE CONTAINER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 set_tests_properties(geotiff_elevation_tests PROPERTIES LABELS "cpu;terrain")
 
+add_custom_test(site_map_data_tests
+    ${TESTS_DIR}/utility/site_map_data_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_site_map)
+set_tests_properties(site_map_data_tests PROPERTIES LABELS "cpu;terrain")
+
+add_custom_test(site_map_drape_tests
+    ${TESTS_DIR}/renderer/bim/site_map_drape_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_site_map VulkanSceneRenderer_stb Dep_Math)
+set_tests_properties(site_map_drape_tests PROPERTIES LABELS "cpu;terrain")
+
 add_custom_test(terrain_surface_tests
     ${TEST_GEOMETRY_DIR}/terrain_surface_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_geometry

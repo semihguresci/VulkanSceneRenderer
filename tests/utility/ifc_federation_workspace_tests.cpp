@@ -11,6 +11,7 @@
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace container::util {
 namespace {
@@ -237,6 +238,52 @@ TEST_F(IfcFederationWorkspaceTests, ReopensTerrainCropWithIndependentElevationUn
   EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
   invalid = captured;
   invalid.site->section->endEastNorthMetres = invalid.site->section->startEastNorthMetres;
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+}
+
+TEST_F(IfcFederationWorkspaceTests, ReopensOrderedSiteMapsAndTypedFeatureSelection) {
+  const auto orthophoto = current_ / "models" / "orthophoto.png";
+  const auto geology = current_ / "models" / "geology.geojson";
+  writeFileAtomically(orthophoto, "imagery revision witness");
+  writeFileAtomically(geology, "vector revision witness");
+  auto captured = workspace();
+  SiteWorkspace site{.frame = {.horizontalReference = "EPSG:25832",
+      .originMetres = {450000, 5410000, 30}, .projectXAngleDegrees = 90},
+      .layers = {
+          {.key = "orthophoto", .name = "2024 survey", .kind = SiteLayerKind::Imagery,
+           .path = orthophoto, .fingerprint = FingerprintFileContent(orthophoto),
+           .horizontalReference = "EPSG:25832", .map = SiteMapLayerSettings{.sourceDate = "2024-09-20"}},
+          {.key = "geology", .name = "Mapped bedrock", .kind = SiteLayerKind::Vector,
+           .path = geology, .fingerprint = FingerprintFileContent(geology),
+           .horizontalReference = "EPSG:25832", .map = SiteMapLayerSettings{
+               .visible = false, .opacity = 0.35, .color = {130, 125, 80},
+               .sourceDate = "2025-03-12", .sourceScale = "1:10,000"}},
+      }, .mapSelection = SiteMapSelection{.eastNorthMetres = {450035.5, 5409987.0},
+          .layerKey = "geology", .featureKey = "5"}};
+  for (auto& layer : site.layers) layer.projectFromSource = BuildSiteLayerTransform(site.frame, layer);
+  captured.site = site;
+  SaveIfcFederationWorkspace(manifest_, captured);
+  EXPECT_NE(ReadText(manifest_).find("\"version\": 5"), std::string::npos);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+
+  std::swap(captured.site->layers[0], captured.site->layers[1]);
+  captured.site->mapSelection->featureKey = R"("5")";
+  SaveIfcFederationWorkspace(manifest_, captured);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+
+  auto invalid = captured;
+  invalid.site->mapSelection->layerKey = "orthophoto";
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
+  invalid = captured;
+  invalid.site->layers[0].map->opacity = 1.5;
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
+  invalid = captured;
+  invalid.site->layers[0].projectFromSource[12] += 1.0;
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
+  invalid = captured;
+  invalid.site->frame.horizontalReference = "EPSG:4326";
+  for (auto& layer : invalid.site->layers) layer.horizontalReference = "EPSG:4326";
   EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
   EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
 }
