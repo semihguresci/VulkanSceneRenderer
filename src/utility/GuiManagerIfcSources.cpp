@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <exception>
 #include <iterator>
+#include <limits>
 #include <utility>
 
 namespace container::ui {
@@ -150,6 +152,235 @@ bool ValidTerrainSettings(const util::SiteTerrainSettings &settings) {
       (*settings.metresPerElevationUnit > 0.0 && std::isfinite(*settings.metresPerElevationUnit)));
 }
 
+constexpr ImU32 kSectionTerrainColor = IM_COL32(119, 223, 164, 255);
+constexpr ImU32 kSectionIfcColor = IM_COL32(117, 180, 239, 255);
+constexpr ImU32 kSectionGapColor = IM_COL32(255, 190, 99, 255);
+constexpr ImU32 kSectionMarkerColor = IM_COL32(253, 230, 149, 255);
+constexpr ImU32 kSectionMarkerBackground = IM_COL32(11, 18, 27, 235);
+
+std::optional<double> TerrainSectionHeight(const IfcSiteSectionProfileUi &profile, double station) {
+  const auto segment = std::ranges::lower_bound(profile.terrain, station, {},
+      &IfcSiteSectionSegmentUi::toStationMetres);
+  if (segment == profile.terrain.end() || station < segment->fromStationMetres ||
+      segment->toStationMetres <= segment->fromStationMetres)
+    return std::nullopt;
+  return std::lerp(segment->fromElevationMetres, segment->toElevationMetres,
+      (station - segment->fromStationMetres) / (segment->toStationMetres - segment->fromStationMetres));
+}
+
+void DrawSiteSectionProbe(const IfcSiteSectionProbeUi &probe) {
+  ImGui::SeparatorText("Located point");
+  ImGui::TextWrapped("Distance along section  %.9g m", probe.stationMetres);
+  ImGui::TextWrapped("Site easting  %.12g m   Northing  %.12g m", probe.siteMetres[0], probe.siteMetres[1]);
+  if (!probe.occurrenceLabel.empty()) {
+    ImGui::TextWrapped("IFC  %s", probe.occurrenceLabel.c_str());
+    ImGui::TextWrapped("IFC elevation  %.9g m", probe.siteMetres[2]);
+  } else if (!probe.terrainElevationMetres) {
+    ImGui::TextWrapped("Located elevation  %.9g m", probe.siteMetres[2]);
+  }
+  if (probe.terrainElevationMetres)
+    ImGui::TextWrapped("Terrain elevation  %.9g m", *probe.terrainElevationMetres);
+  else
+    ImGui::TextWrapped("Terrain sample unavailable at this distance.");
+  if (probe.clearanceMetres)
+    ImGui::TextWrapped("IFC elevation minus terrain  %+.9g m", *probe.clearanceMetres);
+  if (!probe.verticalDiagnostic.empty())
+    ImGui::TextWrapped("%s", probe.verticalDiagnostic.c_str());
+}
+
+std::optional<IfcSiteSectionLocate> DrawSiteSectionProfile(const IfcSiteSectionProfileUi &profile,
+    const std::optional<IfcSiteSectionProbeUi> &probe, double fallbackElevation) {
+  const float width = ImGui::GetContentRegionAvail().x;
+  const float font = ImGui::GetFontSize();
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  if (width < 9.5f * font) {
+    ImGui::TextWrapped("Widen this panel to inspect the section profile.");
+    return std::nullopt;
+  }
+  if (!std::isfinite(profile.lengthMetres) || profile.lengthMetres <= 0.0) return std::nullopt;
+
+  double low = std::numeric_limits<double>::infinity();
+  double high = -std::numeric_limits<double>::infinity();
+  const auto bound = [&](const std::vector<IfcSiteSectionSegmentUi> &segments) {
+    for (const auto &segment : segments) {
+      low = std::min({low, segment.fromElevationMetres, segment.toElevationMetres});
+      high = std::max({high, segment.fromElevationMetres, segment.toElevationMetres});
+    }
+  };
+  bound(profile.terrain);
+  bound(profile.ifc);
+  if (profile.terrain.empty() && profile.ifc.empty()) low = high = fallbackElevation;
+  const double padding = std::max((high - low) * 0.06, 0.1);
+  low -= padding;
+  high += padding;
+  const double heightRange = high - low;
+  if (!std::isfinite(heightRange) || heightRange <= 0.0) {
+    ImGui::TextWrapped("The elevation range cannot be plotted at this scale.");
+    return std::nullopt;
+  }
+
+  const auto tickLabel = [](double value) {
+    std::array<char, 32> text{};
+    std::snprintf(text.data(), text.size(), "%.7g", value);
+    return text;
+  };
+  constexpr int elevationIntervals = 4;
+  std::array<std::array<char, 32>, elevationIntervals + 1> elevationTicks{};
+  float widestTick{};
+  for (int i = 0; i <= elevationIntervals; ++i) {
+    auto &label = elevationTicks[static_cast<size_t>(i)];
+    label = tickLabel(std::lerp(high, low, double(i) / elevationIntervals));
+    widestTick = std::max(widestTick, ImGui::CalcTextSize(label.data()).x);
+  }
+  const auto lastStationLabel = tickLabel(profile.lengthMetres);
+  const float left = std::min(widestTick + font * 0.65f, width * 0.42f);
+  const float right = std::min(ImGui::CalcTextSize(lastStationLabel.data()).x * 0.5f + font * 0.3f, width * 0.20f);
+  const float plotHeight = std::clamp(width * 0.48f, font * 8.0f, font * 18.0f);
+  const auto origin = ImGui::GetCursorScreenPos();
+  const ImRect plot({origin.x + left, origin.y + font * 1.65f},
+      {origin.x + width - right, origin.y + font * 1.65f + plotHeight});
+  const float itemHeight = plotHeight + font * 4.35f;
+  const bool clicked = ImGui::InvisibleButton("##SiteSectionPlot", {width, itemHeight});
+  const auto mouse = ImGui::GetIO().MousePos;
+  const bool hovered = ImGui::IsItemHovered() && plot.Contains(mouse);
+  if (!ImGui::IsItemVisible()) return std::nullopt;
+
+  auto *draw = ImGui::GetWindowDrawList();
+  const ImU32 textColor = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+  const ImU32 gridColor = ImGui::GetColorU32(ImGuiCol_TableBorderLight);
+  const auto project = [&](double station, double elevation) {
+    return ImVec2{plot.Min.x + float(station / profile.lengthMetres) * plot.GetWidth(),
+                  plot.Max.y - float((elevation - low) / heightRange) * plotHeight};
+  };
+  draw->PushClipRect(origin, {origin.x + width, origin.y + itemHeight}, true);
+  draw->AddRectFilled(plot.Min, plot.Max, ImGui::GetColorU32(ImGuiCol_ChildBg));
+  const bool qualified = !profile.verticalReference.empty() &&
+      (profile.terrain.empty() || profile.terrainHeightQualified) && (profile.ifc.empty() || profile.ifcHeightsQualified);
+  draw->AddText(origin, textColor, qualified ? "Elevation (m)" : "Working elevation (m)");
+  for (int i = 0; i <= elevationIntervals; ++i) {
+    const float y = std::lerp(plot.Min.y, plot.Max.y, float(i) / elevationIntervals);
+    draw->AddLine({plot.Min.x, y}, {plot.Max.x, y}, gridColor);
+  }
+  draw->PushClipRect(origin, {plot.Min.x, plot.Max.y + font}, true);
+  for (int i = 0; i <= elevationIntervals; ++i) {
+    const float y = std::lerp(plot.Min.y, plot.Max.y, float(i) / elevationIntervals);
+    const char *label = elevationTicks[static_cast<size_t>(i)].data();
+    draw->AddText({std::max(origin.x, plot.Min.x - ImGui::CalcTextSize(label).x - font * 0.30f), y - font * 0.5f},
+        textColor, label);
+  }
+  draw->PopClipRect();
+  const float stationLabelWidth = std::max(ImGui::CalcTextSize(lastStationLabel.data()).x, font * 2.0f);
+  const int stationIntervals = std::clamp(static_cast<int>(plot.GetWidth() / (stationLabelWidth + font * 0.7f)), 1, 5);
+  for (int i = 0; i <= stationIntervals; ++i) {
+    const double fraction = double(i) / stationIntervals;
+    const float x = std::lerp(plot.Min.x, plot.Max.x, float(fraction));
+    const auto label = tickLabel(fraction * profile.lengthMetres);
+    draw->AddLine({x, plot.Min.y}, {x, plot.Max.y}, gridColor);
+    const float labelWidth = ImGui::CalcTextSize(label.data()).x;
+    draw->AddText({std::clamp(x - labelWidth * 0.5f, origin.x, std::max(origin.x, origin.x + width - labelWidth)),
+        plot.Max.y + font * 0.25f}, textColor, label.data());
+  }
+  constexpr const char *stationTitle = "Distance along section (m)";
+  draw->AddText({origin.x + std::max(0.0f, (width - ImGui::CalcTextSize(stationTitle).x) * 0.5f),
+      plot.Max.y + font * 1.5f}, textColor, stationTitle);
+
+  draw->PushClipRect(plot.Min, {plot.Max.x + 1.0f, plot.Max.y + 1.0f}, true);
+  bool hasGaps{};
+  const auto drawGap = [&](double from, double to) {
+    if (to - from <= profile.lengthMetres * 1e-12) return;
+    hasGaps = true;
+    const float x0 = project(from, low).x;
+    const float x1 = std::min(plot.Max.x, std::max(x0 + dpi, project(to, low).x));
+    draw->AddRectFilled({x0, plot.Min.y}, {x1, plot.Max.y}, IM_COL32(255, 190, 99, 24));
+    draw->AddLine({x0, plot.Max.y - dpi}, {x1, plot.Max.y - dpi}, kSectionGapColor, 2.0f * dpi);
+  };
+  double previousEnd{};
+  for (const auto &segment : profile.terrain) {
+    drawGap(previousEnd, segment.fromStationMetres);
+    previousEnd = std::max(previousEnd, segment.toStationMetres);
+  }
+  drawGap(previousEnd, profile.lengthMetres);
+
+  const auto drawSegments = [&](const std::vector<IfcSiteSectionSegmentUi> &segments, ImU32 color, float thickness) {
+    for (const auto &segment : segments)
+      draw->AddLine(project(segment.fromStationMetres, segment.fromElevationMetres),
+          project(segment.toStationMetres, segment.toElevationMetres), color, thickness * dpi);
+  };
+  drawSegments(profile.ifc, kSectionIfcColor, 1.5f);
+  drawSegments(profile.terrain, kSectionTerrainColor, 2.3f);
+
+  if (probe) {
+    const auto marker = project(probe->stationMetres, probe->siteMetres[2]);
+    draw->AddLine({marker.x, plot.Min.y}, {marker.x, plot.Max.y}, kSectionMarkerColor, dpi);
+    draw->AddCircleFilled(marker, 4.25f * dpi, kSectionMarkerBackground);
+    draw->AddCircleFilled(marker, 2.8f * dpi, kSectionMarkerColor);
+  }
+
+  std::optional<IfcSiteSectionLocate> locate;
+  if (hovered) {
+    locate.emplace();
+    locate->revision = profile.revision;
+    locate->stationMetres = profile.lengthMetres * double(mouse.x - plot.Min.x) / plot.GetWidth();
+    locate->elevationMetres = std::lerp(high, low, double(mouse.y - plot.Min.y) / plotHeight);
+    const auto terrain = TerrainSectionHeight(profile, locate->stationMetres);
+    if (terrain) locate->elevationMetres = *terrain;
+    float nearest = 49.0f * dpi * dpi;
+    for (size_t index = 0; index < profile.ifc.size(); ++index) {
+      const auto &segment = profile.ifc[index];
+      const auto a = project(segment.fromStationMetres, segment.fromElevationMetres);
+      const auto b = project(segment.toStationMetres, segment.toElevationMetres);
+      const ImVec2 d{b.x - a.x, b.y - a.y};
+      const float squaredLength = d.x * d.x + d.y * d.y;
+      const float t = squaredLength > 0.0f
+          ? std::clamp(((mouse.x - a.x) * d.x + (mouse.y - a.y) * d.y) / squaredLength, 0.0f, 1.0f) : 0.0f;
+      const float dx = mouse.x - std::lerp(a.x, b.x, t);
+      const float dy = mouse.y - std::lerp(a.y, b.y, t);
+      const float distance = dx * dx + dy * dy;
+      if (distance >= nearest) continue;
+      nearest = distance;
+      locate->ifcSegment = index;
+      locate->stationMetres = std::lerp(segment.fromStationMetres, segment.toStationMetres, double(t));
+      locate->elevationMetres = std::lerp(segment.fromElevationMetres, segment.toElevationMetres, double(t));
+    }
+    const auto marker = project(locate->stationMetres, locate->elevationMetres);
+    draw->AddLine({marker.x, plot.Min.y}, {marker.x, plot.Max.y}, textColor, dpi);
+    draw->AddCircleFilled(marker, 3.5f * dpi, locate->ifcSegment ? kSectionIfcColor : textColor);
+    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (ImGui::BeginTooltip()) {
+      ImGui::Text("Distance  %.9g m", locate->stationMetres);
+      if (locate->ifcSegment) {
+        ImGui::TextUnformatted(profile.ifc[*locate->ifcSegment].occurrenceLabel.c_str());
+        ImGui::Text("IFC elevation  %.9g m", locate->elevationMetres);
+      } else if (terrain) {
+        ImGui::Text("Terrain elevation  %.9g m", *terrain);
+      } else {
+        ImGui::TextUnformatted("Terrain gap");
+      }
+      ImGui::EndTooltip();
+    }
+  }
+  draw->PopClipRect();
+  draw->PopClipRect();
+
+  const auto legend = [&](const char *label, ImU32 color) {
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    ImGui::TextUnformatted(label);
+    ImGui::PopStyleColor();
+  };
+  legend("Terrain", kSectionTerrainColor);
+  ImGui::SameLine();
+  legend("IFC", kSectionIfcColor);
+  if (hasGaps) {
+    if (ImGui::GetItemRectMax().x + ImGui::CalcTextSize("Terrain gap").x + ImGui::GetStyle().ItemSpacing.x <=
+        origin.x + width)
+      ImGui::SameLine();
+    legend("Terrain gap", kSectionGapColor);
+  }
+  ImGui::TextWrapped("Vertical exaggeration  %.3g×",
+      (double(plotHeight) / heightRange) / (double(plot.GetWidth()) / profile.lengthMetres));
+  return clicked ? locate : std::nullopt;
+}
+
 } // namespace
 
 void GuiManager::openIfcSources() {
@@ -202,6 +433,16 @@ void GuiManager::setIfcSourcesUiState(IfcSourcesUiState state) {
   const bool frameChanged = state.site && oldSite && state.site->frame != oldSite->frame;
   if (siteWorkspaceChanged || frameChanged) {
     ifcSiteFrameDraft_ = state.site ? state.site->frame : util::SiteFrame{};
+  }
+  if (!state.site) {
+    ifcSiteSectionDraft_ = {};
+    ifcSiteSectionDraftApplied_.reset();
+  } else if (siteWorkspaceChanged || frameChanged || ifcSiteSectionDraftApplied_ != state.site->section) {
+    const auto &frame = state.site->frame;
+    ifcSiteSectionDraft_ = state.site->section.value_or(util::SiteSection{
+        .startEastNorthMetres = {frame.originMetres[0], frame.originMetres[1]},
+        .endEastNorthMetres = {frame.originMetres[0], frame.originMetres[1]}});
+    ifcSiteSectionDraftApplied_ = state.site->section;
   }
   if (siteWorkspaceChanged) {
     ifcSiteLayerDraft_ = {};
@@ -504,10 +745,181 @@ void GuiManager::drawIfcSiteFrame() {
     drawIfcSiteLayers(*state.site);
     ImGui::TreePop();
   }
+  drawIfcSiteSection(*state.site);
   if (ImGui::TreeNode("Control checks")) {
     drawIfcSiteChecks(*state.site);
     ImGui::TreePop();
   }
+}
+
+void GuiManager::drawIfcSiteSection(const util::SiteWorkspace &site) {
+  if (!ImGui::TreeNodeEx("Site section", site.section ? ImGuiTreeNodeFlags_DefaultOpen : 0)) return;
+  const auto &state = ifcSourcesUiState_;
+  const auto &profile = state.siteSectionProfile;
+  if (profile) {
+    ImGui::TextWrapped("Terrain  %s", profile->terrainName.c_str());
+    ImGui::TextWrapped("Section length  %.9g m", profile->lengthMetres);
+    ImGui::TextWrapped("Site vertical reference  %s",
+        profile->verticalReference.empty() ? "Unknown" : profile->verticalReference.c_str());
+    if (profile->terrain.empty()) ImGui::TextWrapped("No terrain elevations are available along this section.");
+    if (profile->ifc.empty()) ImGui::TextWrapped("No IFC intersections are available for this section.");
+    const bool unresolvedTerrain = !profile->terrain.empty() && !profile->terrainHeightQualified;
+    const bool unresolvedIfc = !profile->ifc.empty() && !profile->ifcHeightsQualified;
+    if (unresolvedTerrain || unresolvedIfc) {
+      ImGui::PushStyleColor(ImGuiCol_Text, kSectionGapColor);
+      ImGui::TextWrapped("Vertical alignment is unresolved for %s. A height difference requires both sources to share the site reference.",
+          unresolvedTerrain && unresolvedIfc ? "terrain and IFC" : unresolvedTerrain ? "terrain" : "one or more IFC sources");
+      ImGui::PopStyleColor();
+    }
+    if (!profile->diagnostic.empty()) ImGui::TextWrapped("%s", profile->diagnostic.c_str());
+    ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
+    if (auto locate = DrawSiteSectionProfile(*profile, state.siteSectionProbe, site.frame.originMetres[2]))
+      queueIfcSourcesRequest({.command = IfcSourcesCommand::LocateSiteSection, .siteSectionLocate = *locate});
+    ImGui::EndDisabled();
+    const char *heightLabel = profile->terrainHeightQualified ? "elevation" : "working height";
+    const auto showEndpointHeight = [&](const char *endpoint, double distance) {
+      if (const auto elevation = TerrainSectionHeight(*profile, distance))
+        ImGui::TextWrapped("%s terrain %s  %.9g m", endpoint, heightLabel, *elevation);
+      else
+        ImGui::TextWrapped("%s terrain height  Unavailable", endpoint);
+    };
+    showEndpointHeight("Start", 0.0);
+    showEndpointHeight("End", profile->lengthMetres);
+    if (state.siteSectionProbe) DrawSiteSectionProbe(*state.siteSectionProbe);
+  } else if (site.section) {
+    ImGui::TextWrapped("Preparing the saved section profile.");
+  }
+
+  if (ImGui::TreeNodeEx("Section line", site.section ? 0 : ImGuiTreeNodeFlags_DefaultOpen)) {
+    auto &draft = ifcSiteSectionDraft_;
+    const auto loaded = [&](const util::SiteLayer &layer) {
+      const auto stats = std::ranges::find(state.terrainLayers, layer.key, &IfcTerrainLayerUiState::key);
+      return layer.terrain && layer.terrain->raster && stats != state.terrainLayers.end() && stats->totalSamples > 0;
+    };
+    const auto terrain = std::ranges::find(site.layers, draft.terrainLayerKey, &util::SiteLayer::key);
+    const bool validTerrain = terrain != site.layers.end() && loaded(*terrain);
+    const bool anyLoadedTerrain = std::ranges::any_of(site.layers, loaded);
+
+    ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
+    if (anyLoadedTerrain) {
+      ImGui::TextUnformatted("Terrain layer");
+      ImGui::SetNextItemWidth(-1.0f);
+      const char *caption = validTerrain ? terrain->name.c_str() : "Select a loaded terrain layer";
+      if (ImGui::BeginCombo("##IfcSiteSectionTerrain", caption)) {
+        for (const auto &layer : site.layers) {
+          if (!loaded(layer)) continue;
+          ImGui::PushID(layer.key.c_str());
+          const bool current = layer.key == draft.terrainLayerKey;
+          if (ImGui::Selectable(layer.name.c_str(), current)) draft.terrainLayerKey = layer.key;
+          if (current) ImGui::SetItemDefaultFocus();
+          ImGui::PopID();
+        }
+        ImGui::EndCombo();
+      }
+
+      const auto endpoint = [&](const char *label, std::array<double, 2> &en) {
+        ImGui::PushID(label);
+        ImGui::TextUnformatted(label);
+        SiteNumberInput("Easting (m)", en[0]);
+        SiteNumberInput("Northing (m)", en[1]);
+        ImGui::BeginDisabled(!state.siteSectionPickedProjectMetres);
+        if (ImGui::Button("Use viewport pick") && state.siteSectionPickedProjectMetres) {
+          const auto point = util::SiteCoordinates(site.frame, *state.siteSectionPickedProjectMetres);
+          en = {point[0], point[1]};
+        }
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("Use the latest terrain or IFC pick for this endpoint.");
+        ImGui::PopID();
+      };
+      const bool columns = ImGui::GetContentRegionAvail().x >= 24.0f * ImGui::GetFontSize() &&
+          ImGui::BeginTable("SectionEndpoints", 2, ImGuiTableFlags_SizingStretchSame);
+      if (columns) ImGui::TableNextColumn();
+      endpoint("Start (A)", draft.startEastNorthMetres);
+      if (columns) ImGui::TableNextColumn();
+      endpoint("End (B)", draft.endEastNorthMetres);
+      if (columns) ImGui::EndTable();
+
+      const auto &a = draft.startEastNorthMetres;
+      const auto &b = draft.endEastNorthMetres;
+      const double length = std::hypot(b[0] - a[0], b[1] - a[1]);
+      const bool changed = !site.section || draft != *site.section;
+      const auto currentTerrain = std::ranges::find(site.layers, draft.terrainLayerKey, &util::SiteLayer::key);
+      const bool endpointsValid = std::isfinite(length) && length > 1e-6;
+      const bool usable = currentTerrain != site.layers.end() && loaded(*currentTerrain) && endpointsValid;
+      ImGui::BeginDisabled(!usable || !changed);
+      if (ImGui::Button(site.section ? "Apply section line" : "Create section"))
+        queueIfcSourcesRequest({.command = IfcSourcesCommand::SetSiteSection, .siteSection = draft});
+      ImGui::EndDisabled();
+      if (!endpointsValid && !draft.terrainLayerKey.empty())
+        ImGui::TextWrapped("Use distinct, finite start and end coordinates.");
+      if (site.section) {
+        ImGui::BeginDisabled(!usable);
+        if (ImGui::Button(changed ? "Swap drafted endpoints" : "Reverse section")) {
+          std::swap(draft.startEastNorthMetres, draft.endEastNorthMetres);
+          if (!changed) queueIfcSourcesRequest({.command = IfcSourcesCommand::SetSiteSection, .siteSection = draft});
+        }
+        ImGui::EndDisabled();
+      }
+    } else {
+      ImGui::TextWrapped("Load a raster window under Layer references to create a site section.");
+    }
+    if (site.section && ImGui::SmallButton("Clear section"))
+      queueIfcSourcesRequest({.command = IfcSourcesCommand::SetSiteSection});
+    ImGui::EndDisabled();
+    ImGui::TreePop();
+  }
+  ImGui::TreePop();
+}
+
+void GuiManager::drawIfcSiteSectionOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const {
+  const auto &profile = ifcSourcesUiState_.siteSectionProfile;
+  if (!initialized_ || !imguiFrameOpen_ || !editorOverlaysEnabled() || !ifcSourcesVisible_ || !profile ||
+      clipBounds.size.x <= 0.0f || clipBounds.size.y <= 0.0f)
+    return;
+  auto *viewport = ImGui::GetMainViewport();
+  auto *draw = ImGui::GetBackgroundDrawList(viewport);
+  const glm::dvec2 viewportSize(viewport->Size.x, viewport->Size.y);
+  const ImVec2 min{clipBounds.position.x, clipBounds.position.y};
+  const ImVec2 max{min.x + clipBounds.size.x, min.y + clipBounds.size.y};
+  const ImRect bounds(min, max);
+  const float dpi = ImGui::GetStyle().FontScaleDpi;
+  const auto world = [](const util::SitePoint &point) { return glm::dvec3{point[0], point[1], point[2]}; };
+  const auto screen = [&](const renderer::MeasurementProjectedPoint &point) {
+    return ImVec2{viewport->Pos.x + static_cast<float>(point.screenPixels.x),
+                  viewport->Pos.y + static_cast<float>(point.screenPixels.y)};
+  };
+  const auto marker = [&](glm::dvec3 position, ImU32 color, const char *label) {
+    const auto point = renderer::ProjectMeasurementPoint(viewProjection, viewportSize, position);
+    if (!point) return;
+    const auto pixel = screen(*point);
+    if (!bounds.Contains(pixel)) return;
+    draw->AddCircleFilled(pixel, 6.0f * dpi, kSectionMarkerBackground);
+    draw->AddCircleFilled(pixel, 3.5f * dpi, color);
+    if (label) {
+      const auto textSize = ImGui::CalcTextSize(label);
+      const float x = pixel.x + 12.0f * dpi + textSize.x <= max.x ? pixel.x + 10.0f * dpi
+          : pixel.x - textSize.x - 10.0f * dpi;
+      const float y = pixel.y - textSize.y * 0.5f;
+      draw->AddRectFilled({x - dpi * 3.0f, y - dpi}, {x + textSize.x + dpi * 3.0f, y + textSize.y + dpi},
+          kSectionMarkerBackground, 2.0f * dpi);
+      draw->AddText({x, y}, color, label);
+    }
+  };
+
+  draw->PushClipRect(min, max, true);
+  const auto a = world(profile->startProjectMetres);
+  const auto b = world(profile->endProjectMetres);
+  if (const auto segment = renderer::ProjectMeasurementSegment(viewProjection, viewportSize, a, b)) {
+    const auto first = screen((*segment)[0]);
+    const auto last = screen((*segment)[1]);
+    draw->AddLine(first, last, kSectionMarkerBackground, 4.0f * dpi);
+    draw->AddLine(first, last, kSectionIfcColor, 2.0f * dpi);
+  }
+  marker(a, kSectionIfcColor, "A");
+  marker(b, kSectionIfcColor, "B");
+  if (ifcSourcesUiState_.siteSectionProbe)
+    marker(world(ifcSourcesUiState_.siteSectionProbe->projectMetres), kSectionMarkerColor, "Section point");
+  draw->PopClipRect();
 }
 
 void GuiManager::drawIfcSiteLayers(const util::SiteWorkspace &site) {

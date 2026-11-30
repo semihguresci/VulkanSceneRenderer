@@ -94,6 +94,27 @@ samples** writes the original crop to a new CSV with the raw elevations,
 units, sample coordinates, and validity flags. Picks and exports show a site
 height only with a verified height reference or documented conversion.
 
+### Inspect a terrain and IFC site section
+
+In **IFC Sources → Site frame → Site section**, expand **Section line** and
+choose a registered terrain crop. Enter A and B as easting and northing in
+metres, or pick a point on IFC or terrain in the viewport and use that point
+for either endpoint. **Create section** shows the directed A–B line in the
+viewport and opens the profile. Edit either endpoint and choose **Apply
+section line** to move the cut. **Reverse section** swaps the endpoints and
+measures from the other end. **Save workspace** stores the directed line and
+terrain reference in the `.vsrfederation` file.
+
+The profile shows station along the finite line and elevation in metres.
+Terrain follows the original raster triangles, including gaps from NoData or
+the crop boundary. IFC uses the original geometry that intersects the same
+vertical plane. Click an IFC line to select its occurrence and mark the station
+in the viewport. Click elsewhere in the profile to locate a station. The
+profile reports IFC elevation minus terrain elevation only when both use a
+verified common height reference and terrain is present at that station.
+The displayed vertical exaggeration describes the chart scale. Resizing the
+panel or changing viewport detail leaves the measured values in metres.
+
 ## Export a semantic scene for robotics
 
 `BimRoboticsScene` reads native IFC STEP or IFCX on the CPU and writes a

@@ -281,6 +281,19 @@ void ValidateSiteWorkspace(const SiteWorkspace& workspace) {
                         workspace.frame, layer))
       Invalid("the stored site layer transform does not match its registration");
   }
+  if (const auto& section = workspace.section) {
+    const auto layer = layers.find(section->terrainLayerKey);
+    if (layer == layers.end() || !layer->second->terrain)
+      Invalid("a site section needs a registered terrain crop");
+    const auto project = [&](const std::array<double, 2>& endpoint) {
+      return ProjectCoordinates(workspace.frame, {endpoint[0], endpoint[1], workspace.frame.originMetres[2]});
+    };
+    const auto start = project(section->startEastNorthMetres);
+    const auto end = project(section->endEastNorthMetres);
+    const double length = std::hypot(end[0] - start[0], end[2] - start[2]);
+    if (!Finite(start) || !Finite(end) || !std::isfinite(length) || length < 1e-6)
+      Invalid("a site section needs two distinct, finite endpoints");
+  }
   for (const auto& check : workspace.checks) {
     const auto layer = layers.find(check.layerKey);
     if (!SafeText(check.name, 512) || layer == layers.end() ||

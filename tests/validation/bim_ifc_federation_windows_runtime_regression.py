@@ -2,7 +2,8 @@
 
 The private renderer probe uses normal IFC Sources requests and viewport picking.
 The run verifies scoped IFC selection, transactional reload, persisted site
-coordinates and control checks, and terrain crops with Vulkan validation.
+coordinates and control checks, terrain crops, and an entrance section with
+Vulkan validation.
 """
 
 import argparse
@@ -26,6 +27,8 @@ TERRAIN_FIXTURES = REPO / 'tests/fixtures/terrain'
 WALL_GUID = '3000000000000000000027'
 WALL_SOURCE_ID = '#27'
 CONTROL_POINT_SOURCE_ID = '#47'
+THRESHOLD_GUID = '4000000000000000000027'
+THRESHOLD_SOURCE_ID = '#27'
 
 REQUEST = r'''
   auto request = gui.consumeIfcSourcesRequest();
@@ -66,6 +69,9 @@ REQUEST = r'''
         viewpointRestored = restoreViewpointSnapshot(viewpoints.at(data.at("name").get<std::string>()));
       } else if (action == "screenshot") {
         requestScreenshot(util::pathFromUtf8(data.at("path").get<std::string>()), true);
+      } else if (action == "resize-window") {
+        const auto size = data.at("size").get<std::array<int, 2>>();
+        glfwSetWindowSize(svc_.nativeWindow, size[0], size[1]);
       } else if (action == "close") {
         glfwSetWindowShouldClose(svc_.nativeWindow, GLFW_TRUE);
       } else if (action != "snapshot") {
@@ -81,6 +87,8 @@ REQUEST = r'''
           if (action == "set-terrain-window") return Command::SetTerrainWindow;
           if (action == "terrain-visibility") return Command::SetTerrainVisibility;
           if (action == "export-terrain") return Command::ExportTerrainSamples;
+          if (action == "set-site-section") return Command::SetSiteSection;
+          if (action == "locate-site-section") return Command::LocateSiteSection;
           throw std::runtime_error("Unknown IFC federation probe action");
         };
         request = ui::IfcSourcesRequest{
@@ -132,6 +140,18 @@ REQUEST = r'''
           request->useSitePick = true;
         } else if (request->command == Command::SetTerrainWindow) {
           request->terrainSettings = terrainSettings(data.at("terrain"));
+        } else if (request->command == Command::SetSiteSection) {
+          const auto& section = data.at("section");
+          if (!section.is_null()) request->siteSection = util::SiteSection{
+              .terrainLayerKey = section.at("terrainLayerKey").get<std::string>(),
+              .startEastNorthMetres = section.at("startEastNorthMetres").get<std::array<double, 2>>(),
+              .endEastNorthMetres = section.at("endEastNorthMetres").get<std::array<double, 2>>()};
+        } else if (request->command == Command::LocateSiteSection) {
+          request->siteSectionLocate = ui::IfcSiteSectionLocate{
+              .revision = data.at("revision").get<uint64_t>(),
+              .stationMetres = data.at("stationMetres").get<double>(),
+              .elevationMetres = data.at("elevationMetres").get<double>(),
+              .ifcSegment = data.contains("ifcSegment") ? std::optional{data.at("ifcSegment").get<size_t>()} : std::nullopt};
         }
       }
     } catch (const std::exception& failure) {
@@ -231,6 +251,10 @@ OBSERVATION = r'''
       site = {{"frame", {{"horizontalReference", frame.horizontalReference}, {"verticalReference", frame.verticalReference},
                          {"originMetres", frame.originMetres}, {"projectXAngleDegrees", frame.projectXAngleDegrees}}},
               {"layers", layers}, {"checks", checks}};
+      if (const auto& section = state.site->section) {
+        site["section"] = {{"terrainLayerKey", section->terrainLayerKey},
+            {"startEastNorthMetres", section->startEastNorthMetres}, {"endEastNorthMetres", section->endEastNorthMetres}};
+      }
       for (const auto& residual : state.siteCheckResiduals) {
         if (!residual) {
           residuals.push_back(nullptr);
@@ -263,6 +287,31 @@ OBSERVATION = r'''
       terrainPick = {{"key", pick.key}, {"name", pick.name}, {"projectMetres", pick.projectMetres},
           {"siteMetres", pick.siteMetres}, {"rawElevation", pick.rawElevation}, {"heightVerified", pick.heightVerified}};
     }
+    Json sectionProfile = nullptr, sectionProbe = nullptr;
+    if (const auto& profile = state.siteSectionProfile) {
+      const auto segments = [](const std::vector<ui::IfcSiteSectionSegmentUi>& lines) {
+        Json values = Json::array();
+        for (const auto& line : lines) {
+          values.push_back({{"fromStationMetres", line.fromStationMetres}, {"toStationMetres", line.toStationMetres},
+              {"fromElevationMetres", line.fromElevationMetres}, {"toElevationMetres", line.toElevationMetres},
+              {"occurrenceLabel", line.occurrenceLabel}});
+        }
+        return values;
+      };
+      sectionProfile = {{"revision", profile->revision}, {"lengthMetres", profile->lengthMetres},
+          {"terrainName", profile->terrainName}, {"verticalReference", profile->verticalReference},
+          {"diagnostic", profile->diagnostic}, {"terrainHeightQualified", profile->terrainHeightQualified},
+          {"ifcHeightsQualified", profile->ifcHeightsQualified},
+          {"terrain", segments(profile->terrain)}, {"ifc", segments(profile->ifc)}};
+    }
+    if (const auto& observed = state.siteSectionProbe) {
+      sectionProbe = {{"stationMetres", observed->stationMetres}, {"siteMetres", observed->siteMetres},
+          {"projectMetres", observed->projectMetres}, {"occurrenceLabel", observed->occurrenceLabel},
+          {"terrainElevationMetres", observed->terrainElevationMetres ? Json(*observed->terrainElevationMetres) : Json(nullptr)},
+          {"clearanceMetres", observed->clearanceMetres ? Json(*observed->clearanceMetres) : Json(nullptr)},
+          {"verticalDiagnostic", observed->verticalDiagnostic}};
+    }
+    const auto extent = svc_.swapChainManager.extent();
     Json response{{"action", action}, {"error", probeError}, {"build", rendererBuildMetadata()},
         {"generation", state.documentGeneration}, {"workspaceKey", session.active.workspace.key},
         {"workspacePath", state.workspacePath}, {"busy", state.busy}, {"failed", state.diagnosticIsError},
@@ -272,6 +321,8 @@ OBSERVATION = r'''
         {"site", site}, {"siteResiduals", residuals}, {"siteLayerDiagnostics", state.siteLayerDiagnostics},
         {"terrainLayers", terrainLayers}, {"terrainObjects", terrainObjects},
         {"terrainSelected", terrainSelected}, {"terrainPick", terrainPick},
+        {"siteSectionProfile", sectionProfile}, {"siteSectionProbe", sectionProbe},
+        {"framebufferSize", {extent.width, extent.height}},
         {"pickedProjectMetres", state.pickedProjectMetres ? Json(*state.pickedProjectMetres) : Json(nullptr)},
         {"pickedCoordinates", coordinates},
         {"viewpointRestored", viewpointRestored ? Json(*viewpointRestored) : Json(nullptr)},
@@ -890,6 +941,166 @@ def exercise_terrain(probe, work, expected_revision, large_terrain=False):
           f'Two-tile crop peak {ground_stats["peakWorkingBytes"]} bytes.', flush=True)
 
 
+SECTION_WEST = 27.0
+SECTION_EAST = 43.0
+THRESHOLD_X = 39.0
+THRESHOLD_ELEVATION = 36.5
+
+
+def section_line(layer_key, project_z, reverse=False):
+    northing = 5410000.0 - project_z
+    west = [450000.0 + SECTION_WEST, northing]
+    east = [450000.0 + SECTION_EAST, northing]
+    return {'terrainLayerKey': layer_key, 'startEastNorthMetres': east if reverse else west,
+            'endEastNorthMetres': west if reverse else east}
+
+
+def ramp_elevation(project_x, project_z):
+    # GeoTIFF uses 2 m cells with sample centres 1 m inside the top-left corner.
+    column, row = (project_x - 1.0) / 2.0, (project_z - 1.0) / 2.0
+    return 25.0 + 0.5 * column + 0.25 * row
+
+
+def close_number(value, expected, tolerance=1e-8):
+    assert value is not None and math.isclose(value, expected, rel_tol=0.0, abs_tol=tolerance), (value, expected)
+
+
+def check_section_profile(state, line, project_z, reverse=False, qualified=True):
+    assert not state['failed'] and state['site']['section'] == line, state
+    profile = state['siteSectionProfile']
+    assert profile and not profile['diagnostic'] and profile['terrainName'] == 'Surveyed entrance ground', profile
+    assert profile['verticalReference'] == ('EPSG:5783' if qualified else ''), profile
+    assert profile['terrainHeightQualified'] is qualified and profile['ifcHeightsQualified'] is qualified, profile
+    close_number(profile['lengthMetres'], 16.0)
+
+    def project_x(station):
+        return SECTION_EAST - station if reverse else SECTION_WEST + station
+
+    terrain = profile['terrain']
+    assert terrain, profile
+    close_number(terrain[0]['fromStationMetres'], 0.0)
+    close_number(terrain[-1]['toStationMetres'], 16.0)
+    gaps = []
+    prior = 0.0
+    for segment in terrain:
+        start, end = segment['fromStationMetres'], segment['toStationMetres']
+        assert start < end and start >= prior - 1e-8, terrain
+        if start - prior > 1e-8:
+            gaps.append((prior, start))
+        prior = end
+        close_number(segment['fromElevationMetres'], ramp_elevation(project_x(start), project_z))
+        close_number(segment['toElevationMetres'], ramp_elevation(project_x(end), project_z))
+    # A missing raster value at (16, 7) and a mask hole at (15, 8) interrupt
+    # the intersected row between sample-centre X positions 29 m and 35 m.
+    assert len(gaps) == 1, gaps
+    for observed, expected in zip(gaps[0], (8.0, 14.0) if reverse else (2.0, 8.0), strict=True):
+        close_number(observed, expected)
+    return profile
+
+
+def locate_threshold(editor, profile, source_key, project_z, reverse=False, qualified=True):
+    station = SECTION_EAST - THRESHOLD_X if reverse else THRESHOLD_X - SECTION_WEST
+    top = [index for index, segment in enumerate(profile['ifc'])
+           if 'Entrance threshold' in segment['occurrenceLabel'] and
+           all(math.isclose(segment[field], THRESHOLD_ELEVATION, abs_tol=1e-6)
+               for field in ('fromElevationMetres', 'toElevationMetres')) and
+           min(segment['fromStationMetres'], segment['toStationMetres']) - 1e-8 <= station <=
+           max(segment['fromStationMetres'], segment['toStationMetres']) + 1e-8]
+    assert top, profile['ifc']
+    state = editor.command('locate-site-section', revision=profile['revision'], stationMetres=station,
+                           elevationMetres=THRESHOLD_ELEVATION, ifcSegment=top[0])
+    assert not state['failed'] and state['selected'], state
+    selected = state['selected']
+    assert (selected['sourceKey'], selected['sourceId'], selected['guid']) == (
+        source_key, THRESHOLD_SOURCE_ID, THRESHOLD_GUID), selected
+    probe = state['siteSectionProbe']
+    assert probe and 'Entrance threshold' in probe['occurrenceLabel'], probe
+    close_number(probe['stationMetres'], station)
+    point(probe['siteMetres'], (450000.0 + THRESHOLD_X, 5410000.0 - project_z, THRESHOLD_ELEVATION), 1e-6)
+    point(probe['projectMetres'], (THRESHOLD_X, THRESHOLD_ELEVATION - 25.0, project_z), 1e-6)
+    ground = ramp_elevation(THRESHOLD_X, project_z)
+    close_number(probe['terrainElevationMetres'], ground)
+    if qualified:
+        close_number(probe['clearanceMetres'], THRESHOLD_ELEVATION - ground, 1e-6)
+        assert not probe['verticalDiagnostic'], probe
+    else:
+        assert probe['clearanceMetres'] is None and 'height reference' in probe['verticalDiagnostic'], probe
+    return probe
+
+
+def exercise_site_section(probe, work, expected_revision):
+    work.mkdir(parents=True)
+    fixture = FIXTURES / 'site-section-entrance-millimetres.ifc'
+    ground = work / 'entrance-ground.tif'
+    copyfile(TERRAIN_FIXTURES / 'ramp-cross-tile.tif', ground)
+    workspace = work / 'entrance-section.vsrfederation'
+    settings = editor_settings(work)
+    frame = {**SITE_FRAME, 'verticalReference': 'EPSG:5783'}
+    project_z = 15.5
+    moved_z = 15.75
+
+    with running_editor(probe, work / 'editor-section-create', settings, expected_revision) as editor:
+        added = wait_operation(editor, 'add', path=str(fixture), name='Entrance IFC')
+        source_key = source(added, 'Entrance IFC')['key']
+        assert added['site']['frame'] == frame, added
+        installed = wait_operation(editor, 'add-site-layer', name='Surveyed entrance ground', path=str(ground),
+                                   horizontalReference='', verticalReference='', axisOrder='ENH', metresPerUnit=1,
+                                   terrain={'role': 'ground', 'window': [12, 4, 16, 12]})
+        layer_key = installed['site']['layers'][0]['key']
+        original = section_line(layer_key, project_z)
+        profile = check_section_profile(wait_operation(editor, 'set-site-section', section=original), original, project_z)
+        measurement = locate_threshold(editor, profile, source_key, project_z)
+
+        gap = editor.command('locate-site-section', revision=profile['revision'], stationMetres=5.0, elevationMetres=35.0)
+        assert not gap['failed'], gap
+        missing = gap['siteSectionProbe']
+        assert missing and missing['stationMetres'] == 5.0 and not missing['occurrenceLabel'], missing
+        assert missing['terrainElevationMetres'] is None and missing['clearanceMetres'] is None, missing
+        assert 'unavailable' in missing['verticalDiagnostic'], missing
+        point(missing['siteMetres'], (450032.0, 5410000.0 - project_z, 35.0), 1e-8)
+
+        editor.command('aim', eye=(39.0, 22.0, 25.5), yaw=90, pitch=-45)
+        near = editor.state('fine terrain display detail', lambda state: terrain_row(state, layer_key)['displayDetail'] == 0)
+        editor.command('aim', eye=(39.0, 1200.0, 36.5), yaw=90, pitch=-89)
+        far = editor.state('coarse terrain display detail', lambda state: terrain_row(state, layer_key)['displayDetail'] > 0)
+        for receipt in (near, far):
+            same_profile = check_section_profile(receipt, original, project_z)
+            assert same_profile['terrain'] == profile['terrain'] and same_profile['ifc'] == profile['ifc'], receipt
+        editor.command('resize-window', size=(984, 716))
+        resized = editor.state('resized Windows framebuffer', lambda state: state['framebufferSize'] == [984, 716])
+        resized_profile = check_section_profile(resized, original, project_z)
+        assert locate_threshold(editor, resized_profile, source_key, project_z) == measurement
+
+        reversed_line = section_line(layer_key, project_z, reverse=True)
+        reversed_profile = check_section_profile(wait_operation(editor, 'set-site-section', section=reversed_line),
+                                                 reversed_line, project_z, reverse=True)
+        reversed_probe = locate_threshold(editor, reversed_profile, source_key, project_z, reverse=True)
+        close_number(reversed_probe['clearanceMetres'], measurement['clearanceMetres'])
+
+        moved = section_line(layer_key, moved_z)
+        moved_profile = check_section_profile(wait_operation(editor, 'set-site-section', section=moved), moved, moved_z)
+        moved_probe = locate_threshold(editor, moved_profile, source_key, moved_z)
+        close_number(moved_probe['clearanceMetres'], 0.15625, 1e-6)
+        committed = wait_operation(editor, 'save', path=str(workspace))
+        saved = json.loads(workspace.read_bytes())
+        assert saved['version'] == 4 and saved['site']['section'] == moved, saved
+        assert saved['selection']['ifcGuid'] == THRESHOLD_GUID, saved
+
+    with running_editor(probe, work / 'editor-section-reopen', settings, expected_revision) as editor:
+        reopened = wait_operation(editor, 'open', path=str(workspace))
+        assert reopened['site'] == committed['site'] and reopened['selected']['guid'] == THRESHOLD_GUID, reopened
+        reopened_profile = check_section_profile(reopened, moved, moved_z)
+        assert reopened_profile['terrain'] == moved_profile['terrain'] and reopened_profile['ifc'] == moved_profile['ifc']
+        assert locate_threshold(editor, reopened_profile, source_key, moved_z) == moved_probe
+
+        unresolved = wait_operation(editor, 'set-site-frame', **{**frame, 'verticalReference': ''})
+        unresolved_profile = check_section_profile(unresolved, moved, moved_z, qualified=False)
+        locate_threshold(editor, unresolved_profile, source_key, moved_z, qualified=False)
+
+    print('Verified 16 m entrance section, exact endpoints and NoData gap, 0.1875 m threshold clearance, '
+          'stable resize/LOD measurements, reversed and moved saved line, and unqualified clearance suppression.', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-dir', type=Path, required=True)
@@ -899,6 +1110,7 @@ def main():
     workflow = parser.add_mutually_exclusive_group()
     workflow.add_argument('--site-only', action='store_true', help='Run only the site reference frame replay')
     workflow.add_argument('--terrain-only', action='store_true', help='Run only the terrain crop replay')
+    workflow.add_argument('--section-only', action='store_true', help='Run only the shared entrance section replay')
     parser.add_argument('--large-terrain', action='store_true', help='Also check a 2048×2048 source through the renderer')
     args = parser.parse_args()
     if os.name != 'nt':
@@ -908,12 +1120,14 @@ def main():
     print(f'Evidence {work}', flush=True)
     executable = args.probe_exe or build_probe(args.build_dir.resolve(strict=True), work)
     executable = executable.resolve(strict=True)
-    if not args.site_only and not args.terrain_only:
+    if not args.site_only and not args.terrain_only and not args.section_only:
         exercise(executable, work, args.expected_revision)
-    if not args.terrain_only:
+    if not args.terrain_only and not args.section_only:
         exercise_site(executable, work / 'site', args.expected_revision)
-    if not args.site_only:
+    if not args.site_only and not args.section_only:
         exercise_terrain(executable, work / 'terrain', args.expected_revision, args.large_terrain)
+    if not args.site_only and not args.terrain_only:
+        exercise_site_section(executable, work / 'section', args.expected_revision)
 
 
 if __name__ == '__main__':

@@ -744,6 +744,11 @@ Use **BIM inspection → IDS Validation** to check a loaded IFC against an IDS
 file. Filter the findings, frame a failed element, and export a JSON report or a
 BCF viewpoint for that finding. [Check IFC information requirements](bim-ids-validation.md)
 
+Use **View → IFC Sources → Site frame → Site section** to create an A–B line
+across a registered terrain crop and IFC geometry. Click the profile to locate a
+station in the viewport or select an IFC occurrence. Save the workspace to keep
+the section and its terrain reference. [Inspect a site section](ifc-import.md#inspect-a-terrain-and-ifc-site-section)
+
 In **Viewpoints**, use **Capture viewpoint** after setting the camera, selecting
 an IFC element, and positioning a cut. **Restore viewpoint** reapplies the
 projection, selected element, clipping, and BIM review settings. **Export

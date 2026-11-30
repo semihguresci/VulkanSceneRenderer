@@ -393,6 +393,32 @@ bool finiteDrawingPoint(const glm::dvec3 &point) {
   return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
 }
 
+glm::dvec3 drawingWorldPoint(std::span<const geometry::Vertex> vertices,
+                            const glm::dmat4 &model, uint32_t vertex) {
+  if (vertex >= vertices.size()) {
+    return glm::dvec3{std::numeric_limits<double>::quiet_NaN()};
+  }
+  return glm::dvec3(model * glm::dvec4(glm::dvec3(vertices[vertex].position), 1.0));
+}
+
+template <typename Visit>
+bool visitDrawingTriangles(std::span<const geometry::Vertex> vertices,
+                           std::span<const uint32_t> indices,
+                           std::span<const DrawCommand> commands,
+                           const glm::dmat4 &model, const Visit &visit) {
+  for (const auto &command : commands) {
+    const std::size_t first = command.firstIndex;
+    const std::size_t end = std::min(indices.size(), first + command.indexCount);
+    for (std::size_t index = first; index + 2u < end; index += 3u) {
+      const bim_drawing::Triangle triangle{drawingWorldPoint(vertices, model, indices[index]),
+                                          drawingWorldPoint(vertices, model, indices[index + 1u]),
+                                          drawingWorldPoint(vertices, model, indices[index + 2u])};
+      if (!visit(triangle)) return false;
+    }
+  }
+  return true;
+}
+
 void appendClippedDrawingLine(
     std::vector<BimDrawingExportLine> &lines, const glm::dvec3 &a,
     const glm::dvec3 &b, float width, const char *layer,
@@ -3041,20 +3067,66 @@ std::vector<BimDrawingExportLine> BimManager::sectionDrawingExportLines(
                                     false, plane, boxClip);
 }
 
+BimSiteSectionDrawing BimManager::siteSectionDrawingLines(
+    glm::dvec2 startXZ, glm::dvec2 endXZ, const BimDrawFilter &filter) const {
+  const auto projection = bim_drawing::SiteSectionProjection::make(startXZ, endXZ);
+  if (!projection) return {.diagnostic = "A site section needs distinct, finite endpoints."};
+
+  // Set limits on both scanned source geometry and retained contours. A partial
+  // diagram could hide an intersecting occurrence, so return a status instead.
+  constexpr std::size_t maxTriangles = 1'000'000;
+  constexpr std::size_t maxObjectEdges = 32'768;
+  constexpr std::size_t maxOutputLines = 16'384;
+  std::size_t trianglesVisited = 0;
+  BimSiteSectionDrawing drawing;
+  for (const auto metadata : elementMetadata_) {
+    const auto index = metadata.objectIndex;
+    if (metadata.geometryKind != BimGeometryKind::Mesh ||
+        !isFederatedBimSourceId(metadata.sourceId) || index >= objectData_.size() ||
+        index >= objectDrawCommandOffsets_.size() || index >= objectDrawCommandCounts_.size() ||
+        !projection->mayIntersectSphere(objectData_[index].boundingSphere) ||
+        !objectMatchesFilter(index, filter)) {
+      continue;
+    }
+    const auto first = std::min<std::size_t>(objectDrawCommandOffsets_[index], objectDrawCommands_.size());
+    const auto count = std::min<std::size_t>(objectDrawCommandCounts_[index], objectDrawCommands_.size() - first);
+    const auto commands = std::span{objectDrawCommands_}.subspan(first, count);
+    bim_drawing::SectionContours contours{{0.0, 0.0, 1.0, 0.0}, 1.0e-9};
+    const auto add = [&](const bim_drawing::Triangle &triangle) {
+      if (++trianglesVisited > maxTriangles) return false;
+      if (!std::ranges::all_of(triangle, finiteDrawingPoint)) return true;
+      const bim_drawing::Triangle projected{projection->project(triangle[0]),
+                                             projection->project(triangle[1]),
+                                             projection->project(triangle[2])};
+      if (std::ranges::all_of(projected, finiteDrawingPoint) && projection->overlapsStationRange(projected))
+        contours.addTriangle(projected);
+      return contours.edgeCount() <= maxObjectEdges;
+    };
+    if (!visitDrawingTriangles(vertices_, indices_, commands, glm::dmat4{objectData_[index].model}, add)) {
+      return {.diagnostic = "The IFC cut exceeds the section geometry limit. Shorten the line or filter the IFC geometry."};
+    }
+    bool outputLimitExceeded = false;
+    contours.emit([&](const glm::dvec3 &a, const glm::dvec3 &b) {
+      if (const auto clipped = projection->clip(a, b)) {
+        if (drawing.lines.size() == maxOutputLines) {
+          outputLimitExceeded = true;
+        } else {
+          drawing.lines.push_back({.a = (*clipped)[0], .b = (*clipped)[1], .objectIndex = index});
+        }
+      }
+    });
+    if (outputLimitExceeded)
+      return {.diagnostic = "The IFC cut exceeds the section line limit. Shorten the line or filter the IFC geometry."};
+  }
+  return drawing;
+}
+
 std::vector<BimDrawingExportLine> BimManager::physicalDrawingExportLines(
     BimDrawingExportMode mode, glm::dvec3 towardViewer,
     const BimDrawFilter &filter, bool curvesVisible,
     std::optional<glm::dvec4> sectionPlane,
     const gpu::SceneClipState &boxClip) const {
   std::vector<BimDrawingExportLine> lines;
-  const auto worldPoint = [this](const glm::dmat4 &model, std::size_t index) {
-    const uint32_t vertex = indices_[index];
-    if (vertex >= vertices_.size()) {
-      return glm::dvec3{std::numeric_limits<double>::quiet_NaN()};
-    }
-    return glm::dvec3(model * glm::dvec4(glm::dvec3(vertices_[vertex].position), 1.0));
-  };
-
   const bool cutting = mode == BimDrawingExportMode::Section;
   for (uint32_t objectIndex = 0; objectIndex < elementMetadata_.size(); ++objectIndex) {
     if (elementMetadata_[objectIndex].geometryKind != BimGeometryKind::Mesh ||
@@ -3066,21 +3138,13 @@ std::vector<BimDrawingExportLine> BimManager::physicalDrawingExportLines(
     }
     const glm::dmat4 model{objectData_[objectIndex].model};
     const auto visitTriangles = [&](auto &geometry) {
-      const std::size_t firstCommand = objectDrawCommandOffsets_[objectIndex];
-      const std::size_t commandEnd = std::min(
-          objectDrawCommands_.size(), firstCommand + objectDrawCommandCounts_[objectIndex]);
-      for (std::size_t draw = firstCommand; draw < commandEnd; ++draw) {
-        const auto &command = objectDrawCommands_[draw];
-        const std::size_t first = command.firstIndex;
-        const std::size_t end = std::min(indices_.size(), first + command.indexCount);
-        for (std::size_t i = first; i + 2u < end; i += 3u) {
-          const bim_drawing::Triangle triangle{
-              worldPoint(model, i), worldPoint(model, i + 1u), worldPoint(model, i + 2u)};
-          if (std::ranges::all_of(triangle, finiteDrawingPoint)) {
-            geometry.addTriangle(triangle);
-          }
-        }
-      }
+      const auto first = std::min<std::size_t>(objectDrawCommandOffsets_[objectIndex], objectDrawCommands_.size());
+      const auto count = std::min<std::size_t>(objectDrawCommandCounts_[objectIndex], objectDrawCommands_.size() - first);
+      visitDrawingTriangles(vertices_, indices_, std::span{objectDrawCommands_}.subspan(first, count), model,
+        [&](const bim_drawing::Triangle &triangle) {
+          if (std::ranges::all_of(triangle, finiteDrawingPoint)) geometry.addTriangle(triangle);
+          return true;
+        });
     };
     if (cutting) {
       const double distanceEpsilon = std::max(
@@ -3117,8 +3181,8 @@ std::vector<BimDrawingExportLine> BimManager::physicalDrawingExportLines(
           }
           const glm::dmat4 model{objectData_[object].model};
           for (std::size_t i = first; i + 1u < end; i += 2u) {
-            const glm::dvec3 a = worldPoint(model, i);
-            const glm::dvec3 b = worldPoint(model, i + 1u);
+            const glm::dvec3 a = drawingWorldPoint(vertices_, model, indices_[i]);
+            const glm::dvec3 b = drawingWorldPoint(vertices_, model, indices_[i + 1u]);
             if (finiteDrawingPoint(a) && finiteDrawingPoint(b)) {
               appendClippedDrawingLine(lines, a, b, 0.18f, "elevation-curves",
                                        sectionPlane, boxClip);

@@ -12156,6 +12156,7 @@ void RendererFrontend::presentSceneControls() {
     subs_.guiManager->drawComponentAlignmentOverlay(workspace.center, measurementViewProjection);
     subs_.guiManager->drawMeasurementAnnotationsOverlay(workspace.center, measurementViewProjection);
   }
+  subs_.guiManager->drawIfcSiteSectionOverlay(workspace.center, measurementViewProjection);
   const auto regionPath = surfaceSelection_ && surfaceSelection_->regionDrag
       ? std::span<const glm::dvec2>(surfaceSelection_->regionDrag->path) : std::span<const glm::dvec2>{};
   using PreviewTriangles = std::span<const std::array<glm::dvec3, 3>>;

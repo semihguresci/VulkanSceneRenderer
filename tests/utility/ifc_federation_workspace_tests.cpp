@@ -224,6 +224,21 @@ TEST_F(IfcFederationWorkspaceTests, ReopensTerrainCropWithIndependentElevationUn
   EXPECT_DOUBLE_EQ(residual.horizontalMetres, 0.0);
   ASSERT_TRUE(residual.verticalMetres);
   EXPECT_NEAR(*residual.verticalMetres, 0.48, 1e-12);
+
+  ASSERT_FALSE(reopened.site->section);
+  captured.site->section = SiteSection{.terrainLayerKey = "ground",
+      .startEastNorthMetres = {450029, 5409989}, .endEastNorthMetres = {450041, 5409985}};
+  SaveIfcFederationWorkspace(manifest_, captured);
+  EXPECT_NE(ReadText(manifest_).find("\"version\": 4"), std::string::npos);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+
+  auto invalid = captured;
+  invalid.site->section->terrainLayerKey = "missing";
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
+  invalid = captured;
+  invalid.site->section->endEastNorthMetres = invalid.site->section->startEastNorthMetres;
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
 }
 
 TEST_F(IfcFederationWorkspaceTests, KeepsUnknownEvidenceAndEmptyWorkspacePortable) {

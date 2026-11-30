@@ -2,6 +2,7 @@
 
 #include "Container/common/CommonMath.h"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -14,6 +15,20 @@ struct BimDrawingExportLine {
   glm::vec3 color{0.0f};
   float lineWidthMm{0.18f};
   std::string layer{};
+};
+
+struct BimSiteSectionLine {
+  // Station along the directed finite line, followed by project Y height, in metres.
+  glm::dvec2 a{0.0};
+  glm::dvec2 b{0.0};
+  // Resolve against the same BIM scene revision that generated the section.
+  uint32_t objectIndex{};
+};
+
+struct BimSiteSectionDrawing {
+  std::vector<BimSiteSectionLine> lines;
+  // Empty for a successful section, including one without intersections.
+  std::string diagnostic;
 };
 
 enum class BimDrawingExportMode { Plan, Elevation, Section };

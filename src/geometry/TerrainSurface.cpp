@@ -466,6 +466,44 @@ struct MarchAxis {
   }
 };
 
+void AppendSectionCell(const Grid& grid, const glm::dmat4& projectFromGrid, const PixelRay& ray,
+    uint32_t x, uint32_t y, double first, double last, double cropEntry, double lengthMetres,
+    std::vector<TerrainSectionSegment>& profile) {
+  const auto face = planes(grid, x, y);
+  const glm::dvec2 cell(x, y);
+  const auto localAt = [&](double t) {
+    return glm::clamp(ray.at(t) - cell, glm::dvec2(0.0), glm::dvec2(1.0));
+  };
+  const auto append = [&](double from, double to, glm::dvec2 slope) {
+    const double fromStation = (cropEntry + from) * lengthMetres;
+    const double toStation = (cropEntry + to) * lengthMetres;
+    if (fromStation >= toStation) return;
+
+    const auto heightMetres = [&](glm::dvec2 local) {
+      const double height = evaluatePlane(face.a, slope, local);
+      const auto horizontal = grid.projected(cell + local);
+      return (projectFromGrid * glm::dvec4(horizontal, height, 1.0)).y;
+    };
+    const double fromHeight = heightMetres(localAt(from));
+    const double toHeight = heightMetres(localAt(to));
+    if (std::isfinite(fromHeight) && std::isfinite(toHeight))
+      profile.push_back({fromStation, toStation, fromHeight, toHeight});
+  };
+
+  const auto start = localAt(first);
+  const auto end = localAt(last);
+  const double startSide = start.x - start.y;
+  const double endSide = end.x - end.y;
+  const auto slope = [&](double side) { return side >= 0.0 ? face.firstSlope : face.secondSlope; };
+  if ((startSide < 0.0 && endSide > 0.0) || (startSide > 0.0 && endSide < 0.0)) {
+    const double crossing = std::lerp(first, last, startSide / (startSide - endSide));
+    append(first, crossing, slope(startSide));
+    append(crossing, last, slope(endSide));
+  } else {
+    append(first, last, slope(startSide + endSide));
+  }
+}
+
 [[nodiscard]] std::optional<SurfaceIntersection> MarchSurface(
     const Grid& grid, PixelRay ray, double first, double last) {
   const auto maxPixel = glm::dvec2(grid.view.width - 1u, grid.view.height - 1u);
@@ -596,6 +634,68 @@ std::optional<TerrainSurfaceHit> PickTerrainSurface(const TerrainGridView& view,
   const auto position = linear * glm::dvec3(location, found->height) + translation;
   if (!finite(position)) return std::nullopt;
   return TerrainSurfaceHit{position, location.x, location.y, found->height, found->t};
+}
+
+std::vector<TerrainSectionSegment> BuildTerrainSectionProfile(const TerrainGridView& view,
+    const glm::dmat4& projectFromGrid, glm::dvec2 projectStartXZ, glm::dvec2 projectEndXZ) {
+  const Grid grid(view);
+  const auto difference = projectEndXZ - projectStartXZ;
+  const double lengthMetres = std::hypot(difference.x, difference.y);
+  if (!grid.hasCells() || !std::isfinite(lengthMetres) || lengthMetres == 0.0) return {};
+
+  const auto linear = checkedLinear(projectFromGrid);
+  if (linear[2].x != 0.0 || linear[2].z != 0.0)
+    throw std::invalid_argument("Terrain section registration must map elevation to project Y.");
+  const auto inverse = glm::inverse(linear);
+  const glm::dvec3 translation(projectFromGrid[3]);
+  const auto pixelAt = [&](glm::dvec2 project) {
+    const auto raw = glm::dvec2(inverse * (glm::dvec3(project.x, 0.0, project.y) - translation));
+    return grid.snap(grid.pixel(raw), raw);
+  };
+  const auto start = pixelAt(projectStartXZ);
+  const PixelRay original{start, pixelAt(projectEndXZ) - start, 0.0, 0.0};
+  if (!finite(original.start) || !finite(original.direction) || original.direction == glm::dvec2(0.0)) return {};
+
+  const glm::dvec2 maximum(view.width - 1u, view.height - 1u);
+  double first = 0.0;
+  double last = 1.0;
+  if (!ClipRayAxis(original.start.x, original.direction.x, maximum.x, first, last) ||
+      !ClipRayAxis(original.start.y, original.direction.y, maximum.y, first, last) || first >= last)
+    return {};
+
+  PixelRay ray = original;
+  ray.start = glm::clamp(ray.at(first), glm::dvec2(0.0), maximum);
+  ray.start = grid.snap(ray.start, grid.projected(ray.start));
+  MarchAxis column(ray.start.x, ray.direction.x, view.width);
+  MarchAxis row(ray.start.y, ray.direction.y, view.height);
+  const double duration = last - first;
+
+  std::vector<TerrainSectionSegment> profile;
+  const auto traceInterval = [&](double from, double to) {
+    if (from >= to) return;
+    // A line coincident with a grid edge may use either adjacent complete
+    // cell. Both share the same surface on that edge, so emit it only once.
+    for (const auto y : row.currentCells()) {
+      for (const auto x : column.currentCells()) {
+        if (!grid.completeCell(x, y)) continue;
+        AppendSectionCell(grid, projectFromGrid, ray, x, y, from, to, first, lengthMetres, profile);
+        return;
+      }
+    }
+  };
+  double from = 0.0;
+  const uint32_t cellLimit = view.width + view.height + 2u;
+  for (uint32_t step = 0; step < cellLimit && column.inside() && row.inside(); ++step) {
+    const double nextColumn = column.crossing();
+    const double nextRow = row.crossing();
+    const double to = (std::max)(from, (std::min)({nextColumn, nextRow, duration}));
+    traceInterval(from, to);
+    if (to >= duration) break;
+    if (nextColumn <= to) column.cell += column.step;
+    if (nextRow <= to) row.cell += row.step;
+    from = to;
+  }
+  return profile;
 }
 
 } // namespace container::geometry

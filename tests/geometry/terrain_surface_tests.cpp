@@ -215,6 +215,100 @@ TEST(TerrainSurfaceTests, ObliqueRayUsesOriginalTrianglesDespiteCoarseGeometry) 
   EXPECT_NEAR(glm::distance(picked->projectPosition, expected), 0.0, 1e-8);
 }
 
+TEST(TerrainSurfaceTests, SectionClipsToCropAndSplitsAtOriginalTriangleDiagonal) {
+  const std::array elevations{10.0, 12.0, 13.0, 20.0};
+  const TerrainGridView grid{2, 2, {0, 1, 0, 0, 0, 1}, elevations, {}};
+  glm::dmat4 project(1.0);
+  project[1] = {0.0, 0.0, -1.0, 0.0};
+  project[2] = {0.0, 1.0, 0.0, 0.0};
+
+  const auto profile = BuildTerrainSectionProfile(grid, project, {-1.0, -0.25}, {2.0, -0.25});
+  ASSERT_EQ(profile.size(), 2u);
+  EXPECT_DOUBLE_EQ(profile[0].fromStationMetres, 1.0);
+  EXPECT_DOUBLE_EQ(profile[0].toStationMetres, 1.25);
+  EXPECT_DOUBLE_EQ(profile[0].fromProjectHeightMetres, 10.75);
+  EXPECT_DOUBLE_EQ(profile[0].toProjectHeightMetres, 12.5);
+  EXPECT_DOUBLE_EQ(profile[1].fromStationMetres, 1.25);
+  EXPECT_DOUBLE_EQ(profile[1].toStationMetres, 2.0);
+  EXPECT_DOUBLE_EQ(profile[1].fromProjectHeightMetres, 12.5);
+  EXPECT_DOUBLE_EQ(profile[1].toProjectHeightMetres, 14.0);
+  EXPECT_TRUE(BuildTerrainSectionProfile(grid, project, {-1.0, -1.0}, {0.0, -1.0}).empty());
+  EXPECT_TRUE(BuildTerrainSectionProfile(grid, project, {0.5, -0.5}, {0.5, -0.5}).empty());
+}
+
+TEST(TerrainSurfaceTests, SectionOnRotatedAffinePreservesPhysicalStationsAndRealGapWhenReversed) {
+  Ramp ramp;
+  ramp.mask[ramp.index(7, 10)] = 0u;
+  constexpr double row = 10.5;
+  constexpr double startColumn = 5.5;
+  constexpr double endColumn = 9.5;
+  glm::dmat4 rotation(1.0);
+  rotation[0] = {0.6, 0.0, -0.8, 0.0};
+  rotation[2] = {0.8, 0.0, 0.6, 0.0};
+  const auto project = rotation * ramp.project();
+  const auto point = [&](double column) {
+    const auto p = project * glm::dvec4(ramp.raw(column, row), 1.0);
+    return glm::dvec2(p.x, p.z);
+  };
+  const double pixelMetres = std::hypot(ramp.affine[1], ramp.affine[4]);
+  const double lengthMetres = (endColumn - startColumn) * pixelMetres;
+  const double gapStart = (6.0 - startColumn) * pixelMetres;
+  const double gapEnd = (8.0 - startColumn) * pixelMetres;
+  const auto profile = BuildTerrainSectionProfile(ramp.view(), project, point(startColumn), point(endColumn));
+  ASSERT_FALSE(profile.empty());
+  EXPECT_NEAR(profile.front().fromStationMetres, 0.0, 1e-8);
+  EXPECT_NEAR(profile.back().toStationMetres, lengthMetres, 1e-8);
+  const auto expectedHeight = [&](double station) {
+    return Ramp::expected(startColumn + station / pixelMetres, row) * 0.3048 - 19.0;
+  };
+  bool foundGap = false;
+  for (size_t i = 0; i < profile.size(); ++i) {
+    const auto& segment = profile[i];
+    EXPECT_LT(segment.fromStationMetres, segment.toStationMetres);
+    EXPECT_NEAR(segment.fromProjectHeightMetres, expectedHeight(segment.fromStationMetres), 1e-8);
+    EXPECT_NEAR(segment.toProjectHeightMetres, expectedHeight(segment.toStationMetres), 1e-8);
+    EXPECT_TRUE(segment.toStationMetres <= gapStart + 1e-8 || segment.fromStationMetres >= gapEnd - 1e-8);
+    if (i > 0 && segment.fromStationMetres - profile[i - 1].toStationMetres > 1e-8) {
+      EXPECT_NEAR(profile[i - 1].toStationMetres, gapStart, 1e-8);
+      EXPECT_NEAR(segment.fromStationMetres, gapEnd, 1e-8);
+      foundGap = true;
+    }
+  }
+  EXPECT_TRUE(foundGap);
+
+  const auto reverse = BuildTerrainSectionProfile(ramp.view(), project, point(endColumn), point(startColumn));
+  ASSERT_EQ(reverse.size(), profile.size());
+  for (size_t i = 0; i < profile.size(); ++i) {
+    const auto& forward = profile[i];
+    const auto& back = reverse[reverse.size() - i - 1];
+    EXPECT_NEAR(back.fromStationMetres, lengthMetres - forward.toStationMetres, 1e-8);
+    EXPECT_NEAR(back.toStationMetres, lengthMetres - forward.fromStationMetres, 1e-8);
+    EXPECT_NEAR(back.fromProjectHeightMetres, forward.toProjectHeightMetres, 1e-8);
+    EXPECT_NEAR(back.toProjectHeightMetres, forward.fromProjectHeightMetres, 1e-8);
+  }
+}
+
+TEST(TerrainSurfaceTests, SectionOnGridEdgeSelectsACompleteIncidentCellWithoutBridgingADoubleGap) {
+  const std::array elevations{0.0, 1.0, 2.0, 1.0, 2.0, 3.0, 2.0, 3.0, 4.0};
+  std::array<uint8_t, 9> mask{1, 0, 1, 1, 1, 1, 1, 1, 1};
+  const TerrainGridView grid{3, 3, {0, 1, 0, 0, 0, 1}, elevations, mask};
+  glm::dmat4 project(1.0);
+  project[1] = {0.0, 0.0, -1.0, 0.0};
+  project[2] = {0.0, 1.0, 0.0, 0.0};
+
+  const auto edge = BuildTerrainSectionProfile(grid, project, {0.0, -1.0}, {2.0, -1.0});
+  ASSERT_EQ(edge.size(), 2u);
+  EXPECT_DOUBLE_EQ(edge[0].fromStationMetres, 0.0);
+  EXPECT_DOUBLE_EQ(edge[0].toStationMetres, 1.0);
+  EXPECT_DOUBLE_EQ(edge[0].fromProjectHeightMetres, 1.0);
+  EXPECT_DOUBLE_EQ(edge[1].fromStationMetres, 1.0);
+  EXPECT_DOUBLE_EQ(edge[1].toStationMetres, 2.0);
+  EXPECT_DOUBLE_EQ(edge[1].toProjectHeightMetres, 3.0);
+
+  mask[7] = 0u;
+  EXPECT_TRUE(BuildTerrainSectionProfile(grid, project, {0.0, -1.0}, {2.0, -1.0}).empty());
+}
+
 TEST(TerrainSurfaceTests, ValidatesDimensionsMaskAndAffineBeforeBuilding) {
   Ramp ramp;
   auto invalid = ramp.view();

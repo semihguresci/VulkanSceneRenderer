@@ -1010,6 +1010,8 @@ public:
   [[nodiscard]] std::vector<BimDrawingExportLine> sectionDrawingExportLines(
       glm::vec4 sectionPlane, const BimDrawFilter &filter,
       const gpu::SceneClipState &boxClip = {}) const;
+  [[nodiscard]] BimSiteSectionDrawing siteSectionDrawingLines(
+      glm::dvec2 startXZ, glm::dvec2 endXZ, const BimDrawFilter &filter) const;
   [[nodiscard]] bool hasFloorPlanOverlay() const {
     return floorPlanGround_.valid() || floorPlanSourceElevation_.valid();
   }
