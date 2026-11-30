@@ -57,13 +57,14 @@ def write_model(path):
     path.write_text('\n'.join([*records, 'ENDSEC;', 'END-ISO-10303-21;', '']), encoding='ascii')
 
 
-def write_sequence(path, viewpoint):
+def write_sequence(path, viewpoint, layers):
     def start(frame, first, second):
         return {'frame': frame, 'bimClash': {'action': 'start', 'guidsA': [guid(first)], 'guidsB': [guid(second)],
                                             'minimumClearanceMeters': .1, 'wait': True}}
 
     save_json(path, {'schemaVersion': 1, 'frames': 6, 'events': [
-        start(1, 1, 2), {'frame': 2, 'bimClash': {'action': 'select', 'result': 0}},
+        start(1, 1, 2) | {'bimViewpoint': {'action': 'import', 'path': str(layers)}},
+        {'frame': 2, 'bimClash': {'action': 'select', 'result': 0}},
         {'frame': 3, 'bimClash': {'action': 'export', 'path': str(viewpoint)}},
         start(4, 3, 4), start(5, 5, 6), start(6, 7, 8),
     ], 'sampleFrames': [3], 'telemetryFrames': list(CHECKS)})
@@ -71,6 +72,28 @@ def write_sequence(path, viewpoint):
 
 def viewport_frame(base, frame):
     return base if frame == max(CHECKS) else base.with_name(f'{base.stem}.frame-{frame:04d}{base.suffix}')
+
+
+def check_witness_overlay(png, state, gap):
+    from PIL import Image
+
+    metadata = json.loads(Path(f'{png}.capture.json').read_bytes())
+    assert metadata['includesUi'], metadata
+    columns = state['camera']['unjitteredViewProjColumns']
+    with Image.open(png) as opened:
+        image = opened.convert('RGB')
+    width, height = image.size
+    points = []
+    for point in (gap['firstPoint'], gap['secondPoint']):
+        clip = [sum(column[row] * value for column, value in zip(columns, [*point, 1.], strict=True))
+                for row in range(4)]
+        assert clip[3] > 0., clip
+        points.append(((.5 + .5 * clip[0] / clip[3]) * width, (.5 - .5 * clip[1] / clip[3]) * height))
+    x, y = (sum(values) / 2 for values in zip(*points, strict=True))
+    region = image.crop((round(x) - 6, round(y) - 5, round(x) + 7, round(y) + 6))
+    cyan = sum(count for count, (red, green, blue) in region.getcolors(maxcolors=143)
+               if blue > 225 and green > 195 and blue > red + 20)
+    assert cyan >= 10, f'Missing clearance witness between projected endpoints {points}'
 
 
 def validate(output, base, viewpoint, source_hash):
@@ -97,6 +120,8 @@ def validate(output, base, viewpoint, source_hash):
             assert math.isclose(math.dist(*points), .15, abs_tol=2e-6), gap
             assert math.isclose(points[0][0], 2., abs_tol=1e-6), gap
             assert math.isclose(points[1][0], 2.15, abs_tol=1e-6), gap
+        if frame == 3:
+            check_witness_overlay(viewport_frame(base, frame), state, gap)
         if relation == 'Penetration':
             assert math.isclose(math.dist(*points), .6, abs_tol=2e-6), gap
         witnesses[frame] = gap
@@ -130,10 +155,22 @@ def main():
     model, sequence = output / 'clearance.ifc', output / 'clearance.sequence.json'
     base, viewpoint = output / 'clearance.png', output / 'clearance.bcfv'
     write_model(model)
-    write_sequence(sequence, viewpoint)
+    source_hash = hashlib.sha256(model.read_bytes()).hexdigest()
+    layers = output / 'show-clash-layer.bcfv'
+    # Selecting a row in the editor also enables its clash layer. Exercise the
+    # same visible view through the capture sequence's viewpoint input.
+    layers.write_text(f'''<VisualizationInfo>
+  <ContainerSnapshot MetresPerRendererUnit="0.5">
+    <Camera PositionX="3" PositionY="4" PositionZ="9" RotationX="-16.62" RotationY="95.71"/>
+    <Projection VerticalFieldOfView="40" AspectRatio="1.4705882352941178"/>
+    <BimModelSource Sha256="{source_hash}" ByteSize="{model.stat().st_size}"/>
+    <ViewpointPresentation><Layers ClashLayerVisible="true"/></ViewpointPresentation>
+  </ContainerSnapshot>
+</VisualizationInfo>
+''', encoding='utf-8')
+    write_sequence(sequence, viewpoint, layers)
     if args.generate_only:
         return 0
-    source_hash = hashlib.sha256(model.read_bytes()).hexdigest()
     renderer = args.renderer.resolve(strict=True)
     command = [str(renderer), '--model', str(model), '--import-scale', '2', '--hidden', '--validation',
                '--msaa', '1', '--no-taa', '--no-bloom', '--no-ray-query', '--no-ddgi',
