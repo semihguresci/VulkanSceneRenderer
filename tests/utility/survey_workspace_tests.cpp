@@ -1,4 +1,6 @@
 #include "Container/utility/SurveyRegistration.h"
+#include "Container/utility/SurveySection.h"
+#include "Container/utility/SurveySectionExport.h"
 
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/Platform.h"
@@ -204,6 +206,73 @@ TEST_F(SurveyWorkspaceTests, AtomicSaveRefusesAliasesOfBothMeasuredAndDesignedSo
     EXPECT_THROW(SaveSurveyRegistration(sidecar, value), std::invalid_argument);
     EXPECT_EQ(FingerprintFileContent(input), fingerprint);
     ASSERT_TRUE(fs::remove(sidecar));
+  }
+}
+
+TEST_F(SurveyWorkspaceTests, SectionCsvKeepsProvenanceAndExactEvidenceBeyondThePlotSubset) {
+  Text(xyz, "1 2 3 10 20 30\n2 3 4 40 50 60\n3 4 5 70 80 90\n");
+  auto registration = Registration();
+  registration.method = SurveyRegistrationMethod::Manual;
+  registration.landmarks.clear();
+  auto deviation = std::make_shared<SurveyDeviationResult>();
+  deviation->settings.toleranceMetres = 0.025;
+  deviation->elements = {{.occurrence = {"ifc:design:#101", "01ABC", "Wall"}},
+                         {.occurrence = {"ifc:design:#102", "02ABC", "Other wall"}}};
+  deviation->samples = {{.match = SurveySurfaceMatch{0, {1, 10, 0}, 0.125}},
+                        {.match = SurveySurfaceMatch{0, {2, 11, 0}, 0.25},
+                         .competingMatch = SurveySurfaceMatch{1, {2, 11, 0.5}, 0.25}}, {}};
+  const SurveySectionResult result{.cloud = std::make_shared<SurveyCloud>(ReadSurveyXyz(xyz)),
+      .registration = registration, .deviation = deviation, .lengthMetres = 4, .halfWidthMetres = 0.5,
+      .terrainResidualQualified = true,
+      .observations = {{.sampleIndex = 0, .projectMetres = {1, 10, 0.5}, .stationMetres = 1,
+                        .elevationMetres = 10, .lateralOffsetMetres = -0.5,
+                        .terrainElevationMetres = 9.75, .terrainResidualMetres = 0.25},
+                       {.sampleIndex = 1, .projectMetres = {2, 11, 0.25}, .stationMetres = 2,
+                        .elevationMetres = 11, .lateralOffsetMetres = -0.25},
+                       {.sampleIndex = 2, .projectMetres = {3, 12, 0}, .stationMetres = 3,
+                        .elevationMetres = 12}}, .plotObservationIndices = {0}};
+  const SiteFrame frame{.horizontalReference = "EPSG:25832", .verticalReference = "Survey datum"};
+  const SiteSection section{.terrainLayerKey = "terrain", .startEastNorthMetres = {0, 0}, .endEastNorthMetres = {4, 0}};
+  const auto groundPath = original / "models" / "ground.tif";
+  Text(groundPath, "Ground revision");
+  const SiteLayer ground{.key = "terrain", .name = "Ground, \"validated\"", .kind = SiteLayerKind::Terrain,
+      .path = groundPath, .fingerprint = FingerprintFileContent(groundPath),
+      .terrain = SiteTerrainSettings{.metresPerElevationUnit = 1.0}};
+  const auto report = sidecar.parent_path() / "section.CSV";
+  SaveSurveySectionCsv(report, result, frame, section, ground, "design", false);
+  const auto csv = ReadText(report);
+  EXPECT_TRUE(csv.starts_with("record_type,metadata_json,sample_index,original_x,original_y,original_z,"));
+  EXPECT_NE(csv.find("\r\nmetadata,\"{"), std::string::npos);
+  EXPECT_NE(csv.find("\"\"surveyHalfWidthMetres\"\":0.5"), std::string::npos);
+  EXPECT_NE(csv.find("\"\"toleranceMetres\"\":0.025"), std::string::npos);
+  EXPECT_NE(csv.find("../models/design.ifc"), std::string::npos);
+  EXPECT_NE(csv.find("../models/ground.tif"), std::string::npos);
+  EXPECT_NE(csv.find(registration.surveyFingerprint.digest), std::string::npos);
+  EXPECT_NE(csv.find("observation,,0,1,2,3,10,20,30,1,10,0.5,1,10,-0.5,9.75,0.25,unique,"
+                     "\"ifc:design:#101\",\"01ABC\",1,10,0,0.125"), std::string::npos);
+  EXPECT_NE(csv.find("ambiguous,\"ifc:design:#101\",\"01ABC\",2,11,0,0.25,\"ifc:design:#102\",\"02ABC\",2,11,0.5,0.25"),
+            std::string::npos);
+  EXPECT_NE(csv.find("observation,,2,3,4,5,70,80,90,3,12,0,3,12,0,,,unmatched"), std::string::npos);
+  SaveSurveySectionCsv(report, result, frame, section, ground, "design", true);
+  const auto matched = ReadText(report);
+  EXPECT_NE(matched.find("corridor-with-ifc-candidate"), std::string::npos);
+  EXPECT_NE(matched.find("observation,,1,"), std::string::npos);
+  EXPECT_EQ(matched.find("observation,,2,"), std::string::npos);
+
+  std::stop_source cancelled;
+  cancelled.request_stop();
+  EXPECT_THROW(SaveSurveySectionCsv(report, result, frame, section, ground, "design", false, cancelled.get_token()),
+               ModelImportCancelled);
+  EXPECT_EQ(ReadText(report), matched);
+  for (const auto& input : {xyz, ifc, groundPath}) {
+    std::error_code error;
+    const auto alias = report.parent_path() / "alias.csv";
+    fs::create_hard_link(input, alias, error);
+    if (error) GTEST_SKIP() << "Cannot create a file alias in the test directory: " << error.message();
+    const auto before = FingerprintFileContent(input);
+    EXPECT_THROW(SaveSurveySectionCsv(alias, result, frame, section, ground, "design", true), std::invalid_argument);
+    EXPECT_EQ(FingerprintFileContent(input), before);
+    ASSERT_TRUE(fs::remove(alias));
   }
 }
 

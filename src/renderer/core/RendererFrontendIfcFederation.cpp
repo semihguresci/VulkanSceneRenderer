@@ -26,6 +26,8 @@
 #include "Container/utility/SwapChainManager.h"
 #include "Container/utility/SurveyDeviationReport.h"
 #include "Container/utility/SurveyRegistration.h"
+#include "Container/utility/SurveySection.h"
+#include "Container/utility/SurveySectionExport.h"
 #include "Container/utility/TextureImageData.h"
 
 #include <algorithm>
@@ -1022,6 +1024,29 @@ struct SiteSectionCacheKey {
   bool operator==(const SiteSectionCacheKey&) const = default;
 };
 
+struct SiteSectionSurveyKey {
+  std::shared_ptr<const util::SurveyCloud> cloud;
+  util::SurveyRegistration registration;
+  std::shared_ptr<const util::SurveyDeviationResult> deviation;
+  util::SiteFrame frame;
+  util::SiteSection section;
+  std::shared_ptr<const IfcTerrainRaster> terrain;
+  util::SiteMatrix terrainProjectFromSource{};
+  bool terrainResidualQualified{};
+  bool operator==(const SiteSectionSurveyKey&) const = default;
+};
+
+struct SiteSectionSurveyWork {
+  std::optional<SiteSectionSurveyKey> key;
+  uint64_t revision{}, pendingRevision{};
+  std::string diagnostic;
+  std::shared_ptr<const util::SurveySectionResult> result;
+  std::stop_source stop;
+  std::future<std::shared_ptr<const util::SurveySectionResult>> pending;
+
+  ~SiteSectionSurveyWork() { stop.request_stop(); }
+};
+
 SiteSectionProfile BuildSiteSectionProfile(const FederationDocument& document, const BimManager* manager,
                                           const BimDrawFilter& filter, uint64_t revision) {
   const auto& site = *document.workspace.site;
@@ -1116,6 +1141,58 @@ std::optional<double> SiteSectionGroundHeight(const SiteSectionProfile& section,
   return std::lerp(hit->fromProjectHeightMetres, hit->toProjectHeightMetres, blend);
 }
 
+void RefreshSiteSectionSurvey(const FederationDocument& document, const SiteSectionProfile& profile,
+                              SiteSectionSurveyWork& work) {
+  std::optional<SiteSectionSurveyKey> candidate;
+  if (document.workspace.site && document.workspace.site->section && profile.display &&
+      profile.display->lengthMetres > 0.0 && document.survey &&
+      document.survey->registration.method != util::SurveyRegistrationMethod::Unregistered &&
+      SurveyBindingValid(document, *document.survey)) {
+    const auto& site = *document.workspace.site;
+    const auto& survey = *document.survey;
+    const auto targetIndex = SourcePosition(document, survey.sourceKey);
+    const auto terrainIndex = SiteLayerPosition(site, site.section->terrainLayerKey);
+    candidate = SiteSectionSurveyKey{survey.cloud, survey.registration, document.deviation.result,
+        site.frame, *site.section, document.terrainRasters[terrainIndex], site.layers[terrainIndex].projectFromSource,
+        profile.display->terrainHeightQualified && HasVerifiedIfcSiteHeight(document, targetIndex)};
+    // Relinking identical verified IFC bytes leaves the registration valid.
+    // Use the active path for the report and keep the verified revision and pose.
+    candidate->registration.target.ifcPath = document.workspace.sources[targetIndex].path;
+    // Section evidence has its own display controls, independent of the 3D survey layer.
+    candidate->registration.visible = false;
+  }
+  if (work.key != candidate) {
+    work.stop.request_stop();
+    work.key = std::move(candidate);
+    work.result.reset();
+    work.diagnostic.clear();
+    ++work.revision;
+  }
+
+  if (work.pending.valid() && work.pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    try {
+      auto finished = work.pending.get();
+      if (work.pendingRevision == work.revision) work.result = std::move(finished);
+    } catch (const std::exception& error) {
+      if (work.pendingRevision == work.revision) work.diagnostic = error.what();
+    }
+  }
+  if (!work.key || work.pending.valid() || work.result || !work.diagnostic.empty()) return;
+
+  try {
+    work.stop = std::stop_source{};
+    work.pendingRevision = work.revision;
+    work.pending = std::async(std::launch::async,
+        [inputs = *work.key, terrain = profile.terrain, stop = work.stop.get_token()] {
+          return std::make_shared<const util::SurveySectionResult>(util::BuildSurveySection(
+              inputs.cloud, inputs.registration, inputs.deviation, inputs.frame, inputs.section,
+              terrain, inputs.terrainResidualQualified, stop));
+        });
+  } catch (const std::exception& error) {
+    work.diagnostic = error.what();
+  }
+}
+
 util::SiteMapSelection SelectMapLocation(const FederationDocument& document, util::SiteMapPoint en, double tolerance) {
   const auto& layers = document.workspace.site->layers;
   for (size_t index = layers.size(); index-- > 0;) {
@@ -1208,6 +1285,7 @@ struct RendererFrontend::IfcFederationSession {
   std::optional<SiteSectionCacheKey> sectionKey;
   SiteSectionProfile sectionProfile;
   std::optional<ui::IfcSiteSectionProbeUi> sectionProbe;
+  SiteSectionSurveyWork sectionSurvey;
   uint64_t mapPickGeneration{UINT64_MAX};
   std::optional<ui::IfcSiteMapPickUi> mapPick;
   std::optional<util::SiteMapSelection> mapPickSelection;
@@ -1373,6 +1451,7 @@ void RendererFrontend::refreshIfcSiteMapDrapeViews() {
 void RendererFrontend::stopIfcFederation() {
   if (!ifcFederation_) return;
   ifcFederation_->stop.request_stop();
+  ifcFederation_->sectionSurvey.stop.request_stop();
   if (ifcFederation_->pending.valid()) ifcFederation_->pending.wait();
   if (ifcFederation_->mapDescriptor || ifcFederation_->drapeLease)
     subs_.frameSyncManager->waitForAllFrames();
@@ -1426,7 +1505,31 @@ void RendererFrontend::processIfcFederationUi() {
     session.sectionKey = std::move(key);
   };
 
+  const auto currentSurveySection = [&](const ui::IfcSiteSectionLocate& location) {
+    refreshSection();
+    RefreshSiteSectionSurvey(session.active, session.sectionProfile, session.sectionSurvey);
+    if (!session.sectionProfile.display || session.sectionProfile.display->revision != location.revision ||
+        !session.sectionSurvey.result || session.sectionSurvey.revision != location.surveyRevision)
+      throw std::runtime_error("The section or registered survey changed. Use the current survey section.");
+    return session.sectionSurvey.result;
+  };
+
   const auto locateSection = [&](const ui::IfcSiteSectionLocate& location) {
+    if (location.surveySampleIndex) {
+      const auto result = currentSurveySection(location);
+      const auto found = std::ranges::lower_bound(result->observations, *location.surveySampleIndex, {},
+                                                 &util::SurveySectionObservation::sampleIndex);
+      if (found == result->observations.end() || found->sampleIndex != *location.surveySampleIndex)
+        throw std::runtime_error("The selected survey point is outside the current section corridor.");
+      const glm::vec3 world(SitePointTo(found->projectMetres));
+      if (!std::isfinite(world.x) || !std::isfinite(world.y) || !std::isfinite(world.z))
+        throw std::runtime_error("The selected survey point exceeds the viewport coordinate range.");
+      if (subs_.cameraController) {
+        subs_.cameraController->setSelectionPivotOverride({.center = world, .radius = 1.f, .valid = true});
+        subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
+      }
+      return;
+    }
     refreshSection();
     const auto& section = session.sectionProfile;
     const auto& display = section.display;
@@ -1457,7 +1560,7 @@ void RendererFrontend::processIfcFederationUi() {
     const auto ground = SiteSectionGroundHeight(section, probe.stationMetres);
     if (ground) {
       probe.terrainElevationMetres = frame.originMetres[2] + *ground;
-      if (!object) height = *ground;
+      if (!object && location.snapToTerrain) height = *ground;
     }
     if (location.ifcSegment && (!display->terrainHeightQualified ||
                                   !section.qualifiedIfcHeights[*location.ifcSegment])) {
@@ -1664,6 +1767,7 @@ void RendererFrontend::processIfcFederationUi() {
         case Command::AddSiteLayer: session.diagnostic = "Registered site layer."; break;
         case Command::RemoveSiteLayer: session.diagnostic = "Removed site layer reference."; break;
         case Command::ExportTerrainSamples: session.diagnostic = "Exported terrain samples."; break;
+        case Command::ExportSiteSectionObservations: session.diagnostic = "Exported survey section observations."; break;
         case Command::ImportSurvey: session.diagnostic = "Loaded the original XYZ samples. Enter a pose or fit landmarks."; break;
         case Command::OpenSurvey: session.diagnostic = "Opened the registration for the recorded survey and IFC revision."; break;
         case Command::FitSurvey: session.diagnostic = "Applied the fitted rigid survey pose."; break;
@@ -1774,6 +1878,24 @@ void RendererFrontend::processIfcFederationUi() {
         if (!request->siteSectionLocate) throw std::runtime_error("Select a location in the site section.");
         locateSection(*request->siteSectionLocate);
         break;
+      case Command::ExportSiteSectionObservations: {
+        if (!request->siteSectionLocate) throw std::runtime_error("Open a survey section before exporting observations.");
+        const auto result = currentSurveySection(*request->siteSectionLocate);
+        const auto path = util::pathFromUtf8(request->path);
+        session.stop = std::stop_source{};
+        session.preparing = request->command;
+        session.affectedSource.clear();
+        session.pending = std::async(std::launch::async, [document = session.active, result, path,
+            matchedOnly = request->sectionSurveyMatchedOnly, stop = session.stop.get_token()]() mutable {
+          const auto& site = *document.workspace.site;
+          const auto& section = *site.section;
+          const auto& layer = site.layers[SiteLayerPosition(site, section.terrainLayerKey)];
+          util::SaveSurveySectionCsv(path, *result, site.frame, section, layer, document.survey->sourceKey,
+                                    matchedOnly, stop);
+          return PreparedFederation{.document = std::move(document), .replaceGeometry = false};
+        });
+        break;
+      }
       case Command::LocateSiteMap:
         if (!request->siteMapLocate) throw std::runtime_error("Select a location in the site map.");
         locateMap(*request->siteMapLocate);
@@ -1904,6 +2026,12 @@ void RendererFrontend::processIfcFederationUi() {
   refreshSection();
   state.siteSectionProfile = session.sectionProfile.display;
   state.siteSectionProbe = session.sectionProbe;
+  RefreshSiteSectionSurvey(session.active, session.sectionProfile, session.sectionSurvey);
+  state.siteSectionSurvey = session.sectionSurvey.result;
+  state.siteSectionSurveyRevision = session.sectionSurvey.revision;
+  state.siteSectionSurveyBusy = session.sectionSurvey.key && !session.sectionSurvey.result &&
+      session.sectionSurvey.pending.valid();
+  state.siteSectionSurveyDiagnostic = session.sectionSurvey.diagnostic;
   if (state.site) {
     auto& map = state.siteMap;
     map.textureId = reinterpret_cast<uint64_t>(session.mapDescriptor);

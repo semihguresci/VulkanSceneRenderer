@@ -3171,6 +3171,11 @@ add_custom_test(survey_deviation_tests
     VulkanSceneRenderer_survey)
 set_tests_properties(survey_deviation_tests PROPERTIES LABELS "cpu;bim")
 
+add_custom_test(survey_section_tests
+    ${TESTS_DIR}/utility/survey_section_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_survey)
+set_tests_properties(survey_section_tests PROPERTIES LABELS "cpu;bim")
+
 add_custom_test(ifc_federation_tests
     ${TEST_GEOMETRY_DIR}/ifc_federation_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_geometry

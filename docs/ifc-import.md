@@ -166,6 +166,40 @@ panel or changing viewport detail leaves the measured values in metres.
 Open the ready-to-use 500 m terrain crop and IFC section in the
 [offline Belval example](belval-site-section.md).
 
+### Inspect survey observations in a site section
+
+Register an XYZ survey against a placed IFC source, then open **IFC Sources →
+Site frame → Site section**. Under **Section line**, set **Corridor half-width
+(m)** and apply the line. The default accepts points within 0.5 m on either
+side. The corridor includes both A–B endpoints and both side boundaries.
+Station runs from A toward B. Positive lateral offset lies to the left when
+looking toward B. Save the IFC workspace to keep the corridor with its line.
+
+**Section layers** controls terrain, IFC intersections, measured points, and
+IFC deviation evidence. The survey strip shows which station bins contain
+accepted measurements. Empty bins remain unobserved, and gaps in the terrain
+are marked separately. The chart previews up to 8,192 measured points and
+independently previews up to 8,192 IFC matches. Pick a plotted point or enter
+its original sample index to inspect its raw XYZ, station, elevation, and
+lateral offset. The selected observation has a viewport marker. **Frame
+measured sample** centres the 3D view on its original registered position.
+
+The signed survey-minus-terrain residual uses the terrain at the point's
+projected station on the section centreline. It is available when the survey
+target and terrain share the site's verified vertical reference and that
+station has valid terrain. The IFC deviation is an unsigned 3D distance
+from the measured position to the matched design surface. Run **Analyze
+deviations** in Survey Registration to add matches and ambiguous candidates.
+
+In **Export section survey**, save a CSV with all observations in the current
+corridor. When only the IFC deviation layer is enabled, the export includes
+observations with at least one IFC candidate. The first record has type
+`metadata` and carries JSON with the section, coordinate conventions,
+registration, source fingerprints, terrain crop, and comparison settings.
+Records of type `observation` contain the original sample and projected
+coordinates, the two independent residual fields, and available IFC matches.
+Rows with no qualified terrain at their station leave terrain fields empty.
+
 ### Register measured survey points
 
 Open **View → Survey Registration** and choose the placed IFC model as

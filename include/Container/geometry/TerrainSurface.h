@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Container/geometry/GeometryLod.h"
+#include "Container/geometry/TerrainSection.h"
 
 #include <array>
 #include <cstddef>
@@ -39,11 +40,6 @@ struct TerrainSurfaceHit {
   glm::dvec3 projectPosition;
   double easting{}, northing{}, elevation{};
   double rayParameter{};
-};
-
-struct TerrainSectionSegment {
-  double fromStationMetres{}, toStationMetres{};
-  double fromProjectHeightMetres{}, toProjectHeightMetres{};
 };
 
 // The supplied affine maps raw (easting, northing, elevation) to rebased

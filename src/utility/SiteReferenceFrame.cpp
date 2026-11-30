@@ -307,6 +307,8 @@ void ValidateSiteWorkspace(const SiteWorkspace& workspace) {
     }
   }
   if (const auto& section = workspace.section) {
+    if (!std::isfinite(section->surveyHalfWidthMetres) || section->surveyHalfWidthMetres < 0.0)
+      Invalid("a site section survey corridor needs a finite, non-negative half-width");
     const auto layer = layers.find(section->terrainLayerKey);
     if (layer == layers.end() || !layer->second->terrain)
       Invalid("a site section needs a registered terrain crop");

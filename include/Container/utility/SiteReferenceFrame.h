@@ -110,10 +110,13 @@ struct SiteCheckPoint {
   bool operator==(const SiteCheckPoint&) const = default;
 };
 
+inline constexpr double kDefaultSurveySectionHalfWidthMetres = 0.5;
+
 struct SiteSection {
   std::string terrainLayerKey;
   // Easting and northing in site metres, in order from station zero.
   std::array<double, 2> startEastNorthMetres{}, endEastNorthMetres{};
+  double surveyHalfWidthMetres{kDefaultSurveySectionHalfWidthMetres};
   bool operator==(const SiteSection&) const = default;
 };
 

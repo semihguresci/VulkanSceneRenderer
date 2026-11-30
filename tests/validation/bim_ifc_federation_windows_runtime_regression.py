@@ -3,7 +3,7 @@
 The private renderer probe uses normal IFC Sources requests and viewport picking.
 The run verifies scoped IFC selection, transactional reload, persisted site
 coordinates and control checks, terrain crops, an entrance section, linked
-offline site-map picks, and measured survey registration with Vulkan validation.
+offline site-map picks, and measured survey registration and sections with Vulkan validation.
 """
 
 import argparse
@@ -95,6 +95,7 @@ REQUEST = r'''
           if (action == "export-terrain") return Command::ExportTerrainSamples;
           if (action == "set-site-section") return Command::SetSiteSection;
           if (action == "locate-site-section") return Command::LocateSiteSection;
+          if (action == "export-site-section-survey") return Command::ExportSiteSectionObservations;
           if (action == "set-site-map-layer") return Command::SetSiteMapLayer;
           if (action == "move-site-map-layer") return Command::MoveSiteMapLayer;
           if (action == "locate-site-map") return Command::LocateSiteMap;
@@ -182,13 +183,20 @@ REQUEST = r'''
           if (!section.is_null()) request->siteSection = util::SiteSection{
               .terrainLayerKey = section.at("terrainLayerKey").get<std::string>(),
               .startEastNorthMetres = section.at("startEastNorthMetres").get<std::array<double, 2>>(),
-              .endEastNorthMetres = section.at("endEastNorthMetres").get<std::array<double, 2>>()};
-        } else if (request->command == Command::LocateSiteSection) {
+              .endEastNorthMetres = section.at("endEastNorthMetres").get<std::array<double, 2>>(),
+              .surveyHalfWidthMetres = section.value("surveyHalfWidthMetres", util::kDefaultSurveySectionHalfWidthMetres)};
+        } else if (request->command == Command::LocateSiteSection ||
+                   request->command == Command::ExportSiteSectionObservations) {
           request->siteSectionLocate = ui::IfcSiteSectionLocate{
               .revision = data.at("revision").get<uint64_t>(),
-              .stationMetres = data.at("stationMetres").get<double>(),
-              .elevationMetres = data.at("elevationMetres").get<double>(),
-              .ifcSegment = data.contains("ifcSegment") ? std::optional{data.at("ifcSegment").get<size_t>()} : std::nullopt};
+              .stationMetres = data.value("stationMetres", 0.0),
+              .elevationMetres = data.value("elevationMetres", 0.0),
+              .ifcSegment = data.contains("ifcSegment") ? std::optional{data.at("ifcSegment").get<size_t>()} : std::nullopt,
+              .surveySampleIndex = data.contains("surveySampleIndex") ?
+                  std::optional{data.at("surveySampleIndex").get<uint32_t>()} : std::nullopt,
+              .surveyRevision = data.value("surveyRevision", uint64_t{}),
+              .snapToTerrain = data.value("snapToTerrain", true)};
+          request->sectionSurveyMatchedOnly = data.value("matchedOnly", false);
         } else if (request->command == Command::SetSiteMapLayer) {
           request->siteMapLayer = mapSettings(data.at("siteMapLayer"));
         } else if (request->command == Command::MoveSiteMapLayer) {
@@ -349,6 +357,8 @@ OBSERVATION = r'''
       if (const auto& section = state.site->section) {
         site["section"] = {{"terrainLayerKey", section->terrainLayerKey},
             {"startEastNorthMetres", section->startEastNorthMetres}, {"endEastNorthMetres", section->endEastNorthMetres}};
+        if (section->surveyHalfWidthMetres != util::kDefaultSurveySectionHalfWidthMetres)
+          site["section"]["surveyHalfWidthMetres"] = section->surveyHalfWidthMetres;
       }
       for (const auto& residual : state.siteCheckResiduals) {
         if (!residual) {
@@ -405,6 +415,32 @@ OBSERVATION = r'''
           {"terrainElevationMetres", observed->terrainElevationMetres ? Json(*observed->terrainElevationMetres) : Json(nullptr)},
           {"clearanceMetres", observed->clearanceMetres ? Json(*observed->clearanceMetres) : Json(nullptr)},
           {"verticalDiagnostic", observed->verticalDiagnostic}};
+    }
+    Json sectionSurvey{{"revision", state.siteSectionSurveyRevision}, {"busy", state.siteSectionSurveyBusy},
+        {"diagnostic", state.siteSectionSurveyDiagnostic}, {"result", nullptr}};
+    if (const auto& result = state.siteSectionSurvey) {
+      Json observations = Json::array();
+      for (const auto& row : result->observations | std::views::take(64)) {
+        Json match = nullptr;
+        if (result->deviation) {
+          const auto& evidence = result->deviation->samples.at(row.sampleIndex);
+          if (evidence.match) {
+            const auto& occurrence = result->deviation->elements.at(evidence.match->occurrenceIndex).occurrence;
+            match = {{"id", occurrence.id}, {"globalId", occurrence.globalId}, {"name", occurrence.name},
+                     {"distanceMetres", evidence.match->distanceMetres}, {"ambiguous", evidence.competingMatch.has_value()}};
+          }
+        }
+        observations.push_back({{"sampleIndex", row.sampleIndex}, {"originalXyz", result->cloud->samples[row.sampleIndex].xyz},
+            {"projectMetres", row.projectMetres}, {"stationMetres", row.stationMetres}, {"elevationMetres", row.elevationMetres},
+            {"lateralOffsetMetres", row.lateralOffsetMetres}, {"ifcMatch", match},
+            {"terrainElevationMetres", row.terrainElevationMetres ? Json(*row.terrainElevationMetres) : Json(nullptr)},
+            {"terrainResidualMetres", row.terrainResidualMetres ? Json(*row.terrainResidualMetres) : Json(nullptr)}});
+      }
+      sectionSurvey["result"] = {{"count", result->observations.size()}, {"plotCount", result->plotObservationIndices.size()},
+          {"deviationPlotCount", result->plotDeviationObservationIndices.size()},
+          {"halfWidthMetres", result->halfWidthMetres}, {"terrainResidualQualified", result->terrainResidualQualified},
+          {"stationCounts", result->stationCounts}, {"observations", std::move(observations)},
+          {"hasDeviation", static_cast<bool>(result->deviation)}};
     }
     const auto& map = state.siteMap;
     Json mapLayers = Json::array(), mapPick = nullptr;
@@ -516,7 +552,7 @@ OBSERVATION = r'''
         {"site", site}, {"siteResiduals", residuals}, {"siteLayerDiagnostics", state.siteLayerDiagnostics},
         {"terrainLayers", terrainLayers}, {"terrainObjects", terrainObjects},
         {"terrainSelected", terrainSelected}, {"terrainPick", terrainPick},
-        {"siteSectionProfile", sectionProfile}, {"siteSectionProbe", sectionProbe},
+        {"siteSectionProfile", sectionProfile}, {"siteSectionProbe", sectionProbe}, {"siteSectionSurvey", sectionSurvey},
         {"survey", surveyStatus}, {"surveyObjects", surveyObjects},
         {"siteMap", {{"textureId", map.textureId}, {"diagnostic", map.diagnostic}, {"layers", mapLayers}, {"pick", mapPick},
                      {"boundsMetres", map.boundsMetres ? Json(*map.boundsMetres) : Json(nullptr)},
@@ -544,7 +580,7 @@ def build_probe(build, work):
     code = ('#include "Container/renderer/core/RendererBuildMetadata.h"\n'
             '#include "Container/renderer/core/IfcTerrainLayer.h"\n'
             '#include "Container/renderer/scene/CameraController.h"\n'
-            '#include <fstream>\n#include <unordered_map>\n#include <GLFW/glfw3.h>\n' + code)
+            '#include <fstream>\n#include <ranges>\n#include <unordered_map>\n#include <GLFW/glfw3.h>\n' + code)
     target = 'src/CMakeFiles/VulkanSceneRenderer_renderer.dir/renderer/core/' + unit.name + '.obj'
     return link_probe(ninja, build, work, [compile_copy(ninja, build, work, unit, code, target)])
 
@@ -1314,6 +1350,179 @@ def exercise_site_section(probe, work, expected_revision):
           'stable resize/LOD measurements, reversed and moved saved line, and unqualified clearance suppression.', flush=True)
 
 
+def exercise_section_survey(probe, work, expected_revision):
+    work.mkdir(parents=True)
+    fixture = FIXTURES / 'site-section-entrance-millimetres.ifc'
+    ground = work / 'entrance-ground.tif'
+    copyfile(TERRAIN_FIXTURES / 'ramp-cross-tile.tif', ground)
+    measured = work / 'measured-section.xyz'
+    registration = work / 'measured-section.vsrsurvey'
+    workspace = work / 'survey-section.vsrfederation'
+    report = work / 'section-observations.csv'
+    matched_report = work / 'section-matched-only.csv'
+    settings = editor_settings(work)
+    frame = {**SITE_FRAME, 'verticalReference': 'EPSG:5783'}
+    z = 15.5
+    half_width = 0.75
+
+    def y_at(x, residual):
+        return ramp_elevation(x, z) - 25.0 + residual
+
+    # These project-space XYZ are independent of the editor's interpolation.
+    rows = [(SECTION_WEST, y_at(SECTION_WEST, 0.30), z - half_width),
+            (SECTION_EAST, y_at(SECTION_EAST, -0.22), z + half_width),
+            (THRESHOLD_X, THRESHOLD_ELEVATION - 25.0 + 0.020, z - 0.05),
+            (32.0, 10.0, z),
+            (38.0, 11.0, z + half_width + 0.0001),
+            (SECTION_WEST - 0.0001, 9.5, z),
+            (SECTION_EAST + 0.0001, 11.0, z)]
+    measured.write_text(''.join(' '.join(format(value, '.17g') for value in row) + '\n' for row in rows), encoding='ascii')
+    pose = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, *rows[0], 1]
+
+    def projected(editor, name, updated_from=None, has_deviation=None):
+        def accepts(state):
+            snapshot = state['siteSectionSurvey']
+            result = snapshot['result']
+            if snapshot['diagnostic']:
+                raise AssertionError(snapshot)
+            return (result is not None and (updated_from is None or snapshot['revision'] != updated_from) and
+                    (has_deviation is None or result['hasDeviation'] == has_deviation))
+        current = editor.state(name, accepts)
+        snapshot = current['siteSectionSurvey']
+        return current, snapshot['result']
+
+    with running_editor(probe, work / 'editor-create', settings, expected_revision) as editor:
+        added = wait_operation(editor, 'add', path=str(fixture), name='Entrance IFC')
+        source_key = source(added, 'Entrance IFC')['key']
+        loaded = wait_operation(editor, 'add-site-layer', name='Surveyed entrance ground', path=str(ground),
+                                horizontalReference='', verticalReference='', axisOrder='ENH', metresPerUnit=1,
+                                terrain={'role': 'ground', 'window': [12, 4, 16, 12]})
+        layer_key = loaded['site']['layers'][0]['key']
+        corridor = {**section_line(layer_key, z), 'surveyHalfWidthMetres': half_width}
+        wait_operation(editor, 'set-site-section', section=corridor)
+        imported = wait_operation(editor, 'import-survey', path=str(measured), sourceKey=source_key,
+                                  surveyProfile={'axes': 'xyz-y-up', 'metresPerUnit': 1.0})
+        assert imported['siteSectionSurvey']['result'] is None, imported
+        wait_operation(editor, 'set-survey-pose', surveyTransform=pose)
+        original_state, original = projected(editor, 'known registered section observations', has_deviation=False)
+        assert original['count'] == original['plotCount'] == 4 and original['halfWidthMetres'] == half_width, original
+        assert original['terrainResidualQualified'] and all(not row['ifcMatch'] for row in original['observations']), original
+        assert [row['sampleIndex'] for row in original['observations']] == [0, 1, 2, 3], original
+        assert sum(original['stationCounts']) == 4 and original['stationCounts'][40] == 0, original['stationCounts']
+        assert original['stationCounts'][0] == original['stationCounts'][-1] == 1, original['stationCounts']
+        for index, station, lateral in ((0, 0, half_width), (1, 16, -half_width), (2, 12, 0.05), (3, 5, 0)):
+            observation = original['observations'][index]
+            point(observation['projectMetres'], rows[index], 1e-10)
+            assert observation['originalXyz'] == list(rows[index]), observation
+            close_number(observation['stationMetres'], station)
+            close_number(observation['lateralOffsetMetres'], lateral)
+            close_number(observation['elevationMetres'], rows[index][1] + 25.0)
+        for index, residual in ((0, 0.30), (1, -0.22), (2, 0.2075)):
+            close_number(original['observations'][index]['terrainResidualMetres'], residual)
+        gap = original['observations'][3]
+        assert gap['terrainElevationMetres'] is None and gap['terrainResidualMetres'] is None, gap
+
+        wait_operation(editor, 'analyze-survey-deviation', sourceKey=source_key, deviationDisplay='original',
+                       deviationSettings={'toleranceMetres': 0.01, 'coverageRadiusMetres': 0.10,
+                                          'searchRadiusMetres': 0.25, 'ambiguityMetres': 0.002})
+        ready, enriched = projected(editor, 'IFC matches in survey section', has_deviation=True)
+        witness = enriched['observations'][2]
+        assert enriched['deviationPlotCount'] == 1, enriched
+        assert witness['ifcMatch']['globalId'] == THRESHOLD_GUID and not witness['ifcMatch']['ambiguous'], witness
+        close_number(witness['ifcMatch']['distanceMetres'], 0.02, 2e-6)
+        close_number(witness['terrainResidualMetres'], 0.2075)
+        revision = {'revision': ready['siteSectionProfile']['revision'], 'surveyRevision': ready['siteSectionSurvey']['revision']}
+        framed = editor.command('locate-site-section', surveySampleIndex=2, **revision)
+        assert not framed['failed'], framed
+        outside = editor.command('locate-site-section', surveySampleIndex=4, **revision)
+        assert outside['failed'] and 'outside the current section corridor' in outside['diagnostic'], outside
+
+        exported = wait_operation(editor, 'export-site-section-survey', path=str(report), **revision)
+        export_revision = {'revision': exported['siteSectionProfile']['revision'],
+                           'surveyRevision': exported['siteSectionSurvey']['revision']}
+        wait_operation(editor, 'export-site-section-survey', path=str(matched_report), matchedOnly=True, **export_revision)
+
+        def read_csv(path):
+            with path.open(encoding='utf-8', newline='') as source_file:
+                metadata, *observations = csv.DictReader(source_file)
+            assert metadata['record_type'] == 'metadata', metadata
+            assert all(row['record_type'] == 'observation' for row in observations), observations
+            return json.loads(metadata['metadata_json']), observations
+
+        metadata, observations = read_csv(report)
+        assert metadata['format'] == 'VulkanSceneRendererSurveySection' and metadata['version'] == 1, metadata
+        assert metadata['section']['surveyHalfWidthMetres'] == half_width, metadata
+        assert metadata['section']['startEastNorthMetres'] == corridor['startEastNorthMetres'], metadata
+        assert metadata['section']['endEastNorthMetres'] == corridor['endEastNorthMetres'], metadata
+        assert metadata['terrain']['residualQualified'] and metadata['siteFrame'] == frame, metadata
+        assert metadata['ifcAnalysisSettings']['searchRadiusMetres'] == 0.25, metadata
+        assert [int(row['sample_index']) for row in observations] == [0, 1, 2, 3], observations
+        matched_metadata, matched = read_csv(matched_report)
+        assert matched_metadata['selection'] == 'corridor-with-ifc-candidate', matched_metadata
+        assert [int(row['sample_index']) for row in matched] == [2], matched
+        evidence = observations[2]
+        assert evidence['ifc_global_id'] == THRESHOLD_GUID and evidence['ifc_match_status'] == 'unique', evidence
+        close_number(float(evidence['station_m']), 12.0)
+        close_number(float(evidence['survey_minus_terrain_m']), 0.2075)
+        close_number(float(evidence['ifc_unsigned_distance_m']), 0.020, 2e-6)
+        assert not observations[3]['survey_minus_terrain_m'] and not observations[3]['ifc_unsigned_distance_m'], observations[3]
+        assert metadata['registration']['surveyFingerprint'] == fingerprint(measured), metadata
+        assert metadata['registration']['target']['fingerprint'] == fingerprint(fixture), metadata
+
+        wait_operation(editor, 'save-survey', path=str(registration))
+        wait_operation(editor, 'save', path=str(workspace))
+        saved = json.loads(workspace.read_bytes())
+        assert saved['site']['section'] == corridor, saved
+
+        hidden = wait_operation(editor, 'survey-visibility', visible=False)
+        assert hidden['siteSectionSurvey']['revision'] == revision['surveyRevision'], hidden
+        assert hidden['siteSectionSurvey']['result'] == enriched, hidden
+
+        relocated_ifc = work / 'relocated-entrance.ifc'
+        copyfile(fixture, relocated_ifc)
+        wait_operation(editor, 'reload', sourceKey=source_key, path=str(relocated_ifc))
+        relinked, relink_result = projected(editor, 'relocated identical IFC keeps the survey binding',
+                                           revision['surveyRevision'], True)
+        assert relink_result == enriched, relink_result
+        relink_report = work / 'section-relinked.csv'
+        wait_operation(editor, 'export-site-section-survey', path=str(relink_report),
+                       revision=relinked['siteSectionProfile']['revision'],
+                       surveyRevision=relinked['siteSectionSurvey']['revision'])
+        reloc_metadata, reloc_rows = read_csv(relink_report)
+        assert (work / reloc_metadata['registration']['target']['ifcPath']).resolve() == relocated_ifc, reloc_metadata
+        assert reloc_metadata['registration']['target']['fingerprint'] == fingerprint(fixture), reloc_metadata
+        assert reloc_rows == observations, reloc_rows
+
+        reverse = {**section_line(layer_key, z, reverse=True), 'surveyHalfWidthMetres': half_width}
+        wait_operation(editor, 'set-site-section', section=reverse)
+        reversed_state, reversed_rows = projected(editor, 'reversed survey section',
+                                                  relinked['siteSectionSurvey']['revision'], True)
+        reversed_witness = reversed_rows['observations'][2]
+        close_number(reversed_witness['stationMetres'], 4.0)
+        close_number(reversed_witness['lateralOffsetMetres'], -0.05)
+        close_number(reversed_witness['terrainResidualMetres'], 0.2075)
+        rejected = editor.command('locate-site-section', surveySampleIndex=2, **revision)
+        assert rejected['failed'] and 'changed' in rejected['diagnostic'], rejected
+
+        wait_operation(editor, 'set-site-frame', **{**frame, 'verticalReference': ''})
+        _, unresolved = projected(editor, 'unqualified terrain residual suppression',
+                                  reversed_state['siteSectionSurvey']['revision'], True)
+        assert not unresolved['terrainResidualQualified'] and unresolved['observations'][2]['ifcMatch'], unresolved
+        assert all(row['terrainResidualMetres'] is None for row in unresolved['observations']), unresolved
+        assert original_state['siteSectionSurvey']['revision'] != revision['surveyRevision']
+
+    with running_editor(probe, work / 'editor-reopen', settings, expected_revision) as editor:
+        reopened = wait_operation(editor, 'open', path=str(workspace))
+        assert reopened['site']['section'] == corridor and reopened['siteSectionSurvey']['result'] is None, reopened
+        wait_operation(editor, 'open-survey', path=str(registration), sourceKey=source_key)
+        _, restored = projected(editor, 'saved corridor and exact survey pose reopened', has_deviation=False)
+        assert restored == original, restored
+
+    print('Survey section replay verified both closed corridor edges and endpoints, rejected nearby outside points, '
+          'an unobserved station bin and a separate terrain NoData gap, 20 mm IFC distance and 207.5 mm terrain residual, '
+          'qualified datum handling, reversal, 3D framing, CSV provenance and saved corridor reopen.', flush=True)
+
+
 def wait_site_map_preview(editor, state):
     if not state['siteMap']['textureId'] and not state['siteMap']['diagnostic']:
         state = editor.state('site map preview texture', lambda sample:
@@ -1941,6 +2150,7 @@ def main():
     workflow.add_argument('--site-only', action='store_true', help='Run only the site reference frame replay')
     workflow.add_argument('--terrain-only', action='store_true', help='Run only the terrain crop replay')
     workflow.add_argument('--section-only', action='store_true', help='Run only the shared entrance section replay')
+    workflow.add_argument('--survey-section-only', action='store_true', help='Run only registered observations in site sections')
     workflow.add_argument('--site-map-only', action='store_true', help='Run only the linked offline site map replay')
     workflow.add_argument('--survey-only', action='store_true', help='Run only the measured survey registration replay')
     workflow.add_argument('--survey-deviation-only', action='store_true', help='Run only scan-to-IFC deviation evidence')
@@ -1953,6 +2163,9 @@ def main():
     print(f'Evidence {work}', flush=True)
     executable = args.probe_exe or build_probe(args.build_dir.resolve(strict=True), work)
     executable = executable.resolve(strict=True)
+    if args.survey_section_only:
+        exercise_section_survey(executable, work / 'section-survey', args.expected_revision)
+        return
     if args.survey_deviation_only:
         exercise_survey_deviation(executable, work / 'survey-deviation', args.expected_revision)
         return
@@ -1969,6 +2182,7 @@ def main():
         exercise_terrain(executable, work / 'terrain', args.expected_revision, args.large_terrain)
     if not (args.site_only or args.terrain_only or args.site_map_only):
         exercise_site_section(executable, work / 'section', args.expected_revision)
+        exercise_section_survey(executable, work / 'section-survey', args.expected_revision)
     if not (args.site_only or args.terrain_only or args.section_only):
         exercise_site_map(executable, work / 'site-map', args.expected_revision)
 

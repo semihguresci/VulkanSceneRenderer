@@ -438,6 +438,16 @@ python tests/validation/bim_ifc_federation_windows_runtime_regression.py `
   --build-dir out/build/windows-release --output-dir out/survey-deviation --survey-deviation-only
 ```
 
+The survey section replay checks both corridor boundaries and endpoints, a
+sample in a terrain NoData gap, and a station bin without survey evidence.
+It verifies a 20 mm unsigned IFC deviation alongside a separate 207.5 mm
+qualified terrain residual, then reopens the saved corridor and survey pose.
+
+```powershell
+python tests/validation/bim_ifc_federation_windows_runtime_regression.py `
+  --build-dir out/build/windows-release --output-dir out/survey-section --survey-section-only
+```
+
 Run `geotiff_elevation_tests` and `terrain_surface_tests` to check tile reads,
 sample-centre georeferencing, validity masks, and shared mesh boundaries.
 The fixture generator can also make a larger raster locally.

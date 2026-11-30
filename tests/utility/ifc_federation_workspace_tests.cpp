@@ -231,6 +231,22 @@ TEST_F(IfcFederationWorkspaceTests, ReopensTerrainCropWithIndependentElevationUn
       .startEastNorthMetres = {450029, 5409989}, .endEastNorthMetres = {450041, 5409985}};
   SaveIfcFederationWorkspace(manifest_, captured);
   EXPECT_NE(ReadText(manifest_).find("\"version\": 4"), std::string::npos);
+  EXPECT_EQ(ReadText(manifest_).find("surveyHalfWidthMetres"), std::string::npos);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+
+  captured.site->section->surveyHalfWidthMetres = 1.25;
+  SaveIfcFederationWorkspace(manifest_, captured);
+  const auto withCorridor = ReadText(manifest_);
+  constexpr std::string_view corridor = "\"surveyHalfWidthMetres\": 1.25";
+  ASSERT_NE(withCorridor.find(corridor), std::string::npos);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+  auto malformedCorridor = withCorridor;
+  malformedCorridor.replace(malformedCorridor.find(corridor), corridor.size(), "\"surveyHalfWidthMetres\": true");
+  writeFileAtomically(manifest_, malformedCorridor);
+  EXPECT_THROW((void)LoadIfcFederationWorkspace(manifest_), std::invalid_argument);
+
+  captured.site->section->surveyHalfWidthMetres = 0.0;
+  SaveIfcFederationWorkspace(manifest_, captured);
   EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
 
   auto invalid = captured;
@@ -239,6 +255,12 @@ TEST_F(IfcFederationWorkspaceTests, ReopensTerrainCropWithIndependentElevationUn
   invalid = captured;
   invalid.site->section->endEastNorthMetres = invalid.site->section->startEastNorthMetres;
   EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
+  invalid = captured;
+  for (const double halfWidth : {-0.001, std::numeric_limits<double>::infinity(),
+                                 std::numeric_limits<double>::quiet_NaN()}) {
+    invalid.site->section->surveyHalfWidthMetres = halfWidth;
+    EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
+  }
   EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
 }
 

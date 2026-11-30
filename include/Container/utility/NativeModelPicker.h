@@ -62,6 +62,9 @@ PickNativeSurveyRegistrationPath(GLFWwindow* owner, NativeSurveyRegistrationPick
 [[nodiscard]] std::optional<std::filesystem::path>
 PickNativeSurveyDeviationReportPath(GLFWwindow* owner);
 
+[[nodiscard]] std::optional<std::filesystem::path>
+PickNativeSurveySectionCsvPath(GLFWwindow* owner);
+
 // Checks the extension against the loader capabilities of the current build.
 [[nodiscard]] bool IsSupportedModelFile(const std::filesystem::path& path);
 
