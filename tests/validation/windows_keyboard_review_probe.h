@@ -114,6 +114,14 @@ class Playback {
       }
       if (diagnosticsTimingGuiFrame == context->FrameCount)
         result["diagnosticsTiming"] = diagnosticsTiming;
+      if (diagnosticsSectionFrame == context->FrameCount)
+        result["diagnosticsSection"] = diagnosticsSection;
+      if (diagnosticsWindowDetailsFrame == context->FrameCount) {
+        int framebufferWidth = 0, framebufferHeight = 0;
+        glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
+        result["nativeFramebufferSize"] = {framebufferWidth, framebufferHeight};
+        result["diagnosticsWindowDetails"] = diagnosticsWindowDetails;
+      }
       if (nativeWidgetsFrame == context->FrameCount) {
         const auto *viewport = ImGui::GetMainViewport();
         result["editorWorkRect"] = {viewport->WorkPos.x, viewport->WorkPos.y, viewport->WorkSize.x, viewport->WorkSize.y};

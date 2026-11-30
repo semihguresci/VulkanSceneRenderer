@@ -137,6 +137,37 @@ TEST(RendererTelemetryTests, MatchesRetiredGraphicsDataToSubmittedFrames) {
   EXPECT_EQ(history[1].concurrencyReason, "vendor upscaler");
 }
 
+TEST(RendererTelemetryTests, ReportsTheLatestRetiredGraphicsFrameSeparately) {
+  RendererTelemetry telemetry{4};
+  recordFrame(telemetry, 5u, 14.0f);
+  EXPECT_FALSE(telemetry.view().latestRetiredGraphics());
+
+  telemetry.beginFrame(6u, 0u, 2u, false, "per-frame resources");
+  telemetry.setGraphicsFramesInFlight(0u);
+  telemetry.recordSubmittedGraphicsTiming({5u, 2u, 1u, std::nullopt, 0.0f});
+  telemetry.endFrame();
+
+  const auto view = telemetry.view();
+  ASSERT_TRUE(view.latest.valid);
+  EXPECT_EQ(view.latest.frameIndex, 6u);
+  EXPECT_EQ(view.latest.graphicsFramesInFlight, 0u);
+  EXPECT_FALSE(view.latest.submittedGraphicsTiming);
+  const auto retired = view.latestRetiredGraphics();
+  ASSERT_TRUE(retired);
+  EXPECT_EQ(retired->frameIndex, 5u);
+  EXPECT_EQ(retired->resultLatencyFrames, 1u);
+  EXPECT_EQ(retired->gpuGraphicsMs, 0.0f);
+  EXPECT_FALSE(retired->gpuPassSumMs);
+
+  telemetry.recordSubmittedGraphicsTiming({6u, 3u, 1u, 5.0f, std::nullopt});
+  const auto newer = telemetry.view().latestRetiredGraphics();
+  ASSERT_TRUE(newer);
+  EXPECT_EQ(newer->frameIndex, 6u);
+  EXPECT_EQ(newer->gpuPassSumMs, 5.0f);
+  EXPECT_FALSE(newer->gpuGraphicsMs);
+  EXPECT_EQ(view.latestRetiredGraphics()->frameIndex, 5u);
+}
+
 TEST(RendererTelemetryTests, AttachesPassCpuAndKnownGpuTimings) {
   RendererTelemetry telemetry{8};
   RenderGraph graph;

@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 
 from keyboard_review_windows_runtime_regression import Editor, build_probe, replace_once
 
@@ -20,10 +21,16 @@ def observe_navigation_widgets(source):
     source = replace_once(source, frame, '  keyboard_review_test::ApplyReplayMousePosition();\n' + frame)
     widgets = {
         'ImGui::BeginMenu("View")': '"View menu"',
+        'ImGui::Button(section.label)': '"Section tab: " + std::string(section.label)',
         'ImGui::BeginCombo("##DiagnosticsSection", current->label)': '"Section picker"',
         'ImGui::Selectable(section.label, selected)': '"Section option: " + std::string(section.label)',
-        'ImGui::Button("Report##DiagnosticReport")': '"Report"',
+        'ImGui::Button("Actions##DiagnosticActions")': '"Actions"',
         'ImGui::MenuItem("Copy frame report")': '"Copy frame report"',
+        'ImGui::MenuItem("Save diagnostics report…")': '"Save diagnostics report"',
+        'ImGui::MenuItem("Float panel")': '"Float panel"',
+        'ImGui::MenuItem("Dock panel", nullptr, false, canDock)': '"Dock panel"',
+        'ImGui::MenuItem(restore ? "Restore panel" : "Expand panel")': 'restore ? "Restore panel" : "Expand panel"',
+        'ImGui::SmallButton("Window details")': '"Window details"',
         'ImGui::MenuItem("Float Renderer Diagnostics")': '"Float Renderer Diagnostics"',
         'ImGui::MenuItem("Dock Renderer Diagnostics")': '"Dock Renderer Diagnostics"',
         'ImGui::MenuItem("Expand Renderer Diagnostics")': '"Expand Renderer Diagnostics"',
@@ -37,6 +44,11 @@ def observe_navigation_widgets(source):
     }
     for expression, name in widgets.items():
         source = replace_once(source, expression, f'keyboard_review_test::ObserveNativeWidget({name}, {expression})')
+    section = '    const auto section = std::ranges::find(sections, rendererDiagnosticsTab_, &Section::id);\n'
+    source = replace_once(source, section, section + '    keyboard_review_test::ObserveDiagnosticsSection(section->label);\n')
+    window = ('void GuiManager::drawRendererDiagnosticsWindow() {\n'
+              '  const auto window = ReadDiagnosticWindowContext(rendererTelemetry_.latest);\n')
+    source = replace_once(source, window, window + '  keyboard_review_test::ObserveDiagnosticsWindow(window);\n')
     search = 'ImGui::InputTextWithHint("##PassSearch", "Search passes", &rendererDiagnosticsPassSearch_));\n'
     source = replace_once(source, search, search + '  keyboard_review_test::ObservePassSearch(rendererDiagnosticsPassSearch_);\n')
     detail = '    ImGui::TextWrapped("%s", selected->name.c_str());\n'
@@ -58,14 +70,45 @@ def exercise(editor, expected_revision):
         click('View menu')
         click(f'{label} Renderer Diagnostics')
 
+    def panel_action(label):
+        click('Actions')
+        click(f'{label} panel')
+
+    def choose_section(label):
+        current = editor.command('wait', frames=2)
+        if 'Section picker' in current.get('nativeWidgets', {}):
+            click('Section picker')
+            click(f'Section option: {label}')
+        else:
+            click(f'Section tab: {label}')
+        return editor.observe(f'{label} section', lambda state: state if state.get('diagnosticsSection') == label else None)
+
+    def window_details():
+        def extent(value):
+            return list(map(int, re.findall(r'\d+', value)))
+
+        def matches(state):
+            context = state.get('diagnosticsWindowDetails')
+            if state.get('diagnosticsSection') != 'Window' or not context:
+                return None
+            if (extent(context['client']) != state['nativeClientSize'] or
+                extent(context['framebuffer']) != state['nativeFramebufferSize'] or
+                extent(context['backBuffer']) != state['nativeFramebufferSize']):
+                return None
+            return state
+
+        state = editor.observe('live Window details and completed back buffer', matches)
+        assert state['diagnosticsWindowDetails']['uiScale'] == f"{state['styleScale'] * 100:.0f}%", state
+        return state
+
     def geometry(state):
         return [*state['diagnosticsPosition'], *state['diagnosticsSize']]
 
     def same_bounds(a, b):
         return all(abs(x - y) <= 1 for x, y in zip(a, b, strict=True))
 
-    def float_panel(controls):
-        view_action('Float')
+    def float_panel(controls, action=view_action):
+        action('Float')
 
         def centered(state):
             area = state.get('editorWorkRect')
@@ -89,8 +132,8 @@ def exercise(editor, expected_revision):
         if area and state.get('diagnosticsVisible') and not state['diagnosticsDocked'] and same_bounds(geometry(state), area):
             return state
 
-    def expand_panel(controls):
-        view_action('Expand')
+    def expand_panel(controls, action=view_action):
+        action('Expand')
         state = editor.observe('expanded diagnostics fills the editor work area', fills_editor)
         assert state['sceneControlsGeometry'] == controls, state
         return state
@@ -129,17 +172,42 @@ def exercise(editor, expected_revision):
 
     tiny_size = [235, 125]
     editor.command('diagnostics-size', size=tiny_size, position=[35, 130])
-    tiny = editor.observe('report and section picker visible at minimum test size', lambda state:
+    tiny = editor.observe('Actions and section picker visible at minimum test size', lambda state:
         state if state.get('diagnosticsSize') == tiny_size and
-        {'Section picker', 'Report'} <= state.get('nativeWidgets', {}).keys() else None)
-    picker, report = (tiny['nativeWidgets'][label] for label in ('Section picker', 'Report'))
-    assert picker[0] < report[0] and abs(picker[1] - report[1]) <= 1, tiny
+        {'Section picker', 'Actions'} <= state.get('nativeWidgets', {}).keys() else None)
+    picker, actions = (tiny['nativeWidgets'][label] for label in ('Section picker', 'Actions'))
+    assert picker[0] < actions[0] and abs(picker[1] - actions[1]) <= 1, tiny
     editor.capture('diagnostics-tiny-header.png')
-    click('Report')
-    editor.observe('tiny report menu opens', lambda state: 'Copy frame report' in state.get('nativeWidgets', {}))
-    editor.keys('Escape')
-    click('Section picker')
-    click('Section option: Passes')
+    click('Actions')
+    editor.observe('copy and save appear directly in Actions', lambda state:
+        {'Copy frame report', 'Save diagnostics report'} <= state.get('nativeWidgets', {}).keys())
+    click('Copy frame report')
+    report = editor.observe('copied diagnostics report', lambda state: state.get('diagnosticsClipboard'))
+    assert all(field in report for field in ('Renderer Diagnostics', 'Window client', 'Framebuffer',
+                                              'Pending graphics submissions at submit',
+                                              'Latest retired graphics frame')), report
+    retired = re.search(r'^Submitted frame: (\d+)$', report, re.MULTILINE)
+    if retired:
+        cpu = re.search(r'^Frame snapshot: (\d+)$', report, re.MULTILINE)
+        assert cpu and int(retired[1]) <= int(cpu[1]), report
+        assert 'GPU graphics span' in report and 'Measured GPU pass sum' in report, report
+    (editor.work / 'diagnostics-frame-report.txt').write_text(report, encoding='utf-8')
+
+    choose_section('Window')
+    expand_panel(controls, panel_action)
+    window_details()
+    choose_section('Overview')
+    click('Window details')
+    window_details()
+    editor.capture('diagnostics-window-details.png')
+    choose_section('Timing')
+    editor.capture('diagnostics-timing.png')
+    choose_section('Window')
+    panel_action('Restore')
+    editor.observe('Actions returns to the compact Window section', lambda state:
+        state if state.get('diagnosticsSize') == tiny_size and state.get('diagnosticsSection') == 'Window'
+        and same_bounds(geometry(state), geometry(tiny)) else None)
+    choose_section('Passes')
 
     compact_size = [360, 235]
     editor.command('diagnostics-size', size=compact_size, position=[35, 130])
@@ -171,6 +239,10 @@ def exercise(editor, expected_revision):
     assert smaller['editorWorkRect'][3] < expanded['editorWorkRect'][3], smaller
     check_filter(smaller, name)
     check_selection(detail(name, False), first_details)
+    choose_section('Window')
+    assert window_details()['nativeClientSize'] == smaller['nativeClientSize'], smaller
+    check_filter(choose_section('Passes'), name)
+    check_selection(detail(name, False), first_details)
     resized_back = resize_expanded(native_size)
     assert resized_back['editorWorkRect'] == expanded['editorWorkRect'], resized_back
     editor.capture('diagnostics-expanded-pass.png')
@@ -185,7 +257,7 @@ def exercise(editor, expected_revision):
     check_selection(detail(name, True), first_details)
     editor.keys('Escape')
 
-    floating = float_panel(controls)
+    floating = float_panel(controls, panel_action)
     check_filter(floating, name)
     check_selection(detail(name, False), first_details)
     editor.capture('diagnostics-floating-pass.png')
@@ -199,8 +271,12 @@ def exercise(editor, expected_revision):
     view_action('Restore')
     check_filter(docked_panel(dock_id, controls), name)
     check_selection(detail(name, False), first_details)
+    check_filter(expand_panel(controls, panel_action), name)
+    panel_action('Dock')
+    check_filter(docked_panel(dock_id, controls), name)
+    check_selection(detail(name, False), first_details)
     editor.capture('diagnostics-redocked-pass.png')
-    print(f'Windows Diagnostics preserved {name} and its filter through expand, restore, float and dock.', flush=True)
+    print(f'Windows Diagnostics verified live Window details, report copy, and {name} state through View and Actions.', flush=True)
 
 
 def main():

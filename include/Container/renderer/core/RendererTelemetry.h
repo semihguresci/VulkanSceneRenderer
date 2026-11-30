@@ -172,6 +172,10 @@ struct RendererTelemetryView {
   RendererTelemetrySnapshot latest{};
   std::vector<RendererTelemetryHistorySample> history{};
   RendererTelemetrySummary summary{};
+
+  // The latest CPU snapshot can precede GPU retirement. Older submitted
+  // frames keep their own timings in the history.
+  [[nodiscard]] std::optional<RendererSubmittedGraphicsTiming> latestRetiredGraphics() const;
 };
 
 class RendererTelemetry {

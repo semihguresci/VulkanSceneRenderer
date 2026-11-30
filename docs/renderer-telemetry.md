@@ -7,19 +7,18 @@ useful in automated smoke runs.
 
 ## Runtime view
 
-Open **View → Renderer Diagnostics** or press **Ctrl+Shift+D**. Use the
-**View** menu to float the panel in the center of the editor, dock it back
-alongside the workspace tools, or expand it to fill the editor work area.
-**Restore Renderer Diagnostics** returns an expanded panel to its previous
-dock or floating size and position. These commands keep the current section,
-filters, and selected pass. Floating panels fit inside the editor after a
-resize or display scale change. In a narrow dock, use the section picker
-beside **Report** to switch sections.
+Open **View → Renderer Diagnostics** or press **Ctrl+Shift+D**. Open
+**Actions** to choose **Float panel**, **Dock panel**, or **Expand panel**.
+**Restore panel** returns an expanded panel to its previous dock or floating
+size and position. These commands also appear in **View** and keep the
+current section, filters, and selected pass. Floating panels fit inside the
+editor after a resize or display scale change. In a narrow dock, use the
+section picker beside **Actions** to switch sections.
 
-**Overview** puts the current renderer, viewport display, CPU time, known GPU
-time, and active and skipped pass counts at the top. **Attention** links to
+**Overview** puts the current renderer, viewport display, CPU time, graphics
+span, and active and skipped pass counts at the top. **Attention** links to
 blocked passes, workload warnings, and recent warnings and errors when present.
-Open **Report** to copy that frame to the clipboard or save a local text report.
+Open **Actions** to copy that frame to the clipboard or save a local text report.
 **Save diagnostics report…** captures the frame when you open the dialog.
 **Save as…** opens the system file picker and proposes `renderer-diagnostics.txt`.
 The report includes window dimensions, display scale, device and build details,
@@ -29,13 +28,17 @@ before sharing the report.
 
 - **Viewport** lists debug views supported by the active rendering technique.
   Use **Return to Lit** or **Return to Beauty** to restore the regular viewport.
-  Expand **Window and back buffer** to compare the window's client size, actual
-  framebuffer size, DPI scale, and the recorded swapchain extent. **Device and
-  session** shows the active GPU, driver name, Vulkan driver version code,
-  device API version, build revision, and the application's validation status.
+  Inspect camera culling and the active technique here.
+- **Window** compares the native window's client size, framebuffer size, DPI
+  scale, and last recorded swapchain extent. It also shows the monitor and
+  current refresh rate when available. **Device and session** shows the GPU,
+  driver and Vulkan versions, build revision, and validation status.
 - **Timing** shows frame history, CPU phases, GPU timing availability, profiler
   status, swapchain and synchronization details, culling, workload and GPU
-  hardware sensors. Use **Pause timing** to hold the current frame data and
+  hardware sensors. It shows the latest retired graphics frame with its GPU
+  timestamp span, measured pass sum, and result latency when available. The CPU
+  snapshot shows how many graphics submissions were pending at submit. Use
+  **Pause timing** to hold the current frame data and
   history for inspection while rendering continues. **Resume live** returns to
   the latest data. Hardware sensors, logs and frame reports continue to use
   current data.

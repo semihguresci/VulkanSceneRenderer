@@ -176,6 +176,13 @@ struct GuiRendererPassTelemetry {
   std::string blocker{};
 };
 
+struct GuiRendererSubmittedGraphicsTiming {
+  uint64_t frameIndex{0};
+  uint64_t resultLatencyFrames{0};
+  std::optional<float> gpuPassSumMs;
+  std::optional<float> gpuGraphicsMs;
+};
+
 struct GuiRendererTelemetrySnapshot {
   bool valid{false};
   uint64_t frameIndex{0};
@@ -188,6 +195,7 @@ struct GuiRendererTelemetrySnapshot {
   GuiRendererSyncTelemetry sync{};
   GuiRenderGraphTelemetry graph{};
   GuiRendererGpuProfilerTelemetry gpuProfiler{};
+  std::optional<uint32_t> graphicsFramesInFlight;
   std::vector<GuiRendererPassTelemetry> passes{};
 };
 
@@ -212,6 +220,7 @@ struct GuiRendererTelemetryView {
   GuiRendererTelemetrySnapshot latest{};
   std::vector<GuiRendererTelemetryHistorySample> history{};
   GuiRendererTelemetrySummary summary{};
+  std::optional<GuiRendererSubmittedGraphicsTiming> latestRetiredGraphics;
 };
 
 } // namespace container::ui

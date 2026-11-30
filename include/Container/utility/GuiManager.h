@@ -2092,7 +2092,7 @@ private:
   };
   void processEditorKeyboardShortcuts();
   void drawOpenModelDialog(const GuiPanelBounds &workArea);
-  enum class RendererDiagnosticsTab { Overview, Viewport, Timing, Passes, AssetStreaming, Logs };
+  enum class RendererDiagnosticsTab { Overview, Viewport, Window, Timing, Passes, AssetStreaming, Logs };
   enum class RendererDiagnosticsWindowAction { Dock, Float, Expand, Restore };
   struct RendererDiagnosticsPlacement {
     uint32_t dockId{};
@@ -2105,13 +2105,14 @@ private:
   void drawBimRevisionComparePanel();
   void drawBimIdsValidationPanel();
   [[nodiscard]] std::pair<std::string_view, std::string_view> rendererDiagnosticsCurrentDisplay() const;
-  void drawRendererDiagnosticsReportMenu();
+  void drawRendererDiagnosticsActionsMenu(bool canDock);
   void drawRendererDiagnosticsSaveDialog();
   void drawRendererDiagnosticsOverview();
   [[nodiscard]] const char *rasterDisplayLabel() const;
   void drawRasterDisplaySelector(const char *label);
   void drawReferenceDisplaySelector(const char *label);
   void drawRendererDiagnosticsViewport();
+  void drawRendererDiagnosticsWindow();
   void drawRendererDiagnosticsTiming();
   void drawRendererDiagnosticsPasses();
   void drawRendererDiagnosticsAssets();
