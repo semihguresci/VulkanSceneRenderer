@@ -18,6 +18,8 @@ class SwapChainManager {
                    QueueFamilyIndices queueFamilies,
                    bool presentFencesEnabled = false,
                    size_t framesInFlight = 0);
+  SwapChainManager(VkPhysicalDevice physicalDevice, VkDevice device,
+                   VkExtent2D offscreenExtent, size_t framesInFlight);
   ~SwapChainManager();
 
   SwapChainManager(const SwapChainManager&) = delete;
@@ -27,6 +29,8 @@ class SwapChainManager {
 
   void initialize();
   bool recreate(std::optional<VkFormat> requestedFormat = std::nullopt);
+  // Rebuild framebuffers and other extent-dependent resources after resizing.
+  void resizeOffscreen(VkExtent2D extent);
   void cleanup();
   void drainAcquires();
   void createFramebuffers(RenderingPassHandle renderPass);
@@ -40,6 +44,7 @@ class SwapChainManager {
   }
 
   [[nodiscard]] VkSwapchainKHR swapChain() const { return active_.handle; }
+  [[nodiscard]] bool offscreen() const noexcept { return offscreenImageCount_ != 0; }
   [[nodiscard]] const std::vector<VkImageView>& imageViews() const {
     return swapChainImageViews_;
   }
@@ -89,7 +94,13 @@ class SwapChainManager {
     bool provesPresentation{false};
   };
 
+  struct OffscreenImage {
+    VkImage image{VK_NULL_HANDLE};
+    VkDeviceMemory memory{VK_NULL_HANDLE};
+  };
+
   void createSwapChain(std::optional<VkFormat> requestedFormat);
+  [[nodiscard]] VkFormat chooseOffscreenFormat(VkExtent2D extent) const;
   void createPresentationResources();
   void destroyGeneration(Generation& generation);
   void clearRenderTargets();
@@ -115,6 +126,9 @@ class SwapChainManager {
   const QueueFamilyIndices queueFamilies_;
 
   const bool presentFencesEnabled_;
+  const size_t offscreenImageCount_{0};
+  VkExtent2D offscreenExtent_{};
+  std::vector<OffscreenImage> offscreenImages_;
   Generation active_;
   std::list<Generation> retired_;
   std::vector<AcquireSlot> acquires_;

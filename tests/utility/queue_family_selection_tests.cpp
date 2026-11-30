@@ -10,6 +10,7 @@ using container::gpu::AsyncComputeQueuePreference;
 using container::gpu::parseAsyncComputeQueuePreference;
 using container::gpu::QueueFamilySupport;
 using container::gpu::selectAsyncComputeQueue;
+using container::gpu::selectHeadlessGraphicsFamily;
 using container::gpu::selectQueueFamilies;
 
 constexpr VkQueueFlags kGraphicsAndCompute = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
@@ -80,6 +81,27 @@ TEST(QueueFamilySelection, EmptyListHasNoFamilies) {
   EXPECT_FALSE(selected.isComplete());
   EXPECT_FALSE(selected.graphicsFamily.has_value());
   EXPECT_FALSE(selected.presentFamily.has_value());
+}
+
+TEST(QueueFamilySelection, HeadlessUsesFirstCombinedFamilyWithQueues) {
+  constexpr std::array families{
+      VkQueueFamilyProperties{kGraphicsAndCompute, 0, 64, {}},
+      VkQueueFamilyProperties{VK_QUEUE_GRAPHICS_BIT, 2, 64, {}},
+      VkQueueFamilyProperties{VK_QUEUE_COMPUTE_BIT, 1, 64, {}},
+      VkQueueFamilyProperties{kGraphicsAndCompute | VK_QUEUE_TRANSFER_BIT, 1, 64, {}},
+      VkQueueFamilyProperties{kGraphicsAndCompute, 2, 64, {}},
+  };
+  EXPECT_EQ(selectHeadlessGraphicsFamily(families), 3u);
+}
+
+TEST(QueueFamilySelection, HeadlessRequiresGraphicsAndComputeOnOneFamily) {
+  constexpr std::array families{
+      VkQueueFamilyProperties{VK_QUEUE_GRAPHICS_BIT, 2, 64, {}},
+      VkQueueFamilyProperties{VK_QUEUE_COMPUTE_BIT, 1, 64, {}},
+      VkQueueFamilyProperties{kGraphicsAndCompute, 0, 64, {}},
+  };
+  EXPECT_FALSE(selectHeadlessGraphicsFamily(families));
+  EXPECT_FALSE(selectHeadlessGraphicsFamily({}));
 }
 
 TEST(AsyncComputeQueueSelection, PrefersFirstUsableComputeOnlyFamily) {

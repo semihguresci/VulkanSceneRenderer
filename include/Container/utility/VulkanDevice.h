@@ -10,6 +10,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace container::gpu {
@@ -95,9 +96,10 @@ class VulkanDevice {
   [[nodiscard]] const char* swapchainMaintenance1Extension() const noexcept { return swapchainMaintenance1Extension_; }
 
  private:
-  std::optional<QueueFamilyIndices> suitableDeviceQueues(VkPhysicalDevice device) const;
-  bool checkDeviceExtensionSupport(VkPhysicalDevice device) const;
-  bool supportsRequestedFeatures(VkPhysicalDevice device) const;
+  std::optional<QueueFamilyIndices> suitableDeviceQueues(
+      VkPhysicalDevice device, std::string* rejection) const;
+  std::string_view missingDeviceExtension(VkPhysicalDevice device) const;
+  std::string_view missingRequestedFeature(VkPhysicalDevice device) const;
 
   void pickPhysicalDevice();
   void createLogicalDevice();

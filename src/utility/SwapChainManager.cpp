@@ -2,6 +2,7 @@
 #include <array>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #include "Container/utility/SwapChainManager.h"
@@ -12,6 +13,18 @@
 namespace container::gpu {
 
 namespace {
+
+constexpr std::array preferredSdrFormats{
+    VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB,
+    VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM};
+constexpr VkImageUsageFlags offscreenUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+
+void checkOffscreenResult(VkResult result, const char* operation) {
+  if (result != VK_SUCCESS)
+    throw std::runtime_error(std::string("Offscreen capture could not ") +
+                             operation + " (VkResult " + std::to_string(result) + ")");
+}
 
 VkResult drainFence(VkDevice device, VkFence fence) {
   // An allocation failure in the host wait gives no completion proof. Keep
@@ -42,9 +55,25 @@ SwapChainManager::SwapChainManager(GLFWwindow* window,
       presentFencesEnabled_(presentFencesEnabled),
       acquires_(framesInFlight) {}
 
+SwapChainManager::SwapChainManager(VkPhysicalDevice physicalDevice,
+                                   VkDevice device, VkExtent2D offscreenExtent,
+                                   size_t framesInFlight)
+    : physicalDevice_(physicalDevice),
+      device_(device),
+      presentFencesEnabled_(false),
+      offscreenImageCount_(framesInFlight),
+      offscreenExtent_(offscreenExtent) {
+  if (framesInFlight == 0)
+    throw std::invalid_argument("Offscreen capture requires at least one frame slot");
+}
+
 SwapChainManager::~SwapChainManager() { cleanup(); }
 
 void SwapChainManager::initialize() {
+  if (offscreen()) {
+    resizeOffscreen(offscreenExtent_);
+    return;
+  }
   VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   for (auto& slot : acquires_) {
     if (slot.fence == VK_NULL_HANDLE &&
@@ -56,6 +85,8 @@ void SwapChainManager::initialize() {
 }
 
 bool SwapChainManager::recreate(std::optional<VkFormat> requestedFormat) {
+  if (offscreen())
+    throw std::logic_error("Offscreen capture targets must be resized with an explicit extent");
   if (!waitForNonZeroFramebufferExtent())
     return false;
   // Resize callers have drained graphics work. Complete acquire signals before
@@ -69,7 +100,119 @@ bool SwapChainManager::recreate(std::optional<VkFormat> requestedFormat) {
   return true;
 }
 
+VkFormat SwapChainManager::chooseOffscreenFormat(VkExtent2D extent) const {
+  VkPhysicalDeviceProperties deviceProperties{};
+  vkGetPhysicalDeviceProperties(physicalDevice_, &deviceProperties);
+  const auto& limits = deviceProperties.limits;
+  const auto size = std::to_string(extent.width) + "x" + std::to_string(extent.height);
+  if (extent.width == 0 || extent.height == 0 ||
+      extent.width > limits.maxFramebufferWidth || extent.height > limits.maxFramebufferHeight)
+    throw std::runtime_error("Offscreen capture extent " + size +
+        " is outside the Vulkan framebuffer limits for " + deviceProperties.deviceName +
+        " (maximum " + std::to_string(limits.maxFramebufferWidth) + "x" +
+        std::to_string(limits.maxFramebufferHeight) + ")");
+
+  for (VkFormat format : preferredSdrFormats) {
+    VkFormatProperties formatProperties{};
+    vkGetPhysicalDeviceFormatProperties(physicalDevice_, format, &formatProperties);
+    if ((formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) == 0)
+      continue;
+    VkImageFormatProperties imageProperties{};
+    const auto result = vkGetPhysicalDeviceImageFormatProperties(
+        physicalDevice_, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+        offscreenUsage, 0, &imageProperties);
+    if (result == VK_ERROR_FORMAT_NOT_SUPPORTED)
+      continue;
+    checkOffscreenResult(result, "query attachment format support");
+    if (extent.width <= imageProperties.maxExtent.width &&
+        extent.height <= imageProperties.maxExtent.height &&
+        (imageProperties.sampleCounts & VK_SAMPLE_COUNT_1_BIT))
+      return format;
+  }
+  throw std::runtime_error(
+      "Offscreen capture needs a single-sample RGBA8 or BGRA8 color attachment with blend and "
+      "transfer-source support at " + size + " on " + deviceProperties.deviceName);
+}
+
+void SwapChainManager::resizeOffscreen(VkExtent2D extent) {
+  if (!offscreen())
+    throw std::logic_error("Only offscreen capture targets accept an explicit extent");
+  if (!offscreenImages_.empty() && extent.width == swapChainExtent_.width &&
+      extent.height == swapChainExtent_.height)
+    return;
+
+  const VkFormat format = chooseOffscreenFormat(extent);
+  if (!offscreenImages_.empty())
+    checkOffscreenResult(vkDeviceWaitIdle(device_), "retire the previous attachments");
+  clearRenderTargets();
+
+  VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+  imageInfo.imageType = VK_IMAGE_TYPE_2D;
+  imageInfo.format = format;
+  imageInfo.extent = {extent.width, extent.height, 1};
+  imageInfo.mipLevels = 1;
+  imageInfo.arrayLayers = 1;
+  imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+  imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+  imageInfo.usage = offscreenUsage;
+  imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+  VkPhysicalDeviceMemoryProperties memoryProperties{};
+  vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memoryProperties);
+  try {
+    offscreenImages_.resize(offscreenImageCount_);
+    swapChainImages_.resize(offscreenImageCount_);
+    for (size_t index = 0; index < offscreenImageCount_; ++index) {
+      auto& target = offscreenImages_[index];
+      checkOffscreenResult(vkCreateImage(device_, &imageInfo, nullptr, &target.image),
+                           "create a color attachment");
+      VkMemoryRequirements requirements{};
+      vkGetImageMemoryRequirements(device_, target.image, &requirements);
+      uint32_t memoryType = 0;
+      for (; memoryType < memoryProperties.memoryTypeCount; ++memoryType) {
+        if ((requirements.memoryTypeBits & (uint32_t{1} << memoryType)) &&
+            (memoryProperties.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+          break;
+      }
+      if (memoryType == memoryProperties.memoryTypeCount)
+        throw std::runtime_error("No Vulkan device-local memory type supports the offscreen color attachment");
+
+      VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+      dedicated.image = target.image;
+      VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+      allocation.pNext = &dedicated;
+      allocation.allocationSize = requirements.size;
+      allocation.memoryTypeIndex = memoryType;
+      checkOffscreenResult(vkAllocateMemory(device_, &allocation, nullptr, &target.memory),
+                           "allocate color attachment memory");
+      checkOffscreenResult(vkBindImageMemory(device_, target.image, target.memory, 0),
+                           "bind color attachment memory");
+      swapChainImages_[index] = target.image;
+    }
+    surfaceFormat_ = {format, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+    swapChainExtent_ = extent;
+    supportsTransferSrc_ = true;
+    createImageViews();
+    offscreenExtent_ = extent;
+    active_.id = ++generationCounter_;
+  } catch (...) {
+    clearRenderTargets();
+    throw;
+  }
+}
+
 void SwapChainManager::cleanup() {
+  if (offscreen()) {
+    if (!offscreenImages_.empty()) {
+      const VkResult result = vkDeviceWaitIdle(device_);
+      if (result != VK_SUCCESS)
+        container::log::check_vk_result(result, "retire offscreen capture attachments");
+    }
+    clearRenderTargets();
+    active_ = {};
+    return;
+  }
   drainAcquires();
   clearRenderTargets();
 
@@ -110,6 +253,11 @@ void SwapChainManager::destroyGeneration(Generation& generation) {
 void SwapChainManager::clearRenderTargets() {
   destroyFramebuffers();
   destroyImageViews();
+  for (const auto& target : offscreenImages_) {
+    vkDestroyImage(device_, target.image, nullptr);
+    vkFreeMemory(device_, target.memory, nullptr);
+  }
+  offscreenImages_.clear();
   swapChainImages_.clear();
   surfaceFormat_ = {VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
   swapChainExtent_ = {};
@@ -375,6 +523,8 @@ void SwapChainManager::collectRetiredGenerations() {
 VkResult SwapChainManager::acquire(uint64_t timeout, size_t frameIndex,
                                    VkSemaphore imageAvailable,
                                    uint32_t& imageIndex) {
+  if (offscreen())
+    throw std::logic_error("Offscreen capture selects a frame slot without image acquisition");
   if (active_.outOfDate)
     return VK_ERROR_OUT_OF_DATE_KHR;
 
@@ -397,6 +547,8 @@ VkResult SwapChainManager::acquire(uint64_t timeout, size_t frameIndex,
 }
 
 VkResult SwapChainManager::present(VkQueue presentQueue, uint32_t imageIndex) {
+  if (offscreen())
+    throw std::logic_error("Offscreen capture attachments cannot be presented");
   auto& image = active_.images.at(imageIndex);
   VkSwapchainPresentFenceInfoEXT fenceInfo{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT};
   if (presentFencesEnabled_) {
@@ -498,9 +650,6 @@ VkSurfaceFormatKHR SwapChainManager::chooseSwapSurfaceFormat(
       throw std::runtime_error("requested sRGB swap chain format is unavailable");
   }
 
-  constexpr std::array preferredSdrFormats{
-      VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB,
-      VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM};
   for (const VkFormat format : preferredSdrFormats) {
     const auto match = findSrgb(format);
     if (match != availableFormats.end())

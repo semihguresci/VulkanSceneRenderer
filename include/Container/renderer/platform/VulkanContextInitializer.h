@@ -36,9 +36,9 @@ class VulkanContextInitializer {
  public:
   explicit VulkanContextInitializer(const container::app::AppConfig& config);
 
-  // Creates instance, debug messenger, surface, and logical device.
-  // requiredWindowExtensions: from windowManager->getRequiredInstanceExtensions().
-  // nativeWindow: used to create the surface.
+  // Creates the instance, debug messenger and logical device. A GLFW window
+  // selects the surface-backed path. Pass an empty extension list and a null
+  // window to initialize an offscreen device without presentation support.
   VulkanContextResult initialize(
       const std::vector<const char*>& requiredWindowExtensions,
       GLFWwindow* nativeWindow) const;

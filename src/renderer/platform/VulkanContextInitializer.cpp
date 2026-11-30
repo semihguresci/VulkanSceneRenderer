@@ -11,6 +11,7 @@
 #include "Container/utility/VulkanDevice.h"
 #include "Container/utility/VulkanInstance.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
@@ -30,9 +31,13 @@ VulkanContextResult VulkanContextInitializer::initialize(
     const std::vector<const char*>& requiredWindowExtensions,
     GLFWwindow* nativeWindow) const {
   VulkanContextResult result{};
+  const bool windowed = nativeWindow != nullptr;
+  if (!windowed && !requiredWindowExtensions.empty()) {
+    throw std::invalid_argument("Offscreen Vulkan capture requires an empty window extension list");
+  }
   const char* disableMaintenance1 = std::getenv("CONTAINER_DISABLE_SWAPCHAIN_MAINTENANCE1");
   const bool enableMaintenance1 =
-      disableMaintenance1 == nullptr || std::string_view(disableMaintenance1) != "1";
+      windowed && (disableMaintenance1 == nullptr || std::string_view(disableMaintenance1) != "1");
 
   // --- Instance ---
   {
@@ -43,8 +48,8 @@ VulkanContextResult VulkanContextInitializer::initialize(
     ci.enableValidationLayers  = config_.enableValidationLayers;
     ci.validationLayers       = config_.validationLayers;
     ci.requiredExtensions     = requiredWindowExtensions;
-    ci.enableDlssUpscaling     = DlssUpscaler::builtWithSdk();
-    ci.enableDlssRayReconstruction = ReferenceDlssReconstructor::builtWithSdk();
+    ci.enableDlssUpscaling     = windowed && DlssUpscaler::builtWithSdk();
+    ci.enableDlssRayReconstruction = windowed && ReferenceDlssReconstructor::builtWithSdk();
     ci.enableSurfaceMaintenance1 = enableMaintenance1;
     if (config_.gfxrecon.enabled())
       ci.additionalLayers.push_back(container::capture::kLayerName);
@@ -89,26 +94,41 @@ VulkanContextResult VulkanContextInitializer::initialize(
   }
 
   // --- Surface ---
-  if (glfwCreateWindowSurface(result.instance, nativeWindow, nullptr,
-                              &result.surface) != VK_SUCCESS) {
-    throw std::runtime_error("failed to create window surface!");
+  if (windowed) {
+    if (glfwCreateWindowSurface(result.instance, nativeWindow, nullptr,
+                                &result.surface) != VK_SUCCESS) {
+      throw std::runtime_error("failed to create window surface!");
+    }
+    result.ownedSurface = vk::raii::SurfaceKHR(result.instanceWrapper->raii(), result.surface);
   }
-  result.ownedSurface = vk::raii::SurfaceKHR(result.instanceWrapper->raii(), result.surface);
 
   // --- Device ---
   {
     container::gpu::DeviceCreateInfo ci{};
     ci.requiredExtensions     = config_.deviceExtensions;
     ci.optionalExtensions     = config_.optionalDeviceExtensions;
+    if (!windowed) {
+      // The Vulkan 1.2 feature chain enables these promoted features without
+      // requiring drivers to advertise their older extension names.
+      const auto unusedOffscreenExtension = [](const char* name) {
+        if (name == nullptr) return true;
+        const std::string_view extension{name};
+        return extension == VK_KHR_SWAPCHAIN_EXTENSION_NAME ||
+               extension == VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME ||
+               extension == VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME;
+      };
+      std::erase_if(ci.requiredExtensions, unusedOffscreenExtension);
+      std::erase_if(ci.optionalExtensions, unusedOffscreenExtension);
+    }
     ci.validationLayers       = config_.validationLayers;
     ci.enableValidationLayers  = config_.enableValidationLayers;
     ci.enabledFeatures.samplerAnisotropy       = VK_TRUE;
     ci.enableRayQueries = config_.enableRayQueries;
     // Allow the native technique to be selected at runtime without rebuilding
     // the logical device. --no-ray-query affects only inline query features.
-    ci.enableRayTracingPipeline = true;
+    ci.enableRayTracingPipeline = windowed;
     ci.enableOpacityMicromaps = config_.experimentalOpacityMicromaps;
-    ci.enableFsrUpscaling = FsrUpscaler::builtWithSdk();
+    ci.enableFsrUpscaling = windowed && FsrUpscaler::builtWithSdk();
     ci.enableSwapchainMaintenance1 = enableMaintenance1;
     if (const char* route = std::getenv("CONTAINER_DDGI_ASYNC_QUEUE")) {
       const auto preference = container::gpu::parseAsyncComputeQueuePreference(route);
@@ -117,7 +137,7 @@ VulkanContextResult VulkanContextInitializer::initialize(
       ci.asyncComputeQueuePreference = *preference;
     }
 #if CONTAINER_HAS_VK_OIDN
-    ci.enableReferenceOidn = config_.enableRayQueries;
+    ci.enableReferenceOidn = windowed && config_.enableRayQueries;
 #endif
     ci.enabledFeatures.fragmentStoresAndAtomics = VK_TRUE;
     ci.enabledFeatures.geometryShader          = VK_TRUE;
@@ -182,9 +202,13 @@ VulkanContextResult VulkanContextInitializer::initialize(
         "Vulkan {}.{}.{} on {}: dynamic rendering, synchronization2, GPU indirect counts, Slang SPIR-V 1.6",
         VK_API_VERSION_MAJOR(properties.apiVersion), VK_API_VERSION_MINOR(properties.apiVersion),
         VK_API_VERSION_PATCH(properties.apiVersion), properties.deviceName);
-    const char* maintenance1 = result.deviceWrapper->swapchainMaintenance1Extension();
-    container::log::ContainerLogger::instance().renderer()->info(
-        "Swapchain presentation retirement: {}", maintenance1 ? maintenance1 : "image reacquisition");
+    if (windowed) {
+      const char* maintenance1 = result.deviceWrapper->swapchainMaintenance1Extension();
+      container::log::ContainerLogger::instance().renderer()->info(
+          "Swapchain presentation retirement: {}", maintenance1 ? maintenance1 : "image reacquisition");
+    } else {
+      container::log::ContainerLogger::instance().renderer()->info("Vulkan capture target: offscreen");
+    }
 
     const auto& enabled                 = result.deviceWrapper->enabledFeatures();
     const auto &raySupport = result.deviceWrapper->rayQuerySupport();
@@ -199,12 +223,12 @@ VulkanContextResult VulkanContextInitializer::initialize(
     container::log::ContainerLogger::instance().renderer()->info(
         "Vulkan ray tracing pipeline: {}",
         result.deviceWrapper->rayTracingPipelineSupported() ? "enabled" : "unavailable");
-    if (DlssUpscaler::builtWithSdk()) {
+    if (windowed && DlssUpscaler::builtWithSdk()) {
       container::log::ContainerLogger::instance().renderer()->info(
           "DLSS Vulkan extensions: {}", result.deviceWrapper->dlssUpscalingEnabled()
               ? "enabled" : result.deviceWrapper->dlssUpscalingStatus());
     }
-    if (ReferenceDlssReconstructor::builtWithSdk()) {
+    if (windowed && ReferenceDlssReconstructor::builtWithSdk()) {
       container::log::ContainerLogger::instance().renderer()->info(
           "DLSS Ray Reconstruction Vulkan extensions: {}", result.deviceWrapper->dlssRayReconstructionEnabled()
               ? "enabled" : result.deviceWrapper->dlssRayReconstructionStatus());

@@ -2159,7 +2159,8 @@ void RendererFrontend::initialize() {
   svc_.commandBufferManager.configureSecondaryBuffers(
       static_cast<uint32_t>(shadowCascadePassIds().size()), 1);
   subs_.frameSyncManager = std::make_unique<container::gpu::FrameSyncManager>(
-      svc_.ctx.deviceWrapper->device(), svc_.config.maxFramesInFlight);
+      svc_.ctx.deviceWrapper->device(), svc_.config.maxFramesInFlight,
+      !svc_.swapChainManager.offscreen());
   subs_.frameSyncManager->initialize();
   frame_.imagesInFlight.assign(svc_.swapChainManager.imageCount(),
                                VK_NULL_HANDLE);
@@ -2187,9 +2188,10 @@ void RendererFrontend::initialize() {
   }
   if (!svc_.config.saveReviewProjectPath.empty())
     saveReviewProject(container::util::pathFromUtf8(svc_.config.saveReviewProjectPath));
-  initializeComfyUi();
+  if (!svc_.swapChainManager.offscreen())
+    initializeComfyUi();
 #ifdef CONTAINER_ENABLE_RENDERER_MCP
-  if (svc_.config.screenshotCapturePath.empty() &&
+  if (!svc_.swapChainManager.offscreen() && svc_.config.screenshotCapturePath.empty() &&
       svc_.config.temporalCaptureSequencePath.empty() && svc_.config.pathSampleSeries.empty()) {
     try {
       subs_.mcpServer = RendererMcpServer::startFromEnvironment();
@@ -2513,6 +2515,7 @@ VkFence RendererFrontend::resetRetiredFrameFence() {
 }
 
 bool RendererFrontend::drawFrame(bool &framebufferResized) {
+  const bool offscreen = svc_.swapChainManager.offscreen();
   // Commit outside the ImGui frame and before acquiring a swapchain image:
   // cooperative loading frames must own their acquire/submit/present cycle.
   processPendingGuiModelLoadRequest();
@@ -2652,14 +2655,18 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     }
   }
 
-  uint32_t imageIndex = 0;
+  // An offscreen target is owned by the frame slot and becomes reusable when
+  // that slot's submit fence retires. It has no acquire or present operation.
+  uint32_t imageIndex = offscreen ? static_cast<uint32_t>(frame_.currentFrame) : 0;
   phaseStart = TelemetryClock::now();
-  VkResult result =
-      std::exchange(captureAcquireOutOfDate_, false)
-          ? VK_ERROR_OUT_OF_DATE_KHR
-          : svc_.swapChainManager.acquire(
-                UINT64_MAX, frame_.currentFrame,
-                subs_.frameSyncManager->imageAvailable(frame_.currentFrame), imageIndex);
+  VkResult result = VK_SUCCESS;
+  if (!offscreen) {
+    result = std::exchange(captureAcquireOutOfDate_, false)
+        ? VK_ERROR_OUT_OF_DATE_KHR
+        : svc_.swapChainManager.acquire(
+              UINT64_MAX, frame_.currentFrame,
+              subs_.frameSyncManager->imageAvailable(frame_.currentFrame), imageIndex);
+  }
   if (telemetry) {
     telemetry->setCpuPhase(RendererTelemetryPhase::AcquireImage,
                            elapsedMilliseconds(phaseStart));
@@ -3103,11 +3110,13 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     submitInfo.pNext = &performanceSubmitInfo;
   }
 
-  VkSemaphoreSubmitInfo waitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-  waitInfo.semaphore = subs_.frameSyncManager->imageAvailable(frame_.currentFrame);
-  waitInfo.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-  std::array<VkSemaphoreSubmitInfo, 2> frameWaits{waitInfo};
-  submitInfo.waitSemaphoreInfoCount = 1;
+  std::array<VkSemaphoreSubmitInfo, 2> frameWaits{};
+  if (!offscreen) {
+    auto& wait = frameWaits[submitInfo.waitSemaphoreInfoCount++];
+    wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    wait.semaphore = subs_.frameSyncManager->imageAvailable(frame_.currentFrame);
+    wait.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+  }
   if (subs_.ddgiManager)
     if (const auto giWait = subs_.ddgiManager->graphicsWait())
       frameWaits[submitInfo.waitSemaphoreInfoCount++] = *giWait;
@@ -3119,11 +3128,13 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   submitInfo.commandBufferInfoCount = 1;
   submitInfo.pCommandBufferInfos = &commandInfo;
 
-  VkSemaphoreSubmitInfo signalInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-  signalInfo.semaphore = svc_.swapChainManager.renderFinishedForImage(imageIndex);
-  signalInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-  std::array<VkSemaphoreSubmitInfo, 2> frameSignals{signalInfo};
-  submitInfo.signalSemaphoreInfoCount = 1;
+  std::array<VkSemaphoreSubmitInfo, 2> frameSignals{};
+  if (!offscreen) {
+    auto& signal = frameSignals[submitInfo.signalSemaphoreInfoCount++];
+    signal.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    signal.semaphore = svc_.swapChainManager.renderFinishedForImage(imageIndex);
+    signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+  }
   if (subs_.ddgiManager)
     if (const auto giSignal = subs_.ddgiManager->graphicsSignal())
       frameSignals[submitInfo.signalSemaphoreInfoCount++] = *giSignal;
@@ -3269,25 +3280,24 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     telemetry->setResources(resources);
   }
 
-  phaseStart = TelemetryClock::now();
-  result = svc_.swapChainManager.present(
-      svc_.ctx.deviceWrapper->presentQueue(), imageIndex);
-  if (telemetry) {
-    telemetry->setCpuPhase(RendererTelemetryPhase::Present,
-                           elapsedMilliseconds(phaseStart));
-  }
+  if (!offscreen) {
+    phaseStart = TelemetryClock::now();
+    result = svc_.swapChainManager.present(svc_.ctx.deviceWrapper->presentQueue(), imageIndex);
+    if (telemetry) {
+      telemetry->setCpuPhase(RendererTelemetryPhase::Present, elapsedMilliseconds(phaseStart));
+    }
 
-  const VkResult actualPresentResult = result;
-  if (std::exchange(capturePresentSuboptimal_, false) && result == VK_SUCCESS)
-    result = VK_SUBOPTIMAL_KHR;
-  if (gfxJournal_.enabled())
-    gfxJournal_.presented(static_cast<int32_t>(actualPresentResult),
-                          static_cast<int32_t>(result), imageIndex,
-                          frame_.currentFrame, captureTelemetry());
-  if (result != VK_SUCCESS && result != VK_ERROR_OUT_OF_DATE_KHR &&
-      result != VK_SUBOPTIMAL_KHR)
-    throw std::runtime_error("failed to present swap chain image!");
-  if (result != VK_SUCCESS || framebufferResized) {
+    const VkResult actualPresentResult = result;
+    if (std::exchange(capturePresentSuboptimal_, false) && result == VK_SUCCESS)
+      result = VK_SUBOPTIMAL_KHR;
+    if (gfxJournal_.enabled())
+      gfxJournal_.presented(static_cast<int32_t>(actualPresentResult),
+                            static_cast<int32_t>(result), imageIndex,
+                            frame_.currentFrame, captureTelemetry());
+    if (result != VK_SUCCESS && result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_SUBOPTIMAL_KHR)
+      throw std::runtime_error("failed to present swap chain image!");
+  }
+  if (!offscreen && (result != VK_SUCCESS || framebufferResized)) {
     framebufferResized = false;
     phaseStart = TelemetryClock::now();
     handleResize();
@@ -8717,7 +8727,7 @@ void RendererFrontend::createRenderPasses() {
       resources_.gBufferFormats.emissive, resources_.gBufferFormats.specular,
       resources_.gBufferFormats.pickId, resources_.gBufferFormats.materialLayers,
       resources_.gBufferFormats.materialSheen, msaaSampleCount_,
-      msaaDepthStencilResolve_);
+      msaaDepthStencilResolve_, svc_.swapChainManager.offscreen());
   resources_.renderPasses = subs_.renderPassManager->passes();
 }
 
@@ -8788,7 +8798,7 @@ void RendererFrontend::updateSwapchainRendering(VkFormat previousFormat) {
 
   const auto shaderDirectory = activeShaderReload_ ? activeShaderReload_->directory
                                                   : container::util::executableDirectory();
-  auto pass = subs_.renderPassManager->preparePostProcess(format);
+  auto pass = subs_.renderPassManager->preparePostProcess(format, svc_.swapChainManager.offscreen());
   auto ddgiDebug = subs_.ddgiManager
       ? subs_.ddgiManager->prepareDebugReload(shaderDirectory, format) : nullptr;
   // Rebuild the graphics bundle as one unit. Post-process and its overlays

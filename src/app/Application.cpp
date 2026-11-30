@@ -255,7 +255,14 @@ Application::~Application() {
 }
 
 void Application::run() {
-  initWindow();
+  if (config_.sensorHeadless) {
+    if ((!config_.sensorCameraPlayback && config_.sensorGltfLabelTemplate.empty()) ||
+        config_.enableGui || config_.gfxrecon.enabled())
+      throw std::invalid_argument("Offscreen Vulkan capture requires a sensor job with no editor UI or live GPU recording");
+    inputManager_ = std::make_unique<container::window::InputManager>();
+  } else {
+    initWindow();
+  }
   initVulkan();
   mainLoop();
   if (renderer_) renderer_->finishReviewRecovery(true);
@@ -297,10 +304,11 @@ void Application::initWindow() {
 
 void Application::initVulkan() {
   const container::renderer::VulkanContextInitializer ctxInit{config_};
+  auto* nativeWindow = window_ ? window_->getNativeWindow() : nullptr;
+  const auto windowExtensions = windowManager_ ? windowManager_->getRequiredInstanceExtensions()
+                                                : std::vector<const char*>{};
   vulkanContext_ = std::make_unique<container::renderer::VulkanContext>(
-      ctxInit.initialize(
-          windowManager_->getRequiredInstanceExtensions(),
-          window_->getNativeWindow()),
+      ctxInit.initialize(windowExtensions, nativeWindow),
       config_.enableValidationLayers);
 
   auto& ctx = vulkanContext_->result();
@@ -321,14 +329,16 @@ void Application::initVulkan() {
   pipelineManager_ = std::make_unique<container::gpu::PipelineManager>(
       ctx.deviceWrapper->device());
 
-  swapChainManager_ = std::make_unique<container::gpu::SwapChainManager>(
-      window_->getNativeWindow(),
-      ctx.deviceWrapper->physicalDevice(),
-      ctx.deviceWrapper->device(),
-      ctx.surface,
-      ctx.deviceWrapper->queueFamilyIndices(),
-      ctx.deviceWrapper->swapchainMaintenance1Enabled(),
-      config_.maxFramesInFlight);
+  if (config_.sensorHeadless) {
+    swapChainManager_ = std::make_unique<container::gpu::SwapChainManager>(
+        ctx.deviceWrapper->physicalDevice(), ctx.deviceWrapper->device(),
+        VkExtent2D{config_.windowWidth, config_.windowHeight}, config_.maxFramesInFlight);
+  } else {
+    swapChainManager_ = std::make_unique<container::gpu::SwapChainManager>(
+        nativeWindow, ctx.deviceWrapper->physicalDevice(), ctx.deviceWrapper->device(), ctx.surface,
+        ctx.deviceWrapper->queueFamilyIndices(), ctx.deviceWrapper->swapchainMaintenance1Enabled(),
+        config_.maxFramesInFlight);
+  }
   swapChainManager_->initialize();
 
   commandBufferManager_ = std::make_unique<container::renderer::CommandBufferManager>(
@@ -352,7 +362,7 @@ void Application::initVulkan() {
           .swapChainManager     = swapChainManager_.get(),
           .commandBufferManager = commandBufferManager_.get(),
           .config               = &config_,
-          .nativeWindow         = window_->getNativeWindow(),
+          .nativeWindow         = nativeWindow,
           .inputManager         = inputManager_.get()});
   renderer_->initialize();
   renderer_->startGfxCapture();

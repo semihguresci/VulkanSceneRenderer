@@ -468,6 +468,7 @@ void printCommandLineHelp() {
   --screenshot-viewport         Omit editor overlays from PNG capture
   --capture-data                Add depth, normals and object IDs to a glTF Scene EXR capture
   --sensor-camera FILE          Capture a calibrated BIM or glTF camera dataset from a JSON spec
+  --sensor-headless             Run sensor capture or glTF label export without a window or swapchain
   --sensor-gltf-labels FILE     Use this required label sidecar for a glTF or GLB sensor capture
   --sensor-gltf-object-pose FILE  Apply fixed REP-103 world pose offsets to a glTF sensor scene
   --sensor-normals              Add REP-103 world shading normals to glTF sensor frames
@@ -1048,6 +1049,10 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     }
     if (arg == "--sensor-camera") {
       sensorCameraSpec = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
+      continue;
+    }
+    if (arg == "--sensor-headless") {
+      config.sensorHeadless = true;
       continue;
     }
     if (arg == "--sensor-gltf-labels") {
@@ -1691,6 +1696,8 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     if (bimTwinFollow)
       config.bimTwinFollowPath = std::move(bimTwinReplayPath);
   }
+  if (config.sensorHeadless && sensorCameraSpec.empty() && config.sensorGltfLabelTemplate.empty())
+    throw std::invalid_argument("--sensor-headless requires --sensor-camera or --write-sensor-gltf-labels");
   if (!config.sensorGltfLabelTemplate.empty()) {
     const auto model = container::util::pathFromUtf8(config.modelPath);
     const auto extension = lowerAscii(container::util::pathToUtf8(model.extension()));
