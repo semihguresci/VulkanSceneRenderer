@@ -1,11 +1,12 @@
-# Capture calibrated BIM camera datasets
+# Capture calibrated camera datasets
 
 `VulkanSceneRenderer --sensor-camera` records aligned colour, depth and labels
 from one IFC, IFCX or BIM model. It renders through a hidden window without
 editor UI and exits after the scheduled captures. A Vulkan-capable GPU is
 required. The capture route uses Lit Deferred raster, native resolution,
 1× MSAA and disabled TAA. Depth and labels cover opaque and alpha-mask
-surfaces. Alpha-blended surfaces are unsupported.
+surfaces. Alpha-blended surfaces are unsupported. A glTF or GLB assembly
+uses an explicit [glTF label sidecar](#capture-a-labelled-gltf-assembly).
 
 Run the examples from the repository root in Developer PowerShell with a
 current build:
@@ -70,6 +71,74 @@ camera right to base −Y, camera up to base +Z and camera forward to base +X.
 Optional `baseFromCamera.rpy` rotates this default orientation about the base
 axes. Exported `worldFromCamera` matrices retain these camera axes and use
 column-major layout. See the [coordinate conventions](coordinate-conventions.md#semantic-bim-export-for-robotics).
+
+## Capture a labelled glTF assembly
+
+Generate a label sidecar for the active scene, edit it, then run the same
+static or fixed-tick camera playback used for BIM. The template uses the
+actual imported file fingerprints, units, scene index, and authored
+occurrence identities. Use a new output file for the template.
+
+```powershell
+$renderer = '.\out\build\windows-release\VulkanSceneRenderer.exe'
+& $renderer --model assembly.glb --write-sensor-gltf-labels assembly-labels.json
+& $renderer --model assembly.glb --sensor-camera camera-static.json `
+    --sensor-gltf-labels assembly-labels.json --sensor-normals `
+    --sensor-output out/assembly-camera `
+    --render-technique deferred-raster --msaa 1 --no-taa
+```
+
+Use the same `--gltf-scene` zero-based scene index and `--import-scale` on
+both commands when overriding the asset defaults. The sidecar records
+metres per source unit from the import scale. Frame poses and reported
+depths are metric. The capture holds the selected glTF animation pose
+fixed across camera views and uses the original triangle detail.
+
+The `container.gltf-sensor-labels` version-1 sidecar contains a source
+receipt with the exact primary file SHA-256 and byte size, plus receipts
+for the external resources read by the importer. File names and mesh
+names can repeat. Each row in `instances` uses a zero-based `nodeIndex`
+from the authored glTF and an optional zero-based `instanceIndex` from
+`EXT_mesh_gpu_instancing`. An ordinary node uses `null` for `instanceIndex`.
+All primitives in one selected occurrence share its label. The order of
+GPU object slots and the camera viewpoint have no effect on these IDs.
+
+The template gives every visible authored occurrence an `instanceId`
+and the class `part` with `semanticId` 1. Edit `classes` to name your
+classes and give each one a positive UINT32 `semanticId`. Assign each
+selected occurrence's `semanticId` and unique positive UINT32 `instanceId`
+in `instances`. Remove rows for objects you want to leave unlabelled.
+Capture rejects a stale source receipt, scene or unit mismatch, and a
+label whose authored occurrence has no visible geometry in the selected
+scene. Regenerate the template after an asset revision and review the
+mapping before capturing again.
+
+Each glTF frame is one OpenEXR with these aligned channels:
+
+| Channels | Type | Meaning |
+| --- | --- | --- |
+| `R`, `G`, `B` | FLOAT | Scene-linear sRGB |
+| `Z` | FLOAT | Positive axial depth in metres, zero for no observation |
+| `InstanceID`, `ClassID` | UINT | Exact sidecar instance and class IDs, zero for background and unlabelled surfaces |
+| `N.X`, `N.Y`, `N.Z` | FLOAT, optional | G-buffer shading normal in the REP-103 world frame of `worldFromCamera` |
+
+Vector normals use +X forward, +Y left and +Z up. They include the
+renderer's normal mapping and double-sided orientation. Unlabelled
+opaque objects still occlude labelled objects and retain depth and
+available normals. Alpha-mask cutouts follow the material cutoff.
+The capture rejects active alpha-blended or transmissive materials and
+Gaussian splats. This keeps surface labels and depth aligned to the
+scene's opaque and masked surfaces. Invalid depth and normals are zero.
+RGB can still show the background. Distortion and depth augmentation
+use the existing calibrated camera rules. With `GroundTruthZ`, the labels
+and normals align to that channel's surface.
+
+`dataset.json` version 2 references the canonical `labels.json`
+and records the source receipt, units, and channel policy. Frame JSON
+records intrinsics, pose, and top-left pixel convention. Existing BIM
+datasets retain version 1 and their `SemanticID` channel. Lighting
+variation is supported for glTF. Captured materials use their authored
+values.
 
 ## Replay fixed-tick base poses
 

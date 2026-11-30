@@ -122,7 +122,7 @@ def camera_pose(tick):
             (x + cosine * mx - sine * my, y + sine * mx + cosine * my, z + mz, 1))
 
 
-def read_exr(path, *, include_ground_truth=False):
+def read_exr(path, *, include_ground_truth=False, expected_channels=None):
     # OpenEXR v2 scanlines. Decode IDs directly as UINT; a float image loader
     # can silently change instance IDs above the exact binary32 integer range.
     def c_string(data, start):
@@ -154,7 +154,10 @@ def read_exr(path, *, include_ground_truth=False):
         cursor += 16
         assert name not in channels and x_sample == y_sample == 1, (path, name)
         channels[name] = pixel_type
-    expected_channels = dict(CHANNELS, GroundTruthZ=2) if include_ground_truth else CHANNELS
+    if expected_channels is None:
+        expected_channels = CHANNELS
+    if include_ground_truth:
+        expected_channels = dict(expected_channels, GroundTruthZ=2)
     assert cursor == len(channel_list) - 1 and channels == expected_channels, (path, channels)
 
     planes = {name: [None] * HEIGHT for name in channels}

@@ -361,6 +361,12 @@ void Application::initVulkan() {
 }
 
 void Application::mainLoop() {
+  if (!config_.sensorGltfLabelTemplate.empty()) {
+    renderer_->settlePendingModelLoads();
+    renderer_->writeGltfSensorLabelTemplate(config_.sensorGltfLabelTemplate);
+    onMainLoop();
+    return;
+  }
   if (config_.sensorCameraPlayback) {
     sensorCameraCaptureLoop();
     return;

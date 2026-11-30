@@ -5,6 +5,7 @@
 #include "Container/robotics/SensorCamera.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
@@ -37,5 +38,22 @@ struct EncodedSensorCameraFrame {
     std::span<const float> rgba, std::span<const SceneDataCapturePixel> surfaces,
     std::span<const robotics::BimSensorLabel> objectLabels,
     const robotics::SensorCameraSettings& settings, const robotics::SensorCameraFrame& frame);
+
+struct GltfSensorObjectLabel {
+  uint32_t instanceId{};
+  uint32_t classId{};
+};
+
+// Version-2 glTF frames use exact UINT InstanceID and ClassID channels.
+// objectLabels is indexed by primary-scene GPU pick ID minus one. An
+// unlabelled surface has zero IDs and retains its valid RGB and axial depth.
+// Optional N.X, N.Y and N.Z FLOAT channels are G-buffer shading normals
+// expressed in the same REP-103 world frame as worldFromCamera. Normals use
+// the same nearest surface as labels, including through lens distortion.
+[[nodiscard]] EncodedSensorCameraFrame encodeGltfSensorCameraFrame(
+    std::span<const float> rgba, std::span<const SceneDataCapturePixel> surfaces,
+    std::span<const GltfSensorObjectLabel> objectLabels,
+    const robotics::SensorCameraSettings& settings, const robotics::SensorCameraFrame& frame,
+    bool includeNormals);
 
 } // namespace container::renderer

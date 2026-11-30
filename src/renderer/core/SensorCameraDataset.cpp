@@ -13,6 +13,7 @@
 #include <numbers>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 namespace container::renderer {
@@ -84,7 +85,9 @@ std::optional<Coordinate> sourceCoordinate(uint32_t x, uint32_t y,
   return std::nullopt;
 }
 
-robotics::BimSensorLabel labelFor(uint32_t id, std::span<const robotics::BimSensorLabel> labels) {
+struct ObjectLabel { uint32_t instanceId, classId; };
+
+ObjectLabel labelFor(uint32_t id, std::span<const robotics::BimSensorLabel> labels) {
   if (id == gpu::kPickIdNone) return {};
   const auto slot = id & gpu::kPickIdObjectMask;
   if ((id & ~gpu::kPickIdObjectMask) != gpu::kPickIdBimMask || slot == 0 || slot > labels.size())
@@ -92,7 +95,17 @@ robotics::BimSensorLabel labelFor(uint32_t id, std::span<const robotics::BimSens
   const auto label = labels[slot - 1];
   if (label.instanceId == 0 || label.semanticId == 0)
     throw std::invalid_argument("Sensor camera BIM surface lacks an instance or semantic label");
-  return label;
+  return {label.instanceId, label.semanticId};
+}
+
+ObjectLabel labelFor(uint32_t id, std::span<const GltfSensorObjectLabel> labels) {
+  if (id == gpu::kPickIdNone) return {};
+  if (id > gpu::kPickIdObjectMask || id > labels.size())
+    throw std::invalid_argument("Sensor camera surface contains an unmapped glTF pick ID");
+  const auto label = labels[id - 1];
+  if ((label.instanceId == 0) != (label.classId == 0))
+    throw std::invalid_argument("Sensor camera glTF labels require both IDs or neither");
+  return {label.instanceId, label.classId};
 }
 
 float rgb(std::span<const float> pixels, uint32_t width, uint32_t height, Coordinate source, size_t channel) {
@@ -130,14 +143,13 @@ Json matrix(const glm::dmat4& value) {
   return columns;
 }
 
-} // namespace
-
-void EncodedSensorCameraFrame::FreeExr::operator()(unsigned char* bytes) const noexcept { std::free(bytes); }
-
-EncodedSensorCameraFrame encodeSensorCameraFrame(
+template <class Label>
+EncodedSensorCameraFrame encodeFrame(
     std::span<const float> rgba, std::span<const SceneDataCapturePixel> surfaces,
-    std::span<const robotics::BimSensorLabel> objectLabels,
-    const robotics::SensorCameraSettings& settings, const robotics::SensorCameraFrame& frame) {
+    std::span<const Label> objectLabels, const robotics::SensorCameraSettings& settings,
+    const robotics::SensorCameraFrame& frame, bool includeNormals) {
+  constexpr bool gltf = std::is_same_v<Label, GltfSensorObjectLabel>;
+  constexpr const char* classChannel = gltf ? "ClassID" : "SemanticID";
   robotics::validateSensorCameraSettings(settings);
   robotics::validateSensorCameraFrame(frame);
   const bool rgbNoiseEnabled = settings.rgbNoiseStdDevLinear > 0;
@@ -145,7 +157,7 @@ EncodedSensorCameraFrame encodeSensorCameraFrame(
       (settings.appearance->lightingVariation > 0 || settings.appearance->materialVariation > 0);
   const bool groundTruthEnabled = rgbNoiseEnabled || settings.depthDropoutProbability > 0 || appearanceEnabled;
   constexpr auto maximum = std::numeric_limits<int>::max();
-  const auto bytesPerPixel = groundTruthEnabled ? 28 : 24;
+  const auto bytesPerPixel = (6 + int(groundTruthEnabled) + (includeNormals ? 3 : 0)) * 4;
   const auto count = uint64_t(settings.width) * settings.height;
   if (settings.width > uint32_t(maximum / bytesPerPixel) || settings.height > uint32_t(maximum) ||
       surfaces.size() != count || rgba.size() != count * 4)
@@ -155,15 +167,23 @@ EncodedSensorCameraFrame encodeSensorCameraFrame(
     for (size_t channel = 0; channel < 3; ++channel)
       if (!std::isfinite(rgba[4 * pixel + channel]))
         throw std::invalid_argument("Sensor camera scene-linear RGB must be finite");
-    (void)labelFor(surfaces[pixel].objectId, objectLabels);
-    if (surfaces[pixel].objectId != 0 &&
-        (!(surfaces[pixel].depth > 0) || !std::isfinite(surfaces[pixel].depth)))
-      throw std::invalid_argument("Sensor camera BIM surface has invalid axial metric depth");
+    const auto& surface = surfaces[pixel];
+    (void)labelFor(surface.objectId, objectLabels);
+    if (surface.objectId == gpu::kPickIdNone) continue;
+    if (!(surface.depth > 0) || !std::isfinite(surface.depth))
+      throw std::invalid_argument(gltf ? "Sensor camera glTF surface has invalid axial metric depth"
+                                      : "Sensor camera BIM surface has invalid axial metric depth");
+    if (includeNormals &&
+        (!std::isfinite(surface.normalX) || !std::isfinite(surface.normalY) || !std::isfinite(surface.normalZ)))
+      throw std::invalid_argument("Sensor camera glTF surface has an invalid shading normal");
   }
   std::array<std::vector<float>, 4> colorsAndDepth;
   for (auto& plane : colorsAndDepth) plane.resize(static_cast<size_t>(count));
   std::vector<float> groundTruthDepth(groundTruthEnabled ? static_cast<size_t>(count) : 0);
-  std::vector<uint32_t> instances(static_cast<size_t>(count)), semantics(static_cast<size_t>(count));
+  std::vector<uint32_t> instances(static_cast<size_t>(count)), classes(static_cast<size_t>(count));
+  std::array<std::vector<float>, 3> normals;
+  if (includeNormals)
+    for (auto& plane : normals) plane.resize(static_cast<size_t>(count));
   uint64_t unmapped = 0, rangeRejected = 0, depthDropped = 0;
   const auto depthKey = mix(mix(settings.depthNoiseSeed) ^ frame.sampleIndex);
   const auto dropoutKey = mix(depthKey ^ depthDropoutStream);
@@ -186,14 +206,23 @@ EncodedSensorCameraFrame encodeSensorCameraFrame(
       const auto sourcePixel = size_t(static_cast<uint32_t>(source->y)) * settings.width +
                                static_cast<uint32_t>(source->x);
       const auto& surface = surfaces[sourcePixel];
-      if (surface.objectId == 0) continue;
+      if (surface.objectId == gpu::kPickIdNone) continue;
       const auto label = labelFor(surface.objectId, objectLabels);
       double depth = surface.depth;
       if (depth < settings.nearMeters || depth > settings.farMeters) { ++rangeRejected; continue; }
+      const auto storeSurfaceChannels = [&] {
+        instances[destination] = label.instanceId;
+        classes[destination] = label.classId;
+        if (includeNormals) {
+          // Match rendererToRosTransform(1): renderer -Z forward, -X left and +Y up.
+          normals[0][destination] = -surface.normalZ;
+          normals[1][destination] = -surface.normalX;
+          normals[2][destination] = surface.normalY;
+        }
+      };
       if (groundTruthEnabled) {
         groundTruthDepth[destination] = surface.depth;
-        instances[destination] = label.instanceId;
-        semantics[destination] = label.semanticId;
+        storeSurfaceChannels();
       }
       if (settings.depthDropoutProbability > 0) {
         const auto uniform = double(mix(dropoutKey ^ uint64_t(destination)) >> 11) * 0x1.0p-53;
@@ -209,14 +238,13 @@ EncodedSensorCameraFrame encodeSensorCameraFrame(
         continue;
       }
       colorsAndDepth[3][destination] = storedDepth;
-      instances[destination] = label.instanceId;
-      semantics[destination] = label.semanticId;
+      if (!groundTruthEnabled) storeSurfaceChannels();
     }
   }
 
-  std::array<EXRChannelInfo, 7> channels{};
-  std::array<int, 7> types{};
-  std::array<unsigned char*, 7> images{};
+  std::array<EXRChannelInfo, 10> channels{};
+  std::array<int, 10> types{};
+  std::array<unsigned char*, 10> images{};
   int channelCount = 0;
   const auto addChannel = [&](const char* name, int type, auto& plane) {
     std::memcpy(channels[channelCount].name, name, std::strlen(name) + 1);
@@ -225,11 +253,17 @@ EncodedSensorCameraFrame encodeSensorCameraFrame(
     ++channelCount;
   };
   addChannel("B", TINYEXR_PIXELTYPE_FLOAT, colorsAndDepth[2]);
+  if constexpr (gltf) addChannel(classChannel, TINYEXR_PIXELTYPE_UINT, classes);
   addChannel("G", TINYEXR_PIXELTYPE_FLOAT, colorsAndDepth[1]);
   if (groundTruthEnabled) addChannel("GroundTruthZ", TINYEXR_PIXELTYPE_FLOAT, groundTruthDepth);
   addChannel("InstanceID", TINYEXR_PIXELTYPE_UINT, instances);
+  if (includeNormals) {
+    addChannel("N.X", TINYEXR_PIXELTYPE_FLOAT, normals[0]);
+    addChannel("N.Y", TINYEXR_PIXELTYPE_FLOAT, normals[1]);
+    addChannel("N.Z", TINYEXR_PIXELTYPE_FLOAT, normals[2]);
+  }
   addChannel("R", TINYEXR_PIXELTYPE_FLOAT, colorsAndDepth[0]);
-  addChannel("SemanticID", TINYEXR_PIXELTYPE_UINT, semantics);
+  if constexpr (!gltf) addChannel(classChannel, TINYEXR_PIXELTYPE_UINT, classes);
   addChannel("Z", TINYEXR_PIXELTYPE_FLOAT, colorsAndDepth[3]);
   EXRHeader header;
   InitEXRHeader(&header);
@@ -258,7 +292,7 @@ EncodedSensorCameraFrame encodeSensorCameraFrame(
     distortion = {{"model", "Brown-Conrady"}, {"k1", lens.k1}, {"k2", lens.k2},
                    {"p1", lens.p1}, {"p2", lens.p2}, {"k3", lens.k3}};
   }
-  Json metadata{{"schema", "container.sensor-camera-frame"}, {"version", 1},
+  Json metadata{{"schema", "container.sensor-camera-frame"}, {"version", gltf ? 2 : 1},
       {"tick", frame.tick}, {"seconds", frame.seconds}, {"sampleIndex", frame.sampleIndex},
       {"intrinsics", {{"width", settings.width}, {"height", settings.height}, {"fx", settings.fx},
                        {"fy", settings.fy}, {"cx", settings.cx}, {"cy", settings.cy},
@@ -267,13 +301,27 @@ EncodedSensorCameraFrame encodeSensorCameraFrame(
       {"cameraAxes", "+X right, +Y up, -Z forward"}, {"matrixLayout", "column-major"},
       {"imageOrigin", "top-left"}, {"pixelCenters", "i+0.5,j+0.5"}, {"backgroundId", 0},
       {"channels", {{"R", "scene-linear FLOAT"}, {"G", "scene-linear FLOAT"}, {"B", "scene-linear FLOAT"},
-                    {"Z", "axial metres FLOAT; zero invalid/background"}, {"InstanceID", "UINT"}, {"SemanticID", "UINT"}}},
+                    {"Z", "axial metres FLOAT; zero invalid/background"}, {"InstanceID", "UINT"}, {classChannel, "UINT"}}},
       {"distortion", distortion}, {"resampling", {{"RGB", "bilinear"}, {"depthAndLabels", "nearest, same source coordinate"},
                                                   {"unmapped", "all channels zero"}}},
       {"depthNoise", {{"model", "independent Gaussian"}, {"stdDevMeters", settings.depthNoiseStdDevMeters},
                       {"seed", settings.depthNoiseSeed}, {"key", "seed,sampleIndex,destinationPixel"},
                       {"outOfRange", "zero depth and labels; RGB retained"}}},
       {"unmappedPixelCount", unmapped}, {"rangeRejectedPixelCount", rangeRejected}};
+  if constexpr (gltf) {
+    metadata["sourceKind"] = "gltf";
+    metadata["surfacePolicy"] = "opaque and alpha-mask surfaces";
+    metadata["unlabelledSurface"] = "Zero InstanceID and ClassID. RGB and valid depth are retained.";
+    if (includeNormals) {
+      metadata["normalSpace"] = "REP-103 world";
+      metadata["normalAxes"] = "+X forward, +Y left, +Z up";
+      metadata["normalSource"] = "G-buffer shading normals with normal maps and double-sided back-face orientation";
+      metadata["normalValidity"] = groundTruthEnabled ? "Nonzero GroundTruthZ" : "Nonzero Z";
+      metadata["resampling"]["normals"] = "nearest, same source coordinate as depth and labels";
+      constexpr const char* normalEncoding = "FLOAT shading normal component";
+      metadata["channels"].update({{"N.X", normalEncoding}, {"N.Y", normalEncoding}, {"N.Z", normalEncoding}});
+    }
+  }
   if (groundTruthEnabled) {
     metadata["channels"]["GroundTruthZ"] = "axial metres FLOAT before observation noise; zero invalid/background";
     metadata["depthNoise"]["dropoutProbability"] = settings.depthDropoutProbability;
@@ -289,6 +337,25 @@ EncodedSensorCameraFrame encodeSensorCameraFrame(
                               {"materialVariation", settings.appearance->materialVariation}};
   encoded.metadataJson = metadata.dump(2) + '\n';
   return encoded;
+}
+
+} // namespace
+
+void EncodedSensorCameraFrame::FreeExr::operator()(unsigned char* bytes) const noexcept { std::free(bytes); }
+
+EncodedSensorCameraFrame encodeSensorCameraFrame(
+    std::span<const float> rgba, std::span<const SceneDataCapturePixel> surfaces,
+    std::span<const robotics::BimSensorLabel> objectLabels,
+    const robotics::SensorCameraSettings& settings, const robotics::SensorCameraFrame& frame) {
+  return encodeFrame(rgba, surfaces, objectLabels, settings, frame, false);
+}
+
+EncodedSensorCameraFrame encodeGltfSensorCameraFrame(
+    std::span<const float> rgba, std::span<const SceneDataCapturePixel> surfaces,
+    std::span<const GltfSensorObjectLabel> objectLabels,
+    const robotics::SensorCameraSettings& settings, const robotics::SensorCameraFrame& frame,
+    bool includeNormals) {
+  return encodeFrame(rgba, surfaces, objectLabels, settings, frame, includeNormals);
 }
 
 } // namespace container::renderer

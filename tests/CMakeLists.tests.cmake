@@ -3628,6 +3628,12 @@ add_custom_test(sensor_camera_tests
     VulkanSceneRenderer_robotics_sensors nlohmann_json::nlohmann_json
 )
 
+add_custom_test(gltf_sensor_label_tests
+    ${TESTS_DIR}/robotics/gltf_sensor_label_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_sensors
+)
+set_tests_properties(gltf_sensor_label_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
+
 add_custom_test(collision_sensor_camera_tests
     ${TESTS_DIR}/robotics/collision_sensor_camera_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_robotics_sensors
@@ -3724,6 +3730,14 @@ if(Python3_Interpreter_FOUND)
             --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
             --output "${TEST_RESULTS_DIR}/bim-sensor-camera" --managed-output)
     set_tests_properties(bim_sensor_camera_gpu_regression PROPERTIES
+        LABELS "robotics;requires-vulkan;requires-display"
+        RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
+    add_test(NAME gltf_sensor_camera_gpu_regression
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${TEST_VALIDATION_DIR}/gltf_sensor_camera_runtime_regression.py"
+            --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+            --output "${TEST_RESULTS_DIR}/gltf-sensor-camera" --managed-output)
+    set_tests_properties(gltf_sensor_camera_gpu_regression PROPERTIES
         LABELS "robotics;requires-vulkan;requires-display"
         RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
     if(ENABLE_PHYSICS)

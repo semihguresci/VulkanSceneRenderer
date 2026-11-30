@@ -345,4 +345,107 @@ TEST(SensorCameraDataset, RejectsMisalignedNonfiniteOrUnlabelledForegroundBefore
   EXPECT_THROW((void)encodeSensorCameraFrame(rgba, pixels, labels, settings, scaled), std::invalid_argument);
 }
 
+TEST(SensorCameraDataset, GltfFramesRoundTripExactUintLabelsAndRep103ShadingNormals) {
+  const auto settings = camera(5, 1);
+  SensorCameraFrame frame{.tick = 45, .seconds = .75, .sampleIndex = 3};
+  frame.worldFromCamera[3] = {10, -20, 30, 1};
+  const std::array<float, 20> rgba{
+      .5f, .25f, .75f, 1, 2, 3, 4, 1, 10, 16, 8, 1, 4, 8, 16, 1, 11, 12, 13, 1};
+  const auto nan = std::numeric_limits<float>::quiet_NaN();
+  const std::array<SceneDataCapturePixel, 5> pixels{{
+      {nan, nan, nan, nan, 0}, {2.25f, 1, 0, 0, 1}, {3.5f, 0, 1, 0, 2},
+      {4.75f, 0, 0, 1, 3}, {.05f, 0, 0, 1, 1}}};
+  const std::array labels{GltfSensorObjectLabel{0xf1234567u, 0xe2345678u},
+                         GltfSensorObjectLabel{}, GltfSensorObjectLabel{0x01000001u, 0xe2345678u}};
+  const auto encoded = encodeGltfSensorCameraFrame(rgba, pixels, labels, settings, frame, true);
+  Decoded image;
+  ASSERT_NO_THROW(image.read(encoded));
+  EXPECT_EQ(image.image.width, 5);
+  EXPECT_EQ(image.header.num_channels, 9);
+  const std::array<float, 5> depth{0, 2.25f, 3.5f, 4.75f, 0};
+  const std::array<uint32_t, 5> instances{0, 0xf1234567u, 0, 0x01000001u, 0};
+  const std::array<uint32_t, 5> classes{0, 0xe2345678u, 0, 0xe2345678u, 0};
+  const std::array<std::array<float, 3>, 5> normals{{
+      {0, 0, 0}, {0, -1, 0}, {0, 0, 1}, {-1, 0, 0}, {0, 0, 0}}};
+  for (size_t pixel = 0; pixel < pixels.size(); ++pixel) {
+    EXPECT_FLOAT_EQ(image.floats("R")[pixel], rgba[4 * pixel]);
+    EXPECT_FLOAT_EQ(image.floats("G")[pixel], rgba[4 * pixel + 1]);
+    EXPECT_FLOAT_EQ(image.floats("B")[pixel], rgba[4 * pixel + 2]);
+    EXPECT_FLOAT_EQ(image.floats("Z")[pixel], depth[pixel]);
+    EXPECT_EQ(image.integers("InstanceID")[pixel], instances[pixel]);
+    EXPECT_EQ(image.integers("ClassID")[pixel], classes[pixel]);
+    EXPECT_FLOAT_EQ(image.floats("N.X")[pixel], normals[pixel][0]);
+    EXPECT_FLOAT_EQ(image.floats("N.Y")[pixel], normals[pixel][1]);
+    EXPECT_FLOAT_EQ(image.floats("N.Z")[pixel], normals[pixel][2]);
+  }
+  const auto metadata = nlohmann::json::parse(encoded.metadataJson);
+  EXPECT_EQ(metadata.at("schema"), "container.sensor-camera-frame");
+  EXPECT_EQ(metadata.at("version"), 2);
+  EXPECT_EQ(metadata.at("sourceKind"), "gltf");
+  EXPECT_EQ(metadata.at("worldFromCamera").at(3), nlohmann::json::array({10., -20., 30., 1.}));
+  EXPECT_EQ(metadata.at("normalSpace"), "REP-103 world");
+  EXPECT_EQ(metadata.at("normalValidity"), "Nonzero Z");
+  EXPECT_EQ(metadata.at("backgroundId"), 0);
+  EXPECT_EQ(metadata.at("channels").at("ClassID"), "UINT");
+  EXPECT_FALSE(metadata.at("channels").contains("SemanticID"));
+  EXPECT_EQ(metadata.at("rangeRejectedPixelCount"), 1);
+
+  const auto withoutNormals = encodeGltfSensorCameraFrame(rgba, pixels, labels, settings, frame, false);
+  Decoded plain;
+  ASSERT_NO_THROW(plain.read(withoutNormals));
+  EXPECT_EQ(plain.header.num_channels, 6);
+  EXPECT_EQ(plain.integers("ClassID")[1], 0xe2345678u);
+  const auto plainMetadata = nlohmann::json::parse(withoutNormals.metadataJson);
+  EXPECT_FALSE(plainMetadata.contains("normalSpace"));
+  EXPECT_FALSE(plainMetadata.at("channels").contains("N.X"));
+}
+
+TEST(SensorCameraDataset, GltfLensPullKeepsNormalsAndLabelsAlignedWithIdealDepthAfterDropout) {
+  auto settings = camera(3, 1);
+  settings.distortion = SensorCameraDistortion{.k1 = 1};
+  settings.depthDropoutProbability = 1;
+  const std::array<float, 12> rgba{0, 0, 0, 1, 10, 20, 30, 1, 20, 40, 60, 1};
+  const std::array<SceneDataCapturePixel, 3> pixels{{{1, 1, 0, 0, 1}, {2, 0, 1, 0, 2}, {3, 0, 0, 1, 3}}};
+  const std::array labels{GltfSensorObjectLabel{11, 21}, GltfSensorObjectLabel{12, 22}, GltfSensorObjectLabel{13, 23}};
+  const auto encoded = encodeGltfSensorCameraFrame(rgba, pixels, labels, settings, {}, true);
+  Decoded image;
+  ASSERT_NO_THROW(image.read(encoded));
+  EXPECT_EQ(image.header.num_channels, 10);
+  // For output pixel 1, the inverse lens mixes RGB while the nearest surface is pixel 1.
+  EXPECT_NEAR(image.floats("R")[1], 6.823278038280193, 1e-5);
+  EXPECT_EQ(nlohmann::json::parse(encoded.metadataJson).at("normalValidity"), "Nonzero GroundTruthZ");
+  for (const auto pixel : {1u, 2u}) {
+    EXPECT_FLOAT_EQ(image.floats("Z")[pixel], 0);
+    EXPECT_FLOAT_EQ(image.floats("GroundTruthZ")[pixel], 2);
+    EXPECT_FLOAT_EQ(image.floats("N.X")[pixel], 0);
+    EXPECT_FLOAT_EQ(image.floats("N.Y")[pixel], 0);
+    EXPECT_FLOAT_EQ(image.floats("N.Z")[pixel], 1);
+    EXPECT_EQ(image.integers("InstanceID")[pixel], 12u);
+    EXPECT_EQ(image.integers("ClassID")[pixel], 22u);
+  }
+}
+
+TEST(SensorCameraDataset, GltfRejectsInvalidPickIdsPartialLabelsAndNonfiniteRequestedNormals) {
+  const auto settings = camera(1, 1);
+  const std::array<float, 4> rgba{};
+  std::array<SceneDataCapturePixel, 1> pixels{{{2, 0, 1, 0, 1}}};
+  std::array labels{GltfSensorObjectLabel{1, 1}};
+  const auto encode = [&](bool includeNormals) {
+    (void)encodeGltfSensorCameraFrame(rgba, pixels, labels, settings, {}, includeNormals);
+  };
+  for (const auto badId : {2u, bim | 1, container::gpu::kPickIdLightMask | 1}) {
+    pixels[0].objectId = badId;
+    EXPECT_THROW(encode(true), std::invalid_argument);
+  }
+  pixels[0].objectId = 1;
+  for (const auto partial : {GltfSensorObjectLabel{0, 1}, GltfSensorObjectLabel{1, 0}}) {
+    labels[0] = partial;
+    EXPECT_THROW(encode(false), std::invalid_argument);
+  }
+  labels[0] = {};
+  pixels[0].normalX = std::numeric_limits<float>::infinity();
+  EXPECT_THROW(encode(true), std::invalid_argument);
+  EXPECT_NO_THROW(encode(false));
+}
+
 } // namespace

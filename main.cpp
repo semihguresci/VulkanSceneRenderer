@@ -8,6 +8,7 @@
 #include "Container/renderer/effects/DisplayGradePreset.h"
 #include "Container/renderer/lighting/SkyPreset.h"
 #include "Container/renderer/pathtracing/ReferenceFireflyClamp.h"
+#include "Container/robotics/GltfSensorLabels.h"
 #include "Container/robotics/SensorCamera.h"
 #include "Container/robotics/TwinTelemetry.h"
 #include "Container/utility/PersistentPipelineCache.h"
@@ -466,7 +467,10 @@ void printCommandLineHelp() {
   --screenshot PATH             Capture window PNG or scene-linear EXR
   --screenshot-viewport         Omit editor overlays from PNG capture
   --capture-data                Add depth, normals and object IDs to a glTF Scene EXR capture
-  --sensor-camera FILE          Capture a calibrated BIM camera dataset from a JSON spec
+  --sensor-camera FILE          Capture a calibrated BIM or glTF camera dataset from a JSON spec
+  --sensor-gltf-labels FILE     Use this required label sidecar for a glTF or GLB sensor capture
+  --sensor-normals              Add REP-103 world shading normals to glTF sensor frames
+  --write-sensor-gltf-labels FILE  Write a new editable label sidecar for the active glTF scene
   --sensor-trajectory FILE      Use fixed-tick BimRoboticsSim poses for the sensor camera
   --sensor-output DIRECTORY     Create a new output directory for the camera dataset
   --sensor-benchmark FILE       Record calibrated camera timing to a new JSON file
@@ -531,6 +535,7 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
   ReferenceOidnQuality handoffOidn = ReferenceOidnQuality::Off;
   bool handoffOptix = false;
   std::filesystem::path sensorCameraSpec;
+  std::filesystem::path sensorGltfLabelPath;
   std::optional<std::filesystem::path> sensorTrajectory;
   std::filesystem::path bimTwinReplayPath;
   bool bimTwinFollow = false;
@@ -1041,6 +1046,22 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     }
     if (arg == "--sensor-camera") {
       sensorCameraSpec = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
+      continue;
+    }
+    if (arg == "--sensor-gltf-labels") {
+      sensorGltfLabelPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
+      if (sensorGltfLabelPath.empty())
+        throw std::invalid_argument("--sensor-gltf-labels requires a file path");
+      continue;
+    }
+    if (arg == "--sensor-normals") {
+      config.sensorIncludeNormals = true;
+      continue;
+    }
+    if (arg == "--write-sensor-gltf-labels") {
+      config.sensorGltfLabelTemplate = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
+      if (config.sensorGltfLabelTemplate.empty())
+        throw std::invalid_argument("--write-sensor-gltf-labels requires a file path");
       continue;
     }
     if (arg == "--sensor-trajectory") {
@@ -1662,18 +1683,43 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     if (bimTwinFollow)
       config.bimTwinFollowPath = std::move(bimTwinReplayPath);
   }
+  if (!config.sensorGltfLabelTemplate.empty()) {
+    const auto model = container::util::pathFromUtf8(config.modelPath);
+    const auto extension = lowerAscii(container::util::pathToUtf8(model.extension()));
+    if ((extension != ".gltf" && extension != ".glb") || !config.bimModelPath.empty() ||
+        vdbSourceCount != 0 || !config.aslPosePath.empty())
+      throw std::invalid_argument("--write-sensor-gltf-labels requires one glTF or GLB model");
+    if (!sensorCameraSpec.empty() || !config.screenshotCapturePath.empty() ||
+        !config.temporalCaptureSequencePath.empty() || !config.sceneExportPath.empty() ||
+        !config.pathSampleSeries.empty() || config.gfxrecon.enabled())
+      throw std::invalid_argument("--write-sensor-gltf-labels is a separate metadata export");
+    config.windowVisible = false;
+    config.windowDecorated = false;
+    config.enableGui = false;
+    config.gltfAnimationPlaying = false;
+  }
   if (sensorCameraSpec.empty()) {
     if (sensorTrajectory || !config.sensorDatasetPath.empty() || !config.sensorBenchmarkPath.empty() ||
-        !config.sensorSourceNamespace.empty() || config.sensorMetersPerRendererUnit)
-      throw std::invalid_argument("Sensor trajectory, output, benchmark, namespace and unit override require --sensor-camera");
+        !config.sensorSourceNamespace.empty() || config.sensorMetersPerRendererUnit ||
+        !sensorGltfLabelPath.empty() || config.sensorIncludeNormals)
+      throw std::invalid_argument("Sensor trajectory, output, benchmark and label options require --sensor-camera");
   } else {
     if (config.sensorDatasetPath.empty())
       throw std::invalid_argument("--sensor-camera requires --sensor-output DIRECTORY");
-    const auto model = container::util::pathFromUtf8(config.bimModelPath);
-    const auto ext = lowerAscii(container::util::pathToUtf8(model.extension()));
-    if ((ext != ".ifc" && ext != ".ifcx" && ext != ".bim") || !config.modelPath.empty() ||
-        vdbSourceCount != 0 || !config.aslPosePath.empty())
-      throw std::invalid_argument("--sensor-camera requires --model pointing to one IFC, IFCX or BIM model");
+    const auto primary = container::util::pathFromUtf8(config.modelPath);
+    const auto bim = container::util::pathFromUtf8(config.bimModelPath);
+    const auto primaryExtension = lowerAscii(container::util::pathToUtf8(primary.extension()));
+    const auto bimExtension = lowerAscii(container::util::pathToUtf8(bim.extension()));
+    const bool gltfCapture = (primaryExtension == ".gltf" || primaryExtension == ".glb") && bim.empty();
+    const bool bimCapture = (bimExtension == ".ifc" || bimExtension == ".ifcx" || bimExtension == ".bim") && primary.empty();
+    if ((!gltfCapture && !bimCapture) || vdbSourceCount != 0 || !config.aslPosePath.empty())
+      throw std::invalid_argument("--sensor-camera requires a single IFC, IFCX, BIM, glTF or GLB model");
+    if (gltfCapture && sensorGltfLabelPath.empty())
+      throw std::invalid_argument("A glTF sensor capture requires --sensor-gltf-labels FILE");
+    if (gltfCapture && (!config.sensorSourceNamespace.empty() || config.sensorMetersPerRendererUnit))
+      throw std::invalid_argument("Use the glTF label sidecar and --import-scale to declare glTF identities and units");
+    if (bimCapture && (!sensorGltfLabelPath.empty() || config.sensorIncludeNormals))
+      throw std::invalid_argument("--sensor-gltf-labels and --sensor-normals require a glTF or GLB model");
     if (config.renderTechnique != "deferred-raster" || config.msaaSamples != 1 ||
         config.taa.enabled || config.upscaling.mode != container::renderer::UpscaleMode::Native ||
         (!config.displayModeOverride.empty() && config.displayModeOverride != "lit"))
@@ -1683,10 +1729,19 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
         !config.sceneExportPath.empty() || config.gfxrecon.enabled() || config.physicsDemo ||
         !displayGradeOutput.empty() || !skyPresetOutput.empty())
       throw std::invalid_argument("--sensor-camera owns the capture sequence and output format");
-    if (config.sensorSourceNamespace.empty())
-      config.sensorSourceNamespace = container::util::pathToUtf8(model.stem());
+    if (gltfCapture) {
+      config.sensorGltfLabels = std::make_shared<const container::robotics::GltfSensorLabelMap>(
+          container::robotics::readGltfSensorLabels(sensorGltfLabelPath));
+      config.gltfAnimationPlaying = false;
+      config.geometryLodErrorPixels = 0.0f;
+    } else if (config.sensorSourceNamespace.empty()) {
+      config.sensorSourceNamespace = container::util::pathToUtf8(bim.stem());
+    }
     config.sensorCameraPlayback = std::make_shared<const container::robotics::SensorCameraPlayback>(
         container::robotics::loadSensorCameraPlayback(sensorCameraSpec, sensorTrajectory));
+    if (gltfCapture && config.sensorCameraPlayback->settings.appearance &&
+        config.sensorCameraPlayback->settings.appearance->materialVariation != 0.0)
+      throw std::invalid_argument("glTF sensor capture supports lighting variation and the authored materials");
     config.windowWidth = config.sensorCameraPlayback->settings.width;
     config.windowHeight = config.sensorCameraPlayback->settings.height;
     config.windowVisible = false;
