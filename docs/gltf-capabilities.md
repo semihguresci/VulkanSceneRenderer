@@ -7,6 +7,9 @@ checked before external buffers, image decoding or runtime mesh/material
 creation. `LoadSourceModel` applies the same policy to material-only assets.
 The encoded input and geometry budgets remain active for bounded imports.
 
+The optional mechanical CAD converter produces portable GLB assemblies for
+this same import path. [Mechanical STEP assembly import](mechanical-step-import.md)
+
 The runtime supports glTF **2.0**. `asset.version` and an authored
 `asset.minVersion` must be decimal `major.minor` strings. Other major versions
 are rejected. A newer 2.x version is accepted with a warning when its minimum

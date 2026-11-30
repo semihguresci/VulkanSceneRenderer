@@ -17,3 +17,6 @@ tests/fixtures/robotics/doorway.ifc text eol=lf
 tests/fixtures/robotics/lidar-corner.ifc text eol=lf
 tests/fixtures/robotics/room-connectivity.ifc text eol=lf
 tests/fixtures/robotics/navigation/offset-hall.ifc text eol=lf
+
+# The STEP conversion report fingerprints the original fixture bytes.
+tests/fixtures/mechanical_step/shared-brackets-ap242.step text eol=lf whitespace=-blank-at-eol
