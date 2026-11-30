@@ -160,11 +160,15 @@ bool AppendIfcTerrainMesh(geometry::dotbim::Model& model,
   const uint32_t vertexBase = static_cast<uint32_t>(model.vertices.size());
   const uint32_t indexBase = static_cast<uint32_t>(model.indices.size());
   if (!model.topologyVertexIds.empty()) {
-    const auto maxTopologyId = *std::ranges::max_element(model.topologyVertexIds);
-    if (model.topologyVertexIds.size() != vertexBase || surface.vertices.size() > UINT32_MAX - maxTopologyId)
+    uint32_t nextTopologyId = 0;
+    for (const uint32_t id : model.topologyVertexIds) {
+      // IFC uses UINT32_MAX when a vertex has no authored topology witness.
+      if (id != UINT32_MAX) nextTopologyId = (std::max)(nextTopologyId, id + 1u);
+    }
+    if (model.topologyVertexIds.size() != vertexBase || surface.vertices.size() > UINT32_MAX - nextTopologyId)
       throw std::runtime_error("The terrain would exceed the scene topology budget.");
     for (size_t i = 0; i < surface.vertices.size(); ++i)
-      model.topologyVertexIds.push_back(maxTopologyId + 1 + static_cast<uint32_t>(i));
+      model.topologyVertexIds.push_back(nextTopologyId + static_cast<uint32_t>(i));
   }
   glm::vec3 low(std::numeric_limits<float>::max());
   glm::vec3 high(-std::numeric_limits<float>::max());
