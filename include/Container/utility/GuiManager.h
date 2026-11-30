@@ -73,6 +73,7 @@
 struct GLFWwindow;
 namespace tinygltf { class Model; }
 namespace container::geometry::vdb { struct ImportOptions; }
+namespace container::util { struct SurveySectionResult; }
 
 namespace container::scene {
 class SceneGraph;
@@ -825,7 +826,7 @@ enum class IfcSourcesCommand {
   SetSiteMapLayer, MoveSiteMapLayer, LocateSiteMap,
   ImportSurvey, OpenSurvey, SaveSurvey, FitSurvey, SetSurveyPose, SetSurveyVisibility,
   LocateSurveySample, UndoSurvey, RedoSurvey, RemoveSurvey,
-  AnalyzeSurveyDeviation, SetSurveyDeviationDisplay, ExportSurveyDeviation
+  AnalyzeSurveyDeviation, SetSurveyDeviationDisplay, ExportSurveyDeviation, ExportSiteSectionObservations
 };
 
 enum class SurveyDeviationDisplay { Original, Tolerance, Coverage };
@@ -839,6 +840,9 @@ struct IfcSiteSectionLocate {
   uint64_t revision{};
   double stationMetres{}, elevationMetres{};
   std::optional<size_t> ifcSegment;
+  std::optional<uint32_t> surveySampleIndex;
+  uint64_t surveyRevision{};
+  bool snapToTerrain{true};
 };
 
 struct IfcSourcesRequest {
@@ -867,6 +871,7 @@ struct IfcSourcesRequest {
   SurveyDeviationDisplay surveyDeviationDisplay{SurveyDeviationDisplay::Original};
   std::string surveyDeviationOccurrence;
   bool surveyDeviationPair{};
+  bool sectionSurveyMatchedOnly{};
 };
 
 struct IfcSourcesUiRow {
@@ -976,6 +981,10 @@ struct IfcSourcesUiState {
   std::optional<IfcTerrainPickUiState> terrainPick;
   std::shared_ptr<const IfcSiteSectionProfileUi> siteSectionProfile;
   std::optional<IfcSiteSectionProbeUi> siteSectionProbe;
+  std::shared_ptr<const util::SurveySectionResult> siteSectionSurvey;
+  uint64_t siteSectionSurveyRevision{};
+  bool siteSectionSurveyBusy{};
+  std::string siteSectionSurveyDiagnostic;
   std::optional<util::SitePoint> siteSectionPickedProjectMetres;
   IfcSiteMapUiState siteMap;
   IfcSurveyUiState survey;
@@ -2795,6 +2804,11 @@ private:
   bool ifcSiteCheckUsePick_{};
   util::SiteSection ifcSiteSectionDraft_;
   std::optional<util::SiteSection> ifcSiteSectionDraftApplied_;
+  bool ifcSiteSectionShowTerrain_{true}, ifcSiteSectionShowIfc_{true};
+  bool ifcSiteSectionShowSurvey_{true}, ifcSiteSectionShowDeviation_{true};
+  std::string ifcSiteSectionExportPath_, ifcSiteSectionExportError_;
+  uint32_t ifcSiteSectionSurveySample_{};
+  std::optional<uint32_t> ifcSiteSectionSelectedSample_;
   struct IfcSiteMapPanelState;
   std::shared_ptr<IfcSiteMapPanelState> ifcSiteMapPanel_;
   bool ifcSiteMapVisible_{};

@@ -321,6 +321,8 @@ template <size_t Count>
     result["section"] = {{"terrainLayerKey", section->terrainLayerKey},
         {"startEastNorthMetres", section->startEastNorthMetres},
         {"endEastNorthMetres", section->endEastNorthMetres}};
+    if (section->surveyHalfWidthMetres != kDefaultSurveySectionHalfWidthMetres)
+      result["section"]["surveyHalfWidthMetres"] = section->surveyHalfWidthMetres;
   }
   if (edition >= kMapVersion) {
     if (!site.section) result["section"] = nullptr;
@@ -348,10 +350,13 @@ template <size_t Count>
   }};
   if (edition >= kSectionVersion && (!includeMap || !value.at("section").is_null())) {
     const auto& section = value.at("section");
-    Fields(section, 3);
+    const bool hasCorridor = section.contains("surveyHalfWidthMetres");
+    Fields(section, hasCorridor ? 4 : 3);
     site.section = SiteSection{.terrainLayerKey = section.at("terrainLayerKey").get<std::string>(),
         .startEastNorthMetres = ReadNumbers<2>(section.at("startEastNorthMetres")),
-        .endEastNorthMetres = ReadNumbers<2>(section.at("endEastNorthMetres"))};
+        .endEastNorthMetres = ReadNumbers<2>(section.at("endEastNorthMetres")),
+        .surveyHalfWidthMetres = hasCorridor ? ReadNumber(section.at("surveyHalfWidthMetres")) :
+                                           kDefaultSurveySectionHalfWidthMetres};
   }
   if (includeMap && !value.at("mapSelection").is_null()) {
     const auto& pick = value.at("mapSelection");

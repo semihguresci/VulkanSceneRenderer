@@ -769,7 +769,10 @@ or export the result as JSON.
 Use **View → IFC Sources → Site frame → Site section** to create an A–B line
 across a registered terrain crop and IFC geometry. Click the profile to locate a
 station in the viewport or select an IFC occurrence. Save the workspace to keep
-the section and its terrain reference. [Inspect a site section](ifc-import.md#inspect-a-terrain-and-ifc-site-section)
+the section and its terrain reference. When a survey is registered, set a
+corridor half-width under **Section line** to inspect and export measured
+observations. The section keeps survey-to-terrain residuals separate from IFC
+surface distances. [Inspect survey observations in a site section](ifc-import.md#inspect-survey-observations-in-a-site-section)
 
 In **Viewpoints**, use **Capture viewpoint** after setting the camera, selecting
 an IFC element, and positioning a cut. **Restore viewpoint** reapplies the
