@@ -2532,6 +2532,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   const auto frameStart = TelemetryClock::now();
   processInteractiveNativePath();
   applyPendingRenderTechniqueChange();
+  updateCameraPlacementView();
   const auto concurrencyPolicy = graphicsConcurrencyPolicy();
   const bool serializedGraphics =
       concurrencyPolicy.mode() == FrameConcurrencyMode::SerializedGpuResources;
@@ -2546,6 +2547,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   concurrencyPolicy.waitBeforeAcquire(*subs_.frameSyncManager,
                                       frame_.currentFrame);
   retireSensorCameraFrame(frame_.currentFrame);
+  retireCameraPlacementReadback(frame_.currentFrame);
   if (subs_.renderPassGpuProfiler)
     subs_.renderPassGpuProfiler->markFenceComplete(frame_.currentFrame);
   processEnvironmentLoad();
@@ -2883,7 +2885,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
       temporalCamera->projectionMatrix(float(displayExtent.width) / float(displayExtent.height));
   const auto view = renderCamera ? renderCamera->view : temporalCamera->viewMatrix();
   const auto technique = subs_.activeTechnique->id();
-  const bool authoredLodEnabled = !svc_.config.sensorGltfLabels &&
+  const bool authoredLodEnabled = !svc_.config.sensorGltfLabels && !cameraPlacementViewActive() &&
       (technique == RenderTechniqueId::ForwardRaster || technique == RenderTechniqueId::DeferredRaster);
   const TextureMipDemandView authoredLodView(view, projection,
                                              {displayExtent.width, displayExtent.height});
@@ -3065,7 +3067,8 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     subs_.frameResourceManager->setLinearCaptureTarget(
         imageIndex, frameRecordParams.screenshot.readbackBuffer);
   if (screenshotThisFrame && (screenshot_.sceneData || sensorCameraCapture_.requested))
-    prepareSceneDataCapture(frameRecordParams, projection);
+    prepareSceneDataCapture(frameRecordParams, projection, frameRecordParams.screenshot.extent);
+  const auto placementReadback = prepareCameraPlacementReadback(frameRecordParams, projection);
   if (telemetry) {
     telemetry->setCpuPhase(RendererTelemetryPhase::DescriptorUpdate,
                            elapsedMilliseconds(phaseStart));
@@ -3195,6 +3198,8 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     referenceSeriesSamples_ += batch;
   }
 
+  if (placementReadback)
+    submitCameraPlacementReadback(frame_.currentFrame, *placementReadback);
   if (screenshotThisFrame && sensorCameraCapture_.requested) {
     submitSensorCameraFrame(frame_.currentFrame);
   } else if (screenshotThisFrame) {
@@ -9481,8 +9486,8 @@ void RendererFrontend::refreshCameraData() {
   // UI actions, viewpoint snapshots and the active ECS camera need the CPU
   // view immediately. The image fence owns publication to the GPU buffer.
   subs_.cameraController->updateCameraBuffer(buffers_.cameraData, {});
-  if (sensorCameraCapture_.camera) {
-    const auto& camera = *sensorCameraCapture_.camera;
+  if (sensorCameraCapture_.camera || cameraPlacementViewActive()) {
+    const auto& camera = *renderCameraOverride();
     buffers_.cameraData = camera.data;
     if (subs_.sceneController)
       (void)subs_.sceneController->world().setActiveCamera(
@@ -12174,6 +12179,7 @@ void RendererFrontend::presentSceneControls() {
   drawBimTwinReplay(workspace.replay);
   drawLiveRobotSensors(workspace.sensor);
   drawLiveRobotOverlay();
+  drawCameraPlacementWorkspace(workspace.center);
 
   applyGaussianSplatFootprintFilter(subs_.guiManager->gaussianSplatFilter());
   if (subs_.guiManager->consumeClearBcfVisibilityRequest()) {
@@ -12774,7 +12780,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
       (gui && (gui->sectionPlaneState().enabled ||
                gui->wireframeSettings().enabled || gui->appliedBimElevationStyle() ==
                    container::ui::BimElevationTechnicalStyle::HiddenLine));
-  const float rasterLodError = rasterTechnique && !referencePathActive() && !exactGeometry
+  const float rasterLodError = rasterTechnique && !referencePathActive() && !exactGeometry && !cameraPlacementViewActive()
       ? svc_.config.geometryLodErrorPixels : 0.0f;
   const float bimLodError = rasterTechnique && !referencePathActive() && !exactGeometry && hasVisibleIfcTerrain()
       ? (rasterLodError > 0.0f ? rasterLodError : 1.5f) : rasterLodError;

@@ -358,9 +358,24 @@ namespace {
 Json readSpec(std::string_view specJson) {
   auto spec = parseJson(specJson, "spec", maxSpecBytes);
   checkKeys(spec, "spec", {"schema", "version", "intrinsics", "timing", "baseFromCamera", "worldFromBase",
-                            "distortion", "depthNoise", "rgbNoise", "appearance"});
+                            "worldFromCamera", "distortion", "depthNoise", "rgbNoise", "appearance"});
   requireSchema(spec, "spec", "container.sensor-camera");
   return spec;
+}
+
+glm::dmat4 readWorldFromCamera(const Json& pose) {
+  if (!pose.is_array() || pose.size() != 4)
+    invalid("worldFromCamera", "must contain four column vectors");
+  glm::dmat4 matrix;
+  for (glm::length_t col = 0; col < 4; ++col) {
+    const auto& column = pose[static_cast<size_t>(col)];
+    if (!column.is_array() || column.size() != 4)
+      invalid("worldFromCamera", "must contain four-number columns");
+    for (glm::length_t row = 0; row < 4; ++row)
+      matrix[col][row] = number(column[static_cast<size_t>(row)], "worldFromCamera");
+  }
+  validateSensorCameraFrame({.worldFromCamera = matrix});
+  return matrix;
 }
 
 SensorCameraPlayback makePlayback(const Json& spec, const Trajectory* trajectory) {
@@ -369,6 +384,12 @@ SensorCameraPlayback makePlayback(const Json& spec, const Trajectory* trajectory
   (void)sensorCameraProjection(settings);
   SensorCameraPose staticBase;
   const auto authoredBase = spec.find("worldFromBase");
+  std::optional<glm::dmat4> explicitCamera;
+  if (const auto matrix = spec.find("worldFromCamera"); matrix != spec.end()) {
+    if (trajectory || authoredBase != spec.end() || spec.contains("baseFromCamera"))
+      invalid("worldFromCamera", "requires a static spec without a base pose or camera mount");
+    explicitCamera = readWorldFromCamera(*matrix);
+  }
   if (trajectory) {
     if (authoredBase != spec.end()) invalid("worldFromBase", "cannot override a supplied trajectory");
   } else if (authoredBase != spec.end()) {
@@ -399,8 +420,12 @@ SensorCameraPlayback makePlayback(const Json& spec, const Trajectory* trajectory
   playback.frames.reserve(static_cast<size_t>(frameCount));
   for (auto tick = firstTick; tick <= lastTick; ++tick) {
     if (!schedule.due(tick)) continue;
-    const auto& base = trajectory ? trajectory->bases[static_cast<size_t>(tick)] : staticBase;
-    playback.frames.push_back(makeSensorCameraFrame(settings, schedule, tick, base));
+    if (explicitCamera) {
+      playback.frames.push_back({tick, schedule.seconds(tick), schedule.sampleIndex(tick), *explicitCamera});
+    } else {
+      const auto& base = trajectory ? trajectory->bases[static_cast<size_t>(tick)] : staticBase;
+      playback.frames.push_back(makeSensorCameraFrame(settings, schedule, tick, base));
+    }
   }
   return playback;
 }

@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <stop_token>
 #include <limits>
@@ -120,11 +121,13 @@ enum class ReviewMeasurementThicknessMode;
 namespace container::asl { class PoseReplayScene; }
 namespace container::geometry {
 struct GltfLoadResult;
+struct GltfSourceInventory;
 namespace gltf { struct GltfMergeOptions; }
 class OpenVdbVolumeSequence;
 class OpenVdbAsyncVolumeSequence;
 class OpenVdbSequencePlayback;
 }
+namespace container::robotics { struct GltfSensorLabelIdentity; }
 namespace container::physics {
 class PhysicsScene;
 class PhysicsElementBindings;
@@ -882,6 +885,8 @@ private:
   std::optional<BimTwinReplayState> bimTwin_;
   struct LiveRobotSensorState;
   std::shared_ptr<LiveRobotSensorState> liveRobotSensors_;
+  struct CameraPlacementState;
+  std::shared_ptr<CameraPlacementState> cameraPlacement_;
   struct BimClashState {
     enum class Status { Idle, Running, Complete, Cancelled, Failed };
     const BimManager* model{};
@@ -1154,6 +1159,24 @@ private:
     uint64_t gltfObjectRevision{};
     size_t completed{};
   } sensorCameraCapture_{};
+  using CameraPlacementReadback =
+      std::function<void(std::span<const SceneDataCapturePixel>, std::string_view error)>;
+  struct CameraPlacementFrameStamp {
+    VkExtent2D extent{};
+    uint64_t generation{}, graphIdentity{}, graphRevision{}, objectRevision{};
+  };
+  struct CameraPlacementReadbackFlight {
+    CameraPlacementFrameStamp stamp;
+    CameraPlacementReadback callback;
+    uint32_t frameSlot{};
+  };
+  struct CameraPlacementPreviewState {
+    std::optional<container::geometry::gltf::AnimatedCameraState> camera;
+    VkExtent2D extent{};
+    uint64_t generation{}, graphIdentity{};
+    CameraPlacementReadback requested;
+    std::optional<CameraPlacementReadbackFlight> inFlight;
+  } cameraPlacementPreview_{};
   [[nodiscard]] const container::geometry::gltf::AnimatedCameraState* renderCameraOverride() const noexcept;
   std::unique_ptr<ComfyUiFrontendState> comfyUi_;
   std::string mcpCaptureStatus_;
@@ -1318,6 +1341,7 @@ private:
   void drawBimTwinReplay(const container::ui::GuiPanelBounds& panel);
   void processLiveRobotSensors();
   void drawLiveRobotSensors(const container::ui::GuiPanelBounds& panel);
+  void drawCameraPlacementWorkspace(const container::ui::GuiPanelBounds& panel);
   void drawLiveRobotOverlay();
   void drawLiveRobotPose(glm::dvec3 position, double yaw, const robotics::TwinSensorFrustum* camera);
   void retireLiveRobotPreviews();
@@ -1464,8 +1488,22 @@ private:
   void ensureScreenshotReadbackBuffer(uint32_t frameSlot, VkExtent2D extent,
                                       VkFormat format);
   void writePendingScreenshot(uint32_t frameSlot, const FrameRecordParams& params);
-  void prepareSceneDataCapture(FrameRecordParams& frame, const glm::mat4& projection);
+  void prepareSceneDataCapture(FrameRecordParams& frame, const glm::mat4& projection, VkExtent2D extent);
   void prepareGltfSensorScene();
+  [[nodiscard]] const container::geometry::GltfSourceInventory& cameraGltfSource() const;
+  [[nodiscard]] std::vector<std::optional<robotics::GltfSensorLabelIdentity>> cameraGltfObjectIdentities() const;
+  void setCameraPlacementView(const robotics::SensorCameraSettings&, const robotics::SensorCameraFrame&);
+  void clearCameraPlacementView();
+  [[nodiscard]] bool cameraPlacementViewActive() const noexcept { return cameraPlacementPreview_.camera.has_value(); }
+  void requestCameraPlacementReadback(const robotics::SensorCameraSettings&, const robotics::SensorCameraFrame&,
+                                      CameraPlacementReadback callback);
+  void validateCameraPlacementView(VkExtent2D extent) const;
+  void updateCameraPlacementView();
+  void failCameraPlacementView(std::string_view error);
+  [[nodiscard]] std::optional<CameraPlacementFrameStamp> prepareCameraPlacementReadback(
+      FrameRecordParams&, const glm::mat4& projection);
+  void submitCameraPlacementReadback(uint32_t frameSlot, const CameraPlacementFrameStamp& stamp);
+  void retireCameraPlacementReadback(uint32_t frameSlot);
   void writeSceneDataCapture(uint32_t frameSlot);
   void destroySceneDataCapture();
   void initializeSensorCameraBenchmark();

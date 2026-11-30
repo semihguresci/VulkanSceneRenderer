@@ -9961,6 +9961,7 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
     ImGui::DockBuilderDockWindow("Align components", tools);
     ImGui::DockBuilderDockWindow("Exploded assembly", tools);
     ImGui::DockBuilderDockWindow("Assembly parts", tools);
+    ImGui::DockBuilderDockWindow(kCameraPlacementWindow, tools);
     ImGui::DockBuilderDockWindow("IFC Sources", tools);
     ImGui::DockBuilderDockWindow("Robot Sensors", tools);
     ImGui::DockBuilderDockWindow("BIM Twin Replay", replay);
@@ -10578,6 +10579,10 @@ void GuiManager::drawSceneControls(
         openExplodedAssembly();
       if (ImGui::MenuItem("Assembly parts"))
         openAssemblyParts();
+      if (ImGui::MenuItem(kCameraPlacementWindow, nullptr, cameraPlacementVisible_)) {
+        cameraPlacementVisible_ = !cameraPlacementVisible_;
+        cameraPlacementFocus_ = cameraPlacementVisible_;
+      }
       ImGui::Separator();
       if (ImGui::MenuItem("Focus viewport", "F4")) focusViewport = true;
       if (ImGui::MenuItem("Folder Assets", nullptr, modelFolderVisible_)) modelFolderVisible_ = !modelFolderVisible_;

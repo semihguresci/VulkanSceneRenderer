@@ -17,9 +17,11 @@
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/FrameSyncManager.h"
+#include "Container/utility/GuiManager.h"
 #include "Container/utility/PipelineManager.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/SceneManager.h"
+#include "Container/utility/SwapChainManager.h"
 
 #include <algorithm>
 #include <array>
@@ -31,6 +33,7 @@
 #include <glm/matrix.hpp>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <nlohmann/json.hpp>
 
 namespace container::renderer {
@@ -53,25 +56,66 @@ struct SceneDataPushConstants {
 static_assert(offsetof(SceneDataPushConstants, width) == 64);
 static_assert(offsetof(SceneDataPushConstants, height) == 68);
 
-const geometry::GltfSourceInventory& cameraGltfSource(const scene::SceneManager& scene) {
-  const auto* inventory = scene.loadedPrimaryFileInventory();
-  if (!inventory || scene.hasLinkedScene())
+geometry::gltf::AnimatedCameraState sensorRenderCamera(
+    const robotics::SensorCameraSettings& settings, const robotics::SensorCameraFrame& frame,
+    double metersPerRendererUnit) {
+  // Undo the REP-103 axes. Convert the camera origin to renderer units while
+  // keeping a rigid basis for both the editor and sensor file export.
+  const auto rendererBasis = [](glm::dvec3 axis) {
+    return glm::dvec3{-axis.y, axis.z, -axis.x};
+  };
+  glm::dmat4 rendererFromCamera(1.0);
+  for (int axis = 0; axis < 3; ++axis)
+    rendererFromCamera[axis] = glm::dvec4(rendererBasis(frame.worldFromCamera[axis]), 0.0);
+  rendererFromCamera[3] = glm::dvec4(rendererBasis(frame.worldFromCamera[3]) / metersPerRendererUnit, 1.0);
+
+  geometry::gltf::AnimatedCameraState camera;
+  camera.view = glm::mat4(glm::inverse(rendererFromCamera));
+  camera.projection = glm::mat4(robotics::sensorCameraProjection(settings, metersPerRendererUnit));
+  camera.shadowProjection = camera.projection;
+  camera.nearPlane = static_cast<float>(settings.nearMeters / metersPerRendererUnit);
+  camera.farPlane = static_cast<float>(settings.farMeters / metersPerRendererUnit);
+  if (!std::isfinite(camera.farPlane) || camera.nearPlane <= 0.0f || camera.farPlane <= camera.nearPlane)
+    throw std::runtime_error("Sensor camera clipping range exceeds renderer precision");
+  camera.data.viewProj = camera.projection * camera.view;
+  camera.data.inverseViewProj = glm::mat4(glm::inverse(glm::dmat4(camera.data.viewProj)));
+  camera.data.unjitteredViewProj = camera.data.viewProj;
+  camera.data.cameraWorldPosition = glm::vec4(rendererFromCamera[3]);
+  camera.data.cameraForward = glm::vec4(-glm::dvec3(rendererFromCamera[2]), 0.0);
+  for (const auto* matrix : {&camera.projection, &camera.view, &camera.data.inverseViewProj})
+    for (int column = 0; column < 4; ++column)
+      for (int row = 0; row < 4; ++row)
+        if (!std::isfinite((*matrix)[column][row]))
+          throw std::runtime_error("Sensor camera pose or projection exceeds renderer precision");
+  return camera;
+}
+
+bool sameCameraExtent(VkExtent2D a, VkExtent2D b) {
+  return a.width == b.width && a.height == b.height;
+}
+
+}  // namespace
+
+const geometry::GltfSourceInventory& RendererFrontend::cameraGltfSource() const {
+  const auto* scene = subs_.sceneManager.get();
+  const auto* inventory = scene ? scene->projectSourceInventory() : nullptr;
+  if (!inventory || scene->hasLinkedScene())
     throw std::runtime_error("A glTF dataset requires a directly loaded asset with retained source fingerprints");
-  if (scene.selectedScene() > std::numeric_limits<uint32_t>::max())
+  if (scene->selectedScene() > std::numeric_limits<uint32_t>::max())
     throw std::runtime_error("The glTF scene index exceeds the label identity range");
   return *inventory;
 }
 
-std::vector<std::optional<robotics::GltfSensorLabelIdentity>> cameraGltfObjectIdentities(
-    const SceneController& controller, const scene::SceneGraph& graph) {
+std::vector<std::optional<robotics::GltfSensorLabelIdentity>> RendererFrontend::cameraGltfObjectIdentities() const {
+  const auto& controller = *subs_.sceneController;
   const auto count = controller.objectData().size();
   std::vector<std::optional<robotics::GltfSensorLabelIdentity>> identities(count);
   bool anyAuthoredSurface = false;
   for (uint32_t index = 0; index < count; ++index) {
     const auto graphNode = controller.canonicalNodeIndexForObject(index);
-    const auto* node = graph.getNode(graphNode);
-    if (!node || !node->renderable || node->retired || !graph.isNodeEffectivelyVisible(graphNode)) continue;
-    const auto* owner = graph.getNode(node->meshOwnerGraphNode);
+    const auto* node = sceneGraph_.getNode(graphNode);
+    if (!node || !node->renderable || node->retired || !sceneGraph_.isNodeEffectivelyVisible(graphNode)) continue;
+    const auto* owner = sceneGraph_.getNode(node->meshOwnerGraphNode);
     const auto sourceNode = owner ? owner->sourceNodeIndex : node->sourceNodeIndex;
     if (sourceNode < 0) continue;
     identities[index] = robotics::GltfSensorLabelIdentity{static_cast<uint32_t>(sourceNode),
@@ -84,11 +128,8 @@ std::vector<std::optional<robotics::GltfSensorLabelIdentity>> cameraGltfObjectId
   return identities;
 }
 
-}  // namespace
-
 void RendererFrontend::prepareSceneDataCapture(FrameRecordParams& frame,
-                                              const glm::mat4& projection) {
-  const auto extent = frame.screenshot.extent;
+                                              const glm::mat4& projection, VkExtent2D extent) {
   const bool sensorFrame = sensorCameraCapture_.requested.has_value();
   const bool gltfSensor = sensorFrame && svc_.config.sensorGltfLabels;
   const bool bimSensor = sensorFrame && !gltfSensor;
@@ -306,8 +347,8 @@ void RendererFrontend::prepareGltfSensorScene() {
 void RendererFrontend::writeGltfSensorLabelTemplate(const std::filesystem::path& destination) {
   prepareGltfSensorScene();
   const auto& scene = *subs_.sceneManager;
-  const auto& source = cameraGltfSource(scene);
-  auto objects = cameraGltfObjectIdentities(*subs_.sceneController, sceneGraph_);
+  const auto& source = cameraGltfSource();
+  auto objects = cameraGltfObjectIdentities();
   std::ranges::sort(objects);
   objects.erase(std::unique(objects.begin(), objects.end()), objects.end());
   robotics::GltfSensorLabelMap labels{
@@ -334,14 +375,14 @@ void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& dir
     prepareGltfSensorScene();
     const auto& scene = *subs_.sceneManager;
     const auto& controller = *subs_.sceneController;
-    const auto& inventory = cameraGltfSource(scene);
+    const auto& inventory = cameraGltfSource();
     robotics::validateGltfSensorLabelsSource(*gltfLabels, inventory, scene.importScale(),
                                             static_cast<uint32_t>(scene.selectedScene()));
     if (scene.gaussianSplatAsset())
       throw std::runtime_error("A glTF camera dataset requires opaque and alpha-mask triangle surfaces");
     if (!controller.transparentDrawCommands().empty())
       throw std::runtime_error("A glTF camera dataset does not support active alpha-blended or transmissive surfaces");
-    const auto objects = cameraGltfObjectIdentities(controller, sceneGraph_);
+    const auto objects = cameraGltfObjectIdentities();
     capture.gltfLabels.resize(objects.size());
     std::vector<bool> seen(gltfLabels->instances.size());
     for (size_t index = 0; index < objects.size(); ++index) {
@@ -402,48 +443,148 @@ void RendererFrontend::requestSensorCameraFrame(
   if (capture.directory.empty() || capture.requested || screenshot_.pending)
     throw std::logic_error("Sensor capture has no session or already has a pending frame");
 
-  const auto& settings = svc_.config.sensorCameraPlayback->settings;
-  // Undo the REP-103 world axis permutation. Scale the camera origin only:
-  // its basis stays rigid, so the projection and depth shader handle units.
-  const auto rendererBasis = [](glm::dvec3 axis) {
-    return glm::dvec3{-axis.y, axis.z, -axis.x};
-  };
-  glm::dmat4 rendererFromCamera(1.0);
-  for (int axis = 0; axis < 3; ++axis)
-    rendererFromCamera[axis] = glm::dvec4(rendererBasis(frame.worldFromCamera[axis]), 0.0);
-  rendererFromCamera[3] = glm::dvec4(rendererBasis(frame.worldFromCamera[3]) /
-                                     capture.metersPerRendererUnit, 1.0);
-
-  container::geometry::gltf::AnimatedCameraState camera;
-  camera.view = glm::mat4(glm::inverse(rendererFromCamera));
-  camera.projection = glm::mat4(
-      container::robotics::sensorCameraProjection(settings, capture.metersPerRendererUnit));
-  camera.shadowProjection = camera.projection;
-  camera.nearPlane = static_cast<float>(settings.nearMeters / capture.metersPerRendererUnit);
-  camera.farPlane = static_cast<float>(settings.farMeters / capture.metersPerRendererUnit);
-  if (!std::isfinite(camera.farPlane) || camera.nearPlane <= 0.0f ||
-      camera.farPlane <= camera.nearPlane)
-    throw std::runtime_error("Sensor camera clipping range exceeds renderer precision");
-  camera.data.viewProj = camera.projection * camera.view;
-  camera.data.inverseViewProj = glm::mat4(glm::inverse(glm::dmat4(camera.data.viewProj)));
-  camera.data.unjitteredViewProj = camera.data.viewProj;
-  camera.data.cameraWorldPosition = glm::vec4(rendererFromCamera[3]);
-  camera.data.cameraForward = glm::vec4(-glm::dvec3(rendererFromCamera[2]), 0.0);
-  for (const auto* matrix : {&camera.projection, &camera.view, &camera.data.inverseViewProj})
-    for (int column = 0; column < 4; ++column)
-      for (int row = 0; row < 4; ++row)
-        if (!std::isfinite((*matrix)[column][row]))
-          throw std::runtime_error("Sensor camera pose or projection exceeds renderer precision");
-  capture.camera = camera;
+  capture.camera = sensorRenderCamera(svc_.config.sensorCameraPlayback->settings, frame,
+                                      capture.metersPerRendererUnit);
   capture.requested = frame;
   screenshot_.sceneLinear = true;
   screenshot_.pending = true;
+}
+
+void RendererFrontend::validateCameraPlacementView(VkExtent2D extent) const {
+  if (svc_.config.sensorCameraPlayback)
+    throw std::runtime_error("Finish the sensor dataset capture before previewing a candidate camera");
+  if (!extent.width || !extent.height || !sameCameraExtent(extent, svc_.swapChainManager.extent()) ||
+      !sameCameraExtent(extent, sceneRenderExtent()))
+    throw std::runtime_error("The camera calibration must match the current framebuffer size");
+  const auto* gui = subs_.guiManager.get();
+  if (!subs_.activeTechnique || subs_.activeTechnique->id() != RenderTechniqueId::DeferredRaster ||
+      msaaSampleCount_ != VK_SAMPLE_COUNT_1_BIT || !subs_.temporalManager ||
+      subs_.temporalManager->settings().enabled || subs_.temporalManager->upscalingActive() ||
+      (gui && gui->gBufferViewMode() != ui::GBufferViewMode::Lit))
+    throw std::runtime_error("Camera placement requires Lit Deferred raster, 1x MSAA and native resolution with TAA disabled");
+  (void)cameraGltfSource();
+  if ((subs_.bimManager && subs_.bimManager->hasScene()) || subs_.sceneManager->gaussianSplatAsset() ||
+      !subs_.sceneController->transparentDrawCommands().empty())
+    throw std::runtime_error("Camera placement requires a primary glTF scene with opaque or alpha-masked triangles");
+  glm::vec4 sectionPlane{};
+  if (effectiveSceneBoxClip().boxClipEnabled != 0u || effectiveSectionPlaneEquation(sectionPlane) ||
+      debugState_.freezeCulling ||
+      (gui && (gui->freezeCullingRequested() || gui->showNormalDiagCube() ||
+               (gui->wireframeSettings().enabled && gui->wireframeSettings().mode == ui::WireframeMode::Full))))
+    throw std::runtime_error("Resume culling and clear section, box clipping, and geometry debug views before camera placement");
+}
+
+void RendererFrontend::setCameraPlacementView(const robotics::SensorCameraSettings& settings,
+                                               const robotics::SensorCameraFrame& frame) {
+  const VkExtent2D extent{settings.width, settings.height};
+  validateCameraPlacementView(extent);
+  const auto& lens = settings.distortion;
+  const auto& appearance = settings.appearance;
+  if ((lens && (lens->k1 || lens->k2 || lens->k3 || lens->p1 || lens->p2)) ||
+      (appearance && (appearance->lightingVariation || appearance->materialVariation)) ||
+      settings.depthNoiseStdDevMeters || settings.depthDropoutProbability || settings.rgbNoiseStdDevLinear)
+    throw std::invalid_argument("Camera placement preview requires pinhole calibration with unmodified RGB and depth samples");
+  robotics::validateSensorCameraFrame(frame);
+  auto camera = sensorRenderCamera(settings, frame, 1.0);
+  clearCameraPlacementView();
+  cameraPlacementPreview_.camera = std::move(camera);
+  cameraPlacementPreview_.extent = extent;
+  cameraPlacementPreview_.graphIdentity = sceneGraph_.identity();
+}
+
+void RendererFrontend::clearCameraPlacementView() {
+  auto& preview = cameraPlacementPreview_;
+  ++preview.generation;
+  preview.camera.reset();
+  preview.requested = {};
+  preview.inFlight.reset();
+}
+
+void RendererFrontend::requestCameraPlacementReadback(const robotics::SensorCameraSettings& settings,
+                                                       const robotics::SensorCameraFrame& frame,
+                                                       CameraPlacementReadback callback) {
+  if (!callback)
+    throw std::invalid_argument("Camera placement readback requires a receiver");
+  setCameraPlacementView(settings, frame);
+  cameraPlacementPreview_.requested = std::move(callback);
+}
+
+void RendererFrontend::failCameraPlacementView(std::string_view error) {
+  auto pending = std::move(cameraPlacementPreview_.requested);
+  auto inFlight = std::move(cameraPlacementPreview_.inFlight);
+  clearCameraPlacementView();
+  if (pending) pending({}, error);
+  if (inFlight) inFlight->callback({}, error);
+}
+
+void RendererFrontend::updateCameraPlacementView() {
+  if (!cameraPlacementViewActive()) return;
+  try {
+    if (cameraPlacementPreview_.graphIdentity != sceneGraph_.identity())
+      throw std::runtime_error("The active scene changed during camera placement");
+    validateCameraPlacementView(cameraPlacementPreview_.extent);
+  } catch (const std::exception& error) {
+    failCameraPlacementView(error.what());
+  }
+}
+
+std::optional<RendererFrontend::CameraPlacementFrameStamp> RendererFrontend::prepareCameraPlacementReadback(
+    FrameRecordParams& frame, const glm::mat4& projection) {
+  const auto& preview = cameraPlacementPreview_;
+  if (!preview.requested || frame.screenshot.enabled) return std::nullopt;
+  try {
+    validateCameraPlacementView(preview.extent);
+    prepareSceneDataCapture(frame, projection, preview.extent);
+  } catch (const std::exception& error) {
+    failCameraPlacementView(error.what());
+    return std::nullopt;
+  }
+  return CameraPlacementFrameStamp{preview.extent, preview.generation, sceneGraph_.identity(),
+                                   sceneGraph_.revision(), subs_.sceneController->objectDataRevision()};
+}
+
+void RendererFrontend::submitCameraPlacementReadback(uint32_t frameSlot, const CameraPlacementFrameStamp& stamp) {
+  auto& preview = cameraPlacementPreview_;
+  // Editor controls run during command recording. A newer camera may replace
+  // or cancel this request before the previously recorded submission arrives.
+  if (!preview.requested || preview.generation != stamp.generation) return;
+  auto callback = std::exchange(preview.requested, {});
+  if (!sceneDataCapture_.slots.at(frameSlot).recorded) {
+    callback({}, "The Deferred G-buffer was inactive for this camera view");
+    return;
+  }
+  preview.inFlight.emplace(CameraPlacementReadbackFlight{stamp, std::move(callback), frameSlot});
+}
+
+void RendererFrontend::retireCameraPlacementReadback(uint32_t frameSlot) {
+  auto& preview = cameraPlacementPreview_;
+  if (!preview.inFlight || preview.inFlight->frameSlot != frameSlot) return;
+  auto completed = std::exchange(preview.inFlight, {});
+  const auto& stamp = completed->stamp;
+  auto& callback = completed->callback;
+  if (stamp.graphIdentity != sceneGraph_.identity() || stamp.graphRevision != sceneGraph_.revision() ||
+      stamp.objectRevision != subs_.sceneController->objectDataRevision()) {
+    callback({}, "The scene changed before camera visibility data became available");
+    return;
+  }
+  const auto& readback = sceneDataCapture_.slots.at(frameSlot).readback;
+  const auto& buffer = readback.readbackBuffer;
+  const auto* pixels = static_cast<const SceneDataCapturePixel*>(buffer.allocation_info.pMappedData);
+  const auto allocator = svc_.allocationManager.memoryManager()->allocator();
+  if (!pixels || !sameCameraExtent(readback.extent, stamp.extent) ||
+      vmaInvalidateAllocation(allocator, buffer.allocation, 0, readback.readbackSize) != VK_SUCCESS) {
+    callback({}, "The camera placement data could not be read from the retired frame");
+    return;
+  }
+  callback({pixels, size_t(stamp.extent.width) * stamp.extent.height}, {});
 }
 
 const container::geometry::gltf::AnimatedCameraState*
 RendererFrontend::renderCameraOverride() const noexcept {
   if (sensorCameraCapture_.camera)
     return &*sensorCameraCapture_.camera;
+  if (cameraPlacementPreview_.camera)
+    return &*cameraPlacementPreview_.camera;
   return gltfAnimationCamera_ ? &*gltfAnimationCamera_ : nullptr;
 }
 
