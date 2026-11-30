@@ -1558,13 +1558,14 @@ def exercise_section_geology(probe, work, expected_revision):
         assert surface['scale'] == 250 and surface['uncertainty'] == 0.35, surface
         segments = sorted(surface['segments'], key=lambda segment: segment['station'][0])
         assert len(segments) == 2 and {segment['triangle'] for segment in segments} == {0, 1}, segments
-        for actual, expected in ((segments[0]['station'], [0, 8]), (segments[1]['station'], [8, 16])):
-            point(actual, expected, 1e-8)
         elevations = [31.65, 32.05, 32.45]
         if reverse:
             elevations.reverse()
-        point(segments[0]['height'], elevations[:2], 1e-8)
-        point(segments[1]['height'], elevations[1:], 1e-8)
+        for index, segment in enumerate(segments):
+            for actual, expected in zip(segment['station'], (8 * index, 8 * (index + 1)), strict=True):
+                close_number(actual, expected)
+            for actual, expected in zip(segment['height'], elevations[index:index + 2], strict=True):
+                close_number(actual, expected)
 
     def check_holes(dataset, reverse=False):
         first, second = ({hole['id']: hole for hole in dataset['boreholes']}[key] for key in ('BH-01', 'BH-02'))
