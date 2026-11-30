@@ -1,6 +1,7 @@
 """Validate, plan and capture individual samples from a portable camera recipe."""
 
 import argparse
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import shutil
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+from render_queue import renderer_process_options, validation_failure
 from sensor_capture_recipe import fingerprint, load_recipe
 
 
@@ -91,6 +93,64 @@ def verify_dataset(manifest, sample):
     return build
 
 
+def sample_input_receipt(sample):
+    return {"schema": "container.sensor-capture-sample", "version": 1, **sample.receipt}
+
+
+def dataset_files(path, names):
+    canonical = path.parent.resolve(strict=True) / path.name
+    if path.is_symlink() or not path.is_dir() or path.resolve(strict=True) != canonical:
+        raise ValueError(f"{path}: expected a real sample directory inside its parent")
+    files = {entry.name: entry for entry in canonical.iterdir()}
+    if files.keys() != set(names):
+        raise ValueError(f"{path}: sample has missing or unexpected files")
+    for name, file in files.items():
+        if file.is_symlink() or not file.is_file() or file.resolve(strict=True) != canonical / name:
+            raise ValueError(f"{file}: expected a regular file inside the sample")
+    return files
+
+
+def verify_published_sample(path, sample, executable):
+    """Verify every artifact and the complete receipt before reusing a committed sample."""
+    files = dataset_files(path, (*DATASET_FILES, "sample.json"))
+    receipt = read_object(files["sample.json"])
+    inputs = {key: value for key, value in receipt.items() if key not in ("renderer", "outputs")}
+    if inputs != sample_input_receipt(sample):
+        raise ValueError(f"{path}: published sample inputs differ from the recipe")
+    manifest = read_object(files["dataset.json"])
+    build = verify_dataset(manifest, sample)
+    if receipt.get("renderer") != {"build": build, **executable}:
+        raise ValueError(f"{path}: published sample renderer differs from the current renderer")
+    if manifest.get("splits") != {sample.receipt["split"]: [0]}:
+        raise ValueError(f"{path}: published dataset split differs from the recipe")
+    outputs = receipt.get("outputs")
+    if not isinstance(outputs, dict) or outputs.keys() != set(DATASET_FILES):
+        raise ValueError(f"{path}: published sample has an invalid output fingerprint table")
+    for name in DATASET_FILES:
+        if outputs[name] != fingerprint(files[name]):
+            raise ValueError(f"{files[name]}: published output fingerprint does not match the receipt")
+    return receipt
+
+
+def run_renderer(arguments, renderer, validation, log=None):
+    with (log.open("wb") if log is not None else nullcontext()) as stream:
+        result = subprocess.run(arguments, cwd=renderer.parent, stdout=stream,
+                                stderr=subprocess.STDOUT if stream is not None else None,
+                                check=False, **renderer_process_options())
+    error = f"renderer exited with status {result.returncode}" if result.returncode else None
+    if error is None and log is not None and validation:
+        error = validation_failure(log)
+    if error is None:
+        return
+    if log is not None:
+        with log.open("rb") as records:
+            records.seek(max(0, log.stat().st_size - 4096))
+            tail = records.read(4096).decode("utf-8", "replace").strip()
+        if tail and error not in tail:
+            error = f"{error}\n{tail}"
+    raise ValueError(error)
+
+
 def publish_sample(staging, output):
     # Exclusive directory creation protects existing and concurrent captures. The receipt is the
     # completion marker and is installed only once the complete dataset is in place.
@@ -108,15 +168,14 @@ def publish_sample(staging, output):
         raise
 
 
-def capture_sample(sample, renderer, output, validation=False, expected_receipt=None):
-    """Render a sampled job and publish it only after its provenance has been verified."""
+def stage_sample(sample, renderer, staging_dir, validation=False, executable=None, log=None, expected_receipt=None):
+    """Render and verify one sample in the caller's private staging directory."""
     renderer = renderer.resolve(strict=True)
-    output = output.absolute()
-    output = output.parent.resolve(strict=True) / output.name
-    if output.exists() or output.is_symlink():
-        raise FileExistsError(f"output directory already exists: {output}")
-    executable = fingerprint(renderer)
-    receipt = {"schema": "container.sensor-capture-sample", "version": 1, **sample.receipt}
+    actual_executable = fingerprint(renderer)
+    if executable is not None and executable != actual_executable:
+        raise ValueError("renderer executable changed before capture")
+    executable = actual_executable
+    receipt = sample_input_receipt(sample)
     expected = read_object(expected_receipt) if expected_receipt is not None else None
     if expected is not None:
         expected_input = {key: value for key, value in expected.items() if key not in ("renderer", "outputs")}
@@ -124,40 +183,51 @@ def capture_sample(sample, renderer, output, validation=False, expected_receipt=
         if (expected_input != receipt or not isinstance(expected_renderer, dict) or
                 any(expected_renderer.get(key) != value for key, value in executable.items())):
             raise ValueError("replay receipt does not match the sampled inputs or renderer executable")
+    work = staging_dir.resolve(strict=True)
+    camera = work / "camera.json"
+    pose = work / "object-pose.json"
+    staged_labels = work / "input-labels.json"
+    dataset = work / "dataset"
+    write_json(camera, sample.camera_spec)
+    if sample.object_pose_spec is not None:
+        write_json(pose, sample.object_pose_spec)
+    shutil.copyfile(sample.labels_path, staged_labels)
+    label_receipt = sample.receipt["source"]["labels"]
+    if fingerprint(staged_labels) != {"sha256": label_receipt["sha256"], "byteSize": label_receipt["byteSize"]}:
+        raise ValueError("source label sidecar changed after recipe validation")
+    arguments = renderer_args(renderer, sample, staged_labels, camera, pose, dataset, validation)
+    try:
+        run_renderer(arguments, renderer, validation, log)
+    except ValueError as error:
+        raise ValueError(f"{sample.receipt['sampleId']}: {error}") from error
+    files = dataset_files(dataset, DATASET_FILES)
+    manifest_path = files["dataset.json"]
+    manifest = read_object(manifest_path)
+    build = verify_dataset(manifest, sample)
+    if fingerprint(renderer) != executable:
+        raise ValueError("renderer executable changed during capture")
+    # Keep the frame in its recipe split when opened by existing dataset readers.
+    manifest["splits"] = {sample.receipt["split"]: [0]}
+    manifest_path.unlink()
+    write_json(manifest_path, manifest)
+    receipt["renderer"] = {"build": build, **executable}
+    receipt["outputs"] = {name: fingerprint(files[name]) for name in DATASET_FILES}
+    if expected is not None and expected != receipt:
+        raise ValueError("replay output or renderer build differs from the recorded sample")
+    write_json(dataset / "sample.json", receipt)
+    return receipt
+
+
+def capture_sample(sample, renderer, output, validation=False, expected_receipt=None):
+    """Render a sampled job and publish it only after its provenance has been verified."""
+    output = output.absolute()
+    output = output.parent.resolve(strict=True) / output.name
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(f"output directory already exists: {output}")
     with tempfile.TemporaryDirectory(prefix=".sensor-capture-", dir=output.parent) as directory:
         work = Path(directory)
-        camera = work / "camera.json"
-        pose = work / "object-pose.json"
-        staged_labels = work / "input-labels.json"
-        dataset = work / "dataset"
-        write_json(camera, sample.camera_spec)
-        if sample.object_pose_spec is not None:
-            write_json(pose, sample.object_pose_spec)
-        shutil.copyfile(sample.labels_path, staged_labels)
-        label_receipt = sample.receipt["source"]["labels"]
-        if fingerprint(staged_labels) != {"sha256": label_receipt["sha256"], "byteSize": label_receipt["byteSize"]}:
-            raise ValueError("source label sidecar changed after recipe validation")
-        arguments = renderer_args(renderer, sample, staged_labels, camera, pose, dataset, validation)
-        # Redirect stdin to pass the inherited log handles to the Windows GUI executable too.
-        result = subprocess.run(arguments, cwd=renderer.parent, stdin=subprocess.DEVNULL,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
-        if result.returncode:
-            raise ValueError(f"renderer exited with status {result.returncode} for {sample.receipt['sampleId']}")
-        manifest_path = dataset / "dataset.json"
-        manifest = read_object(manifest_path)
-        build = verify_dataset(manifest, sample)
-        if fingerprint(renderer) != executable:
-            raise ValueError("renderer executable changed during capture")
-        # Keep the frame in its recipe split when opened by existing dataset readers.
-        manifest["splits"] = {sample.receipt["split"]: [0]}
-        manifest_path.unlink()
-        write_json(manifest_path, manifest)
-        receipt["renderer"] = {"build": build, **executable}
-        receipt["outputs"] = {name: fingerprint(dataset / name) for name in DATASET_FILES}
-        if expected is not None and expected != receipt:
-            raise ValueError("replay output or renderer build differs from the recorded sample")
-        write_json(dataset / "sample.json", receipt)
-        publish_sample(dataset, output)
+        receipt = stage_sample(sample, renderer, work, validation, expected_receipt=expected_receipt)
+        publish_sample(work / "dataset", output)
     return receipt
 
 

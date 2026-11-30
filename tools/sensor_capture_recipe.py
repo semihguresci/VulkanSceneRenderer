@@ -478,6 +478,17 @@ class Recipe:
     _backgrounds: list
     _channels: tuple
 
+    def batch_inputs(self):
+        """Identify all validated inputs and the ordered source ranges without materializing jobs."""
+        return {
+            "recipe": dict(self._receipt),
+            "classMap": dict(self._class_receipt),
+            "sources": [{**deepcopy(source.receipt), "sampleCount": source.count,
+                         "split": self._splits[source.group]}
+                        for source in self._sources.values()],
+            "sampleCount": sum(source.count for source in self._sources.values()),
+        }
+
     def sample_ids(self):
         for source_id, source in self._sources.items():
             for index in range(source.count):

@@ -24,6 +24,27 @@ VALIDATION_ERROR = re.compile(
 )
 
 
+def renderer_process_options():
+    """Isolate the renderer from terminal signals and pass Windows log handles."""
+    if os.name == "nt":
+        return {"stdin": subprocess.DEVNULL, "creationflags": subprocess.CREATE_NO_WINDOW}
+    return {"stdin": subprocess.DEVNULL, "start_new_session": True}
+
+
+def validation_failure(log):
+    """Return a Vulkan error from a log without buffering the full file."""
+    with log.open("rb") as records:
+        overlap = b""
+        while chunk := records.readline(64 * 1024):
+            message = overlap + chunk
+            match = VALIDATION_ERROR.search(message)
+            if match:
+                start = max(0, match.start() - 128)
+                return message[start:match.start() + 1024].decode("utf-8", "replace").strip()
+            overlap = b"" if chunk.endswith(b"\n") else message[-1024:]
+    return None
+
+
 def unique_fields(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -287,12 +308,10 @@ def run_capture(renderer, job, frame, staged, validation, check_cancel):
     if staged.suffix.lower() == ".png":
         command.append("--screenshot-viewport")
     # Keep terminal Ctrl+C in the queue so it can terminate and reap its child.
-    isolation = ({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt"
-                 else {"start_new_session": True})
     log = staged.parent / "renderer.log"
     with log.open("wb") as stream:
-        child = subprocess.Popen(command, cwd=renderer.parent, stdin=subprocess.DEVNULL,
-                                 stdout=stream, stderr=subprocess.STDOUT, **isolation)
+        child = subprocess.Popen(command, cwd=renderer.parent, stdout=stream,
+                                 stderr=subprocess.STDOUT, **renderer_process_options())
         try:
             while True:
                 check_cancel()
@@ -311,10 +330,8 @@ def run_capture(renderer, job, frame, staged, validation, check_cancel):
         if status:
             raise ValueError(f"renderer exited with status {status}")
         if validation:
-            with log.open("rb") as records:
-                for line in records:
-                    if VALIDATION_ERROR.search(line):
-                        raise ValueError(line.decode("utf-8", "replace").strip())
+            if message := validation_failure(log):
+                raise ValueError(message)
         verify_capture(staged, job)
     except (OSError, ValueError) as error:
         with log.open("rb") as stream:
