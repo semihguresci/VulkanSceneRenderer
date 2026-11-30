@@ -324,6 +324,17 @@ void RendererTelemetry::endFrame(bool submitted) {
   });
 }
 
+std::optional<RendererSubmittedGraphicsTiming>
+RendererTelemetryView::latestRetiredGraphics() const {
+  if (latest.valid && latest.submittedGraphicsTiming)
+    return latest.submittedGraphicsTiming;
+  for (auto sample = history.rbegin(); sample != history.rend(); ++sample) {
+    if (sample->submittedGraphicsTiming)
+      return sample->submittedGraphicsTiming;
+  }
+  return std::nullopt;
+}
+
 RendererTelemetryView RendererTelemetry::view() const {
   return RendererTelemetryView{
       .latest = latest_,

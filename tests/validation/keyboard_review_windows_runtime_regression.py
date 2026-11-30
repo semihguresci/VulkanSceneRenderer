@@ -63,7 +63,7 @@ def observe_diagnostics_widgets(source):
         'ImGui::Button(section.label)': 'section.label',
         'ImGui::BeginCombo("##DiagnosticsSection", current->label)': '"Diagnostics section"',
         'ImGui::Selectable(section.label, selected)': 'section.label',
-        'ImGui::Button("Report##DiagnosticReport")': '"Report"',
+        'ImGui::Button("Actions##DiagnosticActions")': '"Actions"',
         'ImGui::MenuItem("Copy frame report")': '"Copy frame report"',
         'ImGui::Button(paused ? "Resume live###TimingPlayback" : "Pause timing###TimingPlayback")':
             'paused ? "Resume live" : "Pause timing"',
@@ -482,12 +482,12 @@ def diagnostics_workflow(editor):
     assert resumed['shown'] > paused['shown'] and resumed['shown'] == resumed['live'], resumed
 
     size(235, 125)
-    choose('Report')
+    choose('Actions')
     choose('Copy frame report')
     report = editor.observe('copied frame report', lambda state: state.get('diagnosticsClipboard'))
     assert all(field in report for field in ('Renderer Diagnostics', 'Window client', 'Framebuffer')), report
     (editor.work / 'diagnostics-frame-report.txt').write_text(report, encoding='utf-8')
-    print('Verified wide and compact Diagnostics navigation, held timing and resume, and a reachable Report menu.', flush=True)
+    print('Verified wide and compact Diagnostics navigation, held timing and resume, and report copy through Actions.', flush=True)
 
 
 def main():

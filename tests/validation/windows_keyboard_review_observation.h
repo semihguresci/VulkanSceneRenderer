@@ -22,6 +22,10 @@ inline nlohmann::json passDetails;
 inline int passDetailsFrame{};
 inline std::string passSearch;
 inline int passSearchFrame{};
+inline std::string diagnosticsSection;
+inline int diagnosticsSectionFrame{};
+inline nlohmann::json diagnosticsWindowDetails;
+inline int diagnosticsWindowDetailsFrame{};
 inline std::optional<ImVec2> replayMousePosition;
 
 inline void ApplyReplayMousePosition() {
@@ -68,6 +72,17 @@ inline void ObservePassSearch(std::string_view search) {
     passSearchFrame = ImGui::GetFrameCount();
     passSearch = search;
   }
+}
+
+inline void ObserveDiagnosticsSection(std::string_view section) {
+  diagnosticsSection = section;
+  diagnosticsSectionFrame = ImGui::GetFrameCount();
+}
+
+inline void ObserveDiagnosticsWindow(const auto &window) {
+  diagnosticsWindowDetails = {{"client", window.client}, {"framebuffer", window.framebuffer},
+                              {"uiScale", window.uiScale}, {"backBuffer", window.backBuffer}};
+  diagnosticsWindowDetailsFrame = ImGui::GetFrameCount();
 }
 
 inline void ObserveProperty(std::string_view guid, std::string_view filter,

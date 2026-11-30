@@ -1495,6 +1495,14 @@ GuiRendererTelemetryView GuiRendererTelemetry(
       .available = source.gpuProfiler.available,
       .resultLatencyFrames = source.gpuProfiler.resultLatencyFrames,
       .status = source.gpuProfiler.status};
+  latest.graphicsFramesInFlight = source.graphicsFramesInFlight;
+  if (const auto retired = telemetry.latestRetiredGraphics()) {
+    uiTelemetry.latestRetiredGraphics = GuiRendererSubmittedGraphicsTiming{
+        .frameIndex = retired->frameIndex,
+        .resultLatencyFrames = retired->resultLatencyFrames,
+        .gpuPassSumMs = retired->gpuPassSumMs,
+        .gpuGraphicsMs = retired->gpuGraphicsMs};
+  }
   latest.passes.reserve(source.passes.size());
   for (const auto &pass : source.passes) {
     latest.passes.push_back({.name = pass.name,
@@ -15778,6 +15786,10 @@ const char *DiagnosticFramebufferComparison(const DiagnosticWindowContext &windo
       "Differs from the current framebuffer. The window and back buffer are sampled at different times.";
 }
 
+std::string DiagnosticOptionalTiming(std::optional<float> value) {
+  return DiagnosticTiming(value.value_or(0.0f), value.has_value());
+}
+
 std::string BuildRendererDiagnosticReport(std::string_view rendererName, std::string_view viewName,
                                           const GuiRendererTelemetryView &telemetry,
                                           const DiagnosticWindowContext &window,
@@ -15812,8 +15824,10 @@ std::string BuildRendererDiagnosticReport(std::string_view rendererName, std::st
   const float cpuFrame = TelemetryPhaseMs(snapshot, GuiRendererTelemetryPhase::Frame);
   line("CPU frame", DiagnosticTiming(cpuFrame, cpuFrame > 0.0f));
   line("CPU p95", DiagnosticTiming(telemetry.summary.p95CpuFrameMs, telemetry.summary.frameCount > 0));
-  line("Known GPU", DiagnosticTiming(snapshot.timing.gpuKnownMs, DiagnosticsHasGpuTiming(snapshot)));
+  line("GPU timing at collection", DiagnosticTiming(snapshot.timing.gpuKnownMs, DiagnosticsHasGpuTiming(snapshot)));
   line("GPU timing source", timingSource(snapshot.timing.gpuSource));
+  line("Pending graphics submissions at submit", snapshot.graphicsFramesInFlight
+       ? std::to_string(*snapshot.graphicsFramesInFlight) : kDiagnosticUnavailable);
   line("GPU profiler", snapshot.gpuProfiler.available ? "Available" : kDiagnosticUnavailable);
   line("Profiler source", timingSource(snapshot.gpuProfiler.source));
   if (snapshot.gpuProfiler.available)
@@ -15827,6 +15841,16 @@ std::string BuildRendererDiagnosticReport(std::string_view rendererName, std::st
                          std::to_string(graph.gpuTimedPasses) + " GPU");
   } else {
     line("Passes", kDiagnosticUnavailable);
+  }
+
+  report += "\nLatest retired graphics frame\n";
+  if (const auto &retired = telemetry.latestRetiredGraphics) {
+    line("Submitted frame", std::to_string(retired->frameIndex));
+    line("GPU graphics span", DiagnosticOptionalTiming(retired->gpuGraphicsMs));
+    line("Measured GPU pass sum", DiagnosticOptionalTiming(retired->gpuPassSumMs));
+    line("Result latency", std::to_string(retired->resultLatencyFrames) + " submitted frames");
+  } else {
+    line("Retired graphics timing", kDiagnosticUnavailable);
   }
 
   report += "\nCPU phases\n";
@@ -15858,12 +15882,26 @@ std::pair<std::string_view, std::string_view> GuiManager::rendererDiagnosticsCur
   return {rendererName, viewName};
 }
 
-void GuiManager::drawRendererDiagnosticsReportMenu() {
-  constexpr const char *reportMenu = "##RendererDiagnosticReportActions";
-  if (ImGui::Button("Report##DiagnosticReport"))
-    ImGui::OpenPopup(reportMenu);
-  ShowItemTooltip("Copy or save diagnostics");
-  if (ImGui::BeginPopup(reportMenu)) {
+void GuiManager::drawRendererDiagnosticsActionsMenu(bool canDock) {
+  constexpr const char *actionsMenu = "##RendererDiagnosticActions";
+  if (ImGui::Button("Actions##DiagnosticActions"))
+    ImGui::OpenPopup(actionsMenu);
+  ShowItemTooltip("Window layout and diagnostics reports");
+  if (ImGui::BeginPopup(actionsMenu)) {
+    ImGui::SeparatorText("Panel layout");
+    const auto place = [&](RendererDiagnosticsWindowAction action) {
+      rendererDiagnosticsWindowAction_ = action;
+      openRendererDiagnostics();
+    };
+    const bool restore = rendererDiagnosticsExpandedFrom_.has_value();
+    if (ImGui::MenuItem(restore ? "Restore panel" : "Expand panel"))
+      place(restore ? RendererDiagnosticsWindowAction::Restore : RendererDiagnosticsWindowAction::Expand);
+    if (ImGui::MenuItem("Float panel"))
+      place(RendererDiagnosticsWindowAction::Float);
+    if (ImGui::MenuItem("Dock panel", nullptr, false, canDock))
+      place(RendererDiagnosticsWindowAction::Dock);
+
+    ImGui::SeparatorText("Report");
     const bool copy = ImGui::MenuItem("Copy frame report");
     const bool save = ImGui::MenuItem("Save diagnostics report…");
     if (copy || save) {
@@ -16061,6 +16099,7 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
     static constexpr std::array sections{
         Section{RendererDiagnosticsTab::Overview, "Overview", &GuiManager::drawRendererDiagnosticsOverview},
         Section{RendererDiagnosticsTab::Viewport, "Viewport", &GuiManager::drawRendererDiagnosticsViewport},
+        Section{RendererDiagnosticsTab::Window, "Window", &GuiManager::drawRendererDiagnosticsWindow},
         Section{RendererDiagnosticsTab::Timing, "Timing", &GuiManager::drawRendererDiagnosticsTiming},
         Section{RendererDiagnosticsTab::Passes, "Passes", &GuiManager::drawRendererDiagnosticsPasses},
         Section{RendererDiagnosticsTab::AssetStreaming, "Asset streaming", &GuiManager::drawRendererDiagnosticsAssets},
@@ -16073,8 +16112,8 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
       return ImGui::CalcTextSize(label).x + 2.0f * style.FramePadding.x;
     };
     const float available = ImGui::GetContentRegionAvail().x;
-    const float reportWidth = buttonWidth("Report");
-    float allButtonsWidth = reportWidth;
+    const float actionsWidth = buttonWidth("Actions");
+    float allButtonsWidth = actionsWidth;
     float longestLabel = 0.0f;
     for (const auto &section : sections) {
       allButtonsWidth += buttonWidth(section.label) + style.ItemSpacing.x;
@@ -16083,7 +16122,7 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
     const float pickerArrowWidth = ImGui::GetFrameHeight();
     const float minimumPickerWidth = pickerArrowWidth + ImGui::CalcTextSize("Aa").x;
     const bool tightenPadding = available < allButtonsWidth &&
-        available < reportWidth + style.ItemSpacing.x + minimumPickerWidth + 2.0f * style.FramePadding.x;
+        available < actionsWidth + style.ItemSpacing.x + minimumPickerWidth + 2.0f * style.FramePadding.x;
     if (tightenPadding) {
       const float compactPadding = std::min(style.FramePadding.x, 0.22f * ImGui::GetFontSize());
       ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {compactPadding, style.FramePadding.y});
@@ -16092,19 +16131,24 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
       ImGui::PushID("DiagnosticSection");
       for (const auto &section : sections) {
         const bool selected = rendererDiagnosticsTab_ == section.id;
-        if (selected)
-          ImGui::PushStyleColor(ImGuiCol_Button, style.Colors[ImGuiCol_ButtonActive]);
+        ImGui::PushStyleColor(ImGuiCol_Button, selected ? style.Colors[ImGuiCol_ButtonActive] : ImVec4{});
         if (ImGui::Button(section.label))
           rendererDiagnosticsTab_ = section.id;
-        if (selected)
-          ImGui::PopStyleColor();
+        ImGui::PopStyleColor();
+        if (selected) {
+          const auto min = ImGui::GetItemRectMin();
+          const auto max = ImGui::GetItemRectMax();
+          const float y = max.y - 2.0f * scale;
+          ImGui::GetWindowDrawList()->AddLine({min.x + style.FramePadding.x, y},
+              {max.x - style.FramePadding.x, y}, ImGui::GetColorU32(ImGuiCol_TabSelectedOverline), scale);
+        }
         ImGui::SameLine();
       }
       ImGui::PopID();
     } else {
-      const float comboWidth = available - buttonWidth("Report") - style.ItemSpacing.x;
+      const float comboWidth = available - buttonWidth("Actions") - style.ItemSpacing.x;
       // The current caption may clip at narrow widths. Keep the navigation and
-      // report on one row when the picker fits, or when stacking would hide Report.
+      // actions on one row when the picker fits, or when stacking would hide Actions.
       const bool tooShortToStack = ImGui::GetContentRegionAvail().y < 2.0f * ImGui::GetFrameHeightWithSpacing();
       const bool singleRow = comboWidth >= minimumPickerWidth + 2.0f * style.FramePadding.x ||
                              (tooShortToStack && comboWidth >= pickerArrowWidth);
@@ -16128,7 +16172,7 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
       if (singleRow)
         ImGui::SameLine();
     }
-    drawRendererDiagnosticsReportMenu();
+    drawRendererDiagnosticsActionsMenu(FindDiagnosticsEditorDock(rendererDiagnosticsLastDockId_) != 0);
     if (tightenPadding)
       ImGui::PopStyleVar();
     ImGui::Separator();
@@ -16163,20 +16207,25 @@ void GuiManager::drawRendererTelemetryWindow(const GuiPanelBounds &workArea) {
 
 void GuiManager::drawRendererDiagnosticsOverview() {
   const auto [rendererName, viewName] = rendererDiagnosticsCurrentDisplay();
+  ImGui::SeparatorText("Rendering");
   ImGui::TextWrapped("%.*s", static_cast<int>(rendererName.size()), rendererName.data());
   ImGui::TextWrapped("Viewport  %.*s", static_cast<int>(viewName.size()), viewName.data());
+  if (ImGui::SmallButton("Window details"))
+    requestedRendererDiagnosticsTab_ = RendererDiagnosticsTab::Window;
 
   const auto &latest = rendererTelemetry_.latest;
-  ImGui::SeparatorText("Last completed frame");
+  ImGui::SeparatorText("Latest frame snapshot");
   if (!latest.valid) {
     ImGui::TextWrapped("Waiting for the first frame snapshot.");
   } else {
     const auto &summary = rendererTelemetry_.summary;
+    const auto &retired = rendererTelemetry_.latestRetiredGraphics;
     const float cpuFrame = TelemetryPhaseMs(latest, GuiRendererTelemetryPhase::Frame);
     const float cellPadding = 2.0f * ImGui::GetStyle().CellPadding.x;
     const float metricWidth = ImGui::CalcTextSize(kDiagnosticUnavailable).x + cellPadding;
     const int columns = ImGui::GetContentRegionAvail().x >= 3.0f * metricWidth ? 3 : 1;
-    if (ImGui::BeginTable("##OverviewTiming", columns, ImGuiTableFlags_SizingStretchSame)) {
+    if (ImGui::BeginTable("##OverviewTiming", columns, ImGuiTableFlags_SizingStretchSame |
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
       const auto metric = [](const char *label, float milliseconds, bool recorded) {
         ImGui::TableNextColumn();
         ImGui::TextDisabled("%s", label);
@@ -16184,11 +16233,14 @@ void GuiManager::drawRendererDiagnosticsOverview() {
       };
       metric("CPU frame", cpuFrame, cpuFrame > 0.0f);
       metric("CPU p95", summary.p95CpuFrameMs, summary.frameCount > 0);
-      metric("Known GPU", latest.timing.gpuKnownMs, DiagnosticsHasGpuTiming(latest));
+      metric("GPU span", retired && retired->gpuGraphicsMs ? *retired->gpuGraphicsMs : 0.0f,
+             retired && retired->gpuGraphicsMs.has_value());
       ImGui::EndTable();
     }
-    ImGui::TextWrapped("Frame %llu  |  %u active passes / %u skipped",
+    ImGui::TextWrapped("CPU frame %llu  |  %u active passes / %u skipped",
         static_cast<unsigned long long>(latest.frameIndex), latest.graph.activePasses, latest.graph.skippedPasses);
+    if (retired && retired->gpuGraphicsMs)
+      ImGui::TextDisabled("GPU span from frame %llu", static_cast<unsigned long long>(retired->frameIndex));
   }
   const auto &resources = latest.resources;
   const auto blocked = std::ranges::count_if(renderPassToggles_, [](const RenderPassToggle &pass) {
@@ -16273,23 +16325,8 @@ void GuiManager::drawRendererDiagnosticsViewport() {
     ImGui::EndDisabled();
   }
 
-  if (ImGui::CollapsingHeader("Window and back buffer")) {
-    const auto window = ReadDiagnosticWindowContext(rendererTelemetry_.latest);
-    for (const auto &[label, value] : DiagnosticLiveWindowRows(window))
-      ImGui::TextWrapped("%s  %s", label, value.c_str());
-    ImGui::TextWrapped("Back buffer (last frame snapshot)  %s", window.backBuffer.c_str());
-    if (window.framebufferMatchesBackBuffer == false) {
-      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.68f, 0.22f, 1.0f));
-      ImGui::TextWrapped("%s", DiagnosticFramebufferComparison(window));
-      ImGui::PopStyleColor();
-    }
-  }
-  if (ImGui::CollapsingHeader("Device and session")) {
-    for (const auto &[label, value] : DiagnosticsSessionRows(rendererDiagnosticsSession_)) {
-      ImGui::TextDisabled("%s", label);
-      ImGui::TextWrapped("%s", value.empty() ? kDiagnosticUnavailable : value.c_str());
-    }
-  }
+  if (ImGui::SmallButton("Window and device details"))
+    requestedRendererDiagnosticsTab_ = RendererDiagnosticsTab::Window;
   if (ImGui::CollapsingHeader("GPU culling", ImGuiTreeNodeFlags_DefaultOpen)) {
     ImGui::Checkbox("Freeze culling camera (F8)", &freezeCulling_);
     if (freezeCulling_)
@@ -16313,6 +16350,54 @@ void GuiManager::drawRendererDiagnosticsViewport() {
       }
       ImGui::PopID();
     }
+  }
+}
+
+void GuiManager::drawRendererDiagnosticsWindow() {
+  const auto window = ReadDiagnosticWindowContext(rendererTelemetry_.latest);
+  const auto &style = ImGui::GetStyle();
+  const float labelWidth = ImGui::CalcTextSize("Driver version (Vulkan code)").x;
+  const bool sideBySide = ImGui::GetContentRegionAvail().x >= labelWidth +
+      ImGui::CalcTextSize("1920 × 1080 screen units").x + 4.0f * style.CellPadding.x;
+  const auto beginDetails = [&](const char *id) {
+    if (!ImGui::BeginTable(id, sideBySide ? 2 : 1, ImGuiTableFlags_RowBg))
+      return false;
+    if (sideBySide) {
+      ImGui::TableSetupColumn("Property", ImGuiTableColumnFlags_WidthFixed, labelWidth);
+      ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
+    }
+    return true;
+  };
+  const auto detail = [&](const char *label, const char *value, bool warning = false) {
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::PushStyleColor(ImGuiCol_Text, style.Colors[ImGuiCol_TextDisabled]);
+    ImGui::TextWrapped("%s", label);
+    ImGui::PopStyleColor();
+    if (sideBySide)
+      ImGui::TableNextColumn();
+    if (warning)
+      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.68f, 0.22f, 1.0f));
+    ImGui::TextWrapped("%s", value);
+    if (warning)
+      ImGui::PopStyleColor();
+  };
+
+  ImGui::SeparatorText("Window and display");
+  if (beginDetails("##DiagnosticsWindowDetails")) {
+    for (const auto &[label, value] : DiagnosticLiveWindowRows(window))
+      detail(label, value.c_str());
+    detail("Back buffer (last frame)", window.backBuffer.c_str());
+    detail("Back buffer comparison", DiagnosticFramebufferComparison(window),
+           window.framebufferMatchesBackBuffer == false);
+    ImGui::EndTable();
+  }
+
+  ImGui::SeparatorText("Device and session");
+  if (beginDetails("##DiagnosticsDeviceDetails")) {
+    for (const auto &[label, value] : DiagnosticsSessionRows(rendererDiagnosticsSession_))
+      detail(label, value.empty() ? kDiagnosticUnavailable : value.c_str());
+    ImGui::EndTable();
   }
 }
 
@@ -16600,11 +16685,8 @@ void GuiManager::drawRendererDiagnosticsTiming() {
   const int columns = available >= 196.0f * density ? 2 : 1;
   if (ImGui::BeginTable("TimingSummary", columns, ImGuiTableFlags_SizingStretchSame)) {
     ImGui::TableNextColumn();
-    ImGui::TextDisabled("FPS");
-    if (frameMs > 0.0f)
-      ImGui::Text("%.1f", 1000.0f / frameMs);
-    else
-      ImGui::TextDisabled("Unavailable");
+    ImGui::TextDisabled("CPU frame");
+    ImGui::TextWrapped("%s", DiagnosticTiming(frameMs, frameMs > 0.0f).c_str());
     ImGui::TableNextColumn();
     ImGui::TextDisabled("CPU p95");
     if (telemetry.summary.frameCount > 0)
@@ -16614,29 +16696,46 @@ void GuiManager::drawRendererDiagnosticsTiming() {
     ImGui::EndTable();
   }
 
+  ImGui::TextWrapped("CPU snapshot frame %llu  |  Image %u  |  Slot %u / %u",
+              static_cast<unsigned long long>(latest.frameIndex),
+              latest.imageIndex, latest.sync.frameSlot, latest.sync.maxFramesInFlight);
+  ImGui::TextWrapped("Pending graphics submissions at submit  %s", latest.graphicsFramesInFlight
+      ? std::to_string(*latest.graphicsFramesInFlight).c_str() : kDiagnosticUnavailable);
+
+  ImGui::SeparatorText("Latest retired graphics frame");
+  if (const auto &retired = telemetry.latestRetiredGraphics) {
+    ImGui::TextWrapped("Submitted frame %llu  |  Result latency %llu %s",
+        static_cast<unsigned long long>(retired->frameIndex),
+        static_cast<unsigned long long>(retired->resultLatencyFrames),
+        retired->resultLatencyFrames == 1 ? "frame" : "frames");
+    ImGui::TextWrapped("GPU graphics span  %s", DiagnosticOptionalTiming(retired->gpuGraphicsMs).c_str());
+    ImGui::TextWrapped("Measured GPU pass sum  %s", DiagnosticOptionalTiming(retired->gpuPassSumMs).c_str());
+  } else if (latest.gpuProfiler.available) {
+    ImGui::TextWrapped("Waiting for a retired graphics sample.");
+  } else {
+    ImGui::TextDisabled("Retired graphics timing unavailable");
+  }
+
   if (!telemetry.history.empty()) {
     PlotDiagnosticsHistory("##CpuHistory", "CPU frame history (ms)", telemetry.history,
         &GuiRendererTelemetryHistorySample::cpuFrameMs,
         std::max({16.67f, telemetry.summary.maxCpuFrameMs, frameMs}), 68.0f * density);
     if (gpuMeasured || telemetry.summary.maxGpuKnownMs > 0.0f)
-      PlotDiagnosticsHistory("##GpuHistory", "Known GPU history (ms)", telemetry.history,
+      PlotDiagnosticsHistory("##GpuHistory", "GPU timing at collection (ms)", telemetry.history,
           &GuiRendererTelemetryHistorySample::gpuKnownMs,
           std::max({1.0f, telemetry.summary.maxGpuKnownMs, gpuKnownMs}), 68.0f * density);
   }
 
-  ImGui::TextWrapped("Frame: %llu  Image: %u  Slot: %u / %u",
-              static_cast<unsigned long long>(latest.frameIndex),
-              latest.imageIndex, latest.sync.frameSlot,
-              latest.sync.maxFramesInFlight);
-  ImGui::TextWrapped("GPU timing source  %s", latest.timing.gpuSource.empty()
-                        ? "Unavailable" : latest.timing.gpuSource.c_str());
+  ImGui::TextWrapped("Collected GPU timing source  %s", latest.timing.gpuSource.empty() || latest.timing.gpuSource == "none"
+                        ? kDiagnosticUnavailable : latest.timing.gpuSource.c_str());
   ImGui::TextWrapped("Passes timed  %u CPU / %u GPU", latest.graph.cpuTimedPasses,
                      latest.graph.gpuTimedPasses);
   ImGui::Text("GPU profiler: %s",
               latest.gpuProfiler.available ? "available" : "unavailable");
   if (latest.gpuProfiler.resultLatencyFrames > 0u) {
-    ImGui::Text("GPU result latency: %u frame",
-                latest.gpuProfiler.resultLatencyFrames);
+    ImGui::Text("Collected pass timing latency  %u %s",
+                latest.gpuProfiler.resultLatencyFrames,
+                latest.gpuProfiler.resultLatencyFrames == 1 ? "frame" : "frames");
   }
   if (!latest.gpuProfiler.status.empty()) {
     ImGui::TextWrapped("%s", latest.gpuProfiler.status.c_str());
