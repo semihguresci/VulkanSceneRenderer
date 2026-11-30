@@ -515,6 +515,11 @@ def check_residual(residual, observed, picked, compare_height, method=None):
         assert residual['vertical'] is None and residual['verticalDiagnostic'], residual
 
 
+def apply_site_layer(matrix, raw):
+    return [math.fsum(matrix[column * 4 + row] * value for column, value in enumerate((*raw, 1)))
+            for row in range(3)]
+
+
 def exercise_site(probe, work, expected_revision):
     models = work / 'models'
     surveys = work / 'surveys'
@@ -566,6 +571,8 @@ def exercise_site(probe, work, expected_revision):
         known, missing, offset = layers['site']['layers']
         assert known['axisOrder'] == 'NEH' and known['metresPerUnit'] == 0.001 and not missing['verticalReference'], layers
         assert offset['heightConversion'] == {'offsetMetres': 2.5, 'method': method}, offset
+        point(apply_site_layer(known['projectFromSource'], survey_a), (0.25, 1.375, -0.375), tolerance=1e-8)
+        point(apply_site_layer(offset['projectFromSource'], converted_a), (0.125, 1.5, 0.25), tolerance=1e-8)
 
         a = pick_wall_state(editor, (0, 1.25, 8), 90, arch_key, 'EI 60')
         arch_site = check_site_pick(a, (0, 1.25, 0.125), 'SITE DATUM A', True)
@@ -590,6 +597,9 @@ def exercise_site(probe, work, expected_revision):
         on_disk = json.loads(workspace.read_bytes())
         assert on_disk['version'] == 2 and on_disk['site']['frame'] == SITE_FRAME, on_disk
         assert on_disk['site']['checks'] == checked['site']['checks'], on_disk
+        for stored, live in zip(on_disk['sources'], (arch_row, structure_row), strict=True):
+            for key in ('horizontalReference', 'verticalReference', 'mapMetresPerUnit', 'metresPerSourceUnit'):
+                assert stored[key] == live[key], stored
         for stored, live, path in zip(on_disk['site']['layers'], checked['site']['layers'],
                                       (registered, unknown, converted), strict=True):
             assert not Path(stored['path']).is_absolute(), stored
