@@ -314,6 +314,8 @@ private:
   struct ReviewRecoveryState;
   std::shared_ptr<ReviewProjectSession> reviewProject_;
   std::shared_ptr<ReviewInspectionSession> reviewInspection_;
+  struct ExplodedAssemblyState;
+  std::shared_ptr<ExplodedAssemblyState> explodedAssembly_;
   std::shared_ptr<ReviewRecoveryState> reviewRecovery_;
   std::optional<std::array<uint64_t, 7>> reviewMeasurementObservationWitness_;
   struct SceneMergeHistory;
@@ -1323,6 +1325,10 @@ private:
   void processRenderSetupUi();
   void processReviewProjectUi();
   void processComponentAlignmentUi();
+  void processExplodedAssemblyUi();
+  [[nodiscard]] bool explodedAssemblyActive() const noexcept;
+  void captureExplodedAssemblyViews(util::ReviewProject& project) const;
+  void restoreExplodedAssemblyViews(const util::ReviewProject& project);
   void applyComponentAlignmentRequest(const ui::ComponentAlignmentRequest& request);
   [[nodiscard]] bool componentAlignmentPicking() const;
   void stopComponentAlignmentPick(bool restoreTool);

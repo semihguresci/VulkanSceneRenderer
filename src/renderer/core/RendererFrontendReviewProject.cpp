@@ -555,7 +555,10 @@ void RendererFrontend::refreshReviewMeasurementObservations(bool forceMeshQuanti
 void RendererFrontend::processSurfaceMeasurementAnnotation() {
   if (!subs_.guiManager) return;
   auto& gui = *subs_.guiManager;
-  if (const auto selected = gui.consumeSurfaceAnnotationSelectionRequest()) {
+  const auto selected = gui.consumeSurfaceAnnotationSelectionRequest();
+  const auto request = gui.consumeSurfaceAnnotationRequest();
+  if (explodedAssemblyActive()) return;
+  if (selected) {
     const auto* measurement = gui.measurementAnnotation(*selected);
     if (measurement && restoreReviewMeshSelection(*measurement)) {
       refreshSurfaceSelectionPresentation();
@@ -564,7 +567,6 @@ void RendererFrontend::processSurfaceMeasurementAnnotation() {
       gui.setStatusMessage("Select replacement faces to re-anchor the annotation.");
     }
   }
-  const auto request = gui.consumeSurfaceAnnotationRequest();
   if (!request) return;
   try {
     if (modelLoadPending()) throw std::runtime_error("Finish the current model operation first.");
@@ -955,6 +957,7 @@ void RendererFrontend::installReviewProjectSnapshot(util::ReviewProject project,
   }
   reviewProject_->diagnostic = "Opened review project";
   reviewProject_->refreshAnnotations();
+  restoreExplodedAssemblyViews(reviewProject_->project);
   restoreReviewProjectView();
   revalidateReviewMeasurements(reviewProject_->project.measurements);
   restoreReviewInspectionChecks(reviewProject_->project.inspectionChecks);
@@ -1039,6 +1042,7 @@ RendererFrontend::CapturedReviewProject RendererFrontend::captureReviewProjectSn
   if (!activePrimaryModelPath_.empty() && !subs_.sceneManager->isDefaultTestSceneActive()) capture(false);
   if (!activeAuxiliaryModelPath_.empty() && subs_.bimManager && subs_.bimManager->hasScene()) capture(true);
   if (reviewInspection_) project.inspectionChecks = reviewInspection_->checks;
+  captureExplodedAssemblyViews(project);
   if (project.sources.empty() && project.inspectionChecks.empty() && !reviewInspection_ && !reviewProject_)
     throw std::runtime_error("Open a model or add an inspection characteristic before saving a review project.");
   if (subs_.guiManager) project.measurements = subs_.guiManager->measurementAnnotations();

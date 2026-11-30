@@ -112,6 +112,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererMsaa.cpp
     renderer/core/RendererFrontend.cpp
     renderer/core/RendererFrontendReviewProject.cpp
+    renderer/core/RendererFrontendExplodedAssembly.cpp
     renderer/core/RendererFrontendReviewRecovery.cpp
     renderer/core/RendererFrontendMeasurementAnnotations.cpp
     renderer/core/RendererFrontendMeasurementQuantities.cpp
