@@ -61,6 +61,9 @@ class Playback {
       SendText(native, command_->at("text").get<std::string>());
     } else if (action_ == "screenshot") {
       renderer.requestScreenshot(command_->at("path").get<std::string>());
+    } else if (action_ == "window-size") {
+      const auto size = command_->at("size").get<std::array<int, 2>>();
+      glfwSetWindowSize(window, size[0], size[1]);
     } else if (action_ == "diagnostics-size") {
       const auto size = command_->at("size").get<std::array<float, 2>>();
       auto *panel = ImGui::FindWindowByName("###Renderer Telemetry");
@@ -89,6 +92,9 @@ class Playback {
     if (action_ == "telemetry") renderer.writeCaptureTelemetry(command_->at("path").get<std::string>());
 
     nlohmann::json result{{"action", action_}, {"nativeDpi", GetDpiForWindow(glfwGetWin32Window(window))}};
+    int nativeWidth = 0, nativeHeight = 0;
+    glfwGetWindowSize(window, &nativeWidth, &nativeHeight);
+    result["nativeClientSize"] = {nativeWidth, nativeHeight};
     if (const auto *context = ImGui::GetCurrentContext()) {
       result["styleScale"] = context->Style.FontScaleDpi;
       result["keyboardNavigation"] = (context->IO.ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard) != 0;
@@ -103,6 +109,7 @@ class Playback {
         result["diagnosticsSize"] = {diagnostics->Size.x, diagnostics->Size.y};
         result["diagnosticsPosition"] = {diagnostics->Pos.x, diagnostics->Pos.y};
         result["diagnosticsDocked"] = diagnostics->DockId != 0;
+        result["diagnosticsDockId"] = diagnostics->DockId;
         result["diagnosticsMinSize"] = {context->Style.WindowMinSize.x, context->Style.WindowMinSize.y};
       }
       if (diagnosticsTimingGuiFrame == context->FrameCount)
@@ -120,6 +127,8 @@ class Playback {
       }
       if (passDetailsFrame == context->FrameCount)
         result["passDetails"] = passDetails;
+      if (passSearchFrame == context->FrameCount)
+        result["passSearch"] = passSearch;
       if (const auto focus = widgetLabels.find(context->NavId); focus != widgetLabels.end())
         result["focusedWidget"] = focus->second;
       result["frame"] = context->FrameCount;
