@@ -413,6 +413,10 @@ def exercise(editor, expected_revision):
     assert presentation_history() == changes
     editor.observe('latest resize is previewed in the Window summary', lambda state:
         state.get('diagnosticsWindowDetails', {}).get('latestChange', '').startswith('Swapchain recreated'))
+    click('Vulkan presentation')
+    click('Monitor details')
+    editor.observe('open details put the history below the fold', lambda state:
+        'View changes' in state.get('nativeWidgets', {}) and 'Presentation changes' not in state['nativeWidgets'])
     click('View changes')
     editor.observe('View changes opens and reveals the native resize entry', lambda state:
         'Back to summary' in state.get('nativeWidgets', {}) and
@@ -422,6 +426,8 @@ def exercise(editor, expected_revision):
     click('Back to summary')
     editor.observe('Back to summary reveals the live Window metrics', lambda state:
         {'Display', 'Present mode'} <= state.get('diagnosticsWindowDetails', {}).get('summary', {}).keys())
+    click('Monitor details')
+    click('Vulkan presentation')
     click('Presentation changes')
 
     # Toggle the actual HWND decoration without raising the private test window.
