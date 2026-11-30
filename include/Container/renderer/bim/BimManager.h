@@ -13,6 +13,7 @@
 #include "Container/renderer/bim/BimFloorPlanOverlayData.h"
 #include "Container/renderer/bim/BimRelationshipGraph.h"
 #include "Container/renderer/bim/BimMetadata.h"
+#include "Container/geometry/GeometryLod.h"
 #include "Container/renderer/bim/BimObjectTransforms.h"
 #include "Container/renderer/bim/BimSectionCapBuilder.h"
 #include "Container/renderer/bim/BimSemanticColorMode.h"
@@ -712,7 +713,8 @@ public:
   [[nodiscard]] static PreparedScene prepareIfcFederation(
       geometry::dotbim::Model model, const std::filesystem::path &identity,
       std::vector<util::ContentFingerprint> fingerprints, bool generateGeometryLods,
-      std::stop_token stop = {});
+      std::stop_token stop = {},
+      const std::unordered_map<uint32_t, std::vector<geometry::TriangleLod>> &authoredLods = {});
   [[nodiscard]] const auto& openVdbOptions() const { return openVdbOptions_; }
   [[nodiscard]] const BimDerivedCacheReport &derivedCacheReport() const noexcept { return derivedCacheReport_; }
   // Optional raster ranges may be dropped when the source geometry fits alone.
@@ -1119,7 +1121,8 @@ private:
       std::string_view extension, std::stop_token stop,
       const std::function<void(std::string_view)> &progress,
       const std::function<void(std::string_view)> &profileStage,
-      bool generateGeometryLods, const std::filesystem::path &derivedCacheDirectory);
+      bool generateGeometryLods, const std::filesystem::path &derivedCacheDirectory,
+      const std::unordered_map<uint32_t, std::vector<geometry::TriangleLod>> &authoredLods = {});
   [[nodiscard]] static std::unique_ptr<PreparedDrawData> prepareDrawData(
       const container::geometry::dotbim::Model &model, std::stop_token stop,
       const std::function<void(std::string_view)> &progress = {},

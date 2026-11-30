@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <iterator>
 #include <utility>
 
 namespace container::ui {
@@ -73,12 +74,13 @@ bool HasSiteText(std::string_view text) {
   return text.find_first_not_of(" \r\t\n") != std::string_view::npos;
 }
 
-void SiteTextInput(const char *label, std::string &value) {
+bool SiteTextInput(const char *label, std::string &value) {
   ImGui::TextWrapped("%s", label);
   ImGui::PushID(label);
   ImGui::SetNextItemWidth(-1.0f);
-  ImGui::InputText("##Value", &value);
+  const bool edited = ImGui::InputText("##Value", &value);
   ImGui::PopID();
+  return edited;
 }
 
 void SiteNumberInput(const char *label, double &value) {
@@ -91,6 +93,62 @@ void SiteNumberInput(const char *label, double &value) {
 
 constexpr std::array kSiteLayerNames{"Terrain", "Imagery", "Survey"};
 constexpr std::array kSiteAxisLabels{"Easting, northing, height", "Northing, easting, height"};
+constexpr std::array kTerrainRoleNames{"Ground (DTM)", "Surface (DSM)"};
+
+bool IsTerrainPath(std::string_view path) {
+  return HasSourceExtension(path, ".tif") || HasSourceExtension(path, ".tiff");
+}
+
+bool SameTerrainOptions(const util::SiteTerrainSettings &lhs, const util::SiteTerrainSettings &rhs) {
+  const auto &a = lhs.window;
+  const auto &b = rhs.window;
+  return lhs.role == rhs.role && lhs.metresPerElevationUnit == rhs.metresPerElevationUnit &&
+      a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
+bool ValidTerrainWindow(const util::SiteTerrainWindow &window) {
+  return (window.x == 0u && window.y == 0u && window.width == 0u && window.height == 0u) ||
+      (window.width > 0u && window.height > 0u);
+}
+
+void EditTerrainSettings(util::SiteTerrainSettings &settings) {
+  ImGui::TextUnformatted("Terrain role");
+  int role = static_cast<int>(settings.role);
+  ImGui::SetNextItemWidth(-1.0f);
+  if (ImGui::Combo("##TerrainRole", &role, kTerrainRoleNames.data(), static_cast<int>(kTerrainRoleNames.size())))
+    settings.role = static_cast<util::SiteTerrainRole>(role);
+
+  ImGui::TextWrapped("Raster window in pixels. Leave all four fields at zero for a top-left preview of up to 256 × 256 samples.");
+  const std::array labels{"First column", "First row", "Columns", "Rows"};
+  const std::array fields{&settings.window.x, &settings.window.y, &settings.window.width, &settings.window.height};
+  const bool columns = ImGui::GetContentRegionAvail().x >= ImGui::GetFontSize() * 20.0f &&
+      ImGui::BeginTable("TerrainWindowInputs", 2, ImGuiTableFlags_SizingStretchSame);
+  for (size_t i = 0; i < fields.size(); ++i) {
+    if (columns) ImGui::TableNextColumn();
+    ImGui::TextUnformatted(labels[i]);
+    ImGui::PushID(labels[i]);
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputScalar("##Pixels", ImGuiDataType_U32, fields[i]);
+    ImGui::PopID();
+  }
+  if (columns) ImGui::EndTable();
+  if (!ValidTerrainWindow(settings.window))
+    ImGui::TextWrapped("Set both window dimensions or leave all fields at zero.");
+
+  bool declared = settings.metresPerElevationUnit.has_value();
+  if (ImGui::Checkbox("Declare elevation units", &declared)) {
+    if (declared) settings.metresPerElevationUnit = 1.0;
+    else settings.metresPerElevationUnit.reset();
+  }
+  ImGui::SetItemTooltip("Use this when the GeoTIFF does not declare elevation units.");
+  if (settings.metresPerElevationUnit)
+    SiteNumberInput("Metres per elevation unit", *settings.metresPerElevationUnit);
+}
+
+bool ValidTerrainSettings(const util::SiteTerrainSettings &settings) {
+  return ValidTerrainWindow(settings.window) && (!settings.metresPerElevationUnit ||
+      (*settings.metresPerElevationUnit > 0.0 && std::isfinite(*settings.metresPerElevationUnit)));
+}
 
 } // namespace
 
@@ -151,6 +209,12 @@ void GuiManager::setIfcSourcesUiState(IfcSourcesUiState state) {
     ifcSiteCheckDraft_ = {};
     ifcSiteCheckLayerKey_.clear();
     ifcSiteCheckUsePick_ = false;
+    ifcTerrainLayerDrafts_.clear();
+    ifcTerrainPickerError_.clear();
+  } else if (state.site) {
+    std::erase_if(ifcTerrainLayerDrafts_, [&](const IfcTerrainLayerDraft &draft) {
+      return std::ranges::find(state.site->layers, draft.key, &util::SiteLayer::key) == state.site->layers.end();
+    });
   }
   if (state.site && (siteWorkspaceChanged || frameChanged) && ifcSiteLayerDraft_.horizontalReference.empty())
     ifcSiteLayerDraft_.horizontalReference = state.site->frame.horizontalReference;
@@ -435,6 +499,7 @@ void GuiManager::drawIfcSiteFrame() {
   }
 
   if (!state.site) return;
+  drawIfcTerrainPick();
   if (ImGui::TreeNode("Layer references")) {
     drawIfcSiteLayers(*state.site);
     ImGui::TreePop();
@@ -454,6 +519,7 @@ void GuiManager::drawIfcSiteLayers(const util::SiteWorkspace &site) {
     ImGui::PushID(layer.key.c_str());
     std::string label = layer.name.empty() ? util::pathToUtf8(layer.path.filename()) : layer.name;
     if (label.empty()) label = layer.key;
+    if (layer.terrain) label = std::string(kTerrainRoleNames[static_cast<size_t>(layer.terrain->role)]) + " / " + label;
     const bool open = ImGui::TreeNodeEx("LayerReference", 0, "%s", label.c_str());
     if (open) {
       ImGui::TextWrapped("%s", util::pathToUtf8(layer.path).c_str());
@@ -466,6 +532,7 @@ void GuiManager::drawIfcSiteLayers(const util::SiteWorkspace &site) {
       if (layer.heightConversion)
         ImGui::TextWrapped("Height offset to site: %+.12g m (%s)",
             layer.heightConversion->offsetMetres, layer.heightConversion->method.c_str());
+      if (layer.kind == util::SiteLayerKind::Terrain) drawIfcTerrainLayer(layer);
       if (!layer.fingerprint.digest.empty() && ImGui::TreeNode("Source fingerprint and placement")) {
         ImGui::TextWrapped("SHA-256: %s", layer.fingerprint.digest.c_str());
         ImGui::TextWrapped("Transform from layer coordinates to project XYZ (m)");
@@ -488,21 +555,45 @@ void GuiManager::drawIfcSiteLayers(const util::SiteWorkspace &site) {
     return;
   ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
   auto &draft = ifcSiteLayerDraft_;
-  SiteTextInput("Local file path", ifcSiteLayerPath_);
+  if (SiteTextInput("Local file path", ifcSiteLayerPath_)) ifcTerrainPickerError_.clear();
   SiteTextInput("Layer name (optional)", draft.name);
   ImGui::TextUnformatted("Layer kind");
   int kind = static_cast<int>(draft.kind);
   ImGui::SetNextItemWidth(-1.0f);
   if (ImGui::Combo("##LayerKind", &kind, kSiteLayerNames.data(), static_cast<int>(kSiteLayerNames.size())))
     draft.kind = static_cast<util::SiteLayerKind>(kind);
+  const bool terrain = draft.kind == util::SiteLayerKind::Terrain;
+  if (terrain) {
+    if (ImGui::Button("Browse GeoTIFF...")) {
+      try {
+        auto *owner = static_cast<GLFWwindow *>(ImGui::GetMainViewport()->PlatformHandle);
+        if (const auto path = PickNativeTerrainPath(owner)) {
+          ifcSiteLayerPath_ = util::pathToUtf8(*path);
+          ifcTerrainPickerError_.clear();
+        }
+      } catch (const std::exception &error) {
+        ifcTerrainPickerError_ = error.what();
+      }
+    }
+    if (!ifcTerrainPickerError_.empty()) ImGui::TextWrapped("%s", ifcTerrainPickerError_.c_str());
+    if (!ifcSiteLayerPath_.empty() && !IsTerrainPath(ifcSiteLayerPath_))
+      ImGui::TextWrapped("Choose a local .tif or .tiff elevation file.");
+    if (!draft.terrain) draft.terrain.emplace();
+    EditTerrainSettings(*draft.terrain);
+  }
   SiteTextInput("Layer horizontal CRS", draft.horizontalReference);
   SiteTextInput("Layer vertical reference (empty if unknown)", draft.verticalReference);
-  ImGui::TextUnformatted("Source coordinate order");
-  int axisOrder = static_cast<int>(draft.axisOrder);
-  ImGui::SetNextItemWidth(-1.0f);
-  if (ImGui::Combo("##AxisOrder", &axisOrder, kSiteAxisLabels.data(), static_cast<int>(kSiteAxisLabels.size())))
-    draft.axisOrder = static_cast<util::SiteAxisOrder>(axisOrder);
-  SiteNumberInput("Metres per layer unit", draft.metresPerUnit);
+  if (terrain) {
+    ImGui::TextWrapped("GeoTIFF coordinate order: easting, northing, elevation");
+    SiteNumberInput("Metres per horizontal map unit", draft.metresPerUnit);
+  } else {
+    ImGui::TextUnformatted("Source coordinate order");
+    int axisOrder = static_cast<int>(draft.axisOrder);
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::Combo("##AxisOrder", &axisOrder, kSiteAxisLabels.data(), static_cast<int>(kSiteAxisLabels.size())))
+      draft.axisOrder = static_cast<util::SiteAxisOrder>(axisOrder);
+    SiteNumberInput("Metres per layer unit", draft.metresPerUnit);
+  }
 
   const bool knownVerticalReferences = HasSiteText(site.frame.verticalReference) && HasSiteText(draft.verticalReference);
   const bool compatibleHeight = util::CompatibleSiteHeights(site.frame.verticalReference, draft.verticalReference);
@@ -527,17 +618,138 @@ void GuiManager::drawIfcSiteLayers(const util::SiteWorkspace &site) {
     ImGui::TextWrapped("Use a file in the site CRS or reproject it first.");
   const bool validConversion = !canConvertHeight || !draft.heightConversion ||
       (std::isfinite(draft.heightConversion->offsetMetres) && HasSiteText(draft.heightConversion->method));
+  const bool rasterInputValid = !terrain || (IsTerrainPath(ifcSiteLayerPath_) && ValidTerrainSettings(*draft.terrain));
   const bool canRegister = matchingCrs && HasSiteText(ifcSiteLayerPath_) &&
-      draft.metresPerUnit > 0.0 && std::isfinite(draft.metresPerUnit) && validConversion;
+      draft.metresPerUnit > 0.0 && std::isfinite(draft.metresPerUnit) && validConversion && rasterInputValid;
   ImGui::BeginDisabled(!canRegister);
   if (ImGui::Button("Register layer")) {
     auto layer = draft;
     if (!canConvertHeight) layer.heightConversion.reset();
+    if (terrain) layer.axisOrder = util::SiteAxisOrder::EastingNorthingHeight;
+    else layer.terrain.reset();
     queueIfcSourcesRequest({.command = IfcSourcesCommand::AddSiteLayer, .path = ifcSiteLayerPath_, .siteLayer = std::move(layer)});
   }
   ImGui::EndDisabled();
   ImGui::EndDisabled();
   ImGui::TreePop();
+}
+
+void GuiManager::drawIfcTerrainLayer(const util::SiteLayer &layer) {
+  const auto &state = ifcSourcesUiState_;
+  const auto stats = std::ranges::find(state.terrainLayers, layer.key, &IfcTerrainLayerUiState::key);
+  if (stats != state.terrainLayers.end()) {
+    if (!stats->status.empty()) ImGui::TextWrapped("Terrain: %s", stats->status.c_str());
+    if (!stats->diagnostic.empty()) ImGui::TextWrapped("%s", stats->diagnostic.c_str());
+  }
+
+  if (const auto &terrain = layer.terrain) {
+    const auto &window = terrain->window;
+    ImGui::TextWrapped("Window: col %u, row %u, %u × %u samples", window.x, window.y, window.width, window.height);
+    if (terrain->metresPerElevationUnit)
+      ImGui::TextWrapped("Elevation scale: %.12g metres per source unit", *terrain->metresPerElevationUnit);
+    if (const auto &raster = terrain->raster;
+        raster && ImGui::TreeNode("GeoTIFF metadata")) {
+      ImGui::TextWrapped("Raster: %u × %u samples, tiles %u × %u",
+          raster->width, raster->height, raster->tileWidth, raster->tileHeight);
+      ImGui::TextWrapped("%s. Coordinates and samples use pixel centers.",
+          raster->pixelIsPoint ? "PixelIsPoint" : "PixelIsArea");
+      if (raster->noData) ImGui::TextWrapped("Source NoData value: %.12g", *raster->noData);
+      else if (raster->hasNoData) ImGui::TextUnformatted("Source NoData mask is present.");
+      else ImGui::TextUnformatted("No NoData value declared.");
+      const auto &transform = raster->projectedFromSample;
+      ImGui::TextWrapped("Pixel-center affine (map units, origin / column / row)");
+      ImGui::TextWrapped("E: %.12g, %.12g, %.12g", transform[0], transform[1], transform[2]);
+      ImGui::TextWrapped("N: %.12g, %.12g, %.12g", transform[3], transform[4], transform[5]);
+      ImGui::TreePop();
+    }
+  }
+  const bool sampled = stats != state.terrainLayers.end() && stats->totalSamples != 0u;
+  if (sampled) {
+    ImGui::TextWrapped("Resolution: %.9g m / column, %.9g m / row",
+        stats->columnResolutionMetres, stats->rowResolutionMetres);
+    ImGui::TextWrapped("Valid samples: %llu / %llu",
+        static_cast<unsigned long long>(stats->validSamples), static_cast<unsigned long long>(stats->totalSamples));
+    ImGui::TextWrapped("Tiles decoded: %llu   Cache hits: %llu",
+        static_cast<unsigned long long>(stats->tilesRead), static_cast<unsigned long long>(stats->cacheHits));
+    constexpr double bytesPerMiB = 1024.0 * 1024.0;
+    ImGui::TextWrapped("Peak raster working memory: %.3f MiB", static_cast<double>(stats->peakWorkingBytes) / bytesPerMiB);
+    if (stats->displayDetail == 0u) ImGui::TextUnformatted("Display LOD: full resolution");
+    else ImGui::TextWrapped("Display LOD: %u", stats->displayDetail);
+  }
+
+  auto draft = std::ranges::find(ifcTerrainLayerDrafts_, layer.key, &IfcTerrainLayerDraft::key);
+  if (draft == ifcTerrainLayerDrafts_.end()) {
+    ifcTerrainLayerDrafts_.push_back({.key = layer.key,
+        .applied = layer.terrain, .settings = layer.terrain.value_or(util::SiteTerrainSettings{})});
+    draft = std::prev(ifcTerrainLayerDrafts_.end());
+  }
+  if (draft->applied.has_value() != layer.terrain.has_value() ||
+      (draft->applied && !SameTerrainOptions(*draft->applied, *layer.terrain))) {
+    draft->applied = layer.terrain;
+    draft->settings = layer.terrain.value_or(util::SiteTerrainSettings{});
+  }
+
+  const bool hasTerrain = layer.terrain.has_value();
+  ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
+  if (hasTerrain) {
+    bool visible = layer.terrain->visible;
+    if (ImGui::Checkbox("Show terrain", &visible)) {
+      queueIfcSourcesRequest({.command = IfcSourcesCommand::SetTerrainVisibility, .sourceKey = layer.key, .visible = visible});
+    }
+  }
+  if (ImGui::TreeNodeEx("Raster settings", hasTerrain ? 0 : ImGuiTreeNodeFlags_DefaultOpen)) {
+    EditTerrainSettings(draft->settings);
+    const bool geoTiff = IsTerrainPath(util::pathToUtf8(layer.path));
+    if (!geoTiff) ImGui::TextWrapped("A local .tif or .tiff elevation file is required to load a raster window.");
+    bool withinRaster = true;
+    if (hasTerrain && layer.terrain->raster && draft->settings.window.width != 0u) {
+      const auto &window = draft->settings.window;
+      const auto &raster = *layer.terrain->raster;
+      withinRaster = uint64_t(window.x) + window.width <= raster.width &&
+          uint64_t(window.y) + window.height <= raster.height;
+      if (!withinRaster) ImGui::TextWrapped("The window extends beyond the source raster.");
+    }
+    ImGui::BeginDisabled(!geoTiff || !withinRaster || !ValidTerrainSettings(draft->settings));
+    if (ImGui::Button(hasTerrain ? "Update raster window" : "Load raster window")) {
+      auto settings = draft->settings;
+      settings.visible = !hasTerrain || layer.terrain->visible;
+      settings.raster.reset();
+      queueIfcSourcesRequest({.command = IfcSourcesCommand::SetTerrainWindow, .sourceKey = layer.key,
+                             .terrainSettings = std::move(settings)});
+    }
+    ImGui::EndDisabled();
+    ImGui::TreePop();
+  }
+  if (sampled && ImGui::TreeNode("Export elevation samples")) {
+    ImGui::TextWrapped("Export cell-center samples and validity at the loaded window's native resolution.");
+    SiteTextInput("CSV destination", draft->exportPath);
+    ImGui::BeginDisabled(!HasSourceExtension(draft->exportPath, ".csv"));
+    if (ImGui::Button("Export terrain samples"))
+      queueIfcSourcesRequest({.command = IfcSourcesCommand::ExportTerrainSamples, .sourceKey = layer.key, .path = draft->exportPath});
+    ImGui::EndDisabled();
+    ImGui::TreePop();
+  }
+  ImGui::EndDisabled();
+}
+
+void GuiManager::drawIfcTerrainPick() {
+  const auto &state = ifcSourcesUiState_;
+  if (!state.terrainPick) return;
+  const auto &pick = *state.terrainPick;
+  const auto layer = std::ranges::find(state.site->layers, pick.key, &util::SiteLayer::key);
+  if (layer == state.site->layers.end() || !layer->terrain || !layer->terrain->visible) return;
+  ImGui::SeparatorText("Terrain pick");
+  ImGui::TextWrapped("%s", pick.name.c_str());
+  ImGui::TextWrapped("Project XYZ (m, +Y up): %.12g, %.12g, %.12g",
+      pick.projectMetres[0], pick.projectMetres[1], pick.projectMetres[2]);
+  ImGui::TextWrapped("Site easting: %.12g m", pick.siteMetres[0]);
+  ImGui::TextWrapped("Site northing: %.12g m", pick.siteMetres[1]);
+  ImGui::TextWrapped("Elevation: %.12g source units", pick.rawElevation);
+  ImGui::SetItemTooltip("Terrain picks use the native sample window and valid cells.");
+  if (pick.heightVerified)
+    ImGui::TextWrapped("Site height: %.12g m (%s)", pick.siteMetres[2], state.site->frame.verticalReference.c_str());
+  else
+    ImGui::TextWrapped("Site height unavailable. The terrain height datum is unverified.");
 }
 
 void GuiManager::drawIfcSiteChecks(const util::SiteWorkspace &site) {
@@ -614,7 +826,10 @@ void GuiManager::drawIfcSiteChecks(const util::SiteWorkspace &site) {
     ImGui::TextUnformatted("Project XYZ (m, +Y up)");
     EditIfcVector("Project check point", draft.projectMetres);
   }
-  ImGui::TextWrapped("Observation in layer units (%s)", kSiteAxisLabels[static_cast<size_t>(layer->axisOrder)]);
+  if (layer->terrain)
+    ImGui::TextWrapped("Observation (east and north in map units, height in elevation units)");
+  else
+    ImGui::TextWrapped("Observation in layer units (%s)", kSiteAxisLabels[static_cast<size_t>(layer->axisOrder)]);
   EditIfcVector("Layer check point", draft.layerCoordinates,
       layer->axisOrder == util::SiteAxisOrder::EastingNorthingHeight ? kSiteAxes : kNorthFirstAxes);
   const bool valid = usableLayer && HasSiteText(draft.name) && FiniteSitePoint(project) && FiniteSitePoint(draft.layerCoordinates) &&

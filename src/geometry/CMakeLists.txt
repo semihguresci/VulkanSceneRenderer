@@ -1,4 +1,8 @@
 # Geometry component
+add_library(VulkanSceneRenderer_terrain_io STATIC terrain/GeoTiffElevation.cpp)
+target_compile_features(VulkanSceneRenderer_terrain_io PUBLIC cxx_std_23)
+target_include_directories(VulkanSceneRenderer_terrain_io PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
+target_link_libraries(VulkanSceneRenderer_terrain_io PRIVATE miniz::miniz)
 # Keep OpenVDB's template-heavy implementation isolated from other importers.
 find_package(Threads REQUIRED)
 add_library(VulkanSceneRenderer_nanovdb_io OpenVdbNanoInterchange.cpp OpenVdbNanoStatistics.cpp OpenVdbNanoPrimitives.cpp)
@@ -82,6 +86,7 @@ add_library(VulkanSceneRenderer_geometry
     IfcxLoader.cpp
     IfcTessellatedLoader.cpp
     IfcFederation.cpp
+    TerrainSurface.cpp
     IfcAreaProfileGeometry.cpp
     IfcStructuralAreaShapes.cpp
     IfcSweptProfileCurves.cpp

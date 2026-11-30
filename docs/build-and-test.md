@@ -425,6 +425,23 @@ northings, registered layer units and axis order, and saved residuals across
 reopen. It exercises compatible, incompatible and unknown height references
 and a documented layer offset.
 
+Run `geotiff_elevation_tests` and `terrain_surface_tests` to check tile reads,
+sample-centre georeferencing, validity masks, and shared mesh boundaries.
+The fixture generator can also make a larger raster locally.
+
+```powershell
+python tests/fixtures/terrain/make_elevation_fixture.py large-ramp.tif --profile large
+```
+
+Register `large-ramp.tif` as terrain and use first column **126**, first row
+**60**, and an **8 × 8** window. In the Windows Release reader check, this
+window of the 2048 × 2048 raster decoded two tiles. The reader-controlled
+peak was 141,206 bytes, including crop, decoded cache, and decompression
+buffers. **Raster settings** shows the active crop's read and memory metrics.
+The Windows federation replay can run the terrain workflow on its own with
+`--terrain-only`. Add `--large-terrain` to generate the larger fixture and
+check the same crop through the editor.
+
 ```powershell
 python tests/validation/bim_ifc_federation_windows_runtime_regression.py `
   --build-dir out/build/windows-release --output-dir out/ifc-federation

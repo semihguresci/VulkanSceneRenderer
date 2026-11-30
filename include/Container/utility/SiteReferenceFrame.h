@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -18,6 +19,32 @@ using SiteMatrix = std::array<double, 16>;
 
 enum class SiteAxisOrder { EastingNorthingHeight, NorthingEastingHeight };
 enum class SiteLayerKind { Terrain, Imagery, Survey };
+
+enum class SiteTerrainRole { Ground, Surface };
+
+struct SiteTerrainWindow {
+  uint32_t x{}, y{}, width{}, height{};
+  bool operator==(const SiteTerrainWindow&) const = default;
+};
+
+struct SiteTerrainRasterMetadata {
+  uint32_t width{}, height{}, tileWidth{}, tileHeight{};
+  // GeoTIFF affine at integer sample centres as E0, Ec, Er, N0, Nc, Nr.
+  std::array<double, 6> projectedFromSample{};
+  bool pixelIsPoint{};
+  bool hasNoData{};
+  std::optional<double> noData;
+  bool operator==(const SiteTerrainRasterMetadata&) const = default;
+};
+
+struct SiteTerrainSettings {
+  SiteTerrainRole role{SiteTerrainRole::Ground};
+  SiteTerrainWindow window;
+  bool visible{true};
+  std::optional<double> metresPerElevationUnit;
+  std::optional<SiteTerrainRasterMetadata> raster;
+  bool operator==(const SiteTerrainSettings&) const = default;
+};
 
 struct SiteFrame {
   std::string horizontalReference;
@@ -49,6 +76,8 @@ struct SiteLayer {
   std::optional<SiteVerticalConversion> heightConversion;
   // Column-major raw layer coordinates to Y-up project metres.
   SiteMatrix projectFromSource{};
+  // For a loaded raster, fingerprint covers its metadata and requested crop.
+  std::optional<SiteTerrainSettings> terrain;
   bool operator==(const SiteLayer&) const = default;
 };
 
@@ -83,6 +112,8 @@ struct SiteResidual {
 
 inline constexpr std::size_t kMaxSiteLayers = 32;
 inline constexpr std::size_t kMaxSiteChecks = 256;
+inline constexpr std::size_t kMaxSiteTerrainSamples = 1024 * 1024;
+inline constexpr uint32_t kMaxSiteTerrainEdge = 1024;
 
 [[nodiscard]] bool CompatibleSiteHeights(std::string_view first, std::string_view second);
 [[nodiscard]] bool IsRigidSiteTransform(const SiteMatrix& matrix);

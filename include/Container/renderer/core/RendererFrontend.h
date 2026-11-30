@@ -1369,6 +1369,11 @@ private:
   [[nodiscard]] bool ifcFederationOwnsBimSlot() const noexcept;
   bool readIfcFederationSitePoint(uint32_t objectIndex, glm::dvec3 projectPoint,
                                  BimCoordinateReadout& readout) const;
+  [[nodiscard]] bool hasVisibleIfcTerrain() const;
+  void clearIfcTerrainPick();
+  bool selectIfcTerrainAtCursor(uint32_t objectIndex, const container::gpu::CameraData& camera,
+      VkExtent2D extent, double x, double y, const container::gpu::SceneClipState& boxClip,
+      std::optional<glm::vec4> sectionPlane);
   void applyReviewInspectionRequest(const ui::ReviewInspectionRequest& request);
   void publishReviewInspectionUi();
   void openReviewProject(const std::filesystem::path& path);

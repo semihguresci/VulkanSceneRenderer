@@ -589,7 +589,9 @@ bool isValidMaterialIndex(uint32_t index,
 
 void appendGeometryLods(BimManager::PreparedScene &prepared,
                         std::stop_token stop,
-                        const std::function<void(std::string_view)> &progress) {
+                        const std::function<void(std::string_view)> &progress,
+                        bool generateGeometryLods,
+                        const std::unordered_map<uint32_t, std::vector<geometry::TriangleLod>> &authoredLods) {
   using geometry::TriangleLodWeldPolicy;
   const auto &model = prepared.model;
   std::unordered_map<uint32_t, TriangleLodWeldPolicy> meshPolicies;
@@ -620,12 +622,17 @@ void appendGeometryLods(BimManager::PreparedScene &prepared,
   for (const auto &range : model.meshRanges) {
     container::util::checkModelImportCancellation(stop);
     const auto policy = meshPolicies.find(range.meshId);
-    if (policy == meshPolicies.end() || range.firstIndex > model.indices.size() ||
+    const auto authored = authoredLods.find(range.meshId);
+    if ((!generateGeometryLods && authored == authoredLods.end()) || policy == meshPolicies.end() ||
+        range.firstIndex > model.indices.size() ||
         range.indexCount > model.indices.size() - range.firstIndex) {
       continue;
     }
     const auto source = std::span(model.indices).subspan(range.firstIndex, range.indexCount);
-    const auto levels = geometry::buildTriangleLods(model.vertices, source, stop, policy->second);
+    std::vector<geometry::TriangleLod> generated;
+    if (authored == authoredLods.end())
+      generated = geometry::buildTriangleLods(model.vertices, source, stop, policy->second);
+    const auto &levels = authored == authoredLods.end() ? generated : authored->second;
     for (const auto &level : levels) {
       constexpr auto maxIndex = std::numeric_limits<uint32_t>::max();
       if (prepared.uploadIndices.size() > maxIndex ||
@@ -4076,7 +4083,8 @@ BimManager::PreparedScene BimManager::prepareScene(const std::string &path,
 BimManager::PreparedScene BimManager::prepareIfcFederation(
     geometry::dotbim::Model model, const std::filesystem::path &identity,
     std::vector<util::ContentFingerprint> fingerprints, bool generateGeometryLods,
-    std::stop_token stop) {
+    std::stop_token stop,
+    const std::unordered_map<uint32_t, std::vector<geometry::TriangleLod>> &authoredLods) {
   if (!hasRenderableSourceGeometry(model))
     throw std::runtime_error("The visible IFC sources have no drawable geometry.");
   PreparedScene prepared;
@@ -4085,7 +4093,7 @@ BimManager::PreparedScene BimManager::prepareIfcFederation(
   prepared.requestedPath = util::pathToUtf8(identity);
   prepared.format = "IFC federation";
   prepared.sourceLayerFingerprints = std::move(fingerprints);
-  prepareSceneGeometry(prepared, identity, ".vsrfederation", stop, {}, {}, generateGeometryLods, {});
+  prepareSceneGeometry(prepared, identity, ".vsrfederation", stop, {}, {}, generateGeometryLods, {}, authoredLods);
   return prepared;
 }
 
@@ -4093,7 +4101,8 @@ void BimManager::prepareSceneGeometry(PreparedScene &prepared, const std::filesy
     std::string_view extension, std::stop_token stop,
     const std::function<void(std::string_view)> &progress,
     const std::function<void(std::string_view)> &profileStage,
-    bool generateGeometryLods, const std::filesystem::path &derivedCacheDirectory) {
+    bool generateGeometryLods, const std::filesystem::path &derivedCacheDirectory,
+    const std::unordered_map<uint32_t, std::vector<geometry::TriangleLod>> &authoredLods) {
   container::util::checkModelImportCancellation(stop);
   const auto derivedStart = std::chrono::steady_clock::now();
   if (profileStage)
@@ -4118,10 +4127,10 @@ void BimManager::prepareSceneGeometry(PreparedScene &prepared, const std::filesy
                             prepared.uploadIndices, prepared.floorPlanGround,
                             prepared.floorPlanSourceElevation, stop, progress);
     prepared.sourceIndexCount = prepared.uploadIndices.size();
-    if (generateGeometryLods && extension != ".vdb") {
+    if ((generateGeometryLods || !authoredLods.empty()) && extension != ".vdb") {
       if (profileStage)
         profileStage("geometryLods");
-      appendGeometryLods(prepared, stop, progress);
+      appendGeometryLods(prepared, stop, progress, generateGeometryLods, authoredLods);
     }
   }
   if (profileStage)

@@ -74,6 +74,9 @@ void ValidateLayerCoordinates(const SiteFrame& frame, const SiteLayer& layer) {
     Invalid("invalid layer height reference");
   if (!std::isfinite(layer.metresPerUnit) || layer.metresPerUnit <= 0.0)
     Invalid("site layer units require a positive finite metre scale");
+  if (layer.terrain && (!layer.terrain->metresPerElevationUnit ||
+      !std::isfinite(*layer.terrain->metresPerElevationUnit) || *layer.terrain->metresPerElevationUnit <= 0.0))
+    Invalid("terrain requires a positive finite elevation metre scale");
   if (layer.heightConversion &&
       (!std::isfinite(layer.heightConversion->offsetMetres) ||
        !SafeText(layer.heightConversion->method, 4096) ||
@@ -181,7 +184,7 @@ SiteMatrix BuildSiteLayerTransform(const SiteFrame& frame, const SiteLayer& laye
   matrix[4 * eastAxis + 2] = rotation.sine * scale;
   matrix[4 * northAxis] = rotation.sine * scale;
   matrix[4 * northAxis + 2] = -rotation.cosine * scale;
-  matrix[9] = scale;
+  matrix[9] = layer.terrain ? *layer.terrain->metresPerElevationUnit : scale;
   matrix[12] = x;
   matrix[13] = QualifiedHeightOffset(frame, layer) - frame.originMetres[2];
   matrix[14] = z;
@@ -226,7 +229,8 @@ SiteResidual CompareSitePoint(const SiteFrame& frame, const SiteLayer& layer,
   } else if (layerHeight != siteHeight && !layer.heightConversion) {
     result.verticalDiagnostic = "Layer and site use different height references without a documented conversion.";
   } else {
-    const double height = std::fma(layerCoordinates[2], layer.metresPerUnit, -frame.originMetres[2]);
+    const double elevationScale = layer.terrain ? *layer.terrain->metresPerElevationUnit : layer.metresPerUnit;
+    const double height = std::fma(layerCoordinates[2], elevationScale, -frame.originMetres[2]);
     const double residual = (height - projectMetres[1]) + QualifiedHeightOffset(frame, layer);
     if (!std::isfinite(residual)) Invalid("vertical residual exceeds the finite numeric range");
     result.verticalMetres = residual;
@@ -241,6 +245,7 @@ void ValidateSiteWorkspace(const SiteWorkspace& workspace) {
     Invalid("too many site layers or control checks");
 
   std::unordered_map<std::string_view, const SiteLayer*> layers;
+  size_t terrainSamples = 0;
   for (const auto& layer : workspace.layers) {
     if (!SafeText(layer.key, 128) || !layers.try_emplace(layer.key, &layer).second ||
         !SafeText(layer.name, 512, true))
@@ -252,6 +257,26 @@ void ValidateSiteWorkspace(const SiteWorkspace& workspace) {
         layer.path.filename() == "." || layer.path.filename() == "..")
       Invalid("a site layer needs a file path");
     ValidateFingerprint(layer.fingerprint);
+    if (layer.terrain) {
+      const auto& terrain = *layer.terrain;
+      if (layer.kind != SiteLayerKind::Terrain || layer.axisOrder != SiteAxisOrder::EastingNorthingHeight ||
+          (terrain.role != SiteTerrainRole::Ground && terrain.role != SiteTerrainRole::Surface) || !terrain.raster)
+        Invalid("a terrain raster needs its DTM or DSM role, georeference and easting/northing axis order");
+      const auto& raster = *terrain.raster;
+      const auto& window = terrain.window;
+      const auto& affine = raster.projectedFromSample;
+      const double determinant = affine[1] * affine[5] - affine[2] * affine[4];
+      if (!raster.width || !raster.height || !raster.tileWidth || !raster.tileHeight ||
+          !std::ranges::all_of(affine, [](double value) { return std::isfinite(value); }) ||
+          !std::isfinite(determinant) || determinant == 0.0 ||
+          (raster.noData && (!raster.hasNoData || !std::isfinite(*raster.noData))) ||
+          window.width < 2 || window.height < 2 || window.width > kMaxSiteTerrainEdge ||
+          window.height > kMaxSiteTerrainEdge || window.x >= raster.width || window.y >= raster.height ||
+          window.width > raster.width - window.x || window.height > raster.height - window.y)
+        Invalid("the terrain crop or raster metadata is invalid");
+      terrainSamples += size_t(window.width) * window.height;
+      if (terrainSamples > kMaxSiteTerrainSamples) Invalid("the workspace exceeds its terrain sample budget");
+    }
     if (!MatchesReceipt(layer.projectFromSource, BuildSiteLayerTransform(workspace.frame, layer),
                         workspace.frame, layer))
       Invalid("the stored site layer transform does not match its registration");

@@ -95,7 +95,8 @@ inline void replaceFileAtomically(const std::filesystem::path &source,
 #endif
 }
 
-inline void writeFileAtomically(const std::filesystem::path &path, std::string_view contents,
+template <typename Writer>
+inline void streamFileAtomically(const std::filesystem::path &path, Writer writer,
     AtomicFilePublication publication = AtomicFilePublication::ReplaceExisting) {
   // Simultaneous writers in this process share a destination lock. Other
   // destinations remain independent, and the OS rename is still atomic for
@@ -142,11 +143,15 @@ inline void writeFileAtomically(const std::filesystem::path &path, std::string_v
 #endif
   try {
 #ifdef _WIN32
-    DWORD written = 0;
-    if (!WriteFile(file, contents.data(), static_cast<DWORD>(contents.size()),
-                   &written, nullptr) ||
-        written != contents.size())
-      atomicFileError("writing temporary file", GetLastError());
+    writer([&](std::string_view contents) {
+      while (!contents.empty()) {
+        const DWORD count = static_cast<DWORD>((std::min)(contents.size(), size_t{1024 * 1024}));
+        DWORD written = 0;
+        if (!WriteFile(file, contents.data(), count, &written, nullptr) || written != count)
+          atomicFileError("writing temporary file", GetLastError());
+        contents.remove_prefix(written);
+      }
+    });
     if (!FlushFileBuffers(file))
       atomicFileError("flushing temporary file", GetLastError());
     if (!CloseHandle(file)) {
@@ -161,16 +166,16 @@ inline void writeFileAtomically(const std::filesystem::path &path, std::string_v
       replaceFileAtomically(temporary, path);
     }
 #else
-    size_t offset = 0;
-    while (offset < contents.size()) {
-      const auto written =
-          ::write(file, contents.data() + offset, contents.size() - offset);
-      if (written < 0 && errno == EINTR)
-        continue;
-      if (written <= 0)
-        atomicFileError("writing temporary file", errno);
-      offset += static_cast<size_t>(written);
-    }
+    writer([&](std::string_view contents) {
+      while (!contents.empty()) {
+        const auto written = ::write(file, contents.data(), (std::min)(contents.size(), size_t{1024 * 1024}));
+        if (written < 0 && errno == EINTR)
+          continue;
+        if (written <= 0)
+          atomicFileError("writing temporary file", errno);
+        contents.remove_prefix(static_cast<size_t>(written));
+      }
+    });
     if (::fsync(file) != 0)
       atomicFileError("flushing temporary file", errno);
     const int closeResult = ::close(file);
@@ -198,6 +203,11 @@ inline void writeFileAtomically(const std::filesystem::path &path, std::string_v
     std::filesystem::remove(temporary, ignored);
     throw;
   }
+}
+
+inline void writeFileAtomically(const std::filesystem::path &path, std::string_view contents,
+    AtomicFilePublication publication = AtomicFilePublication::ReplaceExisting) {
+  streamFileAtomically(path, [contents](const auto &append) { append(contents); }, publication);
 }
 
 } // namespace container::util
