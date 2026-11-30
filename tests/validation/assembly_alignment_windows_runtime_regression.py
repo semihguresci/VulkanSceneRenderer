@@ -53,6 +53,7 @@ ALIGNMENT_REQUEST = r'''
         if (!pixels) throw std::runtime_error("Fixture target is outside the viewport");
         if (action == "begin") {
           selectMeshNodeAtCursor(pixels->screenPixels.x, pixels->screenPixels.y);
+          gui.openComponentAlignment();
           setRequest(Command::Begin);
         } else {
           if (!componentAlignmentPicking()) throw std::runtime_error("Alignment pick is not armed");
@@ -73,6 +74,8 @@ ALIGNMENT_REQUEST = r'''
         finishEditGestures();
         if (!(action == "undo" ? sceneEdits_->undo() : sceneEdits_->redo()))
           throw std::runtime_error("Alignment history could not be replayed");
+      } else if (action == "screenshot") {
+        requestScreenshot(util::pathFromUtf8(probe.at("path").get<std::string>()));
       } else if (action == "close") {
         glfwSetWindowShouldClose(svc_.nativeWindow, GLFW_TRUE);
       } else if (action != "snapshot") {
@@ -299,6 +302,8 @@ def exercise(probe, work, expected_revision):
             if offset:
                 preview = editor.command('options', offsetMeters=offset)
             verify_preview(preview, initial, fixed, offset)
+            if offset:
+                editor.capture('offset-preview.png')
             committed = editor.command('apply', offsetMeters=offset)
             assert not committed['active'] and committed['undo'] == 'Align assembly', committed
             assert committed['undoCount'] == 1 and committed['redoCount'] == 0, committed
@@ -328,6 +333,7 @@ def exercise(probe, work, expected_revision):
         'build': ready['build'], 'sourceSha256': source_digest, 'outcomesByOffsetMillimetres': outcomes,
         'movingAndSiblingShareSourceMesh': True, 'siblingRetainedPose': True, 'cancelRetainedPose': True,
         'undoRedoRestoredExactPoses': True, 'shearRejected': rejected['diagnostic'],
+        'offsetPreviewScreenshot': 'editor/offset-preview.png',
     }, indent=2) + '\n', encoding='utf-8')
     print('Verified native viewport face picks, flush and +5 mm fits, shear rejection, cancel and Undo/Redo.')
 
