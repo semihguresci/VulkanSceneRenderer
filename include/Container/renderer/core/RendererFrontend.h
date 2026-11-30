@@ -309,6 +309,8 @@ private:
   void updateOpenVdbSequence();
   struct ModelLoadState;
   std::unique_ptr<ModelLoadState> modelLoad_;
+  struct IfcFederationSession;
+  std::shared_ptr<IfcFederationSession> ifcFederation_;
   struct ReviewProjectSession;
   struct ReviewInspectionSession;
   struct PreparedReviewProjectSource;
@@ -1360,6 +1362,10 @@ private:
   [[nodiscard]] bool hasReviewInspectionChecks() const;
   void reserveReviewInspectionMeasurementIds();
   void processReviewInspectionUi();
+  void processIfcFederationUi();
+  void stopIfcFederation();
+  [[nodiscard]] std::string_view ifcFederationWorkspaceKey() const noexcept;
+  [[nodiscard]] bool ifcFederationOwnsBimSlot() const noexcept;
   void applyReviewInspectionRequest(const ui::ReviewInspectionRequest& request);
   void publishReviewInspectionUi();
   void openReviewProject(const std::filesystem::path& path);

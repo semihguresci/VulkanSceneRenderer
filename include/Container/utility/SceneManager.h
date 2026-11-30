@@ -12,6 +12,7 @@
 #include <span>
 #include <stop_token>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "tiny_gltf.h"
@@ -625,6 +626,12 @@ class SceneManager {
   uint32_t createMaterial(const container::material::Material& material);
   uint32_t createMaterial(const container::material::Material& material,
       const MaterialTextureProvenance& provenance);
+  // Only reuse rows installed by IFC federation. Ordinary imports and authoring
+  // retain their independent runtime material identities.
+  uint32_t createIfcFederationMaterial(const container::material::Material& material,
+      const MaterialTextureProvenance& provenance);
+  uint32_t createIfcFederationSolidMaterial(const glm::vec4& baseColor,
+      container::material::AlphaMode alphaMode);
   [[nodiscard]] bool hasRuntimeMaterialProvenance(uint32_t runtimeMaterial) const noexcept;
   [[nodiscard]] MaterialTextureReference loadMaterialTextureSource(
       const std::filesystem::path& texturePath, bool isSrgb, uint32_t samplerIndex = 0,
@@ -1197,6 +1204,12 @@ class SceneManager {
     bool operator==(const RuntimeMaterialProvenance&) const noexcept = default;
   };
   std::vector<RuntimeMaterialProvenance> runtimeMaterialProvenance_{};
+  struct IfcFederationMaterialRow {
+    uint32_t runtime{UINT32_MAX};
+    container::util::ResourceHandle handle;
+  };
+  std::weak_ptr<const uint8_t> ifcFederationMaterialOwner_;
+  std::unordered_multimap<uint64_t, IfcFederationMaterialRow> ifcFederationMaterials_;
   struct MaterialTextureSourceRequest {
     std::string key;
     std::shared_ptr<const std::vector<std::byte>> encoded;

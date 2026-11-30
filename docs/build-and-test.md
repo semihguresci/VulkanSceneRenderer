@@ -414,6 +414,17 @@ python tests/validation/bim_ids_editor_windows_runtime_regression.py `
 The [IDS coverage table](bim-ids-validation.md#coverage) lists the tested
 buildingSMART v1.0.0 cases and the command to replay them offline.
 
+The Windows IFC federation replay checks surveyed alignment of millimetre and
+metre IFC files, two viewport picks with the same GlobalId, a saved workspace
+reopened in a fresh process, and a failed replacement that leaves the previous
+geometry and selection available. The renderer and test fixtures must be built
+from the same checkout.
+
+```powershell
+python tests/validation/bim_ifc_federation_windows_runtime_regression.py `
+  --build-dir out/build/windows-release --output-dir out/ifc-federation
+```
+
 The frame-resource initialization regression checks startup, resize, and a
 live 1× → 4× → 1× MSAA change with transparency and GPU picking in both raster
 techniques. Run it with the Khronos validation layer available on a device

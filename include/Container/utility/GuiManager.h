@@ -815,6 +815,36 @@ struct BimIdsValidationUiRequests {
   std::optional<std::string> exportJsonPath, exportBcfPath;
 };
 
+enum class IfcSourcesCommand { Add, Rename, SetVisibility, Reload, ApplyPlacement, Open, Save, Cancel, Close };
+
+struct IfcSourcesRequest {
+  IfcSourcesCommand command{IfcSourcesCommand::Add};
+  uint64_t documentGeneration{};
+  std::string sourceKey, path, name;
+  bool visible{};
+  std::optional<glm::dmat4> projectFromSourceMetres;
+  std::optional<double> declaredMetresPerSourceUnit;
+};
+
+struct IfcSourcesUiRow {
+  std::string key, name, path;
+  bool visible{}, busy{}, placed{};
+  std::string status, diagnostic;
+  std::optional<double> metresPerSourceUnit;
+  bool unitManual{};
+  std::string coordinateEvidence;
+  std::optional<glm::dmat4> projectFromSourceMetres;
+};
+
+struct IfcSourcesUiState {
+  std::vector<IfcSourcesUiRow> rows;
+  uint64_t documentGeneration{};
+  std::string workspacePath;
+  bool busy{};
+  std::string diagnostic;
+  bool diagnosticIsError{};
+};
+
 enum class BimFloorPlanElevationMode : uint32_t {
   ProjectedGround = 0,
   SourceElevation = 1,
@@ -1127,6 +1157,8 @@ struct BimInspectionState {
   glm::vec3 selectionBoundsSize{0.0f};
   float selectionBoundsRadius{0.0f};
   float selectionFloorElevation{0.0f};
+  bool federated{};
+  std::string_view federationWorkspaceKey;
 };
 
 struct ViewpointBimComponent {
@@ -1728,6 +1760,8 @@ public:
   [[nodiscard]] BimRevisionCompareUiRequests consumeBimRevisionCompareUiRequests();
   void setBimIdsValidationUiState(BimIdsValidationUiState state);
   [[nodiscard]] BimIdsValidationUiRequests consumeBimIdsValidationUiRequests();
+  void setIfcSourcesUiState(IfcSourcesUiState state);
+  [[nodiscard]] std::optional<IfcSourcesRequest> consumeIfcSourcesRequest();
   void drawBimRevisionCompareOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection,
                                      std::span<const std::array<glm::dvec3, 2>> before,
                                      std::span<const std::array<glm::dvec3, 2>> after) const;
@@ -2104,6 +2138,10 @@ private:
   void drawBimConstructionSchedule();
   void drawBimRevisionComparePanel();
   void drawBimIdsValidationPanel();
+  void openIfcSources();
+  void drawIfcSources(const GuiPanelBounds &workArea);
+  void selectIfcSource(const IfcSourcesUiRow &source);
+  [[nodiscard]] std::string_view ifcSourceLabel(std::string_view scopedSourceId) const;
   [[nodiscard]] std::pair<std::string_view, std::string_view> rendererDiagnosticsCurrentDisplay() const;
   void drawRendererDiagnosticsActionsMenu(bool canDock);
   void drawRendererDiagnosticsSaveDialog();
@@ -2259,7 +2297,7 @@ private:
   struct BimSelectionSetState {
     uint32_t id{0};
     std::string label{};
-    std::string modelPath{};
+    std::string sourceScope{};
     std::vector<BimSelectionSetMemberState> members{};
   };
 
@@ -2510,6 +2548,7 @@ private:
   int selectedBimStoreyRangeIndex_{-1};
   std::string bimSelectionSetNameInput_{"Selection Set"};
   std::vector<BimSelectionSetState> bimSelectionSets_{};
+  std::string bimSelectionSetFederationKey_;
   int selectedBimSelectionSetIndex_{-1};
   uint32_t nextBimSelectionSetId_{1};
   using BimHardClashGroupChoice =
@@ -2567,6 +2606,15 @@ private:
   int bimIdsStatusFilter_{};
   bool bimIdsMatchesDirty_{true};
   std::vector<size_t> bimIdsMatches_;
+  IfcSourcesUiState ifcSourcesUiState_;
+  std::optional<IfcSourcesRequest> ifcSourcesRequest_;
+  bool ifcSourcesVisible_{}, ifcSourcesFocus_{};
+  std::string selectedIfcSourceKey_, ifcAddPath_, ifcSourceName_, ifcSourcesPickerError_;
+  std::string ifcRelinkPath_, ifcRelinkPickerError_;
+  std::string ifcWorkspacePath_{"workspace.vsrfederation"};
+  std::array<double, 3> ifcTranslationMetres_{}, ifcRotationDegrees_{};
+  double ifcMetresPerSourceUnit_{};
+  bool ifcDeclareUnits_{}, ifcRotationEdited_{};
   SceneHierarchyParentCandidateCacheState sceneHierarchyParentCandidateCache_{};
   SceneHierarchyCache sceneHierarchyCache_{};
   SceneHierarchyRowPopupState sceneHierarchyRowPopup_{};

@@ -7,6 +7,40 @@ subset of IFC geometry, with a Manifold mesh Boolean kernel.
 Mechanical CAD assemblies can be converted to portable GLB with the optional
 [mechanical STEP importer](mechanical-step-import.md).
 
+## Review several IFC disciplines together
+
+Open **View → IFC Sources**. Add the architectural or survey reference file
+first, then add the other native `.ifc` files. Each row has its own visibility
+and display name. Select a row and use **Reload source** to read its saved file
+again. Expand **Relink source…** to choose a replacement file for that row.
+Visibility and placement changes use the retained imports. A failed reload
+keeps the last usable geometry and the selections in the other sources.
+
+The first file defines the workspace's local engineering frame. For files with
+valid `IfcMapConversion` evidence in the same coordinate reference system,
+the renderer aligns each source in that frame using the authored units and
+double-precision transforms. The source row explains when evidence is missing.
+For an unplaced file, enter translation in project metres and rotation in
+degrees in the placement controls. If its IFC length unit is unknown, also
+enter metres per authored unit. Use `0.001` for millimetres and `1` for metres.
+The viewport uses Y-up project axes. A placed source keeps its saved transform
+on reload. Review its placement if the replacement changes its coordinate
+frame.
+
+Save a `.vsrfederation` workspace from the panel. It stores file references
+relative to the workspace when possible, source keys, visibility, placement,
+and the selected occurrence's source revision. Keep the same file layout when
+moving the workspace. On open, a missing or modified file is reported on its
+row. Use **Reload source** to accept its current revision or **Relink source…**
+to use a new path.
+
+BIM inspection shows the source name, authored STEP identifier, and IFC
+GlobalId. Selection sets and editor BCF viewpoints retain the source-qualified
+occurrence so models with matching GlobalIds can be reviewed independently.
+BCF selections and visibility exceptions in a federation require the
+source-qualified `AuthoringToolId` that the editor writes. Close the federation
+before opening a standalone model or `.vsrproject` review.
+
 ## Export a semantic scene for robotics
 
 `BimRoboticsScene` reads native IFC STEP or IFCX on the CPU and writes a

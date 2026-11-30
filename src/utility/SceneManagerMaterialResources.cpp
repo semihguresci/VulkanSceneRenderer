@@ -8,6 +8,7 @@
 #include <Container/utility/TextureMipStreaming.h>
 #include <Container/utility/TextureImageOwnership.h>
 #include <Container/geometry/GltfTextureResourceReferences.h>
+#include <Container/renderer/temporal/TemporalMaterialRevision.h>
 
 #include <algorithm>
 #include <array>
@@ -155,6 +156,43 @@ uint32_t SceneManager::createMaterial(const container::material::Material& value
   if(!runtimeMaterialProvenanceMatches(row,value)) throw std::invalid_argument("Material texture provenance does not match its explicit source/runtime roles");
   return createMaterialTracked(value,std::move(row));
 }
+
+uint32_t SceneManager::createIfcFederationMaterial(
+    const container::material::Material& value, const MaterialTextureProvenance& provenance) {
+  if (ifcFederationMaterialOwner_.lock() != materialResourceOwnerIdentity_) {
+    ifcFederationMaterials_.clear();
+    ifcFederationMaterialOwner_ = materialResourceOwnerIdentity_;
+  }
+
+  // The shader hash only narrows the search. CPU values, source texture roles
+  // and the active material incarnation must all still match the original row.
+  const auto key = container::temporal::materialRevision(packMaterial(value));
+  const RuntimeMaterialProvenance expected{true, provenance};
+  const auto [first, last] = ifcFederationMaterials_.equal_range(key);
+  for (auto row = first; row != last;) {
+    const auto& [runtime, handle] = row->second;
+    if (!materialIsActive(runtime) || materialResourceHandle(runtime) != handle ||
+        runtime >= runtimeMaterialProvenance_.size()) {
+      row = ifcFederationMaterials_.erase(row);
+      continue;
+    }
+    if (runtimeMaterialProvenance_[runtime] == expected &&
+        container::material::RuntimeMaterialsEqual(*materialManager_.getMaterial(runtime), value))
+      return runtime;
+    ++row;
+  }
+
+  auto entry = ifcFederationMaterials_.emplace(key, IfcFederationMaterialRow{});
+  try {
+    const auto runtime = createMaterial(value, provenance);
+    entry->second = {runtime, materialResourceHandle(runtime)};
+    return runtime;
+  } catch (...) {
+    ifcFederationMaterials_.erase(entry);
+    throw;
+  }
+}
+
 uint32_t SceneManager::createMaterialTracked(const container::material::Material& value,RuntimeMaterialProvenance row) {
   if(materialRevision_==UINT64_MAX || materialManager_.materialCount()>=maxSources ||
       materialManager_.materialCount()+1>maxPreparedBytes/sizeof(RuntimeMaterialProvenance))

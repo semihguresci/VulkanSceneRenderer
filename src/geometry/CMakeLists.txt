@@ -81,6 +81,7 @@ add_library(VulkanSceneRenderer_geometry
     ../third_party/mikktspace_bounded/mikktspace_bounded.c
     IfcxLoader.cpp
     IfcTessellatedLoader.cpp
+    IfcFederation.cpp
     IfcAreaProfileGeometry.cpp
     IfcStructuralAreaShapes.cpp
     IfcSweptProfileCurves.cpp

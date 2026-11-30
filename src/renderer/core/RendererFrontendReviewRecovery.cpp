@@ -253,7 +253,7 @@ void RendererFrontend::onReviewProjectManuallySaved(const util::ReviewProjectRec
 }
 
 void RendererFrontend::updateReviewRecovery(bool force) {
-  if (!reviewRecovery_) return;
+  if (!reviewRecovery_ || !ifcFederationWorkspaceKey().empty()) return;
   auto& state = *reviewRecovery_;
   state.settle(force);
   const auto now = Clock::now();

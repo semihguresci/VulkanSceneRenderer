@@ -123,6 +123,35 @@ TEST(BimRelationshipGraphTests, BuildsSpatialContainmentAndPropertySets) {
   EXPECT_EQ(propertySets[0].properties[0].value, "2HR");
 }
 
+TEST(BimRelationshipGraphTests, FederatedParentsStayWithTheirSource) {
+  std::vector<BimElementMetadata> metadata{
+      makeElement(0u, "storey-guid", "ifc:4:arch#4", "IfcBuildingStorey", "Level 01"),
+      makeElement(1u, "wall-guid", "ifc:4:arch#8", "IfcWall", "Architecture wall"),
+      makeElement(2u, "wall-guid", "ifc:4:stru#8", "IfcWall", "Structure wall"),
+  };
+  metadata[1].storeyName = metadata[2].storeyName = "Level 01";
+  metadata[1].storeyId = "ifc:4:arch#4";
+  metadata[2].storeyId = "ifc:4:stru#4";
+  const std::vector<ElementRelationship> relationships{{.fromGuid = "storey-guid",
+      .fromSourceId = "ifc:4:arch#4", .toGuid = "wall-guid", .toSourceId = "ifc:4:arch#8",
+      .kind = "spatial", .label = "contains"}};
+
+  BimRelationshipGraph graph;
+  graph.build(metadata, relationships);
+
+  const auto archParents = graph.parentsForObject(1u);
+  EXPECT_TRUE(std::ranges::any_of(archParents, [](const auto& node) {
+    return node.ifcClass == "IfcBuildingStorey" && node.sourceId == "ifc:4:arch#4";
+  }));
+  const auto structuralParents = graph.parentsForObject(2u);
+  EXPECT_EQ(std::ranges::count_if(structuralParents, [](const auto& node) {
+    return node.ifcClass == "IfcBuildingStorey";
+  }), 1);
+  EXPECT_TRUE(std::ranges::any_of(structuralParents, [](const auto& node) {
+    return node.ifcClass == "IfcBuildingStorey" && node.sourceId == "ifc:4:stru#4";
+  }));
+}
+
 TEST(BimRelationshipGraphTests, FindsSystemsZonesAndClassificationsByGuid) {
   std::vector<BimElementMetadata> metadata;
   metadata.push_back(

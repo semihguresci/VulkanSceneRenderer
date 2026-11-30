@@ -191,8 +191,10 @@ void BimRelationshipGraph::build(
     const std::string storey =
         firstNonEmpty({element.storeyName, element.storeyId});
     if (!storey.empty()) {
+      const std::string identity = isFederatedBimSourceId(element.storeyId)
+          ? std::string(element.storeyId) : storey;
       const uint32_t storeyNode =
-          syntheticNode("storey:" + storey, storey, "IfcBuildingStorey", {},
+          syntheticNode("storey:" + identity, storey, "IfcBuildingStorey", {},
                         std::string(element.storeyId));
       addEdge(storeyNode, elementNode, BimRelationshipKind::SpatialParent,
               defaultRelationshipLabel(BimRelationshipKind::SpatialParent));
@@ -421,9 +423,11 @@ uint32_t BimRelationshipGraph::externalRelationshipNode(
     BimRelationshipKind kind) {
   const std::string displayLabel =
       firstNonEmpty({label, guid, sourceId, bimRelationshipKindLabel(kind)});
+  const std::string identity = isFederatedBimSourceId(sourceId) ? std::string(sourceId)
+                                                               : firstNonEmpty({guid, sourceId, displayLabel});
   const std::string key =
       "external:" + std::string(bimRelationshipKindLabel(kind)) + ":" +
-      firstNonEmpty({guid, sourceId, displayLabel});
+      identity;
   return syntheticNode(key, displayLabel,
                        std::string(bimRelationshipKindLabel(kind)),
                        std::string(guid), std::string(sourceId));
@@ -447,7 +451,8 @@ BimRelationshipGraph::identityMatches(const NodeIndex &index,
 void BimRelationshipGraph::resolveRelationshipEndpoints(
     std::string_view guid, std::string_view sourceId, std::string_view label,
     BimRelationshipKind kind, std::vector<uint32_t> &result) {
-  const auto guidNodes = identityMatches(nodeByGuid_, guid);
+  const auto guidNodes = isFederatedBimSourceId(sourceId) ? std::span<const uint32_t>{}
+                                                          : identityMatches(nodeByGuid_, guid);
   const auto sourceNodes = identityMatches(nodeBySourceId_, sourceId);
   result.clear();
   if (!guidNodes.empty() && !sourceNodes.empty()) {
@@ -482,6 +487,7 @@ uint32_t BimRelationshipGraph::existingObjectNodeForSynthetic(
     }
     return candidates.front();
   };
+  if (isFederatedBimSourceId(sourceId)) return firstObject(identityMatches(nodeBySourceId_, sourceId));
   const uint32_t identityMatch =
       std::min(firstObject(identityMatches(nodeByGuid_, guid)),
                firstObject(identityMatches(nodeBySourceId_, sourceId)));

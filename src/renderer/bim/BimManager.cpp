@@ -2753,6 +2753,16 @@ BimCoordinationOverlayResult BimManager::buildCoordinationOverlay(
   };
   auto resolveIssuePinObjectIndex =
       [&](const BimCoordinationOverlayIssuePin &pin) {
+        if (isFederatedBimSourceId(pin.sourceId)) {
+          for (const uint32_t objectIndex : objectIndicesForSourceId(pin.sourceId)) {
+            const auto metadata = metadataForObject(objectIndex);
+            if (metadata && (pin.ifcGuid.empty() || metadata->guid == pin.ifcGuid))
+              return objectIndex;
+          }
+          return kInvalidBimCoordinationOverlayObjectIndex;
+        }
+        if (!elementMetadata_.empty() && isFederatedBimSourceId(elementMetadata_[0].sourceId))
+          return kInvalidBimCoordinationOverlayObjectIndex;
         if (pin.primaryObjectIndex < objectData_.size()) {
           return pin.primaryObjectIndex;
         }
@@ -2776,9 +2786,7 @@ BimCoordinationOverlayResult BimManager::buildCoordinationOverlay(
   resolvedIssuePins.reserve(issuePins.size());
   for (const BimCoordinationOverlayIssuePin &pin : issuePins) {
     BimCoordinationOverlayIssuePin resolved = pin;
-    if (resolved.primaryObjectIndex >= objectData_.size()) {
-      resolved.primaryObjectIndex = resolveIssuePinObjectIndex(pin);
-    }
+    resolved.primaryObjectIndex = resolveIssuePinObjectIndex(pin);
     resolvedIssuePins.push_back(std::move(resolved));
   }
 
@@ -2828,7 +2836,9 @@ BimManager::elementBoundsForObject(uint32_t objectIndex) const {
       }
     };
 
-    if (!metadata->guid.empty()) {
+    if (isFederatedBimSourceId(metadata->sourceId)) {
+      includeIndexedBounds(objectIndicesForSourceId(metadata->sourceId));
+    } else if (!metadata->guid.empty()) {
       includeIndexedBounds(guidObjects);
     } else if (!metadata->sourceId.empty()) {
       includeIndexedBounds(objectIndicesForSourceId(metadata->sourceId));
@@ -3887,7 +3897,9 @@ void BimManager::collectDrawCommandsForObject(
     }
   };
 
-  if (!selectedMetadata->guid.empty()) {
+  if (isFederatedBimSourceId(selectedMetadata->sourceId)) {
+    appendIndexedCommands(objectIndicesForSourceId(selectedMetadata->sourceId));
+  } else if (!selectedMetadata->guid.empty()) {
     appendIndexedCommands(objectIndicesForGuid(selectedMetadata->guid));
   } else if (!selectedMetadata->sourceId.empty()) {
     appendIndexedCommands(objectIndicesForSourceId(selectedMetadata->sourceId));
@@ -3958,7 +3970,9 @@ void BimManager::collectNativeDrawCommandsForObject(
     }
   };
 
-  if (!selectedMetadata->guid.empty()) {
+  if (isFederatedBimSourceId(selectedMetadata->sourceId)) {
+    appendIndexedCommands(objectIndicesForSourceId(selectedMetadata->sourceId));
+  } else if (!selectedMetadata->guid.empty()) {
     appendIndexedCommands(objectIndicesForGuid(selectedMetadata->guid));
   } else if (!selectedMetadata->sourceId.empty()) {
     appendIndexedCommands(objectIndicesForSourceId(selectedMetadata->sourceId));
@@ -4054,6 +4068,33 @@ BimManager::PreparedScene BimManager::prepareScene(const std::string &path,
   }
   container::util::checkModelImportCancellation(stop);
   requireGeometry();
+  prepareSceneGeometry(prepared, sourcePath, extension, stop, progress, profileStage,
+                       generateGeometryLods, derivedCacheDirectory);
+  return prepared;
+}
+
+BimManager::PreparedScene BimManager::prepareIfcFederation(
+    geometry::dotbim::Model model, const std::filesystem::path &identity,
+    std::vector<util::ContentFingerprint> fingerprints, bool generateGeometryLods,
+    std::stop_token stop) {
+  if (!hasRenderableSourceGeometry(model))
+    throw std::runtime_error("The visible IFC sources have no drawable geometry.");
+  PreparedScene prepared;
+  prepared.model = std::move(model);
+  prepared.assetPath = identity;
+  prepared.requestedPath = util::pathToUtf8(identity);
+  prepared.format = "IFC federation";
+  prepared.sourceLayerFingerprints = std::move(fingerprints);
+  prepareSceneGeometry(prepared, identity, ".vsrfederation", stop, {}, {}, generateGeometryLods, {});
+  return prepared;
+}
+
+void BimManager::prepareSceneGeometry(PreparedScene &prepared, const std::filesystem::path &sourcePath,
+    std::string_view extension, std::stop_token stop,
+    const std::function<void(std::string_view)> &progress,
+    const std::function<void(std::string_view)> &profileStage,
+    bool generateGeometryLods, const std::filesystem::path &derivedCacheDirectory) {
+  container::util::checkModelImportCancellation(stop);
   const auto derivedStart = std::chrono::steady_clock::now();
   if (profileStage)
     profileStage("geometryCopy");
@@ -4106,7 +4147,6 @@ BimManager::PreparedScene BimManager::prepareScene(const std::string &path,
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - derivedStart).count();
   }
   container::util::checkModelImportCancellation(stop);
-  return prepared;
 }
 
 void BimManager::checkPreparedSceneBudget(PreparedScene& prepared,
@@ -4404,7 +4444,7 @@ void BimManager::loadPreparedModel(
       [this](std::string_view stage) { notifyLoadProgress(stage); });
   auto &drawData = prepared ? *prepared->drawData : *localDrawData;
   notifyLoadProgress("Installing BIM draw metadata");
-  installDrawData(model, drawData, sceneManager);
+  installDrawData(model, drawData, sceneManager, format == "IFC federation");
   logStage("draw metadata");
   relationshipGraph_ = std::move(drawData.relationships);
   notifyLoadProgress("Uploading BIM residency data");
@@ -4667,7 +4707,9 @@ std::unique_ptr<BimManager::PreparedDrawData> BimManager::prepareDrawData(
     metadata.objectIndex = static_cast<uint32_t>(result->metadata.size());
     pending.objectIndex = metadata.objectIndex;
     std::string productKey;
-    if (!metadata.guid.empty()) {
+    if (isFederatedBimSourceId(metadata.sourceId)) {
+      productKey = "s:" + metadata.sourceId;
+    } else if (!metadata.guid.empty()) {
       productKey = "g:" + metadata.guid;
     } else if (!metadata.sourceId.empty()) {
       productKey = "s:" + metadata.sourceId;
@@ -4700,7 +4742,8 @@ std::unique_ptr<BimManager::PreparedDrawData> BimManager::prepareDrawData(
 
 void BimManager::installDrawData(const container::geometry::dotbim::Model &model,
                                   PreparedDrawData &prepared,
-                                  container::scene::SceneManager &sceneManager) {
+                                  container::scene::SceneManager &sceneManager,
+                                  bool reuseIfcFederationMaterials) {
   const auto &opaquePendingDraws = prepared.opaque;
   const auto &transparentPendingDraws = prepared.transparent;
   *metadataCatalog_ = std::move(prepared.catalog);
@@ -4766,7 +4809,9 @@ void BimManager::installDrawData(const container::geometry::dotbim::Model &model
         if (appearance)
           material.value.baseColor = tintSensorMaterial(material.value.baseColor, *appearance,
                                                         row.sourceMaterialIndex, true);
-        cached = sceneManager.createMaterial(material.value, material.textures);
+        cached = reuseIfcFederationMaterials
+            ? sceneManager.createIfcFederationMaterial(material.value, material.textures)
+            : sceneManager.createMaterial(material.value, material.textures);
       }
       materialIndex = cached;
     } else {
@@ -4777,7 +4822,9 @@ void BimManager::installDrawData(const container::geometry::dotbim::Model &model
                                                : container::material::AlphaMode::Opaque;
         const auto color = appearance
             ? tintSensorMaterial(row.sourceColor, *appearance, key, false) : row.sourceColor;
-        const uint32_t created = sceneManager.createSolidMaterial(color, false, alphaMode);
+        const uint32_t created = reuseIfcFederationMaterials
+            ? sceneManager.createIfcFederationSolidMaterial(color, alphaMode)
+            : sceneManager.createSolidMaterial(color, false, alphaMode);
         material = colorMaterialCache.emplace(key, created).first;
       }
       materialIndex = material->second;

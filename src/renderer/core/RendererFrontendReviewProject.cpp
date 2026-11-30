@@ -936,6 +936,7 @@ void RendererFrontend::openReviewProject(const std::filesystem::path& path) {
 
 void RendererFrontend::installReviewProjectSnapshot(util::ReviewProject project,
                                                       const std::filesystem::path& manualPath) {
+  if (ifcFederationOwnsBimSlot()) throw std::runtime_error("Close the IFC workspace before opening a review project.");
   auto incoming = std::make_shared<ReviewProjectSession>();
   incoming->path = manualPath;
   incoming->project = std::move(project);
@@ -1136,6 +1137,7 @@ util::ReviewProject RendererFrontend::captureReviewProjectRecoverySnapshot() con
 }
 
 void RendererFrontend::saveReviewProject(const std::filesystem::path& path) {
+  if (ifcFederationOwnsBimSlot()) throw std::runtime_error("Save federated IFC sources from the IFC Sources panel.");
   if (LowerExtension(path) != ".vsrproject")
     throw std::runtime_error("Save the review project to a .vsrproject file.");
   const auto output = std::filesystem::absolute(path).lexically_normal();
@@ -1167,6 +1169,7 @@ void RendererFrontend::publishReviewProjectUi() {
       (!activePrimaryModelPath_.empty() && subs_.sceneManager &&
        !subs_.sceneManager->isDefaultTestSceneActive()) || !activeAuxiliaryModelPath_.empty() ||
        hasReviewInspectionChecks();
+  if (ifcFederationOwnsBimSlot()) state.canSave = false;
   if (reviewProject_) {
     state.path = util::pathToUtf8(reviewProject_->path);
     state.diagnostic = reviewProject_->diagnostic;
@@ -1274,6 +1277,7 @@ void RendererFrontend::processReviewProjectUi() {
   using Match = ui::ReviewProjectRelinkMatch;
   try {
     if (modelLoadPending()) throw std::runtime_error("Finish the current model operation first.");
+    if (ifcFederationOwnsBimSlot()) throw std::runtime_error("Use IFC Sources to manage the active IFC workspace.");
     const auto path = util::pathFromUtf8(request->path);
     if (request->command == Command::Open) {
       openReviewProject(path);
