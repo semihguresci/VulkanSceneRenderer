@@ -1,0 +1,198 @@
+{
+  "build": {
+    "compiler": "MSVC-19.51.36260.0",
+    "configuration": "Release",
+    "revision": "cf8d3a4285e9b3c141f16a6ab1240a72489b8b55"
+  },
+  "os": "Windows-11-10.0.26300-SP0",
+  "inputs": {
+    "ifc": [
+      {
+        "path": "belval-test-sill.ifc",
+        "name": "Project-owned design sill",
+        "sha256": "0121a8ce9653cd7208c7b4bb07ec4f61db33f2871bf78c7e7f931654d70b4aab",
+        "byteSize": 1927,
+        "drawableOccurrences": 1,
+        "verticalReference": "EPSG:9895"
+      },
+      {
+        "path": "belval-context.ifc",
+        "name": "ACT building context",
+        "sha256": "f4f03ec7e40c5050e57fef382220bb22e3d28931836d81015722a35d2a6f297d",
+        "byteSize": 268780,
+        "drawableOccurrences": 41,
+        "verticalReference": null,
+        "sourceDiagnostic": "The supplied alignment was retained. These IFC sources lack a verified common vertical reference.",
+        "authoredBuildingProxies": 41
+      }
+    ],
+    "raster": {
+      "path": "belval-dtm2024.tif",
+      "name": "ACT DTM 2024, 0.5 m",
+      "sha256": "24be40729610c6a6c634a431389fda10a003c5d68647a513e0524311c0c3be76",
+      "byteSize": 1065673
+    }
+  },
+  "workspace": "belval-entrance.vsrfederation",
+  "frame": {
+    "horizontalReference": "EPSG:2169",
+    "verticalReference": "EPSG:9895",
+    "originMetres": [
+      64131,
+      63317,
+      300
+    ],
+    "projectXAngleDegrees": 0
+  },
+  "section": {
+    "terrainLayerKey": "ifc-7c586942678bdbcb91611daac0e1d210",
+    "startEastNorthMetres": [
+      64072.25,
+      63323.25
+    ],
+    "endEastNorthMetres": [
+      64072.25,
+      63383.25
+    ]
+  },
+  "sectionLengthMetres": 60.0,
+  "ifcSectionLines": 7,
+  "terrainReader": {
+    "cacheHits": 0,
+    "columnResolutionMetres": 0.5,
+    "diagnostic": "",
+    "displayDetail": 0,
+    "key": "ifc-7c586942678bdbcb91611daac0e1d210",
+    "peakWorkingBytes": 18000589,
+    "rowResolutionMetres": 0.5,
+    "status": "Loaded",
+    "tilesRead": 64,
+    "totalSamples": 1000000,
+    "validSamples": 1000000
+  },
+  "timings": {
+    "beforeImport": {
+      "workingSetBytes": 488906752,
+      "peakWorkingSetBytes": 723210240
+    },
+    "ifcImport": [
+      {
+        "source": "Project-owned design sill",
+        "elapsedSeconds": 0.29172290000133216,
+        "workingSetBytes": 509751296,
+        "peakWorkingSetBytes": 723210240
+      },
+      {
+        "source": "ACT building context",
+        "elapsedSeconds": 0.22081109997816384,
+        "workingSetBytes": 527826944,
+        "peakWorkingSetBytes": 723210240
+      }
+    ],
+    "terrainImport": {
+      "elapsedSeconds": 0.5102053000591695,
+      "workingSetBytes": 742907904,
+      "peakWorkingSetBytes": 954916864
+    },
+    "sectionEvaluation": {
+      "elapsedSeconds": 0.22267570020630956,
+      "workingSetBytes": 755023872,
+      "peakWorkingSetBytes": 954916864
+    },
+    "workspaceSave": {
+      "elapsedSeconds": 0.22242569993250072,
+      "workingSetBytes": 781066240,
+      "peakWorkingSetBytes": 954916864
+    },
+    "beforeReopen": {
+      "workingSetBytes": 418123776,
+      "peakWorkingSetBytes": 418123776
+    },
+    "offlineReopen": {
+      "elapsedSeconds": 0.6554735999088734,
+      "workingSetBytes": 690073600,
+      "peakWorkingSetBytes": 895021056
+    }
+  },
+  "createValidation": {
+    "vulkanApiVersion": "1.4.341",
+    "device": "NVIDIA GeForce RTX 2080 SUPER",
+    "validationErrors": 0
+  },
+  "reopenValidation": {
+    "vulkanApiVersion": "1.4.341",
+    "device": "NVIDIA GeForce RTX 2080 SUPER",
+    "validationErrors": 0
+  },
+  "comparisonMethod": "Profile sampling at original GeoTIFF sample centres. Source consistency only.",
+  "comparison": [
+    {
+      "easting": 64072.25,
+      "northing": 63323.25,
+      "elevationMetres": 308.55,
+      "stationMetres": 0.0,
+      "column": 382,
+      "row": 487,
+      "profileElevationMetres": 308.55,
+      "profileMinusSourceMetres": 0.0
+    },
+    {
+      "easting": 64072.25,
+      "northing": 63338.25,
+      "elevationMetres": 308.49,
+      "stationMetres": 15.0,
+      "column": 382,
+      "row": 457,
+      "profileElevationMetres": 308.49,
+      "profileMinusSourceMetres": 0.0
+    },
+    {
+      "easting": 64072.25,
+      "northing": 63353.25,
+      "elevationMetres": 308.37,
+      "stationMetres": 30.0,
+      "column": 382,
+      "row": 427,
+      "profileElevationMetres": 308.37,
+      "profileMinusSourceMetres": 0.0
+    },
+    {
+      "easting": 64072.25,
+      "northing": 63368.25,
+      "elevationMetres": 308.55,
+      "stationMetres": 45.0,
+      "column": 382,
+      "row": 397,
+      "profileElevationMetres": 308.55,
+      "profileMinusSourceMetres": 0.0
+    },
+    {
+      "easting": 64072.25,
+      "northing": 63383.25,
+      "elevationMetres": 308.44,
+      "stationMetres": 60.0,
+      "column": 382,
+      "row": 367,
+      "profileElevationMetres": 308.44,
+      "profileMinusSourceMetres": 0.0
+    }
+  ],
+  "contextCut": {
+    "occurrence": "ACT building context / ACT LoD2 ACT_85c287c9-1869-407d-a48e-8c2a14eb391b (#1193)",
+    "stationMetres": 12.692977196001582,
+    "clearanceMetres": null,
+    "verticalDiagnostic": "Terrain and this IFC occurrence have no verified common height reference."
+  },
+  "testThreshold": {
+    "occurrence": "Project-owned design sill / Project-authored test sill (#27)",
+    "guid": "4000000000000000000127",
+    "stationMetres": 45.0,
+    "terrainElevationMetres": 308.55,
+    "sectionElevationMetres": 308.7999998033047,
+    "clearanceMetres": 0.24999980330466087,
+    "classification": "Project-owned design marker. No surveyed building threshold assumed."
+  },
+  "verifiedEquivalentMainSourceTree": "6df1bd488c7271d677a66bdb02b43bc4291dcfd1",
+  "measurementNote": "Request-to-ready wall clock includes probe polling. Working-set peak is the Windows process lifetime maximum through the stated stage. OS file caches and GPU memory are outside the terrain reader peak.",
+  "workspaceSha256": "f972e9a938fdd5a54bbde335cf49ff81068bdf39f7f747f67bceb22eb5db75f4"
+}

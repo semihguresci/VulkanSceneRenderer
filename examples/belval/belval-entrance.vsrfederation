@@ -1,0 +1,179 @@
+{
+  "format": "VulkanSceneRendererIfcFederation",
+  "key": "ifc-9676bb444361427a53261b44b8b9e1a5",
+  "selection": {
+    "fingerprint": {
+      "byteSize": 1927,
+      "sha256": "0121a8ce9653cd7208c7b4bb07ec4f61db33f2871bf78c7e7f931654d70b4aab"
+    },
+    "ifcGuid": "4000000000000000000127",
+    "ifcSourceId": "#27",
+    "sourceKey": "ifc-d3d643c29420b2f6e787a3e18acb3981"
+  },
+  "site": {
+    "checks": [],
+    "frame": {
+      "horizontalReference": "EPSG:2169",
+      "originMetres": [
+        64131.0,
+        63317.0,
+        300.0
+      ],
+      "projectXAngleDegrees": -0.0,
+      "verticalReference": "EPSG:9895"
+    },
+    "layers": [
+      {
+        "axisOrder": "eastingNorthingHeight",
+        "fingerprint": {
+          "byteSize": 1065673,
+          "sha256": "7e6f35c6747f97441e2a8799100324fa5a3f8483e375a83faa6c7fa1ff77041f"
+        },
+        "heightConversion": null,
+        "horizontalReference": "EPSG:2169",
+        "key": "ifc-7c586942678bdbcb91611daac0e1d210",
+        "kind": "terrain",
+        "metresPerUnit": 1.0,
+        "name": "ACT DTM 2024, 0.5 m",
+        "path": "belval-dtm2024.tif",
+        "projectFromSource": [
+          1.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          -1.0,
+          0.0,
+          0.0,
+          1.0,
+          0.0,
+          0.0,
+          -64131.0,
+          -300.0,
+          63317.0,
+          1.0
+        ],
+        "terrain": {
+          "metresPerElevationUnit": 1.0,
+          "raster": {
+            "hasNoData": true,
+            "height": 1000,
+            "noData": -9999.0,
+            "pixelIsPoint": false,
+            "projectedFromSample": [
+              63881.25,
+              0.5,
+              0.0,
+              63566.75,
+              0.0,
+              -0.5
+            ],
+            "tileHeight": 128,
+            "tileWidth": 128,
+            "width": 1000
+          },
+          "role": "ground",
+          "visible": true,
+          "window": [
+            0,
+            0,
+            1000,
+            1000
+          ]
+        },
+        "verticalReference": "EPSG:9895"
+      }
+    ],
+    "section": {
+      "endEastNorthMetres": [
+        64072.25,
+        63383.25
+      ],
+      "startEastNorthMetres": [
+        64072.25,
+        63323.25
+      ],
+      "terrainLayerKey": "ifc-7c586942678bdbcb91611daac0e1d210"
+    }
+  },
+  "sources": [
+    {
+      "axisOrder": "ifcEngineeringXYZ",
+      "coordinateEvidence": "ifcMapConversion",
+      "coordinateReference": "EPSG:2169 | Geodetic datum LUREF | Vertical datum EPSG:9895 | Projection LUXEMBOURG TM",
+      "evidenceNote": "",
+      "fingerprint": {
+        "byteSize": 1927,
+        "sha256": "0121a8ce9653cd7208c7b4bb07ec4f61db33f2871bf78c7e7f931654d70b4aab"
+      },
+      "horizontalReference": "EPSG:2169",
+      "key": "ifc-d3d643c29420b2f6e787a3e18acb3981",
+      "mapAxisOrder": "eastingNorthingHeight",
+      "mapMetresPerUnit": 1.0,
+      "metresPerSourceUnit": 1.0,
+      "name": "Project-owned design sill",
+      "path": "belval-test-sill.ifc",
+      "projectFromSourceMeters": [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "unitEvidence": "ifc",
+      "verticalReference": "EPSG:9895",
+      "visible": true
+    },
+    {
+      "axisOrder": "ifcEngineeringXYZ",
+      "coordinateEvidence": "ifcMapConversion",
+      "coordinateReference": "EPSG:2169 | Geodetic datum LUREF | Projection TRANSVERSE MERCATOR",
+      "evidenceNote": "The supplied alignment was retained. These IFC sources lack a verified common vertical reference.",
+      "fingerprint": {
+        "byteSize": 268780,
+        "sha256": "f4f03ec7e40c5050e57fef382220bb22e3d28931836d81015722a35d2a6f297d"
+      },
+      "horizontalReference": "EPSG:2169",
+      "key": "ifc-61bdd0601186ecc13f226913c9c3ff7c",
+      "mapAxisOrder": "eastingNorthingHeight",
+      "mapMetresPerUnit": 1.0,
+      "metresPerSourceUnit": 1.0,
+      "name": "ACT building context",
+      "path": "belval-context.ifc",
+      "projectFromSourceMeters": [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "unitEvidence": "ifc",
+      "verticalReference": "",
+      "visible": true
+    }
+  ],
+  "version": 4
+}
