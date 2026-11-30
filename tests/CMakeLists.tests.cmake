@@ -300,6 +300,13 @@ target_link_libraries(gaussian_splat_asset_tests PRIVATE VulkanSceneRenderer_geo
 container_stage_runtime_dlls(gaussian_splat_asset_tests)
 add_test(NAME gaussian_splat_asset_tests COMMAND gaussian_splat_asset_tests)
 
+add_executable(spz_gaussian_splat_tests
+    ${CMAKE_SOURCE_DIR}/tests/scene/spz_gaussian_splat_tests.cpp)
+target_link_libraries(spz_gaussian_splat_tests PRIVATE
+    VulkanSceneRenderer_geometry miniz::miniz ${CONTAINER_SPZ_ZSTD_TARGET} GTest::gtest_main)
+container_stage_runtime_dlls(spz_gaussian_splat_tests)
+add_test(NAME spz_gaussian_splat_tests COMMAND spz_gaussian_splat_tests)
+
 set(TESTS_DIR "${CMAKE_SOURCE_DIR}/tests")
 set(TEST_RESULTS_DIR "${CMAKE_BINARY_DIR}/test_results")
 file(MAKE_DIRECTORY ${TEST_RESULTS_DIR})

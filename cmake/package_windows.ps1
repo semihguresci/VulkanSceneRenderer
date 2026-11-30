@@ -523,6 +523,7 @@ See [Run the robotics preview](docs/bim-robotics-preview.md) to capture and veri
 }
 
 $licensesDirectory = (New-Item -ItemType Directory -Path (Join-Path $stagingDirectory 'THIRD_PARTY_LICENSES')).FullName
+Copy-Item -LiteralPath (Join-Path $buildTreeDirectory 'third_party_licenses/Zstandard-copyright.txt') -Destination $licensesDirectory
 foreach ($notice in $vulkanSdkCoreNotices) {
     Copy-Item -LiteralPath $notice -Destination $licensesDirectory
 }

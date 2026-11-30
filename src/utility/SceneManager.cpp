@@ -2461,8 +2461,6 @@ float SceneManager::importScale() const {
 tinygltf::Model SceneManager::buildSceneExport(const SceneGraph& graph,
     const container::geometry::gltf::GltfLinkedPortableExportOptions* linked,
     const container::geometry::Model* baseGeometry) const {
-  if (gaussianSplatAsset_)
-    throw std::runtime_error("Portable scene export cannot preserve Gaussian splats");
   auto source = exportSource_;
   if (linked) {
     if (linked->linkedGraphNodes.size() != graph.nodeCount() ||
@@ -2599,9 +2597,21 @@ tinygltf::Model SceneManager::buildSceneExport(const SceneGraph& graph,
     convert(tier);
   }
   std::vector<int32_t> sourceNodes;
+  std::vector<int32_t> splatMeshes;
   sourceNodes.reserve(graph.nodeCount());
-  for (uint32_t i = 0; i < graph.nodeCount(); ++i)
-    sourceNodes.push_back(graph.getNode(i)->sourceNodeIndex);
+  if (gaussianSplatAsset_) splatMeshes.resize(graph.nodeCount(), -1);
+  for (uint32_t i = 0; i < graph.nodeCount(); ++i) {
+    const auto& node = *graph.getNode(i);
+    sourceNodes.push_back(node.sourceNodeIndex);
+    if (!splatMeshes.empty() && !node.retired) {
+      const auto fields = gaussianSplatFieldsForNode(node.sourceNodeIndex);
+      if (!fields.empty()) {
+        if (fields.front().sourceMesh > size_t(INT32_MAX))
+          throw std::runtime_error("Scene save splat mesh identity exceeds the glTF index range");
+        splatMeshes[i] = static_cast<int32_t>(fields.front().sourceMesh);
+      }
+    }
+  }
   // Keep archived binary payloads, but save the evaluated source pose. The
   // exporter uses it to separate current editor transforms from animated TRS.
   phases.resize(source.images.size(), source.textures.size(), source.samplers.size());
@@ -2625,7 +2635,8 @@ tinygltf::Model SceneManager::buildSceneExport(const SceneGraph& graph,
        &exportSource_,roots,int32_t(selectedScene_),runtimePrimitiveToSource_,
        {phases.images,phases.textures,phases.samplers,materialActive},
        linked ? linked->linkedGraphNodes : std::span<const uint8_t>{},
-       linked ? linked->resourceIndexMaps : nullptr, authoredTangentUvMask});
+       linked ? linked->resourceIndexMaps : nullptr, authoredTangentUvMask,
+       gaussianSplatAsset_.get(), splatMeshes});
 }
 
 container::geometry::gltf::GltfNodeFlagEdit SceneManager::prepareGltfNodeFlagEdit(
@@ -4134,12 +4145,19 @@ void SceneManager::updateModelBounds(const SceneGraph* graph) {
   modelBounds_ = calculateModelBounds(graph);
 }
 
+std::span<const int> SceneManager::gaussianSplatSourceNodeMeshes() const noexcept {
+  if (!gaussianSplatAsset_)
+    return {};
+  return gaussianSplatNodeMeshes_.empty() ? std::span<const int>(gaussianSplatAsset_->sourceNodeMeshes)
+                                        : std::span<const int>(gaussianSplatNodeMeshes_);
+}
+
 std::span<const GaussianSplatField> SceneManager::gaussianSplatFieldsForNode(
     int32_t sourceNodeIndex) const noexcept {
-  if (!gaussianSplatAsset_ || sourceNodeIndex < 0 ||
-      static_cast<size_t>(sourceNodeIndex) >= gaussianSplatAsset_->sourceNodeMeshes.size())
+  const auto bindings = gaussianSplatSourceNodeMeshes();
+  if (sourceNodeIndex < 0 || static_cast<size_t>(sourceNodeIndex) >= bindings.size())
     return {};
-  const int mesh = gaussianSplatAsset_->sourceNodeMeshes[static_cast<size_t>(sourceNodeIndex)];
+  const int mesh = bindings[static_cast<size_t>(sourceNodeIndex)];
   if (mesh < 0)
     return {};
   // Detached import emits fields in source mesh and primitive order.
@@ -4662,6 +4680,7 @@ void SceneManager::writeMaterialTextureImageDescriptors(
 
 void SceneManager::resetLoadedAssets() {
   gaussianSplatAsset_.reset();
+  std::vector<int>{}.swap(gaussianSplatNodeMeshes_);
   opacityMicromapState_.reset();
   opacityMicromapGeometryRevision_.reset();
   linkedComposition_.reset();

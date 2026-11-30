@@ -1,6 +1,6 @@
 # Gaussian splats
 
-Open a supported PLY, glTF, or GLB through **File → Open model** or pass it
+Open a supported PLY, SPZ, glTF, or GLB through **File → Open model** or pass it
 to `--model`. Choose **Forward raster** or **Deferred raster**. A glTF
 scene can contain both triangle meshes and Gaussian splats. An auxiliary
 IFC, IFCX, or BIM model can share the viewport.
@@ -25,8 +25,19 @@ bounds include the ellipses out to three standard deviations.
   `srgb_rec709_display` or `lin_rec709_display`, and the glTF node
   transforms. It supports the extension's float and normalized attribute
   encodings.
-- Both formats support the complete sets for spherical harmonic degrees
-  0–3. A set contains 1, 4, 9, or 16 RGB coefficients per splat.
+- Standalone Niantic SPZ versions 2 and 3 (gzip) and version 4 (Zstandard).
+  The default Right–Up–Back coordinates and original position units carry
+  into the editor scene. The decoder expands the logged scales, reconstructs
+  unit quaternions and interprets the spherical harmonics in sRGB/Rec.709
+  display space. It reports unsupported versions and vendor extensions,
+  including coordinate-system overrides. The SPZ antialias training flag
+  leaves the editor's pixel footprint setting under user control.
+- The supported profiles retain all RGB coefficients for spherical harmonic
+  degrees 0–3. Each splat stores 1, 4, 9, or 16 RGB coefficients.
+
+SPZ decoding has a 512 MiB packed-plus-decoded storage budget and a 64 MiB
+Zstandard history limit. The importer validates stream sizes and integrity
+before publishing the asset. [Niantic SPZ format](https://github.com/nianticlabs/spz)
 
 The raster path depth-tests splats against opaque geometry. The transparent
 resolve orders overlapping splat footprints and preserves the authored
@@ -66,19 +77,46 @@ event. Telemetry records the selection as `gaussianSplats.footprintFilter` when
 a splat asset is loaded. Image receipts record the same field for frames with
 raster splats.
 
-Reopen the source PLY or glTF to load the dataset again. Portable scene export
-for these assets requires a splat exporter. Subtree duplication currently
-copies the node without its splat data.
+## Duplicate and save
+
+Select a splat node or its parent in **Scene Hierarchy** and use
+**Duplicate subtree**. Both placements reference the same immutable splat
+data and have independent node transforms and visibility. Undo and Redo
+restore the placement bindings together with the hierarchy.
+
+Use **Save As** for a portable `.glb` or `.gltf` scene. A GLB stores its
+resources in one file. Keep the generated `.bin` beside its `.gltf` when
+moving a text glTF export. The saved scene contains the splats and any
+primary-scene triangles. A mixed source mesh keeps its splats and editable
+triangle children in the same subtree.
+Reopen the export to recover it independently of the original PLY, SPZ,
+glTF or GLB. The CLI supports the same export with `--save-scene PATH`.
+
+Export writes uncompressed Float32 splat positions, XYZW rotations, linear
+scales, opacity, and spherical harmonic coefficients in
+`KHR_gaussian_splatting` point primitives. It retains each field's color
+space and the decoded source appearance. Quantization from the source file
+carries through the round trip. Unsupported placements such as a sheared or
+reflected splat transform fail before a portable file is published.
 
 [Khronos Gaussian Splatting extension](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_gaussian_splatting/README.md)
 
 ## Validation
 
-`gaussian_splat_asset_tests` checks the two import profiles and malformed
-payloads. `tests/validation/gaussian_splats_runtime_regression.py` checks
+`gaussian_splat_asset_tests` and `spz_gaussian_splat_tests` check import and
+malformed payloads. `gltf_scene_export_tests` checks portable GLB and glTF
+round trips and rejection before file replacement.
+`tests/validation/gaussian_splats_runtime_regression.py` checks
 the assets in both raster engines, including the projected footprint, camera
 orbit, depth occlusion, and capture. The runtime regression reports splat
 buffer bytes and raster pass timing for the two generated scan sizes.
+
+Use `--suite portable` with the same runtime script to check the SPZ fixture.
+It exercises rejected imports, duplicate residency, independent transforms,
+Undo and Redo, raw Float32 output, and reopen from a new directory. The
+fixture round trip permits a maximum absolute attribute error of 0.000002
+and a maximum linear EXR channel difference of 0.0003. Its JSON receipt
+records disk sizes and renderer process wall times for the captured runs.
 
 ### Footprint filter comparison
 

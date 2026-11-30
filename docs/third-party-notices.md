@@ -8,6 +8,8 @@ Vulkan headers/loader and Vulkan Memory Allocator. Enabled TinyUSDZ builds also
 include its code. Copies of the
 dependency license notices from the build are in `THIRD_PARTY_LICENSES`.
 Slang compiler notices are included alongside those of the shader dependencies.
+SPZ decoding uses Zstandard. Its installed notice is packaged as
+`THIRD_PARTY_LICENSES/Zstandard-copyright.txt`.
 The pinned GLM 1.0.3 and VMA 3.5.0 notices come from the selected imported-target
 prefixes as `GLM-1.0.3-LICENSE.txt` and `VMA-3.5.0-LICENSE.txt`. Builds using the
 optional portable Vulkan SDK core also include the actual 1.4.363 header and

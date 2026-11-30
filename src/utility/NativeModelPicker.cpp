@@ -38,8 +38,8 @@ enum class PickerMode {
   SaveSurveySectionCsv, SaveEarthworksReport, OpenSiteGeology
 };
 
-constexpr std::array<std::string_view, 11> modelExtensions{
-    ".gltf", ".glb", ".ply", ".ifc", ".ifcx", ".bim",
+constexpr std::array<std::string_view, 12> modelExtensions{
+    ".gltf", ".glb", ".ply", ".spz", ".ifc", ".ifcx", ".bim",
     ".usd", ".usda", ".usdc", ".usdz", ".vdb"};
 
 bool modelExtensionAvailable(std::string_view extension) {

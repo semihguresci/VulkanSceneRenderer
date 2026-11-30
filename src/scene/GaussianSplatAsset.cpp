@@ -1,5 +1,7 @@
 #include "Container/scene/GaussianSplatAsset.h"
 
+#include "GaussianSplatBounds.h"
+
 #include <tiny_gltf.h>
 
 #include <algorithm>
@@ -64,25 +66,7 @@ void appendSplat(GaussianSplatField& field, const GaussianSplat& splat) {
   if (glm::any(glm::lessThan(splat.scale, glm::vec3(0.0f))) ||
       splat.opacity < 0.0f || splat.opacity > 1.0f)
     fail("scale must be nonnegative and opacity must be in [0, 1]");
-  const glm::dmat3 rotation = glm::mat3_cast(glm::dquat(splat.rotation));
-  const glm::dvec3 axisScale = glm::dvec3(splat.scale);
-  glm::vec3 lower{};
-  glm::vec3 upper{};
-  for (glm::length_t axis = 0; axis < 3; ++axis) {
-    // Three standard deviations along each coordinate axis enclose the
-    // ellipsoid used by the raster kernel, including anisotropy and rotation.
-    const glm::dvec3 row{rotation[0][axis], rotation[1][axis], rotation[2][axis]};
-    const double radius = 3.0 * glm::length(row * axisScale);
-    const double center = splat.position[axis];
-    lower[axis] = checkedFloat(center - radius);
-    upper[axis] = checkedFloat(center + radius);
-  }
-  if (field.bounds.valid) {
-    field.bounds.min = glm::min(field.bounds.min, lower);
-    field.bounds.max = glm::max(field.bounds.max, upper);
-  } else {
-    field.bounds = {.min = lower, .max = upper, .valid = true};
-  }
+  detail::expandGaussianSplatBounds(field.bounds, splat);
   field.splats.push_back(splat);
 }
 

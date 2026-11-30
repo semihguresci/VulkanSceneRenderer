@@ -1,0 +1,12 @@
+#pragma once
+
+#include "Container/scene/GaussianSplatAsset.h"
+
+namespace container::scene {
+
+// Decode native SPZ versions 2–4 with the default right/up/back axes.
+// Throws on an unsupported encoding, malformed data or exhausted import budget.
+[[nodiscard]] GaussianSplatAsset loadGaussianSplatSpz(
+    const std::filesystem::path& path, uintmax_t maxInputBytes, std::stop_token stop = {});
+
+} // namespace container::scene
