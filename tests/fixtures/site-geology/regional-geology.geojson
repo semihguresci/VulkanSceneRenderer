@@ -1,0 +1,18 @@
+{
+  "type": "FeatureCollection",
+  "crs": {"type": "name", "properties": {"name": "urn:ogc:def:crs:EPSG::25832"}},
+  "features": [{
+    "type": "Feature",
+    "id": "synthetic-regional-unit",
+    "properties": {
+      "name": "Synthetic regional sandstone unit",
+      "source": "Project-owned regional context example",
+      "scale": "1:25,000"
+    },
+    "geometry": {
+      "type": "Polygon",
+      "coordinates": [[[450021, 5409981], [450051, 5409981], [450051, 5409991],
+                       [450021, 5409991], [450021, 5409981]]]
+    }
+  }]
+}

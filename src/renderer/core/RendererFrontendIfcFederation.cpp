@@ -22,7 +22,9 @@
 #include "Container/utility/Platform.h"
 #include "Container/utility/ReviewProjectRecovery.h"
 #include "Container/utility/SceneManager.h"
+#include "Container/utility/SiteGeologyData.h"
 #include "Container/utility/SiteMapData.h"
+#include "Container/utility/SiteSectionGeology.h"
 #include "Container/utility/SwapChainManager.h"
 #include "Container/utility/SurveyDeviationReport.h"
 #include "Container/utility/SurveyRegistration.h"
@@ -119,7 +121,9 @@ struct FederationDocument {
   std::vector<std::string> siteLayerDiagnostics;
   std::vector<std::shared_ptr<const IfcTerrainRaster>> terrainRasters;
   std::vector<LoadedSiteMapLayer> mapLayers;
+  std::unordered_map<std::string, std::shared_ptr<const util::SiteGeologyData>> geologyLayers;
   std::shared_ptr<const SiteMapAtlas> mapAtlas;
+  std::shared_ptr<const SiteMapAtlas> terrainDrapeAtlas;
   std::string mapDiagnostic;
   std::optional<SurveyDocument> survey;
   SurveyDeviationDocument deviation;
@@ -387,9 +391,11 @@ void AnalyzeEarthworks(FederationDocument& document, const ui::IfcEarthworksRequ
 
 void PrepareMapAtlas(FederationDocument& document, std::stop_token stop) {
   document.mapAtlas.reset();
+  document.terrainDrapeAtlas.reset();
   document.mapDiagnostic.clear();
   if (!document.workspace.site) return;
   std::vector<SiteMapDrapeInput> inputs;
+  std::vector<SiteMapDrapeInput> drapeInputs;
   std::optional<std::array<double, 4>> terrainBounds;
   const auto& layers = document.workspace.site->layers;
   for (size_t index = 0; index < layers.size(); ++index) {
@@ -397,6 +403,7 @@ void PrepareMapAtlas(FederationDocument& document, std::stop_token stop) {
     const auto& map = document.mapLayers[index];
     if (layer.map && layer.map->visible && layer.map->opacity > 0.0 && (map.image || map.vector)) {
       inputs.push_back({*layer.map, map.image.get(), map.vector.get()});
+      if (!layer.map->regionalGeology) drapeInputs.push_back(inputs.back());
     }
     const auto& loaded = document.terrainRasters[index];
     if (!layer.terrain || !layer.terrain->visible || !loaded) continue;
@@ -406,13 +413,49 @@ void PrepareMapAtlas(FederationDocument& document, std::stop_token stop) {
     auto atlas = ComposeSiteMapAtlas(inputs, terrainBounds, stop);
     if (!atlas.rgba.empty()) document.mapAtlas = std::make_shared<SiteMapAtlas>(std::move(atlas));
   }
+  if (drapeInputs.size() == inputs.size()) {
+    document.terrainDrapeAtlas = document.mapAtlas;
+  } else if (!drapeInputs.empty()) {
+    auto atlas = ComposeSiteMapAtlas(drapeInputs, terrainBounds, stop);
+    if (!atlas.rgba.empty()) document.terrainDrapeAtlas = std::make_shared<SiteMapAtlas>(std::move(atlas));
+  }
+}
+
+void LoadGeologyLayer(FederationDocument& document, util::SiteLayer& layer, const util::SiteFrame& frame,
+                      bool verify, std::stop_token stop) {
+  constexpr uintmax_t workspaceByteLimit = 32 * 1024 * 1024;
+  uintmax_t retainedBytes = 0;
+  for (const auto& [key, data] : document.geologyLayers) {
+    if (key != layer.key) retainedBytes += data->fingerprint.byteSize;
+  }
+  const auto available = workspaceByteLimit - retainedBytes;
+  if (fs::file_size(layer.path) > available)
+    throw std::runtime_error("The registered geology files would exceed the workspace's 32 MiB input budget.");
+  auto data = util::LoadSiteGeologyData(layer.path, stop);
+  if (data.fingerprint.byteSize > available)
+    throw std::runtime_error("The registered geology files would exceed the workspace's 32 MiB input budget.");
+  if (data.horizontalReference != util::NormalizeSiteReference(frame.horizontalReference))
+    throw std::runtime_error("Reproject the geology file into the site's horizontal CRS before registration.");
+  if (verify && (data.fingerprint != layer.fingerprint || data.horizontalReference != layer.horizontalReference ||
+                 data.verticalReference != layer.verticalReference))
+    throw std::runtime_error("The geology file differs from the registered revision.");
+  // Geology imports normalize each horizontal, elevation and depth unit before projection.
+  layer.horizontalReference = data.horizontalReference;
+  layer.verticalReference = data.verticalReference;
+  layer.axisOrder = util::SiteAxisOrder::EastingNorthingHeight;
+  layer.metresPerUnit = 1.0;
+  layer.projectFromSource = util::BuildSiteLayerTransform(frame, layer);
+  layer.fingerprint = data.fingerprint;
+  document.geologyLayers.insert_or_assign(layer.key, std::make_shared<const util::SiteGeologyData>(std::move(data)));
 }
 
 void InspectSiteLayers(FederationDocument& document, std::stop_token stop) {
   document.siteLayerDiagnostics.clear();
   document.terrainRasters.clear();
   document.mapLayers.clear();
+  document.geologyLayers.clear();
   document.mapAtlas.reset();
+  document.terrainDrapeAtlas.reset();
   document.mapDiagnostic.clear();
   if (!document.workspace.site) return;
   auto& site = *document.workspace.site;
@@ -429,6 +472,8 @@ void InspectSiteLayers(FederationDocument& document, std::stop_token stop) {
         layer = std::move(proposed);
       } else if (layer.map) {
         document.mapLayers[index] = ReadMapLayer(document, layer, true, stop);
+      } else if (layer.kind == util::SiteLayerKind::Geology) {
+        LoadGeologyLayer(document, layer, site.frame, true, stop);
       } else if (util::FingerprintFileContent(layer.path, stop) != layer.fingerprint) {
         diagnostic = "The file differs from the registered revision.";
       }
@@ -835,6 +880,8 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
     LoadedSiteMapLayer map;
     if (layer.terrain) {
       terrain = LoadIfcTerrainRaster(layer, site.frame, AvailableTerrainSamples(site, site.layers.size()), false, stop);
+    } else if (layer.kind == util::SiteLayerKind::Geology) {
+      LoadGeologyLayer(document, layer, site.frame, false, stop);
     } else {
       layer.projectFromSource = util::BuildSiteLayerTransform(site.frame, layer);
       if (layer.map) map = ReadMapLayer(document, layer, false, stop);
@@ -897,6 +944,7 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
       if (!layer.map || !request.siteMapLayer) throw std::runtime_error("Choose a site map overlay.");
       const auto& style = *request.siteMapLayer;
       const bool paintAgain = layer.map->visible != style.visible || layer.map->opacity != style.opacity ||
+                              layer.map->regionalGeology != style.regionalGeology ||
                               (layer.kind == util::SiteLayerKind::Vector && layer.map->color != style.color);
       layer.map = *request.siteMapLayer;
       util::ValidateIfcFederationWorkspace(document.workspace);
@@ -927,6 +975,7 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
       document.siteLayerDiagnostics.erase(document.siteLayerDiagnostics.begin() + index);
       document.terrainRasters.erase(document.terrainRasters.begin() + index);
       document.mapLayers.erase(document.mapLayers.begin() + index);
+      document.geologyLayers.erase(request.sourceKey);
       if (!redraw) return {.document = std::move(document), .replaceGeometry = false};
     }
     break;
@@ -1025,7 +1074,7 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
       document.mapDiagnostic = error.what();
     }
     std::optional<SiteMapTerrainDrape> drape;
-    if (document.mapAtlas) drape.emplace(document.workspace.site->frame, *document.mapAtlas);
+    if (document.terrainDrapeAtlas) drape.emplace(document.workspace.site->frame, *document.terrainDrapeAtlas);
     const auto& layers = document.workspace.site->layers;
     for (size_t index = 0; index < layers.size(); ++index) {
       const auto& layer = layers[index];
@@ -1141,6 +1190,23 @@ struct SiteSectionSurveyWork {
   ~SiteSectionSurveyWork() { stop.request_stop(); }
 };
 
+struct SiteSectionGeologyKey {
+  util::SiteFrame frame;
+  util::SiteSection section;
+  std::vector<util::SiteSectionGeologyInput> sources;
+  bool operator==(const SiteSectionGeologyKey&) const = default;
+};
+
+struct SiteSectionGeologyWork {
+  std::optional<SiteSectionGeologyKey> key;
+  std::future<std::shared_ptr<const util::SiteSectionGeologyResult>> pending;
+  std::shared_ptr<const util::SiteSectionGeologyResult> result;
+  std::string diagnostic;
+  std::stop_source stop;
+  uint64_t checkedGeneration{UINT64_MAX}, revision{}, pendingRevision{};
+  ~SiteSectionGeologyWork() { stop.request_stop(); }
+};
+
 SiteSectionProfile BuildSiteSectionProfile(const FederationDocument& document, const BimManager* manager,
                                           const BimDrawFilter& filter, uint64_t revision) {
   const auto& site = *document.workspace.site;
@@ -1254,6 +1320,7 @@ void RefreshSiteSectionSurvey(const FederationDocument& document, const SiteSect
     candidate->registration.target.ifcPath = document.workspace.sources[targetIndex].path;
     // Section evidence has its own display controls, independent of the 3D survey layer.
     candidate->registration.visible = false;
+    candidate->section.geologyHalfWidthMetres = util::kDefaultGeologySectionHalfWidthMetres;
   }
   if (work.key != candidate) {
     work.stop.request_stop();
@@ -1282,6 +1349,51 @@ void RefreshSiteSectionSurvey(const FederationDocument& document, const SiteSect
               inputs.cloud, inputs.registration, inputs.deviation, inputs.frame, inputs.section,
               terrain, inputs.terrainResidualQualified, stop));
         });
+  } catch (const std::exception& error) {
+    work.diagnostic = error.what();
+  }
+}
+
+void RefreshSiteSectionGeology(const FederationDocument& document, uint64_t generation,
+                               SiteSectionGeologyWork& work) {
+  if (work.checkedGeneration != generation) {
+    work.checkedGeneration = generation;
+    std::optional<SiteSectionGeologyKey> candidate;
+    const auto& site = document.workspace.site;
+    if (site && site->section && !document.geologyLayers.empty()) {
+      candidate.emplace(SiteSectionGeologyKey{site->frame, *site->section});
+      candidate->section.surveyHalfWidthMetres = util::kDefaultSurveySectionHalfWidthMetres;
+      for (const auto& layer : site->layers) {
+        if (const auto data = document.geologyLayers.find(layer.key); data != document.geologyLayers.end())
+          candidate->sources.push_back({layer.key, data->second, layer.heightConversion});
+      }
+    }
+    if (candidate != work.key) {
+      work.stop.request_stop();
+      work.key = std::move(candidate);
+      work.result.reset();
+      work.diagnostic.clear();
+      ++work.revision;
+    }
+  }
+
+  if (work.pending.valid() && work.pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+    try {
+      auto finished = work.pending.get();
+      if (work.pendingRevision == work.revision) work.result = std::move(finished);
+    } catch (const std::exception& error) {
+      if (work.pendingRevision == work.revision) work.diagnostic = error.what();
+    }
+  }
+  if (!work.key || work.pending.valid() || work.result || !work.diagnostic.empty()) return;
+
+  try {
+    work.stop = std::stop_source{};
+    work.pendingRevision = work.revision;
+    work.pending = std::async(std::launch::async, [inputs = *work.key, stop = work.stop.get_token()] {
+      return std::make_shared<const util::SiteSectionGeologyResult>(
+          util::BuildSiteSectionGeology(inputs.frame, inputs.section, inputs.sources, stop));
+    });
   } catch (const std::exception& error) {
     work.diagnostic = error.what();
   }
@@ -1320,6 +1432,7 @@ ui::IfcSiteMapPickUi ReadSiteMapSelection(const FederationDocument& document, co
     const auto& overlay = document.mapLayers[index];
     if (layer.key == selected.layerKey) {
       result.featureLayer = layer.name;
+      result.regionalGeology = layer.map->regionalGeology;
       if (overlay.vector) {
         const auto feature = std::ranges::find(overlay.vector->features, selected.featureKey, &util::SiteMapFeature::key);
         if (feature != overlay.vector->features.end()) {
@@ -1380,6 +1493,7 @@ struct RendererFrontend::IfcFederationSession {
   SiteSectionProfile sectionProfile;
   std::optional<ui::IfcSiteSectionProbeUi> sectionProbe;
   SiteSectionSurveyWork sectionSurvey;
+  SiteSectionGeologyWork sectionGeology;
   uint64_t earthworksRevision{};
   std::string earthworksDiagnostic;
   bool earthworksError{};
@@ -1549,6 +1663,7 @@ void RendererFrontend::stopIfcFederation() {
   if (!ifcFederation_) return;
   ifcFederation_->stop.request_stop();
   ifcFederation_->sectionSurvey.stop.request_stop();
+  ifcFederation_->sectionGeology.stop.request_stop();
   if (ifcFederation_->pending.valid()) ifcFederation_->pending.wait();
   if (ifcFederation_->mapDescriptor || ifcFederation_->drapeLease)
     subs_.frameSyncManager->waitForAllFrames();
@@ -1840,7 +1955,7 @@ void RendererFrontend::processIfcFederationUi() {
         const bool entering = ifcFederationWorkspaceKey().empty();
         if (entering) updateReviewRecovery(true);
         if (candidate.replaceGeometry)
-          install(candidate.scene, !opening, candidate.document.mapAtlas.get(), &candidate.drapePixels);
+          install(candidate.scene, !opening, candidate.document.terrainDrapeAtlas.get(), &candidate.drapePixels);
         if (opening || session.preparing == Command::ImportSurvey || session.preparing == Command::OpenSurvey) {
           session.surveyUndo.clear();
           session.surveyRedo.clear();
@@ -2168,6 +2283,10 @@ void RendererFrontend::processIfcFederationUi() {
   state.siteSectionSurveyBusy = session.sectionSurvey.key && !session.sectionSurvey.result &&
       session.sectionSurvey.pending.valid();
   state.siteSectionSurveyDiagnostic = session.sectionSurvey.diagnostic;
+  RefreshSiteSectionGeology(session.active, session.generation, session.sectionGeology);
+  state.siteSectionGeology = session.sectionGeology.result;
+  state.siteSectionGeologyBusy = session.sectionGeology.key && session.sectionGeology.pending.valid();
+  state.siteSectionGeologyDiagnostic = session.sectionGeology.diagnostic;
   state.earthworksRevision = session.earthworksRevision;
   state.earthworksBusy = state.busy && EarthworksOperation(session.preparing);
   state.earthworksDiagnostic = session.earthworksDiagnostic;
@@ -2201,6 +2320,11 @@ void RendererFrontend::processIfcFederationUi() {
     const auto* manager = subs_.bimManager.get();
     for (size_t index = 0; index < state.site->layers.size(); ++index) {
       const auto& layer = state.site->layers[index];
+      if (layer.kind == util::SiteLayerKind::Geology) {
+        const auto data = session.active.geologyLayers.find(layer.key);
+        state.siteSectionGeologyLayers.push_back({layer.key,
+            data != session.active.geologyLayers.end() ? data->second : nullptr, state.siteLayerDiagnostics[index]});
+      }
       if (layer.map) {
         const auto& loaded = session.active.mapLayers[index];
         map.layers.push_back({.key = layer.key, .name = layer.name,

@@ -2,6 +2,7 @@
 
 #include "Container/utility/NativeModelPicker.h"
 #include "Container/utility/Platform.h"
+#include "Container/utility/SiteSectionGeology.h"
 #include "Container/utility/SurveySection.h"
 
 #include <glm/gtc/quaternion.hpp>
@@ -13,8 +14,10 @@
 #include <cmath>
 #include <cstdio>
 #include <exception>
+#include <format>
 #include <iterator>
 #include <limits>
+#include <span>
 #include <utility>
 
 namespace container::ui {
@@ -164,10 +167,218 @@ constexpr ImU32 kSectionUnobservedBin = IM_COL32(156, 128, 188, 255);
 constexpr ImU32 kSectionDeviationWithin = IM_COL32(82, 205, 188, 255);
 constexpr ImU32 kSectionDeviationExceeds = IM_COL32(255, 147, 87, 255);
 constexpr ImU32 kSectionDeviationAmbiguous = IM_COL32(218, 158, 252, 255);
+constexpr ImU32 kSectionBorehole = IM_COL32(234, 177, 101, 255);
+constexpr ImU32 kSectionBoreholeGap = IM_COL32(164, 174, 189, 255);
+constexpr ImU32 kSectionInterpretation = IM_COL32(201, 151, 228, 255);
+constexpr size_t kSectionGeologyPaintLimit = 4096;
 
 struct SectionLayerVisibility {
   bool terrain{}, ifc{}, survey{}, deviation{};
 };
+
+enum class GeologyTraceKind { Collar, Measured, Gap, Interpretation };
+
+struct GeologyTrace {
+  GeologyTraceKind kind{};
+  size_t dataset{}, record{}, detail{};
+  double fromStation{}, toStation{}, fromElevation{}, toElevation{};
+};
+
+std::vector<GeologyTrace> SectionGeologyTraces(const util::SiteSectionGeologyResult& result) {
+  std::vector<GeologyTrace> traces;
+  for (size_t datasetIndex = 0; datasetIndex < result.datasets.size(); ++datasetIndex) {
+    const auto& dataset = result.datasets[datasetIndex];
+    for (size_t index = 0; index < dataset.surfaces.size(); ++index) {
+      const auto& segments = dataset.surfaces[index].segments;
+      for (size_t segmentIndex = 0; segmentIndex < segments.size(); ++segmentIndex) {
+        const auto& segment = segments[segmentIndex];
+        traces.push_back({GeologyTraceKind::Interpretation, datasetIndex, index, segmentIndex,
+                          segment.fromStationMetres, segment.toStationMetres,
+                          segment.fromElevationMetres, segment.toElevationMetres});
+      }
+    }
+    for (size_t index = 0; index < dataset.boreholes.size(); ++index) {
+      const auto& borehole = dataset.boreholes[index];
+      for (size_t intervalIndex = 0; intervalIndex < borehole.intervals.size(); ++intervalIndex) {
+        const auto& interval = borehole.intervals[intervalIndex];
+        traces.push_back({interval.intervalIndex ? GeologyTraceKind::Measured : GeologyTraceKind::Gap,
+                          datasetIndex, index, intervalIndex, borehole.stationMetres, borehole.stationMetres,
+                          interval.fromElevationMetres, interval.toElevationMetres});
+      }
+      traces.push_back({GeologyTraceKind::Collar, datasetIndex, index, 0, borehole.stationMetres,
+                        borehole.stationMetres, borehole.collarElevationMetres, borehole.collarElevationMetres});
+    }
+  }
+  return traces;
+}
+
+struct SectionGeologyPlot {
+  const util::SiteSectionGeologyResult* result{};
+  std::span<const GeologyTrace> traces;
+  std::optional<size_t>& selected;
+  bool boreholes{}, interpretations{};
+  double startFraction{}, spanFraction{1.0};
+
+  bool visible(const GeologyTrace& trace) const {
+    return trace.kind == GeologyTraceKind::Interpretation ? interpretations : boreholes;
+  }
+};
+
+void DrawGeologyProvenance(const util::SiteGeologyProvenance& source) {
+  ImGui::TextWrapped("Source  %s", source.reference.c_str());
+  if (source.scaleDenominator)
+    ImGui::TextWrapped("Source scale  1:%.9g", *source.scaleDenominator);
+  if (source.verticalUncertaintyMetres)
+    ImGui::TextWrapped("Reported vertical uncertainty  %.9g m", *source.verticalUncertaintyMetres);
+}
+
+void DrawGeologyEvidence(const util::SiteSectionGeologyResult& result, const GeologyTrace& trace, bool includeFile) {
+  const auto& dataset = result.datasets[trace.dataset];
+  const auto& data = *dataset.input.source;
+  if (trace.kind == GeologyTraceKind::Interpretation) {
+    const auto& projected = dataset.surfaces[trace.record];
+    const auto& surface = data.surfaces[projected.surfaceIndex];
+    const auto& segment = projected.segments[trace.detail];
+    ImGui::TextWrapped("Interpreted surface  %s (%s)", surface.name.c_str(), surface.id.c_str());
+    ImGui::TextWrapped("Triangle %zu · Station %.9g to %.9g m", segment.triangleIndex + 1,
+                       trace.fromStation, trace.toStation);
+    ImGui::TextWrapped("Elevation %.9g to %.9g m", trace.fromElevation, trace.toElevation);
+    DrawGeologyProvenance(surface.source);
+  } else {
+    const auto& projected = dataset.boreholes[trace.record];
+    const auto& hole = data.boreholes[projected.boreholeIndex];
+    ImGui::TextWrapped("Borehole  %s", hole.id.c_str());
+    ImGui::TextWrapped("Station %.9g m · Signed offset %+.9g m", projected.stationMetres, projected.lateralOffsetMetres);
+    ImGui::TextWrapped("Collar E %.12g m · N %.12g m · Elevation %.9g m",
+        hole.collarMetres[0], hole.collarMetres[1], projected.collarElevationMetres);
+    if (trace.kind != GeologyTraceKind::Collar) {
+      const auto& interval = projected.intervals[trace.detail];
+      if (interval.intervalIndex) {
+        const auto& measured = hole.intervals[*interval.intervalIndex];
+        ImGui::TextWrapped("Measured interval %zu · %s", measured.sourceRow, measured.lithology.c_str());
+      } else {
+        ImGui::TextUnformatted("No valid interval logged");
+      }
+      ImGui::TextWrapped("Depth %.9g to %.9g m · Elevation %.9g to %.9g m", interval.fromDepthMetres,
+                         interval.toDepthMetres, interval.fromElevationMetres, interval.toElevationMetres);
+    }
+    DrawGeologyProvenance(hole.source);
+  }
+  if (includeFile) {
+    ImGui::TextWrapped("Original height reference  %s", data.verticalReference.c_str());
+    if (const auto& conversion = dataset.input.heightConversion)
+      ImGui::TextWrapped("Height offset %+.9g m · %s", conversion->offsetMetres, conversion->method.c_str());
+    ImGui::TextWrapped("File  %s", util::pathToUtf8(data.path).c_str());
+    ImGui::TextWrapped("SHA-256  %s", data.fingerprint.digest.c_str());
+  }
+}
+
+std::string GeologyTraceName(const util::SiteSectionGeologyResult& result, const GeologyTrace& trace) {
+  const auto& dataset = result.datasets[trace.dataset];
+  const auto& source = *dataset.input.source;
+  if (trace.kind == GeologyTraceKind::Interpretation) {
+    const auto& projected = dataset.surfaces[trace.record];
+    const auto& surface = source.surfaces[projected.surfaceIndex];
+    return std::format("{} · Triangle {}", surface.name, projected.segments[trace.detail].triangleIndex + 1);
+  }
+  const auto& projected = dataset.boreholes[trace.record];
+  const auto& hole = source.boreholes[projected.boreholeIndex];
+  if (trace.kind == GeologyTraceKind::Collar) return hole.id + " · Collar";
+  const auto& interval = projected.intervals[trace.detail];
+  const char* lithology = interval.intervalIndex ? hole.intervals[*interval.intervalIndex].lithology.c_str() : "Gap";
+  return std::format("{} · {:.7g}–{:.7g} m · {}", hole.id, interval.fromDepthMetres, interval.toDepthMetres, lithology);
+}
+
+float SectionSegmentDistance(ImVec2 mouse, ImVec2 a, ImVec2 b, float& fraction) {
+  const ImVec2 d{b.x - a.x, b.y - a.y};
+  const float squaredLength = d.x * d.x + d.y * d.y;
+  fraction = squaredLength > 0.0f
+      ? std::clamp(((mouse.x - a.x) * d.x + (mouse.y - a.y) * d.y) / squaredLength, 0.0f, 1.0f) : 0.0f;
+  const float dx = mouse.x - std::lerp(a.x, b.x, fraction);
+  const float dy = mouse.y - std::lerp(a.y, b.y, fraction);
+  return dx * dx + dy * dy;
+}
+
+struct SectionGeologyPaint {
+  std::optional<size_t> hit;
+  bool measured{}, gaps{}, interpreted{}, limited{};
+};
+
+SectionGeologyPaint DrawSectionGeologyTraces(const SectionGeologyPlot& geology, const auto& project, ImRect plot,
+                                             double firstStation, double lastStation, ImDrawList& draw,
+                                             float dpi, float font, bool hovered, ImVec2 mouse) {
+  SectionGeologyPaint paint;
+  if (!geology.result) return paint;
+  const auto inStationView = [&](const auto& trace) {
+    return geology.visible(trace) && std::max(trace.fromStation, trace.toStation) >= firstStation &&
+        std::min(trace.fromStation, trace.toStation) <= lastStation;
+  };
+  const auto count = static_cast<size_t>(std::ranges::count_if(geology.traces, inStationView));
+  const size_t stride = std::max(size_t{1}, (count + kSectionGeologyPaintLimit - 1) / kSectionGeologyPaintLimit);
+  paint.limited = stride > 1;
+  size_t visible{};
+  float lastLabelX = -std::numeric_limits<float>::infinity();
+  float nearest = 49.0f * dpi * dpi;
+  for (size_t index = 0; index < geology.traces.size(); ++index) {
+    const auto& trace = geology.traces[index];
+    if (!inStationView(trace)) continue;
+    const bool selected = geology.selected == index;
+    if (visible++ % stride != 0 && !selected) continue;
+    const auto a = project(trace.fromStation, trace.fromElevation);
+    const auto b = project(trace.toStation, trace.toElevation);
+    const auto top = std::min(a.y, b.y);
+    const auto bottom = std::max(a.y, b.y);
+    const float halfWidth = 4.5f * dpi;
+    switch (trace.kind) {
+    case GeologyTraceKind::Interpretation:
+      paint.interpreted = true;
+      if (selected) draw.AddLine(a, b, IM_COL32_WHITE, 4.0f * dpi);
+      draw.AddLine(a, b, kSectionInterpretation, 2.0f * dpi);
+      break;
+    case GeologyTraceKind::Measured:
+      paint.measured = true;
+      draw.AddRectFilled({a.x - halfWidth, top}, {a.x + halfWidth, bottom}, kSectionBorehole);
+      draw.AddRect({a.x - halfWidth, top}, {a.x + halfWidth, bottom},
+                   selected ? IM_COL32_WHITE : kSectionMarkerBackground, 0.0f, dpi);
+      break;
+    case GeologyTraceKind::Gap:
+      paint.gaps = true;
+      draw.AddRect({a.x - halfWidth, top}, {a.x + halfWidth, bottom},
+                   selected ? IM_COL32_WHITE : kSectionBoreholeGap, 0.0f, dpi);
+      if (bottom - top > 5.0f * dpi) {
+        for (int tick = 1; tick <= 3; ++tick) {
+          const float y = std::lerp(top, bottom, float(tick) / 4.0f);
+          draw.AddLine({a.x - 2.0f * dpi, y}, {a.x + 2.0f * dpi, y - dpi}, kSectionBoreholeGap, dpi);
+        }
+      }
+      break;
+    case GeologyTraceKind::Collar: {
+      paint.measured = true;
+      draw.AddTriangleFilled({a.x - halfWidth, a.y - 4.0f * dpi}, {a.x + halfWidth, a.y - 4.0f * dpi},
+                             a, selected ? IM_COL32_WHITE : kSectionBorehole);
+      const auto& dataset = geology.result->datasets[trace.dataset];
+      const auto& id = dataset.input.source->boreholes[dataset.boreholes[trace.record].boreholeIndex].id;
+      const auto labelWidth = ImGui::CalcTextSize(id.c_str()).x;
+      const float x = std::min(a.x + 6.0f * dpi, plot.Max.x - labelWidth);
+      if (x >= plot.Min.x && (selected || x > lastLabelX + 6.0f * dpi)) {
+        const float y = std::max(a.y - font - 4.0f * dpi, plot.Min.y + 2.0f * dpi);
+        draw.AddRectFilled({x - dpi, y}, {x + labelWidth + dpi, y + font}, kSectionMarkerBackground);
+        draw.AddText({x, y}, kSectionBorehole, id.c_str());
+        lastLabelX = x + labelWidth;
+      }
+      break;
+    }
+    }
+    if (!hovered) continue;
+    float fraction{};
+    const float distance = SectionSegmentDistance(mouse, a, b, fraction);
+    if (distance < nearest) {
+      nearest = distance;
+      paint.hit = index;
+    }
+  }
+  return paint;
+}
 
 const util::SurveySectionObservation* FindSectionObservation(const util::SurveySectionResult& survey, uint32_t index) {
   const auto hit = std::ranges::lower_bound(survey.observations, index, {}, &util::SurveySectionObservation::sampleIndex);
@@ -259,7 +470,8 @@ void DrawSiteSectionProbe(const IfcSiteSectionProbeUi &probe) {
 
 std::optional<IfcSiteSectionLocate> DrawSiteSectionProfile(const IfcSiteSectionProfileUi &profile,
     const std::optional<IfcSiteSectionProbeUi> &probe, double fallbackElevation, SectionLayerVisibility layers,
-    const util::SurveySectionResult* survey, const util::SurveySectionObservation* selected) {
+    const util::SurveySectionResult* survey, const util::SurveySectionObservation* selected,
+    const SectionGeologyPlot& geology) {
   const float width = ImGui::GetContentRegionAvail().x;
   const float font = ImGui::GetFontSize();
   const float dpi = ImGui::GetStyle().FontScaleDpi;
@@ -268,6 +480,9 @@ std::optional<IfcSiteSectionLocate> DrawSiteSectionProfile(const IfcSiteSectionP
     return std::nullopt;
   }
   if (!std::isfinite(profile.lengthMetres) || profile.lengthMetres <= 0.0) return std::nullopt;
+  const double firstStation = profile.lengthMetres * geology.startFraction;
+  const double stationSpan = profile.lengthMetres * geology.spanFraction;
+  const double lastStation = firstStation + stationSpan;
 
   double low = std::numeric_limits<double>::infinity();
   double high = -std::numeric_limits<double>::infinity();
@@ -279,6 +494,11 @@ std::optional<IfcSiteSectionLocate> DrawSiteSectionProfile(const IfcSiteSectionP
   };
   if (layers.terrain) bound(profile.terrain);
   if (layers.ifc) bound(profile.ifc);
+  for (const auto& trace : geology.traces) {
+    if (!geology.visible(trace)) continue;
+    low = std::min({low, trace.fromElevation, trace.toElevation});
+    high = std::max({high, trace.fromElevation, trace.toElevation});
+  }
   const bool showObservations = survey && (layers.survey || layers.deviation);
   const auto plottedObservations = [&](const auto& visit) {
     if (!showObservations) return;
@@ -323,7 +543,7 @@ std::optional<IfcSiteSectionLocate> DrawSiteSectionProfile(const IfcSiteSectionP
     label = tickLabel(std::lerp(high, low, double(i) / elevationIntervals));
     widestTick = std::max(widestTick, ImGui::CalcTextSize(label.data()).x);
   }
-  const auto lastStationLabel = tickLabel(profile.lengthMetres);
+  const auto lastStationLabel = tickLabel(lastStation);
   const float left = std::min(widestTick + font * 0.65f, width * 0.42f);
   const float right = std::min(ImGui::CalcTextSize(lastStationLabel.data()).x * 0.5f + font * 0.3f, width * 0.20f);
   const float plotHeight = std::clamp(width * 0.48f, font * 8.0f, font * 18.0f);
@@ -340,7 +560,7 @@ std::optional<IfcSiteSectionLocate> DrawSiteSectionProfile(const IfcSiteSectionP
   const ImU32 textColor = ImGui::GetColorU32(ImGuiCol_TextDisabled);
   const ImU32 gridColor = ImGui::GetColorU32(ImGuiCol_TableBorderLight);
   const auto project = [&](double station, double elevation) {
-    return ImVec2{plot.Min.x + float(station / profile.lengthMetres) * plot.GetWidth(),
+    return ImVec2{plot.Min.x + float((station - firstStation) / stationSpan) * plot.GetWidth(),
                   plot.Max.y - float((elevation - low) / heightRange) * plotHeight};
   };
   draw->PushClipRect(origin, {origin.x + width, origin.y + itemHeight}, true);
@@ -367,7 +587,7 @@ std::optional<IfcSiteSectionLocate> DrawSiteSectionProfile(const IfcSiteSectionP
   for (int i = 0; i <= stationIntervals; ++i) {
     const double fraction = double(i) / stationIntervals;
     const float x = std::lerp(plot.Min.x, plot.Max.x, float(fraction));
-    const auto label = tickLabel(fraction * profile.lengthMetres);
+    const auto label = tickLabel(firstStation + fraction * stationSpan);
     draw->AddLine({x, plot.Min.y}, {x, plot.Max.y}, gridColor);
     const float labelWidth = ImGui::CalcTextSize(label.data()).x;
     draw->AddText({std::clamp(x - labelWidth * 0.5f, origin.x, std::max(origin.x, origin.x + width - labelWidth)),
@@ -380,6 +600,8 @@ std::optional<IfcSiteSectionLocate> DrawSiteSectionProfile(const IfcSiteSectionP
   draw->PushClipRect(plot.Min, {plot.Max.x + 1.0f, plot.Max.y + 1.0f}, true);
   bool hasGaps{};
   const auto drawGap = [&](double from, double to) {
+    from = std::max(from, firstStation);
+    to = std::min(to, lastStation);
     if (to - from <= profile.lengthMetres * 1e-12) return;
     hasGaps = true;
     const float x0 = project(from, low).x;
@@ -404,12 +626,15 @@ std::optional<IfcSiteSectionLocate> DrawSiteSectionProfile(const IfcSiteSectionP
   if (layers.ifc) drawSegments(profile.ifc, kSectionIfcColor, 1.5f);
   if (layers.terrain) drawSegments(profile.terrain, kSectionTerrainColor, 2.3f);
 
+  const auto geologyPaint = DrawSectionGeologyTraces(geology, project, plot, firstStation, lastStation,
+                                                    *draw, dpi, font, hovered, mouse);
   bool hasUnobservedBin{};
   if (showObservations && !survey->stationCounts.empty()) {
-    const float step = plot.GetWidth() / static_cast<float>(survey->stationCounts.size());
+    const double step = profile.lengthMetres / static_cast<double>(survey->stationCounts.size());
     for (size_t i = 0; i < survey->stationCounts.size(); ++i) {
-      const auto x0 = plot.Min.x + step * static_cast<float>(i);
-      const auto x1 = plot.Min.x + step * static_cast<float>(i + 1);
+      const auto x0 = project(step * static_cast<double>(i), low).x;
+      const auto x1 = project(step * static_cast<double>(i + 1), low).x;
+      if (x1 < plot.Min.x || x0 > plot.Max.x) continue;
       const bool observed = survey->stationCounts[i] != 0;
       hasUnobservedBin |= !observed;
       draw->AddRectFilled({x0, plot.Min.y}, {x1, plot.Min.y + 4.0f * dpi},
@@ -441,11 +666,20 @@ std::optional<IfcSiteSectionLocate> DrawSiteSectionProfile(const IfcSiteSectionP
   }
 
   std::optional<IfcSiteSectionLocate> locate;
-  if (hovered) {
+  if (geologyPaint.hit) {
+    if (clicked) geology.selected = geologyPaint.hit;
+    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (ImGui::BeginTooltip()) {
+      ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + font * 34.0f);
+      DrawGeologyEvidence(*geology.result, geology.traces[*geologyPaint.hit], false);
+      ImGui::PopTextWrapPos();
+      ImGui::EndTooltip();
+    }
+  } else if (hovered) {
     locate.emplace();
     locate->revision = profile.revision;
     locate->snapToTerrain = layers.terrain;
-    locate->stationMetres = profile.lengthMetres * double(mouse.x - plot.Min.x) / plot.GetWidth();
+    locate->stationMetres = firstStation + stationSpan * double(mouse.x - plot.Min.x) / plot.GetWidth();
     locate->elevationMetres = std::lerp(high, low, double(mouse.y - plot.Min.y) / plotHeight);
     const auto terrain = layers.terrain ? TerrainSectionHeight(profile, locate->stationMetres) : std::nullopt;
     if (terrain) locate->elevationMetres = *terrain;
@@ -454,13 +688,8 @@ std::optional<IfcSiteSectionLocate> DrawSiteSectionProfile(const IfcSiteSectionP
       const auto &segment = profile.ifc[index];
       const auto a = project(segment.fromStationMetres, segment.fromElevationMetres);
       const auto b = project(segment.toStationMetres, segment.toElevationMetres);
-      const ImVec2 d{b.x - a.x, b.y - a.y};
-      const float squaredLength = d.x * d.x + d.y * d.y;
-      const float t = squaredLength > 0.0f
-          ? std::clamp(((mouse.x - a.x) * d.x + (mouse.y - a.y) * d.y) / squaredLength, 0.0f, 1.0f) : 0.0f;
-      const float dx = mouse.x - std::lerp(a.x, b.x, t);
-      const float dy = mouse.y - std::lerp(a.y, b.y, t);
-      const float distance = dx * dx + dy * dy;
+      float t{};
+      const float distance = SectionSegmentDistance(mouse, a, b, t);
       if (distance >= nearest) continue;
       nearest = distance;
       locate->ifcSegment = index;
@@ -520,6 +749,11 @@ std::optional<IfcSiteSectionLocate> DrawSiteSectionProfile(const IfcSiteSectionP
   if (layers.terrain) legend("Terrain", kSectionTerrainColor);
   if (layers.ifc) legend("IFC intersections", kSectionIfcColor);
   if (hasGaps) legend("Terrain gap", kSectionGapColor);
+  if (geologyPaint.measured) legend("Measured logs", kSectionBorehole);
+  if (geologyPaint.gaps) legend("Unlogged interval", kSectionBoreholeGap);
+  if (geologyPaint.interpreted) legend("Interpreted surface", kSectionInterpretation);
+  if (geologyPaint.limited)
+    ImGui::TextWrapped("Dense geology is sampled for display. Inspect any trace in Geology evidence.");
   if (showObservations) {
     if (layers.survey) legend("Measured points", kSectionSurveyColor);
     if (layers.deviation && survey->deviation) {
@@ -534,7 +768,7 @@ std::optional<IfcSiteSectionLocate> DrawSiteSectionProfile(const IfcSiteSectionP
       ImGui::TextWrapped("IFC distance tolerance  %.9g mm", survey->deviation->settings.toleranceMetres * 1000.0);
   }
   ImGui::TextWrapped("Vertical exaggeration  %.3g×",
-      (double(plotHeight) / heightRange) / (double(plot.GetWidth()) / profile.lengthMetres));
+      (double(plotHeight) / heightRange) / (double(plot.GetWidth()) / stationSpan));
   return clicked ? locate : std::nullopt;
 }
 
@@ -711,6 +945,18 @@ struct GuiManager::IfcEarthworksPanelState {
   std::optional<size_t> selectedCell;
 };
 
+struct GuiManager::IfcSectionGeologyPanelState {
+  std::shared_ptr<const util::SiteSectionGeologyResult> result;
+  std::vector<GeologyTrace> traces;
+  std::optional<size_t> selected;
+  bool showBoreholes{true}, showInterpretations{true};
+  float zoom{1.0f}, pan{50.0f};
+  std::optional<double> appliedHalfWidth;
+  double halfWidth{util::kDefaultGeologySectionHalfWidthMetres};
+  std::string path, name, pickerError;
+  std::optional<util::SiteVerticalConversion> heightConversion;
+};
+
 void GuiManager::openIfcSources() {
   ifcSourcesVisible_ = true;
   ifcSourcesFocus_ = true;
@@ -761,6 +1007,7 @@ void GuiManager::setIfcSourcesUiState(IfcSourcesUiState state) {
   const bool frameChanged = state.site && oldSite && state.site->frame != oldSite->frame;
   if (siteWorkspaceChanged || frameChanged) {
     ifcEarthworksPanel_.reset();
+    ifcSectionGeologyPanel_.reset();
   } else if (ifcEarthworksPanel_ && state.earthworksRevision != ifcSourcesUiState_.earthworksRevision) {
     ifcEarthworksPanel_->selectedCell.reset();
   }
@@ -772,9 +1019,15 @@ void GuiManager::setIfcSourcesUiState(IfcSourcesUiState state) {
     ifcSiteSectionDraftApplied_.reset();
   } else if (siteWorkspaceChanged || frameChanged || ifcSiteSectionDraftApplied_ != state.site->section) {
     const auto &frame = state.site->frame;
-    ifcSiteSectionDraft_ = state.site->section.value_or(util::SiteSection{
+    const auto next = state.site->section.value_or(util::SiteSection{
         .startEastNorthMetres = {frame.originMetres[0], frame.originMetres[1]},
         .endEastNorthMetres = {frame.originMetres[0], frame.originMetres[1]}});
+    auto previous = ifcSiteSectionDraftApplied_.value_or(util::SiteSection{});
+    previous.geologyHalfWidthMetres = next.geologyHalfWidthMetres;
+    if (!siteWorkspaceChanged && !frameChanged && ifcSiteSectionDraftApplied_ && state.site->section && previous == next)
+      ifcSiteSectionDraft_.geologyHalfWidthMetres = next.geologyHalfWidthMetres;
+    else
+      ifcSiteSectionDraft_ = next;
     ifcSiteSectionDraftApplied_ = state.site->section;
   }
   if (siteWorkspaceChanged) {
@@ -1320,10 +1573,168 @@ void GuiManager::drawIfcSiteEarthworks(const util::SiteWorkspace &site) {
   ImGui::TreePop();
 }
 
+void GuiManager::drawIfcSectionGeology(const util::SiteWorkspace& site) {
+  const auto& state = ifcSourcesUiState_;
+  auto& panel = *ifcSectionGeologyPanel_;
+  if (!ImGui::TreeNode("Geology evidence")) return;
+
+  const bool busy = state.busy || state.siteSectionGeologyBusy || ifcSourcesRequest_.has_value();
+  if (site.section) {
+    const double applied = site.section->geologyHalfWidthMetres;
+    if (panel.appliedHalfWidth != applied) {
+      panel.appliedHalfWidth = applied;
+      panel.halfWidth = applied;
+    }
+    ImGui::BeginDisabled(busy);
+    SiteNumberInput("Borehole corridor half-width (m)", panel.halfWidth);
+    ImGui::SetItemTooltip("Positive offsets are left looking from A toward B. Interpreted surfaces are cut on A–B.");
+    const bool valid = std::isfinite(panel.halfWidth) && panel.halfWidth >= 0.0;
+    ImGui::BeginDisabled(!valid || panel.halfWidth == applied);
+    if (ImGui::SmallButton("Apply borehole corridor")) {
+      auto section = *site.section;
+      section.geologyHalfWidthMetres = panel.halfWidth;
+      queueIfcSourcesRequest({.command = IfcSourcesCommand::SetSiteSection, .siteSection = std::move(section)});
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    if (!valid) ImGui::TextWrapped("Use a finite, nonnegative half-width.");
+  } else if (!state.siteSectionGeologyLayers.empty()) {
+    ImGui::TextWrapped("Create A–B under Section line to project the geology evidence.");
+  }
+
+  if (state.siteSectionGeologyBusy) ImGui::TextWrapped("Projecting geology evidence…");
+  if (!state.siteSectionGeologyDiagnostic.empty()) ImGui::TextWrapped("%s", state.siteSectionGeologyDiagnostic.c_str());
+  if (const auto& result = panel.result) {
+    size_t collars{}, surfaces{};
+    for (const auto& dataset : result->datasets) {
+      collars += dataset.boreholes.size();
+      surfaces += dataset.surfaces.size();
+    }
+    ImGui::TextWrapped("%zu boreholes in ±%.9g m · %zu interpreted surfaces intersect A–B",
+        collars, result->halfWidthMetres, surfaces);
+    if (!panel.traces.empty() && ImGui::TreeNode("Plotted geology records")) {
+      if (ImGui::BeginChild("Records", {0, ImGui::GetTextLineHeightWithSpacing() * 7.0f}, ImGuiChildFlags_Borders)) {
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(panel.traces.size()));
+        while (clipper.Step()) {
+          for (int index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index) {
+            const auto row = static_cast<size_t>(index);
+            const auto label = GeologyTraceName(*result, panel.traces[row]);
+            ImGui::PushID(index);
+            if (ImGui::Selectable(label.c_str(), panel.selected == row)) panel.selected = row;
+            ImGui::SetItemTooltip("%s", label.c_str());
+            ImGui::PopID();
+          }
+        }
+      }
+      ImGui::EndChild();
+      ImGui::TreePop();
+    }
+  }
+
+  if (ImGui::TreeNodeEx("Register geology file",
+          state.siteSectionGeologyLayers.empty() ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
+    ImGui::BeginDisabled(busy || site.layers.size() >= util::kMaxSiteLayers);
+    if (SiteTextInput("Geology file path", panel.path)) panel.pickerError.clear();
+    if (ImGui::SmallButton("Browse geology...")) {
+      try {
+        auto* owner = static_cast<GLFWwindow*>(ImGui::GetMainViewport()->PlatformHandle);
+        if (const auto path = PickNativeSiteGeologyPath(owner)) {
+          panel.path = util::pathToUtf8(*path);
+          panel.pickerError.clear();
+        }
+      } catch (const std::exception& error) {
+        panel.pickerError = error.what();
+      }
+    }
+    if (!panel.pickerError.empty()) ImGui::TextWrapped("%s", panel.pickerError.c_str());
+    SiteTextInput("Geology layer name (optional)", panel.name);
+    bool convert = panel.heightConversion.has_value();
+    const bool knownSiteHeight = HasSiteText(site.frame.verticalReference);
+    ImGui::BeginDisabled(!knownSiteHeight);
+    if (ImGui::Checkbox("Apply a documented offset to site datum", &convert)) {
+      if (convert) panel.heightConversion.emplace();
+      else panel.heightConversion.reset();
+    }
+    if (auto& conversion = panel.heightConversion) {
+      SiteNumberInput("Add to source elevation (m)", conversion->offsetMetres);
+      SiteTextInput("Offset method or evidence", conversion->method);
+    }
+    ImGui::EndDisabled();
+    const bool offsetValid = !panel.heightConversion || (knownSiteHeight &&
+        std::isfinite(panel.heightConversion->offsetMetres) && HasSiteText(panel.heightConversion->method));
+    ImGui::BeginDisabled(!HasSourceExtension(panel.path, ".vsrgeology") || !offsetValid);
+    if (ImGui::Button("Register geology")) {
+      queueIfcSourcesRequest({.command = IfcSourcesCommand::AddSiteLayer, .path = panel.path,
+          .siteLayer = util::SiteLayer{.name = panel.name, .kind = util::SiteLayerKind::Geology,
+                                     .heightConversion = panel.heightConversion}});
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    ImGui::TreePop();
+  }
+
+  for (const auto& row : state.siteSectionGeologyLayers) {
+    const auto layer = std::ranges::find(site.layers, row.key, &util::SiteLayer::key);
+    if (layer == site.layers.end()) continue;
+    ImGui::PushID(row.key.c_str());
+    if (ImGui::TreeNodeEx("GeologySource", 0, "%s", layer->name.c_str())) {
+      ImGui::TextWrapped("File  %s", util::pathToUtf8(layer->path).c_str());
+      if (!row.diagnostic.empty()) ImGui::TextWrapped("%s", row.diagnostic.c_str());
+      if (const auto& data = row.data) {
+        const auto& refs = data->verticalReference;
+        ImGui::TextWrapped("Horizontal reference  %s", data->horizontalReference.c_str());
+        ImGui::TextWrapped("Height reference  %s", refs.c_str());
+        ImGui::TextWrapped("Metres per source unit  %.9g horizontal · %.9g elevation · %.9g depth",
+            data->horizontalMetresPerUnit, data->elevationMetresPerUnit, data->depthMetresPerUnit);
+        ImGui::TextWrapped("SHA-256  %s", data->fingerprint.digest.c_str());
+        ImGui::TextWrapped("%zu borehole records · %zu interpreted surfaces", data->boreholes.size(), data->surfaces.size());
+        if (!data->diagnostics.empty() && ImGui::TreeNodeEx("GeologyDiagnostics", 0, "Import diagnostics (%zu)", data->diagnostics.size())) {
+          if (ImGui::BeginChild("Diagnostics", {0, ImGui::GetTextLineHeightWithSpacing() * 5.0f}, ImGuiChildFlags_Borders)) {
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(data->diagnostics.size()));
+            while (clipper.Step()) {
+              for (int index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index) {
+                const auto& warning = data->diagnostics[static_cast<size_t>(index)];
+                ImGui::Text("%s · %s", warning.record.c_str(), warning.message.c_str());
+                ImGui::SetItemTooltip("%s\n%s", warning.record.c_str(), warning.message.c_str());
+              }
+            }
+          }
+          ImGui::EndChild();
+          ImGui::TreePop();
+        }
+      }
+      if (panel.result) {
+        const auto projected = std::ranges::find_if(panel.result->datasets, [&](const auto& dataset) {
+          return dataset.input.layerKey == row.key;
+        });
+        if (projected != panel.result->datasets.end() && !projected->diagnostic.empty())
+          ImGui::TextWrapped("%s", projected->diagnostic.c_str());
+      }
+      ImGui::BeginDisabled(busy);
+      if (ImGui::SmallButton("Remove geology layer"))
+        queueIfcSourcesRequest({.command = IfcSourcesCommand::RemoveSiteLayer, .sourceKey = row.key});
+      ImGui::EndDisabled();
+      ImGui::TreePop();
+    }
+    ImGui::PopID();
+  }
+  ImGui::TreePop();
+}
+
 void GuiManager::drawIfcSiteSection(const util::SiteWorkspace &site) {
   if (!ImGui::TreeNodeEx("Site section", site.section ? ImGuiTreeNodeFlags_DefaultOpen : 0)) return;
   const auto &state = ifcSourcesUiState_;
   const auto &profile = state.siteSectionProfile;
+  if (!ifcSectionGeologyPanel_) ifcSectionGeologyPanel_ = std::make_shared<IfcSectionGeologyPanelState>();
+  auto& geologyPanel = *ifcSectionGeologyPanel_;
+  if (geologyPanel.result != state.siteSectionGeology) {
+    geologyPanel.result = state.siteSectionGeology;
+    geologyPanel.traces = geologyPanel.result ? SectionGeologyTraces(*geologyPanel.result) : std::vector<GeologyTrace>{};
+    geologyPanel.selected.reset();
+  }
+  const bool haveGeology = !state.siteSectionGeologyLayers.empty();
   if (profile) {
     const auto* survey = state.siteSectionSurvey.get();
     const auto selectedObservation = [&]() -> const util::SurveySectionObservation* {
@@ -1350,7 +1761,7 @@ void GuiManager::drawIfcSiteSection(const util::SiteWorkspace &site) {
       ImGui::TextWrapped("%zu of %zu measured points within ±%.9g m of the section",
           survey->observations.size(), survey->cloud->samples.size(), survey->halfWidthMetres);
     }
-    if (ImGui::TreeNodeEx("Section layers", survey ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
+    if (ImGui::TreeNodeEx("Section layers", survey || haveGeology ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
       const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
       const auto sameLineIfFits = [&](const char* next) {
         const float itemWidth = ImGui::GetFrameHeight() + ImGui::CalcTextSize(next).x + ImGui::GetStyle().ItemInnerSpacing.x;
@@ -1368,13 +1779,37 @@ void GuiManager::drawIfcSiteSection(const util::SiteWorkspace &site) {
         if (!survey->deviation && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
           ImGui::SetTooltip("Run Analyze deviations in Survey Registration to enable IFC deviation evidence.");
       }
+      if (haveGeology) {
+        ImGui::Checkbox("Measured boreholes", &geologyPanel.showBoreholes);
+        sameLineIfFits("Interpreted surfaces");
+        ImGui::Checkbox("Interpreted surfaces", &geologyPanel.showInterpretations);
+      }
+      ImGui::TreePop();
+    }
+    if (haveGeology && ImGui::TreeNode("Section zoom")) {
+      ImGui::TextUnformatted("Station zoom");
+      ImGui::SetNextItemWidth(-FLT_MIN);
+      ImGui::SliderFloat("##SectionStationZoom", &geologyPanel.zoom, 1.0f, 12.0f, "%.1f×", ImGuiSliderFlags_AlwaysClamp);
+      if (geologyPanel.zoom > 1.0f) {
+        ImGui::TextUnformatted("Pan along A–B");
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        ImGui::SliderFloat("##SectionStationPan", &geologyPanel.pan, 0.0f, 100.0f, "%.0f %%", ImGuiSliderFlags_AlwaysClamp);
+      }
+      if (ImGui::SmallButton("Fit section")) {
+        geologyPanel.zoom = 1.0f;
+        geologyPanel.pan = 50.0f;
+      }
       ImGui::TreePop();
     }
     const SectionLayerVisibility layers{ifcSiteSectionShowTerrain_, ifcSiteSectionShowIfc_,
         survey && ifcSiteSectionShowSurvey_, survey && survey->deviation && ifcSiteSectionShowDeviation_};
+    const double stationSpan = haveGeology ? 1.0 / geologyPanel.zoom : 1.0;
+    const SectionGeologyPlot geology{geologyPanel.result.get(), geologyPanel.traces, geologyPanel.selected,
+        haveGeology && geologyPanel.showBoreholes, haveGeology && geologyPanel.showInterpretations,
+        0.01 * geologyPanel.pan * (1.0 - stationSpan), stationSpan};
     ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
     if (auto locate = DrawSiteSectionProfile(*profile, state.siteSectionProbe, site.frame.originMetres[2], layers,
-                                           survey, selectedObservation())) {
+                                           survey, selectedObservation(), geology)) {
       if (locate->surveySampleIndex) {
         ifcSiteSectionSelectedSample_ = locate->surveySampleIndex;
         ifcSiteSectionSurveySample_ = *locate->surveySampleIndex;
@@ -1383,6 +1818,12 @@ void GuiManager::drawIfcSiteSection(const util::SiteWorkspace &site) {
       }
     }
     ImGui::EndDisabled();
+    if (geologyPanel.result && geologyPanel.selected && *geologyPanel.selected < geologyPanel.traces.size()) {
+      const auto& trace = geologyPanel.traces[*geologyPanel.selected];
+      ImGui::SeparatorText("Selected geology evidence");
+      DrawGeologyEvidence(*geologyPanel.result, trace, true);
+      if (ImGui::SmallButton("Clear geology selection")) geologyPanel.selected.reset();
+    }
     const char *heightLabel = profile->terrainHeightQualified ? "elevation" : "working height";
     const auto showEndpointHeight = [&](const char *endpoint, double distance) {
       if (const auto elevation = TerrainSectionHeight(*profile, distance))
@@ -1448,6 +1889,7 @@ void GuiManager::drawIfcSiteSection(const util::SiteWorkspace &site) {
     ImGui::TextWrapped("Preparing the saved section profile.");
   }
 
+  drawIfcSectionGeology(site);
   if (ImGui::TreeNodeEx("Section line", site.section ? 0 : ImGuiTreeNodeFlags_DefaultOpen)) {
     auto &draft = ifcSiteSectionDraft_;
     const auto loaded = [&](const util::SiteLayer &layer) {
@@ -1664,8 +2106,8 @@ void GuiManager::drawIfcSiteLayers(const util::SiteWorkspace &site) {
       ImGui::TextWrapped("%s", util::pathToUtf8(layer.path).c_str());
       if (index < state.siteLayerDiagnostics.size() && !state.siteLayerDiagnostics[index].empty())
         ImGui::TextWrapped("%s", state.siteLayerDiagnostics[index].c_str());
-      const auto kindName = layer.kind == util::SiteLayerKind::Vector
-          ? "Vector" : kSiteLayerNames[static_cast<size_t>(layer.kind)];
+      const auto kindName = layer.kind == util::SiteLayerKind::Geology ? "Geology evidence" :
+          layer.kind == util::SiteLayerKind::Vector ? "Vector" : kSiteLayerNames[static_cast<size_t>(layer.kind)];
       ImGui::TextWrapped("%s: %s", kindName, layer.horizontalReference.c_str());
       ImGui::TextWrapped("Axis order: %s", kSiteAxisLabels[static_cast<size_t>(layer.axisOrder)]);
       ImGui::TextWrapped("Scale: %.12g metres per unit", layer.metresPerUnit);
@@ -1927,18 +2369,25 @@ void GuiManager::drawIfcSiteChecks(const util::SiteWorkspace &site) {
     ImGui::TextWrapped("Register a layer to compare a project point with a surveyed point.");
     return;
   }
+  const auto firstCheckLayer = std::ranges::find_if(site.layers,
+      [](const auto& layer) { return layer.kind != util::SiteLayerKind::Geology; });
+  if (firstCheckLayer == site.layers.end()) {
+    ImGui::TextWrapped("Register a terrain, imagery, survey, or vector layer to create a control check.");
+    return;
+  }
   if (site.checks.size() >= util::kMaxSiteChecks || !ImGui::TreeNodeEx("New control check", site.checks.empty() ? ImGuiTreeNodeFlags_DefaultOpen : 0))
     return;
   ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
   auto layer = std::ranges::find(site.layers, ifcSiteCheckLayerKey_, &util::SiteLayer::key);
-  if (layer == site.layers.end()) {
-    layer = site.layers.begin();
+  if (layer == site.layers.end() || layer->kind == util::SiteLayerKind::Geology) {
+    layer = firstCheckLayer;
     ifcSiteCheckLayerKey_ = layer->key;
   }
   ImGui::TextUnformatted("Source layer");
   ImGui::SetNextItemWidth(-1.0f);
   if (ImGui::BeginCombo("##CheckLayer", layer->name.c_str())) {
     for (auto entry = site.layers.begin(); entry != site.layers.end(); ++entry) {
+      if (entry->kind == util::SiteLayerKind::Geology) continue;
       ImGui::PushID(entry->key.c_str());
       if (ImGui::Selectable(entry->name.c_str(), entry == layer)) {
         layer = entry;

@@ -310,6 +310,54 @@ TEST_F(IfcFederationWorkspaceTests, ReopensOrderedSiteMapsAndTypedFeatureSelecti
   EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
 }
 
+TEST_F(IfcFederationWorkspaceTests, PreservesGeologyLinksCorridorAndRegionalMapRole) {
+  const auto groundFile = current_ / "models" / "ground.tif";
+  const auto logs = current_ / "models" / "field-logs.vsrgeology";
+  const auto regionalMap = current_ / "models" / "regional.geojson";
+  writeFileAtomically(groundFile, "terrain revision witness");
+  writeFileAtomically(logs, "geology revision witness");
+  writeFileAtomically(regionalMap, "regional map revision witness");
+  auto captured = workspace();
+  SiteWorkspace site{.frame = {.horizontalReference = "EPSG:25832", .verticalReference = "EPSG:5783",
+      .originMetres = {450000, 5410000, 25}},
+      .layers = {
+          {.key = "ground", .kind = SiteLayerKind::Terrain, .path = groundFile,
+           .fingerprint = FingerprintFileContent(groundFile), .horizontalReference = "EPSG:25832",
+           .verticalReference = "EPSG:5783", .terrain = SiteTerrainSettings{
+               .window = {0, 0, 2, 2}, .metresPerElevationUnit = 1, .raster = SiteTerrainRasterMetadata{
+                   .width = 2, .height = 2, .tileWidth = 2, .tileHeight = 2,
+                   .projectedFromSample = {450000, 1, 0, 5410000, 0, -1}}}},
+          {.key = "logs", .kind = SiteLayerKind::Geology, .path = logs,
+           .fingerprint = FingerprintFileContent(logs), .horizontalReference = "EPSG:25832",
+           .verticalReference = "FIELD DATUM", .heightConversion = SiteVerticalConversion{1.5, "Survey tie"}},
+          {.key = "regional", .kind = SiteLayerKind::Vector, .path = regionalMap,
+           .fingerprint = FingerprintFileContent(regionalMap), .horizontalReference = "EPSG:25832",
+           .map = SiteMapLayerSettings{.sourceScale = "1:25,000", .regionalGeology = true}},
+      }, .section = SiteSection{.terrainLayerKey = "ground",
+          .startEastNorthMetres = {450000, 5410000}, .endEastNorthMetres = {450010, 5410000},
+          .surveyHalfWidthMetres = 0.75, .geologyHalfWidthMetres = 3.0}};
+  for (auto& layer : site.layers) layer.projectFromSource = BuildSiteLayerTransform(site.frame, layer);
+  captured.site = std::move(site);
+  SaveIfcFederationWorkspace(manifest_, captured);
+  const auto serialized = ReadText(manifest_);
+  EXPECT_NE(serialized.find("\"version\": 6"), std::string::npos);
+  EXPECT_NE(serialized.find("../models/field-logs.vsrgeology"), std::string::npos);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+
+  auto invalid = captured;
+  invalid.site->section->geologyHalfWidthMetres = -0.01;
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
+  invalid = captured;
+  auto& layer = invalid.site->layers.back();
+  layer.kind = SiteLayerKind::Imagery;
+  layer.path.replace_extension(".png");
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
+  invalid = captured;
+  invalid.site->layers[1].path.replace_extension(".json");
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+}
+
 TEST_F(IfcFederationWorkspaceTests, KeepsUnknownEvidenceAndEmptyWorkspacePortable) {
   auto draft = workspace();
   auto& missing = draft.sources[0];

@@ -173,7 +173,9 @@ layer draws over layers below it. Expand a layer to change opacity and order.
 Click the map to locate the matching easting and northing in the 3D viewport.
 A terrain pick in the viewport updates the map point. The point readout shows
 imagery coverage and elevation separately, with the source pixel and feature
-attributes when available. The same overlay stack is draped on valid terrain.
+attributes when available. Terrain draping uses orthophotos and ordinary
+vector overlays. Layers marked **Regional geology context** appear in the
+Site Map and its feature picker.
 Save the workspace to keep layer paths, presentation settings and the map
 selection. Keep the PNG and its world file together when moving the workspace.
 
@@ -200,6 +202,70 @@ panel or changing viewport detail leaves the measured values in metres.
 
 Open the ready-to-use 500 m terrain crop and IFC section in the
 [offline Belval example](belval-site-section.md).
+
+### Inspect boreholes and interpreted surfaces
+
+Open **IFC Sources → Site frame → Site section** and expand **Geology
+evidence** to register a local `.vsrgeology` file. The file and site must
+use the same named projected CRS. Matching height references let the editor
+place the evidence on the section. For a different named datum, enter a
+documented constant conversion from source heights to the site datum. The
+sources panel retains diagnostics and the file fingerprint for review.
+
+Set the **Borehole corridor half-width** and apply it to the section. The
+default includes collars up to 2 m on either side of the A–B line, including
+both end stations and corridor edges. Positive lateral offset is to the
+left when looking from A to B. Click a plotted record or choose it in the
+evidence inspector to see measured depths, elevations and source metadata.
+The station zoom and pan controls change the view of the same evidence.
+Saving the workspace keeps the source references and corridor. On reopen,
+a source with a changed SHA-256 generates a diagnostic.
+
+Each vertical borehole column uses collar elevation minus measured depth.
+An unlogged interval appears as a gap. Invalid or overlapping intervals
+are excluded with diagnostics. Deviated holes retain their original log
+metadata for inspection and are flagged as unsupported. Independently
+interpreted surfaces are cut directly from their supplied triangle meshes
+at the section's centre plane and clipped between A and B. The inspector
+shows each surface's source, scale and vertical uncertainty when supplied.
+Changing the corridor filters collars and leaves the supplied surface
+intersections unchanged. Borehole observations remain separate columns.
+
+The [synthetic entrance logs](../tests/fixtures/site-geology/entrance-geology.vsrgeology)
+work with the [entrance IFC](../tests/fixtures/bim/site-section-entrance-millimetres.ifc)
+and the [terrain raster](../tests/fixtures/terrain/ramp-cross-tile.tif).
+Load a ground crop starting at column 12, row 4 with size 16 × 12. Place
+the section from E 450027, N 5409984.5 to E 450043, N 5409984.5 with a
+1 m borehole half-width. Both vertical logs, their observed and missing
+intervals, and the independent horizon appear alongside the foundation.
+The [synthetic regional unit](../tests/fixtures/site-geology/regional-geology.geojson)
+can be registered in **View → Site Map** with **Regional geology context**.
+The municipal catalogue contains separate regional map and borehole
+layers. [Esch-sur-Alzette geodata catalogue](https://map.geoportail.lu/communes/Esch-sur-Alzette/?lang=fr)
+
+#### Geology file format
+
+Use JSON with `format` set to `VulkanSceneRendererSiteGeology` and
+`version` set to `1`. Declare `horizontalReference`, `verticalReference`,
+`horizontalMetresPerUnit`, `elevationMetresPerUnit` and
+`depthMetresPerUnit`. Coordinate arrays are easting, northing and height.
+Depth is positive down from the collar. Every record has a stable `id`
+and a `source.reference` citation. Optional source fields are
+`scaleDenominator` and `verticalUncertaintyMetres`.
+
+- `boreholes` records contain `collar`, `direction` (`vertical` or
+  `deviated`), optional `totalDepth`, and `intervals` with `from`, `to`
+  and `lithology`. With no total depth, the log extent ends at the last
+  reported depth. The section reports missing evidence only within that
+  known extent.
+- `surfaces` records have a `name`, `vertices` and `triangles`. Each
+  triangle contains three zero-based vertex indices. Supply the original
+  interpreted geometry and cite its source.
+
+Files are limited to 8 MiB each and 32 MiB across loaded geology sources
+in the workspace. The section clips mesh intersections with a 10⁻⁸ m
+coordinate tolerance. This is a numerical tolerance for the geometry.
+Field accuracy depends on the source evidence and datum alignment.
 
 ### Inspect survey observations in a site section
 

@@ -251,12 +251,20 @@ void ValidateSiteWorkspace(const SiteWorkspace& workspace) {
         !SafeText(layer.name, 512, true))
       Invalid("site layer keys must be unique and nonempty and names must be valid");
     if (layer.kind != SiteLayerKind::Terrain && layer.kind != SiteLayerKind::Imagery &&
-        layer.kind != SiteLayerKind::Survey && layer.kind != SiteLayerKind::Vector)
+        layer.kind != SiteLayerKind::Survey && layer.kind != SiteLayerKind::Vector &&
+        layer.kind != SiteLayerKind::Geology)
       Invalid("unknown site layer kind");
     if (layer.path.empty() || layer.path.filename().empty() ||
         layer.path.filename() == "." || layer.path.filename() == "..")
       Invalid("a site layer needs a file path");
     ValidateFingerprint(layer.fingerprint);
+    if (layer.kind == SiteLayerKind::Geology) {
+      const auto horizontal = NormalizeSiteReference(layer.horizontalReference);
+      if (layer.axisOrder != SiteAxisOrder::EastingNorthingHeight || layer.metresPerUnit != 1.0 ||
+          NormalizeSiteReference(layer.verticalReference).empty() ||
+          (horizontal.starts_with("EPSG:") && !IsSiteMapEpsgLabel(horizontal)))
+        Invalid("geology links need projected ENH metre coordinates and a named height reference");
+    }
     if (layer.kind == SiteLayerKind::Vector && !layer.map)
       Invalid("a vector layer needs map presentation settings");
     if (const auto& map = layer.map) {
@@ -266,6 +274,8 @@ void ValidateSiteWorkspace(const SiteWorkspace& workspace) {
         Invalid("map overlays need horizontal easting/northing coordinates in metres");
       if (!IsSiteMapEpsgLabel(NormalizeSiteReference(layer.horizontalReference)))
         Invalid("map overlays need a projected EPSG reference");
+      if (map->regionalGeology && layer.kind != SiteLayerKind::Vector)
+        Invalid("regional geology context needs a vector overlay");
       if (!std::isfinite(map->opacity) || map->opacity < 0.0 || map->opacity > 1.0 ||
           !SafeText(map->sourceDate, 128, true) || !SafeText(map->sourceScale, 128, true))
         Invalid("invalid site map appearance or source metadata");
@@ -309,6 +319,8 @@ void ValidateSiteWorkspace(const SiteWorkspace& workspace) {
   if (const auto& section = workspace.section) {
     if (!std::isfinite(section->surveyHalfWidthMetres) || section->surveyHalfWidthMetres < 0.0)
       Invalid("a site section survey corridor needs a finite, non-negative half-width");
+    if (!std::isfinite(section->geologyHalfWidthMetres) || section->geologyHalfWidthMetres < 0.0)
+      Invalid("a site section geology corridor needs a finite, non-negative half-width");
     const auto layer = layers.find(section->terrainLayerKey);
     if (layer == layers.end() || !layer->second->terrain)
       Invalid("a site section needs a registered terrain crop");
@@ -323,7 +335,7 @@ void ValidateSiteWorkspace(const SiteWorkspace& workspace) {
   }
   for (const auto& check : workspace.checks) {
     const auto layer = layers.find(check.layerKey);
-    if (!SafeText(check.name, 512) || layer == layers.end() ||
+    if (!SafeText(check.name, 512) || layer == layers.end() || layer->second->kind == SiteLayerKind::Geology ||
         !Finite(check.projectMetres) || !Finite(check.layerCoordinates))
       Invalid("a control check needs a name, a known layer and finite coordinates");
     ValidateFingerprint(check.layerFingerprint);

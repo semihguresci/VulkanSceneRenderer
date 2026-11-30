@@ -18,7 +18,7 @@ using SitePoint = std::array<double, 3>;
 using SiteMatrix = std::array<double, 16>;
 
 enum class SiteAxisOrder { EastingNorthingHeight, NorthingEastingHeight };
-enum class SiteLayerKind { Terrain, Imagery, Survey, Vector };
+enum class SiteLayerKind { Terrain, Imagery, Survey, Vector, Geology };
 
 enum class SiteTerrainRole { Ground, Surface };
 
@@ -68,6 +68,7 @@ struct SiteMapLayerSettings {
   double opacity{1.0};
   std::array<uint8_t, 3> color{77, 181, 220};
   std::string sourceDate, sourceScale;
+  bool regionalGeology{};
   bool operator==(const SiteMapLayerSettings&) const = default;
 };
 
@@ -111,12 +112,14 @@ struct SiteCheckPoint {
 };
 
 inline constexpr double kDefaultSurveySectionHalfWidthMetres = 0.5;
+inline constexpr double kDefaultGeologySectionHalfWidthMetres = 2.0;
 
 struct SiteSection {
   std::string terrainLayerKey;
   // Easting and northing in site metres, in order from station zero.
   std::array<double, 2> startEastNorthMetres{}, endEastNorthMetres{};
   double surveyHalfWidthMetres{kDefaultSurveySectionHalfWidthMetres};
+  double geologyHalfWidthMetres{kDefaultGeologySectionHalfWidthMetres};
   bool operator==(const SiteSection&) const = default;
 };
 

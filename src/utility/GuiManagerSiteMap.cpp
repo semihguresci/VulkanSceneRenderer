@@ -236,6 +236,7 @@ void drawMapPick(const IfcSiteMapPickUi& pick) {
   if (!pick.imageryName.empty()) ImGui::TextWrapped("%s", pick.imageryName.c_str());
   if (pick.imagePixel) ImGui::TextWrapped("Source pixel  col %u, row %u", (*pick.imagePixel)[0], (*pick.imagePixel)[1]);
   if (!pick.featureName.empty()) ImGui::TextWrapped("%s / %s", pick.featureLayer.c_str(), pick.featureName.c_str());
+  if (pick.regionalGeology) ImGui::TextUnformatted("Regional geology context");
   if (!pick.attributes.empty() && ImGui::TreeNodeEx("Attributes", ImGuiTreeNodeFlags_DefaultOpen)) {
     for (const auto& [key, value] : pick.attributes)
       ImGui::TextWrapped("%s  %s", key.c_str(), value.c_str());
@@ -354,6 +355,8 @@ void GuiManager::drawIfcSiteMap(const GuiPanelBounds& workArea) {
     const bool isVector = extension == ".geojson";
     if (isImage || !isVector) ImGui::TextWrapped("Place the matching .pgw world file beside the PNG.");
     if (isVector) {
+      ImGui::Checkbox("Regional geology context", &local.registration.regionalGeology);
+      ImGui::SetItemTooltip("Show surface-geology mapping in the Site Map.");
       auto& color = local.registration.color;
       float rgb[3]{color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f};
       if (ImGui::ColorEdit3("Feature colour", rgb)) {
@@ -366,10 +369,12 @@ void GuiManager::drawIfcSiteMap(const GuiPanelBounds& workArea) {
     if (!matches) ImGui::TextWrapped("Reproject the file into %s before registering it.", frame.horizontalReference.c_str());
     ImGui::BeginDisabled((!isImage && !isVector) || !matches || state.site->layers.size() >= util::kMaxSiteLayers);
     if (ImGui::Button("Add layer")) {
+      auto style = local.registration;
+      style.regionalGeology = isVector && style.regionalGeology;
       queueIfcSourcesRequest({.command = IfcSourcesCommand::AddSiteLayer, .path = local.path,
           .siteLayer = util::SiteLayer{.name = local.name,
               .kind = isImage ? util::SiteLayerKind::Imagery : util::SiteLayerKind::Vector,
-              .horizontalReference = reference, .map = local.registration}});
+              .horizontalReference = reference, .map = std::move(style)}});
     }
     ImGui::EndDisabled();
     ImGui::TreePop();
@@ -408,7 +413,8 @@ void GuiManager::drawIfcSiteMap(const GuiPanelBounds& workArea) {
       const bool expanded = ImGui::TreeNodeEx("Layer", ImGuiTreeNodeFlags_SpanAvailWidth, "%s", title.c_str());
       ImGui::SetItemTooltip("%s", title.c_str());
       if (expanded) {
-        ImGui::TextWrapped("%s", layer.kind == util::SiteLayerKind::Imagery ? "Orthophoto" : "Vector overlay");
+        ImGui::TextWrapped("%s", settings.regionalGeology ? "Regional geology context" :
+            layer.kind == util::SiteLayerKind::Imagery ? "Orthophoto" : "Vector overlay");
         if (!layer.available) ImGui::TextWrapped("Layer unavailable");
         if (!layer.diagnostic.empty()) ImGui::TextWrapped("%s", layer.diagnostic.c_str());
         if (layer.kind == util::SiteLayerKind::Vector) ImGui::TextWrapped("%zu features", layer.featureCount);

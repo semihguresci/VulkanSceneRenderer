@@ -1,0 +1,64 @@
+{
+  "format": "VulkanSceneRendererSiteGeology",
+  "version": 1,
+  "horizontalReference": "EPSG:25832",
+  "verticalReference": "EPSG:5783",
+  "horizontalMetresPerUnit": 1,
+  "elevationMetresPerUnit": 1,
+  "depthMetresPerUnit": 1,
+  "boreholes": [
+    {
+      "id": "BH-01",
+      "collar": [450030, 5409984.75, 34.5],
+      "direction": "vertical",
+      "totalDepth": 5,
+      "source": {
+        "reference": "Synthetic entrance borehole log BH-01",
+        "verticalUncertaintyMetres": 0.05
+      },
+      "intervals": [
+        {"from": 0, "to": 1.25, "lithology": "Made ground"},
+        {"from": 2, "to": 4.5, "lithology": "Weathered sandstone"}
+      ]
+    },
+    {
+      "id": "BH-02",
+      "collar": [450041, 5409983.75, 36.75],
+      "direction": "vertical",
+      "source": {
+        "reference": "Synthetic entrance borehole log BH-02",
+        "verticalUncertaintyMetres": 0.04
+      },
+      "intervals": [
+        {"from": 0, "to": 2.25, "lithology": "Sandy clay"},
+        {"from": 2.25, "to": 5.25, "lithology": "Sandstone"}
+      ]
+    },
+    {
+      "id": "BH-03D",
+      "collar": [450037, 5409984.625, 35.9],
+      "direction": "deviated",
+      "totalDepth": 8,
+      "source": {"reference": "Synthetic deviated borehole log BH-03D"},
+      "intervals": [
+        {"from": 0, "to": 4, "lithology": "Made ground"}
+      ]
+    }
+  ],
+  "surfaces": [
+    {
+      "id": "SURF-01",
+      "name": "Independent sandstone horizon",
+      "source": {
+        "reference": "Synthetic horizon supplied independently of BH-01, BH-02 and BH-03D",
+        "scaleDenominator": 250,
+        "verticalUncertaintyMetres": 0.35
+      },
+      "vertices": [
+        [450024, 5409982, 31.5], [450046, 5409982, 32.6],
+        [450046, 5409987, 32.6], [450024, 5409987, 31.5]
+      ],
+      "triangles": [[0, 1, 2], [0, 2, 3]]
+    }
+  ]
+}
