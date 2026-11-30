@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <compare>
 #include <cstdlib>
@@ -48,6 +49,9 @@ namespace {
 
 using detail::Entity;
 using detail::StepValue;
+
+constexpr size_t kMaxSemanticStepValues = 4'000'000;
+constexpr size_t kMaxSemanticStepEntities = 1'000'000;
 
 struct MeshGroup {
   uint32_t meshId{0};
@@ -200,7 +204,8 @@ makeUnitMetadata(const LengthUnitMetadata &lengthUnit, float importScale) {
 
 class ValueParser {
 public:
-  ValueParser(std::string_view text, std::stop_token stop) : text_(text), stop_(stop) {}
+  ValueParser(std::string_view text, std::stop_token stop, size_t *semanticValueCount = nullptr)
+      : text_(text), stop_(stop), semanticValueCount_(semanticValueCount) {}
 
   StepValue parseArguments() {
     StepValue result{};
@@ -219,6 +224,11 @@ public:
       }
       if (text_[pos_] == ',') {
         ++pos_;
+        if (semanticValueCount_) {
+          skipWhitespace();
+          if (atEnd())
+            throw std::runtime_error("trailing IFC argument separator");
+        }
         continue;
       }
       throw std::runtime_error("unexpected IFC argument token near offset " +
@@ -247,6 +257,8 @@ private:
   }
 
   StepValue parseValue() {
+    if (semanticValueCount_ && ++*semanticValueCount_ > kMaxSemanticStepValues)
+      throw std::runtime_error("IFC metadata exceeds the supported value count");
     checkpoint();
     skipWhitespace();
     if (atEnd()) {
@@ -295,6 +307,11 @@ private:
       }
       if (text_[pos_] == ',') {
         ++pos_;
+        if (semanticValueCount_) {
+          skipWhitespace();
+          if (atEnd() || text_[pos_] == ')')
+            throw std::runtime_error("trailing IFC list separator");
+        }
         continue;
       }
       if (text_[pos_] == ')') {
@@ -401,6 +418,8 @@ private:
       StepValue result{};
       result.kind = StepValue::Kind::Number;
       result.number = number;
+      if (semanticValueCount_)
+        result.text = token;
       return result;
     }
 
@@ -414,6 +433,7 @@ private:
   size_t pos_{0};
   std::stop_token stop_;
   size_t nextCheckpoint_{0};
+  size_t *semanticValueCount_{};
 };
 
 bool isIdentChar(char c) {
@@ -636,6 +656,150 @@ std::unordered_map<uint32_t, Entity> parseEntities(std::string_view text,
 
   return entities;
 }
+
+std::string_view trimStepWhitespace(std::string_view value) {
+  const size_t start = value.find_first_not_of(" \t\r\n\f\v");
+  if (start == std::string_view::npos)
+    return {};
+  return value.substr(start, value.find_last_not_of(" \t\r\n\f\v") - start + 1);
+}
+
+class StepStatementReader {
+public:
+  StepStatementReader(std::string_view text, std::stop_token stop)
+      : text_(text), stop_(stop) {
+    if (text_.starts_with("\xef\xbb\xbf"))
+      pos_ = 3;
+  }
+
+  std::optional<std::string_view> next() {
+    withoutComments_.clear();
+    size_t start = pos_;
+    bool quoted = false;
+    bool commented = false;
+    while (pos_ < text_.size()) {
+      if (pos_ >= checkpoint_) {
+        container::util::checkModelImportCancellation(stop_);
+        checkpoint_ = pos_ + 4096;
+      }
+      const size_t current = pos_++;
+      const char c = text_[current];
+      if (c == '\'') {
+        if (quoted && pos_ < text_.size() && text_[pos_] == '\'')
+          ++pos_;
+        else
+          quoted = !quoted;
+      } else if (!quoted && c == '/' && pos_ < text_.size() && text_[pos_] == '*') {
+        withoutComments_.append(text_.substr(start, current - start));
+        withoutComments_.push_back(' ');
+        const auto end = text_.find("*/", pos_ + 1);
+        if (end == std::string_view::npos)
+          throw std::runtime_error("Unterminated IFC STEP comment");
+        pos_ = start = end + 2;
+        commented = true;
+      } else if (!quoted && c == ';') {
+        const auto tail = text_.substr(start, current - start);
+        if (!commented)
+          return trimStepWhitespace(tail);
+        withoutComments_.append(tail);
+        return trimStepWhitespace(withoutComments_);
+      }
+    }
+    if (quoted || !trimStepWhitespace(text_.substr(start)).empty() ||
+        !trimStepWhitespace(withoutComments_).empty())
+      throw std::runtime_error("Unterminated IFC STEP statement");
+    return std::nullopt;
+  }
+
+private:
+  std::string_view text_;
+  std::stop_token stop_;
+  size_t pos_{};
+  size_t checkpoint_{};
+  std::string withoutComments_;
+};
+
+detail::SemanticStep readSemanticStep(std::string_view text,
+                                      detail::RetainSemanticStepEntity retain,
+                                      std::stop_token stop) {
+  container::util::checkModelImportCancellation(stop);
+  StepStatementReader reader(text, stop);
+  const auto require = [&](std::string_view keyword) {
+    const auto statement = reader.next();
+    if (!statement || upperAscii(std::string(*statement)) != keyword)
+      throw std::runtime_error("Invalid IFC STEP envelope");
+  };
+  require("ISO-10303-21");
+  require("HEADER");
+  detail::SemanticStep result;
+  size_t valueCount = 0;
+  bool closedHeader = false;
+  while (const auto row = reader.next()) {
+    const auto keyword = upperAscii(std::string(row->substr(0, row->find_first_not_of(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789"))));
+    if (keyword == "ENDSEC") {
+      closedHeader = true;
+      break;
+    }
+    if (keyword != "FILE_SCHEMA")
+      continue;
+    const auto args = trimStepWhitespace(row->substr(keyword.size()));
+    if (!result.schema.empty() || args.empty() || args.front() != '(' ||
+        findMatchingParen(args, 0, stop) != args.size() - 1)
+      throw std::runtime_error("Invalid IFC FILE_SCHEMA");
+    const auto list = ValueParser(args.substr(1, args.size() - 2), stop, &valueCount).parseArguments();
+    if (list.list.size() != 1 || list.list.front().kind != StepValue::Kind::List ||
+        list.list.front().list.size() != 1 ||
+        list.list.front().list.front().kind != StepValue::Kind::String)
+      throw std::runtime_error("Invalid IFC FILE_SCHEMA");
+    result.schema = upperAscii(list.list.front().list.front().text);
+    if (result.schema.size() > 64)
+      throw std::runtime_error("Invalid IFC FILE_SCHEMA");
+  }
+  if (!closedHeader || result.schema.empty())
+    throw std::runtime_error("Missing IFC FILE_SCHEMA");
+  require("DATA");
+  std::unordered_set<uint32_t> ids;
+  bool closedData = false;
+  while (const auto row = reader.next()) {
+    container::util::checkModelImportCancellation(stop);
+    if (!row->empty() && row->front() != '#' &&
+        upperAscii(std::string(*row)) == "ENDSEC") {
+      closedData = true;
+      break;
+    }
+    if (row->empty() || row->front() != '#')
+      throw std::runtime_error("Invalid IFC STEP entity statement");
+    uint32_t id = 0;
+    const auto [afterId, error] = std::from_chars(row->data() + 1, row->data() + row->size(), id);
+    if (error != std::errc{} || id == 0)
+      throw std::runtime_error("Invalid IFC STEP entity id");
+    auto assignment = trimStepWhitespace(row->substr(afterId - row->data()));
+    if (assignment.empty() || assignment.front() != '=')
+      throw std::runtime_error("Invalid IFC STEP entity assignment");
+    assignment = trimStepWhitespace(assignment.substr(1));
+    const size_t nameSize = std::ranges::find_if_not(assignment, isIdentChar) - assignment.begin();
+    if (nameSize == 0 || nameSize > 128 || assignment.empty() ||
+        !std::isalpha(static_cast<unsigned char>(assignment.front())))
+      throw std::runtime_error("Invalid IFC STEP entity name");
+    auto type = upperAscii(std::string(assignment.substr(0, nameSize)));
+    const auto args = trimStepWhitespace(assignment.substr(nameSize));
+    if (args.empty() || args.front() != '(' || findMatchingParen(args, 0, stop) != args.size() - 1)
+      throw std::runtime_error("Invalid IFC STEP entity argument list");
+    if (ids.size() == kMaxSemanticStepEntities || !ids.insert(id).second)
+      throw std::runtime_error("IFC STEP contains a duplicate id or exceeds the entity limit");
+    if (retain(result.schema, type))
+      result.entities.emplace(id, Entity{id, std::move(type),
+          ValueParser(args.substr(1, args.size() - 2), stop, &valueCount).parseArguments()});
+  }
+  if (!closedData)
+    throw std::runtime_error("Missing IFC STEP ENDSEC");
+  require("END-ISO-10303-21");
+  if (reader.next())
+    throw std::runtime_error("Unexpected data after IFC STEP terminator");
+  return result;
+}
+
 
 const StepValue *argAt(const Entity &entity, size_t index) {
   if (entity.args.kind != StepValue::Kind::List ||
@@ -8501,6 +8665,12 @@ private:
 };
 
 } // namespace
+
+detail::SemanticStep detail::ReadSemanticStep(std::string_view text,
+                                                   RetainSemanticStepEntity retain,
+                                                   std::stop_token stop) {
+  return readSemanticStep(text, retain, stop);
+}
 
 Model LoadFromStep(std::string_view stepText, float importScale,
                    std::stop_token stop) {

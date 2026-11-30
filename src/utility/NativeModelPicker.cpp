@@ -33,7 +33,7 @@ namespace fs = std::filesystem;
 
 enum class PickerMode {
   OpenModel, SelectFolder, OpenBcfArchive, OpenReviewProject, SaveReviewProject, SaveDiagnosticsReport,
-  OpenInspectionSurvey, SaveInspectionCsv, SaveAssemblyPartsCsv, OpenBimScheduleCsv
+  OpenInspectionSurvey, SaveInspectionCsv, SaveAssemblyPartsCsv, OpenBimScheduleCsv, OpenBimIds
 };
 
 constexpr std::array<std::string_view, 11> modelExtensions{
@@ -93,6 +93,7 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   const bool report = mode == PickerMode::SaveDiagnosticsReport;
   const bool assemblyParts = mode == PickerMode::SaveAssemblyPartsCsv;
   const bool schedule = mode == PickerMode::OpenBimScheduleCsv;
+  const bool ids = mode == PickerMode::OpenBimIds;
   const bool saveCsv = assemblyParts || mode == PickerMode::SaveInspectionCsv;
   const bool csv = schedule || saveCsv;
   const bool survey = mode == PickerMode::OpenInspectionSurvey;
@@ -114,6 +115,7 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   checkPickerResult(dialog->SetOptions(options), "Configure file picker options");
   const auto title = folder ? L"Choose a model folder" : bcf ? L"Open BCF review archive" :
       report ? L"Save Renderer Diagnostics" : schedule ? L"Open Construction Schedule" :
+      ids ? L"Open IFC Information Requirements" :
       assemblyParts ? L"Export Assembly Parts" : saveCsv ? L"Export Inspection Results" :
       survey ? L"Open Registered Survey Observation" : saving ? L"Save Project As" :
       project ? L"Open Project" : L"Open model";
@@ -121,10 +123,11 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
                     "Set the file picker title");
   if (!folder) {
     const auto pattern = report ? std::string("*.txt") : csv ? std::string("*.csv") :
-        survey ? std::string("*.json") : bcf ? std::string("*.bcfzip;*.bcf") :
+        survey ? std::string("*.json") : ids ? std::string("*.ids") : bcf ? std::string("*.bcfzip;*.bcf") :
         project ? std::string("*") + kReviewProjectExtension : modelFilter(';');
     const std::wstring widePattern(pattern.begin(), pattern.end());
     const COMDLG_FILTERSPEC filter{report ? L"Text documents" : csv ? L"CSV tables" : survey ? L"JSON observations" :
+                                  ids ? L"buildingSMART IDS" :
                                   bcf ? L"BCF archives" : project ? L"Review projects" : L"Scene models",
                                   widePattern.c_str()};
     checkPickerResult(dialog->SetFileTypes(1, &filter), "Set file picker filter");
@@ -187,6 +190,7 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   const bool report = mode == PickerMode::SaveDiagnosticsReport;
   const bool assemblyParts = mode == PickerMode::SaveAssemblyPartsCsv;
   const bool schedule = mode == PickerMode::OpenBimScheduleCsv;
+  const bool ids = mode == PickerMode::OpenBimIds;
   const bool saveCsv = assemblyParts || mode == PickerMode::SaveInspectionCsv;
   const bool csv = schedule || saveCsv;
   const bool survey = mode == PickerMode::OpenInspectionSurvey;
@@ -194,13 +198,15 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   const bool project = mode == PickerMode::SaveReviewProject || mode == PickerMode::OpenReviewProject;
   std::string title = folder ? "--title=Choose a model folder" : bcf ? "--title=Open BCF review archive" :
       report ? "--title=Save Renderer Diagnostics" : assemblyParts ? "--title=Export Assembly Parts" :
-      schedule ? "--title=Open Construction Schedule" : saveCsv ? "--title=Export Inspection Results" :
+      schedule ? "--title=Open Construction Schedule" : ids ? "--title=Open IFC Information Requirements" :
+      saveCsv ? "--title=Export Inspection Results" :
       survey ? "--title=Open Registered Survey Observation" : saving ? "--title=Save Project As" :
       project ? "--title=Open Project" : "--title=Open model";
   std::string option = folder ? "--directory"
       : report ? "--file-filter=Text documents | *.txt"
       : csv ? "--file-filter=CSV tables | *.csv"
       : survey ? "--file-filter=JSON observations | *.json"
+      : ids ? "--file-filter=buildingSMART IDS | *.ids"
       : bcf ? "--file-filter=BCF archives | *.bcfzip *.bcf"
       : project ? std::string("--file-filter=Review projects | *") + kReviewProjectExtension
             : "--file-filter=Scene models | " + modelFilter(' ');
@@ -365,6 +371,10 @@ std::optional<fs::path> PickNativeAssemblyPartsCsvPath(GLFWwindow* owner) {
 
 std::optional<fs::path> PickNativeBimScheduleCsvPath(GLFWwindow* owner) {
   return pickDialog(owner, PickerMode::OpenBimScheduleCsv);
+}
+
+std::optional<fs::path> PickNativeBimIdsPath(GLFWwindow* owner) {
+  return pickDialog(owner, PickerMode::OpenBimIds);
 }
 
 ModelFolderIndex IndexModelFolder(const fs::path& folder, std::stop_token stop, std::size_t maxFiles) {

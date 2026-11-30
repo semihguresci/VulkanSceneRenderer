@@ -1507,6 +1507,12 @@ private:
   void drawBimRevisionComparison(const container::ui::GuiPanelBounds&, const glm::dmat4&);
   [[nodiscard]] std::shared_ptr<const std::vector<uint8_t>> bimRevisionVisibility(
       std::shared_ptr<const std::vector<uint8_t>> inherited, uint64_t revision) const;
+  struct BimIdsReview;
+  std::shared_ptr<BimIdsReview> bimIdsReview_;
+  void pollBimIdsValidation();
+  void stopBimIdsValidation();
+  void processBimIdsValidationUi();
+  void publishBimIdsValidationUi();
   void focusBimObject(uint32_t objectIndex);
   void presentSceneControls();
   void selectMeshNodeAtCursor(double cursorX, double cursorY);

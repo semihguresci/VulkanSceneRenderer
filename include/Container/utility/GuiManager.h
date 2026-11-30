@@ -791,6 +791,30 @@ struct BimRevisionCompareUiState {
   bool isolated{};
 };
 
+enum class BimIdsUiFindingStatus { Passed, Failed, NotApplicable, Unsupported, Invalid };
+
+struct BimIdsValidationUiRow {
+  BimIdsUiFindingStatus status{BimIdsUiFindingStatus::Invalid};
+  std::string specificationName, specificationId, requirementId, facet, expected, observed, reason;
+  std::string elementName, elementIdentity;
+  bool canFrame{}, canExportBcf{};
+};
+
+struct BimIdsValidationUiState {
+  bool canRun{}, running{}, reportReady{};
+  std::string modelPath, idsPath, outcome, diagnostic;
+  bool diagnosticIsError{};
+  std::vector<BimIdsValidationUiRow> findings;
+  std::optional<size_t> selectedFinding;
+};
+
+struct BimIdsValidationUiRequests {
+  std::optional<std::string> loadIdsPath;
+  bool run{}, cancel{}, clear{};
+  std::optional<size_t> selectFinding, frameFinding;
+  std::optional<std::string> exportJsonPath, exportBcfPath;
+};
+
 enum class BimFloorPlanElevationMode : uint32_t {
   ProjectedGround = 0,
   SourceElevation = 1,
@@ -1702,6 +1726,8 @@ public:
   [[nodiscard]] BimConstructionScheduleUiRequests consumeBimConstructionScheduleUiRequests();
   void setBimRevisionCompareUiState(BimRevisionCompareUiState state);
   [[nodiscard]] BimRevisionCompareUiRequests consumeBimRevisionCompareUiRequests();
+  void setBimIdsValidationUiState(BimIdsValidationUiState state);
+  [[nodiscard]] BimIdsValidationUiRequests consumeBimIdsValidationUiRequests();
   void drawBimRevisionCompareOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection,
                                      std::span<const std::array<glm::dvec3, 2>> before,
                                      std::span<const std::array<glm::dvec3, 2>> after) const;
@@ -2077,6 +2103,7 @@ private:
   void drawRendererTelemetryWindow(const GuiPanelBounds &workArea);
   void drawBimConstructionSchedule();
   void drawBimRevisionComparePanel();
+  void drawBimIdsValidationPanel();
   [[nodiscard]] std::pair<std::string_view, std::string_view> rendererDiagnosticsCurrentDisplay() const;
   void drawRendererDiagnosticsReportMenu();
   void drawRendererDiagnosticsSaveDialog();
@@ -2531,6 +2558,14 @@ private:
   std::string bimRevisionPropertySet_;
   std::string bimRevisionExportPath_{"bim-revision-comparison.json"};
   std::string bimRevisionPickerError_;
+  BimIdsValidationUiState bimIdsValidationUiState_;
+  BimIdsValidationUiRequests bimIdsValidationUiRequests_;
+  std::string bimIdsPathInput_, bimIdsPickerError_, bimIdsFindingsSearch_;
+  std::string bimIdsJsonPath_{"ids-validation.json"};
+  std::string bimIdsBcfPath_{"ids-finding.bcfv"};
+  int bimIdsStatusFilter_{};
+  bool bimIdsMatchesDirty_{true};
+  std::vector<size_t> bimIdsMatches_;
   SceneHierarchyParentCandidateCacheState sceneHierarchyParentCandidateCache_{};
   SceneHierarchyCache sceneHierarchyCache_{};
   SceneHierarchyRowPopupState sceneHierarchyRowPopup_{};

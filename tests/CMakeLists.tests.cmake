@@ -3138,6 +3138,19 @@ target_sources(bim_revision_snapshot_tests PRIVATE
 target_compile_definitions(bim_revision_snapshot_tests PRIVATE CONTAINER_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 set_tests_properties(bim_revision_snapshot_tests PROPERTIES LABELS "cpu;bim")
 
+add_custom_test(bim_ids_validation_tests
+    ${TESTS_DIR}/utility/bim_ids_validation_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_bim_ids
+)
+set_tests_properties(bim_ids_validation_tests PROPERTIES LABELS "cpu;bim")
+
+if(Python3_Interpreter_FOUND)
+    add_test(NAME bim_ids_cli_regression
+        COMMAND "${Python3_EXECUTABLE}" "${TESTS_DIR}/validation/bim_ids_cli_regression.py"
+            --exe "$<TARGET_FILE:BimIdsValidator>")
+    set_tests_properties(bim_ids_cli_regression PROPERTIES LABELS "cpu;bim")
+endif()
+
 add_custom_test(bim_inspection_cache_tests
     ${TEST_RENDERER_BIM_DIR}/bim_inspection_cache_tests.cpp  ""  ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_renderer

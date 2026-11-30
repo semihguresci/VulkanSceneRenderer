@@ -2518,6 +2518,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   processPendingGuiModelLoadRequest();
   refreshConstructionSchedule();
   pollBimRevisionComparison();
+  pollBimIdsValidation();
   refreshBimTwinBinding();
   processShaderReload(subs_.guiManager && subs_.guiManager->consumeShaderReloadRequest());
   if (subs_.guiManager && subs_.environmentManager) {
@@ -8529,6 +8530,7 @@ void RendererFrontend::drawModelLoadProgressFrame() {
 void RendererFrontend::shutdown() {
   finishReviewRecovery(false);
   stopBimRevisionComparison();
+  stopBimIdsValidation();
   preparedNativePath_ = {};
   preparedInlinePath_ = {};
   bimSunHours_.stop.request_stop();
@@ -11942,6 +11944,7 @@ void RendererFrontend::presentSceneControls() {
 
   processBimClashUi();
   processBimRevisionComparisonUi();
+  processBimIdsValidationUi();
   processBimSunHoursUi();
   processRenderSetupUi();
   if (auto elevationRequest =
