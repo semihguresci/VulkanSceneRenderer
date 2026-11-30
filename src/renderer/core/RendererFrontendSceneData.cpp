@@ -32,6 +32,7 @@
 #include <format>
 #include <glm/matrix.hpp>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <utility>
 #include <nlohmann/json.hpp>
@@ -56,18 +57,19 @@ struct SceneDataPushConstants {
 static_assert(offsetof(SceneDataPushConstants, width) == 64);
 static_assert(offsetof(SceneDataPushConstants, height) == 68);
 
+glm::dvec3 rendererFromRep103(glm::dvec3 axis) {
+  return {-axis.y, axis.z, -axis.x};
+}
+
 geometry::gltf::AnimatedCameraState sensorRenderCamera(
     const robotics::SensorCameraSettings& settings, const robotics::SensorCameraFrame& frame,
     double metersPerRendererUnit) {
   // Undo the REP-103 axes. Convert the camera origin to renderer units while
   // keeping a rigid basis for both the editor and sensor file export.
-  const auto rendererBasis = [](glm::dvec3 axis) {
-    return glm::dvec3{-axis.y, axis.z, -axis.x};
-  };
   glm::dmat4 rendererFromCamera(1.0);
   for (int axis = 0; axis < 3; ++axis)
-    rendererFromCamera[axis] = glm::dvec4(rendererBasis(frame.worldFromCamera[axis]), 0.0);
-  rendererFromCamera[3] = glm::dvec4(rendererBasis(frame.worldFromCamera[3]) / metersPerRendererUnit, 1.0);
+    rendererFromCamera[axis] = glm::dvec4(rendererFromRep103(frame.worldFromCamera[axis]), 0.0);
+  rendererFromCamera[3] = glm::dvec4(rendererFromRep103(frame.worldFromCamera[3]) / metersPerRendererUnit, 1.0);
 
   geometry::gltf::AnimatedCameraState camera;
   camera.view = glm::mat4(glm::inverse(rendererFromCamera));
@@ -92,6 +94,91 @@ geometry::gltf::AnimatedCameraState sensorRenderCamera(
 
 bool sameCameraExtent(VkExtent2D a, VkExtent2D b) {
   return a.width == b.width && a.height == b.height;
+}
+
+bool fitsRendererTransform(const glm::dmat4& matrix) {
+  for (glm::length_t col = 0; col < 4; ++col)
+    for (glm::length_t row = 0; row < 4; ++row)
+      if (!std::isfinite(matrix[col][row]) || std::abs(matrix[col][row]) > std::numeric_limits<float>::max())
+        return false;
+  return true;
+}
+
+std::vector<container::scene::SceneNodeLocalPose> planGltfSensorObjectPoses(
+    const container::scene::SceneGraph& graph, uint32_t root,
+    const robotics::GltfSensorObjectPoses& poses) {
+  constexpr uint32_t missing = container::scene::SceneGraph::kInvalidNode;
+  std::map<uint32_t, uint32_t> authoredTargets;
+  for (const auto& pose : poses.targets)
+    if (pose.nodeIndex) authoredTargets.emplace(*pose.nodeIndex, missing);
+  if (!authoredTargets.empty()) {
+    for (uint32_t id = 0; id < graph.nodeCount(); ++id) {
+      const auto& node = *graph.getNode(id);
+      if (node.sourceNodeIndex < 0) continue;
+      const auto found = authoredTargets.find(static_cast<uint32_t>(node.sourceNodeIndex));
+      if (found == authoredTargets.end() || !graph.isNodeEffectivelyVisible(id)) continue;
+      if (found->second != missing)
+        throw std::invalid_argument(std::format("Ambiguous glTF sensor pose target node {}", found->first));
+      found->second = id;
+    }
+    for (const auto& [source, id] : authoredTargets)
+      if (id == missing)
+        throw std::invalid_argument(std::format("glTF sensor pose target node {} is absent or hidden in the active scene", source));
+  }
+  if (!graph.getNode(root) || graph.isNodeRetired(root))
+    throw std::invalid_argument("glTF sensor pose requires a live assembly root");
+
+  std::vector<bool> selected(graph.nodeCount());
+  std::vector<uint32_t> targets;
+  targets.reserve(poses.targets.size());
+  for (const auto& pose : poses.targets) {
+    const auto id = pose.nodeIndex ? authoredTargets.at(*pose.nodeIndex) : root;
+    if (selected[id]) throw std::invalid_argument("Repeated glTF sensor pose target");
+    selected[id] = true;
+    targets.push_back(id);
+  }
+  for (const auto id : targets)
+    for (auto parent = graph.getNode(id)->parent; parent != missing; parent = graph.getNode(parent)->parent)
+      if (selected[parent]) throw std::invalid_argument("glTF sensor pose targets must not overlap in the scene hierarchy");
+
+  const glm::dmat3 basis(rendererFromRep103({1., 0., 0.}), rendererFromRep103({0., 1., 0.}),
+                        rendererFromRep103({0., 0., 1.}));
+  std::vector<container::scene::SceneNodeLocalPose> updates;
+  updates.reserve(targets.size());
+  for (size_t index = 0; index < targets.size(); ++index) {
+    const auto id = targets[index];
+    const auto& node = *graph.getNode(id);
+    const auto& pose = poses.targets[index].perturbation;
+    const auto translation = rendererFromRep103(pose.position);
+    const auto rotation = basis * glm::mat3_cast(pose.rotation) * glm::transpose(basis);
+    if (translation == glm::dvec3(0.) && rotation == glm::dmat3(1.)) continue;
+
+    // Rotating about the target's original world origin changes its linear
+    // columns without rotating that origin. Then add the world translation.
+    const glm::dmat4 world(node.worldTransform);
+    glm::dmat4 posedWorld(rotation * glm::dmat3(world));
+    posedWorld[3] = world[3] + glm::dvec4(translation, 0.0);
+    const auto* parent = graph.getNode(node.parent);
+    const glm::dmat4 parentWorld = parent ? glm::dmat4(parent->worldTransform) : glm::dmat4(1.0);
+    if (glm::determinant(glm::dmat3(parentWorld)) == 0.0)
+      throw std::invalid_argument("glTF sensor pose target has a singular parent transform");
+    const glm::dmat4 local = glm::inverse(parentWorld) * posedWorld;
+    if (!fitsRendererTransform(local))
+      throw std::invalid_argument("glTF sensor pose exceeds renderer transform precision");
+    updates.push_back({id, glm::mat4(local)});
+
+    // Validate the actual float world transforms before changing the live graph.
+    std::vector<std::pair<uint32_t, glm::mat4>> pending{{id, glm::mat4(parentWorld) * updates.back().localTransform}};
+    while (!pending.empty()) {
+      const auto [child, childWorld] = pending.back();
+      pending.pop_back();
+      if (!fitsRendererTransform(glm::dmat4(childWorld)))
+        throw std::invalid_argument("glTF sensor pose would produce a non-finite world transform");
+      for (const auto descendant : graph.getNode(child)->children)
+        pending.emplace_back(descendant, childWorld * graph.getNode(descendant)->localTransform);
+    }
+  }
+  return updates;
 }
 
 }  // namespace
@@ -378,6 +465,18 @@ void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& dir
     const auto& inventory = cameraGltfSource();
     robotics::validateGltfSensorLabelsSource(*gltfLabels, inventory, scene.importScale(),
                                             static_cast<uint32_t>(scene.selectedScene()));
+    if (const auto& poses = svc_.config.sensorGltfObjectPoses) {
+      const auto updates = planGltfSensorObjectPoses(sceneGraph_, sceneState_.rootNode, *poses);
+      if (gltfAnimationGraphIdentity_ != sceneGraph_.identity()) resetGltfAnimation();
+      pauseGltfInteractivity();
+      if (!updates.empty()) {
+        for (const auto& update : updates)
+          sceneGraph_.setLocalTransform(update.node, update.localTransform);
+        sceneGraph_.updateWorldTransforms();
+        publishSceneEdit();
+        updateGltfDeformation();
+      }
+    }
     if (scene.gaussianSplatAsset())
       throw std::runtime_error("A glTF camera dataset requires opaque and alpha-mask triangle surfaces");
     if (!controller.transparentDrawCommands().empty())
@@ -690,6 +789,7 @@ void RendererFrontend::finishSensorCameraCapture() {
       {"surfacePolicy", "opaque-and-alpha-mask"}};
   if (gltfLabels) {
     manifest["sourceKind"] = "gltf";
+    manifest["build"] = rendererBuildMetadata();
     const auto variant = subs_.sceneManager->selectedMaterialVariant();
     manifest["materialVariantIndex"] = variant ? nlohmann::json(*variant) : nlohmann::json(nullptr);
     manifest["pixelOrigin"] = "top-left";
