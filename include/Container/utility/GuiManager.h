@@ -52,6 +52,7 @@
 #include "Container/renderer/lighting/EditableLight.h"
 #include "Container/renderer/temporal/TemporalState.h"
 #include "Container/renderer/temporal/UpscaleMode.h"
+#include "Container/utility/BimConstructionSchedule.h"
 #include "Container/utility/BimElementSearchCache.h"
 #include "Container/utility/BimRelationshipBrowserCache.h"
 #include "Container/utility/ContentFingerprint.h"
@@ -731,6 +732,30 @@ struct BimPhaseTimelineUiState {
   bool showNew{true};
   bool showDemolished{false};
   bool ghostFuture{false};
+};
+
+struct BimConstructionScheduleUiRow {
+  std::string taskId, action, dates, mapping;
+  util::BimScheduleTaskState plannedState{util::BimScheduleTaskState::Unknown};
+  util::BimScheduleTaskState actualState{util::BimScheduleTaskState::Unknown};
+  std::vector<uint32_t> targets;
+};
+
+struct BimConstructionScheduleUiState {
+  std::string sourcePath, diagnostic;
+  bool diagnosticIsError{}, enabled{}, canEnable{};
+  util::BimScheduleTrack track{util::BimScheduleTrack::Planned};
+  std::optional<int32_t> firstDate, lastDate, activeDate;
+  std::vector<BimConstructionScheduleUiRow> rows;
+};
+
+struct BimConstructionScheduleUiRequests {
+  std::optional<std::string> importPath;
+  bool clear{};
+  std::optional<bool> enabled;
+  std::optional<util::BimScheduleTrack> track;
+  std::optional<int32_t> activeDate;
+  std::optional<uint32_t> selectObjectIndex;
 };
 
 enum class BimFloorPlanElevationMode : uint32_t {
@@ -1638,6 +1663,8 @@ public:
   bimPhaseTimelineUiState() const {
     return bimPhaseTimelineUiState_;
   }
+  void setBimConstructionScheduleUiState(BimConstructionScheduleUiState state);
+  [[nodiscard]] BimConstructionScheduleUiRequests consumeBimConstructionScheduleUiRequests();
   [[nodiscard]] const BimFloorPlanOverlayState &
   bimFloorPlanOverlayState() const {
     return bimFloorPlanOverlayState_;
@@ -2000,6 +2027,7 @@ private:
   void openRendererDiagnostics(std::optional<RendererDiagnosticsTab> tab = std::nullopt);
   void openRendererDiagnosticsWarnings();
   void drawRendererTelemetryWindow(const GuiPanelBounds &workArea, bool floatPanel);
+  void drawBimConstructionSchedule();
   [[nodiscard]] std::pair<std::string_view, std::string_view> rendererDiagnosticsCurrentDisplay() const;
   void drawRendererDiagnosticsReportMenu();
   void drawRendererDiagnosticsSaveDialog();
@@ -2375,6 +2403,10 @@ private:
   std::vector<RenderPassToggle> renderPassToggles_;
   BimFilterState bimFilterState_{};
   BimPhaseTimelineUiState bimPhaseTimelineUiState_{};
+  BimConstructionScheduleUiState bimConstructionScheduleUiState_;
+  BimConstructionScheduleUiRequests bimConstructionScheduleUiRequests_;
+  std::string bimConstructionScheduleImportPath_, bimConstructionSchedulePickerError_;
+  std::string selectedBimConstructionScheduleTask_;
   bool clearBcfVisibilityRequested_{false};
   BimFloorPlanOverlayState bimFloorPlanOverlayState_{};
   container::renderer::BimServiceRouteOverlaySettings bimServiceRouteOverlaySettings_{};

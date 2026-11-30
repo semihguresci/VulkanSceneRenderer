@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Container/utility/BimConstructionSchedule.h"
 #include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/InspectionCharacteristics.h"
 
@@ -214,6 +215,9 @@ struct ReviewProject {
   std::vector<InspectionCharacteristic> inspectionChecks;
   std::vector<ReviewExplosionView> explosionViews;
   std::vector<ReviewAssemblyParts> assemblyParts;
+  // Playback settings describe the captured IFC revision. A relink can
+  // preserve this record while the editor suspends it for the new revision.
+  std::optional<BimConstructionSchedule> constructionSchedule;
 };
 
 enum class ReviewProjectSourceStatus { Identical, Missing, Changed, Unreadable };

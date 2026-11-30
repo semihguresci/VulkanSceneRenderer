@@ -1,0 +1,6 @@
+task_id,action,planned_start,planned_finish,actual_start,actual_finish,bindings
+Install shell,install,2026-01-02,2026-01-08,2026-01-03,2026-01-12,1AAAAAAAAAAAAAAAAAAAAA
+Remove shell,remove,2026-01-06,2026-01-11,2026-01-10,2026-01-15,1AAAAAAAAAAAAAAAAAAAAA
+Temporary access,temporary,2026-01-04,2026-01-10,2026-01-05,2026-01-12,2AAAAAAAAAAAAAAAAAAAAA
+Fitout awaiting finish,install,2026-01-08,2026-01-12,2026-01-09,,0AAAAAAAAAAAAAAAAAAAAA
+Unmapped task,temporary,2026-01-09,2026-01-11,2026-01-09,2026-01-11,3ZZZZZZZZZZZZZZZZZZZZZ

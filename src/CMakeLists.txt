@@ -19,6 +19,7 @@ target_link_libraries(VulkanSceneRenderer_render_setup PUBLIC VulkanSceneRendere
     PRIVATE nlohmann_json::nlohmann_json)
 
 add_library(VulkanSceneRenderer_review_project
+    utility/BimConstructionSchedule.cpp
     utility/InspectionCharacteristics.cpp
     utility/ReviewProject.cpp
     utility/ReviewProjectRecovery.cpp)
@@ -112,6 +113,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererMsaa.cpp
     renderer/core/RendererFrontend.cpp
     renderer/core/RendererFrontendReviewProject.cpp
+    renderer/core/RendererFrontendConstructionSchedule.cpp
     renderer/core/RendererFrontendExplodedAssembly.cpp
     renderer/core/RendererFrontendAssemblyParts.cpp
     renderer/core/RendererFrontendReviewRecovery.cpp

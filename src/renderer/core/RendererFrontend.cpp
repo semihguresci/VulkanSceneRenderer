@@ -2516,6 +2516,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   // Commit outside the ImGui frame and before acquiring a swapchain image:
   // cooperative loading frames must own their acquire/submit/present cycle.
   processPendingGuiModelLoadRequest();
+  refreshConstructionSchedule();
   refreshBimTwinBinding();
   processShaderReload(subs_.guiManager && subs_.guiManager->consumeShaderReloadRequest());
   if (subs_.guiManager && subs_.environmentManager) {
@@ -7091,6 +7092,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
           bimFilter.phaseTimelineShowDemolished &&
       hoverPickCache_.bimPhaseTimelineGhostFuture ==
           bimFilter.phaseTimelineGhostFuture &&
+      hoverPickCache_.bimComponentVisibility == bimFilter.componentVisibility &&
       hoverPickCache_.bimFireRatingFilterEnabled ==
           bimFilter.fireRatingFilterEnabled &&
       hoverPickCache_.bimFilterFireRating == bimFilter.fireRating &&
@@ -7147,6 +7149,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
       .bimPhaseTimelineShowDemolished =
           bimFilter.phaseTimelineShowDemolished,
       .bimPhaseTimelineGhostFuture = bimFilter.phaseTimelineGhostFuture,
+      .bimComponentVisibility = bimFilter.componentVisibility,
       .bimFireRatingFilterEnabled = bimFilter.fireRatingFilterEnabled,
       .bimFilterFireRating = bimFilter.fireRating,
       .bimLoadBearingFilterEnabled = bimFilter.loadBearingFilterEnabled,
@@ -10194,6 +10197,7 @@ void RendererFrontend::markDepthVisibilityFrameComplete(uint32_t imageIndex,
       bimFilter.phaseTimelineShowDemolished;
   frame.bimPhaseTimelineGhostFuture =
       bimFilter.phaseTimelineGhostFuture;
+  frame.bimComponentVisibility = bimFilter.componentVisibility;
   frame.bimFireRatingFilterEnabled =
       bimFilter.fireRatingFilterEnabled;
   frame.bimFilterFireRating = bimFilter.fireRating;
@@ -10339,6 +10343,7 @@ bool RendererFrontend::depthVisibilityFrameMatchesCurrentState() const {
           currentBimFilter.phaseTimelineShowDemolished ||
       frame->bimPhaseTimelineGhostFuture !=
           currentBimFilter.phaseTimelineGhostFuture ||
+      frame->bimComponentVisibility != currentBimFilter.componentVisibility ||
       frame->bimFireRatingFilterEnabled !=
           currentBimFilter.fireRatingFilterEnabled ||
       frame->bimFilterFireRating != currentBimFilter.fireRating ||
@@ -10376,10 +10381,15 @@ bool RendererFrontend::depthVisibilityFrameMatchesCurrentState() const {
   return frame->bimObjectDataRevision == bimRevision;
 }
 
-BimDrawFilter RendererFrontend::currentBimDrawFilter() const {
+BimDrawFilter RendererFrontend::currentBimDrawFilter(bool includeConstructionSchedule) const {
   BimDrawFilter filter{};
-  if (subs_.bimManager && bimViewpointVisibilityRevision_ == subs_.bimManager->metadataRevision())
-    filter.componentVisibility = bimViewpointVisibilityMask_;
+  if (subs_.bimManager) {
+    const auto revision = subs_.bimManager->metadataRevision();
+    if (bimViewpointVisibilityRevision_ == revision) filter.componentVisibility = bimViewpointVisibilityMask_;
+    if (includeConstructionSchedule && constructionSchedule_.sourceAvailable && constructionSchedule_.metadataRevision == revision &&
+        constructionSchedule_.combinedMask)
+      filter.componentVisibility = constructionSchedule_.combinedMask;
+  }
   filter.storey = effectiveBimStoreyFilter();
   filter.storeyFilterEnabled = !filter.storey.empty();
   if (captureBimHiddenObject_) {
@@ -10444,6 +10454,7 @@ void RendererFrontend::setBimViewpointVisibility(
   if (!visibility || !subs_.bimManager || !subs_.bimManager->hasScene() ||
       (visibility->defaultVisibility && visibility->exceptions.empty())) {
     if (previousOverride) ++bimViewpointVisibilityGeneration_;
+    composeConstructionScheduleVisibility();
     return;
   }
   auto &bim = *subs_.bimManager;
@@ -10466,6 +10477,7 @@ void RendererFrontend::setBimViewpointVisibility(
   bimViewpointVisibilityMask_ = std::move(mask);
   bimViewpointVisibilityRevision_ = bim.metadataRevision();
   ++bimViewpointVisibilityGeneration_;
+  composeConstructionScheduleVisibility();
 }
 
 bool RendererFrontend::bimObjectVisibleByLayer(uint32_t objectIndex) const {
@@ -10493,7 +10505,7 @@ bool RendererFrontend::bimObjectVisibleByLayer(uint32_t objectIndex) const {
 }
 
 container::ui::ViewpointSnapshotState
-RendererFrontend::currentViewpointSnapshot() const {
+RendererFrontend::currentViewpointSnapshot(bool includeConstructionSchedule) const {
   container::ui::ViewpointSnapshotState snapshot{};
   if (subs_.cameraController) {
     snapshot.camera = subs_.cameraController->cameraTransformControls();
@@ -10552,7 +10564,7 @@ RendererFrontend::currentViewpointSnapshot() const {
     if (bimViewpointVisibility_ && bimViewpointVisibilityRevision_ == bim.metadataRevision())
       presentation.componentVisibility = *bimViewpointVisibility_;
 
-    const auto filter = currentBimDrawFilter();
+    const auto filter = currentBimDrawFilter(includeConstructionSchedule);
     if (filter.active() || !presentation.layers.pointCloudVisible || !presentation.layers.curvesVisible) {
       // A BCF component describes the product. When a product has multiple
       // render occurrences, it is visible if any occurrence is visible.
@@ -11539,12 +11551,7 @@ void RendererFrontend::presentSceneControls() {
       selectBimObject(objectIndex);
     };
     bimInspection.focusObject = [this](uint32_t objectIndex) {
-      selectBimObject(objectIndex);
-      if (selectedBimObjectIndex_ != objectIndex || !subs_.cameraController)
-        return;
-      syncCameraSelectionPivotOverride();
-      subs_.cameraController->frameNodeOrScene(
-          container::scene::SceneGraph::kInvalidNode);
+      focusBimObject(objectIndex);
     };
     bimInspection.modelPath = subs_.bimManager->modelPath();
     bimInspection.modelSourceFingerprints = subs_.bimManager->modelSourceFingerprints();
@@ -13284,6 +13291,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
         combine(filter.selectedObjectIndex);
       combine(filter.drawBudgetEnabled ? filter.drawBudgetMaxObjects : 0u);
       combine(bimViewpointVisibilityGeneration_);
+      combine(constructionSchedule_.visibilityGeneration);
       if (subs_.guiManager) {
         const auto &layers = subs_.guiManager->bimLayerVisibilityState();
         combine(layers.pointCloudVisible);

@@ -35,6 +35,7 @@ constexpr uint32_t kThicknessVersion = 5;
 constexpr uint32_t kInspectionVersion = 6;
 constexpr uint32_t kExplosionVersion = 7;
 constexpr uint32_t kAssemblyPartsVersion = 8;
+constexpr uint32_t kConstructionScheduleVersion = 9;
 constexpr size_t kMaxProjectBytes = 32 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxSources = 1024;
@@ -57,6 +58,8 @@ constexpr std::array kSnapKinds{"hitPoint"sv, "vertex"sv, "edge"sv, "edgeMidpoin
 constexpr std::array kMeasurementPlanes{"asDrawn"sv, "xy"sv, "xz"sv, "yz"sv};
 constexpr std::array kCircleModes{"rimPoints"sv, "closedBoundary"sv};
 constexpr std::array kThicknessModes{"inwardNormal"sv, "explicitWorld"sv};
+constexpr std::array kBimScheduleTracks{"planned"sv, "actual"sv};
+constexpr std::array kBimScheduleActions{"install"sv, "remove"sv, "temporary"sv};
 constexpr std::array kInspectionUnits{"m"sv, "cm"sv, "mm"sv, "m^2"sv, "cm^2"sv, "mm^2"sv,
                                      "m^3"sv, "cm^3"sv, "mm^3"sv, "deg"sv, "rad"sv};
 constexpr std::array kInspectionCanonicalUnits{"m"sv, "m"sv, "m"sv, "m^2"sv, "m^2"sv, "m^2"sv,
@@ -164,9 +167,10 @@ std::string_view EnumName(Enum value, const std::array<std::string_view, Size> &
 }
 
 template <typename Enum, size_t Size>
-Enum ReadEnum(const Json &value, const std::array<std::string_view, Size> &names) {
+Enum ReadEnum(const Json &value, const std::array<std::string_view, Size> &names,
+              std::string_view error = "unknown measurement kind, status, or unit") {
   const auto entry = std::ranges::find(names, value.get_ref<const std::string &>());
-  if (entry == names.end()) Invalid("unknown measurement kind, status, or unit");
+  if (entry == names.end()) Invalid(error);
   return static_cast<Enum>(entry - names.begin());
 }
 
@@ -326,6 +330,75 @@ Json WriteAssemblyParts(const ReviewAssemblyParts &scope) {
   return {{"sourceKey", scope.sourceKey}, {"revision", WriteFingerprint(scope.revision)},
           {"scene", scope.scene}, {"calloutsVisible", scope.calloutsVisible},
           {"mappings", std::move(mappings)}, {"itemNumbers", std::move(items)}};
+}
+
+int32_t ReadConstructionScheduleDate(const Json &value) {
+  try {
+    return ParseBimScheduleDate(value.get_ref<const std::string &>());
+  } catch (const std::runtime_error &error) {
+    Invalid(error.what());
+  }
+}
+
+std::optional<int32_t> ReadOptionalConstructionScheduleDate(const Json &value) {
+  if (value.is_null()) return std::nullopt;
+  return ReadConstructionScheduleDate(value);
+}
+
+BimConstructionSchedule ReadConstructionSchedule(const Json &value) {
+  Fields(value, 6, "construction schedule");
+  BimConstructionSchedule schedule{
+      .sourceKey = value.at("sourceKey").get<std::string>(),
+      .sourceRevision = ReadFingerprint(value.at("sourceRevision")),
+      .date = ReadConstructionScheduleDate(value.at("date")),
+      .track = ReadEnum<BimScheduleTrack>(value.at("track"), kBimScheduleTracks, "unknown construction schedule track"),
+      .enabled = value.at("enabled").get<bool>()};
+  const auto &tasks = value.at("tasks");
+  if (!tasks.is_array() || tasks.size() > kMaxBimScheduleTasks)
+    Invalid("too many construction schedule tasks");
+  schedule.tasks.reserve(tasks.size());
+  size_t remainingBindings = kMaxBimScheduleBindings;
+  for (const auto &row : tasks) {
+    Fields(row, 7, "construction schedule task");
+    BimScheduleTask task{
+        .id = row.at("id").get<std::string>(),
+        .action = ReadEnum<BimTaskAction>(row.at("action"), kBimScheduleActions, "unknown construction schedule task action"),
+        .plannedStart = ReadConstructionScheduleDate(row.at("plannedStart")),
+        .plannedFinish = ReadConstructionScheduleDate(row.at("plannedFinish")),
+        .actualStart = ReadOptionalConstructionScheduleDate(row.at("actualStart")),
+        .actualFinish = ReadOptionalConstructionScheduleDate(row.at("actualFinish"))};
+    const auto &bindings = row.at("bindings");
+    if (!bindings.is_array() || bindings.size() > kMaxBimScheduleBindingsPerTask || bindings.size() > remainingBindings)
+      Invalid("too many construction schedule bindings");
+    remainingBindings -= bindings.size();
+    task.bindings.reserve(bindings.size());
+    for (const auto &binding : bindings) {
+      Fields(binding, 2, "construction schedule binding");
+      task.bindings.push_back({binding.at("ifcGuid").get<std::string>(), binding.at("ifcSourceId").get<std::string>()});
+    }
+    schedule.tasks.push_back(std::move(task));
+  }
+  return schedule;
+}
+
+Json WriteConstructionSchedule(const BimConstructionSchedule &schedule) {
+  const auto writeOptionalDate = [](std::optional<int32_t> date) {
+    return date ? Json(FormatBimScheduleDate(*date)) : Json(nullptr);
+  };
+  Json tasks = Json::array();
+  for (const auto &task : schedule.tasks) {
+    Json bindings = Json::array();
+    for (const auto &binding : task.bindings)
+      bindings.push_back({{"ifcGuid", binding.ifcGuid}, {"ifcSourceId", binding.ifcSourceId}});
+    tasks.push_back({{"id", task.id}, {"action", EnumName(task.action, kBimScheduleActions)},
+                     {"plannedStart", FormatBimScheduleDate(task.plannedStart)},
+                     {"plannedFinish", FormatBimScheduleDate(task.plannedFinish)},
+                     {"actualStart", writeOptionalDate(task.actualStart)},
+                     {"actualFinish", writeOptionalDate(task.actualFinish)}, {"bindings", std::move(bindings)}});
+  }
+  return {{"sourceKey", schedule.sourceKey}, {"sourceRevision", WriteFingerprint(schedule.sourceRevision)},
+          {"tasks", std::move(tasks)}, {"date", FormatBimScheduleDate(schedule.date)},
+          {"track", EnumName(schedule.track, kBimScheduleTracks)}, {"enabled", schedule.enabled}};
 }
 
 ReviewMeasurementPoint ReadPoint(const Json &value) {
@@ -896,6 +969,24 @@ void ValidateAssemblyParts(std::span<const ReviewAssemblyParts> scopes,
   }
 }
 
+void ValidateConstructionSchedule(const BimConstructionSchedule &schedule,
+                                  const std::unordered_map<std::string_view, ReviewProjectSourceKind> &sourceKinds) {
+  const auto source = sourceKinds.find(schedule.sourceKey);
+  if (source == sourceKinds.end() || source->second != ReviewProjectSourceKind::BimModel)
+    Invalid("construction schedules require a project IFC source");
+  // Validate the original revision without rebinding it to the current source.
+  // Playback separately requires an exact verified revision.
+  ValidateFingerprint(schedule.sourceRevision);
+  if (schedule.track != BimScheduleTrack::Planned && schedule.track != BimScheduleTrack::Actual)
+    Invalid("unknown construction schedule track");
+  try {
+    (void)FormatBimScheduleDate(schedule.date);
+    ValidateBimConstructionScheduleTasks(schedule.tasks);
+  } catch (const std::runtime_error &error) {
+    Invalid(error.what());
+  }
+}
+
 void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes = false) {
   if (project.sources.size() > kMaxSources || project.annotationPaths.size() > kMaxAnnotations)
     Invalid("too many sources or annotation references");
@@ -934,6 +1025,7 @@ void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes 
   ValidateInspectionCharacteristics(project.inspectionChecks);
   ValidateExplosionViews(project.explosionViews, sourceKinds);
   ValidateAssemblyParts(project.assemblyParts, sourceKinds);
+  if (project.constructionSchedule) ValidateConstructionSchedule(*project.constructionSchedule, sourceKinds);
   if (!project.selection) return;
   const auto &selection = *project.selection;
   const auto source = sourceKinds.find(selection.sourceKey);
@@ -1011,6 +1103,7 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
   if (!project.inspectionChecks.empty()) version = kInspectionVersion;
   if (!project.explosionViews.empty()) version = kExplosionVersion;
   if (!project.assemblyParts.empty()) version = kAssemblyPartsVersion;
+  if (project.constructionSchedule) version = kConstructionScheduleVersion;
   Json root{{"format", kFormat}, {"version", version}, {"sources", std::move(sources)},
                   {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
                   {"selection", project.selection ? WriteSelection(*project.selection) : Json(nullptr)},
@@ -1030,6 +1123,8 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
     scopes = Json::array();
     for (const auto &scope : project.assemblyParts) scopes.push_back(WriteAssemblyParts(scope));
   }
+  if (project.constructionSchedule)
+    root["constructionSchedule"] = WriteConstructionSchedule(*project.constructionSchedule);
   auto bytes = root.dump(indent) + '\n';
   if (bytes.size() > kMaxProjectBytes) Invalid("the file exceeds the 32 MiB size limit");
   return bytes;
@@ -1134,10 +1229,11 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     const auto root = ReadDocument(file, fileFingerprint ? &observed : nullptr);
     if (!root.is_object()) Invalid("invalid manifest fields");
     const auto version = ReadUnsigned<uint32_t>(root.at("version"));
-    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kAssemblyPartsVersion)
+    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kConstructionScheduleVersion)
       Invalid("unsupported project format or version");
     Fields(root, 7 + (version >= 2) + (version >= kInspectionVersion) +
-           (version >= kExplosionVersion) + (version >= kAssemblyPartsVersion), "manifest");
+           (version >= kExplosionVersion) + (version >= kAssemblyPartsVersion) +
+           (version >= kConstructionScheduleVersion), "manifest");
     const auto &sources = root.at("sources");
     const auto &annotations = root.at("annotationPaths");
     if (!sources.is_array() || sources.size() > kMaxSources || !annotations.is_array() || annotations.size() > kMaxAnnotations)
@@ -1181,6 +1277,8 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
       for (const auto &scope : scopes)
         project.assemblyParts.push_back(ReadAssemblyParts(scope, remainingMappings, remainingItems));
     }
+    if (version >= kConstructionScheduleVersion)
+      project.constructionSchedule = ReadConstructionSchedule(root.at("constructionSchedule"));
     ValidateProject(project, version == 2);
     if (fileFingerprint) *fileFingerprint = std::move(observed);
     return project;
