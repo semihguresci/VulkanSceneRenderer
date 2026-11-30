@@ -64,3 +64,13 @@ matching capture. `--sensor-output` takes a new directory.
     --sensor-gltf-labels assembly-labels.json --sensor-output out/clear-camera `
     --render-technique deferred-raster --msaa 1 --no-taa
 ```
+
+The project-owned Windows replay opens the docked tool with native input and
+compares the clear and occluded views against exported EXR instance planes.
+Run it in the Visual Studio developer shell with a Ninja Release build and
+the Vulkan validation layer available.
+
+```powershell
+python -B tests/validation/camera_placement_windows_runtime_regression.py `
+    --build-dir out/build/windows-release --output-dir out/camera-placement-proof
+```

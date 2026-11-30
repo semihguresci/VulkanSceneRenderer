@@ -142,6 +142,11 @@ datasets retain version 1 and their `SemanticID` channel. Lighting
 variation is supported for glTF. Captured materials use their authored
 values.
 
+The [Camera Placement workspace](camera-placement.md) exports a static spec
+with an explicit `worldFromCamera` pose. This form uses the same column-major
+metric matrix as frame metadata and takes the place of `worldFromBase` and
+`baseFromCamera` in a single-view capture.
+
 ## Replay fixed-tick base poses
 
 With `ENABLE_PHYSICS=ON`, generate a trajectory using `BimRoboticsSim`:

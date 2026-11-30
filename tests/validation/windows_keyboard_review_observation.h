@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 namespace keyboard_review_test {
 
@@ -32,6 +33,8 @@ inline nlohmann::json diagnosticsLogs;
 inline int diagnosticsLogsFrame{};
 inline nlohmann::json diagnosticsWindowDetails;
 inline int diagnosticsWindowDetailsFrame{};
+inline nlohmann::json cameraPlacement;
+inline int cameraPlacementFrame{};
 inline std::optional<ImVec2> replayMousePosition;
 
 inline void ApplyReplayMousePosition() {
@@ -61,6 +64,37 @@ inline bool ObserveNativeWidget(std::string_view label, bool result) {
       nativeWidgets.insert_or_assign(std::string(label), target);
   }
   return result;
+}
+
+inline void ObserveCameraPlacement(const auto &state) {
+  cameraPlacementFrame = ImGui::GetFrameCount();
+  const auto *window = ImGui::GetCurrentWindowRead();
+  const auto origin = ImGui::GetMainViewport()->Pos;
+  const auto lowerRight = window->InnerClipRect.Max;
+  cameraPlacement = {{"activeCandidate", state.activeCandidate ? nlohmann::json(*state.activeCandidate) : nlohmann::json(nullptr)},
+    {"cameraView", state.cameraView}, {"busy", state.busy}, {"canEvaluate", state.canEvaluate},
+    {"status", state.status}, {"statusIsError", state.statusIsError}, {"docked", window->DockId != 0},
+    {"scrollPosition", {lowerRight.x - origin.x - 2.0f, lowerRight.y - origin.y - 12.0f}},
+    {"scroll", ImGui::GetScrollY()},
+    {"scrollMax", ImGui::GetScrollMaxY()}, {"candidates", nlohmann::json::array()},
+    {"authoredCameras", nlohmann::json::array()}, {"selectedTargets", nlohmann::json::array()},
+    {"visibleResults", nlohmann::json::array()}};
+  for (const auto &camera : state.authoredCameras)
+    cameraPlacement["authoredCameras"].push_back(camera.name);
+  for (const auto &target : state.targets)
+    if (target.selected) cameraPlacement["selectedTargets"].push_back(target.instanceId);
+  for (const auto &candidate : state.candidates) {
+    nlohmann::json rows = nlohmann::json::array();
+    for (const auto &result : candidate.results)
+      rows.push_back({{"id", result.instanceId}, {"pixels", result.visiblePixels}, {"status", result.status}});
+    cameraPlacement["candidates"].push_back({{"name", candidate.name}, {"results", std::move(rows)}});
+  }
+}
+
+inline void ObserveCameraPlacementResult(std::string_view camera, const auto &result) {
+  if (ImGui::IsItemVisible())
+    cameraPlacement["visibleResults"].push_back({{"camera", camera}, {"id", result.instanceId},
+                                                {"pixels", result.visiblePixels}, {"status", result.status}});
 }
 
 inline void ObservePassDetails(const auto &pass) {
