@@ -64,7 +64,6 @@ TEST(RendererTelemetryTests, KeepsPresentationWithItsSubmittedFrame) {
   telemetry.setResources({.swapchainWidth = 800u, .swapchainHeight = 450u,
       .swapchainImageCount = 2u,
       .presentation = {{.generation = 2u, .format = 44, .colorSpace = 0, .presentMode = 2}}});
-  telemetry.endFrame(false);
 
   const auto latest = telemetry.view().latest;
   EXPECT_EQ(latest.frameIndex, 4u);
@@ -77,6 +76,23 @@ TEST(RendererTelemetryTests, KeepsPresentationWithItsSubmittedFrame) {
   EXPECT_EQ(latest.resources.presentation->format, 50);
   EXPECT_EQ(latest.resources.presentation->colorSpace, 0);
   EXPECT_EQ(latest.resources.presentation->presentMode, 1);
+
+  telemetry.endFrame();
+  const auto resized = telemetry.view().latest;
+  EXPECT_EQ(resized.frameIndex, 5u);
+  EXPECT_EQ(resized.imageIndex, 1u);
+  EXPECT_EQ(resized.resources.swapchainWidth, 800u);
+  EXPECT_EQ(resized.resources.swapchainImageCount, 2u);
+  ASSERT_TRUE(resized.resources.presentation);
+  EXPECT_EQ(resized.resources.presentation->generation, 2u);
+
+  telemetry.beginFrame(6u, 0u, 2u, false, "");
+  telemetry.endFrame(false);
+  const auto skipped = telemetry.view();
+  EXPECT_EQ(skipped.latest.frameIndex, 6u);
+  EXPECT_FALSE(skipped.latest.resources.presentation);
+  ASSERT_FALSE(skipped.history.empty());
+  EXPECT_EQ(skipped.history.back().frameIndex, 5u);
 }
 
 TEST(RendererTelemetryTests, LimitsHistoryToCapacity) {
