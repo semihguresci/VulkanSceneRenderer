@@ -1155,6 +1155,9 @@ void RefreshSiteSectionSurvey(const FederationDocument& document, const SiteSect
     candidate = SiteSectionSurveyKey{survey.cloud, survey.registration, document.deviation.result,
         site.frame, *site.section, document.terrainRasters[terrainIndex], site.layers[terrainIndex].projectFromSource,
         profile.display->terrainHeightQualified && HasVerifiedIfcSiteHeight(document, targetIndex)};
+    // Relinking identical verified IFC bytes leaves the registration valid.
+    // Use the active path for the report and keep the verified revision and pose.
+    candidate->registration.target.ifcPath = document.workspace.sources[targetIndex].path;
     // Section evidence has its own display controls, independent of the 3D survey layer.
     candidate->registration.visible = false;
   }

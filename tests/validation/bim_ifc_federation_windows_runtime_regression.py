@@ -1478,9 +1478,25 @@ def exercise_section_survey(probe, work, expected_revision):
         assert hidden['siteSectionSurvey']['revision'] == revision['surveyRevision'], hidden
         assert hidden['siteSectionSurvey']['result'] == enriched, hidden
 
+        relocated_ifc = work / 'relocated-entrance.ifc'
+        copyfile(fixture, relocated_ifc)
+        wait_operation(editor, 'reload', sourceKey=source_key, path=str(relocated_ifc))
+        relinked, relink_result = projected(editor, 'relocated identical IFC keeps the survey binding',
+                                           revision['surveyRevision'], True)
+        assert relink_result == enriched, relink_result
+        relink_report = work / 'section-relinked.csv'
+        wait_operation(editor, 'export-site-section-survey', path=str(relink_report),
+                       revision=relinked['siteSectionProfile']['revision'],
+                       surveyRevision=relinked['siteSectionSurvey']['revision'])
+        reloc_metadata, reloc_rows = read_csv(relink_report)
+        assert (work / reloc_metadata['registration']['target']['ifcPath']).resolve() == relocated_ifc, reloc_metadata
+        assert reloc_metadata['registration']['target']['fingerprint'] == fingerprint(fixture), reloc_metadata
+        assert reloc_rows == observations, reloc_rows
+
         reverse = {**section_line(layer_key, z, reverse=True), 'surveyHalfWidthMetres': half_width}
         wait_operation(editor, 'set-site-section', section=reverse)
-        reversed_state, reversed_rows = projected(editor, 'reversed survey section', revision['surveyRevision'], True)
+        reversed_state, reversed_rows = projected(editor, 'reversed survey section',
+                                                  relinked['siteSectionSurvey']['revision'], True)
         reversed_witness = reversed_rows['observations'][2]
         close_number(reversed_witness['stationMetres'], 4.0)
         close_number(reversed_witness['lateralOffsetMetres'], -0.05)

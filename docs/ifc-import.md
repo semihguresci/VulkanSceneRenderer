@@ -179,9 +179,10 @@ looking toward B. Save the IFC workspace to keep the corridor with its line.
 IFC deviation evidence. The survey strip shows which station bins contain
 accepted measurements. Empty bins remain unobserved, and gaps in the terrain
 are marked separately. The chart previews up to 8,192 measured points and
-independently previews up to 8,192 IFC matches. Pick a plotted point or enter its original sample index to inspect
-its raw XYZ, station, elevation, and lateral offset. **Frame measured sample**
-centres the 3D view on its original registered position.
+independently previews up to 8,192 IFC matches. Pick a plotted point or enter
+its original sample index to inspect its raw XYZ, station, elevation, and
+lateral offset. The selected observation has a viewport marker. **Frame
+measured sample** centres the 3D view on its original registered position.
 
 The signed survey-minus-terrain residual uses the terrain at the point's
 projected station on the section centreline. It is available when the survey
