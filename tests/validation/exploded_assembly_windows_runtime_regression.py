@@ -239,6 +239,16 @@ def verify_export(path):
     assert {nodes[index].get('name') for index in named[CARRIER]['children']} >= {FIRST, SECOND, HIDDEN}
     assert named[HIDDEN]['extensions']['KHR_node_visibility']['visible'] is False
     assert all(not buffer.get('uri') for buffer in model['buffers']), model['buffers']
+    # Portable export may attach each shared mesh under an authored occurrence
+    # as a mesh child. Compare the reimport's picked mesh labels to the GLB.
+    fasteners = {}
+    for name in (FIRST, SECOND):
+        owner = named[name]
+        if 'mesh' not in owner:
+            owner, = (nodes[index] for index in owner['children'] if 'mesh' in nodes[index])
+        fasteners[name] = owner
+    assert fasteners[FIRST]['mesh'] == fasteners[SECOND]['mesh'], fasteners
+    return {name: node['name'] for name, node in fasteners.items()}
 
 
 def verify_reopened_pose(reopened, original):
@@ -312,7 +322,7 @@ def exercise(probe, work, expected_revision):
             editor.process.kill()
             editor.process.wait(30)
 
-    verify_export(exported)
+    exported_pick_labels = verify_export(exported)
     saved = json.loads(project.read_text(encoding='utf-8'))
     assert saved['version'] == 7, saved
     manifest_view, = saved['explosionViews']
@@ -341,8 +351,9 @@ def exercise(probe, work, expected_revision):
         reimported = wait_loaded(portable, expected_revision)
         assert not reimported['views'] and not reimported['exploded'], reimported
         verify_reopened_pose(reimported['nodes'], baseline)
-        pick(portable, world_point(baseline[FIRST]['world'], ANCHOR), FIRST)
-        pick(portable, world_point(baseline[SECOND]['world'], ANCHOR), SECOND)
+        first_id = pick(portable, world_point(baseline[FIRST]['world'], ANCHOR), exported_pick_labels[FIRST])
+        second_id = pick(portable, world_point(baseline[SECOND]['world'], ANCHOR), exported_pick_labels[SECOND])
+        assert first_id and second_id and first_id != second_id, (first_id, second_id)
         portable.close()
     finally:
         if portable.process.poll() is None:
@@ -355,6 +366,7 @@ def exercise(probe, work, expected_revision):
         'factor': FACTOR, 'displacedGpuIds': ids, 'displacedCpuAndViewportSelectionAgreed': True,
         'hiddenChildStayedHidden': True, 'resetExactlyRestoredAuthoredPose': True,
         'namedViewReopenedInactiveAndReapplied': True, 'explodedExportReopenedAssembled': True,
+        'reopenedGlbGpuIds': {FIRST: first_id, SECOND: second_id},
         'screenshot': 'author/exploded-assembly.png',
     }, indent=2) + '\n', encoding='utf-8')
     print('Verified nested presentation, distinct GPU and CPU picks, exact reset, named view reopen, and assembled GLB.')
