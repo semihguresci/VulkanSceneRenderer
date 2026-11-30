@@ -182,7 +182,8 @@ Use **Undo (Ctrl+Z)** and **Redo (Ctrl+Y)** at the top of Scene Controls for rec
 
 1. Select the editable glTF occurrence you want to move. Open **View → Align
    components**, or choose **Align components…** below its transform in
-   **Selection**, then click **Start alignment**.
+   **Selection**. In the alignment panel beside Scene Controls, click **Start
+   alignment**.
 2. Choose **Points**, **Straight edges**, or **Planar faces** under **Reference
    type**. Click **Pick moving geometry** and pick on the named occurrence.
    Click **Pick fixed geometry** and pick on a different glTF or BIM occurrence

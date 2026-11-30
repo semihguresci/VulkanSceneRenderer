@@ -9778,6 +9778,7 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
     ImGui::DockBuilderDockWindow("Folder Assets", tools);
     ImGui::DockBuilderDockWindow(kRendererDiagnosticsWindow, tools);
     ImGui::DockBuilderDockWindow("Measurements", tools);
+    ImGui::DockBuilderDockWindow("Align components", tools);
     ImGui::DockBuilderDockWindow("Robot Sensors", tools);
     ImGui::DockBuilderDockWindow("BIM Twin Replay", replay);
     ImGui::DockBuilderFinish(dockspace);

@@ -54,7 +54,13 @@ void GuiManager::drawComponentAlignment(const GuiPanelBounds &workArea) {
   const float dpi = ImGui::GetStyle().FontScaleDpi;
   const auto offset = glm::vec2(16.0f * dpi);
   const auto size = glm::min(glm::vec2(430.0f, 650.0f) * dpi, glm::max(workArea.size - 2.0f * offset, glm::vec2(1.0f)));
-  ImGui::SetNextWindowPos({workArea.position.x + offset.x, workArea.position.y + offset.y}, ImGuiCond_FirstUseEver);
+  const auto position = workArea.position + glm::vec2(std::max(offset.x, workArea.size.x - size.x - offset.x), offset.y);
+  ImGui::SetNextWindowPos({position.x, position.y}, ImGuiCond_FirstUseEver);
+  const auto* controls = ImGui::FindWindowByName("Scene Controls");
+  const auto* savedControls = ImGui::FindWindowSettingsByID(ImHashStr("Scene Controls"));
+  const ImGuiID toolsDock = controls ? controls->DockId : savedControls ? savedControls->DockId : 0;
+  if (toolsDock && ImGui::DockBuilderGetNode(toolsDock))
+    ImGui::SetNextWindowDockID(toolsDock, ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSize({size.x, size.y}, ImGuiCond_FirstUseEver);
   if (std::exchange(componentAlignmentFocus_, false)) {
     ImGui::SetNextWindowCollapsed(false);
