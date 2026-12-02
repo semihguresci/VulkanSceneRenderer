@@ -13,6 +13,9 @@ static const uint OIT_NODE_STANDARD_OVERLAY = OIT_NODE_DISPLAY_OVERLAY | (3u << 
 // sample without changing the node stride or consuming overlay priority bits.
 static const uint OIT_NODE_SAMPLE_MASK = 0x7f0u;
 static const uint OIT_NODE_SRGB_GAUSSIAN = 1u << 11u;
+static const uint OIT_NODE_NEURAL_GAUSSIAN = 1u << 12u;
+static const uint OIT_NODE_NEURAL_RADIANCE_FIELD = 1u << 13u;
+static const uint OIT_NODE_MESH_TRANSPARENCY = 1u << 14u;
 
 uint OitSampleFlags(uint sampleIndex)
 {

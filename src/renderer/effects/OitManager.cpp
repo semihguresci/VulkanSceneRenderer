@@ -50,7 +50,8 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
   using View = container::ui::GBufferViewMode;
   const auto mode = static_cast<View>(frame.debug.displayMode);
   if ((technique != forward && technique != deferred) ||
-      (mode != View::Lit && mode != View::Overview && mode != View::Transparency && mode != View::Revealage) ||
+      (mode != View::Lit && mode != View::Overview && !container::ui::isOitDiagnosticView(mode)) ||
+      mode == View::CaptureOcclusion ||
       frame.debug.fullWireframe() ||
       temporalSceneColorLayout(frame) == VK_IMAGE_LAYOUT_GENERAL)
     return false;
@@ -58,7 +59,7 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
   if (frame.gaussianSplats.hasDraws() && frame.services.gaussianSplatPass &&
       !frame.services.gaussianSplatPass->supportsMultisampleGather())
     return false;
-  // Radiance fields march against resolved opaque depth and reserve one node per pixel.
+  // Radiance fields march against resolved opaque depth and read single-sample OIT layers.
   if (frame.radianceFields.hasDraws())
     return false;
 
@@ -83,8 +84,8 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
 
   const bool multisampleBimOverlays =
       enabled(RenderPassId::OitClear) && enabled(RenderPassId::OitResolve);
-  // The standalone Transparency and Revealage views resolve only the scene's
-  // transparent layers. Display-only linework and highlights cannot affect them.
+  // The OIT diagnostics resolve only scene transparency. Display-only linework
+  // and highlights cannot affect them.
   if (!frame.screenshot.sceneLinear && (mode == View::Lit || mode == View::Overview)) {
     const bool wireframeNeedsSingleSample =
         (frame.debug.wireframe.enabled || frame.bim.technicalElevation.enabled) &&

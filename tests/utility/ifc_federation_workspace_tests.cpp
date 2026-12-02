@@ -431,6 +431,76 @@ TEST_F(IfcFederationWorkspaceTests, PreservesSurveyEvidenceWithVersionEightRadia
   EXPECT_THROW((void)LoadIfcFederationWorkspace(downgradedPath), std::invalid_argument);
 }
 
+TEST_F(IfcFederationWorkspaceTests, PreservesPerCaptureExclusionRegionsInVersionTen) {
+  const auto source = current_ / "models" / "entrance.vsrnerf";
+  writeFileAtomically(source, "entrance radiance field");
+  const SiteFrame frame{.horizontalReference = "EPSG:25832", .verticalReference = "DHHN2016",
+      .originMetres = {512345, 5789012, 72}, .projectXAngleDegrees = 21.5};
+  SiteLayer layer{.key = "entrance", .name = "Entrance", .kind = SiteLayerKind::NeuralCapture,
+      .path = source, .fingerprint = FingerprintFileContent(source), .horizontalReference = frame.horizontalReference,
+      .verticalReference = frame.verticalReference,
+      .neuralCapture = SiteNeuralCapture{.representation = NeuralCaptureRepresentation::NeRF,
+          .sourceUnits = "metres", .surveyTransform = SiteNeuralCaptureSurveyTransform{frame.originMetres, kIdentity},
+          .provenance = {.captureId = "entrance", .method = "survey"},
+          .placement = {.translationMetres = {1, 0, 0}}}};
+  RebuildSiteNeuralCaptureLayer(frame, layer);
+  auto gaussian = layer;
+  gaussian.key = "foreground";
+  gaussian.path.replace_extension(".ply");
+  writeFileAtomically(gaussian.path, "foreground Gaussian capture");
+  gaussian.fingerprint = FingerprintFileContent(gaussian.path);
+  gaussian.neuralCapture->representation = NeuralCaptureRepresentation::GaussianSplats;
+  gaussian.neuralCapture->placement = {};
+  const auto original = workspace();
+  auto captured = original;
+  captured.site = SiteWorkspace{.frame = frame, .layers = {layer, gaussian}};
+
+  auto& capture = *captured.site->layers.front().neuralCapture;
+  const std::vector<SiteNeuralCaptureExclusionRegion> regions{
+      {{-1.0, 0.125, -2.0}, {1.0, 3.75, -1.0}},
+      {{4.0, -0.75, 0.0}, {6.0125, 0.0, 2.0}},
+  };
+  capture.exclusionRegions = regions;
+  SaveIfcFederationWorkspace(manifest_, captured);
+  const auto bytes = ReadText(manifest_);
+  constexpr std::string_view version = "\"version\":10";
+  const auto versionOffset = bytes.rfind(version);
+  ASSERT_NE(versionOffset, std::string::npos);
+  EXPECT_NE(bytes.find("\"exclusionRegions\""), std::string::npos);
+
+  const auto reopened = LoadIfcFederationWorkspace(manifest_);
+  ASSERT_EQ(reopened, captured);
+  EXPECT_EQ(reopened.sources, original.sources);
+  EXPECT_EQ(reopened.selection, original.selection);
+  EXPECT_EQ(reopened.site->layers.front().projectFromSource, layer.projectFromSource);
+  EXPECT_EQ(reopened.site->layers.front().neuralCapture->placement, layer.neuralCapture->placement);
+  EXPECT_EQ(reopened.site->layers.back(), gaussian);
+
+  auto invalid = captured;
+  auto& invalidRegions = invalid.site->layers.front().neuralCapture->exclusionRegions;
+  invalidRegions.front().boundsMinMetres[1] = invalidRegions.front().boundsMaxMetres[1];
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
+  invalidRegions.front().boundsMinMetres[1] = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_THROW(ValidateIfcFederationWorkspace(invalid), std::invalid_argument);
+  invalidRegions.resize(kMaxSiteNeuralCaptureExclusionRegions, regions.front());
+  invalidRegions.front() = regions.front();
+  EXPECT_NO_THROW(ValidateIfcFederationWorkspace(invalid));
+  invalidRegions.push_back(regions.front());
+  EXPECT_THROW(ValidateIfcFederationWorkspace(invalid), std::invalid_argument);
+  EXPECT_EQ(ReadText(manifest_), bytes);
+
+  auto downgraded = bytes;
+  downgraded.replace(versionOffset, version.size(), "\"version\":9");
+  const auto downgradedPath = manifest_.parent_path() / "exclusions-v9.vsrfederation";
+  writeFileAtomically(downgradedPath, downgraded);
+  EXPECT_THROW((void)LoadIfcFederationWorkspace(downgradedPath), std::invalid_argument);
+
+  capture.exclusionRegions.clear();
+  SaveIfcFederationWorkspace(manifest_, captured);
+  EXPECT_NE(ReadText(manifest_).find("\"version\":8"), std::string::npos);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+}
+
 TEST_F(IfcFederationWorkspaceTests, ReopensVersionNineGaussianTilesAfterWorkspaceRelocation) {
   const auto source = current_ / "models" / "district.vsrtiles";
   const auto sidecar = current_ / "models" / "district.vsrneuralcapture";

@@ -25,6 +25,7 @@ namespace container::renderer {
 class RenderGraphBuilder;
 struct FrameRecordParams;
 struct GaussianSplatGpuGeneration;
+class NeuralCaptureGpuExclusionRegions;
 
 struct GaussianSplatInstance {
   uint32_t fieldIndex{};
@@ -35,17 +36,21 @@ struct GaussianSplatInstance {
 struct GaussianSplatDrawBatch {
   std::shared_ptr<const GaussianSplatGpuGeneration> generation;
   std::vector<GaussianSplatInstance> instances;
+  std::shared_ptr<const NeuralCaptureGpuExclusionRegions> exclusions;
+  bool siteCapture{};
 };
 
 struct GaussianSplatLayerDraw {
   std::shared_ptr<const GaussianSplatGpuGeneration> generation;
   glm::mat4 world{1.0f};
   std::shared_ptr<const std::vector<GaussianSplatInstance>> localInstances;
+  std::shared_ptr<const NeuralCaptureGpuExclusionRegions> exclusions;
 };
 
 struct FrameGaussianSplatState {
   std::vector<GaussianSplatDrawBatch> batches;
   GaussianSplatFootprintFilter footprintFilter{GaussianSplatFootprintFilter::Off};
+  VkBuffer sceneClipBuffer{};
 
   [[nodiscard]] bool hasDraws() const noexcept { return !batches.empty(); }
 };
@@ -76,7 +81,7 @@ public:
   // Capture only after the previous submission for this swapchain image has retired.
   [[nodiscard]] FrameGaussianSplatState captureFrame(
       uint32_t imageIndex, std::span<const GaussianSplatInstance> instances,
-      std::span<const GaussianSplatLayerDraw> siteLayers = {});
+      std::span<const GaussianSplatLayerDraw> siteLayers = {}, VkBuffer sceneClipBuffer = VK_NULL_HANDLE);
   [[nodiscard]] VkDeviceSize allocationBytes() const noexcept;
   [[nodiscard]] bool supportsMultisampleGather() const noexcept;
   [[nodiscard]] bool ready(const FrameRecordParams& frame) const;

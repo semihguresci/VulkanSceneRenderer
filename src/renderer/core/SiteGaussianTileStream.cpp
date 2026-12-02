@@ -332,7 +332,7 @@ void SiteGaussianTileStream::update(std::span<const SiteGaussianTileLayer> layer
       const auto& asset = tree.resident.at(index);
       const auto offset = point(layer.manifest->tiles[index].origin) - layer.sourceOrigin;
       const auto world = glm::mat4(glm::translate(layer.projectFromRebasedSource, offset));
-      impl.draws.push_back({asset.generation, world, asset.instances});
+      impl.draws.push_back({asset.generation, world, asset.instances, layer.exclusions});
     }
     if (!tree.drawing.empty() && !tree.firstCoverageMs)
       tree.firstCoverageMs = std::chrono::duration<double, std::milli>(now - tree.started).count();

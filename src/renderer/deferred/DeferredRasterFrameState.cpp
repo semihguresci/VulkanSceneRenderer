@@ -124,8 +124,7 @@ namespace {
 bool displayModeRecordsOit(container::ui::GBufferViewMode mode) {
   using Mode = container::ui::GBufferViewMode;
   return mode == Mode::Lit || mode == Mode::Overview ||
-         mode == Mode::Transparency || mode == Mode::Revealage ||
-         mode >= Mode::TemporalVelocity;
+         container::ui::isOitDiagnosticView(mode) || mode >= Mode::TemporalVelocity;
 }
 
 float finiteOr(float value, float fallback) {

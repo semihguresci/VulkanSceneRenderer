@@ -226,6 +226,7 @@ void ValidateMetadata(const SiteFrame& frame, const SiteLayer& layer) {
   if (capture.representation != NeuralCaptureRepresentation::NeRF &&
       placement != SiteNeuralCapturePlacement{})
     Invalid("editable preview placement requires a radiance field");
+  ValidateSiteNeuralCaptureExclusionRegions(capture.exclusionRegions);
 
   const auto& provenance = capture.provenance;
   if (!SafeText(provenance.captureId, 512) || !SafeText(provenance.method, 512) ||
@@ -290,12 +291,20 @@ Json WriteSiteNeuralCapture(const SiteNeuralCapture& capture) {
   if (capture.placement != SiteNeuralCapturePlacement{})
     result["placement"] = {{"translationMetres", capture.placement.translationMetres},
         {"rotationDegrees", capture.placement.rotationDegrees}, {"scale", capture.placement.scale}};
+  if (!capture.exclusionRegions.empty()) {
+    auto regions = Json::array();
+    for (const auto& region : capture.exclusionRegions)
+      regions.push_back({{"boundsMinMetres", region.boundsMinMetres}, {"boundsMaxMetres", region.boundsMaxMetres}});
+    result["exclusionRegions"] = std::move(regions);
+  }
   return result;
 }
 
-SiteNeuralCapture ReadSiteNeuralCapture(const Json& value, bool workspace, bool allowPlacement) {
+SiteNeuralCapture ReadSiteNeuralCapture(const Json& value, bool workspace, bool allowPlacement,
+    bool allowExclusionRegions) {
   const bool hasPlacement = workspace && allowPlacement && value.contains("placement");
-  if (workspace) Fields(value, hasPlacement ? 11 : 10);
+  const bool hasExclusionRegions = workspace && allowExclusionRegions && value.contains("exclusionRegions");
+  if (workspace) Fields(value, 10u + hasPlacement + hasExclusionRegions);
   SiteNeuralCapture capture{.representation = ReadEnum<NeuralCaptureRepresentation>(value.at("representation"),
       kRepresentations), .sourceAxes = ReadEnum<NeuralCaptureSourceAxes>(value.at("sourceAxes"), kSourceAxes),
       .sourceUnits = value.at("sourceUnits").get<std::string>(), .sourceOrigin = ReadNumbers<3>(value.at("sourceOrigin"))};
@@ -341,6 +350,16 @@ SiteNeuralCapture ReadSiteNeuralCapture(const Json& value, bool workspace, bool 
     Fields(placement, 3);
     capture.placement = {ReadNumbers<3>(placement.at("translationMetres")),
         ReadNumbers<3>(placement.at("rotationDegrees")), ReadNumber(placement.at("scale"))};
+  }
+  if (hasExclusionRegions) {
+    const auto& regions = value.at("exclusionRegions");
+    if (!regions.is_array() || regions.size() > kMaxSiteNeuralCaptureExclusionRegions)
+      Invalid("invalid capture exclusion region list");
+    for (const auto& region : regions) {
+      Fields(region, 2);
+      capture.exclusionRegions.push_back({ReadNumbers<3>(region.at("boundsMinMetres")),
+          ReadNumbers<3>(region.at("boundsMaxMetres"))});
+    }
   }
   return capture;
 }
@@ -402,6 +421,19 @@ SiteMatrix BuildSiteNeuralCaptureTransform(const SiteFrame& frame, const SiteLay
 
 void RebuildSiteNeuralCaptureLayer(const SiteFrame& frame, SiteLayer& layer) {
   layer.projectFromSource = BuildSiteNeuralCaptureTransform(frame, layer);
+}
+
+bool IsValidSiteNeuralCaptureExclusionRegion(const SiteNeuralCaptureExclusionRegion& region) {
+  return std::ranges::equal(region.boundsMinMetres, region.boundsMaxMetres, [](double low, double high) {
+    return std::isfinite(low) && std::isfinite(high) && low < high;
+  });
+}
+
+void ValidateSiteNeuralCaptureExclusionRegions(std::span<const SiteNeuralCaptureExclusionRegion> regions) {
+  if (regions.size() > kMaxSiteNeuralCaptureExclusionRegions)
+    Invalid("too many capture exclusion regions");
+  if (!std::ranges::all_of(regions, IsValidSiteNeuralCaptureExclusionRegion))
+    Invalid("capture exclusion regions require finite increasing bounds on each project axis");
 }
 
 void ValidateSiteNeuralCapture(const SiteFrame& frame, const SiteLayer& layer) {

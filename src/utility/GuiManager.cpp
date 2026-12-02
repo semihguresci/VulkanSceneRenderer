@@ -232,7 +232,7 @@ struct DisplayModeDefinition {
   const char *label;
 };
 
-constexpr std::array<DisplayModeDefinition, 14> kDisplayModeDefinitions = {{
+constexpr std::array<DisplayModeDefinition, 17> kDisplayModeDefinitions = {{
     {GBufferViewMode::Lit, "Lit"},
     {GBufferViewMode::Albedo, "Albedo"},
     {GBufferViewMode::Normals, "Normals"},
@@ -241,6 +241,9 @@ constexpr std::array<DisplayModeDefinition, 14> kDisplayModeDefinitions = {{
     {GBufferViewMode::Emissive, "Emissive"},
     {GBufferViewMode::Transparency, "Transparency"},
     {GBufferViewMode::Revealage, "Revealage"},
+    {GBufferViewMode::CaptureCoverage, "Capture Coverage"},
+    {GBufferViewMode::CaptureOverlap, "Capture Overlap"},
+    {GBufferViewMode::CaptureOcclusion, "Capture Occlusion"},
     {GBufferViewMode::Overview, "Overview"},
     {GBufferViewMode::SurfaceNormals, "Surface Normals"},
     {GBufferViewMode::ObjectSpaceNormals, "Object Normals"},
@@ -16751,6 +16754,14 @@ void GuiManager::drawRendererDiagnosticsViewport() {
       ImGui::TextWrapped("%s", referencePathStatus_.c_str());
   } else {
     drawRasterDisplaySelector("##DiagnosticRasterDisplay");
+    if (gBufferViewMode_ == GBufferViewMode::CaptureCoverage)
+      ImGui::TextWrapped("Brightness shows visible capture opacity. Black includes gaps and occluded areas.");
+    else if (gBufferViewMode_ == GBufferViewMode::CaptureOverlap)
+      ImGui::TextWrapped("Cyan shows visible capture opacity and red shows visible transparent mesh opacity. "
+                        "Mixed color marks pixels with both contributions.");
+    else if (gBufferViewMode_ == GBufferViewMode::CaptureOcclusion)
+      ImGui::TextWrapped("Cyan shows capture opacity in front of opaque scene geometry. Amber shows capture "
+                        "opacity behind it. Use layer visibility to isolate the geometry you are checking.");
     ImGui::BeginDisabled(gBufferViewMode_ == GBufferViewMode::Lit);
     if (ImGui::Button("Return to Lit"))
       gBufferViewMode_ = GBufferViewMode::Lit;

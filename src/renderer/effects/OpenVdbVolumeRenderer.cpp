@@ -8,6 +8,7 @@
 #include "Container/renderer/shadow/ShadowManager.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/FileLoader.h"
+#include "Container/utility/GuiManager.h"
 #include "Container/utility/Logger.h"
 #include "Container/utility/PipelineManager.h"
 #include "Container/utility/SceneData.h"
@@ -935,10 +936,12 @@ void OpenVdbVolumeRenderer::record(VkCommandBuffer cmd, const FrameRecordParams&
   const bool oitAvailable = oitHeads && oitHeads->image && oitHeads->view &&
                             oitNodes && oitNodes->buffer && oitNodes->size >= sizeof(OitNode) &&
                             oitMetadata && oitMetadata->buffer && oitMetadata->size >= sizeof(OitMetadata);
-  // The single-sample shader consumes the list, so Overview interleaves only
-  // when the sample-aware shader can leave the diagnostic lists intact.
+  // Capture diagnostics and Overview need intact lists in post-process.
+  // Only the multisample volume path preserves them when it interleaves.
+  const auto displayMode = static_cast<ui::GBufferViewMode>(frame.debug.displayMode);
   const bool interleaveTransparency = transparentOitActive && oitAvailable &&
-      (multisample || frame.debug.displayMode != 8);
+      (multisample || (displayMode != ui::GBufferViewMode::Overview &&
+                      !ui::isCaptureDiagnosticView(displayMode)));
   const VkDescriptorImageInfo headDescriptor{VK_NULL_HANDLE,
       interleaveTransparency ? oitHeads->view : dummyOitHeadView_, VK_IMAGE_LAYOUT_GENERAL};
   const VkDescriptorBufferInfo nodeDescriptor{

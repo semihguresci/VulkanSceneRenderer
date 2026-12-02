@@ -75,6 +75,7 @@ set(SLANG_INCLUDE_SHADER_NAMES
     push_constants_common.slang
     display_tone_curves.slang
     scene_clip_common.slang
+    neural_capture_exclusion.slang
     openvdb_geometry_shadow.slang
     volume_area_light_common.slang
     openvdb_area_light.slang

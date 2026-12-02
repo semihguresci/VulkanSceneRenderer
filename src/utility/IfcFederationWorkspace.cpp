@@ -34,6 +34,7 @@ constexpr uint32_t kGeologyVersion = 6;
 constexpr uint32_t kNeuralCaptureVersion = 7;
 constexpr uint32_t kRadianceFieldPlacementVersion = 8;
 constexpr uint32_t kGaussianTilesVersion = 9;
+constexpr uint32_t kCaptureExclusionRegionsVersion = 10;
 constexpr size_t kMaxLegacyWorkspaceBytes = 2 * 1024 * 1024;
 constexpr size_t kMaxNeuralWorkspaceBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxNeuralMetadataBytes = 8 * 1024 * 1024;
@@ -420,7 +421,7 @@ template <size_t Count>
       layer.map = ReadMapLayer(entry.at("map"), edition);
     if (includeNeuralCapture && !entry.at("neuralCapture").is_null())
       layer.neuralCapture = detail::ReadSiteNeuralCapture(entry.at("neuralCapture"), true,
-          edition >= kRadianceFieldPlacementVersion);
+          edition >= kRadianceFieldPlacementVersion, edition >= kCaptureExclusionRegionsVersion);
     if (layer.neuralCapture && layer.neuralCapture->representation == NeuralCaptureRepresentation::GaussianTiles &&
         edition < kGaussianTilesVersion)
       Invalid("Gaussian tile captures require workspace version 9");
@@ -554,7 +555,7 @@ void ValidateIfcFederationWorkspace(const IfcFederationWorkspace& workspace) {
       if (layer.kind == SiteLayerKind::Geology && !HasExtension(layer.path, ".vsrgeology"))
         Invalid("geology layers need a .vsrgeology evidence file");
       if (layer.neuralCapture) {
-        // Count the same compact representation that version 7 saves.
+        // Count the same compact representation that the workspace saves.
         const auto size = detail::WriteSiteNeuralCapture(*layer.neuralCapture).dump().size();
         if (size > kMaxNeuralMetadataBytes - neuralMetadataBytes)
           Invalid("neural capture metadata exceeds the 8 MiB workspace limit");
@@ -573,7 +574,7 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
         !version.is_number_unsigned())
       Invalid("unsupported format or version");
     const auto edition = version.get<uint64_t>();
-    if (edition < kFederationVersion || edition > kGaussianTilesVersion)
+    if (edition < kFederationVersion || edition > kCaptureExclusionRegionsVersion)
       Invalid("unsupported format or version");
     if (edition < kNeuralCaptureVersion && byteSize > kMaxLegacyWorkspaceBytes)
       Invalid("the workspace file exceeds the 2 MiB limit");
@@ -617,6 +618,8 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
        }));
   const bool includeNeuralCapture = workspace.site && std::ranges::any_of(workspace.site->layers,
       [](const auto& layer) { return layer.kind == SiteLayerKind::NeuralCapture; });
+  const bool includeExclusionRegions = includeNeuralCapture && std::ranges::any_of(workspace.site->layers,
+      [](const auto& layer) { return layer.neuralCapture && !layer.neuralCapture->exclusionRegions.empty(); });
   const bool includeRadiancePlacement = includeNeuralCapture && std::ranges::any_of(workspace.site->layers,
       [](const auto& layer) {
         return layer.neuralCapture && layer.neuralCapture->placement != SiteNeuralCapturePlacement{};
@@ -628,7 +631,7 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
       [](const auto& layer) {
         return layer.neuralCapture && layer.neuralCapture->representation == NeuralCaptureRepresentation::GaussianTiles;
       });
-  const auto version = includeGaussianTiles ? kGaussianTilesVersion :
+  const auto version = includeExclusionRegions ? kCaptureExclusionRegionsVersion : includeGaussianTiles ? kGaussianTilesVersion :
       includeRadiancePlacement ? kRadianceFieldPlacementVersion :
       includeNeuralCapture ? kNeuralCaptureVersion : includeGeology ? kGeologyVersion : includeMap ? kMapVersion :
       workspace.site && workspace.site->section ? kSectionVersion :

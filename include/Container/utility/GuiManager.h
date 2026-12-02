@@ -132,12 +132,25 @@ enum class GBufferViewMode : uint32_t {
   ShadowCascades = 11,
   TileLightHeatMap = 12,
   ShadowTexelDensity = 13,
+  CaptureCoverage = 15,
+  CaptureOverlap = 16,
+  CaptureOcclusion = 17,
   TemporalVelocity = 100,
   TemporalHistoryAge = 101,
   TemporalRejection = 102,
   TemporalBlend = 103,
   TemporalReactive = 104,
 };
+
+[[nodiscard]] constexpr bool isCaptureDiagnosticView(GBufferViewMode mode) noexcept {
+  return mode == GBufferViewMode::CaptureCoverage || mode == GBufferViewMode::CaptureOverlap ||
+         mode == GBufferViewMode::CaptureOcclusion;
+}
+
+[[nodiscard]] constexpr bool isOitDiagnosticView(GBufferViewMode mode) noexcept {
+  return mode == GBufferViewMode::Transparency || mode == GBufferViewMode::Revealage ||
+         isCaptureDiagnosticView(mode);
+}
 
 enum class SceneViewportMode : uint32_t {
   Editor = 0,
@@ -838,7 +851,7 @@ enum class IfcSourcesCommand {
   AnalyzeEarthworks, CancelEarthworks, ExportEarthworks,
   RegisterNeuralCapture, SetNeuralCaptureVisibility, FrameNeuralCapture,
   RetryGaussianTiles,
-  SetRadianceFieldPlacement, PreviewNeuralCamera, ExitNeuralCamera
+  SetRadianceFieldPlacement, PreviewNeuralCamera, ExitNeuralCamera, SetNeuralCaptureExclusionRegions
 };
 
 enum class SurveyDeviationDisplay { Original, Tolerance, Coverage };
@@ -892,6 +905,7 @@ struct IfcSourcesRequest {
   std::optional<IfcEarthworksRequest> earthworks;
   uint64_t earthworksRevision{};
   std::optional<util::SiteNeuralCapturePlacement> radiancePlacement;
+  std::vector<util::SiteNeuralCaptureExclusionRegion> neuralCaptureExclusionRegions;
 };
 
 struct IfcSourcesUiRow {
@@ -2863,6 +2877,7 @@ private:
   std::string ifcSiteLayerPath_;
   std::string ifcNeuralCapturePath_, ifcNeuralCapturePickerError_;
   std::unordered_map<std::string, util::SiteNeuralCapturePlacement> ifcRadiancePlacementDrafts_;
+  std::unordered_map<std::string, std::vector<util::SiteNeuralCaptureExclusionRegion>> ifcNeuralExclusionDrafts_;
   std::string ifcSiteCheckLayerKey_;
   util::SiteCheckPoint ifcSiteCheckDraft_;
   bool ifcSiteCheckUsePick_{};
