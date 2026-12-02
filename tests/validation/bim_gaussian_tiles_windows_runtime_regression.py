@@ -15,9 +15,12 @@ from PIL import Image
 import bim_ifc_federation_windows_runtime_regression as federation
 
 
-SIZE = (768, 432)
+# This viewport keeps the full 970,755-splat comparison inside the native
+# striped OIT counter's conservative bound for an MSAA-1 render.
+SIZE = (640, 360)
 FOV = 44.
 SITE_BUDGET = 48 * 1024 * 1024
+OIT_BUDGET = 384 * 1024 * 1024
 IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
 
 
@@ -35,8 +38,11 @@ def build_probe(build, work):
       const auto metrics = captureTelemetry();
       const Json empty = Json::object();
       const auto shader = metrics.value("shaderReload", empty);
+      const auto oit = metrics.value("oit", empty);
       const auto* projection = glm::value_ptr(buffers_.cameraData.unjitteredViewProj);
       response["perf"] = {{"deviceLocalBytes", shader.value("vmaDeviceLocalBytes", uint64_t{})},
+                         {"oitNodeBytes", oit.value("nodeBufferBytes", uint64_t{}) * svc_.swapChainManager.imageCount()},
+                         {"oitOverflowed", oit.value("overflowed", false)},
                          {"frameHistory", metrics.value("frameHistory", Json::array())},
                          {"viewProjection", std::vector(projection, projection + 16)}};
     }
@@ -125,7 +131,7 @@ def frame_profile(frames):
 
 def sample_flight(editor, route, target, key=None):
     target.mkdir()
-    graphics, device_peak, poses = {}, 0, []
+    graphics, device_peak, oit_peak, poses = {}, 0, 0, []
     for number, (eye, location) in enumerate(route):
         aim(editor, eye, location)
         if key is not None and number == len(route) // 2:
@@ -133,6 +139,8 @@ def sample_flight(editor, route, target, key=None):
         sampled = editor.command('tile-performance')
         perf = sampled['perf']
         device_peak = max(device_peak, perf['deviceLocalBytes'])
+        oit_peak = max(oit_peak, perf['oitNodeBytes'])
+        assert 0 < oit_peak <= OIT_BUDGET, (number, oit_peak, perf['oitOverflowed'])
         for entry in perf['frameHistory']:
             if entry['gpuFrameIndex'] is not None:
                 graphics[entry['gpuFrameIndex']] = entry['gpuGraphicsMs']
@@ -141,8 +149,10 @@ def sample_flight(editor, route, target, key=None):
         if key is not None:
             assert stream(sampled, key)['drawTiles'], (number, sampled['neuralCaptures'])
         poses.append({'image': picture.name, 'camera': [eye, location], 'viewProjection': perf['viewProjection'],
+                      'oitOverflowed': perf['oitOverflowed'], 'oitNodeBytes': perf['oitNodeBytes'],
                       **({'stream': stream(sampled, key)} if key is not None else {})})
-    return {'poses': poses, 'frameGpuGraphics': frame_profile(graphics), 'deviceLocalBytesSampledMax': device_peak}
+    return {'poses': poses, 'frameGpuGraphics': frame_profile(graphics), 'deviceLocalBytesSampledMax': device_peak,
+            'oitNodeBytesSampledMax': oit_peak}
 
 
 def image_pixels(path):
@@ -236,6 +246,7 @@ def exercise(probe, work, district, fixture, technique, revision, steps):
         assert finish['publishedTiles'] > 1 and finish['missingTiles'] == finish['corruptTiles'] == 0, finish
         assert 0 < finish['peakAccountedGpuBytes'] <= SITE_BUDGET, finish
         result['settledStream'] = finish
+        (work / 'streamed-flight-only.json').write_text(json.dumps(result, indent=2, allow_nan=False) + '\n', encoding='utf-8')
         save = work / 'belval-streamed.vsrfederation'
         federation.wait_operation(editor, 'save', path=str(save))
         reopened = federation.wait_operation(editor, 'open', path=str(save))

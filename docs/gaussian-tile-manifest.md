@@ -65,6 +65,12 @@ it together. Evicted allocations continue counting toward the limit until
 the frame fences retire. These limits cover tiled Gaussian assets alongside
 the renderer's other allocation budgets.
 
+Frames containing Gaussian draws also limit growth of the shared OIT node
+pool to 384 MiB across swapchain images, or the renderer's ordinary viewport
+baseline if it is larger. The renderer reports dropped transparent fragments
+if that capacity is exhausted. Before projection, the splat shader rejects
+ellipsoids whose entire three-sigma support is outside a lateral clip plane.
+
 ## Reproduce the Belval flight
 
 The fixture uses the 1.5 km Belval district crop of ACT's 2024 LiDAR and

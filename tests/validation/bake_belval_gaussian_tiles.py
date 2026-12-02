@@ -355,7 +355,7 @@ def main():
         'suggestedFlight': {
             'horizontalReference': 'EPSG:2169', 'coordinateMode': 'project-local east/up/south metres',
             'overviewEyeAndAim': [[1150., 1120., 1280.], [0., 8., 0.]],
-            'inspectionEyeAndAim': [[-91., 28., -17.], [-58.75, 8.55, -51.25]],
+            'inspectionEyeAndAim': [[160., 65., -200.], [-25., 9., -38.]],
             'verticalFovDegrees': 44., 'nearFarMetres': [.1, 6000.],
             'cameraSpeedMetresPerSecond': 120., 'budgetStressBytes': 16 * MIB,
         },
