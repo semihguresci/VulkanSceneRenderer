@@ -170,6 +170,7 @@ struct FrameRecordParams;
 enum class FrameBimFloorPlanRecording;
 class FrameResourceManager;
 class GaussianSplatPass;
+struct GaussianSplatLayerDraw;
 class GraphicsPipelineBuilder;
 class ShaderReloadCandidate;
 class GpuCullManager;
@@ -1406,6 +1407,9 @@ private:
   bool readIfcFederationSitePoint(uint32_t objectIndex, glm::dvec3 projectPoint,
                                  BimCoordinateReadout& readout) const;
   [[nodiscard]] bool hasVisibleIfcTerrain() const;
+  [[nodiscard]] std::span<const GaussianSplatLayerDraw> siteGaussianSplatDraws() const;
+  [[nodiscard]] scene::SceneProviderBounds visibleNeuralCaptureBounds() const;
+  void appendNeuralCaptureTelemetry(nlohmann::json& json) const;
   void clearIfcTerrainPick();
   bool selectIfcTerrainAtCursor(uint32_t objectIndex, const container::gpu::CameraData& camera,
       VkExtent2D extent, double x, double y, const container::gpu::SceneClipState& boxClip,

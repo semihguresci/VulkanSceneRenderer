@@ -1,6 +1,7 @@
 #include "Container/utility/GuiManager.h"
 
 #include "Container/utility/NativeModelPicker.h"
+#include "Container/utility/NeuralCaptureRegistration.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/SiteSectionGeology.h"
 #include "Container/utility/SurveySection.h"
@@ -1001,7 +1002,7 @@ void GuiManager::setIfcSourcesUiState(IfcSourcesUiState state) {
   const bool sourceWorkspaceChanged = state.rows.empty() != ifcSourcesUiState_.rows.empty() ||
       (!state.rows.empty() && state.rows.front().key != ifcSourcesUiState_.rows.front().key);
   const auto &oldSite = ifcSourcesUiState_.site;
-  const bool siteWorkspaceChanged = sourceWorkspaceChanged || state.site.has_value() != oldSite.has_value() ||
+  const bool siteWorkspaceChanged = sourceWorkspaceChanged || bool(state.site) != bool(oldSite) ||
       (!state.workspacePath.empty() && !ifcSourcesUiState_.workspacePath.empty() &&
        state.workspacePath != ifcSourcesUiState_.workspacePath);
   const bool frameChanged = state.site && oldSite && state.site->frame != oldSite->frame;
@@ -2093,10 +2094,12 @@ void GuiManager::drawIfcSiteMapOverlay(const GuiPanelBounds &clipBounds, const g
 
 void GuiManager::drawIfcSiteLayers(const util::SiteWorkspace &site) {
   const auto &state = ifcSourcesUiState_;
+  drawIfcNeuralCaptures(site);
   ImGui::TextWrapped("Register local terrain, imagery, or survey files in the site's projected CRS. "
                      "Reproject data in another CRS before registering it.");
   for (size_t index = 0; index < site.layers.size(); ++index) {
     const auto &layer = site.layers[index];
+    if (layer.neuralCapture) continue;
     ImGui::PushID(layer.key.c_str());
     std::string label = layer.name.empty() ? util::pathToUtf8(layer.path.filename()) : layer.name;
     if (label.empty()) label = layer.key;
@@ -2214,6 +2217,123 @@ void GuiManager::drawIfcSiteLayers(const util::SiteWorkspace &site) {
   }
   ImGui::EndDisabled();
   ImGui::EndDisabled();
+  ImGui::TreePop();
+}
+
+void GuiManager::drawIfcNeuralCaptures(const util::SiteWorkspace& site) {
+  const auto& state = ifcSourcesUiState_;
+  const auto hasCapture = std::ranges::any_of(site.layers, [](const auto& layer) { return layer.neuralCapture.has_value(); });
+  if (!ImGui::TreeNodeEx("Neural site captures", hasCapture ? ImGuiTreeNodeFlags_DefaultOpen : 0)) return;
+
+  const auto sameLineIfFits = [](const char* label) {
+    const auto& style = ImGui::GetStyle();
+    const float width = ImGui::CalcTextSize(label).x + style.FramePadding.x * 2.0f;
+    const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right)
+      ImGui::SameLine();
+  };
+  const auto drawRms = [](const char* label, const util::NeuralCaptureResidualTotals& totals) {
+    if (totals.count == 0) {
+      ImGui::TextDisabled("%s: none", label);
+      return;
+    }
+    if (totals.horizontalRmsMetres)
+      ImGui::TextWrapped("%s (%zu): horizontal RMS %.4g m", label, totals.count, *totals.horizontalRmsMetres);
+    if (totals.verticalRmsMetres)
+      ImGui::TextWrapped("Vertical RMS %.4g m", *totals.verticalRmsMetres);
+  };
+  for (size_t index = 0; index < site.layers.size(); ++index) {
+    const auto& layer = site.layers[index];
+    if (!layer.neuralCapture) continue;
+    const auto& capture = *layer.neuralCapture;
+    const auto row = std::ranges::find(state.neuralCaptures, layer.key, &IfcNeuralCaptureUi::key);
+    const bool renderable = row != state.neuralCaptures.end() && row->canFrame;
+    ImGui::PushID(layer.key.c_str());
+    if (ImGui::TreeNodeEx("Capture", 0, "%s", layer.name.c_str())) {
+      const auto* kind = capture.representation == util::NeuralCaptureRepresentation::GaussianSplats
+          ? "Gaussian splats" : "NeRF pose reference";
+      ImGui::Text("%s", kind);
+      ImGui::TextWrapped("%s", util::pathToUtf8(layer.path).c_str());
+      if (index < state.siteLayerDiagnostics.size() && !state.siteLayerDiagnostics[index].empty())
+        ImGui::TextWrapped("%s", state.siteLayerDiagnostics[index].c_str());
+      ImGui::TextWrapped("Survey CRS %s (%s)", layer.horizontalReference.c_str(),
+          kSiteAxisLabels[static_cast<size_t>(layer.axisOrder)]);
+      ImGui::TextWrapped("Height reference: %s", layer.verticalReference.empty() ? "Unknown" : layer.verticalReference.c_str());
+      ImGui::TextWrapped("Capture %s (%s), %zu calibrated cameras", capture.provenance.captureId.c_str(),
+          capture.provenance.method.c_str(), capture.cameras.size());
+      if (row != state.neuralCaptures.end() && row->fit) {
+        const auto& fit = *row->fit;
+        ImGui::TextWrapped("%s, %.12g m per source unit (%s)",
+            capture.surveyTransform ? "Supplied survey transform" : "Fitted similarity", fit.scaleMetresPerUnit,
+            capture.sourceUnits.c_str());
+        if (!fit.verticalDiagnostic.empty()) ImGui::TextWrapped("%s", fit.verticalDiagnostic.c_str());
+        if (!fit.geometryDiagnostic.empty()) ImGui::TextWrapped("%s", fit.geometryDiagnostic.c_str());
+        drawRms(capture.surveyTransform ? "Registration observations" : "Fit controls", fit.fit);
+        drawRms("Withheld checks", fit.check);
+        if (!fit.residuals.empty() && ImGui::TreeNode("Control point residuals")) {
+          if (ImGui::BeginTable("Control residuals", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableSetupColumn("Point");
+            ImGui::TableSetupColumn("Horizontal (m)");
+            ImGui::TableSetupColumn("Vertical (m)");
+            ImGui::TableHeadersRow();
+            for (size_t control = 0; control < fit.residuals.size(); ++control) {
+              const auto& residual = fit.residuals[control];
+              ImGui::TableNextRow();
+              ImGui::TableNextColumn();
+              ImGui::Text("%s %zu", capture.controls[control].checkOnly ? "Check" :
+                  capture.surveyTransform ? "Observation" : "Fit", control + 1);
+              ImGui::TableNextColumn();
+              ImGui::Text("%.5g", residual.horizontalMetres);
+              ImGui::TableNextColumn();
+              if (residual.verticalMetres) ImGui::Text("%+.5g", *residual.verticalMetres);
+              else ImGui::TextDisabled("Unavailable");
+            }
+            ImGui::EndTable();
+          }
+          ImGui::TreePop();
+        }
+      }
+      ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
+      ImGui::BeginDisabled(!renderable);
+      bool visible = capture.visible;
+      if (ImGui::Checkbox("Visible in raster views", &visible))
+        queueIfcSourcesRequest({.command = IfcSourcesCommand::SetNeuralCaptureVisibility, .sourceKey = layer.key,
+                                .visible = visible});
+      ImGui::BeginDisabled(!visible);
+      if (ImGui::Button("Frame capture"))
+        queueIfcSourcesRequest({.command = IfcSourcesCommand::FrameNeuralCapture, .sourceKey = layer.key});
+      ImGui::EndDisabled();
+      ImGui::EndDisabled();
+      sameLineIfFits("Remove capture");
+      if (ImGui::Button("Remove capture"))
+        queueIfcSourcesRequest({.command = IfcSourcesCommand::RemoveSiteLayer, .sourceKey = layer.key});
+      ImGui::EndDisabled();
+      ImGui::TreePop();
+    }
+    ImGui::PopID();
+  }
+  if (site.layers.size() < util::kMaxSiteLayers) {
+    ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
+    if (SiteTextInput("Surveyed capture manifest", ifcNeuralCapturePath_)) ifcNeuralCapturePickerError_.clear();
+    if (ImGui::Button("Browse manifests...")) {
+      try {
+        auto* owner = static_cast<GLFWwindow*>(ImGui::GetMainViewport()->PlatformHandle);
+        if (const auto path = PickNativeNeuralCapturePath(owner)) {
+          ifcNeuralCapturePath_ = util::pathToUtf8(*path);
+          ifcNeuralCapturePickerError_.clear();
+        }
+      } catch (const std::exception& error) {
+        ifcNeuralCapturePickerError_ = error.what();
+      }
+    }
+    sameLineIfFits("Register neural capture");
+    ImGui::BeginDisabled(!HasSiteText(ifcNeuralCapturePath_));
+    if (ImGui::Button("Register neural capture"))
+      queueIfcSourcesRequest({.command = IfcSourcesCommand::RegisterNeuralCapture, .path = ifcNeuralCapturePath_});
+    ImGui::EndDisabled();
+    if (!ifcNeuralCapturePickerError_.empty()) ImGui::TextWrapped("%s", ifcNeuralCapturePickerError_.c_str());
+    ImGui::EndDisabled();
+  }
   ImGui::TreePop();
 }
 
@@ -2369,8 +2489,10 @@ void GuiManager::drawIfcSiteChecks(const util::SiteWorkspace &site) {
     ImGui::TextWrapped("Register a layer to compare a project point with a surveyed point.");
     return;
   }
-  const auto firstCheckLayer = std::ranges::find_if(site.layers,
-      [](const auto& layer) { return layer.kind != util::SiteLayerKind::Geology; });
+  const auto canCompareLayer = [](const auto& layer) {
+    return layer.kind != util::SiteLayerKind::Geology && !layer.neuralCapture;
+  };
+  const auto firstCheckLayer = std::ranges::find_if(site.layers, canCompareLayer);
   if (firstCheckLayer == site.layers.end()) {
     ImGui::TextWrapped("Register a terrain, imagery, survey, or vector layer to create a control check.");
     return;
@@ -2379,7 +2501,7 @@ void GuiManager::drawIfcSiteChecks(const util::SiteWorkspace &site) {
     return;
   ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
   auto layer = std::ranges::find(site.layers, ifcSiteCheckLayerKey_, &util::SiteLayer::key);
-  if (layer == site.layers.end() || layer->kind == util::SiteLayerKind::Geology) {
+  if (layer == site.layers.end() || !canCompareLayer(*layer)) {
     layer = firstCheckLayer;
     ifcSiteCheckLayerKey_ = layer->key;
   }
@@ -2387,7 +2509,7 @@ void GuiManager::drawIfcSiteChecks(const util::SiteWorkspace &site) {
   ImGui::SetNextItemWidth(-1.0f);
   if (ImGui::BeginCombo("##CheckLayer", layer->name.c_str())) {
     for (auto entry = site.layers.begin(); entry != site.layers.end(); ++entry) {
-      if (entry->kind == util::SiteLayerKind::Geology) continue;
+      if (!canCompareLayer(*entry)) continue;
       ImGui::PushID(entry->key.c_str());
       if (ImGui::Selectable(entry->name.c_str(), entry == layer)) {
         layer = entry;

@@ -103,6 +103,22 @@ TEST_F(GaussianSplatPlyTest, RejectsTruncatedPartialOverBudgetAndCancelledInput)
   EXPECT_EQ(loadGaussianSplatPly(path_, 8192).sphericalHarmonicCoefficientCount(), 1);
 }
 
+TEST_F(GaussianSplatPlyTest, SubtractsDoubleSourceOriginBeforeConvertingPositionsToFloat) {
+  const glm::dvec3 origin{450000, 32, 5410000};
+  {
+    std::ofstream file(path_, std::ios::binary);
+    file << "ply\nformat ascii 1.0\nelement vertex 1\n"
+         << "property double x\nproperty double y\nproperty double z\n"
+         << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+         << "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+         << "property float opacity\nproperty float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\nend_header\n"
+         << "450000.0078125 32.125 5409999.9375 1 0 0 0 0 0 0 1 0 0 0\n";
+  }
+  const auto asset = loadGaussianSplatPly(path_, 8192, {}, origin);
+  ASSERT_EQ(asset.splatCount(), 1);
+  EXPECT_EQ(asset.fields.front().splats.front().position, glm::vec3(0.0078125f, 0.125f, -0.0625f));
+}
+
 TEST_F(GaussianSplatPlyTest, NormalSceneLoaderPublishesOneAuthoredNodeAndNoTriangleMeshes) {
   write(false, 1, 0);
   container::geometry::gltf::LoadOptions options;

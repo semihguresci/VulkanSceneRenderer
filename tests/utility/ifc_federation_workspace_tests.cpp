@@ -2,6 +2,7 @@
 
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/ModelImportCancellation.h"
+#include "Container/utility/NeuralCaptureSiteLayer.h"
 #include "Container/utility/Platform.h"
 
 #include <gtest/gtest.h>
@@ -194,6 +195,181 @@ TEST_F(IfcFederationWorkspaceTests, SavesIfcReferenceEvidenceWithoutASiteAndReje
   corrupt.replace(axis, std::string_view("ifcEngineeringXYZ").size(), "northingEastingHeight");
   writeFileAtomically(manifest_, corrupt);
   EXPECT_THROW((void)LoadIfcFederationWorkspace(manifest_), std::invalid_argument);
+}
+
+TEST_F(IfcFederationWorkspaceTests, RegistersNeuralCaptureFromSurveyControlsOrSuppliedTransform) {
+  const auto assets = current_ / "models";
+  const auto source = assets / "registered.ply";
+  const auto image = assets / "camera.png";
+  const auto sidecar = assets / "registered.vsrneuralcapture";
+  writeFileAtomically(source, "capture revision witness");
+  writeFileAtomically(image, "camera revision witness");
+  const auto fileRecord = [](std::string_view filename, const ContentFingerprint& fingerprint) {
+    return "{\"path\":\"" + std::string(filename) + "\",\"fingerprint\":{\"sha256\":\"" +
+        fingerprint.digest + "\",\"byteSize\":" + std::to_string(fingerprint.byteSize) + "}}";
+  };
+  const auto assetRecord = fileRecord("registered.ply", FingerprintFileContent(source));
+  const auto cameraRecord = fileRecord("camera.png", FingerprintFileContent(image));
+  constexpr std::string_view controls = R"([
+    {"source":[1000,2000,3000],"surveyTarget":[5789012.5,512345.25,72.25],"checkOnly":false},
+    {"source":[1002,2000,3000],"surveyTarget":[5789016.5,512345.25,72.25],"checkOnly":false},
+    {"source":[1000,2003,3000],"surveyTarget":[5789012.5,512339.25,72.25],"checkOnly":false},
+    {"source":[1000,2000,3001],"surveyTarget":[5789012.5,512345.25,74.25],"checkOnly":false},
+    {"source":[1001,2001,3001],"surveyTarget":[5789014.5,512343.25,74.26],"checkOnly":true}])";
+  constexpr std::string_view supplied = R"({"origin":[5789012.5,512345.25,72.25],
+    "surveyFromRebasedSource":[0,0,-2,0,0,2,0,0,2,0,0,0,0,0,0,1]})";
+  const auto manifest = [&](std::string_view transform, std::string_view controlList, std::string_view height) {
+    return std::string(R"({"format":"VulkanSceneRendererNeuralCapture","version":1,"key":"registered",
+      "name":"Registered capture","representation":"gaussianSplats","sourceAxes":"zUp",
+      "sourceUnits":"reconstructionUnits","sourceOrigin":[1000,3000,-2000],
+      "horizontalReference":"EPSG:25832","axisOrder":"northingEastingHeight","metresPerSurveyUnit":1,
+      "provenance":{"captureId":"known-scan","method":"photogrammetry","capturedAt":"2026-11-20",
+        "producer":"Surveyor","notes":"Site capture"},"cameras":[{"id":"camera-1","image":"camera.png",
+        "sourceFromCamera":[1,0,0,0,0,1,0,0,0,0,1,0,1001,3000,-2000,1],
+        "width":640,"height":480,"fx":500,"fy":501,"cx":320,"cy":240,"distortion":[0.1,0,0,0,0]}],
+      "source":)") + assetRecord + ",\"dependencies\":[" + cameraRecord + "],\"verticalReference\":" +
+        std::string(height) + ",\"surveyTransform\":" + std::string(transform) + ",\"controls\":" +
+        std::string(controlList) + '}';
+  };
+  const SiteFrame frame{.horizontalReference = "EPSG:25832", .verticalReference = "DHHN2016",
+      .originMetres = {512345, 5789012, 72}, .projectXAngleDegrees = 90};
+  writeFileAtomically(sidecar, manifest("null", controls, R"("DHHN2016")"));
+  auto layer = LoadNeuralCaptureSiteLayer(sidecar, frame);
+  ASSERT_TRUE(layer.neuralCapture);
+  EXPECT_FALSE(layer.neuralCapture->surveyTransform);
+  EXPECT_EQ(layer.neuralCapture->provenance.captureId, "known-scan");
+  ASSERT_EQ(layer.neuralCapture->cameras.size(), 1u);
+  EXPECT_DOUBLE_EQ(layer.neuralCapture->cameras.front().fy, 501.0);
+  EXPECT_EQ(layer.neuralCapture->cameras.front().image, fs::path("camera.png"));
+  const auto fitted = EvaluateSiteNeuralCapture(frame, layer);
+  EXPECT_NEAR(fitted.scaleMetresPerUnit, 2.0, 1e-10);
+  EXPECT_EQ(fitted.fit.count, 4u);
+  ASSERT_TRUE(fitted.fit.horizontalMaximumMetres);
+  EXPECT_NEAR(*fitted.fit.horizontalMaximumMetres, 0.0, 1e-10);
+  ASSERT_TRUE(fitted.residuals.back().verticalMetres);
+  EXPECT_NEAR(*fitted.residuals.back().verticalMetres, -0.01, 1e-10);
+
+  writeFileAtomically(sidecar, manifest(supplied, controls, R"("DHHN2016")"));
+  const auto survey = LoadNeuralCaptureSiteLayer(sidecar, frame);
+  for (size_t i = 0; i < layer.projectFromSource.size(); ++i)
+    EXPECT_NEAR(survey.projectFromSource[i], layer.projectFromSource[i], 1e-10);
+  const auto project = NeuralCaptureProjectPoint(SiteNeuralCaptureTransform(survey), {1001, 3001, -2001});
+  EXPECT_EQ(project, (SitePoint{2.5, 2.25, -1.75}));
+  writeFileAtomically(sidecar, manifest(supplied, "[]", R"("DHHN2016")"));
+  const auto suppliedOnly = EvaluateSiteNeuralCapture(frame, LoadNeuralCaptureSiteLayer(sidecar, frame));
+  EXPECT_FALSE(suppliedOnly.weakGeometry);
+  EXPECT_TRUE(suppliedOnly.geometryDiagnostic.empty());
+  EXPECT_EQ(suppliedOnly.check.count, 0u);
+  auto rebased = survey;
+  const SiteFrame shifted{.horizontalReference = frame.horizontalReference, .verticalReference = frame.verticalReference,
+      .originMetres = {512340, 5789000, 70}, .projectXAngleDegrees = -30};
+  RebuildSiteNeuralCaptureLayer(shifted, rebased);
+  auto originalWorld = SiteCoordinates(frame, project);
+  auto shiftedWorld = SiteCoordinates(shifted,
+      NeuralCaptureProjectPoint(SiteNeuralCaptureTransform(rebased), {1001, 3001, -2001}));
+  for (size_t i = 0; i < originalWorld.size(); ++i) EXPECT_NEAR(originalWorld[i], shiftedWorld[i], 1e-9);
+
+  writeFileAtomically(sidecar, manifest("null", "[]", R"("DHHN2016")"));
+  EXPECT_THROW((void)LoadNeuralCaptureSiteLayer(sidecar, frame), std::invalid_argument);
+  writeFileAtomically(sidecar, manifest(supplied, controls, R"("Other survey datum")"));
+  const auto mismatch = LoadNeuralCaptureSiteLayer(sidecar, frame);
+  EXPECT_EQ(SiteNeuralCaptureHeightStatus(frame, mismatch), NeuralCaptureHeightStatus::Mismatch);
+  EXPECT_FALSE(EvaluateSiteNeuralCapture(frame, mismatch).residuals.back().verticalMetres);
+  writeFileAtomically(sidecar, manifest("null", controls, "null"));
+  layer = LoadNeuralCaptureSiteLayer(sidecar, frame);
+  EXPECT_EQ(SiteNeuralCaptureHeightStatus(frame, layer), NeuralCaptureHeightStatus::Unknown);
+  EXPECT_FALSE(EvaluateSiteNeuralCapture(frame, layer).residuals.back().verticalMetres);
+
+  auto captured = workspace();
+  layer.neuralCapture->visible = false;
+  captured.site = SiteWorkspace{.frame = frame, .layers = {layer}};
+  SaveIfcFederationWorkspace(manifest_, captured);
+  EXPECT_NE(ReadText(manifest_).find("\"version\":7"), std::string::npos);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+  auto tampered = captured;
+  tampered.site->layers.front().projectFromSource[12] += 0.1;
+  EXPECT_THROW(ValidateIfcFederationWorkspace(tampered), std::invalid_argument);
+
+  auto foreign = captured;
+#ifdef _WIN32
+  const fs::path foreignPath("/survey/archive/registered.ply");
+#else
+  const fs::path foreignPath("R:/survey/archive/registered.ply");
+#endif
+  ASSERT_FALSE(foreignPath.is_absolute());
+  foreign.site->layers.front().path = foreignPath;
+  const auto foreignWorkspace = manifest_.parent_path() / "foreign.vsrfederation";
+  SaveIfcFederationWorkspace(foreignWorkspace, foreign);
+  const auto foreignReopened = LoadIfcFederationWorkspace(foreignWorkspace);
+  ASSERT_TRUE(foreignReopened.site);
+  const auto& foreignLayer = foreignReopened.site->layers.front();
+  EXPECT_EQ(foreignLayer.path, foreignPath);
+  try {
+    InspectSiteNeuralCaptureAssets(foreignLayer);
+    ADD_FAILURE() << "Inspection accepted a foreign-root path";
+  } catch (const std::invalid_argument& error) {
+    EXPECT_NE(std::string_view(error.what()).find("path is unavailable on this computer"), std::string_view::npos);
+  }
+
+  const auto moved = fixture_ / "moved-neural-capture";
+  fs::rename(current_, moved);
+  const auto movedSidecar = moved / "models" / sidecar.filename();
+  fs::remove(movedSidecar);
+  const auto reopened = LoadIfcFederationWorkspace(moved / "review" / manifest_.filename());
+  ASSERT_TRUE(reopened.site);
+  const auto& reopenedLayer = reopened.site->layers.front();
+  EXPECT_EQ(reopenedLayer.path, moved / "models" / source.filename());
+  EXPECT_EQ(reopenedLayer.neuralCapture, layer.neuralCapture);
+  EXPECT_EQ(reopenedLayer.projectFromSource, layer.projectFromSource);
+  EXPECT_NO_THROW(InspectSiteNeuralCaptureAssets(reopenedLayer));
+  writeFileAtomically(moved / "models" / image.filename(), "different camera revision");
+  EXPECT_THROW(InspectSiteNeuralCaptureAssets(reopenedLayer), std::invalid_argument);
+}
+
+TEST_F(IfcFederationWorkspaceTests, BoundsVersionSevenCaptureMetadataAndKeepsLegacyByteLimit) {
+  constexpr auto legacyLimit = 2 * 1024 * 1024;
+  auto captured = workspace();
+  SaveIfcFederationWorkspace(manifest_, captured);
+  auto oversizedLegacy = ReadText(manifest_);
+  oversizedLegacy.resize(legacyLimit + 1, ' ');
+  writeFileAtomically(manifest_, oversizedLegacy);
+  EXPECT_THROW((void)LoadIfcFederationWorkspace(manifest_), std::invalid_argument);
+
+  captured.site = SiteWorkspace{.frame = {.horizontalReference = "EPSG:25832", .verticalReference = "DHHN2016",
+      .originMetres = {512345, 5789012, 72}}};
+  const auto source = current_ / "models" / "capture.ply";
+  writeFileAtomically(source, "capture revision witness");
+  const auto fingerprint = FingerprintFileContent(source);
+  auto image = fs::path("calibration");
+  for (int level = 0; level < 11; ++level) image /= std::string(200, 'a');
+  image /= "panorama.png";
+  SiteLayer layer{.key = "capture", .name = "Large camera catalogue", .kind = SiteLayerKind::NeuralCapture,
+      .path = source, .fingerprint = fingerprint, .horizontalReference = captured.site->frame.horizontalReference,
+      .verticalReference = captured.site->frame.verticalReference,
+      .neuralCapture = SiteNeuralCapture{.sourceUnits = "reconstructionUnits",
+          .surveyTransform = SiteNeuralCaptureSurveyTransform{captured.site->frame.originMetres, kIdentity},
+          .provenance = {.captureId = "panorama", .method = "photogrammetry"},
+          .dependencies = {{image, fingerprint}}}};
+  for (int index = 0; index < 1024; ++index)
+    layer.neuralCapture->cameras.push_back({.id = "camera-" + std::to_string(index), .image = image,
+        .sourceFromCamera = kIdentity, .width = 640, .height = 480, .fx = 500, .fy = 500, .cx = 320, .cy = 240});
+  RebuildSiteNeuralCaptureLayer(captured.site->frame, layer);
+  captured.site->layers.push_back(layer);
+  SaveIfcFederationWorkspace(manifest_, captured);
+  EXPECT_GT(fs::file_size(manifest_), legacyLimit);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+
+  auto oversized = captured;
+  for (int index = 1; index < 3; ++index) {
+    layer.key = "capture-" + std::to_string(index);
+    oversized.site->layers.push_back(layer);
+  }
+  EXPECT_NO_THROW(ValidateIfcFederationWorkspace(oversized));
+  layer.key = "capture-3";
+  oversized.site->layers.push_back(layer);
+  EXPECT_THROW(ValidateIfcFederationWorkspace(oversized), std::invalid_argument);
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, oversized), std::invalid_argument);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
 }
 
 TEST_F(IfcFederationWorkspaceTests, ReopensTerrainCropWithIndependentElevationUnits) {

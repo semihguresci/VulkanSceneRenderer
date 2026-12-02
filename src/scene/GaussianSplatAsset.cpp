@@ -299,10 +299,11 @@ PlyAttributes findPlyAttributes(const PlyHeader& header) {
 }
 
 void appendPlySplat(GaussianSplatField& field, const PlyAttributes& attributes,
-                    const std::array<double, kMaximumPlyProperties>& values) {
+                    const std::array<double, kMaximumPlyProperties>& values,
+                    const glm::dvec3& sourceOrigin) {
   GaussianSplat splat;
   for (glm::length_t axis = 0; axis < 3; ++axis) {
-    splat.position[axis] = checkedFloat(values[attributes.position[axis]]);
+    splat.position[axis] = checkedFloat(values[attributes.position[axis]] - sourceOrigin[axis]);
     const double logarithm = checkedFloat(values[attributes.scale[axis]]);
     splat.scale[axis] = checkedFloat(std::exp(logarithm));
   }
@@ -625,7 +626,8 @@ uint32_t GaussianSplatAsset::sphericalHarmonicCoefficientCount() const {
 }
 
 GaussianSplatAsset loadGaussianSplatPly(const std::filesystem::path& path,
-                                       uintmax_t maxInputBytes, std::stop_token stop) {
+                                       uintmax_t maxInputBytes, std::stop_token stop,
+                                       const glm::dvec3& sourceOrigin) {
   checkStopped(stop);
   const uintmax_t inputBytes = std::filesystem::file_size(path);
   if (inputBytes > maxInputBytes || inputBytes > static_cast<uintmax_t>(std::numeric_limits<std::streamoff>::max()))
@@ -669,7 +671,7 @@ GaussianSplatAsset loadGaussianSplatPly(const std::filesystem::path& path,
         values[i] = readScalar(binaryRow.data() + property.offset, property.scalar);
       }
     }
-    appendPlySplat(field, attributes, values);
+    appendPlySplat(field, attributes, values, sourceOrigin);
   }
   if (header.ascii && (input >> std::ws).peek() != std::char_traits<char>::eof())
     fail("extra data after PLY vertices");

@@ -4,7 +4,8 @@ The private renderer probe uses normal IFC Sources requests and viewport picking
 The run verifies scoped IFC selection, transactional reload, persisted site
 coordinates and control checks, terrain crops, an entrance section, linked
 offline site-map picks, measured survey registration and sections, geology
-evidence, and terrain cut and fill with Vulkan validation.
+evidence, terrain cut and fill, and georeferenced Gaussian captures with
+Vulkan validation.
 """
 
 import argparse
@@ -118,6 +119,8 @@ REQUEST = r'''
           if (action == "analyze-survey-deviation") return Command::AnalyzeSurveyDeviation;
           if (action == "survey-deviation-display") return Command::SetSurveyDeviationDisplay;
           if (action == "export-survey-deviation") return Command::ExportSurveyDeviation;
+          if (action == "register-neural-capture") return Command::RegisterNeuralCapture;
+          if (action == "neural-capture-visibility") return Command::SetNeuralCaptureVisibility;
           throw std::runtime_error("Unknown IFC federation probe action");
         };
         request = ui::IfcSourcesRequest{
@@ -650,6 +653,7 @@ OBSERVATION = r'''
         {"pickedCoordinates", coordinates},
         {"viewpointRestored", viewpointRestored ? Json(*viewpointRestored) : Json(nullptr)},
         {"gpuPickId", pickId ? Json(*pickId) : Json(nullptr)}};
+    appendNeuralCaptureTelemetry(response);
     std::ofstream output("project-response-" + std::to_string(sequence++) + ".json", std::ios::binary);
     output << response.dump() << '\n';
   }
@@ -1895,6 +1899,227 @@ def check_site_map_drape_pixels(editor, work, raster_key, photo_settings, planni
     assert difference['nodata'] <= 4, (draped, base)
 
 
+NEURAL_SITE_WITNESS = (37.5, 10.4375, 11.5)
+NEURAL_SOURCE_ORIGIN = (256.0, 64.0, -128.0)
+NEURAL_PROJECT_ORIGIN = (37.5, 11.6, 11.875)
+NEURAL_SCALE = .75
+NEURAL_HEADING = math.radians(30)
+NEURAL_KEY = 'entrance-capture'
+
+
+def stage_neural_capture(work):
+    from PIL import Image
+
+    from gaussian_splats_runtime_regression import Splat, write_ply
+
+    models = work / 'models'
+    models.mkdir(parents=True)
+    arch = models / 'entrance.ifc'
+    ground = models / 'ground.tif'
+    photo = models / 'site-orthophoto.png'
+    camera = models / 'survey-camera.png'
+    gaussian = models / 'entrance.ply'
+    write_revised_ifc(arch, FIXTURES / 'federation-architecture-millimetres.ifc', 'EPSG:5783')
+    content = arch.read_text(encoding='ascii')
+    old_wall = '#20=IFCCARTESIANPOINT((0.,0.,0.));'
+    assert content.count(old_wall) == 1, arch
+    # IFC engineering coordinates are millimetres east, north, and up.
+    arch.write_text(content.replace(old_wall, '#20=IFCCARTESIANPOINT((37500.,-11500.,10437.5));'),
+                    encoding='ascii', newline='\n')
+    copyfile(TERRAIN_FIXTURES / 'ramp-cross-tile.tif', ground)
+    for path in (photo, photo.with_suffix('.pgw')):
+        copyfile(MAP_FIXTURES / path.name, path)
+    Image.new('RGB', (16, 12), (190, 172, 70)).save(camera)
+
+    cosine, sine = math.cos(NEURAL_HEADING), math.sin(NEURAL_HEADING)
+
+    def source_point(offset):
+        return [origin + value for origin, value in zip(NEURAL_SOURCE_ORIGIN, offset, strict=True)]
+
+    def survey_point(offset, elevation_offset=0):
+        x, y, z = offset
+        east, up, south = NEURAL_PROJECT_ORIGIN
+        east += NEURAL_SCALE * (cosine * x + sine * z)
+        south += NEURAL_SCALE * (-sine * x + cosine * z)
+        up += NEURAL_SCALE * y + elevation_offset
+        # The supplied survey file uses northing, easting, and orthometric height.
+        return [5410000 - south, 450000 + east, 25 + up]
+
+    def at_entrance(x, y, color):
+        return Splat(tuple(source_point((cosine * x / NEURAL_SCALE, y / NEURAL_SCALE,
+                                         sine * x / NEURAL_SCALE))), (.24, .24, .10), color, opacity=.96)
+
+    write_ply(gaussian, [at_entrance(-1.25, .20, (1., .015, .89)),
+                         at_entrance(1.25, -.20, (.015, 1., .90))], degree1=False)
+    controls = [{'source': source_point(offset), 'surveyTarget': survey_point(offset), 'checkOnly': False}
+                for offset in ((0, 0, 0), (2, 0, 0), (0, 1.5, 0), (0, 0, 3))]
+    withheld = (1, .5, -1.2)
+    controls.append({'source': source_point(withheld), 'surveyTarget': survey_point(withheld, .02), 'checkOnly': True})
+    manifest = {
+        'format': 'VulkanSceneRendererNeuralCapture', 'version': 1, 'key': NEURAL_KEY, 'name': 'Entrance capture',
+        'representation': 'gaussianSplats', 'sourceAxes': 'yUp', 'sourceUnits': 'reconstructionUnits',
+        'source': {'path': gaussian.name, 'fingerprint': fingerprint(gaussian)},
+        'sourceOrigin': NEURAL_SOURCE_ORIGIN, 'horizontalReference': 'EPSG:25832', 'verticalReference': 'EPSG:5783',
+        'axisOrder': 'northingEastingHeight', 'metresPerSurveyUnit': 1, 'surveyTransform': None,
+        'controls': controls,
+        'provenance': {'captureId': 'survey-entrance-01', 'method': 'photogrammetry', 'capturedAt': '2026-10-08',
+                       'producer': 'Container validation', 'notes': 'Synthetic surveyed entrance reference'},
+        'dependencies': [{'path': camera.name, 'fingerprint': fingerprint(camera)}],
+        'cameras': [{'id': 'entrance-camera-01', 'image': camera.name,
+                     'sourceFromCamera': [1, 0, 0, 0, 0, -1, 0, 0, 0, 0, -1, 0, *source_point((0, 2, 4)), 1],
+                     'width': 16, 'height': 12, 'fx': 15, 'fy': 15, 'cx': 7.5, 'cy': 5.5, 'distortion': None}],
+    }
+    survey_similarity = [NEURAL_SCALE * cosine, 0, -NEURAL_SCALE * sine, 0,
+                         0, NEURAL_SCALE, 0, 0, NEURAL_SCALE * sine, 0, NEURAL_SCALE * cosine, 0]
+    supplied = {'origin': survey_point((0, 0, 0)), 'surveyFromRebasedSource': [*survey_similarity, 0, 0, 0, 1]}
+    cases = {
+        'fit': manifest,
+        'supplied': {**manifest, 'key': 'supplied-capture', 'name': 'Supplied capture transform',
+                     'surveyTransform': supplied},
+        'missing': {**manifest, 'key': 'missing-controls', 'name': 'Missing fit controls', 'controls': controls[-1:]},
+        'datum': {**manifest, 'key': 'datum-mismatch', 'name': 'Mismatched vertical datum',
+                  'verticalReference': 'EPSG:5703'},
+        'unknown': {**manifest, 'key': 'unknown-height', 'name': 'Unknown vertical datum', 'verticalReference': None},
+    }
+    for case, description in cases.items():
+        path = models / f'neural-{case}.json'
+        path.write_text(json.dumps(description, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+        cases[case] = path
+    return arch, ground, photo, cases, [*survey_similarity, *NEURAL_PROJECT_ORIGIN, 1]
+
+
+def neural_layer(state, key):
+    layers = [row for row in state['neuralCaptures']['layers'] if row['key'] == key]
+    assert len(layers) == 1, (key, state['neuralCaptures'])
+    return layers[0]
+
+
+def check_neural_fit(state, key, expected):
+    layer = neural_layer(state, key)
+    assert layer['splatCount'] == 2 and layer['visible'] and layer['renderable'], layer
+    assert layer['cameraCount'] == 1 and not layer['heightDiagnostic'] and not layer['geometryDiagnostic'], layer
+    assert math.isclose(layer['scaleMetresPerUnit'], NEURAL_SCALE, rel_tol=0, abs_tol=1e-7), layer
+    observed = layer['projectFromRebasedSource']
+    assert all(abs(actual - target) < 1e-7 for actual, target in zip(observed, expected, strict=True)), layer
+    assert layer['fitRms']['horizontalMetres'] < 1e-7 and layer['fitRms']['verticalMetres'] < 1e-7, layer
+    assert layer['checkRms']['horizontalMetres'] < 1e-7, layer
+    assert math.isclose(layer['checkRms']['verticalMetres'], .02, rel_tol=0, abs_tol=1e-7), layer
+    bounds = layer['projectBounds']
+    point([(lo + hi) / 2 for lo, hi in zip(bounds['min'], bounds['max'], strict=True)], NEURAL_PROJECT_ORIGIN)
+    assert 2.49 < bounds['max'][0] - bounds['min'][0] < 5, bounds
+    return layer
+
+
+def capture_neural_views(editor, work, prefix):
+    import numpy as np
+    from PIL import Image
+
+    def screenshot(label):
+        path = work / f'{prefix}-{label}.png'
+        editor.command('screenshot', path=str(path))
+        with Image.open(wait_for_png(editor, path)) as image:
+            return np.array(image.convert('RGB'), dtype=np.int16)
+
+    positions = {}
+    x, y, z = NEURAL_PROJECT_ORIGIN
+    for label, distance in (('overview', 26), ('close', 4.5)):
+        editor.command('aim', eye=(x, y + .2 * distance, z + distance), yaw=90,
+                       pitch=-math.degrees(math.atan(.2)))
+        editor.command('snapshot')
+        shown = screenshot(label)
+        wait_operation(editor, 'neural-capture-visibility', sourceKey=NEURAL_KEY, visible=False)
+        editor.command('snapshot')
+        hidden = screenshot(f'{label}-without-capture')
+        wait_operation(editor, 'neural-capture-visibility', sourceKey=NEURAL_KEY, visible=True)
+        assert shown.shape == hidden.shape, (shown.shape, hidden.shape)
+        changed = np.max(np.abs(shown - hidden), axis=2) > 25
+        red, green, blue = np.moveaxis(shown, -1, 0)
+        colors = ((red > green + 35) & (blue > green + 35), (green > red + 35) & (blue > red + 35))
+        centers = []
+        for color in colors:
+            rows, columns = np.nonzero(changed & color)
+            assert len(columns) >= 5, (prefix, label, len(columns))
+            centers.append((float(columns.mean()), float(rows.mean())))
+        assert centers[1][0] - centers[0][0] > 12, (prefix, label, centers)
+        midpoint = tuple((first + second) / 2 for first, second in zip(*centers, strict=True))
+        assert math.dist(midpoint, (shown.shape[1] / 2, shown.shape[0] / 2)) < 20, (prefix, label, centers)
+        positions[label] = centers
+    overview, close = positions['overview'], positions['close']
+    assert abs(close[0][0] - close[1][0]) > 3 * abs(overview[0][0] - overview[1][0]), positions
+    return positions
+
+
+def exercise_neural_capture(probe, work, expected_revision):
+    arch, ground, photo, cases, transform = stage_neural_capture(work)
+    workspace = work / 'entrance.vsrfederation'
+    environment, flags = editor_settings(work)
+    settings = environment, [*flags, '--exposure', '1', '--tone-map', 'neutral']
+    registration = {'horizontalReference': '', 'verticalReference': '', 'axisOrder': 'ENH', 'metresPerUnit': 1}
+    easting, northing = 450000 + NEURAL_SITE_WITNESS[0], 5410000 - NEURAL_SITE_WITNESS[2]
+
+    def check_context(editor, state, arch_key, ground_key):
+        wall = occurrence(state, arch_key, WALL_SOURCE_ID)
+        point(wall['origin'], NEURAL_SITE_WITNESS, tolerance=3e-4)
+        # Pick the ramp a metre in front of the wall to avoid hitting the wall face.
+        ramp = (37.5, 10.5625, 12.5)
+        check_terrain_pick(terrain_pick_at(editor, ramp), ground_key, ramp, 35.5625)
+        located = locate_site_map(editor, (easting, northing))
+        assert located['imageryName'] == 'Orthophoto' and located['imagePixel'] == [2, 2], located
+        point(located['projectMetres'], NEURAL_SITE_WITNESS)
+
+    with running_editor(probe, work / 'editor-create', settings, expected_revision) as editor:
+        architecture = wait_operation(editor, 'add', path=str(arch), name='Architecture')
+        arch_key = source(architecture, 'Architecture')['key']
+        terrain = wait_operation(editor, 'add-site-layer', **registration, name='Ground DTM', path=str(ground),
+                                 terrain={'role': 'ground', 'window': [14, 4, 8, 8]})
+        ground_key = terrain['site']['layers'][0]['key']
+        orthophoto = wait_operation(editor, 'add-site-layer', **{**registration, 'horizontalReference': 'EPSG:25832'},
+                                     path=str(photo), name='Orthophoto', map={'kind': 'imagery', 'opacity': .8})
+        wait_site_map_preview(editor, orthophoto)
+        check_context(editor, orthophoto, arch_key, ground_key)
+        fitted = wait_operation(editor, 'register-neural-capture', path=str(cases['fit']))
+        before = check_neural_fit(fitted, NEURAL_KEY, transform)
+        project_before = capture_neural_views(editor, work, 'created')
+        wait_operation(editor, 'save', path=str(workspace))
+
+    saved = json.loads(workspace.read_text(encoding='utf-8'))
+    layers = saved['site']['layers']
+    persisted = next(layer for layer in layers if layer['key'] == NEURAL_KEY)
+    assert persisted['kind'] == 'neuralCapture' and persisted['verticalReference'] == 'EPSG:5783', persisted
+    capture = persisted['neuralCapture']
+    assert capture['provenance']['captureId'] == 'survey-entrance-01', capture
+    assert [camera['id'] for camera in capture['cameras']] == ['entrance-camera-01'], capture
+    assert not Path(persisted['path']).is_absolute(), persisted
+
+    with running_editor(probe, work / 'editor-reopen', settings, expected_revision) as editor:
+        reopened = wait_operation(editor, 'open', path=str(workspace))
+        wait_site_map_preview(editor, reopened)
+        check_context(editor, reopened, arch_key, ground_key)
+        after = check_neural_fit(reopened, NEURAL_KEY, transform)
+        assert after == before, (before, after)
+        project_after = capture_neural_views(editor, work, 'reopened')
+        for label in project_before:
+            for created, reopened in zip(project_before[label], project_after[label], strict=True):
+                assert math.dist(created, reopened) <= 2, (label, created, reopened)
+
+        supplied = wait_operation(editor, 'register-neural-capture', path=str(cases['supplied']))
+        check_neural_fit(supplied, 'supplied-capture', transform)
+        editor.command('register-neural-capture', path=str(cases['missing']))
+        missing = editor.state('reject absent fit controls', lambda state: not state['busy'] and state['failed'])
+        assert 'fit controls' in missing['diagnostic'].lower() and missing['generation'] == supplied['generation'], missing
+        assert missing['neuralCaptures'] == supplied['neuralCaptures'], missing
+
+        for case, key, diagnostic in (('datum', 'datum-mismatch', 'incompatible'), ('unknown', 'unknown-height', 'unknown')):
+            unresolved = wait_operation(editor, 'register-neural-capture', path=str(cases[case]))
+            layer = neural_layer(unresolved, key)
+            assert diagnostic in layer['heightDiagnostic'].lower(), layer
+            assert not layer['renderable'] and layer['checkRms'].get('verticalMetres') is None, layer
+            assert layer['checkRms']['horizontalMetres'] < 1e-7, layer
+            check_neural_fit(unresolved, NEURAL_KEY, transform)
+    print(f'Neural capture, IFC, georeferenced terrain and orthophoto verified in {work}. '
+          f'Viewport color centers before reopen {project_before}, after reopen {project_after}.', flush=True)
+
+
 def exercise_site_map(probe, work, expected_revision):
     models = work / 'models'
     reviews = work / 'review'
@@ -2459,6 +2684,7 @@ def main():
     workflow.add_argument('--survey-section-only', action='store_true', help='Run only registered observations in site sections')
     workflow.add_argument('--geology-only', action='store_true', help='Run only geology evidence in site sections')
     workflow.add_argument('--site-map-only', action='store_true', help='Run only the linked offline site map replay')
+    workflow.add_argument('--neural-capture-only', action='store_true', help='Run only the georeferenced Gaussian capture replay')
     workflow.add_argument('--survey-only', action='store_true', help='Run only the measured survey registration replay')
     workflow.add_argument('--survey-deviation-only', action='store_true', help='Run only scan-to-IFC deviation evidence')
     parser.add_argument('--large-terrain', action='store_true', help='Also check a 2048×2048 source through the renderer')
@@ -2470,6 +2696,9 @@ def main():
     print(f'Evidence {work}', flush=True)
     executable = args.probe_exe or build_probe(args.build_dir.resolve(strict=True), work)
     executable = executable.resolve(strict=True)
+    if args.neural_capture_only:
+        exercise_neural_capture(executable, work / 'neural-capture', args.expected_revision)
+        return
     if args.survey_section_only:
         exercise_section_survey(executable, work / 'section-survey', args.expected_revision)
         return

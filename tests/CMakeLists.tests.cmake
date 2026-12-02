@@ -3163,6 +3163,11 @@ add_custom_test(site_reference_frame_tests
 )
 set_tests_properties(site_reference_frame_tests PROPERTIES LABELS "cpu;bim")
 
+add_custom_test(neural_capture_registration_tests
+    ${TESTS_DIR}/utility/neural_capture_registration_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_ifc_federation)
+set_tests_properties(neural_capture_registration_tests PROPERTIES LABELS "cpu;bim")
+
 add_custom_test(survey_registration_tests
     ${TESTS_DIR}/utility/survey_registration_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_survey)

@@ -118,8 +118,7 @@ struct GaussianSplatGpuGeneration {
 
 namespace {
 
-bool canReserveBoundedOit(const FrameRecordParams& frame, const GaussianSplatGpuGeneration& generation,
-                          bool multisampled) {
+bool canReserveBoundedOit(const FrameRecordParams& frame, bool multisampled) {
   const auto technique = frame.runtime.activeTechnique;
   const auto* nodes = frame.bufferBinding(technique, "oit-node-buffer");
   if (!nodes || nodes->size / sizeof(OitNode) < kOitCounterStripeCount)
@@ -142,11 +141,13 @@ bool canReserveBoundedOit(const FrameRecordParams& frame, const GaussianSplatGpu
   constexpr uint64_t maxCounter = std::numeric_limits<uint32_t>::max();
   constexpr uint64_t maxPreviousOrdinal = maxCounter / kOitCounterStripeCount + 2;
   uint64_t remainingSplats = (maxCounter - maxPreviousOrdinal) / pixelsPerStripe / samples;
-  for (const auto& instance : frame.gaussianSplats.instances) {
-    const uint64_t count = generation.fields[instance.fieldIndex].count;
-    if (count > remainingSplats)
-      return false;
-    remainingSplats -= count;
+  for (const auto& batch : frame.gaussianSplats.batches) {
+    for (const auto& instance : batch.instances) {
+      const uint64_t count = batch.generation->fields[instance.fieldIndex].count;
+      if (count > remainingSplats)
+        return false;
+      remainingSplats -= count;
+    }
   }
   return true;
 }
@@ -161,7 +162,7 @@ struct GaussianSplatPass::Impl {
   VkPipeline scalar{};
   VkPipeline multisample{};
   PreparedAsset active;
-  std::vector<PreparedAsset> frames;
+  std::vector<std::vector<PreparedAsset>> frames;
 
   VkPipeline createPipeline(const std::filesystem::path& directory, RenderingPassHandle lighting,
                             VkPipelineLayout candidateLayout, bool sampleShading) {
@@ -325,29 +326,46 @@ void GaussianSplatPass::setAsset(std::shared_ptr<const scene::GaussianSplatAsset
   publishAsset(prepareAsset(std::move(asset)));
 }
 
-FrameGaussianSplatState GaussianSplatPass::captureFrame(uint32_t imageIndex,
-                                                       std::span<const GaussianSplatInstance> instances) {
+FrameGaussianSplatState GaussianSplatPass::captureFrame(
+    uint32_t imageIndex, std::span<const GaussianSplatInstance> instances,
+    std::span<const GaussianSplatLayerDraw> siteLayers) {
   auto& state = *impl_;
   if (imageIndex >= state.frames.size())
     state.frames.resize(static_cast<size_t>(imageIndex) + 1);
   FrameGaussianSplatState result;
   if (state.active && !instances.empty()) {
-    result.generation = state.active;
-    result.instances.reserve(instances.size());
+    GaussianSplatDrawBatch batch{.generation = state.active};
+    batch.instances.reserve(instances.size());
     for (const auto& instance : instances)
       if (instance.fieldIndex < state.active->fields.size() && state.active->fields[instance.fieldIndex].count)
-        result.instances.push_back(instance);
+        batch.instances.push_back(instance);
+    if (!batch.instances.empty()) result.batches.push_back(std::move(batch));
   }
-  state.frames[imageIndex] = result.hasDraws() ? result.generation : PreparedAsset{};
+  for (const auto& layer : siteLayers) {
+    GaussianSplatDrawBatch batch{.generation = layer.generation};
+    for (uint32_t field = 0; field < batch.generation->fields.size(); ++field)
+      if (batch.generation->fields[field].count)
+        batch.instances.push_back({.fieldIndex = field, .world = layer.world});
+    if (!batch.instances.empty()) result.batches.push_back(std::move(batch));
+  }
+  auto& retained = state.frames[imageIndex];
+  retained.clear();
+  for (const auto& batch : result.batches) retained.push_back(batch.generation);
   return result;
 }
 
 VkDeviceSize GaussianSplatPass::allocationBytes() const noexcept {
   const auto& state = *impl_;
   VkDeviceSize bytes = state.active ? state.active->bytes() : 0;
-  for (auto it = state.frames.begin(); it != state.frames.end(); ++it) {
-    if (*it && *it != state.active && std::find(state.frames.begin(), it, *it) == it)
-      bytes += (*it)->bytes();
+  for (auto frame = state.frames.begin(); frame != state.frames.end(); ++frame) {
+    for (auto asset = frame->begin(); asset != frame->end(); ++asset) {
+      if (*asset == state.active || std::find(frame->begin(), asset, *asset) != asset)
+        continue;
+      const bool alreadyCounted = std::any_of(state.frames.begin(), frame, [&](const auto& prior) {
+        return std::find(prior.begin(), prior.end(), *asset) != prior.end();
+      });
+      if (!alreadyCounted) bytes += (*asset)->bytes();
+    }
   }
   return bytes;
 }
@@ -370,8 +388,7 @@ void GaussianSplatPass::record(VkCommandBuffer command, const FrameRecordParams&
   const auto& state = *impl_;
   const bool multisampled = usesMultisampleOit(frame);
   const auto technique = frame.runtime.activeTechnique;
-  const auto& generation = *frame.gaussianSplats.generation;
-  const uint32_t boundedReservation = canReserveBoundedOit(frame, generation, multisampled) ? 1u : 0u;
+  const uint32_t boundedReservation = canReserveBoundedOit(frame, multisampled) ? 1u : 0u;
   const VkExtent2D extent = frame.runtime.sceneExtent;
   const VkMemoryBarrier2 oitBarrier{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
       .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
@@ -394,16 +411,19 @@ void GaussianSplatPass::record(VkCommandBuffer command, const FrameRecordParams&
                          frame.descriptorSet(technique, "oit-descriptor-set")};
   vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, state.layout, 0,
                           static_cast<uint32_t>(sets.size()), sets.data(), 0, nullptr);
-  for (const auto& instance : frame.gaussianSplats.instances) {
-    const auto& field = generation.fields[instance.fieldIndex];
-    const GaussianDrawPushConstants push{.worldFromField = instance.world,
-        .splats = generation.splatAddress + field.splatOffset,
-        .coefficients = generation.coefficientAddress + field.coefficientOffset,
-        .coefficientCount = field.coefficientCount, .colorFlags = field.colorFlags,
-        .boundedOitReservation = boundedReservation,
-        .footprintFilter = static_cast<uint32_t>(frame.gaussianSplats.footprintFilter)};
-    vkCmdPushConstants(command, state.layout, kDrawStages, 0, sizeof(push), &push);
-    vkCmdDraw(command, 4, field.count, 0, 0);
+  for (const auto& batch : frame.gaussianSplats.batches) {
+    const auto& generation = *batch.generation;
+    for (const auto& instance : batch.instances) {
+      const auto& field = generation.fields[instance.fieldIndex];
+      const GaussianDrawPushConstants push{.worldFromField = instance.world,
+          .splats = generation.splatAddress + field.splatOffset,
+          .coefficients = generation.coefficientAddress + field.coefficientOffset,
+          .coefficientCount = field.coefficientCount, .colorFlags = field.colorFlags,
+          .boundedOitReservation = boundedReservation,
+          .footprintFilter = static_cast<uint32_t>(frame.gaussianSplats.footprintFilter)};
+      vkCmdPushConstants(command, state.layout, kDrawStages, 0, sizeof(push), &push);
+      vkCmdDraw(command, 4, field.count, 0, 0);
+    }
   }
   vkCmdEndRendering(command);
 }

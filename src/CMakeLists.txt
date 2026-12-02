@@ -29,6 +29,7 @@ target_link_libraries(VulkanSceneRenderer_review_project PUBLIC VulkanSceneRende
 
 add_library(VulkanSceneRenderer_ifc_federation
     utility/IfcFederationWorkspace.cpp utility/SiteReferenceFrame.cpp utility/SiteGeologyData.cpp
+    utility/NeuralCaptureRegistration.cpp utility/NeuralCaptureSiteLayer.cpp
     utility/SiteSectionGeology.cpp utility/TerrainEarthworksReport.cpp)
 target_compile_features(VulkanSceneRenderer_ifc_federation PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_ifc_federation PUBLIC VulkanSceneRenderer_fingerprint
