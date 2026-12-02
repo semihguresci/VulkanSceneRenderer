@@ -1342,7 +1342,7 @@ SceneManager::PreparedMaterialResources SceneManager::prepareMaterialResourcesCh
           if(extension!="KHR_texture_basisu" && extension!="EXT_texture_webp" && extension!="MSFT_texture_dds") continue;
           if(!body.IsObject()) throw std::invalid_argument("Texture image-source extension must be an object");
           const tinygltf::Value* index=nullptr;
-          for(const auto& [name,value]:body.Get<tinygltf::Value::Object>()) if(name=="source") {index=&value;break;}
+          for(const auto& [name,value]:body.template Get<tinygltf::Value::Object>()) if(name=="source") {index=&value;break;}
           if(!index || !index->IsInt() || index->GetNumberAsInt()<0 || size_t(index->GetNumberAsInt())>=images)
             throw std::invalid_argument("A retained alternate texture source references an owned image tail");
         }
@@ -1809,7 +1809,7 @@ void SceneManager::PreparedMaterialResources::finishPreparation() {
         if(extension!="KHR_texture_basisu" && extension!="EXT_texture_webp" && extension!="MSFT_texture_dds") continue;
         if(!body.IsObject()) throw std::invalid_argument("Material input image-source extension must be an object");
         const tinygltf::Value* field=nullptr;
-        for(const auto& [name,value]:body.Get<tinygltf::Value::Object>()) if(name=="source") {field=&value;break;}
+        for(const auto& [name,value]:body.template Get<tinygltf::Value::Object>()) if(name=="source") {field=&value;break;}
         if(!field || !field->IsInt() || field->GetNumberAsInt()<0) throw std::invalid_argument("Material input image-source index is invalid");
         selectedRecord(images,uint32_t(field->GetNumberAsInt()),imageWitnesses);
       }
