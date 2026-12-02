@@ -100,6 +100,8 @@ if(CMAKE_CONFIGURATION_TYPES)
     add_dependencies(${PROJECT_NAME} stage_runtime_assets)
 endif()
 
+include(cmake/LocalCapture.cmake)
+
 # Include the tests configuration
 if(ENABLE_TESTS)
     include(${CMAKE_SOURCE_DIR}/tests/CMakeLists.tests.cmake)
