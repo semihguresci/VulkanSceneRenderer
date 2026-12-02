@@ -1,6 +1,7 @@
 """Verify that relocated capture packages produce identical headless batches."""
 
 import argparse
+from contextlib import nullcontext
 from copy import deepcopy
 import json
 import os
@@ -77,14 +78,20 @@ def install_package(work, cmake, build, config):
     example = find_only(installed, "capture_example.py")
     assert find_only(installed, "__init__.py").parent.name == "container_capture", installed
 
-    consumer = work / "example build"
-    configure = (cmake, "-S", example.parent, "-B", consumer, f"-DCMAKE_PREFIX_PATH={installed}",
-                 f"-DCMAKE_BUILD_TYPE={config}", f"-DCMAKE_TRY_COMPILE_CONFIGURATION={config}",
-                 "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF",
-                 "-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF")
-    invoke(work, "configure-example", configure)
-    invoke(work, "build-example", (cmake, "--build", consumer, "--config", config))
-    executable = find_only(consumer, f"capture_example{SUFFIX}")
+    # MSBuild's file tracker can exceed MAX_PATH in nested CMake try-compile directories.
+    build_directory = (tempfile.TemporaryDirectory(prefix="capture-build-") if os.name == "nt"
+                       else nullcontext(work / "example build"))
+    with build_directory as directory:
+        consumer = Path(directory)
+        configure = (cmake, "-S", example.parent, "-B", consumer, f"-DCMAKE_PREFIX_PATH={installed}",
+                     f"-DCMAKE_BUILD_TYPE={config}", f"-DCMAKE_TRY_COMPILE_CONFIGURATION={config}",
+                     "-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF",
+                     "-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF")
+        invoke(work, "configure-example", configure)
+        invoke(work, "build-example", (cmake, "--build", consumer, "--config", config))
+        executable = find_only(consumer, f"capture_example{SUFFIX}")
+        if os.name == "nt":
+            executable = Path(shutil.copy2(executable, work / executable.name))
     clients = {
         "cli": (runtime,),
         "cpp": (executable,),
@@ -266,7 +273,7 @@ def main():
         return 77
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix="installed-capture-", dir=root))
+    work = Path(tempfile.mkdtemp(prefix="capture-", dir=root))
     (work / "foreign cwd").mkdir()
     (work / "logs").mkdir()
     print(f"Installed capture API regression artifacts: {work}", flush=True)
