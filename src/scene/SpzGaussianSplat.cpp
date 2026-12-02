@@ -105,7 +105,7 @@ struct Layout {
   }
 };
 
-Layout readLayout(std::span<const Byte> bytes, bool zstd) {
+Layout readLayout(std::span<const Byte> bytes, bool zstd, size_t maxGpuBytes) {
   const auto* header = bytes.data();
   if (littleEndian<uint32_t>(header) != kSpzMagic)
     fail("payload is missing its NGSP signature");
@@ -125,6 +125,8 @@ Layout readLayout(std::span<const Byte> bytes, bool zstd) {
     fail("header flags or reserved bytes are unsupported");
 
   const uint32_t coefficientCount = (static_cast<uint32_t>(degree) + 1u) * (degree + 1u);
+  if (count > maxGpuBytes / gaussianSplatGpuBytesPerPoint(coefficientCount))
+    fail("declared splats exceed the GPU payload budget");
   const size_t rotations = version == 2 ? 3u : 4u;
   const size_t higherCoefficients = 3u * (coefficientCount - 1u);
   const size_t encodedPerSplat = 16u + rotations + higherCoefficients;
@@ -241,7 +243,7 @@ struct PackedSplats {
   std::vector<Byte> bytes;
 };
 
-PackedSplats readGzip(Input& input, std::stop_token stop) {
+PackedSplats readGzip(Input& input, std::stop_token stop, size_t maxGpuBytes) {
   if (input.size() < 10u + kGzipTrailerBytes) fail("gzip file is truncated");
   const auto bodyEnd = input.size() - kGzipTrailerBytes;
   input.seek(bodyEnd);
@@ -252,7 +254,7 @@ PackedSplats readGzip(Input& input, std::stop_token stop) {
   GzipReader reader(input, bodyEnd, stop);
   std::array<Byte, kLegacyHeaderBytes> header{};
   reader.read(header);
-  const auto layout = readLayout(header, false);
+  const auto layout = readLayout(header, false, maxGpuBytes);
   if (littleEndian<uint32_t>(trailer.data() + 4) != kLegacyHeaderBytes + layout.payloadBytes())
     fail("gzip length does not match the splat layout");
   std::vector<Byte> bytes(layout.payloadBytes());
@@ -298,10 +300,10 @@ void readZstdStream(Input& input, size_t compressedBytes, std::span<Byte> decode
   }
 }
 
-PackedSplats readZstd(Input& input, std::stop_token stop) {
+PackedSplats readZstd(Input& input, std::stop_token stop, size_t maxGpuBytes) {
   std::array<Byte, kZstdHeaderBytes> header{};
   input.read(header);
-  const auto layout = readLayout(header, true);
+  const auto layout = readLayout(header, true, maxGpuBytes);
   if (header[15] != layout.streamCount() ||
       littleEndian<uint32_t>(header.data() + 16) != kZstdHeaderBytes ||
       std::ranges::any_of(std::span(header).subspan(20), [](Byte b) { return b != 0; }))
@@ -412,16 +414,17 @@ GaussianSplatAsset unpack(PackedSplats packed, std::stop_token stop, const glm::
 } // namespace
 
 GaussianSplatAsset loadGaussianSplatSpz(const std::filesystem::path& path, uintmax_t maxInputBytes,
-                                       std::stop_token stop, const glm::dvec3& sourceOrigin) {
+                                       std::stop_token stop, const glm::dvec3& sourceOrigin,
+                                       size_t maxGpuBytes) {
   util::checkModelImportCancellation(stop);
   Input input(path, maxInputBytes);
   std::array<Byte, 4> signature{};
   input.read(signature);
   input.seek(0);
   if (signature[0] == 0x1f && signature[1] == 0x8b)
-    return unpack(readGzip(input, stop), stop, sourceOrigin);
+    return unpack(readGzip(input, stop, maxGpuBytes), stop, sourceOrigin);
   if (littleEndian<uint32_t>(signature.data()) == kSpzMagic)
-    return unpack(readZstd(input, stop), stop, sourceOrigin);
+    return unpack(readZstd(input, stop, maxGpuBytes), stop, sourceOrigin);
   fail("file signature is unrecognized (expected gzip or NGSP)");
 }
 

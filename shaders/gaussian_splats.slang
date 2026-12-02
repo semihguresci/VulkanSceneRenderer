@@ -87,10 +87,14 @@ float3 EvaluateSplatColor(float* coefficients, uint count, float3 direction)
     return max(color, 0.0.xxx);
 }
 
-float2 ProjectCovarianceAxis(float3 axis, float2 centerNdc, float inverseW)
+float2 ProjectCovarianceAxis(float4 clipAxis, float2 centerNdc, float inverseW)
 {
-    const float4 clipAxis = mul(camera.viewProj, float4(axis, 0.0));
     return (clipAxis.xy - centerNdc * clipAxis.w) * inverseW * camera.renderExtent.xy * 0.5;
+}
+
+bool OutsideGaussianPlane(float centerDistance, float3 deviations)
+{
+    return centerDistance < 0.0 && -centerDistance > 3.0 * length(deviations);
 }
 
 [shader("vertex")]
@@ -111,12 +115,29 @@ SplatVertex vertMain(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
     const float3x3 basis = (float3x3)draw.worldFromField;
     const float inverseW = rcp(clip.w);
     const float2 center = clip.xy * inverseW;
-    const float2 axisX = ProjectCovarianceAxis(mul(basis, RotateSplatAxis(splat.rotation, float3(splat.scale.x, 0, 0))),
-                                               center, inverseW);
-    const float2 axisY = ProjectCovarianceAxis(mul(basis, RotateSplatAxis(splat.rotation, float3(0, splat.scale.y, 0))),
-                                               center, inverseW);
-    const float2 axisZ = ProjectCovarianceAxis(mul(basis, RotateSplatAxis(splat.rotation, float3(0, 0, splat.scale.z))),
-                                               center, inverseW);
+    const float4 clipX = mul(camera.viewProj, float4(mul(basis, RotateSplatAxis(splat.rotation, float3(splat.scale.x, 0, 0))), 0.0));
+    const float4 clipY = mul(camera.viewProj, float4(mul(basis, RotateSplatAxis(splat.rotation, float3(0, splat.scale.y, 0))), 0.0));
+    const float4 clipZ = mul(camera.viewProj, float4(mul(basis, RotateSplatAxis(splat.rotation, float3(0, 0, splat.scale.z))), 0.0));
+    const bool pixelFilter = draw.footprintFilter == kPixelFootprintFilter;
+    if (any(abs(clip.xy) > clip.w.xx))
+    {
+        // Test the three-sigma ellipsoid in homogeneous clip space before
+        // the perspective Jacobian stretches off-screen, near-plane splats.
+        const float3 w = float3(clipX.w, clipY.w, clipZ.w);
+        const float3 x = float3(clipX.x, clipY.x, clipZ.x);
+        const float3 y = float3(clipX.y, clipY.y, clipZ.y);
+        const float2 filterMargin = pixelFilter
+            ? 6.0 * sqrt(kPixelFilterVariance) * (clip.w + 3.0 * length(w)) * camera.renderExtent.zw
+            : 0.0.xx;
+        if (OutsideGaussianPlane(clip.w + clip.x + filterMargin.x, w + x) ||
+            OutsideGaussianPlane(clip.w - clip.x + filterMargin.x, w - x) ||
+            OutsideGaussianPlane(clip.w + clip.y + filterMargin.y, w + y) ||
+            OutsideGaussianPlane(clip.w - clip.y + filterMargin.y, w - y))
+            return output;
+    }
+    const float2 axisX = ProjectCovarianceAxis(clipX, center, inverseW);
+    const float2 axisY = ProjectCovarianceAxis(clipY, center, inverseW);
+    const float2 axisZ = ProjectCovarianceAxis(clipZ, center, inverseW);
     const float3 screenX = float3(axisX.x, axisY.x, axisZ.x);
     const float3 screenY = float3(axisX.y, axisY.y, axisZ.y);
     const float xx = dot(screenX, screenX), yy = dot(screenY, screenY), xy = dot(screenX, screenY);
@@ -126,7 +147,6 @@ SplatVertex vertMain(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
     if (!isfinite(majorVariance) || majorVariance <= 0.0)
         return output;
     const float3 covarianceArea = cross(screenX, screenY);
-    const bool pixelFilter = draw.footprintFilter == kPixelFootprintFilter;
     float minorVariance;
     if (pixelFilter)
     {

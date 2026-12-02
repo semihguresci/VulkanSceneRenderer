@@ -474,16 +474,27 @@ bool FrameResourceManager::growOitPoolIfNeeded(uint32_t imageIndex) {
       requiredOitNodeCapacityAfterOverflow(counters, frame.oitNodeCapacity);
   if (required == 0) return false;
 
-  if (frame.oitNodeCapacity >= maxOitNodeCapacity_) {
+  uint64_t growthLimit = maxOitNodeCapacity_;
+  if (frame.gaussianOitDraws) {
+    // Gaussian coverage can submit many fragments for one pixel. Limit its
+    // growth across every swapchain image while keeping the ordinary viewport pool.
+    constexpr uint64_t kGaussianOitGrowthBudget = 384ull * 1024 * 1024;
+    const uint64_t pixels = uint64_t{sceneExtent_.width} * sceneExtent_.height;
+    const uint64_t baseline = std::min(pixels, growthLimit / kOitAvgNodesPerPixel) * kOitAvgNodesPerPixel;
+    const uint64_t budgetNodes = kGaussianOitGrowthBudget / sizeof(OitNode) / frames_.size();
+    growthLimit = std::min(growthLimit, std::max(baseline, budgetNodes));
+  }
+  if (frame.oitNodeCapacity >= growthLimit) {
     if (!oitPoolOverflowed_)
-      spdlog::warn("OIT storage reached the device limit of {} nodes. "
-                   "Some transparent fragments were dropped.",
-                   maxOitNodeCapacity_);
+      spdlog::warn("OIT storage reached the {} limit of {} nodes. Some transparent fragments were dropped.",
+                   frame.gaussianOitDraws && growthLimit < maxOitNodeCapacity_ ? "Gaussian frame budget" : "device",
+                   growthLimit);
     oitPoolOverflowed_ = true;
     return false;
   }
 
   oitNodeCapacityFloor_ = std::max<uint64_t>(required, uint64_t{frame.oitNodeCapacity} * 2);
+  if (frame.gaussianOitDraws) oitNodeCapacityFloor_ = std::min(oitNodeCapacityFloor_, growthLimit);
   ++oitPoolGrowCount_;
   return true;
 }

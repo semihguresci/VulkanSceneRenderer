@@ -9,9 +9,13 @@
 #include "Container/renderer/bim/BimPointDisplay.h"
 #include "Container/renderer/core/IfcTerrainLayer.h"
 #include "Container/renderer/core/FrameRecorder.h"
+#include "Container/renderer/core/SiteGaussianTileStream.h"
 #include "Container/renderer/core/SiteMapDrape.h"
+#include "Container/renderer/deferred/DeferredRasterFrameState.h"
 #include "Container/renderer/effects/GaussianSplatPass.h"
+#include "Container/renderer/effects/OitManager.h"
 #include "Container/renderer/effects/RadianceFieldPass.h"
+#include "Container/renderer/effects/ScreenReflectionPass.h"
 #include "Container/renderer/lighting/DdgiManager.h"
 #include "Container/renderer/picking/PickClip.h"
 #include "Container/renderer/pipeline/RuntimeShaderCompiler.h"
@@ -77,6 +81,7 @@ struct LoadedSiteMapLayer {
 struct LoadedNeuralCapture {
   std::shared_ptr<const scene::GaussianSplatAsset> splats;
   std::shared_ptr<const scene::RadianceFieldAsset> radianceField;
+  std::shared_ptr<const util::GaussianTileManifest> gaussianTiles;
   std::shared_ptr<const util::NeuralCaptureFit> fit;
   glm::mat4 worldFromRebasedSource{1};
   glm::dmat4 registeredWorldFromTraining{1.0};
@@ -497,7 +502,7 @@ void PlaceNeuralCapture(LoadedNeuralCapture& loaded, const util::SiteFrame& fram
                         const util::SiteLayer& layer) {
   loaded.fit = std::make_shared<const util::NeuralCaptureFit>(util::EvaluateSiteNeuralCapture(frame, layer));
   loaded.projectBounds.reset();
-  if (!loaded.splats && !loaded.radianceField) return;
+  if (!loaded.splats && !loaded.radianceField && !loaded.gaussianTiles) return;
   const auto sourceBasis = CanonicalFromNeuralSource(layer.neuralCapture->sourceAxes);
   constexpr double limit = std::numeric_limits<float>::max() / 8.0;
   const auto fitsFloat = [=](double value) { return std::isfinite(value) && std::abs(value) <= limit; };
@@ -525,6 +530,10 @@ void PlaceNeuralCapture(LoadedNeuralCapture& loaded, const util::SiteFrame& fram
         includeBounds(glm::dvec3(field.bounds.min), glm::dvec3(field.bounds.max), world);
     }
     loaded.worldFromRebasedSource = glm::mat4(world);
+  } else if (loaded.gaussianTiles) {
+    const auto& root = loaded.gaussianTiles->tiles[loaded.gaussianTiles->root];
+    const auto transform = glm::translate(glm::dmat4(1), SitePointTo(root.origin));
+    includeBounds(SitePointTo(root.boundsMin), SitePointTo(root.boundsMax), ProjectFromNeuralLocal(layer, transform));
   } else {
     const auto& file = *loaded.radianceField;
     const auto& placement = layer.neuralCapture->placement;
@@ -564,7 +573,7 @@ LoadedNeuralCapture LoadNeuralCapture(const FederationDocument& document, const 
     size_t retainedBytes = 0;
     for (const auto& [key, capture] : document.neuralCaptures) retainedBytes += capture.splatBytes;
     for (const auto& field : splats.fields) {
-      const auto bytes = field.splats.size() * (3 * sizeof(glm::vec4) + field.coefficientCount * 3 * sizeof(float));
+      const auto bytes = field.splats.size() * scene::gaussianSplatGpuBytesPerPoint(field.coefficientCount);
       if (bytes > budget - retainedBytes)
         throw std::runtime_error("Gaussian site captures exceed the 512 MiB workspace GPU limit.");
       retainedBytes += bytes;
@@ -573,6 +582,11 @@ LoadedNeuralCapture LoadNeuralCapture(const FederationDocument& document, const 
     // Detect replacement while the asset was being decoded.
     util::InspectSiteNeuralCaptureAssets(layer, stop);
     loaded.splats = std::make_shared<const scene::GaussianSplatAsset>(std::move(splats));
+  } else if (capture.representation == util::NeuralCaptureRepresentation::GaussianTiles) {
+    auto manifest = util::LoadGaussianTileManifest(layer.path, stop);
+    if (manifest.sourceFingerprint != layer.fingerprint)
+      throw std::runtime_error("The Gaussian tile manifest differs from the registered asset revision.");
+    loaded.gaussianTiles = std::make_shared<const util::GaussianTileManifest>(std::move(manifest));
   } else if (extension == ".vsrnerf") {
     auto model = scene::loadRadianceFieldAsset(layer.path, stop);
     if (model.sourceFingerprint != layer.fingerprint)
@@ -1677,6 +1691,8 @@ struct RendererFrontend::IfcFederationSession {
   };
   std::unordered_map<std::string, ResidentSplats> siteSplatAssets;
   std::vector<GaussianSplatLayerDraw> siteSplatDraws;
+  std::unique_ptr<SiteGaussianTileStream> gaussianTileStream;
+  std::vector<GaussianSplatLayerDraw> tiledAndStaticSplatDraws;
   struct RadianceFieldGraph {
     struct Binding {
       std::shared_ptr<const scene::RadianceFieldAsset> source;
@@ -1736,7 +1752,49 @@ bool RendererFrontend::ifcFederationOwnsBimSlot() const noexcept {
 
 std::span<const GaussianSplatLayerDraw> RendererFrontend::siteGaussianSplatDraws() const {
   if (!ifcFederation_) return {};
+  if (!ifcFederation_->tiledAndStaticSplatDraws.empty()) return ifcFederation_->tiledAndStaticSplatDraws;
   return ifcFederation_->siteSplatDraws;
+}
+
+void RendererFrontend::updateSiteGaussianTileFrame(const FrameRecordParams& frame) {
+  if (!ifcFederation_) return;
+  auto& session = *ifcFederation_;
+  session.tiledAndStaticSplatDraws.clear();
+  std::vector<SiteGaussianTileLayer> layers;
+  if (const auto& site = session.active.workspace.site) {
+    for (const auto& layer : site->layers) {
+      const auto capture = session.active.neuralCaptures.find(layer.key);
+      if (capture == session.active.neuralCaptures.end() || !capture->second.gaussianTiles ||
+          util::SiteNeuralCaptureHeightStatus(site->frame, layer) != util::NeuralCaptureHeightStatus::Compatible)
+        continue;
+      layers.push_back({layer.key, capture->second.gaussianTiles, glm::make_mat4(layer.projectFromSource.data()),
+          SitePointTo(layer.neuralCapture->sourceOrigin), layer.neuralCapture->visible});
+    }
+  }
+  if (layers.empty() && !session.gaussianTileStream) return;
+  const auto* camera = subs_.cameraController ? subs_.cameraController->camera() : nullptr;
+  const auto* override = renderCameraOverride();
+  const auto extent = frame.runtime.sceneExtent;
+  const bool raster = (frame.runtime.activeTechnique == RenderTechniqueId::ForwardRaster ||
+      frame.runtime.activeTechnique == RenderTechniqueId::DeferredRaster) &&
+      (camera || override) && extent.width && extent.height && rasterFrameAllowsOit(frame) &&
+      !capturesRawScreenReflectionDiagnostic(frame);
+  SiteGaussianTileView view{.extent = {extent.width, extent.height}, .rasterAvailable = raster};
+  if (raster) {
+    view.viewFromWorld = override ? override->view : camera->viewMatrix();
+    view.projection = override ? override->projection :
+        camera->projectionMatrix(static_cast<float>(extent.width) / extent.height);
+    if (std::ranges::any_of(layers, &SiteGaussianTileLayer::visible)) ensureGaussianSplatPass();
+    if (subs_.gaussianSplatPass && usesMultisampleOit(frame) &&
+        !subs_.gaussianSplatPass->supportsMultisampleGather()) view.rasterAvailable = false;
+  }
+  if (!session.gaussianTileStream) session.gaussianTileStream = std::make_unique<SiteGaussianTileStream>();
+  session.gaussianTileStream->update(layers, view, subs_.gaussianSplatPass.get());
+  const auto streamed = session.gaussianTileStream->draws();
+  if (!streamed.empty()) {
+    session.tiledAndStaticSplatDraws.assign(session.siteSplatDraws.begin(), session.siteSplatDraws.end());
+    session.tiledAndStaticSplatDraws.insert(session.tiledAndStaticSplatDraws.end(), streamed.begin(), streamed.end());
+  }
 }
 
 void RendererFrontend::ensureRadianceFieldPass() {
@@ -1821,10 +1879,13 @@ void RendererFrontend::appendNeuralCaptureTelemetry(nlohmann::json& json) const 
     const auto& layer = layers[index];
     if (!layer.neuralCapture) continue;
     const auto& capture = *layer.neuralCapture;
+    const bool tiled = capture.representation == util::NeuralCaptureRepresentation::GaussianTiles;
     nlohmann::json row{{"key", layer.key}, {"name", layer.name},
-        {"kind", capture.representation == util::NeuralCaptureRepresentation::GaussianSplats ? "gaussianSplats" : "nerf"},
+        {"kind", tiled ? "gaussianTiles" :
+            capture.representation == util::NeuralCaptureRepresentation::GaussianSplats ? "gaussianSplats" : "nerf"},
         {"visible", capture.visible}, {"renderable", session.siteSplatAssets.contains(layer.key) ||
-                                                   session.fields.bindings.contains(layer.key)},
+            session.fields.bindings.contains(layer.key) ||
+            (tiled && session.gaussianTileStream && session.gaussianTileStream->hasCoverage(layer.key))},
         {"sourceOrigin", capture.sourceOrigin}, {"projectFromRebasedSource", layer.projectFromSource},
         {"splatCount", 0}, {"cameraCount", capture.cameras.size()}};
     if (!session.active.siteLayerDiagnostics[index].empty())
@@ -1839,6 +1900,8 @@ void RendererFrontend::appendNeuralCaptureTelemetry(nlohmann::json& json) const 
             {"worldFromTraining", std::vector(glm::value_ptr(world), glm::value_ptr(world) + 16)},
             {"payloadBytes", file.samples.size() * sizeof(float)}};
       }
+      if (placed.gaussianTiles && session.gaussianTileStream)
+        row["stream"] = session.gaussianTileStream->telemetry(layer.key);
       row["scaleMetresPerUnit"] = placed.fit->scaleMetresPerUnit;
       row["fitRms"] = rms(placed.fit->fit);
       row["checkRms"] = rms(placed.fit->check);
@@ -2473,20 +2536,28 @@ void RendererFrontend::processIfcFederationUi() {
       }
       case Command::FrameNeuralCapture: {
         const auto it = session.active.neuralCaptures.find(request->sourceKey);
-        if (it == session.active.neuralCaptures.end() || !it->second.projectBounds ||
-            (!session.siteSplatAssets.contains(request->sourceKey) && !session.fields.bindings.contains(request->sourceKey)))
+        if (it == session.active.neuralCaptures.end() || !it->second.projectBounds || !session.active.workspace.site)
+          throw std::runtime_error("Choose a placed neural capture with a verified height reference.");
+        const auto& site = *session.active.workspace.site;
+        const auto& layer = site.layers[SiteLayerPosition(site, request->sourceKey)];
+        if (util::SiteNeuralCaptureHeightStatus(site.frame, layer) != util::NeuralCaptureHeightStatus::Compatible)
           throw std::runtime_error("Choose a placed neural capture with a verified height reference.");
         exitNeuralCamera();
         const auto& [low, high] = *it->second.projectBounds;
         const auto center = (SitePointTo(low) + SitePointTo(high)) * 0.5;
         const auto radius = (std::max)(0.1, glm::length(SitePointTo(high) - SitePointTo(low)) * 0.5);
         if (subs_.cameraController) {
+          if (it->second.gaussianTiles)
+            subs_.cameraController->resetCameraForBounds({glm::vec3(SitePointTo(low)), glm::vec3(SitePointTo(high)), true}, false);
           subs_.cameraController->setSelectionPivotOverride(
               {.center = glm::vec3(center), .radius = static_cast<float>(radius), .valid = true});
           subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
         }
         break;
       }
+      case Command::RetryGaussianTiles:
+        if (session.gaussianTileStream) session.gaussianTileStream->retryFailed(request->sourceKey);
+        break;
       case Command::PreviewNeuralCamera: {
         if (!session.active.workspace.site || !session.fields.bindings.contains(request->sourceKey))
           throw std::runtime_error("Choose a visible radiance field with a verified height reference.");
@@ -2755,15 +2826,24 @@ void RendererFrontend::processIfcFederationUi() {
   }
   state.site = session.siteUiSnapshot;
   state.siteLayerDiagnostics = session.active.siteLayerDiagnostics;
-  for (const auto& [key, capture] : session.active.neuralCaptures)
+  for (const auto& [key, capture] : session.active.neuralCaptures) {
+    const bool placedTiles = capture.gaussianTiles && activeSite &&
+        util::SiteNeuralCaptureHeightStatus(activeSite->frame, activeSite->layers[SiteLayerPosition(*activeSite, key)]) ==
+            util::NeuralCaptureHeightStatus::Compatible;
     state.neuralCaptures.push_back({key, capture.fit,
-        session.siteSplatAssets.contains(key) || session.fields.bindings.contains(key), bool(capture.radianceField)});
+        session.siteSplatAssets.contains(key) || session.fields.bindings.contains(key) || placedTiles,
+        bool(capture.radianceField), placedTiles && session.gaussianTileStream ?
+            session.gaussianTileStream->status(key) : std::string{}});
+  }
   state.neuralCameraLayer = session.neuralCameraLayer;
   state.neuralCameraName = session.neuralCameraName;
-  if (!session.fields.draws.empty() && subs_.activeTechnique &&
+  if ((!session.fields.draws.empty() || (activeSite && std::ranges::any_of(activeSite->layers, [](const auto& layer) {
+        return layer.neuralCapture && layer.neuralCapture->visible &&
+            layer.neuralCapture->representation == util::NeuralCaptureRepresentation::GaussianTiles;
+      }))) && subs_.activeTechnique &&
       subs_.activeTechnique->id() != RenderTechniqueId::ForwardRaster &&
       subs_.activeTechnique->id() != RenderTechniqueId::DeferredRaster)
-    state.neuralRenderDiagnostic = "Choose Forward or Deferred raster to display the radiance fields.";
+    state.neuralRenderDiagnostic = "Choose Forward or Deferred raster to display the neural site layers.";
   refreshSection();
   state.siteSectionProfile = session.sectionProfile.display;
   state.siteSectionProbe = session.sectionProbe;

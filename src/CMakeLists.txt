@@ -29,7 +29,7 @@ target_link_libraries(VulkanSceneRenderer_review_project PUBLIC VulkanSceneRende
 
 add_library(VulkanSceneRenderer_ifc_federation
     utility/IfcFederationWorkspace.cpp utility/SiteReferenceFrame.cpp utility/SiteGeologyData.cpp
-    utility/NeuralCaptureRegistration.cpp utility/NeuralCaptureSiteLayer.cpp
+    utility/NeuralCaptureRegistration.cpp utility/NeuralCaptureSiteLayer.cpp utility/GaussianTileManifest.cpp
     utility/SiteSectionGeology.cpp utility/TerrainEarthworksReport.cpp)
 target_compile_features(VulkanSceneRenderer_ifc_federation PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_ifc_federation PUBLIC VulkanSceneRenderer_fingerprint
@@ -151,6 +151,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontendConstructionSchedule.cpp
     renderer/core/RendererFrontendBimIdsValidation.cpp
     renderer/core/RendererFrontendIfcFederation.cpp
+    renderer/core/SiteGaussianTileStream.cpp
     renderer/core/IfcTerrainLayer.cpp
     renderer/core/RendererFrontendBimRevisionCompare.cpp
     renderer/core/RendererFrontendExplodedAssembly.cpp

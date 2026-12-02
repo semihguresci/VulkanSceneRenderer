@@ -837,6 +837,7 @@ enum class IfcSourcesCommand {
   AnalyzeSurveyDeviation, SetSurveyDeviationDisplay, ExportSurveyDeviation, ExportSiteSectionObservations,
   AnalyzeEarthworks, CancelEarthworks, ExportEarthworks,
   RegisterNeuralCapture, SetNeuralCaptureVisibility, FrameNeuralCapture,
+  RetryGaussianTiles,
   SetRadianceFieldPlacement, PreviewNeuralCamera, ExitNeuralCamera
 };
 
@@ -1003,6 +1004,7 @@ struct IfcNeuralCaptureUi {
   std::shared_ptr<const util::NeuralCaptureFit> fit;
   bool canFrame{};
   bool radianceField{};
+  std::string tileStatus;
 };
 
 struct IfcSourcesUiState {

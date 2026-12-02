@@ -1412,6 +1412,7 @@ private:
                                  BimCoordinateReadout& readout) const;
   [[nodiscard]] bool hasVisibleIfcTerrain() const;
   [[nodiscard]] std::span<const GaussianSplatLayerDraw> siteGaussianSplatDraws() const;
+  void updateSiteGaussianTileFrame(const FrameRecordParams& frame);
   [[nodiscard]] scene::SceneProviderBounds visibleNeuralCaptureBounds() const;
   void appendNeuralCaptureTelemetry(nlohmann::json& json) const;
   void ensureRadianceFieldPass();

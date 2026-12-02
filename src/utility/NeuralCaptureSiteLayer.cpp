@@ -1,5 +1,6 @@
 #include "Container/utility/NeuralCaptureSiteLayer.h"
 
+#include "Container/utility/GaussianTileManifest.h"
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/Platform.h"
 #include "NeuralCaptureSiteLayerJson.h"
@@ -20,7 +21,7 @@ namespace fs = std::filesystem;
 using Json = nlohmann::json;
 using namespace std::string_view_literals;
 
-constexpr std::array kRepresentations{"gaussianSplats"sv, "nerf"sv};
+constexpr std::array kRepresentations{"gaussianSplats"sv, "nerf"sv, "gaussianTiles"sv};
 constexpr std::array kSourceAxes{"yUp"sv, "zUp"sv};
 constexpr std::array kSurveyAxes{"eastingNorthingHeight"sv, "northingEastingHeight"sv};
 constexpr size_t kMaxSidecarBytes = 2 * 1024 * 1024;
@@ -204,6 +205,10 @@ void ValidateMetadata(const SiteFrame& frame, const SiteLayer& layer) {
   if (capture.representation == NeuralCaptureRepresentation::GaussianSplats) {
     const auto extension = AsciiLower(GenericPath(layer.path.extension()));
     if (extension != ".ply" && extension != ".spz") Invalid("Gaussian splat sources require .ply or .spz files");
+  } else if (capture.representation == NeuralCaptureRepresentation::GaussianTiles) {
+    if (AsciiLower(GenericPath(layer.path.extension())) != ".vsrtiles" ||
+        capture.sourceAxes != NeuralCaptureSourceAxes::YUp || capture.sourceUnits != "metres")
+      Invalid("Gaussian tile sources require a .vsrtiles manifest in Y-up metres");
   } else if (capture.representation != NeuralCaptureRepresentation::NeRF) {
     Invalid("unknown capture representation");
   }
@@ -416,7 +421,13 @@ void InspectSiteNeuralCaptureAssets(const SiteLayer& layer, std::stop_token stop
   std::error_code error;
   const auto directory = fs::canonical(layer.path.parent_path(), error);
   if (error) Invalid("capture asset directory is missing or unreadable: " + GenericPath(layer.path.parent_path()));
-  CheckCaptureFile(directory, layer.path.filename(), layer.fingerprint, stop);
+  if (capture.representation == NeuralCaptureRepresentation::GaussianTiles) {
+    const auto manifest = LoadGaussianTileManifest(CaptureFile(directory, layer.path.filename()), stop);
+    if (manifest.sourceFingerprint != layer.fingerprint)
+      Invalid("Gaussian tile manifest fingerprint changed");
+  } else {
+    CheckCaptureFile(directory, layer.path.filename(), layer.fingerprint, stop);
+  }
   for (const auto& dependency : capture.dependencies) {
     ValidatePortablePath(GenericPath(dependency.path));
     CheckCaptureFile(directory, dependency.path, dependency.fingerprint, stop);

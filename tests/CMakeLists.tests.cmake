@@ -300,6 +300,12 @@ target_link_libraries(gaussian_splat_asset_tests PRIVATE VulkanSceneRenderer_geo
 container_stage_runtime_dlls(gaussian_splat_asset_tests)
 add_test(NAME gaussian_splat_asset_tests COMMAND gaussian_splat_asset_tests)
 
+add_executable(gaussian_tile_scheduler_tests
+    ${CMAKE_SOURCE_DIR}/tests/scene/gaussian_tile_scheduler_tests.cpp)
+target_link_libraries(gaussian_tile_scheduler_tests PRIVATE VulkanSceneRenderer_geometry GTest::gtest_main)
+container_stage_runtime_dlls(gaussian_tile_scheduler_tests)
+add_test(NAME gaussian_tile_scheduler_tests COMMAND gaussian_tile_scheduler_tests)
+
 add_executable(radiance_field_asset_tests
     ${CMAKE_SOURCE_DIR}/tests/scene/radiance_field_asset_tests.cpp)
 target_link_libraries(radiance_field_asset_tests PRIVATE VulkanSceneRenderer_geometry GTest::gtest_main)
@@ -3173,6 +3179,11 @@ add_custom_test(neural_capture_registration_tests
     ${TESTS_DIR}/utility/neural_capture_registration_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_ifc_federation)
 set_tests_properties(neural_capture_registration_tests PROPERTIES LABELS "cpu;bim")
+
+add_custom_test(gaussian_tile_manifest_tests
+    ${TESTS_DIR}/utility/gaussian_tile_manifest_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_ifc_federation nlohmann_json::nlohmann_json)
+set_tests_properties(gaussian_tile_manifest_tests PROPERTIES LABELS "cpu;bim")
 
 add_custom_test(survey_registration_tests
     ${TESTS_DIR}/utility/survey_registration_tests.cpp "" ${TEST_RESULTS_DIR}

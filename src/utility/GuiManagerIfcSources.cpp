@@ -2270,8 +2270,16 @@ void GuiManager::drawIfcNeuralCaptures(const util::SiteWorkspace& site) {
     ImGui::PushID(layer.key.c_str());
     if (ImGui::TreeNodeEx("Capture", 0, "%s", layer.name.c_str())) {
       const auto* kind = capture.representation == util::NeuralCaptureRepresentation::GaussianSplats
-          ? "Gaussian splats" : fieldLoaded ? "Neural radiance field" : "NeRF pose reference";
+          ? "Gaussian splats" : capture.representation == util::NeuralCaptureRepresentation::GaussianTiles
+          ? "Streamed Gaussian tiles" : fieldLoaded ? "Neural radiance field" : "NeRF pose reference";
       ImGui::Text("%s", kind);
+      if (row != state.neuralCaptures.end() && !row->tileStatus.empty()) {
+        ImGui::TextWrapped("%s", row->tileStatus.c_str());
+        ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
+        if (ImGui::Button("Retry failed tiles"))
+          queueIfcSourcesRequest({.command = IfcSourcesCommand::RetryGaussianTiles, .sourceKey = layer.key});
+        ImGui::EndDisabled();
+      }
       ImGui::TextWrapped("%s", util::pathToUtf8(layer.path).c_str());
       if (index < state.siteLayerDiagnostics.size() && !state.siteLayerDiagnostics[index].empty())
         ImGui::TextWrapped("%s", state.siteLayerDiagnostics[index].c_str());

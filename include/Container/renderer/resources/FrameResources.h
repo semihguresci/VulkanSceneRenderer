@@ -63,6 +63,7 @@ struct FrameResources {
   VkDeviceAddress lightReceiverLinksAddress{};
   uint64_t lightReceiverLinksGeneration{};
   uint32_t oitNodeCapacity{0};
+  bool gaussianOitDraws{};
   RenderingTargetHandle depthPrepassFramebuffer{VK_NULL_HANDLE};
   RenderingTargetHandle bimDepthPrepassFramebuffer{VK_NULL_HANDLE};
   RenderingTargetHandle gBufferFramebuffer{VK_NULL_HANDLE};

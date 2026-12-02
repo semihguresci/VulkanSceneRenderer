@@ -77,8 +77,11 @@ void RendererFrontend::applyGaussianSplatFootprintFilter(GaussianSplatFootprintF
 }
 
 void RendererFrontend::prepareGaussianSplatFrame(FrameRecordParams& frame) {
+  auto* resources = subs_.frameResourceManager ? subs_.frameResourceManager->frame(frame.runtime.imageIndex) : nullptr;
+  if (resources) resources->gaussianOitDraws = false;
   if (!subs_.sceneManager)
     return;
+  updateSiteGaussianTileFrame(frame);
   const auto& asset = subs_.sceneManager->gaussianSplatAsset();
   const auto siteLayers = siteGaussianSplatDraws();
   if (asset || !siteLayers.empty())
@@ -97,6 +100,7 @@ void RendererFrontend::prepareGaussianSplatFrame(FrameRecordParams& frame) {
   frame.gaussianSplats = subs_.gaussianSplatPass->captureFrame(frame.runtime.imageIndex, instances, siteLayers);
   frame.gaussianSplats.footprintFilter = gaussianSplatFilter_;
   frame.services.gaussianSplatPass = subs_.gaussianSplatPass.get();
+  if (resources) resources->gaussianOitDraws = frame.gaussianSplats.hasDraws();
 }
 
 GaussianSplatSceneProviderSyncInput RendererFrontend::gaussianSplatProviderInput() const {
