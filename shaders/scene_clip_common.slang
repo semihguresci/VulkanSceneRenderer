@@ -12,7 +12,11 @@ struct SceneClipState
     float4 boxClipPlanes[6];
 };
 
-[[vk::binding(6, 0)]]
+#ifndef SCENE_CLIP_SET
+#define SCENE_CLIP_SET 0
+#endif
+
+[[vk::binding(6, SCENE_CLIP_SET)]]
 ConstantBuffer<SceneClipState> uSceneClip;
 
 BoxClipState MakeSceneBoxClipState(SceneClipState sceneClip)

@@ -32,6 +32,7 @@ target_link_libraries(VulkanSceneRenderer_openvdb PUBLIC
 
 add_library(VulkanSceneRenderer_geometry
     ../scene/GaussianSplatAsset.cpp
+    ../scene/RadianceFieldAsset.cpp
     ../scene/SpzGaussianSplat.cpp
     DotBimLoader.cpp
     IfcIdsModel.cpp

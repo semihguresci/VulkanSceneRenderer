@@ -123,6 +123,14 @@ struct SiteNeuralCaptureCamera {
   bool operator==(const SiteNeuralCaptureCamera&) const = default;
 };
 
+struct SiteNeuralCapturePlacement {
+  // Preview edits in project XYZ about the surveyed capture origin.
+  SitePoint translationMetres{};
+  SitePoint rotationDegrees{};
+  double scale{1.0};
+  bool operator==(const SiteNeuralCapturePlacement&) const = default;
+};
+
 struct SiteNeuralCapture {
   NeuralCaptureRepresentation representation{NeuralCaptureRepresentation::GaussianSplats};
   NeuralCaptureSourceAxes sourceAxes{NeuralCaptureSourceAxes::YUp};
@@ -135,6 +143,7 @@ struct SiteNeuralCapture {
   std::vector<SiteNeuralCaptureFile> dependencies;
   std::vector<SiteNeuralCaptureCamera> cameras;
   bool visible{true};
+  SiteNeuralCapturePlacement placement;
   bool operator==(const SiteNeuralCapture&) const = default;
 };
 

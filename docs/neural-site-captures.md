@@ -97,6 +97,6 @@ The primary `source.path` is relative to the registration JSON.
 Use `null` for an unresolved height datum. A capture with an unresolved or
 different datum is saved for inspection with horizontal residuals. Raster
 placement and vertical comparisons resume after registering consistently
-converted survey observations. The `nerf` representation stores the
-registration, provenance and calibrated poses for a radiance-field source.
-NeRF drawing is tracked in [issue #616](https://github.com/semihguresci/VulkanSceneRenderer/issues/616).
+converted survey observations. The `nerf` representation stores registration,
+provenance and calibrated poses for a [neural radiance field](neural-radiance-fields.md).
+Use a `.vsrnerf` source to render it in the BIM viewport.

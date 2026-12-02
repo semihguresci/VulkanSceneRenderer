@@ -8,13 +8,19 @@
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
 #include "Container/renderer/bim/BimPointDisplay.h"
 #include "Container/renderer/core/IfcTerrainLayer.h"
+#include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/core/SiteMapDrape.h"
 #include "Container/renderer/effects/GaussianSplatPass.h"
+#include "Container/renderer/effects/RadianceFieldPass.h"
 #include "Container/renderer/lighting/DdgiManager.h"
 #include "Container/renderer/picking/PickClip.h"
+#include "Container/renderer/pipeline/RuntimeShaderCompiler.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
+#include "Container/renderer/resources/FrameResourceManager.h"
 #include "Container/renderer/scene/CameraController.h"
+#include "Container/renderer/scene/SceneProviderSynchronizer.h"
 #include "Container/renderer/temporal/TemporalManager.h"
+#include "Container/scene/RadianceFieldAsset.h"
 #include "Container/scene/SpzGaussianSplat.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/AllocationManager.h"
@@ -70,8 +76,11 @@ struct LoadedSiteMapLayer {
 
 struct LoadedNeuralCapture {
   std::shared_ptr<const scene::GaussianSplatAsset> splats;
+  std::shared_ptr<const scene::RadianceFieldAsset> radianceField;
   std::shared_ptr<const util::NeuralCaptureFit> fit;
   glm::mat4 worldFromRebasedSource{1};
+  glm::dmat4 registeredWorldFromTraining{1.0};
+  glm::mat4 previewPose{1};
   std::optional<std::array<util::SitePoint, 2>> projectBounds;
   size_t splatBytes{};
 };
@@ -473,33 +482,64 @@ glm::dmat4 CanonicalFromNeuralSource(util::NeuralCaptureSourceAxes axes) {
   return basis;
 }
 
+glm::dmat4 ApplyRadiancePreviewPose(const util::SiteLayer& layer, const glm::mat4& pose) {
+  const auto pivot = glm::dvec3(glm::make_mat4(layer.projectFromSource.data())[3]);
+  return glm::translate(glm::dmat4(1), pivot) * glm::dmat4(pose) * glm::translate(glm::dmat4(1), -pivot);
+}
+
+glm::dmat4 ProjectFromNeuralLocal(const util::SiteLayer& layer, glm::dmat4 canonicalFromLocal) {
+  // Cancel large source coordinates before applying survey scale and rotation.
+  canonicalFromLocal[3] -= glm::dvec4(SitePointTo(layer.neuralCapture->sourceOrigin), 0);
+  return glm::make_mat4(layer.projectFromSource.data()) * canonicalFromLocal;
+}
+
 void PlaceNeuralCapture(LoadedNeuralCapture& loaded, const util::SiteFrame& frame,
                         const util::SiteLayer& layer) {
   loaded.fit = std::make_shared<const util::NeuralCaptureFit>(util::EvaluateSiteNeuralCapture(frame, layer));
-  if (!loaded.splats) return;
-  const auto transform = glm::make_mat4(layer.projectFromSource.data()) *
-      CanonicalFromNeuralSource(layer.neuralCapture->sourceAxes);
-  // Subtraction of the capture origin occurred in the decoder. Only the
-  // resulting local transform and offsets enter the Vulkan float pipeline.
+  loaded.projectBounds.reset();
+  if (!loaded.splats && !loaded.radianceField) return;
+  const auto sourceBasis = CanonicalFromNeuralSource(layer.neuralCapture->sourceAxes);
   constexpr double limit = std::numeric_limits<float>::max() / 8.0;
   const auto fitsFloat = [=](double value) { return std::isfinite(value) && std::abs(value) <= limit; };
-  if (!std::all_of(glm::value_ptr(transform), glm::value_ptr(transform) + 16, fitsFloat))
-    throw std::runtime_error("Neural capture placement exceeds the viewport coordinate range.");
-  loaded.worldFromRebasedSource = glm::mat4(transform);
   glm::dvec3 low(std::numeric_limits<double>::infinity());
   glm::dvec3 high(-std::numeric_limits<double>::infinity());
-  for (const auto& field : loaded.splats->fields) {
-    if (!field.bounds.valid) continue;
+  const auto includeBounds = [&](glm::dvec3 minimum, glm::dvec3 maximum, const glm::dmat4& transform) {
+    if (!std::all_of(glm::value_ptr(transform), glm::value_ptr(transform) + 16, fitsFloat))
+      throw std::runtime_error("Neural capture placement exceeds the viewport coordinate range.");
     for (unsigned corner = 0; corner < 8; ++corner) {
       const auto p = transform * glm::dvec4(
-          corner & 1 ? field.bounds.max.x : field.bounds.min.x,
-          corner & 2 ? field.bounds.max.y : field.bounds.min.y,
-          corner & 4 ? field.bounds.max.z : field.bounds.min.z, 1.0);
+          corner & 1 ? maximum.x : minimum.x,
+          corner & 2 ? maximum.y : minimum.y,
+          corner & 4 ? maximum.z : minimum.z, 1.0);
       if (!fitsFloat(p.x) || !fitsFloat(p.y) || !fitsFloat(p.z))
         throw std::runtime_error("Neural capture bounds exceed the viewport coordinate range.");
       low = glm::min(low, glm::dvec3(p));
       high = glm::max(high, glm::dvec3(p));
     }
+  };
+  if (loaded.splats) {
+    // The splat decoder already subtracted the raw capture origin.
+    const auto world = glm::make_mat4(layer.projectFromSource.data()) * sourceBasis;
+    for (const auto& field : loaded.splats->fields) {
+      if (field.bounds.valid)
+        includeBounds(glm::dvec3(field.bounds.min), glm::dvec3(field.bounds.max), world);
+    }
+    loaded.worldFromRebasedSource = glm::mat4(world);
+  } else {
+    const auto& file = *loaded.radianceField;
+    const auto& placement = layer.neuralCapture->placement;
+    loaded.registeredWorldFromTraining = ProjectFromNeuralLocal(layer,
+        sourceBasis * glm::make_mat4(file.sourceFromTraining.data()));
+    const auto localPose = util::MakeSurveyPose(placement.translationMetres, placement.rotationDegrees);
+    const auto preview = glm::scale(glm::make_mat4(localPose.data()), glm::dvec3(placement.scale));
+    if (!std::all_of(glm::value_ptr(preview), glm::value_ptr(preview) + 16, fitsFloat) ||
+        static_cast<float>(placement.scale) < std::numeric_limits<float>::min())
+      throw std::runtime_error("Radiance field preview placement exceeds the viewport coordinate range.");
+    loaded.previewPose = glm::mat4(preview);
+    const auto world = ApplyRadiancePreviewPose(layer, loaded.previewPose) * loaded.registeredWorldFromTraining;
+    includeBounds(SitePointTo(file.trainingBoundsMin), SitePointTo(file.trainingBoundsMax), world);
+    if (glm::any(glm::lessThanEqual(glm::vec3(high), glm::vec3(low))))
+      throw std::runtime_error("Radiance field bounds are smaller than viewport precision at this location.");
   }
   if (low.x <= high.x)
     loaded.projectBounds = std::array{SitePointFrom(low), SitePointFrom(high)};
@@ -511,11 +551,11 @@ LoadedNeuralCapture LoadNeuralCapture(const FederationDocument& document, const 
   LoadedNeuralCapture loaded;
   if (verify) util::InspectSiteNeuralCaptureAssets(layer, stop);
   const auto& capture = *layer.neuralCapture;
+  auto extension = util::pathToUtf8(layer.path.extension());
+  std::ranges::transform(extension, extension.begin(), [](unsigned char ch) { return std::tolower(ch); });
   if (capture.representation == util::NeuralCaptureRepresentation::GaussianSplats) {
     const auto rawOrigin = glm::transpose(CanonicalFromNeuralSource(capture.sourceAxes)) *
         glm::dvec4(SitePointTo(capture.sourceOrigin), 1.0);
-    auto extension = layer.path.extension().string();
-    std::ranges::transform(extension, extension.begin(), [](unsigned char ch) { return std::tolower(ch); });
     if (extension != ".ply" && extension != ".spz")
       throw std::runtime_error("Choose a Graphdeco PLY or SPZ asset for a Gaussian site capture.");
     auto splats = extension == ".ply"
@@ -533,6 +573,16 @@ LoadedNeuralCapture LoadNeuralCapture(const FederationDocument& document, const 
     // Detect replacement while the asset was being decoded.
     util::InspectSiteNeuralCaptureAssets(layer, stop);
     loaded.splats = std::make_shared<const scene::GaussianSplatAsset>(std::move(splats));
+  } else if (extension == ".vsrnerf") {
+    auto model = scene::loadRadianceFieldAsset(layer.path, stop);
+    if (model.sourceFingerprint != layer.fingerprint)
+      throw std::runtime_error("The radiance field package differs from the registered asset revision.");
+    size_t combinedBytes = model.samples.size() * sizeof(float);
+    for (const auto& [key, capture] : document.neuralCaptures)
+      if (capture.radianceField) combinedBytes += capture.radianceField->samples.size() * sizeof(float);
+    if (combinedBytes > 256ull * 1024 * 1024)
+      throw std::runtime_error("Radiance fields exceed the 256 MiB workspace GPU limit.");
+    loaded.radianceField = std::make_shared<const scene::RadianceFieldAsset>(std::move(model));
   }
   PlaceNeuralCapture(loaded, frame, layer);
   return loaded;
@@ -1012,6 +1062,19 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
     auto& layer = site.layers[SiteLayerPosition(site, request.sourceKey)];
     if (!layer.neuralCapture) throw std::runtime_error("Choose a neural capture layer.");
     layer.neuralCapture->visible = request.visible;
+    return {.document = std::move(document), .replaceGeometry = false};
+  }
+  case Command::SetRadianceFieldPlacement: {
+    if (!document.workspace.site || !request.radiancePlacement)
+      throw std::runtime_error("Choose a radiance field and enter a preview placement.");
+    auto& site = *document.workspace.site;
+    auto& layer = site.layers[SiteLayerPosition(site, request.sourceKey)];
+    const auto loaded = document.neuralCaptures.find(layer.key);
+    if (loaded == document.neuralCaptures.end() || !loaded->second.radianceField)
+      throw std::runtime_error("Choose a loaded radiance field.");
+    layer.neuralCapture->placement = *request.radiancePlacement;
+    util::ValidateIfcFederationWorkspace(document.workspace);
+    PlaceNeuralCapture(loaded->second, site.frame, layer);
     return {.document = std::move(document), .replaceGeometry = false};
   }
   case Command::SetSiteFrame: {
@@ -1614,6 +1677,18 @@ struct RendererFrontend::IfcFederationSession {
   };
   std::unordered_map<std::string, ResidentSplats> siteSplatAssets;
   std::vector<GaussianSplatLayerDraw> siteSplatDraws;
+  struct RadianceFieldGraph {
+    struct Binding {
+      std::shared_ptr<const scene::RadianceFieldAsset> source;
+      RadianceFieldPass::PreparedAsset generation;
+      uint32_t node{};
+    };
+    scene::SceneGraph graph;
+    std::unordered_map<std::string, Binding> bindings;
+    std::vector<RadianceFieldLayerDraw> draws;
+  };
+  RadianceFieldGraph fields;
+  std::string neuralCameraLayer, neuralCameraName;
   SurveyHistory surveyUndo, surveyRedo;
   std::future<PreparedFederation> pending;
   std::stop_source stop;
@@ -1664,21 +1739,71 @@ std::span<const GaussianSplatLayerDraw> RendererFrontend::siteGaussianSplatDraws
   return ifcFederation_->siteSplatDraws;
 }
 
+void RendererFrontend::ensureRadianceFieldPass() {
+  if (subs_.radianceFieldPass) return;
+  auto pass = std::make_unique<RadianceFieldPass>(
+      svc_.ctx.deviceWrapper, svc_.allocationManager, svc_.pipelineManager);
+  pass->createPipelines(activeShaderReload_ ? activeShaderReload_->directory : util::executableDirectory(),
+      subs_.frameResourceManager->lightingLayout(), subs_.frameResourceManager->oitLayout());
+  subs_.radianceFieldPass = std::move(pass);
+}
+
+void RendererFrontend::createRadianceFieldPipelines(const fs::path& shaderDirectory) {
+  if (subs_.radianceFieldPass)
+    subs_.radianceFieldPass->createPipelines(shaderDirectory, subs_.frameResourceManager->lightingLayout(),
+        subs_.frameResourceManager->oitLayout());
+}
+
+void RendererFrontend::prepareRadianceFieldFrame(FrameRecordParams& frame) {
+  auto* pass = subs_.radianceFieldPass.get();
+  if (!pass) return;
+  const uint32_t image = frame.runtime.imageIndex;
+  const auto technique = frame.runtime.activeTechnique;
+  if (!ifcFederation_ || ifcFederation_->fields.draws.empty() ||
+      (technique != RenderTechniqueId::ForwardRaster && technique != RenderTechniqueId::DeferredRaster)) {
+    (void)pass->captureFrame(image, {});
+    return;
+  }
+  const auto clipBuffers = subs_.sceneManager->sceneClipBuffers();
+  const auto clip = image < clipBuffers.size() ? clipBuffers[image].buffer : VK_NULL_HANDLE;
+  frame.radianceFields = pass->captureFrame(image, ifcFederation_->fields.draws, clip);
+  frame.services.radianceFieldPass = pass;
+}
+
+namespace {
+void IncludeNeuralCaptureBounds(scene::SceneProviderBounds& bounds, const LoadedNeuralCapture& capture) {
+  if (!capture.projectBounds) return;
+  const auto low = glm::vec3(SitePointTo((*capture.projectBounds)[0]));
+  const auto high = glm::vec3(SitePointTo((*capture.projectBounds)[1]));
+  bounds.min = bounds.valid ? glm::min(bounds.min, low) : low;
+  bounds.max = bounds.valid ? glm::max(bounds.max, high) : high;
+  bounds.valid = true;
+}
+}
+
 scene::SceneProviderBounds RendererFrontend::visibleNeuralCaptureBounds() const {
   scene::SceneProviderBounds bounds;
   if (!ifcFederation_ || !ifcFederation_->active.workspace.site) return bounds;
   for (const auto& layer : ifcFederation_->active.workspace.site->layers) {
-    if (!layer.neuralCapture || !layer.neuralCapture->visible || !ifcFederation_->siteSplatAssets.contains(layer.key))
+    if (!layer.neuralCapture || !layer.neuralCapture->visible ||
+        (!ifcFederation_->siteSplatAssets.contains(layer.key) && !ifcFederation_->fields.bindings.contains(layer.key)))
       continue;
-    const auto& placed = ifcFederation_->active.neuralCaptures.at(layer.key);
-    if (!placed.projectBounds) continue;
-    const auto low = glm::vec3(SitePointTo((*placed.projectBounds)[0]));
-    const auto high = glm::vec3(SitePointTo((*placed.projectBounds)[1]));
-    bounds.min = bounds.valid ? glm::min(bounds.min, low) : low;
-    bounds.max = bounds.valid ? glm::max(bounds.max, high) : high;
-    bounds.valid = true;
+    IncludeNeuralCaptureBounds(bounds, ifcFederation_->active.neuralCaptures.at(layer.key));
   }
   return bounds;
+}
+
+RadianceFieldSceneProviderSyncInput RendererFrontend::radianceFieldProviderInput() const {
+  if (!ifcFederation_ || ifcFederation_->fields.draws.empty()) return {};
+  const auto& session = *ifcFederation_;
+  RadianceFieldSceneProviderSyncInput result{.available = true,
+      .fieldCount = static_cast<uint32_t>(session.fields.draws.size()), .geometryRevision = session.generation,
+      .displayName = "Site radiance fields"};
+  for (const auto& [key, binding] : session.fields.bindings) {
+    if (session.fields.graph.isNodeEffectivelyVisible(binding.node))
+      IncludeNeuralCaptureBounds(result.bounds, session.active.neuralCaptures.at(key));
+  }
+  return result;
 }
 
 void RendererFrontend::appendNeuralCaptureTelemetry(nlohmann::json& json) const {
@@ -1698,7 +1823,8 @@ void RendererFrontend::appendNeuralCaptureTelemetry(nlohmann::json& json) const 
     const auto& capture = *layer.neuralCapture;
     nlohmann::json row{{"key", layer.key}, {"name", layer.name},
         {"kind", capture.representation == util::NeuralCaptureRepresentation::GaussianSplats ? "gaussianSplats" : "nerf"},
-        {"visible", capture.visible}, {"renderable", session.siteSplatAssets.contains(layer.key)},
+        {"visible", capture.visible}, {"renderable", session.siteSplatAssets.contains(layer.key) ||
+                                                   session.fields.bindings.contains(layer.key)},
         {"sourceOrigin", capture.sourceOrigin}, {"projectFromRebasedSource", layer.projectFromSource},
         {"splatCount", 0}, {"cameraCount", capture.cameras.size()}};
     if (!session.active.siteLayerDiagnostics[index].empty())
@@ -1706,6 +1832,13 @@ void RendererFrontend::appendNeuralCaptureTelemetry(nlohmann::json& json) const 
     if (const auto it = session.active.neuralCaptures.find(layer.key); it != session.active.neuralCaptures.end()) {
       const auto& placed = it->second;
       row["splatCount"] = placed.splats ? placed.splats->splatCount() : 0;
+      if (placed.radianceField) {
+        const auto& file = *placed.radianceField;
+        const auto world = ApplyRadiancePreviewPose(layer, placed.previewPose) * placed.registeredWorldFromTraining;
+        row["radianceField"] = {{"modelVersion", 1}, {"grid", file.dimensions}, {"shDegree", file.shDegree},
+            {"worldFromTraining", std::vector(glm::value_ptr(world), glm::value_ptr(world) + 16)},
+            {"payloadBytes", file.samples.size() * sizeof(float)}};
+      }
       row["scaleMetresPerUnit"] = placed.fit->scaleMetresPerUnit;
       row["fitRms"] = rms(placed.fit->fit);
       row["checkRms"] = rms(placed.fit->check);
@@ -1716,7 +1849,13 @@ void RendererFrontend::appendNeuralCaptureTelemetry(nlohmann::json& json) const 
     }
     captures.push_back(std::move(row));
   }
-  if (!captures.empty()) json["neuralCaptures"] = {{"layers", std::move(captures)}};
+  if (!captures.empty()) {
+    auto& telemetry = json["neuralCaptures"];
+    telemetry["layers"] = std::move(captures);
+    if (subs_.radianceFieldPass) telemetry["gpuBytes"] = subs_.radianceFieldPass->allocationBytes();
+    if (neuralCaptureCamera_ && !session.neuralCameraLayer.empty())
+      telemetry["camera"] = {{"layer", session.neuralCameraLayer}, {"name", session.neuralCameraName}};
+  }
 }
 
 bool RendererFrontend::hasVisibleIfcTerrain() const {
@@ -1868,6 +2007,7 @@ void RendererFrontend::stopIfcFederation() {
   }
   retireIfcSiteMapPreview();
   ifcFederation_.reset();
+  neuralCaptureCamera_.reset();
 }
 
 void RendererFrontend::processIfcFederationUi() {
@@ -2134,6 +2274,48 @@ void RendererFrontend::processIfcFederationUi() {
     return std::pair(std::move(assets), std::move(draws));
   };
 
+  const auto stageRadianceFields = [&](const FederationDocument& document) {
+    IfcFederationSession::RadianceFieldGraph fields;
+    if (!document.workspace.site) return fields;
+    const auto& site = *document.workspace.site;
+    for (const auto& layer : site.layers) {
+      const auto loaded = document.neuralCaptures.find(layer.key);
+      if (loaded == document.neuralCaptures.end() || !loaded->second.radianceField ||
+          util::SiteNeuralCaptureHeightStatus(site.frame, layer) != util::NeuralCaptureHeightStatus::Compatible)
+        continue;
+      const auto& placed = loaded->second;
+      ensureRadianceFieldPass();
+      const auto old = session.fields.bindings.find(layer.key);
+      auto generation = old != session.fields.bindings.end() && old->second.source == placed.radianceField
+          ? old->second.generation : subs_.radianceFieldPass->prepareAsset(placed.radianceField);
+      const auto node = fields.graph.createNode(placed.previewPose, 0, false, scene::SceneGraph::kInvalidNode, layer.name);
+      fields.graph.setVisible(node, layer.neuralCapture->visible);
+      fields.bindings.emplace(layer.key,
+          IfcFederationSession::RadianceFieldGraph::Binding{placed.radianceField, std::move(generation), node});
+    }
+    fields.graph.updateWorldTransforms();
+    for (const auto& layer : site.layers) {
+      const auto binding = fields.bindings.find(layer.key);
+      if (binding == fields.bindings.end()) continue;
+      const auto node = binding->second.node;
+      const auto pose = fields.graph.getNode(node)->worldTransform;
+      const auto world = ApplyRadiancePreviewPose(layer, pose) *
+          document.neuralCaptures.at(layer.key).registeredWorldFromTraining;
+      RadianceFieldLayerDraw draw{binding->second.generation, world};
+      subs_.radianceFieldPass->validatePlacement(draw);
+      if (fields.graph.isNodeEffectivelyVisible(node)) fields.draws.push_back(std::move(draw));
+    }
+    return fields;
+  };
+
+  const auto exitNeuralCamera = [&] {
+    if (neuralCaptureCamera_ && subs_.temporalManager)
+      subs_.temporalManager->reset("returned to the editor camera");
+    neuralCaptureCamera_.reset();
+    session.neuralCameraLayer.clear();
+    session.neuralCameraName.clear();
+  };
+
   bool handlingEarthworks = false;
   try {
     if (request && request->documentGeneration == session.generation && session.pending.valid() &&
@@ -2172,8 +2354,13 @@ void RendererFrontend::processIfcFederationUi() {
         const bool entering = ifcFederationWorkspaceKey().empty();
         if (entering) updateReviewRecovery(true);
         auto [splatAssets, splatDraws] = stageSiteSplats(candidate.document);
+        auto fields = stageRadianceFields(candidate.document);
         const bool splatDrawsChanged = !std::ranges::equal(splatDraws, session.siteSplatDraws,
             [](const auto& a, const auto& b) { return a.generation == b.generation && a.world == b.world; });
+        const bool fieldsChanged = !std::ranges::equal(fields.draws, session.fields.draws,
+            [](const auto& a, const auto& b) {
+              return a.generation == b.generation && a.worldFromTraining == b.worldFromTraining;
+            });
         if (candidate.replaceGeometry)
           install(candidate.scene, !opening, candidate.document.terrainDrapeAtlas.get(), &candidate.drapePixels);
         if (opening || session.preparing == Command::ImportSurvey || session.preparing == Command::OpenSurvey) {
@@ -2202,7 +2389,9 @@ void RendererFrontend::processIfcFederationUi() {
         session.active = std::move(candidate.document);
         session.siteSplatAssets = std::move(splatAssets);
         session.siteSplatDraws = std::move(splatDraws);
-        if (splatDrawsChanged && subs_.temporalManager)
+        session.fields = std::move(fields);
+        if (opening || (fieldsChanged && neuralCaptureCamera_)) exitNeuralCamera();
+        if ((splatDrawsChanged || fieldsChanged) && subs_.temporalManager)
           subs_.temporalManager->reset("neural site capture placement changed");
         if (opening && candidate.replaceGeometry && subs_.bimManager) resetCameraForActiveScene();
         if (entering) {
@@ -2220,6 +2409,7 @@ void RendererFrontend::processIfcFederationUi() {
         case Command::AddSiteLayer: session.diagnostic = "Registered site layer."; break;
         case Command::RegisterNeuralCapture: session.diagnostic = "Registered neural capture."; break;
         case Command::SetNeuralCaptureVisibility: session.diagnostic = "Updated neural capture visibility."; break;
+        case Command::SetRadianceFieldPlacement: session.diagnostic = "Applied radiance field preview placement."; break;
         case Command::RemoveSiteLayer: session.diagnostic = "Removed site layer reference."; break;
         case Command::ExportTerrainSamples: session.diagnostic = "Exported terrain samples."; break;
         case Command::ExportSiteSectionObservations: session.diagnostic = "Exported survey section observations."; break;
@@ -2268,6 +2458,8 @@ void RendererFrontend::processIfcFederationUi() {
           session.active = {};
           session.siteSplatAssets.clear();
           session.siteSplatDraws.clear();
+          session.fields = {};
+          exitNeuralCamera();
           resetCameraForActiveScene();
           session.earthworksDiagnostic.clear();
           session.earthworksError = false;
@@ -2282,8 +2474,9 @@ void RendererFrontend::processIfcFederationUi() {
       case Command::FrameNeuralCapture: {
         const auto it = session.active.neuralCaptures.find(request->sourceKey);
         if (it == session.active.neuralCaptures.end() || !it->second.projectBounds ||
-            !session.siteSplatAssets.contains(request->sourceKey))
-          throw std::runtime_error("Choose a placed Gaussian capture with a verified height reference.");
+            (!session.siteSplatAssets.contains(request->sourceKey) && !session.fields.bindings.contains(request->sourceKey)))
+          throw std::runtime_error("Choose a placed neural capture with a verified height reference.");
+        exitNeuralCamera();
         const auto& [low, high] = *it->second.projectBounds;
         const auto center = (SitePointTo(low) + SitePointTo(high)) * 0.5;
         const auto radius = (std::max)(0.1, glm::length(SitePointTo(high) - SitePointTo(low)) * 0.5);
@@ -2294,6 +2487,41 @@ void RendererFrontend::processIfcFederationUi() {
         }
         break;
       }
+      case Command::PreviewNeuralCamera: {
+        if (!session.active.workspace.site || !session.fields.bindings.contains(request->sourceKey))
+          throw std::runtime_error("Choose a visible radiance field with a verified height reference.");
+        const auto& site = *session.active.workspace.site;
+        const auto& layer = site.layers[SiteLayerPosition(site, request->sourceKey)];
+        const auto& capture = *layer.neuralCapture;
+        const auto camera = std::ranges::find(capture.cameras, request->name, &util::SiteNeuralCaptureCamera::id);
+        if (!capture.visible || camera == capture.cameras.end())
+          throw std::runtime_error("Choose a calibrated camera on a visible radiance field.");
+        const auto node = session.fields.bindings.at(layer.key).node;
+        const auto pose = session.fields.graph.getNode(node)->worldTransform;
+        const auto cameraToProject = ApplyRadiancePreviewPose(layer, pose) *
+            ProjectFromNeuralLocal(layer, glm::make_mat4(camera->sourceFromCamera.data()));
+        // The manifest camera uses right/down/forward. The viewport uses
+        // right/up/back and a unit basis regardless of the capture scale.
+        glm::dmat4 rendererFromCamera(1);
+        rendererFromCamera[0] = glm::dvec4(glm::normalize(glm::dvec3(cameraToProject[0])), 0);
+        rendererFromCamera[1] = glm::dvec4(-glm::normalize(glm::dvec3(cameraToProject[1])), 0);
+        rendererFromCamera[2] = glm::dvec4(-glm::normalize(glm::dvec3(cameraToProject[2])), 0);
+        rendererFromCamera[3] = cameraToProject[3];
+        // Express the lens in normalized image coordinates. The projection
+        // depends on these ratios, so viewport preview needs no sensor raster.
+        const robotics::SensorCameraSettings lens{.width = 1, .height = 1,
+            .fx = camera->fx / camera->width, .fy = camera->fy / camera->height,
+            .cx = camera->cx / camera->width, .cy = camera->cy / camera->height,
+            .nearMeters = 0.02, .farMeters = 10000.0};
+        neuralCaptureCamera_ = calibratedRenderCamera(lens, rendererFromCamera);
+        session.neuralCameraLayer = layer.key;
+        session.neuralCameraName = camera->id;
+        if (subs_.temporalManager) subs_.temporalManager->reset("neural capture camera selected");
+        break;
+      }
+      case Command::ExitNeuralCamera:
+        exitNeuralCamera();
+        break;
       case Command::Rename: {
         auto proposed = session.active.workspace;
         proposed.sources[SourcePosition(session.active, request->sourceKey)].name = request->name;
@@ -2528,7 +2756,14 @@ void RendererFrontend::processIfcFederationUi() {
   state.site = session.siteUiSnapshot;
   state.siteLayerDiagnostics = session.active.siteLayerDiagnostics;
   for (const auto& [key, capture] : session.active.neuralCaptures)
-    state.neuralCaptures.push_back({key, capture.fit, session.siteSplatAssets.contains(key)});
+    state.neuralCaptures.push_back({key, capture.fit,
+        session.siteSplatAssets.contains(key) || session.fields.bindings.contains(key), bool(capture.radianceField)});
+  state.neuralCameraLayer = session.neuralCameraLayer;
+  state.neuralCameraName = session.neuralCameraName;
+  if (!session.fields.draws.empty() && subs_.activeTechnique &&
+      subs_.activeTechnique->id() != RenderTechniqueId::ForwardRaster &&
+      subs_.activeTechnique->id() != RenderTechniqueId::DeferredRaster)
+    state.neuralRenderDiagnostic = "Choose Forward or Deferred raster to display the radiance fields.";
   refreshSection();
   state.siteSectionProfile = session.sectionProfile.display;
   state.siteSectionProbe = session.sectionProbe;

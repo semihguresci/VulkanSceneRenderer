@@ -1978,6 +1978,7 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
       {RenderResourceId::SceneColor, RenderResourceId::OitStorage});
 
   registerGaussianSplatPass(graph);
+  registerRadianceFieldPass(graph);
   registerVolumetricFogPreparePass(graph, RenderPassId::Lighting, deferred);
   graph.addPass(RenderPassId::OpenVdbVolume, recordVolume);
   graph.setPassReadiness(RenderPassId::OpenVdbVolume,
@@ -2006,7 +2007,7 @@ void DeferredRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
 
   graph.addPass(RenderPassId::OitResolve,
                 {RenderPassId::VolumetricFog, RenderPassId::TemporalResolve,
-                 RenderPassId::TransformGizmos},
+                 RenderPassId::TransformGizmos, RenderPassId::RadianceFields},
                 [deferred, transparentOit](VkCommandBuffer cmd,
                                            const FrameRecordParams &p) {
     if (!transparentOit.recordResolvePreparation(cmd, p) ||

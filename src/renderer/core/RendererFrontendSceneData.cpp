@@ -61,35 +61,14 @@ glm::dvec3 rendererFromRep103(glm::dvec3 axis) {
   return {-axis.y, axis.z, -axis.x};
 }
 
-geometry::gltf::AnimatedCameraState sensorRenderCamera(
-    const robotics::SensorCameraSettings& settings, const robotics::SensorCameraFrame& frame,
-    double metersPerRendererUnit) {
+glm::dmat4 rendererFromSensorFrame(const robotics::SensorCameraFrame& frame, double metersPerRendererUnit) {
   // Undo the REP-103 axes. Convert the camera origin to renderer units while
   // keeping a rigid basis for both the editor and sensor file export.
   glm::dmat4 rendererFromCamera(1.0);
   for (int axis = 0; axis < 3; ++axis)
     rendererFromCamera[axis] = glm::dvec4(rendererFromRep103(frame.worldFromCamera[axis]), 0.0);
   rendererFromCamera[3] = glm::dvec4(rendererFromRep103(frame.worldFromCamera[3]) / metersPerRendererUnit, 1.0);
-
-  geometry::gltf::AnimatedCameraState camera;
-  camera.view = glm::mat4(glm::inverse(rendererFromCamera));
-  camera.projection = glm::mat4(robotics::sensorCameraProjection(settings, metersPerRendererUnit));
-  camera.shadowProjection = camera.projection;
-  camera.nearPlane = static_cast<float>(settings.nearMeters / metersPerRendererUnit);
-  camera.farPlane = static_cast<float>(settings.farMeters / metersPerRendererUnit);
-  if (!std::isfinite(camera.farPlane) || camera.nearPlane <= 0.0f || camera.farPlane <= camera.nearPlane)
-    throw std::runtime_error("Sensor camera clipping range exceeds renderer precision");
-  camera.data.viewProj = camera.projection * camera.view;
-  camera.data.inverseViewProj = glm::mat4(glm::inverse(glm::dmat4(camera.data.viewProj)));
-  camera.data.unjitteredViewProj = camera.data.viewProj;
-  camera.data.cameraWorldPosition = glm::vec4(rendererFromCamera[3]);
-  camera.data.cameraForward = glm::vec4(-glm::dvec3(rendererFromCamera[2]), 0.0);
-  for (const auto* matrix : {&camera.projection, &camera.view, &camera.data.inverseViewProj})
-    for (int column = 0; column < 4; ++column)
-      for (int row = 0; row < 4; ++row)
-        if (!std::isfinite((*matrix)[column][row]))
-          throw std::runtime_error("Sensor camera pose or projection exceeds renderer precision");
-  return camera;
+  return rendererFromCamera;
 }
 
 bool sameCameraExtent(VkExtent2D a, VkExtent2D b) {
@@ -542,8 +521,8 @@ void RendererFrontend::requestSensorCameraFrame(
   if (capture.directory.empty() || capture.requested || screenshot_.pending)
     throw std::logic_error("Sensor capture has no session or already has a pending frame");
 
-  capture.camera = sensorRenderCamera(svc_.config.sensorCameraPlayback->settings, frame,
-                                      capture.metersPerRendererUnit);
+  capture.camera = calibratedRenderCamera(svc_.config.sensorCameraPlayback->settings,
+      rendererFromSensorFrame(frame, capture.metersPerRendererUnit), capture.metersPerRendererUnit);
   capture.requested = frame;
   screenshot_.sceneLinear = true;
   screenshot_.pending = true;
@@ -584,7 +563,7 @@ void RendererFrontend::setCameraPlacementView(const robotics::SensorCameraSettin
       settings.depthNoiseStdDevMeters || settings.depthDropoutProbability || settings.rgbNoiseStdDevLinear)
     throw std::invalid_argument("Camera placement preview requires pinhole calibration with unmodified RGB and depth samples");
   robotics::validateSensorCameraFrame(frame);
-  auto camera = sensorRenderCamera(settings, frame, 1.0);
+  auto camera = calibratedRenderCamera(settings, rendererFromSensorFrame(frame, 1.0));
   clearCameraPlacementView();
   cameraPlacementPreview_.camera = std::move(camera);
   cameraPlacementPreview_.extent = extent;
@@ -678,12 +657,38 @@ void RendererFrontend::retireCameraPlacementReadback(uint32_t frameSlot) {
   callback({pixels, size_t(stamp.extent.width) * stamp.extent.height}, {});
 }
 
+geometry::gltf::AnimatedCameraState RendererFrontend::calibratedRenderCamera(
+    const robotics::SensorCameraSettings& settings, const glm::dmat4& worldFromCamera,
+    double metresPerRendererUnit) {
+  geometry::gltf::AnimatedCameraState camera;
+  camera.view = glm::mat4(glm::inverse(worldFromCamera));
+  camera.projection = glm::mat4(robotics::sensorCameraProjection(settings, metresPerRendererUnit));
+  camera.shadowProjection = camera.projection;
+  camera.nearPlane = static_cast<float>(settings.nearMeters / metresPerRendererUnit);
+  camera.farPlane = static_cast<float>(settings.farMeters / metresPerRendererUnit);
+  if (!std::isfinite(camera.farPlane) || camera.nearPlane <= 0.0f || camera.farPlane <= camera.nearPlane)
+    throw std::runtime_error("Calibrated camera clipping range exceeds renderer precision");
+  camera.data.viewProj = camera.projection * camera.view;
+  camera.data.inverseViewProj = glm::mat4(glm::inverse(glm::dmat4(camera.data.viewProj)));
+  camera.data.unjitteredViewProj = camera.data.viewProj;
+  camera.data.cameraWorldPosition = glm::vec4(worldFromCamera[3]);
+  camera.data.cameraForward = glm::vec4(-glm::dvec3(worldFromCamera[2]), 0.0);
+  for (const auto* matrix : {&camera.projection, &camera.view, &camera.data.inverseViewProj})
+    for (int column = 0; column < 4; ++column)
+      for (int row = 0; row < 4; ++row)
+        if (!std::isfinite((*matrix)[column][row]))
+          throw std::runtime_error("Calibrated camera pose or projection exceeds renderer precision");
+  return camera;
+}
+
 const container::geometry::gltf::AnimatedCameraState*
 RendererFrontend::renderCameraOverride() const noexcept {
   if (sensorCameraCapture_.camera)
     return &*sensorCameraCapture_.camera;
   if (cameraPlacementPreview_.camera)
     return &*cameraPlacementPreview_.camera;
+  if (neuralCaptureCamera_)
+    return &*neuralCaptureCamera_;
   return gltfAnimationCamera_ ? &*gltfAnimationCamera_ : nullptr;
 }
 

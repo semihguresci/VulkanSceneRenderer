@@ -69,6 +69,7 @@ enum class RenderPassId : uint8_t {
   VolumetricFogPrepare,
   SceneRefractionSnapshot,
   GaussianSplats,
+  RadianceFields,
   Count,
   Invalid = Count,
 };

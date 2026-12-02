@@ -1038,6 +1038,7 @@ void GuiManager::setIfcSourcesUiState(IfcSourcesUiState state) {
     ifcSiteCheckLayerKey_.clear();
     ifcSiteCheckUsePick_ = false;
     ifcTerrainLayerDrafts_.clear();
+    ifcRadiancePlacementDrafts_.clear();
     ifcTerrainPickerError_.clear();
     ifcSiteSectionShowTerrain_ = ifcSiteSectionShowIfc_ = true;
     ifcSiteSectionShowSurvey_ = ifcSiteSectionShowDeviation_ = true;
@@ -1047,6 +1048,14 @@ void GuiManager::setIfcSourcesUiState(IfcSourcesUiState state) {
     std::erase_if(ifcTerrainLayerDrafts_, [&](const IfcTerrainLayerDraft &draft) {
       return std::ranges::find(state.site->layers, draft.key, &util::SiteLayer::key) == state.site->layers.end();
     });
+    if (state.site != oldSite)
+      std::erase_if(ifcRadiancePlacementDrafts_, [&](const auto& draft) {
+        const auto layer = std::ranges::find(state.site->layers, draft.first, &util::SiteLayer::key);
+        const auto old = std::ranges::find(oldSite->layers, draft.first, &util::SiteLayer::key);
+        return layer == state.site->layers.end() || old == oldSite->layers.end() ||
+            !layer->neuralCapture || !old->neuralCapture ||
+            layer->neuralCapture->placement != old->neuralCapture->placement;
+      });
   }
   if (state.site && (siteWorkspaceChanged || frameChanged) && ifcSiteLayerDraft_.horizontalReference.empty())
     ifcSiteLayerDraft_.horizontalReference = state.site->frame.horizontalReference;
@@ -2224,6 +2233,15 @@ void GuiManager::drawIfcNeuralCaptures(const util::SiteWorkspace& site) {
   const auto& state = ifcSourcesUiState_;
   const auto hasCapture = std::ranges::any_of(site.layers, [](const auto& layer) { return layer.neuralCapture.has_value(); });
   if (!ImGui::TreeNodeEx("Neural site captures", hasCapture ? ImGuiTreeNodeFlags_DefaultOpen : 0)) return;
+  const bool busy = state.busy || ifcSourcesRequest_.has_value();
+  if (!state.neuralRenderDiagnostic.empty()) ImGui::TextWrapped("%s", state.neuralRenderDiagnostic.c_str());
+  if (!state.neuralCameraName.empty()) {
+    ImGui::TextWrapped("Calibrated camera %s", state.neuralCameraName.c_str());
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Button("Return to editor camera"))
+      queueIfcSourcesRequest({.command = IfcSourcesCommand::ExitNeuralCamera});
+    ImGui::EndDisabled();
+  }
 
   const auto sameLineIfFits = [](const char* label) {
     const auto& style = ImGui::GetStyle();
@@ -2248,10 +2266,11 @@ void GuiManager::drawIfcNeuralCaptures(const util::SiteWorkspace& site) {
     const auto& capture = *layer.neuralCapture;
     const auto row = std::ranges::find(state.neuralCaptures, layer.key, &IfcNeuralCaptureUi::key);
     const bool renderable = row != state.neuralCaptures.end() && row->canFrame;
+    const bool fieldLoaded = row != state.neuralCaptures.end() && row->radianceField;
     ImGui::PushID(layer.key.c_str());
     if (ImGui::TreeNodeEx("Capture", 0, "%s", layer.name.c_str())) {
       const auto* kind = capture.representation == util::NeuralCaptureRepresentation::GaussianSplats
-          ? "Gaussian splats" : "NeRF pose reference";
+          ? "Gaussian splats" : fieldLoaded ? "Neural radiance field" : "NeRF pose reference";
       ImGui::Text("%s", kind);
       ImGui::TextWrapped("%s", util::pathToUtf8(layer.path).c_str());
       if (index < state.siteLayerDiagnostics.size() && !state.siteLayerDiagnostics[index].empty())
@@ -2308,6 +2327,43 @@ void GuiManager::drawIfcNeuralCaptures(const util::SiteWorkspace& site) {
       if (ImGui::Button("Remove capture"))
         queueIfcSourcesRequest({.command = IfcSourcesCommand::RemoveSiteLayer, .sourceKey = layer.key});
       ImGui::EndDisabled();
+      if (fieldLoaded) {
+        ImGui::BeginDisabled(busy || !renderable);
+        if (ImGui::TreeNode("Preview placement")) {
+          auto& draft = ifcRadiancePlacementDrafts_.try_emplace(layer.key, capture.placement).first->second;
+          EditIfcVector("Translation (m)", draft.translationMetres);
+          EditIfcVector("Rotation (degrees)", draft.rotationDegrees);
+          SiteNumberInput("Uniform scale", draft.scale);
+          const bool valid = FiniteSitePoint(draft.translationMetres) && FiniteSitePoint(draft.rotationDegrees) &&
+              std::isfinite(draft.scale) && draft.scale > 0;
+          ImGui::BeginDisabled(!valid || draft == capture.placement);
+          if (ImGui::Button("Apply preview placement"))
+            queueIfcSourcesRequest({.command = IfcSourcesCommand::SetRadianceFieldPlacement,
+                .sourceKey = layer.key, .radiancePlacement = draft});
+          ImGui::EndDisabled();
+          sameLineIfFits("Restore surveyed placement");
+          if (ImGui::Button("Restore surveyed placement")) {
+            draft = {};
+            if (draft != capture.placement)
+              queueIfcSourcesRequest({.command = IfcSourcesCommand::SetRadianceFieldPlacement,
+                  .sourceKey = layer.key, .radiancePlacement = draft});
+          }
+          ImGui::TreePop();
+        }
+        ImGui::BeginDisabled(!capture.visible);
+        if (!capture.cameras.empty() && ImGui::BeginCombo("Calibrated cameras",
+            state.neuralCameraLayer == layer.key ? state.neuralCameraName.c_str() : "Select camera")) {
+          for (const auto& camera : capture.cameras) {
+            if (ImGui::Selectable(camera.id.c_str(),
+                state.neuralCameraLayer == layer.key && state.neuralCameraName == camera.id))
+              queueIfcSourcesRequest({.command = IfcSourcesCommand::PreviewNeuralCamera,
+                  .sourceKey = layer.key, .name = camera.id});
+          }
+          ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+      }
       ImGui::TreePop();
     }
     ImGui::PopID();

@@ -300,6 +300,12 @@ target_link_libraries(gaussian_splat_asset_tests PRIVATE VulkanSceneRenderer_geo
 container_stage_runtime_dlls(gaussian_splat_asset_tests)
 add_test(NAME gaussian_splat_asset_tests COMMAND gaussian_splat_asset_tests)
 
+add_executable(radiance_field_asset_tests
+    ${CMAKE_SOURCE_DIR}/tests/scene/radiance_field_asset_tests.cpp)
+target_link_libraries(radiance_field_asset_tests PRIVATE VulkanSceneRenderer_geometry GTest::gtest_main)
+container_stage_runtime_dlls(radiance_field_asset_tests)
+add_test(NAME radiance_field_asset_tests COMMAND radiance_field_asset_tests)
+
 add_executable(spz_gaussian_splat_tests
     ${CMAKE_SOURCE_DIR}/tests/scene/spz_gaussian_splat_tests.cpp)
 target_link_libraries(spz_gaussian_splat_tests PRIVATE
