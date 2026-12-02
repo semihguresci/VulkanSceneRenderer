@@ -44,10 +44,11 @@ class RenderPassManager {
               VkFormat materialLayersFormat,
               VkFormat materialSheenFormat,
               VkSampleCountFlagBits msaaSamples,
-              RendererDepthStencilResolve depthStencilResolve);
+              RendererDepthStencilResolve depthStencilResolve,
+              bool offscreen = false);
 
   [[nodiscard]] std::unique_ptr<container::gpu::RenderingPass>
-  preparePostProcess(VkFormat swapchainFormat) const;
+  preparePostProcess(VkFormat swapchainFormat, bool offscreen = false) const;
   void publishPostProcess(
       std::unique_ptr<container::gpu::RenderingPass> pass) noexcept;
   void destroy();

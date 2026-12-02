@@ -148,7 +148,8 @@ void RenderPassManager::create(VkFormat swapchainFormat,
                                VkFormat materialLayersFormat,
                                VkFormat materialSheenFormat,
                                VkSampleCountFlagBits msaaSamples,
-                               RendererDepthStencilResolve depthStencilResolve) {
+                               RendererDepthStencilResolve depthStencilResolve,
+                               bool offscreen) {
   VkDevice dev = device_->device();
   VkPhysicalDeviceProperties properties{};
   vkGetPhysicalDeviceProperties(device_->physicalDevice(), &properties);
@@ -1007,11 +1008,11 @@ void RenderPassManager::create(VkFormat swapchainFormat,
   if (createRenderingPass(dev, &rpInfo, nullptr, &passes_.shadow) != VK_SUCCESS)
     throw std::runtime_error("failed to create shadow render pass");
 
-  publishPostProcess(preparePostProcess(swapchainFormat));
+  publishPostProcess(preparePostProcess(swapchainFormat, offscreen));
 }
 
 std::unique_ptr<container::gpu::RenderingPass>
-RenderPassManager::preparePostProcess(VkFormat swapchainFormat) const {
+RenderPassManager::preparePostProcess(VkFormat swapchainFormat, bool offscreen) const {
   VkAttachmentDescription swapAttachment{};
   swapAttachment.format         = swapchainFormat;
   swapAttachment.samples        = VK_SAMPLE_COUNT_1_BIT;
@@ -1020,7 +1021,8 @@ RenderPassManager::preparePostProcess(VkFormat swapchainFormat) const {
   swapAttachment.stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
   swapAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
   swapAttachment.initialLayout  = VK_IMAGE_LAYOUT_UNDEFINED;
-  swapAttachment.finalLayout    = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  swapAttachment.finalLayout    = offscreen ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                             : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
   VkAttachmentReference swapRef{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
   VkSubpassDescription postSubpass{};

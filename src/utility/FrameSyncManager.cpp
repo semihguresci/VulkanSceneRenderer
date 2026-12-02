@@ -5,8 +5,8 @@
 
 namespace container::gpu {
 
-FrameSyncManager::FrameSyncManager(VkDevice device, size_t framesInFlight)
-    : device_(device), framesInFlight_(framesInFlight) {}
+FrameSyncManager::FrameSyncManager(VkDevice device, size_t framesInFlight, bool usePresentation)
+    : device_(device), framesInFlight_(framesInFlight), usePresentation_(usePresentation) {}
 
 FrameSyncManager::~FrameSyncManager() { cleanup(); }
 
@@ -14,19 +14,16 @@ void FrameSyncManager::initialize() {
   // If someone calls initialize twice, don't accumulate resources.
   cleanup();
 
-  VkSemaphoreCreateInfo semaphoreInfo{};
-  semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-
   VkFenceCreateInfo fenceInfo{};
   fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
   fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
 
-  imageAvailableSemaphores_.resize(framesInFlight_);
-  for (size_t i = 0; i < framesInFlight_; ++i) {
-    VkResult res = createOwnedSemaphore(device_, &semaphoreInfo, nullptr,
-                                     &imageAvailableSemaphores_[i]);
-    if (res != VK_SUCCESS) {
-      throw std::runtime_error("Failed to create imageAvailable semaphore!");
+  if (usePresentation_) {
+    VkSemaphoreCreateInfo semaphoreInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    imageAvailableSemaphores_.resize(framesInFlight_);
+    for (auto& semaphore : imageAvailableSemaphores_) {
+      if (createOwnedSemaphore(device_, &semaphoreInfo, nullptr, &semaphore) != VK_SUCCESS)
+        throw std::runtime_error("Failed to create imageAvailable semaphore!");
     }
   }
 

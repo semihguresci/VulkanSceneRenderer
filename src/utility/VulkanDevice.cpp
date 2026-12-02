@@ -2,6 +2,7 @@
 #include "Container/renderer/pathtracing/ReferenceDlssReconstructor.h"
 #include "Container/renderer/temporal/DlssUpscaler.h"
 #include "Container/utility/Platform.h"
+#include "Container/utility/QueueFamilySelection.h"
 #include "Container/utility/SwapChainManager.h"  // FindQueueFamilies, QuerySwapChainSupport
 
 #include <array>
@@ -232,11 +233,11 @@ bool requestedFeatureSupported(VkBool32 requested, VkBool32 supported) {
   return requested != VK_TRUE || supported == VK_TRUE;
 }
 
-bool supportsRequestedVulkan12Features(
+std::string_view missingVulkan12Feature(
     VkPhysicalDevice device,
     const VkPhysicalDeviceVulkan12Features* requestedFeatures) {
   if (requestedFeatures == nullptr) {
-    return true;
+    return {};
   }
 
   VkPhysicalDeviceVulkan12Features supportedFeatures{};
@@ -247,31 +248,51 @@ bool supportsRequestedVulkan12Features(
   features2.pNext = &supportedFeatures;
   vkGetPhysicalDeviceFeatures2(device, &features2);
 
-  return requestedFeatureSupported(requestedFeatures->descriptorIndexing,
-                                   supportedFeatures.descriptorIndexing) &&
-         requestedFeatureSupported(
-             requestedFeatures->runtimeDescriptorArray,
-             supportedFeatures.runtimeDescriptorArray) &&
-         requestedFeatureSupported(
-             requestedFeatures->descriptorBindingPartiallyBound,
-             supportedFeatures.descriptorBindingPartiallyBound) &&
-         requestedFeatureSupported(
-             requestedFeatures->descriptorBindingVariableDescriptorCount,
-             supportedFeatures.descriptorBindingVariableDescriptorCount) &&
-         requestedFeatureSupported(
-             requestedFeatures->shaderSampledImageArrayNonUniformIndexing,
-             supportedFeatures.shaderSampledImageArrayNonUniformIndexing) &&
-         requestedFeatureSupported(
-             requestedFeatures->shaderStorageBufferArrayNonUniformIndexing,
-             supportedFeatures.shaderStorageBufferArrayNonUniformIndexing) &&
-         requestedFeatureSupported(requestedFeatures->bufferDeviceAddress,
-                                   supportedFeatures.bufferDeviceAddress) &&
-         requestedFeatureSupported(requestedFeatures->drawIndirectCount,
-                                   supportedFeatures.drawIndirectCount) &&
-         requestedFeatureSupported(requestedFeatures->hostQueryReset,
-                                   supportedFeatures.hostQueryReset) &&
-         requestedFeatureSupported(requestedFeatures->timelineSemaphore,
-                                   supportedFeatures.timelineSemaphore);
+  using Features = VkPhysicalDeviceVulkan12Features;
+  constexpr std::array checked{
+      std::pair{&Features::descriptorIndexing, "descriptorIndexing"},
+      std::pair{&Features::runtimeDescriptorArray, "runtimeDescriptorArray"},
+      std::pair{&Features::descriptorBindingPartiallyBound, "descriptorBindingPartiallyBound"},
+      std::pair{&Features::descriptorBindingVariableDescriptorCount, "descriptorBindingVariableDescriptorCount"},
+      std::pair{&Features::shaderSampledImageArrayNonUniformIndexing, "shaderSampledImageArrayNonUniformIndexing"},
+      std::pair{&Features::shaderStorageBufferArrayNonUniformIndexing, "shaderStorageBufferArrayNonUniformIndexing"},
+      std::pair{&Features::bufferDeviceAddress, "bufferDeviceAddress"},
+      std::pair{&Features::drawIndirectCount, "drawIndirectCount"},
+      std::pair{&Features::hostQueryReset, "hostQueryReset"},
+      std::pair{&Features::timelineSemaphore, "timelineSemaphore"},
+  };
+  for (const auto& [member, name] : checked) {
+    if (!requestedFeatureSupported(requestedFeatures->*member, supportedFeatures.*member)) return name;
+  }
+  return {};
+}
+
+std::string_view offscreenAttachmentIssue(VkPhysicalDevice device) {
+  const auto supports = [device](VkFormat format, VkFormatFeatureFlags required) {
+    VkFormatProperties properties{};
+    vkGetPhysicalDeviceFormatProperties(device, format, &properties);
+    return (properties.optimalTilingFeatures & required) == required;
+  };
+  constexpr VkFormatFeatureFlags transfers =
+      VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+  constexpr VkFormatFeatureFlags depth = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+      VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | transfers;
+  if (!supports(VK_FORMAT_D32_SFLOAT_S8_UINT, depth) && !supports(VK_FORMAT_D24_UNORM_S8_UINT, depth)) {
+    return "D32_SFLOAT_S8_UINT or D24_UNORM_S8_UINT with sampled depth/stencil attachment and transfer support required";
+  }
+  constexpr VkFormatFeatureFlags gBuffer = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+      VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+  if (!supports(VK_FORMAT_R8G8B8A8_UNORM, gBuffer))
+    return "R8G8B8A8_UNORM albedo attachment with sampled image and transfer destination support required";
+  if (!supports(VK_FORMAT_R32G32B32A32_SFLOAT, gBuffer))
+    return "R32G32B32A32_SFLOAT material attachment with sampled image and transfer destination support required";
+  constexpr VkFormatFeatureFlags readbackColor = gBuffer |
+      VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+  if (!supports(VK_FORMAT_R16G16B16A16_SFLOAT, readbackColor))
+    return "R16G16B16A16_SFLOAT scene color attachment with sampled, storage and transfer support required";
+  if (!supports(VK_FORMAT_R32_UINT, readbackColor))
+    return "R32_UINT identity attachment with sampled, storage and transfer support required";
+  return {};
 }
 
 }  // namespace
@@ -298,6 +319,10 @@ void VulkanDevice::pickPhysicalDevice() {
   uint32_t deviceCount = 0;
   VkResult res = vkEnumeratePhysicalDevices(instance_, &deviceCount, nullptr);
   if (res != VK_SUCCESS || deviceCount == 0) {
+    if (surface_ == VK_NULL_HANDLE) {
+      throw std::runtime_error(
+          "No Vulkan device available for offscreen capture. Check the installed Vulkan 1.4 driver and ICD configuration.");
+    }
     throw std::runtime_error("failed to find GPUs with Vulkan support!");
   }
 
@@ -323,16 +348,26 @@ void VulkanDevice::pickPhysicalDevice() {
     }
   }
 
+  std::string offscreenRejections;
   for (VkPhysicalDevice dev : devices) {
-    if (const auto queues = suitableDeviceQueues(dev)) {
+    std::string rejection;
+    if (const auto queues = suitableDeviceQueues(dev, surface_ == VK_NULL_HANDLE ? &rejection : nullptr)) {
       physicalDevice_ = dev;
       queueFamilyIndices_ = *queues;
       break;
+    }
+    if (surface_ == VK_NULL_HANDLE) {
+      VkPhysicalDeviceProperties properties{};
+      vkGetPhysicalDeviceProperties(dev, &properties);
+      offscreenRejections += "\n  " + std::string(properties.deviceName) + ": " + rejection;
     }
   }
 
   if (physicalDevice_ == VK_NULL_HANDLE) {
     const std::string device = requestedUuid.empty() ? "" : "Requested Vulkan device " + requestedUuid + ": ";
+    if (surface_ == VK_NULL_HANDLE) {
+      throw std::runtime_error(device + "No compatible Vulkan device for offscreen capture." + offscreenRejections);
+    }
     throw std::runtime_error(
         device + "Vulkan 1.4 GPU with dynamic rendering, synchronization2, descriptor indexing, and indirect counts required"
         " (graphics and compute must share a queue family, with presentation support on the device)");
@@ -617,8 +652,9 @@ void VulkanDevice::createLogicalDevice() {
   }
 
   const uint32_t graphicsFamily = *queueFamilyIndices_.graphicsFamily;
-  const uint32_t presentFamily = *queueFamilyIndices_.presentFamily;
-  std::set<uint32_t> uniqueQueueFamilies{graphicsFamily, presentFamily};
+  const auto presentFamily = queueFamilyIndices_.presentFamily;
+  std::set<uint32_t> uniqueQueueFamilies{graphicsFamily};
+  if (presentFamily) uniqueQueueFamilies.insert(*presentFamily);
   if (rayQueriesEnabled_ && enabledVulkan12Features_.timelineSemaphore == VK_TRUE) {
     uint32_t familyCount = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice_, &familyCount, nullptr);
@@ -666,63 +702,88 @@ void VulkanDevice::createLogicalDevice() {
   swapchainMaintenance1Extension_ = maintenanceExtension;
 
   vkGetDeviceQueue(device_, graphicsFamily, 0, &graphicsQueue_);
-  vkGetDeviceQueue(device_, presentFamily, 0, &presentQueue_);
+  if (presentFamily) vkGetDeviceQueue(device_, *presentFamily, 0, &presentQueue_);
   if (asyncComputeQueueSelection_)
     vkGetDeviceQueue(device_, asyncComputeQueueSelection_->familyIndex,
                      asyncComputeQueueSelection_->queueIndex, &asyncComputeQueue_);
 }
 
 std::optional<QueueFamilyIndices> VulkanDevice::suitableDeviceQueues(
-    VkPhysicalDevice device) const {
+    VkPhysicalDevice device, std::string* rejection) const {
+  const auto reject = [rejection](std::string_view reason) -> std::optional<QueueFamilyIndices> {
+    if (rejection != nullptr) *rejection = reason;
+    return std::nullopt;
+  };
+  const bool offscreen = surface_ == VK_NULL_HANDLE;
   VkPhysicalDeviceProperties properties{};
   vkGetPhysicalDeviceProperties(device, &properties);
-  if (properties.apiVersion < VK_API_VERSION_1_4) return std::nullopt;
+  if (properties.apiVersion < VK_API_VERSION_1_4) return reject("Vulkan 1.4 device API required");
+  VkPhysicalDeviceVulkan11Features drawFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
   VkPhysicalDeviceVulkan13Features modernFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
   VkPhysicalDeviceVulkan14Features newestFeatures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES};
   modernFeatures.pNext = &newestFeatures;
+  if (offscreen) newestFeatures.pNext = &drawFeatures;
   VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
   features.pNext = &modernFeatures;
   vkGetPhysicalDeviceFeatures2(device, &features);
-  if (!modernFeatures.dynamicRendering || !modernFeatures.synchronization2 ||
-      !modernFeatures.maintenance4 || !modernFeatures.shaderDemoteToHelperInvocation ||
-      !newestFeatures.maintenance5 || !newestFeatures.maintenance6)
-    return std::nullopt;
-  const QueueFamilyIndices indices =
-      SwapChainManager::FindQueueFamilies(device, surface_);
-  if (!indices.isComplete() || !checkDeviceExtensionSupport(device)) {
-    return std::nullopt;
+  if (!modernFeatures.dynamicRendering) return reject("dynamicRendering feature required");
+  if (!modernFeatures.synchronization2) return reject("synchronization2 feature required");
+  if (!modernFeatures.maintenance4) return reject("maintenance4 feature required");
+  if (!modernFeatures.shaderDemoteToHelperInvocation) return reject("shaderDemoteToHelperInvocation feature required");
+  if (!newestFeatures.maintenance5) return reject("maintenance5 feature required");
+  if (!newestFeatures.maintenance6) return reject("maintenance6 feature required");
+
+  QueueFamilyIndices indices{};
+  if (offscreen) {
+    if (!drawFeatures.shaderDrawParameters) return reject("shaderDrawParameters feature required");
+    if (properties.limits.maxColorAttachments < 8) return reject("eight color attachments required for deferred rendering");
+    uint32_t count{};
+    vkGetPhysicalDeviceQueueFamilyProperties(device, &count, nullptr);
+    std::vector<VkQueueFamilyProperties> families(count);
+    vkGetPhysicalDeviceQueueFamilyProperties(device, &count, families.data());
+    indices.graphicsFamily = selectHeadlessGraphicsFamily(std::span(families).first(count));
+    if (!indices.graphicsFamily) return reject("a shared graphics and compute queue family is required");
+    if (const auto issue = offscreenAttachmentIssue(device); !issue.empty()) return reject(issue);
+  } else {
+    indices = SwapChainManager::FindQueueFamilies(device, surface_);
+    if (!indices.isComplete()) return std::nullopt;
   }
 
-  const auto swapChainSupport =
-      SwapChainManager::QuerySwapChainSupport(device, surface_);
-  if (swapChainSupport.formats.empty() || swapChainSupport.presentModes.empty() ||
-      !supportsRequestedFeatures(device)) {
-    return std::nullopt;
+  if (const auto missing = missingDeviceExtension(device); !missing.empty()) {
+    return reject("required device extension unavailable: " + std::string(missing));
+  }
+  if (!offscreen) {
+    const auto swapChainSupport = SwapChainManager::QuerySwapChainSupport(device, surface_);
+    if (swapChainSupport.formats.empty() || swapChainSupport.presentModes.empty()) return std::nullopt;
+  }
+  if (const auto missing = missingRequestedFeature(device); !missing.empty()) {
+    return reject("required device feature unavailable: " + std::string(missing));
   }
   return indices;
 }
 
-bool VulkanDevice::checkDeviceExtensionSupport(VkPhysicalDevice device) const {
-  const std::vector<VkExtensionProperties> availableExtensions =
-      enumerateDeviceExtensions(device);
-  if (availableExtensions.empty()) {
-    return false;
+std::string_view VulkanDevice::missingDeviceExtension(VkPhysicalDevice device) const {
+  const auto availableExtensions = enumerateDeviceExtensions(device);
+  for (const auto* extension : createInfo_.requiredExtensions) {
+    if (extension && !hasExtension(availableExtensions, extension)) return extension;
   }
-
-  std::set<std::string> requiredExtensions(
-      createInfo_.requiredExtensions.begin(),
-      createInfo_.requiredExtensions.end());
-
-  for (const auto& extension : availableExtensions) {
-    requiredExtensions.erase(extension.extensionName);
-  }
-
-  return requiredExtensions.empty();
+  return {};
 }
 
-bool VulkanDevice::supportsRequestedFeatures(VkPhysicalDevice device) const {
+std::string_view VulkanDevice::missingRequestedFeature(VkPhysicalDevice device) const {
   VkPhysicalDeviceFeatures supportedFeatures{};
   vkGetPhysicalDeviceFeatures(device, &supportedFeatures);
+  using Features = VkPhysicalDeviceFeatures;
+  constexpr std::array rasterFeatures{
+      std::pair{&Features::samplerAnisotropy, "samplerAnisotropy"},
+      std::pair{&Features::fragmentStoresAndAtomics, "fragmentStoresAndAtomics"},
+      std::pair{&Features::geometryShader, "geometryShader"},
+      std::pair{&Features::drawIndirectFirstInstance, "drawIndirectFirstInstance"},
+      std::pair{&Features::multiDrawIndirect, "multiDrawIndirect"},
+  };
+  for (const auto& [member, name] : rasterFeatures) {
+    if (!requestedFeatureSupported(createInfo_.enabledFeatures.*member, supportedFeatures.*member)) return name;
+  }
 
   const auto* supported = reinterpret_cast<const VkBool32*>(&supportedFeatures);
   const auto* requested =
@@ -733,11 +794,11 @@ bool VulkanDevice::supportsRequestedFeatures(VkPhysicalDevice device) const {
 
   for (size_t i = 0; i < featureCount; ++i) {
     if (requested[i] && !supported[i]) {
-      return false;
+      return "requested core feature";
     }
   }
 
-  return supportsRequestedVulkan12Features(
+  return missingVulkan12Feature(
       device, requestedVulkan12Features(createInfo_.next));
 }
 

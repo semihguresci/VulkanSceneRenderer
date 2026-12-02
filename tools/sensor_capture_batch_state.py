@@ -137,6 +137,7 @@ def _source_ranges(manifest):
     if (manifest.get("schema") != BATCH_SCHEMA or type(manifest.get("version")) is not int or
             manifest["version"] != VERSION or not isinstance(manifest.get("sources"), list) or
             not isinstance(manifest.get("recipe"), dict) or not isinstance(manifest.get("classMap"), dict) or
+            manifest.get("captureTarget", "window") not in ("window", "offscreen") or
             not isinstance(manifest.get("renderer"), dict) or
             not isinstance(manifest["renderer"].get("executable"), dict) or
             not isinstance(manifest["renderer"].get("shaderFiles"), list)):
@@ -350,11 +351,12 @@ class BatchState:
             raise ValueError("published samples do not match the checkpointed batch prefix")
         build = self.progress["rendererBuild"]
         executable = self.manifest["renderer"]["executable"]
+        headless = self.manifest.get("captureTarget") == "offscreen"
         for index, sample_id in zip(range(observed), recipe.sample_ids()):
             output = sample_path(self.root, sample_id)
             if not output.is_dir():
                 raise ValueError(f"missing sample in the published batch prefix: {sample_id}")
-            receipt = verify_published_sample(output, recipe.sample(sample_id), executable)
+            receipt = verify_published_sample(output, recipe.sample(sample_id), executable, headless)
             actual = receipt["renderer"]["build"]
             if index == completed and completed == 0:
                 build = actual
@@ -417,7 +419,10 @@ def open_batch(output, manifest, *, create=False):
             _write_json(root / "batch.json", manifest)
             _sync_directory(root.parent)
         else:
-            if _read_manifest(root) != manifest:
+            recorded = _read_manifest(root)
+            if recorded.get("captureTarget", "window") != manifest.get("captureTarget", "window"):
+                raise ValueError("batch capture target differs from the recorded batch; use the same --headless setting")
+            if recorded != manifest:
                 raise ValueError("batch recipe, input fingerprints, or renderer build differ from the recorded batch")
             progress = _read_progress(root, manifest, ranges)
         yield BatchState(root, manifest, progress)

@@ -34,9 +34,11 @@ void Application::sensorCameraCaptureLoop() {
   renderer_->settlePendingModelLoads();
   renderer_->beginSensorCameraCapture(directory);
   for (const auto& frame : config_.sensorCameraPlayback->frames) {
-    window_->pollEvents();
-    if (window_->shouldClose())
-      throw std::runtime_error("Window closed before sensor camera playback was complete");
+    if (window_) {
+      window_->pollEvents();
+      if (window_->shouldClose())
+        throw std::runtime_error("Window closed before sensor camera playback was complete");
+    }
     renderer_->requestSensorCameraFrame(frame);
     bool submitted = false;
     for (uint32_t retry = 0; retry < 4 && !submitted; ++retry)

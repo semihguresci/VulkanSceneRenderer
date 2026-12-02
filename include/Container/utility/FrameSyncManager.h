@@ -9,7 +9,7 @@ namespace container::gpu {
 
 class FrameSyncManager {
  public:
-  FrameSyncManager(VkDevice device, size_t framesInFlight);
+  FrameSyncManager(VkDevice device, size_t framesInFlight, bool usePresentation = true);
   ~FrameSyncManager();
 
   void initialize();
@@ -29,6 +29,7 @@ class FrameSyncManager {
  private:
   VkDevice device_{VK_NULL_HANDLE};
   size_t framesInFlight_{0};
+  bool usePresentation_{true};
 
   std::vector<VkSemaphore> imageAvailableSemaphores_;
   std::vector<VkFence> inFlightFences_;

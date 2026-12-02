@@ -3768,6 +3768,25 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(gltf_sensor_camera_gpu_regression PROPERTIES
         LABELS "robotics;requires-vulkan;requires-display"
         RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME headless_sensor_camera_gpu_regression
+            COMMAND "${Python3_EXECUTABLE}" -B
+                "${TEST_VALIDATION_DIR}/headless_sensor_camera_runtime_regression.py"
+                --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+                --output "${TEST_RESULTS_DIR}/headless-sensor-camera")
+        set_tests_properties(headless_sensor_camera_gpu_regression PROPERTIES
+            LABELS "robotics;requires-vulkan"
+            RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
+    elseif(WIN32)
+        add_test(NAME headless_sensor_camera_parity_regression
+            COMMAND "${Python3_EXECUTABLE}" -B
+                "${TEST_VALIDATION_DIR}/headless_sensor_camera_runtime_regression.py"
+                --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+                --output "${TEST_RESULTS_DIR}/headless-sensor-camera-parity" --compare-windowed)
+        set_tests_properties(headless_sensor_camera_parity_regression PROPERTIES
+            LABELS "robotics;requires-vulkan;requires-display"
+            RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
+    endif()
     add_test(NAME sensor_capture_recipe_gpu_regression
         COMMAND "${Python3_EXECUTABLE}" -B
             "${TEST_VALIDATION_DIR}/sensor_capture_recipe_regression.py"

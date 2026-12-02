@@ -40,7 +40,7 @@ def write_plan(recipe, stream):
     stream.write("\n]}\n")
 
 
-def renderer_args(renderer, sample, staged_labels, camera, pose, output, validation):
+def renderer_args(renderer, sample, staged_labels, camera, pose, output, validation, headless=False):
     arguments = [
         str(renderer), "--model", str(sample.asset_path), "--gltf-scene", str(sample.scene_index),
         "--import-scale", str(sample.meters_per_source_unit), "--gltf-variant", str(sample.material_variant),
@@ -49,6 +49,8 @@ def renderer_args(renderer, sample, staged_labels, camera, pose, output, validat
         # Use the renderer's procedural environment so the sample has no implicit HDR file input.
         "--sky", "gradient", "--validation" if validation else "--no-validation",
     ]
+    if headless:
+        arguments.append("--sensor-headless")
     if sample.include_normals:
         arguments.append("--sensor-normals")
     if sample.object_pose_spec is not None:
@@ -68,11 +70,13 @@ def renderer_args(renderer, sample, staged_labels, camera, pose, output, validat
     return arguments
 
 
-def verify_dataset(manifest, sample):
+def verify_dataset(manifest, sample, headless=False):
     if (manifest.get("schema"), manifest.get("version"), manifest.get("sourceKind"),
             manifest.get("frameCount"), manifest.get("labels")) != (
                 "container.sensor-camera-dataset", 2, "gltf", 1, "labels.json"):
         raise ValueError("renderer did not produce a one-frame glTF dataset")
+    if manifest.get("captureTarget", "window") != ("offscreen" if headless else "window"):
+        raise ValueError("rendered capture target differs from the requested target")
     sources = []
     for source in (manifest.get("sceneSource"), sample.scene_source):
         if not isinstance(source, dict) or not isinstance(source.get("dependencies"), list) or not all(
@@ -93,8 +97,11 @@ def verify_dataset(manifest, sample):
     return build
 
 
-def sample_input_receipt(sample):
-    return {"schema": "container.sensor-capture-sample", "version": 1, **sample.receipt}
+def sample_input_receipt(sample, headless=False):
+    receipt = {"schema": "container.sensor-capture-sample", "version": 1, **sample.receipt}
+    if headless:
+        receipt["captureTarget"] = "offscreen"
+    return receipt
 
 
 def dataset_files(path, names):
@@ -110,15 +117,15 @@ def dataset_files(path, names):
     return files
 
 
-def verify_published_sample(path, sample, executable):
+def verify_published_sample(path, sample, executable, headless=False):
     """Verify every artifact and the complete receipt before reusing a committed sample."""
     files = dataset_files(path, (*DATASET_FILES, "sample.json"))
     receipt = read_object(files["sample.json"])
     inputs = {key: value for key, value in receipt.items() if key not in ("renderer", "outputs")}
-    if inputs != sample_input_receipt(sample):
+    if inputs != sample_input_receipt(sample, headless):
         raise ValueError(f"{path}: published sample inputs differ from the recipe")
     manifest = read_object(files["dataset.json"])
-    build = verify_dataset(manifest, sample)
+    build = verify_dataset(manifest, sample, headless)
     if receipt.get("renderer") != {"build": build, **executable}:
         raise ValueError(f"{path}: published sample renderer differs from the current renderer")
     if manifest.get("splits") != {sample.receipt["split"]: [0]}:
@@ -168,14 +175,15 @@ def publish_sample(staging, output):
         raise
 
 
-def stage_sample(sample, renderer, staging_dir, validation=False, executable=None, log=None, expected_receipt=None):
+def stage_sample(sample, renderer, staging_dir, validation=False, executable=None, log=None,
+                 expected_receipt=None, *, headless=False):
     """Render and verify one sample in the caller's private staging directory."""
     renderer = renderer.resolve(strict=True)
     actual_executable = fingerprint(renderer)
     if executable is not None and executable != actual_executable:
         raise ValueError("renderer executable changed before capture")
     executable = actual_executable
-    receipt = sample_input_receipt(sample)
+    receipt = sample_input_receipt(sample, headless)
     expected = read_object(expected_receipt) if expected_receipt is not None else None
     if expected is not None:
         expected_input = {key: value for key, value in expected.items() if key not in ("renderer", "outputs")}
@@ -195,7 +203,7 @@ def stage_sample(sample, renderer, staging_dir, validation=False, executable=Non
     label_receipt = sample.receipt["source"]["labels"]
     if fingerprint(staged_labels) != {"sha256": label_receipt["sha256"], "byteSize": label_receipt["byteSize"]}:
         raise ValueError("source label sidecar changed after recipe validation")
-    arguments = renderer_args(renderer, sample, staged_labels, camera, pose, dataset, validation)
+    arguments = renderer_args(renderer, sample, staged_labels, camera, pose, dataset, validation, headless)
     try:
         run_renderer(arguments, renderer, validation, log)
     except ValueError as error:
@@ -203,7 +211,7 @@ def stage_sample(sample, renderer, staging_dir, validation=False, executable=Non
     files = dataset_files(dataset, DATASET_FILES)
     manifest_path = files["dataset.json"]
     manifest = read_object(manifest_path)
-    build = verify_dataset(manifest, sample)
+    build = verify_dataset(manifest, sample, headless)
     if fingerprint(renderer) != executable:
         raise ValueError("renderer executable changed during capture")
     # Keep the frame in its recipe split when opened by existing dataset readers.
@@ -218,7 +226,7 @@ def stage_sample(sample, renderer, staging_dir, validation=False, executable=Non
     return receipt
 
 
-def capture_sample(sample, renderer, output, validation=False, expected_receipt=None):
+def capture_sample(sample, renderer, output, validation=False, expected_receipt=None, *, headless=False):
     """Render a sampled job and publish it only after its provenance has been verified."""
     output = output.absolute()
     output = output.parent.resolve(strict=True) / output.name
@@ -226,7 +234,7 @@ def capture_sample(sample, renderer, output, validation=False, expected_receipt=
         raise FileExistsError(f"output directory already exists: {output}")
     with tempfile.TemporaryDirectory(prefix=".sensor-capture-", dir=output.parent) as directory:
         work = Path(directory)
-        receipt = stage_sample(sample, renderer, work, validation, expected_receipt=expected_receipt)
+        receipt = stage_sample(sample, renderer, work, validation, expected_receipt=expected_receipt, headless=headless)
         publish_sample(work / "dataset", output)
     return receipt
 
@@ -243,6 +251,7 @@ def main(argv=None):
     capture.add_argument("--renderer", type=Path, required=True)
     capture.add_argument("--output", type=Path, required=True)
     capture.add_argument("--validation", action="store_true", help="enable Vulkan validation")
+    capture.add_argument("--headless", action="store_true", help="capture without a window system or swapchain")
     capture.add_argument("--expect-receipt", type=Path, help="verify inputs and output bytes against a prior sample.json")
     args = parser.parse_args(argv)
 
@@ -254,7 +263,7 @@ def main(argv=None):
             write_plan(recipe, sys.stdout)
         else:
             capture_sample(recipe.sample(args.sample_id), args.renderer, args.output,
-                           args.validation, args.expect_receipt)
+                           args.validation, args.expect_receipt, headless=args.headless)
     except (OSError, ValueError) as error:
         print(f"Capture recipe: {error}", file=sys.stderr)
         return 1

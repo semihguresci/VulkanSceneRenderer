@@ -802,6 +802,8 @@ void RendererFrontend::finishSensorCameraCapture() {
       manifest["normals"] = {{"channels", {"N.X", "N.Y", "N.Z"}}, {"type", "FLOAT"},
                               {"space", "REP-103 world"}, {"kind", "G-buffer shading normal"}};
   }
+  if (svc_.swapChainManager.offscreen())
+    manifest["captureTarget"] = "offscreen";
   if (const auto& appearance = svc_.config.sensorCameraPlayback->settings.appearance) {
     manifest["appearance"] = {{"algorithm", "splitmix64-v1"}, {"seed", appearance->seed},
         {"lightingVariation", appearance->lightingVariation}, {"materialVariation", appearance->materialVariation},
@@ -853,6 +855,7 @@ void RendererFrontend::writeSensorCameraBenchmark(double finalFenceWaitMs) {
   const Json report{
       {"schema", "container.sensor-camera-benchmark"}, {"version", 1},
       {"build", rendererBuildMetadata()},
+      {"captureTarget", svc_.swapChainManager.offscreen() ? "offscreen" : "window"},
       {"device", {{"name", gpu.deviceName}, {"vendorId", gpu.vendorID}, {"deviceId", gpu.deviceID},
                   {"driverVersion", gpu.driverVersion}, {"apiVersion", gpu.apiVersion},
                   {"driverId", driver.driverID}, {"driverName", driver.driverName}, {"driverInfo", driver.driverInfo}}},
@@ -861,7 +864,7 @@ void RendererFrontend::writeSensorCameraBenchmark(double finalFenceWaitMs) {
                      {"available", timedFrames != 0}, {"status", status}, {"timedFrames", timedFrames},
                      {"timestampValidBits", benchmark.timestampValidBits},
                      {"timestampPeriodNs", benchmark.timestampPeriodNs},
-                     {"rgbScope", "scene-linear post-process shader, swapchain draw and RGB host visibility barrier"},
+                     {"rgbScope", "scene-linear post-process draw and RGB host visibility barrier"},
                      {"depthLabelsScope", "depth layout transitions, metric depth and ID compute, host visibility barrier"}}},
       {"memory", {{"allocationBytes", statistics.total.statistics.allocationBytes},
                   {"deviceLocalBytes", deviceLocalBytes}}},
