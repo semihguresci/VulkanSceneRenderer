@@ -1,0 +1,3 @@
+#pragma once
+
+inline constexpr auto installedRenderer = u8"@_capture_renderer@";

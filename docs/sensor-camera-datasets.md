@@ -364,6 +364,9 @@ and compiled shaders. A job allows one writer at a time.
 Use `--headless` on both `run` and `resume` for offscreen Vulkan captures.
 The batch records its capture target with its renderer fingerprint.
 
+External C++ and Python projects can run, resume, inspect and verify the same
+v1 batches through the [installed local capture API](local-capture-api.md).
+
 `batch.json` records the immutable recipe, input receipts, renderer fingerprint
 and sample count. `progress.json` records the latest checkpoint. Each directory
 under `samples/source-<id>/<eight-digit index>` contains the native capture
