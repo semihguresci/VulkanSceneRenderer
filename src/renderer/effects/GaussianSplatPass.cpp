@@ -13,6 +13,7 @@
 #include "Container/utility/FileLoader.h"
 #include "Container/utility/PipelineManager.h"
 #include "Container/utility/VulkanDevice.h"
+#include "Container/utility/VulkanMemoryManager.h"
 #include "Container/utility/ShaderModule.h"
 
 #include <algorithm>
@@ -263,26 +264,28 @@ void GaussianSplatPass::createPipelines(const std::filesystem::path& shaderRoot,
   state.multisample = multisample;
 }
 
-GaussianSplatPass::PreparedAsset GaussianSplatPass::prepareAsset(std::shared_ptr<const scene::GaussianSplatAsset> asset) {
+GaussianSplatPass::PreparedAsset GaussianSplatPass::prepareAsset(std::shared_ptr<const scene::GaussianSplatAsset> asset,
+    bool retainSource, VkDeviceSize maxAllocationBytes) {
   if (!asset || asset->fields.empty())
     return {};
   auto& state = *impl_;
-  if (state.active && state.active->source == asset)
+  if (retainSource && state.active && state.active->source == asset)
     return state.active;
 
   auto generation = std::make_shared<GaussianSplatGpuGeneration>(state.allocator);
-  generation->source = std::move(asset);
-  generation->fields.reserve(generation->source->fields.size());
+  if (retainSource) generation->source = asset;
+  generation->fields.reserve(asset->fields.size());
   VkDeviceSize uploadBytes = 0;
   size_t splatCount = 0, coefficientFloatCount = 0;
-  for (const auto& field : generation->source->fields) {
+  static_assert(sizeof(GpuGaussianSplat) == scene::gaussianSplatGpuBytesPerPoint(0));
+  for (const auto& field : asset->fields) {
     const VkDeviceSize count = field.splats.size();
     const uint32_t coefficients = field.coefficientCount;
     if (count > std::numeric_limits<uint32_t>::max() ||
         (coefficients != 1u && coefficients != 4u && coefficients != 9u && coefficients != 16u) ||
         field.coefficients.size() != count * coefficients)
       throw std::invalid_argument("Invalid Gaussian splat field or spherical harmonic count");
-    const VkDeviceSize fieldBytes = count * (sizeof(GpuGaussianSplat) + coefficients * 3u * sizeof(float));
+    const VkDeviceSize fieldBytes = count * scene::gaussianSplatGpuBytesPerPoint(coefficients);
     if (fieldBytes > kAssetByteBudget - uploadBytes)
       throw std::runtime_error("Gaussian splats exceed the 512 MiB GPU asset limit");
     uploadBytes += fieldBytes;
@@ -291,12 +294,21 @@ GaussianSplatPass::PreparedAsset GaussianSplatPass::prepareAsset(std::shared_ptr
   }
   if (uploadBytes == 0)
     return {};
+  constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+  if (maxAllocationBytes != VK_WHOLE_SIZE) {
+    const auto* memory = state.allocator.memoryManager();
+    constexpr auto bufferUsage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const auto splatBytes = memory->bufferAllocationBytes(splatCount * sizeof(GpuGaussianSplat), bufferUsage);
+    const auto coefficientBytes = memory->bufferAllocationBytes(coefficientFloatCount * sizeof(float), bufferUsage);
+    if (splatBytes > maxAllocationBytes || coefficientBytes > maxAllocationBytes - splatBytes)
+      throw std::runtime_error("Gaussian tile buffers exceed the reserved device allocation");
+  }
 
   std::vector<GpuGaussianSplat> packedSplats;
   std::vector<float> packedCoefficients;
   packedSplats.reserve(splatCount);
   packedCoefficients.reserve(coefficientFloatCount);
-  for (const auto& field : generation->source->fields) {
+  for (const auto& field : asset->fields) {
     const auto flags = field.colorSpace == scene::GaussianSplatColorSpace::Srgb ? kSrgbGaussianOitFlag : 0u;
     generation->fields.push_back({.splatOffset = packedSplats.size() * sizeof(GpuGaussianSplat),
         .coefficientOffset = packedCoefficients.size() * sizeof(float),
@@ -310,7 +322,6 @@ GaussianSplatPass::PreparedAsset GaussianSplatPass::prepareAsset(std::shared_ptr
     for (const auto& coefficient : field.coefficients)
       packedCoefficients.insert(packedCoefficients.end(), {coefficient.x, coefficient.y, coefficient.z});
   }
-  constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
   generation->splats = state.allocator.uploadBuffer(std::as_bytes(std::span(packedSplats)), usage);
   generation->coefficients = state.allocator.uploadBuffer(std::as_bytes(std::span(packedCoefficients)), usage);
   generation->splatAddress = addressOf(state.device->device(), generation->splats.buffer);
@@ -321,6 +332,10 @@ GaussianSplatPass::PreparedAsset GaussianSplatPass::prepareAsset(std::shared_ptr
 }
 
 void GaussianSplatPass::publishAsset(PreparedAsset asset) noexcept { impl_->active = std::move(asset); }
+
+VkDeviceSize GaussianSplatPass::assetAllocationBytes(const PreparedAsset& asset) noexcept {
+  return asset ? asset->bytes() : 0;
+}
 
 void GaussianSplatPass::setAsset(std::shared_ptr<const scene::GaussianSplatAsset> asset) {
   publishAsset(prepareAsset(std::move(asset)));
@@ -342,10 +357,21 @@ FrameGaussianSplatState GaussianSplatPass::captureFrame(
     if (!batch.instances.empty()) result.batches.push_back(std::move(batch));
   }
   for (const auto& layer : siteLayers) {
+    if (!layer.generation) continue;
     GaussianSplatDrawBatch batch{.generation = layer.generation};
-    for (uint32_t field = 0; field < batch.generation->fields.size(); ++field)
-      if (batch.generation->fields[field].count)
-        batch.instances.push_back({.fieldIndex = field, .world = layer.world});
+    if (layer.localInstances) {
+      batch.instances.reserve(layer.localInstances->size());
+      for (auto instance : *layer.localInstances) {
+        if (instance.fieldIndex >= batch.generation->fields.size() ||
+            !batch.generation->fields[instance.fieldIndex].count) continue;
+        instance.world = layer.world * instance.world;
+        batch.instances.push_back(instance);
+      }
+    } else {
+      for (uint32_t field = 0; field < batch.generation->fields.size(); ++field)
+        if (batch.generation->fields[field].count)
+          batch.instances.push_back({.fieldIndex = field, .world = layer.world});
+    }
     if (!batch.instances.empty()) result.batches.push_back(std::move(batch));
   }
   auto& retained = state.frames[imageIndex];

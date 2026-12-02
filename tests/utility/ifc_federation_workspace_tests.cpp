@@ -1,6 +1,7 @@
 #include "Container/utility/IfcFederationWorkspace.h"
 
 #include "Container/utility/AtomicFile.h"
+#include "Container/utility/GaussianTileManifest.h"
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/NeuralCaptureSiteLayer.h"
 #include "Container/utility/Platform.h"
@@ -428,6 +429,61 @@ TEST_F(IfcFederationWorkspaceTests, PreservesSurveyEvidenceWithVersionEightRadia
   const auto downgradedPath = manifest_.parent_path() / "wrong-version.vsrfederation";
   writeFileAtomically(downgradedPath, downgraded);
   EXPECT_THROW((void)LoadIfcFederationWorkspace(downgradedPath), std::invalid_argument);
+}
+
+TEST_F(IfcFederationWorkspaceTests, ReopensVersionNineGaussianTilesAfterWorkspaceRelocation) {
+  const auto source = current_ / "models" / "district.vsrtiles";
+  const auto sidecar = current_ / "models" / "district.vsrneuralcapture";
+  writeFileAtomically(source, R"({"format":"VulkanSceneRendererGaussianTiles","version":1,"root":0,
+    "provenance":{"captureId":"district-survey","method":"survey","capturedAt":"2026-11-20",
+      "producer":"fixture","notes":""},
+    "tiles":[{"id":"overview","origin":[64131.000125,300,-63317],"boundsMin":[-10,-2,-10],
+      "boundsMax":[10,2,10],"geometricError":0.5,"children":[],"gpuBytes":960,
+      "source":{"path":"not-downloaded.spz","fingerprint":{"byteSize":64,
+        "sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}}]})");
+  const auto receipt = FingerprintFileContent(source);
+  const SiteFrame frame{.horizontalReference = "EPSG:2169", .verticalReference = "EPSG:9895",
+      .originMetres = {64131, 63317, 300}, .projectXAngleDegrees = 12.5};
+  writeFileAtomically(sidecar, std::string(R"({"format":"VulkanSceneRendererNeuralCapture","version":1,
+    "key":"district","name":"District tiles","representation":"gaussianTiles","sourceAxes":"yUp",
+    "sourceUnits":"metres","sourceOrigin":[64131,300,-63317],"horizontalReference":"EPSG:2169",
+    "verticalReference":"EPSG:9895","axisOrder":"eastingNorthingHeight","metresPerSurveyUnit":1,
+    "provenance":{"captureId":"district-survey","method":"survey","capturedAt":"2026-11-20",
+      "producer":"fixture","notes":""},"dependencies":[],"cameras":[],"controls":[],
+    "surveyTransform":{"origin":[64131,63317,300],
+      "surveyFromRebasedSource":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]},
+    "source":{"path":"district.vsrtiles","fingerprint":{"sha256":")") + receipt.digest +
+    "\",\"byteSize\":" + std::to_string(receipt.byteSize) + "}}}");
+
+  auto layer = LoadNeuralCaptureSiteLayer(sidecar, frame);
+  ASSERT_TRUE(layer.neuralCapture);
+  EXPECT_EQ(layer.neuralCapture->representation, NeuralCaptureRepresentation::GaussianTiles);
+  layer.neuralCapture->visible = false;
+  auto captured = workspace();
+  captured.site = SiteWorkspace{.frame = frame, .layers = {layer}};
+  SaveIfcFederationWorkspace(manifest_, captured);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+  auto bytes = ReadText(manifest_);
+  constexpr std::string_view version = "\"version\":9";
+  const auto offset = bytes.rfind(version);
+  ASSERT_NE(offset, std::string::npos);
+  bytes[offset + version.size() - 1] = '8';
+  const auto downgraded = manifest_.parent_path() / "district-v8.vsrfederation";
+  writeFileAtomically(downgraded, bytes);
+  EXPECT_THROW((void)LoadIfcFederationWorkspace(downgraded), std::invalid_argument);
+
+  const auto moved = fixture_ / "moved-district";
+  fs::rename(current_, moved);
+  const auto reopened = LoadIfcFederationWorkspace(moved / "review" / manifest_.filename());
+  ASSERT_TRUE(reopened.site && reopened.site->layers.size() == 1);
+  const auto& reopenedLayer = reopened.site->layers.front();
+  EXPECT_EQ(reopenedLayer.path, moved / "models" / source.filename());
+  EXPECT_EQ(reopenedLayer.neuralCapture, layer.neuralCapture);
+  EXPECT_EQ(reopenedLayer.projectFromSource, layer.projectFromSource);
+  EXPECT_NO_THROW(InspectSiteNeuralCaptureAssets(reopenedLayer));
+  const auto manifest = LoadGaussianTileManifest(reopenedLayer.path);
+  EXPECT_EQ(manifest.sourceFingerprint, reopenedLayer.fingerprint);
+  EXPECT_FALSE(fs::exists(moved / "models" / "not-downloaded.spz"));
 }
 
 TEST_F(IfcFederationWorkspaceTests, ReopensTerrainCropWithIndependentElevationUnits) {

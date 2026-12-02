@@ -2163,8 +2163,10 @@ GltfLoadResult LoadModelWithSource(const std::string& path,
     throw std::runtime_error("SPZ Gaussian splats require opening the scene directly");
   if ((extension == ".ply" || extension == ".spz") && options.enableGaussianSplats) {
     auto splats = extension == ".spz"
-        ? container::scene::loadGaussianSplatSpz(filePath, options.maxInputBytes, options.stop)
-        : container::scene::loadGaussianSplatPly(filePath, options.maxInputBytes, options.stop);
+        ? container::scene::loadGaussianSplatSpz(filePath, options.maxInputBytes, options.stop,
+              glm::dvec3(0), options.maxGaussianGpuBytes)
+        : container::scene::loadGaussianSplatPly(filePath, options.maxInputBytes, options.stop,
+              glm::dvec3(0), options.maxGaussianGpuBytes);
     // Use the same authored hierarchy, scale, and visibility as a glTF node.
     GltfLoadResult result;
     result.gltfModel.asset.version = "2.0";
@@ -2189,7 +2191,7 @@ GltfLoadResult LoadModelWithSource(const std::string& path,
     checkModelImportCancellation(options.stop);
     std::shared_ptr<const GaussianSplatAsset> splats;
     if (options.enableGaussianSplats) {
-      auto parsed = container::scene::loadGaussianSplatGltf(gltfModel, options.stop);
+      auto parsed = container::scene::loadGaussianSplatGltf(gltfModel, options.stop, options.maxGaussianGpuBytes);
       if (!parsed.fields.empty()) {
         if (options.mergeInput || (linked && !linked->placements.empty()))
           throw std::runtime_error("Gaussian splats require opening the scene directly");

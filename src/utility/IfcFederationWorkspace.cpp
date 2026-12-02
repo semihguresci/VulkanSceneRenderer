@@ -33,6 +33,7 @@ constexpr uint32_t kMapVersion = 5;
 constexpr uint32_t kGeologyVersion = 6;
 constexpr uint32_t kNeuralCaptureVersion = 7;
 constexpr uint32_t kRadianceFieldPlacementVersion = 8;
+constexpr uint32_t kGaussianTilesVersion = 9;
 constexpr size_t kMaxLegacyWorkspaceBytes = 2 * 1024 * 1024;
 constexpr size_t kMaxNeuralWorkspaceBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxNeuralMetadataBytes = 8 * 1024 * 1024;
@@ -420,6 +421,9 @@ template <size_t Count>
     if (includeNeuralCapture && !entry.at("neuralCapture").is_null())
       layer.neuralCapture = detail::ReadSiteNeuralCapture(entry.at("neuralCapture"), true,
           edition >= kRadianceFieldPlacementVersion);
+    if (layer.neuralCapture && layer.neuralCapture->representation == NeuralCaptureRepresentation::GaussianTiles &&
+        edition < kGaussianTilesVersion)
+      Invalid("Gaussian tile captures require workspace version 9");
     site.layers.push_back(std::move(layer));
   }
   site.checks.reserve(checks.size());
@@ -569,7 +573,7 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
         !version.is_number_unsigned())
       Invalid("unsupported format or version");
     const auto edition = version.get<uint64_t>();
-    if (edition < kFederationVersion || edition > kRadianceFieldPlacementVersion)
+    if (edition < kFederationVersion || edition > kGaussianTilesVersion)
       Invalid("unsupported format or version");
     if (edition < kNeuralCaptureVersion && byteSize > kMaxLegacyWorkspaceBytes)
       Invalid("the workspace file exceeds the 2 MiB limit");
@@ -620,7 +624,12 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
   auto sources = Json::array();
   for (const auto& source : workspace.sources)
     sources.push_back(WriteSource(source, file.parent_path(), includeSiteReferences));
-  const auto version = includeRadiancePlacement ? kRadianceFieldPlacementVersion :
+  const bool includeGaussianTiles = includeNeuralCapture && std::ranges::any_of(workspace.site->layers,
+      [](const auto& layer) {
+        return layer.neuralCapture && layer.neuralCapture->representation == NeuralCaptureRepresentation::GaussianTiles;
+      });
+  const auto version = includeGaussianTiles ? kGaussianTilesVersion :
+      includeRadiancePlacement ? kRadianceFieldPlacementVersion :
       includeNeuralCapture ? kNeuralCaptureVersion : includeGeology ? kGeologyVersion : includeMap ? kMapVersion :
       workspace.site && workspace.site->section ? kSectionVersion :
       includeTerrain ? kTerrainVersion : includeSiteReferences ? kSiteVersion : kFederationVersion;

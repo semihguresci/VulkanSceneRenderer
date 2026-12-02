@@ -40,6 +40,7 @@ struct GaussianSplatDrawBatch {
 struct GaussianSplatLayerDraw {
   std::shared_ptr<const GaussianSplatGpuGeneration> generation;
   glm::mat4 world{1.0f};
+  std::shared_ptr<const std::vector<GaussianSplatInstance>> localInstances;
 };
 
 struct FrameGaussianSplatState {
@@ -66,7 +67,9 @@ public:
                        RenderingPassHandle deferredMsaaLightingPass);
   void releasePipelines() noexcept;
 
-  [[nodiscard]] PreparedAsset prepareAsset(std::shared_ptr<const scene::GaussianSplatAsset> asset);
+  [[nodiscard]] PreparedAsset prepareAsset(std::shared_ptr<const scene::GaussianSplatAsset> asset,
+      bool retainSource = true, VkDeviceSize maxAllocationBytes = VK_WHOLE_SIZE);
+  [[nodiscard]] static VkDeviceSize assetAllocationBytes(const PreparedAsset& asset) noexcept;
   void publishAsset(PreparedAsset asset) noexcept;
   void setAsset(std::shared_ptr<const scene::GaussianSplatAsset> asset);
 

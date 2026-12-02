@@ -74,6 +74,7 @@ struct LoadOptions {
   // Retain the exact successfully imported primary and external file bytes'
   // fingerprints, with locations relative to the primary source.
   bool inventorySourceFiles{false};
+  size_t maxGaussianGpuBytes{std::numeric_limits<size_t>::max()};
 };
 
 // Capability policy for consumers of static mesh primitives without materials

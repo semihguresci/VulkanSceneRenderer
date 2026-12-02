@@ -34,12 +34,16 @@ void checkStopped(std::stop_token stop) {
     fail("import cancelled");
 }
 
-void reserveField(GaussianSplatField& field, size_t count, size_t& remainingBytes) {
+void reserveField(GaussianSplatField& field, size_t count, size_t& remainingBytes, size_t& remainingGpuBytes) {
   const size_t bytesPerSplat = sizeof(GaussianSplat) +
       static_cast<size_t>(field.coefficientCount) * sizeof(glm::vec3);
   if (remainingBytes < sizeof(GaussianSplatField) ||
       count > (remainingBytes - sizeof(GaussianSplatField)) / bytesPerSplat)
     fail("decoded splats exceed the 512 MiB import budget");
+  const auto gpuBytesPerPoint = gaussianSplatGpuBytesPerPoint(field.coefficientCount);
+  if (count > remainingGpuBytes / gpuBytesPerPoint)
+    fail("declared splats exceed the GPU payload budget");
+  remainingGpuBytes -= count * gpuBytesPerPoint;
   remainingBytes -= sizeof(GaussianSplatField) + count * bytesPerSplat;
   field.splats.reserve(count);
   field.coefficients.reserve(count * field.coefficientCount);
@@ -558,7 +562,8 @@ GaussianSplatColorSpace gltfColorSpace(const tinygltf::Primitive& primitive,
 
 GaussianSplatField readGltfField(const tinygltf::Model& model, const tinygltf::Primitive& primitive,
                                 const tinygltf::Value& extension, size_t meshIndex, size_t primitiveIndex,
-                                bool quantizedPosition, size_t& remainingBytes, std::stop_token stop) {
+                                bool quantizedPosition, size_t& remainingBytes, size_t& remainingGpuBytes,
+                                std::stop_token stop) {
   const auto colorSpace = gltfColorSpace(primitive, extension);
   if (!primitive.targets.empty())
     fail("morph animating individual glTF Gaussian splats is unsupported");
@@ -584,7 +589,7 @@ GaussianSplatField readGltfField(const tinygltf::Model& model, const tinygltf::P
   GaussianSplatField field{
       .sourceMesh = meshIndex, .sourcePrimitive = primitiveIndex, .colorSpace = colorSpace,
       .coefficientCount = static_cast<uint32_t>(harmonics.size())};
-  reserveField(field, count, remainingBytes);
+  reserveField(field, count, remainingBytes, remainingGpuBytes);
   // SNORM8 can move each component by up to one quantization step.
   const double rotationTolerance = rotation.scalar == Scalar::I8 ? 0.016 : 0.001;
   for (size_t i = 0; i < count; ++i) {
@@ -627,7 +632,7 @@ uint32_t GaussianSplatAsset::sphericalHarmonicCoefficientCount() const {
 
 GaussianSplatAsset loadGaussianSplatPly(const std::filesystem::path& path,
                                        uintmax_t maxInputBytes, std::stop_token stop,
-                                       const glm::dvec3& sourceOrigin) {
+                                       const glm::dvec3& sourceOrigin, size_t maxGpuBytes) {
   checkStopped(stop);
   const uintmax_t inputBytes = std::filesystem::file_size(path);
   if (inputBytes > maxInputBytes || inputBytes > static_cast<uintmax_t>(std::numeric_limits<std::streamoff>::max()))
@@ -650,7 +655,7 @@ GaussianSplatAsset loadGaussianSplatPly(const std::filesystem::path& path,
   auto& field = asset.fields.emplace_back();
   field.coefficientCount = attributes.coefficientCount;
   size_t remainingBytes = kMaximumDecodedBytes;
-  reserveField(field, header.count, remainingBytes);
+  reserveField(field, header.count, remainingBytes, maxGpuBytes);
   std::array<char, 16384> asciiRow{};
   std::array<unsigned char, kMaximumPlyProperties * sizeof(double)> binaryRow{};
   std::array<double, kMaximumPlyProperties> values{};
@@ -679,7 +684,7 @@ GaussianSplatAsset loadGaussianSplatPly(const std::filesystem::path& path,
   return asset;
 }
 
-GaussianSplatAsset loadGaussianSplatGltf(const tinygltf::Model& model, std::stop_token stop) {
+GaussianSplatAsset loadGaussianSplatGltf(const tinygltf::Model& model, std::stop_token stop, size_t maxGpuBytes) {
   checkStopped(stop);
   const std::string extensionKey(kGaussianSplatGltfExtension);
   const auto quantizedPosition = std::ranges::find(model.extensionsUsed, "KHR_mesh_quantization") !=
@@ -695,7 +700,7 @@ GaussianSplatAsset loadGaussianSplatGltf(const tinygltf::Model& model, std::stop
       if (extension == primitive.extensions.end())
         continue;
       asset.fields.push_back(readGltfField(model, primitive, extension->second, meshIndex, primitiveIndex,
-                                          quantizedPosition, remainingBytes, stop));
+                                          quantizedPosition, remainingBytes, maxGpuBytes, stop));
     }
   }
   for (const auto& node : model.nodes) {

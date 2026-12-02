@@ -79,6 +79,7 @@ void RendererFrontend::applyGaussianSplatFootprintFilter(GaussianSplatFootprintF
 void RendererFrontend::prepareGaussianSplatFrame(FrameRecordParams& frame) {
   if (!subs_.sceneManager)
     return;
+  updateSiteGaussianTileFrame(frame);
   const auto& asset = subs_.sceneManager->gaussianSplatAsset();
   const auto siteLayers = siteGaussianSplatDraws();
   if (asset || !siteLayers.empty())

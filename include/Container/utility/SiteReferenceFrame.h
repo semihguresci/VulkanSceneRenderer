@@ -80,7 +80,7 @@ struct SiteMapSelection {
   bool operator==(const SiteMapSelection&) const = default;
 };
 
-enum class NeuralCaptureRepresentation { GaussianSplats, NeRF };
+enum class NeuralCaptureRepresentation { GaussianSplats, NeRF, GaussianTiles };
 enum class NeuralCaptureSourceAxes { YUp, ZUp };
 
 struct SiteNeuralCaptureFile {
