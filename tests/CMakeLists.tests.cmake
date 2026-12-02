@@ -3708,6 +3708,16 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(sensor_capture_batch_tests PROPERTIES
         LABELS "robotics;cpu" TIMEOUT 120)
 
+    set(_capture_test_config "$<IF:$<BOOL:$<CONFIG>>,$<CONFIG>,Release>")
+    add_test(NAME installed_capture_api_cpu_regression
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${TEST_VALIDATION_DIR}/installed_capture_api_regression.py"
+            --cmake "${CMAKE_COMMAND}" --build-dir "${CMAKE_BINARY_DIR}"
+            --config "${_capture_test_config}"
+            --output "${TEST_RESULTS_DIR}/installed-capture-api-cpu" --cpu-only)
+    set_tests_properties(installed_capture_api_cpu_regression PROPERTIES
+        LABELS "robotics;packaging;cpu" TIMEOUT 300)
+
     add_test(NAME robotics_usd_roundtrip
         COMMAND "${Python3_EXECUTABLE}" -B
             "${TEST_VALIDATION_DIR}/robotics_usd_roundtrip.py"
@@ -3803,6 +3813,16 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(sensor_capture_batch_gpu_regression PROPERTIES
         LABELS "robotics;requires-vulkan;requires-display"
         RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
+    add_test(NAME installed_capture_api_gpu_regression
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${TEST_VALIDATION_DIR}/installed_capture_api_regression.py"
+            --cmake "${CMAKE_COMMAND}" --build-dir "${CMAKE_BINARY_DIR}"
+            --config "${_capture_test_config}"
+            --output "${TEST_RESULTS_DIR}/installed-capture-api-gpu" --require-gpu-env)
+    set_tests_properties(installed_capture_api_gpu_regression PROPERTIES
+        LABELS "robotics;packaging;requires-vulkan"
+        RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
+    unset(_capture_test_config)
     if(ENABLE_PHYSICS)
         add_test(NAME robotics_preview_dataset_tests
             COMMAND "${Python3_EXECUTABLE}" -B
