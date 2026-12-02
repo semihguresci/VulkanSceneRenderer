@@ -18,7 +18,7 @@ using SitePoint = std::array<double, 3>;
 using SiteMatrix = std::array<double, 16>;
 
 enum class SiteAxisOrder { EastingNorthingHeight, NorthingEastingHeight };
-enum class SiteLayerKind { Terrain, Imagery, Survey, Vector, Geology };
+enum class SiteLayerKind { Terrain, Imagery, Survey, Vector, Geology, NeuralCapture };
 
 enum class SiteTerrainRole { Ground, Surface };
 
@@ -80,6 +80,64 @@ struct SiteMapSelection {
   bool operator==(const SiteMapSelection&) const = default;
 };
 
+enum class NeuralCaptureRepresentation { GaussianSplats, NeRF };
+enum class NeuralCaptureSourceAxes { YUp, ZUp };
+
+struct SiteNeuralCaptureFile {
+  // Portable relative path from the registered asset's directory.
+  std::filesystem::path path;
+  ContentFingerprint fingerprint;
+  bool operator==(const SiteNeuralCaptureFile&) const = default;
+};
+
+struct SiteNeuralCaptureControl {
+  // Raw source XYZ in the capture's declared source axis convention.
+  SitePoint source{};
+  // Absolute target in the declared survey axis order and units.
+  SitePoint surveyTarget{};
+  bool checkOnly{};
+  bool operator==(const SiteNeuralCaptureControl&) const = default;
+};
+
+struct SiteNeuralCaptureSurveyTransform {
+  SitePoint origin{};
+  // Column-major transform into East, Up, -North offsets in metres from origin.
+  SiteMatrix surveyFromRebasedSource{};
+  bool operator==(const SiteNeuralCaptureSurveyTransform&) const = default;
+};
+
+struct SiteNeuralCaptureProvenance {
+  std::string captureId, method, capturedAt, producer, notes;
+  bool operator==(const SiteNeuralCaptureProvenance&) const = default;
+};
+
+struct SiteNeuralCaptureCamera {
+  std::string id;
+  std::optional<std::filesystem::path> image;
+  // Column-major rigid pose from camera right/down/forward into canonical source axes.
+  SiteMatrix sourceFromCamera{};
+  uint32_t width{}, height{};
+  double fx{}, fy{}, cx{}, cy{};
+  // Optional radial/tangential coefficients k1, k2, p1, p2, k3.
+  std::optional<std::array<double, 5>> distortion;
+  bool operator==(const SiteNeuralCaptureCamera&) const = default;
+};
+
+struct SiteNeuralCapture {
+  NeuralCaptureRepresentation representation{NeuralCaptureRepresentation::GaussianSplats};
+  NeuralCaptureSourceAxes sourceAxes{NeuralCaptureSourceAxes::YUp};
+  std::string sourceUnits;
+  // Canonical Y-up source origin, subtracted before applying the similarity.
+  SitePoint sourceOrigin{};
+  std::optional<SiteNeuralCaptureSurveyTransform> surveyTransform;
+  std::vector<SiteNeuralCaptureControl> controls;
+  SiteNeuralCaptureProvenance provenance;
+  std::vector<SiteNeuralCaptureFile> dependencies;
+  std::vector<SiteNeuralCaptureCamera> cameras;
+  bool visible{true};
+  bool operator==(const SiteNeuralCapture&) const = default;
+};
+
 struct SiteLayer {
   std::string key;
   std::string name;
@@ -91,11 +149,13 @@ struct SiteLayer {
   SiteAxisOrder axisOrder{SiteAxisOrder::EastingNorthingHeight};
   double metresPerUnit{1.0};
   std::optional<SiteVerticalConversion> heightConversion;
-  // Column-major raw layer coordinates to Y-up project metres.
+  // Column-major raw layer coordinates to Y-up project metres. For neural
+  // captures the input is canonical source coordinates minus sourceOrigin.
   SiteMatrix projectFromSource{};
   // For a loaded raster, fingerprint covers its metadata and requested crop.
   std::optional<SiteTerrainSettings> terrain;
   std::optional<SiteMapLayerSettings> map;
+  std::optional<SiteNeuralCapture> neuralCapture;
   bool operator==(const SiteLayer&) const = default;
 };
 

@@ -72,7 +72,7 @@ void RendererFrontend::applyGaussianSplatFootprintFilter(GaussianSplatFootprintF
   gaussianSplatFilter_ = filter;
   // Temporal resolve reads the composited OIT samples, including splats.
   if (subs_.temporalManager && !referencePathActive() &&
-      subs_.sceneManager && subs_.sceneManager->gaussianSplatAsset())
+      ((subs_.sceneManager && subs_.sceneManager->gaussianSplatAsset()) || !siteGaussianSplatDraws().empty()))
     subs_.temporalManager->reset("Gaussian splat footprint filter changed");
 }
 
@@ -80,7 +80,8 @@ void RendererFrontend::prepareGaussianSplatFrame(FrameRecordParams& frame) {
   if (!subs_.sceneManager)
     return;
   const auto& asset = subs_.sceneManager->gaussianSplatAsset();
-  if (asset)
+  const auto siteLayers = siteGaussianSplatDraws();
+  if (asset || !siteLayers.empty())
     ensureGaussianSplatPass();
   if (!subs_.gaussianSplatPass)
     return;
@@ -93,7 +94,7 @@ void RendererFrontend::prepareGaussianSplatFrame(FrameRecordParams& frame) {
     return;
   }
   const auto instances = collectGaussianSplatInstances(*subs_.sceneManager, sceneGraph_, subs_.sceneController.get());
-  frame.gaussianSplats = subs_.gaussianSplatPass->captureFrame(frame.runtime.imageIndex, instances);
+  frame.gaussianSplats = subs_.gaussianSplatPass->captureFrame(frame.runtime.imageIndex, instances, siteLayers);
   frame.gaussianSplats.footprintFilter = gaussianSplatFilter_;
   frame.services.gaussianSplatPass = subs_.gaussianSplatPass.get();
 }
@@ -134,6 +135,7 @@ GaussianSplatSceneProviderSyncInput RendererFrontend::gaussianSplatProviderInput
 }
 
 void RendererFrontend::appendGaussianSplatTelemetry(nlohmann::json& json) const {
+  appendNeuralCaptureTelemetry(json);
   if (!subs_.sceneManager || !subs_.sceneManager->gaussianSplatAsset())
     return;
   const auto& manager = *subs_.sceneManager;

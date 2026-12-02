@@ -3,6 +3,7 @@
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/Platform.h"
+#include "NeuralCaptureSiteLayerJson.h"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 
 #include <nlohmann/json.hpp>
 
@@ -29,7 +31,10 @@ constexpr uint32_t kTerrainVersion = 3;
 constexpr uint32_t kSectionVersion = 4;
 constexpr uint32_t kMapVersion = 5;
 constexpr uint32_t kGeologyVersion = 6;
-constexpr size_t kMaxWorkspaceBytes = 2 * 1024 * 1024;
+constexpr uint32_t kNeuralCaptureVersion = 7;
+constexpr size_t kMaxLegacyWorkspaceBytes = 2 * 1024 * 1024;
+constexpr size_t kMaxNeuralWorkspaceBytes = 16 * 1024 * 1024;
+constexpr size_t kMaxNeuralMetadataBytes = 8 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxKeyBytes = 128;
 constexpr size_t kMaxNameBytes = 512;
@@ -37,7 +42,7 @@ constexpr size_t kMaxReferenceBytes = 1024;
 constexpr size_t kMaxEvidenceBytes = 4096;
 constexpr std::array kUnitEvidence{"unknown"sv, "ifc"sv, "manual"sv};
 constexpr std::array kCoordinateEvidence{"unknown"sv, "sharedEngineering"sv, "ifcMapConversion"sv, "manual"sv};
-constexpr std::array kSiteLayerKinds{"terrain"sv, "imagery"sv, "survey"sv, "vector"sv, "geology"sv};
+constexpr std::array kSiteLayerKinds{"terrain"sv, "imagery"sv, "survey"sv, "vector"sv, "geology"sv, "neuralCapture"sv};
 constexpr std::array kSiteAxisOrders{"eastingNorthingHeight"sv, "northingEastingHeight"sv};
 constexpr std::array kTerrainRoles{"ground"sv, "surface"sv};
 
@@ -307,6 +312,8 @@ template <size_t Count>
         {"heightConversion", std::move(conversion)}, {"projectFromSource", layer.projectFromSource}};
     if (edition >= kTerrainVersion) encoded["terrain"] = layer.terrain ? WriteTerrain(*layer.terrain) : Json(nullptr);
     if (edition >= kMapVersion) encoded["map"] = layer.map ? WriteMapLayer(*layer.map) : Json(nullptr);
+    if (edition >= kNeuralCaptureVersion)
+      encoded["neuralCapture"] = layer.neuralCapture ? detail::WriteSiteNeuralCapture(*layer.neuralCapture) : Json(nullptr);
     layers.push_back(std::move(encoded));
   }
   auto checks = Json::array();
@@ -346,6 +353,7 @@ template <size_t Count>
 [[nodiscard]] SiteWorkspace ReadSite(const Json& value, const fs::path& directory, uint64_t edition) {
   const bool includeTerrain = edition >= kTerrainVersion;
   const bool includeMap = edition >= kMapVersion;
+  const bool includeNeuralCapture = edition >= kNeuralCaptureVersion;
   Fields(value, includeMap ? 5 : edition >= kSectionVersion ? 4 : 3);
   const auto& frame = value.at("frame");
   Fields(frame, 4);
@@ -381,7 +389,7 @@ template <size_t Count>
     Invalid("invalid site layer or control check list");
   site.layers.reserve(layers.size());
   for (const auto& entry : layers) {
-    Fields(entry, includeMap ? 13 : includeTerrain ? 12 : 11);
+    Fields(entry, includeNeuralCapture ? 14 : includeMap ? 13 : includeTerrain ? 12 : 11);
     SiteLayer layer{
         .key = entry.at("key").get<std::string>(),
         .name = entry.at("name").get<std::string>(),
@@ -396,6 +404,8 @@ template <size_t Count>
     };
     if (layer.kind == SiteLayerKind::Geology && edition < kGeologyVersion)
       Invalid("geology layers require workspace version 6");
+    if (layer.kind == SiteLayerKind::NeuralCapture && !includeNeuralCapture)
+      Invalid("neural capture layers require workspace version 7");
     const auto& conversion = entry.at("heightConversion");
     if (!conversion.is_null()) {
       Fields(conversion, 2);
@@ -406,6 +416,8 @@ template <size_t Count>
       layer.terrain = ReadTerrain(entry.at("terrain"));
     if (includeMap && !entry.at("map").is_null())
       layer.map = ReadMapLayer(entry.at("map"), edition);
+    if (includeNeuralCapture && !entry.at("neuralCapture").is_null())
+      layer.neuralCapture = detail::ReadSiteNeuralCapture(entry.at("neuralCapture"), true);
     site.layers.push_back(std::move(layer));
   }
   site.checks.reserve(checks.size());
@@ -427,12 +439,12 @@ template <size_t Count>
   return site;
 }
 
-[[nodiscard]] Json ReadDocument(const fs::path& path) {
+[[nodiscard]] std::pair<Json, size_t> ReadDocument(const fs::path& path) {
   std::ifstream stream(path, std::ios::binary | std::ios::ate);
   if (!stream) Invalid("the workspace file could not be opened");
   const auto size = stream.tellg();
-  if (size < 0 || static_cast<uintmax_t>(size) > kMaxWorkspaceBytes)
-    Invalid("the workspace file exceeds the 2 MiB limit");
+  if (size < 0 || static_cast<uintmax_t>(size) > kMaxNeuralWorkspaceBytes)
+    Invalid("the workspace file exceeds the 16 MiB limit");
   std::string bytes(static_cast<size_t>(size), '\0');
   stream.seekg(0);
   if (!stream.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) ||
@@ -441,7 +453,7 @@ template <size_t Count>
 
   std::vector<std::unordered_set<std::string>> objectKeys;
   using Event = Json::parse_event_t;
-  return Json::parse(bytes, [&](int depth, Event event, Json& partial) {
+  auto root = Json::parse(bytes, [&](int depth, Event event, Json& partial) {
     if (depth > 16) Invalid("the workspace JSON is nested too deeply");
     if (event == Event::object_start) objectKeys.emplace_back();
     else if (event == Event::object_end) objectKeys.pop_back();
@@ -449,6 +461,7 @@ template <size_t Count>
       Invalid("duplicate JSON field");
     return true;
   });
+  return {std::move(root), bytes.size()};
 }
 
 void GuardSaveDestination(const fs::path& target, const IfcFederationWorkspace& workspace) {
@@ -464,6 +477,10 @@ void GuardSaveDestination(const fs::path& target, const IfcFederationWorkspace& 
       guard(layer.path);
       if (layer.map && layer.kind == SiteLayerKind::Imagery)
         guard(fs::path(layer.path).replace_extension(".pgw"));
+      if (layer.neuralCapture) {
+        for (const auto& dependency : layer.neuralCapture->dependencies)
+          guard(layer.path.parent_path() / dependency.path);
+      }
     }
   }
 }
@@ -523,12 +540,20 @@ void ValidateIfcFederationWorkspace(const IfcFederationWorkspace& workspace) {
   }
   if (workspace.site) {
     ValidateSiteWorkspace(*workspace.site);
+    size_t neuralMetadataBytes = 0;
     for (const auto& layer : workspace.site->layers) {
       ValidatePath(layer.path);
       if (layer.map && !HasExtension(layer.path, layer.kind == SiteLayerKind::Imagery ? ".png" : ".geojson"))
         Invalid("map layers need a PNG with .pgw or a projected .geojson file");
       if (layer.kind == SiteLayerKind::Geology && !HasExtension(layer.path, ".vsrgeology"))
         Invalid("geology layers need a .vsrgeology evidence file");
+      if (layer.neuralCapture) {
+        // Count the same compact representation that version 7 saves.
+        const auto size = detail::WriteSiteNeuralCapture(*layer.neuralCapture).dump().size();
+        if (size > kMaxNeuralMetadataBytes - neuralMetadataBytes)
+          Invalid("neural capture metadata exceeds the 8 MiB workspace limit");
+        neuralMetadataBytes += size;
+      }
     }
   }
 }
@@ -536,14 +561,16 @@ void ValidateIfcFederationWorkspace(const IfcFederationWorkspace& workspace) {
 IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
   const auto file = WorkspaceFile(path);
   try {
-    const auto root = ReadDocument(file);
+    const auto [root, byteSize] = ReadDocument(file);
     const auto& version = root.at("version");
     if (root.at("format").get_ref<const std::string&>() != kFormat ||
         !version.is_number_unsigned())
       Invalid("unsupported format or version");
     const auto edition = version.get<uint64_t>();
-    if (edition < kFederationVersion || edition > kGeologyVersion)
+    if (edition < kFederationVersion || edition > kNeuralCaptureVersion)
       Invalid("unsupported format or version");
+    if (edition < kNeuralCaptureVersion && byteSize > kMaxLegacyWorkspaceBytes)
+      Invalid("the workspace file exceeds the 2 MiB limit");
     const bool hasSiteReferences = edition >= kSiteVersion;
     Fields(root, hasSiteReferences ? 6 : 5);
     const auto& sources = root.at("sources");
@@ -582,10 +609,12 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
        std::ranges::any_of(workspace.site->layers, [](const auto& layer) {
          return layer.kind == SiteLayerKind::Geology || (layer.map && layer.map->regionalGeology);
        }));
+  const bool includeNeuralCapture = workspace.site && std::ranges::any_of(workspace.site->layers,
+      [](const auto& layer) { return layer.kind == SiteLayerKind::NeuralCapture; });
   auto sources = Json::array();
   for (const auto& source : workspace.sources)
     sources.push_back(WriteSource(source, file.parent_path(), includeSiteReferences));
-  const auto version = includeGeology ? kGeologyVersion : includeMap ? kMapVersion :
+  const auto version = includeNeuralCapture ? kNeuralCaptureVersion : includeGeology ? kGeologyVersion : includeMap ? kMapVersion :
       workspace.site && workspace.site->section ? kSectionVersion :
       includeTerrain ? kTerrainVersion : includeSiteReferences ? kSiteVersion : kFederationVersion;
   Json root{{"format", kFormat}, {"version", version},
@@ -594,8 +623,11 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
                   {"selection", workspace.selection ? WriteSelection(*workspace.selection) : Json(nullptr)}};
   if (includeSiteReferences)
     root["site"] = workspace.site ? WriteSite(*workspace.site, file.parent_path(), version) : Json(nullptr);
-  const auto bytes = root.dump(2) + '\n';
-  if (bytes.size() > kMaxWorkspaceBytes) Invalid("the workspace file exceeds the 2 MiB limit");
+  const auto bytes = root.dump(includeNeuralCapture ? -1 : 2) + '\n';
+  if (includeNeuralCapture && bytes.size() > kMaxNeuralWorkspaceBytes)
+    Invalid("the workspace file exceeds the 16 MiB limit");
+  if (!includeNeuralCapture && bytes.size() > kMaxLegacyWorkspaceBytes)
+    Invalid("the workspace file exceeds the 2 MiB limit");
   writeFileAtomically(file, bytes);
 }
 

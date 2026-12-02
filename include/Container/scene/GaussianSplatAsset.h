@@ -52,7 +52,8 @@ struct GaussianSplatAsset {
 
 // Import into detached scene-local storage. Invalid or unsupported data throws.
 [[nodiscard]] GaussianSplatAsset loadGaussianSplatPly(
-    const std::filesystem::path& path, uintmax_t maxInputBytes, std::stop_token stop = {});
+    const std::filesystem::path& path, uintmax_t maxInputBytes, std::stop_token stop = {},
+    const glm::dvec3& sourceOrigin = glm::dvec3(0.0));
 [[nodiscard]] GaussianSplatAsset loadGaussianSplatGltf(
     const tinygltf::Model& model, std::stop_token stop = {});
 

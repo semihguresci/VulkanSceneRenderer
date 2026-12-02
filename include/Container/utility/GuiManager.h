@@ -77,6 +77,7 @@ namespace tinygltf { class Model; }
 namespace container::geometry::vdb { struct ImportOptions; }
 namespace container::util {
 struct SiteGeologyData;
+struct NeuralCaptureFit;
 struct SiteSectionGeologyResult;
 struct SurveySectionResult;
 }
@@ -833,7 +834,8 @@ enum class IfcSourcesCommand {
   ImportSurvey, OpenSurvey, SaveSurvey, FitSurvey, SetSurveyPose, SetSurveyVisibility,
   LocateSurveySample, UndoSurvey, RedoSurvey, RemoveSurvey,
   AnalyzeSurveyDeviation, SetSurveyDeviationDisplay, ExportSurveyDeviation, ExportSiteSectionObservations,
-  AnalyzeEarthworks, CancelEarthworks, ExportEarthworks
+  AnalyzeEarthworks, CancelEarthworks, ExportEarthworks,
+  RegisterNeuralCapture, SetNeuralCaptureVisibility, FrameNeuralCapture
 };
 
 enum class SurveyDeviationDisplay { Original, Tolerance, Coverage };
@@ -993,6 +995,12 @@ struct IfcSiteGeologyLayerUi {
   std::string diagnostic;
 };
 
+struct IfcNeuralCaptureUi {
+  std::string key;
+  std::shared_ptr<const util::NeuralCaptureFit> fit;
+  bool canFrame{};
+};
+
 struct IfcSourcesUiState {
   std::vector<IfcSourcesUiRow> rows;
   uint64_t documentGeneration{};
@@ -1000,10 +1008,11 @@ struct IfcSourcesUiState {
   bool busy{};
   std::string diagnostic;
   bool diagnosticIsError{};
-  std::optional<util::SiteWorkspace> site;
+  std::shared_ptr<const util::SiteWorkspace> site;
   std::optional<util::SitePoint> pickedProjectMetres;
   std::vector<std::optional<util::SiteResidual>> siteCheckResiduals;
   std::vector<std::string> siteLayerDiagnostics;
+  std::vector<IfcNeuralCaptureUi> neuralCaptures;
   std::vector<IfcTerrainLayerUiState> terrainLayers;
   std::optional<IfcTerrainPickUiState> terrainPick;
   std::shared_ptr<const IfcSiteSectionProfileUi> siteSectionProfile;
@@ -2335,6 +2344,7 @@ private:
   void queueIfcSourcesRequest(IfcSourcesRequest request);
   void drawIfcSiteFrame();
   void drawIfcSiteLayers(const util::SiteWorkspace &site);
+  void drawIfcNeuralCaptures(const util::SiteWorkspace& site);
   void drawIfcSiteChecks(const util::SiteWorkspace &site);
   void drawIfcSiteSection(const util::SiteWorkspace &site);
   void drawIfcSectionGeology(const util::SiteWorkspace& site);
@@ -2844,6 +2854,7 @@ private:
   util::SiteFrame ifcSiteFrameDraft_;
   util::SiteLayer ifcSiteLayerDraft_;
   std::string ifcSiteLayerPath_;
+  std::string ifcNeuralCapturePath_, ifcNeuralCapturePickerError_;
   std::string ifcSiteCheckLayerKey_;
   util::SiteCheckPoint ifcSiteCheckDraft_;
   bool ifcSiteCheckUsePick_{};

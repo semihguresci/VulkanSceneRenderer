@@ -32,12 +32,21 @@ struct GaussianSplatInstance {
   uint32_t nodeIndex{};
 };
 
-struct FrameGaussianSplatState {
+struct GaussianSplatDrawBatch {
   std::shared_ptr<const GaussianSplatGpuGeneration> generation;
   std::vector<GaussianSplatInstance> instances;
+};
+
+struct GaussianSplatLayerDraw {
+  std::shared_ptr<const GaussianSplatGpuGeneration> generation;
+  glm::mat4 world{1.0f};
+};
+
+struct FrameGaussianSplatState {
+  std::vector<GaussianSplatDrawBatch> batches;
   GaussianSplatFootprintFilter footprintFilter{GaussianSplatFootprintFilter::Off};
 
-  [[nodiscard]] bool hasDraws() const noexcept { return generation && !instances.empty(); }
+  [[nodiscard]] bool hasDraws() const noexcept { return !batches.empty(); }
 };
 
 class GaussianSplatPass {
@@ -62,8 +71,9 @@ public:
   void setAsset(std::shared_ptr<const scene::GaussianSplatAsset> asset);
 
   // Capture only after the previous submission for this swapchain image has retired.
-  [[nodiscard]] FrameGaussianSplatState captureFrame(uint32_t imageIndex,
-                                                      std::span<const GaussianSplatInstance> instances);
+  [[nodiscard]] FrameGaussianSplatState captureFrame(
+      uint32_t imageIndex, std::span<const GaussianSplatInstance> instances,
+      std::span<const GaussianSplatLayerDraw> siteLayers = {});
   [[nodiscard]] VkDeviceSize allocationBytes() const noexcept;
   [[nodiscard]] bool supportsMultisampleGather() const noexcept;
   [[nodiscard]] bool ready(const FrameRecordParams& frame) const;

@@ -54,6 +54,9 @@ PickNativeTerrainPath(GLFWwindow* owner);
 PickNativeSiteGeologyPath(GLFWwindow* owner);
 
 [[nodiscard]] std::optional<std::filesystem::path>
+PickNativeNeuralCapturePath(GLFWwindow* owner);
+
+[[nodiscard]] std::optional<std::filesystem::path>
 PickNativeSiteMapPath(GLFWwindow* owner);
 
 [[nodiscard]] std::optional<std::filesystem::path>

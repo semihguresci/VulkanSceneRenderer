@@ -65,6 +65,11 @@ northing residuals. A signed height residual appears when the references can
 be compared. Save the workspace to keep the control points and their source
 revisions. A changed layer file or IFC placement marks its saved checks stale.
 
+For a Gaussian-splat scan with survey controls or a supplied metric placement,
+open **Layer references → Neural site captures**. Follow the
+[surveyed capture guide](neural-site-captures.md) to register and save it
+with the IFC, terrain, and orthophoto.
+
 ### Open a terrain elevation window
 
 In **Layer references**, choose **Terrain**, browse to a local `.tif` or

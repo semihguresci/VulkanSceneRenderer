@@ -332,10 +332,10 @@ PackedSplats readZstd(Input& input, std::stop_token stop) {
   return {layout, std::move(bytes)};
 }
 
-float decodePosition(const Byte* data, unsigned fractionalBits) {
+double decodePosition(const Byte* data, unsigned fractionalBits) {
   const auto packed = static_cast<int32_t>(littleEndian<uint32_t, 3>(data));
   const auto signedValue = packed >= (1 << 23) ? packed - (1 << 24) : packed;
-  return std::ldexp(static_cast<float>(signedValue), -static_cast<int>(fractionalBits));
+  return std::ldexp(static_cast<double>(signedValue), -static_cast<int>(fractionalBits));
 }
 
 glm::quat decodeRotation(const Byte* data, uint32_t version) {
@@ -367,7 +367,7 @@ glm::quat decodeRotation(const Byte* data, uint32_t version) {
                    static_cast<float>(components.y), static_cast<float>(components.z));
 }
 
-GaussianSplatAsset unpack(PackedSplats packed, std::stop_token stop) {
+GaussianSplatAsset unpack(PackedSplats packed, std::stop_token stop, const glm::dvec3& sourceOrigin) {
   const auto& layout = packed.layout;
   const auto positions = layout.stream(packed.bytes, 0);
   const auto opacity = layout.stream(packed.bytes, 1);
@@ -386,7 +386,11 @@ GaussianSplatAsset unpack(PackedSplats packed, std::stop_token stop) {
     glm::vec3 dc;
     for (glm::length_t axis = 0; axis < 3; ++axis) {
       const size_t component = 3u * i + static_cast<size_t>(axis);
-      splat.position[axis] = decodePosition(positions.data() + 3u * component, layout.fractionalBits);
+      const auto position = decodePosition(positions.data() + 3u * component, layout.fractionalBits)
+          - sourceOrigin[axis];
+      if (!std::isfinite(position) || std::abs(position) > std::numeric_limits<float>::max())
+        fail("rebased position exceeds the floating-point range");
+      splat.position[axis] = static_cast<float>(position);
       splat.scale[axis] = std::exp(scales[component] * (1.0f / 16.0f) - 10.0f);
       dc[axis] = (color[component] * (1.0f / 255.0f) - 0.5f) / 0.15f;
     }
@@ -408,16 +412,16 @@ GaussianSplatAsset unpack(PackedSplats packed, std::stop_token stop) {
 } // namespace
 
 GaussianSplatAsset loadGaussianSplatSpz(const std::filesystem::path& path, uintmax_t maxInputBytes,
-                                       std::stop_token stop) {
+                                       std::stop_token stop, const glm::dvec3& sourceOrigin) {
   util::checkModelImportCancellation(stop);
   Input input(path, maxInputBytes);
   std::array<Byte, 4> signature{};
   input.read(signature);
   input.seek(0);
   if (signature[0] == 0x1f && signature[1] == 0x8b)
-    return unpack(readGzip(input, stop), stop);
+    return unpack(readGzip(input, stop), stop, sourceOrigin);
   if (littleEndian<uint32_t>(signature.data()) == kSpzMagic)
-    return unpack(readZstd(input, stop), stop);
+    return unpack(readZstd(input, stop), stop, sourceOrigin);
   fail("file signature is unrecognized (expected gzip or NGSP)");
 }
 

@@ -1,4 +1,5 @@
 #include "Container/utility/SiteReferenceFrame.h"
+#include "Container/utility/NeuralCaptureSiteLayer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -173,6 +174,7 @@ SitePoint ProjectCoordinates(const SiteFrame& frame, SitePoint enh) {
 }
 
 SiteMatrix BuildSiteLayerTransform(const SiteFrame& frame, const SiteLayer& layer) {
+  if (layer.kind == SiteLayerKind::NeuralCapture) return BuildSiteNeuralCaptureTransform(frame, layer);
   ValidateSiteFrame(frame);
   ValidateLayerCoordinates(frame, layer);
   const auto [eastAxis, northAxis] = EastNorthAxisOrder(layer.axisOrder);
@@ -196,6 +198,7 @@ SiteMatrix BuildSiteLayerTransform(const SiteFrame& frame, const SiteLayer& laye
 
 SiteResidual CompareSitePoint(const SiteFrame& frame, const SiteLayer& layer,
     SitePoint projectMetres, SitePoint layerCoordinates, std::string_view projectVerticalReference) {
+  if (layer.kind == SiteLayerKind::NeuralCapture) Invalid("use the capture's surveyed control residuals");
   ValidateSiteFrame(frame);
   ValidateLayerCoordinates(frame, layer);
   if (!Finite(projectMetres) || !Finite(layerCoordinates)) Invalid("control point coordinates must be finite");
@@ -252,12 +255,17 @@ void ValidateSiteWorkspace(const SiteWorkspace& workspace) {
       Invalid("site layer keys must be unique and nonempty and names must be valid");
     if (layer.kind != SiteLayerKind::Terrain && layer.kind != SiteLayerKind::Imagery &&
         layer.kind != SiteLayerKind::Survey && layer.kind != SiteLayerKind::Vector &&
-        layer.kind != SiteLayerKind::Geology)
+        layer.kind != SiteLayerKind::Geology && layer.kind != SiteLayerKind::NeuralCapture)
       Invalid("unknown site layer kind");
     if (layer.path.empty() || layer.path.filename().empty() ||
         layer.path.filename() == "." || layer.path.filename() == "..")
       Invalid("a site layer needs a file path");
     ValidateFingerprint(layer.fingerprint);
+    if (layer.kind == SiteLayerKind::NeuralCapture) {
+      ValidateSiteNeuralCapture(workspace.frame, layer);
+      continue;
+    }
+    if (layer.neuralCapture) Invalid("capture metadata requires a neural capture layer");
     if (layer.kind == SiteLayerKind::Geology) {
       const auto horizontal = NormalizeSiteReference(layer.horizontalReference);
       if (layer.axisOrder != SiteAxisOrder::EastingNorthingHeight || layer.metresPerUnit != 1.0 ||
@@ -336,6 +344,7 @@ void ValidateSiteWorkspace(const SiteWorkspace& workspace) {
   for (const auto& check : workspace.checks) {
     const auto layer = layers.find(check.layerKey);
     if (!SafeText(check.name, 512) || layer == layers.end() || layer->second->kind == SiteLayerKind::Geology ||
+        layer->second->kind == SiteLayerKind::NeuralCapture ||
         !Finite(check.projectMetres) || !Finite(check.layerCoordinates))
       Invalid("a control check needs a name, a known layer and finite coordinates");
     ValidateFingerprint(check.layerFingerprint);

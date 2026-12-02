@@ -9,16 +9,20 @@
 #include "Container/renderer/bim/BimPointDisplay.h"
 #include "Container/renderer/core/IfcTerrainLayer.h"
 #include "Container/renderer/core/SiteMapDrape.h"
+#include "Container/renderer/effects/GaussianSplatPass.h"
 #include "Container/renderer/lighting/DdgiManager.h"
 #include "Container/renderer/picking/PickClip.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
 #include "Container/renderer/scene/CameraController.h"
+#include "Container/renderer/temporal/TemporalManager.h"
+#include "Container/scene/SpzGaussianSplat.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/FrameSyncManager.h"
 #include "Container/utility/IfcFederationWorkspace.h"
 #include "Container/utility/IfcSurveySurface.h"
 #include "Container/utility/ModelImportCancellation.h"
+#include "Container/utility/NeuralCaptureSiteLayer.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/ReviewProjectRecovery.h"
 #include "Container/utility/SceneManager.h"
@@ -40,6 +44,7 @@
 #include <format>
 #include <future>
 #include <imgui_impl_vulkan.h>
+#include <nlohmann/json.hpp>
 #include <random>
 #include <stdexcept>
 #include <tuple>
@@ -61,6 +66,14 @@ using Units = util::IfcFederationUnitEvidence;
 struct LoadedSiteMapLayer {
   std::shared_ptr<const util::SiteMapImage> image;
   std::shared_ptr<const util::SiteMapVector> vector;
+};
+
+struct LoadedNeuralCapture {
+  std::shared_ptr<const scene::GaussianSplatAsset> splats;
+  std::shared_ptr<const util::NeuralCaptureFit> fit;
+  glm::mat4 worldFromRebasedSource{1};
+  std::optional<std::array<util::SitePoint, 2>> projectBounds;
+  size_t splatBytes{};
 };
 
 struct SurveyDocument {
@@ -122,6 +135,7 @@ struct FederationDocument {
   std::vector<std::shared_ptr<const IfcTerrainRaster>> terrainRasters;
   std::vector<LoadedSiteMapLayer> mapLayers;
   std::unordered_map<std::string, std::shared_ptr<const util::SiteGeologyData>> geologyLayers;
+  std::unordered_map<std::string, LoadedNeuralCapture> neuralCaptures;
   std::shared_ptr<const SiteMapAtlas> mapAtlas;
   std::shared_ptr<const SiteMapAtlas> terrainDrapeAtlas;
   std::string mapDiagnostic;
@@ -449,11 +463,87 @@ void LoadGeologyLayer(FederationDocument& document, util::SiteLayer& layer, cons
   document.geologyLayers.insert_or_assign(layer.key, std::make_shared<const util::SiteGeologyData>(std::move(data)));
 }
 
+glm::dmat4 CanonicalFromNeuralSource(util::NeuralCaptureSourceAxes axes) {
+  glm::dmat4 basis(1.0);
+  for (glm::length_t axis = 0; axis < 3; ++axis) {
+    util::SitePoint direction{};
+    direction[axis] = 1.0;
+    basis[axis] = glm::dvec4(SitePointTo(util::CanonicalNeuralCapturePoint(axes, direction)), 0.0);
+  }
+  return basis;
+}
+
+void PlaceNeuralCapture(LoadedNeuralCapture& loaded, const util::SiteFrame& frame,
+                        const util::SiteLayer& layer) {
+  loaded.fit = std::make_shared<const util::NeuralCaptureFit>(util::EvaluateSiteNeuralCapture(frame, layer));
+  if (!loaded.splats) return;
+  const auto transform = glm::make_mat4(layer.projectFromSource.data()) *
+      CanonicalFromNeuralSource(layer.neuralCapture->sourceAxes);
+  // Subtraction of the capture origin occurred in the decoder. Only the
+  // resulting local transform and offsets enter the Vulkan float pipeline.
+  constexpr double limit = std::numeric_limits<float>::max() / 8.0;
+  const auto fitsFloat = [=](double value) { return std::isfinite(value) && std::abs(value) <= limit; };
+  if (!std::all_of(glm::value_ptr(transform), glm::value_ptr(transform) + 16, fitsFloat))
+    throw std::runtime_error("Neural capture placement exceeds the viewport coordinate range.");
+  loaded.worldFromRebasedSource = glm::mat4(transform);
+  glm::dvec3 low(std::numeric_limits<double>::infinity());
+  glm::dvec3 high(-std::numeric_limits<double>::infinity());
+  for (const auto& field : loaded.splats->fields) {
+    if (!field.bounds.valid) continue;
+    for (unsigned corner = 0; corner < 8; ++corner) {
+      const auto p = transform * glm::dvec4(
+          corner & 1 ? field.bounds.max.x : field.bounds.min.x,
+          corner & 2 ? field.bounds.max.y : field.bounds.min.y,
+          corner & 4 ? field.bounds.max.z : field.bounds.min.z, 1.0);
+      if (!fitsFloat(p.x) || !fitsFloat(p.y) || !fitsFloat(p.z))
+        throw std::runtime_error("Neural capture bounds exceed the viewport coordinate range.");
+      low = glm::min(low, glm::dvec3(p));
+      high = glm::max(high, glm::dvec3(p));
+    }
+  }
+  if (low.x <= high.x)
+    loaded.projectBounds = std::array{SitePointFrom(low), SitePointFrom(high)};
+}
+
+LoadedNeuralCapture LoadNeuralCapture(const FederationDocument& document, const util::SiteFrame& frame,
+                                     const util::SiteLayer& layer, bool verify, std::stop_token stop) {
+  constexpr size_t budget = 512ull * 1024 * 1024;
+  LoadedNeuralCapture loaded;
+  if (verify) util::InspectSiteNeuralCaptureAssets(layer, stop);
+  const auto& capture = *layer.neuralCapture;
+  if (capture.representation == util::NeuralCaptureRepresentation::GaussianSplats) {
+    const auto rawOrigin = glm::transpose(CanonicalFromNeuralSource(capture.sourceAxes)) *
+        glm::dvec4(SitePointTo(capture.sourceOrigin), 1.0);
+    auto extension = layer.path.extension().string();
+    std::ranges::transform(extension, extension.begin(), [](unsigned char ch) { return std::tolower(ch); });
+    if (extension != ".ply" && extension != ".spz")
+      throw std::runtime_error("Choose a Graphdeco PLY or SPZ asset for a Gaussian site capture.");
+    auto splats = extension == ".ply"
+        ? scene::loadGaussianSplatPly(layer.path, budget, stop, glm::dvec3(rawOrigin))
+        : scene::loadGaussianSplatSpz(layer.path, budget, stop, glm::dvec3(rawOrigin));
+    size_t retainedBytes = 0;
+    for (const auto& [key, capture] : document.neuralCaptures) retainedBytes += capture.splatBytes;
+    for (const auto& field : splats.fields) {
+      const auto bytes = field.splats.size() * (3 * sizeof(glm::vec4) + field.coefficientCount * 3 * sizeof(float));
+      if (bytes > budget - retainedBytes)
+        throw std::runtime_error("Gaussian site captures exceed the 512 MiB workspace GPU limit.");
+      retainedBytes += bytes;
+      loaded.splatBytes += bytes;
+    }
+    // Detect replacement while the asset was being decoded.
+    util::InspectSiteNeuralCaptureAssets(layer, stop);
+    loaded.splats = std::make_shared<const scene::GaussianSplatAsset>(std::move(splats));
+  }
+  PlaceNeuralCapture(loaded, frame, layer);
+  return loaded;
+}
+
 void InspectSiteLayers(FederationDocument& document, std::stop_token stop) {
   document.siteLayerDiagnostics.clear();
   document.terrainRasters.clear();
   document.mapLayers.clear();
   document.geologyLayers.clear();
+  document.neuralCaptures.clear();
   document.mapAtlas.reset();
   document.terrainDrapeAtlas.reset();
   document.mapDiagnostic.clear();
@@ -474,6 +564,8 @@ void InspectSiteLayers(FederationDocument& document, std::stop_token stop) {
         document.mapLayers[index] = ReadMapLayer(document, layer, true, stop);
       } else if (layer.kind == util::SiteLayerKind::Geology) {
         LoadGeologyLayer(document, layer, site.frame, true, stop);
+      } else if (layer.neuralCapture) {
+        document.neuralCaptures.emplace(layer.key, LoadNeuralCapture(document, site.frame, layer, true, stop));
       } else if (util::FingerprintFileContent(layer.path, stop) != layer.fingerprint) {
         diagnostic = "The file differs from the registered revision.";
       }
@@ -896,6 +988,32 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
       return {.document = std::move(document), .replaceGeometry = false};
     break;
   }
+  case Command::RegisterNeuralCapture: {
+    if (!document.workspace.site)
+      throw std::runtime_error("Set the site frame before registering a neural capture.");
+    auto& site = *document.workspace.site;
+    if (site.layers.size() >= util::kMaxSiteLayers)
+      throw std::runtime_error("The workspace has reached its site layer limit.");
+    auto layer = util::LoadNeuralCaptureSiteLayer(util::pathFromUtf8(request.path), site.frame, stop);
+    if (std::ranges::find(site.layers, layer.key, &util::SiteLayer::key) != site.layers.end())
+      throw std::runtime_error("A site layer with this capture key is already registered.");
+    if (layer.name.empty()) layer.name = util::pathToUtf8(layer.path.stem());
+    document.neuralCaptures.emplace(layer.key, LoadNeuralCapture(document, site.frame, layer, false, stop));
+    site.layers.push_back(std::move(layer));
+    document.siteLayerDiagnostics.emplace_back();
+    document.terrainRasters.emplace_back();
+    document.mapLayers.emplace_back();
+    util::ValidateIfcFederationWorkspace(document.workspace);
+    return {.document = std::move(document), .replaceGeometry = false};
+  }
+  case Command::SetNeuralCaptureVisibility: {
+    if (!document.workspace.site) throw std::runtime_error("Set the site frame first.");
+    auto& site = *document.workspace.site;
+    auto& layer = site.layers[SiteLayerPosition(site, request.sourceKey)];
+    if (!layer.neuralCapture) throw std::runtime_error("Choose a neural capture layer.");
+    layer.neuralCapture->visible = request.visible;
+    return {.document = std::move(document), .replaceGeometry = false};
+  }
   case Command::SetSiteFrame: {
     if (!request.siteFrame) throw std::runtime_error("Enter the site reference and origin.");
     auto frame = *request.siteFrame;
@@ -908,7 +1026,15 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
     if (util::NormalizeSiteReference(site.frame.horizontalReference) != frame.horizontalReference)
       site.mapSelection.reset();
     site.frame = std::move(frame);
-    for (auto& layer : site.layers) layer.projectFromSource = util::BuildSiteLayerTransform(site.frame, layer);
+    for (auto& layer : site.layers) {
+      if (layer.neuralCapture) {
+        util::RebuildSiteNeuralCaptureLayer(site.frame, layer);
+        if (const auto loaded = document.neuralCaptures.find(layer.key); loaded != document.neuralCaptures.end())
+          PlaceNeuralCapture(loaded->second, site.frame, layer);
+      } else {
+        layer.projectFromSource = util::BuildSiteLayerTransform(site.frame, layer);
+      }
+    }
     util::ValidateIfcFederationWorkspace(document.workspace);
     if (!entering && !std::ranges::any_of(document.terrainRasters, [](const auto& raster) { return bool(raster); }))
       return {.document = std::move(document), .replaceGeometry = false};
@@ -976,6 +1102,7 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
       document.terrainRasters.erase(document.terrainRasters.begin() + index);
       document.mapLayers.erase(document.mapLayers.begin() + index);
       document.geologyLayers.erase(request.sourceKey);
+      document.neuralCaptures.erase(request.sourceKey);
       if (!redraw) return {.document = std::move(document), .replaceGeometry = false};
     }
     break;
@@ -1481,10 +1608,18 @@ ui::IfcSiteMapPickUi ReadSiteMapSelection(const FederationDocument& document, co
 
 struct RendererFrontend::IfcFederationSession {
   FederationDocument active;
+  struct ResidentSplats {
+    std::shared_ptr<const scene::GaussianSplatAsset> source;
+    GaussianSplatPass::PreparedAsset generation;
+  };
+  std::unordered_map<std::string, ResidentSplats> siteSplatAssets;
+  std::vector<GaussianSplatLayerDraw> siteSplatDraws;
   SurveyHistory surveyUndo, surveyRedo;
   std::future<PreparedFederation> pending;
   std::stop_source stop;
   uint64_t generation{};
+  uint64_t siteUiGeneration{UINT64_MAX};
+  std::shared_ptr<const util::SiteWorkspace> siteUiSnapshot;
   uint64_t siteResidualGeneration{UINT64_MAX};
   std::vector<std::optional<util::SiteResidual>> siteResiduals;
   std::optional<ui::IfcTerrainPickUiState> terrainPick;
@@ -1522,6 +1657,66 @@ std::string_view RendererFrontend::ifcFederationWorkspaceKey() const noexcept {
 
 bool RendererFrontend::ifcFederationOwnsBimSlot() const noexcept {
   return ifcFederation_ && (!ifcFederationWorkspaceKey().empty() || ifcFederation_->pending.valid());
+}
+
+std::span<const GaussianSplatLayerDraw> RendererFrontend::siteGaussianSplatDraws() const {
+  if (!ifcFederation_) return {};
+  return ifcFederation_->siteSplatDraws;
+}
+
+scene::SceneProviderBounds RendererFrontend::visibleNeuralCaptureBounds() const {
+  scene::SceneProviderBounds bounds;
+  if (!ifcFederation_ || !ifcFederation_->active.workspace.site) return bounds;
+  for (const auto& layer : ifcFederation_->active.workspace.site->layers) {
+    if (!layer.neuralCapture || !layer.neuralCapture->visible || !ifcFederation_->siteSplatAssets.contains(layer.key))
+      continue;
+    const auto& placed = ifcFederation_->active.neuralCaptures.at(layer.key);
+    if (!placed.projectBounds) continue;
+    const auto low = glm::vec3(SitePointTo((*placed.projectBounds)[0]));
+    const auto high = glm::vec3(SitePointTo((*placed.projectBounds)[1]));
+    bounds.min = bounds.valid ? glm::min(bounds.min, low) : low;
+    bounds.max = bounds.valid ? glm::max(bounds.max, high) : high;
+    bounds.valid = true;
+  }
+  return bounds;
+}
+
+void RendererFrontend::appendNeuralCaptureTelemetry(nlohmann::json& json) const {
+  if (!ifcFederation_ || !ifcFederation_->active.workspace.site) return;
+  const auto& session = *ifcFederation_;
+  const auto& layers = session.active.workspace.site->layers;
+  const auto rms = [](const util::NeuralCaptureResidualTotals& totals) {
+    nlohmann::json result{{"count", totals.count}};
+    if (totals.horizontalRmsMetres) result["horizontalMetres"] = *totals.horizontalRmsMetres;
+    if (totals.verticalRmsMetres) result["verticalMetres"] = *totals.verticalRmsMetres;
+    return result;
+  };
+  nlohmann::json captures = nlohmann::json::array();
+  for (size_t index = 0; index < layers.size(); ++index) {
+    const auto& layer = layers[index];
+    if (!layer.neuralCapture) continue;
+    const auto& capture = *layer.neuralCapture;
+    nlohmann::json row{{"key", layer.key}, {"name", layer.name},
+        {"kind", capture.representation == util::NeuralCaptureRepresentation::GaussianSplats ? "gaussianSplats" : "nerf"},
+        {"visible", capture.visible}, {"renderable", session.siteSplatAssets.contains(layer.key)},
+        {"sourceOrigin", capture.sourceOrigin}, {"projectFromRebasedSource", layer.projectFromSource},
+        {"splatCount", 0}, {"cameraCount", capture.cameras.size()}};
+    if (!session.active.siteLayerDiagnostics[index].empty())
+      row["diagnostic"] = session.active.siteLayerDiagnostics[index];
+    if (const auto it = session.active.neuralCaptures.find(layer.key); it != session.active.neuralCaptures.end()) {
+      const auto& placed = it->second;
+      row["splatCount"] = placed.splats ? placed.splats->splatCount() : 0;
+      row["scaleMetresPerUnit"] = placed.fit->scaleMetresPerUnit;
+      row["fitRms"] = rms(placed.fit->fit);
+      row["checkRms"] = rms(placed.fit->check);
+      row["heightDiagnostic"] = placed.fit->verticalDiagnostic;
+      row["geometryDiagnostic"] = placed.fit->geometryDiagnostic;
+      if (placed.projectBounds)
+        row["projectBounds"] = {{"min", (*placed.projectBounds)[0]}, {"max", (*placed.projectBounds)[1]}};
+    }
+    captures.push_back(std::move(row));
+  }
+  if (!captures.empty()) json["neuralCaptures"] = {{"layers", std::move(captures)}};
 }
 
 bool RendererFrontend::hasVisibleIfcTerrain() const {
@@ -1826,7 +2021,7 @@ void RendererFrontend::processIfcFederationUi() {
     session.mapPickGeneration = session.generation;
   };
 
-  const auto install = [&](std::optional<BimManager::PreparedScene>& scene, bool keepView,
+  const auto install = [&](std::optional<BimManager::PreparedScene>& scene, bool keepVisibility,
                            const SiteMapAtlas* atlas = nullptr,
                            std::array<std::vector<std::byte>, 2>* drapePixels = nullptr) {
     finishEditGestures();
@@ -1897,7 +2092,7 @@ void RendererFrontend::processIfcFederationUi() {
                               sceneManager.materialTextureDescriptorRevision()};
     session.mapDrapeError.clear();
     const auto previousVisibility = bimViewpointVisibility_;
-    setBimViewpointVisibility(keepView ? previousVisibility.get() : nullptr);
+    setBimViewpointVisibility(keepVisibility ? previousVisibility.get() : nullptr);
     activeAuxiliaryModelPath_.clear();
     activeAuxiliaryImportScale_ = 1.0f;
     selectedBimObjectIndex_ = UINT32_MAX;
@@ -1914,7 +2109,29 @@ void RendererFrontend::processIfcFederationUi() {
     bimInspectionCache_.clear();
     invalidateDepthVisibilityFrames();
     if (subs_.ddgiManager) subs_.ddgiManager->resetSceneHistory();
-    if (!keepView && subs_.bimManager) resetCameraForActiveScene();
+  };
+
+  const auto stageSiteSplats = [&](const FederationDocument& document) {
+    decltype(session.siteSplatAssets) assets;
+    std::vector<GaussianSplatLayerDraw> draws;
+    if (document.workspace.site) {
+      for (const auto& layer : document.workspace.site->layers) {
+        const auto loaded = document.neuralCaptures.find(layer.key);
+        if (loaded == document.neuralCaptures.end()) continue;
+        const auto& placed = loaded->second;
+        if (!placed.splats || !placed.projectBounds ||
+            util::SiteNeuralCaptureHeightStatus(document.workspace.site->frame, layer) !=
+                util::NeuralCaptureHeightStatus::Compatible)
+          continue;
+        ensureGaussianSplatPass();
+        const auto old = session.siteSplatAssets.find(layer.key);
+        auto generation = old != session.siteSplatAssets.end() && old->second.source == placed.splats
+            ? old->second.generation : subs_.gaussianSplatPass->prepareAsset(placed.splats);
+        if (layer.neuralCapture->visible) draws.push_back({generation, placed.worldFromRebasedSource});
+        assets.emplace(layer.key, IfcFederationSession::ResidentSplats{placed.splats, std::move(generation)});
+      }
+    }
+    return std::pair(std::move(assets), std::move(draws));
   };
 
   bool handlingEarthworks = false;
@@ -1954,6 +2171,9 @@ void RendererFrontend::processIfcFederationUi() {
         }
         const bool entering = ifcFederationWorkspaceKey().empty();
         if (entering) updateReviewRecovery(true);
+        auto [splatAssets, splatDraws] = stageSiteSplats(candidate.document);
+        const bool splatDrawsChanged = !std::ranges::equal(splatDraws, session.siteSplatDraws,
+            [](const auto& a, const auto& b) { return a.generation == b.generation && a.world == b.world; });
         if (candidate.replaceGeometry)
           install(candidate.scene, !opening, candidate.document.terrainDrapeAtlas.get(), &candidate.drapePixels);
         if (opening || session.preparing == Command::ImportSurvey || session.preparing == Command::OpenSurvey) {
@@ -1980,6 +2200,11 @@ void RendererFrontend::processIfcFederationUi() {
         }
         if (session.active.earthworks != candidate.document.earthworks) ++session.earthworksRevision;
         session.active = std::move(candidate.document);
+        session.siteSplatAssets = std::move(splatAssets);
+        session.siteSplatDraws = std::move(splatDraws);
+        if (splatDrawsChanged && subs_.temporalManager)
+          subs_.temporalManager->reset("neural site capture placement changed");
+        if (opening && candidate.replaceGeometry && subs_.bimManager) resetCameraForActiveScene();
         if (entering) {
           reviewProject_.reset();
           reviewInspection_.reset();
@@ -1993,6 +2218,8 @@ void RendererFrontend::processIfcFederationUi() {
         case Command::Reload: session.diagnostic = "Reloaded IFC source."; break;
         case Command::SetSiteFrame: session.diagnostic = "Applied site frame."; break;
         case Command::AddSiteLayer: session.diagnostic = "Registered site layer."; break;
+        case Command::RegisterNeuralCapture: session.diagnostic = "Registered neural capture."; break;
+        case Command::SetNeuralCaptureVisibility: session.diagnostic = "Updated neural capture visibility."; break;
         case Command::RemoveSiteLayer: session.diagnostic = "Removed site layer reference."; break;
         case Command::ExportTerrainSamples: session.diagnostic = "Exported terrain samples."; break;
         case Command::ExportSiteSectionObservations: session.diagnostic = "Exported survey section observations."; break;
@@ -2039,6 +2266,9 @@ void RendererFrontend::processIfcFederationUi() {
           install(empty, false);
           if (session.active.earthworks) ++session.earthworksRevision;
           session.active = {};
+          session.siteSplatAssets.clear();
+          session.siteSplatDraws.clear();
+          resetCameraForActiveScene();
           session.earthworksDiagnostic.clear();
           session.earthworksError = false;
           session.surveyUndo.clear();
@@ -2047,6 +2277,21 @@ void RendererFrontend::processIfcFederationUi() {
           ++session.generation;
         }
         session.diagnostic = "Closed IFC workspace.";
+        break;
+      }
+      case Command::FrameNeuralCapture: {
+        const auto it = session.active.neuralCaptures.find(request->sourceKey);
+        if (it == session.active.neuralCaptures.end() || !it->second.projectBounds ||
+            !session.siteSplatAssets.contains(request->sourceKey))
+          throw std::runtime_error("Choose a placed Gaussian capture with a verified height reference.");
+        const auto& [low, high] = *it->second.projectBounds;
+        const auto center = (SitePointTo(low) + SitePointTo(high)) * 0.5;
+        const auto radius = (std::max)(0.1, glm::length(SitePointTo(high) - SitePointTo(low)) * 0.5);
+        if (subs_.cameraController) {
+          subs_.cameraController->setSelectionPivotOverride(
+              {.center = glm::vec3(center), .radius = static_cast<float>(radius), .valid = true});
+          subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
+        }
         break;
       }
       case Command::Rename: {
@@ -2272,8 +2517,18 @@ void RendererFrontend::processIfcFederationUi() {
         picked && session.active.workspace.sources[*picked].key == active->sourceKey && survey.bindingValid)
       survey.pickedTargetProjectMetres = SitePointFrom(glm::dvec3(selectionNavigationAnchor_.point));
   }
-  state.site = session.active.workspace.site;
+  const auto& activeSite = session.active.workspace.site;
+  // Capture camera lists can be large. Share them between frames while the
+  // document revision stays the same, including when a map pick moves.
+  if (session.siteUiGeneration != session.generation ||
+      (activeSite && session.siteUiSnapshot && activeSite->mapSelection != session.siteUiSnapshot->mapSelection)) {
+    session.siteUiSnapshot = activeSite ? std::make_shared<const util::SiteWorkspace>(*activeSite) : nullptr;
+    session.siteUiGeneration = session.generation;
+  }
+  state.site = session.siteUiSnapshot;
   state.siteLayerDiagnostics = session.active.siteLayerDiagnostics;
+  for (const auto& [key, capture] : session.active.neuralCaptures)
+    state.neuralCaptures.push_back({key, capture.fit, session.siteSplatAssets.contains(key)});
   refreshSection();
   state.siteSectionProfile = session.sectionProfile.display;
   state.siteSectionProbe = session.sectionProbe;

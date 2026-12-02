@@ -9065,6 +9065,7 @@ void RendererFrontend::resetCameraForActiveScene() {
 
   auto bounds = cameraSceneBoundsFromActiveContent(subs_.sceneManager.get(),
                                                    subs_.bimManager.get());
+  includeSceneViewBounds(bounds, visibleNeuralCaptureBounds());
   if (subs_.openVdbVolumeRenderer)
     includeSceneViewBounds(
         bounds, {.min = arrayToVec3(subs_.openVdbVolumeRenderer->minimum()),
@@ -11482,7 +11483,8 @@ void RendererFrontend::presentSceneControls() {
       std::string(sceneEdits_->undoLabel()), std::string(sceneEdits_->redoLabel()));
   presentPhysicsControls();
   subs_.guiManager->setGaussianSplatFilterState(
-      subs_.sceneManager && bool(subs_.sceneManager->gaussianSplatAsset()), gaussianSplatFilter_);
+      (subs_.sceneManager && bool(subs_.sceneManager->gaussianSplatAsset())) || !siteGaussianSplatDraws().empty(),
+      gaussianSplatFilter_);
   auto fogStatus = volumetricFogStatus_;
   if (fogStatus.empty() && (referencePathActive() ||
       frontendDisplayMode(subs_.guiManager.get(), configuredDisplayMode(svc_.config)) !=

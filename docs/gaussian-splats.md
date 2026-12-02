@@ -13,6 +13,9 @@ Select a splat's node in the **Scene Hierarchy** to inspect or frame it.
 The visibility control applies to the whole node and its children. The
 bounds include the ellipses out to three standard deviations.
 
+Use [surveyed neural site captures](neural-site-captures.md) to place a
+PLY or SPZ scan at verified coordinates alongside IFC and terrain.
+
 ## File formats
 
 - GraphDeco 3DGS PLY 1.0 with a vertex table in binary little-endian or

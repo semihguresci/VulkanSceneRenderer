@@ -35,7 +35,7 @@ enum class PickerMode {
   OpenModel, SelectFolder, OpenBcfArchive, OpenReviewProject, SaveReviewProject, SaveDiagnosticsReport,
   OpenInspectionSurvey, SaveInspectionCsv, SaveAssemblyPartsCsv, OpenBimScheduleCsv, OpenBimIds, OpenTerrain,
   OpenSiteMap, OpenSurveyXyz, OpenSurveyRegistration, SaveSurveyRegistration, SaveSurveyDeviationReport,
-  SaveSurveySectionCsv, SaveEarthworksReport, OpenSiteGeology
+  SaveSurveySectionCsv, SaveEarthworksReport, OpenSiteGeology, OpenNeuralCapture
 };
 
 constexpr std::array<std::string_view, 12> modelExtensions{
@@ -106,6 +106,7 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   const bool ids = mode == PickerMode::OpenBimIds;
   const bool terrain = mode == PickerMode::OpenTerrain;
   const bool geology = mode == PickerMode::OpenSiteGeology;
+  const bool neuralCapture = mode == PickerMode::OpenNeuralCapture;
   const bool siteMap = mode == PickerMode::OpenSiteMap;
   const bool surveyXyz = mode == PickerMode::OpenSurveyXyz;
   const bool saveSurveyRegistration = mode == PickerMode::SaveSurveyRegistration;
@@ -138,6 +139,7 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
       ids ? L"Open IFC Information Requirements" :
       terrain ? L"Choose a local elevation GeoTIFF" :
       geology ? L"Open site geology evidence" :
+      neuralCapture ? L"Open surveyed neural capture manifest" :
       siteMap ? L"Open site map overlay" :
       surveyXyz ? L"Open measured XYZ points" :
       surveyRegistration ? (saveSurveyRegistration ? L"Save survey registration" : L"Open survey registration") :
@@ -154,6 +156,7 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
         (survey || surveyDeviation || earthworksReport) ? std::string("*.json") :
         ids ? std::string("*.ids") : terrain ? std::string("*.tif;*.tiff") :
         geology ? std::string("*.vsrgeology") :
+        neuralCapture ? std::string("*.json") :
         siteMap ? std::string("*.png;*.geojson") :
         surveyXyz ? std::string("*.xyz") :
         surveyRegistration ? std::string("*") + kSurveyRegistrationExtension :
@@ -164,6 +167,7 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
                                   ids ? L"buildingSMART IDS" :
                                   terrain ? L"Elevation GeoTIFF" :
                                   geology ? L"Site geology evidence" :
+                                  neuralCapture ? L"Neural capture manifests" :
                                   siteMap ? L"PNG or projected GeoJSON" :
                                   surveyXyz ? L"Survey XYZ points" :
                                   surveyRegistration ? L"Survey registration sidecars" :
@@ -241,6 +245,7 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   const bool ids = mode == PickerMode::OpenBimIds;
   const bool terrain = mode == PickerMode::OpenTerrain;
   const bool geology = mode == PickerMode::OpenSiteGeology;
+  const bool neuralCapture = mode == PickerMode::OpenNeuralCapture;
   const bool siteMap = mode == PickerMode::OpenSiteMap;
   const bool surveyXyz = mode == PickerMode::OpenSurveyXyz;
   const bool saveSurveyRegistration = mode == PickerMode::SaveSurveyRegistration;
@@ -259,6 +264,7 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
       schedule ? "--title=Open Construction Schedule" : ids ? "--title=Open IFC Information Requirements" :
       terrain ? "--title=Choose a local elevation GeoTIFF" :
       geology ? "--title=Open site geology evidence" :
+      neuralCapture ? "--title=Open surveyed neural capture manifest" :
       siteMap ? "--title=Open site map overlay" :
       surveyXyz ? "--title=Open measured XYZ points" :
       surveyRegistration ? (saveSurveyRegistration ? "--title=Save survey registration" : "--title=Open survey registration") :
@@ -275,6 +281,7 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
       : ids ? "--file-filter=buildingSMART IDS | *.ids"
       : terrain ? "--file-filter=Elevation GeoTIFF | *.tif *.tiff *.TIF *.TIFF"
       : geology ? "--file-filter=Site geology evidence | *.vsrgeology *.VSRGEOLOGY"
+      : neuralCapture ? "--file-filter=Neural capture manifests | *.json *.JSON"
       : siteMap ? "--file-filter=PNG or projected GeoJSON | *.png *.geojson *.PNG *.GEOJSON"
       : surveyXyz ? "--file-filter=Survey XYZ points | *.xyz *.XYZ"
       : surveyRegistration ? "--file-filter=Survey registration sidecars | *.vsrsurvey *.VSRSURVEY"
@@ -485,6 +492,13 @@ std::optional<fs::path> PickNativeSiteGeologyPath(GLFWwindow* owner) {
   auto path = pickDialog(owner, PickerMode::OpenSiteGeology);
   if (path && (!hasPickerExtension(*path, ".vsrgeology") || !fs::is_regular_file(*path)))
     throw std::invalid_argument("Choose an existing site geology file (.vsrgeology).");
+  return path;
+}
+
+std::optional<fs::path> PickNativeNeuralCapturePath(GLFWwindow* owner) {
+  auto path = pickDialog(owner, PickerMode::OpenNeuralCapture);
+  if (path && (!hasPickerExtension(*path, ".json") || !fs::is_regular_file(*path)))
+    throw std::invalid_argument("Choose an existing neural capture manifest (.json).");
   return path;
 }
 
