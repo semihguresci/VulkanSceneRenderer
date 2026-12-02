@@ -2507,8 +2507,11 @@ void RendererFrontend::processIfcFederationUi() {
         rendererFromCamera[1] = glm::dvec4(-glm::normalize(glm::dvec3(cameraToProject[1])), 0);
         rendererFromCamera[2] = glm::dvec4(-glm::normalize(glm::dvec3(cameraToProject[2])), 0);
         rendererFromCamera[3] = cameraToProject[3];
-        const robotics::SensorCameraSettings lens{.width = camera->width, .height = camera->height,
-            .fx = camera->fx, .fy = camera->fy, .cx = camera->cx, .cy = camera->cy,
+        // Express the lens in normalized image coordinates. The projection
+        // depends on these ratios, so viewport preview needs no sensor raster.
+        const robotics::SensorCameraSettings lens{.width = 1, .height = 1,
+            .fx = camera->fx / camera->width, .fy = camera->fy / camera->height,
+            .cx = camera->cx / camera->width, .cy = camera->cy / camera->height,
             .nearMeters = 0.02, .farMeters = 10000.0};
         neuralCaptureCamera_ = calibratedRenderCamera(lens, rendererFromCamera);
         session.neuralCameraLayer = layer.key;

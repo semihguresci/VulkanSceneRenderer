@@ -63,6 +63,29 @@ along with its source axes, survey observations or supplied registration,
 and calibrated cameras. Keep the package near the workspace so its
 relative path remains portable.
 
+## Held-out validation
+
+For a reproducible indoor and outdoor comparison, download the Room and
+Fortress TensoRF output archives from [NerfBaselines LLFF](https://nerfbaselines.github.io/llff).
+Extract each archive and use
+[the benchmark baker](../tests/validation/bake_llff_tensorf_reference.py)
+with `--scene room` or `--scene fortress`. The bake includes three calibrated
+held-out views, their original network renders and photos, and CPU grid renders.
+Pass the two output directories as repeated `--benchmark` arguments to
+[the Windows Vulkan regression](../tests/validation/bim_nerf_windows_runtime_regression.py).
+Run once for each `--technique` (`forward-raster` and `deferred-raster`).
+
+At 336 × 252 on an RTX 2080 SUPER, both techniques agreed with the CPU
+grid renderer to 54.2–59.2 dB PSNR for Room and 65.3–68.3 dB for Fortress.
+Against the original TensoRF renders, PSNR was 16.8–19.3 dB for Room and
+13.9–17.7 dB for Fortress, reflecting the finite grid and view-independent
+bake. Measured field GPU time ranged from about 3–5 ms for Room and
+11–13 ms for Fortress. Each field used 49.88 MiB of sample storage and
+peak sampled device-local allocations for the editor were about 1.38 GiB.
+The unsupported-direction test matched the BIM-only fallback. The analytic
+fixture also checks extinction, opaque depth, clipping, BIM selection,
+high-resolution camera calibration and workspace reopen.
+
 ## Version 1 package layout
 
 All numbers are little-endian. The header occupies 248 bytes.
