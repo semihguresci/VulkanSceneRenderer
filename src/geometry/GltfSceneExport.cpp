@@ -109,6 +109,8 @@ int appendAccessor(tinygltf::Model& model, Bytes bytes, size_t count,
 
 tinygltf::Primitive serializeGaussianSplatField(tinygltf::Model& model,
     const scene::GaussianSplatField& field, uint64_t& remainingBytes) {
+  if (!field.materials.empty())
+    fail("Relightable Gaussian materials require the original PLY. Keep the PLY with the IFC workspace or export its mesh proxy.");
   const auto coefficients = field.coefficientCount;
   const auto count = field.splats.size();
   if (!count || (coefficients != 1 && coefficients != 4 && coefficients != 9 && coefficients != 16) ||

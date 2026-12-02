@@ -1018,6 +1018,7 @@ struct IfcNeuralCaptureUi {
   std::shared_ptr<const util::NeuralCaptureFit> fit;
   bool canFrame{};
   bool radianceField{};
+  bool relightable{};
   std::string tileStatus;
 };
 

@@ -53,7 +53,7 @@ struct alignas(16) GaussianDrawPushConstants {
   uint32_t footprintFilter;
   VkDeviceAddress exclusions;
   uint32_t exclusionCount;
-  uint32_t padding{};
+  uint32_t relightable{};
   glm::vec4 sectionPlane;
 };
 
@@ -64,6 +64,7 @@ static_assert(offsetof(GaussianDrawPushConstants, coefficientCount) == 80);
 static_assert(offsetof(GaussianDrawPushConstants, boundedOitReservation) == 88);
 static_assert(offsetof(GaussianDrawPushConstants, footprintFilter) == 92);
 static_assert(offsetof(GaussianDrawPushConstants, exclusions) == 96);
+static_assert(offsetof(GaussianDrawPushConstants, relightable) == 108);
 static_assert(offsetof(GaussianDrawPushConstants, sectionPlane) == 112);
 static_assert(sizeof(GaussianDrawPushConstants) == 128);
 
@@ -73,6 +74,7 @@ struct GpuGaussianField {
   uint32_t count{};
   uint32_t coefficientCount{};
   uint32_t colorFlags{};
+  bool relightable{};
 };
 
 VkDeviceAddress addressOf(VkDevice device, VkBuffer buffer) {
@@ -278,10 +280,11 @@ void GaussianSplatPass::releasePipelines() noexcept {
 
 void GaussianSplatPass::createPipelines(const std::filesystem::path& shaderRoot,
                                        VkDescriptorSetLayout frameLightingLayout, VkDescriptorSetLayout oitLayout,
+                                       VkDescriptorSetLayout lightLayout,
                                        RenderingPassHandle scalarLightingPass,
                                        RenderingPassHandle forwardMsaaLightingPass,
                                        RenderingPassHandle deferredMsaaLightingPass) {
-  if (!scalarLightingPass || !frameLightingLayout || !oitLayout)
+  if (!scalarLightingPass || !frameLightingLayout || !oitLayout || !lightLayout)
     return;
   auto& state = *impl_;
   VkPipelineLayout layout{};
@@ -291,7 +294,7 @@ void GaussianSplatPass::createPipelines(const std::filesystem::path& shaderRoot,
     const auto shaders = shaderRoot / "spv_shaders";
     clipLayout = state.pipelines.createDescriptorSetLayout({
         {6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}}, {0});
-    layout = state.pipelines.createPipelineLayout({frameLightingLayout, oitLayout, clipLayout},
+    layout = state.pipelines.createPipelineLayout({frameLightingLayout, oitLayout, clipLayout, lightLayout},
                                                  {{kDrawStages, 0, sizeof(GaussianDrawPushConstants)}});
     scalar = state.createPipeline(shaders, scalarLightingPass, layout, false);
     occlusion = state.createPipeline(shaders, scalarLightingPass, layout, false, false);
@@ -326,21 +329,23 @@ GaussianSplatPass::PreparedAsset GaussianSplatPass::prepareAsset(std::shared_ptr
   if (retainSource) generation->source = asset;
   generation->fields.reserve(asset->fields.size());
   VkDeviceSize uploadBytes = 0;
-  size_t splatCount = 0, coefficientFloatCount = 0;
+  size_t splatCount = 0, appearanceFloatCount = 0;
   static_assert(sizeof(GpuGaussianSplat) == scene::gaussianSplatGpuBytesPerPoint(0));
   for (const auto& field : asset->fields) {
     const VkDeviceSize count = field.splats.size();
     const uint32_t coefficients = field.coefficientCount;
+    const bool relightable = !field.materials.empty();
     if (count > std::numeric_limits<uint32_t>::max() ||
         (coefficients != 1u && coefficients != 4u && coefficients != 9u && coefficients != 16u) ||
-        field.coefficients.size() != count * coefficients)
-      throw std::invalid_argument("Invalid Gaussian splat field or spherical harmonic count");
-    const VkDeviceSize fieldBytes = count * scene::gaussianSplatGpuBytesPerPoint(coefficients);
+        field.coefficients.size() != count * coefficients || (relightable && field.materials.size() != count))
+      throw std::invalid_argument("Invalid Gaussian splat field, spherical harmonic count, or material count");
+    const VkDeviceSize fieldBytes = count * scene::gaussianSplatGpuBytesPerPoint(coefficients, relightable);
     if (fieldBytes > kAssetByteBudget - uploadBytes)
       throw std::runtime_error("Gaussian splats exceed the 512 MiB GPU asset limit");
     uploadBytes += fieldBytes;
     splatCount += field.splats.size();
-    coefficientFloatCount += field.coefficients.size() * 3u;
+    appearanceFloatCount += field.coefficients.size() * 3u +
+                            field.materials.size() * scene::kGaussianSplatMaterialFloatCount;
   }
   if (uploadBytes == 0)
     return {};
@@ -349,7 +354,7 @@ GaussianSplatPass::PreparedAsset GaussianSplatPass::prepareAsset(std::shared_ptr
     const auto* memory = state.allocator.memoryManager();
     constexpr auto bufferUsage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     const auto splatBytes = memory->bufferAllocationBytes(splatCount * sizeof(GpuGaussianSplat), bufferUsage);
-    const auto coefficientBytes = memory->bufferAllocationBytes(coefficientFloatCount * sizeof(float), bufferUsage);
+    const auto coefficientBytes = memory->bufferAllocationBytes(appearanceFloatCount * sizeof(float), bufferUsage);
     if (splatBytes > maxAllocationBytes || coefficientBytes > maxAllocationBytes - splatBytes)
       throw std::runtime_error("Gaussian tile buffers exceed the reserved device allocation");
   }
@@ -357,20 +362,30 @@ GaussianSplatPass::PreparedAsset GaussianSplatPass::prepareAsset(std::shared_ptr
   std::vector<GpuGaussianSplat> packedSplats;
   std::vector<float> packedCoefficients;
   packedSplats.reserve(splatCount);
-  packedCoefficients.reserve(coefficientFloatCount);
+  packedCoefficients.reserve(appearanceFloatCount);
   for (const auto& field : asset->fields) {
-    const auto flags = field.colorSpace == scene::GaussianSplatColorSpace::Srgb ? kSrgbGaussianOitFlag : 0u;
+    const bool relightable = !field.materials.empty();
+    const auto flags = !relightable && field.colorSpace == scene::GaussianSplatColorSpace::Srgb
+        ? kSrgbGaussianOitFlag : 0u;
     generation->fields.push_back({.splatOffset = packedSplats.size() * sizeof(GpuGaussianSplat),
         .coefficientOffset = packedCoefficients.size() * sizeof(float),
         .count = static_cast<uint32_t>(field.splats.size()), .coefficientCount = field.coefficientCount,
-        .colorFlags = flags});
-    for (const auto& splat : field.splats) {
+        .colorFlags = flags, .relightable = relightable});
+    for (size_t index = 0; index < field.splats.size(); ++index) {
+      const auto& splat = field.splats[index];
       const auto q = splat.rotation;
       packedSplats.push_back({glm::vec4(splat.position, splat.opacity), glm::vec4(q.x, q.y, q.z, q.w),
                               glm::vec4(splat.scale, 0.f)});
+      const auto coefficients = std::span(field.coefficients).subspan(index * field.coefficientCount,
+                                                                      field.coefficientCount);
+      for (const auto& coefficient : coefficients)
+        packedCoefficients.insert(packedCoefficients.end(), {coefficient.x, coefficient.y, coefficient.z});
+      if (relightable) {
+        const auto& material = field.materials[index];
+        packedCoefficients.insert(packedCoefficients.end(), {material.normal.x, material.normal.y, material.normal.z,
+            material.roughness, material.albedo.x, material.albedo.y, material.albedo.z, material.metallic});
+      }
     }
-    for (const auto& coefficient : field.coefficients)
-      packedCoefficients.insert(packedCoefficients.end(), {coefficient.x, coefficient.y, coefficient.z});
   }
   generation->splats = state.allocator.uploadBuffer(std::as_bytes(std::span(packedSplats)), usage);
   generation->coefficients = state.allocator.uploadBuffer(std::as_bytes(std::span(packedCoefficients)), usage);
@@ -458,6 +473,7 @@ bool GaussianSplatPass::ready(const FrameRecordParams& frame) const {
       !capturesRawScreenReflectionDiagnostic(frame) &&
       (multisampled ? impl_->multisample : impl_->scalar) && depthForGather(frame, multisampled) &&
       frame.descriptorSet(technique, "frame-lighting-descriptor-set") &&
+      frame.descriptorSet(technique, "light-descriptor-set") &&
       frame.descriptorSet(technique, "oit-descriptor-set");
 }
 
@@ -492,7 +508,8 @@ void GaussianSplatPass::record(VkCommandBuffer command, const FrameRecordParams&
   const VkPipeline standardPipeline = multisampled ? state.multisample : state.scalar;
   VkPipeline activePipeline = VK_NULL_HANDLE;
   const std::array sets{frame.descriptorSet(technique, "frame-lighting-descriptor-set"),
-                         frame.descriptorSet(technique, "oit-descriptor-set"), clipSet};
+                        frame.descriptorSet(technique, "oit-descriptor-set"), clipSet,
+                        frame.descriptorSet(technique, "light-descriptor-set")};
   vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, state.layout, 0,
                           static_cast<uint32_t>(sets.size()), sets.data(), 0, nullptr);
   const auto* clip = frame.pushConstants.bindless;
@@ -515,6 +532,7 @@ void GaussianSplatPass::record(VkCommandBuffer command, const FrameRecordParams&
           .footprintFilter = static_cast<uint32_t>(frame.gaussianSplats.footprintFilter),
           .exclusions = batch.exclusions ? batch.exclusions->address() : 0,
           .exclusionCount = batch.exclusions ? batch.exclusions->count() : 0,
+          .relightable = field.relightable ? 1u : 0u,
           .sectionPlane = sectionPlane};
       vkCmdPushConstants(command, state.layout, kDrawStages, 0, sizeof(push), &push);
       vkCmdDraw(command, 4, field.count, 0, 0);
@@ -534,7 +552,9 @@ void registerGaussianSplatPass(RenderGraphBuilder& graph) {
     return pass && pass->ready(frame) ? renderPassReady() : renderPassNotNeeded();
   });
   graph.setPassResourceAccess(RenderPassId::GaussianSplats,
-                              {RenderResourceId::SceneDepth, RenderResourceId::OitStorage}, {},
+                              {RenderResourceId::SceneDepth, RenderResourceId::OitStorage,
+                               RenderResourceId::LightingData, RenderResourceId::EnvironmentMaps,
+                               RenderResourceId::ShadowData, RenderResourceId::ShadowAtlas}, {},
                               {RenderResourceId::OitStorage});
 }
 

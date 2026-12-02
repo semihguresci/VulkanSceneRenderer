@@ -224,6 +224,9 @@ TEST(GltfSceneExport, RejectsUnsupportedGaussianFieldsAndPlacementsBeforeReplaci
   asset.fields.back().splats.front().opacity = -0.1f;
   verifyRejected();
   asset = makeExportSplats();
+  asset.fields.back().materials.resize(asset.fields.back().splats.size());
+  verifyRejected();
+  asset = makeExportSplats();
   graph.setLocalTransform(node, glm::scale(glm::mat4(1), {-1.f, 1.f, 1.f}));
   verifyRejected();
   graph.setLocalTransform(node, glm::mat4(1));

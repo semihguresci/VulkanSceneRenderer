@@ -2278,10 +2278,12 @@ void GuiManager::drawIfcNeuralCaptures(const util::SiteWorkspace& site) {
     const auto row = std::ranges::find(state.neuralCaptures, layer.key, &IfcNeuralCaptureUi::key);
     const bool renderable = row != state.neuralCaptures.end() && row->canFrame;
     const bool fieldLoaded = row != state.neuralCaptures.end() && row->radianceField;
+    const bool relightable = row != state.neuralCaptures.end() && row->relightable;
     ImGui::PushID(layer.key.c_str());
     if (ImGui::TreeNodeEx("Capture", 0, "%s", layer.name.c_str())) {
       const auto* kind = capture.representation == util::NeuralCaptureRepresentation::GaussianSplats
-          ? "Gaussian splats" : capture.representation == util::NeuralCaptureRepresentation::GaussianTiles
+          ? (relightable ? "Relightable Gaussian splats" : "Gaussian splats")
+          : capture.representation == util::NeuralCaptureRepresentation::GaussianTiles
           ? "Streamed Gaussian tiles" : fieldLoaded ? "Neural radiance field" : "NeRF pose reference";
       ImGui::Text("%s", kind);
       if (row != state.neuralCaptures.end() && !row->tileStatus.empty()) {
