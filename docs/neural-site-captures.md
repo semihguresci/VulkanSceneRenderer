@@ -1,5 +1,8 @@
 # Surveyed neural site captures
 
+To prepare calibrated imagery, record scan provenance and package a trained
+export, follow the [offline site capture workflow](site-capture-packages.md).
+
 Use **IFC Sources → Site frame** to establish the project coordinates and
 height datum. In **Layer references → Neural site captures**, browse to a
 survey registration JSON and choose **Register neural capture**. Graphdeco
