@@ -129,7 +129,7 @@ void TextureMipUpload::begin(std::shared_ptr<const material::TextureImageData> s
   const auto residentBytes = allocations_.textureAllocationBytes(image);
   auto& memory = *allocations_.memoryManager_;
   const auto snapshot = allocations_.assetBudget_.snapshot();
-  const auto available = snapshot.limits.uploadBytes
+  const VkDeviceSize available = snapshot.limits.uploadBytes
       ? snapshot.limits.uploadBytes - snapshot.used.uploadBytes : VK_WHOLE_SIZE;
   auto stagingBytes = std::max<VkDeviceSize>(block.bytes, std::min({chunkCap, largestMip, available}));
   auto stagingRequirement = memory.bufferAllocationBytes(stagingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
