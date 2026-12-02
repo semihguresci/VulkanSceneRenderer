@@ -21,6 +21,7 @@ struct RadianceFieldAsset;
 
 namespace container::renderer {
 
+class NeuralCaptureGpuExclusionRegions;
 class RenderGraphBuilder;
 struct FrameRecordParams;
 struct RadianceFieldGpuGeneration;
@@ -28,6 +29,7 @@ struct RadianceFieldGpuGeneration;
 struct RadianceFieldLayerDraw {
   std::shared_ptr<const RadianceFieldGpuGeneration> generation;
   glm::dmat4 worldFromTraining{1.0};
+  std::shared_ptr<const NeuralCaptureGpuExclusionRegions> exclusions;
 };
 
 struct FrameRadianceFieldState {

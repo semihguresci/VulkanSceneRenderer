@@ -3,12 +3,14 @@
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/core/RenderGraph.h"
 #include "Container/renderer/deferred/DeferredRasterFrameState.h"
+#include "Container/renderer/effects/NeuralCaptureExclusion.h"
 #include "Container/renderer/effects/ScreenReflectionPass.h"
 #include "Container/renderer/resources/FrameResourceRegistry.h"
 #include "Container/renderer/scene/SceneViewport.h"
 #include "Container/scene/RadianceFieldAsset.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/FileLoader.h"
+#include "Container/utility/GuiManager.h"
 #include "Container/utility/PipelineManager.h"
 #include "Container/utility/SceneData.h"
 #include "Container/utility/ShaderModule.h"
@@ -27,18 +29,23 @@ namespace container::renderer {
 namespace {
 
 constexpr auto kReadOnlyDepth = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+constexpr uint32_t kCoefficientCountShift = 8, kExclusionCountShift = 16;
+constexpr uint32_t kInspectOpaqueOcclusion = 1u << 2;
 
 struct alignas(16) RadianceFieldConstants {
   glm::mat4 gridFromWorld{1.0f};
-  VkDeviceAddress samples{};
-  uint32_t coefficientCount{}, flags{};
+  VkDeviceAddress samples{}, exclusions{};
   glm::uvec4 dimensions{};
-  glm::vec4 trainingExtent{}, sectionPlane{};
+  glm::vec3 trainingExtent{};
+  uint32_t flags{};
+  glm::vec4 sectionPlane{};
 };
 static_assert(sizeof(RadianceFieldConstants) == 128);
 static_assert(offsetof(RadianceFieldConstants, samples) == 64);
+static_assert(offsetof(RadianceFieldConstants, exclusions) == 72);
 static_assert(offsetof(RadianceFieldConstants, dimensions) == 80);
 static_assert(offsetof(RadianceFieldConstants, trainingExtent) == 96);
+static_assert(offsetof(RadianceFieldConstants, flags) == 108);
 static_assert(offsetof(RadianceFieldConstants, sectionPlane) == 112);
 
 struct ShaderModule {
@@ -110,7 +117,7 @@ struct RadianceFieldGpuGeneration {
   gpu::AllocatedBuffer samples;
   VkDeviceAddress address{};
   glm::dmat4 gridFromTraining{1.0};
-  glm::vec4 trainingExtent{};
+  glm::vec3 trainingExtent{};
   glm::uvec4 dimensions{};
   uint32_t coefficientCount{};
 
@@ -123,6 +130,7 @@ struct RadianceFieldPass::Impl {
     VkDescriptorPool pool{};
     VkDescriptorSet set{};
     std::vector<PreparedAsset> retained;
+    std::vector<NeuralCaptureGpuExclusionRegions::Regions> retainedExclusions;
   };
 
   std::shared_ptr<gpu::VulkanDevice> device;
@@ -238,13 +246,16 @@ FrameRadianceFieldState RadianceFieldPass::captureFrame(uint32_t imageIndex,
   auto& frames = impl_->frames;
   if (imageIndex >= frames.size()) frames.resize(static_cast<size_t>(imageIndex) + 1);
   auto& retained = frames[imageIndex].retained;
+  auto& retainedExclusions = frames[imageIndex].retainedExclusions;
   retained.clear();
+  retainedExclusions.clear();
   FrameRadianceFieldState frame{.sceneClipBuffer = sceneClipBuffer};
   frame.layers.reserve(layers.size());
   for (const auto& layer : layers) {
     if (!layer.generation) continue;
     frame.layers.push_back(layer);
     retained.push_back(layer.generation);
+    if (layer.exclusions) retainedExclusions.push_back(layer.exclusions);
   }
   return frame;
 }
@@ -300,10 +311,8 @@ void RadianceFieldPass::record(VkCommandBuffer command, const FrameRecordParams&
                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
   const VkDependencyInfo sync{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
       .memoryBarrierCount = 1, .pMemoryBarriers = &memory};
-  vkCmdPipelineBarrier2(command, &sync);
   const VkRenderingInfo rendering{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
       .renderArea = {{0, 0}, extent}, .layerCount = 1};
-  vkCmdBeginRendering(command, &rendering);
   recordSceneViewportAndScissor(command, extent);
   vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, state.pipeline);
   const std::array sets{frame.descriptorSet(technique, "frame-lighting-descriptor-set"),
@@ -311,18 +320,27 @@ void RadianceFieldPass::record(VkCommandBuffer command, const FrameRecordParams&
   vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, state.layout, 0,
                           static_cast<uint32_t>(sets.size()), sets.data(), 0, nullptr);
   const auto* clip = frame.pushConstants.bindless;
-  const uint32_t flags = (frame.camera.orthographic ? 1u : 0u) | (clip && clip->sectionPlaneEnabled ? 2u : 0u);
+  const bool inspectOcclusion = frame.debug.displayMode == static_cast<uint32_t>(ui::GBufferViewMode::CaptureOcclusion);
+  const uint32_t flags = (frame.camera.orthographic ? 1u : 0u) | (clip && clip->sectionPlaneEnabled ? 2u : 0u) |
+                         (inspectOcclusion ? kInspectOpaqueOcclusion : 0u);
   for (const auto& layer : frame.radianceFields.layers) {
+    // Finish the previous gather before any invocation reads that pixel's
+    // linked list. The depth and OIT writes also need to be visible on entry.
+    vkCmdPipelineBarrier2(command, &sync);
+    vkCmdBeginRendering(command, &rendering);
     const auto& asset = *layer.generation;
+    const uint32_t exclusionCount = layer.exclusions ? layer.exclusions->count() : 0u;
     const RadianceFieldConstants constants{
         .gridFromWorld = glm::mat4(asset.gridFromTraining * glm::inverse(layer.worldFromTraining)),
-        .samples = asset.address, .coefficientCount = asset.coefficientCount, .flags = flags,
+        .samples = asset.address, .exclusions = layer.exclusions ? layer.exclusions->address() : 0u,
         .dimensions = asset.dimensions, .trainingExtent = asset.trainingExtent,
+        .flags = flags | (asset.coefficientCount << kCoefficientCountShift) |
+                 (exclusionCount << kExclusionCountShift),
         .sectionPlane = clip ? clip->sectionPlane : glm::vec4(0.0f)};
     vkCmdPushConstants(command, state.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(constants), &constants);
     vkCmdDraw(command, 3, 1, 0, 0);
+    vkCmdEndRendering(command);
   }
-  vkCmdEndRendering(command);
 }
 
 void registerRadianceFieldPass(RenderGraphBuilder& graph) {

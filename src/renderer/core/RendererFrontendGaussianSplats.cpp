@@ -97,7 +97,10 @@ void RendererFrontend::prepareGaussianSplatFrame(FrameRecordParams& frame) {
     return;
   }
   const auto instances = collectGaussianSplatInstances(*subs_.sceneManager, sceneGraph_, subs_.sceneController.get());
-  frame.gaussianSplats = subs_.gaussianSplatPass->captureFrame(frame.runtime.imageIndex, instances, siteLayers);
+  const auto imageIndex = frame.runtime.imageIndex;
+  const auto clipBuffers = subs_.sceneManager->sceneClipBuffers();
+  const auto clip = imageIndex < clipBuffers.size() ? clipBuffers[imageIndex].buffer : VK_NULL_HANDLE;
+  frame.gaussianSplats = subs_.gaussianSplatPass->captureFrame(imageIndex, instances, siteLayers, clip);
   frame.gaussianSplats.footprintFilter = gaussianSplatFilter_;
   frame.services.gaussianSplatPass = subs_.gaussianSplatPass.get();
   if (resources) resources->gaussianOitDraws = frame.gaussianSplats.hasDraws();

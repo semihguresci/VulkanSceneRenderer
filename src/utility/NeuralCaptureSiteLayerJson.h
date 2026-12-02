@@ -8,6 +8,6 @@ namespace container::util::detail {
 
 [[nodiscard]] nlohmann::json WriteSiteNeuralCapture(const SiteNeuralCapture& capture);
 [[nodiscard]] SiteNeuralCapture ReadSiteNeuralCapture(const nlohmann::json& value, bool workspace,
-                                                      bool allowPlacement = false);
+    bool allowPlacement = false, bool allowExclusionRegions = false);
 
 } // namespace container::util::detail

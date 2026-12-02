@@ -2,6 +2,7 @@
 
 #include "Container/utility/NativeModelPicker.h"
 #include "Container/utility/NeuralCaptureRegistration.h"
+#include "Container/utility/NeuralCaptureSiteLayer.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/SiteSectionGeology.h"
 #include "Container/utility/SurveySection.h"
@@ -1009,8 +1010,18 @@ void GuiManager::setIfcSourcesUiState(IfcSourcesUiState state) {
   if (siteWorkspaceChanged || frameChanged) {
     ifcEarthworksPanel_.reset();
     ifcSectionGeologyPanel_.reset();
+    ifcNeuralExclusionDrafts_.clear();
   } else if (ifcEarthworksPanel_ && state.earthworksRevision != ifcSourcesUiState_.earthworksRevision) {
     ifcEarthworksPanel_->selectedCell.reset();
+  }
+  if (state.site && oldSite && state.site != oldSite) {
+    std::erase_if(ifcNeuralExclusionDrafts_, [&](const auto& draft) {
+      const auto layer = std::ranges::find(state.site->layers, draft.first, &util::SiteLayer::key);
+      const auto old = std::ranges::find(oldSite->layers, draft.first, &util::SiteLayer::key);
+      return layer == state.site->layers.end() || old == oldSite->layers.end() ||
+          !layer->neuralCapture || !old->neuralCapture || layer->fingerprint != old->fingerprint ||
+          layer->neuralCapture->exclusionRegions != old->neuralCapture->exclusionRegions;
+    });
   }
   if (siteWorkspaceChanged || frameChanged) {
     ifcSiteFrameDraft_ = state.site ? state.site->frame : util::SiteFrame{};
@@ -2335,6 +2346,58 @@ void GuiManager::drawIfcNeuralCaptures(const util::SiteWorkspace& site) {
       if (ImGui::Button("Remove capture"))
         queueIfcSourcesRequest({.command = IfcSourcesCommand::RemoveSiteLayer, .sourceKey = layer.key});
       ImGui::EndDisabled();
+      const bool supportsExclusions = capture.representation != util::NeuralCaptureRepresentation::NeRF ||
+          fieldLoaded || !capture.exclusionRegions.empty();
+      if (supportsExclusions && ImGui::TreeNodeEx("Capture exclusion regions", 0,
+          "Capture exclusion regions (%zu)", capture.exclusionRegions.size())) {
+        ImGui::TextWrapped("Hide this capture inside boxes defined in project XYZ metres. Y is height.");
+        auto& draft = ifcNeuralExclusionDrafts_.try_emplace(layer.key, capture.exclusionRegions).first->second;
+        ImGui::BeginDisabled(state.busy || ifcSourcesRequest_.has_value());
+        std::optional<size_t> removeRegion;
+        for (size_t regionIndex = 0; regionIndex < draft.size(); ++regionIndex) {
+          ImGui::PushID(static_cast<int>(regionIndex));
+          if (ImGui::TreeNodeEx("Box", ImGuiTreeNodeFlags_DefaultOpen, "Box %zu", regionIndex + 1)) {
+            auto& box = draft[regionIndex];
+            ImGui::TextUnformatted("Minimum XYZ");
+            EditIfcVector("Minimum", box.boundsMinMetres);
+            ImGui::TextUnformatted("Maximum XYZ");
+            EditIfcVector("Maximum", box.boundsMaxMetres);
+            if (ImGui::SmallButton("Remove box")) removeRegion = regionIndex;
+            ImGui::TreePop();
+          }
+          ImGui::PopID();
+        }
+        if (removeRegion)
+          draft.erase(draft.begin() + static_cast<std::ptrdiff_t>(*removeRegion));
+        ImGui::BeginDisabled(draft.size() >= util::kMaxSiteNeuralCaptureExclusionRegions);
+        if (ImGui::Button("Add exclusion box")) {
+          const auto center = state.pickedProjectMetres.value_or(util::SitePoint{});
+          auto low = center;
+          auto high = center;
+          for (size_t axis = 0; axis < center.size(); ++axis) {
+            low[axis] -= 0.5;
+            high[axis] += 0.5;
+          }
+          draft.push_back({low, high});
+        }
+        ImGui::SetItemTooltip("Start with a one-metre box centered on the last picked IFC point, or on the project origin.");
+        ImGui::EndDisabled();
+        const bool valid = std::ranges::all_of(draft, util::IsValidSiteNeuralCaptureExclusionRegion);
+        if (!valid)
+          ImGui::TextWrapped("Enter finite bounds with the minimum below the maximum on all three axes.");
+        const bool edited = draft != capture.exclusionRegions;
+        ImGui::BeginDisabled(!edited || !valid);
+        if (ImGui::Button("Apply exclusion regions"))
+          queueIfcSourcesRequest({.command = IfcSourcesCommand::SetNeuralCaptureExclusionRegions,
+              .sourceKey = layer.key, .neuralCaptureExclusionRegions = draft});
+        ImGui::EndDisabled();
+        sameLineIfFits("Revert edits");
+        ImGui::BeginDisabled(!edited);
+        if (ImGui::Button("Revert edits")) draft = capture.exclusionRegions;
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        ImGui::TreePop();
+      }
       if (fieldLoaded) {
         ImGui::BeginDisabled(busy || !renderable);
         if (ImGui::TreeNode("Preview placement")) {

@@ -1,4 +1,8 @@
 #include "lighting_structs.slang"
+#include "neural_capture_exclusion.slang"
+#define SCENE_CLIP_SET 2
+#include "scene_clip_common.slang"
+#undef SCENE_CLIP_SET
 
 [[vk::binding(0, 0)]] ConstantBuffer<CameraBuffer> camera;
 #define OIT_WRITE_SET 1
@@ -21,6 +25,10 @@ struct GaussianSplatDraw
     uint colorFlags;
     uint boundedOitReservation;
     uint footprintFilter;
+    NeuralCaptureExclusionRegion* exclusions;
+    uint exclusionCount;
+    uint padding;
+    float4 sectionPlane;
 };
 
 [[vk::push_constant]] GaussianSplatDraw draw;
@@ -201,6 +209,25 @@ SplatVertex vertMain(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
     return output;
 }
 
+float2 GaussianFragmentNdc(float2 position)
+{
+    return position * camera.renderExtent.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
+}
+
+bool GaussianCaptureClips(float4 position)
+{
+    if (draw.exclusionCount == 0u && uSceneClip.boxClipEnabled == 0u &&
+        !any(draw.sectionPlane != 0.0.xxxx))
+        return false;
+    // Match the splat billboard depth seen by opaque surfaces and the OIT sort.
+    const float4 world = mul(camera.inverseViewProj, float4(GaussianFragmentNdc(position.xy), position.z, 1.0));
+    if (!all(isfinite(world)) || abs(world.w) <= 1e-8)
+        return false;
+    const float3 projectMetres = world.xyz / world.w;
+    return SceneClipPlanesClip(projectMetres, 1u, draw.sectionPlane) ||
+        NeuralCaptureExcludes(draw.exclusions, draw.exclusionCount, projectMetres);
+}
+
 float CameraDistanceDepth(float4 position, float distanceFromCamera)
 {
     const float clipWPerUnit = mul(camera.viewProj, float4(camera.cameraForward.xyz, 0.0)).w;
@@ -209,7 +236,7 @@ float CameraDistanceDepth(float4 position, float distanceFromCamera)
 
     // Express the center's radial distance as reverse-Z depth along this
     // pixel ray, allowing ordinary transparent geometry to share the sort.
-    const float2 ndc = position.xy * camera.renderExtent.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    const float2 ndc = GaussianFragmentNdc(position.xy);
     const float4 nearPoint = mul(camera.inverseViewProj, float4(ndc, 1.0, 1.0));
     const float3 cameraOrigin = camera.cameraWorldPosition.xyz;
     const float3 ray = normalize(nearPoint.xyz / nearPoint.w - cameraOrigin);
@@ -231,14 +258,23 @@ void fragMain(SplatVertex input
     const float alpha = input.colorOpacity.a * exp(-0.5 * squaredRadius);
     if (alpha <= 0.0)
         return;
+    const bool siteCapture = (draw.colorFlags & OIT_NODE_NEURAL_GAUSSIAN) != 0u;
+    if (siteCapture && GaussianCaptureClips(input.position))
+        return;
     const uint2 pixel = uint2(input.position.xy);
     const uint index = draw.boundedOitReservation != 0u ? AllocateBoundedOitNode(pixel) : AllocateOitNode(pixel);
     if (index == INVALID_NODE_INDEX)
         return;
     uint flags = draw.colorFlags;
+    float3 color = input.colorOpacity.rgb;
+    if (siteCapture && (flags & OIT_NODE_SRGB_GAUSSIAN) != 0u)
+    {
+        color = OitDecodeSrgb(color);
+        flags &= ~OIT_NODE_SRGB_GAUSSIAN;
+    }
 #if defined(OIT_MULTISAMPLED_GATHER)
     flags |= OitSampleFlags(sampleIndex);
 #endif
-    AppendOitNode(pixel, index, CameraDistanceDepth(input.position, input.distanceFromCamera),
-                  float4(input.colorOpacity.rgb, alpha), flags);
+    const float depth = siteCapture ? input.position.z : CameraDistanceDepth(input.position, input.distanceFromCamera);
+    AppendOitNode(pixel, index, depth, float4(color, alpha), flags);
 }

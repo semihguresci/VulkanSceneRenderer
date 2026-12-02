@@ -832,6 +832,6 @@ float4 fragMain(VSOutput vertIn, bool isFrontFace : SV_IsFrontFace
 #endif
     AppendOitNode(pixelCoord, nodeIndex, nodeDepth,
                   float4(surfaceColor, baseAlpha),
-                  sampleFlags);
+                  sampleFlags | OIT_NODE_MESH_TRANSPARENCY);
     return 0.0.xxxx;
 }

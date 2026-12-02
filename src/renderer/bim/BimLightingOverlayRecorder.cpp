@@ -50,10 +50,6 @@ namespace {
          !reflectionDiagnostic;
 }
 
-[[nodiscard]] bool transparencyDiagnostic(ui::GBufferViewMode mode) {
-  return mode == ui::GBufferViewMode::Transparency || mode == ui::GBufferViewMode::Revealage;
-}
-
 [[nodiscard]] bool bimMultisampleGatherReady(const FrameRecordParams &p, VkDescriptorSet oitSet) {
   const auto technique = p.runtime.activeTechnique;
   return p.pushConstants.wireframe && !p.debug.fullWireframe() && oitSet != VK_NULL_HANDLE &&
@@ -505,7 +501,7 @@ BimDepthOverlayAvailability bimDepthOverlayAvailability(const FrameRecordParams 
   add(bim.sectionPlaneVisual.enabled && hasDrawCommands(bim.sectionPlaneVisualDrawCommands),
       bim.sectionPlaneVisual.depthTest, bim.sectionPlaneVisualScene, bimSet, kBimDepthWireframeOitMsaaPipeline);
   add(hasDrawCommands(bim.draws.hoveredDrawCommands), true, bim.scene, bimSet, kBimIssueMarkerOitMsaaPipeline);
-  add(!transparencyDiagnostic(displayMode) && hasDrawCommands(p.draws.hoveredDrawCommands), true, p.scene,
+  add(!ui::isOitDiagnosticView(displayMode) && hasDrawCommands(p.draws.hoveredDrawCommands), true, p.scene,
       p.descriptorSet(technique, "scene-descriptor-set"), kBimDepthWireframeOitMsaaPipeline);
   for (const auto &route : kNativeHighlightRoutes) {
     const auto &draws = bim.*route.draws;
@@ -687,7 +683,7 @@ bool hasBimRasterDisplayOverlays(const FrameRecordParams &p, bool omitSupportedM
     return true;
 
   const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
-  if (!transparencyDiagnostic(mode) &&
+  if (!ui::isOitDiagnosticView(mode) &&
       ((hasDrawCommands(p.draws.selectedDrawCommands) &&
         !(omitSupportedMultisampleOverlays && hasSelectedMeshGeometry(p, false) && meshSelectionPresentationReady(p))) ||
        (hasDrawCommands(bim.draws.selectedDrawCommands) && !presentsBimMeshSelection(p))))

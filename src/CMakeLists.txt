@@ -240,6 +240,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/effects/ExposureManager.cpp
     renderer/effects/ScreenReflectionPass.cpp
     renderer/effects/GaussianSplatPass.cpp
+    renderer/effects/NeuralCaptureExclusion.cpp
     renderer/effects/RadianceFieldPass.cpp
     renderer/effects/SceneRefraction.cpp
     renderer/effects/VolumetricFogPass.cpp

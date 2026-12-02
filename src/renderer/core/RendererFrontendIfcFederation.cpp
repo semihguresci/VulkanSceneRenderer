@@ -13,6 +13,7 @@
 #include "Container/renderer/core/SiteMapDrape.h"
 #include "Container/renderer/deferred/DeferredRasterFrameState.h"
 #include "Container/renderer/effects/GaussianSplatPass.h"
+#include "Container/renderer/effects/NeuralCaptureExclusion.h"
 #include "Container/renderer/effects/OitManager.h"
 #include "Container/renderer/effects/RadianceFieldPass.h"
 #include "Container/renderer/effects/ScreenReflectionPass.h"
@@ -72,6 +73,13 @@ using Command = ui::IfcSourcesCommand;
 using DeviationDisplay = ui::SurveyDeviationDisplay;
 using Coordinates = util::IfcFederationCoordinateEvidence;
 using Units = util::IfcFederationUnitEvidence;
+using CaptureExclusionMap = std::unordered_map<std::string, NeuralCaptureGpuExclusionRegions::Regions>;
+
+NeuralCaptureGpuExclusionRegions::Regions CaptureExclusionsFor(const CaptureExclusionMap& exclusions,
+    const std::string& key) {
+  const auto found = exclusions.find(key);
+  return found == exclusions.end() ? nullptr : found->second;
+}
 
 struct LoadedSiteMapLayer {
   std::shared_ptr<const util::SiteMapImage> image;
@@ -1078,6 +1086,16 @@ PreparedFederation PrepareFederation(FederationDocument document, const ui::IfcS
     layer.neuralCapture->visible = request.visible;
     return {.document = std::move(document), .replaceGeometry = false};
   }
+  case Command::SetNeuralCaptureExclusionRegions: {
+    if (!document.workspace.site) throw std::runtime_error("Set the site frame first.");
+    auto& site = *document.workspace.site;
+    auto& layer = site.layers[SiteLayerPosition(site, request.sourceKey)];
+    if (!layer.neuralCapture) throw std::runtime_error("Choose a neural capture layer.");
+    util::ValidateSiteNeuralCaptureExclusionRegions(request.neuralCaptureExclusionRegions);
+    layer.neuralCapture->exclusionRegions = request.neuralCaptureExclusionRegions;
+    util::ValidateIfcFederationWorkspace(document.workspace);
+    return {.document = std::move(document), .replaceGeometry = false};
+  }
   case Command::SetRadianceFieldPlacement: {
     if (!document.workspace.site || !request.radiancePlacement)
       throw std::runtime_error("Choose a radiance field and enter a preview placement.");
@@ -1690,6 +1708,7 @@ struct RendererFrontend::IfcFederationSession {
     GaussianSplatPass::PreparedAsset generation;
   };
   std::unordered_map<std::string, ResidentSplats> siteSplatAssets;
+  CaptureExclusionMap neuralExclusions;
   std::vector<GaussianSplatLayerDraw> siteSplatDraws;
   std::unique_ptr<SiteGaussianTileStream> gaussianTileStream;
   std::vector<GaussianSplatLayerDraw> tiledAndStaticSplatDraws;
@@ -1768,7 +1787,8 @@ void RendererFrontend::updateSiteGaussianTileFrame(const FrameRecordParams& fram
           util::SiteNeuralCaptureHeightStatus(site->frame, layer) != util::NeuralCaptureHeightStatus::Compatible)
         continue;
       layers.push_back({layer.key, capture->second.gaussianTiles, glm::make_mat4(layer.projectFromSource.data()),
-          SitePointTo(layer.neuralCapture->sourceOrigin), layer.neuralCapture->visible});
+          SitePointTo(layer.neuralCapture->sourceOrigin), layer.neuralCapture->visible,
+          CaptureExclusionsFor(session.neuralExclusions, layer.key)});
     }
   }
   if (layers.empty() && !session.gaussianTileStream) return;
@@ -1887,7 +1907,10 @@ void RendererFrontend::appendNeuralCaptureTelemetry(nlohmann::json& json) const 
             session.fields.bindings.contains(layer.key) ||
             (tiled && session.gaussianTileStream && session.gaussianTileStream->hasCoverage(layer.key))},
         {"sourceOrigin", capture.sourceOrigin}, {"projectFromRebasedSource", layer.projectFromSource},
-        {"splatCount", 0}, {"cameraCount", capture.cameras.size()}};
+        {"splatCount", 0}, {"cameraCount", capture.cameras.size()}, {"exclusionRegions", nlohmann::json::array()}};
+    for (const auto& region : capture.exclusionRegions)
+      row["exclusionRegions"].push_back({{"boundsMinMetres", region.boundsMinMetres},
+          {"boundsMaxMetres", region.boundsMaxMetres}});
     if (!session.active.siteLayerDiagnostics[index].empty())
       row["diagnostic"] = session.active.siteLayerDiagnostics[index];
     if (const auto it = session.active.neuralCaptures.find(layer.key); it != session.active.neuralCaptures.end()) {
@@ -2314,7 +2337,25 @@ void RendererFrontend::processIfcFederationUi() {
     if (subs_.ddgiManager) subs_.ddgiManager->resetSceneHistory();
   };
 
-  const auto stageSiteSplats = [&](const FederationDocument& document) {
+  const auto stageNeuralExclusions = [&](const FederationDocument& document) {
+    CaptureExclusionMap exclusions;
+    if (!document.workspace.site) return exclusions;
+    const auto& site = *document.workspace.site;
+    for (const auto& layer : site.layers) {
+      if (!layer.neuralCapture || layer.neuralCapture->exclusionRegions.empty()) continue;
+      const auto loaded = document.neuralCaptures.find(layer.key);
+      if (loaded == document.neuralCaptures.end() ||
+          (!loaded->second.splats && !loaded->second.gaussianTiles && !loaded->second.radianceField) ||
+          util::SiteNeuralCaptureHeightStatus(site.frame, layer) != util::NeuralCaptureHeightStatus::Compatible)
+        continue;
+      exclusions.emplace(layer.key, NeuralCaptureGpuExclusionRegions::prepare(
+          svc_.allocationManager, svc_.ctx.deviceWrapper->device(), layer.neuralCapture->exclusionRegions,
+          CaptureExclusionsFor(session.neuralExclusions, layer.key)));
+    }
+    return exclusions;
+  };
+
+  const auto stageSiteSplats = [&](const FederationDocument& document, const CaptureExclusionMap& exclusions) {
     decltype(session.siteSplatAssets) assets;
     std::vector<GaussianSplatLayerDraw> draws;
     if (document.workspace.site) {
@@ -2330,14 +2371,16 @@ void RendererFrontend::processIfcFederationUi() {
         const auto old = session.siteSplatAssets.find(layer.key);
         auto generation = old != session.siteSplatAssets.end() && old->second.source == placed.splats
             ? old->second.generation : subs_.gaussianSplatPass->prepareAsset(placed.splats);
-        if (layer.neuralCapture->visible) draws.push_back({generation, placed.worldFromRebasedSource});
+        if (layer.neuralCapture->visible)
+          draws.push_back({.generation = generation, .world = placed.worldFromRebasedSource,
+              .exclusions = CaptureExclusionsFor(exclusions, layer.key)});
         assets.emplace(layer.key, IfcFederationSession::ResidentSplats{placed.splats, std::move(generation)});
       }
     }
     return std::pair(std::move(assets), std::move(draws));
   };
 
-  const auto stageRadianceFields = [&](const FederationDocument& document) {
+  const auto stageRadianceFields = [&](const FederationDocument& document, const CaptureExclusionMap& exclusions) {
     IfcFederationSession::RadianceFieldGraph fields;
     if (!document.workspace.site) return fields;
     const auto& site = *document.workspace.site;
@@ -2364,7 +2407,7 @@ void RendererFrontend::processIfcFederationUi() {
       const auto pose = fields.graph.getNode(node)->worldTransform;
       const auto world = ApplyRadiancePreviewPose(layer, pose) *
           document.neuralCaptures.at(layer.key).registeredWorldFromTraining;
-      RadianceFieldLayerDraw draw{binding->second.generation, world};
+      RadianceFieldLayerDraw draw{binding->second.generation, world, CaptureExclusionsFor(exclusions, layer.key)};
       subs_.radianceFieldPass->validatePlacement(draw);
       if (fields.graph.isNodeEffectivelyVisible(node)) fields.draws.push_back(std::move(draw));
     }
@@ -2416,8 +2459,10 @@ void RendererFrontend::processIfcFederationUi() {
         }
         const bool entering = ifcFederationWorkspaceKey().empty();
         if (entering) updateReviewRecovery(true);
-        auto [splatAssets, splatDraws] = stageSiteSplats(candidate.document);
-        auto fields = stageRadianceFields(candidate.document);
+        auto exclusions = stageNeuralExclusions(candidate.document);
+        auto [splatAssets, splatDraws] = stageSiteSplats(candidate.document, exclusions);
+        auto fields = stageRadianceFields(candidate.document, exclusions);
+        const bool exclusionsChanged = exclusions != session.neuralExclusions;
         const bool splatDrawsChanged = !std::ranges::equal(splatDraws, session.siteSplatDraws,
             [](const auto& a, const auto& b) { return a.generation == b.generation && a.world == b.world; });
         const bool fieldsChanged = !std::ranges::equal(fields.draws, session.fields.draws,
@@ -2451,11 +2496,12 @@ void RendererFrontend::processIfcFederationUi() {
         if (session.active.earthworks != candidate.document.earthworks) ++session.earthworksRevision;
         session.active = std::move(candidate.document);
         session.siteSplatAssets = std::move(splatAssets);
+        session.neuralExclusions = std::move(exclusions);
         session.siteSplatDraws = std::move(splatDraws);
         session.fields = std::move(fields);
         if (opening || (fieldsChanged && neuralCaptureCamera_)) exitNeuralCamera();
-        if ((splatDrawsChanged || fieldsChanged) && subs_.temporalManager)
-          subs_.temporalManager->reset("neural site capture placement changed");
+        if ((splatDrawsChanged || fieldsChanged || exclusionsChanged) && subs_.temporalManager)
+          subs_.temporalManager->reset("neural site capture compositing changed");
         if (opening && candidate.replaceGeometry && subs_.bimManager) resetCameraForActiveScene();
         if (entering) {
           reviewProject_.reset();
@@ -2472,6 +2518,7 @@ void RendererFrontend::processIfcFederationUi() {
         case Command::AddSiteLayer: session.diagnostic = "Registered site layer."; break;
         case Command::RegisterNeuralCapture: session.diagnostic = "Registered neural capture."; break;
         case Command::SetNeuralCaptureVisibility: session.diagnostic = "Updated neural capture visibility."; break;
+        case Command::SetNeuralCaptureExclusionRegions: session.diagnostic = "Updated capture exclusion regions."; break;
         case Command::SetRadianceFieldPlacement: session.diagnostic = "Applied radiance field preview placement."; break;
         case Command::RemoveSiteLayer: session.diagnostic = "Removed site layer reference."; break;
         case Command::ExportTerrainSamples: session.diagnostic = "Exported terrain samples."; break;
@@ -2520,6 +2567,7 @@ void RendererFrontend::processIfcFederationUi() {
           if (session.active.earthworks) ++session.earthworksRevision;
           session.active = {};
           session.siteSplatAssets.clear();
+          session.neuralExclusions.clear();
           session.siteSplatDraws.clear();
           session.fields = {};
           exitNeuralCamera();

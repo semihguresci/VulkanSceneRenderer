@@ -16,6 +16,7 @@ struct SiteGaussianTileLayer {
   glm::dmat4 projectFromRebasedSource{1.0};
   glm::dvec3 sourceOrigin{};
   bool visible{};
+  std::shared_ptr<const NeuralCaptureGpuExclusionRegions> exclusions;
 };
 
 struct SiteGaussianTileView {

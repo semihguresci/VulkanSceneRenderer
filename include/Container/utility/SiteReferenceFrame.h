@@ -131,6 +131,14 @@ struct SiteNeuralCapturePlacement {
   bool operator==(const SiteNeuralCapturePlacement&) const = default;
 };
 
+inline constexpr std::size_t kMaxSiteNeuralCaptureExclusionRegions = 8;
+
+struct SiteNeuralCaptureExclusionRegion {
+  // Axis-aligned bounds in Y-up project metres. These affect rendering only.
+  SitePoint boundsMinMetres{}, boundsMaxMetres{};
+  bool operator==(const SiteNeuralCaptureExclusionRegion&) const = default;
+};
+
 struct SiteNeuralCapture {
   NeuralCaptureRepresentation representation{NeuralCaptureRepresentation::GaussianSplats};
   NeuralCaptureSourceAxes sourceAxes{NeuralCaptureSourceAxes::YUp};
@@ -144,6 +152,7 @@ struct SiteNeuralCapture {
   std::vector<SiteNeuralCaptureCamera> cameras;
   bool visible{true};
   SiteNeuralCapturePlacement placement;
+  std::vector<SiteNeuralCaptureExclusionRegion> exclusionRegions;
   bool operator==(const SiteNeuralCapture&) const = default;
 };
 

@@ -28,11 +28,23 @@ Use **Save workspace** to keep the registered source and placement with the IFC.
   and terrain depth cap the ray before volume integration. BIM selection
   still refers to underlying BIM geometry.
 
-The raster pass integrates scene-linear radiance and writes a transparency
-node with coverage `1 − transmittance` and an opacity-weighted depth. Empty
-rays contribute zero opacity. The weighted depth orders whole field
-contributions with other transparency. Fine interleaving of overlapping
-fields, foliage and glass is tracked in [issue #619](https://github.com/semihguresci/VulkanSceneRenderer/issues/619).
+The raster pass integrates scene-linear radiance in metric ray intervals. It
+reconstructs the depths of transparent mesh and Gaussian fragments on the same
+ray and cuts the integral at those depths. Each interval contributes straight
+scene-linear RGB, opacity `1 − transmittance`, and an opacity-weighted reverse-Z
+depth inside that interval. The transparency resolve composites these entries
+with the mesh and splat fragments, so glazing can lie between parts of a field.
+Screen-space glass refraction still samples the opaque scene color buffer.
+
+A ray uses up to seven cuts. Authored transparent surfaces take priority, with
+remaining cuts available for splats. The existing per-pixel and frame-wide
+transparency budgets also limit the number of cuts and retained contributions.
+Multiple radiance fields use separate integrals, so overlapping volumes retain
+an approximate ordering relative to each other. Empty rays contribute zero
+opacity. The renderer uses single-sample transparency while a field is active.
+
+Use the [capture diagnostics and exclusion regions](neural-site-captures.md#review-capture-coverage)
+to inspect missing coverage or remove rebuilt features from a capture.
 When a render technique has no field pass, the workspace still displays the
 BIM scene and retains the field registration. Switch to a raster technique
 to display the field.

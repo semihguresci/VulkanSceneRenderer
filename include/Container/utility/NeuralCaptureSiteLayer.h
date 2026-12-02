@@ -2,6 +2,7 @@
 
 #include "Container/utility/NeuralCaptureRegistration.h"
 
+#include <span>
 #include <stop_token>
 
 namespace container::util {
@@ -20,5 +21,7 @@ void InspectSiteNeuralCaptureAssets(const SiteLayer& layer, std::stop_token stop
 [[nodiscard]] SiteMatrix BuildSiteNeuralCaptureTransform(const SiteFrame& frame, const SiteLayer& layer);
 void RebuildSiteNeuralCaptureLayer(const SiteFrame& frame, SiteLayer& layer);
 void ValidateSiteNeuralCapture(const SiteFrame& frame, const SiteLayer& layer);
+[[nodiscard]] bool IsValidSiteNeuralCaptureExclusionRegion(const SiteNeuralCaptureExclusionRegion& region);
+void ValidateSiteNeuralCaptureExclusionRegions(std::span<const SiteNeuralCaptureExclusionRegion> regions);
 
 } // namespace container::util

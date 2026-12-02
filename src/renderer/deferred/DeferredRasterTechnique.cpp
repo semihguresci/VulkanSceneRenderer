@@ -1441,6 +1441,15 @@ TechniqueDebugModel DeferredRasterTechnique::debugModel() const {
        .label = "Revealage",
        .value =
            static_cast<uint32_t>(container::ui::GBufferViewMode::Revealage)},
+      {.id = "capture-coverage",
+       .label = "Capture Coverage",
+       .value = static_cast<uint32_t>(container::ui::GBufferViewMode::CaptureCoverage)},
+      {.id = "capture-overlap",
+       .label = "Capture Overlap",
+       .value = static_cast<uint32_t>(container::ui::GBufferViewMode::CaptureOverlap)},
+      {.id = "capture-occlusion",
+       .label = "Capture Occlusion",
+       .value = static_cast<uint32_t>(container::ui::GBufferViewMode::CaptureOcclusion)},
       {.id = "overview",
        .label = "Overview",
        .value =

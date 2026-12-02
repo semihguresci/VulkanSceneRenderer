@@ -26,6 +26,59 @@ Registration manifests can be up to 2 MiB. A workspace can store up to
 8 MiB of combined registration and calibration metadata. The Gaussian site
 captures share a 512 MiB GPU asset budget.
 
+## Review capture coverage
+
+In a Forward or Deferred raster viewport, open **Diagnostics** and use
+**Capture Coverage** to inspect visible reconstruction opacity in grayscale.
+Black includes gaps and areas hidden by opaque scene geometry. Toggle the
+capture or the design layer to tell those cases apart. **Capture Overlap**
+shows capture opacity in cyan and visible transparent mesh opacity in red.
+Mixed colors indicate that both contributed to the same pixel. **Capture
+Occlusion** shows capture opacity behind opaque scene geometry in amber and
+exposed capture opacity in cyan. Hide other scene layers to inspect how a
+specific proposal covers the scan.
+
+These views report rendered opacity. The capture formats supply density or
+splat opacity as a coverage signal. Use the registration controls and
+independent check residuals to evaluate positional confidence. In a region
+expected to contain surveyed surfaces, inspect low coverage from more than
+one view before interpreting it as a scan hole.
+
+Expand **Capture exclusion regions** on a registered capture to remove the
+captured copy of a wall, terrain feature, or other replaced object. Add a box,
+enter its minimum and maximum corners in project XYZ metres, and choose
+**Apply exclusion regions**. Boxes stay in the project frame when you adjust
+the capture's preview placement. The workspace stores up to eight boxes per
+capture. The global section plane and scene clip box also clip the capture.
+Selection and engineering measurements use their IFC or survey sources.
+
+Registered Gaussian splats and transparent IFC/glTF geometry share a reverse-Z
+depth order along each view ray. A splat uses the same billboard depth for
+opaque-depth testing, transparency sorting, and clipping in project metres.
+The gather decodes sRGB capture color to scene-linear RGB when the capture
+uses that encoding. Splat opacity comes from the projected Gaussian footprint.
+The resolve composites the capture and mesh colors with their opacity.
+
+For a matching interactive view and still, select the same calibrated camera
+and use the Forward or Deferred viewport capture at the desired resolution.
+The saved alignment, layer visibility, and exclusion boxes apply to both. See
+[radiance field composition](neural-radiance-fields.md) for depth and
+transparency limits. Path tracing and Vulkan ray tracing retain the BIM scene
+and the saved registration for later use in a raster view.
+
+Run the [native replay](../tests/validation/bim_neural_compositing_windows_runtime_regression.py)
+from a Visual Studio developer shell with a Ninja Release build to reproduce
+the indoor doorway and outdoor glass and foliage scenes.
+
+```powershell
+python tests/validation/bim_neural_compositing_windows_runtime_regression.py --build-dir build/release --output-dir build/neural-compositing-replay
+```
+
+The replay records linear EXRs, viewport PNGs, and analytic masks and metric
+depths for three camera positions per scene. It also checks the fixed camera
+at twice the preview resolution, the saved region box, and the IFC selection
+and measurement before and after the edit.
+
 ## Registration JSON
 
 The following example uses three fit controls and an independent check.

@@ -74,6 +74,9 @@ deferredLightingDisplayMode(container::ui::GBufferViewMode mode) {
   case container::ui::GBufferViewMode::Overview:
     return DeferredLightingDisplayMode::Lit;
   case container::ui::GBufferViewMode::Transparency:
+  case container::ui::GBufferViewMode::CaptureCoverage:
+  case container::ui::GBufferViewMode::CaptureOverlap:
+  case container::ui::GBufferViewMode::CaptureOcclusion:
     return DeferredLightingDisplayMode::Transparency;
   case container::ui::GBufferViewMode::Revealage:
     return DeferredLightingDisplayMode::Revealage;

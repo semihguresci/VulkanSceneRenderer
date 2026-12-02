@@ -657,6 +657,15 @@ displayModeFromName(std::string_view value) {
   if (mode == "revealage") {
     return container::ui::GBufferViewMode::Revealage;
   }
+  if (mode == "capture-coverage") {
+    return container::ui::GBufferViewMode::CaptureCoverage;
+  }
+  if (mode == "capture-overlap") {
+    return container::ui::GBufferViewMode::CaptureOverlap;
+  }
+  if (mode == "capture-occlusion") {
+    return container::ui::GBufferViewMode::CaptureOcclusion;
+  }
   if (mode == "overview") {
     return container::ui::GBufferViewMode::Overview;
   }

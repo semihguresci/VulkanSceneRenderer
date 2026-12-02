@@ -427,15 +427,70 @@ float3 TileLightHeatViewColor(uint2 pixelCoord, uint width, uint height,
     return onTileBorder ? lerp(result, float3(0.3, 0.3, 0.3), 0.5) : result;
 }
 
+// Matches GBufferViewMode in GuiManager.h.
+static const uint kCaptureCoverageMode = 15u;
+static const uint kCaptureOverlapMode = 16u;
+static const uint kCaptureOcclusionMode = 17u;
+
+float2 OitCaptureCoverage(uint head, uint sampleFlags)
+{
+    const OitSortedNodes selected = SelectNearestOitNodes(head, uOit.nodeCapacity, false, sampleFlags);
+    float transmittance = 1.0;
+    float2 coverage = 0.0.xx; // Capture, authored transparent mesh.
+    [loop] for (uint i = 0u; i < selected.count; ++i)
+    {
+        const TransparentNode node = transparentNodes[selected.indices[i]];
+        const float alpha = saturate(FiniteOr(node.color.a, 0.0));
+        const float visible = transmittance * alpha;
+        if ((node.flags & (OIT_NODE_NEURAL_GAUSSIAN | OIT_NODE_NEURAL_RADIANCE_FIELD)) != 0u)
+            coverage.x += visible;
+        if ((node.flags & OIT_NODE_MESH_TRANSPARENCY) != 0u)
+            coverage.y += visible;
+        transmittance *= 1.0 - alpha;
+    }
+    return saturate(coverage);
+}
+
+float3 OitCaptureOcclusion(uint head, float opaqueDepth)
+{
+    // The occlusion view uses the resolved opaque depth and a scalar list.
+    // Treat front and hidden capture support independently of one another.
+    // Order-independent revealage can use all allocated nodes on either side,
+    // including distant coverage beyond the beauty resolve's 64-layer limit.
+    const bool hasOpaqueDepth = ValidSceneDepth(opaqueDepth);
+    float exposed = 1.0;
+    float hidden = 1.0;
+    uint current = head;
+    [loop] for (uint visited = 0u; current < uOit.nodeCapacity && visited < uOit.nodeCapacity; ++visited)
+    {
+        const TransparentNode node = transparentNodes[current];
+        current = node.next;
+        if ((node.flags & (OIT_NODE_NEURAL_GAUSSIAN | OIT_NODE_NEURAL_RADIANCE_FIELD)) == 0u)
+            continue;
+        const float revealage = 1.0 - saturate(FiniteOr(node.color.a, 0.0));
+        if (hasOpaqueDepth && node.depth < opaqueDepth)
+            hidden *= revealage;
+        else
+            exposed *= revealage;
+        if (exposed <= 1.0e-4 && hidden <= 1.0e-4)
+            break;
+    }
+    return saturate((1.0 - exposed) * float3(0.0, 1.0, 1.0) +
+                    (1.0 - hidden) * float3(1.0, 0.5, 0.0));
+}
+
 float3 OitDiagnosticColor(uint mode, float2 uv)
 {
     uint samples = pc.oitSampleCount;
     if (samples == 0u)
         return 0.0.xxx;
 
-    uint head = LoadOitHead(OitPixelFromUV(uv));
+    const uint2 pixel = OitPixelFromUV(uv);
+    uint head = LoadOitHead(pixel);
     if (head == INVALID_NODE_INDEX)
-        return mode == 6u ? 0.0.xxx : 1.0.xxx;
+        return mode == 7u ? 1.0.xxx : 0.0.xxx;
+    if (mode == kCaptureOcclusionMode)
+        return OitCaptureOcclusion(head, gDepthTexture.Load(int3(pixel, 0)));
 
     // Revealage and premultiplied color are linear across sample coverage.
     // Each uncovered sample contributes full revealage and zero color.
@@ -443,8 +498,16 @@ float3 OitDiagnosticColor(uint mode, float2 uv)
     [loop] for (uint sampleIndex = 0u; sampleIndex < samples; ++sampleIndex)
     {
         uint sampleFlags = samples == 1u ? 0u : OitSampleFlags(sampleIndex);
-        OitResolveResult oit = ResolveOitList(head, 0.0.xxx, false, sampleFlags);
-        resolved += mode == 6u ? oit.transparentColor : oit.revealage.xxx;
+        if (mode == kCaptureCoverageMode || mode == kCaptureOverlapMode)
+        {
+            const float2 coverage = OitCaptureCoverage(head, sampleFlags);
+            resolved += mode == kCaptureCoverageMode ? coverage.x.xxx : coverage.yxx;
+        }
+        else
+        {
+            const OitResolveResult oit = ResolveOitList(head, 0.0.xxx, false, sampleFlags);
+            resolved += mode == 6u ? oit.transparentColor : oit.revealage.xxx;
+        }
     }
     return resolved / float(samples);
 }
@@ -484,7 +547,8 @@ float3 DebugTextureViewColor(uint mode, float2 uv, uint2 pixelCoord,
                 0.0.xxx);
         return ToSwapchainLinear(ToneMapACES(emissive * 2.0));
     }
-    if (mode == 6u || mode == 7u)
+    if (mode == 6u || mode == 7u ||
+        mode == kCaptureCoverageMode || mode == kCaptureOverlapMode || mode == kCaptureOcclusionMode)
     {
         return OitDiagnosticColor(mode, uv);
     }
@@ -613,7 +677,8 @@ float4 DisplayLinearColor(VSOutput input)
 
     if ((outputMode >= 1u && outputMode <= 7u) ||
         outputMode == 11u || outputMode == 12u ||
-        outputMode == 13u || outputMode == 14u)
+        outputMode == 13u || outputMode == 14u ||
+        outputMode == kCaptureCoverageMode || outputMode == kCaptureOverlapMode || outputMode == kCaptureOcclusionMode)
     {
         return float4(DebugTextureViewColor(outputMode, screenUV, pixelCoord,
                                             width, height, resolvedExposure),
