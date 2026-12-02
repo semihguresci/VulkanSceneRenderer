@@ -73,6 +73,7 @@ constexpr std::array<std::string_view, kRenderPassIdCount> kRenderPassNames = {
     "VolumetricFogPrepare",
     "SceneRefractionSnapshot",
     "GaussianSplats",
+    "RadianceFields",
 };
 
 static_assert(kRenderPassNames.size() == kRenderPassIdCount);
@@ -242,6 +243,7 @@ constexpr std::array kOpenVdbVolumeOptionalScheduleDependencies{
     RenderPassId::SceneRefractionSnapshot,
     RenderPassId::BimReflectionDisplayOverlays,
     RenderPassId::GaussianSplats,
+    RenderPassId::RadianceFields,
     RenderPassId::VolumetricFogPrepare,
 };
 constexpr std::array kTransformGizmosScheduleDependencies{
@@ -709,6 +711,7 @@ bool isProtectedRenderPass(RenderPassId id) {
   case RenderPassId::BimReflectionDisplayOverlays:
   case RenderPassId::SceneRefractionSnapshot:
   case RenderPassId::GaussianSplats:
+  case RenderPassId::RadianceFields:
   case RenderPassId::PbrAuxiliary:
   case RenderPassId::OitClear:
   case RenderPassId::TransparentPick:
@@ -732,6 +735,7 @@ std::span<const RenderPassId> renderPassDependencies(RenderPassId id) {
     case RenderPassId::SceneRefractionSnapshot:
       return kPostOpaqueDependencies;
     case RenderPassId::GaussianSplats:
+    case RenderPassId::RadianceFields:
       return kGaussianSplatDependencies;
     case RenderPassId::HiZGenerate:
       return kHiZDependencies;
@@ -1649,6 +1653,8 @@ uint64_t RenderGraph::computePreparedFrameSignature(
   mix(params.runtime.sceneRefraction.colorSnapshot != VK_NULL_HANDLE);
   mix(params.gaussianSplats.hasDraws());
   mixPointer(params.services.gaussianSplatPass);
+  mix(params.radianceFields.hasDraws());
+  mixPointer(params.services.radianceFieldPass);
   mix(params.scene.objectDataRevision);
   mix(params.bim.scene.objectDataRevision);
   mix(params.draws.sourceRevision);

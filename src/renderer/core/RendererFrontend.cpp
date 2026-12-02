@@ -124,6 +124,7 @@
 #include "Container/renderer/scene/PbrAuxiliaryPass.h"
 #include "Container/renderer/effects/ScreenReflectionPass.h"
 #include "Container/renderer/effects/GaussianSplatPass.h"
+#include "Container/renderer/effects/RadianceFieldPass.h"
 #include "Container/renderer/effects/VolumetricFogPass.h"
 #include "Container/renderer/shadow/ShadowPipelineBridge.h"
 #include "Container/renderer/shadow/ShadowResourceBridge.h"
@@ -8655,6 +8656,7 @@ void RendererFrontend::shutdown() {
   subs_.temporalManager.reset();
   subs_.screenReflectionPass.reset();
   subs_.gaussianSplatPass.reset();
+  subs_.radianceFieldPass.reset();
   subs_.volumetricFogPass.reset();
   subs_.gltfDeformationPass.reset();
   subs_.gpuHierarchyPass.reset();
@@ -8736,6 +8738,7 @@ void RendererFrontend::createGraphicsPipelines() {
                                                    : container::util::executableDirectory();
   resources_.builtPipelines = buildGraphicsPipelines(shaderDirectory, resources_.renderPasses.postProcess);
   createGaussianSplatPipelines(shaderDirectory);
+  createRadianceFieldPipelines(shaderDirectory);
   ++presentationPipelineGeneration_;
 }
 
@@ -8822,6 +8825,8 @@ void RendererFrontend::updateSwapchainRendering(VkFormat previousFormat) {
 void RendererFrontend::destroyGraphicsPipelines() {
   if (subs_.gaussianSplatPass)
     subs_.gaussianSplatPass->releasePipelines();
+  if (subs_.radianceFieldPass)
+    subs_.radianceFieldPass->releasePipelines();
   if (subs_.pipelineBuilder)
     subs_.pipelineBuilder->destroy(resources_.builtPipelines);
 }
@@ -8894,6 +8899,7 @@ void RendererFrontend::processShaderReload(bool request, bool wait) {
     }
     try {
       createGaussianSplatPipelines(compiled->directory);
+      createRadianceFieldPipelines(compiled->directory);
     } catch (...) {
       subs_.pipelineBuilder->destroy(candidate);
       throw;
@@ -9497,7 +9503,7 @@ void RendererFrontend::refreshCameraData() {
   // UI actions, viewpoint snapshots and the active ECS camera need the CPU
   // view immediately. The image fence owns publication to the GPU buffer.
   subs_.cameraController->updateCameraBuffer(buffers_.cameraData, {});
-  if (sensorCameraCapture_.camera || cameraPlacementViewActive()) {
+  if (sensorCameraCapture_.camera || cameraPlacementViewActive() || neuralCaptureCamera_) {
     const auto& camera = *renderCameraOverride();
     buffers_.cameraData = camera.data;
     if (subs_.sceneController)
@@ -13654,6 +13660,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
         .availability = frameResources.frame(imageIndex)->sceneRefractionAvailability.buffer};
   }
   prepareGaussianSplatFrame(p);
+  prepareRadianceFieldFrame(p);
   return p;
 }
 
@@ -13832,6 +13839,7 @@ SceneProviderSyncInput RendererFrontend::buildSceneProviderSyncInput(const MeshS
     if (bounds.valid) syncInput.mesh.bounds = {bounds.min, bounds.max, true};
   }
   syncInput.gaussianSplats = gaussianSplatProviderInput();
+  syncInput.radianceField = radianceFieldProviderInput();
   return syncInput;
 }
 

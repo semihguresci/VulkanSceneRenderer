@@ -501,7 +501,7 @@ forwardRasterDepthPrepassReadiness(const FrameRecordParams &p) {
   const bool bimOpaqueDraws = hasBimOpaqueDrawCommands(p.bim);
   const bool transparentDraws = hasTransparentDrawCommands(p);
   if (!sceneOpaqueDraws && !bimOpaqueDraws && !transparentDraws &&
-      !p.gaussianSplats.hasDraws() &&
+      !p.gaussianSplats.hasDraws() && !p.radianceFields.hasDraws() &&
       !hasForwardRasterNativePrimitiveDraws(p) &&
       !hasForwardRasterSkyInputs(p) && !referenceOverlaysNeedDepth(p)) {
     return renderPassNotNeeded();
@@ -749,7 +749,7 @@ void recordForwardRasterLocalShadowPass(VkCommandBuffer cmd,
 forwardRasterDepthReadOnlyReadiness(const FrameRecordParams &p) {
   if (!hasOpaqueDrawCommands(p.draws) && !hasBimOpaqueDrawCommands(p.bim) &&
       !hasTransparentDrawCommands(p) &&
-      !p.gaussianSplats.hasDraws() &&
+      !p.gaussianSplats.hasDraws() && !p.radianceFields.hasDraws() &&
       !hasForwardRasterNativePrimitiveDraws(p) &&
       !hasForwardRasterSkyInputs(p) && !referenceOverlaysNeedDepth(p)) {
     return renderPassNotNeeded();
@@ -789,7 +789,7 @@ forwardRasterPostProcessDescriptorSets(const FrameRecordParams &p) {
 [[nodiscard]] bool forwardRasterHasTransparentWork(const FrameRecordParams &p) {
   return rasterFrameAllowsOit(p) &&
          (hasTransparentDrawCommands(p) || hasBimTransparentGeometry(p) || hasBimNativeOitDrawCommands(p) ||
-          p.gaussianSplats.hasDraws() ||
+          p.gaussianSplats.hasDraws() || p.radianceFields.hasDraws() ||
           ((hasMultisampleBimOverlayDraws(p) || hasMultisampleRasterWireframeOverlayDraws(p) ||
             hasMultisampleRasterEditorDiagnosticDraws(p)) &&
            usesMultisampleOit(p)));
@@ -1546,6 +1546,7 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
       {RenderResourceId::SceneColor, RenderResourceId::SceneDepth},
       {RenderResourceId::OitStorage}, {RenderResourceId::SceneColor, RenderResourceId::OitStorage});
   registerGaussianSplatPass(temporalGraph);
+  registerRadianceFieldPass(temporalGraph);
   registerVolumetricFogPreparePass(temporalGraph, RenderPassId::Lighting, context.deferredRaster);
   graph.addPass(RenderPassId::OpenVdbVolume,
                 [sharedContext = context.deferredRaster](VkCommandBuffer cmd, const FrameRecordParams& p) {
@@ -1590,7 +1591,7 @@ void ForwardRasterTechnique::buildFrameGraph(RenderSystemContext &context) {
   if (context.deferredRaster != nullptr) {
     graph.addPass(RenderPassId::OitResolve,
                   {RenderPassId::VolumetricFog, RenderPassId::TemporalResolve,
-                   RenderPassId::TransformGizmos},
+                   RenderPassId::TransformGizmos, RenderPassId::RadianceFields},
                   [sharedContext = context.deferredRaster](
                       VkCommandBuffer cmd, const FrameRecordParams &p) {
                     if (!recordForwardRasterOitResolvePreparation(cmd, p, *sharedContext) ||

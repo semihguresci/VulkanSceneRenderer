@@ -372,6 +372,64 @@ TEST_F(IfcFederationWorkspaceTests, BoundsVersionSevenCaptureMetadataAndKeepsLeg
   EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
 }
 
+TEST_F(IfcFederationWorkspaceTests, PreservesSurveyEvidenceWithVersionEightRadiancePreviewPlacement) {
+  const auto source = current_ / "models" / "entrance.vsrnerf";
+  writeFileAtomically(source, "radiance field revision witness");
+  const SiteFrame frame{.horizontalReference = "EPSG:25832", .verticalReference = "DHHN2016",
+      .originMetres = {512345, 5789012, 72}, .projectXAngleDegrees = 21.5};
+  SiteLayer layer{.key = "entrance", .name = "Entrance radiance field", .kind = SiteLayerKind::NeuralCapture,
+      .path = source, .fingerprint = FingerprintFileContent(source), .horizontalReference = frame.horizontalReference,
+      .verticalReference = frame.verticalReference,
+      .neuralCapture = SiteNeuralCapture{.representation = NeuralCaptureRepresentation::NeRF,
+          .sourceUnits = "reconstructionUnits", .sourceOrigin = {100, 200, 300},
+          .surveyTransform = SiteNeuralCaptureSurveyTransform{{512347, 5789016, 73}, kIdentity},
+          .controls = {{{101, 200, 300}, {512348, 5789016, 73.1}, true}},
+          .provenance = {.captureId = "entrance-survey", .method = "radiance-field bake"}}};
+  RebuildSiteNeuralCaptureLayer(frame, layer);
+  auto captured = workspace();
+  captured.site = SiteWorkspace{.frame = frame, .layers = {layer}};
+  SaveIfcFederationWorkspace(manifest_, captured);
+  EXPECT_NE(ReadText(manifest_).find("\"version\":7"), std::string::npos);
+  EXPECT_EQ(LoadIfcFederationWorkspace(manifest_), captured);
+
+  const SiteNeuralCapturePlacement placement{.translationMetres = {1.25, -0.5, 2.0},
+      .rotationDegrees = {5.0, -15.0, 2.5}, .scale = 0.8};
+  captured.site->layers.front().neuralCapture->placement = placement;
+  SaveIfcFederationWorkspace(manifest_, captured);
+  const auto bytes = ReadText(manifest_);
+  constexpr std::string_view version = "\"version\":8";
+  const auto versionOffset = bytes.rfind(version);
+  ASSERT_NE(versionOffset, std::string::npos);
+  auto reopened = LoadIfcFederationWorkspace(manifest_);
+  EXPECT_EQ(reopened, captured);
+  ASSERT_TRUE(reopened.site && reopened.site->layers.front().neuralCapture);
+  auto& reopenedLayer = reopened.site->layers.front();
+  EXPECT_EQ(reopenedLayer.neuralCapture->placement, placement);
+  const auto originalFit = EvaluateSiteNeuralCapture(frame, layer);
+  const auto reopenedFit = EvaluateSiteNeuralCapture(frame, reopenedLayer);
+  EXPECT_EQ(reopenedFit.transform, originalFit.transform);
+  ASSERT_EQ(reopenedFit.residuals.size(), 1u);
+  EXPECT_EQ(reopenedFit.residuals.front().verticalMetres, originalFit.residuals.front().verticalMetres);
+  reopenedLayer.neuralCapture->placement = {};
+  EXPECT_EQ(reopenedLayer, layer);
+
+  auto invalid = captured;
+  for (const double scale : {0.0, -1.0}) {
+    invalid.site->layers.front().neuralCapture->placement.scale = scale;
+    EXPECT_THROW(ValidateIfcFederationWorkspace(invalid), std::invalid_argument);
+  }
+  invalid = captured;
+  invalid.site->layers.front().path.replace_extension(".ply");
+  invalid.site->layers.front().neuralCapture->representation = NeuralCaptureRepresentation::GaussianSplats;
+  EXPECT_THROW(ValidateIfcFederationWorkspace(invalid), std::invalid_argument);
+
+  auto downgraded = bytes;
+  downgraded[versionOffset + version.size() - 1] = '7';
+  const auto downgradedPath = manifest_.parent_path() / "wrong-version.vsrfederation";
+  writeFileAtomically(downgradedPath, downgraded);
+  EXPECT_THROW((void)LoadIfcFederationWorkspace(downgradedPath), std::invalid_argument);
+}
+
 TEST_F(IfcFederationWorkspaceTests, ReopensTerrainCropWithIndependentElevationUnits) {
   auto captured = workspace();
   const auto rasterFile = current_ / "models" / "ground.tif";

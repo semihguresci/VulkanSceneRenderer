@@ -25,6 +25,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -835,7 +836,8 @@ enum class IfcSourcesCommand {
   LocateSurveySample, UndoSurvey, RedoSurvey, RemoveSurvey,
   AnalyzeSurveyDeviation, SetSurveyDeviationDisplay, ExportSurveyDeviation, ExportSiteSectionObservations,
   AnalyzeEarthworks, CancelEarthworks, ExportEarthworks,
-  RegisterNeuralCapture, SetNeuralCaptureVisibility, FrameNeuralCapture
+  RegisterNeuralCapture, SetNeuralCaptureVisibility, FrameNeuralCapture,
+  SetRadianceFieldPlacement, PreviewNeuralCamera, ExitNeuralCamera
 };
 
 enum class SurveyDeviationDisplay { Original, Tolerance, Coverage };
@@ -888,6 +890,7 @@ struct IfcSourcesRequest {
   bool sectionSurveyMatchedOnly{};
   std::optional<IfcEarthworksRequest> earthworks;
   uint64_t earthworksRevision{};
+  std::optional<util::SiteNeuralCapturePlacement> radiancePlacement;
 };
 
 struct IfcSourcesUiRow {
@@ -999,6 +1002,7 @@ struct IfcNeuralCaptureUi {
   std::string key;
   std::shared_ptr<const util::NeuralCaptureFit> fit;
   bool canFrame{};
+  bool radianceField{};
 };
 
 struct IfcSourcesUiState {
@@ -1013,6 +1017,7 @@ struct IfcSourcesUiState {
   std::vector<std::optional<util::SiteResidual>> siteCheckResiduals;
   std::vector<std::string> siteLayerDiagnostics;
   std::vector<IfcNeuralCaptureUi> neuralCaptures;
+  std::string neuralCameraLayer, neuralCameraName, neuralRenderDiagnostic;
   std::vector<IfcTerrainLayerUiState> terrainLayers;
   std::optional<IfcTerrainPickUiState> terrainPick;
   std::shared_ptr<const IfcSiteSectionProfileUi> siteSectionProfile;
@@ -2855,6 +2860,7 @@ private:
   util::SiteLayer ifcSiteLayerDraft_;
   std::string ifcSiteLayerPath_;
   std::string ifcNeuralCapturePath_, ifcNeuralCapturePickerError_;
+  std::unordered_map<std::string, util::SiteNeuralCapturePlacement> ifcRadiancePlacementDrafts_;
   std::string ifcSiteCheckLayerKey_;
   util::SiteCheckPoint ifcSiteCheckDraft_;
   bool ifcSiteCheckUsePick_{};

@@ -212,6 +212,15 @@ void ValidateMetadata(const SiteFrame& frame, const SiteLayer& layer) {
   if (!SafeText(capture.sourceUnits, 128) || !std::ranges::all_of(capture.sourceOrigin,
       [](double coordinate) { return std::isfinite(coordinate); }))
     Invalid("a capture requires native units and a finite canonical source origin");
+  const auto& placement = capture.placement;
+  const auto finite = [](double value) { return std::isfinite(value); };
+  if (!std::ranges::all_of(placement.translationMetres, finite) ||
+      !std::ranges::all_of(placement.rotationDegrees, finite) ||
+      !std::isfinite(placement.scale) || placement.scale <= 0.0)
+    Invalid("preview placement requires finite axes and a positive uniform scale");
+  if (capture.representation != NeuralCaptureRepresentation::NeRF &&
+      placement != SiteNeuralCapturePlacement{})
+    Invalid("editable preview placement requires a radiance field");
 
   const auto& provenance = capture.provenance;
   if (!SafeText(provenance.captureId, 512) || !SafeText(provenance.method, 512) ||
@@ -266,17 +275,22 @@ Json WriteSiteNeuralCapture(const SiteNeuralCapture& capture) {
         {"fx", camera.fx}, {"fy", camera.fy}, {"cx", camera.cx}, {"cy", camera.cy},
         {"distortion", camera.distortion ? Json(*camera.distortion) : Json(nullptr)}});
   const auto& provenance = capture.provenance;
-  return {{"representation", kRepresentations.at(static_cast<size_t>(capture.representation))},
+  Json result{{"representation", kRepresentations.at(static_cast<size_t>(capture.representation))},
       {"sourceAxes", kSourceAxes.at(static_cast<size_t>(capture.sourceAxes))}, {"sourceUnits", capture.sourceUnits},
       {"sourceOrigin", capture.sourceOrigin}, {"surveyTransform", std::move(transform)},
       {"controls", std::move(controls)}, {"provenance", {{"captureId", provenance.captureId},
           {"method", provenance.method}, {"capturedAt", provenance.capturedAt}, {"producer", provenance.producer},
           {"notes", provenance.notes}}}, {"dependencies", std::move(dependencies)}, {"cameras", std::move(cameras)},
       {"visible", capture.visible}};
+  if (capture.placement != SiteNeuralCapturePlacement{})
+    result["placement"] = {{"translationMetres", capture.placement.translationMetres},
+        {"rotationDegrees", capture.placement.rotationDegrees}, {"scale", capture.placement.scale}};
+  return result;
 }
 
-SiteNeuralCapture ReadSiteNeuralCapture(const Json& value, bool workspace) {
-  if (workspace) Fields(value, 10);
+SiteNeuralCapture ReadSiteNeuralCapture(const Json& value, bool workspace, bool allowPlacement) {
+  const bool hasPlacement = workspace && allowPlacement && value.contains("placement");
+  if (workspace) Fields(value, hasPlacement ? 11 : 10);
   SiteNeuralCapture capture{.representation = ReadEnum<NeuralCaptureRepresentation>(value.at("representation"),
       kRepresentations), .sourceAxes = ReadEnum<NeuralCaptureSourceAxes>(value.at("sourceAxes"), kSourceAxes),
       .sourceUnits = value.at("sourceUnits").get<std::string>(), .sourceOrigin = ReadNumbers<3>(value.at("sourceOrigin"))};
@@ -317,6 +331,12 @@ SiteNeuralCapture ReadSiteNeuralCapture(const Json& value, bool workspace) {
         .distortion = distortion.is_null() ? std::nullopt : std::optional{ReadNumbers<5>(distortion)}});
   }
   if (workspace) capture.visible = value.at("visible").get<bool>();
+  if (hasPlacement) {
+    const auto& placement = value.at("placement");
+    Fields(placement, 3);
+    capture.placement = {ReadNumbers<3>(placement.at("translationMetres")),
+        ReadNumbers<3>(placement.at("rotationDegrees")), ReadNumber(placement.at("scale"))};
+  }
   return capture;
 }
 

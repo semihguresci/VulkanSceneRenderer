@@ -32,6 +32,7 @@ constexpr uint32_t kSectionVersion = 4;
 constexpr uint32_t kMapVersion = 5;
 constexpr uint32_t kGeologyVersion = 6;
 constexpr uint32_t kNeuralCaptureVersion = 7;
+constexpr uint32_t kRadianceFieldPlacementVersion = 8;
 constexpr size_t kMaxLegacyWorkspaceBytes = 2 * 1024 * 1024;
 constexpr size_t kMaxNeuralWorkspaceBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxNeuralMetadataBytes = 8 * 1024 * 1024;
@@ -417,7 +418,8 @@ template <size_t Count>
     if (includeMap && !entry.at("map").is_null())
       layer.map = ReadMapLayer(entry.at("map"), edition);
     if (includeNeuralCapture && !entry.at("neuralCapture").is_null())
-      layer.neuralCapture = detail::ReadSiteNeuralCapture(entry.at("neuralCapture"), true);
+      layer.neuralCapture = detail::ReadSiteNeuralCapture(entry.at("neuralCapture"), true,
+          edition >= kRadianceFieldPlacementVersion);
     site.layers.push_back(std::move(layer));
   }
   site.checks.reserve(checks.size());
@@ -567,7 +569,7 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
         !version.is_number_unsigned())
       Invalid("unsupported format or version");
     const auto edition = version.get<uint64_t>();
-    if (edition < kFederationVersion || edition > kNeuralCaptureVersion)
+    if (edition < kFederationVersion || edition > kRadianceFieldPlacementVersion)
       Invalid("unsupported format or version");
     if (edition < kNeuralCaptureVersion && byteSize > kMaxLegacyWorkspaceBytes)
       Invalid("the workspace file exceeds the 2 MiB limit");
@@ -611,10 +613,15 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
        }));
   const bool includeNeuralCapture = workspace.site && std::ranges::any_of(workspace.site->layers,
       [](const auto& layer) { return layer.kind == SiteLayerKind::NeuralCapture; });
+  const bool includeRadiancePlacement = includeNeuralCapture && std::ranges::any_of(workspace.site->layers,
+      [](const auto& layer) {
+        return layer.neuralCapture && layer.neuralCapture->placement != SiteNeuralCapturePlacement{};
+      });
   auto sources = Json::array();
   for (const auto& source : workspace.sources)
     sources.push_back(WriteSource(source, file.parent_path(), includeSiteReferences));
-  const auto version = includeNeuralCapture ? kNeuralCaptureVersion : includeGeology ? kGeologyVersion : includeMap ? kMapVersion :
+  const auto version = includeRadiancePlacement ? kRadianceFieldPlacementVersion :
+      includeNeuralCapture ? kNeuralCaptureVersion : includeGeology ? kGeologyVersion : includeMap ? kMapVersion :
       workspace.site && workspace.site->section ? kSectionVersion :
       includeTerrain ? kTerrainVersion : includeSiteReferences ? kSiteVersion : kFederationVersion;
   Json root{{"format", kFormat}, {"version", version},

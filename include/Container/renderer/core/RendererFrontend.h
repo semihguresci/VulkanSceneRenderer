@@ -170,6 +170,7 @@ struct FrameRecordParams;
 enum class FrameBimFloorPlanRecording;
 class FrameResourceManager;
 class GaussianSplatPass;
+class RadianceFieldPass;
 struct GaussianSplatLayerDraw;
 class GraphicsPipelineBuilder;
 class ShaderReloadCandidate;
@@ -194,6 +195,7 @@ class SceneProviderSynchronizer;
 struct SceneProviderSyncInput;
 struct MeshSceneProviderSyncInput;
 struct GaussianSplatSceneProviderSyncInput;
+struct RadianceFieldSceneProviderSyncInput;
 class ShadowCullManager;
 class ShadowManager;
 class GltfDeformationPass;
@@ -497,6 +499,7 @@ private:
     std::unique_ptr<PbrAuxiliaryPass> pbrAuxiliaryPass;
     std::unique_ptr<ScreenReflectionPass> screenReflectionPass;
     std::unique_ptr<GaussianSplatPass> gaussianSplatPass;
+    std::unique_ptr<RadianceFieldPass> radianceFieldPass;
     std::unique_ptr<VolumetricFogPass> volumetricFogPass;
     std::unique_ptr<CameraController> cameraController;
     std::unique_ptr<LightingManager> lightingManager;
@@ -636,6 +639,7 @@ private:
   uint64_t gltfAnimationGraphIdentity_{};
   std::optional<size_t> gltfAnimationCameraNode_{};
   std::optional<container::geometry::gltf::AnimatedCameraState> gltfAnimationCamera_{};
+  std::optional<container::geometry::gltf::AnimatedCameraState> neuralCaptureCamera_;
   bool gltfCameraChoicesDirty_{};
   bool sceneEditPublicationPending_{false};
   uint64_t materialVariantGraphIdentity_{};
@@ -1410,6 +1414,13 @@ private:
   [[nodiscard]] std::span<const GaussianSplatLayerDraw> siteGaussianSplatDraws() const;
   [[nodiscard]] scene::SceneProviderBounds visibleNeuralCaptureBounds() const;
   void appendNeuralCaptureTelemetry(nlohmann::json& json) const;
+  void ensureRadianceFieldPass();
+  void createRadianceFieldPipelines(const std::filesystem::path& shaderDirectory);
+  void prepareRadianceFieldFrame(FrameRecordParams& frame);
+  [[nodiscard]] RadianceFieldSceneProviderSyncInput radianceFieldProviderInput() const;
+  [[nodiscard]] static geometry::gltf::AnimatedCameraState calibratedRenderCamera(
+      const robotics::SensorCameraSettings& settings, const glm::dmat4& worldFromCamera,
+      double metresPerRendererUnit = 1.0);
   void clearIfcTerrainPick();
   bool selectIfcTerrainAtCursor(uint32_t objectIndex, const container::gpu::CameraData& camera,
       VkExtent2D extent, double x, double y, const container::gpu::SceneClipState& boxClip,

@@ -58,6 +58,9 @@ bool usesMultisampleOit(const FrameRecordParams& frame) {
   if (frame.gaussianSplats.hasDraws() && frame.services.gaussianSplatPass &&
       !frame.services.gaussianSplatPass->supportsMultisampleGather())
     return false;
+  // Radiance fields march against resolved opaque depth and reserve one node per pixel.
+  if (frame.radianceFields.hasDraws())
+    return false;
 
   const auto* color = frame.imageBinding(technique, "scene-color-msaa");
   if (color == nullptr || color->image == VK_NULL_HANDLE || color->view == VK_NULL_HANDLE ||

@@ -716,7 +716,7 @@ bool hasForwardRasterNativePrimitiveDraws(const FrameRecordParams &p) {
 RenderPassReadiness
 checkForwardRasterLightingPassReadiness(const FrameRecordParams& p) {
   const bool hasGeometry = hasAnyDraws(p);
-  const bool splatOnly = !hasGeometry && p.gaussianSplats.hasDraws();
+  const bool splatOnly = !hasGeometry && (p.gaussianSplats.hasDraws() || p.radianceFields.hasDraws());
   if (!hasGeometry && !splatOnly && !hasForwardRasterSkyInputs(p)) {
     return notNeeded();
   }
