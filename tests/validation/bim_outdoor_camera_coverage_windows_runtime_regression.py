@@ -124,7 +124,7 @@ ACTION = r'''
 '''
 
 
-def build_probe(build, work):
+def build_probe(build, work, *, action_source=ACTION):
     ninja = federation.release_ninja(build)
     source = federation.REPO / 'src/renderer/core/RendererFrontendCameraPlacement.cpp'
     code = source.read_text(encoding='utf-8')
@@ -133,7 +133,7 @@ def build_probe(build, work):
     code = federation.replace_once(code, '  if (!subs_.guiManager->cameraPlacementVisible()) {',
                                    '  if (!probeOpen && !subs_.guiManager->cameraPlacementVisible()) {')
     code = federation.replace_once(code,
-        '  if (const auto action = subs_.guiManager->drawCameraPlacementWindow(viewportBounds, panel)) {\n', ACTION)
+        '  if (const auto action = subs_.guiManager->drawCameraPlacementWindow(viewportBounds, panel)) {\n', action_source)
     code = ('#include "Container/utility/SceneData.h"\n'
             '#include <nlohmann/json.hpp>\n#include <fstream>\n' + code)
     target = f'src/CMakeFiles/VulkanSceneRenderer_renderer.dir/renderer/core/{source.name}.obj'

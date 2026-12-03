@@ -130,6 +130,20 @@ For a federated project, use geometry in the same project-local frame and
 preserve the applied IFC source placements when preparing the capture input.
 [Capture calibrated camera datasets](sensor-camera-datasets.md)
 
+### Replay the weighted layout
+
+From a Visual Studio developer shell with a Ninja Release build and the
+Vulkan validation layer available, run the IFC room replay. It checks a
+small placement against exhaustive selection, compares a larger set of
+mounts with uniform placement, and verifies sample decisions against
+rendered instance IDs and depth. The replay also opens the saved recipe and
+uses an exported camera in the standalone capture command.
+
+```powershell
+python -B tests/validation/bim_weighted_camera_layout_windows_runtime_regression.py `
+    --build-dir out/build/windows-release --output-dir out/weighted-layout-proof
+```
+
 ## Evaluate outdoor IFC coverage
 
 Open a saved IFC federation workspace. Under **IFC Sources**, use the same

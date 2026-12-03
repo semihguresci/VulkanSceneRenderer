@@ -977,9 +977,11 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
           const auto target = std::ranges::find(requirements, requirement.instanceId, &CameraPlacementTargetRequirement::instanceId);
           if (target == requirements.end() || !robotics::isCameraPlacementTargetRequirementValid(requirement))
             throw std::runtime_error("Enter valid coverage requirements for a selected target");
+          const bool densityChanged = target->minimumPixelsPerMetre != requirement.minimumPixelsPerMetre;
           *target = requirement;
           state.updateTargetChecks();
-          state.clearResults();
+          if (densityChanged) state.clearResults();
+          else state.clearLayout();
           state.status("Target requirements updated");
           break;
         }
