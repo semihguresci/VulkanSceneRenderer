@@ -43,6 +43,8 @@ class TwinReplay;
 
 namespace container::app {
 
+struct BimTwinHistoryOpen;
+
 // Sentinel used by SceneManager to build the local diagnostic scene from
 // multiple generated/sample assets instead of loading a single glTF file.
 inline constexpr std::string_view kDefaultSceneModelToken = "__default_test_scene__";
@@ -170,6 +172,7 @@ struct AppConfig {
   std::string sensorSourceNamespace;
   std::optional<double> sensorMetersPerRendererUnit;
   std::shared_ptr<const container::robotics::TwinReplay> bimTwinReplay;
+  std::shared_ptr<const BimTwinHistoryOpen> bimTwinHistory;
   std::filesystem::path bimTwinRecordingPath;
   std::filesystem::path bimTwinFollowPath;
   std::optional<uint64_t> bimTwinStartNanoseconds;

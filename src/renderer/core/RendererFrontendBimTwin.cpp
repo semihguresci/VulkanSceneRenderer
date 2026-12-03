@@ -1,6 +1,7 @@
 #include "Container/renderer/core/RendererFrontend.h"
 
 #include "Container/app/AppConfig.h"
+#include "Container/app/BimTwinHistoryReplay.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/Logger.h"
@@ -164,7 +165,7 @@ void drawTwinOverlayKey() {
   }
 }
 
-void drawTrackState(const robotics::TwinTrackSample& track, bool assetResolved) {
+void drawTrackState(const robotics::TwinTrackSample& track, bool assetResolved, bool compact, bool stale) {
   if (const auto* sensor = std::get_if<robotics::TwinSensorStatus>(&track.event.payload)) {
     ImGui::TextUnformatted(sensor->state.c_str());
   } else if (const auto* asset = std::get_if<robotics::TwinAssetState>(&track.event.payload)) {
@@ -174,7 +175,13 @@ void drawTrackState(const robotics::TwinTrackSample& track, bool assetResolved) 
     const auto quality = robotics::twinMeasurementQualityName(equipment->quality);
     if (const auto* number = std::get_if<double>(&equipment->value)) ImGui::Text("%.8g %s", *number, equipment->unit.c_str());
     else if (const auto* discrete = std::get_if<std::string>(&equipment->value)) ImGui::TextUnformatted(discrete->c_str());
-    ImGui::TextDisabled("%.*s%s", static_cast<int>(quality.size()), quality.data(), assetResolved ? "" : " · unresolved");
+    else if (compact) ImGui::TextDisabled("—");
+    if (compact && stale) {
+      ImGui::TextDisabled("Stale");
+      ImGui::SetItemTooltip("%.*s%s", static_cast<int>(quality.size()), quality.data(), assetResolved ? "" : " · unresolved");
+    } else {
+      ImGui::TextDisabled("%.*s%s", static_cast<int>(quality.size()), quality.data(), assetResolved ? "" : " · unresolved");
+    }
   } else if (const auto* robot = std::get_if<robotics::TwinRobotPose>(&track.event.payload)) {
     if (robot->contact) {
       if (track.stale)
@@ -224,11 +231,13 @@ void RendererFrontend::initializeBimTwinReplay() {
   const auto replay = svc_.config.bimTwinReplay;
   if (!replay)
     return;
-  mountBimTwinReplay(replay, svc_.config.bimTwinRecordingPath, svc_.config.bimTwinFollowPath, svc_.config.bimTwinStartNanoseconds);
+  mountBimTwinReplay(replay, svc_.config.bimTwinRecordingPath, svc_.config.bimTwinFollowPath,
+                     svc_.config.bimTwinStartNanoseconds, svc_.config.bimTwinHistory.get());
 }
 
 void RendererFrontend::mountBimTwinReplay(std::shared_ptr<const robotics::TwinReplay> replay,
-    std::filesystem::path recordPath, std::filesystem::path followPath, std::optional<uint64_t> start) {
+    std::filesystem::path recordPath, std::filesystem::path followPath, std::optional<uint64_t> start,
+    const app::BimTwinHistoryOpen* history) {
   if (!subs_.bimManager)
     throw std::runtime_error("BIM twin replay: no active BIM model");
   if (const auto error = recordingSourceError(bimTwinModelLabels(replay->recording().sourceNamespace), replay->recording()); !error.empty())
@@ -240,11 +249,13 @@ void RendererFrontend::mountBimTwinReplay(std::shared_ptr<const robotics::TwinRe
   state.followLatest = !state.followPath.empty() && !start;
   state.latestReceiptTimestamp = latestReceiptTimestamp(*replay);
   state.receiptAnchor = std::chrono::steady_clock::now();
+  if (history) {
+    const auto& range = history->loaded.range;
+    state.history.emplace(BimTwinReplayState::IndexedHistory{.info = history->info, .window = range,
+        .draftFirst = range.firstTimestampNanoseconds, .draftLast = range.lastTimestampNanoseconds});
+  }
   refreshBimTwinBinding();
-  const auto requested = start.value_or(
-      state.followLatest ? replay->lastTimestamp() : replay->firstTimestamp());
-  const auto time = std::clamp(requested, replay->firstTimestamp(), replay->lastTimestamp());
-  state.sample = replay->sample(time);
+  seekBimTwinReplay(start.value_or(state.followLatest ? state.lastTimestamp() : state.firstTimestamp()));
 }
 
 void RendererFrontend::refreshBimTwinBinding() {
@@ -366,7 +377,70 @@ void RendererFrontend::updateBimTwinFollow() {
       });
 }
 
+void RendererFrontend::seekBimTwinReplay(uint64_t time) {
+  auto& state = *bimTwin_;
+  time = std::clamp(time, state.firstTimestamp(), state.lastTimestamp());
+  if (state.history) {
+    state.history->error.clear();
+    if (!state.history->readyAt(time)) {
+      state.sample = {.timestampNanoseconds = time};
+      return;
+    }
+  }
+  state.sample = state.replay->sample(time);
+}
+
+void RendererFrontend::updateBimTwinHistory() {
+  auto* state = bimTwin_ && bimTwin_->history && bimTwin_->sourceError.empty() ? &*bimTwin_ : nullptr;
+  auto* history = state ? &*state->history : nullptr;
+  if (bimTwinHistoryJob_) {
+    if (bimTwinHistoryJob_->result.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+      return;
+    auto done = std::move(*std::exchange(bimTwinHistoryJob_, std::nullopt));
+    // Let a superseded query finish without blocking the editor or replacing the current selection.
+    if (history && history->info == done.owner && history->selection.has_value() == done.manual &&
+        (!history->selection || history->sameBounds(*history->selection, done.window))) {
+      const auto requested = state->sample.timestampNanoseconds;
+      if (requested >= done.window.firstTimestampNanoseconds && requested <= done.window.lastTimestampNanoseconds) {
+        try {
+          auto loaded = done.result.get();
+          if (requested >= loaded.range.firstTimestampNanoseconds && requested <= loaded.range.lastTimestampNanoseconds) {
+            state->replay = std::move(loaded.replay);
+            history->window = std::move(loaded.range);
+            history->windowIsManual = done.manual;
+            state->checkedModel = nullptr;
+            const bool wasPlaying = state->playing;
+            refreshBimTwinBinding();
+            state->playing = wasPlaying && state->sourceError.empty();
+            seekBimTwinReplay(requested);
+          }
+        } catch (const std::exception& error) {
+          history->error = error.what();
+          state->playing = false;
+        }
+      }
+    }
+  }
+  if (!history || history->readyAt(state->sample.timestampNanoseconds) || !history->error.empty())
+    return;
+  const auto time = state->sample.timestampNanoseconds;
+  const bool manual = history->selection.has_value();
+  const auto window = history->selection.value_or(app::bimTwinHistoryWindow(*history->info, time));
+  try {
+    auto result = std::async(std::launch::async,
+        [path = state->recordingPath, info = history->info, window, time, manual] {
+          return app::loadBimTwinHistoryWindow(path, *info, window, manual ? std::nullopt : std::optional{time});
+        });
+    bimTwinHistoryJob_.emplace(BimTwinHistoryJob{history->info, window, manual, std::move(result)});
+  } catch (const std::exception& error) {
+    history->error = error.what();
+    state->playing = false;
+  }
+}
+
 void RendererFrontend::advanceBimTwinReplay(float seconds) {
+  refreshBimTwinBinding();
+  updateBimTwinHistory();
   if (!bimTwin_)
     return;
   if (!bimTwin_->followPath.empty())
@@ -374,13 +448,15 @@ void RendererFrontend::advanceBimTwinReplay(float seconds) {
   if (!bimTwin_->playing || !std::isfinite(seconds) || seconds <= 0.0f)
     return;
   auto& state = *bimTwin_;
-  const auto& replay = *state.replay;
-  const auto step = static_cast<uint64_t>(std::min(double(seconds), 0.25) * nanosecondsPerSecond);
   const auto current = state.sample.timestampNanoseconds;
-  const auto next = current + std::min(step, replay.lastTimestamp() - current);
+  if (state.history && !state.history->readyAt(current))
+    return;
+  const auto step = static_cast<uint64_t>(std::min(double(seconds), 0.25) * nanosecondsPerSecond);
+  const auto last = state.lastTimestamp();
+  const auto next = current + std::min(step, last - current);
   if (next != current)
-    state.sample = replay.sample(next);
-  if (next == replay.lastTimestamp())
+    seekBimTwinReplay(next);
+  if (next == last)
     state.playing = false;
 }
 
@@ -464,6 +540,50 @@ void RendererFrontend::drawLiveRobotPose(glm::dvec3 position, double yaw,
   }
 }
 
+void RendererFrontend::drawBimTwinHistoryRange() {
+  if (!ImGui::CollapsingHeader("History range"))
+    return;
+  auto& state = *bimTwin_;
+  auto& history = *state.history;
+  ImU64 start = history.draftFirst;
+  ImU64 end = history.draftLast;
+  ImGui::TextUnformatted("Start (ns)");
+  ImGui::SetNextItemWidth(-1.0f);
+  ImGui::InputScalar("##TwinRangeStart", ImGuiDataType_U64, &start);
+  ImGui::TextUnformatted("End (ns)");
+  ImGui::SetNextItemWidth(-1.0f);
+  ImGui::InputScalar("##TwinRangeEnd", ImGuiDataType_U64, &end);
+  history.draftFirst = start;
+  history.draftLast = end;
+  const auto& style = ImGui::GetStyle();
+  const float toolbarWidth = ImGui::GetContentRegionAvail().x;
+  const float automaticWidth = ImGui::CalcTextSize("Automatic").x + 2.0f * style.FramePadding.x;
+  if (ImGui::Button("Apply range")) {
+    if (start > end || start < history.info->firstTimestampNanoseconds || end > history.info->lastTimestampNanoseconds) {
+      history.rangeError = "Choose an ordered range within the recorded time bounds.";
+    } else {
+      history.rangeError.clear();
+      history.selection = robotics::TwinHistoryRange{.firstTimestampNanoseconds = start, .lastTimestampNanoseconds = end};
+      state.playing = false;
+      seekBimTwinReplay(state.sample.timestampNanoseconds);
+    }
+  }
+  if (ImGui::GetItemRectSize().x + style.ItemSpacing.x + automaticWidth <= toolbarWidth)
+    ImGui::SameLine();
+  if (ImGui::Button("Automatic")) {
+    history.rangeError.clear();
+    history.selection.reset();
+    const auto window = app::bimTwinHistoryWindow(*history.info, state.sample.timestampNanoseconds);
+    history.draftFirst = window.firstTimestampNanoseconds;
+    history.draftLast = window.lastTimestampNanoseconds;
+    state.playing = false;
+    seekBimTwinReplay(state.sample.timestampNanoseconds);
+  }
+  ImGui::SetItemTooltip("Restore the full timeline and load windows as you move through it.");
+  if (!history.rangeError.empty())
+    ImGui::TextWrapped("%s", history.rangeError.c_str());
+}
+
 void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
   if (!bimTwin_)
     return;
@@ -480,8 +600,10 @@ void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
       ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(warningColor), "Replay paused");
       ImGui::TextWrapped("%s", state.sourceError.c_str());
     } else {
-      const auto first = replay.firstTimestamp();
-      const auto last = replay.lastTimestamp();
+      if (state.history)
+        drawBimTwinHistoryRange();
+      const auto first = state.firstTimestamp();
+      const auto last = state.lastTimestamp();
       const bool canFollow = !state.followPath.empty();
       const float toolbarWidth = ImGui::GetContentRegionAvail().x;
       const float transportWidth = ImGui::CalcTextSize("Pause").x +
@@ -493,13 +615,13 @@ void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
       ImGui::BeginDisabled(first == last || state.followLatest);
       if (ImGui::Button(state.playing ? "Pause###TwinPlayback" : "Play###TwinPlayback")) {
         if (!state.playing && state.sample.timestampNanoseconds == last)
-          state.sample = replay.sample(first);
+          seekBimTwinReplay(first);
         state.playing = !state.playing;
       }
       if (transportWidth <= toolbarWidth)
         ImGui::SameLine();
       if (ImGui::Button("Reset")) {
-        state.sample = replay.sample(first);
+        seekBimTwinReplay(first);
         state.playing = false;
       }
       ImGui::EndDisabled();
@@ -509,7 +631,7 @@ void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
           ImGui::SameLine();
         if (ImGui::Checkbox("Follow latest", &state.followLatest) && state.followLatest) {
           state.playing = false;
-          state.sample = replay.sample(last);
+          seekBimTwinReplay(last);
         }
         if (!state.followError.empty())
           ImGui::TextWrapped("Keeping the previous snapshot. %s", state.followError.c_str());
@@ -527,12 +649,36 @@ void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
                               "%.3f s", ImGuiSliderFlags_NoInput)) {
         const auto offset = elapsed * nanosecondsPerSecond;
         const auto selected = offset >= double(last - first) ? last : first + static_cast<uint64_t>(offset);
-        state.sample = replay.sample(selected);
+        seekBimTwinReplay(selected);
         state.playing = false;
       }
       ImGui::EndDisabled();
+      ImGui::PushTextWrapPos(0.0f);
       ImGui::TextDisabled("Clock  %s", replay.recording().clockId.c_str());
+      ImGui::PopTextWrapPos();
       ImGui::SetItemTooltip("%s", replay.recording().clockId.c_str());
+
+      bool awaitingWindow = false;
+      if (state.history) {
+        ImGui::TextDisabled("Indexed history · %llu events", static_cast<unsigned long long>(state.history->info->eventCount));
+        ImU64 timestamp = state.sample.timestampNanoseconds;
+        ImGui::TextUnformatted("Time (ns)");
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::InputScalar("##TwinExactTime", ImGuiDataType_U64, &timestamp, nullptr, nullptr, nullptr,
+                               ImGuiInputTextFlags_EnterReturnsTrue)) {
+          seekBimTwinReplay(timestamp);
+          state.playing = false;
+        }
+        ImGui::SetItemTooltip("Recording time in nanoseconds. Press Enter to seek.");
+        awaitingWindow = !state.history->readyAt(state.sample.timestampNanoseconds);
+        if (awaitingWindow && state.history->error.empty())
+          ImGui::TextDisabled("Loading telemetry window…");
+        if (awaitingWindow && !state.history->error.empty()) {
+          ImGui::TextWrapped("%s", state.history->error.c_str());
+          if (ImGui::SmallButton("Retry window"))
+            state.history->error.clear();
+        }
+      }
 
       ImGui::Separator();
       ImGui::AlignTextToFramePadding();
@@ -548,18 +694,22 @@ void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
       }
 
       if (state.sample.tracks.empty()) {
-        ImGui::TextDisabled("No observations at this time");
+        if (!awaitingWindow)
+          ImGui::TextDisabled("No observations at this time");
       } else {
         const auto equipmentTime = bimTwinEquipmentTime();
         const ImVec2 tableSize(0.0f, std::max(55.0f * scale, ImGui::GetContentRegionAvail().y));
         constexpr ImGuiTableFlags tableFlags = ImGuiTableFlags_RowBg |
             ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp |
             ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable;
-        if (ImGui::BeginTable("TwinTracks", 3, tableFlags, tableSize)) {
+        const float ageWidth = ImGui::CalcTextSize("0.000 s (stale)").x;
+        const bool compact = toolbarWidth < ageWidth + 18.0f * ImGui::GetFontSize();
+        const float rowHeight = compact ? 2.0f * (ImGui::GetTextLineHeight() + style.CellPadding.y) + style.ItemSpacing.y : 0.0f;
+        if (ImGui::BeginTable(compact ? "TwinTracksCompact" : "TwinTracks", compact ? 2 : 3, tableFlags, tableSize)) {
           ImGui::TableSetupColumn("Track", ImGuiTableColumnFlags_WidthStretch, 1.0f);
           ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthStretch, 1.2f);
-          ImGui::TableSetupColumn("Age", ImGuiTableColumnFlags_WidthFixed,
-                                  ImGui::CalcTextSize("0.000 s (stale)").x);
+          if (!compact)
+            ImGui::TableSetupColumn("Age", ImGuiTableColumnFlags_WidthFixed, ageWidth);
           ImGui::TableSetupScrollFreeze(0, 1);
           ImGui::TableHeadersRow();
           ImGuiListClipper clipper;
@@ -567,31 +717,42 @@ void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
           while (clipper.Step()) {
             for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
               const auto& track = state.sample.tracks[static_cast<size_t>(row)];
-              ImGui::TableNextRow();
+              const auto* measurement = std::get_if<robotics::TwinEquipmentMeasurement>(&track.event.payload);
+              const auto time = measurement ? equipmentTime : state.sample.timestampNanoseconds;
+              const auto ageNs = time >= track.event.timestampNanoseconds ? time - track.event.timestampNanoseconds : 0;
+              const double age = double(ageNs) / nanosecondsPerSecond;
+              const bool stale = ageNs > replay.recording().staleAfterNanoseconds;
+              ImGui::TableNextRow(ImGuiTableRowFlags_None, rowHeight);
               ImGui::TableSetColumnIndex(0);
               if (const auto* task = std::get_if<robotics::TwinTaskStatus>(&track.event.payload))
                 ImGui::Text("Task / %s", task->taskId.c_str());
               else if (const auto* alarm = std::get_if<robotics::TwinOperatorAlarm>(&track.event.payload))
                 ImGui::Text("Alarm / %s", alarm->alarmId.c_str());
-              else if (const auto* measurement = std::get_if<robotics::TwinEquipmentMeasurement>(&track.event.payload))
+              else if (measurement)
                 ImGui::TextUnformatted(measurement->name.c_str());
               else
                 ImGui::TextUnformatted(trackStyle(track.event.payload).label);
-              ImGui::SetItemTooltip("%s\nSource: %s", track.event.entityId.c_str(), track.event.source.c_str());
+              if (measurement)
+                ImGui::SetItemTooltip("%s\n%s\nSource: %s\nAge: %.3f s%s", measurement->name.c_str(),
+                                     track.event.entityId.c_str(), track.event.source.c_str(), age, stale ? " (stale)" : "");
+              else
+                ImGui::SetItemTooltip("%s\nSource: %s\nAge: %.3f s%s", track.event.entityId.c_str(),
+                                     track.event.source.c_str(), age, stale ? " (stale)" : "");
 
               ImGui::TableSetColumnIndex(1);
               drawTrackState(track, !isBimAsset(track.event.payload) ||
-                                        bimTwinAssetPosition(track.event.entityId).has_value());
+                                        bimTwinAssetPosition(track.event.entityId).has_value(), compact, stale);
 
-              ImGui::TableSetColumnIndex(2);
-              const auto time = std::holds_alternative<robotics::TwinEquipmentMeasurement>(track.event.payload)
-                  ? equipmentTime : state.sample.timestampNanoseconds;
-              const auto ageNs = time >= track.event.timestampNanoseconds ? time - track.event.timestampNanoseconds : 0;
-              const double age = double(ageNs) / nanosecondsPerSecond;
-              if (ageNs > replay.recording().staleAfterNanoseconds)
-                ImGui::TextDisabled("%.3f s (stale)", age);
-              else
-                ImGui::Text("%.3f s", age);
+              if (compact) {
+                if (stale && !measurement)
+                  ImGui::TextDisabled("Stale");
+              } else {
+                ImGui::TableSetColumnIndex(2);
+                if (stale)
+                  ImGui::TextDisabled("%.3f s (stale)", age);
+                else
+                  ImGui::Text("%.3f s", age);
+              }
             }
           }
           ImGui::EndTable();
@@ -867,6 +1028,20 @@ nlohmann::json RendererFrontend::bimTwinCaptureTelemetry() const {
   if (!state.followPath.empty()) {
     result["following"] = state.followLatest;
     result["followError"] = state.followError;
+  }
+  if (state.history) {
+    const auto& history = *state.history;
+    result["indexedHistory"] = {{"eventCount", history.info->eventCount},
+        {"firstTimestampNanoseconds", history.info->firstTimestampNanoseconds},
+        {"lastTimestampNanoseconds", history.info->lastTimestampNanoseconds},
+        {"rangeFirstTimestampNanoseconds", state.firstTimestamp()},
+        {"rangeLastTimestampNanoseconds", state.lastTimestamp()},
+        {"automaticRange", !history.selection},
+        {"windowFirstTimestampNanoseconds", history.window.firstTimestampNanoseconds},
+        {"windowLastTimestampNanoseconds", history.window.lastTimestampNanoseconds},
+        {"windowEventCount", recording.events.size()},
+        {"loading", matched && !history.readyAt(state.sample.timestampNanoseconds) && history.error.empty()},
+        {"error", history.error}};
   }
   return result;
 }

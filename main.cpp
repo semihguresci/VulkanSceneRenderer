@@ -1,5 +1,6 @@
 
 #include "Container/app/AppConfig.h"
+#include "Container/app/BimTwinHistoryReplay.h"
 #include "Container/app/RendererLightingSettings.h"
 #include "Container/app/Application.h"
 #include "Container/geometry/OpenVdbLoader.h"
@@ -481,6 +482,7 @@ void printCommandLineHelp() {
   --sensor-meters-per-renderer-unit SCALE
                                 Supply metric scale for models without declared length units
   --bim-twin-replay FILE         Inspect a digital-twin recording on its BIM source
+  --bim-twin-history DATABASE    Replay indexed SQLite telemetry on its BIM source
   --bim-twin-follow              Watch the recording for updated live snapshots
   --bim-twin-time-ns N           Open paused at a recording timestamp in nanoseconds
   --robot-sensors FILE          Open live camera and telemetry alongside a BIM model
@@ -542,6 +544,7 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
   std::filesystem::path sensorGltfObjectPosePath;
   std::optional<std::filesystem::path> sensorTrajectory;
   std::filesystem::path bimTwinReplayPath;
+  std::filesystem::path bimTwinHistoryPath;
   bool bimTwinFollow = false;
   container::geometry::vdb::ImportOptions vdbModelOptions;
   bool vdbModelOptionsRequested=false;
@@ -1042,6 +1045,12 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       bimTwinReplayPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
       if (bimTwinReplayPath.empty())
         throw std::invalid_argument("--bim-twin-replay requires a recording path");
+      continue;
+    }
+    if (arg == "--bim-twin-history") {
+      bimTwinHistoryPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
+      if (bimTwinHistoryPath.empty())
+        throw std::invalid_argument("--bim-twin-history requires a database path");
       continue;
     }
     if (arg == "--bim-twin-follow") {
@@ -1684,23 +1693,34 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     if (!sensorCameraSpec.empty() || !config.enableGui)
       throw std::invalid_argument("--robot-sensors requires the editor GUI");
   }
-  if (bimTwinReplayPath.empty()) {
+  if (!bimTwinHistoryPath.empty() && !bimTwinReplayPath.empty())
+    throw std::invalid_argument("Choose either --bim-twin-replay or --bim-twin-history");
+  if (bimTwinFollow && bimTwinReplayPath.empty())
+    throw std::invalid_argument("--bim-twin-follow requires --bim-twin-replay with JSON snapshots");
+  if (bimTwinReplayPath.empty() && bimTwinHistoryPath.empty()) {
     if (config.bimTwinStartNanoseconds)
-      throw std::invalid_argument("--bim-twin-time-ns requires --bim-twin-replay");
-    if (bimTwinFollow)
-      throw std::invalid_argument("--bim-twin-follow requires --bim-twin-replay");
+      throw std::invalid_argument("--bim-twin-time-ns requires --bim-twin-replay or --bim-twin-history");
   } else {
+    const std::string option = bimTwinHistoryPath.empty() ? "--bim-twin-replay" : "--bim-twin-history";
     const auto model = container::util::pathFromUtf8(config.bimModelPath);
     const auto ext = lowerAscii(container::util::pathToUtf8(model.extension()));
     if (ext != ".ifc" && ext != ".ifcx" && ext != ".bim")
-      throw std::invalid_argument("--bim-twin-replay requires a matching IFC, IFCX or BIM model");
+      throw std::invalid_argument(option + " requires a matching IFC, IFCX or BIM model");
     if (!sensorCameraSpec.empty())
-      throw std::invalid_argument("--bim-twin-replay cannot be combined with --sensor-camera");
-    config.bimTwinReplay = std::make_shared<const container::robotics::TwinReplay>(
-        container::robotics::loadTwinRecording(bimTwinReplayPath));
-    config.bimTwinRecordingPath = bimTwinReplayPath;
-    if (bimTwinFollow)
-      config.bimTwinFollowPath = std::move(bimTwinReplayPath);
+      throw std::invalid_argument(option + " cannot be combined with --sensor-camera");
+    if (!bimTwinHistoryPath.empty()) {
+      const auto path = std::filesystem::absolute(bimTwinHistoryPath).lexically_normal();
+      config.bimTwinHistory = std::make_shared<const container::app::BimTwinHistoryOpen>(
+          container::app::openBimTwinHistory(path, config.bimTwinStartNanoseconds));
+      config.bimTwinReplay = config.bimTwinHistory->loaded.replay;
+      config.bimTwinRecordingPath = path;
+    } else {
+      config.bimTwinReplay = std::make_shared<const container::robotics::TwinReplay>(
+          container::robotics::loadTwinRecording(bimTwinReplayPath));
+      config.bimTwinRecordingPath = bimTwinReplayPath;
+      if (bimTwinFollow)
+        config.bimTwinFollowPath = std::move(bimTwinReplayPath);
+    }
   }
   if (config.sensorHeadless && sensorCameraSpec.empty() && config.sensorGltfLabelTemplate.empty())
     throw std::invalid_argument("--sensor-headless requires --sensor-camera or --write-sensor-gltf-labels");

@@ -168,7 +168,8 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
                     "Set the file picker title");
   if (!folder) {
     const auto pattern = report ? std::string("*.txt") : csv ? std::string("*.csv") :
-        (survey || surveyDeviation || earthworksReport || recipe || equipment || twinRecording) ? std::string("*.json") :
+        twinRecording ? std::string("*.json;*.sqlite;*.sqlite3;*.db") :
+        (survey || surveyDeviation || earthworksReport || recipe || equipment) ? std::string("*.json") :
         ids ? std::string("*.ids") : terrain ? std::string("*.tif;*.tiff") :
         geology ? std::string("*.vsrgeology") :
         neuralCapture ? std::string("*.json") :
@@ -190,7 +191,7 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
                                   photoRegistration ? L"Photograph registrations" :
                                   recipe ? L"Dataset recipes" :
                                   equipment ? L"BIM equipment bindings" :
-                                  twinRecording ? L"BIM twin recordings" :
+                                  twinRecording ? L"BIM twin recordings and SQLite histories" :
                                   surveyXyz ? L"Survey XYZ points" :
                                   surveyRegistration ? L"Survey registration sidecars" :
                                   surveyDeviation ? L"JSON deviation reports" :
@@ -328,7 +329,7 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
       : photoRegistration ? "--file-filter=Photograph registrations | *.vsrphotoregistration *.VSRPHOTOREGISTRATION"
       : recipe ? "--file-filter=Dataset recipes | *.json *.JSON"
       : equipment ? "--file-filter=BIM equipment bindings | *.json *.JSON"
-      : twinRecording ? "--file-filter=BIM twin recordings | *.json *.JSON"
+      : twinRecording ? "--file-filter=BIM twin recordings and SQLite histories | *.json *.sqlite *.sqlite3 *.db *.JSON *.SQLITE *.SQLITE3 *.DB"
       : surveyXyz ? "--file-filter=Survey XYZ points | *.xyz *.XYZ"
       : surveyRegistration ? "--file-filter=Survey registration sidecars | *.vsrsurvey *.VSRSURVEY"
       : surveyDeviation ? "--file-filter=JSON deviation reports | *.json *.JSON"

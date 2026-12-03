@@ -84,6 +84,11 @@ The Microsoft Visual C++ runtime is a separate prerequisite, available from
 [Microsoft](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
 No Microsoft redistributable installer is bundled.
 
+Optional `ENABLE_TWIN_HISTORY` builds using the Microsoft toolchain link to
+the operating system's `winsqlite3.dll`. Other toolchains use the SQLite
+development package selected by CMake. Upstream SQLite is dedicated to the
+public domain. [SQLite copyright](https://www.sqlite.org/copyright.html)
+
 Optional `ENABLE_GLTF_DRACO` builds include Draco 1.5.9 (Apache-2.0) only in the
 adjacent bounded worker. `ENABLE_GLTF_MESHOPT` includes meshoptimizer 1.3 (MIT).
 Their notices are staged as `Draco-Apache-2.0.txt` and `meshoptimizer-MIT.txt`.

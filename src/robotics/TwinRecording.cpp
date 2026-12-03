@@ -4,6 +4,7 @@
 #include "Container/utility/Platform.h"
 #include "TwinRecordingJson.h"
 #include "TwinTelemetryLimits.h"
+#include "TwinTelemetryValidation.h"
 
 #include <nlohmann/json.hpp>
 
@@ -432,6 +433,43 @@ uint32_t recordingVersion(const TwinRecording& value) {
   return version;
 }
 
+TwinEvent parseEvent(std::string_view bytes, std::string_view expectedKind) {
+  const auto json = parseJson(bytes);
+  const auto kind = json.find("kind");
+  if (kind == json.end() || !kind->is_string() || kind->get_ref<const std::string&>() != expectedKind)
+    invalid("event kind", "does not match the history track");
+  return readEvent(json, "event", currentVersion);
+}
+
+namespace {
+
+Json recordingMetadata(const TwinRecording& value) {
+  return {{"sourceNamespace", value.sourceNamespace}, {"sceneSource", bimSceneSourceJson(value.sceneSource)},
+          {"clockId", value.clockId}, {"staleAfterNanoseconds", value.staleAfterNanoseconds}};
+}
+
+TwinRecording readMetadata(const Json& json) {
+  return {.sourceNamespace = text(json.at("sourceNamespace"), "sourceNamespace"),
+          .sceneSource = parseSceneSource(json.at("sceneSource")),
+          .clockId = text(json.at("clockId"), "clockId"),
+          .staleAfterNanoseconds = integer(json.at("staleAfterNanoseconds"), "staleAfterNanoseconds")};
+}
+
+} // namespace
+
+std::string serializeMetadata(const TwinRecording& value) {
+  twin_telemetry_validation::validateRecordingMetadata(value);
+  return recordingMetadata(value).dump();
+}
+
+TwinRecording parseMetadata(std::string_view bytes) {
+  const auto json = parseJson(bytes);
+  requireKeys(json, "root", {"sourceNamespace", "sceneSource", "clockId", "staleAfterNanoseconds"});
+  auto result = readMetadata(json);
+  twin_telemetry_validation::validateRecordingMetadata(result);
+  return result;
+}
+
 TwinIngestMessage parseIngestMessage(std::string_view line) {
   if (line.size() > maxIngestLineBytes) invalid("JSONL row", "exceeds 512 KiB");
   return readIngestEnvelope(parseJson(line));
@@ -455,11 +493,7 @@ TwinRecording parseTwinRecording(std::string_view input) {
   const auto version = integer(json.at("version"), "version");
   if (text(json.at("schema"), "schema") != schema || version < 1 || version > currentVersion)
     invalid("schema", "expected container.bim-twin-telemetry version 1 through 5");
-  TwinRecording result{
-      .sourceNamespace = text(json.at("sourceNamespace"), "sourceNamespace"),
-      .sceneSource = twin_json::parseSceneSource(json.at("sceneSource")),
-      .clockId = text(json.at("clockId"), "clockId"),
-      .staleAfterNanoseconds = integer(json.at("staleAfterNanoseconds"), "staleAfterNanoseconds")};
+  auto result = twin_json::readMetadata(json);
   const auto& events = json.at("events");
   if (!events.is_array() || events.empty() || events.size() > limits::maxEvents)
     invalid("events", "must be a nonempty array within the event count limit");
@@ -491,9 +525,10 @@ std::string serializeTwinRecording(const TwinRecording& recording) {
   canonicalizeTwinRecording(ordered);
   auto events = Json::array();
   for (const auto& entry : ordered.events) events.push_back(twin_json::event(entry));
-  const Json json{{"schema", schema}, {"version", twin_json::recordingVersion(ordered)}, {"sourceNamespace", ordered.sourceNamespace},
-      {"sceneSource", bimSceneSourceJson(ordered.sceneSource)}, {"clockId", ordered.clockId},
-      {"staleAfterNanoseconds", ordered.staleAfterNanoseconds}, {"events", std::move(events)}};
+  auto json = twin_json::recordingMetadata(ordered);
+  json["schema"] = schema;
+  json["version"] = twin_json::recordingVersion(ordered);
+  json["events"] = std::move(events);
   auto bytes = json.dump();
   bytes += '\n';
   if (bytes.size() > maxRecordingBytes) invalid("JSON", "encoded recording exceeds 32 MiB");

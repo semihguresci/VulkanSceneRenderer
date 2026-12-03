@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Container/app/BimTwinHistoryReplay.h"
 #include "Container/robotics/BimSensorLabels.h"
 #include "Container/robotics/OpticalFlow.h"
 #include "Container/renderer/pathtracing/ReferenceRestirMode.h"
@@ -884,6 +885,24 @@ private:
       std::shared_ptr<const robotics::TwinReplay> snapshot;
       std::string error;
     };
+    struct IndexedHistory {
+      std::shared_ptr<const robotics::TwinHistoryInfo> info;
+      robotics::TwinHistoryRange window;
+      std::optional<robotics::TwinHistoryRange> selection;
+      uint64_t draftFirst{}, draftLast{};
+      bool windowIsManual{};
+      std::string error, rangeError;
+
+      [[nodiscard]] static bool sameBounds(const robotics::TwinHistoryRange& a,
+          const robotics::TwinHistoryRange& b) noexcept {
+        return a.firstTimestampNanoseconds == b.firstTimestampNanoseconds &&
+               a.lastTimestampNanoseconds == b.lastTimestampNanoseconds;
+      }
+      [[nodiscard]] bool readyAt(uint64_t time) const noexcept {
+        return windowIsManual == selection.has_value() && (!selection || sameBounds(*selection, window)) &&
+               time >= window.firstTimestampNanoseconds && time <= window.lastTimestampNanoseconds;
+      }
+    };
     const BimManager* checkedModel{};
     const robotics::BimSensorLabelMap* checkedLabels{};
     uint64_t checkedRevision{};
@@ -898,10 +917,27 @@ private:
     std::optional<FileVersion> watchedVersion;
     std::chrono::steady_clock::time_point nextFollowPoll;
     std::future<std::optional<FollowUpdate>> followJob;
+    std::optional<IndexedHistory> history;
     std::map<std::string, std::vector<uint32_t>, std::less<>> assetObjects;
     robotics::TwinReplaySample sample;
+
+    [[nodiscard]] uint64_t firstTimestamp() const noexcept {
+      if (!history) return replay->firstTimestamp();
+      return history->selection ? history->selection->firstTimestampNanoseconds : history->info->firstTimestampNanoseconds;
+    }
+    [[nodiscard]] uint64_t lastTimestamp() const noexcept {
+      if (!history) return replay->lastTimestamp();
+      return history->selection ? history->selection->lastTimestampNanoseconds : history->info->lastTimestampNanoseconds;
+    }
   };
   std::optional<BimTwinReplayState> bimTwin_;
+  struct BimTwinHistoryJob {
+    std::shared_ptr<const robotics::TwinHistoryInfo> owner;
+    robotics::TwinHistoryRange window;
+    bool manual{};
+    std::future<app::BimTwinHistoryWindow> result;
+  };
+  std::optional<BimTwinHistoryJob> bimTwinHistoryJob_;
   struct BimEquipmentSession;
   std::shared_ptr<BimEquipmentSession> bimEquipment_;
   struct LiveRobotSensorState;
@@ -1403,10 +1439,14 @@ private:
   void initializeBimTwinReplay();
   void refreshBimTwinBinding();
   void updateBimTwinFollow();
+  void updateBimTwinHistory();
+  void drawBimTwinHistoryRange();
+  void seekBimTwinReplay(uint64_t time);
   void advanceBimTwinReplay(float seconds);
   void drawBimTwinReplay(const container::ui::GuiPanelBounds& panel);
   void mountBimTwinReplay(std::shared_ptr<const robotics::TwinReplay>, std::filesystem::path recordPath,
-                         std::filesystem::path followPath, std::optional<uint64_t> start = {});
+                         std::filesystem::path followPath, std::optional<uint64_t> start = {},
+                         const app::BimTwinHistoryOpen* history = nullptr);
   [[nodiscard]] const robotics::BimSensorLabelMap* bimTwinModelLabels(std::string_view sourceNamespace) const;
   [[nodiscard]] uint64_t bimTwinEquipmentTime() const;
   void processBimEquipment();

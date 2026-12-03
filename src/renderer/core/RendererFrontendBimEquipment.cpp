@@ -1,5 +1,6 @@
 #include "Container/renderer/core/RendererFrontend.h"
 
+#include "Container/app/BimTwinHistoryReplay.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/robotics/BimSensorLabels.h"
 #include "Container/robotics/TwinEquipment.h"
@@ -8,7 +9,9 @@
 #include "Container/utility/GuiManager.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <fstream>
 #include <future>
 #include <map>
 #include <stdexcept>
@@ -59,6 +62,8 @@ struct ModelIdentity {
 struct RecordingRequest {
   fs::path path;
   std::shared_ptr<const TwinReplay> replay;
+  std::optional<app::BimTwinHistoryOpen> history;
+  ModelIdentity modelAtOpen;
   bool follow{};
 };
 
@@ -85,6 +90,13 @@ auto bindingKey(const TwinEquipmentBinding& row) {
   return std::tie(row.source, row.channel);
 }
 
+bool isIndexedHistory(const fs::path& path) {
+  constexpr std::string_view header{"SQLite format 3\0", 16};
+  std::array<char, header.size()> magic{};
+  std::ifstream input(path, std::ios::binary);
+  return input.read(magic.data(), magic.size()) && std::string_view(magic.data(), magic.size()) == header;
+}
+
 } // namespace
 
 struct RendererFrontend::BimEquipmentSession {
@@ -109,19 +121,26 @@ struct RendererFrontend::BimEquipmentSession {
     rows.reset();
   }
 
-  void requestFile(const ui::BimEquipmentRequest& request) {
+  void requestFile(const ui::BimEquipmentRequest& request, ModelIdentity modelAtOpen) {
     if (fileJob.valid() || pendingRecording) return;
     if (request.command == Command::OpenBindings && dirty && !request.discardChanges)
       throw std::invalid_argument("Save the current equipment bindings or confirm discarding your changes.");
     const auto selected = request.path.empty() && request.command == Command::SaveBindings ? bindingsPath : request.path;
-    if (selected.empty()) throw std::invalid_argument("Choose a JSON file path.");
+    if (selected.empty()) throw std::invalid_argument("Choose a file path.");
     const auto path = fs::absolute(selected).lexically_normal();
     operation = request.command;
     if (operation == Command::OpenRecording) {
       recordingStatus.clear();
-      fileJob = std::async(std::launch::async, [path, follow = request.follow] {
-        auto replay = std::make_shared<const TwinReplay>(robotics::loadTwinRecording(path));
-        return FileResult{.recording = RecordingRequest{path, std::move(replay), follow}};
+      fileJob = std::async(std::launch::async, [path, modelAtOpen = std::move(modelAtOpen), follow = request.follow] {
+        RecordingRequest recording{.path = path, .modelAtOpen = modelAtOpen};
+        if (isIndexedHistory(path)) {
+          recording.history = app::openBimTwinHistory(path);
+          recording.replay = recording.history->loaded.replay;
+        } else {
+          recording.replay = std::make_shared<const TwinReplay>(robotics::loadTwinRecording(path));
+          recording.follow = follow;
+        }
+        return FileResult{.recording = std::move(recording)};
       });
     } else if (operation == Command::OpenBindings) {
       status.clear();
@@ -205,6 +224,7 @@ void RendererFrontend::processBimEquipment() {
   auto& state = *bimEquipment_;
   const auto* model = subs_.bimManager.get();
   const bool hasSource = model && model->hasScene() && !model->modelPath().empty();
+  const ModelIdentity modelAtOpen{hasSource ? model : nullptr, hasSource ? model->metadataRevision() : 0};
 
   if (ready(state.fileJob)) {
     try {
@@ -214,6 +234,8 @@ void RendererFrontend::processBimEquipment() {
         state.bindingsPath = std::move(result.path);
         state.status = state.operation == Command::SaveBindings ? "Saved equipment bindings" : "Opened equipment bindings";
       } else if (result.recording) {
+        if (result.recording->modelAtOpen != modelAtOpen)
+          throw std::invalid_argument("The BIM model changed while opening the recording. Open it again with the matching model.");
         const auto& requestedNamespace = result.recording->replay->recording().sourceNamespace;
         if (!state.document.sourceNamespace.empty() && state.document.sourceNamespace != requestedNamespace)
           throw std::invalid_argument("The recording and the open equipment bindings use different BIM namespaces.");
@@ -269,7 +291,10 @@ void RendererFrontend::processBimEquipment() {
   if (state.pendingRecording && !state.identityJob.valid()) {
     auto pending = std::move(*std::exchange(state.pendingRecording, std::nullopt));
     try {
-      mountBimTwinReplay(std::move(pending.replay), pending.path, pending.follow ? pending.path : fs::path{});
+      if (pending.modelAtOpen != modelAtOpen)
+        throw std::invalid_argument("The BIM model changed while opening the recording. Open it again with the matching model.");
+      mountBimTwinReplay(std::move(pending.replay), pending.path, pending.follow ? pending.path : fs::path{}, {},
+                         pending.history ? &*pending.history : nullptr);
       state.recordingStatus.clear();
     } catch (const std::exception& error) { state.recordingStatus = error.what(); }
   }
@@ -281,7 +306,7 @@ void RendererFrontend::processBimEquipment() {
       if (request.command == Command::Upsert || request.command == Command::Remove) state.edit(request, asset, sourceNamespace);
       else if (request.command == Command::OpenRecording && !hasSource)
         throw std::invalid_argument("Load the recording's BIM model first.");
-      else state.requestFile(request);
+      else state.requestFile(request, modelAtOpen);
     } catch (const std::exception& error) {
       if (request.command == Command::OpenRecording) state.recordingStatus = error.what();
       else state.status = error.what();

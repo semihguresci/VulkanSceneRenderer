@@ -117,7 +117,7 @@ def make_recording(args, work, model):
 
 
 def capture(args, work, name, model, technique, recording=None, cursor=None, raw=False, failure=None,
-            sequence=None, extension="png"):
+            sequence=None, extension="png", indexed=False):
     image = work / f"{name}.{extension}"
     command = [
         "--model", model, "--import-scale", IMPORT_SCALE, "--hidden", "--validation",
@@ -131,7 +131,8 @@ def capture(args, work, name, model, technique, recording=None, cursor=None, raw
     else:
         command.extend(("--capture-sequence", sequence))
     if recording is not None:
-        command.extend(("--bim-twin-replay", recording, "--bim-twin-time-ns", cursor))
+        command.extend(("--bim-twin-history" if indexed else "--bim-twin-replay",
+                        recording, "--bim-twin-time-ns", cursor))
     if raw:
         command.append("--screenshot-viewport")
     log = work / f"{name}.log"
@@ -461,21 +462,81 @@ def verify_ingested_status(args, work, model, recording, deferred_baseline):
             "operatorOverlays": rendering}
 
 
+def verify_indexed_history(args, work, model):
+    feed = work / "equipment-outage.jsonl"
+    with feed.open("w", encoding="utf-8") as destination:
+        for line in (args.fixtures / "doorway-equipment.jsonl").read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            if row["timestampNanoseconds"] == 5_000_000_000:
+                row["timestampNanoseconds"] += 10_000_000_000
+                row["receivedTimestampNanoseconds"] += 10_000_000_000
+            destination.write(json.dumps(row) + "\n")
+    recording, history = work / "indexed-source.json", work / "indexed-replay.sqlite"
+    code, output = run(args.tool, ["ingest", model, feed, recording, "bim-equipment", "gateway-monotonic",
+                                   "--equipment-bindings", args.fixtures / "doorway-equipment-bindings.json"],
+                       work / "ingest-indexed.log")
+    require(code == 0 and json.loads(output)["rejected"] == 0, f"Indexed fixture ingest failed: {work}")
+    code, _ = run(args.tool, ["history-import", history, recording], work / "import-indexed.log")
+    require(code == 0, f"SQLite fixture import failed: {work}")
+    expected_count = len(json_at(recording)["events"])
+
+    checks = (
+        ("outage", 4_500_000_000, 1_000_000_000, 10_999_999_999, 2_000_000_000, "missing", None, True),
+        ("held-context", 12_000_000_000, 11_000_000_000, 15_000_000_000, 2_000_000_000, "missing", None, True),
+        ("recovery", 15_000_000_000, 11_000_000_000, 15_000_000_000, 15_000_000_000, "good", 32.5, False),
+    )
+    captures = []
+    for name, cursor, start, end, observed, quality, value, stale in checks:
+        image, state = capture(args, work, name, model, "deferred-raster", history, cursor, indexed=True)
+        replay = state["bimTwinReplay"]
+        require(replay["sourceMatched"] and replay["clockId"] == "gateway-monotonic" and
+                replay["timestampNanoseconds"] == cursor and not replay["playing"], replay)
+        indexed = replay["indexedHistory"]
+        require(indexed["automaticRange"] and not indexed["loading"] and not indexed["error"] and
+                (indexed["windowFirstTimestampNanoseconds"], indexed["windowLastTimestampNanoseconds"]) == (start, end) and
+                (indexed["rangeFirstTimestampNanoseconds"], indexed["rangeLastTimestampNanoseconds"]) ==
+                (1_000_000_000, 15_000_000_000) and indexed["eventCount"] == expected_count and
+                indexed["windowEventCount"] < expected_count, indexed)
+        pressure = next(row for row in replay["tracks"] if row.get("channel") == "pressure")
+        require(replay["resolvedAssetCount"] == 1 and pressure["rendererPosition"] is not None and
+                (pressure["eventTimestampNanoseconds"], pressure["receivedTimestampNanoseconds"], pressure["quality"],
+                 pressure["value"], pressure["stale"]) == (observed, observed + 10_000_000, quality, value, stale), pressure)
+        captures.append({"image": image.name, "timestampNanoseconds": cursor, "pressure": pressure, "history": indexed})
+
+    changed = work / "changed-source.ifc"
+    changed.write_bytes(model.read_bytes() + b"\n")
+    capture(args, work, "indexed-wrong-source", changed, "deferred-raster", history, checks[-1][1],
+            indexed=True, failure="ordered BIM source fingerprints differ")
+    return captures
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("tool", "simulator", "scene-exporter", "renderer", "fixtures", "output"):
+    for name in ("tool", "renderer", "fixtures", "output"):
         parser.add_argument(f"--{name}", required=True, type=Path)
+    parser.add_argument("--simulator", type=Path)
+    parser.add_argument("--scene-exporter", type=Path)
+    parser.add_argument("--indexed-history", action="store_true", help="Capture equipment replay from bounded SQLite windows")
     args = parser.parse_args()
+    if not args.indexed_history and (args.simulator is None or args.scene_exporter is None):
+        parser.error("--simulator and --scene-exporter are required for replaying a simulated trajectory")
     if os.environ.get("CONTAINER_RUN_GPU_BIM_TWIN") != "1":
         print("SKIP: set CONTAINER_RUN_GPU_BIM_TWIN=1 for live digital twin playback")
         return 77
     for key, value in vars(args).items():
-        setattr(args, key, value.resolve())
+        if isinstance(value, Path):
+            setattr(args, key, value.resolve())
     args.output.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="run-", dir=args.output))
     (work / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="ascii")
     model = args.fixtures / "doorway.ifc"
     before = sha256(model)
+    if args.indexed_history:
+        captures = verify_indexed_history(args, work, model)
+        require(sha256(model) == before, "Replay modified the source IFC")
+        write_json(work / "results.json", {"version": 1, "passed": True, "sourceSha256": before, "captures": captures})
+        print(f"PASS indexed BIM equipment replay across SQLite windows ({work})", flush=True)
+        return 0
     recording, simulation, scene = make_recording(args, work, model)
 
     baseline, _ = capture(args, work, "baseline-viewport", model, "deferred-raster", raw=True)
