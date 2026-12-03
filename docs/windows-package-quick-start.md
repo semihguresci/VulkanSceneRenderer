@@ -1,5 +1,109 @@
 # VulkanSceneRenderer Windows x64 Preview
 
+## Install or extract
+
+The Windows package includes the renderer, `ContainerCapture.exe`, and a
+calibrated dataset example under `examples/dataset`. Use Windows 10 or 11 x64,
+a GPU driver that exposes Vulkan 1.4 and the required device features, and the
+[Microsoft Visual C++ v14 Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe).
+For an offline machine, bring the driver and redistributable installers with
+the package and install the prerequisites before starting. Python 3.10 or
+newer is needed for the optional COCO and YOLO export. Visual Studio,
+vcpkg, Slang, and Inno Setup are build-machine tools. The optional
+`--validation` mode uses installed Vulkan validation layers.
+
+Check the download with `Get-FileHash -Algorithm SHA256` and compare the
+result with the supplied checksum file. Windows may show a download warning
+because the package is unsigned.
+
+- **ZIP**. Extract the entire archive into a fresh directory. Keep the DLLs,
+  `spv_shaders`, `materials`, `models`, and `hdr` beside the executables.
+- **Installer**. Run the release `-setup.exe` if supplied. Setup installs
+  for the current Windows user and defaults to
+  `%LOCALAPPDATA%/Programs/VulkanSceneRenderer`. Choose a new or empty
+  folder for the first install. The Start menu group includes the renderer
+  and this guide.
+
+Store recipes, input assets, and capture outputs in a separate project
+folder. Close the renderer and finish capture jobs before upgrading.
+Run the newer installer against the registered application directory.
+Use **Settings → Apps → Installed apps → VulkanSceneRenderer → Uninstall**
+to remove the application. For a portable upgrade, extract the newer ZIP
+into a separate folder and open your existing project from there.
+
+## Capture and review a dataset
+
+Run these commands from the installed or extracted package folder. They
+copy the example to a fresh project under your user profile. The example
+records a red drive plate, a cyan mount plate, and a nearer unlabelled
+occluder in a single calibrated 128 × 96 frame.
+
+```powershell
+$runtime = (Get-Location).Path
+$capture = Join-Path $runtime 'ContainerCapture.exe'
+$project = Join-Path $env:USERPROFILE "VulkanSceneRenderer-dataset-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $project | Out-Null
+Copy-Item -LiteralPath (Join-Path $runtime 'examples/dataset') -Destination $project -Recurse
+$recipe = Join-Path $project 'dataset/capture.json'
+$batch = Join-Path $project 'capture'
+
+& $capture diagnose --output (Join-Path $project 'diagnostics.json') `
+  --recipe $recipe --dataset-output $batch
+& $capture validate $recipe
+& $capture run $recipe --output $batch
+& $capture inspect $batch --samples
+& $capture sample $batch 'assembly:0'
+```
+
+`validate` prints the batch plan and identities of the input assets and
+renderer. `run` captures offscreen by default. `inspect` shows the saved
+batch status and the committed sample path. The sample contains
+`dataset.json`, `labels.json`, frame calibration, and a scene-linear EXR
+with RGB, axial depth in metres, world normals, and exact 32-bit class and
+instance IDs.
+
+Open the renderer and choose **View → Dataset Review**. Open the sample
+directory at `capture/samples/source-assembly/00000000` and choose RGB,
+Depth, Class ID, Instance ID, or Normals. Use **Pixel probe** to inspect
+the aligned channels. The unlabelled plate has valid depth and zero IDs.
+
+To export the displayed RGB image as PNG plus COCO masks and boxes and
+YOLO detection labels, run the bundled Python exporter:
+
+```powershell
+$sample = Join-Path $batch 'samples/source-assembly/00000000'
+$annotations = Join-Path $project 'annotations'
+python -B (Join-Path $runtime 'tools/export_sensor_annotations.py') `
+  --dataset $sample --output $annotations
+```
+
+In **Dataset Review**, use **Load export** to open the annotations folder
+and enable **Masks** or **Boxes**. The bundled example and annotation export
+run offline once the prerequisites are in place.
+[Sensor-camera datasets](docs/sensor-camera-datasets.md) · [Annotation export](docs/sensor-annotation-export.md)
+
+## Check capture readiness
+
+```text
+ContainerCapture diagnose --output REPORT.json [--recipe RECIPE] [--dataset-output DIRECTORY] [--renderer FILE]
+```
+
+Use a new report filename under an existing writable parent. The command
+records the capture CLI and renderer identities, the Vulkan device and
+driver, and offscreen deferred raster readiness. Pass `--recipe` to validate
+a version 1 capture recipe. Pass `--dataset-output` with a fresh batch path
+to check whether its existing parent permits directory creation and file
+publication. The check leaves the requested batch path untouched.
+
+An exit code of `0` means the probe and requested checks passed. An exit
+code of `1` indicates a failed check or an invalid invocation. A written
+report identifies the failed check and gives a corrective action.
+`--renderer` selects an explicit renderer executable from the matching
+runtime. For a windowed capture on a desktop, use `--windowed` consistently
+with `validate` and `run` or `resume`.
+
+## Renderer examples
+
 New packages include optional capture launchers in `tools` and a
 `GFXRECONSTRUCT.md` guide. Vulkan API capture/replay requires a separate
 GFXReconstruct installation and Python 3; normal rendering needs neither.
@@ -71,21 +175,8 @@ Selected frames produce PNGs and effective-setting/timing JSON sidecars. Debug
 views include `taa-velocity`, `taa-age`, `taa-rejection`, `taa-blend`, and
 `taa-reactive` through `--display-mode`.
 
-Extract the entire ZIP before starting `VulkanSceneRenderer.exe`. Keep the DLLs,
-`spv_shaders`, `materials`, `models`, and `hdr` folders beside the executable.
-
-You need Windows 10 or 11 x64, a GPU with a Vulkan 1.4 driver, and the latest
-Microsoft Visual C++ v14 Redistributable (x64):
-https://aka.ms/vc14/vc_redist.x64.exe
-
-Visual Studio, the Vulkan SDK, Python, and Slang are not required to run this
-package. Install the Vulkan SDK only if you want optional `--validation` checks.
-Update your GPU driver if startup reports missing Vulkan features. If Windows
-reports missing `MSVCP140.dll` or `VCRUNTIME140.dll`, install the redistributable.
-The application is unsigned; Windows may display a download warning.
-
 Double-click the executable to open the Cornell box local-light sample.
-From PowerShell in the extracted folder:
+From PowerShell in the runtime folder:
 
 ```powershell
 .\VulkanSceneRenderer.exe

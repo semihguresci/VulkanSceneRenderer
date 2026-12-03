@@ -14,6 +14,8 @@ inline constexpr std::array<std::string_view, 4> datasetFiles{
     "labels.json", "frame-00000000.json", "frame-00000000.exr", "dataset.json"};
 
 [[nodiscard]] nlohmann::json rendererIdentity(const std::filesystem::path& renderer);
+[[nodiscard]] nlohmann::json probeDatasetRuntime(const std::filesystem::path& renderer,
+                                                const std::filesystem::path& staging);
 [[nodiscard]] nlohmann::json readRecordedSample(const std::filesystem::path& directory);
 [[nodiscard]] nlohmann::json verifyPublishedSample(const std::filesystem::path& directory,
     const SamplePlan& sample, const nlohmann::json& executable, bool headless);

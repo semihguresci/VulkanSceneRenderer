@@ -1,5 +1,6 @@
 #include "Container/capture/LocalCapture.h"
 #include "Container/utility/Platform.h"
+#include "CaptureDiagnostics.h"
 
 #include <charconv>
 #include <csignal>
@@ -20,6 +21,7 @@ void onInterrupt(int) { interrupted = 1; }
 void help() {
   std::cout << "ContainerCapture version\n"
             << "ContainerCapture validate RECIPE [--renderer FILE] [--api-version N] [--windowed]\n"
+            << "ContainerCapture diagnose --output REPORT.json [--recipe RECIPE] [--dataset-output DIRECTORY] [--renderer FILE]\n"
             << "ContainerCapture run|resume RECIPE --output DIRECTORY [--renderer FILE] [--api-version N]\n"
             << "    [--windowed] [--validation] [--cancel-after COMMITTED_SAMPLES]\n"
             << "ContainerCapture inspect DIRECTORY [--samples] [--api-version N]\n"
@@ -51,28 +53,32 @@ int cli(const std::vector<std::string>& arguments) {
     return 0;
   }
   const bool invoking = command == "run" || command == "resume";
+  const bool diagnosing = command == "diagnose";
   const bool inspect = command == "inspect";
   const bool sample = command == "sample";
-  if (!invoking && !inspect && !sample && command != "validate" && command != "cancel")
+  if (!invoking && !diagnosing && !inspect && !sample && command != "validate" && command != "cancel")
     usage("unknown capture command " + command);
-  if (arguments.size() < 2 || arguments[1].starts_with("--")) usage(command + " requires a recipe or batch directory");
+  if (!diagnosing && (arguments.size() < 2 || arguments[1].starts_with("--")))
+    usage(command + " requires a recipe or batch directory");
   if (sample && (arguments.size() < 3 || arguments[2].starts_with("--"))) usage("sample requires a sample ID");
-  const auto input = container::util::pathFromUtf8(arguments[1]);
-  fs::path output;
+  const auto input = diagnosing ? fs::path{} : container::util::pathFromUtf8(arguments[1]);
+  fs::path output, diagnosticRecipe, diagnosticDestination;
   Options options;
   bool samples = false;
   uint32_t cancelAfter = 0;
-  for (size_t i = sample ? 3 : 2; i < arguments.size(); ++i) {
+  for (size_t i = diagnosing ? 1 : sample ? 3 : 2; i < arguments.size(); ++i) {
     const auto& flag = arguments[i];
     const auto requireValue = [&]() -> const std::string& {
       if (++i == arguments.size()) usage(flag + " requires a value");
       return arguments[i];
     };
     if (flag == "--api-version") options.version = natural(requireValue(), flag);
-    else if (flag == "--renderer" && (invoking || command == "validate"))
+    else if (flag == "--renderer" && (invoking || diagnosing || command == "validate"))
       options.renderer = container::util::pathFromUtf8(requireValue());
     else if (flag == "--windowed" && (invoking || command == "validate")) options.headless = false;
-    else if (flag == "--output" && invoking) output = container::util::pathFromUtf8(requireValue());
+    else if (flag == "--output" && (invoking || diagnosing)) output = container::util::pathFromUtf8(requireValue());
+    else if (flag == "--recipe" && diagnosing) diagnosticRecipe = container::util::pathFromUtf8(requireValue());
+    else if (flag == "--dataset-output" && diagnosing) diagnosticDestination = container::util::pathFromUtf8(requireValue());
     else if (flag == "--validation" && invoking) options.validation = true;
     else if (flag == "--cancel-after" && invoking) cancelAfter = natural(requireValue(), flag);
     else if (flag == "--samples" && inspect) samples = true;
@@ -81,6 +87,13 @@ int cli(const std::vector<std::string>& arguments) {
   if (options.version != protocolVersion)
     throw CaptureError(ErrorCode::IncompatibleVersion, "capture API version " + std::to_string(options.version) +
                        " is unsupported; this runtime implements version " + std::to_string(protocolVersion));
+  if (diagnosing) {
+    if (output.empty()) usage("diagnose requires --output REPORT.json");
+    const auto report = fs::absolute(output);
+    const auto status = detail::diagnoseCapture(report, diagnosticRecipe, diagnosticDestination, options);
+    std::cout << json{{"ok", status == 0}, {"report", container::util::pathToUtf8(report)}}.dump() << '\n';
+    return status;
+  }
   if (command == "validate") {
     std::cout << validateRecipe(input, options) << '\n';
     return 0;

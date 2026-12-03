@@ -1,14 +1,18 @@
 #include "Container/capture/LocalCapture.h"
 
 #include "CaptureBatchState.h"
+#include "CaptureDiagnostics.h"
 #include "CaptureRecipe.h"
 #include "CaptureWorker.h"
+#include "Container/utility/AtomicFile.h"
+#include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/Platform.h"
 
 #include <algorithm>
 #include <charconv>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <iomanip>
 #include <random>
 #include <sstream>
@@ -49,17 +53,27 @@ fs::path environmentPath(const char* name) {
   return {};
 }
 
-fs::path peerRenderer() {
+fs::path runningExecutable() {
 #ifdef _WIN32
   std::wstring name(32768, L'\0');
   const auto length = GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));
   if (length == 0 || length >= name.size()) return {};
   name.resize(length);
-  return fs::path(name).parent_path() / "VulkanSceneRenderer.exe";
+  return fs::path(name);
 #else
   std::error_code error;
   const auto executable = fs::canonical("/proc/self/exe", error);
   if (error) return {};
+  return executable;
+#endif
+}
+
+fs::path peerRenderer() {
+  const auto executable = runningExecutable();
+  if (executable.empty()) return {};
+#ifdef _WIN32
+  return executable.parent_path() / "VulkanSceneRenderer.exe";
+#else
   return executable.parent_path() / "VulkanSceneRenderer";
 #endif
 }
@@ -134,6 +148,40 @@ std::string safeDiagnostic(const char* message) {
   return Json::parse(Json(text).dump(-1, ' ', true, Json::error_handler_t::replace)).get<std::string>();
 }
 
+fs::path diagnosticTarget(const fs::path& input) {
+  const auto absolute = fs::absolute(input);
+  if (!absolute.has_filename()) throw CaptureError(ErrorCode::Io, "diagnostic target requires a file or directory name");
+  const auto parent = fs::canonical(absolute.parent_path());
+  if (!fs::is_directory(parent)) throw CaptureError(ErrorCode::Io, "diagnostic target parent is not a directory");
+  return parent / absolute.filename();
+}
+
+bool sameDiagnosticPath(const fs::path& first, const fs::path& second) {
+#ifdef _WIN32
+  return CompareStringOrdinal(first.c_str(), -1, second.c_str(), -1, TRUE) == CSTR_EQUAL;
+#else
+  return first == second;
+#endif
+}
+
+Json packageBuild(const fs::path& executable) {
+  const auto path = executable.parent_path() / "build-info.json";
+  std::error_code error;
+  if (!fs::is_regular_file(fs::symlink_status(path, error)) || error || fs::file_size(path, error) > (1u << 20) || error)
+    return nullptr;
+  std::ifstream input(path, std::ios::binary);
+  if (!input) return nullptr;
+  const auto source = Json::parse(input, nullptr, false);
+  if (!source.is_object()) return nullptr;
+  Json metadata = Json::object();
+  for (const auto* key : {"version", "source_commit", "configuration", "platform", "vulkan_api"}) {
+    const auto value = source.find(key);
+    if (value != source.end() && value->is_string() && value->get_ref<const std::string&>().size() <= 256)
+      metadata[key] = *value;
+  }
+  return metadata.empty() ? Json(nullptr) : metadata;
+}
+
 template <typename Body>
 auto checked(Body body) {
   try {
@@ -150,6 +198,107 @@ auto checked(Body body) {
 }
 
 } // namespace
+
+int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePath,
+                            const fs::path& datasetOutput, const Options& options) {
+  fs::path destination;
+  try {
+    destination = diagnosticTarget(reportPath);
+    if (fs::exists(fs::symlink_status(destination)))
+      throw CaptureError(ErrorCode::Conflict, "diagnostic report already exists; choose a fresh --output file");
+  } catch (const CaptureError&) {
+    throw;
+  } catch (const std::exception& error) {
+    throw CaptureError(ErrorCode::Io, "Choose a report filename in an existing writable directory: " + safeDiagnostic(error.what()));
+  }
+
+  Json report{{"schema", "container.capture-diagnostics"}, {"version", 1}, {"ok", false},
+      {"captureApp", {{"name", "ContainerCapture"}, {"apiVersion", protocolVersion}}},
+      {"renderer", {{"status", "unavailable"}}}, {"device", nullptr},
+      {"backends", {{"vulkanOffscreen", {{"enabled", false}, {"scope", "not-tested"}}},
+                    {"deferredRaster", {{"supported", false}}}}},
+      {"recipe", {{"supportedSchema", "container.sensor-capture-recipe"}, {"supportedVersion", 1},
+                  {"status", "not-requested"}}}, {"output", {{"status", "not-requested"}}}};
+
+  auto& captureApp = report["captureApp"];
+  try {
+    const auto executable = runningExecutable();
+    const auto hash = util::FingerprintFileContent(executable);
+    captureApp["build"] = {{"sha256", hash.digest}, {"byteSize", hash.byteSize}};
+    if (const auto package = packageBuild(executable); !package.is_null()) captureApp["package"] = package;
+  } catch (const std::exception& error) {
+    captureApp["buildError"] = safeDiagnostic(error.what());
+  }
+
+  if (!recipePath.empty()) {
+    auto& receipt = report["recipe"];
+    try {
+      const Recipe recipe(recipePath);
+      receipt.update({{"status", "valid"}, {"sampleCount", recipe.sampleCount()}});
+    } catch (const std::exception& error) {
+      receipt.update({{"status", "invalid"}, {"message", safeDiagnostic(error.what())},
+                      {"action", "Check the v1 recipe, class sidecars, and source asset paths against the dataset example."}});
+    }
+  }
+
+  if (!datasetOutput.empty()) {
+    auto& output = report["output"];
+    try {
+      auto requested = fs::absolute(datasetOutput);
+      if (!requested.has_filename() && requested.has_relative_path()) requested = requested.parent_path();
+      const auto target = diagnosticTarget(requested);
+      if (sameDiagnosticPath(target, destination) || fs::exists(fs::symlink_status(target)))
+        throw CaptureError(ErrorCode::Conflict, "A new batch needs a fresh directory distinct from the report file");
+      const StagingDirectory probe(target.parent_path());
+      util::writeFileAtomically(probe.path() / "write-check.txt", "ContainerCapture dataset output diagnostic\n",
+                                util::AtomicFilePublication::CreateNew);
+      output.update({{"status", "writable"}, {"checked", "create-directory-and-publish-file-in-parent"}});
+    } catch (const std::exception& error) {
+      output.update({{"status", "unwritable"}, {"message", safeDiagnostic(error.what())},
+                     {"action", "Choose a fresh dataset directory under an existing writable parent."}});
+    }
+  }
+
+  auto& renderer = report["renderer"];
+  try {
+    const auto executable = findRenderer(options);
+    renderer["status"] = "probe-failed";
+    const auto identity = rendererIdentity(executable);
+    const auto shaderCount = identity.at("shaderFiles").size();
+    renderer["executable"] = identity.at("executable");
+    renderer["compiledShaderCount"] = shaderCount;
+    if (const auto package = packageBuild(executable); !package.is_null()) renderer["package"] = package;
+    const StagingDirectory staging(fs::canonical(fs::temp_directory_path()));
+    const auto probe = probeDatasetRuntime(executable, staging.path());
+    renderer["build"] = probe.at("build");
+    report["device"] = probe.at("device");
+    report["backends"] = probe.at("backends");
+    if (!probe.at("ok").get<bool>()) {
+      renderer["status"] = probe.at("error").value("stage", "") == "vulkan-device" ? "unsupported-device" : "probe-failed";
+      renderer["error"] = probe.at("error");
+    } else if (shaderCount == 0) {
+      renderer.update({{"status", "missing-shaders"}, {"error", {{"message", "No compiled shader files beside the renderer."},
+                            {"action", "Restore the spv_shaders directory from the matching dataset package."}}}});
+    } else {
+      renderer["status"] = "ready";
+    }
+  } catch (const std::exception& error) {
+    renderer["error"] = {{"message", safeDiagnostic(error.what())},
+                         {"action", "Use the matching VulkanSceneRenderer from the complete dataset capture package."}};
+  }
+
+  const bool ok = renderer["status"] == "ready" && report["recipe"]["status"] != "invalid" &&
+                  report["output"]["status"] != "unwritable";
+  report["ok"] = ok;
+  try {
+    util::writeFileAtomically(destination, report.dump(2, ' ', false, Json::error_handler_t::replace) + '\n',
+                              util::AtomicFilePublication::CreateNew);
+  } catch (const std::exception& error) {
+    throw CaptureError(ErrorCode::Io, "Cannot write the diagnostic report. Choose a new filename in a writable directory: " +
+                       safeDiagnostic(error.what()));
+  }
+  return ok ? 0 : 1;
+}
 
 std::string_view errorCodeName(ErrorCode code) noexcept {
   switch (code) {

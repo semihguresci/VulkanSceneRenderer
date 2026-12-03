@@ -1,0 +1,38 @@
+{
+  "schema": "container.gltf-sensor-labels",
+  "version": 1,
+  "backgroundId": 0,
+  "source": {
+    "primary": {
+      "sha256": "190ef6a7cd8c4364faa0baec2fe33f0f4a546474fdc2c82165e6e443d0536b3a",
+      "byteSize": 3946
+    },
+    "dependencies": [],
+    "metersPerSourceUnit": 1,
+    "sceneIndex": 0
+  },
+  "classes": [
+    {
+      "semanticId": 4027121697,
+      "name": "Drive plate"
+    },
+    {
+      "semanticId": 3355377665,
+      "name": "Mount plate"
+    }
+  ],
+  "instances": [
+    {
+      "nodeIndex": 0,
+      "instanceIndex": null,
+      "instanceId": 4027724801,
+      "semanticId": 4027121697
+    },
+    {
+      "nodeIndex": 1,
+      "instanceIndex": null,
+      "instanceId": 4027724803,
+      "semanticId": 3355377665
+    }
+  ]
+}

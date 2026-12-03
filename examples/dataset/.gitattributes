@@ -1,0 +1,2 @@
+# The label sidecar identifies the glTF by its exact bytes.
+assembly.gltf text eol=lf

@@ -1,0 +1,103 @@
+{
+  "schema": "container.sensor-capture-recipe",
+  "version": 1,
+  "units": {
+    "length": "meters",
+    "angle": "radians",
+    "worldFrame": "REP-103"
+  },
+  "seed": "470",
+  "classMap": "classes.json",
+  "camera": {
+    "intrinsics": {
+      "width": 128,
+      "height": 96,
+      "fx": 106.25,
+      "fy": 87.375,
+      "cx": 65.25,
+      "cy": 45.125,
+      "nearMeters": 0.1,
+      "farMeters": 8.0
+    },
+    "worldFromBase": {
+      "xyz": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          0
+        ]
+      ],
+      "rpy": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          0
+        ]
+      ]
+    }
+  },
+  "channels": [
+    "RGB",
+    "Z",
+    "InstanceID",
+    "ClassID",
+    "N"
+  ],
+  "sources": [
+    {
+      "id": "assembly",
+      "group": "assembly",
+      "asset": "assembly.gltf",
+      "labels": "assembly.labels.json",
+      "sceneIndex": 0,
+      "metersPerSourceUnit": 1,
+      "sampleCount": 1,
+      "materialVariants": [
+        -1
+      ]
+    }
+  ],
+  "splits": {
+    "assembly": "validation"
+  },
+  "appearance": {
+    "lighting": [
+      {
+        "name": "Studio",
+        "direction": [
+          1,
+          0,
+          0
+        ],
+        "color": [
+          1,
+          1,
+          1
+        ],
+        "intensity": 0,
+        "environmentIntensity": 0
+      }
+    ],
+    "backgrounds": [
+      [
+        0.02,
+        0.02,
+        0.02
+      ]
+    ]
+  }
+}

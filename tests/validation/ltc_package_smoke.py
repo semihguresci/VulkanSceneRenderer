@@ -33,27 +33,51 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def runtime_hashes(root):
+def safe_relative(name):
+    require(isinstance(name, str), f"Invalid package relative path: {name!r}")
+    relative = PurePosixPath(name)
+    require(relative.parts and relative.as_posix() == name and not relative.is_absolute()
+            and all(part != ".." and not part.endswith((".", " "))
+                    and not any(ord(ch) < 32 or ch in '<>:"\\|?*' for ch in part)
+                    for part in relative.parts), f"Invalid package relative path: {name!r}")
+    return relative
+
+
+def runtime_files(root):
     files = [*root.glob("*.exe"), *root.glob("*.dll"),
              *(root / "spv_shaders").glob("*.spv"),
              *(root / "materials/ltc").glob("*")]
-    return {path.relative_to(root).as_posix(): sha256(path)
-            for path in sorted(files) if path.is_file()}
+    return sorted(path for path in files if path.is_file())
+
+
+def runtime_hashes(root):
+    return {path.relative_to(root).as_posix(): sha256(path) for path in runtime_files(root)}
 
 
 def inspect_package(root, archive):
     require(root.is_dir() and archive.is_file(), "Runtime directory and archive must exist")
+    root = root.resolve(strict=True)
     info = json.loads((root / "build-info.json").read_text(encoding="utf-8-sig"))
     require(re.fullmatch(r"[0-9a-f]{40}", info["source_commit"]) is not None,
             "Package source_commit must be a complete Git commit")
     require(info["configuration"] == "Release" and info["platform"] == "windows-x64",
             "This smoke check requires a Windows x64 Release package")
     expected = info["runtime_sha256"]
-    require(all(PurePosixPath(name).as_posix() == name and not PurePosixPath(name).is_absolute()
-                and ".." not in PurePosixPath(name).parts and "\\" not in name
-                for name in expected), "Manifest paths must be normalized relative paths")
-    actual = runtime_hashes(root)
-    require(actual == expected, "Extracted EXE/DLL/SPIR-V/LTC files differ from the package manifest")
+    require(isinstance(expected, dict), "Package runtime hash table must be an object")
+    normalized = set()
+    for name, digest in expected.items():
+        relative = safe_relative(name)
+        key = name.casefold()
+        require(key not in normalized and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest),
+                f"Duplicate manifest path or invalid SHA-256: {name!r}")
+        normalized.add(key)
+        path = (root / relative).resolve(strict=True)
+        require(path.is_relative_to(root) and path.is_file() and sha256(path) == digest,
+                f"Extracted payload differs from build-info.json: {name}")
+    native_files = {path.relative_to(root).as_posix() for path in runtime_files(root)}
+    require("VulkanSceneRenderer.exe" in native_files and native_files <= expected.keys(),
+            "Extracted EXE/DLL/SPIR-V/LTC inventory is incomplete or absent from the package manifest")
+    actual = {name: expected[name] for name in sorted(native_files)}
     dlls = {path.name for path in root.glob("*.dll")}
     shaders = list((root / "spv_shaders").glob("*.spv"))
     ltc_files = {path.name for path in (root / "materials/ltc").iterdir() if path.is_file()}
@@ -92,16 +116,20 @@ def inspect_package(root, archive):
         require(info == archive_info, "Extracted and archived build manifests differ")
         prefix = manifest_name.removesuffix("build-info.json")
         archive_payload = set()
+        archive_names = set()
         for entry in package.namelist():
             if not entry.startswith(prefix) or entry.endswith("/"):
                 continue
             relative = entry.removeprefix(prefix)
-            path = PurePosixPath(relative)
+            path = safe_relative(relative)
+            key = relative.casefold()
+            require(key not in archive_names, f"Duplicate package archive path: {entry}")
+            archive_names.add(key)
             if ((len(path.parts) == 1 and path.suffix.lower() in (".exe", ".dll"))
                     or (relative.startswith("spv_shaders/") and path.suffix.lower() == ".spv")
                     or relative.startswith("materials/ltc/")):
                 archive_payload.add(relative)
-        require(archive_payload == set(expected), "Archive runtime file set differs from its payload manifest")
+        require(archive_payload == native_files, "Archive EXE/DLL/SPIR-V/LTC inventory differs from the extraction")
         for name, digest in expected.items():
             require(hashlib.sha256(package.read(prefix + name)).hexdigest() == digest,
                     "Archived payload differs from build-info.json: " + name)
