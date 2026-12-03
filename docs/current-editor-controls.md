@@ -45,10 +45,12 @@ preview stays at the top of the panel. Scroll down to reach the seek controls
 and stream details in a short dock. [Local video playback](display-and-image-export.md#review-a-local-video)
 
 The [Windows replay](../tests/validation/editor_shell_windows_runtime_regression.py)
-uses a [local model and video fixture](../tests/validation/editor_shell_fixture.py).
-It exercises docking, selection, undo, resize, model replacement and layout
-restore through native window events. Run it from a Visual Studio developer
-shell to write PNGs and a JSON report.
+and [Linux X11 replay](../tests/validation/docked_editor_shell_x11_runtime_regression.py)
+use the same [local model and video fixture](../tests/validation/editor_shell_fixture.py).
+They exercise docking, selection, undo, resize, model replacement and layout
+restore through native window events. Run the Windows replay from a Visual
+Studio developer shell and the Linux replay on an isolated X11 display with
+Xvfb and `xdotool`. Each writes PNGs and a JSON report.
 
 Open **View → Camera player** to display live cameras and recorded tracks
 together. Adjust **Columns**, pin a tile, or use the shared session timeline
