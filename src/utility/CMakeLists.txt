@@ -147,6 +147,20 @@ target_compile_features(VulkanSceneRenderer_a2ui PUBLIC cxx_std_23)
 target_include_directories(VulkanSceneRenderer_a2ui PUBLIC ${_UTILITY_INCLUDE_DIR})
 target_link_libraries(VulkanSceneRenderer_a2ui PUBLIC nlohmann_json::nlohmann_json)
 
+find_package(Threads REQUIRED)
+add_library(VulkanSceneRenderer_assistant AssistantSession.cpp AssistantHttpTransport.cpp)
+target_compile_features(VulkanSceneRenderer_assistant PUBLIC cxx_std_23)
+target_link_libraries(VulkanSceneRenderer_assistant PUBLIC VulkanSceneRenderer_a2ui PRIVATE Threads::Threads)
+if(WIN32)
+    target_link_libraries(VulkanSceneRenderer_assistant PRIVATE winhttp)
+else()
+    find_package(CURL 7.68 QUIET)
+    if(CURL_FOUND)
+        target_compile_definitions(VulkanSceneRenderer_assistant PRIVATE CONTAINER_ASSISTANT_HAS_CURL=1)
+        target_link_libraries(VulkanSceneRenderer_assistant PRIVATE CURL::libcurl)
+    endif()
+endif()
+
 add_library(VulkanSceneRenderer_ui
     A2uiPanel.cpp
     GltfAnimationControls.cpp
@@ -196,6 +210,7 @@ target_link_libraries(VulkanSceneRenderer_ui PUBLIC
     VulkanSceneRenderer_openvdb_processing
     PRIVATE
     VulkanSceneRenderer_a2ui
+    VulkanSceneRenderer_assistant
     nlohmann_json::nlohmann_json
     tinyxml2::tinyxml2
     VulkanSceneRenderer_gpu_hardware_monitor

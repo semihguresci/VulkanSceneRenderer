@@ -586,6 +586,11 @@ add_custom_test(gpu_timing_assistant_tests
     VulkanSceneRenderer_renderer VulkanSceneRenderer_a2ui)
 set_tests_properties(gpu_timing_assistant_tests PROPERTIES LABELS "cpu;editor")
 
+add_custom_test(assistant_session_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/assistant_session_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_assistant)
+set_tests_properties(assistant_session_tests PROPERTIES LABELS "cpu;editor" TIMEOUT 150)
+
 add_custom_test(review_project_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/review_project_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_review_project)
