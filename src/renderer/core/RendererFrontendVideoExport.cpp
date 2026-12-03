@@ -202,8 +202,10 @@ void RendererFrontend::drawVideoExport() {
     rationalInput("Output seconds per tick", state.draft.encoder.timeBase);
     if (state.variable) ImGui::InputScalar("Final duration (ticks)", ImGuiDataType_S64, &state.finalDuration);
     else rationalInput("Frames per second", state.frameRate);
-    const bool codecAvailable = video::VideoEncoder::supportsEncoding(state.draft.encoder.encoding);
-    if (available && !codecAvailable) ImGui::TextWrapped("This FFmpeg build lacks the selected encoder.");
+    const bool codecAvailable = video::VideoEncoder::supportsEncoding(
+        state.draft.encoder.encoding, state.draft.encoder.hardware);
+    if (available && !codecAvailable)
+      ImGui::TextWrapped("No encoder is available for this format with the current video backend settings.");
     ImGui::BeginDisabled(!codecAvailable || state.inputPath.empty() || state.outputPath.empty());
     if (ImGui::Button("Start export")) {
       state.formError.clear();

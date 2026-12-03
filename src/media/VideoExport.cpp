@@ -281,8 +281,8 @@ VideoExportProgress runVideoExport(const VideoExportJob& request, const std::fun
   job.input = fs::absolute(job.input).lexically_normal();
   job.output = fs::absolute(job.output).lexically_normal();
   if (!VideoEncoder::backendAvailable()) throw std::runtime_error("Video export requires ENABLE_VIDEO_ENCODER.");
-  if (!VideoEncoder::supportsEncoding(job.encoder.encoding))
-    throw std::runtime_error("The selected encoder is unavailable in this FFmpeg build.");
+  if (!VideoEncoder::supportsEncoding(job.encoder.encoding, job.encoder.hardware))
+    throw std::runtime_error("No encoder is available for this format with the current video backend settings.");
   const auto receiptPath = videoExportReceiptPath(job.output);
   if (fs::exists(job.output) || fs::exists(receiptPath))
     throw std::invalid_argument("Choose a new video and receipt destination.");

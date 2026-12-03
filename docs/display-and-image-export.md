@@ -274,9 +274,12 @@ python -B tests/validation/video_review_windows_runtime_regression.py `
 Build with `ENABLE_VIDEO_ENCODER=ON` to enable **View → Video export** and the
 headless `--export-video FILE` command. The encoder and decoder options are
 independent. On Windows they use the same `CONTAINER_FFMPEG_ROOT` shared SDK.
-H.264 / MP4 requires the FFmpeg OpenH264 software encoder and even output
-dimensions. FFV1 / Matroska preserves RGB losslessly and supports variable
-frame durations with FFmpeg 6.1 or later. [FFmpeg’s OpenH264 documentation](https://ffmpeg.org/ffmpeg-codecs.html#libopenh264) ·
+H.264 / MP4 requires even output dimensions. Use FFmpeg with OpenH264 for
+software encoding, or configure a supported Vulkan Video or NVIDIA hardware
+encoder. Include OpenH264 to retain software fallback. FFV1 / Matroska preserves
+RGB losslessly and supports variable frame durations with FFmpeg 6.1 or later.
+[Hardware video setup](bim-live-robot-sensors.md#enable-hardware-video) ·
+[FFmpeg’s OpenH264 documentation](https://ffmpeg.org/ffmpeg-codecs.html#libopenh264) ·
 [FFmpeg’s muxing documentation](https://ffmpeg.org/doxygen/trunk/group__lavf__encoding.html)
 
 Choose a source and a new destination in the dock, or load a JSON export job
