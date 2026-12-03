@@ -666,10 +666,96 @@ def verify_crop(args, work, source, backend):
     return report
 
 
+def make_coded_format_track(args, work):
+    # Keep one Matroska track and switch its in-band HEVC parameter sets at an IDR.
+    count, rate = 12, 12
+    dimensions = WIDTH * 2, HEIGHT * 2
+    formats = "yuv420p", "yuv420p10le"
+    options = ["-nostdin", "-hide_banner", "-v", "error"]
+    raw_files = []
+    for segment, pixel_format in enumerate(formats):
+        directory = work / pixel_format
+        directory.mkdir()
+        for index in range(count):
+            chart_id = segment * count + index
+            make_numbered_chart(directory, chart_id)
+            with Image.open(directory / f"chart-{chart_id:03d}.png") as chart:
+                chart.resize(dimensions, Image.Resampling.NEAREST).save(directory / f"frame-{index:02d}.png")
+        raw = work / f"{pixel_format}.hevc"
+        command([args.x265 or args.ffmpeg, *options, "-framerate", str(rate), "-i", directory / "frame-%02d.png",
+                 "-vf", f"scale=out_color_matrix=bt709:out_range=tv,format={pixel_format}", "-threads", "1", "-an",
+                 "-c:v", "libx265", "-preset", "fast", "-crf", "12", "-x265-params",
+                 f"repeat-headers=1:bframes=0:keyint={count}:scenecut=0:pools=1:frame-threads=1",
+                 "-colorspace", "bt709", "-color_range", "tv", "-f", "hevc", raw])
+        raw_files.append(raw)
+    joined = work / "coded-formats.hevc"
+    joined.write_bytes(b"".join(path.read_bytes() for path in raw_files))
+    movie = joined.with_suffix(".mkv")
+    # The elementary streams have no file-level timestamps. Supply a continuous
+    # presentation clock when remuxing without replacing the parameter sets.
+    command([args.ffmpeg, *options, "-f", "hevc", "-i", joined, "-map", "0:v:0", "-c", "copy", "-bsf:v",
+             f"setts=pts=N/({rate}*TB):dts=N/({rate}*TB):duration=1/({rate}*TB)", movie])
+    stream, frames, timestamps = read_frames(args.ffprobe, movie)
+    expected_formats = [pixel_format for pixel_format in formats for _ in range(count)]
+    require(stream["codec_name"] == "hevc" and [frame["pix_fmt"] for frame in frames] == expected_formats
+            and all((frame["width"], frame["height"]) == dimensions for frame in frames)
+            and [i for i, frame in enumerate(frames) if frame["key_frame"]] == [0, count]
+            and timestamps[0] == 0 and all(a < b for a, b in zip(timestamps, timestamps[1:])),
+            "The HEVC fixture did not establish the expected 8-to-10-bit switch in a continuous track")
+    ids, colors = visible_frames(args.ffmpeg, movie, len(frames))
+    require(ids == list(range(len(frames))), "Independent HEVC decoding lost or reordered the witness charts")
+    expected = [{"pts": int(frame["pts"]), "pixelFormat": frame["pix_fmt"], "id": chart_id,
+                 "width": frame["width"], "height": frame["height"], "rgb": rgb}
+                for frame, chart_id, rgb in zip(frames, ids, colors, strict=True)]
+    return movie, Fraction(stream["time_base"]), expected, count - 1
+
+
+def verify_coded_format_seek(args, work):
+    movie, time_base, expected, last_eight_bit = make_coded_format_track(args, work)
+    target_pts = expected[last_eight_bit]["pts"]
+    original = fingerprint(movie)
+    report = {"passed": False, "source": str(movie), "fingerprint": original, "timeBase": str(time_base), "seekPts": target_pts,
+              "independentFrames": expected, "decoders": {}}
+    for mode in ("software", "cuda"):
+        environment = hardware_settings(mode, "software")
+        if mode == "cuda":
+            environment["CONTAINER_VIDEO_DECODE_DEVICE"] = str(args.cuda_coded_format_seek)
+        result, = json.loads(command([args.media_probe, "-", "--seek-pts", str(target_pts), movie],
+                                     env=environment))["tracks"]
+        report["decoders"][mode] = result
+        write_json(work / "results.json", report)
+        hardware_details(result["decodeHardware"], mode, movie.name)
+        base = result["timeBase"]
+        require(result["codec"] == "hevc" and result["pixelFormat"] == expected[0]["pixelFormat"]
+                and Fraction(base["numerator"], base["denominator"]) == time_base
+                and len(result["frames"]) == len(expected), f"{mode} changed the coded stream or dropped frames")
+        witnesses = [(f"sequential frame {i}", frame, reference)
+                     for i, (frame, reference) in enumerate(zip(result["frames"], expected, strict=True))]
+        witnesses.extend((("seek", result["seek"], expected[last_eight_bit]),
+                          ("seek successor", result["seekNext"], expected[last_eight_bit + 1])))
+        for label, frame, reference in witnesses:
+            label = f"{mode} {label} at PTS {reference['pts']}"
+            require(frame is not None, f"{label} returned no frame")
+            hardware = hardware_details(frame["hardware"], mode, label)
+            if mode == "cuda":
+                require(hardware["device"] == f"cuda device {args.cuda_coded_format_seek}",
+                        f"{label} did not use the requested CUDA device: {hardware}")
+            for key in ("pts", "pixelFormat", "id", "width", "height"):
+                require(frame[key] == reference[key], f"{label} reported {key} {frame[key]!r}, expected {reference[key]!r}")
+            require(frame["rgbaBytes"] == frame["width"] * frame["height"] * 4
+                    and max_rgb_delta([frame["rgb"]], [reference["rgb"]]) <= 24,
+                    f"{label} did not preserve the independent chart colors in tightly packed RGBA")
+    require(fingerprint(movie) == original, "The coded-format comparison changed its source video")
+    report["passed"] = True
+    write_json(work / "results.json", report)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for label in ("build-dir", "output-dir", "x264", "ffmpeg", "ffprobe"):
+    for label in ("build-dir", "output-dir", "ffmpeg", "ffprobe"):
         parser.add_argument("--" + label, type=Path, required=True)
+    parser.add_argument("--x264", type=Path, help="FFmpeg with libx264 for the H.264 fixtures")
+    parser.add_argument("--x265", type=Path, help="Optional FFmpeg with libx265 for --cuda-coded-format-seek (defaults to --ffmpeg)")
     parser.add_argument("--probe-exe", type=Path, help="Reuse a matching private editor probe executable")
     parser.add_argument("--media-probe", type=Path, help="Use the explicitly built video_hardware_probe target")
     parser.add_argument("--backend", default="vulkan", choices=("vulkan", "cuda"))
@@ -680,6 +766,8 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--fixture-only", action="store_true", help="Prepare and independently validate the fixture without launching the native app")
     modes.add_argument("--api-only", action="store_true", help="Run only the production media API benchmark and its fallback witnesses")
+    modes.add_argument("--cuda-coded-format-seek", type=int, metavar="DEVICE_ORDINAL",
+                       help="Qualify exact seeks across an HEVC 8-to-10-bit switch on the specified CUDA device")
     modes.add_argument("--physical-decode-only", type=int, metavar="DEVICE_ORDINAL",
                        help="Force both Vulkan directions on a physical GPU with H.264 decode and no H.264 encode capability")
     modes.add_argument("--simulated-decode-only-layer-dir", type=Path, metavar="DIRECTORY",
@@ -692,8 +780,17 @@ def main():
     physical = args.physical_decode_only is not None
     simulated = args.simulated_decode_only_layer_dir is not None
     restricted_decode = physical or simulated
-    require(12 <= args.frames <= 160 and (restricted_decode or args.fixture_only or args.api_only or args.frames >= 96),
-            "Use 12 to 160 frames or at least 96 for interactive playback")
+    coded_format = args.cuda_coded_format_seek is not None
+    if coded_format:
+        if not 0 <= args.cuda_coded_format_seek <= 255 or args.no_video_icd or args.probe_exe or args.expected_revision:
+            parser.error("--cuda-coded-format-seek requires a CUDA device ordinal from 0 to 255 and uses only the media probe")
+    else:
+        if not args.x264:
+            parser.error("--x264 is required for the H.264 fixtures")
+        if args.x265:
+            parser.error("--x265 requires --cuda-coded-format-seek")
+        require(12 <= args.frames <= 160 and (restricted_decode or args.fixture_only or args.api_only or args.frames >= 96),
+                "Use 12 to 160 frames or at least 96 for interactive playback")
     if physical and not 0 <= args.physical_decode_only <= 255:
         parser.error("--physical-decode-only requires a Vulkan device ordinal from 0 to 255")
     if restricted_decode and (args.backend != "vulkan" or args.no_video_icd or args.probe_exe or args.expected_revision):
@@ -706,17 +803,21 @@ def main():
         parser.error("--simulated-decode-only-device requires the Profiles layer directory and an ordinal from 0 to 255")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     args.build_dir = args.build_dir.resolve(strict=True)
-    if not restricted_decode:
+    if not (restricted_decode or coded_format):
         args.renderer = (args.build_dir / "VulkanSceneRenderer.exe").resolve(strict=True)
     if not args.media_probe:
         args.media_probe = args.build_dir / "tests" / "video_hardware_probe.exe"
-    for name in ("x264", "ffmpeg", "ffprobe", "no_video_icd", "physical_decode_only_icd", "simulated_decode_only_layer_dir",
+    for name in ("x264", "x265", "ffmpeg", "ffprobe", "no_video_icd", "physical_decode_only_icd", "simulated_decode_only_layer_dir",
                  "probe_exe", "media_probe"):
         path = getattr(args, name)
         if path is not None and not (name == "media_probe" and args.fixture_only):
             setattr(args, name, path.resolve(strict=True))
     work = Path(mkdtemp(prefix="video-hardware-", dir=args.output_dir.resolve()))
     print(f"Native hardware video evidence {work}", flush=True)
+    if coded_format:
+        verify_coded_format_seek(args, work)
+        print("CUDA coded-format seek regression passed", flush=True)
+        return
     if physical:
         environment = hardware_settings("vulkan", "vulkan", vk_icd=args.physical_decode_only_icd,
                                         shared_device=args.physical_decode_only)

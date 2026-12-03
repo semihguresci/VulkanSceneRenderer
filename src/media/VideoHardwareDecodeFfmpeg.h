@@ -2,6 +2,7 @@
 
 #include "VideoHardwareFfmpeg.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <new>
@@ -61,6 +62,7 @@ class HardwareDecode {
 
   void useSoftware(std::string reason) {
     backend_ = VideoHardwareBackend::Software;
+    framePools_.clear();
     device_ = {};
     info_ = {VideoHardwareBackend::Software, {}, std::move(reason), 0};
     callbackFailure_ = nullptr;
@@ -70,7 +72,6 @@ class HardwareDecode {
 
   const VideoHardwareInfo& info() const noexcept { return info_; }
   bool enabled() const noexcept { return backend_ != VideoHardwareBackend::Software; }
-  AVPixelFormat sourceFormat() const noexcept { return sourceFormat_; }
 
   void check(int result, const char* operation) const {
     if (backend_ == VideoHardwareBackend::Software) return;
@@ -82,11 +83,17 @@ class HardwareDecode {
 
   // Transfer only a successfully decoded hardware frame. Keep the stream's
   // original timestamps, color metadata, packet correlation and side data.
-  void receive(AVFrame& frame) {
-    if (backend_ == VideoHardwareBackend::Software) return;
+  AVPixelFormat receive(AVFrame& frame) {
+    if (backend_ == VideoHardwareBackend::Software) return static_cast<AVPixelFormat>(frame.format);
     check(0, "");
     if (!frame.hw_frames_ctx || frame.format != format_)
       throw HardwareDecodeFailure(failure("The decoder did not return the selected hardware frame format."));
+    const auto pool = std::ranges::find_if(framePools_, [&](const auto& entry) {
+      return entry.reference->buffer == frame.hw_frames_ctx->buffer;
+    });
+    if (pool == framePools_.end())
+      throw HardwareDecodeFailure(failure("The decoder returned a frame from an unknown hardware surface pool."));
+    const auto sourceFormat = pool->sourceFormat;
     if ((frame.flags & AV_FRAME_FLAG_CORRUPT) || frame.decode_error_flags)
       throw HardwareDecodeFailure(failure("The hardware decoder returned a corrupt frame."));
     const auto release = [](AVFrame* value) { av_frame_free(&value); };
@@ -102,14 +109,16 @@ class HardwareDecode {
     // Left/top cropping remains pending until the frame is in host memory.
     if (host->crop_left || host->crop_top || host->crop_right || host->crop_bottom) {
       constexpr auto cropError = "The hardware transfer cannot preserve the software decoder's frame crop.";
-      if (!preservesCropAlignment(*host)) throw HardwareDecodeFailure(failure(cropError));
+      if (!preservesCropAlignment(*host, sourceFormat)) throw HardwareDecodeFailure(failure(cropError));
       if (const int result = av_frame_apply_cropping(host.get(), 0); result < 0)
         throw HardwareDecodeFailure(failure(cropError, result));
     }
     av_frame_unref(&frame);
     av_frame_move_ref(&frame, host.get());
+    discardUnusedFramePools();
     if (info_.backend != backend_)
       info_ = {backend_, device_.name, attemptFailures_, kSurfaceLimit};
+    return sourceFormat;
   }
 
  private:
@@ -122,14 +131,18 @@ class HardwareDecode {
     VideoHardwareBackend backend;
     AVPixelFormat format;
   };
+  struct FramePool {
+    AvBufferRefPtr reference;
+    AVPixelFormat sourceFormat;
+  };
 
   std::string failure(std::string_view operation, int ffmpegResult = 0) const {
     return describeHardwareVideoFailure(backend_, device_.name, operation, ffmpegResult);
   }
 
-  bool preservesCropAlignment(const AVFrame& host) const {
-    if (host.crop_left == 0 || host.format == sourceFormat_) return true;
-    const auto* source = av_pix_fmt_desc_get(sourceFormat_);
+  static bool preservesCropAlignment(const AVFrame& host, AVPixelFormat sourceFormat) {
+    if (host.crop_left == 0 || host.format == sourceFormat) return true;
+    const auto* source = av_pix_fmt_desc_get(sourceFormat);
     if (!source) return false;
     int step[4]{};
     av_image_fill_max_pixsteps(step, nullptr, source);
@@ -140,6 +153,10 @@ class HardwareDecode {
       if (((host.crop_left >> shift) * static_cast<size_t>(step[plane])) % 32 != 0) return false;
     }
     return true;
+  }
+
+  void discardUnusedFramePools() {
+    std::erase_if(framePools_, [](const auto& pool) { return av_buffer_get_ref_count(pool.reference.get()) == 1; });
   }
 
   static const AVCodecHWConfig* framesConfig(const AVCodec& codec, AVHWDeviceType type) {
@@ -216,7 +233,15 @@ class HardwareDecode {
       recordFailure(failure("Could not initialize the hardware decode surface pool.", result));
       return false;
     }
-    sourceFormat_ = context.sw_pix_fmt;
+    // A reordered frame can still reference an earlier pool after get_format
+    // negotiates new coded properties. Use the format of the frame's own pool.
+    AvBufferRefPtr poolReference(av_buffer_ref(frames.get()));
+    if (!poolReference) {
+      recordFailure(failure("Could not retain the hardware decode surface pool.", AVERROR(ENOMEM)));
+      return false;
+    }
+    discardUnusedFramePools();
+    framePools_.push_back({std::move(poolReference), context.sw_pix_fmt});
     context.hw_frames_ctx = frames.release();
     return true;
   }
@@ -278,9 +303,10 @@ class HardwareDecode {
   VideoHardwareOptions options_;
   VideoHardwareInfo info_;
   std::vector<Candidate> candidates_;
+  std::vector<FramePool> framePools_;
   size_t nextCandidate_{};
   VideoHardwareBackend backend_{VideoHardwareBackend::Software};
-  AVPixelFormat format_{AV_PIX_FMT_NONE}, sourceFormat_{AV_PIX_FMT_NONE};
+  AVPixelFormat format_{AV_PIX_FMT_NONE};
   std::shared_ptr<std::atomic_uint32_t> inUse_;
   const char* callbackFailure_{};
   std::string attemptFailures_;
