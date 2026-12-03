@@ -444,6 +444,10 @@ void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& dir
   auto& capture = sensorCameraCapture_;
   if (!svc_.config.sensorCameraPlayback || !capture.directory.empty())
     throw std::logic_error("Sensor camera playback is unavailable or has already started");
+  if (svc_.config.sensorCameraPlayback->frames.empty())
+    throw std::invalid_argument("Sensor camera playback requires a nonempty frame schedule");
+  if (svc_.config.sensorCameraPlayback->stereo && !svc_.config.sensorBenchmarkPath.empty())
+    throw std::invalid_argument("Sensor camera benchmark requires single-camera playback");
   std::string labelManifest;
   if (const auto& gltfLabels = svc_.config.sensorGltfLabels) {
     if (svc_.config.sensorCameraPlayback->movingBim)
@@ -521,6 +525,11 @@ void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& dir
     throw std::runtime_error("The metric scale cannot be represented in the camera pass");
   capture.inFlight.resize(svc_.config.maxFramesInFlight);
   capture.directory = directory;
+  if (svc_.config.sensorCameraPlayback->stereo) {
+    if (!std::filesystem::create_directory(directory / "left") ||
+        !std::filesystem::create_directory(directory / "right"))
+      throw std::runtime_error("Could not create fresh stereo camera output directories");
+  }
   if (!svc_.config.sensorBenchmarkPath.empty())
     initializeSensorCameraBenchmark();
   container::util::writeFileAtomically(directory / "labels.json", labelManifest,
@@ -633,16 +642,20 @@ void RendererFrontend::restoreSensorCameraModel() {
 }
 
 void RendererFrontend::requestSensorCameraFrame(
-    const container::robotics::SensorCameraFrame& frame) {
+    const container::robotics::SensorCameraFrame& frame, SensorCameraEye eye) {
   auto& capture = sensorCameraCapture_;
   if (capture.directory.empty() || capture.requested || screenshot_.pending)
     throw std::logic_error("Sensor capture has no session or already has a pending frame");
 
-  if (svc_.config.sensorCameraPlayback->movingBim)
+  const auto& playback = *svc_.config.sensorCameraPlayback;
+  if (eye == SensorCameraEye::Right && !playback.stereo)
+    throw std::logic_error("Right camera requires stereo playback");
+  if (playback.movingBim)
     applySensorMovingBim(frame.tick);
-  capture.camera = calibratedRenderCamera(svc_.config.sensorCameraPlayback->settings,
+  const auto& settings = eye == SensorCameraEye::Right ? playback.stereo->right : playback.settings;
+  capture.camera = calibratedRenderCamera(settings,
       rendererFromSensorFrame(frame, capture.metersPerRendererUnit), capture.metersPerRendererUnit);
-  capture.requested = frame;
+  capture.requested = SensorCameraObservation{frame, eye};
   screenshot_.sceneLinear = true;
   screenshot_.pending = true;
 }
@@ -856,6 +869,45 @@ void RendererFrontend::submitSensorCameraFrame(uint32_t frameSlot) {
   screenshot_.pending = false;
 }
 
+void RendererFrontend::recordSensorStereoEye(
+    const SensorCameraObservation& observation, std::span<const SceneDataCapturePixel> surfaces) {
+  auto& capture = sensorCameraCapture_;
+  const auto& playback = *svc_.config.sensorCameraPlayback;
+  const auto& rig = *playback.stereo;
+  const auto sampleIndex = observation.frame.sampleIndex;
+  auto& pair = capture.pendingStereo[sampleIndex];
+  if (capture.pendingStereo.size() > capture.inFlight.size() + 1)
+    throw std::logic_error("Stereo camera capture has too many incomplete pairs");
+
+  auto& eye = pair.eyes[observation.eye == SensorCameraEye::Right ? 1 : 0];
+  if (eye)
+    throw std::logic_error("Stereo camera captured an eye twice for the same sample");
+  eye.emplace();
+  eye->frame = observation.frame;
+  // The mapped readback belongs to a reusable GPU slot. A pair may arrive in
+  // either order, so retain an owned depth and surface-ID snapshot per eye.
+  eye->surfaces.resize(surfaces.size());
+  std::ranges::transform(surfaces, eye->surfaces.begin(), [](const SceneDataCapturePixel& surface) {
+    return robotics::StereoSurfacePixel{surface.depth, surface.objectId};
+  });
+  if (!pair.eyes[0] || !pair.eyes[1]) return;
+
+  const auto& left = *pair.eyes[0];
+  const auto& right = *pair.eyes[1];
+  if (left.frame.tick != right.frame.tick || left.frame.seconds != right.frame.seconds)
+    throw std::logic_error("Stereo camera eyes must share a committed tick");
+  const auto correspondence = robotics::computeStereoCorrespondence(
+      playback.settings, rig.right, rig.baselineMeters, left.surfaces, right.surfaces);
+  const auto encoded = encodeStereoCorrespondenceFrame(
+      correspondence, playback.settings.width, playback.settings.height, left.frame, right.frame);
+  const auto stem = std::format("pair-{:08}", sampleIndex);
+  const auto publish = container::util::AtomicFilePublication::CreateNew;
+  container::util::writeFileAtomically(capture.directory / (stem + ".exr"), encoded.exrBytes(), publish);
+  container::util::writeFileAtomically(capture.directory / (stem + ".json"), encoded.metadataJson, publish);
+  capture.pendingStereo.erase(sampleIndex);
+  ++capture.completedPairs;
+}
+
 void RendererFrontend::retireSensorCameraFrame(uint32_t frameSlot) {
   auto& capture = sensorCameraCapture_;
   if (frameSlot >= capture.inFlight.size() || !capture.inFlight[frameSlot])
@@ -871,9 +923,11 @@ void RendererFrontend::retireSensorCameraFrame(uint32_t frameSlot) {
     return pixels;
   };
   const auto& playback = *svc_.config.sensorCameraPlayback;
-  const auto& settings = playback.settings;
+  const auto& observation = *capture.inFlight[frameSlot];
+  const auto& frame = observation.frame;
+  const bool rightEye = observation.eye == SensorCameraEye::Right;
+  const auto& settings = rightEye ? playback.stereo->right : playback.settings;
   const size_t pixels = size_t(settings.width) * settings.height;
-  const auto& frame = *capture.inFlight[frameSlot];
   const auto movingDeltas = playback.movingBim
       ? std::span<const glm::dmat4>(playback.movingBim->tickDeltas.at(frame.tick))
       : std::span<const glm::dmat4>{};
@@ -892,8 +946,11 @@ void RendererFrontend::retireSensorCameraFrame(uint32_t frameSlot) {
   const auto writeStart = timeNow();
   const auto stem = std::format("frame-{:08}", frame.sampleIndex);
   const auto publish = container::util::AtomicFilePublication::CreateNew;
-  container::util::writeFileAtomically(capture.directory / (stem + ".exr"), encoded.exrBytes(), publish);
-  container::util::writeFileAtomically(capture.directory / (stem + ".json"), encoded.metadataJson, publish);
+  const auto directory = playback.stereo ? capture.directory / (rightEye ? "right" : "left") : capture.directory;
+  container::util::writeFileAtomically(directory / (stem + ".exr"), encoded.exrBytes(), publish);
+  container::util::writeFileAtomically(directory / (stem + ".json"), encoded.metadataJson, publish);
+  if (playback.stereo)
+    recordSensorStereoEye(observation, {depthLabels, pixels});
   if (auto& benchmark = capture.benchmark) {
     using Timestamps = FrameSensorReadbackTimestamps;
     SensorCameraBenchmarkSample sample{
@@ -936,7 +993,11 @@ void RendererFrontend::finishSensorCameraCapture() {
   const auto finalFenceWaitMs = capture.benchmark ? milliseconds(BenchmarkClock::now() - waitStart) : 0.0;
   for (uint32_t slot = 0; slot < capture.inFlight.size(); ++slot)
     retireSensorCameraFrame(slot);
-  if (capture.requested || capture.completed != svc_.config.sensorCameraPlayback->frames.size())
+  const auto& playback = *svc_.config.sensorCameraPlayback;
+  const auto frameCount = playback.frames.size();
+  const auto expectedObservations = playback.stereo ? 2 * frameCount : frameCount;
+  if (capture.requested || capture.completed != expectedObservations ||
+      (playback.stereo && (capture.completedPairs != frameCount || !capture.pendingStereo.empty())))
     throw std::runtime_error("Sensor camera dataset stopped before capturing every scheduled frame");
   restoreSensorCameraModel();
   const auto& simulationReportSha256 = svc_.config.sensorCameraPlayback->simulationReportSha256;
@@ -974,6 +1035,47 @@ void RendererFrontend::finishSensorCameraCapture() {
     manifest["appearance"] = {{"algorithm", "splitmix64-v1"}, {"seed", appearance->seed},
         {"lightingVariation", appearance->lightingVariation}, {"materialVariation", appearance->materialVariation},
         {"directionalGain", capture.lighting.directional}, {"environmentGain", capture.lighting.environment}};
+  }
+  if (const auto& rig = playback.stereo) {
+    const auto eyeManifest = [](const robotics::SensorCameraSettings& settings, std::string_view eye) {
+      return nlohmann::json{
+          {"intrinsics", {{"width", settings.width}, {"height", settings.height}, {"fx", settings.fx},
+                          {"fy", settings.fy}, {"cx", settings.cx}, {"cy", settings.cy},
+                          {"nearMeters", settings.nearMeters}, {"farMeters", settings.farMeters}}},
+          {"frameImagePattern", std::format("{}/frame-%08d.exr", eye)},
+          {"frameMetadataPattern", std::format("{}/frame-%08d.json", eye)}};
+    };
+    using Status = robotics::StereoMatchStatus;
+    manifest["schema"] = "container.stereo-camera-dataset";
+    manifest["version"] = 1;
+    manifest["frameCount"] = capture.completedPairs;
+    manifest["sourceKind"] = gltfLabels ? "gltf" : "bim";
+    manifest["build"] = rendererBuildMetadata();
+    manifest["pixelOrigin"] = "top-left";
+    manifest["pixelCenters"] = "i+0.5,j+0.5";
+    manifest["worldFrame"] = "REP-103 metres";
+    manifest["cameraAxes"] = "+X right, +Y up, -Z forward";
+    manifest["matrixLayout"] = "column-major";
+    manifest["depthConvention"] = "positive optical-axis distance in metres";
+    manifest.erase("frameImagePattern");
+    manifest.erase("frameMetadataPattern");
+    manifest["left"] = eyeManifest(playback.settings, "left");
+    manifest["right"] = eyeManifest(rig->right, "right");
+    manifest["baselineMeters"] = rig->baselineMeters;
+    manifest["leftFromRight"] = nlohmann::json::array({
+        {1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {rig->baselineMeters, 0, 0, 1}});
+    manifest["pairImagePattern"] = "pair-%08d.exr";
+    manifest["pairMetadataPattern"] = "pair-%08d.json";
+    manifest["timing"] = {{"ticksPerSecond", playback.schedule.ticksPerSecond()},
+        {"framesPerSecondMilliHz", playback.schedule.samplesPerSecondMilliHz()},
+        {"firstTick", playback.frames.front().tick}, {"lastCapturedTick", playback.frames.back().tick}};
+    manifest["disparityConvention"] = "source-minus-target-pixels";
+    manifest["statusCodes"] = {{"valid", static_cast<uint32_t>(Status::Valid)},
+        {"invalidSourceDepth", static_cast<uint32_t>(Status::InvalidSourceDepth)},
+        {"outOfImage", static_cast<uint32_t>(Status::OutOfImage)},
+        {"occluded", static_cast<uint32_t>(Status::Occluded)},
+        {"invalidTargetDepth", static_cast<uint32_t>(Status::InvalidTargetDepth)},
+        {"unresolved", static_cast<uint32_t>(Status::Unresolved)}};
   }
   container::util::writeFileAtomically(capture.directory / "dataset.json", manifest.dump(2) + '\n',
       container::util::AtomicFilePublication::CreateNew);

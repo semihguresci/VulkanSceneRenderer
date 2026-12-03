@@ -351,7 +351,7 @@ namespace {
 Json readSpec(std::string_view specJson) {
   auto spec = parseJson(specJson, "spec", maxSpecBytes);
   checkKeys(spec, "spec", {"schema", "version", "intrinsics", "timing", "baseFromCamera", "worldFromBase",
-                            "worldFromCamera", "distortion", "depthNoise", "rgbNoise", "appearance"});
+                            "worldFromCamera", "distortion", "depthNoise", "rgbNoise", "appearance", "stereo"});
   requireSchema(spec, "spec", "container.sensor-camera");
   return spec;
 }
@@ -369,6 +369,23 @@ glm::dmat4 readWorldFromCamera(const Json& pose) {
   }
   validateSensorCameraFrame({.worldFromCamera = matrix});
   return matrix;
+}
+
+SensorStereoRig readStereoRig(const Json& value, SensorCameraSettings& left) {
+  checkKeys(value, "stereo", {"baselineMeters", "rightCx"});
+  const auto baseline = number(value, "stereo", "baselineMeters");
+  if (!positiveFloat(baseline))
+    invalid("stereo.baselineMeters", "must be a positive distance representable by the renderer");
+  const auto& lens = left.distortion;
+  const bool distorted = lens && (lens->k1 || lens->k2 || lens->k3 || lens->p1 || lens->p2);
+  if (distorted || left.depthNoiseStdDevMeters > 0.0 || left.depthDropoutProbability > 0.0)
+    invalid("stereo", "requires rectified pinhole intrinsics and unmodified depth");
+  left.distortion.reset();
+  auto right = left;
+  right.cx = numberOr(value, "stereo", "rightCx", left.cx);
+  validateSensorCameraSettings(right);
+  (void)sensorCameraProjection(right);
+  return {baseline, std::move(right)};
 }
 
 SensorCameraPlayback makePlayback(const Json& spec, const Trajectory* trajectory) {
@@ -410,6 +427,8 @@ SensorCameraPlayback makePlayback(const Json& spec, const Trajectory* trajectory
   const auto frameCount = schedule.samplesThrough(lastTick);
   if (frameCount > maxPlaybackFrames) invalid("timing.lastTick", "would produce more than 1024 camera frames");
   SensorCameraPlayback playback{.settings = settings, .schedule = schedule};
+  if (const auto stereo = spec.find("stereo"); stereo != spec.end())
+    playback.stereo = readStereoRig(*stereo, playback.settings);
   playback.frames.reserve(static_cast<size_t>(frameCount));
   for (auto tick = firstTick; tick <= lastTick; ++tick) {
     if (!schedule.due(tick)) continue;
@@ -424,6 +443,18 @@ SensorCameraPlayback makePlayback(const Json& spec, const Trajectory* trajectory
 }
 
 } // namespace
+
+SensorCameraFrame sensorStereoRightFrame(const SensorCameraFrame& left, double baselineMeters) {
+  validateSensorCameraFrame(left);
+  if (!positiveFloat(baselineMeters))
+    invalid("stereo.baselineMeters", "must be a positive distance representable by the renderer");
+  auto right = left;
+  const glm::dvec3 origin = glm::dvec3(left.worldFromCamera[3]) +
+                            baselineMeters * glm::dvec3(left.worldFromCamera[0]);
+  right.worldFromCamera[3] = glm::dvec4(origin, 1.0);
+  validateSensorCameraFrame(right);
+  return right;
+}
 
 SensorCameraPlayback parseSensorCameraPlayback(std::string_view specJson, std::optional<std::string_view> trajectoryJson) {
   const auto spec = readSpec(specJson);

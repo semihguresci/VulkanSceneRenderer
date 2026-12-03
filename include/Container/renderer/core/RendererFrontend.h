@@ -2,6 +2,7 @@
 
 #include "Container/robotics/BimSensorLabels.h"
 #include "Container/robotics/SensorCamera.h"
+#include "Container/robotics/StereoCorrespondence.h"
 #include "Container/robotics/TwinTelemetry.h"
 
 #include "Container/renderer/core/AssetStreamingDiagnostics.h"
@@ -279,7 +280,9 @@ public:
                          bool sceneData = false);
   void beginSensorCameraCapture(const std::filesystem::path& directory);
   void writeGltfSensorLabelTemplate(const std::filesystem::path& destination);
-  void requestSensorCameraFrame(const container::robotics::SensorCameraFrame& frame);
+  enum class SensorCameraEye : uint8_t { Left, Right };
+  void requestSensorCameraFrame(const container::robotics::SensorCameraFrame& frame,
+                                SensorCameraEye eye = SensorCameraEye::Left);
   void finishSensorCameraCapture();
   void restoreSensorCameraModel();
   void saveSceneModel(const std::filesystem::path& outputPath, bool keepLinks = false);
@@ -1153,11 +1156,23 @@ private:
     std::string_view timestampStatus{"graphics queue does not support timestamps"};
     std::vector<SensorCameraBenchmarkSample> samples;
   };
+  struct SensorCameraObservation {
+    container::robotics::SensorCameraFrame frame;
+    SensorCameraEye eye;
+  };
+  struct SensorCameraStereoReadback {
+    struct Eye {
+      container::robotics::SensorCameraFrame frame;
+      std::vector<container::robotics::StereoSurfacePixel> surfaces;
+    };
+    std::array<std::optional<Eye>, 2> eyes;
+  };
   struct SensorCameraCaptureState {
     std::filesystem::path directory;
-    std::optional<container::robotics::SensorCameraFrame> requested;
+    std::optional<SensorCameraObservation> requested;
     std::optional<container::geometry::gltf::AnimatedCameraState> camera;
-    std::vector<std::optional<container::robotics::SensorCameraFrame>> inFlight;
+    std::vector<std::optional<SensorCameraObservation>> inFlight;
+    std::map<uint64_t, SensorCameraStereoReadback> pendingStereo;
     std::vector<container::robotics::BimSensorLabel> labels;
     std::vector<GltfSensorObjectLabel> gltfLabels;
     std::vector<std::vector<container::gpu::ObjectTransformUpdate>> movingBimAuthored;
@@ -1172,9 +1187,11 @@ private:
     uint64_t gltfGraphRevision{};
     uint64_t gltfObjectRevision{};
     size_t completed{};
+    size_t completedPairs{};
   } sensorCameraCapture_{};
   void bindSensorMovingBim(const BimManager& bim, const container::robotics::BimSensorLabelMap& labels);
   void applySensorMovingBim(uint64_t tick);
+  void recordSensorStereoEye(const SensorCameraObservation& observation, std::span<const SceneDataCapturePixel> surfaces);
   using CameraPlacementReadback =
       std::function<void(std::span<const SceneDataCapturePixel>, std::string_view error)>;
   struct CameraPlacementFrameStamp {

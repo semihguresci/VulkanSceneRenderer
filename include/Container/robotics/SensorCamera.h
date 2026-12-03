@@ -57,6 +57,13 @@ struct SensorCameraFrame {
   glm::dmat4 worldFromCamera{1.0};
 };
 
+struct SensorStereoRig {
+  double baselineMeters{};
+  // Parallel axes and the same calibrated raster as the left eye, with an
+  // optional independent horizontal principal point.
+  SensorCameraSettings right;
+};
+
 struct SensorCameraPlayback {
   SensorCameraSettings settings;
   SensorSchedule schedule{60, 10'000};
@@ -64,6 +71,7 @@ struct SensorCameraPlayback {
   // Exact trajectory file bytes used by loadSensorCameraPlayback, if supplied.
   std::optional<std::string> simulationReportSha256;
   std::optional<BimMovingGeometryReplay> movingBim;
+  std::optional<SensorStereoRig> stereo;
 };
 
 struct GltfSensorObjectPoses {
@@ -92,6 +100,7 @@ void validateSensorCameraFrame(const SensorCameraFrame& frame);
 [[nodiscard]] SensorCameraFrame makeSensorCameraFrame(const SensorCameraSettings& settings,
                                                        const SensorSchedule& schedule, uint64_t tick,
                                                        const SensorCameraPose& worldFromBase);
+[[nodiscard]] SensorCameraFrame sensorStereoRightFrame(const SensorCameraFrame& left, double baselineMeters);
 
 // A version-1 container.sensor-camera spec and optional version-1
 // container.bim-robotics-simulation report. Playback indexes committed base

@@ -167,6 +167,51 @@ TEST(SensorCamera, ParsesSeededIndoorEffectsWithoutChangingCameraGeometryOrTimin
   EXPECT_EQ(augmented.frames.front().tick, clean.frames.front().tick);
 }
 
+TEST(SensorCamera, StereoRigPreservesCalibrationAndMovesRightAlongLeftCameraAxis) {
+  const auto playback = parseSensorCameraPlayback(spec(R"(,
+    "stereo":{"baselineMeters":0.12,"rightCx":250.5},
+    "worldFromBase":{"xyz":[2,4,0],"rpy":[0,0,1.5707963267948966]},
+    "timing":{"firstTick":3},
+    "distortion":{})"));
+  ASSERT_TRUE(playback.stereo);
+  ASSERT_EQ(playback.frames.size(), 1u);
+  EXPECT_FALSE(playback.settings.distortion);
+  EXPECT_FALSE(playback.stereo->right.distortion);
+  EXPECT_DOUBLE_EQ(playback.stereo->baselineMeters, .12);
+  EXPECT_DOUBLE_EQ(playback.settings.cx, 240.5);
+  EXPECT_DOUBLE_EQ(playback.stereo->right.cx, 250.5);
+  EXPECT_DOUBLE_EQ(playback.stereo->right.cy, playback.settings.cy);
+  EXPECT_DOUBLE_EQ(playback.stereo->right.fx, playback.settings.fx);
+  EXPECT_DOUBLE_EQ(playback.stereo->right.farMeters, playback.settings.farMeters);
+  const auto& left = playback.frames.front();
+  const auto right = sensorStereoRightFrame(left, playback.stereo->baselineMeters);
+  EXPECT_EQ(right.tick, 3u);
+  EXPECT_EQ(right.sampleIndex, left.sampleIndex);
+  EXPECT_DOUBLE_EQ(right.seconds, left.seconds);
+  for (int axis = 0; axis < 3; ++axis)
+    EXPECT_EQ(right.worldFromCamera[axis], left.worldFromCamera[axis]);
+  // The left camera's right axis is world +X for this base yaw.
+  expectVector(glm::dvec3(right.worldFromCamera[3]), {2.12, 4, 0});
+  const auto centered = parseSensorCameraPlayback(spec(R"(,"stereo":{"baselineMeters":0.2})"));
+  ASSERT_TRUE(centered.stereo);
+  EXPECT_DOUBLE_EQ(centered.stereo->right.cx, centered.settings.cx);
+  EXPECT_FALSE(parseSensorCameraPlayback(spec()).stereo);
+}
+
+TEST(SensorCamera, RejectsInvalidStereoCalibrationAndDepthThatChangesCorrespondence) {
+  expectInvalid([&] { (void)parseSensorCameraPlayback(spec(R"(,"stereo":{"baselineMeters":0})")); },
+                "stereo.baselineMeters");
+  expectInvalid([&] { (void)parseSensorCameraPlayback(spec(R"(,"stereo":{"baselineMeters":-0.01})")); },
+                "stereo.baselineMeters");
+  expectInvalid([&] { (void)parseSensorCameraPlayback(spec(R"(,"stereo":{"baselineMeters":0.1,"rightCx":"0"})")); },
+                "stereo.rightCx");
+  expectInvalid([&] { (void)parseSensorCameraPlayback(spec(R"(,"stereo":{"baselineMeters":0.1},"distortion":{"k1":0.01})")); },
+                "stereo");
+  expectInvalid([&] { (void)parseSensorCameraPlayback(spec(R"(,"stereo":{"baselineMeters":0.1},"depthNoise":{"stdDevMeters":0.1})")); },
+                "stereo");
+  expectInvalid([&] { (void)sensorStereoRightFrame({}, 0.0); }, "stereo.baselineMeters");
+}
+
 TEST(SensorCamera, RejectsInvalidIndoorEffectSettings) {
   expectInvalid([&] { (void)parseSensorCameraPlayback(spec(R"(,"depthNoise":{"dropoutProbability":1.01})")); },
                 "depthNoise.dropoutProbability");

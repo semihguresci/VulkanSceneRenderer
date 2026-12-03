@@ -377,6 +377,66 @@ failed write or renderer invocation. The batch is finished when its progress
 state reads `complete`. A forced stop can leave private `.capture-*`
 directories. Resume verifies the sample directories under `samples/`.
 
+## Capture a rectified stereo pair
+
+Add a `stereo` object to a version-1 camera spec and use the same
+`--sensor-camera` and `--sensor-output` options.
+
+```json
+"stereo": {"baselineMeters": 0.12, "rightCx": 640.5}
+```
+
+The existing intrinsics, mount and trajectory define the left eye. The
+right eye has parallel axes and sits `baselineMeters` along the left
+camera's +X axis. Both eyes share dimensions, focal lengths, vertical
+principal point and depth range. Omit `rightCx` to use the left principal
+point. Use pinhole intrinsics and unmodified depth for stereo. Both eyes
+sample the same committed tick, including recorded BIM door poses.
+
+The version-1 `container.stereo-camera-dataset` manifest records the pair
+count, both calibrations, the column-major `leftFromRight` transform and
+the shared label map. `left/frame-00000000.exr` and
+`right/frame-00000000.exr` store the usual RGB, axial depth and labels,
+with per-eye JSON metadata. `pair-00000000.json` records the common tick,
+sample index and both camera poses. Its `pair-00000000.exr` carries FLOAT
+`LeftDisparity` and `RightDisparity` and UINT `LeftStatus` and
+`RightStatus`. The final `dataset.json` marks the capture complete.
+
+Disparity is source X minus projected X in the other eye, in pixels.
+With baseline `B`, positive axial depth `Z`, and horizontal focal length
+`fx`, the left result is `fx × B / Z + cxLeft − cxRight`. The right result
+is `−fx × B / Z + cxRight − cxLeft`. For equal principal points,
+the left disparity ranges from `fx × B / farMeters` to
+`fx × B / nearMeters`. A horizontal principal-point offset shifts that
+range and can produce a valid finite-depth zero. Pixel centres are
+`(column + 0.5, row + 0.5)` from the top-left image edge.
+[Pinhole projection reference](https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html)
+
+| Code | Correspondence status |
+| --- | --- |
+| 0 | Valid, including exact zero disparity. |
+| 1 | Invalid source depth. |
+| 2 | Projected correspondence outside the other image. |
+| 3 | Closer sampled geometry occludes the projected point. |
+| 4 | Invalid depth at the projected location in the other image. |
+| 5 | Available depth or surface identity leaves the match unresolved. |
+
+Invalid disparity samples contain NaN. The correspondence check uses
+the other eye's measured axial depth. It interpolates reciprocal depth
+between neighbouring pixel centres when their nonzero surface IDs agree
+and their depths differ by at most 5% of the nearer sample. Otherwise it
+uses the nearest centre, breaking ties toward the larger image X.
+The depth comparison uses the greater of 0.1 mm and 20 parts per million
+of source axial depth. Silhouette results reflect the available raster
+samples.
+
+Specs without a `stereo` object continue to produce single-camera datasets.
+The [native stereo regression](../tests/validation/bim_stereo_camera_windows_runtime_regression.py)
+checks analytic planes, asymmetric occlusion, a moving rig and the existing
+mono capture format. Set `CONTAINER_RUN_GPU_SENSOR_CAMERA=1` before running
+`ctest -R '^bim_stereo_camera_gpu_regression$' --output-on-failure` in a
+Windows build with the Vulkan validation layer available.
+
 ## Replay fixed-tick base poses
 
 With `ENABLE_PHYSICS=ON`, generate a trajectory using `BimRoboticsSim`:
