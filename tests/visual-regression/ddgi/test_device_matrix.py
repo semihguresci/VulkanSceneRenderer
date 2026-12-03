@@ -240,7 +240,8 @@ class DeviceMatrixTests(unittest.TestCase):
                     def capture(case, _renderer, _output, environment, _timeout, _revision, report,
                                 _check_layers, *, frame_check):
                         forced = "--no-ray-query" in case.extra
-                        calls.append((case.technique, forced, environment["CONTAINER_DDGI_ASYNC_QUEUE"]))
+                        calls.append((case.technique, forced, environment["CONTAINER_DDGI_ASYNC_QUEUE"],
+                                      case.extra[case.extra.index("--sky"):] if "--sky" in case.extra else ()))
                         supported, reason = False, "Ray queries unavailable"
                         if not forced:
                             if case.technique == "forward-raster":
@@ -266,9 +267,14 @@ class DeviceMatrixTests(unittest.TestCase):
                           patch.object(correctness_lane, "run_native_cases") as native_cases):
                         result = correctness_lane.run_correctness(renderer, root / "results", "verified", root)
                     native_cases.assert_not_called()
-                    self.assertEqual(calls, [("deferred-raster", True, "serialized"),
-                                             ("forward-raster", True, "serialized"),
-                                             ("deferred-raster", False, "auto"), ("forward-raster", False, "auto")])
+                    flat_sky = ("--sky", "plain", "--sky-horizon", "0", "0", "0")
+                    expected_calls = [("deferred-raster", True, "serialized", flat_sky),
+                                      ("forward-raster", True, "serialized", flat_sky),
+                                      ("deferred-raster", False, "auto", ()), ("forward-raster", False, "auto", ())]
+                    if expected_status == "partial":
+                        expected_calls.extend((technique, False, "auto", flat_sky)
+                                              for technique in ("deferred-raster", "forward-raster"))
+                    self.assertEqual(calls, expected_calls)
                     self.assertEqual(result["status"], expected_status)
                     self.assertEqual(result["passed"], expected_status == "partial")
                     if expected_status == "partial":
@@ -277,6 +283,10 @@ class DeviceMatrixTests(unittest.TestCase):
                                           for technique, probe in result["nativeAvailability"].items()},
                                          {"deferred-raster": "Deferred capability unavailable",
                                           "forward-raster": forward_reason})
+                        self.assertEqual({technique: probe["fallbackCase"]
+                                          for technique, probe in result["nativeAvailability"].items()},
+                                         {technique: f"native-fallback-{technique}"
+                                          for technique in ("deferred-raster", "forward-raster")})
                     else:
                         message = "disagree" if forward_supported else "Capability fallback must report a reason"
                         self.assertIn(message, result["failure"])

@@ -72,7 +72,9 @@ and capture adapter matches. Keep the other files alongside it.
   output and fresh GoogleTest XML where applicable.
 - `correctness/` retains renderer logs, captures, telemetry, actual queue
   routes, and the reasons for unsupported paths. Capability fallback requires
-  a usable raster capture with a reported reason and zero DDGI work.
+  a raster capture with a reported reason and zero DDGI work. The fallback
+  uses a flat sky, and every sampled runtime PNG must show spatial contrast
+  within a color channel.
 - Validated launches use private Khronos layer settings and discard inherited
   validation overrides. The startup, GPU contract, and native correctness
   checks require the layer to report synchronization validation as enabled.
