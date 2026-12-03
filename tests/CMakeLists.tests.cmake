@@ -3985,7 +3985,6 @@ if(ENABLE_PHYSICS)
     add_custom_test(bim_navigation_map_tests
         ${TESTS_DIR}/robotics/bim_navigation_map_tests.cpp "" ${TEST_RESULTS_DIR}
         VulkanSceneRenderer_robotics_collision_geometry)
-    target_sources(bim_navigation_map_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/robotics/BimNavigationMap.cpp)
     set_tests_properties(bim_navigation_map_tests PROPERTIES LABELS "cpu;physics;robotics" TIMEOUT 30)
 
     add_custom_test(differential_drive_tests
@@ -4043,6 +4042,13 @@ if(ENABLE_PHYSICS)
                 --twin "$<TARGET_FILE:BimRoboticsTwin>"
                 --fixtures "${TESTS_DIR}/fixtures/robotics")
         set_tests_properties(bim_fleet_missions PROPERTIES LABELS "cpu;physics;robotics" TIMEOUT 120)
+
+        add_test(NAME bim_inspection_routes
+            COMMAND "${Python3_EXECUTABLE}" -B "${TESTS_DIR}/robotics/bim_inspection_routes.py"
+                --fleet "$<TARGET_FILE:BimRoboticsFleet>"
+                --fixtures "${TESTS_DIR}/fixtures/robotics"
+                --output-dir "${TEST_RESULTS_DIR}/bim-inspection-routes")
+        set_tests_properties(bim_inspection_routes PROPERTIES LABELS "cpu;physics;robotics" TIMEOUT 180)
 
         add_test(NAME bim_navigation_protocol
             COMMAND "${Python3_EXECUTABLE}" -B "${TESTS_DIR}/robotics/bim_navigation_protocol.py"

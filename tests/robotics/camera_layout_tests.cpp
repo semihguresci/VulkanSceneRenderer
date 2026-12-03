@@ -123,6 +123,31 @@ TEST(CameraLayout, RanksAnOccludedRoomAgainstAllFeasibleCameraPairs) {
   EXPECT_EQ(result.targets[1].metSamples, 2u);
 }
 
+TEST(CameraLayout, RaycastVisibilityRequiresMatchingTargetAndSampleDepth) {
+  const auto camera = cameraAt(0);
+  const std::array samples{CameraLayoutSurfaceSample{{0.01, 0.09, -2}, glm::normalize(glm::dvec3(1, 0, 1))}};
+  const double centreDepth = 1.99 / (1.0 - 0.0625);
+  const auto hit = [&](double depth, const char* id) {
+    return [&, depth, id](glm::dvec3 from, glm::dvec3 along) -> std::optional<LidarHit> {
+      EXPECT_NEAR(from.z, -0.1, 1e-12);
+      EXPECT_NEAR(along.z, -9.9, 1e-12);
+      return LidarHit{(-depth - from.z) / along.z, id};
+    };
+  };
+  const auto clear = evaluateCameraLayoutRaycastSurface(camera, samples, "panel", 2.2, hit(centreDepth, "panel"));
+  EXPECT_EQ(clear.samples, (std::vector{State::Covered}));
+  EXPECT_EQ(clear.predictedVisible, 1u);
+  EXPECT_EQ(clear.renderedVisible, 0u);
+  EXPECT_EQ(evaluateCameraLayoutRaycastSurface(camera, samples, "panel", 2.2, hit(1.0, "wall")).samples,
+            (std::vector{State::Occluded}));
+  EXPECT_EQ(evaluateCameraLayoutRaycastSurface(camera, samples, "panel", 2.2, hit(1.0, "panel")).samples,
+            (std::vector{State::Occluded}));
+  EXPECT_EQ(evaluateCameraLayoutRaycastSurface(camera, samples, "panel", 2.2, hit(centreDepth, "wall")).samples,
+            (std::vector{State::Unknown}));
+  EXPECT_EQ(evaluateCameraLayoutRaycastSurface(camera, samples, "panel", 3.4, hit(centreDepth, "panel")).samples,
+            (std::vector{State::LowDensity}));
+}
+
 TEST(CameraLayout, CoLocatedLensesCannotSatisfyRedundancyAndUnknownsAreReported) {
   const std::array targets{CameraLayoutTarget{{.instanceId = 10, .weight = 4, .requiredViews = 2}, 2}};
   std::array cameras{cameraAt(0), cameraAt(0.0005), cameraAt(1), cameraAt(2)};

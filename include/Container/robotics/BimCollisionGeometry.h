@@ -59,4 +59,10 @@ struct BimCollisionCookOptions {
     const geometry::dotbim::Model& model, const RoboticsScene& scene,
     const BimCollisionCookOptions& options = {});
 
+// Separate inspection-camera geometry from navigation collision recipes.
+// Retain the exact opaque mesh for every supported metric representation and
+// keep the authored door identity so the query world can apply door state.
+[[nodiscard]] CookedBimCollision cookBimInspectionOpticalGeometry(
+    const geometry::dotbim::Model& model, const RoboticsScene& scene);
+
 } // namespace container::robotics

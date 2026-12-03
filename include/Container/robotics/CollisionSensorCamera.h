@@ -13,6 +13,7 @@
 namespace container::robotics {
 
 using CollisionSensorColorLookup = std::function<std::optional<std::array<uint8_t, 3>>(std::string_view entityId)>;
+using CollisionSensorLabelLookup = std::function<uint32_t(std::string_view entityId)>;
 
 struct CollisionSensorImage {
   // Top-down, row-major RGB8 pixels. Misses are black and hits without a
@@ -20,6 +21,8 @@ struct CollisionSensorImage {
   std::vector<uint8_t> rgb8;
   // Positive axial metres, with a quiet NaN for each miss.
   std::vector<float> depth32fc1;
+  // Allocated only for labelled captures. Misses and unknown entities are zero.
+  std::vector<uint32_t> instanceIds;
 };
 
 // The collision camera accepts ideal pinhole settings up to 256 pixels per
@@ -31,6 +34,6 @@ void validateCollisionSensorCameraSettings(const SensorCameraSettings& settings)
 // the metric world. Callers can exclude the sensing body from those queries.
 [[nodiscard]] CollisionSensorImage captureCollisionSensorCamera(
     const SensorCameraSettings& settings, const SensorCameraFrame& frame, const LidarCast& cast,
-    const CollisionSensorColorLookup& color = {});
+    const CollisionSensorColorLookup& color = {}, const CollisionSensorLabelLookup& label = {});
 
 } // namespace container::robotics

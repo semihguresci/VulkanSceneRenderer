@@ -170,10 +170,23 @@ bool hasMeshRepresentation(const SemanticEntity& entity) {
   });
 }
 
-} // namespace
+using OpticalRepresentationKey = std::tuple<std::string_view, std::string_view, std::string_view, uint32_t>;
 
-CookedBimCollision cookBimCollisionGeometry(const bim::Model& model, const RoboticsScene& scene,
-                                            const BimCollisionCookOptions& options) {
+OpticalRepresentationKey opticalKey(std::string_view owner, std::string_view guid,
+                                    std::string_view representation, uint32_t meshId) {
+  return {owner, owner.empty() ? guid : std::string_view{}, representation, meshId};
+}
+
+bool hasOpaqueMaterial(const bim::Model& model, const bim::Element& element) {
+  if (!std::isfinite(element.color.a) || element.color.a < 0.999f) return false;
+  if (element.materialIndex == std::numeric_limits<uint32_t>::max()) return true;
+  if (element.materialIndex >= model.materials.size()) return false;
+  const auto& material = model.materials[element.materialIndex].pbr;
+  return material.alphaMode == container::material::AlphaMode::Opaque && material.transmissionFactor == 0.0f;
+}
+
+CookedBimCollision cookBimGeometry(const bim::Model& model, const RoboticsScene& scene,
+                                  const BimCollisionCookOptions& options, bool optical) {
   if (options.maxColliders == 0 || options.maxTriangleReferences == 0)
     throw std::invalid_argument("BIM collision cooking requires positive collider and triangle budgets");
 
@@ -192,6 +205,17 @@ CookedBimCollision cookBimCollisionGeometry(const bim::Model& model, const Robot
       entry->second = nullptr;
   }
   std::map<VariantKey, Variant> variants;
+  std::map<OpticalRepresentationKey, bool> opaque;
+  if (optical) {
+    for (const auto& element : model.elements) {
+      if (element.isRepresentationOnly || element.geometryKind != bim::GeometryKind::Mesh) continue;
+      const auto& owner = element.semanticSourceId.empty() ? element.sourceId : element.semanticSourceId;
+      const auto key = opticalKey(owner, element.guid, element.sourceId, element.meshId);
+      const bool qualifies = hasOpaqueMaterial(model, element);
+      const auto [entry, inserted] = opaque.try_emplace(key, qualifies);
+      if (!inserted) entry->second = entry->second && qualifies;
+    }
+  }
   size_t triangleReferences = 0;
   const auto appendCollider = [&](BimCollider collider) {
     if (result.colliders.size() == options.maxColliders)
@@ -200,7 +224,11 @@ CookedBimCollision cookBimCollisionGeometry(const bim::Model& model, const Robot
   };
 
   for (const auto& entity : scene.entities) {
-    const auto recipe = recipeFor(entity);
+    if (optical && (entity.kind == SemanticKind::Space || entity.kind == SemanticKind::Opening ||
+                    !hasMeshRepresentation(entity))) continue;
+    const auto recipe = optical
+        ? std::optional(Recipe{entity.kind == SemanticKind::Door ? BimColliderKind::DoorMesh : BimColliderKind::StaticMesh})
+        : recipeFor(entity);
     if (!recipe) {
       if ((entity.kind == SemanticKind::Other || entity.kind == SemanticKind::Unknown) &&
           hasMeshRepresentation(entity))
@@ -220,6 +248,14 @@ CookedBimCollision cookBimCollisionGeometry(const bim::Model& model, const Robot
         result.diagnostics.push_back({entity.id, representation.sourceId,
                                       std::string(code), std::string(message)});
       };
+      if (optical) {
+        const auto key = opticalKey(entity.sourceId, entity.guid, representation.sourceId, representation.meshId);
+        const auto material = opaque.find(key);
+        if (material == opaque.end() || !material->second) {
+          diagnostic("unsupported-optical-material", "The representation has no supported opaque material evidence.");
+          continue;
+        }
+      }
       const auto found = ranges.find(representation.meshId);
       const auto* range = found == ranges.end() ? nullptr : found->second;
       if (!range || range->firstIndex > model.indices.size() || range->indexCount == 0 ||
@@ -304,8 +340,12 @@ CookedBimCollision cookBimCollisionGeometry(const bim::Model& model, const Robot
       result.diagnostics.push_back({entity.id, {}, "invalid-dynamic-box",
                                     "The model does not supply finite positive box extents."});
     } else if (accepted == 0) {
-      result.diagnostics.push_back({entity.id, {}, "collision-representation-unavailable",
-                                    "No authored mesh was usable for this collision recipe."});
+      if (optical)
+        result.diagnostics.push_back({entity.id, {}, "optical-representation-unavailable",
+                                      "No opaque authored metric mesh was usable for inspection."});
+      else
+        result.diagnostics.push_back({entity.id, {}, "collision-representation-unavailable",
+                                      "No authored mesh was usable for this collision recipe."});
     }
   }
 
@@ -316,6 +356,17 @@ CookedBimCollision cookBimCollisionGeometry(const bim::Model& model, const Robot
                     second.originMeters.x, second.originMeters.y, second.originMeters.z);
   });
   return result;
+}
+
+} // namespace
+
+CookedBimCollision cookBimCollisionGeometry(const bim::Model& model, const RoboticsScene& scene,
+                                            const BimCollisionCookOptions& options) {
+  return cookBimGeometry(model, scene, options, false);
+}
+
+CookedBimCollision cookBimInspectionOpticalGeometry(const bim::Model& model, const RoboticsScene& scene) {
+  return cookBimGeometry(model, scene, {}, true);
 }
 
 } // namespace container::robotics

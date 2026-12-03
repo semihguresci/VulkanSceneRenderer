@@ -44,6 +44,7 @@ TEST(CollisionSensorCamera, UsesPixelCentersAndReturnsAxialDepthAtOffAxisHits) {
   EXPECT_EQ(index, 4u);
   EXPECT_EQ(image.depth32fc1, (std::vector<float>{2, 2, 2, 2}));
   EXPECT_EQ(image.rgb8, (std::vector<uint8_t>{11, 22, 33, 44, 55, 66, 180, 180, 180, 11, 22, 33}));
+  EXPECT_TRUE(image.instanceIds.empty());
 }
 
 TEST(CollisionSensorCamera, FollowsMountedCameraAxesAndTranslationInRep103) {
@@ -79,13 +80,14 @@ TEST(CollisionSensorCamera, ClipsToAxialPlanesAndLeavesMissesBlackAndNaN) {
         const auto fraction = (-planeDepths.at(index++) - origin.z) / displacement.z;
         if (fraction < 0 || fraction > 1) return std::nullopt;
         return LidarHit{fraction, "uncolored"};
-      });
+      }, {}, [](std::string_view entity) { return entity == "uncolored" ? 7u : 0u; });
   ASSERT_EQ(image.depth32fc1.size(), 4u);
   EXPECT_TRUE(std::isnan(image.depth32fc1[0]));
   EXPECT_EQ(image.depth32fc1[1], 1.0f);
   EXPECT_EQ(image.depth32fc1[2], 3.0f);
   EXPECT_TRUE(std::isnan(image.depth32fc1[3]));
   EXPECT_EQ(image.rgb8, (std::vector<uint8_t>{0, 0, 0, 180, 180, 180, 180, 180, 180, 0, 0, 0}));
+  EXPECT_EQ(image.instanceIds, (std::vector<uint32_t>{0, 7, 7, 0}));
 }
 
 TEST(CollisionSensorCamera, RejectsRayLengthsOutsideThePhysicsRangeAtCalibration) {

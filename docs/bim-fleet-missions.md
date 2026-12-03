@@ -6,6 +6,9 @@ progress and committed robot poses on one simulation clock. The checked-in
 doorway mission sends an inspector through an open door on the lower floor
 while a second robot surveys the upper floor.
 
+To generate waypoints and camera headings from IFC targets, see the
+[BIM inspection route workflow](bim-inspection-routes.md).
+
 ## Run the doorway mission
 
 Build with physics enabled and run from the repository root. The output

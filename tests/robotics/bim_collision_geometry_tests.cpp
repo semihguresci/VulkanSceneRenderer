@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 
@@ -83,6 +85,9 @@ TEST(BimCollisionGeometry, PreservesNativeHostOpeningAndExcludesVirtualOpeningGe
   EXPECT_EQ(wall.mesh->indices.size(), model.meshRanges.front().indexCount);
   EXPECT_TRUE(intersectsWall(wall, -.12, .47));
   EXPECT_FALSE(intersectsWall(wall, -.52, .47));
+  const auto optics = cookBimInspectionOpticalGeometry(model, scene);
+  ASSERT_EQ(optics.colliders.size(), 1u);
+  EXPECT_FALSE(intersectsWall(optics.colliders.front(), -.52, .47));
 }
 
 bim::Model meshFixture() {
@@ -154,6 +159,44 @@ TEST(BimCollisionGeometry, SeparatesDoorMeshesFromDynamicBoxes) {
   EXPECT_FALSE(collision.colliders[1].mesh);
   EXPECT_EQ(collision.colliders[1].originMeters, glm::dvec3(1, .5, 1.5));
   EXPECT_EQ(collision.colliders[1].halfExtents, glm::vec3(1, .5, 1.5));
+}
+
+TEST(BimCollisionGeometry, InspectsExactOpaqueEquipmentWithoutChangingPhysicalColliders) {
+  auto model = meshFixture();
+  model.materials.resize(1);
+  model.materials[0].pbr.alphaMode = container::material::AlphaMode::Blend;
+  RoboticsScene scene{.frame = {.metersPerRendererUnit = 1.0}};
+  const auto append = [&](std::string id, std::string type, uint32_t materialIndex) {
+    auto product = entity(id, std::move(type), glm::dmat4(1));
+    product.sourceId = id;
+    model.elements.push_back({.meshId = 7, .sourceId = product.representations.front().sourceId,
+                              .materialIndex = materialIndex, .semanticSourceId = id});
+    scene.entities.push_back(std::move(product));
+  };
+  constexpr auto unassigned = std::numeric_limits<uint32_t>::max();
+  append("door", "IfcDoor", unassigned);
+  append("equipment", "IfcDistributionElement", unassigned);
+  append("furniture", "IfcFurniture", unassigned);
+  append("transparent", "IfcFurniture", 0);
+
+  const auto physical = cookBimCollisionGeometry(model, scene);
+  ASSERT_EQ(physical.colliders.size(), 3u);
+  EXPECT_EQ(physical.colliders[1].kind, BimColliderKind::DynamicBox);
+  EXPECT_FALSE(physical.colliders[1].mesh);
+
+  const auto optical = cookBimInspectionOpticalGeometry(model, scene);
+  ASSERT_EQ(optical.colliders.size(), 3u);
+  EXPECT_EQ(optical.colliders[0].kind, BimColliderKind::DoorMesh);
+  EXPECT_EQ(optical.colliders[1].entityId, "equipment");
+  EXPECT_EQ(optical.colliders[2].entityId, "furniture");
+  for (const auto& collider : optical.colliders) {
+    ASSERT_TRUE(collider.mesh);
+    EXPECT_EQ(collider.mesh->indices.size(), model.indices.size());
+    EXPECT_FALSE(collider.supportCandidate);
+  }
+  ASSERT_EQ(optical.diagnostics.size(), 2u);
+  EXPECT_EQ(optical.diagnostics[0].entityId, "transparent");
+  EXPECT_EQ(optical.diagnostics[0].code, "unsupported-optical-material");
 }
 
 TEST(BimCollisionGeometry, DiagnosesInvalidMeshesAndUnknownUnitsAndEnforcesBudgets) {
