@@ -952,6 +952,8 @@ private:
   std::shared_ptr<LiveRobotSensorState> liveRobotSensors_;
   struct VideoReviewState;
   std::shared_ptr<VideoReviewState> videoReview_;
+  struct VideoExportState;
+  std::shared_ptr<VideoExportState> videoExport_;
   struct CameraPlacementState;
   std::shared_ptr<CameraPlacementState> cameraPlacement_;
   struct PhotoRegistrationState;
@@ -1476,6 +1478,7 @@ private:
   void drawLiveRobotPose(glm::dvec3 position, double yaw, const robotics::TwinSensorFrustum* camera);
   void retireLiveRobotPreviews();
   void drawLocalVideoReview();
+  void drawVideoExport();
   void attachVideoReviewUpload(FrameRecordParams&);
   void commitVideoReviewUpload();
   void retireVideoReviewResources();

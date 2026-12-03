@@ -269,6 +269,81 @@ python -B tests/validation/video_review_windows_runtime_regression.py `
   --ffmpeg-bin C:/SDK/ffmpeg/bin --output-dir out/video-review
 ```
 
+## Export a timestamped video
+
+Build with `ENABLE_VIDEO_ENCODER=ON` to enable **View → Video export** and the
+headless `--export-video FILE` command. The encoder and decoder options are
+independent. On Windows they use the same `CONTAINER_FFMPEG_ROOT` shared SDK.
+H.264 / MP4 requires the FFmpeg OpenH264 software encoder and even output
+dimensions. FFV1 / Matroska preserves RGB losslessly and supports variable
+frame durations with FFmpeg 6.1 or later. [FFmpeg’s OpenH264 documentation](https://ffmpeg.org/ffmpeg-codecs.html#libopenh264) ·
+[FFmpeg’s muxing documentation](https://ffmpeg.org/doxygen/trunk/group__lavf__encoding.html)
+
+Choose a source and a new destination in the dock, or load a JSON export job
+into the same controls. The output fits the full source image into the requested
+size, with black bars when the aspect ratios differ. Choose top-left display
+orientation or a vertical flip. H.264 exposes a target bitrate and encodes
+BT.709 limited-range YUV. FFV1 keeps full-range RGB. Both use an sRGB transfer.
+
+| Source | Input | Image policy |
+| --- | --- | --- |
+| Render queue PNGs | Ordered frame manifest | Display sRGB. Declare whether the source captures include editor UI. |
+| Recorded camera | Completed mono BIM v1 or glTF v2 sensor-camera dataset folder | Convert full-resolution scene-linear RGB to display sRGB with channel clipping. |
+| Live robot RGB | One local live sensor snapshot stream | Use the original RGB samples before preview masking. **Use current robot feed** selects the stream already open in the editor. |
+
+The recorded movie contains RGB. The original calibrated EXRs, metric depth,
+UINT labels and normals stay in the dataset. For older capture manifests with
+no native clock, declare `sourceTimeBase` and use the exact tick rational that
+created the capture. The exporter checks the sidecar times against that clock.
+
+```json
+{
+  "version": 1,
+  "source": "recordedCamera",
+  "input": "capture-dataset",
+  "output": "camera-review.mkv",
+  "width": 1920,
+  "height": 1080,
+  "encoding": "ffv1Matroska",
+  "timing": "vfr",
+  "timeBase": {"numerator": 1, "denominator": 1000},
+  "sourceTimeBase": {"numerator": 1, "denominator": 1000},
+  "finalDurationPts": 40,
+  "orientation": "topLeft",
+  "color": "linearToSrgb"
+}
+```
+
+```powershell
+cmake -S . -B out/build/windows-release -DENABLE_VIDEO_ENCODER=ON -DCONTAINER_FFMPEG_ROOT=C:/SDK/ffmpeg
+cmake --build out/build/windows-release --target VulkanSceneRenderer
+out/build/windows-release/VulkanSceneRenderer.exe --export-video camera-job.json
+```
+
+Paths in the job are relative to the job file. Select `cfr` and supply
+`frameRate` as a rational in frames per second to space output frames evenly.
+Select `vfr` and supply `finalDurationPts` to preserve the intervals between
+source ticks. In either mode, the chosen time base must represent each interval
+exactly. Matroska stores time in milliseconds. Use `h264Mp4` for MP4 and an
+optional `bitrate` in bits per second. Use `displaySrgb` for viewport and live
+sources. A direct `renderQueue` job includes `includesUi` and points to a JSON
+manifest with `version`, `timeBase` and ordered `frames`. Each entry has `path`
+relative to the manifest, `tick`, `frameIndex`, and `includesUi`. Camera
+provenance can be included as `cameraNode` or `angleDegrees`.
+
+Offline exports read the source in order and do not drop frames. A live queue
+holds four frames by default. Set `liveQueueFrames` from 1 to 8. When the queue
+fills, it drops the newest incoming frame and counts it separately from
+sequence gaps in the snapshot feed. Use **Stop and finalize** or press Ctrl+C in
+the CLI to drain the queue, or set `liveMaxFrames` to stop after observing a
+fixed number of snapshots. A session, robot or clock change also finalizes the
+current stream.
+
+The exporter writes the movie and its `.video.json` receipt only after closing
+the playable container. It uses new output paths and leaves source files in
+place. The receipt maps every source tick and frame index to presentation time
+and duration in the muxed time base, and records the stop reason and drop counts.
+
 ## Render a queue of stills and turntables
 
 Save the scenes using the editor's **Save As** command. Create a JSON job
@@ -298,6 +373,12 @@ vertical offset from the target, in scene units with +Y up.
       "width": 960,
       "height": 540,
       "output": "renders/orbit.png",
+      "video": {
+        "output": "renders/orbit.mp4",
+        "encoding": "h264Mp4",
+        "timeBase": { "numerator": 1, "denominator": 1000 },
+        "frameRate": { "numerator": 25, "denominator": 1 }
+      },
       "orbit": { "target": [0, 1, 0], "radius": 6, "height": 2, "frames": 24 }
     }
   ]
@@ -332,3 +413,8 @@ fail while the other jobs can run. Ctrl+C cancels the active job and keeps
 completed frames. The queue then advances to the next job and returns 130
 when it finishes. For a retry, choose an unused destination or move the
 completed frames and their sidecars before rendering that job again.
+
+Add `video` to a PNG job to encode the verified images after the full job
+renders. The queue uses the capture dimensions and excludes editor overlays.
+It keeps the stills and sidecars alongside the finished movie. Its video
+receipt preserves the render queue frame index and camera node or orbit angle.

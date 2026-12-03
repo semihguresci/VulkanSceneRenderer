@@ -1,6 +1,7 @@
 option(ENABLE_TESTS "Enable building and running tests" ON)
 option(ENABLE_RENDERER_MCP "Build the local renderer MCP endpoint" ON)
 option(ENABLE_VIDEO_DECODER "Build the optional FFmpeg local video decoder" OFF)
+option(ENABLE_VIDEO_ENCODER "Build the optional FFmpeg timed video encoder" OFF)
 set(CONTAINER_FFMPEG_ROOT "" CACHE PATH "FFmpeg shared SDK directory for local video")
 option(ENABLE_REFERENCE_OIDN "Build optional reference denoising with the vk_oidn 0.2.0 SDK" OFF)
 option(ENABLE_REFERENCE_OPTIX "Build optional reference denoising with NVIDIA OptiX 9.1" OFF)

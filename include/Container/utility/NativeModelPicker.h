@@ -27,6 +27,8 @@ PickNativeModelPath(GLFWwindow* owner, NativeModelPickerMode mode);
 
 [[nodiscard]] std::optional<std::filesystem::path>
 PickNativeVideoPath(GLFWwindow* owner);
+[[nodiscard]] std::optional<std::filesystem::path>
+PickNativeVideoExportJobPath(GLFWwindow* owner);
 
 // Opens a local BCF review archive using the same native picker.
 [[nodiscard]] std::optional<std::filesystem::path>
