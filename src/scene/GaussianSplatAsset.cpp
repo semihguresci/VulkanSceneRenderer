@@ -34,19 +34,22 @@ void checkStopped(std::stop_token stop) {
     fail("import cancelled");
 }
 
-void reserveField(GaussianSplatField& field, size_t count, size_t& remainingBytes, size_t& remainingGpuBytes) {
+void reserveField(GaussianSplatField& field, size_t count, size_t& remainingBytes,
+                  size_t& remainingGpuBytes, bool relightable = false) {
   const size_t bytesPerSplat = sizeof(GaussianSplat) +
-      static_cast<size_t>(field.coefficientCount) * sizeof(glm::vec3);
+      static_cast<size_t>(field.coefficientCount) * sizeof(glm::vec3) +
+      (relightable ? sizeof(GaussianSplatMaterial) : 0u);
   if (remainingBytes < sizeof(GaussianSplatField) ||
       count > (remainingBytes - sizeof(GaussianSplatField)) / bytesPerSplat)
     fail("decoded splats exceed the 512 MiB import budget");
-  const auto gpuBytesPerPoint = gaussianSplatGpuBytesPerPoint(field.coefficientCount);
+  const auto gpuBytesPerPoint = gaussianSplatGpuBytesPerPoint(field.coefficientCount, relightable);
   if (count > remainingGpuBytes / gpuBytesPerPoint)
     fail("declared splats exceed the GPU payload budget");
   remainingGpuBytes -= count * gpuBytesPerPoint;
   remainingBytes -= sizeof(GaussianSplatField) + count * bytesPerSplat;
   field.splats.reserve(count);
   field.coefficients.reserve(count * field.coefficientCount);
+  if (relightable) field.materials.reserve(count);
 }
 
 float checkedFloat(double value) {
@@ -185,6 +188,7 @@ struct PlyProperty {
 
 struct PlyHeader {
   bool ascii{false};
+  bool relightable{false};
   size_t count{0};
   size_t stride{0};
   std::vector<PlyProperty> properties;
@@ -224,7 +228,16 @@ PlyHeader readPlyHeader(std::istream& input) {
     const auto type = terms.pop();
     if (type == "end_header" && terms.pop().empty())
       break;
-    if (type.empty() || type == "comment" || type == "obj_info")
+    if (type == "comment") {
+      const auto name = terms.pop();
+      if (name.starts_with("VSR_relightable_")) {
+        if (name != "VSR_relightable_1" || !terms.pop().empty() || header.relightable)
+          fail("invalid or unsupported relightable PLY version marker");
+        header.relightable = true;
+      }
+      continue;
+    }
+    if (type.empty() || type == "obj_info")
       continue;
     if (type == "element") {
       const auto name = terms.pop();
@@ -277,6 +290,13 @@ struct PlyAttributes {
   std::array<size_t, 4> rotation;
   size_t opacity;
   std::array<std::array<size_t, 3>, kMaximumCoefficients> coefficients{};
+  struct Material {
+    std::array<size_t, 3> normal;
+    std::array<size_t, 3> albedo;
+    size_t roughness;
+    size_t metallic;
+  };
+  std::optional<Material> material;
 };
 
 PlyAttributes findPlyAttributes(const PlyHeader& header) {
@@ -299,6 +319,13 @@ PlyAttributes findPlyAttributes(const PlyHeader& header) {
   }
   for (size_t component = 0; component < attributes.rotation.size(); ++component)
     attributes.rotation[component] = attributeIndex(header, "rot_" + std::to_string(component));
+  if (header.relightable) {
+    attributes.material = PlyAttributes::Material{
+        .normal = {attributeIndex(header, "nx"), attributeIndex(header, "ny"), attributeIndex(header, "nz")},
+        .albedo = {attributeIndex(header, "albedo_0"), attributeIndex(header, "albedo_1"),
+                   attributeIndex(header, "albedo_2")},
+        .roughness = attributeIndex(header, "roughness"), .metallic = attributeIndex(header, "metallic")};
+  }
   return attributes;
 }
 
@@ -322,6 +349,22 @@ void appendPlySplat(GaussianSplatField& field, const PlyAttributes& attributes,
     const auto& channels = attributes.coefficients[coefficient];
     field.coefficients.emplace_back(checkedFloat(values[channels[0]]), checkedFloat(values[channels[1]]),
                                     checkedFloat(values[channels[2]]));
+  }
+  if (attributes.material) {
+    const auto& indices = *attributes.material;
+    const auto unitScalar = [&](size_t index) {
+      if (!(values[index] >= 0.0 && values[index] <= 1.0))
+        fail("relightable PLY albedo, roughness and metallic must be in [0, 1]");
+      return static_cast<float>(values[index]);
+    };
+    const glm::dvec3 normal{checkedFloat(values[indices.normal[0]]), checkedFloat(values[indices.normal[1]]),
+                            checkedFloat(values[indices.normal[2]])};
+    const double length = glm::length(normal);
+    if (length <= 0.0)
+      fail("relightable PLY normal must have nonzero length");
+    field.materials.push_back({.normal = glm::vec3(normal / length), .roughness = unitScalar(indices.roughness),
+        .albedo = {unitScalar(indices.albedo[0]), unitScalar(indices.albedo[1]), unitScalar(indices.albedo[2])},
+        .metallic = unitScalar(indices.metallic)});
   }
 }
 
@@ -630,6 +673,10 @@ uint32_t GaussianSplatAsset::sphericalHarmonicCoefficientCount() const {
   return count;
 }
 
+bool GaussianSplatAsset::hasRelightableMaterials() const {
+  return std::ranges::any_of(fields, [](const auto& field) { return !field.materials.empty(); });
+}
+
 GaussianSplatAsset loadGaussianSplatPly(const std::filesystem::path& path,
                                        uintmax_t maxInputBytes, std::stop_token stop,
                                        const glm::dvec3& sourceOrigin, size_t maxGpuBytes) {
@@ -655,7 +702,7 @@ GaussianSplatAsset loadGaussianSplatPly(const std::filesystem::path& path,
   auto& field = asset.fields.emplace_back();
   field.coefficientCount = attributes.coefficientCount;
   size_t remainingBytes = kMaximumDecodedBytes;
-  reserveField(field, header.count, remainingBytes, maxGpuBytes);
+  reserveField(field, header.count, remainingBytes, maxGpuBytes, header.relightable);
   std::array<char, 16384> asciiRow{};
   std::array<unsigned char, kMaximumPlyProperties * sizeof(double)> binaryRow{};
   std::array<double, kMaximumPlyProperties> values{};

@@ -1,10 +1,21 @@
 #include "lighting_structs.slang"
+#include "brdf_common.slang"
+#include "shadow_common.slang"
 #include "neural_capture_exclusion.slang"
 #define SCENE_CLIP_SET 2
 #include "scene_clip_common.slang"
 #undef SCENE_CLIP_SET
 
 [[vk::binding(0, 0)]] ConstantBuffer<CameraBuffer> camera;
+[[vk::binding(7, 0)]] ConstantBuffer<ShadowBuffer> uShadow;
+[[vk::binding(8, 0)]] Texture2DArray<float> shadowAtlas;
+[[vk::binding(9, 0)]] SamplerComparisonState shadowSampler;
+[[vk::binding(10, 0)]] TextureCube<float4> irradianceMap;
+[[vk::binding(11, 0)]] TextureCube<float4> specularMap;
+[[vk::binding(12, 0)]] Texture2D<float2> brdfLut;
+[[vk::binding(13, 0)]] SamplerState environmentSampler;
+[[vk::binding(14, 0)]] SamplerState brdfSampler;
+[[vk::binding(0, 3)]] ConstantBuffer<LightingBuffer> lighting;
 #define OIT_WRITE_SET 1
 #include "oit_write_common.slang"
 #undef OIT_WRITE_SET
@@ -27,7 +38,7 @@ struct GaussianSplatDraw
     uint footprintFilter;
     NeuralCaptureExclusionRegion* exclusions;
     uint exclusionCount;
-    uint padding;
+    uint relightable;
     float4 sectionPlane;
 };
 
@@ -37,6 +48,7 @@ struct GaussianSplatDraw
 // physical scene framebuffer pixels, including after a resize or DPI change.
 static const uint kPixelFootprintFilter = 1u;
 static const float kPixelFilterVariance = 0.1;
+static const uint kGaussianSplatMaterialFloatCount = 8u;
 
 struct SplatVertex
 {
@@ -48,6 +60,8 @@ struct SplatVertex
 #endif
     [[vk::location(1)]] nointerpolation float4 colorOpacity;
     [[vk::location(2)]] nointerpolation float distanceFromCamera;
+    [[vk::location(3)]] nointerpolation float4 normalRoughness;
+    [[vk::location(4)]] nointerpolation float metallic;
 };
 
 float3 RotateSplatAxis(float4 rotation, float3 axis)
@@ -113,6 +127,8 @@ SplatVertex vertMain(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
     output.gaussian = 0.0.xx;
     output.colorOpacity = 0.0.xxxx;
     output.distanceFromCamera = 0.0;
+    output.normalRoughness = 0.0.xxxx;
+    output.metallic = 0.0;
     const GaussianSplat splat = draw.splats[instance];
     const float4 worldCenter = mul(draw.worldFromField, float4(splat.centerOpacity.xyz, 1.0));
     const float4 clip = mul(camera.viewProj, worldCenter);
@@ -196,6 +212,23 @@ SplatVertex vertMain(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
 
     const float3 view = worldCenter.xyz - camera.cameraWorldPosition.xyz;
     output.distanceFromCamera = length(view);
+    const uint shFloats = draw.coefficientCount * 3u;
+    if (draw.relightable != 0u)
+    {
+        float* material = draw.coefficients + instance * (shFloats + kGaussianSplatMaterialFloatCount) + shFloats;
+        const float3 localNormal = float3(material[0], material[1], material[2]);
+        const float3 x = mul(basis, float3(1, 0, 0));
+        const float3 y = mul(basis, float3(0, 1, 0));
+        const float3 z = mul(basis, float3(0, 0, 1));
+        const float3 cofactorX = cross(y, z);
+        const float3 transformedNormal = cofactorX * localNormal.x + cross(z, x) * localNormal.y +
+                                         cross(x, y) * localNormal.z;
+        const float orientation = dot(x, cofactorX) < 0.0 ? -1.0 : 1.0;
+        output.normalRoughness = float4(SafeNormalize(orientation * transformedNormal, float3(0, 1, 0)), material[3]);
+        output.colorOpacity = float4(material[4], material[5], material[6], opacity);
+        output.metallic = material[7];
+        return output;
+    }
     const float3 worldDirection = view / max(output.distanceFromCamera, 1e-8);
     // Applying inverse node rotation to the viewing direction is equivalent
     // to rotating the SH coefficients. Column lengths remove authored scale.
@@ -203,7 +236,7 @@ SplatVertex vertMain(uint vertex : SV_VertexID, uint instance : SV_InstanceID)
         dot(worldDirection, normalize(mul(basis, float3(1, 0, 0)))),
         dot(worldDirection, normalize(mul(basis, float3(0, 1, 0)))),
         dot(worldDirection, normalize(mul(basis, float3(0, 0, 1)))));
-    const float3 color = EvaluateSplatColor(draw.coefficients + instance * draw.coefficientCount * 3u,
+    const float3 color = EvaluateSplatColor(draw.coefficients + instance * shFloats,
                                            draw.coefficientCount, localDirection);
     output.colorOpacity = float4(color, opacity);
     return output;
@@ -214,18 +247,49 @@ float2 GaussianFragmentNdc(float2 position)
     return position * camera.renderExtent.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
 }
 
-bool GaussianCaptureClips(float4 position)
+bool GaussianClippingEnabled()
 {
-    if (draw.exclusionCount == 0u && uSceneClip.boxClipEnabled == 0u &&
-        !any(draw.sectionPlane != 0.0.xxxx))
-        return false;
-    // Match the splat billboard depth seen by opaque surfaces and the OIT sort.
-    const float4 world = mul(camera.inverseViewProj, float4(GaussianFragmentNdc(position.xy), position.z, 1.0));
-    if (!all(isfinite(world)) || abs(world.w) <= 1e-8)
-        return false;
-    const float3 projectMetres = world.xyz / world.w;
-    return SceneClipPlanesClip(projectMetres, 1u, draw.sectionPlane) ||
-        NeuralCaptureExcludes(draw.exclusions, draw.exclusionCount, projectMetres);
+    return draw.exclusionCount != 0u || uSceneClip.boxClipEnabled != 0u || any(draw.sectionPlane != 0.0.xxxx);
+}
+
+float3 RelightGaussian(SplatVertex input, float3 world)
+{
+    const float3 albedo = input.colorOpacity.rgb;
+    const float metallic = input.metallic;
+    const float roughness = clamp(input.normalRoughness.w, 0.045, 1.0);
+    const float3 cameraForward = SafeNormalize(camera.cameraForward.xyz, float3(0, 0, -1));
+    const float3 V = all(camera.viewProj[3].xyz == 0.0)
+        ? -cameraForward : SafeNormalize(camera.cameraWorldPosition.xyz - world, -cameraForward);
+    float3 N = input.normalRoughness.xyz;
+    if (dot(N, V) < 0.0)
+        N = -N;
+    const float3 F0 = lerp(0.04.xxx, albedo, metallic);
+    const float2 envOrientation = lighting.environmentOrientation.xy;
+    const float environmentIntensity = max(lighting.environmentIntensity, 0.0);
+    const float3 diffuse = LambertIrradiance(irradianceMap.SampleLevel(environmentSampler,
+        RotateEnvironmentDirection(N, envOrientation), 0.0).rgb) * albedo;
+    const float mip = roughness * max(float(lighting.prefilteredMipCount) - 1.0, 0.0);
+    const float3 reflected = specularMap.SampleLevel(environmentSampler,
+        RotateEnvironmentDirection(reflect(-V, N), envOrientation), mip).rgb;
+    const float2 brdf = brdfLut.SampleLevel(brdfSampler, float2(saturate(dot(N, V)), roughness), 0.0);
+    const float3 specular = SpecularIblReflectance(F0, brdf);
+    float3 result = environmentIntensity * (DiffuseIblWeight(specular, metallic) * diffuse + specular * reflected);
+
+    if (LightAffectsReceiver(lighting.lightReceiverLinks, lighting.lightReceiverLinksReady,
+                            lighting.directionalReceiverCollection, 0u))
+    {
+        const float3 L = SafeNormalize(-lighting.directionalDirection.xyz, float3(0, 1, 0));
+        const float3 radiance = lighting.directionalColorIntensity.rgb * lighting.directionalColorIntensity.a;
+        float visibility = 1.0;
+        if (lighting.shadowEnabled != 0u && dot(N, L) > 0.0 && any(radiance > 0.0.xxx))
+        {
+            const float viewDepth = max(dot(world - camera.cameraWorldPosition.xyz, cameraForward), 0.0);
+            visibility = ComputeShadowFactor(world, N, lighting.directionalDirection.xyz, viewDepth,
+                                             uShadow, shadowAtlas, shadowSampler);
+        }
+        result += EvaluatePbrDirectLight(albedo, F0, metallic, roughness, N, V, L, visibility * radiance);
+    }
+    return max(result, 0.0.xxx);
 }
 
 float CameraDistanceDepth(float4 position, float distanceFromCamera)
@@ -259,14 +323,31 @@ void fragMain(SplatVertex input
     if (alpha <= 0.0)
         return;
     const bool siteCapture = (draw.colorFlags & OIT_NODE_NEURAL_GAUSSIAN) != 0u;
-    if (siteCapture && GaussianCaptureClips(input.position))
-        return;
+    const bool clipping = siteCapture && GaussianClippingEnabled();
+    const bool relightable = draw.relightable != 0u;
+    float3 color = input.colorOpacity.rgb;
+    if (clipping || relightable)
+    {
+        // Use the same billboard depth for project clipping, shadows and the OIT sort.
+        const float4 homogeneous = mul(camera.inverseViewProj,
+            float4(GaussianFragmentNdc(input.position.xy), input.position.z, 1.0));
+        if (all(isfinite(homogeneous)) && abs(homogeneous.w) > 1e-8)
+        {
+            const float3 world = homogeneous.xyz / homogeneous.w;
+            if (clipping && (SceneClipPlanesClip(world, 1u, draw.sectionPlane) ||
+                NeuralCaptureExcludes(draw.exclusions, draw.exclusionCount, world)))
+                return;
+            if (relightable)
+                color = RelightGaussian(input, world);
+        }
+        else if (relightable)
+            return;
+    }
     const uint2 pixel = uint2(input.position.xy);
     const uint index = draw.boundedOitReservation != 0u ? AllocateBoundedOitNode(pixel) : AllocateOitNode(pixel);
     if (index == INVALID_NODE_INDEX)
         return;
     uint flags = draw.colorFlags;
-    float3 color = input.colorOpacity.rgb;
     if (siteCapture && (flags & OIT_NODE_SRGB_GAUSSIAN) != 0u)
     {
         color = OitDecodeSrgb(color);

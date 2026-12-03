@@ -2,6 +2,7 @@
 
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/effects/GaussianSplatPass.h"
+#include "Container/renderer/lighting/LightingManager.h"
 #include "Container/renderer/pipeline/RuntimeShaderCompiler.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
 #include "Container/renderer/resources/FrameResourceManager.h"
@@ -50,6 +51,7 @@ void RendererFrontend::ensureGaussianSplatPass() {
       activeShaderReload_ ? activeShaderReload_->directory : container::util::executableDirectory(),
       subs_.frameResourceManager->lightingLayout(),
       subs_.frameResourceManager->oitLayout(),
+      subs_.lightingManager->lightDescriptorSetLayout(),
       resources_.renderPasses.lighting, resources_.renderPasses.forwardLighting,
       resources_.renderPasses.deferredLightingMsaa);
   subs_.gaussianSplatPass = std::move(next);
@@ -62,6 +64,7 @@ void RendererFrontend::createGaussianSplatPipelines(
   subs_.gaussianSplatPass->createPipelines(
       shaderDirectory, subs_.frameResourceManager->lightingLayout(),
       subs_.frameResourceManager->oitLayout(),
+      subs_.lightingManager->lightDescriptorSetLayout(),
       resources_.renderPasses.lighting, resources_.renderPasses.forwardLighting,
       resources_.renderPasses.deferredLightingMsaa);
 }

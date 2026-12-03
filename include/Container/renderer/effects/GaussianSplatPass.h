@@ -68,6 +68,7 @@ public:
   // Rebuild after the existing graphics scopes retire. Uploaded assets survive.
   void createPipelines(const std::filesystem::path& shaderRoot,
                        VkDescriptorSetLayout frameLightingLayout, VkDescriptorSetLayout oitLayout,
+                       VkDescriptorSetLayout lightLayout,
                        RenderingPassHandle scalarLightingPass, RenderingPassHandle forwardMsaaLightingPass,
                        RenderingPassHandle deferredMsaaLightingPass);
   void releasePipelines() noexcept;

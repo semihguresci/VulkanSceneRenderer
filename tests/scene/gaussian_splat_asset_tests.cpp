@@ -11,8 +11,10 @@
 #include <cmath>
 #include <fstream>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace container::scene {
@@ -33,7 +35,9 @@ protected:
     std::filesystem::remove(path_, ignored);
   }
 
-  void write(bool ascii, size_t vertexCount = 1, size_t higherCoefficients = 45) {
+  void write(bool ascii, size_t vertexCount = 1, size_t higherCoefficients = 45,
+             std::string_view comment = "Graphdeco fixture",
+             std::span<const std::pair<std::string, float>> extraProperties = {}) {
     std::vector<std::pair<std::string, float>> properties{
         {"z", 30.0f}, {"y", 20.0f}, {"x", 10.0f}, {"nx", 0.0f},
         {"rot_0", 0.70710678f}, {"rot_1", 0.0f}, {"rot_2", 0.0f}, {"rot_3", 0.70710678f},
@@ -41,10 +45,11 @@ protected:
         {"opacity", std::log(3.0f)}, {"f_dc_0", 0.2f}, {"f_dc_1", 0.3f}, {"f_dc_2", 0.4f}};
     for (size_t i = 0; i < higherCoefficients; ++i)
       properties.emplace_back("f_rest_" + std::to_string(i), static_cast<float>(i + 1));
+    properties.insert(properties.end(), extraProperties.begin(), extraProperties.end());
     std::ofstream file(path_, std::ios::binary);
     ASSERT_TRUE(file);
     file << "ply\r\nformat " << (ascii ? "ascii" : "binary_little_endian") << " 1.0\r\n"
-         << "comment Graphdeco fixture\r\nelement vertex " << vertexCount << "\r\n";
+         << "comment " << comment << "\r\nelement vertex " << vertexCount << "\r\n";
     for (const auto& property : properties)
       file << "property float " << property.first << "\r\n";
     file << "element face 0\r\nproperty list uchar int vertex_indices\r\nend_header\r\n";
@@ -101,6 +106,43 @@ TEST_F(GaussianSplatPlyTest, RejectsTruncatedPartialOverBudgetAndCancelledInput)
   source.request_stop();
   EXPECT_THROW((void)loadGaussianSplatPly(path_, 8192, source.get_token()), std::runtime_error);
   EXPECT_EQ(loadGaussianSplatPly(path_, 8192).sphericalHarmonicCoefficientCount(), 1);
+}
+
+TEST_F(GaussianSplatPlyTest, ReadsMarkedRelightingMaterialsWithinTheSharedGpuBudget) {
+  const std::pair<std::string, float> channels[] = {{"nz", 0.f}, {"albedo_0", .2f}, {"roughness", .55f},
+      {"ny", 2.f}, {"albedo_1", .4f}, {"albedo_2", .6f}, {"metallic", .25f}};
+  constexpr auto budget = gaussianSplatGpuBytesPerPoint(1, true);
+  for (const bool ascii : {false, true}) {
+    write(ascii, 1, 0, "VSR_relightable_1", channels);
+    EXPECT_THROW((void)loadGaussianSplatPly(path_, 8192, {}, glm::dvec3(0.0), budget - 1), std::runtime_error);
+    const auto asset = loadGaussianSplatPly(path_, 8192, {}, glm::dvec3(0.0), budget);
+    EXPECT_TRUE(asset.hasRelightableMaterials());
+    const auto& field = asset.fields.front();
+    ASSERT_EQ(field.materials.size(), 1);
+    EXPECT_EQ(field.materials.front().normal, glm::vec3(0, 1, 0));
+    EXPECT_EQ(field.materials.front().albedo, glm::vec3(.2f, .4f, .6f));
+    EXPECT_FLOAT_EQ(field.materials.front().roughness, .55f);
+    EXPECT_FLOAT_EQ(field.materials.front().metallic, .25f);
+    EXPECT_EQ(field.coefficients.front(), glm::vec3(.2f, .3f, .4f));
+  }
+  write(false, 1, 0, "Unmarked capture", channels);
+  EXPECT_FALSE(loadGaussianSplatPly(path_, 8192).hasRelightableMaterials());
+}
+
+TEST_F(GaussianSplatPlyTest, RejectsIncompleteOrInvalidRelightingMaterials) {
+  std::pair<std::string, float> channels[] = {{"nz", 0.f}, {"albedo_0", .2f}, {"roughness", .55f},
+      {"ny", 0.f}, {"albedo_1", .4f}, {"albedo_2", .6f}, {"metallic", .25f}};
+  write(false, 1, 0, "VSR_relightable_1");
+  EXPECT_THROW((void)loadGaussianSplatPly(path_, 8192), std::runtime_error);
+  write(false, 1, 0, "VSR_relightable_1", channels);
+  EXPECT_THROW((void)loadGaussianSplatPly(path_, 8192), std::runtime_error);
+  channels[3].second = 1.f;
+  channels[6].second = 1.01f;
+  write(false, 1, 0, "VSR_relightable_1", channels);
+  EXPECT_THROW((void)loadGaussianSplatPly(path_, 8192), std::runtime_error);
+  channels[6].second = 1.f;
+  write(false, 1, 0, "VSR_relightable_2", channels);
+  EXPECT_THROW((void)loadGaussianSplatPly(path_, 8192), std::runtime_error);
 }
 
 TEST_F(GaussianSplatPlyTest, SubtractsDoubleSourceOriginBeforeConvertingPositionsToFloat) {

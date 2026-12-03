@@ -20,8 +20,12 @@ namespace container::scene {
 
 inline constexpr std::string_view kGaussianSplatGltfExtension = "KHR_gaussian_splatting";
 
-[[nodiscard]] constexpr size_t gaussianSplatGpuBytesPerPoint(uint32_t coefficientCount) noexcept {
-  return (12u + 3u * static_cast<size_t>(coefficientCount)) * sizeof(float);
+inline constexpr uint32_t kGaussianSplatMaterialFloatCount = 8;
+
+[[nodiscard]] constexpr size_t gaussianSplatGpuBytesPerPoint(uint32_t coefficientCount,
+                                                            bool relightable = false) noexcept {
+  return (12u + 3u * static_cast<size_t>(coefficientCount) +
+          (relightable ? kGaussianSplatMaterialFloatCount : 0u)) * sizeof(float);
 }
 
 struct GaussianSplat {
@@ -33,6 +37,13 @@ struct GaussianSplat {
 
 enum class GaussianSplatColorSpace { Linear, Srgb };
 
+struct GaussianSplatMaterial {
+  glm::vec3 normal{0.0f, 1.0f, 0.0f};
+  float roughness{1.0f};
+  glm::vec3 albedo{0.0f};
+  float metallic{0.0f};
+};
+
 struct GaussianSplatField {
   size_t sourceMesh{0};
   size_t sourcePrimitive{0};
@@ -43,6 +54,8 @@ struct GaussianSplatField {
   // Reconstruct and blend RGB in the field's authored color space.
   std::vector<glm::vec3> coefficients;
   SceneProviderBounds bounds;
+  // Empty for baked illumination. Marked PLY fields carry one material per splat.
+  std::vector<GaussianSplatMaterial> materials;
 };
 
 struct GaussianSplatAsset {
@@ -53,6 +66,7 @@ struct GaussianSplatAsset {
 
   [[nodiscard]] size_t splatCount() const;
   [[nodiscard]] uint32_t sphericalHarmonicCoefficientCount() const;
+  [[nodiscard]] bool hasRelightableMaterials() const;
 };
 
 // Import into detached scene-local storage. Invalid or unsupported data throws.
