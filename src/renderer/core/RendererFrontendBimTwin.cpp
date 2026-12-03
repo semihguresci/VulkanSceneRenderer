@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
+#include <set>
 #include <span>
 #include <stdexcept>
 
@@ -44,10 +46,38 @@ struct TrackStyle {
   const char* label;
 };
 
+bool isBimAsset(const robotics::TwinPayload& payload) {
+  return std::holds_alternative<robotics::TwinAssetState>(payload) ||
+         std::holds_alternative<robotics::TwinEquipmentMeasurement>(payload);
+}
+
+uint64_t latestReceiptTimestamp(const robotics::TwinReplay& replay) {
+  auto latest = replay.lastTimestamp();
+  for (const auto& event : replay.recording().events)
+    if (event.receivedTimestampNanoseconds) latest = std::max(latest, *event.receivedTimestampNanoseconds);
+  return latest;
+}
+
+std::string recordingSourceError(const robotics::BimSensorLabelMap* labels, const robotics::TwinRecording& recording) {
+  if (!labels || !labels->sceneSource || !labels->metersPerRendererUnit)
+    return "the active model has no BIM source and metre evidence";
+  if (labels->sourceNamespace != recording.sourceNamespace)
+    return "the active BIM namespace differs from the recording";
+  if (labels->sceneSource->layers != recording.sceneSource.layers)
+    return "the ordered BIM source fingerprints differ from the recording";
+  const auto actual = labels->sceneSource->metersPerUnscaledRendererUnit;
+  const auto expected = recording.sceneSource.metersPerUnscaledRendererUnit;
+  // Imported float coordinates can round the scale. The physical units must agree.
+  if (std::abs(actual - expected) > 1e-6 * std::max(actual, expected))
+    return "the active BIM metre scale differs from the recording";
+  return {};
+}
+
 TrackStyle trackStyle(const robotics::TwinPayload& payload) {
   if (std::holds_alternative<robotics::TwinRobotPose>(payload)) return {"robot-pose", "Robot pose"};
   if (std::holds_alternative<robotics::TwinSensorStatus>(payload)) return {"sensor-status", "Sensor"};
   if (std::holds_alternative<robotics::TwinAssetState>(payload)) return {"bim-asset-state", "BIM asset"};
+  if (std::holds_alternative<robotics::TwinEquipmentMeasurement>(payload)) return {"equipment-measurement", "Equipment"};
   if (std::holds_alternative<robotics::TwinRobotHealth>(payload)) return {"robot-health", "Robot health"};
   if (std::holds_alternative<robotics::TwinTaskStatus>(payload)) return {"task-status", "Task"};
   if (std::holds_alternative<robotics::TwinOperatorAlarm>(payload)) return {"operator-alarm", "Alarm"};
@@ -140,6 +170,11 @@ void drawTrackState(const robotics::TwinTrackSample& track, bool assetResolved) 
   } else if (const auto* asset = std::get_if<robotics::TwinAssetState>(&track.event.payload)) {
     ImGui::TextUnformatted(assetResolved ? asset->state.c_str() : "Unresolved BIM asset");
     if (!assetResolved && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", asset->state.c_str());
+  } else if (const auto* equipment = std::get_if<robotics::TwinEquipmentMeasurement>(&track.event.payload)) {
+    const auto quality = robotics::twinMeasurementQualityName(equipment->quality);
+    if (const auto* number = std::get_if<double>(&equipment->value)) ImGui::Text("%.8g %s", *number, equipment->unit.c_str());
+    else if (const auto* discrete = std::get_if<std::string>(&equipment->value)) ImGui::TextUnformatted(discrete->c_str());
+    ImGui::TextDisabled("%.*s%s", static_cast<int>(quality.size()), quality.data(), assetResolved ? "" : " · unresolved");
   } else if (const auto* robot = std::get_if<robotics::TwinRobotPose>(&track.event.payload)) {
     if (robot->contact) {
       if (track.stale)
@@ -189,15 +224,24 @@ void RendererFrontend::initializeBimTwinReplay() {
   const auto replay = svc_.config.bimTwinReplay;
   if (!replay)
     return;
+  mountBimTwinReplay(replay, svc_.config.bimTwinRecordingPath, svc_.config.bimTwinFollowPath, svc_.config.bimTwinStartNanoseconds);
+}
+
+void RendererFrontend::mountBimTwinReplay(std::shared_ptr<const robotics::TwinReplay> replay,
+    std::filesystem::path recordPath, std::filesystem::path followPath, std::optional<uint64_t> start) {
   if (!subs_.bimManager)
     throw std::runtime_error("BIM twin replay: no active BIM model");
+  if (const auto error = recordingSourceError(bimTwinModelLabels(replay->recording().sourceNamespace), replay->recording()); !error.empty())
+    throw std::runtime_error("BIM twin replay: " + error);
   auto& state = bimTwin_.emplace();
   state.replay = replay;
-  state.followLatest = !svc_.config.bimTwinFollowPath.empty() && !svc_.config.bimTwinStartNanoseconds;
+  state.recordingPath = std::move(recordPath);
+  state.followPath = std::move(followPath);
+  state.followLatest = !state.followPath.empty() && !start;
+  state.latestReceiptTimestamp = latestReceiptTimestamp(*replay);
+  state.receiptAnchor = std::chrono::steady_clock::now();
   refreshBimTwinBinding();
-  if (!state.sourceError.empty())
-    throw std::runtime_error("BIM twin replay: " + state.sourceError);
-  const auto requested = svc_.config.bimTwinStartNanoseconds.value_or(
+  const auto requested = start.value_or(
       state.followLatest ? replay->lastTimestamp() : replay->firstTimestamp());
   const auto time = std::clamp(requested, replay->firstTimestamp(), replay->lastTimestamp());
   state.sample = replay->sample(time);
@@ -209,30 +253,18 @@ void RendererFrontend::refreshBimTwinBinding() {
   auto& state = *bimTwin_;
   const auto* model = subs_.bimManager.get();
   const auto revision = model ? model->metadataRevision() : 0;
-  if (state.checkedModel == model && state.checkedRevision == revision)
+  const auto& recording = state.replay->recording();
+  const auto* labels = bimTwinModelLabels(recording.sourceNamespace);
+  if (state.checkedModel == model && state.checkedRevision == revision && state.checkedLabels == labels)
     return;
   state.checkedModel = model;
   state.checkedRevision = revision;
+  state.checkedLabels = labels;
   state.playing = false;
   state.assetObjects.clear();
   state.sourceError.clear();
 
-  const auto& recording = state.replay->recording();
-  const auto* labels = model && model->hasScene() ? model->sensorLabels() : nullptr;
-  if (!labels || !labels->sceneSource || !labels->metersPerRendererUnit) {
-    state.sourceError = "the active model has no BIM source and metre evidence";
-  } else if (labels->sourceNamespace != recording.sourceNamespace) {
-    state.sourceError = "the active BIM namespace differs from the recording";
-  } else if (labels->sceneSource->layers != recording.sceneSource.layers) {
-    state.sourceError = "the ordered BIM source fingerprints differ from the recording";
-  } else {
-    const auto actual = labels->sceneSource->metersPerUnscaledRendererUnit;
-    const auto expected = recording.sceneSource.metersPerUnscaledRendererUnit;
-    // Imported render coordinates can have float-scale rounding. Compare the
-    // unscaled physical units with the dataset recorder's relative tolerance.
-    if (std::abs(actual - expected) > 1e-6 * std::max(actual, expected))
-      state.sourceError = "the active BIM metre scale differs from the recording";
-  }
+  state.sourceError = recordingSourceError(labels, recording);
   const auto logger = container::log::ContainerLogger::instance().renderer();
   if (!state.sourceError.empty()) {
     logger->warn("BIM twin replay detached: {}", state.sourceError);
@@ -240,7 +272,7 @@ void RendererFrontend::refreshBimTwinBinding() {
   }
 
   for (const auto& event : recording.events)
-    if (std::holds_alternative<robotics::TwinAssetState>(event.payload))
+    if (isBimAsset(event.payload))
       state.assetObjects.try_emplace(event.entityId);
   if (state.assetObjects.empty())
     return;
@@ -292,6 +324,11 @@ void RendererFrontend::updateBimTwinFollow() {
               : std::clamp(state.sample.timestampNanoseconds, nextReplay->firstTimestamp(), nextReplay->lastTimestamp());
           state.sample = nextReplay->sample(time);
           state.replay = std::move(nextReplay);
+          const auto received = latestReceiptTimestamp(*state.replay);
+          if (received > state.latestReceiptTimestamp) {
+            state.latestReceiptTimestamp = received;
+            state.receiptAnchor = std::chrono::steady_clock::now();
+          }
           state.checkedModel = nullptr;
           const bool wasPlaying = state.playing;
           refreshBimTwinBinding();
@@ -309,7 +346,7 @@ void RendererFrontend::updateBimTwinFollow() {
     return;
   state.nextFollowPoll = now + std::chrono::milliseconds(500);
   state.followJob = std::async(std::launch::async,
-      [path = svc_.config.bimTwinFollowPath, seen = state.watchedVersion]() -> std::optional<BimTwinReplayState::FollowUpdate> {
+      [path = state.followPath, seen = state.watchedVersion]() -> std::optional<BimTwinReplayState::FollowUpdate> {
         const auto version = [&] {
           return BimTwinReplayState::FileVersion{std::filesystem::last_write_time(path), std::filesystem::file_size(path)};
         };
@@ -332,7 +369,7 @@ void RendererFrontend::updateBimTwinFollow() {
 void RendererFrontend::advanceBimTwinReplay(float seconds) {
   if (!bimTwin_)
     return;
-  if (!svc_.config.bimTwinFollowPath.empty())
+  if (!bimTwin_->followPath.empty())
     updateBimTwinFollow();
   if (!bimTwin_->playing || !std::isfinite(seconds) || seconds <= 0.0f)
     return;
@@ -347,9 +384,22 @@ void RendererFrontend::advanceBimTwinReplay(float seconds) {
     state.playing = false;
 }
 
+uint64_t RendererFrontend::bimTwinEquipmentTime() const {
+  const auto& state = *bimTwin_;
+  if (!state.followLatest) return state.sample.timestampNanoseconds;
+  // Live age uses the elapsed local monotonic time, anchored in the feed's
+  // clock at its latest receipt. No wall-clock epoch conversion is implied.
+  const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - state.receiptAnchor).count();
+  return state.latestReceiptTimestamp + std::min(static_cast<uint64_t>(std::max<int64_t>(0, elapsed)),
+      std::numeric_limits<uint64_t>::max() - state.latestReceiptTimestamp);
+}
+
 std::optional<glm::dvec3> RendererFrontend::bimTwinRendererPosition(glm::dvec3 meters) const {
   const auto& model = *subs_.bimManager;
-  const auto scale = *model.sensorLabels()->metersPerRendererUnit;
+  const auto* labels = bimTwinModelLabels(bimTwin_->replay->recording().sourceNamespace);
+  if (!labels || !labels->metersPerRendererUnit) return std::nullopt;
+  const auto scale = *labels->metersPerRendererUnit;
   // Inverse of the building-local REP-103 transform in coordinate-conventions.md.
   const auto position = glm::dvec3(-meters.y, meters.z, -meters.x) / scale + glm::dvec3(model.rootTranslation());
   return finite(position) ? std::optional{position} : std::nullopt;
@@ -432,7 +482,7 @@ void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
     } else {
       const auto first = replay.firstTimestamp();
       const auto last = replay.lastTimestamp();
-      const bool canFollow = !svc_.config.bimTwinFollowPath.empty();
+      const bool canFollow = !state.followPath.empty();
       const float toolbarWidth = ImGui::GetContentRegionAvail().x;
       const float transportWidth = ImGui::CalcTextSize("Pause").x +
                                    ImGui::CalcTextSize("Reset").x +
@@ -500,6 +550,7 @@ void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
       if (state.sample.tracks.empty()) {
         ImGui::TextDisabled("No observations at this time");
       } else {
+        const auto equipmentTime = bimTwinEquipmentTime();
         const ImVec2 tableSize(0.0f, std::max(55.0f * scale, ImGui::GetContentRegionAvail().y));
         constexpr ImGuiTableFlags tableFlags = ImGuiTableFlags_RowBg |
             ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp |
@@ -522,18 +573,22 @@ void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
                 ImGui::Text("Task / %s", task->taskId.c_str());
               else if (const auto* alarm = std::get_if<robotics::TwinOperatorAlarm>(&track.event.payload))
                 ImGui::Text("Alarm / %s", alarm->alarmId.c_str());
+              else if (const auto* measurement = std::get_if<robotics::TwinEquipmentMeasurement>(&track.event.payload))
+                ImGui::TextUnformatted(measurement->name.c_str());
               else
                 ImGui::TextUnformatted(trackStyle(track.event.payload).label);
               ImGui::SetItemTooltip("%s\nSource: %s", track.event.entityId.c_str(), track.event.source.c_str());
 
               ImGui::TableSetColumnIndex(1);
-              drawTrackState(track, !std::holds_alternative<robotics::TwinAssetState>(track.event.payload) ||
+              drawTrackState(track, !isBimAsset(track.event.payload) ||
                                         bimTwinAssetPosition(track.event.entityId).has_value());
 
               ImGui::TableSetColumnIndex(2);
-              const double age = double(state.sample.timestampNanoseconds - track.event.timestampNanoseconds) /
-                                 nanosecondsPerSecond;
-              if (track.stale)
+              const auto time = std::holds_alternative<robotics::TwinEquipmentMeasurement>(track.event.payload)
+                  ? equipmentTime : state.sample.timestampNanoseconds;
+              const auto ageNs = time >= track.event.timestampNanoseconds ? time - track.event.timestampNanoseconds : 0;
+              const double age = double(ageNs) / nanosecondsPerSecond;
+              if (ageNs > replay.recording().staleAfterNanoseconds)
                 ImGui::TextDisabled("%.3f s (stale)", age);
               else
                 ImGui::Text("%.3f s", age);
@@ -657,6 +712,7 @@ void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
       drawPath(plan->points, plannedColor, 3.5f);
 
   remainingSegments += maxPathSegments / 2;
+  std::set<std::string_view, std::less<>> drawnAssets;
   for (const auto& track : state.sample.tracks) {
     if (const auto* robot = std::get_if<robotics::TwinRobotPose>(&track.event.payload)) {
       drawPath(track.observedPath, observedColor, 2.5f);
@@ -672,8 +728,8 @@ void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
         overlay->AddCircleFilled(*center, 7.0f, markerBorder);
         overlay->AddCircleFilled(*center, 5.0f, robotColor);
       }
-    } else if (std::holds_alternative<robotics::TwinAssetState>(track.event.payload)) {
-      if (remainingMarkers == 0)
+    } else if (isBimAsset(track.event.payload)) {
+      if (remainingMarkers == 0 || !drawnAssets.insert(track.event.entityId).second)
         continue;
       --remainingMarkers;
       const auto position = bimTwinAssetPosition(track.event.entityId);
@@ -731,7 +787,7 @@ nlohmann::json RendererFrontend::bimTwinCaptureTelemetry() const {
   const auto& recording = state.replay->recording();
   const bool matched = state.sourceError.empty();
   Json tracks = Json::array();
-  size_t resolved = 0, unresolved = 0;
+  std::set<std::string_view, std::less<>> resolved, unresolved;
   if (matched) {
     for (const auto& track : state.sample.tracks) {
       Json row{{"kind", trackStyle(track.event.payload).kind}, {"entityId", track.event.entityId},
@@ -755,8 +811,20 @@ nlohmann::json RendererFrontend::bimTwinCaptureTelemetry() const {
         const auto position = bimTwinAssetPosition(track.event.entityId);
         row["state"] = asset->state;
         row["rendererPosition"] = xyz(position);
-        if (position) ++resolved;
-        else ++unresolved;
+        (position ? resolved : unresolved).insert(track.event.entityId);
+      } else if (const auto* measurement = std::get_if<robotics::TwinEquipmentMeasurement>(&track.event.payload)) {
+        const auto position = bimTwinAssetPosition(track.event.entityId);
+        row["rendererPosition"] = xyz(position);
+        row["receivedTimestampNanoseconds"] = *track.event.receivedTimestampNanoseconds;
+        row["channel"] = measurement->channel;
+        row["name"] = measurement->name;
+        row["type"] = robotics::twinMeasurementTypeName(measurement->type);
+        row["unit"] = measurement->unit;
+        row["quality"] = robotics::twinMeasurementQualityName(measurement->quality);
+        if (const auto* number = std::get_if<double>(&measurement->value)) row["value"] = *number;
+        else if (const auto* discrete = std::get_if<std::string>(&measurement->value)) row["value"] = *discrete;
+        else row["value"] = nullptr;
+        (position ? resolved : unresolved).insert(track.event.entityId);
       } else if (const auto* sensor = std::get_if<robotics::TwinSensorStatus>(&track.event.payload)) {
         row["state"] = sensor->state;
       } else if (const auto* plan = std::get_if<robotics::TwinPlannedPath>(&track.event.payload)) {
@@ -795,8 +863,8 @@ nlohmann::json RendererFrontend::bimTwinCaptureTelemetry() const {
   Json result{{"sourceMatched", matched}, {"sourceError", state.sourceError},
               {"sourceNamespace", recording.sourceNamespace}, {"clockId", recording.clockId},
               {"timestampNanoseconds", state.sample.timestampNanoseconds}, {"playing", state.playing},
-              {"resolvedAssetCount", resolved}, {"unresolvedAssetCount", unresolved}, {"tracks", std::move(tracks)}};
-  if (!svc_.config.bimTwinFollowPath.empty()) {
+              {"resolvedAssetCount", resolved.size()}, {"unresolvedAssetCount", unresolved.size()}, {"tracks", std::move(tracks)}};
+  if (!state.followPath.empty()) {
     result["following"] = state.followLatest;
     result["followError"] = state.followError;
   }

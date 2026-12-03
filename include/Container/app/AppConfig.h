@@ -170,6 +170,7 @@ struct AppConfig {
   std::string sensorSourceNamespace;
   std::optional<double> sensorMetersPerRendererUnit;
   std::shared_ptr<const container::robotics::TwinReplay> bimTwinReplay;
+  std::filesystem::path bimTwinRecordingPath;
   std::filesystem::path bimTwinFollowPath;
   std::optional<uint64_t> bimTwinStartNanoseconds;
   std::filesystem::path liveRobotSensorPath;

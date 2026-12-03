@@ -23,8 +23,10 @@ namespace {
 using Json = nlohmann::json;
 namespace limits = twin_telemetry_limits;
 constexpr std::string_view schema = "container.bim-twin-telemetry";
+constexpr std::string_view equipmentEnvelope = "container.bim-twin-equipment-reading";
 constexpr uint32_t contactVersion = 4;
-constexpr uint32_t currentVersion = contactVersion;
+constexpr uint32_t equipmentVersion = 5;
+constexpr uint32_t currentVersion = equipmentVersion;
 constexpr size_t maxRecordingBytes = 32 * 1024 * 1024;
 constexpr size_t maxJsonNodes = 2 * 1024 * 1024;
 
@@ -70,6 +72,13 @@ double number(const Json& value, std::string_view context) {
   if (!value.is_number() || !std::isfinite(value.get<double>()))
     invalid(context, "must be a finite number");
   return value.get<double>();
+}
+
+TwinMeasurementValue measurementValue(const Json& value, std::string_view context) {
+  if (value.is_null()) return {};
+  if (value.is_number()) return number(value, context);
+  if (value.is_string()) return text(value, context);
+  invalid(context, "must be a finite number, state text, or null");
 }
 
 glm::dvec3 readPoint(const Json& value, std::string_view context) {
@@ -201,19 +210,109 @@ TwinPayload readPayload(std::string_view kind, const Json& value, std::string_vi
         .height = dimension(value.at("height"), field(context, "height")),
         .cells = text(value.at("cells"), field(context, "cells"))};
   }
+  if (kind == "equipment-measurement") {
+    if (version < equipmentVersion) invalid(context, "equipment-measurement requires recording version 5");
+    requireKeys(value, context, {"channel", "name", "type", "unit", "quality", "value"});
+    return TwinEquipmentMeasurement{
+        .channel = text(value.at("channel"), field(context, "channel")),
+        .name = text(value.at("name"), field(context, "name")),
+        .unit = text(value.at("unit"), field(context, "unit")),
+        .type = parseTwinMeasurementType(text(value.at("type"), field(context, "type"))),
+        .quality = parseTwinMeasurementQuality(text(value.at("quality"), field(context, "quality"))),
+        .value = measurementValue(value.at("value"), field(context, "value"))};
+  }
   invalid(context, "unknown event kind");
 }
 
 TwinEvent readEvent(const Json& value, std::string_view context, uint32_t version) {
-  requireKeys(value, context, {"timestampNanoseconds", "entityId", "source", "kind", "payload"});
+  requireKeys(value, context, {"timestampNanoseconds", "entityId", "source", "kind", "payload"},
+              {"receivedTimestampNanoseconds"});
   const auto kind = text(value.at("kind"), field(context, "kind"));
-  return {integer(value.at("timestampNanoseconds"), field(context, "timestampNanoseconds")),
-          text(value.at("entityId"), field(context, "entityId")),
-          text(value.at("source"), field(context, "source")),
-          readPayload(kind, value.at("payload"), field(context, "payload"), version)};
+  TwinEvent result{integer(value.at("timestampNanoseconds"), field(context, "timestampNanoseconds")),
+                   text(value.at("entityId"), field(context, "entityId")),
+                   text(value.at("source"), field(context, "source")),
+                   readPayload(kind, value.at("payload"), field(context, "payload"), version)};
+  const auto received = value.find("receivedTimestampNanoseconds");
+  if (std::holds_alternative<TwinEquipmentMeasurement>(result.payload)) {
+    const auto receivedField = field(context, "receivedTimestampNanoseconds");
+    if (received == value.end()) invalid(receivedField, "is required for equipment measurements");
+    result.receivedTimestampNanoseconds = integer(*received, receivedField);
+  } else if (received != value.end()) {
+    invalid(field(context, "receivedTimestampNanoseconds"), "is only supported for equipment measurements");
+  }
+  return result;
+}
+
+TwinIngestMessage readIngestEnvelope(const Json& value) {
+  requireKeys(value, "envelope", {"schema", "version", "clockId", "receivedTimestampNanoseconds", "event"},
+              {"assetReference"});
+  if (text(value.at("schema"), "envelope.schema") != "container.bim-twin-event" ||
+      integer(value.at("version"), "envelope.version") != 1)
+    invalid("envelope", "expected container.bim-twin-event version 1");
+  const auto& event = value.at("event");
+  if (event.is_object() && event.contains("kind") && event.at("kind") == "equipment-measurement")
+    invalid("envelope.event", "use a container.bim-twin-equipment-reading row and a channel binding");
+  TwinIngestMessage result{
+      .clockId = text(value.at("clockId"), "envelope.clockId"),
+      .receivedTimestampNanoseconds = integer(value.at("receivedTimestampNanoseconds"),
+                                              "envelope.receivedTimestampNanoseconds"),
+      .event = readEvent(event, "envelope.event", contactVersion)};
+  if (const auto reference = value.find("assetReference"); reference != value.end()) {
+    const auto kind = text(*reference, "envelope.assetReference");
+    if (!std::holds_alternative<TwinAssetState>(result.event.payload))
+      invalid("envelope.assetReference", "applies only to bim-asset-state");
+    if (kind == "ifc-guid") result.assetReference = TwinAssetReference::IfcGuid;
+    else if (kind != "entity-id") invalid("envelope.assetReference", "expected entity-id or ifc-guid");
+  }
+  return result;
+}
+
+TwinEquipmentObservation readEquipmentEnvelope(const Json& value) {
+  requireKeys(value, "equipment reading", {"schema", "version", "clockId", "receivedTimestampNanoseconds",
+                                           "timestampNanoseconds", "source", "channel", "quality", "value"});
+  if (integer(value.at("version"), "equipment reading.version") != 1)
+    invalid("equipment reading.version", "expected container.bim-twin-equipment-reading version 1");
+  return {.clockId = text(value.at("clockId"), "equipment reading.clockId"),
+          .receivedTimestampNanoseconds = integer(value.at("receivedTimestampNanoseconds"),
+                                                  "equipment reading.receivedTimestampNanoseconds"),
+          .timestampNanoseconds = integer(value.at("timestampNanoseconds"), "equipment reading.timestampNanoseconds"),
+          .source = text(value.at("source"), "equipment reading.source"),
+          .channel = text(value.at("channel"), "equipment reading.channel"),
+          .quality = parseTwinMeasurementQuality(text(value.at("quality"), "equipment reading.quality")),
+          .value = measurementValue(value.at("value"), "equipment reading.value")};
 }
 
 } // namespace
+
+std::string_view twinMeasurementTypeName(TwinMeasurementType value) noexcept {
+  switch (value) {
+    case TwinMeasurementType::Number: return "number";
+    case TwinMeasurementType::State: return "state";
+  }
+  return "unknown";
+}
+
+std::string_view twinMeasurementQualityName(TwinMeasurementQuality value) noexcept {
+  switch (value) {
+    case TwinMeasurementQuality::Good: return "good";
+    case TwinMeasurementQuality::Missing: return "missing";
+    case TwinMeasurementQuality::Bad: return "bad";
+  }
+  return "unknown";
+}
+
+TwinMeasurementType parseTwinMeasurementType(std::string_view name) {
+  if (name == "number") return TwinMeasurementType::Number;
+  if (name == "state") return TwinMeasurementType::State;
+  invalid("equipment measurement type", "must be number or state");
+}
+
+TwinMeasurementQuality parseTwinMeasurementQuality(std::string_view name) {
+  if (name == "good") return TwinMeasurementQuality::Good;
+  if (name == "missing") return TwinMeasurementQuality::Missing;
+  if (name == "bad") return TwinMeasurementQuality::Bad;
+  invalid("equipment measurement quality", "must be good, missing or bad");
+}
 
 namespace twin_json {
 
@@ -298,20 +397,32 @@ Json event(const TwinEvent& value) {
       kind = "occupancy-grid";
       payload = {{"origin", point(data.origin)}, {"yaw", data.yaw}, {"resolutionMeters", data.resolutionMeters},
                  {"width", data.width}, {"height", data.height}, {"cells", data.cells}};
+    } else if constexpr (std::is_same_v<T, TwinEquipmentMeasurement>) {
+      kind = "equipment-measurement";
+      Json reading = nullptr;
+      if (const auto* number = std::get_if<double>(&data.value)) reading = *number;
+      else if (const auto* state = std::get_if<std::string>(&data.value)) reading = *state;
+      payload = {{"channel", data.channel}, {"name", data.name}, {"type", twinMeasurementTypeName(data.type)},
+                 {"unit", data.unit}, {"quality", twinMeasurementQualityName(data.quality)},
+                 {"value", std::move(reading)}};
     }
   }, value.payload);
-  return {{"timestampNanoseconds", value.timestampNanoseconds}, {"entityId", value.entityId},
-          {"source", value.source}, {"kind", kind}, {"payload", std::move(payload)}};
+  Json result{{"timestampNanoseconds", value.timestampNanoseconds}, {"entityId", value.entityId},
+              {"source", value.source}, {"kind", kind}, {"payload", std::move(payload)}};
+  if (value.receivedTimestampNanoseconds)
+    result["receivedTimestampNanoseconds"] = *value.receivedTimestampNanoseconds;
+  return result;
 }
 
 uint32_t recordingVersion(const TwinRecording& value) {
   uint32_t version = 1;
   for (const auto& entry : value.events) {
+    if (std::holds_alternative<TwinEquipmentMeasurement>(entry.payload)) return equipmentVersion;
     if (const auto* pose = std::get_if<TwinRobotPose>(&entry.payload); pose && pose->contact)
-      return contactVersion;
-    if (std::holds_alternative<TwinOperatorAlarm>(entry.payload) ||
-        std::holds_alternative<TwinSensorFrustum>(entry.payload) ||
-        std::holds_alternative<TwinOccupancyGrid>(entry.payload))
+      version = contactVersion;
+    else if (version < 3 && (std::holds_alternative<TwinOperatorAlarm>(entry.payload) ||
+                            std::holds_alternative<TwinSensorFrustum>(entry.payload) ||
+                            std::holds_alternative<TwinOccupancyGrid>(entry.payload)))
       version = 3;
     else if (version < 2 &&
              (std::holds_alternative<TwinRobotHealth>(entry.payload) ||
@@ -323,25 +434,16 @@ uint32_t recordingVersion(const TwinRecording& value) {
 
 TwinIngestMessage parseIngestMessage(std::string_view line) {
   if (line.size() > maxIngestLineBytes) invalid("JSONL row", "exceeds 512 KiB");
+  return readIngestEnvelope(parseJson(line));
+}
+
+IngestRow parseIngestRow(std::string_view line) {
+  if (line.size() > maxIngestLineBytes) invalid("JSONL row", "exceeds 512 KiB");
   const auto value = parseJson(line);
-  requireKeys(value, "envelope", {"schema", "version", "clockId", "receivedTimestampNanoseconds", "event"},
-              {"assetReference"});
-  if (text(value.at("schema"), "envelope.schema") != "container.bim-twin-event" ||
-      integer(value.at("version"), "envelope.version") != 1)
-    invalid("envelope", "expected container.bim-twin-event version 1");
-  TwinIngestMessage result{
-      .clockId = text(value.at("clockId"), "envelope.clockId"),
-      .receivedTimestampNanoseconds = integer(value.at("receivedTimestampNanoseconds"),
-                                              "envelope.receivedTimestampNanoseconds"),
-      .event = readEvent(value.at("event"), "envelope.event", currentVersion)};
-  if (const auto reference = value.find("assetReference"); reference != value.end()) {
-    const auto kind = text(*reference, "envelope.assetReference");
-    if (!std::holds_alternative<TwinAssetState>(result.event.payload))
-      invalid("envelope.assetReference", "applies only to bim-asset-state");
-    if (kind == "ifc-guid") result.assetReference = TwinAssetReference::IfcGuid;
-    else if (kind != "entity-id") invalid("envelope.assetReference", "expected entity-id or ifc-guid");
-  }
-  return result;
+  if (const auto kind = value.find("schema"); kind != value.end() && kind->is_string() &&
+      kind->get_ref<const std::string&>() == equipmentEnvelope)
+    return readEquipmentEnvelope(value);
+  return readIngestEnvelope(value);
 }
 
 } // namespace twin_json
@@ -352,7 +454,7 @@ TwinRecording parseTwinRecording(std::string_view input) {
                              "staleAfterNanoseconds", "events"});
   const auto version = integer(json.at("version"), "version");
   if (text(json.at("schema"), "schema") != schema || version < 1 || version > currentVersion)
-    invalid("schema", "expected container.bim-twin-telemetry version 1 through 4");
+    invalid("schema", "expected container.bim-twin-telemetry version 1 through 5");
   TwinRecording result{
       .sourceNamespace = text(json.at("sourceNamespace"), "sourceNamespace"),
       .sceneSource = twin_json::parseSceneSource(json.at("sceneSource")),

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Container/robotics/TwinEquipment.h"
 #include "Container/robotics/TwinTelemetry.h"
 
 #include <cstddef>
@@ -30,6 +31,7 @@ enum class TwinIngestCode {
   AmbiguousAsset,
   Conflict,
   LimitExceeded,
+  UnknownChannel,
 };
 
 [[nodiscard]] std::string_view twinIngestCodeName(TwinIngestCode code) noexcept;
@@ -60,6 +62,12 @@ public:
   // including rejected observations. Freshness is checked before idempotency.
   [[nodiscard]] TwinIngestReceipt ingest(TwinIngestMessage message);
 
+  // Installs channel metadata and resolves it against this session's immutable
+  // catalog. An unresolved row remains addressable and reports its diagnostic
+  // when used. A rejected update leaves the previous bindings in force.
+  void setEquipmentBindings(TwinEquipmentBindings bindings);
+  [[nodiscard]] TwinIngestReceipt ingestEquipment(TwinEquipmentObservation observation);
+
   // Canonically ordered snapshot of accepted history. An empty snapshot has
   // valid session metadata but carries no observations to write or replay.
   [[nodiscard]] TwinRecording recording() const;
@@ -70,13 +78,20 @@ public:
   [[nodiscard]] TwinReplaySample latest(uint64_t nowNanoseconds) const;
 
 private:
-  using TrackKey = std::tuple<std::string, std::size_t, std::string>;
+  using TrackKey = std::tuple<std::string, std::size_t, std::string, std::string>;
   using TrackEvents = std::map<uint64_t, TwinEvent>;
+  struct EquipmentBinding {
+    TwinEquipmentBinding binding;
+    TwinEquipmentResolution asset;
+  };
+
+  [[nodiscard]] std::optional<TwinIngestReceipt> checkTime(std::string_view clockId, uint64_t received, uint64_t timestamp);
+  [[nodiscard]] TwinIngestReceipt retain(TwinEvent event, std::optional<std::string> guid,
+                                         std::size_t planPoints, std::size_t occupancyCells);
 
   TwinRecording metadata_;
-  std::map<std::string, std::string, std::less<>> guidByEntity_;
-  // An empty value marks an authored GUID shared by multiple occurrences.
-  std::map<std::string, std::string, std::less<>> entityByGuid_;
+  TwinEquipmentCatalog assets_;
+  std::vector<EquipmentBinding> equipment_;
   std::map<TrackKey, TrackEvents, std::less<>> tracks_;
   std::optional<uint64_t> receiptWatermark_;
   std::size_t eventCount_{};

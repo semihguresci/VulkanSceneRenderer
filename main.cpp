@@ -1698,6 +1698,7 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       throw std::invalid_argument("--bim-twin-replay cannot be combined with --sensor-camera");
     config.bimTwinReplay = std::make_shared<const container::robotics::TwinReplay>(
         container::robotics::loadTwinRecording(bimTwinReplayPath));
+    config.bimTwinRecordingPath = bimTwinReplayPath;
     if (bimTwinFollow)
       config.bimTwinFollowPath = std::move(bimTwinReplayPath);
   }

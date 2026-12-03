@@ -28,7 +28,8 @@ constexpr std::string_view usage =
     "       BimRoboticsTwin sample LOG.json TIMESTAMP_NS\n"
     "       BimRoboticsTwin verify LOG.json\n"
     "       BimRoboticsTwin ingest MODEL.ifc|MODEL.ifcx EVENTS.jsonl NEW_LOG.json SOURCE_NAMESPACE CLOCK_ID\n"
-    "                              [--stale-after-ns N] [--metres-per-renderer-unit N]\n";
+    "                              [--stale-after-ns N] [--metres-per-renderer-unit N]\n"
+    "                              [--equipment-bindings BINDINGS.json]\n";
 constexpr std::string_view simulationClock = "simulation-fixed-step";
 constexpr uint64_t nanosecondsPerSecond = 1'000'000'000;
 

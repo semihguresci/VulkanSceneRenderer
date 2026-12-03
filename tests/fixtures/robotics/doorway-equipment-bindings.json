@@ -1,0 +1,23 @@
+{
+  "schema": "container.bim-twin-equipment-bindings",
+  "version": 1,
+  "sourceNamespace": "bim-equipment",
+  "bindings": [
+    {
+      "source": "fixture:door-controller",
+      "channel": "pressure",
+      "ifcGuid": "door-guid",
+      "name": "Hydraulic pressure",
+      "type": "number",
+      "unit": "kPa"
+    },
+    {
+      "source": "fixture:door-controller",
+      "channel": "contact",
+      "ifcGuid": "door-guid",
+      "name": "Door contact",
+      "type": "state",
+      "unit": ""
+    }
+  ]
+}

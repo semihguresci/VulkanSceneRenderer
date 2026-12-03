@@ -710,6 +710,9 @@ public:
       const std::function<void(std::string_view)> &profileStage = {},
       bool generateGeometryLods = false,
       const std::filesystem::path &derivedCacheDirectory = {});
+  // Load only the semantic labels for a separately verified, installed model.
+  [[nodiscard]] static robotics::BimSensorLabelMap prepareEquipmentIdentity(const std::string& path, float importScale,
+      const std::string& sourceNamespace, std::span<const util::ContentFingerprint> installedLayers);
   [[nodiscard]] static PreparedScene prepareIfcFederation(
       geometry::dotbim::Model model, const std::filesystem::path &identity,
       std::vector<util::ContentFingerprint> fingerprints, bool generateGeometryLods,
@@ -1099,6 +1102,9 @@ private:
 
   [[nodiscard]] static std::filesystem::path
   resolveModelPath(const std::string &path);
+  [[nodiscard]] static PreparedScene readSceneSource(const std::string& path, const std::filesystem::path& resolved,
+      float importScale, std::shared_ptr<const container::geometry::vdb::ImportOptions> openVdbOptions,
+      std::stop_token stop);
   void notifyLoadProgress(std::string_view stage) const;
 
   void loadDotBim(const std::filesystem::path &path, float importScale,

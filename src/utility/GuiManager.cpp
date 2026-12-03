@@ -9986,6 +9986,7 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
     ImGui::DockBuilderDockWindow(kDatasetRecipeWindow, tools);
     ImGui::DockBuilderDockWindow(kCaptureJobsWindow, tools);
     ImGui::DockBuilderDockWindow(kDatasetReviewWindow, tools);
+    ImGui::DockBuilderDockWindow(kBimEquipmentWindow, tools);
     ImGui::DockBuilderDockWindow(kPhotoRegistrationWindow, tools);
     ImGui::DockBuilderDockWindow("IFC Sources", tools);
     ImGui::DockBuilderDockWindow("Robot Sensors", tools);
@@ -10616,6 +10617,8 @@ void GuiManager::drawSceneControls(
         setCaptureJobsVisible(!captureJobsVisible_);
       if (ImGui::MenuItem(kDatasetReviewWindow, nullptr, datasetReviewVisible_))
         setDatasetReviewVisible(!datasetReviewVisible_);
+      if (ImGui::MenuItem(kBimEquipmentWindow, nullptr, bimEquipmentVisible_))
+        setBimEquipmentVisible(!bimEquipmentVisible_);
       ImGui::Separator();
       if (ImGui::MenuItem("Focus viewport", "F4")) focusViewport = true;
       if (ImGui::MenuItem("Folder Assets", nullptr, modelFolderVisible_)) modelFolderVisible_ = !modelFolderVisible_;
@@ -10730,6 +10733,7 @@ void GuiManager::drawSceneControls(
   drawSurveyRegistration(workArea);
   drawDatasetRecipePanel();
   drawDatasetCapturePanels();
+  drawBimEquipmentPanel();
   drawReviewProjectFileDialog();
   drawReviewProjectRelinkDialog();
   drawReviewRecoveryCenter(workArea);

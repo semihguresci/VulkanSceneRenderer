@@ -157,6 +157,7 @@ add_library(VulkanSceneRenderer_ui
     GuiManagerCameraPlacement.cpp
     GuiManagerDatasetRecipe.cpp
     GuiManagerDatasetCapture.cpp
+    GuiManagerBimEquipment.cpp
     GuiManagerPhotoRegistration.cpp
     GuiManagerIfcSources.cpp
     GuiManagerSiteMap.cpp

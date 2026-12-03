@@ -25,7 +25,7 @@ The editor uses the same **File**, **Edit**, **View**, and **Render** menus and
 command bar when robot sensors are active. **Inspector** on the command bar
 shows or hides **Scene Controls**. Drag panel tabs to dock or float Scene
 Controls, Folder Assets, Dataset Recipe, Capture Jobs, Dataset Review,
-Renderer Diagnostics, Robot Sensors, and BIM Twin Replay.
+Renderer Diagnostics, Robot Sensors, BIM Equipment, and BIM Twin Replay.
 Dear ImGui restores the saved arrangement when you reopen the app. Choose
 **View → Reset workspace layout** to rebuild the default docks. [Live robot sensors](bim-live-robot-sensors.md)
 
@@ -77,6 +77,11 @@ cancel after the active sample, or reopen a batch for recovery. **Review
 frames** opens **Dataset Review**. Inspect the recorded pixels, switch sensor
 channels, and load exported masks and boxes on the same image grid.
 [Monitor a capture and review annotations](sensor-camera-datasets.md#monitor-a-capture-and-review-annotations)
+
+Open **View → BIM Equipment** to bind gateway channels to a selected IFC
+occurrence and inspect their values, units, timestamps and quality. Open the
+recording from the same dock and use **BIM Twin Replay** to review outages and
+recovery. [Bind equipment channels](bim-twin-ingest.md#bind-equipment-channels)
 
 ## Review by keyboard
 

@@ -85,3 +85,60 @@ envelope. [Spatial payloads](bim-twin-operator-overlays.md#review-the-doorway-fi
 The viewer also opens existing version-1 logs. The feed
 limits are 512 KiB per row, 64 MiB total and 65,536 rows.
 [Open a recording in the BIM viewport](bim-twin-replay.md)
+
+## Bind equipment channels
+
+Open the IFC or IFCX model in the editor and select an occurrence. In
+**View → BIM Equipment**, enter its gateway source, channel, measurement
+name, type, and unit, then choose **Bind selected**. Each source and channel
+pair owns a separate track. **Save bindings** writes a version-1 JSON map.
+The saved occurrence ID and optional IFC GUID witness survive editor restarts.
+A GUID-only entry resolves only when the loaded model has one matching
+occurrence. Ambiguous GUIDs and missing or changed occurrence IDs show a
+diagnostic. Choose the intended occurrence before rebinding the row.
+
+Typed feeds use `container.bim-twin-equipment-reading` version 1. Submit
+`source`, `channel`, `clockId`, `timestampNanoseconds`,
+`receivedTimestampNanoseconds`, `quality`, and `value` for each reading.
+The binding adds its occurrence, measurement name, type, and unit to the
+record. `number` values are finite JSON numbers and `state` values are text.
+Use `good` with a typed value, `missing` with `null`, and `bad` with a typed
+value or `null`. Zero is a valid numeric reading. Unitless channels use an
+empty unit string. Typed observations use recording version 5. Legacy
+event envelopes and recordings remain readable.
+
+Use one gateway clock domain for source and receipt times. Source time
+determines the replay cursor and when a reading becomes stale. Receipt time
+determines ingest ordering and bounds how old a newly arrived packet can be.
+An identical retransmission keeps the first accepted receipt timestamp.
+
+The doorway fixture binds a pressure reading and a discrete contact to the
+same door. It includes a duplicate, a missing reading, bad quality, and
+recovery. Replace the output path on subsequent runs.
+
+```powershell
+$tool = 'out/build/windows-release/BimRoboticsTwin.exe'
+$fixture = 'tests/fixtures/robotics'
+& $tool ingest "$fixture/doorway.ifc" "$fixture/doorway-equipment.jsonl" `
+    out/doorway-equipment.json bim-equipment gateway-monotonic `
+    --equipment-bindings "$fixture/doorway-equipment-bindings.json"
+& $tool sample out/doorway-equipment.json 4500000000
+& $tool sample out/doorway-equipment.json 5000000000
+```
+
+Open the binding map and output recording in **BIM Equipment**. Use **BIM
+Twin Replay** to scrub the recording. The readings table shows the last accepted
+value for the selected occurrence with both timestamps and its reported quality.
+In **Follow file** mode, publish updated recordings by atomically replacing
+the watched file. Live age advances using local monotonic time elapsed since
+the newest gateway receipt was loaded. The latest known receipt anchors that
+estimate in the feed's clock domain. Scrubbing uses the exact recorded timing.
+
+Run the Windows editor and CLI comparison from a Visual Studio developer
+shell with a Ninja Release build of `VulkanSceneRenderer` and
+`BimRoboticsTwin` and the Vulkan validation layer.
+
+```powershell
+python tests/validation/bim_equipment_windows_runtime_regression.py `
+    --build-dir out/build/windows-release --output-dir out/equipment-replay
+```

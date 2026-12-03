@@ -190,6 +190,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontendCameraPlacement.cpp
     renderer/core/RendererFrontendDatasetRecipe.cpp
     renderer/core/RendererFrontendDatasetCapture.cpp
+    renderer/core/RendererFrontendBimEquipment.cpp
     renderer/core/DatasetCaptureReview.cpp
     renderer/core/DatasetCaptureOverlays.cpp
     renderer/core/DatasetRecipeDocument.cpp

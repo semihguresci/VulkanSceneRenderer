@@ -62,6 +62,7 @@
 #include "Container/utility/PhotoRegistrationUi.h"
 #include "Container/utility/DatasetRecipeUi.h"
 #include "Container/utility/DatasetCaptureUi.h"
+#include "Container/utility/BimEquipmentUi.h"
 #include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/SurveyDeviation.h"
 #include "Container/utility/SurveyRegistration.h"
@@ -111,6 +112,7 @@ namespace container::ui {
 inline constexpr const char* kDatasetRecipeWindow = "Dataset Recipe";
 inline constexpr const char* kCaptureJobsWindow = "Capture Jobs";
 inline constexpr const char* kDatasetReviewWindow = "Dataset Review";
+inline constexpr const char* kBimEquipmentWindow = "BIM Equipment";
 
 class OpenVdbAuthoringPanel;
 namespace bcf {
@@ -1754,6 +1756,15 @@ public:
     return std::exchange(datasetCaptureRequests_, {});
   }
   void drawDatasetCapturePanels();
+  void setBimEquipmentVisible(bool visible) { bimEquipmentVisible_ = visible; bimEquipmentFocus_ = visible; }
+  [[nodiscard]] bool bimEquipmentVisible() const { return bimEquipmentVisible_; }
+  void setBimEquipmentState(BimEquipmentState state) { bimEquipmentState_ = std::move(state); }
+  [[nodiscard]] const BimEquipmentState& bimEquipmentState() const { return bimEquipmentState_; }
+  void submitBimEquipmentRequest(BimEquipmentRequest request) { bimEquipmentRequests_.push_back(std::move(request)); }
+  [[nodiscard]] std::vector<BimEquipmentRequest> consumeBimEquipmentRequests() {
+    return std::exchange(bimEquipmentRequests_, {});
+  }
+  void drawBimEquipmentPanel();
   [[nodiscard]] container::renderer::MeasurementSnapKind measureSnapMode() const;
   [[nodiscard]] float measureSnapRadiusPixels() const;
   [[nodiscard]] bool measurementSelectsSurfaces() const;
@@ -3057,6 +3068,10 @@ private:
   DatasetCaptureState datasetCaptureState_;
   std::vector<DatasetCaptureRequest> datasetCaptureRequests_;
   std::shared_ptr<DatasetCapturePanelState> datasetCapturePanel_;
+  bool bimEquipmentVisible_{}, bimEquipmentFocus_{};
+  BimEquipmentState bimEquipmentState_;
+  std::vector<BimEquipmentRequest> bimEquipmentRequests_;
+  std::shared_ptr<BimEquipmentPanelState> bimEquipmentPanel_;
   std::optional<AssemblyPartsCommand> assemblyPartsModal_;
   bool assemblyPartsOpenModal_{}, assemblyPartsReplaceExport_{};
   std::optional<ViewportTool> measurementToolChange_{};

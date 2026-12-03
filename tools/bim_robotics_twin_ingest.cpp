@@ -3,6 +3,7 @@
 #include "Container/geometry/IfcTessellatedLoader.h"
 #include "Container/geometry/IfcxLoader.h"
 #include "Container/robotics/RoboticsScene.h"
+#include "Container/robotics/TwinEquipment.h"
 #include "Container/robotics/TwinIngest.h"
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/Platform.h"
@@ -18,6 +19,7 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace container::tools {
@@ -34,6 +36,7 @@ constexpr size_t maxDiagnosticBytes = 512;
 struct IngestOptions {
   uint64_t staleAfterNanoseconds{2'000'000'000};
   std::optional<double> metersPerRendererUnit;
+  std::optional<fs::path> equipmentBindings;
 };
 
 IngestOptions parseOptions(std::span<const fs::path> options) {
@@ -56,6 +59,9 @@ IngestOptions parseOptions(std::span<const fs::path> options) {
       if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(scale) || scale <= 0)
         throw std::invalid_argument("--metres-per-renderer-unit must be finite and positive");
       result.metersPerRendererUnit = scale;
+    } else if (flag == "--equipment-bindings" && !result.equipmentBindings) {
+      if (argument.empty()) throw std::invalid_argument("--equipment-bindings requires a file path");
+      result.equipmentBindings = options[index + 1];
     } else {
       throw std::invalid_argument("Unknown or duplicate BIM twin ingest flag " + util::pathToUtf8(flag));
     }
@@ -126,7 +132,18 @@ struct IngestBatch {
                 {"receivedTimestampNanoseconds", message.receivedTimestampNanoseconds},
                 {"timestampNanoseconds", message.event.timestampNanoseconds},
                 {"inputEntityId", message.event.entityId}, {"source", message.event.source}};
-    const auto receipt = ingester.ingest(std::move(message));
+    addReceipt(std::move(result), ingester.ingest(std::move(message)));
+  }
+
+  void observation(TwinIngest& ingester, size_t line, robotics::TwinEquipmentObservation message) {
+    Json result{{"line", line}, {"clockId", message.clockId},
+                {"receivedTimestampNanoseconds", message.receivedTimestampNanoseconds},
+                {"timestampNanoseconds", message.timestampNanoseconds},
+                {"source", message.source}, {"channel", message.channel}};
+    addReceipt(std::move(result), ingester.ingestEquipment(std::move(message)));
+  }
+
+  void addReceipt(Json result, const robotics::TwinIngestReceipt& receipt) {
     result["disposition"] = robotics::twinIngestCodeName(receipt.code);
     if (!receipt.diagnostic.empty()) result["detail"] = boundedDiagnostic(receipt.diagnostic);
     if (receipt.entityId) result["resolvedEntityId"] = *receipt.entityId;
@@ -152,13 +169,13 @@ void ingestRows(TwinIngest& ingester, std::istream& input, IngestBatch& batch) {
       batch.malformed(lineNumber, "BIM twin event row exceeds 512 KiB");
       continue;
     }
-    std::optional<robotics::TwinIngestMessage> message;
+    std::optional<robotics::twin_json::IngestRow> message;
     try {
-      message = robotics::twin_json::parseIngestMessage(line);
+      message = robotics::twin_json::parseIngestRow(line);
     } catch (const std::invalid_argument& error) {
       batch.malformed(lineNumber, error.what());
     }
-    if (message) batch.observation(ingester, lineNumber, std::move(*message));
+    if (message) std::visit([&](auto&& row) { batch.observation(ingester, lineNumber, std::move(row)); }, std::move(*message));
   }
 }
 
@@ -181,6 +198,7 @@ int runTwinIngest(std::span<const fs::path> arguments) {
   bool published = false;
   std::string error;
   try {
+    if (options.equipmentBindings) ingester.setEquipmentBindings(robotics::loadTwinEquipmentBindings(*options.equipmentBindings));
     ingestRows(ingester, input, batch);
     if (batch.accepted == 0) {
       error = "No BIM twin observations were accepted";

@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -255,6 +256,163 @@ TEST(TwinIngest, CountsOnlyAcceptedOccupancyCellsAgainstItsOwnBudget) {
   const auto latest = ingest.latest(64);
   EXPECT_EQ(latest.tracks[0].event.timestampNanoseconds, 63u);
   EXPECT_EQ(std::get<TwinOccupancyGrid>(latest.tracks[0].event.payload), grid);
+}
+
+TwinEquipmentBindings bindings() {
+  return {.sourceNamespace = "plant", .bindings = {
+      {.source = "gateway", .channel = "travel", .entityId = std::string(door), .ifcGuid = "DoorGuid",
+       .name = "Door travel", .unit = "mm", .type = TwinMeasurementType::Number},
+      {.source = "gateway", .channel = "contact", .ifcGuid = "DoorGuid",
+       .name = "Door contact", .type = TwinMeasurementType::State},
+      {.source = "backup", .channel = "travel", .entityId = std::string(door),
+       .name = "Backup travel", .unit = "mm", .type = TwinMeasurementType::Number},
+  }};
+}
+
+TwinEquipmentObservation observation(std::string_view channel, uint64_t sourceTime, uint64_t receiveTime,
+                                    TwinMeasurementValue value, TwinMeasurementQuality quality = TwinMeasurementQuality::Good,
+                                    std::string_view source = "gateway", std::string_view clock = "sim-clock") {
+  return {.clockId = std::string(clock), .receivedTimestampNanoseconds = receiveTime, .timestampNanoseconds = sourceTime,
+          .source = std::string(source), .channel = std::string(channel), .quality = quality, .value = std::move(value)};
+}
+
+const TwinTrackSample& equipmentTrack(const TwinReplaySample& sample, std::string_view channel,
+                                     std::string_view source = "gateway") {
+  const auto found = std::ranges::find_if(sample.tracks, [&](const auto& track) {
+    const auto* measurement = std::get_if<TwinEquipmentMeasurement>(&track.event.payload);
+    return measurement && measurement->channel == channel && track.event.source == source;
+  });
+  if (found == sample.tracks.end()) throw std::runtime_error("Expected a matching equipment track");
+  return *found;
+}
+
+TEST(TwinEquipmentBindings, RoundTripsPortableAddressesAndRejectsInvalidMappings) {
+  const auto expected = bindings();
+  const auto json = serializeTwinEquipmentBindings(expected);
+  EXPECT_NE(json.find("container.bim-twin-equipment-bindings"), std::string::npos);
+  EXPECT_EQ(parseTwinEquipmentBindings(json), expected);
+
+  auto bad = expected;
+  bad.bindings.back().source = bad.bindings.front().source;
+  EXPECT_THROW(static_cast<void>(serializeTwinEquipmentBindings(bad)), std::invalid_argument);
+  bad = expected;
+  bad.bindings.front().entityId.clear();
+  bad.bindings.front().ifcGuid.clear();
+  EXPECT_THROW(validateTwinEquipmentBindings(bad), std::invalid_argument);
+  bad = expected;
+  bad.bindings.front().unit = "m\n";
+  EXPECT_THROW(validateTwinEquipmentBindings(bad), std::invalid_argument);
+  bad.bindings.front().unit = std::string(1, char(0xff));
+  EXPECT_THROW(validateTwinEquipmentBindings(bad), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(parseTwinEquipmentBindings(
+      R"({"schema":"container.bim-twin-equipment-bindings","version":1,"version":1,"sourceNamespace":"plant","bindings":[]})")),
+      std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(parseTwinEquipmentBindings(
+      R"({"schema":"container.bim-twin-equipment-bindings","version":2,"sourceNamespace":"plant","bindings":[]})")),
+      std::invalid_argument);
+}
+
+TEST(TwinEquipmentBindings, NeverRetargetsCanonicalOccurrencesAndDiagnosesSharedGuid) {
+  using enum TwinEquipmentResolution::Status;
+  const TwinEquipmentCatalog catalog({{std::string(door), "DoorGuid"},
+      {std::string(sharedFirst), "SharedGuid"}, {std::string(sharedSecond), "SharedGuid"}, {std::string(proxy), {}}});
+  const auto expected = bindings();
+  const auto guid = catalog.resolve(expected.bindings[1]);
+  EXPECT_EQ(guid.status, Resolved);
+  EXPECT_EQ(guid.entityId, door);
+  EXPECT_EQ(guid.ifcGuid, "DoorGuid");
+  EXPECT_EQ(catalog.resolve({.ifcGuid = "missing"}).status, Unknown);
+  EXPECT_EQ(catalog.resolve({.ifcGuid = "SharedGuid"}).status, Ambiguous);
+  EXPECT_EQ(catalog.resolve({.entityId = std::string(sharedFirst), .ifcGuid = "SharedGuid"}).status, Resolved);
+  EXPECT_EQ(catalog.resolve({.entityId = std::string(door), .ifcGuid = "different"}).status, Mismatch);
+  EXPECT_EQ(catalog.resolve({.entityId = std::string(proxy)}).status, Resolved);
+
+  const TwinEquipmentCatalog reloaded({{"different-occurrence", "DoorGuid"}});
+  const auto canonical = reloaded.resolve(expected.bindings[0]);
+  EXPECT_EQ(canonical.status, Unknown);
+  EXPECT_TRUE(canonical.entityId.empty());
+  EXPECT_NE(canonical.diagnostic.find(door), std::string::npos);
+  EXPECT_EQ(reloaded.resolve(expected.bindings[1]).entityId, "different-occurrence");
+}
+
+TEST(TwinIngest, RetainsEquipmentReceiptAndIndependentTracksThroughOutageAndRecovery) {
+  using enum TwinMeasurementQuality;
+  TwinIngest ingest(scene(), fingerprints(), "sim-clock", 5);
+  ingest.setEquipmentBindings(bindings());
+  const auto accepted = ingest.ingestEquipment(observation("travel", 100, 101, 0.0));
+  EXPECT_EQ(accepted.code, Accepted);
+  EXPECT_EQ(accepted.entityId, door);
+  EXPECT_EQ(accepted.ifcGuid, "DoorGuid");
+  EXPECT_EQ(ingest.ingestEquipment(observation("contact", 100, 101, std::string("closed"))).code, Accepted);
+  EXPECT_EQ(ingest.ingestEquipment(observation("travel", 100, 101, 4.0, Good, "backup")).code, Accepted);
+  EXPECT_EQ(ingest.ingestEquipment(observation("travel", 100, 102, 0.0)).code, Duplicate);
+  EXPECT_EQ(ingest.ingestEquipment(observation("travel", 100, 103, 1.0)).code, Conflict);
+
+  const auto initial = ingest.latest(103);
+  ASSERT_EQ(initial.tracks.size(), 3u);
+  EXPECT_EQ(equipmentTrack(initial, "travel").event.receivedTimestampNanoseconds, 101u);
+  const auto& zero = std::get<TwinEquipmentMeasurement>(equipmentTrack(initial, "travel").event.payload);
+  EXPECT_EQ(zero.quality, Good);
+  EXPECT_EQ(zero.value, TwinMeasurementValue(0.0));
+  EXPECT_EQ(zero.unit, "mm");
+  EXPECT_EQ(ingest.ingestEquipment(observation("travel", 104, 104, {}, Missing)).code, Accepted);
+  EXPECT_EQ(ingest.ingestEquipment(observation("contact", 105, 107, std::string("open"), Bad)).code, Accepted);
+  const auto outage = ingest.latest(108);
+  const auto& missing = equipmentTrack(outage, "travel");
+  EXPECT_FALSE(missing.stale);
+  EXPECT_EQ(std::get<TwinEquipmentMeasurement>(missing.event.payload).quality, Missing);
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(std::get<TwinEquipmentMeasurement>(missing.event.payload).value));
+  EXPECT_TRUE(equipmentTrack(outage, "travel", "backup").stale);
+  const auto& bad = equipmentTrack(outage, "contact");
+  EXPECT_FALSE(bad.stale);
+  EXPECT_EQ(std::get<TwinEquipmentMeasurement>(bad.event.payload).quality, Bad);
+  EXPECT_EQ(bad.event.receivedTimestampNanoseconds, 107u);
+  EXPECT_EQ(std::get<TwinEquipmentMeasurement>(bad.event.payload).value, TwinMeasurementValue(std::string("open")));
+
+  EXPECT_EQ(ingest.ingestEquipment(observation("travel", 111, 111, 12.5)).code, Accepted);
+  EXPECT_EQ(ingest.ingestEquipment(observation("contact", 111, 112, std::string("closed"))).code, Accepted);
+  EXPECT_EQ(ingest.ingestEquipment(observation("travel", 109, 112, 6.5)).code, AcceptedOutOfOrder);
+  const auto recording = parseTwinRecording(serializeTwinRecording(ingest.recording()));
+  ASSERT_EQ(recording.events.size(), 8u);
+  const TwinReplay replay(recording);
+  const auto replayAtOutage = replay.sample(108);
+  EXPECT_EQ(equipmentTrack(replayAtOutage, "travel").event, missing.event);
+  EXPECT_EQ(equipmentTrack(replayAtOutage, "contact").event, bad.event);
+  const auto recovered = replay.sample(112);
+  const auto& travel = equipmentTrack(recovered, "travel");
+  EXPECT_FALSE(travel.stale);
+  EXPECT_EQ(travel.event.timestampNanoseconds, 111u);
+  EXPECT_EQ(std::get<TwinEquipmentMeasurement>(travel.event.payload).value, TwinMeasurementValue(12.5));
+}
+
+TEST(TwinIngest, AppliesSharedClockAndWatermarkToRejectedEquipmentRows) {
+  using enum TwinMeasurementQuality;
+  TwinIngest ingest(scene(), fingerprints(), "sim-clock", 10);
+  auto configured = bindings();
+  configured.bindings.push_back({.source = "gateway", .channel = "ambiguous", .ifcGuid = "SharedGuid", .name = "Fault"});
+  configured.bindings.push_back({.source = "gateway", .channel = "mismatch", .entityId = std::string(door),
+                                  .ifcGuid = "SharedGuid", .name = "Fault"});
+  auto wrongNamespace = configured;
+  wrongNamespace.sourceNamespace = "different";
+  ingest.setEquipmentBindings(configured);
+  EXPECT_THROW(ingest.setEquipmentBindings(wrongNamespace), std::invalid_argument);
+
+  EXPECT_EQ(ingest.ingestEquipment(observation("travel", 100, 100, 0.0, Good, "gateway", "other-clock")).code,
+            ClockMismatch);
+  EXPECT_EQ(ingest.ingestEquipment(observation("unknown", 95, 95, 0.0)).code, UnknownChannel);
+  EXPECT_EQ(ingest.ingest(message(94, 94, TwinRobotHealth{"ready", {}})).code, ReceiptTimeRegression);
+  EXPECT_EQ(ingest.ingestEquipment(observation("travel", 96, 95, 1.0)).code, FutureObservation);
+  EXPECT_EQ(ingest.ingestEquipment(observation("travel", 80, 95, 1.0)).code, StaleObservation);
+  EXPECT_EQ(ingest.ingestEquipment(observation("travel", 96, 96, {})).code, InvalidEvent);
+  EXPECT_EQ(ingest.ingestEquipment(observation("travel", 96, 96, 0.0, Missing)).code, InvalidEvent);
+  EXPECT_EQ(ingest.ingestEquipment(observation("contact", 96, 96, 0.0)).code, InvalidEvent);
+  EXPECT_EQ(ingest.ingestEquipment(observation("ambiguous", 96, 96, 0.0)).code, AmbiguousAsset);
+  EXPECT_EQ(ingest.ingestEquipment(observation("mismatch", 96, 96, 0.0)).code, Conflict);
+  TwinEquipmentMeasurement direct{.channel = "travel", .name = "Bypass", .unit = "mm", .value = 1.0};
+  EXPECT_EQ(ingest.ingest(message(97, 97, direct, door)).code, InvalidEvent);
+  EXPECT_EQ(ingest.ingestEquipment(observation("travel", 97, 97, 0.0)).code, Accepted);
+  EXPECT_EQ(ingest.ingest(message(97, 97, TwinAssetState{"open"}, door)).code, Accepted);
+  EXPECT_EQ(ingest.recording().events.size(), 2u);
 }
 
 } // namespace

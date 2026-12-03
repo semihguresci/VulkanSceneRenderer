@@ -172,6 +172,61 @@ def test_ifcx(tool, scene_exporter, work):
     assert data["sceneSource"] == {"layers": before, "metersPerUnscaledRendererUnit": .5}, data
     assert [identity(assembly), identity(base)] == before
 
+    bindings = work / "ifcx-equipment-bindings.json"
+    pressure = {"source": "gateway", "channel": "pressure", "ifcGuid": "shared-door-guid",
+                "name": "Door pressure", "type": "number", "unit": "kPa"}
+    bindings.write_text(json.dumps({"schema": "container.bim-twin-equipment-bindings", "version": 1,
+                                    "sourceNamespace": "plant", "bindings": [pressure,
+                                        {**pressure, "channel": "first-pressure", "entityId": ids[0]}]}), encoding="utf-8")
+    base_reading = {"schema": "container.bim-twin-equipment-reading", "version": 1, "clockId": CLOCK,
+                    "source": "gateway", "timestampNanoseconds": 100, "receivedTimestampNanoseconds": 100,
+                    "quality": "good", "value": 0}
+    write_rows(feed, [{**base_reading, "channel": "pressure"}, {**base_reading, "channel": "first-pressure"}])
+    log = work / "ifcx-equipment-recording.json"
+    args = ["ingest", assembly, feed, log, "plant", CLOCK, "--metres-per-renderer-unit", .5, "--equipment-bindings", bindings]
+    equipment = json.loads(run(tool, args).stdout)
+    assert [row["disposition"] for row in equipment["receipts"]] == ["ambiguous-asset", "accepted"], equipment
+    assert equipment["receipts"][1]["resolvedEntityId"] == ids[0]
+    assert equipment["receipts"][1]["originalGuid"] == "shared-door-guid"
+
+
+def test_equipment(tool, model, work):
+    feed = model.with_name("doorway-equipment.jsonl")
+    bindings = model.with_name("doorway-equipment-bindings.json")
+    log = work / "doorway-equipment.json"
+    args = ["ingest", model, feed, log, "bim-equipment", CLOCK]
+    unbound = json.loads(run(tool, args, success=False).stdout)
+    assert not log.exists() and not unbound["outputPublished"]
+    assert {row["disposition"] for row in unbound["receipts"]} == {"unknown-channel"}, unbound
+    before = identity(model)
+    receipt = json.loads(run(tool, [*args, "--equipment-bindings", bindings]).stdout)
+    assert receipt["accepted"] == 7 and receipt["duplicates"] == 1 and receipt["rejected"] == 0, receipt
+    assert receipt["receipts"][2]["disposition"] == "duplicate"
+    assert {row["resolvedEntityId"] for row in receipt["receipts"]} == {"bim/13:bim-equipment/guid/9:door-guid"}
+    verified = json.loads(run(tool, ["verify", log]).stdout)
+    assert verified["recordingVersion"] == 5 and verified["eventCount"] == 7, verified
+
+    def readings(time):
+        replay = json.loads(run(tool, ["sample", log, time]).stdout)
+        assert replay["timestampNanoseconds"] == time and replay["version"] == 5
+        return {track["event"]["payload"]["channel"]: (track["event"], track["stale"]) for track in replay["tracks"]}
+
+    zero = readings(1_000_000_000)
+    pressure, stale = zero["pressure"]
+    assert not stale and pressure["receivedTimestampNanoseconds"] == 1_010_000_000
+    assert pressure["payload"] == {"channel": "pressure", "name": "Hydraulic pressure", "type": "number",
+                                   "unit": "kPa", "quality": "good", "value": 0}
+    assert zero["contact"][0]["payload"]["value"] == "closed"
+    bad = readings(1_500_000_000)["pressure"][0]["payload"]
+    assert bad["quality"] == "bad" and bad["value"] == 21.25
+    outage = readings(4_500_000_000)
+    assert all(stale for _, stale in outage.values())
+    assert outage["pressure"][0]["payload"]["quality"] == "missing" and outage["pressure"][0]["payload"]["value"] is None
+    recovered = readings(5_000_000_000)
+    assert all(event["payload"]["quality"] == "good" and not stale for event, stale in recovered.values())
+    assert recovered["pressure"][0]["payload"]["value"] == 32.5
+    assert recovered["contact"][0]["payload"]["value"] == "closed" and identity(model) == before
+
 
 def test_operator_overlays(tool, model, work):
     alarm = {"alarmId": "doorway-obstruction", "severity": "warning", "message": "Doorway blocked",
@@ -246,7 +301,8 @@ def main():
         test_ifc(args.tool.resolve(), model, work)
         test_ifcx(args.tool.resolve(), args.scene_exporter.resolve(), work)
         test_operator_overlays(args.tool.resolve(), model, work)
-    print("PASS canonical telemetry receipts, v2/v3 replay, and IFC/IFCX entity resolution", flush=True)
+        test_equipment(args.tool.resolve(), model, work)
+    print("PASS legacy and typed telemetry receipts, replay, and IFC/IFCX entity resolution", flush=True)
     return 0
 
 

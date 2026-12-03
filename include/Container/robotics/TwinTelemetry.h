@@ -82,15 +82,37 @@ struct TwinOccupancyGrid {
   std::string cells;
   bool operator==(const TwinOccupancyGrid&) const = default;
 };
+
+enum class TwinMeasurementType { Number, State };
+enum class TwinMeasurementQuality { Good, Missing, Bad };
+using TwinMeasurementValue = std::variant<std::monostate, double, std::string>;
+
+struct TwinEquipmentMeasurement {
+  std::string channel, name, unit;
+  TwinMeasurementType type{TwinMeasurementType::Number};
+  TwinMeasurementQuality quality{TwinMeasurementQuality::Good};
+  // Missing has no value. A bad observation can retain a value of the declared type.
+  TwinMeasurementValue value;
+  bool operator==(const TwinEquipmentMeasurement&) const = default;
+};
+
+[[nodiscard]] std::string_view twinMeasurementTypeName(TwinMeasurementType type) noexcept;
+[[nodiscard]] std::string_view twinMeasurementQualityName(TwinMeasurementQuality quality) noexcept;
+[[nodiscard]] TwinMeasurementType parseTwinMeasurementType(std::string_view name);
+[[nodiscard]] TwinMeasurementQuality parseTwinMeasurementQuality(std::string_view name);
+
 using TwinPayload = std::variant<TwinRobotPose, TwinSensorStatus, TwinAssetState, TwinPlannedPath,
                                  TwinRobotHealth, TwinTaskStatus, TwinOperatorAlarm,
-                                 TwinSensorFrustum, TwinOccupancyGrid>;
+                                 TwinSensorFrustum, TwinOccupancyGrid, TwinEquipmentMeasurement>;
 
 struct TwinEvent {
   uint64_t timestampNanoseconds{};
   std::string entityId;
   std::string source;
   TwinPayload payload;
+  // Equipment observations retain arrival time in the same clock domain as the
+  // source timestamp. Older event kinds have no recorded arrival time.
+  std::optional<uint64_t> receivedTimestampNanoseconds;
   bool operator==(const TwinEvent&) const = default;
 };
 
@@ -119,7 +141,8 @@ struct TwinReplaySample {
 };
 
 // Validate payloads and sort in canonical order. Reject duplicate timestamps
-// on an entity and payload track, with each task or alarm ID on its own track.
+// on an entity and payload track. Tasks and alarms split by ID. Equipment
+// splits by producer and channel and replays on its source timestamp.
 void canonicalizeTwinRecording(TwinRecording& recording);
 
 // Validate calibration and return metric REP-103 corners for the full image
