@@ -2,10 +2,12 @@
 #include "Container/media/VideoEncoder.h"
 
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -61,10 +63,12 @@ Json palette(const VideoFrame& frame) {
 
 Json frameWitness(const VideoFrame& frame) {
   return {{"id", frameId(frame)}, {"pts", frame.pts}, {"width", frame.width}, {"height", frame.height},
-          {"rgbaBytes", frame.rgba.size()}, {"hardware", hardware(frame.hardware)}, {"rgb", palette(frame)}};
+          {"rgbaBytes", frame.rgba.size()}, {"pixelFormat", frame.pixelFormat},
+          {"hardware", hardware(frame.hardware)}, {"rgb", palette(frame)}};
 }
 
-Json run(const std::filesystem::path& input, const std::filesystem::path& output) {
+Json run(const std::filesystem::path& input, const std::filesystem::path& output,
+         std::optional<int64_t> seekPts) {
   const auto start = Clock::now();
   VideoDecoder decoder(input);
   const auto source = decoder.description();
@@ -102,11 +106,15 @@ Json run(const std::filesystem::path& input, const std::filesystem::path& output
     encoder->finish();
     result["encodeHardware"] = hardware(encoder->hardware());
     result["encodeTimeBase"] = timeBase(encoder->outputTimeBase());
-  } else if (result["frames"].size() > 5) {
-    const auto target = result["frames"][5]["pts"].get<int64_t>();
+  } else if (seekPts || result["frames"].size() > 5) {
+    const auto target = seekPts ? *seekPts : result["frames"][5]["pts"].get<int64_t>();
     const auto found = decoder.seek(target);
     if (!found) throw std::runtime_error("Seek did not return the selected witness frame");
     result["seek"] = frameWitness(*found);
+    if (seekPts) {
+      const auto next = decoder.next();
+      result["seekNext"] = next ? frameWitness(*next) : Json(nullptr);
+    }
   }
   result["seconds"] = elapsed(start);
   return result;
@@ -116,12 +124,31 @@ Json run(const std::filesystem::path& input, const std::filesystem::path& output
 
 int main(int argc, char** argv) {
   if (argc < 3 || argc > 6) {
-    std::cerr << "Usage: video_hardware_probe OUTPUT_DIRECTORY|- VIDEO [VIDEO ...]\n";
+    std::cerr << "Usage: video_hardware_probe OUTPUT_DIRECTORY|- VIDEO [VIDEO ...]\n"
+              << "       video_hardware_probe - --seek-pts PTS VIDEO\n";
     return 2;
   }
   const auto start = Clock::now();
-  const auto count = static_cast<std::size_t>(argc - 2);
   const bool encode = std::string_view(argv[1]) != "-";
+  int firstInput = 2;
+  std::optional<int64_t> seekPts;
+  if (std::string_view(argv[2]) == "--seek-pts") {
+    if (encode || argc != 5) {
+      std::cerr << "--seek-pts requires the decode-only output marker and one input video\n";
+      return 2;
+    }
+    const std::string_view argument(argv[3]);
+    const auto* end = argument.data() + argument.size();
+    int64_t value{};
+    const auto parsed = std::from_chars(argument.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
+      std::cerr << "--seek-pts requires a signed 64-bit timestamp\n";
+      return 2;
+    }
+    seekPts = value;
+    firstInput = 4;
+  }
+  const auto count = static_cast<std::size_t>(argc - firstInput);
   const std::filesystem::path directory = encode ? argv[1] : "";
   if (encode && !std::filesystem::is_directory(directory)) {
     std::cerr << "Expected an existing output directory\n";
@@ -134,7 +161,7 @@ int main(int argc, char** argv) {
     workers.emplace_back([&, i] {
       try {
         const auto output = encode ? directory / ("probe-" + std::to_string(i + 1) + ".mp4") : std::filesystem::path{};
-        results[i] = run(argv[i + 2], output);
+        results[i] = run(argv[i + firstInput], output, seekPts);
       } catch (const std::exception& failure) {
         results[i] = {{"error", failure.what()}};
       }

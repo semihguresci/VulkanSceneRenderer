@@ -245,6 +245,13 @@ python tests/validation/video_hardware_runtime_regression.py --build-dir $build 
 Use `--backend cuda` for the NVIDIA backend or `--api-only` to run the codec
 comparison without the editor. The report records frame IDs, PTS, color
 differences, throughput, process memory, and latency for each selected backend.
+For a recording that switches from 8-bit to 10-bit HEVC, use
+`--cuda-coded-format-seek DEVICE_ORDINAL` with `--build-dir`, `--output-dir`,
+`--ffmpeg`, and `--ffprobe`. Supply FFmpeg with `libx265`, or pass that
+executable separately via `--x265`. The probe compares the software and CUDA
+frames on both sides of the switch, including the last 8-bit frame after an
+exact seek and the 10-bit frame returned next.
+
 Pass `--no-video-icd FILE` with a driver manifest that exposes no Vulkan
 Video extensions. The Windows run used the SwiftShader software ICD. Both
 Vulkan requests fell back to software, and the media probe verified the

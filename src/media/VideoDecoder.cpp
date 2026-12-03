@@ -186,6 +186,17 @@ struct FreeFrame {
 };
 using FramePtr = std::unique_ptr<AVFrame, FreeFrame>;
 
+struct BufferedFrame {
+  FramePtr frame{av_frame_alloc()};
+  AVPixelFormat sourceFormat{AV_PIX_FMT_NONE};
+
+  void moveFrom(BufferedFrame& source) {
+    av_frame_unref(frame.get());
+    av_frame_move_ref(frame.get(), source.frame.get());
+    sourceFormat = source.sourceFormat;
+  }
+};
+
 std::unique_ptr<AVIOContext, FreeIo> makeIo(LocalInput& input) {
   auto* buffer = static_cast<uint8_t*>(av_malloc(kIoBufferBytes));
   if (!buffer) throw std::runtime_error("Could not allocate a bounded video input buffer.");
@@ -282,7 +293,7 @@ struct VideoDecoder::Impl {
     if (!decoder) throw std::runtime_error("This FFmpeg build cannot decode the selected video codec.");
     openCodec(&options);
 
-    if (!packet || !decoded || !lookahead || !candidate)
+    if (!packet || !decoded.frame || !lookahead.frame || !candidate.frame)
       throw std::runtime_error("Could not allocate video frame references.");
     info.container = input.containerName;
     info.codec = valueName(avcodec_get_name(parameters.codec_id));
@@ -290,15 +301,16 @@ struct VideoDecoder::Impl {
     if (stream->duration > 0) info.durationPts = stream->duration;
     info.rotationDegrees = streamRotation(*stream);
     if (!readFrame()) throw std::runtime_error("The video stream contains no presentation frames.");
-    firstPts = timestamp(*decoded, decoded->pts);
+    const auto& first = *decoded.frame;
+    firstPts = timestamp(first, first.pts);
     info.startPts = stream->start_time != AV_NOPTS_VALUE ? stream->start_time : firstPts;
-    info.width = static_cast<uint32_t>(decoded->width);
-    info.height = static_cast<uint32_t>(decoded->height);
-    info.rotationDegrees = rotation(*decoded);
-    info.pixelFormat = originalPixelFormat(*decoded);
-    info.colorMatrix = valueName(av_color_space_name(matrix(*decoded)));
-    info.colorRange = valueName(av_color_range_name(range(*decoded)));
-    av_frame_move_ref(lookahead.get(), decoded.get());
+    info.width = static_cast<uint32_t>(first.width);
+    info.height = static_cast<uint32_t>(first.height);
+    info.rotationDegrees = rotation(first);
+    info.pixelFormat = valueName(av_get_pix_fmt_name(decoded.sourceFormat));
+    info.colorMatrix = valueName(av_color_space_name(matrix(first)));
+    info.colorRange = valueName(av_color_range_name(range(first)));
+    lookahead.moveFrom(decoded);
   }
 
   void openCodec(const VideoHardwareOptions* options) {
@@ -348,22 +360,23 @@ struct VideoDecoder::Impl {
   }
 
   bool readFrame() {
-    av_frame_unref(decoded.get());
+    auto& frame = *decoded.frame;
+    av_frame_unref(&frame);
     if (ended) return false;
     for (;;) {
       checkStop(input.stop);
-      const auto received = avcodec_receive_frame(codec.get(), decoded.get());
+      const auto received = avcodec_receive_frame(codec.get(), &frame);
       checkStop(input.stop);
       hardware.check(received, "The hardware decoder could not produce a video frame.");
       if (received >= 0) {
         if (++framesRead > kMaxDecodedFrames)
           throw std::runtime_error("The video operation exceeded its decoded frame limit.");
-        checkDimensions(decoded->width, decoded->height);
-        hardware.receive(*decoded);
+        checkDimensions(frame.width, frame.height);
+        decoded.sourceFormat = hardware.receive(frame);
         if (info.hardware.backend != hardware.info().backend) info.hardware = hardware.info();
-        if ((decoded->flags & AV_FRAME_FLAG_CORRUPT) || decoded->decode_error_flags)
+        if ((frame.flags & AV_FRAME_FLAG_CORRUPT) || frame.decode_error_flags)
           throw std::runtime_error("The video contains a corrupt decoded frame.");
-        const auto pts = timestamp(*decoded, decoded->pts);
+        const auto pts = timestamp(frame, frame.pts);
         if (previousPts && pts < *previousPts)
           throw std::runtime_error("The decoder returned out-of-order presentation timestamps.");
         previousPts = pts;
@@ -420,14 +433,9 @@ struct VideoDecoder::Impl {
     return frame.color_range == AVCOL_RANGE_UNSPECIFIED ? stream->codecpar->color_range : frame.color_range;
   }
 
-  std::string originalPixelFormat(const AVFrame& frame) const {
-    const auto source = hardware.info().backend == VideoHardwareBackend::Software
-        ? static_cast<AVPixelFormat>(frame.format) : hardware.sourceFormat();
-    return valueName(av_get_pix_fmt_name(source));
-  }
-
-  VideoFrame rgba(const AVFrame& frame) {
+  VideoFrame rgba(const BufferedFrame& buffered) {
     checkStop(input.stop);
+    const auto& frame = *buffered.frame;
     const auto pixelFormat = static_cast<AVPixelFormat>(frame.format);
     const auto* descriptor = av_pix_fmt_desc_get(pixelFormat);
     if (!descriptor || !sws_isSupportedInput(pixelFormat))
@@ -456,7 +464,7 @@ struct VideoDecoder::Impl {
         .width = static_cast<uint32_t>(frame.width),
         .height = static_cast<uint32_t>(frame.height),
         .rotationDegrees = rotation(frame),
-        .pixelFormat = originalPixelFormat(frame),
+        .pixelFormat = valueName(av_get_pix_fmt_name(buffered.sourceFormat)),
         .colorMatrix = valueName(av_color_space_name(colorMatrix)),
         .colorRange = valueName(av_color_range_name(colorRange)),
         .rgba = {},
@@ -489,9 +497,9 @@ struct VideoDecoder::Impl {
     requireResult(result, "Could not seek to a preceding video keyframe");
     avcodec_flush_buffers(codec.get());
     av_packet_unref(packet.get());
-    av_frame_unref(decoded.get());
-    av_frame_unref(lookahead.get());
-    av_frame_unref(candidate.get());
+    av_frame_unref(decoded.frame.get());
+    av_frame_unref(lookahead.frame.get());
+    av_frame_unref(candidate.frame.get());
     previousPts.reset();
     draining = false;
     ended = false;
@@ -514,7 +522,7 @@ struct VideoDecoder::Impl {
   detail::HardwareDecode hardware;
   std::unique_ptr<AVCodecContext, FreeCodec> codec;
   std::unique_ptr<AVPacket, FreePacket> packet{av_packet_alloc()};
-  FramePtr decoded{av_frame_alloc()}, lookahead{av_frame_alloc()}, candidate{av_frame_alloc()};
+  BufferedFrame decoded, lookahead, candidate;
   std::unique_ptr<SwsContext, decltype(&sws_freeContext)> scale{nullptr, sws_freeContext};
   AVStream* stream{};
   const AVCodec* decoder{};
@@ -535,13 +543,13 @@ struct VideoDecoder::Impl {
 std::optional<VideoFrame> VideoDecoder::Impl::readNext(std::stop_token stop) {
   auto& state = *this;
   state.begin(stop);
-  if (state.lookahead->buf[0]) {
-    auto result = state.rgba(*state.lookahead);
-    av_frame_unref(state.lookahead.get());
+  if (state.lookahead.frame->buf[0]) {
+    auto result = state.rgba(state.lookahead);
+    av_frame_unref(state.lookahead.frame.get());
     return result;
   }
   if (!state.readFrame()) return std::nullopt;
-  return state.rgba(*state.decoded);
+  return state.rgba(state.decoded);
 }
 
 std::optional<VideoFrame> VideoDecoder::Impl::seekFrame(int64_t pts, std::stop_token stop) {
@@ -558,8 +566,8 @@ std::optional<VideoFrame> VideoDecoder::Impl::seekFrame(int64_t pts, std::stop_t
   bool retriedAtStart = seekTo == state.firstPts;
   while (state.readFrame()) {
     const auto current = *state.previousPts;
-    if (current > pts && state.candidate->buf[0]) {
-      av_frame_move_ref(state.lookahead.get(), state.decoded.get());
+    if (current > pts && state.candidate.frame->buf[0]) {
+      state.lookahead.moveFrom(state.decoded);
       break;
     }
     if (current > pts && !retriedAtStart && pts >= state.firstPts) {
@@ -569,13 +577,12 @@ std::optional<VideoFrame> VideoDecoder::Impl::seekFrame(int64_t pts, std::stop_t
       state.seekKeyframe(state.firstPts, state.firstPts);
       continue;
     }
-    av_frame_unref(state.candidate.get());
-    av_frame_move_ref(state.candidate.get(), state.decoded.get());
+    state.candidate.moveFrom(state.decoded);
     if (current > pts) break;
   }
-  if (!state.candidate->buf[0]) return std::nullopt;
-  auto result = state.rgba(*state.candidate);
-  av_frame_unref(state.candidate.get());
+  if (!state.candidate.frame->buf[0]) return std::nullopt;
+  auto result = state.rgba(state.candidate);
+  av_frame_unref(state.candidate.frame.get());
   return result;
 }
 
@@ -598,9 +605,9 @@ void VideoDecoder::Impl::resumeSoftware(std::string reason, std::stop_token stop
     const auto before = seekFrame(target - 1, stop); // AV_NOPTS_VALUE cannot be a delivered PTS.
     uint64_t occurrences = before && before->pts == target ? 1 : 0;
     while (occurrences < delivered->occurrence) {
-      if (lookahead->buf[0]) av_frame_move_ref(decoded.get(), lookahead.get());
+      if (lookahead.frame->buf[0]) decoded.moveFrom(lookahead);
       else if (!readFrame()) break;
-      if (timestamp(*decoded, decoded->pts) != target) break;
+      if (timestamp(*decoded.frame, decoded.frame->pts) != target) break;
       ++occurrences;
     }
     if (occurrences == delivered->occurrence) return;
