@@ -1,0 +1,42 @@
+#pragma once
+
+#include "Container/media/VideoDecoder.h"
+
+#include <memory>
+
+namespace container::video {
+
+enum class PlaybackStatus { Idle, Opening, Paused, Playing, Seeking, Ended, Failed, Unavailable };
+
+struct PlaybackSnapshot {
+  PlaybackStatus status{PlaybackStatus::Idle};
+  std::filesystem::path path;
+  std::optional<VideoDescription> description;
+  std::shared_ptr<const VideoFrame> frame;
+  std::optional<int64_t> requestedPts;
+  uint64_t frameSerial{};
+  std::string message;
+};
+
+// A single worker owns the decoder and the media clock. Consumers receive the
+// latest immutable frame, with one additional frame held for timed playback.
+class VideoPlayback {
+public:
+  VideoPlayback();
+  ~VideoPlayback();
+  VideoPlayback(const VideoPlayback&) = delete;
+  VideoPlayback& operator=(const VideoPlayback&) = delete;
+
+  void open(std::filesystem::path path);
+  void togglePlayback();
+  void stepForward();
+  void seek(int64_t pts);
+  void close();
+  [[nodiscard]] PlaybackSnapshot snapshot() const;
+
+private:
+  class Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+} // namespace container::video

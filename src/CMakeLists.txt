@@ -187,6 +187,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontendBimClash.cpp
     renderer/core/RendererFrontendBimTwin.cpp
     renderer/core/RendererFrontendLiveRobotSensors.cpp
+    renderer/core/RendererFrontendVideoReview.cpp
     renderer/core/RendererFrontendCameraPlacement.cpp
     renderer/core/RendererFrontendDatasetRecipe.cpp
     renderer/core/RendererFrontendDatasetCapture.cpp
@@ -443,9 +444,10 @@ target_link_libraries(VulkanSceneRenderer_texture_codecs PUBLIC Dep_VulkanCore
 
 add_subdirectory(geometry)
 add_subdirectory(robotics)
+add_subdirectory(media)
 target_link_libraries(VulkanSceneRenderer_renderer PRIVATE
     VulkanSceneRenderer_robotics_scene VulkanSceneRenderer_robotics_sensors
-    VulkanSceneRenderer_robotics_twin)
+    VulkanSceneRenderer_robotics_twin VulkanSceneRenderer_video)
 add_subdirectory(utility)
 target_sources(VulkanSceneRenderer_scene PRIVATE renderer/lighting/LightLinkingGltf.cpp)
 add_subdirectory(ecs)

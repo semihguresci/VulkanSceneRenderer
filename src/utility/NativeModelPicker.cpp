@@ -37,7 +37,7 @@ enum class PickerMode {
   OpenSiteMap, OpenSurveyXyz, OpenSurveyRegistration, SaveSurveyRegistration, SaveSurveyDeviationReport,
   SaveSurveySectionCsv, SaveEarthworksReport, OpenSiteGeology, OpenNeuralCapture,
   OpenSitePhoto, OpenPhotoRegistration, SavePhotoRegistration, OpenDatasetRecipe, SaveDatasetRecipe,
-  OpenEquipmentBindings, SaveEquipmentBindings, OpenTwinRecording
+  OpenEquipmentBindings, SaveEquipmentBindings, OpenTwinRecording, OpenVideo
 };
 
 constexpr std::array<std::string_view, 12> modelExtensions{
@@ -102,6 +102,7 @@ void releasePickerInterface(Interface* instance) { instance->Release(); }
 
 std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   const PickerApartment apartment;
+  const bool video = mode == PickerMode::OpenVideo;
   const bool report = mode == PickerMode::SaveDiagnosticsReport;
   const bool assemblyParts = mode == PickerMode::SaveAssemblyPartsCsv;
   const bool schedule = mode == PickerMode::OpenBimScheduleCsv;
@@ -145,6 +146,7 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   options |= folder ? FOS_PICKFOLDERS : saving ? FOS_OVERWRITEPROMPT | FOS_STRICTFILETYPES : FOS_FILEMUSTEXIST;
   checkPickerResult(dialog->SetOptions(options), "Configure file picker options");
   const auto title = folder ? L"Choose a model folder" : bcf ? L"Open BCF review archive" :
+      video ? L"Open local video" :
       report ? L"Save Renderer Diagnostics" : schedule ? L"Open Construction Schedule" :
       ids ? L"Open IFC Information Requirements" :
       terrain ? L"Choose a local elevation GeoTIFF" :
@@ -168,6 +170,7 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
                     "Set the file picker title");
   if (!folder) {
     const auto pattern = report ? std::string("*.txt") : csv ? std::string("*.csv") :
+        video ? std::string("*.mp4;*.mkv") :
         twinRecording ? std::string("*.json;*.sqlite;*.sqlite3;*.db") :
         (survey || surveyDeviation || earthworksReport || recipe || equipment) ? std::string("*.json") :
         ids ? std::string("*.ids") : terrain ? std::string("*.tif;*.tiff") :
@@ -182,6 +185,7 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
         project ? std::string("*") + kReviewProjectExtension : modelFilter(';');
     const std::wstring widePattern(pattern.begin(), pattern.end());
     const COMDLG_FILTERSPEC filter{report ? L"Text documents" : csv ? L"CSV tables" : survey ? L"JSON observations" :
+                                  video ? L"MP4 and Matroska video" :
                                   ids ? L"buildingSMART IDS" :
                                   terrain ? L"Elevation GeoTIFF" :
                                   geology ? L"Site geology evidence" :
@@ -264,6 +268,7 @@ private:
 };
 
 int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
+  const bool video = mode == PickerMode::OpenVideo;
   std::string name = "zenity";
   std::string selector = "--file-selection";
   const bool folder = mode == PickerMode::SelectFolder;
@@ -297,6 +302,7 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
       surveyDeviation || earthworksReport || mode == PickerMode::SaveReviewProject;
   const bool project = mode == PickerMode::SaveReviewProject || mode == PickerMode::OpenReviewProject;
   std::string title = folder ? "--title=Choose a model folder" : bcf ? "--title=Open BCF review archive" :
+      video ? "--title=Open local video" :
       report ? "--title=Save Renderer Diagnostics" : assemblyParts ? "--title=Export Assembly Parts" :
       schedule ? "--title=Open Construction Schedule" : ids ? "--title=Open IFC Information Requirements" :
       terrain ? "--title=Choose a local elevation GeoTIFF" :
@@ -318,6 +324,7 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
       project ? "--title=Open Project" : "--title=Open model";
   std::string option = folder ? "--directory"
       : report ? "--file-filter=Text documents | *.txt"
+      : video ? "--file-filter=MP4 and Matroska video | *.mp4 *.mkv *.MP4 *.MKV"
       : csv ? "--file-filter=CSV tables | *.csv"
       : survey ? "--file-filter=JSON observations | *.json"
       : ids ? "--file-filter=buildingSMART IDS | *.ids"
@@ -461,6 +468,10 @@ std::optional<fs::path> PickNativeBcfArchivePath(GLFWwindow* owner) {
   if (!IsBcfArchivePath(*path) || !fs::is_regular_file(*path))
     throw std::invalid_argument("Choose an existing BCF review archive");
   return path;
+}
+
+std::optional<fs::path> PickNativeVideoPath(GLFWwindow* owner) {
+  return pickDialog(owner, PickerMode::OpenVideo);
 }
 
 bool IsBcfArchivePath(const fs::path& path) {

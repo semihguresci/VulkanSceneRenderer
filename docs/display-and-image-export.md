@@ -212,6 +212,63 @@ accepted convergence baseline byte for byte. [Windows Vulkan results](../tests/v
 Adapted tone curves retain their permissive notices in
 `tone-curves-Apache-2.0.txt`; Windows packages include that license.
 
+## Review a local video
+
+Open **View → Video review**, browse to a local MP4 or Matroska file, and
+choose **Open video**. The first frame opens paused. Use **Play**, **Pause**,
+or **Next frame** in the dock. **Stream details** shows the codec, coded
+dimensions, pixel format, rotation, color matrix and range.
+
+Enter a signed presentation timestamp in the stream's native time base and
+choose **Seek**. The decoder seeks to a preceding random-access point and
+decodes forward. The preview shows the frame at or before the requested PTS,
+with requests outside the stream clamped to its first or final frame.
+The panel shows the actual presented PTS and its time in seconds.
+Playback uses the decoded presentation times, including variable intervals.
+
+Decoding runs on a worker with one current frame and a playback lookahead.
+The Vulkan preview uses one reusable image and staging buffer per frame slot.
+The render command stream uploads each frame before the editor samples it.
+Closing the panel retires the preview and closes the decoder. File and decoder
+errors appear in the panel.
+
+### Optional decoder build
+
+Enable the FFmpeg backend with `ENABLE_VIDEO_DECODER`. On Windows, point
+`CONTAINER_FFMPEG_ROOT` to a shared SDK containing its `include`, `lib` and
+`bin` directories. On other platforms, CMake finds libavformat, libavcodec,
+libavutil and libswscale through pkg-config. The default build keeps media
+dependencies optional.
+[FFmpeg packages](https://ffmpeg.org/download.html) ·
+[FFmpeg decoding API](https://ffmpeg.org/doxygen/trunk/group__lavc__encdec.html)
+
+```powershell
+cmake -S . -B out/build/windows-release -DENABLE_VIDEO_DECODER=ON -DCONTAINER_FFMPEG_ROOT=C:/SDK/ffmpeg
+cmake --build out/build/windows-release --target VulkanSceneRenderer video_decoder_tests
+```
+
+| Tested container | Codec | Timing and display cases |
+| --- | --- | --- |
+| MP4 | H.264, 8-bit YUV 4:2:0 | Variable PTS, reordered frames, BT.709 limited range, 90° display rotation |
+| Matroska | H.264, 8-bit YUV 4:2:0 | Variable PTS, reordered frames, BT.709 limited range |
+
+Use the [fixture generator](../tests/validation/video_pts_fixtures.py) with a
+libx264-enabled FFmpeg executable and ffprobe. It generates numbered recordings
+with known color patches and an independent decode oracle. Set
+`CONTAINER_VIDEO_TEST_FIXTURES` to the generated directory to run the enabled
+decoder tests. The native Windows replay drives the actual controls and checks
+the presented frame counter and colors in viewport captures.
+
+```powershell
+python -B tests/validation/video_pts_fixtures.py --encoder C:/Tools/ffmpeg.exe `
+  --ffprobe C:/SDK/ffmpeg/bin/ffprobe.exe --output C:/fixtures/video-pts
+$env:CONTAINER_VIDEO_TEST_FIXTURES = 'C:/fixtures/video-pts'
+ctest --test-dir out/build/windows-release --output-on-failure -R '^video_decoder_tests$'
+python -B tests/validation/video_review_windows_runtime_regression.py `
+  --build-dir out/build/windows-release --fixtures $env:CONTAINER_VIDEO_TEST_FIXTURES `
+  --ffmpeg-bin C:/SDK/ffmpeg/bin --output-dir out/video-review
+```
+
 ## Render a queue of stills and turntables
 
 Save the scenes using the editor's **Save As** command. Create a JSON job

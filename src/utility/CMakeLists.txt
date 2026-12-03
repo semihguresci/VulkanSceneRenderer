@@ -186,6 +186,7 @@ endif()
 add_library(VulkanSceneRenderer_ui
     A2uiPanel.cpp
     AssistantLightEditPanel.cpp
+    VideoPlayerControls.cpp
     GltfAnimationControls.cpp
     LightEditControls.cpp
     BcfArchiveMerge.cpp
@@ -234,6 +235,7 @@ target_link_libraries(VulkanSceneRenderer_ui PUBLIC
     PRIVATE
     VulkanSceneRenderer_a2ui
     VulkanSceneRenderer_assistant
+    VulkanSceneRenderer_video
     nlohmann_json::nlohmann_json
     tinyxml2::tinyxml2
     VulkanSceneRenderer_gpu_hardware_monitor

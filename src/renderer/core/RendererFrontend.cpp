@@ -3223,6 +3223,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
                     submittedFrameFence) != VK_SUCCESS) {
     throw std::runtime_error("failed to submit draw command buffer!");
   }
+  commitVideoReviewUpload();
   submittedBimFloorPlanRecording_ = {floorPlanRecording, frameRecordParams.bim.floorPlan.depthTest};
   submittedBimServiceRouteSegments_ = bimServiceRouteSegmentCounts(frameRecordParams.bim.serviceRoutes);
   if (!firstSubmittedMs_)
@@ -8760,6 +8761,8 @@ void RendererFrontend::shutdown() {
   shutdownDatasetCapture();
   retireLiveRobotPreviews();
   liveRobotSensors_.reset();
+  retireVideoReviewResources();
+  videoReview_.reset();
   if (subs_.guiManager) {
     subs_.guiManager->shutdown(svc_.ctx.deviceWrapper->device());
     subs_.guiManager.reset();
@@ -8876,6 +8879,7 @@ void RendererFrontend::updateSwapchainRendering(VkFormat previousFormat) {
         retirePhotoRegistrationPreviews();
         retireDatasetRecipePreview();
         retireDatasetCaptureTextures();
+        retireVideoReviewResources();
       }
       if (recreateBackend) {
         retireComfyUiPreview();
@@ -9064,6 +9068,7 @@ void RendererFrontend::recreateMsaaResources(
     retirePhotoRegistrationPreviews();
     retireDatasetRecipePreview();
     retireDatasetCaptureTextures();
+    retireVideoReviewResources();
     subs_.guiManager->shutdown(svc_.ctx.deviceWrapper->device());
   }
 
@@ -12298,6 +12303,7 @@ void RendererFrontend::presentSceneControls() {
         measurementTool, regionPath, glm::dvec2(measurementRegionExtent_), clippedSource, clippedSolid);
   drawBimTwinReplay(workspace.replay);
   drawLiveRobotSensors(workspace.sensor);
+  drawLocalVideoReview();
   drawLiveRobotOverlay();
   drawCameraPlacementWorkspace(workspace.center);
 
@@ -13772,6 +13778,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
 void RendererFrontend::attachActiveTechniqueLifecycle(
     FrameRecordParams &params) {
   if (subs_.deferredRasterFrameGraphContext == nullptr) {
+    attachVideoReviewUpload(params);
     return;
   }
 
@@ -13825,7 +13832,7 @@ void RendererFrontend::attachActiveTechniqueLifecycle(
           finishReferencePathTrace(command);
         };
   }
-
+  attachVideoReviewUpload(params);
 }
 
 // ---------------------------------------------------------------------------
