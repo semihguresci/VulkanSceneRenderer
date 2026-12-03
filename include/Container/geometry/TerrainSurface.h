@@ -42,6 +42,11 @@ struct TerrainSurfaceHit {
   double rayParameter{};
 };
 
+struct TerrainSightline {
+  std::optional<TerrainSurfaceHit> obstruction;
+  std::optional<double> firstMissingParameter;
+};
+
 // The supplied affine maps raw (easting, northing, elevation) to rebased
 // project Y-up metres. It accounts for both horizontal and vertical units.
 [[nodiscard]] TerrainSurface BuildTerrainSurface(const TerrainGridView& grid,
@@ -57,6 +62,15 @@ struct TerrainSurfaceHit {
 // direction need not be normalized. The parameter is relative to that direction.
 [[nodiscard]] std::optional<TerrainSurfaceHit> PickTerrainSurface(const TerrainGridView& grid,
     const glm::dmat4& projectFromGrid, glm::dvec3 rayOrigin, glm::dvec3 rayDirection);
+
+// Trace the camera-to-target segment through the original surface triangles.
+// Parameters are fractions of the segment. Missing evidence includes areas
+// outside the crop and cells without a complete triangle pair. Only missing
+// intervals before the first obstruction can affect its identification.
+// Ignore contact at the start. Report contact at the target so callers can
+// apply their depth tolerance when deciding whether it occludes the target.
+[[nodiscard]] TerrainSightline TraceTerrainSightline(const TerrainGridView& grid,
+    const glm::dmat4& projectFromGrid, glm::dvec3 projectStart, glm::dvec3 projectEnd);
 
 // Intersect a finite project X/Z line with the original terrain triangles.
 // Station zero is the specified start, even when it is outside the crop.

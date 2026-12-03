@@ -213,6 +213,110 @@ TEST(TerrainSurfaceTests, ObliqueRayUsesOriginalTrianglesDespiteCoarseGeometry) 
   EXPECT_NEAR(picked->northing, raw.y, 1e-8);
   EXPECT_NEAR(picked->elevation, *original, 1e-8);
   EXPECT_NEAR(glm::distance(picked->projectPosition, expected), 0.0, 1e-8);
+
+  const auto sightline = TraceTerrainSightline(ramp.view(), project,
+      expected - direction, expected + direction);
+  ASSERT_TRUE(sightline.obstruction);
+  EXPECT_FALSE(sightline.firstMissingParameter);
+  EXPECT_NEAR(sightline.obstruction->rayParameter, .5, 1e-8);
+  EXPECT_NEAR(glm::distance(sightline.obstruction->projectPosition, expected), 0.0, 1e-8);
+}
+
+TEST(TerrainSurfaceTests, FiniteSightlineGainsAndLosesCoverageAcrossAKnownRidge) {
+  std::array<double, 21> heights{};
+  const TerrainGridView grid{7, 3, {0, 1, 0, 0, 0, 1}, heights, {}};
+  glm::dmat4 project(1.0);
+  project[1] = {0.0, 0.0, -1.0, 0.0};
+  project[2] = {0.0, 1.0, 0.0, 0.0};
+  const glm::dvec3 low(.25, .8, -.75);
+  const glm::dvec3 target(5.75, .8, -.75);
+
+  const auto flat = TraceTerrainSightline(grid, project, low, target);
+  EXPECT_FALSE(flat.obstruction);
+  EXPECT_FALSE(flat.firstMissingParameter);
+
+  for (size_t row = 0; row < 3; ++row) heights[row * 7 + 3] = 4.0;
+  const auto ridge = TraceTerrainSightline(grid, project, low, target);
+  ASSERT_TRUE(ridge.obstruction);
+  EXPECT_FALSE(ridge.firstMissingParameter);
+  EXPECT_NEAR(ridge.obstruction->rayParameter, (2.2 - low.x) / (target.x - low.x), 1e-12);
+  EXPECT_NEAR(glm::distance(ridge.obstruction->projectPosition, {2.2, .8, -.75}), 0.0, 1e-12);
+
+  const auto high = TraceTerrainSightline(grid, project, {.25, 10.0, -.75}, target);
+  EXPECT_FALSE(high.obstruction);
+  EXPECT_FALSE(high.firstMissingParameter);
+
+  const auto groundMount = TraceTerrainSightline(grid, project, {.25, 0.0, -.75}, target);
+  ASSERT_TRUE(groundMount.obstruction);
+  EXPECT_GT(groundMount.obstruction->projectPosition.x, 2.0);
+  EXPECT_FALSE(groundMount.firstMissingParameter);
+
+  const auto beforeRidge = TraceTerrainSightline(grid, project, low, {1.8, .8, -.75});
+  EXPECT_FALSE(beforeRidge.obstruction);
+  EXPECT_FALSE(beforeRidge.firstMissingParameter);
+}
+
+TEST(TerrainSurfaceTests, SightlineReportsMissingBeforeAKnownRidgeAndAlongAnUnblockedRay) {
+  std::array<double, 21> heights{};
+  for (size_t row = 0; row < 3; ++row) heights[row * 7 + 4] = 4.0;
+  std::array<uint8_t, 21> mask;
+  mask.fill(1);
+  const TerrainGridView grid{7, 3, {0, 1, 0, 0, 0, 1}, heights, mask};
+  glm::dmat4 project(1.0);
+  project[1] = {0.0, 0.0, -1.0, 0.0};
+  project[2] = {0.0, 1.0, 0.0, 0.0};
+  const glm::dvec3 start(.25, .8, -.75);
+  const glm::dvec3 target(5.75, .8, -.75);
+
+  mask[2] = 0;
+  const auto missingFirst = TraceTerrainSightline(grid, project, start, target);
+  ASSERT_TRUE(missingFirst.firstMissingParameter);
+  ASSERT_TRUE(missingFirst.obstruction);
+  EXPECT_NEAR(*missingFirst.firstMissingParameter, (1.0 - start.x) / (target.x - start.x), 1e-12);
+  EXPECT_NEAR(missingFirst.obstruction->easting, 3.2, 1e-12);
+  EXPECT_LT(*missingFirst.firstMissingParameter, missingFirst.obstruction->rayParameter);
+
+  const auto missingWithoutHit = TraceTerrainSightline(grid, project, {.25, 8.0, -.75}, {5.75, 8.0, -.75});
+  EXPECT_FALSE(missingWithoutHit.obstruction);
+  EXPECT_EQ(missingWithoutHit.firstMissingParameter, missingFirst.firstMissingParameter);
+
+  mask.fill(1);
+  mask[6] = 0;
+  const auto blockedFirst = TraceTerrainSightline(grid, project, start, target);
+  ASSERT_TRUE(blockedFirst.obstruction);
+  EXPECT_FALSE(blockedFirst.firstMissingParameter);
+}
+
+TEST(TerrainSurfaceTests, SightlineDoesNotExtrapolateBeyondTheCropOrAcrossInvalidEdgeCells) {
+  const std::array<double, 9> heights{};
+  std::array<uint8_t, 9> mask{0, 0, 0, 1, 1, 1, 1, 1, 1};
+  const TerrainGridView grid{3, 3, {0, 1, 0, 0, 0, 1}, heights, mask};
+  glm::dmat4 project(1.0);
+  project[1] = {0.0, 0.0, -1.0, 0.0};
+  project[2] = {0.0, 1.0, 0.0, 0.0};
+
+  const auto edge = TraceTerrainSightline(grid, project, {.5, 1.0, -1.0}, {2, 1.0, -1.0});
+  EXPECT_FALSE(edge.obstruction);
+  EXPECT_FALSE(edge.firstMissingParameter);
+
+  const auto exits = TraceTerrainSightline(grid, project, {.5, 1.0, -1.0}, {3, 1.0, -1.0});
+  EXPECT_FALSE(exits.obstruction);
+  ASSERT_TRUE(exits.firstMissingParameter);
+  EXPECT_NEAR(*exits.firstMissingParameter, 1.5 / 2.5, 1e-12);
+
+  const auto startsOutside = TraceTerrainSightline(grid, project, {-1, 1.0, -1.0}, {1, 1.0, -1.0});
+  EXPECT_FALSE(startsOutside.obstruction);
+  EXPECT_EQ(startsOutside.firstMissingParameter, 0.0);
+
+  const auto targetContact = TraceTerrainSightline(grid, project, {.5, 1.0, -1.0}, {.5, 0.0, -1.0});
+  ASSERT_TRUE(targetContact.obstruction);
+  EXPECT_DOUBLE_EQ(targetContact.obstruction->rayParameter, 1.0);
+  EXPECT_FALSE(targetContact.firstMissingParameter);
+
+  mask[6] = mask[7] = mask[8] = 0;
+  const auto missingBothSides = TraceTerrainSightline(grid, project, {.5, 1.0, -1.0}, {1.5, 1.0, -1.0});
+  EXPECT_FALSE(missingBothSides.obstruction);
+  EXPECT_EQ(missingBothSides.firstMissingParameter, 0.0);
 }
 
 TEST(TerrainSurfaceTests, SectionClipsToCropAndSplitsAtOriginalTriangleDiagonal) {

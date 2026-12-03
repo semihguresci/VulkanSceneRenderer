@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <initializer_list>
@@ -67,10 +68,50 @@ void validateOptics(const CameraPlacementCandidate& candidate) {
   validateSensorCameraFrame(candidate.frame);
 }
 
+bool isSha256(std::string_view digest) {
+  return digest.size() == 64 && digest.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+bool isRevision(const util::ContentFingerprint& fingerprint) {
+  return fingerprint.byteSize != 0 && isSha256(fingerprint.digest);
+}
+
+bool isLayerReference(const CameraPlacementTerrainLayerRef& layer) {
+  return !layer.key.empty() && layer.key.size() <= 128 && isRevision(layer.fingerprint) &&
+         std::ranges::none_of(layer.key, [](unsigned char ch) { return ch < 0x20 || ch == 0x7f; });
+}
+
+bool isWorkspacePath(const std::filesystem::path& path) {
+  const auto utf8 = path.generic_u8string();
+  if (utf8.empty() || std::ranges::any_of(utf8, [](char8_t ch) { return ch < 0x20 || ch == 0x7f; }))
+    return false;
+  auto extension = path.extension().generic_u8string();
+  for (auto& ch : extension)
+    if (ch >= u8'A' && ch <= u8'Z') ch += u8'a' - u8'A';
+  return extension == u8".vsrfederation";
+}
+
 void validateRecipe(const CameraPlacementRecipe& recipe) {
-  if (recipe.labelPath.empty()) invalid("requires a label map path");
-  if (recipe.labelSha256.size() != 64 || recipe.labelSha256.find_first_not_of("0123456789abcdef") != std::string::npos)
-    invalid("requires a lowercase SHA-256 digest of the canonical label map");
+  if (const auto& outdoor = recipe.outdoor) {
+    if (!recipe.labelPath.empty() || !recipe.labelSha256.empty())
+      invalid("cannot combine IFC terrain coverage with a glTF label map");
+    if (!isWorkspacePath(outdoor->workspacePath) || !isRevision(outdoor->workspaceFingerprint))
+      invalid("requires a versioned IFC federation workspace");
+    if (!isLayerReference(outdoor->ground)) invalid("requires a registered ground DTM revision");
+    if (outdoor->surface) {
+      if (!isLayerReference(*outdoor->surface) || outdoor->ground.key == outdoor->surface->key)
+        invalid("requires a distinct registered surface DSM revision");
+      if (!isCameraPlacementSurfaceDate(outdoor->surfaceDate))
+        invalid("requires the surface acquisition date as YYYY, YYYY-MM or YYYY-MM-DD");
+    } else if (outdoor->includeSurface || !outdoor->surfaceDate.empty()) {
+      invalid("requires a registered surface DSM to use its date or include it in coverage");
+    }
+    if (outdoor->cameraBudget == 0 || outdoor->cameraBudget > kCameraPlacementMaxCandidates)
+      invalid("requires a camera budget from 1 to 32");
+  } else {
+    if (recipe.labelPath.empty()) invalid("requires a label map path");
+    if (!isSha256(recipe.labelSha256)) invalid("requires a lowercase SHA-256 digest of the canonical label map");
+  }
   if (recipe.candidates.size() > kCameraPlacementMaxCandidates ||
       recipe.targetInstanceIds.size() > kCameraPlacementMaxTargets)
     invalid("exceeds the candidate or target count limit");
@@ -90,6 +131,65 @@ uint32_t readTargetId(const Json& value) {
   if (!value.is_number_unsigned() || value.get<uint64_t>() > std::numeric_limits<uint32_t>::max())
     invalid("requires UINT32 target instance IDs");
   return value.get<uint32_t>();
+}
+
+std::string storedPath(const std::filesystem::path& path, const std::filesystem::path& directory) {
+  const auto absolute = std::filesystem::absolute(path).lexically_normal();
+  const auto relative = absolute.lexically_relative(directory);
+  const auto utf8 = (relative.empty() ? absolute : relative).generic_u8string();
+  return {utf8.begin(), utf8.end()};
+}
+
+util::ContentFingerprint readRevision(const Json& value) {
+  requireKeys(value, {"sha256", "byteSize"});
+  if (!value.at("byteSize").is_number_unsigned()) invalid("has an invalid revision byte count");
+  return {value.at("sha256").get<std::string>(), value.at("byteSize").get<uint64_t>()};
+}
+
+Json writeRevision(const util::ContentFingerprint& fingerprint) {
+  return {{"sha256", fingerprint.digest}, {"byteSize", fingerprint.byteSize}};
+}
+
+CameraPlacementTerrainLayerRef readLayerReference(const Json& data) {
+  requireKeys(data, {"key", "fingerprint"});
+  return {data.at("key").get<std::string>(), readRevision(data.at("fingerprint"))};
+}
+
+Json writeLayerReference(const CameraPlacementTerrainLayerRef& reference) {
+  return {{"key", reference.key}, {"fingerprint", writeRevision(reference.fingerprint)}};
+}
+
+CameraPlacementOutdoor readOutdoor(const Json& data, const std::filesystem::path& directory) {
+  requireKeys(data, {"workspace", "ground", "surface", "surfaceDate", "includeSurface", "cameraBudget"});
+  const auto& workspace = data.at("workspace");
+  requireKeys(workspace, {"path", "fingerprint"});
+  const auto path = util::pathFromUtf8(workspace.at("path").get<std::string>());
+  if (!isWorkspacePath(path)) invalid("requires an IFC federation workspace path");
+  const auto& budget = data.at("cameraBudget");
+  if (!budget.is_number_unsigned() || budget.get<uint64_t>() > kCameraPlacementMaxCandidates)
+    invalid("requires a camera budget from 1 to 32");
+  CameraPlacementOutdoor result{
+      .workspacePath = (directory / path).lexically_normal(),
+      .workspaceFingerprint = readRevision(workspace.at("fingerprint")),
+      .ground = readLayerReference(data.at("ground")),
+      .surfaceDate = data.at("surfaceDate").get<std::string>(),
+      .includeSurface = data.at("includeSurface").get<bool>(),
+      .cameraBudget = budget.get<uint32_t>()};
+  if (const auto& surface = data.at("surface"); !surface.is_null()) result.surface = readLayerReference(surface);
+  return result;
+}
+
+Json writeOutdoor(const CameraPlacementOutdoor& outdoor, const std::filesystem::path& destination) {
+  const auto workspace = std::filesystem::absolute(outdoor.workspacePath).lexically_normal();
+  std::error_code error;
+  if (workspace == destination || std::filesystem::equivalent(workspace, destination, error))
+    invalid("cannot overwrite the IFC federation workspace with its recipe");
+  return {{"workspace", {{"path", storedPath(workspace, destination.parent_path())},
+                         {"fingerprint", writeRevision(outdoor.workspaceFingerprint)}}},
+          {"ground", writeLayerReference(outdoor.ground)},
+          {"surface", outdoor.surface ? writeLayerReference(*outdoor.surface) : Json(nullptr)},
+          {"surfaceDate", outdoor.surfaceDate}, {"includeSurface", outdoor.includeSurface},
+          {"cameraBudget", outdoor.cameraBudget}};
 }
 
 std::string readRecipeFile(const std::filesystem::path& path) {
@@ -207,20 +307,131 @@ struct TargetRaster {
   }
 };
 
+bool buildTargetRaster(const CameraPlacementCandidate& candidate,
+                       std::span<const std::array<glm::dvec3, 3>> triangles, bool rasterize,
+                       TargetRaster& raster, CameraTargetVisibilityResult& result) {
+  if (triangles.empty()) return false;
+  if (triangles.size() > kCameraPlacementMaxTargetTriangles) {
+    result.analysisLimited = true;
+    return false;
+  }
+  const auto& settings = candidate.settings;
+  const auto& pose = candidate.frame.worldFromCamera;
+  const glm::dvec3 origin(pose[3]);
+  // Keep the geometric frame and range rejections conservative with float
+  // depth and raster quantization.
+  const auto nearDepth = std::max(settings.nearMeters * 0.5,
+      settings.nearMeters - std::max(1e-6, settings.nearMeters * 1e-6));
+  const auto farDepth = settings.farMeters + std::max(1e-6, settings.farMeters * 1e-6);
+  const auto side = [&](double x, double y, double z) {
+    return glm::dvec3(x, y, z) / std::max({std::abs(x), std::abs(y), std::abs(z)});
+  };
+  const std::array lateralPlanes{
+      side(settings.fx, 0, -settings.cx - kSubpixelMargin),
+      side(-settings.fx, 0, settings.cx - settings.width - kSubpixelMargin),
+      side(0, -settings.fy, -settings.cy - kSubpixelMargin),
+      side(0, settings.fy, settings.cy - settings.height - kSubpixelMargin)};
+  bool hasInRange = false;
+  bool hasInFrame = false;
+  for (const auto& source : triangles) {
+    Polygon polygon;
+    polygon.size = source.size();
+    for (size_t i = 0; i < source.size(); ++i) {
+      const glm::dvec3 delta = source[i] - origin;
+      polygon.vertices[i] = {glm::dot(delta, glm::dvec3(pose[0])), glm::dot(delta, glm::dvec3(pose[1])),
+                             glm::dot(delta, glm::dvec3(pose[2]))};
+      if (!finite(polygon.vertices[i])) return false;
+    }
+    if (!clip(polygon, {0, 0, -1}, -nearDepth) || !clip(polygon, {0, 0, 1}, farDepth)) return false;
+    if (polygon.size == 0) continue;
+    hasInRange = true;
+    for (const auto plane : lateralPlanes) {
+      if (!clip(polygon, plane)) return false;
+    }
+    if (polygon.size == 0) continue;
+    hasInFrame = true;
+    if (!rasterize) break;
+    std::array<ProjectedPoint, 9> projected;
+    for (size_t i = 0; i < polygon.size; ++i) {
+      const auto point = polygon.vertices[i];
+      const auto inverseDepth = -1.0 / point.z;
+      const auto column = settings.fx * (point.x * inverseDepth) + settings.cx;
+      const auto row = settings.cy - settings.fy * (point.y * inverseDepth);
+      if (inverseDepth <= 0 || !std::isfinite(column) || !std::isfinite(row) ||
+          column < -1.0 || column > settings.width + 1.0 || row < -1.0 || row > settings.height + 1.0)
+        return false;
+      projected[i] = {{column, row}, inverseDepth};
+    }
+    for (size_t i = 1; i + 1 < polygon.size; ++i) {
+      if (!raster.rasterize(projected[0], projected[i], projected[i + 1])) {
+        result.analysisLimited = true;
+        return false;
+      }
+    }
+  }
+  if (!hasInRange) result.state = CameraTargetVisibility::OutsideRange;
+  else if (!hasInFrame) result.state = CameraTargetVisibility::OutOfFrame;
+  return !raster.nearestDepth.empty();
+}
+
+double occlusionTolerance(double targetDepth) {
+  return std::max(0.0001, targetDepth * 0.00002);
+}
+
+bool withinRange(double depth, const SensorCameraSettings& settings) {
+  return depth >= settings.nearMeters && depth <= settings.farMeters;
+}
+
+bool modelBlocks(double sceneDepth, double targetDepth, const SensorCameraSettings& settings) {
+  const double tolerance = occlusionTolerance(targetDepth);
+  return withinRange(targetDepth, settings) && std::isfinite(sceneDepth) && sceneDepth > 0 &&
+         sceneDepth >= settings.nearMeters - tolerance && sceneDepth + tolerance < targetDepth;
+}
+
 } // namespace
+
+bool isCameraPlacementSurfaceDate(std::string_view value) noexcept {
+  if (value.size() != 4 && value.size() != 7 && value.size() != 10) return false;
+  const auto decimal = [](std::string_view digits) {
+    int number = 0;
+    for (const char digit : digits) {
+      if (digit < '0' || digit > '9') return -1;
+      number = number * 10 + digit - '0';
+    }
+    return number;
+  };
+  const int year = decimal(value.substr(0, 4));
+  if (year <= 0) return false;
+  if (value.size() == 4) return true;
+  if (value[4] != '-') return false;
+  const int month = decimal(value.substr(5, 2));
+  if (month < 1 || month > 12) return false;
+  if (value.size() == 7) return true;
+  if (value[7] != '-') return false;
+  const int day = decimal(value.substr(8, 2));
+  if (day <= 0) return false;
+  return std::chrono::year_month_day(std::chrono::year(year), std::chrono::month(static_cast<unsigned>(month)),
+                                     std::chrono::day(static_cast<unsigned>(day))).ok();
+}
 
 CameraPlacementRecipe loadCameraPlacementRecipe(const std::filesystem::path& path) {
   try {
     const auto data = Json::parse(readRecipeFile(path));
-    requireKeys(data, {"schema", "version", "labelPath", "labelSha256", "targetInstanceIds", "candidates"});
     if (data.at("schema") != "container.camera-placement" ||
-        !data.at("version").is_number_integer() || data.at("version") != 1)
-      invalid("requires a version-1 container.camera-placement recipe");
-    auto labelPath = util::pathFromUtf8(data.at("labelPath").get<std::string>());
-    if (labelPath.empty()) invalid("requires a label map path");
-    CameraPlacementRecipe result{
-        .labelPath = (std::filesystem::absolute(path).parent_path() / labelPath).lexically_normal(),
-        .labelSha256 = data.at("labelSha256").get<std::string>()};
+        !data.at("version").is_number_integer() || (data.at("version") != 1 && data.at("version") != 2))
+      invalid("requires a version-1 or version-2 container.camera-placement recipe");
+    const auto directory = std::filesystem::absolute(path).parent_path();
+    CameraPlacementRecipe result;
+    if (data.at("version") == 1) {
+      requireKeys(data, {"schema", "version", "labelPath", "labelSha256", "targetInstanceIds", "candidates"});
+      const auto labelPath = util::pathFromUtf8(data.at("labelPath").get<std::string>());
+      if (labelPath.empty()) invalid("requires a label map path");
+      result.labelPath = (directory / labelPath).lexically_normal();
+      result.labelSha256 = data.at("labelSha256").get<std::string>();
+    } else {
+      requireKeys(data, {"schema", "version", "targetInstanceIds", "candidates", "outdoor"});
+      result.outdoor = readOutdoor(data.at("outdoor"), directory);
+    }
     const auto& targets = data.at("targetInstanceIds");
     const auto& candidates = data.at("candidates");
     if (!targets.is_array() || targets.size() > kCameraPlacementMaxTargets ||
@@ -243,17 +454,19 @@ CameraPlacementRecipe loadCameraPlacementRecipe(const std::filesystem::path& pat
 void writeCameraPlacementRecipe(const std::filesystem::path& path, const CameraPlacementRecipe& recipe) {
   validateRecipe(recipe);
   const auto absolute = std::filesystem::absolute(path).lexically_normal();
-  const auto label = std::filesystem::absolute(recipe.labelPath).lexically_normal();
-  const auto relative = label.lexically_relative(absolute.parent_path());
-  const auto utf8 = (relative.empty() ? label : relative).generic_u8string();
   Json candidates = Json::array();
   for (const auto& candidate : recipe.candidates) {
     candidates.push_back({{"name", candidate.name}, {"intrinsics", intrinsicsJson(candidate.settings)},
                           {"worldFromCamera", matrixJson(candidate.frame.worldFromCamera)}});
   }
-  const Json data{{"schema", "container.camera-placement"}, {"version", 1},
-                  {"labelPath", std::string(utf8.begin(), utf8.end())}, {"labelSha256", recipe.labelSha256},
-                  {"targetInstanceIds", recipe.targetInstanceIds}, {"candidates", std::move(candidates)}};
+  Json data{{"schema", "container.camera-placement"}, {"version", recipe.outdoor ? 2 : 1},
+            {"targetInstanceIds", recipe.targetInstanceIds}, {"candidates", std::move(candidates)}};
+  if (recipe.outdoor) {
+    data["outdoor"] = writeOutdoor(*recipe.outdoor, absolute);
+  } else {
+    data["labelPath"] = storedPath(recipe.labelPath, absolute.parent_path());
+    data["labelSha256"] = recipe.labelSha256;
+  }
   util::writeFileAtomically(absolute, data.dump(2) + '\n');
 }
 
@@ -291,85 +504,158 @@ CameraTargetVisibilityResult analyzeCameraTargetVisibility(
     result.state = CameraTargetVisibility::Visible;
     return result;
   }
-  if (triangles.empty()) return result;
-  if (triangles.size() > kCameraPlacementMaxTargetTriangles) {
-    result.analysisLimited = true;
-    return result;
-  }
-
-  const auto& pose = candidate.frame.worldFromCamera;
-  const glm::dvec3 origin(pose[3]);
-  // Expand the axial and lateral planes slightly to keep near-boundary
-  // triangle classifications conservative with float depth and projections.
-  const auto nearDepth = std::max(settings.nearMeters * 0.5,
-      settings.nearMeters - std::max(1e-6, settings.nearMeters * 1e-6));
-  const auto farDepth = settings.farMeters + std::max(1e-6, settings.farMeters * 1e-6);
-  const auto side = [&](double x, double y, double z) {
-    return glm::dvec3(x, y, z) / std::max({std::abs(x), std::abs(y), std::abs(z)});
-  };
-  const std::array lateralPlanes{
-      side(settings.fx, 0, -settings.cx - kSubpixelMargin),
-      side(-settings.fx, 0, settings.cx - settings.width - kSubpixelMargin),
-      side(0, -settings.fy, -settings.cy - kSubpixelMargin),
-      side(0, settings.fy, settings.cy - settings.height - kSubpixelMargin)};
   TargetRaster raster{settings.width, settings.height};
-  bool hasInRange = false;
-  bool hasInFrame = false;
-  for (const auto& source : triangles) {
-    Polygon polygon;
-    polygon.size = source.size();
-    for (size_t i = 0; i < source.size(); ++i) {
-      const glm::dvec3 delta = source[i] - origin;
-      polygon.vertices[i] = {glm::dot(delta, glm::dvec3(pose[0])), glm::dot(delta, glm::dvec3(pose[1])),
-                             glm::dot(delta, glm::dvec3(pose[2]))};
-      if (!finite(polygon.vertices[i])) return result;
-    }
-    if (!clip(polygon, {0, 0, -1}, -nearDepth) || !clip(polygon, {0, 0, 1}, farDepth)) return result;
-    if (polygon.size == 0) continue;
-    hasInRange = true;
-    for (const auto plane : lateralPlanes) {
-      if (!clip(polygon, plane)) return result;
-    }
-    if (polygon.size == 0) continue;
-    hasInFrame = true;
-    if (axialDepth.empty()) break;
-    std::array<ProjectedPoint, 9> projected;
-    for (size_t i = 0; i < polygon.size; ++i) {
-      const auto point = polygon.vertices[i];
-      const auto inverseDepth = -1.0 / point.z;
-      const auto column = settings.fx * (point.x * inverseDepth) + settings.cx;
-      const auto row = settings.cy - settings.fy * (point.y * inverseDepth);
-      if (inverseDepth <= 0 || !std::isfinite(column) || !std::isfinite(row) ||
-          column < -1.0 || column > settings.width + 1.0 || row < -1.0 || row > settings.height + 1.0)
-        return result;
-      projected[i] = {{column, row}, inverseDepth};
-    }
-    for (size_t i = 1; i + 1 < polygon.size; ++i) {
-      if (!raster.rasterize(projected[0], projected[i], projected[i + 1])) {
-        result.analysisLimited = true;
-        return result;
-      }
-    }
-  }
-  if (!hasInRange) result.state = CameraTargetVisibility::OutsideRange;
-  else if (!hasInFrame) result.state = CameraTargetVisibility::OutOfFrame;
-  if (raster.nearestDepth.empty()) return result;
+  if (!buildTargetRaster(candidate, triangles, !axialDepth.empty(), raster, result)) return result;
 
   for (size_t i = 0; i < raster.nearestDepth.size(); ++i) {
     const double expected = raster.nearestDepth[i];
     if (expected == 0) continue;
     ++result.projectedSamples;
-    const double actual = axialDepth[i];
-    const double tolerance = std::max(0.0001, expected * 0.00002);
-    const bool targetInRange = expected >= settings.nearMeters && expected <= settings.farMeters;
-    if (targetInRange && std::isfinite(actual) && actual > 0 &&
-        actual >= settings.nearMeters - tolerance && actual + tolerance < expected)
+    if (modelBlocks(axialDepth[i], expected, settings))
       ++result.closerDepthSamples;
     else
       ++result.unresolvedSamples;
   }
   if (result.projectedSamples >= kMinOcclusionSamples && result.unresolvedSamples == 0)
     result.state = CameraTargetVisibility::Occluded;
+  return result;
+}
+
+CameraTargetVisibilityResult analyzeOutdoorCameraTargetVisibility(
+    const CameraPlacementCandidate& candidate, std::span<const std::array<glm::dvec3, 3>> triangles,
+    std::span<const float> axialDepth, std::span<const uint32_t> instanceIds,
+    uint32_t targetInstanceId, const CameraPlacementTerrainQuery& terrainQuery) {
+  validateOptics(candidate);
+  const auto& settings = candidate.settings;
+  const size_t pixelCount = size_t(settings.width) * settings.height;
+  if (axialDepth.size() != pixelCount || instanceIds.size() != pixelCount || !targetInstanceId || !terrainQuery)
+    invalid("outdoor evaluation requires a terrain query, a target ID and calibrated model depth and ID rasters");
+
+  CameraTargetVisibilityResult result;
+  result.renderedVisiblePixels = std::ranges::count(instanceIds, targetInstanceId);
+  TargetRaster raster{settings.width, settings.height};
+  const bool projected = buildTargetRaster(candidate, triangles, true, raster, result);
+  if (!projected && !result.renderedVisiblePixels) return result;
+  result.state = CameraTargetVisibility::Ambiguous;
+
+  const auto& pose = candidate.frame.worldFromCamera;
+  const glm::dvec3 origin(pose[3]);
+  const glm::dvec3 forward = -glm::dvec3(pose[2]);
+  const auto rayDirection = [&](size_t pixel) {
+    const auto column = double(pixel % settings.width) + 0.5;
+    const auto row = double(pixel / settings.width) + 0.5;
+    return forward + glm::dvec3(pose[0]) * ((column - settings.cx) / settings.fx) +
+        glm::dvec3(pose[1]) * ((settings.cy - row) / settings.fy);
+  };
+
+  double nearestWitness = std::numeric_limits<double>::infinity();
+  const auto recordBlock = [&](double depth, CameraCoverageObstruction witness) {
+    ++result.closerDepthSamples;
+    if (depth < nearestWitness) {
+      nearestWitness = depth;
+      result.obstruction = witness;
+    }
+  };
+  // Limit terrain traversal per target, independent of the model raster
+  // budget. The omitted rays cannot establish complete target occlusion.
+  constexpr size_t kMaxTerrainRays = 65'536;
+  size_t terrainRays = 0;
+  for (size_t pixel = 0; pixel < pixelCount; ++pixel) {
+    const bool labelled = instanceIds[pixel] == targetInstanceId;
+    const double expected = projected ? raster.nearestDepth[pixel] : 0.0;
+    if (!labelled && expected == 0.0) continue;
+    ++result.projectedSamples;
+    const double actual = axialDepth[pixel];
+    const double targetDepth = labelled ? actual : expected;
+    if (!withinRange(targetDepth, settings)) {
+      ++result.unresolvedSamples;
+      continue;
+    }
+    const auto ray = rayDirection(pixel);
+    if (!labelled && modelBlocks(actual, targetDepth, settings)) {
+      recordBlock(actual, {CameraCoverageObstructionKind::Model, origin + ray * actual});
+      continue;
+    }
+    if (terrainRays == kMaxTerrainRays) {
+      result.analysisLimited = true;
+      ++result.unresolvedSamples;
+      continue;
+    }
+    ++terrainRays;
+    const auto terrain = terrainQuery(origin, origin + ray * targetDepth);
+    if (terrain.obstruction && finite(terrain.obstruction->worldMetres)) {
+      const auto depth = glm::dot(terrain.obstruction->worldMetres - origin, forward);
+      if (depth >= 0.0 && depth + occlusionTolerance(targetDepth) < targetDepth) {
+        recordBlock(depth, *terrain.obstruction);
+        continue;
+      }
+    }
+    if (terrain.missingElevation) {
+      ++result.missingElevationSamples;
+      ++result.unresolvedSamples;
+    } else if (labelled) {
+      ++result.visiblePixels;
+    } else {
+      ++result.unresolvedSamples;
+    }
+  }
+  if (result.visiblePixels != 0) result.state = CameraTargetVisibility::Visible;
+  else if (projected && result.projectedSamples >= kMinOcclusionSamples && result.unresolvedSamples == 0)
+    result.state = CameraTargetVisibility::Occluded;
+  else if (result.missingElevationSamples || result.analysisLimited)
+    result.state = CameraTargetVisibility::Unknown;
+  return result;
+}
+
+CameraPlacementLayout selectCameraPlacementLayout(
+    std::span<const CameraPlacementCoverageTarget> targets,
+    std::span<const CameraTargetVisibilityResult> evidence, size_t candidateCount, size_t cameraBudget) {
+  if (targets.size() > kCameraPlacementMaxTargets || candidateCount > kCameraPlacementMaxCandidates ||
+      cameraBudget > candidateCount || evidence.size() != candidateCount * targets.size())
+    invalid("layout evidence and budget do not match the candidate and target counts");
+  std::unordered_set<uint32_t> ids;
+  double totalWeight = 0.0;
+  for (const auto& target : targets) {
+    if (!target.instanceId || !ids.insert(target.instanceId).second ||
+        !std::isfinite(target.weight) || target.weight <= 0.0)
+      invalid("layout targets require unique positive IDs and finite positive weights");
+    totalWeight += target.weight;
+  }
+  if (!std::isfinite(totalWeight)) invalid("layout target weight sum is too large");
+
+  const auto covers = [&](size_t candidate, size_t target) {
+    return evidence[candidate * targets.size() + target].state == CameraTargetVisibility::Visible;
+  };
+  std::vector<uint8_t> selected(candidateCount), covered(targets.size());
+  CameraPlacementLayout result;
+  for (size_t step = 0; step < cameraBudget; ++step) {
+    size_t best = candidateCount;
+    double bestGain = 0.0;
+    for (size_t candidate = 0; candidate < candidateCount; ++candidate) {
+      if (selected[candidate]) continue;
+      double gain = 0.0;
+      for (size_t target = 0; target < targets.size(); ++target) {
+        if (!covered[target] && covers(candidate, target)) gain += targets[target].weight;
+      }
+      if (gain > bestGain) {
+        bestGain = gain;
+        best = candidate;
+      }
+    }
+    if (best == candidateCount) break;
+    selected[best] = true;
+    auto& chosen = result.steps.emplace_back(CameraPlacementLayoutStep{.candidateIndex = best, .gain = bestGain});
+    result.coveredWeight += bestGain;
+    for (size_t target = 0; target < targets.size(); ++target) {
+      if (!covered[target] && covers(best, target)) {
+        covered[target] = true;
+        chosen.newlyCoveredTargetIds.push_back(targets[target].instanceId);
+      }
+    }
+  }
+  for (size_t target = 0; target < targets.size(); ++target) {
+    if (!covered[target]) result.uncoveredTargetIds.push_back(targets[target].instanceId);
+  }
   return result;
 }
 

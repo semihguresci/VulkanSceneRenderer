@@ -1,13 +1,17 @@
 #pragma once
 
 #include "Container/robotics/SensorCamera.h"
+#include "Container/utility/ContentFingerprint.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace container::robotics {
@@ -22,16 +26,38 @@ struct CameraPlacementCandidate {
   SensorCameraFrame frame;
 };
 
+struct CameraPlacementTerrainLayerRef {
+  std::string key;
+  // Fingerprint of the registered raster crop, including its input metadata.
+  util::ContentFingerprint fingerprint;
+  bool operator==(const CameraPlacementTerrainLayerRef&) const = default;
+};
+
+struct CameraPlacementOutdoor {
+  std::filesystem::path workspacePath;
+  util::ContentFingerprint workspaceFingerprint;
+  CameraPlacementTerrainLayerRef ground;
+  std::optional<CameraPlacementTerrainLayerRef> surface;
+  // Acquisition date as YYYY, YYYY-MM or YYYY-MM-DD. A retained surface
+  // keeps this date when comparing ground-only coverage.
+  std::string surfaceDate;
+  bool includeSurface{};
+  uint32_t cameraBudget{1};
+  bool operator==(const CameraPlacementOutdoor&) const = default;
+};
+
 struct CameraPlacementRecipe {
-  // Paths returned by load are absolute. The file stores a relative path
-  // when the label map and recipe are on the same filesystem volume.
+  // Version 1 uses the glTF label map. Version 2 uses an IFC workspace and
+  // its source-qualified target instances. Paths returned by load are absolute.
   std::filesystem::path labelPath;
   std::string labelSha256;
   std::vector<CameraPlacementCandidate> candidates;
   // Normalized into ascending order by the loader.
   std::vector<uint32_t> targetInstanceIds;
+  std::optional<CameraPlacementOutdoor> outdoor;
 };
 
+[[nodiscard]] bool isCameraPlacementSurfaceDate(std::string_view value) noexcept;
 [[nodiscard]] CameraPlacementRecipe loadCameraPlacementRecipe(const std::filesystem::path& path);
 void writeCameraPlacementRecipe(const std::filesystem::path& path, const CameraPlacementRecipe& recipe);
 void writeCameraPlacementSensorSpec(const std::filesystem::path& path, const CameraPlacementCandidate& candidate);
@@ -40,7 +66,24 @@ void writeCameraPlacementSensorSpec(const std::filesystem::path& path, const Cam
 [[nodiscard]] SensorCameraSettings fitCameraPlacementCalibration(const SensorCameraSettings& settings,
                                                                   uint32_t width, uint32_t height);
 
-enum class CameraTargetVisibility { Visible, Occluded, OutOfFrame, OutsideRange, Ambiguous };
+enum class CameraTargetVisibility { Visible, Occluded, OutOfFrame, OutsideRange, Ambiguous, Unknown };
+
+enum class CameraCoverageObstructionKind { Model, Ground, Surface };
+
+struct CameraCoverageObstruction {
+  CameraCoverageObstructionKind kind;
+  glm::dvec3 worldMetres;
+};
+
+struct CameraPlacementTerrainRay {
+  // A measured intersection can prove occlusion even if another segment of
+  // the ray crosses an area without elevation samples.
+  std::optional<CameraCoverageObstruction> obstruction;
+  bool missingElevation{};
+};
+
+// Sensor-world endpoints and witnesses are in REP-103 metres.
+using CameraPlacementTerrainQuery = std::function<CameraPlacementTerrainRay(glm::dvec3 from, glm::dvec3 to)>;
 
 struct CameraTargetVisibilityResult {
   CameraTargetVisibility state{CameraTargetVisibility::Ambiguous};
@@ -49,6 +92,9 @@ struct CameraTargetVisibilityResult {
   uint64_t closerDepthSamples{};
   uint64_t unresolvedSamples{};
   bool analysisLimited{};
+  uint64_t renderedVisiblePixels{};
+  uint64_t missingElevationSamples{};
+  std::optional<CameraCoverageObstruction> obstruction;
 };
 
 // visiblePixels is an exact label histogram count. For a zero count, test
@@ -62,5 +108,39 @@ struct CameraTargetVisibilityResult {
     const CameraPlacementCandidate& candidate,
     std::span<const std::array<glm::dvec3, 3>> triangles,
     std::span<const float> axialDepth, uint64_t visiblePixels);
+
+// Render the model scene without the selectable ground and surface rasters.
+// Then query the requested terrain scenario between the camera and each
+// inferred target sample. `visiblePixels` counts model ID pixels confirmed
+// by clear terrain, while `renderedVisiblePixels` retains the input ID count.
+[[nodiscard]] CameraTargetVisibilityResult analyzeOutdoorCameraTargetVisibility(
+    const CameraPlacementCandidate& candidate,
+    std::span<const std::array<glm::dvec3, 3>> triangles,
+    std::span<const float> axialDepth, std::span<const uint32_t> instanceIds,
+    uint32_t targetInstanceId, const CameraPlacementTerrainQuery& terrainQuery);
+
+struct CameraPlacementCoverageTarget {
+  uint32_t instanceId{};
+  double weight{1.0};
+};
+
+struct CameraPlacementLayoutStep {
+  size_t candidateIndex{};
+  double gain{};
+  std::vector<uint32_t> newlyCoveredTargetIds;
+};
+
+struct CameraPlacementLayout {
+  std::vector<CameraPlacementLayoutStep> steps;
+  std::vector<uint32_t> uncoveredTargetIds;
+  double coveredWeight{};
+};
+
+// Evidence is row-major by candidate and requested target. Select the
+// greatest newly covered weight at each step, breaking ties by input order.
+// A target contributes its weight once, using only confirmed visible results.
+[[nodiscard]] CameraPlacementLayout selectCameraPlacementLayout(
+    std::span<const CameraPlacementCoverageTarget> targets,
+    std::span<const CameraTargetVisibilityResult> evidence, size_t candidateCount, size_t cameraBudget);
 
 } // namespace container::robotics
