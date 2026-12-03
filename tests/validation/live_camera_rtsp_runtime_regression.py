@@ -262,7 +262,8 @@ def native_regression(stack, args, config, front, front_url):
         args.renderer, "--probe-live-cameras", config_path, "22", telemetry,
     ])
     before_elapsed, before = await_telemetry(
-        probe, telemetry, lambda row: live(row[1][CAMERA_A], LAYOUT_A) and live(row[1][CAMERA_B], LAYOUT_B),
+        probe, telemetry, lambda row: live(row[1][CAMERA_A], LAYOUT_A) and live(row[1][CAMERA_B], LAYOUT_B)
+        and all(type(feed["pts"]) is int for feed in row[1].values()),
         "both live H.264 cameras",
     )
     sample_elapsed, sample = await_telemetry(
@@ -300,7 +301,7 @@ def native_regression(stack, args, config, front, front_url):
     recovered_elapsed, recovered = await_telemetry(
         probe, telemetry,
         lambda row: row[0] > down_elapsed and live(row[1][CAMERA_A], NEW_LAYOUT_A)
-        and live(row[1][CAMERA_B], LAYOUT_B),
+        and live(row[1][CAMERA_B], LAYOUT_B) and type(row[1][CAMERA_A]["pts"]) is int,
         "a reconnected front camera with a new resolution",
     )
     require(recovered[CAMERA_A]["generation"] > sample[CAMERA_A]["generation"], "New layout retained old generation")
