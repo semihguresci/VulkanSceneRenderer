@@ -105,10 +105,22 @@ def build_probe(build, work):
                         line[start:end] + ")" + line[end:])
         panel = "".join(lines)
 
+    gui_path = REPO / "src/utility/GuiManager.cpp"
+    gui = replace_once(gui_path.read_text(encoding="utf-8"), '#include <imgui_stdlib.h>',
+                       '#include <imgui_stdlib.h>\n' + observation)
+    gui = replace_once(gui, "  ImGui::NewFrame();",
+                       "  keyboard_review_test::ApplyReplayMousePosition();\n  ImGui::NewFrame();")
+    for expression, label in (
+        ('ImGui::BeginCombo("##viewport-camera", orthographic ? "Orthographic" : "Perspective")', "Viewport projection"),
+        ('ImGui::Selectable("Orthographic", orthographic)', "Orthographic projection"),
+    ):
+        gui = replace_once(gui, expression, f'keyboard_review_test::ObserveNativeWidget("{label}", {expression})')
+
     sources = (
         (app_path, app, "src/CMakeFiles/VulkanSceneRenderer_Core.dir/app/Application.cpp.obj"),
         (host_path, host, "src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/GuiManagerA2ui.cpp.obj"),
         (panel_path, panel, "src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/A2uiPanel.cpp.obj"),
+        (gui_path, gui, "src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/GuiManager.cpp.obj"),
     )
     return link_probe(ninja, build, work, [compile_copy(ninja, build, work, *source) for source in sources])
 
@@ -164,10 +176,8 @@ def verify_interaction(editor, work, revision):
 
     first_telemetry = work / "viewport-before.json"
     editor.keyboard("telemetry", path=str(first_telemetry))
-    editor.keyboard("keys", keys=[0x73])  # F4 returns focus to the viewport.
-    editor.keyboard("wait", frames=3)
-    for _ in range(3):
-        editor.keys("Right")  # The viewport arrow keys pan without fly-look mode.
+    editor.click_widget("Viewport projection")
+    editor.click_widget("Orthographic projection")
     last_telemetry = work / "viewport-after.json"
     editor.keyboard("telemetry", path=str(last_telemetry))
     first = json.loads(first_telemetry.read_bytes())
@@ -182,7 +192,7 @@ def verify_interaction(editor, work, revision):
     assert not canceled["a2ui"]["active"] and not canceled["a2ui"]["surfaces"], canceled
     return {"build": last["build"], "measuredGpuPassSumMs": measured, "screenshot": str(screenshot),
             "nativeDpi": updated["nativeDpi"], "testInstrumentation": True, "keyboardFocusRetained": True,
-            "viewportRespondedToKeyboard": True, "unsupportedCatalog": fallback["a2ui"]["error"]}
+            "viewportProjectionChanged": True, "unsupportedCatalog": fallback["a2ui"]["error"]}
 
 
 def main():
