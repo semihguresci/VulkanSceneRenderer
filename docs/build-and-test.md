@@ -191,35 +191,106 @@ stored text-root USDZ packages.
 
 ## Windows Release Package
 
-After a Release build, create a portable ZIP and SHA-256 checksum file:
+Create the package on a Windows build machine with MSVC, CMake, Ninja,
+vcpkg, and the Vulkan shader tools from the [requirements](#requirements)
+above. First-time configuration may fetch dependencies and runtime assets.
+Use a clean, committed checkout so the build manifest identifies the
+packaged source. The offline installer also requires an Inno Setup
+`ISCC.exe` distribution with its `license.txt` alongside the compiler.
 
 ```powershell
-.\cmake\package_windows.ps1 -Version v0.1.0-preview.1 `
-  -RuntimeDirectory out/build/visual-studio/Release `
-  -VcpkgInstalledDirectory out/build/visual-studio/vcpkg_installed `
-  -TinyUsdzSourceDirectory out/build/visual-studio/_deps/tinyusdz-src
+$env:VCPKG_ROOT = 'C:/Tools/vcpkg'
+cmake --preset windows-release "-DVCPKG_TARGET_TRIPLET=x64-windows"
+cmake --build out/build/windows-release --config Release --target VulkanSceneRenderer ContainerCapture
+
+$package = @{
+  Version = '0.1.0-preview.1'
+  BuildDirectory = 'out/build/windows-release'
+  RuntimeDirectory = 'out/build/windows-release'
+  VcpkgInstalledDirectory = 'out/build/windows-release/vcpkg_installed'
+  TinyUsdzSourceDirectory = 'out/build/windows-release/_deps/tinyusdz-src'
+  OutputDirectory = 'out/packages/0.1.0-preview.1'
+}
+$iscc = 'C:/Program Files (x86)/Inno Setup 6/ISCC.exe'
+.\cmake\package_windows.ps1 @package -InnoSetupCompiler $iscc
 ```
 
-For a Ninja preset, use `out/build/windows-release` as the runtime directory
-and its corresponding `vcpkg_installed` and `_deps/tinyusdz-src` paths.
-If dependencies were reused from another build, pass those actual paths.
-Omit `-TinyUsdzSourceDirectory` when the build cache records
-`ENABLE_TINYUSDZ_USD_LOADER=OFF`. An enabled build requires that source
-directory's upstream and bundled notices. Use `-BuildDirectory` when the
-runtime has been staged separately from its CMake cache.
-The script requires an unused staging directory, includes dependency notices,
-and writes the archive, `SHA256SUMS.txt`, and a build manifest to `out/packages`.
-It deliberately includes local samples rather than the large downloaded model
-collections. The Microsoft C++ runtime is installed separately through the
-official x64 redistributable link in the included quick start guide.
+Run `.\cmake\package_windows.ps1 @package` for a ZIP-only build. Use a fresh
+staging and output location for each invocation. For a native Visual Studio
+solution, point `RuntimeDirectory` at the build's `Release` directory and
+`BuildDirectory` at its CMake build root. Supply the actual vcpkg and TinyUSDZ
+paths if the build uses shared dependencies. `TinyUsdzSourceDirectory` is
+required when the CMake cache enables TinyUSDZ. Set
+`OpenVdbInstalledDirectory` when an OpenVDB-enabled build uses a separate
+dependency installation.
 
-Before publishing, extract the ZIP into a fresh directory and run both the
-default deferred renderer and `--render-technique forward-raster --msaa 4`.
-Also launch the executable from a different working directory to verify that
-bundled materials and other runtime assets resolve beside the executable.
-Run the capture with `--validation` on a development machine to check Vulkan
-errors. Attach the ZIP and `SHA256SUMS.txt` to a GitHub release pointing to the
-same commit recorded in `build-info.json`. Mark preview builds as prereleases.
+The script writes the ZIP, `SHA256SUMS.txt`, and a staged
+`build-info.json` with the source commit and hashes of the runtime payload.
+With `-InnoSetupCompiler`, it additionally writes the per-user offline
+installer, its `.sha256` checksum, and its `.exe.json` identity descriptor.
+The package includes `ContainerCapture.exe`, the project-owned dataset
+example, and the annotation exporter. On the target, provision the Vulkan
+GPU driver and Microsoft C++ x64 redistributable before going offline.
+Python 3.10 or newer runs the exporter and test harness. The
+[Windows package quick start](windows-package-quick-start.md) covers
+prerequisites, installation, upgrades, uninstallation, and dataset capture.
+
+### Package verification
+
+Run the development-host check against a Release runtime with its staged
+DLLs, shaders, and assets. This mode uses the checkout's dataset example
+and exporter and labels the result `development-host`.
+
+```powershell
+python -B tests/validation/windows_dataset_package_smoke.py `
+  --host-runtime out/build/windows-release `
+  --output out/dataset-development-host
+```
+
+For release verification, use a clean Windows x64 GPU machine with the
+runtime prerequisites and Python already installed. Transfer the package,
+checksum, and repository checkout containing the smoke harness and its
+helper modules before disconnecting. Run the harness from that checkout.
+The archive mode verifies the payload hashes, relocates the extracted
+runtime, and runs diagnostics, capture, sample reopen, and annotation
+export from a separate working directory. It records the device,
+diagnostics, EXR probes, annotation checks, and unwritable-output result in
+`results.json`.
+
+```powershell
+python -B tests/validation/windows_dataset_package_smoke.py `
+  --archive out/packages/0.1.0-preview.1/VulkanSceneRenderer-0.1.0-preview.1-windows-x64.zip `
+  --output out/dataset-offline-zip
+```
+
+To exercise the installer lifecycle, build two increasing versions with
+`-InstallerSmokeIdentity`. That switch assigns a dedicated test AppId.
+Keep each installer beside its `.exe.json` descriptor and supply the
+newer version's portable ZIP to the smoke script.
+
+```powershell
+foreach ($version in '0.1.0', '0.1.1') {
+  $package.Version = $version
+  $package.OutputDirectory = "out/packages/smoke-$version"
+  .\cmake\package_windows.ps1 @package -InnoSetupCompiler $iscc -InstallerSmokeIdentity
+}
+
+$older = 'out/packages/smoke-0.1.0/VulkanSceneRenderer-0.1.0-windows-x64'
+$newer = 'out/packages/smoke-0.1.1/VulkanSceneRenderer-0.1.1-windows-x64'
+python -B tests/validation/windows_dataset_package_smoke.py `
+  --archive "$newer.zip" `
+  --installer-v1 "$older-setup-smoke.exe" --installer-v2 "$newer-setup-smoke.exe" `
+  --output out/dataset-offline-installer
+```
+
+The harness requires a fresh scratch install and refuses an existing test
+registration. It captures into a separate user project before upgrading
+and checks that its files survive upgrade and uninstall. Use the clean
+machine's results for the offline release check. Also exercise the
+standard deferred renderer and `--render-technique forward-raster --msaa 4`
+before publishing. Verify Vulkan errors with `--validation` on the
+development machine. Publish the artifacts and checksums from the source
+commit recorded in `build-info.json`.
 
 ## Tests
 

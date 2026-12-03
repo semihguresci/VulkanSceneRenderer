@@ -8,9 +8,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <fstream>
+#include <optional>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -19,6 +22,7 @@
 #include <Windows.h>
 #else
 #include <cerrno>
+#include <csignal>
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -156,7 +160,8 @@ std::wstring quoteArgument(const std::wstring& argument) {
       std::system_category().message(static_cast<int>(GetLastError())));
 }
 
-uint32_t runProcess(const std::vector<fs::path>& arguments, const fs::path& log) {
+uint32_t runProcess(const std::vector<fs::path>& arguments, const fs::path& log,
+                    std::optional<std::chrono::milliseconds> timeout = {}) {
   const auto& executable = arguments.front();
   std::wstring command;
   for (const auto& arg : arguments) {
@@ -195,7 +200,14 @@ uint32_t runProcess(const std::vector<fs::path>& arguments, const fs::path& log)
                       executable.parent_path().c_str(), &startup.StartupInfo, &process))
     winProcessError("start VulkanSceneRenderer");
   const Handle child(process.hProcess), thread(process.hThread);
-  if (WaitForSingleObject(child.value, INFINITE) != WAIT_OBJECT_0) winProcessError("wait for VulkanSceneRenderer");
+  const DWORD wait = WaitForSingleObject(child.value, timeout ? static_cast<DWORD>(timeout->count()) : INFINITE);
+  if (wait == WAIT_TIMEOUT) {
+    if (!TerminateProcess(child.value, 124) && WaitForSingleObject(child.value, 0) != WAIT_OBJECT_0)
+      winProcessError("stop timed-out VulkanSceneRenderer diagnostic");
+    if (WaitForSingleObject(child.value, INFINITE) != WAIT_OBJECT_0) winProcessError("drain VulkanSceneRenderer diagnostic");
+    return 124;
+  }
+  if (wait != WAIT_OBJECT_0) winProcessError("wait for VulkanSceneRenderer");
   DWORD status = 0;
   if (!GetExitCodeProcess(child.value, &status)) winProcessError("get VulkanSceneRenderer exit status");
   return status;
@@ -207,7 +219,8 @@ void checkProcessError(int error, const char* operation) {
         std::generic_category().message(error));
 }
 
-uint32_t runProcess(const std::vector<fs::path>& arguments, const fs::path& log) {
+uint32_t runProcess(const std::vector<fs::path>& arguments, const fs::path& log,
+                    std::optional<std::chrono::milliseconds> timeout = {}) {
   // The paths are absolute and the renderer discovers its assets beside its executable.
   std::vector<std::string> strings;
   strings.reserve(arguments.size());
@@ -237,6 +250,21 @@ uint32_t runProcess(const std::vector<fs::path>& arguments, const fs::path& log)
   checkProcessError(posix_spawn(&child, arguments.front().c_str(), &actions, &attributes, argv.data(), environ),
                     "start VulkanSceneRenderer");
   int status = 0;
+  if (timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + *timeout;
+    for (;;) {
+      const auto finished = waitpid(child, &status, WNOHANG);
+      if (finished == child) return WIFEXITED(status) ? static_cast<uint32_t>(WEXITSTATUS(status)) :
+          128u + static_cast<uint32_t>(WTERMSIG(status));
+      if (finished < 0 && errno != EINTR) checkProcessError(errno, "wait for VulkanSceneRenderer diagnostic");
+      if (std::chrono::steady_clock::now() >= deadline) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (::kill(child, SIGKILL) != 0 && errno != ESRCH) checkProcessError(errno, "stop timed-out VulkanSceneRenderer diagnostic");
+    while (waitpid(child, &status, 0) < 0)
+      if (errno != EINTR) checkProcessError(errno, "drain VulkanSceneRenderer diagnostic");
+    return 124;
+  }
   while (waitpid(child, &status, 0) < 0) {
     if (errno != EINTR) checkProcessError(errno, "wait for VulkanSceneRenderer");
   }
@@ -265,6 +293,21 @@ std::string validationFailure(const fs::path& log) {
   return {};
 }
 
+std::string logTail(const fs::path& log, std::streamoff limit) {
+  std::ifstream input(log, std::ios::binary | std::ios::ate);
+  std::string tail;
+  if (input) {
+    const auto end = static_cast<std::streamoff>(input.tellg());
+    if (end > 0) {
+      tail.resize(static_cast<size_t>(std::min(limit, end)));
+      input.seekg(end - static_cast<std::streamoff>(tail.size()));
+      input.read(tail.data(), static_cast<std::streamsize>(tail.size()));
+      tail.resize(static_cast<size_t>(input.gcount()));
+    }
+  }
+  return tail;
+}
+
 void capture(const std::vector<fs::path>& args, const fs::path& log, bool validation) {
   const auto exitStatus = runProcess(args, log);
   if (!exitStatus) {
@@ -274,17 +317,7 @@ void capture(const std::vector<fs::path>& args, const fs::path& log, bool valida
     }
     return;
   }
-  std::ifstream input(log, std::ios::binary | std::ios::ate);
-  std::string tail;
-  if (input) {
-    const auto end = static_cast<std::streamoff>(input.tellg());
-    if (end > 0) {
-      tail.resize(static_cast<size_t>(std::min<std::streamoff>(4096, end)));
-      input.seekg(end - static_cast<std::streamoff>(tail.size()));
-      input.read(tail.data(), static_cast<std::streamsize>(tail.size()));
-      tail.resize(static_cast<size_t>(input.gcount()));
-    }
-  }
+  const auto tail = logTail(log, 4096);
   const auto lower = lowercase(tail);
   const auto code = lower.contains("no vulkan device") || lower.contains("no compatible vulkan device") ||
                     lower.contains("incompatible_driver") || lower.contains("incompatibledriver") ||
@@ -295,6 +328,28 @@ void capture(const std::vector<fs::path>& args, const fs::path& log, bool valida
 }
 
 } // namespace
+
+Json probeDatasetRuntime(const fs::path& renderer, const fs::path& staging) {
+  const auto report = staging / "renderer-diagnostics.json";
+  const auto log = staging / "renderer-diagnostics.log";
+  const auto status = runProcess({renderer, "--dataset-diagnostics", report}, log, std::chrono::seconds(30));
+  if (status == 124)
+    throw CaptureError(ErrorCode::UnavailableRuntime, "The headless Vulkan probe timed out after 30 seconds; check the current graphics driver");
+  if (!fs::is_regular_file(fs::symlink_status(report))) {
+    const auto tail = logTail(log, 800);
+    throw CaptureError(ErrorCode::UnavailableRuntime, "The renderer did not produce native dataset diagnostics (exit " +
+        std::to_string(status) + "); run this command with the matching VulkanSceneRenderer executable" +
+        (tail.empty() ? std::string{} : "\n" + tail));
+  }
+  if (fs::file_size(report) > 65536) invalid("renderer dataset diagnostics exceed the report size limit");
+  auto probe = readObject(report);
+  if (probe.value("schema", "") != "container.renderer-dataset-diagnostics" || probe.value("version", 0) != 1 ||
+      !probe.contains("ok") || !probe["ok"].is_boolean() || probe["ok"].get<bool>() != (status == 0) ||
+      !probe.contains("device") || !probe.contains("backends") || !probe["backends"].is_object() ||
+      !probe.contains("build") || !probe["build"].is_object())
+    invalid("renderer returned invalid or incompatible dataset diagnostics");
+  return probe;
+}
 
 Json rendererIdentity(const fs::path& renderer) {
   Json shaders = Json::array();

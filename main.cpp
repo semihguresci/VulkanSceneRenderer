@@ -3,6 +3,7 @@
 #include "Container/app/BimTwinHistoryReplay.h"
 #include "Container/app/RendererLightingSettings.h"
 #include "Container/app/Application.h"
+#include "Container/app/DatasetDiagnostics.h"
 #include "Container/geometry/OpenVdbLoader.h"
 #include "Container/renderer/core/RenderTechnique.h"
 #include "Container/renderer/lighting/DdgiPreset.h"
@@ -471,6 +472,7 @@ void printCommandLineHelp() {
   --capture-data                Add depth, normals and object IDs to a glTF Scene EXR capture
   --sensor-camera FILE          Capture a calibrated BIM or glTF camera dataset from a JSON spec
   --sensor-headless             Run sensor capture or glTF label export without a window or swapchain
+  --dataset-diagnostics FILE    Probe headless dataset capture support and write a new JSON report
   --sensor-gltf-labels FILE     Use this required label sidecar for a glTF or GLB sensor capture
   --sensor-gltf-object-pose FILE  Apply fixed REP-103 world pose offsets to a glTF sensor scene
   --sensor-normals              Add REP-103 world shading normals to glTF sensor frames
@@ -1887,6 +1889,12 @@ static int runApplication(int argc, char** argv) {
       }
     }
     auto config = container::app::DefaultAppConfig();
+    if (argc > 1 && std::string_view(argv[1]) == "--dataset-diagnostics") {
+      if (argc != 3 || !argv[2] || !*argv[2])
+        throw std::invalid_argument("--dataset-diagnostics requires one new JSON report path");
+      config.enableValidationLayers = false;
+      return container::app::writeDatasetDiagnostics(config, container::util::pathFromUtf8(argv[2]));
+    }
     std::filesystem::path displayGradeOutput;
     std::filesystem::path skyPresetOutput;
     applyCommandLine(config, argc, argv, displayGradeOutput, skyPresetOutput);

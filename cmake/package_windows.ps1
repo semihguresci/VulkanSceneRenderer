@@ -10,6 +10,8 @@ param(
     [string]$OpenVdbInstalledDirectory = '',
     [string]$BuildDirectory = '',
     [switch]$IncludeRoboticsPreview,
+    [string]$InnoSetupCompiler = '',
+    [switch]$InstallerSmokeIdentity,
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '../out/packages')
 )
 
@@ -23,6 +25,31 @@ $packageName = "VulkanSceneRenderer-$Version-windows-x64"
 if ($IncludeRoboticsPreview) { $packageName += '-robotics-preview' }
 $stagingDirectory = Join-Path $outputDirectory $packageName
 $archivePath = Join-Path $outputDirectory "$packageName.zip"
+$outputs = @($stagingDirectory, $archivePath)
+if ($InstallerSmokeIdentity -and -not $InnoSetupCompiler) {
+    throw '-InstallerSmokeIdentity requires -InnoSetupCompiler.'
+}
+if ($InnoSetupCompiler) {
+    $compiler = Get-Item -LiteralPath $InnoSetupCompiler
+    if ($compiler.PSIsContainer -or $compiler.Name -ine 'ISCC.exe') {
+        throw '-InnoSetupCompiler must name an Inno Setup ISCC.exe compiler.'
+    }
+    $InnoSetupCompiler = $compiler.FullName
+    $innoLicense = Join-Path $compiler.DirectoryName 'license.txt'
+    if (-not (Test-Path -LiteralPath $innoLicense -PathType Leaf)) {
+        throw "The Inno Setup distribution must include its license beside ISCC.exe: $innoLicense"
+    }
+    $installerBaseName = "$packageName-setup"
+    $installerAppId = 'VulkanSceneRenderer.Windows.x64'
+    if ($InstallerSmokeIdentity) {
+        $installerBaseName += '-smoke'
+        $installerAppId += '.Smoke'
+    }
+    $installerPath = Join-Path $outputDirectory "$installerBaseName.exe"
+    $installerChecksumPath = "$installerPath.sha256"
+    $installerManifestPath = "$installerPath.json"
+    $outputs += @($installerPath, $installerChecksumPath, $installerManifestPath)
+}
 
 # Native Visual Studio builds stage executables in Release/, while single-
 # configuration builds keep them at the build root. Read the actual cache so
@@ -306,8 +333,8 @@ try {
 $requiredFiles = @(
     'spv_shaders/brdf_lut.comp.spv', 'spv_shaders/equirect_to_cubemap.comp.spv',
     'spv_shaders/irradiance_convolution.comp.spv', 'spv_shaders/prefilter_specular.comp.spv',
-    'VulkanSceneRenderer.exe', 'OpenVdbTransportRender.exe', 'fmt.dll', 'glfw3.dll',
-    'MaterialXCore.dll', 'MaterialXFormat.dll', 'miniz.dll', 'tinyxml2.dll',
+    'VulkanSceneRenderer.exe', 'ContainerCapture.exe', 'OpenVdbTransportRender.exe', 'fmt.dll', 'glfw3.dll',
+    'MaterialXCore.dll', 'MaterialXFormat.dll', 'miniz.dll',
     'spdlog.dll', 'vulkan-1.dll', 'manifold.dll', 'models/basic_cube.gltf',
     'models/basic_triangle.gltf',
     'models/validation/cornell_box_local_light.gltf',
@@ -396,6 +423,13 @@ if ($fsrEnabled -or $dlssEnabled) {
 }
 $roboticsExecutables = @()
 $roboticsFiles = @()
+$datasetFiles = @(
+    'examples/dataset/capture.json', 'examples/dataset/classes.json',
+    'examples/dataset/assembly.gltf', 'examples/dataset/assembly.labels.json',
+    'tools/export_sensor_annotations.py', 'tools/sensor_annotation_formats.py',
+    'tools/sensor_annotation_source.py', 'tools/bim_robotics_camera_exr.py',
+    'docs/sensor-camera-datasets.md', 'docs/sensor-annotation-export.md'
+)
 if ($IncludeRoboticsPreview) {
     $roboticsExecutables = @('BimRoboticsSim.exe', 'BimRoboticsNavMap.exe',
         'BimRoboticsCollision.exe', 'BimRoboticsDataset.exe')
@@ -411,6 +445,11 @@ if ($IncludeRoboticsPreview) {
 foreach ($relativePath in $requiredFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $runtimeDirectory $relativePath) -PathType Leaf)) {
         throw "Missing runtime file: $relativePath"
+    }
+}
+foreach ($relativePath in $datasetFiles) {
+    if (-not (Test-Path -LiteralPath (Join-Path $sourceDirectory $relativePath) -PathType Leaf)) {
+        throw "Missing dataset package source file: $relativePath"
     }
 }
 $shaders = @(Get-ChildItem -LiteralPath (Join-Path $runtimeDirectory 'spv_shaders') -Filter '*.spv' -File |
@@ -433,7 +472,7 @@ foreach ($coreLibrary in $coreLibraries) {
 }
 . (Join-Path $PSScriptRoot 'SelectedDependencyPackage.ps1')
 $selectedDependencies = @(Read-ContainerSelectedDependencies -BuildDirectory $buildTreeDirectory)
-foreach ($path in @($stagingDirectory, $archivePath)) {
+foreach ($path in $outputs) {
     if (Test-Path -LiteralPath $path) { throw "Output already exists: $path. Use a fresh output directory." }
 }
 
@@ -444,6 +483,7 @@ foreach ($relativePath in ($requiredFiles | Where-Object { $_ -notmatch '/' })) 
 # Follow the actual PE imports of every shipped executable. A fixed DLL list
 # omits optional backends such as OpenVDB and their compression dependencies.
 $runtimeExecutables = @((Join-Path $runtimeDirectory 'VulkanSceneRenderer.exe'),
+    (Join-Path $runtimeDirectory 'ContainerCapture.exe'),
     (Join-Path $runtimeDirectory 'OpenVdbTransportRender.exe'))
 if ($openVdbEnabled -or $nanoIoEnabled) {
     $runtimeExecutables += Join-Path $runtimeDirectory 'OpenVdbTool.exe'
@@ -508,7 +548,7 @@ foreach ($workflow in @('hdri.json', 'restyle.json')) {
     Copy-Item -LiteralPath (Join-Path $sourceDirectory "tools/comfyui_workflows/$workflow") -Destination $workflowDirectory.FullName
 }
 Copy-Item -LiteralPath (Join-Path $sourceDirectory 'docs/gfxreconstruct.md') -Destination (Join-Path $stagingDirectory 'GFXRECONSTRUCT.md')
-foreach ($relativePath in $roboticsFiles) {
+foreach ($relativePath in ($roboticsFiles + $datasetFiles)) {
     $destination = Join-Path $stagingDirectory $relativePath
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $sourceDirectory $relativePath) -Destination $destination
@@ -524,6 +564,9 @@ See [Run the robotics preview](docs/bim-robotics-preview.md) to capture and veri
 
 $licensesDirectory = (New-Item -ItemType Directory -Path (Join-Path $stagingDirectory 'THIRD_PARTY_LICENSES')).FullName
 Copy-Item -LiteralPath (Join-Path $buildTreeDirectory 'third_party_licenses/Zstandard-copyright.txt') -Destination $licensesDirectory
+if ($InnoSetupCompiler) {
+    Copy-Item -LiteralPath $innoLicense -Destination (Join-Path $licensesDirectory 'Inno-Setup.txt')
+}
 foreach ($notice in $vulkanSdkCoreNotices) {
     Copy-Item -LiteralPath $notice -Destination $licensesDirectory
 }
@@ -618,12 +661,14 @@ $runtimeDlls = @(Get-ChildItem -LiteralPath $stagingDirectory -Filter '*.dll' -F
 $ltcAssets = @(Get-ChildItem -LiteralPath (Join-Path $stagingDirectory 'materials/ltc') -File)
 $hashedRuntimeFiles = @(
     Get-Item -LiteralPath (Join-Path $stagingDirectory 'VulkanSceneRenderer.exe')
+    Get-Item -LiteralPath (Join-Path $stagingDirectory 'ContainerCapture.exe')
     Get-Item -LiteralPath (Join-Path $stagingDirectory 'OpenVdbTransportRender.exe')
     if ($openVdbEnabled -or $nanoIoEnabled) { Get-Item -LiteralPath (Join-Path $stagingDirectory 'OpenVdbTool.exe') }
     if ($gltfCompressionEnabled['DRACO']) { Get-Item -LiteralPath (Join-Path $stagingDirectory 'ContainerDracoWorker.exe') }
-    foreach ($relativePath in ($roboticsExecutables + $roboticsFiles)) {
+    foreach ($relativePath in ($roboticsExecutables + $roboticsFiles + $datasetFiles)) {
         Get-Item -LiteralPath (Join-Path $stagingDirectory $relativePath)
     }
+    if ($InnoSetupCompiler) { Get-Item -LiteralPath (Join-Path $licensesDirectory 'Inno-Setup.txt') }
     $runtimeDlls
     Get-ChildItem -LiteralPath (Join-Path $stagingDirectory 'spv_shaders') -Filter '*.spv' -File
     $ltcAssets
@@ -684,3 +729,33 @@ $checksumName = $(if ($IncludeRoboticsPreview) { "$packageName.zip.sha256" } els
 "$hash  $packageName.zip" | Set-Content -LiteralPath (Join-Path $outputDirectory $checksumName) -Encoding ASCII
 Write-Output "Created $archivePath"
 Write-Output "SHA256: $hash"
+
+if ($InnoSetupCompiler) {
+    $compilerArguments = @(
+        '/Qp', "/DStageDirectory=$stagingDirectory",
+        "/DInstallerOutputDirectory=$outputDirectory", "/DInstallerBaseName=$installerBaseName",
+        "/DPackageVersion=$Version"
+    )
+    if ($InstallerSmokeIdentity) { $compilerArguments += '/DInstallerSmokeIdentity=1' }
+    $compilerArguments += Join-Path $PSScriptRoot 'windows_dataset_installer.iss'
+    & $InnoSetupCompiler @compilerArguments
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
+        throw "Inno Setup did not produce the expected installer: $installerPath"
+    }
+    $installerHash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$installerHash  $installerBaseName.exe" | Set-Content -LiteralPath $installerChecksumPath -Encoding ASCII
+    [ordered]@{
+        schema = 'container.windows-offline-installer'
+        version = 1
+        packageVersion = $Version
+        sourceCommit = $sourceCommit
+        appId = $installerAppId
+        smokeIdentity = [bool]$InstallerSmokeIdentity
+        installer = "$installerBaseName.exe"
+        installerSha256 = $installerHash
+        portableZip = "$packageName.zip"
+        portableZipSha256 = $hash
+    } | ConvertTo-Json | Set-Content -LiteralPath $installerManifestPath -Encoding UTF8
+    Write-Output "Created $installerPath"
+    Write-Output "SHA256: $installerHash"
+}

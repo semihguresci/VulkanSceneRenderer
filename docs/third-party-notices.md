@@ -2,6 +2,11 @@
 
 VulkanSceneRenderer is distributed under the MIT license in `LICENSE`.
 
+The packaged dataset example in `examples/dataset` is authored by
+VulkanSceneRenderer contributors and uses the repository's MIT license.
+Installer builds include the Inno Setup distribution's license file as
+`THIRD_PARTY_LICENSES/Inno-Setup.txt`.
+
 The package includes compiled code from EnTT, fmt, GLFW, GLM, Dear ImGui,
 Mapbox Earcut, Manifold, Clipper2, MaterialX, MikkTSpace, miniz, nlohmann/json, spdlog, stb, TinyEXR, TinyGLTF,
 Vulkan headers/loader and Vulkan Memory Allocator. Enabled TinyUSDZ builds also

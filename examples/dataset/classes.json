@@ -1,0 +1,14 @@
+{
+  "schema": "container.sensor-class-map",
+  "version": 1,
+  "classes": [
+    {
+      "semanticId": 4027121697,
+      "name": "Drive plate"
+    },
+    {
+      "semanticId": 3355377665,
+      "name": "Mount plate"
+    }
+  ]
+}
