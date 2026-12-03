@@ -8,7 +8,9 @@ a GPU driver that exposes Vulkan 1.4 and the required device features, and the
 [Microsoft Visual C++ v14 Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe).
 For an offline machine, bring the driver and redistributable installers with
 the package and install the prerequisites before starting. Python 3.10 or
-newer is needed for the optional COCO and YOLO export. Visual Studio,
+newer is needed for the optional COCO and YOLO export. Dataset capture and
+review use the packaged executables. Optional video playback and export
+use the FFmpeg DLLs supplied with media-enabled packages. Visual Studio,
 vcpkg, Slang, and Inno Setup are build-machine tools. The optional
 `--validation` mode uses installed Vulkan validation layers.
 
@@ -41,6 +43,7 @@ occluder in a single calibrated 128 × 96 frame.
 ```powershell
 $runtime = (Get-Location).Path
 $capture = Join-Path $runtime 'ContainerCapture.exe'
+$renderer = Join-Path $runtime 'VulkanSceneRenderer.exe'
 $project = Join-Path $env:USERPROFILE "VulkanSceneRenderer-dataset-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Path $project | Out-Null
 Copy-Item -LiteralPath (Join-Path $runtime 'examples/dataset') -Destination $project -Recurse
@@ -53,6 +56,8 @@ $batch = Join-Path $project 'capture'
 & $capture run $recipe --output $batch
 & $capture inspect $batch --samples
 & $capture sample $batch 'assembly:0'
+$sample = Join-Path $batch 'samples/source-assembly/00000000'
+& $renderer --review-dataset $sample
 ```
 
 `validate` prints the batch plan and identities of the input assets and
@@ -62,25 +67,32 @@ batch status and the committed sample path. The sample contains
 with RGB, axial depth in metres, world normals, and exact 32-bit class and
 instance IDs.
 
-Open the renderer and choose **View → Dataset Review**. Open the sample
-directory at `capture/samples/source-assembly/00000000` and choose RGB,
-Depth, Class ID, Instance ID, or Normals. Use **Pixel probe** to inspect
-the aligned channels. The unlabelled plate has valid depth and zero IDs.
+The renderer opens **Dataset Review** at the sample directory containing
+`dataset.json`. To open a sample manually, choose **View → Dataset Review**
+and select that same directory. Choose RGB, Depth, Class ID, Instance ID,
+or Normals. Use **Pixel probe** to inspect the aligned channels. The
+unlabelled plate has valid depth and zero IDs.
 
 To export the displayed RGB image as PNG plus COCO masks and boxes and
 YOLO detection labels, run the bundled Python exporter:
 
 ```powershell
-$sample = Join-Path $batch 'samples/source-assembly/00000000'
 $annotations = Join-Path $project 'annotations'
 python -B (Join-Path $runtime 'tools/export_sensor_annotations.py') `
   --dataset $sample --output $annotations
+& $renderer --review-dataset $sample --review-annotations $annotations
 ```
 
-In **Dataset Review**, use **Load export** to open the annotations folder
-and enable **Masks** or **Boxes**. The bundled example and annotation export
-run offline once the prerequisites are in place.
+Pass the annotations directory exported from that sample and enable
+**Masks** or **Boxes**. In an open **Dataset Review** panel, use **Load
+export** to open the export. Startup review uses the editor UI. The
+bundled example, export, and review run offline once the prerequisites
+are in place.
 [Sensor-camera datasets](docs/sensor-camera-datasets.md) · [Annotation export](docs/sensor-annotation-export.md)
+
+The bundled example uses the repository's MIT license. The batch plan
+identifies source files by hash. External assets retain their source
+license terms.
 
 ## Check capture readiness
 
@@ -98,6 +110,11 @@ publication. The check leaves the requested batch path untouched.
 An exit code of `0` means the probe and requested checks passed. An exit
 code of `1` indicates a failed check or an invalid invocation. A written
 report identifies the failed check and gives a corrective action.
+The renderer status `unsupported-device` points to a Vulkan driver or
+device capability failure. `missing-shaders` and `invalid-shaders` list the
+affected files in `shaderInventory`. Restore `spv_shaders` from the matching
+package. The output status `unwritable` identifies a problem with the
+requested dataset path or its parent.
 `--renderer` selects an explicit renderer executable from the matching
 runtime. For a windowed capture on a desktop, use `--windowed` consistently
 with `validate` and `run` or `resume`.
@@ -211,4 +228,7 @@ console output or screenshot:
 https://github.com/semihguresci/VulkanSceneRenderer/issues
 
 The repository is MIT licensed. Dependency licenses are in
-`THIRD_PARTY_LICENSES`; see `THIRD_PARTY_NOTICES.md` for asset attribution.
+`THIRD_PARTY_LICENSES`. Media-enabled packages include the FFmpeg
+distribution notices and corresponding source in
+`THIRD_PARTY_LICENSES/ffmpeg/`. See `THIRD_PARTY_NOTICES.md` for
+dependency details and asset attribution.

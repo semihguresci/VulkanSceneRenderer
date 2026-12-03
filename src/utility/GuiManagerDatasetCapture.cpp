@@ -56,7 +56,7 @@ void fieldWidth(const char* label, float maxCharacters) {
   ImGui::SetNextItemWidth(std::max(1.0f, std::min(available - labelWidth, maxCharacters * ImGui::GetFontSize())));
 }
 
-void panelWindow(float width, float height, bool& focus) {
+void panelWindow(float width, float height, bool focus) {
   const auto* controls = ImGui::FindWindowByName("Scene Controls");
   const auto* settings = ImGui::FindWindowSettingsByID(ImHashStr("Scene Controls"));
   const ImGuiID dock = controls ? controls->DockId : settings ? settings->DockId : 0;
@@ -64,7 +64,7 @@ void panelWindow(float width, float height, bool& focus) {
   const float dpi = ImGui::GetStyle().FontScaleDpi;
   const auto work = ImGui::GetMainViewport()->WorkSize;
   ImGui::SetNextWindowSize({std::min(width * dpi, work.x), std::min(height * dpi, work.y)}, ImGuiCond_FirstUseEver);
-  if (std::exchange(focus, false)) {
+  if (focus) {
     ImGui::SetNextWindowCollapsed(false);
     ImGui::SetNextWindowFocus();
   }
@@ -467,15 +467,18 @@ void GuiManager::drawDatasetCapturePanels() {
   if (!datasetCapturePanel_) datasetCapturePanel_ = std::make_shared<DatasetCapturePanelState>();
   auto& panel = *datasetCapturePanel_;
   if (captureJobsVisible_) {
-    panelWindow(460.0f, 550.0f, captureJobsFocus_);
+    panelWindow(460.0f, 550.0f, std::exchange(captureJobsFocus_, false));
     if (ImGui::Begin(kCaptureJobsWindow, &captureJobsVisible_))
       drawJobs(datasetCaptureState_, panel, datasetCaptureRequests_, datasetReviewVisible_, datasetReviewFocus_);
     ImGui::End();
   }
   if (datasetReviewVisible_) {
     panelWindow(510.0f, 730.0f, datasetReviewFocus_);
-    if (ImGui::Begin(kDatasetReviewWindow, &datasetReviewVisible_))
+    if (ImGui::Begin(kDatasetReviewWindow, &datasetReviewVisible_)) {
+      // Selecting a docked tab can take a frame. Consume focus once its content is visible.
+      datasetReviewFocus_ = false;
       drawReview(datasetCaptureState_, panel, datasetCaptureRequests_);
+    }
     ImGui::End();
   }
 }

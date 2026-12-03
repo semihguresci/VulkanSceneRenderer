@@ -9,6 +9,7 @@ param(
     [string]$TinyUsdzSourceDirectory = '',
     [string]$OpenVdbInstalledDirectory = '',
     [string]$BuildDirectory = '',
+    [string]$FfmpegRedistributionDirectory = '',
     [switch]$IncludeRoboticsPreview,
     [string]$InnoSetupCompiler = '',
     [switch]$InstallerSmokeIdentity,
@@ -71,6 +72,38 @@ if (-not $buildTreeDirectory) {
 $cachePath = Join-Path $buildTreeDirectory 'CMakeCache.txt'
 if (-not (Test-Path -LiteralPath $cachePath -PathType Leaf)) {
     throw "Missing build cache: $cachePath"
+}
+. (Join-Path $PSScriptRoot 'FfmpegRedistributionPackage.ps1')
+$videoFeatures = @{}
+foreach ($feature in @('DECODER', 'ENCODER')) {
+    $enabled = @(Select-String -LiteralPath $cachePath -Pattern "^ENABLE_VIDEO_${feature}:BOOL=(.*)$")
+    if ($enabled.Count -gt 1) { throw "Ambiguous ENABLE_VIDEO_$feature in the build cache." }
+    $videoFeatures[$feature] = $enabled.Count -eq 1 -and
+        $enabled[0].Matches[0].Groups[1].Value -notmatch '^(|0|OFF|NO|FALSE|N|IGNORE|NOTFOUND|.*-NOTFOUND)$'
+}
+$ffmpegRuntime = @()
+$ffmpegDistribution = $null
+if ($videoFeatures['DECODER'] -or $videoFeatures['ENCODER']) {
+    if ([string]::IsNullOrWhiteSpace($FfmpegRedistributionDirectory)) {
+        throw 'Pass -FfmpegRedistributionDirectory with the matching FFmpeg provider notices and corresponding source archives, or use a media-disabled release build.'
+    }
+    $index = Join-Path $buildTreeDirectory 'third_party_licenses/ffmpeg-runtime.json'
+    if (-not (Test-Path -LiteralPath $index -PathType Leaf)) {
+        throw 'The configured FFmpeg runtime index is missing. Reconfigure and rebuild before packaging.'
+    }
+    try {
+        $selection = Get-Content -Raw -LiteralPath $index | ConvertFrom-Json
+        if ($selection.schema -cne 'container.ffmpeg-runtime' -or $selection.version -ne 1 -or
+            $selection.runtime -isnot [array] -or $selection.runtime.Count -lt 4) {
+            throw 'Unexpected FFmpeg runtime index schema or inventory.'
+        }
+    } catch {
+        throw 'The configured FFmpeg runtime index is invalid. Reconfigure and rebuild before packaging.'
+    }
+    $ffmpegRuntime = @($selection.runtime)
+    $ffmpegDistribution = Read-ContainerFfmpegRedistribution -Directory $FfmpegRedistributionDirectory -SelectedRuntime $ffmpegRuntime
+} elseif ($FfmpegRedistributionDirectory) {
+    throw '-FfmpegRedistributionDirectory applies to builds with a video decoder or encoder enabled.'
 }
 $portableVulkanLoader = Select-String -LiteralPath $cachePath -Pattern '^CONTAINER_VULKAN_LOADER_AVAILABLE:INTERNAL=ON$' -Quiet
 $vulkanLoaderRootOption = @(Select-String -LiteralPath $cachePath -Pattern '^CONTAINER_VULKAN_LOADER_ROOT:PATH=(.+)$')
@@ -508,6 +541,8 @@ $runtimeStageArguments += @('-P', (Join-Path $PSScriptRoot 'StageWindowsPackageR
 if ($LASTEXITCODE -ne 0) {
     throw 'Cannot stage the complete package runtime dependency closure.'
 }
+$shippedFfmpeg = @(Confirm-ContainerFfmpegRuntime -Directory $stagingDirectory -SelectedRuntime $ffmpegRuntime `
+    -VideoDecoderEnabled $videoFeatures['DECODER'])
 foreach ($directory in @('spv_shaders', 'materials', 'hdr')) {
     Copy-Item -LiteralPath (Join-Path $runtimeDirectory $directory) -Destination $stagingDirectory -Recurse
 }
@@ -563,6 +598,23 @@ See [Run the robotics preview](docs/bim-robotics-preview.md) to capture and veri
 }
 
 $licensesDirectory = (New-Item -ItemType Directory -Path (Join-Path $stagingDirectory 'THIRD_PARTY_LICENSES')).FullName
+$ffmpegEvidenceFiles = @()
+if ($ffmpegDistribution) {
+    $ffmpegDirectory = (New-Item -ItemType Directory -Path (Join-Path $licensesDirectory 'ffmpeg')).FullName
+    $evidence = @(
+        @{ file = 'ffmpeg-redistribution.json'; path = $ffmpegDistribution.DescriptorPath; sha256 = $ffmpegDistribution.DescriptorSha256 }
+        $ffmpegDistribution.Notices
+        $ffmpegDistribution.SourceArchives
+    )
+    $ffmpegEvidenceFiles = @(foreach ($entry in $evidence) {
+        $destination = Join-Path $ffmpegDirectory $entry.file
+        Copy-Item -LiteralPath $entry.path -Destination $destination
+        if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant() -cne $entry.sha256) {
+            throw "FFmpeg redistribution material changed during staging: $($entry.file)"
+        }
+        Get-Item -LiteralPath $destination
+    })
+}
 Copy-Item -LiteralPath (Join-Path $buildTreeDirectory 'third_party_licenses/Zstandard-copyright.txt') -Destination $licensesDirectory
 if ($InnoSetupCompiler) {
     Copy-Item -LiteralPath $innoLicense -Destination (Join-Path $licensesDirectory 'Inno-Setup.txt')
@@ -670,6 +722,7 @@ $hashedRuntimeFiles = @(
     }
     if ($InnoSetupCompiler) { Get-Item -LiteralPath (Join-Path $licensesDirectory 'Inno-Setup.txt') }
     $runtimeDlls
+    $ffmpegEvidenceFiles
     Get-ChildItem -LiteralPath (Join-Path $stagingDirectory 'spv_shaders') -Filter '*.spv' -File
     $ltcAssets
 )
@@ -696,6 +749,14 @@ foreach ($file in ($hashedRuntimeFiles | Sort-Object FullName)) {
     glm = '1.0.3'
     vulkan_memory_allocator = '3.5.0'
     selected_dependencies = $selectedDependencies
+    video_decoder_enabled = $videoFeatures['DECODER']
+    video_encoder_enabled = $videoFeatures['ENCODER']
+    ffmpeg_redistribution = $(if ($ffmpegDistribution) { [ordered]@{
+        provider = $ffmpegDistribution.Provider
+        build = $ffmpegDistribution.Build
+        descriptor = 'THIRD_PARTY_LICENSES/ffmpeg/ffmpeg-redistribution.json'
+        runtime = $shippedFfmpeg
+    } })
     physics_enabled = $physicsEnabled
     physics_engine = $(if ($physicsEnabled) { 'Jolt 5.6.0' } else { 'disabled' })
     robotics_preview = [bool]$IncludeRoboticsPreview

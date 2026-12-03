@@ -10833,7 +10833,6 @@ void GuiManager::drawSceneControls(
   drawIfcSiteMap(workArea);
   drawSurveyRegistration(workArea);
   drawDatasetRecipePanel();
-  drawDatasetCapturePanels();
   drawBimEquipmentPanel();
   drawReviewProjectFileDialog();
   drawReviewProjectRelinkDialog();
@@ -10842,6 +10841,7 @@ void GuiManager::drawSceneControls(
   const auto drawOutputPanels = [&] {
     drawRendererTelemetryWindow(workArea);
     drawAssistantSurfacesPanel();
+    drawDatasetCapturePanels();
   };
   const auto* viewport = ImGui::GetMainViewport();
   const float scale = ImGui::GetStyle().FontScaleDpi;

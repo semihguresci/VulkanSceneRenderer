@@ -9,6 +9,8 @@
 #include "Container/utility/Platform.h"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <charconv>
 #include <cstdlib>
 #include <exception>
@@ -17,6 +19,8 @@
 #include <random>
 #include <sstream>
 #include <system_error>
+#include <unordered_map>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -164,14 +168,17 @@ bool sameDiagnosticPath(const fs::path& first, const fs::path& second) {
 #endif
 }
 
-Json packageBuild(const fs::path& executable) {
+Json packageBuildDocument(const fs::path& executable) {
   const auto path = executable.parent_path() / "build-info.json";
   std::error_code error;
   if (!fs::is_regular_file(fs::symlink_status(path, error)) || error || fs::file_size(path, error) > (1u << 20) || error)
     return nullptr;
   std::ifstream input(path, std::ios::binary);
   if (!input) return nullptr;
-  const auto source = Json::parse(input, nullptr, false);
+  return Json::parse(input, nullptr, false);
+}
+
+Json packageBuild(const Json& source) {
   if (!source.is_object()) return nullptr;
   Json metadata = Json::object();
   for (const auto* key : {"version", "source_commit", "configuration", "platform", "vulkan_api"}) {
@@ -180,6 +187,56 @@ Json packageBuild(const fs::path& executable) {
       metadata[key] = *value;
   }
   return metadata.empty() ? Json(nullptr) : metadata;
+}
+
+std::string shaderPathKey(std::string path) {
+#ifdef _WIN32
+  std::ranges::transform(path, path.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+#endif
+  return path;
+}
+
+Json captureShaderInventory(const Json& shaders, const Json& package) {
+  // The capture worker uses 1x Deferred raster and records its G-buffer through the scene data compute pass.
+  constexpr std::array required{
+      "spv_shaders/depth_prepass.vert.spv", "spv_shaders/depth_prepass.frag.spv",
+      "spv_shaders/gbuffer.vert.spv", "spv_shaders/gbuffer.frag.spv",
+      "spv_shaders/deferred_directional.vert.spv", "spv_shaders/scene_data_capture.comp.spv"};
+  constexpr std::array directionalVariants{
+      "spv_shaders/deferred_directional.frag.spv", "spv_shaders/deferred_directional_no_ddgi.frag.spv"};
+  std::unordered_map<std::string, std::string_view> installed;
+  for (const auto& shader : shaders) {
+    installed.emplace(shaderPathKey(shader.at("path").get<std::string>()),
+                      shader.at("sha256").get_ref<const std::string&>());
+  }
+
+  std::vector<std::string> missing, changed;
+  for (const auto* path : required) {
+    if (!installed.contains(path)) missing.emplace_back(path);
+  }
+  // The renderer selects a lighting variant according to whether the DDGI descriptor layout is active.
+  if (std::ranges::none_of(directionalVariants, [&](const char* path) { return installed.contains(path); }))
+    missing.insert(missing.end(), directionalVariants.begin(), directionalVariants.end());
+
+  std::size_t packagedShaders = 0;
+  const auto manifest = package.find("runtime_sha256");
+  if (manifest != package.end() && manifest->is_object()) {
+    for (const auto& [path, digest] : manifest->items()) {
+      const auto key = shaderPathKey(path);
+      if (!key.starts_with("spv_shaders/") || !key.ends_with(".spv")) continue;
+      ++packagedShaders;
+      const auto found = installed.find(key);
+      if (found == installed.end()) {
+        missing.push_back(key);
+      } else if (!digest.is_string() || found->second != digest.get_ref<const std::string&>()) {
+        changed.push_back(key);
+      }
+    }
+  }
+  std::ranges::sort(missing);
+  missing.erase(std::ranges::unique(missing).begin(), missing.end());
+  return {{"scope", packagedShaders ? "packaged-shader-inventory" : "core-sensor-shaders"},
+          {"missing", std::move(missing)}, {"changed", std::move(changed)}};
 }
 
 template <typename Body>
@@ -225,7 +282,8 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
     const auto executable = runningExecutable();
     const auto hash = util::FingerprintFileContent(executable);
     captureApp["build"] = {{"sha256", hash.digest}, {"byteSize", hash.byteSize}};
-    if (const auto package = packageBuild(executable); !package.is_null()) captureApp["package"] = package;
+    if (const auto package = packageBuild(packageBuildDocument(executable)); !package.is_null())
+      captureApp["package"] = package;
   } catch (const std::exception& error) {
     captureApp["buildError"] = safeDiagnostic(error.what());
   }
@@ -264,10 +322,15 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
     const auto executable = findRenderer(options);
     renderer["status"] = "probe-failed";
     const auto identity = rendererIdentity(executable);
-    const auto shaderCount = identity.at("shaderFiles").size();
+    const auto& shaders = identity.at("shaderFiles");
     renderer["executable"] = identity.at("executable");
-    renderer["compiledShaderCount"] = shaderCount;
-    if (const auto package = packageBuild(executable); !package.is_null()) renderer["package"] = package;
+    renderer["compiledShaderCount"] = shaders.size();
+    const auto packageDocument = packageBuildDocument(executable);
+    if (const auto package = packageBuild(packageDocument); !package.is_null()) renderer["package"] = package;
+    const auto inventory = captureShaderInventory(shaders, packageDocument);
+    const bool missingShaders = !inventory.at("missing").empty();
+    const bool changedShaders = !inventory.at("changed").empty();
+    renderer["shaderInventory"] = inventory;
     const StagingDirectory staging(fs::canonical(fs::temp_directory_path()));
     const auto probe = probeDatasetRuntime(executable, staging.path());
     renderer["build"] = probe.at("build");
@@ -276,9 +339,11 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
     if (!probe.at("ok").get<bool>()) {
       renderer["status"] = probe.at("error").value("stage", "") == "vulkan-device" ? "unsupported-device" : "probe-failed";
       renderer["error"] = probe.at("error");
-    } else if (shaderCount == 0) {
-      renderer.update({{"status", "missing-shaders"}, {"error", {{"message", "No compiled shader files beside the renderer."},
-                            {"action", "Restore the spv_shaders directory from the matching dataset package."}}}});
+    } else if (missingShaders || changedShaders) {
+      renderer.update({{"status", missingShaders ? "missing-shaders" : "invalid-shaders"},
+          {"error", {{"stage", "compiled-shaders"},
+                     {"message", "Compiled capture shaders are missing or differ from the package inventory. See shaderInventory."},
+                     {"action", "Restore the spv_shaders directory from the matching dataset package."}}}});
     } else {
       renderer["status"] = "ready";
     }

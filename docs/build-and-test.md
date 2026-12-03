@@ -235,6 +235,75 @@ Python 3.10 or newer runs the exporter and test harness. The
 [Windows package quick start](windows-package-quick-start.md) covers
 prerequisites, installation, upgrades, uninstallation, and dataset capture.
 
+### Package optional FFmpeg video support
+
+Video support is opt-in. Set `CONTAINER_FFMPEG_ROOT` to the shared Windows
+SDK and enable `ENABLE_VIDEO_DECODER`, `ENABLE_VIDEO_ENCODER`, or both. Rebuild the
+Release executables. CMake records the selected DLL basenames and SHA-256
+hashes in `third_party_licenses/ffmpeg-runtime.json` within the build tree.
+
+For a media-enabled release, place `ffmpeg-redistribution.json`, the
+provider notices, and corresponding-source archives in one directory and
+pass it to `package_windows.ps1 -FfmpegRedistributionDirectory`. The
+UTF-8 descriptor (up to 1 MiB) has schema `container.ffmpeg-redistribution`,
+integer version `1`, and nonblank `provider` and `build` strings identifying
+the distribution and exact build. Its `runtime`, `notices`, and
+`sourceArchives` arrays each contain one or more objects with `file`
+and a 64-digit hexadecimal `sha256`. Copy the configured index's entire
+`runtime` array.
+Optional `sourceUrl` is a credential-free absolute HTTP or HTTPS URL.
+Use only the fields listed here.
+
+Use nonempty regular notice and source files directly beside the
+descriptor. Keep the bundle path free of junctions and symlinks. Each
+Windows-safe basename must be unique regardless of case, start with an
+ASCII letter or digit, and contain at most 128 ASCII letters, digits,
+dots, underscores, plus signs, or hyphens. Replace the filenames in the
+example with the publisher's files for your build.
+
+```powershell
+cmake --preset windows-release "-DVCPKG_TARGET_TRIPLET=x64-windows" `
+  -DENABLE_VIDEO_DECODER=ON -DENABLE_VIDEO_ENCODER=ON "-DCONTAINER_FFMPEG_ROOT=C:/SDKs/ffmpeg-shared"
+cmake --build $package.BuildDirectory --config Release --target VulkanSceneRenderer ContainerCapture
+
+$bundle = (Resolve-Path 'C:/releases/ffmpeg-provider').Path
+$index = Get-Content -Raw (Join-Path $package.BuildDirectory 'third_party_licenses/ffmpeg-runtime.json') | ConvertFrom-Json
+$notices = @('FFmpeg-LICENSE.txt', 'provider-notices.txt')
+$sources = @('ffmpeg-provider-corresponding-source.zip')
+$hashFiles = {
+  param([string[]]$names)
+  foreach ($name in $names) {
+    [ordered]@{
+      file = $name
+      sha256 = (Get-FileHash -LiteralPath (Join-Path $bundle $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+  }
+}
+[ordered]@{
+  schema = 'container.ffmpeg-redistribution'
+  version = 1
+  provider = '<distribution and release>'
+  build = '<exact build and configuration>'
+  runtime = $index.runtime
+  notices = @(& $hashFiles $notices)
+  sourceArchives = @(& $hashFiles $sources)
+} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $bundle 'ffmpeg-redistribution.json') -Encoding UTF8
+
+$package.Version = '0.1.0-media-preview.1'
+$package.OutputDirectory = 'out/packages/0.1.0-media-preview.1'
+$package['FfmpegRedistributionDirectory'] = $bundle
+.\cmake\package_windows.ps1 @package -InnoSetupCompiler $iscc
+```
+
+Packaging checks the descriptor against the CMake selection and verifies
+the staged DLLs and evidence files by hash. Both ZIP and installer include
+the descriptor, notices, and corresponding sources under
+`THIRD_PARTY_LICENSES/ffmpeg/`. The packaging checks establish file
+identity. The publisher reviews whether the supplied material corresponds
+to the binaries and satisfies the distribution's terms. Omit the
+redistribution parameter for a media-disabled build.
+[FFmpeg package notices](third-party-notices.md#optional-ffmpeg-video)
+
 ### Package verification
 
 Run the development-host check against a Release runtime with its staged
@@ -251,11 +320,15 @@ For release verification, use a clean Windows x64 GPU machine with the
 runtime prerequisites and Python already installed. Transfer the package,
 checksum, and repository checkout containing the smoke harness and its
 helper modules before disconnecting. Run the harness from that checkout.
-The archive mode verifies the payload hashes, relocates the extracted
-runtime, and runs diagnostics, capture, sample reopen, and annotation
-export from a separate working directory. It records the device,
-diagnostics, EXR probes, annotation checks, and unwritable-output result in
-`results.json`.
+The archive mode verifies the payload hashes and runs from a separate
+working directory after relocating the extracted runtime. It compares
+capture source fingerprints and committed sample hashes, checks EXR and
+annotation read-back, and starts the packaged editor with
+`--review-dataset` and `--review-annotations` to reopen the sample
+and its export. `results.json` records the device, review checks, and
+diagnostic results for a missing Vulkan ICD and unwritable output.
+To also test an installed ICD for an incompatible adapter, supply
+`--unsupported-icd PATH`.
 
 ```powershell
 python -B tests/validation/windows_dataset_package_smoke.py `
@@ -285,8 +358,10 @@ python -B tests/validation/windows_dataset_package_smoke.py `
 
 The harness requires a fresh scratch install and refuses an existing test
 registration. It captures into a separate user project before upgrading
-and checks that its files survive upgrade and uninstall. Use the clean
-machine's results for the offline release check. Also exercise the
+and checks that its files survive upgrade and uninstall. The upgraded
+CLI and installed editor reopen that same user sample and annotation
+export. Clean, offline Windows GPU-machine qualification remains pending.
+Use that machine's results for the offline release check. Also exercise the
 standard deferred renderer and `--render-technique forward-raster --msaa 4`
 before publishing. Verify Vulkan errors with `--validation` on the
 development machine. Publish the artifacts and checksums from the source

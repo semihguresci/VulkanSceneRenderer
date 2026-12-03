@@ -498,6 +498,8 @@ void printCommandLineHelp() {
   --sensor-camera FILE          Capture a calibrated BIM or glTF camera dataset from a JSON spec
   --sensor-headless             Run sensor capture or glTF label export without a window or swapchain
   --dataset-diagnostics FILE    Probe headless dataset capture support and write a new JSON report
+  --review-dataset DIRECTORY    Open a recorded sensor dataset in Dataset Review
+  --review-annotations DIRECTORY Load a matching annotation export with --review-dataset
   --export-video FILE           Export a timestamped video from a JSON job without opening the editor
   --record-camera-session JOB SECONDS DIRECTORY
                                Record configured camera tracks into a new local session
@@ -1008,6 +1010,13 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     const std::string_view arg = argv[i] ? std::string_view(argv[i]) : "";
     if (arg == "--review-project") {
       config.reviewProjectPath = std::string(requireValue(argc, argv, i, arg));
+      continue;
+    }
+    if (arg == "--review-dataset" || arg == "--review-annotations") {
+      auto directory = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
+      if (directory.empty()) throw std::invalid_argument(std::string(arg) + " requires a directory");
+      auto& target = arg == "--review-dataset" ? config.reviewDatasetDirectory : config.reviewAnnotationsDirectory;
+      target = std::filesystem::absolute(directory).lexically_normal();
       continue;
     }
     if (arg == "--save-review-project") {
@@ -2075,6 +2084,10 @@ static int runApplication(int argc, char** argv) {
       throw std::invalid_argument("Use --inspect-camera-session to inspect camera sessions without the editor UI.");
     if (!config.a2uiReplayPath.empty() && !config.enableGui)
       throw std::invalid_argument("--a2ui-replay requires the editor UI");
+    if (!config.reviewAnnotationsDirectory.empty() && config.reviewDatasetDirectory.empty())
+      throw std::invalid_argument("--review-annotations requires --review-dataset");
+    if (!config.reviewDatasetDirectory.empty() && !config.enableGui)
+      throw std::invalid_argument("--review-dataset requires the editor UI");
     if (!config.editorLayoutPath.empty() && !config.enableGui)
       throw std::invalid_argument("--editor-layout requires the editor UI.");
     if (!skyPresetOutput.empty()) {
