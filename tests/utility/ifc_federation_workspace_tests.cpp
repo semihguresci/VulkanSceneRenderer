@@ -556,6 +556,49 @@ TEST_F(IfcFederationWorkspaceTests, ReopensVersionNineGaussianTilesAfterWorkspac
   EXPECT_FALSE(fs::exists(moved / "models" / "not-downloaded.spz"));
 }
 
+TEST_F(IfcFederationWorkspaceTests, ReopensSavedCaptureViewAfterRelocation) {
+  auto captured = workspace();
+  const SiteFrame frame{.horizontalReference = "EPSG:2169", .verticalReference = "EPSG:9895",
+                        .originMetres = {64131, 63317, 300}};
+  const auto path = current_ / "models" / "entrance.ply";
+  writeFileAtomically(path, "capture revision witness");
+  SiteLayer layer{.key = "entrance", .name = "Entrance scan", .kind = SiteLayerKind::NeuralCapture,
+      .path = path, .fingerprint = FingerprintFileContent(path),
+      .horizontalReference = frame.horizontalReference, .verticalReference = frame.verticalReference,
+      .neuralCapture = SiteNeuralCapture{.sourceUnits = "metres",
+          .surveyTransform = SiteNeuralCaptureSurveyTransform{frame.originMetres, kIdentity},
+          .provenance = {.captureId = "entrance-scan", .method = "photogrammetry"},
+          .cameras = {{.id = "entrance-west", .sourceFromCamera = kIdentity,
+                       .width = 640, .height = 480, .fx = 500, .fy = 500, .cx = 320, .cy = 240}}}};
+  RebuildSiteNeuralCaptureLayer(frame, layer);
+  captured.site = SiteWorkspace{.frame = frame, .layers = {layer}};
+  captured.captureView = IfcFederationCaptureView{layer.key, "entrance-west"};
+  SaveIfcFederationWorkspace(manifest_, captured);
+  EXPECT_NE(ReadText(manifest_).find("\"version\":11"), std::string::npos);
+
+  auto invalid = captured;
+  invalid.captureView->cameraId = "removed-camera";
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
+  invalid = captured;
+  invalid.site->layers.front().neuralCapture->visible = false;
+  EXPECT_THROW(SaveIfcFederationWorkspace(manifest_, invalid), std::invalid_argument);
+
+  const auto moved = fixture_ / "moved-capture-view";
+  fs::rename(current_, moved);
+  const auto reopenedPath = moved / "review" / manifest_.filename();
+  auto reopened = LoadIfcFederationWorkspace(reopenedPath);
+  EXPECT_EQ(reopened.captureView, captured.captureView);
+  ASSERT_TRUE(reopened.site && reopened.site->layers.size() == 1);
+  EXPECT_EQ(reopened.site->layers.front().path, moved / "models" / path.filename());
+  EXPECT_EQ(reopened.site->layers.front().neuralCapture, layer.neuralCapture);
+  EXPECT_EQ(reopened.site->layers.front().projectFromSource, layer.projectFromSource);
+
+  reopened.captureView.reset();
+  SaveIfcFederationWorkspace(reopenedPath, reopened);
+  EXPECT_NE(ReadText(reopenedPath).find("\"version\":7"), std::string::npos);
+  EXPECT_EQ(LoadIfcFederationWorkspace(reopenedPath), reopened);
+}
+
 TEST_F(IfcFederationWorkspaceTests, ReopensTerrainCropWithIndependentElevationUnits) {
   auto captured = workspace();
   const auto rasterFile = current_ / "models" / "ground.tif";
