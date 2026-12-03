@@ -2141,10 +2141,7 @@ void RendererFrontend::initialize() {
         subs_.rayShadowManager->inlineQueriesSupported(),
         subs_.rayShadowManager->inlineQueriesSupported()
             ? "Supported"
-            : (svc_.ctx.deviceWrapper->rayQueriesEnabled()
-                   ? std::string(svc_.ctx.deviceWrapper->rayQuerySupport()
-                                     .unavailableReason())
-                   : "Disabled or unavailable; raster fallback"));
+            : std::string(svc_.ctx.deviceWrapper->rayQueryUnavailableReason()));
     subs_.guiManager->setGBufferViewMode(configuredDisplayMode(svc_.config));
     subs_.guiManager->setUpscaling(svc_.config.upscaling);
     subs_.guiManager->setDisplayGrade(svc_.config.displayGrade);

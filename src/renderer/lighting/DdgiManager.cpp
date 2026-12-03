@@ -1,6 +1,7 @@
 #include "Container/renderer/lighting/DdgiManager.h"
 #include "Container/renderer/pipeline/RayEffectPipelines.h"
 #include "Container/renderer/lighting/DdgiAsyncHistory.h"
+#include "Container/renderer/lighting/DdgiDeviceSupport.h"
 #include "Container/renderer/lighting/DdgiVolumeScroll.h"
 #include "Container/renderer/lighting/DdgiVolumeSet.h"
 #include "Container/renderer/core/FrameRecorder.h"
@@ -9,7 +10,6 @@
 #include "Container/renderer/raytracing/RayShadowManager.h"
 #include "Container/utility/FileLoader.h"
 #include "Container/utility/VulkanDevice.h"
-#include "Container/utility/MaterialSamplerKey.h"
 #include "Container/utility/VulkanMemoryManager.h"
 #include <array>
 #include <algorithm>
@@ -175,6 +175,7 @@ struct DdgiManager::Impl {
   uint32_t history = 0, cursor = 0;
   uint32_t contentEpoch = 0, refreshRemaining = 0;
   uint64_t revision = 0, frame = 0, resets = 0;
+  std::string capabilityFailure;
   std::string status{"DDGI disabled"};
   DdgiUpdateBatch batch{};
   vk::raii::DescriptorSetLayout layout{nullptr}, computeSetLayout{nullptr},
@@ -257,49 +258,19 @@ struct DdgiManager::Impl {
         volumes(s) {
     validateDdgiSettings(settings);
     vkGetPhysicalDeviceProperties(device->physicalDevice(), &properties);
-    const auto &limits = properties.limits;
-    // Aggregate resources exclude separate samplers and acceleration structures
-    // but include fragment color attachments. The largest read layout is
-    // scene/light/OIT/frame-lighting/DDGI: sampled images + UBOs + SSBOs +
-    // OIT storage image + one color attachment. Clustered/forward-ray use 4134.
-    constexpr uint32_t readStageResources = 4115 + 9 + 9 + 1 + 1;
-    // Trace uses scene/light/surface/compute: sampled images + UBOs + SSBOs +
-    // storage images. The update-only layout needs fewer resources.
-    constexpr uint32_t traceStageResources = 4099 + 5 + 13 + 2;
-    const auto materialSamplerCapacity = container::material::MaterialSamplerDescriptorCapacity(
-        limits.maxPerStageDescriptorSamplers, limits.maxDescriptorSetSamplers);
-    const auto readSamplers = materialSamplerCapacity + container::material::kReservedMaterialPipelineSamplers;
-    readSupported = limits.maxBoundDescriptorSets >= 5 &&
-                    limits.maxPerStageResources >= readStageResources &&
-                    limits.maxPerStageDescriptorStorageBuffers >= 10 &&
-                    limits.maxDescriptorSetStorageBuffers >= 10 &&
-                    materialSamplerCapacity > 0 &&
-                    limits.maxPerStageDescriptorSamplers >= readSamplers &&
-                    limits.maxDescriptorSetSamplers >= readSamplers &&
-                    limits.maxPerStageDescriptorSampledImages >= 4115 &&
-                    limits.maxDescriptorSetSampledImages >= 4115;
-    support = device->rayQueriesEnabled() && rayScene.supported() &&
-              readSupported &&
-              limits.maxPerStageResources >= traceStageResources &&
-              properties.limits.maxPerStageDescriptorStorageBuffers >= 13 &&
-              properties.limits.maxDescriptorSetStorageBuffers >= 13 &&
-              properties.limits.maxPerStageDescriptorUniformBuffers >= 5 &&
-              properties.limits.maxDescriptorSetUniformBuffers >= 6 &&
-              device->enabledFeatures().shaderStorageImageExtendedFormats;
-    for (auto f : {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32G32_SFLOAT}) {
+    const auto atlasFeatures = [&](VkFormat format) {
       VkFormatProperties fp{};
-      vkGetPhysicalDeviceFormatProperties(device->physicalDevice(), f, &fp);
-      constexpr auto required =
-          VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
-          VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-          VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
-          VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-          VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-      support &= (fp.optimalTilingFeatures & required) == required;
-    }
+      vkGetPhysicalDeviceFormatProperties(device->physicalDevice(), format, &fp);
+      return fp.optimalTilingFeatures;
+    };
+    const auto capabilities = evaluateDdgiDeviceSupport(
+        properties.limits, device->rayQueryUnavailableReason(), rayScene.supported(),
+        device->enabledFeatures().shaderStorageImageExtendedFormats == VK_TRUE,
+        atlasFeatures(VK_FORMAT_R16G16B16A16_SFLOAT), atlasFeatures(VK_FORMAT_R32G32_SFLOAT));
+    readSupported = capabilities.readSupported;
+    support = capabilities.failure.empty();
     if (!support)
-      status = "DDGI unavailable: ray queries, descriptor limits or atlas "
-               "formats unsupported";
+      capabilityFailure = "DDGI unavailable: " + capabilities.failure;
   }
   uint64_t allocated() const {
     uint64_t bytes = 0;
@@ -477,7 +448,10 @@ uint32_t DdgiManager::lastScrollPreservedProbes() const {
   return impl_->lastScrollPreserved;
 }
 const DdgiSettings &DdgiManager::settings() const { return impl_->settings; }
-const std::string &DdgiManager::status() const { return impl_->status; }
+const std::string &DdgiManager::status() const {
+  const auto &p = *impl_;
+  return p.settings.enabled && !p.support ? p.capabilityFailure : p.status;
+}
 
 DdgiManager::PreparedSceneHistoryReset::PreparedSceneHistoryReset(
     PreparedSceneHistoryReset&& other) noexcept {
@@ -524,8 +498,8 @@ DdgiManager::PreparedSceneHistoryReset DdgiManager::prepareSceneHistoryReset() c
   reset.enabled_ = p.settings.enabled;
   reset.scheduler_.reset(uint32_t(reset.probeCount_));
   reset.fresh_.assign(reset.probeCount_, false);
-  reset.status_ = p.settings.enabled ? "DDGI waiting: scene history reset"
-                                    : "DDGI disabled";
+  reset.status_ = p.settings.enabled && p.ready ? "DDGI waiting: scene history reset"
+                                               : status();
   return reset;
 }
 

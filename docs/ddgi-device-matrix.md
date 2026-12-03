@@ -72,8 +72,11 @@ and capture adapter matches. Keep the other files alongside it.
   output and fresh GoogleTest XML where applicable.
 - `correctness/` retains renderer logs, captures, telemetry, actual queue
   routes, and the reasons for unsupported paths. Capability fallback requires
-  a raster capture with a reported reason and zero DDGI work. The fallback
-  uses a flat sky, and every sampled runtime PNG must show spatial contrast
+  a raster capture with a device-specific reason and zero DDGI work. The
+  `--no-ray-query` case reports that ray queries were disabled by configuration.
+  Descriptor failures name the Vulkan limit and show its reported and required
+  values. The raster read layouts require 4,143 resources per fragment stage.
+  The fallback uses a flat sky, and every sampled runtime PNG must show spatial contrast
   within a color channel.
 - Validated launches use private Khronos layer settings and discard inherited
   validation overrides. The startup, GPU contract, and native correctness
@@ -103,3 +106,18 @@ Missing artifacts, wrong adapters, wrong validation modes, and execution errors
 fail the selected phase. A device absent from the run has no result. Published
 renderer validation on the RTX 2080 SUPER does not establish results for AMD,
 Intel, or newer NVIDIA devices. [Cross-device tracking issue](https://github.com/semihguresci/VulkanSceneRenderer/issues/80)
+
+## Simulated descriptor boundary
+
+On a DDGI-capable device, use the Khronos Profiles layer to limit
+`maxPerStageResources` to 4,142 and then 4,143. The paired run verifies raster
+fallback and active DDGI in both raster techniques under synchronization
+validation. It records the limits reported by `vulkaninfo`, renderer logs,
+captures, and telemetry. This is separate from the native device matrix.
+
+```powershell
+python -B tests/validation/ddgi_descriptor_runtime_regression.py `
+    --renderer out/build/windows-release/VulkanSceneRenderer.exe `
+    --revision (git rev-parse HEAD) --output out/ddgi-descriptor-boundary `
+    --validation-layer "$env:VULKAN_SDK/Bin" --profiles-layer "$env:VULKAN_SDK/Bin"
+```
