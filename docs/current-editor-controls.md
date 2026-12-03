@@ -872,7 +872,8 @@ and opacity without scene exposure or tone mapping.
 
 **Storey filter** limits both elevation modes and SVG drawing export to the
 selected storey. **Show storey only** and **Plan slice preset** apply that same
-filter. Choose **All storeys** to restore the full plan.
+filter. If the floor-plan controls report no linework for the current
+selection, switch elevations or choose **All storeys** to check the full plan.
 
 Enable **BIM → Service route overlay** to review authored pipe, cable, and cable
 carrier routes. **Modeled heights** keeps every route point at its imported

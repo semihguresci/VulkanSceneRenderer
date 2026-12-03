@@ -9,7 +9,7 @@ The audit used Windows 11, the MSVC Release renderer at `6463e46d0fa42654a9cb632
 | Model | Role and identity |
 | --- | --- |
 | Tekla House IFCX | Live BIM review and fixed-camera captures. buildingSMART fixture at `1a63082ada967c683cfacee2005f8f749c8e1b79`, SHA-256 `c5a42d143554ac3505bc6f55ee2e4962cb257eeaca0a0f9c49958b4ba823c401`. |
-| Tekla House STEP IFC | Model replacement control from the same buildingSMART revision, SHA-256 `1e0e087b7b5a9a8aaccb2896ad9317c5a1cf1a86da30236b04a3ead8d9eac71`. |
+| Tekla House STEP IFC | Model replacement control from the same buildingSMART revision, SHA-256 `1e0e087b7b5a9a8aaaccb2896ad9317c5a1cf1a86da30236b04a3ead8d9eac71`. |
 | `render-setup.gltf` | Generated editable scene with three panels, two named authored cameras, and two named material variants. Its unlit materials make it suitable for camera and appearance preset tests. |
 | `models/validation/taa_scene.gltf` | Editable lit glTF material control with opaque, alpha-mask, alpha-blend, and emissive surfaces. `Glass front` and `Glass back` are the names of alpha-blend surfaces in this fixture. |
 
@@ -100,6 +100,40 @@ The bright magenta lines in the Tekla pictures are the source-elevation floor-pl
 **Device fallback is verified for the forced inline case.** Requesting `path-tracing --no-ray-query` logged that inline ray queries were unavailable, activated Deferred raster, and produced a raster viewport receipt without reference metadata. Native Vulkan ray tracing was available on the RTX 2080 SUPER. Its first pipeline compile took 157.5 seconds on this host. The two reference engines reported zero unsupported and rejected samples in the audited scenes. The run does not cover fallback behavior on another vendor's driver or on a device that lacks the native ray tracing pipeline. [Cross-vendor qualification #80](https://github.com/semihguresci/VulkanSceneRenderer/issues/80)
 
 The capture matrix completed 17 validated executions and 41 captures. Telemetry confirmed identical unjittered camera matrices within each scene and the pinned revision for every capture. Synchronization validation reported zero errors. Each linked PNG has its matching `.png.capture.json` alongside it. [Capture evidence](images/workflow-audit/evidence.json)
+
+### Lit floor-plan parity on native IFC and IFCX
+
+The [native Tekla replay](../tests/validation/bim_native_floor_plan_raster_regression.py)
+holds the camera fixed across live Deferred and Forward switches in Lit.
+It checks the default dark 1 px projected plan at 85% opacity and a separate
+source-elevation plan with depth testing enabled. Each overlay is measured
+against its own engine's disabled frame. The test verifies the loaded file,
+selected rendering technique, retained settings, and submitted draw pipeline.
+
+| Tekla House format | Default projected line pixels in each engine | Depth-tested source line pixels in each engine |
+| --- | ---: | ---: |
+| STEP IFC | 34,350 | 23,132 |
+| IFCX | 13,431 | 11,485 |
+
+The projected masks matched pixel for pixel across both raster engines and
+after toggling the Forward overlay off and on. These measurements used the
+RTX 2080 SUPER, 640 × 480, 1× MSAA, TAA off, and Vulkan synchronization
+validation. The original reported session still needs its build, model, and
+overlay settings to reproduce it. [Forward BIM report #226](https://github.com/semihguresci/VulkanSceneRenderer/issues/226)
+
+Set `$tekla` to the directory containing the two pinned models above. Run the
+command with Python, NumPy, Pillow, and the Khronos Vulkan validation layer.
+
+```powershell
+$env:CONTAINER_RUN_GPU_BIM_FLOOR_PLAN = '1'
+python -B tests/validation/bim_native_floor_plan_raster_regression.py `
+  --renderer out/build/windows-release/VulkanSceneRenderer.exe `
+  --models $tekla --output out/tekla-floor-plan-replay
+```
+
+The replay writes matching viewport PNGs, capture sidecars, and `results.json`
+under a new run directory. The report records both model hashes and the exact
+renderer build.
 
 ## Proposed follow-ups
 
