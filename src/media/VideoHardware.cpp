@@ -4,6 +4,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <nlohmann/json.hpp>
@@ -14,7 +15,6 @@
 #include <algorithm>
 #include <array>
 #include <format>
-#include <optional>
 #include <span>
 
 extern "C" {
@@ -41,11 +41,12 @@ std::string readEnvironment(const char* name) {
 #endif
 }
 
-bool validDevice(std::string_view input) {
-  if (input.empty()) return true;
+std::optional<uint32_t> deviceOrdinal(std::string_view input) {
+  if (input.empty()) return 0;
   uint32_t ordinal{};
   const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), ordinal);
-  return error == std::errc{} && end == input.data() + input.size() && ordinal <= 255;
+  if (error != std::errc{} || end != input.data() + input.size() || ordinal > 255) return std::nullopt;
+  return ordinal;
 }
 
 } // namespace
@@ -65,7 +66,7 @@ VideoHardwareOptions configuredVideoHardware(VideoHardwareDirection direction) {
   }
   if (options.backend != VideoHardwareBackend::Software) {
     options.device = readEnvironment(deviceKey);
-    if (!validDevice(options.device)) {
+    if (!deviceOrdinal(options.device)) {
       options = {};
       options.configurationError = std::string(deviceKey) + " requires a device ordinal from 0 to 255.";
     }
@@ -118,6 +119,32 @@ std::optional<StdVideoH264ProfileIdc> h264Profile(int profile) {
   }
 }
 
+std::string videoExtensionProblem(const AVVulkanDeviceContext& context, bool encode) {
+  const auto enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+      context.get_proc_addr(context.inst, "vkEnumerateDeviceExtensionProperties"));
+  if (!enumerate) return "The selected Vulkan device does not expose extension queries.";
+  uint32_t count{};
+  if (const auto result = enumerate(context.phys_dev, nullptr, &count, nullptr); result != VK_SUCCESS)
+    return std::format("Could not count Vulkan device extensions (VkResult {}).", static_cast<int>(result));
+  if (count > 4096) return "The Vulkan device extension list exceeds the supported limit.";
+  std::vector<VkExtensionProperties> extensions(count);
+  if (count) {
+    const auto result = enumerate(context.phys_dev, nullptr, &count, extensions.data());
+    if (result != VK_SUCCESS)
+      return std::format("Could not enumerate Vulkan device extensions (VkResult {}).", static_cast<int>(result));
+  }
+  const auto required = std::array{VK_KHR_VIDEO_QUEUE_EXTENSION_NAME,
+      encode ? VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME : VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
+      encode ? VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME : VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME};
+  for (const std::string_view name : required) {
+    if (std::ranges::none_of(std::span(extensions).first(count),
+          [name](const auto& extension) { return name == extension.extensionName; })) {
+      return std::format("Missing Vulkan device extension {}.", name);
+    }
+  }
+  return {};
+}
+
 bool hasVideoQueue(const AVVulkanDeviceContext& context, VkVideoCodecOperationFlagBitsKHR codec,
                    VkQueueFlagBits requiredQueue) {
 #if LIBAVUTIL_VERSION_MAJOR >= 60
@@ -158,15 +185,20 @@ std::vector<VideoHardwareBackend> hardwareCandidates(const VideoHardwareOptions&
 HardwareDevice openHardwareDevice(VideoHardwareBackend backend, const VideoHardwareOptions& options) {
   if (backend != VideoHardwareBackend::Vulkan && backend != VideoHardwareBackend::Cuda)
     return {.reason = "Select a Vulkan or CUDA media device."};
-  if (!validDevice(options.device)) return {.reason = "The media device ordinal is invalid."};
+  const auto ordinal = deviceOrdinal(options.device);
+  if (!ordinal)
+    return {.reason = describeHardwareVideoFailure(backend, {}, "The media device ordinal is invalid.")};
   const auto type = backend == VideoHardwareBackend::Vulkan ? AV_HWDEVICE_TYPE_VULKAN : AV_HWDEVICE_TYPE_CUDA;
-  const auto* ordinal = options.device.empty() ? nullptr : options.device.c_str();
+  // FFmpeg uses an auto-detected integer base for CUDA device strings. Pass
+  // decimal text to both backends so leading zeros cannot select another GPU.
+  const auto decimal = std::to_string(*ordinal);
   AVBufferRef* reference{};
-  const int result = av_hwdevice_ctx_create(&reference, type, ordinal, nullptr, 0);
+  const int result = av_hwdevice_ctx_create(&reference, type, options.device.empty() ? nullptr : decimal.c_str(), nullptr, 0);
   HardwareDevice device{.reference = AvBufferRefPtr(reference)};
+  const auto fallbackName = std::format("{} device {}", videoHardwareBackendName(backend), decimal);
   if (result < 0 || !device.reference) {
     device.reference.reset();
-    device.reason = std::format("{} device could not open ({})", videoHardwareBackendName(backend), ffmpegError(result));
+    device.reason = describeHardwareVideoFailure(backend, fallbackName, "Could not open the media device.", result);
     return device;
   }
   if (backend == VideoHardwareBackend::Vulkan) {
@@ -182,9 +214,22 @@ HardwareDevice openHardwareDevice(VideoHardwareBackend backend, const VideoHardw
     }
   }
   if (device.name.empty()) {
-    device.name = std::format("{} device {}", videoHardwareBackendName(backend), options.device.empty() ? "0" : options.device);
+    device.name = fallbackName;
   }
   return device;
+}
+
+std::string describeHardwareVideoFailure(VideoHardwareBackend backend, std::string_view device,
+                                          std::string_view operation, int ffmpegResult) {
+  const auto name = videoHardwareBackendName(backend);
+  std::string label(name);
+  if (!device.empty()) {
+    if (device.starts_with(name)) label = device;
+    else label += std::format(" on {}", device);
+  }
+  auto message = std::format("{}. {}", label, operation);
+  if (ffmpegResult < 0) message += std::format(" FFmpeg {} ({}).", ffmpegResult, ffmpegError(ffmpegResult));
+  return message;
 }
 
 std::string checkHardwareVideoProfile(const HardwareDevice& device, VideoHardwareDirection direction,
@@ -204,6 +249,8 @@ std::string checkHardwareVideoProfile(const HardwareDevice& device, VideoHardwar
   }
 
   const bool encode = direction == VideoHardwareDirection::Encode;
+  if (auto problem = videoExtensionProblem(*vulkan, encode); !problem.empty())
+    return problem;
   const auto operation = encode ? VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR : VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
   if (!hasVideoQueue(*vulkan, operation, encode ? VK_QUEUE_VIDEO_ENCODE_BIT_KHR : VK_QUEUE_VIDEO_DECODE_BIT_KHR))
     return encode ? "The selected Vulkan device has no H.264 encode queue." : "The selected Vulkan device has no H.264 decode queue.";

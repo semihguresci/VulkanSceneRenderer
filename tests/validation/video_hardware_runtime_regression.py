@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import mkdtemp
 import time
@@ -32,6 +33,10 @@ BASE = {"numerator": 1, "denominator": 60_000}
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HARDWARE_KEYS = ("CONTAINER_VIDEO_DECODE", "CONTAINER_VIDEO_ENCODE",
                  "CONTAINER_VIDEO_DECODE_DEVICE", "CONTAINER_VIDEO_ENCODE_DEVICE")
+MISSING_VULKAN_ENCODE_QUEUE = "The selected Vulkan device has no H.264 encode queue."
+VULKAN_H264_DECODE_EXTENSIONS = {"VK_KHR_video_decode_queue", "VK_KHR_video_decode_h264"}
+VULKAN_H264_ENCODE_EXTENSIONS = {"VK_KHR_video_encode_queue", "VK_KHR_video_encode_h264"}
+MASKED_VULKAN_EXTENSIONS = VULKAN_H264_ENCODE_EXTENSIONS | {"VK_KHR_video_encode_h265", "VK_KHR_video_encode_av1"}
 
 
 @dataclass(frozen=True)
@@ -75,7 +80,7 @@ def visible_frames(ffmpeg, path, count, tolerance=24):
     return ids, colors
 
 
-def make_tracks(args, work):
+def make_tracks(args, work, *, include_unsupported=True):
     options = ["-nostdin", "-hide_banner", "-v", "error", "-y"]
     tracks = []
     width, height = WIDTH * SCALE, HEIGHT * SCALE
@@ -113,6 +118,8 @@ def make_tracks(args, work):
             for index in range(args.frames)
         ]})
         tracks.append(Track(number, clip.name, clip, queue, rate, first_id, args.frames, pts))
+    if not include_unsupported:
+        return tracks, None
     file444 = work / "unsupported-high444.mp4"
     command([args.x264, *options, "-i", tracks[0].clip, "-an", "-c:v", "libx264", "-threads", "1", "-crf", "10",
              "-pix_fmt", "yuv444p", "-profile:v", "high444", "-colorspace", "bt709", "-color_range", "tv", file444])
@@ -153,10 +160,18 @@ def make_cropped_track(args, work):
     return Track(1, cropped.name, cropped, path / "unused-queue.json", rate, first, count, pts)
 
 
-def hardware_settings(decode, encode, *, vk_icd=None):
+def hardware_settings(decode, encode, *, vk_icd=None, shared_device=None):
     settings = {name: value for name, value in os.environ.items() if name not in HARDWARE_KEYS}
     settings.update({"CONTAINER_VIDEO_DECODE": decode, "CONTAINER_VIDEO_ENCODE": encode,
                      "VK_LOADER_LAYERS_DISABLE": "~implicit~"})
+    if shared_device is not None:
+        for key in ("VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE", "VK_LOADER_LAYERS_ALLOW", "VK_LAYER_SETTINGS_PATH",
+                    "VK_ADD_LAYER_PATH", "VK_LAYER_PATH"):
+            settings.pop(key, None)
+        settings["CONTAINER_VIDEO_DECODE_DEVICE"] = settings["CONTAINER_VIDEO_ENCODE_DEVICE"] = str(shared_device)
+    if shared_device is not None or vk_icd:
+        for key in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE"):
+            settings.pop(key, None)
     if vk_icd:
         settings["VK_DRIVER_FILES"] = str(vk_icd)
     return settings
@@ -415,10 +430,12 @@ def compare_exports(software, hardware):
 
 
 def run_api_probe(args, work, label, tracks, *, decode, encode, expected_decode, expected_encode,
-                  unsupported=None, no_video_icd=None, encode_device=None):
+                  unsupported=None, no_video_icd=None, encode_device=None, shared_device=None, profiles_settings=None):
     folder = work / label
     folder.mkdir()
-    env = hardware_settings(decode, encode, vk_icd=no_video_icd)
+    env = hardware_settings(decode, encode, vk_icd=no_video_icd, shared_device=shared_device)
+    if profiles_settings:
+        env.update(profiles_settings)
     if encode_device is not None:
         env["CONTAINER_VIDEO_ENCODE_DEVICE"] = str(encode_device)
     output = folder / "api-output.json"
@@ -443,11 +460,13 @@ def run_api_probe(args, work, label, tracks, *, decode, encode, expected_decode,
             stop_owned(process)
     data = json.loads(output.read_bytes())
     frames_written = 0
+    independent_outputs = []
     for index, (track, trial) in enumerate(zip(tracks, data["tracks"], strict=True), start=1):
         hardware_details(trial["decodeHardware"], expected_decode, track.name, fallback=expected_decode != decode)
         hardware_details(trial["encodeHardware"], expected_encode, track.name, fallback=expected_encode != encode)
         if encode_device is not None:
-            require("device" in trial["encodeHardware"]["reason"].casefold(),
+            reason = trial["encodeHardware"]["reason"].casefold()
+            require(f"{encode} device {int(encode_device)}" in reason and "could not open" in reason,
                     "Unavailable encode device fallback did not identify a device selection problem")
         if unsupported:
             require(trial["pixelFormat"] == unsupported, f"Unexpected coded profile in fallback case {label}")
@@ -464,12 +483,20 @@ def run_api_probe(args, work, label, tracks, *, decode, encode, expected_decode,
             require(max_rgb_delta([row["rgb"]], [[rgb for _, _, rgb in PALETTE]]) <= 24,
                     f"The native media API returned incorrect RGB for {track.name}")
         movie = folder / f"probe-{index}.mp4"
-        _, _, independent_pts = read_frames(args.ffprobe, movie)
-        own_ids, _ = visible_frames(args.ffmpeg, movie, track.count)
-        require(independent_pts == track.timestamps and own_ids == ids,
-                f"Independent decoding disagreed with the benchmark output {movie.name}")
+        stream, _, independent_pts = read_frames(args.ffprobe, movie)
+        own_ids, own_colors = visible_frames(args.ffmpeg, movie, track.count)
+        require(stream["codec_name"] == "h264" and independent_pts == track.timestamps and own_ids == ids,
+                f"Independent H.264 decoding disagreed with the benchmark output {movie.name}")
+        if shared_device is not None:
+            independent_outputs.append({"path": str(movie), "codec": stream["codec_name"],
+                                        "timeBase": stream["time_base"], "visibleIds": own_ids,
+                                        "presentationTimestamps": [str(pts) for pts in independent_pts],
+                                        "maximumRgbPatchDelta": max_rgb_delta(own_colors, [[rgb for _, _, rgb in PALETTE]] * len(own_ids))})
     timing["framesPerSecond"] = frames_written / data["seconds"]
-    return {"tracks": data["tracks"], "metrics": timing, "rawReport": str(output)}
+    report = {"tracks": data["tracks"], "metrics": timing, "rawReport": str(output)}
+    if independent_outputs:
+        report["independentOutputs"] = independent_outputs
+    return report
 
 
 def run_no_video_device(args, work, tracks):
@@ -480,6 +507,100 @@ def run_no_video_device(args, work, tracks):
                            expected_decode="software", expected_encode="software", no_video_icd=args.no_video_icd)
     status["devices"] = [line.strip() for line in known.splitlines() if "deviceName" in line]
     return status
+
+
+def physical_vulkan_device(summary, ordinal):
+    sections = re.split(r"(?m)^GPU([0-9]+):[ \t\r]*$", summary)
+    devices = dict(zip(map(int, sections[1::2]), sections[2::2], strict=True))
+    section = devices.get(ordinal, "")
+    keys = ("apiVersion|deviceType|deviceName|deviceUUID|driverUUID|vendorID|deviceID|driverName|driverInfo|driverVersion|"
+            "pciDomain|pciBus|pciDevice|pciFunction")
+    device = dict(re.findall(rf"(?m)^[ \t]+({keys})[ \t]*=[ \t]*([^\r\n]+)", section))
+    require(device.get("deviceName") and device.get("deviceType") in
+            ("PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU", "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"),
+            f"Vulkan ordinal {ordinal} must identify a physical integrated or discrete GPU: {device or list(devices)}")
+    device["videoExtensions"] = sorted(set(re.findall(r"(?m)^\t(VK_KHR_video_[a-z0-9_]+)[ \t]*: extension revision ", section)))
+    return device
+
+
+def vulkan_inventory(args, work, label, ordinal, environment):
+    report = command([args.vulkaninfo, "--text"], env=environment).decode("utf-8", errors="replace")
+    inventory = work / f"{label}.txt"
+    inventory.write_text(report, encoding="utf-8")
+    return physical_vulkan_device(report, ordinal), str(inventory)
+
+
+def verify_vulkan_decode_device(report, ordinal, device):
+    for track in report["tracks"]:
+        decoders = [track["decodeHardware"], *(frame["hardware"] for frame in track["frames"])]
+        require(all(decoder["device"] == device["deviceName"] for decoder in decoders),
+                f"Vulkan ordinal {ordinal} did not decode on the inventoried adapter")
+
+
+def verify_vulkan_decode_only(report, ordinal, device):
+    verify_vulkan_decode_device(report, ordinal, device)
+    unavailable_extensions = VULKAN_H264_ENCODE_EXTENSIONS - set(device["videoExtensions"])
+    reasons = {f"Missing Vulkan device extension {name}." for name in unavailable_extensions} or {MISSING_VULKAN_ENCODE_QUEUE}
+    attribution = f"vulkan on {device['deviceName']}. "
+    for track in report["tracks"]:
+        reason = track["encodeHardware"]["reason"]
+        require(reason.startswith(attribution) and reason.removeprefix(attribution) in reasons,
+                f"Vulkan ordinal {ordinal} did not report the expected H.264 encode capability failure: {reason}")
+
+
+def run_physical_decode_only(args, work, tracks, device, inventory):
+    ordinal = args.physical_decode_only
+    report = run_api_probe(args, work, "physical-vulkan-decode-only", tracks, decode="vulkan", encode="vulkan",
+                           expected_decode="vulkan", expected_encode="software",
+                           no_video_icd=args.physical_decode_only_icd, shared_device=ordinal)
+    verify_vulkan_decode_only(report, ordinal, device)
+    report.update({"deviceOrdinal": ordinal, "device": device, "deviceInventory": inventory,
+                   "icd": str(args.physical_decode_only_icd) if args.physical_decode_only_icd else None})
+    return report
+
+
+def verify_vulkan_extension_mask(unmasked, masked):
+    for name in ("deviceName", "deviceType", "vendorID", "deviceID", "driverVersion"):
+        require(unmasked.get(name) and unmasked[name] == masked.get(name), f"The Profiles layer changed the adapter's {name}")
+    for name in ("pciDomain", "pciBus", "pciDevice", "pciFunction"):
+        require(unmasked.get(name) == masked.get(name), f"The Profiles layer changed the adapter's {name}")
+    # The Profiles layer can zero out the device and driver UUIDs despite preserving the PCI identity.
+    for name in ("deviceUUID", "driverUUID"):
+        if masked.get(name) and masked[name] != "00000000-0000-0000-0000-000000000000":
+            require(unmasked.get(name) == masked[name], f"The Profiles layer changed the adapter's {name}")
+    before, after = set(unmasked["videoExtensions"]), set(masked["videoExtensions"])
+    require(VULKAN_H264_DECODE_EXTENSIONS | VULKAN_H264_ENCODE_EXTENSIONS <= before,
+            f"The unmasked Vulkan device did not expose both H.264 directions: {before}")
+    require(after <= before and not (MASKED_VULKAN_EXTENSIONS & after)
+            and all(name.startswith("VK_KHR_video_encode_") for name in before - after),
+            f"The Profiles layer did not selectively hide Vulkan Video encode extensions: {before} → {after}")
+
+
+def run_simulated_decode_only(args, work, tracks):
+    ordinal = args.simulated_decode_only_device
+    layer_dir = args.simulated_decode_only_layer_dir
+    require((layer_dir / "VkLayer_khronos_profiles.json").is_file(), f"No Khronos Profiles layer manifest in {layer_dir}")
+    settings = work / "vk_layer_settings.txt"
+    settings.write_text("khronos_profiles.exclude_device_extensions = " + ",".join(sorted(MASKED_VULKAN_EXTENSIONS)) + "\n",
+                        encoding="ascii")
+    profiles = {"VK_ADD_LAYER_PATH": str(layer_dir), "VK_LOADER_LAYERS_ENABLE": "VK_LAYER_KHRONOS_profiles",
+                "VK_LAYER_SETTINGS_PATH": str(work)}
+    environment = hardware_settings("vulkan", "vulkan", shared_device=ordinal)
+    unmasked, unmasked_inventory = vulkan_inventory(args, work, "unmasked-vulkan-device", ordinal, environment)
+    masked, masked_inventory = vulkan_inventory(args, work, "masked-vulkan-device", ordinal, {**environment, **profiles})
+    verify_vulkan_extension_mask(unmasked, masked)
+    baseline = run_api_probe(args, work, "unmasked-vulkan-hardware", tracks, decode="vulkan", encode="vulkan",
+                             expected_decode="vulkan", expected_encode="vulkan", shared_device=ordinal)
+    verify_vulkan_decode_device(baseline, ordinal, unmasked)
+    require(all(track["encodeHardware"]["device"] == unmasked["deviceName"] for track in baseline["tracks"]),
+            "The unmasked Vulkan encoder did not use the inventoried adapter")
+    fallback = run_api_probe(args, work, "masked-vulkan-decode-only", tracks, decode="vulkan", encode="vulkan",
+                             expected_decode="vulkan", expected_encode="software", shared_device=ordinal, profiles_settings=profiles)
+    verify_vulkan_decode_only(fallback, ordinal, masked)
+    return {"deviceOrdinal": ordinal, "unmaskedDevice": unmasked, "maskedDevice": masked,
+            "unmaskedDeviceInventory": unmasked_inventory, "maskedDeviceInventory": masked_inventory,
+            "profilesSettings": str(settings), "unmasked": baseline, "masked": fallback,
+            "maximumRgbPatchDeltas": compare_api(baseline, fallback)}
 
 
 def verify_ffv1_fallback(args, work, backend, track):
@@ -546,28 +667,61 @@ def main():
     parser.add_argument("--frames", type=int, default=120)
     parser.add_argument("--no-video-icd", type=Path, help="Vulkan ICD without video extensions, such as a local SwiftShader installation")
     parser.add_argument("--vulkaninfo", default="vulkaninfo")
-    parser.add_argument("--fixture-only", action="store_true", help="Prepare and independently validate the fixture without launching the native app")
-    parser.add_argument("--api-only", action="store_true", help="Run only the production media API benchmark and its fallback witnesses")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--fixture-only", action="store_true", help="Prepare and independently validate the fixture without launching the native app")
+    modes.add_argument("--api-only", action="store_true", help="Run only the production media API benchmark and its fallback witnesses")
+    modes.add_argument("--physical-decode-only", type=int, metavar="DEVICE_ORDINAL",
+                       help="Force both Vulkan directions on a physical GPU with H.264 decode and no H.264 encode capability")
+    modes.add_argument("--simulated-decode-only-layer-dir", type=Path, metavar="DIRECTORY",
+                       help="Compare both Vulkan directions before and after the Khronos Profiles layer hides encode support")
+    parser.add_argument("--simulated-decode-only-device", type=int, metavar="DEVICE_ORDINAL",
+                        help="Vulkan device ordinal for the simulated decode-only comparison (default 0)")
+    parser.add_argument("--physical-decode-only-icd", type=Path, metavar="MANIFEST",
+                        help="Optional Vulkan driver manifest for --physical-decode-only")
     args = parser.parse_args()
-    require(12 <= args.frames <= 160 and (args.fixture_only or args.api_only or args.frames >= 96),
+    physical = args.physical_decode_only is not None
+    simulated = args.simulated_decode_only_layer_dir is not None
+    restricted_decode = physical or simulated
+    require(12 <= args.frames <= 160 and (restricted_decode or args.fixture_only or args.api_only or args.frames >= 96),
             "Use 12 to 160 frames or at least 96 for interactive playback")
-    require(not (args.fixture_only and args.api_only), "Select only one restricted test mode")
+    if physical and not 0 <= args.physical_decode_only <= 255:
+        parser.error("--physical-decode-only requires a Vulkan device ordinal from 0 to 255")
+    if restricted_decode and (args.backend != "vulkan" or args.no_video_icd or args.probe_exe or args.expected_revision):
+        parser.error("Decode-only comparison uses the Vulkan media API and excludes editor or no-video ICD options")
+    if not physical and args.physical_decode_only_icd:
+        parser.error("--physical-decode-only-icd requires --physical-decode-only")
+    if args.simulated_decode_only_device is None:
+        args.simulated_decode_only_device = 0
+    elif not simulated or not 0 <= args.simulated_decode_only_device <= 255:
+        parser.error("--simulated-decode-only-device requires the Profiles layer directory and an ordinal from 0 to 255")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     args.build_dir = args.build_dir.resolve(strict=True)
-    args.renderer = (args.build_dir / "VulkanSceneRenderer.exe").resolve(strict=True)
+    if not restricted_decode:
+        args.renderer = (args.build_dir / "VulkanSceneRenderer.exe").resolve(strict=True)
     if not args.media_probe:
         args.media_probe = args.build_dir / "tests" / "video_hardware_probe.exe"
-    for name in ("x264", "ffmpeg", "ffprobe", "no_video_icd", "probe_exe", "media_probe"):
+    for name in ("x264", "ffmpeg", "ffprobe", "no_video_icd", "physical_decode_only_icd", "simulated_decode_only_layer_dir",
+                 "probe_exe", "media_probe"):
         path = getattr(args, name)
         if path is not None and not (name == "media_probe" and args.fixture_only):
             setattr(args, name, path.resolve(strict=True))
     work = Path(mkdtemp(prefix="video-hardware-", dir=args.output_dir.resolve()))
     print(f"Native hardware video evidence {work}", flush=True)
-    tracks, file444 = make_tracks(args, work)
-    cropped = make_cropped_track(args, work)
+    if physical:
+        environment = hardware_settings("vulkan", "vulkan", vk_icd=args.physical_decode_only_icd,
+                                        shared_device=args.physical_decode_only)
+        device, inventory = vulkan_inventory(args, work, "physical-vulkan-device", args.physical_decode_only, environment)
+    tracks, file444 = make_tracks(args, work, include_unsupported=not restricted_decode)
     original = {track.name: fingerprint(track.clip) for track in tracks}
-    report = {"tracks": original, "unsupportedProfile": str(file444), "croppedSource": str(cropped.clip)}
-    if not args.fixture_only:
+    report = {"tracks": original}
+    if physical:
+        report["physicalDecodeOnly"] = run_physical_decode_only(args, work, tracks, device, inventory)
+    elif simulated:
+        report["simulatedDecodeOnly"] = run_simulated_decode_only(args, work, tracks)
+    else:
+        cropped = make_cropped_track(args, work)
+        report.update({"unsupportedProfile": str(file444), "croppedSource": str(cropped.clip)})
+    if not (args.fixture_only or restricted_decode):
         backend = args.backend
         sw = run_api_probe(args, work, "api-software", tracks, decode="software", encode="software",
                            expected_decode="software", expected_encode="software")
@@ -575,8 +729,9 @@ def main():
                                     expected_decode=backend, expected_encode=backend)
         decode_only = run_api_probe(args, work, "api-hardware-decode-only", tracks, decode=backend, encode="software",
                                     expected_decode=backend, expected_encode="software")
+        # A leading zero before an invalid octal digit used to select CUDA device 0.
         unavailable_encode = run_api_probe(args, work, "api-unavailable-encode-device", tracks,
-                                           decode=backend, encode=backend, encode_device=255,
+                                           decode=backend, encode=backend, encode_device="089" if backend == "cuda" else 255,
                                            expected_decode=backend, expected_encode="software")
         handling = run_api_probe(args, work, "api-unsupported-decoding", [Track(
             tracks[0].number, file444.name, file444, tracks[0].queue, tracks[0].rate, tracks[0].first_id, tracks[0].count,
@@ -590,7 +745,7 @@ def main():
         report["croppedDecode"] = verify_crop(args, work, cropped, backend)
         if args.no_video_icd:
             report["noVideoExtensions"] = run_no_video_device(args, work, tracks)
-    if not (args.fixture_only or args.api_only):
+    if not (args.fixture_only or args.api_only or restricted_decode):
         probe = args.probe_exe or build_hardware_probe(args.build_dir, work)
         sw = playback_and_export(args, probe, work, tracks, file444, "software", "software", "ui-software")
         accelerated = playback_and_export(args, probe, work, tracks, file444, args.backend, args.backend, "ui-" + args.backend)

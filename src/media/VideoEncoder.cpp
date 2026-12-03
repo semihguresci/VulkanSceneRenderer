@@ -336,43 +336,48 @@ struct VideoEncoder::Impl {
                          const VideoHardwareOptions& options) {
     const auto* encoder = avcodec_find_encoder_by_name(profile.encoder);
     if (!encoder || !supportsFrames(*encoder, profile))
-      throw std::runtime_error(std::string("This FFmpeg build lacks the ") + profile.encoder + " hardware frame encoder.");
+      throw std::runtime_error(describeHardwareVideoFailure(backend, {},
+          std::string("This FFmpeg build lacks the ") + profile.encoder + " hardware frame encoder."));
     auto device = openHardwareDevice(backend, options);
     if (!device.reference)
       throw std::runtime_error(device.reason.empty() ? "Could not open the hardware encoding device." : device.reason);
-    const HardwareVideoProfile streamProfile{
-        .codec = AV_CODEC_ID_H264, .profile = profile.h264Profile, .pixelFormat = AV_PIX_FMT_NV12,
-        .width = settings.width, .height = settings.height};
-    if (auto reason = checkHardwareVideoProfile(device, VideoHardwareDirection::Encode, streamProfile); !reason.empty())
-      throw std::runtime_error(std::move(reason));
+    try {
+      const HardwareVideoProfile streamProfile{
+          .codec = AV_CODEC_ID_H264, .profile = profile.h264Profile, .pixelFormat = AV_PIX_FMT_NV12,
+          .width = settings.width, .height = settings.height};
+      if (auto reason = checkHardwareVideoProfile(device, VideoHardwareDirection::Encode, streamProfile); !reason.empty())
+        throw std::runtime_error(std::move(reason));
 
-    auto candidate = makeCodec(encoder, profile.pixelFormat, true);
-    candidate->sw_pix_fmt = AV_PIX_FMT_NV12;
-    candidate->gop_size = 60;
-    candidate->refs = 1;
-    requireResult(av_opt_set(candidate->priv_data, "profile", profile.h264ProfileName, 0), "Could not set the H.264 hardware profile");
-    if (backend == VideoHardwareBackend::Vulkan) {
-      requireResult(av_opt_set_int(candidate->priv_data, "async_depth", 2, 0), "Could not bound the Vulkan encoder queue");
-    } else {
-      requireResult(av_opt_set_int(candidate->priv_data, "surfaces", kHardwareSurfaceLimit, 0), "Could not bound NVENC surfaces");
-      requireResult(av_opt_set_int(candidate->priv_data, "delay", 0, 0), "Could not disable NVENC output delay");
-      requireResult(av_opt_set_int(candidate->priv_data, "rc-lookahead", 0, 0), "Could not disable NVENC lookahead");
-      requireResult(av_opt_set_int(candidate->priv_data, "zerolatency", 1, 0), "Could not disable NVENC frame reordering");
+      auto candidate = makeCodec(encoder, profile.pixelFormat, true);
+      candidate->sw_pix_fmt = AV_PIX_FMT_NV12;
+      candidate->gop_size = 60;
+      candidate->refs = 1;
+      requireResult(av_opt_set(candidate->priv_data, "profile", profile.h264ProfileName, 0), "Could not set the H.264 hardware profile");
+      if (backend == VideoHardwareBackend::Vulkan) {
+        requireResult(av_opt_set_int(candidate->priv_data, "async_depth", 2, 0), "Could not bound the Vulkan encoder queue");
+      } else {
+        requireResult(av_opt_set_int(candidate->priv_data, "surfaces", kHardwareSurfaceLimit, 0), "Could not bound NVENC surfaces");
+        requireResult(av_opt_set_int(candidate->priv_data, "delay", 0, 0), "Could not disable NVENC output delay");
+        requireResult(av_opt_set_int(candidate->priv_data, "rc-lookahead", 0, 0), "Could not disable NVENC lookahead");
+        requireResult(av_opt_set_int(candidate->priv_data, "zerolatency", 1, 0), "Could not disable NVENC frame reordering");
+      }
+      candidate->hw_frames_ctx = makeHardwareFrames(device, profile, *candidate).release();
+      openCodec(*candidate, encoder);
+      if (!candidate->extradata || candidate->extradata_size <= 0)
+        throw std::runtime_error("The hardware encoder did not supply the H.264 headers required by MP4.");
+      auto input = makeInputFrame(*candidate, AV_PIX_FMT_NV12);
+      auto first = allocateHardwareSurface(candidate->hw_frames_ctx);
+      probeHardwareUpload(*input, *first);
+
+      codec = std::move(candidate);
+      frame = std::move(input);
+      surfaces.front() = std::move(first);
+      hardwareInfo.backend = backend;
+      hardwareInfo.device = std::move(device.name);
+      hardwareInfo.surfaceLimit = kHardwareSurfaceLimit;
+    } catch (const std::runtime_error& error) {
+      throw std::runtime_error(describeHardwareVideoFailure(backend, device.name, error.what()));
     }
-    candidate->hw_frames_ctx = makeHardwareFrames(device, profile, *candidate).release();
-    openCodec(*candidate, encoder);
-    if (!candidate->extradata || candidate->extradata_size <= 0)
-      throw std::runtime_error("The hardware encoder did not supply the H.264 headers required by MP4.");
-    auto input = makeInputFrame(*candidate, AV_PIX_FMT_NV12);
-    auto first = allocateHardwareSurface(candidate->hw_frames_ctx);
-    probeHardwareUpload(*input, *first);
-
-    codec = std::move(candidate);
-    frame = std::move(input);
-    surfaces.front() = std::move(first);
-    hardwareInfo.backend = backend;
-    hardwareInfo.device = std::move(device.name);
-    hardwareInfo.surfaceLimit = kHardwareSurfaceLimit;
   }
 
   void openConfiguredCodec(const EncodingProfile& profile, bool isH264) {
@@ -387,7 +392,7 @@ struct VideoEncoder::Impl {
           return;
         } catch (const std::runtime_error& error) {
           if (!hardwareInfo.reason.empty()) hardwareInfo.reason += ' ';
-          hardwareInfo.reason += std::string(videoHardwareBackendName(backend)) + " encoding unavailable. " + error.what();
+          hardwareInfo.reason += error.what();
         }
       }
     }
@@ -506,6 +511,12 @@ VideoEncoderTimestamp VideoEncoder::append(std::span<const uint8_t> rgba, int64_
     if (state.receivePackets() != AVERROR(EAGAIN)) throw std::runtime_error("The video encoder stopped before finalization.");
     state.nextPts = pts + durationPts;
     ++state.frameCount;
+  } catch (const std::runtime_error& error) {
+    state.failed = true;
+    if (state.hardwareInfo.backend != VideoHardwareBackend::Software)
+      throw std::runtime_error(describeHardwareVideoFailure(state.hardwareInfo.backend,
+          state.hardwareInfo.device, error.what()));
+    throw;
   } catch (...) {
     state.failed = true;
     throw;
@@ -526,6 +537,12 @@ void VideoEncoder::finish() {
     requireResult(state.io->error, "Could not flush the encoded video data");
     state.output->commit();
     state.finished = true;
+  } catch (const std::runtime_error& error) {
+    state.failed = true;
+    if (state.hardwareInfo.backend != VideoHardwareBackend::Software)
+      throw std::runtime_error(describeHardwareVideoFailure(state.hardwareInfo.backend,
+          state.hardwareInfo.device, error.what()));
+    throw;
   } catch (...) {
     state.failed = true;
     throw;

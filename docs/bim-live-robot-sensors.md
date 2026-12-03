@@ -243,10 +243,77 @@ python tests/validation/video_hardware_runtime_regression.py --build-dir $build 
 ```
 
 Use `--backend cuda` for the NVIDIA backend or `--api-only` to run the codec
-comparison without the editor. Pass `--no-video-icd` with the manifest of a
-local Vulkan driver that exposes no video extensions to verify device fallback.
-The report records frame-ID and PTS parity, color differences, throughput,
-process memory and latency alongside the backend selected for each track.
+comparison without the editor. The report records frame IDs, PTS, color
+differences, throughput, process memory, and latency for each selected backend.
+Pass `--no-video-icd FILE` with a driver manifest that exposes no Vulkan
+Video extensions. The Windows run used the SwiftShader software ICD. Both
+Vulkan requests fell back to software, and the media probe verified the
+resulting video independently.
+
+#### Four-track Windows results
+
+The Release test on an RTX 2080 SUPER used four progressive 8-bit 4:2:0
+H.264 clips, each 120 frames at 768 × 448. The media API ran four concurrent
+decode-and-encode jobs. Camera Player presented four tiles while four MP4
+exports ran in separate processes.
+
+| Measurement | Software | Vulkan Video |
+| --- | ---: | ---: |
+| Media API total throughput | 1,322 frames/s | 182 frames/s |
+| Media API CPU time and peak working set | 1.56 s, 74 MiB | 3.66 s, 743 MiB |
+| Open decoder to first frame, per track | 7–8 ms | 749–753 ms |
+| Mean work per remaining frame, per track | 2.8–3.0 ms | 10.0–10.9 ms |
+| Camera Player open to first presentation | 526–599 ms | 668–962 ms |
+| Camera Player exact seek after open | 605–676 ms | 601–603 ms |
+| Camera Player presentations across four tiles | 52.8 frames/s | 65.6 frames/s |
+| Camera Player CPU time per wall second and peak working set | 0.37 s/s, 652 MiB | 0.60 s/s, 770 MiB |
+| MP4 export throughput per job | 160–167 frames/s | 62.5–63.5 frames/s |
+| MP4 export CPU time and peak working set, per job | 0.64–0.73 s, 28 MiB | 1.13–1.25 s, 124 MiB |
+
+Remaining-frame work includes opening and flushing the encoder. Camera
+Player timings include editor actions and polling. Frame IDs and exact
+PTS matched. The largest media API color-patch difference was 2 levels
+per RGB channel. The independently decoded MP4 exports matched at all
+checked color patches. Software completed these short transcodes faster
+and used less CPU time and memory. Vulkan Video presented more tile frames
+per second during its longer concurrent export interval. The Vulkan path
+includes device setup, decoded-frame download and preview upload.
+
+#### Decode-only device checks
+
+The RTX comparison exercised Vulkan decode with software export selected
+and with an unavailable Vulkan encode device. A separate physical
+decode-only adapter remains to be verified. The dedicated test uses the
+same physical adapter ordinal for both Vulkan requests and requires
+hardware H.264 decode. The encoder must fall back to software after the
+test verifies the absence of the required H.264 encode extensions or a
+compatible encode queue. It checks all four tracks and independently
+decodes the outputs. Build `video_hardware_probe` from the developer shell
+and choose the physical adapter ordinal shown by `vulkaninfo --summary`.
+
+```powershell
+python tests/validation/video_hardware_runtime_regression.py --build-dir $build `
+  --output-dir out/video-hardware-physical-decode-only --x264 $x264 --ffmpeg $ffmpeg --ffprobe $ffprobe `
+  --physical-decode-only $decodeOnlyOrdinal
+```
+
+Use `--physical-decode-only-icd FILE` to select an installed ICD manifest
+and `--vulkaninfo PATH` to select a different VulkanInfo executable. Run
+the physical test with the adapter's unmodified capability reporting.
+
+The separate Profiles-layer simulation exercises real hardware decode
+with encode extensions hidden on that same adapter. Point the test at
+the Khronos Profiles layer directory. Optionally select a different
+adapter with `--simulated-decode-only-device DEVICE_ORDINAL` (default `0`).
+
+```powershell
+$profilesLayers = Join-Path $env:VULKAN_SDK 'Bin'
+python tests/validation/video_hardware_runtime_regression.py --build-dir $build `
+  --output-dir out/video-hardware-simulated-decode-only --x264 $x264 --ffmpeg $ffmpeg --ffprobe $ffprobe `
+  --simulated-decode-only-layer-dir $profilesLayers
+```
+
+[Khronos Profiles Layer](https://github.com/KhronosGroup/Vulkan-Profiles/blob/main/layer/TUTORIAL.md)
 
 ### Save camera layouts and place recorded video
 
