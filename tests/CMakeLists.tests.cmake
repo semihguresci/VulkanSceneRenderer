@@ -3822,6 +3822,11 @@ if(Python3_Interpreter_FOUND)
             "${TESTS_DIR}/benchmarks/dataset_capture_parity_tests.py")
     set_tests_properties(dataset_capture_parity_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
 
+    add_test(NAME detector_transfer_metrics_tests
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${TESTS_DIR}/benchmarks/detector_transfer_metrics_tests.py")
+    set_tests_properties(detector_transfer_metrics_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
+
     add_test(NAME bim_twin_cli
         COMMAND "${Python3_EXECUTABLE}" -B
             "${TESTS_DIR}/robotics/bim_twin_cli.py"
