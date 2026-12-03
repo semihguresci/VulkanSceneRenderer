@@ -596,6 +596,11 @@ add_custom_test(assistant_light_edit_tests
     VulkanSceneRenderer_assistant)
 set_tests_properties(assistant_light_edit_tests PROPERTIES LABELS "cpu;editor;lighting")
 
+add_custom_test(video_decoder_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/video_decoder_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_video)
+set_tests_properties(video_decoder_tests PROPERTIES LABELS "cpu;video" TIMEOUT 60)
+
 add_custom_test(review_project_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/review_project_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_review_project)

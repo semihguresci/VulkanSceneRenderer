@@ -950,6 +950,8 @@ private:
   std::shared_ptr<BimEquipmentSession> bimEquipment_;
   struct LiveRobotSensorState;
   std::shared_ptr<LiveRobotSensorState> liveRobotSensors_;
+  struct VideoReviewState;
+  std::shared_ptr<VideoReviewState> videoReview_;
   struct CameraPlacementState;
   std::shared_ptr<CameraPlacementState> cameraPlacement_;
   struct PhotoRegistrationState;
@@ -1473,6 +1475,10 @@ private:
   void drawLiveRobotOverlay();
   void drawLiveRobotPose(glm::dvec3 position, double yaw, const robotics::TwinSensorFrustum* camera);
   void retireLiveRobotPreviews();
+  void drawLocalVideoReview();
+  void attachVideoReviewUpload(FrameRecordParams&);
+  void commitVideoReviewUpload();
+  void retireVideoReviewResources();
   void appendLiveRobotTelemetry(nlohmann::json& json) const;
   [[nodiscard]] std::optional<glm::dvec3> bimTwinRendererPosition(glm::dvec3 meters) const;
   [[nodiscard]] std::optional<glm::dvec3> bimTwinAssetPosition(std::string_view entity) const;

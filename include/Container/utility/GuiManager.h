@@ -77,6 +77,7 @@
 #include "Container/utility/SceneHierarchyCache.h"
 #include "Container/utility/ResourceCatalogControls.h"
 #include "Container/utility/LightEditControls.h"
+#include "Container/utility/VideoPlayerControls.h"
 #include "Container/utility/SiteReferenceFrame.h"
 
 struct GLFWwindow;
@@ -1763,6 +1764,10 @@ public:
     return std::exchange(datasetCaptureRequests_, {});
   }
   void drawDatasetCapturePanels();
+  void setVideoPlayerView(VideoPlayerView view) { videoPlayer_.setView(std::move(view)); }
+  [[nodiscard]] bool videoPlayerVisible() const noexcept { return videoPlayer_.visible(); }
+  [[nodiscard]] std::optional<VideoPlayerRequest> consumeVideoPlayerRequest() { return videoPlayer_.consumeRequest(); }
+  void drawVideoPlayer() { videoPlayer_.draw(); }
   void openA2uiReplay(const std::filesystem::path& path);
   using GpuTimingTool = std::function<nlohmann::json(std::string_view, const nlohmann::json&)>;
   void setGpuTimingToolHandler(GpuTimingTool handler) { gpuTimingTool_ = std::move(handler); }
@@ -3080,6 +3085,7 @@ private:
   std::shared_ptr<DatasetRecipePanelState> datasetRecipePanel_;
   bool captureJobsVisible_{}, captureJobsFocus_{}, datasetReviewVisible_{}, datasetReviewFocus_{};
   DatasetCaptureState datasetCaptureState_;
+  VideoPlayerControls videoPlayer_;
   std::vector<DatasetCaptureRequest> datasetCaptureRequests_;
   std::shared_ptr<DatasetCapturePanelState> datasetCapturePanel_;
   struct A2uiReplayPanelState;

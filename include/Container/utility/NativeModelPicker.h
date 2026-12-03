@@ -25,6 +25,9 @@ inline constexpr char kPhotoRegistrationExtension[] = ".vsrphotoregistration";
 [[nodiscard]] std::optional<std::filesystem::path>
 PickNativeModelPath(GLFWwindow* owner, NativeModelPickerMode mode);
 
+[[nodiscard]] std::optional<std::filesystem::path>
+PickNativeVideoPath(GLFWwindow* owner);
+
 // Opens a local BCF review archive using the same native picker.
 [[nodiscard]] std::optional<std::filesystem::path>
 PickNativeBcfArchivePath(GLFWwindow* owner);
