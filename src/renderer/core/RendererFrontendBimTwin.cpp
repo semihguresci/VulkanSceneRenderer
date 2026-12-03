@@ -555,6 +555,9 @@ void RendererFrontend::drawBimTwinHistoryRange() {
   ImGui::InputScalar("##TwinRangeEnd", ImGuiDataType_U64, &end);
   history.draftFirst = start;
   history.draftLast = end;
+  const auto& style = ImGui::GetStyle();
+  const float toolbarWidth = ImGui::GetContentRegionAvail().x;
+  const float automaticWidth = ImGui::CalcTextSize("Automatic").x + 2.0f * style.FramePadding.x;
   if (ImGui::Button("Apply range")) {
     if (start > end || start < history.info->firstTimestampNanoseconds || end > history.info->lastTimestampNanoseconds) {
       history.rangeError = "Choose an ordered range within the recorded time bounds.";
@@ -565,7 +568,8 @@ void RendererFrontend::drawBimTwinHistoryRange() {
       seekBimTwinReplay(state.sample.timestampNanoseconds);
     }
   }
-  ImGui::SameLine();
+  if (ImGui::GetItemRectSize().x + style.ItemSpacing.x + automaticWidth <= toolbarWidth)
+    ImGui::SameLine();
   if (ImGui::Button("Automatic")) {
     history.rangeError.clear();
     history.selection.reset();
@@ -649,7 +653,9 @@ void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
         state.playing = false;
       }
       ImGui::EndDisabled();
+      ImGui::PushTextWrapPos(0.0f);
       ImGui::TextDisabled("Clock  %s", replay.recording().clockId.c_str());
+      ImGui::PopTextWrapPos();
       ImGui::SetItemTooltip("%s", replay.recording().clockId.c_str());
 
       bool awaitingWindow = false;
