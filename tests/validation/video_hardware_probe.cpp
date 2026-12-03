@@ -1,3 +1,4 @@
+#include "Container/media/RtspCameraDecoder.h"
 #include "Container/media/VideoDecoder.h"
 #include "Container/media/VideoEncoder.h"
 #include "Container/media/VideoHardwareTelemetry.h"
@@ -29,6 +30,40 @@ double elapsed(Clock::time_point start) {
 
 Json timeBase(TimeBase value) {
   return {{"numerator", value.numerator}, {"denominator", value.denominator}};
+}
+
+Json timestamp(std::optional<int64_t> pts) {
+  return pts ? Json(*pts) : Json(nullptr);
+}
+
+int probeRtsp(const char* url) {
+  const auto start = Clock::now();
+  const auto emit = [&](Json row) {
+    row["elapsedMs"] = elapsed(start) * 1000.;
+    std::cout << row.dump() << std::endl;
+  };
+  try {
+    RtspCameraDecoder decoder({.url = url, .packetTap = [&](CameraH264Packet packet) {
+      uint64_t payloadHash = 14695981039346656037ull;
+      for (const auto byte : packet.bytes) {
+        payloadHash ^= byte;
+        payloadHash *= 1099511628211ull;
+      }
+      emit({{"kind", "packet"}, {"pts", timestamp(packet.pts)}, {"idr", packet.idr},
+            {"bytes", packet.bytes.size()}, {"payloadHash", payloadHash}});
+    }});
+    while (auto frame = decoder.next()) {
+      const auto pixel = (std::size_t(frame->height / 2) * frame->width + frame->width / 2) * 4;
+      emit({{"kind", "frame"}, {"pts", timestamp(frame->pts)}, {"timeBase", timeBase(frame->timeBase)},
+            {"width", frame->width}, {"height", frame->height},
+            {"rgb", {frame->rgba.at(pixel), frame->rgba.at(pixel + 1), frame->rgba.at(pixel + 2)}},
+            {"hardware", videoHardwareTelemetry(frame->hardware)}});
+    }
+  } catch (const std::exception& failure) {
+    std::cerr << failure.what() << '\n';
+    return 1;
+  }
+  return 0;
 }
 
 Json pixel(const VideoFrame& frame, uint32_t x, uint32_t y) {
@@ -119,9 +154,11 @@ Json run(const std::filesystem::path& input, const std::filesystem::path& output
 } // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 3 && std::string_view(argv[1]) == "--rtsp") return probeRtsp(argv[2]);
   if (argc < 3 || argc > 6) {
     std::cerr << "Usage: video_hardware_probe OUTPUT_DIRECTORY|- VIDEO [VIDEO ...]\n"
-              << "       video_hardware_probe - --seek-pts PTS VIDEO\n";
+              << "       video_hardware_probe - --seek-pts PTS VIDEO\n"
+              << "       video_hardware_probe --rtsp URL\n";
     return 2;
   }
   const auto start = Clock::now();
