@@ -1,0 +1,1993 @@
+{
+  "schema": "container.detector-transfer-result",
+  "version": 1,
+  "classes": [
+    {
+      "id": 1,
+      "name": "T-LESS 01"
+    },
+    {
+      "id": 7,
+      "name": "T-LESS 07"
+    },
+    {
+      "id": 9,
+      "name": "T-LESS 09"
+    }
+  ],
+  "datasets": {
+    "realTrain": {
+      "manifestSha256": "99da508f4e2179d32fae7a7e732869099f6e7d954dd9481796a7baa3cce04a5b",
+      "imageContentSha256": "f4d837067c258de227ba2fa19ebc44a3fa688b4d4d45290e0daaa037f78dd5f6",
+      "images": 160,
+      "uniqueImages": 160,
+      "negativeImages": 26,
+      "groups": {
+        "tless-primesense-scene-000002": 27,
+        "tless-primesense-scene-000005": 27,
+        "tless-primesense-scene-000006": 27,
+        "tless-primesense-scene-000007": 27,
+        "tless-primesense-scene-000011": 26,
+        "tless-primesense-scene-000019": 26
+      },
+      "boxesPerClass": {
+        "1": 54,
+        "7": 54,
+        "9": 53
+      },
+      "imagesPerClass": {
+        "1": 54,
+        "7": 54,
+        "9": 53
+      }
+    },
+    "realTest": {
+      "manifestSha256": "db2c44ed9510de5c9fd61f2b715c366957bc0b3ff61885fd609d5197b63649f5",
+      "imageContentSha256": "d18bbcdcd6c5a6c0935f5eda663154df401166c469ee4b6c1d9464d3f2db88a9",
+      "images": 120,
+      "uniqueImages": 120,
+      "negativeImages": 20,
+      "groups": {
+        "tless-primesense-scene-000008": 20,
+        "tless-primesense-scene-000009": 20,
+        "tless-primesense-scene-000012": 20,
+        "tless-primesense-scene-000017": 20,
+        "tless-primesense-scene-000018": 20,
+        "tless-primesense-scene-000020": 20
+      },
+      "boxesPerClass": {
+        "1": 316,
+        "7": 60,
+        "9": 60
+      },
+      "imagesPerClass": {
+        "1": 80,
+        "7": 60,
+        "9": 60
+      }
+    },
+    "syntheticTrain": {
+      "manifestSha256": "de01dc2324866e3f023858dd9fe240acab5584cf6cd0cbb78a93a931b922cfed",
+      "imageContentSha256": "b9a9e5acc5e61aa559b48a09fa08cdae4cb02540aff4be2948b9c7c78fecabdc",
+      "images": 192,
+      "uniqueImages": 192,
+      "negativeImages": 0,
+      "groups": {
+        "synthetic-layout-00": 48,
+        "synthetic-layout-01": 48,
+        "synthetic-layout-02": 48,
+        "synthetic-layout-03": 48
+      },
+      "boxesPerClass": {
+        "1": 184,
+        "7": 192,
+        "9": 191
+      },
+      "imagesPerClass": {
+        "1": 184,
+        "7": 192,
+        "9": 191
+      }
+    }
+  },
+  "host": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "architecture": "AMD64",
+    "cpu": "AMD Ryzen 9 3900X 12-Core Processor",
+    "logicalCpus": 24,
+    "physicalMemoryBytes": 34305011712
+  },
+  "pythonVersion": "3.13.0",
+  "torchVersion": "2.9.1+cpu",
+  "protocol": {
+    "seeds": [
+      17,
+      29,
+      43
+    ],
+    "gradientUpdates": 500,
+    "batchSize": 8,
+    "inputSize": 192,
+    "threads": 4,
+    "device": "cpu",
+    "initializationSha256": {
+      "17": "1f5caaf8afb519ade57c8b572bc5b47d3dd467b79df4bfb2b7928dd91ebb17f2",
+      "29": "d426075982fc93554f6398debf234bd73b33dd5aefb6215be8476c150645b965",
+      "43": "6de31172f1cf617ee1a7d71cd37a9861abba731c1a469e24d7cf392b6e69cf6a"
+    },
+    "conditions": {
+      "real-only": [
+        "realTrain"
+      ],
+      "synthetic-only": [
+        "syntheticTrain"
+      ],
+      "real-plus-synthetic": [
+        "realTrain",
+        "syntheticTrain"
+      ]
+    },
+    "iouThresholds": [
+      0.5,
+      0.55,
+      0.6,
+      0.65,
+      0.7,
+      0.75,
+      0.8,
+      0.85,
+      0.9,
+      0.95
+    ],
+    "precisionRecallScoreThreshold": 0.25,
+    "maxDetectionsPerImage": 100,
+    "averagePrecision": "101-point interpolated precision, exact-class greedy visible-box IoU matching",
+    "testSplit": "one fixed real manifest with disjoint acquisition groups and image SHA-256 from training"
+  },
+  "model": {
+    "id": "compact-anchor-free-centers-v1",
+    "parameterCount": 66055,
+    "classIds": [
+      1,
+      7,
+      9
+    ],
+    "stride": 8,
+    "features": "3x3 convolution / batch normalization / ReLU blocks",
+    "stem": [
+      [
+        3,
+        16,
+        2
+      ],
+      [
+        16,
+        24,
+        2
+      ]
+    ],
+    "spatial": [
+      [
+        24,
+        32,
+        2
+      ],
+      [
+        32,
+        32,
+        1
+      ]
+    ],
+    "context": [
+      [
+        32,
+        48,
+        2
+      ],
+      [
+        48,
+        48,
+        1
+      ]
+    ],
+    "fusion": "48-to-32 1x1 projection, nearest-neighbor upsample, add spatial features, 32-to-32 block",
+    "heads": "1x1 convolution for per-class center logits and class-agnostic xy offsets/log width and height",
+    "initialization": "PyTorch layer defaults with fixed center logit and box head biases",
+    "initialCenterProbability": 0.01,
+    "initialBoxSizePixels": 32
+  },
+  "preprocess": {
+    "resize": "RGB bilinear letterbox with rounded dimensions",
+    "paddingRgb": [
+      114,
+      114,
+      114
+    ],
+    "normalization": "x * 2/255 - 1",
+    "augmentation": "none"
+  },
+  "trainingPolicy": {
+    "sampling": "independent seeded permutations per pool, cycled without replacement",
+    "centerLoss": "Gaussian heatmap focal loss with exponents 2 and 4",
+    "boxLoss": "positive-center smooth L1 over offsets and log sizes",
+    "boxBeta": 0.1111111111111111,
+    "gaussianRadius": "floor(smaller box dimension / 4 feature cells), capped at 3",
+    "sameCellPolicy": "smallest box wins",
+    "optimizer": "AdamW",
+    "betas": [
+      0.9,
+      0.999
+    ],
+    "epsilon": 1e-08,
+    "weightDecay": 0.0001,
+    "learningRate": 0.002,
+    "minLearningRate": 0.0002,
+    "schedule": "cosine per update",
+    "deterministicAlgorithms": true
+  },
+  "inference": {
+    "centerPeaks": "3x3 local maxima per class",
+    "scoreFloor": 0.001,
+    "candidateLimit": 300,
+    "classwiseNmsIou": 0.55,
+    "boxSizeClampPixels": [
+      1,
+      384
+    ],
+    "maxDetectionsPerImage": 100
+  },
+  "metrics": {
+    "real-only": {
+      "mAP50": {
+        "mean": 0.025848442947778754,
+        "sampleStdDev": 0.00950540992708056,
+        "bySeed": [
+          0.0353005180761337,
+          0.016290581224156733,
+          0.025954229543045826
+        ]
+      },
+      "mAP50To95": {
+        "mean": 0.006179089110287722,
+        "sampleStdDev": 0.0025528430503889816,
+        "bySeed": [
+          0.008668332512022873,
+          0.0035670764246949174,
+          0.006301858394145376
+        ]
+      },
+      "perClass": {
+        "1": {
+          "name": "T-LESS 01",
+          "support": 316,
+          "precision": {
+            "mean": 0.24444444444444444,
+            "sampleStdDev": 0.1347150628109127,
+            "bySeed": [
+              0.4,
+              0.16666666666666666,
+              0.16666666666666666
+            ]
+          },
+          "recall": {
+            "mean": 0.00949367088607595,
+            "sampleStdDev": 0.0031645569620253164,
+            "bySeed": [
+              0.012658227848101266,
+              0.006329113924050633,
+              0.00949367088607595
+            ]
+          },
+          "ap50": {
+            "mean": 0.011494814007201688,
+            "sampleStdDev": 0.005167525409493338,
+            "bySeed": [
+              0.017459070574840488,
+              0.008357600088030824,
+              0.008667771358733752
+            ]
+          },
+          "ap50To95": {
+            "mean": 0.0022942025032266487,
+            "sampleStdDev": 0.001146180366005842,
+            "bySeed": [
+              0.0031119333789211136,
+              0.0009841064663542506,
+              0.0027865676644045815
+            ]
+          }
+        },
+        "7": {
+          "name": "T-LESS 07",
+          "support": 60,
+          "precision": {
+            "mean": 0.0,
+            "sampleStdDev": 0.0,
+            "bySeed": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          "recall": {
+            "mean": 0.0,
+            "sampleStdDev": 0.0,
+            "bySeed": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          "ap50": {
+            "mean": 0.0257287832149979,
+            "sampleStdDev": 0.005667993833342182,
+            "bySeed": [
+              0.021958043003675543,
+              0.02298141193041912,
+              0.03224689471089904
+            ]
+          },
+          "ap50To95": {
+            "mean": 0.004918949584546641,
+            "sampleStdDev": 0.0018518308190008295,
+            "bySeed": [
+              0.0033576077771798924,
+              0.004434339411698861,
+              0.006964901564761168
+            ]
+          }
+        },
+        "9": {
+          "name": "T-LESS 09",
+          "support": 60,
+          "precision": {
+            "mean": 0.2222222222222222,
+            "sampleStdDev": 0.2545875386086578,
+            "bySeed": [
+              0.5,
+              0.0,
+              0.16666666666666666
+            ]
+          },
+          "recall": {
+            "mean": 0.016666666666666666,
+            "sampleStdDev": 0.016666666666666666,
+            "bySeed": [
+              0.03333333333333333,
+              0.0,
+              0.016666666666666666
+            ]
+          },
+          "ap50": {
+            "mean": 0.04032173162113667,
+            "sampleStdDev": 0.024649622472329293,
+            "bySeed": [
+              0.06648444064988507,
+              0.01753273165402026,
+              0.03694802255950468
+            ]
+          },
+          "ap50To95": {
+            "mean": 0.011324115243089877,
+            "sampleStdDev": 0.007369964520618927,
+            "bySeed": [
+              0.019535456379967613,
+              0.005282783396031642,
+              0.009154105953270377
+            ]
+          }
+        }
+      },
+      "trainingSeconds": {
+        "mean": 9.039409466669895,
+        "sampleStdDev": 0.07116396902220157,
+        "bySeed": [
+          9.119726700002502,
+          8.984212000003026,
+          9.014289700004156
+        ]
+      },
+      "representativeSeed": 17,
+      "errorBreakdown": {
+        "strata": {
+          "lighting": {
+            "lower-luminance": {
+              "images": 26,
+              "objects": 51,
+              "matched": 4,
+              "falsePositives": 7,
+              "missed": 47,
+              "recall": 0.0784313725490196
+            },
+            "higher-luminance": {
+              "images": 94,
+              "objects": 385,
+              "matched": 2,
+              "falsePositives": 8,
+              "missed": 383,
+              "recall": 0.005194805194805195
+            }
+          },
+          "background": {
+            "lower-contrast": {
+              "images": 66,
+              "objects": 243,
+              "matched": 3,
+              "falsePositives": 8,
+              "missed": 240,
+              "recall": 0.012345679012345678
+            },
+            "higher-contrast": {
+              "images": 54,
+              "objects": 193,
+              "matched": 3,
+              "falsePositives": 7,
+              "missed": 190,
+              "recall": 0.015544041450777202
+            }
+          },
+          "occlusion": {
+            "light-or-none": {
+              "objects": 227,
+              "matched": 5,
+              "missed": 222,
+              "recall": 0.022026431718061675
+            },
+            "partial": {
+              "objects": 105,
+              "matched": 1,
+              "missed": 104,
+              "recall": 0.009523809523809525
+            },
+            "severe": {
+              "objects": 104,
+              "matched": 0,
+              "missed": 104,
+              "recall": 0.0
+            }
+          }
+        },
+        "representativeMisses": [
+          {
+            "dimension": "lighting",
+            "stratum": "lower-luminance",
+            "imageId": "tless-p-000009-000011",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                316,
+                326,
+                405,
+                378
+              ],
+              "visibility": 0.9588438579956017
+            },
+            "reason": "no-overlapping-prediction"
+          },
+          {
+            "dimension": "background",
+            "stratum": "lower-contrast",
+            "imageId": "tless-p-000009-000011",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                316,
+                326,
+                405,
+                378
+              ],
+              "visibility": 0.9588438579956017
+            },
+            "reason": "no-overlapping-prediction"
+          },
+          {
+            "dimension": "occlusion",
+            "stratum": "light-or-none",
+            "imageId": "tless-p-000009-000011",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                316,
+                326,
+                405,
+                378
+              ],
+              "visibility": 0.9588438579956017
+            },
+            "reason": "no-overlapping-prediction"
+          },
+          {
+            "dimension": "occlusion",
+            "stratum": "partial",
+            "imageId": "tless-p-000009-000064",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                414,
+                224,
+                467,
+                311
+              ],
+              "visibility": 0.8493859082094376
+            },
+            "reason": "no-overlapping-prediction"
+          },
+          {
+            "dimension": "background",
+            "stratum": "higher-contrast",
+            "imageId": "tless-p-000009-000118",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "higher-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                256,
+                180,
+                306,
+                245
+              ],
+              "visibility": 0.9600987248046071
+            },
+            "reason": "no-overlapping-prediction"
+          },
+          {
+            "dimension": "occlusion",
+            "stratum": "severe",
+            "imageId": "tless-p-000009-000217",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                403,
+                282,
+                448,
+                320
+              ],
+              "visibility": 0.20748412963581692
+            },
+            "reason": "no-overlapping-prediction"
+          },
+          {
+            "dimension": "lighting",
+            "stratum": "higher-luminance",
+            "imageId": "tless-p-000009-000437",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "higher-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                380,
+                271,
+                430,
+                322
+              ],
+              "visibility": 0.49134487350199735
+            },
+            "reason": "no-overlapping-prediction"
+          }
+        ],
+        "highConfidenceFalsePositives": [
+          {
+            "imageId": "tless-p-000008-000207",
+            "prediction": {
+              "classId": 9,
+              "xyxy": [
+                395.5122721195221,
+                121.82182252407074,
+                534.5899021625519,
+                332.10008561611176
+              ],
+              "score": 0.40721359848976135
+            }
+          },
+          {
+            "imageId": "tless-p-000020-000051",
+            "prediction": {
+              "classId": 7,
+              "xyxy": [
+                290.2875280380249,
+                268.283012509346,
+                472.87851333618164,
+                432.50488579273224
+              ],
+              "score": 0.37402820587158203
+            }
+          },
+          {
+            "imageId": "tless-p-000009-000118",
+            "prediction": {
+              "classId": 9,
+              "xyxy": [
+                264.24198657274246,
+                183.82005035877228,
+                482.996030151844,
+                315.5784112215042
+              ],
+              "score": 0.339185506105423
+            }
+          },
+          {
+            "imageId": "tless-p-000009-000118",
+            "prediction": {
+              "classId": 1,
+              "xyxy": [
+                380.119868516922,
+                132.31996357440948,
+                446.6252911090851,
+                199.6662551164627
+              ],
+              "score": 0.32835453748703003
+            }
+          },
+          {
+            "imageId": "tless-p-000009-000031",
+            "prediction": {
+              "classId": 1,
+              "xyxy": [
+                317.652508020401,
+                168.95519256591797,
+                393.7401044368744,
+                238.22801113128662
+              ],
+              "score": 0.3203262984752655
+            }
+          }
+        ]
+      }
+    },
+    "synthetic-only": {
+      "mAP50": {
+        "mean": 0.001028273481577285,
+        "sampleStdDev": 0.0008666186250155904,
+        "bySeed": [
+          0.0020125885653816044,
+          0.0006922271278404324,
+          0.0003800047515098179
+        ]
+      },
+      "mAP50To95": {
+        "mean": 0.00019547371977316586,
+        "sampleStdDev": 0.00014033508794475652,
+        "bySeed": [
+          0.00035423323216264547,
+          0.00014420979235606565,
+          8.797813480078646e-05
+        ]
+      },
+      "perClass": {
+        "1": {
+          "name": "T-LESS 01",
+          "support": 316,
+          "precision": {
+            "mean": 0.017130051778890563,
+            "sampleStdDev": 0.008897114061304518,
+            "bySeed": [
+              0.026954177897574125,
+              0.014820592823712949,
+              0.009615384615384616
+            ]
+          },
+          "recall": {
+            "mean": 0.06118143459915612,
+            "sampleStdDev": 0.03324040349491294,
+            "bySeed": [
+              0.0949367088607595,
+              0.060126582278481014,
+              0.028481012658227847
+            ]
+          },
+          "ap50": {
+            "mean": 0.002261301886314084,
+            "sampleStdDev": 0.001699701103041585,
+            "bySeed": [
+              0.004172708515591062,
+              0.0016914448660050841,
+              0.0009197522773461067
+            ]
+          },
+          "ap50To95": {
+            "mean": 0.000458552871316461,
+            "sampleStdDev": 0.00031988923575244807,
+            "bySeed": [
+              0.0008256331967908381,
+              0.0003106237902464215,
+              0.00023940162691212346
+            ]
+          }
+        },
+        "7": {
+          "name": "T-LESS 07",
+          "support": 60,
+          "precision": {
+            "mean": 0.0031755698584457776,
+            "sampleStdDev": 0.0025632310156553776,
+            "bySeed": [
+              0.001736111111111111,
+              0.006134969325153374,
+              0.0016556291390728477
+            ]
+          },
+          "recall": {
+            "mean": 0.022222222222222223,
+            "sampleStdDev": 0.009622504486493762,
+            "bySeed": [
+              0.016666666666666666,
+              0.016666666666666666,
+              0.03333333333333333
+            ]
+          },
+          "ap50": {
+            "mean": 0.000260878429304517,
+            "sampleStdDev": 0.00010576160740899244,
+            "bySeed": [
+              0.0003101228513256625,
+              0.00033303822993136753,
+              0.00013947420665652097
+            ]
+          },
+          "ap50To95": {
+            "mean": 5.228111029554466e-05,
+            "sampleStdDev": 5.122114981536198e-05,
+            "bySeed": [
+              3.244151502776797e-05,
+              0.00011045439519321391,
+              1.3947420665652096e-05
+            ]
+          }
+        },
+        "9": {
+          "name": "T-LESS 09",
+          "support": 60,
+          "precision": {
+            "mean": 0.0029810083323756433,
+            "sampleStdDev": 0.0035539711441992996,
+            "bySeed": [
+              0.007077856420626896,
+              0.0007262164124909223,
+              0.0011389521640091116
+            ]
+          },
+          "recall": {
+            "mean": 0.05,
+            "sampleStdDev": 0.057735026918962574,
+            "bySeed": [
+              0.11666666666666667,
+              0.016666666666666666,
+              0.016666666666666666
+            ]
+          },
+          "ap50": {
+            "mean": 0.0005626401291132535,
+            "sampleStdDev": 0.000859470868802357,
+            "bySeed": [
+              0.001554934329228089,
+              5.219828758484542e-05,
+              8.078777052682603e-05
+            ]
+          },
+          "ap50To95": {
+            "mean": 7.558717770749193e-05,
+            "sampleStdDev": 0.00011175106231422436,
+            "bySeed": [
+              0.00020462498466933038,
+              1.1551191628561552e-05,
+              1.0585356824583843e-05
+            ]
+          }
+        }
+      },
+      "trainingSeconds": {
+        "mean": 8.100038633330163,
+        "sampleStdDev": 0.06999807391059099,
+        "bySeed": [
+          8.04725150000013,
+          8.179440399995656,
+          8.073423999994702
+        ]
+      },
+      "representativeSeed": 17,
+      "errorBreakdown": {
+        "strata": {
+          "lighting": {
+            "lower-luminance": {
+              "images": 26,
+              "objects": 51,
+              "matched": 7,
+              "falsePositives": 664,
+              "missed": 44,
+              "recall": 0.13725490196078433
+            },
+            "higher-luminance": {
+              "images": 94,
+              "objects": 385,
+              "matched": 31,
+              "falsePositives": 1976,
+              "missed": 354,
+              "recall": 0.08051948051948052
+            }
+          },
+          "background": {
+            "lower-contrast": {
+              "images": 66,
+              "objects": 243,
+              "matched": 25,
+              "falsePositives": 1473,
+              "missed": 218,
+              "recall": 0.102880658436214
+            },
+            "higher-contrast": {
+              "images": 54,
+              "objects": 193,
+              "matched": 13,
+              "falsePositives": 1167,
+              "missed": 180,
+              "recall": 0.06735751295336788
+            }
+          },
+          "occlusion": {
+            "light-or-none": {
+              "objects": 227,
+              "matched": 27,
+              "missed": 200,
+              "recall": 0.11894273127753303
+            },
+            "partial": {
+              "objects": 105,
+              "matched": 7,
+              "missed": 98,
+              "recall": 0.06666666666666667
+            },
+            "severe": {
+              "objects": 104,
+              "matched": 4,
+              "missed": 100,
+              "recall": 0.038461538461538464
+            }
+          }
+        },
+        "representativeMisses": [
+          {
+            "dimension": "lighting",
+            "stratum": "lower-luminance",
+            "imageId": "tless-p-000009-000011",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                316,
+                326,
+                405,
+                378
+              ],
+              "visibility": 0.9588438579956017
+            },
+            "reason": "no-overlapping-prediction"
+          },
+          {
+            "dimension": "background",
+            "stratum": "lower-contrast",
+            "imageId": "tless-p-000009-000011",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                316,
+                326,
+                405,
+                378
+              ],
+              "visibility": 0.9588438579956017
+            },
+            "reason": "no-overlapping-prediction"
+          },
+          {
+            "dimension": "occlusion",
+            "stratum": "light-or-none",
+            "imageId": "tless-p-000009-000011",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                316,
+                326,
+                405,
+                378
+              ],
+              "visibility": 0.9588438579956017
+            },
+            "reason": "no-overlapping-prediction"
+          },
+          {
+            "dimension": "background",
+            "stratum": "higher-contrast",
+            "imageId": "tless-p-000009-000118",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "higher-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                256,
+                180,
+                306,
+                245
+              ],
+              "visibility": 0.9600987248046071
+            },
+            "reason": "no-overlapping-prediction"
+          },
+          {
+            "dimension": "occlusion",
+            "stratum": "partial",
+            "imageId": "tless-p-000009-000136",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "higher-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                413,
+                228,
+                464,
+                311
+              ],
+              "visibility": 0.7585067723818962
+            },
+            "reason": "localization-or-competing-box",
+            "prediction": {
+              "classId": 1,
+              "xyxy": [
+                392.5739550590515,
+                204.69565093517303,
+                479.65179920196533,
+                293.49452912807465
+              ],
+              "score": 0.2780833840370178
+            },
+            "iou": 0.38726329265200393
+          },
+          {
+            "dimension": "occlusion",
+            "stratum": "severe",
+            "imageId": "tless-p-000009-000217",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                403,
+                282,
+                448,
+                320
+              ],
+              "visibility": 0.20748412963581692
+            },
+            "reason": "no-overlapping-prediction"
+          },
+          {
+            "dimension": "lighting",
+            "stratum": "higher-luminance",
+            "imageId": "tless-p-000009-000437",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "higher-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                380,
+                271,
+                430,
+                322
+              ],
+              "visibility": 0.49134487350199735
+            },
+            "reason": "no-overlapping-prediction"
+          }
+        ],
+        "highConfidenceFalsePositives": [
+          {
+            "imageId": "tless-p-000008-000012",
+            "prediction": {
+              "classId": 9,
+              "xyxy": [
+                194.9879077076912,
+                162.5972718000412,
+                311.0730913281441,
+                257.15372264385223
+              ],
+              "score": 0.9956921935081482
+            }
+          },
+          {
+            "imageId": "tless-p-000008-000272",
+            "prediction": {
+              "classId": 9,
+              "xyxy": [
+                378.37570667266846,
+                321.10969573259354,
+                493.7700319290161,
+                368.7405529618263
+              ],
+              "score": 0.9950049519538879
+            }
+          },
+          {
+            "imageId": "tless-p-000017-000050",
+            "prediction": {
+              "classId": 1,
+              "xyxy": [
+                448.3563280105591,
+                145.59395134449005,
+                487.99150586128235,
+                188.396435379982
+              ],
+              "score": 0.9936419129371643
+            }
+          },
+          {
+            "imageId": "tless-p-000008-000172",
+            "prediction": {
+              "classId": 9,
+              "xyxy": [
+                365.0876712799072,
+                257.99536764621735,
+                454.348726272583,
+                331.5894252061844
+              ],
+              "score": 0.9931232333183289
+            }
+          },
+          {
+            "imageId": "tless-p-000009-000031",
+            "prediction": {
+              "classId": 1,
+              "xyxy": [
+                686.1963683366776,
+                241.311816573143,
+                714.5116585493088,
+                297.45395958423615
+              ],
+              "score": 0.992548942565918
+            }
+          }
+        ]
+      }
+    },
+    "real-plus-synthetic": {
+      "mAP50": {
+        "mean": 0.027385385093612793,
+        "sampleStdDev": 0.005087058557448967,
+        "bySeed": [
+          0.03273543709331804,
+          0.02261015137373527,
+          0.026810566813785068
+        ]
+      },
+      "mAP50To95": {
+        "mean": 0.00810249399894539,
+        "sampleStdDev": 0.002870655155623444,
+        "bySeed": [
+          0.011347280590551548,
+          0.005893431287110478,
+          0.007066770119174147
+        ]
+      },
+      "perClass": {
+        "1": {
+          "name": "T-LESS 01",
+          "support": 316,
+          "precision": {
+            "mean": 0.13848566308243726,
+            "sampleStdDev": 0.06356266972235365,
+            "bySeed": [
+              0.16129032258064516,
+              0.06666666666666667,
+              0.1875
+            ]
+          },
+          "recall": {
+            "mean": 0.013713080168776372,
+            "sampleStdDev": 0.0065875506312219395,
+            "bySeed": [
+              0.015822784810126583,
+              0.006329113924050633,
+              0.0189873417721519
+            ]
+          },
+          "ap50": {
+            "mean": 0.008330990649708428,
+            "sampleStdDev": 0.005721885168057385,
+            "bySeed": [
+              0.007458073687889272,
+              0.0030957225980918295,
+              0.014439175663144182
+            ]
+          },
+          "ap50To95": {
+            "mean": 0.003263282443491125,
+            "sampleStdDev": 0.003950878936873543,
+            "bySeed": [
+              0.001399788481752488,
+              0.0005887866337605446,
+              0.007801272214960343
+            ]
+          }
+        },
+        "7": {
+          "name": "T-LESS 07",
+          "support": 60,
+          "precision": {
+            "mean": 0.0,
+            "sampleStdDev": 0.0,
+            "bySeed": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          "recall": {
+            "mean": 0.0,
+            "sampleStdDev": 0.0,
+            "bySeed": [
+              0.0,
+              0.0,
+              0.0
+            ]
+          },
+          "ap50": {
+            "mean": 0.020023203361194532,
+            "sampleStdDev": 0.004669575694258282,
+            "bySeed": [
+              0.019501036865695143,
+              0.01563665885086795,
+              0.024931914367020507
+            ]
+          },
+          "ap50To95": {
+            "mean": 0.004809167289940916,
+            "sampleStdDev": 0.0013171308311362624,
+            "bySeed": [
+              0.004248011282351292,
+              0.00386554695290641,
+              0.006313943634565047
+            ]
+          }
+        },
+        "9": {
+          "name": "T-LESS 09",
+          "support": 60,
+          "precision": {
+            "mean": 0.24444444444444444,
+            "sampleStdDev": 0.07698003589195009,
+            "bySeed": [
+              0.3333333333333333,
+              0.2,
+              0.2
+            ]
+          },
+          "recall": {
+            "mean": 0.05,
+            "sampleStdDev": 0.0,
+            "bySeed": [
+              0.05,
+              0.05,
+              0.05
+            ]
+          },
+          "ap50": {
+            "mean": 0.05380196126993542,
+            "sampleStdDev": 0.015633377263685598,
+            "bySeed": [
+              0.07124720072636971,
+              0.049098072672246036,
+              0.04106061041119051
+            ]
+          },
+          "ap50To95": {
+            "mean": 0.016235032263404132,
+            "sampleStdDev": 0.010968532105972447,
+            "bySeed": [
+              0.028394042007550864,
+              0.013225960274664479,
+              0.007085094507997051
+            ]
+          }
+        }
+      },
+      "trainingSeconds": {
+        "mean": 19.57806796666652,
+        "sampleStdDev": 0.2047535199382341,
+        "bySeed": [
+          19.75295819999883,
+          19.628405499999644,
+          19.352840200001083
+        ]
+      },
+      "representativeSeed": 17,
+      "errorBreakdown": {
+        "strata": {
+          "lighting": {
+            "lower-luminance": {
+              "images": 26,
+              "objects": 51,
+              "matched": 5,
+              "falsePositives": 25,
+              "missed": 46,
+              "recall": 0.09803921568627451
+            },
+            "higher-luminance": {
+              "images": 94,
+              "objects": 385,
+              "matched": 3,
+              "falsePositives": 20,
+              "missed": 382,
+              "recall": 0.007792207792207792
+            }
+          },
+          "background": {
+            "lower-contrast": {
+              "images": 66,
+              "objects": 243,
+              "matched": 6,
+              "falsePositives": 23,
+              "missed": 237,
+              "recall": 0.024691358024691357
+            },
+            "higher-contrast": {
+              "images": 54,
+              "objects": 193,
+              "matched": 2,
+              "falsePositives": 22,
+              "missed": 191,
+              "recall": 0.010362694300518135
+            }
+          },
+          "occlusion": {
+            "light-or-none": {
+              "objects": 227,
+              "matched": 7,
+              "missed": 220,
+              "recall": 0.030837004405286344
+            },
+            "partial": {
+              "objects": 105,
+              "matched": 1,
+              "missed": 104,
+              "recall": 0.009523809523809525
+            },
+            "severe": {
+              "objects": 104,
+              "matched": 0,
+              "missed": 104,
+              "recall": 0.0
+            }
+          }
+        },
+        "representativeMisses": [
+          {
+            "dimension": "lighting",
+            "stratum": "lower-luminance",
+            "imageId": "tless-p-000009-000011",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                316,
+                326,
+                405,
+                378
+              ],
+              "visibility": 0.9588438579956017
+            },
+            "reason": "localization-or-competing-box",
+            "prediction": {
+              "classId": 1,
+              "xyxy": [
+                352.93783128261566,
+                275.41735768318176,
+                402.30054795742035,
+                344.08416867256165
+              ],
+              "score": 0.4067619740962982
+            },
+            "iou": 0.12529075710411103
+          },
+          {
+            "dimension": "background",
+            "stratum": "lower-contrast",
+            "imageId": "tless-p-000009-000011",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                316,
+                326,
+                405,
+                378
+              ],
+              "visibility": 0.9588438579956017
+            },
+            "reason": "localization-or-competing-box",
+            "prediction": {
+              "classId": 1,
+              "xyxy": [
+                352.93783128261566,
+                275.41735768318176,
+                402.30054795742035,
+                344.08416867256165
+              ],
+              "score": 0.4067619740962982
+            },
+            "iou": 0.12529075710411103
+          },
+          {
+            "dimension": "occlusion",
+            "stratum": "light-or-none",
+            "imageId": "tless-p-000009-000011",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                316,
+                326,
+                405,
+                378
+              ],
+              "visibility": 0.9588438579956017
+            },
+            "reason": "localization-or-competing-box",
+            "prediction": {
+              "classId": 1,
+              "xyxy": [
+                352.93783128261566,
+                275.41735768318176,
+                402.30054795742035,
+                344.08416867256165
+              ],
+              "score": 0.4067619740962982
+            },
+            "iou": 0.12529075710411103
+          },
+          {
+            "dimension": "occlusion",
+            "stratum": "partial",
+            "imageId": "tless-p-000009-000064",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                414,
+                224,
+                467,
+                311
+              ],
+              "visibility": 0.8493859082094376
+            },
+            "reason": "below-operating-score",
+            "prediction": {
+              "classId": 1,
+              "xyxy": [
+                401.7001283168793,
+                237.55400598049164,
+                465.24452090263367,
+                321.14114463329315
+              ],
+              "score": 0.12908199429512024
+            },
+            "iou": 0.6111111562702956
+          },
+          {
+            "dimension": "background",
+            "stratum": "higher-contrast",
+            "imageId": "tless-p-000009-000118",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "higher-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                310,
+                180,
+                393,
+                230
+              ],
+              "visibility": 0.9621774478614351
+            },
+            "reason": "no-overlapping-prediction"
+          },
+          {
+            "dimension": "occlusion",
+            "stratum": "severe",
+            "imageId": "tless-p-000009-000217",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "lower-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                403,
+                282,
+                448,
+                320
+              ],
+              "visibility": 0.20748412963581692
+            },
+            "reason": "no-overlapping-prediction"
+          },
+          {
+            "dimension": "lighting",
+            "stratum": "higher-luminance",
+            "imageId": "tless-p-000009-000437",
+            "scene": "tless-primesense-scene-000009",
+            "conditions": {
+              "lighting": "higher-luminance",
+              "background": "lower-contrast"
+            },
+            "reference": {
+              "classId": 1,
+              "xyxy": [
+                380,
+                271,
+                430,
+                322
+              ],
+              "visibility": 0.49134487350199735
+            },
+            "reason": "no-overlapping-prediction"
+          }
+        ],
+        "highConfidenceFalsePositives": [
+          {
+            "imageId": "tless-p-000018-000461",
+            "prediction": {
+              "classId": 1,
+              "xyxy": [
+                364.95647370815277,
+                162.4960470199585,
+                426.5527242422104,
+                219.42904114723206
+              ],
+              "score": 0.6096482872962952
+            }
+          },
+          {
+            "imageId": "tless-p-000018-000391",
+            "prediction": {
+              "classId": 1,
+              "xyxy": [
+                173.31885874271393,
+                165.30281782150269,
+                221.05489075183868,
+                217.67122149467468
+              ],
+              "score": 0.606586754322052
+            }
+          },
+          {
+            "imageId": "tless-p-000009-000064",
+            "prediction": {
+              "classId": 1,
+              "xyxy": [
+                469.9067008495331,
+                203.00049036741257,
+                523.3690094947815,
+                306.2127014994621
+              ],
+              "score": 0.5896387100219727
+            }
+          },
+          {
+            "imageId": "tless-p-000008-000172",
+            "prediction": {
+              "classId": 1,
+              "xyxy": [
+                479.47162091732025,
+                160.99609673023224,
+                522.2066742181778,
+                231.00390493869781
+              ],
+              "score": 0.519854724407196
+            }
+          },
+          {
+            "imageId": "tless-p-000009-000195",
+            "prediction": {
+              "classId": 7,
+              "xyxy": [
+                277.77397334575653,
+                159.69953656196594,
+                480.40864169597626,
+                294.1226255893707
+              ],
+              "score": 0.47980910539627075
+            }
+          }
+        ]
+      }
+    }
+  },
+  "evidence": {
+    "realDataset": {
+      "dataset": "T-LESS",
+      "project": "https://cmp.felk.cvut.cz/t-less/",
+      "citation": "Hoda\u0148 et al., T-LESS: An RGB-D Dataset for 6D Pose Estimation of Texture-less Objects, WACV 2017",
+      "license": {
+        "name": "CC BY 4.0",
+        "url": "https://creativecommons.org/licenses/by/4.0/"
+      },
+      "archiveRevision": "5fd309a04476a842d93abfb584fba9ee7caecdf1",
+      "archives": [
+        {
+          "file": "tless_test_primesense_bop19.zip",
+          "url": "https://huggingface.co/datasets/bop-benchmark/tless/resolve/5fd309a04476a842d93abfb584fba9ee7caecdf1/tless_test_primesense_bop19.zip",
+          "byteSize": 825276992,
+          "sha256": "1a18f6bbfb5ac4ced8529f7a35225adfed88c0f62ef38067933e2b541ef1d00b",
+          "sha256Verification": "published Git LFS pointer at pinned revision",
+          "downloadedBytes": 208516999
+        },
+        {
+          "file": "tless_models.zip",
+          "url": "https://huggingface.co/datasets/bop-benchmark/tless/resolve/5fd309a04476a842d93abfb584fba9ee7caecdf1/tless_models.zip",
+          "byteSize": 33468762,
+          "sha256": "6a29c59766b8d2af05e62e71739f0ca7243ad81bc3c7f9a24925504a8cb37928",
+          "sha256Verification": "published Git LFS pointer at pinned revision",
+          "downloadedBytes": 1537988
+        }
+      ],
+      "splitSelection": {
+        "trainSceneIds": [
+          2,
+          5,
+          6,
+          7,
+          11,
+          19
+        ],
+        "testSceneIds": [
+          8,
+          9,
+          12,
+          17,
+          18,
+          20
+        ],
+        "classIds": [
+          1,
+          7,
+          9
+        ],
+        "description": "Complete acquisition scene groups are assigned to one split. RGB entries are selected at temporal midpoints of equal-count bins per scene. Each split includes one negative scene.",
+        "visibility": "BOP scene_gt_info visib_fract. All positive-visibility selected objects are included.",
+        "bbox": "BOP bbox_visib stores inclusive extrema as x,y,maxX-x,maxY-y. The exported pixel edges are x,y,x+w+1,y+h+1, with exclusive maxima.",
+        "bboxSource": "https://github.com/thodan/bop_toolkit/blob/master/scripts/calc_gt_info.py"
+      },
+      "conditions": {
+        "lighting": "Mean 8-bit RGB image luminance after Pillow grayscale conversion; bins split at real-train median.",
+        "lightingCutoff": 84.15050797325102,
+        "background": "Standard deviation of 8-bit luminance outside all visible ground-truth bounding boxes, including unselected object IDs; bins split at real-train median.",
+        "backgroundCutoff": 74.33842733841331
+      }
+    },
+    "syntheticCapture": {
+      "rendererBuild": {
+        "compiler": "MSVC-19.51.36260.0",
+        "configuration": "Release",
+        "revision": "96e5f2b02559808ee24062e0c14fd43a73de2240"
+      },
+      "vulkanDevice": {
+        "apiVersion": 4211029,
+        "deviceId": 7809,
+        "driverId": 4,
+        "driverInfo": "610.88",
+        "driverName": "NVIDIA",
+        "driverVersion": 2559967232,
+        "name": "NVIDIA GeForce RTX 2080 SUPER",
+        "vendorId": 4318
+      },
+      "cad": [
+        {
+          "classId": 1,
+          "file": "obj_000001.ply",
+          "sha256": "630a743d841285cdf9d94b1ad30b45c99b13e2d92bb7726e7f50b811844d9675",
+          "byteSize": 3642158
+        },
+        {
+          "classId": 7,
+          "file": "obj_000007.ply",
+          "sha256": "da526fe974d4184986022ad353c559019cb4bd98a0b20b3219d59b9e8b2935c7",
+          "byteSize": 704309
+        },
+        {
+          "classId": 9,
+          "file": "obj_000009.ply",
+          "sha256": "70ae1591eb1ed458f337dae12086049d8ead6d9225057df39947325deeb7bdf8",
+          "byteSize": 575957
+        }
+      ],
+      "seed": 465,
+      "frameCount": 192,
+      "distinctRgbCount": 192,
+      "measuredOcclusionFrames": 67,
+      "classBoxCounts": {
+        "1": 184,
+        "7": 192,
+        "9": 191
+      },
+      "boxConvention": "visible UINT InstanceID bounds, top-left XYXY with exclusive maxima"
+    },
+    "independentMetricCheck": {
+      "agreed": true,
+      "evaluator": "pycocotools 2.0.11",
+      "trials": [
+        {
+          "trial": "real-only-17",
+          "measured": {
+            "coco-default": {
+              "mAP50": 0.03528355236862382,
+              "mAP50To95": 0.00866564311656151
+            },
+            "fixed-benchmark-grid": {
+              "mAP50": 0.0353005180761337,
+              "mAP50To95": 0.008668332512022871
+            }
+          },
+          "delta": {
+            "mAP50": 0.0,
+            "mAP50To95": -1.734723475976807e-18
+          },
+          "perClassDeltas": {
+            "1": [
+              0.0,
+              0.0
+            ],
+            "7": [
+              0.0,
+              -4.336808689942018e-19
+            ],
+            "9": [
+              0.0,
+              0.0
+            ]
+          }
+        },
+        {
+          "trial": "real-only-29",
+          "measured": {
+            "coco-default": {
+              "mAP50": 0.016283450567602168,
+              "mAP50To95": 0.00356594719702169
+            },
+            "fixed-benchmark-grid": {
+              "mAP50": 0.016290581224156733,
+              "mAP50To95": 0.0035670764246949174
+            }
+          },
+          "delta": {
+            "mAP50": 0.0,
+            "mAP50To95": 0.0
+          },
+          "perClassDeltas": {
+            "1": [
+              1.734723475976807e-18,
+              2.168404344971009e-19
+            ],
+            "7": [
+              0.0,
+              8.673617379884035e-19
+            ],
+            "9": [
+              0.0,
+              8.673617379884035e-19
+            ]
+          }
+        },
+        {
+          "trial": "real-only-43",
+          "measured": {
+            "coco-default": {
+              "mAP50": 0.025947455139452364,
+              "mAP50To95": 0.006298474043247867
+            },
+            "fixed-benchmark-grid": {
+              "mAP50": 0.025954229543045822,
+              "mAP50To95": 0.0063018583941453765
+            }
+          },
+          "delta": {
+            "mAP50": -3.469446951953614e-18,
+            "mAP50To95": 8.673617379884035e-19
+          },
+          "perClassDeltas": {
+            "1": [
+              1.734723475976807e-18,
+              -4.336808689942018e-19
+            ],
+            "7": [
+              -6.938893903907228e-18,
+              0.0
+            ],
+            "9": [
+              -6.938893903907228e-18,
+              0.0
+            ]
+          }
+        },
+        {
+          "trial": "real-plus-synthetic-17",
+          "measured": {
+            "coco-default": {
+              "mAP50": 0.03273543709331804,
+              "mAP50To95": 0.011342606389640799
+            },
+            "fixed-benchmark-grid": {
+              "mAP50": 0.03273543709331804,
+              "mAP50To95": 0.011347280590551546
+            }
+          },
+          "delta": {
+            "mAP50": 0.0,
+            "mAP50To95": -1.734723475976807e-18
+          },
+          "perClassDeltas": {
+            "1": [
+              0.0,
+              2.168404344971009e-19
+            ],
+            "7": [
+              -3.469446951953614e-18,
+              -8.673617379884035e-19
+            ],
+            "9": [
+              0.0,
+              0.0
+            ]
+          }
+        },
+        {
+          "trial": "real-plus-synthetic-29",
+          "measured": {
+            "coco-default": {
+              "mAP50": 0.022600452406320696,
+              "mAP50To95": 0.005892399695228164
+            },
+            "fixed-benchmark-grid": {
+              "mAP50": 0.022610151373735274,
+              "mAP50To95": 0.005893431287110477
+            }
+          },
+          "delta": {
+            "mAP50": 3.469446951953614e-18,
+            "mAP50To95": -8.673617379884035e-19
+          },
+          "perClassDeltas": {
+            "1": [
+              0.0,
+              -1.0842021724855044e-19
+            ],
+            "7": [
+              0.0,
+              -4.336808689942018e-19
+            ],
+            "9": [
+              0.0,
+              1.734723475976807e-18
+            ]
+          }
+        },
+        {
+          "trial": "real-plus-synthetic-43",
+          "measured": {
+            "coco-default": {
+              "mAP50": 0.026786914347014017,
+              "mAP50To95": 0.007061677666989148
+            },
+            "fixed-benchmark-grid": {
+              "mAP50": 0.026810566813785068,
+              "mAP50To95": 0.007066770119174146
+            }
+          },
+          "delta": {
+            "mAP50": 0.0,
+            "mAP50To95": -8.673617379884035e-19
+          },
+          "perClassDeltas": {
+            "1": [
+              -1.734723475976807e-18,
+              -8.673617379884035e-19
+            ],
+            "7": [
+              0.0,
+              0.0
+            ],
+            "9": [
+              0.0,
+              -8.673617379884035e-19
+            ]
+          }
+        },
+        {
+          "trial": "synthetic-only-17",
+          "measured": {
+            "coco-default": {
+              "mAP50": 0.0020125885653816044,
+              "mAP50To95": 0.0003542332321626454
+            },
+            "fixed-benchmark-grid": {
+              "mAP50": 0.0020125885653816044,
+              "mAP50To95": 0.0003542332321626454
+            }
+          },
+          "delta": {
+            "mAP50": 0.0,
+            "mAP50To95": -5.421010862427522e-20
+          },
+          "perClassDeltas": {
+            "1": [
+              8.673617379884035e-19,
+              1.0842021724855044e-19
+            ],
+            "7": [
+              -5.421010862427522e-20,
+              0.0
+            ],
+            "9": [
+              4.336808689942018e-19,
+              5.421010862427522e-20
+            ]
+          }
+        },
+        {
+          "trial": "synthetic-only-29",
+          "measured": {
+            "coco-default": {
+              "mAP50": 0.0006922271278404324,
+              "mAP50To95": 0.00014420979235606562
+            },
+            "fixed-benchmark-grid": {
+              "mAP50": 0.0006922271278404324,
+              "mAP50To95": 0.00014420979235606562
+            }
+          },
+          "delta": {
+            "mAP50": 0.0,
+            "mAP50To95": -2.710505431213761e-20
+          },
+          "perClassDeltas": {
+            "1": [
+              0.0,
+              0.0
+            ],
+            "7": [
+              5.421010862427522e-20,
+              1.3552527156068805e-20
+            ],
+            "9": [
+              6.776263578034403e-21,
+              0.0
+            ]
+          }
+        },
+        {
+          "trial": "synthetic-only-43",
+          "measured": {
+            "coco-default": {
+              "mAP50": 0.0003800047515098179,
+              "mAP50To95": 8.797813480078646e-05
+            },
+            "fixed-benchmark-grid": {
+              "mAP50": 0.0003800047515098179,
+              "mAP50To95": 8.797813480078646e-05
+            }
+          },
+          "delta": {
+            "mAP50": 0.0,
+            "mAP50To95": 0.0
+          },
+          "perClassDeltas": {
+            "1": [
+              1.0842021724855044e-19,
+              0.0
+            ],
+            "7": [
+              0.0,
+              0.0
+            ],
+            "9": [
+              0.0,
+              0.0
+            ]
+          }
+        }
+      ]
+    },
+    "inSampleFitCheck": {
+      "scope": "real-only in-sample fit check, separate from held-out benchmark",
+      "seed": 17,
+      "mAP50": 0.9933993399339934,
+      "mAP50To95": 0.9662263610821884,
+      "initializationSha256": "1f5caaf8afb519ade57c8b572bc5b47d3dd467b79df4bfb2b7928dd91ebb17f2",
+      "firstLoss": 6.142694473266602,
+      "lastLoss": 0.04814715310931206
+    },
+    "repeatedSeed": {
+      "seed": 17,
+      "predictionSha256": {
+        "real-only": "525880afe50dbe182e9f0932cb7ea152cfb8e035fb2575f6577dec0887ec3537",
+        "synthetic-only": "c3debfdd1f6efcb49e2c2d2673345c39b2b9d4252cea12645119a104a71e96c7",
+        "real-plus-synthetic": "e98fd7fbd5bbde32326979edc2c2b87dd2683ab8db65d196b821e3af08622ecc"
+      },
+      "identicalLossesAndMetrics": true
+    }
+  }
+}
