@@ -258,6 +258,7 @@ void CameraWorkspaceControls::drawTile(const CameraWorkspaceTileView& tile) {
   const auto name = tile.robotId.empty() ? tile.cameraId : std::format("{} / {}", tile.robotId, tile.cameraId);
   ImGui::SeparatorText(name.c_str());
   if (drawFrame(tile, pinned_ == tile.id)) drawnTiles_.push_back(tile.id);
+  if (tile.frameTimeNs) labelTime("Frame", *tile.frameTimeNs);
   if (ImGui::Button(pinned_ == tile.id ? "Unpin###CameraTilePin" : "Pin###CameraTilePin"))
     pinned_ = pinned_ == tile.id ? std::nullopt : std::optional{tile.id};
   sameLineIfFits("Remove");
@@ -288,7 +289,6 @@ void CameraWorkspaceControls::drawTile(const CameraWorkspaceTileView& tile) {
   if (tile.ageMs && tile.skewMs) ImGui::TextWrapped("Age %.0f ms  ·  Skew %+.0f ms", *tile.ageMs, *tile.skewMs);
   else if (tile.ageMs) ImGui::TextWrapped("Age %.0f ms", *tile.ageMs);
   else if (tile.skewMs) ImGui::TextWrapped("Skew %+.0f ms", *tile.skewMs);
-  if (tile.frameTimeNs) labelTime("Frame", *tile.frameTimeNs);
   if (tile.sessionTimeNs) labelTime("Session", *tile.sessionTimeNs);
   if (tile.requestedTimeNs && tile.requestedTimeNs != tile.frameTimeNs) labelTime("Requested", *tile.requestedTimeNs);
   if (!tile.streamDetails.empty() && ImGui::CollapsingHeader("Stream details"))
