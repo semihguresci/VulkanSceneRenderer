@@ -225,7 +225,8 @@ device after the worker finishes. Seeks and stream changes stay on the worker.
 backend, device and fallback reason. Export receipts and encoded camera segment
 receipts record the selected encoder. [Hardware video diagnostics](renderer-telemetry.md#hardware-video)
 
-Run the four-track Windows comparison from a Visual Studio developer shell.
+Run the four-track Windows comparison from a Visual Studio developer shell
+with a Ninja Release build.
 Point `$x264` to an FFmpeg executable with the `libx264` encoder for generating
 the numbered fixtures. `$ffmpeg` and `$ffprobe` independently check the output.
 

@@ -1,0 +1,148 @@
+#include "Container/media/VideoDecoder.h"
+#include "Container/media/VideoEncoder.h"
+
+#include <array>
+#include <chrono>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+namespace {
+
+using namespace container::video;
+using Clock = std::chrono::steady_clock;
+using Json = nlohmann::json;
+
+double elapsed(Clock::time_point start) {
+  return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+Json timeBase(TimeBase value) {
+  return {{"numerator", value.numerator}, {"denominator", value.denominator}};
+}
+
+Json hardware(const VideoHardwareInfo& info) {
+  return {{"backend", videoHardwareBackendName(info.backend)}, {"device", info.device},
+          {"reason", info.reason}, {"surfaceLimit", info.surfaceLimit}};
+}
+
+Json pixel(const VideoFrame& frame, uint32_t x, uint32_t y) {
+  constexpr uint32_t chartWidth = 192, chartHeight = 112;
+  const auto column = (x * frame.width + frame.width / 2) / chartWidth;
+  const auto row = (y * frame.height + frame.height / 2) / chartHeight;
+  const auto offset = (std::size_t(row) * frame.width + column) * 4;
+  return {frame.rgba.at(offset), frame.rgba.at(offset + 1), frame.rgba.at(offset + 2)};
+}
+
+uint32_t frameId(const VideoFrame& frame) {
+  uint32_t id{};
+  for (uint32_t bit = 0; bit < 10; ++bit) {
+    const uint32_t x = 24 + 24 * (bit < 4 ? bit : bit - 4);
+    const auto rgb = pixel(frame, x, bit < 4 ? 40 : 53);
+    if (rgb[0].get<unsigned>() + rgb[1].get<unsigned>() + rgb[2].get<unsigned>() > 384)
+      id |= 1u << bit;
+  }
+  return id;
+}
+
+Json palette(const VideoFrame& frame) {
+  auto colors = Json::array();
+  for (uint32_t y : {70, 98})
+    for (uint32_t x : {32, 96, 160}) colors.push_back(pixel(frame, x, y));
+  return colors;
+}
+
+Json frameWitness(const VideoFrame& frame) {
+  return {{"id", frameId(frame)}, {"pts", frame.pts}, {"width", frame.width}, {"height", frame.height},
+          {"rgbaBytes", frame.rgba.size()}, {"hardware", hardware(frame.hardware)}, {"rgb", palette(frame)}};
+}
+
+Json run(const std::filesystem::path& input, const std::filesystem::path& output) {
+  const auto start = Clock::now();
+  VideoDecoder decoder(input);
+  const auto source = decoder.description();
+  auto current = decoder.next();
+  if (!current) throw std::runtime_error("Decoded no frames");
+  const double firstFrameSeconds = elapsed(start);
+  const auto firstPts = current->pts;
+  std::unique_ptr<VideoEncoder> encoder;
+  if (!output.empty()) {
+    if (std::filesystem::exists(output)) throw std::runtime_error("Refusing to overwrite benchmark output");
+    encoder = std::make_unique<VideoEncoder>(output, VideoEncoderSettings{.width = current->width,
+        .height = current->height, .timeBase = source.timeBase, .bitrateBitsPerSecond = 5'000'000});
+  }
+  Json frames = Json::array();
+  int64_t previousDuration{};
+  while (current) {
+    auto next = decoder.next();
+    const auto duration = next ? next->pts - current->pts : current->durationPts.value_or(previousDuration);
+    if (duration <= 0) throw std::runtime_error("Expected a positive frame interval");
+    auto row = frameWitness(*current);
+    row["durationPts"] = duration;
+    if (encoder) {
+      const auto encoded = encoder->append(current->rgba, current->pts - firstPts, duration);
+      row["encodedPts"] = encoded.pts;
+      row["encodedDurationPts"] = encoded.durationPts;
+    }
+    frames.push_back(std::move(row));
+    previousDuration = duration;
+    current = std::move(next);
+  }
+  auto result = Json{{"codec", source.codec}, {"pixelFormat", source.pixelFormat}, {"width", source.width},
+      {"height", source.height}, {"timeBase", timeBase(source.timeBase)}, {"firstFrameSeconds", firstFrameSeconds},
+      {"decodeHardware", hardware(source.hardware)}, {"frames", std::move(frames)}};
+  if (encoder) {
+    encoder->finish();
+    result["encodeHardware"] = hardware(encoder->hardware());
+    result["encodeTimeBase"] = timeBase(encoder->outputTimeBase());
+  } else if (result["frames"].size() > 5) {
+    const auto target = result["frames"][5]["pts"].get<int64_t>();
+    const auto found = decoder.seek(target);
+    if (!found) throw std::runtime_error("Seek did not return the selected witness frame");
+    result["seek"] = frameWitness(*found);
+  }
+  result["seconds"] = elapsed(start);
+  return result;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 3 || argc > 6) {
+    std::cerr << "Usage: video_hardware_probe OUTPUT_DIRECTORY|- VIDEO [VIDEO ...]\n";
+    return 2;
+  }
+  const auto start = Clock::now();
+  const auto count = static_cast<std::size_t>(argc - 2);
+  const bool encode = std::string_view(argv[1]) != "-";
+  const std::filesystem::path directory = encode ? argv[1] : "";
+  if (encode && !std::filesystem::is_directory(directory)) {
+    std::cerr << "Expected an existing output directory\n";
+    return 2;
+  }
+  std::vector<Json> results(count);
+  std::vector<std::jthread> workers;
+  workers.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    workers.emplace_back([&, i] {
+      try {
+        const auto output = encode ? directory / ("probe-" + std::to_string(i + 1) + ".mp4") : std::filesystem::path{};
+        results[i] = run(argv[i + 2], output);
+      } catch (const std::exception& failure) {
+        results[i] = {{"error", failure.what()}};
+      }
+    });
+  }
+  for (auto& worker : workers) worker.join();
+  bool failed = false;
+  for (const auto& result : results) failed |= result.contains("error");
+  std::cout << Json{{"tracks", std::move(results)}, {"seconds", elapsed(start)}}.dump() << '\n';
+  return failed ? 1 : 0;
+}
