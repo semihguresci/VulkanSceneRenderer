@@ -8,6 +8,7 @@
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/SwapChainManager.h"
+#include "Container/utility/VulkanLoaderVersionError.h"
 #include "Container/utility/WindowManager.h"
 
 #include <cstdlib>
@@ -54,6 +55,12 @@ int writeDatasetDiagnostics(const AppConfig& config, const std::filesystem::path
         {"colorFormat", vk::to_string(static_cast<vk::Format>(offscreen.imageFormat()))},
         {"transferSource", offscreen.supportsTransferSrc()}});
     result["ok"] = true;
+  } catch (const gpu::VulkanLoaderVersionError& error) {
+    const auto detected = error.detectedApiVersion();
+    result["error"] = {{"stage", "vulkan-loader"}, {"message", error.what()},
+        {"requiredApiVersion", error.requiredApiVersion()},
+        {"detectedApiVersion", detected ? json(*detected) : json(nullptr)},
+        {"action", "Restore the Vulkan loader from the matching capture package or update the system Vulkan runtime to 1.4 or newer."}};
   } catch (const std::exception& error) {
     result["error"] = {{"stage", stage}, {"message", error.what()},
         {"action", stage == "vulkan-device" ? "Install or update a compatible Vulkan 1.4 GPU driver and check the active ICD."

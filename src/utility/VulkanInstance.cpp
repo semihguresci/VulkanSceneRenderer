@@ -2,6 +2,7 @@
 #include "Container/renderer/pathtracing/ReferenceDlssReconstructor.h"
 #include "Container/renderer/temporal/DlssUpscaler.h"
 #include "Container/utility/Platform.h"
+#include "Container/utility/VulkanLoaderVersionError.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -86,9 +87,10 @@ std::string addDlssInstanceExtensions(std::vector<const char*>& enabled,
 VulkanInstance::VulkanInstance(const InstanceCreateInfo& createInfo) {
   context_ = std::make_unique<vk::raii::Context>();
   uint32_t loaderVersion = VK_API_VERSION_1_0;
-  if (vkEnumerateInstanceVersion(&loaderVersion) != VK_SUCCESS ||
-      loaderVersion < createInfo.apiVersion)
-    throw std::runtime_error("Vulkan 1.4 loader required; update the Vulkan runtime");
+  if (vkEnumerateInstanceVersion(&loaderVersion) != VK_SUCCESS)
+    throw VulkanLoaderVersionError(createInfo.apiVersion, std::nullopt);
+  if (loaderVersion < createInfo.apiVersion)
+    throw VulkanLoaderVersionError(createInfo.apiVersion, loaderVersion);
   auto layers = createInfo.additionalLayers;
   if (createInfo.enableValidationLayers)
     layers.insert(layers.end(), createInfo.validationLayers.begin(), createInfo.validationLayers.end());

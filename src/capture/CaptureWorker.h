@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
+#include <stdexcept>
 #include <string_view>
 
 #include <nlohmann/json_fwd.hpp>
@@ -9,6 +11,14 @@
 namespace container::capture::detail {
 
 struct SamplePlan;
+
+class RendererStartupError : public std::runtime_error {
+ public:
+  RendererStartupError(std::uint32_t status, const char* message)
+      : std::runtime_error(message), exitStatus(status) {}
+
+  const std::uint32_t exitStatus;
+};
 
 inline constexpr std::array<std::string_view, 4> datasetFiles{
     "labels.json", "frame-00000000.json", "frame-00000000.exr", "dataset.json"};

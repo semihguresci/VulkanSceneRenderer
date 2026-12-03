@@ -160,6 +160,22 @@ std::wstring quoteArgument(const std::wstring& argument) {
       std::system_category().message(static_cast<int>(GetLastError())));
 }
 
+const char* rendererStartupMessage(uint32_t status) noexcept {
+  // CreateProcess can succeed before Windows resolves the renderer's DLL imports.
+  switch (status) {
+    case 0xC0000135u: // STATUS_DLL_NOT_FOUND
+      return "Windows could not start the renderer because a required DLL was missing.";
+    case 0xC0000138u: // STATUS_ORDINAL_NOT_FOUND
+    case 0xC0000139u: // STATUS_ENTRYPOINT_NOT_FOUND
+      return "Windows could not start the renderer because a DLL lacked a required entry point.";
+    case 0xC000007Bu: // STATUS_INVALID_IMAGE_FORMAT
+    case 0xC000012Fu: // STATUS_INVALID_IMAGE_NOT_MZ
+      return "Windows could not start the renderer because an executable or DLL was invalid or incompatible.";
+    default:
+      return nullptr;
+  }
+}
+
 uint32_t runProcess(const std::vector<fs::path>& arguments, const fs::path& log,
                     std::optional<std::chrono::milliseconds> timeout = {}) {
   const auto& executable = arguments.front();
@@ -336,6 +352,10 @@ Json probeDatasetRuntime(const fs::path& renderer, const fs::path& staging) {
   if (status == 124)
     throw CaptureError(ErrorCode::UnavailableRuntime, "The headless Vulkan probe timed out after 30 seconds; check the current graphics driver");
   if (!fs::is_regular_file(fs::symlink_status(report))) {
+#ifdef _WIN32
+    if (const auto* message = rendererStartupMessage(status))
+      throw RendererStartupError(status, message);
+#endif
     const auto tail = logTail(log, 800);
     throw CaptureError(ErrorCode::UnavailableRuntime, "The renderer did not produce native dataset diagnostics (exit " +
         std::to_string(status) + "); run this command with the matching VulkanSceneRenderer executable" +

@@ -337,8 +337,11 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
     report["device"] = probe.at("device");
     report["backends"] = probe.at("backends");
     if (!probe.at("ok").get<bool>()) {
-      renderer["status"] = probe.at("error").value("stage", "") == "vulkan-device" ? "unsupported-device" : "probe-failed";
-      renderer["error"] = probe.at("error");
+      const auto& error = probe.at("error");
+      const auto stage = error.value("stage", "");
+      if (stage == "vulkan-loader") renderer["status"] = "unsupported-loader";
+      else if (stage == "vulkan-device") renderer["status"] = "unsupported-device";
+      renderer["error"] = error;
     } else if (missingShaders || changedShaders) {
       renderer.update({{"status", missingShaders ? "missing-shaders" : "invalid-shaders"},
           {"error", {{"stage", "compiled-shaders"},
@@ -347,6 +350,10 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
     } else {
       renderer["status"] = "ready";
     }
+  } catch (const RendererStartupError& error) {
+    renderer["status"] = "startup-failed";
+    renderer["error"] = {{"stage", "renderer-startup"}, {"message", error.what()}, {"exitStatus", error.exitStatus},
+        {"action", "Restore the complete matching Windows x64 package. Check the Microsoft Visual C++ x64 Redistributable and the Vulkan 1.4 loader prerequisites."}};
   } catch (const std::exception& error) {
     renderer["error"] = {{"message", safeDiagnostic(error.what())},
                          {"action", "Use the matching VulkanSceneRenderer from the complete dataset capture package."}};
