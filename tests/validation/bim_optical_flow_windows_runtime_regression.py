@@ -139,10 +139,11 @@ def trace(u, v, frame, intrinsics, boxes):
 
 
 def stable_surface(u, v, frame, reference, intrinsics, boxes):
-    for du, dv in ((-1.05, 0), (1.05, 0), (0, -1.05), (0, 1.05)):
-        other = trace(u + du, v + dv, frame, intrinsics, boxes)
-        if reference[1:] != other[1:] or abs(reference[0] - other[0]) > .04 * reference[0]:
-            return False
+    for dv in (-1.05, 0., 1.05):
+        for du in (-1.05, 0., 1.05):
+            other = trace(u + du, v + dv, frame, intrinsics, boxes)
+            if reference[1:] != other[1:] or abs(reference[0] - other[0]) > .025 * reference[0]:
+                return False
     return True
 
 
