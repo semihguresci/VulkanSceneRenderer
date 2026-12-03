@@ -24,6 +24,7 @@ from msaa_attachment_capabilities_runtime_regression import VALIDATION, verify_l
 
 CORNELL = runtime.REPO_ROOT / "models/validation/cornell_box_local_light.gltf"
 LAYER_MANIFEST = "VkLayer_khronos_validation.json"
+FALLBACK_SKY = ("--sky", "plain", "--sky-horizon", "0", "0", "0")
 require = runtime.require
 
 
@@ -141,11 +142,14 @@ def runtime_case(case, renderer, output, environment, timeout, revision, report,
     log = Path(result["log"])
     try:
         require(result["passed"], "; ".join(result["failures"]))
+        captures = list(runtime.capture_paths(case, output))
         states = [read_telemetry(report, image, telemetry, case.technique, revision)
-                  for _, image, telemetry in runtime.capture_paths(case, output)]
+                  for _, image, telemetry in captures]
         check_layers(log.read_text(encoding="utf-8"))
-        require(int(np.ptp(rgb(output / f"{case.name}.png"))) > 8,
-                "Expected a rendered scene, got a flat image")
+        for frame, image, _ in captures:
+            spatial_range = np.ptp(rgb(image), axis=(0, 1))
+            require(int(spatial_range.max()) > 8,
+                    f"Expected scene contrast in frame {frame}, got a flat image: {image}")
     except (AssertionError, KeyError, OSError, ValueError) as error:
         result["passed"] = False
         result["failure"] = str(error)
@@ -198,7 +202,8 @@ def run_correctness(renderer, output, revision, validation_dir, *, timeout=240, 
     try:
         for technique in queues.TECHNIQUES:
             state = run_raster(runtime.Case(f"forced-no-ray-query-{technique}", technique,
-                ("--no-ray-query", "--ray-shadows", "hard", "--ddgi-async"), frame_count=4, kind="unsupported"))
+                ("--no-ray-query", "--ray-shadows", "hard", "--ddgi-async", *FALLBACK_SKY),
+                frame_count=4, kind="unsupported"))
             check_route(state["ddgi"], "serialized")
             report["cases"][-1]["fallbackReason"] = check_fallback(state, forced_off=True)
 
@@ -240,6 +245,15 @@ def run_correctness(renderer, output, revision, validation_dir, *, timeout=240, 
                     report["unsupported"].append({"case": "DDGI queue lifecycle", "route": route,
                                                    "reason": "Not selected by the requested queue probes"})
         else:
+            # Keep the active availability workload intact. Only when native
+            # DDGI is unavailable, confirm that fallback draws against a flat sky.
+            for technique, entry in availability.items():
+                name = f"native-fallback-{technique}"
+                state = run_raster(runtime.Case(name, technique, ("--ddgi-async", *FALLBACK_SKY), frame_count=16),
+                                   preference="auto", frame_check=check_available_probe)
+                check_route(state["ddgi"], "auto")
+                entry["fallbackCase"] = name
+                report["cases"][-1]["fallbackReason"] = check_fallback(state, forced_off=False)
             report["unsupported"].append({"case": "active DDGI runtime, overlay and glass lanes",
                                           "reason": deferred["fallbackReason"]})
 

@@ -24,20 +24,27 @@ class RuntimeCaptureReceiptTests(unittest.TestCase):
                          if case.name == "cornell-dynamic")
         self.paths = list(runtime.capture_paths(self.case, self.output))
         self.report = {"cases": [], "captures": [], "captureSha256": {}}
-        image = Image.new("RGB", (8, 8), "black")
-        image.putpixel((0, 0), (255, 0, 0))
+        self.png = self.png_fixture(contrast=True)
+        self.flat_png = self.png_fixture(contrast=False)
+
+    @staticmethod
+    def png_fixture(*, contrast):
+        image = Image.new("RGB", (8, 8), (8, 24, 80))
+        if contrast:
+            image.paste((40, 24, 80), (0, 0, 4, 4))
         encoded = io.BytesIO()
         image.save(encoded, format="PNG")
-        self.png = encoded.getvalue()
+        return encoded.getvalue()
 
-    def capture(self, *, damaged_frame=None, mismatched_sidecar_frame=None, before_launch=None):
+    def capture(self, *, damaged_frame=None, flat_frame=None, mismatched_sidecar_frame=None, before_launch=None):
         expected_frames = []
 
         def invoke(*_args, **_kwargs):
             if before_launch:
                 before_launch()
             for frame, image, telemetry in self.paths:
-                image.write_bytes(b"\x89PNG\r\n\x1a\n" if frame == damaged_frame else self.png)
+                png = self.flat_png if frame == flat_frame else self.png
+                image.write_bytes(b"\x89PNG\r\n\x1a\n" if frame == damaged_frame else png)
                 case = self.case
                 state = {
                     "build": {"configuration": "Release", "revision": "fixture-revision"},
@@ -62,7 +69,7 @@ class RuntimeCaptureReceiptTests(unittest.TestCase):
                 expected_frames.append(runtime.compact_frame(frame, state))
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-        # Keep the real frame checks, artifact readers and final PNG comparison.
+        # Keep the real frame checks, artifact readers and PNG contrast checks.
         # Only process execution and the native loader insertion check are stubbed.
         with patch.object(runtime.subprocess, "run", side_effect=invoke), contextlib.redirect_stdout(io.StringIO()):
             record, state = correctness.runtime_case(
@@ -92,6 +99,21 @@ class RuntimeCaptureReceiptTests(unittest.TestCase):
         with Image.open(self.paths[-1][1]) as final_image:
             final_image.load()
             self.assertEqual(final_image.size, (8, 8))
+
+    def test_solid_tinted_final_png_fails_with_valid_telemetry(self):
+        frame, image, _ = self.paths[-1]
+        with self.assertRaisesRegex(RuntimeError, f"frame {frame}, got a flat image") as error:
+            self.capture(flat_frame=frame)
+        self.assertIn(str(image), str(error.exception))
+        self.assertFalse(self.report["cases"][0]["passed"])
+
+    def test_solid_tinted_intermediate_png_fails_with_valid_final_image(self):
+        frame, image, _ = self.paths[11]
+        with self.assertRaisesRegex(RuntimeError, f"frame {frame}, got a flat image") as error:
+            self.capture(flat_frame=frame)
+        self.assertIn(str(image), str(error.exception))
+        self.assertFalse(self.report["cases"][0]["passed"])
+        self.assertEqual(self.paths[-1][1].read_bytes(), self.png)
 
     def test_runtime_removes_only_its_stale_images_telemetry_and_sidecars(self):
         stale = [path for _, image, telemetry in self.paths
