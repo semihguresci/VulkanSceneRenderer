@@ -298,6 +298,7 @@ def open_recording(editor, recording, follow=False):
     editor.press('Open recording', PANEL)
     editor.state('opened equipment recording', lambda state: state['clock'] == CLOCK and
                  state['following'] == follow and state['recordingPath'] and Path(state['recordingPath']) == recording)
+    editor.keyboard('panel-focus', panel=PANEL)
     editor.focus('Readings', PANEL)
 
 
