@@ -83,9 +83,9 @@ The **Direct light sampling** menu in **Path tracing** selects the reference
 sampler, fresh ReSTIR candidates, temporal reuse, or spatiotemporal reuse.
 For scripted captures, use `--path-restir off`, `candidates`, `temporal`,
 or `spatiotemporal`. The prototype uses a pinhole camera and a fixed batch
-of one sample per frame (`--path-spp 1`). Aperture blur, shadow matte,
-adaptive batches and spatial denoising use the reference sampler. The
-reference sampler is the default.
+of one sample per frame (`--path-spp 1`). Aperture blur, shadow matte and
+spatial denoising use the reference sampler. The reference sampler is the
+default. [ReSTIR benchmark](reference-restir-benchmark.md)
 
 The prototype resamples local analytic lights at opaque primary hits in
 the inline ray-query path. It evaluates a fresh visibility ray for the

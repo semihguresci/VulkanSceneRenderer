@@ -244,7 +244,7 @@ def reference_images(args, output, name, fixture):
     references, proof, lights = {}, {}, {}
     for phase in PHASES:
         seeds = []
-        for seed in REFERENCE_SEEDS:
+        for seed in args.reference_seeds:
             path = output / f"{name}-{phase}-{seed}"
             run_capture(args, path, fixture, fixture["assets"][phase]["path"], "off", seed,
                         sample_target=args.reference_samples)
@@ -256,13 +256,16 @@ def reference_images(args, output, name, fixture):
                     meta["restir"]["requestedMode"] == meta["restir"]["activeMode"] == "off" and
                     meta["acceptedSamplesPerPixel"] == meta["requestedSamplesPerPixel"] == args.reference_samples and
                     not meta["hasDiagnostics"], f"Missing exact independent reference: {base}")
-            lights[phase] = light_positions(state, fixture)
+            positions = light_positions(state, fixture)
+            require(phase not in lights or lights[phase] == positions,
+                    f"Static reference light positions differ between seeds: {name}/{phase}")
+            lights[phase] = positions
             seeds.append(read_image(base, args))
         mean = (seeds[0].astype(np.float64) + seeds[1]) * .5
         noise = rmse((seeds[0].astype(np.float64) - seeds[1]) * .5)
         require(float(mean.max()) > 1e-4, f"Unlit benchmark reference: {name}/{phase}")
         references[phase] = mean
-        proof[phase] = dict(seeds=list(REFERENCE_SEEDS), samplesPerSeed=args.reference_samples,
+        proof[phase] = dict(seeds=list(args.reference_seeds), samplesPerSeed=args.reference_samples,
                             rmsRadiance=rmse(mean), estimatedMeanNoiseRmse=noise)
     return references, proof, lights
 
@@ -355,6 +358,7 @@ def run_mode(args, output, name, fixture, mode, reference_lights):
     work = output / f"{name}-{mode}"
     schedule = timeline(fixture, args.phase_frames)
     run_capture(args, work, fixture, fixture["assets"]["initial"]["path"], mode, CAPTURE_SEED, schedule=schedule)
+    uses_history = mode in ("temporal", "spatiotemporal")
     states, images = [], {}
     for frame in schedule["telemetryFrames"]:
         base = artifact(work, frame=frame, total=schedule["frames"])
@@ -362,8 +366,8 @@ def run_mode(args, output, name, fixture, mode, reference_lights):
         restir = state["referencePath"]["restir"]
         require(restir["requestedMode"] == restir["activeMode"] == mode,
                 f"Requested ReSTIR mode unavailable for benchmark: {name}/{mode}: {restir}")
-        require((mode != "off" or restir["historyBytes"] == 0) and
-                (mode not in ("temporal", "spatiotemporal") or restir["historyBytes"] > 0),
+        memory_matches = restir["historyBytes"] > 0 if uses_history else restir["historyBytes"] == 0
+        require(memory_matches,
                 f"Unexpected ReSTIR history allocation for {name}/{mode}: {restir}")
         require(state["lighting"]["pointLightCount"] == fixture["pointLights"]
                 and state["lighting"]["directionalIntensity"] == state["lighting"]["environmentIntensity"] == 0,
@@ -483,12 +487,17 @@ def main(argv=None):
     parser.add_argument("--width", type=int, default=192, help="native capture width in pixels (at least 192)")
     parser.add_argument("--height", type=int, default=96, help="native capture height in pixels (at least 48)")
     parser.add_argument("--phase-frames", type=int, default=20)
-    parser.add_argument("--reference-samples", type=int, default=1024)
+    parser.add_argument("--reference-samples", type=int, default=16384,
+                        help="samples per pixel in each reference capture (default 16384)")
+    parser.add_argument("--reference-seeds", type=int, nargs=2, default=REFERENCE_SEEDS, metavar=("A", "B"),
+                        help="distinct seeds for the two independent reference renders")
     parser.add_argument("--budgets-ms", type=float, nargs="+")
     parser.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args(argv)
     require(args.width >= 192 and args.height >= 48 and args.phase_frames >= 8 and
             1 <= args.reference_samples <= 16_777_216, "Invalid benchmark dimensions or sample/phase count")
+    require(len(set(args.reference_seeds)) == 2 and all(0 <= seed <= 0xFFFFFFFF for seed in args.reference_seeds),
+            "Reference seeds must be distinct unsigned 32-bit integers")
     require(all(math.isfinite(b) and b > 0 for b in (args.budgets_ms or [])), "GPU budgets must be positive finite ms")
     output = args.output.resolve()
     output.mkdir(parents=True)
