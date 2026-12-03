@@ -292,11 +292,14 @@ The RTX comparison exercised Vulkan decode with software export selected
 and with an unavailable Vulkan encode device. A separate physical
 decode-only adapter remains to be verified. The dedicated test uses the
 same physical adapter ordinal for both Vulkan requests and requires
-hardware H.264 decode. The encoder must fall back to software after the
-test verifies the absence of the required H.264 encode extensions or a
-compatible encode queue. It checks all four tracks and independently
-decodes the outputs. Build `video_hardware_probe` from the developer shell
-and choose the physical adapter ordinal shown by `vulkaninfo --summary`.
+hardware H.264 decode. It compares the adapter UUID in FFmpeg's decode and
+encode diagnostics with the VulkanInfo inventory. The inventory must confirm
+H.264 decode support and the absence of a required H.264 encode extension or
+a compatible physical encode queue. The encoder must then report the matching
+reason for falling back to software. The test checks all four tracks and
+independently decodes the outputs. Build `video_hardware_probe` from the
+developer shell and choose the physical adapter ordinal shown by
+`vulkaninfo --summary`.
 
 ```powershell
 python tests/validation/video_hardware_runtime_regression.py --build-dir $build `
@@ -309,9 +312,12 @@ and `--vulkaninfo PATH` to select a different VulkanInfo executable. Run
 the physical test with the adapter's unmodified capability reporting.
 
 The separate Profiles-layer simulation exercises real hardware decode
-with encode extensions hidden on that same adapter. Each track runs in its
-own process in this simulation. The four-track comparison above measures
-concurrent throughput. Point the test at the Khronos Profiles layer directory.
+with encode extensions hidden on that same adapter. Some Profiles versions
+mask adapter UUIDs too. The simulation verifies the unmasked UUID and checks
+the masked UUID when available. It requires a unique adapter name when the
+masked UUID is zero. Each track runs in its own process in this simulation.
+The four-track comparison above measures concurrent throughput. Point the
+test at the Khronos Profiles layer directory.
 Optionally select an adapter with `--simulated-decode-only-device DEVICE_ORDINAL`
 (default `0`).
 

@@ -34,9 +34,12 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HARDWARE_KEYS = ("CONTAINER_VIDEO_DECODE", "CONTAINER_VIDEO_ENCODE",
                  "CONTAINER_VIDEO_DECODE_DEVICE", "CONTAINER_VIDEO_ENCODE_DEVICE")
 MISSING_VULKAN_ENCODE_QUEUE = "The selected Vulkan device has no H.264 encode queue."
-VULKAN_H264_DECODE_EXTENSIONS = {"VK_KHR_video_decode_queue", "VK_KHR_video_decode_h264"}
-VULKAN_H264_ENCODE_EXTENSIONS = {"VK_KHR_video_encode_queue", "VK_KHR_video_encode_h264"}
-MASKED_VULKAN_EXTENSIONS = VULKAN_H264_ENCODE_EXTENSIONS | {"VK_KHR_video_encode_h265", "VK_KHR_video_encode_av1"}
+VULKAN_VIDEO_QUEUE_EXTENSION = "VK_KHR_video_queue"
+VULKAN_H264_DECODE_EXTENSIONS = {VULKAN_VIDEO_QUEUE_EXTENSION, "VK_KHR_video_decode_queue", "VK_KHR_video_decode_h264"}
+VULKAN_H264_ENCODE_EXTENSIONS = {VULKAN_VIDEO_QUEUE_EXTENSION, "VK_KHR_video_encode_queue", "VK_KHR_video_encode_h264"}
+MASKED_VULKAN_EXTENSIONS = {"VK_KHR_video_encode_queue", "VK_KHR_video_encode_h264", "VK_KHR_video_encode_h265", "VK_KHR_video_encode_av1"}
+ZERO_VULKAN_UUID = "00000000-0000-0000-0000-000000000000"
+VULKAN_UUID_PATTERN = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
 
 @dataclass(frozen=True)
@@ -511,52 +514,183 @@ def run_no_video_device(args, work, tracks):
     return status
 
 
-def physical_vulkan_device(summary, ordinal):
-    sections = re.split(r"(?m)^GPU([0-9]+):[ \t\r]*$", summary)
-    devices = dict(zip(map(int, sections[1::2]), sections[2::2], strict=True))
+def vulkan_device_extensions(section):
+    blocks = re.findall(r"(?ms)^Device Extensions: count = ([0-9]+)[ \t]*\n(.*?)(?=^\S|\Z)", section)
+    require(len(blocks) == 1, "Missing or ambiguous Vulkan device extension inventory")
+    declared, contents = blocks[0]
+    extensions = re.findall(r"(?m)^[ \t]+(VK_[A-Za-z0-9_]+)[ \t]*: extension revision [0-9]+[ \t]*$", contents)
+    require(len(extensions) == len(set(extensions)) == int(declared), "Incomplete Vulkan device extension inventory")
+    return sorted(name for name in extensions if name.startswith("VK_KHR_video_"))
+
+
+def vulkan_codec_operations(contents):
+    fields = list(re.finditer(r"(?m)^([ \t]+)videoCodecOperations:[ \t]*(?:count = ([0-9]+))?[ \t]*$", contents))
+    if not fields:
+        require("videoCodecOperations" not in contents, "Unrecognized Vulkan video codec operation list")
+        return None
+    require(len(fields) == 1, "Ambiguous Vulkan video codec operation list")
+    field = fields[0]
+    indentation, declared = field.groups()
+    operations = []
+    for line in contents[field.end():].splitlines():
+        if not line.strip():
+            continue
+        prefix = line[:len(line) - len(line.lstrip())]
+        if not prefix.startswith(indentation) or len(prefix) <= len(indentation):
+            break
+        operations.append(line.strip().removeprefix("VK_"))
+    if declared is None:
+        require(operations == ["None"], "Unrecognized empty Vulkan video codec operation list")
+        return []
+    require(len(operations) == len(set(operations)) == int(declared)
+            and all(re.fullmatch(r"VIDEO_CODEC_OPERATION_[A-Z0-9_]+", op) for op in operations),
+            "Incomplete Vulkan video codec operation list")
+    return sorted(operations)
+
+
+def vulkan_queue_families(section):
+    blocks = re.findall(r"(?ms)^VkQueueFamilyProperties(?:2)?:[ \t]*\n(?:[ \t]*\n)*=+[ \t]*\n(.*?)"
+                        r"(?=^VkPhysicalDeviceMemoryProperties(?:2)?:[ \t]*$)", section)
+    require(len(blocks) == 1, "Missing or ambiguous Vulkan queue family inventory")
+    require(not re.search(r"(?m)^\S", blocks[0]), "Incomplete Vulkan queue family inventory")
+    fields = re.split(r"(?m)^[ \t]+queueProperties\[([0-9]+)\]:[ \t]*$", blocks[0])
+    families = []
+    for index, contents in zip(map(int, fields[1::2]), fields[2::2], strict=True):
+        require(index == len(families), "Noncontiguous or duplicate Vulkan queue family index")
+        counts = re.findall(r"(?m)^[ \t]+queueCount[ \t]*=[ \t]*([0-9]+)[ \t]*$", contents)
+        flag_rows = re.findall(r"(?m)^[ \t]+queueFlags[ \t]*=[ \t]*([^\n]+)$", contents)
+        require(len(counts) == len(flag_rows) == 1, f"Incomplete or ambiguous Vulkan queue family {index}")
+        count = int(counts[0])
+        require(count > 0, f"Invalid Vulkan queue count in family {index}")
+        flags = [value.strip().removeprefix("VK_") for value in flag_rows[0].split("|")]
+        if flags == ["None"]:
+            flags = []
+        require(len(flags) == len(set(flags)) and all(re.fullmatch(r"QUEUE_[A-Z0-9_]+", flag) for flag in flags),
+                f"Invalid Vulkan queue flags in family {index}")
+        operations = vulkan_codec_operations(contents)
+        for direction in ("DECODE", "ENCODE"):
+            require(not any(op.startswith(f"VIDEO_CODEC_OPERATION_{direction}_") for op in operations or ())
+                    or f"QUEUE_VIDEO_{direction}_BIT_KHR" in flags,
+                    f"Inconsistent Vulkan Video {direction.lower()} flags in queue family {index}")
+        families.append({"index": index, "queueCount": count, "queueFlags": sorted(flags),
+                         "videoCodecOperations": operations})
+    require(families and blocks[0].count("queueProperties[") == len(families), "Incomplete Vulkan queue family inventory")
+    return families
+
+
+def physical_vulkan_device(summary, ordinal, *, allow_masked_uuid=False):
+    sections = re.split(r"(?m)^GPU([0-9]+):[ \t]*$", summary.replace("\r\n", "\n"))
+    ordinals = list(map(int, sections[1::2]))
+    require(len(set(ordinals)) == len(ordinals), "Ambiguous Vulkan device ordinals")
+    devices = dict(zip(ordinals, sections[2::2], strict=True))
+    seen_uuids = set()
+    for other in devices.values():
+        uuids = {value.strip().lower() for value in re.findall(r"(?m)^[ \t]+deviceUUID[ \t]*=[ \t]*([^\n]+)", other)}
+        nonzero = {uuid for uuid in uuids if uuid != ZERO_VULKAN_UUID and VULKAN_UUID_PATTERN.fullmatch(uuid)}
+        require(not seen_uuids.intersection(nonzero), "Duplicate nonzero Vulkan device UUIDs in the inventory")
+        seen_uuids.update(nonzero)
     section = devices.get(ordinal, "")
     keys = ("apiVersion|deviceType|deviceName|deviceUUID|driverUUID|vendorID|deviceID|driverName|driverInfo|driverVersion|"
             "pciDomain|pciBus|pciDevice|pciFunction")
-    device = dict(re.findall(rf"(?m)^[ \t]+({keys})[ \t]*=[ \t]*([^\r\n]+)", section))
+    device = {}
+    for key, raw_value in re.findall(rf"(?m)^[ \t]+({keys})[ \t]*=[ \t]*([^\n]+)", section):
+        value = raw_value.strip()
+        if key == "deviceUUID":
+            value = value.lower()
+        if key in ("deviceName", "deviceUUID", "deviceType"):
+            require(device.get(key, value) == value, f"Ambiguous Vulkan {key} for ordinal {ordinal}")
+        device[key] = value
     require(device.get("deviceName") and device.get("deviceType") in
             ("PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU", "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"),
             f"Vulkan ordinal {ordinal} must identify a physical integrated or discrete GPU: {device or list(devices)}")
-    device["videoExtensions"] = sorted(set(re.findall(r"(?m)^\t(VK_KHR_video_[a-z0-9_]+)[ \t]*: extension revision ", section)))
+    uuid = device.get("deviceUUID", "")
+    require(VULKAN_UUID_PATTERN.fullmatch(uuid) and (uuid != ZERO_VULKAN_UUID or allow_masked_uuid),
+            f"Vulkan ordinal {ordinal} does not expose a canonical nonzero device UUID")
+    if uuid == ZERO_VULKAN_UUID:
+        name_matches = sum(device["deviceName"] in {name.strip() for name in re.findall(
+            r"(?m)^[ \t]+deviceName[ \t]*=[ \t]*([^\n]+)", other)} for other in devices.values())
+        require(name_matches == 1, "The Profiles layer masked the Vulkan device UUID and the device name is ambiguous")
+    device["videoExtensions"] = vulkan_device_extensions(section)
+    device["queueFamilies"] = vulkan_queue_families(section)
     return device
 
 
-def vulkan_inventory(args, work, label, ordinal, environment):
+def vulkan_inventory(args, work, label, ordinal, environment, *, allow_masked_uuid=False):
     # VulkanInfo's Win32 WSI probe can hang with CREATE_NO_WINDOW.
     report = command([args.vulkaninfo, "--text"], env=environment, creationflags=0).decode("utf-8", errors="replace")
     inventory = work / f"{label}.txt"
     inventory.write_text(report, encoding="utf-8")
-    return physical_vulkan_device(report, ordinal), str(inventory)
+    return physical_vulkan_device(report, ordinal, allow_masked_uuid=allow_masked_uuid), str(inventory)
 
 
-def verify_vulkan_decode_device(report, ordinal, device):
+def vulkan_h264_queue(device, direction):
+    queue_flag = f"QUEUE_VIDEO_{direction}_BIT_KHR"
+    operation = f"VIDEO_CODEC_OPERATION_{direction}_H264_BIT_KHR"
+    families = [row for row in device["queueFamilies"] if row["queueCount"] and queue_flag in row["queueFlags"]]
+    require(all(row["videoCodecOperations"] is not None for row in families),
+            f"Missing independent Vulkan {direction.lower()} codec operation evidence for {device['deviceName']}")
+    return any(operation in row["videoCodecOperations"] for row in families)
+
+
+def vulkan_decode_only_reasons(device):
+    extensions = set(device["videoExtensions"])
+    decode_queue = vulkan_h264_queue(device, "DECODE")
+    require(VULKAN_H264_DECODE_EXTENSIONS <= extensions and decode_queue,
+            f"VulkanInfo did not confirm H.264 decode extensions and a decode queue for {device['deviceName']}")
+    missing_encode = VULKAN_H264_ENCODE_EXTENSIONS - extensions
+    encode_queue = vulkan_h264_queue(device, "ENCODE")
+    if missing_encode:
+        return {f"Missing Vulkan device extension {name}." for name in missing_encode}
+    require(not encode_queue,
+            f"VulkanInfo exposes both H.264 encode extensions and an encode queue for {device['deviceName']}")
+    return {MISSING_VULKAN_ENCODE_QUEUE}
+
+
+def verify_vulkan_device_uuid(hardware, ordinal, device, label, *, masked_reference_uuid=None):
+    expected = device["deviceUUID"]
+    actual = hardware.get("vulkanDeviceUuid")
+    if expected == ZERO_VULKAN_UUID and masked_reference_uuid:
+        if actual in (None, "", ZERO_VULKAN_UUID):
+            return  # The caller still verifies the unique name or attributed error.
+        expected = masked_reference_uuid
+    require(expected != ZERO_VULKAN_UUID and actual == expected,
+            f"Vulkan ordinal {ordinal} {label} selected UUID {actual!r}, expected {expected}")
+
+
+def verify_vulkan_decode_device(report, ordinal, device, *, masked_reference_uuid=None):
     for track in report["tracks"]:
         decoders = [track["decodeHardware"], *(frame["hardware"] for frame in track["frames"])]
-        require(all(decoder["device"] == device["deviceName"] for decoder in decoders),
-                f"Vulkan ordinal {ordinal} did not decode on the inventoried adapter")
+        for decoder in decoders:
+            require(decoder["backend"] == "vulkan" and decoder["device"] == device["deviceName"],
+                    f"Vulkan ordinal {ordinal} did not decode on the inventoried adapter")
+            verify_vulkan_device_uuid(decoder, ordinal, device, "decoder", masked_reference_uuid=masked_reference_uuid)
 
 
-def verify_vulkan_decode_only(report, ordinal, device):
-    verify_vulkan_decode_device(report, ordinal, device)
-    unavailable_extensions = VULKAN_H264_ENCODE_EXTENSIONS - set(device["videoExtensions"])
-    reasons = {f"Missing Vulkan device extension {name}." for name in unavailable_extensions} or {MISSING_VULKAN_ENCODE_QUEUE}
+def verify_vulkan_encode_device(report, ordinal, device):
+    for track in report["tracks"]:
+        encoder = track["encodeHardware"]
+        require(encoder["backend"] == "vulkan" and encoder["device"] == device["deviceName"],
+                f"Vulkan ordinal {ordinal} did not encode on the inventoried adapter")
+        verify_vulkan_device_uuid(encoder, ordinal, device, "encoder")
+
+
+def verify_vulkan_decode_only(report, ordinal, device, reasons, *, masked_reference_uuid=None):
+    verify_vulkan_decode_device(report, ordinal, device, masked_reference_uuid=masked_reference_uuid)
     attribution = f"vulkan on {device['deviceName']}. "
     for track in report["tracks"]:
-        reason = track["encodeHardware"]["reason"]
-        require(reason.startswith(attribution) and reason.removeprefix(attribution) in reasons,
+        encoder = track["encodeHardware"]
+        verify_vulkan_device_uuid(encoder, ordinal, device, "encode fallback", masked_reference_uuid=masked_reference_uuid)
+        reason = encoder["reason"]
+        require(encoder["backend"] == "software" and reason.startswith(attribution) and reason.removeprefix(attribution) in reasons,
                 f"Vulkan ordinal {ordinal} did not report the expected H.264 encode capability failure: {reason}")
 
 
-def run_physical_decode_only(args, work, tracks, device, inventory):
+def run_physical_decode_only(args, work, tracks, device, inventory, reasons):
     ordinal = args.physical_decode_only
     report = run_api_probe(args, work, "physical-vulkan-decode-only", tracks, decode="vulkan", encode="vulkan",
                            expected_decode="vulkan", expected_encode="software",
                            no_video_icd=args.physical_decode_only_icd, shared_device=ordinal)
-    verify_vulkan_decode_only(report, ordinal, device)
+    verify_vulkan_decode_only(report, ordinal, device, reasons)
     report.update({"deviceOrdinal": ordinal, "device": device, "deviceInventory": inventory,
                    "icd": str(args.physical_decode_only_icd) if args.physical_decode_only_icd else None})
     return report
@@ -569,14 +703,17 @@ def verify_vulkan_extension_mask(unmasked, masked):
         require(unmasked.get(name) == masked.get(name), f"The Profiles layer changed the adapter's {name}")
     # The Profiles layer can zero out the device and driver UUIDs despite preserving the PCI identity.
     for name in ("deviceUUID", "driverUUID"):
-        if masked.get(name) and masked[name] != "00000000-0000-0000-0000-000000000000":
+        if masked.get(name) and masked[name] != ZERO_VULKAN_UUID:
             require(unmasked.get(name) == masked[name], f"The Profiles layer changed the adapter's {name}")
     before, after = set(unmasked["videoExtensions"]), set(masked["videoExtensions"])
     require(VULKAN_H264_DECODE_EXTENSIONS | VULKAN_H264_ENCODE_EXTENSIONS <= before,
             f"The unmasked Vulkan device did not expose both H.264 directions: {before}")
+    require(vulkan_h264_queue(unmasked, "DECODE") and vulkan_h264_queue(unmasked, "ENCODE"),
+            "The unmasked Vulkan device did not expose both H.264 queues")
     require(after <= before and not (MASKED_VULKAN_EXTENSIONS & after)
             and all(name.startswith("VK_KHR_video_encode_") for name in before - after),
             f"The Profiles layer did not selectively hide Vulkan Video encode extensions: {before} → {after}")
+    return vulkan_decode_only_reasons(masked)
 
 
 def run_simulated_decode_only(args, work, tracks):
@@ -590,8 +727,9 @@ def run_simulated_decode_only(args, work, tracks):
                 "VK_LAYER_SETTINGS_PATH": str(work)}
     environment = hardware_settings("vulkan", "vulkan", shared_device=ordinal)
     unmasked, unmasked_inventory = vulkan_inventory(args, work, "unmasked-vulkan-device", ordinal, environment)
-    masked, masked_inventory = vulkan_inventory(args, work, "masked-vulkan-device", ordinal, {**environment, **profiles})
-    verify_vulkan_extension_mask(unmasked, masked)
+    masked, masked_inventory = vulkan_inventory(args, work, "masked-vulkan-device", ordinal, {**environment, **profiles},
+                                                allow_masked_uuid=True)
+    masked_reasons = verify_vulkan_extension_mask(unmasked, masked)
     # Keep one codec pair per process here. The Profiles layer can stall during
     # concurrent device creation. The regular hardware run measures concurrency.
     def individual_tracks(label, expected_encode, settings=None):
@@ -603,10 +741,9 @@ def run_simulated_decode_only(args, work, tracks):
 
     baseline = individual_tracks("unmasked-vulkan-hardware", "vulkan")
     verify_vulkan_decode_device(baseline, ordinal, unmasked)
-    require(all(track["encodeHardware"]["device"] == unmasked["deviceName"] for track in baseline["tracks"]),
-            "The unmasked Vulkan encoder did not use the inventoried adapter")
+    verify_vulkan_encode_device(baseline, ordinal, unmasked)
     fallback = individual_tracks("masked-vulkan-decode-only", "software", profiles)
-    verify_vulkan_decode_only(fallback, ordinal, masked)
+    verify_vulkan_decode_only(fallback, ordinal, masked, masked_reasons, masked_reference_uuid=unmasked["deviceUUID"])
     return {"deviceOrdinal": ordinal, "unmaskedDevice": unmasked, "maskedDevice": masked,
             "unmaskedDeviceInventory": unmasked_inventory, "maskedDeviceInventory": masked_inventory,
             "profilesSettings": str(settings), "unmasked": baseline, "masked": fallback,
@@ -822,11 +959,12 @@ def main():
         environment = hardware_settings("vulkan", "vulkan", vk_icd=args.physical_decode_only_icd,
                                         shared_device=args.physical_decode_only)
         device, inventory = vulkan_inventory(args, work, "physical-vulkan-device", args.physical_decode_only, environment)
+        decode_only_reasons = vulkan_decode_only_reasons(device)
     tracks, file444 = make_tracks(args, work, include_unsupported=not restricted_decode)
     original = {track.name: fingerprint(track.clip) for track in tracks}
     report = {"tracks": original}
     if physical:
-        report["physicalDecodeOnly"] = run_physical_decode_only(args, work, tracks, device, inventory)
+        report["physicalDecodeOnly"] = run_physical_decode_only(args, work, tracks, device, inventory, decode_only_reasons)
     elif simulated:
         report["simulatedDecodeOnly"] = run_simulated_decode_only(args, work, tracks)
     else:

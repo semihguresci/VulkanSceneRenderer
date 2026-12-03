@@ -19,6 +19,8 @@ struct VideoHardwareInfo {
   VideoHardwareBackend backend{VideoHardwareBackend::Software};
   std::string device, reason;
   uint32_t surfaceLimit{};
+  // Physical Vulkan adapter identified during this operation, including a rejected probe.
+  std::string vulkanDeviceUuid;
 };
 
 // Software remains the default. Each direction reads its own optional backend

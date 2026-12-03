@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #if defined(CONTAINER_HAS_FFMPEG_HARDWARE) && CONTAINER_HAS_FFMPEG_HARDWARE
+#include "Container/utility/VulkanDeviceUuid.h"
 #include "VideoHardwareFfmpeg.h"
 
 #include <algorithm>
@@ -85,8 +86,10 @@ std::string_view videoHardwareBackendName(VideoHardwareBackend backend) noexcept
 }
 
 nlohmann::json videoHardwareTelemetry(const VideoHardwareInfo& info) {
-  return {{"backend", videoHardwareBackendName(info.backend)}, {"device", info.device},
+  nlohmann::json result{{"backend", videoHardwareBackendName(info.backend)}, {"device", info.device},
       {"reason", info.reason}, {"surfaceLimit", info.surfaceLimit}};
+  if (!info.vulkanDeviceUuid.empty()) result["vulkanDeviceUuid"] = info.vulkanDeviceUuid;
+  return result;
 }
 
 std::string videoHardwareLabel(const VideoHardwareInfo& info) {
@@ -106,6 +109,28 @@ const AVHWDeviceContext* hardwareContext(const HardwareDevice& device) {
 std::string ffmpegError(int result) {
   std::array<char, AV_ERROR_MAX_STRING_SIZE> message{};
   return av_strerror(result, message.data(), message.size()) == 0 ? message.data() : "Unknown FFmpeg error";
+}
+
+void readVulkanDeviceIdentity(HardwareDevice& device, const AVVulkanDeviceContext& context) {
+  if (!context.get_proc_addr) return;
+  const auto properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+      context.get_proc_addr(context.inst, "vkGetPhysicalDeviceProperties2"));
+  if (properties2) {
+    VkPhysicalDeviceIDProperties identity{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceProperties2 details{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &identity};
+    properties2(context.phys_dev, &details);
+    device.name = details.properties.deviceName;
+    device.vulkanDeviceUuid = gpu::formatPhysicalDeviceUuid(identity.deviceUUID);
+    return;
+  }
+
+  const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+      context.get_proc_addr(context.inst, "vkGetPhysicalDeviceProperties"));
+  if (properties) {
+    VkPhysicalDeviceProperties details{};
+    properties(context.phys_dev, &details);
+    device.name = details.deviceName;
+  }
 }
 
 std::optional<StdVideoH264ProfileIdc> h264Profile(int profile) {
@@ -199,15 +224,7 @@ HardwareDevice openHardwareDevice(VideoHardwareBackend backend, const VideoHardw
   }
   if (backend == VideoHardwareBackend::Vulkan) {
     const auto* vulkan = static_cast<const AVVulkanDeviceContext*>(hardwareContext(device)->hwctx);
-    if (vulkan && vulkan->get_proc_addr) {
-      const auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
-          vulkan->get_proc_addr(vulkan->inst, "vkGetPhysicalDeviceProperties"));
-      if (properties) {
-        VkPhysicalDeviceProperties details{};
-        properties(vulkan->phys_dev, &details);
-        device.name = details.deviceName;
-      }
-    }
+    if (vulkan) readVulkanDeviceIdentity(device, *vulkan);
   }
   if (device.name.empty()) {
     device.name = fallbackName;

@@ -4,6 +4,7 @@
 #include "Container/utility/Platform.h"
 #include "Container/utility/QueueFamilySelection.h"
 #include "Container/utility/SwapChainManager.h"  // FindQueueFamilies, QuerySwapChainSupport
+#include "Container/utility/VulkanDeviceUuid.h"
 
 #include <array>
 #include <algorithm>
@@ -28,22 +29,7 @@ std::string queryPhysicalDeviceUuid(VkPhysicalDevice device) {
   VkPhysicalDeviceIDProperties identity{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
   VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &identity};
   vkGetPhysicalDeviceProperties2(device, &properties);
-  if (std::ranges::all_of(identity.deviceUUID, [](uint8_t byte) { return byte == 0; })) {
-    return {};
-  }
-
-  constexpr char hex[] = "0123456789abcdef";
-  std::string uuid;
-  uuid.reserve(36);
-  for (size_t i = 0; i < VK_UUID_SIZE; ++i) {
-    if (i == 4 || i == 6 || i == 8 || i == 10) {
-      uuid.push_back('-');
-    }
-    const uint8_t byte = identity.deviceUUID[i];
-    uuid.push_back(hex[byte >> 4]);
-    uuid.push_back(hex[byte & 0xf]);
-  }
-  return uuid;
+  return formatPhysicalDeviceUuid(identity.deviceUUID);
 }
 
 std::vector<VkExtensionProperties> enumerateDeviceExtensions(
