@@ -135,6 +135,30 @@ The replay writes matching viewport PNGs, capture sidecars, and `results.json`
 under a new run directory. The report records both model hashes and the exact
 renderer build.
 
+A separate Windows replay used a temporary instrumented build to locate and
+click the actual **Rendering Engine** and **Floor plan overlay** controls.
+With the same Tekla IFCX model in Lit at 1440 × 1080, 4× MSAA, and TAA off,
+the projected plan occupied 45,854 pixels in Deferred and 45,855 in Forward
+with 99.9978% mask overlap. Toggling the plan off and on in Forward restored
+its mask exactly, as did switching back to Deferred. Six viewport PNGs and
+their sidecars confirmed the requested engine and overlay state with Vulkan
+synchronization validation enabled.
+
+### Reflections, transmissive glass, and service routes
+
+The `bim_floor_plan_ssr_glass_gpu_regression` CTest checks a source-elevation
+plan while screen-space reflections and glTF transmission are active at 4×
+MSAA. It switches to Forward with depth testing retained and verifies the
+submitted per-sample transparency route. The depth-disabled control must
+show lines behind each covering surface. The depth-tested case must keep
+the exposed lines and occlude the covered lines in both engines.
+
+The [service-route regression](../tests/validation/bim_service_routes_runtime_regression.py)
+also checks Front and Right orthographic views in both raster engines. In the
+Right view, measured centerlines were within 1.3 cm of the authored water
+route elevation and 0.6 cm of the electrical elevation in both engines.
+The replay checks that each discipline can be hidden independently.
+
 ## Proposed follow-ups
 
 Ranked by workflow impact, with validation dependencies called out where needed.
