@@ -18,7 +18,8 @@ inline constexpr char kReviewSceneObjectWindow[] = "Authored objects";
 enum class ReviewSceneObjectAction {
   Create, Update, Duplicate, Delete, Undo, Redo,
   AttachToOccurrence, RebindToOccurrence, DetachFromOccurrence,
-  InspectAssetReplacement, RelinkMatchingAsset, UseAssetRevision
+  InspectAssetReplacement, RelinkMatchingAsset, UseAssetRevision,
+  ToggleVideoPlayback, SeekVideoPanel
 };
 
 struct ReviewSceneObjectRequest {
@@ -26,6 +27,7 @@ struct ReviewSceneObjectRequest {
   util::ReviewSceneNode node;
   std::filesystem::path assetPath;
   std::uint64_t candidateToken{};
+  std::int64_t videoPositionNs{};
 };
 
 enum class ReviewSceneAttachmentState { Free, Resolved, Unresolved, Stale };
@@ -43,6 +45,9 @@ struct ReviewSceneObjectContext {
   bool canAttach{};
   std::string selectionLabel, attachmentDetail, assetDetail;
   ReviewSceneAssetCandidate candidate;
+  std::string videoStatus, videoDetail;
+  std::optional<std::int64_t> videoPresentedNs;
+  bool videoPlaying{}, canPlayVideo{}, canSeekVideo{};
 };
 
 class ReviewSceneObjectControls {
@@ -63,6 +68,7 @@ private:
   void drawAttachment(const util::ReviewSceneNode& node, const ReviewSceneObjectContext* context, bool dirty);
   void drawAssetRelink(const util::ReviewSceneNode& node, const util::ReviewSceneAsset& asset,
                        const ReviewSceneObjectContext* context, bool dirty);
+  void drawVideoControls(const util::ReviewSceneNode& node, const ReviewSceneObjectContext* context, bool dirty);
   void drawVertices();
   void resetDraft(const util::ReviewSceneNode& node);
 
@@ -78,6 +84,7 @@ private:
   std::string pathError_;
   std::string relinkAsset_, relinkPath_, inspectedRelinkPath_, relinkPathError_;
   std::uint64_t priorRelinkToken_{};
+  std::optional<std::string> videoSeekDraft_;
   bool open_{};
   bool requestFocus_{};
 };

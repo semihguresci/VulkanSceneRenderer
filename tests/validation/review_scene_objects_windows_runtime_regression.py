@@ -282,7 +282,7 @@ def overlay_probe_source(references):
          "        authored_object_test::note(node.id, first, last, node.text);"),
         ("      drawWorldSign(draw, node, *quad, tint);",
          "      authored_object_test::quad(node.id, *quad, node.text);"),
-        ("                          (*quad)[0], (*quad)[1], (*quad)[2], (*quad)[3]);",
+        ('        state.displayed[node.id] = "image";',
          '        authored_object_test::quad(node.id, *quad, "");'),
     ]
     for anchor, observe in additions:
@@ -305,7 +305,7 @@ def overlay_probe_source(references):
     return source, code, "src/CMakeFiles/VulkanSceneRenderer_renderer.dir/renderer/core/RendererFrontendReviewSceneObjects.cpp.obj"
 
 
-def build_probe(build, work, *, keyboard_probe=None, gui_probe=None):
+def build_probe(build, work, *, keyboard_probe=None, gui_probe=None, overlay_probe=None, extra_sources=()):
     ninja = release_ninja(build)
     cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
     imgui_config = re.search(r"^imgui_DIR:[^=]+=(.+)$", cache, re.M)
@@ -397,7 +397,13 @@ def build_probe(build, work, *, keyboard_probe=None, gui_probe=None):
     preview = work / preview_original.name
     preview.write_text(docking_headers(preview_original.read_text(encoding="utf-8")), encoding="utf-8")
     overlay_code = replace_once(overlay_code, '#include "VideoFramePreview.h"', f'#include "{preview.as_posix()}"')
+    camera_media_header = overlay_path.with_name("ReviewCameraMedia.h")
+    overlay_code = replace_once(overlay_code, '#include "ReviewCameraMedia.h"',
+                                f'#include "{camera_media_header.as_posix()}"')
+    if overlay_probe:
+        overlay_code = overlay_probe(overlay_code)
     sources.append((overlay_path, overlay_code, overlay_target))
+    sources.extend(extra_sources)
     with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = [
             pool.submit(compile_copy, ninja, build, work, path, docking_headers(code), target)

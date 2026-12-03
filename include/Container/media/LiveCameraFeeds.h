@@ -81,7 +81,7 @@ class CameraFeedObserver {
 class LiveCameraFeeds {
  public:
   explicit LiveCameraFeeds(const CameraFeedConfiguration& configuration,
-                           std::shared_ptr<CameraFeedObserver> observer = {});
+                           std::shared_ptr<CameraFeedObserver> observer = {}, bool enabled = true);
   ~LiveCameraFeeds();
   LiveCameraFeeds(const LiveCameraFeeds&) = delete;
   LiveCameraFeeds& operator=(const LiveCameraFeeds&) = delete;

@@ -1,11 +1,13 @@
 #include "Container/renderer/core/RendererFrontend.h"
 
+#include "ReviewCameraMedia.h"
 #include "VideoFramePreview.h"
 
 #include "Container/app/AppConfig.h"
 #include "Container/media/CameraArchivePlayback.h"
 #include "Container/media/LiveCameraFeeds.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
+#include "Container/utility/AllocationManager.h"
 #include "Container/utility/CameraWorkspaceControls.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/Platform.h"
@@ -24,6 +26,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <utility>
 
@@ -42,7 +45,14 @@ using TileId = std::uint64_t;
 using Tick = std::int64_t;
 using Clock = std::chrono::steady_clock;
 using Json = nlohmann::json;
-constexpr std::size_t maxTiles = 8;
+using CameraAsset = util::ReviewSceneAsset;
+using AssetKind = util::ReviewSceneAssetKind;
+using SavedLayout = util::ReviewCameraLayout;
+using SavedTile = util::ReviewCameraTile;
+using SavedSource = util::ReviewCameraSource;
+using AssetStatus = util::ReviewProjectSourceStatus;
+constexpr auto maxTiles = util::kMaxReviewCameraTiles;
+constexpr auto missingFeed = (std::numeric_limits<std::size_t>::max)();
 
 template<class Value> Json optionalJson(const std::optional<Value>& value) {
   return value ? Json(*value) : Json(nullptr);
@@ -100,16 +110,6 @@ std::optional<Tick> integralTime(long double value) {
   return std::llround(value);
 }
 
-std::optional<Tick> nanosFromPts(std::optional<Tick> pts, video::TimeBase clock) {
-  if (!pts || clock.numerator <= 0 || clock.denominator <= 0) return {};
-  return integralTime(static_cast<long double>(*pts) * 1'000'000'000 * clock.numerator / clock.denominator);
-}
-
-std::optional<Tick> ptsFromNanos(Tick ns, video::TimeBase clock) {
-  if (clock.numerator <= 0 || clock.denominator <= 0) return {};
-  return integralTime(static_cast<long double>(ns) * clock.denominator / (1'000'000'000.0L * clock.numerator));
-}
-
 std::optional<Tick> mapAcquisition(Tick value, video::CameraSessionClockAnchor clock) {
   constexpr auto low = (std::numeric_limits<Tick>::min)();
   constexpr auto high = (std::numeric_limits<Tick>::max)();
@@ -126,6 +126,59 @@ double differenceMs(Tick a, Tick b) {
   return (a >= b ? 1.0 : -1.0) * (static_cast<double>(magnitude) / 1'000'000.0);
 }
 
+// Files and session media are hashed off the render thread. A replacement
+// opens only after its complete inventory matches the recorded revision.
+struct MediaLoad {
+  enum class Mode { Open, Restore, Relink };
+
+  explicit MediaLoad(std::filesystem::path path, Mode intent, bool session,
+                     std::optional<CameraAsset> expected = {})
+      : mode(intent), original(expected), worker([this, path = std::move(path), intent, session,
+                              expected = std::move(expected)](std::stop_token stop) {
+    try {
+      if (intent == Mode::Restore) {
+        if (!expected) throw std::invalid_argument("The saved recording reference is unavailable.");
+        result = openReviewCameraAsset(*expected, stop);
+      }
+      else {
+        result = prepareReviewCameraAsset(path, stop);
+        const auto kind = session ? AssetKind::CameraSession : AssetKind::VideoFile;
+        if (result->asset.kind != kind) throw std::invalid_argument("Choose the same type of recording.");
+        if (expected) {
+          if (util::ReviewSceneAssetRevision(*expected) != util::ReviewSceneAssetRevision(result->asset))
+            throw std::runtime_error("Replacement contents differ from the saved recording.");
+          result->asset.id = expected->id;
+        }
+      }
+    } catch (const std::exception& failure) {
+      result.reset();
+      error = failure.what();
+      if (const auto* media = dynamic_cast<const ReviewCameraAssetUnavailable*>(&failure)) unavailable = media->status;
+      // Committed intervals from an active recording remain available to the
+      // live workspace. Portable projects require the finalized inventory.
+      if (intent == Mode::Open && session && !stop.stop_requested()) {
+        try {
+          auto root = path.filename() == "session.json" ? path.parent_path() : path;
+          auto candidate = std::make_shared<const CameraSessionReader>(root);
+          if (!candidate->finalized()) activeRecording = std::move(candidate);
+        } catch (const std::exception&) {
+          // Keep the original open error for the requested source.
+        }
+      }
+    }
+    finished.store(true, std::memory_order_release);
+  }) {}
+
+  Mode mode;
+  std::optional<CameraAsset> original;
+  std::atomic<bool> finished{};
+  std::optional<PreparedReviewCameraAsset> result;
+  std::shared_ptr<const CameraSessionReader> activeRecording;
+  std::string error;
+  AssetStatus unavailable{AssetStatus::Unreadable};
+  std::jthread worker;
+};
+
 struct Tile {
   TileId id{};
   Source source{};
@@ -133,11 +186,18 @@ struct Tile {
   std::string robot, camera;
   std::unique_ptr<VideoPlayback> file;
   std::unique_ptr<CameraArchivePlayback> archive;
+  std::unique_ptr<MediaLoad> mediaJob;
+  std::optional<CameraAsset> media;
+  std::string mediaError;
+  AssetStatus mediaUnavailable{AssetStatus::Unreadable};
+  Tick positionNs{};
+  std::optional<Tick> restorePosition;
+  double savedSpeed{1.0};
   std::shared_ptr<const LiveCameraFrame> held;
   bool follow{};
   std::optional<Tick> lastFollow;
   ui::CameraWorkspaceTileView view;
-  std::uint64_t serial{}, presented{}, displayedFrames{};
+  std::uint64_t serial{}, serialBase{}, presented{}, displayedFrames{};
   std::optional<Clock::time_point> firstPresentation, lastPresentation;
   std::optional<std::array<std::uint8_t, 3>> center, presentedCenter;
   std::optional<std::uint64_t> frameId, presentedFrameId;
@@ -186,19 +246,6 @@ class RetiredPlayers {
   std::deque<std::unique_ptr<Tile>> queue_;
   std::atomic<std::size_t> inFlight_{};
   std::jthread thread_;
-};
-
-struct CatalogLoad {
-  explicit CatalogLoad(std::filesystem::path path) : worker([this, path = std::move(path)] {
-    try { catalog = std::make_shared<const CameraSessionReader>(path); }
-    catch (const std::exception& failure) { error = failure.what(); }
-    finished.store(true, std::memory_order_release);
-  }) {}
-
-  std::atomic<bool> finished{};
-  std::shared_ptr<const CameraSessionReader> catalog;
-  std::string error;
-  std::jthread worker;
 };
 
 struct GroupClock {
@@ -270,25 +317,29 @@ void observePresentation(Tile& tile, Clock::time_point now) {
 struct RendererFrontend::LiveCamerasState {
   using FrameSlots = std::map<TileId, std::unique_ptr<VideoPreviewSlot>>;
 
-  explicit LiveCamerasState(const app::AppConfig& config) {
+  explicit LiveCamerasState(const app::AppConfig& config, bool useDefaults = true) {
     if (config.liveCameras) {
-      cameras = std::make_unique<video::LiveCameraFeeds>(*config.liveCameras);
+      cameras = std::make_unique<video::LiveCameraFeeds>(*config.liveCameras, nullptr, useDefaults);
       liveConfig = config.liveCameras;
-      for (std::size_t index = 0; index < liveConfig->feeds.size(); ++index) addLive(index);
+      if (useDefaults)
+        for (std::size_t index = 0; index < liveConfig->feeds.size(); ++index) addLive(index);
     }
-    if (!config.cameraSessionPath.empty()) beginSession(config.cameraSessionPath);
+    if (useDefaults && !config.cameraSessionPath.empty()) beginSession(config.cameraSessionPath);
   }
 
   ui::CameraWorkspaceControls controls;
   std::unique_ptr<video::LiveCameraFeeds> cameras;
   std::shared_ptr<const video::CameraFeedConfiguration> liveConfig;
   std::shared_ptr<const CameraSessionReader> catalog;
-  std::unique_ptr<CatalogLoad> loader;
+  std::unique_ptr<MediaLoad> loader;
+  std::optional<CameraAsset> sessionAsset;
+  std::string sessionError;
   std::vector<std::unique_ptr<Tile>> tiles;
   RetiredPlayers retired;
   std::deque<FrameSlots> frameSlots;
   GroupClock group;
   TileId nextId{1};
+  std::uint64_t nextMediaId{1};
   std::string message;
 
   [[nodiscard]] Tile* find(TileId id) const {
@@ -307,11 +358,25 @@ struct RendererFrontend::LiveCamerasState {
     return false;
   }
 
+  std::size_t localFeed(std::string_view robot, std::string_view camera) const {
+    if (!liveConfig) return missingFeed;
+    const auto& feeds = liveConfig->feeds;
+    const auto found = std::ranges::find_if(feeds, [&](const auto& feed) {
+      return feed.robotId == robot && feed.cameraId == camera;
+    });
+    return found == feeds.end() ? missingFeed : static_cast<std::size_t>(found - feeds.begin());
+  }
+
+  TileId allocateTileId() {
+    while (!nextId || find(nextId)) ++nextId;
+    return nextId++;
+  }
+
   void addLive(std::size_t index) {
     if (!cameras || index >= liveConfig->feeds.size() || find(Source::Live, index) || !room()) return;
     const auto& spec = liveConfig->feeds[index];
     auto tile = std::make_unique<Tile>();
-    tile->id = nextId++;
+    tile->id = allocateTileId();
     tile->source = Source::Live;
     tile->index = index;
     tile->robot = spec.robotId;
@@ -323,29 +388,52 @@ struct RendererFrontend::LiveCamerasState {
 
   void addFile(std::filesystem::path path) {
     if (path.empty() || !room()) return;
+    path = std::filesystem::absolute(path).lexically_normal();
     auto tile = std::make_unique<Tile>();
-    tile->id = nextId++;
+    tile->id = allocateTileId();
     tile->source = Source::File;
     tile->robot = "Local recording";
     tile->camera = util::pathToUtf8(path.filename());
-    tile->file = std::make_unique<VideoPlayback>(true);
-    tile->file->open(std::move(path));
+    tile->mediaJob = std::make_unique<MediaLoad>(std::move(path), MediaLoad::Mode::Open, false);
     tiles.push_back(std::move(tile));
     message.clear();
+  }
+
+  void openArchive(Tile& tile) {
+    const auto tracks = catalog->tracks();
+    const auto found = std::ranges::find_if(tracks, [&](const auto& track) {
+      return track.id.robotId == tile.robot && track.id.cameraId == tile.camera;
+    });
+    if (found == tracks.end()) {
+      tile.index = missingFeed;
+      tile.mediaError = "This robot and camera track is absent from the session.";
+      tile.mediaUnavailable = AssetStatus::Changed;
+      return;
+    }
+    tile.index = static_cast<std::size_t>(found - tracks.begin());
+    tile.archive = std::make_unique<CameraArchivePlayback>();
+    tile.archive->open(catalog, tile.index);
+    tile.archive->setSpeed(tile.savedSpeed);
+    tile.lastFollow.reset();
+    if (!tile.follow || !found->firstSessionNs) {
+      tile.follow = false;
+      tile.archive->seekMedia(tile.positionNs);
+    }
+    tile.mediaError.clear();
   }
 
   void addArchive(std::size_t index) {
     if (!catalog || index >= catalog->tracks().size() || find(Source::Archive, index) || !room()) return;
     const auto& track = catalog->tracks()[index];
     auto tile = std::make_unique<Tile>();
-    tile->id = nextId++;
+    tile->id = allocateTileId();
     tile->source = Source::Archive;
     tile->index = index;
     tile->robot = track.id.robotId;
     tile->camera = track.id.cameraId;
-    tile->archive = std::make_unique<CameraArchivePlayback>();
-    tile->archive->open(catalog, index);
     tile->follow = track.firstSessionNs.has_value();
+    tile->media = sessionAsset;
+    openArchive(*tile);
     tiles.push_back(std::move(tile));
     message.clear();
   }
@@ -353,7 +441,13 @@ struct RendererFrontend::LiveCamerasState {
   void remove(TileId id) {
     const auto it = std::ranges::find_if(tiles, [id](const auto& tile) { return tile->id == id; });
     if (it == tiles.end()) return;
-    if ((*it)->source == Source::Live) cameras->setEnabled((*it)->index, false);
+    if ((*it)->source == Source::Live) {
+      const auto index = (*it)->index;
+      const auto shared = std::ranges::any_of(tiles, [&](const auto& other) {
+        return other.get() != it->get() && other->source == Source::Live && other->index == index;
+      });
+      if (cameras && index != missingFeed && !shared) cameras->setEnabled(index, false);
+    }
     else {
       if (!retired.hasRoom(1)) { message = "Camera decoders are closing. Try removing the tile again shortly."; return; }
       retired.push(std::move(*it));
@@ -362,41 +456,227 @@ struct RendererFrontend::LiveCamerasState {
     message.clear();
   }
 
-  void beginSession(std::filesystem::path path) {
+  void beginSession(std::filesystem::path path, MediaLoad::Mode mode = MediaLoad::Mode::Open,
+                    std::optional<CameraAsset> expected = {}) {
     if (path.empty() || loader) return;
-    loader = std::make_unique<CatalogLoad>(std::move(path));
+    loader = std::make_unique<MediaLoad>(std::move(path), mode, true, std::move(expected));
     message.clear();
   }
 
-  void pollSession(Clock::time_point now) {
+  void retirePlayback(Tile& tile) {
+    if (!tile.file && !tile.archive) return;
+    auto scratch = std::make_unique<Tile>();
+    scratch->file = std::move(tile.file);
+    scratch->archive = std::move(tile.archive);
+    retired.push(std::move(scratch));
+    tile.serialBase = std::max(tile.presented, tile.serial);
+  }
+
+  bool recordingSourceCurrent(RendererFrontend& renderer, const MediaLoad& load) const {
+    if (!load.original) return load.mode == MediaLoad::Mode::Open;
+    const auto* asset = renderer.findReviewCameraAsset(load.original->id);
+    return asset && *asset == *load.original;
+  }
+
+  CameraAsset registerRecording(RendererFrontend& renderer, const MediaLoad& load) {
+    auto asset = load.result->asset;
+    if (load.mode == MediaLoad::Mode::Restore) return asset;
+    if (load.mode == MediaLoad::Mode::Open) {
+      // Paths selected in a new Open action are independent references, even
+      // if their content matches a previously opened copy of the recording.
+      const auto base = asset.id;
+      while (const auto* existing = renderer.findReviewCameraAsset(asset.id)) {
+        if (*existing == asset) return asset;
+        asset.id = base + "." + std::to_string(nextMediaId++);
+      }
+    }
+    renderer.putReviewCameraAsset(asset);
+    return asset;
+  }
+
+  void pollSession(RendererFrontend& renderer, Clock::time_point now) {
     if (!loader || !loader->finished.load(std::memory_order_acquire)) return;
-    if (!loader->catalog) {
-      message = loader->error.empty() ? "Could not open the camera session." : loader->error;
+    if (!recordingSourceCurrent(renderer, *loader)) {
       loader.reset();
       return;
     }
-    const auto oldArchiveCount = std::ranges::count_if(tiles, [](const auto& tile) { return tile->source == Source::Archive; });
+    if (!loader->result && !loader->activeRecording) {
+      const auto detail = loader->error.empty() ? "Could not open the camera session." : loader->error;
+      message = detail;
+      if (!catalog) sessionError = detail;
+      if (loader->mode != MediaLoad::Mode::Open) {
+        for (auto& tile : tiles) {
+          if (tile->source != Source::Archive || tile->archive) continue;
+          tile->mediaError = detail;
+          tile->mediaUnavailable = loader->unavailable;
+        }
+      }
+      loader.reset();
+      return;
+    }
+    const bool preserveTiles = loader->mode != MediaLoad::Mode::Open;
+    const auto oldArchiveCount = std::ranges::count_if(tiles, [&](const auto& tile) {
+      return tile->source == Source::Archive && (!preserveTiles || bool(tile->archive));
+    });
     if (!retired.hasRoom(static_cast<std::size_t>(oldArchiveCount))) return;
+    const auto cursor = preserveTiles ? group.cursor : Tick{};
+    const auto speed = preserveTiles ? group.speed : 1.0;
+    if (loader->result) {
+      try {
+        sessionAsset = registerRecording(renderer, *loader);
+      } catch (const std::exception& error) {
+        message = error.what();
+        if (!catalog) sessionError = message;
+        loader.reset();
+        return;
+      }
+      catalog = std::move(loader->result->catalog);
+      sessionError.clear();
+    } else {
+      catalog = std::move(loader->activeRecording);
+      sessionAsset.reset();
+      sessionError = loader->error;
+    }
     for (auto& tile : tiles) {
-      tile->follow = false;
-      if (tile->source == Source::Archive) retired.push(std::move(tile));
+      if (!preserveTiles) {
+        tile->follow = false;
+        if (tile->source == Source::Archive) retired.push(std::move(tile));
+      } else if (tile->source == Source::Archive) {
+        retirePlayback(*tile);
+        tile->media = sessionAsset;
+        openArchive(*tile);
+      }
     }
     std::erase(tiles, nullptr);
-    catalog = std::move(loader->catalog);
     loader.reset();
     group = {};
+    group.speed = speed;
     for (const auto& track : catalog->tracks()) {
       if (!track.firstSessionNs || !track.endSessionNs) continue;
       group.start = group.available ? std::min(group.start, *track.firstSessionNs) : *track.firstSessionNs;
       group.end = group.available ? std::max(group.end, *track.endSessionNs) : *track.endSessionNs;
       group.available = true;
     }
-    group.seek(group.start, now);
-    for (std::size_t index = 0; index < catalog->tracks().size() && tiles.size() < maxTiles; ++index) addArchive(index);
+    group.seek(preserveTiles ? cursor : group.start, now);
+    if (!preserveTiles)
+      for (std::size_t index = 0; index < catalog->tracks().size() && tiles.size() < maxTiles; ++index) addArchive(index);
+  }
+
+  void openFilePlayback(Tile& tile, const std::filesystem::path& path, bool restorePosition) {
+    tile.file = std::make_unique<VideoPlayback>(true);
+    tile.file->open(path);
+    tile.file->setSpeed(tile.savedSpeed);
+    tile.restorePosition = restorePosition ? std::optional{tile.positionNs} : std::nullopt;
+    tile.camera = util::pathToUtf8(path.filename());
+    tile.mediaError.clear();
+  }
+
+  void pollFiles(RendererFrontend& renderer) {
+    for (auto& tile : tiles) {
+      auto& load = tile->mediaJob;
+      if (!load || !load->finished.load(std::memory_order_acquire)) continue;
+      if (!recordingSourceCurrent(renderer, *load)) {
+        load.reset();
+        continue;
+      }
+      if (load->result) {
+        if (tile->file && !retired.hasRoom(1)) continue;
+        try {
+          tile->media = registerRecording(renderer, *load);
+        } catch (const std::exception& error) {
+          tile->mediaError = error.what();
+          load.reset();
+          continue;
+        }
+        retirePlayback(*tile);
+        openFilePlayback(*tile, tile->media->path, load->mode != MediaLoad::Mode::Open);
+        tile->mediaError.clear();
+      } else {
+        tile->mediaError = load->error.empty() ? "Could not verify the recording." : load->error;
+        tile->mediaUnavailable = load->unavailable;
+      }
+      load.reset();
+    }
+  }
+
+  void restore(const SavedLayout& layout, const util::ReviewSceneObjects& objects) {
+    const auto byId = [&](std::string_view id) -> std::optional<CameraAsset> {
+      const auto found = std::ranges::find(objects.assets, id, &CameraAsset::id);
+      return found == objects.assets.end() ? std::nullopt : std::optional{*found};
+    };
+    controls.restoreLayout(static_cast<int>(layout.columns), layout.pinnedTile);
+    group.cursor = layout.sessionPositionNs;
+    group.speed = layout.sessionSpeed;
+    if (layout.sessionAsset) {
+      sessionAsset = byId(*layout.sessionAsset);
+      if (sessionAsset) beginSession(sessionAsset->path, MediaLoad::Mode::Restore, sessionAsset);
+    }
+    for (const auto& saved : layout.tiles) {
+      auto tile = std::make_unique<Tile>();
+      tile->id = saved.id;
+      if (saved.id != (std::numeric_limits<TileId>::max)()) nextId = std::max(nextId, saved.id + 1);
+      tile->robot = saved.robotId;
+      tile->camera = saved.cameraId;
+      tile->follow = saved.followSession;
+      tile->positionNs = saved.positionNs;
+      tile->savedSpeed = saved.speed;
+      tile->index = missingFeed;
+      switch (saved.source) {
+        case SavedSource::Live:
+          tile->source = Source::Live;
+          tile->index = localFeed(tile->robot, tile->camera);
+          if (cameras && tile->index != missingFeed) cameras->setEnabled(tile->index, true);
+          break;
+        case SavedSource::File:
+          tile->source = Source::File;
+          tile->media = saved.asset ? byId(*saved.asset) : std::nullopt;
+          tile->robot = "Local recording";
+          if (tile->media) {
+            tile->camera = util::pathToUtf8(tile->media->path.filename());
+            tile->mediaJob = std::make_unique<MediaLoad>(tile->media->path, MediaLoad::Mode::Restore, false, tile->media);
+          }
+          break;
+        case SavedSource::Archive:
+          tile->source = Source::Archive;
+          tile->media = sessionAsset;
+          break;
+      }
+      tiles.push_back(std::move(tile));
+    }
+  }
+
+  void followAssetRevisions(RendererFrontend& renderer) {
+    // Both views use the same local asset record. A confirmed change from
+    // either view reopens the other view's player.
+    if (sessionAsset && !loader) {
+      if (const auto* updated = renderer.findReviewCameraAsset(sessionAsset->id); updated && *updated != *sessionAsset) {
+        const auto count = std::ranges::count_if(tiles, [](const auto& tile) { return bool(tile->archive); });
+        if (retired.hasRoom(static_cast<std::size_t>(count))) {
+          for (auto& tile : tiles)
+            if (tile->source == Source::Archive) retirePlayback(*tile);
+          catalog.reset();
+          group.available = group.playing = false;
+          sessionAsset = *updated;
+          for (auto& tile : tiles)
+            if (tile->source == Source::Archive) tile->media = sessionAsset;
+          beginSession(updated->path, MediaLoad::Mode::Restore, sessionAsset);
+        }
+      }
+    }
+    for (auto& tile : tiles) {
+      if (tile->source != Source::File || !tile->media || tile->mediaJob) continue;
+      if (const auto* updated = renderer.findReviewCameraAsset(tile->media->id); updated && *updated != *tile->media) {
+        if (tile->file && !retired.hasRoom(1)) continue;
+        retirePlayback(*tile);
+        tile->media = *updated;
+        tile->mediaJob = std::make_unique<MediaLoad>(updated->path, MediaLoad::Mode::Restore, false, tile->media);
+        tile->mediaError.clear();
+      }
+    }
   }
 
   std::optional<video::CameraSessionClockAnchor> liveClock(const Tile& tile) const {
-    if (!group.available) return {};
+    if (!group.available || !liveConfig || tile.index >= liveConfig->feeds.size()) return {};
     for (const auto& track : catalog->tracks()) {
       if (track.id.robotId != tile.robot || track.id.cameraId != tile.camera) continue;
       const auto source = liveConfig->feeds[tile.index].source;
@@ -406,7 +686,7 @@ struct RendererFrontend::LiveCamerasState {
     return {};
   }
 
-  void apply(ui::CameraWorkspaceRequest request, Clock::time_point now) {
+  void apply(RendererFrontend& renderer, ui::CameraWorkspaceRequest request, Clock::time_point now) {
     switch (request.action) {
       case Action::AddLive: addLive(request.index); return;
       case Action::OpenFile: addFile(std::move(request.path)); return;
@@ -420,6 +700,38 @@ struct RendererFrontend::LiveCamerasState {
     }
     auto* tile = find(request.tile);
     if (!tile) return;
+    if (request.action == Action::RelinkMedia) {
+      if (!tile->media || request.path.empty()) return;
+      if (tile->source == Source::Archive) {
+        beginSession(std::move(request.path), MediaLoad::Mode::Relink, sessionAsset);
+      } else if (tile->source == Source::File && !tile->mediaJob) {
+        tile->mediaJob = std::make_unique<MediaLoad>(std::move(request.path), MediaLoad::Mode::Relink, false, tile->media);
+        tile->mediaError.clear();
+      }
+      return;
+    }
+    if (request.action == Action::PlaceInScene) {
+      if (!tile->media || (tile->source != Source::Archive && tile->source != Source::File)) return;
+      if (tile->mediaJob || (tile->source == Source::Archive && !catalog) ||
+          (tile->source == Source::File && !tile->file)) return;
+      util::ReviewSceneVideo settings{.positionNs = tile->positionNs, .speed = tile->savedSpeed};
+      if (tile->source == Source::Archive) {
+        settings.robotId = tile->robot;
+        settings.cameraId = tile->camera;
+        settings.sessionTime = tile->follow;
+        if (settings.sessionTime) settings.positionNs = tile->presentedSessionTime.value_or(group.cursor);
+      }
+      auto width = static_cast<double>(tile->view.width);
+      auto height = static_cast<double>(tile->view.height);
+      if (width <= 0 || height <= 0) { width = 16; height = 9; }
+      const auto angle = std::remainder(tile->view.rotationDegrees, 360.0) * std::acos(-1.0) / 180.0;
+      const auto sin = std::abs(std::sin(angle)), cos = std::abs(std::cos(angle));
+      const auto screenWidth = width * cos + height * sin;
+      const auto screenHeight = height * cos + width * sin;
+      const auto scale = 1.6 / std::max(screenWidth, screenHeight);
+      renderer.placeReviewCameraPanel(tile->media->id, settings, {screenWidth * scale, screenHeight * scale});
+      return;
+    }
     if (request.action == Action::FollowSession) {
       if (tile->source == Source::Live && liveClock(*tile)) tile->follow = request.enabled;
       if (tile->archive && catalog->tracks()[tile->index].firstSessionNs) {
@@ -433,6 +745,7 @@ struct RendererFrontend::LiveCamerasState {
       return;
     }
     if (tile->source == Source::Live) {
+      if (!cameras || tile->index == missingFeed) return;
       if (request.action == Action::HoldLive) tile->held = cameras->snapshots()[tile->index].frame;
       if (request.action == Action::ReturnToLive || request.action == Action::Reconnect) tile->held.reset();
       if (request.action == Action::Reconnect) cameras->reconnect(tile->index);
@@ -441,11 +754,14 @@ struct RendererFrontend::LiveCamerasState {
         case Action::TogglePlay: tile->file->togglePlayback(); break;
         case Action::Previous: tile->file->stepBackward(); break;
         case Action::Next: tile->file->stepForward(); break;
-        case Action::Speed: tile->file->setSpeed(request.speed); break;
+        case Action::Speed: tile->file->setSpeed(request.speed); tile->savedSpeed = request.speed; break;
         case Action::Seek: {
           const auto state = tile->file->snapshot();
           if (state.description) {
-            if (const auto pts = ptsFromNanos(request.timeNs, state.description->timeBase)) tile->file->seek(*pts);
+            if (const auto pts = reviewCameraPtsAt(request.timeNs, state.description->timeBase)) {
+              tile->positionNs = request.timeNs;
+              tile->file->seek(*pts);
+            }
           }
           break;
         }
@@ -456,8 +772,8 @@ struct RendererFrontend::LiveCamerasState {
         case Action::TogglePlay: tile->archive->togglePlayback(); break;
         case Action::Previous: tile->archive->stepBackward(); break;
         case Action::Next: tile->archive->stepForward(); break;
-        case Action::Speed: tile->archive->setSpeed(request.speed); break;
-        case Action::Seek: tile->archive->seekMedia(request.timeNs); break;
+        case Action::Speed: tile->archive->setSpeed(request.speed); tile->savedSpeed = request.speed; break;
+        case Action::Seek: tile->positionNs = request.timeNs; tile->archive->seekMedia(request.timeNs); break;
         default: break;
       }
     }
@@ -472,7 +788,7 @@ struct RendererFrontend::LiveCamerasState {
     result.groupStartNs = group.start;
     result.groupEndNs = group.end;
     result.groupSpeed = group.speed;
-    result.message = message;
+    result.message = message.empty() ? sessionError : message;
     if (liveConfig) {
       for (std::size_t index = 0; index < liveConfig->feeds.size(); ++index) {
         const auto& spec = liveConfig->feeds[index];
@@ -502,7 +818,12 @@ struct RendererFrontend::LiveCamerasState {
     tile.intervalEnd.reset();
     tile.lateMs.reset();
     tile.drawn = false;
-    if (tile.source == Source::Live) {
+    view.canRelink = tile.media.has_value() && !tile.mediaJob && (tile.source != Source::Archive || !loader);
+    if (tile.source == Source::Live && tile.index >= live.size()) {
+      view.hasLiveProfile = false;
+      view.status = "Disconnected";
+      view.detail = "Configure this robot and camera in your local live camera profile.";
+    } else if (tile.source == Source::Live) {
       const auto& feed = live.at(tile.index);
       const auto mapping = liveClock(tile);
       view.sessionEligible = mapping.has_value();
@@ -512,7 +833,7 @@ struct RendererFrontend::LiveCamerasState {
       surface.live = tile.held ? tile.held : feed.frame;
       if (const auto& frame = surface.live) {
         view.ageMs = std::max(0.0, std::chrono::duration<double, std::milli>(now - frame->received).count());
-        if (frame->timeBase) view.frameTimeNs = nanosFromPts(frame->pts, *frame->timeBase);
+        if (frame->timeBase) view.frameTimeNs = reviewCameraTimeNs(frame->pts, *frame->timeBase);
         if (!view.frameTimeNs && frame->acquisition) view.frameTimeNs = frame->acquisition->nanoseconds;
         if (mapping && frame->acquisition) view.sessionTimeNs = mapAcquisition(frame->acquisition->nanoseconds, *mapping);
         if (tile.follow && view.sessionTimeNs) view.skewMs = differenceMs(*view.sessionTimeNs, group.cursor);
@@ -539,8 +860,15 @@ struct RendererFrontend::LiveCamerasState {
       surface.recorded = snapshot.frame;
       surface.serial = snapshot.frameSerial;
       if (snapshot.description) {
-        view.requestedTimeNs = nanosFromPts(snapshot.requestedPts, snapshot.description->timeBase);
-        if (surface.recorded) view.frameTimeNs = nanosFromPts(surface.recorded->pts, snapshot.description->timeBase);
+        if (tile.restorePosition) {
+          if (const auto pts = reviewCameraPtsAt(*tile.restorePosition, snapshot.description->timeBase)) tile.file->seek(*pts);
+          tile.restorePosition.reset();
+          surface.recorded.reset();
+          surface.serial = 0;
+          view.status = "Restoring position";
+        }
+        view.requestedTimeNs = reviewCameraTimeNs(snapshot.requestedPts, snapshot.description->timeBase);
+        if (surface.recorded) view.frameTimeNs = reviewCameraTimeNs(surface.recorded->pts, snapshot.description->timeBase);
         view.streamDetails = std::format("{} × {} · {} · {}\nTime base {}/{} s per tick", snapshot.description->width,
             snapshot.description->height, snapshot.description->codec, snapshot.description->container,
             snapshot.description->timeBase.numerator, snapshot.description->timeBase.denominator);
@@ -584,6 +912,16 @@ struct RendererFrontend::LiveCamerasState {
         if (tile.follow && target.frame && target.frame->frameIndex != snapshot.index->frameIndex &&
             snapshot.status != PlaybackStatus::Failed) view.status = "Buffering";
       }
+    } else {
+      view.status = (tile.mediaJob || (tile.source == Source::Archive && loader)) ? "Verifying media" : "Media unavailable";
+      view.detail = tile.mediaError.empty() ? sessionError : tile.mediaError;
+    }
+    if (tile.source != Source::Live) {
+      if (view.frameTimeNs) tile.positionNs = *view.frameTimeNs;
+      if (surface.serial) surface.serial += tile.serialBase;
+      view.canPlace = tile.media.has_value() && bool(surface.recorded) && !tile.mediaJob;
+      if (tile.mediaJob && view.detail.empty()) view.detail = "Verifying the recorded media.";
+      if (!tile.mediaError.empty() && view.detail.empty()) view.detail = tile.mediaError;
     }
     view.sessionUnavailable = group.available && tile.source != Source::Archive && !view.sessionTimeNs;
     if (surface.recorded) {
@@ -633,6 +971,12 @@ struct RendererFrontend::LiveCamerasState {
       const auto rate = tile->displayedFrames > 1 && tile->lastPresentation > tile->firstPresentation
           ? static_cast<double>(tile->displayedFrames - 1) /
                 std::chrono::duration<double>(*tile->lastPresentation - *tile->firstPresentation).count() : 0.0;
+      std::string_view mediaStatus = "Unavailable";
+      if (tile->source == Source::Live) mediaStatus = "Live profile";
+      else if (tile->mediaJob || (tile->source == Source::Archive && loader)) mediaStatus = "Verifying";
+      else if (tile->file || tile->archive) mediaStatus = "Ready";
+      else if (tile->mediaUnavailable == AssetStatus::Missing) mediaStatus = "Missing";
+      else if (tile->mediaUnavailable == AssetStatus::Changed) mediaStatus = "Changed";
       rows.push_back({{"id", tile->id}, {"source", sourceName(tile->source)}, {"robotId", tile->robot}, {"cameraId", tile->camera},
           {"status", tile->view.status}, {"detail", tile->view.detail}, {"visible", tile->drawn}, {"followsSession", tile->follow},
           {"sessionUnavailable", tile->view.sessionUnavailable},
@@ -645,14 +989,89 @@ struct RendererFrontend::LiveCamerasState {
           {"ageMs", optionalJson(tile->view.ageMs)}, {"skewMs", optionalJson(tile->view.skewMs)}, {"latenessMs", optionalJson(tile->lateMs)},
           {"gpuBytes", allocations[tile->id]}, {"retainedRgbaBytes", tile->retainedBytes},
           {"centerRgb", tile->drawn ? optionalJson(tile->presentedCenter) : Json(nullptr)},
-          {"width", tile->view.width}, {"height", tile->view.height}, {"rotationDegrees", tile->view.rotationDegrees}});
+          {"width", tile->view.width}, {"height", tile->view.height}, {"rotationDegrees", tile->view.rotationDegrees},
+          {"assetId", tile->media ? Json(tile->media->id) : Json(nullptr)}, {"positionNs", tile->positionNs},
+          {"mediaStatus", mediaStatus}});
     }
-    json["cameraPlayer"] = {{"tileCount", tiles.size()}, {"columns", controls.columns()},
+    json["cameraPlayer"] = {{"tileCount", tiles.size()}, {"columns", controls.columns()}, {"capturePolicy", "operatorUi"},
         {"pinnedTile", optionalJson(controls.pinnedTile())}, {"gpuBytes", gpuBytes}, {"retainedRgbaBytes", rgbaBytes},
         {"decodersClosing", retired.pending()}, {"session", {{"loaded", bool(catalog)}, {"cursorNs", group.cursor},
-        {"playing", group.playing}, {"speed", group.speed}}}, {"tiles", std::move(rows)}};
+        {"playing", group.playing}, {"speed", group.speed},
+        {"assetId", sessionAsset ? Json(sessionAsset->id) : Json(nullptr)}}}, {"tiles", std::move(rows)}};
   }
 };
+
+bool RendererFrontend::hasReviewCameraLayout() const {
+  return liveCameras_ && (!liveCameras_->tiles.empty() || liveCameras_->sessionAsset.has_value() ||
+      (subs_.guiManager && subs_.guiManager->liveCamerasVisible()));
+}
+
+void RendererFrontend::captureReviewCameraLayout(util::ReviewProject& project, bool requireReady) const {
+  project.cameraLayout.reset();
+  std::set<std::string_view> used;
+  for (const auto& node : project.sceneObjects.nodes) if (node.asset) used.insert(*node.asset);
+  if (hasReviewCameraLayout()) {
+    const auto& state = *liveCameras_;
+    if (requireReady && state.loader)
+      throw std::runtime_error("Wait for the camera session verification before saving this layout.");
+    if (requireReady && state.catalog && !state.sessionAsset)
+      throw std::runtime_error("Finish recording and reopen the finalized camera session before saving this layout.");
+    auto& layout = project.cameraLayout.emplace();
+    layout.columns = static_cast<std::uint32_t>(state.controls.columns());
+    layout.visible = subs_.guiManager && subs_.guiManager->liveCamerasVisible();
+    if (state.sessionAsset) {
+      layout.sessionAsset = state.sessionAsset->id;
+      layout.sessionPositionNs = state.group.cursor;
+      layout.sessionSpeed = state.group.speed;
+      used.insert(state.sessionAsset->id);
+    }
+    for (const auto& tile : state.tiles) {
+      if (tile->source != Source::Live && (!tile->media || (tile->source == Source::Archive && !layout.sessionAsset))) {
+        if (requireReady) throw std::runtime_error(tile->mediaError.empty() ?
+            "Wait for the recording verification before saving this layout." : tile->mediaError);
+        continue;
+      }
+      SavedTile saved;
+      saved.id = tile->id;
+      saved.followSession = tile->follow && layout.sessionAsset.has_value();
+      if (tile->source == Source::Live) {
+        saved.source = SavedSource::Live;
+        saved.robotId = tile->robot;
+        saved.cameraId = tile->camera;
+      } else {
+        saved.source = tile->source == Source::File ? SavedSource::File : SavedSource::Archive;
+        saved.asset = tile->media->id;
+        saved.positionNs = tile->positionNs;
+        saved.speed = tile->savedSpeed;
+        if (tile->source == Source::Archive) {
+          saved.robotId = tile->robot;
+          saved.cameraId = tile->camera;
+        }
+        used.insert(tile->media->id);
+      }
+      if (state.controls.pinnedTile() == tile->id) layout.pinnedTile = tile->id;
+      layout.tiles.push_back(std::move(saved));
+    }
+  }
+  std::erase_if(project.sceneObjects.assets, [&](const auto& asset) {
+    return (asset.kind == AssetKind::VideoFile || asset.kind == AssetKind::CameraSession) && !used.contains(asset.id);
+  });
+}
+
+void RendererFrontend::restoreReviewCameraLayout(const util::ReviewProject& project) {
+  auto* gui = subs_.guiManager.get();
+  if (!gui) return;
+  const bool configuredStartup = !liveCameras_ && !project.cameraLayout &&
+      (svc_.config.liveCameras || !svc_.config.cameraSessionPath.empty());
+  if (liveCameras_ && !liveCameras_->frameSlots.empty()) {
+    if (vkDeviceWaitIdle(svc_.ctx.deviceWrapper->device()) != VK_SUCCESS)
+      throw std::runtime_error("Could not retire the previous camera workspace.");
+    retireLiveCameraResources();
+  }
+  liveCameras_ = std::make_shared<LiveCamerasState>(svc_.config, configuredStartup);
+  gui->setLiveCamerasVisible(configuredStartup || (project.cameraLayout && project.cameraLayout->visible));
+  if (project.cameraLayout) liveCameras_->restore(*project.cameraLayout, project.sceneObjects);
+}
 
 void RendererFrontend::retireLiveCameraResources() {
   // The caller retired all submissions before resetting the ImGui backend.
@@ -669,13 +1088,20 @@ void RendererFrontend::drawLiveCameras() {
   if (!liveCameras_) return;
   auto& state = *liveCameras_;
   const auto now = Clock::now();
-  state.pollSession(now);
+  try {
+    state.followAssetRevisions(*this);
+    state.pollSession(*this, now);
+    state.pollFiles(*this);
+  } catch (const std::exception& error) {
+    state.message = error.what();
+  }
   state.group.tick(now);
   if (state.frameSlots.empty()) state.frameSlots.resize(svc_.config.maxFramesInFlight);
   auto& slots = state.frameSlots.at(frame_.currentFrame);
+  const auto live = state.cameras ? state.cameras->snapshots() : std::vector<video::CameraFeedSnapshot>{};
   if (!gui->liveCamerasVisible()) {
     slots.clear();
-    for (auto& tile : state.tiles) tile->drawn = false;
+    for (auto& tile : state.tiles) state.refresh(*tile, live, now);
     return;
   }
 
@@ -686,7 +1112,6 @@ void RendererFrontend::drawLiveCameras() {
   // their respective fences are waited on in later draw calls.
   std::erase_if(slots, [&](const auto& entry) { return !state.find(entry.first) || (pinActive && entry.first != *pinned); });
   for (auto& [_, slot] : slots) if (slot) slot->pendingSerial = 0;
-  const auto live = state.cameras ? state.cameras->snapshots() : std::vector<video::CameraFeedSnapshot>{};
   const auto format = svc_.swapChainManager.needsShaderSrgbEncoding()
       ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R8G8B8A8_SRGB;
   for (const auto& owner : state.tiles) {
@@ -709,7 +1134,7 @@ void RendererFrontend::drawLiveCameras() {
   for (const auto id : state.controls.drawnTiles()) if (auto* tile = state.find(id)) tile->drawn = true;
   if (!open) gui->setLiveCamerasVisible(false);
   for (auto& request : state.controls.consumeRequests()) {
-    try { state.apply(std::move(request), now); }
+    try { state.apply(*this, std::move(request), now); }
     catch (const std::exception& error) { state.message = error.what(); }
   }
 }

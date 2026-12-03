@@ -113,6 +113,7 @@ namespace container::util {
 struct ReviewProject;
 struct ReviewSceneAsset;
 struct ReviewSceneObjects;
+struct ReviewSceneVideo;
 struct ReviewProjectRecoveryBase;
 struct ReviewProjectRecoveryCandidate;
 struct ReviewProjectSelection;
@@ -1506,6 +1507,13 @@ private:
   void appendReviewSceneObjectTelemetry(nlohmann::json&) const;
   void restoreReviewSceneObjects(const util::ReviewSceneObjects&);
   void captureReviewSceneObjects(util::ReviewProject&) const;
+  void captureReviewCameraLayout(util::ReviewProject&, bool requireReady) const;
+  void restoreReviewCameraLayout(const util::ReviewProject&);
+  [[nodiscard]] bool hasReviewCameraLayout() const;
+  [[nodiscard]] const util::ReviewSceneAsset* findReviewCameraAsset(std::string_view id) const;
+  void putReviewCameraAsset(util::ReviewSceneAsset asset);
+  void placeReviewCameraPanel(std::string_view assetId, const util::ReviewSceneVideo& settings,
+                             std::array<double, 2> dimensions);
   [[nodiscard]] bool hasReviewSceneObjects() const;
   void refreshReviewSceneModels();
   [[nodiscard]] bool legacyReviewSceneSourceChanged(std::string_view key) const;

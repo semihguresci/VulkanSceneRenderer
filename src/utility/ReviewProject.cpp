@@ -40,6 +40,7 @@ constexpr uint32_t kAssemblyPartsVersion = 8;
 constexpr uint32_t kConstructionScheduleVersion = 9;
 constexpr uint32_t kSceneObjectsVersion = 10;
 constexpr uint32_t kSceneAttachmentsVersion = 11;
+constexpr uint32_t kCameraProjectsVersion = 12;
 constexpr size_t kMaxProjectBytes = 32 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxSources = 1024;
@@ -66,8 +67,9 @@ constexpr std::array kCircleModes{"rimPoints"sv, "closedBoundary"sv};
 constexpr std::array kThicknessModes{"inwardNormal"sv, "explicitWorld"sv};
 constexpr std::array kBimScheduleTracks{"planned"sv, "actual"sv};
 constexpr std::array kBimScheduleActions{"install"sv, "remove"sv, "temporary"sv};
-constexpr std::array kSceneAssetKinds{"gltf"sv, "bim"sv, "image"sv};
-constexpr std::array kSceneNodeKinds{"model"sv, "point"sv, "polyline"sv, "sign"sv, "image"sv, "note"sv};
+constexpr std::array kSceneAssetKinds{"gltf"sv, "bim"sv, "image"sv, "videoFile"sv, "cameraSession"sv};
+constexpr std::array kSceneNodeKinds{"model"sv, "point"sv, "polyline"sv, "sign"sv, "image"sv, "note"sv, "video"sv};
+constexpr std::array kCameraSources{"live"sv, "file"sv, "archive"sv};
 constexpr std::array kInspectionUnits{"m"sv, "cm"sv, "mm"sv, "m^2"sv, "cm^2"sv, "mm^2"sv,
                                      "m^3"sv, "cm^3"sv, "mm^3"sv, "deg"sv, "rad"sv};
 constexpr std::array kInspectionCanonicalUnits{"m"sv, "m"sv, "m"sv, "m^2"sv, "m^2"sv, "m^2"sv,
@@ -148,6 +150,13 @@ Integer ReadUnsigned(const Json &value) {
   if (!value.is_number_unsigned() || value.get<uint64_t>() > std::numeric_limits<Integer>::max())
     Invalid("invalid unsigned index, size, or version");
   return value.get<Integer>();
+}
+
+int64_t ReadNanoseconds(const Json &value) {
+  if (!value.is_number_integer() ||
+      (value.is_number_unsigned() && value.get<uint64_t>() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())))
+    Invalid("expected a signed 64-bit nanosecond position");
+  return value.get<int64_t>();
 }
 
 std::optional<uint32_t> ReadIndex(const Json &value) {
@@ -277,6 +286,15 @@ bool HasSceneAttachments(const ReviewSceneObjects &objects) {
   return std::ranges::any_of(objects.nodes, [](const auto &node) { return node.attachment.has_value(); });
 }
 
+bool IsRecordingAsset(ReviewSceneAssetKind kind) {
+  return kind == ReviewSceneAssetKind::VideoFile || kind == ReviewSceneAssetKind::CameraSession;
+}
+
+bool HasSceneMedia(const ReviewSceneObjects &objects) {
+  return std::ranges::any_of(objects.assets, [](const auto &asset) { return IsRecordingAsset(asset.kind); }) ||
+      std::ranges::any_of(objects.nodes, [](const auto &node) { return node.video.has_value(); });
+}
+
 ReviewSceneAttachment ReadSceneAttachment(const Json &value) {
   Fields(value, 5, "authored attachment");
   const auto &instance = value.at("instance");
@@ -287,8 +305,18 @@ ReviewSceneAttachment ReadSceneAttachment(const Json &value) {
           .fallbackWorld = ReadSceneCoordinates<16>(value.at("fallbackWorld"), "attachment fallback transform")};
 }
 
+ReviewSceneVideo ReadSceneVideo(const Json &value) {
+  Fields(value, 6, "authored video");
+  if (value.at("capturePolicy") != "reviewOverlay") Invalid("unknown authored video capture policy");
+  return {.robotId = value.at("robotId").get<std::string>(),
+          .cameraId = value.at("cameraId").get<std::string>(),
+          .positionNs = ReadNanoseconds(value.at("positionNs")),
+          .sessionTime = value.at("sessionTime").get<bool>(),
+          .speed = ReadNumber(value.at("speed"))};
+}
+
 ReviewSceneObjects ReadSceneObjects(const Json &value, const fs::path &directory, size_t &remainingDeps,
-                                   bool attachmentsAllowed) {
+                                   uint32_t version) {
   Fields(value, 2, "authored scene objects");
   const auto &assets = value.at("assets");
   const auto &nodes = value.at("nodes");
@@ -313,8 +341,9 @@ ReviewSceneObjects ReadSceneObjects(const Json &value, const fs::path &directory
   }
   size_t remainingVertices = kMaxReviewSceneVertices;
   for (const auto &node : nodes) {
-    const bool hasAttachment = attachmentsAllowed && node.contains("attachment");
-    Fields(node, hasAttachment ? 11 : 10, "authored node");
+    const bool hasAttachment = version >= kSceneAttachmentsVersion && node.contains("attachment");
+    const bool hasVideo = version >= kCameraProjectsVersion && node.contains("video");
+    Fields(node, 10 + hasAttachment + hasVideo, "authored node");
     const auto &parent = node.at("parent");
     const auto &asset = node.at("asset");
     const auto &vertices = node.at("vertices");
@@ -334,9 +363,12 @@ ReviewSceneObjects ReadSceneObjects(const Json &value, const fs::path &directory
     object.vertices.reserve(vertices.size());
     for (const auto &vertex : vertices) object.vertices.push_back(ReadSceneCoordinates<3>(vertex, "vertex"));
     if (hasAttachment) object.attachment = ReadSceneAttachment(node.at("attachment"));
+    if (hasVideo) object.video = ReadSceneVideo(node.at("video"));
     objects.nodes.push_back(std::move(object));
   }
-  if (attachmentsAllowed && !HasSceneAttachments(objects)) Invalid("project version 11 requires an authored attachment");
+  if (version == kSceneAttachmentsVersion && !HasSceneAttachments(objects))
+    Invalid("project version 11 requires an authored attachment");
+  if (version < kCameraProjectsVersion && HasSceneMedia(objects)) Invalid("recorded media requires project version 12");
   return objects;
 }
 
@@ -360,9 +392,55 @@ Json WriteSceneObjects(const ReviewSceneObjects &objects, const fs::path &direct
           {"revision", WriteFingerprint(attachment->revision)}, {"occurrence", attachment->occurrence},
           {"fallbackWorld", attachment->fallbackWorld}};
     }
+    if (const auto &video = node.video) {
+      encoded["video"] = {{"robotId", video->robotId}, {"cameraId", video->cameraId}, {"positionNs", video->positionNs},
+          {"sessionTime", video->sessionTime}, {"speed", video->speed}, {"capturePolicy", "reviewOverlay"}};
+    }
     nodes.push_back(std::move(encoded));
   }
   return {{"assets", std::move(assets)}, {"nodes", std::move(nodes)}};
+}
+
+ReviewCameraLayout ReadCameraLayout(const Json &value) {
+  Fields(value, 8, "camera layout");
+  if (value.at("capturePolicy") != "operatorUi") Invalid("unknown camera layout capture policy");
+  const auto &tiles = value.at("tiles");
+  if (!tiles.is_array() || tiles.size() > kMaxReviewCameraTiles) Invalid("too many camera layout tiles");
+  const auto &asset = value.at("sessionAsset");
+  const auto &pinned = value.at("pinnedTile");
+  ReviewCameraLayout layout{
+      .sessionAsset = asset.is_null() ? std::nullopt : std::optional{asset.get<std::string>()},
+      .pinnedTile = pinned.is_null() ? std::nullopt : std::optional{ReadUnsigned<uint64_t>(pinned)},
+      .columns = ReadUnsigned<uint32_t>(value.at("columns")), .visible = value.at("visible").get<bool>(),
+      .sessionPositionNs = ReadNanoseconds(value.at("sessionPositionNs")),
+      .sessionSpeed = ReadNumber(value.at("sessionSpeed")),
+  };
+  layout.tiles.reserve(tiles.size());
+  for (const auto &tile : tiles) {
+    Fields(tile, 8, "camera tile");
+    const auto &recording = tile.at("asset");
+    layout.tiles.push_back({
+        .id = ReadUnsigned<uint64_t>(tile.at("id")),
+        .source = ReadEnum<ReviewCameraSource>(tile.at("source"), kCameraSources, "unknown camera tile source"),
+        .asset = recording.is_null() ? std::nullopt : std::optional{recording.get<std::string>()},
+        .robotId = tile.at("robotId").get<std::string>(), .cameraId = tile.at("cameraId").get<std::string>(),
+        .positionNs = ReadNanoseconds(tile.at("positionNs")), .followSession = tile.at("followSession").get<bool>(),
+        .speed = ReadNumber(tile.at("speed")),
+    });
+  }
+  return layout;
+}
+
+Json WriteCameraLayout(const ReviewCameraLayout &layout) {
+  auto tiles = Json::array();
+  for (const auto &tile : layout.tiles) {
+    tiles.push_back({{"id", tile.id}, {"source", EnumName(tile.source, kCameraSources)},
+        {"asset", WriteOptional(tile.asset)}, {"robotId", tile.robotId}, {"cameraId", tile.cameraId},
+        {"positionNs", tile.positionNs}, {"followSession", tile.followSession}, {"speed", tile.speed}});
+  }
+  return {{"tiles", std::move(tiles)}, {"sessionAsset", WriteOptional(layout.sessionAsset)},
+      {"pinnedTile", WriteOptional(layout.pinnedTile)}, {"columns", layout.columns}, {"visible", layout.visible},
+      {"sessionPositionNs", layout.sessionPositionNs}, {"sessionSpeed", layout.sessionSpeed}, {"capturePolicy", "operatorUi"}};
 }
 
 ReviewProjectSelection ReadSelection(const Json &value) {
@@ -1146,6 +1224,47 @@ void ValidateSceneTransform(const std::array<double, 16> &matrix,
     Invalid(std::string(label) + " must be invertible");
 }
 
+bool ValidPlaybackSpeed(double speed) {
+  return std::isfinite(speed) && speed >= 0.125 && speed <= 8.0;
+}
+
+bool ValidCameraId(std::string_view id) {
+  return SafeText(id, 128) && ValidSceneUtf8(id, false);
+}
+
+bool ValidLiveCameraId(std::string_view id) {
+  return ValidCameraId(id) && std::ranges::all_of(id, [](unsigned char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+        ch == '_' || ch == '-' || ch == '.' || ch == '/';
+  });
+}
+
+bool LocalMediaPath(const fs::path &path) {
+  const auto text = GenericPath(path);
+  const bool drive = text.size() >= 3 && text[1] == ':' && IsAbsoluteSpelling(text);
+  return text.find(':', drive ? 2 : 0) == std::string::npos;
+}
+
+void ValidateRecordingAsset(const ReviewSceneAsset &asset) {
+  if (!LocalMediaPath(asset.path) || asset.metresPerSourceUnit || asset.width || asset.height)
+    Invalid("a recorded media asset requires a local file path and has no model or image metadata");
+  if (asset.kind == ReviewSceneAssetKind::VideoFile) {
+    auto suffix = GenericPath(asset.path.extension());
+    std::ranges::transform(suffix, suffix.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    if ((suffix != ".mp4" && suffix != ".mkv") || !asset.dependencies.empty())
+      Invalid("a video file must be MP4 or Matroska and have no external dependencies");
+    return;
+  }
+  if (asset.path.filename() != "session.json")
+    Invalid("a camera recording session must reference its session.json manifest");
+  for (const auto &dependency : asset.dependencies) {
+    const auto relative = dependency.path.lexically_normal();
+    if (relative.empty() || !LocalMediaPath(relative) || relative.has_root_path() ||
+        IsAbsoluteSpelling(GenericPath(relative)) || *relative.begin() == ".." || relative == "session.json")
+      Invalid("a camera recording dependency must reference a file inside its session directory");
+  }
+}
+
 void ValidateSceneObjects(const ReviewSceneObjects &objects, size_t &remainingDeps) {
   if (objects.assets.size() > kMaxReviewSceneAssets || objects.nodes.size() > kMaxReviewSceneNodes)
     Invalid("too many authored assets or nodes");
@@ -1167,6 +1286,8 @@ void ValidateSceneObjects(const ReviewSceneObjects &objects, size_t &remainingDe
       if (asset.metresPerSourceUnit || !asset.width || !asset.height || asset.width > 8192 || asset.height > 8192 ||
           uint64_t(asset.width) * asset.height > 16'777'216)
         Invalid("authored image needs bounded pixel dimensions and no model unit scale");
+    } else if (IsRecordingAsset(asset.kind)) {
+      ValidateRecordingAsset(asset);
     } else if (asset.width || asset.height) {
       Invalid("authored model assets do not have image dimensions");
     }
@@ -1197,13 +1318,28 @@ void ValidateSceneObjects(const ReviewSceneObjects &objects, size_t &remainingDe
     if (!std::ranges::all_of(node.dimensions, [](double size) { return size > 0.0 && BoundedReviewSceneCoordinate(size); }))
       Invalid("authored dimensions must be positive and finite");
 
-    if (node.kind == Kind::Model || node.kind == Kind::Image) {
-      const auto asset = node.asset ? assets.find(*node.asset) : assets.end();
-      if (asset == assets.end() || (asset->second == ReviewSceneAssetKind::Image) != (node.kind == Kind::Image))
-        Invalid("authored model or image node requires a compatible asset");
+    using Asset = ReviewSceneAssetKind;
+    const auto asset = node.asset ? assets.find(*node.asset) : assets.end();
+    if (node.kind == Kind::Model) {
+      if (asset == assets.end() || (asset->second != Asset::Gltf && asset->second != Asset::Bim))
+        Invalid("authored model node requires a compatible asset");
+    } else if (node.kind == Kind::Image) {
+      if (asset == assets.end() || asset->second != Asset::Image) Invalid("authored image node requires an image asset");
+    } else if (node.kind == Kind::Video) {
+      if (asset == assets.end() || !IsRecordingAsset(asset->second) || !node.video)
+        Invalid("authored video node requires a recording asset and playback settings");
+      const auto &video = *node.video;
+      if (!ValidPlaybackSpeed(video.speed)) Invalid("authored video playback speed must be from 0.125 to 8");
+      if (asset->second == Asset::CameraSession) {
+        if (!ValidCameraId(video.robotId) || !ValidCameraId(video.cameraId))
+          Invalid("authored session video requires a robot and camera ID");
+      } else if (!video.robotId.empty() || !video.cameraId.empty() || video.sessionTime) {
+        Invalid("an authored video file uses its standalone timeline");
+      }
     } else if (node.asset) {
-      Invalid("only authored model and image nodes can reference assets");
+      Invalid("only authored model, image and video nodes can reference assets");
     }
+    if (node.video && node.kind != Kind::Video) Invalid("playback settings apply only to authored video nodes");
 
     if (node.vertices.size() > kMaxReviewSceneVerticesPerNode || node.vertices.size() > remainingVertices)
       Invalid("too many authored vertices");
@@ -1259,6 +1395,44 @@ void ValidateSceneObjects(const ReviewSceneObjects &objects, size_t &remainingDe
   }
 }
 
+void ValidateCameraLayout(const ReviewCameraLayout &layout, const ReviewSceneObjects &objects) {
+  if (layout.tiles.size() > kMaxReviewCameraTiles || layout.columns < 1 || layout.columns > 4)
+    Invalid("a camera layout allows up to eight tiles in one to four columns");
+  if (!ValidPlaybackSpeed(layout.sessionSpeed)) Invalid("camera session playback speed must be from 0.125 to 8");
+  const auto assetIs = [&](const std::optional<std::string> &key, ReviewSceneAssetKind kind) {
+    if (!key) return false;
+    const auto found = std::ranges::find(objects.assets, *key, &ReviewSceneAsset::id);
+    return found != objects.assets.end() && found->kind == kind;
+  };
+  if (layout.sessionAsset && !assetIs(layout.sessionAsset, ReviewSceneAssetKind::CameraSession))
+    Invalid("a camera layout session requires a camera session asset");
+
+  std::unordered_set<uint64_t> ids;
+  for (const auto &tile : layout.tiles) {
+    (void)EnumName(tile.source, kCameraSources);
+    if (!tile.id || !ids.insert(tile.id).second) Invalid("camera tile IDs must be unique and positive");
+    if (!ValidPlaybackSpeed(tile.speed)) Invalid("camera tile playback speed must be from 0.125 to 8");
+    if (tile.followSession && !layout.sessionAsset) Invalid("a following camera tile requires a layout session");
+    switch (tile.source) {
+      case ReviewCameraSource::Live:
+        if (tile.asset || !ValidLiveCameraId(tile.robotId) || !ValidLiveCameraId(tile.cameraId) ||
+            tile.positionNs != 0 || tile.speed != 1.0)
+          Invalid("a live camera tile stores only a configured robot and camera identity");
+        break;
+      case ReviewCameraSource::File:
+        if (!assetIs(tile.asset, ReviewSceneAssetKind::VideoFile) || !tile.robotId.empty() || !tile.cameraId.empty() ||
+            tile.followSession)
+          Invalid("a file camera tile requires a standalone video file asset");
+        break;
+      case ReviewCameraSource::Archive:
+        if (!tile.asset || tile.asset != layout.sessionAsset || !ValidCameraId(tile.robotId) || !ValidCameraId(tile.cameraId))
+          Invalid("an archive camera tile requires a robot and camera ID in the layout session");
+        break;
+    }
+  }
+  if (layout.pinnedTile && !ids.contains(*layout.pinnedTile)) Invalid("the pinned camera tile is missing");
+}
+
 void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes = false) {
   if (project.sources.size() > kMaxSources || project.annotationPaths.size() > kMaxAnnotations)
     Invalid("too many sources or annotation references");
@@ -1286,6 +1460,7 @@ void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes 
     ValidateDependencies(source.dependencies, remainingDeps);
   }
   ValidateSceneObjects(project.sceneObjects, remainingDeps);
+  if (project.cameraLayout) ValidateCameraLayout(*project.cameraLayout, project.sceneObjects);
   for (const auto &annotation : project.annotationPaths) ValidatePath(annotation);
   ValidateMeasurements(project.measurements, legacyMeasurementShapes);
   ValidateInspectionCharacteristics(project.inspectionChecks);
@@ -1380,6 +1555,7 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
   if (project.constructionSchedule) version = kConstructionScheduleVersion;
   const bool hasSceneObjects = !project.sceneObjects.assets.empty() || !project.sceneObjects.nodes.empty();
   if (hasSceneObjects) version = HasSceneAttachments(project.sceneObjects) ? kSceneAttachmentsVersion : kSceneObjectsVersion;
+  if (project.cameraLayout || HasSceneMedia(project.sceneObjects)) version = kCameraProjectsVersion;
   Json root{{"format", kFormat}, {"version", version}, {"sources", std::move(sources)},
                   {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
                   {"selection", project.selection ? WriteSelection(*project.selection) : Json(nullptr)},
@@ -1403,6 +1579,8 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
     root["constructionSchedule"] = WriteConstructionSchedule(*project.constructionSchedule);
   if (hasSceneObjects)
     root["sceneObjects"] = WriteSceneObjects(project.sceneObjects, directory);
+  if (project.cameraLayout)
+    root["cameraLayout"] = WriteCameraLayout(*project.cameraLayout);
   auto bytes = root.dump(indent) + '\n';
   if (bytes.size() > kMaxProjectBytes) Invalid("the file exceeds the 32 MiB size limit");
   return bytes;
@@ -1520,13 +1698,15 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     const auto root = ReadDocument(file, fileFingerprint ? &observed : nullptr);
     if (!root.is_object()) Invalid("invalid manifest fields");
     const auto version = ReadUnsigned<uint32_t>(root.at("version"));
-    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kSceneAttachmentsVersion)
+    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kCameraProjectsVersion)
       Invalid("unsupported project format or version");
-    const bool hasSceneObjects = version >= kSceneObjectsVersion;
-    const bool hasSchedule = version == kConstructionScheduleVersion || (hasSceneObjects && root.contains("constructionSchedule"));
+    const bool hasSceneObjects = version == kCameraProjectsVersion ? root.contains("sceneObjects") : version >= kSceneObjectsVersion;
+    const bool hasCameraLayout = version == kCameraProjectsVersion && root.contains("cameraLayout");
+    const bool hasSchedule = version == kConstructionScheduleVersion ||
+        (version >= kSceneObjectsVersion && root.contains("constructionSchedule"));
     Fields(root, 7 + (version >= 2) + (version >= kInspectionVersion) +
            (version >= kExplosionVersion) + (version >= kAssemblyPartsVersion) +
-           hasSchedule + hasSceneObjects, "manifest");
+           hasSchedule + hasSceneObjects + hasCameraLayout, "manifest");
     const auto &sources = root.at("sources");
     const auto &annotations = root.at("annotationPaths");
     if (!sources.is_array() || sources.size() > kMaxSources || !annotations.is_array() || annotations.size() > kMaxAnnotations)
@@ -1573,8 +1753,11 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     if (hasSchedule)
       project.constructionSchedule = ReadConstructionSchedule(root.at("constructionSchedule"));
     if (hasSceneObjects)
-      project.sceneObjects =
-          ReadSceneObjects(root.at("sceneObjects"), file.parent_path(), remainingDeps, version >= kSceneAttachmentsVersion);
+      project.sceneObjects = ReadSceneObjects(root.at("sceneObjects"), file.parent_path(), remainingDeps, version);
+    if (hasCameraLayout)
+      project.cameraLayout = ReadCameraLayout(root.at("cameraLayout"));
+    if (version == kCameraProjectsVersion && !hasCameraLayout && !HasSceneMedia(project.sceneObjects))
+      Invalid("project version 12 requires camera or video content");
     ValidateProject(project, version == 2);
     if (fileFingerprint) *fileFingerprint = std::move(observed);
     return project;

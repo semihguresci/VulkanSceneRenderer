@@ -178,13 +178,28 @@ moving the folder. Authored models contribute native mesh or BIM geometry to
 the review scene. Saved ruler and area measurements keep their calibration
 and measurement types.
 
+#### Camera layouts and recorded video panels
+
+**Save Project** stores the **Camera player** layout and recording positions
+with the review. Recordings reopen paused. Live tiles reconnect through the
+local `--live-cameras FILE` configuration and show **Disconnected** if their
+profile is unavailable.
+
+Choose **Place in scene** on a recording tile to add a video panel. Use
+**Authored objects** to set its placement and dimensions, attach it to a model
+occurrence, or control its own playback under **Recorded video**. Both the
+Camera player dock and the positioned overlay are excluded from calibrated
+camera outputs.
+[Save, move, or relink camera media](bim-live-robot-sensors.md#save-camera-layouts-and-place-recorded-video)
+
 #### Attach review overlays and relink their assets
 
-A point, polyline, sign, image, or note can be placed freely or attached to a
-specific model occurrence. Select a mesh or BIM occurrence in the viewport,
-then select the overlay in **Authored objects**. Open **Occurrence attachment**
-and choose **Attach to selected occurrence**. The inspector shows the binding
-and lets you edit the overlay in the occurrence's local frame.
+A point, polyline, sign, image, note, or recorded video panel can be placed
+freely or attached to a specific model occurrence. Select a mesh or BIM
+occurrence in the viewport, then select the overlay in **Authored objects**.
+Open **Occurrence attachment** and choose **Attach to selected occurrence**.
+The inspector shows the binding and lets you edit the overlay in the
+occurrence's local frame.
 
 The binding records the authored model instance or project source key, its
 verified revision, and the occurrence identifier. Two instances can contain the
