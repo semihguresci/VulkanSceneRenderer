@@ -130,6 +130,13 @@ Those photographs depict the acquisition lighting. The source comparison uses
 an approximate camera roll. The synthetic time-of-day renders use the paired
 PBR reference to compare relighting. [External comparison and runtime requirements](raytraced-gaussian-comparison.md)
 
+Along the matched camera path, the change in the Deferred-to-reference error
+between successive views was 0.0097–0.0138 linear RGB RMSE at Belval and
+0.0165–0.0268 at Pipes for relightable scans. The baked controls measured
+0.1133–0.1444 and 0.2130–0.2395 respectively. This includes changes in visible
+surfaces between poses. The upper Pipes relightable values come from the
+afternoon previews that exceeded the transparency budget.
+
 ## Verify the contact shadows
 
 Use a far clip that encloses the measured geometry around the camera path.

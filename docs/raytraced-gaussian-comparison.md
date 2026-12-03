@@ -17,6 +17,12 @@ with source-lit coefficients and an emissive material. The capture cases
 retain their native registration, PBR geometry reference and BIM proposal for
 independent inspection. [NVIDIA lighting guide](https://nvpro-samples.github.io/vk_gaussian_splatting/deep-dives/lighting_and_shadows/)
 
+The two engines share the irradiance inputs and use their own lighting models.
+3DGRT traces visibility and lets the proposal's secondary rays sample nearby
+Gaussians, including emissive baked radiance. Deferred rendering evaluates the
+native material attributes with shadow maps and image-based lighting. Proposal
+brightness, shadow strength and indirect light can differ across these paths.
+
 ## Run the comparison
 
 Install NumPy and Pillow. Extract the [official Windows 2026.2.12 archive](https://github.com/nvpro-samples/vk_gaussian_splatting/releases/tag/2026.2.12)
@@ -63,10 +69,47 @@ before tone mapping. Preserve the original capture lighting when interpreting
 the source photographs.
 
 The Windows headless path ran on an RTX 2080 SUPER with 8 GiB VRAM and driver
-610.88. It uses icosahedron particle bounds, the standard Vulkan ray-tracing
-pipeline and acceleration-structure extensions, and a Vulkan 1.4 runtime.
+610.88. It uses icosahedron particle bounds and evaluates opacity with a 3D
+ellipsoidal kernel. The native raster pass evaluates opacity on projected
+ellipses, so the two paths can produce different silhouettes and coverage.
+The 3DGRT path uses the standard Vulkan ray-tracing pipeline and
+acceleration-structure extensions with a Vulkan 1.4 runtime.
+[NVIDIA raster and ray-traced alpha models](https://nvpro-samples.github.io/vk_gaussian_splatting/deep-dives/billboard_ray_tracing/)
 The native Deferred path also supports hardware with raster rendering alone.
 [NVIDIA runtime requirements](https://nvpro-samples.github.io/vk_gaussian_splatting/getting-started/)
+
+## Replay results on RTX 2080 SUPER
+
+Each case used two light conditions, three poses, 24 vendor frames per pose and
+a 16-sample native path-traced mesh reference. The reference mesh and the
+relightable capture use the same proxy palette. Mean absolute error is measured
+in scene-linear RGB and averaged over the six full-frame comparisons.
+
+| Case | Native Deferred relightable MAE | Native Deferred baked MAE | 3DGRT proxy MAE | 3DGRT baked MAE |
+| --- | --- | --- | --- | --- |
+| Belval entrance terrain | 0.01084 | 0.08690 | 0.01444 | 0.08793 |
+| ETH3D Pipes | 0.01058 | 0.20560 | 0.01114 | 0.21038 |
+
+| Case | Preview size | Gaussian primary hit pixels | 3DGRT proxy frame timing | 3DGRT baked frame timing | Reported device allocations |
+| --- | --- | --- | --- | --- | --- |
+| Belval entrance terrain | 640 × 360 | 68.2–75.9% | 7.75–7.81 ms | 1.91–1.93 ms | 5.67 MiB |
+| ETH3D Pipes | 640 × 426 | 52.8–63.9% | 15.32–15.49 ms | 2.36–2.41 ms | 5.86 MiB |
+
+The timing ranges span the average vendor GPU frame measurements from the two
+light conditions. Allocations sum the categories reported by the vendor.
+Returning to the first camera after the other two produced linear MAE of
+0.00608–0.00764 in Belval and 0.00433–0.00449 in Pipes for the 3DGRT proxy.
+This measures repeatability of a settled capture after a camera change.
+At the center pose in Belval, the west ground was 77% as bright as the open
+ground in the morning with 3DGRT proxy materials and 96% with the baked scan.
+In Pipes, the relit west-floor witness was 35% as bright as the open floor
+in the morning and 99% as bright in the afternoon. The baked floor ratio was
+225% in both conditions. Stochastic noise is visible on the proposal and at
+capture boundaries. The native Deferred transparency budget overflowed in the
+three relightable afternoon Pipes previews. The path-traced mesh reference
+provides a consistent comparison for those rows. This benchmark measures
+consistency with a proxy-lit mesh using supplied geometry and materials from
+these two cases.
 
 ## Research context
 
