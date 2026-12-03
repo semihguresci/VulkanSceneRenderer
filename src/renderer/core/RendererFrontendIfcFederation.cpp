@@ -1770,6 +1770,28 @@ bool RendererFrontend::ifcFederationOwnsBimSlot() const noexcept {
   return ifcFederation_ && (!ifcFederationWorkspaceKey().empty() || ifcFederation_->pending.valid());
 }
 
+std::filesystem::path RendererFrontend::photoRegistrationModelPath() const {
+  if (ifcFederationWorkspaceKey().empty())
+    return subs_.bimManager ? subs_.bimManager->loadedSourcePath() : fs::path{};
+  const auto& active = ifcFederation_->active;
+  if (active.path.empty() || ifcFederation_->pending.valid())
+    throw std::runtime_error("Save the current IFC workspace before pairing photograph landmarks.");
+  const auto saved = util::LoadIfcFederationWorkspace(active.path);
+  const auto frame = [](const auto& site) -> std::optional<util::SiteFrame> {
+    return site ? std::optional(site->frame) : std::nullopt;
+  };
+  if (saved.key != active.workspace.key || saved.sources != active.workspace.sources ||
+      frame(saved.site) != frame(active.workspace.site))
+    throw std::runtime_error("Save the current IFC source placement and site frame before continuing.");
+  for (size_t index = 0; index < saved.sources.size(); ++index) {
+    const auto& source = saved.sources[index];
+    if (source.visible && (!active.states[index].retained || !active.states[index].placed ||
+        util::InspectIfcFederationSource(source).status != util::IfcFederationSourceStatus::Identical))
+      throw std::runtime_error("A visible IFC source is unavailable or has changed. Reopen its verified revision.");
+  }
+  return active.path;
+}
+
 std::span<const GaussianSplatLayerDraw> RendererFrontend::siteGaussianSplatDraws() const {
   if (!ifcFederation_) return {};
   if (!ifcFederation_->tiledAndStaticSplatDraws.empty()) return ifcFederation_->tiledAndStaticSplatDraws;

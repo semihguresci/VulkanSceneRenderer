@@ -892,6 +892,9 @@ private:
   std::shared_ptr<LiveRobotSensorState> liveRobotSensors_;
   struct CameraPlacementState;
   std::shared_ptr<CameraPlacementState> cameraPlacement_;
+  struct PhotoRegistrationState;
+  std::shared_ptr<PhotoRegistrationState> photoRegistration_;
+  std::optional<geometry::gltf::AnimatedCameraState> photoRegistrationCamera_;
   struct BimClashState {
     enum class Status { Idle, Running, Complete, Cancelled, Failed };
     const BimManager* model{};
@@ -1402,6 +1405,11 @@ private:
   void reserveReviewInspectionMeasurementIds();
   void processReviewInspectionUi();
   void processIfcFederationUi();
+  void processPhotoRegistration();
+  void drawPhotoRegistration(const ui::GuiPanelBounds& workArea, const ui::GuiPanelBounds& viewport);
+  void retirePhotoRegistrationPreviews();
+  void shutdownPhotoRegistration();
+  [[nodiscard]] std::filesystem::path photoRegistrationModelPath() const;
   void stopIfcFederation();
   void retireIfcSiteMapPreview();
   void refreshIfcSiteMapDrapeViews();

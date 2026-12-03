@@ -4,6 +4,8 @@ To prepare calibrated imagery, record scan provenance and package a trained
 export, follow the [offline site capture workflow](site-capture-packages.md).
 For district-scale captures, use the [streamed Gaussian tile manifest](gaussian-tile-manifest.md).
 For shared sun and environment lighting, see [relightable site captures](relightable-site-captures.md).
+To align a single calibrated photograph using picked IFC landmarks, see
+[site photograph registration](photo-registration.md).
 
 Use **IFC Sources → Site frame** to establish the project coordinates and
 height datum. In **Layer references → Neural site captures**, browse to a

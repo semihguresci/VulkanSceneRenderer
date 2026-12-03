@@ -35,6 +35,12 @@ target_compile_features(VulkanSceneRenderer_ifc_federation PUBLIC cxx_std_23)
 target_link_libraries(VulkanSceneRenderer_ifc_federation PUBLIC VulkanSceneRenderer_fingerprint
     PRIVATE Dep_Math Dep_VulkanCore nlohmann_json::nlohmann_json)
 
+add_library(VulkanSceneRenderer_photo_registration_document utility/PhotoRegistrationDocument.cpp)
+target_compile_features(VulkanSceneRenderer_photo_registration_document PUBLIC cxx_std_23)
+target_link_libraries(VulkanSceneRenderer_photo_registration_document
+    PUBLIC VulkanSceneRenderer_fingerprint VulkanSceneRenderer_robotics_sensors
+    PRIVATE nlohmann_json::nlohmann_json)
+
 add_library(VulkanSceneRenderer_survey
     utility/SurveyDeviation.cpp utility/SurveyRegistration.cpp utility/SurveySection.cpp utility/SurveyWorkspace.cpp)
 target_compile_features(VulkanSceneRenderer_survey PUBLIC cxx_std_23)
@@ -182,6 +188,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontendBimTwin.cpp
     renderer/core/RendererFrontendLiveRobotSensors.cpp
     renderer/core/RendererFrontendCameraPlacement.cpp
+    renderer/core/RendererFrontendPhotoRegistration.cpp
     renderer/core/RendererFrontendBimSunHours.cpp
     renderer/core/RendererFrontendDdgiBimRooms.cpp
     renderer/core/RendererFrontendRenderSetup.cpp
@@ -408,6 +415,7 @@ target_link_libraries(VulkanSceneRenderer_renderer PUBLIC
 )
 target_link_libraries(VulkanSceneRenderer_renderer PRIVATE manifold::manifold
     VulkanSceneRenderer_review_project VulkanSceneRenderer_bim_ids VulkanSceneRenderer_ifc_federation
+    VulkanSceneRenderer_photo_registration_document
     VulkanSceneRenderer_terrain_io VulkanSceneRenderer_site_map VulkanSceneRenderer_survey)
 
 # Add subdirectories

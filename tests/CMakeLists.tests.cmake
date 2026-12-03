@@ -3656,6 +3656,17 @@ add_custom_test(camera_placement_tests
 )
 set_tests_properties(camera_placement_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
 
+add_custom_test(photo_registration_tests
+    ${TESTS_DIR}/robotics/photo_registration_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_sensors
+)
+add_custom_test(photo_registration_document_tests
+    ${TESTS_DIR}/utility/photo_registration_document_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_photo_registration_document nlohmann_json::nlohmann_json
+)
+set_tests_properties(photo_registration_tests photo_registration_document_tests
+    PROPERTIES LABELS "bim;cpu" TIMEOUT 30)
+
 add_custom_test(gltf_sensor_label_tests
     ${TESTS_DIR}/robotics/gltf_sensor_label_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_robotics_sensors

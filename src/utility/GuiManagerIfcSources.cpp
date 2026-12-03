@@ -1326,6 +1326,7 @@ void GuiManager::drawIfcSources(const GuiPanelBounds &workArea) {
     ImGui::EndDisabled();
     if (!validPath) ImGui::TextWrapped("Enter a .vsrfederation path.");
   }
+  if (ImGui::Button("Register site photograph")) openPhotoRegistration();
   ImGui::End();
 }
 
