@@ -179,7 +179,12 @@ def load_bundle(directory):
     """Read a versioned fixture bundle and validate native reports without importing an SDK."""
     directory = Path(directory).resolve(strict=True)
     require(directory.is_dir(), f"Expected a comparison bundle directory: {directory}")
-    manifest = read_json(file_in(directory, "bundle.json"))
+    manifest_bytes = file_in(directory, "bundle.json").read_bytes()
+    try:
+        manifest = json.loads(manifest_bytes)
+    except (UnicodeError, ValueError) as error:
+        raise RuntimeError(f"bundle.json: invalid JSON: {error}") from error
+    require(isinstance(manifest, dict), "bundle.json must contain a JSON object")
     version = manifest.get("version")
     require(manifest.get("schema") == BUNDLE_SCHEMA and type(version) is int
             and version in RAYS_BY_VERSION and manifest.get("sourceNamespace") == SOURCE_NAMESPACE,
@@ -222,6 +227,9 @@ def load_bundle(directory):
                  (travelled, turned), "Bundle motion witnesses differ from native simulation", POSE_TOLERANCE)
     rays = load_rays(read_json(paths["queries.json"]), read_json(paths["collision.json"]), bundle_version=version)
     return {"bundleVersion": version, "stage": paths["replay.usda"], "scene": paths["scene.usda"],
+            "bundleManifestSha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            "inputFingerprints": {key: {"sha256": files[name]["sha256"], "byteSize": files[name]["bytes"]}
+                                  for key, name in (("stage", "replay.usda"), ("scene", "scene.usda"))},
             "ticksPerSecond": TICK_RATE, "witnessTicks": witnesses, "robotId": ROBOT_ID,
             "samples": samples, "rays": rays}
 

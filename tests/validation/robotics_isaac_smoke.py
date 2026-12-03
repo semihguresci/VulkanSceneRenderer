@@ -2,7 +2,6 @@
 """Prepare a portable native BIM replay and compare its imported witnesses."""
 
 import argparse
-import hashlib
 import importlib.util
 import json
 import math
@@ -24,7 +23,9 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def check_sdk_process(directory, output, backend, timeout):
+def check_sdk_process(directory, output, backend, timeout, *, bundle):
+    from robotics_isaac_sdk import SDK_REPORT_SCHEMA, verify_sdk_receipt
+
     # Kit can terminate its own Python process during shutdown. Keep that
     # process separate so its console log and actual exit status are evidence.
     command = [sys.executable, "-B", str(Path(__file__).resolve()), "_sdk-worker",
@@ -36,16 +37,26 @@ def check_sdk_process(directory, output, backend, timeout):
                                      stdin=subprocess.DEVNULL, timeout=timeout)
         except subprocess.TimeoutExpired as error:
             raise RuntimeError(f"{backend} exceeded {timeout:g} seconds. See {log_path}") from error
-    if process.returncode != 0:
-        raise RuntimeError(f"{backend} exited with code {process.returncode}. See {log_path}")
-    report_path = output / "sdk" / "sdk-report.json"
+    evidence = output / "sdk"
+    report_path = evidence / "sdk-report.json"
     try:
         report = json.loads(report_path.read_bytes())
     except (OSError, ValueError) as error:
+        if process.returncode != 0:
+            raise RuntimeError(f"{backend} exited with code {process.returncode}. See {log_path}") from error
         raise RuntimeError(f"{backend} did not write its completion receipt. See {log_path}") from error
-    if (not isinstance(report, dict) or report.get("backend") != backend or
-            report.get("status") != "passed" or report.get("passed") is not True):
-        raise RuntimeError(f"{backend} did not record a passed comparison in {report_path}")
+    if process.returncode != 0:
+        detail = ""
+        if (isinstance(report, dict) and report.get("schema") == SDK_REPORT_SCHEMA and report.get("backend") == backend
+                and report.get("bundleManifestSha256") == bundle["bundleManifestSha256"] and report.get("status") == "failed"):
+            failure = report.get("shutdownError") or report.get("error")
+            if isinstance(failure, str) and failure:
+                detail = f" {failure}"
+        raise RuntimeError(f"{backend} exited with code {process.returncode}.{detail} See {log_path}")
+    try:
+        verify_sdk_receipt(report, backend, bundle, evidence)
+    except (OSError, RuntimeError) as error:
+        raise RuntimeError(f"{report_path}: {error}") from error
     return report
 
 
@@ -59,7 +70,7 @@ def check_bundle(directory, output, backend, timeout):
     write_json(receipt, report)
     try:
         bundle = load_bundle(directory)
-        report["bundleManifestSha256"] = hashlib.sha256((directory / "bundle.json").read_bytes()).hexdigest()
+        report["bundleManifestSha256"] = bundle["bundleManifestSha256"]
         unavailable = [module for module in BACKEND_MODULES[backend] if importlib.util.find_spec(module) is None]
         if unavailable:
             report.update(status="unavailable", missingModules=unavailable)
@@ -74,9 +85,8 @@ def check_bundle(directory, output, backend, timeout):
             report["comparison"] = verify_stage(stage, bundle)
         else:
             report["sdkProcessLog"] = "sdk-process.log"
-            report["comparison"] = check_sdk_process(directory, output, backend, timeout)
-        load_bundle(directory)
-        if hashlib.sha256((directory / "bundle.json").read_bytes()).hexdigest() != report["bundleManifestSha256"]:
+            report["comparison"] = check_sdk_process(directory, output, backend, timeout, bundle=bundle)
+        if load_bundle(directory)["bundleManifestSha256"] != report["bundleManifestSha256"]:
             raise RuntimeError("The bundle manifest changed during comparison")
         report["status"] = "passed"
         print(f"Verified {backend} comparison in {receipt}", flush=True)

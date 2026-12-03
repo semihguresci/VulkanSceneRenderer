@@ -67,6 +67,10 @@ guide. Run the same script in that Python environment with `--backend isaac-lab`
 The Lab mode starts Kit through Isaac Lab and checks the authored PhysX scene.
 [Isaac Sim standalone Python](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/python_scripting/manual_standalone_python.html) · [Isaac Lab 3.0.0 setup with Isaac Sim](https://isaac-sim.github.io/IsaacLab/v3.0.0/source/isaaclab/installation.html#installing-the-isaacsim-extra)
 
+Complete the SDK's first launch and review and accept the NVIDIA license
+before running the smoke test. The worker runs without interactive input.
+[Isaac Sim first-launch setup](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/installation/install_python.html#running-isaac-sim)
+
 The receipt records the normalized Isaac Sim release and the raw Kit version.
 NVIDIA's 6.2.0 Windows and Linux x86-64 standalone archives and app wheels
 carry the runtime stamp `6.2.0-rc.14+release.52805.02189a84.gl`. The test
@@ -87,6 +91,8 @@ artifacts at small resolutions in the default Performance mode. [Replicator came
 
 `result.json` identifies the backend, bundle digest, comparison results,
 and any failure. For simulator runs, `sdk-process.log` captures Kit output and
-`sdk/` holds the runtime report and camera evidence. The default SDK timeout is
+`sdk/` holds the runtime report and camera evidence. A successful result requires
+the worker to exit successfully and leave matching bundle fingerprints, pose and
+collision witnesses, and camera artifact hashes. The default SDK timeout is
 900 seconds. Use `--timeout` to allow a longer startup. A missing SDK returns
 exit code 77 with status `unavailable`.
