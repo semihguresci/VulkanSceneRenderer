@@ -64,6 +64,20 @@ electrical centerlines at their modeled heights. All three viewport captures are
 
 [BIM capture settings and sample models](docs/images/readme/README.md#traced-bim-plans-and-elevations)
 
+### Belval district in 3D
+
+The 1.5 × 1.5 km Belval workspace places the IFC entrance design in its
+surrounding district with surveyed LiDAR terrain, draped aerial imagery, and
+816 selectable buildings. It keeps a 0.5 m elevation grid around the campus.
+The textured aerial model shows about 2.1 km across, including the former
+steelworks, neighbouring streets, and ponds.
+
+| Path-traced BIM and terrain | Textured aerial photomesh |
+| --- | --- |
+| ![Belval campus and district with selectable buildings over LiDAR terrain and aerial imagery](docs/images/readme/belval-district-path-traced.jpg) | ![Textured aerial 3D map of the Belval campus and former steelworks](docs/images/readme/belval-aerial-photomesh.jpg) |
+
+[Open or reproduce the offline Belval 3D map](docs/belval-district-map.md)
+
 ## Rendering and scene tools
 
 - **Lighting:** HDR environments, directional and local lights, LTC area lights,
