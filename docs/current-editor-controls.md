@@ -162,6 +162,22 @@ with both, run the renderer with `--model room.gltf --bim-model structure.ifc`
 and then save the project. To open a project directly from the command line, use
 `--review-project design.vsrproject`.
 
+Use **Create → Point**, **Polyline**, **Sign**, **Image**, **Note**, or **Model**
+to add an object to the review. Open **View → Authored objects** to edit the
+object's name, parent, visibility, and local placement, then choose **Apply
+object edits**. A parent-only change keeps the object's world placement.
+Polyline vertices use the object's local coordinates. Signs and images use
+world dimensions and images preserve their source aspect ratio. Notes retain
+line breaks. Use the panel's **Duplicate**, **Delete**, **Undo**, and **Redo**
+controls for authored edits. Duplicates get separate IDs and placement. Model
+and image duplicates share the same project asset.
+
+**Save Project** writes authored objects and verified asset references to the
+`.vsrproject`. Keep the model dependencies and images with the project when
+moving the folder. Points, polylines, signs, images, and notes draw as editor
+overlays. Authored models contribute scene geometry. Saved ruler and area
+measurements keep their calibration and measurement types.
+
 In **Project sources**, use **Attach BCF reference…** to link a local `.bcf`
 or `.bcfzip` archive. **Save Project** records the link. Use the BCF Topics
 panel to open the archive.

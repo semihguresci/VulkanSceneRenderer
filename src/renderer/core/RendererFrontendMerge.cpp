@@ -136,11 +136,13 @@ container::scene::SceneProviderBounds mergeBounds(const SceneController::Prepare
 
 bool RendererFrontend::mergeSceneModel(const std::string& path,
     const container::geometry::gltf::GltfMergeOptions& options,
-    const container::geometry::GltfLoadResult* prepared) {
+    const container::geometry::GltfLoadResult* prepared, uint32_t* projectRoot) {
   deactivateRenderSetup();
   finishEditGestures();
   if(!subs_.sceneManager || !subs_.sceneController || !subs_.lightingManager)
     throw std::runtime_error("Scene merge requires an initialized primary renderer");
+  const bool portableBefore = subs_.sceneManager->projectSourceInventory() ||
+      portableAuthoredMeshGraph_ == sceneGraph_.identity();
   ensureSceneEditHistory();
   sceneEdits_->finishGesture();
   // Retire shared scene readers before cloning mapped state or staging uploads.
@@ -168,11 +170,25 @@ bool RendererFrontend::mergeSceneModel(const std::string& path,
   state->animation=gltfAnimation_
       ? std::make_unique<container::geometry::gltf::AnimationPlayer>(gltfAnimation_->withExtendedSource(source))
       : std::make_unique<container::geometry::gltf::AnimationPlayer>(source);
-  return commitSceneAddition(std::move(state), "Merge "+options.parentName,
-      beforeBytes,usedBytes,std::nullopt,true);
+  auto placedRoot = container::scene::SceneGraph::kInvalidNode;
+  if (projectRoot) {
+    const auto sourceNode = state->assets.sourcePlan().merge.parentNode;
+    for (auto i = static_cast<uint32_t>(sceneGraph_.nodeCount()); i < state->assets.graph().nodeCount(); ++i) {
+      if (state->assets.graph().getNode(i)->sourceNodeIndex != sourceNode) continue;
+      placedRoot = i;
+      break;
+    }
+    if (placedRoot == container::scene::SceneGraph::kInvalidNode)
+      throw std::runtime_error("The imported project asset has no placement root.");
+  }
+  const bool committed = commitSceneAddition(std::move(state), "Merge "+options.parentName,
+      beforeBytes,usedBytes,std::nullopt,true,!projectRoot);
+  if (committed && projectRoot) *projectRoot = placedRoot;
+  if (committed) portableAuthoredMeshGraph_ = projectRoot && portableBefore ? sceneGraph_.identity() : 0;
+  return committed;
 }
 
-bool RendererFrontend::duplicateSceneNode(uint32_t node,std::optional<std::string> name) {
+bool RendererFrontend::duplicateSceneNode(uint32_t node,std::optional<std::string> name, uint32_t* projectRoot) {
   deactivateRenderSetup();
   finishEditGestures();
   using container::scene::SceneGraph;
@@ -236,12 +252,16 @@ bool RendererFrontend::duplicateSceneNode(uint32_t node,std::optional<std::strin
           source,state->assets.projectedClonePlan(),state->assets.cloneOwnership()))
       : std::make_unique<container::geometry::gltf::AnimationPlayer>(state->assets.manager().animationSource());
   const auto selected=state->assets.cloneRoot();
-  return commitSceneAddition(std::move(state),"Duplicate subtree",beforeBytes,usedBytes,selected,false);
+  const bool committed = commitSceneAddition(std::move(state),"Duplicate subtree",beforeBytes,usedBytes,
+      projectRoot ? std::nullopt : std::optional{selected},false,!projectRoot);
+  if (committed && projectRoot) *projectRoot = selected;
+  if (committed && !projectRoot) portableAuthoredMeshGraph_ = 0;
+  return committed;
 }
 
 bool RendererFrontend::commitSceneAddition(std::shared_ptr<SceneMergeHistory> state,
     std::string label,uint64_t beforeBytes,uint64_t usedBytes,
-    std::optional<uint32_t> selection,bool imported) {
+    std::optional<uint32_t> selection,bool imported,bool recordHistory) {
   state->importedPublication=imported;
   state->graphIdentity=sceneGraph_.identity();
   state->first=static_cast<uint32_t>(sceneGraph_.nodeCount());
@@ -296,8 +316,8 @@ bool RendererFrontend::commitSceneAddition(std::shared_ptr<SceneMergeHistory> st
   auto append=sceneGraph_.prepareAppend(state->assets.graph());
   if(!publishSceneMerge(*state,state->assets.graph(),&append,nullptr,true))
     return false;
-  sceneEdits_->recordAppliedPublished(std::move(command));
-  if(imported) lastCommittedMerge_=state;
+  if (recordHistory) sceneEdits_->recordAppliedPublished(std::move(command));
+  if (imported && recordHistory) lastCommittedMerge_=state;
   state->assets.releasePreparationData();
   return true;
 }

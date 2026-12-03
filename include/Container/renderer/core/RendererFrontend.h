@@ -111,6 +111,8 @@ enum class SurfaceSelectionAction;
 }
 namespace container::util {
 struct ReviewProject;
+struct ReviewSceneAsset;
+struct ReviewSceneObjects;
 struct ReviewProjectRecoveryBase;
 struct ReviewProjectRecoveryCandidate;
 struct ReviewProjectSelection;
@@ -338,6 +340,17 @@ private:
   struct CapturedReviewProject;
   struct ReviewRecoveryState;
   std::shared_ptr<ReviewProjectSession> reviewProject_;
+  struct AuthoredScene;
+  std::shared_ptr<AuthoredScene> authoredScene_;
+  struct AuthoredBimInstance {
+    uint64_t id;
+    const util::ReviewSceneAsset* asset;
+    glm::dmat4 world;
+    bool visible;
+  };
+  struct AuthoredBim;
+  std::shared_ptr<AuthoredBim> authoredBim_;
+  uint64_t portableAuthoredMeshGraph_{};
   std::shared_ptr<ReviewInspectionSession> reviewInspection_;
   struct ExplodedAssemblyState;
   std::shared_ptr<ExplodedAssemblyState> explodedAssembly_;
@@ -359,8 +372,8 @@ private:
   void appendGltfMergeTelemetry(nlohmann::json& json) const;
   bool mergeSceneModel(const std::string& path,
       const container::geometry::gltf::GltfMergeOptions& options,
-      const container::geometry::GltfLoadResult* prepared = nullptr);
-  bool duplicateSceneNode(uint32_t node, std::optional<std::string> name = std::nullopt);
+      const container::geometry::GltfLoadResult* prepared = nullptr, uint32_t* projectRoot = nullptr);
+  bool duplicateSceneNode(uint32_t node, std::optional<std::string> name = std::nullopt, uint32_t* projectRoot = nullptr);
   uint32_t addScenePrimitive(ScenePrimitiveKind kind, std::string name = {},
       std::optional<uint32_t> parent = std::nullopt);
   bool reparentSceneNode(uint32_t node, std::optional<uint32_t> parent);
@@ -369,7 +382,7 @@ private:
       const container::util::SceneEditHistory::Placement& after);
   bool commitSceneAddition(std::shared_ptr<SceneMergeHistory> state,
       std::string label, uint64_t beforeBytes, uint64_t usedBytes,
-      std::optional<uint32_t> selection, bool imported);
+      std::optional<uint32_t> selection, bool imported, bool recordHistory = true);
   bool replaySceneMerge(SceneMergeHistory& state, bool redo);
   bool publishSceneMerge(SceneMergeHistory& state,
       container::scene::SceneGraph& candidate,
@@ -1486,6 +1499,17 @@ private:
   void commitLiveCameraUploads();
   void retireLiveCameraResources();
   void appendLiveCameraTelemetry(nlohmann::json&) const;
+  void drawReviewSceneObjects(const ui::GuiPanelBounds&, const glm::dmat4& viewProjection);
+  void attachReviewSceneObjectUploads(FrameRecordParams&);
+  void commitReviewSceneObjectUploads();
+  void retireReviewSceneObjectResources();
+  void appendReviewSceneObjectTelemetry(nlohmann::json&) const;
+  void restoreReviewSceneObjects(const util::ReviewSceneObjects&);
+  void captureReviewSceneObjects(util::ReviewProject&) const;
+  [[nodiscard]] bool hasReviewSceneObjects() const;
+  [[nodiscard]] std::map<uint64_t, std::string> publishReviewSceneBim(std::span<const AuthoredBimInstance> instances);
+  void retireReviewSceneBim();
+  [[nodiscard]] std::optional<util::ReviewProjectSource> authoredSceneBaseBim() const;
   void attachVideoReviewUpload(FrameRecordParams&);
   void commitVideoReviewUpload();
   void retireVideoReviewResources();

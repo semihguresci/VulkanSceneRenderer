@@ -23,6 +23,7 @@ struct ReviewProjectDependency {
   // A relative dependency path is resolved against the source file's directory.
   std::filesystem::path path;
   ContentFingerprint fingerprint;
+  bool operator==(const ReviewProjectDependency &) const = default;
 };
 
 struct ReviewProjectSource {
@@ -205,6 +206,53 @@ struct ReviewMeasurement {
   std::optional<ReviewMeasurementThickness> thickness;
 };
 
+enum class ReviewSceneAssetKind { Gltf, Bim, Image };
+
+struct ReviewSceneAsset {
+  std::string id;
+  ReviewSceneAssetKind kind{ReviewSceneAssetKind::Gltf};
+  // Load resolves this against the project folder. Dependencies are relative to the asset.
+  std::filesystem::path path;
+  ContentFingerprint fingerprint;
+  std::vector<ReviewProjectDependency> dependencies;
+  std::optional<double> metresPerSourceUnit;
+  std::optional<uint32_t> gltfScene;
+  uint32_t width{}, height{}; // Declared source pixel dimensions for Image assets.
+  bool operator==(const ReviewSceneAsset &) const = default;
+};
+
+enum class ReviewSceneNodeKind { Model, Point, Polyline, Sign, Image, Note };
+
+struct ReviewSceneNode {
+  uint64_t id{};
+  std::string name;
+  ReviewSceneNodeKind kind{ReviewSceneNodeKind::Point};
+  bool visible{true};
+  std::optional<uint64_t> parent;
+  std::optional<std::string> asset;
+  // Column-major parent-from-node affine matrix in renderer coordinates.
+  std::array<double, 16> localTransform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  std::vector<std::array<double, 3>> vertices; // Node-local points.
+  std::string text;
+  std::array<double, 2> dimensions{1, 1}; // Full local width and height of a sign or image.
+  bool operator==(const ReviewSceneNode &) const = default;
+};
+
+struct ReviewSceneObjects {
+  std::vector<ReviewSceneAsset> assets;
+  std::vector<ReviewSceneNode> nodes;
+  bool operator==(const ReviewSceneObjects &) const = default;
+};
+
+inline constexpr size_t kMaxReviewSceneAssets = 1024;
+inline constexpr size_t kMaxReviewSceneNodes = 8192;
+inline constexpr size_t kMaxReviewSceneVerticesPerNode = 4096;
+inline constexpr size_t kMaxReviewSceneVertices = 65536;
+inline constexpr size_t kMaxReviewSceneTextBytes = 16384;
+
+// Validate an authored snapshot before replacing the current project objects.
+void ValidateReviewSceneObjects(const ReviewSceneObjects &objects);
+
 struct ReviewProject {
   std::vector<ReviewProjectSource> sources;
   std::string viewpointXml;
@@ -218,6 +266,7 @@ struct ReviewProject {
   // Playback settings describe the captured IFC revision. A relink can
   // preserve this record while the editor suspends it for the new revision.
   std::optional<BimConstructionSchedule> constructionSchedule;
+  ReviewSceneObjects sceneObjects;
 };
 
 enum class ReviewProjectSourceStatus { Identical, Missing, Changed, Unreadable };

@@ -3225,6 +3225,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   }
   commitVideoReviewUpload();
   commitLiveCameraUploads();
+  commitReviewSceneObjectUploads();
   submittedBimFloorPlanRecording_ = {floorPlanRecording, frameRecordParams.bim.floorPlan.depthTest};
   submittedBimServiceRouteSegments_ = bimServiceRouteSegmentCounts(frameRecordParams.bim.serviceRoutes);
   if (!firstSubmittedMs_)
@@ -5133,6 +5134,7 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
     json["bimTwinReplay"] = bimTwinCaptureTelemetry();
   appendLiveRobotTelemetry(json);
   appendLiveCameraTelemetry(json);
+  appendReviewSceneObjectTelemetry(json);
   const auto& camera = buffers_.cameraData;
   json["camera"] = {{"position", {camera.cameraWorldPosition.x, camera.cameraWorldPosition.y, camera.cameraWorldPosition.z}},
                      {"jitterUv", {camera.jitterUv.x, camera.jitterUv.y, camera.jitterUv.z, camera.jitterUv.w}}};
@@ -8765,6 +8767,9 @@ void RendererFrontend::shutdown() {
   liveRobotSensors_.reset();
   retireVideoReviewResources();
   retireLiveCameraResources();
+  retireReviewSceneObjectResources();
+  authoredScene_.reset();
+  authoredBim_.reset();
   liveCameras_.reset();
   videoReview_.reset();
   videoExport_.reset();
@@ -8886,6 +8891,7 @@ void RendererFrontend::updateSwapchainRendering(VkFormat previousFormat) {
         retireDatasetCaptureTextures();
         retireVideoReviewResources();
         retireLiveCameraResources();
+        retireReviewSceneObjectResources();
       }
       if (recreateBackend) {
         retireComfyUiPreview();
@@ -9076,6 +9082,7 @@ void RendererFrontend::recreateMsaaResources(
     retireDatasetCaptureTextures();
     retireVideoReviewResources();
     retireLiveCameraResources();
+    retireReviewSceneObjectResources();
     subs_.guiManager->shutdown(svc_.ctx.deviceWrapper->device());
   }
 
@@ -12313,6 +12320,7 @@ void RendererFrontend::presentSceneControls() {
   drawLocalVideoReview();
   drawVideoExport();
   drawLiveCameras();
+  drawReviewSceneObjects(workspace.center, glm::dmat4(buffers_.cameraData.unjitteredViewProj));
   drawLiveRobotOverlay();
   drawCameraPlacementWorkspace(workspace.center);
 
@@ -13789,6 +13797,7 @@ void RendererFrontend::attachActiveTechniqueLifecycle(
   if (subs_.deferredRasterFrameGraphContext == nullptr) {
     attachVideoReviewUpload(params);
     attachLiveCameraUploads(params);
+    attachReviewSceneObjectUploads(params);
     return;
   }
 
@@ -13844,6 +13853,7 @@ void RendererFrontend::attachActiveTechniqueLifecycle(
   }
   attachVideoReviewUpload(params);
   attachLiveCameraUploads(params);
+  attachReviewSceneObjectUploads(params);
 }
 
 // ---------------------------------------------------------------------------

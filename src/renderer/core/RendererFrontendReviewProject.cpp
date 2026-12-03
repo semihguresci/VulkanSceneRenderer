@@ -392,6 +392,7 @@ ReviewProjectSource RendererFrontend::captureReviewProjectSource(bool bim) const
   source.key = bim ? "bim" : "primary";
   source.kind = bim ? SourceKind::BimModel : SourceKind::PrimaryGltf;
   if (bim) {
+    if (const auto base = authoredSceneBaseBim()) return *base;
     const auto& manager = *subs_.bimManager;
     source.path = manager.loadedSourcePath();
     source.importScale = activeAuxiliaryImportScale_;
@@ -406,7 +407,8 @@ ReviewProjectSource RendererFrontend::captureReviewProjectSource(bool bim) const
     source.placementTranslation = {translation.x, translation.y, translation.z};
   } else {
     const auto& manager = *subs_.sceneManager;
-    const auto* inventory = manager.projectSourceInventory();
+    const auto* inventory = portableAuthoredMeshGraph_ == sceneGraph_.identity() ?
+        manager.loadedPrimaryFileInventory() : manager.projectSourceInventory();
     if (!inventory)
       throw std::runtime_error("Export the edited glTF scene and open the saved asset before adding it to a project.");
     source.path = std::filesystem::absolute(manager.loadedPrimarySourcePath()).lexically_normal();
@@ -982,6 +984,7 @@ void RendererFrontend::installReviewProjectSnapshot(util::ReviewProject project,
   }
 
   updateReviewRecovery(true);
+  retireReviewSceneBim();
   installReviewPrimarySource(primary ? &*primary : nullptr);
   reviewProject_ = std::move(incoming);
   if (primary) {
@@ -1009,6 +1012,7 @@ void RendererFrontend::installReviewProjectSnapshot(util::ReviewProject project,
   revalidateReviewMeasurements(reviewProject_->project.measurements);
   restoreReviewInspectionChecks(reviewProject_->project.inspectionChecks);
   if (subs_.guiManager) subs_.guiManager->restoreMeasurementAnnotations(reviewProject_->project.measurements);
+  restoreReviewSceneObjects(reviewProject_->project.sceneObjects);
   reviewMeasurementObservationWitness_.reset();
 }
 
@@ -1092,8 +1096,10 @@ RendererFrontend::CapturedReviewProject RendererFrontend::captureReviewProjectSn
   captureExplodedAssemblyViews(project);
   captureAssemblyPartsReview(project);
   project.constructionSchedule = constructionSchedule_.document;
-  if (project.sources.empty() && project.inspectionChecks.empty() && !reviewInspection_ && !reviewProject_)
-    throw std::runtime_error("Open a model or add an inspection characteristic before saving a review project.");
+  captureReviewSceneObjects(project);
+  if (project.sources.empty() && project.sceneObjects.nodes.empty() && project.inspectionChecks.empty() &&
+      !reviewInspection_ && !reviewProject_)
+    throw std::runtime_error("Open a model or add an authored object or inspection characteristic before saving a review project.");
   if (subs_.guiManager) project.measurements = subs_.guiManager->measurementAnnotations();
   if (forceRevalidation) revalidateReviewMeasurements(project.measurements);
 
@@ -1168,7 +1174,7 @@ void RendererFrontend::publishReviewProjectUi() {
   state.canSave = reviewProject_ ? !reviewProject_->recoveryFailed :
       (!activePrimaryModelPath_.empty() && subs_.sceneManager &&
        !subs_.sceneManager->isDefaultTestSceneActive()) || !activeAuxiliaryModelPath_.empty() ||
-       hasReviewInspectionChecks();
+       hasReviewInspectionChecks() || hasReviewSceneObjects();
   if (ifcFederationOwnsBimSlot()) state.canSave = false;
   if (reviewProject_) {
     state.path = util::pathToUtf8(reviewProject_->path);

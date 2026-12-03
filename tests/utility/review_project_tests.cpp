@@ -75,6 +75,37 @@ protected:
     return project;
   }
 
+  ReviewSceneObjects SceneObjects() const {
+    using Node = ReviewSceneNodeKind;
+    using Asset = ReviewSceneAssetKind;
+    ReviewSceneObjects objects;
+    objects.assets = {
+        {.id = "plant", .kind = Asset::Gltf, .path = primary, .fingerprint = FingerprintFileContent(primary),
+         .dependencies = {{"buffers/plant.bin", FingerprintFileContent(dependency)}},
+         .metresPerSourceUnit = 1.0, .gltfScene = 2},
+        {.id = "architecture", .kind = Asset::Bim, .path = bim, .fingerprint = FingerprintFileContent(bim),
+         .metresPerSourceUnit = 0.001},
+        {.id = "illustration", .kind = Asset::Image, .path = texture, .fingerprint = FingerprintFileContent(texture),
+         .width = 320, .height = 180},
+    };
+    objects.nodes = {
+        {.id = 111, .name = "Visible mesh", .kind = Node::Model, .asset = "plant"},
+        {.id = 222, .name = "Second mesh instance", .kind = Node::Model, .parent = 111, .asset = "plant",
+         .localTransform = {-1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 10.25, 2, -3, 1}},
+        {.id = 333, .name = "Building", .kind = Node::Model, .asset = "architecture"},
+        {.id = 444, .name = "Survey point", .kind = Node::Point, .parent = 222, .vertices = {{{0.125, -2.0, 3.75}}}},
+        {.id = 555, .name = "Water route", .kind = Node::Polyline, .parent = 333,
+         .vertices = {{{0, 0.25, 0}}, {{0, 0.25, 8.5}}, {{4.5, 0.25, 8.5}}}},
+        {.id = 666, .name = "Access sign", .kind = Node::Sign, .parent = 333,
+         .text = "Portail nord", .dimensions = {1.6, 0.8}},
+        {.id = 777, .name = "Site photo", .kind = Node::Image, .parent = 666, .asset = "illustration",
+         .dimensions = {3.2, 1.8}},
+        {.id = 888, .name = "Hand-off note", .kind = Node::Note, .visible = false, .parent = 777,
+         .text = "Étage supérieur\r\nCheck signage\n\tNotes on routing"},
+    };
+    return objects;
+  }
+
   fs::path fixture, folder, manifest, primary, bim, dependency, texture, annotation;
 };
 
@@ -241,9 +272,117 @@ TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   auto future = bytes;
   const auto version = future.find("\"version\": 3");
   ASSERT_NE(version, std::string::npos);
-  future.replace(version + std::string_view("\"version\": ").size(), 1, "10");
+  future.replace(version + std::string_view("\"version\": ").size(), 1, "11");
   writeFileAtomically(manifest, future);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+}
+
+TEST_F(ReviewProjectTest, AuthoredObjectsTravelWithPortableAssetsAndStableNodeIdentity) {
+  auto project = Project();
+  project.sceneObjects = SceneObjects();
+  SaveReviewProject(manifest, project);
+  const auto originalBytes = ReadText(manifest);
+  EXPECT_NE(originalBytes.find("\"version\": 10"), std::string::npos);
+  EXPECT_NE(originalBytes.find("\"sceneObjects\""), std::string::npos);
+  EXPECT_NE(originalBytes.find("\"assets/étage.ifc\""), std::string::npos);
+  EXPECT_NE(originalBytes.find("\"buffers/plant.bin\""), std::string::npos);
+  EXPECT_EQ(originalBytes.find("original"), std::string::npos);
+  EXPECT_EQ(LoadReviewProject(manifest).sceneObjects, project.sceneObjects);
+
+  const auto moved = fixture / "moved";
+  fs::rename(folder, moved);
+  const auto movedManifest = moved / manifest.filename();
+  const auto reopened = LoadReviewProject(movedManifest);
+  for (auto &asset : project.sceneObjects.assets) {
+    asset.path = moved / asset.path.lexically_relative(folder);
+    EXPECT_EQ(FingerprintFileContent(asset.path), asset.fingerprint);
+    for (const auto &entry : asset.dependencies)
+      EXPECT_EQ(FingerprintFileContent(asset.path.parent_path() / entry.path), entry.fingerprint);
+  }
+  EXPECT_EQ(reopened.sceneObjects, project.sceneObjects);
+  ASSERT_TRUE(reopened.selection);
+  EXPECT_EQ(reopened.selection->sourceKey, "bim");
+  auto edited = reopened;
+  edited.sceneObjects.nodes.back().text += "\nInspect after the lift.";
+  EXPECT_NE(FingerprintReviewProject(edited), FingerprintReviewProject(reopened));
+  SaveReviewProject(movedManifest, reopened);
+  EXPECT_EQ(ReadText(movedManifest), originalBytes);
+}
+
+TEST_F(ReviewProjectTest, AuthoredManifestVersionIsOnlyUsedForNonemptyContent) {
+  ReviewProject project;
+  project.sceneObjects = SceneObjects();
+  SaveReviewProject(manifest, project);
+  EXPECT_TRUE(LoadReviewProject(manifest).sources.empty());
+  const auto authored = ReadText(manifest);
+  EXPECT_NE(authored.find("\"version\": 10"), std::string::npos);
+  EXPECT_EQ(authored.find("\"constructionSchedule\""), std::string::npos);
+
+  auto older = authored;
+  const auto version = older.find("\"version\": 10");
+  ASSERT_NE(version, std::string::npos);
+  older.replace(version + std::string_view("\"version\": ").size(), 2, "9");
+  writeFileAtomically(manifest, older);
+  EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+
+  project.sceneObjects = {};
+  SaveReviewProject(manifest, project);
+  const auto bare = ReadText(manifest);
+  EXPECT_NE(bare.find("\"version\": 3"), std::string::npos);
+  EXPECT_EQ(bare.find("\"sceneObjects\""), std::string::npos);
+  EXPECT_EQ(LoadReviewProject(manifest).sceneObjects, ReviewSceneObjects{});
+}
+
+TEST_F(ReviewProjectTest, InvalidAuthoredContentCannotReplaceASavedProject) {
+  ReviewProject project;
+  project.sceneObjects = SceneObjects();
+  SaveReviewProject(manifest, project);
+  const auto original = ReadText(manifest);
+  const auto reject = [&](auto edit) {
+    auto invalid = project;
+    edit(invalid.sceneObjects);
+    EXPECT_THROW(ValidateReviewSceneObjects(invalid.sceneObjects), std::invalid_argument);
+    EXPECT_THROW(SaveReviewProject(manifest, invalid), std::invalid_argument);
+    EXPECT_EQ(ReadText(manifest), original);
+  };
+  reject([](auto &objects) { objects.assets[1].id = objects.assets[0].id; });
+  reject([](auto &objects) { objects.nodes.front().asset = "illustration"; });
+  reject([](auto &objects) { objects.nodes.front().parent = 222; });
+  reject([](auto &objects) { objects.nodes.front().parent = 9999; });
+  reject([](auto &objects) { objects.nodes[1].id = objects.nodes.front().id; });
+  reject([](auto &objects) { objects.nodes[1].localTransform[0] = 0; });
+  reject([](auto &objects) { objects.nodes[1].localTransform[3] = 1; });
+  reject([](auto &objects) { objects.nodes[4].vertices[1] = objects.nodes[4].vertices[0]; });
+  reject([](auto &objects) { objects.nodes[4].vertices[1][1] = std::numeric_limits<double>::quiet_NaN(); });
+  reject([](auto &objects) { objects.nodes[5].dimensions[0] = 0; });
+  reject([](auto &objects) { objects.nodes.back().text.push_back('\0'); });
+  reject([](auto &objects) { objects.nodes.back().text.push_back(static_cast<char>(0xff)); });
+  reject([](auto &objects) { objects.assets.back().width = 0; });
+  reject([](auto &objects) { objects.assets.back().metresPerSourceUnit = 1.0; });
+
+  auto malformed = original;
+  const auto parent = malformed.find("\"parent\": 111");
+  ASSERT_NE(parent, std::string::npos);
+  malformed.replace(parent + std::string_view("\"parent\": ").size(), 3, "222");
+  writeFileAtomically(manifest, malformed);
+  EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+}
+
+TEST_F(ReviewProjectTest, AuthoredAssetAndDependencyTargetsCannotBeOverwritten) {
+  ReviewProject project;
+  project.sceneObjects = SceneObjects();
+  EXPECT_THROW(SaveReviewProject(texture, project), std::invalid_argument);
+  EXPECT_THROW(SaveReviewProject(dependency, project), std::invalid_argument);
+  EXPECT_EQ(ReadText(texture), "texture payload");
+  EXPECT_EQ(ReadText(dependency), "vertex payload");
+
+  const auto alias = folder / "alias.vsrproject";
+  std::error_code error;
+  fs::create_hard_link(texture, alias, error);
+  if (!error) {
+    EXPECT_THROW(SaveReviewProject(alias, project), std::invalid_argument);
+    EXPECT_EQ(ReadText(alias), "texture payload");
+  }
 }
 
 ReviewExplosionView FastenerExplosion(const ReviewProjectSource &source) {
