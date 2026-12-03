@@ -165,7 +165,7 @@ void drawTwinOverlayKey() {
   }
 }
 
-void drawTrackState(const robotics::TwinTrackSample& track, bool assetResolved) {
+void drawTrackState(const robotics::TwinTrackSample& track, bool assetResolved, bool compact, bool stale) {
   if (const auto* sensor = std::get_if<robotics::TwinSensorStatus>(&track.event.payload)) {
     ImGui::TextUnformatted(sensor->state.c_str());
   } else if (const auto* asset = std::get_if<robotics::TwinAssetState>(&track.event.payload)) {
@@ -175,7 +175,13 @@ void drawTrackState(const robotics::TwinTrackSample& track, bool assetResolved) 
     const auto quality = robotics::twinMeasurementQualityName(equipment->quality);
     if (const auto* number = std::get_if<double>(&equipment->value)) ImGui::Text("%.8g %s", *number, equipment->unit.c_str());
     else if (const auto* discrete = std::get_if<std::string>(&equipment->value)) ImGui::TextUnformatted(discrete->c_str());
-    ImGui::TextDisabled("%.*s%s", static_cast<int>(quality.size()), quality.data(), assetResolved ? "" : " · unresolved");
+    else if (compact) ImGui::TextDisabled("—");
+    if (compact && stale) {
+      ImGui::TextDisabled("Stale");
+      ImGui::SetItemTooltip("%.*s%s", static_cast<int>(quality.size()), quality.data(), assetResolved ? "" : " · unresolved");
+    } else {
+      ImGui::TextDisabled("%.*s%s", static_cast<int>(quality.size()), quality.data(), assetResolved ? "" : " · unresolved");
+    }
   } else if (const auto* robot = std::get_if<robotics::TwinRobotPose>(&track.event.payload)) {
     if (robot->contact) {
       if (track.stale)
@@ -541,8 +547,12 @@ void RendererFrontend::drawBimTwinHistoryRange() {
   auto& history = *state.history;
   ImU64 start = history.draftFirst;
   ImU64 end = history.draftLast;
-  ImGui::InputScalar("Start (ns)", ImGuiDataType_U64, &start);
-  ImGui::InputScalar("End (ns)", ImGuiDataType_U64, &end);
+  ImGui::TextUnformatted("Start (ns)");
+  ImGui::SetNextItemWidth(-1.0f);
+  ImGui::InputScalar("##TwinRangeStart", ImGuiDataType_U64, &start);
+  ImGui::TextUnformatted("End (ns)");
+  ImGui::SetNextItemWidth(-1.0f);
+  ImGui::InputScalar("##TwinRangeEnd", ImGuiDataType_U64, &end);
   history.draftFirst = start;
   history.draftLast = end;
   if (ImGui::Button("Apply range")) {
@@ -647,7 +657,6 @@ void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
         ImGui::TextDisabled("Indexed history · %llu events", static_cast<unsigned long long>(state.history->info->eventCount));
         ImU64 timestamp = state.sample.timestampNanoseconds;
         ImGui::TextUnformatted("Time (ns)");
-        ImGui::SameLine();
         ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::InputScalar("##TwinExactTime", ImGuiDataType_U64, &timestamp, nullptr, nullptr, nullptr,
                                ImGuiInputTextFlags_EnterReturnsTrue)) {
@@ -687,11 +696,14 @@ void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
         constexpr ImGuiTableFlags tableFlags = ImGuiTableFlags_RowBg |
             ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp |
             ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable;
-        if (ImGui::BeginTable("TwinTracks", 3, tableFlags, tableSize)) {
+        const float ageWidth = ImGui::CalcTextSize("0.000 s (stale)").x;
+        const bool compact = toolbarWidth < ageWidth + 18.0f * ImGui::GetFontSize();
+        const float rowHeight = compact ? 2.0f * (ImGui::GetTextLineHeight() + style.CellPadding.y) + style.ItemSpacing.y : 0.0f;
+        if (ImGui::BeginTable(compact ? "TwinTracksCompact" : "TwinTracks", compact ? 2 : 3, tableFlags, tableSize)) {
           ImGui::TableSetupColumn("Track", ImGuiTableColumnFlags_WidthStretch, 1.0f);
           ImGui::TableSetupColumn("State", ImGuiTableColumnFlags_WidthStretch, 1.2f);
-          ImGui::TableSetupColumn("Age", ImGuiTableColumnFlags_WidthFixed,
-                                  ImGui::CalcTextSize("0.000 s (stale)").x);
+          if (!compact)
+            ImGui::TableSetupColumn("Age", ImGuiTableColumnFlags_WidthFixed, ageWidth);
           ImGui::TableSetupScrollFreeze(0, 1);
           ImGui::TableHeadersRow();
           ImGuiListClipper clipper;
@@ -699,31 +711,42 @@ void RendererFrontend::drawBimTwinReplay(const ui::GuiPanelBounds& panel) {
           while (clipper.Step()) {
             for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
               const auto& track = state.sample.tracks[static_cast<size_t>(row)];
-              ImGui::TableNextRow();
+              const auto* measurement = std::get_if<robotics::TwinEquipmentMeasurement>(&track.event.payload);
+              const auto time = measurement ? equipmentTime : state.sample.timestampNanoseconds;
+              const auto ageNs = time >= track.event.timestampNanoseconds ? time - track.event.timestampNanoseconds : 0;
+              const double age = double(ageNs) / nanosecondsPerSecond;
+              const bool stale = ageNs > replay.recording().staleAfterNanoseconds;
+              ImGui::TableNextRow(ImGuiTableRowFlags_None, rowHeight);
               ImGui::TableSetColumnIndex(0);
               if (const auto* task = std::get_if<robotics::TwinTaskStatus>(&track.event.payload))
                 ImGui::Text("Task / %s", task->taskId.c_str());
               else if (const auto* alarm = std::get_if<robotics::TwinOperatorAlarm>(&track.event.payload))
                 ImGui::Text("Alarm / %s", alarm->alarmId.c_str());
-              else if (const auto* measurement = std::get_if<robotics::TwinEquipmentMeasurement>(&track.event.payload))
+              else if (measurement)
                 ImGui::TextUnformatted(measurement->name.c_str());
               else
                 ImGui::TextUnformatted(trackStyle(track.event.payload).label);
-              ImGui::SetItemTooltip("%s\nSource: %s", track.event.entityId.c_str(), track.event.source.c_str());
+              if (measurement)
+                ImGui::SetItemTooltip("%s\n%s\nSource: %s\nAge: %.3f s%s", measurement->name.c_str(),
+                                     track.event.entityId.c_str(), track.event.source.c_str(), age, stale ? " (stale)" : "");
+              else
+                ImGui::SetItemTooltip("%s\nSource: %s\nAge: %.3f s%s", track.event.entityId.c_str(),
+                                     track.event.source.c_str(), age, stale ? " (stale)" : "");
 
               ImGui::TableSetColumnIndex(1);
               drawTrackState(track, !isBimAsset(track.event.payload) ||
-                                        bimTwinAssetPosition(track.event.entityId).has_value());
+                                        bimTwinAssetPosition(track.event.entityId).has_value(), compact, stale);
 
-              ImGui::TableSetColumnIndex(2);
-              const auto time = std::holds_alternative<robotics::TwinEquipmentMeasurement>(track.event.payload)
-                  ? equipmentTime : state.sample.timestampNanoseconds;
-              const auto ageNs = time >= track.event.timestampNanoseconds ? time - track.event.timestampNanoseconds : 0;
-              const double age = double(ageNs) / nanosecondsPerSecond;
-              if (ageNs > replay.recording().staleAfterNanoseconds)
-                ImGui::TextDisabled("%.3f s (stale)", age);
-              else
-                ImGui::Text("%.3f s", age);
+              if (compact) {
+                if (stale && !measurement)
+                  ImGui::TextDisabled("Stale");
+              } else {
+                ImGui::TableSetColumnIndex(2);
+                if (stale)
+                  ImGui::TextDisabled("%.3f s (stale)", age);
+                else
+                  ImGui::Text("%.3f s", age);
+              }
             }
           }
           ImGui::EndTable();
