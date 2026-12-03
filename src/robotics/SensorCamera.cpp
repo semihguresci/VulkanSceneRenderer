@@ -351,7 +351,8 @@ namespace {
 Json readSpec(std::string_view specJson) {
   auto spec = parseJson(specJson, "spec", maxSpecBytes);
   checkKeys(spec, "spec", {"schema", "version", "intrinsics", "timing", "baseFromCamera", "worldFromBase",
-                            "worldFromCamera", "distortion", "depthNoise", "rgbNoise", "appearance", "stereo"});
+                            "worldFromCamera", "distortion", "depthNoise", "rgbNoise", "appearance", "stereo",
+                            "opticalFlow"});
   requireSchema(spec, "spec", "container.sensor-camera");
   return spec;
 }
@@ -371,14 +372,17 @@ glm::dmat4 readWorldFromCamera(const Json& pose) {
   return matrix;
 }
 
+bool activeDistortion(const SensorCameraSettings& settings) {
+  const auto& lens = settings.distortion;
+  return lens && (lens->k1 || lens->k2 || lens->k3 || lens->p1 || lens->p2);
+}
+
 SensorStereoRig readStereoRig(const Json& value, SensorCameraSettings& left) {
   checkKeys(value, "stereo", {"baselineMeters", "rightCx"});
   const auto baseline = number(value, "stereo", "baselineMeters");
   if (!positiveFloat(baseline))
     invalid("stereo.baselineMeters", "must be a positive distance representable by the renderer");
-  const auto& lens = left.distortion;
-  const bool distorted = lens && (lens->k1 || lens->k2 || lens->k3 || lens->p1 || lens->p2);
-  if (distorted || left.depthNoiseStdDevMeters > 0.0 || left.depthDropoutProbability > 0.0)
+  if (activeDistortion(left) || left.depthNoiseStdDevMeters > 0.0 || left.depthDropoutProbability > 0.0)
     invalid("stereo", "requires rectified pinhole intrinsics and unmodified depth");
   left.distortion.reset();
   auto right = left;
@@ -429,6 +433,12 @@ SensorCameraPlayback makePlayback(const Json& spec, const Trajectory* trajectory
   SensorCameraPlayback playback{.settings = settings, .schedule = schedule};
   if (const auto stereo = spec.find("stereo"); stereo != spec.end())
     playback.stereo = readStereoRig(*stereo, playback.settings);
+  if (const auto flow = spec.find("opticalFlow"); flow != spec.end()) {
+    if (!flow->is_boolean()) invalid("opticalFlow", "must be a boolean");
+    playback.opticalFlow = flow->get<bool>();
+    if (playback.opticalFlow && activeDistortion(playback.settings))
+      invalid("opticalFlow", "requires calibrated pinhole intrinsics without lens distortion");
+  }
   playback.frames.reserve(static_cast<size_t>(frameCount));
   for (auto tick = firstTick; tick <= lastTick; ++tick) {
     if (!schedule.due(tick)) continue;

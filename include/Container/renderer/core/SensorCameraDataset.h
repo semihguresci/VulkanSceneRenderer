@@ -2,6 +2,7 @@
 
 #include "Container/renderer/core/SceneDataCapture.h"
 #include "Container/robotics/BimSensorLabels.h"
+#include "Container/robotics/OpticalFlow.h"
 #include "Container/robotics/SensorCamera.h"
 #include "Container/robotics/StereoCorrespondence.h"
 
@@ -11,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace container::renderer {
 
@@ -64,5 +66,20 @@ struct GltfSensorObjectLabel {
 [[nodiscard]] EncodedSensorCameraFrame encodeStereoCorrespondenceFrame(
     const robotics::StereoCorrespondence& correspondence, uint32_t width, uint32_t height,
     const robotics::SensorCameraFrame& left, const robotics::SensorCameraFrame& right);
+
+// Keep the ideal, pre-augmentation depth and the same exact instance IDs
+// used by the aligned RGB-D frame. A glTF surface may be unlabelled.
+[[nodiscard]] std::vector<robotics::OpticalFlowSurfacePixel> captureOpticalFlowSurfaces(
+    std::span<const SceneDataCapturePixel> surfaces,
+    std::span<const robotics::BimSensorLabel> objectLabels);
+[[nodiscard]] std::vector<robotics::OpticalFlowSurfacePixel> captureOpticalFlowSurfaces(
+    std::span<const SceneDataCapturePixel> surfaces,
+    std::span<const GltfSensorObjectLabel> objectLabels);
+
+// Both directions share one calibrated, top-down image size. The forward
+// grid starts at the earlier sample and the backward grid at the later one.
+[[nodiscard]] EncodedSensorCameraFrame encodeOpticalFlowFrame(
+    const robotics::OpticalFlow& flow, const robotics::SensorCameraSettings& settings,
+    const robotics::SensorCameraFrame& from, const robotics::SensorCameraFrame& to);
 
 } // namespace container::renderer

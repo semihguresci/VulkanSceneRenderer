@@ -3656,6 +3656,12 @@ add_custom_test(stereo_correspondence_tests
 )
 set_tests_properties(stereo_correspondence_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
 
+add_custom_test(optical_flow_tests
+    ${TESTS_DIR}/robotics/optical_flow_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_sensors
+)
+set_tests_properties(optical_flow_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
+
 add_custom_test(camera_placement_tests
     ${TESTS_DIR}/robotics/camera_placement_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_robotics_sensors
@@ -3834,6 +3840,15 @@ if(Python3_Interpreter_FOUND)
                 --dataset "$<TARGET_FILE:BimRoboticsDataset>"
                 --output "${TEST_RESULTS_DIR}/bim-moving-door" --managed-output)
         set_tests_properties(bim_moving_door_gpu_regression PROPERTIES
+            LABELS "robotics;physics;requires-vulkan;requires-display"
+            RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
+        add_test(NAME bim_optical_flow_gpu_regression
+            COMMAND "${Python3_EXECUTABLE}" -B
+                "${TEST_VALIDATION_DIR}/bim_optical_flow_windows_runtime_regression.py"
+                --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+                --sim "$<TARGET_FILE:BimRoboticsSim>"
+                --output "${TEST_RESULTS_DIR}/bim-optical-flow" --managed-output)
+        set_tests_properties(bim_optical_flow_gpu_regression PROPERTIES
             LABELS "robotics;physics;requires-vulkan;requires-display"
             RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
     endif()

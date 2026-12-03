@@ -50,6 +50,56 @@ double milliseconds(BenchmarkClock::duration duration) {
   return std::chrono::duration<double, std::milli>(duration).count();
 }
 
+std::string_view opticalFlowDirectory(bool stereo, bool rightEye) {
+  if (!stereo) return "flow";
+  return rightEye ? "flow/right" : "flow/left";
+}
+
+nlohmann::json sensorOpticalFlowManifest(const robotics::SensorCameraPlayback& playback, bool gltf) {
+  using Json = nlohmann::json;
+  using Status = robotics::OpticalFlowStatus;
+  const auto patterns = [](std::string_view folder) {
+    return Json{{"pairImagePattern", std::format("{}/flow-%08d.exr", folder)},
+                {"pairMetadataPattern", std::format("{}/flow-%08d.json", folder)}};
+  };
+  const auto sample = [](const robotics::SensorCameraFrame& frame) {
+    return Json{{"sampleIndex", frame.sampleIndex}, {"tick", frame.tick}, {"seconds", frame.seconds}};
+  };
+  Json pairs = Json::array();
+  for (size_t index = 1; index < playback.frames.size(); ++index) {
+    const auto& from = playback.frames[index - 1];
+    const auto& to = playback.frames[index];
+    pairs.push_back({{"pairIndex", from.sampleIndex}, {"from", sample(from)}, {"to", sample(to)},
+                     {"deltaTicks", to.tick - from.tick}});
+  }
+  Json flow{
+      {"version", 1}, {"pairCount", pairs.size()}, {"pairs", std::move(pairs)},
+      {"pixelOrigin", "top-left"}, {"pixelCenters", "i+0.5,j+0.5"},
+      {"displacementConvention", "destination-minus-source-pixels"},
+      {"imageAxes", "+X right, +Y down"},
+      {"depthSource", "unmodified axial metres before depth noise and dropout"},
+      {"timing", {{"ticksPerSecond", playback.schedule.ticksPerSecond()},
+                  {"framesPerSecondMilliHz", playback.schedule.samplesPerSecondMilliHz()}}},
+      {"pairingPolicy", "Consecutive captured samples from the same camera. Missing scheduled samples fail capture."},
+      {"surfacePolicy", "Opaque and alpha-mask triangles with stable instance IDs"},
+      {"transparencyPolicy", gltf ? "Active alpha-blended and transmissive surfaces are rejected"
+                                    : "Blended BIM surfaces are excluded from flow depth and labels."},
+      {"statusCodes", {{"valid", static_cast<uint32_t>(Status::Valid)},
+                       {"background", static_cast<uint32_t>(Status::Background)},
+                       {"outOfView", static_cast<uint32_t>(Status::OutOfView)},
+                       {"occluded", static_cast<uint32_t>(Status::Occluded)},
+                       {"missingDestinationDepth", static_cast<uint32_t>(Status::MissingDestinationDepth)},
+                       {"unresolved", static_cast<uint32_t>(Status::Unresolved)},
+                       {"invalidSourceDepth", static_cast<uint32_t>(Status::InvalidSourceDepth)}}}};
+  if (playback.stereo) {
+    flow["left"] = patterns(opticalFlowDirectory(true, false));
+    flow["right"] = patterns(opticalFlowDirectory(true, true));
+  } else {
+    flow.update(patterns(opticalFlowDirectory(false, false)));
+  }
+  return flow;
+}
+
 struct SceneDataPushConstants {
   glm::mat4 inverseProjection;
   uint32_t width;
@@ -222,7 +272,7 @@ void RendererFrontend::prepareSceneDataCapture(FrameRecordParams& frame,
     throw std::runtime_error("Camera dataset resolution changed during capture");
   if (bimSensor && (!subs_.bimManager || subs_.bimManager->metadataRevision() != sensorCameraCapture_.bimRevision))
     throw std::runtime_error("The BIM model changed during sensor camera capture");
-  if (bimSensor && svc_.config.sensorCameraPlayback->movingBim &&
+  if (bimSensor && (svc_.config.sensorCameraPlayback->movingBim || sensorCameraCapture_.opticalFlow) &&
       subs_.bimManager->transformRevision() != sensorCameraCapture_.bimTransformRevision)
     throw std::runtime_error("The BIM placement changed before the scheduled sensor frame was recorded");
   if (gltfSensor && (sceneGraph_.identity() != sensorCameraCapture_.gltfGraphIdentity ||
@@ -444,13 +494,19 @@ void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& dir
   auto& capture = sensorCameraCapture_;
   if (!svc_.config.sensorCameraPlayback || !capture.directory.empty())
     throw std::logic_error("Sensor camera playback is unavailable or has already started");
-  if (svc_.config.sensorCameraPlayback->frames.empty())
+  const auto& playback = *svc_.config.sensorCameraPlayback;
+  if (playback.frames.empty())
     throw std::invalid_argument("Sensor camera playback requires a nonempty frame schedule");
-  if (svc_.config.sensorCameraPlayback->stereo && !svc_.config.sensorBenchmarkPath.empty())
+  if (playback.stereo && !svc_.config.sensorBenchmarkPath.empty())
     throw std::invalid_argument("Sensor camera benchmark requires single-camera playback");
+  if (playback.opticalFlow) {
+    if (!svc_.config.sensorBenchmarkPath.empty())
+      throw std::invalid_argument("Sensor camera benchmark does not include optical flow export");
+    capture.opticalFlow.emplace();
+  }
   std::string labelManifest;
   if (const auto& gltfLabels = svc_.config.sensorGltfLabels) {
-    if (svc_.config.sensorCameraPlayback->movingBim)
+    if (playback.movingBim)
       throw std::invalid_argument("Moving BIM sensor replay requires an IFC model");
     prepareGltfSensorScene();
     const auto& scene = *subs_.sceneManager;
@@ -514,21 +570,30 @@ void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& dir
     capture.metersPerRendererUnit = *labels->metersPerRendererUnit;
     capture.sceneSource = *labels->sceneSource;
     capture.bimRevision = bim->metadataRevision();
-    if (svc_.config.sensorCameraPlayback->movingBim)
+    capture.bimTransformRevision = bim->transformRevision();
+    if (playback.movingBim)
       bindSensorMovingBim(*bim, *labels);
     labelManifest = robotics::serializeBimSensorLabelManifest(*labels);
   }
-  if (const auto& appearance = svc_.config.sensorCameraPlayback->settings.appearance)
+  if (const auto& appearance = playback.settings.appearance)
     capture.lighting = robotics::sampleSensorLighting(*appearance);
   const auto depthScale = static_cast<float>(capture.metersPerRendererUnit);
   if (!std::isfinite(depthScale) || depthScale <= 0.0f)
     throw std::runtime_error("The metric scale cannot be represented in the camera pass");
   capture.inFlight.resize(svc_.config.maxFramesInFlight);
   capture.directory = directory;
-  if (svc_.config.sensorCameraPlayback->stereo) {
+  if (playback.stereo) {
     if (!std::filesystem::create_directory(directory / "left") ||
         !std::filesystem::create_directory(directory / "right"))
       throw std::runtime_error("Could not create fresh stereo camera output directories");
+  }
+  if (capture.opticalFlow) {
+    const auto createFlowDirectory = [&](bool rightEye) {
+      if (!std::filesystem::create_directories(directory / opticalFlowDirectory(playback.stereo.has_value(), rightEye)))
+        throw std::runtime_error("Could not create a fresh optical flow output directory");
+    };
+    createFlowDirectory(false);
+    if (playback.stereo) createFlowDirectory(true);
   }
   if (!svc_.config.sensorBenchmarkPath.empty())
     initializeSensorCameraBenchmark();
@@ -554,6 +619,8 @@ void RendererFrontend::bindSensorMovingBim(const BimManager& bim, const robotics
   }
   std::map<uint32_t, size_t> byInstance;
   std::vector<bool> matched(moving.entityIds.size());
+  if (capture.opticalFlow)
+    capture.opticalFlow->movingBimInstanceIds.resize(moving.entityIds.size());
   for (const auto& instance : labels.instances) {
     const auto found = requested.find(instance.entityId);
     if (found == requested.end()) continue;
@@ -563,6 +630,8 @@ void RendererFrontend::bindSensorMovingBim(const BimManager& bim, const robotics
         type == labels.classes.end() || (type->ifcClass != "IFCDOOR" && type->ifcClass != "IFCDOORSTANDARDCASE"))
       throw std::invalid_argument("Moving BIM sensor replay requires an unambiguous IFC door label: " + instance.entityId);
     matched[entity] = true;
+    if (capture.opticalFlow)
+      capture.opticalFlow->movingBimInstanceIds[entity] = instance.instanceId;
   }
 
   capture.movingBimAuthored.resize(moving.entityIds.size());
@@ -588,7 +657,6 @@ void RendererFrontend::bindSensorMovingBim(const BimManager& bim, const robotics
     if (!matched[entity] || !hasOpaqueMesh[entity])
       throw std::invalid_argument("Moving IFC door has no drawable opaque camera evidence: " + moving.entityIds[entity]);
   }
-  capture.bimTransformRevision = bim.transformRevision();
 }
 
 void RendererFrontend::applySensorMovingBim(uint64_t tick) {
@@ -908,6 +976,63 @@ void RendererFrontend::recordSensorStereoEye(
   ++capture.completedPairs;
 }
 
+void RendererFrontend::recordSensorOpticalFlow(
+    const SensorCameraObservation& observation, std::span<const SceneDataCapturePixel> surfaces) {
+  auto& capture = sensorCameraCapture_;
+  auto& flow = *capture.opticalFlow;
+  const auto& playback = *svc_.config.sensorCameraPlayback;
+  const bool rightEye = observation.eye == SensorCameraEye::Right;
+  auto& sequence = flow.eyes[rightEye ? 1 : 0];
+  const auto& frame = observation.frame;
+  if (frame.sampleIndex >= playback.frames.size() || frame.sampleIndex < sequence.nextSample ||
+      sequence.pending.contains(frame.sampleIndex))
+    throw std::logic_error("Optical flow received an unexpected or duplicate camera sample");
+  const auto& scheduled = playback.frames[frame.sampleIndex];
+  if (frame.tick != scheduled.tick || frame.seconds != scheduled.seconds ||
+      frame.sampleIndex - sequence.nextSample >= capture.inFlight.size())
+    throw std::logic_error("Optical flow camera sample does not match the outstanding capture schedule");
+
+  // The mapped readback will be overwritten when this frame slot is reused.
+  auto snapshot = svc_.config.sensorGltfLabels
+      ? captureOpticalFlowSurfaces(surfaces, capture.gltfLabels)
+      : captureOpticalFlowSurfaces(surfaces, capture.labels);
+  sequence.pending.emplace(frame.sampleIndex, SensorCameraOpticalFlowCapture::Frame{frame, std::move(snapshot)});
+
+  const auto movingPoses = [&](uint64_t tick) {
+    std::vector<robotics::OpticalFlowRigidPose> poses;
+    if (const auto& moving = playback.movingBim) {
+      const auto& deltas = moving->tickDeltas.at(tick);
+      if (deltas.size() != flow.movingBimInstanceIds.size())
+        throw std::logic_error("Optical flow does not have complete committed BIM poses for this tick");
+      poses.reserve(deltas.size());
+      for (size_t entity = 0; entity < deltas.size(); ++entity)
+        poses.push_back({flow.movingBimInstanceIds[entity], deltas[entity]});
+    }
+    return poses;
+  };
+  const auto& settings = rightEye ? playback.stereo->right : playback.settings;
+  while (true) {
+    const auto ready = sequence.pending.find(sequence.nextSample);
+    if (ready == sequence.pending.end()) break;
+    auto& current = ready->second;
+    if (const auto& previous = sequence.previous) {
+      const auto fromPoses = movingPoses(previous->camera.tick);
+      const auto toPoses = movingPoses(current.camera.tick);
+      const auto correspondence = robotics::computeOpticalFlow(settings,
+          {previous->camera, previous->surfaces, fromPoses}, {current.camera, current.surfaces, toPoses});
+      const auto encoded = encodeOpticalFlowFrame(correspondence, settings, previous->camera, current.camera);
+      const auto directory = capture.directory / opticalFlowDirectory(playback.stereo.has_value(), rightEye);
+      const auto stem = std::format("flow-{:08}", previous->camera.sampleIndex);
+      const auto publish = container::util::AtomicFilePublication::CreateNew;
+      container::util::writeFileAtomically(directory / (stem + ".exr"), encoded.exrBytes(), publish);
+      container::util::writeFileAtomically(directory / (stem + ".json"), encoded.metadataJson, publish);
+    }
+    sequence.previous = std::move(current);
+    sequence.pending.erase(ready);
+    ++sequence.nextSample;
+  }
+}
+
 void RendererFrontend::retireSensorCameraFrame(uint32_t frameSlot) {
   auto& capture = sensorCameraCapture_;
   if (frameSlot >= capture.inFlight.size() || !capture.inFlight[frameSlot])
@@ -951,6 +1076,8 @@ void RendererFrontend::retireSensorCameraFrame(uint32_t frameSlot) {
   container::util::writeFileAtomically(directory / (stem + ".json"), encoded.metadataJson, publish);
   if (playback.stereo)
     recordSensorStereoEye(observation, {depthLabels, pixels});
+  if (capture.opticalFlow)
+    recordSensorOpticalFlow(observation, {depthLabels, pixels});
   if (auto& benchmark = capture.benchmark) {
     using Timestamps = FrameSensorReadbackTimestamps;
     SensorCameraBenchmarkSample sample{
@@ -999,6 +1126,14 @@ void RendererFrontend::finishSensorCameraCapture() {
   if (capture.requested || capture.completed != expectedObservations ||
       (playback.stereo && (capture.completedPairs != frameCount || !capture.pendingStereo.empty())))
     throw std::runtime_error("Sensor camera dataset stopped before capturing every scheduled frame");
+  if (capture.opticalFlow) {
+    const auto expectedEyes = playback.stereo ? 2u : 1u;
+    const auto eyes = std::span(capture.opticalFlow->eyes).first(expectedEyes);
+    if (!std::ranges::all_of(eyes, [frameCount](const auto& sequence) {
+          return sequence.nextSample == frameCount && sequence.pending.empty();
+        }))
+      throw std::runtime_error("Optical flow dataset stopped before pairing every scheduled frame");
+  }
   restoreSensorCameraModel();
   const auto& simulationReportSha256 = svc_.config.sensorCameraPlayback->simulationReportSha256;
   const auto& gltfLabels = svc_.config.sensorGltfLabels;
@@ -1077,8 +1212,13 @@ void RendererFrontend::finishSensorCameraCapture() {
         {"invalidTargetDepth", static_cast<uint32_t>(Status::InvalidTargetDepth)},
         {"unresolved", static_cast<uint32_t>(Status::Unresolved)}};
   }
+  if (capture.opticalFlow) {
+    manifest["build"] = rendererBuildMetadata();
+    manifest["opticalFlow"] = sensorOpticalFlowManifest(playback, static_cast<bool>(gltfLabels));
+  }
   container::util::writeFileAtomically(capture.directory / "dataset.json", manifest.dump(2) + '\n',
       container::util::AtomicFilePublication::CreateNew);
+  capture.opticalFlow.reset();
   if (capture.benchmark)
     writeSensorCameraBenchmark(finalFenceWaitMs);
 }

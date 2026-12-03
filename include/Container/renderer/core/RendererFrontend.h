@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Container/robotics/BimSensorLabels.h"
+#include "Container/robotics/OpticalFlow.h"
 #include "Container/robotics/SensorCamera.h"
 #include "Container/robotics/StereoCorrespondence.h"
 #include "Container/robotics/TwinTelemetry.h"
@@ -1167,12 +1168,27 @@ private:
     };
     std::array<std::optional<Eye>, 2> eyes;
   };
+  struct SensorCameraOpticalFlowCapture {
+    struct Frame {
+      container::robotics::SensorCameraFrame camera;
+      std::vector<container::robotics::OpticalFlowSurfacePixel> surfaces;
+    };
+    struct Sequence {
+      std::optional<Frame> previous;
+      std::map<uint64_t, Frame> pending;
+      uint64_t nextSample{};
+    };
+    std::array<Sequence, 2> eyes;
+    // Same order as the resolved entities in the BIM replay.
+    std::vector<uint32_t> movingBimInstanceIds;
+  };
   struct SensorCameraCaptureState {
     std::filesystem::path directory;
     std::optional<SensorCameraObservation> requested;
     std::optional<container::geometry::gltf::AnimatedCameraState> camera;
     std::vector<std::optional<SensorCameraObservation>> inFlight;
     std::map<uint64_t, SensorCameraStereoReadback> pendingStereo;
+    std::optional<SensorCameraOpticalFlowCapture> opticalFlow;
     std::vector<container::robotics::BimSensorLabel> labels;
     std::vector<GltfSensorObjectLabel> gltfLabels;
     std::vector<std::vector<container::gpu::ObjectTransformUpdate>> movingBimAuthored;
@@ -1192,6 +1208,7 @@ private:
   void bindSensorMovingBim(const BimManager& bim, const container::robotics::BimSensorLabelMap& labels);
   void applySensorMovingBim(uint64_t tick);
   void recordSensorStereoEye(const SensorCameraObservation& observation, std::span<const SceneDataCapturePixel> surfaces);
+  void recordSensorOpticalFlow(const SensorCameraObservation& observation, std::span<const SceneDataCapturePixel> surfaces);
   using CameraPlacementReadback =
       std::function<void(std::span<const SceneDataCapturePixel>, std::string_view error)>;
   struct CameraPlacementFrameStamp {
