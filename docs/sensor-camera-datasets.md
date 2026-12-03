@@ -204,6 +204,56 @@ ctest --test-dir out/build/windows-release -C Release --output-on-failure `
     -R '^headless_sensor_camera_parity_regression$'
 ```
 
+## Author a recipe in the editor
+
+Open **View → Dataset Recipe** and load a glTF or GLB assembly through
+**Open assembly…** or **Folder Assets**. Choose **New from scene** to start
+from the active asset and scene. For an existing recipe, enter its path or
+use **Browse…**. Load a matching source asset in the viewport to edit its
+occurrence labels.
+
+Under **Classes and labels**, add a class ID and name. Select a mesh occurrence
+in the viewport or hierarchy and choose **Assign selected**. Assign the same
+class to additional parts to group them in the taxonomy. Each part keeps its
+own instance ID. Use **Use viewport camera** to copy the active perspective
+camera, including an authored glTF camera selected in the editor. Set output
+intrinsics, seed, sample count, camera and object pose ranges, material
+variants, lighting, background choices and optional noise. The recipe uses
+metres, radians and REP-103 poses. A range with equal endpoints holds that
+parameter fixed.
+
+**Render preview** captures one sample through the same calibrated worker
+as the CLI. The panel displays its RGB and sample ID while keeping the
+editable recipe open. Finish a numeric or text field with **Tab** to commit
+it. Use **Undo** and **Redo**, or **Ctrl+Z** and **Ctrl+Y** with the recipe dock
+focused, to replay recipe edits.
+
+Save the recipe in an existing folder that contains its source assets and
+their external buffers and textures. **Save As** can rebase sources to an
+enclosing package directory. The editor writes its class and label maps
+under `capture-sidecars` and leaves the source asset files intact. Move the
+recipe, sidecars and source asset tree together. Use **Ctrl+S** with the
+recipe dock focused to save it.
+
+The saved entry point works with either capture CLI. For the installed CLI,
+use the renderer packaged alongside it or supply `--renderer`.
+
+```powershell
+ContainerCapture validate capture.json
+ContainerCapture run capture.json --output out/recipe-capture
+```
+
+The native Windows integration check uses a Ninja Release build of both
+`VulkanSceneRenderer` and `ContainerCapture`, the Khronos Vulkan validation
+layer, and a Visual Studio developer PowerShell. It creates a two-part
+fixture and uses the editor and CLI against the same saved recipe data.
+
+```powershell
+python -B tests/validation/dataset_recipe_editor_windows_runtime_regression.py `
+  --build-dir out/build/windows-release --output-dir out/recipe-editor-proof `
+  --expected-revision (git rev-parse HEAD)
+```
+
 ## Capture from a seeded recipe
 
 Keep the recipe, class map, labelled assets, and glTF sidecars in one portable

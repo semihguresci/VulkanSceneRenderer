@@ -70,16 +70,36 @@ replacementMutex(const std::filesystem::path &path) {
 
 enum class AtomicFilePublication { ReplaceExisting, CreateNew };
 
+#ifdef _WIN32
+inline std::filesystem::path atomicFileNativePath(const std::filesystem::path &path) {
+  auto preferred = path;
+  preferred.make_preferred();
+  if (preferred.native().starts_with(L"\\\\?\\") || preferred.native().starts_with(L"\\\\.\\"))
+    return preferred;
+  auto absolute = std::filesystem::absolute(preferred).lexically_normal();
+  absolute.make_preferred();
+  const auto& text = absolute.native();
+  if (text.size() < MAX_PATH)
+    return preferred;
+  // Extended-length paths must be absolute, with backslashes and no dot segments.
+  if (text.starts_with(L"\\\\"))
+    return std::filesystem::path(L"\\\\?\\UNC\\" + text.substr(2));
+  return std::filesystem::path(L"\\\\?\\" + text);
+}
+#endif
+
 // The caller supplies a complete file on the destination filesystem.
 inline void replaceFileAtomically(const std::filesystem::path &source,
                                   const std::filesystem::path &destination) {
 #ifdef _WIN32
+  const auto nativeSource = atomicFileNativePath(source);
+  const auto nativeDestination = atomicFileNativePath(destination);
   for (unsigned attempt = 0;; ++attempt) {
-    if (MoveFileExW(source.c_str(), destination.c_str(),
+    if (MoveFileExW(nativeSource.c_str(), nativeDestination.c_str(),
                     MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING))
       return;
     const DWORD renameError = GetLastError();
-    const DWORD attributes = GetFileAttributesW(destination.c_str());
+    const DWORD attributes = GetFileAttributesW(nativeDestination.c_str());
     const bool permanentDestination =
         attributes != INVALID_FILE_ATTRIBUTES &&
         (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY));
@@ -106,6 +126,7 @@ inline void streamFileAtomically(const std::filesystem::path &path, Writer write
   static std::atomic<uint64_t> serial{0};
   std::filesystem::path temporary;
 #ifdef _WIN32
+  const auto nativeDestination = atomicFileNativePath(path);
   HANDLE file = INVALID_HANDLE_VALUE;
 #else
   int file = -1;
@@ -117,13 +138,14 @@ inline void streamFileAtomically(const std::filesystem::path &path, Writer write
     temporary += ".tmp-" + std::to_string(stamp) + "-" +
                  std::to_string(serial.fetch_add(1));
 #ifdef _WIN32
+    temporary = atomicFileNativePath(temporary);
     file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                        FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file != INVALID_HANDLE_VALUE)
       break;
-    if (GetLastError() != ERROR_FILE_EXISTS &&
-        GetLastError() != ERROR_ALREADY_EXISTS)
-      atomicFileError("creating temporary file", GetLastError());
+    const DWORD createError = GetLastError();
+    if (createError != ERROR_FILE_EXISTS && createError != ERROR_ALREADY_EXISTS)
+      atomicFileError("creating temporary file", createError);
 #else
     file = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0666);
     if (file >= 0)
@@ -160,10 +182,10 @@ inline void streamFileAtomically(const std::filesystem::path &path, Writer write
     }
     file = INVALID_HANDLE_VALUE;
     if (publication == AtomicFilePublication::CreateNew) {
-      if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH))
+      if (!MoveFileExW(temporary.c_str(), nativeDestination.c_str(), MOVEFILE_WRITE_THROUGH))
         atomicFileError("publishing a new destination", GetLastError());
     } else {
-      replaceFileAtomically(temporary, path);
+      replaceFileAtomically(temporary, nativeDestination);
     }
 #else
     writer([&](std::string_view contents) {
@@ -195,12 +217,13 @@ inline void streamFileAtomically(const std::filesystem::path &path, Writer write
 #ifdef _WIN32
     if (file != INVALID_HANDLE_VALUE)
       CloseHandle(file);
+    DeleteFileW(temporary.c_str());
 #else
     if (file >= 0)
       ::close(file);
-#endif
     std::error_code ignored;
     std::filesystem::remove(temporary, ignored);
+#endif
     throw;
   }
 }

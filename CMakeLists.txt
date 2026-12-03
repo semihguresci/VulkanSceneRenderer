@@ -101,6 +101,7 @@ if(CMAKE_CONFIGURATION_TYPES)
 endif()
 
 include(cmake/LocalCapture.cmake)
+target_link_libraries(VulkanSceneRenderer_renderer PRIVATE ContainerCaptureClient)
 
 # Include the tests configuration
 if(ENABLE_TESTS)

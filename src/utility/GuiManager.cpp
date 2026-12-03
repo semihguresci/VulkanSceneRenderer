@@ -5906,6 +5906,24 @@ void GuiManager::processEditorKeyboardShortcuts() {
     return;
 
   constexpr auto reviewModifiers = ImGuiMod_Ctrl | ImGuiMod_Shift;
+  if (datasetRecipeVisible_ && datasetRecipeFocused_) {
+    using Command = DatasetRecipeRequest::Command;
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) {
+      if (datasetRecipeState_.draft && !datasetRecipeState_.busy)
+        submitDatasetRecipeRequest({.command = Command::Save});
+      return;
+    }
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Y) || ImGui::IsKeyChordPressed(reviewModifiers | ImGuiKey_Z)) {
+      if (datasetRecipeState_.canRedo && !datasetRecipeState_.busy)
+        submitDatasetRecipeRequest({.command = Command::Redo});
+      return;
+    }
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z)) {
+      if (datasetRecipeState_.canUndo && !datasetRecipeState_.busy)
+        submitDatasetRecipeRequest({.command = Command::Undo});
+      return;
+    }
+  }
   if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_O))
     pendingOpenModel_ = true;
   if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_F))
@@ -9965,6 +9983,7 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
     ImGui::DockBuilderDockWindow("Exploded assembly", tools);
     ImGui::DockBuilderDockWindow("Assembly parts", tools);
     ImGui::DockBuilderDockWindow(kCameraPlacementWindow, tools);
+    ImGui::DockBuilderDockWindow(kDatasetRecipeWindow, tools);
     ImGui::DockBuilderDockWindow(kPhotoRegistrationWindow, tools);
     ImGui::DockBuilderDockWindow("IFC Sources", tools);
     ImGui::DockBuilderDockWindow("Robot Sensors", tools);
@@ -10589,6 +10608,8 @@ void GuiManager::drawSceneControls(
         cameraPlacementVisible_ = !cameraPlacementVisible_;
         cameraPlacementFocus_ = cameraPlacementVisible_;
       }
+      if (ImGui::MenuItem(kDatasetRecipeWindow, nullptr, datasetRecipeVisible_))
+        setDatasetRecipeVisible(!datasetRecipeVisible_);
       ImGui::Separator();
       if (ImGui::MenuItem("Focus viewport", "F4")) focusViewport = true;
       if (ImGui::MenuItem("Folder Assets", nullptr, modelFolderVisible_)) modelFolderVisible_ = !modelFolderVisible_;
@@ -10701,6 +10722,7 @@ void GuiManager::drawSceneControls(
   drawIfcSources(workArea);
   drawIfcSiteMap(workArea);
   drawSurveyRegistration(workArea);
+  drawDatasetRecipePanel();
   drawReviewProjectFileDialog();
   drawReviewProjectRelinkDialog();
   drawReviewRecoveryCenter(workArea);

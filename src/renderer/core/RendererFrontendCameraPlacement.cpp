@@ -170,6 +170,23 @@ robotics::CameraPlacementTerrainQuery terrainQuery(IfcCameraCoverageLayer ground
 
 } // namespace
 
+CameraPlacementCandidate RendererFrontend::viewportCameraPlacement(VkExtent2D extent,
+    double metresPerRendererUnit) const {
+  if (!extent.width || !extent.height)
+    throw std::invalid_argument("Set a positive camera image width and height");
+  if (const auto* authored = renderCameraOverride()) {
+    if (authored->orthographic) throw std::runtime_error("Choose a perspective viewport camera");
+    return placementFromCamera("Viewport camera", extent, authored->view, authored->projection,
+                               authored->nearPlane, authored->farPlane, metresPerRendererUnit);
+  }
+  const auto* camera = subs_.cameraController
+      ? dynamic_cast<const scene::PerspectiveCamera*>(subs_.cameraController->camera()) : nullptr;
+  if (!camera) throw std::runtime_error("Choose a perspective viewport camera");
+  return placementFromCamera("Viewport camera", extent, camera->viewMatrix(),
+      camera->projectionMatrix(float(extent.width) / float(extent.height)),
+      camera->nearPlane(), camera->farPlane(), metresPerRendererUnit);
+}
+
 struct RendererFrontend::CameraPlacementState {
   struct TargetGeometry {
     struct Draw { uint32_t node, triangleCount; };
@@ -851,16 +868,7 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
           } else {
             if (!panel.canAddViewport)
               throw std::runtime_error("Switch the viewport to perspective before adding it as a candidate");
-            const auto scale = metricBim ? bimViewpointMetresPerRendererUnit() : 1.0;
-            if (authoredView) {
-              candidate = placementFromCamera("Viewport camera", extent, authoredView->view, authoredView->projection,
-                                                authoredView->nearPlane, authoredView->farPlane, scale);
-            } else {
-              const auto* camera = dynamic_cast<const container::scene::PerspectiveCamera*>(subs_.cameraController->camera());
-              if (!camera) throw std::runtime_error("The viewport has no perspective camera");
-              candidate = placementFromCamera("Viewport camera", extent, camera->viewMatrix(),
-                  camera->projectionMatrix(float(extent.width) / float(extent.height)), camera->nearPlane(), camera->farPlane(), scale);
-            }
+            candidate = viewportCameraPlacement(extent, metricBim ? bimViewpointMetresPerRendererUnit() : 1.0);
           }
           const auto baseName = candidate.name;
           for (size_t suffix = 2; std::ranges::find(state.recipe.candidates, candidate.name,
