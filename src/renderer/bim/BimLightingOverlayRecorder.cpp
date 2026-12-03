@@ -1094,11 +1094,11 @@ void recordBimPresentationLineOverlays(VkCommandBuffer cmd, const FrameRecordPar
   const auto technique = p.runtime.activeTechnique;
   const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
   const bool reference = isReferenceRayTechnique(technique);
+  const bool overviewTile = !reference && mode == ui::GBufferViewMode::Overview;
   const bool floorPlan = style.enabled && hasDrawCommands(p.bim.floorPlanDrawCommands) &&
       bimFloorPlanUsesPresentationOverlay(technique, mode, style.depthTest);
   const auto &service = p.bim.serviceRoutes;
-  const bool routes = (reference || mode == ui::GBufferViewMode::Lit) &&
-      std::ranges::any_of(service.drawCommands, [](const auto &draws) { return !draws.empty(); });
+  const bool routes = std::ranges::any_of(service.drawCommands, [](const auto &draws) { return !draws.empty(); });
   if (p.screenshot.sceneLinear || (!floorPlan && !routes) ||
       !p.pushConstants.wireframe || !debugOverlay) {
     return;
@@ -1155,7 +1155,7 @@ void recordBimPresentationLineOverlays(VkCommandBuffer cmd, const FrameRecordPar
 
   if (floorPlan &&
       recordLines(overlayGeometry(bimSet, p.bim.scene), p.bim.floorPlanDrawCommands,
-                  style, !reference && mode == ui::GBufferViewMode::Overview) &&
+                  style, overviewTile) &&
       p.screenshot.bimFloorPlanRecording) {
     *p.screenshot.bimFloorPlanRecording = FrameBimFloorPlanRecording::Presentation;
   }
@@ -1172,7 +1172,7 @@ void recordBimPresentationLineOverlays(VkCommandBuffer cmd, const FrameRecordPar
       if (!service.drawCommands[discipline].empty()) {
         recordLines(geometry, &service.drawCommands[discipline],
                     {.enabled = true, .depthTest = false, .color = colors[discipline],
-                     .opacity = 1.0f, .lineWidth = 3.0f}, false);
+                      .opacity = 1.0f, .lineWidth = 3.0f}, overviewTile);
       }
     }
   }

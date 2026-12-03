@@ -3,6 +3,7 @@
 #include "Container/common/CommonVulkan.h"
 
 #include <algorithm>
+#include <optional>
 
 namespace container::renderer {
 
@@ -19,6 +20,10 @@ struct SceneViewportScissor {
 };
 
 [[nodiscard]] SceneViewportScissor buildSceneViewportScissor(
+    VkExtent2D extent);
+
+// Returns a tile only when its scissor contains framebuffer pixel centers.
+[[nodiscard]] std::optional<SceneViewportScissor> buildOverviewLitTileViewportScissor(
     VkExtent2D extent);
 
 void recordSceneViewportAndScissor(VkCommandBuffer commandBuffer,

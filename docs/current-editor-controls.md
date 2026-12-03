@@ -992,12 +992,14 @@ and compare the routing heights. **Projected plan** flattens the same routes
 onto the model ground plane. Use **Plumbing routes (cyan)** and **Electrical
 routes (amber)** to show each discipline independently.
 
-The service overlay draws over the model in Lit and in the reference renderers’
-Beauty view. It follows the BIM storey filter, section plane, and box clip.
-Click a route to select its source occurrence. The **Service route** row in the
-Property Browser identifies a supported authored centerline or reports when
-one is unavailable. The **Floor plan overlay** and drawing export retain
-their own settings.
+In Forward and Deferred raster, the service overlay draws over the model in
+**Lit** and in Overview’s **Lit** tile. The reference renderers show it in
+**Beauty**. The overlay follows the BIM storey filter, section plane, and box
+clip. Click a visible route to select its source occurrence. In Overview,
+click within the **Lit** tile. The **Service route** row in the Property
+Browser identifies a supported authored centerline or reports when one is
+unavailable. The **Floor plan overlay** and drawing export retain their own
+settings.
 
 **BIM Drawing Export** saves SVG linework in the paper size you specify.
 Choose **Plan** for the existing top-down layout. Enable **Use print scale

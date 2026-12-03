@@ -26,7 +26,7 @@ void recordSceneViewportAndScissor(VkCommandBuffer commandBuffer,
   vkCmdSetScissor(commandBuffer, 0, 1, &state.scissor);
 }
 
-bool recordOverviewLitTileViewport(VkCommandBuffer commandBuffer, VkExtent2D extent) {
+std::optional<SceneViewportScissor> buildOverviewLitTileViewportScissor(VkExtent2D extent) {
   constexpr float left = 0.02f + 0.006f;
   constexpr float top = 0.04f + 0.006f;
   constexpr float tileWidth = (0.98f - 0.02f) / 3.0f - 2.0f * 0.006f;
@@ -38,12 +38,19 @@ bool recordOverviewLitTileViewport(VkCommandBuffer commandBuffer, VkExtent2D ext
   const int32_t leftPixel = firstPixel(x), topPixel = firstPixel(y);
   const int32_t rightPixel = firstPixel(x + width), bottomPixel = firstPixel(y + height);
   if (rightPixel <= leftPixel || bottomPixel <= topPixel)
+    return std::nullopt;
+  return SceneViewportScissor{
+      .viewport = {x, y + height, width, -height, 0.0f, 1.0f},
+      .scissor = {{leftPixel, topPixel}, {static_cast<uint32_t>(rightPixel - leftPixel),
+                                         static_cast<uint32_t>(bottomPixel - topPixel)}}};
+}
+
+bool recordOverviewLitTileViewport(VkCommandBuffer commandBuffer, VkExtent2D extent) {
+  const auto state = buildOverviewLitTileViewportScissor(extent);
+  if (!state)
     return false;
-  const VkViewport viewport{x, y + height, width, -height, 0.0f, 1.0f};
-  const VkRect2D scissor{{leftPixel, topPixel}, {static_cast<uint32_t>(rightPixel - leftPixel),
-                                                static_cast<uint32_t>(bottomPixel - topPixel)}};
-  vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
-  vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+  vkCmdSetViewport(commandBuffer, 0, 1, &state->viewport);
+  vkCmdSetScissor(commandBuffer, 0, 1, &state->scissor);
   return true;
 }
 

@@ -13611,10 +13611,13 @@ void GuiManager::drawSceneControls(
         ImGui::Checkbox("Plumbing routes (cyan)", &bimServiceRouteOverlaySettings_.plumbing);
         ImGui::Checkbox("Electrical routes (amber)", &bimServiceRouteOverlaySettings_.electrical);
         if (container::renderer::isReferenceRayTechnique(activeRenderEngine_)) {
-          if (referencePathDisplay_ != container::renderer::ReferencePathDisplayMode::Beauty)
+          if (referenceGround_.mode != renderer::ReferenceGroundMode::ShadowMatte &&
+              referencePathDisplay_ != renderer::ReferencePathDisplayMode::Beauty)
             ImGui::TextWrapped("Select Beauty to see the service route overlay.");
+        } else if (gBufferViewMode_ == GBufferViewMode::Overview) {
+          ImGui::TextWrapped("Overview shows service routes in the Lit tile.");
         } else if (gBufferViewMode_ != GBufferViewMode::Lit) {
-          ImGui::TextWrapped("Select Lit to see the service route overlay.");
+          ImGui::TextWrapped("Select Lit or Overview to see the service route overlay.");
         }
       }
 
