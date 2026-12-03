@@ -703,11 +703,15 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
             auto evidence = robotics::evaluateCameraLayoutSurface(candidate, authoredCalibration, samples, depth,
                 instanceIds, targetIds[index], requirement.minimumPixelsPerMetre, query);
             const auto covered = std::ranges::count(evidence.samples, robotics::CameraLayoutSampleState::Covered);
+            const auto unresolved = std::ranges::count_if(evidence.samples, [](const auto sample) {
+              return sample == robotics::CameraLayoutSampleState::Unknown ||
+                     sample == robotics::CameraLayoutSampleState::Disagrees;
+            });
             rows.push_back({.instanceId = targetIds[index], .visiblePixels = visible[index],
-                .status = samples.empty() ? "Unresolved" : covered > 0 ? "Confirmed" : "Uncovered",
+                .status = covered > 0 ? "Confirmed" : samples.empty() || unresolved > 0 ? "Unresolved" : "Uncovered",
                 .detail = samples.empty() ? "No qualified target surface geometry" :
-                    std::format("{} of {} surface samples confirmed · {} visibility disagreements",
-                                  covered, samples.size(), evidence.disagreements)});
+                    std::format("{} of {} surface samples confirmed · {} unresolved · {} visibility disagreements",
+                                  covered, samples.size(), unresolved, evidence.disagreements)});
             layoutRows.push_back(std::move(evidence));
             continue;
           }
@@ -1132,7 +1136,7 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
     if (const auto point = ProjectMeasurementPoint(viewProjection, pixels, (glm::dvec3(minimum) + glm::dvec3(maximum)) * 0.5))
       draw->AddText(screen(point->screenPixels), selectionColor, std::format("Target {}", id).c_str());
   }
-  if (!state.layout.steps.empty()) {
+  if (!state.layout.targets.empty()) {
     size_t markers = 0;
     constexpr size_t maxMarkers = 256;
     for (size_t target = 0; target < state.layout.targets.size() && markers < maxMarkers; ++target) {
