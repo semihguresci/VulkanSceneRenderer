@@ -5,6 +5,7 @@
 #include "Container/app/Application.h"
 #include "Container/app/DatasetDiagnostics.h"
 #include "Container/geometry/OpenVdbLoader.h"
+#include "Container/media/LiveCameraFeeds.h"
 #include "Container/media/VideoExport.h"
 #include "Container/renderer/core/RenderTechnique.h"
 #include "Container/renderer/lighting/DdgiPreset.h"
@@ -23,12 +24,14 @@
 #include <atomic>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -36,6 +39,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -499,6 +503,9 @@ void printCommandLineHelp() {
   --bim-twin-follow              Watch the recording for updated live snapshots
   --bim-twin-time-ns N           Open paused at a recording timestamp in nanoseconds
   --robot-sensors FILE          Open live camera and telemetry alongside a BIM model
+  --live-cameras FILE           Open independent RTSP and ROS 2 camera previews from a local JSON configuration
+  --probe-live-cameras FILE SECONDS OUTPUT.jsonl
+                               Record live camera health without creating a Vulkan window
   --gpu-hardware-telemetry      Add optional NVML readings to capture telemetry
   --save-scene PATH              Save primary editable scene as .glb or .gltf
   --save-linked-scene PATH       Save a companion .gltf with retained URI links
@@ -1052,6 +1059,13 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       config.liveRobotSensorPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
       if (config.liveRobotSensorPath.empty())
         throw std::invalid_argument("--robot-sensors requires a snapshot file path");
+      continue;
+    }
+    if (arg == "--live-cameras") {
+      if (config.liveCameras) throw std::invalid_argument("Specify one --live-cameras configuration.");
+      const auto path = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
+      config.liveCameras = std::make_shared<const container::video::CameraFeedConfiguration>(
+          container::video::readCameraFeedConfiguration(path));
       continue;
     }
     if (arg == "--bim-twin-replay") {
@@ -1898,6 +1912,36 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
 
 }  // namespace
 
+static int runLiveCameraProbe(int argc, char** argv) {
+  using namespace std::chrono_literals;
+  if (argc != 5 || !argv[2] || !argv[3] || !argv[4] || !*argv[4])
+    throw std::invalid_argument("--probe-live-cameras requires CONFIG SECONDS and a new OUTPUT.jsonl path.");
+  const auto duration = parseUint(argv[3], "--probe-live-cameras");
+  if (duration < 1 || duration > 300) throw std::invalid_argument("Camera probe duration must be 1–300 seconds.");
+  const auto config = container::video::readCameraFeedConfiguration(container::util::pathFromUtf8(argv[2]));
+  std::ofstream output(container::util::pathFromUtf8(argv[4]), std::ios::binary | std::ios::noreplace);
+  if (!output) throw std::runtime_error("Could not create the new camera telemetry output.");
+  const auto start = std::chrono::steady_clock::now();
+  const auto end = start + std::chrono::seconds(duration);
+  container::video::LiveCameraFeeds cameras(config);
+  for (auto sampleAt = start; sampleAt < end; sampleAt += 100ms) {
+    std::this_thread::sleep_until(sampleAt);
+    const auto now = std::chrono::steady_clock::now();
+    const auto snapshots = cameras.snapshots();
+    auto feeds = nlohmann::json::array();
+    for (std::size_t index = 0; index < snapshots.size(); ++index) {
+      const auto& feed = snapshots[index];
+      feeds.push_back(container::video::cameraFeedTelemetry(feed));
+      if (feed.frame) cameras.acknowledge(index, feed.frame->serial);
+    }
+    const nlohmann::json row{{"elapsedMs", std::chrono::duration<double, std::milli>(now - start).count()},
+                             {"feeds", std::move(feeds)}};
+    output << row.dump() << '\n' << std::flush;
+    if (!output) throw std::runtime_error("Could not write camera telemetry.");
+  }
+  return EXIT_SUCCESS;
+}
+
 static int runApplication(int argc, char** argv) {
   try {
     for (int i = 1; i < argc; ++i) {
@@ -1914,6 +1958,7 @@ static int runApplication(int argc, char** argv) {
       std::println("{}", capabilities.dump());
       return EXIT_SUCCESS;
     }
+    if (argc > 1 && std::string_view(argv[1]) == "--probe-live-cameras") return runLiveCameraProbe(argc, argv);
     if (argc > 1 && std::string_view(argv[1]) == "--export-video") {
       if (argc != 3 || !argv[2] || !*argv[2])
         throw std::invalid_argument("--export-video requires one JSON video export job path");
@@ -1941,6 +1986,8 @@ static int runApplication(int argc, char** argv) {
     std::filesystem::path displayGradeOutput;
     std::filesystem::path skyPresetOutput;
     applyCommandLine(config, argc, argv, displayGradeOutput, skyPresetOutput);
+    if (config.liveCameras && !config.enableGui)
+      throw std::invalid_argument("Use --probe-live-cameras to monitor cameras without the editor UI.");
     if (!config.a2uiReplayPath.empty() && !config.enableGui)
       throw std::invalid_argument("--a2ui-replay requires the editor UI");
     if (!skyPresetOutput.empty()) {
