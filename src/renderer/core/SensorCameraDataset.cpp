@@ -14,6 +14,7 @@
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace container::renderer {
@@ -147,7 +148,8 @@ template <class Label>
 EncodedSensorCameraFrame encodeFrame(
     std::span<const float> rgba, std::span<const SceneDataCapturePixel> surfaces,
     std::span<const Label> objectLabels, const robotics::SensorCameraSettings& settings,
-    const robotics::SensorCameraFrame& frame, bool includeNormals) {
+    const robotics::SensorCameraFrame& frame, bool includeNormals,
+    std::span<const glm::dmat4> movingBimWorldDeltas = {}) {
   constexpr bool gltf = std::is_same_v<Label, GltfSensorObjectLabel>;
   constexpr const char* classChannel = gltf ? "ClassID" : "SemanticID";
   robotics::validateSensorCameraSettings(settings);
@@ -321,6 +323,10 @@ EncodedSensorCameraFrame encodeFrame(
       constexpr const char* normalEncoding = "FLOAT shading normal component";
       metadata["channels"].update({{"N.X", normalEncoding}, {"N.Y", normalEncoding}, {"N.Z", normalEncoding}});
     }
+  } else if (!movingBimWorldDeltas.empty()) {
+    auto deltas = Json::array();
+    for (const auto& delta : movingBimWorldDeltas) deltas.push_back(matrix(delta));
+    metadata["bimMovingWorldDeltas"] = std::move(deltas);
   }
   if (groundTruthEnabled) {
     metadata["channels"]["GroundTruthZ"] = "axial metres FLOAT before observation noise; zero invalid/background";
@@ -346,8 +352,9 @@ void EncodedSensorCameraFrame::FreeExr::operator()(unsigned char* bytes) const n
 EncodedSensorCameraFrame encodeSensorCameraFrame(
     std::span<const float> rgba, std::span<const SceneDataCapturePixel> surfaces,
     std::span<const robotics::BimSensorLabel> objectLabels,
-    const robotics::SensorCameraSettings& settings, const robotics::SensorCameraFrame& frame) {
-  return encodeFrame(rgba, surfaces, objectLabels, settings, frame, false);
+    const robotics::SensorCameraSettings& settings, const robotics::SensorCameraFrame& frame,
+    std::span<const glm::dmat4> movingBimWorldDeltas) {
+  return encodeFrame(rgba, surfaces, objectLabels, settings, frame, false, movingBimWorldDeltas);
 }
 
 EncodedSensorCameraFrame encodeGltfSensorCameraFrame(

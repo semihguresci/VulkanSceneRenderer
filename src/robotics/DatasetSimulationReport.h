@@ -1,11 +1,14 @@
 #pragma once
 
+#include "Container/robotics/BimMovingGeometry.h"
+
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <iosfwd>
+#include <optional>
 #include <string>
 
 namespace container::robotics {
@@ -22,6 +25,7 @@ struct DatasetSimulationReport {
   nlohmann::json sceneSource;
   nlohmann::json imuCalibration;
   nlohmann::json lidarCalibration;
+  std::optional<BimMovingGeometryReplay> movingBim;
 };
 
 using DatasetReportObserver = std::function<void(DatasetReportStream, const nlohmann::json&)>;
@@ -34,9 +38,9 @@ DatasetSimulationReport scanDatasetSimulationReport(const std::filesystem::path&
 DatasetSimulationReport scanDatasetSimulationReport(std::istream& input,
                                                      const DatasetReportObserver& observe);
 
-// Camera playback accepts the minimal version-1 report and discards non-base
-// streams. The returned frequency is available after the last callback.
-uint32_t scanSimulationBaseHistory(std::istream& input,
-                                   const std::function<void(const nlohmann::json&)>& observe);
+// Camera playback accepts the minimal version-1 report and discards sensor
+// streams. The clock and optional moving geometry are validated before return.
+DatasetSimulationReport scanSimulationBaseHistory(
+    std::istream& input, const std::function<void(const nlohmann::json&)>& observe);
 
 } // namespace container::robotics

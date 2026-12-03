@@ -8,6 +8,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -178,6 +179,67 @@ void BimCollisionWorld::setDoorOpen(std::string_view entityId, bool open) {
     }
   }
   door.open = open;
+}
+
+std::vector<glm::dmat4> BimCollisionWorld::setDoorHingePoses(std::span<const BimDoorHingePose> poses) {
+  struct BodyUpdate {
+    physics::PhysicsBodyId body;
+    physics::PhysicsBodyPose before;
+    physics::PhysicsBodyPose after;
+  };
+  std::set<std::string_view> requestedDoors;
+  std::vector<BodyUpdate> updates;
+  std::vector<glm::dmat4> transforms;
+  transforms.reserve(poses.size());
+  for (const auto& pose : poses) {
+    const auto found = doors_.find(pose.entityId);
+    if (found == doors_.end())
+      throw std::invalid_argument("No supported authored hinged-door collider for entity " + std::string(pose.entityId));
+    if (found->second.open)
+      throw std::invalid_argument("Cannot pose a removed BIM door: " + std::string(pose.entityId));
+    if (!requestedDoors.insert(pose.entityId).second || !std::isfinite(pose.yawRadians) ||
+        !std::isfinite(pose.hingeMeters.x) || !std::isfinite(pose.hingeMeters.y) ||
+        !std::isfinite(pose.hingeMeters.z))
+      throw std::invalid_argument("BIM door poses require unique doors and finite hinge coordinates and angles");
+    const auto rotation = glm::angleAxis(pose.yawRadians, glm::dvec3(0, 0, 1));
+    auto delta = glm::mat4_cast(rotation);
+    delta[3] = glm::dvec4(pose.hingeMeters - rotation * pose.hingeMeters, 1);
+    transforms.push_back(delta);
+    for (const auto row : found->second.rows) {
+      const auto body = rowBodies_[row];
+      const auto before = world_.pose(body);
+      if (!before) throw std::runtime_error("Missing installed collider for BIM door " + std::string(pose.entityId));
+      const auto origin = geometry_.colliders[row].originMeters;
+      updates.push_back({body, *before, {glm::dvec3(delta * glm::dvec4(origin, 1)), glm::quat(rotation)}});
+    }
+  }
+  size_t applied = 0;
+  try {
+    for (const auto& update : updates) {
+      if (!world_.setPose(update.body, update.after, false))
+        throw std::runtime_error("Could not move an installed BIM door collider");
+      ++applied;
+    }
+    if (!updates.empty()) {
+      for (const auto& [body, robot] : robots_) {
+        const auto pose = world_.pose(body);
+        if (!pose) continue;
+        const std::array ignored{body};
+        const auto contacts = world_.overlapCapsule(robot.halfHeight, robot.radius, *pose, ignored);
+        for (const auto& hit : contacts) {
+          if (hit.penetrationDepth <= 1e-6f || std::ranges::find(updates, hit.body, &BodyUpdate::body) == updates.end())
+            continue;
+          throw std::invalid_argument("BIM door " + std::string(colliderIdentity(hit.body).entityId) +
+                                      " would overlap the robot " + robot.entityId);
+        }
+      }
+    }
+  } catch (...) {
+    for (size_t index = 0; index < applied; ++index)
+      (void)world_.setPose(updates[index].body, updates[index].before, false);
+    throw;
+  }
+  return transforms;
 }
 
 void BimCollisionWorld::install(size_t index) {

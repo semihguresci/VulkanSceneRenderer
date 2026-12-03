@@ -292,6 +292,13 @@ void writeRoboticsDataset(const fs::path& cameraDirectory, const fs::path& simul
 
   if (!camera.contains("sceneSource")) invalid("camera dataset", "missing BIM source provenance");
   compareSceneSource(camera["sceneSource"], report.sceneSource);
+  const auto movingIds = camera.find("bimMovingEntityIds");
+  if (report.movingBim) {
+    if (movingIds == camera.end() || *movingIds != Json(report.movingBim->entityIds))
+      invalid("camera dataset", "moving BIM occurrence IDs must match the simulation report in order");
+  } else if (movingIds != camera.end()) {
+    invalid("camera dataset", "unexpected moving BIM occurrences for a static simulation report");
+  }
   copyInput(cameraDirectory / "labels.json", destination / "labels.json", maxLabelsBytes);
   const auto labelFingerprint = util::FingerprintFileContent(destination / "labels.json");
   auto chunks = writeChunks(destination, scratch.path, cameraDirectory, report, frameCount, options.ticksPerChunk);

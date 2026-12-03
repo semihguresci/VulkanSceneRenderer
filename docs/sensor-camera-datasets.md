@@ -411,14 +411,75 @@ and mount as above. Remove `worldFromBase` and replace `timing` with:
 ```
 
 This records 11 views at ticks 0, 6, …, 60, with timestamps 0, 0.1, …, 1 s.
-The example stops before the camera crosses the rendered door. Trajectory
-replay consumes committed base positions and yaw. The BIM geometry remains
-the imported snapshot. Door state changes and other physics motion in a
-simulation report are not replayed into the rendered scene.
+The example stops before the camera crosses the rendered door. Reports that
+contain only base motion replay against the imported BIM geometry. To replay
+a supported moving door, include the [committed door states](#replay-a-hinged-ifc-door)
+in the trajectory.
 
 The trajectory must be a version-1 `container.bim-robotics-simulation` report
 with contiguous history starting at tick zero, REP-103 coordinates and times
 matching `tick / ticksPerSecond`. The camera tick rate must match the report.
+
+## Replay a hinged IFC door
+
+Add `doorMotions` to a batch `BimRoboticsSim` scenario. Select a canonical
+IFC door occurrence from the BIM scene manifest. Specify its vertical hinge
+in world-space REP-103 metres and its yaw relative to the authored leaf
+in radians. Keyframes start at tick zero and have strictly increasing ticks.
+The simulator interpolates yaw linearly and holds the last keyframe.
+
+```json
+"doorMotions": [{
+  "entityId": "bim/5:rooms/guid/22:0000000000000000000044",
+  "hingeMeters": [0, -0.58, 1.2],
+  "keyframes": [
+    {"tick": 0, "yawRadians": 0},
+    {"tick": 6, "yawRadians": -0.7853981633974483},
+    {"tick": 12, "yawRadians": -1.5707963267948966}
+  ]
+}]
+```
+
+Use the `rooms` namespace for this leaf in
+`tests/fixtures/robotics/inspection-route-rooms.ifc`. If a different door
+should start open, give it a fixed open angle in `doorMotions`. The legacy
+`openDoorIds` setting removes colliders and cannot be combined with recorded
+hinge motion. Batch simulation supports up to eight doors with usable rigid
+leaf geometry and rejects motion that overlaps the robot at a committed tick.
+
+The report's optional `movingBim` descriptor uses schema
+`container.bim-moving-geometry` version 1. It lists stable occurrence IDs
+in the order used by each `history[tick].movingBim` array. Each pose has four
+columns of four numbers and transforms the authored REP-103 world geometry
+into its committed position at that tick. The report pins the namespace,
+ordered model fingerprints, unit scale, and tick clock.
+
+Use `--sensor-trajectory` with that report and the same BIM source revision.
+Deferred camera capture applies each committed delta before recording RGB,
+depth, and labels. Door labels retain their authored IDs through the swing.
+Moving captures publish the ordered IDs as `bimMovingEntityIds` in
+`dataset.json` and the deltas as `bimMovingWorldDeltas` in each frame's
+metadata. The editor restores the authored placements after capture.
+
+Camera and LiDAR use independent sampling rates on the same committed clock.
+Compare their observations at equal integer ticks. For example, at 12 Hz a
+4 Hz camera and a 6 Hz LiDAR share ticks 0, 6, and 12 in a 12-tick run.
+Intermediate ticks retain their individual samples. The dataset recorder
+preserves absent samples as null. [Record synchronized BIM datasets](bim-robotics-datasets.md)
+
+The Windows native replay derives a test copy of the two-room fixture with
+the physical geometry intact and the virtual room-volume meshes omitted.
+It compares closed, mid-swing and open depths and labels against an independent
+ray check. It also verifies the combined dataset and legacy static playback.
+
+```powershell
+cmake --build out/build/windows-release --config Release --target BimRoboticsSim VulkanSceneRenderer BimRoboticsDataset
+$bin = 'out/build/windows-release'
+$env:CONTAINER_RUN_GPU_SENSOR_CAMERA = '1'
+python -B tests/validation/bim_moving_door_windows_runtime_regression.py `
+    --renderer "$bin/VulkanSceneRenderer.exe" --sim "$bin/BimRoboticsSim.exe" `
+    --dataset "$bin/BimRoboticsDataset.exe" --output out/moving-door-proof
+```
 A supplied trajectory and `worldFromBase` are mutually exclusive.
 
 `framesPerSecondMilliHz: 10000` means 10 Hz. The first capture occurs at

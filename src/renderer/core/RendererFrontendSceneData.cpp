@@ -9,9 +9,11 @@
 #include "Container/renderer/core/RendererBuildMetadata.h"
 #include "Container/renderer/core/SceneDataCapture.h"
 #include "Container/renderer/core/SensorCameraDataset.h"
+#include "Container/renderer/lighting/DdgiManager.h"
 #include "Container/renderer/scene/SceneController.h"
 #include "Container/robotics/BimSceneSourceManifest.h"
 #include "Container/robotics/GltfSensorLabels.h"
+#include "Container/robotics/RoboticsScene.h"
 #include "Container/renderer/deferred/DeferredRasterResourceBridge.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
 #include "Container/renderer/temporal/TemporalManager.h"
@@ -220,6 +222,9 @@ void RendererFrontend::prepareSceneDataCapture(FrameRecordParams& frame,
     throw std::runtime_error("Camera dataset resolution changed during capture");
   if (bimSensor && (!subs_.bimManager || subs_.bimManager->metadataRevision() != sensorCameraCapture_.bimRevision))
     throw std::runtime_error("The BIM model changed during sensor camera capture");
+  if (bimSensor && svc_.config.sensorCameraPlayback->movingBim &&
+      subs_.bimManager->transformRevision() != sensorCameraCapture_.bimTransformRevision)
+    throw std::runtime_error("The BIM placement changed before the scheduled sensor frame was recorded");
   if (gltfSensor && (sceneGraph_.identity() != sensorCameraCapture_.gltfGraphIdentity ||
       sceneGraph_.revision() != sensorCameraCapture_.gltfGraphRevision ||
       subs_.sceneController->objectDataRevision() != sensorCameraCapture_.gltfObjectRevision))
@@ -441,6 +446,8 @@ void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& dir
     throw std::logic_error("Sensor camera playback is unavailable or has already started");
   std::string labelManifest;
   if (const auto& gltfLabels = svc_.config.sensorGltfLabels) {
+    if (svc_.config.sensorCameraPlayback->movingBim)
+      throw std::invalid_argument("Moving BIM sensor replay requires an IFC model");
     prepareGltfSensorScene();
     const auto& scene = *subs_.sceneManager;
     const auto& controller = *subs_.sceneController;
@@ -503,6 +510,8 @@ void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& dir
     capture.metersPerRendererUnit = *labels->metersPerRendererUnit;
     capture.sceneSource = *labels->sceneSource;
     capture.bimRevision = bim->metadataRevision();
+    if (svc_.config.sensorCameraPlayback->movingBim)
+      bindSensorMovingBim(*bim, *labels);
     labelManifest = robotics::serializeBimSensorLabelManifest(*labels);
   }
   if (const auto& appearance = svc_.config.sensorCameraPlayback->settings.appearance)
@@ -518,12 +527,119 @@ void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& dir
       container::util::AtomicFilePublication::CreateNew);
 }
 
+void RendererFrontend::bindSensorMovingBim(const BimManager& bim, const robotics::BimSensorLabelMap& labels) {
+  const auto& moving = *svc_.config.sensorCameraPlayback->movingBim;
+  auto& capture = sensorCameraCapture_;
+  if (labels.sourceNamespace != moving.sourceNamespace)
+    throw std::invalid_argument("The active BIM namespace differs from the moving sensor recording");
+  const auto actualScale = capture.sceneSource.metersPerUnscaledRendererUnit;
+  const auto expectedScale = moving.sceneSource.metersPerUnscaledRendererUnit;
+  if (capture.sceneSource.layers != moving.sceneSource.layers ||
+      std::abs(actualScale - expectedScale) > 1e-6 * std::max(actualScale, expectedScale))
+    throw std::invalid_argument("The active BIM source fingerprints or physical scale differ from the moving sensor recording");
+
+  std::map<std::string_view, size_t, std::less<>> requested;
+  for (size_t entity = 0; entity < moving.entityIds.size(); ++entity) {
+    if (!requested.emplace(moving.entityIds[entity], entity).second)
+      throw std::invalid_argument("Duplicate entity in moving BIM sensor recording: " + moving.entityIds[entity]);
+  }
+  std::map<uint32_t, size_t> byInstance;
+  std::vector<bool> matched(moving.entityIds.size());
+  for (const auto& instance : labels.instances) {
+    const auto found = requested.find(instance.entityId);
+    if (found == requested.end()) continue;
+    const auto entity = found->second;
+    const auto type = std::ranges::find(labels.classes, instance.semanticId, &robotics::BimSensorClass::semanticId);
+    if (!instance.instanceId || matched[entity] || !byInstance.emplace(instance.instanceId, entity).second ||
+        type == labels.classes.end() || (type->ifcClass != "IFCDOOR" && type->ifcClass != "IFCDOORSTANDARDCASE"))
+      throw std::invalid_argument("Moving BIM sensor replay requires an unambiguous IFC door label: " + instance.entityId);
+    matched[entity] = true;
+  }
+
+  capture.movingBimAuthored.resize(moving.entityIds.size());
+  std::vector<bool> hasOpaqueMesh(moving.entityIds.size());
+  std::vector<uint32_t> products(moving.entityIds.size());
+  std::map<uint32_t, size_t> productOwners;
+  for (uint32_t object = 0; object < capture.labels.size(); ++object) {
+    const auto found = byInstance.find(capture.labels[object].instanceId);
+    if (found == byInstance.end()) continue;
+    const auto entity = found->second;
+    const auto metadata = bim.metadataForObject(object);
+    if (!metadata || !metadata->productIdentityId || metadata->geometryKind != BimGeometryKind::Mesh ||
+        (products[entity] && products[entity] != metadata->productIdentityId))
+      throw std::invalid_argument("Mixed or ambiguous geometry for moving IFC door: " + moving.entityIds[entity]);
+    products[entity] = metadata->productIdentityId;
+    const auto [owner, inserted] = productOwners.try_emplace(metadata->productIdentityId, entity);
+    if (!inserted && owner->second != entity)
+      throw std::invalid_argument("Conflicting occurrence labels for moving IFC door: " + moving.entityIds[entity]);
+    if (!metadata->transparent) hasOpaqueMesh[entity] = true;
+    capture.movingBimAuthored[entity].push_back({object, bim.objectData()[object].model});
+  }
+  for (size_t entity = 0; entity < moving.entityIds.size(); ++entity) {
+    if (!matched[entity] || !hasOpaqueMesh[entity])
+      throw std::invalid_argument("Moving IFC door has no drawable opaque camera evidence: " + moving.entityIds[entity]);
+  }
+  capture.bimTransformRevision = bim.transformRevision();
+}
+
+void RendererFrontend::applySensorMovingBim(uint64_t tick) {
+  auto& capture = sensorCameraCapture_;
+  const auto& moving = *svc_.config.sensorCameraPlayback->movingBim;
+  auto* bim = subs_.bimManager.get();
+  if (!bim || bim->metadataRevision() != capture.bimRevision ||
+      bim->transformRevision() != capture.bimTransformRevision)
+    throw std::runtime_error("The BIM model or its placement changed during moving sensor replay");
+  const auto& poses = moving.tickDeltas.at(tick);
+  if (poses.size() != capture.movingBimAuthored.size())
+    throw std::logic_error("Moving BIM sensor replay has no complete state for the requested tick");
+
+  const auto worldFromRenderer = robotics::rendererToRosTransform(capture.metersPerRendererUnit);
+  const auto rendererFromWorld = glm::inverse(worldFromRenderer);
+  std::vector<container::gpu::ObjectTransformUpdate> updates;
+  for (size_t entity = 0; entity < poses.size(); ++entity) {
+    const auto delta = rendererFromWorld * poses[entity] * worldFromRenderer;
+    for (const auto& authored : capture.movingBimAuthored[entity]) {
+      const auto model = delta * glm::dmat4(authored.model);
+      if (!fitsRendererTransform(model))
+        throw std::invalid_argument("Moving IFC door transform exceeds renderer range: " + moving.entityIds[entity]);
+      const glm::mat4 converted(model);
+      if (converted != bim->objectData()[authored.objectIndex].model)
+        updates.push_back({authored.objectIndex, converted});
+    }
+  }
+  if (updates.empty()) return;
+  if (subs_.ddgiManager) subs_.ddgiManager->synchronizeAsync();
+  if (bim->setObjectTransforms(updates)) {
+    capture.movingBimChanged = true;
+    capture.bimTransformRevision = bim->transformRevision();
+    syncSceneProviders();
+  }
+}
+
+void RendererFrontend::restoreSensorCameraModel() {
+  auto& capture = sensorCameraCapture_;
+  auto* bim = subs_.bimManager.get();
+  if (capture.movingBimChanged && bim && bim->metadataRevision() == capture.bimRevision) {
+    std::vector<container::gpu::ObjectTransformUpdate> updates;
+    for (const auto& authored : capture.movingBimAuthored)
+      updates.insert(updates.end(), authored.begin(), authored.end());
+    // This restores CPU scene rows. Submitted frames retain their own object
+    // buffers, so recovery does not wait on a fence reset by a failed submit.
+    if (subs_.ddgiManager) subs_.ddgiManager->synchronizeAsync();
+    if (bim->setObjectTransforms(updates)) syncSceneProviders();
+  }
+  capture.movingBimChanged = false;
+  capture.movingBimAuthored.clear();
+}
+
 void RendererFrontend::requestSensorCameraFrame(
     const container::robotics::SensorCameraFrame& frame) {
   auto& capture = sensorCameraCapture_;
   if (capture.directory.empty() || capture.requested || screenshot_.pending)
     throw std::logic_error("Sensor capture has no session or already has a pending frame");
 
+  if (svc_.config.sensorCameraPlayback->movingBim)
+    applySensorMovingBim(frame.tick);
   capture.camera = calibratedRenderCamera(svc_.config.sensorCameraPlayback->settings,
       rendererFromSensorFrame(frame, capture.metersPerRendererUnit), capture.metersPerRendererUnit);
   capture.requested = frame;
@@ -754,9 +870,13 @@ void RendererFrontend::retireSensorCameraFrame(uint32_t frameSlot) {
       throw std::runtime_error("Failed to read the retired sensor camera frame");
     return pixels;
   };
-  const auto& settings = svc_.config.sensorCameraPlayback->settings;
+  const auto& playback = *svc_.config.sensorCameraPlayback;
+  const auto& settings = playback.settings;
   const size_t pixels = size_t(settings.width) * settings.height;
   const auto& frame = *capture.inFlight[frameSlot];
+  const auto movingDeltas = playback.movingBim
+      ? std::span<const glm::dmat4>(playback.movingBim->tickDeltas.at(frame.tick))
+      : std::span<const glm::dmat4>{};
   const auto timeNow = [&] {
     return capture.benchmark ? BenchmarkClock::now() : BenchmarkClock::time_point{};
   };
@@ -768,7 +888,7 @@ void RendererFrontend::retireSensorCameraFrame(uint32_t frameSlot) {
   const auto encoded = svc_.config.sensorGltfLabels
       ? encodeGltfSensorCameraFrame({rgb, pixels * 4}, {depthLabels, pixels}, capture.gltfLabels,
                                    settings, frame, svc_.config.sensorIncludeNormals)
-      : encodeSensorCameraFrame({rgb, pixels * 4}, {depthLabels, pixels}, capture.labels, settings, frame);
+      : encodeSensorCameraFrame({rgb, pixels * 4}, {depthLabels, pixels}, capture.labels, settings, frame, movingDeltas);
   const auto writeStart = timeNow();
   const auto stem = std::format("frame-{:08}", frame.sampleIndex);
   const auto publish = container::util::AtomicFilePublication::CreateNew;
@@ -818,6 +938,7 @@ void RendererFrontend::finishSensorCameraCapture() {
     retireSensorCameraFrame(slot);
   if (capture.requested || capture.completed != svc_.config.sensorCameraPlayback->frames.size())
     throw std::runtime_error("Sensor camera dataset stopped before capturing every scheduled frame");
+  restoreSensorCameraModel();
   const auto& simulationReportSha256 = svc_.config.sensorCameraPlayback->simulationReportSha256;
   const auto& gltfLabels = svc_.config.sensorGltfLabels;
   nlohmann::json manifest{
@@ -847,6 +968,8 @@ void RendererFrontend::finishSensorCameraCapture() {
   }
   if (svc_.swapChainManager.offscreen())
     manifest["captureTarget"] = "offscreen";
+  if (const auto& moving = svc_.config.sensorCameraPlayback->movingBim)
+    manifest["bimMovingEntityIds"] = moving->entityIds;
   if (const auto& appearance = svc_.config.sensorCameraPlayback->settings.appearance) {
     manifest["appearance"] = {{"algorithm", "splitmix64-v1"}, {"seed", appearance->seed},
         {"lightingVariation", appearance->lightingVariation}, {"materialVariation", appearance->materialVariation},

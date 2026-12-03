@@ -1,5 +1,6 @@
 #include "DatasetSimulationReport.h"
 
+#include "Container/robotics/SensorCamera.h"
 #include "Container/robotics/SensorSchedule.h"
 
 #include <algorithm>
@@ -127,6 +128,74 @@ void vector(const Json& value, size_t count, std::string_view context) {
   if (!value.is_array() || value.size() != count)
     invalid(context, "has the wrong number of components");
   for (const auto& component : value) number(component, context);
+}
+
+glm::dmat4 movingDoorDelta(const Json& value, std::string_view context) {
+  if (!value.is_array() || value.size() != 4)
+    invalid(context, "requires a rigid 4-column matrix");
+  glm::dmat4 result(1.0);
+  for (glm::length_t col = 0; col < 4; ++col) {
+    const auto& column = value[static_cast<size_t>(col)];
+    vector(column, 4, context);
+    for (glm::length_t row = 0; row < 4; ++row)
+      result[col][row] = number(column[static_cast<size_t>(row)], context);
+  }
+  try {
+    validateSensorCameraFrame({.worldFromCamera = result});
+  } catch (const std::invalid_argument&) {
+    invalid(context, "requires a finite rigid world delta with a proper rotation");
+  }
+  constexpr double tolerance = 1e-6;
+  if (std::abs(result[2].x) > tolerance || std::abs(result[2].y) > tolerance ||
+      std::abs(result[2].z - 1) > tolerance || std::abs(result[3].z) > tolerance)
+    invalid(context, "contains unsupported articulation for a vertical hinged door");
+  return result;
+}
+
+BimSceneSource movingSceneSource(const Json& value) {
+  constexpr std::string_view context = "movingBim sceneSource";
+  const auto& layers = required(value, "layers", context);
+  if (!layers.is_array() || layers.empty() || layers.size() > 1024)
+    invalid(context, "requires 1..1024 ordered source fingerprints");
+  BimSceneSource source;
+  source.metersPerUnscaledRendererUnit =
+      number(required(value, "metersPerUnscaledRendererUnit", context), context);
+  if (source.metersPerUnscaledRendererUnit <= 0.0) invalid(context, "requires a positive metric source scale");
+  source.layers.reserve(layers.size());
+  for (const auto& layer : layers) {
+    const auto& digest = nonemptyString(required(layer, "sha256", context), context);
+    const auto byteSize = natural(required(layer, "byteSize", context), context);
+    if (!byteSize || digest.size() != 64 || !std::ranges::all_of(digest, [](char ch) {
+          return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+        }))
+      invalid(context, "requires valid lowercase SHA-256 fingerprints of nonempty source layers");
+    source.layers.push_back({digest, byteSize});
+  }
+  return source;
+}
+
+std::vector<std::string> movingEntities(const Json& descriptor) {
+  constexpr std::string_view context = "movingBim";
+  if (nonemptyString(required(descriptor, "schema", context), context) != kBimMovingGeometrySchema ||
+      natural(required(descriptor, "version", context), context, 1) != 1 ||
+      nonemptyString(required(descriptor, "coordinateConvention", context), context) != "ROS REP-103" ||
+      nonemptyString(required(descriptor, "transformConvention", context), context) != kBimMovingGeometryTransformConvention)
+    invalid(context, "has an unsupported schema, version, or transform convention");
+  const auto& occurrences = required(descriptor, "occurrences", context);
+  if (!occurrences.is_array() || occurrences.empty() || occurrences.size() > kBimMovingGeometryMaxOccurrences)
+    invalid(context, "requires 1..8 moving door occurrences");
+  std::set<std::string_view> unique;
+  std::vector<std::string> entities;
+  entities.reserve(occurrences.size());
+  for (const auto& occurrence : occurrences) {
+    const auto& id = nonemptyString(required(occurrence, "entityId", context), context);
+    if (id.size() > 2048 || id.find('\0') != std::string::npos || !unique.insert(id).second)
+      invalid(context, "requires unique, valid occurrence IDs");
+    if (nonemptyString(required(occurrence, "kind", context), context) != "hinged-door")
+      invalid(context, "contains an unsupported articulation kind");
+    entities.push_back(id);
+  }
+  return entities;
 }
 
 void drivePose(const Json& value, std::string_view context) {
@@ -318,6 +387,7 @@ public:
     if (frequency == 0) invalid("ticksPerSecond", "must be positive");
     result_.ticksPerSecond = static_cast<uint32_t>(frequency);
     if (result_.tickCount == 0) invalid("history", "must contain the initial base tick");
+    finishMovingBim();
     if (baseHistoryOnly_) return std::move(result_);
     result_.sourceNamespace = nonemptyString(required(root_, "sourceNamespace", "root"), "sourceNamespace");
     result_.robotId = nonemptyString(required(root_, "robotId", "root"), "robotId");
@@ -332,6 +402,34 @@ public:
   }
 
 private:
+  void finishMovingBim() {
+    if (!rootKeys_.contains("movingBim")) {
+      if (!movingTicks_.empty())
+        invalid("movingBim", "moving poses require a versioned root descriptor");
+      return;
+    }
+    const auto entities = movingEntities(movingDescriptor_);
+    if (movingTicks_.size() != result_.tickCount ||
+        !std::ranges::all_of(movingTicks_, [&](const auto& row) { return row.size() == entities.size(); }))
+      invalid("history.movingBim", "requires one ordered pose per occurrence at every committed tick");
+    const auto& sourceNamespace = nonemptyString(required(root_, "sourceNamespace", "movingBim"), "sourceNamespace");
+    if (sourceNamespace.size() > 2048 || sourceNamespace.find('\0') != std::string::npos)
+      invalid("movingBim", "requires a valid source namespace");
+    result_.movingBim = BimMovingGeometryReplay{sourceNamespace, movingSceneSource(result_.sceneSource),
+                                               entities, std::move(movingTicks_)};
+  }
+
+  void observeMovingBim(std::string_view context) {
+    const auto moving = row_.find("movingBim");
+    if (moving == row_.end()) return;
+    const auto key = field(context, "movingBim");
+    if (!moving->is_array() || moving->empty() || moving->size() > kBimMovingGeometryMaxOccurrences)
+      invalid(key, "requires 1..8 ordered door poses");
+    auto& tick = movingTicks_.emplace_back();
+    tick.reserve(moving->size());
+    for (const auto& pose : *moving) tick.push_back(movingDoorDelta(pose, key));
+  }
+
   static std::string_view rowName(DatasetReportStream stream) {
     switch (stream) {
     case Base: return "history";
@@ -356,11 +454,12 @@ private:
 
   Frame rootValue(std::string key, Json value) {
     if (baseHistoryOnly_ && key != "history" && key != "schema" && key != "version" &&
-        key != "coordinateConvention" && key != "ticksPerSecond")
+        key != "coordinateConvention" && key != "ticksPerSecond" && key != "sourceNamespace" &&
+        key != "sceneSource" && key != "movingBim")
       return {};
     if (key != "history" && key != "driveSensors" && key != "lidar" && key != "sceneSource" &&
         key != "schema" && key != "version" && key != "coordinateConvention" &&
-        key != "sourceNamespace" && key != "robotId" && key != "ticksPerSecond")
+        key != "sourceNamespace" && key != "robotId" && key != "ticksPerSecond" && key != "movingBim")
       return {};
     if (!rootKeys_.insert(key).second) invalid(key, "duplicate root key");
     if (key == "history") {
@@ -374,11 +473,18 @@ private:
       calibration = std::move(value);
       return {Role::Sensor, true, &calibration, stream, &metadataBudget_};
     }
+    if (key == "movingBim") {
+      if (!value.is_object()) invalid(key, "must be an object");
+      movingDescriptor_ = std::move(value);
+      return {Role::Value, true, &movingDescriptor_, Base, &metadataBudget_};
+    }
     if (key == "sceneSource") {
+      if (baseHistoryOnly_ && !value.is_object()) return {};
       if (!value.is_object()) invalid(key, "must be an object");
       result_.sceneSource = std::move(value);
       return {Role::Value, true, &result_.sceneSource, Base, &metadataBudget_};
     }
+    if (baseHistoryOnly_ && key == "sourceNamespace" && !value.is_string()) return {};
     if (value.is_structured()) invalid(key, "must be a scalar");
     Frame root{Role::Value, true, &root_, Base, &metadataBudget_};
     return insert(root, std::move(key), std::move(value));
@@ -408,7 +514,7 @@ private:
       return {Role::Observation, true, &row_, stream, &rowBudget_};
     }
     case Role::Observation:
-      if (baseHistoryOnly_ && key != "tick" && key != "seconds" && key != "base") return {};
+      if (baseHistoryOnly_ && key != "tick" && key != "seconds" && key != "base" && key != "movingBim") return {};
       return insert(parent, std::move(key), std::move(value));
     case Role::Value: return insert(parent, std::move(key), std::move(value));
     case Role::Skip: return {};
@@ -447,6 +553,7 @@ private:
       invalid(field(context, "seconds"), "must be nonnegative");
     if (stream == Base) {
       if (tick != result_.tickCount) invalid(field(context, "tick"), "base ticks must be contiguous from zero");
+      observeMovingBim(context);
       if (baseHistoryOnly_)
         drivePose(required(row_, "base", context), field(context, "base"));
       else
@@ -545,6 +652,8 @@ private:
   std::set<std::string, std::less<>> rootKeys_;
   std::vector<Frame> frames_;
   Json row_;
+  Json movingDescriptor_;
+  std::vector<std::vector<glm::dmat4>> movingTicks_;
   DomBudget metadataBudget_{100'000, 4 * 1024 * 1024};
   DomBudget rowBudget_{};
   ScheduledRows imu_;
@@ -575,11 +684,11 @@ DatasetSimulationReport scanDatasetSimulationReport(std::istream& input,
   return scanReport(input, observe, false);
 }
 
-uint32_t scanSimulationBaseHistory(std::istream& input,
-                                   const std::function<void(const nlohmann::json&)>& observe) {
+DatasetSimulationReport scanSimulationBaseHistory(
+    std::istream& input, const std::function<void(const nlohmann::json&)>& observe) {
   return scanReport(input, [&](DatasetReportStream, const Json& row) {
     if (observe) observe(row);
-  }, true).ticksPerSecond;
+  }, true);
 }
 
 } // namespace container::robotics

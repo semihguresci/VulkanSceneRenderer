@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Container/robotics/BimMovingGeometry.h"
 #include "Container/robotics/SensorAppearance.h"
 #include "Container/robotics/SensorSchedule.h"
 
@@ -62,6 +63,7 @@ struct SensorCameraPlayback {
   std::vector<SensorCameraFrame> frames;
   // Exact trajectory file bytes used by loadSensorCameraPlayback, if supplied.
   std::optional<std::string> simulationReportSha256;
+  std::optional<BimMovingGeometryReplay> movingBim;
 };
 
 struct GltfSensorObjectPoses {

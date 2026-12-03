@@ -12,6 +12,7 @@
 #include <limits>
 #include <numbers>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -140,15 +141,6 @@ void requireSchema(const Json& value, std::string_view context, std::string_view
 Json parseJson(std::string_view input, std::string_view context, size_t limit) {
   if (input.size() > limit) invalid(context, "exceeds the JSON byte limit");
   try {
-    if (context == "trajectory") {
-      // Simulation reports may contain large sensor arrays. Parse the full
-      // JSON syntax, but only retain the top-level fields needed for playback.
-      return Json::parse(input, [](int depth, Json::parse_event_t event, const Json& value) {
-        return event != Json::parse_event_t::key || depth != 1 || value == "schema" ||
-               value == "version" || value == "coordinateConvention" || value == "ticksPerSecond" ||
-               value == "history";
-      });
-    }
     return Json::parse(input);
   } catch (const Json::exception& error) {
     invalid(context, error.what());
@@ -158,6 +150,7 @@ Json parseJson(std::string_view input, std::string_view context, size_t limit) {
 struct Trajectory {
   uint32_t ticksPerSecond{};
   std::vector<SensorCameraPose> bases;
+  std::optional<BimMovingGeometryReplay> movingBim;
 };
 
 SensorCameraPose readTrajectoryPose(const Json& sample, std::string_view context) {
@@ -178,28 +171,27 @@ void validateTrajectoryTimestamp(double stamp, size_t tick, uint32_t frequency) 
     invalid(field(trajectoryRow(tick), "seconds"), "does not match tick / ticksPerSecond");
 }
 
-Trajectory readTrajectory(std::string_view input) {
-  const auto json = parseJson(input, "trajectory", maxTrajectoryBytes);
-  requireSchema(json, "trajectory", "container.bim-robotics-simulation");
-  if (required(json, "trajectory", "coordinateConvention") != "ROS REP-103")
-    invalid("trajectory.coordinateConvention", "must be ROS REP-103");
-  const auto frequency = static_cast<uint32_t>(natural(required(json, "trajectory", "ticksPerSecond"),
-                                                       "trajectory.ticksPerSecond", 1'000'000));
-  if (frequency == 0) invalid("trajectory.ticksPerSecond", "must be positive");
-  const auto& history = required(json, "trajectory", "history");
-  if (!history.is_array() || history.empty() || history.size() > maxPlaybackTick + 1)
-    invalid("trajectory.history", "must contain 1..8192 committed ticks");
-
-  Trajectory result{.ticksPerSecond = frequency};
-  result.bases.reserve(history.size());
-  for (size_t tick = 0; tick < history.size(); ++tick) {
-    const auto context = trajectoryRow(tick);
-    const auto& sample = history[tick];
-    if (natural(required(sample, context, "tick"), field(context, "tick"), maxPlaybackTick) != tick)
-      invalid(field(context, "tick"), "must be contiguous from zero");
-    validateTrajectoryTimestamp(number(sample, context, "seconds"), tick, frequency);
-    result.bases.push_back(readTrajectoryPose(sample, context));
+Trajectory readTrajectory(std::istream& input) {
+  Trajectory result;
+  std::vector<double> stamps;
+  DatasetSimulationReport report;
+  try {
+    report = scanSimulationBaseHistory(input, [&](const Json& row) {
+      const auto context = trajectoryRow(result.bases.size());
+      stamps.push_back(number(row, context, "seconds"));
+      result.bases.push_back(readTrajectoryPose(row, context));
+    });
+  } catch (const std::invalid_argument& error) {
+    constexpr std::string_view prefix = "BIM simulation report ";
+    const std::string_view message(error.what());
+    if (message.starts_with(prefix))
+      throw std::invalid_argument("Sensor camera trajectory." + std::string(message.substr(prefix.size())));
+    throw;
   }
+  result.ticksPerSecond = report.ticksPerSecond;
+  result.movingBim = std::move(report.movingBim);
+  for (size_t tick = 0; tick < stamps.size(); ++tick)
+    validateTrajectoryTimestamp(stamps[tick], tick, result.ticksPerSecond);
   return result;
 }
 
@@ -436,8 +428,12 @@ SensorCameraPlayback makePlayback(const Json& spec, const Trajectory* trajectory
 SensorCameraPlayback parseSensorCameraPlayback(std::string_view specJson, std::optional<std::string_view> trajectoryJson) {
   const auto spec = readSpec(specJson);
   if (!trajectoryJson) return makePlayback(spec, nullptr);
-  const auto trajectory = readTrajectory(*trajectoryJson);
-  return makePlayback(spec, &trajectory);
+  if (trajectoryJson->size() > maxTrajectoryBytes) invalid("trajectory", "exceeds the JSON byte limit");
+  std::istringstream input{std::string(*trajectoryJson)};
+  auto trajectory = readTrajectory(input);
+  auto playback = makePlayback(spec, &trajectory);
+  playback.movingBim = std::move(trajectory.movingBim);
+  return playback;
 }
 
 SensorCameraPlayback loadSensorCameraPlayback(const std::filesystem::path& specPath,
@@ -445,23 +441,12 @@ SensorCameraPlayback loadSensorCameraPlayback(const std::filesystem::path& specP
   const auto spec = readSpec(readText(specPath, "spec", maxSpecBytes));
   if (!trajectoryPath) return makePlayback(spec, nullptr);
   Trajectory trajectory;
-  std::vector<double> stamps;
-  util::ContentFingerprint digest;
-  try {
-    digest = util::FingerprintFileWhileReading(*trajectoryPath, [&](std::istream& input) {
-      trajectory.ticksPerSecond = scanSimulationBaseHistory(input, [&](const Json& row) {
-        const auto context = trajectoryRow(trajectory.bases.size());
-        stamps.push_back(number(row, context, "seconds"));
-        trajectory.bases.push_back(readTrajectoryPose(row, context));
-      });
-    });
-  } catch (const std::invalid_argument& error) {
-    invalid("trajectory", error.what());
-  }
-  for (size_t tick = 0; tick < stamps.size(); ++tick)
-    validateTrajectoryTimestamp(stamps[tick], tick, trajectory.ticksPerSecond);
+  auto digest = util::FingerprintFileWhileReading(*trajectoryPath, [&](std::istream& input) {
+    trajectory = readTrajectory(input);
+  });
   auto playback = makePlayback(spec, &trajectory);
   playback.simulationReportSha256 = std::move(digest.digest);
+  playback.movingBim = std::move(trajectory.movingBim);
   return playback;
 }
 

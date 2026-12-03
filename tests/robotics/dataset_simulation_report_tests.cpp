@@ -101,6 +101,25 @@ Json report(bool sensors = true) {
   return result;
 }
 
+Json movingReport() {
+  auto result = report();
+  // The descriptor follows the histories in the serialized stream.
+  result["movingBim"] = {{"schema", "container.bim-moving-geometry"}, {"version", 1},
+      {"coordinateConvention", "ROS REP-103"}, {"transformConvention", "worldFromAuthoredWorld-column-major"},
+      {"occurrences", Json::array({{{"entityId", "door-west"}, {"kind", "hinged-door"}},
+                                    {{"entityId", "door-east"}, {"kind", "hinged-door"}}})}};
+  result["sceneSource"] = {{"layers", Json::array({{{"sha256", std::string(64, 'a')}, {"byteSize", 72}},
+                                                   {{"sha256", std::string(64, 'b')}, {"byteSize", 101}}})},
+                           {"metersPerUnscaledRendererUnit", 0.001}};
+  const auto closed = Json::array({{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}});
+  const auto open = Json::array({{0, 1, 0, 0}, {-1, 0, 0, 0}, {0, 0, 1, 0}, {1, -1, 0, 1}});
+  for (auto& sample : result["history"]) {
+    const int tick = sample["tick"].get<int>();
+    sample["movingBim"] = Json::array({tick < 2 ? closed : open, tick < 3 ? open : closed});
+  }
+  return result;
+}
+
 void expectInvalid(std::string_view contents, std::string_view diagnostic) {
   const TemporaryReport input(contents);
   try {
@@ -109,6 +128,67 @@ void expectInvalid(std::string_view contents, std::string_view diagnostic) {
   } catch (const std::invalid_argument& error) {
     EXPECT_NE(std::string_view(error.what()).find(diagnostic), std::string_view::npos) << error.what();
   }
+}
+
+TEST(DatasetSimulationReport, MovingGeometryRetainsOrderedOccurrencePosesAndExactClock) {
+  const auto authored = movingReport();
+  const auto contents = authored.dump();
+  const TemporaryReport file(contents);
+  const auto report = scanDatasetSimulationReport(file.path(), {});
+  ASSERT_TRUE(report.movingBim);
+  EXPECT_EQ(report.movingBim->entityIds, (std::vector<std::string>{"door-west", "door-east"}));
+  EXPECT_EQ(report.movingBim->sourceNamespace, report.sourceNamespace);
+  ASSERT_EQ(report.movingBim->sceneSource.layers.size(), 2u);
+  EXPECT_EQ(report.movingBim->sceneSource.layers[0].digest, std::string(64, 'a'));
+  EXPECT_EQ(report.movingBim->sceneSource.layers[1].byteSize, 101u);
+  EXPECT_DOUBLE_EQ(report.movingBim->sceneSource.metersPerUnscaledRendererUnit, .001);
+
+  constexpr auto spec = R"({"schema":"container.sensor-camera","version":1,
+      "intrinsics":{"width":11,"height":7,"fx":8,"fy":8,"cx":5.5,"cy":3.5,"nearMeters":0.1,"farMeters":10},
+      "timing":{"firstTick":1,"lastTick":4,"framesPerSecondMilliHz":6000}})";
+  const auto parsed = container::robotics::parseSensorCameraPlayback(spec, contents);
+  const TemporaryReport cameraSpec(spec);
+  const auto loaded = container::robotics::loadSensorCameraPlayback(cameraSpec.path(), file.path());
+  ASSERT_TRUE(parsed.movingBim);
+  ASSERT_TRUE(loaded.movingBim);
+  EXPECT_EQ(parsed.movingBim->tickDeltas, loaded.movingBim->tickDeltas);
+  EXPECT_EQ(report.movingBim->tickDeltas, loaded.movingBim->tickDeltas);
+  ASSERT_EQ(loaded.frames.size(), 2u);
+  EXPECT_EQ(loaded.frames[0].tick, 1u);
+  EXPECT_EQ(loaded.frames[1].tick, 3u);
+  ASSERT_EQ(loaded.movingBim->tickDeltas.size(), 5u);
+  EXPECT_EQ(loaded.movingBim->tickDeltas[1][0], glm::dmat4(1));
+  EXPECT_EQ(loaded.movingBim->tickDeltas[3][0][3], glm::dvec4(1, -1, 0, 1));
+  EXPECT_EQ(loaded.movingBim->tickDeltas[3][1], glm::dmat4(1));
+  ASSERT_TRUE(loaded.simulationReportSha256);
+  EXPECT_EQ(*loaded.simulationReportSha256, container::util::FingerprintFileContent(file.path()).digest);
+}
+
+TEST(DatasetSimulationReport, RejectsOrphanOrIncompleteDoorStateAndUnsupportedMotion) {
+  auto broken = movingReport();
+  broken.erase("movingBim");
+  expectInvalid(broken.dump(), "require a versioned root descriptor");
+  broken = movingReport();
+  broken["history"][1].erase("movingBim");
+  expectInvalid(broken.dump(), "every committed tick");
+  broken = movingReport();
+  broken["history"][1]["movingBim"].erase(0);
+  expectInvalid(broken.dump(), "one ordered pose per occurrence");
+  broken = movingReport();
+  broken["movingBim"]["occurrences"][1]["kind"] = "slider";
+  expectInvalid(broken.dump(), "unsupported articulation");
+  broken = movingReport();
+  broken["movingBim"]["occurrences"][1]["entityId"] = "door-west";
+  expectInvalid(broken.dump(), "unique");
+  broken = movingReport();
+  broken["history"][2]["movingBim"][0][0][0] = 2;
+  expectInvalid(broken.dump(), "rigid");
+  broken = movingReport();
+  broken["history"][2]["movingBim"][0][3][2] = 1;
+  expectInvalid(broken.dump(), "vertical hinged door");
+  broken = movingReport();
+  broken["sceneSource"]["layers"][0]["sha256"] = "not-a-fingerprint";
+  expectInvalid(broken.dump(), "SHA-256");
 }
 
 TEST(DatasetSimulationReport, StreamsCompleteObservationsInFileOrder) {

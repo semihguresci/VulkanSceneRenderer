@@ -5,6 +5,8 @@
 #include "Container/robotics/BimWalkability.h"
 #include "Container/robotics/LidarQuery.h"
 
+#include <glm/mat4x4.hpp>
+
 #include <map>
 #include <optional>
 #include <span>
@@ -17,6 +19,12 @@ namespace container::robotics {
 
 class DifferentialDriveSimulation;
 class DifferentialDriveFleetSimulation;
+
+struct BimDoorHingePose {
+  std::string_view entityId;
+  glm::dvec3 hingeMeters{};
+  double yawRadians{};
+};
 
 // Owns a Z-up, metre-based Jolt world built from a separate collider snapshot.
 // Query callbacks borrow this world and must not outlive it.
@@ -33,6 +41,11 @@ public:
   [[nodiscard]] bool isDoorOpen(std::string_view entityId) const;
   // Reject a close that would put a door collider inside any attached robot.
   void setDoorOpen(std::string_view entityId, bool open);
+  // Place authored door meshes at one prescribed tick. The result is the
+  // committed world-from-authored-world delta for each door, in input order.
+  // Keep the entire batch unchanged if a target is unsupported or the new
+  // geometry overlaps an attached robot.
+  [[nodiscard]] std::vector<glm::dmat4> setDoorHingePoses(std::span<const BimDoorHingePose> poses);
   [[nodiscard]] size_t activeColliderCount() const { return bodyRows_.size(); }
   [[nodiscard]] size_t cachedStaticMeshCount() const { return meshShapes_.size(); }
   [[nodiscard]] uint32_t robotCapacity() const noexcept { return robotCapacity_; }
