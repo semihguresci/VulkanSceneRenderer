@@ -551,10 +551,12 @@ void registerGaussianSplatPass(RenderGraphBuilder& graph) {
     const auto* pass = frame.services.gaussianSplatPass;
     return pass && pass->ready(frame) ? renderPassReady() : renderPassNotNeeded();
   });
+  // Capture diagnostics gather opacity with shadow-map generation disabled.
+  // Keep the atlas ordered when available without requiring a writer in every view.
   graph.setPassResourceAccess(RenderPassId::GaussianSplats,
                               {RenderResourceId::SceneDepth, RenderResourceId::OitStorage,
                                RenderResourceId::LightingData, RenderResourceId::EnvironmentMaps,
-                               RenderResourceId::ShadowData, RenderResourceId::ShadowAtlas}, {},
+                               RenderResourceId::ShadowData}, {RenderResourceId::ShadowAtlas},
                               {RenderResourceId::OitStorage});
 }
 

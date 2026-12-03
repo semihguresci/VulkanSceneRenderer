@@ -35,6 +35,7 @@ constexpr uint32_t kNeuralCaptureVersion = 7;
 constexpr uint32_t kRadianceFieldPlacementVersion = 8;
 constexpr uint32_t kGaussianTilesVersion = 9;
 constexpr uint32_t kCaptureExclusionRegionsVersion = 10;
+constexpr uint32_t kCaptureViewVersion = 11;
 constexpr size_t kMaxLegacyWorkspaceBytes = 2 * 1024 * 1024;
 constexpr size_t kMaxNeuralWorkspaceBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxNeuralMetadataBytes = 8 * 1024 * 1024;
@@ -563,6 +564,15 @@ void ValidateIfcFederationWorkspace(const IfcFederationWorkspace& workspace) {
       }
     }
   }
+  if (const auto& view = workspace.captureView) {
+    if (!workspace.site) Invalid("a saved capture view requires a site frame");
+    const auto& site = *workspace.site;
+    const auto layer = std::ranges::find(site.layers, view->layerKey, &SiteLayer::key);
+    if (layer == site.layers.end() || !layer->neuralCapture || !layer->neuralCapture->visible ||
+        std::ranges::find(layer->neuralCapture->cameras, view->cameraId, &SiteNeuralCaptureCamera::id) ==
+            layer->neuralCapture->cameras.end())
+      Invalid("a saved capture view requires a calibrated camera on a visible capture layer");
+  }
 }
 
 IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
@@ -574,12 +584,13 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
         !version.is_number_unsigned())
       Invalid("unsupported format or version");
     const auto edition = version.get<uint64_t>();
-    if (edition < kFederationVersion || edition > kCaptureExclusionRegionsVersion)
+    if (edition < kFederationVersion || edition > kCaptureViewVersion)
       Invalid("unsupported format or version");
     if (edition < kNeuralCaptureVersion && byteSize > kMaxLegacyWorkspaceBytes)
       Invalid("the workspace file exceeds the 2 MiB limit");
     const bool hasSiteReferences = edition >= kSiteVersion;
-    Fields(root, hasSiteReferences ? 6 : 5);
+    const bool hasCaptureView = edition >= kCaptureViewVersion;
+    Fields(root, hasCaptureView ? 7 : hasSiteReferences ? 6 : 5);
     const auto& sources = root.at("sources");
     if (!sources.is_array() || sources.size() > kMaxIfcFederationSources)
       Invalid("invalid source list or too many IFC sources");
@@ -593,6 +604,12 @@ IfcFederationWorkspace LoadIfcFederationWorkspace(const fs::path& path) {
       workspace.site = ReadSite(root.at("site"), file.parent_path(), edition);
     if (edition >= kSectionVersion && !workspace.site)
       Invalid("the workspace version requires a site frame");
+    if (hasCaptureView) {
+      const auto& view = root.at("captureView");
+      Fields(view, 2);
+      workspace.captureView = IfcFederationCaptureView{view.at("layerKey").get<std::string>(),
+                                                       view.at("cameraId").get<std::string>()};
+    }
     ValidateIfcFederationWorkspace(workspace);
     return workspace;
   } catch (const Json::exception&) {
@@ -631,7 +648,8 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
       [](const auto& layer) {
         return layer.neuralCapture && layer.neuralCapture->representation == NeuralCaptureRepresentation::GaussianTiles;
       });
-  const auto version = includeExclusionRegions ? kCaptureExclusionRegionsVersion : includeGaussianTiles ? kGaussianTilesVersion :
+  const auto version = workspace.captureView ? kCaptureViewVersion :
+      includeExclusionRegions ? kCaptureExclusionRegionsVersion : includeGaussianTiles ? kGaussianTilesVersion :
       includeRadiancePlacement ? kRadianceFieldPlacementVersion :
       includeNeuralCapture ? kNeuralCaptureVersion : includeGeology ? kGeologyVersion : includeMap ? kMapVersion :
       workspace.site && workspace.site->section ? kSectionVersion :
@@ -642,6 +660,8 @@ void SaveIfcFederationWorkspace(const fs::path& path, const IfcFederationWorkspa
                   {"selection", workspace.selection ? WriteSelection(*workspace.selection) : Json(nullptr)}};
   if (includeSiteReferences)
     root["site"] = workspace.site ? WriteSite(*workspace.site, file.parent_path(), version) : Json(nullptr);
+  if (const auto& view = workspace.captureView)
+    root["captureView"] = {{"layerKey", view->layerKey}, {"cameraId", view->cameraId}};
   const auto bytes = root.dump(includeNeuralCapture ? -1 : 2) + '\n';
   if (includeNeuralCapture && bytes.size() > kMaxNeuralWorkspaceBytes)
     Invalid("the workspace file exceeds the 16 MiB limit");

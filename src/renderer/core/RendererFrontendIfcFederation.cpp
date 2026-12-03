@@ -2424,6 +2424,49 @@ void RendererFrontend::processIfcFederationUi() {
     session.neuralCameraName.clear();
   };
 
+  const auto currentCaptureView = [&]() -> std::optional<util::IfcFederationCaptureView> {
+    if (!neuralCaptureCamera_) return std::nullopt;
+    return util::IfcFederationCaptureView{session.neuralCameraLayer, session.neuralCameraName};
+  };
+
+  const auto previewNeuralCamera = [&](const util::IfcFederationCaptureView& preview) {
+    if (!session.active.workspace.site) return false;
+    const auto& site = *session.active.workspace.site;
+    const auto layer = std::ranges::find(site.layers, preview.layerKey, &util::SiteLayer::key);
+    const auto loaded = session.active.neuralCaptures.find(preview.layerKey);
+    if (layer == site.layers.end() || !layer->neuralCapture || !layer->neuralCapture->visible ||
+        loaded == session.active.neuralCaptures.end() || !loaded->second.projectBounds ||
+        util::SiteNeuralCaptureHeightStatus(site.frame, *layer) != util::NeuralCaptureHeightStatus::Compatible)
+      return false;
+    const auto& cameras = layer->neuralCapture->cameras;
+    const auto camera = std::ranges::find(cameras, preview.cameraId, &util::SiteNeuralCaptureCamera::id);
+    if (camera == cameras.end()) return false;
+
+    auto cameraToProject = ProjectFromNeuralLocal(*layer, glm::make_mat4(camera->sourceFromCamera.data()));
+    if (const auto field = session.fields.bindings.find(layer->key); field != session.fields.bindings.end()) {
+      const auto pose = session.fields.graph.getNode(field->second.node)->worldTransform;
+      cameraToProject = ApplyRadiancePreviewPose(*layer, pose) * cameraToProject;
+    }
+    // Capture cameras use right/down/forward. Normalize after applying the survey scale.
+    glm::dmat4 rendererFromCamera(1);
+    rendererFromCamera[0] = glm::dvec4(glm::normalize(glm::dvec3(cameraToProject[0])), 0);
+    rendererFromCamera[1] = glm::dvec4(-glm::normalize(glm::dvec3(cameraToProject[1])), 0);
+    rendererFromCamera[2] = glm::dvec4(-glm::normalize(glm::dvec3(cameraToProject[2])), 0);
+    rendererFromCamera[3] = cameraToProject[3];
+    const robotics::SensorCameraSettings lens{.width = 1, .height = 1,
+        .fx = camera->fx / camera->width, .fy = camera->fy / camera->height,
+        .cx = camera->cx / camera->width, .cy = camera->cy / camera->height,
+        .nearMeters = 0.02, .farMeters = 10000.0};
+    auto calibrated = calibratedRenderCamera(lens, rendererFromCamera);
+    const bool changed = !neuralCaptureCamera_ || calibrated.view != neuralCaptureCamera_->view ||
+        calibrated.projection != neuralCaptureCamera_->projection;
+    neuralCaptureCamera_ = std::move(calibrated);
+    session.neuralCameraLayer = preview.layerKey;
+    session.neuralCameraName = preview.cameraId;
+    if (changed && subs_.temporalManager) subs_.temporalManager->reset("neural capture camera selected");
+    return true;
+  };
+
   bool handlingEarthworks = false;
   try {
     if (request && request->documentGeneration == session.generation && session.pending.valid() &&
@@ -2442,6 +2485,8 @@ void RendererFrontend::processIfcFederationUi() {
       } else {
         auto candidate = session.pending.get();
         const bool opening = session.preparing == Command::Open || ifcFederationWorkspaceKey().empty();
+        const auto captureView = opening
+            ? std::exchange(candidate.document.workspace.captureView, std::nullopt) : currentCaptureView();
         if (candidate.replaceGeometry && !opening)
           candidate.document.workspace.selection = CaptureSelection(session.active, subs_.bimManager.get(), selectedBimObjectIndex_);
         // A viewport click can arrive while an overlay is being rebuilt.
@@ -2501,7 +2546,7 @@ void RendererFrontend::processIfcFederationUi() {
         session.neuralExclusions = std::move(exclusions);
         session.siteSplatDraws = std::move(splatDraws);
         session.fields = std::move(fields);
-        if (opening || (fieldsChanged && neuralCaptureCamera_)) exitNeuralCamera();
+        if (opening) exitNeuralCamera();
         if ((splatDrawsChanged || fieldsChanged || exclusionsChanged) && subs_.temporalManager)
           subs_.temporalManager->reset("neural site capture compositing changed");
         if (opening && candidate.replaceGeometry && subs_.bimManager) resetCameraForActiveScene();
@@ -2543,6 +2588,17 @@ void RendererFrontend::processIfcFederationUi() {
         case Command::ExportSurveyDeviation:
           session.diagnostic = "Saved the survey deviation report."; break;
         default: session.diagnostic = "Updated IFC workspace."; break;
+        }
+        if (captureView) {
+          try {
+            if (!previewNeuralCamera(*captureView)) {
+              exitNeuralCamera();
+              session.diagnostic += " The capture camera is unavailable. Showing the editor camera.";
+            }
+          } catch (const std::exception& error) {
+            exitNeuralCamera();
+            session.diagnostic += std::string(" The capture camera is unavailable. ") + error.what();
+          }
         }
       }
     }
@@ -2609,35 +2665,8 @@ void RendererFrontend::processIfcFederationUi() {
         if (session.gaussianTileStream) session.gaussianTileStream->retryFailed(request->sourceKey);
         break;
       case Command::PreviewNeuralCamera: {
-        if (!session.active.workspace.site || !session.fields.bindings.contains(request->sourceKey))
-          throw std::runtime_error("Choose a visible radiance field with a verified height reference.");
-        const auto& site = *session.active.workspace.site;
-        const auto& layer = site.layers[SiteLayerPosition(site, request->sourceKey)];
-        const auto& capture = *layer.neuralCapture;
-        const auto camera = std::ranges::find(capture.cameras, request->name, &util::SiteNeuralCaptureCamera::id);
-        if (!capture.visible || camera == capture.cameras.end())
-          throw std::runtime_error("Choose a calibrated camera on a visible radiance field.");
-        const auto node = session.fields.bindings.at(layer.key).node;
-        const auto pose = session.fields.graph.getNode(node)->worldTransform;
-        const auto cameraToProject = ApplyRadiancePreviewPose(layer, pose) *
-            ProjectFromNeuralLocal(layer, glm::make_mat4(camera->sourceFromCamera.data()));
-        // The manifest camera uses right/down/forward. The viewport uses
-        // right/up/back and a unit basis regardless of the capture scale.
-        glm::dmat4 rendererFromCamera(1);
-        rendererFromCamera[0] = glm::dvec4(glm::normalize(glm::dvec3(cameraToProject[0])), 0);
-        rendererFromCamera[1] = glm::dvec4(-glm::normalize(glm::dvec3(cameraToProject[1])), 0);
-        rendererFromCamera[2] = glm::dvec4(-glm::normalize(glm::dvec3(cameraToProject[2])), 0);
-        rendererFromCamera[3] = cameraToProject[3];
-        // Express the lens in normalized image coordinates. The projection
-        // depends on these ratios, so viewport preview needs no sensor raster.
-        const robotics::SensorCameraSettings lens{.width = 1, .height = 1,
-            .fx = camera->fx / camera->width, .fy = camera->fy / camera->height,
-            .cx = camera->cx / camera->width, .cy = camera->cy / camera->height,
-            .nearMeters = 0.02, .farMeters = 10000.0};
-        neuralCaptureCamera_ = calibratedRenderCamera(lens, rendererFromCamera);
-        session.neuralCameraLayer = layer.key;
-        session.neuralCameraName = camera->id;
-        if (subs_.temporalManager) subs_.temporalManager->reset("neural capture camera selected");
+        if (!previewNeuralCamera({request->sourceKey, request->name}))
+          throw std::runtime_error("Choose a calibrated camera on a visible capture with a verified height reference.");
         break;
       }
       case Command::ExitNeuralCamera:
@@ -2654,9 +2683,11 @@ void RendererFrontend::processIfcFederationUi() {
       case Command::Save: {
         auto proposed = session.active.workspace;
         proposed.selection = CaptureSelection(session.active, subs_.bimManager.get(), selectedBimObjectIndex_);
+        proposed.captureView = currentCaptureView();
         auto path = request->path.empty() ? session.active.path :
             fs::absolute(util::pathFromUtf8(request->path)).lexically_normal();
         util::SaveIfcFederationWorkspace(path, proposed);
+        proposed.captureView.reset();
         session.active.workspace = std::move(proposed);
         session.active.path = std::move(path);
         ++session.generation;

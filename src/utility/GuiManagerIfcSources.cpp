@@ -2423,8 +2423,11 @@ void GuiManager::drawIfcNeuralCaptures(const util::SiteWorkspace& site) {
           }
           ImGui::TreePop();
         }
-        ImGui::BeginDisabled(!capture.visible);
-        if (!capture.cameras.empty() && ImGui::BeginCombo("Calibrated cameras",
+        ImGui::EndDisabled();
+      }
+      if (!capture.cameras.empty()) {
+        ImGui::BeginDisabled(busy || !renderable || !capture.visible);
+        if (ImGui::BeginCombo("Calibrated cameras",
             state.neuralCameraLayer == layer.key ? state.neuralCameraName.c_str() : "Select camera")) {
           for (const auto& camera : capture.cameras) {
             if (ImGui::Selectable(camera.id.c_str(),
@@ -2434,7 +2437,6 @@ void GuiManager::drawIfcNeuralCaptures(const util::SiteWorkspace& site) {
           }
           ImGui::EndCombo();
         }
-        ImGui::EndDisabled();
         ImGui::EndDisabled();
       }
       ImGui::TreePop();

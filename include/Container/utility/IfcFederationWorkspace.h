@@ -51,11 +51,18 @@ struct IfcFederationSelection {
   bool operator==(const IfcFederationSelection&) const = default;
 };
 
+struct IfcFederationCaptureView {
+  std::string layerKey;
+  std::string cameraId;
+  bool operator==(const IfcFederationCaptureView&) const = default;
+};
+
 struct IfcFederationWorkspace {
   std::string key;
   std::vector<IfcFederationSource> sources;
   std::optional<IfcFederationSelection> selection;
   std::optional<SiteWorkspace> site;
+  std::optional<IfcFederationCaptureView> captureView;
   bool operator==(const IfcFederationWorkspace&) const = default;
 };
 

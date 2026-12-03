@@ -23,9 +23,17 @@ orthophoto in the `.vsrfederation` project. Keep the referenced files together
 when moving the workspace. Reopening checks their byte counts and SHA-256
 fingerprints. The saved workspace contains the registration and camera
 calibration, so the import JSON is optional after saving.
+Choose a view in the capture's **Calibrated cameras** menu to inspect it with
+the original pose and lens. Saving while that view is active restores the
+same camera on open. Choose **Return to editor camera** before saving if the
+workspace should open in the fitted scene view. A missing capture file leaves
+the workspace available with the editor camera and a diagnostic.
 Registration manifests can be up to 2 MiB. A workspace can store up to
 8 MiB of combined registration and calibration metadata. The Gaussian site
 captures share a 512 MiB GPU asset budget.
+
+See the [real-site replay guide](scan-to-bim-replay.md) for the Belval district
+and ETH3D Pipes validation cases.
 
 ## Review capture coverage
 
