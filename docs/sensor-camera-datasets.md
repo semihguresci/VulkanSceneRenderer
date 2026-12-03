@@ -427,6 +427,38 @@ failed write or renderer invocation. The batch is finished when its progress
 state reads `complete`. A forced stop can leave private `.capture-*`
 directories. Resume verifies the sample directories under `samples/`.
 
+## Monitor a capture and review annotations
+
+Open **View → Capture Jobs** and choose a saved recipe JSON. **Use saved
+recipe** fills in the recipe currently saved in **Dataset Recipe**. Enter a new
+output directory under an existing parent and choose **Start**. The editor runs
+the offscreen capture worker through the same local API as `ContainerCapture`.
+The viewport stays available while the dock shows the current sample, committed
+count, destination, and any failure and its sample log.
+
+**Cancel** lets the active sample finish before the job stops. After restarting
+the editor, use **Open batch** on its output folder to recover the saved status.
+Choose the same recipe and select **Resume**. The capture runner checks the
+recipe, assets, renderer and shaders, and verifies committed output before it
+continues. CLI jobs using the same checkpoint format can also be inspected here.
+
+Choose **Review frames** in Capture Jobs to browse its committed prefix. Open
+**View → Dataset Review** directly to inspect a sensor-camera recording folder
+with `dataset.json`. Use the frame list or enter a one-based frame number. The
+RGB, Depth, Class ID, and Instance ID views share the same top-left grid.
+Normals are available for recordings with shading normals. Click the image or
+type zero-based X and Y in **Pixel probe** to read the class, instance, and
+axial depth in metres. The probe identifies background, unlabelled surfaces,
+and invalid depth where applicable.
+
+To review an existing COCO export, select the frame, enter its annotation
+export folder and choose **Load export**. **Masks** and **Boxes** draw the
+exported instance masks and bounding boxes over the channel display. For a batch
+sample, run the exporter on that sample's `samples/source-<id>/<index>`
+directory. The reviewer checks that the export matches the frame dimensions,
+class mapping and visible instance pixels. An empty recorded frame can be
+reviewed with its corresponding empty export. [Export sensor annotations](sensor-annotation-export.md)
+
 ## Capture a rectified stereo pair
 
 Add a `stereo` object to a version-1 camera spec and use the same
