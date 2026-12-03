@@ -1407,6 +1407,7 @@ private:
   void processIfcFederationUi();
   void processPhotoRegistration();
   void drawPhotoRegistration(const ui::GuiPanelBounds& workArea, const ui::GuiPanelBounds& viewport);
+  void retirePhotoRegistrationPreviews();
   void shutdownPhotoRegistration();
   [[nodiscard]] std::filesystem::path photoRegistrationModelPath() const;
   void stopIfcFederation();

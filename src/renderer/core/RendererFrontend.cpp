@@ -5413,9 +5413,11 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
 
   // Input updates the CPU camera object only. drawFrame uploads the camera
   // buffer after retiring the acquired swapchain image.
-  syncCameraSelectionPivotOverride();
-  subs_.cameraController->updateViewAnimation(deltaTime);
-  if (!useViewportInput) {
+  if (!photoRegistrationCamera_) {
+    syncCameraSelectionPivotOverride();
+    subs_.cameraController->updateViewAnimation(deltaTime);
+  }
+  if (!useViewportInput || photoRegistrationCamera_) {
     cancelMeasurementRegion();
     interactionController_.stopMeasurementRegionGesture();
     if (measurementCursorState_) clearMeasurementCandidate();
@@ -8797,7 +8799,10 @@ void RendererFrontend::updateSwapchainRendering(VkFormat previousFormat) {
   const auto imageCount = static_cast<uint32_t>(svc_.swapChainManager.imageCount());
   const auto updateGui = [&](RenderingPassHandle pass) {
     if (subs_.guiManager) {
-      if (subs_.guiManager->swapchainImageCount() != imageCount) {
+      const bool recreateBackend = subs_.guiManager->swapchainImageCount() != imageCount;
+      if (recreateBackend || previousFormat != format)
+        retirePhotoRegistrationPreviews();
+      if (recreateBackend) {
         retireComfyUiPreview();
         retireLiveRobotPreviews();
         retireIfcSiteMapPreview();
@@ -8981,6 +8986,7 @@ void RendererFrontend::recreateMsaaResources(
     retireComfyUiPreview();
     retireLiveRobotPreviews();
     retireIfcSiteMapPreview();
+    retirePhotoRegistrationPreviews();
     subs_.guiManager->shutdown(svc_.ctx.deviceWrapper->device());
   }
 

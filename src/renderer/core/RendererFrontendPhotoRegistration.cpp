@@ -127,7 +127,8 @@ struct PhotoTexture {
   }
 };
 
-PhotoTexture uploadPhoto(gpu::AllocationManager& allocator, material::TextureImageData image) {
+PhotoTexture uploadPhoto(gpu::AllocationManager& allocator, material::TextureImageData image, VkFormat displayFormat) {
+  image.format = displayFormat;
   auto batch = allocator.beginTextureAllocationBatch();
   const auto texture = allocator.createTextureFromImageData("Site photograph", image);
   auto lease = batch.commit();
@@ -184,6 +185,7 @@ struct RendererFrontend::PhotoRegistrationState {
   std::future<LoadedPhoto> loading;
   std::optional<LoadedPhoto> photo;
   PhotoTexture raw, rectified;
+  VkFormat previewFormat{VK_FORMAT_UNDEFINED};
   std::optional<util::PhotoRegistrationAsset> model;
   ModelStamp stamp{};
   std::optional<robotics::SensorCameraSettings> calibration;
@@ -207,6 +209,22 @@ void RendererFrontend::processPhotoRegistration() {
   if (!photoRegistration_) return;
   auto& state = *photoRegistration_;
   auto* bim = subs_.bimManager.get();
+  const bool panelVisible = subs_.guiManager && subs_.guiManager->photoRegistrationVisible();
+  const auto displayFormat = svc_.swapChainManager.needsShaderSrgbEncoding()
+      ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R8G8B8A8_SRGB;
+  const auto replaceRawPreview = [&](const material::TextureImageData& source) {
+    auto replacement = uploadPhoto(svc_.allocationManager, photoPreview(source), displayFormat);
+    if (state.raw.descriptor != VK_NULL_HANDLE || state.rectified.descriptor != VK_NULL_HANDLE)
+      subs_.frameSyncManager->waitForAllFrames();
+    retirePhotoRegistrationPreviews();
+    state.raw = std::move(replacement);
+    state.previewFormat = displayFormat;
+  };
+  const auto ensureRectifiedPreview = [&] {
+    if (state.rectified.descriptor == VK_NULL_HANDLE && needsRectification(*state.calibration))
+      state.rectified = uploadPhoto(svc_.allocationManager,
+          photoPreview(state.photo->image, &*state.calibration), displayFormat);
+  };
   const auto cancelPreview = [&] {
     if (photoRegistrationCamera_ && subs_.temporalManager)
       subs_.temporalManager->reset("site photograph comparison ended");
@@ -254,7 +272,7 @@ void RendererFrontend::processPhotoRegistration() {
     invalidateFit();
     state.status("The IFC scene changed. Open the saved registration or begin a new photograph alignment.", true);
   }
-  if (!subs_.guiManager || !subs_.guiManager->photoRegistrationVisible()) cancelPreview();
+  if (!panelVisible) cancelPreview();
   try {
     if (state.loading.valid() && state.loading.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
       auto photo = state.loading.get();
@@ -268,12 +286,8 @@ void RendererFrontend::processPhotoRegistration() {
         if (image.width != document->calibration.width || image.height != document->calibration.height)
           throw std::runtime_error("The calibrated image grid differs from the decoded photograph.");
       }
-      auto replacement = uploadPhoto(svc_.allocationManager, photoPreview(photo.image));
-      if (state.raw.descriptor != VK_NULL_HANDLE) subs_.frameSyncManager->waitForAllFrames();
+      replaceRawPreview(photo.image);
       invalidateFit();
-      state.rectified.release();
-      state.raw.release();
-      state.raw = std::move(replacement);
       state.photo = std::move(photo);
       state.model = std::move(model);
       state.stamp = state.model ? modelStamp(bim) : ModelStamp{};
@@ -292,10 +306,14 @@ void RendererFrontend::processPhotoRegistration() {
       ++state.imageGeneration;
       state.status(document ? "Opened the saved photograph registration." : "Photograph loaded. Enter its calibration.");
     }
+    if (panelVisible && state.photo &&
+        (state.raw.descriptor == VK_NULL_HANDLE || state.previewFormat != displayFormat))
+      replaceRawPreview(state.photo->image);
     if (photoRegistrationCamera_) {
       if (sensorCameraCapture_.camera || cameraPlacementViewActive()) {
         cancelPreview();
       } else {
+        ensureRectifiedPreview();
         const auto extent = svc_.swapChainManager.extent();
         if (extent.width && extent.height && (extent.width != state.lastExtent.width || extent.height != state.lastExtent.height))
           updatePreview();
@@ -376,8 +394,7 @@ void RendererFrontend::processPhotoRegistration() {
       }
       if (!state.fit || !state.calibration)
         throw std::runtime_error("Solve the camera pose before previewing it.");
-      if (needsRectification(*state.calibration) && state.rectified.descriptor == VK_NULL_HANDLE)
-        state.rectified = uploadPhoto(svc_.allocationManager, photoPreview(state.photo->image, &*state.calibration));
+      ensureRectifiedPreview();
       updatePreview();
       break;
     case Action::SaveRegistration: {
@@ -445,11 +462,16 @@ void RendererFrontend::drawPhotoRegistration(const ui::GuiPanelBounds& workArea,
     subs_.guiManager->drawPhotoRegistrationViewportOverlay(viewport, panel);
 }
 
-void RendererFrontend::shutdownPhotoRegistration() {
+void RendererFrontend::retirePhotoRegistrationPreviews() {
   if (!photoRegistration_) return;
-  photoRegistrationCamera_.reset();
   photoRegistration_->rectified.release();
   photoRegistration_->raw.release();
+  photoRegistration_->previewFormat = VK_FORMAT_UNDEFINED;
+}
+
+void RendererFrontend::shutdownPhotoRegistration() {
+  photoRegistrationCamera_.reset();
+  retirePhotoRegistrationPreviews();
   photoRegistration_.reset();
 }
 
