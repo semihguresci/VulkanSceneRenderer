@@ -252,6 +252,29 @@ executable separately via `--x265`. The probe compares the software and CUDA
 frames on both sides of the switch, including the last 8-bit frame after an
 exact seek and the 10-bit frame returned next.
 
+For Vulkan H.264, run the focused format-change check with the decoder device
+ordinal from `vulkaninfo --summary`.
+
+```powershell
+python -B tests/validation/video_hardware_runtime_regression.py --build-dir $build `
+  --output-dir out/video-hardware-format-changes --x264 $x264 --ffmpeg $ffmpeg --ffprobe $ffprobe `
+  --vulkan-format-changes 0
+```
+
+Each fixture keeps one track and changes its coded parameters at a keyframe
+after a segment with B-frames. The resolution switch must stay on Vulkan.
+The 4:2:0 to 4:4:4 switch must start on Vulkan and fall back to software with
+a format rejection reason. Delayed 4:2:0 frames can be recovered by software
+when the decoder sees the new profile. The test checks every frame against
+independent FFmpeg output, including frame IDs, exact presentation timestamps,
+pixel format, dimensions and RGB patch colors. An exact seek across each
+boundary checks both the selected frame and its successor.
+
+On the RTX 2080 SUPER, all 24 frames in the 384 × 224 to 576 × 336 clip
+used Vulkan. In the 4:4:4 clip, ten frames used Vulkan and the remaining
+fourteen used software, including two delayed 4:2:0 frames. Both runs preserved
+all timestamps and frame IDs.
+
 Pass `--no-video-icd FILE` with a driver manifest that exposes no Vulkan
 Video extensions. The Windows run used the SwiftShader software ICD. Both
 Vulkan requests fell back to software, and the media probe verified the
