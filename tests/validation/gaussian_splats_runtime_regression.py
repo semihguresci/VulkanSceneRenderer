@@ -944,6 +944,14 @@ def footprint_gpu_times(captures):
     return {name: dict(raw=values, **stats(values)) for name, values in timings.items()}
 
 
+def footprint_gpu_memory(captures):
+    resident_splat_bytes = [capture.state["gaussianSplats"]["residentBytes"] for capture in captures]
+    oit_node_pool_bytes = [capture.state["oit"]["nodeBufferBytes"] for capture in captures]
+    return dict(sampleCount=len(captures),
+                residentSplatBytes=dict(min=min(resident_splat_bytes), max=max(resident_splat_bytes)),
+                oitNodePoolBytesPerImage=dict(min=min(oit_node_pool_bytes), max=max(oit_node_pool_bytes)))
+
+
 def measure_footprint_silhouette(output, center, images):
     from PIL import Image, ImageDraw
 
@@ -994,7 +1002,11 @@ def run_footprint(run, fixture, output, techniques):
         ref_captures = samples(reference, techniques[0], size, "off")
         ref_images = np.stack([downsample_footprint(capture.rgb) for capture in ref_captures])
         ref_matrices = [capture.state["camera"]["unjitteredViewProjColumns"] for capture in ref_captures]
-        extent_metrics = report["extents"][size] = dict(techniques={}, supersampleGpuMs=footprint_gpu_times(ref_captures))
+        extent_metrics = report["extents"][size] = {
+            "techniques": {},
+            "supersampleGpuMs": footprint_gpu_times(ref_captures),
+            "supersampleGpuMemory": footprint_gpu_memory(ref_captures),
+        }
         first_engine_images = {}
         for technique in techniques:
             metrics = extent_metrics["techniques"][technique] = {}
@@ -1006,6 +1018,7 @@ def run_footprint(run, fixture, output, techniques):
                 stack = images[mode] = np.stack([capture.rgb for capture in captures])
                 metrics[mode] = footprint_metrics(stack, ref_images)
                 metrics[mode]["gpuMs"] = footprint_gpu_times(captures)
+                metrics[mode]["gpuMemory"] = footprint_gpu_memory(captures)
                 if mode in first_engine_images:
                     delta = float(np.max(np.abs(stack - first_engine_images[mode])))
                     require(delta < .004, f"Raster engines disagree in {mode} mode at {size}: {delta:.6f}")

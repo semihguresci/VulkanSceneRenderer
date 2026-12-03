@@ -16,6 +16,7 @@ import os
 import runpy
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
 from shutil import copyfile
@@ -75,6 +76,19 @@ REQUEST = r'''
         viewpoints.insert_or_assign(data.at("name").get<std::string>(), std::move(view));
       } else if (action == "restore-viewpoint") {
         viewpointRestored = restoreViewpointSnapshot(viewpoints.at(data.at("name").get<std::string>()));
+      } else if (action == "coordination-check") {
+        const auto group = [](const nlohmann::json& member) -> ui::BimHardClashGroup {
+          return {std::vector<ui::BimHardClashElementRef>{{
+              .guid = member.at("guid").get<std::string>(),
+              .sourceId = ifc::QualifyIfcFederationSourceId(member.at("sourceKey").get<std::string>(),
+                                                           member.at("sourceId").get<std::string>())}}};
+        };
+        startBimClash({group(data.at("first")), group(data.at("second")), std::nullopt});
+        pollBimClash(true);
+      } else if (action == "coordination-frame") {
+        selectBimClash(data.at("row").get<size_t>());
+      } else if (action == "coordination-export") {
+        saveBimClashViewpoint(data.at("row").get<size_t>(), util::pathFromUtf8(data.at("path").get<std::string>()));
       } else if (action == "screenshot") {
         requestScreenshot(util::pathFromUtf8(data.at("path").get<std::string>()), true);
       } else if (action == "albedo-display") {
@@ -653,6 +667,11 @@ OBSERVATION = r'''
         {"pickedCoordinates", coordinates},
         {"viewpointRestored", viewpointRestored ? Json(*viewpointRestored) : Json(nullptr)},
         {"gpuPickId", pickId ? Json(*pickId) : Json(nullptr)}};
+    if (action.starts_with("coordination-")) {
+      appendBimClashTelemetry(response);
+      const auto position = currentViewpointSnapshot().camera.position;
+      response["coordinationCamera"] = {position.x, position.y, position.z};
+    }
     appendNeuralCaptureTelemetry(response);
     std::ofstream output("project-response-" + std::to_string(sequence++) + ".json", std::ios::binary);
     output << response.dump() << '\n';
@@ -919,6 +938,68 @@ def exercise(probe, work, expected_revision):
         reopened.command('screenshot', path=str(screenshot))
         reopened.wait('federated IFC viewport image', lambda: screenshot.is_file() and screenshot.stat().st_size > 0)
     print('Verified scoped IFC picks, surveyed alignment, restart, one-source reload, and failed-reload retention.', flush=True)
+
+
+def exercise_coordination_review(probe, work, expected_revision):
+    work.mkdir(parents=True)
+    architecture = work / 'architecture-millimetres.ifc'
+    structure = work / 'structure-metres.ifc'
+    copyfile(FIXTURES / 'federation-architecture-millimetres.ifc', architecture)
+    authored = (FIXTURES / 'federation-structure-metres.ifc').read_bytes()
+    original = b'450012.,5409998.,25.,0.,1.,1.'
+    assert authored.count(original) == 1, structure
+    # The structural wall sits four metres along its rotated local X axis.
+    # Put its centre on the architectural wall and preserve the survey axes.
+    structure.write_bytes(authored.replace(original, b'450000.,5409996.,25.,0.,1.,1.'))
+    fingerprints = [fingerprint(architecture), fingerprint(structure)]
+    viewpoint = work / 'federated-clash.bcfv'
+    screenshot = work / 'federated-clash.png'
+
+    with running_editor(probe, work / 'editor', editor_settings(work), expected_revision) as editor:
+        wait_operation(editor, 'add', path=str(architecture), name='Architecture')
+        loaded = wait_operation(editor, 'add', path=str(structure), name='Structure')
+        arch, structural = (source(loaded, name) for name in ('Architecture', 'Structure'))
+        assert loaded['installedFingerprints'] == fingerprints, loaded
+        assert arch['metresPerSourceUnit'] == 0.001 and structural['metresPerSourceUnit'] == 1.0, loaded
+        checked = [occurrence(loaded, row['key'], WALL_SOURCE_ID) for row in (arch, structural)]
+        assert checked[0]['productIdentity'] != checked[1]['productIdentity'], checked
+        for wall in checked:
+            assert wall['visible'] and wall['guid'] == WALL_GUID, wall
+            point(wall['origin'], (0, 0, 0))
+
+        members = [{key: wall[key] for key in ('guid', 'sourceKey', 'sourceId')} for wall in checked]
+        outcome = editor.command('coordination-check', first=members[0], second=members[1])
+        result = outcome['bimClash']
+        assert result['status'] == 'complete' and result['checkedPairs'] == 1, result
+        assert result['skippedElements'] == result['failedPairs'] == 0, result
+        hit, = result['pairs']
+        selected_walls = {wall['index']: wall for wall in checked}
+        assert set(hit['objectIndices']) == set(selected_walls), hit
+        assert len(set(hit['objects'])) == 2, hit
+        assert math.isclose(hit['volume'], 0.25 * 0.25 * 2.5, abs_tol=1e-5), hit
+
+        framed = editor.command('coordination-frame', row=0)
+        assert framed['bimClash']['selected'] == 0, framed
+        assert framed['selected'] == selected_walls[hit['objectIndices'][0]], framed['selected']
+        assert framed['coordinationCamera'] != outcome['coordinationCamera'], framed['coordinationCamera']
+        editor.command('coordination-export', row=0, path=str(viewpoint))
+        editor.command('screenshot', path=str(screenshot))
+        wait_for_png(editor, screenshot)
+
+    root = ET.parse(viewpoint).getroot()
+    components = root.findall('./Components/Selection/Component')
+    assert [component.attrib['IfcGuid'] for component in components] == [WALL_GUID, WALL_GUID], components
+    assert [component.findtext('AuthoringToolId') for component in components] == hit['objects'], hit
+    companion = ET.parse(f'{viewpoint}.container.xml').getroot()
+    assert companion.attrib['VisualizationSha256'] == digest(viewpoint), companion.attrib
+    assert [fingerprint(architecture), fingerprint(structure)] == fingerprints
+    (work / 'coordination-evidence.json').write_text(json.dumps({
+        'build': loaded['build'], 'inputs': fingerprints, 'checkedOccurrences': members,
+        'clash': hit, 'framedOccurrence': framed['selected'], 'camera': framed['coordinationCamera'],
+        'viewpointSha256': digest(viewpoint), 'screenshotSha256': digest(screenshot),
+    }, indent=2) + '\n', encoding='utf-8')
+    print(f'Verified cross-discipline clash, qualified BCF selection, and {hit["volume"]:.5f} cubic metres of overlap.',
+          flush=True)
 
 
 SITE_FRAME = {'horizontalReference': 'EPSG:25832', 'verticalReference': 'SITE DATUM A',
@@ -2666,7 +2747,23 @@ def exercise_survey_deviation(probe, work, expected_revision):
     ambiguous = (6.7, 1.0, 0.020)
     unmatched = (9.0, 1.0, 0.0)
     rows = [*offset, *within, outlier, ambiguous, unmatched]
-    scan.write_text(''.join(' '.join(format(value, '.17g') for value in row) + '\n' for row in rows), encoding='ascii')
+    # Encode the analytic scene in surveyed ENH millimetres. Rebasing and a
+    # +90-degree Y rotation must recover the project-space witnesses below.
+    origin = (64_131_000, 63_317_000, 300_000)
+    x0, y0, z0 = rows[0]
+    profile = {'axes': 'enh', 'metresPerUnit': 0.001}
+
+    def raw_xyz(point):
+        x, y, z = point
+        return (origin[0] - (z - z0) * 1000, origin[1] - (x - x0) * 1000, origin[2] + (y - y0) * 1000)
+
+    scan.write_text(''.join(' '.join(format(value, '.17g') for value in raw_xyz(row)) + '\n'
+                            for row in rows), encoding='ascii')
+    fit_indices = [0, 17, 18 * 25]
+    check_indices = [len(offset) + 18 * 6 + 5, len(offset) + 18 * 12 + 12]
+    landmarks = [{'sampleIndex': index, 'projectMetres': list(rows[index]), 'checkOnly': index in check_indices}
+                 for index in (*fit_indices, *check_indices)]
+    expected_pose = [0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, *rows[0], 1]
     outlier_index = len(rows) - 3
     watched = [0, len(offset), outlier_index, outlier_index + 1, outlier_index + 2]
     settings = {'toleranceMetres': 0.010, 'coverageRadiusMetres': 0.12,
@@ -2683,10 +2780,23 @@ def exercise_survey_deviation(probe, work, expected_revision):
         assert target['placed'] and target['metresPerSourceUnit'] == 0.001, target
         other = wait_operation(editor, 'add', path=str(other_path), name='Nearby source')
         other_key = source(other, 'Nearby source')['key']
-        wait_operation(editor, 'import-survey', path=str(scan), sourceKey=target['key'],
-                       surveyProfile={'axes': 'xyz-y-up', 'metresPerUnit': 1.0}, observedSurveySamples=watched)
-        pose = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, *rows[0], 1]
-        registered = wait_operation(editor, 'set-survey-pose', surveyTransform=pose)
+        imported = wait_operation(editor, 'import-survey', path=str(scan), sourceKey=target['key'],
+                                  surveyProfile=profile, observedSurveySamples=watched)
+        pending = check_survey_draw(imported, len(rows), 0)
+        assert pending['registration']['method'] == 'unregistered', pending
+        registered = wait_operation(editor, 'fit-survey', surveyLandmarks=landmarks)
+        surveyed = check_survey_draw(registered, len(rows), len(rows))
+        fitted = surveyed['registration']
+        assert surveyed['bindingValid'] and surveyed['sourceKey'] == target['key'], surveyed
+        assert fitted['method'] == 'landmark-fit' and fitted['landmarks'] == landmarks, fitted
+        assert fitted['profile'] == profile and fitted['origin'] == list(origin), fitted
+        pose = fitted['projectFromRebasedMetres']
+        assert all(math.isclose(actual, expected, rel_tol=0, abs_tol=1e-8)
+                   for actual, expected in zip(pose, expected_pose, strict=True)), fitted
+        fit = surveyed['fit']
+        assert len(fit['residuals']) == len(landmarks) and fit['maximumMetres'] < 1e-8, fit
+        assert fit['fitRmsMetres'] < 1e-8 and fit['checkRmsMetres'] < 1e-8, fit
+        (work / 'landmark-fit.json').write_text(json.dumps(fit, indent=2) + '\n', encoding='utf-8')
         expect_survey_rollback(editor, registered, 'analyze-survey-deviation', 'different IFC source',
                                sourceKey=other_key, deviationDisplay='tolerance', deviationSettings=settings)
         analyzed = wait_operation(editor, 'analyze-survey-deviation', sourceKey=target['key'],
@@ -2779,10 +2889,16 @@ def exercise_survey_deviation(probe, work, expected_revision):
         registration = saved['registration']
         assert registration['surveyFingerprint'] == fingerprint(scan), registration
         assert registration['target']['fingerprint'] == fingerprint(target_path), registration
+        assert registration['method'] == 'landmark-fit' and registration['landmarks'] == landmarks, registration
+        exported_profile = {'axes': 'easting-northing-height', 'metresPerUnit': profile['metresPerUnit']}
+        assert registration['profile'] == exported_profile, registration
+        assert registration['origin'] == list(origin), registration
+        assert registration['projectFromRebasedMetres'] == pose, registration
         for relative, original in ((registration['surveyPath'], scan), (registration['target']['ifcPath'], target_path)):
             assert not Path(relative).is_absolute() and (report.parent / relative).resolve() == original, registration
         inspected = saved['inspectedSample']
-        assert inspected['sampleIndex'] == outlier_index and inspected['originalXyz'] == list(outlier), inspected
+        assert inspected['sampleIndex'] == outlier_index and inspected['originalXyz'] == list(raw_xyz(outlier)), inspected
+        point(inspected['projectMetres'], outlier, tolerance=1e-10)
         point(inspected['match']['surfaceProjectMetres'], (0.7, 1, 0), tolerance=2e-6)
         exported = {row['name']: row for row in saved['elements']}
         assert exported['Unscanned wall']['coverage']['status'] == 'unknown', exported
@@ -2794,8 +2910,9 @@ def exercise_survey_deviation(probe, work, expected_revision):
         changed_pose[14] += 0.01
         invalidated = wait_operation(editor, 'set-survey-pose', surveyTransform=changed_pose)
         assert invalidated['survey']['deviation'] is None, invalidated
-    print(f'Survey deviation native replay verified 20 mm shift, known surface, outlier, ambiguous and unknown coverage, '
-          f'color layers, isolation, JSON and pose invalidation. {result["elapsedMilliseconds"]:.1f} ms, '
+    print(f'Survey deviation native replay verified landmark fit ({fit["fitRmsMetres"]:.3g} m fit RMS and '
+          f'{fit["checkRmsMetres"]:.3g} m held-out RMS), 20 mm shift, known surface, outlier, ambiguous and unknown '
+          f'coverage, color layers, isolation, JSON and pose invalidation. {result["elapsedMilliseconds"]:.1f} ms, '
           f'{result["estimatedPeakBytes"]} estimated working bytes.', flush=True)
 
 
@@ -2808,6 +2925,8 @@ def main():
     workflow = parser.add_mutually_exclusive_group()
     workflow.add_argument('--site-only', action='store_true', help='Run only the site reference frame replay')
     workflow.add_argument('--site-review-only', action='store_true', help='Run the combined offline site review and relocation')
+    workflow.add_argument('--coordination-survey-only', action='store_true',
+                          help='Run the mixed-unit clash review and the registered surface comparison')
     workflow.add_argument('--terrain-only', action='store_true', help='Run only the terrain crop replay')
     workflow.add_argument('--earthworks-only', action='store_true', help='Run only the terrain cut and fill replay')
     workflow.add_argument('--section-only', action='store_true', help='Run only the shared entrance section replay')
@@ -2826,6 +2945,10 @@ def main():
     print(f'Evidence {work}', flush=True)
     executable = args.probe_exe or build_probe(args.build_dir.resolve(strict=True), work)
     executable = executable.resolve(strict=True)
+    if args.coordination_survey_only:
+        exercise_coordination_review(executable, work / 'coordination', args.expected_revision)
+        exercise_survey_deviation(executable, work / 'survey-deviation', args.expected_revision)
+        return
     if args.site_review_only:
         exercise_site_review(executable, work / 'site-review', args.expected_revision)
         return

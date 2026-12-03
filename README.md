@@ -194,6 +194,7 @@ workflow downloads, clean-install recipes, and measured results. [BIM robotics p
 | glTF scenes | [Capabilities](docs/gltf-capabilities.md), [Scene export](docs/gltf-scene-export.md), [Edit history](docs/editor-history.md), [Animation](docs/gltf-animation.md), [Camera authoring](docs/gltf-camera-authoring.md), [Skin/morph deformation](docs/gltf-deformation.md) |
 | Materials and assets | [Extended materials](docs/gltf-extended-materials.md), [Texture data](docs/texture-image-data.md), [Instancing](docs/gltf-instancing.md), [Material variants](docs/gltf-material-variants.md), [Interactivity](docs/gltf-interactivity.md) |
 | BIM and optional tools | [IFC import](docs/ifc-import.md), [BIM performance](docs/bim-performance.md), [Physics](docs/physics-integration.md), [BIM navigation training](docs/bim-navigation-training.md), [OpenVDB](docs/openvdb.md), [OpenVDB feature status](docs/openvdb-feature-status.md) |
+| Model coordination and sensors | [Coordination, survey, sensor and rendering replays](docs/model-coordination-replay.md) |
 | Site review | [Belval entrance section](docs/belval-site-section.md), [Belval district 3D map](docs/belval-district-map.md) |
 | Development | [Development guide](docs/development-guide.md), [Coordinate conventions](docs/coordinate-conventions.md), [Model-loading validation](docs/model-loading-validation.md), [Third-party notices](docs/third-party-notices.md) |
 
