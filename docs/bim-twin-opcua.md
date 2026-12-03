@@ -4,8 +4,8 @@
 equipment observations through `BimRoboticsTwin ingest-stream`. The same
 native session applies binding, duplicate, ordering and freshness rules to
 live measurements and JSONL feeds. Open the recording in **BIM Equipment**
-and enable **Follow file** to see it update. The client uses read and
-subscription services. The renderer and native CLI can build and run without
+and enable **Follow JSON snapshots** to see it update. The client uses read
+and subscription services. The renderer and native CLI can build and run without
 Python or the OPC UA client library.
 
 ## Run the doorway example
@@ -36,8 +36,8 @@ python -B tools/bim_twin_opcua.py --config examples/twin-opcua/doorway-opcua.jso
 ```
 
 Load the IFC and bindings in **BIM Equipment**, select the door and open
-`out/doorway-opcua.json`. With **Follow file** enabled, the pressure reading
-changes every half second and the contact changes every three seconds. Stop
+`out/doorway-opcua.json`. With **Follow JSON snapshots** enabled, the pressure
+reading changes every half second and the contact changes every three seconds. Stop
 the server to see readings age. Restarting it triggers a new subscription.
 Ctrl+C stops monitoring, drains the adapter's local ingest queue and
 publishes the accepted observations. [Equipment bindings and timeline replay](bim-twin-ingest.md#bind-equipment-channels)
