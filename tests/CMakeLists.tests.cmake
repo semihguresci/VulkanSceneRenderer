@@ -3841,6 +3841,26 @@ if(Python3_Interpreter_FOUND)
             "${TESTS_DIR}/robotics/bim_twin_opcua_config_tests.py")
     set_tests_properties(bim_twin_opcua_config_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
 
+    if(ENABLE_TWIN_HISTORY)
+        add_test(NAME bim_twin_history_cli
+            COMMAND "${Python3_EXECUTABLE}" -B
+                "${TEST_VALIDATION_DIR}/bim_twin_history_regression.py"
+                --tool "$<TARGET_FILE:BimRoboticsTwin>"
+                --output "${TEST_RESULTS_DIR}/bim-twin-history" --quick)
+        set_tests_properties(bim_twin_history_cli PROPERTIES LABELS "robotics;cpu" TIMEOUT 120)
+        if(ENABLE_WINDOWED_TESTS)
+            add_test(NAME bim_twin_history_gpu_regression
+                COMMAND "${Python3_EXECUTABLE}" -B
+                    "${TEST_VALIDATION_DIR}/bim_twin_replay_runtime_regression.py"
+                    --tool "$<TARGET_FILE:BimRoboticsTwin>" --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+                    --fixtures "${TESTS_DIR}/fixtures/robotics"
+                    --output "${TEST_RESULTS_DIR}/bim-twin-history-editor" --indexed-history)
+            set_tests_properties(bim_twin_history_gpu_regression PROPERTIES
+                LABELS "robotics;requires-vulkan;requires-display"
+                RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 600)
+        endif()
+    endif()
+
     add_test(NAME bim_sensor_camera_gpu_regression
         COMMAND "${Python3_EXECUTABLE}" -B
             "${TEST_VALIDATION_DIR}/bim_sensor_camera_runtime_regression.py"

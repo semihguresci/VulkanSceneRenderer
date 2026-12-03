@@ -42,9 +42,19 @@ add_library(VulkanSceneRenderer_robotics_dataset RoboticsDatasetReader.cpp Robot
 target_link_libraries(VulkanSceneRenderer_robotics_dataset PUBLIC nlohmann_json::nlohmann_json
     PRIVATE VulkanSceneRenderer_robotics_sensors VulkanSceneRenderer_fingerprint)
 
-add_library(VulkanSceneRenderer_robotics_twin TwinReplay.cpp TwinRecording.cpp TwinIngest.cpp TwinEquipment.cpp)
+add_library(VulkanSceneRenderer_robotics_twin TwinReplay.cpp TwinRecording.cpp TwinIngest.cpp TwinEquipment.cpp TwinHistory.cpp)
 target_link_libraries(VulkanSceneRenderer_robotics_twin PUBLIC Dep_Math
     PRIVATE VulkanSceneRenderer_robotics_scene VulkanSceneRenderer_robotics_sensors nlohmann_json::nlohmann_json)
+if(ENABLE_TWIN_HISTORY)
+    target_compile_definitions(VulkanSceneRenderer_robotics_twin PRIVATE CONTAINER_ENABLE_TWIN_HISTORY)
+    if(WIN32 AND MSVC)
+        target_compile_definitions(VulkanSceneRenderer_robotics_twin PRIVATE CONTAINER_USE_WINSQLITE)
+        target_link_libraries(VulkanSceneRenderer_robotics_twin PRIVATE winsqlite3)
+    else()
+        find_package(SQLite3 REQUIRED)
+        target_link_libraries(VulkanSceneRenderer_robotics_twin PRIVATE SQLite::SQLite3)
+    endif()
+endif()
 
 foreach(target IN ITEMS
         VulkanSceneRenderer_robotics_clock

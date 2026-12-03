@@ -1,4 +1,5 @@
 #include "Container/robotics/BimSceneSourceManifest.h"
+#include "Container/robotics/TwinHistory.h"
 #include "Container/robotics/TwinTelemetry.h"
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/Platform.h"
@@ -9,6 +10,7 @@
 #include <charconv>
 #include <filesystem>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -27,6 +29,10 @@ constexpr std::string_view usage =
     "       BimRoboticsTwin import INPUT.json NEW_LOG.json\n"
     "       BimRoboticsTwin sample LOG.json TIMESTAMP_NS\n"
     "       BimRoboticsTwin verify LOG.json\n"
+    "       BimRoboticsTwin history-import DATABASE LOG.json [LOG.json ...]\n"
+    "       BimRoboticsTwin history-info DATABASE\n"
+    "       BimRoboticsTwin history-query DATABASE FROM_NS TO_NS [--asset ID] [--channel CHANNEL]\n"
+    "       BimRoboticsTwin history-sample DATABASE TIMESTAMP_NS [--asset ID] [--channel CHANNEL]\n"
     "       BimRoboticsTwin ingest MODEL.ifc|MODEL.ifcx EVENTS.jsonl NEW_LOG.json SOURCE_NAMESPACE CLOCK_ID\n"
     "                              [--stale-after-ns N] [--metres-per-renderer-unit N]\n"
     "                              [--equipment-bindings BINDINGS.json]\n"
@@ -140,11 +146,10 @@ Json verify(const robotics::TwinReplay& replay) {
   return result;
 }
 
-Json sample(const robotics::TwinReplay& replay, uint64_t when) {
-  const auto sampled = replay.sample(when);
-  auto result = identity(replay.recording());
+Json sample(const robotics::TwinRecording& metadata, uint32_t version, const robotics::TwinReplaySample& sampled) {
+  auto result = identity(metadata);
   result["schema"] = "container.bim-twin-sample";
-  result["version"] = robotics::twin_json::recordingVersion(replay.recording());
+  result["version"] = version;
   result["timestampNanoseconds"] = sampled.timestampNanoseconds;
   auto tracks = Json::array();
   for (const auto& track : sampled.tracks) {
@@ -157,6 +162,63 @@ Json sample(const robotics::TwinReplay& replay, uint64_t when) {
   }
   result["tracks"] = std::move(tracks);
   return result;
+}
+
+Json historyInfo(const robotics::TwinHistoryInfo& info) {
+  auto result = identity(info.metadata);
+  result["schema"] = "container.bim-twin-history-info";
+  result["eventCount"] = info.eventCount;
+  result["firstTimestampNanoseconds"] = info.firstTimestampNanoseconds;
+  result["lastTimestampNanoseconds"] = info.lastTimestampNanoseconds;
+  result["recordingVersion"] = info.recordingVersion;
+  return result;
+}
+
+robotics::TwinHistoryRange historyRange(uint64_t first, uint64_t last, bool context,
+                                       std::span<const fs::path> options) {
+  if (first > last) throw std::invalid_argument("FROM_NS must be at or before TO_NS");
+  robotics::TwinHistoryRange range{.firstTimestampNanoseconds = first, .lastTimestampNanoseconds = last,
+                                   .includeContext = context};
+  if (options.size() % 2 != 0) throw std::invalid_argument("Each history selector requires a value");
+  for (size_t index = 0; index < options.size(); index += 2) {
+    const auto& option = options[index];
+    const auto value = util::pathToUtf8(options[index + 1]);
+    if (value.empty()) throw std::invalid_argument("History selectors must be nonempty");
+    if (option == "--asset" && range.asset.empty()) range.asset = value;
+    else if (option == "--channel" && range.channel.empty()) range.channel = value;
+    else throw std::invalid_argument("Unknown or duplicate history selector " + util::pathToUtf8(option));
+  }
+  return range;
+}
+
+Json importHistory(const fs::path& database, std::span<const fs::path> inputs) {
+  uint64_t inserted{};
+  for (const auto& input : inputs)
+    inserted += robotics::appendTwinHistory(database, robotics::loadTwinRecording(input));
+  auto result = historyInfo(robotics::readTwinHistoryInfo(database));
+  result["inserted"] = inserted;
+  return result;
+}
+
+Json queryHistory(const fs::path& database, const robotics::TwinHistoryRange& range) {
+  const auto window = robotics::readTwinHistoryWindow(database, range);
+  auto result = identity(window);
+  result["schema"] = "container.bim-twin-history-window";
+  result["firstTimestampNanoseconds"] = range.firstTimestampNanoseconds;
+  result["lastTimestampNanoseconds"] = range.lastTimestampNanoseconds;
+  auto events = Json::array();
+  for (const auto& event : window.events) events.push_back(robotics::twin_json::event(event));
+  result["events"] = std::move(events);
+  return result;
+}
+
+Json sampleHistory(const fs::path& database, const robotics::TwinHistoryRange& range) {
+  const auto info = robotics::readTwinHistoryInfo(database);
+  auto window = robotics::readTwinHistoryWindow(database, range);
+  const auto when = range.firstTimestampNanoseconds;
+  const auto sampled = window.events.empty() ? robotics::TwinReplaySample{.timestampNanoseconds = when} :
+                                              robotics::TwinReplay(std::move(window)).sample(when);
+  return sample(info.metadata, info.recordingVersion, sampled);
 }
 
 template <class Char>
@@ -184,12 +246,37 @@ int run(int count, Char** args) {
     if (count == 4 && operation == "sample") {
       const auto when = timestamp(fs::path(args[3]));
       const robotics::TwinReplay replay(robotics::loadTwinRecording(fs::path(args[2])));
-      std::cout << sample(replay, when).dump(2) << '\n';
+      std::cout << sample(replay.recording(), robotics::twin_json::recordingVersion(replay.recording()),
+                          replay.sample(when)).dump(2) << '\n';
       return 0;
     }
     if (count == 3 && operation == "verify") {
       const robotics::TwinReplay replay(robotics::loadTwinRecording(fs::path(args[2])));
       std::cout << verify(replay).dump(2) << '\n';
+      return 0;
+    }
+    if (count >= 4 && operation == "history-import") {
+      const auto database = fs::path(args[2]);
+      const std::vector<fs::path> inputs(args + 3, args + count);
+      std::cout << importHistory(database, inputs).dump(2) << '\n';
+      return 0;
+    }
+    if (count == 3 && operation == "history-info") {
+      std::cout << historyInfo(robotics::readTwinHistoryInfo(fs::path(args[2]))).dump(2) << '\n';
+      return 0;
+    }
+    if (count >= 5 && operation == "history-query") {
+      const auto first = timestamp(fs::path(args[3])), last = timestamp(fs::path(args[4]));
+      const std::vector<fs::path> options(args + 5, args + count);
+      const auto range = historyRange(first, last, false, options);
+      std::cout << queryHistory(fs::path(args[2]), range).dump() << '\n';
+      return 0;
+    }
+    if (count >= 4 && operation == "history-sample") {
+      const auto when = timestamp(fs::path(args[3]));
+      const std::vector<fs::path> options(args + 4, args + count);
+      const auto range = historyRange(when, when, true, options);
+      std::cout << sampleHistory(fs::path(args[2]), range).dump(2) << '\n';
       return 0;
     }
     if (count >= 7 && operation == "ingest") {

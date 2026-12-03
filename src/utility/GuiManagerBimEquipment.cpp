@@ -249,8 +249,9 @@ void drawRecording(const BimEquipmentState& state, Panel& panel, std::vector<Req
   const bool canOpen = !state.busy && !blank(panel.recordingPath);
   const bool focus = (!canOpen && navFocus("Open recording")) || (state.busy && navFocus("Browse recording…"));
   pathField("Recording file", "##EquipmentRecordingPath", panel.recordingPath, panel, focus);
-  ImGui::Checkbox("Follow file", &panel.follow);
-  ImGui::SetItemTooltip("Read new snapshots as this recording file changes.");
+  ImGui::SetItemTooltip("Open a JSON recording or a SQLite telemetry history.");
+  ImGui::Checkbox("Follow JSON snapshots", &panel.follow);
+  ImGui::SetItemTooltip("Read new snapshots as the JSON recording changes.");
   const auto submit = [&](std::filesystem::path path) {
     requests.push_back({.command = Command::OpenRecording, .path = std::move(path), .follow = panel.follow});
   };
