@@ -1,0 +1,13 @@
+Embedded fonts in Dear ImGui v1.93.0-docking
+
+ProggyClean.ttf (SPDX-License-Identifier: MIT)
+Copyright (c) 2004, 2005 Tristan Grimmer
+
+ProggyForever-Regular-minimal.ttf (SPDX-License-Identifier: MIT)
+Copyright (c) 2026 Disco Hello
+Copyright (c) 2019, 2023 Tristan Grimmer
+
+The MIT permission and warranty terms above apply to both embedded fonts.
+
+Attribution source: Dear ImGui imgui_draw.cpp at b916186e66aa3c02b72c6ca17455516512ed8049
+https://github.com/ocornut/imgui/blob/b916186e66aa3c02b72c6ca17455516512ed8049/imgui_draw.cpp

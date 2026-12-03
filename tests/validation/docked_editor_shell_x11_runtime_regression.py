@@ -154,13 +154,13 @@ def instrumented_sources():
     yield video, include + code.replace(anchor, VIDEO_OBSERVATION + "  if (!visible) { publishEditorShell(); return; }")
 
 
-def build_probe(build, work):
+def build_probe(build, work, source_builder=instrumented_sources):
     cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
     ninja = re.search(r"^CMAKE_MAKE_PROGRAM:FILEPATH=(.+)$", cache, re.M)[1].strip()
     database = json.loads(subprocess.check_output([ninja, "-t", "compdb", "-x"], cwd=build, text=True))
     sources = {Path(row["directory"], row["file"]).resolve(): row for row in database if "file" in row}
     objects = []
-    for source, code in instrumented_sources():
+    for source, code in source_builder():
         row = sources[source]
         copy, obj = work / source.name, work / (source.name + ".o")
         copy.write_text(code, encoding="utf-8")
@@ -204,7 +204,7 @@ def atomic_text(path, text):
 
 
 class Editor:
-    def __init__(self, desktop, executable, folder, layout, model, fixture, environment, timeout):
+    def __init__(self, desktop, executable, folder, layout, model, fixture, environment, timeout, *, scene_arguments=None):
         self.desktop, self.folder, self.timeout = desktop, folder, timeout
         self.serial = 0
         self.window = None
@@ -218,9 +218,10 @@ class Editor:
                   "VK_LOADER_LAYERS_DISABLE": "~implicit~", "XDG_SESSION_TYPE": "x11"}
         command = [str(executable), "--validation", "--msaa", "1", "--no-taa", "--no-bloom", "--no-ddgi",
                    "--no-ray-query", "--no-native-ray-cache", "--render-technique", "deferred-raster",
-                   "--width", str(width), "--height", str(height), "--editor-layout", str(layout),
-                   "--model", str(model), "--camera-position", *map(str, fixture["cameraPosition"]),
-                   "--camera-target", "0", "0", "0", "--camera-fov", "43"]
+                   "--width", str(width), "--height", str(height), "--editor-layout", str(layout)]
+        command.extend(scene_arguments if scene_arguments is not None else [
+            "--model", str(model), "--camera-position", *map(str, fixture["cameraPosition"]),
+            "--camera-target", "0", "0", "0", "--camera-fov", "43"])
         with self.log_path.open("wb") as stream:
             self.process = subprocess.Popen(command, cwd=folder, env=config, stdout=stream, stderr=subprocess.STDOUT)
 

@@ -561,6 +561,7 @@ struct RendererFrontend::LiveCamerasState {
   GroupClock group;
   TileId nextId{1};
   std::uint64_t nextMediaId{1};
+  std::uint64_t previewUploadCopies{}, previewUploadBytes{};
   std::string message;
 
   [[nodiscard]] Tile* find(TileId id) const {
@@ -1338,6 +1339,7 @@ struct RendererFrontend::LiveCamerasState {
     }
     json["cameraPlayer"] = {{"tileCount", tiles.size()}, {"columns", controls.columns()}, {"capturePolicy", "operatorUi"},
         {"pinnedTile", optionalJson(controls.pinnedTile())}, {"gpuBytes", gpuBytes}, {"retainedRgbaBytes", rgbaBytes},
+        {"previewUpload", {{"copies", previewUploadCopies}, {"rgbaBytes", previewUploadBytes}}},
         {"decodersClosing", retired.pending()}, {"session", {{"loaded", bool(catalog)}, {"cursorNs", group.cursor},
         {"playing", group.playing}, {"speed", group.speed},
         {"assetId", sessionAsset ? Json(sessionAsset->id) : Json(nullptr)}}}, {"tiles", std::move(rows)}};
@@ -1583,7 +1585,11 @@ void RendererFrontend::commitLiveCameraUploads() {
   const auto now = Clock::now();
   for (const auto& [id, slot] : state.frameSlots[frame_.currentFrame]) {
     if (!slot) continue;
-    if (slot->pendingSerial) slot->uploadedSerial = std::exchange(slot->pendingSerial, 0);
+    if (slot->pendingSerial) {
+      slot->uploadedSerial = std::exchange(slot->pendingSerial, 0);
+      ++state.previewUploadCopies;
+      state.previewUploadBytes += std::uint64_t(slot->extent.width) * slot->extent.height * 4;
+    }
     const auto tile = state.find(id);
     if (!tile || tile->serial != slot->uploadedSerial) continue;
     observePresentation(*tile, now);

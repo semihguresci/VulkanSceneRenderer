@@ -40,6 +40,41 @@ Prefer application-owned small components over a large collection of unmaintaine
 
 Upstream license sources: [Dear ImGui](https://github.com/ocornut/imgui/blob/master/LICENSE.txt), [GLFW](https://github.com/glfw/glfw/blob/master/LICENSE.md), [ImGuizmo](https://github.com/CedricGuillemet/ImGuizmo/blob/master/LICENSE), [ImPlot](https://github.com/epezent/implot/blob/master/LICENSE), [Native File Dialog Extended](https://github.com/btzy/nativefiledialog-extended/blob/master/LICENSE), [Lucide](https://github.com/lucide-icons/lucide/blob/main/LICENSE). See the official [Dear ImGui docking guide](https://github.com/ocornut/imgui/wiki/Docking) for integration details.
 
+### Current editor validation
+
+The renderer uses Dear ImGui v1.93.0-docking with its GLFW and Vulkan
+backends. Docked and floating panels share one native editor window.
+Detached native platform windows are outside the current support scope on
+Windows and Linux. The Linux replay exercises X11. Wayland input and
+presentation remain unverified for this shell. Upstream documents the
+Wayland window-position limitation for detached viewports.
+[Editor controls](current-editor-controls.md) ·
+[Third-party notices](third-party-notices.md#editor-components-and-fonts) ·
+[Dear ImGui multi-viewports](https://github.com/ocornut/imgui/wiki/Multi-Viewports#issues)
+
+The native Win32 and X11 shell replays verify keyboard focus in the
+inline rename field, ordinary text entry, suppression of the global
+Open Model shortcut during entry, and Undo after commit. The Windows
+keyboard review also exercises menu and widget traversal, BIM search and
+properties, accented filenames, and numeric ruler entry. The offline
+A2UI replay exercises keyboard selection and focus in a bound form.
+[Cross-platform editor shell](https://github.com/semihguresci/VulkanSceneRenderer/pull/665) ·
+[Windows keyboard review](build-and-test.md#windows-keyboard-review) ·
+[Offline A2UI replay](a2ui-editor-surfaces.md)
+
+The [BIM editor qualification](bim-editor-qualification.md) records the
+shared IFC scene, both desktop replay procedures, and the measurements for
+the four-preview workspace.
+
+The current editor exposes keyboard navigation and visible focus.
+Windows UI Automation, Linux AT-SPI and OS screen-reader operation remain
+outside the supported workflow. Complex-script shaping, bidirectional
+editing and input method composition remain outside the verified
+text-entry scope. If a release requires screen-reader operation or
+complex-script editing, reopen the toolkit comparison and test a Flutter
+prototype against that requirement.
+[Dear ImGui scope and limitations](https://github.com/ocornut/imgui/blob/docking/docs/README.md#the-pitch)
+
 ## 3 Product and workspace model
 
 Use one shared scene engine, one selection context and one history. Rendering technique, workspace, interaction mode and display visualization are different concepts and need separate controls.

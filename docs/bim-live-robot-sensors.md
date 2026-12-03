@@ -146,10 +146,16 @@ Use these same configured feeds to [record and reopen a camera session](bim-twin
 
 Open **View → Camera player** beside **Robot Sensors**. **Sources** adds
 configured live cameras, local MP4 or Matroska recordings, and camera session
-directories. Use **Columns** to change the grid and **Pin** to enlarge one
-tile. Each tile keeps its own playback and health. **Remove** releases its
-preview and stops its decoder or live connection. Add the source again to
-reopen it.
+directories. When the workspace opens with cameras already configured, expand
+**Sources** to add more. Each tile shows its preview above its controls. Use
+**Columns** to change the grid and **Pin** to enlarge one tile. **Remove**
+releases its preview and stops its decoder or live connection. Add the source
+again to reopen it.
+
+Capture telemetry reports `cameraPlayer.previewUpload.copies` and `rgbaBytes`
+for submitted staging-to-image transfers in the current camera workspace.
+When a frame stays unchanged, each in-flight preview slot uploads it once and
+the following frames reuse its image.
 
 Live tiles show frame age and connection status. **Hold** keeps one displayed
 frame while the camera keeps receiving. **Return to live** shows the newest
