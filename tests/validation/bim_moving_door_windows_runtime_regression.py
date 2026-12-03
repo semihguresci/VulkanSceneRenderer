@@ -53,6 +53,19 @@ STATIC_BOXES = (
 )
 
 
+def fixture(source, destination):
+    # IFCSPACE bodies can draw full virtual room volumes. They are semantic
+    # volumes rather than physical colliders. Preserve the rooms and their
+    # relationships while omitting their Body geometry in this sensor fixture.
+    lines = source.read_text(encoding="ascii").splitlines()
+    for space in (87, 93, 95):
+        indexes = [index for index, line in enumerate(lines) if line.startswith(f"#{space}=IFCSPACE(")]
+        index, = indexes
+        assert lines[index].count(",#86,") == 1, lines[index]
+        lines[index] = lines[index].replace(",#86,", ",$,")
+    destination.write_text("\n".join(lines) + "\n", encoding="ascii")
+
+
 def scenario(moving=True):
     settings = {
         "version": 1, "initialFeet": START, "initialYaw": 0.0, "ticks": LAST_TICK,
@@ -409,7 +422,8 @@ def main():
     if args.managed_output:
         work = Path(tempfile.mkdtemp(prefix="run-", dir=work))
     print(f"Moving BIM door regression artifacts: {work}", flush=True)
-    model = (args.fixtures / "inspection-route-rooms.ifc").resolve(strict=True)
+    model = work / "moving-door-rooms.ifc"
+    fixture((args.fixtures / "inspection-route-rooms.ifc").resolve(strict=True), model)
     request = work / "moving-scenario.json"
     write_json(request, scenario())
     cameras = work / "camera.json"

@@ -467,9 +467,10 @@ Compare their observations at equal integer ticks. For example, at 12 Hz a
 Intermediate ticks retain their individual samples. The dataset recorder
 preserves absent samples as null. [Record synchronized BIM datasets](bim-robotics-datasets.md)
 
-The Windows native replay uses the checked-in two-room fixture and compares
-closed, mid-swing and open depths and labels against an independent ray check.
-It also verifies the combined dataset and checks that legacy playback stays static.
+The Windows native replay derives a test copy of the two-room fixture with
+the physical geometry intact and the virtual room-volume meshes omitted.
+It compares closed, mid-swing and open depths and labels against an independent
+ray check. It also verifies the combined dataset and legacy static playback.
 
 ```powershell
 cmake --build out/build/windows-release --config Release --target BimRoboticsSim VulkanSceneRenderer BimRoboticsDataset
