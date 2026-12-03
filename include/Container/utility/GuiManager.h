@@ -2996,8 +2996,19 @@ private:
     std::string layerKey, sourceDate, date;
   };
   std::optional<CameraPlacementSurfaceDateDraft> cameraPlacementSurfaceDate_;
+  struct CameraPlacementTargetRule {
+    double weight{}, minimumPixelsPerMetre{}, requiredPercent{};
+    uint32_t requiredViews{};
+    bool operator==(const CameraPlacementTargetRule&) const = default;
+  };
+  struct CameraPlacementTargetDraft {
+    uint32_t instanceId{};
+    CameraPlacementTargetRule source, values;
+  };
+  std::optional<CameraPlacementTargetDraft> cameraPlacementTargetDraft_;
   std::string cameraPlacementTargetSearch_;
   std::string cameraPlacementLabelsPath_, cameraPlacementRecipePath_, cameraPlacementSensorPath_;
+  std::string cameraPlacementLayoutFolder_;
   bool cameraPlacementVisible_{}, cameraPlacementFocus_{};
   bool photoRegistrationVisible_{}, photoRegistrationFocus_{}, photoRegistrationCheckOnly_{};
   float photoRegistrationZoom_{1.0f}, photoRegistrationWipe_{0.5f};

@@ -8,6 +8,7 @@
 #include "Container/renderer/core/SceneDataCapture.h"
 #include "Container/renderer/scene/CameraController.h"
 #include "Container/renderer/scene/SceneController.h"
+#include "Container/robotics/CameraLayout.h"
 #include "Container/robotics/CameraPlacement.h"
 #include "Container/robotics/GltfSensorLabels.h"
 #include "Container/robotics/RoboticsScene.h"
@@ -25,6 +26,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cctype>
 #include <cmath>
 #include <format>
 #include <limits>
@@ -37,6 +40,7 @@ namespace container::renderer {
 namespace {
 
 using robotics::CameraPlacementCandidate;
+using robotics::CameraPlacementTargetRequirement;
 using robotics::CameraTargetVisibility;
 using robotics::CameraTargetVisibilityResult;
 using PlacementTriangle = std::array<glm::dvec3, 3>;
@@ -46,6 +50,14 @@ constexpr uint32_t kUntrackedTarget = std::numeric_limits<uint32_t>::max();
 std::string labelMapDigest(const robotics::GltfSensorLabelMap& labels) {
   const auto canonical = robotics::serializeGltfSensorLabelManifest(labels);
   return util::FingerprintContent({reinterpret_cast<const unsigned char*>(canonical.data()), canonical.size()}).digest;
+}
+
+bool isIfcPath(const std::filesystem::path& path) {
+  auto extension = path.extension().string();
+  std::ranges::transform(extension, extension.begin(), [](unsigned char ch) {
+    return static_cast<char>(std::tolower(ch));
+  });
+  return extension == ".ifc";
 }
 
 CameraPlacementCandidate placementFromCamera(std::string name, VkExtent2D extent,
@@ -170,6 +182,11 @@ struct RendererFrontend::CameraPlacementState {
   ui::CameraPlacementUiState panel;
   std::vector<std::optional<CameraPlacementCandidate>> evaluated;
   std::vector<std::vector<CameraTargetVisibilityResult>> evidence;
+  std::vector<std::vector<robotics::CameraLayoutCameraEvidence>> layoutEvidence;
+  std::unordered_map<uint32_t, std::vector<robotics::CameraLayoutSurfaceSample>> layoutSamples;
+  std::vector<double> evaluationSeconds;
+  robotics::CameraLayoutSelection layout;
+  bool evaluateAll{};
   std::vector<uint32_t> objectInstances;
   std::unordered_map<uint32_t, TargetGeometry> targetGeometry;
   uint64_t graphIdentity{}, graphRevision{}, objectRevision{}, materialRevision{};
@@ -187,12 +204,21 @@ struct RendererFrontend::CameraPlacementState {
     panel.statusIsError = error;
   }
 
+  void clearLayout() {
+    layout = {};
+    panel.layoutRows.clear();
+  }
+
   void clearResults() {
     ++generation;
     panel.busy = false;
     evaluated.assign(recipe.candidates.size(), std::nullopt);
     evidence.assign(recipe.candidates.size(), {});
-    panel.layoutRows.clear();
+    layoutEvidence.assign(recipe.candidates.size(), {});
+    layoutSamples.clear();
+    evaluationSeconds.assign(recipe.candidates.size(), 0.0);
+    evaluateAll = false;
+    clearLayout();
     for (auto& candidate : panel.candidates)
       candidate.results.clear();
   }
@@ -200,20 +226,36 @@ struct RendererFrontend::CameraPlacementState {
   void syncCandidates() {
     panel.candidates.clear();
     for (const auto& candidate : recipe.candidates)
-      panel.candidates.push_back({.name = candidate.name, .calibration = candidate.settings});
+      panel.candidates.push_back({.name = candidate.name, .calibration = candidate.settings,
+                                  .includedInLayout = candidate.includedInLayout});
     clearResults();
   }
 
   void updateTargetChecks() {
-    for (auto& target : panel.targets)
+    for (auto& target : panel.targets) {
       target.selected = std::ranges::binary_search(recipe.targetInstanceIds, target.instanceId);
+      if (!recipe.bimLayout) continue;
+      const auto rule = std::ranges::find(recipe.bimLayout->targets, target.instanceId,
+                                          &CameraPlacementTargetRequirement::instanceId);
+      if (rule == recipe.bimLayout->targets.end()) continue;
+      target.weight = rule->weight;
+      target.minimumPixelsPerMetre = rule->minimumPixelsPerMetre;
+      target.requiredViews = rule->requiredViews;
+      target.requiredFraction = rule->requiredFraction;
+    }
   }
 
-  void bindOutdoor(const BimManager& bim, const BimDrawFilter& filter) {
+  void bindBim(const BimManager& bim, const BimDrawFilter& filter) {
     using Key = std::pair<std::string, std::string>;
-    std::vector<Key> selected;
+    std::map<Key, CameraPlacementTargetRequirement> selected;
     for (const auto id : recipe.targetInstanceIds) {
-      if (id > 0 && id <= bimTargetKeys.size()) selected.push_back(bimTargetKeys[id - 1]);
+      if (id == 0 || id > bimTargetKeys.size()) continue;
+      CameraPlacementTargetRequirement requirement{.instanceId = id};
+      if (recipe.bimLayout) {
+        const auto rule = std::ranges::find(recipe.bimLayout->targets, id, &CameraPlacementTargetRequirement::instanceId);
+        if (rule != recipe.bimLayout->targets.end()) requirement = *rule;
+      }
+      selected.emplace(bimTargetKeys[id - 1], requirement);
     }
     std::vector<uint32_t> triangleCounts(bim.objectData().size());
     for (const auto& draw : bim.opaqueDrawCommands()) {
@@ -221,7 +263,7 @@ struct RendererFrontend::CameraPlacementState {
     }
     std::map<Key, std::vector<uint32_t>> objects;
     for (const auto& meta : bim.elementMetadata()) {
-      if (meta.geometryKind == BimGeometryKind::Mesh && !meta.guid.empty() && !meta.sourceId.empty() &&
+      if (meta.geometryKind == BimGeometryKind::Mesh && !meta.guid.empty() &&
           IfcTerrainLayerKey(meta.sourceId).empty() && meta.objectIndex < triangleCounts.size() &&
           triangleCounts[meta.objectIndex] != 0)
         objects[{std::string(meta.sourceId), std::string(meta.guid)}].push_back(meta.objectIndex);
@@ -230,14 +272,22 @@ struct RendererFrontend::CameraPlacementState {
     panel.targets.clear();
     objectInstances.assign(triangleCounts.size(), 0);
     std::vector<uint32_t> rebound;
+    std::vector<CameraPlacementTargetRequirement> requirements;
     for (const auto& [key, slots] : objects) {
       bimTargetKeys.push_back(key);
       const auto instanceId = static_cast<uint32_t>(bimTargetKeys.size());
       const auto meta = bim.metadataForObject(slots.front());
       const auto name = meta && !meta->displayName.empty() ? meta->displayName : std::string_view(key.second);
-      const bool checked = std::ranges::find(selected, key) != selected.end();
-      panel.targets.push_back({instanceId, std::format("{} · {}", name, key.first), checked});
-      if (checked) rebound.push_back(instanceId);
+      const auto selection = selected.find(key);
+      const bool checked = selection != selected.end();
+      panel.targets.push_back({instanceId, key.first.empty() || !bim.loadedSourcePath().empty()
+          ? std::string(name) : std::format("{} · {}", name, key.first), checked});
+      if (checked) {
+        rebound.push_back(instanceId);
+        auto requirement = selection->second;
+        requirement.instanceId = instanceId;
+        requirements.push_back(requirement);
+      }
       for (const auto slot : slots) {
         objectInstances[slot] = instanceId;
         if (!checked || !bim.objectMatchesFilter(slot, filter)) continue;
@@ -255,17 +305,21 @@ struct RendererFrontend::CameraPlacementState {
       }
     }
     recipe.targetInstanceIds = std::move(rebound);
+    if (recipe.bimLayout) recipe.bimLayout->targets = std::move(requirements);
+    updateTargetChecks();
     labelsMatch = true;
   }
 };
 
 void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& viewportBounds) {
   if (!subs_.guiManager->cameraPlacementVisible()) {
-    if (cameraPlacement_ && (cameraPlacement_->panel.busy || cameraPlacementViewActive())) {
-      clearCameraPlacementView();
-      if (cameraPlacement_->panel.busy) {
+    if (cameraPlacement_) {
+      if (cameraPlacement_->panel.busy || cameraPlacement_->evaluateAll || cameraPlacementViewActive())
+        clearCameraPlacementView();
+      if (cameraPlacement_->panel.busy || cameraPlacement_->evaluateAll) {
         ++cameraPlacement_->generation;
         cameraPlacement_->panel.busy = false;
+        cameraPlacement_->evaluateAll = false;
         cameraPlacement_->status("Camera evaluation cancelled");
       }
     }
@@ -280,19 +334,32 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
   const auto extent = svc_.swapChainManager.extent();
   const auto* bim = subs_.bimManager.get();
   const std::string siteKey(ifcFederationWorkspaceKey());
-  const bool outdoor = !siteKey.empty() && bim && bim->hasScene() && bim->modelMetersPerRendererUnit().has_value();
+  const auto directPath = bim && siteKey.empty() ? bim->loadedSourcePath() : std::filesystem::path{};
+  const bool metricBim = bim && bim->hasScene() && bim->modelMetersPerRendererUnit().has_value() &&
+      (!siteKey.empty() || isIfcPath(directPath));
+  const auto sourceKey = metricBim ? (siteKey.empty() ? util::pathToUtf8(directPath) : siteKey) : std::string{};
+  const auto layers = metricBim && !siteKey.empty() ? ifcCameraCoverageLayers() : std::vector<IfcCameraCoverageLayer>{};
+  const bool hasGround = std::ranges::any_of(layers, [](const auto& layer) {
+    return layer.layer.terrain->role == util::SiteTerrainRole::Ground;
+  });
   const bool directGltf = scene.projectSourceInventory() && !scene.hasLinkedScene() &&
       !(subs_.bimManager && subs_.bimManager->hasScene()) && !scene.gaussianSplatAsset();
-  if (state.siteKey != (outdoor ? siteKey : std::string{})) {
+  if (state.siteKey != sourceKey) {
     clearCameraPlacementView();
     state = CameraPlacementState{};
-    if (outdoor) {
-      state.siteKey = siteKey;
-      state.recipe.outdoor.emplace();
-    }
+    state.siteKey = sourceKey;
+    if (metricBim && !hasGround) state.recipe.bimLayout.emplace();
   }
+  if (hasGround && !state.recipe.outdoor) {
+    state.recipe.outdoor.emplace();
+    if (state.recipe.bimLayout) state.recipe.outdoor->cameraBudget = state.recipe.bimLayout->cameraBudget;
+    state.clearResults();
+  }
+  const bool outdoor = state.recipe.outdoor.has_value();
+  const bool weighted = state.recipe.bimLayout.has_value();
+  panel.bim = metricBim;
   panel.outdoor = outdoor;
-  const auto layers = outdoor ? ifcCameraCoverageLayers() : std::vector<IfcCameraCoverageLayer>{};
+  panel.weightedLayout = weighted;
   const IfcCameraCoverageLayer* ground = nullptr;
   const IfcCameraCoverageLayer* surface = nullptr;
   panel.terrainLayers.clear();
@@ -319,9 +386,10 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
     panel.includeSurface = site->includeSurface;
     panel.cameraBudget = site->cameraBudget;
   }
+  if (weighted) panel.cameraBudget = state.recipe.bimLayout->cameraBudget;
   panel.cameraView = cameraPlacementViewActive();
   const auto* authoredView = panel.cameraView ? nullptr : renderCameraOverride();
-  panel.canAddViewport = (directGltf || outdoor) && !panel.cameraView &&
+  panel.canAddViewport = (directGltf || metricBim) && !panel.cameraView &&
       (authoredView ? !authoredView->orthographic :
           subs_.cameraController && !subs_.cameraController->isOrthographic() && subs_.cameraController->camera());
   panel.authoredCameras.clear();
@@ -335,7 +403,7 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
     }
   }
 
-  const auto outdoorFilter = outdoor ? std::optional(cameraPlacementBimFilter()) : std::nullopt;
+  const auto bimFilter = metricBim ? std::optional(cameraPlacementBimFilter()) : std::nullopt;
   const auto publishBindings = [&] {
     state.graphIdentity = sceneGraph_.identity();
     state.graphRevision = sceneGraph_.revision();
@@ -343,12 +411,12 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
     state.materialRevision = scene.materialRevision();
     state.bimMetadataRevision = bim ? bim->metadataRevision() : 0;
     state.bimObjectRevision = bim ? bim->objectDataRevision() : 0;
-    state.outdoorFilter = outdoorFilter;
+    state.outdoorFilter = bimFilter;
     state.labelsMatch = false;
     state.objectInstances.clear();
     state.targetGeometry.clear();
-    if (outdoor) {
-      state.bindOutdoor(*bim, *outdoorFilter);
+    if (metricBim) {
+      state.bindBim(*bim, *bimFilter);
       return;
     }
     if (!state.labels || !directGltf)
@@ -385,11 +453,11 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
     state.labelsMatch = true;
   };
 
-  const bool visibilityChanged = state.outdoorFilter != outdoorFilter;
+  const bool visibilityChanged = state.outdoorFilter != bimFilter;
   if (state.graphIdentity != sceneGraph_.identity() || state.graphRevision != sceneGraph_.revision() ||
       state.objectRevision != controller.objectDataRevision() || state.materialRevision != scene.materialRevision() ||
       visibilityChanged ||
-      (outdoor && (state.bimMetadataRevision != bim->metadataRevision() || state.bimObjectRevision != bim->objectDataRevision()))) {
+      (metricBim && (state.bimMetadataRevision != bim->metadataRevision() || state.bimObjectRevision != bim->objectDataRevision()))) {
     const bool reportVisibilityChange = visibilityChanged && (panel.busy ||
         std::ranges::any_of(state.evaluated, [](const auto& candidate) { return candidate.has_value(); }));
     if (panel.busy) clearCameraPlacementView();
@@ -404,16 +472,46 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
   }
   if (state.extent.width != extent.width || state.extent.height != extent.height) {
     state.extent = extent;
+    if (cameraPlacementViewActive()) clearCameraPlacementView();
     if (std::ranges::any_of(state.evaluated, [](const auto& candidate) { return candidate.has_value(); }))
       state.status("Framebuffer resized. Evaluate the cameras on the new pixel grid.");
     state.clearResults();
   }
-  const bool readyOutdoor = outdoor && ground && (!state.recipe.outdoor->includeSurface ||
-      (surface && robotics::isCameraPlacementSurfaceDate(state.recipe.outdoor->surfaceDate)));
-  panel.canEvaluate = (directGltf || readyOutdoor) && state.labelsMatch && !state.recipe.targetInstanceIds.empty() &&
+  const bool readyBim = metricBim && (!outdoor || (ground && (!state.recipe.outdoor->includeSurface ||
+      (surface && robotics::isCameraPlacementSurfaceDate(state.recipe.outdoor->surfaceDate)))));
+  const bool canEvaluateScene = (directGltf || readyBim) && state.labelsMatch && !state.recipe.targetInstanceIds.empty();
+  panel.canEvaluate = canEvaluateScene &&
       panel.activeCandidate && *panel.activeCandidate < state.recipe.candidates.size();
   panel.canOptimize = outdoor && !state.recipe.targetInstanceIds.empty() && !state.evidence.empty() &&
       std::ranges::all_of(state.evidence, [&](const auto& row) { return row.size() == state.recipe.targetInstanceIds.size(); });
+  panel.canEvaluateAll = false;
+  panel.canExportLayout = weighted && !state.layout.steps.empty();
+  panel.estimatedCompute.clear();
+  panel.evaluationProgress.clear();
+  if (weighted) {
+    size_t complete = 0, pending = 0;
+    double measuredSeconds = 0;
+    for (size_t index = 0; index < state.recipe.candidates.size(); ++index) {
+      if (!state.recipe.candidates[index].includedInLayout) continue;
+      if (state.layoutEvidence[index].empty()) ++pending;
+      else {
+        ++complete;
+        measuredSeconds += state.evaluationSeconds[index];
+      }
+    }
+    panel.canEvaluateAll = canEvaluateScene && pending != 0 && !state.evaluateAll;
+    panel.canOptimize = canEvaluateScene && complete != 0 && pending == 0;
+    if (complete + pending > 0) {
+      panel.evaluationProgress = std::format("{} of {} eligible options evaluated", complete, complete + pending);
+      if (complete == 0)
+        panel.estimatedCompute = "The first camera measures the evaluation time.";
+      else if (pending)
+        panel.estimatedCompute = std::format("Estimated evaluation remaining {:.2f} s",
+                                              measuredSeconds * double(pending) / double(complete));
+      else
+        panel.estimatedCompute = std::format("Camera evaluation took {:.2f} s", measuredSeconds);
+    }
+  }
 
   const auto activeCandidate = [&]() -> const CameraPlacementCandidate& {
     if (!panel.activeCandidate)
@@ -428,12 +526,23 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
   const auto setView = [&] {
     const auto candidate = effectiveCandidate();
     try {
-      setCameraPlacementView(candidate.settings, candidate.frame, outdoor);
+      setCameraPlacementView(candidate.settings, candidate.frame, metricBim);
     } catch (...) {
       clearCameraPlacementView();
       throw;
     }
     panel.cameraView = true;
+  };
+  const auto recipeSource = [&] {
+    if (!metricBim) throw std::runtime_error("Open the matching IFC model or workspace first");
+    const auto path = siteKey.empty() ? directPath : outdoor ? ifcCameraCoverageWorkspacePath() : savedIfcWorkspacePath();
+    const auto fingerprint = util::FingerprintFileContent(path);
+    if (siteKey.empty()) {
+      const auto revisions = bim->modelSourceFingerprints();
+      if (revisions.size() != 1 || revisions.front() != fingerprint)
+        throw std::runtime_error("The IFC file changed. Reopen its verified revision.");
+    }
+    return std::pair{path, fingerprint};
   };
 
   const auto updateLabels = [&](const std::filesystem::path& path, std::string_view requiredDigest,
@@ -479,9 +588,9 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
 
   const auto evaluate = [&] {
     auto candidate = effectiveCandidate();
-    if (!panel.canEvaluate)
+    if (!canEvaluateScene)
       throw std::runtime_error(outdoor ? "Select an available DTM, set the surface date if used, and choose a target"
-                                       : "Load the matching labels and select at least one target");
+                                       : "Select at least one target with available model geometry");
     robotics::CameraPlacementTerrainQuery query;
     if (outdoor) {
       const auto useSurface = state.recipe.outdoor->includeSurface;
@@ -490,6 +599,12 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
     refreshSceneObjectData();
     publishBindings();
     const auto candidateIndex = panel.activeCandidate.value();
+    const auto authoredCalibration = activeCandidate().settings;
+    state.clearLayout();
+    state.evaluated.at(candidateIndex).reset();
+    state.evidence.at(candidateIndex).clear();
+    state.layoutEvidence.at(candidateIndex).clear();
+    panel.candidates.at(candidateIndex).results.clear();
 
     const auto targetIds = state.recipe.targetInstanceIds;
     std::unordered_map<uint32_t, uint32_t> targetIndices;
@@ -506,31 +621,35 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
     const auto materials = state.materialRevision;
     const auto bimMetadata = state.bimMetadataRevision;
     const auto bimObjects = state.bimObjectRevision;
-    const auto scale = outdoor ? bimViewpointMetresPerRendererUnit() : 1.0;
+    const auto scale = metricBim ? bimViewpointMetresPerRendererUnit() : 1.0;
     const auto generation = ++state.generation;
     const auto settings = candidate.settings;
     const auto frame = candidate.frame;
+    const auto started = std::chrono::steady_clock::now();
     requestCameraPlacementReadback(settings, frame,
         [this, weak = std::weak_ptr<CameraPlacementState>(cameraPlacement_), generation, candidateIndex,
-         identity, revision, objects, materials, bimMetadata, bimObjects, scale, outdoor, outdoorFilter,
-         query = std::move(query), candidate = std::move(candidate), targetIds,
+         identity, revision, objects, materials, bimMetadata, bimObjects, scale, outdoor, metricBim, weighted, bimFilter,
+         started, authoredCalibration, query = std::move(query), candidate = std::move(candidate), targetIds,
          slotTargets = std::move(slotTargets)](
             std::span<const SceneDataCapturePixel> pixels, std::string_view error) {
       const auto review = weak.lock();
       if (!review || review->generation != generation) return;
       review->panel.busy = false;
       if (!error.empty()) {
+        review->evaluateAll = false;
         review->status(std::string(error), true);
         return;
       }
       if (sceneGraph_.identity() != identity || sceneGraph_.revision() != revision ||
           subs_.sceneController->objectDataRevision() != objects || subs_.sceneManager->materialRevision() != materials ||
-          (outdoor && (!subs_.bimManager || subs_.bimManager->metadataRevision() != bimMetadata ||
+          (metricBim && (!subs_.bimManager || subs_.bimManager->metadataRevision() != bimMetadata ||
                        subs_.bimManager->objectDataRevision() != bimObjects))) {
+        review->evaluateAll = false;
         review->status("Scene changed during camera evaluation. Evaluate the camera again.", true);
         return;
       }
-      if (outdoorFilter && cameraPlacementBimFilter() != *outdoorFilter) {
+      if (bimFilter && cameraPlacementBimFilter() != *bimFilter) {
+        review->evaluateAll = false;
         review->status("BIM visibility changed during camera evaluation. Evaluate the cameras again.", true);
         return;
       }
@@ -539,34 +658,33 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
         std::vector<float> depth;
         std::vector<uint32_t> instanceIds;
         depth.reserve(pixels.size());
-        if (outdoor) instanceIds.resize(pixels.size());
+        if (metricBim) instanceIds.resize(pixels.size());
         for (size_t sample = 0; sample < pixels.size(); ++sample) {
           const auto& pixel = pixels[sample];
           depth.push_back(pixel.depth);
-          if (outdoor && (pixel.objectId & 0xc0000000u) != 0x80000000u) continue;
+          if (metricBim && (pixel.objectId & 0xc0000000u) != 0x80000000u) continue;
           const auto id = pixel.objectId & 0x3fffffffu;
           if (id == 0 || id > slotTargets.size()) continue;
           const auto target = slotTargets[id - 1];
           if (target == kUntrackedTarget) continue;
           ++visible[target];
-          if (outdoor) instanceIds[sample] = targetIds[target];
+          if (metricBim) instanceIds[sample] = targetIds[target];
         }
         std::vector<ui::CameraPlacementUiResult> rows;
         std::vector<CameraTargetVisibilityResult> evidenceRows;
+        std::vector<robotics::CameraLayoutCameraEvidence> layoutRows;
         const auto toRep103 = robotics::rendererToRosTransform(scale);
         for (size_t index = 0; index < targetIds.size(); ++index) {
           std::vector<PlacementTriangle> triangles;
           const auto geometry = review->targetGeometry.find(targetIds[index]);
-          if ((outdoor || visible[index] == 0) && geometry != review->targetGeometry.end()) {
-            if (geometry->second.triangleCount > robotics::kCameraPlacementMaxTargetTriangles) {
-              evidenceRows.push_back({.analysisLimited = true});
-              rows.push_back(placementResult(targetIds[index], evidenceRows.back()));
-              continue;
-            }
+          const bool needTriangles = weighted ? !review->layoutSamples.contains(targetIds[index]) :
+              (outdoor || visible[index] == 0);
+          if (needTriangles && geometry != review->targetGeometry.end() &&
+              geometry->second.triangleCount <= robotics::kCameraPlacementMaxTargetTriangles) {
             triangles.reserve(geometry->second.triangleCount);
             for (const auto& draw : geometry->second.draws) {
               for (uint32_t ordinal = 0; ordinal < draw.triangleCount; ++ordinal) {
-                const auto face = outdoor ? subs_.bimManager->measurementSourceFace(draw.node, ordinal)
+                const auto face = metricBim ? subs_.bimManager->measurementSourceFace(draw.node, ordinal)
                                           : subs_.sceneController->measurementSourceFace(draw.node, ordinal);
                 if (!face) continue;
                 PlacementTriangle triangle;
@@ -577,6 +695,28 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
             }
             if (triangles.size() != geometry->second.triangleCount) triangles.clear();
           }
+          if (weighted) {
+            if (needTriangles)
+              review->layoutSamples.emplace(targetIds[index], robotics::sampleCameraLayoutSurface(triangles));
+            const auto& samples = review->layoutSamples.at(targetIds[index]);
+            const auto& requirement = review->recipe.bimLayout->targets.at(index);
+            auto evidence = robotics::evaluateCameraLayoutSurface(candidate, authoredCalibration, samples, depth,
+                instanceIds, targetIds[index], requirement.minimumPixelsPerMetre, query);
+            const auto covered = std::ranges::count(evidence.samples, robotics::CameraLayoutSampleState::Covered);
+            rows.push_back({.instanceId = targetIds[index], .visiblePixels = visible[index],
+                .status = samples.empty() ? "Unresolved" : covered > 0 ? "Confirmed" : "Uncovered",
+                .detail = samples.empty() ? "No qualified target surface geometry" :
+                    std::format("{} of {} surface samples confirmed · {} visibility disagreements",
+                                  covered, samples.size(), evidence.disagreements)});
+            layoutRows.push_back(std::move(evidence));
+            continue;
+          }
+          if (needTriangles && geometry != review->targetGeometry.end() &&
+              geometry->second.triangleCount > robotics::kCameraPlacementMaxTargetTriangles) {
+            evidenceRows.push_back({.analysisLimited = true});
+            rows.push_back(placementResult(targetIds[index], evidenceRows.back()));
+            continue;
+          }
           auto evidence = outdoor ? robotics::analyzeOutdoorCameraTargetVisibility(candidate, triangles, depth,
                   instanceIds, targetIds[index], query)
               : robotics::analyzeCameraTargetVisibility(candidate, triangles, depth, visible[index]);
@@ -586,17 +726,39 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
         review->panel.candidates.at(candidateIndex).results = std::move(rows);
         review->evaluated.at(candidateIndex) = candidate;
         review->evidence.at(candidateIndex) = std::move(evidenceRows);
-        review->panel.layoutRows.clear();
+        review->layoutEvidence.at(candidateIndex) = std::move(layoutRows);
+        review->evaluationSeconds.at(candidateIndex) =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         review->status(std::format("{} evaluated at {} × {}", candidate.name,
                                   candidate.settings.width, candidate.settings.height));
       } catch (const std::exception& issue) {
+        review->evaluateAll = false;
         review->status(issue.what(), true);
       }
-    }, outdoorFilter ? &*outdoorFilter : nullptr);
+    }, bimFilter ? &*bimFilter : nullptr);
     panel.busy = true;
     panel.cameraView = true;
     state.status("Evaluating camera visibility…");
   };
+
+  if (state.evaluateAll && !panel.busy) {
+    const auto next = std::ranges::find_if(state.recipe.candidates, [&](const auto& candidate) {
+      const size_t index = &candidate - state.recipe.candidates.data();
+      return candidate.includedInLayout && state.layoutEvidence[index].empty();
+    });
+    if (next == state.recipe.candidates.end()) {
+      state.evaluateAll = false;
+      state.status("All eligible camera options evaluated. Choose Optimize layout.");
+    } else {
+      panel.activeCandidate = static_cast<size_t>(next - state.recipe.candidates.begin());
+      try {
+        evaluate();
+      } catch (const std::exception& error) {
+        state.evaluateAll = false;
+        state.status(error.what(), true);
+      }
+    }
+  }
 
   if (const auto action = subs_.guiManager->drawCameraPlacementWindow(viewportBounds, panel)) {
     using Kind = ui::CameraPlacementUiActionKind;
@@ -608,41 +770,53 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
           break;
         case Kind::LoadRecipe: {
           auto recipe = robotics::loadCameraPlacementRecipe(util::pathFromUtf8(action->path));
-          if (recipe.outdoor) {
-            if (!outdoor) throw std::runtime_error("Open the matching IFC site workspace first");
-            const auto path = ifcCameraCoverageWorkspacePath();
-            if (util::FingerprintFileContent(path) != recipe.outdoor->workspaceFingerprint)
-              throw std::runtime_error("The IFC workspace differs from the saved camera recipe");
-            const auto checkLayer = [&](const auto& reference, util::SiteTerrainRole role) {
-              const auto* layer = terrainLayer(layers, reference.key, role);
-              if (!layer || layer->layer.fingerprint != reference.fingerprint)
-                throw std::runtime_error("A terrain layer is unavailable or differs from the saved camera recipe");
-            };
-            checkLayer(recipe.outdoor->ground, util::SiteTerrainRole::Ground);
-            if (recipe.outdoor->surface) checkLayer(*recipe.outdoor->surface, util::SiteTerrainRole::Surface);
+          if (recipe.outdoor || recipe.bimLayout) {
+            const auto [path, fingerprint] = recipeSource();
+            if (recipe.bimLayout) {
+              if (fingerprint != recipe.bimLayout->sourceFingerprint)
+                throw std::runtime_error("The IFC model or workspace differs from the saved camera recipe");
+              recipe.bimLayout->sourcePath = path;
+            }
+            if (recipe.outdoor) {
+              if (!outdoor || fingerprint != recipe.outdoor->workspaceFingerprint)
+                throw std::runtime_error("The IFC workspace differs from the saved terrain camera recipe");
+              const auto checkLayer = [&](const auto& reference, util::SiteTerrainRole role) {
+                const auto* layer = terrainLayer(layers, reference.key, role);
+                if (!layer || layer->layer.fingerprint != reference.fingerprint)
+                  throw std::runtime_error("A terrain layer is unavailable or differs from the saved camera recipe");
+              };
+              checkLayer(recipe.outdoor->ground, util::SiteTerrainRole::Ground);
+              if (recipe.outdoor->surface) checkLayer(*recipe.outdoor->surface, util::SiteTerrainRole::Surface);
+              recipe.outdoor->workspacePath = path;
+            }
             for (const auto id : recipe.targetInstanceIds) {
               if (id == 0 || id > state.bimTargetKeys.size())
                 throw std::runtime_error("An IFC target is unavailable in the active workspace");
             }
-            recipe.outdoor->workspacePath = path;
             clearCameraPlacementView();
           } else {
             updateLabels(recipe.labelPath, recipe.labelSha256, recipe.targetInstanceIds);
           }
           state.recipe = std::move(recipe);
           state.syncCandidates();
-          if (outdoor) publishBindings();
+          if (metricBim) publishBindings();
           panel.activeCandidate = state.recipe.candidates.empty() ? std::nullopt : std::optional<size_t>{0};
           state.status("Camera recipe loaded");
           break;
         }
         case Kind::SaveRecipe: {
-          if (outdoor) {
-            if (!ground || (state.recipe.outdoor->surface && !surface))
-              throw std::runtime_error("Choose available terrain layers before saving the camera recipe");
-            const auto path = ifcCameraCoverageWorkspacePath();
-            state.recipe.outdoor->workspacePath = path;
-            state.recipe.outdoor->workspaceFingerprint = util::FingerprintFileContent(path);
+          if (metricBim) {
+            const auto [path, fingerprint] = recipeSource();
+            if (outdoor) {
+              if (!ground || (state.recipe.outdoor->surface && !surface))
+                throw std::runtime_error("Choose available terrain layers before saving the camera recipe");
+              state.recipe.outdoor->workspacePath = path;
+              state.recipe.outdoor->workspaceFingerprint = fingerprint;
+            }
+            if (weighted) {
+              state.recipe.bimLayout->sourcePath = path;
+              state.recipe.bimLayout->sourceFingerprint = fingerprint;
+            }
           }
           robotics::writeCameraPlacementRecipe(util::pathFromUtf8(action->path), state.recipe);
           state.status("Camera recipe saved");
@@ -651,7 +825,7 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
         case Kind::ExportSensorSpec: {
           const auto& evaluated = state.evaluated.at(panel.activeCandidate.value());
           robotics::writeCameraPlacementSensorSpec(util::pathFromUtf8(action->path),
-                                                   evaluated ? *evaluated : effectiveCandidate());
+              weighted ? activeCandidate() : evaluated ? *evaluated : effectiveCandidate());
           state.status("Calibrated sensor specification saved");
           break;
         }
@@ -673,7 +847,7 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
           } else {
             if (!panel.canAddViewport)
               throw std::runtime_error("Switch the viewport to perspective before adding it as a candidate");
-            const auto scale = outdoor ? bimViewpointMetresPerRendererUnit() : 1.0;
+            const auto scale = metricBim ? bimViewpointMetresPerRendererUnit() : 1.0;
             if (authoredView) {
               candidate = placementFromCamera("Viewport camera", extent, authoredView->view, authoredView->projection,
                                                 authoredView->nearPlane, authoredView->farPlane, scale);
@@ -693,7 +867,9 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
           state.recipe.candidates.push_back(std::move(candidate));
           state.evaluated.emplace_back();
           state.evidence.emplace_back();
-          panel.layoutRows.clear();
+          state.layoutEvidence.emplace_back();
+          state.evaluationSeconds.push_back(0);
+          state.clearLayout();
           panel.activeCandidate = state.recipe.candidates.size() - 1;
           state.status("Camera candidate added");
           break;
@@ -704,7 +880,9 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
           panel.candidates.erase(panel.candidates.begin() + action->candidateIndex);
           state.evaluated.erase(state.evaluated.begin() + action->candidateIndex);
           state.evidence.erase(state.evidence.begin() + action->candidateIndex);
-          panel.layoutRows.clear();
+          state.layoutEvidence.erase(state.layoutEvidence.begin() + action->candidateIndex);
+          state.evaluationSeconds.erase(state.evaluationSeconds.begin() + action->candidateIndex);
+          state.clearLayout();
           panel.activeCandidate = state.recipe.candidates.empty() ? std::nullopt :
               std::optional{std::min(action->candidateIndex, state.recipe.candidates.size() - 1)};
           state.status("Camera candidate removed");
@@ -716,12 +894,16 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
         case Kind::ToggleTarget: {
           auto& targets = state.recipe.targetInstanceIds;
           const auto position = std::ranges::lower_bound(targets, action->instanceId);
+          auto* rules = weighted ? &state.recipe.bimLayout->targets : nullptr;
+          const auto rulePosition = position - targets.begin();
           if (position != targets.end() && *position == action->instanceId) {
             targets.erase(position);
+            if (rules) rules->erase(rules->begin() + rulePosition);
           } else {
             if (targets.size() >= robotics::kCameraPlacementMaxTargets)
               throw std::runtime_error("The camera recipe has reached its target limit");
             targets.insert(position, action->instanceId);
+            if (rules) rules->insert(rules->begin() + rulePosition, {.instanceId = action->instanceId});
           }
           state.updateTargetChecks();
           state.clearResults();
@@ -729,6 +911,10 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
           break;
         }
         case Kind::Evaluate: evaluate(); break;
+        case Kind::EvaluateAll:
+          if (!panel.canEvaluateAll) throw std::runtime_error("Choose targets and eligible cameras to evaluate");
+          state.evaluateAll = true;
+          break;
         case Kind::OverviewView: clearCameraPlacementView(); break;
         case Kind::CameraView: setView(); break;
         case Kind::SelectGround: {
@@ -766,14 +952,81 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
           state.recipe.outdoor->includeSurface = action->enabled;
           state.clearResults();
           break;
+        case Kind::SetWeightedLayout:
+          if (!outdoor) throw std::runtime_error("Indoor IFC comparisons use weighted surface coverage");
+          if (action->enabled && !weighted) {
+            auto& setup = state.recipe.bimLayout.emplace();
+            setup.cameraBudget = state.recipe.outdoor->cameraBudget;
+            for (const auto id : state.recipe.targetInstanceIds) setup.targets.push_back({.instanceId = id});
+          } else if (!action->enabled && weighted) {
+            for (auto& candidate : state.recipe.candidates) candidate.includedInLayout = true;
+            state.recipe.bimLayout.reset();
+          }
+          state.syncCandidates();
+          publishBindings();
+          break;
+        case Kind::EditTargetRequirement: {
+          if (!weighted) throw std::runtime_error("Enable weighted layout to set coverage requirements");
+          const CameraPlacementTargetRequirement requirement{action->instanceId, action->weight, action->minimumPixelsPerMetre,
+                                                             action->requiredViews, action->requiredFraction};
+          auto& requirements = state.recipe.bimLayout->targets;
+          const auto target = std::ranges::find(requirements, requirement.instanceId, &CameraPlacementTargetRequirement::instanceId);
+          if (target == requirements.end() || !robotics::isCameraPlacementTargetRequirementValid(requirement))
+            throw std::runtime_error("Enter valid coverage requirements for a selected target");
+          *target = requirement;
+          state.updateTargetChecks();
+          state.clearResults();
+          state.status("Target requirements updated");
+          break;
+        }
+        case Kind::SetCandidateIncluded:
+          if (!weighted) throw std::runtime_error("Enable weighted layout to exclude a camera option");
+          state.recipe.candidates.at(action->candidateIndex).includedInLayout = action->enabled;
+          panel.candidates.at(action->candidateIndex).includedInLayout = action->enabled;
+          state.clearLayout();
+          break;
         case Kind::SetCameraBudget:
-          if (!outdoor || action->cameraBudget == 0 || action->cameraBudget > robotics::kCameraPlacementMaxCandidates)
+          if (!metricBim || action->cameraBudget == 0 || action->cameraBudget > robotics::kCameraPlacementMaxCandidates)
             throw std::runtime_error("Enter a valid camera budget");
-          state.recipe.outdoor->cameraBudget = static_cast<uint32_t>(action->cameraBudget);
-          panel.layoutRows.clear();
+          if (outdoor) state.recipe.outdoor->cameraBudget = static_cast<uint32_t>(action->cameraBudget);
+          if (weighted) state.recipe.bimLayout->cameraBudget = static_cast<uint32_t>(action->cameraBudget);
+          state.clearLayout();
           break;
         case Kind::Optimize: {
-          if (!panel.canOptimize) throw std::runtime_error("Evaluate each camera in the selected terrain scenario first");
+          if (!panel.canOptimize) throw std::runtime_error("Evaluate each eligible camera option first");
+          if (weighted) {
+            const auto started = std::chrono::steady_clock::now();
+            std::vector<robotics::CameraLayoutTarget> targets;
+            for (const auto& rule : state.recipe.bimLayout->targets)
+              targets.push_back({rule, state.layoutSamples.at(rule.instanceId).size()});
+            std::vector<robotics::CameraLayoutCameraEvidence> evidence;
+            for (const auto& row : state.layoutEvidence) {
+              if (row.empty()) evidence.resize(evidence.size() + targets.size());
+              else evidence.insert(evidence.end(), row.begin(), row.end());
+            }
+            const auto budget = std::min<size_t>(state.recipe.bimLayout->cameraBudget, state.recipe.candidates.size());
+            state.clearLayout();
+            state.layout = robotics::selectCameraLayout(targets, evidence, state.recipe.candidates, budget);
+            for (const auto& step : state.layout.steps)
+              panel.layoutRows.push_back(std::format("{} · +{:.3f} weighted coverage",
+                  state.recipe.candidates[step.candidateIndex].name, step.gain));
+            size_t met = 0;
+            for (size_t index = 0; index < state.layout.targets.size(); ++index) {
+              const auto& row = state.layout.targets[index];
+              const auto& rule = targets[index].requirement;
+              const auto target = std::ranges::find(panel.targets, row.instanceId, &ui::CameraPlacementUiTarget::instanceId);
+              const bool meets = row.sampleCount != 0 &&
+                  double(row.metSamples) / double(row.sampleCount) >= rule.requiredFraction;
+              met += meets;
+              panel.layoutRows.push_back(std::format("{} · {} · {}/{} samples meet {}-view requirement ({:.0f}% needed) · "
+                  "{} blind · {} unresolved", meets ? "Met" : "Unmet", target->name, row.metSamples, row.sampleCount,
+                  rule.requiredViews, rule.requiredFraction * 100.0, row.blindSamples, row.unknownSamples));
+            }
+            const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started);
+            state.status(std::format("{} mounts meet {} of {} target requirements · score {:.3f} · selection {:.1f} ms",
+                state.layout.steps.size(), met, targets.size(), state.layout.score, elapsed.count()));
+            break;
+          }
           std::vector<robotics::CameraPlacementCoverageTarget> targets;
           for (const auto id : state.recipe.targetInstanceIds) targets.push_back({id});
           std::vector<CameraTargetVisibilityResult> evidence;
@@ -793,6 +1046,31 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
               targets.size() - layout.uncoveredTargetIds.size(), targets.size()));
           break;
         }
+        case Kind::ExportLayout: {
+          if (state.layout.steps.empty()) throw std::runtime_error("Optimize a layout before exporting its cameras");
+          if (action->path.empty()) throw std::runtime_error("Choose a folder for the camera specifications");
+          const auto destination = std::filesystem::absolute(util::pathFromUtf8(action->path));
+          if (std::filesystem::exists(destination) && !std::filesystem::is_empty(destination))
+            throw std::runtime_error("Choose a new or empty folder for the camera specifications");
+          std::filesystem::create_directories(destination);
+          std::vector<std::filesystem::path> written;
+          try {
+            for (size_t index = 0; index < state.layout.steps.size(); ++index) {
+              const auto& step = state.layout.steps[index];
+              const auto path = destination / std::format("camera-{:03}.json", index + 1);
+              robotics::writeCameraPlacementSensorSpec(path, state.recipe.candidates[step.candidateIndex]);
+              written.push_back(path);
+            }
+          } catch (...) {
+            for (const auto& path : written) {
+              std::error_code cleanupError;
+              std::filesystem::remove(path, cleanupError);
+            }
+            throw;
+          }
+          state.status(std::format("Exported {} calibrated camera specifications", written.size()));
+          break;
+        }
         case Kind::EditCalibration: {
           auto& candidate = state.recipe.candidates.at(action->candidateIndex);
           robotics::validateSensorCameraSettings(action->calibration);
@@ -803,10 +1081,13 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
             throw std::runtime_error("Use a unique name for each camera");
           candidate.name = action->name;
           candidate.settings = action->calibration;
-          panel.candidates.at(action->candidateIndex) = {.name = candidate.name, .calibration = candidate.settings};
+          panel.candidates.at(action->candidateIndex) = {.name = candidate.name, .calibration = candidate.settings,
+                                                         .includedInLayout = candidate.includedInLayout};
           state.evaluated.at(action->candidateIndex).reset();
           state.evidence.at(action->candidateIndex).clear();
-          panel.layoutRows.clear();
+          state.layoutEvidence.at(action->candidateIndex).clear();
+          state.evaluationSeconds.at(action->candidateIndex) = 0;
+          state.clearLayout();
           if (panel.cameraView) setView();
           state.status("Camera calibration updated");
           break;
@@ -817,7 +1098,7 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
     }
   }
 
-  if (cameraPlacementViewActive() || (!directGltf && !outdoor) || !subs_.guiManager->cameraPlacementVisible() ||
+  if (cameraPlacementViewActive() || (!directGltf && !metricBim) || !subs_.guiManager->cameraPlacementVisible() ||
       viewportBounds.size.x <= 0 || viewportBounds.size.y <= 0)
     return;
   auto* viewport = ImGui::GetMainViewport();
@@ -825,7 +1106,7 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
   const glm::dvec2 pixels(viewport->Size.x, viewport->Size.y);
   refreshCameraData();
   const glm::dmat4 viewProjection(buffers_.cameraData.unjitteredViewProj);
-  const auto fromRep103 = glm::inverse(robotics::rendererToRosTransform(outdoor ? bimViewpointMetresPerRendererUnit() : 1.0));
+  const auto fromRep103 = glm::inverse(robotics::rendererToRosTransform(metricBim ? bimViewpointMetresPerRendererUnit() : 1.0));
   const auto screen = [&](glm::dvec2 point) {
     return ImVec2(viewport->Pos.x + float(point.x), viewport->Pos.y + float(point.y));
   };
@@ -851,12 +1132,32 @@ void RendererFrontend::drawCameraPlacementWorkspace(const ui::GuiPanelBounds& vi
     if (const auto point = ProjectMeasurementPoint(viewProjection, pixels, (glm::dvec3(minimum) + glm::dvec3(maximum)) * 0.5))
       draw->AddText(screen(point->screenPixels), selectionColor, std::format("Target {}", id).c_str());
   }
+  if (!state.layout.steps.empty()) {
+    size_t markers = 0;
+    constexpr size_t maxMarkers = 256;
+    for (size_t target = 0; target < state.layout.targets.size() && markers < maxMarkers; ++target) {
+      const auto& result = state.layout.targets[target];
+      const auto& rule = state.recipe.bimLayout->targets[target];
+      const auto& samples = state.layoutSamples.at(result.instanceId);
+      for (size_t sample = 0; sample < samples.size() && markers < maxMarkers; ++sample) {
+        if (result.verifiedViews[sample] >= rule.requiredViews) continue;
+        const auto position = glm::dvec3(fromRep103 * glm::dvec4(samples[sample].position, 1));
+        if (const auto point = ProjectMeasurementPoint(viewProjection, pixels, position)) {
+          draw->AddCircleFilled(screen(point->screenPixels), 2.5f, selectionColor);
+          ++markers;
+        }
+      }
+    }
+  }
   for (size_t index = 0; index < state.recipe.candidates.size(); ++index) {
     const auto& candidate = state.recipe.candidates[index];
     const auto& lens = candidate.settings;
     const auto active = panel.activeCandidate == index;
-    const auto color = active ? IM_COL32(108, 199, 255, 255) : IM_COL32(149, 170, 196, 197);
-    const auto thickness = active ? 2.0f : 1.2f;
+    const bool chosen = std::ranges::find(state.layout.steps, index, &robotics::CameraLayoutStep::candidateIndex)
+        != state.layout.steps.end();
+    const auto color = chosen ? IM_COL32(107, 218, 172, 250) :
+        active ? IM_COL32(108, 199, 255, 255) : IM_COL32(149, 170, 196, 197);
+    const auto thickness = active || chosen ? 2.0f : 1.2f;
     try {
       const auto corners = robotics::twinFrustumCorners({lens.width, lens.height, lens.fx, lens.fy, lens.cx, lens.cy,
           lens.nearMeters, lens.farMeters, candidate.frame.worldFromCamera});

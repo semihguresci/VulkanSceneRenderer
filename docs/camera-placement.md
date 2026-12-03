@@ -1,9 +1,9 @@
 # Compare calibrated camera positions
 
-Open **View → Camera Placement** with a directly loaded glTF or GLB assembly or
-a saved IFC site workspace. Use Lit Deferred raster at native resolution, with
-1× MSAA and TAA disabled. This preview uses the opaque and alpha-mask triangle
-passes from calibrated capture.
+Open **View → Camera Placement** with a directly loaded glTF or GLB assembly,
+a metric IFC model, or a saved IFC federation workspace. Use Lit Deferred raster
+at native resolution, with 1× MSAA and TAA disabled. This preview uses the
+opaque and alpha-mask triangle passes from calibrated capture.
 
 ## Compare a glTF assembly
 
@@ -47,6 +47,89 @@ the nearest rendered surface must be closer than the target by more than
 0.1 mm or 20 parts per million of target depth, whichever is greater. A zero
 pixel count alone leaves the target's visibility unresolved.
 
+## Plan a weighted BIM camera layout
+
+Open an IFC model or a saved IFC federation, then open **View → Camera
+Placement**. Indoor projects use weighted surface coverage. For an outdoor
+workspace, [choose a terrain scenario](#evaluate-outdoor-ifc-coverage), then
+enable **Weighted surface coverage** under **Camera layout**.
+
+1. In **3D overview**, position the perspective viewport at each proposed
+   mounting point and choose **Add viewport camera**. In **Calibration**, set
+   the output dimensions, focal lengths, principal point, and near and far
+   distances. Add another camera from the same unchanged viewport and edit
+   its calibration to compare a lens option at that mounting point. Clear
+   **Include in layout** to exclude an option from the selection.
+2. Select IFC targets, then open **Target requirements**. Set each target's
+   weight, minimum image density in pixels per metre, required number of
+   distinct views, and required percentage of the surface. Choose **Apply
+   requirements** to save those values for the target.
+3. Use **Evaluate visibility** to check one candidate, or **Evaluate all
+   candidates** to evaluate every eligible option that still needs a result.
+   The batch estimates remaining time using the mean of the completed
+   evaluations and reports their total time when complete. Changing the
+   scene or the BIM visibility filters requires a fresh evaluation.
+4. Set the **Camera budget** and choose **Optimize layout**. The editor shows
+   the weighted gain for each chosen camera and whether each target meets its
+   required surface percentage. An unmet target shows how many samples are
+   blind and how many still have unresolved evidence. Return to **3D overview**
+   to see up to 256 sample markers where the selected cameras fall short of
+   the required views.
+
+### How the layout measures coverage
+
+The evaluator uses 64 deterministic samples drawn from equal-area strata of
+each target's opaque IFC surface. A sample qualifies when it lies within the
+calibrated image and optical range, meets the minimum image density, and has
+a clear sightline. Pixel density is the smallest singular value of the
+pinhole projection on the surface tangent plane. It measures the
+least-resolved direction in pixels per metre using the camera's authored
+output dimensions and intrinsics.
+
+Visibility is checked at the preview framebuffer resolution. The evaluator
+tests for closer depth at the projected pixel centre and checks the predicted
+visibility against the rendered target ID and expected surface depth.
+Candidate results report visibility disagreements. Unresolved samples
+provide no confirmed coverage. Where the workspace has a selected terrain
+scenario, the evaluator applies its ground and optional surface intersections
+to the sightline.
+
+Selection is deterministic. At each step the editor chooses the eligible
+camera with the greatest weighted gain, breaking ties in candidate order.
+Camera positions within 1 mm share a mounting point. The score gives partial
+credit as each distinct mounting point confirms a sample, up to that target's
+required number of views. The sample contributes its full share of the
+target's weight once that requirement is met. The target result compares
+the fraction of fully confirmed surface samples with the required percentage.
+
+### Save and export a weighted layout
+
+Use **Files → Save recipe** to save a version-3 JSON recipe. It records the
+fingerprinted IFC model or federation workspace, target requirements, camera
+budget, candidate eligibility, calibrated poses, authored intrinsics and
+range, and any selected terrain scenario. Keep any referenced files in the
+same relative arrangement when moving the package. Open the matching source
+before choosing **Open recipe** and evaluate the cameras again. Version-1
+glTF and version-2 terrain comparison recipes remain supported.
+
+After optimizing, enter a new or empty **Layout export folder** and choose
+**Export layout camera specs**. The files are named `camera-001.json`,
+`camera-002.json`, and so on in selection order. Each file retains its
+authored calibration and can be passed directly to `--sensor-camera`.
+
+For example, capture the first selected pose with a standalone IFC model in
+the same frame as the layout.
+
+```powershell
+& $renderer --model room.ifc --sensor-camera out/layout/camera-001.json `
+    --sensor-output out/room-camera-001 --sensor-namespace room `
+    --render-technique deferred-raster --msaa 1 --no-taa
+```
+
+For a federated project, use geometry in the same project-local frame and
+preserve the applied IFC source placements when preparing the capture input.
+[Capture calibrated camera datasets](sensor-camera-datasets.md)
+
 ## Evaluate outdoor IFC coverage
 
 Open a saved IFC federation workspace. Under **IFC Sources**, use the same
@@ -88,18 +171,19 @@ from the model, ground or surface, with its location in project metres.
 The outdoor **Visible px** count includes the labelled model pixels that pass
 the selected elevation checks.
 
-Set **Camera budget** after evaluating the mounting positions and choose
-**Optimize layout**. The ranking uses the same visibility results as the
-manual inspection. Each step selects the camera that covers the most remaining
-verified targets, with ties resolved in candidate order. A target counts once.
-Unknown and ambiguous targets remain uncovered and can be investigated in the
-candidate results. Changing the BIM visibility filters clears earlier results
-and requires a fresh evaluation.
+With **Weighted surface coverage** cleared, set **Camera budget** after
+evaluating the mounting positions and choose **Optimize layout**. The ranking
+uses the same visibility results as the manual inspection. Each step selects
+the camera that covers the most remaining verified targets, with ties resolved
+in candidate order. A target counts once. Unknown and ambiguous targets remain
+uncovered and can be investigated in the candidate results. Changing the BIM
+visibility filters clears earlier results and requires a fresh evaluation.
 
 ### Save an outdoor comparison
 
-Save the current IFC workspace before using **Files → Save recipe**. The
-version-2 JSON recipe records the exact workspace fingerprint, registered DTM
+Save the current IFC workspace before using **Files → Save recipe**. For a
+comparison with **Weighted surface coverage** cleared, the version-2 recipe
+records the exact workspace fingerprint, registered DTM
 and optional DSM crop fingerprints, survey date, active terrain scenario,
 camera budget, target instance IDs and calibrated poses. It stores a relative
 workspace path when possible. Keep the workspace, its source files and the

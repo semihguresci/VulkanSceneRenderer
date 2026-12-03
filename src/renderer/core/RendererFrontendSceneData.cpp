@@ -544,9 +544,9 @@ void RendererFrontend::validateCameraPlacementView(VkExtent2D extent, bool outdo
       (gui && gui->gBufferViewMode() != ui::GBufferViewMode::Lit))
     throw std::runtime_error("Camera placement requires Lit Deferred raster, 1x MSAA and native resolution with TAA disabled");
   if (outdoor) {
-    if (ifcFederationWorkspaceKey().empty() || !subs_.bimManager || !subs_.bimManager->hasScene() ||
+    if (!subs_.bimManager || !subs_.bimManager->hasScene() ||
         !subs_.bimManager->modelMetersPerRendererUnit())
-      throw std::runtime_error("Outdoor camera placement requires a metric IFC site workspace");
+      throw std::runtime_error("BIM camera placement requires metric model geometry");
   } else {
     (void)cameraGltfSource();
     if ((subs_.bimManager && subs_.bimManager->hasScene()) || subs_.sceneManager->gaussianSplatAsset() ||
