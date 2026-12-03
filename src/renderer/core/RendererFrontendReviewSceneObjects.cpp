@@ -15,6 +15,7 @@
 #include "Container/utility/SwapChainManager.h"
 #include "Container/utility/TextureImageData.h"
 
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <nlohmann/json.hpp>
 
@@ -365,11 +366,32 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
   if (!authoredScene_ && !controls.visible()) return;
   if (!authoredScene_) authoredScene_ = std::make_shared<AuthoredScene>();
   auto& state = *authoredScene_;
-  controls.draw(state.document, state.status, !state.undo.empty(), !state.redo.empty());
+  std::string_view status = state.status;
+  if (status.empty() && controls.selectedNode()) {
+    const auto selected = std::ranges::find(state.document.nodes, *controls.selectedNode(), &Node::id);
+    if (selected != state.document.nodes.end() && selected->asset) {
+      if (const auto mesh = state.meshes.find({selected->id, *selected->asset}); mesh != state.meshes.end())
+        status = mesh->second.diagnostic;
+      if (const auto bim = state.bimErrors.find(selected->id); bim != state.bimErrors.end())
+        status = bim->second;
+      if (const auto image = state.images.find(*selected->asset); image != state.images.end())
+        status = image->second.error;
+    }
+  }
+  controls.draw(state.document, status, !state.undo.empty(), !state.redo.empty());
 
   const auto prepareMesh = [this](const fs::path& path) {
-    return scene::SceneManager::prepareGltfModel(util::pathToUtf8(path), 512ull * 1024 * 1024,
-        svc_.config.experimentalGltfLinkedAssets, false, svc_.config.experimentalGltfMaterials, false, true);
+    geometry::gltf::LoadOptions options;
+    options.maxInputBytes = 512ull * 1024 * 1024;
+    options.retainEncodedImages = true;
+    options.enableLinkedAssets = svc_.config.experimentalGltfLinkedAssets;
+    options.enableExperimentalMaterials = svc_.config.experimentalGltfMaterials;
+    // Authored merges retain verification data for reopening the project.
+    // The ordinary Merge command has no persistent source reference.
+    options.mergeInput = true;
+    options.fingerprintPrimarySource = true;
+    options.inventorySourceFiles = true;
+    return geometry::gltf::LoadModelWithSource(util::pathToUtf8(path), options);
   };
   for (auto& request : controls.consumeRequests()) {
     try {
@@ -525,6 +547,7 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
       }
     }
     bool graphChanged = false;
+    const auto projectMetresPerUnit = gltfMeasurementScale().value_or(1.0);
     for (const auto& [key, binding] : state.meshes) {
       const auto [id, assetId] = key;
       const auto* placed = sceneGraph_.getNode(binding.graphNode);
@@ -540,7 +563,9 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
       if (!active) continue;
       const auto* parent = sceneGraph_.getNode(placed->parent);
       const auto parentWorld = parent ? glm::dmat4(parent->worldTransform) : glm::dmat4(1.0);
-      const auto local = glm::mat4(glm::inverse(parentWorld) * target->second.world);
+      const auto* asset = findAsset(state.document, *saved);
+      const auto unitScale = asset->metresPerSourceUnit.value_or(1.0) / projectMetresPerUnit;
+      const auto local = glm::mat4(glm::scale(glm::inverse(parentWorld) * target->second.world, glm::dvec3(unitScale)));
       if (placed->localTransform != local) {
         sceneGraph_.setLocalTransform(binding.graphNode, local);
         graphChanged = true;
