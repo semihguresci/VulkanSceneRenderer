@@ -172,6 +172,8 @@ struct AppConfig {
   std::filesystem::path sensorGltfLabelTemplate;
   std::filesystem::path sensorDatasetPath;
   std::filesystem::path sensorBenchmarkPath;
+  std::filesystem::path reviewDatasetDirectory;
+  std::filesystem::path reviewAnnotationsDirectory;
   std::string sensorSourceNamespace;
   std::optional<double> sensorMetersPerRendererUnit;
   std::shared_ptr<const container::robotics::TwinReplay> bimTwinReplay;

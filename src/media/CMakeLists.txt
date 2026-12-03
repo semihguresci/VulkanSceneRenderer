@@ -9,6 +9,10 @@ target_sources(VulkanSceneRenderer_video PRIVATE CameraArchivePlayback.cpp Camer
 target_link_libraries(VulkanSceneRenderer_video PRIVATE nlohmann_json::nlohmann_json)
 if(WIN32)
     target_compile_definitions(VulkanSceneRenderer_video PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    set(ffmpeg_runtime_index "${PROJECT_BINARY_DIR}/third_party_licenses/ffmpeg-runtime.json")
+    if(NOT ENABLE_VIDEO_DECODER AND NOT ENABLE_VIDEO_ENCODER)
+        file(REMOVE "${ffmpeg_runtime_index}")
+    endif()
 endif()
 
 if(ENABLE_VIDEO_DECODER OR ENABLE_VIDEO_ENCODER)
@@ -24,6 +28,7 @@ if(ENABLE_VIDEO_DECODER OR ENABLE_VIDEO_ENCODER)
            EXISTS "${CONTAINER_FFMPEG_ROOT}/include/libswresample/version.h")
             list(APPEND video_modules swresample)
         endif()
+        set(ffmpeg_runtime_entries)
         foreach(module IN LISTS video_modules)
             string(TOUPPER "${module}" module_upper)
             set(version_header "${CONTAINER_FFMPEG_ROOT}/include/lib${module}/version_major.h")
@@ -46,9 +51,18 @@ if(ENABLE_VIDEO_DECODER OR ENABLE_VIDEO_ENCODER)
                 IMPORTED_LOCATION "${runtime}"
                 INTERFACE_INCLUDE_DIRECTORIES "${CONTAINER_FFMPEG_ROOT}/include")
             target_link_libraries(VulkanSceneRenderer_video PRIVATE ContainerVideo::${module})
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${runtime}")
+            get_filename_component(runtime_file "${runtime}" NAME)
+            file(SHA256 "${runtime}" runtime_sha256)
+            list(APPEND ffmpeg_runtime_entries
+                "    {\"file\": \"${runtime_file}\", \"sha256\": \"${runtime_sha256}\"}")
             unset(implib)
             unset(runtime)
         endforeach()
+        list(JOIN ffmpeg_runtime_entries ",\n" ffmpeg_runtime_json)
+        file(CONFIGURE OUTPUT "${ffmpeg_runtime_index}" CONTENT
+            "{\n  \"schema\": \"container.ffmpeg-runtime\",\n  \"version\": 1,\n  \"runtime\": [\n${ffmpeg_runtime_json}\n  ]\n}\n"
+            NEWLINE_STYLE LF)
     else()
         find_package(PkgConfig REQUIRED)
         pkg_check_modules(ContainerFfmpeg REQUIRED IMPORTED_TARGET

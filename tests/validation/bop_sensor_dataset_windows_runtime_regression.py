@@ -288,7 +288,7 @@ def paeth(a, b, c):
     return min((a, b, c), key=lambda value: abs(value - target))
 
 
-def read_png(path, color, bits):
+def read_png(path, color, bits, *, width=WIDTH, height=HEIGHT):
     """Decode fixture PNGs independently of the dataset writer."""
     data = path.read_bytes()
     assert data[:8] == b"\x89PNG\r\n\x1a\n", path
@@ -306,25 +306,34 @@ def read_png(path, color, bits):
             compressed.extend(payload)
         elif kind == b"IEND":
             break
-    assert header == (WIDTH, HEIGHT, bits, color, 0, 0, 0) and pos == len(data), (path, header)
-    samples = 1 if color == 0 else 3
+    assert header == (width, height, bits, color, 0, 0, 0) and pos == len(data), (path, header)
+    samples = {0: 1, 2: 3, 6: 4}[color]
     stride = samples * bits // 8
-    size = stride * WIDTH
+    size = stride * width
     raw = zlib.decompress(compressed)
-    assert len(raw) == HEIGHT * (size + 1), path
+    assert len(raw) == height * (size + 1), path
     previous = bytes(size)
     rows = []
-    for row in range(HEIGHT):
+    for row in range(height):
         offset = row * (size + 1)
         kind = raw[offset]
         assert kind < 5, (path, kind)
         line = bytearray(raw[offset+1:offset+1+size])
-        for i in range(size):
-            left = line[i-stride] if i >= stride else 0
-            above_left = previous[i-stride] if i >= stride else 0
-            predictions = (0, left, previous[i], (left + previous[i]) // 2, paeth(left, previous[i], above_left))
-            line[i] = (line[i] + predictions[kind]) & 255
-        values = struct.unpack(f">{WIDTH * samples}{'H' if bits == 16 else 'B'}", line)
+        if kind:
+            for i in range(size):
+                left = line[i-stride] if i >= stride else 0
+                above = previous[i]
+                if kind == 1:
+                    prediction = left
+                elif kind == 2:
+                    prediction = above
+                elif kind == 3:
+                    prediction = (left + above) // 2
+                else:
+                    above_left = previous[i-stride] if i >= stride else 0
+                    prediction = paeth(left, above, above_left)
+                line[i] = (line[i] + prediction) & 255
+        values = struct.unpack(f">{width * samples}{'H' if bits == 16 else 'B'}", line)
         rows.append(values)
         previous = line
     return rows

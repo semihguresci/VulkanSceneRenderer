@@ -346,9 +346,15 @@ void RendererFrontend::processDatasetCapture() {
   if (!subs_.guiManager) return;
   auto& gui = *subs_.guiManager;
   auto requests = gui.consumeDatasetCaptureRequests();
-  if (!datasetCapture_ && requests.empty() && !gui.captureJobsVisible() && !gui.datasetReviewVisible()) return;
+  const bool startupReview = !datasetCapture_ && !svc_.config.reviewDatasetDirectory.empty();
+  if (!datasetCapture_ && !startupReview && requests.empty() && !gui.captureJobsVisible() && !gui.datasetReviewVisible()) return;
   if (!datasetCapture_) datasetCapture_ = std::make_shared<DatasetCaptureSession>();
   auto& state = *datasetCapture_;
+  if (startupReview) {
+    state.openReview(svc_.config.reviewDatasetDirectory, false);
+    state.annotationsDirectory = svc_.config.reviewAnnotationsDirectory;
+    gui.setDatasetReviewVisible(true);
+  }
   state.pollJob();
 
   for (const auto& request : requests) {
@@ -475,6 +481,21 @@ void RendererFrontend::processDatasetCapture() {
       .reviewBusy = state.reviewWorker.valid(), .reviewFromBatch = state.fromBatch, .channel = state.channel,
       .frame = state.frame, .overlays = state.overlays, .imageTextureId = reinterpret_cast<uint64_t>(state.image.descriptor),
       .maskTextureId = reinterpret_cast<uint64_t>(state.mask.descriptor)});
+}
+
+void RendererFrontend::appendDatasetReviewTelemetry(nlohmann::json& json) const {
+  if (!datasetCapture_ || !subs_.guiManager || !subs_.guiManager->datasetReviewVisible()) return;
+  const auto& state = *datasetCapture_;
+  auto& report = json["datasetReview"];
+  report = {{"directory", util::pathToUtf8(state.reviewDirectory)}, {"status", state.reviewStatus},
+      {"annotationsDirectory", util::pathToUtf8(state.annotationsDirectory)}, {"annotationsStatus", state.annotationsStatus},
+      {"frameCount", state.frameCount}, {"selectedFrame", state.selected},
+      {"imageAvailable", state.image.descriptor != VK_NULL_HANDLE},
+      {"maskAvailable", state.mask.descriptor != VK_NULL_HANDLE},
+      {"annotationBoxes", state.overlays ? state.overlays->boxes.size() : 0}};
+  if (state.frame)
+    report["frame"] = {{"index", state.frame->frameIndex}, {"sourceKind", state.frame->sourceKind},
+        {"resolution", {state.frame->width, state.frame->height}}};
 }
 
 void RendererFrontend::retireDatasetCaptureTextures() {

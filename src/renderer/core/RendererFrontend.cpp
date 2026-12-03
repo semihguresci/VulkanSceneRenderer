@@ -5142,6 +5142,7 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
     json["bimTwinReplay"] = bimTwinCaptureTelemetry();
   appendLiveRobotTelemetry(json);
   appendLiveCameraTelemetry(json);
+  appendDatasetReviewTelemetry(json);
   appendReviewSceneObjectTelemetry(json);
   const auto& camera = buffers_.cameraData;
   json["camera"] = {{"position", {camera.cameraWorldPosition.x, camera.cameraWorldPosition.y, camera.cameraWorldPosition.z}},

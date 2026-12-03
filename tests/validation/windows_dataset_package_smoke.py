@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 import os
@@ -19,6 +19,7 @@ import zipfile
 
 from bim_sensor_camera_runtime_regression import read_exr
 from ltc_package_smoke import isolated_environment, require, safe_relative, sha256
+from packaged_dataset_review_smoke import verify_shipping_review
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -203,35 +204,123 @@ def verify_annotations(directory, planes):
     return {"export": str(directory / "export.json"), "pngSha256": sha256(png), "reviewOverlays": overlays}
 
 
-def diagnose(run, cli, recipe, target, report, *, expected=0):
+def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="ready", output_status="writable",
+             check_shader_inventory=True):
     run.run(report.stem, cli, "diagnose", "--output", report, "--recipe", recipe, "--dataset-output", target, expected=expected)
     document = read_json(report)
     require((document["schema"], document["version"], document["ok"]) ==
             ("container.capture-diagnostics", 1, expected == 0), f"Unexpected explicit diagnostics report: {report}")
     require(document["captureApp"]["build"] == fingerprint(cli)
             and document["renderer"]["executable"] == fingerprint(cli.parent / "VulkanSceneRenderer.exe")
-            and document["renderer"]["status"] == "ready" and document["device"]["name"]
-            and document["backends"]["vulkanOffscreen"]["enabled"] and document["backends"]["deferredRaster"]["supported"]
+            and document["renderer"]["status"] == renderer_status
+            and document["recipe"]["supportedSchema"] == "container.sensor-capture-recipe"
             and document["recipe"]["status"] == "valid" and document["recipe"]["supportedVersion"] == 1,
             f"Missing or incorrect packaged runtime capabilities in {report}")
+    renderer = document["renderer"]
+    device, backends = document["device"], document["backends"]
+    if renderer_status == "unsupported-device":
+        require(device is None and not backends["vulkanOffscreen"]["enabled"] and not backends["deferredRaster"]["supported"]
+                and renderer["error"]["stage"] == "vulkan-device" and renderer["error"]["message"] and renderer["error"]["action"],
+                f"Missing actionable Vulkan device failure in {report}")
+    else:
+        require(device["name"] and device["driverName"] and type(device["driverVersion"]) is int
+                and backends["vulkanOffscreen"]["enabled"] and backends["vulkanOffscreen"]["transferSource"]
+                and backends["deferredRaster"]["supported"], f"Missing native Vulkan capabilities in {report}")
     manifest_path = cli.parent / "build-info.json"
+    shader_scope = "core-sensor-shaders"
     if manifest_path.is_file():
         manifest = read_json(manifest_path)
+        if any(name.startswith("spv_shaders/") and name.endswith(".spv") for name in manifest.get("runtime_sha256", {})):
+            shader_scope = "packaged-shader-inventory"
         expected_package = {key: manifest[key] for key in ("version", "source_commit", "configuration", "platform", "vulkan_api")}
         require(document["captureApp"]["package"] == document["renderer"]["package"] == expected_package,
                 f"Diagnostics did not use the installed package manifest: {report}")
         require(document["renderer"]["build"]["revision"] == manifest["source_commit"],
                 f"Packaged renderer build revision differs from build-info.json: {report}")
-    if expected == 0:
-        require(document["output"]["status"] == "writable", f"Missing writable output capability in {report}")
-    else:
-        require(document["output"]["status"] == "unwritable" and document["output"]["action"],
-                f"Missing actionable unwritable output status in {report}")
+    require(document["output"]["status"] == output_status and (output_status != "unwritable" or document["output"]["action"]),
+            f"Missing requested output capability in {report}")
+    if renderer_status == "ready" and check_shader_inventory:
+        inventory = renderer["shaderInventory"]
+        require(inventory["scope"] == shader_scope
+                and inventory["missing"] == inventory["changed"] == [], f"Incomplete runtime shader inventory in {report}")
     require(not target.exists(), f"Diagnostics created a dataset instead of just probing: {target}")
     return {"path": str(report), "sha256": sha256(report)}
 
 
-def exercise(run, runtime, recipe, exporter, user_output, *, negative_case):
+def with_icd(run, manifest):
+    overrides = {"VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES",
+                 "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE"}
+    env = {name: value for name, value in run.env.items() if name.upper() not in overrides}
+    env["VK_DRIVER_FILES"] = str(manifest)
+    return replace(run, env=env)
+
+
+def failed_runtime_checks(run, runtime, recipe, unsupported_icd):
+    cli = runtime / "ContainerCapture.exe"
+    no_icd = run.directory / "absent Vulkan driver.json"
+    require(not no_icd.exists(), "Driver failure fixture must be a nonexistent ICD manifest")
+    no_driver = diagnose(with_icd(run, no_icd), cli, recipe, run.directory / "no ICD batch",
+                         run.directory / "no-icd-diagnostics.json", expected=1, renderer_status="unsupported-device")
+    failures = {"noIcd": no_driver}
+    if unsupported_icd is not None:
+        report = run.directory / "incompatible-device-diagnostics.json"
+        detected = diagnose(with_icd(run, unsupported_icd), cli, recipe, run.directory / "incompatible device batch",
+                            report, expected=1, renderer_status="unsupported-device")
+        message = read_json(report)["renderer"]["error"]["message"]
+        reasons = message.splitlines()
+        require(len(reasons) > 1 and "No compatible Vulkan device for offscreen capture" in reasons[0]
+                and any(":" in line.strip() for line in reasons[1:]),
+                f"The ICD did not expose a detected but incompatible adapter: {message}")
+        failures["incompatibleDevice"] = {**detected, "icd": str(unsupported_icd), "reason": message}
+
+    partial = run.directory / "runtime with one unrelated shader"
+    shaders = partial / "spv_shaders"
+    shaders.mkdir(parents=True)
+    for path in (cli, runtime / "VulkanSceneRenderer.exe", *runtime.glob("*.dll")):
+        shutil.copyfile(path, partial / path.name)
+    manifest_path = runtime / "build-info.json"
+    if manifest_path.is_file():
+        shutil.copyfile(manifest_path, partial / "build-info.json")
+    unrelated = "bim_sun_hours.frag.spv"
+    original = runtime / "spv_shaders" / unrelated
+    detached = shaders / unrelated
+    shutil.copyfile(original, detached)
+    report = run.directory / "missing-shaders-diagnostics.json"
+    missing = diagnose(run, partial / cli.name, recipe, run.directory / "missing shaders batch", report,
+                       expected=1, renderer_status="missing-shaders")
+    renderer = read_json(report)["renderer"]
+    require(renderer["compiledShaderCount"] == 1 and renderer["error"]["stage"] == "compiled-shaders"
+            and renderer["error"]["action"] and "spv_shaders/scene_data_capture.comp.spv" in renderer["shaderInventory"]["missing"],
+            f"The diagnostics did not identify required shaders missing beside the installed renderer: {report}")
+    failures["incompleteShaders"] = {**missing, "onlyShader": unrelated, "inventory": renderer["shaderInventory"]}
+    shader_key = f"spv_shaders/{unrelated}"
+    if manifest_path.is_file() and shader_key in read_json(manifest_path).get("runtime_sha256", {}):
+        original_digest = sha256(original)
+        for path in original.parent.glob("*.spv"):
+            if path.name == unrelated:
+                continue
+            try:
+                os.link(path, shaders / path.name)
+            except OSError:
+                shutil.copyfile(path, shaders / path.name)
+        # This file was detached with copyfile above. All possible hardlinks remain read-only.
+        content = bytearray(detached.read_bytes())
+        content[-1] ^= 1
+        detached.write_bytes(content)
+        report = run.directory / "invalid-shaders-diagnostics.json"
+        changed = diagnose(run, partial / cli.name, recipe, run.directory / "invalid shaders batch", report,
+                           expected=1, renderer_status="invalid-shaders")
+        renderer = read_json(report)["renderer"]
+        inventory = renderer["shaderInventory"]
+        require(inventory["scope"] == "packaged-shader-inventory" and inventory["missing"] == []
+                and inventory["changed"] == [shader_key] and renderer["error"]["stage"] == "compiled-shaders"
+                and renderer["error"]["action"] and sha256(original) == original_digest,
+                f"The altered scratch shader was not identified independently of the installed payload: {report}")
+        failures["invalidShader"] = {**changed, "changedShader": shader_key, "inventory": inventory}
+    return failures
+
+
+def exercise(run, runtime, recipe, exporter, user_output, *, negative_case, unsupported_icd=None, legacy_install=False):
     cli, renderer = runtime / "ContainerCapture.exe", runtime / "VulkanSceneRenderer.exe"
     batch = user_output / "capture batch"
     plan = json.loads(run.run("plan", cli, "validate", recipe).stdout)
@@ -239,19 +328,21 @@ def exercise(run, runtime, recipe, exporter, user_output, *, negative_case):
             ("container.sensor-capture-batch", 1, 1, "offscreen"), "Unexpected native capture plan")
     require(plan["recipe"]["sha256"] == sha256(recipe) and plan["renderer"]["executable"] == fingerprint(renderer),
             "Plan used an unexpected recipe or renderer")
-    report = diagnose(run, cli, recipe, batch, run.directory / "diagnostics.json")
+    report = diagnose(run, cli, recipe, batch, run.directory / "diagnostics.json", check_shader_inventory=not legacy_install)
     if negative_case:
         # A regular file in place of the parent blocks creation for any account.
         sentinel = run.directory / "existing user file.txt"
         sentinel.write_bytes(b"Unchanged user output\n")
         blocked = sentinel / "dataset"
-        failed = diagnose(run, cli, recipe, blocked, run.directory / "unwritable-diagnostics.json", expected=1)
+        failed = diagnose(run, cli, recipe, blocked, run.directory / "unwritable-diagnostics.json",
+                          expected=1, output_status="unwritable")
         error = run.run("unwritable-capture", cli, "run", recipe, "--output", blocked, expected=1)
         diagnostic = json.loads(error.stderr)
         require(diagnostic["schema"] == "container.capture-api-error" and diagnostic["code"] == "io"
                 and "directory" in diagnostic["message"] and sentinel.read_bytes() == b"Unchanged user output\n",
                 f"Wrong unwritable output failure or changed user file: {diagnostic}")
         report["unwritableOutput"] = {**failed, "condition": "existing-regular-file-at-parent-path"}
+        report.update(failed_runtime_checks(run, runtime, recipe, unsupported_icd))
 
     events = run.run("capture", cli, "run", recipe, "--output", batch).stdout.splitlines()
     complete = json.loads(events[-1])
@@ -277,8 +368,11 @@ def exercise(run, runtime, recipe, exporter, user_output, *, negative_case):
     planes, probes = verify_pixels(sample)
     annotations = user_output / "annotation export"
     run.run("export", sys.executable, "-B", "-s", exporter, "--dataset", sample, "--output", annotations)
-    return {"batch": str(batch), "sample": str(sample), "reviewReceipt": record, "probes": probes,
-            "annotations": verify_annotations(annotations, planes), "diagnostics": report}
+    review = {"batch": str(batch), "sample": str(sample), "reviewReceipt": record, "probes": probes,
+              "annotations": verify_annotations(annotations, planes), "diagnostics": report}
+    if not legacy_install:
+        review["editorReview"] = verify_shipping_review(run, renderer, sample, annotations)
+    return review
 
 
 def installer_descriptor(executable):
@@ -348,13 +442,16 @@ def installer_lifecycle(work, timeout, v1, v2, archive):
         run.run("install-first", v1, *args, f"/DIR={install}", f"/LOG={work / 'install-first.log'}")
         installed_identity(install, first["packageVersion"])
         recipe = shutil.copytree(install / "examples" / "dataset", project / "recipe") / "capture.json"
-        smoke = exercise(run, install, recipe, install / "tools/export_sensor_annotations.py", project, negative_case=False)
+        smoke = exercise(run, install, recipe, install / "tools/export_sensor_annotations.py", project,
+                         negative_case=False, legacy_install=True)
         original = file_snapshot(project)
         run.run("upgrade", v2, *args, f"/DIR={install}", f"/LOG={work / 'upgrade.log'}")
         installed_identity(install, second["packageVersion"])
         require(file_snapshot(project) == original, "Upgrade changed user-owned recipe or dataset bytes")
         opened = run.run("inspect-upgraded", install / "ContainerCapture.exe", "sample", smoke["batch"], SAMPLE)
         require(json.loads(opened.stdout) == smoke["reviewReceipt"], "Upgraded runtime could not reopen the committed sample")
+        upgraded_review = verify_shipping_review(run, install / "VulkanSceneRenderer.exe", Path(smoke["sample"]),
+                                                 Path(smoke["annotations"]["export"]).parent, label="review-upgraded")
     finally:
         registrations = registry_rows(SMOKE_APP_ID)
         if registrations:
@@ -379,6 +476,7 @@ def installer_lifecycle(work, timeout, v1, v2, archive):
     require(file_snapshot(project) == original, "Uninstall changed user-owned recipe or dataset bytes")
     return {"appId": SMOKE_APP_ID, "versions": [first["packageVersion"], second["packageVersion"]],
             "installDirectory": str(install), "userProject": str(project), "preservedFiles": original,
+            "upgradedEditorReview": upgraded_review,
             "reopenedAfterUpgrade": True, "uninstalled": True, "ordinaryRegistrationUnchanged": True}
 
 
@@ -390,6 +488,7 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True, help="Fresh scratch evidence directory")
     parser.add_argument("--installer-v1", type=Path, help="First smoke installer plus adjacent .exe.json descriptor")
     parser.add_argument("--installer-v2", type=Path, help="Newer installer with the same smoke AppId")
+    parser.add_argument("--unsupported-icd", type=Path, help="Optional installed ICD for an adapter below the renderer's Vulkan requirements")
     parser.add_argument("--timeout", type=int, default=180, help="Timeout in seconds for each subprocess")
     args = parser.parse_args(argv)
     if os.name != "nt":
@@ -398,10 +497,14 @@ def main(argv=None):
         parser.error("Provide both smoke installer versions and an archive to exercise the installer lifecycle")
     if args.timeout <= 0:
         parser.error("Timeout must be positive")
+    unsupported_icd = args.unsupported_icd.resolve() if args.unsupported_icd else None
+    if unsupported_icd is not None and not unsupported_icd.is_file():
+        parser.error("--unsupported-icd must refer to an existing ICD manifest file")
     work = args.output.resolve()
     work.mkdir(parents=True, exist_ok=False)
     report = {"schema": "container.windows-dataset-package-smoke", "version": 1, "passed": False,
-              "scope": "development-host" if args.host_runtime else "offline-package"}
+              "scope": "development-host" if args.host_runtime else "offline-package",
+              "environmentScope": "isolated-process-with-host-vulkan"}
     try:
         run = runner(work / "runtime verification", args.timeout)
         if args.archive:
@@ -413,7 +516,7 @@ def main(argv=None):
         report["workingDirectory"] = str(run.cwd)
         userdata = work / "user output"
         userdata.mkdir()
-        report["dataset"] = exercise(run, runtime, recipe, exporter, userdata, negative_case=True)
+        report["dataset"] = exercise(run, runtime, recipe, exporter, userdata, negative_case=True, unsupported_icd=unsupported_icd)
         if args.installer_v1:
             report["installer"] = installer_lifecycle(
                 work / "isolated installer lifecycle", args.timeout, args.installer_v1.resolve(strict=True),

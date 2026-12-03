@@ -4,6 +4,8 @@ VulkanSceneRenderer is distributed under the MIT license in `LICENSE`.
 
 The packaged dataset example in `examples/dataset` is authored by
 VulkanSceneRenderer contributors and uses the repository's MIT license.
+Its files are fingerprinted in `build-info.json`. Other assets and
+datasets retain the terms of their sources.
 Installer builds include the Inno Setup distribution's license file as
 `THIRD_PARTY_LICENSES/Inno-Setup.txt`.
 
@@ -147,6 +149,25 @@ and BSD-3-Clause notices for both compiled stub headers, plus the SDK
 license-info file, in `THIRD_PARTY_LICENSES`. Redistribution of an
 OptiX-enabled executable follows NVIDIA's SDK license terms.
 [OptiX 9.1.0 SDK](https://github.com/NVIDIA/optix-dev/tree/v9.1.0) · [NVIDIA SDK license](https://github.com/NVIDIA/optix-dev/blob/v9.1.0/LICENSE.txt)
+
+## Optional FFmpeg video
+
+Windows packages built with `ENABLE_VIDEO_DECODER` or
+`ENABLE_VIDEO_ENCODER` dynamically link to shared FFmpeg DLLs selected
+from `CONTAINER_FFMPEG_ROOT`. The selected distribution's build
+configuration and bundled dependencies determine its license terms.
+
+`THIRD_PARTY_LICENSES/ffmpeg/` contains the distributor's
+`ffmpeg-redistribution.json`, applicable notices, and corresponding-source
+archives. The publisher supplies these files for the exact build, including
+applicable notices and sources for bundled libraries. The package's
+`build-info.json` records the enabled video features and the provider,
+build, and DLL hashes. The packaging check verifies the identity of the
+staged files. The publisher reviews source completeness and redistribution
+terms for the build.
+[FFmpeg distribution guidance](https://ffmpeg.org/legal.html) ·
+[Windows package instructions](https://github.com/semihguresci/VulkanSceneRenderer/blob/main/docs/build-and-test.md#package-optional-ffmpeg-video-support)
+
 # AMD FSR SDK
 
 Windows x64 packages built with optional Vulkan FSR upscaling include the signed

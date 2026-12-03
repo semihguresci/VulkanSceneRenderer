@@ -1600,6 +1600,7 @@ private:
   void retireDatasetRecipePreview();
   void shutdownDatasetRecipe();
   void processDatasetCapture();
+  void appendDatasetReviewTelemetry(nlohmann::json& json) const;
   void retireDatasetCaptureTextures();
   void shutdownDatasetCapture();
   [[nodiscard]] robotics::CameraPlacementCandidate viewportCameraPlacement(VkExtent2D extent,
