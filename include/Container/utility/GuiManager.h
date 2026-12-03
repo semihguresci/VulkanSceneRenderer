@@ -68,6 +68,7 @@
 #include "Container/utility/SurveyDeviation.h"
 #include "Container/utility/SurveyRegistration.h"
 #include "Container/utility/ReviewProject.h"
+#include "Container/utility/ReviewInspectionEvidenceControls.h"
 #include "Container/utility/ReviewSceneObjectControls.h"
 #include "Container/utility/GuiDebugState.h"
 #include "Container/utility/RendererDiagnosticsLogs.h"
@@ -497,6 +498,51 @@ struct ReviewInspectionUiState {
   std::string statusMessage;
   bool statusIsError{};
   bool busy{};
+};
+
+enum class ReviewInspectionEvidenceScope { All, OutOfTolerance, SelectedOccurrence };
+
+struct ReviewInspectionEvidenceResult {
+  uint32_t id{};
+  std::string name;
+  util::InspectionUnit unit{};
+  util::InspectionEvaluation evaluation;
+  std::optional<uint32_t> measurementId;
+  std::optional<util::ReviewMeasurementStatus> measurementStatus;
+};
+
+struct ReviewInspectionEvidenceResults {
+  uint64_t documentGeneration{};
+  std::vector<ReviewInspectionEvidenceResult> rows;
+  std::string statusMessage;
+  bool statusIsError{};
+};
+
+struct ReviewInspectionEvidenceOccurrence {
+  size_t anchorIndex{};
+  std::string label;
+  bool available{};
+};
+
+struct ReviewInspectionEvidenceDetail {
+  std::optional<uint32_t> measurementId;
+  std::string measurementName;
+  std::optional<double> recordedValue;
+  std::string recordedUnit;
+  std::vector<util::InspectionSourceRevision> revisions;
+  std::vector<ReviewInspectionEvidenceOccurrence> occurrences;
+  std::optional<util::ReviewInspectionEvidence> link;
+  std::optional<ReviewInspectionCameraEvidence> camera;
+  std::vector<ReviewInspectionCameraCandidate> candidates;
+};
+
+enum class ReviewInspectionEvidenceAction { FocusOccurrence, OpenMeasurement, OpenRecording, LinkRecording, UnlinkRecording };
+
+struct ReviewInspectionEvidenceRequest {
+  ReviewInspectionEvidenceAction action{};
+  uint32_t characteristicId{};
+  size_t anchorIndex{};
+  std::optional<util::ReviewInspectionEvidence> recording;
 };
 
 enum class ReviewProjectSourceStatus { Ready, Missing, Changed, Unsupported, Failed, Pending };
@@ -1781,6 +1827,16 @@ public:
   void setGpuTimingToolHandler(GpuTimingTool handler) { gpuTimingTool_ = std::move(handler); }
   using AssistantLightEditTool = std::function<assistant::LightIntensityView(const assistant::LightIntensityAction&)>;
   void setAssistantLightEditHandler(AssistantLightEditTool handler) { assistantLightEditTool_ = std::move(handler); }
+  using ReviewInspectionEvidenceQuery = std::function<const ReviewInspectionEvidenceResults&(ReviewInspectionEvidenceScope)>;
+  using ReviewInspectionEvidenceDetailQuery = std::function<ReviewInspectionEvidenceDetail(uint32_t)>;
+  void setReviewInspectionEvidenceQueries(ReviewInspectionEvidenceQuery results, ReviewInspectionEvidenceDetailQuery detail) {
+    reviewInspectionEvidenceQuery_ = std::move(results);
+    reviewInspectionEvidenceDetailQuery_ = std::move(detail);
+  }
+  [[nodiscard]] std::optional<ReviewInspectionEvidenceRequest> consumeReviewInspectionEvidenceRequest() {
+    return std::exchange(reviewInspectionEvidenceRequest_, std::nullopt);
+  }
+  void drawReviewInspectionEvidence();
   [[nodiscard]] bool assistantSurfacesVisible() const noexcept { return assistantSurfacesVisible_; }
   void drawAssistantSurfacesPanel();
   void setBimEquipmentVisible(bool visible) { bimEquipmentVisible_ = visible; bimEquipmentFocus_ = visible; }
@@ -1836,6 +1892,7 @@ public:
   void resetMeasurements(bool keepAnnotations = false);
   [[nodiscard]] std::vector<container::util::ReviewMeasurement> measurementAnnotations() const;
   [[nodiscard]] const container::util::ReviewMeasurement* measurementAnnotation(uint32_t id) const;
+  bool openMeasurementAnnotation(uint32_t id);
   void reserveMeasurementAnnotationIdsThrough(uint32_t largest);
   bool appendMeasurementAnnotation(container::util::ReviewMeasurement record,
                                   std::optional<uint32_t> replaceId = {});
@@ -2360,6 +2417,13 @@ private:
   ReviewSceneObjectControls reviewSceneObjectControls_;
   std::optional<ReviewProjectRequest> reviewProjectRequest_{};
   ReviewInspectionUiState reviewInspectionUiState_;
+  ReviewInspectionEvidenceQuery reviewInspectionEvidenceQuery_;
+  ReviewInspectionEvidenceDetailQuery reviewInspectionEvidenceDetailQuery_;
+  ReviewInspectionEvidenceScope reviewInspectionEvidenceScope_{ReviewInspectionEvidenceScope::All};
+  std::optional<uint32_t> reviewInspectionEvidenceSelection_;
+  std::optional<uint64_t> reviewInspectionEvidenceTile_;
+  uint64_t reviewInspectionEvidenceGeneration_{};
+  std::optional<ReviewInspectionEvidenceRequest> reviewInspectionEvidenceRequest_;
   std::optional<ReviewInspectionRequest> reviewInspectionRequest_;
   util::InspectionCharacteristic reviewInspectionDraft_;
   std::optional<uint32_t> selectedInspectionCharacteristicId_, inspectionMeasurementChoice_;

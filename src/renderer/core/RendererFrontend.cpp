@@ -2075,6 +2075,7 @@ void RendererFrontend::initialize() {
     subs_.guiManager->setAssistantLightEditHandler([this](const auto& action) {
       return handleAssistantLightEdit(action);
     });
+    installReviewInspectionEvidenceUi();
     subs_.guiManager->setGpuTimingToolHandler([this](std::string_view tool, const nlohmann::json& args) {
       syncGpuMeasurementContext();
       return subs_.gpuMeasurement->call(tool, args);
@@ -5676,6 +5677,30 @@ void RendererFrontend::selectBimObject(uint32_t objectIndex,
     subs_.guiManager->setSectionPlaneVisualEditable(false);
     subs_.guiManager->setStatusMessage(
         bimSelectionLabel(*subs_.bimManager->metadataForObject(objectIndex)));
+  }
+}
+
+void RendererFrontend::focusMeshNode(uint32_t nodeIndex) {
+  if (nodeIndex == scene::SceneGraph::kInvalidNode || sceneGraph_.getNode(nodeIndex) == nullptr) return;
+  finishEditGestures();
+  if (subs_.cameraController) {
+    subs_.cameraController->selectMeshNode(nodeIndex, sceneState_.selectedMeshNode);
+    subs_.cameraController->frameNodeOrScene(nodeIndex);
+    refreshCameraData();
+  } else {
+    sceneState_.selectedMeshNode = nodeIndex;
+  }
+  selectedBimObjectIndex_ = UINT32_MAX;
+  if (subs_.lightingManager) subs_.lightingManager->selectEditableLight({});
+  selectionNavigationAnchor_ = {};
+  clearHoveredMeshNode();
+  selectedDrawCommands_.clear();
+  selectedBimDrawCommands_.clear();
+  selectedBimNativePointDrawCommands_.clear();
+  selectedBimNativeCurveDrawCommands_.clear();
+  if (subs_.guiManager) {
+    subs_.guiManager->setSectionPlaneVisualEditable(false);
+    subs_.guiManager->setStatusMessage("Focused scene node " + std::to_string(nodeIndex));
   }
 }
 
@@ -12019,36 +12044,7 @@ void RendererFrontend::presentSceneControls() {
           }
         }
       },
-      [this](uint32_t nodeIndex) {
-        if (nodeIndex == container::scene::SceneGraph::kInvalidNode ||
-            sceneGraph_.getNode(nodeIndex) == nullptr) {
-          return;
-        }
-        finishEditGestures();
-        if (subs_.cameraController) {
-          subs_.cameraController->selectMeshNode(nodeIndex,
-                                                 sceneState_.selectedMeshNode);
-          subs_.cameraController->frameNodeOrScene(nodeIndex);
-          refreshCameraData();
-        } else {
-          sceneState_.selectedMeshNode = nodeIndex;
-        }
-        selectedBimObjectIndex_ = std::numeric_limits<uint32_t>::max();
-        if (subs_.lightingManager) {
-          subs_.lightingManager->selectEditableLight({});
-        }
-        selectionNavigationAnchor_ = {};
-        clearHoveredMeshNode();
-        selectedDrawCommands_.clear();
-        selectedBimDrawCommands_.clear();
-        selectedBimNativePointDrawCommands_.clear();
-        selectedBimNativeCurveDrawCommands_.clear();
-        if (subs_.guiManager) {
-          subs_.guiManager->setSectionPlaneVisualEditable(false);
-          subs_.guiManager->setStatusMessage("Focused scene node " +
-                                             std::to_string(nodeIndex));
-        }
-      },
+      [this](uint32_t nodeIndex) { focusMeshNode(nodeIndex); },
       [this](uint32_t nodeIndex, bool visible) {
         if (renderSetupPreview_) {
           renderSetupDiagnostic_ = "Deactivate the render setup before editing node visibility";

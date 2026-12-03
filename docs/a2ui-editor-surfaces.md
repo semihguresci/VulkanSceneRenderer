@@ -85,6 +85,30 @@ manual **Lights** inspector. Use **Ctrl+Z** to undo and **Ctrl+Y** to redo.
 The edit lives in the scene override and can be exported through **Save As**.
 [Scene edit history](editor-history.md)
 
+## Review inspection results and camera evidence
+
+Open **View → Assistant Surfaces → Inspection**. Use **Out of tolerance** to
+find checks that exceed their saved limits, **Selected occurrence** to find
+checks attached to the selected model element, or **All checks** to see stale
+and indeterminate results. Choose a check to see its measurement ID, units,
+recorded value, and source revision. **Open saved measurement** selects it in
+Measurements. **Focus model element** frames an available source occurrence.
+
+To link a recording, open a finalized session in **Camera player**, add the
+camera, and pause it on the frame you want. Choose the paused camera tile under
+**Camera evidence** for the selected check and select **Link recording**. Save
+the review project to keep the link. Checks that share the same saved
+measurement share its recording link. Move the project and its session folder
+together to keep relative paths usable.
+
+**Open recorded frame** shows that frame in a temporary Camera player preview.
+It preserves the other tiles' playback positions. The details show the clock
+domain, time mapping, available interval and recorded PTS. A gap, changed
+recording, or unmapped session time is shown as unavailable. A camera with no
+session mapping can still play evidence linked to its independent media clock.
+Both the query and the video stay in the local editor.
+[Camera sessions and portability](bim-live-robot-sensors.md#save-camera-layouts-and-place-recorded-video)
+
 ## Play a local replay
 
 On **Offline replay**, enter the JSONL file and select **Open replay**.

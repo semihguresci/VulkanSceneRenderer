@@ -41,6 +41,7 @@ constexpr uint32_t kConstructionScheduleVersion = 9;
 constexpr uint32_t kSceneObjectsVersion = 10;
 constexpr uint32_t kSceneAttachmentsVersion = 11;
 constexpr uint32_t kCameraProjectsVersion = 12;
+constexpr uint32_t kInspectionEvidenceVersion = 13;
 constexpr size_t kMaxProjectBytes = 32 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxSources = 1024;
@@ -441,6 +442,36 @@ Json WriteCameraLayout(const ReviewCameraLayout &layout) {
   return {{"tiles", std::move(tiles)}, {"sessionAsset", WriteOptional(layout.sessionAsset)},
       {"pinnedTile", WriteOptional(layout.pinnedTile)}, {"columns", layout.columns}, {"visible", layout.visible},
       {"sessionPositionNs", layout.sessionPositionNs}, {"sessionSpeed", layout.sessionSpeed}, {"capturePolicy", "operatorUi"}};
+}
+
+std::vector<ReviewInspectionEvidence> ReadInspectionEvidence(const Json &value) {
+  if (!value.is_array() || value.empty() || value.size() > kMaxMeasurements)
+    Invalid("expected a bounded nonempty inspection evidence table");
+  std::vector<ReviewInspectionEvidence> evidence;
+  evidence.reserve(value.size());
+  for (const auto &row : value) {
+    Fields(row, 7, "inspection evidence");
+    evidence.push_back({
+        .measurementId = ReadUnsigned<uint32_t>(row.at("measurementId")),
+        .sessionAsset = row.at("sessionAsset").get<std::string>(),
+        .revision = ReadFingerprint(row.at("revision")),
+        .robotId = row.at("robotId").get<std::string>(),
+        .cameraId = row.at("cameraId").get<std::string>(),
+        .timeNs = ReadNanoseconds(row.at("timeNs")),
+        .sessionTime = row.at("sessionTime").get<bool>(),
+    });
+  }
+  return evidence;
+}
+
+Json WriteInspectionEvidence(const std::vector<ReviewInspectionEvidence> &evidence) {
+  auto rows = Json::array();
+  for (const auto &row : evidence) {
+    rows.push_back({{"measurementId", row.measurementId}, {"sessionAsset", row.sessionAsset},
+        {"revision", WriteFingerprint(row.revision)}, {"robotId", row.robotId}, {"cameraId", row.cameraId},
+        {"timeNs", row.timeNs}, {"sessionTime", row.sessionTime}});
+  }
+  return rows;
 }
 
 ReviewProjectSelection ReadSelection(const Json &value) {
@@ -1433,6 +1464,28 @@ void ValidateCameraLayout(const ReviewCameraLayout &layout, const ReviewSceneObj
   if (layout.pinnedTile && !ids.contains(*layout.pinnedTile)) Invalid("the pinned camera tile is missing");
 }
 
+void ValidateInspectionEvidence(const ReviewProject &project) {
+  if (project.inspectionEvidence.empty()) return;
+  if (project.inspectionEvidence.size() > project.measurements.size())
+    Invalid("inspection evidence must reference distinct saved measurements");
+  std::unordered_set<uint32_t> measurementIds;
+  measurementIds.reserve(project.measurements.size());
+  for (const auto &measurement : project.measurements) measurementIds.insert(measurement.id);
+  std::unordered_set<std::string_view> sessions;
+  for (const auto &asset : project.sceneObjects.assets)
+    if (asset.kind == ReviewSceneAssetKind::CameraSession) sessions.insert(asset.id);
+
+  for (const auto &row : project.inspectionEvidence) {
+    if (!row.measurementId || !measurementIds.erase(row.measurementId))
+      Invalid("inspection evidence requires an existing measurement ID with no other camera evidence");
+    if (!sessions.contains(row.sessionAsset)) Invalid("inspection evidence requires a camera session asset");
+    ValidateFingerprint(row.revision);
+    if (!ValidCameraId(row.robotId) || !ValidCameraId(row.cameraId))
+      Invalid("inspection evidence requires a robot and camera ID");
+    if (row.timeNs < 0) Invalid("inspection evidence time must be nonnegative");
+  }
+}
+
 void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes = false) {
   if (project.sources.size() > kMaxSources || project.annotationPaths.size() > kMaxAnnotations)
     Invalid("too many sources or annotation references");
@@ -1463,6 +1516,7 @@ void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes 
   if (project.cameraLayout) ValidateCameraLayout(*project.cameraLayout, project.sceneObjects);
   for (const auto &annotation : project.annotationPaths) ValidatePath(annotation);
   ValidateMeasurements(project.measurements, legacyMeasurementShapes);
+  ValidateInspectionEvidence(project);
   ValidateInspectionCharacteristics(project.inspectionChecks);
   ValidateExplosionViews(project.explosionViews, sourceKinds);
   ValidateAssemblyParts(project.assemblyParts, sourceKinds);
@@ -1556,6 +1610,7 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
   const bool hasSceneObjects = !project.sceneObjects.assets.empty() || !project.sceneObjects.nodes.empty();
   if (hasSceneObjects) version = HasSceneAttachments(project.sceneObjects) ? kSceneAttachmentsVersion : kSceneObjectsVersion;
   if (project.cameraLayout || HasSceneMedia(project.sceneObjects)) version = kCameraProjectsVersion;
+  if (!project.inspectionEvidence.empty()) version = kInspectionEvidenceVersion;
   Json root{{"format", kFormat}, {"version", version}, {"sources", std::move(sources)},
                   {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
                   {"selection", project.selection ? WriteSelection(*project.selection) : Json(nullptr)},
@@ -1581,6 +1636,8 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
     root["sceneObjects"] = WriteSceneObjects(project.sceneObjects, directory);
   if (project.cameraLayout)
     root["cameraLayout"] = WriteCameraLayout(*project.cameraLayout);
+  if (!project.inspectionEvidence.empty())
+    root["inspectionEvidence"] = WriteInspectionEvidence(project.inspectionEvidence);
   auto bytes = root.dump(indent) + '\n';
   if (bytes.size() > kMaxProjectBytes) Invalid("the file exceeds the 32 MiB size limit");
   return bytes;
@@ -1698,15 +1755,16 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     const auto root = ReadDocument(file, fileFingerprint ? &observed : nullptr);
     if (!root.is_object()) Invalid("invalid manifest fields");
     const auto version = ReadUnsigned<uint32_t>(root.at("version"));
-    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kCameraProjectsVersion)
+    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kInspectionEvidenceVersion)
       Invalid("unsupported project format or version");
-    const bool hasSceneObjects = version == kCameraProjectsVersion ? root.contains("sceneObjects") : version >= kSceneObjectsVersion;
-    const bool hasCameraLayout = version == kCameraProjectsVersion && root.contains("cameraLayout");
+    const bool hasSceneObjects = version >= kCameraProjectsVersion ? root.contains("sceneObjects") : version >= kSceneObjectsVersion;
+    const bool hasCameraLayout = version >= kCameraProjectsVersion && root.contains("cameraLayout");
+    const bool hasInspectionEvidence = version == kInspectionEvidenceVersion;
     const bool hasSchedule = version == kConstructionScheduleVersion ||
         (version >= kSceneObjectsVersion && root.contains("constructionSchedule"));
     Fields(root, 7 + (version >= 2) + (version >= kInspectionVersion) +
            (version >= kExplosionVersion) + (version >= kAssemblyPartsVersion) +
-           hasSchedule + hasSceneObjects + hasCameraLayout, "manifest");
+           hasSchedule + hasSceneObjects + hasCameraLayout + hasInspectionEvidence, "manifest");
     const auto &sources = root.at("sources");
     const auto &annotations = root.at("annotationPaths");
     if (!sources.is_array() || sources.size() > kMaxSources || !annotations.is_array() || annotations.size() > kMaxAnnotations)
@@ -1758,6 +1816,8 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
       project.cameraLayout = ReadCameraLayout(root.at("cameraLayout"));
     if (version == kCameraProjectsVersion && !hasCameraLayout && !HasSceneMedia(project.sceneObjects))
       Invalid("project version 12 requires camera or video content");
+    if (hasInspectionEvidence)
+      project.inspectionEvidence = ReadInspectionEvidence(root.at("inspectionEvidence"));
     ValidateProject(project, version == 2);
     if (fileFingerprint) *fileFingerprint = std::move(observed);
     return project;

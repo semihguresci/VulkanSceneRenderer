@@ -7208,6 +7208,17 @@ std::vector<ReviewMeasurement> GuiManager::measurementAnnotations() const {
   return records;
 }
 
+bool GuiManager::openMeasurementAnnotation(uint32_t id) {
+  if (measurementEditingIndex_) return false;
+  const auto saved = std::ranges::find_if(savedMeasurements_, [&](const auto& entry) { return entry.record.id == id; });
+  if (saved == savedMeasurements_.end()) return false;
+  selectedMeasurement_ = static_cast<size_t>(saved - savedMeasurements_.begin());
+  measurementsVisible_ = true;
+  measurementsFocusRequested_ = true;
+  measurementFocus_ = MeasurementFocus::Annotation;
+  return true;
+}
+
 void GuiManager::restoreMeasurementAnnotations(std::span<const ReviewMeasurement> records) {
   clearMeasurementDraft();
   cancelSurfaceAnnotationRebind();

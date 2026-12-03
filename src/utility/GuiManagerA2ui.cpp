@@ -384,6 +384,10 @@ void GuiManager::drawAssistantSurfacesPanel() {
         state.lightEditor.draw(assistantLightEditTool_);
         ImGui::EndTabItem();
       }
+      if (ImGui::BeginTabItem("Inspection")) {
+        drawReviewInspectionEvidence();
+        ImGui::EndTabItem();
+      }
       const auto replayTabFlags = state.selectReplayTab ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
       if (ImGui::BeginTabItem("Offline replay", nullptr, replayTabFlags)) {
         state.selectReplayTab = false;

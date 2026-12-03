@@ -105,6 +105,12 @@ struct SceneNodeAuthoringRequest;
 struct LightReceiverEditRequest;
 struct MeasurementThicknessPreview;
 struct ReviewInspectionRequest;
+struct ReviewInspectionEvidenceRequest;
+struct ReviewInspectionEvidenceResults;
+struct ReviewInspectionEvidenceDetail;
+struct ReviewInspectionCameraCandidate;
+struct ReviewInspectionCameraEvidence;
+enum class ReviewInspectionEvidenceScope;
 struct ComponentAlignmentRequest;
 struct GuiPanelBounds;
 enum class SurfaceSelectionAction;
@@ -114,6 +120,7 @@ struct ReviewProject;
 struct ReviewSceneAsset;
 struct ReviewSceneObjects;
 struct ReviewSceneVideo;
+struct ReviewInspectionEvidence;
 struct ReviewProjectRecoveryBase;
 struct ReviewProjectRecoveryCandidate;
 struct ReviewProjectSelection;
@@ -1510,6 +1517,10 @@ private:
   void captureReviewCameraLayout(util::ReviewProject&, bool requireReady) const;
   void restoreReviewCameraLayout(const util::ReviewProject&);
   [[nodiscard]] bool hasReviewCameraLayout() const;
+  [[nodiscard]] std::vector<ui::ReviewInspectionCameraCandidate> reviewInspectionCameraEvidenceCandidates() const;
+  [[nodiscard]] ui::ReviewInspectionCameraEvidence queryReviewInspectionCameraEvidence(
+      const util::ReviewInspectionEvidence&);
+  void openReviewInspectionCameraEvidence(const util::ReviewInspectionEvidence&);
   [[nodiscard]] const util::ReviewSceneAsset* findReviewCameraAsset(std::string_view id) const;
   void putReviewCameraAsset(util::ReviewSceneAsset asset);
   void placeReviewCameraPanel(std::string_view assetId, const util::ReviewSceneVideo& settings,
@@ -1570,10 +1581,15 @@ private:
       uint32_t occurrence, const scene::GeometryAlignmentResult& alignment, std::string& reason) const;
   bool applyAssemblyAlignmentTransform(uint32_t occurrence, const scene::GeometryAlignmentResult& alignment,
                                        std::string& reason);
-  void restoreReviewInspectionChecks(std::span<const util::InspectionCharacteristic> checks);
+  void restoreReviewInspectionChecks(const util::ReviewProject& project);
   [[nodiscard]] bool hasReviewInspectionChecks() const;
   void reserveReviewInspectionMeasurementIds();
   void processReviewInspectionUi();
+  void installReviewInspectionEvidenceUi();
+  [[nodiscard]] const ui::ReviewInspectionEvidenceResults& queryReviewInspectionResults(ui::ReviewInspectionEvidenceScope);
+  [[nodiscard]] ui::ReviewInspectionEvidenceDetail queryReviewInspectionEvidenceDetail(uint32_t characteristicId);
+  void applyReviewInspectionEvidenceRequest(const ui::ReviewInspectionEvidenceRequest&);
+  void focusReviewInspectionOccurrence(const util::ReviewMeasurement&, size_t anchorIndex);
   void processIfcFederationUi();
   void processPhotoRegistration();
   void drawPhotoRegistration(const ui::GuiPanelBounds& workArea, const ui::GuiPanelBounds& viewport);
@@ -1789,6 +1805,7 @@ private:
   void processBimIdsValidationUi();
   void publishBimIdsValidationUi();
   void focusBimObject(uint32_t objectIndex);
+  void focusMeshNode(uint32_t nodeIndex);
   void presentSceneControls();
   void selectMeshNodeAtCursor(double cursorX, double cursorY);
   void updateMeasurementAtCursor(double cursorX, double cursorY, bool commit);
