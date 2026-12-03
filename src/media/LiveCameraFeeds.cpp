@@ -120,8 +120,8 @@ bool changedClock(const std::optional<TimeBase>& a, const std::optional<TimeBase
 
 class Worker {
  public:
-  Worker(CameraFeedConfig config, std::size_t index, std::shared_ptr<CameraFeedObserver> observer)
-      : config_(std::move(config)), index_(index), observer_(std::move(observer)) {
+  Worker(CameraFeedConfig config, std::size_t index, std::shared_ptr<CameraFeedObserver> observer, bool enabled)
+      : config_(std::move(config)), index_(index), observer_(std::move(observer)), enabled_(enabled) {
     snapshot_.robotId = config_.robotId;
     snapshot_.cameraId = config_.cameraId;
     snapshot_.source = config_.source;
@@ -453,11 +453,12 @@ struct LiveCameraFeeds::Impl {
   ~Impl() { for (const auto& worker : workers) worker->requestStop(); }
 };
 
-LiveCameraFeeds::LiveCameraFeeds(const CameraFeedConfiguration& configuration, std::shared_ptr<CameraFeedObserver> observer)
+LiveCameraFeeds::LiveCameraFeeds(const CameraFeedConfiguration& configuration, std::shared_ptr<CameraFeedObserver> observer,
+                                 bool enabled)
     : impl_(std::make_unique<Impl>()) {
   if (configuration.feeds.empty() || configuration.feeds.size() > maxFeeds) invalid("configure between one and eight feeds");
   for (const auto& spec : configuration.feeds)
-    impl_->workers.push_back(std::make_unique<Worker>(spec, impl_->workers.size(), observer));
+    impl_->workers.push_back(std::make_unique<Worker>(spec, impl_->workers.size(), observer, enabled));
   for (const auto& worker : impl_->workers) worker->start();
 }
 

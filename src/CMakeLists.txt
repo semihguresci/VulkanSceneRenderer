@@ -191,6 +191,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontendLiveRobotSensors.cpp
     renderer/core/RendererFrontendVideoReview.cpp
     renderer/core/RendererFrontendLiveCameras.cpp
+    renderer/core/ReviewCameraMedia.cpp
     renderer/core/RendererFrontendVideoExport.cpp
     media/VideoExport.cpp
     media/VideoExportSources.cpp

@@ -11,6 +11,7 @@
 #include <span>
 #include <stop_token>
 #include <string>
+#include <vector>
 
 namespace container::video {
 
@@ -82,6 +83,10 @@ public:
   CameraSessionReader& operator=(const CameraSessionReader&) = delete;
 
   [[nodiscard]] nlohmann::json describe() const;
+  [[nodiscard]] bool finalized() const;
+  // Paths relative to the session directory. The caller separately verifies
+  // session.json. Uncommitted tails are outside the playable inventory.
+  [[nodiscard]] std::vector<std::filesystem::path> committedFiles() const;
   [[nodiscard]] std::span<const CameraSessionTrackInfo> tracks() const noexcept;
   [[nodiscard]] std::optional<CameraSessionFrameRef> frame(std::size_t trackIndex, std::size_t frameIndex) const;
   [[nodiscard]] CameraSessionTimelineSample at(std::size_t trackIndex, int64_t sessionNanoseconds) const;

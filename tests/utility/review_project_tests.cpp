@@ -106,6 +106,47 @@ protected:
     return objects;
   }
 
+  ReviewProject CameraProject() const {
+    auto project = Project();
+    auto &objects = project.sceneObjects;
+    objects = SceneObjects();
+    const auto session = folder / "recordings" / "session.json";
+    const auto standalone = folder / "recordings" / "operator.MP4";
+    const auto segment = session.parent_path() / "north" / "000001.mp4";
+    const auto receipt = session.parent_path() / "north" / "000001.json";
+    fs::create_directories(segment.parent_path());
+    writeFileAtomically(session, "session metadata");
+    writeFileAtomically(standalone, "standalone MP4 fixture bytes");
+    writeFileAtomically(segment, "committed MP4 fixture bytes");
+    writeFileAtomically(receipt, "segment receipt fixture bytes");
+    objects.assets.push_back({.id = "recorded-run", .kind = ReviewSceneAssetKind::CameraSession, .path = session,
+        .fingerprint = FingerprintFileContent(session),
+        .dependencies = {{"north/000001.mp4", FingerprintFileContent(segment)},
+                         {"north/000001.json", FingerprintFileContent(receipt)}}});
+    objects.assets.push_back({.id = "operator-file", .kind = ReviewSceneAssetKind::VideoFile, .path = standalone,
+        .fingerprint = FingerprintFileContent(standalone)});
+    objects.nodes.push_back({
+        .id = 999, .name = "Inspection feed", .kind = ReviewSceneNodeKind::Video, .asset = "recorded-run",
+        .localTransform = {-1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 1, 2, 3, 1}, .dimensions = {3.2, 1.8},
+        .attachment = ReviewSceneAttachment{.instance = 111, .sourceKey = "plant",
+            .revision = ReviewSceneAssetRevision(objects.assets.front()), .occurrence = "mesh/2/0"},
+        .video = ReviewSceneVideo{.robotId = "robot-01", .cameraId = "Caméra Nord", .positionNs = -234'567'890,
+            .sessionTime = true, .speed = 2.0},
+    });
+    project.cameraLayout = ReviewCameraLayout{
+        .tiles = {{.id = 30, .source = ReviewCameraSource::Archive, .asset = "recorded-run", .robotId = "robot-01",
+                   .cameraId = "Caméra Nord", .positionNs = 325'000'000, .followSession = true, .speed = .5},
+                  {.id = 1, .source = ReviewCameraSource::Archive, .asset = "recorded-run", .robotId = "robot-01",
+                   .cameraId = "second", .positionNs = 9'007'199'254'740'993LL, .speed = 1.25},
+                  {.id = 22, .source = ReviewCameraSource::Live, .robotId = "lab/robot", .cameraId = "front",
+                   .followSession = true},
+                  {.id = 4, .source = ReviewCameraSource::File, .asset = "operator-file", .positionNs = -17, .speed = 8.0}},
+        .sessionAsset = "recorded-run", .pinnedTile = 1, .columns = 3, .visible = true,
+        .sessionPositionNs = std::numeric_limits<int64_t>::min(), .sessionSpeed = .125,
+    };
+    return project;
+  }
+
   fs::path fixture, folder, manifest, primary, bim, dependency, texture, annotation;
 };
 
@@ -272,7 +313,7 @@ TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   auto future = bytes;
   const auto version = future.find("\"version\": 3");
   ASSERT_NE(version, std::string::npos);
-  future.replace(version + std::string_view("\"version\": ").size(), 1, "12");
+  future.replace(version + std::string_view("\"version\": ").size(), 1, "13");
   writeFileAtomically(manifest, future);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
 }
@@ -470,6 +511,137 @@ TEST_F(ReviewProjectTest, AuthoredAssetRevisionUsesContentDependenciesAndImportS
   changed = asset;
   changed.gltfScene = 3;
   EXPECT_NE(ReviewSceneAssetRevision(changed), revision);
+}
+
+TEST_F(ReviewProjectTest, CameraLayoutAndAttachedVideoSurviveRelativeRelocation) {
+  auto project = CameraProject();
+  SaveReviewProject(manifest, project);
+  const auto bytes = ReadText(manifest);
+  EXPECT_NE(bytes.find("\"version\": 12"), std::string::npos);
+  EXPECT_NE(bytes.find("\"capturePolicy\": \"operatorUi\""), std::string::npos);
+  EXPECT_NE(bytes.find("\"capturePolicy\": \"reviewOverlay\""), std::string::npos);
+  EXPECT_NE(bytes.find("\"recordings/session.json\""), std::string::npos);
+  EXPECT_NE(bytes.find("\"north/000001.mp4\""), std::string::npos);
+  EXPECT_EQ(bytes.find("original"), std::string::npos);
+  EXPECT_EQ(LoadReviewProject(manifest).cameraLayout, project.cameraLayout);
+
+  const auto moved = fixture / "moved";
+  fs::rename(folder, moved);
+  const auto movedManifest = moved / manifest.filename();
+  const auto loaded = LoadReviewProject(movedManifest);
+  for (auto &asset : project.sceneObjects.assets) asset.path = moved / asset.path.lexically_relative(folder);
+  EXPECT_EQ(loaded.cameraLayout, project.cameraLayout);
+  EXPECT_EQ(loaded.sceneObjects, project.sceneObjects);
+  const auto &session = loaded.sceneObjects.assets[3];
+  EXPECT_EQ(FingerprintFileContent(session.path), session.fingerprint);
+  for (const auto &entry : session.dependencies)
+    EXPECT_EQ(FingerprintFileContent(session.path.parent_path() / entry.path), entry.fingerprint);
+  EXPECT_EQ(loaded.sceneObjects.nodes.back().dimensions, (std::array<double, 2>{3.2, 1.8}));
+  SaveReviewProject(movedManifest, loaded);
+  EXPECT_EQ(ReadText(movedManifest), bytes);
+  fs::remove(session.path);
+  const auto unresolved = LoadReviewProject(movedManifest);
+  EXPECT_EQ(unresolved.sceneObjects, loaded.sceneObjects);
+  EXPECT_EQ(unresolved.cameraLayout, loaded.cameraLayout);
+}
+
+TEST_F(ReviewProjectTest, OnlyCameraContentUsesVersionTwelve) {
+  ReviewProject project;
+  project.cameraLayout = ReviewCameraLayout{
+      .tiles = {{.id = 32, .source = ReviewCameraSource::Live, .robotId = "robot", .cameraId = "camera"}},
+  };
+  SaveReviewProject(manifest, project);
+  EXPECT_NE(ReadText(manifest).find("\"version\": 12"), std::string::npos);
+  EXPECT_EQ(ReadText(manifest).find("\"sceneObjects\""), std::string::npos);
+  EXPECT_EQ(LoadReviewProject(manifest).cameraLayout, project.cameraLayout);
+
+  project = CameraProject();
+  project.cameraLayout.reset();
+  auto &panel = project.sceneObjects.nodes.back();
+  panel.asset = "operator-file";
+  panel.video = ReviewSceneVideo{.positionNs = std::numeric_limits<int64_t>::max()};
+  SaveReviewProject(manifest, project);
+  const auto mediaOnly = ReadText(manifest);
+  EXPECT_NE(mediaOnly.find("\"version\": 12"), std::string::npos);
+  EXPECT_EQ(mediaOnly.find("\"cameraLayout\""), std::string::npos);
+  EXPECT_EQ(LoadReviewProject(manifest).sceneObjects, project.sceneObjects);
+  auto v11 = mediaOnly;
+  const auto version = v11.find("\"version\": 12");
+  ASSERT_NE(version, std::string::npos);
+  v11.replace(version + std::string_view("\"version\": ").size(), 2, "11");
+  writeFileAtomically(manifest, v11);
+  EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+
+  project.sceneObjects.nodes.pop_back();
+  project.sceneObjects.assets.resize(3);
+  SaveReviewProject(manifest, project);
+  EXPECT_NE(ReadText(manifest).find("\"version\": 10"), std::string::npos);
+  EXPECT_EQ(ReadText(manifest).find("\"capturePolicy\""), std::string::npos);
+}
+
+TEST_F(ReviewProjectTest, RejectsInvalidCameraLayoutsAndVideoAssetsBeforePublish) {
+  const auto project = CameraProject();
+  SaveReviewProject(manifest, project);
+  const auto original = ReadText(manifest);
+  const auto reject = [&](auto edit) {
+    auto invalid = project;
+    edit(*invalid.cameraLayout, invalid.sceneObjects);
+    EXPECT_THROW(SaveReviewProject(manifest, invalid), std::invalid_argument);
+    EXPECT_EQ(ReadText(manifest), original);
+  };
+  reject([](auto &layout, auto &) { layout.tiles[1].id = layout.tiles.front().id; });
+  reject([](auto &layout, auto &) { layout.tiles[1].id = 0; });
+  reject([](auto &layout, auto &) { layout.tiles.resize(kMaxReviewCameraTiles + 1); });
+  reject([](auto &layout, auto &) { layout.pinnedTile = 99999; });
+  reject([](auto &layout, auto &) { layout.columns = 5; });
+  reject([](auto &layout, auto &) { layout.sessionSpeed = std::numeric_limits<double>::quiet_NaN(); });
+  reject([](auto &layout, auto &) { layout.tiles[1].speed = .124; });
+  reject([](auto &layout, auto &) { layout.tiles[1].cameraId.clear(); });
+  reject([](auto &layout, auto &) { layout.tiles[1].asset = "other-archive"; });
+  reject([](auto &layout, auto &) { layout.sessionAsset = "operator-file"; });
+  reject([](auto &layout, auto &) { layout.tiles[2].asset = "operator-file"; });
+  reject([](auto &layout, auto &) { layout.tiles[2].cameraId = "rtsp://user:credential@camera/stream"; });
+  reject([](auto &layout, auto &) { layout.tiles[2].positionNs = 1; });
+  reject([](auto &layout, auto &) { layout.tiles[3].followSession = true; });
+  reject([](auto &, auto &objects) { objects.nodes.back().video.reset(); });
+  reject([](auto &, auto &objects) { objects.nodes.back().asset = "illustration"; });
+  reject([](auto &, auto &objects) { objects.nodes.back().asset = "operator-file"; });
+  reject([](auto &, auto &objects) { objects.assets[3].path.replace_filename("unrelated.json"); });
+  reject([](auto &, auto &objects) { objects.assets[3].dependencies[0].path = "../outside.mp4"; });
+  reject([](auto &, auto &objects) { objects.assets[3].dependencies[0].path = "C:/outside.mp4"; });
+  reject([](auto &, auto &objects) { objects.assets[4].dependencies = objects.assets[3].dependencies; });
+  reject([](auto &, auto &objects) { objects.assets[4].path = pathFromUtf8("rtsp://user:credential@camera/video.mp4"); });
+}
+
+TEST_F(ReviewProjectTest, RejectsUnknownCameraPolicyEndpointFieldsAndOutOfRangeWireTime) {
+  SaveReviewProject(manifest, CameraProject());
+  const auto original = ReadText(manifest);
+  const auto reject = [&](std::string_view previous, std::string_view replacement) {
+    auto modified = original;
+    const auto offset = modified.find(previous);
+    ASSERT_NE(offset, std::string::npos);
+    modified.replace(offset, previous.size(), replacement);
+    writeFileAtomically(manifest, modified);
+    EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+  };
+  reject("\"operatorUi\"", "\"sensorGroundTruth\"");
+  reject("\"reviewOverlay\"", "\"sensorGroundTruth\"");
+  reject("\"source\": \"live\"", "\"source\": \"live\", \"url\": \"rtsp://user:credential@camera/stream\"");
+  reject("-9223372036854775808", "9223372036854775808");
+  reject("-9223372036854775808", "0.5");
+}
+
+TEST_F(ReviewProjectTest, CameraMediaAndCommittedDependenciesCannotBeOverwrittenBySave) {
+  const auto project = CameraProject();
+  const auto &session = project.sceneObjects.assets[3];
+  const auto &standalone = project.sceneObjects.assets[4];
+  std::vector files{session.path, standalone.path};
+  for (const auto &entry : session.dependencies) files.push_back(session.path.parent_path() / entry.path);
+  for (const auto &file : files) {
+    const auto original = ReadText(file);
+    EXPECT_THROW(SaveReviewProject(file, project), std::invalid_argument);
+    EXPECT_EQ(ReadText(file), original);
+  }
 }
 
 TEST_F(ReviewProjectTest, InvalidAuthoredContentCannotReplaceASavedProject) {

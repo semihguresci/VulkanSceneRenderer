@@ -1020,6 +1020,7 @@ void RendererFrontend::installReviewProjectSnapshot(util::ReviewProject project,
   restoreReviewInspectionChecks(reviewProject_->project.inspectionChecks);
   if (subs_.guiManager) subs_.guiManager->restoreMeasurementAnnotations(reviewProject_->project.measurements);
   restoreReviewSceneObjects(reviewProject_->project.sceneObjects);
+  restoreReviewCameraLayout(reviewProject_->project);
   reviewMeasurementObservationWitness_.reset();
 }
 
@@ -1104,9 +1105,10 @@ RendererFrontend::CapturedReviewProject RendererFrontend::captureReviewProjectSn
   captureAssemblyPartsReview(project);
   project.constructionSchedule = constructionSchedule_.document;
   captureReviewSceneObjects(project);
-  if (project.sources.empty() && project.sceneObjects.nodes.empty() && project.inspectionChecks.empty() &&
+  captureReviewCameraLayout(project, forceRevalidation);
+  if (project.sources.empty() && project.sceneObjects.nodes.empty() && !project.cameraLayout && project.inspectionChecks.empty() &&
       !reviewInspection_ && !reviewProject_)
-    throw std::runtime_error("Open a model or add an authored object or inspection characteristic before saving a review project.");
+    throw std::runtime_error("Open a model, camera layout, authored object or inspection characteristic before saving a review project.");
   if (subs_.guiManager) project.measurements = subs_.guiManager->measurementAnnotations();
   if (forceRevalidation) revalidateReviewMeasurements(project.measurements);
 
@@ -1188,7 +1190,7 @@ void RendererFrontend::publishReviewProjectUi() {
   state.canSave = reviewProject_ ? !reviewProject_->recoveryFailed :
       (!activePrimaryModelPath_.empty() && subs_.sceneManager &&
        !subs_.sceneManager->isDefaultTestSceneActive()) || !activeAuxiliaryModelPath_.empty() ||
-       hasReviewInspectionChecks() || hasReviewSceneObjects();
+       hasReviewInspectionChecks() || hasReviewSceneObjects() || hasReviewCameraLayout();
   if (ifcFederationOwnsBimSlot()) state.canSave = false;
   if (reviewProject_) {
     state.path = util::pathToUtf8(reviewProject_->path);

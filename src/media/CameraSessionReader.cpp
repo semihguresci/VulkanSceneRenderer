@@ -547,6 +547,23 @@ CameraSessionReader::~CameraSessionReader() = default;
 
 std::span<const CameraSessionTrackInfo> CameraSessionReader::tracks() const noexcept { return impl_->summary; }
 
+bool CameraSessionReader::finalized() const {
+  return impl_->manifest.at("state") != "recording";
+}
+
+std::vector<fs::path> CameraSessionReader::committedFiles() const {
+  std::vector<fs::path> files;
+  for (const auto& track : impl_->tracks)
+    for (const auto& segment : track.segments) {
+      auto media = util::pathFromUtf8(segment.relativeMedia);
+      auto receipt = media;
+      receipt.replace_extension(".json");
+      files.push_back(std::move(receipt));
+      files.push_back(std::move(media));
+    }
+  return files;
+}
+
 std::optional<CameraSessionFrameRef> CameraSessionReader::frame(std::size_t trackIndex, std::size_t frameIndex) const {
   if (trackIndex >= impl_->tracks.size()) return std::nullopt;
   const auto& track = impl_->tracks[trackIndex];

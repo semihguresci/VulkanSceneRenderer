@@ -174,6 +174,7 @@ void CameraWorkspaceControls::openPath(const std::filesystem::path& path, Camera
 }
 
 void CameraWorkspaceControls::drawSources(const CameraWorkspaceView& view) {
+  ImGui::TextDisabled("Operator playback in editor UI captures");
   if (const auto index = sourceChooser("Live source", "Add live source", view.liveOptions, liveSource_))
     requests_.push_back({.action = Action::AddLive, .index = *index});
   if (!view.archiveOptions.empty() && !view.sessionLoading) {
@@ -265,6 +266,21 @@ void CameraWorkspaceControls::drawTile(const CameraWorkspaceTileView& tile) {
     ImGui::PopID();
     return;
   }
+  if (tile.canPlace) {
+    sameLineIfFits("Place in scene");
+    if (ImGui::Button("Place in scene"))
+      requests_.push_back({.action = Action::PlaceInScene, .tile = tile.id});
+  }
+  if (tile.canRelink) {
+    sameLineIfFits("Relink media");
+    if (ImGui::Button("Relink media")) {
+      relinkTile_ = tile.id;
+      relinkSession_ = tile.source == Source::Archive;
+      relinkPath_.clear();
+      pathError_.clear();
+      openRelink_ = true;
+    }
+  }
   ImGui::TextDisabled("%s%s", sourceName(tile.source), tile.sessionUnavailable ? " · Unsynchronized" : "");
   if (!tile.status.empty()) ImGui::TextWrapped("%s", tile.status.c_str());
   if (drawFrame(tile, pinned_ == tile.id)) drawnTiles_.push_back(tile.id);
@@ -286,12 +302,14 @@ void CameraWorkspaceControls::drawTile(const CameraWorkspaceTileView& tile) {
   }
 
   if (tile.source == Source::Live) {
+    ImGui::BeginDisabled(!tile.hasLiveProfile);
     if (ImGui::Button(tile.liveHeld ? "Return to live###CameraTileHold" : "Hold###CameraTileHold")) {
       const auto action = tile.liveHeld ? Action::ReturnToLive : Action::HoldLive;
       requests_.push_back({.action = action, .tile = tile.id});
     }
     sameLineIfFits("Reconnect");
     if (ImGui::Button("Reconnect")) requests_.push_back({.action = Action::Reconnect, .tile = tile.id});
+    ImGui::EndDisabled();
   } else {
     ImGui::BeginDisabled(!tile.canSeek || tile.followsSession);
     if (ImGui::Button(tile.playing ? "Pause###CameraTilePlay" : "Play###CameraTilePlay"))
@@ -316,6 +334,49 @@ void CameraWorkspaceControls::drawTile(const CameraWorkspaceTileView& tile) {
     ImGui::EndDisabled();
   }
   ImGui::PopID();
+}
+
+void CameraWorkspaceControls::restoreLayout(int columns, std::optional<std::uint64_t> pinned) {
+  columns_ = std::clamp(columns, 1, 4);
+  pinned_ = pinned;
+  tileSeekDrafts_.clear();
+  groupSeekDraft_.reset();
+  groupScrubbing_ = false;
+  relinkTile_.reset();
+  openRelink_ = false;
+}
+
+void CameraWorkspaceControls::drawRelink() {
+  if (openRelink_) {
+    ImGui::OpenPopup("Relink recorded media");
+    openRelink_ = false;
+  }
+  if (!ImGui::BeginPopupModal("Relink recorded media", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+  ImGui::TextUnformatted(relinkSession_ ? "Camera session directory" : "Video recording");
+  ImGui::SetNextItemWidth(30.0f * ImGui::GetFontSize());
+  const bool submit = ImGui::InputText("##CameraMediaRelinkPath", &relinkPath_, ImGuiInputTextFlags_EnterReturnsTrue);
+  ImGui::SameLine();
+  if (ImGui::Button("Browse…")) {
+    auto* owner = static_cast<GLFWwindow*>(ImGui::GetMainViewport()->PlatformHandle);
+    auto path = relinkSession_ ? PickNativeModelPath(owner, NativeModelPickerMode::SelectFolder) : PickNativeVideoPath(owner);
+    if (path) relinkPath_ = util::pathToUtf8(*path);
+  }
+  ImGui::BeginDisabled(relinkPath_.empty());
+  const bool relink = ImGui::Button("Relink matching media");
+  ImGui::EndDisabled();
+  if ((relink || submit) && relinkTile_ && !relinkPath_.empty()) {
+    try {
+      requests_.push_back({.action = Action::RelinkMedia, .tile = *relinkTile_, .path = util::pathFromUtf8(relinkPath_)});
+      pathError_.clear();
+      ImGui::CloseCurrentPopup();
+    } catch (const std::exception& error) {
+      pathError_ = error.what();
+    }
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+  if (!pathError_.empty()) ImGui::TextWrapped("%s", pathError_.c_str());
+  ImGui::EndPopup();
 }
 
 void CameraWorkspaceControls::draw(const CameraWorkspaceView& view, bool& open, bool requestFocus) {
@@ -353,6 +414,7 @@ void CameraWorkspaceControls::draw(const CameraWorkspaceView& view, bool& open, 
       }
       ImGui::EndTable();
     }
+    drawRelink();
   }
   ImGui::End();
 }

@@ -15,7 +15,8 @@ inline constexpr char kCameraWorkspaceWindow[] = "Camera player";
 enum class CameraWorkspaceSource { Live, File, Archive };
 enum class CameraWorkspaceAction {
   AddLive, OpenFile, OpenSession, AddArchive, Remove, HoldLive, ReturnToLive, Reconnect,
-  TogglePlay, Previous, Next, Seek, Speed, FollowSession, GroupToggle, GroupSeek, GroupSpeed
+  TogglePlay, Previous, Next, Seek, Speed, FollowSession, GroupToggle, GroupSeek, GroupSpeed,
+  PlaceInScene, RelinkMedia
 };
 
 struct CameraWorkspaceRequest {
@@ -46,6 +47,7 @@ struct CameraWorkspaceTileView {
   std::optional<double> ageMs, skewMs;
   double speed{1.0};
   bool playing{}, liveHeld{}, canSeek{}, followsSession{}, sessionEligible{}, sessionUnavailable{};
+  bool canPlace{}, canRelink{}, hasLiveProfile{true};
 };
 
 struct CameraWorkspaceView {
@@ -62,6 +64,7 @@ struct CameraWorkspaceView {
 class CameraWorkspaceControls {
 public:
   void draw(const CameraWorkspaceView& view, bool& open, bool requestFocus);
+  void restoreLayout(int columns, std::optional<std::uint64_t> pinned);
   [[nodiscard]] std::vector<CameraWorkspaceRequest> consumeRequests();
   [[nodiscard]] std::optional<std::uint64_t> pinnedTile() const noexcept { return pinned_; }
   [[nodiscard]] int columns() const noexcept { return columns_; }
@@ -71,6 +74,7 @@ private:
   void drawSources(const CameraWorkspaceView& view);
   void drawGroup(const CameraWorkspaceView& view);
   void drawTile(const CameraWorkspaceTileView& tile);
+  void drawRelink();
   void openPath(const std::filesystem::path& path, CameraWorkspaceAction action);
 
   std::vector<CameraWorkspaceRequest> requests_;
@@ -83,6 +87,9 @@ private:
   double groupScrubPercent_{};
   int columns_{2};
   bool groupScrubbing_{};
+  std::optional<std::uint64_t> relinkTile_;
+  std::string relinkPath_;
+  bool openRelink_{}, relinkSession_{};
 };
 
 } // namespace container::ui

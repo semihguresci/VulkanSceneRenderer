@@ -182,3 +182,40 @@ preview images and their staging buffers across in-flight slots.
 `retainedRgbaBytes` tracks displayed or held preview pixels. Decoder working
 memory is measured separately in the native regression. Previews fit within
 1280 × 720, with coded aspect and display rotation preserved.
+
+### Save camera layouts and place recorded video
+
+Use **File → Save Project As…** to store the **Camera player** columns, pinned
+tile, tile order and identities, shared session clock, and independent
+playback positions in a `.vsrproject`. **File → Open Project…** restores the
+layout and opens recordings paused at their saved positions. Live tiles store
+their robot and camera IDs. Connection settings and credentials stay outside
+the project. Start the renderer with your local
+`--live-cameras FILE` configuration to reconnect them. A tile whose profile
+is missing keeps its identity and shows **Disconnected**.
+
+Once a recording tile is displaying a frame, choose **Place in scene**.
+The panel starts with the recording's display aspect ratio. In
+**View → Authored objects**, adjust its size and placement or use
+**Occurrence attachment** to bind it to a selected model occurrence.
+Use **Recorded video** to play, pause, or seek the panel independently of
+its Camera player tile.
+
+Move the project together with its video files and complete session
+directories. Keep the session manifest, committed media, and receipts at
+their recorded relative paths. If a location changes, choose **Relink media**
+on its tile, browse to the matching video file or session directory, and choose
+**Relink matching media**. The project verifies the saved content hashes and
+updates the shared asset reference. Choose **Save Project** to keep the new
+location. For a positioned panel, you can also use **Relink shared asset**
+in **Authored objects**, inspect the replacement, and choose
+**Relink matching asset**.
+
+You can review committed portions of an active session in Camera player.
+Finish recording and reopen the finalized session before saving it in a
+portable project.
+
+The Camera player dock is operator UI. A positioned video panel is an editor
+review overlay. Both can appear in screenshots that include the editor UI.
+Calibrated RGB, depth, and label outputs exclude both.
+[Review overlays and calibrated capture](sensor-camera-datasets.md#review-overlays-and-dataset-geometry)

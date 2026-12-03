@@ -206,7 +206,7 @@ struct ReviewMeasurement {
   std::optional<ReviewMeasurementThickness> thickness;
 };
 
-enum class ReviewSceneAssetKind { Gltf, Bim, Image };
+enum class ReviewSceneAssetKind { Gltf, Bim, Image, VideoFile, CameraSession };
 
 struct ReviewSceneAsset {
   std::string id;
@@ -221,7 +221,7 @@ struct ReviewSceneAsset {
   bool operator==(const ReviewSceneAsset &) const = default;
 };
 
-enum class ReviewSceneNodeKind { Model, Point, Polyline, Sign, Image, Note };
+enum class ReviewSceneNodeKind { Model, Point, Polyline, Sign, Image, Note, Video };
 
 struct ReviewSceneAttachment {
   // Authored model instance and its asset ID, or a legacy model source key
@@ -232,6 +232,14 @@ struct ReviewSceneAttachment {
   std::string occurrence;
   std::array<double, 16> fallbackWorld{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
   bool operator==(const ReviewSceneAttachment &) const = default;
+};
+
+struct ReviewSceneVideo {
+  std::string robotId, cameraId; // Empty for a standalone video file.
+  int64_t positionNs{};
+  bool sessionTime{};
+  double speed{1.0};
+  bool operator==(const ReviewSceneVideo &) const = default;
 };
 
 struct ReviewSceneNode {
@@ -246,8 +254,9 @@ struct ReviewSceneNode {
   std::array<double, 16> localTransform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
   std::vector<std::array<double, 3>> vertices; // Node-local points.
   std::string text;
-  std::array<double, 2> dimensions{1, 1}; // Full local width and height of a sign or image.
+  std::array<double, 2> dimensions{1, 1}; // Full local width and height of a sign, image or video.
   std::optional<ReviewSceneAttachment> attachment;
+  std::optional<ReviewSceneVideo> video;
   bool operator==(const ReviewSceneNode &) const = default;
 };
 
@@ -267,6 +276,32 @@ inline constexpr size_t kMaxReviewSceneOccurrenceBytes = 4096;
 // Validate an authored snapshot before replacing the current project objects.
 void ValidateReviewSceneObjects(const ReviewSceneObjects &objects);
 
+enum class ReviewCameraSource { Live, File, Archive };
+
+struct ReviewCameraTile {
+  uint64_t id{};
+  ReviewCameraSource source{};
+  std::optional<std::string> asset;
+  std::string robotId, cameraId;
+  int64_t positionNs{};
+  bool followSession{};
+  double speed{1.0};
+  bool operator==(const ReviewCameraTile &) const = default;
+};
+
+struct ReviewCameraLayout {
+  std::vector<ReviewCameraTile> tiles;
+  std::optional<std::string> sessionAsset;
+  std::optional<uint64_t> pinnedTile;
+  uint32_t columns{2};
+  bool visible{};
+  int64_t sessionPositionNs{};
+  double sessionSpeed{1.0};
+  bool operator==(const ReviewCameraLayout &) const = default;
+};
+
+inline constexpr size_t kMaxReviewCameraTiles = 8;
+
 struct ReviewProject {
   std::vector<ReviewProjectSource> sources;
   std::string viewpointXml;
@@ -281,6 +316,7 @@ struct ReviewProject {
   // preserve this record while the editor suspends it for the new revision.
   std::optional<BimConstructionSchedule> constructionSchedule;
   ReviewSceneObjects sceneObjects;
+  std::optional<ReviewCameraLayout> cameraLayout;
 };
 
 enum class ReviewProjectSourceStatus { Identical, Missing, Changed, Unreadable };

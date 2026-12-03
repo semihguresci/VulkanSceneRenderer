@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <charconv>
 #include <cmath>
 #include <exception>
 #include <format>
@@ -38,6 +39,7 @@ const char* kindName(Kind kind) {
     case Kind::Image: return "Image";
     case Kind::Note: return "Note";
     case Kind::Model: return "Model";
+    case Kind::Video: return "Video panel";
   }
   return "";
 }
@@ -221,13 +223,15 @@ const char* invalidEdit(const Node& draft, const std::array<double, 3>& rotation
       !std::ranges::all_of(scale, [](double value) { return finite(value) && value != 0.0; }))
     return "Use finite placement values and nonzero scale factors.";
   if (draft.text.size() > util::kMaxReviewSceneTextBytes) return "Shorten the object text.";
-  if ((draft.kind == Kind::Sign || draft.kind == Kind::Image) &&
+  if ((draft.kind == Kind::Sign || draft.kind == Kind::Image || draft.kind == Kind::Video) &&
       !std::ranges::all_of(draft.dimensions, [](double value) { return finite(value) && value > 0.0; }))
     return "Width and height must be positive.";
   if (draft.kind == Kind::Polyline && std::ranges::adjacent_find(draft.vertices) != draft.vertices.end())
     return "Consecutive vertices must have different coordinates.";
   if (!std::ranges::all_of(draft.vertices, [](const auto& vertex) { return std::ranges::all_of(vertex, finite); }))
     return "Vertices must have finite coordinates.";
+  if (draft.video && (!finite(draft.video->speed) || draft.video->speed < 0.125 || draft.video->speed > 8.0))
+    return "Playback speed must be from 0.125 to 8.0.";
   return nullptr;
 }
 
@@ -247,6 +251,7 @@ void ReviewSceneObjectControls::select(std::optional<std::uint64_t> id) {
   inspectedRelinkPath_.clear();
   relinkPathError_.clear();
   priorRelinkToken_ = 0;
+  videoSeekDraft_.reset();
 }
 
 void ReviewSceneObjectControls::drawCreateMenu() {
@@ -467,8 +472,13 @@ void ReviewSceneObjectControls::drawAssetRelink(const Node& node, const Asset& a
   try {
     if (ImGui::Button("Browse replacement…")) {
       auto* owner = static_cast<GLFWwindow*>(ImGui::GetMainViewport()->PlatformHandle);
-      const auto path = asset.kind == AssetKind::Image ? PickNativeSitePhotoPath(owner) :
-          PickNativeModelPath(owner, NativeModelPickerMode::OpenModel);
+      std::optional<std::filesystem::path> path;
+      switch (asset.kind) {
+        case AssetKind::Image: path = PickNativeSitePhotoPath(owner); break;
+        case AssetKind::VideoFile: path = PickNativeVideoPath(owner); break;
+        case AssetKind::CameraSession: path = PickNativeModelPath(owner, NativeModelPickerMode::SelectFolder); break;
+        default: path = PickNativeModelPath(owner, NativeModelPickerMode::OpenModel); break;
+      }
       if (path) {
         relinkPath_ = util::pathToUtf8(*path);
         relinkPathError_.clear();
@@ -508,6 +518,39 @@ void ReviewSceneObjectControls::drawAssetRelink(const Node& node, const Asset& a
   ImGui::EndDisabled();
 }
 
+void ReviewSceneObjectControls::drawVideoControls(const Node& node, const ReviewSceneObjectContext* context, bool dirty) {
+  if (!node.video || !ImGui::CollapsingHeader("Recorded video", ImGuiTreeNodeFlags_DefaultOpen)) return;
+  const auto& configuration = *node.video;
+  if (!configuration.cameraId.empty())
+    ImGui::TextWrapped("%s / %s", configuration.robotId.c_str(), configuration.cameraId.c_str());
+  text(configuration.sessionTime ? "Session clock" : "Media clock");
+  if (context && !context->videoStatus.empty()) text(context->videoStatus);
+  if (context && !context->videoDetail.empty()) ImGui::TextWrapped("%s", context->videoDetail.c_str());
+  if (context && context->videoPresentedNs)
+    ImGui::TextWrapped("Presented frame %lld ns", static_cast<long long>(*context->videoPresentedNs));
+  ImGui::BeginDisabled(dirty || !context || !context->canPlayVideo);
+  if (ImGui::Button(context && context->videoPlaying ? "Pause video###AuthoredVideoPlay" : "Play video###AuthoredVideoPlay"))
+    requests_.push_back({.action = Action::ToggleVideoPlayback, .node = node});
+  ImGui::EndDisabled();
+
+  if (!videoSeekDraft_) videoSeekDraft_ = std::to_string(configuration.positionNs);
+  ImGui::BeginDisabled(dirty || !context || !context->canSeekVideo);
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  const bool enter = ImGui::InputTextWithHint("##AuthoredVideoTimeNs", "Position in signed nanoseconds", &*videoSeekDraft_,
+                                              ImGuiInputTextFlags_EnterReturnsTrue);
+  std::string_view input = *videoSeekDraft_;
+  if (input.starts_with('+') && !input.substr(1).starts_with('-')) input.remove_prefix(1);
+  std::int64_t timeNs{};
+  const auto parsed = std::from_chars(input.data(), input.data() + input.size(), timeNs);
+  const bool valid = parsed.ec == std::errc{} && parsed.ptr == input.data() + input.size();
+  ImGui::BeginDisabled(!valid);
+  if ((ImGui::Button("Seek video") || enter) && valid && !dirty && context && context->canSeekVideo)
+    requests_.push_back({.action = Action::SeekVideoPanel, .node = node, .videoPositionNs = timeNs});
+  ImGui::EndDisabled();
+  ImGui::EndDisabled();
+  if (!valid && !input.empty()) ImGui::TextDisabled("Enter signed nanoseconds.");
+}
+
 void ReviewSceneObjectControls::drawInspector(const util::ReviewSceneObjects& objects,
                                               const ReviewSceneObjectContext& context) {
   if (!selected_) return;
@@ -522,6 +565,8 @@ void ReviewSceneObjectControls::drawInspector(const util::ReviewSceneObjects& ob
     committed_->attachment->fallbackWorld = node->attachment->fallbackWorld;
     if (draft_.attachment) draft_.attachment->fallbackWorld = node->attachment->fallbackWorld;
   }
+  if (committed_ && committed_->video && node->video && committed_->video->positionNs != node->video->positionNs)
+    videoSeekDraft_.reset();
   if (committed_ != *node) resetDraft(*node);
   const auto id = std::to_string(node->id);
   ImGui::PushID(id.c_str());
@@ -561,11 +606,15 @@ void ReviewSceneObjectControls::drawInspector(const util::ReviewSceneObjects& ob
     if (xyzInputs("AuthoredPointOffset", offset.data())) draft_.vertices = {offset};
   }
   if (draft_.kind == Kind::Polyline) drawVertices();
-  if (draft_.kind == Kind::Sign || draft_.kind == Kind::Image) {
+  if (draft_.kind == Kind::Sign || draft_.kind == Kind::Image || draft_.kind == Kind::Video) {
     text("Local size (renderer units)");
     ImGui::SetNextItemWidth(-FLT_MIN);
     ImGui::InputScalarN("##AuthoredDimensions", ImGuiDataType_Double, draft_.dimensions.data(), 2,
                         nullptr, nullptr, "%.9g");
+  }
+  if (draft_.video) {
+    ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 9.0f);
+    ImGui::InputDouble("Playback speed", &draft_.video->speed, 0.0, 0.0, "%.3g");
   }
   if (draft_.kind == Kind::Sign || draft_.kind == Kind::Note) {
     text(draft_.kind == Kind::Note ? "Note text" : "Sign text");
@@ -593,6 +642,7 @@ void ReviewSceneObjectControls::drawInspector(const util::ReviewSceneObjects& ob
   if (ImGui::Button("Delete object")) requests_.push_back({.action = Action::Delete, .node = *node});
   ImGui::EndDisabled();
   const auto* currentContext = context.nodeId == node->id ? &context : nullptr;
+  if (node->video) drawVideoControls(*node, currentContext, dirty);
   if (node->kind != Kind::Model) {
     ImGui::TextWrapped("Review overlay • visible in editor captures that include UI.");
     ImGui::TextWrapped("Calibrated datasets capture scene geometry and exclude review overlay pixels and labels.");

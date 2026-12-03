@@ -1,11 +1,13 @@
 #include "Container/renderer/core/RendererFrontend.h"
 
+#include "ReviewCameraMedia.h"
 #include "VideoFramePreview.h"
 
 #include "Container/app/AppConfig.h"
 #include "Container/geometry/GltfMerge.h"
 #include "Container/geometry/IfcFederation.h"
 #include "Container/geometry/IfcxLoader.h"
+#include "Container/media/CameraArchivePlayback.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
@@ -31,12 +33,15 @@
 #include <cmath>
 #include <deque>
 #include <format>
+#include <future>
 #include <istream>
 #include <iterator>
 #include <limits>
 #include <map>
+#include <numbers>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -56,10 +61,18 @@ using Attachment = util::ReviewSceneAttachment;
 using SourceStatus = util::ReviewProjectSourceStatus;
 using AttachmentState = ui::ReviewSceneAttachmentState;
 using CandidateState = ui::ReviewSceneAssetCandidateState;
+using PlaybackStatus = video::PlaybackStatus;
 constexpr std::size_t maxHistoryStates = 24;
 constexpr uint64_t maxHistoryBytes = 32ull * 1024 * 1024;
 constexpr uint64_t maxImageBytes = 32ull * 1024 * 1024;
 constexpr uint64_t maxResidentImageBytes = 64ull * 1024 * 1024;
+constexpr std::size_t maxActiveVideoPanels = 8;
+
+bool recordingAsset(AssetKind kind) {
+  return kind == AssetKind::VideoFile || kind == AssetKind::CameraSession;
+}
+
+std::string videoSlotKey(Id id) { return "video/" + std::to_string(id); }
 
 glm::dmat4 matrix(const std::array<double, 16>& value) {
   return glm::make_mat4(value.data());
@@ -86,6 +99,7 @@ const char* kindName(Kind kind) {
     case Kind::Sign: return "sign";
     case Kind::Image: return "image";
     case Kind::Note: return "note";
+    case Kind::Video: return "video";
   }
   return "";
 }
@@ -95,6 +109,8 @@ const char* assetKindName(AssetKind kind) {
     case AssetKind::Gltf: return "gltf";
     case AssetKind::Bim: return "bim";
     case AssetKind::Image: return "image";
+    case AssetKind::VideoFile: return "videoFile";
+    case AssetKind::CameraSession: return "cameraSession";
   }
   return "";
 }
@@ -157,6 +173,7 @@ std::uint64_t snapshotBytes(const Objects& document) {
   for (const auto& node : document.nodes) {
     bytes += sizeof(node) + node.name.size() + node.text.size() + node.vertices.size() * sizeof(node.vertices[0]) +
         (node.asset ? node.asset->size() : 0);
+    if (node.video) bytes += node.video->robotId.size() + node.video->cameraId.size();
     if (node.attachment)
       bytes += node.attachment->sourceKey.size() + node.attachment->occurrence.size() + node.attachment->revision.digest.size();
   }
@@ -339,7 +356,9 @@ struct AttachmentResolution {
 void removeUnusedAssets(Objects& document) {
   std::set<std::string_view> used;
   for (const auto& node : document.nodes) if (node.asset) used.insert(*node.asset);
-  std::erase_if(document.assets, [&](const Asset& asset) { return !used.contains(asset.id); });
+  std::erase_if(document.assets, [&](const Asset& asset) {
+    return !recordingAsset(asset.kind) && !used.contains(asset.id);
+  });
 }
 
 class Projector {
@@ -416,6 +435,191 @@ void drawWorldSign(ImDrawList& draw, const Node& node, const std::array<ImVec2, 
   }
 }
 
+struct ReviewMediaJob {
+  std::future<PreparedReviewCameraAsset> result;
+  std::jthread worker;
+
+  explicit ReviewMediaJob(std::packaged_task<PreparedReviewCameraAsset(std::stop_token)> task)
+      : result(task.get_future()), worker([task = std::move(task)](std::stop_token stop) mutable { task(stop); }) {}
+
+  bool ready() const { return result.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }
+};
+
+const char* playbackStatus(PlaybackStatus status) {
+  switch (status) {
+    case PlaybackStatus::Idle: return "Waiting for recording";
+    case PlaybackStatus::Opening: return "Opening video";
+    case PlaybackStatus::Paused: return "Paused";
+    case PlaybackStatus::Playing: return "Playing";
+    case PlaybackStatus::Seeking: return "Seeking";
+    case PlaybackStatus::Ended: return "Ended";
+    case PlaybackStatus::Failed: return "Playback error";
+    case PlaybackStatus::Unavailable: return "Decoder unavailable";
+  }
+  return "Unavailable";
+}
+
+bool frameCanBeDrawn(PlaybackStatus status) {
+  return status == PlaybackStatus::Paused || status == PlaybackStatus::Playing || status == PlaybackStatus::Ended;
+}
+
+const char* archiveAvailability(video::CameraTimelineStatus status) {
+  using Time = video::CameraTimelineStatus;
+  switch (status) {
+    case Time::Empty: return "No recorded frames";
+    case Time::Unsynchronized: return "No session clock mapping";
+    case Time::NotStarted: return "Track not started";
+    case Time::Available: return "";
+    case Time::Gap: return "Gap in recording";
+    case Time::Ended: return "Track ended";
+  }
+  return "";
+}
+
+struct ReviewVideoFrame {
+  uint64_t serial{};
+  std::optional<int64_t> timeNs;
+  uint32_t width{}, height{};
+  double rotationDegrees{};
+};
+
+struct ReviewVideoPanel {
+  using Clock = std::chrono::steady_clock;
+  struct SessionClock {
+    Clock::time_point started;
+    int64_t origin;
+    double speed;
+  };
+
+  Asset source;
+  std::unique_ptr<video::VideoPlayback> file;
+  std::unique_ptr<video::CameraArchivePlayback> archive;
+  std::shared_ptr<const video::VideoFrame> frame;
+  std::optional<int64_t> issuedPosition, frameTime, sessionStart, sessionEnd, sessionRequested;
+  std::optional<SessionClock> sessionClock;
+  std::optional<ReviewVideoFrame> pending, presented;
+  uint64_t workerSerial{}, uploadSerial{};
+  std::string status, detail, failure;
+  bool canPlay{}, canSeek{}, playing{};
+
+  std::optional<int64_t> positionForSave() const {
+    if (frame && frameTime) return frameTime;
+    if (sessionRequested) return sessionRequested;
+    return presented ? presented->timeNs : std::nullopt;
+  }
+
+  void open(const util::ReviewSceneVideo& settings, const std::shared_ptr<const video::CameraSessionReader>& catalog) {
+    if (source.kind == AssetKind::VideoFile) {
+      file = std::make_unique<video::VideoPlayback>(true);
+      file->open(source.path);
+      return;
+    }
+    if (!catalog) throw std::runtime_error("The recorded camera session is unavailable.");
+    const auto tracks = catalog->tracks();
+    const video::CameraSessionTrackId id{settings.robotId, settings.cameraId};
+    const auto track = std::ranges::find(tracks, id, &video::CameraSessionTrackInfo::id);
+    if (track == tracks.end()) throw std::runtime_error("This robot and camera track is absent from the session.");
+    sessionStart = track->firstSessionNs;
+    sessionEnd = track->endSessionNs;
+    archive = std::make_unique<video::CameraArchivePlayback>();
+    archive->open(catalog, static_cast<std::size_t>(track - tracks.begin()));
+  }
+
+  void toggle(const util::ReviewSceneVideo& settings) {
+    if (!canPlay) return;
+    if (file) file->togglePlayback();
+    if (!archive) return;
+    if (!settings.sessionTime) {
+      archive->togglePlayback();
+    } else if (sessionClock) {
+      sessionClock.reset();
+      if (sessionRequested) archive->seek(*sessionRequested);
+    } else if (sessionStart && sessionEnd) {
+      const auto cursor = sessionRequested.value_or(frameTime.value_or(settings.positionNs));
+      const auto from = cursor >= *sessionEnd ? *sessionStart : std::max(*sessionStart, cursor);
+      sessionClock = SessionClock{Clock::now(), from, settings.speed};
+    }
+  }
+
+  void update(const util::ReviewSceneVideo& settings, uint64_t& serialSequence) {
+    pending.reset();
+    if (!failure.empty()) {
+      status = "Playback error";
+      detail = failure;
+      return;
+    }
+    const bool seek = issuedPosition != settings.positionNs;
+    if (file) {
+      auto view = file->snapshot();
+      if (view.speed != settings.speed) file->setSpeed(settings.speed);
+      if (seek && view.description) {
+        const auto pts = reviewCameraPtsAt(settings.positionNs, view.description->timeBase);
+        if (!pts) throw std::invalid_argument("The nanosecond position is outside this video's PTS range.");
+        file->seek(*pts);
+        issuedPosition = settings.positionNs;
+        presented.reset();
+        view = file->snapshot();
+      }
+      canSeek = view.description.has_value() && view.status != PlaybackStatus::Failed && view.status != PlaybackStatus::Unavailable;
+      canPlay = canSeek && view.frame && view.status != PlaybackStatus::Seeking;
+      playing = view.status == PlaybackStatus::Playing;
+      status = playbackStatus(view.status);
+      detail = view.message;
+      frameTime = reviewCameraTimeNs(view.frame ? std::optional{view.frame->pts} : std::nullopt,
+                                     view.description ? view.description->timeBase : video::TimeBase{});
+      workerFrame(frameCanBeDrawn(view.status) ? std::move(view.frame) : nullptr, view.frameSerial, serialSequence);
+    } else if (archive) {
+      if (seek) {
+        sessionClock.reset();
+        if (settings.sessionTime) {
+          sessionRequested = settings.positionNs;
+          archive->seek(settings.positionNs);
+        } else {
+          archive->seekMedia(settings.positionNs);
+        }
+        issuedPosition = settings.positionNs;
+        presented.reset();
+      }
+      if (sessionClock && sessionEnd) {
+        const auto now = Clock::now();
+        if (sessionClock->speed != settings.speed)
+          sessionClock = SessionClock{now, sessionRequested.value_or(sessionClock->origin), settings.speed};
+        const auto elapsed = std::chrono::duration<long double, std::nano>(now - sessionClock->started).count();
+        const auto target = static_cast<long double>(sessionClock->origin) + elapsed * sessionClock->speed;
+        if (target >= static_cast<long double>(*sessionEnd)) {
+          sessionRequested = *sessionEnd;
+          archive->follow(*sessionEnd);
+          sessionClock.reset();
+        } else {
+          const auto time = static_cast<int64_t>(target);
+          if (time != sessionRequested) archive->follow(time);
+          sessionRequested = time;
+        }
+      }
+      auto view = archive->snapshot();
+      if (view.speed != settings.speed) archive->setSpeed(settings.speed);
+      canSeek = view.status != PlaybackStatus::Failed && view.status != PlaybackStatus::Unavailable;
+      canPlay = canSeek && (settings.sessionTime ? sessionStart && sessionEnd : bool(view.frame));
+      playing = sessionClock.has_value() || view.status == PlaybackStatus::Playing;
+      status = playbackStatus(playing ? PlaybackStatus::Playing : view.status);
+      detail = view.message.empty() ? archiveAvailability(view.availability) : view.message;
+      frameTime = view.index ? (settings.sessionTime ? view.index->sessionNs : view.index->mediaNs) : std::nullopt;
+      const bool following = sessionClock && view.status == PlaybackStatus::Seeking &&
+          view.availability == video::CameraTimelineStatus::Available;
+      workerFrame(frameCanBeDrawn(view.status) || following ? std::move(view.frame) : nullptr,
+          view.frameSerial, serialSequence);
+    }
+  }
+
+  void workerFrame(std::shared_ptr<const video::VideoFrame> pixels, uint64_t serial, uint64_t& serialSequence) {
+    frame = std::move(pixels);
+    if (frame && serial != workerSerial) {
+      workerSerial = serial;
+      uploadSerial = ++serialSequence;
+    }
+  }
+};
+
 } // namespace
 
 struct RendererFrontend::AuthoredScene {
@@ -437,12 +641,16 @@ struct RendererFrontend::AuthoredScene {
     util::ContentFingerprint revision;
     util::ReviewProjectSourceInspection inspection;
     std::vector<FileState> files;
+    std::shared_ptr<const video::CameraSessionReader> catalog;
+    std::unique_ptr<ReviewMediaJob> media;
   };
   struct Relink {
     std::uint64_t token{};
     Asset original, replacement;
     CandidateState status{CandidateState::None};
     std::string detail;
+    std::unique_ptr<ReviewMediaJob> media;
+    bool confirming{};
   };
   struct UndoState {
     Objects document;
@@ -456,6 +664,7 @@ struct RendererFrontend::AuthoredScene {
   std::deque<UndoState> undo, redo;
   std::deque<FrameSlots> slots;
   std::map<std::string, ImagePreview, std::less<>> images;
+  std::map<Id, ReviewVideoPanel> videos;
   std::map<ModelKey, ModelBinding> meshes;
   std::map<std::string, AssetObservation, std::less<>> assetStates;
   std::optional<Relink> relink;
@@ -468,6 +677,7 @@ struct RendererFrontend::AuthoredScene {
   Id maxId{};
   std::uint64_t graphIdentity{};
   std::uint64_t imageSerial{};
+  std::uint64_t videoSerial{};
   std::uint64_t relinkSerial{};
   bool visualsDirty{true};
 
@@ -517,20 +727,55 @@ struct RendererFrontend::AuthoredScene {
   }
 
   void refreshAssets() {
+    for (auto& [id, observed] : assetStates) {
+      if (!observed.media || !observed.media->ready()) continue;
+      try {
+        observed.catalog = observed.media->result.get().catalog;
+        observed.inspection = {.status = SourceStatus::Identical, .path = observed.source.path};
+      } catch (const std::exception& error) {
+        const auto missing = std::ranges::any_of(observed.files, [](const FileState& file) {
+          return file.error == std::errc::no_such_file_or_directory;
+        });
+        observed.inspection = {.status = missing ? SourceStatus::Missing : SourceStatus::Unreadable,
+            .path = observed.source.path, .message = error.what()};
+      }
+      observed.media.reset();
+    }
     const auto now = std::chrono::steady_clock::now();
     const bool poll = now >= nextAssetCheck;
     if (!poll && !visualsDirty) return;
     if (poll) nextAssetCheck = now + std::chrono::milliseconds(750);
+    std::set<std::string_view> usedMedia;
+    std::size_t activePanels{};
+    for (const auto& node : document.nodes) {
+      if (!node.video || !node.asset || !world.at(node.id).visible) continue;
+      if (++activePanels > maxActiveVideoPanels) break;
+      usedMedia.insert(*node.asset);
+    }
     std::erase_if(assetStates, [&](const auto& entry) {
-      return std::ranges::find(document.assets, entry.first, &Asset::id) == document.assets.end();
+      return (recordingAsset(entry.second.source.kind) && !usedMedia.contains(entry.first)) ||
+          std::ranges::find(document.assets, entry.first, &Asset::id) == document.assets.end();
     });
     for (const auto& asset : document.assets) {
+      if (recordingAsset(asset.kind) && !usedMedia.contains(asset.id)) continue;
       const auto [item, inserted] = assetStates.try_emplace(asset.id);
       auto& observed = item->second;
       const bool changedReference = inserted || observed.source != asset;
       if (!poll && !changedReference) continue;
       auto files = assetFiles(asset);
       if (!changedReference && files == observed.files) continue;
+      if (recordingAsset(asset.kind)) {
+        observed.source = asset;
+        observed.revision = util::ReviewSceneAssetRevision(asset);
+        observed.files = std::move(files);
+        observed.catalog.reset();
+        observed.inspection = {.status = SourceStatus::Unreadable, .path = asset.path,
+            .message = "Verifying recorded media."};
+        observed.media = std::make_unique<ReviewMediaJob>(
+            std::packaged_task<PreparedReviewCameraAsset(std::stop_token)>(
+                [asset](std::stop_token stop) { return openReviewCameraAsset(asset, stop); }));
+        continue;
+      }
       auto inspection = inspectAsset(asset);
       const bool changedStatus = changedReference || inspection.status != observed.inspection.status;
       if (changedReference) {
@@ -548,6 +793,81 @@ struct RendererFrontend::AuthoredScene {
     }
   }
 
+  void refreshVideoPanels() {
+    std::set<Id> active;
+    for (auto& node : document.nodes) {
+      if (!node.video || !node.asset || active.size() >= maxActiveVideoPanels) continue;
+      const auto* asset = assetState(*node.asset);
+      if (!world.at(node.id).visible || !asset || asset->inspection.status != SourceStatus::Identical) continue;
+      active.insert(node.id);
+      auto& panel = videos[node.id];
+      if (panel.source != asset->source) {
+        if (const auto position = panel.positionForSave()) node.video->positionNs = *position;
+        panel = {};
+        panel.source = asset->source;
+        try {
+          panel.open(*node.video, asset->catalog);
+        } catch (const std::exception& error) {
+          panel.failure = error.what();
+        }
+      }
+      try {
+        panel.update(*node.video, videoSerial);
+      } catch (const std::exception& error) {
+        panel.status = "Playback error";
+        panel.detail = error.what();
+        panel.canPlay = false;
+        panel.frame.reset();
+      }
+    }
+    std::erase_if(videos, [&](const auto& entry) {
+      if (active.contains(entry.first)) return false;
+      const auto index = nodeIndices.find(entry.first);
+      if (index != nodeIndices.end() && document.nodes[index->second].video) {
+        if (const auto position = entry.second.positionForSave())
+          document.nodes[index->second].video->positionNs = *position;
+      }
+      return true;
+    });
+  }
+
+  void finishMediaRelink(std::optional<Id> selection) {
+    if (!relink || !relink->media || !relink->media->ready()) return;
+    auto& candidate = *relink;
+    try {
+      auto resolved = candidate.media->result.get();
+      candidate.media.reset();
+      if (resolved.asset.kind != candidate.original.kind)
+        throw std::invalid_argument("Choose a replacement of the same recording type.");
+      resolved.asset.id = candidate.original.id;
+      if (candidate.confirming) {
+        auto next = document;
+        const auto asset = std::ranges::find(next.assets, candidate.original.id, &Asset::id);
+        if (asset == next.assets.end() || *asset != candidate.original || candidate.replacement != resolved.asset)
+          throw std::invalid_argument("The shared recording changed after inspection. Inspect it again.");
+        *asset = std::move(resolved.asset);
+        util::ValidateReviewSceneObjects(next);
+        auto poses = placements(next);
+        remember(undo, selection);
+        redo.clear();
+        install(std::move(next), std::move(poses));
+        relink.reset();
+      } else {
+        candidate.replacement = std::move(resolved.asset);
+        const bool matching = util::ReviewSceneAssetRevision(candidate.original) ==
+            util::ReviewSceneAssetRevision(candidate.replacement);
+        candidate.status = matching ? CandidateState::Matching : CandidateState::Changed;
+        candidate.detail = matching ? "Matches the saved recording and its committed files." :
+            "The recording revision differs. Existing panels and camera tiles share the replacement.";
+      }
+    } catch (const std::exception& error) {
+      candidate.media.reset();
+      candidate.status = CandidateState::Unavailable;
+      candidate.detail = error.what();
+      if (candidate.confirming) status = candidate.detail;
+    }
+  }
+
   [[nodiscard]] std::string legacyMeshKey(const RendererFrontend& renderer, uint32_t draw) const;
   [[nodiscard]] std::optional<Binding> captureSelected(const RendererFrontend& renderer) const;
   [[nodiscard]] AttachmentResolution resolve(const RendererFrontend& renderer, const Attachment& attachment,
@@ -558,6 +878,12 @@ struct RendererFrontend::AuthoredScene {
 
   void switchHistory(std::deque<UndoState>& from, std::deque<UndoState>& to, ui::ReviewSceneObjectControls& controls) {
     if (from.empty()) return;
+    // The camera workspace may have added recordings since this history entry.
+    for (const auto& asset : document.assets) {
+      if (recordingAsset(asset.kind) &&
+          std::ranges::find(from.back().document.assets, asset.id, &Asset::id) == from.back().document.assets.end())
+        from.back().document.assets.push_back(asset);
+    }
     auto pose = placements(from.back().document);
     remember(to, controls.selectedNode());
     auto next = std::move(from.back());
@@ -734,12 +1060,73 @@ bool RendererFrontend::hasReviewSceneObjects() const {
   return authoredScene_ && !authoredScene_->document.nodes.empty();
 }
 
+const util::ReviewSceneAsset* RendererFrontend::findReviewCameraAsset(std::string_view id) const {
+  if (!authoredScene_) return nullptr;
+  const auto& assets = authoredScene_->document.assets;
+  const auto found = std::ranges::find(assets, id, &Asset::id);
+  return found == assets.end() || !recordingAsset(found->kind) ? nullptr : &*found;
+}
+
+void RendererFrontend::putReviewCameraAsset(util::ReviewSceneAsset asset) {
+  if (!recordingAsset(asset.kind)) throw std::invalid_argument("Choose a recorded video or camera session.");
+  if (!authoredScene_) authoredScene_ = std::make_shared<AuthoredScene>();
+  auto next = authoredScene_->document;
+  const auto found = std::ranges::find(next.assets, asset.id, &Asset::id);
+  if (found != next.assets.end()) {
+    if (found->kind != asset.kind) throw std::invalid_argument("A project asset cannot change its type.");
+    if (*found == asset) return;
+    *found = std::move(asset);
+  } else {
+    next.assets.push_back(std::move(asset));
+  }
+  util::ValidateReviewSceneObjects(next);
+  auto world = placements(next);
+  authoredScene_->install(std::move(next), std::move(world));
+}
+
+void RendererFrontend::placeReviewCameraPanel(std::string_view assetId, const util::ReviewSceneVideo& settings,
+                                              std::array<double, 2> dimensions) {
+  const auto* asset = findReviewCameraAsset(assetId);
+  if (!asset || !subs_.guiManager) throw std::invalid_argument("Open a recorded source before placing its video.");
+  auto& state = *authoredScene_;
+  auto& controls = subs_.guiManager->reviewSceneObjectControls();
+  Node panel{.id = state.nextId(), .kind = Kind::Video, .asset = asset->id, .dimensions = dimensions, .video = settings};
+  panel.name = settings.cameraId.empty() ? "Video panel" : settings.robotId + " / " + settings.cameraId;
+  const auto& camera = buffers_.cameraData;
+  const auto forward = glm::normalize(glm::dvec3(camera.cameraForward));
+  const auto up = std::abs(forward.y) < .99 ? glm::dvec3(0, 1, 0) : glm::dvec3(0, 0, 1);
+  const auto right = glm::normalize(glm::cross(forward, up));
+  const auto vertical = glm::cross(right, forward);
+  const auto distance = std::max(2.5, 1.7 * std::max(dimensions[0], dimensions[1]));
+  const auto origin = glm::dvec3(camera.cameraWorldPosition) + distance * forward;
+  panel.localTransform = elements(glm::dmat4(glm::dvec4(right, 0), glm::dvec4(vertical, 0),
+      glm::dvec4(-forward, 0), glm::dvec4(origin, 1)));
+  auto next = state.document;
+  next.nodes.push_back(panel);
+  util::ValidateReviewSceneObjects(next);
+  auto world = placements(next);
+  state.remember(state.undo, controls.selectedNode());
+  state.redo.clear();
+  state.install(std::move(next), std::move(world));
+  state.status.clear();
+  controls.select(panel.id);
+  controls.setVisible(true);
+}
+
 void RendererFrontend::captureReviewSceneObjects(util::ReviewProject& project) const {
-  if (authoredScene_) project.sceneObjects = authoredScene_->document;
+  if (!authoredScene_) return;
+  project.sceneObjects = authoredScene_->document;
+  for (auto& node : project.sceneObjects.nodes) {
+    if (!node.video) continue;
+    const auto panel = authoredScene_->videos.find(node.id);
+    if (panel != authoredScene_->videos.end()) {
+      if (const auto position = panel->second.positionForSave()) node.video->positionNs = *position;
+    }
+  }
 }
 
 void RendererFrontend::restoreReviewSceneObjects(const util::ReviewSceneObjects& objects) {
-  if (!authoredScene_ && objects.nodes.empty()) return;
+  if (!authoredScene_ && objects.nodes.empty() && objects.assets.empty()) return;
   auto poses = placements(objects);
   if (!authoredScene_) authoredScene_ = std::make_shared<AuthoredScene>();
   auto& state = *authoredScene_;
@@ -747,6 +1134,7 @@ void RendererFrontend::restoreReviewSceneObjects(const util::ReviewSceneObjects&
   state.undo.clear();
   state.redo.clear();
   state.images.clear();
+  state.videos.clear();
   state.assetStates.clear();
   state.relink.reset();
   state.attachments.clear();
@@ -768,7 +1156,9 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
   if (!authoredScene_ && !controls.visible()) return;
   if (!authoredScene_) authoredScene_ = std::make_shared<AuthoredScene>();
   auto& state = *authoredScene_;
+  state.finishMediaRelink(controls.selectedNode());
   state.refreshAssets();
+  state.refreshVideoPanels();
   if (state.graphIdentity != sceneGraph_.identity()) {
     state.graphIdentity = sceneGraph_.identity();
     state.meshes.clear();
@@ -786,7 +1176,7 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
     }
     if (selected->asset) {
       if (const auto* asset = state.assetState(*selected->asset)) {
-        context.assetDetail = assetStatusLabel(asset->inspection.status);
+        context.assetDetail = asset->media ? "Verifying" : assetStatusLabel(asset->inspection.status);
         if (asset->inspection.status != SourceStatus::Identical && !asset->inspection.message.empty())
           context.assetDetail += " · " + asset->inspection.message;
       }
@@ -801,6 +1191,19 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
         context.assetDetail = image->second.error;
       if (state.relink && state.relink->original.id == *selected->asset)
         context.candidate = {state.relink->token, state.relink->status, state.relink->detail};
+    }
+    if (selected->video) {
+      if (const auto panel = state.videos.find(selected->id); panel != state.videos.end()) {
+        const auto& player = panel->second;
+        context.videoStatus = player.status;
+        context.videoDetail = player.detail;
+        context.videoPlaying = player.playing;
+        context.canPlayVideo = player.canPlay;
+        context.canSeekVideo = player.canSeek;
+        if (player.presented) context.videoPresentedNs = player.presented->timeNs;
+      } else {
+        context.videoStatus = context.assetDetail.empty() ? "Preview inactive" : context.assetDetail;
+      }
     }
   }
   controls.draw(state.document, state.status, !state.undo.empty(), !state.redo.empty(), context);
@@ -871,13 +1274,21 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
       if (request.action == Action::InspectAssetReplacement) {
         const auto* originalNode = state.node(request.node.id);
         const auto* asset = originalNode ? findAsset(state.document, *originalNode) : nullptr;
-        if (!asset) throw std::invalid_argument("Select an authored model or image with a project asset.");
+        if (!asset) throw std::invalid_argument("Select an authored object with a project asset.");
         auto& pending = state.relink.emplace();
         pending.original = *asset;
         pending.token = ++state.relinkSerial;
         state.status.clear();
         try {
           const auto path = fs::absolute(request.assetPath).lexically_normal();
+          if (recordingAsset(asset->kind)) {
+            pending.status = CandidateState::Inspecting;
+            pending.detail = "Checking the recorded file or committed session contents.";
+            pending.media = std::make_unique<ReviewMediaJob>(
+                std::packaged_task<PreparedReviewCameraAsset(std::stop_token)>(
+                    [path](std::stop_token stop) { return prepareReviewCameraAsset(path, stop); }));
+            continue;
+          }
           const auto type = inferAssetKind(originalNode->kind, path);
           if (type != asset->kind) throw std::invalid_argument("Choose a replacement of the same asset type.");
           pending.replacement = readSource(asset->id, type, path, asset);
@@ -891,6 +1302,13 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
           pending.status = CandidateState::Unavailable;
           pending.detail = error.what();
         }
+        continue;
+      }
+
+      if (request.action == Action::ToggleVideoPlayback) {
+        const auto* node = state.node(request.node.id);
+        const auto panel = state.videos.find(request.node.id);
+        if (node && node->video && panel != state.videos.end()) panel->second.toggle(*node->video);
         continue;
       }
 
@@ -936,12 +1354,30 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
           const auto replace = std::ranges::find(next.assets, *found->asset, &Asset::id);
           if (replace == next.assets.end() || *replace != state.relink->original)
             throw std::invalid_argument("The asset changed after inspection. Inspect the replacement again.");
+          if (recordingAsset(replace->kind)) {
+            state.relink->status = CandidateState::Inspecting;
+            state.relink->detail = "Rechecking the inspected recording before relinking.";
+            state.relink->confirming = true;
+            state.relink->media = std::make_unique<ReviewMediaJob>(
+                std::packaged_task<PreparedReviewCameraAsset(std::stop_token)>(
+                    [replacement = state.relink->replacement](std::stop_token stop) {
+                      return openReviewCameraAsset(replacement, stop);
+                    }));
+            continue;
+          }
           if (inspectAsset(state.relink->replacement).status != SourceStatus::Identical) {
             state.relink.reset();
             throw std::runtime_error("The replacement files changed after inspection. Inspect them again.");
           }
           *replace = state.relink->replacement;
           state.relink.reset();
+        } else if (request.action == Action::SeekVideoPanel) {
+          const auto panel = state.videos.find(node.id);
+          if (!found->video || panel == state.videos.end() || !panel->second.canSeek)
+            throw std::invalid_argument("Open the recorded media before seeking.");
+          found->video->positionNs = request.videoPositionNs;
+          panel->second.issuedPosition.reset();
+          panel->second.presented.reset();
         } else if (request.action == Action::AttachToOccurrence || request.action == Action::RebindToOccurrence) {
           if (found->kind == Kind::Model || !state.selectedBinding ||
               found->attachment.has_value() != (request.action == Action::RebindToOccurrence))
@@ -1096,9 +1532,11 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
   }
 
   state.displayed.clear();
+  state.refreshVideoPanels();
   if (state.slots.empty()) state.slots.resize(svc_.config.maxFramesInFlight);
   auto& slots = state.slots.at(frame_.currentFrame);
   std::set<std::string_view> activeImages;
+  std::set<std::string, std::less<>> activeVideoSlots;
   const bool drawOverlay = gui->editorOverlaysEnabled() && viewport.size.x > 0 && viewport.size.y > 0;
   if (drawOverlay) {
     for (const auto& node : state.document.nodes) {
@@ -1106,8 +1544,11 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
       const auto* asset = state.assetState(*node.asset);
       if (asset && asset->inspection.status == SourceStatus::Identical) activeImages.insert(*node.asset);
     }
+    for (const auto& [id, video] : state.videos) if (video.frame) activeVideoSlots.insert(videoSlotKey(id));
   }
-  std::erase_if(slots, [&](const auto& pair) { return !activeImages.contains(pair.first); });
+  std::erase_if(slots, [&](const auto& pair) {
+    return !activeImages.contains(pair.first) && !activeVideoSlots.contains(pair.first);
+  });
   std::erase_if(state.images, [&](const auto& pair) {
     return std::ranges::find(state.document.assets, pair.first, &Asset::id) == state.document.assets.end();
   });
@@ -1159,6 +1600,48 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
       if (!quad || !positiveQuadArea(*quad)) continue;
       drawWorldSign(draw, node, *quad, tint);
       state.displayed[node.id] = "sign";
+    } else if (node.kind == Kind::Video) {
+      const auto item = state.videos.find(node.id);
+      auto* panel = item == state.videos.end() ? nullptr : &item->second;
+      const auto frame = panel ? panel->frame : nullptr;
+      if (!frame) {
+        const auto quad = projector.panel(pose, node.dimensions[0], node.dimensions[1]);
+        if (!quad || !positiveQuadArea(*quad)) continue;
+        const auto* asset = node.asset ? state.assetState(*node.asset) : nullptr;
+        const char* status = panel ? panel->status.c_str() :
+            (asset && asset->media ? "Verifying recording" :
+             asset ? assetStatusLabel(asset->inspection.status) : "Video preview inactive");
+        draw.AddQuadFilled((*quad)[0], (*quad)[1], (*quad)[2], (*quad)[3], backdrop);
+        draw.AddQuad((*quad)[0], (*quad)[1], (*quad)[2], (*quad)[3], tint);
+        draw.AddText((*quad)[0], tint, status);
+        continue;
+      }
+
+      const auto degrees = std::isfinite(frame->rotationDegrees) ? frame->rotationDegrees : 0.0;
+      const auto angle = std::remainder(degrees, 360.0) * std::numbers::pi / 180.0;
+      const double width = frame->width, height = frame->height;
+      const auto c = std::abs(std::cos(angle)), s = std::abs(std::sin(angle));
+      const auto scale = std::min(node.dimensions[0] / (width*c + height*s),
+                                  node.dimensions[1] / (height*c + width*s));
+      const auto rotation = glm::rotate(pose, angle, glm::dvec3(0, 0, 1));
+      const auto quad = projector.panel(rotation, width*scale, height*scale);
+      if (!quad || !positiveQuadArea(*quad)) continue;
+      const auto outside = [&](const auto& test) { return std::ranges::all_of(*quad, test); };
+      if (outside([&](ImVec2 p) { return p.x < min.x; }) || outside([&](ImVec2 p) { return p.x > max.x; }) ||
+          outside([&](ImVec2 p) { return p.y < min.y; }) || outside([&](ImVec2 p) { return p.y > max.y; })) continue;
+      try {
+        auto& slot = slots[videoSlotKey(node.id)];
+        stageVideoPreview(slot, svc_.ctx.deviceWrapper->device(), *svc_.allocationManager.memoryManager(),
+                          format, {frame->width, frame->height}, frame->rgba, panel->uploadSerial);
+        draw.AddImageQuad(reinterpret_cast<ImTextureID>(slot->descriptor),
+                          (*quad)[0], (*quad)[1], (*quad)[2], (*quad)[3]);
+        if (selected) draw.AddQuad((*quad)[0], (*quad)[1], (*quad)[2], (*quad)[3], tint);
+        panel->pending = ReviewVideoFrame{panel->uploadSerial, panel->frameTime, frame->width, frame->height, degrees};
+        state.displayed[node.id] = "video";
+      } catch (const std::exception& error) {
+        panel->status = "Video preview unavailable";
+        panel->detail = error.what();
+      }
     } else {
       const auto* asset = findAsset(state.document, node);
       if (!asset || !activeImages.contains(asset->id)) continue;
@@ -1216,6 +1699,8 @@ void RendererFrontend::commitReviewSceneObjectUploads() {
   if (!authoredScene_ || frame_.currentFrame >= authoredScene_->slots.size()) return;
   for (const auto& [name, slot] : authoredScene_->slots[frame_.currentFrame])
     if (slot && slot->pendingSerial) slot->uploadedSerial = std::exchange(slot->pendingSerial, 0);
+  for (auto& [id, panel] : authoredScene_->videos)
+    if (panel.pending) panel.presented = std::exchange(panel.pending, std::nullopt);
 }
 
 void RendererFrontend::appendReviewSceneObjectTelemetry(Json& json) const {
@@ -1249,6 +1734,25 @@ void RendererFrontend::appendReviewSceneObjectTelemetry(Json& json) const {
     if (const auto attachment = state.attachments.find(node.id); attachment != state.attachments.end()) {
       row["attachmentStatus"] = attachmentLabel(attachment->second.state);
       row["attachmentDetail"] = attachment->second.detail;
+    }
+    if (node.video) {
+      const auto& settings = *node.video;
+      row["video"] = {{"robotId", settings.robotId}, {"cameraId", settings.cameraId},
+          {"positionNs", settings.positionNs}, {"sessionTime", settings.sessionTime}, {"speed", settings.speed},
+          {"status", "Preview inactive"}, {"presentedTimeNs", nullptr}, {"presentedSerial", 0}};
+      if (const auto panel = state.videos.find(node.id); panel != state.videos.end()) {
+        const auto& player = panel->second;
+        auto& result = row["video"];
+        result["status"] = player.status;
+        result["detail"] = player.detail;
+        if (player.presented) {
+          result["presentedTimeNs"] = optionalValue(player.presented->timeNs);
+          result["presentedSerial"] = player.presented->serial;
+          result["frameWidth"] = player.presented->width;
+          result["frameHeight"] = player.presented->height;
+          result["rotationDegrees"] = player.presented->rotationDegrees;
+        }
+      }
     }
     if (const auto bim = state.bimErrors.find(node.id); bim != state.bimErrors.end()) {
       row["runtimeState"] = "Unavailable";
