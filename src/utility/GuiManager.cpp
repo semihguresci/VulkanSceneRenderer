@@ -9986,6 +9986,7 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
     ImGui::DockBuilderDockWindow(kDatasetRecipeWindow, tools);
     ImGui::DockBuilderDockWindow(kCaptureJobsWindow, tools);
     ImGui::DockBuilderDockWindow(kDatasetReviewWindow, tools);
+    ImGui::DockBuilderDockWindow(kAssistantSurfacesWindow, tools);
     ImGui::DockBuilderDockWindow(kBimEquipmentWindow, tools);
     ImGui::DockBuilderDockWindow(kPhotoRegistrationWindow, tools);
     ImGui::DockBuilderDockWindow("IFC Sources", tools);
@@ -10617,6 +10618,10 @@ void GuiManager::drawSceneControls(
         setCaptureJobsVisible(!captureJobsVisible_);
       if (ImGui::MenuItem(kDatasetReviewWindow, nullptr, datasetReviewVisible_))
         setDatasetReviewVisible(!datasetReviewVisible_);
+      if (ImGui::MenuItem(kAssistantSurfacesWindow, nullptr, assistantSurfacesVisible_)) {
+        assistantSurfacesVisible_ = !assistantSurfacesVisible_;
+        assistantSurfacesFocus_ = assistantSurfacesVisible_;
+      }
       if (ImGui::MenuItem(kBimEquipmentWindow, nullptr, bimEquipmentVisible_))
         setBimEquipmentVisible(!bimEquipmentVisible_);
       ImGui::Separator();
@@ -10738,13 +10743,17 @@ void GuiManager::drawSceneControls(
   drawReviewProjectRelinkDialog();
   drawReviewRecoveryCenter(workArea);
   drawOpenModelDialog(workArea);
+  const auto drawOutputPanels = [&] {
+    drawRendererTelemetryWindow(workArea);
+    drawAssistantSurfacesPanel();
+  };
   const auto* viewport = ImGui::GetMainViewport();
   const float scale = ImGui::GetStyle().FontScaleDpi;
 
   if (expandControls)
     sceneControlsVisible_ = *expandControls;
   if (!*sceneControlsVisible_) {
-    drawRendererTelemetryWindow(workArea);
+    drawOutputPanels();
     return;
   }
 
@@ -10772,7 +10781,7 @@ void GuiManager::drawSceneControls(
                                            ImGuiWindowFlags_MenuBar);
   if (!controlsVisible) {
     ImGui::End();
-    drawRendererTelemetryWindow(workArea);
+    drawOutputPanels();
     return;
   }
   openMerge = std::exchange(pendingMergeModel_, false);
@@ -15282,7 +15291,7 @@ void GuiManager::drawSceneControls(
 
   ImGui::End();
 
-  drawRendererTelemetryWindow(workArea);
+  drawOutputPanels();
 }
 
 std::string GuiManager::consumeEnvironmentRequest() {

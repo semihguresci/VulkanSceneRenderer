@@ -25,7 +25,8 @@ The editor uses the same **File**, **Edit**, **View**, and **Render** menus and
 command bar when robot sensors are active. **Inspector** on the command bar
 shows or hides **Scene Controls**. Drag panel tabs to dock or float Scene
 Controls, Folder Assets, Dataset Recipe, Capture Jobs, Dataset Review,
-Renderer Diagnostics, Robot Sensors, BIM Equipment, and BIM Twin Replay.
+Assistant Surfaces, Renderer Diagnostics, Robot Sensors, BIM Equipment, and BIM
+Twin Replay.
 Dear ImGui restores the saved arrangement when you reopen the app. Choose
 **View → Reset workspace layout** to rebuild the default docks. [Live robot sensors](bim-live-robot-sensors.md)
 
@@ -55,6 +56,10 @@ Use **Actions → Copy window details** to copy these fields. In **Timing**,
 use **Pause timing** to inspect one frame and its history while rendering
 continues. **Actions** also copies live frame details or saves a text report
 using the system file picker. [Renderer Diagnostics](renderer-telemetry.md)
+
+**View → Assistant Surfaces** replays local A2UI 1.0 messages as docked forms and
+results. The GPU timing example shows model updates and reads live renderer
+telemetry when you activate its timing button. [A2UI editor surfaces](a2ui-editor-surfaces.md)
 
 Open **View → Camera Placement** to compare perspective cameras against
 labelled targets in a glTF assembly or targets in an IFC model or federation.

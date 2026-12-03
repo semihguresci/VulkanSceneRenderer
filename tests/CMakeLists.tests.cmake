@@ -574,6 +574,13 @@ add_custom_test(persistent_pipeline_cache_tests
     VulkanSceneRenderer_fingerprint Threads::Threads)
 set_tests_properties(persistent_pipeline_cache_tests PROPERTIES LABELS "cpu;vulkan")
 
+add_custom_test(a2ui_surface_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/a2ui_surface_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_a2ui)
+target_compile_definitions(a2ui_surface_tests PRIVATE
+    CONTAINER_A2UI_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures/a2ui")
+set_tests_properties(a2ui_surface_tests PROPERTIES LABELS "cpu;editor")
+
 add_custom_test(review_project_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/review_project_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_review_project)

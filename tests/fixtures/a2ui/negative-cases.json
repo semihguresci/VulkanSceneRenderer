@@ -1,0 +1,333 @@
+[
+  {
+    "name": "unknown-catalog",
+    "afterMessages": 0,
+    "rejection": "unknown-catalog",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "timings",
+        "catalogId": "https://example.invalid/catalog.json",
+        "dataModel": {
+          "local": {
+            "gpuPassSumMs": 8.4,
+            "metric": "passes",
+            "heading": "GPU timing"
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "unknown-component",
+    "afterMessages": 2,
+    "rejection": "schema",
+    "message": {
+      "version": "1.0",
+      "updateComponents": {
+        "surfaceId": "timings",
+        "components": [
+          {
+            "id": "root",
+            "component": "WebView",
+            "url": "https://example.invalid"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "invalid-property",
+    "afterMessages": 2,
+    "rejection": "schema",
+    "message": {
+      "version": "1.0",
+      "updateComponents": {
+        "surfaceId": "timings",
+        "components": [
+          {
+            "id": "root",
+            "component": "Text",
+            "text": "Title",
+            "color": "#ff00ff"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "invalid-property-type",
+    "afterMessages": 2,
+    "rejection": "schema",
+    "message": {
+      "version": "1.0",
+      "updateComponents": {
+        "surfaceId": "timings",
+        "components": [
+          {
+            "id": "root",
+            "component": "Value",
+            "label": "Timing",
+            "value": false
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "invalid-accessibility",
+    "afterMessages": 2,
+    "rejection": "schema",
+    "message": {
+      "version": "1.0",
+      "updateComponents": {
+        "surfaceId": "timings",
+        "components": [
+          {
+            "id": "root",
+            "component": "Text",
+            "text": "Title",
+            "@accessibility": {
+              "description": 5
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "function-as-binding",
+    "afterMessages": 2,
+    "rejection": "schema",
+    "message": {
+      "version": "1.0",
+      "updateComponents": {
+        "surfaceId": "timings",
+        "components": [
+          {
+            "id": "root",
+            "component": "Text",
+            "text": {
+              "@call": "refreshGpuTimings"
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "unknown-action",
+    "afterMessages": 2,
+    "rejection": "schema",
+    "message": {
+      "version": "1.0",
+      "updateComponents": {
+        "surfaceId": "timings",
+        "components": [
+          {
+            "id": "root",
+            "component": "Button",
+            "label": "Run",
+            "action": {
+              "functionCall": {
+                "@call": "executeScript"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "action-with-arguments",
+    "afterMessages": 2,
+    "rejection": "schema",
+    "message": {
+      "version": "1.0",
+      "updateComponents": {
+        "surfaceId": "timings",
+        "components": [
+          {
+            "id": "root",
+            "component": "Button",
+            "label": "Refresh",
+            "action": {
+              "functionCall": {
+                "@call": "refreshGpuTimings",
+                "args": {}
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "direct-call",
+    "afterMessages": 2,
+    "rejection": "unsupported-operation",
+    "message": {
+      "version": "1.0",
+      "callRendererFunction": {
+        "surfaceId": "timings",
+        "functionCallId": "prohibited-direct-call",
+        "callFunction": {
+          "@call": "refreshGpuTimings",
+          "catalogId": "https://vulkanscenerenderer.dev/a2ui/catalogs/editor/v1/catalog.json"
+        }
+      }
+    }
+  },
+  {
+    "name": "duplicate-surface",
+    "afterMessages": 2,
+    "rejection": "invalid-state",
+    "message": {
+      "version": "1.0",
+      "createSurface": {
+        "surfaceId": "timings",
+        "catalogId": "https://vulkanscenerenderer.dev/a2ui/catalogs/editor/v1/catalog.json",
+        "dataModel": {
+          "local": {
+            "gpuPassSumMs": 8.4,
+            "metric": "passes",
+            "heading": "GPU timing"
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "update-before-create",
+    "afterMessages": 0,
+    "rejection": "invalid-state",
+    "message": {
+      "version": "1.0",
+      "updateDataModel": {
+        "surfaceId": "timings",
+        "path": "/local/gpuPassSumMs",
+        "value": 7.6
+      }
+    }
+  },
+  {
+    "name": "update-after-delete",
+    "afterMessages": 8,
+    "rejection": "invalid-state",
+    "message": {
+      "version": "1.0",
+      "updateDataModel": {
+        "surfaceId": "timings",
+        "path": "/local/gpuPassSumMs",
+        "value": 7.6
+      }
+    }
+  },
+  {
+    "name": "delete-unknown-surface",
+    "afterMessages": 0,
+    "rejection": "invalid-state",
+    "message": {
+      "version": "1.0",
+      "deleteSurface": {
+        "surfaceId": "timings"
+      }
+    }
+  },
+  {
+    "name": "missing-child",
+    "afterMessages": 2,
+    "rejection": "invalid-state",
+    "message": {
+      "version": "1.0",
+      "updateComponents": {
+        "surfaceId": "timings",
+        "components": [
+          {
+            "id": "root",
+            "component": "Row",
+            "children": [
+              "missing"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "component-cycle",
+    "afterMessages": 2,
+    "rejection": "invalid-state",
+    "message": {
+      "version": "1.0",
+      "updateComponents": {
+        "surfaceId": "timings",
+        "components": [
+          {
+            "id": "root",
+            "component": "Column",
+            "children": [
+              "root"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "host-path-write",
+    "afterMessages": 2,
+    "rejection": "read-only",
+    "message": {
+      "version": "1.0",
+      "updateDataModel": {
+        "surfaceId": "timings",
+        "path": "/host/gpuPassSumMs",
+        "value": 0
+      }
+    }
+  },
+  {
+    "name": "host-root-write",
+    "afterMessages": 2,
+    "rejection": "read-only",
+    "message": {
+      "version": "1.0",
+      "updateDataModel": {
+        "surfaceId": "timings",
+        "value": {
+          "host": {
+            "gpuPassSumMs": 0
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "host-select-binding",
+    "afterMessages": 2,
+    "rejection": "schema",
+    "message": {
+      "version": "1.0",
+      "updateComponents": {
+        "surfaceId": "timings",
+        "components": [
+          {
+            "id": "root",
+            "component": "Select",
+            "label": "Host value",
+            "value": {
+              "@path": "/host/gpuPassSumMs"
+            },
+            "options": [
+              {
+                "label": "Zero",
+                "value": "0"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+]

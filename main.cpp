@@ -13,6 +13,7 @@
 #include "Container/robotics/GltfSensorLabels.h"
 #include "Container/robotics/SensorCamera.h"
 #include "Container/robotics/TwinTelemetry.h"
+#include "Container/utility/A2uiSurface.h"
 #include "Container/utility/PersistentPipelineCache.h"
 #include "Container/utility/Platform.h"
 
@@ -473,6 +474,8 @@ void printCommandLineHelp() {
   --sensor-camera FILE          Capture a calibrated BIM or glTF camera dataset from a JSON spec
   --sensor-headless             Run sensor capture or glTF label export without a window or swapchain
   --dataset-diagnostics FILE    Probe headless dataset capture support and write a new JSON report
+  --a2ui-capabilities           Print the supported A2UI renderer catalogs as JSON
+  --a2ui-replay FILE            Open a local A2UI 1.0 JSONL replay in Assistant Surfaces
   --sensor-gltf-labels FILE     Use this required label sidecar for a glTF or GLB sensor capture
   --sensor-gltf-object-pose FILE  Apply fixed REP-103 world pose offsets to a glTF sensor scene
   --sensor-normals              Add REP-103 world shading normals to glTF sensor frames
@@ -1061,6 +1064,13 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     }
     if (arg == "--bim-twin-time-ns") {
       config.bimTwinStartNanoseconds = parseUint64(requireValue(argc, argv, i, arg), arg);
+      continue;
+    }
+    if (arg == "--a2ui-replay") {
+      const auto path = requireValue(argc, argv, i, arg);
+      if (path.empty())
+        throw std::invalid_argument("--a2ui-replay requires a local JSONL file");
+      config.a2uiReplayPath = container::util::pathFromUtf8(path);
       continue;
     }
     if (arg == "--sensor-camera") {
@@ -1888,6 +1898,14 @@ static int runApplication(int argc, char** argv) {
         return EXIT_SUCCESS;
       }
     }
+    if (argc > 1 && std::string_view(argv[1]) == "--a2ui-capabilities") {
+      if (argc != 2)
+        throw std::invalid_argument("--a2ui-capabilities accepts no arguments");
+      const nlohmann::json capabilities = {
+          {"1.0", {{"supportedCatalogIds", {container::ui::a2ui::kCatalogId}}}}};
+      std::println("{}", capabilities.dump());
+      return EXIT_SUCCESS;
+    }
     auto config = container::app::DefaultAppConfig();
     if (argc > 1 && std::string_view(argv[1]) == "--dataset-diagnostics") {
       if (argc != 3 || !argv[2] || !*argv[2])
@@ -1898,6 +1916,8 @@ static int runApplication(int argc, char** argv) {
     std::filesystem::path displayGradeOutput;
     std::filesystem::path skyPresetOutput;
     applyCommandLine(config, argc, argv, displayGradeOutput, skyPresetOutput);
+    if (!config.a2uiReplayPath.empty() && !config.enableGui)
+      throw std::invalid_argument("--a2ui-replay requires the editor UI");
     if (!skyPresetOutput.empty()) {
       if (!displayGradeOutput.empty())
         throw std::invalid_argument("Select one preset output per invocation");

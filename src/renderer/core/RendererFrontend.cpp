@@ -2086,6 +2086,8 @@ void RendererFrontend::initialize() {
         resources_.renderPasses.postProcess,
         static_cast<uint32_t>(svc_.swapChainManager.imageCount()),
         svc_.nativeWindow, svc_.config.modelPath, svc_.config.importScale);
+    if (!svc_.config.a2uiReplayPath.empty())
+      subs_.guiManager->openA2uiReplay(svc_.config.a2uiReplayPath);
     VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
     VkPhysicalDeviceProperties2 device{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     device.pNext = &driver;
