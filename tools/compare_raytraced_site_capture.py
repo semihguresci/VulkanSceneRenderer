@@ -284,8 +284,9 @@ def main():
                                                args.roughness, args.frames, args.bounces))
             (directory / 'replay.cfg').write_text(sequence_config(len(recipe['camera']['poses']), args.frames),
                                                   encoding='ascii')
+            # Use an absolute project filename so the vendor can resolve its relative assets.
             arguments = ['--size', *map(str, size), '--headless', '1', '--benchmark', '1',
-                         '--sequencefile', 'replay.cfg', 'capture.vkgs']
+                         '--sequencefile', 'replay.cfg', str(project)]
             row = {'variant': variant, 'light': condition['name'], 'directory': directory.name,
                    'lighting': light, 'clipMetres': presets[0]['clip'], 'arguments': arguments}
             if not args.prepare_only:
