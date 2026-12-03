@@ -1192,6 +1192,8 @@ private:
     uint64_t rgbReadbackBytes{};
     uint64_t depthLabelsReadbackBytes{};
     uint64_t outputBytes{};
+    std::optional<double> gpuSceneRenderMs;
+    std::optional<double> gpuCaptureMs;
     std::optional<double> gpuRgbReadbackMs;
     std::optional<double> gpuDepthLabelsReadbackMs;
     double cpuRgbInvalidateMs{};
@@ -1200,10 +1202,17 @@ private:
     double cpuWriteMs{};
   };
   struct SensorCameraBenchmark {
+    struct Memory {
+      VkDeviceSize allocationBytes{};
+      VkDeviceSize deviceLocalBytes{};
+    };
     VkQueryPool queryPool{VK_NULL_HANDLE};
     uint32_t timestampValidBits{};
     double timestampPeriodNs{};
     std::string_view timestampStatus{"graphics queue does not support timestamps"};
+    Memory latestMemory;
+    Memory peakMemory;
+    size_t memorySampleCount{};
     std::vector<SensorCameraBenchmarkSample> samples;
   };
   struct SensorCameraObservation {
@@ -1648,6 +1657,7 @@ private:
   void writeSceneDataCapture(uint32_t frameSlot);
   void destroySceneDataCapture();
   void initializeSensorCameraBenchmark();
+  void sampleSensorCameraBenchmarkMemory(SensorCameraBenchmark& benchmark) const;
   void writeSensorCameraBenchmark(double finalFenceWaitMs);
   void submitSensorCameraFrame(uint32_t frameSlot);
   void retireSensorCameraFrame(uint32_t frameSlot);

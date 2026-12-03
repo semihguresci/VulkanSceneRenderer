@@ -372,8 +372,8 @@ struct FrameSwapchainResources {
   const std::vector<RenderingTargetHandle> *swapChainFramebuffers{nullptr};
 };
 
-struct FrameSensorReadbackTimestamps {
-  enum Boundary : uint32_t { DepthBegin, DepthEnd, RgbBegin, RgbEnd, Count };
+struct FrameSensorTimestamps {
+  enum Boundary : uint32_t { CaptureBegin, DepthBegin, DepthEnd, RgbBegin, RgbEnd, Count };
   VkQueryPool pool{VK_NULL_HANDLE};
   uint32_t firstQuery{};
 
@@ -395,7 +395,7 @@ struct FrameScreenshotCapture {
   VkImage sourceImage{VK_NULL_HANDLE};
   VkBuffer readbackBuffer{VK_NULL_HANDLE};
   VkExtent2D extent{};
-  FrameSensorReadbackTimestamps sensorTimestamps{};
+  FrameSensorTimestamps sensorTimestamps{};
   FrameBimFloorPlanRecording *bimFloorPlanRecording{nullptr};
 };
 
