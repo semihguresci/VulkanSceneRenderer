@@ -25,7 +25,7 @@ using namespace std::chrono_literals;
 
 const Json kNoArguments = Json::object();
 constexpr auto kNow = RendererGpuMeasurementService::Clock::time_point{};
-constexpr std::string_view kSource = "timestamp queries";
+constexpr char kSource[] = "timestamp queries";
 constexpr std::string_view kList = "renderer_list_gpu_timers";
 constexpr std::string_view kStart = "renderer_start_gpu_measurement";
 constexpr std::string_view kPoll = "renderer_poll_gpu_measurement";
@@ -287,6 +287,7 @@ TEST(GpuTimingAssistant, NativeA2uiValuesAndUnitsMatchTheSharedReceipt) {
   adapter.setTimers(service.call(kList, kNoArguments, kNow));
   expectDisplayed(adapter, "statusText", a2ui::ComponentType::Text, "Ready");
   expectDisplayed(adapter, "contextText", a2ui::ComponentType::Text, displayContext);
+  expectDisplayed(adapter, "source", a2ui::ComponentType::Value, kSource, "Timing source");
   expectDisplayed(adapter, "timer", a2ui::ComponentType::Select, "GBuffer", "GPU pass");
   const auto& choices = timingSurface(adapter).components.at("timer").options;
   ASSERT_EQ(choices.size(), 2u);
@@ -310,7 +311,8 @@ TEST(GpuTimingAssistant, NativeA2uiValuesAndUnitsMatchTheSharedReceipt) {
   EXPECT_EQ(adapter.measurementId(), started.at("id").get<uint32_t>());
   expectDisplayed(adapter, "statusText", a2ui::ComponentType::Text, "Running");
   expectDisplayed(adapter, "contextText", a2ui::ComponentType::Text, displayContext);
-  expectDisplayed(adapter, "measuredPass", a2ui::ComponentType::Value, "Lighting", "Measured GPU pass");
+  expectDisplayed(adapter, "source", a2ui::ComponentType::Value, started.at("source"), "Timing source");
+  expectDisplayed(adapter, "measuredPass", a2ui::ComponentType::Value, "Lighting", "Measurement pass");
   expectDisplayed(adapter, "sampleProgress", a2ui::ComponentType::Value, "0 / 4", "Samples");
   expectProjectionStatsHidden(adapter);
 
@@ -330,7 +332,8 @@ TEST(GpuTimingAssistant, NativeA2uiValuesAndUnitsMatchTheSharedReceipt) {
   expectDisplayed(adapter, "statusText", a2ui::ComponentType::Text, "Complete");
   expectDisplayed(adapter, "contextText", a2ui::ComponentType::Text, displayContext);
   expectDisplayed(adapter, "timer", a2ui::ComponentType::Select, "Lighting", "GPU pass");
-  expectDisplayed(adapter, "measuredPass", a2ui::ComponentType::Value, finished.at("timer"), "Measured GPU pass");
+  expectDisplayed(adapter, "source", a2ui::ComponentType::Value, finished.at("source"), "Timing source");
+  expectDisplayed(adapter, "measuredPass", a2ui::ComponentType::Value, finished.at("timer"), "Measurement pass");
   expectDisplayed(adapter, "sampleProgress", a2ui::ComponentType::Value, "4 / 4", "Samples");
   const auto& surface = timingSurface(adapter);
   const auto& model = surface.dataModel.at("local");
@@ -345,7 +348,7 @@ TEST(GpuTimingAssistant, NativeA2uiValuesAndUnitsMatchTheSharedReceipt) {
     const auto& component = surface.components.at(id);
     EXPECT_EQ(component.type, a2ui::ComponentType::Value) << id;
     EXPECT_EQ(component.label, label) << id;
-    EXPECT_EQ(component.unit, "ms") << id;
+    EXPECT_EQ(component.unit.value_or(""), "ms") << id;
     const auto* resolved = adapter.surfaces().resolve(surface, component.value);
     ASSERT_NE(resolved, nullptr) << id;
     EXPECT_EQ(*resolved, stats.at(key)) << id;
@@ -381,6 +384,7 @@ TEST(GpuTimingAssistant, ProjectionQualifiesCancellationAndRejectsAnInvalidCompl
   EXPECT_FALSE(adapter.running());
   expectDisplayed(adapter, "statusText", a2ui::ComponentType::Text, "Cancelled");
   expectDisplayed(adapter, "reason", a2ui::ComponentType::Text, cancelled.at("reason"));
+  expectDisplayed(adapter, "source", a2ui::ComponentType::Value, cancelled.at("source"), "Timing source");
   expectDisplayed(adapter, "sampleProgress", a2ui::ComponentType::Value, "0 / 2", "Samples");
   EXPECT_EQ(timingSurface(adapter).dataModel.at("local").at("context"), cancelled.at("context"));
   EXPECT_EQ(cancelled.at("context").at("model"), "fixture.gltf");
