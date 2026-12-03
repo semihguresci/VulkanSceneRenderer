@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import ExitStack
+from fractions import Fraction
 import json
 import os
 from pathlib import Path
@@ -19,11 +20,14 @@ RATE = 8
 BEFORE = 44
 AFTER = 48
 RTP_CLOCK = 90_000
+RECORDER_SECONDS = 14
+RECORDER_ID = ("loopback-robot", "front")
+ARCHIVE_RGB_TOLERANCE = 12
 PALETTE = {"red": (253, 0, 0), "blue": (0, 0, 255), "green": (1, 128, 1), "yellow": (253, 253, 0)}
 
 
-def command(args):
-    result = subprocess.run(args, capture_output=True, timeout=30, creationflags=NO_WINDOW)
+def command(args, *, env=None):
+    result = subprocess.run(args, env=env, capture_output=True, timeout=30, creationflags=NO_WINDOW)
     require(result.returncode == 0, f"{Path(args[0]).name} failed: {result.stderr.decode(errors='replace')}")
     return result.stdout
 
@@ -32,14 +36,15 @@ def color_delta(first, second):
     return max(abs(left - right) for left, right in zip(first, second, strict=True))
 
 
-def independent_decode(args, movie):
+def independent_decode(args, movie, *, clock="1/1000", codec="h264"):
     result = json.loads(command([args.ffprobe, "-v", "error", "-select_streams", "v:0",
-                                 "-show_entries", "stream=time_base:frame=pts,key_frame,pix_fmt,width,height,pict_type",
+                                 "-show_entries", "stream=codec_name,time_base:frame=pts,key_frame,pix_fmt,width,height,pict_type",
                                  "-of", "json", movie]))
     pixels = command([args.ffmpeg, "-nostdin", "-v", "error", "-hwaccel", "none", "-i", movie,
                       "-vf", "scale=2:2", "-fps_mode", "passthrough", "-an", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
     require(len(pixels) == len(result["frames"]) * 12, f"{movie.name} FFmpeg and ffprobe frame counts differ")
-    require(result["streams"] == [{"time_base": "1/1000"}], f"{movie.name} does not have the expected Matroska clock")
+    require(result["streams"] == [{"codec_name": codec, "time_base": clock}],
+            f"{movie.name} does not have the expected codec or clock")
     for index, frame in enumerate(result["frames"]):
         frame["rgb"] = list(pixels[12 * index:12 * index + 3])
     return result
@@ -101,8 +106,8 @@ def read_probe(path):
     return ([row for row in rows if row["kind"] == "packet"], [row for row in rows if row["kind"] == "frame"])
 
 
-def boundary_frame(frames, name):
-    candidates = [frame for frame in frames if color_delta(frame["rgb"], PALETTE["blue"]) <= 4]
+def boundary_frame(frames, name, tolerance=4):
+    candidates = [frame for frame in frames if color_delta(frame["rgb"], PALETTE["blue"]) <= tolerance]
     require(len(candidates) == 1, f"{name} observed {len(candidates)} blue boundary IDRs instead of one")
     return candidates[0]
 
@@ -113,7 +118,129 @@ def relative_window(rows, boundary, units_per_second):
     return [(row["pts"] - boundary, row) for row in rows if row["pts"] is not None and first <= row["pts"] <= last]
 
 
-def qualify(args, source, reference):
+def start_recording(stack, args, url):
+    identity = dict(zip(("robotId", "cameraId"), RECORDER_ID, strict=True))
+    write_json(args.output / "recording-feeds.json", {
+        "version": 1, "feeds": [{**identity, "source": "rtsp", "url": url, "staleMs": 1500,
+                                 "retryMs": 300, "openTimeoutMs": 3000, "readTimeoutMs": 2500}],
+    })
+    job = args.output / "recording-job.json"
+    write_json(job, {
+        "version": 1, "cameraConfig": "recording-feeds.json", "segmentMs": 20_000, "maxFramesPerSegment": 128,
+        "tracks": [{**identity, "mode": "reencode", "encoding": args.record_encoding, "nominalDurationNs": 10**9 // RATE,
+                    "clock": {"domain": "hostReceive", "sourceAnchorNs": 0, "sessionAnchorNs": 0,
+                              "provenance": "fixture host receive"}}],
+    })
+    env = os.environ.copy()
+    env.update(CONTAINER_VIDEO_DECODE="vulkan", CONTAINER_VIDEO_DECODE_DEVICE=str(args.device),
+               CONTAINER_VIDEO_ENCODE="vulkan" if args.record_encoding == "h264Mp4" else "software",
+               CONTAINER_VIDEO_ENCODE_DEVICE=str(args.device))
+    return start(stack, args.output, "recorder",
+                 [args.renderer, "--record-camera-session", job, str(RECORDER_SECONDS), args.output / "archive"], env)
+
+
+def sample_recording(args, archive, track, segment, frame, hardware, rgb, name):
+    target = frame["sessionNs"]
+    sample_command = [args.renderer, "--sample-camera-session", archive, str(target)]
+    metadata = json.loads(command(sample_command))
+    reported, = metadata["tracks"]
+    require(metadata["sessionNs"] == target and reported["status"] == "available" and reported["frame"] == frame
+            and reported["sourceDecodeHardware"] == hardware and "playbackDecodeHardware" not in reported,
+            f"{name} returned the wrong source provenance or a decoder without reading video")
+    png = args.output / f"archive-{name}.png"
+    # Force software to distinguish playback from the archived Vulkan decoder.
+    env = {**os.environ, "CONTAINER_VIDEO_DECODE": "software"}
+    decoded = json.loads(command([*sample_command, *RECORDER_ID, png], env=env))
+    sampled, = decoded["tracks"]
+    require(decoded["sessionNs"] == target and sampled["status"] == "available" and sampled["frame"] == frame
+            and sampled["media"] == f"{track['directory']}/{segment['media']}"
+            and sampled["timeBase"] == segment["timeBase"]
+            and sampled["sourceDecodeHardware"] == hardware and sampled["playbackDecodeHardware"]["backend"] == "software",
+            f"{name} did not distinguish the original decoder from exact native playback")
+    pixels = command([args.ffmpeg, "-nostdin", "-v", "error", "-i", png, "-vf", "scale=2:2",
+                      "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+    require(len(pixels) == 12 and color_delta(pixels[:3], rgb) <= 4,
+            f"{name} sampled pixels do not match the independently decoded output PTS")
+    write_json(args.output / f"archive-{name}.json", decoded)
+    return {"sessionNs": target, "outputPts": frame["outputPts"], "sourcePts": frame["sourcePts"],
+            "sourceDecodeHardware": hardware, "playbackDecodeHardware": sampled["playbackDecodeHardware"]}
+
+
+def verify_recording(args, captured, live_window, reordered):
+    archive = args.output / "archive"
+    index = json.loads(command([args.renderer, "--inspect-camera-session", archive]))
+    write_json(args.output / "archive-inspect.json", index)
+    track, = index["tracks"]
+    require(index["state"] == "complete" and not index["incompleteTail"]
+            and (track["robotId"], track["cameraId"]) == RECORDER_ID and track["mode"] == "reencode",
+            "The recorder did not publish a complete independent RTSP archive")
+    matching = [segment for segment in track["segments"] if len(segment.get("sourceDecodeSpans", [])) == 2]
+    require(len(matching) == 1, "Expected one segment with a Vulkan-to-software source decode transition")
+    segment, = matching
+    before, after = segment["sourceDecodeSpans"]
+    hardware, fallback = before["hardware"], after["hardware"]
+    frames = segment["frames"]
+    require(before["firstFrameId"] == frames[0]["frameId"]
+            and hardware["backend"] == "vulkan" and hardware["surfaceLimit"] == 32
+            and fallback["backend"] == "software" and fallback["surfaceLimit"] == 0
+            and "progressive 8-bit 4:2:0 H.264" in fallback["reason"]
+            and track["recordingStatus"]["sourceDecodeHardware"] == fallback,
+            "The archive did not retain both decoder states and the last committed fallback reason")
+    codec, encoder = ("h264", "vulkan") if args.record_encoding == "h264Mp4" else ("ffv1", "software")
+    require(segment["codec"] == codec and segment["encodeHardware"]["backend"] == encoder
+            and (encoder != "vulkan" or segment["encodeHardware"]["vulkanDeviceUuid"] == hardware["vulkanDeviceUuid"]),
+            f"The archive did not use the requested {encoder} {codec} encoder on the selected adapter")
+    base = Fraction(segment["timeBase"]["numerator"], segment["timeBase"]["denominator"])
+    media = archive / track["directory"] / segment["media"]
+    decoded = independent_decode(args, media, clock=str(base), codec=codec)
+    write_json(args.output / "independent-archive.json", decoded)
+    require(decoded["frames"][0]["key_frame"] == 1
+            and len(decoded["frames"]) == len(frames) == segment["frameCount"],
+            "The archive segment is not a self-contained indexed video")
+    boundary = boundary_frame(decoded["frames"], "Archived video", ARCHIVE_RGB_TOLERANCE)
+    boundary_index = decoded["frames"].index(boundary)
+    boundary_frame_id = frames[boundary_index]["frameId"]
+    require(after["firstFrameId"] == boundary_frame_id, "The software decoder span did not start at the stored blue IDR")
+    boundary_source = frames[boundary_index]["sourcePts"]
+    require(boundary_source is not None, "The archived profile-switch frame is missing its source PTS")
+    first_offset, last_offset = min(live_window), max(live_window)
+    window = []
+    for frame, actual in zip(frames, decoded["frames"], strict=True):
+        require(actual["pts"] == frame["outputPts"] and (actual["width"], actual["height"]) == SIZE,
+                f"The stored video does not match the frame index: {frame}")
+        if frame["sourcePts"] is not None:
+            offset = frame["sourcePts"] - boundary_source
+            if first_offset <= offset <= last_offset:
+                window.append((offset, frame, actual))
+    require([offset for offset, _, _ in window] == list(live_window),
+            "The recorder lost, duplicated, or reordered frames across the Vulkan-to-software handoff")
+    for (offset, frame, actual), (_, reference) in zip(window, captured, strict=True):
+        from_span = hardware if frame["frameId"] < boundary_frame_id else fallback
+        require(frame["sourceTimeBase"] == {"numerator": 1, "denominator": RTP_CLOCK}
+                and (frame["outputPts"] - boundary["pts"]) * base == Fraction(offset, RTP_CLOCK)
+                and color_delta(actual["rgb"], reference["rgb"]) <= ARCHIVE_RGB_TOLERANCE
+                and from_span == live_window[offset]["hardware"],
+                f"Recorded provenance, pixels or PTS differ at RTP offset {offset}: {frame}")
+
+    samples = {}
+    # Reordered RTP may arrive out of presentation order, leaving some rows
+    # unmapped in the host receive clock. Their media PTS are asserted above.
+    for name, items, source in (
+        ("vulkan", reversed([row for row in window if row[0] < 0]), hardware),
+        ("software", (row for row in window if row[0] >= 0), fallback),
+    ):
+        mapped = next((row for row in items if row[1]["sessionNs"] is not None), None)
+        require(mapped is not None, f"The archive has no mapped sample for the {name} decoder span")
+        offset, frame, actual = mapped
+        if not reordered and name == "software":
+            require(offset == 0, "The in-order profile-switch IDR must be available for exact session sample")
+        samples[name] = sample_recording(args, archive, track, segment, frame, source, actual["rgb"], name)
+    return {"index": str(args.output / "archive-inspect.json"), "segmentOrdinal": segment["ordinal"],
+            "framesCompared": len(window), "sourceDecodeSpans": segment["sourceDecodeSpans"],
+            "encodeHardware": segment["encodeHardware"], "samples": samples}
+
+
+def qualify(args, source, reference, reordered):
     with ExitStack() as stack:
         port = loopback_port()
         start_relay(stack, args, port)
@@ -122,6 +249,7 @@ def qualify(args, source, reference):
                       "-map", "0:v:0", "-c:v", "copy", "-rtsp_transport", "tcp", "-f", "rtsp", front_url])
         rear = publish(stack, args, "publish-rear", rear_url, SIZE, RATE, "yellow")
         wait_publishers(args, front, rear)
+        recorder = start_recording(stack, args, front_url) if args.renderer else None
         probes = {backend: start_probe(stack, args, backend, front_url, backend) for backend in ("vulkan", "software")}
         healthy = start_probe(stack, args, "healthy-rear", rear_url, "vulkan")
         received = args.output / "independent-received.mkv"
@@ -133,12 +261,15 @@ def qualify(args, source, reference):
                         "-bsf:v", "noise=drop='eq(pts,nopts)'", received])
         for label, probe in {"front publisher": front, **probes, "independent receiver": capture}.items():
             require(probe.wait(timeout=20) == 0, f"{label} stopped with exit code {probe.returncode}; see its log")
+        if recorder is not None:
+            require(recorder.wait(timeout=5) == 0, f"Native recording failed; see {args.output / 'recorder.log'}")
         require(healthy.poll() is None and rear.poll() is None, "The healthy stream stopped during front fallback")
         stop_owned(healthy)
 
     relay_log = (args.output / "mediamtx.log").read_text(encoding="utf-8", errors="replace")
-    require(relay_log.count("is publishing to path 'front'") == 1 and relay_log.count("is reading from path 'front'") == 3,
-            "The front publisher or one of its three readers opened another session")
+    require(relay_log.count("is publishing to path 'front'") == 1
+            and relay_log.count("is reading from path 'front'") == (4 if recorder is not None else 3),
+            "The front publisher or one of its readers opened another session")
     captures = {key: read_probe(args.output / f"{key}.log") for key in (*probes, "healthy-rear")}
     independent = independent_decode(args, received)
     write_json(args.output / "independent-rtsp.json", independent)
@@ -157,10 +288,13 @@ def qualify(args, source, reference):
     expected_rtp = [index * (RTP_CLOCK // RATE) for index in expected_offsets]
     packet_witnesses = {}
     matches = {}
+    vulkan_window = {}
     for backend in probes:
         packets, frames = captures[backend]
         boundary = boundary_frame(frames, backend)
         frame_window = relative_window(frames, boundary["pts"], RTP_CLOCK)
+        if backend == "vulkan":
+            vulkan_window = dict(frame_window)
         actual_rtp = [offset for offset, _ in frame_window]
         require(actual_rtp == expected_rtp,
                 f"{backend} missing RTP offsets {sorted(set(expected_rtp) - set(actual_rtp))}, "
@@ -191,7 +325,10 @@ def qualify(args, source, reference):
             and all(right["pts"] - left["pts"] == RTP_CLOCK // RATE for left, right in zip(rear_frames, rear_frames[1:]))
             and all(row["hardware"]["backend"] == "vulkan" and color_delta(row["rgb"], PALETTE["yellow"]) <= 4 for row in rear_frames),
             "The independent Vulkan stream lost frames, color, or hardware during front fallback")
-    return {"front": matches, "rearFrames": len(rear_frames), "relativeRtpPts": expected_rtp}
+    result = {"front": matches, "rearFrames": len(rear_frames), "relativeRtpPts": expected_rtp}
+    if recorder is not None:
+        result["archive"] = verify_recording(args, captured, vulkan_window, reordered)
+    return result
 
 
 def main():
@@ -200,9 +337,14 @@ def main():
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument("--device", type=int, default=0, help="Vulkan device ordinal")
     parser.add_argument("--include-in-order", action="store_true", help="Also verify a no-B-frame predecessor")
+    parser.add_argument("--renderer", type=Path, help="Also record and sample the stream with the production camera recorder")
+    parser.add_argument("--record-encoding", choices=("h264Mp4", "ffv1Matroska"), default="h264Mp4",
+                        help="Use Vulkan H.264 MP4 or software FFV1 in the archive")
     args = parser.parse_args()
     for flag in ("media_probe", "mediamtx", "ffmpeg", "ffprobe"):
         setattr(args, flag, getattr(args, flag).resolve(strict=True))
+    if args.renderer:
+        args.renderer = args.renderer.resolve(strict=True)
     require(args.device >= 0, "The Vulkan device ordinal must be nonnegative")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -212,7 +354,7 @@ def main():
         args.output = output / label
         args.output.mkdir()
         source, reference = make_fixture(args, reordered)
-        result[label] = qualify(args, source, reference)
+        result[label] = qualify(args, source, reference, reordered)
     write_json(output / "results.json", result)
     print(output / "results.json")
 

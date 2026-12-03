@@ -234,7 +234,20 @@ compressed access unit once.
 
 **Stream details** in Camera player and the local video player show the actual
 backend, device and fallback reason. Export receipts and encoded camera segment
-receipts record the selected encoder. [Hardware video diagnostics](renderer-telemetry.md#hardware-video)
+receipts record the selected encoder. Reencoded RTSP segment receipts record
+the source decoder in `sourceDecodeSpans`. Each span starts at a committed
+`firstFrameId` and applies until the next span or the end of the segment.
+A stream can switch decoders within a single segment. The track status's
+`sourceDecodeHardware` describes its most recently committed source frame.
+Older receipts, packet-copy tracks, and ROS RGB tracks can be read without
+source decoder metadata.
+
+When sampling a saved session, `sourceDecodeHardware` identifies the decoder
+that produced the recorded frame. With PNG output requested, the track you
+decode also reports `playbackDecodeHardware` for the decoder that opened the
+saved clip. For example, a clip recorded after an RTSP source falls back to
+software can still use Vulkan Video for playback.
+[Hardware video diagnostics](renderer-telemetry.md#hardware-video)
 
 Run the four-track Windows comparison from a Visual Studio developer shell
 with a Ninja Release build.
@@ -289,7 +302,28 @@ decoding through Vulkan while the first falls back.
 ```powershell
 python -B tests/validation/rtsp_video_hardware_regression.py `
   --media-probe "$build/tests/video_hardware_probe.exe" --mediamtx $mediamtx `
-  --ffmpeg $x264 --ffprobe $ffprobe --output out/rtsp-video-profile-switch
+  --ffmpeg $x264 --ffprobe $ffprobe --output out/rtsp-video-profile-switch `
+  --renderer "$build/VulkanSceneRenderer.exe" --include-in-order
+```
+
+With `--renderer`, the test records the stream and checks that the stored
+frame colors and timestamps match independent FFmpeg decoding. It verifies
+that the delayed 4:2:0 frames retain Vulkan source provenance and that the
+blue 4:4:4 IDR starts the software span in the same segment. Native sampling
+opens recorded frames with software playback and checks both decoder records.
+The default archive uses Vulkan H.264 MP4. Pass
+`--record-encoding ffv1Matroska` to test source provenance with a software
+encoder on a machine that has Vulkan decode but lacks Vulkan encode.
+
+For the four-feed recording comparison, use MediaMTX and the same FFmpeg tools.
+The test reencodes the same four H.264 inputs under software and Vulkan Video,
+checks archived frames while recording continues, and reports recorder CPU,
+memory, throughput, and playback latency.
+
+```powershell
+python -B tests/validation/camera_session_video_hardware_regression.py `
+  --renderer "$build/VulkanSceneRenderer.exe" --mediamtx $mediamtx `
+  --ffmpeg $x264 --ffprobe $ffprobe --output out/rtsp-recording-comparison
 ```
 
 Pass `--no-video-icd FILE` with a driver manifest that exposes no Vulkan

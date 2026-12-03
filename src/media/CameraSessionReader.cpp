@@ -1,5 +1,6 @@
 #include "Container/media/CameraSessionReader.h"
 
+#include "Container/media/VideoHardwareTelemetry.h"
 #include "Container/utility/Platform.h"
 
 #include <algorithm>
@@ -174,6 +175,11 @@ struct Gap {
   Json metadata;
 };
 
+struct SourceDecodeSpan {
+  std::uint64_t firstFrameId{};
+  VideoHardwareInfo hardware;
+};
+
 struct Segment {
   Json metadata;
   fs::path media;
@@ -182,6 +188,12 @@ struct Segment {
   std::size_t firstFrame{}, frameCount{};
   int64_t firstPts{};
   std::optional<int64_t> mediaBeginNs;
+  std::vector<SourceDecodeSpan> sourceDecodeSpans;
+
+  [[nodiscard]] const VideoHardwareInfo* sourceDecodeHardware(std::uint64_t frameId) const {
+    const auto next = std::ranges::upper_bound(sourceDecodeSpans, frameId, {}, &SourceDecodeSpan::firstFrameId);
+    return next == sourceDecodeSpans.begin() ? nullptr : &std::prev(next)->hardware;
+  }
 };
 
 struct IndexedFrame {
@@ -286,8 +298,58 @@ std::optional<Bounds> readFrame(const Json& frame, ClockMapping clock, TrackChro
   return Bounds{*start, *end};
 }
 
+VideoHardwareInfo readSourceDecodeHardware(const Json& value) {
+  const auto backend = choice(field(value, "backend"), "source decode backend", {"software", "vulkan", "cuda"});
+  VideoHardwareInfo hardware;
+  if (backend == "vulkan") hardware.backend = VideoHardwareBackend::Vulkan;
+  if (backend == "cuda") hardware.backend = VideoHardwareBackend::Cuda;
+  hardware.device = text(field(value, "device"), "source decode device", kMaxReceiptBytes, true);
+  hardware.reason = text(field(value, "reason"), "source decode reason", kMaxReceiptBytes, true);
+  hardware.surfaceLimit = static_cast<std::uint32_t>(number(field(value, "surfaceLimit"), "source decode surface limit",
+      0, (std::numeric_limits<std::uint32_t>::max)()));
+  if (const auto found = value.find("vulkanDeviceUuid"); found != value.end()) {
+    const auto uuid = text(*found, "source decode Vulkan device UUID", 36);
+    bool nonzero = false;
+    require(uuid.size() == 36, "invalid source decode Vulkan device UUID");
+    for (std::size_t i = 0; i < uuid.size(); ++i) {
+      const auto ch = uuid[i];
+      if (i == 8 || i == 13 || i == 18 || i == 23) {
+        require(ch == '-', "invalid source decode Vulkan device UUID");
+      } else {
+        require((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'), "invalid source decode Vulkan device UUID");
+        nonzero |= ch != '0';
+      }
+    }
+    require(nonzero, "invalid source decode Vulkan device UUID");
+    hardware.vulkanDeviceUuid = uuid;
+  }
+  return hardware;
+}
+
+std::vector<SourceDecodeSpan> readSourceDecodeSpans(const Json& receipt, const Json& frames, bool rtspReencode) {
+  std::vector<SourceDecodeSpan> spans;
+  const auto entries = receipt.find("sourceDecodeSpans");
+  if (entries == receipt.end()) return spans;
+  require(rtspReencode, "source decode spans require an RTSP reencode track");
+  require(entries->is_array() && !entries->empty() && entries->size() <= frames.size(), "invalid source decode span list");
+  spans.reserve(entries->size());
+  auto frame = frames.begin();
+  for (const auto& entry : *entries) {
+    const auto id = number(field(entry, "firstFrameId"), "source decode span frame ID", 1);
+    if (spans.empty()) {
+      require(frame->at("frameId") == id, "source decode spans must start at the first committed frame");
+    } else {
+      require(id > spans.back().firstFrameId, "source decode span frame IDs must increase");
+      while (frame != frames.end() && frame->at("frameId").get<std::uint64_t>() < id) ++frame;
+      require(frame != frames.end() && frame->at("frameId") == id, "source decode span must start at a committed frame");
+    }
+    spans.push_back({id, readSourceDecodeHardware(field(entry, "hardware"))});
+  }
+  return spans;
+}
+
 void readSegment(Track& track, const fs::path& directory, const fs::path& path, std::uint32_t ordinal,
-                 const ArchiveLimits& limits, ArchiveUsage& usage, TrackChronology& chronology) {
+                 const ArchiveLimits& limits, ArchiveUsage& usage, TrackChronology& chronology, bool rtspReencode) {
   require(usage.segments < limits.maxSegments, "archive exceeds the declared segment limit");
   auto receipt = readIndex(path, usage.indexBytes);
   schema(receipt, "container.camera-segment");
@@ -359,8 +421,10 @@ void readSegment(Track& track, const fs::path& directory, const fs::path& path, 
   const auto firstPts = signedNumber(frames.front().at("outputPts"), "first output PTS");
   const auto lastPts = signedNumber(frames.back().at("outputPts"), "last output PTS");
   const auto lastDuration = signedNumber(frames.back().at("outputDurationPts"), "last output PTS duration");
+  auto sourceDecodeSpans = readSourceDecodeSpans(receipt, frames, rtspReencode);
   track.segments.push_back({std::move(receipt), mediaPath, util::pathToUtf8(directory.filename()) + "/" + media, base,
-                            track.frameCount, static_cast<std::size_t>(count), firstPts, track.mediaEndNs});
+                            track.frameCount, static_cast<std::size_t>(count), firstPts, track.mediaEndNs,
+                            std::move(sourceDecodeSpans)});
   track.mediaEndNs = mediaPosition(track.segments.back(), lastPts + lastDuration);
   track.frameCount += static_cast<std::size_t>(count);
 }
@@ -396,7 +460,7 @@ Track readTrack(const Json& value, const fs::path& root, std::size_t index, cons
   TrackChronology chronology;
   for (const auto& [ordinal, path] : receipts) {
     require(ordinal == track.segments.size() + 1, "committed segment ordinals are not contiguous");
-    readSegment(track, directory, path, ordinal, limits, usage, chronology);
+    readSegment(track, directory, path, ordinal, limits, usage, chronology, source == "rtsp" && mode == "reencode");
     media.erase(util::pathToUtf8(track.segments.back().media.filename()));
   }
   for (const auto& orphan : media) incomplete.push_back(basename + "/" + orphan);
@@ -460,14 +524,17 @@ std::size_t segmentIndex(const Track& track, std::size_t index) {
 
 CameraSessionFrameRef frameRef(const Segment& segment, std::size_t segmentIndex, std::size_t relativeIndex) {
   const auto& row = segment.metadata.at("frames")[relativeIndex];
+  const auto id = number(row.at("frameId"), "frame ID");
   const auto pts = signedNumber(row.at("outputPts"), "output PTS");
   const auto duration = signedNumber(row.at("outputDurationPts"), "output PTS duration");
+  const auto* hardware = segment.sourceDecodeHardware(id);
   return {.frameIndex = segment.firstFrame + relativeIndex, .segmentOrdinal = static_cast<uint32_t>(segmentIndex + 1),
-          .frameId = number(row.at("frameId"), "frame ID"), .outputPts = pts,
+          .frameId = id, .outputPts = pts,
           .outputDurationPts = duration, .timeBase = segment.timeBase,
           .sessionNs = optionalSigned(row.at("sessionNs"), "session frame start"),
           .sessionEndNs = optionalSigned(row.at("sessionEndNs"), "session frame end"),
-          .mediaNs = mediaPosition(segment, pts), .mediaEndNs = mediaPosition(segment, pts + duration)};
+          .mediaNs = mediaPosition(segment, pts), .mediaEndNs = mediaPosition(segment, pts + duration),
+          .sourceDecodeHardware = hardware ? std::optional{*hardware} : std::nullopt};
 }
 
 std::unique_ptr<VideoDecoder> openIndexed(const Segment& segment, std::stop_token stop) {
@@ -667,10 +734,13 @@ CameraSessionSample CameraSessionReader::sample(std::int64_t sessionNanoseconds,
       row["segmentOrdinal"] = segment.metadata.at("ordinal");
       row["timeBase"] = segment.metadata.at("timeBase");
       row["frame"] = segment.metadata.at("frames")[indexed->frame];
+      if (const auto* hardware = segment.sourceDecodeHardware(number(row["frame"].at("frameId"), "frame ID")))
+        row["sourceDecodeHardware"] = videoHardwareTelemetry(*hardware);
       if (decodeTrack && *decodeTrack == track.id) {
         auto decoder = openIndexed(segment, stop);
         const auto pts = signedNumber(row["frame"].at("outputPts"), "output PTS");
         sampled.frame = checkedFrame(decoder->seek(pts, stop), segment, pts);
+        row["playbackDecodeHardware"] = videoHardwareTelemetry(sampled.frame->hardware);
       }
     } else {
       const auto gap = std::ranges::find_if(track.gaps, [sessionNanoseconds](const Gap& entry) {

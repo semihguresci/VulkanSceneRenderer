@@ -1263,7 +1263,15 @@ struct RendererFrontend::LiveCamerasState {
       view.rotationDegrees = surface.recorded->rotationDegrees;
     }
     if (surface.live) tile.decodeHardware = surface.live->decodeHardware;
-    if (tile.decodeHardware) view.streamDetails += "\nDecode  " + video::videoHardwareLabel(*tile.decodeHardware);
+    const auto addDecodeDetails = [&](std::string_view label, const video::VideoHardwareInfo& hardware) {
+      if (!view.streamDetails.empty()) view.streamDetails += '\n';
+      view.streamDetails += label;
+      view.streamDetails += video::videoHardwareLabel(hardware);
+    };
+    if (tile.archiveFrame && tile.archiveFrame->sourceDecodeHardware)
+      addDecodeDetails("Recorded source decode  ", *tile.archiveFrame->sourceDecodeHardware);
+    if (tile.decodeHardware)
+      addDecodeDetails(tile.source == Source::Archive ? "Playback decode  " : "Decode  ", *tile.decodeHardware);
     view.width = surface.width;
     view.height = surface.height;
     const auto pixels = surface.pixels();
@@ -1324,6 +1332,8 @@ struct RendererFrontend::LiveCamerasState {
           {"requestedTimeNs", optionalJson(tile->view.requestedTimeNs)},
           {"decodeHardware", tile->drawn && tile->presentedHardware ?
               video::videoHardwareTelemetry(*tile->presentedHardware) : Json(nullptr)},
+          {"sourceDecodeHardware", indexed && indexed->sourceDecodeHardware ?
+              video::videoHardwareTelemetry(*indexed->sourceDecodeHardware) : Json(nullptr)},
           {"ageMs", optionalJson(tile->view.ageMs)}, {"skewMs", optionalJson(tile->view.skewMs)}, {"latenessMs", optionalJson(tile->lateMs)},
           {"gpuBytes", allocations[tile->id]}, {"retainedRgbaBytes", tile->retainedBytes},
           {"centerRgb", tile->drawn ? optionalJson(tile->presentedCenter) : Json(nullptr)},

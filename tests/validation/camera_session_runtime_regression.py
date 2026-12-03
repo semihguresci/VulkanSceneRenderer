@@ -365,6 +365,10 @@ def check_recording(args, session, recording):
         for segment in track["segments"]:
             require(len(segment["frames"]) <= MAX_FRAMES_PER_SEGMENT, f"Frame limit exceeded on {identity}")
             require((track_directory(session, identity) / segment["media"]).is_file(), "Indexed media was not published")
+        if identity in (FRONT_ID, LATE_ID):
+            require(all("sourceDecodeSpans" not in segment for segment in track["segments"])
+                    and "sourceDecodeHardware" not in track["recordingStatus"],
+                    f"Packet copy or raw ROS acquired source decoder provenance on {identity}")
         if identity == LATE_ID:
             require(track["clock"]["domain"] == "unmapped", "Late ROS source acquired an unverified session mapping")
             for segment, frame in entries:
@@ -445,9 +449,12 @@ def sample_camera(args, session, name, session_ns, identity, status, expected=No
     require(document["sessionNs"] == session_ns, "Sample did not preserve the requested session time")
     track = index_tracks(document, identities)[identity]
     require(track["status"] == status, f"{name} expected {status}: {track}")
+    if identity in (FRONT_ID, LATE_ID):
+        require("sourceDecodeHardware" not in track, f"{name} invented source decode hardware")
     if status == "available":
         segment, frame, expected_id = expected
         require(track["frame"] is not None and png.is_file(), f"{name} did not decode an available frame")
+        require("playbackDecodeHardware" in track, f"{name} omitted the selected playback decoder")
         require(
             track["frame"] == frame and track["segmentOrdinal"] == segment["ordinal"]
             and track["timeBase"] == segment["timeBase"]
@@ -461,7 +468,8 @@ def sample_camera(args, session, name, session_ns, identity, status, expected=No
             require(actual_id == expected_id, f"{name} expected visible ID {expected_id}, got {actual_id}")
         document["decodedVisibleId"] = actual_id
     else:
-        require(track["frame"] is None and not png.exists(), f"{name} returned a frame outside known availability")
+        require(track["frame"] is None and not png.exists() and "playbackDecodeHardware" not in track,
+                f"{name} returned a frame or decoder outside known availability")
     write_json(args.output / f"{name}.json", document)
     return document
 

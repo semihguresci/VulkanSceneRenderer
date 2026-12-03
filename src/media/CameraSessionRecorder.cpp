@@ -282,12 +282,18 @@ struct Frame {
   std::optional<CameraAcquisitionTime> acquisition;
   std::optional<std::string> sourceSession, calibrationId;
   Json calibration;
+  std::optional<VideoHardwareInfo> sourceDecodeHardware;
   std::int64_t hostUnix{}, hostRelative{};
   std::optional<std::int64_t> sessionNs;
   enum class MediaClock { Pts, Acquisition, Host } mediaClock{MediaClock::Host};
   std::int64_t mediaNs{};
   std::vector<std::uint8_t> rgba;
   std::optional<CameraH264Packet> packet;
+};
+
+struct SourceDecodeSpan {
+  std::uint64_t firstFrameId;
+  VideoHardwareInfo hardware;
 };
 
 struct Segment {
@@ -299,6 +305,7 @@ struct Segment {
   std::uint32_t width{}, height{};
   std::optional<std::string> calibrationId;
   Json calibration, gapBefore, frames = Json::array();
+  std::vector<SourceDecodeSpan> sourceDecodeSpans;
   TimeBase outputBase, encoderBase;
   std::int64_t nextEncoderPts{}, firstMediaNs{};
   std::optional<std::int64_t> firstNs, lastNs;
@@ -332,6 +339,7 @@ class TrackWriter {
     if (rgba.size() > limits_.maxBufferedBytes) { discard(); return; }
     Frame sample{.width = frame.width, .height = frame.height, .pts = frame.pts, .sourceBase = frame.timeBase,
         .adapterReceive = frame.adapterReceiveUnixNs, .acquisition = frame.acquisition,
+        .sourceDecodeHardware = frame.decodeHardware,
         .hostUnix = wallNs(frame.receivedWall),
         .hostRelative = std::chrono::duration_cast<Ns>((snapshot ? Clock::now() : frame.received) - start_).count()};
     if (snapshot) {
@@ -381,6 +389,7 @@ class TrackWriter {
             {"observedFrames", received_}, {"discardedFrames", discarded_}, {"writtenFrames", written_},
             {"segments", segments_}, {"committedBytes", committedBytes_}, {"peakPendingBytes", peakPendingBytes_}};
     if (lastEncodeHardware_) snapshot["encodeHardware"] = videoHardwareTelemetry(*lastEncodeHardware_);
+    if (lastSourceDecodeHardware_) snapshot["sourceDecodeHardware"] = videoHardwareTelemetry(*lastSourceDecodeHardware_);
     return snapshot;
   }
 
@@ -553,6 +562,10 @@ class TrackWriter {
       index["sourceKeyFrame"] = frame.packet->keyFrame;
     }
     s.frames.push_back(std::move(index));
+    if (frame.sourceDecodeHardware &&
+        (s.sourceDecodeSpans.empty() || s.sourceDecodeSpans.back().hardware != *frame.sourceDecodeHardware)) {
+      s.sourceDecodeSpans.push_back({frame.id, std::move(*frame.sourceDecodeHardware)});
+    }
     pending_.reset();
     return true;
   }
@@ -571,12 +584,19 @@ class TrackWriter {
         {"gapBefore", s.gapBefore}, {"gaps", std::move(s.timelineGaps)}, {"clockDiscontinuities", std::move(s.clockDiscontinuities)},
         {"frameCount", s.frames.size()}, {"mediaBytes", size}, {"frames", std::move(s.frames)}};
     if (s.encoder) receipt["encodeHardware"] = videoHardwareTelemetry(s.encoder->hardware());
+    if (!s.sourceDecodeSpans.empty()) {
+      auto& spans = receipt["sourceDecodeSpans"] = Json::array();
+      for (const auto& span : s.sourceDecodeSpans) {
+        spans.push_back({{"firstFrameId", span.firstFrameId}, {"hardware", videoHardwareTelemetry(span.hardware)}});
+      }
+    }
     const auto serialized = receipt.dump();
     if (size > limits_.segmentBytes || serialized.size() > receiptLimit)
       throw std::runtime_error("The finalized camera segment exceeds its reservation.");
     publishNewFile(s.stage, directory_ / media);
     util::writeFileAtomically(directory_ / (s.basename + ".json"), serialized, util::AtomicFilePublication::CreateNew);
     if (s.encoder) lastEncodeHardware_ = s.encoder->hardware();
+    if (!s.sourceDecodeSpans.empty()) lastSourceDecodeHardware_ = std::move(s.sourceDecodeSpans.back().hardware);
     if (s.lastNs) lastPublishedEnd_ = s.lastNs;
     const auto bytes = size + serialized.size();
     committedBytes_ += bytes;
@@ -595,6 +615,7 @@ class TrackWriter {
   Clock::time_point start_;
   std::optional<Segment> segment_;
   std::optional<VideoHardwareInfo> lastEncodeHardware_;
+  std::optional<VideoHardwareInfo> lastSourceDecodeHardware_;
   std::optional<Frame> pending_;
   std::optional<std::int64_t> lastPublishedEnd_;
   std::uint32_t segments_{};
