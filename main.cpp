@@ -523,6 +523,7 @@ void printCommandLineHelp() {
   --bim-twin-time-ns N           Open paused at a recording timestamp in nanoseconds
   --robot-sensors FILE          Open live camera and telemetry alongside a BIM model
   --live-cameras FILE           Open independent RTSP and ROS 2 camera previews from a local JSON configuration
+  --camera-session DIRECTORY    Open archived tracks in the editor Camera player
   --probe-live-cameras FILE SECONDS OUTPUT.jsonl
                                Record live camera health without creating a Vulkan window
   --gpu-hardware-telemetry      Add optional NVML readings to capture telemetry
@@ -1085,6 +1086,11 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       const auto path = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
       config.liveCameras = std::make_shared<const container::video::CameraFeedConfiguration>(
           container::video::readCameraFeedConfiguration(path));
+      continue;
+    }
+    if (arg == "--camera-session") {
+      config.cameraSessionPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
+      if (config.cameraSessionPath.empty()) throw std::invalid_argument("--camera-session requires a directory.");
       continue;
     }
     if (arg == "--bim-twin-replay") {
@@ -2058,6 +2064,8 @@ static int runApplication(int argc, char** argv) {
     applyCommandLine(config, argc, argv, displayGradeOutput, skyPresetOutput);
     if (config.liveCameras && !config.enableGui)
       throw std::invalid_argument("Use --probe-live-cameras to monitor cameras without the editor UI.");
+    if (!config.cameraSessionPath.empty() && !config.enableGui)
+      throw std::invalid_argument("Use --inspect-camera-session to inspect camera sessions without the editor UI.");
     if (!config.a2uiReplayPath.empty() && !config.enableGui)
       throw std::invalid_argument("--a2ui-replay requires the editor UI");
     if (!skyPresetOutput.empty()) {

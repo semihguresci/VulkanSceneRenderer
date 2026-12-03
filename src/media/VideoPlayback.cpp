@@ -1,7 +1,10 @@
 #include "Container/media/VideoPlayback.h"
 
+#include "CameraPreviewImage.h"
+
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <exception>
 #include <mutex>
@@ -18,6 +21,7 @@ using Status = PlaybackStatus;
 struct PlaybackClock {
   Clock::time_point started;
   int64_t originPts{};
+  double speed{1.0};
 
   [[nodiscard]] Clock::time_point deadline(int64_t nextPts, TimeBase base, int64_t duration = 0) const {
     const auto now = Clock::now();
@@ -25,7 +29,7 @@ struct PlaybackClock {
         ? static_cast<uint64_t>(nextPts) - static_cast<uint64_t>(originPts) : 0;
     const long double ticks = static_cast<long double>(offset) + std::max<int64_t>(0, duration);
     const long double elapsed = std::chrono::duration<long double>(now - started).count();
-    const long double delay = ticks * base.numerator / base.denominator - elapsed;
+    const long double delay = ticks * base.numerator / base.denominator / speed - elapsed;
     // Break unusually long timestamp gaps into bounded, interruptible waits.
     const auto wait = std::chrono::duration<long double>(std::clamp(delay, 0.0L, 3600.0L));
     return now + std::chrono::duration_cast<Clock::duration>(wait);
@@ -36,9 +40,10 @@ struct PlaybackClock {
 
 class VideoPlayback::Impl {
 public:
-  enum class Action { Open, Toggle, Step, Seek, Close };
+  enum class Action { Open, Toggle, Step, Previous, Seek, Close };
 
-  Impl() : worker_([this](std::stop_token stop) { run(stop); }) {}
+  explicit Impl(bool limitPreview)
+      : limitPreview_(limitPreview), worker_([this](std::stop_token stop) { run(stop); }) {}
 
   ~Impl() {
     worker_.request_stop();
@@ -53,11 +58,11 @@ public:
     std::scoped_lock lock(mutex_);
     if (!backend_) return;
     if (action == Action::Open) {
-      state_ = {};
+      state_ = {.speed = state_.speed};
       state_.path = path;
       state_.status = Status::Opening;
     } else if (action == Action::Close) {
-      state_ = {};
+      state_ = {.speed = state_.speed};
     } else {
       if (!state_.frame || state_.status == Status::Failed || state_.status == Status::Opening) return;
       if (action == Action::Seek) {
@@ -65,7 +70,8 @@ public:
         state_.status = Status::Seeking;
       } else {
         if (state_.status == Status::Seeking) return;
-        if (action == Action::Step) {
+        if (action == Action::Step || action == Action::Previous) {
+          pts = state_.frame->pts;
           state_.requestedPts.reset();
           state_.status = Status::Seeking;
         }
@@ -75,6 +81,14 @@ public:
       interrupt_.request_stop();
     pending_ = Command{action, std::move(path), pts};
     ++ticket_;
+    changed_.notify_one();
+  }
+
+  void setSpeed(double speed) {
+    if (!std::isfinite(speed) || speed < 0.125 || speed > 8.0)
+      throw std::invalid_argument("Playback speed must be from 0.125 to 8.0.");
+    std::scoped_lock lock(mutex_);
+    state_.speed = speed;
     changed_.notify_one();
   }
 
@@ -91,13 +105,77 @@ private:
   };
 
   struct DecoderState {
+    static constexpr uint32_t maxOccurrences = 512;
+    std::filesystem::path path;
     std::unique_ptr<VideoDecoder> decoder;
     std::optional<VideoFrame> ahead;
-    std::optional<int64_t> firstPts;
+    std::optional<int64_t> firstPts, presentedPts;
+    // Unknown after a timestamp seek, whose result is the last frame at
+    // that PTS. Sequential reads identify each duplicate occurrence exactly.
+    std::optional<uint32_t> occurrence;
     std::optional<PlaybackClock> clock;
 
     [[nodiscard]] std::optional<VideoFrame> next(std::stop_token stop) {
       return ahead ? std::exchange(ahead, {}) : decoder->next(stop);
+    }
+
+    void noteSequential(int64_t pts) noexcept {
+      if (presentedPts != pts) occurrence = 0;
+      else if (occurrence && *occurrence < maxOccurrences) ++*occurrence;
+      presentedPts = pts;
+    }
+
+    std::optional<VideoFrame> firstAt(int64_t pts, std::stop_token stop) {
+      ahead.reset();
+      if (pts == *firstPts) {
+        // A timestamp seek at the start would pick the last duplicate there.
+        decoder.reset();
+        decoder = std::make_unique<VideoDecoder>(path, stop);
+      } else {
+        (void)decoder->seek(pts - 1, stop);
+      }
+      auto frame = decoder->next(stop);
+      if (!frame || frame->pts != pts) throw std::runtime_error("Could not recover the requested frame occurrence.");
+      return frame;
+    }
+
+    std::optional<VideoFrame> previous(int64_t pts, std::stop_token stop) {
+      auto index = occurrence;
+      if (!index) {
+        // Recover the ordinal of a timestamp seek's last occurrence. The
+        // decoded group is counted, never retained in memory.
+        (void)firstAt(pts, stop);
+        index = 0;
+        while (auto frame = decoder->next(stop)) {
+          if (frame->pts != pts) break;
+          if (++*index >= maxOccurrences)
+            throw std::runtime_error("Too many frames share this timestamp to step backward.");
+        }
+        if (*index == 0 && pts == *firstPts) (void)firstAt(pts, stop);
+      }
+
+      if (*index == 0) {
+        if (pts == *firstPts) {
+          occurrence = 0;
+          return std::nullopt;
+        }
+        ahead.reset();
+        auto earlier = decoder->seek(pts - 1, stop);
+        if (earlier) presentedPts = earlier->pts;
+        occurrence.reset();
+        return earlier;
+      }
+      if (*index >= maxOccurrences)
+        throw std::runtime_error("Too many frames share this timestamp to step backward.");
+      auto frame = firstAt(pts, stop);
+      for (uint32_t i = 1; i < *index; ++i) {
+        frame.reset();
+        frame = decoder->next(stop);
+        if (!frame || frame->pts != pts) throw std::runtime_error("Could not recover the previous frame occurrence.");
+      }
+      occurrence = *index - 1;
+      presentedPts = pts;
+      return frame;
     }
   };
 
@@ -109,14 +187,21 @@ private:
     state_.message.clear();
   }
 
+  void preparePreview(std::optional<VideoFrame>& frame) const {
+    if (limitPreview_ && frame) limitCameraPreview(frame->width, frame->height, frame->rgba);
+  }
+
   void command(DecoderState& source, Command input, uint64_t ticket, std::stop_token stop) {
     if (input.action == Action::Close || input.action == Action::Open) {
       source = {};
       if (input.action == Action::Close) return;
-      source.decoder = std::make_unique<VideoDecoder>(input.path, stop);
+      source.path = std::filesystem::absolute(input.path);
+      source.decoder = std::make_unique<VideoDecoder>(source.path, stop);
       auto first = source.decoder->next(stop);
       if (!first) throw std::runtime_error("The video has no decodable frames.");
+      preparePreview(first);
       source.firstPts = first->pts;
+      source.noteSequential(first->pts);
       auto description = source.decoder->description();
       if (!description.startPts) description.startPts = first->pts;
       std::scoped_lock lock(mutex_);
@@ -127,14 +212,27 @@ private:
     }
     if (!source.decoder) return;
 
-    if (input.action == Action::Seek || input.action == Action::Step) {
+    if (input.action == Action::Seek || input.action == Action::Step || input.action == Action::Previous) {
       source.clock.reset();
-      if (input.action == Action::Seek) source.ahead.reset();
-      auto frame = input.action == Action::Seek ? source.decoder->seek(input.pts, stop) : source.next(stop);
+      std::optional<VideoFrame> frame;
+      if (input.action == Action::Previous) {
+        frame = source.previous(input.pts, stop);
+      } else if (input.action == Action::Step) {
+        frame = source.next(stop);
+        if (frame) source.noteSequential(frame->pts);
+      } else {
+        source.ahead.reset();
+        frame = source.decoder->seek(input.pts, stop);
+        if (frame) {
+          source.presentedPts = frame->pts;
+          source.occurrence.reset();
+        }
+      }
+      preparePreview(frame);
       std::scoped_lock lock(mutex_);
       if (ticket != ticket_) return;
       if (frame) present(std::move(*frame), Status::Paused);
-      else state_.status = Status::Ended;
+      else state_.status = input.action == Action::Previous ? Status::Paused : Status::Ended;
       return;
     }
 
@@ -148,30 +246,40 @@ private:
     if (state_.status == Status::Ended) {
       source.ahead.reset();
       lock.unlock();
-      auto first = source.decoder->seek(*source.firstPts, stop);
+      auto first = source.firstAt(*source.firstPts, stop);
+      preparePreview(first);
       lock.lock();
       if (ticket != ticket_) return;
       if (!first) return;
+      source.presentedPts.reset();
+      source.noteSequential(first->pts);
       state_.requestedPts.reset();
       present(std::move(*first), Status::Playing);
     }
-    source.clock = PlaybackClock{Clock::now(), state_.frame->pts};
+    source.clock = PlaybackClock{Clock::now(), state_.frame->pts, state_.speed};
     state_.requestedPts.reset();
     state_.status = Status::Playing;
   }
 
   void play(DecoderState& source, uint64_t ticket, std::stop_token stop, std::stop_token shutdown) {
-    if (!source.ahead) source.ahead = source.decoder->next(stop);
+    if (!source.ahead) {
+      source.ahead = source.decoder->next(stop);
+      preparePreview(source.ahead);
+    }
     std::unique_lock lock(mutex_);
     if (ticket != ticket_ || shutdown.stop_requested()) return;
+    if (source.clock->speed != state_.speed) source.clock = PlaybackClock{Clock::now(), state_.frame->pts, state_.speed};
     if (!source.ahead) {
       if (state_.frame && state_.frame->durationPts.value_or(0) > 0) {
         for (;;) {
           const auto deadline = source.clock->deadline(state_.frame->pts, source.decoder->description().timeBase,
                                                         *state_.frame->durationPts);
           if (deadline <= Clock::now()) break;
-          changed_.wait_until(lock, shutdown, deadline, [this] { return pending_.has_value(); });
+          changed_.wait_until(lock, shutdown, deadline, [this, &source] {
+            return pending_.has_value() || source.clock->speed != state_.speed;
+          });
           if (ticket != ticket_ || shutdown.stop_requested()) return;
+          if (source.clock->speed != state_.speed) return;
         }
       }
       source.clock.reset();
@@ -181,10 +289,13 @@ private:
 
     const auto deadline = source.clock->deadline(source.ahead->pts, source.decoder->description().timeBase);
     if (deadline > Clock::now()) {
-      changed_.wait_until(lock, shutdown, deadline, [this] { return pending_.has_value(); });
+      changed_.wait_until(lock, shutdown, deadline, [this, &source] {
+        return pending_.has_value() || source.clock->speed != state_.speed;
+      });
       return; // Recheck the command mailbox and the actual PTS deadline.
     }
     auto ready = std::exchange(source.ahead, {});
+    source.noteSequential(ready->pts);
     present(std::move(*ready), Status::Playing);
   }
 
@@ -220,6 +331,7 @@ private:
   }
 
   const bool backend_{VideoDecoder::backendAvailable()};
+  const bool limitPreview_;
   mutable std::mutex mutex_;
   std::condition_variable_any changed_;
   std::optional<Command> pending_;
@@ -229,12 +341,14 @@ private:
   std::jthread worker_;
 };
 
-VideoPlayback::VideoPlayback() : impl_(std::make_unique<Impl>()) {}
+VideoPlayback::VideoPlayback(bool limitPreview) : impl_(std::make_unique<Impl>(limitPreview)) {}
 VideoPlayback::~VideoPlayback() = default;
 
 void VideoPlayback::open(std::filesystem::path path) { impl_->request(Impl::Action::Open, std::move(path)); }
 void VideoPlayback::togglePlayback() { impl_->request(Impl::Action::Toggle); }
+void VideoPlayback::stepBackward() { impl_->request(Impl::Action::Previous); }
 void VideoPlayback::stepForward() { impl_->request(Impl::Action::Step); }
+void VideoPlayback::setSpeed(double speed) { impl_->setSpeed(speed); }
 void VideoPlayback::seek(int64_t pts) { impl_->request(Impl::Action::Seek, {}, pts); }
 void VideoPlayback::close() { impl_->request(Impl::Action::Close); }
 PlaybackSnapshot VideoPlayback::snapshot() const { return impl_->snapshot(); }
