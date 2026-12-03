@@ -242,6 +242,14 @@ class DeviceMatrixTests(unittest.TestCase):
                         forced = "--no-ray-query" in case.extra
                         calls.append((case.technique, forced, environment["CONTAINER_DDGI_ASYNC_QUEUE"],
                                       case.extra[case.extra.index("--sky"):] if "--sky" in case.extra else ()))
+                        if forced:
+                            self.assertIs(frame_check, correctness_lane.check_forced_fallback_frames)
+                            self.assertEqual(case.frame_count, 6)
+                            self.assertEqual(correctness_lane.read_json(case.sequence), {
+                                "schemaVersion": 1, "frames": 6, "sampleFrames": list(range(1, 7)),
+                                "events": [{"frame": 2, "ddgiEnabled": False}, {"frame": 4, "ddgiEnabled": True},
+                                           {"frame": 5, "environmentYaw": 37}],
+                            })
                         supported, reason = False, correctness_lane.FORCED_NO_RAY_QUERY_REASON
                         if not forced:
                             if case.technique == "forward-raster":
@@ -309,6 +317,30 @@ class DeviceMatrixTests(unittest.TestCase):
                 else:
                     with self.assertRaises(AssertionError):
                         correctness_lane.check_fallback(state, forced_off=forced_off)
+
+    def test_forced_fallback_preserves_reason_across_toggle_and_scene_reset(self):
+        case = correctness_lane.runtime.Case("forced-test", frame_count=6, kind="unsupported")
+
+        def good_frames():
+            return [{"frame": frame, "ddgi": {"enabled": enabled, "supported": False, "active": False,
+                        "status": correctness_lane.FORCED_NO_RAY_QUERY_REASON if enabled else "DDGI disabled",
+                        "historyResets": int(frame >= 5), "selectedProbes": [],
+                        **dict.fromkeys(("updatedProbes", "tracedRays", "updateFrame", "firstProbe", "nextProbe"), 0)},
+                     "rayShadows": {"supported": False, "active": False},
+                     "taa": {"resetReason": "environment rotation changed" if frame >= 5 else ""}}
+                    for frame, enabled in enumerate((True, False, False, True, True, True), 1)]
+
+        correctness_lane.check_forced_fallback_frames(case, good_frames())
+        for frame, key, value, diagnostic in (
+                (2, "enabled", True, "enabled=False"),
+                (4, "status", "DDGI disabled", "enabled=True"),
+                (5, "status", "DDGI waiting: scene history reset", "enabled=True"),
+                (5, "historyResets", 0, "did not reset"),
+                (3, "tracedRays", 1, "tracedRays must remain zero")):
+            frames = good_frames()
+            frames[frame - 1]["ddgi"][key] = value
+            with self.subTest(frame=frame, key=key), self.assertRaisesRegex(AssertionError, diagnostic):
+                correctness_lane.check_forced_fallback_frames(case, frames)
 
     def test_timing_reports_and_verifies_optional_adapter_uuid(self):
         with tempfile.TemporaryDirectory() as directory:

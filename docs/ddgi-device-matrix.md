@@ -106,3 +106,18 @@ Missing artifacts, wrong adapters, wrong validation modes, and execution errors
 fail the selected phase. A device absent from the run has no result. Published
 renderer validation on the RTX 2080 SUPER does not establish results for AMD,
 Intel, or newer NVIDIA devices. [Cross-device tracking issue](https://github.com/semihguresci/VulkanSceneRenderer/issues/80)
+
+## Simulated descriptor boundary
+
+On a DDGI-capable device, use the Khronos Profiles layer to limit
+`maxPerStageResources` to 4,142 and then 4,143. The paired run verifies raster
+fallback and active DDGI in both raster techniques under synchronization
+validation. It records the limits reported by `vulkaninfo`, renderer logs,
+captures, and telemetry. This is separate from the native device matrix.
+
+```powershell
+python -B tests/validation/ddgi_descriptor_runtime_regression.py `
+    --renderer out/build/windows-release/VulkanSceneRenderer.exe `
+    --revision (git rev-parse HEAD) --output out/ddgi-descriptor-boundary `
+    --validation-layer "$env:VULKAN_SDK/Bin" --profiles-layer "$env:VULKAN_SDK/Bin"
+```

@@ -27,6 +27,7 @@ LAYER_MANIFEST = "VkLayer_khronos_validation.json"
 FALLBACK_SKY = ("--sky", "plain", "--sky-horizon", "0", "0", "0")
 FORCED_NO_RAY_QUERY_REASON = "DDGI unavailable: ray queries (disabled by configuration)"
 GENERIC_CAPABILITY_REASON = "DDGI unavailable: ray queries, descriptor limits or atlas formats unsupported"
+FORCED_FALLBACK_ENABLED = (True, False, False, True, True, True)
 require = runtime.require
 
 
@@ -121,6 +122,33 @@ def check_fallback(state, *, forced_off):
     return reason
 
 
+def write_forced_fallback_sequence(output):
+    sequence = output / "forced-no-ray-query-sequence.json"
+    frames = len(FORCED_FALLBACK_ENABLED)
+    runtime.write_json(sequence, dict(schemaVersion=1, frames=frames, sampleFrames=list(range(1, frames + 1)), events=[
+        dict(frame=2, ddgiEnabled=False), dict(frame=4, ddgiEnabled=True), dict(frame=5, environmentYaw=37)]))
+    return sequence
+
+
+def check_forced_fallback_frames(case, frames):
+    require([sample["frame"] for sample in frames] == list(range(1, len(FORCED_FALLBACK_ENABLED) + 1)),
+            "Expected all six forced-fallback frames in submission order")
+    for sample, enabled in zip(frames, FORCED_FALLBACK_ENABLED, strict=True):
+        gi, ray = sample["ddgi"], sample["rayShadows"]
+        prefix = f"frame {sample['frame']}: "
+        expected_reason = FORCED_NO_RAY_QUERY_REASON if enabled else "DDGI disabled"
+        require(gi["enabled"] is enabled and gi["status"] == expected_reason,
+                prefix + f"expected DDGI enabled={enabled} with status {expected_reason!r}, got {gi['status']!r}")
+        require(gi["supported"] is gi["active"] is ray["supported"] is ray["active"] is False,
+                prefix + "force-disabled DDGI or ray shadows became active")
+        for key in ("updatedProbes", "tracedRays", "updateFrame", "firstProbe", "nextProbe"):
+            require(gi[key] == 0, prefix + f"{key} must remain zero: {gi[key]}")
+        runtime.validate_selected_probes(gi, case.probe_count, prefix)
+    require(frames[4]["ddgi"]["historyResets"] > frames[3]["ddgi"]["historyResets"]
+            and frames[4]["taa"]["resetReason"] == "environment rotation changed",
+            "The environment rotation did not reset DDGI scene history after re-enabling it")
+
+
 def read_telemetry(report, image, telemetry, technique, revision):
     report["captures"].append(str(telemetry))
     state = read_json(telemetry)
@@ -206,10 +234,13 @@ def run_correctness(renderer, output, revision, validation_dir, *, timeout=240, 
 
     expected = []
     try:
+        sequence = write_forced_fallback_sequence(output)
+        report["forcedFallbackSequence"] = {"path": str(sequence), "sha256": queues.sha(sequence)}
         for technique in queues.TECHNIQUES:
             state = run_raster(runtime.Case(f"forced-no-ray-query-{technique}", technique,
                 ("--no-ray-query", "--ray-shadows", "hard", "--ddgi-async", *FALLBACK_SKY),
-                frame_count=4, kind="unsupported"))
+                frame_count=len(FORCED_FALLBACK_ENABLED), kind="unsupported", sequence=sequence),
+                frame_check=check_forced_fallback_frames)
             check_route(state["ddgi"], "serialized")
             report["cases"][-1]["fallbackReason"] = check_fallback(state, forced_off=True)
 
