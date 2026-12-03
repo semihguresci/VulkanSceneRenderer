@@ -122,6 +122,7 @@ void FrameRecorder::record(VkCommandBuffer commandBuffer,
   if (p.services.gpuProfiler)
     p.services.gpuProfiler->beginFrame(commandBuffer, p.runtime.frameSlot);
   p.screenshot.sensorTimestamps.reset(commandBuffer);
+  p.screenshot.sensorTimestamps.record(commandBuffer, FrameSensorTimestamps::CaptureBegin);
   if (p.lifecycle.afterCommandBufferBegin) {
     p.lifecycle.afterCommandBufferBegin(commandBuffer, p);
   }

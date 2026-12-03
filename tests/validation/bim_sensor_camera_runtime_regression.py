@@ -338,6 +338,13 @@ def verify_benchmark_capture(renderer, work, model, spec, trajectory, baseline):
     assert timing["source"] == ("timestamp-query" if available else "none"), timing
     assert timing["timedFrames"] == (len(SENSOR_TICKS) if available else 0), timing
     assert math.isfinite(period) and (period > 0 if available else period == 0), timing
+    memory = report["memory"]
+    total, device_local = memory["allocationBytes"], memory["deviceLocalBytes"]
+    peak_total, peak_device_local = memory["sampledPeakAllocationBytes"], memory["sampledPeakDeviceLocalBytes"]
+    assert all(type(count) is int for count in (total, device_local, peak_total, peak_device_local)), memory
+    assert 0 <= device_local <= total <= peak_total, memory
+    assert device_local <= peak_device_local <= peak_total, memory
+    assert memory["sampleCount"] == len(SENSOR_TICKS) + 2, memory
 
     def check_duration(value):
         assert type(value) in (int, float) and math.isfinite(value) and 0 <= value < 150_000, (sidecar, value)
@@ -346,6 +353,7 @@ def verify_benchmark_capture(renderer, work, model, spec, trajectory, baseline):
     frames = report["frames"]
     assert [(row["sampleIndex"], row["tick"]) for row in frames] == list(enumerate(SENSOR_TICKS)), sidecar
     gpu_pairs = []
+    scene_times = []
     for index, row in enumerate(frames):
         stem = profiled / f"frame-{index:08}"
         assert row["rgbReadbackBytes"] == WIDTH * HEIGHT * 16, row
@@ -353,20 +361,24 @@ def verify_benchmark_capture(renderer, work, model, spec, trajectory, baseline):
         assert row["outputBytes"] == sum(stem.with_suffix(suffix).stat().st_size for suffix in (".exr", ".json")), row
         for key in ("cpuRgbInvalidateMs", "cpuDepthLabelsInvalidateMs", "cpuEncodeMs", "cpuWriteMs"):
             check_duration(row[key])
+        scene, capture_time = row["gpuSceneRenderMs"], row["gpuCaptureMs"]
         rgb, depth = row["gpuRgbReadbackMs"], row["gpuDepthLabelsReadbackMs"]
         if available:
-            check_duration(rgb)
-            check_duration(depth)
+            for value in (scene, capture_time, rgb, depth):
+                check_duration(value)
+            assert math.isclose(math.fsum((scene, rgb, depth)), capture_time, rel_tol=1e-12, abs_tol=1e-9), row
             gpu_pairs.append((rgb, depth))
+            scene_times.append(scene)
         else:
-            assert rgb is None and depth is None, row
+            assert all(value is None for value in (scene, capture_time, rgb, depth)), row
     if available:
         # A coarse clock can round both short spans to one hardware tick.
         # With finer measurements, the independent intervals should differ.
+        assert any(scene > 0 for scene in scene_times), scene_times
         assert all(any(pair[index] > 0 for pair in gpu_pairs) for index in (0, 1)), gpu_pairs
         if max(max(pair) for pair in gpu_pairs) > period * 1e-6:
             assert any(rgb != depth for rgb, depth in gpu_pairs), gpu_pairs
-    return {"sidecar": sidecar.name, "device": report["device"]["name"], "gpuTiming": timing,
+    return {"sidecar": sidecar.name, "device": report["device"]["name"], "gpuTiming": timing, "memory": memory,
             "frames": frames, "identicalDatasetHashes": profiled_hashes}
 
 

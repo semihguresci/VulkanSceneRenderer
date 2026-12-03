@@ -183,7 +183,7 @@ Initialization and unsupported device or format failures exit with a nonzero
 status. An interrupted capture leaves its completed frame files in the output
 directory and only a complete capture publishes `dataset.json`. Start another
 capture in a fresh directory. The optional `--sensor-benchmark` report lists
-the physical device, driver and `captureTarget`.
+the physical device, driver and `captureTarget`. [Run the dataset throughput and parity benchmark](dataset-capture-benchmark.md).
 
 The Linux regression starts the renderer without X11 or Wayland environment
 variables and exercises multiple resolutions, interruption and a subsequent

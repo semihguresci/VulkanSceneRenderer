@@ -380,7 +380,7 @@ void RendererFrontend::prepareSceneDataCapture(FrameRecordParams& frame,
   const uint32_t frameSlot = frame.runtime.frameSlot;
   if (sensorFrame && sensorCameraCapture_.benchmark)
     frame.screenshot.sensorTimestamps = {sensorCameraCapture_.benchmark->queryPool,
-                                       frameSlot * FrameSensorReadbackTimestamps::Count};
+                                         frameSlot * FrameSensorTimestamps::Count};
   auto& slot = capture.slots.at(frameSlot);
   slot.recorded = false;
   auto& readback = slot.readback;
@@ -483,6 +483,7 @@ void RendererFrontend::destroySceneDataCapture() {
 void RendererFrontend::initializeSensorCameraBenchmark() {
   auto& benchmark = sensorCameraCapture_.benchmark.emplace();
   benchmark.samples.reserve(svc_.config.sensorCameraPlayback->frames.size());
+  sampleSensorCameraBenchmarkMemory(benchmark);
   const auto& device = *svc_.ctx.deviceWrapper;
   VkPhysicalDeviceProperties properties{};
   vkGetPhysicalDeviceProperties(device.physicalDevice(), &properties);
@@ -498,13 +499,32 @@ void RendererFrontend::initializeSensorCameraBenchmark() {
   benchmark.timestampPeriodNs = properties.limits.timestampPeriod;
   VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
   info.queryType = VK_QUERY_TYPE_TIMESTAMP;
-  info.queryCount = svc_.config.maxFramesInFlight * FrameSensorReadbackTimestamps::Count;
+  info.queryCount = svc_.config.maxFramesInFlight * FrameSensorTimestamps::Count;
   if (createOwnedQueryPool(device.device(), &info, nullptr, &benchmark.queryPool) != VK_SUCCESS) {
     benchmark.queryPool = VK_NULL_HANDLE;
     benchmark.timestampStatus = "could not create camera benchmark timestamp queries";
     return;
   }
-  benchmark.timestampStatus = "using camera readback timestamps";
+  benchmark.timestampStatus = "using camera render and readback timestamps";
+}
+
+void RendererFrontend::sampleSensorCameraBenchmarkMemory(SensorCameraBenchmark& benchmark) const {
+  const auto allocator = svc_.allocationManager.memoryManager()->allocator();
+  std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> heaps{};
+  vmaGetHeapBudgets(allocator, heaps.data());
+  const VkPhysicalDeviceMemoryProperties* memory = nullptr;
+  vmaGetMemoryProperties(allocator, &memory);
+  SensorCameraBenchmark::Memory sample{};
+  for (uint32_t heap = 0; heap < memory->memoryHeapCount; ++heap) {
+    const auto bytes = heaps[heap].statistics.allocationBytes;
+    sample.allocationBytes += bytes;
+    if (memory->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+      sample.deviceLocalBytes += bytes;
+  }
+  benchmark.latestMemory = sample;
+  benchmark.peakMemory.allocationBytes = std::max(benchmark.peakMemory.allocationBytes, sample.allocationBytes);
+  benchmark.peakMemory.deviceLocalBytes = std::max(benchmark.peakMemory.deviceLocalBytes, sample.deviceLocalBytes);
+  ++benchmark.memorySampleCount;
 }
 
 void RendererFrontend::prepareGltfSensorScene() {
@@ -993,6 +1013,8 @@ void RendererFrontend::submitSensorCameraFrame(uint32_t frameSlot) {
   slot = capture.requested;
   capture.requested.reset();
   screenshot_.pending = false;
+  if (capture.benchmark)
+    sampleSensorCameraBenchmarkMemory(*capture.benchmark);
 }
 
 void RendererFrontend::recordSensorStereoEye(
@@ -1139,7 +1161,7 @@ void RendererFrontend::retireSensorCameraFrame(uint32_t frameSlot) {
   if (capture.bopGeometry)
     writeBopFrameMasks(*capture.bopGeometry, settings, frame, capture.directory);
   if (auto& benchmark = capture.benchmark) {
-    using Timestamps = FrameSensorReadbackTimestamps;
+    using Timestamps = FrameSensorTimestamps;
     SensorCameraBenchmarkSample sample{
         .tick = frame.tick,
         .sampleIndex = frame.sampleIndex,
@@ -1160,11 +1182,22 @@ void RendererFrontend::retireSensorCameraFrame(uint32_t frameSlot) {
                                VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         const auto bits = benchmark->timestampValidBits;
         const auto mask = bits >= 64 ? std::numeric_limits<uint64_t>::max() : (uint64_t{1} << bits) - 1;
-        const auto duration = [&](Timestamps::Boundary start, Timestamps::Boundary end) {
-          return double((timestamps[end] - timestamps[start]) & mask) * benchmark->timestampPeriodNs * 1e-6;
-        };
-        sample.gpuRgbReadbackMs = duration(Timestamps::RgbBegin, Timestamps::RgbEnd);
-        sample.gpuDepthLabelsReadbackMs = duration(Timestamps::DepthBegin, Timestamps::DepthEnd);
+        const auto start = timestamps[Timestamps::CaptureBegin];
+        for (auto& timestamp : timestamps)
+          timestamp = (timestamp - start) & mask;
+        if (std::ranges::is_sorted(timestamps)) {
+          const auto milliseconds = [&](uint64_t ticks) {
+            return double(ticks) * benchmark->timestampPeriodNs * 1e-6;
+          };
+          // Depth readback interrupts the deferred scene draw. Sum the
+          // intervals on either side up to the scene-linear RGB pass.
+          sample.gpuSceneRenderMs = milliseconds(timestamps[Timestamps::DepthBegin] +
+              (timestamps[Timestamps::RgbBegin] - timestamps[Timestamps::DepthEnd]));
+          sample.gpuCaptureMs = milliseconds(timestamps[Timestamps::RgbEnd]);
+          sample.gpuRgbReadbackMs = milliseconds(timestamps[Timestamps::RgbEnd] - timestamps[Timestamps::RgbBegin]);
+          sample.gpuDepthLabelsReadbackMs =
+              milliseconds(timestamps[Timestamps::DepthEnd] - timestamps[Timestamps::DepthBegin]);
+        }
       }
     }
     benchmark->samples.push_back(sample);
@@ -1289,30 +1322,22 @@ void RendererFrontend::finishSensorCameraCapture() {
 void RendererFrontend::writeSensorCameraBenchmark(double finalFenceWaitMs) {
   using Json = nlohmann::json;
   auto& benchmark = *sensorCameraCapture_.benchmark;
+  sampleSensorCameraBenchmarkMemory(benchmark);
   const auto& settings = svc_.config.sensorCameraPlayback->settings;
   VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
   VkPhysicalDeviceProperties2 device{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
   device.pNext = &driver;
   vkGetPhysicalDeviceProperties2(svc_.ctx.deviceWrapper->physicalDevice(), &device);
 
-  const auto allocator = svc_.allocationManager.memoryManager()->allocator();
-  VmaTotalStatistics statistics{};
-  vmaCalculateStatistics(allocator, &statistics);
-  const VkPhysicalDeviceMemoryProperties* memory = nullptr;
-  vmaGetMemoryProperties(allocator, &memory);
-  VkDeviceSize deviceLocalBytes = 0;
-  for (uint32_t heap = 0; heap < memory->memoryHeapCount; ++heap) {
-    if (memory->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
-      deviceLocalBytes += statistics.memoryHeap[heap].statistics.allocationBytes;
-  }
-
   std::ranges::sort(benchmark.samples, {}, &SensorCameraBenchmarkSample::sampleIndex);
   Json frames = Json::array();
   size_t timedFrames = 0;
   for (const auto& sample : benchmark.samples) {
-    if (sample.gpuRgbReadbackMs && sample.gpuDepthLabelsReadbackMs) ++timedFrames;
+    if (sample.gpuCaptureMs) ++timedFrames;
     frames.push_back({{"tick", sample.tick}, {"sampleIndex", sample.sampleIndex},
         {"rgbReadbackBytes", sample.rgbReadbackBytes}, {"depthLabelsReadbackBytes", sample.depthLabelsReadbackBytes},
+        {"gpuSceneRenderMs", sample.gpuSceneRenderMs ? Json(*sample.gpuSceneRenderMs) : Json(nullptr)},
+        {"gpuCaptureMs", sample.gpuCaptureMs ? Json(*sample.gpuCaptureMs) : Json(nullptr)},
         {"gpuRgbReadbackMs", sample.gpuRgbReadbackMs ? Json(*sample.gpuRgbReadbackMs) : Json(nullptr)},
         {"gpuDepthLabelsReadbackMs", sample.gpuDepthLabelsReadbackMs ? Json(*sample.gpuDepthLabelsReadbackMs) : Json(nullptr)},
         {"cpuRgbInvalidateMs", sample.cpuRgbInvalidateMs},
@@ -1322,7 +1347,8 @@ void RendererFrontend::writeSensorCameraBenchmark(double finalFenceWaitMs) {
   }
   const auto& gpu = device.properties;
   const auto status = benchmark.queryPool && timedFrames < benchmark.samples.size()
-      ? "one or more timestamp pairs were unavailable after fence retirement" : benchmark.timestampStatus;
+      ? "one or more frame timing intervals were unavailable or out of order after fence retirement"
+      : benchmark.timestampStatus;
   const Json report{
       {"schema", "container.sensor-camera-benchmark"}, {"version", 1},
       {"build", rendererBuildMetadata()},
@@ -1335,10 +1361,16 @@ void RendererFrontend::writeSensorCameraBenchmark(double finalFenceWaitMs) {
                      {"available", timedFrames != 0}, {"status", status}, {"timedFrames", timedFrames},
                      {"timestampValidBits", benchmark.timestampValidBits},
                      {"timestampPeriodNs", benchmark.timestampPeriodNs},
+                     {"sceneScope", "graphics command buffer start through the scene-linear pass start, excluding depth and labels readback"},
+                     {"captureScope", "graphics command buffer start through the RGB host visibility barrier"},
                      {"rgbScope", "scene-linear post-process draw and RGB host visibility barrier"},
                      {"depthLabelsScope", "depth layout transitions, metric depth and ID compute, host visibility barrier"}}},
-      {"memory", {{"allocationBytes", statistics.total.statistics.allocationBytes},
-                  {"deviceLocalBytes", deviceLocalBytes}}},
+      {"memory", {{"allocationBytes", benchmark.latestMemory.allocationBytes},
+                  {"deviceLocalBytes", benchmark.latestMemory.deviceLocalBytes},
+                  {"sampledPeakAllocationBytes", benchmark.peakMemory.allocationBytes},
+                  {"sampledPeakDeviceLocalBytes", benchmark.peakMemory.deviceLocalBytes},
+                  {"sampleCount", benchmark.memorySampleCount},
+                  {"sampling", "capture start, each captured frame submission, and capture completion"}}},
       {"finalFenceWaitMs", finalFenceWaitMs}, {"frames", std::move(frames)}};
   container::util::writeFileAtomically(svc_.config.sensorBenchmarkPath, report.dump(2) + '\n',
       container::util::AtomicFilePublication::CreateNew);
