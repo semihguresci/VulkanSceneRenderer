@@ -11772,6 +11772,11 @@ void RendererFrontend::presentSceneControls() {
     bimInspection.drawBudgetVisibleMaxLodLevel =
         drawBudgetLodStats.visibleMaxLodLevel;
     bimInspection.floorPlanDrawCount = stats.floorPlanDrawCount;
+    bimInspection.hasFloorPlanLineworkForView =
+        [this](container::ui::BimFloorPlanElevationMode elevation) {
+          return !bimFloorPlanDrawCommands(*subs_.bimManager, elevation,
+                                          effectiveBimStoreyFilter()).empty();
+        };
     bimInspection.uniqueTypeCount = stats.uniqueTypeCount;
     bimInspection.uniqueStoreyCount = stats.uniqueStoreyCount;
     bimInspection.uniqueMaterialCount = stats.uniqueMaterialCount;

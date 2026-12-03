@@ -1298,6 +1298,7 @@ struct BimInspectionState {
   size_t drawBudgetVisibleMeshletClusterCount{0};
   uint32_t drawBudgetVisibleMaxLodLevel{0};
   size_t floorPlanDrawCount{0};
+  std::function<bool(BimFloorPlanElevationMode)> hasFloorPlanLineworkForView;
   size_t uniqueTypeCount{0};
   size_t uniqueStoreyCount{0};
   size_t uniqueMaterialCount{0};
