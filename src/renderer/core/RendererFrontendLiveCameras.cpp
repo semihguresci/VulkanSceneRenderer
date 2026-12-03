@@ -1210,7 +1210,7 @@ struct RendererFrontend::LiveCamerasState {
       if (tile.follow && snapshot.status != PlaybackStatus::Failed && snapshot.status != PlaybackStatus::Unavailable &&
           snapshot.availability != CameraTimelineStatus::Available && snapshot.availability != CameraTimelineStatus::Empty)
         view.status = availabilityName(snapshot.availability);
-      if (!view.sessionEligible && snapshot.frame) view.status = "Unsynchronized";
+      if (!track.firstSessionNs && snapshot.frame) view.status = "Unsynchronized";
       view.requestedTimeNs = tile.follow ? std::optional{group.cursor} : snapshot.requestedMediaNs;
       // When crossing a declared gap, never keep drawing the old segment
       // while waiting for the tile's worker to observe the new request.
