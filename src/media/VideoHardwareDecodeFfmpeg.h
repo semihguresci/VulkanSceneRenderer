@@ -74,10 +74,10 @@ class HardwareDecode {
 
   void check(int result, const char* operation) const {
     if (backend_ == VideoHardwareBackend::Software) return;
-    if (callbackFailure_) throw HardwareDecodeFailure(callbackFailure_);
+    const bool failed = result < 0 && result != AVERROR(EAGAIN) && result != AVERROR_EOF;
+    if (callbackFailure_) throw HardwareDecodeFailure(failure(callbackFailure_, failed ? result : 0));
     if (setupFailed_) throw HardwareDecodeFailure(attemptFailures_);
-    if (result < 0 && result != AVERROR(EAGAIN) && result != AVERROR_EOF)
-      throw HardwareDecodeFailure(operation);
+    if (failed) throw HardwareDecodeFailure(failure(operation, result));
   }
 
   // Transfer only a successfully decoded hardware frame. Keep the stream's
@@ -86,21 +86,25 @@ class HardwareDecode {
     if (backend_ == VideoHardwareBackend::Software) return;
     check(0, "");
     if (!frame.hw_frames_ctx || frame.format != format_)
-      throw HardwareDecodeFailure("The decoder did not return the selected hardware frame format.");
+      throw HardwareDecodeFailure(failure("The decoder did not return the selected hardware frame format."));
     if ((frame.flags & AV_FRAME_FLAG_CORRUPT) || frame.decode_error_flags)
-      throw HardwareDecodeFailure("The hardware decoder returned a corrupt frame.");
+      throw HardwareDecodeFailure(failure("The hardware decoder returned a corrupt frame."));
     const auto release = [](AVFrame* value) { av_frame_free(&value); };
     std::unique_ptr<AVFrame, decltype(release)> host(av_frame_alloc(), release);
-    if (!host || av_hwframe_transfer_data(host.get(), &frame, 0) < 0 ||
-        av_frame_copy_props(host.get(), &frame) < 0)
-      throw HardwareDecodeFailure("Could not transfer the hardware-decoded frame for display.");
+    if (!host) throw HardwareDecodeFailure(failure("Could not allocate a host frame.", AVERROR(ENOMEM)));
+    if (const int result = av_hwframe_transfer_data(host.get(), &frame, 0); result < 0)
+      throw HardwareDecodeFailure(failure("Could not transfer the hardware-decoded frame for display.", result));
+    if (const int result = av_frame_copy_props(host.get(), &frame); result < 0)
+      throw HardwareDecodeFailure(failure("Could not copy the hardware-decoded frame metadata.", result));
     if (!sws_isSupportedInput(static_cast<AVPixelFormat>(host->format)))
-      throw HardwareDecodeFailure("The transferred hardware frame has no supported RGBA conversion.");
+      throw HardwareDecodeFailure(failure("The transferred hardware frame has no supported RGBA conversion."));
     // FFmpeg applies right/bottom cropping to hardware frames before return.
     // Left/top cropping remains pending until the frame is in host memory.
     if (host->crop_left || host->crop_top || host->crop_right || host->crop_bottom) {
-      if (!preservesCropAlignment(*host) || av_frame_apply_cropping(host.get(), 0) < 0)
-        throw HardwareDecodeFailure("The hardware transfer cannot preserve the software decoder's frame crop.");
+      constexpr auto cropError = "The hardware transfer cannot preserve the software decoder's frame crop.";
+      if (!preservesCropAlignment(*host)) throw HardwareDecodeFailure(failure(cropError));
+      if (const int result = av_frame_apply_cropping(host.get(), 0); result < 0)
+        throw HardwareDecodeFailure(failure(cropError, result));
     }
     av_frame_unref(&frame);
     av_frame_move_ref(&frame, host.get());
@@ -118,6 +122,10 @@ class HardwareDecode {
     VideoHardwareBackend backend;
     AVPixelFormat format;
   };
+
+  std::string failure(std::string_view operation, int ffmpegResult = 0) const {
+    return describeHardwareVideoFailure(backend_, device_.name, operation, ffmpegResult);
+  }
 
   bool preservesCropAlignment(const AVFrame& host) const {
     if (host.crop_left == 0 || host.format == sourceFormat_) return true;
@@ -165,9 +173,9 @@ class HardwareDecode {
       if (preflight && candidate.backend == VideoHardwareBackend::Vulkan &&
           context.profile >= 0 && context.pix_fmt != AV_PIX_FMT_NONE &&
           context.width > 0 && context.height > 0) {
-        const auto failure = checkHardwareVideoProfile(device, VideoHardwareDirection::Decode, profile(context, context.pix_fmt));
-        if (!failure.empty()) {
-          recordFailure(failure);
+        const auto rejected = checkHardwareVideoProfile(device, VideoHardwareDirection::Decode, profile(context, context.pix_fmt));
+        if (!rejected.empty()) {
+          recordFailure(describeHardwareVideoFailure(candidate.backend, device.name, rejected));
           continue;
         }
       }
@@ -182,25 +190,30 @@ class HardwareDecode {
   bool setupFrames(AVCodecContext& context, const AVPixelFormat* choices) {
     while (*choices != AV_PIX_FMT_NONE && *choices != format_) ++choices;
     if (*choices == AV_PIX_FMT_NONE) {
-      recordFailure(std::string(videoHardwareBackendName(backend_)) + " does not support this stream profile or pixel format.");
+      recordFailure(failure("The decoder does not support this stream profile or pixel format."));
       return false;
     }
     if (backend_ == VideoHardwareBackend::Vulkan) {
-      const auto failure = checkHardwareVideoProfile(device_, VideoHardwareDirection::Decode, profile(context, context.sw_pix_fmt));
-      if (!failure.empty()) {
-        recordFailure(failure);
+      const auto rejected = checkHardwareVideoProfile(device_, VideoHardwareDirection::Decode, profile(context, context.sw_pix_fmt));
+      if (!rejected.empty()) {
+        recordFailure(failure(rejected));
         return false;
       }
     }
     AVBufferRef* reference = nullptr;
-    if (avcodec_get_hw_frames_parameters(&context, device_.reference.get(), format_, &reference) < 0) {
-      recordFailure("The device cannot allocate decode surfaces for this stream profile.");
+    const auto parameters = avcodec_get_hw_frames_parameters(&context, device_.reference.get(), format_, &reference);
+    AvBufferRefPtr frames(reference);
+    if (parameters < 0 || !frames) {
+      recordFailure(failure("The device cannot allocate decode surfaces for this stream profile.", parameters));
       return false;
     }
-    AvBufferRefPtr frames(reference);
     const auto* data = reinterpret_cast<const AVHWFramesContext*>(frames->data);
-    if (data->initial_pool_size > static_cast<int>(kSurfaceLimit) || av_hwframe_ctx_init(frames.get()) < 0) {
-      recordFailure("Could not initialize the bounded hardware decode surface pool.");
+    if (data->initial_pool_size > static_cast<int>(kSurfaceLimit)) {
+      recordFailure(failure("The stream's initial hardware decode pool exceeds the surface limit."));
+      return false;
+    }
+    if (const int result = av_hwframe_ctx_init(frames.get()); result < 0) {
+      recordFailure(failure("Could not initialize the hardware decode surface pool.", result));
       return false;
     }
     sourceFormat_ = context.sw_pix_fmt;

@@ -25,6 +25,8 @@ struct HardwareDevice {
 
 [[nodiscard]] std::vector<VideoHardwareBackend> hardwareCandidates(const VideoHardwareOptions& options);
 [[nodiscard]] HardwareDevice openHardwareDevice(VideoHardwareBackend backend, const VideoHardwareOptions& options);
+[[nodiscard]] std::string describeHardwareVideoFailure(VideoHardwareBackend backend, std::string_view device,
+    std::string_view operation, int ffmpegResult = 0);
 
 struct HardwareVideoProfile {
   AVCodecID codec{AV_CODEC_ID_NONE};
