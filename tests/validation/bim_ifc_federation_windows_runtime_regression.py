@@ -1398,12 +1398,13 @@ def close_number(value, expected, tolerance=1e-8):
     assert value is not None and math.isclose(value, expected, rel_tol=0.0, abs_tol=tolerance), (value, expected)
 
 
-def check_section_profile(state, line, project_z, reverse=False, qualified=True):
+def check_section_profile(state, line, project_z, reverse=False, qualified=True, *, ifc_qualified=None):
     assert not state['failed'] and state['site']['section'] == line, state
     profile = state['siteSectionProfile']
     assert profile and not profile['diagnostic'] and profile['terrainName'] == 'Surveyed entrance ground', profile
     assert profile['verticalReference'] == ('EPSG:5783' if qualified else ''), profile
-    assert profile['terrainHeightQualified'] is qualified and profile['ifcHeightsQualified'] is qualified, profile
+    assert profile['terrainHeightQualified'] is qualified, profile
+    assert profile['ifcHeightsQualified'] is (qualified if ifc_qualified is None else ifc_qualified), profile
     close_number(profile['lengthMetres'], 16.0)
 
     def project_x(station):
@@ -1431,17 +1432,19 @@ def check_section_profile(state, line, project_z, reverse=False, qualified=True)
     return profile
 
 
-def locate_threshold(editor, profile, source_key, project_z, reverse=False, qualified=True):
+def locate_threshold(editor, profile, source_key, project_z, reverse=False, qualified=True, *,
+                     source_name='', elevation=THRESHOLD_ELEVATION):
     station = SECTION_EAST - THRESHOLD_X if reverse else THRESHOLD_X - SECTION_WEST
     top = [index for index, segment in enumerate(profile['ifc'])
            if 'Entrance threshold' in segment['occurrenceLabel'] and
-           all(math.isclose(segment[field], THRESHOLD_ELEVATION, abs_tol=1e-6)
+           (not source_name or segment['occurrenceLabel'].startswith(f'{source_name} / ')) and
+           all(math.isclose(segment[field], elevation, abs_tol=1e-6)
                for field in ('fromElevationMetres', 'toElevationMetres')) and
            min(segment['fromStationMetres'], segment['toStationMetres']) - 1e-8 <= station <=
            max(segment['fromStationMetres'], segment['toStationMetres']) + 1e-8]
     assert top, profile['ifc']
     state = editor.command('locate-site-section', revision=profile['revision'], stationMetres=station,
-                           elevationMetres=THRESHOLD_ELEVATION, ifcSegment=top[0])
+                           elevationMetres=elevation, ifcSegment=top[0])
     assert not state['failed'] and state['selected'], state
     selected = state['selected']
     assert (selected['sourceKey'], selected['sourceId'], selected['guid']) == (
@@ -1449,12 +1452,12 @@ def locate_threshold(editor, profile, source_key, project_z, reverse=False, qual
     probe = state['siteSectionProbe']
     assert probe and 'Entrance threshold' in probe['occurrenceLabel'], probe
     close_number(probe['stationMetres'], station)
-    point(probe['siteMetres'], (450000.0 + THRESHOLD_X, 5410000.0 - project_z, THRESHOLD_ELEVATION), 1e-6)
-    point(probe['projectMetres'], (THRESHOLD_X, THRESHOLD_ELEVATION - 25.0, project_z), 1e-6)
+    point(probe['siteMetres'], (450000.0 + THRESHOLD_X, 5410000.0 - project_z, elevation), 1e-6)
+    point(probe['projectMetres'], (THRESHOLD_X, elevation - 25.0, project_z), 1e-6)
     ground = ramp_elevation(THRESHOLD_X, project_z)
     close_number(probe['terrainElevationMetres'], ground)
     if qualified:
-        close_number(probe['clearanceMetres'], THRESHOLD_ELEVATION - ground, 1e-6)
+        close_number(probe['clearanceMetres'], elevation - ground, 1e-6)
         assert not probe['verticalDiagnostic'], probe
     else:
         assert probe['clearanceMetres'] is None and 'height reference' in probe['verticalDiagnostic'], probe
@@ -1534,6 +1537,18 @@ def exercise_site_section(probe, work, expected_revision):
           'stable resize/LOD measurements, reversed and moved saved line, and unqualified clearance suppression.', flush=True)
 
 
+def section_geology_datasets(editor, width, count=1):
+    def accepts(state):
+        geology = state['siteSectionGeology']
+        assert not geology['diagnostic'], geology
+        result = geology['result']
+        return (not geology['busy'] and result and result['halfWidth'] == width
+                and len(result['datasets']) == count)
+
+    state = editor.state('section geology projection', accepts)
+    return state['siteSectionGeology']['result']['datasets']
+
+
 def exercise_section_geology(probe, work, expected_revision):
     work.mkdir(parents=True)
     fixture = FIXTURES / 'site-section-entrance-millimetres.ifc'
@@ -1544,17 +1559,6 @@ def exercise_section_geology(probe, work, expected_revision):
     settings = editor_settings(work)
     registration = {'horizontalReference': '', 'verticalReference': '', 'axisOrder': 'ENH', 'metresPerUnit': 1}
     project_z = 15.5
-
-    def projected(editor, width, count=1):
-        def accepts(state):
-            geology = state['siteSectionGeology']
-            assert not geology['diagnostic'], geology
-            result = geology['result']
-            return (not geology['busy'] and result and result['halfWidth'] == width
-                    and len(result['datasets']) == count)
-
-        state = editor.state('section geology projection', accepts)
-        return state['siteSectionGeology']['result']['datasets']
 
     def check_surface(dataset, reverse=False):
         surface, = dataset['surfaces']
@@ -1602,7 +1606,7 @@ def exercise_section_geology(probe, work, expected_revision):
         state = wait_operation(editor, 'set-site-section', section=line)
         profile = check_section_profile(state, line, project_z)
         assert profile['ifc'] and profile['terrain'], profile
-        dataset, = projected(editor, 1.0)
+        dataset, = section_geology_datasets(editor, 1.0)
         assert dataset['layerKey'] == geology_key and not dataset['diagnostic'], dataset
         check_holes(dataset)
         check_surface(dataset)
@@ -1611,18 +1615,18 @@ def exercise_section_geology(probe, work, expected_revision):
         editor.command('resize-window', size=(984, 716))
         editor.state('far and resized view', lambda value: value['framebufferSize'] == [984, 716] and
                      terrain_row(value, terrain_key)['displayDetail'] > 0)
-        assert projected(editor, 1.0) == [dataset]
+        assert section_geology_datasets(editor, 1.0) == [dataset]
         wait_operation(editor, 'set-site-section', section={**line, 'geologyHalfWidthMetres': 0.5})
-        narrow, = projected(editor, 0.5)
+        narrow, = section_geology_datasets(editor, 0.5)
         assert narrow['boreholes'] == [next(hole for hole in dataset['boreholes'] if hole['id'] == 'BH-01')], narrow
         assert narrow['surfaces'] == dataset['surfaces'], narrow
         reversed_line = {**section_line(terrain_key, project_z, reverse=True), 'geologyHalfWidthMetres': 1.0}
         wait_operation(editor, 'set-site-section', section=reversed_line)
-        reverse, = projected(editor, 1.0)
+        reverse, = section_geology_datasets(editor, 1.0)
         check_holes(reverse, reverse=True)
         check_surface(reverse, reverse=True)
         wait_operation(editor, 'set-site-section', section=line)
-        assert projected(editor, 1.0) == [dataset]
+        assert section_geology_datasets(editor, 1.0) == [dataset]
 
         context = wait_operation(editor, 'add-site-layer', name='Regional geology',
                                  path=str(GEOLOGY_FIXTURES / 'regional-geology.geojson'),
@@ -1632,7 +1636,7 @@ def exercise_section_geology(probe, work, expected_revision):
         assert not context['siteMap']['draped'], context
         picked = locate_site_map(editor, [450034, 5409984.5])
         assert picked['regionalGeology'] and picked['featureName'] == 'synthetic-regional-unit', picked
-        assert projected(editor, 1.0) == [dataset]
+        assert section_geology_datasets(editor, 1.0) == [dataset]
 
         committed = wait_operation(editor, 'save', path=str(workspace))
         saved = json.loads(workspace.read_bytes())
@@ -1644,7 +1648,7 @@ def exercise_section_geology(probe, work, expected_revision):
     with running_editor(probe, work / 'editor-geology-reopen', settings, expected_revision) as editor:
         reopened = wait_operation(editor, 'open', path=str(workspace))
         assert reopened['site'] == committed['site'], reopened
-        assert projected(editor, 1.0) == [dataset]
+        assert section_geology_datasets(editor, 1.0) == [dataset]
         original = evidence.read_bytes()
         try:
             evidence.write_bytes(original + b'\n')
@@ -1852,6 +1856,131 @@ def check_map_location(pick, east_north, layer_key='', feature_key='', tolerance
     assert (selected['layerKey'], selected['featureKey']) == (layer_key, feature_key), pick
     assert all(math.isclose(actual, expected, rel_tol=0, abs_tol=tolerance)
                for actual, expected in zip(selected['eastNorthMetres'], east_north, strict=True)), pick
+
+
+def exercise_site_review(probe, work, expected_revision):
+    bundle = work / 'original'
+    bundle.mkdir(parents=True)
+    workspace_name = 'entrance-review.vsrfederation'
+    model = bundle / 'site-section-entrance-millimetres.ifc'
+    unqualified_model = bundle / 'entrance-unknown-height.ifc'
+    ground = bundle / 'ramp-cross-tile.tif'
+    image = bundle / 'site-orthophoto.png'
+    geology = bundle / 'entrance-geology.vsrgeology'
+    for path, fixtures in ((model, FIXTURES), (ground, TERRAIN_FIXTURES), (image, MAP_FIXTURES),
+                           (image.with_suffix('.pgw'), MAP_FIXTURES), (geology, GEOLOGY_FIXTURES)):
+        copyfile(fixtures / path.name, path)
+    # Keep the second entrance at the same station but raise the geometry so
+    # the two independently selectable cuts do not overlap in the profile.
+    authored = model.read_bytes()
+    assert authored.count(b"'EPSG:5783'") == 1 and authored.count(b',11250.));') == 3
+    unqualified_model.write_bytes(authored.replace(b"'EPSG:5783'", b'$').replace(b',11250.));', b',12250.));'))
+
+    settings = editor_settings(work)
+    frame = {**SITE_FRAME, 'verticalReference': 'EPSG:5783'}
+    registration = {'horizontalReference': '', 'verticalReference': '', 'axisOrder': 'ENH', 'metresPerUnit': 1}
+    project_z = 15.5
+
+    def verify(editor, state, line, raster_key, geology_key):
+        state = wait_site_map_preview(editor, state)
+        assert state['site']['frame'] == frame and state['siteMap']['draped'], state
+        known = source(state, 'Known-height entrance')
+        unknown = source(state, 'Unresolved-height entrance')
+        assert known['placed'] and unknown['placed'] and known['key'] != unknown['key'], state['sources']
+        assert known['verticalReference'] == frame['verticalReference'] and not unknown['verticalReference'], state['sources']
+        assert 'vertical reference' in unknown['sourceDiagnostic'], unknown
+        assert known['fingerprint'] == fingerprint(Path(known['path'])), known
+        assert unknown['fingerprint'] == fingerprint(Path(unknown['path'])), unknown
+
+        profile = check_section_profile(state, line, project_z, ifc_qualified=False)
+        ground_key = line['terrainLayerKey']
+        map_row, = state['siteMap']['layers']
+        assert map_row['key'] == raster_key and map_row['available'] and map_row['kind'] == 'imagery', map_row
+        east = 37.5
+        control = (450000.0 + east, 5410000.0 - project_z)
+        elevation = ramp_elevation(east, project_z)
+        project = (east, elevation - 25.0, project_z)
+        plan = locate_site_map(editor, control)
+        check_map_location(plan, control)
+        assert (plan['imageryName'], plan['imageryStatus'], plan['imagePixel']) == (
+            'Entrance orthophoto', 'Orthophoto covered', [2, 4]), plan
+        assert plan['elevationQualified'], plan
+        close_number(plan['elevationMetres'], elevation)
+        point(plan['projectMetres'], project)
+
+        located = editor.command('locate-site-section', revision=profile['revision'],
+                                 stationMetres=east - SECTION_WEST, elevationMetres=0.0)
+        sample = located['siteSectionProbe']
+        assert not located['failed'] and not sample['verticalDiagnostic'], located
+        point(sample['siteMetres'], (*control, elevation))
+        picked = terrain_pick_at(editor, project)
+        check_terrain_pick(picked, ground_key, project, elevation)
+        marker = picked['siteMap']['pick']
+        check_map_location(marker, control, tolerance=3e-4)
+        assert marker['imagePixel'] == plan['imagePixel'], marker
+
+        gap = locate_site_map(editor, (450033.0, control[1]))
+        assert gap['terrainStatus'] == 'Elevation NoData' and gap['elevationMetres'] is None, gap
+        assert gap['imageryStatus'] == 'Orthophoto covered', gap
+        unresolved = locate_threshold(editor, profile, unknown['key'], project_z, qualified=False,
+                                      source_name=unknown['name'], elevation=THRESHOLD_ELEVATION + 1.0)
+        clearance = locate_threshold(editor, profile, known['key'], project_z, source_name=known['name'])
+        close_number(clearance['clearanceMetres'], 0.1875, 1e-6)
+        assert locate_site_map(editor, control) == plan
+
+        geology_source, = state['siteSectionGeology']['sources']
+        assert geology_source['key'] == geology_key and geology_source['available'], geology_source
+        geology_path = next(layer['path'] for layer in state['site']['layers'] if layer['key'] == geology_key)
+        assert geology_source['fingerprint'] == fingerprint(Path(geology_path)), geology_source
+        dataset, = section_geology_datasets(editor, 1.0)
+        assert dataset['layerKey'] == geology_key and not dataset['diagnostic'], dataset
+        first, second = sorted(dataset['boreholes'], key=lambda hole: hole['id'])
+        assert (first['id'], second['id']) == ('BH-01', 'BH-02'), dataset
+        assert first['intervals'][1]['row'] is None and first['intervals'][1]['height'] == [33.25, 32.5], first
+        surface, = dataset['surfaces']
+        assert surface['id'] == 'SURF-01' and len(surface['segments']) == 2, surface
+        return {'frame': frame, 'section': line, 'terrain': profile['terrain'], 'ifc': profile['ifc'],
+                'knownThreshold': clearance, 'unresolvedThreshold': unresolved, 'linkedMap': plan,
+                'terrainGapUnderImagery': gap, 'geology': dataset}
+
+    with running_editor(probe, work / 'editor-create', settings, expected_revision) as editor:
+        wait_operation(editor, 'add', path=str(model), name='Known-height entrance')
+        wait_operation(editor, 'add', path=str(unqualified_model), name='Unresolved-height entrance')
+        terrain = wait_operation(editor, 'add-site-layer', name='Surveyed entrance ground', path=str(ground),
+                                 **registration, terrain={'role': 'ground', 'window': [12, 4, 16, 12]})
+        line = {**section_line(terrain['site']['layers'][0]['key'], project_z), 'geologyHalfWidthMetres': 1.0}
+        drape = wait_operation(editor, 'add-site-layer', name='Entrance orthophoto', path=str(image),
+                               **{**registration, 'horizontalReference': frame['horizontalReference']},
+                               map={'kind': 'imagery', 'opacity': 0.8, 'sourceScale': '2 m/px'})
+        raster_key = drape['siteMap']['layers'][0]['key']
+        linked = wait_operation(editor, 'add-site-layer', name='Entrance geology', path=str(geology),
+                                **registration, geology=True)
+        geology_key = linked['siteSectionGeology']['sources'][0]['key']
+        state = wait_operation(editor, 'set-site-section', section=line)
+        evidence = verify(editor, state, line, raster_key, geology_key)
+        assert editor.command('snapshot')['selected']['sourceKey'] == source(state, 'Known-height entrance')['key']
+        wait_operation(editor, 'save', path=str(bundle / workspace_name))
+
+    saved = json.loads((bundle / workspace_name).read_bytes())
+    paths = [Path(row['path']) for row in [*saved['sources'], *saved['site']['layers']]]
+    assert {path.name for path in paths} == {path.name for path in (model, unqualified_model, ground, image, geology)}
+    assert all(not path.is_absolute() and (bundle / path).resolve().parent == bundle for path in paths), paths
+    assert saved['site']['section'] == line and saved['site']['mapSelection'] == evidence['linkedMap']['selection']
+    assert saved['selection']['ifcGuid'] == THRESHOLD_GUID, saved
+
+    relocated = bundle.rename(work / 'relocated')
+    with running_editor(probe, work / 'editor-reopen', settings, expected_revision) as editor:
+        reopened = wait_site_map_preview(editor, wait_operation(editor, 'open', path=str(relocated / workspace_name)))
+        assert reopened['siteMap']['pick'] == evidence['linkedMap'], reopened
+        assert reopened['selected']['sourceKey'] == saved['selection']['sourceKey'], reopened
+        installed = [Path(row['path']).resolve() for row in [*reopened['sources'], *reopened['site']['layers']]]
+        assert set(installed) == {(relocated / path).resolve() for path in paths}, installed
+        assert verify(editor, reopened, line, raster_key, geology_key) == evidence
+
+    receipt = {'build': reopened['build'], 'workspace': f'{relocated.name}/{workspace_name}', 'relocated': True, **evidence}
+    (work / 'site-review-results.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
+    print('Combined site review verified a linked orthophoto, measured section, source-qualified clearance, '
+          'unknown heights, terrain NoData and independent geology before and after workspace relocation.', flush=True)
 
 
 def check_site_map_drape_pixels(editor, work, raster_key, photo_settings, planning_key, planning_settings):
@@ -2678,6 +2807,7 @@ def main():
     parser.add_argument('--expected-revision')
     workflow = parser.add_mutually_exclusive_group()
     workflow.add_argument('--site-only', action='store_true', help='Run only the site reference frame replay')
+    workflow.add_argument('--site-review-only', action='store_true', help='Run the combined offline site review and relocation')
     workflow.add_argument('--terrain-only', action='store_true', help='Run only the terrain crop replay')
     workflow.add_argument('--earthworks-only', action='store_true', help='Run only the terrain cut and fill replay')
     workflow.add_argument('--section-only', action='store_true', help='Run only the shared entrance section replay')
@@ -2696,6 +2826,9 @@ def main():
     print(f'Evidence {work}', flush=True)
     executable = args.probe_exe or build_probe(args.build_dir.resolve(strict=True), work)
     executable = executable.resolve(strict=True)
+    if args.site_review_only:
+        exercise_site_review(executable, work / 'site-review', args.expected_revision)
+        return
     if args.neural_capture_only:
         exercise_neural_capture(executable, work / 'neural-capture', args.expected_revision)
         return

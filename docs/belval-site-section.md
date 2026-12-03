@@ -14,6 +14,10 @@ open `belval-entrance.vsrfederation`. Expand **Site frame → Site section**.
 The saved A–B line links the local terrain crop to the IFC section. Click the
 test sill's cut line near station 45 m to locate it in the viewport.
 
+The separate [Belval district 3D map](belval-district-map.md) retains the
+entrance section and adds the wider terrain, aerial imagery and surrounding
+3D buildings. It also includes an independent textured aerial model.
+
 The workspace uses easting and northing in metres in LUREF / Luxembourg TM
 (EPSG:2169), with a local project origin at E 64,131 m, N 63,317 m, H 300 m.
 The crop's outer edges run from E 63,881 m to 64,381 m and N 63,067 m to
@@ -146,3 +150,22 @@ analytic raster remain available for network-free regression testing in
 `geotiff_elevation_tests`, `terrain_surface_tests`, `ifc_federation_workspace_tests`,
 and `bim_section_cap_builder_tests` suites.
 [ACT GNSS control catalogue](https://data.public.lu/fr/datasets/rig-reference-points-for-indirect-georeferencing/) · [ACT levelling catalogue](https://data.public.lu/fr/datasets/points-de-reference-altimetriques/)
+
+## Replay the project-owned site review
+
+Use the native Windows replay to check the same source-aware review in one
+offline workspace with an analytic DTM, an orthophoto, two IFC sources and
+subsurface evidence. The test renames the entire dependency folder and opens
+the workspace in a fresh editor. The map and section recover the same ground
+sample and keep the terrain gap and unresolved IFC height visible as such.
+
+```powershell
+python tests/validation/bim_ifc_federation_windows_runtime_regression.py `
+  --build-dir out/build/windows-release --output-dir build/site-review `
+  --expected-revision $revision --site-review-only
+```
+
+The standard federation replay also covers survey observations, individual map
+tools, and cut and fill. The separate outdoor camera replay checks ground and
+surface obstructions with recorded acquisition dates and uncovered terrain.
+[Wider Belval map replay](belval-district-map.md#reproduce-the-local-data)
