@@ -125,7 +125,7 @@ void schema(const Json& value, std::string_view expected) {
           "unsupported archive schema or version");
 }
 
-enum class ClockDomain { HostReceive, Ros, Rtcp, Unmapped };
+using ClockDomain = CameraSessionClockDomain;
 struct ClockMapping {
   ClockDomain domain{};
   std::int64_t sourceAnchor{}, sessionAnchor{};
@@ -179,6 +179,9 @@ struct Segment {
   fs::path media;
   std::string relativeMedia;
   TimeBase timeBase;
+  std::size_t firstFrame{}, frameCount{};
+  int64_t firstPts{};
+  std::optional<int64_t> mediaBeginNs;
 };
 
 struct IndexedFrame {
@@ -193,7 +196,26 @@ struct Track {
   std::vector<Segment> segments;
   std::vector<IndexedFrame> intervals;
   std::vector<Gap> gaps;
+  std::size_t frameCount{};
+  std::optional<int64_t> mediaEndNs{0};
 };
+
+std::optional<int64_t> mediaPosition(const Segment& segment, int64_t pts) {
+  if (!segment.mediaBeginNs || pts < segment.firstPts) return std::nullopt;
+  // Use ceiling for interval boundaries on the integer-nanosecond grid.
+  // Divide before multiplying so this also works with signed PTS extremes
+  // and a large time-base denominator without compiler-specific integers.
+  const auto ticks = uint64_t(pts) - uint64_t(segment.firstPts);
+  const auto divisor = uint64_t(segment.timeBase.denominator);
+  const auto multiplier = uint64_t(segment.timeBase.numerator) * 1'000'000'000;
+  const auto whole = ticks / divisor;
+  const auto remainder = ticks % divisor;
+  const auto fraction = remainder * (multiplier % divisor);
+  const auto sub = remainder * (multiplier / divisor) + fraction / divisor + (fraction % divisor != 0);
+  const auto budget = kMaxSigned - uint64_t(*segment.mediaBeginNs);
+  if (sub > budget || whole > (budget - sub) / multiplier) return std::nullopt;
+  return *segment.mediaBeginNs + static_cast<int64_t>(whole * multiplier + sub);
+}
 
 struct ArchiveLimits {
   std::uint64_t maxBytes{}, segmentBytes{}, maxFrames{}, maxSegments{};
@@ -334,7 +356,13 @@ void readSegment(Track& track, const fs::path& directory, const fs::path& path, 
   }
   usage.bytes += size;
   ++usage.segments;
-  track.segments.push_back({std::move(receipt), mediaPath, util::pathToUtf8(directory.filename()) + "/" + media, base});
+  const auto firstPts = signedNumber(frames.front().at("outputPts"), "first output PTS");
+  const auto lastPts = signedNumber(frames.back().at("outputPts"), "last output PTS");
+  const auto lastDuration = signedNumber(frames.back().at("outputDurationPts"), "last output PTS duration");
+  track.segments.push_back({std::move(receipt), mediaPath, util::pathToUtf8(directory.filename()) + "/" + media, base,
+                            track.frameCount, static_cast<std::size_t>(count), firstPts, track.mediaEndNs});
+  track.mediaEndNs = mediaPosition(track.segments.back(), lastPts + lastDuration);
+  track.frameCount += static_cast<std::size_t>(count);
 }
 
 Track readTrack(const Json& value, const fs::path& root, std::size_t index, const ArchiveLimits& limits,
@@ -404,24 +432,56 @@ const IndexedFrame* frameAt(const Track& track, std::int64_t time) {
   return time < frame.range.end ? &frame : nullptr;
 }
 
-std::string_view sampleStatus(const Track& track, const IndexedFrame* frame, std::int64_t time) {
-  if (frame) return "available";
-  if (track.segments.empty()) return "empty";
-  if (track.intervals.empty()) return "unsynchronized";
-  if (time < track.intervals.front().range.start) return "notStarted";
-  if (time >= track.intervals.back().range.end) return "ended";
-  return "gap";
+CameraTimelineStatus timelineStatus(const Track& track, const IndexedFrame* frame, std::int64_t time) {
+  if (frame) return CameraTimelineStatus::Available;
+  if (track.segments.empty()) return CameraTimelineStatus::Empty;
+  if (track.intervals.empty()) return CameraTimelineStatus::Unsynchronized;
+  if (time < track.intervals.front().range.start) return CameraTimelineStatus::NotStarted;
+  if (time >= track.intervals.back().range.end) return CameraTimelineStatus::Ended;
+  return CameraTimelineStatus::Gap;
 }
 
-VideoFrame decodeIndexed(const Segment& segment, std::int64_t pts, std::stop_token stop) {
+std::string_view sampleStatus(CameraTimelineStatus status) {
+  switch (status) {
+    case CameraTimelineStatus::Empty: return "empty";
+    case CameraTimelineStatus::Unsynchronized: return "unsynchronized";
+    case CameraTimelineStatus::NotStarted: return "notStarted";
+    case CameraTimelineStatus::Available: return "available";
+    case CameraTimelineStatus::Gap: return "gap";
+    case CameraTimelineStatus::Ended: return "ended";
+  }
+  return "empty";
+}
+
+std::size_t segmentIndex(const Track& track, std::size_t index) {
+  return static_cast<std::size_t>(std::ranges::upper_bound(track.segments, index, {}, &Segment::firstFrame) -
+                                  track.segments.begin() - 1);
+}
+
+CameraSessionFrameRef frameRef(const Segment& segment, std::size_t segmentIndex, std::size_t relativeIndex) {
+  const auto& row = segment.metadata.at("frames")[relativeIndex];
+  const auto pts = signedNumber(row.at("outputPts"), "output PTS");
+  const auto duration = signedNumber(row.at("outputDurationPts"), "output PTS duration");
+  return {.frameIndex = segment.firstFrame + relativeIndex, .segmentOrdinal = static_cast<uint32_t>(segmentIndex + 1),
+          .frameId = number(row.at("frameId"), "frame ID"), .outputPts = pts,
+          .outputDurationPts = duration, .timeBase = segment.timeBase,
+          .sessionNs = optionalSigned(row.at("sessionNs"), "session frame start"),
+          .sessionEndNs = optionalSigned(row.at("sessionEndNs"), "session frame end"),
+          .mediaNs = mediaPosition(segment, pts), .mediaEndNs = mediaPosition(segment, pts + duration)};
+}
+
+std::unique_ptr<VideoDecoder> openIndexed(const Segment& segment, std::stop_token stop) {
   require(regularFileSize(segment.media) == number(field(segment.metadata, "mediaBytes"), "segment media bytes"),
           "committed segment changed after opening the archive");
-  VideoDecoder decoder(segment.media, stop);
-  const auto actual = decoder.description().timeBase;
+  auto decoder = std::make_unique<VideoDecoder>(segment.media, stop);
+  const auto actual = decoder->description().timeBase;
   require(std::int64_t(actual.numerator) * segment.timeBase.denominator ==
               std::int64_t(segment.timeBase.numerator) * actual.denominator,
           "decoded stream time base differs from its segment receipt");
-  auto frame = decoder.seek(pts, stop);
+  return decoder;
+}
+
+VideoFrame checkedFrame(std::optional<VideoFrame> frame, const Segment& segment, std::int64_t pts) {
   require(frame && frame->pts == pts, "decoded segment did not present the exact indexed output PTS");
   require(frame->width == number(field(segment.metadata, "width"), "segment width") &&
           frame->height == number(field(segment.metadata, "height"), "segment height"),
@@ -462,6 +522,15 @@ struct CameraSessionReader::Impl {
     for (std::size_t index = 0; index < listed.size(); ++index) {
       auto track = readTrack(listed[index], root, index, limits, usage, incomplete);
       require(std::ranges::find(tracks, track.id, &Track::id) == tracks.end(), "duplicate robot and camera identity");
+      CameraSessionTrackInfo info{.id = track.id, .frameCount = track.frameCount,
+                                  .hasClockMapping = track.clock.domain != ClockDomain::Unmapped,
+                                  .firstSessionNs = {}, .endSessionNs = {}, .mediaEndNs = track.mediaEndNs,
+                                  .clock = {track.clock.domain, track.clock.sourceAnchor, track.clock.sessionAnchor}};
+      if (!track.intervals.empty()) {
+        info.firstSessionNs = track.intervals.front().range.start;
+        info.endSessionNs = track.intervals.back().range.end;
+      }
+      summary.push_back(std::move(info));
       tracks.push_back(std::move(track));
     }
     std::ranges::sort(incomplete);
@@ -469,11 +538,84 @@ struct CameraSessionReader::Impl {
 
   Json manifest;
   std::vector<Track> tracks;
+  std::vector<CameraSessionTrackInfo> summary;
   std::vector<std::string> incomplete;
 };
 
 CameraSessionReader::CameraSessionReader(const fs::path& directory) : impl_(std::make_unique<Impl>(directory)) {}
 CameraSessionReader::~CameraSessionReader() = default;
+
+std::span<const CameraSessionTrackInfo> CameraSessionReader::tracks() const noexcept { return impl_->summary; }
+
+std::optional<CameraSessionFrameRef> CameraSessionReader::frame(std::size_t trackIndex, std::size_t frameIndex) const {
+  if (trackIndex >= impl_->tracks.size()) return std::nullopt;
+  const auto& track = impl_->tracks[trackIndex];
+  if (frameIndex >= track.frameCount) return std::nullopt;
+  const auto index = segmentIndex(track, frameIndex);
+  const auto& segment = track.segments[index];
+  return frameRef(segment, index, frameIndex - segment.firstFrame);
+}
+
+CameraSessionTimelineSample CameraSessionReader::at(std::size_t trackIndex, int64_t sessionNanoseconds) const {
+  if (trackIndex >= impl_->tracks.size()) return {};
+  const auto& track = impl_->tracks[trackIndex];
+  const auto* indexed = frameAt(track, sessionNanoseconds);
+  return {timelineStatus(track, indexed, sessionNanoseconds),
+          indexed ? std::optional{frameRef(track.segments[indexed->segment], indexed->segment, indexed->frame)} : std::nullopt};
+}
+
+CameraSessionTimelineSample CameraSessionReader::atMedia(std::size_t trackIndex, int64_t mediaNanoseconds) const {
+  if (trackIndex >= impl_->tracks.size()) return {};
+  const auto& track = impl_->tracks[trackIndex];
+  if (track.segments.empty()) return {};
+  if (!track.mediaEndNs) return {CameraTimelineStatus::Unsynchronized, {}};
+  if (mediaNanoseconds < 0) return {CameraTimelineStatus::NotStarted, {}};
+  if (mediaNanoseconds >= *track.mediaEndNs) return {CameraTimelineStatus::Ended, {}};
+  const auto afterSegment = std::ranges::upper_bound(track.segments, mediaNanoseconds, {},
+      [](const Segment& segment) { return *segment.mediaBeginNs; });
+  const auto segment = std::prev(afterSegment);
+  const auto& frames = segment->metadata.at("frames");
+  const auto afterFrame = std::ranges::upper_bound(frames, mediaNanoseconds, {}, [&](const Json& row) {
+    return *mediaPosition(*segment, signedNumber(row.at("outputPts"), "output PTS"));
+  });
+  auto selected = frameRef(*segment, static_cast<std::size_t>(segment - track.segments.begin()),
+                           static_cast<std::size_t>(afterFrame - frames.begin() - 1));
+  if (!selected.mediaEndNs || mediaNanoseconds >= *selected.mediaEndNs) return {CameraTimelineStatus::Gap, {}};
+  return {CameraTimelineStatus::Available, selected};
+}
+
+VideoFrame CameraSessionReader::decode(std::size_t trackIndex, std::size_t frameIndex,
+                                      CameraSessionDecodeCursor& cursor, std::stop_token stop) const {
+  require(trackIndex < impl_->tracks.size(), "unknown requested robot and camera track");
+  const auto& track = impl_->tracks[trackIndex];
+  require(frameIndex < track.frameCount, "camera track frame index is out of range");
+  const auto index = segmentIndex(track, frameIndex);
+  const auto& segment = track.segments[index];
+  const auto indexed = frameRef(segment, index, frameIndex - segment.firstFrame);
+  try {
+    if (!cursor.decoder_ || cursor.reader_ != this || cursor.track_ != trackIndex || cursor.segment_ != index) {
+      cursor.reset();
+      cursor.decoder_ = openIndexed(segment, stop);
+    } else if (frameIndex > cursor.frame_ && frameIndex - cursor.frame_ <= 8) {
+      for (auto intermediate = cursor.frame_ + 1; intermediate < frameIndex; ++intermediate) {
+        const auto skipped = frameRef(segment, index, intermediate - segment.firstFrame);
+        (void)checkedFrame(cursor.decoder_->next(stop), segment, skipped.outputPts);
+      }
+      auto result = checkedFrame(cursor.decoder_->next(stop), segment, indexed.outputPts);
+      cursor.frame_ = frameIndex;
+      return result;
+    }
+    auto result = checkedFrame(cursor.decoder_->seek(indexed.outputPts, stop), segment, indexed.outputPts);
+    cursor.reader_ = this;
+    cursor.track_ = trackIndex;
+    cursor.segment_ = index;
+    cursor.frame_ = frameIndex;
+    return result;
+  } catch (...) {
+    cursor.reset();
+    throw;
+  }
+}
 
 Json CameraSessionReader::describe() const {
   auto document = impl_->manifest;
@@ -501,7 +643,7 @@ CameraSessionSample CameraSessionReader::sample(std::int64_t sessionNanoseconds,
   for (const auto& track : impl_->tracks) {
     const auto* indexed = frameAt(track, sessionNanoseconds);
     Json row{{"robotId", track.id.robotId}, {"cameraId", track.id.cameraId},
-             {"status", sampleStatus(track, indexed, sessionNanoseconds)}, {"frame", nullptr}};
+             {"status", sampleStatus(timelineStatus(track, indexed, sessionNanoseconds))}, {"frame", nullptr}};
     if (indexed) {
       const auto& segment = track.segments[indexed->segment];
       row["media"] = segment.relativeMedia;
@@ -509,7 +651,9 @@ CameraSessionSample CameraSessionReader::sample(std::int64_t sessionNanoseconds,
       row["timeBase"] = segment.metadata.at("timeBase");
       row["frame"] = segment.metadata.at("frames")[indexed->frame];
       if (decodeTrack && *decodeTrack == track.id) {
-        sampled.frame = decodeIndexed(segment, signedNumber(row["frame"].at("outputPts"), "output PTS"), stop);
+        auto decoder = openIndexed(segment, stop);
+        const auto pts = signedNumber(row["frame"].at("outputPts"), "output PTS");
+        sampled.frame = checkedFrame(decoder->seek(pts, stop), segment, pts);
       }
     } else {
       const auto gap = std::ranges::find_if(track.gaps, [sessionNanoseconds](const Gap& entry) {

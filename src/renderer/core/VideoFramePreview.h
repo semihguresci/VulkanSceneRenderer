@@ -25,6 +25,7 @@ struct VideoPreviewSlot {
   std::optional<gpu::StagingBuffer> staging;
   VkFormat format{};
   VkExtent2D extent{};
+  VkDeviceSize allocationBytes{};
   uint64_t uploadedSerial{}, pendingSerial{};
 
   ~VideoPreviewSlot() {
@@ -54,8 +55,10 @@ struct VideoPreviewSlot {
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
     const VmaAllocationCreateInfo memoryInfo{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-    if (vmaCreateImage(allocator, &imageInfo, &memoryInfo, &image, &allocation, nullptr) != VK_SUCCESS)
+    VmaAllocationInfo imageAllocation{};
+    if (vmaCreateImage(allocator, &imageInfo, &memoryInfo, &image, &allocation, &imageAllocation) != VK_SUCCESS)
       throw std::runtime_error("Could not allocate the video image.");
+    allocationBytes = imageAllocation.size + staging->buffer().allocation_info.size;
     const VkImageViewCreateInfo viewInfo{
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = image,

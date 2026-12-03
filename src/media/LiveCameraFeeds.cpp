@@ -1,5 +1,7 @@
 #include "Container/media/LiveCameraFeeds.h"
 
+#include "CameraPreviewImage.h"
+
 #include "Container/media/RosCameraSnapshot.h"
 #include "Container/media/RtspCameraDecoder.h"
 #include "Container/utility/Platform.h"
@@ -93,28 +95,10 @@ std::string endpoint(const CameraFeedConfig& config) {
 // Transport decode limits are independent of the smaller preview budget. Keep
 // the original decoded dimensions in the frame and resize only the UI pixels.
 void makePreview(LiveCameraFrame& frame, std::vector<std::uint8_t> pixels) {
-  if (!frame.width || !frame.height || pixels.size() / 4 != std::uint64_t(frame.width) * frame.height ||
-      pixels.size() % 4) throw std::runtime_error("Invalid camera pixel buffer.");
-  constexpr std::uint32_t maxWidth = 1280, maxHeight = 720;
   frame.previewWidth = frame.width;
   frame.previewHeight = frame.height;
-  if (frame.width <= maxWidth && frame.height <= maxHeight) {
-    frame.rgba = std::move(pixels);
-    return;
-  }
-  const auto scale = std::min(double(maxWidth) / frame.width, double(maxHeight) / frame.height);
-  frame.previewWidth = std::max(1u, static_cast<std::uint32_t>(frame.width * scale));
-  frame.previewHeight = std::max(1u, static_cast<std::uint32_t>(frame.height * scale));
-  frame.rgba.resize(std::size_t(frame.previewWidth) * frame.previewHeight * 4);
-  for (std::uint32_t y = 0; y < frame.previewHeight; ++y) {
-    const auto sourceY = (std::uint64_t(y) * frame.height + frame.height / 2) / frame.previewHeight;
-    for (std::uint32_t x = 0; x < frame.previewWidth; ++x) {
-      const auto sourceX = (std::uint64_t(x) * frame.width + frame.width / 2) / frame.previewWidth;
-      const auto source = (sourceY * frame.width + sourceX) * 4;
-      const auto dest = (std::size_t(y) * frame.previewWidth + x) * 4;
-      std::copy_n(pixels.data() + source, 4, frame.rgba.data() + dest);
-    }
-  }
+  limitCameraPreview(frame.previewWidth, frame.previewHeight, pixels);
+  frame.rgba = std::move(pixels);
 }
 
 std::string_view describe(RtspCameraErrorCode error) {
@@ -167,19 +151,41 @@ class Worker {
     acknowledged_ = std::max(acknowledged_, std::min(serial, snapshot_.frames));
   }
 
+  void setEnabled(bool enabled) { control(enabled, false); }
+  void reconnect() { control(true, true); }
+
  private:
-  void setState(CameraFeedState state, std::string_view reason = {}) {
+  void control(bool enabled, bool force) {
+    std::stop_source cancel(std::nostopstate);
+    {
+      const std::lock_guard lock(mutex_);
+      if (enabled_ == enabled && !force) return;
+      enabled_ = enabled;
+      ++revision_;
+      cancel = std::exchange(operation_, std::stop_source(std::nostopstate));
+      if (!enabled) snapshot_.frame.reset();
+      snapshot_.state = enabled && snapshot_.frame ? CameraFeedState::Reconnecting : CameraFeedState::Waiting;
+      snapshot_.detail.clear();
+    }
+    cancel.request_stop();
+    ready_.notify_all();
+  }
+
+  void setState(CameraFeedState state, std::string_view reason = {}, std::stop_token stop = {}) {
     const std::lock_guard lock(mutex_);
+    if (!enabled_ || stop.stop_requested() || (stop.stop_possible() && stop != operation_.get_token())) return;
     snapshot_.state = state;
     snapshot_.detail = reason;
   }
 
-  void publish(LiveCameraFrame frame, bool newConnection, std::optional<std::uint64_t> sourceDrops = {}) {
+  void publish(LiveCameraFrame frame, bool newConnection, std::stop_token stop,
+               std::optional<std::uint64_t> sourceDrops = {}) {
     auto latest = std::make_shared<LiveCameraFrame>(std::move(frame));
     const std::lock_guard lock(mutex_);
+    if (!enabled_ || stop.stop_requested() || stop != operation_.get_token()) return;
     const auto& previous = snapshot_.frame;
     if (previous && previous->serial > acknowledged_) ++snapshot_.previewDrops;
-    if (previous && newConnection) ++snapshot_.reconnects;
+    if (snapshot_.frames && newConnection) ++snapshot_.reconnects;
     const bool acquisitionStepped = previous && previous->acquisition && latest->acquisition &&
         previous->acquisition->clock == latest->acquisition->clock &&
         latest->acquisition->nanoseconds < previous->acquisition->nanoseconds;
@@ -195,25 +201,37 @@ class Worker {
     snapshot_.detail.clear();
   }
 
-  void run(std::stop_token stop) {
-    try {
-      if (config_.source == CameraFeedSource::Ros2) runRos(stop);
-      else runRtsp(stop);
-    } catch (const std::exception&) {
-      if (!stop.stop_requested()) setState(CameraFeedState::Unavailable, "The camera worker could not continue.");
+  void run(std::stop_token lifetime) {
+    std::uint64_t serviced{};
+    while (!lifetime.stop_requested()) {
+      std::stop_source operation;
+      {
+        std::unique_lock lock(mutex_);
+        if (!ready_.wait(lock, lifetime, [&] { return enabled_ && serviced != revision_; })) return;
+        serviced = revision_;
+        operation_ = operation;
+      }
+      const std::stop_callback cancel(lifetime, [&] { operation.request_stop(); });
+      const auto stop = operation.get_token();
+      try {
+        if (config_.source == CameraFeedSource::Ros2) runRos(stop);
+        else runRtsp(stop);
+      } catch (const std::exception&) {
+        setState(CameraFeedState::Unavailable, "The camera worker could not continue.", stop);
+      }
     }
   }
 
   void runRtsp(std::stop_token stop) {
     if (!RtspCameraDecoder::backendAvailable()) {
-      setState(CameraFeedState::Unavailable, "Enable the optional FFmpeg decoder for RTSP.");
+      setState(CameraFeedState::Unavailable, "Enable the optional FFmpeg decoder for RTSP.", stop);
       return;
     }
     while (!stop.stop_requested()) {
       try {
         const auto url = endpoint(config_);
         if (url.empty()) {
-          setState(CameraFeedState::Unavailable, "Set the configured RTSP URL environment variable before launching.");
+          setState(CameraFeedState::Unavailable, "Set the configured RTSP URL environment variable before launching.", stop);
           return;
         }
         RtspCameraOptions options{.url = url, .openTimeout = config_.openTimeout, .readTimeout = config_.readTimeout};
@@ -231,16 +249,16 @@ class Worker {
               std::chrono::duration_cast<std::chrono::nanoseconds>(decoded->acquired->time_since_epoch()).count()};
           if (observer_) observer_->onFrame(index_, frame, decoded->rgba, nullptr);
           makePreview(frame, std::move(decoded->rgba));
-          publish(std::move(frame), std::exchange(newConnection, false));
+          publish(std::move(frame), std::exchange(newConnection, false), stop);
         }
-        if (!stop.stop_requested()) setState(CameraFeedState::Reconnecting, "Camera stream ended. Retrying.");
+        setState(CameraFeedState::Reconnecting, "Camera stream ended. Retrying.", stop);
       } catch (const RtspCameraError& error) {
         if (stop.stop_requested()) break;
         if (error.code() == RtspCameraErrorCode::InvalidConfig || error.code() == RtspCameraErrorCode::Unavailable) {
-          setState(CameraFeedState::Unavailable, describe(error.code()));
+          setState(CameraFeedState::Unavailable, describe(error.code()), stop);
           return;
         }
-        setState(CameraFeedState::Reconnecting, describe(error.code()));
+        setState(CameraFeedState::Reconnecting, describe(error.code()), stop);
       }
       if (observer_ && !stop.stop_requested()) observer_->onDiscontinuity(index_);
       wait(stop, config_.retryAfter);
@@ -248,7 +266,7 @@ class Worker {
   }
 
   void runRos(std::stop_token stop) {
-    setState(CameraFeedState::Waiting, "Waiting for the ROS 2 adapter snapshot.");
+    setState(CameraFeedState::Waiting, "Waiting for the ROS 2 adapter snapshot.", stop);
     std::optional<fs::file_time_type> lastWrite;
     std::string session;
     std::uint64_t sequence{}, producerDrops{}, totalDrops{};
@@ -284,19 +302,19 @@ class Worker {
               lastArrival = Clock::now();
             }
             makePreview(frame, std::move(input.rgba));
-            publish(std::move(frame), newSession, totalDrops);
+            publish(std::move(frame), newSession, stop, totalDrops);
             session = std::move(input.session);
             sequence = input.sequence;
             producerDrops = input.droppedImages;
           }
         } catch (const std::exception&) {
-          setState(CameraFeedState::Waiting, "Waiting for a valid ROS snapshot with the configured camera identity.");
+          setState(CameraFeedState::Waiting, "Waiting for a valid ROS snapshot with the configured camera identity.", stop);
         }
       } else if (error && error != std::errc::no_such_file_or_directory) {
-        setState(CameraFeedState::Waiting, "The configured ROS snapshot could not be read.");
+        setState(CameraFeedState::Waiting, "The configured ROS snapshot could not be read.", stop);
       } else if (error && lastWrite) {
         lastWrite.reset();
-        setState(CameraFeedState::Waiting, "Waiting for the ROS 2 adapter snapshot.");
+        setState(CameraFeedState::Waiting, "Waiting for the ROS 2 adapter snapshot.", stop);
       }
       if (observer_ && lastArrival && Clock::now() - *lastArrival >= config_.staleAfter) {
         observer_->onDiscontinuity(index_);
@@ -318,6 +336,9 @@ class Worker {
   std::condition_variable_any ready_;
   CameraFeedSnapshot snapshot_;
   std::uint64_t acknowledged_{};
+  bool enabled_{true};
+  std::uint64_t revision_{1};
+  std::stop_source operation_{std::nostopstate};
   std::jthread thread_;
 };
 
@@ -450,5 +471,7 @@ std::vector<CameraFeedSnapshot> LiveCameraFeeds::snapshots() const {
 }
 
 void LiveCameraFeeds::acknowledge(std::size_t feed, std::uint64_t serial) { impl_->workers.at(feed)->acknowledge(serial); }
+void LiveCameraFeeds::setEnabled(std::size_t feed, bool enabled) { impl_->workers.at(feed)->setEnabled(enabled); }
+void LiveCameraFeeds::reconnect(std::size_t feed) { impl_->workers.at(feed)->reconnect(); }
 
 } // namespace container::video

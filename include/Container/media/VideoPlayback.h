@@ -16,20 +16,23 @@ struct PlaybackSnapshot {
   std::optional<int64_t> requestedPts;
   uint64_t frameSerial{};
   std::string message;
+  double speed{1.0};
 };
 
 // A single worker owns the decoder and the media clock. Consumers receive the
 // latest immutable frame, with one additional frame held for timed playback.
 class VideoPlayback {
 public:
-  VideoPlayback();
+  explicit VideoPlayback(bool limitPreview = false);
   ~VideoPlayback();
   VideoPlayback(const VideoPlayback&) = delete;
   VideoPlayback& operator=(const VideoPlayback&) = delete;
 
   void open(std::filesystem::path path);
   void togglePlayback();
+  void stepBackward();
   void stepForward();
+  void setSpeed(double speed);
   void seek(int64_t pts);
   void close();
   [[nodiscard]] PlaybackSnapshot snapshot() const;

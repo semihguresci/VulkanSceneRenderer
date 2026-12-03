@@ -88,6 +88,8 @@ class LiveCameraFeeds {
 
   [[nodiscard]] std::vector<CameraFeedSnapshot> snapshots() const;
   void acknowledge(std::size_t feed, std::uint64_t serial);
+  void setEnabled(std::size_t feed, bool enabled);
+  void reconnect(std::size_t feed);
 
  private:
   struct Impl;

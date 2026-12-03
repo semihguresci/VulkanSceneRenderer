@@ -62,7 +62,7 @@ when updates stop and marks the feed as stale.
 
 ## Monitor independent live cameras
 
-Launch with `--live-cameras FILE` to open **Live cameras**. The panel works
+Launch with `--live-cameras FILE` to open **Camera player**. The panel works
 with an ordinary scene and accepts up to eight explicitly configured feeds.
 Each `robotId` and `cameraId` pair identifies a camera across reconnects and
 address changes. The configuration is a local launch input. The editor keeps
@@ -141,3 +141,44 @@ in a ROS environment on your workstation or simulator host and give both
 processes access to the snapshot file.
 
 Use these same configured feeds to [record and reopen a camera session](bim-twin-replay.md#record-a-camera-session).
+
+## Play live and recorded cameras together
+
+Open **View → Camera player** beside **Robot Sensors**. **Sources** adds
+configured live cameras, local MP4 or Matroska recordings, and camera session
+directories. Use **Columns** to change the grid and **Pin** to enlarge one
+tile. Each tile keeps its own playback and health. **Remove** releases its
+preview and stops its decoder or live connection. Add the source again to
+reopen it.
+
+Live tiles show frame age and connection status. **Hold** keeps one displayed
+frame while the camera keeps receiving. **Return to live** shows the newest
+frame. **Reconnect** starts a fresh connection. A stale tile keeps its last
+frame and age while the other tiles and the viewport continue.
+
+Recording tiles have play/pause, previous and next frame, playback speed, and
+exact seek. Enter signed nanoseconds. A local file uses its native media time
+base, shown in nanoseconds. An independent archive tile uses the continuous
+duration of its playable segments. **Follow session** uses the authored
+session clock and preserves gaps, late starts, and unsynchronized tracks.
+Use the shared **Session timeline** to scrub, play, or seek all following
+archive tiles. A linked live tile keeps presenting its newest frame and
+reports skew against the timeline when its robot/camera identity and ROS or
+RTCP acquisition clock match a declared archive mapping. With a session
+open, a live tile without a usable clock and a standalone video file show
+**Unsynchronized**. [Session indexes and clock mappings](bim-twin-replay.md#record-a-camera-session)
+
+Use Tab or Shift+Tab to reach playback controls and Enter to activate or
+submit. Both launch options can be used together. The same sources can also
+be added from the panel.
+
+```powershell
+& "$build/VulkanSceneRenderer.exe" --live-cameras cameras.json --camera-session out/site-session
+```
+
+Capture telemetry includes `cameraPlayer` with per-tile presentation counts,
+rate, frame time, skew and lateness. `gpuBytes` accounts for the Vulkan
+preview images and their staging buffers across in-flight slots.
+`retainedRgbaBytes` tracks displayed or held preview pixels. Decoder working
+memory is measured separately in the native regression. Previews fit within
+1280 × 720, with coded aspect and display rotation preserved.

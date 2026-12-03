@@ -180,6 +180,7 @@ struct AppConfig {
   std::optional<uint64_t> bimTwinStartNanoseconds;
   std::filesystem::path liveRobotSensorPath;
   std::shared_ptr<const container::video::CameraFeedConfiguration> liveCameras;
+  std::filesystem::path cameraSessionPath;
   bool gpuHardwareTelemetry{false};
   // Export the initialized scene (or final capture-sequence scene) on exit.
   std::string sceneExportPath{};

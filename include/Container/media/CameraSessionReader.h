@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 
@@ -23,6 +24,54 @@ struct CameraSessionSample {
   std::optional<VideoFrame> frame;
 };
 
+enum class CameraTimelineStatus { Empty, Unsynchronized, NotStarted, Available, Gap, Ended };
+enum class CameraSessionClockDomain { Unmapped, HostReceive, Ros, Rtcp };
+
+struct CameraSessionClockAnchor {
+  CameraSessionClockDomain domain{};
+  int64_t sourceAnchorNs{}, sessionAnchorNs{};
+};
+
+struct CameraSessionTrackInfo {
+  CameraSessionTrackId id;
+  std::size_t frameCount{};
+  bool hasClockMapping{};
+  std::optional<int64_t> firstSessionNs, endSessionNs;
+  std::optional<int64_t> mediaEndNs;
+  CameraSessionClockAnchor clock;
+};
+
+struct CameraSessionFrameRef {
+  std::size_t frameIndex{}; // Zero-based within the track, including unmapped frames.
+  uint32_t segmentOrdinal{};
+  uint64_t frameId{};
+  int64_t outputPts{}, outputDurationPts{};
+  TimeBase timeBase;
+  std::optional<int64_t> sessionNs, sessionEndNs;
+  // Independent playback clock, concatenated from segment output durations.
+  std::optional<int64_t> mediaNs, mediaEndNs;
+};
+
+struct CameraSessionTimelineSample {
+  CameraTimelineStatus status{CameraTimelineStatus::Empty};
+  std::optional<CameraSessionFrameRef> frame;
+};
+
+class CameraSessionReader;
+
+// Each worker has its own cursor. Access to the immutable catalog itself can
+// be shared by all tiles without sharing their decode state.
+class CameraSessionDecodeCursor {
+ public:
+  void reset() noexcept { *this = {}; }
+
+ private:
+  friend class CameraSessionReader;
+  const CameraSessionReader* reader_{};
+  std::size_t track_{}, segment_{}, frame_{};
+  std::unique_ptr<VideoDecoder> decoder_;
+};
+
 // Reads committed segments of a bounded local v1 archive. Opening and metadata
 // queries do not require a media decoder. No source file is modified.
 class CameraSessionReader {
@@ -33,6 +82,12 @@ public:
   CameraSessionReader& operator=(const CameraSessionReader&) = delete;
 
   [[nodiscard]] nlohmann::json describe() const;
+  [[nodiscard]] std::span<const CameraSessionTrackInfo> tracks() const noexcept;
+  [[nodiscard]] std::optional<CameraSessionFrameRef> frame(std::size_t trackIndex, std::size_t frameIndex) const;
+  [[nodiscard]] CameraSessionTimelineSample at(std::size_t trackIndex, int64_t sessionNanoseconds) const;
+  [[nodiscard]] CameraSessionTimelineSample atMedia(std::size_t trackIndex, int64_t mediaNanoseconds) const;
+  [[nodiscard]] VideoFrame decode(std::size_t trackIndex, std::size_t frameIndex,
+                                   CameraSessionDecodeCursor& cursor, std::stop_token stop = {}) const;
   // Session availability is half-open. A requested track is decoded only if
   // the indexed interval contains the requested time and the exact PTS exists.
   [[nodiscard]] CameraSessionSample sample(std::int64_t sessionNanoseconds,

@@ -9989,7 +9989,7 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
     ImGui::DockBuilderDockWindow(kAssistantSurfacesWindow, tools);
     ImGui::DockBuilderDockWindow(kVideoReviewWindow, tools);
     ImGui::DockBuilderDockWindow("Video export", tools);
-    ImGui::DockBuilderDockWindow("Live cameras", tools);
+    ImGui::DockBuilderDockWindow("Camera player", tools);
     ImGui::DockBuilderDockWindow(kBimEquipmentWindow, tools);
     ImGui::DockBuilderDockWindow(kPhotoRegistrationWindow, tools);
     ImGui::DockBuilderDockWindow("IFC Sources", tools);
@@ -10629,7 +10629,7 @@ void GuiManager::drawSceneControls(
         videoPlayer_.setVisible(!videoPlayer_.visible());
       if (ImGui::MenuItem("Video export", nullptr, videoExportVisible_))
         setVideoExportVisible(!videoExportVisible_);
-      if (ImGui::MenuItem("Live cameras", nullptr, liveCamerasVisible_))
+      if (ImGui::MenuItem("Camera player", nullptr, liveCamerasVisible_))
         setLiveCamerasVisible(!liveCamerasVisible_);
       if (ImGui::MenuItem(kBimEquipmentWindow, nullptr, bimEquipmentVisible_))
         setBimEquipmentVisible(!bimEquipmentVisible_);

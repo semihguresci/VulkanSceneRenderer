@@ -86,6 +86,11 @@ with `kind` set to `twinRecording` or `telemetry`, a local `path`, and the same
 clock anchor format. On a sample, the session reports the linked source time
 so the calling tool can pass it to the existing robot or telemetry replayer.
 
+Open an archive in **View → Camera player** with **Open session**, or launch
+the editor with `--camera-session DIRECTORY`. **Follow session** uses the
+indexed clock for mapped archive tracks. Unmapped footage plays on its own
+media timeline. [Camera player controls](bim-live-robot-sensors.md#play-live-and-recorded-cameras-together)
+
 ## Record and replay a doorway run
 
 Run these commands from the repository root in Developer PowerShell. The

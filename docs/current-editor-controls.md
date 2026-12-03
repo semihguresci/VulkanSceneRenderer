@@ -25,10 +25,14 @@ The editor uses the same **File**, **Edit**, **View**, and **Render** menus and
 command bar when robot sensors are active. **Inspector** on the command bar
 shows or hides **Scene Controls**. Drag panel tabs to dock or float Scene
 Controls, Folder Assets, Dataset Recipe, Capture Jobs, Dataset Review,
-Assistant Surfaces, Renderer Diagnostics, Robot Sensors, BIM Equipment, and BIM
+Assistant Surfaces, Renderer Diagnostics, Robot Sensors, Camera player, BIM Equipment, and BIM
 Twin Replay.
 Dear ImGui restores the saved arrangement when you reopen the app. Choose
 **View → Reset workspace layout** to rebuild the default docks. [Live robot sensors](bim-live-robot-sensors.md)
+
+Open **View → Camera player** to display live cameras and recorded tracks
+together. Adjust **Columns**, pin a tile, or use the shared session timeline
+for archives with a clock mapping. [Camera player controls](bim-live-robot-sensors.md#play-live-and-recorded-cameras-together)
 
 The **Scene Controls** panel has its own navigation shortcuts.
 
