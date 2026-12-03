@@ -190,16 +190,16 @@ def build_probe(build, work):
 
 
 class CaptureEditor(RecipeEditor):
-    def focus(self, label, panel=None):
+    def focus(self, label, panel=None, reverse=False):
         state = self.keyboard('wait', frames=3)
         for _ in range(60):
             if state.get('focusedWidget') == label and (not panel or state.get('navWindow') == panel):
                 return state
-            state = self.keys('Tab')
+            state = self.keys('Shift', 'Tab') if reverse else self.keys('Tab')
         raise AssertionError(f'Native keyboard focus never reached {label!r}: {state}')
 
-    def enter(self, label, value, panel=None, commit='Tab'):
-        self.focus(label, panel)
+    def enter(self, label, value, panel=None, commit='Tab', reverse=False):
+        self.focus(label, panel, reverse)
         state = self.keyboard('wait', frames=2)
         if not state['wantTextInput'] and state['activeId'] != state['navId']:
             self.keys('Enter')
@@ -393,9 +393,15 @@ def verify_long_recording(editor, work, source):
     editor.state('long standalone recording opened', lambda state:
                  not state['fromBatch'] and state['frameCount'] == count and state['texture'])
     editor.press('Frame list', REVIEW)
-    list_rows = editor.keyboard('wait', frames=4)['frameListRows']
+    open_list = editor.keyboard('wait', frames=4)
+    if not open_list.get('frameListRows'):
+        position = [round(value) for value in open_list['nativeWidgets']['Frame list']]
+        editor.keyboard('wheel', position=position, delta=-4)
+    list_rows = editor.wait('visible subset of recorded frames',
+                            lambda: editor.keyboard('wait', frames=3).get('frameListRows'), timeout=10)
     assert 0 < list_rows <= 12, list_rows
-    editor.enter('Frame', count, REVIEW, commit='Enter')
+    editor.keyboard('panel-focus', panel=REVIEW)
+    editor.enter('Frame', count, REVIEW, commit='Enter', reverse=True)
     editor.state('jump to last recorded frame', lambda state:
                  state['selected'] == count - 1 and state['sample'] == f'frame-{count - 1:08d}' and state['texture'])
     return {'frameCount': count, 'rowsSubmitted': list_rows}
