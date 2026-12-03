@@ -59,9 +59,18 @@ camera pose and Brown–Conrady calibration. The probe submits registration
 actions and calls the renderer's native viewport pick handler at the fixture
 coordinates. It checks an outlier and two withheld points, returns to the
 original editor camera, and compares projections after moving and reopening
-the saved files.
+the saved files. The replay also checks the wipe after recreating renderer
+resources from 1× to 4× MSAA on a supported device.
 
 ```powershell
 python tests/validation/bim_photo_registration_windows_runtime_regression.py `
   --build-dir build/release --output-dir build/photo-registration-replay
 ```
+
+On the RTX 2080 SUPER replay, the six inliers recovered the synthetic
+camera with 8.09 × 10⁻⁷ m translation error and 1.21 × 10⁻⁶° rotation error.
+The two withheld points had 1.26 × 10⁻⁵ pixels RMS reprojection error. These
+figures describe the generated scene with exact input calibration and
+landmark locations. Switching the live comparison from 1× to 4× MSAA
+preserved the pose and matched all three sampled photo colors. The receipt
+stores both screenshots and the session's measured errors.
