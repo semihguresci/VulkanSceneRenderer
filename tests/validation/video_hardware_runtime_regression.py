@@ -315,6 +315,8 @@ class HardwarePlayer(Workspace):
         self.set_sources(True)
 
     def record(self, target, backend, *, fallback=False):
+        # Sources starts collapsed once the first tile is present.
+        self.set_sources(True)
         start = time.monotonic()
         self.enter("##CameraRecordingPath", target)
         snapshot = self.wait(f"first decoded {target.name} frame", lambda doc: video_ready(file_tile(doc, target.name)))
