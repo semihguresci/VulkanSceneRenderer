@@ -114,6 +114,27 @@ FRAME_OBSERVATION = r"""
 """
 
 
+def camera_controls_probe_source(references):
+    source = REPO / "src/utility/CameraWorkspaceControls.cpp"
+    panel = source.read_text(encoding="utf-8")
+    controls = ("Button", "BeginCombo", "Combo", "Selectable", "Checkbox", "InputTextWithHint", "CollapsingHeader")
+    wrappers = [references, "#include <imgui_stdlib.h>", "#include <utility>", "namespace camera_workspace_test {"]
+    for name in controls:
+        wrappers += [
+            f"template<class... Arguments> bool {name}(const char* label, Arguments&&... args) {{",
+            f"  return observe(label, ImGui::{name}(label, std::forward<Arguments>(args)...));",
+            "}",
+        ]
+        panel = panel.replace(f"ImGui::{name}(", f"camera_workspace_test::{name}(")
+    panel = "\n".join([*wrappers, "}", panel])
+    panel = replace_once(panel, "void CameraWorkspaceControls::drawTile(const CameraWorkspaceTileView& tile) {",
+                        "void CameraWorkspaceControls::drawTile(const CameraWorkspaceTileView& tile) {\n"
+                        "  camera_workspace_test::TileScope testTile{tile.id};")
+    panel = replace_once(panel, "      rotate(width / 2, height / 2), rotate(-width / 2, height / 2));",
+                        "      rotate(width / 2, height / 2), rotate(-width / 2, height / 2));\n" + FRAME_OBSERVATION)
+    return source, panel, "src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/CameraWorkspaceControls.cpp.obj"
+
+
 def build_probe(build, work):
     ninja = release_ninja(build)
     cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
@@ -169,27 +190,10 @@ def build_probe(build, work):
     gui = replace_once(gui, "  ImGui::NewFrame();",
                        "  keyboard_review_test::ApplyReplayMousePosition();\n  ImGui::NewFrame();")
 
-    panel_path = REPO / "src/utility/CameraWorkspaceControls.cpp"
-    panel = panel_path.read_text(encoding="utf-8")
-    controls = ("Button", "BeginCombo", "Combo", "Selectable", "Checkbox", "InputTextWithHint", "CollapsingHeader")
-    wrappers = [references, "#include <imgui_stdlib.h>", "#include <utility>", "namespace camera_workspace_test {"]
-    for name in controls:
-        wrappers += [
-            f"template<class... Arguments> bool {name}(const char* label, Arguments&&... args) {{",
-            f"  return observe(label, ImGui::{name}(label, std::forward<Arguments>(args)...));",
-            "}",
-        ]
-        panel = panel.replace(f"ImGui::{name}(", f"camera_workspace_test::{name}(")
-    panel = "\n".join([*wrappers, "}", panel])
-    panel = replace_once(panel, "void CameraWorkspaceControls::drawTile(const CameraWorkspaceTileView& tile) {",
-                        "void CameraWorkspaceControls::drawTile(const CameraWorkspaceTileView& tile) {\n"
-                        "  camera_workspace_test::TileScope testTile{tile.id};")
-    panel = replace_once(panel, "      rotate(width / 2, height / 2), rotate(-width / 2, height / 2));",
-                        "      rotate(width / 2, height / 2), rotate(-width / 2, height / 2));\n" + FRAME_OBSERVATION)
     sources = (
         (app_path, app, "src/CMakeFiles/VulkanSceneRenderer_Core.dir/app/Application.cpp.obj"),
         (gui_path, gui, "src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/GuiManager.cpp.obj"),
-        (panel_path, panel, "src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/CameraWorkspaceControls.cpp.obj"),
+        camera_controls_probe_source(references),
     )
     with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = [
