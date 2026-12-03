@@ -25,6 +25,8 @@ namespace {
 using Action = ReviewSceneObjectAction;
 using Asset = util::ReviewSceneAsset;
 using AssetKind = util::ReviewSceneAssetKind;
+using AttachmentState = ReviewSceneAttachmentState;
+using CandidateState = ReviewSceneAssetCandidateState;
 using Node = util::ReviewSceneNode;
 using Kind = util::ReviewSceneNodeKind;
 
@@ -73,6 +75,27 @@ std::string objectLabel(const Node& node) {
 std::string assetLabel(const Asset& asset) {
   if (asset.path.empty()) return asset.id;
   return util::pathToUtf8(asset.path.filename()) + " (" + asset.id + ")";
+}
+
+const char* attachmentStatus(AttachmentState state) {
+  switch (state) {
+    case AttachmentState::Free: return "Free placement";
+    case AttachmentState::Resolved: return "Resolved";
+    case AttachmentState::Unresolved: return "Unresolved";
+    case AttachmentState::Stale: return "Stale revision";
+  }
+  return "";
+}
+
+const char* candidateStatus(CandidateState state) {
+  switch (state) {
+    case CandidateState::None: return "";
+    case CandidateState::Inspecting: return "Inspecting replacement";
+    case CandidateState::Matching: return "Matching content";
+    case CandidateState::Changed: return "Different revision";
+    case CandidateState::Unavailable: return "Replacement unavailable";
+  }
+  return "";
 }
 
 bool assetPicker(const char* label, Kind kind, const std::vector<Asset>& assets,
@@ -124,7 +147,8 @@ std::filesystem::path sourcePath(std::string_view path, Kind kind) {
 
 void parentPicker(Node& draft, const std::vector<Node>& nodes) {
   const auto current = draft.parent ? std::ranges::find(nodes, *draft.parent, &Node::id) : nodes.end();
-  const auto preview = current == nodes.end() ? std::string("Project root") : objectLabel(*current);
+  const auto preview = draft.attachment ? std::string("Attached occurrence") :
+      (current == nodes.end() ? std::string("Project root") : objectLabel(*current));
   text("Parent");
   ImGui::SetNextItemWidth(-FLT_MIN);
   if (!ImGui::BeginCombo("##AuthoredParent", preview.c_str())) return;
@@ -218,6 +242,11 @@ void ReviewSceneObjectControls::select(std::optional<std::uint64_t> id) {
   if (selected_ == id) return;
   selected_ = id;
   committed_.reset();
+  relinkAsset_.clear();
+  relinkPath_.clear();
+  inspectedRelinkPath_.clear();
+  relinkPathError_.clear();
+  priorRelinkToken_ = 0;
 }
 
 void ReviewSceneObjectControls::drawCreateMenu() {
@@ -373,12 +402,125 @@ void ReviewSceneObjectControls::drawVertices() {
   ImGui::EndDisabled();
 }
 
-void ReviewSceneObjectControls::drawInspector(const util::ReviewSceneObjects& objects) {
+void ReviewSceneObjectControls::drawAttachment(const Node& node, const ReviewSceneObjectContext* context, bool dirty) {
+  if (!ImGui::CollapsingHeader("Occurrence attachment", ImGuiTreeNodeFlags_DefaultOpen)) return;
+  const bool attached = node.attachment.has_value();
+  const auto status = context && context->attachment != AttachmentState::Free ? context->attachment :
+      AttachmentState::Unresolved;
+  text(attachmentStatus(attached ? status : AttachmentState::Free));
+  if (attached) {
+    const auto& binding = *node.attachment;
+    if (binding.instance) ImGui::Text("Source instance %llu", static_cast<unsigned long long>(*binding.instance));
+    if (!binding.sourceKey.empty()) ImGui::TextWrapped("Source %s", binding.sourceKey.c_str());
+    ImGui::TextWrapped("Occurrence %s", binding.occurrence.c_str());
+    if (ImGui::TreeNode("Recorded revision")) {
+      ImGui::TextWrapped("SHA-256 %s", binding.revision.digest.c_str());
+      ImGui::TreePop();
+    }
+  }
+  if (context && !context->attachmentDetail.empty())
+    ImGui::TextWrapped("%s", context->attachmentDetail.c_str());
+  if (context && !context->selectionLabel.empty())
+    ImGui::TextWrapped("Viewport selection %s", context->selectionLabel.c_str());
+  else
+    ImGui::TextDisabled("Select a mesh or BIM occurrence in the viewport.");
+  if (dirty) ImGui::TextDisabled("Apply or reset object edits to change the attachment.");
+
+  ImGui::BeginDisabled(dirty || !context || !context->canAttach);
+  if (attached) {
+    if (ImGui::Button("Rebind to selected occurrence"))
+      requests_.push_back({.action = Action::RebindToOccurrence, .node = node});
+  } else if (ImGui::Button("Attach to selected occurrence")) {
+    requests_.push_back({.action = Action::AttachToOccurrence, .node = node});
+  }
+  ImGui::EndDisabled();
+  if (attached) {
+    ImGui::BeginDisabled(dirty);
+    if (ImGui::Button("Detach from occurrence"))
+      requests_.push_back({.action = Action::DetachFromOccurrence, .node = node});
+    ImGui::EndDisabled();
+  }
+}
+
+void ReviewSceneObjectControls::drawAssetRelink(const Node& node, const Asset& asset,
+                                                const ReviewSceneObjectContext* context, bool dirty) {
+  if (!ImGui::CollapsingHeader("Relink shared asset", ImGuiTreeNodeFlags_DefaultOpen)) return;
+  if (relinkAsset_ != asset.id) {
+    relinkAsset_ = asset.id;
+    relinkPath_.clear();
+    inspectedRelinkPath_.clear();
+    relinkPathError_.clear();
+    priorRelinkToken_ = 0;
+  }
+  const auto currentPath = util::pathToUtf8(asset.path);
+  ImGui::TextWrapped("Current file %s", currentPath.c_str());
+  if (context && !context->assetDetail.empty()) ImGui::TextWrapped("%s", context->assetDetail.c_str());
+  ImGui::TextDisabled("Relinking updates every object that uses this asset.");
+  if (dirty) ImGui::TextDisabled("Apply or reset object edits to relink the committed asset.");
+
+  const ReviewSceneAssetCandidate* candidate = context ? &context->candidate : nullptr;
+  const bool inspecting = candidate && candidate->state == CandidateState::Inspecting;
+  ImGui::BeginDisabled(dirty || inspecting);
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  const bool enter = ImGui::InputTextWithHint("##AuthoredRelinkPath", "Replacement file path", &relinkPath_,
+                                              ImGuiInputTextFlags_EnterReturnsTrue);
+  try {
+    if (ImGui::Button("Browse replacement…")) {
+      auto* owner = static_cast<GLFWwindow*>(ImGui::GetMainViewport()->PlatformHandle);
+      const auto path = asset.kind == AssetKind::Image ? PickNativeSitePhotoPath(owner) :
+          PickNativeModelPath(owner, NativeModelPickerMode::OpenModel);
+      if (path) {
+        relinkPath_ = util::pathToUtf8(*path);
+        relinkPathError_.clear();
+      }
+    }
+    ImGui::BeginDisabled(relinkPath_.empty());
+    const bool inspect = ImGui::Button("Inspect replacement");
+    ImGui::EndDisabled();
+    if (!dirty && !inspecting && !relinkPath_.empty() && (inspect || enter)) {
+      const auto path = util::pathFromUtf8(relinkPath_);
+      requests_.push_back({.action = Action::InspectAssetReplacement, .node = node, .assetPath = path});
+      inspectedRelinkPath_ = relinkPath_;
+      relinkPathError_.clear();
+      priorRelinkToken_ = candidate ? candidate->token : 0;
+      candidate = nullptr;
+    }
+  } catch (const std::exception& error) {
+    relinkPathError_ = error.what();
+  }
+  ImGui::EndDisabled();
+  if (!relinkPathError_.empty()) ImGui::TextWrapped("%s", relinkPathError_.c_str());
+  if (!candidate || candidate->state == CandidateState::None || inspectedRelinkPath_.empty() ||
+      relinkPath_ != inspectedRelinkPath_) return;
+
+  if (candidate->token && candidate->token == priorRelinkToken_) return;
+  text(candidateStatus(candidate->state));
+  if (!candidate->detail.empty()) ImGui::TextWrapped("%s", candidate->detail.c_str());
+  if (candidate->state != CandidateState::Matching && candidate->state != CandidateState::Changed) return;
+  const bool matching = candidate->state == CandidateState::Matching;
+  if (!matching) ImGui::TextWrapped("Attachments to this asset may need rebinding.");
+  ImGui::BeginDisabled(dirty || candidate->token == 0);
+  if (ImGui::Button(matching ? "Relink matching asset" : "Use as new revision")) {
+    const auto action = matching ? Action::RelinkMatchingAsset : Action::UseAssetRevision;
+    requests_.push_back({.action = action, .node = node, .candidateToken = candidate->token});
+    inspectedRelinkPath_.clear();
+  }
+  ImGui::EndDisabled();
+}
+
+void ReviewSceneObjectControls::drawInspector(const util::ReviewSceneObjects& objects,
+                                              const ReviewSceneObjectContext& context) {
   if (!selected_) return;
   const auto node = std::ranges::find(objects.nodes, *selected_, &Node::id);
   if (node == objects.nodes.end()) {
     select(std::nullopt);
     return;
+  }
+  // The runtime refreshes the world fallback when a resolved occurrence moves.
+  // This keeps an in-progress local edit and carries the latest fallback on commit.
+  if (committed_ && committed_->attachment && node->attachment) {
+    committed_->attachment->fallbackWorld = node->attachment->fallbackWorld;
+    if (draft_.attachment) draft_.attachment->fallbackWorld = node->attachment->fallbackWorld;
   }
   if (committed_ != *node) resetDraft(*node);
   const auto id = std::to_string(node->id);
@@ -389,7 +531,9 @@ void ReviewSceneObjectControls::drawInspector(const util::ReviewSceneObjects& ob
   ImGui::SetNextItemWidth(-FLT_MIN);
   ImGui::InputText("##AuthoredName", &draft_.name);
   ImGui::Checkbox("Visible", &draft_.visible);
+  ImGui::BeginDisabled(node->attachment.has_value());
   parentPicker(draft_, objects.nodes);
+  ImGui::EndDisabled();
   if (needsAsset(draft_.kind)) {
     assetPicker("Asset", draft_.kind, objects.assets, draft_.asset, false);
     if (draft_.kind == Kind::Image && draft_.asset) {
@@ -400,7 +544,7 @@ void ReviewSceneObjectControls::drawInspector(const util::ReviewSceneObjects& ob
   }
 
   if (ImGui::CollapsingHeader("Placement", ImGuiTreeNodeFlags_DefaultOpen)) {
-    text("Local position (renderer units)");
+    text(node->attachment ? "Occurrence-local position (renderer units)" : "Local position (renderer units)");
     xyzInputs("AuthoredPosition", draft_.localTransform.data() + 12);
     if (ImGui::TreeNode("Rotate or scale")) {
       text("Local rotation adjustment (degrees)");
@@ -448,11 +592,21 @@ void ReviewSceneObjectControls::drawInspector(const util::ReviewSceneObjects& ob
   ImGui::SameLine();
   if (ImGui::Button("Delete object")) requests_.push_back({.action = Action::Delete, .node = *node});
   ImGui::EndDisabled();
+  const auto* currentContext = context.nodeId == node->id ? &context : nullptr;
+  if (node->kind != Kind::Model) {
+    ImGui::TextWrapped("Review overlay • visible in editor captures that include UI.");
+    ImGui::TextWrapped("Calibrated datasets capture scene geometry and exclude review overlay pixels and labels.");
+    drawAttachment(*node, currentContext, dirty);
+  }
+  if (node->asset) {
+    const auto asset = std::ranges::find(objects.assets, *node->asset, &Asset::id);
+    if (asset != objects.assets.end()) drawAssetRelink(*node, *asset, currentContext, dirty);
+  }
   ImGui::PopID();
 }
 
 void ReviewSceneObjectControls::draw(const util::ReviewSceneObjects& objects, std::string_view status,
-                                     bool canUndo, bool canRedo) {
+                                     bool canUndo, bool canRedo, const ReviewSceneObjectContext& context) {
   if (!open_) return;
   if (const auto* settings = ImGui::FindWindowSettingsByID(ImHashStr("Scene Controls"));
       settings && settings->DockId && ImGui::DockBuilderGetNode(settings->DockId))
@@ -471,7 +625,7 @@ void ReviewSceneObjectControls::draw(const util::ReviewSceneObjects& objects, st
     if (!status.empty()) ImGui::TextWrapped("%.*s", static_cast<int>(status.size()), status.data());
     drawAssetCreation(objects);
     drawObjectList(objects);
-    drawInspector(objects);
+    drawInspector(objects, context);
   }
   ImGui::End();
 }

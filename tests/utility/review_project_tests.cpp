@@ -272,7 +272,7 @@ TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   auto future = bytes;
   const auto version = future.find("\"version\": 3");
   ASSERT_NE(version, std::string::npos);
-  future.replace(version + std::string_view("\"version\": ").size(), 1, "11");
+  future.replace(version + std::string_view("\"version\": ").size(), 1, "12");
   writeFileAtomically(manifest, future);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
 }
@@ -317,6 +317,7 @@ TEST_F(ReviewProjectTest, AuthoredManifestVersionIsOnlyUsedForNonemptyContent) {
   const auto authored = ReadText(manifest);
   EXPECT_NE(authored.find("\"version\": 10"), std::string::npos);
   EXPECT_EQ(authored.find("\"constructionSchedule\""), std::string::npos);
+  EXPECT_EQ(authored.find("\"attachment\""), std::string::npos);
 
   auto older = authored;
   const auto version = older.find("\"version\": 10");
@@ -331,6 +332,144 @@ TEST_F(ReviewProjectTest, AuthoredManifestVersionIsOnlyUsedForNonemptyContent) {
   EXPECT_NE(bare.find("\"version\": 3"), std::string::npos);
   EXPECT_EQ(bare.find("\"sceneObjects\""), std::string::npos);
   EXPECT_EQ(LoadReviewProject(manifest).sceneObjects, ReviewSceneObjects{});
+}
+
+TEST_F(ReviewProjectTest, AttachmentsPreserveSourceIdentityAndPoseAcrossRelocation) {
+  auto project = Project();
+  auto &objects = project.sceneObjects;
+  objects = SceneObjects();
+  auto &note = objects.nodes.back();
+  note.parent.reset();
+  note.localTransform[12] = 0.125;
+  note.attachment = ReviewSceneAttachment{
+      .instance = 222, .sourceKey = "plant", .revision = ReviewSceneAssetRevision(objects.assets.front()),
+      .occurrence = "scene:2/Occurrence[17] — Étage#Case",
+      .fallbackWorld = {-1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 10.25, 2, -3, 1},
+  };
+  auto &image = objects.nodes[6];
+  image.parent.reset();
+  image.attachment = ReviewSceneAttachment{
+      .sourceKey = "bim", .revision = ReviewProjectSourceRevision(project.sources[1]), .occurrence = "IFC:2kRT/#42",
+  };
+  SaveReviewProject(manifest, project);
+  const auto bytes = ReadText(manifest);
+  EXPECT_NE(bytes.find("\"version\": 11"), std::string::npos);
+  EXPECT_NE(bytes.find(note.attachment->occurrence), std::string::npos);
+  EXPECT_EQ(LoadReviewProject(manifest).sceneObjects, objects);
+  const auto changedPose = FingerprintReviewProject(project);
+  note.attachment->fallbackWorld[12] += 1;
+  EXPECT_NE(FingerprintReviewProject(project), changedPose);
+  note.attachment->fallbackWorld[12] -= 1;
+
+  auto incompatible = bytes;
+  const auto version = incompatible.find("\"version\": 11");
+  ASSERT_NE(version, std::string::npos);
+  incompatible.replace(version + std::string_view("\"version\": ").size(), 2, "10");
+  writeFileAtomically(manifest, incompatible);
+  EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+  SaveReviewProject(manifest, project);
+
+  const auto moved = fixture / "moved";
+  fs::rename(folder, moved);
+  const auto movedManifest = moved / manifest.filename();
+  const auto reopened = LoadReviewProject(movedManifest);
+  for (auto &asset : objects.assets) asset.path = moved / asset.path.lexically_relative(folder);
+  EXPECT_EQ(reopened.sceneObjects, objects);
+  EXPECT_EQ(ReviewSceneAssetRevision(reopened.sceneObjects.assets.front()), note.attachment->revision);
+  EXPECT_EQ(ReviewProjectSourceRevision(reopened.sources[1]), image.attachment->revision);
+  SaveReviewProject(movedManifest, reopened);
+  EXPECT_EQ(ReadText(movedManifest), bytes);
+}
+
+TEST_F(ReviewProjectTest, AttachmentsRemainLoadableAfterRecordedTargetsChangeOrDisappear) {
+  auto project = Project();
+  auto &objects = project.sceneObjects;
+  objects = SceneObjects();
+  auto &note = objects.nodes.back();
+  note.parent.reset();
+  note.attachment = ReviewSceneAttachment{
+      .instance = 222, .sourceKey = "plant", .revision = ReviewSceneAssetRevision(objects.assets.front()),
+      .occurrence = "mesh/2[9]",
+  };
+  auto &sign = objects.nodes[5];
+  sign.parent.reset();
+  sign.attachment = ReviewSceneAttachment{
+      .sourceKey = "bim", .revision = ReviewProjectSourceRevision(project.sources[1]), .occurrence = "#42",
+  };
+  const auto originalNote = note;
+  const auto originalSign = sign;
+
+  objects.assets.front().fingerprint = FingerprintFileContent(texture);
+  EXPECT_NE(ReviewSceneAssetRevision(objects.assets.front()), note.attachment->revision);
+  SaveReviewProject(manifest, project);
+  EXPECT_EQ(LoadReviewProject(manifest).sceneObjects.nodes.back(), originalNote);
+
+  objects.nodes[3].parent.reset();
+  objects.nodes.erase(objects.nodes.begin() + 1);
+  project.selection.reset();
+  project.sources.pop_back();
+  SaveReviewProject(manifest, project);
+  const auto reopened = LoadReviewProject(manifest);
+  EXPECT_EQ(reopened.sceneObjects, objects);
+  EXPECT_EQ(reopened.sceneObjects.nodes.back(), originalNote);
+  EXPECT_EQ(reopened.sceneObjects.nodes[4], originalSign);
+}
+
+TEST_F(ReviewProjectTest, RejectsInvalidAttachmentsAndCyclesWithoutReplacingTheProject) {
+  auto project = Project();
+  auto &objects = project.sceneObjects;
+  objects = SceneObjects();
+  objects.nodes.back().parent.reset();
+  objects.nodes.back().attachment = ReviewSceneAttachment{
+      .instance = 222, .sourceKey = "plant", .revision = ReviewSceneAssetRevision(objects.assets.front()),
+      .occurrence = "mesh/2[9]",
+  };
+  SaveReviewProject(manifest, project);
+  const auto previous = ReadText(manifest);
+  const auto reject = [&](auto edit) {
+    auto invalid = project;
+    edit(invalid.sceneObjects, *invalid.sceneObjects.nodes.back().attachment);
+    EXPECT_THROW(ValidateReviewSceneObjects(invalid.sceneObjects), std::invalid_argument);
+    EXPECT_THROW(SaveReviewProject(manifest, invalid), std::invalid_argument);
+    EXPECT_EQ(ReadText(manifest), previous);
+  };
+  reject([](auto &scene, auto &) { scene.nodes.back().parent = 777; });
+  reject([](auto &scene, auto &attachment) { scene.nodes.front().attachment = attachment; });
+  reject([](auto &scene, auto &) { scene.nodes[1].parent = scene.nodes.back().id; });
+  reject([](auto &, auto &attachment) { attachment.instance = 0; });
+  reject([](auto &, auto &attachment) { attachment.instance = 444; });
+  reject([](auto &, auto &attachment) { attachment.sourceKey.clear(); });
+  reject([](auto &, auto &attachment) { attachment.occurrence.push_back('\n'); });
+  reject([](auto &, auto &attachment) { attachment.occurrence.assign(kMaxReviewSceneOccurrenceBytes + 1, 'a'); });
+  reject([](auto &, auto &attachment) { attachment.revision.digest[0] = 'q'; });
+  reject([](auto &, auto &attachment) { attachment.fallbackWorld[3] = 1; });
+  reject([](auto &, auto &attachment) { attachment.fallbackWorld[5] = 0; });
+}
+
+TEST_F(ReviewProjectTest, AuthoredAssetRevisionUsesContentDependenciesAndImportSettings) {
+  auto asset = SceneObjects().assets.front();
+  asset.dependencies.push_back({"plant.png", FingerprintFileContent(texture)});
+  const auto revision = ReviewSceneAssetRevision(asset);
+  asset.id = "new-key";
+  asset.path = fixture / "relinked" / "renamed.gltf";
+  std::swap(asset.dependencies[0], asset.dependencies[1]);
+  EXPECT_EQ(ReviewSceneAssetRevision(asset), revision);
+
+  auto changed = asset;
+  changed.fingerprint = FingerprintFileContent(bim);
+  EXPECT_NE(ReviewSceneAssetRevision(changed), revision);
+  changed = asset;
+  changed.dependencies.front().fingerprint = FingerprintFileContent(bim);
+  EXPECT_NE(ReviewSceneAssetRevision(changed), revision);
+  changed = asset;
+  changed.dependencies.front().path = "different/plant.png";
+  EXPECT_NE(ReviewSceneAssetRevision(changed), revision);
+  changed = asset;
+  changed.metresPerSourceUnit = .001;
+  EXPECT_NE(ReviewSceneAssetRevision(changed), revision);
+  changed = asset;
+  changed.gltfScene = 3;
+  EXPECT_NE(ReviewSceneAssetRevision(changed), revision);
 }
 
 TEST_F(ReviewProjectTest, InvalidAuthoredContentCannotReplaceASavedProject) {

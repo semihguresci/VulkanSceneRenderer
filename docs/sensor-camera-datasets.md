@@ -16,6 +16,19 @@ current build:
 cmake --build out/build/windows-release --config Release --target VulkanSceneRenderer
 ```
 
+## Review overlays and dataset geometry
+
+Authored review points, polylines, signs, images, and notes are editor overlays,
+whether freely placed or attached to a model occurrence. They can appear in
+editor screenshots that include UI when editor overlays are enabled. Calibrated
+camera datasets exclude these overlays from RGB, depth, and semantic channels.
+
+The calibrated camera CLI takes one native BIM or glTF/GLB model file. Its
+visible surfaces contribute colour and depth according to the capture rules.
+Semantic labels come from the BIM source mapping or the explicit glTF label
+sidecar. Placements and bindings saved only in a review project stay in the
+editor.
+
 ## Capture one static view
 
 Save this as `camera-static.json`:

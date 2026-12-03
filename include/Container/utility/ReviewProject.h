@@ -223,6 +223,17 @@ struct ReviewSceneAsset {
 
 enum class ReviewSceneNodeKind { Model, Point, Polyline, Sign, Image, Note };
 
+struct ReviewSceneAttachment {
+  // Authored model instance and its asset ID, or a legacy model source key
+  // when instance is absent. The occurrence is scoped to the saved revision.
+  std::optional<uint64_t> instance;
+  std::string sourceKey;
+  ContentFingerprint revision;
+  std::string occurrence;
+  std::array<double, 16> fallbackWorld{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  bool operator==(const ReviewSceneAttachment &) const = default;
+};
+
 struct ReviewSceneNode {
   uint64_t id{};
   std::string name;
@@ -230,11 +241,13 @@ struct ReviewSceneNode {
   bool visible{true};
   std::optional<uint64_t> parent;
   std::optional<std::string> asset;
-  // Column-major parent-from-node affine matrix in renderer coordinates.
+  // Column-major affine matrix from node-local coordinates into its parent,
+  // attached occurrence, or world when neither reference is assigned.
   std::array<double, 16> localTransform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
   std::vector<std::array<double, 3>> vertices; // Node-local points.
   std::string text;
   std::array<double, 2> dimensions{1, 1}; // Full local width and height of a sign or image.
+  std::optional<ReviewSceneAttachment> attachment;
   bool operator==(const ReviewSceneNode &) const = default;
 };
 
@@ -249,6 +262,7 @@ inline constexpr size_t kMaxReviewSceneNodes = 8192;
 inline constexpr size_t kMaxReviewSceneVerticesPerNode = 4096;
 inline constexpr size_t kMaxReviewSceneVertices = 65536;
 inline constexpr size_t kMaxReviewSceneTextBytes = 16384;
+inline constexpr size_t kMaxReviewSceneOccurrenceBytes = 4096;
 
 // Validate an authored snapshot before replacing the current project objects.
 void ValidateReviewSceneObjects(const ReviewSceneObjects &objects);
@@ -281,6 +295,9 @@ struct ReviewProjectSourceInspection {
 
 // Includes recorded dependencies in the selection revision, irrespective of their list order.
 [[nodiscard]] ContentFingerprint ReviewProjectSourceRevision(const ReviewProjectSource &source);
+
+// The asset file path and ID do not affect its content and import revision.
+[[nodiscard]] ContentFingerprint ReviewSceneAssetRevision(const ReviewSceneAsset &asset);
 
 // Probe the stored source or a proposed replacement without changing the project.
 // The main file fingerprint is returned even when a recorded dependency fails verification.

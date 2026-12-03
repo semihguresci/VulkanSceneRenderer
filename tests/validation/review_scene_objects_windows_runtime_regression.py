@@ -305,7 +305,7 @@ def overlay_probe_source(references):
     return source, code, "src/CMakeFiles/VulkanSceneRenderer_renderer.dir/renderer/core/RendererFrontendReviewSceneObjects.cpp.obj"
 
 
-def build_probe(build, work):
+def build_probe(build, work, *, keyboard_probe=None, gui_probe=None):
     ninja = release_ninja(build)
     cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
     imgui_config = re.search(r"^imgui_DIR:[^=]+=(.+)$", cache, re.M)
@@ -331,6 +331,8 @@ def build_probe(build, work):
                          "    if ((scan & 0xff00u) || dedicatedNavigation) parameters |= 1u << 24u;")
     probe = replace_once(probe, '      result["frame"] = context->FrameCount;',
                          PANEL_OBSERVATION + '      result["frame"] = context->FrameCount;')
+    if keyboard_probe:
+        probe = keyboard_probe(probe)
     probe_header.write_text(docking_headers(probe), encoding="utf-8")
 
     app_path = REPO / "src/app/Application.cpp"
@@ -360,6 +362,8 @@ def build_probe(build, work):
         ("ImGui::Button(submitLabel)", "Submit project path"),
     ]:
         gui = replace_once(gui, expr, f'keyboard_review_test::ObserveNativeWidget("{label}", {expr})')
+    if gui_probe:
+        gui = gui_probe(gui)
 
     controls_path = REPO / "src/utility/ReviewSceneObjectControls.cpp"
     controls = controls_path.read_text(encoding="utf-8")
