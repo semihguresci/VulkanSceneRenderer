@@ -59,3 +59,81 @@ the camera calibration limits.
 **Resume live** jumps to the latest sample. **Scene overlay** hides or restores
 the robot pose and camera volume. The panel keeps the last complete sample
 when updates stop and marks the feed as stale.
+
+## Monitor independent live cameras
+
+Launch with `--live-cameras FILE` to open **Live cameras**. The panel works
+with an ordinary scene and accepts up to eight explicitly configured feeds.
+Each `robotId` and `cameraId` pair identifies a camera across reconnects and
+address changes. The configuration is a local launch input. The editor keeps
+it outside the review project and excludes endpoints from telemetry.
+
+```json
+{
+  "version": 1,
+  "feeds": [
+    {
+      "robotId": "inspection",
+      "cameraId": "front",
+      "source": "rtsp",
+      "url": "rtsp://127.0.0.1:8554/front",
+      "staleMs": 600,
+      "openTimeoutMs": 5000,
+      "readTimeoutMs": 2000,
+      "retryMs": 500
+    },
+    {
+      "robotId": "inspection",
+      "cameraId": "wrist",
+      "source": "ros2",
+      "snapshot": "wrist.rgb",
+      "opticalFrame": "camera_optical_frame",
+      "staleMs": 600
+    }
+  ]
+}
+```
+
+Save the options in `cameras.json`. Snapshot paths are relative to that file.
+The RTSP feed requires `ENABLE_VIDEO_DECODER=ON`. Use H.264 with RTP
+interleaved over RTSP/TCP at a numeric IPv4 or bracketed IPv6 address. Numeric
+addresses allow bounded connection attempts without blocking in DNS. Each
+endpoint supplies one H.264 video stream. For authenticated endpoints and
+any URL containing secrets, replace `url` with `urlEnv` and set that named
+environment variable to the full URL in the launch environment. The RTSP
+worker reports sanitized errors without printing the address or credentials.
+[FFmpeg RTSP transport](https://ffmpeg.org/ffmpeg-protocols.html#rtsp)
+
+```powershell
+& "$build/VulkanSceneRenderer.exe" --live-cameras cameras.json
+& "$build/VulkanSceneRenderer.exe" --probe-live-cameras cameras.json 20 camera-health.jsonl
+```
+
+The probe writes one JSON row every 100 ms to a new file without opening a
+graphics window. The editor and probe expose the decoded dimensions, stream
+PTS and rational time base, host receive time, media generation, reconnects,
+and the last sample's age. A disconnected camera retains its last image with
+a stale label while other cameras keep updating.
+
+The RTSP host timestamp comes from packet receipt where FFmpeg can associate
+the packet with its decoded frame. Older backends can report decoder receipt.
+When a sender report is available, the RTCP clock maps the RTP sample to Unix
+time. This describes the sender's sample timing. Exposure timing may differ.
+Before a report arrives, the acquisition field is unset.
+ROS acquisition comes from the matched ROS header and stays in the ROS clock
+domain. ROS telemetry also records adapter receipt and viewer snapshot read
+time. ROS freshness follows the snapshot publication time so opening a
+previously published file displays its existing age.
+
+Each worker holds one latest preview. The **Unseen** count tracks previews
+replaced before the viewer consumed them. A separate ROS source drop count
+tracks adapter drops and skipped snapshot sequences. The receiver cannot
+infer an equivalent source count from an ordinary RTSP stream. Preview sizes
+are capped at 1280 × 720 while the panel reports the decoded dimensions.
+Reconnections, clock discontinuities, resolution changes, and calibration
+changes start a new media generation.
+
+The renderer can read snapshots with both FFmpeg and ROS disabled. Run the
+[optional ROS snapshot adapter](bim-ros2-bridge.md#view-a-ros-2-camera-in-the-renderer)
+in a ROS environment on your workstation or simulator host and give both
+processes access to the snapshot file.

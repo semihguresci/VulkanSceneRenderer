@@ -1,0 +1,470 @@
+#include "Container/media/RtspCameraDecoder.h"
+
+#if defined(CONTAINER_HAS_FFMPEG) && CONTAINER_HAS_FFMPEG
+#include <algorithm>
+#include <charconv>
+#include <cerrno>
+#include <cstdarg>
+#include <cstring>
+#include <limits>
+#include <string_view>
+#include <thread>
+#include <type_traits>
+#include <utility>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#endif
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/log.h>
+#include <libavutil/pixdesc.h>
+#include <libswscale/swscale.h>
+}
+#endif
+
+namespace container::video {
+namespace {
+
+using Error = RtspCameraErrorCode;
+
+const char* errorMessage(Error code) noexcept {
+  switch (code) {
+    case Error::Unavailable: return "RTSP is unavailable. Rebuild with the optional FFmpeg video decoder enabled.";
+    case Error::InvalidConfig: return "Use an rtsp:// URL with a numeric IPv4 or bracketed IPv6 address and valid timeouts.";
+    case Error::Cancelled: return "RTSP camera operation cancelled.";
+    case Error::Timeout: return "The RTSP camera did not respond before the deadline.";
+    case Error::Connection: return "The RTSP camera connection failed or ended unexpectedly.";
+    case Error::Unsupported: return "Use a single H.264 video stream over RTSP/TCP. Redirects are unsupported.";
+    case Error::Limit: return "The RTSP camera exceeded the supported frame, packet, or work limit.";
+  }
+  return "RTSP camera operation failed.";
+}
+
+} // namespace
+
+RtspCameraError::RtspCameraError(RtspCameraErrorCode code) : std::runtime_error(errorMessage(code)), code_(code) {}
+
+#if defined(CONTAINER_HAS_FFMPEG) && CONTAINER_HAS_FFMPEG
+namespace {
+
+using SteadyClock = std::chrono::steady_clock;
+using WallClock = std::chrono::system_clock;
+using namespace std::chrono_literals;
+
+constexpr int kMaxDimension = 8192;
+constexpr int64_t kMaxPixels = 16'777'216;
+constexpr int kMaxPacketBytes = 8 * 1024 * 1024;
+constexpr int kMaxReadBytes = 64 * 1024 * 1024;
+constexpr unsigned kMaxPackets = 2048;
+
+void checkOptions(const RtspCameraOptions& options) {
+  if (options.openTimeout < 100ms || options.openTimeout > 30s ||
+      options.readTimeout < 100ms || options.readTimeout > 30s)
+    throw RtspCameraError(Error::InvalidConfig);
+
+  const std::string_view url = options.url;
+  constexpr std::string_view scheme = "rtsp://";
+  if (!url.starts_with(scheme) || url.size() > 2048)
+    throw RtspCameraError(Error::InvalidConfig);
+  for (const auto ch : url) {
+    if (ch < 0x21 || ch > 0x7e || ch == '\\' || ch == '#') throw RtspCameraError(Error::InvalidConfig);
+  }
+  auto authority = url.substr(scheme.size());
+  authority = authority.substr(0, authority.find_first_of("/?"));
+  if (const auto authentication = authority.find('@'); authentication != std::string_view::npos) {
+    if (authentication == 0 || authentication >= 128) throw RtspCameraError(Error::InvalidConfig);
+    authority.remove_prefix(authentication + 1);
+  }
+  const bool ipv6 = authority.starts_with('[');
+  std::string host;
+  if (ipv6) {
+    const auto close = authority.find(']');
+    if (close == std::string_view::npos) throw RtspCameraError(Error::InvalidConfig);
+    host = authority.substr(1, close - 1);
+    authority.remove_prefix(close + 1);
+  } else {
+    const auto colon = authority.find(':');
+    host = authority.substr(0, colon);
+    authority.remove_prefix(host.size());
+  }
+  in_addr address4{};
+  in6_addr address6{};
+  const auto validAddress = ipv6 ? inet_pton(AF_INET6, host.c_str(), &address6)
+                                 : inet_pton(AF_INET, host.c_str(), &address4);
+  if (validAddress != 1) throw RtspCameraError(Error::InvalidConfig);
+  if (!authority.empty()) {
+    if (!authority.starts_with(':')) throw RtspCameraError(Error::InvalidConfig);
+    authority.remove_prefix(1);
+    unsigned port{};
+    const auto last = authority.data() + authority.size();
+    const auto [end, error] = std::from_chars(authority.data(), last, port);
+    if (error != std::errc{} || end != last || port == 0 || port > 65535)
+      throw RtspCameraError(Error::InvalidConfig);
+  }
+}
+
+struct Watchdog {
+  std::stop_token stop;
+  SteadyClock::time_point deadline;
+
+  void begin(std::stop_token requestedStop, std::chrono::milliseconds timeout) {
+    stop = requestedStop;
+    deadline = SteadyClock::now() + timeout;
+    check();
+  }
+
+  void check() const {
+    if (stop.stop_requested()) throw RtspCameraError(Error::Cancelled);
+    if (SteadyClock::now() >= deadline) throw RtspCameraError(Error::Timeout);
+  }
+
+  void require(int result, Error error) const {
+    check();
+    if (result == AVERROR(ETIMEDOUT)) throw RtspCameraError(Error::Timeout);
+    if (result < 0) throw RtspCameraError(error);
+  }
+
+  static int interrupt(void* opaque) noexcept {
+    const auto& watch = *static_cast<Watchdog*>(opaque);
+    return watch.stop.stop_requested() || SteadyClock::now() >= watch.deadline;
+  }
+};
+
+class ScopedRtspLogs;
+thread_local ScopedRtspLogs* quietRtsp{};
+
+class ScopedRtspLogs {
+ public:
+  explicit ScopedRtspLogs(AVFormatContext* context = nullptr, std::string_view originalUrl = {}) noexcept
+      : previous_(std::exchange(quietRtsp, this)), context_(context), originalUrl_(originalUrl) {}
+  ~ScopedRtspLogs() { quietRtsp = previous_; }
+
+  bool redirected() const noexcept { return redirected_; }
+
+  void checkOrigin(void* context) noexcept {
+    if (!context_ || context != context_ || !context_->url || originalUrl_ == context_->url) return;
+    // Libavformat reports the changed URL at this synchronous callback before
+    // following an RTSP redirect. Deny every protocol for the retry, including
+    // TCP, before it can connect or reach the OS's blocking name resolver.
+    redirected_ = true;
+    if (context_->protocol_whitelist && context_->protocol_whitelist[0])
+      context_->protocol_whitelist[0] = '!';
+  }
+
+ private:
+  ScopedRtspLogs* previous_;
+  AVFormatContext* context_;
+  std::string_view originalUrl_;
+  bool redirected_{};
+};
+
+void routeAvLog(void* context, int level, const char* format, va_list arguments) noexcept {
+  if (quietRtsp) quietRtsp->checkOrigin(context);
+  else av_log_default_callback(context, level, format, arguments);
+}
+
+// Set the router during process initialization before worker threads start.
+// Other FFmpeg consumers keep the repository's existing default log behavior.
+[[maybe_unused]] const bool installedLogRouter = [] {
+  av_log_set_callback(routeAvLog);
+  return true;
+}();
+
+struct FormatCloser {
+  Watchdog* watch;
+
+  void operator()(AVFormatContext* format) const noexcept {
+    ScopedRtspLogs quiet;
+    watch->deadline = SteadyClock::now();
+    avformat_close_input(&format);
+  }
+};
+
+struct CodecCloser {
+  void operator()(AVCodecContext* codec) const noexcept { avcodec_free_context(&codec); }
+};
+
+struct PacketCloser {
+  void operator()(AVPacket* packet) const noexcept { av_packet_free(&packet); }
+};
+
+struct FrameCloser {
+  void operator()(AVFrame* frame) const noexcept { av_frame_free(&frame); }
+};
+
+struct NativeOptions {
+  AVDictionary* data{};
+  ~NativeOptions() { av_dict_free(&data); }
+
+  void set(const char* key, const char* value) {
+    if (av_dict_set(&data, key, value, 0) < 0) throw RtspCameraError(Error::Connection);
+  }
+};
+
+void checkDimensions(int width, int height) {
+  if (width <= 0 || height <= 0 || width > kMaxDimension || height > kMaxDimension ||
+      int64_t{width} * height > kMaxPixels)
+    throw RtspCameraError(Error::Limit);
+}
+
+int swsMatrix(AVColorSpace space) {
+  switch (space) {
+    case AVCOL_SPC_UNSPECIFIED: return SWS_CS_DEFAULT;
+    case AVCOL_SPC_BT709: return SWS_CS_ITU709;
+    case AVCOL_SPC_FCC: return SWS_CS_FCC;
+    case AVCOL_SPC_BT470BG:
+    case AVCOL_SPC_SMPTE170M: return SWS_CS_ITU601;
+    case AVCOL_SPC_SMPTE240M: return SWS_CS_SMPTE240M;
+    case AVCOL_SPC_BT2020_NCL: return SWS_CS_BT2020;
+    default: throw RtspCameraError(Error::Unsupported);
+  }
+}
+
+struct HostArrival {
+  SteadyClock::time_point steady;
+  WallClock::time_point wall;
+  int64_t sampleUnixMicros{};
+};
+static_assert(std::is_trivially_copyable_v<HostArrival>);
+
+HostArrival hostArrival() noexcept { return {SteadyClock::now(), WallClock::now()}; }
+
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+int64_t senderSampleMicros(const AVPacket& packet) noexcept {
+  // FFmpeg's RTP depacketizer uses PRFT flags 24 for sender sampling time
+  // mapped from an RTCP report. Other PRFT flags do not provide this clock.
+  std::size_t size{};
+  const auto* side = av_packet_get_side_data(&packet, AV_PKT_DATA_PRFT, &size);
+  if (!side || size != sizeof(AVProducerReferenceTime)) return 0;
+  AVProducerReferenceTime reference{};
+  std::memcpy(&reference, side, sizeof(reference));
+  constexpr auto maxWallMicros = std::chrono::duration_cast<std::chrono::microseconds>(WallClock::duration::max()).count();
+  constexpr auto maxReceiptMicros = std::numeric_limits<int64_t>::max() / 1000;
+  if (reference.flags != 24 || reference.wallclock <= 0 ||
+      reference.wallclock > maxWallMicros || reference.wallclock > maxReceiptMicros)
+    return 0;
+  return reference.wallclock;
+}
+#endif
+
+} // namespace
+
+struct RtspCameraDecoder::Impl {
+  explicit Impl(const RtspCameraOptions& options, std::stop_token stop) : timeout(options.readTimeout) {
+    checkOptions(options);
+    watch.begin(stop, options.openTimeout);
+    const auto* demuxer = av_find_input_format("rtsp");
+    const auto* decoder = avcodec_find_decoder_by_name("h264");
+    if (!demuxer || !decoder) throw RtspCameraError(Error::Unavailable);
+    ScopedRtspLogs quiet;
+    NativeOptions native;
+    native.set("rtsp_transport", "tcp");
+    native.set("allowed_media_types", "video");
+    native.set("protocol_whitelist", "tcp");
+    native.set("reorder_queue_size", "0");
+    native.set("buffer_size", "262144");
+    const auto socketTimeout = std::chrono::duration_cast<std::chrono::microseconds>(
+        (std::max)(options.openTimeout, options.readTimeout));
+    native.set("timeout", std::to_string(socketTimeout.count()).c_str());
+    auto* opened = avformat_alloc_context();
+    if (!opened) throw RtspCameraError(Error::Connection);
+    opened->interrupt_callback = {Watchdog::interrupt, &watch};
+    opened->flags |= AVFMT_FLAG_NOBUFFER;
+    opened->max_streams = 16;
+    opened->max_index_size = 1024 * 1024;
+    opened->max_delay = 0;
+    {
+      ScopedRtspLogs preserveOrigin(opened, options.url);
+      const auto status = avformat_open_input(&opened, options.url.c_str(), demuxer, &native.data);
+      format.reset(opened);
+      if (preserveOrigin.redirected() || (format && format->url && options.url != format->url))
+        throw RtspCameraError(Error::Unsupported);
+      watch.require(status, Error::Connection);
+    }
+    if (!format || av_dict_count(native.data) != 0) throw RtspCameraError(Error::Unsupported);
+    for (unsigned index = 0; index < format->nb_streams; ++index) {
+      auto* candidate = format->streams[index];
+      if (candidate->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) continue;
+      if (stream || candidate->codecpar->codec_id != AV_CODEC_ID_H264) throw RtspCameraError(Error::Unsupported);
+      stream = candidate;
+    }
+    if (!stream || stream->time_base.num <= 0 || stream->time_base.den <= 0)
+      throw RtspCameraError(Error::Unsupported);
+    const auto& parameters = *stream->codecpar;
+    if (parameters.width || parameters.height) checkDimensions(parameters.width, parameters.height);
+    if (parameters.extradata_size > kMaxPacketBytes) throw RtspCameraError(Error::Limit);
+    codec.reset(avcodec_alloc_context3(decoder));
+    if (!codec || !packet || !frame) throw RtspCameraError(Error::Connection);
+    watch.require(avcodec_parameters_to_context(codec.get(), &parameters), Error::Unsupported);
+    codec->thread_count = 1;
+    codec->thread_type = 0;
+    codec->max_pixels = kMaxPixels;
+    codec->pkt_timebase = stream->time_base;
+    codec->err_recognition = AV_EF_CAREFUL | AV_EF_EXPLODE;
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+    codec->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+#endif
+    watch.require(avcodec_open2(codec.get(), decoder, nullptr), Error::Unsupported);
+  }
+
+  void sendPacket(int& bytes, unsigned& packets) {
+    for (;;) {
+      watch.check();
+      const auto read = av_read_frame(format.get(), packet.get());
+      watch.check();
+      if (read == AVERROR(EAGAIN)) {
+        std::this_thread::sleep_for(1ms);
+        continue;
+      }
+      if (read == AVERROR_EOF) {
+        watch.require(avcodec_send_packet(codec.get(), nullptr), Error::Connection);
+        draining = true;
+        return;
+      }
+      auto arrival = hostArrival();
+      watch.require(read, Error::Connection);
+      if (++packets > kMaxPackets || packet->size < 0 || packet->size > kMaxPacketBytes ||
+          packet->size > kMaxReadBytes - bytes)
+        throw RtspCameraError(Error::Limit);
+      bytes += packet->size;
+      if (packet->stream_index != stream->index) {
+        av_packet_unref(packet.get());
+        continue;
+      }
+      if (packet->flags & AV_PKT_FLAG_CORRUPT) throw RtspCameraError(Error::Connection);
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+      arrival.sampleUnixMicros = senderSampleMicros(*packet);
+      av_buffer_unref(&packet->opaque_ref);
+      packet->opaque_ref = av_buffer_alloc(sizeof(arrival));
+      if (!packet->opaque_ref) throw RtspCameraError(Error::Connection);
+      std::memcpy(packet->opaque_ref->data, &arrival, sizeof(arrival));
+#else
+      (void)arrival;
+#endif
+      const auto sent = avcodec_send_packet(codec.get(), packet.get());
+      av_packet_unref(packet.get());
+      watch.require(sent, Error::Connection);
+      return;
+    }
+  }
+
+  RtspCameraFrame convert() {
+    auto arrival = hostArrival();
+    bool correlated = false;
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
+    correlated = frame->opaque_ref && frame->opaque_ref->size == sizeof(arrival);
+    if (correlated) std::memcpy(&arrival, frame->opaque_ref->data, sizeof(arrival));
+#endif
+    if ((frame->flags & AV_FRAME_FLAG_CORRUPT) || frame->decode_error_flags)
+      throw RtspCameraError(Error::Connection);
+    checkDimensions(frame->width, frame->height);
+    const auto pixelFormat = static_cast<AVPixelFormat>(frame->format);
+    const auto* descriptor = av_pix_fmt_desc_get(pixelFormat);
+    if (!descriptor || !sws_isSupportedInput(pixelFormat)) throw RtspCameraError(Error::Unsupported);
+    scale.reset(sws_getCachedContext(scale.release(), frame->width, frame->height, pixelFormat,
+        frame->width, frame->height, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr));
+    if (!scale) throw RtspCameraError(Error::Unsupported);
+    if (!(descriptor->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL)) && descriptor->nb_components >= 3) {
+      const auto matrix = frame->colorspace == AVCOL_SPC_UNSPECIFIED ? stream->codecpar->color_space : frame->colorspace;
+      const auto range = frame->color_range == AVCOL_RANGE_UNSPECIFIED ? stream->codecpar->color_range : frame->color_range;
+      const auto coefficients = sws_getCoefficients(swsMatrix(matrix));
+      const bool fullRange = range == AVCOL_RANGE_JPEG || std::string_view(descriptor->name).starts_with("yuvj");
+      watch.require(sws_setColorspaceDetails(scale.get(), coefficients, fullRange, coefficients, 1, 0,
+          1 << 16, 1 << 16), Error::Unsupported);
+    }
+
+    const auto base = frame->time_base.num > 0 && frame->time_base.den > 0 ? frame->time_base : stream->time_base;
+    RtspCameraFrame result{
+        .width = static_cast<uint32_t>(frame->width), .height = static_cast<uint32_t>(frame->height),
+        .rgba = {}, .pts = frame->pts == AV_NOPTS_VALUE ? std::nullopt : std::optional{frame->pts},
+        .timeBase = {base.num, base.den}, .received = arrival.steady, .receivedWall = arrival.wall,
+        .receiveIsPacket = correlated, .acquired = std::nullopt,
+    };
+    if (arrival.sampleUnixMicros > 0) {
+      const auto sample = std::chrono::microseconds{arrival.sampleUnixMicros};
+      result.acquired = WallClock::time_point{std::chrono::duration_cast<WallClock::duration>(sample)};
+    }
+    const int rowBytes = frame->width * 4;
+    const int stride = (rowBytes + 31) & ~31;
+    result.rgba.resize(static_cast<std::size_t>(stride) * result.height + AV_INPUT_BUFFER_PADDING_SIZE);
+    uint8_t* output[] = {result.rgba.data(), nullptr, nullptr, nullptr};
+    const int strides[] = {stride, 0, 0, 0};
+    if (sws_scale(scale.get(), frame->data, frame->linesize, 0, frame->height, output, strides) != frame->height)
+      throw RtspCameraError(Error::Unsupported);
+    if (stride != rowBytes) {
+      for (uint32_t y = 1; y < result.height; ++y)
+        std::memmove(result.rgba.data() + static_cast<std::size_t>(rowBytes) * y,
+                     result.rgba.data() + static_cast<std::size_t>(stride) * y, rowBytes);
+    }
+    result.rgba.resize(static_cast<std::size_t>(rowBytes) * result.height);
+    watch.check();
+    return result;
+  }
+
+  std::optional<RtspCameraFrame> next(std::stop_token stop) {
+    ScopedRtspLogs quiet;
+    if (!format) return std::nullopt;
+    try {
+      watch.begin(stop, timeout);
+      int bytes{};
+      unsigned packets{};
+      for (;;) {
+        av_frame_unref(frame.get());
+        watch.check();
+        const auto received = avcodec_receive_frame(codec.get(), frame.get());
+        if (received >= 0) return convert();
+        if (received == AVERROR_EOF) {
+          format.reset();
+          return std::nullopt;
+        }
+        if (received != AVERROR(EAGAIN) || draining) throw RtspCameraError(Error::Connection);
+        sendPacket(bytes, packets);
+      }
+    } catch (...) {
+      format.reset();
+      throw;
+    }
+  }
+
+  std::chrono::milliseconds timeout;
+  Watchdog watch;
+  std::unique_ptr<AVFormatContext, FormatCloser> format{nullptr, {&watch}};
+  std::unique_ptr<AVCodecContext, CodecCloser> codec;
+  std::unique_ptr<AVPacket, PacketCloser> packet{av_packet_alloc()};
+  std::unique_ptr<AVFrame, FrameCloser> frame{av_frame_alloc()};
+  std::unique_ptr<SwsContext, decltype(&sws_freeContext)> scale{nullptr, sws_freeContext};
+  AVStream* stream{};
+  bool draining{};
+};
+
+RtspCameraDecoder::RtspCameraDecoder(const RtspCameraOptions& options, std::stop_token stop)
+    : impl_(std::make_unique<Impl>(options, stop)) {}
+
+std::optional<RtspCameraFrame> RtspCameraDecoder::next(std::stop_token stop) { return impl_->next(stop); }
+
+bool RtspCameraDecoder::backendAvailable() noexcept {
+  return av_find_input_format("rtsp") && avcodec_find_decoder_by_name("h264");
+}
+
+#else
+
+struct RtspCameraDecoder::Impl {};
+
+RtspCameraDecoder::RtspCameraDecoder(const RtspCameraOptions&, std::stop_token) {
+  throw RtspCameraError(Error::Unavailable);
+}
+
+std::optional<RtspCameraFrame> RtspCameraDecoder::next(std::stop_token) { return std::nullopt; }
+bool RtspCameraDecoder::backendAvailable() noexcept { return false; }
+
+#endif
+
+RtspCameraDecoder::~RtspCameraDecoder() = default;
+
+} // namespace container::video

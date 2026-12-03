@@ -12,5 +12,8 @@ setup(
     ],
     install_requires=["setuptools"],
     zip_safe=True,
-    entry_points={"console_scripts": ["bridge = bim_ros_bridge.node:main"]},
+    entry_points={"console_scripts": [
+        "bridge = bim_ros_bridge.node:main",
+        "camera_snapshot = bim_ros_bridge.camera_snapshot:main",
+    ]},
 )

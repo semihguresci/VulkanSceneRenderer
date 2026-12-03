@@ -1,0 +1,430 @@
+#include "Container/media/LiveCameraFeeds.h"
+
+#include "Container/media/RosCameraSnapshot.h"
+#include "Container/media/RtspCameraDecoder.h"
+#include "Container/utility/Platform.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <condition_variable>
+#include <cstdlib>
+#include <fstream>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+
+namespace container::video {
+namespace {
+
+namespace fs = std::filesystem;
+using Json = nlohmann::json;
+using Clock = std::chrono::steady_clock;
+using WallClock = std::chrono::system_clock;
+using namespace std::chrono_literals;
+
+constexpr std::size_t maxFeeds = 8;
+constexpr std::size_t maxConfigBytes = 64 * 1024;
+constexpr std::size_t maxUrlBytes = 2048;
+
+[[noreturn]] void invalid(std::string_view field) {
+  throw std::invalid_argument("Invalid live camera configuration field: " + std::string(field) + ".");
+}
+
+void checkKeys(const Json& value, std::initializer_list<std::string_view> expected) {
+  if (!value.is_object()) invalid("expected an object");
+  for (auto item = value.begin(); item != value.end(); ++item)
+    if (std::ranges::find(expected, item.key()) == expected.end()) invalid("unknown field");
+}
+
+bool asciiLetter(char value) {
+  return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z');
+}
+
+bool asciiDigit(char value) { return value >= '0' && value <= '9'; }
+
+std::string boundedText(const Json& object, const char* field, std::size_t maxBytes) {
+  const auto item = object.find(field);
+  if (item == object.end() || !item->is_string()) invalid(field);
+  const auto& text = item->get_ref<const std::string&>();
+  if (text.empty() || text.size() > maxBytes ||
+      std::ranges::any_of(text, [](unsigned char ch) { return ch < 32 || ch == 127; })) invalid(field);
+  return text;
+}
+
+std::string identifier(const Json& object, const char* field) {
+  auto text = boundedText(object, field, 128);
+  if (!std::ranges::all_of(text, [](char ch) {
+        return asciiLetter(ch) || asciiDigit(ch) || ch == '_' || ch == '-' || ch == '.' || ch == '/';
+      })) invalid(field);
+  return text;
+}
+
+std::chrono::milliseconds timeout(const Json& value, const char* field, int fallback, int low, int high) {
+  if (!value.contains(field)) return std::chrono::milliseconds{fallback};
+  const auto& item = value.at(field);
+  if (!item.is_number_unsigned()) invalid(field);
+  const auto ms = item.get<std::uint64_t>();
+  if (ms < static_cast<std::uint64_t>(low) || ms > static_cast<std::uint64_t>(high)) invalid(field);
+  return std::chrono::milliseconds{ms};
+}
+
+void validateInlineUrl(std::string_view url) {
+  if (!url.starts_with("rtsp://") || url.find_first_of("?#\\ ") != std::string_view::npos)
+    invalid("url (use urlEnv for credentials or query parameters)");
+  const auto authority = url.substr(7, url.find('/', 7) - 7);
+  if (authority.empty() || authority.find_first_of("@%") != std::string_view::npos)
+    invalid("url (use urlEnv for credentials)");
+}
+
+std::string endpoint(const CameraFeedConfig& config) {
+  if (config.urlEnv.empty()) return config.url;
+  const auto* value = std::getenv(config.urlEnv.c_str());
+  if (!value) return {};
+  const std::string_view url(value);
+  if (url.size() > maxUrlBytes || !url.starts_with("rtsp://") ||
+      std::ranges::any_of(url, [](unsigned char ch) { return ch <= 32 || ch == 127; })) return {};
+  return std::string(url);
+}
+
+// Transport decode limits are independent of the smaller preview budget. Keep
+// the original decoded dimensions in the frame and resize only the UI pixels.
+void makePreview(LiveCameraFrame& frame, std::vector<std::uint8_t> pixels) {
+  if (!frame.width || !frame.height || pixels.size() / 4 != std::uint64_t(frame.width) * frame.height ||
+      pixels.size() % 4) throw std::runtime_error("Invalid camera pixel buffer.");
+  constexpr std::uint32_t maxWidth = 1280, maxHeight = 720;
+  frame.previewWidth = frame.width;
+  frame.previewHeight = frame.height;
+  if (frame.width <= maxWidth && frame.height <= maxHeight) {
+    frame.rgba = std::move(pixels);
+    return;
+  }
+  const auto scale = std::min(double(maxWidth) / frame.width, double(maxHeight) / frame.height);
+  frame.previewWidth = std::max(1u, static_cast<std::uint32_t>(frame.width * scale));
+  frame.previewHeight = std::max(1u, static_cast<std::uint32_t>(frame.height * scale));
+  frame.rgba.resize(std::size_t(frame.previewWidth) * frame.previewHeight * 4);
+  for (std::uint32_t y = 0; y < frame.previewHeight; ++y) {
+    const auto sourceY = (std::uint64_t(y) * frame.height + frame.height / 2) / frame.previewHeight;
+    for (std::uint32_t x = 0; x < frame.previewWidth; ++x) {
+      const auto sourceX = (std::uint64_t(x) * frame.width + frame.width / 2) / frame.previewWidth;
+      const auto source = (sourceY * frame.width + sourceX) * 4;
+      const auto dest = (std::size_t(y) * frame.previewWidth + x) * 4;
+      std::copy_n(pixels.data() + source, 4, frame.rgba.data() + dest);
+    }
+  }
+}
+
+std::string_view describe(RtspCameraErrorCode error) {
+  switch (error) {
+    case RtspCameraErrorCode::Unavailable: return "Enable the optional FFmpeg decoder.";
+    case RtspCameraErrorCode::InvalidConfig: return "Check the configured RTSP address. Use a numeric IPv4 or IPv6 host.";
+    case RtspCameraErrorCode::Cancelled: return "Connection stopped.";
+    case RtspCameraErrorCode::Timeout: return "No camera data before the transport deadline.";
+    case RtspCameraErrorCode::Connection: return "Could not receive the configured camera stream.";
+    case RtspCameraErrorCode::Unsupported: return "The configured source needs an H.264 RTSP stream over TCP.";
+    case RtspCameraErrorCode::Limit: return "The stream exceeded the decoder limits.";
+  }
+  return "Camera stream failed.";
+}
+
+bool changedClock(const std::optional<TimeBase>& a, const std::optional<TimeBase>& b) {
+  return a && b && (a->numerator != b->numerator || a->denominator != b->denominator);
+}
+
+class Worker {
+ public:
+  explicit Worker(CameraFeedConfig config) : config_(std::move(config)) {
+    snapshot_.robotId = config_.robotId;
+    snapshot_.cameraId = config_.cameraId;
+    snapshot_.source = config_.source;
+  }
+
+  void start() {
+    try {
+      thread_ = std::jthread([this](std::stop_token stop) { run(stop); });
+    } catch (const std::system_error&) {
+      setState(CameraFeedState::Unavailable, "Could not start this camera worker.");
+    }
+  }
+  void requestStop() { thread_.request_stop(); }
+
+  CameraFeedSnapshot snapshot() const {
+    const std::lock_guard lock(mutex_);
+    auto result = snapshot_;
+    if (result.frame) {
+      result.ageMs = std::max(0.0, std::chrono::duration<double, std::milli>(Clock::now() - result.frame->received).count());
+      result.stale = *result.ageMs >= config_.staleAfter.count() || result.state != CameraFeedState::Live;
+    }
+    return result;
+  }
+
+  void acknowledge(std::uint64_t serial) {
+    const std::lock_guard lock(mutex_);
+    acknowledged_ = std::max(acknowledged_, std::min(serial, snapshot_.frames));
+  }
+
+ private:
+  void setState(CameraFeedState state, std::string_view reason = {}) {
+    const std::lock_guard lock(mutex_);
+    snapshot_.state = state;
+    snapshot_.detail = reason;
+  }
+
+  void publish(LiveCameraFrame frame, bool newConnection, std::optional<std::uint64_t> sourceDrops = {}) {
+    auto latest = std::make_shared<LiveCameraFrame>(std::move(frame));
+    const std::lock_guard lock(mutex_);
+    const auto& previous = snapshot_.frame;
+    if (previous && previous->serial > acknowledged_) ++snapshot_.previewDrops;
+    if (previous && newConnection) ++snapshot_.reconnects;
+    if (!previous || newConnection || previous->width != latest->width || previous->height != latest->height ||
+        previous->calibrationId != latest->calibrationId || changedClock(previous->timeBase, latest->timeBase) ||
+        (previous->pts && latest->pts && *latest->pts < *previous->pts) ||
+        (previous->acquisition && latest->acquisition && previous->acquisition->clock == latest->acquisition->clock &&
+         latest->acquisition->nanoseconds < previous->acquisition->nanoseconds)) ++snapshot_.generation;
+    latest->serial = ++snapshot_.frames;
+    snapshot_.frame = std::move(latest);
+    snapshot_.sourceDrops = sourceDrops;
+    snapshot_.state = CameraFeedState::Live;
+    snapshot_.detail.clear();
+  }
+
+  void run(std::stop_token stop) {
+    try {
+      if (config_.source == CameraFeedSource::Ros2) runRos(stop);
+      else runRtsp(stop);
+    } catch (const std::exception&) {
+      if (!stop.stop_requested()) setState(CameraFeedState::Unavailable, "The camera worker could not continue.");
+    }
+  }
+
+  void runRtsp(std::stop_token stop) {
+    if (!RtspCameraDecoder::backendAvailable()) {
+      setState(CameraFeedState::Unavailable, "Enable the optional FFmpeg decoder for RTSP.");
+      return;
+    }
+    while (!stop.stop_requested()) {
+      try {
+        const auto url = endpoint(config_);
+        if (url.empty()) {
+          setState(CameraFeedState::Unavailable, "Set the configured RTSP URL environment variable before launching.");
+          return;
+        }
+        RtspCameraDecoder decoder({.url = url, .openTimeout = config_.openTimeout, .readTimeout = config_.readTimeout}, stop);
+        bool newConnection = true;
+        while (!stop.stop_requested()) {
+          auto decoded = decoder.next(stop);
+          if (!decoded) break;
+          LiveCameraFrame frame{.width = decoded->width, .height = decoded->height, .pts = decoded->pts,
+              .received = decoded->received, .receivedWall = decoded->receivedWall, .receiveIsPacket = decoded->receiveIsPacket};
+          if (decoded->timeBase.numerator > 0 && decoded->timeBase.denominator > 0) frame.timeBase = decoded->timeBase;
+          if (decoded->acquired) frame.acquisition = CameraAcquisitionTime{CameraAcquisitionTime::Clock::Unix,
+              std::chrono::duration_cast<std::chrono::nanoseconds>(decoded->acquired->time_since_epoch()).count()};
+          makePreview(frame, std::move(decoded->rgba));
+          publish(std::move(frame), std::exchange(newConnection, false));
+        }
+        if (!stop.stop_requested()) setState(CameraFeedState::Reconnecting, "Camera stream ended. Retrying.");
+      } catch (const RtspCameraError& error) {
+        if (stop.stop_requested()) break;
+        if (error.code() == RtspCameraErrorCode::InvalidConfig || error.code() == RtspCameraErrorCode::Unavailable) {
+          setState(CameraFeedState::Unavailable, describe(error.code()));
+          return;
+        }
+        setState(CameraFeedState::Reconnecting, describe(error.code()));
+      }
+      wait(stop, config_.retryAfter);
+    }
+  }
+
+  void runRos(std::stop_token stop) {
+    setState(CameraFeedState::Waiting, "Waiting for the ROS 2 adapter snapshot.");
+    std::optional<fs::file_time_type> lastWrite;
+    std::string session;
+    std::uint64_t sequence{}, producerDrops{}, totalDrops{};
+    while (!stop.stop_requested()) {
+      std::error_code error;
+      const auto timestamp = fs::last_write_time(config_.snapshot, error);
+      if (!error && lastWrite != timestamp) {
+        lastWrite = timestamp;
+        try {
+          auto input = readRosCameraSnapshot(config_.snapshot);
+          if (input.robotId != config_.robotId || input.cameraId != config_.cameraId || input.opticalFrame != config_.opticalFrame)
+            throw std::runtime_error("Identity mismatch.");
+          const bool newSession = session != input.session;
+          if (newSession || input.sequence > sequence) {
+            if (newSession) totalDrops += input.droppedImages;
+            else {
+              totalDrops += input.sequence - sequence - 1;
+              if (input.droppedImages >= producerDrops) totalDrops += input.droppedImages - producerDrops;
+            }
+            const auto age = std::max(fs::file_time_type::duration::zero(), fs::file_time_type::clock::now() - timestamp);
+            const auto acquired = std::int64_t(input.acquisitionStamp.seconds) * 1'000'000'000 +
+                                  input.acquisitionStamp.nanoseconds;
+            LiveCameraFrame frame{.width = input.width, .height = input.height,
+                .acquisition = CameraAcquisitionTime{CameraAcquisitionTime::Clock::Ros, acquired},
+                .adapterReceiveUnixNs = input.receivedUnixNanoseconds,
+                .received = Clock::now() - std::chrono::duration_cast<Clock::duration>(age),
+                .receivedWall = WallClock::now(),
+                .opticalFrame = std::move(input.opticalFrame), .calibrationId = std::move(input.calibrationId)};
+            makePreview(frame, std::move(input.rgba));
+            publish(std::move(frame), newSession, totalDrops);
+            session = std::move(input.session);
+            sequence = input.sequence;
+            producerDrops = input.droppedImages;
+          }
+        } catch (const std::exception&) {
+          setState(CameraFeedState::Waiting, "Waiting for a valid ROS snapshot with the configured camera identity.");
+        }
+      } else if (error && error != std::errc::no_such_file_or_directory) {
+        setState(CameraFeedState::Waiting, "The configured ROS snapshot could not be read.");
+      } else if (error && lastWrite) {
+        lastWrite.reset();
+        setState(CameraFeedState::Waiting, "Waiting for the ROS 2 adapter snapshot.");
+      }
+      wait(stop, 20ms);
+    }
+  }
+
+  void wait(std::stop_token stop, std::chrono::milliseconds duration) {
+    std::unique_lock lock(mutex_);
+    ready_.wait_for(lock, stop, duration, [] { return false; });
+  }
+
+  CameraFeedConfig config_;
+  mutable std::mutex mutex_;
+  std::condition_variable_any ready_;
+  CameraFeedSnapshot snapshot_;
+  std::uint64_t acknowledged_{};
+  std::jthread thread_;
+};
+
+} // namespace
+
+CameraFeedConfiguration readCameraFeedConfiguration(const fs::path& path) {
+  if (!fs::is_regular_file(path)) invalid("choose a local JSON file");
+  std::ifstream input(path, std::ios::binary);
+  std::array<char, maxConfigBytes + 1> bytes;
+  input.read(bytes.data(), bytes.size());
+  if (!input.eof() || input.bad() || input.gcount() == 0) invalid("expected a JSON file up to 64 KiB");
+  std::vector<std::set<std::string>> keys;
+  const auto checkSyntax = [&](int depth, Json::parse_event_t event, Json& value) {
+    if (depth > 4) invalid("unexpected nested values");
+    if (event == Json::parse_event_t::object_start) keys.emplace_back();
+    if (event == Json::parse_event_t::object_end) keys.pop_back();
+    if (event == Json::parse_event_t::key && !keys.back().insert(value.get<std::string>()).second)
+      invalid("duplicate field");
+    return true;
+  };
+  const auto document = Json::parse(bytes.data(), bytes.data() + input.gcount(), checkSyntax, false);
+  checkKeys(document, {"version", "feeds"});
+  if (!document.contains("version") || document.at("version") != 1) invalid("version");
+  if (!document.contains("feeds") || !document.at("feeds").is_array()) invalid("feeds");
+  const auto& feeds = document.at("feeds");
+  if (feeds.empty() || feeds.size() > maxFeeds) invalid("configure between one and eight feeds");
+  CameraFeedConfiguration configuration;
+  std::set<std::pair<std::string, std::string>> ids;
+  for (const auto& entry : feeds) {
+    if (!entry.is_object()) invalid("feeds");
+    CameraFeedConfig feed;
+    feed.robotId = identifier(entry, "robotId");
+    feed.cameraId = identifier(entry, "cameraId");
+    if (!ids.emplace(feed.robotId, feed.cameraId).second) invalid("robotId and cameraId must be unique together");
+    const auto source = boundedText(entry, "source", 8);
+    feed.staleAfter = timeout(entry, "staleMs", 600, 50, 60'000);
+    if (source == "rtsp") {
+      checkKeys(entry, {"robotId", "cameraId", "source", "url", "urlEnv", "staleMs", "retryMs", "openTimeoutMs", "readTimeoutMs"});
+      if (entry.contains("url") == entry.contains("urlEnv")) invalid("specify either url or urlEnv");
+      if (entry.contains("url")) {
+        feed.url = boundedText(entry, "url", maxUrlBytes);
+        validateInlineUrl(feed.url);
+      } else {
+        feed.urlEnv = boundedText(entry, "urlEnv", 128);
+        if (asciiDigit(feed.urlEnv.front()) || !std::ranges::all_of(feed.urlEnv, [](char ch) {
+              return asciiLetter(ch) || asciiDigit(ch) || ch == '_';
+            })) invalid("urlEnv");
+      }
+      feed.retryAfter = timeout(entry, "retryMs", 500, 100, 30'000);
+      feed.openTimeout = timeout(entry, "openTimeoutMs", 5000, 100, 30'000);
+      feed.readTimeout = timeout(entry, "readTimeoutMs", 2000, 100, 30'000);
+    } else if (source == "ros2") {
+      checkKeys(entry, {"robotId", "cameraId", "source", "snapshot", "opticalFrame", "staleMs"});
+      feed.source = CameraFeedSource::Ros2;
+      feed.snapshot = (fs::absolute(path).parent_path() / util::pathFromUtf8(boundedText(entry, "snapshot", 4096))).lexically_normal();
+      feed.opticalFrame = identifier(entry, "opticalFrame");
+    } else {
+      invalid("source");
+    }
+    configuration.feeds.push_back(std::move(feed));
+  }
+  return configuration;
+}
+
+std::string_view cameraFeedStateName(CameraFeedState state) noexcept {
+  switch (state) {
+    case CameraFeedState::Connecting: return "connecting";
+    case CameraFeedState::Live: return "live";
+    case CameraFeedState::Reconnecting: return "reconnecting";
+    case CameraFeedState::Waiting: return "waiting";
+    case CameraFeedState::Unavailable: return "unavailable";
+  }
+  return "unavailable";
+}
+
+Json cameraFeedTelemetry(const CameraFeedSnapshot& snapshot) {
+  Json result{{"robotId", snapshot.robotId}, {"cameraId", snapshot.cameraId},
+      {"source", snapshot.source == CameraFeedSource::Rtsp ? "rtsp" : "ros2"},
+      {"state", cameraFeedStateName(snapshot.state)}, {"detail", snapshot.detail}, {"stale", snapshot.stale},
+      {"ageMs", snapshot.ageMs ? Json(*snapshot.ageMs) : Json(nullptr)},
+      {"frames", snapshot.frames}, {"previewDrops", snapshot.previewDrops},
+      {"sourceDrops", snapshot.sourceDrops ? Json(*snapshot.sourceDrops) : Json(nullptr)},
+      {"generation", snapshot.generation}, {"reconnects", snapshot.reconnects},
+      {"width", 0}, {"height", 0}, {"pts", nullptr}, {"timeBase", nullptr},
+      {"hostReceiveUnixNs", nullptr}, {"acquisition", nullptr}};
+  if (const auto& frame = snapshot.frame) {
+    result["width"] = frame->width;
+    result["height"] = frame->height;
+    result["hostReceiveUnixNs"] = std::chrono::duration_cast<std::chrono::nanoseconds>(frame->receivedWall.time_since_epoch()).count();
+    result["receiveSource"] = snapshot.source == CameraFeedSource::Ros2 ? "snapshotRead" :
+        frame->receiveIsPacket ? "packet" : "decoder";
+    if (frame->pts) result["pts"] = *frame->pts;
+    if (frame->timeBase) result["timeBase"] = {{"numerator", frame->timeBase->numerator}, {"denominator", frame->timeBase->denominator}};
+    if (frame->acquisition) {
+      const bool ros = frame->acquisition->clock == CameraAcquisitionTime::Clock::Ros;
+      result["acquisition"] = {{"clock", ros ? "ros" : "unix"}, {"source", ros ? "rosHeader" : "rtcpSenderReport"},
+                               {"nanoseconds", frame->acquisition->nanoseconds}};
+    }
+    if (frame->adapterReceiveUnixNs) result["adapterReceiveUnixNs"] = *frame->adapterReceiveUnixNs;
+    if (!frame->opticalFrame.empty()) result["opticalFrame"] = frame->opticalFrame;
+    if (!frame->calibrationId.empty()) result["calibrationId"] = frame->calibrationId;
+    const auto index = (std::size_t(frame->previewHeight / 2) * frame->previewWidth + frame->previewWidth / 2) * 4;
+    result["centerRgb"] = {frame->rgba.at(index), frame->rgba.at(index + 1), frame->rgba.at(index + 2)};
+  }
+  return result;
+}
+
+struct LiveCameraFeeds::Impl {
+  std::vector<std::unique_ptr<Worker>> workers;
+
+  ~Impl() { for (const auto& worker : workers) worker->requestStop(); }
+};
+
+LiveCameraFeeds::LiveCameraFeeds(const CameraFeedConfiguration& configuration) : impl_(std::make_unique<Impl>()) {
+  if (configuration.feeds.empty() || configuration.feeds.size() > maxFeeds) invalid("configure between one and eight feeds");
+  for (const auto& spec : configuration.feeds) impl_->workers.push_back(std::make_unique<Worker>(spec));
+  for (const auto& worker : impl_->workers) worker->start();
+}
+
+LiveCameraFeeds::~LiveCameraFeeds() = default;
+
+std::vector<CameraFeedSnapshot> LiveCameraFeeds::snapshots() const {
+  std::vector<CameraFeedSnapshot> result;
+  result.reserve(impl_->workers.size());
+  for (const auto& worker : impl_->workers) result.push_back(worker->snapshot());
+  return result;
+}
+
+void LiveCameraFeeds::acknowledge(std::size_t feed, std::uint64_t serial) { impl_->workers.at(feed)->acknowledge(serial); }
+
+} // namespace container::video

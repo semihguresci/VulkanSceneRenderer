@@ -188,6 +188,7 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontendBimTwin.cpp
     renderer/core/RendererFrontendLiveRobotSensors.cpp
     renderer/core/RendererFrontendVideoReview.cpp
+    renderer/core/RendererFrontendLiveCameras.cpp
     renderer/core/RendererFrontendVideoExport.cpp
     media/VideoExport.cpp
     media/VideoExportSources.cpp

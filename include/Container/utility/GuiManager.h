@@ -1771,6 +1771,9 @@ public:
   [[nodiscard]] bool videoExportVisible() const noexcept { return videoExportVisible_; }
   bool consumeVideoExportFocus() { return std::exchange(videoExportFocus_, false); }
   void setVideoExportVisible(bool visible) { videoExportVisible_ = visible; videoExportFocus_ = visible; }
+  [[nodiscard]] bool liveCamerasVisible() const noexcept { return liveCamerasVisible_; }
+  bool consumeLiveCamerasFocus() { return std::exchange(liveCamerasFocus_, false); }
+  void setLiveCamerasVisible(bool visible) { liveCamerasVisible_ = visible; liveCamerasFocus_ = visible; }
   void openA2uiReplay(const std::filesystem::path& path);
   using GpuTimingTool = std::function<nlohmann::json(std::string_view, const nlohmann::json&)>;
   void setGpuTimingToolHandler(GpuTimingTool handler) { gpuTimingTool_ = std::move(handler); }
@@ -3090,6 +3093,7 @@ private:
   DatasetCaptureState datasetCaptureState_;
   VideoPlayerControls videoPlayer_;
   bool videoExportVisible_{}, videoExportFocus_{};
+  bool liveCamerasVisible_{}, liveCamerasFocus_{};
   std::vector<DatasetCaptureRequest> datasetCaptureRequests_;
   std::shared_ptr<DatasetCapturePanelState> datasetCapturePanel_;
   struct A2uiReplayPanelState;

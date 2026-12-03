@@ -150,3 +150,40 @@ verifies advertised topic types and QoS, joins static TF after start, compares
 sensor stamps to the native clock and odometry, and drives the command watchdog.
 It writes `contract.json`, the launch log, and the native command trace. The
 Jazzy CI job publishes both fixture results in `bim-ros2-jazzy-contract`.
+
+## View a ROS 2 camera in the renderer
+
+The optional `camera_snapshot` adapter subscribes to an uncompressed
+`sensor_msgs/Image` topic and its `sensor_msgs/CameraInfo` topic using sensor
+data QoS. It accepts `rgb8` and `bgr8` and writes RGB8 in top-left row order.
+The image and calibration must have the same acquisition stamp, optical
+frame, width, and height. The adapter matches the stamps exactly and uses a
+bounded queue. It writes one atomic latest-frame file per camera.
+[ROS Image](https://docs.ros.org/en/jazzy/p/sensor_msgs/msg/Image.html) ·
+[ROS CameraInfo](https://docs.ros.org/en/jazzy/p/sensor_msgs/msg/CameraInfo.html)
+
+After building and sourcing the package, create the destination directory
+and start an adapter for each camera. Use the same robot and camera IDs in
+the renderer's [live camera configuration](bim-live-robot-sensors.md#monitor-independent-live-cameras).
+
+```bash
+ros2 run bim_ros_bridge camera_snapshot \
+  --image-topic /camera/image_raw --camera-info-topic /camera/camera_info \
+  --robot-id inspection --camera-id wrist --output out/wrist.rgb
+```
+
+The optical frame follows the camera convention with +Z forward, +X right,
+and +Y down. Use its published spelling in `opticalFrame` in the viewer
+configuration. Each snapshot carries the typed calibration and a SHA-256
+identity derived from it. The identity changes when the camera frame or
+calibration changes. Topic names and timestamps do not enter that identity.
+The adapter records the original ROS stamp and host receipt time separately.
+The native viewer requires neither ROS libraries nor a ROS environment.
+
+Run the graph fixture from a sourced Jazzy environment to check RGB/BGR
+publication, exact pairing, original timestamps, and calibration changes.
+
+```bash
+PYTHONPATH=ros2/bim_ros_bridge python3 -m unittest discover \
+  -s ros2/bim_ros_bridge/test -p 'test_camera_snapshot*.py'
+```

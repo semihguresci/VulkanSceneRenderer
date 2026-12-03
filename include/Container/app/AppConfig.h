@@ -34,6 +34,7 @@
 #include "Container/utility/TextureMemoryBudget.h"
 
 namespace container::geometry::vdb { struct ImportOptions; }
+namespace container::video { struct CameraFeedConfiguration; }
 namespace container::robotics {
 struct GltfSensorLabelMap;
 struct GltfSensorObjectPoses;
@@ -178,6 +179,7 @@ struct AppConfig {
   std::filesystem::path bimTwinFollowPath;
   std::optional<uint64_t> bimTwinStartNanoseconds;
   std::filesystem::path liveRobotSensorPath;
+  std::shared_ptr<const container::video::CameraFeedConfiguration> liveCameras;
   bool gpuHardwareTelemetry{false};
   // Export the initialized scene (or final capture-sequence scene) on exit.
   std::string sceneExportPath{};

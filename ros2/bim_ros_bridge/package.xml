@@ -2,7 +2,7 @@
 <package format="3">
   <name>bim_ros_bridge</name>
   <version>0.1.0</version>
-  <description>ROS 2 transport for the VulkanSceneRenderer headless BIM simulator.</description>
+  <description>ROS 2 transport for the VulkanSceneRenderer BIM simulator and camera snapshots.</description>
   <maintainer email="semih.guresci@gmail.com">Semih Güreşçi</maintainer>
   <license>MIT</license>
   <exec_depend>rclpy</exec_depend>

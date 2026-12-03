@@ -954,6 +954,8 @@ private:
   std::shared_ptr<VideoReviewState> videoReview_;
   struct VideoExportState;
   std::shared_ptr<VideoExportState> videoExport_;
+  struct LiveCamerasState;
+  std::shared_ptr<LiveCamerasState> liveCameras_;
   struct CameraPlacementState;
   std::shared_ptr<CameraPlacementState> cameraPlacement_;
   struct PhotoRegistrationState;
@@ -1479,6 +1481,11 @@ private:
   void retireLiveRobotPreviews();
   void drawLocalVideoReview();
   void drawVideoExport();
+  void drawLiveCameras();
+  void attachLiveCameraUploads(FrameRecordParams&);
+  void commitLiveCameraUploads();
+  void retireLiveCameraResources();
+  void appendLiveCameraTelemetry(nlohmann::json&) const;
   void attachVideoReviewUpload(FrameRecordParams&);
   void commitVideoReviewUpload();
   void retireVideoReviewResources();
