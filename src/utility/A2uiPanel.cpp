@@ -141,7 +141,7 @@ void drawComponent(const SurfaceStore& store, const Surface& surface, const Comp
     case ComponentType::Value: {
       const auto* value = store.resolve(surface, component.value);
       auto display = value && value->is_number_float() && component.unit == "ms"
-                         ? std::format("{:.2f}", value->get<double>())
+                         ? std::format("{:.4g}", value->get<double>())
                          : valueText(value);
       if (value && component.unit && !component.unit->empty()) display += " " + *component.unit;
       ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
