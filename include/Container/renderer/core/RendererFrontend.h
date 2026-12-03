@@ -1048,6 +1048,7 @@ private:
     bool valid{false};
     double cursorX{0.0};
     double cursorY{0.0};
+    VkExtent2D framebufferExtent{};
     uint32_t selectedMeshNode{container::scene::SceneGraph::kInvalidNode};
     uint32_t selectedBimObjectIndex{std::numeric_limits<uint32_t>::max()};
     uint64_t objectDataRevision{0};
@@ -1085,6 +1086,7 @@ private:
     bool bimPointCloudVisible{true};
     bool bimCurvesVisible{true};
     BimServiceRouteOverlaySettings bimServiceRoutes{};
+    bool serviceRoutesInOverview{false};
     bool sectionPlaneEnabled{false};
     glm::vec4 sectionPlane{0.0f, 1.0f, 0.0f, 0.0f};
     container::gpu::SceneClipState boxClip{};

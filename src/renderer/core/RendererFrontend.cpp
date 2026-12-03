@@ -4298,11 +4298,12 @@ BimServiceRouteOverlaySettings RendererFrontend::effectiveBimServiceRouteSetting
 
 BimServiceRouteOverlaySettings RendererFrontend::visibleBimServiceRouteSettings() const {
   auto settings = effectiveBimServiceRouteSettings();
-  const bool lit = referencePathActive()
+  using Mode = container::ui::GBufferViewMode;
+  const auto displayMode = frontendDisplayMode(subs_.guiManager.get(), configuredDisplayMode(svc_.config));
+  const bool visible = referencePathActive()
       ? referencePathDisplay() == ReferencePathDisplayMode::Beauty
-      : frontendDisplayMode(subs_.guiManager.get(), configuredDisplayMode(svc_.config)) ==
-            container::ui::GBufferViewMode::Lit;
-  settings.enabled = settings.enabled && lit;
+      : displayMode == Mode::Lit || displayMode == Mode::Overview;
+  settings.enabled = settings.enabled && visible;
   return settings;
 }
 
@@ -4312,8 +4313,27 @@ BimPickHit RendererFrontend::pickBimServiceRoute(
     const container::gpu::SceneClipState &boxClip) const {
   if (!settings.enabled || !subs_.bimManager || !subs_.bimManager->hasScene())
     return {};
+  auto extent = svc_.swapChainManager.extent();
+  if (!referencePathActive() &&
+      frontendDisplayMode(subs_.guiManager.get(), configuredDisplayMode(svc_.config)) ==
+          container::ui::GBufferViewMode::Overview) {
+    const auto tile = buildOverviewLitTileViewportScissor(extent);
+    if (!tile)
+      return {};
+    const auto &scissor = tile->scissor;
+    if (cursorX < scissor.offset.x || cursorX >= double(scissor.offset.x) + scissor.extent.width ||
+        cursorY < scissor.offset.y || cursorY >= double(scissor.offset.y) + scissor.extent.height)
+      return {};
+
+    // Keep the pick coordinates and hit radius in tile pixels. Use the same
+    // fractional viewport as rendering so the camera still spans the tile.
+    const auto &viewport = tile->viewport;
+    extent = scissor.extent;
+    cursorX = (cursorX - viewport.x) * extent.width / viewport.width;
+    cursorY = (cursorY - (viewport.y + viewport.height)) * extent.height / -viewport.height;
+  }
   return subs_.bimManager->pickServiceRoute(
-      buffers_.cameraData, svc_.swapChainManager.extent(), cursorX, cursorY, settings,
+      buffers_.cameraData, extent, cursorX, cursorY, settings,
       filter, sectionEnabled, sectionPlane, boxClip);
 }
 
@@ -7230,8 +7250,14 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
   const auto boxClip = effectiveSceneBoxClip();
   const bool boxClipChanged = !sameSceneBoxClip(hoverPickCache_.boxClip, boxClip);
   const auto routeSettings = visibleBimServiceRouteSettings();
+  const auto extent = svc_.swapChainManager.extent();
+  const bool serviceRoutesInOverview = routeSettings.enabled && !referencePathActive() &&
+      frontendDisplayMode(subs_.guiManager.get(), configuredDisplayMode(svc_.config)) ==
+          container::ui::GBufferViewMode::Overview;
   if (hoverPickCache_.valid && hoverPickCache_.cursorX == cursorX &&
       hoverPickCache_.cursorY == cursorY &&
+      hoverPickCache_.framebufferExtent.width == extent.width &&
+      hoverPickCache_.framebufferExtent.height == extent.height &&
       hoverPickCache_.selectedMeshNode == sceneState_.selectedMeshNode &&
       hoverPickCache_.selectedBimObjectIndex == selectedBimObjectIndex_ &&
       hoverPickCache_.objectDataRevision == objectRevision &&
@@ -7280,6 +7306,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
           currentBimLayers.pointCloudVisible &&
       hoverPickCache_.bimCurvesVisible == currentBimLayers.curvesVisible &&
       hoverPickCache_.bimServiceRoutes == routeSettings &&
+      hoverPickCache_.serviceRoutesInOverview == serviceRoutesInOverview &&
       hoverPickCache_.sectionPlaneEnabled == sectionPlaneEnabled &&
       (!sectionPlaneEnabled ||
        sameVec4(hoverPickCache_.sectionPlane, activeSectionPlane)) &&
@@ -7296,6 +7323,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
       .valid = true,
       .cursorX = cursorX,
       .cursorY = cursorY,
+      .framebufferExtent = extent,
       .selectedMeshNode = sceneState_.selectedMeshNode,
       .selectedBimObjectIndex = selectedBimObjectIndex_,
       .objectDataRevision = objectRevision,
@@ -7333,6 +7361,7 @@ void RendererFrontend::hoverMeshNodeAtCursor(double cursorX, double cursorY) {
       .bimPointCloudVisible = currentBimLayers.pointCloudVisible,
       .bimCurvesVisible = currentBimLayers.curvesVisible,
       .bimServiceRoutes = routeSettings,
+      .serviceRoutesInOverview = serviceRoutesInOverview,
       .sectionPlaneEnabled = sectionPlaneEnabled,
       .sectionPlane = activeSectionPlane,
       .boxClip = boxClip,

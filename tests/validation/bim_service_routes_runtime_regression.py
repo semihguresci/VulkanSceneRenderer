@@ -25,6 +25,9 @@ GUIDS = {name: f"{index:022d}" for index, name in enumerate(
      "project-relation", "storey-relation", "lower-containment", "upper-containment"), start=1)}
 FLOOR_PLAN = {"enabled": True, "elevation": "projected-ground", "depthTest": False,
               "color": [1., 0., 1.], "opacity": 1., "lineWidth": 3.}
+OVERVIEW_ENGINES = ("forward-raster", "deferred-raster")
+# The inner Lit tile in post_process.slang. Diagnostic columns are .32 apart.
+OVERVIEW_LIT = (.026, .046, .334, .264)
 
 
 def ifc_point(world_point):
@@ -205,7 +208,43 @@ def write_sequence(path, *, full):
     return samples
 
 
-def read_capture(image, model, technique, side):
+def overview_pixel(point, column=0):
+    x, y, _ = point
+    left, top, right, bottom = OVERVIEW_LIT
+    return [math.floor((left + .32 * column + (right - left) * (.5 + x / 8)) * WIDTH),
+            math.floor((top + (bottom - top) * (.5 + (2. - y) / 6)) * HEIGHT)]
+
+
+def overview_picks():
+    point = (point_on_segment(CABLE, .75)[0], 0., 0.)
+    return {"full-viewport": front_pixel(point), "albedo-tile": overview_pixel(point, column=1),
+            "lit-tile": overview_pixel(point)}
+
+
+def write_overview_sequence(path):
+    picks = overview_picks()
+    off, both = routes(enabled=False), routes()
+    projected = routes(plumbing=False, projection=PROJECTED)
+    plan_off = {**FLOOR_PLAN, "enabled": False}
+    stages = ("off", "both", *picks)
+    events, samples = [], {}
+    for engine_index, technique in enumerate(OVERVIEW_ENGINES):
+        frame = 1 + engine_index * len(stages) * 5
+        # Clear the previous engine's selection on an empty part of the Lit tile.
+        events.extend([dict(frame=frame, technique=technique, bimServiceRoutes=off, bimFloorPlan=plan_off),
+                       dict(frame=frame + 2, viewportPointer=dict(action="select", pixel=[23, 30])),
+                       dict(frame=frame + 5, bimServiceRoutes=both),
+                       dict(frame=frame + 10, bimServiceRoutes=projected)])
+        for index, pixel in enumerate(picks.values(), start=2):
+            events.append(dict(frame=frame + index * 5 + 2,
+                               viewportPointer=dict(action="select", pixel=pixel)))
+        for index, stage in enumerate(stages):
+            samples[technique, stage] = frame + index * 5 + 4
+    save(path, dict(schemaVersion=1, frames=max(samples.values()), sampleFrames=list(samples.values()), events=events))
+    return samples
+
+
+def read_capture(image, model, technique, side, *, overview=False):
     import numpy as np
     from PIL import Image
 
@@ -214,10 +253,11 @@ def read_capture(image, model, technique, side):
     scene = state["scene"]
     imported = scene["import"]
     require(state["technique"] == technique and state["validationEnabled"]
+            and receipt["bim"]["technique"] == technique
             and Path(scene["auxiliary"]).resolve() == model and imported["importedProducts"] == 5,
             f"Unexpected fixture import or render state: {image}: {imported}")
     require((receipt["width"], receipt["height"], receipt["source"], receipt["displayMode"], receipt["includesUi"])
-            == (WIDTH, HEIGHT, "viewport", 0, False), f"Wrong capture route: {image}")
+            == (WIDTH, HEIGHT, "viewport", 8 if overview else 0, False), f"Wrong capture route: {image}")
     camera = state["camera"]
     matrix = np.asarray(camera["unjitteredViewProjColumns"]).T
     np.testing.assert_allclose(matrix[3], [0., 0., 0., 1.], atol=1e-6, rtol=0., err_msg=str(image))
@@ -360,18 +400,72 @@ def check_capture_set(captures, *, full):
     return report
 
 
-def run_lane(renderer, output, model, camera, technique, side, report, *, layer_dir, generate_only, cache_dir):
+def check_overview(captures):
+    import numpy as np
+
+    left, top, right, bottom = OVERVIEW_LIT
+    x = (np.arange(WIDTH) + .5) / WIDTH
+    y = (np.arange(HEIGHT) + .5) / HEIGHT
+    tile = ((top <= y) & (y < bottom))[:, None] & ((left <= x) & (x < right))[None, :]
+    matrix = captures[OVERVIEW_ENGINES[0], "off"][1]
+    for label, (_, other, _) in captures.items():
+        require(np.array_equal(matrix, other), f"{label}: the calibrated Overview camera changed")
+    report = {}
+    picks = overview_picks()
+    for technique in OVERVIEW_ENGINES:
+        before, _, off = captures[technique, "off"]
+        after, _, on = captures[technique, "both"]
+        require(not off["serviceRoutes"]["enabled"] and on["serviceRoutes"]["enabled"]
+                and on["serviceRoutes"]["projection"] == SOURCE,
+                f"{technique}: wrong Overview overlay state")
+        require("selected" not in on["serviceRoutes"], f"{technique}: Overview visibility capture retained a selection")
+        colors = {discipline: int(stroke_mask(before, after, discipline)[tile].sum())
+                  for discipline in ("plumbing", "electrical")}
+        require(min(colors.values()) >= 20, f"{technique}: Overview Lit tile lost service-route linework: {colors}")
+        np.testing.assert_array_equal(after[~tile], before[~tile],
+                                      err_msg=f"{technique}: service-route overlay changed pixels outside Overview Lit")
+        require((on["serviceRoutes"]["plumbingSegments"], on["serviceRoutes"]["electricalSegments"]) == (2, 1),
+                f"{technique}: Overview route draws did not include both disciplines")
+
+        projected = captures[technique, "full-viewport"][0]
+        projected_ink = stroke_mask(before, projected, "electrical")
+        column, row = picks["lit-tile"]
+        ink_near_pick = int(projected_ink[row-3:row+4, column-3:column+4].sum())
+        require(ink_near_pick > 0, f"{technique}: {picks['lit-tile']} does not point to visible projected cable ink")
+
+        selection = {}
+        for label, pixel in picks.items():
+            _, _, metadata = captures[technique, label]
+            state = metadata["serviceRoutes"]
+            require(state["enabled"] and state["projection"] == PROJECTED
+                    and (state["plumbingSegments"], state["electricalSegments"]) == (0, 1),
+                    f"{technique}/{label}: projected Overview cable was unavailable: {state}")
+            selected = state.get("selected")
+            if label == "lit-tile":
+                require(selected and selected["guid"] == GUIDS["cable"] and selected["sourceId"]
+                        and selected["discipline"] == "electrical" and selected["authoredCenterline"],
+                        f"{technique}/{label}: {pixel} did not select the authored cable: {selected}")
+            else:
+                require(selected is None, f"{technique}/{label}: {pixel} picked a service outside Lit: {selected}")
+            selection[label] = dict(pixel=pixel, selected=selected)
+        report[technique] = dict(litTilePixels=colors, projectedPixelsNearPick=ink_near_pick, picks=selection)
+    return report
+
+
+def run_lane(renderer, output, model, camera, technique, side, report, *, layer_dir, generate_only, cache_dir,
+             overview=False):
     reference = technique in ("path-tracing", "ray-tracing")
     full = not side and not reference
-    name = technique + ("-right" if side else "-front")
+    name = "overview-front" if overview else technique + ("-right" if side else "-front")
     lane = output / name
     lane.mkdir()
     sequence, target, log = lane / "events.json", lane / "routes.png", lane / "renderer.log"
-    samples = write_sequence(sequence, full=full)
+    samples = write_overview_sequence(sequence) if overview else write_sequence(sequence, full=full)
     command = [str(renderer), "--model", str(camera), "--gltf-camera-node", "2" if side else "1",
                "--bim-model", str(model), "--import-scale", "1", "--hidden", "--validation",
                "--width", str(WIDTH), "--height", str(HEIGHT), "--msaa", "1", "--no-taa", "--no-bloom", "--no-ddgi",
-               "--render-technique", technique, "--display-mode", "lit", "--tone-map", "neutral", "--exposure", "1",
+               "--render-technique", technique, "--display-mode", "overview" if overview else "lit",
+               "--tone-map", "neutral", "--exposure", "1",
                "--sky", "plain", "--sky-horizon", ".15", ".15", ".15", "--directional-intensity", "4",
                "--directional-direction", "-.2", "-.25", "-1", "--environment-intensity", ".5",
                "--fixed-dt", ".016666667", "--capture-sequence", str(sequence), "--screenshot", str(target),
@@ -397,10 +491,16 @@ def run_lane(renderer, output, model, camera, technique, side, report, *, layer_
     messages = log.read_text(encoding="utf-8", errors="replace")
     require(process.returncode == 0 and not validation_log_error(messages)
             and 'Insert instance layer "VK_LAYER_KHRONOS_validation"' in messages, f"Vulkan capture failed: {log}")
-    captures = {label: read_capture(sample_path(target, frame, max(samples.values())), model, technique, side)
-                for label, frame in samples.items()}
-    record["measurements"] = check_capture_set(captures, full=full)
-    print(f"{name}: authored elevations, slope, discipline controls, and represented mesh verified", flush=True)
+    if overview:
+        captures = {label: read_capture(sample_path(target, frame, max(samples.values())), model, label[0], False,
+                                        overview=True) for label, frame in samples.items()}
+        record["measurements"] = check_overview(captures)
+        print(f"{name}: both raster engines confined route pixels and picking to the Lit tile", flush=True)
+    else:
+        captures = {label: read_capture(sample_path(target, frame, max(samples.values())), model, technique, side)
+                    for label, frame in samples.items()}
+        record["measurements"] = check_capture_set(captures, full=full)
+        print(f"{name}: authored elevations, slope, discipline controls, and represented mesh verified", flush=True)
 
 
 def main():
@@ -410,7 +510,9 @@ def main():
     parser.add_argument("--layer-dir", type=Path)
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--managed-output", action="store_true")
-    parser.add_argument("--reference-only", choices=("path-tracing", "ray-tracing"))
+    focused = parser.add_mutually_exclusive_group()
+    focused.add_argument("--reference-only", choices=("path-tracing", "ray-tracing"))
+    focused.add_argument("--overview-only", action="store_true", help="Run the live two-engine Overview lane")
     parser.add_argument("--native-ray-cache-dir", type=Path)
     args = parser.parse_args()
     if not args.generate_only and os.environ.get(OPT_IN) != "1":
@@ -433,9 +535,13 @@ def main():
         ("deferred-raster", True), ("forward-raster", True))
     cache_dir = args.native_ray_cache_dir.resolve() if args.native_ray_cache_dir else None
     try:
-        for technique, side in lanes:
-            run_lane(renderer, output, model, camera, technique, side, report,
-                     layer_dir=args.layer_dir, generate_only=args.generate_only, cache_dir=cache_dir)
+        if not args.overview_only:
+            for technique, side in lanes:
+                run_lane(renderer, output, model, camera, technique, side, report,
+                         layer_dir=args.layer_dir, generate_only=args.generate_only, cache_dir=cache_dir)
+        if not args.reference_only:
+            run_lane(renderer, output, model, camera, OVERVIEW_ENGINES[0], False, report,
+                     layer_dir=args.layer_dir, generate_only=args.generate_only, cache_dir=cache_dir, overview=True)
         report["passed"] = not args.generate_only
     finally:
         save(output / "results.json", report)
