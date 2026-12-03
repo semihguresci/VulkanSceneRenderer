@@ -99,18 +99,29 @@ def build_probe(build, work):
     ninja = release_ninja(build)
     # Keep the existing discussion of keyboard and mouse injection in one
     # playback implementation. Add only a window-focus setup and observations.
+    visibility_header = work / 'dataset_recipe_visibility_probe.h'
+    visibility_header.write_text('''#pragma once
+namespace dataset_recipe_test {
+inline bool centerPreview{};
+inline int visiblePreviewFrame{-1};
+}
+''', encoding='utf-8')
     private_header = work / 'dataset_recipe_keyboard_probe.h'
     keyboard = replace_once(PROBE_HEADER.read_text(encoding='utf-8'),
                             '#include "windows_keyboard_review_observation.h"',
-                            f'#include "{OBSERVATION_HEADER.as_posix()}"')
+                            f'#include "{OBSERVATION_HEADER.as_posix()}"\n'
+                            f'#include "{visibility_header.as_posix()}"')
     keyboard = replace_once(keyboard, '    } else if (action_ == "diagnostics-size") {',
                             f'    }} else if (action_ == "recipe-focus") {{\n'
                             f'      ImGui::SetWindowFocus("{PANEL}");\n'
+                            '    } else if (action_ == "recipe-center-preview") {\n'
+                            '      dataset_recipe_test::centerPreview = true;\n'
                             '    } else if (action_ == "diagnostics-size") {')
     keyboard = replace_once(keyboard, '      result["frame"] = context->FrameCount;',
                             f'''      if (auto* recipe = ImGui::FindWindowByName("{PANEL}")) {{
         result["recipeWindow"] = {{{{"dock", recipe->DockId}},
             {{"size", {{recipe->Size.x, recipe->Size.y}}}},
+            {{"previewVisible", dataset_recipe_test::visiblePreviewFrame == context->FrameCount}},
             {{"visible", !recipe->Hidden && !recipe->Collapsed && recipe->LastFrameActive == context->FrameCount}}}};
       }}
       result["frame"] = context->FrameCount;''')
@@ -142,8 +153,8 @@ def build_probe(build, work):
     panel = REPO / 'src/utility/GuiManagerDatasetRecipe.cpp'
     panel_code = panel.read_text(encoding='utf-8')
     controls = ('Button', 'SmallButton', 'InputText', 'InputInt', 'InputScalar', 'InputDouble', 'BeginCombo', 'TreeNode')
-    wrappers = [f'#include "{OBSERVATION_HEADER.as_posix()}"', '#include <imgui_stdlib.h>', '#include <utility>',
-                'namespace dataset_recipe_test {']
+    wrappers = [f'#include "{OBSERVATION_HEADER.as_posix()}"', f'#include "{visibility_header.as_posix()}"',
+                '#include <imgui_stdlib.h>', '#include <utility>', 'namespace dataset_recipe_test {']
     for name in controls:
         wrappers.append(f'template<class... Args> bool {name}(const char* label, Args&&... args) {{\n'
                         f'  return keyboard_review_test::ObserveWidget(label, ImGui::{name}(label, std::forward<Args>(args)...));\n'
@@ -162,9 +173,20 @@ template<class... Args> bool InputScalarN(const char* label, ImGuiDataType type,
   ImGui::PopID();
   return ImGui::InputScalarN(label, type, values, count, std::forward<Args>(args)...);
 }
+inline void Image(ImTextureID texture, const ImVec2& size) {
+  ImGui::Image(texture, size);
+  if (std::exchange(centerPreview, false)) ImGui::SetScrollHereY(0.5f);
+  const auto& clip = ImGui::GetCurrentWindowRead()->ClipRect;
+  const auto top = ImGui::GetItemRectMin();
+  const auto bottom = ImGui::GetItemRectMax();
+  if (top.x >= clip.Min.x - 0.5f && top.y >= clip.Min.y - 0.5f &&
+      bottom.x <= clip.Max.x + 0.5f && bottom.y <= clip.Max.y + 0.5f)
+    visiblePreviewFrame = ImGui::GetFrameCount();
+}
 }
 ''')
     panel_code = panel_code.replace('ImGui::InputScalarN(', 'dataset_recipe_test::InputScalarN(')
+    panel_code = panel_code.replace('ImGui::Image(', 'dataset_recipe_test::Image(')
     panel_code = '\n'.join(wrappers) + '\n' + panel_code
 
     sources = (
@@ -383,6 +405,11 @@ def edit_recipe(probe, work, model, expected_revision):
         source = Path(rendered['previewExr']).parent
         for file in ('frame-00000000.exr', 'sample.json'):
             copyfile(source / file, preview / file)
+        # Scroll only for the evidence image, after the keyboard workflow has
+        # already produced and verified the real uploaded preview texture.
+        editor.keyboard('recipe-center-preview')
+        editor.wait('fully visible RGB preview',
+                    lambda: editor.keyboard('wait', frames=3)['recipeWindow']['previewVisible'])
         editor.keyboard('screenshot', path=str(work / 'docked-recipe-preview.png'))
         editor.wait('docked preview screenshot', lambda: (work / 'docked-recipe-preview.png').is_file())
 

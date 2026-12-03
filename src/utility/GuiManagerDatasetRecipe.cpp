@@ -649,8 +649,14 @@ void GuiManager::drawDatasetRecipePanel() {
 
   using HistoryFocus = DatasetRecipePanelState::HistoryFocus;
   const auto historyFocus = state.busy ? HistoryFocus::None : std::exchange(panel.historyFocus, HistoryFocus::None);
-  const bool undoDisabled = historyFocus == HistoryFocus::Undo && !state.canUndo;
-  const bool redoDisabled = historyFocus == HistoryFocus::Redo && !state.canRedo;
+  const auto& navigation = *ImGui::GetCurrentContext();
+  const bool ownsNavigation = navigation.NavWindow == ImGui::GetCurrentWindow();
+  const auto focusMatches = [&](const char* label) {
+    return ownsNavigation && navigation.NavId == ImGui::GetID(label);
+  };
+  // A shortcut can exhaust history while its corresponding button still has focus.
+  const bool undoDisabled = !state.busy && !state.canUndo && (historyFocus == HistoryFocus::Undo || focusMatches("Undo"));
+  const bool redoDisabled = !state.busy && !state.canRedo && (historyFocus == HistoryFocus::Redo || focusMatches("Redo"));
   auto action = std::exchange(datasetRecipeRequest_, std::nullopt);
   const auto submit = [&](Request next) {
     if (!action) action = std::move(next);
