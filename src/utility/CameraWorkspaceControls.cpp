@@ -257,6 +257,7 @@ void CameraWorkspaceControls::drawTile(const CameraWorkspaceTileView& tile) {
   ImGui::PushID(id.c_str());
   const auto name = tile.robotId.empty() ? tile.cameraId : std::format("{} / {}", tile.robotId, tile.cameraId);
   ImGui::SeparatorText(name.c_str());
+  if (drawFrame(tile, pinned_ == tile.id)) drawnTiles_.push_back(tile.id);
   if (ImGui::Button(pinned_ == tile.id ? "Unpin###CameraTilePin" : "Pin###CameraTilePin"))
     pinned_ = pinned_ == tile.id ? std::nullopt : std::optional{tile.id};
   sameLineIfFits("Remove");
@@ -283,7 +284,6 @@ void CameraWorkspaceControls::drawTile(const CameraWorkspaceTileView& tile) {
   }
   ImGui::TextDisabled("%s%s", sourceName(tile.source), tile.sessionUnavailable ? " · Unsynchronized" : "");
   if (!tile.status.empty()) ImGui::TextWrapped("%s", tile.status.c_str());
-  if (drawFrame(tile, pinned_ == tile.id)) drawnTiles_.push_back(tile.id);
   if (!tile.detail.empty()) ImGui::TextWrapped("%s", tile.detail.c_str());
   if (tile.ageMs && tile.skewMs) ImGui::TextWrapped("Age %.0f ms  ·  Skew %+.0f ms", *tile.ageMs, *tile.skewMs);
   else if (tile.ageMs) ImGui::TextWrapped("Age %.0f ms", *tile.ageMs);
@@ -391,7 +391,8 @@ void CameraWorkspaceControls::draw(const CameraWorkspaceView& view, bool& open, 
   ImGui::SetNextWindowSize({std::min(800.f * dpi, work.x), std::min(730.f * dpi, work.y)}, ImGuiCond_FirstUseEver);
   if (requestFocus) ImGui::SetNextWindowFocus();
   if (ImGui::Begin(kCameraWorkspaceWindow, &open)) {
-    if (ImGui::CollapsingHeader("Sources", ImGuiTreeNodeFlags_DefaultOpen)) drawSources(view);
+    const auto sourcesFlags = view.tiles.empty() ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None;
+    if (ImGui::CollapsingHeader("Sources", sourcesFlags)) drawSources(view);
     if (!view.message.empty()) ImGui::TextWrapped("%s", view.message.c_str());
     drawGroup(view);
     int gridIndex = columns_ - 1;
