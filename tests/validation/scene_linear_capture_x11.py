@@ -331,6 +331,8 @@ class X11Desktop:
         evidence = {"clientRect": rect, "windowVisible": visible, "windowRegion": region,
                     "clientProbeOwners": ["renderer" if owner == window else "cover" if owner == self.cover
                                           else "other" for owner in owners]}
+        if state == "cropped":
+            evidence["visibleClientWidth"] = region[2]
         if state == "partially-offscreen":
             if x + width // 2 != self.screen_width:
                 return None

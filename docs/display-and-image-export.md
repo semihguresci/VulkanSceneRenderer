@@ -163,9 +163,15 @@ With `--probe-monitor-edge`, it uses the X screen's right boundary.
 To measure native clipping with `VK_TRUE`, build the test layer and pass its
 directory to the visibility test. The control changes the swapchain flag
 at creation and forwards the original scissors. The report lists changed
-pixels by capture type and desktop state. Vulkan permits the driver to retain
-obscured pixels with `VK_TRUE`. Add `--require-native-clipping` when qualifying
-a driver that exhibits a measurable clipping effect. [Vulkan swapchain specification](https://docs.vulkan.org/refpages/latest/refpages/source/VkSwapchainCreateInfoKHR.html)
+pixels by capture type and desktop state. Qualification counts viewport PNG or
+scene-linear EXR damage within the native region observed around each capture.
+Viewport PNG evidence requires a change larger than one 8-bit RGB level. EXR
+evidence includes stale or nonfinite pixels and finite differences past the
+adjacent representable float. The report keeps window PNG differences for
+diagnosis. Exposed pixels must match the visible control exactly. Vulkan permits
+the driver to retain obscured pixels with `VK_TRUE`. Add
+`--require-native-clipping` when qualifying a driver with a measurable clipping
+effect. [Vulkan swapchain specification](https://docs.vulkan.org/refpages/latest/refpages/source/VkSwapchainCreateInfoKHR.html)
 
 ```powershell
 $build = 'out/build/windows-release'
