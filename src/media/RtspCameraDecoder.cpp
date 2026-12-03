@@ -291,6 +291,7 @@ class PacketTap {
                HostArrival arrival) {
     const std::span<const uint8_t> bytes(packet.data, static_cast<std::size_t>(packet.size));
     idr_ = false;
+    idrProfile_.reset();
     if (bytes.empty()) return;
     std::size_t sideSize{};
     if (const auto* side = av_packet_get_side_data(&packet, AV_PKT_DATA_NEW_EXTRADATA, &sideSize))
@@ -306,6 +307,18 @@ class PacketTap {
           parser_->width > 0 && parser_->height > 0) {
         width = parser_->width;
         height = parser_->height;
+        // The H.264 parser can consume an unparseable access unit while leaving
+        // its previous profile and dimensions. Picture structure is reset per unit.
+        if (idr_ && parsedSize > 0 && parser_->picture_structure != AV_PICTURE_STRUCTURE_UNKNOWN &&
+            parserCodec_->profile >= 0 && parser_->format >= 0 &&
+            parser_->coded_width > 0 && parser_->coded_height > 0) {
+          const auto fieldOrder = parser_->field_order;
+          idrProfile_ = HardwareVideoProfile{.codec = AV_CODEC_ID_H264, .profile = parserCodec_->profile,
+              .pixelFormat = static_cast<AVPixelFormat>(parser_->format),
+              .width = static_cast<uint32_t>(parser_->coded_width), .height = static_cast<uint32_t>(parser_->coded_height),
+              .interlaced = parser_->picture_structure != AV_PICTURE_STRUCTURE_FRAME ||
+                  (fieldOrder != AV_FIELD_UNKNOWN && fieldOrder != AV_FIELD_PROGRESSIVE)};
+        }
       }
     }
     if (!format_ || format_->width != static_cast<uint32_t>(width) || format_->height != static_cast<uint32_t>(height) ||
@@ -339,6 +352,7 @@ class PacketTap {
   }
 
   bool idr() const noexcept { return idr_; }
+  const std::optional<HardwareVideoProfile>& idrProfile() const noexcept { return idrProfile_; }
 
   void restoreParameterSets(AVCodecContext& codec) const {
     if (!format_ || format_->extradata.empty()) return;
@@ -374,6 +388,7 @@ class PacketTap {
   std::unique_ptr<AVCodecContext, CodecCloser> parserCodec_;
   std::vector<uint8_t> sps_, pps_;
   std::shared_ptr<const CameraH264Parameters> format_;
+  std::optional<HardwareVideoProfile> idrProfile_;
   bool parametersChanged_{}, idr_{};
 };
 
@@ -461,6 +476,24 @@ struct RtspCameraDecoder::Impl {
     awaitIdr = true;
   }
 
+  std::string rejectionAtIdr() {
+    if (!tap || hardware.info().backend != VideoHardwareBackend::Vulkan) return {};
+    const auto& profile = tap->idrProfile();
+    if (!profile || profile == checkedVulkanProfile) return {};
+    checkedVulkanProfile = profile;
+    return hardware.vulkanProfileRejection(*profile);
+  }
+
+  void finishFormatFallback() {
+    waitForSoftwareIdr(std::exchange(formatFallback, {}));
+    openCodec(nullptr);
+    awaitIdr = false;
+    // The boundary packet already went to the recorder. Submit it only to the decoder.
+    const auto sent = avcodec_send_packet(codec.get(), packet.get());
+    av_packet_unref(packet.get());
+    watch.require(sent, Error::Connection);
+  }
+
   bool sendPacket(int& bytes, unsigned& packets) {
     for (;;) {
       watch.check();
@@ -513,6 +546,16 @@ struct RtspCameraDecoder::Impl {
 #else
       (void)arrival;
 #endif
+      if (auto reason = rejectionAtIdr(); !reason.empty()) {
+        // Keep this access unit and its arrival metadata until the old decoder
+        // returns any delayed frames. Sending the new SPS first can drop them.
+        formatFallback = std::move(reason);
+        const auto sent = avcodec_send_packet(codec.get(), nullptr);
+        watch.check();
+        hardware.check(sent, "Could not drain the previous camera format.");
+        watch.require(sent, Error::Connection);
+        return true;
+      }
       auto sent = avcodec_send_packet(codec.get(), packet.get());
       try {
         watch.check();
@@ -604,11 +647,23 @@ struct RtspCameraDecoder::Impl {
               hardware.receive(*frame);
               return convert();
             }
+            if (!formatFallback.empty()) {
+              if (received != AVERROR_EOF)
+                formatFallback += " The previous decoder returned no frame before draining completed.";
+              finishFormatFallback();
+              continue;
+            }
             if (received == AVERROR_EOF) break;
             if (received != AVERROR(EAGAIN) || draining) throw RtspCameraError(Error::Connection);
           }
           if (!sendPacket(bytes, packets)) break;
         } catch (const detail::HardwareDecodeFailure& error) {
+          if (!formatFallback.empty()) {
+            formatFallback += ' ';
+            formatFallback += error.what();
+            finishFormatFallback();
+            continue;
+          }
           waitForSoftwareIdr(error.what());
           if (draining) break;
         }
@@ -630,6 +685,8 @@ struct RtspCameraDecoder::Impl {
   std::unique_ptr<AVFrame, FrameCloser> frame{av_frame_alloc()};
   std::unique_ptr<SwsContext, decltype(&sws_freeContext)> scale{nullptr, sws_freeContext};
   std::optional<PacketTap> tap;
+  std::optional<HardwareVideoProfile> checkedVulkanProfile;
+  std::string formatFallback;
   AVStream* stream{};
   const AVCodec* decoder{};
   bool draining{}, awaitIdr{};

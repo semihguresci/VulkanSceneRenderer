@@ -226,6 +226,11 @@ input surfaces per encoder. The codec also manages its own reference pictures
 within the video profile. Codec reference and output memory sit outside the
 preview-image telemetry. Closing or replacing a source releases its codec and
 device after the worker finishes. Seeks and stream changes stay on the worker.
+For a live RTSP format change at an IDR, the decoder checks the new profile
+before it submits that access unit to Vulkan. If the profile requires software,
+it returns the delayed Vulkan frames and then decodes the retained IDR in
+software. The RTSP connection stays open and the recorder receives each
+compressed access unit once.
 
 **Stream details** in Camera player and the local video player show the actual
 backend, device and fallback reason. Export receipts and encoded camera segment
@@ -274,6 +279,18 @@ On the RTX 2080 SUPER, all 24 frames in the 384 × 224 to 576 × 336 clip
 used Vulkan. In the 4:4:4 clip, ten frames used Vulkan and the remaining
 fourteen used software, including two delayed 4:2:0 frames. Both runs preserved
 all timestamps and frame IDs.
+
+Run the live counterpart with a MediaMTX executable and the FFmpeg tools above.
+It publishes one TCP stream with a reordered 4:2:0 sequence followed by a
+4:4:4 IDR. It compares every decoded frame around the change with software and
+with an independent decode of the received stream. A second camera keeps
+decoding through Vulkan while the first falls back.
+
+```powershell
+python -B tests/validation/rtsp_video_hardware_regression.py `
+  --media-probe "$build/tests/video_hardware_probe.exe" --mediamtx $mediamtx `
+  --ffmpeg $x264 --ffprobe $ffprobe --output out/rtsp-video-profile-switch
+```
 
 Pass `--no-video-icd FILE` with a driver manifest that exposes no Vulkan
 Video extensions. The Windows run used the SwiftShader software ICD. Both

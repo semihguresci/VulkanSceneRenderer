@@ -76,6 +76,12 @@ class HardwareDecode {
   const VideoHardwareInfo& info() const noexcept { return info_; }
   bool enabled() const noexcept { return backend_ != VideoHardwareBackend::Software; }
 
+  std::string vulkanProfileRejection(const HardwareVideoProfile& profile) const {
+    if (info_.backend != VideoHardwareBackend::Vulkan) return {};
+    auto reason = checkHardwareVideoProfile(device_, VideoHardwareDirection::Decode, profile);
+    return reason.empty() ? std::string{} : failure(reason);
+  }
+
   void check(int result, const char* operation) const {
     if (backend_ == VideoHardwareBackend::Software) return;
     const bool failed = result < 0 && result != AVERROR(EAGAIN) && result != AVERROR_EOF;

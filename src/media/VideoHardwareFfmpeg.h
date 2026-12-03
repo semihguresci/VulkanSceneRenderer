@@ -35,6 +35,8 @@ struct HardwareVideoProfile {
   AVPixelFormat pixelFormat{AV_PIX_FMT_NONE};
   uint32_t width{}, height{};
   bool interlaced{};
+
+  bool operator==(const HardwareVideoProfile&) const = default;
 };
 
 // Empty means the Vulkan queue and profile are supported. A codec's own
