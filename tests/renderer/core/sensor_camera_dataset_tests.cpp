@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -110,6 +111,42 @@ TEST(SensorCameraDataset, RoundTripsAlignedFloatRgbDepthAndExactUintLabelsWithIn
   EXPECT_EQ(metadata.at("worldFromCamera").at(3), nlohmann::json::array({10., 20., 30., 1.}));
   EXPECT_EQ(metadata.at("channels").at("InstanceID"), "UINT");
   EXPECT_EQ(metadata.at("backgroundId"), 0);
+}
+
+TEST(SensorCameraDataset, StereoExrAndPairMetadataRetainSignedZeroAndInvalidCorrespondences) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const auto valid = static_cast<uint32_t>(StereoMatchStatus::Valid);
+  const auto occluded = static_cast<uint32_t>(StereoMatchStatus::Occluded);
+  const auto outOfImage = static_cast<uint32_t>(StereoMatchStatus::OutOfImage);
+  StereoCorrespondence planes{{{0.0f, nan, 2.5f}, {valid, occluded, valid}},
+                              {{-2.5f, nan, 0.0f}, {valid, outOfImage, valid}}};
+  const SensorCameraFrame left{.tick = 12, .seconds = .2, .sampleIndex = 2};
+  const auto right = sensorStereoRightFrame(left, .12);
+  const auto encoded = encodeStereoCorrespondenceFrame(planes, 3, 1, left, right);
+  Decoded image;
+  ASSERT_NO_THROW(image.read(encoded));
+  EXPECT_EQ(image.header.num_channels, 4);
+  EXPECT_FLOAT_EQ(image.floats("LeftDisparity")[0], 0);
+  EXPECT_EQ(image.integers("LeftStatus")[0], valid);
+  EXPECT_TRUE(std::isnan(image.floats("LeftDisparity")[1]));
+  EXPECT_EQ(image.integers("LeftStatus")[1], occluded);
+  EXPECT_FLOAT_EQ(image.floats("LeftDisparity")[2], 2.5);
+  EXPECT_FLOAT_EQ(image.floats("RightDisparity")[0], -2.5);
+  EXPECT_TRUE(std::isnan(image.floats("RightDisparity")[1]));
+  EXPECT_EQ(image.integers("RightStatus")[1], outOfImage);
+  EXPECT_FLOAT_EQ(image.floats("RightDisparity")[2], 0);
+  EXPECT_EQ(image.integers("RightStatus")[2], valid);
+  const auto metadata = nlohmann::json::parse(encoded.metadataJson);
+  EXPECT_EQ(metadata.at("schema"), "container.stereo-camera-frame");
+  EXPECT_EQ(metadata.at("tick"), 12);
+  EXPECT_EQ(metadata.at("sampleIndex"), 2);
+  EXPECT_EQ(metadata.at("leftWorldFromCamera").at(3), nlohmann::json::array({0., 0., 0., 1.}));
+  EXPECT_EQ(metadata.at("rightWorldFromCamera").at(3), nlohmann::json::array({.12, 0., 0., 1.}));
+  auto wrongTick = right;
+  ++wrongTick.tick;
+  EXPECT_THROW((void)encodeStereoCorrespondenceFrame(planes, 3, 1, left, wrongTick), std::invalid_argument);
+  planes.left.status[1] = valid;
+  EXPECT_THROW((void)encodeStereoCorrespondenceFrame(planes, 3, 1, left, right), std::invalid_argument);
 }
 
 TEST(SensorCameraDataset, InverseLensPullUsesBilinearRgbAndOneNearestDepthLabelCoordinate) {

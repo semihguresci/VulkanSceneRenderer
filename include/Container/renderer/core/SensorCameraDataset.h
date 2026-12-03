@@ -3,6 +3,7 @@
 #include "Container/renderer/core/SceneDataCapture.h"
 #include "Container/robotics/BimSensorLabels.h"
 #include "Container/robotics/SensorCamera.h"
+#include "Container/robotics/StereoCorrespondence.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -57,5 +58,11 @@ struct GltfSensorObjectLabel {
     std::span<const GltfSensorObjectLabel> objectLabels,
     const robotics::SensorCameraSettings& settings, const robotics::SensorCameraFrame& frame,
     bool includeNormals);
+
+// Stereo pairs store signed FLOAT disparity and exact UINT match status
+// for each eye. Pair metadata carries both metric posed camera matrices.
+[[nodiscard]] EncodedSensorCameraFrame encodeStereoCorrespondenceFrame(
+    const robotics::StereoCorrespondence& correspondence, uint32_t width, uint32_t height,
+    const robotics::SensorCameraFrame& left, const robotics::SensorCameraFrame& right);
 
 } // namespace container::renderer

@@ -3650,6 +3650,12 @@ add_custom_test(sensor_camera_tests
     VulkanSceneRenderer_robotics_sensors nlohmann_json::nlohmann_json
 )
 
+add_custom_test(stereo_correspondence_tests
+    ${TESTS_DIR}/robotics/stereo_correspondence_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_sensors
+)
+set_tests_properties(stereo_correspondence_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
+
 add_custom_test(camera_placement_tests
     ${TESTS_DIR}/robotics/camera_placement_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_robotics_sensors
@@ -3809,6 +3815,16 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(bim_sensor_camera_gpu_regression PROPERTIES
         LABELS "robotics;requires-vulkan;requires-display"
         RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
+    if(WIN32)
+        add_test(NAME bim_stereo_camera_gpu_regression
+            COMMAND "${Python3_EXECUTABLE}" -B
+                "${TEST_VALIDATION_DIR}/bim_stereo_camera_windows_runtime_regression.py"
+                --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+                --output "${TEST_RESULTS_DIR}/bim-stereo-camera" --managed-output)
+        set_tests_properties(bim_stereo_camera_gpu_regression PROPERTIES
+            LABELS "robotics;requires-vulkan;requires-display"
+            RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
+    endif()
     if(WIN32 AND ENABLE_PHYSICS)
         add_test(NAME bim_moving_door_gpu_regression
             COMMAND "${Python3_EXECUTABLE}" -B

@@ -144,6 +144,33 @@ Json matrix(const glm::dmat4& value) {
   return columns;
 }
 
+EncodedSensorCameraFrame encodeUncompressedExr(uint32_t width, uint32_t height,
+                                               std::span<EXRChannelInfo> channels, std::span<int> types,
+                                               std::span<unsigned char*> images) {
+  EXRHeader header;
+  InitEXRHeader(&header);
+  header.num_channels = static_cast<int>(channels.size());
+  header.channels = channels.data();
+  header.pixel_types = types.data();
+  header.requested_pixel_types = types.data();
+  header.compression_type = TINYEXR_COMPRESSIONTYPE_NONE;
+  EXRImage image;
+  InitEXRImage(&image);
+  image.width = static_cast<int>(width);
+  image.height = static_cast<int>(height);
+  image.num_channels = header.num_channels;
+  image.images = images.data();
+  EncodedSensorCameraFrame encoded;
+  unsigned char* bytes = nullptr;
+  const char* error = nullptr;
+  encoded.exrSize = SaveEXRImageToMemory(&image, &header, &bytes, &error);
+  encoded.exr.reset(bytes);
+  const std::unique_ptr<const char, decltype(&FreeEXRErrorMessage)> message(error, &FreeEXRErrorMessage);
+  if (!encoded.exr || encoded.exrSize == 0)
+    throw std::runtime_error(std::string("Sensor camera EXR encoding failed: ") + (message ? message.get() : "unknown error"));
+  return encoded;
+}
+
 template <class Label>
 EncodedSensorCameraFrame encodeFrame(
     std::span<const float> rgba, std::span<const SceneDataCapturePixel> surfaces,
@@ -267,27 +294,8 @@ EncodedSensorCameraFrame encodeFrame(
   addChannel("R", TINYEXR_PIXELTYPE_FLOAT, colorsAndDepth[0]);
   if constexpr (!gltf) addChannel(classChannel, TINYEXR_PIXELTYPE_UINT, classes);
   addChannel("Z", TINYEXR_PIXELTYPE_FLOAT, colorsAndDepth[3]);
-  EXRHeader header;
-  InitEXRHeader(&header);
-  header.num_channels = channelCount;
-  header.channels = channels.data();
-  header.pixel_types = types.data();
-  header.requested_pixel_types = types.data();
-  header.compression_type = TINYEXR_COMPRESSIONTYPE_NONE;
-  EXRImage image;
-  InitEXRImage(&image);
-  image.width = int(settings.width);
-  image.height = int(settings.height);
-  image.num_channels = header.num_channels;
-  image.images = images.data();
-  EncodedSensorCameraFrame encoded;
-  unsigned char* bytes = nullptr;
-  const char* error = nullptr;
-  encoded.exrSize = SaveEXRImageToMemory(&image, &header, &bytes, &error);
-  encoded.exr.reset(bytes);
-  const std::unique_ptr<const char, decltype(&FreeEXRErrorMessage)> message(error, &FreeEXRErrorMessage);
-  if (!encoded.exr || encoded.exrSize == 0)
-    throw std::runtime_error(std::string("Sensor camera EXR encoding failed: ") + (message ? message.get() : "unknown error"));
+  auto encoded = encodeUncompressedExr(settings.width, settings.height,
+      std::span(channels).first(channelCount), std::span(types).first(channelCount), std::span(images).first(channelCount));
   Json distortion = nullptr;
   if (settings.distortion) {
     const auto& lens = *settings.distortion;
@@ -363,6 +371,51 @@ EncodedSensorCameraFrame encodeGltfSensorCameraFrame(
     const robotics::SensorCameraSettings& settings, const robotics::SensorCameraFrame& frame,
     bool includeNormals) {
   return encodeFrame(rgba, surfaces, objectLabels, settings, frame, includeNormals);
+}
+
+EncodedSensorCameraFrame encodeStereoCorrespondenceFrame(
+    const robotics::StereoCorrespondence& correspondence, uint32_t width, uint32_t height,
+    const robotics::SensorCameraFrame& left, const robotics::SensorCameraFrame& right) {
+  robotics::validateSensorCameraFrame(left);
+  robotics::validateSensorCameraFrame(right);
+  if (left.tick != right.tick || left.sampleIndex != right.sampleIndex || left.seconds != right.seconds)
+    throw std::invalid_argument("Stereo correspondence requires two eyes at the same committed camera tick");
+  const auto count = uint64_t(width) * height;
+  if (!width || !height || width > 8192 || height > 8192 || count > 8'388'608)
+    throw std::invalid_argument("Stereo correspondence image dimensions are outside the sensor limits");
+  for (const auto* plane : {&correspondence.left, &correspondence.right}) {
+    if (plane->disparityPixels.size() != count || plane->status.size() != count)
+      throw std::invalid_argument("Stereo disparity and status dimensions differ from the calibrated raster");
+    for (size_t i = 0; i < count; ++i) {
+      const auto status = plane->status[i];
+      const auto disparity = plane->disparityPixels[i];
+      if (status > static_cast<uint32_t>(robotics::StereoMatchStatus::Unresolved) ||
+          (status == static_cast<uint32_t>(robotics::StereoMatchStatus::Valid) ?
+              !std::isfinite(disparity) : !std::isnan(disparity)))
+        throw std::invalid_argument("Stereo disparity values do not match their validity codes");
+    }
+  }
+  constexpr std::array names{"LeftDisparity", "LeftStatus", "RightDisparity", "RightStatus"};
+  std::array<EXRChannelInfo, names.size()> channels{};
+  for (size_t channel = 0; channel < names.size(); ++channel)
+    std::memcpy(channels[channel].name, names[channel], std::strlen(names[channel]) + 1);
+  std::array types{TINYEXR_PIXELTYPE_FLOAT, TINYEXR_PIXELTYPE_UINT, TINYEXR_PIXELTYPE_FLOAT, TINYEXR_PIXELTYPE_UINT};
+  // TinyEXR's memory writer takes mutable plane pointers but only reads them.
+  const auto planeBytes = []<class T>(const std::vector<T>& data) {
+    return reinterpret_cast<unsigned char*>(const_cast<T*>(data.data()));
+  };
+  std::array images{planeBytes(correspondence.left.disparityPixels), planeBytes(correspondence.left.status),
+                    planeBytes(correspondence.right.disparityPixels), planeBytes(correspondence.right.status)};
+  auto encoded = encodeUncompressedExr(width, height, channels, types, images);
+  const Json metadata{{"schema", "container.stereo-camera-frame"}, {"version", 1},
+      {"tick", left.tick}, {"seconds", left.seconds}, {"sampleIndex", left.sampleIndex},
+      {"width", width}, {"height", height}, {"imageOrigin", "top-left"}, {"pixelCenters", "i+0.5,j+0.5"},
+      {"cameraAxes", "+X right, +Y up, -Z forward"}, {"worldFrame", "REP-103 metres"}, {"matrixLayout", "column-major"},
+      {"leftWorldFromCamera", matrix(left.worldFromCamera)}, {"rightWorldFromCamera", matrix(right.worldFromCamera)},
+      {"channels", {{"LeftDisparity", "signed pixels FLOAT"}, {"RightDisparity", "signed pixels FLOAT"},
+                    {"LeftStatus", "UINT"}, {"RightStatus", "UINT"}}}};
+  encoded.metadataJson = metadata.dump(2) + '\n';
+  return encoded;
 }
 
 } // namespace container::renderer

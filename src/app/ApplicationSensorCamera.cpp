@@ -34,18 +34,25 @@ void Application::sensorCameraCaptureLoop() {
   renderer_->settlePendingModelLoads();
   try {
     renderer_->beginSensorCameraCapture(directory);
-    for (const auto& frame : config_.sensorCameraPlayback->frames) {
-      if (window_) {
-        window_->pollEvents();
-        if (window_->shouldClose())
-          throw std::runtime_error("Window closed before sensor camera playback was complete");
-      }
-      renderer_->requestSensorCameraFrame(frame);
+    using Eye = container::renderer::RendererFrontend::SensorCameraEye;
+    const auto submit = [&](const container::robotics::SensorCameraFrame& frame, Eye eye) {
+      renderer_->requestSensorCameraFrame(frame, eye);
       bool submitted = false;
       for (uint32_t retry = 0; retry < 4 && !submitted; ++retry)
         submitted = renderer_->drawFrame(framebufferResized_);
       if (!submitted)
         throw std::runtime_error("Sensor camera could not submit after swapchain recovery");
+    };
+    const auto& playback = *config_.sensorCameraPlayback;
+    for (const auto& frame : playback.frames) {
+      if (window_) {
+        window_->pollEvents();
+        if (window_->shouldClose())
+          throw std::runtime_error("Window closed before sensor camera playback was complete");
+      }
+      submit(frame, Eye::Left);
+      if (playback.stereo)
+        submit(container::robotics::sensorStereoRightFrame(frame, playback.stereo->baselineMeters), Eye::Right);
     }
     renderer_->finishSensorCameraCapture();
   } catch (...) {

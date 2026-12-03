@@ -1759,6 +1759,8 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
     }
     config.sensorCameraPlayback = std::make_shared<const container::robotics::SensorCameraPlayback>(
         container::robotics::loadSensorCameraPlayback(sensorCameraSpec, sensorTrajectory));
+    if (config.sensorCameraPlayback->stereo && !config.sensorBenchmarkPath.empty())
+      throw std::invalid_argument("--sensor-benchmark supports single-camera recordings only");
     if (gltfCapture && config.sensorCameraPlayback->settings.appearance &&
         config.sensorCameraPlayback->settings.appearance->materialVariation != 0.0)
       throw std::invalid_argument("glTF sensor capture supports lighting variation and the authored materials");
