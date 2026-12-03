@@ -3656,6 +3656,12 @@ add_custom_test(camera_placement_tests
 )
 set_tests_properties(camera_placement_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
 
+add_custom_test(camera_layout_tests
+    ${TESTS_DIR}/robotics/camera_layout_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_sensors
+)
+set_tests_properties(camera_layout_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
+
 add_custom_test(photo_registration_tests
     ${TESTS_DIR}/robotics/photo_registration_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_robotics_sensors

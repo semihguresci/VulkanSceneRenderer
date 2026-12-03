@@ -24,6 +24,7 @@ struct CameraPlacementCandidate {
   std::string name;
   SensorCameraSettings settings;
   SensorCameraFrame frame;
+  bool includedInLayout{true};
 };
 
 struct CameraPlacementTerrainLayerRef {
@@ -46,18 +47,39 @@ struct CameraPlacementOutdoor {
   bool operator==(const CameraPlacementOutdoor&) const = default;
 };
 
+struct CameraPlacementTargetRequirement {
+  uint32_t instanceId{};
+  double weight{1.0};
+  double minimumPixelsPerMetre{};
+  uint32_t requiredViews{1};
+  double requiredFraction{1.0};
+  bool operator==(const CameraPlacementTargetRequirement&) const = default;
+};
+
+struct CameraPlacementBimLayout {
+  std::filesystem::path sourcePath;
+  util::ContentFingerprint sourceFingerprint;
+  uint32_t cameraBudget{1};
+  // Normalized by instance ID on load.
+  std::vector<CameraPlacementTargetRequirement> targets;
+  bool operator==(const CameraPlacementBimLayout&) const = default;
+};
+
 struct CameraPlacementRecipe {
-  // Version 1 uses the glTF label map. Version 2 uses an IFC workspace and
-  // its source-qualified target instances. Paths returned by load are absolute.
+  // Version 1 uses a glTF label map. Version 2 uses an IFC terrain workspace.
+  // Version 3 stores a weighted BIM layout with an optional terrain scenario.
+  // Paths returned by load are absolute.
   std::filesystem::path labelPath;
   std::string labelSha256;
   std::vector<CameraPlacementCandidate> candidates;
   // Normalized into ascending order by the loader.
   std::vector<uint32_t> targetInstanceIds;
   std::optional<CameraPlacementOutdoor> outdoor;
+  std::optional<CameraPlacementBimLayout> bimLayout;
 };
 
 [[nodiscard]] bool isCameraPlacementSurfaceDate(std::string_view value) noexcept;
+[[nodiscard]] bool isCameraPlacementTargetRequirementValid(const CameraPlacementTargetRequirement& value) noexcept;
 [[nodiscard]] CameraPlacementRecipe loadCameraPlacementRecipe(const std::filesystem::path& path);
 void writeCameraPlacementRecipe(const std::filesystem::path& path, const CameraPlacementRecipe& recipe);
 void writeCameraPlacementSensorSpec(const std::filesystem::path& path, const CameraPlacementCandidate& candidate);

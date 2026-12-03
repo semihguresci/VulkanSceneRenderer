@@ -8,6 +8,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -63,6 +64,19 @@ protected:
                 .surfaceDate = "2024-02-29", .cameraBudget = 2}};
   }
 
+  CameraPlacementRecipe bimRecipe() const {
+    auto alternative = camera();
+    alternative.name = "High-resolution lens";
+    alternative.settings = fitCameraPlacementCalibration(alternative.settings, 128, 96);
+    alternative.includedInLayout = false;
+    return {.candidates = {camera(), alternative}, .targetInstanceIds = {8, 2},
+            .bimLayout = CameraPlacementBimLayout{
+                .sourcePath = directory / "site" / "inspection-room.IFC",
+                .sourceFingerprint = {std::string(64, 'e'), 932},
+                .cameraBudget = 2,
+                .targets = {{8, 2.5, 120.0, 2, 0.6}, {2, 1.0, 60.0, 1, 0.9}}}};
+  }
+
   std::filesystem::path directory;
   std::filesystem::path recipePath;
   std::filesystem::path sensorPath;
@@ -94,6 +108,9 @@ TEST_F(CameraPlacementFile, SavesLabelReferenceExactPosesAndCaptureCalibration) 
   const auto serialized = Json::parse(input);
   EXPECT_EQ(serialized.at("version"), 1);
   EXPECT_FALSE(serialized.contains("outdoor"));
+  EXPECT_FALSE(serialized.contains("bimLayout"));
+  EXPECT_FALSE(serialized.at("candidates").at(0).contains("includedInLayout"));
+  EXPECT_TRUE(loaded.candidates.front().includedInLayout);
   EXPECT_EQ(serialized.at("labelPath"), "models/assembly labels.json");
 
   writeCameraPlacementSensorSpec(sensorPath, loaded.candidates[1]);
@@ -125,6 +142,9 @@ TEST_F(CameraPlacementFile, SavesAnExactOutdoorScenarioAndKeepsTheDatedDsmInGrou
   const auto serialized = Json::parse(input);
   EXPECT_EQ(serialized.at("version"), 2);
   EXPECT_FALSE(serialized.contains("labelPath"));
+  EXPECT_FALSE(serialized.contains("bimLayout"));
+  EXPECT_FALSE(serialized.at("candidates").at(0).contains("includedInLayout"));
+  EXPECT_TRUE(loaded.candidates.front().includedInLayout);
   EXPECT_EQ(serialized.at("outdoor").at("workspace").at("path"), "site/district.vsrfederation");
   input.close();
 
@@ -181,6 +201,88 @@ TEST_F(CameraPlacementFile, KeepsTheReferencedWorkspaceWhenTheOutputAliasesIt) {
   EXPECT_THROW(writeCameraPlacementRecipe(recipe.outdoor->workspacePath, recipe), std::invalid_argument);
   EXPECT_EQ(util::FingerprintFileContent(recipe.outdoor->workspacePath), fingerprint);
   std::filesystem::remove(recipe.outdoor->workspacePath);
+}
+
+TEST_F(CameraPlacementFile, SavesWeightedIndoorLayoutAndRelocatesThePinnedIfcSource) {
+  const auto recipe = bimRecipe();
+  writeCameraPlacementRecipe(recipePath, recipe);
+  std::ifstream input(recipePath, std::ios::binary);
+  const auto document = Json::parse(input);
+  input.close();
+  EXPECT_EQ(document.at("version"), 3);
+  EXPECT_TRUE(document.at("outdoor").is_null());
+  EXPECT_EQ(document.at("bimLayout").at("source").at("path"), "site/inspection-room.IFC");
+  EXPECT_EQ(document.at("targetInstanceIds"), Json::array({2, 8}));
+  EXPECT_EQ(document.at("bimLayout").at("targets").at(1).at("weight"), 2.5);
+  EXPECT_EQ(document.at("candidates").at(1).at("includedInLayout"), false);
+
+  const auto relocated = directory.parent_path() / (directory.filename().string() + "-relocated");
+  std::filesystem::rename(directory, relocated);
+  directory = relocated;
+  recipePath = directory / recipePath.filename();
+  const auto loaded = loadCameraPlacementRecipe(recipePath);
+  EXPECT_FALSE(loaded.outdoor);
+  ASSERT_TRUE(loaded.bimLayout);
+  EXPECT_EQ(loaded.bimLayout->sourcePath, directory / "site" / "inspection-room.IFC");
+  EXPECT_EQ(loaded.bimLayout->sourceFingerprint, recipe.bimLayout->sourceFingerprint);
+  EXPECT_EQ(loaded.bimLayout->cameraBudget, 2u);
+  EXPECT_EQ(loaded.bimLayout->targets, (std::vector{recipe.bimLayout->targets[1], recipe.bimLayout->targets[0]}));
+  ASSERT_EQ(loaded.candidates.size(), 2u);
+  EXPECT_TRUE(loaded.candidates[0].includedInLayout);
+  EXPECT_FALSE(loaded.candidates[1].includedInLayout);
+  EXPECT_EQ(loaded.candidates[1].settings.width, 128u);
+}
+
+TEST_F(CameraPlacementFile, BimLayoutAndOutdoorScenarioMustPinTheSameWorkspaceAndBudget) {
+  auto recipe = outdoorRecipe();
+  recipe.bimLayout = bimRecipe().bimLayout;
+  EXPECT_THROW(writeCameraPlacementRecipe(recipePath, recipe), std::invalid_argument);
+  recipe.bimLayout->sourcePath = recipe.outdoor->workspacePath;
+  EXPECT_THROW(writeCameraPlacementRecipe(recipePath, recipe), std::invalid_argument);
+  recipe.bimLayout->sourceFingerprint = recipe.outdoor->workspaceFingerprint;
+  recipe.bimLayout->cameraBudget = 1;
+  EXPECT_THROW(writeCameraPlacementRecipe(recipePath, recipe), std::invalid_argument);
+  recipe.bimLayout->cameraBudget = 2;
+  writeCameraPlacementRecipe(recipePath, recipe);
+  const auto loaded = loadCameraPlacementRecipe(recipePath);
+  EXPECT_EQ(loaded.outdoor, recipe.outdoor);
+  ASSERT_TRUE(loaded.bimLayout);
+  EXPECT_EQ(loaded.bimLayout->sourcePath, loaded.outdoor->workspacePath);
+}
+
+TEST_F(CameraPlacementFile, RejectsInvalidOrMismatchedBimRequirementsAndProtectsTheSource) {
+  auto recipe = bimRecipe();
+  recipe.bimLayout->targets[1].instanceId = 8;
+  EXPECT_THROW(writeCameraPlacementRecipe(recipePath, recipe), std::invalid_argument);
+  recipe.bimLayout->targets[1].instanceId = 2;
+  recipe.bimLayout->targets[1].weight = 0.0;
+  EXPECT_THROW(writeCameraPlacementRecipe(recipePath, recipe), std::invalid_argument);
+  recipe.bimLayout->targets[1].weight = 1.0;
+  recipe.bimLayout->targets[1].minimumPixelsPerMetre = std::numeric_limits<double>::infinity();
+  EXPECT_THROW(writeCameraPlacementRecipe(recipePath, recipe), std::invalid_argument);
+  recipe.bimLayout->targets[1].minimumPixelsPerMetre = 60.0;
+  recipe.bimLayout->targets[1].requiredFraction = 1.01;
+  EXPECT_THROW(writeCameraPlacementRecipe(recipePath, recipe), std::invalid_argument);
+  recipe.bimLayout->targets[1].requiredFraction = 1.0;
+  writeCameraPlacementRecipe(recipePath, recipe);
+  std::ifstream input(recipePath, std::ios::binary);
+  auto document = Json::parse(input);
+  input.close();
+  document["bimLayout"]["targets"][1]["requiredViews"] = 33;
+  std::ofstream(recipePath, std::ios::binary | std::ios::trunc) << document.dump();
+  EXPECT_THROW((void)loadCameraPlacementRecipe(recipePath), std::invalid_argument);
+  document["bimLayout"]["targets"][1]["requiredViews"] = 2;
+  document["candidates"][1]["includedInLayout"] = 0;
+  std::ofstream(recipePath, std::ios::binary | std::ios::trunc) << document.dump();
+  EXPECT_THROW((void)loadCameraPlacementRecipe(recipePath), std::invalid_argument);
+
+  recipe.bimLayout->sourcePath = directory / "room.ifc";
+  std::ofstream(recipe.bimLayout->sourcePath, std::ios::binary) << "IFC source witness";
+  const auto fingerprint = util::FingerprintFileContent(recipe.bimLayout->sourcePath);
+  recipe.bimLayout->sourceFingerprint = fingerprint;
+  EXPECT_THROW(writeCameraPlacementRecipe(recipe.bimLayout->sourcePath, recipe), std::invalid_argument);
+  EXPECT_EQ(util::FingerprintFileContent(recipe.bimLayout->sourcePath), fingerprint);
+  std::filesystem::remove(recipe.bimLayout->sourcePath);
 }
 
 TEST(CameraPlacement, AcceptsKnownSurfaceDatePrecision) {
