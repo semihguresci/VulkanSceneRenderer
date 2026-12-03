@@ -2,6 +2,7 @@
 
 import argparse
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -228,6 +229,62 @@ def test_equipment(tool, model, work):
     assert recovered["contact"][0]["payload"]["value"] == "closed" and identity(model) == before
 
 
+def test_equipment_stream(tool, model, work):
+    feed = model.with_name("doorway-equipment.jsonl")
+    bindings = model.with_name("doorway-equipment-bindings.json")
+    expected = work / "doorway-equipment.json"
+    destination = work / "equipment-stream/record.json"
+    checkpoint = {"schema": "container.bim-twin-ingest-control", "version": 1, "action": "checkpoint"}
+    rows = [json.loads(row) for row in feed.read_text(encoding="utf-8").splitlines()]
+    args = ["ingest-stream", model, destination, "bim-equipment", CLOCK, "--equipment-bindings", bindings]
+
+    with subprocess.Popen([str(tool), *map(str, args)], cwd=tool.parent, text=True, encoding="utf-8",
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as stream:
+        with ThreadPoolExecutor(max_workers=1) as reader:
+            def receive(kind):
+                reply = json.loads(reader.submit(stream.stdout.readline).result(timeout=10))
+                assert reply.pop("schema") == "container.bim-twin-ingest-stream", reply
+                assert reply.pop("version") == 1 and reply.pop("kind") == kind, reply
+                return reply
+
+            def send(message, kind):
+                stream.stdin.write(json.dumps(message) + "\n")
+                stream.stdin.flush()
+                return receive(kind)
+
+            try:
+                assert receive("ready") == {"sourceNamespace": "bim-equipment", "clockId": CLOCK,
+                                            "staleAfterNanoseconds": 2_000_000_000}
+                assert send(checkpoint, "checkpoint") == {"eventCount": 0, "published": False}
+                assert not destination.exists()
+                malformed = send({**checkpoint, "version": 1.0}, "receipt")["receipt"]
+                assert malformed["line"] == 1 and malformed["disposition"] == "malformed-row", malformed
+                for number, row in enumerate(rows[:2], 2):
+                    accepted = send(row, "receipt")["receipt"]
+                    assert accepted["line"] == number and accepted["disposition"] == "accepted", accepted
+                assert send(checkpoint, "checkpoint") == {"eventCount": 2, "published": True}
+                assert len(json.loads(destination.read_bytes())["events"]) == 2
+                original = identity(destination), destination.stat().st_mtime_ns
+                repeated = send(rows[2], "receipt")["receipt"]
+                assert repeated["line"] == 4 and repeated["disposition"] == "duplicate", repeated
+                assert send(checkpoint, "checkpoint") == {"eventCount": 2, "published": False}
+                assert (identity(destination), destination.stat().st_mtime_ns) == original
+                for row in rows[3:]:
+                    assert send(row, "receipt")["receipt"]["disposition"] == "accepted"
+                stream.stdin.close()
+                assert receive("closed") == {"eventCount": 7, "published": True}
+                assert stream.wait(timeout=10) == 0, stream.stderr.read()
+                assert destination.read_bytes() == expected.read_bytes()
+            finally:
+                if stream.poll() is None:
+                    stream.kill()
+                    stream.wait(timeout=10)
+
+    refusal = run(tool, args, success=False)
+    assert not refusal.stdout and "new BIM twin recording" in refusal.stderr, refusal
+    assert destination.read_bytes() == expected.read_bytes()
+
+
 def test_operator_overlays(tool, model, work):
     alarm = {"alarmId": "doorway-obstruction", "severity": "warning", "message": "Doorway blocked",
              "active": True, "position": [-.3, 0, 1.2]}
@@ -302,7 +359,8 @@ def main():
         test_ifcx(args.tool.resolve(), args.scene_exporter.resolve(), work)
         test_operator_overlays(args.tool.resolve(), model, work)
         test_equipment(args.tool.resolve(), model, work)
-    print("PASS legacy and typed telemetry receipts, replay, and IFC/IFCX entity resolution", flush=True)
+        test_equipment_stream(args.tool.resolve(), model, work)
+    print("PASS legacy and typed telemetry receipts, IFC/IFCX resolution, and live stream checkpoints", flush=True)
     return 0
 
 
