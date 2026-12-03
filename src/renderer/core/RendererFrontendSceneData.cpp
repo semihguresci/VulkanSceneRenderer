@@ -4,12 +4,15 @@
 #include "Container/app/AppConfig.h"
 #include "Container/common/VulkanObjects.h"
 #include "Container/renderer/bim/BimManager.h"
+#include "Container/renderer/core/BopModelGeometry.h"
+#include "Container/renderer/core/BopSilhouette.h"
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/core/RenderTechnique.h"
 #include "Container/renderer/core/RendererBuildMetadata.h"
 #include "Container/renderer/core/SceneDataCapture.h"
 #include "Container/renderer/core/SensorCameraDataset.h"
 #include "Container/renderer/lighting/DdgiManager.h"
+#include "Container/renderer/scene/GltfDeformationScene.h"
 #include "Container/renderer/scene/SceneController.h"
 #include "Container/robotics/BimSceneSourceManifest.h"
 #include "Container/robotics/GltfSensorLabels.h"
@@ -98,6 +101,52 @@ nlohmann::json sensorOpticalFlowManifest(const robotics::SensorCameraPlayback& p
     flow.update(patterns(opticalFlowDirectory(false, false)));
   }
   return flow;
+}
+
+constexpr std::string_view kBopGeometryDocument = "bop-geometry.json";
+
+BopGeometry snapshotBopGeometry(const SceneController& scene, std::span<const gpu::GpuMaterial> materials,
+                                std::span<const GltfSensorObjectLabel> labels) {
+  std::vector<BopGeometryDraw> parts;
+  for (const auto& draw : scene.opaqueDrawCommands()) {
+    const auto instanceId = labels[draw.objectIndex].instanceId;
+    if (!instanceId) continue;
+    const auto& object = scene.objectData().at(draw.objectIndex);
+    if (object.objectInfo.x >= materials.size())
+      throw std::logic_error("BOP capture requires a resolved material for every annotated draw");
+    if ((materials[object.objectInfo.x].flags & gpu::kObjectFlagAlphaMask) != 0)
+      throw std::invalid_argument("BOP capture requires opaque annotated parts for geometric silhouettes");
+    if (const auto* deformation = scene.deformationScene()) {
+      const auto* range = deformation->drawRange(scene.canonicalNodeIndexForObject(draw.objectIndex));
+      if (range && range->deformed())
+        throw std::invalid_argument("BOP capture requires rigid annotated parts without skin or morph deformation");
+    }
+    if (draw.instanceCount != 1)
+      throw std::logic_error("BOP capture requires a distinct object record for each annotated draw");
+    parts.push_back({instanceId, draw.firstIndex, draw.indexCount, glm::dmat4(object.model),
+                     (object.objectInfo.y & gpu::kObjectFlagDoubleSided) != 0});
+  }
+  return buildBopGeometry(scene.geometryVertices(), scene.geometryIndices(), parts);
+}
+
+void writeBopFrameMasks(const BopGeometry& geometry, const robotics::SensorCameraSettings& settings,
+                        const robotics::SensorCameraFrame& frame, const std::filesystem::path& directory) {
+  using Json = nlohmann::json;
+  const auto publish = util::AtomicFilePublication::CreateNew;
+  const auto cameraFromWorld = glm::inverse(frame.worldFromCamera);
+  auto masks = Json::array();
+  for (const auto& instance : geometry.instances) {
+    const auto& model = geometry.models.at(instance.modelId - 1);
+    const auto result = rasterizeBopSilhouette(model, settings, cameraFromWorld * instance.worldFromModel);
+    const auto name = std::format("bop/mask-{:08}-{:010}.bin", frame.sampleIndex, instance.instanceId);
+    util::writeFileAtomically(directory / name,
+        {reinterpret_cast<const char*>(result.inFrameMask.data()), result.inFrameMask.size()}, publish);
+    masks.push_back({{"instanceId", instance.instanceId}, {"mask", name},
+                     {"pxCountAll", result.allPixels}, {"bboxObj", result.bbox}});
+  }
+  const Json metadata{{"sampleIndex", frame.sampleIndex}, {"masks", std::move(masks)}};
+  util::writeFileAtomically(directory / std::format("bop/frame-{:08}.json", frame.sampleIndex),
+                           metadata.dump(2) + '\n', publish);
 }
 
 struct SceneDataPushConstants {
@@ -499,6 +548,8 @@ void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& dir
     throw std::invalid_argument("Sensor camera playback requires a nonempty frame schedule");
   if (playback.stereo && !svc_.config.sensorBenchmarkPath.empty())
     throw std::invalid_argument("Sensor camera benchmark requires single-camera playback");
+  if (playback.bop && (!svc_.config.sensorGltfLabels || !svc_.config.sensorBenchmarkPath.empty()))
+    throw std::invalid_argument("BOP capture requires labelled glTF parts and a recording without --sensor-benchmark");
   if (playback.opticalFlow) {
     if (!svc_.config.sensorBenchmarkPath.empty())
       throw std::invalid_argument("Sensor camera benchmark does not include optical flow export");
@@ -545,6 +596,13 @@ void RendererFrontend::beginSensorCameraCapture(const std::filesystem::path& dir
       const auto source = gltfLabels->instances[index].source;
       throw std::runtime_error(std::format("glTF sensor label for node {}{} has no visible drawable in the active scene",
           source.nodeIndex, source.instanceIndex ? std::format(" instance {}", *source.instanceIndex) : ""));
+    }
+    if (playback.bop) {
+      auto geometry = snapshotBopGeometry(controller, scene.gpuMaterialData(), capture.gltfLabels);
+      if (geometry.instances.empty() || geometry.instances.size() != gltfLabels->instances.size())
+        throw std::runtime_error("BOP capture requires geometry for every annotated glTF instance");
+      writeBopGeometry(geometry, directory);
+      capture.bopGeometry = std::make_shared<const BopGeometry>(std::move(geometry));
     }
     // The glTF scene root already applies import-scale in metres. The camera
     // pose and axial depth therefore use a one-to-one renderer metre scale.
@@ -1078,6 +1136,8 @@ void RendererFrontend::retireSensorCameraFrame(uint32_t frameSlot) {
     recordSensorStereoEye(observation, {depthLabels, pixels});
   if (capture.opticalFlow)
     recordSensorOpticalFlow(observation, {depthLabels, pixels});
+  if (capture.bopGeometry)
+    writeBopFrameMasks(*capture.bopGeometry, settings, frame, capture.directory);
   if (auto& benchmark = capture.benchmark) {
     using Timestamps = FrameSensorReadbackTimestamps;
     SensorCameraBenchmarkSample sample{
@@ -1216,9 +1276,12 @@ void RendererFrontend::finishSensorCameraCapture() {
     manifest["build"] = rendererBuildMetadata();
     manifest["opticalFlow"] = sensorOpticalFlowManifest(playback, static_cast<bool>(gltfLabels));
   }
+  if (capture.bopGeometry)
+    manifest["bopGeometry"] = kBopGeometryDocument;
   container::util::writeFileAtomically(capture.directory / "dataset.json", manifest.dump(2) + '\n',
       container::util::AtomicFilePublication::CreateNew);
   capture.opticalFlow.reset();
+  capture.bopGeometry.reset();
   if (capture.benchmark)
     writeSensorCameraBenchmark(finalFenceWaitMs);
 }

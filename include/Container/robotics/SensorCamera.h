@@ -73,6 +73,7 @@ struct SensorCameraPlayback {
   std::optional<BimMovingGeometryReplay> movingBim;
   std::optional<SensorStereoRig> stereo;
   bool opticalFlow{};
+  bool bop{};
 };
 
 struct GltfSensorObjectPoses {

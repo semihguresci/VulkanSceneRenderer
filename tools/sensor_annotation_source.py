@@ -24,7 +24,8 @@ def _require(condition, path, message):
         raise ValueError(f"{path}: {message}")
 
 
-def _json_object(path):
+def read_json_object(path):
+    """Read a bounded JSON object and reject duplicate keys."""
     def unique_keys(pairs):
         obj = {}
         for key, value in pairs:
@@ -54,7 +55,7 @@ def _uint(value, path, name, lower=0, upper=_UINT32_MAX):
 
 
 def _label_mapping(path, source_kind, scene_source):
-    labels = _json_object(path)
+    labels = read_json_object(path)
     _require(labels.get("schema") == f"container.{source_kind}-sensor-labels", path,
              f"expected the {source_kind} label manifest schema")
     _uint(labels.get("version"), path, "label manifest version", 1, 1)
@@ -121,7 +122,7 @@ def _merge_splits(assignments, additional, path):
 
 
 def _frame_receipt(path, version, source_kind, class_channel, index, has_normals):
-    metadata = _json_object(path)
+    metadata = read_json_object(path)
     _require(metadata.get("schema") == "container.sensor-camera-frame", path, "expected the camera frame schema")
     _uint(metadata.get("version"), path, "frame version", version, version)
     _require(metadata.get("sourceKind", "bim") == source_kind, path, "frame sourceKind does not match dataset")
@@ -171,10 +172,17 @@ class RecordedDataset:
 
     def read_rows(self, frame):
         """Yield linear RGB and exact instance rows, verifying every ID pair."""
+        return self._validated_rows(frame)
+
+    def read_rgbd_rows(self, frame):
+        """Yield linear RGB, exact instance IDs and observed axial depth in metres."""
+        return self._validated_rows(frame, ("Z",))
+
+    def _validated_rows(self, frame, extra_channels=()):
         class_channel = "ClassID" if self.source_kind == "gltf" else "SemanticID"
-        selected = ("R", "G", "B", "InstanceID", class_channel)
+        selected = ("R", "G", "B", "InstanceID", class_channel, *extra_channels)
         classes = {0: 0, **self.instance_classes}
-        for row, (red, green, blue, instances, semantics) in enumerate(iter_camera_rows(
+        for row, (red, green, blue, instances, semantics, *extra) in enumerate(iter_camera_rows(
                 frame.image_path, frame.width, frame.height, frame.pixel_types, selected)):
             for name, values in zip(selected[:3], (red, green, blue), strict=True):
                 if not all(map(math.isfinite, values)):
@@ -187,7 +195,7 @@ class RecordedDataset:
                 if semantic != expected:
                     raise ValueError(f"{frame.image_path}: InstanceID {instance} has {class_channel} {semantic}, "
                                      f"expected {expected} at row {row}, column {column}")
-            yield red, green, blue, instances
+            yield red, green, blue, instances, *extra
 
 
 def load_recorded_dataset(path: Path, split_path: Path | None = None) -> RecordedDataset:
@@ -196,7 +204,7 @@ def load_recorded_dataset(path: Path, split_path: Path | None = None) -> Recorde
     manifest_path = path if path.is_file() or path.name == "dataset.json" else path / "dataset.json"
     _require(manifest_path.is_file(), manifest_path, "missing dataset.json completion manifest")
     root = manifest_path.parent
-    manifest = _json_object(manifest_path)
+    manifest = read_json_object(manifest_path)
     _require(manifest.get("schema") == "container.sensor-camera-dataset", manifest_path,
              "expected the calibrated camera dataset schema")
     version = _uint(manifest.get("version"), manifest_path, "dataset version", 1, 2)
@@ -234,7 +242,7 @@ def load_recorded_dataset(path: Path, split_path: Path | None = None) -> Recorde
     assignments = _split_assignments(manifest["splits"], manifest_path, frame_count) if "splits" in manifest else {}
     if split_path is not None:
         split_path = Path(split_path)
-        _merge_splits(assignments, _split_assignments(_json_object(split_path), split_path, frame_count), split_path)
+        _merge_splits(assignments, _split_assignments(read_json_object(split_path), split_path, frame_count), split_path)
 
     pending = []
     for index in range(frame_count):

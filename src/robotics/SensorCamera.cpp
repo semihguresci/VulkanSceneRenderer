@@ -352,7 +352,7 @@ Json readSpec(std::string_view specJson) {
   auto spec = parseJson(specJson, "spec", maxSpecBytes);
   checkKeys(spec, "spec", {"schema", "version", "intrinsics", "timing", "baseFromCamera", "worldFromBase",
                             "worldFromCamera", "distortion", "depthNoise", "rgbNoise", "appearance", "stereo",
-                            "opticalFlow"});
+                            "opticalFlow", "bop"});
   requireSchema(spec, "spec", "container.sensor-camera");
   return spec;
 }
@@ -438,6 +438,12 @@ SensorCameraPlayback makePlayback(const Json& spec, const Trajectory* trajectory
     playback.opticalFlow = flow->get<bool>();
     if (playback.opticalFlow && activeDistortion(playback.settings))
       invalid("opticalFlow", "requires calibrated pinhole intrinsics without lens distortion");
+  }
+  if (const auto bop = spec.find("bop"); bop != spec.end()) {
+    if (!bop->is_boolean()) invalid("bop", "must be a boolean");
+    playback.bop = bop->get<bool>();
+    if (playback.bop && (playback.stereo || activeDistortion(playback.settings)))
+      invalid("bop", "requires a single calibrated pinhole camera without lens distortion");
   }
   playback.frames.reserve(static_cast<size_t>(frameCount));
   for (auto tick = firstTick; tick <= lastTick; ++tick) {
