@@ -49,6 +49,7 @@ struct CameraFeedSnapshot {
   CameraFeedState state{CameraFeedState::Connecting};
   std::shared_ptr<const LiveCameraFrame> frame;
   std::uint64_t frames{}, previewDrops{}, generation{}, reconnects{};
+  std::uint64_t acquisitionClockSteps{};
   std::optional<std::uint64_t> sourceDrops;
   std::optional<double> ageMs;
   bool stale{true};

@@ -43,6 +43,8 @@ void drawFeedDetails(const video::CameraFeedSnapshot& feed) {
               static_cast<unsigned long long>(feed.previewDrops));
   ImGui::Text("Generation  %llu  ·  Reconnects  %llu", static_cast<unsigned long long>(feed.generation),
               static_cast<unsigned long long>(feed.reconnects));
+  if (feed.acquisitionClockSteps)
+    ImGui::Text("Acquisition clock steps  %llu", static_cast<unsigned long long>(feed.acquisitionClockSteps));
   if (feed.sourceDrops) ImGui::Text("Source drops  %llu", static_cast<unsigned long long>(*feed.sourceDrops));
   else ImGui::TextDisabled("Source drop count unavailable");
   if (const auto& frame = feed.frame) {

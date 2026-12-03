@@ -130,8 +130,10 @@ replaced before the viewer consumed them. A separate ROS source drop count
 tracks adapter drops and skipped snapshot sequences. The receiver cannot
 infer an equivalent source count from an ordinary RTSP stream. Preview sizes
 are capped at 1280 × 720 while the panel reports the decoded dimensions.
-Reconnections, clock discontinuities, resolution changes, and calibration
-changes start a new media generation.
+Reconnections, stream PTS resets, resolution changes, and calibration changes
+start a new media generation. A ROS clock reset also starts a new generation.
+The probe counts backward steps in acquisition time. Steps in the RTCP sender
+clock leave the stream's PTS timeline intact.
 
 The renderer can read snapshots with both FFmpeg and ROS disabled. Run the
 [optional ROS snapshot adapter](bim-ros2-bridge.md#view-a-ros-2-camera-in-the-renderer)

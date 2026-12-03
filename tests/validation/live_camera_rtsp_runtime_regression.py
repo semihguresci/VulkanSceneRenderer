@@ -228,10 +228,14 @@ def sender_report_samples(rows, identity):
         if feed["acquisition"] is None or feed["stale"]:
             continue
         sampled = check_sender_report_time(feed)
-        current = (feed["pts"], sampled)
+        clock_steps = feed["acquisitionClockSteps"]
+        require(type(clock_steps) is int and clock_steps >= 0, "Invalid acquisition-clock step counter")
+        current = (feed["pts"], sampled, clock_steps)
         previous = previous_by_connection.get(feed["generation"])
-        if previous is not None and type(previous[0]) is int and type(current[0]) is int and current[0] > previous[0]:
-            require(current[1] > previous[1], "RTCP sampling timestamp failed to advance with media PTS")
+        if previous is not None:
+            require(current[2] >= previous[2], "Acquisition-clock step counter went backwards")
+            if type(previous[0]) is int and type(current[0]) is int and current[0] > previous[0] and current[1] < previous[1]:
+                require(current[2] > previous[2], "Acquisition-clock step was not reported independently of media PTS")
         previous_by_connection[feed["generation"]] = current
         count += 1
     return count

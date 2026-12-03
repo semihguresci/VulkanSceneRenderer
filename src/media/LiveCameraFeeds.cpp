@@ -179,11 +179,14 @@ class Worker {
     const auto& previous = snapshot_.frame;
     if (previous && previous->serial > acknowledged_) ++snapshot_.previewDrops;
     if (previous && newConnection) ++snapshot_.reconnects;
+    const bool acquisitionStepped = previous && previous->acquisition && latest->acquisition &&
+        previous->acquisition->clock == latest->acquisition->clock &&
+        latest->acquisition->nanoseconds < previous->acquisition->nanoseconds;
+    if (acquisitionStepped) ++snapshot_.acquisitionClockSteps;
     if (!previous || newConnection || previous->width != latest->width || previous->height != latest->height ||
         previous->calibrationId != latest->calibrationId || changedClock(previous->timeBase, latest->timeBase) ||
         (previous->pts && latest->pts && *latest->pts < *previous->pts) ||
-        (previous->acquisition && latest->acquisition && previous->acquisition->clock == latest->acquisition->clock &&
-         latest->acquisition->nanoseconds < previous->acquisition->nanoseconds)) ++snapshot_.generation;
+        (acquisitionStepped && config_.source == CameraFeedSource::Ros2)) ++snapshot_.generation;
     latest->serial = ++snapshot_.frames;
     snapshot_.frame = std::move(latest);
     snapshot_.sourceDrops = sourceDrops;
@@ -380,6 +383,7 @@ Json cameraFeedTelemetry(const CameraFeedSnapshot& snapshot) {
       {"frames", snapshot.frames}, {"previewDrops", snapshot.previewDrops},
       {"sourceDrops", snapshot.sourceDrops ? Json(*snapshot.sourceDrops) : Json(nullptr)},
       {"generation", snapshot.generation}, {"reconnects", snapshot.reconnects},
+      {"acquisitionClockSteps", snapshot.acquisitionClockSteps},
       {"width", 0}, {"height", 0}, {"pts", nullptr}, {"timeBase", nullptr},
       {"hostReceiveUnixNs", nullptr}, {"acquisition", nullptr}};
   if (const auto& frame = snapshot.frame) {
