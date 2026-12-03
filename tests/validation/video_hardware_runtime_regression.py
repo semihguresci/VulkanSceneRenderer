@@ -524,7 +524,8 @@ def physical_vulkan_device(summary, ordinal):
 
 
 def vulkan_inventory(args, work, label, ordinal, environment):
-    report = command([args.vulkaninfo, "--text"], env=environment).decode("utf-8", errors="replace")
+    # VulkanInfo's Win32 WSI probe can hang with CREATE_NO_WINDOW.
+    report = command([args.vulkaninfo, "--text"], env=environment, creationflags=0).decode("utf-8", errors="replace")
     inventory = work / f"{label}.txt"
     inventory.write_text(report, encoding="utf-8")
     return physical_vulkan_device(report, ordinal), str(inventory)
