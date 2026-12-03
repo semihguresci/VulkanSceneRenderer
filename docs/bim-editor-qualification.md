@@ -78,14 +78,31 @@ while preserving the active selector and its keyboard focus.
 [Offline A2UI workflow](a2ui-editor-surfaces.md) ·
 [Four-stream decoded playback](https://github.com/semihguresci/VulkanSceneRenderer/pull/659)
 
+| Preview run | CPU frame p50 / p95 / p99 | CPU readback phase p95 | First frame | Resident near capture |
+| --- | ---: | ---: | ---: | ---: |
+| Win32, idle | 4.07 / 4.58 / 4.62 ms | 0.0033 ms | 30.07 s | 473.3 MiB |
+| Win32, four previews | 3.84 / 4.55 / 4.85 ms | 0.0033 ms | 1.49 s | 425.9 MiB |
+| X11, idle | 118.25 / 122.76 / 124.65 ms | 0.0691 ms | 49.13 s | 3,294.4 MiB |
+| X11, four previews | 120.23 / 124.94 / 126.02 ms | 0.0806 ms | 22.04 s | 2,950.6 MiB |
+
+Each row contains 40 warm frame samples. The four-preview process ran
+second on each platform. Startup and resident memory observations include
+the effects of initialization and cache state. Both active runs submitted
+eight buffer-to-image copies totalling 327,680 bytes.
+The single final window PNG in each phase read back 6,220,800 raw RGBA bytes
+after the warm timing samples were recorded.
+
 ## Offline Windows package
 
 The inspected `0.470.2` dataset editor release contains 132,307,495 bytes of
 staged files, about 126.2 MiB. Its installer is 85,729,307 bytes and its
-portable ZIP is 92,496,416 bytes. Those sizes are from the development-host
-package built from `769872699e71bc9218340a02e35f62aad6ac5247`. The packaged
-ImGui notice now includes the two embedded-font attributions. The package
-guide lists the prerequisites, build steps, and offline diagnosis procedure.
+portable ZIP is 92,496,416 bytes. The matching smoke installer built from
+`769872699e71bc9218340a02e35f62aad6ac5247` installed 311 files totalling
+136,877,428 logical bytes, about 130.5 MiB, in a fresh directory on the
+development host. The test removed the smoke installation and verified the
+ordinary app registration. The packaged ImGui notice now includes the two
+embedded-font attributions. The package guide lists prerequisites, build
+steps, and offline diagnosis.
 [Packaging instructions](build-and-test.md#windows-release-package) ·
 [Package verification](https://github.com/semihguresci/VulkanSceneRenderer/pull/649) ·
 [Editor licenses](third-party-notices.md#editor-components-and-fonts)
