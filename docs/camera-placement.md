@@ -1,9 +1,11 @@
 # Compare calibrated camera positions
 
-Open a directly loaded glTF or GLB assembly in the editor and choose
-**View → Camera Placement**. Use Lit Deferred raster at native resolution,
-with 1× MSAA and TAA disabled. This preview uses the same opaque and alpha-mask
-triangle passes as [calibrated glTF capture](sensor-camera-datasets.md#capture-a-labelled-gltf-assembly).
+Open **View → Camera Placement** with a directly loaded glTF or GLB assembly or
+a saved IFC site workspace. Use Lit Deferred raster at native resolution, with
+1× MSAA and TAA disabled. This preview uses the opaque and alpha-mask triangle
+passes from calibrated capture.
+
+## Compare a glTF assembly
 
 1. In **Files**, open the assembly's glTF sensor label sidecar. Use
    `--write-sensor-gltf-labels` to create one and assign named classes and
@@ -25,9 +27,9 @@ triangle passes as [calibrated glTF capture](sensor-camera-datasets.md#capture-a
    and principal point coordinates scale in each dimension to preserve the
    image rays. Evaluate again after resizing or changing the scene.
 
-## Read visibility results
+### Read glTF visibility results
 
-The **Pixels** column counts exact instance ID samples from the calibrated
+The **Visible px** column counts exact instance ID samples from the calibrated
 raster after depth testing at pixel centres. Repeated glTF occurrences retain
 their individual IDs across triangles, camera views and captures. An unlabelled
 opaque surface can still hide a target and supply occlusion depth.
@@ -45,7 +47,83 @@ the nearest rendered surface must be closer than the target by more than
 0.1 mm or 20 parts per million of target depth, whichever is greater. A zero
 pixel count alone leaves the target's visibility unresolved.
 
-## Save and capture
+## Evaluate outdoor IFC coverage
+
+Open a saved IFC federation workspace. Under **IFC Sources**, use the same
+projected site reference for the model, DTM and optional DSM. Use matching
+height datums or a documented surveyed elevation offset. Register the ground
+elevations as **Ground (DTM)** and the elevations that include canopy and
+roof surfaces as **Surface (DSM)**, then save the workspace. [Register terrain in an IFC workspace](ifc-import.md#open-a-terrain-elevation-window)
+
+Use Lit Deferred raster at native resolution, with 1× MSAA and TAA disabled.
+
+Under **Terrain scenarios**, select the **Ground DTM**. For canopy and rooftop
+checks, choose a **Surface model** and use **Apply survey date** to enter its
+acquisition date. Enter `YYYY`, `YYYY-MM` or `YYYY-MM-DD` according to the
+precision of the original source. **Include surface model** switches between
+the scenarios while retaining the selected DSM and survey date.
+
+Use **Add viewport camera** at each proposed mounting point, select the IFC
+targets and choose **Evaluate visibility** for each candidate. The analysis
+uses the selected registered terrain crops independently of their viewport
+visibility. **Camera image** shows the model and the terrain layers currently
+visible in **IFC Sources**. Match the visible terrain layers to the analysis
+scenario when comparing the preview and the results.
+
+For each projected target ray, the analysis combines opaque model depth with
+intersections on the selected elevation grids. A DSM alongside IFC buildings
+can hide the rays that cross either surface. Each ray has one coverage result
+even when both surfaces overlap. A coincident intersection at the target
+surface is within the depth tolerance. A separate canopy or roof surface
+closer to the camera can block the ray. The result can report an obstruction
+from the model, ground or surface, with its location in project metres.
+
+| Outdoor result | Evidence |
+| --- | --- |
+| Visible | One or more labelled model pixels have a clear sightline through the selected terrain. |
+| Occluded | At least four projected samples have a conclusive closer obstruction and all projected samples are blocked. A verified blocker can establish occlusion across a ray with a missing elevation segment. |
+| Unknown | Missing samples, a ray outside the retained raster crop or an analysis limit leaves visibility unresolved. |
+| Ambiguous | The projection or model depth leaves an unresolved boundary case, such as a small target or a depth tie. |
+
+The outdoor **Visible px** count includes the labelled model pixels that pass
+the selected elevation checks.
+
+Set **Camera budget** after evaluating the mounting positions and choose
+**Optimize layout**. The ranking uses the same visibility results as the
+manual inspection. Each step selects the camera that covers the most remaining
+verified targets, with ties resolved in candidate order. A target counts once.
+Unknown and ambiguous targets remain uncovered and can be investigated in the
+candidate results. Changing the BIM visibility filters clears earlier results
+and requires a fresh evaluation.
+
+### Save an outdoor comparison
+
+Save the current IFC workspace before using **Files → Save recipe**. The
+version-2 JSON recipe records the exact workspace fingerprint, registered DTM
+and optional DSM crop fingerprints, survey date, active terrain scenario,
+camera budget, target instance IDs and calibrated poses. It stores a relative
+workspace path when possible. Keep the workspace, its source files and the
+recipe in the same relative arrangement when moving the package. Open the
+matching workspace before choosing **Open recipe**. A changed workspace or
+terrain revision requires a current comparison.
+
+Select a candidate and choose **Export camera spec** to save its calibrated
+pose. When available, the export uses the exact evaluated framebuffer lens.
+
+### Verify the outdoor workflow
+
+Run the Windows replay from a Visual Studio developer shell with a Ninja
+Release build and the Vulkan validation layer available. The generated IFC
+fixture compares a flat DTM, a ridge at two camera heights, a NoData window
+and a dated DSM. Its receipts report the classification alongside rendered
+target IDs and camera depth.
+
+```powershell
+python -B tests/validation/bim_outdoor_camera_coverage_windows_runtime_regression.py `
+    --build-dir out/build/windows-release --output-dir out/outdoor-camera-coverage-proof
+```
+
+## Save and capture a glTF comparison
 
 In **Files**, save the camera placement recipe to JSON. It stores the named
 candidate poses and calibrations, selected instance IDs, and the canonical

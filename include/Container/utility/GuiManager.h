@@ -2992,6 +2992,10 @@ private:
     robotics::SensorCameraSettings calibration;
   };
   std::optional<CameraPlacementCalibrationDraft> cameraPlacementCalibration_;
+  struct CameraPlacementSurfaceDateDraft {
+    std::string layerKey, sourceDate, date;
+  };
+  std::optional<CameraPlacementSurfaceDateDraft> cameraPlacementSurfaceDate_;
   std::string cameraPlacementTargetSearch_;
   std::string cameraPlacementLabelsPath_, cameraPlacementRecipePath_, cameraPlacementSensorPath_;
   bool cameraPlacementVisible_{}, cameraPlacementFocus_{};

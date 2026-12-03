@@ -56,9 +56,11 @@ continues. **Actions** also copies live frame details or saves a text report
 using the system file picker. [Renderer Diagnostics](renderer-telemetry.md)
 
 Open **View → Camera Placement** to compare perspective cameras against
-labelled targets in a glTF assembly. Switch between the calibrated image and
-the overlay in **3D overview**. Save the candidate recipe or export the exact
-evaluated camera for capture. [Camera placement](camera-placement.md)
+labelled targets in a glTF assembly or a saved IFC site workspace. Outdoor
+coverage uses a registered ground DTM and an optional dated surface DSM.
+Switch between the calibrated image and the overlay in **3D overview**. Save
+the candidate recipe or export the exact evaluated camera for capture.
+[Camera placement](camera-placement.md)
 
 ## Review by keyboard
 

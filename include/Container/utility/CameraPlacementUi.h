@@ -16,6 +16,7 @@ enum class CameraPlacementUiActionKind {
   LoadLabels, LoadRecipe, SaveRecipe, ExportSensorSpec,
   AddViewportCamera, AddAuthoredCamera, RemoveCamera, SelectCamera, ToggleTarget,
   Evaluate, OverviewView, CameraView, EditCalibration,
+  SelectGround, SelectSurface, SetSurfaceDate, SetIncludeSurface, SetCameraBudget, Optimize,
 };
 
 struct CameraPlacementUiAction {
@@ -26,6 +27,8 @@ struct CameraPlacementUiAction {
   std::string path;
   std::string name;
   robotics::SensorCameraSettings calibration;
+  bool enabled{};
+  std::size_t cameraBudget{};
 };
 
 struct CameraPlacementUiResult {
@@ -52,6 +55,12 @@ struct CameraPlacementUiAuthoredCamera {
   std::string name;
 };
 
+struct CameraPlacementUiTerrainLayer {
+  std::string key;
+  std::string name;
+  bool surface{};
+};
+
 struct CameraPlacementUiState {
   std::vector<CameraPlacementUiCandidate> candidates;
   std::vector<CameraPlacementUiTarget> targets;
@@ -63,6 +72,15 @@ struct CameraPlacementUiState {
   bool canAddViewport{};
   std::string status;
   bool statusIsError{};
+  bool outdoor{};
+  std::vector<CameraPlacementUiTerrainLayer> terrainLayers;
+  std::string groundKey;
+  std::string surfaceKey;
+  std::string surfaceDate;
+  bool includeSurface{};
+  std::size_t cameraBudget{1};
+  bool canOptimize{};
+  std::vector<std::string> layoutRows;
 };
 
 }  // namespace container::ui

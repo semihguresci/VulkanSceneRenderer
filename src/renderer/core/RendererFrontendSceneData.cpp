@@ -1,4 +1,5 @@
 #include "Container/renderer/core/RendererFrontend.h"
+#include "Container/renderer/core/IfcTerrainLayer.h"
 
 #include "Container/app/AppConfig.h"
 #include "Container/common/VulkanObjects.h"
@@ -199,6 +200,7 @@ void RendererFrontend::prepareSceneDataCapture(FrameRecordParams& frame,
   const bool sensorFrame = sensorCameraCapture_.requested.has_value();
   const bool gltfSensor = sensorFrame && svc_.config.sensorGltfLabels;
   const bool bimSensor = sensorFrame && !gltfSensor;
+  const bool outdoorPlacement = cameraPlacementViewActive() && cameraPlacementPreview_.outdoor && !sensorFrame;
   if (frame.runtime.activeTechnique != RenderTechniqueId::DeferredRaster ||
       msaaSampleCount_ != VK_SAMPLE_COUNT_1_BIT || subs_.temporalManager->settings().enabled ||
       subs_.temporalManager->upscalingActive() ||
@@ -209,7 +211,7 @@ void RendererFrontend::prepareSceneDataCapture(FrameRecordParams& frame,
   std::ranges::transform(extension, extension.begin(), [](unsigned char c) {
     return static_cast<char>(std::tolower(c));
   });
-  if (!bimSensor && ((extension != ".gltf" && extension != ".glb") ||
+  if (!bimSensor && !outdoorPlacement && ((extension != ".gltf" && extension != ".glb") ||
       (subs_.bimManager && subs_.bimManager->hasScene()) || frame.debug.fullWireframe() ||
       frame.scene.diagCubeObjectIndex != std::numeric_limits<uint32_t>::max()))
     throw std::runtime_error("Scene data requires a filled primary glTF scene without auxiliary models");
@@ -310,9 +312,10 @@ void RendererFrontend::prepareSceneDataCapture(FrameRecordParams& frame,
     }
   }
   vkUpdateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
-  const auto depthScale = sensorFrame ? static_cast<float>(sensorCameraCapture_.metersPerRendererUnit) : 1.0f;
+  const auto depthScale = sensorFrame ? static_cast<float>(sensorCameraCapture_.metersPerRendererUnit) :
+      outdoorPlacement ? static_cast<float>(bimViewpointMetresPerRendererUnit()) : 1.0f;
   const SceneDataPushConstants push{glm::inverse(projection), extent.width, extent.height, depthScale,
-                                    bimSensor ? 1u : 0u};
+                                    outdoorPlacement ? 2u : bimSensor ? 1u : 0u};
   frame.services.sceneDataCapture = [this, push, frameSlot](VkCommandBuffer command, const FrameRecordParams&) {
     auto& state = sceneDataCapture_;
     auto& frameData = state.slots[frameSlot];
@@ -528,7 +531,7 @@ void RendererFrontend::requestSensorCameraFrame(
   screenshot_.pending = true;
 }
 
-void RendererFrontend::validateCameraPlacementView(VkExtent2D extent) const {
+void RendererFrontend::validateCameraPlacementView(VkExtent2D extent, bool outdoor) const {
   if (svc_.config.sensorCameraPlayback)
     throw std::runtime_error("Finish the sensor dataset capture before previewing a candidate camera");
   if (!extent.width || !extent.height || !sameCameraExtent(extent, svc_.swapChainManager.extent()) ||
@@ -540,10 +543,16 @@ void RendererFrontend::validateCameraPlacementView(VkExtent2D extent) const {
       subs_.temporalManager->settings().enabled || subs_.temporalManager->upscalingActive() ||
       (gui && gui->gBufferViewMode() != ui::GBufferViewMode::Lit))
     throw std::runtime_error("Camera placement requires Lit Deferred raster, 1x MSAA and native resolution with TAA disabled");
-  (void)cameraGltfSource();
-  if ((subs_.bimManager && subs_.bimManager->hasScene()) || subs_.sceneManager->gaussianSplatAsset() ||
-      !subs_.sceneController->transparentDrawCommands().empty())
-    throw std::runtime_error("Camera placement requires a primary glTF scene with opaque or alpha-masked triangles");
+  if (outdoor) {
+    if (ifcFederationWorkspaceKey().empty() || !subs_.bimManager || !subs_.bimManager->hasScene() ||
+        !subs_.bimManager->modelMetersPerRendererUnit())
+      throw std::runtime_error("Outdoor camera placement requires a metric IFC site workspace");
+  } else {
+    (void)cameraGltfSource();
+    if ((subs_.bimManager && subs_.bimManager->hasScene()) || subs_.sceneManager->gaussianSplatAsset() ||
+        !subs_.sceneController->transparentDrawCommands().empty())
+      throw std::runtime_error("Camera placement requires a primary glTF scene with opaque or alpha-masked triangles");
+  }
   glm::vec4 sectionPlane{};
   if (effectiveSceneBoxClip().boxClipEnabled != 0u || effectiveSectionPlaneEquation(sectionPlane) ||
       debugState_.freezeCulling ||
@@ -553,9 +562,9 @@ void RendererFrontend::validateCameraPlacementView(VkExtent2D extent) const {
 }
 
 void RendererFrontend::setCameraPlacementView(const robotics::SensorCameraSettings& settings,
-                                               const robotics::SensorCameraFrame& frame) {
+                                               const robotics::SensorCameraFrame& frame, bool outdoor) {
   const VkExtent2D extent{settings.width, settings.height};
-  validateCameraPlacementView(extent);
+  validateCameraPlacementView(extent, outdoor);
   const auto& lens = settings.distortion;
   const auto& appearance = settings.appearance;
   if ((lens && (lens->k1 || lens->k2 || lens->k3 || lens->p1 || lens->p2)) ||
@@ -563,11 +572,13 @@ void RendererFrontend::setCameraPlacementView(const robotics::SensorCameraSettin
       settings.depthNoiseStdDevMeters || settings.depthDropoutProbability || settings.rgbNoiseStdDevLinear)
     throw std::invalid_argument("Camera placement preview requires pinhole calibration with unmodified RGB and depth samples");
   robotics::validateSensorCameraFrame(frame);
-  auto camera = calibratedRenderCamera(settings, rendererFromSensorFrame(frame, 1.0));
+  const auto scale = outdoor ? bimViewpointMetresPerRendererUnit() : 1.0;
+  auto camera = calibratedRenderCamera(settings, rendererFromSensorFrame(frame, scale), scale);
   clearCameraPlacementView();
   cameraPlacementPreview_.camera = std::move(camera);
   cameraPlacementPreview_.extent = extent;
   cameraPlacementPreview_.graphIdentity = sceneGraph_.identity();
+  cameraPlacementPreview_.outdoor = outdoor;
 }
 
 void RendererFrontend::clearCameraPlacementView() {
@@ -576,14 +587,38 @@ void RendererFrontend::clearCameraPlacementView() {
   preview.camera.reset();
   preview.requested = {};
   preview.inFlight.reset();
+  preview.modelOnlyFilter.reset();
+  preview.outdoor = false;
+}
+
+BimDrawFilter RendererFrontend::cameraPlacementBimFilter() const {
+  auto filter = currentBimDrawFilter();
+  if (!filter.isolateSelection && !filter.hideSelection &&
+      !(filter.drawBudgetEnabled && filter.drawBudgetMaxObjects != 0))
+    filter.selectedObjectIndex = std::numeric_limits<uint32_t>::max();
+  return filter;
 }
 
 void RendererFrontend::requestCameraPlacementReadback(const robotics::SensorCameraSettings& settings,
                                                        const robotics::SensorCameraFrame& frame,
-                                                       CameraPlacementReadback callback) {
+                                                       CameraPlacementReadback callback,
+                                                       const BimDrawFilter* outdoorFilter) {
   if (!callback)
     throw std::invalid_argument("Camera placement readback requires a receiver");
-  setCameraPlacementView(settings, frame);
+  setCameraPlacementView(settings, frame, outdoorFilter != nullptr);
+  if (outdoorFilter) {
+    const auto& manager = *subs_.bimManager;
+    auto filter = *outdoorFilter;
+    auto modelOnly = std::make_shared<std::vector<uint8_t>>(manager.objectData().size(), 0);
+    for (const auto& metadata : manager.elementMetadata()) {
+      if (metadata.objectIndex < modelOnly->size() &&
+          IfcTerrainLayerKey(metadata.sourceId).empty() &&
+          bimComponentVisible(filter.componentVisibility, metadata.objectIndex))
+        (*modelOnly)[metadata.objectIndex] = 1;
+    }
+    filter.componentVisibility = std::move(modelOnly);
+    cameraPlacementPreview_.modelOnlyFilter = std::make_shared<const BimDrawFilter>(std::move(filter));
+  }
   cameraPlacementPreview_.requested = std::move(callback);
 }
 
@@ -600,7 +635,7 @@ void RendererFrontend::updateCameraPlacementView() {
   try {
     if (cameraPlacementPreview_.graphIdentity != sceneGraph_.identity())
       throw std::runtime_error("The active scene changed during camera placement");
-    validateCameraPlacementView(cameraPlacementPreview_.extent);
+    validateCameraPlacementView(cameraPlacementPreview_.extent, cameraPlacementPreview_.outdoor);
   } catch (const std::exception& error) {
     failCameraPlacementView(error.what());
   }
@@ -611,7 +646,7 @@ std::optional<RendererFrontend::CameraPlacementFrameStamp> RendererFrontend::pre
   const auto& preview = cameraPlacementPreview_;
   if (!preview.requested || frame.screenshot.enabled) return std::nullopt;
   try {
-    validateCameraPlacementView(preview.extent);
+    validateCameraPlacementView(preview.extent, preview.outdoor);
     prepareSceneDataCapture(frame, projection, preview.extent);
   } catch (const std::exception& error) {
     failCameraPlacementView(error.what());
@@ -627,6 +662,7 @@ void RendererFrontend::submitCameraPlacementReadback(uint32_t frameSlot, const C
   // or cancel this request before the previously recorded submission arrives.
   if (!preview.requested || preview.generation != stamp.generation) return;
   auto callback = std::exchange(preview.requested, {});
+  preview.modelOnlyFilter.reset();
   if (!sceneDataCapture_.slots.at(frameSlot).recorded) {
     callback({}, "The Deferred G-buffer was inactive for this camera view");
     return;

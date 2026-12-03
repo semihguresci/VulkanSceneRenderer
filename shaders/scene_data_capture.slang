@@ -36,11 +36,13 @@ void computeMain(uint3 dispatchId : SV_DispatchThreadID)
     int3 texel = int3(pixel, 0);
     SceneDataPixel data = {};
     uint objectId = opaqueObjectIds.Load(texel);
-    // Source bits match the host pick-ID layout. Each capture selects one
-    // provider because its object IDs are resolved through that provider.
+    // Source bits match the host pick-ID layout. Outdoor placement captures
+    // both model providers and resolves BIM target identities on the CPU.
     uint provider = objectId & 0xc0000000u;
     uint index = objectId & 0x3fffffffu;
-    if (index != 0u && provider == (pc.bimSensor != 0u ? 0x80000000u : 0u))
+    bool matchesProvider = pc.bimSensor == 2u ? (provider == 0x80000000u || provider == 0u)
+                                            : provider == (pc.bimSensor != 0u ? 0x80000000u : 0u);
+    if (index != 0u && matchesProvider)
     {
         float2 uv = (float2(pixel) + 0.5.xx) / float2(pc.width, pc.height);
         // The scene viewport flips Y, while reverse-Z depth is already in NDC.
