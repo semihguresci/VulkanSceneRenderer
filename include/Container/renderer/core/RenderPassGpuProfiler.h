@@ -28,6 +28,7 @@ class RenderPassGpuProfiler {
     std::optional<ReferenceBatch> referenceBatch;
     std::vector<RendererPassGpuTiming> timings;
     std::optional<float> graphicsMilliseconds;
+    uint64_t measurementContextEpoch{};
   };
 
   RenderPassGpuProfiler() = default;
@@ -67,7 +68,8 @@ class RenderPassGpuProfiler {
   void beginPass(VkCommandBuffer cmd, RenderPassId id);
   void endPass(VkCommandBuffer cmd, RenderPassId id);
   void onSubmitted(VkFence fence, uint64_t frameIndex,
-                   std::optional<ReferenceBatch> referenceBatch) noexcept;
+                   std::optional<ReferenceBatch> referenceBatch,
+                   uint64_t measurementContextEpoch = 0) noexcept;
   // Loading records no timing queries but can reuse a scene frame's fence.
   // Call this after the slot's fence completes and before that fence is reset.
   void markFenceComplete(uint32_t frameSlot);
@@ -97,6 +99,7 @@ class RenderPassGpuProfiler {
     uint64_t frameIndex;
     uint64_t serial;
     std::optional<ReferenceBatch> referenceBatch;
+    uint64_t measurementContextEpoch;
   };
 
   struct Slot {

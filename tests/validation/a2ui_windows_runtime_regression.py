@@ -1,7 +1,8 @@
-"""Verify A2UI playback and real ImGui keyboard interaction on the Windows renderer."""
+"""Verify offline A2UI replay and live GPU measurements through native Windows controls."""
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 from tempfile import mkdtemp
@@ -12,6 +13,10 @@ from review_project_windows_runtime_regression import REPO, link_probe, release_
 
 
 PANEL = "Assistant Surfaces"
+LIVE_TAB = "Live GPU timing"
+PASS_SELECTOR = "GPU pass"
+MEASURE = "Measure GPU pass"
+CANCEL = "Cancel measurement"
 FIXTURE = REPO / "tests/fixtures/a2ui/editor-surfaces.jsonl"
 
 OBSERVATION = r"""
@@ -19,9 +24,23 @@ OBSERVATION = r"""
 #include <nlohmann/json.hpp>
 namespace a2ui_test {
 inline nlohmann::json panel;
+inline nlohmann::json live;
 inline int frame{};
+inline int liveFrame{};
 inline bool advance{};
 }
+"""
+
+LIVE_STATE = r"""
+    a2ui_test::liveFrame = ImGui::GetFrameCount();
+    const auto& timingSurface = liveTiming.surfaces().surfaces().at("gpu-pass-timing");
+    a2ui_test::live = {{"model", timingSurface.dataModel.at("local")}, {"docked", ImGui::IsWindowDocked()},
+                       {"shown", timingSurface.components.at("root").children}};
+    if (const auto& timer = timingSurface.components.find("timer");
+        timer != timingSurface.components.end()) {
+      auto& timers = a2ui_test::live["timers"] = nlohmann::json::array();
+      for (const auto& option : timer->second.options) timers.push_back(option.value);
+    }
 """
 
 PANEL_STATE = r"""
@@ -56,7 +75,21 @@ def build_probe(build, work):
                          '    } else if (action_ == "diagnostics-size") {')
     probe = replace_once(probe, '      result["frame"] = context->FrameCount;',
                          '      if (a2ui_test::frame == context->FrameCount) result["a2ui"] = a2ui_test::panel;\n'
+                         '      if (a2ui_test::liveFrame == context->FrameCount) result["gpuTiming"] = a2ui_test::live;\n'
                          '      result["frame"] = context->FrameCount;')
+    probe = replace_once(probe, '    } else if (action_ == "click") {',
+                         '    } else if (action_ == "a2ui-click-sequence") {\n'
+                         '      const auto step = frame_ % 3;\n'
+                         '      const auto position = command_->at("positions").at(frame_ / 3).get<std::array<int, 2>>();\n'
+                         '      const auto location = MAKELPARAM(position[0], position[1]);\n'
+                         '      const auto origin = ImGui::GetMainViewport()->Pos;\n'
+                         '      replayMousePosition = ImVec2(origin.x + position[0], origin.y + position[1]);\n'
+                         '      if (step == 1) SendMessageW(native, WM_LBUTTONDOWN, MK_LBUTTON, location);\n'
+                         '      if (step == 2) SendMessageW(native, WM_LBUTTONUP, 0, location);\n'
+                         '    } else if (action_ == "click") {')
+    probe = replace_once(probe, '    if (action_ == "keys" && frame_ < 2) return;',
+                         '    if (action_ == "a2ui-click-sequence" && frame_ < 3 * command_->at("positions").size()) return;\n'
+                         '    if (action_ == "keys" && frame_ < 2) return;')
     probe_header.write_text(probe, encoding="utf-8")
 
     app_path = REPO / "src/app/Application.cpp"
@@ -83,6 +116,12 @@ def build_probe(build, work):
                         'keyboard_review_test::ObserveWidget("Next message", ImGui::Button("Next message"))')
     host = replace_once(host, 'ImGui::Button("Cancel replay")',
                         'keyboard_review_test::ObserveWidget("Cancel replay", ImGui::Button("Cancel replay"))')
+    for expression, label in (
+        ('ImGui::BeginTabItem("Live GPU timing")', LIVE_TAB),
+        ('ImGui::Button("Cancel measurement")', CANCEL),
+    ):
+        host = replace_once(host, expression, f'keyboard_review_test::ObserveNativeWidget("{label}", {expression})')
+    host = replace_once(host, '    liveTiming.syncSelection();', '    liveTiming.syncSelection();\n' + LIVE_STATE)
     host = replace_once(host, "    const auto& error = state.fileError.empty()",
                         "    if (std::exchange(a2ui_test::advance, false)) state.next();\n"
                         "    const auto& error = state.fileError.empty()")
@@ -101,7 +140,7 @@ def build_probe(build, work):
         line = lines[index]
         start = line.index(label)
         end = line.rfind(";") if label.startswith("ImGui::BeginCombo") else line.rfind(")")
-        lines[index] = (line[:start] + f"keyboard_review_test::ObserveWidget({alias}, " +
+        lines[index] = (line[:start] + f"keyboard_review_test::ObserveNativeWidget({alias}, " +
                         line[start:end] + ")" + line[end:])
         panel = "".join(lines)
 
@@ -113,8 +152,12 @@ def build_probe(build, work):
     for expression, label in (
         ('ImGui::BeginCombo("##viewport-camera", orthographic ? "Orthographic" : "Perspective")', "Viewport projection"),
         ('ImGui::Selectable("Orthographic", orthographic)', "Orthographic projection"),
+        ('ImGui::BeginMenu("Render")', "Render menu"),
     ):
         gui = replace_once(gui, expression, f'keyboard_review_test::ObserveNativeWidget("{label}", {expression})')
+    technique_menu = 'ImGui::MenuItem(option.label.c_str(), nullptr, selected, option.available)'
+    gui = replace_once(gui, technique_menu,
+                       f'keyboard_review_test::ObserveNativeWidget(option.label, {technique_menu})')
 
     sources = (
         (app_path, app, "src/CMakeFiles/VulkanSceneRenderer_Core.dir/app/Application.cpp.obj"),
@@ -161,7 +204,7 @@ def verify_interaction(editor, work, revision):
     updated = panel_snapshot(editor)
     assert updated["navId"] == before["navId"] and updated["focusedWidget"] == "Show", updated
     assert component(updated, "metric")["value"] == "frame"
-    assert component(updated, "fixtureValue") == {"value": 7.6, "label": "Recorded sample (updated)"}
+    assert component(updated, "fixtureValue") == {"value": 7.6, "label": "Synthetic recorded sample (updated)"}
     screenshot = editor.capture("assistant-surfaces.png")
 
     for _ in range(5):
@@ -195,6 +238,69 @@ def verify_interaction(editor, work, revision):
             "viewportProjectionChanged": True, "unsupportedCatalog": fallback["a2ui"]["error"]}
 
 
+def verify_live_timing(editor):
+    def await_timing(label, accept, timeout=15):
+        def result():
+            state = panel_snapshot(editor)
+            live = state.get("gpuTiming")
+            return state if live and accept(live) else None
+        return editor.wait(label, result, timeout=timeout)
+
+    editor.keyboard("a2ui-panel-focus")
+    editor.click_widget(LIVE_TAB)
+    ready = await_timing("live GPU timer list", lambda live: live["model"]["status"] == "ready")
+    live = ready["gpuTiming"]
+    assert live["docked"] and len(live["timers"]) >= 2, live
+    timer = next(name for name in live["timers"] if name != live["model"]["timer"])
+    editor.press(PASS_SELECTOR, PANEL)
+    editor.press(timer)
+    chosen = await_timing("selected GPU pass", lambda live: live["model"]["timer"] == timer)
+    initial_context = chosen["gpuTiming"]["model"]["context"]
+    assert initial_context["technique"] == "deferred-raster" and initial_context["msaa"] == 1, initial_context
+    assert initial_context["model"].lower().endswith("cornell_box_local_light.gltf"), initial_context
+    assert initial_context["width"] > 0 and initial_context["height"] > 0, initial_context
+
+    editor.press(MEASURE, PANEL)
+    before_cancel = await_timing("running GPU measurement", lambda live: live["model"]["status"] == "running")
+    assert before_cancel["gpuTiming"]["model"]["measuredPass"] == timer, before_cancel
+    assert before_cancel["gpuTiming"]["model"]["medianMs"] is None, before_cancel
+    cancel_position = before_cancel["nativeWidgets"][CANCEL]
+    editor.keyboard("click", position=[round(value) for value in cancel_position])
+    cancelled = await_timing("operator cancellation", lambda live: live["model"]["status"] == "cancelled")
+    assert cancelled["gpuTiming"]["model"]["medianMs"] is None, cancelled
+
+    editor.press(MEASURE, PANEL)
+    complete = await_timing("completed GPU statistics", lambda live: live["model"]["status"] == "complete")
+    stats = complete["gpuTiming"]["model"]
+    assert stats["timer"] == stats["measuredPass"] == timer and stats["source"] not in ("", "none"), stats
+    assert stats["context"] == initial_context and stats["sampleCount"] == stats["requestedSamples"] == 30, stats
+    limits = [stats[key] for key in ("minMs", "medianMs", "maxMs")]
+    assert all(isinstance(value, (int, float)) and math.isfinite(value) for value in limits), stats
+    assert 0 <= limits[0] <= limits[1] <= limits[2] and limits[2] > 0, stats
+    assert "timingStats" in complete["gpuTiming"]["shown"], complete
+    screenshot = editor.capture("assistant-surfaces-live-gpu-timing.png")
+
+    # Locate the actual menu item. Then activate measurement, open the menu
+    # and select Forward over consecutive frames before the session completes.
+    editor.click_widget("Render menu")
+    menu = panel_snapshot(editor)
+    forward_item = "Forward rendering"
+    forward_position = menu["nativeWidgets"][forward_item]
+    editor.keys("Escape")
+    positions = [complete["nativeWidgets"][MEASURE], complete["nativeWidgets"]["Render menu"], forward_position]
+    editor.keyboard("a2ui-click-sequence", positions=[[round(value) for value in xy] for xy in positions])
+    interrupted = await_timing("render technique cancellation", lambda live: live["model"]["status"] == "cancelled")
+    interrupted = interrupted["gpuTiming"]["model"]
+    assert "context" in interrupted["reason"].lower(), interrupted
+    assert all(interrupted[key] is None for key in ("minMs", "medianMs", "maxMs")), interrupted
+    assert interrupted["context"] == initial_context, interrupted
+    forward_telemetry = editor.work / "forward-after-invalidation.json"
+    editor.keyboard("telemetry", path=str(forward_telemetry))
+    assert json.loads(forward_telemetry.read_bytes())["technique"] == "forward-raster"
+    return {"selectedPass": timer, "measurement": stats, "contextChangeCancellation": interrupted,
+            "userCancellation": cancelled["gpuTiming"]["model"], "screenshot": str(screenshot)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, required=True)
@@ -217,10 +323,12 @@ def main():
            "VK_LOADER_LAYERS_DISABLE": "~implicit~"}
     options = ["--hidden", "--validation", "--width", "1440", "--height", "1000", "--msaa", "1",
                "--no-taa", "--no-ddgi", "--no-ray-query", "--no-native-ray-cache",
+               "--render-technique", "deferred-raster",
                "--model", "models/validation/cornell_box_local_light.gltf", "--a2ui-replay", str(replay)]
     editor = CaptureEditor(probe, work / "editor", env, options)
     try:
         result = verify_interaction(editor, work, args.expected_revision)
+        result["liveGpuTiming"] = verify_live_timing(editor)
         editor.close()
         verify_validation(editor.log)
     finally:
@@ -228,7 +336,7 @@ def main():
             editor.process.kill()
             editor.process.wait(30)
     (work / "results.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    print("A2UI native Windows playback passed", flush=True)
+    print("A2UI native Windows playback and live GPU timing passed", flush=True)
 
 
 if __name__ == "__main__":

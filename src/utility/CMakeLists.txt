@@ -142,7 +142,7 @@ elseif(CMAKE_DL_LIBS)
 endif()
 
 find_package(tinyxml2 CONFIG REQUIRED)
-add_library(VulkanSceneRenderer_a2ui A2uiSurface.cpp)
+add_library(VulkanSceneRenderer_a2ui A2uiSurface.cpp A2uiGpuTiming.cpp)
 target_compile_features(VulkanSceneRenderer_a2ui PUBLIC cxx_std_23)
 target_include_directories(VulkanSceneRenderer_a2ui PUBLIC ${_UTILITY_INCLUDE_DIR})
 target_link_libraries(VulkanSceneRenderer_a2ui PUBLIC nlohmann_json::nlohmann_json)

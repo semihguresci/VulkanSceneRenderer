@@ -1,19 +1,37 @@
 # A2UI editor surfaces
 
-**View → Assistant Surfaces** opens a dockable Dear ImGui panel. To review a
-local A2UI 1.0 replay, enter the JSONL file and select **Open replay**. **Next
-message** steps through it, and **Play** runs the messages in order. **Restart
-replay** starts a fresh session. **Cancel replay** closes the current surfaces.
+**View → Assistant Surfaces** opens a dockable Dear ImGui panel.
+
+## Measure a render pass
+
+On **Live GPU timing**, select a **GPU pass** and choose **Measure GPU pass**.
+The list comes from the latest retired GPU recording. The answer displays the
+pass, timing source, render technique, model, render size and MSAA from the
+measurement receipt. It shows sample progress as frames retire and displays
+the median and range in milliseconds after the run completes.
+
+**Cancel measurement** stops a pending run. If the scene geometry, active
+model, render technique, render size, MSAA or timing source changes during
+the run, the receipt retains its original context and the panel shows why
+the run ended. Canceled and unavailable results show no timing figures.
+The native panel runs locally without an assistant provider or an MCP listener.
+It uses the same service as the [GPU measurement tools](renderer-mcp.md#measurements).
+
+## Play a local replay
+
+On **Offline replay**, enter the JSONL file and select **Open replay**.
+**Next message** steps through it, and **Play** runs the messages in order.
+**Restart replay** starts a fresh session. **Cancel replay** closes the current
+surfaces.
 
 ```powershell
 .\out\build\windows-release\VulkanSceneRenderer.exe --a2ui-replay tests/fixtures/a2ui/editor-surfaces.jsonl
 .\out\build\windows-release\VulkanSceneRenderer.exe --a2ui-capabilities
 ```
 
-In the example, **Recorded sample** moves from 8.4 ms to 7.6 ms. **Refresh GPU
+In the example, **Synthetic recorded sample** moves from 8.4 ms to 7.6 ms. **Refresh GPU
 timings** reads the latest retired GPU pass sum from renderer telemetry.
-**Current GPU pass sum** displays the measurement when a sample is available.
-The fixture's recorded sample is synthetic.
+**Last retired GPU pass sum** displays the measurement when a sample is available.
 
 ## Supported catalog
 
@@ -57,8 +75,8 @@ properties. Run it with Python and `jsonschema` 4.18 or newer.
 
 ```powershell
 python -B tests/validation/a2ui_surface_schema_regression.py
-cmake --build out/build/windows-release --target VulkanSceneRenderer a2ui_surface_tests
-ctest --test-dir out/build/windows-release --output-on-failure -R "^a2ui_surface_tests$"
+cmake --build out/build/windows-release --target VulkanSceneRenderer a2ui_surface_tests gpu_timing_assistant_tests
+ctest --test-dir out/build/windows-release --output-on-failure -R "^(a2ui_surface_tests|gpu_timing_assistant_tests)$"
 python -B tests/validation/a2ui_windows_runtime_regression.py `
   --build-dir out/build/windows-release --output-dir out/a2ui-replay
 ```

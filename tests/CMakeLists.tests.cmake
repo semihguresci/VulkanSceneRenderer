@@ -581,6 +581,11 @@ target_compile_definitions(a2ui_surface_tests PRIVATE
     CONTAINER_A2UI_FIXTURE_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures/a2ui")
 set_tests_properties(a2ui_surface_tests PROPERTIES LABELS "cpu;editor")
 
+add_custom_test(gpu_timing_assistant_tests
+    ${CMAKE_SOURCE_DIR}/tests/utility/gpu_timing_assistant_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_renderer VulkanSceneRenderer_a2ui)
+set_tests_properties(gpu_timing_assistant_tests PROPERTIES LABELS "cpu;editor")
+
 add_custom_test(review_project_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/review_project_tests.cpp "" ${TEST_RESULTS_DIR}
     VulkanSceneRenderer_review_project)

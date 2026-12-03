@@ -198,12 +198,14 @@ void RenderPassGpuProfiler::endPass(VkCommandBuffer cmd, RenderPassId id) {
 
 void RenderPassGpuProfiler::onSubmitted(
     VkFence fence, uint64_t frameIndex,
-    std::optional<ReferenceBatch> referenceBatch) noexcept {
+    std::optional<ReferenceBatch> referenceBatch,
+    uint64_t measurementContextEpoch) noexcept {
   if (!activeFrameSlot_) return;
   auto& slot = slots_[*activeFrameSlot_];
   if (slot.graphicsTimestampsWritten ||
       std::ranges::any_of(slot.writtenPasses, [](uint8_t written) { return written != 0u; })) {
-    slot.submitted = Submission{fence, frameIndex, ++recordingSerial_, referenceBatch};
+    slot.submitted = Submission{fence, frameIndex, ++recordingSerial_, referenceBatch,
+                                measurementContextEpoch};
   }
   activeFrameSlot_.reset();
 }
@@ -249,7 +251,8 @@ std::span<const RenderPassGpuProfiler::RetiredFrame> RenderPassGpuProfiler::coll
     const auto graphics = collectGraphicsDuration(index);
     if ((timings && !timings->empty()) || graphics) {
       retired_.push_back({submission.frameIndex, submission.serial, submission.referenceBatch,
-                          timings ? std::move(*timings) : std::vector<RendererPassGpuTiming>{}, graphics});
+                          timings ? std::move(*timings) : std::vector<RendererPassGpuTiming>{},
+                          graphics, submission.measurementContextEpoch});
     }
     slot.submitted.reset();
   }
