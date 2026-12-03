@@ -24,8 +24,8 @@ Use **Reload Shaders (F5)** to load rebuilt shader files into an open editor.
 The editor uses the same **File**, **Edit**, **View**, and **Render** menus and
 command bar when robot sensors are active. **Inspector** on the command bar
 shows or hides **Scene Controls**. Drag panel tabs to dock or float Scene
-Controls, Folder Assets, Dataset Recipe, Renderer Diagnostics, Robot Sensors,
-and BIM Twin Replay.
+Controls, Folder Assets, Dataset Recipe, Capture Jobs, Dataset Review,
+Renderer Diagnostics, Robot Sensors, and BIM Twin Replay.
 Dear ImGui restores the saved arrangement when you reopen the app. Choose
 **View → Reset workspace layout** to rebuild the default docks. [Live robot sensors](bim-live-robot-sensors.md)
 
@@ -71,6 +71,12 @@ capture. Select occurrences in the viewport or hierarchy, then assign them
 to classes in the dock. Set the camera, variation ranges, seed and sample
 count before rendering a preview. The editor saves the same portable recipe
 and label files used by the capture CLI. [Author and preview a dataset recipe](sensor-camera-datasets.md#author-a-recipe-in-the-editor)
+
+Open **View → Capture Jobs** to start a saved recipe, see committed samples,
+cancel after the active sample, or reopen a batch for recovery. **Review
+frames** opens **Dataset Review**. Inspect the recorded pixels, switch sensor
+channels, and load exported masks and boxes on the same image grid.
+[Monitor a capture and review annotations](sensor-camera-datasets.md#monitor-a-capture-and-review-annotations)
 
 ## Review by keyboard
 

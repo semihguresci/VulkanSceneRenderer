@@ -189,6 +189,9 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontendLiveRobotSensors.cpp
     renderer/core/RendererFrontendCameraPlacement.cpp
     renderer/core/RendererFrontendDatasetRecipe.cpp
+    renderer/core/RendererFrontendDatasetCapture.cpp
+    renderer/core/DatasetCaptureReview.cpp
+    renderer/core/DatasetCaptureOverlays.cpp
     renderer/core/DatasetRecipeDocument.cpp
     renderer/core/RendererFrontendPhotoRegistration.cpp
     renderer/core/RendererFrontendBimSunHours.cpp

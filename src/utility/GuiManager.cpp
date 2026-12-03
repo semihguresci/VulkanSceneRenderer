@@ -9984,6 +9984,8 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
     ImGui::DockBuilderDockWindow("Assembly parts", tools);
     ImGui::DockBuilderDockWindow(kCameraPlacementWindow, tools);
     ImGui::DockBuilderDockWindow(kDatasetRecipeWindow, tools);
+    ImGui::DockBuilderDockWindow(kCaptureJobsWindow, tools);
+    ImGui::DockBuilderDockWindow(kDatasetReviewWindow, tools);
     ImGui::DockBuilderDockWindow(kPhotoRegistrationWindow, tools);
     ImGui::DockBuilderDockWindow("IFC Sources", tools);
     ImGui::DockBuilderDockWindow("Robot Sensors", tools);
@@ -10610,6 +10612,10 @@ void GuiManager::drawSceneControls(
       }
       if (ImGui::MenuItem(kDatasetRecipeWindow, nullptr, datasetRecipeVisible_))
         setDatasetRecipeVisible(!datasetRecipeVisible_);
+      if (ImGui::MenuItem(kCaptureJobsWindow, nullptr, captureJobsVisible_))
+        setCaptureJobsVisible(!captureJobsVisible_);
+      if (ImGui::MenuItem(kDatasetReviewWindow, nullptr, datasetReviewVisible_))
+        setDatasetReviewVisible(!datasetReviewVisible_);
       ImGui::Separator();
       if (ImGui::MenuItem("Focus viewport", "F4")) focusViewport = true;
       if (ImGui::MenuItem("Folder Assets", nullptr, modelFolderVisible_)) modelFolderVisible_ = !modelFolderVisible_;
@@ -10723,6 +10729,7 @@ void GuiManager::drawSceneControls(
   drawIfcSiteMap(workArea);
   drawSurveyRegistration(workArea);
   drawDatasetRecipePanel();
+  drawDatasetCapturePanels();
   drawReviewProjectFileDialog();
   drawReviewProjectRelinkDialog();
   drawReviewRecoveryCenter(workArea);

@@ -906,6 +906,8 @@ private:
   std::shared_ptr<PhotoRegistrationState> photoRegistration_;
   struct DatasetRecipeSession;
   std::shared_ptr<DatasetRecipeSession> datasetRecipe_;
+  struct DatasetCaptureSession;
+  std::shared_ptr<DatasetCaptureSession> datasetCapture_;
   std::optional<geometry::gltf::AnimatedCameraState> photoRegistrationCamera_;
   struct BimClashState {
     enum class Status { Idle, Running, Complete, Cancelled, Failed };
@@ -1463,6 +1465,9 @@ private:
   void publishDatasetRecipeState();
   void retireDatasetRecipePreview();
   void shutdownDatasetRecipe();
+  void processDatasetCapture();
+  void retireDatasetCaptureTextures();
+  void shutdownDatasetCapture();
   [[nodiscard]] robotics::CameraPlacementCandidate viewportCameraPlacement(VkExtent2D extent,
       double metresPerRendererUnit) const;
   [[nodiscard]] std::filesystem::path photoRegistrationModelPath() const;

@@ -61,6 +61,7 @@
 #include "Container/utility/CameraPlacementUi.h"
 #include "Container/utility/PhotoRegistrationUi.h"
 #include "Container/utility/DatasetRecipeUi.h"
+#include "Container/utility/DatasetCaptureUi.h"
 #include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/SurveyDeviation.h"
 #include "Container/utility/SurveyRegistration.h"
@@ -108,6 +109,8 @@ struct RendererTelemetryView;
 namespace container::ui {
 
 inline constexpr const char* kDatasetRecipeWindow = "Dataset Recipe";
+inline constexpr const char* kCaptureJobsWindow = "Capture Jobs";
+inline constexpr const char* kDatasetReviewWindow = "Dataset Review";
 
 class OpenVdbAuthoringPanel;
 namespace bcf {
@@ -1740,6 +1743,17 @@ public:
     return std::exchange(datasetRecipeRequest_, std::nullopt);
   }
   void drawDatasetRecipePanel();
+  void setCaptureJobsVisible(bool visible) { captureJobsVisible_ = visible; captureJobsFocus_ = visible; }
+  void setDatasetReviewVisible(bool visible) { datasetReviewVisible_ = visible; datasetReviewFocus_ = visible; }
+  [[nodiscard]] bool captureJobsVisible() const { return captureJobsVisible_; }
+  [[nodiscard]] bool datasetReviewVisible() const { return datasetReviewVisible_; }
+  void setDatasetCaptureState(DatasetCaptureState state) { datasetCaptureState_ = std::move(state); }
+  [[nodiscard]] const DatasetCaptureState& datasetCaptureState() const { return datasetCaptureState_; }
+  void submitDatasetCaptureRequest(DatasetCaptureRequest request) { datasetCaptureRequests_.push_back(std::move(request)); }
+  [[nodiscard]] std::vector<DatasetCaptureRequest> consumeDatasetCaptureRequests() {
+    return std::exchange(datasetCaptureRequests_, {});
+  }
+  void drawDatasetCapturePanels();
   [[nodiscard]] container::renderer::MeasurementSnapKind measureSnapMode() const;
   [[nodiscard]] float measureSnapRadiusPixels() const;
   [[nodiscard]] bool measurementSelectsSurfaces() const;
@@ -3039,6 +3053,10 @@ private:
   DatasetRecipeState datasetRecipeState_;
   std::optional<DatasetRecipeRequest> datasetRecipeRequest_;
   std::shared_ptr<DatasetRecipePanelState> datasetRecipePanel_;
+  bool captureJobsVisible_{}, captureJobsFocus_{}, datasetReviewVisible_{}, datasetReviewFocus_{};
+  DatasetCaptureState datasetCaptureState_;
+  std::vector<DatasetCaptureRequest> datasetCaptureRequests_;
+  std::shared_ptr<DatasetCapturePanelState> datasetCapturePanel_;
   std::optional<AssemblyPartsCommand> assemblyPartsModal_;
   bool assemblyPartsOpenModal_{}, assemblyPartsReplaceExport_{};
   std::optional<ViewportTool> measurementToolChange_{};

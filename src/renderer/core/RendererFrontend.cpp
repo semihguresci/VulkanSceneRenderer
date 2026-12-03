@@ -2558,6 +2558,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   processIfcFederationUi();
   processPhotoRegistration();
   processDatasetRecipe();
+  processDatasetCapture();
   refreshConstructionSchedule();
   pollBimRevisionComparison();
   pollBimIdsValidation();
@@ -8722,6 +8723,7 @@ void RendererFrontend::shutdown() {
   shutdownComfyUi();
   shutdownPhotoRegistration();
   shutdownDatasetRecipe();
+  shutdownDatasetCapture();
   retireLiveRobotPreviews();
   liveRobotSensors_.reset();
   if (subs_.guiManager) {
@@ -8836,10 +8838,11 @@ void RendererFrontend::updateSwapchainRendering(VkFormat previousFormat) {
   const auto updateGui = [&](RenderingPassHandle pass) {
     if (subs_.guiManager) {
       const bool recreateBackend = subs_.guiManager->swapchainImageCount() != imageCount;
-      if (recreateBackend || previousFormat != format)
+      if (recreateBackend || previousFormat != format) {
         retirePhotoRegistrationPreviews();
-      if (recreateBackend || previousFormat != format)
         retireDatasetRecipePreview();
+        retireDatasetCaptureTextures();
+      }
       if (recreateBackend) {
         retireComfyUiPreview();
         retireLiveRobotPreviews();
@@ -9026,6 +9029,7 @@ void RendererFrontend::recreateMsaaResources(
     retireIfcSiteMapPreview();
     retirePhotoRegistrationPreviews();
     retireDatasetRecipePreview();
+    retireDatasetCaptureTextures();
     subs_.guiManager->shutdown(svc_.ctx.deviceWrapper->device());
   }
 
