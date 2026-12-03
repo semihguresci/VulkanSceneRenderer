@@ -21,6 +21,7 @@ struct HardwareDevice {
   AvBufferRefPtr reference;
   std::string name;
   std::string reason;
+  std::string vulkanDeviceUuid;
 };
 
 [[nodiscard]] std::vector<VideoHardwareBackend> hardwareCandidates(const VideoHardwareOptions& options);

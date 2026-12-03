@@ -90,6 +90,9 @@ before sharing the report.
 `cameraPlayer.tiles[].decodeHardware` describes the backend that produced the
 visible frame. `liveCameras[].decodeHardware` reports the latest decoded RTSP
 frame. Each record includes `backend`, `device`, `reason`, and `surfaceLimit`.
+`vulkanDeviceUuid` identifies the Vulkan adapter opened by FFmpeg when the
+driver supplies its UUID. It can be present in a fallback result after a
+successful device open. Use `backend` to identify the codec that ran.
 The fields can be absent or null until a codec has delivered a frame. An RGB
 snapshot has no decode step. `gpuBytes` in Camera player covers Vulkan preview
 uploads and images, so it excludes FFmpeg decoder working memory.

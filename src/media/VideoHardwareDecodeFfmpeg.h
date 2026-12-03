@@ -64,7 +64,10 @@ class HardwareDecode {
     backend_ = VideoHardwareBackend::Software;
     framePools_.clear();
     device_ = {};
-    info_ = {VideoHardwareBackend::Software, {}, std::move(reason), 0};
+    info_.backend = VideoHardwareBackend::Software;
+    info_.device.clear();
+    info_.reason = std::move(reason);
+    info_.surfaceLimit = 0;
     callbackFailure_ = nullptr;
     attemptFailures_.clear();
     setupFailed_ = false;
@@ -116,8 +119,12 @@ class HardwareDecode {
     av_frame_unref(&frame);
     av_frame_move_ref(&frame, host.get());
     discardUnusedFramePools();
-    if (info_.backend != backend_)
-      info_ = {backend_, device_.name, attemptFailures_, kSurfaceLimit};
+    if (info_.backend != backend_) {
+      info_.backend = backend_;
+      info_.device = device_.name;
+      info_.reason = attemptFailures_;
+      info_.surfaceLimit = kSurfaceLimit;
+    }
     return sourceFormat;
   }
 
@@ -187,6 +194,8 @@ class HardwareDecode {
         recordFailure(device.reason);
         continue;
       }
+      if (candidate.backend == VideoHardwareBackend::Vulkan)
+        info_.vulkanDeviceUuid = std::move(device.vulkanDeviceUuid);
       if (preflight && candidate.backend == VideoHardwareBackend::Vulkan &&
           context.profile >= 0 && context.pix_fmt != AV_PIX_FMT_NONE &&
           context.width > 0 && context.height > 0) {

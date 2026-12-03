@@ -341,6 +341,8 @@ struct VideoEncoder::Impl {
     auto device = openHardwareDevice(backend, options);
     if (!device.reference)
       throw std::runtime_error(device.reason.empty() ? "Could not open the hardware encoding device." : device.reason);
+    if (backend == VideoHardwareBackend::Vulkan)
+      hardwareInfo.vulkanDeviceUuid = std::move(device.vulkanDeviceUuid);
     try {
       const HardwareVideoProfile streamProfile{
           .codec = AV_CODEC_ID_H264, .profile = profile.h264Profile, .pixelFormat = AV_PIX_FMT_NV12,

@@ -1,5 +1,6 @@
 #include "Container/media/VideoDecoder.h"
 #include "Container/media/VideoEncoder.h"
+#include "Container/media/VideoHardwareTelemetry.h"
 
 #include <array>
 #include <charconv>
@@ -28,11 +29,6 @@ double elapsed(Clock::time_point start) {
 
 Json timeBase(TimeBase value) {
   return {{"numerator", value.numerator}, {"denominator", value.denominator}};
-}
-
-Json hardware(const VideoHardwareInfo& info) {
-  return {{"backend", videoHardwareBackendName(info.backend)}, {"device", info.device},
-          {"reason", info.reason}, {"surfaceLimit", info.surfaceLimit}};
 }
 
 Json pixel(const VideoFrame& frame, uint32_t x, uint32_t y) {
@@ -64,7 +60,7 @@ Json palette(const VideoFrame& frame) {
 Json frameWitness(const VideoFrame& frame) {
   return {{"id", frameId(frame)}, {"pts", frame.pts}, {"width", frame.width}, {"height", frame.height},
           {"rgbaBytes", frame.rgba.size()}, {"pixelFormat", frame.pixelFormat},
-          {"hardware", hardware(frame.hardware)}, {"rgb", palette(frame)}};
+          {"hardware", videoHardwareTelemetry(frame.hardware)}, {"rgb", palette(frame)}};
 }
 
 Json run(const std::filesystem::path& input, const std::filesystem::path& output,
@@ -101,10 +97,10 @@ Json run(const std::filesystem::path& input, const std::filesystem::path& output
   }
   auto result = Json{{"codec", source.codec}, {"pixelFormat", source.pixelFormat}, {"width", source.width},
       {"height", source.height}, {"timeBase", timeBase(source.timeBase)}, {"firstFrameSeconds", firstFrameSeconds},
-      {"decodeHardware", hardware(source.hardware)}, {"frames", std::move(frames)}};
+      {"decodeHardware", videoHardwareTelemetry(source.hardware)}, {"frames", std::move(frames)}};
   if (encoder) {
     encoder->finish();
-    result["encodeHardware"] = hardware(encoder->hardware());
+    result["encodeHardware"] = videoHardwareTelemetry(encoder->hardware());
     result["encodeTimeBase"] = timeBase(encoder->outputTimeBase());
   } else if (seekPts || result["frames"].size() > 5) {
     const auto target = seekPts ? *seekPts : result["frames"][5]["pts"].get<int64_t>();
