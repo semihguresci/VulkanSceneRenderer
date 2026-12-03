@@ -340,10 +340,41 @@ python -B tests/validation/windows_dataset_package_smoke.py `
   --output out/dataset-offline-zip
 ```
 
-To exercise the installer lifecycle, build two increasing versions with
-`-InstallerSmokeIdentity`. That switch assigns a dedicated test AppId.
-Keep each installer beside its `.exe.json` descriptor and supply the
-newer version's portable ZIP to the smoke script.
+#### Release installer lifecycle
+
+On the clean offline Windows GPU machine, run the lifecycle with the two
+ordinary `-setup.exe` release artifacts. Transfer each installer with its
+`.exe.json` descriptor. Keep the older installer's matching portable ZIP and
+ZIP checksum beside it. Pass the newer installer's matching ZIP to
+`--archive` and keep its ZIP checksum in the same directory as that archive.
+Both builds need the shipping Dataset Review commands described above.
+
+```powershell
+$older = 'out/packages/0.1.0-preview.1/VulkanSceneRenderer-0.1.0-preview.1-windows-x64'
+$newer = 'out/packages/0.1.1-preview.1/VulkanSceneRenderer-0.1.1-preview.1-windows-x64'
+python -B tests/validation/windows_dataset_package_smoke.py `
+  --release-installers --archive "$newer.zip" `
+  --installer-v1 "$older-setup.exe" --installer-v2 "$newer-setup.exe" `
+  --output out/dataset-offline-release-installer
+```
+
+Run the check in a non-elevated Windows session. The normal setup temporarily
+creates its HKCU uninstall registration and ordinary Start menu shortcuts.
+The harness refuses to start if either the release or smoke AppId is already
+registered, or if the ordinary Start menu folder exists in current-user or
+common Programs. It creates fresh scratch application and project paths,
+checks each setup executable against its descriptor, matches each installed
+payload file to its ZIP, and checks that setup creates both shortcuts. The installed
+editor reviews the same sample and annotation export before and after the
+upgrade. Uninstall must remove the application files, registration and
+shortcuts while preserving the external project and the test's user file in
+the application directory.
+
+#### Dedicated smoke installer lifecycle
+
+For testing with an isolated AppId, build two increasing versions with
+`-InstallerSmokeIdentity`. Keep each installer beside its `.exe.json`
+descriptor and supply the newer version's portable ZIP to the harness.
 
 ```powershell
 foreach ($version in '0.1.0', '0.1.1') {
@@ -360,25 +391,25 @@ python -B tests/validation/windows_dataset_package_smoke.py `
   --output out/dataset-offline-installer
 ```
 
-The harness requires a fresh scratch install and refuses an existing test
-registration. It captures into a separate user project before upgrading
-and checks that its files survive upgrade and uninstall. The upgraded
-CLI and installed editor reopen that same user sample and annotation
-export.
+The default lifecycle uses the smoke AppId and refuses an existing test
+registration. It captures into a separate user project before upgrading and
+checks that its files survive upgrade and uninstall. The upgraded CLI and
+installed editor reopen the sample and annotation export.
 
 To test switching from the bundled Vulkan loader to the system loader,
 build the older package with `CONTAINER_VULKAN_LOADER_ROOT` set and the
 newer package with that setting empty. Add
-`--expect-vulkan-loader-retirement` to the lifecycle command. The harness
+`--expect-vulkan-loader-retirement` to either lifecycle command. The harness
 checks that the upgrade removes the old app-local DLL, that the installed
 CLI can initialize Vulkan, and that an unrelated application-folder file
 survives upgrade and uninstall. The machine needs a system Vulkan loader
 and driver that meet the renderer requirements.
 
-Clean, offline Windows GPU-machine qualification remains pending.
-Use that machine's results for the offline release check. Also exercise the
-standard deferred renderer and `--render-technique forward-raster --msaa 4`
-before publishing. Verify Vulkan errors with `--validation` on the
+An ordinary-installer run on the development host can demonstrate the release
+installer lifecycle. Record the clean offline Windows GPU-machine run
+separately for release qualification. That qualification remains pending.
+Before publishing, exercise the standard deferred renderer and
+`--render-technique forward-raster --msaa 4`. Verify Vulkan errors with `--validation` on the
 development machine. Publish the artifacts and checksums from the source
 commit recorded in `build-info.json`.
 
