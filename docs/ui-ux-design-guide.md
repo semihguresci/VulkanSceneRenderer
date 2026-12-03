@@ -62,6 +62,10 @@ A2UI replay exercises keyboard selection and focus in a bound form.
 [Windows keyboard review](build-and-test.md#windows-keyboard-review) ·
 [Offline A2UI replay](a2ui-editor-surfaces.md)
 
+The [BIM editor qualification](bim-editor-qualification.md) records the
+shared IFC scene, both desktop replay procedures, and the measurements for
+the four-preview workspace.
+
 The current editor exposes keyboard navigation and visible focus.
 Windows UI Automation, Linux AT-SPI and OS screen-reader operation remain
 outside the supported workflow. Complex-script shaping, bidirectional
