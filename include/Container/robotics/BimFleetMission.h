@@ -7,11 +7,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace container::robotics {
+
+inline constexpr double kBimFleetInspectionHeadingToleranceRadians = std::numbers::pi / 180.0;
 
 struct BimFleetRobotMission {
   std::string robotId;
@@ -21,6 +24,12 @@ struct BimFleetRobotMission {
   std::vector<glm::dvec3> waypoints;
   double maxLinearMetersPerSecond{0.8};
   double maxAngularRadiansPerSecond{3.0};
+  // Empty for positional routes. Otherwise one optional inspection heading
+  // per waypoint in REP-103 radians, with positive rotation about +Z.
+  std::vector<std::optional<double>> waypointHeadings;
+  BimWalkabilitySettings capsule;
+  uint64_t seed{};
+  bool alignBeforeMoving{};
 };
 
 struct BimFleetMissionOptions {
@@ -35,6 +44,7 @@ struct BimFleetWaypointArrival {
   std::size_t waypointIndex{};
   uint64_t tick{};
   glm::dvec3 position{0.0};
+  double yaw{};
 };
 
 struct BimFleetRobotResult {
@@ -46,6 +56,7 @@ struct BimFleetRobotResult {
   uint64_t blockedTicks{};
   BimWalkabilityFailure lastObstruction{BimWalkabilityFailure::None};
   std::string blockingEntityId;
+  double travelDistanceMeters{};
 };
 
 struct BimFleetMissionResult {

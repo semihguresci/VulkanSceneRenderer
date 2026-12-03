@@ -1,11 +1,13 @@
 #pragma once
 
 #include "Container/robotics/CameraPlacement.h"
+#include "Container/robotics/LidarQuery.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace container::robotics {
@@ -43,6 +45,14 @@ struct CameraLayoutCameraEvidence {
     std::span<const CameraLayoutSurfaceSample> samples, std::span<const float> axialDepth,
     std::span<const uint32_t> instanceIds, uint32_t instanceId, double minimumPixelsPerMetre,
     const CameraPlacementTerrainQuery& query = {});
+
+// Use the same pinhole sample projection and density test with nearest
+// optical-mesh ray hits. Only a hit on the requested entity at the sample
+// depth confirms coverage. The rendered counters are reserved for image
+// evidence and remain zero here.
+[[nodiscard]] CameraLayoutCameraEvidence evaluateCameraLayoutRaycastSurface(
+    const CameraPlacementCandidate& candidate, std::span<const CameraLayoutSurfaceSample> samples,
+    std::string_view targetEntityId, double minimumPixelsPerMetre, const LidarCast& cast);
 
 struct CameraLayoutTarget {
   CameraPlacementTargetRequirement requirement;

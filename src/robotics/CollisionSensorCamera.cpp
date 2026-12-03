@@ -49,7 +49,7 @@ void validateCollisionSensorCameraSettings(const SensorCameraSettings& settings)
 
 CollisionSensorImage captureCollisionSensorCamera(
     const SensorCameraSettings& settings, const SensorCameraFrame& frame, const LidarCast& cast,
-    const CollisionSensorColorLookup& color) {
+    const CollisionSensorColorLookup& color, const CollisionSensorLabelLookup& label) {
   validateCollisionSensorCameraSettings(settings);
   validateSensorCameraFrame(frame);
   if (!cast)
@@ -58,6 +58,7 @@ CollisionSensorImage captureCollisionSensorCamera(
   const auto pixelCount = std::size_t(settings.width) * settings.height;
   CollisionSensorImage image{std::vector<uint8_t>(pixelCount * 3),
                              std::vector<float>(pixelCount, std::numeric_limits<float>::quiet_NaN())};
+  if (label) image.instanceIds.resize(pixelCount);
   const auto& worldFromCamera = frame.worldFromCamera;
   const auto cameraPosition = glm::dvec3(worldFromCamera[3]);
   const double depthSpan = settings.farMeters - settings.nearMeters;
@@ -78,6 +79,7 @@ CollisionSensorImage captureCollisionSensorCamera(
         throw std::invalid_argument("Collision camera raycast callback returned a fraction outside [0,1]");
       const auto index = std::size_t(row) * settings.width + column;
       image.depth32fc1[index] = static_cast<float>(std::lerp(settings.nearMeters, settings.farMeters, hit->fraction));
+      if (label) image.instanceIds[index] = label(hit->entityId);
       const auto rgb = color ? color(hit->entityId).value_or(defaultHitColor) : defaultHitColor;
       std::ranges::copy(rgb, image.rgb8.data() + index * 3);
     }

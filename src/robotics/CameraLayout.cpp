@@ -4,6 +4,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <unordered_set>
+#include <variant>
 
 namespace container::robotics {
 namespace {
@@ -42,6 +43,11 @@ struct CameraFrame {
   }
 };
 
+CameraFrame cameraFrame(const SensorCameraFrame& frame) {
+  const auto& transform = frame.worldFromCamera;
+  return {glm::dvec3(transform[3]), glm::dvec3(transform[0]), glm::dvec3(transform[1]), -glm::dvec3(transform[2])};
+}
+
 // Project two unit tangent directions through the pinhole Jacobian. Its
 // smallest singular value is the resolution in the least-resolved direction.
 double minimumSurfaceDensity(glm::dvec3 point, glm::dvec3 normal,
@@ -62,11 +68,15 @@ double minimumSurfaceDensity(glm::dvec3 point, glm::dvec3 normal,
   return largest > 0.0 ? std::abs(a.x * b.y - a.y * b.x) / largest : 0.0;
 }
 
-CameraLayoutSampleState evaluateSample(
+struct ProjectedSample {
+  glm::dvec3 ray;
+  double depth;
+  size_t pixelIndex;
+};
+
+std::variant<ProjectedSample, CameraLayoutSampleState> projectSample(
     const CameraLayoutSurfaceSample& sample, const CameraFrame& camera, const SensorCameraSettings& preview,
-    const SensorCameraSettings& authored, std::span<const float> axialDepth,
-    std::span<const uint32_t> instanceIds, uint32_t instanceId, double minimumPixelsPerMetre,
-    const CameraPlacementTerrainQuery& query, CameraLayoutCameraEvidence& result) {
+    const SensorCameraSettings& authored, double minimumPixelsPerMetre) {
   using State = CameraLayoutSampleState;
   const auto point = camera.viewDirection(sample.position - camera.origin);
   const auto normal = camera.viewDirection(sample.unitNormal);
@@ -97,14 +107,25 @@ CameraLayoutSampleState evaluateSample(
   // plane to avoid declaring disagreements on foreshortened surfaces.
   const auto expectedDepth = glm::dot(point, normal) / denominator;
   if (!withinRange(expectedDepth, preview)) return State::Unknown;
-  const size_t pixelIndex = size_t(row) * preview.width + column;
-  const double depth = axialDepth[pixelIndex];
+  return ProjectedSample{ray, expectedDepth, size_t(row) * preview.width + column};
+}
+
+CameraLayoutSampleState evaluateSample(
+    const CameraLayoutSurfaceSample& sample, const CameraFrame& camera, const SensorCameraSettings& preview,
+    const SensorCameraSettings& authored, std::span<const float> axialDepth,
+    std::span<const uint32_t> instanceIds, uint32_t instanceId, double minimumPixelsPerMetre,
+    const CameraPlacementTerrainQuery& query, CameraLayoutCameraEvidence& result) {
+  using State = CameraLayoutSampleState;
+  const auto projection = projectSample(sample, camera, preview, authored, minimumPixelsPerMetre);
+  if (const auto* failure = std::get_if<State>(&projection)) return *failure;
+  const auto& projected = std::get<ProjectedSample>(projection);
+  const double depth = axialDepth[projected.pixelIndex];
   if (!std::isfinite(depth) || depth < 0.0) return State::Unknown;
 
-  const auto tolerance = depthTolerance(expectedDepth);
-  const bool modelOccludes = depth > 0.0 && depth + tolerance < expectedDepth;
-  const bool matchesRenderedSurface = instanceIds[pixelIndex] == instanceId && depth > 0.0 &&
-                                      std::abs(depth - expectedDepth) <= tolerance;
+  const auto tolerance = depthTolerance(projected.depth);
+  const bool modelOccludes = depth > 0.0 && depth + tolerance < projected.depth;
+  const bool matchesRenderedSurface = instanceIds[projected.pixelIndex] == instanceId && depth > 0.0 &&
+                                      std::abs(depth - projected.depth) <= tolerance;
   const bool predictsModelVisibility = !modelOccludes;
   result.predictedVisible += predictsModelVisibility;
   result.renderedVisible += matchesRenderedSurface;
@@ -112,15 +133,39 @@ CameraLayoutSampleState evaluateSample(
   if (modelOccludes) return State::Occluded;
 
   if (query) {
-    const auto terrain = query(camera.origin, camera.worldPoint(ray * expectedDepth));
+    const auto terrain = query(camera.origin, camera.worldPoint(projected.ray * projected.depth));
     if (terrain.obstruction) {
       const auto terrainDepth = glm::dot(terrain.obstruction->worldMetres - camera.origin, camera.forward);
-      if (withinRange(terrainDepth, preview) && terrainDepth + tolerance < expectedDepth)
+      if (withinRange(terrainDepth, preview) && terrainDepth + tolerance < projected.depth)
         return State::Occluded;
     }
     if (terrain.missingElevation) return State::Unknown;
   }
   return matchesRenderedSurface ? State::Covered : State::Disagrees;
+}
+
+CameraLayoutSampleState evaluateRaycastSample(
+    const CameraLayoutSurfaceSample& sample, const CameraFrame& camera, const SensorCameraSettings& settings,
+    std::string_view targetEntityId, double minimumPixelsPerMetre, const LidarCast& cast) {
+  using State = CameraLayoutSampleState;
+  const auto projection = projectSample(sample, camera, settings, settings, minimumPixelsPerMetre);
+  if (const auto* failure = std::get_if<State>(&projection)) return *failure;
+  const auto& projected = std::get<ProjectedSample>(projection);
+  const auto from = camera.worldPoint(projected.ray * settings.nearMeters);
+  const auto to = camera.worldPoint(projected.ray * settings.farMeters);
+  const auto hit = cast(from, to - from);
+  if (!hit) return State::Unknown;
+  if (!std::isfinite(hit->fraction) || hit->fraction < 0.0 || hit->fraction > 1.0)
+    throw std::invalid_argument("Camera layout raycast must return a fraction in [0, 1]");
+
+  const double depth = std::lerp(settings.nearMeters, settings.farMeters, hit->fraction);
+  const double tolerance = depthTolerance(projected.depth);
+  if (depth + tolerance < projected.depth) return State::Occluded;
+  if (hit->entityId == targetEntityId && std::abs(depth - projected.depth) <= tolerance)
+    return State::Covered;
+  // Pixel-centre discretization can leave the projected triangle at a
+  // silhouette. A farther hit or a depth tie provides no evidence of a match.
+  return State::Unknown;
 }
 
 void validateLayout(std::span<const CameraLayoutTarget> targets,
@@ -285,14 +330,32 @@ CameraLayoutCameraEvidence evaluateCameraLayoutSurface(
       instanceIds.size() != axialDepth.size())
     throw std::invalid_argument("Camera layout surface evidence requires valid samples, density and framebuffer");
 
-  const auto& transform = previewCandidate.frame.worldFromCamera;
-  const CameraFrame camera{glm::dvec3(transform[3]), glm::dvec3(transform[0]),
-                           glm::dvec3(transform[1]), -glm::dvec3(transform[2])};
+  const auto camera = cameraFrame(previewCandidate.frame);
   CameraLayoutCameraEvidence result;
   result.samples.reserve(samples.size());
   for (const auto& sample : samples)
     result.samples.push_back(evaluateSample(sample, camera, preview, authoredCalibration, axialDepth, instanceIds,
                                             instanceId, minimumPixelsPerMetre, query, result));
+  return result;
+}
+
+CameraLayoutCameraEvidence evaluateCameraLayoutRaycastSurface(
+    const CameraPlacementCandidate& candidate, std::span<const CameraLayoutSurfaceSample> samples,
+    std::string_view targetEntityId, double minimumPixelsPerMetre, const LidarCast& cast) {
+  validateSensorCameraSettings(candidate.settings);
+  validateSensorCameraFrame(candidate.frame);
+  if (samples.size() > kCameraLayoutSamplesPerTarget || targetEntityId.empty() ||
+      !std::isfinite(minimumPixelsPerMetre) || minimumPixelsPerMetre < 0.0 || !cast)
+    throw std::invalid_argument("Camera layout raycasts require valid samples, target identity, density and a query");
+
+  const auto camera = cameraFrame(candidate.frame);
+  CameraLayoutCameraEvidence result;
+  result.samples.reserve(samples.size());
+  for (const auto& sample : samples) {
+    const auto state = evaluateRaycastSample(sample, camera, candidate.settings, targetEntityId, minimumPixelsPerMetre, cast);
+    result.predictedVisible += state == CameraLayoutSampleState::Covered;
+    result.samples.push_back(state);
+  }
   return result;
 }
 
