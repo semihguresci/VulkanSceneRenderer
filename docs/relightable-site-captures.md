@@ -110,6 +110,14 @@ Use `--still-only --export-light morning --still-samples 64` with the cached
 evidence root to export one light condition, at a higher sample budget, and
 check the camera projection against the previous preview.
 
+Large splat footprints can reach the Gaussian transparency pool limit. The
+replay reports dropped fragments for these captures. For a smaller raster
+still, set `--raster-still-size WIDTH HEIGHT` at the case's aspect ratio and
+use `--require-clean-raster-stills` to check the pool limit. Use
+`--still-only --mode reference` for a high-resolution PBR mesh export on a
+ray-query device. The reference mesh keeps the calibrated camera and IFC
+proposal and renders without the Gaussian transparency pool.
+
 The receipt includes raw linear EXRs, display PNGs, camera projections, actual
 lighting, contact-shadow witnesses, and frame-time percentiles and sampled
 device-local allocations. The replay verifies that an export has the preview's

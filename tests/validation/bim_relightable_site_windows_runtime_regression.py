@@ -103,6 +103,7 @@ def build_probe(build, work):
           {"camera", capture.value("camera", empty)}, {"lighting", capture.value("lighting", empty)},
           {"environment", capture.value("environment", empty)},
           {"exposure", capture.value("exposure", empty)},
+          {"oit", capture.value("oit", empty)},
           {"referencePath", capture.value("referencePath", empty)},
           {"deviceLocalBytes", allocation.value("vmaDeviceLocalBytes", uint64_t{})},
           {"frameHistory", capture.value("frameHistory", Json::array())}};
@@ -294,9 +295,14 @@ def sample_witnesses(image, case, pose, data, size):
 
 
 def sample_run(probe, work, case, light, mode, revision, hdr, sun, raster, export=False, photo_control=False,
-               workspace=None):
+               workspace=None, require_clean=False):
     work.mkdir(parents=True)
-    size = ((case['export']['width'], case['export']['height']) if export else tuple(case['camera']['size']))
+    settings = case['export']
+    size = tuple(case['camera']['size'])
+    if export:
+        size = (settings['width'], settings['height'])
+        if mode == 'relightable':
+            size = tuple(settings.get('rasterSize', size))
     samples = case['export']['samples'] if export else case['export'].get('previewSamples', 16)
     poses = case['camera']['poses']
     if export:
@@ -353,7 +359,13 @@ def sample_run(probe, work, case, light, mode, revision, hdr, sun, raster, expor
             receipt['sourceLightPhotoComparisons'] = compare_source_photos(editor, work, case, size, opened)
         if workspace is not None:
             receipt['savedWorkspace'] = save_workspace(editor, workspace)
+    log = (work / 'editor' / 'editor.log').read_text(encoding='utf-8', errors='replace')
+    receipt['oitBudgetWarning'] = 'OIT storage reached the' in log
+    receipt['transparentFragmentsDropped'] = receipt['oitBudgetWarning'] or any(
+        frame.get('oit', {}).get('overflowed', False) for frame in receipt['frames'])
     write_json(work / 'receipt.json', receipt)
+    if export and mode == 'relightable' and require_clean and receipt['transparentFragmentsDropped']:
+        raise RuntimeError(f'The raster still exceeded the OIT budget. See {work / "receipt.json"}')
     print(f'{case["name"]}: {mode}, {light["name"]}, {size[0]}×{size[1]} passed', flush=True)
     return receipt
 
@@ -580,7 +592,8 @@ def execute_case(probe, work, case, case_file, hdr, args, cached_sun):
                 if (not args.preview_only and mode != 'baked' and (mode == 'reference' or raster == rasters[0]) and
                         (not args.export_light or args.export_light == light['name'])):
                     runs.append(sample_run(probe, folder / 'still', *settings, export=True,
-                                           workspace=workspace if args.still_only else None))
+                                           workspace=workspace if args.still_only else None,
+                                           require_clean=args.require_clean_raster_stills))
     receipt = {'case': str(case_file), 'caseFingerprint': case_fingerprint,
                'name': case['name'], 'siteFrame': case['siteFrame'], 'siteLocation': case['siteLocation'],
                'sharedEnvironment': hdr, 'solarReceipt': str(work / 'solar.json'),
@@ -605,6 +618,10 @@ def main():
     parser.add_argument('--contact-probe-wide-metres', type=float, help='Override the wider clip in the contact comparison')
     parser.add_argument('--export-light', help='Limit still exports to the named light condition')
     parser.add_argument('--still-samples', type=int, help='Override the path-traced still sample budget')
+    parser.add_argument('--raster-still-size', nargs=2, type=int, metavar=('WIDTH', 'HEIGHT'),
+                        help='Override raster still dimensions, preserving the case camera aspect')
+    parser.add_argument('--require-clean-raster-stills', action='store_true',
+                        help='Report a failure if the Gaussian OIT budget drops raster still fragments')
     parser.add_argument('--save-workspaces', action='store_true', help='Save the relightable workspace beside each case recipe')
     parser.add_argument('--plan-only', action='store_true')
     parser.add_argument('--mode', action='append', choices=MODES)
@@ -626,6 +643,13 @@ def main():
             parser.error('--still-samples is outside the renderer sample limit')
         for case in cases:
             case['export']['samples'] = args.still_samples
+    if args.raster_still_size is not None:
+        width, height = args.raster_still_size
+        for case in cases:
+            preview_width, preview_height = case['camera']['size']
+            if width < 32 or height < 32 or width * preview_height != height * preview_width:
+                parser.error('--raster-still-size must preserve the viewport aspect')
+            case['export']['rasterSize'] = [width, height]
     if args.export_light and any(args.export_light not in {light['name'] for light in case['lighting']} for case in cases):
         parser.error('--export-light must name a light in each case')
     case_ids = [case.get('id', path.parent.name) for case, path in zip(cases, paths, strict=True)]
