@@ -502,6 +502,63 @@ ticks. With physics and windowed tests enabled in a Windows build, set
 `CONTAINER_RUN_GPU_SENSOR_CAMERA=1` before running
 `ctest -R '^bim_optical_flow_gpu_regression$' --output-on-failure`.
 
+## Export 6D object poses for BOP
+
+Set `"bop": true` in a version-1 camera spec and capture a glTF or GLB
+scene with `--sensor-gltf-labels`. Use a single undistorted pinhole camera.
+The annotated parts must be rigid, opaque geometry. Unlabelled scene objects
+can occlude the annotated parts. The recorder saves the exact resolved draw
+geometry and instance pose after applying the scene selection, metric import
+scale, and any fixed object pose overrides. The ordinary RGB-D files keep
+their existing layout.
+
+Run the exporter with Python and NumPy after the capture completes.
+
+```powershell
+python tools/export_bop_dataset.py --dataset out/parts-capture --output out/parts-bop
+```
+
+The export writes `models/obj_*.ply`, `models/models_info.json`, and scene
+directories such as `test/000000` with `scene_camera.json`, `scene_gt.json`,
+`scene_gt_info.json`, and `rgb`, `depth`, `mask`, and `mask_visib` images.
+The `--splits` option supplies the same frame assignments used by the
+[annotation exporter](sensor-annotation-export.md). For the test split,
+`test_targets_bop19.json` counts occurrences with at least 10% visibility
+per model and image.
+[Official BOP scenewise format](https://github.com/thodan/bop_toolkit/blob/master/docs/bop_datasets_format.md)
+
+Each model uses a right-handed Z-up frame centred on its axis-aligned
+3D bounds. Repeated occurrences of the same model can share a BOP
+`obj_id` while keeping distinct scene instance IDs. Scale, shear and
+reflection are baked into model variants so each `cam_R_m2c` is a
+proper rotation. PLY coordinates and camera translations are in
+millimetres. The BOP camera looks along +Z with +X right and +Y down.
+The exporter subtracts 0.5 from the capture's principal-point coordinates
+to express `cam_K` in BOP's integer pixel-centre convention. Stored
+16-bit PNG depth represents axial distance. Multiply by `depth_scale`
+to recover millimetres. Use `--depth-scale` to change the default 1 mm
+per stored unit when the sensor depth would exceed the PNG range.
+
+For each annotated occurrence, the recorder evaluates the model alone
+with the captured camera and depth clipping planes. It uses a canvas
+three times the image dimensions, with the original viewport in the
+centre. The cropped result is the full mask. The larger canvas supplies
+`px_count_all`, so truncation at the image edge reduces `visib_fract`.
+`px_count_valid` counts covered image pixels that have nonzero exported
+depth. The visible mask uses the native instance IDs and keeps the
+scene's occlusion. An entirely occluded occurrence retains its pose and
+has an empty visible mask and zero visibility fraction. The export receipt
+counts raster edge pixels where the native visible mask extends the
+isolated silhouette.
+[BOP toolkit visibility and silhouette counts](https://github.com/thodan/bop_toolkit/blob/master/scripts/calc_gt_info.py)
+
+The [native BOP regression](../tests/validation/bop_sensor_dataset_windows_runtime_regression.py)
+checks calibrated landmarks, a rotated part, shared and scaled models,
+occlusion, image truncation and empty masks. With NumPy and the official
+BOP Toolkit reader and its dependencies available, add
+`--bop-toolkit <checkout> --require-toolkit` to that script to verify the
+export with the official reader.
+
 ## Replay fixed-tick base poses
 
 With `ENABLE_PHYSICS=ON`, generate a trajectory using `BimRoboticsSim`:

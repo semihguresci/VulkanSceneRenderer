@@ -209,6 +209,8 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/ScreenshotCaptureRecorder.cpp
     renderer/core/SceneDataCapture.cpp
     renderer/core/SensorCameraDataset.cpp
+    renderer/core/BopSilhouette.cpp
+    renderer/core/BopModelGeometry.cpp
     renderer/core/RendererFrontendSceneData.cpp
 
     renderer/resources/CommandBufferManager.cpp

@@ -143,6 +143,7 @@ struct AppConfig;
 } // namespace container::app
 
 namespace container::renderer {
+struct BopGeometry;
 struct MeasurementSurfaceHit;
 struct MeasurementSnapPoint;
 struct MeasurementSourceFace;
@@ -1189,6 +1190,7 @@ private:
     std::vector<std::optional<SensorCameraObservation>> inFlight;
     std::map<uint64_t, SensorCameraStereoReadback> pendingStereo;
     std::optional<SensorCameraOpticalFlowCapture> opticalFlow;
+    std::shared_ptr<const BopGeometry> bopGeometry;
     std::vector<container::robotics::BimSensorLabel> labels;
     std::vector<GltfSensorObjectLabel> gltfLabels;
     std::vector<std::vector<container::gpu::ObjectTransformUpdate>> movingBimAuthored;

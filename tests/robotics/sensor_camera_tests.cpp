@@ -230,6 +230,16 @@ TEST(SensorCamera, OpticalFlowIsOptInAndUsesIdealPinholeCalibration) {
                 "opticalFlow");
 }
 
+TEST(SensorCamera, BopCaptureIsOptInWithSingleUndistortedCamera) {
+  EXPECT_FALSE(parseSensorCameraPlayback(spec()).bop);
+  EXPECT_TRUE(parseSensorCameraPlayback(spec(R"(,"bop":true,"distortion":{})")).bop);
+  EXPECT_FALSE(parseSensorCameraPlayback(spec(R"(,"bop":false,"distortion":{"k1":0.1})")).bop);
+  expectInvalid([&] { (void)parseSensorCameraPlayback(spec(R"(,"bop":"true")")); }, "bop");
+  expectInvalid([&] { (void)parseSensorCameraPlayback(spec(R"(,"bop":true,"distortion":{"k1":0.1})")); }, "bop");
+  expectInvalid([&] { (void)parseSensorCameraPlayback(spec(R"(,"bop":true,"stereo":{"baselineMeters":0.1})")); },
+                "bop");
+}
+
 TEST(SensorCamera, RejectsInvalidIndoorEffectSettings) {
   expectInvalid([&] { (void)parseSensorCameraPlayback(spec(R"(,"depthNoise":{"dropoutProbability":1.01})")); },
                 "depthNoise.dropoutProbability");

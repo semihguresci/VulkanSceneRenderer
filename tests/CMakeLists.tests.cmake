@@ -3708,6 +3708,21 @@ add_custom_test(sensor_camera_dataset_tests
 )
 target_sources(sensor_camera_dataset_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/renderer/core/SensorCameraDataset.cpp)
+
+add_custom_test(bop_silhouette_tests
+    ${TESTS_DIR}/renderer/core/bop_silhouette_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_sensors
+)
+target_sources(bop_silhouette_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/renderer/core/BopSilhouette.cpp)
+set_tests_properties(bop_silhouette_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
+add_custom_test(bop_model_geometry_tests
+    ${TEST_RENDERER_CORE_DIR}/bop_model_geometry_tests.cpp "" ${TEST_RESULTS_DIR}
+    VulkanSceneRenderer_robotics_scene Vulkan::Headers nlohmann_json::nlohmann_json
+)
+target_sources(bop_model_geometry_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/renderer/core/BopModelGeometry.cpp)
+set_tests_properties(bop_model_geometry_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
 set_tests_properties(bim_sensor_label_tests sensor_camera_tests collision_sensor_camera_tests sensor_camera_dataset_tests
     PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
 
@@ -3743,7 +3758,10 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME sensor_annotation_export_tests
         COMMAND "${Python3_EXECUTABLE}" -B
             "${TESTS_DIR}/robotics/sensor_annotation_export_tests.py")
-    set_tests_properties(sensor_annotation_formats_tests sensor_annotation_export_tests PROPERTIES
+    add_test(NAME bop_dataset_export_tests
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${TESTS_DIR}/robotics/bop_dataset_export_tests.py")
+    set_tests_properties(sensor_annotation_formats_tests sensor_annotation_export_tests bop_dataset_export_tests PROPERTIES
         LABELS "robotics;cpu" TIMEOUT 60)
 
     add_test(NAME sensor_capture_recipe_tests
@@ -3828,6 +3846,14 @@ if(Python3_Interpreter_FOUND)
                 --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
                 --output "${TEST_RESULTS_DIR}/bim-stereo-camera" --managed-output)
         set_tests_properties(bim_stereo_camera_gpu_regression PROPERTIES
+            LABELS "robotics;requires-vulkan;requires-display"
+            RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
+        add_test(NAME bop_sensor_dataset_gpu_regression
+            COMMAND "${Python3_EXECUTABLE}" -B
+                "${TEST_VALIDATION_DIR}/bop_sensor_dataset_windows_runtime_regression.py"
+                --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+                --output "${TEST_RESULTS_DIR}/bop-sensor-dataset" --managed-output)
+        set_tests_properties(bop_sensor_dataset_gpu_regression PROPERTIES
             LABELS "robotics;requires-vulkan;requires-display"
             RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
     endif()
