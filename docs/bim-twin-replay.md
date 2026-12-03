@@ -5,6 +5,87 @@ The BIM viewport shows the sampled robot pose, the observed trail, the active
 plan, sensor states, asset annotations and reported collision contacts.
 Scrubbing the timeline updates the annotations. [Inspect live operator overlays](bim-twin-operator-overlays.md) · [Replay a simulated fleet mission](bim-fleet-missions.md)
 
+## Record a camera session
+
+Use the [live camera configuration](bim-live-robot-sensors.md#monitor-independent-live-cameras)
+to name each input by robot and camera ID. A separate local recording job
+selects which feeds to archive and how their times map into the session.
+Paths in the job are relative to the job file. The recorder consumes the
+original packets or full-resolution color frames from each camera worker.
+
+```json
+{
+  "version": 1,
+  "cameraConfig": "cameras.json",
+  "segmentMs": 2000,
+  "segmentBytes": 16777216,
+  "maxBytes": 1073741824,
+  "maxFramesPerSegment": 256,
+  "maxSegments": 256,
+  "maxBufferedBytes": 33554432,
+  "tracks": [
+    {
+      "robotId": "inspection", "cameraId": "front", "mode": "remux",
+      "nominalDurationNs": 66666667,
+      "clock": {"domain": "hostReceive", "sourceAnchorNs": 0,
+                "sessionAnchorNs": 0, "provenance": "same recording host"}
+    },
+    {
+      "robotId": "inspection", "cameraId": "wrist", "mode": "reencode",
+      "encoding": "ffv1Matroska", "nominalDurationNs": 33333333,
+      "clock": {"domain": "unmapped"}
+    }
+  ]
+}
+```
+
+`remux` requires `ENABLE_VIDEO_DECODER=ON` and compatible Baseline H.264
+over RTSP/TCP. The recorder retains compressed video and begins each MP4
+segment on an IDR with codec parameters. This profile uses presentation
+order and can use PTS as DTS when the transport omits DTS. Use `reencode`
+for other supported inputs. It requires `ENABLE_VIDEO_ENCODER=ON` and
+supports `ffv1Matroska` (lossless RGB) or `h264Mp4`. Re-encoded segment PTS
+uses the chosen container's time grid. The index separately preserves source
+PTS, its rational time base, original acquisition and receipt clocks, source
+sequence and calibration where available, and exact mapped session intervals.
+
+An explicit clock maps `sourceNs - sourceAnchorNs + sessionAnchorNs` into
+session time. `hostReceive` uses the viewer's monotonic receipt clock relative
+to recording start. `ros` uses the matched ROS header stamp. `rtcp` uses the
+sender sampling time provided by RTCP for the frame. The latter two require
+an authored anchor and provenance. Missing or unusable projected timestamps
+stay unaligned. An `unmapped` track retains its original clock and never
+produces a frame on the shared session timeline. Sender clock steps are
+recorded independently from locally decodable video.
+
+```powershell
+& "$build/VulkanSceneRenderer.exe" --record-camera-session recording.json 60 out/site-session
+& "$build/VulkanSceneRenderer.exe" --inspect-camera-session out/site-session
+& "$build/VulkanSceneRenderer.exe" --sample-camera-session out/site-session 5000000000 `
+    inspection front out/front-at-5s.png
+```
+
+Press Ctrl+C to finish the current segments. The recorder writes bounded
+per-track media segments and publishes a complete segment's index last.
+When a recording stops unexpectedly, `--inspect-camera-session` reopens the
+committed segments and lists staged or orphan files as `incompleteTail`.
+The session `limits` and per-track recording status report disk reservations,
+committed bytes, segment counts, discarded frames, and peak pending payload.
+Short checkpoints bound unfinished work. Remux waits for a compatible IDR
+at segment boundaries and reports unavailable ranges when media was missed.
+
+`--sample-camera-session` returns a status for every track at a signed
+nanosecond time. Available frames use half-open time ranges. Before a start,
+through a gap, or for an unsynchronized track, the query returns that state.
+The optional PNG is written for an available selected frame after verifying
+its exact indexed media PTS. Inspecting the indexes and querying times without
+decoding work in the default build.
+
+To link robot poses or sensor telemetry, add `telemetry` entries to the job
+with `kind` set to `twinRecording` or `telemetry`, a local `path`, and the same
+clock anchor format. On a sample, the session reports the linked source time
+so the calling tool can pass it to the existing robot or telemetry replayer.
+
 ## Record and replay a doorway run
 
 Run these commands from the repository root in Developer PowerShell. The

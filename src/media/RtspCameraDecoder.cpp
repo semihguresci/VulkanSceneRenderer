@@ -1,7 +1,10 @@
 #include "Container/media/RtspCameraDecoder.h"
 
 #if defined(CONTAINER_HAS_FFMPEG) && CONTAINER_HAS_FFMPEG
+#include "H264AnnexB.h"
+
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cerrno>
 #include <cstdarg>
@@ -235,7 +238,6 @@ static_assert(std::is_trivially_copyable_v<HostArrival>);
 
 HostArrival hostArrival() noexcept { return {SteadyClock::now(), WallClock::now()}; }
 
-#ifdef AV_CODEC_FLAG_COPY_OPAQUE
 int64_t senderSampleMicros(const AVPacket& packet) noexcept {
   // FFmpeg's RTP depacketizer uses PRFT flags 24 for sender sampling time
   // mapped from an RTCP report. Other PRFT flags do not provide this clock.
@@ -251,7 +253,113 @@ int64_t senderSampleMicros(const AVPacket& packet) noexcept {
     return 0;
   return reference.wallclock;
 }
-#endif
+
+std::optional<WallClock::time_point> wallSample(HostArrival arrival) noexcept {
+  if (arrival.sampleUnixMicros <= 0) return std::nullopt;
+  const auto sample = std::chrono::microseconds{arrival.sampleUnixMicros};
+  return WallClock::time_point{std::chrono::duration_cast<WallClock::duration>(sample)};
+}
+
+std::optional<int64_t> packetTimestamp(int64_t value) noexcept {
+  return value == AV_NOPTS_VALUE ? std::nullopt : std::optional{value};
+}
+
+struct ParserCloser {
+  void operator()(AVCodecParserContext* parser) const noexcept { av_parser_close(parser); }
+};
+
+// The optional tap parses H.264 headers to identify the format belonging to
+// this access unit. The live decoder may still expose the previous resolution
+// until it presents a frame, especially when the source uses B-frames.
+class PacketTap {
+ public:
+  PacketTap(const AVCodec* decoder, const AVCodecParameters& parameters,
+            std::function<void(CameraH264Packet)> callback)
+      : callback_(std::move(callback)), parser_(av_parser_init(AV_CODEC_ID_H264)),
+        parserCodec_(avcodec_alloc_context3(decoder)) {
+    if (parser_ && parserCodec_ && avcodec_parameters_to_context(parserCodec_.get(), &parameters) >= 0)
+      parser_->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+    else
+      parser_.reset();
+    if (parameters.extradata_size > 0) updateParameterSets({parameters.extradata,
+        static_cast<std::size_t>(parameters.extradata_size)});
+  }
+
+  void publish(const AVPacket& packet, const AVStream& stream, const AVCodecContext& codec,
+               HostArrival arrival) {
+    const std::span<const uint8_t> bytes(packet.data, static_cast<std::size_t>(packet.size));
+    if (bytes.empty()) return;
+    std::size_t sideSize{};
+    if (const auto* side = av_packet_get_side_data(&packet, AV_PKT_DATA_NEW_EXTRADATA, &sideSize))
+      updateParameterSets({side, sideSize});
+    const bool idr = updateParameterSets(bytes);
+    int width = codec.width > 0 ? codec.width : stream.codecpar->width;
+    int height = codec.height > 0 ? codec.height : stream.codecpar->height;
+    if (parser_) {
+      uint8_t* parsedBytes{};
+      int parsedSize{};
+      if (av_parser_parse2(parser_.get(), parserCodec_.get(), &parsedBytes, &parsedSize, packet.data,
+                           packet.size, packet.pts, packet.dts, packet.pos) >= 0 &&
+          parser_->width > 0 && parser_->height > 0) {
+        width = parser_->width;
+        height = parser_->height;
+      }
+    }
+    if (!format_ || format_->width != static_cast<uint32_t>(width) || format_->height != static_cast<uint32_t>(height) ||
+        format_->timeBase.numerator != stream.time_base.num || format_->timeBase.denominator != stream.time_base.den ||
+        parametersChanged_) {
+      auto format = std::make_shared<CameraH264Parameters>();
+      if (width > 0 && height > 0 && width <= kMaxDimension && height <= kMaxDimension &&
+          int64_t{width} * height <= kMaxPixels) {
+        format->width = static_cast<uint32_t>(width);
+        format->height = static_cast<uint32_t>(height);
+      }
+      format->timeBase = {stream.time_base.num, stream.time_base.den};
+      if (!sps_.empty() && !pps_.empty()) {
+        constexpr std::array<uint8_t, 4> startCode{0, 0, 0, 1};
+        format->extradata.reserve(sps_.size() + pps_.size() + 2 * startCode.size());
+        for (const auto* nal : {&sps_, &pps_}) {
+          format->extradata.insert(format->extradata.end(), startCode.begin(), startCode.end());
+          format->extradata.insert(format->extradata.end(), nal->begin(), nal->end());
+        }
+      }
+      format_ = std::move(format);
+      parametersChanged_ = false;
+    }
+    callback_(CameraH264Packet{
+        .parameters = format_, .bytes = {bytes.begin(), bytes.end()},
+        .keyFrame = (packet.flags & AV_PKT_FLAG_KEY) != 0, .idr = idr,
+        .pts = packetTimestamp(packet.pts), .dts = packetTimestamp(packet.dts),
+        .durationPts = packet.duration > 0 ? std::optional{packet.duration} : std::nullopt,
+        .received = arrival.steady, .receivedWall = arrival.wall, .acquired = wallSample(arrival),
+    });
+  }
+
+ private:
+  bool updateParameterSets(std::span<const uint8_t> bytes) {
+    detail::AnnexBNals nals(bytes);
+    bool idr = false;
+    for (auto nal = nals.next(); !nal.empty(); nal = nals.next()) {
+      const auto type = nal.front() & 31;
+      if (type == 5) idr = true;
+      if (type != 7 && type != 8) continue;
+      auto& destination = type == 7 ? sps_ : pps_;
+      if (nal.size() > 4096) nal = {};
+      if (!std::ranges::equal(destination, nal)) {
+        destination.assign(nal.begin(), nal.end());
+        parametersChanged_ = true;
+      }
+    }
+    return idr;
+  }
+
+  std::function<void(CameraH264Packet)> callback_;
+  std::unique_ptr<AVCodecParserContext, ParserCloser> parser_;
+  std::unique_ptr<AVCodecContext, CodecCloser> parserCodec_;
+  std::vector<uint8_t> sps_, pps_;
+  std::shared_ptr<const CameraH264Parameters> format_;
+  bool parametersChanged_{};
+};
 
 } // namespace
 
@@ -311,6 +419,7 @@ struct RtspCameraDecoder::Impl {
     codec->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
 #endif
     watch.require(avcodec_open2(codec.get(), decoder, nullptr), Error::Unsupported);
+    if (options.packetTap) tap.emplace(decoder, parameters, options.packetTap);
   }
 
   void sendPacket(int& bytes, unsigned& packets) {
@@ -338,8 +447,15 @@ struct RtspCameraDecoder::Impl {
         continue;
       }
       if (packet->flags & AV_PKT_FLAG_CORRUPT) throw RtspCameraError(Error::Connection);
-#ifdef AV_CODEC_FLAG_COPY_OPAQUE
       arrival.sampleUnixMicros = senderSampleMicros(*packet);
+      if (tap) {
+        try {
+          tap->publish(*packet, *stream, *codec, arrival);
+        } catch (...) {
+          // A recorder queue or allocation failure must not stop camera review.
+        }
+      }
+#ifdef AV_CODEC_FLAG_COPY_OPAQUE
       av_buffer_unref(&packet->opaque_ref);
       packet->opaque_ref = av_buffer_alloc(sizeof(arrival));
       if (!packet->opaque_ref) throw RtspCameraError(Error::Connection);
@@ -386,10 +502,7 @@ struct RtspCameraDecoder::Impl {
         .timeBase = {base.num, base.den}, .received = arrival.steady, .receivedWall = arrival.wall,
         .receiveIsPacket = correlated, .acquired = std::nullopt,
     };
-    if (arrival.sampleUnixMicros > 0) {
-      const auto sample = std::chrono::microseconds{arrival.sampleUnixMicros};
-      result.acquired = WallClock::time_point{std::chrono::duration_cast<WallClock::duration>(sample)};
-    }
+    result.acquired = wallSample(arrival);
     const int rowBytes = frame->width * 4;
     const int stride = (rowBytes + 31) & ~31;
     result.rgba.resize(static_cast<std::size_t>(stride) * result.height + AV_INPUT_BUFFER_PADDING_SIZE);
@@ -439,6 +552,7 @@ struct RtspCameraDecoder::Impl {
   std::unique_ptr<AVPacket, PacketCloser> packet{av_packet_alloc()};
   std::unique_ptr<AVFrame, FrameCloser> frame{av_frame_alloc()};
   std::unique_ptr<SwsContext, decltype(&sws_freeContext)> scale{nullptr, sws_freeContext};
+  std::optional<PacketTap> tap;
   AVStream* stream{};
   bool draining{};
 };

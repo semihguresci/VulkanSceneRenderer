@@ -3,6 +3,7 @@
 #include "Container/media/VideoDecoder.h"
 
 #include <chrono>
+#include <functional>
 #include <stdexcept>
 
 namespace container::video {
@@ -18,9 +19,28 @@ class RtspCameraError : public std::runtime_error {
   RtspCameraErrorCode code_;
 };
 
+struct CameraH264Parameters {
+  uint32_t width{}, height{};
+  TimeBase timeBase;
+  std::vector<uint8_t> extradata; // Annex B SPS/PPS.
+};
+
+struct CameraH264Packet {
+  std::shared_ptr<const CameraH264Parameters> parameters;
+  std::vector<uint8_t> bytes; // One demuxed H.264 access unit.
+  bool keyFrame{}, idr{};
+  std::optional<int64_t> pts, dts, durationPts;
+  std::chrono::steady_clock::time_point received;
+  std::chrono::system_clock::time_point receivedWall;
+  std::optional<std::chrono::system_clock::time_point> acquired;
+};
+
 struct RtspCameraOptions {
   std::string url;
   std::chrono::milliseconds openTimeout{5000}, readTimeout{2000};
+  // Called on the camera worker before passing an access unit to the decoder.
+  // Keep the callback bounded. Other camera workers continue independently.
+  std::function<void(CameraH264Packet)> packetTap;
 };
 
 struct RtspCameraFrame {

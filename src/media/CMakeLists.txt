@@ -4,7 +4,8 @@ add_library(VulkanSceneRenderer_video RtspCameraDecoder.cpp VideoDecoder.cpp Vid
 target_compile_features(VulkanSceneRenderer_video PUBLIC cxx_std_23)
 target_include_directories(VulkanSceneRenderer_video PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(VulkanSceneRenderer_video PRIVATE Threads::Threads)
-target_sources(VulkanSceneRenderer_video PRIVATE LiveCameraFeeds.cpp RosCameraSnapshot.cpp)
+target_sources(VulkanSceneRenderer_video PRIVATE CameraPacketMuxer.cpp CameraSessionReader.cpp CameraSessionRecorder.cpp
+    LiveCameraFeeds.cpp RosCameraSnapshot.cpp)
 target_link_libraries(VulkanSceneRenderer_video PRIVATE nlohmann_json::nlohmann_json)
 if(WIN32)
     target_compile_definitions(VulkanSceneRenderer_video PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
