@@ -18,9 +18,10 @@ constexpr std::size_t kMaxReplyBytes = 1024 * 1024;
 constexpr std::size_t kMaxSummaryBytes = 1024;
 constexpr std::string_view kAnswerSurface = "assistant-gpu-timing-answer";
 constexpr std::string_view kInstruction =
-    "Explain in a short sentence how to interpret the measured GPU pass median and range. "
-    "Use only the supplied measurement. Leave the numbers for the editor to display. "
-    "Return a JSON object with one string field, summary.";
+    "Explain the timing in one short sentence, using words only. "
+    "Describe the median as a typical duration and the interval from minimum to maximum as the measured spread. "
+    "Example: The median describes a typical frame, while the interval shows how much this pass varied. "
+    "Return a JSON object with one string field, summary. The editor displays the values separately.";
 
 bool letterOrDigit(unsigned char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
@@ -63,9 +64,11 @@ std::string_view text(const Json& value) {
   return value.is_string() ? std::string_view(value.get_ref<const std::string&>()) : std::string_view{};
 }
 
-Json summarySchema() {
+Json summarySchema(Provider provider) {
+  Json summary{{"type", "string"}};
+  if (provider == Provider::Local) summary["pattern"] = R"(^[^0-9\r\n]+$)";
   return {{"type", "object"}, {"required", Json::array({"summary"})}, {"additionalProperties", false},
-          {"properties", {{"summary", {{"type", "string"}}}}}};
+          {"properties", {{"summary", std::move(summary)}}}};
 }
 
 HttpRequest providerRequest(const Settings& settings, const GpuTimingInput& input, std::string key) {
@@ -79,7 +82,7 @@ HttpRequest providerRequest(const Settings& settings, const GpuTimingInput& inpu
                     {"contents", Json::array({{{"role", "user"}, {"parts", Json::array({{{"text", task}}})}}})},
                     {"generationConfig", {{"candidateCount", 1}, {"maxOutputTokens", 1024},
                                           {"responseMimeType", "application/json"},
-                                          {"responseJsonSchema", summarySchema()}}}};
+                                          {"responseJsonSchema", summarySchema(settings.provider)}}}};
     return {HttpTarget::Gemini,
             "https://generativelanguage.googleapis.com/v1beta/models/" + settings.model + ":generateContent",
             body.dump(), std::move(key), connectionTimeout, settings.timeout, kMaxReplyBytes};
@@ -89,7 +92,7 @@ HttpRequest providerRequest(const Settings& settings, const GpuTimingInput& inpu
                                              {{"role", "user"}, {"content", task}}})},
                   {"response_format", {{"type", "json_schema"},
                                        {"json_schema", {{"name", "gpu_timing_answer"},
-                                                        {"schema", summarySchema()}}}}}};
+                                                        {"schema", summarySchema(settings.provider)}}}}}};
   return {HttpTarget::Loopback, "http://127.0.0.1:" + std::to_string(settings.localPort) + "/v1/chat/completions",
           body.dump(), {}, connectionTimeout, settings.timeout, kMaxReplyBytes};
 }
@@ -217,8 +220,8 @@ Result requestAnswer(const Settings& settings, const GpuTimingInput& input, cons
       const auto answer = parseJson(responseText(parseJson(reply.body), settings.provider));
       const auto summary = text(member(answer, "summary"));
       if (!answer.is_object() || answer.size() != 1 || summary.size() > kMaxSummaryBytes ||
-          summary.find_first_not_of(" \t\r\n") == std::string_view::npos ||
-          std::ranges::any_of(summary, [](unsigned char c) { return c < ' ' || c == 127; }) ||
+          summary.find_first_not_of(' ') == std::string_view::npos ||
+          std::ranges::any_of(summary, [](unsigned char c) { return c < ' ' || c == 127 || (c >= '0' && c <= '9'); }) ||
           (!request.apiKey.empty() && summary.find(request.apiKey) != std::string_view::npos))
         return invalidReply();
       return {Status::Complete, std::string(summary)};

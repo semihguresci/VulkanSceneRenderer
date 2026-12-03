@@ -11,6 +11,7 @@
 #include <future>
 #include <limits>
 #include <mutex>
+#include <regex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -194,7 +195,11 @@ TEST(AssistantSession, RecordedLocalAndGeminiEnvelopesUseTheSameTypedInput) {
   EXPECT_FALSE(localBody.at("stream").get<bool>());
   const auto& responseFormat = localBody.at("response_format");
   EXPECT_EQ(responseFormat.at("type"), "json_schema");
-  checkAnswerSchema(responseFormat.at("json_schema").at("schema"));
+  const auto& localSchema = responseFormat.at("json_schema").at("schema");
+  checkAnswerSchema(localSchema);
+  const std::regex summaryPattern(localSchema.at("properties").at("summary").at("pattern").get<std::string>());
+  EXPECT_TRUE(std::regex_search(kFixtureSummary, summaryPattern));
+  EXPECT_FALSE(std::regex_search("The pass took 2.0 ms.", summaryPattern));
   checkDisclosedMeasurement(localInput);
 
   const auto geminiBody = Json::parse(geminiRequest.body);
@@ -296,6 +301,22 @@ TEST(AssistantSession, OnlyTheDeclaredSummaryCanBePublished) {
       }, {}, [] { return std::string(kGeminiFixtureKey); });
   EXPECT_EQ(secretEcho.status, assistant::Status::Failed);
   EXPECT_EQ(secretEcho.message.find(kGeminiFixtureKey), std::string::npos);
+}
+
+TEST(AssistantSession, RejectsProviderAuthoredNumericClaims) {
+  constexpr auto numericClaim = "The median was 2.0 ms.";
+  const Json answer{{"summary", numericClaim}};
+  for (const auto& settings : {localSettings(), geminiSettings()}) {
+    const auto result = assistant::requestAnswer(settings, fixtureInput(),
+        [&](const assistant::HttpRequest&, std::stop_token) {
+          return assistant::HttpResponse{200, settings.provider == assistant::Provider::Gemini
+                                                   ? recordedGeminiResponse(answer)
+                                                   : recordedLocalResponse(answer)};
+        }, {}, [] { return std::string(kGeminiFixtureKey); });
+    EXPECT_EQ(result.status, assistant::Status::Failed);
+    EXPECT_FALSE(result.message.empty());
+    EXPECT_EQ(result.message.find(numericClaim), std::string::npos);
+  }
 }
 
 TEST(AssistantSession, PanelIsProjectedFromTypedReceiptAndTextNeedsNoSurface) {

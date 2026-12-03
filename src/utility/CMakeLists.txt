@@ -156,6 +156,26 @@ if(WIN32)
 else()
     find_package(CURL 7.68 QUIET)
     if(CURL_FOUND)
+        include(CheckCXXSourceCompiles)
+        include(CMakePushCheckState)
+        cmake_push_check_state(RESET)
+        set(CMAKE_REQUIRED_LIBRARIES CURL::libcurl)
+        # Some static libcurl packages omit transitive libraries from their imported target.
+        check_cxx_source_compiles([=[
+            #include <curl/curl.h>
+            int main() {
+                if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return 1;
+                auto* easy = curl_easy_init();
+                auto* multi = curl_multi_init();
+                curl_multi_wakeup(multi);
+                curl_multi_cleanup(multi);
+                curl_easy_cleanup(easy);
+                curl_global_cleanup();
+            }
+        ]=] CONTAINER_ASSISTANT_CURL_LINKS)
+        cmake_pop_check_state()
+    endif()
+    if(CURL_FOUND AND CONTAINER_ASSISTANT_CURL_LINKS)
         target_compile_definitions(VulkanSceneRenderer_assistant PRIVATE CONTAINER_ASSISTANT_HAS_CURL=1)
         target_link_libraries(VulkanSceneRenderer_assistant PRIVATE CURL::libcurl)
     endif()

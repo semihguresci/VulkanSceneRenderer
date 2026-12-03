@@ -28,7 +28,7 @@ timing question and the previewed fields. Models, file paths, camera frames,
 notes and project metadata stay in the editor.
 
 The renderer supplies the measured values directly to the answer panel. The
-provider supplies a short explanation through a JSON schema with a single
+provider supplies a short explanation in words through a JSON schema with a single
 `summary` field. The editor invokes its typed renderer APIs itself. Live
 providers receive the completed receipt and return one structured answer.
 Canceling a request leaves the viewport available for editing.
