@@ -1,0 +1,30 @@
+{
+  "schema": "container.bim-twin-mqtt",
+  "version": 1,
+  "broker": {
+    "host": "127.0.0.1",
+    "port": 18883,
+    "clientId": "container-doorway-example"
+  },
+  "clock": {"id": "gateway-monotonic", "receipt": "payload"},
+  "topics": [
+    {
+      "topic": "doorway/pressure",
+      "qos": 1,
+      "source": "fixture:door-controller",
+      "channel": "pressure",
+      "unit": "kPa",
+      "timestampUnit": "ms",
+      "fields": {"value": "/value", "timestamp": "/sampleMs", "receivedTimestamp": "/receivedMs", "quality": "/quality", "unit": "/unit"}
+    },
+    {
+      "topic": "doorway/contact",
+      "qos": 1,
+      "source": "fixture:door-controller",
+      "channel": "contact",
+      "unit": "",
+      "timestampUnit": "ms",
+      "fields": {"value": "/value", "timestamp": "/sampleMs", "receivedTimestamp": "/receivedMs", "quality": "/quality"}
+    }
+  ]
+}

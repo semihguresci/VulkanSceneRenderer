@@ -29,7 +29,10 @@ constexpr std::string_view usage =
     "       BimRoboticsTwin verify LOG.json\n"
     "       BimRoboticsTwin ingest MODEL.ifc|MODEL.ifcx EVENTS.jsonl NEW_LOG.json SOURCE_NAMESPACE CLOCK_ID\n"
     "                              [--stale-after-ns N] [--metres-per-renderer-unit N]\n"
-    "                              [--equipment-bindings BINDINGS.json]\n";
+    "                              [--equipment-bindings BINDINGS.json]\n"
+    "       BimRoboticsTwin ingest-stream MODEL.ifc|MODEL.ifcx NEW_LOG.json SOURCE_NAMESPACE CLOCK_ID\n"
+    "                              --equipment-bindings BINDINGS.json [--stale-after-ns N]\n"
+    "                              [--metres-per-renderer-unit N]\n";
 constexpr std::string_view simulationClock = "simulation-fixed-step";
 constexpr uint64_t nanosecondsPerSecond = 1'000'000'000;
 
@@ -192,6 +195,10 @@ int run(int count, Char** args) {
     if (count >= 7 && operation == "ingest") {
       std::vector<fs::path> arguments(args + 2, args + count);
       return container::tools::runTwinIngest(arguments);
+    }
+    if (count >= 6 && operation == "ingest-stream") {
+      std::vector<fs::path> arguments(args + 2, args + count);
+      return container::tools::runTwinIngestStream(arguments);
     }
   } catch (const std::exception& error) {
     std::cerr << "BimRoboticsTwin: " << error.what() << '\n';

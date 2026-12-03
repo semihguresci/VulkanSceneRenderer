@@ -3831,6 +3831,11 @@ if(Python3_Interpreter_FOUND)
             --fixtures "${TESTS_DIR}/fixtures/robotics")
     set_tests_properties(bim_twin_ingest_cli PROPERTIES LABELS "robotics;cpu" TIMEOUT 90)
 
+    add_test(NAME bim_twin_mqtt_config_tests
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${TESTS_DIR}/robotics/bim_twin_mqtt_config_tests.py")
+    set_tests_properties(bim_twin_mqtt_config_tests PROPERTIES LABELS "robotics;cpu" TIMEOUT 30)
+
     add_test(NAME bim_sensor_camera_gpu_regression
         COMMAND "${Python3_EXECUTABLE}" -B
             "${TEST_VALIDATION_DIR}/bim_sensor_camera_runtime_regression.py"

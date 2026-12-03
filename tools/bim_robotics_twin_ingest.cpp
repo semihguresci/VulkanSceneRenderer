@@ -6,6 +6,7 @@
 #include "Container/robotics/TwinEquipment.h"
 #include "Container/robotics/TwinIngest.h"
 #include "Container/utility/AtomicFile.h"
+#include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/Platform.h"
 #include "TwinRecordingJson.h"
 
@@ -22,6 +23,12 @@
 #include <variant>
 #include <vector>
 
+#ifdef _WIN32
+#include <cstdio>
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 namespace container::tools {
 namespace {
 
@@ -32,6 +39,8 @@ using robotics::TwinIngestCode;
 constexpr size_t maxStreamBytes = 64 * 1024 * 1024;
 constexpr size_t maxStreamLines = 65'536;
 constexpr size_t maxDiagnosticBytes = 512;
+constexpr size_t maxControlBytes = 512;
+constexpr std::string_view streamSchema = "container.bim-twin-ingest-stream";
 
 struct IngestOptions {
   uint64_t staleAfterNanoseconds{2'000'000'000};
@@ -89,6 +98,24 @@ geometry::dotbim::Model loadModel(const fs::path& path, std::vector<util::Conten
   throw std::invalid_argument("BIM twin ingest requires an IFC STEP or IFCX source model");
 }
 
+TwinIngest loadIngest(const fs::path& path, const std::string& sourceNamespace, const std::string& clockId,
+                      const IngestOptions& options) {
+  std::vector<util::ContentFingerprint> layers;
+  const auto model = loadModel(path, layers);
+  const auto scene = robotics::buildRoboticsScene(model, {sourceNamespace, options.metersPerRendererUnit});
+  return TwinIngest(scene, std::move(layers), clockId, options.staleAfterNanoseconds);
+}
+
+void requireNewRecording(const fs::path& output) {
+  if (!output.has_filename() || fs::exists(fs::symlink_status(output)))
+    throw std::invalid_argument("Output must be a new BIM twin recording file: " + util::pathToUtf8(output));
+}
+
+void writeRecording(const fs::path& output, std::string_view bytes, util::AtomicFilePublication publication) {
+  if (!output.parent_path().empty()) fs::create_directories(output.parent_path());
+  util::writeFileAtomically(output, bytes, publication);
+}
+
 // Drain an oversized row to its terminator. Neither it nor a file without
 // line terminators can grow the in-memory row beyond the wire limit.
 bool nextLine(std::istream& input, std::string& line, size_t& bytes, bool& oversized) {
@@ -115,6 +142,51 @@ std::string boundedDiagnostic(std::string_view diagnostic) {
   return result;
 }
 
+struct ObservationReceipt {
+  Json row;
+  TwinIngestCode code;
+};
+
+ObservationReceipt receiptRow(Json result, const robotics::TwinIngestReceipt& receipt) {
+  result["disposition"] = robotics::twinIngestCodeName(receipt.code);
+  if (!receipt.diagnostic.empty()) result["detail"] = boundedDiagnostic(receipt.diagnostic);
+  if (receipt.entityId) result["resolvedEntityId"] = *receipt.entityId;
+  if (receipt.ifcGuid) result["originalGuid"] = *receipt.ifcGuid;
+  return {std::move(result), receipt.code};
+}
+
+ObservationReceipt observe(TwinIngest& ingester, size_t line, robotics::TwinIngestMessage message) {
+  Json result{{"line", line}, {"clockId", message.clockId},
+              {"receivedTimestampNanoseconds", message.receivedTimestampNanoseconds},
+              {"timestampNanoseconds", message.event.timestampNanoseconds},
+              {"inputEntityId", message.event.entityId}, {"source", message.event.source}};
+  return receiptRow(std::move(result), ingester.ingest(std::move(message)));
+}
+
+ObservationReceipt observe(TwinIngest& ingester, size_t line, robotics::TwinEquipmentObservation message) {
+  Json result{{"line", line}, {"clockId", message.clockId},
+              {"receivedTimestampNanoseconds", message.receivedTimestampNanoseconds},
+              {"timestampNanoseconds", message.timestampNanoseconds},
+              {"source", message.source}, {"channel", message.channel}};
+  return receiptRow(std::move(result), ingester.ingestEquipment(std::move(message)));
+}
+
+ObservationReceipt malformed(size_t line, std::string_view detail) {
+  return {{{"line", line}, {"disposition", "malformed-row"}, {"detail", boundedDiagnostic(detail)}},
+          TwinIngestCode::InvalidEvent};
+}
+
+ObservationReceipt observeRow(TwinIngest& ingester, size_t lineNumber, const std::string& line, bool oversized) {
+  if (oversized) return malformed(lineNumber, "BIM twin event row exceeds 512 KiB");
+  std::optional<robotics::twin_json::IngestRow> message;
+  try {
+    message = robotics::twin_json::parseIngestRow(line);
+  } catch (const std::invalid_argument& error) {
+    return malformed(lineNumber, error.what());
+  }
+  return std::visit([&](auto&& row) { return observe(ingester, lineNumber, std::move(row)); }, std::move(*message));
+}
+
 struct IngestBatch {
   Json receipts = Json::array();
   size_t accepted{};
@@ -122,39 +194,14 @@ struct IngestBatch {
   size_t duplicates{};
   size_t rejected{};
 
-  void malformed(size_t line, std::string_view detail) {
-    ++rejected;
-    receipts.push_back({{"line", line}, {"disposition", "malformed-row"}, {"detail", boundedDiagnostic(detail)}});
-  }
-
-  void observation(TwinIngest& ingester, size_t line, robotics::TwinIngestMessage message) {
-    Json result{{"line", line}, {"clockId", message.clockId},
-                {"receivedTimestampNanoseconds", message.receivedTimestampNanoseconds},
-                {"timestampNanoseconds", message.event.timestampNanoseconds},
-                {"inputEntityId", message.event.entityId}, {"source", message.event.source}};
-    addReceipt(std::move(result), ingester.ingest(std::move(message)));
-  }
-
-  void observation(TwinIngest& ingester, size_t line, robotics::TwinEquipmentObservation message) {
-    Json result{{"line", line}, {"clockId", message.clockId},
-                {"receivedTimestampNanoseconds", message.receivedTimestampNanoseconds},
-                {"timestampNanoseconds", message.timestampNanoseconds},
-                {"source", message.source}, {"channel", message.channel}};
-    addReceipt(std::move(result), ingester.ingestEquipment(std::move(message)));
-  }
-
-  void addReceipt(Json result, const robotics::TwinIngestReceipt& receipt) {
-    result["disposition"] = robotics::twinIngestCodeName(receipt.code);
-    if (!receipt.diagnostic.empty()) result["detail"] = boundedDiagnostic(receipt.diagnostic);
-    if (receipt.entityId) result["resolvedEntityId"] = *receipt.entityId;
-    if (receipt.ifcGuid) result["originalGuid"] = *receipt.ifcGuid;
+  void addReceipt(ObservationReceipt receipt) {
     switch (receipt.code) {
     case TwinIngestCode::Accepted: ++accepted; break;
     case TwinIngestCode::AcceptedOutOfOrder: ++accepted; ++acceptedOutOfOrder; break;
     case TwinIngestCode::Duplicate: ++duplicates; break;
     default: ++rejected; break;
     }
-    receipts.push_back(std::move(result));
+    receipts.push_back(std::move(receipt.row));
   }
 };
 
@@ -165,35 +212,70 @@ void ingestRows(TwinIngest& ingester, std::istream& input, IngestBatch& batch) {
   while (nextLine(input, line, bytes, oversized)) {
     const auto lineNumber = batch.receipts.size() + 1;
     if (lineNumber > maxStreamLines) throw std::runtime_error("BIM twin event stream exceeds 65,536 rows");
-    if (oversized) {
-      batch.malformed(lineNumber, "BIM twin event row exceeds 512 KiB");
-      continue;
-    }
-    std::optional<robotics::twin_json::IngestRow> message;
-    try {
-      message = robotics::twin_json::parseIngestRow(line);
-    } catch (const std::invalid_argument& error) {
-      batch.malformed(lineNumber, error.what());
-    }
-    if (message) std::visit([&](auto&& row) { batch.observation(ingester, lineNumber, std::move(row)); }, std::move(*message));
+    batch.addReceipt(observeRow(ingester, lineNumber, line, oversized));
   }
 }
+
+bool isCheckpointRequest(const std::string& line, bool oversized) {
+  if (oversized || line.size() > maxControlBytes) return false;
+  size_t keys = 0;
+  const auto request = Json::parse(line, [&](int, Json::parse_event_t event, Json&) {
+    if (event == Json::parse_event_t::key) ++keys;
+    return true;
+  }, false);
+  static const Json checkpoint{{"schema", "container.bim-twin-ingest-control"}, {"version", 1}, {"action", "checkpoint"}};
+  return keys == 3 && request == checkpoint && request.at("version").is_number_integer();
+}
+
+void writeStreamReply(std::string_view kind, Json fields) {
+  fields["schema"] = streamSchema;
+  fields["version"] = 1;
+  fields["kind"] = kind;
+  if (!(std::cout << fields.dump(-1, ' ', false, Json::error_handler_t::replace) << '\n' << std::flush))
+    throw std::runtime_error("Could not write BIM twin ingest stream reply");
+}
+
+// First publication is exclusive. A later checkpoint only replaces the
+// unchanged snapshot last written by this process.
+class RecordingCheckpoint {
+public:
+  explicit RecordingCheckpoint(fs::path path) : path_(std::move(path)) {}
+
+  bool publish(const TwinIngest& ingester, size_t accepted) {
+    if (accepted == publishedCount_) return false;
+    const auto bytes = robotics::serializeTwinRecording(ingester.recording());
+    const auto latest = util::FingerprintContent({reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()});
+    if (published_) {
+      if (!fs::is_regular_file(fs::symlink_status(path_)) || fs::file_size(path_) != published_->byteSize ||
+          util::FingerprintFileContent(path_) != *published_)
+        throw std::runtime_error("BIM twin recording changed outside this ingest stream: " + util::pathToUtf8(path_));
+    }
+    writeRecording(path_, bytes, published_ ? util::AtomicFilePublication::ReplaceExisting :
+                                              util::AtomicFilePublication::CreateNew);
+    published_ = latest;
+    publishedCount_ = accepted;
+    return true;
+  }
+
+  [[nodiscard]] bool hasPublished() const { return published_.has_value(); }
+
+private:
+  fs::path path_;
+  std::optional<util::ContentFingerprint> published_;
+  size_t publishedCount_{};
+};
 
 } // namespace
 
 int runTwinIngest(std::span<const fs::path> arguments) {
   const IngestOptions options = parseOptions(arguments.subspan(5));
   const auto& output = arguments[2];
-  if (!output.has_filename() || fs::exists(fs::symlink_status(output)))
-    throw std::invalid_argument("Output must be a new BIM twin recording file: " + util::pathToUtf8(output));
+  requireNewRecording(output);
   const auto sourceNamespace = util::pathToUtf8(arguments[3]);
   const auto clockId = util::pathToUtf8(arguments[4]);
   std::ifstream input(arguments[1], std::ios::binary);
   if (!input) throw std::runtime_error("Could not open BIM twin event stream " + util::pathToUtf8(arguments[1]));
-  std::vector<util::ContentFingerprint> layers;
-  const auto model = loadModel(arguments[0], layers);
-  const auto scene = robotics::buildRoboticsScene(model, {sourceNamespace, options.metersPerRendererUnit});
-  TwinIngest ingester(scene, std::move(layers), clockId, options.staleAfterNanoseconds);
+  auto ingester = loadIngest(arguments[0], sourceNamespace, clockId, options);
   IngestBatch batch;
   bool published = false;
   std::string error;
@@ -204,8 +286,7 @@ int runTwinIngest(std::span<const fs::path> arguments) {
       error = "No BIM twin observations were accepted";
     } else {
       const auto bytes = robotics::serializeTwinRecording(ingester.recording());
-      if (!output.parent_path().empty()) fs::create_directories(output.parent_path());
-      util::writeFileAtomically(output, bytes, util::AtomicFilePublication::CreateNew);
+      writeRecording(output, bytes, util::AtomicFilePublication::CreateNew);
       published = true;
     }
   } catch (const std::exception& failure) {
@@ -224,6 +305,43 @@ int runTwinIngest(std::span<const fs::path> arguments) {
     std::cerr << "BimRoboticsTwin: " << error << '\n';
     return 1;
   }
+  return 0;
+}
+
+int runTwinIngestStream(std::span<const fs::path> arguments) {
+  const IngestOptions options = parseOptions(arguments.subspan(4));
+  if (!options.equipmentBindings) throw std::invalid_argument("ingest-stream requires --equipment-bindings");
+  const auto& output = arguments[1];
+  requireNewRecording(output);
+  const auto sourceNamespace = util::pathToUtf8(arguments[2]);
+  const auto clockId = util::pathToUtf8(arguments[3]);
+  auto ingester = loadIngest(arguments[0], sourceNamespace, clockId, options);
+  ingester.setEquipmentBindings(robotics::loadTwinEquipmentBindings(*options.equipmentBindings));
+#ifdef _WIN32
+  if (_setmode(_fileno(stdin), _O_BINARY) == -1)
+    throw std::runtime_error("Could not open BIM twin ingest stdin in binary mode");
+#endif
+  std::cin.tie(nullptr);
+  writeStreamReply("ready", {{"sourceNamespace", sourceNamespace}, {"clockId", clockId},
+                             {"staleAfterNanoseconds", options.staleAfterNanoseconds}});
+
+  RecordingCheckpoint checkpoint(output);
+  std::string line;
+  size_t bytes = 0, rows = 0, controls = 0, accepted = 0;
+  bool oversized = false;
+  while (nextLine(std::cin, line, bytes, oversized)) {
+    if (isCheckpointRequest(line, oversized)) {
+      if (++controls > maxStreamLines) throw std::runtime_error("BIM twin ingest stream exceeds 65,536 checkpoints");
+      writeStreamReply("checkpoint", {{"eventCount", accepted}, {"published", checkpoint.publish(ingester, accepted)}});
+      continue;
+    }
+    if (++rows > maxStreamLines) throw std::runtime_error("BIM twin event stream exceeds 65,536 rows");
+    auto receipt = observeRow(ingester, rows, line, oversized);
+    if (receipt.code == TwinIngestCode::Accepted || receipt.code == TwinIngestCode::AcceptedOutOfOrder) ++accepted;
+    writeStreamReply("receipt", {{"receipt", std::move(receipt.row)}});
+  }
+  checkpoint.publish(ingester, accepted);
+  writeStreamReply("closed", {{"eventCount", accepted}, {"published", checkpoint.hasPublished()}});
   return 0;
 }
 
