@@ -43,6 +43,22 @@ Json timingTree() {
   ])");
 }
 
+Json lightEditTree() {
+  return Json::parse(R"([
+    {"id":"root","component":"Column","children":["draft","preview","revise","apply","reject"]},
+    {"id":"draft","component":"NumberInput","label":"Proposed intensity","value":{"@path":"/draft"},
+     "minimum":0,"maximum":100000,"unit":"renderer units"},
+    {"id":"preview","component":"Button","label":"Preview change",
+     "action":{"functionCall":{"@call":"previewLightIntensity"}}},
+    {"id":"revise","component":"Button","label":"Revise preview",
+     "action":{"functionCall":{"@call":"reviseLightIntensity"}}},
+    {"id":"apply","component":"Button","label":"Apply change",
+     "action":{"functionCall":{"@call":"applyLightIntensity"}}},
+    {"id":"reject","component":"Button","label":"Reject preview",
+     "action":{"functionCall":{"@call":"rejectLightIntensity"}}}
+  ])");
+}
+
 const Json& data(const a2ui::SurfaceStore& store, std::string_view surfaceId) {
   return store.surfaces().find(surfaceId)->second.dataModel;
 }
@@ -139,6 +155,73 @@ TEST(A2uiSurface, ReservesHostBindingsAndLocalActions) {
   ASSERT_NE(store.resolve(surface, surface.components.at("reading").value), nullptr);
   EXPECT_EQ(*store.resolve(surface, surface.components.at("reading").value), 1.25);
   EXPECT_FALSE(data(store, "metrics").contains("host"));
+}
+
+TEST(A2uiSurface, RejectsNativeEditAuthorityInTheDefaultEditorProfile) {
+  a2ui::SurfaceStore store;
+  const auto session = store.beginSession();
+  auto document = create("light-edit");
+  document["createSurface"]["catalogId"] = a2ui::kLocalLightEditCatalogId;
+  document["createSurface"]["components"] = lightEditTree();
+  EXPECT_FALSE(store.apply(session, document));
+  EXPECT_TRUE(store.surfaces().empty());
+
+  ASSERT_TRUE(store.apply(session, create("light-edit")));
+  const auto tree = lightEditTree();
+  for (std::size_t index = 1; index < tree.size(); ++index) {
+    const auto& row = tree.at(index);
+    SCOPED_TRACE(row);
+    // Forging the ordinary catalog cannot grant any of the native controls.
+    EXPECT_FALSE(store.apply(session, components("light-edit", Json::array({row}))));
+    EXPECT_FALSE(store.activate(session, "light-edit", row.at("id").get<std::string>()));
+  }
+  EXPECT_FALSE(store.setNumberDraft(session, "light-edit", "draft", "123"));
+  EXPECT_TRUE(store.surfaces().at("light-edit").components.empty());
+}
+
+TEST(A2uiSurface, AdmitsOnlyScopedLightActionsAndBoundsItsNumericDraft) {
+  a2ui::SurfaceStore store(a2ui::SurfaceProfile::LocalLightEdit);
+  const auto session = store.beginSession();
+  auto document = create("light-edit", {{"draft", "10"}});
+  EXPECT_FALSE(store.apply(session, document));
+  document["createSurface"]["catalogId"] = a2ui::kLocalLightEditCatalogId;
+  document["createSurface"]["components"] = lightEditTree();
+  ASSERT_TRUE(store.apply(session, document)) << store.lastError();
+  const auto& input = store.surfaces().at("light-edit").components.at("draft");
+  ASSERT_TRUE(input.range);
+  EXPECT_EQ(input.range->minimum, 0);
+  EXPECT_EQ(input.range->maximum, 100000);
+  EXPECT_EQ(input.unit, "renderer units");
+
+  EXPECT_EQ(store.activate(session, "light-edit", "preview"), a2ui::Action::PreviewLightIntensity);
+  EXPECT_EQ(store.activate(session, "light-edit", "revise"), a2ui::Action::ReviseLightIntensity);
+  EXPECT_EQ(store.activate(session, "light-edit", "apply"), a2ui::Action::ApplyLightIntensity);
+  EXPECT_EQ(store.activate(session, "light-edit", "reject"), a2ui::Action::RejectLightIntensity);
+  EXPECT_FALSE(store.apply(session, components("light-edit", Json::array({timingTree().at(3)}))));
+  auto reversed = lightEditTree().at(1);
+  reversed["minimum"] = 100001;
+  EXPECT_FALSE(store.apply(session, components("light-edit", Json::array({reversed}))));
+
+  ASSERT_TRUE(store.setNumberDraft(session, "light-edit", "draft", "1e"));
+  EXPECT_EQ(data(store, "light-edit").at("draft"), "1e");
+  ASSERT_TRUE(store.setNumberDraft(session, "light-edit", "draft", std::string(128, '3')));
+  EXPECT_EQ(data(store, "light-edit").at("draft").get<std::string>().size(), 128u);
+  EXPECT_FALSE(store.setNumberDraft(session, "light-edit", "draft", std::string(129, '3')));
+  EXPECT_EQ(data(store, "light-edit").at("draft"), "");
+  EXPECT_FALSE(store.setNumberDraft(session, "light-edit", "apply", "123"));
+
+  auto disabled = lightEditTree().at(4);
+  disabled["enabled"] = false;
+  ASSERT_TRUE(store.apply(session, components("light-edit", Json::array({disabled}))));
+  EXPECT_FALSE(store.activate(session, "light-edit", "apply"));
+  store.cancelSession();
+  EXPECT_FALSE(store.activate(session, "light-edit", "preview"));
+  const auto replacement = store.beginSession();
+  ASSERT_TRUE(store.apply(replacement, document));
+  EXPECT_FALSE(store.activate(session, "light-edit", "apply"));
+  EXPECT_FALSE(store.setNumberDraft(session, "light-edit", "draft", "123"));
+  EXPECT_EQ(store.activate(replacement, "light-edit", "apply"), a2ui::Action::ApplyLightIntensity);
+  EXPECT_EQ(data(store, "light-edit").at("draft"), "10");
 }
 
 TEST(A2uiSurface, RejectsUnsupportedAndCyclicUpdatesWithoutLosingTheSurface) {

@@ -346,7 +346,7 @@ void LightEditControls::draw() {
   // numeric RGB entry in the same scalar adapter as the other light fields.
   vector("Color RGB",draft_.color,LightEditField::Color,.005f);
   scalar(snapshot_.light.iesProfileAddress ? "Photometric multiplier" : "Intensity",
-      draft_.intensity,LightEditField::Intensity,.05f,0,100000);
+      draft_.intensity,LightEditField::Intensity,.05f,kMinEditableLightIntensity,kMaxEditableLightIntensity);
   if(snapshot_.light.type==EditableLightType::Spot) {
     section("Spot Beam");
     scalar("Inner cone (degrees)",draft_.innerConeDegrees,LightEditField::SpotCone,.1f,0,179);

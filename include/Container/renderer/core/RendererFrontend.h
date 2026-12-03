@@ -47,6 +47,7 @@
 #include "Container/renderer/effects/VolumetricFogSettings.h"
 #include "Container/renderer/lighting/EditableLight.h"
 #include "Container/renderer/lighting/LightEditTypes.h"
+#include "Container/utility/AssistantLightEdit.h"
 #include "Container/renderer/lighting/LightLinking.h"
 #include "Container/renderer/lighting/DdgiProbeVolume.h"
 #include "Container/renderer/lighting/DdgiSettings.h"
@@ -753,6 +754,7 @@ private:
   std::shared_ptr<PendingLightGesture> lightEditGesture_;
   std::shared_ptr<PendingCaptureLight> pendingCaptureLight_;
   std::optional<EditableLightId> pendingLightSelection_;
+  std::unique_ptr<container::ui::assistant::LightIntensityProposalController> assistantLightProposals_;
   std::string lightEditError_;
   std::vector<LightReceiverCollection> lightReceiverCollections_;
   uint64_t lightReceiverCollectionRevision_{};
@@ -774,6 +776,10 @@ private:
   void reportLightEditError(std::string_view);
   void selectLightForEditing(EditableLightId);
   void processLightEditRequests();
+  [[nodiscard]] std::optional<container::ui::assistant::LightIntensityContext> assistantLightEditContext() const;
+  container::ui::assistant::LightIntensityView handleAssistantLightEdit(
+      const container::ui::assistant::LightIntensityAction&);
+  void processAssistantLightEdit();
   bool authorLightEditRequest(const LightEditRequest&);
   bool authorLightReceiverEdit(const container::ui::LightReceiverEditRequest&);
   bool authorManualLightAdd(EditableLightType);

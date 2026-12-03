@@ -28,6 +28,8 @@ enum class LightEditField : uint32_t {
   return static_cast<uint32_t>(field);
 }
 inline constexpr uint32_t kAllLightEditFields=(1u<<10)-1;
+inline constexpr float kMinEditableLightIntensity = 0.0f;
+inline constexpr float kMaxEditableLightIntensity = 100000.0f;
 struct LightEditValues {
   glm::vec3 position{0},direction{0,-1,0},tangent{1,0,0},bitangent{0,0,1},color{1};
   float intensity{1},range{1},innerConeDegrees{},outerConeDegrees{};

@@ -81,6 +81,10 @@
 
 struct GLFWwindow;
 namespace tinygltf { class Model; }
+namespace container::ui::assistant {
+struct LightIntensityAction;
+struct LightIntensityView;
+}
 namespace container::geometry::vdb { struct ImportOptions; }
 namespace container::util {
 struct SiteGeologyData;
@@ -1762,6 +1766,9 @@ public:
   void openA2uiReplay(const std::filesystem::path& path);
   using GpuTimingTool = std::function<nlohmann::json(std::string_view, const nlohmann::json&)>;
   void setGpuTimingToolHandler(GpuTimingTool handler) { gpuTimingTool_ = std::move(handler); }
+  using AssistantLightEditTool = std::function<assistant::LightIntensityView(const assistant::LightIntensityAction&)>;
+  void setAssistantLightEditHandler(AssistantLightEditTool handler) { assistantLightEditTool_ = std::move(handler); }
+  [[nodiscard]] bool assistantSurfacesVisible() const noexcept { return assistantSurfacesVisible_; }
   void drawAssistantSurfacesPanel();
   void setBimEquipmentVisible(bool visible) { bimEquipmentVisible_ = visible; bimEquipmentFocus_ = visible; }
   [[nodiscard]] bool bimEquipmentVisible() const { return bimEquipmentVisible_; }
@@ -3078,6 +3085,7 @@ private:
   struct A2uiReplayPanelState;
   std::shared_ptr<A2uiReplayPanelState> a2uiReplayPanel_;
   GpuTimingTool gpuTimingTool_;
+  AssistantLightEditTool assistantLightEditTool_;
   bool assistantSurfacesVisible_{}, assistantSurfacesFocus_{};
   bool bimEquipmentVisible_{}, bimEquipmentFocus_{};
   BimEquipmentState bimEquipmentState_;

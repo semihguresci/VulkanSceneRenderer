@@ -224,6 +224,86 @@ void RendererFrontend::refreshLightEditInspector() {
   refreshLightReceiverEditor();
 }
 
+std::optional<container::ui::assistant::LightIntensityContext> RendererFrontend::assistantLightEditContext() const {
+  const auto* lighting = subs_.lightingManager.get();
+  const auto* scene = subs_.sceneManager.get();
+  if (!lighting || !scene) return std::nullopt;
+  const auto selected = lighting->selectedEditableLightId();
+  try {
+    requireEditableLinkedLight(*scene, selected);
+  } catch (const std::invalid_argument&) {
+    return std::nullopt;
+  }
+  auto snapshot = lighting->lightEditSnapshot(selected);
+  snapshot.light.label = lightMessage(snapshot.light.label);
+  return container::ui::assistant::captureLightIntensityContext(
+      snapshot, {sceneGraph_.revision(), scene->geometryRevision(), scene->materialRevision(),
+                 subs_.bimManager ? subs_.bimManager->geometryRevision() : 0},
+      lighting->lightSelectionRevision());
+}
+
+container::ui::assistant::LightIntensityView RendererFrontend::handleAssistantLightEdit(
+    const container::ui::assistant::LightIntensityAction& action) {
+  using Kind = container::ui::assistant::LightIntensityActionKind;
+  if (!assistantLightProposals_) return {};
+  auto& proposals = *assistantLightProposals_;
+  if (action.kind == Kind::Close || !subs_.guiManager || !subs_.guiManager->assistantSurfacesVisible()) {
+    proposals.close();
+    return {};
+  }
+
+  auto current = assistantLightEditContext();
+  proposals.revalidate(current);
+  switch (action.kind) {
+    case Kind::Inspect: break;
+    case Kind::Preview:
+      if (current) (void)proposals.propose(*current, action.intensity);
+      break;
+    case Kind::Revise:
+      (void)proposals.revise(action.proposalId, action.intensity);
+      break;
+    case Kind::Apply:
+      (void)proposals.queueApply(action.proposalId);
+      break;
+    case Kind::Reject:
+      (void)proposals.reject(action.proposalId);
+      break;
+    case Kind::Close: break;
+  }
+  return {std::move(current), proposals.pending(), proposals.status()};
+}
+
+void RendererFrontend::processAssistantLightEdit() {
+  using Status = container::ui::assistant::LightIntensityProposalStatus;
+  if (!assistantLightProposals_) return;
+  auto& proposals = *assistantLightProposals_;
+  if (!subs_.guiManager || !subs_.guiManager->assistantSurfacesVisible()) {
+    proposals.close();
+    return;
+  }
+  if (!proposals.pending()) return;
+
+  const auto current = assistantLightEditContext();
+  proposals.revalidate(current);
+  if (proposals.status() != Status::Queued || !proposals.pending()) return;
+
+  // Manual authoring, history and scene changes have already drained this frame.
+  // Avoid closing a separate gesture as a side effect of a standalone proposal.
+  const auto id = proposals.pending()->id;
+  (void)proposals.apply(id, current, [this](const LightEditRequest& request) {
+    if (lightEditGestureActive() || materialGesture_ || transformDragSession_.active ||
+        subs_.guiManager->sceneEditGestureActive() || pendingSceneRetirement_ || sceneEditPublicationPending_)
+      return false;
+    try {
+      return authorLightEditRequest(request);
+    } catch (const std::exception& error) {
+      reportLightEditError(error.what());
+      return false;
+    }
+  });
+  refreshLightEditInspector();
+}
+
 void RendererFrontend::refreshLightReceiverEditor() {
   auto& gui = *subs_.guiManager;
   const auto* bim = subs_.bimManager.get();

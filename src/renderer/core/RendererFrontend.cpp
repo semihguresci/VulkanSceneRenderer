@@ -2071,6 +2071,10 @@ void RendererFrontend::initialize() {
 
   if (svc_.config.enableGui) {
     subs_.guiManager = std::make_unique<container::ui::GuiManager>();
+    assistantLightProposals_ = std::make_unique<container::ui::assistant::LightIntensityProposalController>();
+    subs_.guiManager->setAssistantLightEditHandler([this](const auto& action) {
+      return handleAssistantLightEdit(action);
+    });
     subs_.guiManager->setGpuTimingToolHandler([this](std::string_view tool, const nlohmann::json& args) {
       syncGpuMeasurementContext();
       return subs_.gpuMeasurement->call(tool, args);
@@ -12141,6 +12145,7 @@ void RendererFrontend::presentSceneControls() {
   processBimIdsValidationUi();
   processBimSunHoursUi();
   processRenderSetupUi();
+  processAssistantLightEdit();
   if (auto elevationRequest =
           subs_.guiManager->consumeBimElevationViewRequest()) {
     if (subs_.cameraController) {

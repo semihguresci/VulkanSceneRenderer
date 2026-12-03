@@ -141,6 +141,7 @@ public:
   };
   [[nodiscard]] LightEditSnapshot lightEditSnapshot(EditableLightId) const;
   [[nodiscard]] uint64_t lightEditRevision() const noexcept {return lightEditRevision_;}
+  [[nodiscard]] uint64_t lightSelectionRevision() const noexcept { return lightSelectionRevision_; }
   [[nodiscard]] PreparedLightEdit prepareLightEdit(const LightEditTarget&,const LightEditPatch&,
       const LightEditCommand* originalGesture=nullptr,const LightEditLimits& = {}) const;
   [[nodiscard]] PreparedLightEdit prepareLightEditReplay(const LightEditCommand&,bool applied,const LightEditLimits& = {}) const;
@@ -535,6 +536,7 @@ private:
   std::vector<container::gpu::AreaLightData> areaLightsSsbo_{};
   std::vector<EditableLightEntity> editableLights_{};
   EditableLightId selectedEditableLight_{};
+  uint64_t lightSelectionRevision_{};
   std::optional<EditableLightEntity> directionalOverride_{};
   std::vector<std::optional<container::gpu::PointLightData>>
       generatedPointOverrides_{};

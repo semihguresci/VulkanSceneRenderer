@@ -13,9 +13,16 @@ namespace container::ui::a2ui {
 
 inline constexpr std::string_view kCatalogId =
     "https://vulkanscenerenderer.dev/a2ui/catalogs/editor/v1/catalog.json";
+// Used only for programmatically generated documents in the native light editor.
+inline constexpr std::string_view kLocalLightEditCatalogId =
+    "https://vulkanscenerenderer.dev/a2ui/catalogs/local-light-edit/v1/catalog.json";
 
-enum class ComponentType { Text, Row, Column, Value, Select, Button };
-enum class Action { RefreshGpuTimings };
+enum class SurfaceProfile { Editor, LocalLightEdit };
+enum class ComponentType { Text, Row, Column, Value, Select, Button, NumberInput };
+enum class Action {
+  RefreshGpuTimings,
+  PreviewLightIntensity, ReviseLightIntensity, ApplyLightIntensity, RejectLightIntensity
+};
 
 struct Binding {
   nlohmann::json literal;
@@ -26,6 +33,10 @@ struct Option {
   std::string label, value;
 };
 
+struct NumericRange {
+  double minimum{}, maximum{};
+};
+
 struct Component {
   std::string id;
   ComponentType type{};
@@ -34,6 +45,9 @@ struct Component {
   std::vector<std::string> children;
   std::vector<Option> options;
   std::optional<std::string> unit, accessibilityDescription;
+  std::optional<NumericRange> range;
+  std::optional<Action> action;
+  bool enabled{true};
 };
 
 struct Surface {
@@ -49,11 +63,16 @@ class SurfaceStore {
 public:
   using Surfaces = std::map<std::string, Surface, std::less<>>;
 
+  SurfaceStore() = default;
+  explicit SurfaceStore(SurfaceProfile profile) : profile_(profile) {}
+
   [[nodiscard]] std::uint64_t beginSession();
   void cancelSession();
   [[nodiscard]] bool apply(std::uint64_t generation, const nlohmann::json& message);
   [[nodiscard]] bool setSelection(std::uint64_t generation, std::string_view surfaceId,
                                   std::string_view componentId, std::string_view value);
+  [[nodiscard]] bool setNumberDraft(std::uint64_t generation, std::string_view surfaceId,
+                                    std::string_view componentId, std::string_view value);
   [[nodiscard]] std::optional<Action> activate(std::uint64_t generation, std::string_view surfaceId,
                                                std::string_view componentId);
   void setGpuPassSumMs(std::optional<double> milliseconds);
@@ -68,7 +87,9 @@ public:
 private:
   [[nodiscard]] bool checkSession(std::uint64_t generation);
   [[nodiscard]] bool fail(std::string message);
+  [[nodiscard]] bool setControlValue(Surface& surface, const Component& component, std::string_view value);
 
+  SurfaceProfile profile_{SurfaceProfile::Editor};
   Surfaces surfaces_;
   std::string lastError_;
   nlohmann::json gpuPassSumMs_;
