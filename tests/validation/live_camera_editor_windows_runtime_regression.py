@@ -51,6 +51,9 @@ def capture_panel(editor, name):
 
 def exercise(editor, snapshot, ros_id, first, final):
     telemetry = editor.work / "live-cameras.telemetry.json"
+    # Pipeline creation on a cold editor start can take longer than a camera
+    # reconnect. Start feed deadlines once the native frame loop is running.
+    editor.keyboard("wait", frames=2)
 
     def observe():
         editor.keyboard("telemetry", path=str(telemetry))
@@ -115,6 +118,7 @@ def main():
     parser.add_argument("--ros-fixtures", type=Path, required=True, help="Directory with the genuine ROS graph snapshots.")
     parser.add_argument("--mediamtx", type=Path, required=True)
     parser.add_argument("--ffmpeg", type=Path, required=True)
+    parser.add_argument("--probe-exe", type=Path, help="Reuse a matching instrumented editor executable.")
     parser.add_argument("--expected-revision")
     args = parser.parse_args()
     build = args.build_dir.resolve(strict=True)
@@ -132,7 +136,7 @@ def main():
     assert final[1]["sequence"] > first[1]["sequence"] and final[1]["calibrationId"] != first[1]["calibrationId"]
     ros_id = (first[1]["robotId"], first[1]["cameraId"])
     assert ros_id != CAMERA_A, ros_id
-    probe = build_probe(build, work)
+    probe = args.probe_exe.resolve(strict=True) if args.probe_exe else build_probe(build, work)
     (work / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="ascii")
     env = {**os.environ, "VK_LAYER_SETTINGS_PATH": str(work), "VK_LOADER_DEBUG": "layer",
            "VK_LOADER_LAYERS_DISABLE": "~implicit~"}
