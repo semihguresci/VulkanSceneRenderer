@@ -51,6 +51,8 @@ struct CameraSessionFrameRef {
   std::optional<int64_t> sessionNs, sessionEndNs;
   // Independent playback clock, concatenated from segment output durations.
   std::optional<int64_t> mediaNs, mediaEndNs;
+  // Decoder that produced the frame during recording, when the receipt has it.
+  std::optional<VideoHardwareInfo> sourceDecodeHardware;
 };
 
 struct CameraSessionTimelineSample {
