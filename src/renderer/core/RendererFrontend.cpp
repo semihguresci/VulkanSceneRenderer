@@ -2756,6 +2756,8 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
 
   if (result == VK_ERROR_OUT_OF_DATE_KHR) {
     gfxJournal_.acquireFailed(static_cast<int32_t>(result));
+    if (subs_.guiManager)
+      subs_.guiManager->endFrame();
     phaseStart = TelemetryClock::now();
     handleResize();
     if (telemetry) {

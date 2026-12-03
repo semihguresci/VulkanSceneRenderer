@@ -107,8 +107,10 @@ void drawStreamDetails(const video::VideoDescription& description) {
 void drawFrame(const VideoPlayerView& view) {
   if (!view.textureId || !view.frameWidth || !view.frameHeight) return;
   const auto available = ImGui::GetContentRegionAvail();
-  const auto minHeight = ImGui::GetFontSize() * 6.0f;
-  if (available.x <= 0) return;
+  // Keep the preview in the visible upper part of a short dock. The remaining
+  // height is available for playback controls before the panel needs to scroll.
+  const auto previewHeight = (std::min)(available.y, ImGui::GetWindowHeight() * 0.42f);
+  if (available.x <= 0 || previewHeight <= 0) return;
 
   // Display matrix angles are counterclockwise. ImGui's Y axis points down.
   const auto degrees = std::isfinite(view.frameRotationDegrees) ? view.frameRotationDegrees : 0.0;
@@ -119,7 +121,7 @@ void drawFrame(const VideoPlayerView& view) {
   const auto height = static_cast<double>(view.frameHeight);
   const auto displayWidth = width * std::abs(cosAngle) + height * std::abs(sinAngle);
   const auto displayHeight = height * std::abs(cosAngle) + width * std::abs(sinAngle);
-  const auto scale = (std::min)(available.x / displayWidth, (std::max)(available.y, minHeight) / displayHeight);
+  const auto scale = (std::min)(available.x / displayWidth, previewHeight / displayHeight);
   const auto imageHeight = static_cast<float>(displayHeight * scale);
   const auto origin = ImGui::GetCursorScreenPos();
   const ImVec2 center{origin.x + available.x * 0.5f, origin.y + imageHeight * 0.5f};
@@ -180,6 +182,8 @@ void VideoPlayerControls::draw() {
   if (std::exchange(focus_, false)) ImGui::SetNextWindowFocus();
   bool opened = visible_;
   if (ImGui::Begin(kVideoReviewWindow, &opened)) {
+    drawFrame(view_);
+
     ImGui::BeginDisabled(view_.status == Status::Unavailable);
     ImGui::SetNextItemWidth(-FLT_MIN);
     const bool submitted = ImGui::InputTextWithHint("##VideoPath", "Local video path", &pathInput_,
@@ -252,7 +256,6 @@ void VideoPlayerControls::draw() {
       }
       drawStreamDetails(*view_.description);
     }
-    drawFrame(view_);
   }
   ImGui::End();
   if (!opened) setVisible(false);
