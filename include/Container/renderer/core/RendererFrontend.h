@@ -1507,6 +1507,8 @@ private:
   void restoreReviewSceneObjects(const util::ReviewSceneObjects&);
   void captureReviewSceneObjects(util::ReviewProject&) const;
   [[nodiscard]] bool hasReviewSceneObjects() const;
+  void refreshReviewSceneModels();
+  [[nodiscard]] bool legacyReviewSceneSourceChanged(std::string_view key) const;
   [[nodiscard]] std::map<uint64_t, std::string> publishReviewSceneBim(std::span<const AuthoredBimInstance> instances);
   void retireReviewSceneBim();
   [[nodiscard]] std::optional<util::ReviewProjectSource> authoredSceneBaseBim() const;

@@ -15,19 +15,41 @@ namespace container::ui {
 
 inline constexpr char kReviewSceneObjectWindow[] = "Authored objects";
 
-enum class ReviewSceneObjectAction { Create, Update, Duplicate, Delete, Undo, Redo };
+enum class ReviewSceneObjectAction {
+  Create, Update, Duplicate, Delete, Undo, Redo,
+  AttachToOccurrence, RebindToOccurrence, DetachFromOccurrence,
+  InspectAssetReplacement, RelinkMatchingAsset, UseAssetRevision
+};
 
 struct ReviewSceneObjectRequest {
   ReviewSceneObjectAction action{};
   util::ReviewSceneNode node;
   std::filesystem::path assetPath;
+  std::uint64_t candidateToken{};
+};
+
+enum class ReviewSceneAttachmentState { Free, Resolved, Unresolved, Stale };
+enum class ReviewSceneAssetCandidateState { None, Inspecting, Matching, Changed, Unavailable };
+
+struct ReviewSceneAssetCandidate {
+  std::uint64_t token{};
+  ReviewSceneAssetCandidateState state{ReviewSceneAssetCandidateState::None};
+  std::string detail;
+};
+
+struct ReviewSceneObjectContext {
+  std::uint64_t nodeId{};
+  ReviewSceneAttachmentState attachment{ReviewSceneAttachmentState::Free};
+  bool canAttach{};
+  std::string selectionLabel, attachmentDetail, assetDetail;
+  ReviewSceneAssetCandidate candidate;
 };
 
 class ReviewSceneObjectControls {
 public:
   void drawCreateMenu();
   void draw(const util::ReviewSceneObjects& objects, std::string_view status,
-            bool canUndo = true, bool canRedo = true);
+            bool canUndo = true, bool canRedo = true, const ReviewSceneObjectContext& context = {});
   [[nodiscard]] std::vector<ReviewSceneObjectRequest> consumeRequests();
   void select(std::optional<std::uint64_t> id);
   [[nodiscard]] std::optional<std::uint64_t> selectedNode() const noexcept { return selected_; }
@@ -37,7 +59,10 @@ public:
 private:
   void drawAssetCreation(const util::ReviewSceneObjects& objects);
   void drawObjectList(const util::ReviewSceneObjects& objects);
-  void drawInspector(const util::ReviewSceneObjects& objects);
+  void drawInspector(const util::ReviewSceneObjects& objects, const ReviewSceneObjectContext& context);
+  void drawAttachment(const util::ReviewSceneNode& node, const ReviewSceneObjectContext* context, bool dirty);
+  void drawAssetRelink(const util::ReviewSceneNode& node, const util::ReviewSceneAsset& asset,
+                       const ReviewSceneObjectContext* context, bool dirty);
   void drawVertices();
   void resetDraft(const util::ReviewSceneNode& node);
 
@@ -51,6 +76,8 @@ private:
   std::optional<std::string> newAssetId_;
   std::string newAssetPath_;
   std::string pathError_;
+  std::string relinkAsset_, relinkPath_, inspectedRelinkPath_, relinkPathError_;
+  std::uint64_t priorRelinkToken_{};
   bool open_{};
   bool requestFocus_{};
 };

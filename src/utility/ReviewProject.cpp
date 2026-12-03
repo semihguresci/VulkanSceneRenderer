@@ -3,6 +3,7 @@
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/Platform.h"
+#include "Container/utility/ReviewScenePlacement.h"
 
 #include <nlohmann/json.hpp>
 
@@ -16,6 +17,7 @@
 #include <numbers>
 #include <ranges>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -37,6 +39,7 @@ constexpr uint32_t kExplosionVersion = 7;
 constexpr uint32_t kAssemblyPartsVersion = 8;
 constexpr uint32_t kConstructionScheduleVersion = 9;
 constexpr uint32_t kSceneObjectsVersion = 10;
+constexpr uint32_t kSceneAttachmentsVersion = 11;
 constexpr size_t kMaxProjectBytes = 32 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxSources = 1024;
@@ -46,7 +49,6 @@ constexpr size_t kMaxMeasurements = 16384;
 constexpr size_t kMaxMeasurementAnchors = 65536;
 constexpr size_t kMaxSceneTextTotalBytes = 4 * 1024 * 1024;
 constexpr size_t kMaxSceneNodeDepth = 256;
-constexpr double kMaxSceneCoordinate = 1e12;
 
 using namespace std::string_view_literals;
 constexpr std::array kMeasurementKinds{"twoPoint"sv, "chained"sv, "pointAngle"sv, "edgeAngle"sv,
@@ -271,7 +273,22 @@ std::array<double, Size> ReadSceneCoordinates(const Json &value, std::string_vie
   return result;
 }
 
-ReviewSceneObjects ReadSceneObjects(const Json &value, const fs::path &directory, size_t &remainingDeps) {
+bool HasSceneAttachments(const ReviewSceneObjects &objects) {
+  return std::ranges::any_of(objects.nodes, [](const auto &node) { return node.attachment.has_value(); });
+}
+
+ReviewSceneAttachment ReadSceneAttachment(const Json &value) {
+  Fields(value, 5, "authored attachment");
+  const auto &instance = value.at("instance");
+  return {.instance = instance.is_null() ? std::nullopt : std::optional{ReadUnsigned<uint64_t>(instance)},
+          .sourceKey = value.at("sourceKey").get<std::string>(),
+          .revision = ReadFingerprint(value.at("revision")),
+          .occurrence = value.at("occurrence").get<std::string>(),
+          .fallbackWorld = ReadSceneCoordinates<16>(value.at("fallbackWorld"), "attachment fallback transform")};
+}
+
+ReviewSceneObjects ReadSceneObjects(const Json &value, const fs::path &directory, size_t &remainingDeps,
+                                   bool attachmentsAllowed) {
   Fields(value, 2, "authored scene objects");
   const auto &assets = value.at("assets");
   const auto &nodes = value.at("nodes");
@@ -296,7 +313,8 @@ ReviewSceneObjects ReadSceneObjects(const Json &value, const fs::path &directory
   }
   size_t remainingVertices = kMaxReviewSceneVertices;
   for (const auto &node : nodes) {
-    Fields(node, 10, "authored node");
+    const bool hasAttachment = attachmentsAllowed && node.contains("attachment");
+    Fields(node, hasAttachment ? 11 : 10, "authored node");
     const auto &parent = node.at("parent");
     const auto &asset = node.at("asset");
     const auto &vertices = node.at("vertices");
@@ -315,8 +333,10 @@ ReviewSceneObjects ReadSceneObjects(const Json &value, const fs::path &directory
     };
     object.vertices.reserve(vertices.size());
     for (const auto &vertex : vertices) object.vertices.push_back(ReadSceneCoordinates<3>(vertex, "vertex"));
+    if (hasAttachment) object.attachment = ReadSceneAttachment(node.at("attachment"));
     objects.nodes.push_back(std::move(object));
   }
+  if (attachmentsAllowed && !HasSceneAttachments(objects)) Invalid("project version 11 requires an authored attachment");
   return objects;
 }
 
@@ -331,10 +351,16 @@ Json WriteSceneObjects(const ReviewSceneObjects &objects, const fs::path &direct
         {"width", asset.width}, {"height", asset.height}});
   }
   for (const auto &node : objects.nodes) {
-    nodes.push_back({{"id", node.id}, {"name", node.name}, {"kind", EnumName(node.kind, kSceneNodeKinds)},
+    Json encoded{{"id", node.id}, {"name", node.name}, {"kind", EnumName(node.kind, kSceneNodeKinds)},
         {"visible", node.visible}, {"parent", WriteOptional(node.parent)}, {"asset", WriteOptional(node.asset)},
         {"localTransform", node.localTransform}, {"vertices", node.vertices},
-        {"text", node.text}, {"dimensions", node.dimensions}});
+        {"text", node.text}, {"dimensions", node.dimensions}};
+    if (const auto &attachment = node.attachment) {
+      encoded["attachment"] = {{"instance", WriteOptional(attachment->instance)}, {"sourceKey", attachment->sourceKey},
+          {"revision", WriteFingerprint(attachment->revision)}, {"occurrence", attachment->occurrence},
+          {"fallbackWorld", attachment->fallbackWorld}};
+    }
+    nodes.push_back(std::move(encoded));
   }
   return {{"assets", std::move(assets)}, {"nodes", std::move(nodes)}};
 }
@@ -1111,28 +1137,13 @@ bool ValidSceneUtf8(std::string_view text, bool multiline) {
   return true;
 }
 
-bool BoundedSceneCoordinate(double value) {
-  return std::isfinite(value) && std::abs(value) <= kMaxSceneCoordinate;
-}
-
-void ValidateSceneTransform(const std::array<double, 16> &matrix) {
-  if (!std::ranges::all_of(matrix, BoundedSceneCoordinate) ||
-      matrix[3] != 0.0 || matrix[7] != 0.0 || matrix[11] != 0.0 || matrix[15] != 1.0)
-    Invalid("authored local transform must be a bounded affine matrix");
-  // Normalize each basis column before testing the determinant. Uniformly
-  // small or large placements can be invertible while near parallel bases are not usable.
-  std::array<std::array<double, 3>, 3> basis;
-  for (size_t i = 0; i < basis.size(); ++i) {
-    const auto *column = matrix.data() + i * 4;
-    const auto length = std::hypot(column[0], column[1], column[2]);
-    if (length < 1e-12) Invalid("authored local transform must be invertible");
-    for (size_t j = 0; j < basis[i].size(); ++j) basis[i][j] = column[j] / length;
-  }
-  const auto &[a, b, c] = basis;
-  const auto determinant = a[0] * (b[1] * c[2] - b[2] * c[1]) +
-                           a[1] * (b[2] * c[0] - b[0] * c[2]) +
-                           a[2] * (b[0] * c[1] - b[1] * c[0]);
-  if (std::abs(determinant) < 1e-12) Invalid("authored local transform must be invertible");
+void ValidateSceneTransform(const std::array<double, 16> &matrix,
+                            std::string_view label = "authored local transform") {
+  const auto issue = InspectReviewScenePlacement(matrix);
+  if (issue == ReviewScenePlacementIssue::InvalidAffine)
+    Invalid(std::string(label) + " must be a bounded affine matrix");
+  if (issue == ReviewScenePlacementIssue::DegenerateBasis)
+    Invalid(std::string(label) + " must be invertible");
 }
 
 void ValidateSceneObjects(const ReviewSceneObjects &objects, size_t &remainingDeps) {
@@ -1148,7 +1159,7 @@ void ValidateSceneObjects(const ReviewSceneObjects &objects, size_t &remainingDe
     ValidateFingerprint(asset.fingerprint);
     ValidateDependencies(asset.dependencies, remainingDeps);
     if (asset.metresPerSourceUnit &&
-        (*asset.metresPerSourceUnit <= 0.0 || !BoundedSceneCoordinate(*asset.metresPerSourceUnit)))
+        (*asset.metresPerSourceUnit <= 0.0 || !BoundedReviewSceneCoordinate(*asset.metresPerSourceUnit)))
       Invalid("authored model unit scale must be positive and finite");
     if (asset.kind != ReviewSceneAssetKind::Gltf && asset.gltfScene)
       Invalid("authored source scene index requires a glTF asset");
@@ -1172,7 +1183,18 @@ void ValidateSceneObjects(const ReviewSceneObjects &objects, size_t &remainingDe
     if (!node.id || !indices.emplace(node.id, i).second) Invalid("authored node IDs must be unique and positive");
     if (!SafeText(node.name, 512) || !ValidSceneUtf8(node.name, false)) Invalid("authored node needs a valid name");
     ValidateSceneTransform(node.localTransform);
-    if (!std::ranges::all_of(node.dimensions, [](double size) { return size > 0.0 && BoundedSceneCoordinate(size); }))
+    if (const auto &attachment = node.attachment) {
+      if (node.kind == Kind::Model || node.parent) Invalid("an authored attachment requires an unparented overlay");
+      if (attachment->instance && !*attachment->instance) Invalid("authored attachment instance ID must be positive");
+      if (!SafeText(attachment->sourceKey, 128) || !ValidSceneUtf8(attachment->sourceKey, false))
+        Invalid("authored attachment requires a valid source key");
+      if (!SafeText(attachment->occurrence, kMaxReviewSceneOccurrenceBytes) ||
+          !ValidSceneUtf8(attachment->occurrence, false))
+        Invalid("authored attachment requires a bounded occurrence identifier");
+      ValidateFingerprint(attachment->revision);
+      ValidateSceneTransform(attachment->fallbackWorld, "authored attachment fallback transform");
+    }
+    if (!std::ranges::all_of(node.dimensions, [](double size) { return size > 0.0 && BoundedReviewSceneCoordinate(size); }))
       Invalid("authored dimensions must be positive and finite");
 
     if (node.kind == Kind::Model || node.kind == Kind::Image) {
@@ -1193,7 +1215,7 @@ void ValidateSceneObjects(const ReviewSceneObjects &objects, size_t &remainingDe
       Invalid("authored vertices apply only to points and polylines");
     }
     for (const auto &vertex : node.vertices)
-      if (!std::ranges::all_of(vertex, BoundedSceneCoordinate)) Invalid("authored vertex must be finite and bounded");
+      if (!std::ranges::all_of(vertex, BoundedReviewSceneCoordinate)) Invalid("authored vertex must be finite and bounded");
 
     if (node.text.size() > kMaxReviewSceneTextBytes || node.text.size() > remainingText || !ValidSceneUtf8(node.text, true))
       Invalid("authored text exceeds its size limit or contains invalid characters");
@@ -1215,10 +1237,17 @@ void ValidateSceneObjects(const ReviewSceneObjects &objects, size_t &remainingDe
       visiting[current] = true;
       chain.push_back(current);
       if (chain.size() > kMaxSceneNodeDepth) Invalid("authored node hierarchy is too deep");
-      const auto &parent = objects.nodes[current].parent;
-      if (!parent) break;
-      const auto found = indices.find(*parent);
-      if (found == indices.end()) Invalid("authored node references an unknown parent");
+      const auto &node = objects.nodes[current];
+      auto ancestor = node.parent;
+      if (node.attachment) ancestor = node.attachment->instance;
+      if (!ancestor) break;
+      const auto found = indices.find(*ancestor);
+      if (found == indices.end()) {
+        if (node.parent) Invalid("authored node references an unknown parent");
+        break;  // A missing model instance leaves the attachment unresolved.
+      }
+      if (node.attachment && objects.nodes[found->second].kind != ReviewSceneNodeKind::Model)
+        Invalid("authored attachment instance is not a model");
       current = found->second;
     }
     auto ancestorDepth = depth[current];
@@ -1350,7 +1379,7 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
   if (!project.assemblyParts.empty()) version = kAssemblyPartsVersion;
   if (project.constructionSchedule) version = kConstructionScheduleVersion;
   const bool hasSceneObjects = !project.sceneObjects.assets.empty() || !project.sceneObjects.nodes.empty();
-  if (hasSceneObjects) version = kSceneObjectsVersion;
+  if (hasSceneObjects) version = HasSceneAttachments(project.sceneObjects) ? kSceneAttachmentsVersion : kSceneObjectsVersion;
   Json root{{"format", kFormat}, {"version", version}, {"sources", std::move(sources)},
                   {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
                   {"selection", project.selection ? WriteSelection(*project.selection) : Json(nullptr)},
@@ -1412,13 +1441,12 @@ std::optional<ContentFingerprint> ProbeFile(const fs::path &path, ReviewProjectS
   }
 }
 
-}  // namespace
-
-ContentFingerprint ReviewProjectSourceRevision(const ReviewProjectSource &source) {
-  if (source.dependencies.empty()) return source.fingerprint;
+ContentFingerprint FingerprintReviewSourceContent(const ContentFingerprint &primary,
+                                                   std::span<const ReviewProjectDependency> sourceDependencies) {
+  if (sourceDependencies.empty()) return primary;
   std::vector<std::pair<std::string, const ContentFingerprint *>> dependencies;
-  dependencies.reserve(source.dependencies.size());
-  for (const auto &dependency : source.dependencies)
+  dependencies.reserve(sourceDependencies.size());
+  for (const auto &dependency : sourceDependencies)
     dependencies.emplace_back(GenericPath(dependency.path.lexically_normal()), &dependency.fingerprint);
   std::ranges::sort(dependencies, {}, &decltype(dependencies)::value_type::first);
   std::string revision = "VulkanSceneRenderer review source revision 1\n";
@@ -1428,7 +1456,7 @@ ContentFingerprint ReviewProjectSourceRevision(const ReviewProjectSource &source
     revision += std::to_string(fingerprint.byteSize);
     revision += '\n';
   };
-  appendFingerprint(source.fingerprint);
+  appendFingerprint(primary);
   for (const auto &[path, fingerprint] : dependencies) {
     revision += std::to_string(path.size());
     revision += ':';
@@ -1436,7 +1464,21 @@ ContentFingerprint ReviewProjectSourceRevision(const ReviewProjectSource &source
     revision += '\n';
     appendFingerprint(*fingerprint);
   }
-  return FingerprintContent({reinterpret_cast<const unsigned char *>(revision.data()), revision.size()});
+  return FingerprintBytes(revision);
+}
+
+}  // namespace
+
+ContentFingerprint ReviewProjectSourceRevision(const ReviewProjectSource &source) {
+  return FingerprintReviewSourceContent(source.fingerprint, source.dependencies);
+}
+
+ContentFingerprint ReviewSceneAssetRevision(const ReviewSceneAsset &asset) {
+  const Json revision{{"format", "container.review-scene-asset-revision"}, {"version", 1},
+      {"inputs", WriteFingerprint(FingerprintReviewSourceContent(asset.fingerprint, asset.dependencies))},
+      {"kind", EnumName(asset.kind, kSceneAssetKinds)}, {"metresPerSourceUnit", WriteOptional(asset.metresPerSourceUnit)},
+      {"gltfScene", WriteOptional(asset.gltfScene)}, {"width", asset.width}, {"height", asset.height}};
+  return FingerprintBytes(revision.dump());
 }
 
 ReviewProjectSourceInspection InspectReviewProjectSource(const ReviewProjectSource &source,
@@ -1478,7 +1520,7 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     const auto root = ReadDocument(file, fileFingerprint ? &observed : nullptr);
     if (!root.is_object()) Invalid("invalid manifest fields");
     const auto version = ReadUnsigned<uint32_t>(root.at("version"));
-    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kSceneObjectsVersion)
+    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kSceneAttachmentsVersion)
       Invalid("unsupported project format or version");
     const bool hasSceneObjects = version >= kSceneObjectsVersion;
     const bool hasSchedule = version == kConstructionScheduleVersion || (hasSceneObjects && root.contains("constructionSchedule"));
@@ -1531,7 +1573,8 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     if (hasSchedule)
       project.constructionSchedule = ReadConstructionSchedule(root.at("constructionSchedule"));
     if (hasSceneObjects)
-      project.sceneObjects = ReadSceneObjects(root.at("sceneObjects"), file.parent_path(), remainingDeps);
+      project.sceneObjects =
+          ReadSceneObjects(root.at("sceneObjects"), file.parent_path(), remainingDeps, version >= kSceneAttachmentsVersion);
     ValidateProject(project, version == 2);
     if (fileFingerprint) *fileFingerprint = std::move(observed);
     return project;

@@ -4,23 +4,28 @@
 
 #include "Container/app/AppConfig.h"
 #include "Container/geometry/GltfMerge.h"
+#include "Container/geometry/IfcFederation.h"
 #include "Container/geometry/IfcxLoader.h"
+#include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
 #include "Container/renderer/scene/SceneController.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/Platform.h"
+#include "Container/utility/ReviewScenePlacement.h"
 #include "Container/utility/SceneManager.h"
 #include "Container/utility/SwapChainManager.h"
 #include "Container/utility/TextureImageData.h"
 
+#include <glm/gtc/matrix_inverse.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -32,6 +37,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace container::renderer {
@@ -46,6 +52,10 @@ using Node = util::ReviewSceneNode;
 using Kind = util::ReviewSceneNodeKind;
 using Objects = util::ReviewSceneObjects;
 using Id = std::uint64_t;
+using Attachment = util::ReviewSceneAttachment;
+using SourceStatus = util::ReviewProjectSourceStatus;
+using AttachmentState = ui::ReviewSceneAttachmentState;
+using CandidateState = ui::ReviewSceneAssetCandidateState;
 constexpr std::size_t maxHistoryStates = 24;
 constexpr uint64_t maxHistoryBytes = 32ull * 1024 * 1024;
 constexpr uint64_t maxImageBytes = 32ull * 1024 * 1024;
@@ -92,11 +102,24 @@ const char* assetKindName(AssetKind kind) {
 struct Placement {
   glm::dmat4 world{1.0};
   bool visible{true};
+  bool operator==(const Placement&) const = default;
 };
 
 using Placements = std::map<Id, Placement>;
+using OccurrenceFrames = std::map<Id, glm::dmat4>;
 
-Placements placements(const Objects& document) {
+bool representablePlacement(const glm::dmat4& world) {
+  const auto values = elements(world);
+  return std::ranges::all_of(values, util::BoundedReviewSceneCoordinate);
+}
+
+struct PlacementOutOfBounds : std::invalid_argument {
+  explicit PlacementOutOfBounds(Id node)
+      : std::invalid_argument("The combined object placement exceeds the renderer coordinate range."), id(node) {}
+  Id id;
+};
+
+Placements placements(const Objects& document, const OccurrenceFrames& occurrences = {}) {
   // The checked document is a DAG; resolve each ancestor once without a
   // recursion-depth dependency on the contents of the project file.
   std::map<Id, const Node*> byId;
@@ -114,10 +137,15 @@ Placements placements(const Objects& document) {
     while (!chain.empty()) {
       const auto* child = chain.back();
       chain.pop_back();
-      parent = {parent.world * matrix(child->localTransform), parent.visible && child->visible};
-      const auto values = elements(parent.world);
-      if (!std::ranges::all_of(values, [](double value) { return std::isfinite(value) && std::abs(value) < 1e12; }))
-        throw std::invalid_argument("The combined object placement exceeds the renderer coordinate range.");
+      if (child->attachment) {
+        const auto frame = occurrences.find(child->id);
+        const auto world = frame == occurrences.end() ? matrix(child->attachment->fallbackWorld) :
+            frame->second * matrix(child->localTransform);
+        parent = {world, child->visible};
+      } else {
+        parent = {parent.world * matrix(child->localTransform), parent.visible && child->visible};
+      }
+      if (!representablePlacement(parent.world)) throw PlacementOutOfBounds(child->id);
       result.emplace(child->id, parent);
     }
   }
@@ -126,9 +154,12 @@ Placements placements(const Objects& document) {
 
 std::uint64_t snapshotBytes(const Objects& document) {
   std::uint64_t bytes{};
-  for (const auto& node : document.nodes)
+  for (const auto& node : document.nodes) {
     bytes += sizeof(node) + node.name.size() + node.text.size() + node.vertices.size() * sizeof(node.vertices[0]) +
         (node.asset ? node.asset->size() : 0);
+    if (node.attachment)
+      bytes += node.attachment->sourceKey.size() + node.attachment->occurrence.size() + node.attachment->revision.digest.size();
+  }
   for (const auto& asset : document.assets) {
     bytes += sizeof(asset) + asset.id.size() + asset.path.native().size() * sizeof(fs::path::value_type) +
         asset.fingerprint.digest.size();
@@ -187,6 +218,123 @@ const Asset* findAsset(const Objects& objects, const Node& node) {
   const auto found = std::ranges::find(objects.assets, *node.asset, &Asset::id);
   return found == objects.assets.end() ? nullptr : &*found;
 }
+
+const char* attachmentLabel(AttachmentState state) {
+  switch (state) {
+    case AttachmentState::Free: return "Free";
+    case AttachmentState::Resolved: return "Resolved";
+    case AttachmentState::Unresolved: return "Unresolved";
+    case AttachmentState::Stale: return "Stale";
+  }
+  return "Unresolved";
+}
+
+const char* assetStatusLabel(SourceStatus status) {
+  switch (status) {
+    case SourceStatus::Identical: return "Ready";
+    case SourceStatus::Missing: return "Missing";
+    case SourceStatus::Changed: return "Changed";
+    case SourceStatus::Unreadable: return "Unreadable";
+  }
+  return "Unreadable";
+}
+
+util::ReviewProjectSourceInspection inspectAsset(const Asset& asset) {
+  return util::InspectReviewProjectSource({.key = asset.id, .path = asset.path, .fingerprint = asset.fingerprint,
+      .dependencies = asset.dependencies});
+}
+
+struct FileState {
+  std::error_code error;
+  fs::file_time_type mtime;
+  std::uintmax_t size{};
+  bool operator==(const FileState&) const = default;
+};
+
+std::vector<FileState> assetFiles(const Asset& asset) {
+  std::vector<FileState> result;
+  result.reserve(asset.dependencies.size() + 1);
+  const auto append = [&](const fs::path& path) {
+    auto& file = result.emplace_back();
+    file.mtime = fs::last_write_time(path, file.error);
+    if (!file.error) file.size = fs::file_size(path, file.error);
+  };
+  append(asset.path);
+  for (const auto& dependency : asset.dependencies) append(asset.path.parent_path() / dependency.path);
+  return result;
+}
+
+using ModelKey = std::tuple<Id, std::string, std::string>;
+
+std::optional<std::string> meshOccurrence(const scene::SceneGraph& graph, uint32_t root, uint32_t leaf) {
+  const auto* node = graph.getNode(leaf);
+  if (!node || !node->renderable || leaf == root) return {};
+  std::vector<size_t> ancestry;
+  for (auto current = leaf; current != root; ) {
+    const auto* child = graph.getNode(current);
+    const auto* parent = child ? graph.getNode(child->parent) : nullptr;
+    if (!parent || child->retired || ancestry.size() >= 512) return {};
+    const auto found = std::ranges::find(parent->children, current);
+    if (found == parent->children.end()) return {};
+    ancestry.push_back(static_cast<size_t>(found - parent->children.begin()));
+    current = child->parent;
+  }
+  std::string key = "mesh";
+  for (auto item = ancestry.rbegin(); item != ancestry.rend(); ++item) key += '/' + std::to_string(*item);
+  if (key.size() > util::kMaxReviewSceneOccurrenceBytes) return {};
+  return key;
+}
+
+std::map<uint32_t, std::string> meshOccurrences(const scene::SceneGraph& graph, uint32_t root) {
+  std::map<uint32_t, std::string> result;
+  std::vector<uint32_t> todo{root};
+  while (!todo.empty()) {
+    const auto draw = todo.back();
+    todo.pop_back();
+    const auto* node = graph.getNode(draw);
+    if (!node || node->retired) continue;
+    if (node->renderable)
+      if (const auto occurrence = meshOccurrence(graph, root, draw)) result.emplace(draw, *occurrence);
+    todo.insert(todo.end(), node->children.begin(), node->children.end());
+  }
+  return result;
+}
+
+std::optional<Id> parseInstance(std::string_view key) {
+  if (!key.starts_with("review-")) return {};
+  key.remove_prefix(7);
+  Id id{};
+  const auto [end, ec] = std::from_chars(key.data(), key.data() + key.size(), id);
+  if (ec != std::errc{} || end != key.data() + key.size() || !id) return {};
+  return id;
+}
+
+std::optional<glm::dmat4> bimOccurrenceFrame(const BimManager& manager, std::string_view key) {
+  std::optional<glm::dmat4> result;
+  for (const auto index : manager.objectIndicesForSourceId(key)) {
+    if (index >= manager.objectData().size()) continue;
+    const glm::dmat4 frame(manager.objectData()[index].model);
+    if (result && frame != *result) return {};
+    result = frame;
+  }
+  return result;
+}
+
+bool validOccurrenceFrame(const glm::dmat4& frame) {
+  return util::InspectReviewScenePlacement(elements(frame)) == util::ReviewScenePlacementIssue::None;
+}
+
+struct Binding {
+  Attachment target;
+  glm::dmat4 frame{1.0};
+  std::string label;
+};
+
+struct AttachmentResolution {
+  AttachmentState state{AttachmentState::Unresolved};
+  std::optional<glm::dmat4> frame;
+  std::string detail;
+};
 
 void removeUnusedAssets(Objects& document) {
   std::set<std::string_view> used;
@@ -280,6 +428,21 @@ struct RendererFrontend::AuthoredScene {
   struct ModelBinding {
     std::uint32_t graphNode{scene::SceneGraph::kInvalidNode};
     std::string diagnostic;
+    // Ordinals describe the imported occurrence, independent of later
+    // editor reparenting or ordering of its graph children.
+    std::map<uint32_t, std::string> occurrences;
+  };
+  struct AssetObservation {
+    Asset source;
+    util::ContentFingerprint revision;
+    util::ReviewProjectSourceInspection inspection;
+    std::vector<FileState> files;
+  };
+  struct Relink {
+    std::uint64_t token{};
+    Asset original, replacement;
+    CandidateState status{CandidateState::None};
+    std::string detail;
   };
   struct UndoState {
     Objects document;
@@ -288,17 +451,24 @@ struct RendererFrontend::AuthoredScene {
   };
 
   Objects document;
+  std::map<Id, size_t> nodeIndices;
   Placements world;
   std::deque<UndoState> undo, redo;
   std::deque<FrameSlots> slots;
   std::map<std::string, ImagePreview, std::less<>> images;
-  std::map<std::pair<Id, std::string>, ModelBinding> meshes;
+  std::map<ModelKey, ModelBinding> meshes;
+  std::map<std::string, AssetObservation, std::less<>> assetStates;
+  std::optional<Relink> relink;
+  std::map<Id, AttachmentResolution> attachments;
+  std::optional<Binding> selectedBinding;
+  std::chrono::steady_clock::time_point nextAssetCheck{};
   std::map<Id, std::string> bimErrors;
   std::map<Id, std::string> displayed;
   std::string status;
   Id maxId{};
   std::uint64_t graphIdentity{};
   std::uint64_t imageSerial{};
+  std::uint64_t relinkSerial{};
   bool visualsDirty{true};
 
   Id nextId() {
@@ -321,10 +491,70 @@ struct RendererFrontend::AuthoredScene {
   }
 
   void install(Objects next, Placements poses) {
+    std::map<Id, size_t> indices;
+    for (size_t i = 0; i < next.nodes.size(); ++i) indices.emplace(next.nodes[i].id, i);
     document = std::move(next);
+    nodeIndices = std::move(indices);
     world = std::move(poses);
     visualsDirty = true;
   }
+
+  [[nodiscard]] const Node* node(Id id) const {
+    const auto found = nodeIndices.find(id);
+    return found == nodeIndices.end() ? nullptr : &document.nodes[found->second];
+  }
+
+  [[nodiscard]] const AssetObservation* assetState(std::string_view id) const {
+    const auto found = assetStates.find(id);
+    return found == assetStates.end() ? nullptr : &found->second;
+  }
+
+  [[nodiscard]] std::optional<ModelKey> modelKey(const Node& node) const {
+    if (!node.asset) return {};
+    const auto* asset = assetState(*node.asset);
+    if (!asset || asset->inspection.status != SourceStatus::Identical) return {};
+    return ModelKey{node.id, *node.asset, asset->revision.digest};
+  }
+
+  void refreshAssets() {
+    const auto now = std::chrono::steady_clock::now();
+    const bool poll = now >= nextAssetCheck;
+    if (!poll && !visualsDirty) return;
+    if (poll) nextAssetCheck = now + std::chrono::milliseconds(750);
+    std::erase_if(assetStates, [&](const auto& entry) {
+      return std::ranges::find(document.assets, entry.first, &Asset::id) == document.assets.end();
+    });
+    for (const auto& asset : document.assets) {
+      const auto [item, inserted] = assetStates.try_emplace(asset.id);
+      auto& observed = item->second;
+      const bool changedReference = inserted || observed.source != asset;
+      if (!poll && !changedReference) continue;
+      auto files = assetFiles(asset);
+      if (!changedReference && files == observed.files) continue;
+      auto inspection = inspectAsset(asset);
+      const bool changedStatus = changedReference || inspection.status != observed.inspection.status;
+      if (changedReference) {
+        observed.source = asset;
+        observed.revision = util::ReviewSceneAssetRevision(asset);
+      }
+      observed.files = std::move(files);
+      observed.inspection = std::move(inspection);
+      if (!changedStatus) continue;
+      visualsDirty = true;
+      images.erase(asset.id);
+      std::erase_if(meshes, [&](const auto& binding) {
+        return std::get<1>(binding.first) == asset.id && !binding.second.diagnostic.empty();
+      });
+    }
+  }
+
+  [[nodiscard]] std::string legacyMeshKey(const RendererFrontend& renderer, uint32_t draw) const;
+  [[nodiscard]] std::optional<Binding> captureSelected(const RendererFrontend& renderer) const;
+  [[nodiscard]] AttachmentResolution resolve(const RendererFrontend& renderer, const Attachment& attachment,
+      const std::optional<util::ReviewProjectSelection>& legacyMesh,
+      const std::optional<util::ReviewProjectSelection>& legacyBim,
+      std::map<std::string, std::optional<glm::dmat4>, std::less<>>& legacyFrames) const;
+  void refreshAttachments(const RendererFrontend& renderer);
 
   void switchHistory(std::deque<UndoState>& from, std::deque<UndoState>& to, ui::ReviewSceneObjectControls& controls) {
     if (from.empty()) return;
@@ -336,6 +566,169 @@ struct RendererFrontend::AuthoredScene {
     controls.select(next.selected);
   }
 };
+
+std::string RendererFrontend::AuthoredScene::legacyMeshKey(const RendererFrontend& renderer, uint32_t draw) const {
+  const auto identity = renderer.measurementGltfDrawIdentity(draw);
+  if (!identity || !renderer.subs_.sceneManager) return {};
+  return std::format("gltf/{}/{}/{}/{}", renderer.subs_.sceneManager->selectedScene(),
+      (*identity)[0], (*identity)[1], (*identity)[2]);
+}
+
+std::optional<Binding> RendererFrontend::AuthoredScene::captureSelected(const RendererFrontend& renderer) const {
+  if (const auto* manager = renderer.subs_.bimManager.get();
+      manager && renderer.selectedBimObjectIndex_ < manager->objectData().size()) {
+    const auto row = manager->metadataForObject(renderer.selectedBimObjectIndex_);
+    if (!row || row->sourceId.empty()) return {};
+    const auto physical = bimOccurrenceFrame(*manager, row->sourceId);
+    if (!physical || !validOccurrenceFrame(*physical)) return {};
+    const auto label = row->displayName.empty() ? std::string(row->sourceId) : std::string(row->displayName);
+    if (const auto scoped = geometry::ifc::SplitIfcFederationSourceId(row->sourceId)) {
+      const auto id = parseInstance(scoped->sourceKey);
+      const auto* instance = id ? node(*id) : nullptr;
+      if (!instance || !instance->asset || !modelKey(*instance) || bimErrors.contains(*id)) return {};
+      const auto* asset = assetState(*instance->asset);
+      return Binding{{*id, asset->source.id, asset->revision, "bim/" + std::string(scoped->rawSourceId)}, *physical,
+          std::format("{} / {}", instance->name, label)};
+    }
+    if (const auto legacy = renderer.reviewMeasurementSourceIdentity(true)) {
+      return Binding{{std::nullopt, legacy->sourceKey, legacy->fingerprint, "bim/" + std::string(row->sourceId)},
+          *physical, label};
+    }
+    return {};
+  }
+
+  const auto draw = renderer.sceneState_.selectedMeshNode;
+  const auto* leaf = renderer.sceneGraph_.getNode(draw);
+  if (!leaf || !leaf->renderable || leaf->retired || !validOccurrenceFrame(glm::dmat4(leaf->worldTransform))) return {};
+  const auto frame = glm::dmat4(leaf->worldTransform);
+  for (const auto& [key, binding] : meshes) {
+    const auto used = binding.occurrences.find(draw);
+    if (used == binding.occurrences.end()) continue;
+    const auto* instance = node(std::get<0>(key));
+    if (!instance || !instance->asset || modelKey(*instance) != key || !binding.diagnostic.empty()) return {};
+    const auto* asset = assetState(*instance->asset);
+    return Binding{{instance->id, asset->source.id, asset->revision, used->second}, frame,
+        std::format("{} / {}", instance->name, leaf->name)};
+  }
+  const auto legacy = renderer.reviewMeasurementSourceIdentity(false);
+  const auto occurrence = legacyMeshKey(renderer, draw);
+  if (!legacy || occurrence.empty()) return {};
+  return Binding{{std::nullopt, legacy->sourceKey, legacy->fingerprint, occurrence}, frame, leaf->name};
+}
+
+AttachmentResolution RendererFrontend::AuthoredScene::resolve(const RendererFrontend& renderer,
+    const Attachment& attachment, const std::optional<util::ReviewProjectSelection>& legacyMesh,
+    const std::optional<util::ReviewProjectSelection>& legacyBim,
+    std::map<std::string, std::optional<glm::dmat4>, std::less<>>& legacyFrames) const {
+  constexpr auto unresolved = AttachmentState::Unresolved;
+  constexpr auto stale = AttachmentState::Stale;
+  const bool isBim = attachment.occurrence.starts_with("bim/");
+  std::optional<glm::dmat4> frame;
+  const auto* manager = renderer.subs_.bimManager.get();
+  if (attachment.instance) {
+    const auto* instance = node(*attachment.instance);
+    if (!instance || !instance->asset) return {unresolved, {}, "The recorded model instance is unavailable."};
+    if (*instance->asset != attachment.sourceKey)
+      return {stale, {}, "The instance now references a different model asset."};
+    const auto* asset = assetState(*instance->asset);
+    if (!asset) return {unresolved, {}, "The model asset is unavailable."};
+    if (asset->revision != attachment.revision || asset->inspection.status == SourceStatus::Changed)
+      return {stale, {}, "The model revision changed. Select the intended occurrence and rebind."};
+    if (asset->inspection.status != SourceStatus::Identical)
+      return {unresolved, {}, "The verified model file is unavailable."};
+    if (isBim && asset->source.kind == AssetKind::Bim && manager && !bimErrors.contains(instance->id)) {
+      const auto sourceId = geometry::ifc::QualifyIfcFederationSourceId("review-" + std::to_string(instance->id),
+          std::string_view(attachment.occurrence).substr(4));
+      frame = bimOccurrenceFrame(*manager, sourceId);
+    } else if (!isBim && asset->source.kind == AssetKind::Gltf) {
+      const auto found = meshes.find(*modelKey(*instance));
+      if (found != meshes.end() && found->second.diagnostic.empty()) {
+        const auto occurrence = std::ranges::find_if(found->second.occurrences,
+            [&](const auto& entry) { return entry.second == attachment.occurrence; });
+        if (occurrence != found->second.occurrences.end()) {
+          const auto* leaf = renderer.sceneGraph_.getNode(occurrence->first);
+          if (leaf && !leaf->retired && leaf->renderable) frame = glm::dmat4(leaf->worldTransform);
+        }
+      }
+    }
+  } else {
+    const auto& legacy = isBim ? legacyBim : legacyMesh;
+    if (renderer.legacyReviewSceneSourceChanged(attachment.sourceKey) ||
+        (legacy && legacy->sourceKey == attachment.sourceKey && legacy->fingerprint != attachment.revision))
+      return {stale, {}, "The project source revision changed. Select the intended occurrence and rebind."};
+    if (!legacy || legacy->sourceKey != attachment.sourceKey)
+      return {unresolved, {}, "The recorded project source is unavailable."};
+    if (isBim && manager) {
+      frame = bimOccurrenceFrame(*manager, std::string_view(attachment.occurrence).substr(4));
+    } else if (const auto found = legacyFrames.find(attachment.occurrence); found != legacyFrames.end()) {
+      frame = found->second;
+    }
+  }
+  if (!frame || !validOccurrenceFrame(*frame))
+    return {unresolved, {}, "The recorded occurrence is not available in the verified scene."};
+  return {AttachmentState::Resolved, frame, "Following the verified model occurrence."};
+}
+
+void RendererFrontend::AuthoredScene::refreshAttachments(const RendererFrontend& renderer) {
+  if (std::ranges::none_of(document.nodes, [](const auto& node) { return node.attachment.has_value(); })) {
+    attachments.clear();
+    return;
+  }
+  bool needsMesh = false, needsBim = false;
+  std::map<std::string, std::optional<glm::dmat4>, std::less<>> legacyFrames;
+  for (const auto& node : document.nodes) {
+    if (!node.attachment || node.attachment->instance) continue;
+    if (node.attachment->occurrence.starts_with("bim/")) needsBim = true;
+    else {
+      needsMesh = true;
+      legacyFrames.try_emplace(node.attachment->occurrence);
+    }
+  }
+  const auto legacyMesh = needsMesh ? renderer.reviewMeasurementSourceIdentity(false) : std::nullopt;
+  const auto legacyBim = needsBim ? renderer.reviewMeasurementSourceIdentity(true) : std::nullopt;
+  if (legacyMesh) {
+    std::set<std::string_view> ambiguous;
+    for (const auto draw : renderer.sceneGraph_.renderableNodes()) {
+      const auto found = legacyFrames.find(legacyMeshKey(renderer, draw));
+      if (found == legacyFrames.end() || ambiguous.contains(found->first)) continue;
+      const auto* leaf = renderer.sceneGraph_.getNode(draw);
+      if (!leaf || leaf->retired || !renderer.sceneGraph_.isNodeActive(draw)) continue;
+      if (found->second) {
+        found->second.reset();
+        ambiguous.insert(found->first);
+      } else found->second = glm::dmat4(leaf->worldTransform);
+    }
+  }
+  OccurrenceFrames frames;
+  attachments.clear();
+  for (const auto& node : document.nodes) {
+    if (!node.attachment) continue;
+    auto answer = resolve(renderer, *node.attachment, legacyMesh, legacyBim, legacyFrames);
+    if (answer.frame && !validOccurrenceFrame(*answer.frame * matrix(node.localTransform)))
+      answer = {AttachmentState::Unresolved, {}, "The occurrence placement exceeds the project coordinate range."};
+    if (answer.frame) frames.emplace(node.id, *answer.frame);
+    attachments.emplace(node.id, std::move(answer));
+  }
+  Placements placed;
+  for (;;) {
+    try {
+      placed = placements(document, frames);
+      break;
+    } catch (const PlacementOutOfBounds& error) {
+      const auto* affected = node(error.id);
+      while (affected && !affected->attachment) affected = affected->parent ? node(*affected->parent) : nullptr;
+      if (!affected || !frames.erase(affected->id)) throw;
+      attachments.at(affected->id) =
+          {AttachmentState::Unresolved, {}, "Following the occurrence would place a child outside the project range."};
+    }
+  }
+  for (auto& node : document.nodes) {
+    const auto& next = placed.at(node.id);
+    if (node.attachment && frames.contains(node.id)) node.attachment->fallbackWorld = elements(next.world);
+    if (node.kind == Kind::Model && next != world.at(node.id)) visualsDirty = true;
+  }
+  world = std::move(placed);
+}
 
 bool RendererFrontend::hasReviewSceneObjects() const {
   return authoredScene_ && !authoredScene_->document.nodes.empty();
@@ -354,9 +747,18 @@ void RendererFrontend::restoreReviewSceneObjects(const util::ReviewSceneObjects&
   state.undo.clear();
   state.redo.clear();
   state.images.clear();
+  state.assetStates.clear();
+  state.relink.reset();
+  state.attachments.clear();
+  state.selectedBinding.reset();
+  state.nextAssetCheck = {};
   state.status.clear();
   for (const auto& node : objects.nodes) state.maxId = std::max(state.maxId, node.id);
   if (subs_.guiManager) subs_.guiManager->reviewSceneObjectControls().select(std::nullopt);
+}
+
+void RendererFrontend::refreshReviewSceneModels() {
+  if (authoredScene_) authoredScene_->visualsDirty = true;
 }
 
 void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport, const glm::dmat4& projection) {
@@ -366,19 +768,42 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
   if (!authoredScene_ && !controls.visible()) return;
   if (!authoredScene_) authoredScene_ = std::make_shared<AuthoredScene>();
   auto& state = *authoredScene_;
-  std::string_view status = state.status;
-  if (status.empty() && controls.selectedNode()) {
-    const auto selected = std::ranges::find(state.document.nodes, *controls.selectedNode(), &Node::id);
-    if (selected != state.document.nodes.end() && selected->asset) {
-      if (const auto mesh = state.meshes.find({selected->id, *selected->asset}); mesh != state.meshes.end())
-        status = mesh->second.diagnostic;
+  state.refreshAssets();
+  if (state.graphIdentity != sceneGraph_.identity()) {
+    state.graphIdentity = sceneGraph_.identity();
+    state.meshes.clear();
+    state.visualsDirty = true;
+  }
+  state.selectedBinding = controls.visible() ? state.captureSelected(*this) : std::nullopt;
+  ui::ReviewSceneObjectContext context;
+  if (const auto* selected = controls.selectedNode() ? state.node(*controls.selectedNode()) : nullptr) {
+    context.nodeId = selected->id;
+    context.canAttach = state.selectedBinding.has_value();
+    if (state.selectedBinding) context.selectionLabel = state.selectedBinding->label;
+    if (const auto attachment = state.attachments.find(selected->id); attachment != state.attachments.end()) {
+      context.attachment = attachment->second.state;
+      context.attachmentDetail = attachment->second.detail;
+    }
+    if (selected->asset) {
+      if (const auto* asset = state.assetState(*selected->asset)) {
+        context.assetDetail = assetStatusLabel(asset->inspection.status);
+        if (asset->inspection.status != SourceStatus::Identical && !asset->inspection.message.empty())
+          context.assetDetail += " · " + asset->inspection.message;
+      }
+      if (const auto key = state.modelKey(*selected)) {
+        if (const auto mesh = state.meshes.find(*key); mesh != state.meshes.end() && !mesh->second.diagnostic.empty())
+          context.assetDetail = mesh->second.diagnostic;
+      }
       if (const auto bim = state.bimErrors.find(selected->id); bim != state.bimErrors.end())
-        status = bim->second;
-      if (const auto image = state.images.find(*selected->asset); image != state.images.end())
-        status = image->second.error;
+        context.assetDetail = bim->second;
+      if (const auto image = state.images.find(*selected->asset);
+          image != state.images.end() && !image->second.error.empty())
+        context.assetDetail = image->second.error;
+      if (state.relink && state.relink->original.id == *selected->asset)
+        context.candidate = {state.relink->token, state.relink->status, state.relink->detail};
     }
   }
-  controls.draw(state.document, status, !state.undo.empty(), !state.redo.empty());
+  controls.draw(state.document, state.status, !state.undo.empty(), !state.redo.empty(), context);
 
   const auto prepareMesh = [this](const fs::path& path) {
     geometry::gltf::LoadOptions options;
@@ -393,12 +818,79 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
     options.inventorySourceFiles = true;
     return geometry::gltf::LoadModelWithSource(util::pathToUtf8(path), options);
   };
+  const auto readSource = [&](std::string id, AssetKind type, const fs::path& path, const Asset* previous) {
+    Asset source{.id = std::move(id), .kind = type, .path = path};
+    if (type == AssetKind::Image) {
+      auto image = readImage(path);
+      source.fingerprint = std::move(image.fingerprint);
+      source.width = image.width;
+      source.height = image.height;
+    } else if (type == AssetKind::Gltf) {
+      auto prepared = prepareMesh(path);
+      if (!prepared.sourceInventory || prepared.model.meshes().empty())
+        throw std::runtime_error("Choose a drawable glTF source whose resources can be verified.");
+      source.fingerprint = prepared.sourceInventory->primary;
+      for (const auto& dependency : prepared.sourceInventory->dependencies)
+        source.dependencies.push_back({dependency.relativePath, dependency.fingerprint});
+      source.metresPerSourceUnit = previous ? previous->metresPerSourceUnit : std::optional{1.0};
+      const auto scene = prepared.gltfModel.defaultScene;
+      if (previous && previous->gltfScene &&
+          *previous->gltfScene < std::max<size_t>(1, prepared.gltfModel.scenes.size())) source.gltfScene = previous->gltfScene;
+      else if (scene >= 0) source.gltfScene = static_cast<std::uint32_t>(scene);
+    } else {
+      if (lowerExtension(path) == ".ifcx") {
+        const auto snapshot = geometry::ifcx::PrepareSource(path);
+        const auto root = fs::weakly_canonical(path);
+        for (const auto& layer : snapshot.layers) {
+          const auto resolved = fs::weakly_canonical(layer.path);
+          if (resolved == root) source.fingerprint = layer.fingerprint;
+          else source.dependencies.push_back({resolved.lexically_relative(root.parent_path()), layer.fingerprint});
+        }
+      } else {
+        source.fingerprint = util::FingerprintFileContent(path);
+      }
+      if (previous) {
+        source.metresPerSourceUnit = previous->metresPerSourceUnit;
+        const auto prepared = BimManager::prepareScene(util::pathToUtf8(path), 1.0f);
+        if (prepared.model.elements.empty())
+          throw std::runtime_error("Choose a BIM source with drawable geometry.");
+      }
+    }
+    return source;
+  };
   for (auto& request : controls.consumeRequests()) {
     try {
       if (request.action == Action::Undo || request.action == Action::Redo) {
         if (request.action == Action::Undo) state.switchHistory(state.undo, state.redo, controls);
         else state.switchHistory(state.redo, state.undo, controls);
         state.status.clear();
+        state.relink.reset();
+        continue;
+      }
+
+      if (request.action == Action::InspectAssetReplacement) {
+        const auto* originalNode = state.node(request.node.id);
+        const auto* asset = originalNode ? findAsset(state.document, *originalNode) : nullptr;
+        if (!asset) throw std::invalid_argument("Select an authored model or image with a project asset.");
+        auto& pending = state.relink.emplace();
+        pending.original = *asset;
+        pending.token = ++state.relinkSerial;
+        state.status.clear();
+        try {
+          const auto path = fs::absolute(request.assetPath).lexically_normal();
+          const auto type = inferAssetKind(originalNode->kind, path);
+          if (type != asset->kind) throw std::invalid_argument("Choose a replacement of the same asset type.");
+          pending.replacement = readSource(asset->id, type, path, asset);
+          if (inspectAsset(pending.replacement).status != SourceStatus::Identical)
+            throw std::runtime_error("The replacement files changed during inspection.");
+          const bool identical = util::ReviewSceneAssetRevision(pending.replacement) == util::ReviewSceneAssetRevision(*asset);
+          pending.status = identical ? CandidateState::Matching : CandidateState::Changed;
+          pending.detail = identical ? "Matches the saved asset revision." :
+              "Replacement content differs. Existing model attachments will keep their saved pose until rebound.";
+        } catch (const std::exception& error) {
+          pending.status = CandidateState::Unavailable;
+          pending.detail = error.what();
+        }
         continue;
       }
 
@@ -416,33 +908,10 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
           });
           if (existing != next.assets.end()) node.asset = existing->id;
           else {
-            Asset asset{.id = std::to_string(node.id), .kind = type, .path = path};
+            auto asset = readSource(std::to_string(node.id), type, path, nullptr);
             if (type == AssetKind::Image) {
-              auto image = readImage(path);
-              asset.fingerprint = image.fingerprint;
-              asset.width = image.width;
-              asset.height = image.height;
               const auto aspect = double(asset.width) / asset.height;
               node.dimensions = {std::max(1.0, aspect), std::max(1.0, 1.0 / aspect)};
-            } else if (type == AssetKind::Gltf) {
-              auto prepared = prepareMesh(path);
-              if (!prepared.sourceInventory) throw std::runtime_error("The glTF source inventory could not be verified.");
-              asset.fingerprint = prepared.sourceInventory->primary;
-              for (const auto& dependency : prepared.sourceInventory->dependencies)
-                asset.dependencies.push_back({dependency.relativePath, dependency.fingerprint});
-              asset.metresPerSourceUnit = 1.0;
-              const auto scene = prepared.gltfModel.defaultScene;
-              if (scene >= 0) asset.gltfScene = static_cast<std::uint32_t>(scene);
-            } else if (lowerExtension(path) == ".ifcx") {
-              const auto snapshot = geometry::ifcx::PrepareSource(path);
-              const auto root = fs::weakly_canonical(path);
-              for (const auto& layer : snapshot.layers) {
-                const auto resolved = fs::weakly_canonical(layer.path);
-                if (resolved == root) asset.fingerprint = layer.fingerprint;
-                else asset.dependencies.push_back({resolved.lexically_relative(root.parent_path()), layer.fingerprint});
-              }
-            } else {
-              asset.fingerprint = util::FingerprintFileContent(path);
             }
             node.asset = asset.id;
             next.assets.push_back(std::move(asset));
@@ -459,14 +928,50 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
       } else {
         const auto found = std::ranges::find(next.nodes, node.id, &Node::id);
         if (found == next.nodes.end()) throw std::invalid_argument("Select an authored object.");
-        if (request.action == Action::Update) {
+        if (request.action == Action::RelinkMatchingAsset || request.action == Action::UseAssetRevision) {
+          const auto expected = request.action == Action::RelinkMatchingAsset ? CandidateState::Matching : CandidateState::Changed;
+          if (!state.relink || state.relink->token != request.candidateToken || state.relink->status != expected ||
+              found->asset != state.relink->original.id)
+            throw std::invalid_argument("Inspect the replacement before confirming it.");
+          const auto replace = std::ranges::find(next.assets, *found->asset, &Asset::id);
+          if (replace == next.assets.end() || *replace != state.relink->original)
+            throw std::invalid_argument("The asset changed after inspection. Inspect the replacement again.");
+          if (inspectAsset(state.relink->replacement).status != SourceStatus::Identical) {
+            state.relink.reset();
+            throw std::runtime_error("The replacement files changed after inspection. Inspect them again.");
+          }
+          *replace = state.relink->replacement;
+          state.relink.reset();
+        } else if (request.action == Action::AttachToOccurrence || request.action == Action::RebindToOccurrence) {
+          if (found->kind == Kind::Model || !state.selectedBinding ||
+              found->attachment.has_value() != (request.action == Action::RebindToOccurrence))
+            throw std::invalid_argument("Select a model occurrence in the viewport before binding this overlay.");
+          const auto world = state.world.at(node.id).world;
+          const auto& binding = *state.selectedBinding;
+          found->attachment = binding.target;
+          found->attachment->fallbackWorld = elements(world);
+          found->localTransform = elements(glm::affineInverse(binding.frame) * world);
+          found->parent.reset();
+        } else if (request.action == Action::DetachFromOccurrence) {
+          if (!found->attachment) continue;
+          found->localTransform = elements(state.world.at(node.id).world);
+          found->attachment.reset();
+        } else if (request.action == Action::Update) {
           if (node.kind != found->kind) throw std::invalid_argument("An authored object's type cannot change.");
+          node.attachment = found->attachment;
+          if (node.attachment && node.localTransform != found->localTransform) {
+            // An overlay can still be edited at its retained pose while its
+            // source is absent. Use the same last-known occurrence frame.
+            const auto prior = glm::affineInverse(matrix(found->localTransform));
+            const auto world = state.world.at(node.id).world;
+            node.attachment->fallbackWorld = elements(world * prior * matrix(node.localTransform));
+          }
           if (node.parent != found->parent && node.localTransform == found->localTransform) {
             const auto previousWorld = state.world.at(node.id).world;
             if (node.parent && !state.world.contains(*node.parent))
               throw std::invalid_argument("Choose a parent in the current project.");
             const auto parentWorld = node.parent ? state.world.at(*node.parent).world : glm::dmat4(1.0);
-            node.localTransform = elements(glm::inverse(parentWorld) * previousWorld);
+            node.localTransform = elements(glm::affineInverse(parentWorld) * previousWorld);
           }
           *found = std::move(node);
         } else if (request.action == Action::Duplicate) {
@@ -477,7 +982,7 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
           next.nodes.push_back(std::move(copy));
         } else if (request.action == Action::Delete) {
           const auto parent = found->parent;
-          const auto inverse = parent ? glm::inverse(state.world.at(*parent).world) : glm::dmat4(1.0);
+          const auto inverse = parent ? glm::affineInverse(state.world.at(*parent).world) : glm::dmat4(1.0);
           for (auto& child : next.nodes) {
             if (child.parent != node.id) continue;
             child.parent = parent;
@@ -501,29 +1006,27 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
     }
   }
 
-  if (state.graphIdentity != sceneGraph_.identity()) {
-    state.graphIdentity = sceneGraph_.identity();
-    state.meshes.clear();
-    state.visualsDirty = true;
-  }
+  state.refreshAssets();
   if (std::exchange(state.visualsDirty, false)) {
     std::vector<AuthoredBimInstance> bim;
     for (const auto& node : state.document.nodes) {
       if (node.kind != Kind::Model) continue;
       const auto* asset = findAsset(state.document, node);
       const auto& pose = state.world.at(node.id);
-      if (!asset) continue;
+      const auto key = state.modelKey(node);
+      if (!asset || !key) continue;
       if (asset->kind == AssetKind::Bim) {
         bim.push_back({node.id, asset, pose.world, pose.visible});
         continue;
       }
-      const auto key = std::pair{node.id, asset->id};
-      const auto [binding, inserted] = state.meshes.try_emplace(key);
+      const auto [binding, inserted] = state.meshes.try_emplace(*key);
       if (!inserted) continue;
       try {
         const auto source = std::ranges::find_if(state.meshes, [&](const auto& entry) {
-          return entry.first.second == asset->id && entry.first != key && entry.second.diagnostic.empty() &&
-                 sceneGraph_.getNode(entry.second.graphNode);
+          return std::get<1>(entry.first) == asset->id && std::get<2>(entry.first) == std::get<2>(*key) &&
+                 entry.first != *key && entry.second.diagnostic.empty() &&
+                 sceneGraph_.getNode(entry.second.graphNode) &&
+                 meshOccurrences(sceneGraph_, entry.second.graphNode) == entry.second.occurrences;
         });
         auto& root = binding->second.graphNode;
         if (source != state.meshes.end()) {
@@ -542,6 +1045,7 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
           if (!mergeSceneModel(util::pathToUtf8(asset->path), options, &prepared, &root))
             throw std::runtime_error("Could not attach the model to the active scene.");
         }
+        binding->second.occurrences = meshOccurrences(sceneGraph_, root);
       } catch (const std::exception& error) {
         binding->second.diagnostic = error.what();
       }
@@ -549,12 +1053,12 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
     bool graphChanged = false;
     const auto projectMetresPerUnit = gltfMeasurementScale().value_or(1.0);
     for (const auto& [key, binding] : state.meshes) {
-      const auto [id, assetId] = key;
+      const auto id = std::get<0>(key);
       const auto* placed = sceneGraph_.getNode(binding.graphNode);
       if (!placed || !binding.diagnostic.empty()) continue;
-      const auto saved = std::ranges::find(state.document.nodes, id, &Node::id);
+      const auto* saved = state.node(id);
       const auto target = state.world.find(id);
-      const bool active = saved != state.document.nodes.end() && saved->asset == assetId;
+      const bool active = saved && state.modelKey(*saved) == key;
       const bool visible = active && target->second.visible;
       if (placed->visible != visible) {
         sceneGraph_.setVisible(binding.graphNode, visible);
@@ -581,6 +1085,16 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
     }
   }
 
+  try {
+    state.refreshAttachments(*this);
+  } catch (const std::exception& error) {
+    state.status = error.what();
+    for (auto& [id, answer] : state.attachments)
+      if (answer.state == AttachmentState::Resolved)
+        answer = {AttachmentState::Unresolved, {}, "The occurrence placement exceeds the project coordinate range."};
+    state.world = placements(state.document);
+  }
+
   state.displayed.clear();
   if (state.slots.empty()) state.slots.resize(svc_.config.maxFramesInFlight);
   auto& slots = state.slots.at(frame_.currentFrame);
@@ -588,7 +1102,9 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
   const bool drawOverlay = gui->editorOverlaysEnabled() && viewport.size.x > 0 && viewport.size.y > 0;
   if (drawOverlay) {
     for (const auto& node : state.document.nodes) {
-      if (node.kind == Kind::Image && node.asset && state.world.at(node.id).visible) activeImages.insert(*node.asset);
+      if (node.kind != Kind::Image || !node.asset || !state.world.at(node.id).visible) continue;
+      const auto* asset = state.assetState(*node.asset);
+      if (asset && asset->inspection.status == SourceStatus::Identical) activeImages.insert(*node.asset);
     }
   }
   std::erase_if(slots, [&](const auto& pair) { return !activeImages.contains(pair.first); });
@@ -645,7 +1161,7 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
       state.displayed[node.id] = "sign";
     } else {
       const auto* asset = findAsset(state.document, node);
-      if (!asset) continue;
+      if (!asset || !activeImages.contains(asset->id)) continue;
       const auto [item, inserted] = state.images.try_emplace(asset->id);
       auto& preview = item->second;
       try {
@@ -706,9 +1222,20 @@ void RendererFrontend::appendReviewSceneObjectTelemetry(Json& json) const {
   if (!authoredScene_) return;
   const auto& state = *authoredScene_;
   Json assets = Json::array(), nodes = Json::array();
+  const auto jsonAttachment = [](const Attachment& attachment) {
+    return Json{{"instance", optionalValue(attachment.instance)}, {"sourceKey", attachment.sourceKey},
+        {"revision", {{"sha256", attachment.revision.digest}, {"byteSize", attachment.revision.byteSize}}},
+        {"occurrence", attachment.occurrence}, {"fallbackWorld", attachment.fallbackWorld}};
+  };
   for (const auto& asset : state.document.assets) {
-    assets.push_back({{"id", asset.id}, {"kind", assetKindName(asset.kind)}, {"path", util::pathToUtf8(asset.path)},
-        {"sha256", asset.fingerprint.digest}, {"width", asset.width}, {"height", asset.height}});
+    Json row{{"id", asset.id}, {"kind", assetKindName(asset.kind)}, {"path", util::pathToUtf8(asset.path)},
+        {"sha256", asset.fingerprint.digest}, {"width", asset.width}, {"height", asset.height}};
+    if (const auto* observed = state.assetState(asset.id)) {
+      row["status"] = assetStatusLabel(observed->inspection.status);
+      row["detail"] = observed->inspection.message;
+      row["revision"] = observed->revision.digest;
+    }
+    assets.push_back(std::move(row));
   }
   for (const auto& node : state.document.nodes) {
     const auto& pose = state.world.at(node.id);
@@ -716,17 +1243,32 @@ void RendererFrontend::appendReviewSceneObjectTelemetry(Json& json) const {
         {"effectiveVisible", pose.visible}, {"parent", optionalValue(node.parent)}, {"asset", optionalValue(node.asset)},
         {"localTransform", node.localTransform}, {"worldTransform", elements(pose.world)}, {"vertices", node.vertices},
         {"text", node.text}, {"dimensions", node.dimensions}, {"overlayDrawn", state.displayed.contains(node.id)},
-        {"runtimeState", "Ready"}};
+        {"runtimeState", "Ready"}, {"capturePolicy", node.kind == Kind::Model ? "sceneGeometry" : "reviewOverlay"},
+        {"attachmentStatus", node.attachment ? "Unresolved" : "Free"},
+        {"attachment", node.attachment ? jsonAttachment(*node.attachment) : Json(nullptr)}};
+    if (const auto attachment = state.attachments.find(node.id); attachment != state.attachments.end()) {
+      row["attachmentStatus"] = attachmentLabel(attachment->second.state);
+      row["attachmentDetail"] = attachment->second.detail;
+    }
     if (const auto bim = state.bimErrors.find(node.id); bim != state.bimErrors.end()) {
       row["runtimeState"] = "Unavailable";
       row["error"] = bim->second;
     }
     if (node.asset) {
-      if (const auto mesh = state.meshes.find({node.id, *node.asset}); mesh != state.meshes.end()) {
-        if (mesh->second.diagnostic.empty()) row["graphNode"] = mesh->second.graphNode;
-        else {
+      if (const auto* asset = state.assetState(*node.asset)) {
+        row["assetStatus"] = assetStatusLabel(asset->inspection.status);
+        if (asset->inspection.status != SourceStatus::Identical) {
           row["runtimeState"] = "Unavailable";
-          row["error"] = mesh->second.diagnostic;
+          row["error"] = asset->inspection.message;
+        }
+      }
+      if (const auto key = state.modelKey(node)) {
+        if (const auto mesh = state.meshes.find(*key); mesh != state.meshes.end()) {
+          if (mesh->second.diagnostic.empty()) row["graphNode"] = mesh->second.graphNode;
+          else {
+            row["runtimeState"] = "Unavailable";
+            row["error"] = mesh->second.diagnostic;
+          }
         }
       }
       if (const auto image = state.images.find(*node.asset); image != state.images.end() && !image->second.error.empty()) {
@@ -739,7 +1281,8 @@ void RendererFrontend::appendReviewSceneObjectTelemetry(Json& json) const {
   const auto selected = subs_.guiManager ? subs_.guiManager->reviewSceneObjectControls().selectedNode() : std::nullopt;
   json["authoredSceneObjects"] = {{"nodes", std::move(nodes)}, {"assets", std::move(assets)},
       {"selected", optionalValue(selected)}, {"undoAvailable", !state.undo.empty()},
-      {"redoAvailable", !state.redo.empty()}, {"status", state.status}};
+      {"redoAvailable", !state.redo.empty()}, {"status", state.status},
+      {"selectedAttachmentTarget", state.selectedBinding ? jsonAttachment(state.selectedBinding->target) : Json(nullptr)}};
 }
 
 } // namespace container::renderer

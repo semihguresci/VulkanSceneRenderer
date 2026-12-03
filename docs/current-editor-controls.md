@@ -174,9 +174,39 @@ and image duplicates share the same project asset.
 
 **Save Project** writes authored objects and verified asset references to the
 `.vsrproject`. Keep the model dependencies and images with the project when
-moving the folder. Points, polylines, signs, images, and notes draw as editor
-overlays. Authored models contribute scene geometry. Saved ruler and area
-measurements keep their calibration and measurement types.
+moving the folder. Authored models contribute native mesh or BIM geometry to
+the review scene. Saved ruler and area measurements keep their calibration
+and measurement types.
+
+#### Attach review overlays and relink their assets
+
+A point, polyline, sign, image, or note can be placed freely or attached to a
+specific model occurrence. Select a mesh or BIM occurrence in the viewport,
+then select the overlay in **Authored objects**. Open **Occurrence attachment**
+and choose **Attach to selected occurrence**. The inspector shows the binding
+and lets you edit the overlay in the occurrence's local frame.
+
+The binding records the authored model instance or project source key, its
+verified revision, and the occurrence identifier. Two instances can contain the
+same occurrence identifier. If the source or occurrence is missing, the
+attachment shows **Unresolved**. If the source revision differs, it shows
+**Stale revision**. The project keeps the overlay's content, local coordinates,
+and last known world placement. To choose another target, select it in the
+viewport and use **Rebind to selected occurrence**. Use **Detach from
+occurrence** to return the overlay to free placement.
+
+In the image or model inspector, open **Relink shared asset** and use **Browse
+replacement…** or enter a local file path. Choose **Inspect replacement**.
+Choose **Relink matching asset** if the replacement has the recorded content
+and dependencies. Choose **Use as new revision** to deliberately accept changed
+content. Relinking updates every object that shares that asset. Attachments
+that refer to a previous model revision need review before rebinding.
+**Save Project** to keep the updated reference. When you move the project
+directory, keep relative paths to models, their dependencies, and images intact.
+
+[Review overlays and calibrated capture](sensor-camera-datasets.md#review-overlays-and-dataset-geometry)
+
+#### Project sources
 
 In **Project sources**, use **Attach BCF reference…** to link a local `.bcf`
 or `.bcfzip` archive. **Save Project** records the link. Use the BCF Topics

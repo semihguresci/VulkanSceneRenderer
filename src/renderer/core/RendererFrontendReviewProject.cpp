@@ -1,6 +1,7 @@
 #include "Container/renderer/core/RendererFrontend.h"
 
 #include "Container/app/AppConfig.h"
+#include "Container/geometry/IfcFederationIdentity.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/MeasurementPlanarArea.h"
 #include "Container/renderer/bim/ViewportMeasurementAngle.h"
@@ -445,6 +446,12 @@ std::optional<util::ReviewProjectSelection> RendererFrontend::reviewMeasurementS
   } catch (const std::exception&) {
     return std::nullopt;
   }
+}
+
+bool RendererFrontend::legacyReviewSceneSourceChanged(std::string_view key) const {
+  if (!reviewProject_) return false;
+  const auto row = std::ranges::find(reviewProject_->rows, key, &ui::ReviewProjectSourceRow::key);
+  return row != reviewProject_->rows.end() && row->status == UiStatus::Changed;
 }
 
 std::optional<util::ReviewProjectSelection> RendererFrontend::currentConstructionScheduleSource() const {
@@ -1106,21 +1113,28 @@ RendererFrontend::CapturedReviewProject RendererFrontend::captureReviewProjectSn
   auto view = currentViewpointSnapshot(false);
   const auto bim = std::ranges::find(project.sources, SourceKind::BimModel, &ReviewProjectSource::kind);
   const auto primary = std::ranges::find(project.sources, SourceKind::PrimaryGltf, &ReviewProjectSource::kind);
+  const auto* mesh = sceneGraph_.getNode(view.selectedMeshNode);
+  const auto meshNode = mesh ? AuthoredNode(sceneGraph_, *mesh) : std::nullopt;
+  const auto bimOccurrence = geometry::ifc::SplitIfcFederationSourceId(view.selectedBimSourceId);
+  const bool selectedAuthoredBim = authoredBim_ && bimOccurrence && bimOccurrence->sourceKey.starts_with("review-");
+  const bool selectedAuthoredMesh = meshNode && portableAuthoredMeshGraph_ == sceneGraph_.identity() &&
+      subs_.sceneManager && *meshNode >= subs_.sceneManager->renderSetupSourceNodeCount();
   bool preserveUnresolvedSelection = reviewProject_ && reviewProject_->unresolvedSelection;
-  if (bim != project.sources.end() && (!view.selectedBimGuid.empty() || !view.selectedBimSourceId.empty())) {
+  if (selectedAuthoredMesh || selectedAuthoredBim) {
+    project.selection.reset();
+    preserveUnresolvedSelection = false;
+  } else if (bim != project.sources.end() && (!view.selectedBimGuid.empty() || !view.selectedBimSourceId.empty())) {
     project.selection = util::ReviewProjectSelection{.sourceKey = bim->key,
         .fingerprint = util::ReviewProjectSourceRevision(*bim),
         .ifcGuid = view.selectedBimGuid, .ifcSourceId = view.selectedBimSourceId};
     preserveUnresolvedSelection = false;
   } else if (primary != project.sources.end()) {
-    const auto* node = sceneGraph_.getNode(view.selectedMeshNode);
-    const auto authoredNode = node ? AuthoredNode(sceneGraph_, *node) : std::nullopt;
-    if (authoredNode) {
+    if (meshNode) {
       project.selection = util::ReviewProjectSelection{.sourceKey = primary->key,
           .fingerprint = util::ReviewProjectSourceRevision(*primary),
-          .gltfSourceNode = authoredNode,
-          .gltfPrimitive = AuthoredIndex(node->sourcePrimitiveIndex),
-          .gltfInstance = AuthoredIndex(node->sourceInstanceIndex), .gltfScene = primary->gltfScene};
+          .gltfSourceNode = meshNode,
+          .gltfPrimitive = AuthoredIndex(mesh->sourcePrimitiveIndex),
+          .gltfInstance = AuthoredIndex(mesh->sourceInstanceIndex), .gltfScene = primary->gltfScene};
       preserveUnresolvedSelection = false;
     } else if (!preserveUnresolvedSelection) {
       project.selection.reset();
@@ -1350,6 +1364,8 @@ void RendererFrontend::processReviewProjectUi() {
         if (util::InspectReviewProjectSource(candidate.source).status != InspectionStatus::Identical)
           throw std::runtime_error("Replacement files changed after inspection. Inspect them again.");
         const bool auxiliary = source->kind == SourceKind::BimModel;
+        retireReviewSceneBim();
+        refreshReviewSceneModels();
         if (auxiliary) {
           installReviewBimSource(candidate);
         } else {
