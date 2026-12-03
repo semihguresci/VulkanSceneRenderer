@@ -33,7 +33,7 @@ target_link_libraries(VulkanSceneRenderer_robotics_drive PUBLIC Dep_Math)
 
 add_library(VulkanSceneRenderer_robotics_sensors
     DriveSensors.cpp RaycastLidar.cpp SensorSchedule.cpp SensorCamera.cpp CollisionSensorCamera.cpp SensorAppearance.cpp
-    DatasetSimulationReport.cpp GltfSensorLabels.cpp LiveRobotSensors.cpp CameraPlacement.cpp)
+    DatasetSimulationReport.cpp GltfSensorLabels.cpp LiveRobotSensors.cpp CameraPlacement.cpp PhotoRegistration.cpp)
 target_link_libraries(VulkanSceneRenderer_robotics_sensors PUBLIC VulkanSceneRenderer_robotics_drive
     nlohmann_json::nlohmann_json PRIVATE VulkanSceneRenderer_fingerprint)
 

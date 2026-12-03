@@ -9965,6 +9965,7 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
     ImGui::DockBuilderDockWindow("Exploded assembly", tools);
     ImGui::DockBuilderDockWindow("Assembly parts", tools);
     ImGui::DockBuilderDockWindow(kCameraPlacementWindow, tools);
+    ImGui::DockBuilderDockWindow(kPhotoRegistrationWindow, tools);
     ImGui::DockBuilderDockWindow("IFC Sources", tools);
     ImGui::DockBuilderDockWindow("Robot Sensors", tools);
     ImGui::DockBuilderDockWindow("BIM Twin Replay", replay);
@@ -10563,6 +10564,8 @@ void GuiManager::drawSceneControls(
         openIfcSiteMap();
       if (ImGui::MenuItem("Survey Registration"))
         openSurveyRegistration();
+      if (ImGui::MenuItem(kPhotoRegistrationWindow))
+        openPhotoRegistration();
       if (ImGui::MenuItem("Find BIM element", "Ctrl+F", false, bimInspection.hasScene))
         navigate(ControlsSection::BimFind);
       if (ImGui::MenuItem("BIM properties", "Ctrl+Shift+P", false, bimInspection.hasScene))

@@ -58,6 +58,7 @@
 #include "Container/utility/BimElementSearchCache.h"
 #include "Container/utility/BimRelationshipBrowserCache.h"
 #include "Container/utility/CameraPlacementUi.h"
+#include "Container/utility/PhotoRegistrationUi.h"
 #include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/SurveyDeviation.h"
 #include "Container/utility/SurveyRegistration.h"
@@ -1715,6 +1716,12 @@ public:
   [[nodiscard]] bool cameraPlacementVisible() const { return cameraPlacementVisible_; }
   [[nodiscard]] std::optional<CameraPlacementUiAction> drawCameraPlacementWindow(
       const GuiPanelBounds &workArea, const CameraPlacementUiState &state);
+  void openPhotoRegistration();
+  [[nodiscard]] bool photoRegistrationVisible() const { return photoRegistrationVisible_; }
+  [[nodiscard]] std::optional<PhotoRegistrationUiAction> drawPhotoRegistrationWindow(
+      const GuiPanelBounds &workArea, const PhotoRegistrationUiState &state);
+  void drawPhotoRegistrationViewportOverlay(
+      const GuiPanelBounds &bounds, const PhotoRegistrationUiState &state) const;
   [[nodiscard]] container::renderer::MeasurementSnapKind measureSnapMode() const;
   [[nodiscard]] float measureSnapRadiusPixels() const;
   [[nodiscard]] bool measurementSelectsSurfaces() const;
@@ -2988,6 +2995,12 @@ private:
   std::string cameraPlacementTargetSearch_;
   std::string cameraPlacementLabelsPath_, cameraPlacementRecipePath_, cameraPlacementSensorPath_;
   bool cameraPlacementVisible_{}, cameraPlacementFocus_{};
+  bool photoRegistrationVisible_{}, photoRegistrationFocus_{}, photoRegistrationCheckOnly_{};
+  float photoRegistrationZoom_{1.0f}, photoRegistrationWipe_{0.5f};
+  uint64_t photoRegistrationImageGeneration_{};
+  std::optional<robotics::SensorCameraSettings> photoRegistrationCalibration_;
+  std::optional<glm::dvec2> photoRegistrationPendingPixel_;
+  std::string photoRegistrationPhotoPath_, photoRegistrationDocumentPath_, photoRegistrationPickerError_;
   std::optional<AssemblyPartsCommand> assemblyPartsModal_;
   bool assemblyPartsOpenModal_{}, assemblyPartsReplaceExport_{};
   std::optional<ViewportTool> measurementToolChange_{};

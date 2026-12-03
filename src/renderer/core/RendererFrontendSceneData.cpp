@@ -687,6 +687,8 @@ RendererFrontend::renderCameraOverride() const noexcept {
     return &*sensorCameraCapture_.camera;
   if (cameraPlacementPreview_.camera)
     return &*cameraPlacementPreview_.camera;
+  if (photoRegistrationCamera_)
+    return &*photoRegistrationCamera_;
   if (neuralCaptureCamera_)
     return &*neuralCaptureCamera_;
   return gltfAnimationCamera_ ? &*gltfAnimationCamera_ : nullptr;

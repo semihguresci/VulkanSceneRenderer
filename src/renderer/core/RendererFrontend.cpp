@@ -2530,6 +2530,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   // cooperative loading frames must own their acquire/submit/present cycle.
   processPendingGuiModelLoadRequest();
   processIfcFederationUi();
+  processPhotoRegistration();
   refreshConstructionSchedule();
   pollBimRevisionComparison();
   pollBimIdsValidation();
@@ -8682,6 +8683,7 @@ void RendererFrontend::shutdown() {
   subs_.frameResourceManager.reset();
 
   shutdownComfyUi();
+  shutdownPhotoRegistration();
   retireLiveRobotPreviews();
   liveRobotSensors_.reset();
   if (subs_.guiManager) {
@@ -9512,7 +9514,7 @@ void RendererFrontend::refreshCameraData() {
   // UI actions, viewpoint snapshots and the active ECS camera need the CPU
   // view immediately. The image fence owns publication to the GPU buffer.
   subs_.cameraController->updateCameraBuffer(buffers_.cameraData, {});
-  if (sensorCameraCapture_.camera || cameraPlacementViewActive() || neuralCaptureCamera_) {
+  if (sensorCameraCapture_.camera || cameraPlacementViewActive() || neuralCaptureCamera_ || photoRegistrationCamera_) {
     const auto& camera = *renderCameraOverride();
     buffers_.cameraData = camera.data;
     if (subs_.sceneController)
@@ -12111,6 +12113,7 @@ void RendererFrontend::presentSceneControls() {
       });
   subs_.guiManager->drawEditorStatusBar();
   const auto workspace = subs_.guiManager->workspaceLayout(showSensors, showReplay);
+  drawPhotoRegistration(workspace.center, workspace.center);
 
   syncCameraSelectionPivotOverride();
   container::ui::ViewportNavigationState navigationState{};
@@ -12127,7 +12130,7 @@ void RendererFrontend::presentSceneControls() {
           navigationState.cameraForward, navigationState.cameraUp);
     }
   }
-  if (!cameraPlacementViewActive()) subs_.guiManager->drawViewportNavigationOverlay(
+  if (!cameraPlacementViewActive() && !photoRegistrationCamera_) subs_.guiManager->drawViewportNavigationOverlay(
       workspace.center, navigationState,
       [this](container::ui::CameraViewPreset preset) {
         if (!subs_.cameraController) {
