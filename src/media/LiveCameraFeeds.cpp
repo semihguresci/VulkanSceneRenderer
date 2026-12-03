@@ -4,6 +4,7 @@
 
 #include "Container/media/RosCameraSnapshot.h"
 #include "Container/media/RtspCameraDecoder.h"
+#include "Container/media/VideoHardwareTelemetry.h"
 #include "Container/utility/Platform.h"
 
 #include <nlohmann/json.hpp>
@@ -244,6 +245,7 @@ class Worker {
           if (!decoded) break;
           LiveCameraFrame frame{.width = decoded->width, .height = decoded->height, .pts = decoded->pts,
               .received = decoded->received, .receivedWall = decoded->receivedWall, .receiveIsPacket = decoded->receiveIsPacket};
+          frame.decodeHardware = std::move(decoded->hardware);
           if (decoded->timeBase.numerator > 0 && decoded->timeBase.denominator > 0) frame.timeBase = decoded->timeBase;
           if (decoded->acquired) frame.acquisition = CameraAcquisitionTime{CameraAcquisitionTime::Clock::Unix,
               std::chrono::duration_cast<std::chrono::nanoseconds>(decoded->acquired->time_since_epoch()).count()};
@@ -426,6 +428,7 @@ Json cameraFeedTelemetry(const CameraFeedSnapshot& snapshot) {
       {"width", 0}, {"height", 0}, {"pts", nullptr}, {"timeBase", nullptr},
       {"hostReceiveUnixNs", nullptr}, {"acquisition", nullptr}};
   if (const auto& frame = snapshot.frame) {
+    if (frame->decodeHardware) result["decodeHardware"] = videoHardwareTelemetry(*frame->decodeHardware);
     result["width"] = frame->width;
     result["height"] = frame->height;
     result["hostReceiveUnixNs"] = std::chrono::duration_cast<std::chrono::nanoseconds>(frame->receivedWall.time_since_epoch()).count();

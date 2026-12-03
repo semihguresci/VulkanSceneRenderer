@@ -42,6 +42,7 @@ struct LiveCameraFrame {
   std::chrono::system_clock::time_point receivedWall;
   bool receiveIsPacket{};
   std::string opticalFrame, calibrationId;
+  std::optional<VideoHardwareInfo> decodeHardware;
 };
 
 struct CameraFeedSnapshot {

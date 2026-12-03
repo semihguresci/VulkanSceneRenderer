@@ -1,0 +1,255 @@
+#pragma once
+
+#include "VideoHardwareFfmpeg.h"
+
+#include <atomic>
+#include <cerrno>
+#include <new>
+#include <stdexcept>
+#include <utility>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/pixdesc.h>
+#include <libswscale/swscale.h>
+}
+
+namespace container::video::detail {
+
+class HardwareDecodeFailure : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+// Each codec owns its own device, decode pool and budget. Host frames do not
+// retain device surfaces after transfer. Keep this object alive until all
+// codec and frame references have been released.
+class HardwareDecode {
+ public:
+  static constexpr uint32_t kSurfaceLimit = 32;
+
+  void configure(AVCodecContext& context, const AVCodec& codec, const VideoHardwareOptions& options) {
+    options_ = options;
+    for (const auto backend : hardwareCandidates(options_)) {
+      if (backend == VideoHardwareBackend::Software) continue;
+      if (backend == VideoHardwareBackend::Vulkan && codec.id != AV_CODEC_ID_H264) {
+        recordFailure("Vulkan decode supports progressive 8-bit 4:2:0 H.264.");
+        continue;
+      }
+      const auto type = backend == VideoHardwareBackend::Vulkan ? AV_HWDEVICE_TYPE_VULKAN : AV_HWDEVICE_TYPE_CUDA;
+      const auto* config = framesConfig(codec, type);
+      if (!config) {
+        recordFailure(std::string(videoHardwareBackendName(backend)) + " does not support this decoder.");
+        continue;
+      }
+      candidates_.push_back({backend, config->pix_fmt});
+    }
+    if (!selectNext(context, true)) {
+      info_.reason = options.configurationError.empty() ? std::move(attemptFailures_) : options.configurationError;
+      return;
+    }
+    inUse_ = std::make_shared<std::atomic_uint32_t>(0);
+    context.opaque = this;
+    context.get_format = chooseFormat;
+    context.get_buffer2 = getBuffer;
+    // The formats below use codec-owned references and async device work.
+    // Disable FFmpeg frame threading so a single fixed budget covers them.
+    context.thread_count = 1;
+    context.thread_type = 0;
+  }
+
+  void useSoftware(std::string reason) {
+    backend_ = VideoHardwareBackend::Software;
+    device_ = {};
+    info_ = {VideoHardwareBackend::Software, {}, std::move(reason), 0};
+    callbackFailure_ = nullptr;
+    attemptFailures_.clear();
+    setupFailed_ = false;
+  }
+
+  const VideoHardwareInfo& info() const noexcept { return info_; }
+  bool enabled() const noexcept { return backend_ != VideoHardwareBackend::Software; }
+  AVPixelFormat sourceFormat() const noexcept { return sourceFormat_; }
+
+  void check(int result, const char* operation) const {
+    if (backend_ == VideoHardwareBackend::Software) return;
+    if (callbackFailure_) throw HardwareDecodeFailure(callbackFailure_);
+    if (setupFailed_) throw HardwareDecodeFailure(attemptFailures_);
+    if (result < 0 && result != AVERROR(EAGAIN) && result != AVERROR_EOF)
+      throw HardwareDecodeFailure(operation);
+  }
+
+  // Transfer only a successfully decoded hardware frame. Keep the stream's
+  // original timestamps, color metadata, packet correlation and side data.
+  void receive(AVFrame& frame) {
+    if (backend_ == VideoHardwareBackend::Software) return;
+    check(0, "");
+    if (!frame.hw_frames_ctx || frame.format != format_)
+      throw HardwareDecodeFailure("The decoder did not return the selected hardware frame format.");
+    if ((frame.flags & AV_FRAME_FLAG_CORRUPT) || frame.decode_error_flags)
+      throw HardwareDecodeFailure("The hardware decoder returned a corrupt frame.");
+    const auto release = [](AVFrame* value) { av_frame_free(&value); };
+    std::unique_ptr<AVFrame, decltype(release)> host(av_frame_alloc(), release);
+    if (!host || av_hwframe_transfer_data(host.get(), &frame, 0) < 0 ||
+        av_frame_copy_props(host.get(), &frame) < 0)
+      throw HardwareDecodeFailure("Could not transfer the hardware-decoded frame for display.");
+    if (!sws_isSupportedInput(static_cast<AVPixelFormat>(host->format)))
+      throw HardwareDecodeFailure("The transferred hardware frame has no supported RGBA conversion.");
+    av_frame_unref(&frame);
+    av_frame_move_ref(&frame, host.get());
+    if (info_.backend != backend_)
+      info_ = {backend_, device_.name, attemptFailures_, kSurfaceLimit};
+  }
+
+ private:
+  struct SurfaceReference {
+    std::shared_ptr<std::atomic_uint32_t> inUse;
+    AvBufferRefPtr buffer;
+  };
+
+  struct Candidate {
+    VideoHardwareBackend backend;
+    AVPixelFormat format;
+  };
+
+  static const AVCodecHWConfig* framesConfig(const AVCodec& codec, AVHWDeviceType type) {
+    for (int index = 0; const auto* config = avcodec_get_hw_config(&codec, index); ++index)
+      if (config->device_type == type && (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX))
+        return config;
+    return nullptr;
+  }
+
+  void recordFailure(std::string_view reason) {
+    if (reason.empty()) return;
+    if (!attemptFailures_.empty()) attemptFailures_ += ' ';
+    attemptFailures_ += reason;
+  }
+
+  static HardwareVideoProfile profile(const AVCodecContext& context, AVPixelFormat source) {
+    return {.codec = context.codec_id, .profile = context.profile, .pixelFormat = source,
+            .width = static_cast<uint32_t>(context.coded_width > 0 ? context.coded_width : context.width),
+            .height = static_cast<uint32_t>(context.coded_height > 0 ? context.coded_height : context.height),
+            .interlaced = context.field_order != AV_FIELD_UNKNOWN && context.field_order != AV_FIELD_PROGRESSIVE};
+  }
+
+  bool selectNext(const AVCodecContext& context, bool preflight) {
+    while (nextCandidate_ < candidates_.size()) {
+      const auto candidate = candidates_[nextCandidate_++];
+      auto device = openHardwareDevice(candidate.backend, options_);
+      if (!device.reference) {
+        recordFailure(device.reason);
+        continue;
+      }
+      if (preflight && candidate.backend == VideoHardwareBackend::Vulkan &&
+          context.profile >= 0 && context.pix_fmt != AV_PIX_FMT_NONE &&
+          context.width > 0 && context.height > 0) {
+        const auto failure = checkHardwareVideoProfile(device, VideoHardwareDirection::Decode, profile(context, context.pix_fmt));
+        if (!failure.empty()) {
+          recordFailure(failure);
+          continue;
+        }
+      }
+      backend_ = candidate.backend;
+      format_ = candidate.format;
+      device_ = std::move(device);
+      return true;
+    }
+    return false;
+  }
+
+  bool setupFrames(AVCodecContext& context, const AVPixelFormat* choices) {
+    while (*choices != AV_PIX_FMT_NONE && *choices != format_) ++choices;
+    if (*choices == AV_PIX_FMT_NONE) {
+      recordFailure(std::string(videoHardwareBackendName(backend_)) + " does not support this stream profile or pixel format.");
+      return false;
+    }
+    if (backend_ == VideoHardwareBackend::Vulkan) {
+      const auto failure = checkHardwareVideoProfile(device_, VideoHardwareDirection::Decode, profile(context, context.sw_pix_fmt));
+      if (!failure.empty()) {
+        recordFailure(failure);
+        return false;
+      }
+    }
+    AVBufferRef* reference = nullptr;
+    if (avcodec_get_hw_frames_parameters(&context, device_.reference.get(), format_, &reference) < 0) {
+      recordFailure("The device cannot allocate decode surfaces for this stream profile.");
+      return false;
+    }
+    AvBufferRefPtr frames(reference);
+    const auto* data = reinterpret_cast<const AVHWFramesContext*>(frames->data);
+    if (data->initial_pool_size > static_cast<int>(kSurfaceLimit) || av_hwframe_ctx_init(frames.get()) < 0) {
+      recordFailure("Could not initialize the bounded hardware decode surface pool.");
+      return false;
+    }
+    sourceFormat_ = context.sw_pix_fmt;
+    context.hw_frames_ctx = frames.release();
+    return true;
+  }
+
+  static AVPixelFormat chooseFormat(AVCodecContext* context, const AVPixelFormat* choices) noexcept {
+    auto& state = *static_cast<HardwareDecode*>(context->opaque);
+    try {
+      do {
+        if (state.setupFrames(*context, choices)) return state.format_;
+        // FFmpeg repeats get_format without a format rejected by its codec
+        // initialization. Before any frame is delivered, try the next backend
+        // on this same access unit via its own HW_FRAMES_CTX.
+      } while (state.info_.backend == VideoHardwareBackend::Software && state.selectNext(*context, false));
+      state.setupFailed_ = true;
+    } catch (...) {
+      state.callbackFailure_ = "Could not configure the hardware decode profile.";
+    }
+    return AV_PIX_FMT_NONE;
+  }
+
+  static int getBuffer(AVCodecContext* context, AVFrame* frame, int flags) noexcept {
+    auto& state = *static_cast<HardwareDecode*>(context->opaque);
+    if (!context->hw_frames_ctx) return avcodec_default_get_buffer2(context, frame, flags);
+    if (state.inUse_->fetch_add(1, std::memory_order_relaxed) >= kSurfaceLimit) {
+      state.inUse_->fetch_sub(1, std::memory_order_relaxed);
+      state.callbackFailure_ = "The hardware decode surface limit was reached.";
+      return AVERROR(ENOMEM);
+    }
+    const int allocated = avcodec_default_get_buffer2(context, frame, flags);
+    if (allocated < 0 || !frame->buf[0]) {
+      state.inUse_->fetch_sub(1, std::memory_order_relaxed);
+      return allocated < 0 ? allocated : AVERROR(EINVAL);
+    }
+    auto* hold = new (std::nothrow) SurfaceReference{state.inUse_, {}};
+    if (hold) {
+      // Bound the outstanding device surfaces even when FFmpeg's backend
+      // uses a growable pool. Returned AVFrame clones share this reference.
+      auto* original = frame->buf[0];
+      auto* bounded = av_buffer_create(original->data, original->size, freeSurface, hold, 0);
+      if (bounded) {
+        hold->buffer.reset(original);
+        frame->buf[0] = bounded;
+        return 0;
+      }
+      delete hold;
+    }
+    state.inUse_->fetch_sub(1, std::memory_order_relaxed);
+    av_frame_unref(frame);
+    return AVERROR(ENOMEM);
+  }
+
+  static void freeSurface(void* opaque, uint8_t*) noexcept {
+    std::unique_ptr<SurfaceReference> hold(static_cast<SurfaceReference*>(opaque));
+    hold->buffer.reset();
+    hold->inUse->fetch_sub(1, std::memory_order_relaxed);
+  }
+
+  HardwareDevice device_;
+  VideoHardwareOptions options_;
+  VideoHardwareInfo info_;
+  std::vector<Candidate> candidates_;
+  size_t nextCandidate_{};
+  VideoHardwareBackend backend_{VideoHardwareBackend::Software};
+  AVPixelFormat format_{AV_PIX_FMT_NONE}, sourceFormat_{AV_PIX_FMT_NONE};
+  std::shared_ptr<std::atomic_uint32_t> inUse_;
+  const char* callbackFailure_{};
+  std::string attemptFailures_;
+  bool setupFailed_{};
+};
+
+} // namespace container::video::detail

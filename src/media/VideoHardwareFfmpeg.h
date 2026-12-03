@@ -1,0 +1,43 @@
+#pragma once
+
+#include "Container/media/VideoHardware.h"
+
+#include <memory>
+#include <vector>
+
+extern "C" {
+#include <libavcodec/codec_id.h>
+#include <libavutil/hwcontext.h>
+}
+
+namespace container::video {
+
+struct AvBufferDeleter {
+  void operator()(AVBufferRef* reference) const noexcept { av_buffer_unref(&reference); }
+};
+using AvBufferRefPtr = std::unique_ptr<AVBufferRef, AvBufferDeleter>;
+
+struct HardwareDevice {
+  AvBufferRefPtr reference;
+  std::string name;
+  std::string reason;
+};
+
+[[nodiscard]] std::vector<VideoHardwareBackend> hardwareCandidates(const VideoHardwareOptions& options);
+[[nodiscard]] HardwareDevice openHardwareDevice(VideoHardwareBackend backend, const VideoHardwareOptions& options);
+
+struct HardwareVideoProfile {
+  AVCodecID codec{AV_CODEC_ID_NONE};
+  int profile{}; // FFmpeg profile number, -99 for unknown.
+  AVPixelFormat pixelFormat{AV_PIX_FMT_NONE};
+  uint32_t width{}, height{};
+  bool interlaced{};
+};
+
+// Empty means the Vulkan queue and profile are supported. A codec's own
+// initialization still verifies the actual stream parameters. CUDA codecs
+// query capabilities through libavcodec and do not use Vulkan's profile API.
+[[nodiscard]] std::string checkHardwareVideoProfile(const HardwareDevice& device,
+    VideoHardwareDirection direction, const HardwareVideoProfile& profile);
+
+} // namespace container::video

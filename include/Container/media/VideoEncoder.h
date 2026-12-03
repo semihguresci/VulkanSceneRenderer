@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Container/media/VideoDecoder.h"
+#include "Container/media/VideoHardware.h"
 
 #include <span>
 
@@ -17,6 +18,8 @@ struct VideoEncoderSettings {
   // Advisory H.264 target. Frames are always retained. FFV1 ignores this value.
   uint64_t bitrateBitsPerSecond{4'000'000};
   uint64_t maxOutputBytes{32ull * 1024 * 1024 * 1024};
+  // An absent override uses the configured encoding preference.
+  std::optional<VideoHardwareOptions> hardware;
 };
 
 struct VideoEncoderTimestamp {
@@ -33,6 +36,7 @@ class VideoEncoder {
   VideoEncoder& operator=(const VideoEncoder&) = delete;
 
   [[nodiscard]] TimeBase outputTimeBase() const noexcept;
+  [[nodiscard]] const VideoHardwareInfo& hardware() const noexcept;
   // Pixels are tightly packed top-left display sRGB RGBA8. Alpha is discarded.
   // Timestamps are contiguous, start at zero and use settings.timeBase.
   // Return the exact PTS and duration in the muxer's actual time base.

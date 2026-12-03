@@ -3,6 +3,8 @@
 #include <stdexcept>
 
 #if defined(CONTAINER_HAS_FFMPEG) && CONTAINER_HAS_FFMPEG
+#include "VideoHardwareDecodeFfmpeg.h"
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -249,7 +251,7 @@ int swsMatrix(AVColorSpace space) {
 } // namespace
 
 struct VideoDecoder::Impl {
-  explicit Impl(const std::filesystem::path& path, std::stop_token stop)
+  explicit Impl(const std::filesystem::path& path, std::stop_token stop, const VideoHardwareOptions& options)
       : input(path, stop), io(makeIo(input)) {
     const auto* demuxer = av_find_input_format(input.containerName == "mp4" ? "mov" : "matroska");
     if (!demuxer) throw std::runtime_error("This FFmpeg build does not provide the selected video container.");
@@ -276,16 +278,9 @@ struct VideoDecoder::Impl {
     if (parameters.width || parameters.height) checkDimensions(parameters.width, parameters.height);
     if (parameters.extradata_size > kMaxPacketBytes)
       throw std::runtime_error("The video codec configuration exceeds the size limit.");
-    const auto* decoder = avcodec_find_decoder(parameters.codec_id);
+    decoder = avcodec_find_decoder(parameters.codec_id);
     if (!decoder) throw std::runtime_error("This FFmpeg build cannot decode the selected video codec.");
-    codec.reset(avcodec_alloc_context3(decoder));
-    if (!codec) throw std::runtime_error("Could not allocate the local video codec.");
-    requireResult(avcodec_parameters_to_context(codec.get(), &parameters), "Could not read the video codec parameters");
-    codec->thread_count = 2;
-    codec->max_pixels = kMaxPixels;
-    codec->pkt_timebase = stream->time_base;
-    codec->err_recognition = AV_EF_CAREFUL | AV_EF_EXPLODE;
-    requireResult(avcodec_open2(codec.get(), decoder, nullptr), "Could not open the video codec or profile");
+    openCodec(&options);
 
     if (!packet || !decoded || !lookahead || !candidate)
       throw std::runtime_error("Could not allocate video frame references.");
@@ -300,10 +295,24 @@ struct VideoDecoder::Impl {
     info.width = static_cast<uint32_t>(decoded->width);
     info.height = static_cast<uint32_t>(decoded->height);
     info.rotationDegrees = rotation(*decoded);
-    info.pixelFormat = valueName(av_get_pix_fmt_name(static_cast<AVPixelFormat>(decoded->format)));
+    info.pixelFormat = originalPixelFormat(*decoded);
     info.colorMatrix = valueName(av_color_space_name(matrix(*decoded)));
     info.colorRange = valueName(av_color_range_name(range(*decoded)));
     av_frame_move_ref(lookahead.get(), decoded.get());
+  }
+
+  void openCodec(const VideoHardwareOptions* options) {
+    codec.reset(avcodec_alloc_context3(decoder));
+    if (!codec) throw std::runtime_error("Could not allocate the local video codec.");
+    requireResult(avcodec_parameters_to_context(codec.get(), stream->codecpar), "Could not read the video codec parameters");
+    codec->thread_count = 2;
+    codec->max_pixels = kMaxPixels;
+    codec->pkt_timebase = stream->time_base;
+    codec->err_recognition = AV_EF_CAREFUL | AV_EF_EXPLODE;
+    if (options) hardware.configure(*codec, *decoder, *options);
+    const auto opened = avcodec_open2(codec.get(), decoder, nullptr);
+    requireDecodeResult(opened, "Could not open the video codec or profile");
+    info.hardware = hardware.info();
   }
 
   void requireResult(int result, std::string_view operation) const {
@@ -313,6 +322,12 @@ struct VideoDecoder::Impl {
     std::array<char, AV_ERROR_MAX_STRING_SIZE> message{};
     av_strerror(result, message.data(), message.size());
     throw std::runtime_error(std::string(operation) + ": " + message.data() + ".");
+  }
+
+  void requireDecodeResult(int result, const char* operation) const {
+    checkStop(input.stop);
+    hardware.check(result, operation);
+    requireResult(result, operation);
   }
 
   void begin(std::stop_token stop) {
@@ -338,13 +353,16 @@ struct VideoDecoder::Impl {
     for (;;) {
       checkStop(input.stop);
       const auto received = avcodec_receive_frame(codec.get(), decoded.get());
+      checkStop(input.stop);
+      hardware.check(received, "The hardware decoder could not produce a video frame.");
       if (received >= 0) {
-        checkStop(input.stop);
         if (++framesRead > kMaxDecodedFrames)
           throw std::runtime_error("The video operation exceeded its decoded frame limit.");
+        checkDimensions(decoded->width, decoded->height);
+        hardware.receive(*decoded);
+        if (info.hardware.backend != hardware.info().backend) info.hardware = hardware.info();
         if ((decoded->flags & AV_FRAME_FLAG_CORRUPT) || decoded->decode_error_flags)
           throw std::runtime_error("The video contains a corrupt decoded frame.");
-        checkDimensions(decoded->width, decoded->height);
         const auto pts = timestamp(*decoded, decoded->pts);
         if (previousPts && pts < *previousPts)
           throw std::runtime_error("The decoder returned out-of-order presentation timestamps.");
@@ -369,7 +387,7 @@ struct VideoDecoder::Impl {
       const int read = av_read_frame(format.get(), packet.get());
       if (read == AVERROR_EOF) {
         requireResult(0, "Could not finish the local video");
-        requireResult(avcodec_send_packet(codec.get(), nullptr), "Could not drain the video decoder");
+        requireDecodeResult(avcodec_send_packet(codec.get(), nullptr), "Could not drain the video decoder");
         draining = true;
         return;
       }
@@ -381,7 +399,7 @@ struct VideoDecoder::Impl {
           throw std::runtime_error("The video contains a corrupt packet.");
         const auto sent = avcodec_send_packet(codec.get(), packet.get());
         av_packet_unref(packet.get());
-        requireResult(sent, "Could not feed a video packet to the decoder");
+        requireDecodeResult(sent, "Could not feed a video packet to the decoder");
         return;
       }
       av_packet_unref(packet.get());
@@ -400,6 +418,12 @@ struct VideoDecoder::Impl {
 
   AVColorRange range(const AVFrame& frame) const {
     return frame.color_range == AVCOL_RANGE_UNSPECIFIED ? stream->codecpar->color_range : frame.color_range;
+  }
+
+  std::string originalPixelFormat(const AVFrame& frame) const {
+    const auto source = hardware.info().backend == VideoHardwareBackend::Software
+        ? static_cast<AVPixelFormat>(frame.format) : hardware.sourceFormat();
+    return valueName(av_get_pix_fmt_name(source));
   }
 
   VideoFrame rgba(const AVFrame& frame) {
@@ -432,10 +456,11 @@ struct VideoDecoder::Impl {
         .width = static_cast<uint32_t>(frame.width),
         .height = static_cast<uint32_t>(frame.height),
         .rotationDegrees = rotation(frame),
-        .pixelFormat = valueName(descriptor->name),
+        .pixelFormat = originalPixelFormat(frame),
         .colorMatrix = valueName(av_color_space_name(colorMatrix)),
         .colorRange = valueName(av_color_range_name(colorRange)),
         .rgba = {},
+        .hardware = hardware.info(),
     };
     const int packedStride = frame.width * 4;
     const int stride = (packedStride + 31) & ~31;
@@ -472,29 +497,43 @@ struct VideoDecoder::Impl {
     ended = false;
   }
 
+  std::optional<VideoFrame> readNext(std::stop_token stop);
+  std::optional<VideoFrame> seekFrame(int64_t pts, std::stop_token stop);
+  void resumeSoftware(std::string reason, std::stop_token stop);
+  void present(int64_t pts, bool floor = false) {
+    if (delivered && delivered->pts == pts && !floor) {
+      ++delivered->occurrence;
+    } else {
+      delivered = Position{pts, 1, floor};
+    }
+  }
+
   LocalInput input;
   std::unique_ptr<AVIOContext, FreeIo> io;
   std::unique_ptr<AVFormatContext, FreeFormat> format;
+  detail::HardwareDecode hardware;
   std::unique_ptr<AVCodecContext, FreeCodec> codec;
   std::unique_ptr<AVPacket, FreePacket> packet{av_packet_alloc()};
   FramePtr decoded{av_frame_alloc()}, lookahead{av_frame_alloc()}, candidate{av_frame_alloc()};
   std::unique_ptr<SwsContext, decltype(&sws_freeContext)> scale{nullptr, sws_freeContext};
   AVStream* stream{};
+  const AVCodec* decoder{};
   int streamIndex{-1};
   VideoDescription info;
+  struct Position {
+    int64_t pts{};
+    uint64_t occurrence{};
+    bool floor{};
+  };
+  std::optional<Position> delivered;
   int64_t firstPts{};
   std::optional<int64_t> previousPts;
   int packetsRead{}, framesRead{};
   bool draining{}, ended{};
 };
 
-VideoDecoder::VideoDecoder(const std::filesystem::path& path, std::stop_token stop)
-    : impl_(std::make_unique<Impl>(path, stop)) {}
-
-const VideoDescription& VideoDecoder::description() const noexcept { return impl_->info; }
-
-std::optional<VideoFrame> VideoDecoder::next(std::stop_token stop) {
-  auto& state = *impl_;
+std::optional<VideoFrame> VideoDecoder::Impl::readNext(std::stop_token stop) {
+  auto& state = *this;
   state.begin(stop);
   if (state.lookahead->buf[0]) {
     auto result = state.rgba(*state.lookahead);
@@ -505,8 +544,8 @@ std::optional<VideoFrame> VideoDecoder::next(std::stop_token stop) {
   return state.rgba(*state.decoded);
 }
 
-std::optional<VideoFrame> VideoDecoder::seek(int64_t pts, std::stop_token stop) {
-  auto& state = *impl_;
+std::optional<VideoFrame> VideoDecoder::Impl::seekFrame(int64_t pts, std::stop_token stop) {
+  auto& state = *this;
   state.begin(stop);
   auto seekTo = (std::max)(pts, state.firstPts);
   if (const auto duration = state.info.durationPts;
@@ -540,13 +579,81 @@ std::optional<VideoFrame> VideoDecoder::seek(int64_t pts, std::stop_token stop) 
   return result;
 }
 
+void VideoDecoder::Impl::resumeSoftware(std::string reason, std::stop_token stop) {
+  begin(stop);
+  codec.reset();
+  hardware.useSoftware(std::move(reason));
+  openCodec(nullptr);
+  if (!delivered) {
+    seekKeyframe(firstPts, firstPts);
+    return;
+  }
+  // A floor seek has already consumed all frames with the returned PTS.
+  // For sequential playback restore the exact occurrence of a repeated PTS.
+  if (delivered->floor) {
+    const auto frame = seekFrame(delivered->pts, stop);
+    if (frame && frame->pts == delivered->pts) return;
+  } else {
+    const auto target = delivered->pts;
+    const auto before = seekFrame(target - 1, stop); // AV_NOPTS_VALUE cannot be a delivered PTS.
+    uint64_t occurrences = before && before->pts == target ? 1 : 0;
+    while (occurrences < delivered->occurrence) {
+      if (lookahead->buf[0]) av_frame_move_ref(decoded.get(), lookahead.get());
+      else if (!readFrame()) break;
+      if (timestamp(*decoded, decoded->pts) != target) break;
+      ++occurrences;
+    }
+    if (occurrences == delivered->occurrence) return;
+  }
+  throw std::runtime_error("Software decode could not restore the last presented video frame.");
+}
+
+VideoDecoder::VideoDecoder(const std::filesystem::path& path, std::stop_token stop,
+                           std::optional<VideoHardwareOptions> hardware) {
+  const auto options = hardware ? std::move(*hardware) : configuredVideoHardware(VideoHardwareDirection::Decode);
+  try {
+    impl_ = std::make_unique<Impl>(path, stop, options);
+  } catch (const detail::HardwareDecodeFailure& error) {
+    impl_ = std::make_unique<Impl>(path, stop, VideoHardwareOptions{
+        .backend = VideoHardwareBackend::Software, .device = {}, .configurationError = error.what()});
+  }
+}
+
+const VideoDescription& VideoDecoder::description() const noexcept { return impl_->info; }
+
+std::optional<VideoFrame> VideoDecoder::next(std::stop_token stop) {
+  std::optional<VideoFrame> frame;
+  try {
+    frame = impl_->readNext(stop);
+  } catch (const detail::HardwareDecodeFailure& error) {
+    impl_->resumeSoftware(error.what(), stop);
+    frame = impl_->readNext(stop);
+  }
+  if (frame) impl_->present(frame->pts);
+  return frame;
+}
+
+std::optional<VideoFrame> VideoDecoder::seek(int64_t pts, std::stop_token stop) {
+  std::optional<VideoFrame> frame;
+  try {
+    frame = impl_->seekFrame(pts, stop);
+  } catch (const detail::HardwareDecodeFailure& error) {
+    impl_->delivered.reset();
+    impl_->resumeSoftware(error.what(), stop);
+    frame = impl_->seekFrame(pts, stop);
+  }
+  impl_->delivered.reset();
+  if (frame) impl_->present(frame->pts, frame->pts <= pts);
+  return frame;
+}
+
 bool VideoDecoder::backendAvailable() noexcept { return true; }
 
 #else
 
 struct VideoDecoder::Impl {};
 
-VideoDecoder::VideoDecoder(const std::filesystem::path&, std::stop_token) {
+VideoDecoder::VideoDecoder(const std::filesystem::path&, std::stop_token, std::optional<VideoHardwareOptions>) {
   throw std::runtime_error("Local video decoding is unavailable. Rebuild with the optional FFmpeg backend enabled.");
 }
 

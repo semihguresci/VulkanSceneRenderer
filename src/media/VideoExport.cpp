@@ -1,5 +1,6 @@
 #include "VideoExportSource.h"
 
+#include "Container/media/VideoHardwareTelemetry.h"
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/Platform.h"
 
@@ -304,11 +305,13 @@ VideoExportProgress runVideoExport(const VideoExportJob& request, const std::fun
   }
   const auto sourceStatus = input->status();
   VideoEncoder encoder(stage.movie, job.encoder);
+  result.encodeHardware = encoder.hardware();
   const auto fixedDuration = job.encoder.frameRate ? exactPts(1,
       {job.encoder.frameRate->denominator, job.encoder.frameRate->numerator}, job.encoder.timeBase) : 0;
   Json metadata = {{"version", 1}, {"source", sourceName(job.source)}, {"input", util::pathToUtf8(job.input)},
       {"output", util::pathToUtf8(job.output)}, {"width", job.encoder.width}, {"height", job.encoder.height},
       {"encoding", job.encoder.encoding == VideoEncoding::H264Mp4 ? "h264Mp4" : "ffv1Matroska"},
+      {"encodeHardware", videoHardwareTelemetry(encoder.hardware())},
       {"sourceTimeBase", writeTimeBase(sourceStatus.timeBase)}, {"timeBase", writeTimeBase(encoder.outputTimeBase())},
       {"requestedTimeBase", writeTimeBase(job.encoder.timeBase)}, {"timing", fixedDuration ? "cfr" : "vfr"},
       {"firstSourceTick", frame->tick}, {"orientation", job.flipVertical ? "flipVertical" : "topLeft"},

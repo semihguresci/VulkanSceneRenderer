@@ -2,6 +2,7 @@
 
 #include "Container/app/AppConfig.h"
 #include "Container/media/VideoExport.h"
+#include "Container/media/VideoHardwareTelemetry.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/NativeModelPicker.h"
 #include "Container/utility/Platform.h"
@@ -218,6 +219,8 @@ void RendererFrontend::drawVideoExport() {
     if (!state.formError.empty()) ImGui::TextWrapped("%s", state.formError.c_str());
     if (!status.message.empty()) ImGui::TextWrapped("%s%s", status.failed ? "Export failed. " : "", status.message.c_str());
     if (status.progress.framesWritten) ImGui::Text("Encoded frames  %llu", static_cast<unsigned long long>(status.progress.framesWritten));
+    if (status.progress.encodeHardware)
+      ImGui::TextWrapped("Encode  %s", video::videoHardwareLabel(*status.progress.encodeHardware).c_str());
     if (live && (status.running || status.progress.framesWritten)) {
       ImGui::Text("Queue drops  %llu   Missing source frames  %llu",
                   static_cast<unsigned long long>(status.progress.droppedQueueFrames),

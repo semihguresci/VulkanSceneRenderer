@@ -1,6 +1,6 @@
 find_package(Threads REQUIRED)
 
-add_library(VulkanSceneRenderer_video RtspCameraDecoder.cpp VideoDecoder.cpp VideoEncoder.cpp VideoPlayback.cpp)
+add_library(VulkanSceneRenderer_video RtspCameraDecoder.cpp VideoDecoder.cpp VideoEncoder.cpp VideoHardware.cpp VideoPlayback.cpp)
 target_compile_features(VulkanSceneRenderer_video PUBLIC cxx_std_23)
 target_include_directories(VulkanSceneRenderer_video PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(VulkanSceneRenderer_video PRIVATE Threads::Threads)
@@ -12,6 +12,8 @@ if(WIN32)
 endif()
 
 if(ENABLE_VIDEO_DECODER OR ENABLE_VIDEO_ENCODER)
+    target_compile_definitions(VulkanSceneRenderer_video PRIVATE CONTAINER_HAS_FFMPEG_HARDWARE=1)
+    target_link_libraries(VulkanSceneRenderer_video PRIVATE Vulkan::Headers)
     if(WIN32)
         if(NOT IS_DIRECTORY "${CONTAINER_FFMPEG_ROOT}")
             message(FATAL_ERROR "FFmpeg video support requires CONTAINER_FFMPEG_ROOT to point to a shared FFmpeg SDK")
