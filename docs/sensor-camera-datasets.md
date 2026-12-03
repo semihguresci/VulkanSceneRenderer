@@ -459,6 +459,15 @@ directory. The reviewer checks that the export matches the frame dimensions,
 class mapping and visible instance pixels. An empty recorded frame can be
 reviewed with its corresponding empty export. [Export sensor annotations](sensor-annotation-export.md)
 
+Run the Windows replay from a Visual Studio developer shell with a Ninja
+Release build and the Vulkan validation layer. It uses a labelled assembly,
+an occluder, and an empty view to verify recovery and the review controls.
+
+```powershell
+python tests/validation/dataset_capture_jobs_windows_runtime_regression.py `
+    --build-dir out/build/windows-release --output-dir out/capture-jobs-review
+```
+
 ## Capture a rectified stereo pair
 
 Add a `stereo` object to a version-1 camera spec and use the same
