@@ -12819,7 +12819,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
                    container::ui::BimElevationTechnicalStyle::HiddenLine));
   const float rasterLodError = rasterTechnique && !referencePathActive() && !exactGeometry && !cameraPlacementViewActive()
       ? svc_.config.geometryLodErrorPixels : 0.0f;
-  const float bimLodError = rasterTechnique && !referencePathActive() && !exactGeometry && hasVisibleIfcTerrain()
+  const float bimLodError = rasterTechnique && !referencePathActive() && !exactGeometry && !placementImage && hasVisibleIfcTerrain()
       ? (rasterLodError > 0.0f ? rasterLodError : 1.5f) : rasterLodError;
   geometry::GeometryLodView lodView{};
   const auto* renderCamera = renderCameraOverride();
@@ -12835,7 +12835,10 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
   }
   applyPrimaryGeometryLods(p, lodView, rasterLodError);
   if (subs_.bimManager && subs_.bimManager->hasScene()) {
-    const BimDrawFilter bimFilter = currentBimDrawFilter();
+    const bool placementDepthFrame = cameraPlacementPreview_.requested &&
+        cameraPlacementPreview_.modelOnlyFilter && !screenshot_.pending;
+    const BimDrawFilter bimFilter = placementDepthFrame
+        ? *cameraPlacementPreview_.modelOnlyFilter : currentBimDrawFilter();
     BimMeshletResidencySettings residencySettings{};
     residencySettings.drawBudgetEnabled = bimFilter.drawBudgetEnabled;
     residencySettings.drawBudgetMaxObjects = bimFilter.drawBudgetMaxObjects;
@@ -12868,7 +12871,7 @@ RendererFrontend::buildFrameRecordParams(uint32_t imageIndex) {
     if (!sensorFrame)
       p.bim.serviceRoutes = subs_.bimManager->serviceRouteDraws(
           visibleBimServiceRouteSettings(), bimFilter);
-    if (sensorFrame) {
+    if (sensorFrame || placementDepthFrame) {
       bimLayers.pointCloudVisible = false;
       bimLayers.curvesVisible = false;
     }

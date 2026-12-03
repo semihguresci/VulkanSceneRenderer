@@ -1,5 +1,7 @@
 #include "Container/utility/GuiManager.h"
 
+#include "Container/robotics/CameraPlacement.h"
+
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <imgui_stdlib.h>
@@ -59,6 +61,27 @@ bool MatchesTarget(const CameraPlacementUiTarget &target, std::string_view query
   }).begin() != name.end() || std::to_string(target.instanceId).find(query) != std::string::npos;
 }
 
+std::optional<std::string> DrawTerrainLayerSelector(const char *label, const char *placeholder,
+    const CameraPlacementUiState &state, const std::string &activeKey, bool surface) {
+  const auto current = std::ranges::find(state.terrainLayers, activeKey, &CameraPlacementUiTerrainLayer::key);
+  const char *preview = current != state.terrainLayers.end() ? current->name.c_str() : placeholder;
+  std::optional<std::string> next;
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  if (!ImGui::BeginCombo(label, preview)) return next;
+  if (surface && ImGui::Selectable("None", activeKey.empty()) && !activeKey.empty())
+    next.emplace();
+  for (const auto &layer : state.terrainLayers) {
+    if (layer.surface != surface) continue;
+    ImGui::PushID(layer.key.c_str());
+    const bool selected = layer.key == activeKey;
+    if (ImGui::Selectable(layer.name.c_str(), selected) && !selected) next = layer.key;
+    if (selected) ImGui::SetItemDefaultFocus();
+    ImGui::PopID();
+  }
+  ImGui::EndCombo();
+  return next;
+}
+
 void DrawTargetResults(const CameraPlacementUiState &state, const CameraPlacementUiTarget &target,
                        bool first) {
   ImGui::PushID(static_cast<int>(target.instanceId));
@@ -69,7 +92,7 @@ void DrawTargetResults(const CameraPlacementUiState &state, const CameraPlacemen
         ImGuiTableFlags_BordersInnerH;
     if (ImGui::BeginTable("##PlacementComparison", 3, flags)) {
       ImGui::TableSetupColumn("Camera", ImGuiTableColumnFlags_WidthStretch, 1.14f);
-      ImGui::TableSetupColumn("Pixels", ImGuiTableColumnFlags_WidthFixed);
+      ImGui::TableSetupColumn("Visible px", ImGuiTableColumnFlags_WidthFixed);
       ImGui::TableSetupColumn("Visibility", ImGuiTableColumnFlags_WidthStretch, 1.0f);
       ImGui::TableHeadersRow();
       for (const auto &candidate : state.candidates) {
@@ -178,20 +201,22 @@ std::optional<CameraPlacementUiAction> GuiManager::drawCameraPlacementWindow(
     submit({.kind = Kind::RemoveCamera, .candidateIndex = *state.activeCandidate});
   ImGui::EndDisabled();
 
-  ImGui::SetNextItemWidth(-FLT_MIN);
-  ImGui::BeginDisabled(state.authoredCameras.empty());
-  if (ImGui::BeginCombo("##PlacementAuthoredCamera", "Add authored camera…")) {
-    for (const auto &camera : state.authoredCameras) {
-      ImGui::PushID(static_cast<int>(camera.sourceNode));
-      if (ImGui::Selectable(camera.name.c_str()))
-        submit({.kind = Kind::AddAuthoredCamera, .sourceNode = camera.sourceNode});
-      ImGui::PopID();
+  if (!state.outdoor) {
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::BeginDisabled(state.authoredCameras.empty());
+    if (ImGui::BeginCombo("##PlacementAuthoredCamera", "Add authored camera…")) {
+      for (const auto &camera : state.authoredCameras) {
+        ImGui::PushID(static_cast<int>(camera.sourceNode));
+        if (ImGui::Selectable(camera.name.c_str()))
+          submit({.kind = Kind::AddAuthoredCamera, .sourceNode = camera.sourceNode});
+        ImGui::PopID();
+      }
+      ImGui::EndCombo();
     }
-    ImGui::EndCombo();
+    if (state.authoredCameras.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip("Load a glTF scene with an authored perspective camera.");
+    ImGui::EndDisabled();
   }
-  if (state.authoredCameras.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip("Load a glTF scene with an authored perspective camera.");
-  ImGui::EndDisabled();
 
   if (active && ImGui::CollapsingHeader("Calibration")) {
     auto &draft = cameraPlacementCalibration_;
@@ -217,9 +242,43 @@ std::optional<CameraPlacementUiAction> GuiManager::drawCameraPlacementWindow(
     ImGui::EndDisabled();
   }
 
+  if (state.outdoor) {
+    ImGui::SeparatorText("Terrain scenarios");
+    ImGui::TextUnformatted("Ground DTM");
+    if (auto key = DrawTerrainLayerSelector("##PlacementGround", "Select ground", state, state.groundKey, false))
+      submit({.kind = Kind::SelectGround, .path = std::move(*key)});
+    if (std::ranges::find(state.terrainLayers, false, &CameraPlacementUiTerrainLayer::surface) == state.terrainLayers.end())
+      ImGui::TextWrapped("Register a ground elevation raster in IFC Sources.");
+
+    ImGui::TextUnformatted("Surface model");
+    if (auto key = DrawTerrainLayerSelector("##PlacementSurface", "None", state, state.surfaceKey, true))
+      submit({.kind = Kind::SelectSurface, .path = std::move(*key)});
+    if (!state.surfaceKey.empty()) {
+      auto &draft = cameraPlacementSurfaceDate_;
+      if (!draft || draft->layerKey != state.surfaceKey || draft->sourceDate != state.surfaceDate)
+        draft = CameraPlacementSurfaceDateDraft{state.surfaceKey, state.surfaceDate, state.surfaceDate};
+      ImGui::TextUnformatted("Surface survey date");
+      ImGui::SetNextItemWidth(-FLT_MIN);
+      const bool enter = ImGui::InputTextWithHint("##PlacementSurfaceDate", "YYYY, YYYY-MM or YYYY-MM-DD", &draft->date,
+          ImGuiInputTextFlags_EnterReturnsTrue);
+      const bool dirty = draft->date != state.surfaceDate;
+      ImGui::BeginDisabled(!dirty);
+      const bool apply = ImGui::Button("Apply survey date");
+      ImGui::EndDisabled();
+      if (dirty && (enter || apply))
+        submit({.kind = Kind::SetSurfaceDate, .path = draft->date});
+    }
+    bool includeSurface = state.includeSurface;
+    ImGui::BeginDisabled(state.surfaceKey.empty());
+    if (ImGui::Checkbox("Include surface model", &includeSurface))
+      submit({.kind = Kind::SetIncludeSurface, .enabled = includeSurface});
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("Use the ground DTM alone or include canopy and rooftop elevations from the selected surface model.");
+  }
+
   ImGui::SeparatorText("Targets");
   if (state.targets.empty()) {
-    ImGui::TextWrapped("Open a glTF label file under Files to choose targets.");
+    ImGui::TextWrapped("%s", state.outdoor ? "No IFC targets available." : "Open a glTF label file under Files to choose targets.");
   } else {
     const auto selected = std::ranges::count(state.targets, true, &CameraPlacementUiTarget::selected);
     ImGui::Text("%zu selected", static_cast<std::size_t>(selected));
@@ -258,7 +317,25 @@ std::optional<CameraPlacementUiAction> GuiManager::drawCameraPlacementWindow(
   if (ImGui::Button("Evaluate visibility"))
     submit({.kind = Kind::Evaluate});
   ImGui::EndDisabled();
+  if (state.outdoor) {
+    ImGui::SeparatorText("Camera layout");
+    const auto maximum = static_cast<int>(robotics::kCameraPlacementMaxCandidates);
+    auto budget = static_cast<int>(std::clamp(state.cameraBudget, std::size_t{1}, robotics::kCameraPlacementMaxCandidates));
+    ImGui::TextUnformatted("Camera budget");
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::SliderInt("##PlacementCameraBudget", &budget, 1, maximum, "%d", ImGuiSliderFlags_AlwaysClamp))
+      submit({.kind = Kind::SetCameraBudget, .cameraBudget = static_cast<std::size_t>(budget)});
+    ImGui::BeginDisabled(!state.canOptimize);
+    if (ImGui::Button("Optimize layout")) submit({.kind = Kind::Optimize});
+    if (!state.canOptimize && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip("Evaluate coverage before choosing a camera layout.");
+    ImGui::EndDisabled();
+  }
   ImGui::EndDisabled();
+  if (state.outdoor) {
+    for (const auto &row : state.layoutRows)
+      ImGui::TextWrapped("%s", row.c_str());
+  }
   if (state.busy && state.status.empty())
     ImGui::TextDisabled("Evaluating visibility…");
   if (!state.candidates.empty()) {
@@ -278,11 +355,13 @@ std::optional<CameraPlacementUiAction> GuiManager::drawCameraPlacementWindow(
       ImGui::InputTextWithHint(id, "Local file path", &path);
     };
     ImGui::BeginDisabled(state.busy);
-    pathField("glTF labels", "##PlacementLabelsPath", cameraPlacementLabelsPath_);
-    ImGui::BeginDisabled(cameraPlacementLabelsPath_.empty());
-    if (ImGui::Button("Open labels"))
-      submit({.kind = Kind::LoadLabels, .path = cameraPlacementLabelsPath_});
-    ImGui::EndDisabled();
+    if (!state.outdoor) {
+      pathField("glTF labels", "##PlacementLabelsPath", cameraPlacementLabelsPath_);
+      ImGui::BeginDisabled(cameraPlacementLabelsPath_.empty());
+      if (ImGui::Button("Open labels"))
+        submit({.kind = Kind::LoadLabels, .path = cameraPlacementLabelsPath_});
+      ImGui::EndDisabled();
+    }
     pathField("Camera placement recipe", "##PlacementRecipePath", cameraPlacementRecipePath_);
     ImGui::BeginDisabled(cameraPlacementRecipePath_.empty());
     if (ImGui::Button("Open recipe")) {

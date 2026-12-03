@@ -154,6 +154,7 @@ struct BimCoordinateReadout;
 enum class BimDrawingExportMode;
 enum class BimDisciplinePreset : uint32_t;
 struct BimDrawFilter;
+struct IfcCameraCoverageLayer;
 struct BimPickHit;
 struct BimCoordinationOverlayClashPair;
 struct BimSunHoursOverlay;
@@ -1184,6 +1185,8 @@ private:
     uint64_t generation{}, graphIdentity{};
     CameraPlacementReadback requested;
     std::optional<CameraPlacementReadbackFlight> inFlight;
+    bool outdoor{};
+    std::shared_ptr<const BimDrawFilter> modelOnlyFilter;
   } cameraPlacementPreview_{};
   [[nodiscard]] const container::geometry::gltf::AnimatedCameraState* renderCameraOverride() const noexcept;
   std::unique_ptr<ComfyUiFrontendState> comfyUi_;
@@ -1415,6 +1418,9 @@ private:
   void refreshIfcSiteMapDrapeViews();
   void locateIfcSiteMapFromViewport(glm::dvec3 project, uint32_t objectIndex);
   [[nodiscard]] std::string_view ifcFederationWorkspaceKey() const noexcept;
+  [[nodiscard]] std::filesystem::path savedIfcWorkspacePath() const;
+  [[nodiscard]] std::vector<IfcCameraCoverageLayer> ifcCameraCoverageLayers() const;
+  [[nodiscard]] std::filesystem::path ifcCameraCoverageWorkspacePath() const;
   [[nodiscard]] bool ifcFederationOwnsBimSlot() const noexcept;
   bool readIfcFederationSitePoint(uint32_t objectIndex, glm::dvec3 projectPoint,
                                  BimCoordinateReadout& readout) const;
@@ -1516,12 +1522,14 @@ private:
   void prepareGltfSensorScene();
   [[nodiscard]] const container::geometry::GltfSourceInventory& cameraGltfSource() const;
   [[nodiscard]] std::vector<std::optional<robotics::GltfSensorLabelIdentity>> cameraGltfObjectIdentities() const;
-  void setCameraPlacementView(const robotics::SensorCameraSettings&, const robotics::SensorCameraFrame&);
+  void setCameraPlacementView(const robotics::SensorCameraSettings&, const robotics::SensorCameraFrame&,
+                              bool outdoor = false);
   void clearCameraPlacementView();
   [[nodiscard]] bool cameraPlacementViewActive() const noexcept { return cameraPlacementPreview_.camera.has_value(); }
   void requestCameraPlacementReadback(const robotics::SensorCameraSettings&, const robotics::SensorCameraFrame&,
-                                      CameraPlacementReadback callback);
-  void validateCameraPlacementView(VkExtent2D extent) const;
+                                      CameraPlacementReadback callback, const BimDrawFilter* outdoorFilter);
+  [[nodiscard]] BimDrawFilter cameraPlacementBimFilter() const;
+  void validateCameraPlacementView(VkExtent2D extent, bool outdoor) const;
   void updateCameraPlacementView();
   void failCameraPlacementView(std::string_view error);
   [[nodiscard]] std::optional<CameraPlacementFrameStamp> prepareCameraPlacementReadback(

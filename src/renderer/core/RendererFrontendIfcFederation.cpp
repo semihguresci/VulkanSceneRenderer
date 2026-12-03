@@ -1,4 +1,5 @@
 #include "Container/renderer/core/RendererFrontend.h"
+#include "Container/renderer/core/IfcCameraCoverage.h"
 
 #include "Container/app/AppConfig.h"
 #include "Container/geometry/IfcFederation.h"
@@ -1773,9 +1774,15 @@ bool RendererFrontend::ifcFederationOwnsBimSlot() const noexcept {
 std::filesystem::path RendererFrontend::photoRegistrationModelPath() const {
   if (ifcFederationWorkspaceKey().empty())
     return subs_.bimManager ? subs_.bimManager->loadedSourcePath() : fs::path{};
+  return savedIfcWorkspacePath();
+}
+
+std::filesystem::path RendererFrontend::savedIfcWorkspacePath() const {
+  if (ifcFederationWorkspaceKey().empty())
+    throw std::runtime_error("Open a saved IFC workspace first.");
   const auto& active = ifcFederation_->active;
   if (active.path.empty() || ifcFederation_->pending.valid())
-    throw std::runtime_error("Save the current IFC workspace before pairing photograph landmarks.");
+    throw std::runtime_error("Save the current IFC workspace before continuing.");
   const auto saved = util::LoadIfcFederationWorkspace(active.path);
   const auto frame = [](const auto& site) -> std::optional<util::SiteFrame> {
     return site ? std::optional(site->frame) : std::nullopt;
@@ -1790,6 +1797,35 @@ std::filesystem::path RendererFrontend::photoRegistrationModelPath() const {
       throw std::runtime_error("A visible IFC source is unavailable or has changed. Reopen its verified revision.");
   }
   return active.path;
+}
+
+std::vector<IfcCameraCoverageLayer> RendererFrontend::ifcCameraCoverageLayers() const {
+  std::vector<IfcCameraCoverageLayer> layers;
+  if (!ifcFederation_ || !ifcFederation_->active.workspace.site) return layers;
+  const auto& document = ifcFederation_->active;
+  const auto& site = *document.workspace.site;
+  for (size_t index = 0; index < site.layers.size(); ++index) {
+    const auto& layer = site.layers[index];
+    if (layer.terrain && document.terrainRasters[index] && HasQualifiedTerrainHeight(site.frame, layer))
+      layers.push_back({layer, document.terrainRasters[index]});
+  }
+  return layers;
+}
+
+std::filesystem::path RendererFrontend::ifcCameraCoverageWorkspacePath() const {
+  const auto path = savedIfcWorkspacePath();
+  const auto saved = util::LoadIfcFederationWorkspace(path);
+  const auto layers = ifcCameraCoverageLayers();
+  for (const auto& live : layers) {
+    const auto& layer = live.layer;
+    if (!saved.site) throw std::runtime_error("Save the current site terrain before continuing.");
+    const auto match = std::ranges::find(saved.site->layers, layer.key, &util::SiteLayer::key);
+    if (match == saved.site->layers.end() || !match->terrain || match->path != layer.path ||
+        match->fingerprint != layer.fingerprint || match->terrain->window != layer.terrain->window ||
+        match->terrain->role != layer.terrain->role || match->projectFromSource != layer.projectFromSource)
+      throw std::runtime_error("Save the current terrain layers and crops before saving or opening a camera recipe.");
+  }
+  return path;
 }
 
 std::span<const GaussianSplatLayerDraw> RendererFrontend::siteGaussianSplatDraws() const {

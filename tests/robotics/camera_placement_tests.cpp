@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -52,6 +53,16 @@ protected:
     std::filesystem::remove(directory, ignored);
   }
 
+  CameraPlacementRecipe outdoorRecipe() const {
+    return {.candidates = {camera()}, .targetInstanceIds = {8, 2},
+            .outdoor = CameraPlacementOutdoor{
+                .workspacePath = directory / "site" / "district.vsrfederation",
+                .workspaceFingerprint = {std::string(64, 'a'), 818},
+                .ground = {"ground-v1", {std::string(64, 'b'), 112}},
+                .surface = CameraPlacementTerrainLayerRef{"surface-v2", {std::string(64, 'c'), 412}},
+                .surfaceDate = "2024-02-29", .cameraBudget = 2}};
+  }
+
   std::filesystem::path directory;
   std::filesystem::path recipePath;
   std::filesystem::path sensorPath;
@@ -81,6 +92,8 @@ TEST_F(CameraPlacementFile, SavesLabelReferenceExactPosesAndCaptureCalibration) 
 
   std::ifstream input(recipePath, std::ios::binary);
   const auto serialized = Json::parse(input);
+  EXPECT_EQ(serialized.at("version"), 1);
+  EXPECT_FALSE(serialized.contains("outdoor"));
   EXPECT_EQ(serialized.at("labelPath"), "models/assembly labels.json");
 
   writeCameraPlacementSensorSpec(sensorPath, loaded.candidates[1]);
@@ -90,6 +103,94 @@ TEST_F(CameraPlacementFile, SavesLabelReferenceExactPosesAndCaptureCalibration) 
   EXPECT_EQ(playback.settings.width, second.settings.width);
   EXPECT_EQ(playback.settings.height, second.settings.height);
   EXPECT_EQ(sensorCameraProjection(playback.settings), sensorCameraProjection(second.settings));
+}
+
+TEST_F(CameraPlacementFile, SavesAnExactOutdoorScenarioAndKeepsTheDatedDsmInGroundOnlyMode) {
+  auto recipe = outdoorRecipe();
+  recipe.candidates.front().frame.worldFromCamera[3] = {23.5, 65.0, 7.25, 1.0};
+  writeCameraPlacementRecipe(recipePath, recipe);
+  auto loaded = loadCameraPlacementRecipe(recipePath);
+  ASSERT_TRUE(loaded.outdoor.has_value());
+  EXPECT_EQ(loaded.outdoor, recipe.outdoor);
+  EXPECT_FALSE(loaded.outdoor->includeSurface);
+  EXPECT_TRUE(loaded.labelPath.empty());
+  EXPECT_TRUE(loaded.labelSha256.empty());
+  EXPECT_EQ(loaded.targetInstanceIds, (std::vector<uint32_t>{2, 8}));
+  ASSERT_EQ(loaded.candidates.size(), 1u);
+  EXPECT_EQ(loaded.candidates.front().frame.worldFromCamera, recipe.candidates.front().frame.worldFromCamera);
+  EXPECT_EQ(sensorCameraProjection(loaded.candidates.front().settings),
+            sensorCameraProjection(recipe.candidates.front().settings));
+
+  std::ifstream input(recipePath, std::ios::binary);
+  const auto serialized = Json::parse(input);
+  EXPECT_EQ(serialized.at("version"), 2);
+  EXPECT_FALSE(serialized.contains("labelPath"));
+  EXPECT_EQ(serialized.at("outdoor").at("workspace").at("path"), "site/district.vsrfederation");
+  input.close();
+
+  recipe.outdoor->includeSurface = true;
+  writeCameraPlacementRecipe(recipePath, recipe);
+  const auto relocated = directory.parent_path() / (directory.filename().string() + "-relocated");
+  std::filesystem::rename(directory, relocated);
+  directory = relocated;
+  recipePath = directory / recipePath.filename();
+  sensorPath = directory / sensorPath.filename();
+  recipe.outdoor->workspacePath = directory / "site" / "district.vsrfederation";
+  loaded = loadCameraPlacementRecipe(recipePath);
+  EXPECT_EQ(loaded.outdoor, recipe.outdoor);
+}
+
+TEST_F(CameraPlacementFile, RejectsInconsistentOutdoorModesAndUnversionedLayerEvidence) {
+  auto recipe = outdoorRecipe();
+  recipe.outdoor->surfaceDate = "2025-02-29";
+  EXPECT_THROW(writeCameraPlacementRecipe(recipePath, recipe), std::invalid_argument);
+  recipe.outdoor->surfaceDate = "2025";
+  recipe.outdoor->surface->key = recipe.outdoor->ground.key;
+  EXPECT_THROW(writeCameraPlacementRecipe(recipePath, recipe), std::invalid_argument);
+  recipe.outdoor->surface.reset();
+  recipe.outdoor->surfaceDate.clear();
+  recipe.outdoor->includeSurface = true;
+  EXPECT_THROW(writeCameraPlacementRecipe(recipePath, recipe), std::invalid_argument);
+  recipe.outdoor->includeSurface = false;
+  recipe.outdoor->ground.fingerprint.byteSize = 0;
+  EXPECT_THROW(writeCameraPlacementRecipe(recipePath, recipe), std::invalid_argument);
+  recipe.outdoor->ground.fingerprint.byteSize = 12;
+  recipe.outdoor->cameraBudget = 0;
+  EXPECT_THROW(writeCameraPlacementRecipe(recipePath, recipe), std::invalid_argument);
+  recipe.outdoor->cameraBudget = 1;
+  recipe.labelPath = directory / "labels.json";
+  EXPECT_THROW(writeCameraPlacementRecipe(recipePath, recipe), std::invalid_argument);
+  recipe.labelPath.clear();
+
+  writeCameraPlacementRecipe(recipePath, recipe);
+  EXPECT_EQ(loadCameraPlacementRecipe(recipePath).outdoor, recipe.outdoor);
+  std::ifstream input(recipePath, std::ios::binary);
+  auto serialized = Json::parse(input);
+  input.close();
+  serialized["outdoor"]["cameraBudget"] = -1;
+  std::ofstream(recipePath, std::ios::binary | std::ios::trunc) << serialized.dump();
+  EXPECT_THROW((void)loadCameraPlacementRecipe(recipePath), std::invalid_argument);
+}
+
+TEST_F(CameraPlacementFile, KeepsTheReferencedWorkspaceWhenTheOutputAliasesIt) {
+  auto recipe = outdoorRecipe();
+  recipe.outdoor->workspacePath = directory / "original.vsrfederation";
+  std::ofstream(recipe.outdoor->workspacePath, std::ios::binary) << "workspace witness";
+  const auto fingerprint = util::FingerprintFileContent(recipe.outdoor->workspacePath);
+  recipe.outdoor->workspaceFingerprint = fingerprint;
+  EXPECT_THROW(writeCameraPlacementRecipe(recipe.outdoor->workspacePath, recipe), std::invalid_argument);
+  EXPECT_EQ(util::FingerprintFileContent(recipe.outdoor->workspacePath), fingerprint);
+  std::filesystem::remove(recipe.outdoor->workspacePath);
+}
+
+TEST(CameraPlacement, AcceptsKnownSurfaceDatePrecision) {
+  EXPECT_TRUE(isCameraPlacementSurfaceDate("2024"));
+  EXPECT_TRUE(isCameraPlacementSurfaceDate("2024-09"));
+  EXPECT_TRUE(isCameraPlacementSurfaceDate("2000-02-29"));
+  EXPECT_FALSE(isCameraPlacementSurfaceDate("1900-02-29"));
+  EXPECT_FALSE(isCameraPlacementSurfaceDate("2024-04-31"));
+  EXPECT_FALSE(isCameraPlacementSurfaceDate("2024-00"));
+  EXPECT_FALSE(isCameraPlacementSurfaceDate("2024-9"));
 }
 
 TEST_F(CameraPlacementFile, RejectsInvalidIdsAndConflictingStaticPoseFields) {
@@ -179,6 +280,104 @@ TEST(CameraPlacement, UsesClosestTargetTriangleForLayeredPixelEvidence) {
   EXPECT_EQ(result.state, Visibility::Ambiguous);
   EXPECT_GT(result.closerDepthSamples, 0u);
   EXPECT_GT(result.unresolvedSamples, 0u);
+}
+
+TEST(CameraPlacement, OutdoorVisibilityUsesRecordedRaysAndConclusiveTerrainBeforeMissingData) {
+  const auto candidate = camera();
+  const auto& optics = candidate.settings;
+  const auto target = plate(0, 0, 3.0);
+  std::vector<uint32_t> ids(size_t(optics.width) * optics.height);
+  std::vector<float> depths(ids.size());
+  // Populate the measured centre samples of the model-only plate.
+  for (uint32_t row = 0; row < optics.height; ++row) {
+    for (uint32_t col = 0; col < optics.width; ++col) {
+      const auto x = (col + 0.5 - optics.cx) * 3 / optics.fx;
+      const auto y = (optics.cy - row - 0.5) * 3 / optics.fy;
+      if (std::abs(x) < 0.6 && std::abs(y) < 0.5) {
+        const auto i = size_t(row) * optics.width + col;
+        ids[i] = 8;
+        depths[i] = 3.0f;
+      }
+    }
+  }
+  const auto run = [&](const CameraPlacementTerrainQuery& query) {
+    return analyzeOutdoorCameraTargetVisibility(candidate, target, depths, ids, 8, query);
+  };
+  const auto clear = run([](auto from, auto to) {
+    EXPECT_EQ(from, glm::dvec3(0));
+    EXPECT_LT(to.z, -2.999);
+    return CameraPlacementTerrainRay{};
+  });
+  ASSERT_GT(clear.renderedVisiblePixels, 4u);
+  EXPECT_EQ(clear.state, Visibility::Visible);
+  EXPECT_EQ(clear.visiblePixels, clear.renderedVisiblePixels);
+
+  const auto gap = run([](auto, auto) { return CameraPlacementTerrainRay{.missingElevation = true}; });
+  EXPECT_EQ(gap.state, Visibility::Unknown);
+  EXPECT_EQ(gap.visiblePixels, 0u);
+  EXPECT_EQ(gap.missingElevationSamples, gap.projectedSamples);
+  EXPECT_EQ(gap.renderedVisiblePixels, clear.renderedVisiblePixels);
+
+  const auto ridge = run([](auto from, auto to) {
+    return CameraPlacementTerrainRay{.obstruction = CameraCoverageObstruction{
+        CameraCoverageObstructionKind::Ground, (from + to) * 0.5}, .missingElevation = true};
+  });
+  EXPECT_EQ(ridge.state, Visibility::Occluded);
+  ASSERT_TRUE(ridge.obstruction);
+  EXPECT_EQ(ridge.obstruction->kind, CameraCoverageObstructionKind::Ground);
+  EXPECT_EQ(ridge.closerDepthSamples, ridge.projectedSamples);
+  EXPECT_EQ(ridge.unresolvedSamples, 0u);
+
+  const auto coincidentSurface = run([](auto, auto to) {
+    return CameraPlacementTerrainRay{.obstruction = CameraCoverageObstruction{
+        CameraCoverageObstructionKind::Surface, to}};
+  });
+  EXPECT_EQ(coincidentSurface.state, Visibility::Visible);
+  EXPECT_FALSE(coincidentSurface.obstruction);
+}
+
+TEST(CameraPlacement, OutdoorModelDepthCanProveOcclusionWithoutTerrainCoverage) {
+  const auto candidate = camera();
+  const auto target = plate(0, 0, 3.0);
+  const size_t count = size_t(candidate.settings.width) * candidate.settings.height;
+  const std::vector<uint32_t> ids(count, 7);
+  const std::vector<float> depth(count, 2.0f);
+  const auto result = analyzeOutdoorCameraTargetVisibility(candidate, target, depth, ids, 8,
+      [](auto, auto) { return CameraPlacementTerrainRay{.missingElevation = true}; });
+  EXPECT_EQ(result.state, Visibility::Occluded);
+  ASSERT_TRUE(result.obstruction);
+  EXPECT_EQ(result.obstruction->kind, CameraCoverageObstructionKind::Model);
+  EXPECT_DOUBLE_EQ(result.obstruction->worldMetres.z, -2.0);
+  EXPECT_EQ(result.projectedSamples, result.closerDepthSamples);
+  EXPECT_EQ(result.missingElevationSamples, 0u);
+  EXPECT_THROW((void)analyzeOutdoorCameraTargetVisibility(candidate, target, depth, {}, 8,
+      [](auto, auto) { return CameraPlacementTerrainRay{}; }), std::invalid_argument);
+}
+
+TEST(CameraPlacement, LayoutScoresVerifiedCoverageOnceAndBreaksTiesByInputOrder) {
+  const std::array targets{CameraPlacementCoverageTarget{9, 3.0}, CameraPlacementCoverageTarget{12, 2.0},
+                           CameraPlacementCoverageTarget{22, 2.0}, CameraPlacementCoverageTarget{41, 5.0}};
+  const CameraTargetVisibilityResult visible{.state = Visibility::Visible};
+  const CameraTargetVisibilityResult unknown{.state = Visibility::Unknown, .renderedVisiblePixels = 200};
+  const CameraTargetVisibilityResult occluded{.state = Visibility::Occluded};
+  const std::array evidence{
+      visible, visible, unknown, unknown,
+      visible, unknown, visible, unknown,
+      occluded, visible, unknown, unknown};
+  const auto layout = selectCameraPlacementLayout(targets, evidence, 3, 3);
+  ASSERT_EQ(layout.steps.size(), 2u);
+  EXPECT_EQ(layout.steps[0].candidateIndex, 0u);
+  EXPECT_EQ(layout.steps[0].newlyCoveredTargetIds, (std::vector<uint32_t>{9, 12}));
+  EXPECT_DOUBLE_EQ(layout.steps[0].gain, 5.0);
+  EXPECT_EQ(layout.steps[1].candidateIndex, 1u);
+  EXPECT_EQ(layout.steps[1].newlyCoveredTargetIds, (std::vector<uint32_t>{22}));
+  EXPECT_DOUBLE_EQ(layout.steps[1].gain, 2.0);
+  EXPECT_DOUBLE_EQ(layout.coveredWeight, 7.0);
+  EXPECT_EQ(layout.uncoveredTargetIds, (std::vector<uint32_t>{41}));
+  const auto oneCamera = selectCameraPlacementLayout(targets, evidence, 3, 1);
+  EXPECT_DOUBLE_EQ(oneCamera.coveredWeight, 5.0);
+  EXPECT_EQ(oneCamera.uncoveredTargetIds, (std::vector<uint32_t>{22, 41}));
+  EXPECT_THROW((void)selectCameraPlacementLayout(targets, evidence, 3, 4), std::invalid_argument);
 }
 
 } // namespace
