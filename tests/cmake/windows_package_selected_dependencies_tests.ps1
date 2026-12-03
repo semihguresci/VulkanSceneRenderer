@@ -5,6 +5,7 @@ param([Parameter(Mandatory = $true)][string]$TestWorkDirectory)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../../cmake/SelectedDependencyPackage.ps1')
+$embeddedFonts = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../cmake/notices/ImGui-1.93.0-embedded-fonts-MIT.txt'))
 $root = Join-Path ([IO.Path]::GetFullPath($TestWorkDirectory)) ([guid]::NewGuid().ToString('N'))
 $versions = @{
     'fmt' = '12.2.0'; 'spdlog' = '1.17.0'; 'glfw3' = '3.5.1'
@@ -21,6 +22,7 @@ function Test-Index([string]$Name, [scriptblock]$Mutate, [switch]$Accept) {
         $filename = "$_-test.txt"
         $path = Join-Path $notices $filename
         [IO.File]::WriteAllText($path, "synthetic index test: $_")
+        if ($_ -eq 'imgui') { [IO.File]::AppendAllText($path, "`n$embeddedFonts") }
         [ordered]@{ name = $_; version = $versions[$_]; notice = $filename
             sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
     })
@@ -53,6 +55,13 @@ Test-Index 'backslash-path' { param($d, $n) $d.libraries[0].notice = 'nested\not
 Test-Index 'absolute-path' { param($d, $n) $d.libraries[0].notice = 'C:\notice.txt' }
 Test-Index 'missing-notice' { param($d, $n) Remove-Item -LiteralPath (Join-Path $n $d.libraries[0].notice) }
 Test-Index 'changed-notice' { param($d, $n) [IO.File]::WriteAllText((Join-Path $n $d.libraries[0].notice), 'changed') }
+Test-Index 'imgui-stale-no-font-notice' {
+    param($d, $n)
+    $imgui = $d.libraries | Where-Object name -eq 'imgui'
+    $path = Join-Path $n $imgui.notice
+    [IO.File]::WriteAllText($path, 'synthetic notice before the embedded fonts were included')
+    $imgui.sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
 Test-Index 'wrong-hash' { param($d, $n) $d.libraries[0].sha256 = '0' * 64 }
 Test-Index 'malformed-hash' { param($d, $n) $d.libraries[0].sha256 = 'not-a-digest' }
 Test-Index 'missing-index' { param($d, $n) }

@@ -37,6 +37,14 @@ function Read-ContainerSelectedDependencies {
             (Get-FileHash -LiteralPath $noticePath -Algorithm SHA256).Hash.ToLowerInvariant() -cne [string]$library.sha256) {
             throw "The selected dependency notice is missing or changed: $name"
         }
+        if ($name -eq 'imgui') {
+            $embeddedFonts = Join-Path $PSScriptRoot 'notices/ImGui-1.93.0-embedded-fonts-MIT.txt'
+            $expected = ([IO.File]::ReadAllText($embeddedFonts) -replace '\r\n', "`n").TrimEnd()
+            $contents = ([IO.File]::ReadAllText($noticePath) -replace '\r\n', "`n").TrimEnd()
+            if (-not $contents.EndsWith($expected, [StringComparison]::Ordinal)) {
+                throw 'The Dear ImGui notice lacks its embedded font attributions. Reconfigure the build.'
+            }
+        }
         $names[$name] = $true
         $filenames[$filename] = $true
     }

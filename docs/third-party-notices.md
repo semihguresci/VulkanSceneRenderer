@@ -30,6 +30,32 @@ metadata. TinyGLTF 3.1.0 uses its deprecated bundled C++ 2.9-family header;
 TinyEXR 3.4.0 uses its retained C++ v1 interface. These selections do not claim
 that the application has migrated to their new C APIs. MaterialX's notice also
 retains the MIT notice embedded in its compiled PugiXML implementation.
+
+## Editor components and fonts
+
+| Component | Selected source and SPDX identifier | Package notice |
+| --- | --- | --- |
+| Dear ImGui core, GLFW and Vulkan backends, and C++ string helpers | [v1.93.0-docking at `b916186`](https://github.com/ocornut/imgui/tree/b916186e66aa3c02b72c6ca17455516512ed8049), `MIT` | `THIRD_PARTY_LICENSES/imgui-1.93.0-NOTICES.txt` |
+| GLFW windowing and input | [3.5.1 at `d9d6f0f`](https://github.com/glfw/glfw/tree/d9d6f0f1f967807ffade6598ea9a631ebaf37a56), `Zlib` | `THIRD_PARTY_LICENSES/glfw3-3.5.1-NOTICES.txt` |
+| Embedded ProggyClean and minimal ProggyForever | [Font data and upstream attributions in the pinned ImGui source](https://github.com/ocornut/imgui/blob/b916186e66aa3c02b72c6ca17455516512ed8049/imgui_draw.cpp), `MIT` | Font attributions in `THIRD_PARTY_LICENSES/imgui-1.93.0-NOTICES.txt` |
+
+The editor loads Segoe UI from the Windows Fonts directory or DejaVu Sans
+from the Linux system fonts directory when available. The host supplies
+those fonts. The embedded ProggyForever font is the fallback.
+[Segoe UI](https://learn.microsoft.com/en-us/typography/font-list/segoe-ui) ·
+[DejaVu Fonts license](https://github.com/dejavu-fonts/dejavu-fonts/blob/master/LICENSE) ·
+[Dear ImGui font selection](https://github.com/ocornut/imgui/blob/v1.93.0-docking/docs/FONTS.md)
+
+ImGuizmo, ImPlot, Native File Dialog Extended, and Lucide are optional
+design candidates. The current editor uses its own controls and platform
+file pickers. The repository's native tests drive Win32 and X11 directly.
+The separately licensed Dear ImGui Test Engine is outside the build,
+test and package dependencies.
+[UI dependency choices](ui-ux-design-guide.md#2-permissive-library-architecture) ·
+[Dear ImGui Test Engine license](https://github.com/ocornut/imgui_test_engine/blob/main/imgui_test_engine/LICENSE.txt)
+
+## Other graphics, simulation, and asset dependencies
+
 The display pass adapts Filmic, Uncharted 2, the minimal AgX fit, and
 CMCCAT2000 white balance from
 [`nvpro_core2`](https://github.com/nvpro-samples/nvpro_core2/blob/7cfe3ca9dc53ab23aeb8b55787fa676f1ff6c3d0/nvshaders/tonemap_functions.h.slang),
