@@ -136,6 +136,15 @@ def toggle_panel(editor):
     click(editor, PANEL)
 
 
+def enter_text(editor, label, value):
+    click(editor, label)
+    state = editor.keyboard("wait", frames=2)
+    assert state["wantTextInput"] and state["navWindow"] == PANEL, state
+    editor.keys("Ctrl", "A")
+    editor.keyboard("text", text=str(value))
+    editor.keys("Enter")
+
+
 def current(editor, label, predicate):
     def observe():
         state = editor.keyboard("wait", frames=2)
@@ -174,7 +183,7 @@ def check_pixels(editor, state, manifest, frame, label):
 
 
 def open_clip(editor, path):
-    editor.enter(PATH_FIELD, path, PANEL, commit="Enter")
+    enter_text(editor, PATH_FIELD, path)
 
 
 def expect_frame(editor, clip, index, *, requested=None):
@@ -207,7 +216,7 @@ def exercise(editor, fixtures, manifest):
 
     for index, request in ((8, mp4["frames"][8]["pts"] + 1), (2, mp4["frames"][3]["pts"] - 1),
                            (0, -500)):
-        editor.enter(SEEK_FIELD, request, PANEL, commit="Enter")
+        enter_text(editor, SEEK_FIELD, request)
         state, frame = expect_frame(editor, mp4, index, requested=request)
         witnesses.append(check_pixels(editor, state, manifest, frame, f"seek-{request}"))
 
@@ -224,7 +233,7 @@ def exercise(editor, fixtures, manifest):
     open_clip(editor, fixtures / rotated["file"])
     rotation_request = rotated["frames"][5]["pts"]
     expect_frame(editor, rotated, 0)
-    editor.enter(SEEK_FIELD, rotation_request, PANEL, commit="Enter")
+    enter_text(editor, SEEK_FIELD, rotation_request)
     state, frame = expect_frame(editor, rotated, 5, requested=rotation_request)
     witnesses.append(check_pixels(editor, state, manifest, frame, "rotated"))
 
