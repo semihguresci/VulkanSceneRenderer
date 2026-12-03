@@ -229,17 +229,20 @@ std::optional<container::ui::assistant::LightIntensityContext> RendererFrontend:
   const auto* scene = subs_.sceneManager.get();
   if (!lighting || !scene) return std::nullopt;
   const auto selected = lighting->selectedEditableLightId();
+  if (!isValidEditableLightId(selected)) return std::nullopt;
   try {
     requireEditableLinkedLight(*scene, selected);
+    auto snapshot = lighting->lightEditSnapshot(selected);
+    snapshot.light.label = lightMessage(snapshot.light.label);
+    return container::ui::assistant::captureLightIntensityContext(
+        snapshot, {sceneGraph_.revision(), scene->geometryRevision(), scene->materialRevision(),
+                   subs_.bimManager ? subs_.bimManager->geometryRevision() : 0},
+        lighting->lightSelectionRevision());
   } catch (const std::invalid_argument&) {
+    // Scene publication can remove the selected binding before the next
+    // editable-light refresh. An unavailable snapshot invalidates its preview.
     return std::nullopt;
   }
-  auto snapshot = lighting->lightEditSnapshot(selected);
-  snapshot.light.label = lightMessage(snapshot.light.label);
-  return container::ui::assistant::captureLightIntensityContext(
-      snapshot, {sceneGraph_.revision(), scene->geometryRevision(), scene->materialRevision(),
-                 subs_.bimManager ? subs_.bimManager->geometryRevision() : 0},
-      lighting->lightSelectionRevision());
 }
 
 container::ui::assistant::LightIntensityView RendererFrontend::handleAssistantLightEdit(
