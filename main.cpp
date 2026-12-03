@@ -5,6 +5,7 @@
 #include "Container/app/Application.h"
 #include "Container/app/DatasetDiagnostics.h"
 #include "Container/geometry/OpenVdbLoader.h"
+#include "Container/media/VideoExport.h"
 #include "Container/renderer/core/RenderTechnique.h"
 #include "Container/renderer/lighting/DdgiPreset.h"
 #include "Container/renderer/effects/DisplayGradePreset.h"
@@ -19,10 +20,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -41,6 +44,10 @@ namespace {
 using container::app::RendererLightingSetting;
 using container::app::rendererLightingSetting;
 using container::app::parseRendererLightingValue;
+
+static_assert(std::atomic<bool>::is_always_lock_free);
+std::atomic<bool> videoExportInterrupted = false;
+void stopVideoExport(int) { videoExportInterrupted.store(true, std::memory_order_relaxed); }
 
 std::string lowerAscii(std::string_view value) {
   std::string result(value);
@@ -474,6 +481,7 @@ void printCommandLineHelp() {
   --sensor-camera FILE          Capture a calibrated BIM or glTF camera dataset from a JSON spec
   --sensor-headless             Run sensor capture or glTF label export without a window or swapchain
   --dataset-diagnostics FILE    Probe headless dataset capture support and write a new JSON report
+  --export-video FILE           Export a timestamped video from a JSON job without opening the editor
   --a2ui-capabilities           Print the supported A2UI renderer catalogs as JSON
   --a2ui-replay FILE            Open a local A2UI 1.0 JSONL replay in Assistant Surfaces
   --sensor-gltf-labels FILE     Use this required label sidecar for a glTF or GLB sensor capture
@@ -1904,6 +1912,23 @@ static int runApplication(int argc, char** argv) {
       const nlohmann::json capabilities = {
           {"1.0", {{"supportedCatalogIds", {container::ui::a2ui::kCatalogId}}}}};
       std::println("{}", capabilities.dump());
+      return EXIT_SUCCESS;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "--export-video") {
+      if (argc != 3 || !argv[2] || !*argv[2])
+        throw std::invalid_argument("--export-video requires one JSON video export job path");
+      std::signal(SIGINT, stopVideoExport);
+      std::signal(SIGTERM, stopVideoExport);
+#ifdef SIGBREAK
+      std::signal(SIGBREAK, stopVideoExport);
+#endif
+      const auto job = container::video::readVideoExportJob(container::util::pathFromUtf8(argv[2]));
+      const auto result = container::video::runVideoExport(job, [] {
+        return videoExportInterrupted.load(std::memory_order_relaxed);
+      });
+      if (result.stopReason == "cancelled") return 130;
+      std::println("Exported {} frames to {} ({} queue drops, {} missing source frames)", result.framesWritten,
+                   container::util::pathToUtf8(job.output), result.droppedQueueFrames, result.missingSourceFrames);
       return EXIT_SUCCESS;
     }
     auto config = container::app::DefaultAppConfig();

@@ -188,6 +188,9 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererFrontendBimTwin.cpp
     renderer/core/RendererFrontendLiveRobotSensors.cpp
     renderer/core/RendererFrontendVideoReview.cpp
+    renderer/core/RendererFrontendVideoExport.cpp
+    media/VideoExport.cpp
+    media/VideoExportSources.cpp
     renderer/core/RendererFrontendCameraPlacement.cpp
     renderer/core/RendererFrontendDatasetRecipe.cpp
     renderer/core/RendererFrontendDatasetCapture.cpp
@@ -447,7 +450,7 @@ add_subdirectory(robotics)
 add_subdirectory(media)
 target_link_libraries(VulkanSceneRenderer_renderer PRIVATE
     VulkanSceneRenderer_robotics_scene VulkanSceneRenderer_robotics_sensors
-    VulkanSceneRenderer_robotics_twin VulkanSceneRenderer_video)
+    VulkanSceneRenderer_robotics_twin VulkanSceneRenderer_video VulkanSceneRenderer_stb)
 add_subdirectory(utility)
 target_sources(VulkanSceneRenderer_scene PRIVATE renderer/lighting/LightLinkingGltf.cpp)
 add_subdirectory(ecs)

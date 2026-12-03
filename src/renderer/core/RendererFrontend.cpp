@@ -8763,6 +8763,7 @@ void RendererFrontend::shutdown() {
   liveRobotSensors_.reset();
   retireVideoReviewResources();
   videoReview_.reset();
+  videoExport_.reset();
   if (subs_.guiManager) {
     subs_.guiManager->shutdown(svc_.ctx.deviceWrapper->device());
     subs_.guiManager.reset();
@@ -12304,6 +12305,7 @@ void RendererFrontend::presentSceneControls() {
   drawBimTwinReplay(workspace.replay);
   drawLiveRobotSensors(workspace.sensor);
   drawLocalVideoReview();
+  drawVideoExport();
   drawLiveRobotOverlay();
   drawCameraPlacementWorkspace(workspace.center);
 

@@ -1,5 +1,6 @@
 #include "Container/utility/DatasetCaptureReview.h"
 
+#include "Container/media/RecordedVideoSource.h"
 #include "Container/robotics/GltfSensorLabels.h"
 #include "Container/utility/Platform.h"
 
@@ -13,11 +14,13 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <span>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 namespace container::dataset {
 namespace {
@@ -75,13 +78,17 @@ Json readObject(const fs::path& path, uint64_t limit) {
   }
 }
 
-uint32_t natural(const Json& value, uint32_t minimum, uint32_t maximum, const fs::path& path, std::string_view name) {
+uint64_t natural64(const Json& value, uint64_t minimum, uint64_t maximum, const fs::path& path, std::string_view name) {
   if (!value.is_number_integer() || (!value.is_number_unsigned() && value.get<int64_t>() < 0))
     invalid(path, std::string(name) + " must be an unsigned integer");
   const auto number = value.get<uint64_t>();
   if (number < minimum || number > maximum)
     invalid(path, std::string(name) + " is outside the supported range");
-  return static_cast<uint32_t>(number);
+  return number;
+}
+
+uint32_t natural(const Json& value, uint32_t minimum, uint32_t maximum, const fs::path& path, std::string_view name) {
+  return static_cast<uint32_t>(natural64(value, minimum, maximum, path, name));
 }
 
 uint32_t natural(const Json& object, std::string_view name, uint32_t minimum, uint32_t maximum, const fs::path& path) {
@@ -260,6 +267,45 @@ ChannelLayout frameLayout(const Manifest& manifest, const fs::path& path, const 
   return expected;
 }
 
+struct FrameInfo {
+  std::string stem;
+  fs::path metadataPath, imagePath;
+  Json metadata;
+  uint32_t width{}, height{};
+  double nearMeters{}, farMeters{};
+  ChannelLayout channels;
+};
+
+FrameInfo readFrameInfo(const Manifest& manifest, const fs::path& directory, uint32_t index) {
+  require(index < manifest.count, directory, "frame index is outside the completed dataset");
+  FrameInfo frame;
+  const auto digits = std::to_string(index);
+  frame.stem = "frame-" + std::string(8 - digits.size(), '0') + digits;
+  frame.metadataPath = directory / (frame.stem + ".json");
+  frame.imagePath = directory / (frame.stem + ".exr");
+  const auto& path = frame.metadataPath;
+  frame.metadata = readObject(path, metadataBytes);
+  const auto& metadata = frame.metadata;
+  require(metadata.value("schema", Json()) == "container.sensor-camera-frame" &&
+          metadata.value("sourceKind", Json("bim")) == manifest.kind() &&
+          metadata.value("imageOrigin", Json()) == "top-left", path, "frame source or origin differs from the dataset");
+  natural(metadata, "version", manifest.version, manifest.version, path);
+  natural(metadata, "sampleIndex", index, index, path);
+  natural(metadata, "backgroundId", 0, 0, path);
+  const auto intrinsics = metadata.find("intrinsics");
+  require(intrinsics != metadata.end() && intrinsics->is_object(), path, "missing camera intrinsics");
+  frame.width = natural(*intrinsics, "width", 1, maxImageExtent, path);
+  frame.height = natural(*intrinsics, "height", 1, maxImageExtent, path);
+  require(frame.width * frame.height <= maxImagePixels, path, "frame exceeds the recorded camera pixel limit");
+  frame.nearMeters = finiteNumber(*intrinsics, "nearMeters", path);
+  frame.farMeters = finiteNumber(*intrinsics, "farMeters", path);
+  require(frame.nearMeters > 0.0 && frame.nearMeters < frame.farMeters &&
+          frame.farMeters <= std::numeric_limits<float>::max() && float(frame.nearMeters) > 0.f &&
+          float(frame.farMeters) > float(frame.nearMeters), path, "invalid metric depth range");
+  frame.channels = frameLayout(manifest, path, metadata);
+  return frame;
+}
+
 template<typename Word>
 Word littleEndian(const unsigned char* bytes) {
   Word value;
@@ -279,7 +325,7 @@ struct ExrHeader {
 // stream each scanline so even the largest frame needs only one source row.
 class Scanlines {
 public:
-  Scanlines(const fs::path& path, const CaptureReviewFrame& frame, const ChannelLayout& channels) : path_(path) {
+  Scanlines(const fs::path& path, uint32_t width, uint32_t height, const ChannelLayout& channels) : path_(path) {
     requireFile(path_);
     input_.open(path_, std::ios::binary | std::ios::ate);
     require(bool(input_), path_, "could not open camera EXR");
@@ -302,7 +348,7 @@ public:
     const auto& exr = header.value;
     const auto windowMatches = [&](const EXRBox2i& window) {
       return window.min_x == 0 && window.min_y == 0 &&
-          window.max_x == static_cast<int>(frame.width) - 1 && window.max_y == static_cast<int>(frame.height) - 1;
+          window.max_x == static_cast<int>(width) - 1 && window.max_y == static_cast<int>(height) - 1;
     };
     require(windowMatches(exr.data_window) && windowMatches(exr.display_window), path_,
             "EXR image dimensions or origin differ from the recorded camera");
@@ -318,19 +364,19 @@ public:
               info.x_sampling == 1 && info.y_sampling == 1, path_, "unexpected EXR channel, pixel type or sampling");
       auto& offset = offsets_[static_cast<size_t>(expected - channels.begin())];
       require(offset == 0, path_, "duplicate EXR channel");
-      offset = chunkHeaderBytes + static_cast<size_t>(plane) * frame.width * pixelBytes;
+      offset = chunkHeaderBytes + static_cast<size_t>(plane) * width * pixelBytes;
     }
 
     const auto tableStart = uint64_t(exr.header_len) + 8;
-    const auto tableBytes = size_t(frame.height) * 8;
+    const auto tableBytes = size_t(height) * 8;
     const auto firstRow = tableStart + tableBytes;
-    const auto rowBytes = chunkHeaderBytes + size_t(frame.width) * pixelBytes * static_cast<size_t>(exr.num_channels);
-    require(exr.header_len != 0 && tableStart <= prefix.size() && size == firstRow + frame.height * rowBytes,
+    const auto rowBytes = chunkHeaderBytes + size_t(width) * pixelBytes * static_cast<size_t>(exr.num_channels);
+    require(exr.header_len != 0 && tableStart <= prefix.size() && size == firstRow + height * rowBytes,
             path_, "invalid EXR header, table or scanline payload size");
     input_.seekg(static_cast<std::streamoff>(tableStart));
     std::vector<unsigned char> table(tableBytes);
     read(table);
-    for (uint32_t y = 0; y < frame.height; ++y)
+    for (uint32_t y = 0; y < height; ++y)
       require(littleEndian<uint64_t>(table.data() + size_t(y) * 8) == firstRow + size_t(y) * rowBytes,
               path_, "invalid EXR scanline offset");
     row_.resize(rowBytes);
@@ -378,7 +424,7 @@ void paint(std::vector<std::byte>& pixels, size_t offset, std::array<uint8_t, 3>
 
 void decodeFrame(CaptureReviewFrame& frame, const fs::path& path, const InstanceClasses& labels,
     const ChannelLayout& channels) {
-  Scanlines source(path, frame, channels);
+  Scanlines source(path, frame.width, frame.height, channels);
   const size_t count = size_t(frame.width) * frame.height;
   frame.depth.resize(count);
   frame.classIds.resize(count);
@@ -459,36 +505,19 @@ uint32_t captureReviewFrameCount(const fs::path& directory) {
 
 CaptureReviewFrame loadCaptureReviewFrame(const fs::path& directory, uint32_t index, std::string sampleId) {
   const auto manifest = readManifest(directory);
-  require(index < manifest.count, directory, "frame index is outside the completed dataset");
-  const auto digits = std::to_string(index);
-  const auto stem = std::string("frame-") + std::string(8 - digits.size(), '0') + digits;
-  const auto path = directory / (stem + ".json");
-  const auto metadata = readObject(path, metadataBytes);
-  require(metadata.value("schema", Json()) == "container.sensor-camera-frame" &&
-          metadata.value("sourceKind", Json("bim")) == manifest.kind() &&
-          metadata.value("imageOrigin", Json()) == "top-left", path, "frame source or origin differs from the dataset");
-  natural(metadata, "version", manifest.version, manifest.version, path);
-  natural(metadata, "sampleIndex", index, index, path);
-  natural(metadata, "backgroundId", 0, 0, path);
-  const auto intrinsics = metadata.find("intrinsics");
-  require(intrinsics != metadata.end() && intrinsics->is_object(), path, "missing camera intrinsics");
+  const auto info = readFrameInfo(manifest, directory, index);
   CaptureReviewFrame frame;
   frame.directory = directory;
-  frame.sampleId = sampleId.empty() ? stem : std::move(sampleId);
+  frame.sampleId = sampleId.empty() ? info.stem : std::move(sampleId);
   frame.sourceKind = manifest.kind();
-  frame.split = frameSplit(manifest, metadata, index, path);
+  frame.split = frameSplit(manifest, info.metadata, index, info.metadataPath);
   frame.frameIndex = index;
-  frame.width = natural(*intrinsics, "width", 1, maxImageExtent, path);
-  frame.height = natural(*intrinsics, "height", 1, maxImageExtent, path);
-  require(frame.width * frame.height <= maxImagePixels, path, "frame exceeds the recorded camera pixel limit");
-  frame.nearMeters = finiteNumber(*intrinsics, "nearMeters", path);
-  frame.farMeters = finiteNumber(*intrinsics, "farMeters", path);
-  require(frame.nearMeters > 0.0 && frame.nearMeters < frame.farMeters &&
-          frame.farMeters <= std::numeric_limits<float>::max() && float(frame.nearMeters) > 0.f &&
-          float(frame.farMeters) > float(frame.nearMeters), path, "invalid metric depth range");
-  const auto layout = frameLayout(manifest, path, metadata);
+  frame.width = info.width;
+  frame.height = info.height;
+  frame.nearMeters = info.nearMeters;
+  frame.farMeters = info.farMeters;
   const auto labels = readLabels(manifest, frame);
-  decodeFrame(frame, directory / (stem + ".exr"), labels, layout);
+  decodeFrame(frame, info.imagePath, labels, info.channels);
   return frame;
 }
 
@@ -504,3 +533,117 @@ std::array<uint8_t, 3> captureReviewIdColor(uint32_t id) noexcept {
 }
 
 } // namespace container::dataset
+
+namespace container::video {
+namespace {
+
+namespace fs = std::filesystem;
+using Json = nlohmann::json;
+
+std::optional<TimeBase> manifestTiming(const Json& document, const fs::path& path) {
+  const auto timing = document.find("timing");
+  if (timing == document.end()) return std::nullopt;
+  dataset::require(timing->is_object(), path, "invalid recorded camera timing metadata");
+  if (!timing->contains("ticksPerSecond")) return std::nullopt;
+  const auto rate = dataset::natural(*timing, "ticksPerSecond", 1, std::numeric_limits<int32_t>::max(), path);
+  return TimeBase{1, static_cast<int32_t>(rate)};
+}
+
+bool sameTimeBase(TimeBase first, TimeBase second) {
+  return int64_t(first.numerator) * second.denominator == int64_t(second.numerator) * first.denominator;
+}
+
+TimeBase resolvedTiming(const Json& document, const fs::path& path, std::optional<TimeBase> declared) {
+  auto recorded = manifestTiming(document, path);
+  if (const auto flow = document.find("opticalFlow"); flow != document.end() && flow->is_object()) {
+    if (const auto flowTiming = manifestTiming(*flow, path)) {
+      dataset::require(!recorded || sameTimeBase(*recorded, *flowTiming), path,
+                       "recorded camera and optical-flow clocks disagree");
+      recorded = flowTiming;
+    }
+  }
+  if (declared) {
+    dataset::require(declared->numerator > 0 && declared->denominator > 0, path,
+                     "sourceTimeBase must have a positive numerator and denominator");
+    dataset::require(!recorded || sameTimeBase(*recorded, *declared), path,
+                     "sourceTimeBase disagrees with the recorded camera clock");
+    const auto divisor = std::gcd(declared->numerator, declared->denominator);
+    declared = TimeBase{declared->numerator / divisor, declared->denominator / divisor};
+  }
+  if (recorded) return *recorded;
+  if (declared) return *declared;
+  dataset::invalid(path, "camera capture has no exact tick rate; set sourceTimeBase in the video export job");
+}
+
+void checkStopped(std::stop_token stop) {
+  if (stop.stop_requested()) throw std::runtime_error("Recorded video reading was cancelled.");
+}
+
+} // namespace
+
+struct RecordedVideoSource::Impl {
+  Impl(const fs::path& sourceDirectory, std::optional<TimeBase> declared)
+      : directory(fs::absolute(sourceDirectory).lexically_normal()), manifest(dataset::readManifest(directory)),
+        timing(resolvedTiming(manifest.document, directory / "dataset.json", declared)) {
+    dataset::requireFile(directory / "labels.json");
+  }
+
+  fs::path directory;
+  dataset::Manifest manifest;
+  TimeBase timing;
+  uint32_t index{};
+  std::optional<uint64_t> previousTick;
+};
+
+RecordedVideoSource::RecordedVideoSource(const fs::path& directory, std::optional<TimeBase> tickTimeBase)
+    : impl_(std::make_unique<Impl>(directory, tickTimeBase)) {}
+
+RecordedVideoSource::~RecordedVideoSource() = default;
+
+TimeBase RecordedVideoSource::timeBase() const noexcept { return impl_->timing; }
+
+uint32_t RecordedVideoSource::frameCount() const noexcept { return impl_->manifest.count; }
+
+std::optional<RecordedVideoFrame> RecordedVideoSource::next(std::stop_token stop) {
+  checkStopped(stop);
+  auto& state = *impl_;
+  if (state.index == state.manifest.count) return std::nullopt;
+  const auto info = dataset::readFrameInfo(state.manifest, state.directory, state.index);
+  const auto recordedTick = info.metadata.find("tick");
+  dataset::require(recordedTick != info.metadata.end(), info.metadataPath, "missing camera capture tick");
+  const auto tick = dataset::natural64(*recordedTick, 0, std::numeric_limits<uint64_t>::max(),
+                                      info.metadataPath, "tick");
+  dataset::require(!state.previousTick || tick > *state.previousTick, info.metadataPath,
+                   "recorded camera ticks must increase strictly");
+  const auto recordedSeconds = dataset::finiteNumber(info.metadata, "seconds", info.metadataPath);
+  const auto expected = static_cast<double>(tick) * state.timing.numerator / state.timing.denominator;
+  const auto tolerance = 8 * std::numeric_limits<double>::epsilon() * std::abs(expected);
+  dataset::require(recordedSeconds >= 0.0 && std::abs(recordedSeconds - expected) <= tolerance,
+                   info.metadataPath, "recorded camera tick and seconds disagree with the source time base");
+
+  dataset::Scanlines source(info.imagePath, info.width, info.height, info.channels);
+  RecordedVideoFrame frame{.width = info.width, .height = info.height, .tick = tick, .sampleIndex = state.index};
+  frame.rgba.resize(size_t(frame.width) * frame.height * 4);
+  size_t offset = 0;
+  for (uint32_t y = 0; y < frame.height; ++y) {
+    checkStopped(stop);
+    source.next(y);
+    for (uint32_t x = 0; x < frame.width; ++x) {
+      const auto red = source.sample(dataset::Red, x);
+      const auto green = source.sample(dataset::Green, x);
+      const auto blue = source.sample(dataset::Blue, x);
+      dataset::require(std::isfinite(red) && std::isfinite(green) && std::isfinite(blue), info.imagePath,
+                       "nonfinite recorded camera RGB sample");
+      frame.rgba[offset++] = dataset::displayRgb(red);
+      frame.rgba[offset++] = dataset::displayRgb(green);
+      frame.rgba[offset++] = dataset::displayRgb(blue);
+      frame.rgba[offset++] = 255;
+    }
+  }
+  checkStopped(stop);
+  state.previousTick = tick;
+  ++state.index;
+  return frame;
+}
+
+} // namespace container::video

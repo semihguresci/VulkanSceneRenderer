@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Run a local queue of stills and turntables through the renderer CLI."""
+"""Run a local queue of stills, turntables and optional video exports through the renderer CLI."""
 
 import argparse
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import chain
 import json
 import math
 import os
@@ -17,6 +18,7 @@ import tempfile
 
 RENDERERS = ("forward-raster", "deferred-raster", "path-tracing")
 IMAGE_SIGNATURES = {".png": b"\x89PNG\r\n\x1a\n", ".exr": b"\x76\x2f\x31\x01"}
+VIDEO_SUFFIXES = {"h264Mp4": ".mp4", "ffv1Matroska": ".mkv"}
 VALIDATION_ERROR = re.compile(
     rb"VUID-|SYNC-HAZARD|Validation Error|\bhazard detected\b|"
     rb"\b(?:READ|WRITE)_AFTER_(?:READ|WRITE)\b[^\r\n]*\bhazard\b",
@@ -119,6 +121,7 @@ class Job:
     msaa: int
     taa: bool
     samples: int | None
+    video_output: Path | None = None
 
     @property
     def name(self):
@@ -133,12 +136,15 @@ class Job:
             return self.output
         return self.output.with_name(f"{self.output.stem}.{frame:04d}{self.output.suffix}")
 
+    def orbit_angle(self, frame):
+        return math.tau * (frame - 1) / self.frame_count
+
     def camera_options(self, frame):
         if "orbit" not in self.settings:
             return ["--gltf-camera-node", str(self.settings["cameraNode"])]
         orbit = self.settings["orbit"]
         x, y, z = orbit["target"]
-        angle = math.tau * (frame - 1) / self.frame_count
+        angle = self.orbit_angle(frame)
         position = (x + orbit["radius"] * math.cos(angle), y + orbit["height"],
                     z + orbit["radius"] * math.sin(angle))
         return ["--camera-position", *map(str, position),
@@ -146,9 +152,42 @@ class Job:
                 "--camera-fov", str(orbit.get("fov", 45))]
 
 
+def video_output_path(base, job, output):
+    if "video" not in job:
+        return None
+    video = job["video"]
+    fields(video, "video", ("output", "encoding", "timeBase", "frameRate"), ("bitrate", "orientation"))
+    if output.suffix.lower() != ".png":
+        raise ValueError("video export requires PNG render outputs")
+    destination = path_from(base, "video output", video["output"])
+    encoding = video["encoding"]
+    if not isinstance(encoding, str) or encoding not in VIDEO_SUFFIXES:
+        raise ValueError("video.encoding must be h264Mp4 or ffv1Matroska")
+    if destination.suffix.lower() != VIDEO_SUFFIXES[encoding]:
+        raise ValueError(f"{encoding} video output must end in {VIDEO_SUFFIXES[encoding]}")
+    width, height = job["width"], job["height"]
+    if (width > 8192 or height > 8192 or width * height > 16_777_216 or
+            encoding == "h264Mp4" and (width % 2 or height % 2)):
+        raise ValueError("invalid video output dimensions; H.264 requires even width and height")
+    if "bitrate" in video:
+        if encoding != "h264Mp4":
+            raise ValueError("video.bitrate is available only for h264Mp4")
+        integer(video["bitrate"], "video.bitrate", 10_000, 100_000_000)
+    if video.get("orientation", "topLeft") not in ("topLeft", "flipVertical"):
+        raise ValueError("video.orientation must be topLeft or flipVertical")
+    for key in ("timeBase", "frameRate"):
+        fields(video[key], f"video.{key}", ("numerator", "denominator"))
+        for component in ("numerator", "denominator"):
+            integer(video[key][component], f"video.{key}.{component}", 1, 2**31 - 1)
+    time_base, rate = video["timeBase"], video["frameRate"]
+    if (time_base["denominator"] * rate["denominator"]) % (time_base["numerator"] * rate["numerator"]):
+        raise ValueError("video.timeBase must represent each frame duration exactly")
+    return destination
+
+
 def parse_job(base, job):
     fields(job, "job", ("name", "scene", "renderer", "width", "height", "output"),
-           ("cameraNode", "orbit", "sampling"))
+           ("cameraNode", "orbit", "sampling", "video"))
     if not isinstance(job["name"], str) or not job["name"].strip():
         raise ValueError("job needs a nonempty name")
     if job["renderer"] not in RENDERERS:
@@ -178,7 +217,7 @@ def parse_job(base, job):
         integer(orbit["frames"], "orbit.frames", 1, 10000)
         number(orbit.get("fov", 45), "orbit.fov", 1, 179)
     options = sampling_options(job["renderer"], job.get("sampling", {}))
-    return Job(job, scene, output, *options)
+    return Job(job, scene, output, *options, video_output_path(base, job, output))
 
 
 def read_queue(source):
@@ -201,18 +240,24 @@ def capture_files(image):
     return Path(f"{image}.capture.json"), image.with_suffix(".telemetry.json"), image
 
 
+def video_files(movie):
+    return Path(f"{movie}.video.json"), movie
+
+
 def preflight(jobs):
     errors = defaultdict(set)
     destinations = defaultdict(list)
     for index, job in enumerate(jobs):
         if not job.scene.is_file():
             errors[index].add(f"scene is unavailable: {job.scene}")
-        for frame in range(1, job.frame_count + 1):
-            for output in capture_files(job.destination(frame)):
-                key = os.path.normcase(str(output))
-                destinations[key].append((index, output))
-                if os.path.lexists(output):
-                    errors[index].add(f"output already exists: {output}")
+        outputs = (output for frame in range(1, job.frame_count + 1)
+                   for output in capture_files(job.destination(frame)))
+        extra_outputs = video_files(job.video_output) if job.video_output is not None else ()
+        for output in chain(outputs, extra_outputs):
+            key = os.path.normcase(str(output))
+            destinations[key].append((index, output))
+            if os.path.lexists(output):
+                errors[index].add(f"output already exists: {output}")
     for matches in destinations.values():
         if len(matches) > 1:
             for index, output in matches:
@@ -230,8 +275,13 @@ def create_new(source, destination):
 
 def save_queue(jobs, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
-    queue = {"schemaVersion": 1, "jobs": [
-        {**job.settings, "scene": str(job.scene), "output": str(job.output)} for job in jobs]}
+    entries = []
+    for job in jobs:
+        entry = {**job.settings, "scene": str(job.scene), "output": str(job.output)}
+        if job.video_output is not None:
+            entry["video"] = {**entry["video"], "output": str(job.video_output)}
+        entries.append(entry)
+    queue = {"schemaVersion": 1, "jobs": entries}
     with tempfile.TemporaryDirectory(prefix=".render-queue-", dir=destination.parent) as temp:
         staged = Path(temp) / "queue.json"
         staged.write_text(json.dumps(queue, indent=2, allow_nan=False) + "\n", encoding="utf-8")
@@ -280,6 +330,8 @@ def verify_capture(image, job):
             state.get("resolution") != dims or state.get("technique") != technique or
             state.get("msaaSamples") != job.msaa or taa.get("enabled") is not job.taa):
         raise ValueError("capture metadata or telemetry differs from requested render settings")
+    if job.video_output is not None and info.get("colorSpace") != "sRGB":
+        raise ValueError("video export requires display-referred sRGB captures")
     if "cameraNode" in job.settings:
         animation = receipt_object(state.get("gltfAnimation"), "glTF camera telemetry")
         if animation.get("selectedCameraNode") != job.settings["cameraNode"]:
@@ -296,19 +348,9 @@ def verify_capture(image, job):
             raise ValueError("reference capture did not use the requested settings and clean sample count")
 
 
-def run_capture(renderer, job, frame, staged, validation, check_cancel):
+def run_renderer(renderer, command, log, check_cancel):
     check_cancel()
-    command = [str(renderer), "--model", str(job.scene), "--import-scale", "1",
-               "--hidden", "--no-ui", "--frames-in-flight", "1", "--display-mode", "lit",
-               "--width", str(job.settings["width"]), "--height", str(job.settings["height"]),
-               "--render-technique", job.settings["renderer"], "--fixed-dt", ".016666667",
-               "--warmup-frames", "0", "--capture-frame", str(job.capture_frame),
-               "--validation" if validation else "--no-validation",
-               *job.options, *job.camera_options(frame), "--screenshot", str(staged)]
-    if staged.suffix.lower() == ".png":
-        command.append("--screenshot-viewport")
     # Keep terminal Ctrl+C in the queue so it can terminate and reap its child.
-    log = staged.parent / "renderer.log"
     with log.open("wb") as stream:
         child = subprocess.Popen(command, cwd=renderer.parent, stdout=stream,
                                  stderr=subprocess.STDOUT, **renderer_process_options())
@@ -326,6 +368,28 @@ def run_capture(renderer, job, frame, staged, validation, check_cancel):
             child.wait()
             raise
     check_cancel()
+    return status
+
+
+def renderer_error(log, error):
+    with log.open("rb") as stream:
+        stream.seek(max(0, log.stat().st_size - 4096))
+        tail = stream.read().decode("utf-8", "replace").strip()
+    return ValueError(f"{error}\n{tail}".rstrip())
+
+
+def run_capture(renderer, job, frame, staged, validation, check_cancel):
+    command = [str(renderer), "--model", str(job.scene), "--import-scale", "1",
+               "--hidden", "--no-ui", "--frames-in-flight", "1", "--display-mode", "lit",
+               "--width", str(job.settings["width"]), "--height", str(job.settings["height"]),
+               "--render-technique", job.settings["renderer"], "--fixed-dt", ".016666667",
+               "--warmup-frames", "0", "--capture-frame", str(job.capture_frame),
+               "--validation" if validation else "--no-validation",
+               *job.options, *job.camera_options(frame), "--screenshot", str(staged)]
+    if staged.suffix.lower() == ".png":
+        command.append("--screenshot-viewport")
+    log = staged.parent / "renderer.log"
+    status = run_renderer(renderer, command, log, check_cancel)
     try:
         if status:
             raise ValueError(f"renderer exited with status {status}")
@@ -334,10 +398,50 @@ def run_capture(renderer, job, frame, staged, validation, check_cancel):
                 raise ValueError(message)
         verify_capture(staged, job)
     except (OSError, ValueError) as error:
-        with log.open("rb") as stream:
-            stream.seek(max(0, log.stat().st_size - 4096))
-            tail = stream.read().decode("utf-8", "replace").strip()
-        raise ValueError(f"{error}\n{tail}".rstrip()) from error
+        raise renderer_error(log, error) from error
+
+
+def export_job_video(renderer, job, temporary, check_cancel):
+    video = job.settings["video"]
+    rate = video["frameRate"]
+    frames = []
+    for frame_index in range(1, job.frame_count + 1):
+        check_cancel()
+        published = job.destination(frame_index)
+        verify_capture(published, job)
+        entry = {"path": str(published), "tick": frame_index - 1, "frameIndex": frame_index, "includesUi": False}
+        if "orbit" in job.settings:
+            entry["angleDegrees"] = math.degrees(job.orbit_angle(frame_index))
+        else:
+            entry["cameraNode"] = job.settings["cameraNode"]
+        frames.append(entry)
+    manifest = temporary / "video-input.json"
+    manifest.write_text(json.dumps({
+        "version": 1, "timeBase": {"numerator": rate["denominator"], "denominator": rate["numerator"]},
+        "frames": frames,
+    }, allow_nan=False) + "\n", encoding="utf-8")
+    request = temporary / "video-job.json"
+    request.write_text(json.dumps({
+        **video, "version": 1, "source": "renderQueue", "input": str(manifest),
+        "output": str(job.video_output), "width": job.settings["width"], "height": job.settings["height"],
+        "timing": "cfr", "orientation": video.get("orientation", "topLeft"),
+        "color": "displaySrgb", "includesUi": False,
+    }, allow_nan=False) + "\n", encoding="utf-8")
+
+    job.video_output.parent.mkdir(parents=True, exist_ok=True)
+    log = temporary / "video-export.log"
+    status = run_renderer(renderer, [str(renderer), "--export-video", str(request)], log, check_cancel)
+    try:
+        if status:
+            raise ValueError(f"video exporter exited with status {status}")
+        receipt, movie = video_files(job.video_output)
+        metadata = receipt_object(json.loads(receipt.read_bytes()), "video receipt")
+        if (not movie.is_file() or metadata.get("framesWritten") != job.frame_count or
+                metadata.get("droppedQueueFrames") != 0 or metadata.get("missingSourceFrames") != 0 or
+                metadata.get("stopReason") != "complete" or metadata.get("includesUi") is not False):
+            raise ValueError("video exporter did not publish the complete render queue")
+    except (OSError, ValueError) as error:
+        raise renderer_error(log, error) from error
 
 
 def run_queue(jobs, renderer, validation):
@@ -374,6 +478,9 @@ def run_queue(jobs, renderer, validation):
                         check_cancel()
                         publish_frame(staged, destination)
                         print(f"  saved {frame}/{job.frame_count}: {destination}", flush=True)
+                    if job.video_output is not None:
+                        export_job_video(renderer, job, Path(temp), check_cancel)
+                        print(f"  saved video: {job.video_output}", flush=True)
             except KeyboardInterrupt:
                 interrupted = True
                 cancelled = False
