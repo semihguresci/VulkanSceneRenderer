@@ -3,6 +3,7 @@
 #include "Container/media/VideoDecoder.h"
 #include "Container/media/VideoHardware.h"
 
+#include <optional>
 #include <span>
 
 namespace container::video {
@@ -45,6 +46,9 @@ class VideoEncoder {
 
   [[nodiscard]] static bool backendAvailable() noexcept;
   [[nodiscard]] static bool supportsEncoding(VideoEncoding encoding) noexcept;
+  [[nodiscard]] static bool supportsEncoding(
+      VideoEncoding encoding,
+      const std::optional<VideoHardwareOptions>& hardware) noexcept;
 
  private:
   struct Impl;

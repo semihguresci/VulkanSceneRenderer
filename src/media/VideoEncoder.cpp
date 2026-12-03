@@ -551,13 +551,14 @@ void VideoEncoder::finish() {
 
 bool VideoEncoder::backendAvailable() noexcept { return true; }
 
-bool VideoEncoder::supportsEncoding(VideoEncoding encoding) noexcept {
+bool VideoEncoder::supportsEncoding(
+    VideoEncoding encoding, const std::optional<VideoHardwareOptions>& hardware) noexcept {
   const auto* profile = findProfile(encoding);
   if (!profile || !av_guess_format(profile->muxer, nullptr, nullptr)) return false;
   if (avcodec_find_encoder_by_name(profile->encoder)) return true;
   if (encoding != VideoEncoding::H264Mp4) return false;
   try {
-    const auto options = configuredVideoHardware(VideoHardwareDirection::Encode);
+    const auto options = hardware ? *hardware : configuredVideoHardware(VideoHardwareDirection::Encode);
     if (!options.configurationError.empty()) return false;
     for (const auto backend : hardwareCandidates(options)) {
       if (const auto* candidate = hardwareProfile(backend)) {
@@ -590,9 +591,15 @@ const VideoHardwareInfo& VideoEncoder::hardware() const noexcept {
 VideoEncoderTimestamp VideoEncoder::append(std::span<const uint8_t>, int64_t, int64_t) { unavailable(); }
 void VideoEncoder::finish() { unavailable(); }
 bool VideoEncoder::backendAvailable() noexcept { return false; }
-bool VideoEncoder::supportsEncoding(VideoEncoding) noexcept { return false; }
+bool VideoEncoder::supportsEncoding(VideoEncoding, const std::optional<VideoHardwareOptions>&) noexcept {
+  return false;
+}
 
 #endif
+
+bool VideoEncoder::supportsEncoding(VideoEncoding encoding) noexcept {
+  return supportsEncoding(encoding, std::nullopt);
+}
 
 VideoEncoder::~VideoEncoder() = default;
 
