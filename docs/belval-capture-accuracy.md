@@ -51,8 +51,9 @@ matching observation of the physical reference mark.
 The 432 × 432 Deferred view on the RTX 2080 SUPER recorded no dropped
 transparency fragments. Toggling only the Gaussian layer changed 97.15% of
 the frame and every one of the 180,744 pixels in the eroded valid-terrain
-mask above the linear RGB threshold. The Capture Coverage diagnostic
-exported black for the streamed layer in this replay. The camera-matched
+mask above the linear RGB threshold. The streamed Capture Coverage export was
+black in this measurement run. A subsequent [workspace replay](scan-to-bim-replay.md#move-and-inspect-the-workspace)
+verified the corrected diagnostic against the same visibility method. The camera-matched
 visibility comparison uses the two scene-linear renders.
 
 | Fixed projection and common support | sRGB PSNR | sRGB mean absolute error |

@@ -38,8 +38,9 @@ def build_probe(build, work):
         camera.setNearFar(0.1f, 6000.0f);
         refreshCameraData();
       } else if (action == "capture-display") {
-        const auto showCoverage = data.at("coverage").get<bool>();
-        gui.setGBufferViewMode(showCoverage ? ui::GBufferViewMode::CaptureCoverage : ui::GBufferViewMode::Lit);
+        const auto mode = data.at("mode").get<std::string>();
+        gui.setGBufferViewMode(mode == "coverage" ? ui::GBufferViewMode::CaptureCoverage
+            : mode == "occlusion" ? ui::GBufferViewMode::CaptureOcclusion : ui::GBufferViewMode::Lit);
       } else if (action == "sill-floor-plan") {
         auto presentation = *currentViewpointSnapshot().presentation;
         presentation.floorPlan = {.enabled = data.at("enabled").get<bool>(), .depthTest = false,
@@ -229,7 +230,7 @@ def run(probe, work, source, revision):
         plan_diff = np.abs(image_pixels(work / 'sill-source-floor-plan.png') - image_pixels(work / 'sill-after-move.png'))
         assert np.count_nonzero(plan_diff.max(axis=-1) > 8 / 255) > 8, 'The BIM plan did not appear in the rendered image'
         editor.command('sill-floor-plan', enabled=False)
-        editor.command('capture-display', coverage=True)
+        editor.command('capture-display', mode='coverage')
         capture(editor, work / 'sill-capture-coverage.png')
         federation.wait_operation(editor, 'neural-capture-visibility', sourceKey=key, visible=False)
         hidden = editor.command('snapshot')
@@ -238,24 +239,28 @@ def run(probe, work, source, revision):
         federation.wait_operation(editor, 'neural-capture-visibility', sourceKey=key, visible=True)
         editor.command('select-capture-camera', sourceKey=key, name=INSPECT)
         wait_tiles(editor, key, lambda stream: not stream['pendingRequests'])
-        editor.command('capture-display', coverage=False)
+        editor.command('capture-display', mode='lit')
         editor.command('exit-capture-camera')
 
         # Scan-only north-up comparison with independent ACT imagery. The
         # editor pitch limit leaves a one-degree tilt; the projection is saved.
         federation.wait_operation(editor, 'visibility', sourceKey=sill['key'], visible=False)
         editor.command('survey-ortho', eye=[0., 850., 14.7], viewHeight=1502.)
-        # A close inspection view may have tripped the sticky OIT limit. A
-        # fresh framebuffer measures the overhead of the orthographic run.
+        # Resize to clear any transparency overflow recorded during inspection.
         editor.command('resize-window', size=NADIR_SIZE)
         editor.state('resized framebuffer', lambda state: tuple(state['framebufferSize']) == NADIR_SIZE)
         wait_tiles(editor, key, lambda stream: not stream['pendingRequests'])
         capture(editor, work / 'district-nadir.png', NADIR_SIZE)
         visible = linear_capture(editor, work / 'district-nadir.exr', NADIR_SIZE)
-        editor.command('capture-display', coverage=True)
-        capture(editor, work / 'district-nadir-coverage.png', NADIR_SIZE)
+        diagnostics = {}
+        for mode, identifier in (('coverage', 15), ('occlusion', 17)):
+            editor.command('capture-display', mode=mode)
+            diagnostic = work / f'district-nadir-{mode}.png'
+            assert capture(editor, diagnostic, NADIR_SIZE)['displayMode'] == identifier
+            diagnostics[mode] = image_pixels(diagnostic)[..., 1] > 3 / 255
         nadir = editor.command('inspect-capture')
-        editor.command('capture-display', coverage=False)
+        assert not oit_has_drops(nadir), nadir['view']['oit']
+        editor.command('capture-display', mode='lit')
         federation.wait_operation(editor, 'neural-capture-visibility', sourceKey=key, visible=False)
         hidden = linear_capture(editor, work / 'district-nadir-hidden.exr', NADIR_SIZE)
         nadir['view']['hiddenCamera'] = editor.command('inspect-capture')['view']['camera']
@@ -263,7 +268,15 @@ def run(probe, work, source, revision):
         (work / 'district-nadir-view.json').write_text(json.dumps(nadir['view'], indent=2) + '\n', encoding='utf-8')
         mask = np.max(np.abs(visible - hidden), axis=-1) > 3 / 255
         assert np.mean(mask) > .3, 'District coverage is too sparse for this comparison'
+        diagnostic_overlap = {}
+        for mode, found in diagnostics.items():
+            diagnostic_overlap[mode] = float(np.count_nonzero(found & mask) / np.count_nonzero(found | mask))
+            assert diagnostic_overlap[mode] > .85, (mode, diagnostic_overlap[mode])
         Image.fromarray((mask * 255).astype(np.uint8)).save(work / 'district-nadir-visible-pixels.png')
+        editor.command('capture-display', mode='coverage')
+        hidden_diagnostic = work / 'district-nadir-hidden-coverage.png'
+        capture(editor, hidden_diagnostic, NADIR_SIZE)
+        assert image_pixels(hidden_diagnostic).max() < 3 / 255, 'Hidden scan was present in the coverage view'
 
         missing_manifest = relocated.with_name('missing-manifest.vsrfederation')
         broken = read(relocated)
@@ -278,7 +291,7 @@ def run(probe, work, source, revision):
               'planChangedPixels': int(np.count_nonzero(plan_diff.max(axis=-1) > 8 / 255)),
               'missingManifestDiagnostic': fallback['diagnostic'],
               'nadir': nadir['view'], 'nadirSize': list(NADIR_SIZE), 'nadirVisibilityAbove3Of255': float(np.mean(mask)),
-              'nadirTransparencyBudgetExceeded': oit_has_drops(nadir)}
+              'nadirDiagnosticMaskIoU': diagnostic_overlap, 'nadirTransparencyBudgetExceeded': oit_has_drops(nadir)}
     (work / 'workspace-evidence.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     print(f'Verified relocated workspace, source-elevation plan, IFC section, and coverage in {work}', flush=True)
 
