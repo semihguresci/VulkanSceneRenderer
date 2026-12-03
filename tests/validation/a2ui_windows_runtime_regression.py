@@ -1,4 +1,4 @@
-"""Verify offline A2UI replay and live GPU measurements through native Windows controls."""
+"""Verify offline A2UI replay, GPU timing and optional local inference in the Windows editor."""
 
 import argparse
 import json
@@ -14,6 +14,7 @@ from review_project_windows_runtime_regression import REPO, link_probe, release_
 
 PANEL = "Assistant Surfaces"
 LIVE_TAB = "Live GPU timing"
+ASSISTANT_TAB = "Live assistant"
 PASS_SELECTOR = "GPU pass"
 MEASURE = "Measure GPU pass"
 CANCEL = "Cancel measurement"
@@ -25,10 +26,35 @@ OBSERVATION = r"""
 namespace a2ui_test {
 inline nlohmann::json panel;
 inline nlohmann::json live;
+inline nlohmann::json assistant;
 inline int frame{};
 inline int liveFrame{};
+inline int assistantFrame{};
 inline bool advance{};
 }
+"""
+
+ASSISTANT_STATE = r"""
+    a2ui_test::assistantFrame = ImGui::GetFrameCount();
+    const char* status = "idle";
+    switch (result.status) {
+      case Status::Idle: break;
+      case Status::Pending: status = "pending"; break;
+      case Status::Complete: status = "complete"; break;
+      case Status::Cancelled: status = "cancelled"; break;
+      case Status::Failed: status = "failed"; break;
+    }
+    a2ui_test::assistant = {{"status", status}, {"message", result.message},
+                           {"provider", assistantProvider ? providerName(*assistantProvider) : ""},
+                           {"model", assistantModel}, {"port", localPort},
+                           {"docked", ImGui::IsWindowDocked()}, {"answers", nlohmann::json::object()}};
+    if (completedTiming) {
+      const auto& input = *completedTiming;
+      a2ui_test::assistant["offered"] = {{"pass", input.pass}, {"samples", input.samples},
+          {"medianMs", input.medianMs}, {"minMs", input.minMs}, {"maxMs", input.maxMs}};
+    }
+    for (const auto& [id, surface] : assistantSession.surfaces().surfaces())
+      a2ui_test::assistant["answers"][id] = surface.dataModel;
 """
 
 LIVE_STATE = r"""
@@ -76,6 +102,7 @@ def build_probe(build, work):
     probe = replace_once(probe, '      result["frame"] = context->FrameCount;',
                          '      if (a2ui_test::frame == context->FrameCount) result["a2ui"] = a2ui_test::panel;\n'
                          '      if (a2ui_test::liveFrame == context->FrameCount) result["gpuTiming"] = a2ui_test::live;\n'
+                         '      if (a2ui_test::assistantFrame == context->FrameCount) result["assistant"] = a2ui_test::assistant;\n'
                          '      result["frame"] = context->FrameCount;')
     probe = replace_once(probe, '    } else if (action_ == "click") {',
                          '    } else if (action_ == "a2ui-click-sequence") {\n'
@@ -118,10 +145,19 @@ def build_probe(build, work):
                         'keyboard_review_test::ObserveWidget("Cancel replay", ImGui::Button("Cancel replay"))')
     for expression, label in (
         ('ImGui::BeginTabItem("Live GPU timing")', LIVE_TAB),
+        ('ImGui::BeginTabItem("Live assistant")', ASSISTANT_TAB),
         ('ImGui::Button("Cancel measurement")', CANCEL),
+        ('ImGui::BeginCombo("##AssistantProvider", providerPreview)', "Assistant provider"),
+        ('ImGui::InputTextWithHint("##AssistantModel", "Configured model ID", &assistantModel)', "Assistant model"),
+        ('ImGui::InputInt("##AssistantLocalPort", &localPort, 0)', "Assistant local port"),
+        ('ImGui::Button(send)', "Send assistant request"),
     ):
         host = replace_once(host, expression, f'keyboard_review_test::ObserveNativeWidget("{label}", {expression})')
+    selection = 'ImGui::Selectable(providerName(option), selected)'
+    host = replace_once(host, selection, f'keyboard_review_test::ObserveNativeWidget(providerName(option), {selection})')
     host = replace_once(host, '    liveTiming.syncSelection();', '    liveTiming.syncSelection();\n' + LIVE_STATE)
+    assistant_result = '    const auto& result = assistantSession.result();'
+    host = replace_once(host, assistant_result, assistant_result + '\n' + ASSISTANT_STATE)
     host = replace_once(host, "    const auto& error = state.fileError.empty()",
                         "    if (std::exchange(a2ui_test::advance, false)) state.next();\n"
                         "    const auto& error = state.fileError.empty()")
@@ -301,13 +337,49 @@ def verify_live_timing(editor):
             "userCancellation": cancelled["gpuTiming"]["model"], "screenshot": str(screenshot)}
 
 
+def verify_live_assistant(editor, measurement, port, model):
+    expected = {"pass": measurement["measuredPass"], "samples": measurement["sampleCount"],
+                **{key: measurement[key] for key in ("medianMs", "minMs", "maxMs")}}
+    editor.keyboard("a2ui-panel-focus")
+    editor.click_widget(ASSISTANT_TAB)
+    opened = panel_snapshot(editor)["assistant"]
+    assert opened["docked"] and opened["status"] == "idle" and opened["provider"] == "", opened
+    assert opened["offered"] == expected, opened
+    editor.press("Assistant provider", PANEL)
+    editor.press("Local llama.cpp")
+    editor.enter("Assistant model", model, PANEL)
+    editor.enter("Assistant local port", port, PANEL)
+    ready = panel_snapshot(editor)["assistant"]
+    assert ready["status"] == "idle" and not ready["answers"], ready
+    assert (ready["provider"], ready["model"], ready["port"]) == ("Local llama.cpp", model, port), ready
+    assert ready["offered"] == expected, ready
+    editor.press("Send assistant request", PANEL)
+
+    def finished():
+        state = panel_snapshot(editor).get("assistant")
+        return state if state and state["status"] in {"complete", "failed", "cancelled"} else None
+
+    answered = editor.wait("local inference response", finished, timeout=70)
+    assert answered["status"] == "complete", answered
+    assert len(answered["answers"]) == 1, answered
+    answer, = answered["answers"].values()
+    assert answer == {**expected, "summary": answered["message"]} and answer["summary"].strip(), answered
+    screenshot = editor.capture("assistant-surfaces-local-inference.png")
+    return {"provider": ready["provider"], "model": model, "port": port, "offered": expected,
+            "answer": answer, "screenshot": str(screenshot)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--expected-revision")
     parser.add_argument("--probe-exe", type=Path)
+    parser.add_argument("--assistant-local-port", type=int, help="Test live inference against this llama.cpp loopback port")
+    parser.add_argument("--assistant-local-model", default="renderer-fixture")
     args = parser.parse_args()
+    if args.assistant_local_port is not None and not 1 <= args.assistant_local_port <= 65535:
+        parser.error("--assistant-local-port must be between 1 and 65535")
     build = args.build_dir.resolve(strict=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     work = Path(mkdtemp(prefix="a2ui-native-", dir=args.output_dir.resolve()))
@@ -321,6 +393,7 @@ def main():
     (work / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="ascii")
     env = {**os.environ, "VK_LAYER_SETTINGS_PATH": str(work), "VK_LOADER_DEBUG": "layer",
            "VK_LOADER_LAYERS_DISABLE": "~implicit~"}
+    env.pop("CONTAINER_GEMINI_API_KEY", None)
     options = ["--hidden", "--validation", "--width", "1440", "--height", "1000", "--msaa", "1",
                "--no-taa", "--no-ddgi", "--no-ray-query", "--no-native-ray-cache",
                "--render-technique", "deferred-raster",
@@ -329,6 +402,9 @@ def main():
     try:
         result = verify_interaction(editor, work, args.expected_revision)
         result["liveGpuTiming"] = verify_live_timing(editor)
+        if args.assistant_local_port is not None:
+            result["liveAssistant"] = verify_live_assistant(editor, result["liveGpuTiming"]["measurement"],
+                                                           args.assistant_local_port, args.assistant_local_model)
         editor.close()
         verify_validation(editor.log)
     finally:
@@ -337,6 +413,8 @@ def main():
             editor.process.wait(30)
     (work / "results.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print("A2UI native Windows playback and live GPU timing passed", flush=True)
+    if args.assistant_local_port is not None:
+        print("A2UI native local inference passed", flush=True)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,53 @@ the run ended. Canceled and unavailable results show no timing figures.
 The native panel runs locally without an assistant provider or an MCP listener.
 It uses the same service as the [GPU measurement tools](renderer-mcp.md#measurements).
 
+## Explain a measured pass
+
+After completing a GPU timing run, open **Live assistant**. Select **Local
+llama.cpp** or **Gemini**, enter a model ID, and choose **Text** or **A2UI
+panel**. The tab previews the completed receipt's pass ID, sample count, and
+median, minimum and maximum in milliseconds. Use **Run local inference** or
+**Send timing to Gemini** to send that snapshot. The editor sends the fixed
+timing question and the previewed fields. Models, file paths, camera frames,
+notes and project metadata stay in the editor.
+
+The renderer supplies the measured values directly to the answer panel. The
+provider chooses a short explanation from the allowed `summary` values for
+this timing workflow. The editor invokes its typed renderer APIs itself. Live
+providers receive the completed receipt and return one structured answer.
+Canceling a request leaves the viewport available for editing.
+
+| Mode | Endpoint and response |
+| --- | --- |
+| **Offline replay** | Local A2UI JSONL with step and playback controls |
+| **Local llama.cpp** | Loopback chat completions with a schema-constrained, buffered response |
+| **Gemini** | Gemini Developer API `generateContent` with a schema-constrained, buffered response |
+
+### Connect a provider
+
+For local inference, start a model in llama.cpp on IPv4 loopback. Enter the
+same model alias and port in **Live assistant**. The editor uses
+`http://127.0.0.1:<port>/v1/chat/completions`. The Windows validation used
+llama.cpp b12948 with Qwen2.5-0.5B-Instruct Q4_K_M.
+[llama.cpp server documentation](https://github.com/ggml-org/llama.cpp/tree/master/tools/server) ·
+[Qwen model](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF)
+
+```powershell
+llama-server -m .\qwen2.5-0.5b-instruct-q4_k_m.gguf --alias renderer-fixture --host 127.0.0.1 --port 8080
+```
+
+For Gemini, set `CONTAINER_GEMINI_API_KEY` in your user environment before
+starting the renderer, then enter an available model ID that supports structured
+output. The renderer sends the credential in the authentication header over
+HTTPS. Provider and model settings apply to the current editor session. The credential stays out of
+project manifests, replay files, error messages and logs.
+[Gemini API keys](https://ai.google.dev/gemini-api/docs/api-key) ·
+[Gemini structured output](https://ai.google.dev/gemini-api/docs/structured-output)
+
+Live provider requests use WinHTTP on Windows and libcurl 7.68 or newer when
+available on other platforms. GPU timing and offline replay work independently
+of live provider support.
+
 ## Play a local replay
 
 On **Offline replay**, enter the JSONL file and select **Open replay**.
@@ -58,8 +105,7 @@ Invalid messages show a plain-text error and leave existing surfaces available.
 The app's protocol core bounds the number of surfaces and components, model
 size, tree depth, and replay sizes. Local action dispatch accepts the declared
 GPU timing action from an activated button. Starting or canceling a session
-invalidates its pending messages. Provider connectivity is tracked separately
-in [#544](https://github.com/semihguresci/VulkanSceneRenderer/issues/544).
+invalidates its pending messages.
 
 Keyboard navigation reaches the choice and timing controls with visible Dear
 ImGui focus. Semantic descriptions remain in the component model and can
@@ -75,8 +121,8 @@ properties. Run it with Python and `jsonschema` 4.18 or newer.
 
 ```powershell
 python -B tests/validation/a2ui_surface_schema_regression.py
-cmake --build out/build/windows-release --target VulkanSceneRenderer a2ui_surface_tests gpu_timing_assistant_tests
-ctest --test-dir out/build/windows-release --output-on-failure -R "^(a2ui_surface_tests|gpu_timing_assistant_tests)$"
+cmake --build out/build/windows-release --target VulkanSceneRenderer a2ui_surface_tests gpu_timing_assistant_tests assistant_session_tests
+ctest --test-dir out/build/windows-release --output-on-failure -R "^(a2ui_surface_tests|gpu_timing_assistant_tests|assistant_session_tests)$"
 python -B tests/validation/a2ui_windows_runtime_regression.py `
   --build-dir out/build/windows-release --output-dir out/a2ui-replay
 ```
@@ -88,3 +134,23 @@ focus, data updates, local activation, fallback text, and viewport input. The CP
 tests also verify canceled and late messages, selection state, and surface reuse.
 [A2UI 1.0 schemas](https://a2ui.org/specification/v1.0/schemas/) ·
 [Catalog negotiation](https://a2ui.org/concepts/catalogs/)
+
+The assistant tests compare recorded local and Gemini responses against the
+same synthetic GPU receipt. They verify the outgoing fields, structured answer,
+timing bindings, cancellation, timeout, missing key and quota handling.
+For a real local request, start the llama.cpp example above and run the test
+with these variables.
+
+```powershell
+$env:CONTAINER_TEST_LOCAL_ASSISTANT_PORT = '8080'
+$env:CONTAINER_TEST_LOCAL_ASSISTANT_MODEL = 'renderer-fixture'
+ctest --test-dir out/build/windows-release --output-on-failure -R '^assistant_session_tests$'
+python -B tests/validation/a2ui_windows_runtime_regression.py `
+  --build-dir out/build/windows-release --output-dir out/a2ui-local-inference `
+  --assistant-local-port 8080 --assistant-local-model renderer-fixture
+```
+
+The optional Gemini test sends the same synthetic receipt to the configured
+Gemini model. To opt in, set `CONTAINER_TEST_GEMINI=1` and
+`CONTAINER_TEST_GEMINI_MODEL`, supply `CONTAINER_GEMINI_API_KEY` through your
+user environment, and run the same test. This request uses your Gemini quota.

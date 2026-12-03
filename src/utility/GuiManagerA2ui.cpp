@@ -2,6 +2,7 @@
 
 #include "Container/utility/A2uiGpuTiming.h"
 #include "Container/utility/A2uiPanel.h"
+#include "Container/utility/AssistantSession.h"
 #include "Container/utility/Platform.h"
 
 #include <imgui.h>
@@ -10,8 +11,11 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cstdint>
+#include <format>
 #include <fstream>
 #include <functional>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -64,11 +68,39 @@ nlohmann::json parseA2uiReplayMessage(const std::string& line) {
   return nlohmann::json::parse(line, checkDepth, false);
 }
 
+const char* providerName(assistant::Provider provider) {
+  return provider == assistant::Provider::Gemini ? "Gemini" : "Local llama.cpp";
+}
+
+void drawTimingInput(const assistant::GpuTimingInput& timing) {
+  ImGui::TextWrapped("%s", timing.pass.c_str());
+  ImGui::TextDisabled("%u samples", timing.samples);
+  if (ImGui::BeginTable("##AssistantSharedTimings", 3, ImGuiTableFlags_SizingStretchSame)) {
+    ImGui::TableSetupColumn("Median");
+    ImGui::TableSetupColumn("Minimum");
+    ImGui::TableSetupColumn("Maximum");
+    ImGui::TableHeadersRow();
+    ImGui::TableNextColumn();
+    ImGui::Text("%.3f ms", timing.medianMs);
+    ImGui::TableNextColumn();
+    ImGui::Text("%.3f ms", timing.minMs);
+    ImGui::TableNextColumn();
+    ImGui::Text("%.3f ms", timing.maxMs);
+    ImGui::EndTable();
+  }
+}
+
 } // namespace
 
 struct GuiManager::A2uiReplayPanelState {
   a2ui::SurfaceStore surfaces;
   a2ui::GpuTimingSurface liveTiming;
+  assistant::Session assistantSession;
+  std::optional<assistant::GpuTimingInput> completedTiming;
+  std::optional<assistant::Provider> assistantProvider;
+  std::string assistantModel, submittedTimingLabel;
+  assistant::Output assistantOutput{assistant::Output::Panel};
+  int localPort{8080};
   std::vector<std::string> messages;
   std::string path, fileError;
   std::size_t cursor{};
@@ -89,8 +121,13 @@ struct GuiManager::A2uiReplayPanelState {
 
   void timingAction(const GpuTimingTool& tool, std::string_view route, const nlohmann::json& args) {
     try {
-      if (tool) liveTiming.setMeasurement(tool(route, args));
-      else liveTiming.setUnavailable("GPU timing is unavailable in this renderer.");
+      if (tool) {
+        const auto receipt = tool(route, args);
+        liveTiming.setMeasurement(receipt);
+        if (auto parsed = assistant::parseGpuTimingReceipt(receipt)) completedTiming = std::move(parsed);
+      } else {
+        liveTiming.setUnavailable("GPU timing is unavailable in this renderer.");
+      }
     } catch (const std::exception& error) {
       liveTiming.setUnavailable(error.what());
     }
@@ -118,6 +155,96 @@ struct GuiManager::A2uiReplayPanelState {
     liveTiming.syncSelection();
     if (liveTiming.running() && ImGui::Button("Cancel measurement")) {
       timingAction(tool, "renderer_cancel_gpu_measurement", {{"id", *liveTiming.measurementId()}});
+    }
+  }
+
+  void drawLiveAssistant() {
+    using assistant::Output;
+    using assistant::Provider;
+    using assistant::Status;
+    const bool busy = assistantSession.busy();
+    const bool available = assistant::assistantHttpAvailable();
+    if (!available) ImGui::TextWrapped("Live inference is unavailable in this build.");
+
+    ImGui::BeginDisabled(busy || !available);
+    ImGui::TextUnformatted("Provider");
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    const char* providerPreview = assistantProvider ? providerName(*assistantProvider) : "Choose a provider";
+    if (ImGui::BeginCombo("##AssistantProvider", providerPreview)) {
+      for (const auto option : {Provider::Local, Provider::Gemini}) {
+        const bool selected = assistantProvider == option;
+        if (ImGui::Selectable(providerName(option), selected) && !selected) {
+          assistantProvider = option;
+          assistantModel.clear();
+        }
+        if (selected) ImGui::SetItemDefaultFocus();
+      }
+      ImGui::EndCombo();
+    }
+
+    if (assistantProvider) {
+      ImGui::TextUnformatted("Model");
+      ImGui::SetNextItemWidth(-FLT_MIN);
+      ImGui::InputTextWithHint("##AssistantModel", "Configured model ID", &assistantModel);
+      if (*assistantProvider == Provider::Local) {
+        ImGui::TextUnformatted("Local port");
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        ImGui::InputInt("##AssistantLocalPort", &localPort, 0);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Local llama.cpp server port on 127.0.0.1.");
+        if (localPort < 1 || localPort > 65535) ImGui::TextDisabled("Enter a local port from 1 to 65535.");
+      }
+      ImGui::TextUnformatted("Answer format");
+      ImGui::SetNextItemWidth(-FLT_MIN);
+      if (ImGui::BeginCombo("##AssistantAnswerFormat", assistantOutput == Output::Panel ? "Panel" : "Text")) {
+        if (ImGui::Selectable("Panel", assistantOutput == Output::Panel)) assistantOutput = Output::Panel;
+        if (ImGui::Selectable("Text", assistantOutput == Output::Text)) assistantOutput = Output::Text;
+        ImGui::EndCombo();
+      }
+    }
+    ImGui::EndDisabled();
+
+    ImGui::SeparatorText("Completed GPU timing");
+    if (completedTiming) {
+      drawTimingInput(*completedTiming);
+      if (assistantProvider == Provider::Gemini)
+        ImGui::TextWrapped("Gemini will receive the pass ID, sample count, and three timings shown here.");
+    } else {
+      ImGui::TextWrapped("Measure a pass in Live GPU timing to use its result here.");
+    }
+
+    const bool validPort = assistantProvider != Provider::Local || (localPort >= 1 && localPort <= 65535);
+    if (busy) {
+      if (ImGui::Button("Cancel request")) assistantSession.cancel();
+    } else {
+      const bool canSend = available && completedTiming && assistantProvider && validPort &&
+                           assistantModel.find_first_not_of(" \t") != std::string::npos;
+      ImGui::BeginDisabled(!canSend);
+      const char* send = !assistantProvider ? "Explain GPU timing###AssistantSend" :
+          (*assistantProvider == Provider::Gemini ? "Send timing to Gemini###AssistantSend"
+                                                  : "Run local inference###AssistantSend");
+      if (ImGui::Button(send) && canSend) {
+        assistant::Settings settings{.provider = *assistantProvider,
+                                    .model = assistantModel,
+                                    .localPort = static_cast<std::uint16_t>(
+                                        *assistantProvider == Provider::Local ? localPort : 8080),
+                                    .output = assistantOutput};
+        submittedTimingLabel = std::format("{}  |  {}  |  {}  |  {:.3f} ms median",
+                                           providerName(*assistantProvider), settings.model,
+                                           completedTiming->pass, completedTiming->medianMs);
+        (void)assistantSession.start(std::move(settings), *completedTiming);
+      }
+      ImGui::EndDisabled();
+    }
+
+    const auto& result = assistantSession.result();
+    if (result.status == Status::Idle) return;
+    ImGui::SeparatorText("Response");
+    if (!submittedTimingLabel.empty()) ImGui::TextWrapped("%s", submittedTimingLabel.c_str());
+    auto& answer = assistantSession.surfaces();
+    if (result.status == Status::Complete && !answer.surfaces().empty()) {
+      a2ui::drawSurfaces(answer, answer.generation(), {}, "Assistant answer");
+    } else if (!result.message.empty()) {
+      ImGui::TextWrapped("%s", result.message.c_str());
     }
   }
 
@@ -178,7 +305,10 @@ void GuiManager::openA2uiReplay(const std::filesystem::path& file) {
 
 void GuiManager::drawAssistantSurfacesPanel() {
   const double now = ImGui::GetTime();
-  if (a2uiReplayPanel_) a2uiReplayPanel_->pollTiming(gpuTimingTool_, now);
+  if (a2uiReplayPanel_) {
+    a2uiReplayPanel_->pollTiming(gpuTimingTool_, now);
+    a2uiReplayPanel_->assistantSession.poll();
+  }
   if (!assistantSurfacesVisible_) return;
   if (!a2uiReplayPanel_) a2uiReplayPanel_ = std::make_shared<A2uiReplayPanelState>();
   auto& state = *a2uiReplayPanel_;
@@ -239,6 +369,10 @@ void GuiManager::drawAssistantSurfacesPanel() {
     if (ImGui::BeginTabBar("##AssistantSurfaceModes")) {
       if (ImGui::BeginTabItem("Live GPU timing")) {
         state.drawLiveTiming(gpuTimingTool_, now);
+        ImGui::EndTabItem();
+      }
+      if (ImGui::BeginTabItem("Live assistant")) {
+        state.drawLiveAssistant();
         ImGui::EndTabItem();
       }
       const auto replayTabFlags = state.selectReplayTab ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
