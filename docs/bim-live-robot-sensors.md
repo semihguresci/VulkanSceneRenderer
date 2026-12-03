@@ -225,6 +225,22 @@ device after the worker finishes. Seeks and stream changes stay on the worker.
 backend, device and fallback reason. Export receipts and encoded camera segment
 receipts record the selected encoder. [Hardware video diagnostics](renderer-telemetry.md#hardware-video)
 
+Run the four-track Windows comparison from a Visual Studio developer shell.
+Point `$x264` to an FFmpeg executable with the `libx264` encoder for generating
+the numbered fixtures. `$ffmpeg` and `$ffprobe` independently check the output.
+
+```powershell
+cmake --build $build --config Release --target VulkanSceneRenderer video_hardware_probe
+python tests/validation/video_hardware_runtime_regression.py --build-dir $build `
+  --output-dir out/video-hardware-comparison --x264 $x264 --ffmpeg $ffmpeg --ffprobe $ffprobe
+```
+
+Use `--backend cuda` for the NVIDIA backend or `--api-only` to run the codec
+comparison without the editor. Pass `--no-video-icd` with the manifest of a
+local Vulkan driver that exposes no video extensions to verify device fallback.
+The report records frame-ID and PTS parity, color differences, throughput,
+process memory and latency alongside the backend selected for each track.
+
 ### Save camera layouts and place recorded video
 
 Use **File → Save Project As…** to store the **Camera player** columns, pinned

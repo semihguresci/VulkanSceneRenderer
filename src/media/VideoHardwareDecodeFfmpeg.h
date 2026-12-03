@@ -10,6 +10,7 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
@@ -95,6 +96,12 @@ class HardwareDecode {
       throw HardwareDecodeFailure("Could not transfer the hardware-decoded frame for display.");
     if (!sws_isSupportedInput(static_cast<AVPixelFormat>(host->format)))
       throw HardwareDecodeFailure("The transferred hardware frame has no supported RGBA conversion.");
+    // FFmpeg applies right/bottom cropping to hardware frames before return.
+    // Left/top cropping remains pending until the frame is in host memory.
+    if (host->crop_left || host->crop_top || host->crop_right || host->crop_bottom) {
+      if (!preservesCropAlignment(*host) || av_frame_apply_cropping(host.get(), 0) < 0)
+        throw HardwareDecodeFailure("The hardware transfer cannot preserve the software decoder's frame crop.");
+    }
     av_frame_unref(&frame);
     av_frame_move_ref(&frame, host.get());
     if (info_.backend != backend_)
@@ -111,6 +118,21 @@ class HardwareDecode {
     VideoHardwareBackend backend;
     AVPixelFormat format;
   };
+
+  bool preservesCropAlignment(const AVFrame& host) const {
+    if (host.crop_left == 0 || host.format == sourceFormat_) return true;
+    const auto* source = av_pix_fmt_desc_get(sourceFormat_);
+    if (!source) return false;
+    int step[4]{};
+    av_image_fill_max_pixsteps(step, nullptr, source);
+    // The aligned software crop requires 32-byte plane offsets. A transfer
+    // layout such as NV12 can satisfy this at a smaller x than planar 4:2:0.
+    for (int plane = 0; plane < 4 && step[plane]; ++plane) {
+      const auto shift = plane == 1 || plane == 2 ? source->log2_chroma_w : 0;
+      if (((host.crop_left >> shift) * static_cast<size_t>(step[plane])) % 32 != 0) return false;
+    }
+    return true;
+  }
 
   static const AVCodecHWConfig* framesConfig(const AVCodec& codec, AVHWDeviceType type) {
     for (int index = 0; const auto* config = avcodec_get_hw_config(&codec, index); ++index)
