@@ -130,8 +130,8 @@ $fixture = 'tests/fixtures/robotics'
 Open the binding map and output recording in **BIM Equipment**. Use **BIM
 Twin Replay** to scrub the recording. The readings table shows the last accepted
 value for the selected occurrence with both timestamps and its reported quality.
-In **Follow file** mode, publish updated recordings by atomically replacing
-the watched file. Live age advances using local monotonic time elapsed since
+With **Follow JSON snapshots** enabled, publish updated recordings by
+atomically replacing the watched file. Live age advances using local monotonic time elapsed since
 the newest gateway receipt was loaded. The latest known receipt anchors that
 estimate in the feed's clock domain. Scrubbing uses the exact recorded timing.
 
@@ -143,3 +143,12 @@ shell with a Ninja Release build of `VulkanSceneRenderer` and
 python tests/validation/bim_equipment_windows_runtime_regression.py `
     --build-dir out/build/windows-release --output-dir out/equipment-replay
 ```
+
+With Mosquitto and the [MQTT adapter's Python dependencies](bim-twin-mqtt.md)
+installed, add `--mqtt-broker $mosquitto` with the path to `mosquitto.exe`.
+This checks the two bound readings in the native dock while the adapter
+publishes snapshots to disk. The test stops its loopback broker, checks that
+the readings become stale, restarts the broker, and checks that the same
+editor follows the recovered values. It then seeks the recorded observations
+and compares both displayed readings with the CLI. The output contains
+live and replay PNGs and a `results.json` report.

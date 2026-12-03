@@ -45,8 +45,8 @@ terminal. Their timestamps are milliseconds in the example's gateway clock.
 ```
 
 Load the IFC and bindings in **BIM Equipment**, select the door, and open
-`out/doorway-mqtt.json` with **Follow file** enabled. Publish later readings
-using the same clock to see the values change. Stopping the broker lets the
+`out/doorway-mqtt.json` with **Follow JSON snapshots** enabled. Publish later
+readings using the same clock to see the values change. Stopping the broker lets the
 readings age while the subscriber reconnects. Ctrl+C stops the subscriber,
 drains its local queue, and publishes any remaining accepted readings.
 [Equipment bindings and timeline replay](bim-twin-ingest.md#bind-equipment-channels)

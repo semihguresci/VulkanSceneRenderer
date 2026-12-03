@@ -48,7 +48,7 @@ SNAPSHOT = r'''
         if (!bimTwin_) throw std::invalid_argument("No BIM twin replay to sample");
         bimTwin_->playing = false;
         bimTwin_->followLatest = false;
-        bimTwin_->sample = bimTwin_->replay->sample(request.at("time").get<uint64_t>());
+        seekBimTwinReplay(request.at("time").get<uint64_t>());
       } else if (action != "snapshot") throw std::invalid_argument("Unrecognized equipment probe command");
     } catch (const std::exception& error) { probeError = error.what(); }
   }
@@ -294,7 +294,7 @@ def open_recording(editor, recording, follow=False):
     editor.press('Recording', PANEL)
     editor.enter('##EquipmentRecordingPath', recording, PANEL)
     if follow:
-        editor.press('Follow file', PANEL)
+        editor.press('Follow JSON snapshots', PANEL)
     editor.press('Open recording', PANEL)
     editor.state('opened equipment recording', lambda state: state['clock'] == CLOCK and
                  state['following'] == follow and state['recordingPath'] and Path(state['recordingPath']) == recording)
@@ -317,20 +317,23 @@ def verify_at_time(editor, work, cli_path, recording, occurrence, when, expectat
         assert event['receivedTimestampNanoseconds'] == event['timestampNanoseconds'] + LAG, event
         assert (event['payload']['quality'], event['payload']['value']) == (quality, value), event
 
-    def observed_table():
-        state = editor.keyboard('wait', frames=3)
-        rows = state.get('displayedReadings', {})
-        return rows if set(rows) == {PRESSURE, CONTACT} else None
-
-    table = editor.wait('equipment rows drawn', observed_table, timeout=12)
-    for channel, (quality, value, stale) in expectations.items():
-        label = 'Stale' if stale else quality.title()
-        assert table[channel]['quality'] == label, table
-        display = '—' if value is None else f'{value:g} kPa' if isinstance(value, (int, float)) else value
-        assert table[channel]['value'] == display, table
+    table = verify_displayed_readings(editor, expectations)
     if named in {'zero', 'stale', 'recovered'}:
         editor.capture(f'reading-{named}.png')
     return {'timestampNanoseconds': when, 'readings': observed['readings'], 'displayedReadings': table}
+
+
+def verify_displayed_readings(editor, expectations):
+    expected = {}
+    for channel, (quality, value, stale) in expectations.items():
+        display = '—' if value is None else f'{value:g} kPa' if isinstance(value, (int, float)) else value
+        expected[channel] = {'quality': 'Stale' if stale else quality.title(), 'value': display}
+
+    def observed_table():
+        rows = editor.keyboard('wait', frames=3).get('displayedReadings', {})
+        return rows if rows == expected else None
+
+    return editor.wait(f'equipment rows drawn with {expected}', observed_table, timeout=12)
 
 
 def verify_follow(exe, work, model, bindings, prefix, full):
@@ -385,12 +388,107 @@ def exercise(exe, tool, work, model, revision):
                                       'bindingFile': original_bindings, 'cursorChecks': results, 'liveRecovery': live})
 
 
+def observe_live_mqtt(editor, occurrence, stage, timestamp, expectations):
+    def matches(state):
+        readings = {reading['channel']: reading for reading in state['readings']}
+        if not state['following'] or state['time'] != timestamp or set(readings) != set(expectations):
+            return False
+        for channel, (quality, value, stale) in expectations.items():
+            row = readings[channel]
+            event = row['event']
+            if not event or (event['payload']['quality'], event['payload']['value'], row['stale']) != (
+                    quality, value, stale):
+                return False
+        return True
+
+    observed = editor.state(stage, matches)
+    events = [row['event'] for row in observed['readings']]
+    assert max(event['timestampNanoseconds'] for event in events) == timestamp, observed
+    for event in events:
+        assert event['entityId'] == occurrence and event['source'] == SOURCE, event
+        assert event['receivedTimestampNanoseconds'] == event['timestampNanoseconds'] + LAG, event
+    table = verify_displayed_readings(editor, expectations)
+    editor.capture(f'{stage}.png')
+    return {'timestampNanoseconds': timestamp, 'readings': observed['readings'], 'displayedReadings': table}
+
+
+def exercise_mqtt(exe, tool, work, model, revision, broker_exe):
+    import sys
+
+    import paho.mqtt.client as mqtt
+
+    import bim_twin_mqtt_broker_regression as loopback
+
+    (work / 'vk_layer_settings.txt').write_text('khronos_validation.validate_sync = true\n', encoding='ascii')
+    bindings = FIXTURES / 'doorway-equipment-bindings.json'
+    recording, adapter_config, broker_config = (work / name for name in ('mqtt-recording.json', 'mqtt.json', 'broker.conf'))
+    port = loopback.free_loopback_port()
+    broker_config.write_text(f'listener {port} 127.0.0.1\nallow_anonymous true\npersistence false\n', encoding='ascii')
+    settings = loopback.configuration(port)
+    settings['clock']['id'] = CLOCK
+    write_json(adapter_config, settings)
+    command = [sys.executable, '-Bu', REPO / 'tools' / 'bim_twin_mqtt.py', '--config', adapter_config,
+               '--model', model, '--bindings', bindings, '--output', recording, '--tool', tool,
+               '--stale-after-ns', loopback.STALE_NS, '--checkpoint-interval', '0.25', '--duration', '35']
+
+    initial = {PRESSURE: ('good', 0, False), CONTACT: ('good', 'open', False)}
+    missing = {PRESSURE: ('missing', None, False), CONTACT: ('good', 'open', False)}
+    stale = {PRESSURE: ('missing', None, True), CONTACT: ('good', 'open', True)}
+    recovered = {PRESSURE: ('good', 32.5, False), CONTACT: ('good', 'closed', False)}
+
+    def publish(timestamp, values):
+        with loopback.publisher(mqtt, port) as publisher:
+            for channel, (quality, value, _) in values.items():
+                reading = loopback.Reading(channel, value, timestamp, timestamp + LAG, quality)
+                loopback.publish(publisher, reading.topic, reading.mqtt_payload())
+
+    def wait_for_event_count(count, process):
+        loopback.wait_for(lambda: recording.exists() and len(json.loads(recording.read_bytes())['events']) == count,
+                          f'atomic MQTT checkpoint with {count} events', process=process)
+
+    with editor_session(exe, work / 'editor', model, work) as editor:
+        occurrence = equipment(editor, revision)
+        open_bindings(editor, bindings)
+        with loopback.broker(broker_exe, broker_config, port, work, 'broker-first') as first_broker:
+            with loopback.child(command, work, 'adapter') as adapter:
+                status = loopback.StatusLog(work / 'adapter.stdout.log')
+                loopback.wait_for(lambda: status.count('subscribed') == 1, 'MQTT subscription', process=adapter)
+                publish(INITIAL // 2, {PRESSURE: ('good', 9, False), CONTACT: ('good', 'closed', False)})
+                wait_for_event_count(2, adapter)
+                open_recording(editor, recording, follow=True)
+                # Publish fresh values once the editor has started following the snapshot.
+                publish(INITIAL, initial)
+                wait_for_event_count(4, adapter)
+                live = [observe_live_mqtt(editor, occurrence, 'live-baseline', INITIAL, initial)]
+                publish(MISSING, {PRESSURE: missing[PRESSURE]})
+                wait_for_event_count(5, adapter)
+                loopback.stop_owned_process(first_broker)
+                loopback.wait_for(lambda: status.count('disconnected') == 1, 'broker outage', process=adapter)
+                live.append(observe_live_mqtt(editor, occurrence, 'live-outage', MISSING, stale))
+                with loopback.broker(broker_exe, broker_config, port, work, 'broker-restart'):
+                    loopback.wait_for(lambda: status.count('subscribed') >= 2, 'broker resubscription', process=adapter)
+                    publish(RECOVERED, recovered)
+                    wait_for_event_count(7, adapter)
+                    live.append(observe_live_mqtt(editor, occurrence, 'live-recovered', RECOVERED, recovered))
+                    assert adapter.poll() is None
+                    cursors = ((INITIAL, initial), (MISSING, missing), (STALE, stale), (RECOVERED, recovered))
+                    replay = [verify_at_time(editor, work, tool, recording, occurrence, timestamp, values)
+                              for timestamp, values in cursors]
+                    assert adapter.wait(timeout=45) == 0, work / 'adapter.stderr.log'
+                    assert status.count('closed') == 1, work / 'adapter.stdout.log'
+                    results = {'passed': True, 'build': editor.command('snapshot')['build'],
+                               'subscriptions': status.count('subscribed'),
+                               'disconnections': status.count('disconnected'), 'live': live, 'cursorChecks': replay}
+    write_json(work / 'results.json', results)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-dir', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--expected-revision')
     parser.add_argument('--probe-exe', type=Path)
+    parser.add_argument('--mqtt-broker', type=Path, help='Run the live editor check with a local Mosquitto executable')
     parser.add_argument('--generate-only', action='store_true')
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -405,8 +503,13 @@ def main():
         raise RuntimeError('This replay uses a native Windows renderer')
     build = args.build_dir.resolve(strict=True)
     probe = args.probe_exe.resolve(strict=True) if args.probe_exe else build_probe(build, work)
-    exercise(probe, (build / 'BimRoboticsTwin.exe').resolve(strict=True), work, model, args.expected_revision)
-    print('PASS native BIM equipment authoring, persisted bindings, CLI/replay parity, and live recovery', flush=True)
+    tool = (build / 'BimRoboticsTwin.exe').resolve(strict=True)
+    if args.mqtt_broker:
+        exercise_mqtt(probe, tool, work, model, args.expected_revision, args.mqtt_broker.resolve(strict=True))
+        print('PASS native live MQTT editor baseline, broker outage and recovery, and exact replay', flush=True)
+    else:
+        exercise(probe, tool, work, model, args.expected_revision)
+        print('PASS native BIM equipment authoring, persisted bindings, CLI/replay parity, and live recovery', flush=True)
 
 
 if __name__ == '__main__':
