@@ -1,0 +1,28 @@
+{
+  "schema": "container.bim-twin-opcua",
+  "version": 1,
+  "endpoint": {"url": "opc.tcp://127.0.0.1:4841/doorway/"},
+  "clock": {"observation": "source-or-server", "receipt": "client-arrival"},
+  "subscription": {"publishingIntervalMs": 250},
+  "nodes": [
+    {
+      "namespaceUri": "urn:container:doorway",
+      "identifierType": "string",
+      "identifier": "hydraulic-pressure",
+      "source": "fixture:door-controller",
+      "channel": "pressure",
+      "unit": "kPa",
+      "samplingIntervalMs": 100
+    },
+    {
+      "namespaceUri": "urn:container:doorway",
+      "identifierType": "numeric",
+      "identifier": 101,
+      "source": "fixture:door-controller",
+      "channel": "contact",
+      "unit": "",
+      "trueValue": "open",
+      "falseValue": "closed"
+    }
+  ]
+}
