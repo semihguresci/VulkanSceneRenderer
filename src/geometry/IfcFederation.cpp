@@ -227,21 +227,40 @@ struct GeometryIds {
   uint32_t nextOccurrence{1};
 };
 
+struct RemappedGeometry {
+  size_t materialBase{};
+  std::unordered_map<uint32_t, uint32_t> meshIds;
+  bool appended{};
+};
+
 class SourceRemap {
 public:
   SourceRemap(const IfcFederationSource& source, const IfcFederationSourceReceipt& receipt,
               dotbim::Model& result, GeometryIds& ids, std::stop_token stop)
-      : source_(source.model), result_(result), key_(receipt.key), ids_(ids), stop_(stop),
-        worldFromImported_(detail::federationFromImported(*receipt.federationFromProjectMetres,
-                                                        *receipt.metresPerImportedUnit)),
+      : SourceRemap(source.model, receipt.key, detail::federationFromImported(
+            *receipt.federationFromProjectMetres, *receipt.metresPerImportedUnit), result, ids, stop) {}
+
+  SourceRemap(const dotbim::Model& source, std::string_view key, const glm::dmat4& worldFromImported,
+              dotbim::Model& result, GeometryIds& ids, std::stop_token stop, RemappedGeometry* shared = nullptr)
+      : source_(source), result_(result), key_(key), ids_(ids), stop_(stop), worldFromImported_(worldFromImported),
         vertexBase_(result.vertices.size()), indexBase_(result.indices.size()),
-        materialBase_(result.materials.size()) {}
+        geometry_(shared ? *shared : localGeometry_), authored_(shared != nullptr) {}
 
   void append() {
+    checkedSize(result_.elements.size() + source_.elements.size());
+    if (!geometry_.appended) appendGeometry();
+    indexProducts();
+    appendDrawables();
+    appendSemanticProducts();
+    appendRelationships();
+  }
+
+private:
+  void appendGeometry() {
+    geometry_.materialBase = result_.materials.size();
     shiftedIndex(static_cast<uint32_t>(checkedSize(source_.vertices.size())), vertexBase_);
     shiftedIndex(static_cast<uint32_t>(checkedSize(source_.indices.size())), indexBase_);
-    shiftedIndex(static_cast<uint32_t>(checkedSize(source_.materials.size())), materialBase_);
-    checkedSize(result_.elements.size() + source_.elements.size());
+    shiftedIndex(static_cast<uint32_t>(checkedSize(source_.materials.size())), geometry_.materialBase);
     appendRecords(result_.vertices, std::span(source_.vertices), stop_);
     appendRecords(result_.materials, std::span(source_.materials), stop_);
     for (const auto index : source_.indices) {
@@ -255,13 +274,9 @@ public:
     appendRanges(source_.nativePointRanges, result_.nativePointRanges);
     appendRanges(source_.nativeCurveRanges, result_.nativeCurveRanges);
     appendRanges(source_.meshletClusters, result_.meshletClusters);
-    indexProducts();
-    appendDrawables();
-    appendSemanticProducts();
-    appendRelationships();
+    geometry_.appended = true;
   }
 
-private:
   static size_t checkedSize(size_t size) {
     if (size >= kInvalidIndex)
       throw std::runtime_error("The IFC federation exceeds renderer index capacity.");
@@ -276,7 +291,7 @@ private:
           range.indexCount > source_.indices.size() - range.firstIndex) {
         throw std::runtime_error("An IFC mesh range is outside its source indices.");
       }
-      range.meshId = allocateId(meshIds_, range.meshId, ids_.nextMesh);
+      range.meshId = allocateId(geometry_.meshIds, range.meshId, ids_.nextMesh);
       range.firstIndex = shiftedIndex(range.firstIndex, indexBase_);
       output.push_back(range);
     }
@@ -345,15 +360,18 @@ private:
   }
 
   void appendDrawables() {
+    size_t index{};
     for (auto row : source_.elements) {
       util::checkModelImportCancellation(stop_);
-      if (!meshIds_.contains(row.meshId) || row.sourceId.empty())
+      ++index;
+      if (authored_ && row.sourceId.empty()) row.sourceId = "drawable/" + std::to_string(index);
+      if (!geometry_.meshIds.contains(row.meshId) || row.sourceId.empty())
         throw std::runtime_error("An IFC drawable has no source mesh or STEP identity.");
-      row.meshId = meshIds_.at(row.meshId);
+      row.meshId = geometry_.meshIds.at(row.meshId);
       if (row.materialIndex != kInvalidIndex) {
         if (row.materialIndex >= source_.materials.size())
           throw std::runtime_error("An IFC drawable references a missing source material.");
-        row.materialIndex = shiftedIndex(row.materialIndex, materialBase_);
+        row.materialIndex = shiftedIndex(row.materialIndex, geometry_.materialBase);
       }
       if (row.surfaceOccurrenceId)
         row.surfaceOccurrenceId = allocateId(occurrenceIds_, row.surfaceOccurrenceId, ids_.nextOccurrence);
@@ -435,8 +453,9 @@ private:
   glm::dmat4 worldFromImported_;
   size_t vertexBase_;
   size_t indexBase_;
-  size_t materialBase_;
-  std::unordered_map<uint32_t, uint32_t> meshIds_;
+  RemappedGeometry localGeometry_;
+  RemappedGeometry& geometry_;
+  bool authored_;
   std::unordered_map<uint32_t, uint32_t> occurrenceIds_;
   std::unordered_map<std::string_view, std::string_view> uniqueIdsByGuid_;
 };
@@ -532,6 +551,43 @@ IfcFederationResult ComposeIfcFederation(std::span<const IfcFederationInput> sou
       SourceRemap(*input.source, receipt, model, ids, stop).append();
   }
   return result;
+}
+
+dotbim::Model ComposeAuthoredBim(const dotbim::Model* base, std::span<const AuthoredBimInput> instances,
+                                std::stop_token stop) {
+  util::checkModelImportCancellation(stop);
+  dotbim::Model model = base ? *base : dotbim::Model{};
+  model.importReport.sourceFormat = "Authored BIM";
+  GeometryIds ids;
+  const auto reserveMeshIds = [&](const auto& ranges) {
+    for (const auto& row : ranges) {
+      if (row.meshId == kInvalidIndex)
+        throw std::runtime_error("The base BIM model exceeds renderer mesh ID capacity.");
+      ids.nextMesh = std::max(ids.nextMesh, row.meshId + 1);
+    }
+  };
+  reserveMeshIds(model.meshRanges);
+  reserveMeshIds(model.nativePointRanges);
+  reserveMeshIds(model.nativeCurveRanges);
+  reserveMeshIds(model.meshletClusters);
+  for (const auto& row : model.elements) {
+    if (row.surfaceOccurrenceId == kInvalidIndex)
+      throw std::runtime_error("The base BIM model exceeds renderer occurrence capacity.");
+    ids.nextOccurrence = std::max(ids.nextOccurrence, row.surfaceOccurrenceId + 1);
+  }
+  std::unordered_map<const dotbim::Model*, RemappedGeometry> geometry;
+  std::unordered_set<std::string_view> keys;
+  for (const auto& instance : instances) {
+    util::checkModelImportCancellation(stop);
+    if (!instance.asset || instance.key.empty() || !keys.insert(instance.key).second)
+      throw std::invalid_argument("Authored BIM instances need an asset and a unique instance key.");
+    const auto determinant = glm::determinant(glm::dmat3(instance.rendererFromImported));
+    if (!affine(instance.rendererFromImported) || !std::isfinite(determinant) || determinant == 0.0)
+      throw std::invalid_argument("An authored BIM placement is outside the renderer coordinate range.");
+    auto& remapped = geometry[instance.asset];
+    SourceRemap(*instance.asset, instance.key, instance.rendererFromImported, model, ids, stop, &remapped).append();
+  }
+  return model;
 }
 
 } // namespace container::geometry::ifc

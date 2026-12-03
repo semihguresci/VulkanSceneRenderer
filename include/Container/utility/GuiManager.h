@@ -68,6 +68,7 @@
 #include "Container/utility/SurveyDeviation.h"
 #include "Container/utility/SurveyRegistration.h"
 #include "Container/utility/ReviewProject.h"
+#include "Container/utility/ReviewSceneObjectControls.h"
 #include "Container/utility/GuiDebugState.h"
 #include "Container/utility/RendererDiagnosticsLogs.h"
 #include "Container/utility/PhysicsControls.h"
@@ -1570,6 +1571,7 @@ public:
     return std::exchange(linkedSceneSaveRequest_, std::nullopt);
   }
   void setReviewProjectUiState(ReviewProjectUiState state);
+  [[nodiscard]] ReviewSceneObjectControls& reviewSceneObjectControls() noexcept { return reviewSceneObjectControls_; }
   [[nodiscard]] std::optional<ReviewProjectRequest> consumeReviewProjectRequest() {
     return std::exchange(reviewProjectRequest_, std::nullopt);
   }
@@ -2355,6 +2357,7 @@ private:
   std::optional<std::string> sceneSaveRequest_{};
   std::optional<std::string> linkedSceneSaveRequest_{};
   ReviewProjectUiState reviewProjectUiState_{};
+  ReviewSceneObjectControls reviewSceneObjectControls_;
   std::optional<ReviewProjectRequest> reviewProjectRequest_{};
   ReviewInspectionUiState reviewInspectionUiState_;
   std::optional<ReviewInspectionRequest> reviewInspectionRequest_;

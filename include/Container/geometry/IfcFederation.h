@@ -75,4 +75,16 @@ struct IfcFederationResult {
 [[nodiscard]] IfcFederationResult ComposeIfcFederation(
     std::span<const IfcFederationInput> sources, std::stop_token stop = {});
 
+struct AuthoredBimInput {
+  std::string key;
+  const dotbim::Model* asset{};
+  glm::dmat4 rendererFromImported{1.0};
+};
+
+// Project placement is explicit in renderer units. Native site federation
+// retains its separate metre, CRS and rigid alignment requirements.
+[[nodiscard]] dotbim::Model ComposeAuthoredBim(
+    const dotbim::Model* base, std::span<const AuthoredBimInput> instances,
+    std::stop_token stop = {});
+
 } // namespace container::geometry::ifc

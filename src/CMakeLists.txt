@@ -154,6 +154,8 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererMsaa.cpp
     renderer/core/RendererFrontend.cpp
     renderer/core/RendererFrontendReviewProject.cpp
+    renderer/core/RendererFrontendReviewSceneObjects.cpp
+    renderer/core/RendererFrontendReviewSceneBim.cpp
     renderer/core/RendererFrontendConstructionSchedule.cpp
     renderer/core/RendererFrontendBimIdsValidation.cpp
     renderer/core/RendererFrontendIfcFederation.cpp

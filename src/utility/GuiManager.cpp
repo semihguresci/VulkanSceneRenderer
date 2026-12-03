@@ -10576,6 +10576,7 @@ void GuiManager::drawSceneControls(
         editHistoryRequest_ = EditHistoryRequest::Redo;
       ImGui::EndMenu();
     }
+    reviewSceneObjectControls_.drawCreateMenu();
     if (ImGui::BeginMenu("View")) {
       if (ImGui::MenuItem("Scene controls", nullptr, *sceneControlsVisible_))
         expandControls = !*sceneControlsVisible_;
@@ -10631,6 +10632,8 @@ void GuiManager::drawSceneControls(
         setVideoExportVisible(!videoExportVisible_);
       if (ImGui::MenuItem("Camera player", nullptr, liveCamerasVisible_))
         setLiveCamerasVisible(!liveCamerasVisible_);
+      if (ImGui::MenuItem(kReviewSceneObjectWindow, nullptr, reviewSceneObjectControls_.visible()))
+        reviewSceneObjectControls_.setVisible(!reviewSceneObjectControls_.visible());
       if (ImGui::MenuItem(kBimEquipmentWindow, nullptr, bimEquipmentVisible_))
         setBimEquipmentVisible(!bimEquipmentVisible_);
       ImGui::Separator();

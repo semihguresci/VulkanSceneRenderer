@@ -188,6 +188,7 @@ add_library(VulkanSceneRenderer_ui
     AssistantLightEditPanel.cpp
     VideoPlayerControls.cpp
     CameraWorkspaceControls.cpp
+    ReviewSceneObjectControls.cpp
     GltfAnimationControls.cpp
     LightEditControls.cpp
     BcfArchiveMerge.cpp

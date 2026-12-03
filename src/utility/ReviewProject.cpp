@@ -36,6 +36,7 @@ constexpr uint32_t kInspectionVersion = 6;
 constexpr uint32_t kExplosionVersion = 7;
 constexpr uint32_t kAssemblyPartsVersion = 8;
 constexpr uint32_t kConstructionScheduleVersion = 9;
+constexpr uint32_t kSceneObjectsVersion = 10;
 constexpr size_t kMaxProjectBytes = 32 * 1024 * 1024;
 constexpr size_t kMaxPathBytes = 32768;
 constexpr size_t kMaxSources = 1024;
@@ -43,6 +44,9 @@ constexpr size_t kMaxDependencies = 65536;
 constexpr size_t kMaxAnnotations = 4096;
 constexpr size_t kMaxMeasurements = 16384;
 constexpr size_t kMaxMeasurementAnchors = 65536;
+constexpr size_t kMaxSceneTextTotalBytes = 4 * 1024 * 1024;
+constexpr size_t kMaxSceneNodeDepth = 256;
+constexpr double kMaxSceneCoordinate = 1e12;
 
 using namespace std::string_view_literals;
 constexpr std::array kMeasurementKinds{"twoPoint"sv, "chained"sv, "pointAngle"sv, "edgeAngle"sv,
@@ -60,6 +64,8 @@ constexpr std::array kCircleModes{"rimPoints"sv, "closedBoundary"sv};
 constexpr std::array kThicknessModes{"inwardNormal"sv, "explicitWorld"sv};
 constexpr std::array kBimScheduleTracks{"planned"sv, "actual"sv};
 constexpr std::array kBimScheduleActions{"install"sv, "remove"sv, "temporary"sv};
+constexpr std::array kSceneAssetKinds{"gltf"sv, "bim"sv, "image"sv};
+constexpr std::array kSceneNodeKinds{"model"sv, "point"sv, "polyline"sv, "sign"sv, "image"sv, "note"sv};
 constexpr std::array kInspectionUnits{"m"sv, "cm"sv, "mm"sv, "m^2"sv, "cm^2"sv, "mm^2"sv,
                                      "m^3"sv, "cm^3"sv, "mm^3"sv, "deg"sv, "rad"sv};
 constexpr std::array kInspectionCanonicalUnits{"m"sv, "m"sv, "m"sv, "m^2"sv, "m^2"sv, "m^2"sv,
@@ -188,6 +194,26 @@ Json WriteFingerprint(const ContentFingerprint &fingerprint) {
   return {{"sha256", fingerprint.digest}, {"byteSize", fingerprint.byteSize}};
 }
 
+std::vector<ReviewProjectDependency> ReadDependencies(const Json &dependencies, size_t &remainingDeps) {
+  if (!dependencies.is_array() || dependencies.size() > remainingDeps) Invalid("too many dependencies");
+  remainingDeps -= dependencies.size();
+  std::vector<ReviewProjectDependency> result;
+  result.reserve(dependencies.size());
+  for (const auto &dependency : dependencies) {
+    Fields(dependency, 2, "dependency");
+    result.push_back({ReadPath(dependency.at("path")), ReadFingerprint(dependency.at("fingerprint"))});
+  }
+  return result;
+}
+
+Json WriteDependencies(const std::vector<ReviewProjectDependency> &dependencies) {
+  auto result = Json::array();
+  for (const auto &dependency : dependencies)
+    result.push_back({{"path", GenericPath(dependency.path.lexically_normal())},
+                      {"fingerprint", WriteFingerprint(dependency.fingerprint)}});
+  return result;
+}
+
 std::string_view KindName(ReviewProjectSourceKind kind) {
   switch (kind) {
     case ReviewProjectSourceKind::PrimaryGltf: return "primaryGltf";
@@ -225,27 +251,92 @@ ReviewProjectSource ReadSource(const Json &value, const fs::path &directory, siz
     for (size_t i = 0; i < entries.size(); ++i) entries[i] = ReadNumber(matrix[i]);
   }
 
-  const auto &dependencies = value.at("dependencies");
-  if (!dependencies.is_array() || dependencies.size() > remainingDeps) Invalid("too many dependencies");
-  remainingDeps -= dependencies.size();
-  for (const auto &dependency : dependencies) {
-    Fields(dependency, 2, "dependency");
-    source.dependencies.push_back({ReadPath(dependency.at("path")), ReadFingerprint(dependency.at("fingerprint"))});
-  }
+  source.dependencies = ReadDependencies(value.at("dependencies"), remainingDeps);
   return source;
 }
 
 Json WriteSource(const ReviewProjectSource &source, const fs::path &directory) {
-  Json dependencies = Json::array();
-  for (const auto &dependency : source.dependencies) {
-    dependencies.push_back({{"path", GenericPath(dependency.path.lexically_normal())},
-                            {"fingerprint", WriteFingerprint(dependency.fingerprint)}});
-  }
   return {{"key", source.key}, {"kind", KindName(source.kind)}, {"path", StorePath(source.path, directory)},
           {"fingerprint", WriteFingerprint(source.fingerprint)}, {"importScale", source.importScale},
           {"metresPerSourceUnit", WriteOptional(source.metresPerSourceUnit)},
           {"placementTranslation", source.placementTranslation}, {"gltfScene", WriteOptional(source.gltfScene)},
-          {"placementMatrix", WriteOptional(source.placementMatrix)}, {"dependencies", std::move(dependencies)}};
+          {"placementMatrix", WriteOptional(source.placementMatrix)}, {"dependencies", WriteDependencies(source.dependencies)}};
+}
+
+template <size_t Size>
+std::array<double, Size> ReadSceneCoordinates(const Json &value, std::string_view field) {
+  if (!value.is_array() || value.size() != Size) Invalid("invalid authored " + std::string(field));
+  std::array<double, Size> result;
+  for (size_t i = 0; i < Size; ++i) result[i] = ReadNumber(value[i]);
+  return result;
+}
+
+ReviewSceneObjects ReadSceneObjects(const Json &value, const fs::path &directory, size_t &remainingDeps) {
+  Fields(value, 2, "authored scene objects");
+  const auto &assets = value.at("assets");
+  const auto &nodes = value.at("nodes");
+  if (!assets.is_array() || !nodes.is_array() || assets.size() > kMaxReviewSceneAssets ||
+      nodes.size() > kMaxReviewSceneNodes || (assets.empty() && nodes.empty()))
+    Invalid("expected a bounded nonempty authored scene");
+  ReviewSceneObjects objects;
+  objects.assets.reserve(assets.size());
+  objects.nodes.reserve(nodes.size());
+  for (const auto &asset : assets) {
+    Fields(asset, 9, "authored asset");
+    objects.assets.push_back({
+        .id = asset.at("id").get<std::string>(),
+        .kind = ReadEnum<ReviewSceneAssetKind>(asset.at("kind"), kSceneAssetKinds, "unknown authored asset kind"),
+        .path = ResolvePath(ReadPath(asset.at("path")), directory),
+        .fingerprint = ReadFingerprint(asset.at("fingerprint")),
+        .dependencies = ReadDependencies(asset.at("dependencies"), remainingDeps),
+        .metresPerSourceUnit = ReadOptionalNumber(asset.at("metresPerSourceUnit")),
+        .gltfScene = ReadIndex(asset.at("gltfScene")),
+        .width = ReadUnsigned<uint32_t>(asset.at("width")), .height = ReadUnsigned<uint32_t>(asset.at("height")),
+    });
+  }
+  size_t remainingVertices = kMaxReviewSceneVertices;
+  for (const auto &node : nodes) {
+    Fields(node, 10, "authored node");
+    const auto &parent = node.at("parent");
+    const auto &asset = node.at("asset");
+    const auto &vertices = node.at("vertices");
+    if (!vertices.is_array() || vertices.size() > kMaxReviewSceneVerticesPerNode || vertices.size() > remainingVertices)
+      Invalid("too many authored vertices");
+    remainingVertices -= vertices.size();
+    ReviewSceneNode object{
+        .id = ReadUnsigned<uint64_t>(node.at("id")), .name = node.at("name").get<std::string>(),
+        .kind = ReadEnum<ReviewSceneNodeKind>(node.at("kind"), kSceneNodeKinds, "unknown authored node kind"),
+        .visible = node.at("visible").get<bool>(),
+        .parent = parent.is_null() ? std::nullopt : std::optional{ReadUnsigned<uint64_t>(parent)},
+        .asset = asset.is_null() ? std::nullopt : std::optional{asset.get<std::string>()},
+        .localTransform = ReadSceneCoordinates<16>(node.at("localTransform"), "local transform"),
+        .vertices = {}, .text = node.at("text").get<std::string>(),
+        .dimensions = ReadSceneCoordinates<2>(node.at("dimensions"), "dimensions"),
+    };
+    object.vertices.reserve(vertices.size());
+    for (const auto &vertex : vertices) object.vertices.push_back(ReadSceneCoordinates<3>(vertex, "vertex"));
+    objects.nodes.push_back(std::move(object));
+  }
+  return objects;
+}
+
+Json WriteSceneObjects(const ReviewSceneObjects &objects, const fs::path &directory) {
+  auto assets = Json::array();
+  auto nodes = Json::array();
+  for (const auto &asset : objects.assets) {
+    assets.push_back({{"id", asset.id}, {"kind", EnumName(asset.kind, kSceneAssetKinds)},
+        {"path", StorePath(asset.path, directory)}, {"fingerprint", WriteFingerprint(asset.fingerprint)},
+        {"dependencies", WriteDependencies(asset.dependencies)},
+        {"metresPerSourceUnit", WriteOptional(asset.metresPerSourceUnit)}, {"gltfScene", WriteOptional(asset.gltfScene)},
+        {"width", asset.width}, {"height", asset.height}});
+  }
+  for (const auto &node : objects.nodes) {
+    nodes.push_back({{"id", node.id}, {"name", node.name}, {"kind", EnumName(node.kind, kSceneNodeKinds)},
+        {"visible", node.visible}, {"parent", WriteOptional(node.parent)}, {"asset", WriteOptional(node.asset)},
+        {"localTransform", node.localTransform}, {"vertices", node.vertices},
+        {"text", node.text}, {"dimensions", node.dimensions}});
+  }
+  return {{"assets", std::move(assets)}, {"nodes", std::move(nodes)}};
 }
 
 ReviewProjectSelection ReadSelection(const Json &value) {
@@ -987,6 +1078,158 @@ void ValidateConstructionSchedule(const BimConstructionSchedule &schedule,
   }
 }
 
+void ValidateDependencies(const std::vector<ReviewProjectDependency> &entries, size_t &remainingDeps) {
+  if (entries.size() > remainingDeps) Invalid("too many dependencies");
+  remainingDeps -= entries.size();
+  std::unordered_set<std::string> paths;
+  for (const auto &dependency : entries) {
+    ValidatePath(dependency.path);
+    ValidateFingerprint(dependency.fingerprint);
+    if (!paths.insert(GenericPath(dependency.path.lexically_normal())).second) Invalid("duplicate source dependency");
+  }
+}
+
+bool ValidSceneUtf8(std::string_view text, bool multiline) {
+  for (size_t position = 0; position < text.size();) {
+    const auto first = static_cast<unsigned char>(text[position++]);
+    if (first < 0x80) {
+      if (first == 0x7f || (first < 0x20 &&
+          !(multiline && (first == '\n' || first == '\r' || first == '\t')))) return false;
+      continue;
+    }
+    if (first < 0xc2 || first > 0xf4) return false;
+    const size_t following = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
+    if (following > text.size() - position) return false;
+    const auto second = static_cast<unsigned char>(text[position]);
+    if ((first == 0xe0 && second < 0xa0) || (first == 0xed && second > 0x9f) ||
+        (first == 0xf0 && second < 0x90) || (first == 0xf4 && second > 0x8f)) return false;
+    for (size_t i = 0; i < following; ++i) {
+      const auto continuation = static_cast<unsigned char>(text[position++]);
+      if ((continuation & 0xc0) != 0x80) return false;
+    }
+  }
+  return true;
+}
+
+bool BoundedSceneCoordinate(double value) {
+  return std::isfinite(value) && std::abs(value) <= kMaxSceneCoordinate;
+}
+
+void ValidateSceneTransform(const std::array<double, 16> &matrix) {
+  if (!std::ranges::all_of(matrix, BoundedSceneCoordinate) ||
+      matrix[3] != 0.0 || matrix[7] != 0.0 || matrix[11] != 0.0 || matrix[15] != 1.0)
+    Invalid("authored local transform must be a bounded affine matrix");
+  // Normalize each basis column before testing the determinant. Uniformly
+  // small or large placements can be invertible while near parallel bases are not usable.
+  std::array<std::array<double, 3>, 3> basis;
+  for (size_t i = 0; i < basis.size(); ++i) {
+    const auto *column = matrix.data() + i * 4;
+    const auto length = std::hypot(column[0], column[1], column[2]);
+    if (length < 1e-12) Invalid("authored local transform must be invertible");
+    for (size_t j = 0; j < basis[i].size(); ++j) basis[i][j] = column[j] / length;
+  }
+  const auto &[a, b, c] = basis;
+  const auto determinant = a[0] * (b[1] * c[2] - b[2] * c[1]) +
+                           a[1] * (b[2] * c[0] - b[0] * c[2]) +
+                           a[2] * (b[0] * c[1] - b[1] * c[0]);
+  if (std::abs(determinant) < 1e-12) Invalid("authored local transform must be invertible");
+}
+
+void ValidateSceneObjects(const ReviewSceneObjects &objects, size_t &remainingDeps) {
+  if (objects.assets.size() > kMaxReviewSceneAssets || objects.nodes.size() > kMaxReviewSceneNodes)
+    Invalid("too many authored assets or nodes");
+  std::unordered_map<std::string_view, ReviewSceneAssetKind> assets;
+  assets.reserve(objects.assets.size());
+  for (const auto &asset : objects.assets) {
+    (void)EnumName(asset.kind, kSceneAssetKinds);
+    if (!SafeText(asset.id, 128) || !ValidSceneUtf8(asset.id, false) || !assets.emplace(asset.id, asset.kind).second)
+      Invalid("authored asset IDs must be unique nonempty text");
+    ValidatePath(asset.path);
+    ValidateFingerprint(asset.fingerprint);
+    ValidateDependencies(asset.dependencies, remainingDeps);
+    if (asset.metresPerSourceUnit &&
+        (*asset.metresPerSourceUnit <= 0.0 || !BoundedSceneCoordinate(*asset.metresPerSourceUnit)))
+      Invalid("authored model unit scale must be positive and finite");
+    if (asset.kind != ReviewSceneAssetKind::Gltf && asset.gltfScene)
+      Invalid("authored source scene index requires a glTF asset");
+    if (asset.kind == ReviewSceneAssetKind::Image) {
+      if (asset.metresPerSourceUnit || !asset.width || !asset.height || asset.width > 8192 || asset.height > 8192 ||
+          uint64_t(asset.width) * asset.height > 16'777'216)
+        Invalid("authored image needs bounded pixel dimensions and no model unit scale");
+    } else if (asset.width || asset.height) {
+      Invalid("authored model assets do not have image dimensions");
+    }
+  }
+
+  size_t remainingVertices = kMaxReviewSceneVertices;
+  size_t remainingText = kMaxSceneTextTotalBytes;
+  std::unordered_map<uint64_t, size_t> indices;
+  indices.reserve(objects.nodes.size());
+  for (size_t i = 0; i < objects.nodes.size(); ++i) {
+    const auto &node = objects.nodes[i];
+    using Kind = ReviewSceneNodeKind;
+    (void)EnumName(node.kind, kSceneNodeKinds);
+    if (!node.id || !indices.emplace(node.id, i).second) Invalid("authored node IDs must be unique and positive");
+    if (!SafeText(node.name, 512) || !ValidSceneUtf8(node.name, false)) Invalid("authored node needs a valid name");
+    ValidateSceneTransform(node.localTransform);
+    if (!std::ranges::all_of(node.dimensions, [](double size) { return size > 0.0 && BoundedSceneCoordinate(size); }))
+      Invalid("authored dimensions must be positive and finite");
+
+    if (node.kind == Kind::Model || node.kind == Kind::Image) {
+      const auto asset = node.asset ? assets.find(*node.asset) : assets.end();
+      if (asset == assets.end() || (asset->second == ReviewSceneAssetKind::Image) != (node.kind == Kind::Image))
+        Invalid("authored model or image node requires a compatible asset");
+    } else if (node.asset) {
+      Invalid("only authored model and image nodes can reference assets");
+    }
+
+    if (node.vertices.size() > kMaxReviewSceneVerticesPerNode || node.vertices.size() > remainingVertices)
+      Invalid("too many authored vertices");
+    remainingVertices -= node.vertices.size();
+    if (node.kind == Kind::Polyline) {
+      if (node.vertices.size() < 2 || std::ranges::adjacent_find(node.vertices) != node.vertices.end())
+        Invalid("authored polyline needs at least two vertices with distinct adjacent positions");
+    } else if (node.vertices.size() > (node.kind == Kind::Point ? 1u : 0u)) {
+      Invalid("authored vertices apply only to points and polylines");
+    }
+    for (const auto &vertex : node.vertices)
+      if (!std::ranges::all_of(vertex, BoundedSceneCoordinate)) Invalid("authored vertex must be finite and bounded");
+
+    if (node.text.size() > kMaxReviewSceneTextBytes || node.text.size() > remainingText || !ValidSceneUtf8(node.text, true))
+      Invalid("authored text exceeds its size limit or contains invalid characters");
+    remainingText -= node.text.size();
+    if (!node.text.empty() && node.kind != Kind::Sign && node.kind != Kind::Note)
+      Invalid("authored text applies only to signs and notes");
+  }
+
+  // Each walk ends at a root or a previously validated ancestor. Unfinished
+  // visits in the current chain detect both self-parenting and longer cycles.
+  std::vector<size_t> depth(objects.nodes.size());
+  std::vector<bool> visiting(objects.nodes.size());
+  std::vector<size_t> chain;
+  for (size_t i = 0; i < objects.nodes.size(); ++i) {
+    chain.clear();
+    auto current = i;
+    while (!depth[current]) {
+      if (visiting[current]) Invalid("authored node hierarchy contains a cycle");
+      visiting[current] = true;
+      chain.push_back(current);
+      if (chain.size() > kMaxSceneNodeDepth) Invalid("authored node hierarchy is too deep");
+      const auto &parent = objects.nodes[current].parent;
+      if (!parent) break;
+      const auto found = indices.find(*parent);
+      if (found == indices.end()) Invalid("authored node references an unknown parent");
+      current = found->second;
+    }
+    auto ancestorDepth = depth[current];
+    for (auto entry = chain.rbegin(); entry != chain.rend(); ++entry) {
+      if (++ancestorDepth > kMaxSceneNodeDepth) Invalid("authored node hierarchy is too deep");
+      depth[*entry] = ancestorDepth;
+      visiting[*entry] = false;
+    }
+  }
+}
+
 void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes = false) {
   if (project.sources.size() > kMaxSources || project.annotationPaths.size() > kMaxAnnotations)
     Invalid("too many sources or annotation references");
@@ -1011,15 +1254,9 @@ void ValidateProject(const ReviewProject &project, bool legacyMeasurementShapes 
           matrix[3] != 0.0 || matrix[7] != 0.0 || matrix[11] != 0.0 || matrix[15] != 1.0)
         Invalid("placement matrix must be finite and affine");
     }
-    if (source.dependencies.size() > remainingDeps) Invalid("too many dependencies");
-    remainingDeps -= source.dependencies.size();
-    std::unordered_set<std::string> dependencies;
-    for (const auto &dependency : source.dependencies) {
-      ValidatePath(dependency.path);
-      ValidateFingerprint(dependency.fingerprint);
-      if (!dependencies.insert(GenericPath(dependency.path.lexically_normal())).second) Invalid("duplicate source dependency");
-    }
+    ValidateDependencies(source.dependencies, remainingDeps);
   }
+  ValidateSceneObjects(project.sceneObjects, remainingDeps);
   for (const auto &annotation : project.annotationPaths) ValidatePath(annotation);
   ValidateMeasurements(project.measurements, legacyMeasurementShapes);
   ValidateInspectionCharacteristics(project.inspectionChecks);
@@ -1052,6 +1289,14 @@ void ValidateSaveTarget(const fs::path &target, const ReviewProject &project) {
     for (const auto &dependency : source.dependencies) {
       if (FileAlias(target, ResolvePath(dependency.path, DependencyDirectory(path))))
         Invalid("the project destination is a model dependency file");
+    }
+  }
+  for (const auto &asset : project.sceneObjects.assets) {
+    const auto path = ResolvePath(asset.path, target.parent_path());
+    if (FileAlias(target, path)) Invalid("the project destination is an authored asset file");
+    for (const auto &dependency : asset.dependencies) {
+      if (FileAlias(target, ResolvePath(dependency.path, DependencyDirectory(path))))
+        Invalid("the project destination is an authored asset dependency file");
     }
   }
   for (const auto &annotation : project.annotationPaths) {
@@ -1104,6 +1349,8 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
   if (!project.explosionViews.empty()) version = kExplosionVersion;
   if (!project.assemblyParts.empty()) version = kAssemblyPartsVersion;
   if (project.constructionSchedule) version = kConstructionScheduleVersion;
+  const bool hasSceneObjects = !project.sceneObjects.assets.empty() || !project.sceneObjects.nodes.empty();
+  if (hasSceneObjects) version = kSceneObjectsVersion;
   Json root{{"format", kFormat}, {"version", version}, {"sources", std::move(sources)},
                   {"viewpointXml", project.viewpointXml}, {"viewpointStateXml", project.viewpointStateXml},
                   {"selection", project.selection ? WriteSelection(*project.selection) : Json(nullptr)},
@@ -1125,6 +1372,8 @@ std::string EncodeReviewProject(const ReviewProject &project, const fs::path &di
   }
   if (project.constructionSchedule)
     root["constructionSchedule"] = WriteConstructionSchedule(*project.constructionSchedule);
+  if (hasSceneObjects)
+    root["sceneObjects"] = WriteSceneObjects(project.sceneObjects, directory);
   auto bytes = root.dump(indent) + '\n';
   if (bytes.size() > kMaxProjectBytes) Invalid("the file exceeds the 32 MiB size limit");
   return bytes;
@@ -1229,11 +1478,13 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
     const auto root = ReadDocument(file, fileFingerprint ? &observed : nullptr);
     if (!root.is_object()) Invalid("invalid manifest fields");
     const auto version = ReadUnsigned<uint32_t>(root.at("version"));
-    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kConstructionScheduleVersion)
+    if (root.at("format").get_ref<const std::string &>() != kFormat || version < 1 || version > kSceneObjectsVersion)
       Invalid("unsupported project format or version");
+    const bool hasSceneObjects = version >= kSceneObjectsVersion;
+    const bool hasSchedule = version == kConstructionScheduleVersion || (hasSceneObjects && root.contains("constructionSchedule"));
     Fields(root, 7 + (version >= 2) + (version >= kInspectionVersion) +
            (version >= kExplosionVersion) + (version >= kAssemblyPartsVersion) +
-           (version >= kConstructionScheduleVersion), "manifest");
+           hasSchedule + hasSceneObjects, "manifest");
     const auto &sources = root.at("sources");
     const auto &annotations = root.at("annotationPaths");
     if (!sources.is_array() || sources.size() > kMaxSources || !annotations.is_array() || annotations.size() > kMaxAnnotations)
@@ -1277,14 +1528,21 @@ ReviewProject LoadReviewProject(const fs::path &path, ContentFingerprint *fileFi
       for (const auto &scope : scopes)
         project.assemblyParts.push_back(ReadAssemblyParts(scope, remainingMappings, remainingItems));
     }
-    if (version >= kConstructionScheduleVersion)
+    if (hasSchedule)
       project.constructionSchedule = ReadConstructionSchedule(root.at("constructionSchedule"));
+    if (hasSceneObjects)
+      project.sceneObjects = ReadSceneObjects(root.at("sceneObjects"), file.parent_path(), remainingDeps);
     ValidateProject(project, version == 2);
     if (fileFingerprint) *fileFingerprint = std::move(observed);
     return project;
   } catch (const Json::exception &error) {
     Invalid(error.what());
   }
+}
+
+void ValidateReviewSceneObjects(const ReviewSceneObjects &objects) {
+  size_t remainingDeps = kMaxDependencies;
+  ValidateSceneObjects(objects, remainingDeps);
 }
 
 void SaveReviewProject(const fs::path &path, const ReviewProject &project, ContentFingerprint *fileFingerprint) {
