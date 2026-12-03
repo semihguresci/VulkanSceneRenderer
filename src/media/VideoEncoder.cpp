@@ -3,8 +3,10 @@
 #include <stdexcept>
 
 #if defined(CONTAINER_HAS_FFMPEG_ENCODER) && CONTAINER_HAS_FFMPEG_ENCODER
+#include "VideoHardwareFfmpeg.h"
 #include "VideoStagingFile.h"
 
+#include <algorithm>
 #include <array>
 #include <deque>
 #include <limits>
@@ -13,6 +15,8 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/mem.h>
 #include <libavutil/opt.h>
 }
 #endif
@@ -26,7 +30,15 @@ constexpr uint32_t kMaxVideoSide = 8192;
 constexpr uint64_t kMaxVideoPixels = 16'777'216;
 constexpr uint32_t kMaxEncodedFrames = 1'000'000;
 constexpr std::size_t kMaxBufferedFrames = 64;
+constexpr uint32_t kHardwareSurfaceLimit = 8;
 constexpr AVRational kMatroskaNominalRate{25, 1};
+#if defined(AV_PROFILE_H264_MAIN)
+constexpr int kH264MainProfile = AV_PROFILE_H264_MAIN;
+constexpr int kH264HighProfile = AV_PROFILE_H264_HIGH;
+#else
+constexpr int kH264MainProfile = FF_PROFILE_H264_MAIN;
+constexpr int kH264HighProfile = FF_PROFILE_H264_HIGH;
+#endif
 
 struct EncodingProfile {
   const char* muxer;
@@ -74,6 +86,114 @@ struct FreePacket {
   void operator()(AVPacket* packet) const noexcept { av_packet_free(&packet); }
 };
 
+struct FreeFrameConstraints {
+  void operator()(AVHWFramesConstraints* constraints) const noexcept { av_hwframe_constraints_free(&constraints); }
+};
+
+struct FreePixelFormats {
+  void operator()(AVPixelFormat* formats) const noexcept { av_free(formats); }
+};
+
+using CodecPtr = std::unique_ptr<AVCodecContext, FreeCodec>;
+using FramePtr = std::unique_ptr<AVFrame, FreeFrame>;
+
+struct HardwareEncodingProfile {
+  const char* encoder;
+  AVHWDeviceType device;
+  AVPixelFormat pixelFormat;
+  int h264Profile;
+  const char* h264ProfileName;
+};
+
+const HardwareEncodingProfile* hardwareProfile(VideoHardwareBackend backend) noexcept {
+  // Drivers can advertise H.264 Main and still reject its SPS/PPS feedback
+  // during encoder open. Vulkan uses High with the same 8-bit NV12 input.
+  static constexpr HardwareEncodingProfile vulkan{
+      "h264_vulkan", AV_HWDEVICE_TYPE_VULKAN, AV_PIX_FMT_VULKAN, kH264HighProfile, "high"};
+  static constexpr HardwareEncodingProfile cuda{
+      "h264_nvenc", AV_HWDEVICE_TYPE_CUDA, AV_PIX_FMT_CUDA, kH264MainProfile, "main"};
+  switch (backend) {
+    case VideoHardwareBackend::Vulkan: return &vulkan;
+    case VideoHardwareBackend::Cuda: return &cuda;
+    default: return nullptr;
+  }
+}
+
+bool supportsFrames(const AVCodec& encoder, const HardwareEncodingProfile& profile) noexcept {
+  for (int i = 0; const auto* config = avcodec_get_hw_config(&encoder, i); ++i) {
+    if (config->device_type == profile.device && config->pix_fmt == profile.pixelFormat &&
+        (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX))
+      return true;
+  }
+  return false;
+}
+
+bool containsPixelFormat(const AVPixelFormat* formats, AVPixelFormat expected) noexcept {
+  if (!formats) return false;
+  for (auto item = formats; *item != AV_PIX_FMT_NONE; ++item)
+    if (*item == expected) return true;
+  return false;
+}
+
+AvBufferRefPtr makeHardwareFrames(const HardwareDevice& device, const HardwareEncodingProfile& profile,
+                                  const AVCodecContext& codec) {
+  const std::unique_ptr<AVHWFramesConstraints, FreeFrameConstraints> constraints{
+      av_hwdevice_get_hwframe_constraints(device.reference.get(), nullptr)};
+  if (!constraints || !containsPixelFormat(constraints->valid_hw_formats, profile.pixelFormat) ||
+      (constraints->valid_sw_formats && !containsPixelFormat(constraints->valid_sw_formats, AV_PIX_FMT_NV12)) ||
+      codec.width < constraints->min_width || codec.width > constraints->max_width ||
+      codec.height < constraints->min_height || codec.height > constraints->max_height)
+    throw std::runtime_error("The encoding device does not support NV12 hardware frames at this resolution.");
+  AvBufferRefPtr frames{av_hwframe_ctx_alloc(device.reference.get())};
+  if (!frames) throw std::runtime_error("Could not allocate the hardware encoder frames context.");
+  auto* context = reinterpret_cast<AVHWFramesContext*>(frames->data);
+  context->format = profile.pixelFormat;
+  context->sw_format = AV_PIX_FMT_NV12;
+  context->width = codec.width;
+  context->height = codec.height;
+  // The encoder owns a fixed-size input ring, so let FFmpeg allocate its
+  // frame buffers on demand as valid surfaces are added to that ring.
+  context->initial_pool_size = 0;
+  requireResult(av_hwframe_ctx_init(frames.get()), "Could not initialize NV12 hardware encoding surfaces");
+  AVPixelFormat* uploadFormats{};
+  const int upload = av_hwframe_transfer_get_formats(frames.get(), AV_HWFRAME_TRANSFER_DIRECTION_TO, &uploadFormats, 0);
+  const std::unique_ptr<AVPixelFormat, FreePixelFormats> formats(uploadFormats);
+  requireResult(upload, "Could not query the encoding device's NV12 upload formats");
+  if (!containsPixelFormat(formats.get(), AV_PIX_FMT_NV12))
+    throw std::runtime_error("The hardware encoder does not accept uploads from CPU NV12 frames.");
+  return frames;
+}
+
+FramePtr makeInputFrame(const AVCodecContext& codec, AVPixelFormat format) {
+  FramePtr frame{av_frame_alloc()};
+  if (!frame) throw std::runtime_error("Could not allocate the encoder's CPU input frame.");
+  frame->format = format;
+  frame->width = codec.width;
+  frame->height = codec.height;
+  frame->color_range = codec.color_range;
+  frame->colorspace = codec.colorspace;
+  frame->color_primaries = codec.color_primaries;
+  frame->color_trc = codec.color_trc;
+  frame->chroma_location = codec.chroma_sample_location;
+  requireResult(av_frame_get_buffer(frame.get(), 32), "Could not allocate video input pixels");
+  return frame;
+}
+
+FramePtr allocateHardwareSurface(AVBufferRef* frames) {
+  FramePtr frame{av_frame_alloc()};
+  if (!frame) throw std::runtime_error("Could not allocate a hardware encoder frame.");
+  requireResult(av_hwframe_get_buffer(frames, frame.get(), 0), "Could not allocate an NV12 encoding surface");
+  return frame;
+}
+
+void probeHardwareUpload(const AVFrame& input, AVFrame& surface) {
+  for (int y = 0; y < input.height; ++y)
+    std::fill_n(input.data[0] + static_cast<std::size_t>(y) * input.linesize[0], input.width, uint8_t{16});
+  for (int y = 0; y < input.height / 2; ++y)
+    std::fill_n(input.data[1] + static_cast<std::size_t>(y) * input.linesize[1], input.width, uint8_t{128});
+  requireResult(av_hwframe_transfer_data(&surface, &input, 0), "Could not upload an NV12 frame to the hardware encoder");
+}
+
 void convertToBgr0(std::span<const uint8_t> rgba, AVFrame& frame) noexcept {
   const auto stride = static_cast<std::size_t>(frame.width) * 4;
   for (int y = 0; y < frame.height; ++y) {
@@ -88,8 +208,8 @@ void convertToBgr0(std::span<const uint8_t> rgba, AVFrame& frame) noexcept {
   }
 }
 
-// Exact decimal BT.709 coefficients and limited range. Chroma is centered
-// vertically and left-sited horizontally as signaled by OpenH264.
+// The planar software input and interleaved NV12 upload use the same BT.709
+// limited-range samples, centered vertically and left-sited horizontally.
 void convertToBt709(std::span<const uint8_t> rgba, AVFrame& frame) noexcept {
   constexpr int luminanceScale = 10'000;
   constexpr int redScale = 2'126, greenScale = 7'152, blueScale = 722;
@@ -99,10 +219,12 @@ void convertToBt709(std::span<const uint8_t> rgba, AVFrame& frame) noexcept {
     const int64_t difference = int64_t{channelSum} * luminanceScale - lumaSum;
     return static_cast<uint8_t>((128 * denominator + 224 * difference + denominator / 2) / denominator);
   };
+  const bool interleaved = frame.format == AV_PIX_FMT_NV12;
   const auto stride = static_cast<std::size_t>(frame.width) * 4;
   for (int y = 0; y < frame.height; y += 2) {
     auto* u = frame.data[1] + static_cast<std::size_t>(y / 2) * frame.linesize[1];
-    auto* v = frame.data[2] + static_cast<std::size_t>(y / 2) * frame.linesize[2];
+    auto* v = interleaved ? u + 1 : frame.data[2] + static_cast<std::size_t>(y / 2) * frame.linesize[2];
+    const int chromaStride = interleaved ? 2 : 1;
     for (int x = 0; x < frame.width; x += 2) {
       int redSum{}, blueSum{}, lumaSum{};
       for (int dy = 0; dy < 2; ++dy) {
@@ -121,8 +243,8 @@ void convertToBt709(std::span<const uint8_t> rgba, AVFrame& frame) noexcept {
           lumaSum += weight * intensity;
         }
       }
-      u[x / 2] = chroma(blueSum, lumaSum, blueScale);
-      v[x / 2] = chroma(redSum, lumaSum, redScale);
+      u[x / 2 * chromaStride] = chroma(blueSum, lumaSum, blueScale);
+      v[x / 2 * chromaStride] = chroma(redSum, lumaSum, redScale);
     }
   }
 }
@@ -152,36 +274,13 @@ struct VideoEncoder::Impl {
       if (cfrDuration == 0) throw std::invalid_argument("The video time base is too coarse for this frame rate.");
     }
 
-    const auto* encoder = avcodec_find_encoder_by_name(profile->encoder);
-    if (!encoder) throw std::runtime_error(std::string("This FFmpeg build lacks the ") + profile->encoder + " video encoder.");
     AVFormatContext* opened{};
     const auto allocation = avformat_alloc_output_context2(&opened, nullptr, profile->muxer, nullptr);
     muxer.reset(opened);
     requireResult(allocation, "Could not initialize the video container");
     if (!muxer) throw std::runtime_error("Could not allocate the video container.");
-    codec.reset(avcodec_alloc_context3(encoder));
-    if (!codec || !frame || !packet) throw std::runtime_error("Could not allocate video encoding work buffers.");
-    codec->width = static_cast<int>(settings.width);
-    codec->height = static_cast<int>(settings.height);
-    codec->pix_fmt = profile->pixelFormat;
-    codec->time_base = inputBase;
-    codec->framerate = settings.frameRate ? cfrRate : AVRational{30, 1};
-    codec->sample_aspect_ratio = {1, 1};
-    codec->color_range = isH264 ? AVCOL_RANGE_MPEG : AVCOL_RANGE_JPEG;
-    codec->colorspace = isH264 ? AVCOL_SPC_BT709 : AVCOL_SPC_RGB;
-    codec->color_primaries = AVCOL_PRI_BT709;
-    codec->color_trc = AVCOL_TRC_IEC61966_2_1;
-    codec->chroma_sample_location = isH264 ? AVCHROMA_LOC_LEFT : AVCHROMA_LOC_UNSPECIFIED;
-    codec->thread_count = 1;
-    codec->max_b_frames = 0;
-    if (muxer->oformat->flags & AVFMT_GLOBALHEADER) codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    if (isH264) {
-      codec->bit_rate = static_cast<int64_t>(settings.bitrateBitsPerSecond);
-      requireResult(av_opt_set_int(codec->priv_data, "allow_skip_frames", 0, 0), "Could not disable encoder frame skipping");
-    }
-    requireResult(avcodec_open2(codec.get(), encoder, nullptr), "Could not open the video encoder for these settings");
-    if (av_cmp_q(codec->time_base, inputBase) != 0)
-      throw std::runtime_error("The video codec changed the requested time base.");
+    if (!packet) throw std::runtime_error("Could not allocate an encoding packet.");
+    openConfiguredCodec(*profile, isH264);
     stream = avformat_new_stream(muxer.get(), nullptr);
     if (!stream) throw std::runtime_error("Could not allocate a video stream.");
     requireResult(avcodec_parameters_from_context(stream->codecpar, codec.get()), "Could not configure the video stream");
@@ -202,15 +301,124 @@ struct VideoEncoder::Impl {
     requireResult(avformat_write_header(muxer.get(), nullptr), "Could not write the video container header");
     if (!positive(stream->time_base)) throw std::runtime_error("The video container selected an invalid time base.");
     if (cfrDuration) (void)rescaleExact(*cfrDuration, inputBase, stream->time_base);
-    frame->format = codec->pix_fmt;
-    frame->width = codec->width;
-    frame->height = codec->height;
-    frame->color_range = codec->color_range;
-    frame->colorspace = codec->colorspace;
-    frame->color_primaries = codec->color_primaries;
-    frame->color_trc = codec->color_trc;
-    frame->chroma_location = codec->chroma_sample_location;
-    requireResult(av_frame_get_buffer(frame.get(), 32), "Could not allocate video input pixels");
+  }
+
+  CodecPtr makeCodec(const AVCodec* encoder, AVPixelFormat format, bool isH264) const {
+    CodecPtr candidate{avcodec_alloc_context3(encoder)};
+    if (!candidate) throw std::runtime_error("Could not allocate a video codec context.");
+    candidate->width = static_cast<int>(settings.width);
+    candidate->height = static_cast<int>(settings.height);
+    candidate->pix_fmt = format;
+    candidate->time_base = inputBase;
+    candidate->framerate = settings.frameRate ? rational(*settings.frameRate) : AVRational{30, 1};
+    candidate->sample_aspect_ratio = {1, 1};
+    candidate->color_range = isH264 ? AVCOL_RANGE_MPEG : AVCOL_RANGE_JPEG;
+    candidate->colorspace = isH264 ? AVCOL_SPC_BT709 : AVCOL_SPC_RGB;
+    candidate->color_primaries = AVCOL_PRI_BT709;
+    candidate->color_trc = AVCOL_TRC_IEC61966_2_1;
+    candidate->chroma_sample_location = isH264 ? AVCHROMA_LOC_LEFT : AVCHROMA_LOC_UNSPECIFIED;
+    candidate->thread_count = 1;
+    candidate->max_b_frames = 0;
+    if (muxer->oformat->flags & AVFMT_GLOBALHEADER) candidate->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    if (isH264) candidate->bit_rate = static_cast<int64_t>(settings.bitrateBitsPerSecond);
+    return candidate;
+  }
+
+  void openCodec(AVCodecContext& candidate, const AVCodec* encoder) const {
+    requireResult(avcodec_open2(&candidate, encoder, nullptr), "Could not open the video encoder for these settings");
+    if (av_cmp_q(candidate.time_base, inputBase) != 0)
+      throw std::runtime_error("The video codec changed the requested time base.");
+    if (candidate.max_b_frames != 0)
+      throw std::runtime_error("The video codec did not accept non-reordered encoding.");
+  }
+
+  void openHardwareCodec(VideoHardwareBackend backend, const HardwareEncodingProfile& profile,
+                         const VideoHardwareOptions& options) {
+    const auto* encoder = avcodec_find_encoder_by_name(profile.encoder);
+    if (!encoder || !supportsFrames(*encoder, profile))
+      throw std::runtime_error(std::string("This FFmpeg build lacks the ") + profile.encoder + " hardware frame encoder.");
+    auto device = openHardwareDevice(backend, options);
+    if (!device.reference)
+      throw std::runtime_error(device.reason.empty() ? "Could not open the hardware encoding device." : device.reason);
+    const HardwareVideoProfile streamProfile{
+        .codec = AV_CODEC_ID_H264, .profile = profile.h264Profile, .pixelFormat = AV_PIX_FMT_NV12,
+        .width = settings.width, .height = settings.height};
+    if (auto reason = checkHardwareVideoProfile(device, VideoHardwareDirection::Encode, streamProfile); !reason.empty())
+      throw std::runtime_error(std::move(reason));
+
+    auto candidate = makeCodec(encoder, profile.pixelFormat, true);
+    candidate->sw_pix_fmt = AV_PIX_FMT_NV12;
+    candidate->gop_size = 60;
+    candidate->refs = 1;
+    requireResult(av_opt_set(candidate->priv_data, "profile", profile.h264ProfileName, 0), "Could not set the H.264 hardware profile");
+    if (backend == VideoHardwareBackend::Vulkan) {
+      requireResult(av_opt_set_int(candidate->priv_data, "async_depth", 2, 0), "Could not bound the Vulkan encoder queue");
+    } else {
+      requireResult(av_opt_set_int(candidate->priv_data, "surfaces", kHardwareSurfaceLimit, 0), "Could not bound NVENC surfaces");
+      requireResult(av_opt_set_int(candidate->priv_data, "delay", 0, 0), "Could not disable NVENC output delay");
+      requireResult(av_opt_set_int(candidate->priv_data, "rc-lookahead", 0, 0), "Could not disable NVENC lookahead");
+      requireResult(av_opt_set_int(candidate->priv_data, "zerolatency", 1, 0), "Could not disable NVENC frame reordering");
+    }
+    candidate->hw_frames_ctx = makeHardwareFrames(device, profile, *candidate).release();
+    openCodec(*candidate, encoder);
+    if (!candidate->extradata || candidate->extradata_size <= 0)
+      throw std::runtime_error("The hardware encoder did not supply the H.264 headers required by MP4.");
+    auto input = makeInputFrame(*candidate, AV_PIX_FMT_NV12);
+    auto first = allocateHardwareSurface(candidate->hw_frames_ctx);
+    probeHardwareUpload(*input, *first);
+
+    codec = std::move(candidate);
+    frame = std::move(input);
+    surfaces.front() = std::move(first);
+    hardwareInfo.backend = backend;
+    hardwareInfo.device = std::move(device.name);
+    hardwareInfo.surfaceLimit = kHardwareSurfaceLimit;
+  }
+
+  void openConfiguredCodec(const EncodingProfile& profile, bool isH264) {
+    const auto options = settings.hardware ? *settings.hardware : configuredVideoHardware(VideoHardwareDirection::Encode);
+    hardwareInfo.reason = options.configurationError;
+    if (isH264 && options.configurationError.empty()) {
+      for (const auto backend : hardwareCandidates(options)) {
+        const auto* candidate = hardwareProfile(backend);
+        if (!candidate) continue;
+        try {
+          openHardwareCodec(backend, *candidate, options);
+          return;
+        } catch (const std::runtime_error& error) {
+          if (!hardwareInfo.reason.empty()) hardwareInfo.reason += ' ';
+          hardwareInfo.reason += std::string(videoHardwareBackendName(backend)) + " encoding unavailable. " + error.what();
+        }
+      }
+    }
+    const auto* encoder = avcodec_find_encoder_by_name(profile.encoder);
+    if (!encoder) {
+      const auto software = std::string("This FFmpeg build lacks the ") + profile.encoder + " video encoder.";
+      throw std::runtime_error(hardwareInfo.reason.empty() ? software : hardwareInfo.reason + ' ' + software);
+    }
+    codec = makeCodec(encoder, profile.pixelFormat, isH264);
+    if (isH264)
+      requireResult(av_opt_set_int(codec->priv_data, "allow_skip_frames", 0, 0), "Could not disable encoder frame skipping");
+    openCodec(*codec, encoder);
+    frame = makeInputFrame(*codec, profile.pixelFormat);
+    if (!isH264) {
+      if (!hardwareInfo.reason.empty()) hardwareInfo.reason += ' ';
+      hardwareInfo.reason += "FFV1 uses software encoding.";
+    } else if (hardwareInfo.reason.empty()) {
+      hardwareInfo.reason = "Software encoding selected.";
+    }
+  }
+
+  AVFrame* frameToSubmit() {
+    if (!codec->hw_frames_ctx) return frame.get();
+    const auto slot = std::ranges::find_if(surfaces, [](const auto& candidate) {
+      return !candidate || av_frame_is_writable(candidate.get());
+    });
+    if (slot == surfaces.end()) throw std::runtime_error("The hardware video encoder exceeded its input surface limit.");
+    if (!*slot) *slot = allocateHardwareSurface(codec->hw_frames_ctx);
+    requireResult(av_hwframe_transfer_data(slot->get(), frame.get(), 0), "Could not upload an NV12 frame to the hardware encoder");
+    requireResult(av_frame_copy_props(slot->get(), frame.get()), "Could not copy the hardware video frame timestamps");
+    return slot->get();
   }
 
   // The supported encoders do not reorder frames. An unexpected or missing
@@ -245,8 +453,10 @@ struct VideoEncoder::Impl {
   std::optional<detail::StagedFile> output;
   std::unique_ptr<AVIOContext, detail::FreeIo> io;
   std::unique_ptr<AVFormatContext, decltype(&avformat_free_context)> muxer{nullptr, avformat_free_context};
-  std::unique_ptr<AVCodecContext, FreeCodec> codec;
-  std::unique_ptr<AVFrame, FreeFrame> frame{av_frame_alloc()};
+  CodecPtr codec;
+  FramePtr frame;
+  std::array<FramePtr, kHardwareSurfaceLimit> surfaces;
+  VideoHardwareInfo hardwareInfo;
   std::unique_ptr<AVPacket, FreePacket> packet{av_packet_alloc()};
   std::deque<VideoEncoderTimestamp> pending;
   AVStream* stream{};
@@ -264,6 +474,8 @@ TimeBase VideoEncoder::outputTimeBase() const noexcept {
   return {base.num, base.den};
 }
 
+const VideoHardwareInfo& VideoEncoder::hardware() const noexcept { return impl_->hardwareInfo; }
+
 VideoEncoderTimestamp VideoEncoder::append(std::span<const uint8_t> rgba, int64_t pts, int64_t durationPts) {
   auto& state = *impl_;
   if (state.finished || state.failed) throw std::logic_error("The video encoder is closed.");
@@ -279,7 +491,8 @@ VideoEncoderTimestamp VideoEncoder::append(std::span<const uint8_t> rgba, int64_
   (void)rescaleExact(pts + durationPts, state.inputBase, state.stream->time_base);
 
   try {
-    if (state.pending.size() >= kMaxBufferedFrames)
+    const auto bufferedLimit = state.hardwareInfo.surfaceLimit ? state.hardwareInfo.surfaceLimit : kMaxBufferedFrames;
+    if (state.pending.size() >= bufferedLimit)
       throw std::runtime_error("The video encoder exceeded its buffered frame limit.");
     requireResult(av_frame_make_writable(state.frame.get()), "Could not prepare the next video frame buffer");
     if (state.settings.encoding == VideoEncoding::H264Mp4) convertToBt709(rgba, *state.frame);
@@ -289,7 +502,7 @@ VideoEncoderTimestamp VideoEncoder::append(std::span<const uint8_t> rgba, int64_
     state.frame->duration = durationPts;
 #endif
     state.pending.push_back(original);
-    requireResult(avcodec_send_frame(state.codec.get(), state.frame.get()), "Could not submit a video frame");
+    requireResult(avcodec_send_frame(state.codec.get(), state.frameToSubmit()), "Could not submit a video frame");
     if (state.receivePackets() != AVERROR(EAGAIN)) throw std::runtime_error("The video encoder stopped before finalization.");
     state.nextPts = pts + durationPts;
     ++state.frameCount;
@@ -323,7 +536,22 @@ bool VideoEncoder::backendAvailable() noexcept { return true; }
 
 bool VideoEncoder::supportsEncoding(VideoEncoding encoding) noexcept {
   const auto* profile = findProfile(encoding);
-  return profile && avcodec_find_encoder_by_name(profile->encoder) && av_guess_format(profile->muxer, nullptr, nullptr);
+  if (!profile || !av_guess_format(profile->muxer, nullptr, nullptr)) return false;
+  if (avcodec_find_encoder_by_name(profile->encoder)) return true;
+  if (encoding != VideoEncoding::H264Mp4) return false;
+  try {
+    const auto options = configuredVideoHardware(VideoHardwareDirection::Encode);
+    if (!options.configurationError.empty()) return false;
+    for (const auto backend : hardwareCandidates(options)) {
+      if (const auto* candidate = hardwareProfile(backend)) {
+        const auto* encoder = avcodec_find_encoder_by_name(candidate->encoder);
+        if (encoder && supportsFrames(*encoder, *candidate)) return true;
+      }
+    }
+  } catch (...) {
+    return false;
+  }
+  return false;
 }
 
 #else
@@ -338,6 +566,10 @@ struct VideoEncoder::Impl {};
 
 VideoEncoder::VideoEncoder(const std::filesystem::path&, const VideoEncoderSettings&) { unavailable(); }
 TimeBase VideoEncoder::outputTimeBase() const noexcept { return {}; }
+const VideoHardwareInfo& VideoEncoder::hardware() const noexcept {
+  static const VideoHardwareInfo info;
+  return info;
+}
 VideoEncoderTimestamp VideoEncoder::append(std::span<const uint8_t>, int64_t, int64_t) { unavailable(); }
 void VideoEncoder::finish() { unavailable(); }
 bool VideoEncoder::backendAvailable() noexcept { return false; }

@@ -254,6 +254,17 @@ def check_color(feed, dominant):
     )
 
 
+def check_decode_hardware(feed, expected):
+    if expected is None:
+        return
+    hardware = feed.get("decodeHardware") or {}
+    require(hardware.get("backend") == expected,
+            f"{feed['robotId']}/{feed['cameraId']} selected unexpected decode hardware: {hardware}")
+    if expected != "software":
+        require(hardware["device"] and 0 < hardware["surfaceLimit"] <= 64,
+                f"The native decoding stream did not report a bounded device: {hardware}")
+
+
 def native_regression(stack, args, config, front, front_url):
     config_path = args.output / "live-cameras.json"
     telemetry = args.output / "native-telemetry.jsonl"
@@ -276,6 +287,8 @@ def native_regression(stack, args, config, front, front_url):
         start_feed, sample_feed = before[identity], sample[identity]
         check_live_clock(sample_feed)
         check_color(sample_feed, channel)
+        check_decode_hardware(start_feed, args.expected_decode_backend)
+        check_decode_hardware(sample_feed, args.expected_decode_backend)
         require(sample_feed["generation"] == start_feed["generation"], "Stable camera layout changed generation")
         require(sample_feed["pts"] > start_feed["pts"], "Stable camera PTS did not advance")
         require(sample_feed["hostReceiveUnixNs"] > start_feed["hostReceiveUnixNs"], "Host receipt did not advance")
@@ -308,6 +321,7 @@ def native_regression(stack, args, config, front, front_url):
     require(recovered[CAMERA_A]["reconnects"] > sample[CAMERA_A]["reconnects"], "Front disconnect did not count")
     check_live_clock(recovered[CAMERA_A])
     check_color(recovered[CAMERA_A], 2)
+    check_decode_hardware(recovered[CAMERA_A], args.expected_decode_backend)
 
     timeline = [
         feeds[CAMERA_B] for elapsed, feeds in read_telemetry(telemetry)
@@ -315,6 +329,8 @@ def native_regression(stack, args, config, front, front_url):
     ]
     require(len(timeline) >= 7, "Too few independent rear camera samples across the interruption")
     require(all(live(feed, LAYOUT_B) for feed in timeline), "Rear camera interrupted during front reconnect")
+    for feed in timeline:
+        check_decode_hardware(feed, args.expected_decode_backend)
     for previous, current in zip(timeline, timeline[1:]):
         require(current["generation"] == previous["generation"], "Rear camera generation reset")
         require(current["reconnects"] == previous["reconnects"], "Rear camera reconnected")
@@ -382,6 +398,8 @@ def main():
     for name in ["mediamtx", "ffmpeg", "ffprobe", "output"]:
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--renderer", type=Path, help="Omit to verify the relay and publishers only")
+    parser.add_argument("--expected-decode-backend", choices=("software", "vulkan", "cuda"),
+                        help="Require this native decoder on both feeds across the resize and reconnect")
     args = parser.parse_args()
     args.output = args.output.resolve()
     for name in ["mediamtx", "ffmpeg", "ffprobe", "renderer"]:

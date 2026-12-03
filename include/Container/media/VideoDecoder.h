@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Container/media/VideoHardware.h"
+
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -22,6 +24,7 @@ struct VideoDescription {
   std::optional<int64_t> startPts, durationPts;
   double rotationDegrees{};
   std::string pixelFormat, colorMatrix, colorRange;
+  VideoHardwareInfo hardware;
 };
 
 struct VideoFrame {
@@ -32,12 +35,14 @@ struct VideoFrame {
   double rotationDegrees{};
   std::string pixelFormat, colorMatrix, colorRange;
   std::vector<uint8_t> rgba;
+  VideoHardwareInfo hardware;
 };
 
 // One worker owns a decoder. PTS and duration use the stream's exact time base.
 class VideoDecoder {
  public:
-  explicit VideoDecoder(const std::filesystem::path& path, std::stop_token stop = {});
+  explicit VideoDecoder(const std::filesystem::path& path, std::stop_token stop = {},
+                        std::optional<VideoHardwareOptions> hardware = std::nullopt);
   ~VideoDecoder();
   VideoDecoder(const VideoDecoder&) = delete;
   VideoDecoder& operator=(const VideoDecoder&) = delete;

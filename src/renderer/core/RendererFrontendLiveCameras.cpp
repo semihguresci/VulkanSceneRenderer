@@ -6,6 +6,7 @@
 #include "Container/app/AppConfig.h"
 #include "Container/media/CameraArchivePlayback.h"
 #include "Container/media/LiveCameraFeeds.h"
+#include "Container/media/VideoHardwareTelemetry.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/CameraWorkspaceControls.h"
@@ -213,6 +214,7 @@ struct Tile {
   std::optional<std::array<std::uint8_t, 3>> center, presentedCenter;
   std::optional<std::uint64_t> frameId, presentedFrameId;
   std::optional<video::CameraSessionFrameRef> archiveFrame, presentedArchiveFrame;
+  std::optional<video::VideoHardwareInfo> decodeHardware, presentedHardware;
   std::optional<Tick> presentedTime, presentedSessionTime, intervalEnd;
   bool drawn{};
   std::size_t retainedBytes{};
@@ -516,6 +518,7 @@ void observePresentation(Tile& tile, Clock::time_point now) {
   tile.presentedCenter = tile.center;
   tile.presentedFrameId = tile.frameId;
   tile.presentedArchiveFrame = tile.archiveFrame;
+  tile.presentedHardware = tile.decodeHardware;
   tile.presentedTime = tile.view.frameTimeNs;
   tile.presentedSessionTime = tile.view.sessionTimeNs;
 }
@@ -1133,6 +1136,7 @@ struct RendererFrontend::LiveCamerasState {
     tile.center.reset();
     tile.frameId.reset();
     tile.archiveFrame.reset();
+    tile.decodeHardware.reset();
     tile.intervalEnd.reset();
     tile.lateMs.reset();
     tile.drawn = false;
@@ -1179,6 +1183,7 @@ struct RendererFrontend::LiveCamerasState {
       surface.recorded = snapshot.frame;
       surface.serial = snapshot.frameSerial;
       if (snapshot.description) {
+        tile.decodeHardware = snapshot.description->hardware;
         if (tile.restorePosition) {
           if (const auto pts = reviewCameraPtsAt(*tile.restorePosition, snapshot.description->timeBase)) tile.file->seek(*pts);
           tile.restorePosition.reset();
@@ -1251,10 +1256,13 @@ struct RendererFrontend::LiveCamerasState {
     }
     view.sessionUnavailable = group.available && tile.source != Source::Archive && !view.sessionTimeNs;
     if (surface.recorded) {
+      tile.decodeHardware = surface.recorded->hardware;
       surface.width = surface.recorded->width;
       surface.height = surface.recorded->height;
       view.rotationDegrees = surface.recorded->rotationDegrees;
     }
+    if (surface.live) tile.decodeHardware = surface.live->decodeHardware;
+    if (tile.decodeHardware) view.streamDetails += "\nDecode  " + video::videoHardwareLabel(*tile.decodeHardware);
     view.width = surface.width;
     view.height = surface.height;
     const auto pixels = surface.pixels();
@@ -1313,6 +1321,8 @@ struct RendererFrontend::LiveCamerasState {
           {"frameTimeNs", tile->drawn ? optionalJson(tile->presentedTime) : Json(nullptr)},
           {"sessionTimeNs", tile->drawn ? optionalJson(tile->presentedSessionTime) : Json(nullptr)},
           {"requestedTimeNs", optionalJson(tile->view.requestedTimeNs)},
+          {"decodeHardware", tile->drawn && tile->presentedHardware ?
+              video::videoHardwareTelemetry(*tile->presentedHardware) : Json(nullptr)},
           {"ageMs", optionalJson(tile->view.ageMs)}, {"skewMs", optionalJson(tile->view.skewMs)}, {"latenessMs", optionalJson(tile->lateMs)},
           {"gpuBytes", allocations[tile->id]}, {"retainedRgbaBytes", tile->retainedBytes},
           {"centerRgb", tile->drawn ? optionalJson(tile->presentedCenter) : Json(nullptr)},

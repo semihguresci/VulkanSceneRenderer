@@ -1,5 +1,6 @@
 #include "Container/utility/VideoPlayerControls.h"
 
+#include "Container/media/VideoHardwareTelemetry.h"
 #include "Container/utility/NativeModelPicker.h"
 #include "Container/utility/Platform.h"
 
@@ -81,6 +82,7 @@ void drawStreamDetails(const video::VideoDescription& description) {
                      static_cast<double>(description.rotationDegrees));
   ImGui::TextWrapped("Pixel format %s  ·  Matrix %s  ·  Range %s",
                      known(description.pixelFormat), known(description.colorMatrix), known(description.colorRange));
+  ImGui::TextWrapped("Decode  %s", video::videoHardwareLabel(description.hardware).c_str());
   const auto& base = description.timeBase;
   ImGui::TextWrapped("Time base %lld/%lld s per tick",
                      static_cast<long long>(base.numerator), static_cast<long long>(base.denominator));

@@ -5,6 +5,7 @@
 #include "Container/media/RosCameraSnapshot.h"
 #include "Container/media/RtspCameraDecoder.h"
 #include "Container/media/VideoEncoder.h"
+#include "Container/media/VideoHardwareTelemetry.h"
 #include "Container/utility/AtomicFile.h"
 #include "Container/utility/Platform.h"
 
@@ -375,10 +376,12 @@ class TrackWriter {
   }
 
   Json status() const {
-    return {{"state", !failure_.empty() ? "failed" : limited_ ? "limited" : closed_ ? "complete" : "recording"},
+    Json snapshot = {{"state", !failure_.empty() ? "failed" : limited_ ? "limited" : closed_ ? "complete" : "recording"},
             {"detail", failure_.empty() ? limitDetail_ : failure_},
             {"observedFrames", received_}, {"discardedFrames", discarded_}, {"writtenFrames", written_},
             {"segments", segments_}, {"committedBytes", committedBytes_}, {"peakPendingBytes", peakPendingBytes_}};
+    if (lastEncodeHardware_) snapshot["encodeHardware"] = videoHardwareTelemetry(*lastEncodeHardware_);
+    return snapshot;
   }
 
  private:
@@ -567,11 +570,13 @@ class TrackWriter {
         {"calibrationId", optionalJson(s.calibrationId)}, {"calibration", s.calibration},
         {"gapBefore", s.gapBefore}, {"gaps", std::move(s.timelineGaps)}, {"clockDiscontinuities", std::move(s.clockDiscontinuities)},
         {"frameCount", s.frames.size()}, {"mediaBytes", size}, {"frames", std::move(s.frames)}};
+    if (s.encoder) receipt["encodeHardware"] = videoHardwareTelemetry(s.encoder->hardware());
     const auto serialized = receipt.dump();
     if (size > limits_.segmentBytes || serialized.size() > receiptLimit)
       throw std::runtime_error("The finalized camera segment exceeds its reservation.");
     publishNewFile(s.stage, directory_ / media);
     util::writeFileAtomically(directory_ / (s.basename + ".json"), serialized, util::AtomicFilePublication::CreateNew);
+    if (s.encoder) lastEncodeHardware_ = s.encoder->hardware();
     if (s.lastNs) lastPublishedEnd_ = s.lastNs;
     const auto bytes = size + serialized.size();
     committedBytes_ += bytes;
@@ -589,6 +594,7 @@ class TrackWriter {
   Quota& quota_;
   Clock::time_point start_;
   std::optional<Segment> segment_;
+  std::optional<VideoHardwareInfo> lastEncodeHardware_;
   std::optional<Frame> pending_;
   std::optional<std::int64_t> lastPublishedEnd_;
   std::uint32_t segments_{};

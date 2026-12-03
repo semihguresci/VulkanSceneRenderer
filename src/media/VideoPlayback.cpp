@@ -181,6 +181,7 @@ private:
 
   // Called with mutex_ held. Only the worker publishes decoded frames.
   void present(VideoFrame frame, Status status) {
+    if (state_.description) state_.description->hardware = frame.hardware;
     state_.frame = std::make_shared<const VideoFrame>(std::move(frame));
     state_.frameSerial = ++lastFrameSerial_;
     state_.status = status;

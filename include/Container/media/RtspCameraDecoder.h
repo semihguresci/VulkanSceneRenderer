@@ -41,6 +41,7 @@ struct RtspCameraOptions {
   // Called on the camera worker before passing an access unit to the decoder.
   // Keep the callback bounded. Other camera workers continue independently.
   std::function<void(CameraH264Packet)> packetTap;
+  std::optional<VideoHardwareOptions> hardware;
 };
 
 struct RtspCameraFrame {
@@ -54,6 +55,7 @@ struct RtspCameraFrame {
   bool receiveIsPacket{};
   // Sender sampling time mapped by an RTCP sender report when available.
   std::optional<std::chrono::system_clock::time_point> acquired;
+  VideoHardwareInfo hardware;
 };
 
 // Confine each decoder to its owning worker. A timed-out or cancelled read
@@ -66,6 +68,7 @@ class RtspCameraDecoder {
   RtspCameraDecoder& operator=(const RtspCameraDecoder&) = delete;
 
   [[nodiscard]] std::optional<RtspCameraFrame> next(std::stop_token stop = {});
+  [[nodiscard]] const VideoHardwareInfo& hardwareInfo() const noexcept;
   [[nodiscard]] static bool backendAvailable() noexcept;
 
  private:

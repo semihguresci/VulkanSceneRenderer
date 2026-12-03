@@ -25,6 +25,7 @@ struct VideoExportJob {
 struct VideoExportProgress {
   std::uint64_t framesWritten{}, droppedQueueFrames{}, missingSourceFrames{};
   std::string stopReason;
+  std::optional<VideoHardwareInfo> encodeHardware;
 };
 
 [[nodiscard]] VideoExportJob readVideoExportJob(const std::filesystem::path& path);

@@ -183,6 +183,65 @@ preview images and their staging buffers across in-flight slots.
 memory is measured separately in the native regression. Previews fit within
 1280 × 720, with coded aspect and display rotation preserved.
 
+### Enable hardware video
+
+Hardware media processing is optional and software remains the default. Build
+with `ENABLE_VIDEO_DECODER` for playback or RTSP preview, and with
+`ENABLE_VIDEO_ENCODER` for export or camera session transcoding. Set the two
+preferences independently before launching the app. Each accepts `software`,
+`auto`, `vulkan`, or `cuda`. `auto` tries Vulkan Video and NVIDIA hardware
+through FFmpeg before falling back to software. Use the `*_DEVICE` variables
+to select a backend device ordinal when more than one device is available.
+
+```powershell
+$env:CONTAINER_VIDEO_DECODE = 'vulkan'
+$env:CONTAINER_VIDEO_DECODE_DEVICE = '0'
+$env:CONTAINER_VIDEO_ENCODE = 'software'
+& "$build/VulkanSceneRenderer.exe" --camera-session out/site-session
+```
+
+The Vulkan path checks the selected device's queue, profile, coded extent and
+transfer format separately for decode and encode. It supports progressive
+8-bit 4:2:0 H.264 and uses H.264 High for encoding. FFmpeg and the CUDA driver
+negotiate the NVIDIA path with the actual stream or encoder profile. Unsupported
+paths fall back independently before encoding begins. An encoding failure after
+output starts leaves the unfinished stage unpublished.
+ROS RGB snapshots already contain pixels, and packet-copy session recording
+preserves the original compressed bytes. FFV1 encoding uses software.
+
+The codec worker owns its FFmpeg device, frame pool and queues. Decode transfers
+device pictures to host memory before the existing YCbCr-to-RGBA conversion.
+The editor uploads that RGBA preview using its normal Vulkan staging and
+frame-fence lifetime. Encoding converts host RGBA to BT.709 NV12 and uploads
+to a bounded input pool. FFmpeg manages synchronization on its media queues.
+No images or semaphores cross into the renderer's device. The decode budget is
+32 outstanding frame references per stream and encoding uses up to 8 application
+input surfaces per encoder. The codec also manages its own reference pictures
+within the video profile. Codec reference and output memory sit outside the
+preview-image telemetry. Closing or replacing a source releases its codec and
+device after the worker finishes. Seeks and stream changes stay on the worker.
+
+**Stream details** in Camera player and the local video player show the actual
+backend, device and fallback reason. Export receipts and encoded camera segment
+receipts record the selected encoder. [Hardware video diagnostics](renderer-telemetry.md#hardware-video)
+
+Run the four-track Windows comparison from a Visual Studio developer shell
+with a Ninja Release build.
+Point `$x264` to an FFmpeg executable with the `libx264` encoder for generating
+the numbered fixtures. `$ffmpeg` and `$ffprobe` independently check the output.
+
+```powershell
+cmake --build $build --config Release --target VulkanSceneRenderer video_hardware_probe
+python tests/validation/video_hardware_runtime_regression.py --build-dir $build `
+  --output-dir out/video-hardware-comparison --x264 $x264 --ffmpeg $ffmpeg --ffprobe $ffprobe
+```
+
+Use `--backend cuda` for the NVIDIA backend or `--api-only` to run the codec
+comparison without the editor. Pass `--no-video-icd` with the manifest of a
+local Vulkan driver that exposes no video extensions to verify device fallback.
+The report records frame-ID and PTS parity, color differences, throughput,
+process memory and latency alongside the backend selected for each track.
+
 ### Save camera layouts and place recorded video
 
 Use **File → Save Project As…** to store the **Camera player** columns, pinned

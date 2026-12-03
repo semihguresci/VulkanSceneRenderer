@@ -85,6 +85,21 @@ before sharing the report.
   **Copy filtered** keeps each matching occurrence. The history holds up to 384
   messages from the current run.
 
+## Hardware video
+
+`cameraPlayer.tiles[].decodeHardware` describes the backend that produced the
+visible frame. `liveCameras[].decodeHardware` reports the latest decoded RTSP
+frame. Each record includes `backend`, `device`, `reason`, and `surfaceLimit`.
+The fields can be absent or null until a codec has delivered a frame. An RGB
+snapshot has no decode step. `gpuBytes` in Camera player covers Vulkan preview
+uploads and images, so it excludes FFmpeg decoder working memory.
+
+Video export receipts and encoded camera segment receipts include
+`encodeHardware`. An H.264 segment copied from the original packet stream has
+no encoder. Compare the selected backend in each receipt before attributing
+timing or memory measurements to a hardware device.
+[Configure decode and encode](bim-live-robot-sensors.md#enable-hardware-video)
+
 ## Code Ownership
 
 Telemetry is split across focused components:
