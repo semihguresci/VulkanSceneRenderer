@@ -41,6 +41,240 @@ Name: "{group}\{#SetupName}"; Filename: "{app}\VulkanSceneRenderer.exe"; Working
 Name: "{group}\Quick Start"; Filename: "{app}\README.md"; WorkingDir: "{app}"
 
 [Code]
+const
+  DirectoryAttribute = $10;
+  ReparsePointAttribute = $400;
+  InvalidFileAttributes = $FFFFFFFF;
+  MaxManifestBytes = 1024 * 1024;
+
+type
+  TRuntimeHash = record
+    Name, Hash: String;
+  end;
+  TRuntimeHashes = array of TRuntimeHash;
+
+var
+  UpgradeDirectory: String;
+  PreviousRuntime: TRuntimeHashes;
+
+function ReadPathAttributes(const Path: String): Cardinal;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function PlainDirectoryTree(Path: String): Boolean;
+var
+  Attributes: Cardinal;
+  Parent: String;
+begin
+  Result := False;
+  repeat
+    Attributes := ReadPathAttributes(Path);
+    if (Attributes = InvalidFileAttributes) or
+        ((Attributes and (DirectoryAttribute or ReparsePointAttribute)) <> DirectoryAttribute) then Exit;
+    Parent := ExtractFileDir(Path);
+    if (Parent = '') or (Parent = Path) then Break;
+    Path := Parent;
+  until False;
+  Result := True;
+end;
+
+function PlainFile(const Path: String): Boolean;
+var
+  Attributes: Cardinal;
+begin
+  Attributes := ReadPathAttributes(Path);
+  Result := (Attributes <> InvalidFileAttributes) and
+      ((Attributes and (DirectoryAttribute or ReparsePointAttribute)) = 0);
+end;
+
+function IsDigit(Value: Char): Boolean;
+begin
+  Result := (Value >= '0') and (Value <= '9');
+end;
+
+function IsHexDigit(Value: Char): Boolean;
+begin
+  Result := IsDigit(Value) or ((Value >= 'a') and (Value <= 'f')) or
+      ((Value >= 'A') and (Value <= 'F'));
+end;
+
+function ManagedRuntimeName(const Name: String): Boolean;
+var
+  Family: String;
+  Dash, I: Integer;
+begin
+  Result := Name = 'vulkan-1.dll';
+  if Result then Exit;
+  Dash := Pos('-', Name);
+  if (Dash < 2) or (Dash >= Length(Name) - 4) or
+      (Copy(Name, Length(Name) - 3, 4) <> '.dll') then Exit;
+  Family := Copy(Name, 1, Dash - 1);
+  if (Family <> 'avcodec') and (Family <> 'avdevice') and (Family <> 'avfilter') and
+      (Family <> 'avformat') and (Family <> 'avutil') and (Family <> 'swresample') and
+      (Family <> 'swscale') and (Family <> 'postproc') then Exit;
+  for I := Dash + 1 to Length(Name) - 4 do
+    if not IsDigit(Name[I]) then Exit;
+  Result := True;
+end;
+
+function RuntimeIndex(const Hashes: TRuntimeHashes; const Name: String): Integer;
+var
+  I: Integer;
+begin
+  Result := -1;
+  for I := 0 to GetArrayLength(Hashes) - 1 do
+    if Hashes[I].Name = Name then
+    begin
+      Result := I;
+      Exit;
+    end;
+end;
+
+function ReadManifestField(const Text: String; var Name, Value: String): Boolean;
+var
+  Quote: Integer;
+begin
+  Result := False;
+  if (Length(Text) < 4) or (Copy(Text, 1, 1) <> '"') then Exit;
+  Quote := Pos('"', Copy(Text, 2, Length(Text))) + 1;
+  if Quote <= 2 then Exit;
+  Name := Copy(Text, 2, Quote - 2);
+  if Pos('\', Name) <> 0 then Exit;
+  Value := Trim(Copy(Text, Quote + 1, Length(Text)));
+  if Copy(Value, 1, 1) <> ':' then Exit;
+  Value := Trim(Copy(Value, 2, Length(Value)));
+  Result := Value <> '';
+end;
+
+function ReadRuntimeTable(Lines: TStringList; var Row: Integer; RootIndent: Integer;
+  var Hashes: TRuntimeHashes): Boolean;
+var
+  Text, Name, Hash: String;
+  Indent, FieldIndent, I, Count: Integer;
+  NeedField, HasField: Boolean;
+begin
+  Result := False;
+  NeedField := False;
+  HasField := False;
+  FieldIndent := 0;
+  Row := Row + 1;
+  while Row < Lines.Count - 1 do
+  begin
+    Text := Trim(Lines[Row]);
+    Indent := Pos(Text, Lines[Row]) - 1;
+    if (Text = '}') or (Text = '},') then
+    begin
+      Result := not NeedField and (Indent >= RootIndent);
+      Exit;
+    end;
+    if (Indent <= RootIndent) or (HasField and not NeedField) or
+        not ReadManifestField(Text, Name, Hash) then Exit;
+    if HasField and (Indent <> FieldIndent) then Exit;
+    HasField := True;
+    FieldIndent := Indent;
+    NeedField := Copy(Hash, Length(Hash), 1) = ',';
+    if NeedField then Hash := Trim(Copy(Hash, 1, Length(Hash) - 1));
+    if (Length(Hash) <> 66) or (Copy(Hash, 1, 1) <> '"') or (Copy(Hash, 66, 1) <> '"') then Exit;
+    for I := 2 to 65 do
+      if not IsHexDigit(Hash[I]) then Exit;
+    Name := Lowercase(Name);
+    if ManagedRuntimeName(Name) then
+    begin
+      if RuntimeIndex(Hashes, Name) >= 0 then Exit;
+      Count := GetArrayLength(Hashes);
+      SetArrayLength(Hashes, Count + 1);
+      Hashes[Count].Name := Name;
+      Hashes[Count].Hash := Lowercase(Copy(Hash, 2, 64));
+    end;
+    Row := Row + 1;
+  end;
+end;
+
+function ReadRuntimeHashes(const Path: String; var Hashes: TRuntimeHashes): Boolean;
+var
+  Lines: TStringList;
+  Size: Int64;
+  Text, Key, Value: String;
+  Row, Indent, RootIndent: Integer;
+  Found: Boolean;
+begin
+  Result := False;
+  SetArrayLength(Hashes, 0);
+  if not PlainFile(Path) then Exit;
+  if not FileSize64(Path, Size) or (Size > MaxManifestBytes) then Exit;
+  Lines := TStringList.Create;
+  try
+    Lines.LoadFromFile(Path);
+    if Lines.Count < 3 then Exit;
+    if (Trim(Lines[0]) <> '{') or (Trim(Lines[Lines.Count - 1]) <> '}') then Exit;
+    // The Windows PowerShell and PowerShell 7 package writers use different
+    // indentation. Read only their top-level literal inventory field.
+    RootIndent := Pos(Trim(Lines[1]), Lines[1]) - 1;
+    if (RootIndent <> 2) and (RootIndent <> 4) then Exit;
+    Found := False;
+    Row := 1;
+    while Row < Lines.Count - 1 do
+    begin
+      Text := Trim(Lines[Row]);
+      Indent := Pos(Text, Lines[Row]) - 1;
+      if Indent < RootIndent then Exit;
+      if (Indent = RootIndent) and (Copy(Text, 1, 1) = '"') then
+      begin
+        if not ReadManifestField(Text, Key, Value) then Exit;
+        if CompareText(Key, 'runtime_sha256') = 0 then
+        begin
+          if Found or (Key <> 'runtime_sha256') then Exit;
+          if Value = '{' then
+          begin
+            if not ReadRuntimeTable(Lines, Row, RootIndent, Hashes) then Exit;
+            Value := Trim(Lines[Row]);
+          end else if (Value <> '{}') and (Value <> '{},') then Exit;
+          if (Row < Lines.Count - 2) <> (Copy(Value, Length(Value), 1) = ',') then Exit;
+          Found := True;
+        end;
+      end else if (Indent = RootIndent) and (Text <> '}') and (Text <> '},') and
+          (Text <> ']') and (Text <> '],') then Exit;
+      Row := Row + 1;
+    end;
+    Result := Found;
+  finally
+    Lines.Free;
+  end;
+end;
+
+procedure RetireObsoleteRuntime(const Target: String);
+var
+  CurrentRuntime: TRuntimeHashes;
+  Name, Path: String;
+  I: Integer;
+begin
+  if (GetArrayLength(PreviousRuntime) = 0) or not PlainDirectoryTree(Target) then Exit;
+  if not ReadRuntimeHashes(AddBackslash(Target) + 'build-info.json', CurrentRuntime) then
+  begin
+    Log('Skipping obsolete runtime cleanup because the installed inventory is unavailable or invalid.');
+    Exit;
+  end;
+  for I := 0 to GetArrayLength(PreviousRuntime) - 1 do
+  begin
+    Name := PreviousRuntime[I].Name;
+    if RuntimeIndex(CurrentRuntime, Name) >= 0 then Continue;
+    Path := AddBackslash(Target) + Name;
+    try
+      if not PlainDirectoryTree(Target) or not PlainFile(Path) then
+      begin
+        Log('Skipped unavailable or linked obsolete runtime DLL: ' + Name);
+        Continue;
+      end;
+      if (CompareText(GetSHA256OfFile(Path), PreviousRuntime[I].Hash) = 0) and PlainFile(Path) then
+      begin
+        if DeleteFile(Path) then Log('Retired obsolete runtime DLL: ' + Name)
+        else Log('Could not retire obsolete runtime DLL: ' + Name);
+      end else Log('Preserved unavailable or modified obsolete runtime DLL: ' + Name);
+    except
+      Log('Could not verify obsolete runtime DLL: ' + Name + '. ' + GetExceptionMessage);
+    end;
+  end;
+end;
+
 function DirectoryHasContents(const Target: String): Boolean;
 var
   Entry: TFindRec;
@@ -65,6 +299,8 @@ var
   Target, Previous: String;
 begin
   Result := '';
+  UpgradeDirectory := '';
+  SetArrayLength(PreviousRuntime, 0);
   Target := RemoveBackslashUnlessRoot(ExpandFileName(ExpandConstant('{app}')));
   if RegQueryStringValue(HKCU64,
       'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#SetupAppId}_is1',
@@ -72,7 +308,29 @@ begin
   begin
     Previous := RemoveBackslashUnlessRoot(ExpandFileName(Previous));
     if CompareText(Previous, Target) <> 0 then
-      Result := 'Install upgrades in the existing application directory. Uninstall first to move the application.';
+      Result := 'Install upgrades in the existing application directory. Uninstall first to move the application.'
+    else if PlainDirectoryTree(Target) then
+    begin
+      try
+        if ReadRuntimeHashes(AddBackslash(Target) + 'build-info.json', PreviousRuntime) then
+          UpgradeDirectory := Target
+        else Log('Skipping obsolete runtime cleanup because the previous inventory is unavailable or invalid.');
+      except
+        Log('Could not read the previous runtime inventory. ' + GetExceptionMessage);
+      end;
+    end;
   end else if DirectoryHasContents(Target) then
     Result := 'Choose a new or empty application directory. Keep recipes and capture output in a separate folder.';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssDone) and (UpgradeDirectory <> '') then
+  begin
+    try
+      RetireObsoleteRuntime(UpgradeDirectory);
+    except
+      Log('Could not retire obsolete runtime DLLs. ' + GetExceptionMessage);
+    end;
+  end;
 end;
