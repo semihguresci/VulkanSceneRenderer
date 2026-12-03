@@ -81,20 +81,47 @@ bool isLayerReference(const CameraPlacementTerrainLayerRef& layer) {
          std::ranges::none_of(layer.key, [](unsigned char ch) { return ch < 0x20 || ch == 0x7f; });
 }
 
-bool isWorkspacePath(const std::filesystem::path& path) {
+std::u8string sourcePathExtension(const std::filesystem::path& path) {
   const auto utf8 = path.generic_u8string();
   if (utf8.empty() || std::ranges::any_of(utf8, [](char8_t ch) { return ch < 0x20 || ch == 0x7f; }))
-    return false;
+    return {};
   auto extension = path.extension().generic_u8string();
   for (auto& ch : extension)
     if (ch >= u8'A' && ch <= u8'Z') ch += u8'a' - u8'A';
-  return extension == u8".vsrfederation";
+  return extension;
+}
+
+bool isWorkspacePath(const std::filesystem::path& path) {
+  return sourcePathExtension(path) == u8".vsrfederation";
+}
+
+bool isBimSourcePath(const std::filesystem::path& path) {
+  const auto extension = sourcePathExtension(path);
+  return extension == u8".ifc" || extension == u8".vsrfederation";
+}
+
+void validateBimLayout(const CameraPlacementBimLayout& layout, const std::optional<CameraPlacementOutdoor>& outdoor,
+                       std::unordered_set<uint32_t> targets) {
+  if (!isBimSourcePath(layout.sourcePath) || !isRevision(layout.sourceFingerprint))
+    invalid("requires a versioned IFC model or federation workspace for a BIM camera layout");
+  if (layout.cameraBudget == 0 || layout.cameraBudget > kCameraPlacementMaxCandidates)
+    invalid("requires a camera budget from 1 to 32");
+  if (outdoor && (std::filesystem::absolute(layout.sourcePath).lexically_normal() !=
+                      std::filesystem::absolute(outdoor->workspacePath).lexically_normal() ||
+                  layout.sourceFingerprint != outdoor->workspaceFingerprint ||
+                  layout.cameraBudget != outdoor->cameraBudget))
+    invalid("requires the same workspace revision and camera budget for the BIM layout and terrain scenario");
+  if (layout.targets.size() != targets.size()) invalid("requires one coverage requirement per selected target");
+  for (const auto& requirement : layout.targets) {
+    if (!isCameraPlacementTargetRequirementValid(requirement)) invalid("has an invalid BIM target coverage requirement");
+    if (targets.erase(requirement.instanceId) != 1) invalid("requires one coverage requirement per selected target");
+  }
 }
 
 void validateRecipe(const CameraPlacementRecipe& recipe) {
+  if ((recipe.outdoor || recipe.bimLayout) && (!recipe.labelPath.empty() || !recipe.labelSha256.empty()))
+    invalid("cannot combine IFC coverage with a glTF label map");
   if (const auto& outdoor = recipe.outdoor) {
-    if (!recipe.labelPath.empty() || !recipe.labelSha256.empty())
-      invalid("cannot combine IFC terrain coverage with a glTF label map");
     if (!isWorkspacePath(outdoor->workspacePath) || !isRevision(outdoor->workspaceFingerprint))
       invalid("requires a versioned IFC federation workspace");
     if (!isLayerReference(outdoor->ground)) invalid("requires a registered ground DTM revision");
@@ -108,7 +135,7 @@ void validateRecipe(const CameraPlacementRecipe& recipe) {
     }
     if (outdoor->cameraBudget == 0 || outdoor->cameraBudget > kCameraPlacementMaxCandidates)
       invalid("requires a camera budget from 1 to 32");
-  } else {
+  } else if (!recipe.bimLayout) {
     if (recipe.labelPath.empty()) invalid("requires a label map path");
     if (!isSha256(recipe.labelSha256)) invalid("requires a lowercase SHA-256 digest of the canonical label map");
   }
@@ -120,9 +147,12 @@ void validateRecipe(const CameraPlacementRecipe& recipe) {
     if (id == 0 || !targets.insert(id).second)
       invalid("requires unique positive UINT32 target instance IDs");
   }
+  if (recipe.bimLayout) validateBimLayout(*recipe.bimLayout, recipe.outdoor, std::move(targets));
   for (const auto& candidate : recipe.candidates) {
     if (candidate.name.empty() || candidate.name.size() > 256)
       invalid("requires candidate names of 1 to 256 UTF-8 bytes");
+    if (!recipe.bimLayout && !candidate.includedInLayout)
+      invalid("requires a BIM layout to exclude candidates");
     validateOptics(candidate);
   }
 }
@@ -190,6 +220,53 @@ Json writeOutdoor(const CameraPlacementOutdoor& outdoor, const std::filesystem::
           {"surface", outdoor.surface ? writeLayerReference(*outdoor.surface) : Json(nullptr)},
           {"surfaceDate", outdoor.surfaceDate}, {"includeSurface", outdoor.includeSurface},
           {"cameraBudget", outdoor.cameraBudget}};
+}
+
+CameraPlacementBimLayout readBimLayout(const Json& data, const std::filesystem::path& directory) {
+  requireKeys(data, {"source", "cameraBudget", "targets"});
+  const auto& source = data.at("source");
+  requireKeys(source, {"path", "fingerprint"});
+  const auto path = util::pathFromUtf8(source.at("path").get<std::string>());
+  if (!isBimSourcePath(path)) invalid("requires an IFC model or federation workspace path");
+  const auto& budget = data.at("cameraBudget");
+  if (!budget.is_number_unsigned() || budget.get<uint64_t>() > kCameraPlacementMaxCandidates)
+    invalid("requires a camera budget from 1 to 32");
+  const auto& targets = data.at("targets");
+  if (!targets.is_array() || targets.size() > kCameraPlacementMaxTargets) invalid("requires a bounded BIM target array");
+
+  CameraPlacementBimLayout layout{.sourcePath = (directory / path).lexically_normal(),
+                                   .sourceFingerprint = readRevision(source.at("fingerprint")),
+                                   .cameraBudget = budget.get<uint32_t>()};
+  for (const auto& target : targets) {
+    requireKeys(target, {"instanceId", "weight", "minimumPixelsPerMetre", "requiredViews", "requiredFraction"});
+    const auto& views = target.at("requiredViews");
+    if (!views.is_number_unsigned() || views.get<uint64_t>() > kCameraPlacementMaxCandidates ||
+        !target.at("weight").is_number() || !target.at("minimumPixelsPerMetre").is_number() ||
+        !target.at("requiredFraction").is_number())
+      invalid("has an invalid BIM target coverage requirement");
+    layout.targets.push_back({readTargetId(target.at("instanceId")), target.at("weight").get<double>(),
+                              target.at("minimumPixelsPerMetre").get<double>(), views.get<uint32_t>(),
+                              target.at("requiredFraction").get<double>()});
+  }
+  return layout;
+}
+
+Json writeBimLayout(const CameraPlacementBimLayout& layout, const std::filesystem::path& destination) {
+  const auto source = std::filesystem::absolute(layout.sourcePath).lexically_normal();
+  std::error_code error;
+  if (source == destination || std::filesystem::equivalent(source, destination, error))
+    invalid("cannot overwrite the BIM source with its layout recipe");
+  auto requirements = layout.targets;
+  std::ranges::sort(requirements, {}, &CameraPlacementTargetRequirement::instanceId);
+  Json targets = Json::array();
+  for (const auto& target : requirements) {
+    targets.push_back({{"instanceId", target.instanceId}, {"weight", target.weight},
+                       {"minimumPixelsPerMetre", target.minimumPixelsPerMetre}, {"requiredViews", target.requiredViews},
+                       {"requiredFraction", target.requiredFraction}});
+  }
+  return {{"source", {{"path", storedPath(source, destination.parent_path())},
+                      {"fingerprint", writeRevision(layout.sourceFingerprint)}}},
+          {"cameraBudget", layout.cameraBudget}, {"targets", std::move(targets)}};
 }
 
 std::string readRecipeFile(const std::filesystem::path& path) {
@@ -414,23 +491,35 @@ bool isCameraPlacementSurfaceDate(std::string_view value) noexcept {
                                      std::chrono::day(static_cast<unsigned>(day))).ok();
 }
 
+bool isCameraPlacementTargetRequirementValid(const CameraPlacementTargetRequirement& value) noexcept {
+  return value.instanceId > 0 && value.weight > 0.0 && value.weight <= 1'000'000.0 &&
+         value.minimumPixelsPerMetre >= 0.0 && value.minimumPixelsPerMetre <= 1'000'000.0 &&
+         value.requiredViews > 0 && value.requiredViews <= kCameraPlacementMaxCandidates &&
+         value.requiredFraction > 0.0 && value.requiredFraction <= 1.0;
+}
+
 CameraPlacementRecipe loadCameraPlacementRecipe(const std::filesystem::path& path) {
   try {
     const auto data = Json::parse(readRecipeFile(path));
+    const auto& version = data.at("version");
     if (data.at("schema") != "container.camera-placement" ||
-        !data.at("version").is_number_integer() || (data.at("version") != 1 && data.at("version") != 2))
-      invalid("requires a version-1 or version-2 container.camera-placement recipe");
+        !version.is_number_integer() || (version != 1 && version != 2 && version != 3))
+      invalid("requires a version-1, version-2 or version-3 container.camera-placement recipe");
     const auto directory = std::filesystem::absolute(path).parent_path();
     CameraPlacementRecipe result;
-    if (data.at("version") == 1) {
+    if (version == 1) {
       requireKeys(data, {"schema", "version", "labelPath", "labelSha256", "targetInstanceIds", "candidates"});
       const auto labelPath = util::pathFromUtf8(data.at("labelPath").get<std::string>());
       if (labelPath.empty()) invalid("requires a label map path");
       result.labelPath = (directory / labelPath).lexically_normal();
       result.labelSha256 = data.at("labelSha256").get<std::string>();
-    } else {
+    } else if (version == 2) {
       requireKeys(data, {"schema", "version", "targetInstanceIds", "candidates", "outdoor"});
       result.outdoor = readOutdoor(data.at("outdoor"), directory);
+    } else {
+      requireKeys(data, {"schema", "version", "targetInstanceIds", "candidates", "bimLayout", "outdoor"});
+      result.bimLayout = readBimLayout(data.at("bimLayout"), directory);
+      if (const auto& outdoor = data.at("outdoor"); !outdoor.is_null()) result.outdoor = readOutdoor(outdoor, directory);
     }
     const auto& targets = data.at("targetInstanceIds");
     const auto& candidates = data.at("candidates");
@@ -439,12 +528,15 @@ CameraPlacementRecipe loadCameraPlacementRecipe(const std::filesystem::path& pat
       invalid("requires bounded candidate and target arrays");
     for (const auto& entry : targets) result.targetInstanceIds.push_back(readTargetId(entry));
     for (const auto& entry : candidates) {
-      requireKeys(entry, {"name", "intrinsics", "worldFromCamera"});
+      if (result.bimLayout) requireKeys(entry, {"name", "intrinsics", "worldFromCamera", "includedInLayout"});
+      else requireKeys(entry, {"name", "intrinsics", "worldFromCamera"});
       const auto playback = parseSensorCameraPlayback(sensorSpec(entry.at("intrinsics"), entry.at("worldFromCamera")).dump());
-      result.candidates.push_back({entry.at("name").get<std::string>(), playback.settings, playback.frames.front()});
+      result.candidates.push_back({entry.at("name").get<std::string>(), playback.settings, playback.frames.front(),
+                                   result.bimLayout ? entry.at("includedInLayout").get<bool>() : true});
     }
     validateRecipe(result);
     std::ranges::sort(result.targetInstanceIds);
+    if (result.bimLayout) std::ranges::sort(result.bimLayout->targets, {}, &CameraPlacementTargetRequirement::instanceId);
     return result;
   } catch (const Json::exception& error) {
     invalid(error.what());
@@ -458,10 +550,16 @@ void writeCameraPlacementRecipe(const std::filesystem::path& path, const CameraP
   for (const auto& candidate : recipe.candidates) {
     candidates.push_back({{"name", candidate.name}, {"intrinsics", intrinsicsJson(candidate.settings)},
                           {"worldFromCamera", matrixJson(candidate.frame.worldFromCamera)}});
+    if (recipe.bimLayout) candidates.back()["includedInLayout"] = candidate.includedInLayout;
   }
-  Json data{{"schema", "container.camera-placement"}, {"version", recipe.outdoor ? 2 : 1},
-            {"targetInstanceIds", recipe.targetInstanceIds}, {"candidates", std::move(candidates)}};
-  if (recipe.outdoor) {
+  auto targetIds = recipe.targetInstanceIds;
+  if (recipe.bimLayout) std::ranges::sort(targetIds);
+  Json data{{"schema", "container.camera-placement"}, {"version", recipe.bimLayout ? 3 : recipe.outdoor ? 2 : 1},
+            {"targetInstanceIds", std::move(targetIds)}, {"candidates", std::move(candidates)}};
+  if (recipe.bimLayout) {
+    data["bimLayout"] = writeBimLayout(*recipe.bimLayout, absolute);
+    data["outdoor"] = recipe.outdoor ? writeOutdoor(*recipe.outdoor, absolute) : Json(nullptr);
+  } else if (recipe.outdoor) {
     data["outdoor"] = writeOutdoor(*recipe.outdoor, absolute);
   } else {
     data["labelPath"] = storedPath(recipe.labelPath, absolute.parent_path());

@@ -28,27 +28,28 @@ bool SameLens(const robotics::SensorCameraSettings &a, const robotics::SensorCam
       a.cx == b.cx && a.cy == b.cy && a.nearMeters == b.nearMeters && a.farMeters == b.farMeters;
 }
 
+void DrawPlacementScalar(const char *label, ImGuiDataType type, void *value, const char *format) {
+  ImGui::TableNextColumn();
+  ImGui::TextUnformatted(label);
+  ImGui::PushID(label);
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  ImGui::InputScalar("##Value", type, value, nullptr, nullptr, format);
+  ImGui::PopID();
+}
+
 void DrawCalibrationFields(robotics::SensorCameraSettings &calibration) {
   const bool wide = ImGui::GetContentRegionAvail().x >= 265.0f * ImGui::GetStyle().FontScaleDpi;
   if (!ImGui::BeginTable("##PlacementCalibrationFields", wide ? 2 : 1, ImGuiTableFlags_SizingStretchSame))
     return;
 
-  const auto draw = [](const char *label, ImGuiDataType type, void *value, const char *format) {
-    ImGui::TableNextColumn();
-    ImGui::TextUnformatted(label);
-    ImGui::PushID(label);
-    ImGui::SetNextItemWidth(-FLT_MIN);
-    ImGui::InputScalar("##Value", type, value, nullptr, nullptr, format);
-    ImGui::PopID();
-  };
-  draw("Image width (px)", ImGuiDataType_U32, &calibration.width, "%u");
-  draw("Image height (px)", ImGuiDataType_U32, &calibration.height, "%u");
-  draw("Focal length X (px)", ImGuiDataType_Double, &calibration.fx, "%.8g");
-  draw("Focal length Y (px)", ImGuiDataType_Double, &calibration.fy, "%.8g");
-  draw("Principal point X (px)", ImGuiDataType_Double, &calibration.cx, "%.8g");
-  draw("Principal point Y (px)", ImGuiDataType_Double, &calibration.cy, "%.8g");
-  draw("Near range (m)", ImGuiDataType_Double, &calibration.nearMeters, "%.8g");
-  draw("Far range (m)", ImGuiDataType_Double, &calibration.farMeters, "%.8g");
+  DrawPlacementScalar("Image width (px)", ImGuiDataType_U32, &calibration.width, "%u");
+  DrawPlacementScalar("Image height (px)", ImGuiDataType_U32, &calibration.height, "%u");
+  DrawPlacementScalar("Focal length X (px)", ImGuiDataType_Double, &calibration.fx, "%.8g");
+  DrawPlacementScalar("Focal length Y (px)", ImGuiDataType_Double, &calibration.fy, "%.8g");
+  DrawPlacementScalar("Principal point X (px)", ImGuiDataType_Double, &calibration.cx, "%.8g");
+  DrawPlacementScalar("Principal point Y (px)", ImGuiDataType_Double, &calibration.cy, "%.8g");
+  DrawPlacementScalar("Near range (m)", ImGuiDataType_Double, &calibration.nearMeters, "%.8g");
+  DrawPlacementScalar("Far range (m)", ImGuiDataType_Double, &calibration.farMeters, "%.8g");
   ImGui::EndTable();
 }
 
@@ -201,7 +202,14 @@ std::optional<CameraPlacementUiAction> GuiManager::drawCameraPlacementWindow(
     submit({.kind = Kind::RemoveCamera, .candidateIndex = *state.activeCandidate});
   ImGui::EndDisabled();
 
-  if (!state.outdoor) {
+  if (state.weightedLayout && active) {
+    bool included = active->includedInLayout;
+    if (ImGui::Checkbox("Include in layout", &included))
+      submit({.kind = Kind::SetCandidateIncluded, .candidateIndex = *state.activeCandidate, .enabled = included});
+    ImGui::SetItemTooltip("Lens options at the same camera position count as one mounting point.");
+  }
+
+  if (!state.bim) {
     ImGui::SetNextItemWidth(-FLT_MIN);
     ImGui::BeginDisabled(state.authoredCameras.empty());
     if (ImGui::BeginCombo("##PlacementAuthoredCamera", "Add authored camera…")) {
@@ -278,7 +286,7 @@ std::optional<CameraPlacementUiAction> GuiManager::drawCameraPlacementWindow(
 
   ImGui::SeparatorText("Targets");
   if (state.targets.empty()) {
-    ImGui::TextWrapped("%s", state.outdoor ? "No IFC targets available." : "Open a glTF label file under Files to choose targets.");
+    ImGui::TextWrapped("%s", state.bim ? "No IFC targets available." : "Open a glTF label file under Files to choose targets.");
   } else {
     const auto selected = std::ranges::count(state.targets, true, &CameraPlacementUiTarget::selected);
     ImGui::Text("%zu selected", static_cast<std::size_t>(selected));
@@ -313,18 +321,93 @@ std::optional<CameraPlacementUiAction> GuiManager::drawCameraPlacementWindow(
     }
   }
 
+  if (!state.weightedLayout)
+    cameraPlacementTargetDraft_.reset();
+  if (state.weightedLayout) {
+    auto &draft = cameraPlacementTargetDraft_;
+    const auto setDraft = [&](const CameraPlacementUiTarget &target) {
+      const CameraPlacementTargetRule rule{target.weight, target.minimumPixelsPerMetre,
+                                          target.requiredFraction * 100.0, target.requiredViews};
+      if (!draft || draft->instanceId != target.instanceId || draft->source != rule)
+        draft = CameraPlacementTargetDraft{target.instanceId, rule, rule};
+    };
+    auto target = state.targets.end();
+    if (draft)
+      target = std::ranges::find_if(state.targets, [&](const auto &row) {
+        return row.selected && row.instanceId == draft->instanceId;
+      });
+    if (target == state.targets.end())
+      target = std::ranges::find(state.targets, true, &CameraPlacementUiTarget::selected);
+    if (target == state.targets.end()) {
+      draft.reset();
+    } else if (ImGui::CollapsingHeader("Target requirements")) {
+      setDraft(*target);
+      ImGui::SetNextItemWidth(-FLT_MIN);
+      if (ImGui::BeginCombo("##PlacementRequirementTarget", target->name.c_str())) {
+        for (const auto &row : state.targets) {
+          if (!row.selected) continue;
+          ImGui::PushID(static_cast<int>(row.instanceId));
+          const bool selected = row.instanceId == draft->instanceId;
+          if (ImGui::Selectable(row.name.c_str(), selected))
+            setDraft(row);
+          if (selected) ImGui::SetItemDefaultFocus();
+          ImGui::PopID();
+        }
+        ImGui::EndCombo();
+      }
+
+      auto &values = draft->values;
+      const bool wide = ImGui::GetContentRegionAvail().x >= 320.0f * dpi;
+      if (ImGui::BeginTable("##PlacementRequirementFields", wide ? 2 : 1, ImGuiTableFlags_SizingStretchSame)) {
+        DrawPlacementScalar("Weight", ImGuiDataType_Double, &values.weight, "%.5g");
+        DrawPlacementScalar("Minimum density (px/m)", ImGuiDataType_Double, &values.minimumPixelsPerMetre, "%.5g");
+        DrawPlacementScalar("Distinct views", ImGuiDataType_U32, &values.requiredViews, "%u");
+        DrawPlacementScalar("Required surface (%)", ImGuiDataType_Double, &values.requiredPercent, "%.5g");
+        ImGui::EndTable();
+      }
+      constexpr double maxRequirement = 1'000'000.0;
+      const bool valid = values.weight > 0.0 && values.weight <= maxRequirement &&
+          values.minimumPixelsPerMetre >= 0.0 && values.minimumPixelsPerMetre <= maxRequirement &&
+          values.requiredViews >= 1 && values.requiredViews <= robotics::kCameraPlacementMaxCandidates &&
+          values.requiredPercent > 0.0 && values.requiredPercent <= 100.0;
+      ImGui::BeginDisabled(!valid || values == draft->source);
+      if (ImGui::Button("Apply requirements"))
+        submit({.kind = Kind::EditTargetRequirement, .instanceId = draft->instanceId, .weight = values.weight,
+                .minimumPixelsPerMetre = values.minimumPixelsPerMetre, .requiredViews = values.requiredViews,
+                .requiredFraction = values.requiredPercent / 100.0});
+      ImGui::EndDisabled();
+      if (!valid)
+        ImGui::TextWrapped("Use a weight above 0, density of at least 0, and a maximum of 1,000,000 for both. "
+                          "Enter 1–%zu views and a surface percentage above 0 and up to 100.",
+                          robotics::kCameraPlacementMaxCandidates);
+    }
+  }
+
   ImGui::BeginDisabled(!state.canEvaluate);
   if (ImGui::Button("Evaluate visibility"))
     submit({.kind = Kind::Evaluate});
   ImGui::EndDisabled();
-  if (state.outdoor) {
+  if (state.bim) {
     ImGui::SeparatorText("Camera layout");
+    if (state.outdoor) {
+      bool weighted = state.weightedLayout;
+      if (ImGui::Checkbox("Weighted surface coverage", &weighted))
+        submit({.kind = Kind::SetWeightedLayout, .enabled = weighted});
+      ImGui::SetItemTooltip("Rank cameras using target weight, image density, and the number of views per surface sample.");
+    }
     const auto maximum = static_cast<int>(robotics::kCameraPlacementMaxCandidates);
     auto budget = static_cast<int>(std::clamp(state.cameraBudget, std::size_t{1}, robotics::kCameraPlacementMaxCandidates));
     ImGui::TextUnformatted("Camera budget");
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (ImGui::SliderInt("##PlacementCameraBudget", &budget, 1, maximum, "%d", ImGuiSliderFlags_AlwaysClamp))
       submit({.kind = Kind::SetCameraBudget, .cameraBudget = static_cast<std::size_t>(budget)});
+    if (state.weightedLayout) {
+      ImGui::BeginDisabled(!state.canEvaluateAll);
+      if (ImGui::Button("Evaluate all candidates"))
+        submit({.kind = Kind::EvaluateAll});
+      ImGui::EndDisabled();
+      PlaceOnSameLineIfItFits("Optimize layout");
+    }
     ImGui::BeginDisabled(!state.canOptimize);
     if (ImGui::Button("Optimize layout")) submit({.kind = Kind::Optimize});
     if (!state.canOptimize && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -332,7 +415,14 @@ std::optional<CameraPlacementUiAction> GuiManager::drawCameraPlacementWindow(
     ImGui::EndDisabled();
   }
   ImGui::EndDisabled();
-  if (state.outdoor) {
+  if (state.bim) {
+    if (!state.evaluationProgress.empty())
+      ImGui::TextWrapped("%s", state.evaluationProgress.c_str());
+    if (!state.estimatedCompute.empty()) {
+      ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+      ImGui::TextWrapped("%s", state.estimatedCompute.c_str());
+      ImGui::PopStyleColor();
+    }
     for (const auto &row : state.layoutRows)
       ImGui::TextWrapped("%s", row.c_str());
   }
@@ -355,7 +445,7 @@ std::optional<CameraPlacementUiAction> GuiManager::drawCameraPlacementWindow(
       ImGui::InputTextWithHint(id, "Local file path", &path);
     };
     ImGui::BeginDisabled(state.busy);
-    if (!state.outdoor) {
+    if (!state.bim) {
       pathField("glTF labels", "##PlacementLabelsPath", cameraPlacementLabelsPath_);
       ImGui::BeginDisabled(cameraPlacementLabelsPath_.empty());
       if (ImGui::Button("Open labels"))
@@ -366,6 +456,7 @@ std::optional<CameraPlacementUiAction> GuiManager::drawCameraPlacementWindow(
     ImGui::BeginDisabled(cameraPlacementRecipePath_.empty());
     if (ImGui::Button("Open recipe")) {
       cameraPlacementCalibration_.reset();
+      cameraPlacementTargetDraft_.reset();
       submit({.kind = Kind::LoadRecipe, .path = cameraPlacementRecipePath_});
     }
     PlaceOnSameLineIfItFits("Save recipe");
@@ -379,6 +470,15 @@ std::optional<CameraPlacementUiAction> GuiManager::drawCameraPlacementWindow(
     if (ImGui::Button("Export camera spec") && active)
       submit({.kind = Kind::ExportSensorSpec, .candidateIndex = *state.activeCandidate, .path = cameraPlacementSensorPath_});
     ImGui::EndDisabled();
+    if (state.weightedLayout) {
+      ImGui::TextUnformatted("Layout export folder");
+      ImGui::SetNextItemWidth(-FLT_MIN);
+      ImGui::InputTextWithHint("##PlacementLayoutFolder", "Local folder path", &cameraPlacementLayoutFolder_);
+      ImGui::BeginDisabled(!state.canExportLayout || cameraPlacementLayoutFolder_.empty());
+      if (ImGui::Button("Export layout camera specs"))
+        submit({.kind = Kind::ExportLayout, .path = cameraPlacementLayoutFolder_});
+      ImGui::EndDisabled();
+    }
     ImGui::EndDisabled();
   }
 

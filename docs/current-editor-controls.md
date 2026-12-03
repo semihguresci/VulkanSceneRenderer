@@ -56,10 +56,13 @@ continues. **Actions** also copies live frame details or saves a text report
 using the system file picker. [Renderer Diagnostics](renderer-telemetry.md)
 
 Open **View → Camera Placement** to compare perspective cameras against
-labelled targets in a glTF assembly or a saved IFC site workspace. Outdoor
-coverage uses a registered ground DTM and an optional dated surface DSM.
-Switch between the calibrated image and the overlay in **3D overview**. Save
-the candidate recipe or export the exact evaluated camera for capture.
+labelled targets in a glTF assembly or targets in an IFC model or federation.
+For a weighted BIM layout, set target requirements for image density, distinct
+views, and surface coverage. Evaluate the eligible cameras, set a budget, and
+choose **Optimize layout** to see gains and unmet targets. Outdoor coverage uses
+a registered ground DTM and an optional dated surface DSM. Switch between the
+calibrated image and the overlay in **3D overview**. Save the recipe or export
+the chosen calibrated camera specs for capture.
 [Camera placement](camera-placement.md)
 
 ## Review by keyboard

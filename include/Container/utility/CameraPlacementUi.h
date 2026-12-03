@@ -17,6 +17,7 @@ enum class CameraPlacementUiActionKind {
   AddViewportCamera, AddAuthoredCamera, RemoveCamera, SelectCamera, ToggleTarget,
   Evaluate, OverviewView, CameraView, EditCalibration,
   SelectGround, SelectSurface, SetSurfaceDate, SetIncludeSurface, SetCameraBudget, Optimize,
+  SetWeightedLayout, EditTargetRequirement, SetCandidateIncluded, EvaluateAll, ExportLayout,
 };
 
 struct CameraPlacementUiAction {
@@ -29,6 +30,10 @@ struct CameraPlacementUiAction {
   robotics::SensorCameraSettings calibration;
   bool enabled{};
   std::size_t cameraBudget{};
+  double weight{1.0};
+  double minimumPixelsPerMetre{};
+  uint32_t requiredViews{1};
+  double requiredFraction{1.0};
 };
 
 struct CameraPlacementUiResult {
@@ -42,12 +47,17 @@ struct CameraPlacementUiCandidate {
   std::string name;
   robotics::SensorCameraSettings calibration;
   std::vector<CameraPlacementUiResult> results;
+  bool includedInLayout{true};
 };
 
 struct CameraPlacementUiTarget {
   uint32_t instanceId{};
   std::string name;
   bool selected{};
+  double weight{1.0};
+  double minimumPixelsPerMetre{};
+  uint32_t requiredViews{1};
+  double requiredFraction{1.0};
 };
 
 struct CameraPlacementUiAuthoredCamera {
@@ -81,6 +91,12 @@ struct CameraPlacementUiState {
   std::size_t cameraBudget{1};
   bool canOptimize{};
   std::vector<std::string> layoutRows;
+  bool bim{};
+  bool weightedLayout{};
+  bool canEvaluateAll{};
+  bool canExportLayout{};
+  std::string evaluationProgress;
+  std::string estimatedCompute;
 };
 
 }  // namespace container::ui
