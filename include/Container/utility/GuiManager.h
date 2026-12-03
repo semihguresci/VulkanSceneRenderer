@@ -112,6 +112,7 @@ namespace container::ui {
 inline constexpr const char* kDatasetRecipeWindow = "Dataset Recipe";
 inline constexpr const char* kCaptureJobsWindow = "Capture Jobs";
 inline constexpr const char* kDatasetReviewWindow = "Dataset Review";
+inline constexpr const char* kAssistantSurfacesWindow = "Assistant Surfaces";
 inline constexpr const char* kBimEquipmentWindow = "BIM Equipment";
 
 class OpenVdbAuthoringPanel;
@@ -1757,6 +1758,8 @@ public:
     return std::exchange(datasetCaptureRequests_, {});
   }
   void drawDatasetCapturePanels();
+  void openA2uiReplay(const std::filesystem::path& path);
+  void drawAssistantSurfacesPanel();
   void setBimEquipmentVisible(bool visible) { bimEquipmentVisible_ = visible; bimEquipmentFocus_ = visible; }
   [[nodiscard]] bool bimEquipmentVisible() const { return bimEquipmentVisible_; }
   void setBimEquipmentState(BimEquipmentState state) { bimEquipmentState_ = std::move(state); }
@@ -3069,6 +3072,9 @@ private:
   DatasetCaptureState datasetCaptureState_;
   std::vector<DatasetCaptureRequest> datasetCaptureRequests_;
   std::shared_ptr<DatasetCapturePanelState> datasetCapturePanel_;
+  struct A2uiReplayPanelState;
+  std::shared_ptr<A2uiReplayPanelState> a2uiReplayPanel_;
+  bool assistantSurfacesVisible_{}, assistantSurfacesFocus_{};
   bool bimEquipmentVisible_{}, bimEquipmentFocus_{};
   BimEquipmentState bimEquipmentState_;
   std::vector<BimEquipmentRequest> bimEquipmentRequests_;

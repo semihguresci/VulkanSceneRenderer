@@ -36,6 +36,7 @@ add_executable(${PROJECT_NAME} main.cpp)
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
     VulkanSceneRenderer_Core
+    VulkanSceneRenderer_a2ui
     VulkanSceneRenderer_robotics_sensors
     VulkanSceneRenderer_robotics_twin
 )

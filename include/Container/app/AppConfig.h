@@ -138,6 +138,7 @@ struct AppConfig {
   std::string reviewProjectPath{};
   std::string saveReviewProjectPath{};
   std::string reviewRecoveryDirectory{};
+  std::filesystem::path a2uiReplayPath;
   float bimImportScale{1.0f};
   std::string vdbVolumePath{};
   std::vector<std::string> vdbAdditionalVolumePaths{};
