@@ -225,6 +225,7 @@ target_compile_features(VulkanSceneRenderer_ui PUBLIC cxx_std_23)
 target_include_directories(VulkanSceneRenderer_ui PUBLIC
     ${_UTILITY_INCLUDE_DIR}
 )
+container_prefer_imgui_headers(VulkanSceneRenderer_ui)
 target_link_libraries(VulkanSceneRenderer_ui PUBLIC
     VulkanSceneRenderer_light_edit_support
     Dep_VulkanCore

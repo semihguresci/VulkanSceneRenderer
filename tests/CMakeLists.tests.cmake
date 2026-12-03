@@ -472,18 +472,18 @@ add_test(NAME vulkan_loader_runtime_config_tests
         -P "${TEST_CMAKE_DIR}/vulkan_loader_runtime_config_tests.cmake")
 set_tests_properties(vulkan_loader_runtime_config_tests PROPERTIES LABELS "cpu;cmake;packaging" TIMEOUT 60)
 
-set(_fsr_architecture_generator_args -G "${CMAKE_GENERATOR}")
+set(_cmake_compiler_probe_args -G "${CMAKE_GENERATOR}")
 if(CMAKE_GENERATOR_PLATFORM)
-    list(APPEND _fsr_architecture_generator_args -A "${CMAKE_GENERATOR_PLATFORM}")
+    list(APPEND _cmake_compiler_probe_args -A "${CMAKE_GENERATOR_PLATFORM}")
 endif()
 if(CMAKE_GENERATOR_TOOLSET)
-    list(APPEND _fsr_architecture_generator_args -T "${CMAKE_GENERATOR_TOOLSET}")
+    list(APPEND _cmake_compiler_probe_args -T "${CMAKE_GENERATOR_TOOLSET}")
 endif()
 if(CMAKE_GENERATOR_INSTANCE)
-    list(APPEND _fsr_architecture_generator_args "-DCMAKE_GENERATOR_INSTANCE=${CMAKE_GENERATOR_INSTANCE}")
+    list(APPEND _cmake_compiler_probe_args "-DCMAKE_GENERATOR_INSTANCE=${CMAKE_GENERATOR_INSTANCE}")
 endif()
 if(CMAKE_MAKE_PROGRAM)
-    list(APPEND _fsr_architecture_generator_args
+    list(APPEND _cmake_compiler_probe_args
         "-DCMAKE_MAKE_PROGRAM:FILEPATH=${CMAKE_MAKE_PROGRAM}"
         "-DCMAKE_CXX_COMPILER:FILEPATH=${CMAKE_CXX_COMPILER}")
 endif()
@@ -493,9 +493,16 @@ add_test(NAME fsr_target_architecture_config_tests
         -B "${CMAKE_BINARY_DIR}/cmake_test_work/fsr_target_architecture"
         -DCMAKE_BUILD_TYPE:STRING=Release
         -DCMAKE_TRY_COMPILE_CONFIGURATION:STRING=Release
-        ${_fsr_architecture_generator_args})
+        ${_cmake_compiler_probe_args})
 set_tests_properties(fsr_target_architecture_config_tests PROPERTIES LABELS "cpu;cmake;fsr" TIMEOUT 120)
-unset(_fsr_architecture_generator_args)
+
+add_test(NAME imgui_headers_config_tests
+    COMMAND ${CMAKE_COMMAND}
+        "-DTEST_WORK_DIR=${CMAKE_BINARY_DIR}/cmake_test_work/imgui_headers"
+        "-DTEST_CMAKE_ARGS=${_cmake_compiler_probe_args}"
+        -P "${TEST_CMAKE_DIR}/imgui_headers_config_tests.cmake")
+set_tests_properties(imgui_headers_config_tests PROPERTIES LABELS "cpu;cmake;imgui" TIMEOUT 120)
+unset(_cmake_compiler_probe_args)
 
 add_test(
     NAME physics_dependencies_config_tests
@@ -2073,6 +2080,7 @@ add_custom_test(physics_controls_widget_tests
     ${CMAKE_SOURCE_DIR}/tests/utility/physics_controls_widget_tests.cpp "" ${TEST_RESULTS_DIR}
     Dep_Math Dep_UI
 )
+container_prefer_imgui_headers(physics_controls_widget_tests)
 target_sources(physics_controls_widget_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/utility/PhysicsControls.cpp
 )

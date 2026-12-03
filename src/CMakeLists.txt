@@ -414,6 +414,7 @@ target_compile_definitions(VulkanSceneRenderer_renderer PRIVATE
 target_include_directories(VulkanSceneRenderer_renderer PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
 )
+container_prefer_imgui_headers(VulkanSceneRenderer_renderer)
 
 target_link_libraries(VulkanSceneRenderer_renderer PUBLIC
     VulkanSceneRenderer_render_setup
