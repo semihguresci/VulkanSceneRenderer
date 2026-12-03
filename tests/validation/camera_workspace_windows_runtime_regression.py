@@ -135,7 +135,7 @@ def camera_controls_probe_source(references):
     return source, panel, "src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/CameraWorkspaceControls.cpp.obj"
 
 
-def build_probe(build, work):
+def build_probe(build, work, *, keyboard_probe=None, gui_probe=None, extra_sources=()):
     ninja = release_ninja(build)
     cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
     imgui_config = re.search(r"^imgui_DIR:[^=]+=(.+)$", cache, re.M)
@@ -168,7 +168,7 @@ def build_probe(build, work):
                          LAYOUT_ACTION + '    } else if (action_ == "diagnostics-size") {')
     probe = replace_once(probe, '      result["frame"] = context->FrameCount;',
                          PANEL_OBSERVATION + '      result["frame"] = context->FrameCount;')
-    probe_header.write_text(probe, encoding="utf-8")
+    probe_header.write_text(docking_headers(keyboard_probe(probe) if keyboard_probe else probe), encoding="utf-8")
 
     app_path = REPO / "src/app/Application.cpp"
     app = replace_once(app_path.read_text(encoding="utf-8"), "#include <dwmapi.h>",
@@ -189,11 +189,14 @@ def build_probe(build, work):
                        f'#include <imgui_stdlib.h>\n#include "{common_observation.as_posix()}"')
     gui = replace_once(gui, "  ImGui::NewFrame();",
                        "  keyboard_review_test::ApplyReplayMousePosition();\n  ImGui::NewFrame();")
+    if gui_probe:
+        gui = gui_probe(gui)
 
     sources = (
         (app_path, app, "src/CMakeFiles/VulkanSceneRenderer_Core.dir/app/Application.cpp.obj"),
         (gui_path, gui, "src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/GuiManager.cpp.obj"),
         camera_controls_probe_source(references),
+        *extra_sources,
     )
     with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = [
