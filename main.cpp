@@ -327,6 +327,7 @@ void printCommandLineHelp() {
   --render-technique NAME       Render technique
   --gaussian-splat-filter MODE  Raster splat footprint filter off|pixel (off)
   --path-spp N                 Reference samples per frame [1,64] (1)
+  --path-restir MODE           Experimental local-light sampling: off, candidates, temporal, spatiotemporal
   --path-target-ms F           Adapt samples to a reference GPU pass budget [0.1,1000] ms
   --path-samples N             Reference sample limit [1,16777216] (65536)
   --path-sample-series N,N,...  Export raw EXR at increasing reference sample counts
@@ -816,6 +817,10 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       config.pathSamplesPerFrame = parseUint(requireValue(argc, argv, i, arg), arg);
       if (!config.pathSamplesPerFrame || config.pathSamplesPerFrame > 64)
         throw std::invalid_argument("--path-spp must be in [1,64]");
+    } else if (arg == "--path-restir") {
+      const auto mode = container::renderer::parseReferenceRestirMode(requireValue(argc, argv, i, arg));
+      if (!mode) throw std::invalid_argument("--path-restir requires off, candidates, temporal or spatiotemporal");
+      config.pathRestir = *mode;
     } else if (arg == "--path-target-ms") {
       config.pathTargetMs = parseFloat(requireValue(argc, argv, i, arg), arg);
       if (config.pathTargetMs < 0.1f || config.pathTargetMs > 1000.0f)
@@ -1803,6 +1808,9 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
   }
   if (!config.volumetricFog.valid())
     throw std::invalid_argument("Fog density must be in [0,4], albedo [0,1], anisotropy [-0.9,0.9], and distance [0.5,5000]");
+  if (config.pathRestir != container::renderer::ReferenceRestirMode::Off &&
+      (config.pathSamplesPerFrame != 1 || config.pathTargetMs > 0.0f))
+    throw std::invalid_argument("--path-restir requires --path-spp 1 and fixed sample batches");
   if (!config.pathSampleSeries.empty()) {
     if (config.pathTargetMs > 0.0f)
       throw std::invalid_argument("--path-target-ms cannot be combined with --path-sample-series");

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <cstdio>
 #include <future>
+#include <glm/gtc/matrix_inverse.hpp>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -29,6 +30,40 @@ struct alignas(16) ReferencePathReadback {
   glm::vec4 autofocus{};
 };
 static_assert(sizeof(ReferencePathReadback) == 32);
+
+struct alignas(16) ReferenceRestirFrameData {
+  glm::mat4 previousViewProjection{1};
+  glm::uvec4 offsetsMode{}; // Previous record, current record, mode, valid history.
+  glm::uvec4 settings{}; // Sequence, candidate count, temporal M cap, spatial samples.
+};
+static_assert(sizeof(ReferenceRestirFrameData) == 96);
+static_assert(offsetof(ReferenceRestirFrameData, offsetsMode) == 64);
+static_assert(offsetof(ReferenceRestirFrameData, settings) == 80);
+
+constexpr uint32_t kRestirReservoirBytes = 48;
+constexpr uint32_t kRestirFreshCandidates = 8;
+constexpr uint32_t kRestirMaxTemporalM = 32;
+constexpr uint32_t kRestirSpatialSamples = 4;
+constexpr uint32_t kRestirQueriesPerFrame = 3;
+
+bool restirUsesHistory(ReferenceRestirMode mode) {
+  return mode == ReferenceRestirMode::Temporal || mode == ReferenceRestirMode::Spatiotemporal;
+}
+
+bool restirCameraCut(const ReferencePathTraceData& previous, const ReferencePathTraceData& current) {
+  const glm::vec3 displacement = glm::vec3(current.inverseView[3] - previous.inverseView[3]);
+  const float rotationTrace = glm::dot(glm::vec3(previous.inverseView[0]), glm::vec3(current.inverseView[0])) +
+      glm::dot(glm::vec3(previous.inverseView[1]), glm::vec3(current.inverseView[1])) +
+      glm::dot(glm::vec3(previous.inverseView[2]), glm::vec3(current.inverseView[2]));
+  constexpr float kCosTwentyDegrees = 0.93969262f;
+  return previous.inverseProjection != current.inverseProjection ||
+      previous.sectionPlane != current.sectionPlane || previous.limits.w != current.limits.w ||
+      previous.trace != current.trace || previous.sampling.z != current.sampling.z ||
+      previous.ground != current.ground || previous.groundColor != current.groundColor ||
+      std::memcmp(&previous.boxClip, &current.boxClip, sizeof(current.boxClip)) != 0 ||
+      glm::dot(displacement, displacement) >= 1.0f ||
+      rotationTrace < 1.0f + 2.0f * kCosTwentyDegrees;
+}
 
 #if CONTAINER_HAS_VK_OIDN || CONTAINER_HAS_REFERENCE_OPTIX
 using GuideReplay = std::array<uint32_t, 2>;
@@ -89,8 +124,12 @@ struct ReferencePathTracePass::Impl {
     ReferencePathTraceInput input{};
     ReferencePathTraceData key{},data{};
     bool prepared{},recorded{},submitted{},reset{};
+    ReferenceRestirMode restirMode{ReferenceRestirMode::Off};
+    std::string_view restirMessage{};
+    bool restirReadHistory{}, restirRecorded{}, restirReadbackPending{};
     VkPipeline boundPipeline{};
     std::shared_ptr<const void> boundContent;
+    std::shared_ptr<const void> restirPrepareContent;
     uint64_t epoch{},submission{};
     float handoffWeight{};
 #if CONTAINER_HAS_DLSS_RR
@@ -104,6 +143,54 @@ struct ReferencePathTracePass::Impl {
 #if CONTAINER_HAS_REFERENCE_OPTIX
     uint32_t optixCapturedSamples{};
 #endif
+  };
+  struct RestirResources {
+    struct FrameResources {
+      gpu::AllocatedBuffer uniform{}, readback{};
+      VkDescriptorSet set{};
+    };
+
+    gpu::VulkanDevice& device;
+    gpu::VulkanMemoryManager& memory;
+    gpu::PipelineManager& pipelines;
+    gpu::AllocatedBuffer arena{};
+    std::vector<FrameResources> frames;
+    VkDescriptorSetLayout setLayout{};
+    VkPipelineLayout layout{};
+    VkDescriptorPool pool{};
+    gpu::ComputePipeline preparation{}, trace{};
+    VkQueryPool queries{};
+    uint32_t timestampBits{}, pixelCount{}, currentSlot{}, sequence{};
+    uint64_t historyRevision{}, historyResets{}, lastReadbackSubmission{};
+    bool historyValid{};
+    ReferencePathTraceData historyKey{};
+    glm::mat4 historyViewProjection{1};
+    std::shared_ptr<const void> historyPrepareContent, historyTraceContent;
+    ReferenceRestirDiagnostics lastDiagnostics{};
+    std::optional<double> lastPreparationGpuMs, lastTraceGpuMs;
+
+    RestirResources(gpu::VulkanDevice& d, gpu::VulkanMemoryManager& m, gpu::PipelineManager& p)
+        : device(d), memory(m), pipelines(p) {}
+    ~RestirResources() {
+      if (queries) vkDestroyQueryPool(device.device(), queries, nullptr);
+      pipelines.destroyDescriptorPool(pool);
+      pipelines.destroyPipeline(preparation);
+      pipelines.destroyPipeline(trace);
+      pipelines.destroyPipelineLayout(layout);
+      pipelines.destroyDescriptorSetLayout(setLayout);
+      for (auto& frame : frames) {
+        memory.destroyBuffer(frame.uniform);
+        memory.destroyBuffer(frame.readback);
+      }
+      memory.destroyBuffer(arena);
+    }
+
+    [[nodiscard]] uint64_t allocatedBytes() const {
+      auto bytes = arena.allocation_info.size;
+      for (const auto& frame : frames)
+        bytes += frame.uniform.allocation_info.size + frame.readback.allocation_info.size;
+      return bytes;
+    }
   };
 #if CONTAINER_HAS_VK_OIDN || CONTAINER_HAS_REFERENCE_OPTIX
   struct Denoiser {
@@ -362,6 +449,11 @@ struct ReferencePathTracePass::Impl {
   VkPipelineLayout layout{};VkDescriptorPool pool{};
   bool nativeLayout{};
   std::unique_ptr<Image> mean,moment,display;
+  std::unique_ptr<RestirResources> restir;
+  ReferenceRestirMode restirRequested{ReferenceRestirMode::Off};
+  ReferenceRestirMode restirActive{ReferenceRestirMode::Off};
+  std::string restirResourceMessage{"off"};
+  std::string_view restirFrameMessage{};
   ReferenceOidnSettings oidnSettings{};
   std::string oidnMessage{"off"};
   std::string dlssMessage{"off"};
@@ -456,6 +548,10 @@ struct ReferencePathTracePass::Impl {
     nativeRays = std::move(candidate);
   }
   void clear() {
+    restir.reset();
+    restirRequested = restirActive = ReferenceRestirMode::Off;
+    restirResourceMessage = "off";
+    restirFrameMessage = {};
 #if CONTAINER_HAS_DLSS_RR
     dlss.reset();
     dlssYielded = false;
@@ -486,6 +582,167 @@ struct ReferencePathTracePass::Impl {
     VkDescriptorBufferInfo info{buffer,0,bytes};VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     w.dstSet=set;w.dstBinding=binding;w.descriptorCount=1;w.descriptorType=type;w.pBufferInfo=&info;
     vkUpdateDescriptorSets(device->device(),1,&w,0,nullptr);
+  }
+
+  void configureRestir(const std::filesystem::path& shaderDirectory, ReferenceRestirMode mode) {
+    restirRequested = mode;
+    if (mode == ReferenceRestirMode::Off) return;
+    if (nativeLayout || !device->rayQueriesEnabled()) {
+      restirResourceMessage = "ReSTIR requires the inline ray-query path";
+      return;
+    }
+    const auto& limits = properties.limits;
+    // Include all bindings visible to compute across material, light, path,
+    // and reservoir sets. The light set has one additional fragment UBO.
+    constexpr uint32_t storageBuffers = 3 + 2 + 6 + 2;
+    constexpr uint32_t uniformBuffers = 2 + 1 + 1 + 1;
+    constexpr uint32_t stageResources = gpu::kMaterialTextureDescriptorCapacity + 1 + storageBuffers + uniformBuffers + 3;
+    if (limits.maxBoundDescriptorSets < 4 || limits.maxPerStageResources < stageResources ||
+        limits.maxPerStageDescriptorStorageBuffers < storageBuffers || limits.maxDescriptorSetStorageBuffers < storageBuffers ||
+        limits.maxPerStageDescriptorUniformBuffers < uniformBuffers || limits.maxDescriptorSetUniformBuffers < uniformBuffers + 1) {
+      restirResourceMessage = "Insufficient Vulkan descriptors for ReSTIR";
+      return;
+    }
+    const uint64_t pixels = uint64_t(extent.width) * extent.height;
+    const auto records = restirUsesHistory(mode) ? 2 * pixels : 1;
+    const auto arenaBytes = records * kRestirReservoirBytes;
+    if (records > UINT32_MAX || arenaBytes > limits.maxStorageBufferRange) {
+      restirResourceMessage = "ReSTIR history exceeds the Vulkan storage buffer range";
+      return;
+    }
+    const auto bytes = arenaBytes + frames.size() * (sizeof(ReferenceRestirFrameData) + sizeof(ReferenceRestirDiagnostics));
+    if (bytes > imageBudget - pixels * 48) {
+      restirResourceMessage = "ReSTIR history exceeds the reference image memory budget";
+      return;
+    }
+
+    try {
+      auto resources = std::make_unique<RestirResources>(*device, memory, pipelines);
+      resources->pixelCount = static_cast<uint32_t>(pixels);
+      const auto count = static_cast<uint32_t>(frames.size());
+      const std::vector<VkDescriptorSetLayoutBinding> bindings{
+          {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+          {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+          {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+      resources->setLayout = pipelines.createDescriptorSetLayout(bindings, {});
+      resources->layout = pipelines.createPipelineLayout({materialLayout, lightLayout, localLayout, resources->setLayout}, {});
+      resources->trace = pipelines.createComputePipeline(shaderDirectory / "reference_restir_trace.comp.spv",
+          resources->layout, "reference_restir_trace");
+      if (restirUsesHistory(mode))
+        resources->preparation = pipelines.createComputePipeline(shaderDirectory / "reference_restir_prepare.comp.spv",
+            resources->layout, "reference_restir_prepare");
+      resources->arena = memory.createBuffer(arenaBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+      resources->pool = pipelines.createDescriptorPool(
+          {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, count}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * count}}, count);
+      std::vector<VkDescriptorSetLayout> layouts(count, resources->setLayout);
+      std::vector<VkDescriptorSet> sets(count);
+      VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+      alloc.descriptorPool = resources->pool;
+      alloc.descriptorSetCount = count;
+      alloc.pSetLayouts = layouts.data();
+      if (vkAllocateDescriptorSets(device->device(), &alloc, sets.data()) != VK_SUCCESS)
+        throw std::runtime_error("descriptor allocation failed");
+      resources->frames.resize(count);
+      for (uint32_t i = 0; i < count; ++i) {
+        auto& slot = resources->frames[i];
+        slot.set = sets[i];
+        slot.uniform = memory.createBuffer(sizeof(ReferenceRestirFrameData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
+        slot.readback = memory.createBuffer(sizeof(ReferenceRestirDiagnostics), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VMA_MEMORY_USAGE_AUTO, VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
+        buffer(slot.set, 0, slot.uniform.buffer, sizeof(ReferenceRestirFrameData), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        buffer(slot.set, 1, resources->arena.buffer, arenaBytes, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        buffer(slot.set, 2, slot.readback.buffer, sizeof(ReferenceRestirDiagnostics), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      }
+      uint32_t queueCount{};
+      vkGetPhysicalDeviceQueueFamilyProperties(device->physicalDevice(), &queueCount, nullptr);
+      std::vector<VkQueueFamilyProperties> families(queueCount);
+      vkGetPhysicalDeviceQueueFamilyProperties(device->physicalDevice(), &queueCount, families.data());
+      resources->timestampBits = families.at(device->queueFamilyIndices().graphicsFamily.value()).timestampValidBits;
+      if (resources->timestampBits) {
+        VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        query.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        query.queryCount = count * kRestirQueriesPerFrame;
+        VkQueryPool pool{};
+        if (vkCreateQueryPool(device->device(), &query, nullptr, &pool) == VK_SUCCESS)
+          resources->queries = pool;
+      }
+      restir = std::move(resources);
+      restirResourceMessage = "ready";
+    } catch (const std::exception& error) {
+      restirResourceMessage = std::string("ReSTIR resource fallback. ") + error.what();
+    }
+  }
+
+  ReferenceRestirMode selectRestirMode(Frame& frame, uint32_t initialBatch) const {
+    const auto& settings = frame.input.settings;
+    if (settings.restir == ReferenceRestirMode::Off || !restir)
+      return ReferenceRestirMode::Off;
+    if (settings.restir != restirRequested)
+      frame.restirMessage = "Requested ReSTIR mode does not match the prepared pipeline";
+    else if (settings.samplesPerFrame != 1 || initialBatch != 1)
+      frame.restirMessage = "ReSTIR uses one path sample per frame";
+    else if (frame.key.trace.z > 0.0f)
+      frame.restirMessage = "ReSTIR requires a pinhole camera";
+    else if (settings.ground.mode == ReferenceGroundMode::ShadowMatte)
+      frame.restirMessage = "ReSTIR is unavailable in shadow matte mode";
+    else if (oidnSettings.optix || oidnSettings.quality != ReferenceOidnQuality::Off ||
+             oidnSettings.dlss != UpscaleMode::Native)
+      frame.restirMessage = "ReSTIR uses the unfiltered reference accumulation";
+    else if (frame.input.emptyScene || (frame.key.limits.w & 8u))
+      frame.restirMessage = "No supported scene for ReSTIR";
+    else
+      return restirRequested;
+    return ReferenceRestirMode::Off;
+  }
+
+  void prepareRestirFrame(uint32_t image, Frame& frame) {
+    auto& resources = *restir;
+    const bool usesHistory = restirUsesHistory(frame.restirMode);
+    frame.restirReadHistory = usesHistory && resources.historyValid &&
+        resources.historyRevision == frame.input.restirRevision &&
+        resources.historyTraceContent == frame.boundContent &&
+        resources.historyPrepareContent == frame.restirPrepareContent &&
+        !restirCameraCut(resources.historyKey, frame.key);
+    const auto currentOffset = usesHistory ? resources.currentSlot * resources.pixelCount : 0u;
+    const auto previousOffset = usesHistory ? (1u - resources.currentSlot) * resources.pixelCount : 0u;
+    const ReferenceRestirFrameData data{
+        resources.historyViewProjection,
+        {previousOffset, currentOffset, static_cast<uint32_t>(frame.restirMode), frame.restirReadHistory ? 1u : 0u},
+        {resources.sequence, kRestirFreshCandidates, kRestirMaxTemporalM, kRestirSpatialSamples}};
+    const auto& slot = resources.frames[image];
+    write(slot.uniform, &data, sizeof(data));
+    const ReferenceRestirDiagnostics zero{};
+    write(slot.readback, &zero, sizeof(zero));
+  }
+
+  void collectRestirReadback(uint32_t image) {
+    if (!restir || image >= frames.size()) return;
+    auto& frame = frames[image];
+    if (!frame.restirReadbackPending) return;
+    frame.restirReadbackPending = false;
+    auto& resources = *restir;
+    if (frame.submission <= resources.lastReadbackSubmission) return;
+
+    const auto& readback = resources.frames[image].readback;
+    if (vmaInvalidateAllocation(memory.allocator(), readback.allocation, 0, sizeof(ReferenceRestirDiagnostics)) != VK_SUCCESS)
+      throw std::runtime_error("ReSTIR diagnostic readback invalidate failed");
+    std::memcpy(&resources.lastDiagnostics, readback.allocation_info.pMappedData, sizeof(resources.lastDiagnostics));
+    resources.lastReadbackSubmission = frame.submission;
+    resources.lastPreparationGpuMs.reset();
+    resources.lastTraceGpuMs.reset();
+    if (!resources.queries) return;
+
+    std::array<uint64_t, kRestirQueriesPerFrame> stamps{};
+    const auto result = vkGetQueryPoolResults(device->device(), resources.queries, image * kRestirQueriesPerFrame,
+        kRestirQueriesPerFrame, sizeof(stamps), stamps.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+    if (result != VK_SUCCESS) return;
+    const uint64_t mask = resources.timestampBits == 64 ? UINT64_MAX : (uint64_t{1} << resources.timestampBits) - 1;
+    const auto milliseconds = [&](uint64_t start, uint64_t end) {
+      return static_cast<double>((end - start) & mask) * properties.limits.timestampPeriod / 1e6;
+    };
+    resources.lastPreparationGpuMs = restirUsesHistory(frame.restirMode) ? milliseconds(stamps[0], stamps[1]) : 0.0;
+    resources.lastTraceGpuMs = milliseconds(stamps[1], stamps[2]);
   }
 
   void configureSpatialDenoiser(const std::filesystem::path& root, uint64_t budget) {
@@ -601,7 +858,7 @@ bool ReferencePathTracePass::pollNativePipeline() {
 
 void ReferencePathTracePass::createResources(const std::filesystem::path& root,uint32_t count,VkExtent2D extent,
     VkDescriptorSetLayout materials,VkDescriptorSetLayout lights,uint64_t budget, ReferenceOidnSettings oidn,
-    bool nativeRayPipeline) {
+    bool nativeRayPipeline, ReferenceRestirMode restirMode) {
   auto& s=*impl_;const auto& limits=s.properties.limits;
   if (nativeRayPipeline ? !s.device->rayTracingPipelineSupported() : !s.device->rayQueriesEnabled())
     fail(nativeRayPipeline ? "Vulkan ray-tracing pipeline is unavailable" : "Vulkan ray queries are unavailable");
@@ -654,6 +911,7 @@ void ReferencePathTracePass::createResources(const std::filesystem::path& root,u
           VMA_ALLOCATION_CREATE_MAPPED_BIT|VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT);
     }
   } catch(...) {s.clear();throw;}
+  s.configureRestir(shaderDirectory, restirMode);
   setDenoising(root, oidn);
 }
 
@@ -703,6 +961,8 @@ void ReferencePathTracePass::prepareFrame(uint32_t image, const ReferencePathTra
     }
   }
   auto& f=s.frames[image];f.prepared=false;f.recorded=false;
+  f.restirMessage = {};
+  f.restirReadHistory = f.restirRecorded = false;
   if (s.autofocusImage == image) s.autofocusImage.reset();
   f.input=input;f.key=input.data;
   f.key.limits.x=source.instanceCount;f.key.limits.y=source.triangleCount;
@@ -729,10 +989,19 @@ void ReferencePathTracePass::prepareFrame(uint32_t image, const ReferencePathTra
   f.boundPipeline = input.emptyScene ? static_cast<VkPipeline>(s.emptyPipeline)
       : s.nativeRays ? s.nativeRays->pipeline() : static_cast<VkPipeline>(s.pipeline);
   f.boundContent=input.emptyScene?s.emptyPipeline.contentIdentity():s.pipeline.contentIdentity();
+  f.restirMode = s.selectRestirMode(f, initialBatch);
+  f.restirPrepareContent.reset();
+  if (f.restirMode != ReferenceRestirMode::Off) {
+    f.boundPipeline = s.restir->trace;
+    f.boundContent = s.restir->trace.contentIdentity();
+    f.restirPrepareContent = s.restir->preparation.contentIdentity();
+  }
+  const bool restirPreparationChanged = restirUsesHistory(f.restirMode) &&
+      f.restirPrepareContent != s.restir->historyPrepareContent;
   f.reset=!s.historyValid || settings.sampleLimit<s.samples || std::memcmp(&f.key,&s.submittedKey,sizeof(f.key))!=0 ||
       sceneKey(source)!=sceneKey(s.submittedScene) || input.contentRevision!=s.submittedRevision ||
       input.environment!=s.submittedEnvironment || input.environmentSampler!=s.submittedSampler ||
-      f.boundPipeline!=s.submittedPipeline || f.boundContent!=s.submittedContent;
+      f.boundPipeline!=s.submittedPipeline || f.boundContent!=s.submittedContent || restirPreparationChanged;
 #if CONTAINER_HAS_VK_OIDN || CONTAINER_HAS_REFERENCE_OPTIX
   if (const auto* denoiser = s.denoiser.get()) {
     const auto& guided = input.emptyScene ? denoiser->emptyGuided : denoiser->guided;
@@ -763,6 +1032,8 @@ void ReferencePathTracePass::prepareFrame(uint32_t image, const ReferencePathTra
   const uint32_t batch = f.reset ? initialBatch : settings.samplesPerFrame;
   f.data.extentSamples.z=first;f.data.extentSamples.w=std::min(batch,settings.sampleLimit-first);
   s.write(f.uniform,&f.data,sizeof(f.data));
+  if (f.restirMode != ReferenceRestirMode::Off && f.data.extentSamples.w)
+    s.prepareRestirFrame(image, f);
   const ReferencePathReadback zero{};s.write(f.diagnostic,&zero,sizeof(zero));
   s.buffer(f.set,0,f.uniform.buffer,sizeof(f.data),VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
   if(!input.emptyScene) {
@@ -819,6 +1090,8 @@ void ReferencePathTracePass::record(VkCommandBuffer cmd,uint32_t image) {
   auto* denoiser = s.denoiser.get();
   if (denoiser && !denoiser->initialized) denoiser->initializeImages(cmd);
 #endif
+  // Graphics submissions share one queue. This orders reservoir reads and
+  // writes in the preceding submission before reuse of either history region.
   barrier(cmd,sampleStage,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT|VK_ACCESS_2_UNIFORM_READ_BIT);
   std::array sets{f.input.materials, f.input.lights, f.set, VkDescriptorSet{}};
   const auto dispatch = [&](VkPipeline pipeline, VkPipelineLayout layout, uint32_t setCount) {
@@ -826,11 +1099,43 @@ void ReferencePathTracePass::record(VkCommandBuffer cmd,uint32_t image) {
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, setCount, sets.data(), 0, nullptr);
     vkCmdDispatch(cmd, (s.extent.width + 7) / 8, (s.extent.height + 7) / 8, 1);
   };
+  const auto dispatchRestir = [&] {
+    auto& resources = *s.restir;
+    sets[3] = resources.frames[image].set;
+    const uint32_t firstQuery = image * kRestirQueriesPerFrame;
+    const auto timestamp = [&](uint32_t index) {
+      if (resources.queries)
+        vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, resources.queries, firstQuery + index);
+    };
+    if (resources.queries) vkCmdResetQueryPool(cmd, resources.queries, firstQuery, kRestirQueriesPerFrame);
+    timestamp(0);
+    if (restirUsesHistory(f.restirMode)) {
+      dispatch(static_cast<VkPipeline>(resources.preparation), resources.layout, 4);
+      VkMemoryBarrier2 visibility{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+      visibility.srcStageMask = visibility.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      visibility.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      visibility.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+      dependency.memoryBarrierCount = 1;
+      dependency.pMemoryBarriers = &visibility;
+      vkCmdPipelineBarrier2(cmd, &dependency);
+    }
+    timestamp(1);
+    dispatch(f.boundPipeline, resources.layout, 4);
+    timestamp(2);
+    f.restirRecorded = true;
+  };
   const auto dispatchSamples = [&] {
-    if (traceNative)
+    if (traceNative) {
       s.nativeRays->record(cmd, s.layout, std::span{sets}.first(3), s.extent);
-    else
+    } else if (f.restirMode != ReferenceRestirMode::Off) {
+      if (f.data.extentSamples.w)
+        dispatchRestir();
+      else
+        dispatch(static_cast<VkPipeline>(s.pipeline), s.layout, 3);
+    } else {
       dispatch(f.boundPipeline, s.layout, 3);
+    }
   };
   f.handoffWeight = 0.0f;
   float targetWeight = 0.0f;
@@ -963,6 +1268,27 @@ void ReferencePathTracePass::commitFrame(uint32_t image) noexcept {
   s.submittedContent=f.boundContent;
   s.historyValid=true;s.initialized=true;f.recorded=false;f.submitted=true;s.pendingImage=UINT32_MAX;
   f.epoch=s.resets;f.submission=++s.submissionSerial;
+  s.restirActive = f.restirMode;
+  s.restirFrameMessage = f.restirMessage;
+  f.restirReadbackPending = f.restirRecorded;
+  if (s.restir) {
+    auto& resources = *s.restir;
+    if (f.restirRecorded) {
+      ++resources.sequence;
+      if (restirUsesHistory(f.restirMode)) {
+        if (!f.restirReadHistory) ++resources.historyResets;
+        resources.historyValid = true;
+        resources.historyRevision = f.input.restirRevision;
+        resources.historyKey = f.key;
+        resources.historyViewProjection = glm::inverse(f.key.inverseProjection) * glm::inverse(f.key.inverseView);
+        resources.historyPrepareContent = f.restirPrepareContent;
+        resources.historyTraceContent = f.boundContent;
+        resources.currentSlot ^= 1u;
+      }
+    } else if (f.restirMode == ReferenceRestirMode::Off) {
+      resources.historyValid = false;
+    }
+  }
   if (f.input.autofocusKey) s.autofocusImage = image;
 #if CONTAINER_HAS_DLSS_RR
   s.dlssYielded = f.dlssYielded;
@@ -993,6 +1319,7 @@ void ReferencePathTracePass::commitFrame(uint32_t image) noexcept {
 }
 void ReferencePathTracePass::invalidateHistory() noexcept {
   impl_->historyValid=false;impl_->pendingImage=UINT32_MAX;
+  if (impl_->restir) impl_->restir->historyValid = false;
   impl_->handoffWeight = 0.0f;
 #if CONTAINER_HAS_DLSS_RR
   impl_->dlssYielded = false;
@@ -1064,6 +1391,23 @@ ReferenceDlssStatus ReferencePathTracePass::dlssStatus() const {
   return {.message = s.dlssMessage, .outputExtent = s.extent};
 }
 
+ReferenceRestirStatus ReferencePathTracePass::restirStatus() const {
+  const auto& s = *impl_;
+  ReferenceRestirStatus status{.requested = s.restirRequested, .active = s.restirActive,
+      .message = s.restirFrameMessage.empty() ? std::string_view{s.restirResourceMessage} : s.restirFrameMessage};
+  if (s.restir) {
+    const auto& resources = *s.restir;
+    status.allocatedBytes = restirUsesHistory(s.restirRequested) ? resources.arena.allocation_info.size : 0;
+    status.historyResets = resources.historyResets;
+    if (s.restirActive != ReferenceRestirMode::Off) {
+      status.lastDiagnostics = resources.lastDiagnostics;
+      status.lastPreparationGpuMs = resources.lastPreparationGpuMs;
+      status.lastTraceGpuMs = resources.lastTraceGpuMs;
+    }
+  }
+  return status;
+}
+
 uint32_t ReferencePathTracePass::denoiserHandoffSamples() const noexcept {
   return impl_->oidnSettings.handoffSamples;
 }
@@ -1115,7 +1459,8 @@ void ReferencePathTracePass::setDenoising(const std::filesystem::path& root, Ref
   }
 #endif
 
-  uint64_t spatialBudget = s.imageBudget;
+  const auto restirBytes = s.restir ? s.restir->allocatedBytes() : 0;
+  uint64_t spatialBudget = s.imageBudget - std::min(s.imageBudget, restirBytes);
 #if CONTAINER_HAS_DLSS_RR
   if (s.dlss) {
     spatialBudget -= std::min(spatialBudget, s.dlss->status().allocatedBytes);
@@ -1130,6 +1475,7 @@ void ReferencePathTracePass::setDenoising(const std::filesystem::path& root, Ref
     s.configureSpatialDenoiser(root, spatialBudget);
 
   uint64_t dlssBudget = s.imageBudget - uint64_t{s.extent.width} * s.extent.height * 48;
+  dlssBudget -= std::min(dlssBudget, restirBytes);
 #if CONTAINER_HAS_VK_OIDN || CONTAINER_HAS_REFERENCE_OPTIX
   if (s.denoiser) {
     auto spatialBytes = s.denoiser->allocatedBytes();
@@ -1151,6 +1497,7 @@ void ReferencePathTracePass::setOidnSampleInterval(uint32_t interval) {
 }
 
 void ReferencePathTracePass::collectDenoiserTiming(uint32_t image) {
+  impl_->collectRestirReadback(image);
 #if CONTAINER_HAS_DLSS_RR
   if (impl_->dlss) impl_->dlss->collectTiming(image);
 #endif
@@ -1191,6 +1538,7 @@ std::optional<ReferenceAutofocusResult> ReferencePathTracePass::takeAutofocusRes
 uint64_t ReferencePathTracePass::historyResets() const {return impl_->resets;}
 uint64_t ReferencePathTracePass::allocatedBytes() const {
   auto& s=*impl_;uint64_t total=0;VmaAllocationInfo info{};
+  if (s.restir) total += s.restir->allocatedBytes();
   for(const auto* image:{s.mean.get(),s.moment.get(),s.display.get()}) if(image) {vmaGetAllocationInfo(s.memory.allocator(),image->allocation,&info);total+=info.size;}
   for (const auto& frame : s.frames)
     for (const auto* buffer : {&frame.uniform, &frame.diagnostic, &frame.meshEmitters})

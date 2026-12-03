@@ -2,6 +2,7 @@
 
 #include <Container/renderer/pathtracing/ReferencePathDisplayMode.h>
 #include <Container/renderer/pathtracing/ReferencePathLensSettings.h>
+#include <Container/renderer/pathtracing/ReferenceRestirMode.h>
 #include <Container/renderer/pathtracing/ReferenceGroundSettings.h>
 #include <Container/renderer/pathtracing/ReferenceOidnSettings.h>
 #include <Container/renderer/raytracing/RayShadowManager.h>
@@ -23,6 +24,7 @@ struct ReferencePathTraceSettings {
   ReferencePathLensSettings lens{};
   ReferenceGroundSettings ground{};
   std::optional<uint32_t> resetSamplesPerFrame;
+  ReferenceRestirMode restir{ReferenceRestirMode::Off};
 };
 struct alignas(16) ReferencePathTraceData {
   glm::mat4 inverseProjection{1}, inverseView{1};
@@ -48,6 +50,9 @@ struct ReferencePathTraceInput {
   // Includes material/texture contents, lights and environment revisions.
   // Camera, clipping, scene bindings and settings are also compared internally.
   uint64_t contentRevision{};
+  // Stable across ordinary camera/occluder motion. Changes when the light
+  // table, material contents, or scene identity replace the reuse domain.
+  uint64_t restirRevision{};
   // The temporal reconstruction epoch excludes camera and object poses.
   uint64_t dlssRevision{};
   RaySurfaceMotionSnapshot dlssMotion{};
@@ -90,6 +95,20 @@ struct ReferenceDlssStatus {
   std::optional<double> lastGpuMs;
 };
 
+struct ReferenceRestirDiagnostics {
+  uint32_t freshCandidates{}, temporalAccepted{}, temporalRejected{}, spatialAccepted{};
+  uint32_t spatialRejected{}, shadowRays{}, fallbackSamples{}, eligibleSamples{};
+};
+static_assert(sizeof(ReferenceRestirDiagnostics) == 32);
+
+struct ReferenceRestirStatus {
+  ReferenceRestirMode requested{ReferenceRestirMode::Off}, active{ReferenceRestirMode::Off};
+  std::string_view message{"off"};
+  uint64_t allocatedBytes{}, historyResets{};
+  std::optional<double> lastPreparationGpuMs, lastTraceGpuMs;
+  ReferenceRestirDiagnostics lastDiagnostics{};
+};
+
 struct ReferenceNativePipelineCacheStatus {
   std::string_view load{"disabled"};
   std::string_view write{"not-written"};
@@ -118,7 +137,8 @@ class ReferencePathTracePass {
   void createResources(const std::filesystem::path&,uint32_t imageCount,VkExtent2D,
                        VkDescriptorSetLayout materials,VkDescriptorSetLayout lights,
                        uint64_t imageBudgetBytes=kDefaultReferenceImageBudgetBytes,
-                       ReferenceOidnSettings oidn = {}, bool nativeRayPipeline = false);
+                       ReferenceOidnSettings oidn = {}, bool nativeRayPipeline = false,
+                       ReferenceRestirMode restir = ReferenceRestirMode::Off);
   // Retire all readers before releasing size-dependent images and descriptors.
   void releaseFrameResources();
   // Optional host views of the same material and ray generations build the
@@ -141,6 +161,7 @@ class ReferencePathTracePass {
   [[nodiscard]] bool optixSelected() const;
   [[nodiscard]] UpscaleMode dlssQuality() const;
   [[nodiscard]] ReferenceDlssStatus dlssStatus() const;
+  [[nodiscard]] ReferenceRestirStatus restirStatus() const;
   [[nodiscard]] uint32_t denoiserHandoffSamples() const noexcept;
   [[nodiscard]] float denoiserHandoffWeight() const noexcept;
   // The caller retires all frame readers before changing reconstruction mode.

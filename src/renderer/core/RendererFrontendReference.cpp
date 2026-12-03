@@ -59,6 +59,10 @@ ReferencePathDisplayMode RendererFrontend::referencePathDisplay() const {
                           : referencePathDisplayOverride_.value_or(svc_.config.pathDisplay);
 }
 
+ReferenceRestirMode RendererFrontend::referenceRestirMode() const {
+  return subs_.guiManager ? subs_.guiManager->referenceRestirMode() : svc_.config.pathRestir;
+}
+
 ReferenceOidnSettings RendererFrontend::referenceDenoising() const {
   return subs_.guiManager ? subs_.guiManager->referenceOidn()
                           : referenceDenoisingOverride_.value_or(svc_.config.pathOidn);
@@ -110,8 +114,10 @@ void RendererFrontend::ensureReferencePathResources() {
   referenceRecorded_ = false;
   if (!referencePathActive()) return;
   const bool nativeRayPipeline = subs_.activeTechnique->id() == RenderTechniqueId::RayTracing;
+  const auto restirMode = referenceRestirMode();
   if (subs_.referencePathTracePass &&
-      subs_.referencePathTracePass->usesNativeRayPipeline() != nativeRayPipeline) {
+      (subs_.referencePathTracePass->usesNativeRayPipeline() != nativeRayPipeline ||
+       subs_.referencePathTracePass->restirStatus().requested != restirMode)) {
     subs_.frameSyncManager->waitForAllFrames();
     retireReferencePathResources();
     referenceStatus_.clear();
@@ -141,7 +147,7 @@ void RendererFrontend::ensureReferencePathResources() {
     pass->createResources(shaderRoot,
         uint32_t(svc_.swapChainManager.imageCount()), svc_.swapChainManager.extent(),
         subs_.sceneManager->descriptorSetLayout(), subs_.lightingManager->lightDescriptorSetLayout(),
-        kDefaultReferenceImageBudgetBytes, denoising, nativeRayPipeline);
+        kDefaultReferenceImageBudgetBytes, denoising, nativeRayPipeline, restirMode);
     subs_.referencePathTracePass = std::move(pass);
     ++referenceTimingGeneration_;
     referenceDiagnosticSeen_.assign(svc_.swapChainManager.imageCount(), 0);
@@ -172,6 +178,7 @@ bool RendererFrontend::recordReferencePathTrace(VkCommandBuffer command, const F
       : svc_.config.pathSampleLimit;
   input.settings.maxBounces = svc_.config.pathMaxBounces;
   input.settings.seed = svc_.config.pathSeed;
+  input.settings.restir = referenceRestirMode();
   input.settings.lens = subs_.guiManager ? subs_.guiManager->referencePathLens() : svc_.config.pathLens;
   if (!subs_.guiManager && referenceFocusDistanceOverride_)
     input.settings.lens.focusDistance = *referenceFocusDistanceOverride_;
@@ -296,6 +303,21 @@ bool RendererFrontend::recordReferencePathTrace(VkCommandBuffer command, const F
   for (const auto& light : subs_.lightingManager->areaLightsSsbo()) hash(light);
   input.contentRevision = revision;
   hashValue(input.contentRevision, subs_.rayShadowManager->sceneRevision());
+  if (input.settings.restir != ReferenceRestirMode::Off) {
+    // Keep history through motion of an occluder. Light sampling state,
+    // geometry topology, materials and clipping changes invalidate it.
+    input.restirRevision = revision;
+    hashValue(input.restirRevision, sceneGraph_.identity());
+    hashValue(input.restirRevision, subs_.sceneManager->geometryRevision());
+    hashValue(input.restirRevision, subs_.sceneManager->materialRevision());
+    if (subs_.bimManager) {
+      hashValue(input.restirRevision, subs_.bimManager->geometryRevision());
+      hashValue(input.restirRevision, subs_.bimManager->metadataRevision());
+    }
+    hashValue(input.restirRevision, input.data.limits.w);
+    hashValue(input.restirRevision, input.data.boxClip);
+    hashValue(input.restirRevision, input.data.sectionPlane);
+  }
   if (pass.dlssQuality() != UpscaleMode::Native) {
     input.dlssRevision = revision;
     hashValue(input.dlssRevision, sceneGraph_.identity());

@@ -17,6 +17,9 @@
 #ifndef REFERENCE_DENOISE_GUIDES
 #define REFERENCE_DENOISE_GUIDES 0
 #endif
+#ifndef REFERENCE_RESTIR
+#define REFERENCE_RESTIR 0
+#endif
 
 [[vk::binding(2, 0)]] SamplerState materialSamplers[];
 [[vk::binding(3, 0)]] StructuredBuffer<GpuMaterial> materials;
@@ -1201,9 +1204,29 @@ float3 PtOccludedMeshIncidentEmission(PtMeshSample light)
     return invalidCoat == 0u && weight >= 0.0 ? (1.0 - weight) * light.radiance : light.radiance;
 }
 #endif
+bool PtPointLight(uint index, RaySurfacePoint point, out float3 direction,
+                  out float3 radiance, out float distance, inout uint fault)
+{
+    direction = radiance = 0.0.xxx;
+    distance = 0.0;
+    PointLightData light = pointLights[index];
+    if (!LightAffectsReceiver(lighting.lightReceiverLinks, lighting.lightReceiverLinksReady,
+                              light.receiverCollection, point.receiverKey))
+        return false;
+    float3 offset = light.positionRadius.xyz - point.position;
+    float square = dot(offset, offset);
+    if (square <= 0.0) { fault = 2u; return false; }
+    distance = sqrt(square);
+    direction = offset / distance;
+    radiance = light.colorIntensity.rgb * light.colorIntensity.a *
+        (SmoothRangeAttenuation(square, light.positionRadius.w) / square) *
+        LocalLightAngularIntensity(light, direction);
+    return true;
+}
+
 float3 PtDirect(PtHit hit, PtMaterial material, float3 view, float3 geometricNormal,
     uint pixel, uint sampleIndex, uint bounce, uint4 counts, bool useMis, PtMediumState medium,
-    uint spectral, RayCone cone, bool meshProposal, float3 throughput, inout uint fault)
+    uint spectral, RayCone cone, bool meshProposal, bool separateLocalLights, float3 throughput, inout uint fault)
 {
     uint count = meshProposal ? frame.sampling.w : PtLightCount(counts);
     if (count == 0u) return 0.0.xxx;
@@ -1253,18 +1276,11 @@ float3 PtDirect(PtHit hit, PtMaterial material, float3 view, float3 geometricNor
     }
     else if (index < counts.x + counts.y + counts.z)
     {
-        PointLightData light = pointLights[index - counts.x - counts.y];
-        if (!LightAffectsReceiver(lighting.lightReceiverLinks, lighting.lightReceiverLinksReady,
-                                  light.receiverCollection, hit.point.receiverKey))
+        // Keep the original mixed proposal density for the other light
+        // families, including their competing BSDF path MIS weights.
+        if (separateLocalLights ||
+            !PtPointLight(index - counts.x - counts.y, hit.point, direction, radiance, distance, fault))
             return 0.0.xxx;
-        float3 offset = light.positionRadius.xyz - hit.point.position;
-        float square = dot(offset, offset);
-        if (square <= 0.0) { fault = 2u; return 0.0.xxx; }
-        distance = sqrt(square);
-        direction = offset / distance;
-        radiance = light.colorIntensity.rgb * light.colorIntensity.a *
-            (SmoothRangeAttenuation(square, light.positionRadius.w) / square) *
-            LocalLightAngularIntensity(light, direction);
     }
     else
     {
@@ -1359,6 +1375,11 @@ float3 PtDirect(PtHit hit, PtMaterial material, float3 view, float3 geometricNor
 #endif
     return radiance * transmittance * evaluated.value * (abs(dot(material.normal, direction)) * weight / pdf);
 }
+
+#if REFERENCE_RESTIR
+#include "reference_restir.slang"
+#endif
+
 float3 PtTraceShadowMatte(RayDesc ray, uint pixel, uint sampleIndex, uint4 counts,
                           RayCone cone, inout uint fault)
 {
@@ -1379,7 +1400,7 @@ float3 PtTraceShadowMatte(RayDesc ray, uint pixel, uint sampleIndex, uint4 count
     for (uint proposal = 0u; proposal < proposals; ++proposal)
     {
         value += PtDirect(ground, (PtMaterial)0, -ray.Direction, ground.point.geometricNormal,
-            pixel, sampleIndex, 0u, counts, false, medium, 0xffffffffu, cone, proposal != 0u, 1.0.xxx, fault);
+            pixel, sampleIndex, 0u, counts, false, medium, 0xffffffffu, cone, proposal != 0u, false, 1.0.xxx, fault);
         if (fault != 0u) return 0.0.xxx;
     }
     if (!all(isfinite(value))) { fault = 2u; return 0.0.xxx; }
@@ -1725,11 +1746,22 @@ float3 PtTracePath(uint2 pixel, uint sampleIndex, out uint fault
         float3 view = -ray.Direction;
         if (dot(material.normal, view) <= 0.0) break;
         bool continuePath = depth + 1u < frame.sampling.x;
+        bool separateLocalLights = false;
+#if REFERENCE_RESTIR
+        if (bounce == 0u && medium.count == 0u && PtRestirEligible(hit, material, counts.z))
+        {
+            separateLocalLights = true;
+            result += throughput * PtRestirShade(pixel, address, sampleIndex, hit, material, view,
+                geometricNormal, counts, scatteringCone, fault);
+            if (fault != 0u) { if ((fault & 2u) != 0u) PtMarkPathDiagnostic(64u); return 0.0.xxx; }
+        }
+#endif
         uint proposals = frame.sampling.w != 0u ? 2u : 1u;
         for (uint proposal = 0u; proposal < proposals; ++proposal)
         {
             result += throughput * PtDirect(hit, material, view, geometricNormal, address, sampleIndex,
-                bounce, counts, continuePath, medium, spectral, scatteringCone, proposal != 0u, throughput, fault);
+                bounce, counts, continuePath, medium, spectral, scatteringCone, proposal != 0u,
+                separateLocalLights, throughput, fault);
             if (fault != 0u) { if ((fault & 2u) != 0u) PtMarkPathDiagnostic(64u); return 0.0.xxx; }
         }
         bool canPassNull = material.volume != 0u ? material.eta == 1.0 : material.transmissionRoughness == 0.0;
@@ -1957,6 +1989,10 @@ void raygenMain()
 [numthreads(8, 8, 1)]
 void computeMain(uint3 tid : SV_DispatchThreadID)
 {
+#if defined(REFERENCE_RESTIR_PREPARE)
+    restirPrepareMain(tid);
+#else
     PtRenderPixel(tid);
+#endif
 }
 #endif

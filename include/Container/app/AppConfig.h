@@ -27,6 +27,7 @@
 #include "Container/renderer/pathtracing/ReferencePathDisplayMode.h"
 #include "Container/renderer/pathtracing/ReferenceGroundSettings.h"
 #include "Container/renderer/pathtracing/ReferenceOidnSettings.h"
+#include "Container/renderer/pathtracing/ReferenceRestirMode.h"
 #include "Container/renderer/raytracing/RayShadowSettings.h"
 #include "Container/renderer/temporal/TemporalState.h"
 #include "Container/renderer/temporal/UpscaleMode.h"
@@ -105,6 +106,7 @@ struct AppConfig {
   float pathTargetMs{};
   float pathFireflyClamp{};
   container::renderer::ReferencePathDisplayMode pathDisplay{};
+  container::renderer::ReferenceRestirMode pathRestir{};
   container::renderer::ReferencePathLensSettings pathLens{};
   container::renderer::ReferenceGroundSettings pathGround{};
   container::renderer::ReferenceOidnSettings pathOidn{};

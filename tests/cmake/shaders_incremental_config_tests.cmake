@@ -39,10 +39,12 @@ foreach(shader IN ITEMS surface_normals wireframe_fallback normal_validation)
 endforeach()
 file(WRITE "${TEST_WORK_DIR}/fixture/shaders/reference_pathtrace.slang"
     "void computeMain() {}\nvoid raygenMain() {}\nvoid missMain() {}\nvoid closestHitMain() {}\nvoid anyHitMain() {}\n")
+file(WRITE "${TEST_WORK_DIR}/fixture/shaders/reference_restir.slang"
+    "void restirPrepareMain() {}\n")
 file(WRITE "${TEST_WORK_DIR}/fixture/shaders/brdf_common.slang"
     "float fixtureCommon() { return 1.0; }\n")
 file(WRITE "${TEST_WORK_DIR}/fixture/include/Container/renderer/debug/SelectionStrokeKernel.h" "// fixture\n")
-foreach(shader IN ITEMS deferred_directional point_light tiled_lighting wireframe_debug forward_transparent forward_sky geometry_debug)
+foreach(shader IN ITEMS deferred_directional point_light tiled_lighting wireframe_debug forward_transparent forward_sky geometry_debug gaussian_splats)
     file(WRITE "${TEST_WORK_DIR}/fixture/shaders/${shader}.slang"
         "void vertMain() {}\nvoid fragMain() {}\n")
 endforeach()
@@ -245,6 +247,7 @@ set(expected_outputs
         wireframe_fallback.geom.spv
         wireframe_fallback.frag.spv
         bim_floor_plan_display_depth.frag.spv
+        bim_section_grid_display_depth.frag.spv
         bim_native_oit.frag.spv
         bim_native_oit_msaa.frag.spv
         bim_issue_marker_oit.frag.spv
@@ -256,6 +259,10 @@ set(expected_outputs
         forward_transparent.vert.spv
         forward_transparent.frag.spv
         forward_transparent_msaa.frag.spv
+        gaussian_splats.vert.spv
+        gaussian_splats.frag.spv
+        gaussian_splats_msaa.vert.spv
+        gaussian_splats_msaa.frag.spv
         geometry_debug.vert.spv
         geometry_debug.frag.spv
         geometry_debug_oit.frag.spv
@@ -314,6 +321,8 @@ set(expected_outputs
         reference_pathtrace.rmiss.spv
         reference_pathtrace.rchit.spv
         reference_pathtrace.rahit.spv
+        reference_restir_prepare.comp.spv
+        reference_restir_trace.comp.spv
         scene_texture_sampling_contract.comp.spv
         camera_projection_contract.comp.spv
         light_edit_contract.comp.spv

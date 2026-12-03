@@ -9,6 +9,7 @@
 #include "Container/renderer/raytracing/RayShadowSettings.h"
 #include "Container/renderer/pathtracing/ReferencePathLensSettings.h"
 #include "Container/renderer/pathtracing/ReferencePathDisplayMode.h"
+#include "Container/renderer/pathtracing/ReferenceRestirMode.h"
 #include "Container/renderer/pathtracing/ReferenceGroundSettings.h"
 #include "Container/renderer/pathtracing/ReferenceOidnSettings.h"
 
@@ -1627,6 +1628,8 @@ public:
   void setReferencePathStatus(std::string status) { referencePathStatus_ = std::move(status); }
   void setReferencePathDisplay(container::renderer::ReferencePathDisplayMode mode) { referencePathDisplay_ = mode; }
   [[nodiscard]] container::renderer::ReferencePathDisplayMode referencePathDisplay() const { return referencePathDisplay_; }
+  void setReferenceRestirMode(container::renderer::ReferenceRestirMode mode) { referenceRestirMode_ = mode; }
+  [[nodiscard]] container::renderer::ReferenceRestirMode referenceRestirMode() const { return referenceRestirMode_; }
   void setReferencePathLens(container::renderer::ReferencePathLensSettings lens) { referencePathLens_ = lens; }
   [[nodiscard]] const container::renderer::ReferencePathLensSettings& referencePathLens() const { return referencePathLens_; }
   void setReferenceFireflyClamp(float clamp) { referenceFireflyClamp_ = clamp; }
@@ -2662,6 +2665,7 @@ private:
   container::renderer::GaussianSplatFootprintFilter gaussianSplatFilter_{};
   std::string referencePathStatus_;
   container::renderer::ReferencePathDisplayMode referencePathDisplay_{};
+  container::renderer::ReferenceRestirMode referenceRestirMode_{};
   container::renderer::ReferencePathLensSettings referencePathLens_{};
   float referenceFireflyClamp_{};
   bool referenceAutofocusRequested_{};
