@@ -302,9 +302,11 @@ and `--vulkaninfo PATH` to select a different VulkanInfo executable. Run
 the physical test with the adapter's unmodified capability reporting.
 
 The separate Profiles-layer simulation exercises real hardware decode
-with encode extensions hidden on that same adapter. Point the test at
-the Khronos Profiles layer directory. Optionally select a different
-adapter with `--simulated-decode-only-device DEVICE_ORDINAL` (default `0`).
+with encode extensions hidden on that same adapter. Each track runs in its
+own process in this simulation. The four-track comparison above measures
+concurrent throughput. Point the test at the Khronos Profiles layer directory.
+Optionally select an adapter with `--simulated-decode-only-device DEVICE_ORDINAL`
+(default `0`).
 
 ```powershell
 $profilesLayers = Join-Path $env:VULKAN_SDK 'Bin'

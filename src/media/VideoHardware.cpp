@@ -120,25 +120,21 @@ std::optional<StdVideoH264ProfileIdc> h264Profile(int profile) {
 }
 
 std::string videoExtensionProblem(const AVVulkanDeviceContext& context, bool encode) {
-  const auto enumerate = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
-      context.get_proc_addr(context.inst, "vkEnumerateDeviceExtensionProperties"));
-  if (!enumerate) return "The selected Vulkan device does not expose extension queries.";
-  uint32_t count{};
-  if (const auto result = enumerate(context.phys_dev, nullptr, &count, nullptr); result != VK_SUCCESS)
-    return std::format("Could not count Vulkan device extensions (VkResult {}).", static_cast<int>(result));
-  if (count > 4096) return "The Vulkan device extension list exceeds the supported limit.";
-  std::vector<VkExtensionProperties> extensions(count);
-  if (count) {
-    const auto result = enumerate(context.phys_dev, nullptr, &count, extensions.data());
-    if (result != VK_SUCCESS)
-      return std::format("Could not enumerate Vulkan device extensions (VkResult {}).", static_cast<int>(result));
-  }
+  // FFmpeg retains the extensions it enabled when it created this logical
+  // device. Physical availability alone cannot authorize a codec operation.
+  const int count = context.nb_enabled_dev_extensions;
+  if (count < 0 || count > 4096) return "The FFmpeg Vulkan device reported an invalid extension count.";
+  if (count && !context.enabled_dev_extensions) return "The FFmpeg Vulkan device is missing its enabled extension list.";
+  const std::span extensions(context.enabled_dev_extensions, static_cast<size_t>(count));
+  if (std::ranges::any_of(extensions, [](const char* extension) { return !extension; }))
+    return "The FFmpeg Vulkan device reported an invalid enabled extension entry.";
+
   const auto required = std::array{VK_KHR_VIDEO_QUEUE_EXTENSION_NAME,
       encode ? VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME : VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
       encode ? VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME : VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME};
   for (const std::string_view name : required) {
-    if (std::ranges::none_of(std::span(extensions).first(count),
-          [name](const auto& extension) { return name == extension.extensionName; })) {
+    if (std::ranges::none_of(extensions,
+          [name](const char* extension) { return name == extension; })) {
       return std::format("Missing Vulkan device extension {}.", name);
     }
   }

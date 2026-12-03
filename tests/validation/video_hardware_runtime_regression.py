@@ -590,13 +590,20 @@ def run_simulated_decode_only(args, work, tracks):
     unmasked, unmasked_inventory = vulkan_inventory(args, work, "unmasked-vulkan-device", ordinal, environment)
     masked, masked_inventory = vulkan_inventory(args, work, "masked-vulkan-device", ordinal, {**environment, **profiles})
     verify_vulkan_extension_mask(unmasked, masked)
-    baseline = run_api_probe(args, work, "unmasked-vulkan-hardware", tracks, decode="vulkan", encode="vulkan",
-                             expected_decode="vulkan", expected_encode="vulkan", shared_device=ordinal)
+    # Keep one codec pair per process here. The Profiles layer can stall during
+    # concurrent device creation. The regular hardware run measures concurrency.
+    def individual_tracks(label, expected_encode, settings=None):
+        reports = [run_api_probe(args, work, f"{label}-{track.number}", [track], decode="vulkan", encode="vulkan",
+                                 expected_decode="vulkan", expected_encode=expected_encode, shared_device=ordinal,
+                                 profiles_settings=settings) for track in tracks]
+        return {"tracks": [result["tracks"][0] for result in reports],
+                "individualRuns": [{key: value for key, value in result.items() if key != "tracks"} for result in reports]}
+
+    baseline = individual_tracks("unmasked-vulkan-hardware", "vulkan")
     verify_vulkan_decode_device(baseline, ordinal, unmasked)
     require(all(track["encodeHardware"]["device"] == unmasked["deviceName"] for track in baseline["tracks"]),
             "The unmasked Vulkan encoder did not use the inventoried adapter")
-    fallback = run_api_probe(args, work, "masked-vulkan-decode-only", tracks, decode="vulkan", encode="vulkan",
-                             expected_decode="vulkan", expected_encode="software", shared_device=ordinal, profiles_settings=profiles)
+    fallback = individual_tracks("masked-vulkan-decode-only", "software", profiles)
     verify_vulkan_decode_only(fallback, ordinal, masked)
     return {"deviceOrdinal": ordinal, "unmaskedDevice": unmasked, "maskedDevice": masked,
             "unmaskedDeviceInventory": unmasked_inventory, "maskedDeviceInventory": masked_inventory,
