@@ -21,6 +21,7 @@ import zipfile
 from bim_sensor_camera_runtime_regression import read_exr
 from ltc_package_smoke import isolated_environment, require, safe_relative, sha256
 from packaged_dataset_review_smoke import verify_shipping_review
+from packaged_equipment_review_smoke import EQUIPMENT_FILES, EQUIPMENT_PAYLOAD, verify_equipment_review
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -67,6 +68,11 @@ def verify_manifest(runtime, installed=False):
     require(isinstance(expected, dict), f"Invalid runtime hash table: {info_path}")
     require(REQUIRED_PAYLOAD <= expected.keys(),
             f"Missing required dataset manifest entries: {sorted(REQUIRED_PAYLOAD - expected.keys())}")
+    equipment = info.get("offline_equipment_example", False)
+    require(type(equipment) is bool, f"Invalid offline equipment example declaration: {info_path}")
+    if equipment:
+        require(EQUIPMENT_PAYLOAD <= expected.keys(),
+                f"Missing required equipment manifest entries: {sorted(EQUIPMENT_PAYLOAD - expected.keys())}")
     for name, digest in expected.items():
         path = (runtime / safe_relative(name)).resolve(strict=True)
         require(path.is_relative_to(runtime) and path.is_file() and sha256(path) == digest, f"Payload hash mismatch: {path}")
@@ -79,6 +85,9 @@ def verify_manifest(runtime, installed=False):
             and executables | dlls | shaders <= expected.keys(), f"Runtime manifest omits executable, DLL or shader files: {runtime}")
     require({path.name for path in (runtime / "examples/dataset").iterdir()} == set(FIXTURE_FILES),
             "The installed dataset example does not match the fixture allowlist")
+    if equipment:
+        require({path.name for path in (runtime / "examples/equipment").iterdir()} == set(EQUIPMENT_FILES),
+                "The offline equipment example does not match the fixture allowlist")
     return info
 
 
@@ -680,6 +689,10 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         if release:
             initial_review = verify_shipping_review(run, install / "VulkanSceneRenderer.exe", sample, annotations,
                                                     label="review-initial")
+        initial_equipment = None
+        if initial_manifest.get("offline_equipment_example"):
+            initial_equipment = verify_equipment_review(run, install, project / "initial equipment replay",
+                                                        initial_manifest["source_commit"], label="equipment-initial")
         original = file_snapshot(project)
         registrations = registry_rows(app_id)
         require(owned_registrations(registrations, install) and all(row[2] == first["packageVersion"] for row in registrations)
@@ -701,6 +714,14 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         require(json.loads(opened.stdout) == smoke["reviewReceipt"], "Upgraded runtime could not reopen the committed sample")
         upgraded_review = verify_shipping_review(run, install / "VulkanSceneRenderer.exe", sample, annotations,
                                                   label="review-upgraded")
+        upgraded_equipment = None
+        preserved = original
+        if installed_manifest.get("offline_equipment_example"):
+            equipment_output = project / "upgraded equipment replay"
+            upgraded_equipment = verify_equipment_review(run, install, equipment_output,
+                                                         installed_manifest["source_commit"], label="equipment-upgraded")
+            preserved = {**original, **{f"{equipment_output.name}/{name}": digest
+                                       for name, digest in file_snapshot(equipment_output).items()}}
     finally:
         registrations = registry_rows(app_id)
         if registrations:
@@ -712,12 +733,16 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
                 time.sleep(0.1)
     require(uninstall_complete(), "Uninstall left application files, a registration, or an ordinary Start menu group")
     require(registry_rows(other_app_id) == other_before, "The lifecycle changed the unrelated installation registration")
-    require(file_snapshot(project) == original, "Uninstall changed user-owned recipe or dataset bytes")
+    require(file_snapshot(project) == preserved, "Uninstall changed user-owned project files")
     receipt = {"appId": app_id, "versions": [first["packageVersion"], second["packageVersion"]], "installers": installers,
-               "installDirectory": str(install), "userProject": str(project), "preservedFiles": original,
+               "installDirectory": str(install), "userProject": str(project), "preservedFiles": preserved,
                "upgradedEditorReview": upgraded_review,
                "verifiedUpgradedPayloadFiles": upgraded_payload_count,
                "reopenedAfterUpgrade": True, "uninstalled": True}
+    if initial_equipment is not None:
+        receipt["initialEquipmentReview"] = initial_equipment
+    if upgraded_equipment is not None:
+        receipt["upgradedEquipmentReview"] = upgraded_equipment
     if preserve_note:
         require(user_note.is_file() and fingerprint(user_note) == original_note,
                 "Uninstall changed or removed the user-owned note in the application folder")
@@ -785,6 +810,9 @@ def main(argv=None):
         userdata.mkdir()
         report["dataset"] = exercise(run, runtime, recipe, exporter, userdata, negative_case=True,
                                      unsupported_icd=unsupported_icd, old_loader=old_loader)
+        if args.archive and read_json(runtime / "build-info.json").get("offline_equipment_example"):
+            report["equipment"] = verify_equipment_review(run, runtime, userdata / "equipment replay",
+                                                          report["archive"]["sourceCommit"], label="equipment-zip")
         if args.installer_v1:
             with installer_lock():
                 report["installer"] = installer_lifecycle(

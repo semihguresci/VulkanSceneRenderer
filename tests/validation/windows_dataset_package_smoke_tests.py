@@ -151,6 +151,40 @@ class InstallerPayloadTests(unittest.TestCase):
         shutil.copytree(self.expected, self.install)
         self.payload_count = len(indexed) + 2
 
+    def add_equipment_example(self):
+        self.manifest["offline_equipment_example"] = True
+        for name in smoke.EQUIPMENT_PAYLOAD:
+            path = self.expected / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+            self.manifest["runtime_sha256"][name] = smoke.sha256(path)
+        smoke.write_json(self.expected / "build-info.json", self.manifest)
+
+    def test_equipment_manifest_accepts_legacy_and_complete_declared_payloads(self):
+        self.assertEqual(smoke.verify_manifest(self.expected), self.manifest)
+        self.add_equipment_example()
+        self.assertEqual(smoke.verify_manifest(self.expected), self.manifest)
+
+    def test_equipment_manifest_rejects_missing_hash_for_any_declared_file(self):
+        self.add_equipment_example()
+        expected = self.manifest["runtime_sha256"]
+        for name in sorted(smoke.EQUIPMENT_PAYLOAD):
+            incomplete = dict(self.manifest, runtime_sha256={k: v for k, v in expected.items() if k != name})
+            smoke.write_json(self.expected / "build-info.json", incomplete)
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, r"Missing required equipment manifest entries"):
+                smoke.verify_manifest(self.expected)
+
+    def test_equipment_manifest_rejects_wrong_declaration_and_changed_fixture(self):
+        self.add_equipment_example()
+        path = self.expected / "build-info.json"
+        smoke.write_json(path, dict(self.manifest, offline_equipment_example="true"))
+        with self.assertRaisesRegex(RuntimeError, r"Invalid offline equipment example declaration"):
+            smoke.verify_manifest(self.expected)
+        smoke.write_json(path, self.manifest)
+        (self.expected / "examples/equipment/doorway.ifc").write_bytes(b"Replacement model")
+        with self.assertRaisesRegex(RuntimeError, r"Payload hash mismatch"):
+            smoke.verify_manifest(self.expected)
+
     def test_matches_every_shipped_file_while_allowing_user_output(self):
         user = self.install / "notes.txt"
         user.write_bytes(b"Keep this user file")

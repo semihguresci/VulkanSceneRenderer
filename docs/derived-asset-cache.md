@@ -66,8 +66,9 @@ rendering during the first copy batch, and records the copy limit and longest
 model service call when the new scene publishes.
 
 It also changes a position in a private glTF copy and verifies a new cold entry
-followed by a warm hit. The cold run starts with an empty derived cache. The
-operating system file cache and the existing BIM metadata cache stay unmanaged.
+followed by a warm hit. The cold run starts with an empty configured cache,
+including the `bim_optimized_metadata` directory used when loading BIM assets.
+The operating system file cache stays unmanaged.
 
 Add `--validation-manifest PATH` to run Vulkan synchronization validation, or
 `--no-ray-query` to exercise raster capability fallback. Use `--plan-only` to

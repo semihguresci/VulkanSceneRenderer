@@ -1158,9 +1158,11 @@ std::string cacheFileStemForKey(std::string_view key) {
 }
 
 std::filesystem::path
-optimizedModelMetadataCachePath(std::string_view cacheKey) {
-  return container::util::executableDirectory() / "cache" /
-         "bim_optimized_metadata" / (cacheFileStemForKey(cacheKey) + ".json");
+optimizedModelMetadataCachePath(std::string_view cacheKey,
+                                const std::filesystem::path &cacheDirectory) {
+  const auto root = cacheDirectory.empty()
+      ? container::util::executableDirectory() / "cache" : cacheDirectory;
+  return root / "bim_optimized_metadata" / (cacheFileStemForKey(cacheKey) + ".json");
 }
 
 bool optimizedModelMetadataCacheMatches(
@@ -1288,7 +1290,7 @@ BimOptimizedModelMetadata buildOptimizedModelMetadata(
     const std::filesystem::path &path,
     const container::geometry::dotbim::Model &model,
     std::span<const BimMeshletClusterMetadata> clusters,
-    std::stop_token stop = {}) {
+    std::stop_token stop = {}, const std::filesystem::path &cacheDirectory = {}) {
   BimOptimizedModelMetadata metadata{};
   metadata.cacheable = !path.empty() && !model.vertices.empty() &&
                        !model.indices.empty() && !clusters.empty();
@@ -1313,7 +1315,7 @@ BimOptimizedModelMetadata buildOptimizedModelMetadata(
   metadata.cacheKey = optimizedModelCacheKey(path, model, metadata);
   if (metadata.cacheable) {
     metadata.cachePath = container::util::pathToUtf8(
-        optimizedModelMetadataCachePath(metadata.cacheKey));
+        optimizedModelMetadataCachePath(metadata.cacheKey, cacheDirectory));
   }
   return metadata;
 }
@@ -4226,7 +4228,7 @@ void BimManager::prepareSceneGeometry(PreparedScene &prepared, const std::filesy
   if (profileStage)
     profileStage("optimizedMetadata");
   prepared.optimizedMetadata = buildOptimizedModelMetadata(
-      prepared.assetPath, prepared.model, prepared.meshletClusters, stop);
+      prepared.assetPath, prepared.model, prepared.meshletClusters, stop, derivedCacheDirectory);
 
   const bool saveCache = !restored && !prepared.derivedCache.file.empty();
   if (saveCache)

@@ -366,7 +366,8 @@ try {
 $requiredFiles = @(
     'spv_shaders/brdf_lut.comp.spv', 'spv_shaders/equirect_to_cubemap.comp.spv',
     'spv_shaders/irradiance_convolution.comp.spv', 'spv_shaders/prefilter_specular.comp.spv',
-    'VulkanSceneRenderer.exe', 'ContainerCapture.exe', 'OpenVdbTransportRender.exe', 'fmt.dll', 'glfw3.dll',
+    'VulkanSceneRenderer.exe', 'ContainerCapture.exe', 'BimRoboticsTwin.exe', 'OpenVdbTransportRender.exe',
+    'fmt.dll', 'glfw3.dll',
     'MaterialXCore.dll', 'MaterialXFormat.dll', 'miniz.dll',
     'spdlog.dll', 'manifold.dll', 'models/basic_cube.gltf',
     'models/basic_triangle.gltf',
@@ -466,6 +467,10 @@ $datasetFiles = @(
     'tools/sensor_annotation_source.py', 'tools/bim_robotics_camera_exr.py',
     'docs/sensor-camera-datasets.md', 'docs/sensor-annotation-export.md'
 )
+$equipmentSourceFiles = @(
+    'examples/equipment/README.md', 'tests/fixtures/robotics/doorway.ifc',
+    'tests/fixtures/robotics/doorway-equipment-bindings.json', 'tests/fixtures/robotics/doorway-equipment.jsonl'
+)
 if ($IncludeRoboticsPreview) {
     $roboticsExecutables = @('BimRoboticsSim.exe', 'BimRoboticsNavMap.exe',
         'BimRoboticsCollision.exe', 'BimRoboticsDataset.exe')
@@ -486,6 +491,11 @@ foreach ($relativePath in $requiredFiles) {
 foreach ($relativePath in $datasetFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $sourceDirectory $relativePath) -PathType Leaf)) {
         throw "Missing dataset package source file: $relativePath"
+    }
+}
+foreach ($relativePath in $equipmentSourceFiles) {
+    if (-not (Test-Path -LiteralPath (Join-Path $sourceDirectory $relativePath) -PathType Leaf)) {
+        throw "Missing equipment example source file: $relativePath"
     }
 }
 $shaders = @(Get-ChildItem -LiteralPath (Join-Path $runtimeDirectory 'spv_shaders') -Filter '*.spv' -File |
@@ -520,6 +530,7 @@ foreach ($relativePath in ($requiredFiles | Where-Object { $_ -notmatch '/' })) 
 # omits optional backends such as OpenVDB and their compression dependencies.
 $runtimeExecutables = @((Join-Path $runtimeDirectory 'VulkanSceneRenderer.exe'),
     (Join-Path $runtimeDirectory 'ContainerCapture.exe'),
+    (Join-Path $runtimeDirectory 'BimRoboticsTwin.exe'),
     (Join-Path $runtimeDirectory 'OpenVdbTransportRender.exe'))
 if ($openVdbEnabled -or $nanoIoEnabled) {
     $runtimeExecutables += Join-Path $runtimeDirectory 'OpenVdbTool.exe'
@@ -593,6 +604,11 @@ foreach ($relativePath in ($roboticsFiles + $datasetFiles)) {
     $destination = Join-Path $stagingDirectory $relativePath
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $sourceDirectory $relativePath) -Destination $destination
+}
+$equipmentDirectory = Join-Path $stagingDirectory 'examples/equipment'
+New-Item -ItemType Directory -Path $equipmentDirectory | Out-Null
+foreach ($relativePath in $equipmentSourceFiles) {
+    Copy-Item -LiteralPath (Join-Path $sourceDirectory $relativePath) -Destination $equipmentDirectory
 }
 if ($IncludeRoboticsPreview) {
     Add-Content -LiteralPath (Join-Path $stagingDirectory 'README.md') -Value @'
@@ -728,6 +744,7 @@ $ltcAssets = @(Get-ChildItem -LiteralPath (Join-Path $stagingDirectory 'material
 $hashedRuntimeFiles = @(
     Get-Item -LiteralPath (Join-Path $stagingDirectory 'VulkanSceneRenderer.exe')
     Get-Item -LiteralPath (Join-Path $stagingDirectory 'ContainerCapture.exe')
+    Get-Item -LiteralPath (Join-Path $stagingDirectory 'BimRoboticsTwin.exe')
     Get-Item -LiteralPath (Join-Path $stagingDirectory 'OpenVdbTransportRender.exe')
     if ($openVdbEnabled -or $nanoIoEnabled) { Get-Item -LiteralPath (Join-Path $stagingDirectory 'OpenVdbTool.exe') }
     if ($gltfCompressionEnabled['DRACO']) { Get-Item -LiteralPath (Join-Path $stagingDirectory 'ContainerDracoWorker.exe') }
@@ -735,6 +752,7 @@ $hashedRuntimeFiles = @(
         Get-Item -LiteralPath (Join-Path $stagingDirectory $relativePath)
     }
     if ($InnoSetupCompiler) { Get-Item -LiteralPath (Join-Path $licensesDirectory 'Inno-Setup.txt') }
+    Get-ChildItem -LiteralPath $equipmentDirectory -File
     $runtimeDlls
     $ffmpegEvidenceFiles
     Get-ChildItem -LiteralPath (Join-Path $stagingDirectory 'spv_shaders') -Filter '*.spv' -File
@@ -774,6 +792,7 @@ foreach ($file in ($hashedRuntimeFiles | Sort-Object FullName)) {
     physics_enabled = $physicsEnabled
     physics_engine = $(if ($physicsEnabled) { 'Jolt 5.6.0' } else { 'disabled' })
     robotics_preview = [bool]$IncludeRoboticsPreview
+    offline_equipment_example = $true
     gltf_draco_enabled = $gltfCompressionEnabled['DRACO']
     gltf_meshopt_enabled = $gltfCompressionEnabled['MESHOPT']
     texture_ktx_enabled = $textureCodecsEnabled['KTX']

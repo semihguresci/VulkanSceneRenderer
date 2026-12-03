@@ -201,7 +201,7 @@ packaged source. The offline installer also requires an Inno Setup
 ```powershell
 $env:VCPKG_ROOT = 'C:/Tools/vcpkg'
 cmake --preset windows-release "-DVCPKG_TARGET_TRIPLET=x64-windows"
-cmake --build out/build/windows-release --config Release --target VulkanSceneRenderer ContainerCapture
+cmake --build out/build/windows-release --config Release --target VulkanSceneRenderer ContainerCapture BimRoboticsTwin
 
 $package = @{
   Version = '0.1.0-preview.1'
@@ -228,9 +228,11 @@ The script writes the ZIP, `SHA256SUMS.txt`, and a staged
 `build-info.json` with the source commit and hashes of the runtime payload.
 With `-InnoSetupCompiler`, it additionally writes the per-user offline
 installer, its `.sha256` checksum, and its `.exe.json` identity descriptor.
-The package includes `ContainerCapture.exe`, the project-owned dataset
-example, and the annotation exporter. On the target, provision the Vulkan
-1.4 GPU driver and Microsoft C++ x64 redistributable before going offline.
+Both the installer and portable ZIP include `ContainerCapture.exe`, the
+project-owned dataset example, and the annotation exporter. They also include
+`BimRoboticsTwin.exe` and the [offline equipment replay example](../examples/equipment/README.md),
+which uses PowerShell and the packaged executables. On the target, provision
+the Vulkan 1.4 GPU driver and Microsoft C++ x64 redistributable before going offline.
 Packages with `portable_vulkan_loader: false` also need an installed Vulkan
 1.4 loader.
 Python 3.10 or newer runs the exporter and test harness. The
@@ -266,7 +268,7 @@ example with the publisher's files for your build.
 ```powershell
 cmake --preset windows-release "-DVCPKG_TARGET_TRIPLET=x64-windows" `
   -DENABLE_VIDEO_DECODER=ON -DENABLE_VIDEO_ENCODER=ON "-DCONTAINER_FFMPEG_ROOT=C:/SDKs/ffmpeg-shared"
-cmake --build $package.BuildDirectory --config Release --target VulkanSceneRenderer ContainerCapture
+cmake --build $package.BuildDirectory --config Release --target VulkanSceneRenderer ContainerCapture BimRoboticsTwin
 
 $bundle = (Resolve-Path 'C:/releases/ffmpeg-provider').Path
 $index = Get-Content -Raw (Join-Path $package.BuildDirectory 'third_party_licenses/ffmpeg-runtime.json') | ConvertFrom-Json

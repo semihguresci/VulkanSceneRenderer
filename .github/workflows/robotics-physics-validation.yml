@@ -159,7 +159,7 @@ jobs:
           if ($env:PREVIEW_LOADER_ROOT) {
             $build = 'out/build/windows-release'
             cmake --build $build --parallel 4 --target VulkanSceneRenderer ContainerCapture OpenVdbTransportRender `
-                BimRoboticsSim BimRoboticsNavMap BimRoboticsCollision BimRoboticsDataset
+                BimRoboticsSim BimRoboticsNavMap BimRoboticsCollision BimRoboticsDataset BimRoboticsTwin
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & ./cmake/package_windows.ps1 -Version $env:PREVIEW_VERSION -RuntimeDirectory $build `
                 -BuildDirectory $build -VcpkgInstalledDirectory "$build/vcpkg_installed" `
