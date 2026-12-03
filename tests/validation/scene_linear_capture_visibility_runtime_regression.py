@@ -252,6 +252,10 @@ class Win32Desktop:
                   "windowRegion": window_region,
                   "clientProbeOwners": ["renderer" if owner == hwnd else "cover" if owner == self.cover
                                         else "other" for owner in owners]}
+        if state == "cropped" and matches:
+            # The verified native region starts at the outer window edge and ends
+            # at the midpoint of the client area, whose border offset differs by DPI.
+            sample["visibleClientWidth"] = width // 2
         if state == MONITOR_EDGE_STATE:
             sample.update(monitorRight=self.monitor_right, clientProbeOnMonitor=monitor_presence)
         if not matches:
@@ -349,6 +353,30 @@ def check_images(images, states):
             "viewportAndWindowDifferent": True, "allVisibilityCapturesEqual": True}
 
 
+def native_affected_start(state, desktop):
+    x, y, width, height = desktop["clientRect"]
+    require((width, height) == (WIDTH, HEIGHT) and desktop["windowVisible"] is (state != "hidden"),
+            f"Unverified native visibility or extent for {state}: {desktop}")
+    if state in ("visible", "restored"):
+        return width
+    if state == "hidden":
+        return 0
+    if state == "covered":
+        left, top, right, bottom = desktop["coverRect"]
+        require(top == y and right == x + width and bottom == y + height,
+                f"The native cover does not span the right side of the capture: {desktop}")
+        start = left - x
+    elif state == "cropped":
+        start = desktop["visibleClientWidth"]
+    elif state == MONITOR_EDGE_STATE:
+        edge = desktop["monitorRight"] if "monitorRight" in desktop else desktop["screenRight"]
+        start = edge - x
+    else:
+        raise ValueError(f"Unknown native visibility state {state!r}")
+    require(type(start) is int and 0 < start < width, f"Invalid native occlusion boundary for {state}: {desktop}")
+    return start
+
+
 def native_clipping_pixels(images, production_visible, row, states):
     import numpy as np
 
@@ -356,39 +384,52 @@ def native_clipping_pixels(images, production_visible, row, states):
     for name, reference in production_visible.items():
         np.testing.assert_array_equal(visible[name], reference, err_msg=f"VK_TRUE visible control {name}")
 
-    # Each rectangle describes the affected part in capture-local coordinates.
-    # For the native control, an unaffected pixel still has to match exactly.
-    regions = {"visible": WIDTH, "covered": WIDTH // 2, "cropped": WIDTH // 2, MONITOR_EDGE_STATE: WIDTH // 2,
-               "hidden": 0, "restored": WIDTH}
+    # Use the geometry independently observed around each capture. Exposed pixels
+    # must still match exactly, even when a difference by itself cannot qualify.
+    captures = {(capture["state"], capture["kind"]): capture["desktop"] for capture in row["captures"]}
+    require(len(captures) == len(row["captures"]) and captures.keys() ==
+            {(state, name) for state in states for name in visible}, "Missing or duplicate native capture geometry")
     dark_exr, bright_exr = (f"radiance-{intensity}.exr" for intensity in INTENSITIES)
     other_exr = {dark_exr: bright_exr, bright_exr: dark_exr}
     reports = []
     row["pixelComparisons"] = reports
     for state in states:
-        start = regions[state]
         for name, reference in visible.items():
+            start = native_affected_start(state, captures[state, name])
             sample = images[state][name]
             differs = np.any(sample != reference, axis=-1)
             exposed_count = int(np.count_nonzero(differs[:, :start]))
             affected_count = int(np.count_nonzero(differs[:, start:]))
             result = {"state": state, "kind": name, "referenceState": "visible",
                       "exposedRect": [0, 0, start, HEIGHT], "affectedRect": [start, 0, WIDTH - start, HEIGHT],
-                      "changedExposedPixels": exposed_count, "changedAffectedPixels": affected_count}
-            if name in other_exr:
-                prior = visible[other_exr[name]]
-                prior_match = np.all(sample == prior, axis=-1)
-                result["nonfiniteAffectedPixels"] = int(np.count_nonzero(~np.isfinite(sample[:, start:]).all(axis=-1)))
-                result["affectedPixelsMatchingOtherIntensity"] = int(np.count_nonzero((differs & prior_match)[:, start:]))
+                      "changedExposedPixels": exposed_count, "changedAffectedPixels": affected_count,
+                      "qualifyingAffectedPixels": 0}
+            if name == "viewport.png":
+                delta = sample[:, start:, :3].astype(np.int16) - reference[:, start:, :3]
+                result["qualifyingAffectedPixels"] = int(np.count_nonzero(np.any(np.abs(delta) > 1, axis=-1)))
+            elif name in other_exr:
+                affected = sample[:, start:]
+                expected = reference[:, start:]
+                prior = visible[other_exr[name]][:, start:]
+                stale = differs[:, start:] & np.all(affected == prior, axis=-1)
+                nonfinite = ~np.isfinite(affected).all(axis=-1)
+                above = affected > np.nextafter(expected, np.inf)
+                below = affected < np.nextafter(expected, -np.inf)
+                changed = np.any(above | below, axis=-1)
+                result["nonfiniteAffectedPixels"] = int(np.count_nonzero(nonfinite))
+                result["affectedPixelsMatchingOtherIntensity"] = int(np.count_nonzero(stale))
+                result["qualifyingAffectedPixels"] = int(np.count_nonzero(nonfinite | stale | changed))
                 if start < WIDTH:
-                    x, y = WIDTH // 2 + 20, HEIGHT // 2
+                    x, y = min(start + 20, WIDTH - 1), HEIGHT // 2
                     result["sentinel"] = {"pixel": [x, y], "expected": reference[y, x].tolist(),
-                                          "otherIntensity": prior[y, x].tolist(),
+                                          "otherIntensity": visible[other_exr[name]][y, x].tolist(),
                                           "captured": [float(value) if np.isfinite(value) else None
                                                        for value in sample[y, x]]}
             reports.append(result)
             require(exposed_count == 0, f"VK_TRUE native control changed {exposed_count} exposed pixels in {state} {name}")
 
-    observed = any(item["changedAffectedPixels"] for item in reports)
+    # A UI-inclusive change can be caused by an editor widget and is diagnostic only.
+    observed = any(item["qualifyingAffectedPixels"] for item in reports)
     row.update(nativeClippingObserved=observed, visibleMatchesProduction=True)
 
 
@@ -527,7 +568,7 @@ def main():
     parser.add_argument("--clipping-control-layer-dir", type=Path,
                         help="run an additional real-window VK_TRUE control using the pass-through fixture")
     parser.add_argument("--require-native-clipping", action="store_true",
-                        help="require a pixel loss or stale sample caused by native clipping in the VK_TRUE control")
+                        help="require a qualifying affected viewport PNG or scene-linear EXR pixel in the VK_TRUE control")
     args = parser.parse_args()
     if args.require_native_clipping and args.clipping_control_layer_dir is None:
         parser.error("--require-native-clipping requires --clipping-control-layer-dir")

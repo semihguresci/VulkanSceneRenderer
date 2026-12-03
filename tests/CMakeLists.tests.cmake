@@ -4234,6 +4234,12 @@ if(ENABLE_PHYSICS)
 endif()
 
 if((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND Python3_Interpreter_FOUND)
+    add_test(NAME scene_linear_capture_visibility_tests
+        COMMAND "${Python3_EXECUTABLE}" -B
+            "${TEST_VALIDATION_DIR}/scene_linear_capture_visibility_tests.py")
+    set_tests_properties(scene_linear_capture_visibility_tests PROPERTIES
+        LABELS "cpu;python;visual-regression" SKIP_RETURN_CODE 77 TIMEOUT 30)
+
     add_library(swapchain_capture_clip_layer MODULE EXCLUDE_FROM_ALL
         "${TEST_VALIDATION_DIR}/fixtures/swapchain_capture_clip_layer.cpp")
     if(WIN32)
