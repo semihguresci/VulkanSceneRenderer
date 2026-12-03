@@ -368,7 +368,7 @@ $requiredFiles = @(
     'spv_shaders/irradiance_convolution.comp.spv', 'spv_shaders/prefilter_specular.comp.spv',
     'VulkanSceneRenderer.exe', 'ContainerCapture.exe', 'OpenVdbTransportRender.exe', 'fmt.dll', 'glfw3.dll',
     'MaterialXCore.dll', 'MaterialXFormat.dll', 'miniz.dll',
-    'spdlog.dll', 'vulkan-1.dll', 'manifold.dll', 'models/basic_cube.gltf',
+    'spdlog.dll', 'manifold.dll', 'models/basic_cube.gltf',
     'models/basic_triangle.gltf',
     'models/validation/cornell_box_local_light.gltf',
     'models/validation/taa_scene.gltf',
@@ -424,6 +424,9 @@ $requiredFiles = @(
     'materials/ltc/LICENSE.txt',
     'hdr/citrus_orchard_road_puresky_4k.exr'
 )
+if ($portableVulkanLoader) {
+    $requiredFiles += 'vulkan-1.dll'
+}
 if ($openVdbEnabled -or $nanoIoEnabled) {
     $requiredFiles += 'OpenVdbTool.exe'
     $requiredFiles += @('spv_shaders/openvdb_volume.comp.spv', 'spv_shaders/openvdb_volume_msaa.comp.spv',
@@ -529,6 +532,9 @@ $runtimeStageArguments = @(
     "-DEXECUTABLES=$($runtimeExecutables -join '|')",
     "-DDESTINATION=$stagingDirectory"
 )
+if (-not $portableVulkanLoader) {
+    $runtimeStageArguments += '-DUSE_SYSTEM_VULKAN_LOADER=ON'
+}
 $linkerCacheEntry = @(Select-String -LiteralPath $cachePath -Pattern '^CMAKE_LINKER:FILEPATH=(.*)$')
 if ($linkerCacheEntry.Count -eq 1) {
     $dumpbinPath = Join-Path (Split-Path -Parent $linkerCacheEntry[0].Matches[0].Groups[1].Value) 'dumpbin.exe'
@@ -710,6 +716,14 @@ if ($tinyUsdzEnabled) {
 
 # Bind the build manifest to the staged payload that is actually archived.
 $runtimeDlls = @(Get-ChildItem -LiteralPath $stagingDirectory -Filter '*.dll' -File)
+$stagedVulkanLoaders = @($runtimeDlls | Where-Object { $_.Name -ieq 'vulkan-1.dll' })
+if ($portableVulkanLoader -and ($stagedVulkanLoaders.Count -ne 1 -or
+    (Get-FileHash -LiteralPath $stagedVulkanLoaders[0].FullName -Algorithm SHA256).Hash -ne $vulkanLoaderHash)) {
+    throw 'The portable Vulkan package must contain the pinned app-local vulkan-1.dll.'
+}
+if (-not $portableVulkanLoader -and $stagedVulkanLoaders.Count -ne 0) {
+    throw 'The system Vulkan loader package must omit the app-local vulkan-1.dll.'
+}
 $ltcAssets = @(Get-ChildItem -LiteralPath (Join-Path $stagingDirectory 'materials/ltc') -File)
 $hashedRuntimeFiles = @(
     Get-Item -LiteralPath (Join-Path $stagingDirectory 'VulkanSceneRenderer.exe')

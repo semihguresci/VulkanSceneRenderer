@@ -21,16 +21,21 @@ endif()
 set(CMAKE_GET_RUNTIME_DEPENDENCIES_PLATFORM "windows+pe")
 set(CMAKE_GET_RUNTIME_DEPENDENCIES_TOOL "dumpbin")
 # The separately installed VC runtime is the same prerequisite as the viewer.
+set(pre_excludes
+    "[Aa][Pp][Ii]-[Mm][Ss]-.*" "[Ee][Xx][Tt]-[Mm][Ss]-.*"
+    "[Mm][Ss][Vv][Cc][Pp].*" "[Vv][Cc][Rr][Uu][Nn][Tt][Ii][Mm][Ee].*"
+    "[Cc][Oo][Nn][Cc][Rr][Tt].*" "[Uu][Cc][Rr][Tt][Bb][Aa][Ss][Ee].*")
+if(USE_SYSTEM_VULKAN_LOADER)
+    # Treat Vulkan as an installed prerequisite even if a stale loader is beside the executables.
+    list(APPEND pre_excludes "^[Vv][Uu][Ll][Kk][Aa][Nn]-1[.][Dd][Ll][Ll]$")
+endif()
 file(GET_RUNTIME_DEPENDENCIES
     EXECUTABLES ${executables}
     DIRECTORIES ${runtime_directories}
     RESOLVED_DEPENDENCIES_VAR dependencies
     UNRESOLVED_DEPENDENCIES_VAR unresolved
     CONFLICTING_DEPENDENCIES_PREFIX conflicting
-    PRE_EXCLUDE_REGEXES
-        "[Aa][Pp][Ii]-[Mm][Ss]-.*" "[Ee][Xx][Tt]-[Mm][Ss]-.*"
-        "[Mm][Ss][Vv][Cc][Pp].*" "[Vv][Cc][Rr][Uu][Nn][Tt][Ii][Mm][Ee].*"
-        "[Cc][Oo][Nn][Cc][Rr][Tt].*" "[Uu][Cc][Rr][Tt][Bb][Aa][Ss][Ee].*"
+    PRE_EXCLUDE_REGEXES ${pre_excludes}
     POST_EXCLUDE_REGEXES ".*[/\\][Ww][Ii][Nn][Dd][Oo][Ww][Ss][/\\].*")
 if(unresolved)
     message(FATAL_ERROR "Unresolved package runtime dependencies: ${unresolved}")

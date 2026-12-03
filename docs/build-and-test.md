@@ -364,7 +364,18 @@ The harness requires a fresh scratch install and refuses an existing test
 registration. It captures into a separate user project before upgrading
 and checks that its files survive upgrade and uninstall. The upgraded
 CLI and installed editor reopen that same user sample and annotation
-export. Clean, offline Windows GPU-machine qualification remains pending.
+export.
+
+To test switching from the bundled Vulkan loader to the system loader,
+build the older package with `CONTAINER_VULKAN_LOADER_ROOT` set and the
+newer package with that setting empty. Add
+`--expect-vulkan-loader-retirement` to the lifecycle command. The harness
+checks that the upgrade removes the old app-local DLL, that the installed
+CLI can initialize Vulkan, and that an unrelated application-folder file
+survives upgrade and uninstall. The machine needs a system Vulkan loader
+and driver that meet the renderer requirements.
+
+Clean, offline Windows GPU-machine qualification remains pending.
 Use that machine's results for the offline release check. Also exercise the
 standard deferred renderer and `--render-technique forward-raster --msaa 4`
 before publishing. Verify Vulkan errors with `--validation` on the

@@ -469,21 +469,31 @@ def installed_identity(install, expected_version):
     require(bool(rows) and all(hive == winreg.HKEY_CURRENT_USER and isinstance(location, str) and Path(location).resolve() == install
                               and version == expected_version for hive, _, version, location, _ in rows),
             f"The installer did not register the expected current-user scratch install: {install}")
-    require(verify_manifest(install, installed=True)["version"] == expected_version,
+    manifest = verify_manifest(install, installed=True)
+    require(manifest["version"] == expected_version,
             f"The installed runtime manifest does not match {expected_version}")
+    return manifest
 
 
 def file_snapshot(directory):
     return {path.relative_to(directory).as_posix(): sha256(path) for path in directory.rglob("*") if path.is_file()}
 
 
-def installer_lifecycle(work, timeout, v1, v2, archive):
+def installer_lifecycle(work, timeout, v1, v2, archive, *, expect_vulkan_loader_retirement=False):
     first, first_version = installer_descriptor(v1)
     second, second_version = installer_descriptor(v2)
     require(first_version < second_version, "The second smoke installer must carry a newer version")
     require(second["packageVersion"] == archive["version"] and second["sourceCommit"] == archive["sourceCommit"]
             and second["portableZip"] == Path(archive["zip"]).name and second["portableZipSha256"] == archive["sha256"],
             "The upgrade installer sidecar does not identify the verified portable ZIP")
+    loader_name = "vulkan-1.dll"
+    if expect_vulkan_loader_retirement:
+        upgrade_runtime = Path(archive["relocatedRuntime"])
+        upgrade_manifest = read_json(upgrade_runtime / "build-info.json")
+        require(upgrade_manifest["portable_vulkan_loader"] is False
+                and all(name.casefold() != loader_name for name in upgrade_manifest["runtime_sha256"])
+                and not os.path.lexists(upgrade_runtime / loader_name),
+                "The verified upgrade ZIP must use the installed system Vulkan loader")
     require(not registry_rows(SMOKE_APP_ID), "A smoke install is already registered. Refusing to replace it.")
     release_before = registry_rows(RELEASE_APP_ID)
     run = runner(work, timeout)
@@ -494,14 +504,34 @@ def installer_lifecycle(work, timeout, v1, v2, archive):
     require(not install.exists() and install.is_relative_to(work), "Refusing to install outside a fresh scratch directory")
     try:
         run.run("install-first", v1, *args, f"/DIR={install}", f"/LOG={work / 'install-first.log'}")
-        installed_identity(install, first["packageVersion"])
+        initial_manifest = installed_identity(install, first["packageVersion"])
+        if expect_vulkan_loader_retirement:
+            app_loader = install / loader_name
+            require(initial_manifest["portable_vulkan_loader"] is True and app_loader.is_file(),
+                    "The first smoke installer must include an app-local Vulkan loader")
+            installed_loader = fingerprint(app_loader)
+            require(installed_loader["sha256"] == initial_manifest["runtime_sha256"].get(loader_name),
+                    "The app-local Vulkan loader differs from the first package's runtime manifest")
+            user_note = install / "upgrade-user-note.txt"
+            with user_note.open("xb") as stream:
+                stream.write(b"User-owned note in the application folder.\n")
+            original_note = fingerprint(user_note)
         recipe = shutil.copytree(install / "examples" / "dataset", project / "recipe") / "capture.json"
         smoke = exercise(run, install, recipe, install / "tools/export_sensor_annotations.py", project,
                          negative_case=False, legacy_install=True)
         original = file_snapshot(project)
         run.run("upgrade", v2, *args, f"/DIR={install}", f"/LOG={work / 'upgrade.log'}")
-        installed_identity(install, second["packageVersion"])
+        if expect_vulkan_loader_retirement:
+            require(not os.path.lexists(app_loader), f"The upgrade left the app-local Vulkan loader in place: {app_loader}")
+        installed_manifest = installed_identity(install, second["packageVersion"])
         require(file_snapshot(project) == original, "Upgrade changed user-owned recipe or dataset bytes")
+        if expect_vulkan_loader_retirement:
+            require(installed_manifest == upgrade_manifest, "The upgraded installation differs from the verified ZIP manifest")
+            require(user_note.is_file() and fingerprint(user_note) == original_note,
+                    "Upgrade changed or removed the user-owned note in the application folder")
+            upgraded_diagnostics = diagnose(run, install / "ContainerCapture.exe", recipe,
+                                             run.directory / "upgraded system loader batch",
+                                             run.directory / "upgraded-system-loader-diagnostics.json")
         opened = run.run("inspect-upgraded", install / "ContainerCapture.exe", "sample", smoke["batch"], SAMPLE)
         require(json.loads(opened.stdout) == smoke["reviewReceipt"], "Upgraded runtime could not reopen the committed sample")
         upgraded_review = verify_shipping_review(run, install / "VulkanSceneRenderer.exe", Path(smoke["sample"]),
@@ -528,10 +558,17 @@ def installer_lifecycle(work, timeout, v1, v2, archive):
             ("ContainerCapture.exe", "VulkanSceneRenderer.exe")), "Smoke uninstall left the application")
     require(registry_rows(RELEASE_APP_ID) == release_before, "Smoke lifecycle changed an ordinary installation registration")
     require(file_snapshot(project) == original, "Uninstall changed user-owned recipe or dataset bytes")
-    return {"appId": SMOKE_APP_ID, "versions": [first["packageVersion"], second["packageVersion"]],
-            "installDirectory": str(install), "userProject": str(project), "preservedFiles": original,
-            "upgradedEditorReview": upgraded_review,
-            "reopenedAfterUpgrade": True, "uninstalled": True, "ordinaryRegistrationUnchanged": True}
+    receipt = {"appId": SMOKE_APP_ID, "versions": [first["packageVersion"], second["packageVersion"]],
+               "installDirectory": str(install), "userProject": str(project), "preservedFiles": original,
+               "upgradedEditorReview": upgraded_review,
+               "reopenedAfterUpgrade": True, "uninstalled": True, "ordinaryRegistrationUnchanged": True}
+    if expect_vulkan_loader_retirement:
+        require(user_note.is_file() and fingerprint(user_note) == original_note,
+                "Uninstall changed or removed the user-owned note in the application folder")
+        receipt["vulkanLoaderRetirement"] = {"file": loader_name, "installedBeforeUpgrade": installed_loader,
+                                            "absentAfterUpgrade": True, "upgradedDiagnostics": upgraded_diagnostics,
+                                            "preservedApplicationFile": {"file": user_note.name, **original_note}}
+    return receipt
 
 
 def main(argv=None):
@@ -542,6 +579,8 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True, help="Fresh scratch evidence directory")
     parser.add_argument("--installer-v1", type=Path, help="First smoke installer plus adjacent .exe.json descriptor")
     parser.add_argument("--installer-v2", type=Path, help="Newer installer with the same smoke AppId")
+    parser.add_argument("--expect-vulkan-loader-retirement", action="store_true",
+                        help="Verify an installer upgrade from a bundled Vulkan loader to the installed system loader")
     parser.add_argument("--unsupported-icd", type=Path, help="Optional installed ICD for an adapter below the renderer's Vulkan requirements")
     parser.add_argument("--old-vulkan-loader", type=Path, help="Optional Windows x64 Vulkan loader DLL below Vulkan 1.4")
     parser.add_argument("--timeout", type=int, default=180, help="Timeout in seconds for each subprocess")
@@ -550,6 +589,8 @@ def main(argv=None):
         parser.error("The runtime and installer smoke require Windows")
     if bool(args.installer_v1) != bool(args.installer_v2) or (args.host_runtime and args.installer_v1):
         parser.error("Provide both smoke installer versions and an archive to exercise the installer lifecycle")
+    if args.expect_vulkan_loader_retirement and not (args.archive and args.installer_v1 and args.installer_v2):
+        parser.error("--expect-vulkan-loader-retirement requires the upgrade archive and both smoke installers")
     if args.timeout <= 0:
         parser.error("Timeout must be positive")
     unsupported_icd = args.unsupported_icd.resolve() if args.unsupported_icd else None
@@ -579,7 +620,8 @@ def main(argv=None):
         if args.installer_v1:
             report["installer"] = installer_lifecycle(
                 work / "isolated installer lifecycle", args.timeout, args.installer_v1.resolve(strict=True),
-                args.installer_v2.resolve(strict=True), report["archive"])
+                args.installer_v2.resolve(strict=True), report["archive"],
+                expect_vulkan_loader_retirement=args.expect_vulkan_loader_retirement)
         report["passed"] = True
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, AssertionError,
             subprocess.SubprocessError, zipfile.BadZipFile) as error:
