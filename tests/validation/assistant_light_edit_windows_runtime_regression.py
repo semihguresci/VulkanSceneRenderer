@@ -310,10 +310,18 @@ def verify_editor(editor, original, replacement):
     revised_values = {**values, KEY_NODE: 39.0}
     assert_native(native_state(editor, "revision-changed"), revised_values, 2, 0)
 
-    set_proposal(editor, 57)
+    deleted_preview = displayed_diff(set_proposal(editor, 57))
     editor.keyboard("assistant-light-delete-target", sourceNode=KEY_NODE)
+    editor.keyboard("assistant-light-apply-id", proposalId=deleted_preview["proposalId"])
     no_apply(proposal_state(editor))
     assert_native(native_state(editor, "target-deleted"), {FILL_NODE: 9.0}, 3, 0)
+    editor.keys("Ctrl", "Z")
+    assert_native(native_state(editor, "undo-target-deletion"), revised_values, 2, 1)
+    editor.keyboard("assistant-light-apply-id", proposalId=deleted_preview["proposalId"])
+    no_apply(proposal_state(editor))
+    assert_native(native_state(editor, "restored-target-preview-stale"), revised_values, 2, 1)
+    editor.keys("Ctrl", "Y")
+    assert_native(native_state(editor, "redo-target-deletion"), {FILL_NODE: 9.0}, 3, 0)
     editor.keyboard("assistant-light-select", sourceNode=FILL_NODE)
 
     set_proposal(editor, 54)
@@ -342,6 +350,7 @@ def verify_editor(editor, original, replacement):
             "previewScreenshot": str(screenshot), "historyStepsForApply": 1, "undoneAndRedone": True,
             "duplicateApplyIgnored": True,
             "selectionChangeDisarmed": True, "manualEditDisarmed": True, "targetDeletionDisarmed": True,
+            "targetDeletionUndoRedoPreservedSurvivingLight": True,
             "replacementDisarmed": True, "closeDisarmed": True, "fixtures": [str(original), str(replacement)]}
 
 
