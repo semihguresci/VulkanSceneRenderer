@@ -7,6 +7,14 @@ demo system. The repository bundles the smaller [entrance section](belval-site-s
 for offline testing. The district assets and screenshots are in the separate
 data directory.
 
+| Path-traced district workspace | ACT aerial photomesh |
+| --- | --- |
+| ![Surveyed terrain and selectable IFC buildings around the Belval campus](images/readme/belval-district-path-traced.jpg) | ![Textured roofs, façades and streets around the former Belval steelworks](images/readme/belval-aerial-photomesh.jpg) |
+
+The district preview is a 32-sample viewport capture from the native path
+tracer. The photomesh preview shows ACT's original aerial textures. Both
+previews are JPEG copies of the renderer's PNG exports.
+
 ## Review the campus with its surroundings
 
 In **View → IFC Sources**, set the workspace path to
