@@ -1,6 +1,6 @@
 # BIM robotics preview
 
-The preview includes two reproducible workflows using an authored IFC doorway.
+The preview includes reproducible workflows using an authored IFC doorway.
 The Windows dataset workflow renders synchronized color, depth, and BIM labels
 along a simulated robot trajectory. The Ubuntu workflow exports a floor map,
 drives the robot with ROS 2 Jazzy and Nav2, and verifies the recorded motion.
@@ -49,6 +49,13 @@ BIM occurrences. The dataset verifier and replay tool work on the CPU.
 ```powershell
 .\BimRoboticsDataset.exe verify out/doorway-dataset/dataset
 ```
+
+## Replay equipment telemetry on Windows
+
+The Windows preview includes `BimRoboticsTwin.exe`, the doorway IFC, equipment
+bindings, and recorded pressure and door-contact readings. Use the packaged
+executables and PowerShell to record the readings and inspect the outage and
+recovery in the editor. [Offline equipment replay example](../examples/equipment/README.md)
 
 ## Drive through the doorway on Ubuntu
 
@@ -112,7 +119,8 @@ cmake --preset windows-release -B $build `
     -DENABLE_TESTS=ON -DENABLE_OPENVDB=OFF `
     -DENABLE_SAMPLE_MODEL_DOWNLOAD=OFF -DENABLE_BIM_SAMPLE_MODEL_DOWNLOAD=OFF `
     -DENABLE_USD_SAMPLE_MODEL_DOWNLOAD=OFF
-cmake --build $build --config Release --target VulkanSceneRenderer OpenVdbTransportRender BimRoboticsSim `
+cmake --build $build --config Release --target VulkanSceneRenderer ContainerCapture BimRoboticsTwin `
+    OpenVdbTransportRender BimRoboticsSim `
     BimRoboticsNavMap BimRoboticsCollision BimRoboticsDataset
 python -B tools/robotics_preview_dataset.py out/doorway-dataset --bin-dir $build
 ```

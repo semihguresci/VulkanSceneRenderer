@@ -95,6 +95,13 @@ The bundled example uses the repository's MIT license. The batch plan
 identifies source files by hash. External assets retain their source
 license terms.
 
+## Replay an equipment outage
+
+The package includes `BimRoboticsTwin.exe` and a doorway with two equipment
+channels. Use the [offline equipment example](examples/equipment/README.md)
+to record the supplied readings, inspect the outage and recovery, and open the
+replay in the editor. The example runs without a broker or Python.
+
 ## Check capture readiness
 
 ```text
