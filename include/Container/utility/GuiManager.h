@@ -1662,7 +1662,8 @@ public:
                   uint32_t graphicsQueueFamily, RenderingPassHandle renderPass,
                   uint32_t imageCount, GLFWwindow *window,
                   const std::string &defaultModelPath,
-                  float defaultImportScale);
+                  float defaultImportScale,
+                  const std::filesystem::path &editorLayoutPath = {});
 
   void shutdown(VkDevice device);
   // Call after retiring the GUI's GPU work and any app texture descriptors
@@ -1727,6 +1728,7 @@ public:
   [[nodiscard]] bool queueSampleModelLoadRequest(std::string_view label);
 
   void startFrame();
+  [[nodiscard]] bool frameOpen() const noexcept { return imguiFrameOpen_; }
   void endFrame();
   void render(VkCommandBuffer commandBuffer);
   [[nodiscard]] bool consumeShaderReloadRequest() {
@@ -2477,7 +2479,7 @@ private:
   void ensureInitialized() const;
   void discoverSampleModels();
   [[nodiscard]] GuiPanelBounds drawEditorDockspace(bool showSensors, bool showReplay,
-                                                  bool resetLayout);
+                                                    bool resetLayout, bool dockVideo);
   enum class ControlsSection {
     None, Project, GltfScene, Hierarchy, Selection, Material, Variants,
     Animation, RenderSetups, Physics, Volumes, Rendering, Lighting, Shadows,
@@ -2731,6 +2733,7 @@ private:
   uint64_t swapchainRenderingGeneration_{};
   bool initialized_{false};
   bool imguiFrameOpen_{false};
+  std::string editorLayoutFilename_;
   bool showGeometryOverlay_{false};
   bool showLightGizmos_{true};
   bool showNormalDiagCube_{false};

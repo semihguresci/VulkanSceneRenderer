@@ -137,6 +137,7 @@
 #include "Container/utility/Camera.h"
 #include "Container/utility/DebugMessengerExt.h"
 #include "Container/utility/FrameSyncManager.h"
+#include "Container/utility/VkResultToString.h"
 #include "Container/utility/GeometryUploadBatch.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/ReviewProjectRecovery.h"
@@ -453,6 +454,15 @@ private:
   container::ui::GuiManager &gui_;
   int uncaughtOnEntry_{0};
 };
+
+std::filesystem::path configuredEditorLayout(const container::app::AppConfig& config) {
+  if (!config.editorLayoutPath.empty()) return config.editorLayoutPath;
+  // Capture and hidden test sessions have historically used their private
+  // working directory. Keep their layouts separate from the desktop profile.
+  if (!config.windowVisible || !config.screenshotCapturePath.empty() || !config.temporalCaptureSequencePath.empty())
+    return "imgui.ini";
+  return {};
+}
 
 [[nodiscard]] bool submitReadbackCommandBufferAndWait(
     VkDevice device, VkQueue queue, VkCommandBuffer commandBuffer) {
@@ -2096,7 +2106,7 @@ void RendererFrontend::initialize() {
         svc_.ctx.deviceWrapper->queueFamilyIndices().graphicsFamily.value(),
         resources_.renderPasses.postProcess,
         static_cast<uint32_t>(svc_.swapChainManager.imageCount()),
-        svc_.nativeWindow, svc_.config.modelPath, svc_.config.importScale);
+        svc_.nativeWindow, svc_.config.modelPath, svc_.config.importScale, configuredEditorLayout(svc_.config));
     if (!svc_.config.a2uiReplayPath.empty())
       subs_.guiManager->openA2uiReplay(svc_.config.a2uiReplayPath);
     VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
@@ -2746,6 +2756,8 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
 
   if (result == VK_ERROR_OUT_OF_DATE_KHR) {
     gfxJournal_.acquireFailed(static_cast<int32_t>(result));
+    if (subs_.guiManager)
+      subs_.guiManager->endFrame();
     phaseStart = TelemetryClock::now();
     handleResize();
     if (telemetry) {
@@ -2759,7 +2771,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     return false;
   } else if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
     gfxJournal_.acquireFailed(static_cast<int32_t>(result));
-    throw std::runtime_error("failed to acquire swap chain image!");
+    gpu::requireVkSuccess(result, "Could not acquire the swapchain image");
   }
   if (telemetry) {
     telemetry->setImageIndex(imageIndex);
@@ -2770,10 +2782,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
       imageFence != VK_NULL_HANDLE) {
     const VkResult waitResult = vkWaitForFences(
         svc_.ctx.deviceWrapper->device(), 1, &imageFence, VK_TRUE, UINT64_MAX);
-    if (waitResult != VK_SUCCESS) {
-      throw std::runtime_error("Failed to wait for the swap chain image fence: " +
-                               std::to_string(waitResult));
-    }
+    gpu::requireVkSuccess(waitResult, "Could not wait for the swapchain image fence");
   }
   if (subs_.ddgiManager)
     subs_.ddgiManager->retireImage(imageIndex);
@@ -3220,10 +3229,8 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
 
   phaseStart = TelemetryClock::now();
   const VkFence submittedFrameFence = resetRetiredFrameFence();
-  if (vkQueueSubmit2(svc_.ctx.deviceWrapper->graphicsQueue(), 1, &submitInfo,
-                    submittedFrameFence) != VK_SUCCESS) {
-    throw std::runtime_error("failed to submit draw command buffer!");
-  }
+  gpu::requireVkSuccess(vkQueueSubmit2(svc_.ctx.deviceWrapper->graphicsQueue(), 1, &submitInfo,
+                                      submittedFrameFence), "Could not submit the renderer frame");
   commitVideoReviewUpload();
   commitLiveCameraUploads();
   commitReviewSceneObjectUploads();
@@ -3377,7 +3384,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
                             static_cast<int32_t>(result), imageIndex,
                             frame_.currentFrame, captureTelemetry());
     if (result != VK_SUCCESS && result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_SUBOPTIMAL_KHR)
-      throw std::runtime_error("failed to present swap chain image!");
+      gpu::requireVkSuccess(result, "Could not present the swapchain image");
   }
   if (!offscreen && (result != VK_SUCCESS || framebufferResized)) {
     framebufferResized = false;
@@ -5311,8 +5318,8 @@ void RendererFrontend::handleResize(std::optional<VkFormat> requestedFormat) {
 
 void RendererFrontend::recreateSwapchain(std::optional<VkFormat> requestedFormat,
                                          bool rebuildSceneResources) {
-  if (vkDeviceWaitIdle(svc_.ctx.deviceWrapper->device()) != VK_SUCCESS)
-    throw std::runtime_error("Failed to retire frames before recreating the swapchain");
+  gpu::requireVkSuccess(vkDeviceWaitIdle(svc_.ctx.deviceWrapper->device()),
+                        "Could not retire frames before recreating the swapchain");
   if (subs_.rendererTelemetry)
     subs_.rendererTelemetry->noteDeviceWaitIdle();
 
@@ -5500,6 +5507,9 @@ void RendererFrontend::processInput(float deltaTime, bool useViewportInput) {
     svc_.inputManager.endFrame();
     return;
   }
+  // Consume the GLFW event batch before reading capture flags. A pointer and
+  // button event from the same poll must belong to the panel under that click.
+  if (subs_.guiManager) subs_.guiManager->startFrame();
   if (componentAlignmentPicking() && subs_.guiManager && !subs_.guiManager->componentAlignmentVisible())
     stopComponentAlignmentPick(true);
   const bool hasSelectedEditableLight =
@@ -8638,7 +8648,7 @@ void RendererFrontend::drawModelLoadProgressFrame() {
   if (acquire == VK_TIMEOUT || acquire == VK_NOT_READY || acquire == VK_ERROR_OUT_OF_DATE_KHR)
     return;
   if (acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR)
-    throw std::runtime_error("Failed to acquire loading view");
+    gpu::requireVkSuccess(acquire, "Could not acquire the loading view");
   if (subs_.ddgiManager) subs_.ddgiManager->retireImage(imageIndex);
   const auto command = svc_.commandBufferManager.buffer(imageIndex);
   if (vkResetCommandBuffer(command, 0) != VK_SUCCESS)
@@ -8681,13 +8691,13 @@ void RendererFrontend::drawModelLoadProgressFrame() {
   submit.signalSemaphoreInfoCount = 1;
   submit.pSignalSemaphoreInfos = &signal;
   const VkFence fence = resetRetiredFrameFence();
-  if (vkQueueSubmit2(svc_.ctx.deviceWrapper->graphicsQueue(), 1, &submit, fence) != VK_SUCCESS)
-    throw std::runtime_error("Failed to submit loading view");
+  gpu::requireVkSuccess(vkQueueSubmit2(svc_.ctx.deviceWrapper->graphicsQueue(), 1, &submit, fence),
+                       "Could not submit the loading view");
   frame_.imagesInFlight[imageIndex] = fence;
   const auto present = svc_.swapChainManager.present(svc_.ctx.deviceWrapper->presentQueue(),
       imageIndex);
   if (present != VK_SUCCESS && present != VK_SUBOPTIMAL_KHR && present != VK_ERROR_OUT_OF_DATE_KHR)
-    throw std::runtime_error("Failed to present loading view");
+    gpu::requireVkSuccess(present, "Could not present the loading view");
   // Keep loading-view submissions out of scene temporal/history counters.
   frame_.currentFrame = (frame_.currentFrame + 1) % svc_.config.maxFramesInFlight;
   ++modelLoad_->progressFrames;
@@ -8696,7 +8706,12 @@ void RendererFrontend::drawModelLoadProgressFrame() {
 
 void RendererFrontend::shutdown() {
   finishReviewRecovery(false);
-  stopIfcFederation();
+  if (svc_.ctx.deviceWrapper) {
+    // A failed submit can leave a reset frame fence without a signaler.
+    // Retire actual queue work before destroying the IFC preview.
+    vkDeviceWaitIdle(svc_.ctx.deviceWrapper->device());
+  }
+  stopIfcFederation(true);
   stopBimRevisionComparison();
   stopBimIdsValidation();
   preparedNativePath_ = {};
@@ -9122,7 +9137,7 @@ void RendererFrontend::recreateMsaaResources(
         svc_.ctx.deviceWrapper->queueFamilyIndices().graphicsFamily.value(),
         resources_.renderPasses.postProcess,
         static_cast<uint32_t>(svc_.swapChainManager.imageCount()),
-        svc_.nativeWindow, svc_.config.modelPath, svc_.config.importScale);
+        svc_.nativeWindow, svc_.config.modelPath, svc_.config.importScale, configuredEditorLayout(svc_.config));
     subs_.guiManager->setWireframeCapabilities(
         svc_.ctx.wireframeSupported, svc_.ctx.wireframeRasterModeSupported,
         svc_.ctx.wireframeWideLinesSupported,
@@ -11742,7 +11757,7 @@ void RendererFrontend::presentSceneControls() {
   }
   syncGuiRenderEngineOptions();
 
-  subs_.guiManager->startFrame();
+  if (!subs_.guiManager->frameOpen()) subs_.guiManager->startFrame();
   const GuiFrameExceptionGuard guiFrameExceptionGuard(*subs_.guiManager);
   const std::vector<container::gpu::PointLightData> emptyPointLights;
   const auto &pointLights = subs_.lightingManager

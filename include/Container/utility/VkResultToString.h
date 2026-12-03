@@ -2,7 +2,9 @@
 
 #include "Container/common/CommonVulkan.h"
 
+#include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace container::gpu {
 
@@ -72,6 +74,20 @@ inline const char* vkResultToString(VkResult result) {
     default:
       return "VK_RESULT_UNKNOWN";
   }
+}
+
+class VulkanDeviceLostError : public std::runtime_error {
+ public:
+  explicit VulkanDeviceLostError(std::string_view operation)
+      : std::runtime_error(std::string(operation) + " (VK_ERROR_DEVICE_LOST). "
+            "The GPU device is unavailable. Restart VulkanSceneRenderer to continue.") {}
+};
+
+inline void requireVkSuccess(VkResult result, std::string_view operation) {
+  if (result == VK_SUCCESS) return;
+  if (result == VK_ERROR_DEVICE_LOST) throw VulkanDeviceLostError(operation);
+  throw std::runtime_error(std::string(operation) + " (" + vkResultToString(result) +
+                           ", " + std::to_string(static_cast<int>(result)) + ").");
 }
 
 }  // namespace container::gpu

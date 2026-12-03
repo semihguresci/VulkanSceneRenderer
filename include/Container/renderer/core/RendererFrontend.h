@@ -1605,7 +1605,7 @@ private:
   [[nodiscard]] robotics::CameraPlacementCandidate viewportCameraPlacement(VkExtent2D extent,
       double metresPerRendererUnit) const;
   [[nodiscard]] std::filesystem::path photoRegistrationModelPath() const;
-  void stopIfcFederation();
+  void stopIfcFederation(bool duringShutdown = false);
   void retireIfcSiteMapPreview();
   void refreshIfcSiteMapDrapeViews();
   void locateIfcSiteMapFromViewport(glm::dvec3 project, uint32_t objectIndex);

@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 from tempfile import mkdtemp
 
 from PIL import Image
@@ -54,11 +55,23 @@ IMAGE_OBSERVATION = r"""
 """
 
 
-def build_probe(build, work):
+def build_probe(build, work, *, keyboard_probe=None, gui_probe=None, extra_sources=()):
     ninja = release_ninja(build)
+    cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
+    imgui_config = re.search(r"^imgui_DIR:[^=]+=(.+)$", cache, re.M)
+    assert imgui_config, "The release CMake cache does not identify the linked ImGui package"
+    imgui_include = Path(imgui_config[1]).resolve(strict=True).parents[1] / "include"
+
+    def docking_headers(code):
+        for header in ("imgui.h", "imgui_internal.h", "imgui_stdlib.h", "imgui_impl_glfw.h", "imgui_impl_vulkan.h"):
+            code = code.replace(f"#include <{header}>", f'#include "{(imgui_include / header).as_posix()}"')
+        return code
+
+    common = work / "video_review_common_observation.h"
+    common.write_text(docking_headers(OBSERVATION_HEADER.read_text(encoding="utf-8")), encoding="utf-8")
     observation = work / "video_review_observation.h"
     observation.write_text(OBSERVATION, encoding="utf-8")
-    references = f'#include "{OBSERVATION_HEADER.as_posix()}"\n#include "{observation.as_posix()}"'
+    references = f'#include "{common.as_posix()}"\n#include "{observation.as_posix()}"'
     probe_header = work / "video_review_keyboard.h"
     probe = replace_once(PROBE_HEADER.read_text(encoding="utf-8"),
                          '#include "windows_keyboard_review_observation.h"', references)
@@ -68,7 +81,7 @@ def build_probe(build, work):
                          '      if (video_review_test::imageFrame == context->FrameCount)\n'
                          '        result["videoQuad"] = video_review_test::quad;\n'
                          '      result["frame"] = context->FrameCount;')
-    probe_header.write_text(probe, encoding="utf-8")
+    probe_header.write_text(docking_headers(keyboard_probe(probe) if keyboard_probe else probe), encoding="utf-8")
 
     app_path = REPO / "src/app/Application.cpp"
     app = replace_once(app_path.read_text(encoding="utf-8"), "#include <dwmapi.h>",
@@ -95,6 +108,8 @@ def build_probe(build, work):
         ("ImGui::MenuItem(kVideoReviewWindow, nullptr, videoPlayer_.visible())", PANEL),
     ):
         gui = replace_once(gui, expression, f'keyboard_review_test::ObserveNativeWidget("{label}", {expression})')
+    if gui_probe:
+        gui = gui_probe(gui)
 
     player_path = REPO / "src/utility/VideoPlayerControls.cpp"
     player = replace_once(player_path.read_text(encoding="utf-8"), "#include <imgui_stdlib.h>",
@@ -120,8 +135,10 @@ def build_probe(build, work):
         (app_path, app, "src/CMakeFiles/VulkanSceneRenderer_Core.dir/app/Application.cpp.obj"),
         (gui_path, gui, "src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/GuiManager.cpp.obj"),
         (player_path, player, "src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/VideoPlayerControls.cpp.obj"),
+        *extra_sources,
     )
-    return link_probe(ninja, build, work, [compile_copy(ninja, build, work, *source) for source in sources])
+    return link_probe(ninja, build, work, [compile_copy(ninja, build, work, path, docking_headers(code), target)
+                                         for path, code, target in sources])
 
 
 def click(editor, label):
@@ -276,6 +293,7 @@ def main():
         env["PATH"] = str(args.ffmpeg_bin.resolve(strict=True)) + os.pathsep + env["PATH"]
     options = ["--hidden", "--validation", "--width", "1440", "--height", "1000", "--msaa", "1",
                "--no-taa", "--no-bloom", "--no-ddgi", "--render-technique", "deferred-raster",
+               "--editor-layout", str(work / "editor-layout.ini"),
                "--model", str(REPO / "models/validation/cornell_box_local_light.gltf")]
     editor = CaptureEditor(probe, work / "editor", env, options)
     try:

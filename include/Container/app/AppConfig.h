@@ -103,6 +103,7 @@ struct AppConfig {
   bool ddgiFitScene{false};
   container::renderer::DdgiVolumeFitOptions ddgiFit{};
   bool enableGui{true};
+  std::filesystem::path editorLayoutPath;
   bool gpuHierarchyTransforms{false};
   uint32_t pathSamplesPerFrame{1},pathSampleLimit{65536},pathMaxBounces{8},pathSeed{1};
   std::vector<uint32_t> pathSampleSeries{};

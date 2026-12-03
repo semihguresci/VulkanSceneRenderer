@@ -507,6 +507,7 @@ void printCommandLineHelp() {
                                Resolve a session time and optionally decode one indexed frame
   --a2ui-capabilities           Print the supported A2UI renderer catalogs as JSON
   --a2ui-replay FILE            Open a local A2UI 1.0 JSONL replay in Assistant Surfaces
+  --editor-layout FILE          Load and save the editor workspace layout in an INI file
   --sensor-gltf-labels FILE     Use this required label sidecar for a glTF or GLB sensor capture
   --sensor-gltf-object-pose FILE  Apply fixed REP-103 world pose offsets to a glTF sensor scene
   --sensor-normals              Add REP-103 world shading normals to glTF sensor frames
@@ -1118,6 +1119,12 @@ void applyCommandLine(container::app::AppConfig& config, int argc,
       if (path.empty())
         throw std::invalid_argument("--a2ui-replay requires a local JSONL file");
       config.a2uiReplayPath = container::util::pathFromUtf8(path);
+      continue;
+    }
+    if (arg == "--editor-layout") {
+      config.editorLayoutPath = container::util::pathFromUtf8(requireValue(argc, argv, i, arg));
+      if (config.editorLayoutPath.empty())
+        throw std::invalid_argument("--editor-layout requires an INI file path.");
       continue;
     }
     if (arg == "--sensor-camera") {
@@ -2068,6 +2075,8 @@ static int runApplication(int argc, char** argv) {
       throw std::invalid_argument("Use --inspect-camera-session to inspect camera sessions without the editor UI.");
     if (!config.a2uiReplayPath.empty() && !config.enableGui)
       throw std::invalid_argument("--a2ui-replay requires the editor UI");
+    if (!config.editorLayoutPath.empty() && !config.enableGui)
+      throw std::invalid_argument("--editor-layout requires the editor UI.");
     if (!skyPresetOutput.empty()) {
       if (!displayGradeOutput.empty())
         throw std::invalid_argument("Select one preset output per invocation");

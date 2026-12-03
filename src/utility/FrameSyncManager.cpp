@@ -1,7 +1,7 @@
 #include <limits>
-#include <stdexcept>
 
 #include "Container/utility/FrameSyncManager.h"
+#include "Container/utility/VkResultToString.h"
 
 namespace container::gpu {
 
@@ -22,22 +22,21 @@ void FrameSyncManager::initialize() {
     VkSemaphoreCreateInfo semaphoreInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     imageAvailableSemaphores_.resize(framesInFlight_);
     for (auto& semaphore : imageAvailableSemaphores_) {
-      if (createOwnedSemaphore(device_, &semaphoreInfo, nullptr, &semaphore) != VK_SUCCESS)
-        throw std::runtime_error("Failed to create imageAvailable semaphore!");
+      requireVkSuccess(createOwnedSemaphore(device_, &semaphoreInfo, nullptr, &semaphore),
+                       "Could not create the image-available semaphore");
     }
   }
 
   inFlightFences_.resize(framesInFlight_);
-  for (size_t i = 0; i < framesInFlight_; ++i) {
-    VkResult res =
-        createOwnedFence(device_, &fenceInfo, nullptr, &inFlightFences_[i]);
-    if (res != VK_SUCCESS) {
-      throw std::runtime_error("Failed to create inFlight fence!");
-    }
+  for (auto& fence : inFlightFences_) {
+    requireVkSuccess(createOwnedFence(device_, &fenceInfo, nullptr, &fence),
+                     "Could not create the frame fence");
   }
 }
 
 void FrameSyncManager::cleanup() {
+  // The host retires GPU work before teardown. Fence waits here could throw
+  // from the destructor after device loss.
   for (VkSemaphore sem : imageAvailableSemaphores_) {
     if (sem != VK_NULL_HANDLE) {
       destroyOwnedSemaphore(device_, sem, nullptr);
@@ -62,35 +61,26 @@ VkFence FrameSyncManager::fence(size_t frameIndex) const {
 }
 
 void FrameSyncManager::waitForFrame(size_t frameIndex) const {
-  VkFence f = inFlightFences_.at(frameIndex);
-
-  VkResult res = vkWaitForFences(device_, 1, &f, VK_TRUE,
-                                 std::numeric_limits<uint64_t>::max());
-
-  if (res != VK_SUCCESS) {
-    throw std::runtime_error("Failed to wait for fence!");
-  }
+  const VkFence fence = inFlightFences_.at(frameIndex);
+  requireVkSuccess(vkWaitForFences(device_, 1, &fence, VK_TRUE,
+                                  std::numeric_limits<uint64_t>::max()),
+                   "Could not wait for the frame fence");
 }
 
 void FrameSyncManager::waitForAllFrames() const {
   if (inFlightFences_.empty()) return;
 
-  VkResult res = vkWaitForFences(
+  const VkResult result = vkWaitForFences(
       device_, static_cast<uint32_t>(inFlightFences_.size()),
       inFlightFences_.data(), VK_TRUE,
       std::numeric_limits<uint64_t>::max());
-
-  if (res != VK_SUCCESS) {
-    throw std::runtime_error("Failed to wait for all in-flight fences!");
-  }
+  requireVkSuccess(result, "Could not wait for all in-flight frames");
 }
 
 void FrameSyncManager::resetFence(size_t frameIndex) const {
-  VkFence f = inFlightFences_.at(frameIndex);
-  VkResult res = vkResetFences(device_, 1, &f);
-  if (res != VK_SUCCESS) {
-    throw std::runtime_error("Failed to reset fence!");
-  }
+  const VkFence fence = inFlightFences_.at(frameIndex);
+  requireVkSuccess(vkResetFences(device_, 1, &fence),
+                   "Could not reset the frame fence");
 }
 
 }  // namespace container::gpu

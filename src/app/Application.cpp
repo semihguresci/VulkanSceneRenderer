@@ -14,6 +14,7 @@
 #include "Container/utility/PipelineManager.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/SwapChainManager.h"
+#include "Container/utility/VkResultToString.h"
 #include "Container/utility/VulkanPipelineCacheCompatibility.h"
 #include "Container/utility/WindowManager.h"
 
@@ -402,7 +403,9 @@ void Application::mainLoop() {
     renderer_->drawFrame(framebufferResized_);
     if (renderer_->gfxCaptureComplete()) break;
   }
-  vkDeviceWaitIdle(vulkanContext_->result().deviceWrapper->device());
+  container::gpu::requireVkSuccess(
+      vkDeviceWaitIdle(vulkanContext_->result().deviceWrapper->device()),
+      "Could not retire the last editor frames");
 
   if (!config_.sceneExportPath.empty())
     renderer_->saveSceneModel(std::filesystem::u8path(config_.sceneExportPath), config_.sceneExportKeepLinks);
