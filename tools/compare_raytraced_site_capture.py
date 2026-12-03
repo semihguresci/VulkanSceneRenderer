@@ -17,6 +17,10 @@ import numpy as np
 
 VKGS_RELEASE = '2026.2.12'
 VKGS_WINDOWS_EXE_SHA256 = '2a918e90fde1fade3d968e2ea8847f35316a7f551353c62e8097eb4930f8abee'
+# The pinned Graphdeco PLY loader changes RDF to RUB. Undo that change for project-world PLYs.
+PROJECT_PLY_ROTATION = [180., 0., 0.]
+VKGS_VISUALIZE_SPLAT_ID = 15
+MIN_CAPTURE_COVERAGE = .01
 RGBA32_HEADER = struct.Struct('<4I')
 LUMINANCE = np.array([.2126, .7152, .0722], dtype=np.float32)
 
@@ -70,7 +74,9 @@ def vendor_project(path, presets, light, hdr, scan, meshes, baked, roughness, fr
             'rotation': [0., 0., 0.],
         }},
         'splatSets': [{'id': 0, 'path': portable_path(scan, path), 'storage': 0}],
-        'splats': [{'splatSetId': 0, 'name': 'Registered site capture', 'show': True, 'material': material}],
+        'splats': [{'splatSetId': 0, 'name': 'Registered site capture', 'show': True,
+                    'position': [0., 0., 0.], 'rotation': PROJECT_PLY_ROTATION, 'scale': [1., 1., 1.],
+                    'material': material}],
         'meshAssets': [{'id': index, 'path': portable_path(mesh, path)} for index, mesh in enumerate(meshes)],
         'meshInstances': [{'meshAssetId': index, 'name': mesh.stem, 'show': True}
                           for index, mesh in enumerate(meshes)],
@@ -87,12 +93,13 @@ def vendor_project(path, presets, light, hdr, scan, meshes, baked, roughness, fr
     }
 
 
-def sequence_config(pose_count, frames):
+def sequence_config(pose_count, frames, repeat_first=True):
     def timing(count, average):
         return [f'--sequenceframes {count}', f'--sequenceaverages {average}', '--sequenceresetframes 0', '']
 
     lines = ['SEQUENCE "Load"', *timing(12, 8)]
-    for index, preset in enumerate([*range(pose_count), 0]):
+    presets = [*range(pose_count), 0] if repeat_first else range(pose_count)
+    for index, preset in enumerate(presets):
         lines += [f'SEQUENCE "Pose {index}"', f'--activateCameraPreset {preset}', *timing(frames, frames // 2),
                   f'SEQUENCE "Export {index}"', '--saveImageBuffer 0', f'--saveImage "pose-{index}.raw"',
                   *timing(1, 1)]
@@ -154,7 +161,7 @@ def preview_srgb(path, rgb, exposure):
     Image.fromarray(np.rint(srgb * 255.).astype(np.uint8)).save(path)
 
 
-def vendor_timing(log):
+def vendor_timing(log, visualization):
     source = log.read_text(encoding='utf-8', errors='replace')
     if not re.search(r'^\s*PIPELINE = 2\s*$', source, re.M) or 'vkCreateRayTracingPipelinesKHR' not in source:
         raise RuntimeError(f'The candidate did not prove that the RTX pipeline was active. See {log}')
@@ -162,6 +169,8 @@ def vendor_timing(log):
         raise RuntimeError(f'The candidate did not prove that scan particles entered the RTX pipeline. See {log}')
     if 'RTX_HAS_MESHES = 1' not in source:
         raise RuntimeError(f'The candidate did not prove that the design mesh entered the RTX pipeline. See {log}')
+    if not re.search(rf'^\s*VISUALIZE = {visualization}\s*$', source, re.M):
+        raise RuntimeError(f'The candidate did not prove that the requested visualization was active. See {log}')
     timers = []
     for label, block in re.findall(r'^ParameterSequence \d+ "([^"]+)" = \{(.*?)^\}', source, re.M | re.S):
         for stage, mean, minimum, maximum in re.findall(
@@ -215,6 +224,45 @@ def measure_run(directory, poses, size, exposure, previews, radii):
                     'linearP95AbsoluteError': float(np.quantile(delta, .95))}
 
 
+def write_replay(directory, project, size, pose_count, frames, repeat_first=True):
+    directory.mkdir()
+    project_path = directory / 'capture.vkgs'
+    write_json(project_path, project)
+    (directory / 'replay.cfg').write_text(sequence_config(pose_count, frames, repeat_first), encoding='ascii')
+    # Use an absolute project filename so the vendor can resolve its relative assets.
+    return ['--size', *map(str, size), '--headless', '1', '--benchmark', '1', '--sequencefile', 'replay.cfg',
+            str(project_path)]
+
+
+def run_vendor(exe, arguments, directory, timeout, visualization=0):
+    log = directory / 'vkgs.log'
+    start = time.perf_counter()
+    with log.open('wb') as stream:
+        subprocess.run([str(exe), *arguments], cwd=directory, stdout=stream, stderr=subprocess.STDOUT,
+                       timeout=timeout, check=True)
+    return {'elapsedSeconds': time.perf_counter() - start, **vendor_timing(log, visualization)}
+
+
+def measure_coverage(directory, size, frames, radii):
+    coverage = []
+    for index, frame in enumerate(frames):
+        raw = directory / f'pose-{index}_main.raw'
+        rgb = read_vendor_rgb(raw, size)
+        # Vendor mode 15 shades only valid Gaussian IDs. Mesh and background pixels return black.
+        hits = (rgb > .05).any(axis=2)
+        witnesses = {}
+        for name, witness in frame.get('witnesses', {}).items():
+            x, y = witness['pixel']
+            radius = radii[tuple(witness['position'])]
+            patch = hits[max(y-radius, 0):y+radius+1, max(x-radius, 0):x+radius+1]
+            witnesses[name] = float(patch.mean())
+        png = directory / f'pose-{index}.png'
+        preview_srgb(png, rgb, 1.)
+        coverage.append({'pose': frame['pose']['name'], 'raw': raw.name, 'png': png.name,
+                         'visiblePixelFraction': float(hits.mean()), 'witnessPixelFractions': witnesses})
+    return coverage
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('recipe', type=Path, help='Native relighting replay recipe')
@@ -263,6 +311,7 @@ def main():
     work.mkdir(parents=True, exist_ok=False)
     report = {'complete': False, 'vendorRelease': VKGS_RELEASE, 'executableSha256': VKGS_WINDOWS_EXE_SHA256, 'size': size,
               'scheduledFramesPerPose': args.frames, 'rtxBounces': args.bounces, 'proxyRoughness': args.roughness,
+              'plyInstanceRotationDegrees': PROJECT_PLY_ROTATION,
               'deviceTimingScope': 'vendor per-frame GPU timing windows and reported category allocations',
               'previewTransfer': 'recipe exposure multiplier, clip, then sRGB',
               'environmentSha256': hdr_digest, 'meshSha256': [sha256(mesh) for mesh in meshes],
@@ -276,27 +325,31 @@ def main():
         frames = next(frames for label, frames in previews.items() if label.startswith('relightable@'))
         light = frames[0]['lighting']
         presets = [measured_camera(frame, recipe['camera']) for frame in frames]
+        if index == 0:
+            directory = work / 'coverage'
+            project = vendor_project(directory / 'capture.vkgs', presets, light, hdr, variants['proxy'], meshes,
+                                     False, args.roughness, 8, args.bounces)
+            project['renderer'].update(visualize=VKGS_VISUALIZE_SPLAT_ID, rtxMaxBounces=0, temporalSampling=False)
+            arguments = write_replay(directory, project, size, len(presets), 8, repeat_first=False)
+            report['coverage'] = coverage = {'directory': directory.name, 'minimumVisiblePixelFraction': MIN_CAPTURE_COVERAGE,
+                                             'arguments': arguments}
+            if not args.prepare_only:
+                run_vendor(exe, arguments, directory, args.timeout_seconds, VKGS_VISUALIZE_SPLAT_ID)
+                coverage['frames'] = measure_coverage(directory, size, frames, radii)
+                coverage['passed'] = all(frame['visiblePixelFraction'] >= MIN_CAPTURE_COVERAGE
+                                         for frame in coverage['frames'])
+                write_json(work / 'receipt.json', report)
+                if not coverage['passed']:
+                    raise RuntimeError(f'The candidate missed the Gaussian coverage threshold. See {work / "receipt.json"}')
         for variant, scan in variants.items():
             directory = work / f'{index:02d}-{variant}'
-            directory.mkdir()
-            project = directory / 'capture.vkgs'
-            write_json(project, vendor_project(project, presets, light, hdr, scan, meshes, variant == 'baked',
-                                               args.roughness, args.frames, args.bounces))
-            (directory / 'replay.cfg').write_text(sequence_config(len(recipe['camera']['poses']), args.frames),
-                                                  encoding='ascii')
-            # Use an absolute project filename so the vendor can resolve its relative assets.
-            arguments = ['--size', *map(str, size), '--headless', '1', '--benchmark', '1',
-                         '--sequencefile', 'replay.cfg', str(project)]
+            project = vendor_project(directory / 'capture.vkgs', presets, light, hdr, scan, meshes, variant == 'baked',
+                                     args.roughness, args.frames, args.bounces)
+            arguments = write_replay(directory, project, size, len(presets), args.frames)
             row = {'variant': variant, 'light': condition['name'], 'directory': directory.name,
                    'lighting': light, 'clipMetres': presets[0]['clip'], 'arguments': arguments}
             if not args.prepare_only:
-                log = directory / 'vkgs.log'
-                start = time.perf_counter()
-                with log.open('wb') as stream:
-                    subprocess.run([str(exe), *arguments], cwd=directory, stdout=stream, stderr=subprocess.STDOUT,
-                                   timeout=args.timeout_seconds, check=True)
-                row['elapsedSeconds'] = time.perf_counter() - start
-                row.update(vendor_timing(log))
+                row.update(run_vendor(exe, arguments, directory, args.timeout_seconds))
                 row['frames'], row['returnToFirstPose'] = measure_run(directory, recipe['camera']['poses'], size,
                                                                      condition['exposure'], previews, radii)
             report['runs'].append(row)

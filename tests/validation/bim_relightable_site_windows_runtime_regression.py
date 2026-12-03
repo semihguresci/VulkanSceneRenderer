@@ -351,7 +351,8 @@ def sample_run(probe, work, case, light, mode, revision, hdr, sun, raster, expor
                                       'poseReadySeconds': ready_seconds,
                                       'pickedProposal': pick, 'witnesses': sample_witnesses(image, case, pose, state, size)})
         assert gpu_times, f'No valid GPU graphics timings in {work}'
-        receipt['frameGpuGraphics'] = {'samples': len(gpu_times), **{
+        receipt['frameGpuGraphics'] = {'samples': len(gpu_times),
+                                      'scope': 'Retired frames sampled during the editor replay, including settling and idle frames.', **{
             f'p{p}Ms': float(np.percentile(list(gpu_times.values()), p)) for p in (50, 95, 99)}}
         receipt['deviceLocalBytesSampledMax'] = max(frame['deviceLocalBytes'] for frame in receipt['frames'])
         assert receipt['deviceLocalBytesSampledMax'] > 0

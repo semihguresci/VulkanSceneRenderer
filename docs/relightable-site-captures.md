@@ -120,12 +120,15 @@ proposal and renders without the Gaussian transparency pool.
 
 The receipt includes raw linear EXRs, display PNGs, camera projections, actual
 lighting, contact-shadow witnesses, and frame-time percentiles and sampled
-device-local allocations. The replay verifies that an export has the preview's
-camera projection and illumination. Compare the indoor source photographs with
-the baked capture under its original colors. Those photographs depict the
-acquisition lighting, and the source comparison uses an approximate camera
-roll. The synthetic time-of-day renders use the paired PBR reference to
-compare relighting. [External comparison and runtime requirements](raytraced-gaussian-comparison.md)
+device-local allocations. The frame-time samples include editor settling and
+idle frames, including frames after the reference path reaches its sample
+limit. Pose readiness records wall time from the pose request until the
+renderer responds with the requested accumulation. The replay verifies that
+an export has the preview's camera projection and illumination. Compare the
+indoor source photographs with the baked capture under its original colors.
+Those photographs depict the acquisition lighting. The source comparison uses
+an approximate camera roll. The synthetic time-of-day renders use the paired
+PBR reference to compare relighting. [External comparison and runtime requirements](raytraced-gaussian-comparison.md)
 
 ## Verify the contact shadows
 

@@ -30,8 +30,13 @@ comparison consumes local scan assets and their existing permissions.
 Run the native replay first. Use its case recipe and `receipt.json` as input.
 The recipe's `assets.proposalMesh`, `assets.vendorIntrinsicSplats`, and
 `assets.vendorBakedSplats` paths resolve relative to the recipe file. Keep
-the PLY and GLB in the same metric project frame. The tool verifies the recipe
-and shared Radiance HDR against the fingerprints in the native receipt.
+the Graphdeco PLY and GLB in the same metric project frame. The pinned sample's
+PLY importer converts RDF to RUB. The generated project applies the inverse
+180° X rotation to the Gaussian instance to restore the project's original
+coordinates. The tool verifies the recipe and shared Radiance HDR against the
+fingerprints in the native receipt. [Pinned PLY loader](https://github.com/nvpro-samples/vk_gaussian_splatting/blob/2026.2.12/src/ply_loader_async.cpp)
+Use the same centers, rotations, scales and opacity in the proxy and baked
+variants so the two renders differ in how they handle color and illumination.
 
 ```powershell
 python tools/compare_raytraced_site_capture.py fixtures/belval/case.json `
@@ -45,6 +50,11 @@ pre-tonemap RGB images, exposure-matched sRGB previews, and a receipt of inputs,
 Vulkan timer windows, and vendor-reported allocations. Each light condition
 renders the full camera path and returns to the first camera to measure
 repeatability. The memory fields record reported allocations by vendor category.
+Before collecting timing or image comparisons, the wrapper renders a primary-ray
+Gaussian ID pass using the proxy-color PLY, the same camera path and the same
+proposal. It requires Gaussian hits in at least 1% of each view and measures
+their coverage at the same witness pixels used in the native replay. Coverage
+images encode particle IDs and are saved alongside the previews.
 The comparison supports one fixed vertical field of view and perspective
 projection per case. Vendor previews apply exposure, clipping and sRGB
 encoding. The native viewport PNG follows the case tone map, which can be
