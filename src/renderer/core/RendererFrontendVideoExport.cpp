@@ -29,6 +29,7 @@ bool rationalInput(const char* label, video::TimeBase& value) {
 void pathInput(const char* label, std::string& path) {
   ImGui::SetNextItemWidth(-FLT_MIN);
   ImGui::InputTextWithHint("##path", label, &path);
+  if (!path.empty()) ImGui::SetItemTooltip("%s", path.c_str());
 }
 
 } // namespace
@@ -175,7 +176,8 @@ void RendererFrontend::drawVideoExport() {
       auto& capacity = state.draft.liveQueueFrames;
       const std::uint32_t one = 1;
       ImGui::InputScalar("Live queue frames (1–8)", ImGuiDataType_U32, &capacity, &one);
-      ImGui::InputScalar("Live frame limit (0 = until stopped)", ImGuiDataType_U64, &state.draft.liveMaxFrames);
+      ImGui::InputScalar("Live frame limit", ImGuiDataType_U64, &state.draft.liveMaxFrames);
+      ImGui::SetItemTooltip("Use zero to record until stopped.");
     }
     ImGui::Checkbox("Flip video vertically", &state.draft.flipVertical);
     ImGui::TextDisabled("%s", camera ? "Scene-linear RGB → display sRGB" : "Display sRGB input");
@@ -197,7 +199,7 @@ void RendererFrontend::drawVideoExport() {
     int policy = state.variable ? 1 : 0;
     if (ImGui::Combo("Frame timing", &policy, "Constant frame rate\0Variable source timing\0")) state.variable = policy == 1;
     rationalInput("Output seconds per tick", state.draft.encoder.timeBase);
-    if (state.variable) ImGui::InputScalar("Final frame duration (ticks)", ImGuiDataType_S64, &state.finalDuration);
+    if (state.variable) ImGui::InputScalar("Final duration (ticks)", ImGuiDataType_S64, &state.finalDuration);
     else rationalInput("Frames per second", state.frameRate);
     const bool codecAvailable = video::VideoEncoder::supportsEncoding(state.draft.encoder.encoding);
     if (available && !codecAvailable) ImGui::TextWrapped("This FFmpeg build lacks the selected encoder.");
