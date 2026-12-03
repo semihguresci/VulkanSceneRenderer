@@ -67,6 +67,7 @@
 #include "Container/geometry/GltfCameraAuthoring.h"
 #include "Container/utility/GltfMaterialEditRequest.h"
 #include "Container/utility/GltfMaterialBindingRequest.h"
+#include "Container/utility/ObjectTransform.h"
 #include "Container/utility/ResourceCatalogControls.h"
 #include "Container/utility/CameraProjectionTarget.h"
 #include "Container/utility/CameraViewPoseTarget.h"
@@ -280,6 +281,7 @@ public:
   void writeGltfSensorLabelTemplate(const std::filesystem::path& destination);
   void requestSensorCameraFrame(const container::robotics::SensorCameraFrame& frame);
   void finishSensorCameraCapture();
+  void restoreSensorCameraModel();
   void saveSceneModel(const std::filesystem::path& outputPath, bool keepLinks = false);
   bool selectMaterialVariant(std::optional<size_t> variant,bool recordHistory=true);
   void applyTemporalCapture(const container::temporal::CaptureSample &sample);
@@ -1158,16 +1160,21 @@ private:
     std::vector<std::optional<container::robotics::SensorCameraFrame>> inFlight;
     std::vector<container::robotics::BimSensorLabel> labels;
     std::vector<GltfSensorObjectLabel> gltfLabels;
+    std::vector<std::vector<container::gpu::ObjectTransformUpdate>> movingBimAuthored;
     container::robotics::BimSceneSource sceneSource;
     container::robotics::SensorLightingGains lighting;
     std::optional<SensorCameraBenchmark> benchmark;
     double metersPerRendererUnit{1.0};
     uint64_t bimRevision{};
+    uint64_t bimTransformRevision{};
+    bool movingBimChanged{};
     uint64_t gltfGraphIdentity{};
     uint64_t gltfGraphRevision{};
     uint64_t gltfObjectRevision{};
     size_t completed{};
   } sensorCameraCapture_{};
+  void bindSensorMovingBim(const BimManager& bim, const container::robotics::BimSensorLabelMap& labels);
+  void applySensorMovingBim(uint64_t tick);
   using CameraPlacementReadback =
       std::function<void(std::span<const SceneDataCapturePixel>, std::string_view error)>;
   struct CameraPlacementFrameStamp {

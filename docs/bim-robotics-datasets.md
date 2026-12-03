@@ -52,7 +52,10 @@ The recorder checks the exact simulation report bytes, the ordered BIM source
 content and the physical length scale. Keep the simulation report unchanged
 between camera capture and recording. Each tick describes the committed base
 pose in building-local REP-103 metres. LiDAR uses the simulator collision scene.
-The camera replays base poses against the imported BIM geometry.
+When the simulator records hinge motion, the camera also replays the
+[committed IFC door poses](sensor-camera-datasets.md#replay-a-hinged-ifc-door).
+The recorder checks the camera's ordered occurrence IDs and each captured
+frame's moving geometry against the same tick in the report.
 
 ## Record, verify and replay
 
@@ -80,6 +83,7 @@ the directory can be moved as a unit.
   `imu` and `lidar` entries contain samples from that tick or `null` when the
   corresponding schedule has no sample. `base` retains the simulator's full
   committed state, including its `base.position` and `base.yaw` fields.
+  Moving reports also retain the ordered `movingBim` pose array at every tick.
 - `frame-00000000.exr` and subsequent images retain the original scene-linear
   FLOAT RGB and axial depth in metres, plus exact UINT instance and semantic
   IDs. Captures with camera realism effects retain the optional FLOAT

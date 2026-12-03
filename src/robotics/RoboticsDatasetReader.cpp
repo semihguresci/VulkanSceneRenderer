@@ -1,6 +1,7 @@
 #include "Container/robotics/RoboticsDataset.h"
 
 #include "RoboticsDatasetValidation.h"
+#include "Container/robotics/BimMovingGeometry.h"
 #include "Container/utility/ContentFingerprint.h"
 
 #include <algorithm>
@@ -433,6 +434,31 @@ void validateExr(const fs::path& path, uint32_t width, uint32_t height, bool gro
   }
 }
 
+void validateRigidPose(const Json& pose, std::string_view name, double affineTolerance, double rotationTolerance) {
+  const std::string context(name);
+  require(pose.is_array() && pose.size() == 4, "invalid " + context);
+  for (size_t c = 0; c < 4; ++c) {
+    require(pose[c].is_array() && pose[c].size() == 4, "invalid " + context + " column");
+    for (size_t r = 0; r < 4; ++r) {
+      const auto value = number(pose[c][r], name);
+      if (r == 3)
+        require(std::abs(value - (c == 3 ? 1.0 : 0.0)) <= affineTolerance, context + " must be affine");
+    }
+  }
+  for (size_t a = 0; a < 3; ++a) {
+    for (size_t b = 0; b < 3; ++b) {
+      double dot = 0;
+      for (size_t r = 0; r < 3; ++r) dot += pose[a][r].get<double>() * pose[b][r].get<double>();
+      require(std::abs(dot - (a == b ? 1.0 : 0.0)) <= rotationTolerance, context + " must be rigid");
+    }
+  }
+  const auto component = [&](size_t c, size_t r) { return pose[c][r].get<double>(); };
+  const auto determinant = component(0, 0) * (component(1, 1) * component(2, 2) - component(2, 1) * component(1, 2)) -
+      component(1, 0) * (component(0, 1) * component(2, 2) - component(2, 1) * component(0, 2)) +
+      component(2, 0) * (component(0, 1) * component(1, 2) - component(1, 1) * component(0, 2));
+  require(std::abs(determinant - 1.0) <= rotationTolerance, context + " must be right-handed");
+}
+
 std::pair<uint32_t, uint32_t> cameraDimensions(const Json& frame) {
   const auto& intrinsics = field(frame, "intrinsics");
   const auto width = natural(field(intrinsics, "width"), "camera width", 8192);
@@ -444,28 +470,53 @@ std::pair<uint32_t, uint32_t> cameraDimensions(const Json& frame) {
   (void)number(field(intrinsics, "cy"), "cy");
   const auto near = number(field(intrinsics, "nearMeters"), "nearMeters");
   require(near > 0 && number(field(intrinsics, "farMeters"), "farMeters") > near, "invalid camera depth range");
-  const auto& pose = field(frame, "worldFromCamera");
-  require(pose.is_array() && pose.size() == 4, "invalid camera world pose");
-  for (size_t c = 0; c < 4; ++c) {
-    require(pose[c].is_array() && pose[c].size() == 4, "invalid camera world pose column");
-    for (size_t r = 0; r < 4; ++r) {
-      const auto value = number(pose[c][r], "worldFromCamera");
-      if (r == 3) require(value == (c == 3 ? 1.0 : 0.0), "camera world pose must be affine");
-    }
-  }
-  for (size_t a = 0; a < 3; ++a) {
-    for (size_t b = 0; b < 3; ++b) {
-      double dot = 0;
-      for (size_t r = 0; r < 3; ++r) dot += pose[a][r].get<double>() * pose[b][r].get<double>();
-      require(std::abs(dot - (a == b ? 1.0 : 0.0)) <= 1e-6, "camera world pose must be rigid");
-    }
-  }
-  const auto component = [&](size_t c, size_t r) { return pose[c][r].get<double>(); };
-  const auto determinant = component(0, 0) * (component(1, 1) * component(2, 2) - component(2, 1) * component(1, 2)) -
-      component(1, 0) * (component(0, 1) * component(2, 2) - component(2, 1) * component(0, 2)) +
-      component(2, 0) * (component(0, 1) * component(1, 2) - component(1, 1) * component(0, 2));
-  require(std::abs(determinant - 1.0) <= 1e-6, "camera world pose must be right-handed");
+  validateRigidPose(field(frame, "worldFromCamera"), "camera world pose", 0.0, 1e-6);
   return {static_cast<uint32_t>(width), static_cast<uint32_t>(height)};
+}
+
+size_t movingBimOccurrenceCount(const Json& camera, const Json& labels) {
+  const auto ids = camera.find("bimMovingEntityIds");
+  if (ids == camera.end()) return 0;
+  require(ids->is_array() && !ids->empty() && ids->size() <= kBimMovingGeometryMaxOccurrences,
+          "bimMovingEntityIds must announce 1..8 occurrences");
+  const auto& instances = field(labels, "instances");
+  std::set<std::string> unique;
+  for (const auto& value : *ids) {
+    auto id = string(value, "moving BIM occurrence ID");
+    require(id.size() <= 2048 && id.find('\0') == std::string::npos && unique.insert(id).second,
+            "moving BIM occurrence IDs must be valid and unique");
+    require(std::ranges::count_if(instances, [&](const Json& row) { return row.at("entityId") == id; }) == 1,
+            "moving BIM occurrence must match one labelled instance");
+  }
+  return ids->size();
+}
+
+const Json* validateBaseMovingBim(const Json& base, size_t occurrenceCount) {
+  const auto deltas = base.find("movingBim");
+  if (occurrenceCount == 0) {
+    require(deltas == base.end(), "unexpected base movingBim poses without a camera announcement");
+    return nullptr;
+  }
+  require(deltas != base.end() && deltas->is_array() && deltas->size() == occurrenceCount,
+          "base movingBim requires one ordered pose per occurrence at every committed tick");
+  for (const auto& delta : *deltas) {
+    validateRigidPose(delta, "base movingBim pose", 1e-8, 1e-8);
+    constexpr double tolerance = 1e-6;
+    require(std::abs(delta[2][0].get<double>()) <= tolerance && std::abs(delta[2][1].get<double>()) <= tolerance &&
+            std::abs(delta[2][2].get<double>() - 1.0) <= tolerance && std::abs(delta[3][2].get<double>()) <= tolerance,
+            "base movingBim pose contains unsupported articulation for a vertical hinged door");
+  }
+  return &*deltas;
+}
+
+void validateCameraMovingBim(const Json& frame, const Json* baseDeltas, uint64_t tick) {
+  const auto deltas = frame.find("bimMovingWorldDeltas");
+  if (!baseDeltas) {
+    require(deltas == frame.end(), "unexpected camera bimMovingWorldDeltas without a moving simulation");
+    return;
+  }
+  require(deltas != frame.end() && *deltas == *baseDeltas,
+          std::format("camera bimMovingWorldDeltas differ from committed movingBim poses at tick {}", tick));
 }
 
 bool readLine(std::ifstream& input, std::string& line) {
@@ -533,6 +584,7 @@ RoboticsDatasetSummary validateRoboticsDatasetFiles(const fs::path& directory, J
   verifyFingerprint(labelPath, field(manifest, "labelFingerprint"));
   auto labels = readJson(labelPath);
   validateLabels(labels, manifest);
+  const auto movingOccurrenceCount = movingBimOccurrenceCount(camera, labels);
 
   std::set<std::string> expected{"dataset.json", "labels.json"};
   for (uint64_t chunk = 0; chunk < chunks; ++chunk) {
@@ -553,8 +605,10 @@ RoboticsDatasetSummary validateRoboticsDatasetFiles(const fs::path& directory, J
       require(readLine(input, line) && !line.empty(), "missing tick row in " + name);
       const auto row = parse(line, name + " tick " + std::to_string(tick));
       timestamp(row, tick, static_cast<uint32_t>(frequency));
-      timestamp(field(row, "base"), tick, static_cast<uint32_t>(frequency));
-      validateBase(field(row, "base"));
+      const auto& base = field(row, "base");
+      timestamp(base, tick, static_cast<uint32_t>(frequency));
+      validateBase(base);
+      const auto* movingBaseDeltas = validateBaseMovingBim(base, movingOccurrenceCount);
       const auto& imu = field(row, "imu");
       const auto& lidar = field(row, "lidar");
       require((!imu.is_null()) == (imuSchedule && imuSchedule->due(tick)), "IMU sample schedule mismatch");
@@ -575,6 +629,7 @@ RoboticsDatasetSummary validateRoboticsDatasetFiles(const fs::path& directory, J
         const auto& frame = field(capture, "frame");
         schema(frame, "container.sensor-camera-frame");
         timestamp(frame, tick, static_cast<uint32_t>(frequency));
+        validateCameraMovingBim(frame, movingBaseDeltas, tick);
         require(natural(field(frame, "sampleIndex"), "sampleIndex") == seenCamera, "camera sample index mismatch");
         const auto imageName = string(field(capture, "image"), "image");
         require(imageName == std::format("frame-{:08}.exr", seenCamera), "camera image name or index mismatch");

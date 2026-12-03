@@ -33,11 +33,13 @@ struct EncodedSensorCameraFrame {
 // the nearest surface and labels at the same coordinate. With augmentation
 // enabled, GroundTruthZ and the labels describe the same ideal surface even
 // when observed Z is zero. Legacy captures use zero depth and labels for an
-// invalid observation.
+// invalid observation. Moving BIM records may include the committed REP-103
+// deltas for this tick, in the dataset's moving entity order.
 [[nodiscard]] EncodedSensorCameraFrame encodeSensorCameraFrame(
     std::span<const float> rgba, std::span<const SceneDataCapturePixel> surfaces,
     std::span<const robotics::BimSensorLabel> objectLabels,
-    const robotics::SensorCameraSettings& settings, const robotics::SensorCameraFrame& frame);
+    const robotics::SensorCameraSettings& settings, const robotics::SensorCameraFrame& frame,
+    std::span<const glm::dmat4> movingBimWorldDeltas = {});
 
 struct GltfSensorObjectLabel {
   uint32_t instanceId{};

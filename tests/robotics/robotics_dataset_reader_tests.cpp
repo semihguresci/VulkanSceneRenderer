@@ -204,6 +204,27 @@ protected:
     manifest_["chunks"][index] = fingerprint(path);
     saveManifest();
   }
+  void addMovingDoors() {
+    manifest_["sensors"]["camera"]["bimMovingEntityIds"] = Json::array({"door-a", "door-b"});
+    labels_["classes"][1]["ifcClass"] = "IFCDOOR";
+    auto& instances = labels_["instances"];
+    instances[0]["entityId"] = "door-a";
+    auto second = instances[0];
+    second["instanceId"] = 2;
+    second["entityId"] = "door-b";
+    instances.push_back(std::move(second));
+    for (auto& row : rows_) {
+      const auto tick = row.at("tick").get<double>();
+      const Json first = Json::array({Json::array({0, 1, 0, 0}), Json::array({-1, 0, 0, 0}),
+                                      Json::array({0, 0, 1, 0}), Json::array({tick, 0, 0, 1})});
+      const Json second = Json::array({Json::array({0, -1, 0, 0}), Json::array({1, 0, 0, 0}),
+                                       Json::array({0, 0, 1, 0}), Json::array({0, tick + 1, 0, 1})});
+      row["base"]["movingBim"] = Json::array({first, second});
+      if (!row["camera"].is_null())
+        row["camera"]["frame"]["bimMovingWorldDeltas"] = row["base"]["movingBim"];
+    }
+    save();
+  }
   std::pair<fs::path, fs::path> sourceCaptureAndReport() {
     const auto camera = root_ / "camera-source";
     fs::create_directory(camera);
@@ -220,13 +241,20 @@ protected:
         write(metadata, capture.at("frame").dump(2) + '\n');
       }
     }
-    const Json report{{"schema", "container.bim-robotics-simulation"}, {"version", 1},
-                      {"coordinateConvention", "ROS REP-103"}, {"sourceNamespace", "reader-fixture"},
-                      {"robotId", "base"}, {"ticksPerSecond", 60}, {"sceneSource", manifest_.at("sceneSource")},
-                      {"history", history}};
+    Json report{{"schema", "container.bim-robotics-simulation"}, {"version", 1},
+                {"coordinateConvention", "ROS REP-103"}, {"sourceNamespace", "reader-fixture"},
+                {"robotId", "base"}, {"ticksPerSecond", 60}, {"sceneSource", manifest_.at("sceneSource")},
+                {"history", std::move(history)}};
+    auto cameraManifest = manifest_.at("sensors").at("camera");
+    if (const auto ids = cameraManifest.find("bimMovingEntityIds"); ids != cameraManifest.end()) {
+      Json occurrences = Json::array();
+      for (const auto& id : *ids) occurrences.push_back({{"entityId", id}, {"kind", "hinged-door"}});
+      report["movingBim"] = {{"schema", "container.bim-moving-geometry"}, {"version", 1}, {"coordinateConvention", "ROS REP-103"},
+                             {"transformConvention", "worldFromAuthoredWorld-column-major"},
+                             {"occurrences", std::move(occurrences)}};
+    }
     const auto reportPath = root_ / "simulation-report.json";
     write(reportPath, report.dump(2) + '\n');
-    auto cameraManifest = manifest_.at("sensors").at("camera");
     cameraManifest["simulationReportSha256"] = fingerprint(reportPath).at("sha256");
     write(camera / "dataset.json", cameraManifest.dump(2) + '\n');
     return {camera, reportPath};
@@ -354,6 +382,60 @@ TEST_F(RoboticsDatasetReader, WriterRejectsChangedReportBeforePublishingCompleti
   const auto output = root_ / "rejected";
   EXPECT_THROW(writeRoboticsDataset(camera, report, output), std::runtime_error);
   EXPECT_FALSE(fs::exists(output / "dataset.json"));
+}
+
+TEST_F(RoboticsDatasetReader, WriterPreservesMovingDoorsAndRejectsAnUnalignedCameraManifest) {
+  addMovingDoors();
+  const auto [camera, report] = sourceCaptureAndReport();
+  const auto output = root_ / "moving";
+  ASSERT_NO_THROW(writeRoboticsDataset(camera, report, output));
+  size_t visits = 0;
+  const auto replay = readRoboticsDataset(output, [&](const Json& row) {
+    const auto& expected = rows_.at(visits++);
+    EXPECT_EQ(row["base"], expected["base"]);
+    EXPECT_EQ(row["camera"], expected["camera"]);
+  });
+  EXPECT_EQ(visits, rows_.size());
+  EXPECT_EQ(replay.manifest["sensors"]["camera"]["bimMovingEntityIds"], Json::array({"door-a", "door-b"}));
+
+  auto manifest = replay.manifest["sensors"]["camera"];
+  manifest["bimMovingEntityIds"] = Json::array({"door-b", "door-a"});
+  write(camera / "dataset.json", manifest.dump(2) + '\n');
+  const auto rejected = root_ / "wrong-order";
+  EXPECT_THROW(writeRoboticsDataset(camera, report, rejected), std::runtime_error);
+  EXPECT_FALSE(fs::exists(rejected / "dataset.json"));
+  manifest.erase("bimMovingEntityIds");
+  write(camera / "dataset.json", manifest.dump(2) + '\n');
+  EXPECT_THROW(writeRoboticsDataset(camera, report, root_ / "no-announcement"), std::runtime_error);
+  EXPECT_FALSE(fs::exists(root_ / "no-announcement" / "dataset.json"));
+}
+
+TEST_F(RoboticsDatasetReader, RejectsMovingDoorMismatchAtCapturedAndUncapturedTicks) {
+  addMovingDoors();
+  auto& capture = rows_[2]["camera"]["frame"];
+  const auto deltas = capture["bimMovingWorldDeltas"];
+  capture["bimMovingWorldDeltas"][0][3][0] = 9;
+  save();
+  expectInvalid("differ from committed movingBim poses at tick 2");
+  capture.erase("bimMovingWorldDeltas");
+  save();
+  expectInvalid("differ from committed movingBim poses at tick 2");
+  capture["bimMovingWorldDeltas"] = deltas;
+
+  auto& uncaptured = rows_[1]["base"];
+  const auto baseDeltas = uncaptured["movingBim"];
+  uncaptured.erase("movingBim");
+  save();
+  expectInvalid("one ordered pose per occurrence at every committed tick");
+  uncaptured["movingBim"] = baseDeltas;
+  uncaptured["movingBim"][0][0][1] = 2;
+  save();
+  expectInvalid("movingBim pose must be rigid");
+  uncaptured["movingBim"] = baseDeltas;
+
+  manifest_["sensors"]["camera"].erase("bimMovingEntityIds");
+  save();
+  expectInvalid("unexpected base movingBim");
 }
 
 TEST_F(RoboticsDatasetReader, CalibrationCanStartAfterTheRecordedHorizonWithNoSamples) {

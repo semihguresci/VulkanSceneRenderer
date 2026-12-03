@@ -1,4 +1,5 @@
 #include "Container/robotics/BimAssetCache.h"
+#include "Container/robotics/BimMovingGeometry.h"
 #include "Container/robotics/BimSceneSourceManifest.h"
 #include "Container/robotics/CollisionSensorCamera.h"
 #include "Container/robotics/DifferentialDriveSimulation.h"
@@ -20,6 +21,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <numbers>
@@ -69,6 +71,17 @@ struct ScenarioLidar {
   robotics::RaycastLidar sensor;
 };
 
+struct DoorKeyframe {
+  uint64_t tick{};
+  double yawRadians{};
+};
+
+struct DoorMotion {
+  std::string entityId;
+  glm::dvec3 hingeMeters{};
+  std::vector<DoorKeyframe> keyframes;
+};
+
 struct Scenario {
   robotics::DrivePose spawn;
   robotics::DifferentialDriveSimulationOptions options;
@@ -78,6 +91,7 @@ struct Scenario {
   std::vector<uint64_t> frameNanosSequence;
   std::vector<Command> commands;
   std::vector<std::string> openDoorIds;
+  std::vector<DoorMotion> doorMotions;
   std::optional<double> metersPerRendererUnit;
   std::filesystem::path cacheDirectory;
   std::optional<ScenarioLidar> lidar;
@@ -249,6 +263,48 @@ glm::dvec3 xyzVector(const Json& value, std::string_view field) {
   return {real(value[0], field), real(value[1], field), real(value[2], field)};
 }
 
+std::vector<DoorMotion> readDoorMotions(const Json& value, uint64_t ticks) {
+  if (!value.is_array() || value.size() > robotics::kBimMovingGeometryMaxOccurrences)
+    throw std::invalid_argument("doorMotions must be an array of at most eight hinged doors");
+  std::set<std::string> ids;
+  std::vector<DoorMotion> motions;
+  motions.reserve(value.size());
+  for (const auto& entry : value) {
+    checkKeys(entry, {"entityId", "hingeMeters", "keyframes"});
+    DoorMotion motion{.entityId = entry.at("entityId").get<std::string>(),
+                      .hingeMeters = xyzVector(entry.at("hingeMeters"), "doorMotions.hingeMeters")};
+    if (motion.entityId.empty() || !ids.insert(motion.entityId).second)
+      throw std::invalid_argument("doorMotions requires unique, nonempty canonical BIM entity IDs");
+    const auto& frames = entry.at("keyframes");
+    if (!frames.is_array() || frames.empty() || frames.size() > ticks + 1)
+      throw std::invalid_argument("Door motion keyframes must be a nonempty array within the simulation tick count");
+    for (const auto& frame : frames) {
+      checkKeys(frame, {"tick", "yawRadians"});
+      const auto tick = natural(frame.at("tick"), "doorMotions.keyframes.tick", ticks);
+      if (motion.keyframes.empty() ? tick != 0 : tick <= motion.keyframes.back().tick)
+        throw std::invalid_argument("Door motion keyframes must start at tick zero and have strictly increasing ticks");
+      motion.keyframes.push_back({tick, real(frame.at("yawRadians"), "doorMotions.keyframes.yawRadians")});
+    }
+    motions.push_back(std::move(motion));
+  }
+  return motions;
+}
+
+std::vector<glm::dmat4> applyDoorMotions(robotics::BimCollisionWorld& world, std::span<const DoorMotion> motions,
+                                        uint64_t tick) {
+  std::vector<robotics::BimDoorHingePose> poses;
+  poses.reserve(motions.size());
+  for (const auto& motion : motions) {
+    const auto later = std::ranges::upper_bound(motion.keyframes, tick, {}, &DoorKeyframe::tick);
+    const auto& earlier = *std::prev(later);
+    const auto yaw = later == motion.keyframes.end() ? earlier.yawRadians :
+        std::lerp(earlier.yawRadians, later->yawRadians,
+                  double(tick - earlier.tick) / double(later->tick - earlier.tick));
+    poses.push_back({motion.entityId, motion.hingeMeters, yaw});
+  }
+  return world.setDoorHingePoses(poses);
+}
+
 robotics::LidarPose readMount(const Json& value) {
   checkKeys(value, {"xyz", "rpy"});
   robotics::LidarPose mount;
@@ -397,7 +453,7 @@ Scenario readScenario(const std::filesystem::path& path) {
   const auto value = Json::parse(contents);
   checkKeys(value, {"version", "initialFeet", "initialYaw", "ticks", "durationNanoseconds", "frameNanoseconds",
                     "frameNanosecondsSequence",
-                    "ticksPerSecond", "maxTicksPerAdvance", "commands", "openDoorIds", "assetCacheDirectory",
+                    "ticksPerSecond", "maxTicksPerAdvance", "commands", "openDoorIds", "doorMotions", "assetCacheDirectory",
                     "metersPerRendererUnit", "seed", "encoderNoiseRadians", "robotId", "drive", "capsule", "lidar",
                     "driveSensors", "actuators", "wheelTravelVariancePerMeter"});
   if (natural(value.at("version"), "version", 1) != 1)
@@ -426,6 +482,11 @@ Scenario readScenario(const std::filesystem::path& path) {
   readReal(value, "encoderNoiseRadians", scenario.options.encoderNoiseRadians);
   if (value.contains("robotId")) scenario.options.robotId = value.at("robotId").get<std::string>();
   if (value.contains("openDoorIds")) scenario.openDoorIds = value.at("openDoorIds").get<std::vector<std::string>>();
+  if (value.contains("doorMotions")) {
+    scenario.doorMotions = readDoorMotions(value.at("doorMotions"), scenario.ticks);
+    if (!scenario.doorMotions.empty() && !scenario.openDoorIds.empty())
+      throw std::invalid_argument("Use a fixed doorMotions angle instead of openDoorIds when recording moving BIM geometry");
+  }
   if (value.contains("metersPerRendererUnit"))
     scenario.metersPerRendererUnit = real(value.at("metersPerRendererUnit"), "metersPerRendererUnit");
   if (value.contains("assetCacheDirectory")) {
@@ -511,6 +572,20 @@ Json matrix(const glm::dmat4& value) {
   for (glm::length_t column = 0; column < 4; ++column)
     columns.push_back(Json::array({value[column].x, value[column].y, value[column].z, value[column].w}));
   return columns;
+}
+
+Json movingBimGeometry(std::span<const DoorMotion> motions) {
+  Json occurrences = Json::array();
+  for (const auto& motion : motions)
+    occurrences.push_back({{"entityId", motion.entityId}, {"kind", "hinged-door"}});
+  return {{"schema", robotics::kBimMovingGeometrySchema}, {"version", 1}, {"coordinateConvention", "ROS REP-103"},
+          {"transformConvention", robotics::kBimMovingGeometryTransformConvention}, {"occurrences", std::move(occurrences)}};
+}
+
+Json movingBimPoses(std::span<const glm::dmat4> poses) {
+  Json transforms = Json::array();
+  for (const auto& pose : poses) transforms.push_back(matrix(pose));
+  return transforms;
 }
 
 std::string_view lidarStatus(robotics::LidarReturnStatus status) {
@@ -802,6 +877,8 @@ void validateStreamScenario(const Scenario& scenario) {
     throw std::invalid_argument("Stream scenarios require ticks and no prerecorded commands or frame cadence");
   if (scenario.driveSensors)
     throw std::invalid_argument("Stream scenarios do not support batch drive sensor settings");
+  if (!scenario.doorMotions.empty())
+    throw std::invalid_argument("doorMotions requires a batch simulation report instead of --stream");
   if (const auto& lidar = scenario.lidar; lidar &&
       (lidar->sensor.directions().size() > maxStreamLidarRays ||
        lidar->sensor.settings().maxRangeMeters > std::numeric_limits<float>::max()))
@@ -1049,6 +1126,10 @@ int run(int count, Char** args) {
       const BenchmarkTimer timer(benchmark ? &benchmark->collisionInstall : nullptr);
       return robotics::BimCollisionWorld(std::move(collision), scenario.openDoorIds, 1);
     }();
+    const bool movingBim = !scenario.doorMotions.empty();
+    auto currentDoorPoses = movingBim ? applyDoorMotions(world, scenario.doorMotions, 0) : std::vector<glm::dmat4>{};
+    std::vector<std::vector<glm::dmat4>> doorPoseHistory;
+    if (movingBim) doorPoseHistory.reserve(static_cast<size_t>(scenario.ticks + 1));
     auto simulation = [&] {
       const BenchmarkTimer timer(benchmark ? &benchmark->simulationSetup : nullptr);
       return robotics::DifferentialDriveSimulation(world, scenario.spawn, scenario.options);
@@ -1061,9 +1142,9 @@ int run(int count, Char** args) {
     if (scenario.driveSensors)
       driveSamples.get_ref<Json::array_t&>().reserve(static_cast<size_t>(
           scenario.driveSensors->schedule().samplesThrough(scenario.ticks)));
-    if (scenario.lidar || scenario.driveSensors) {
+    if (scenario.lidar || scenario.driveSensors || movingBim) {
       auto cast = scenario.lidar ? world.lidarRaycasts() : robotics::LidarCast{};
-      observe = [&scenario, &scans, &driveSamples, benchmark,
+      observe = [&scenario, &scans, &driveSamples, &world, &doorPoseHistory, &currentDoorPoses, movingBim, benchmark,
                  cast = std::move(cast)](const robotics::DifferentialDriveState& state) {
         const BenchmarkTimer timer(benchmark ? &benchmark->observationTime : nullptr);
         if (const auto& lidar = scenario.lidar; lidar && lidar->schedule.due(state.tick)) {
@@ -1081,6 +1162,13 @@ int run(int count, Char** args) {
               .yawRateRadiansPerSecond = robotics::differentialYawRate(scenario.options.drive, state.groundWheelRates)});
           if (reading) driveSamples.push_back(driveSensorSample(*reading));
         }
+        if (movingBim) {
+          doorPoseHistory.push_back(currentDoorPoses);
+          // Record and query the committed tick before preparing the door
+          // positions that the next physics step will use.
+          if (state.tick < scenario.ticks)
+            currentDoorPoses = applyDoorMotions(world, scenario.doorMotions, state.tick + 1);
+        }
       };
     }
     play(simulation, scenario, observe, benchmark);
@@ -1090,16 +1178,22 @@ int run(int count, Char** args) {
       throw std::logic_error("Simulation did not produce every scheduled drive sensor sample");
 
     Json history = Json::array();
-    for (const auto& entry : simulation.history()) history.push_back(sample(entry, scenario.reportMotionModel));
+    for (const auto& entry : simulation.history()) {
+      auto row = sample(entry, scenario.reportMotionModel);
+      if (movingBim) row["movingBim"] = movingBimPoses(doorPoseHistory.at(entry.tick));
+      history.push_back(std::move(row));
+    }
     if (history.size() != scenario.ticks + 1)
       throw std::logic_error("Simulation history does not contain every requested tick");
     const auto transforms = simulation.frames();
+    auto finalState = sample(simulation.state(), scenario.reportMotionModel);
+    if (movingBim) finalState["movingBim"] = movingBimPoses(doorPoseHistory.back());
     Json report{{"schema", "container.bim-robotics-simulation"}, {"version", 1},
                 {"sourceNamespace", sourceNamespace}, {"robotId", scenario.options.robotId},
                 {"sceneSource", robotics::bimSceneSourceJson(sceneSource)},
                 {"coordinateConvention", "ROS REP-103"}, {"matrixLayout", "column-major"},
                 {"seed", scenario.options.seed}, {"ticksPerSecond", scenario.options.ticksPerSecond},
-                {"state", sample(simulation.state(), scenario.reportMotionModel)}, {"history", std::move(history)},
+                {"state", std::move(finalState)}, {"history", std::move(history)},
                 {"transforms", {{"mapFromOdometry", matrix(transforms.mapFromOdometry)},
                                 {"odometryFromBase", matrix(transforms.odometryFromBase)},
                                 {"baseFromLeftWheel", matrix(transforms.baseFromLeftWheel)},
@@ -1108,6 +1202,7 @@ int run(int count, Char** args) {
     if (scenario.lidar) report["lidar"] = lidarReport(*scenario.lidar, std::move(scans));
     if (scenario.driveSensors) report["driveSensors"] = driveSensorReport(*scenario.driveSensors, std::move(driveSamples));
     if (scenario.reportMotionModel) report["motionModel"] = motionModelReport(scenario.options);
+    if (movingBim) report["movingBim"] = movingBimGeometry(scenario.doorMotions);
     container::util::writeFileAtomically(output, report.dump(2) + '\n');
     if (benchmark) {
       const auto rays = scenario.lidar ? scenario.lidar->sensor.directions().size() : 0;

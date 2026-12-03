@@ -3809,6 +3809,18 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(bim_sensor_camera_gpu_regression PROPERTIES
         LABELS "robotics;requires-vulkan;requires-display"
         RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
+    if(WIN32 AND ENABLE_PHYSICS)
+        add_test(NAME bim_moving_door_gpu_regression
+            COMMAND "${Python3_EXECUTABLE}" -B
+                "${TEST_VALIDATION_DIR}/bim_moving_door_windows_runtime_regression.py"
+                --renderer "$<TARGET_FILE:VulkanSceneRenderer>"
+                --sim "$<TARGET_FILE:BimRoboticsSim>"
+                --dataset "$<TARGET_FILE:BimRoboticsDataset>"
+                --output "${TEST_RESULTS_DIR}/bim-moving-door" --managed-output)
+        set_tests_properties(bim_moving_door_gpu_regression PROPERTIES
+            LABELS "robotics;physics;requires-vulkan;requires-display"
+            RUN_SERIAL TRUE SKIP_RETURN_CODE 77 TIMEOUT 900)
+    endif()
     add_test(NAME gltf_sensor_camera_gpu_regression
         COMMAND "${Python3_EXECUTABLE}" -B
             "${TEST_VALIDATION_DIR}/gltf_sensor_camera_runtime_regression.py"

@@ -32,21 +32,27 @@ void Application::sensorCameraCaptureLoop() {
   // Each frame is published atomically. The dataset manifest is the final
   // commit marker, so interrupted capture cannot look like a complete dataset.
   renderer_->settlePendingModelLoads();
-  renderer_->beginSensorCameraCapture(directory);
-  for (const auto& frame : config_.sensorCameraPlayback->frames) {
-    if (window_) {
-      window_->pollEvents();
-      if (window_->shouldClose())
-        throw std::runtime_error("Window closed before sensor camera playback was complete");
+  try {
+    renderer_->beginSensorCameraCapture(directory);
+    for (const auto& frame : config_.sensorCameraPlayback->frames) {
+      if (window_) {
+        window_->pollEvents();
+        if (window_->shouldClose())
+          throw std::runtime_error("Window closed before sensor camera playback was complete");
+      }
+      renderer_->requestSensorCameraFrame(frame);
+      bool submitted = false;
+      for (uint32_t retry = 0; retry < 4 && !submitted; ++retry)
+        submitted = renderer_->drawFrame(framebufferResized_);
+      if (!submitted)
+        throw std::runtime_error("Sensor camera could not submit after swapchain recovery");
     }
-    renderer_->requestSensorCameraFrame(frame);
-    bool submitted = false;
-    for (uint32_t retry = 0; retry < 4 && !submitted; ++retry)
-      submitted = renderer_->drawFrame(framebufferResized_);
-    if (!submitted)
-      throw std::runtime_error("Sensor camera could not submit after swapchain recovery");
+    renderer_->finishSensorCameraCapture();
+  } catch (...) {
+    // Preserve the capture failure if the renderer is already shutting down.
+    try { renderer_->restoreSensorCameraModel(); } catch (...) {}
+    throw;
   }
-  renderer_->finishSensorCameraCapture();
   onMainLoop();
 }
 
