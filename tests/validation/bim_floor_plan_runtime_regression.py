@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from display_capture_test_support import validation_log_error
+from display_capture_test_support import Asset, validation_log_error
 
 
 WIDTH, HEIGHT = 320, 240
@@ -72,6 +72,14 @@ LIT_OCCLUSION_CASES = (
     (44, "deferred-return", "deferred-raster", True, False),
 )
 LIT_OCCLUSION_COLOR = (.64, .035, .64)
+SSR_GLASS_CASES = (
+    (6, "deferred-raster", "off"),
+    (12, "deferred-raster", "presentation"),
+    (18, "deferred-raster", "depth"),
+    (24, "forward-raster", "depth"),
+    (30, "forward-raster", "off"),
+    (36, "forward-raster", "presentation"),
+)
 DEPTH_TRANSPARENCY_ZONES = (
     ("clear", -1.2, (), 0),
     ("behind", -.4, (-1.5, -1.2), 166),
@@ -175,6 +183,26 @@ def lit_occlusion_fixture(path):
                                indent=2) + "\n", encoding="utf-8")
 
 
+def transmission_glass_fixture(path):
+    asset = Asset()
+    extension = "KHR_materials_transmission"
+    asset.model["extensionsUsed"] = [extension]
+    asset.model["materials"] = [{
+        "pbrMetallicRoughness": {"baseColorFactor": [1, 1, 1, 1], "metallicFactor": 0, "roughnessFactor": .05},
+        "extensions": {extension: {"transmissionFactor": .9}},
+    }]
+    # This pane covers the left BIM wall. Optical transmission triggers the
+    # scene snapshot that an ordinary alpha-blended BIM roof does not request.
+    positions = [(-1.6, .7, 1.8), (-.58, .7, 1.8), (-.58, 2.65, 1.8), (-1.6, 2.65, 1.8)]
+    asset.model["meshes"] = [{"primitives": [{
+        "attributes": {"POSITION": asset.accessor("VEC3", positions),
+                       "NORMAL": asset.accessor("VEC3", [(0, 0, 1)] * 4)},
+        "indices": asset.accessor("SCALAR", [0, 1, 2, 0, 2, 3], 5123, indices=True),
+        "material": 0,
+    }]}]
+    asset.write(path)
+
+
 def depth_transparency_fixture(path, *, dense=False):
     meshes, elements = [], []
 
@@ -225,6 +253,11 @@ def settings(*, enabled=True, elevation=GROUND, depth=False, color=(1, 0, 0), op
             "color": list(color), "opacity": opacity, "lineWidth": width}
 
 
+def ssr_glass_style(mode):
+    return settings(enabled=mode != "off", elevation=SOURCE, depth=mode != "presentation",
+                    color=LIT_OCCLUSION_COLOR, width=3)
+
+
 def depth_transparency_cases(mode, dense):
     if dense and mode != "linear-depth-transparency":
         return DENSE_DEPTH_TRANSPARENCY_CASES
@@ -232,6 +265,18 @@ def depth_transparency_cases(mode, dense):
 
 
 def sequence_plan(mode, comparison, *, dense=False, replacement=None):
+    if mode == "ssr-glass":
+        events = []
+        last_technique, last_style = SSR_GLASS_CASES[0][1], None
+        for frame, technique, style in SSR_GLASS_CASES:
+            event = {"frame": frame - 5}
+            if technique != last_technique:
+                event["technique"] = technique
+            if style != last_style:
+                event["bimFloorPlan"] = ssr_glass_style(style)
+            events.append(event)
+            last_technique, last_style = technique, style
+        return [case[0] for case in SSR_GLASS_CASES], events
     if mode == "gui-reload":
         require(replacement is not None, "The GUI reload requires a replacement BIM fixture")
         style = settings(elevation=SOURCE, color=(0, 0, 1), width=3)
@@ -461,7 +506,7 @@ def check_floor_plan_telemetry(sample, style, *, storey=None, has_lines=True, re
 
 
 def record(renderer, model, output, technique, mode, report, *, comparison, generate_only, check_telemetry,
-           dense=False, replacement=None, msaa_samples=1):
+           dense=False, replacement=None, msaa_samples=1, primary_model=None):
     frames, events = sequence_plan(mode, comparison, dense=dense, replacement=replacement)
     name = f"{technique}-{mode}"
     sequence = output / f"{name}.sequence.json"
@@ -474,7 +519,7 @@ def record(renderer, model, output, technique, mode, report, *, comparison, gene
     sequence.write_text(json.dumps(sequence_data, indent=2) + "\n", encoding="utf-8")
     extension = "exr" if mode.startswith("linear") else "png"
     screenshot = output / f"{name}.{extension}"
-    roof_fixture = (mode in ("overview-transparency", "lit-occlusion", "linear-occlusion")
+    roof_fixture = (mode in ("overview-transparency", "lit-occlusion", "linear-occlusion", "ssr-glass")
                     or mode in DEPTH_TRANSPARENCY_RUNS or mode in SHADOW_PLAN_MODES)
     display_mode = {"depth-view": "depth", "overview-transparency": "overview",
                     "overview-depth-transparency": "overview", "shadow-cascades": "shadow-cascades"}.get(mode, "lit")
@@ -486,7 +531,10 @@ def record(renderer, model, output, technique, mode, report, *, comparison, gene
     ui = [] if gui_reload else ["--no-ui"]
     lighting = [] if gui_reload else ["--environment-intensity", "0", "--directional-intensity", "2",
                                       "--directional-direction", "-.3", "-.2", "-1", "--bounce-intensity", "0"]
-    command = [str(renderer), "--model", str(model), "--import-scale", "1", "--hidden", *ui, "--validation",
+    models = ["--model", str(primary_model or model), "--import-scale", "1"]
+    if primary_model is not None:
+        models.extend(["--bim-model", str(model), "--bim-import-scale", "1"])
+    command = [str(renderer), *models, "--hidden", *ui, "--validation",
                "--width", str(width), "--height", str(height), "--msaa", str(msaa_samples), *temporal, "--no-bloom",
                "--render-technique", technique, "--display-mode", display_mode, "--exposure", "1",
                "--camera-position", *map(str, position), "--camera-target", *map(str, target), "--camera-fov", str(FOV),
@@ -496,6 +544,8 @@ def record(renderer, model, output, technique, mode, report, *, comparison, gene
                "--screenshot", str(screenshot)]
     if roof_fixture or gui_reload:
         command.extend(["--no-ddgi", "--no-ray-query", "--tone-map", "neutral"])
+    if mode == "ssr-glass":
+        command.extend(["--screen-reflections", "high", "--no-screen-reflections-history"])
     log = screenshot.with_suffix(".log")
     row = {"technique": technique, "mode": mode, "command": command, "log": str(log), "captures": []}
     report["runs"].append(row)
@@ -520,6 +570,9 @@ def record(renderer, model, output, technique, mode, report, *, comparison, gene
         expected_model = replacement if gui_reload and frame > GUI_RELOAD_FRAME else model
         require(Path(state["scene"]["auxiliary"]).resolve() == expected_model,
                 f"The authored BIM fixture was not loaded at frame {frame}: expected {expected_model}")
+        if primary_model is not None:
+            require(Path(state["scene"]["primary"]).resolve() == primary_model,
+                    f"The transmitting glTF fixture was not loaded at frame {frame}: expected {primary_model}")
         if check_telemetry:
             style = next((event["bimFloorPlan"] for event in reversed(events)
                           if event["frame"] <= frame and "bimFloorPlan" in event), None)
@@ -757,6 +810,56 @@ def check_lit_occlusion(samples):
         np.testing.assert_array_equal(ink, masks[label], err_msg=f"{label}: depth-disabled plan moved after toggling or switching")
     return {"floorPlan": coverage, "exposureChangedBackgroundPixels": changed_background,
             "exposureChangedLinePixels": 0, "taaEpochPreservedOnToggle": True}
+
+
+def check_ssr_glass(samples, evidence):
+    import numpy as np
+
+    fixed_camera(samples)
+    required = {"ScreenReflections", "SceneRefractionSnapshot", "BimReflectionDisplayOverlays", "OitClear", "OitResolve"}
+    contrast = {}
+    for sample, (frame, technique, mode) in zip(samples, SSR_GLASS_CASES, strict=True):
+        state = sample["state"]
+        label = f"{technique}/{mode}"
+        require(sample["frame"] == frame and state["technique"] == technique and sample["metadata"]["displayMode"] == 0
+                and state["msaaSamples"] == 4 and not state["taa"]["enabled"], f"{label}: expected fixed 4× Lit raster")
+        passes = {entry["name"] for entry in state["passes"] if entry["active"]}
+        reflection = state["screenReflections"]
+        require(required <= passes and reflection["active"] and reflection["recordedSamples"] == 4
+                and not state["oit"]["overflowed"],
+                f"{label}: missing {required - passes}, reflections={reflection}, OIT={state['oit']}")
+        check_floor_plan_telemetry(sample, ssr_glass_style(mode),
+                                   recorded_route="oit" if mode == "depth" else None, multisample_oit=True)
+        red, green, blue = sample["pixels"].astype(np.int16).transpose(2, 0, 1)
+        contrast[technique, mode] = np.minimum(red, blue) - green
+
+    # The perspective fixture puts all three walls near the screen center.
+    # Use the empty spaces between them to isolate covered and exposed lines.
+    split = (OVERVIEW_EXTENT[0] // 2 - 25, OVERVIEW_EXTENT[0] // 2 + 25)
+    regions = ("behindGlass", "behindOpaqueRoof", "exposed")
+    masks = {}
+    evidence["requiredActivePasses"] = sorted(required)
+    evidence["visibleFloorPlanPixels"] = {}
+    for technique in ("deferred-raster", "forward-raster"):
+        off = contrast[technique, "off"]
+        depth, presentation = (contrast[technique, mode] - off > 14 for mode in ("depth", "presentation"))
+        masks[technique] = {"depth": depth, "presentation": presentation}
+        depth_counts, presentation_counts = (
+            {name: int(zone.sum()) for name, zone in zip(regions, np.split(mask, split, axis=1), strict=True)}
+            for mask in (depth, presentation))
+        evidence["visibleFloorPlanPixels"][technique] = {"depth": depth_counts, "presentation": presentation_counts}
+        require(min(presentation_counts.values()) >= 25 and depth_counts["exposed"] >= 25,
+                f"{technique}: expected visible plan in all presentation regions and in the exposed depth region")
+        for covered in regions[:2]:
+            require(depth_counts[covered] <= max(5, .15 * presentation_counts[covered]),
+                    f"{technique}: depth-tested plan is visible through {covered}")
+
+    agreement = evidence["crossEngineMaskAgreement"] = {}
+    for mode in ("depth", "presentation"):
+        a = masks["deferred-raster"][mode]
+        b = masks["forward-raster"][mode]
+        agreement[mode] = float(np.count_nonzero(a & b) / np.count_nonzero(a | b))
+        require(agreement[mode] >= .8, f"{mode}: Forward and Deferred floor-plan masks disagree: {agreement[mode]}")
 
 
 def check_occlusion_linear(samples):
@@ -1088,6 +1191,8 @@ def main():
                          help="check depth-tested plan visibility and diagnostic isolation over 64 rear roofs")
     focused.add_argument("--msaa-depth-transparency-only", action="store_true",
                          help="check depth-tested plan ordering across both raster engines at 4x MSAA")
+    focused.add_argument("--ssr-glass-only", action="store_true",
+                         help="check depth-tested floor plans with reflections and optical transmission at 4x MSAA")
     focused.add_argument("--shadow-cascades-only", action="store_true",
                          help="check source-elevation plan visibility in Shadow Cascades and Lit")
     focused.add_argument("--gui-reload-only", action="store_true",
@@ -1106,7 +1211,8 @@ def main():
     expect_missing = args.expect_missing_path_overlay or args.expect_missing_forward_overlay
     depth_only = (args.depth_transparency_only or args.dense_depth_transparency_only
                   or args.msaa_depth_transparency_only)
-    if (args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only or depth_only) and expect_missing:
+    if (args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only
+            or args.ssr_glass_only or depth_only) and expect_missing:
         parser.error("Focused raster checks require working overlays")
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
         print("SKIP: set CONTAINER_RUN_GPU_BIM_FLOOR_PLAN=1 to run GPU captures")
@@ -1121,13 +1227,18 @@ def main():
         output.mkdir(parents=True)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
     model = output / "floor-plan.bim"
-    if depth_only:
+    if args.ssr_glass_only:
+        lit_occlusion_fixture(model)
+        glass = output / "glass.gltf"
+        transmission_glass_fixture(glass)
+    elif depth_only:
         depth_transparency_fixture(model, dense=args.dense_depth_transparency_only)
     elif args.shadow_cascades_only:
         shadow_cascades_fixture(model)
     else:
         (storey_fixture if args.storey_filter_only else fixture)(model)
-    comparison = ("forward-raster" if args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only or depth_only
+    comparison = ("forward-raster" if args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only
+                  or args.ssr_glass_only or depth_only
                   else args.comparison)
     report = {"fixture": str(model), "comparison": comparison,
               "expectedMissingPathOverlay": args.expect_missing_path_overlay,
@@ -1136,8 +1247,14 @@ def main():
     if not args.generate_only:
         report["executableSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
     try:
-        if depth_only or args.shadow_cascades_only or args.gui_reload_only:
-            if args.gui_reload_only:
+        if depth_only or args.shadow_cascades_only or args.gui_reload_only or args.ssr_glass_only:
+            if args.ssr_glass_only:
+                samples = record(renderer, model, output, "deferred-raster", "ssr-glass", report,
+                                 comparison=comparison, generate_only=args.generate_only, check_telemetry=False,
+                                 msaa_samples=4, primary_model=glass)
+                if not args.generate_only:
+                    check_ssr_glass(samples, report["checks"].setdefault("ssrGlass", {}))
+            elif args.gui_reload_only:
                 run_gui_reload(renderer, model, output, report, generate_only=args.generate_only)
             elif args.shadow_cascades_only:
                 run_shadow_cascades_plan(renderer, model, output, report, generate_only=args.generate_only)

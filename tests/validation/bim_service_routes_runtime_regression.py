@@ -429,7 +429,8 @@ def main():
     if not args.generate_only:
         report["rendererSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
     lanes = ((args.reference_only, False),) if args.reference_only else (
-        ("forward-raster", False), ("deferred-raster", False), ("deferred-raster", True))
+        ("forward-raster", False), ("deferred-raster", False),
+        ("deferred-raster", True), ("forward-raster", True))
     cache_dir = args.native_ray_cache_dir.resolve() if args.native_ray_cache_dir else None
     try:
         for technique, side in lanes:
