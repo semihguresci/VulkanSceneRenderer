@@ -29,6 +29,8 @@ MAX_QUERY_UPDATES = 180
 MAX_RENDER_UPDATES = 60
 PHASE_TIMEOUT_SECONDS = 60.0
 ISAAC_SIM_RELEASE = "6.2.0"
+SDK_REPORT_SCHEMA = "container.robotics-isaac-sdk"
+RENDER_ARTIFACTS = ("rgba.npy", "semantic-ids.npy", "semantic-info.json", "rgb.png")
 # NVIDIA's 6.2.0 x86-64 installers and app wheels retain this runtime stamp.
 ISAAC_SIM_GA_RUNTIME_STAMP = (
     ISAAC_SIM_RELEASE, "rc.14", "6", "2", "0", "rc", "14", "release.52805.02189a84.gl",
@@ -108,6 +110,103 @@ def _check_isaac_sim_version(raw_version):
         _require(tuple(raw_version) == ISAAC_SIM_GA_RUNTIME_STAMP,
                  f"Isaac Sim prerelease is not supported: {raw_version!r}")
     return ISAAC_SIM_RELEASE
+
+
+def _witness_rows(receipt, key, field, expected):
+    rows = receipt.get(key)
+    _require(isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
+             and [row.get(field) for row in rows] == expected, f"Missing or incorrect {key} in the SDK receipt")
+    return rows
+
+
+def verify_sdk_receipt(report, backend, bundle, evidence):
+    """Verify the persisted worker evidence without importing the optional SDK."""
+    from robotics_isaac_compare import PRODUCTS, check_vector, entity_id, finite_number, vector
+
+    _require(isinstance(report, dict) and report.get("schema") == SDK_REPORT_SCHEMA
+             and type(report.get("version")) is int and report["version"] == 1
+             and report.get("backend") == backend and report.get("status") == "passed" and report.get("passed") is True,
+             "The SDK did not record a passed comparison with the expected receipt schema")
+    _require(report.get("bundleManifestSha256") == bundle["bundleManifestSha256"]
+             and report.get("stage") == str(bundle["stage"])
+             and report.get("inputFingerprints") == bundle["inputFingerprints"],
+             "SDK receipt refers to a different bundle, stage, or scene")
+    raw_version = report.get("isaacSimVersionRaw")
+    _require(isinstance(raw_version, list) and report.get("isaacSimRelease") == _check_isaac_sim_version(raw_version),
+             "SDK receipt is missing the supported Isaac Sim runtime version")
+    if backend == "isaac-lab":
+        _ga_version(report.get("isaacLabVersion"), "3.0.0", "Isaac Lab")
+
+    stage = report.get("stageVerification")
+    _require(isinstance(stage, dict) and all(stage.get(key) == bundle[key] for key in (
+        "bundleVersion", "ticksPerSecond", "witnessTicks", "samples", "rays")),
+        "SDK receipt is missing the verified stage or its native witnesses")
+    products = stage.get("products")
+    _require(isinstance(products, dict) and set(products) == {str(source_id) for source_id in PRODUCTS},
+             "SDK receipt is missing verified IFC products")
+    for source_id, (ifc_class, _) in PRODUCTS.items():
+        product = products[str(source_id)]
+        _require(isinstance(product, dict) and product.get("guid") == f"{source_id:022d}"
+                 and product.get("entityId") == entity_id(source_id) and product.get("ifcClass") == ifc_class,
+                 f"SDK receipt has incorrect IFC identity for #{source_id}")
+
+    samples = {sample["tick"]: sample for sample in bundle["samples"]}
+    for row in _witness_rows(report, "poseWitnesses", "tick", bundle["witnessTicks"]):
+        tick = row["tick"]
+        _require(type(tick) is int, "SDK receipt has a non-integer Kit robot tick")
+        expected = samples[tick]
+        label = f"Kit robot tick {tick}"
+        seconds = finite_number(row.get("kitSeconds"), f"{label} timeline time")
+        yaw = finite_number(row.get("yawRadians"), f"{label} yaw")
+        _require(math.isclose(seconds, tick / bundle["ticksPerSecond"], rel_tol=0., abs_tol=1e-9)
+                 and abs(math.remainder(yaw - expected["yawRadians"], math.tau)) <= ANGLE_TOLERANCE_RADIANS,
+                 f"{label}: SDK receipt time or heading differs from the native pose")
+        check_vector(vector(row.get("positionMeters"), f"{label} position"), expected["positionMeters"],
+                     f"{label} position", POSITION_TOLERANCE_METERS)
+
+    rays = bundle["rays"]
+    names = [ray["name"] for ray in rays]
+    colliders = stage.get("colliders")
+    expected_colliders = {str(ray["sourceId"]) for ray in rays if ray["sourceId"] is not None}
+    _require(isinstance(colliders, dict) and set(colliders) == expected_colliders and
+             all(isinstance(path, str) and path.startswith("/World/") for path in colliders.values()),
+             "SDK receipt is missing the verified IFC colliders")
+    usd_rays = _witness_rows(stage, "usdRayWitnesses", "name", names)
+    physx_rays = _witness_rows(report, "rayWitnesses", "name", names)
+    for ray, usd, physx in zip(rays, usd_rays, physx_rays, strict=True):
+        hit = physx.get("actual")
+        source_id = ray["sourceId"]
+        collider = colliders.get(str(source_id))
+        label = f"PhysX {ray['name']}"
+        is_hit = source_id is not None
+        _require(usd.get("sourceId") == source_id and usd.get("colliderPath") == collider
+                 and physx.get("expected") == ray and isinstance(hit, dict) and hit.get("hit") is is_hit,
+                 f"{label}: SDK receipt does not match the native collision witness")
+        if not is_hit:
+            continue
+        _require((hit.get("collision") or hit.get("rigidBody")) == collider, f"{label}: unexpected IFC collider")
+        distance = finite_number(hit.get("distance"), f"{label} distance")
+        position = [origin + component * ray["distanceMeters"]
+                    for origin, component in zip(ray["originMeters"], ray["direction"])]
+        check_vector([distance], [ray["distanceMeters"]], f"{label} distance", RAY_TOLERANCE_METERS)
+        check_vector(vector(hit.get("position"), f"{label} position"), position, f"{label} position", RAY_TOLERANCE_METERS)
+        check_vector(vector(hit.get("normal"), f"{label} normal"), ray["normalWorld"], f"{label} normal",
+                     RAY_NORMAL_COMPONENT_TOLERANCE)
+
+    render = report.get("renderWitness")
+    _require(isinstance(render, dict) and render.get("resolution") == list(RESOLUTION),
+             "SDK receipt is missing the expected camera resolution")
+    labeled, red = (render.get(key) for key in ("centerRegionLabelPixels", "centerRegionRedLabelPixels"))
+    _require(type(labeled) is int and type(red) is int and 64 <= red <= labeled <= math.prod(RESOLUTION) // 4,
+             "SDK receipt is missing the semantic red wall camera witness")
+    artifacts = report.get("renderArtifacts")
+    _require(isinstance(artifacts, dict) and set(artifacts) == set(RENDER_ARTIFACTS),
+             "SDK receipt is missing required render artifacts")
+    for name in RENDER_ARTIFACTS:
+        path = evidence / name
+        _require(path.is_file() and path.resolve(strict=True) == path, f"Missing local SDK render artifact {name}")
+        actual = _fingerprint(path)
+        _require(actual["byteSize"] > 0 and artifacts[name] == actual, f"SDK render artifact {name} differs from its receipt")
 
 
 def _close_app(app, report):
@@ -421,8 +520,7 @@ def _render_witnesses(app, stage, verified, evidence, report):
             np.save(evidence / "semantic-ids.npy", ids, allow_pickle=False)
             _write_json(evidence / "semantic-info.json", info)
             _write_rgb_png(evidence / "rgb.png", np.ascontiguousarray(rgba[:, :, :3]))
-            report["renderArtifacts"] = {name: _fingerprint(evidence / name) for name in
-                                          ("rgba.npy", "semantic-ids.npy", "semantic-info.json", "rgb.png")}
+            report["renderArtifacts"] = {name: _fingerprint(evidence / name) for name in RENDER_ARTIFACTS}
         stage.GetSessionLayer().Export(str(evidence / "session-overrides.usda"))
         _require(latest is not None, "Replicator did not produce aligned uint8 RGB and uint32 semantic frames")
         _require(passed, f"SDK did not render the authored red wall with its semantic class: {report.get('renderWitness')}")
@@ -444,8 +542,9 @@ def run_sdk(backend: str, bundle: dict, report_dir: Path) -> dict:
     evidence.mkdir(parents=True, exist_ok=False)
     stage_path = Path(bundle["stage"]).resolve(strict=True)
     source_paths = {"stage": stage_path, "scene": Path(bundle["scene"]).resolve(strict=True)}
-    report = {"schema": "container.robotics-isaac-sdk", "version": 1, "backend": backend,
+    report = {"schema": SDK_REPORT_SCHEMA, "version": 1, "backend": backend,
               "passed": False, "status": "starting", "stage": str(stage_path),
+              "bundleManifestSha256": bundle["bundleManifestSha256"],
               "sdkPython": sys.version, "pythonExecutable": sys.executable, "references": REFERENCES,
               "inputFingerprints": {name: _fingerprint(value) for name, value in source_paths.items()},
               "tolerances": {"positionMeters": POSITION_TOLERANCE_METERS,

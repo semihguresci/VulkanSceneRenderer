@@ -5,6 +5,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,9 +15,11 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from robotics_isaac_compare import load_bundle, verify_dependencies, verify_robot, verify_stage
-from robotics_isaac_sdk import _check_isaac_sim_version, _configure_render_witness, _physics_witnesses
+from robotics_isaac_compare import entity_id, load_bundle, verify_dependencies, verify_robot, verify_stage
+from robotics_isaac_sdk import (ISAAC_SIM_GA_RUNTIME_STAMP, RESOLUTION, _check_isaac_sim_version,
+                                _configure_render_witness, _physics_witnesses, _write_rgb_png)
 from robotics_isaac_smoke import check_sdk_process
+from robotics_usd_roundtrip import PRODUCTS
 
 
 NATIVE_TOOLS = None
@@ -465,26 +468,193 @@ _close_app(KitApp(), {"passed": True})
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(worker.returncode, 19, worker.stderr)
 
-    def test_sdk_process_requires_exit_success_and_matching_receipt(self):
-        with TemporaryDirectory() as directory:
-            output = Path(directory)
-            with patch("robotics_isaac_smoke.subprocess.run") as run:
-                run.return_value = SimpleNamespace(returncode=0)
-                with self.assertRaisesRegex(RuntimeError, "did not write its completion receipt"):
-                    check_sdk_process(output, output, "isaac-sim", 900)
-                receipt = output / "sdk" / "sdk-report.json"
-                receipt.parent.mkdir()
-                receipt.write_text("[]", encoding="utf-8")
-                with self.assertRaisesRegex(RuntimeError, "did not record a passed comparison"):
-                    check_sdk_process(output, output, "isaac-sim", 900)
-                passed = {"backend": "isaac-sim", "status": "passed", "passed": True}
-                receipt.write_text(json.dumps(passed), encoding="utf-8")
-                with self.assertRaisesRegex(RuntimeError, "did not record a passed comparison"):
-                    check_sdk_process(output, output, "isaac-lab", 900)
-                self.assertEqual(check_sdk_process(output, output, "isaac-sim", 900), passed)
-                run.return_value = SimpleNamespace(returncode=1)
-                with self.assertRaisesRegex(RuntimeError, "exited with code 1"):
-                    check_sdk_process(output, output, "isaac-sim", 900)
+
+def sdk_fingerprint(path):
+    result = fingerprint(path)
+    return {"byteSize": result["bytes"], "sha256": result["sha256"]}
+
+
+def write_fixture_npy(path, shape, dtype, pixels):
+    header = repr({"descr": dtype, "fortran_order": False, "shape": shape}).encode("ascii")
+    header += b" " * (-(10 + len(header) + 1) % 64) + b"\n"
+    path.write_bytes(b"\x93NUMPY\x01\x00" + len(header).to_bytes(2, "little") + header + pixels)
+
+
+def sdk_render_artifacts(evidence):
+    # Create aligned synthetic RGB and semantic pixels without importing NumPy or Kit.
+    width, height = RESOLUTION
+
+    def rows(background, wall):
+        background_row = background * width
+        wall_row = background * (width // 4) + wall * (width // 2) + background * (width // 4)
+        return [wall_row if height // 4 <= y < 3 * height // 4 else background_row for y in range(height)]
+
+    class RgbRows(list):
+        shape = (height, width, 3)
+
+    rgb = rows(bytes((20, 20, 20)), bytes((200, 28, 12)))
+    _write_rgb_png(evidence / "rgb.png", RgbRows(map(memoryview, rgb)))
+    write_fixture_npy(evidence / "rgba.npy", (height, width, 3), "|u1", b"".join(rgb))
+    ids = b"".join(rows(bytes(4), (2).to_bytes(4, "little")))
+    write_fixture_npy(evidence / "semantic-ids.npy", (height, width), "<u4", ids)
+    write_json(evidence / "semantic-info.json", {"idToLabels": {"0": {"class": "BACKGROUND"}, "2": {"class": "wall"}}})
+    return {name: sdk_fingerprint(evidence / name)
+            for name in ("rgba.npy", "semantic-ids.npy", "semantic-info.json", "rgb.png")}
+
+
+def sdk_completion_receipt(directory, bundle, backend, artifacts):
+    colliders = {"17": "/World/Colliders/Collider_0", "27": "/World/Colliders/Collider_1",
+                 "37": "/World/Colliders/Collider_2"}
+    labels = {3: "other", 17: "slab", 27: "wall", 37: "wall", 40: "storey", 41: "building", 42: "site"}
+    products = {str(source): {"guid": f"{source:022d}", "entityId": entity_id(source), "ifcClass": ifc_class,
+                              "path": f"/World/Fixture_{source}", "labels": [labels[source]]}
+                for source, (ifc_class, _) in PRODUCTS.items()}
+    usd_rays, physx_rays = [], []
+    for ray in bundle["rays"]:
+        source, distance = ray["sourceId"], ray["distanceMeters"]
+        hit = source is not None
+        path = colliders.get(str(source))
+        normal = ray["normalWorld"]
+        position = [origin + distance * component
+                    for origin, component in zip(ray["originMeters"], ray["direction"])] if hit else None
+        usd_rays.append({"name": ray["name"], "sourceId": source, "colliderPath": path,
+                         "faceIndex": int(ray["name"] == "wall-x-oblique") if hit else None,
+                         "distanceMeters": distance, "positionMeters": position, "normalWorld": normal})
+        actual = {"hit": True, "collision": path, "distance": distance,
+                  "position": position, "normal": normal} if hit else {"hit": False}
+        physx_rays.append({"name": ray["name"], "expected": ray, "actual": actual})
+    poses = []
+    for tick in bundle["witnessTicks"]:
+        sample = bundle["samples"][tick]
+        yaw = sample["yawRadians"]
+        forward, left, up = [math.cos(yaw), math.sin(yaw), 0.], [-math.sin(yaw), math.cos(yaw), 0.], [0., 0., 1.]
+        poses.append({**sample, "kitSeconds": tick / bundle["ticksPerSecond"], "yawErrorRadians": 0.,
+                      "forward": forward, "left": left, "up": up,
+                      "worldMatrixRows": [[*forward, 0.], [*left, 0.], [*up, 0.], [*sample["positionMeters"], 1.]]})
+    center_pixels = (RESOLUTION[0] // 2) * (RESOLUTION[1] // 2)
+    report = {
+        "schema": "container.robotics-isaac-sdk", "version": 1, "backend": backend, "status": "passed", "passed": True,
+        "bundleManifestSha256": fingerprint(directory / "bundle.json")["sha256"], "stage": str(bundle["stage"]),
+        "inputFingerprints": {key: sdk_fingerprint(bundle[key]) for key in ("stage", "scene")},
+        "isaacSimVersionRaw": list(ISAAC_SIM_GA_RUNTIME_STAMP), "isaacSimRelease": "6.2.0", "openUsdVersion": [0, 26, 11],
+        "stageVerification": {**{key: bundle[key] for key in ("bundleVersion", "ticksPerSecond", "witnessTicks",
+                                                               "samples", "rays")},
+                              "products": products, "colliders": colliders, "usdRayWitnesses": usd_rays},
+        "poseWitnesses": poses, "rayWitnesses": physx_rays,
+        "renderSettings": {"resolution": list(RESOLUTION), "dlssExecMode": 2},
+        "renderWitness": {"resolution": list(RESOLUTION), "renderUpdates": 1, "kitSeconds": 0.,
+                          "cameraPath": "/__ContainerIsaacValidation/Camera", "expectedRedWallClasses": ["wall"],
+                          "matchingSemanticIds": [2], "centerRegionLabelPixels": center_pixels,
+                          "centerRegionRedLabelPixels": center_pixels, "minimumLabelPixels": 64, "minimumRedLabelPixels": 64,
+                          "labelRegionMedianRgb": [200., 28., 12.]},
+        "renderArtifacts": artifacts,
+    }
+    if backend == "isaac-lab":
+        report["isaacLabVersion"] = "3.0.0"
+    return copy.deepcopy(report)
+
+
+class SdkCompletionReceiptTests(BundleWorkspace):
+    bundle_version = 2
+
+    def setUp(self):
+        super().setUp()
+        self.bundle = load_bundle(self.directory)
+        self.output = self.directory.with_name("SDK evidence")
+        self.evidence = self.output / "sdk"
+        self.evidence.mkdir(parents=True)
+        self.artifacts = sdk_render_artifacts(self.evidence)
+        self.report = sdk_completion_receipt(self.directory, self.bundle, "isaac-sim", self.artifacts)
+
+    def check_worker(self, receipt, *, backend="isaac-sim", exit_code=0):
+        receipt_path = self.evidence / "sdk-report.json"
+        receipt_path.unlink(missing_ok=True)
+
+        def finish(*_args, **_kwargs):
+            if receipt is not None:
+                write_json(receipt_path, receipt)
+            return SimpleNamespace(returncode=exit_code)
+
+        with patch("robotics_isaac_smoke.subprocess.run", side_effect=finish):
+            return check_sdk_process(self.directory, self.output, backend, 900, bundle=self.bundle)
+
+    def test_sdk_process_accepts_complete_receipts_for_both_backends(self):
+        for backend in ("isaac-sim", "isaac-lab"):
+            with self.subTest(backend=backend):
+                receipt = sdk_completion_receipt(self.directory, self.bundle, backend, self.artifacts)
+                self.assertEqual(self.check_worker(receipt, backend=backend), receipt)
+
+    def test_sdk_process_accepts_archived_four_ray_bundle(self):
+        self.directory = self.directory.with_name("archived bundle")
+        manufacture_bundle(self.directory, version=1)
+        self.bundle = load_bundle(self.directory)
+        receipt = sdk_completion_receipt(self.directory, self.bundle, "isaac-sim", self.artifacts)
+        self.assertEqual(len(receipt["rayWitnesses"]), 4)
+        self.assertEqual(self.check_worker(receipt), receipt)
+
+    def test_sdk_process_rejects_missing_malformed_or_short_success(self):
+        minimal = {"backend": "isaac-sim", "status": "passed", "passed": True}
+        for receipt in (None, [], minimal, dict(minimal, schema="container.robotics-isaac-sdk", version=1)):
+            with self.subTest(receipt=receipt), self.assertRaises(RuntimeError):
+                self.check_worker(receipt)
+
+    def test_sdk_process_rejects_incorrect_run_identity(self):
+        changed_input = copy.deepcopy(self.report["inputFingerprints"])
+        changed_input["scene"]["sha256"] = "1" * 64
+        for field, value in (("backend", "isaac-lab"), ("version", True), ("isaacSimRelease", "6.1.0"),
+                             ("bundleManifestSha256", "0" * 64), ("stage", str(self.bundle["scene"])),
+                             ("inputFingerprints", changed_input)):
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                self.check_worker(dict(self.report, **{field: value}))
+        with self.assertRaises(RuntimeError):
+            self.check_worker(dict(self.report, backend="isaac-lab", isaacLabVersion="3.0.0rc1"), backend="isaac-lab")
+
+    def test_sdk_process_requires_complete_ordered_pose_and_ray_witnesses(self):
+        for key in ("poseWitnesses", "rayWitnesses"):
+            for label, rows in (("missing", self.report[key][:-1]), ("reversed", list(reversed(self.report[key])))):
+                with self.subTest(field=key, variant=label), self.assertRaises(RuntimeError):
+                    self.check_worker(dict(self.report, **{key: rows}))
+
+    def test_sdk_process_rejects_incorrect_pose_and_hit_values(self):
+        bad_pose = copy.deepcopy(self.report["poseWitnesses"])
+        bad_pose[1]["positionMeters"][0] += 1.
+        bad_hit = copy.deepcopy(self.report["rayWitnesses"])
+        bad_hit[-1]["actual"]["normal"] = [1., 0., 0.]
+        for field, value in (("poseWitnesses", bad_pose), ("rayWitnesses", bad_hit)):
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                self.check_worker(dict(self.report, **{field: value}))
+
+    def test_sdk_process_rejects_partial_stage_and_render_witnesses(self):
+        for key in ("products", "colliders", "usdRayWitnesses"):
+            stage = dict(self.report["stageVerification"], **{key: [] if key == "usdRayWitnesses" else {}})
+            with self.subTest(stage=key), self.assertRaises(RuntimeError):
+                self.check_worker(dict(self.report, stageVerification=stage))
+        for key, value in (("resolution", [128, 128]), ("centerRegionRedLabelPixels", 63)):
+            witness = dict(self.report["renderWitness"], **{key: value})
+            with self.subTest(render=key), self.assertRaises(RuntimeError):
+                self.check_worker(dict(self.report, renderWitness=witness))
+
+    def test_sdk_process_rejects_missing_or_replaced_artifact(self):
+        artifact = self.evidence / "semantic-ids.npy"
+        original = artifact.read_bytes()
+        artifact.unlink()
+        with self.assertRaises(RuntimeError):
+            self.check_worker(self.report)
+        artifact.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        with self.assertRaises(RuntimeError):
+            self.check_worker(self.report)
+
+    def test_sdk_process_rejects_failed_exit_despite_complete_success_receipt(self):
+        with self.assertRaisesRegex(RuntimeError, "exited with code 19"):
+            self.check_worker(self.report, exit_code=19)
+
+    def test_sdk_process_preserves_diagnostic_from_failed_worker_receipt(self):
+        diagnostic = "PhysX fixture did not cook"
+        failed = {key: self.report[key] for key in ("schema", "version", "backend", "bundleManifestSha256",
+                                                    "stage", "inputFingerprints")}
+        failed.update(status="failed", passed=False, error=f"RuntimeError: {diagnostic}")
+        with self.assertRaisesRegex(RuntimeError, diagnostic):
+            self.check_worker(failed, exit_code=1)
 
 
 class SdkRenderSettingsTests(unittest.TestCase):
