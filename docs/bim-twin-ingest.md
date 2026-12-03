@@ -4,7 +4,7 @@
 a recording for the BIM Twin Replay viewport. The same message and receipt
 types are available to adapters through `Container/robotics/TwinIngest.h`.
 Each session uses one verified BIM model and one clock domain.
-[Subscribe over MQTT](bim-twin-mqtt.md)
+[Subscribe over MQTT](bim-twin-mqtt.md) or [monitor OPC UA nodes](bim-twin-opcua.md).
 
 ## Submit a JSONL feed
 
