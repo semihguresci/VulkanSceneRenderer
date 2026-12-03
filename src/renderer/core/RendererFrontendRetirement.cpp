@@ -411,6 +411,9 @@ void RendererFrontend::publishSceneRetirementRefresh() {
     const auto& selection = state->retired ? state->after : state->before;
     subs_.lightingManager->selectEditableLight(remapImportedLightSelection(selection.light, selection.lightBinding.get(),
         authoredLightBindings(*subs_.sceneManager, selection.light.type)));
+    // The following scene-edit refresh captures the edited lights by their
+    // current ordinals. Rebuild the table after authored bindings shrink.
+    subs_.lightingManager->updateLightingData();
   }
   if (subs_.guiManager) {
     auto& controls = subs_.guiManager->gltfAnimationControls();

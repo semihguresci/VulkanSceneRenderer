@@ -148,9 +148,11 @@ target_include_directories(VulkanSceneRenderer_a2ui PUBLIC ${_UTILITY_INCLUDE_DI
 target_link_libraries(VulkanSceneRenderer_a2ui PUBLIC nlohmann_json::nlohmann_json)
 
 find_package(Threads REQUIRED)
-add_library(VulkanSceneRenderer_assistant AssistantSession.cpp AssistantHttpTransport.cpp)
+add_library(VulkanSceneRenderer_assistant AssistantSession.cpp AssistantHttpTransport.cpp AssistantLightEdit.cpp)
 target_compile_features(VulkanSceneRenderer_assistant PUBLIC cxx_std_23)
-target_link_libraries(VulkanSceneRenderer_assistant PUBLIC VulkanSceneRenderer_a2ui PRIVATE Threads::Threads)
+target_link_libraries(VulkanSceneRenderer_assistant
+    PUBLIC VulkanSceneRenderer_a2ui VulkanSceneRenderer_light_edit_support
+    PRIVATE Threads::Threads)
 if(WIN32)
     target_link_libraries(VulkanSceneRenderer_assistant PRIVATE winhttp)
 else()
@@ -183,6 +185,7 @@ endif()
 
 add_library(VulkanSceneRenderer_ui
     A2uiPanel.cpp
+    AssistantLightEditPanel.cpp
     GltfAnimationControls.cpp
     LightEditControls.cpp
     BcfArchiveMerge.cpp

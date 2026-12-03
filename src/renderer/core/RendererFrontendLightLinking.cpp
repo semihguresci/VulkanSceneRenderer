@@ -11,6 +11,10 @@ namespace container::renderer {
 
 void RendererFrontend::onLightReceiverCollectionsChanged() noexcept {
   ++lightReceiverCollectionRevision_;
+  // Receiver membership can change the light's effect without touching the
+  // graph or the selected light's own property revision.
+  if (assistantLightProposals_)
+    assistantLightProposals_->revalidate(std::nullopt);
 }
 
 void RendererFrontend::prepareLightReceiverLinks(uint32_t imageIndex) {

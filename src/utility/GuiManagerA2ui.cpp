@@ -2,6 +2,7 @@
 
 #include "Container/utility/A2uiGpuTiming.h"
 #include "Container/utility/A2uiPanel.h"
+#include "Container/utility/AssistantLightEditPanel.h"
 #include "Container/utility/AssistantSession.h"
 #include "Container/utility/Platform.h"
 
@@ -95,6 +96,7 @@ void drawTimingInput(const assistant::GpuTimingInput& timing) {
 struct GuiManager::A2uiReplayPanelState {
   a2ui::SurfaceStore surfaces;
   a2ui::GpuTimingSurface liveTiming;
+  assistant::LightEditPanel lightEditor;
   assistant::Session assistantSession;
   std::optional<assistant::GpuTimingInput> completedTiming;
   std::optional<assistant::Provider> assistantProvider;
@@ -309,7 +311,10 @@ void GuiManager::drawAssistantSurfacesPanel() {
     a2uiReplayPanel_->pollTiming(gpuTimingTool_, now);
     a2uiReplayPanel_->assistantSession.poll();
   }
-  if (!assistantSurfacesVisible_) return;
+  if (!assistantSurfacesVisible_) {
+    if (a2uiReplayPanel_) a2uiReplayPanel_->lightEditor.close(assistantLightEditTool_);
+    return;
+  }
   if (!a2uiReplayPanel_) a2uiReplayPanel_ = std::make_shared<A2uiReplayPanelState>();
   auto& state = *a2uiReplayPanel_;
   if (const auto* settings = ImGui::FindWindowSettingsByID(ImHashStr("Scene Controls"));
@@ -375,6 +380,10 @@ void GuiManager::drawAssistantSurfacesPanel() {
         state.drawLiveAssistant();
         ImGui::EndTabItem();
       }
+      if (ImGui::BeginTabItem("Light editor")) {
+        state.lightEditor.draw(assistantLightEditTool_);
+        ImGui::EndTabItem();
+      }
       const auto replayTabFlags = state.selectReplayTab ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
       if (ImGui::BeginTabItem("Offline replay", nullptr, replayTabFlags)) {
         state.selectReplayTab = false;
@@ -385,6 +394,7 @@ void GuiManager::drawAssistantSurfacesPanel() {
     }
   }
   ImGui::End();
+  if (!assistantSurfacesVisible_) state.lightEditor.close(assistantLightEditTool_);
 }
 
 } // namespace container::ui

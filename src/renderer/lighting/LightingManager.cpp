@@ -1611,6 +1611,8 @@ LightingManager::selectedEditableLight() const {
 }
 
 void LightingManager::selectEditableLight(EditableLightId id) {
+  if (selectedEditableLight_ != id && lightSelectionRevision_ != UINT64_MAX)
+    ++lightSelectionRevision_;
   selectedEditableLight_ = id;
   for (EditableLightEntity &light : editableLights_) {
     light.selected = light.id == selectedEditableLight_;
@@ -1887,12 +1889,8 @@ void LightingManager::rebuildEditableLights(
       editableLights_, [&](const EditableLightEntity &light) {
         return light.id == selectedEditableLight_;
       });
-  if (!selectionStillExists) {
-    selectedEditableLight_ = invalidEditableLightId();
-    for (EditableLightEntity &light : editableLights_) {
-      light.selected = false;
-    }
-  }
+  if (!selectionStillExists)
+    selectEditableLight(invalidEditableLightId());
 }
 
 void LightingManager::updateLightingData() {

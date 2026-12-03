@@ -2,6 +2,7 @@
 
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <imgui_stdlib.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace container::ui::a2ui {
 namespace {
@@ -16,7 +18,11 @@ namespace {
 struct Interaction {
   std::string surface;
   std::string component;
-  std::optional<std::string> selection;
+  std::string value;
+};
+
+struct Interactions {
+  std::optional<Interaction> selection, number, button;
 };
 
 void text(std::string_view value, float width) {
@@ -96,17 +102,26 @@ void drawButton(const Surface& surface, const Component& component, float width,
                 bool actionsEnabled, std::optional<Interaction>& input) {
   const auto& style = ImGui::GetStyle();
   const auto labelWidth = ImGui::CalcTextSize(component.label.c_str()).x;
-  ImGui::BeginDisabled(!actionsEnabled);
+  ImGui::BeginDisabled(!actionsEnabled || !component.enabled);
   if (ImGui::Button("##activate", ImVec2{std::min(width, labelWidth + 2 * style.FramePadding.x), 0}))
-    input = Interaction{surface.id, component.id, std::nullopt};
+    input = Interaction{surface.id, component.id, {}};
   controlLabel(component.label, style.FramePadding, style.ButtonTextAlign);
   const bool describeControl = itemDescribed();
   ImGui::EndDisabled();
   describe(component, describeControl);
 }
 
+void drawNumberInput(const Surface& surface, const Component& component, const nlohmann::json* value,
+                     float width, std::optional<Interaction>& input) {
+  text(component.label, width);
+  auto draft = value && value->is_string() ? value->get<std::string>() : std::string{};
+  ImGui::SetNextItemWidth(width);
+  if (ImGui::InputText("##number", &draft))
+    input = Interaction{surface.id, component.id, std::move(draft)};
+}
+
 void drawComponent(const SurfaceStore& store, const Surface& surface, const Component& component,
-                   float width, bool actionsEnabled, std::optional<Interaction>& input) {
+                   float width, bool actionsEnabled, Interactions& input) {
   if (component.type == ComponentType::Row || component.type == ComponentType::Column) {
     const auto left = ImGui::GetCursorPosX();
     const auto spacing = ImGui::GetStyle().ItemSpacing.x;
@@ -152,10 +167,13 @@ void drawComponent(const SurfaceStore& store, const Surface& surface, const Comp
       break;
     }
     case ComponentType::Select:
-      drawSelection(surface, component, store.resolve(surface, component.value), width, input);
+      drawSelection(surface, component, store.resolve(surface, component.value), width, input.selection);
+      break;
+    case ComponentType::NumberInput:
+      drawNumberInput(surface, component, store.resolve(surface, component.value), width, input.number);
       break;
     case ComponentType::Button:
-      drawButton(surface, component, width, actionsEnabled, input);
+      drawButton(surface, component, width, actionsEnabled, input.button);
       break;
     case ComponentType::Row:
     case ComponentType::Column:
@@ -170,7 +188,7 @@ void drawComponent(const SurfaceStore& store, const Surface& surface, const Comp
 void drawSurfaces(SurfaceStore& store, uint64_t generation, const std::function<void(Action)>& onAction,
                   const char* singleSurfaceTitle) {
   if (generation != store.generation()) return;
-  std::optional<Interaction> input;
+  Interactions input;
   const auto generationId = std::to_string(generation);
   ImGui::PushID(generationId.c_str());
   for (const auto& [id, surface] : store.surfaces()) {
@@ -192,12 +210,14 @@ void drawSurfaces(SurfaceStore& store, uint64_t generation, const std::function<
 
   // The reducer or host callback can replace the surface or data model.
   // Handle input only after all borrowed component references are released.
-  if (!input) return;
-  if (input->selection) {
-    (void)store.setSelection(generation, input->surface, input->component, *input->selection);
-  } else if (onAction) {
-    if (const auto action = store.activate(generation, input->surface, input->component);
-        action && *action == Action::RefreshGpuTimings)
+  if (input.selection)
+    (void)store.setSelection(generation, input.selection->surface, input.selection->component, input.selection->value);
+  if (input.number &&
+      !store.setNumberDraft(generation, input.number->surface, input.number->component, input.number->value)) {
+    return;
+  }
+  if (input.button && onAction) {
+    if (const auto action = store.activate(generation, input.button->surface, input.button->component))
       onAction(*action);
   }
 }

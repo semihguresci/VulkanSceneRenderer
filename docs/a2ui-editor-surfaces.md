@@ -64,6 +64,27 @@ Live provider requests use WinHTTP on Windows and libcurl 7.68 or newer when
 available on other platforms. GPU timing and offline replay work independently
 of live provider support.
 
+## Propose a light intensity edit
+
+Select an editable light in **Lights** or pick its icon in the viewport. Open
+**View → Assistant Surfaces → Light editor**. The inspector shows the selected
+light and its current intensity. Enter a proposed value and choose
+**Preview change** to see the before and after values with their units.
+The form accepts renderer intensity values from 0 to 100,000. IES lights show
+the same range as a photometric multiplier.
+
+Use **Revise preview** to review another value, **Reject preview** to discard
+the change, or **Apply change** to commit it. The editor checks the selected
+light and scene revisions again at commit time. When a preview goes stale,
+create a new one from the current inspector. Closing Assistant Surfaces
+discards its pending preview.
+The local form works offline.
+
+Apply records one **Light intensity** action in the same history used by the
+manual **Lights** inspector. Use **Ctrl+Z** to undo and **Ctrl+Y** to redo.
+The edit lives in the scene override and can be exported through **Save As**.
+[Scene edit history](editor-history.md)
+
 ## Play a local replay
 
 On **Offline replay**, enter the JSONL file and select **Open replay**.
@@ -121,8 +142,8 @@ properties. Run it with Python and `jsonschema` 4.18 or newer.
 
 ```powershell
 python -B tests/validation/a2ui_surface_schema_regression.py
-cmake --build out/build/windows-release --target VulkanSceneRenderer a2ui_surface_tests gpu_timing_assistant_tests assistant_session_tests
-ctest --test-dir out/build/windows-release --output-on-failure -R "^(a2ui_surface_tests|gpu_timing_assistant_tests|assistant_session_tests)$"
+cmake --build out/build/windows-release --target VulkanSceneRenderer a2ui_surface_tests gpu_timing_assistant_tests assistant_session_tests assistant_light_edit_tests
+ctest --test-dir out/build/windows-release --output-on-failure -R "^(a2ui_surface_tests|gpu_timing_assistant_tests|assistant_session_tests|assistant_light_edit_tests)$"
 python -B tests/validation/a2ui_windows_runtime_regression.py `
   --build-dir out/build/windows-release --output-dir out/a2ui-replay
 ```
@@ -134,6 +155,15 @@ focus, data updates, local activation, fallback text, and viewport input. The CP
 tests also verify canceled and late messages, selection state, and surface reuse.
 [A2UI 1.0 schemas](https://a2ui.org/specification/v1.0/schemas/) ·
 [Catalog negotiation](https://a2ui.org/concepts/catalogs/)
+
+The [native light edit regression](../tests/validation/assistant_light_edit_windows_runtime_regression.py)
+drives the local form and checks actual light values, the history cursor,
+selection and target invalidation, and the original source files.
+
+```powershell
+python -B tests/validation/assistant_light_edit_windows_runtime_regression.py `
+  --build-dir out/build/windows-release --output-dir out/a2ui-light-edit
+```
 
 The assistant tests compare recorded local and Gemini responses against the
 same synthetic GPU receipt. They verify the outgoing fields, structured answer,

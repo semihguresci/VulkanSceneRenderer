@@ -25,6 +25,7 @@ constexpr std::size_t kMaxDepth = 16;
 constexpr std::size_t kMaxIdentifier = 64;
 constexpr std::size_t kMaxLabel = 256;
 constexpr std::size_t kMaxText = 4096;
+constexpr std::size_t kMaxNumberDraft = 128;
 
 void require(bool condition, std::string_view message) {
   if (!condition) throw std::invalid_argument(std::string(message));
@@ -208,7 +209,7 @@ Binding parseBinding(const Json& value, bool numberAllowed, bool requirePath = f
   return {value, std::nullopt};
 }
 
-Component parseComponent(const Json& value) {
+Component parseComponent(const Json& value, SurfaceProfile profile) {
   require(value.is_object() && value.contains("id") && value.contains("component"), "An A2UI component needs an id and type.");
   Component component;
   component.id = identifier(value.at("id"), false);
@@ -254,15 +255,44 @@ Component parseComponent(const Json& value) {
       require(values.insert(choice).second, "A2UI selection options must have distinct values.");
       component.options.push_back({label(option.at("label")), choice});
     }
+  } else if (type == "NumberInput" && profile == SurfaceProfile::LocalLightEdit) {
+    fields(value, {"id", "component", "label", "value", "minimum", "maximum"}, {"unit"});
+    component.type = ComponentType::NumberInput;
+    component.label = label(value.at("label"));
+    component.value = parseBinding(value.at("value"), false, true);
+    require(value.at("minimum").is_number() && value.at("maximum").is_number(),
+            "A2UI numeric bounds must be numbers.");
+    const NumericRange range{value.at("minimum").get<double>(), value.at("maximum").get<double>()};
+    require(std::isfinite(range.minimum) && std::isfinite(range.maximum) && range.minimum <= range.maximum,
+            "A2UI numeric bounds must be finite and ordered.");
+    component.range = range;
+    if (const auto unit = value.find("unit"); unit != value.end())
+      component.unit = text(*unit, kMaxIdentifier);
   } else if (type == "Button") {
-    fields(value, {"id", "component", "label", "action"});
+    if (profile == SurfaceProfile::LocalLightEdit)
+      fields(value, {"id", "component", "label", "action"}, {"enabled"});
+    else
+      fields(value, {"id", "component", "label", "action"});
     component.type = ComponentType::Button;
     component.label = label(value.at("label"));
     const auto& action = value.at("action");
     fields(action, {"functionCall"});
     const auto& call = action.at("functionCall");
     fields(call, {"@call"});
-    require(call.at("@call") == "refreshGpuTimings", "Unsupported A2UI button action.");
+    const auto& name = text(call.at("@call"), kMaxIdentifier);
+    if (profile == SurfaceProfile::Editor && name == "refreshGpuTimings")
+      component.action = Action::RefreshGpuTimings;
+    if (profile == SurfaceProfile::LocalLightEdit) {
+      if (name == "previewLightIntensity") component.action = Action::PreviewLightIntensity;
+      else if (name == "reviseLightIntensity") component.action = Action::ReviseLightIntensity;
+      else if (name == "applyLightIntensity") component.action = Action::ApplyLightIntensity;
+      else if (name == "rejectLightIntensity") component.action = Action::RejectLightIntensity;
+      if (const auto enabled = value.find("enabled"); enabled != value.end()) {
+        require(enabled->is_boolean(), "Expected an A2UI button enable flag.");
+        component.enabled = enabled->get<bool>();
+      }
+    }
+    require(component.action.has_value(), "Unsupported A2UI button action.");
   } else {
     throw std::invalid_argument("Unsupported A2UI component: " + type);
   }
@@ -296,12 +326,12 @@ void validateTree(const Components& components, const Component& component,
   for (const auto& child : component.children) validateTree(components, components.at(child), visited);
 }
 
-void updateComponents(Components& components, const Json& update) {
+void updateComponents(Components& components, const Json& update, SurfaceProfile profile) {
   require(update.is_array() && !update.empty() && update.size() <= kMaxComponents,
           "Expected a nonempty, bounded A2UI component array.");
   std::set<std::string, std::less<>> defined;
   for (const auto& row : update) {
-    auto component = parseComponent(row);
+    auto component = parseComponent(row, profile);
     const auto [id, inserted] = defined.insert(component.id);
     require(inserted, "An A2UI update defines the same component more than once.");
     components.insert_or_assign(*id, std::move(component));
@@ -356,7 +386,8 @@ bool SurfaceStore::apply(std::uint64_t generation, const Json& message) {
     if (kind == "createSurface") {
       fields(body, {"surfaceId", "catalogId"}, {"dataModel", "components"});
       const auto& id = identifier(body.at("surfaceId"), true);
-      require(text(body.at("catalogId"), kMaxText) == kCatalogId, "Unsupported A2UI catalog.");
+      const auto catalog = profile_ == SurfaceProfile::LocalLightEdit ? kLocalLightEditCatalogId : kCatalogId;
+      require(text(body.at("catalogId"), kMaxText) == catalog, "Unsupported A2UI catalog.");
       require(!surfaces_.contains(id), "An A2UI surface with this ID already exists.");
       require(surfaces_.size() < kMaxSurfaces, "Too many active A2UI surfaces.");
       Surface surface;
@@ -366,7 +397,7 @@ bool SurfaceStore::apply(std::uint64_t generation, const Json& message) {
         surface.dataModel = *model;
       }
       if (const auto components = body.find("components"); components != body.end())
-        updateComponents(surface.components, *components);
+        updateComponents(surface.components, *components, profile_);
       require(surfaceGeneration_ != std::numeric_limits<std::uint64_t>::max(), "A2UI surface generation exhausted.");
       surface.generation = surfaceGeneration_ + 1;
       surfaces_.emplace(id, std::move(surface));
@@ -381,7 +412,7 @@ bool SurfaceStore::apply(std::uint64_t generation, const Json& message) {
       require(current != surfaces_.end(), "A2UI update references an unknown surface.");
       if (kind == "updateComponents") {
         auto candidate = current->second.components;
-        updateComponents(candidate, body.at("components"));
+        updateComponents(candidate, body.at("components"), profile_);
         current->second.components = std::move(candidate);
       } else if (kind == "updateDataModel") {
         const auto path = body.find("path");
@@ -414,11 +445,30 @@ bool SurfaceStore::setSelection(std::uint64_t generation, std::string_view surfa
   const auto& select = entry->second;
   if (std::ranges::none_of(select.options, [value](const Option& option) { return option.value == value; }))
     return fail("A2UI selection is not a declared choice.");
+  return setControlValue(surface->second, select, value);
+}
+
+bool SurfaceStore::setNumberDraft(std::uint64_t generation, std::string_view surfaceId,
+                                  std::string_view componentId, std::string_view value) {
+  if (!checkSession(generation)) return false;
+  const auto surface = surfaces_.find(surfaceId);
+  if (surface == surfaces_.end()) return fail("A2UI numeric input references an unknown surface.");
+  const auto entry = surface->second.components.find(componentId);
+  if (entry == surface->second.components.end() || entry->second.type != ComponentType::NumberInput)
+    return fail("A2UI numeric input references an unknown control.");
+  if (value.size() > kMaxNumberDraft || value.find('\0') != std::string_view::npos) {
+    (void)setControlValue(surface->second, entry->second, {});
+    return fail("A2UI numeric input exceeds its field limit or contains NUL.");
+  }
+  return setControlValue(surface->second, entry->second, value);
+}
+
+bool SurfaceStore::setControlValue(Surface& surface, const Component& component, std::string_view value) {
   try {
-    auto candidate = surface->second.dataModel;
-    writeEntry(candidate, pointerTokens(*select.value.path), std::string(value));
+    auto candidate = surface.dataModel;
+    writeEntry(candidate, pointerTokens(*component.value.path), std::string(value));
     validateModel(candidate);
-    surface->second.dataModel = std::move(candidate);
+    surface.dataModel = std::move(candidate);
   } catch (const std::invalid_argument& error) {
     return fail(error.what());
   } catch (const Json::exception& error) {
@@ -435,8 +485,12 @@ std::optional<Action> SurfaceStore::activate(std::uint64_t generation, std::stri
   if (surface != surfaces_.end()) {
     const auto entry = surface->second.components.find(componentId);
     if (entry != surface->second.components.end() && entry->second.type == ComponentType::Button) {
+      if (!entry->second.enabled) {
+        lastError_ = "A2UI action is disabled.";
+        return std::nullopt;
+      }
       lastError_.clear();
-      return Action::RefreshGpuTimings;
+      return entry->second.action;
     }
   }
   lastError_ = "A2UI activation references an unknown button.";
