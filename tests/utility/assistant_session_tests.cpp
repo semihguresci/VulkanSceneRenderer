@@ -11,7 +11,6 @@
 #include <future>
 #include <limits>
 #include <mutex>
-#include <regex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -25,7 +24,12 @@ using Json = nlohmann::json;
 using namespace std::chrono_literals;
 
 constexpr auto kAnswerSurface = "assistant-gpu-timing-answer";
-constexpr auto kFixtureSummary = "The median summarizes typical pass cost, while the range shows its variation.";
+constexpr auto kFixtureSummary =
+    "The median describes a typical measured duration. The minimum and maximum show the observed spread.";
+constexpr auto kBoundsSummary =
+    "The minimum and maximum bound the sampled pass times. The median marks the middle of the ordered samples.";
+constexpr auto kRunSummary =
+    "These timings describe the selected pass for this run. The median summarizes a typical sample and the limits show the observed variation.";
 constexpr auto kGeminiFixtureKey = "unit-test-gemini-key";
 constexpr auto kPrivatePath = "F:/private-site/client-model.ifc";
 constexpr auto kPrivateCamera = "unsent-camera-frame";
@@ -81,7 +85,9 @@ void checkAnswerSchema(const Json& schema) {
   EXPECT_EQ(schema.at("required"), Json::array({"summary"}));
   EXPECT_EQ(schema.at("additionalProperties"), false);
   ASSERT_EQ(schema.at("properties").size(), 1u);
-  EXPECT_EQ(schema.at("properties").at("summary").at("type"), "string");
+  const auto& summary = schema.at("properties").at("summary");
+  EXPECT_EQ(summary.at("type"), "string");
+  EXPECT_EQ(summary.at("enum"), Json::array({kFixtureSummary, kBoundsSummary, kRunSummary}));
 }
 
 bool awaitCompletion(assistant::Session& session, std::chrono::milliseconds timeout = 2s) {
@@ -195,11 +201,7 @@ TEST(AssistantSession, RecordedLocalAndGeminiEnvelopesUseTheSameTypedInput) {
   EXPECT_FALSE(localBody.at("stream").get<bool>());
   const auto& responseFormat = localBody.at("response_format");
   EXPECT_EQ(responseFormat.at("type"), "json_schema");
-  const auto& localSchema = responseFormat.at("json_schema").at("schema");
-  checkAnswerSchema(localSchema);
-  const std::regex summaryPattern(localSchema.at("properties").at("summary").at("pattern").get<std::string>());
-  EXPECT_TRUE(std::regex_search(kFixtureSummary, summaryPattern));
-  EXPECT_FALSE(std::regex_search("The pass took 2.0 ms.", summaryPattern));
+  checkAnswerSchema(responseFormat.at("json_schema").at("schema"));
   checkDisclosedMeasurement(localInput);
 
   const auto geminiBody = Json::parse(geminiRequest.body);
@@ -303,19 +305,29 @@ TEST(AssistantSession, OnlyTheDeclaredSummaryCanBePublished) {
   EXPECT_EQ(secretEcho.message.find(kGeminiFixtureKey), std::string::npos);
 }
 
-TEST(AssistantSession, RejectsProviderAuthoredNumericClaims) {
-  constexpr auto numericClaim = "The median was 2.0 ms.";
-  const Json answer{{"summary", numericClaim}};
+TEST(AssistantSession, ProvidersCanOnlySelectAnApprovedTimingExplanation) {
   for (const auto& settings : {localSettings(), geminiSettings()}) {
-    const auto result = assistant::requestAnswer(settings, fixtureInput(),
-        [&](const assistant::HttpRequest&, std::stop_token) {
-          return assistant::HttpResponse{200, settings.provider == assistant::Provider::Gemini
-                                                   ? recordedGeminiResponse(answer)
-                                                   : recordedLocalResponse(answer)};
-        }, {}, [] { return std::string(kGeminiFixtureKey); });
-    EXPECT_EQ(result.status, assistant::Status::Failed);
-    EXPECT_FALSE(result.message.empty());
-    EXPECT_EQ(result.message.find(numericClaim), std::string::npos);
+    const auto request = [&](const char* summary) {
+      return assistant::requestAnswer(settings, fixtureInput(),
+          [&](const assistant::HttpRequest&, std::stop_token) {
+            const Json answer{{"summary", summary}};
+            return assistant::HttpResponse{200, settings.provider == assistant::Provider::Gemini
+                                                     ? recordedGeminiResponse(answer)
+                                                     : recordedLocalResponse(answer)};
+          }, {}, [] { return std::string(kGeminiFixtureKey); });
+    };
+    for (const auto* summary : {kFixtureSummary, kBoundsSummary, kRunSummary}) {
+      const auto accepted = request(summary);
+      EXPECT_EQ(accepted.status, assistant::Status::Complete);
+      EXPECT_EQ(accepted.message, summary);
+    }
+    for (const auto* summary : {"The median was 2.0 ms.", "The median was \xC2\xBD ms.",
+                                "The pass was surprisingly fast."}) {
+      const auto rejected = request(summary);
+      EXPECT_EQ(rejected.status, assistant::Status::Failed);
+      EXPECT_FALSE(rejected.message.empty());
+      EXPECT_EQ(rejected.message.find(summary), std::string::npos);
+    }
   }
 }
 

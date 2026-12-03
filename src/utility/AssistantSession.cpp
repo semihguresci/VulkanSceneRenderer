@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
@@ -15,13 +16,17 @@ namespace {
 using Json = nlohmann::json;
 using namespace std::chrono_literals;
 constexpr std::size_t kMaxReplyBytes = 1024 * 1024;
-constexpr std::size_t kMaxSummaryBytes = 1024;
 constexpr std::string_view kAnswerSurface = "assistant-gpu-timing-answer";
+// Each explanation applies to any completed receipt. Numerical values are
+// projected directly from the receipt, so the provider cannot reinterpret them.
+constexpr std::array<std::string_view, 3> kSummaries{
+    "The median describes a typical measured duration. The minimum and maximum show the observed spread.",
+    "The minimum and maximum bound the sampled pass times. The median marks the middle of the ordered samples.",
+    "These timings describe the selected pass for this run. The median summarizes a typical sample and the limits show the observed variation.",
+};
 constexpr std::string_view kInstruction =
-    "Explain the timing in one short sentence, using words only. "
-    "Describe the median as a typical duration and the interval from minimum to maximum as the measured spread. "
-    "Example: The median describes a typical frame, while the interval shows how much this pass varied. "
-    "Return a JSON object with one string field, summary. The editor displays the values separately.";
+    "Choose the explanation in the summary schema that best helps interpret this GPU pass measurement. "
+    "The editor displays the measured values separately.";
 
 bool letterOrDigit(unsigned char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
@@ -64,11 +69,9 @@ std::string_view text(const Json& value) {
   return value.is_string() ? std::string_view(value.get_ref<const std::string&>()) : std::string_view{};
 }
 
-Json summarySchema(Provider provider) {
-  Json summary{{"type", "string"}};
-  if (provider == Provider::Local) summary["pattern"] = R"(^[^0-9\r\n]+$)";
+Json summarySchema() {
   return {{"type", "object"}, {"required", Json::array({"summary"})}, {"additionalProperties", false},
-          {"properties", {{"summary", std::move(summary)}}}};
+          {"properties", {{"summary", {{"type", "string"}, {"enum", kSummaries}}}}}};
 }
 
 HttpRequest providerRequest(const Settings& settings, const GpuTimingInput& input, std::string key) {
@@ -82,7 +85,7 @@ HttpRequest providerRequest(const Settings& settings, const GpuTimingInput& inpu
                     {"contents", Json::array({{{"role", "user"}, {"parts", Json::array({{{"text", task}}})}}})},
                     {"generationConfig", {{"candidateCount", 1}, {"maxOutputTokens", 1024},
                                           {"responseMimeType", "application/json"},
-                                          {"responseJsonSchema", summarySchema(settings.provider)}}}};
+                                          {"responseJsonSchema", summarySchema()}}}};
     return {HttpTarget::Gemini,
             "https://generativelanguage.googleapis.com/v1beta/models/" + settings.model + ":generateContent",
             body.dump(), std::move(key), connectionTimeout, settings.timeout, kMaxReplyBytes};
@@ -92,7 +95,7 @@ HttpRequest providerRequest(const Settings& settings, const GpuTimingInput& inpu
                                              {{"role", "user"}, {"content", task}}})},
                   {"response_format", {{"type", "json_schema"},
                                        {"json_schema", {{"name", "gpu_timing_answer"},
-                                                        {"schema", summarySchema(settings.provider)}}}}}};
+                                                        {"schema", summarySchema()}}}}}};
   return {HttpTarget::Loopback, "http://127.0.0.1:" + std::to_string(settings.localPort) + "/v1/chat/completions",
           body.dump(), {}, connectionTimeout, settings.timeout, kMaxReplyBytes};
 }
@@ -219,9 +222,8 @@ Result requestAnswer(const Settings& settings, const GpuTimingInput& input, cons
     try {
       const auto answer = parseJson(responseText(parseJson(reply.body), settings.provider));
       const auto summary = text(member(answer, "summary"));
-      if (!answer.is_object() || answer.size() != 1 || summary.size() > kMaxSummaryBytes ||
-          summary.find_first_not_of(' ') == std::string_view::npos ||
-          std::ranges::any_of(summary, [](unsigned char c) { return c < ' ' || c == 127 || (c >= '0' && c <= '9'); }) ||
+      if (!answer.is_object() || answer.size() != 1 ||
+          std::ranges::find(kSummaries, summary) == kSummaries.end() ||
           (!request.apiKey.empty() && summary.find(request.apiKey) != std::string_view::npos))
         return invalidReply();
       return {Status::Complete, std::string(summary)};
