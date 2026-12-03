@@ -60,6 +60,7 @@
 #include "Container/utility/BimRelationshipBrowserCache.h"
 #include "Container/utility/CameraPlacementUi.h"
 #include "Container/utility/PhotoRegistrationUi.h"
+#include "Container/utility/DatasetRecipeUi.h"
 #include "Container/utility/ContentFingerprint.h"
 #include "Container/utility/SurveyDeviation.h"
 #include "Container/utility/SurveyRegistration.h"
@@ -105,6 +106,8 @@ struct RendererTelemetryView;
 } // namespace container::renderer
 
 namespace container::ui {
+
+inline constexpr const char* kDatasetRecipeWindow = "Dataset Recipe";
 
 class OpenVdbAuthoringPanel;
 namespace bcf {
@@ -1725,6 +1728,18 @@ public:
       const GuiPanelBounds &workArea, const PhotoRegistrationUiState &state);
   void drawPhotoRegistrationViewportOverlay(
       const GuiPanelBounds &bounds, const PhotoRegistrationUiState &state) const;
+  void setDatasetRecipeVisible(bool visible) {
+    datasetRecipeVisible_ = visible;
+    datasetRecipeFocusRequested_ = visible;
+  }
+  [[nodiscard]] bool datasetRecipeVisible() const { return datasetRecipeVisible_; }
+  void setDatasetRecipeState(DatasetRecipeState state) { datasetRecipeState_ = std::move(state); }
+  [[nodiscard]] const DatasetRecipeState& datasetRecipeState() const { return datasetRecipeState_; }
+  void submitDatasetRecipeRequest(DatasetRecipeRequest request) { datasetRecipeRequest_ = std::move(request); }
+  [[nodiscard]] std::optional<DatasetRecipeRequest> consumeDatasetRecipeRequest() {
+    return std::exchange(datasetRecipeRequest_, std::nullopt);
+  }
+  void drawDatasetRecipePanel();
   [[nodiscard]] container::renderer::MeasurementSnapKind measureSnapMode() const;
   [[nodiscard]] float measureSnapRadiusPixels() const;
   [[nodiscard]] bool measurementSelectsSurfaces() const;
@@ -3020,6 +3035,10 @@ private:
   std::optional<robotics::SensorCameraSettings> photoRegistrationCalibration_;
   std::optional<glm::dvec2> photoRegistrationPendingPixel_;
   std::string photoRegistrationPhotoPath_, photoRegistrationDocumentPath_, photoRegistrationPickerError_;
+  bool datasetRecipeVisible_{}, datasetRecipeFocused_{}, datasetRecipeFocusRequested_{};
+  DatasetRecipeState datasetRecipeState_;
+  std::optional<DatasetRecipeRequest> datasetRecipeRequest_;
+  std::shared_ptr<DatasetRecipePanelState> datasetRecipePanel_;
   std::optional<AssemblyPartsCommand> assemblyPartsModal_;
   bool assemblyPartsOpenModal_{}, assemblyPartsReplaceExport_{};
   std::optional<ViewportTool> measurementToolChange_{};

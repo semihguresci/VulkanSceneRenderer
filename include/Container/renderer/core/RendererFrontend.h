@@ -131,7 +131,7 @@ class OpenVdbVolumeSequence;
 class OpenVdbAsyncVolumeSequence;
 class OpenVdbSequencePlayback;
 }
-namespace container::robotics { struct GltfSensorLabelIdentity; }
+namespace container::robotics { struct GltfSensorLabelIdentity; struct CameraPlacementCandidate; }
 namespace container::physics {
 class PhysicsScene;
 class PhysicsElementBindings;
@@ -904,6 +904,8 @@ private:
   std::shared_ptr<CameraPlacementState> cameraPlacement_;
   struct PhotoRegistrationState;
   std::shared_ptr<PhotoRegistrationState> photoRegistration_;
+  struct DatasetRecipeSession;
+  std::shared_ptr<DatasetRecipeSession> datasetRecipe_;
   std::optional<geometry::gltf::AnimatedCameraState> photoRegistrationCamera_;
   struct BimClashState {
     enum class Status { Idle, Running, Complete, Cancelled, Failed };
@@ -1457,6 +1459,12 @@ private:
   void drawPhotoRegistration(const ui::GuiPanelBounds& workArea, const ui::GuiPanelBounds& viewport);
   void retirePhotoRegistrationPreviews();
   void shutdownPhotoRegistration();
+  void processDatasetRecipe();
+  void publishDatasetRecipeState();
+  void retireDatasetRecipePreview();
+  void shutdownDatasetRecipe();
+  [[nodiscard]] robotics::CameraPlacementCandidate viewportCameraPlacement(VkExtent2D extent,
+      double metresPerRendererUnit) const;
   [[nodiscard]] std::filesystem::path photoRegistrationModelPath() const;
   void stopIfcFederation();
   void retireIfcSiteMapPreview();

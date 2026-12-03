@@ -183,8 +183,7 @@ bool sameComponent(const fs::path& lhs, const fs::path& rhs) {
 #endif
 }
 
-fs::path packageFile(const fs::path& root, const fs::path& base, std::string_view reference,
-                     std::string_view context, bool allowParent = false) {
+fs::path packageReference(std::string_view reference, std::string_view context, bool allowParent = false) {
   require(!reference.empty() && stringLength(reference) <= 4096 && !controlledText(reference) &&
           reference.find_first_of("\\:") == std::string_view::npos,
           context, "expected a relative file path with forward slashes");
@@ -192,8 +191,13 @@ fs::path packageFile(const fs::path& root, const fs::path& base, std::string_vie
   const auto filePart = [](std::string_view value) { return !value.empty() && value != "." && value != ".."; };
   require(!parts.front().empty() && filePart(parts.back()) &&
           (allowParent || std::ranges::all_of(parts, filePart)), context, "expected a relative file");
+  return util::pathFromUtf8(reference);
+}
+
+fs::path packageFile(const fs::path& root, const fs::path& base, std::string_view reference,
+                     std::string_view context, bool allowParent = false) {
   std::error_code error;
-  const auto resolved = fs::canonical(base / util::pathFromUtf8(reference), error);
+  const auto resolved = fs::canonical(base / packageReference(reference, context, allowParent), error);
   require(!error && fs::is_regular_file(resolved, error), context, "file does not exist: " + std::string(reference));
   const auto matching = std::mismatch(root.begin(), root.end(), resolved.begin(), resolved.end(), sameComponent);
   require(matching.first == root.end() && matching.second != resolved.end(), context,
@@ -233,6 +237,17 @@ Json fingerprintJson(const ContentFingerprint& input) {
   return {{"sha256", input.digest}, {"byteSize", input.byteSize}};
 }
 
+Json documentFingerprint(std::string_view bytes) {
+  return fingerprintJson(util::FingerprintContent(std::span(
+      reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size())));
+}
+
+Json draftFingerprint(const Json& document, std::string_view context) {
+  const auto bytes = serializeRecipeDocument(document);
+  require(bytes.size() <= maxMetadata, context, "JSON exceeds the 16 MiB limit");
+  return documentFingerprint(bytes);
+}
+
 std::pair<Json, Json> readDocument(const fs::path& path, std::string_view context) {
   std::error_code error;
   const auto size = fs::file_size(path, error);
@@ -242,9 +257,7 @@ std::pair<Json, Json> readDocument(const fs::path& path, std::string_view contex
   require(stream.is_open(), context, "could not open file " + util::pathToUtf8(path));
   const auto bytes = readBounded(stream, static_cast<size_t>(size) + 1, context);
   require(bytes.size() == size, context, "JSON file size changed while reading");
-  const auto hash = util::FingerprintContent(std::span(
-      reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()));
-  return {parse(bytes, context), fingerprintJson(hash)};
+  return {parse(bytes, context), documentFingerprint(bytes)};
 }
 
 void checkFingerprint(const Json& expected, const Json& computed, std::string_view context) {
@@ -500,7 +513,8 @@ struct Source {
   Json sceneSource;
 };
 
-Source source(const fs::path& root, const Json& value, const ClassMap& classMap) {
+Source source(const fs::path& root, const Json& value, const ClassMap& classMap,
+              const Json* draftLabels, std::vector<Json>* documents) {
   keys(value, "source", {"id", "group", "asset", "labels", "sceneIndex", "metersPerSourceUnit", "sampleCount"},
        {"materialVariants", "objectPoses"});
   const auto& id = string(value["id"], "source.id");
@@ -531,11 +545,14 @@ Source source(const fs::path& root, const Json& value, const ClassMap& classMap)
   std::ranges::sort(result.poses, {}, &Pose::nodeIndex);
 
   result.assetPath = packageFile(root, root, string(value["asset"], "source.asset"), "source.asset");
-  result.labelsPath = packageFile(root, root, string(value["labels"], "source.labels"), "source.labels");
+  const auto& labelReference = string(value["labels"], "source.labels");
+  result.labelsPath = draftLabels ? root / packageReference(labelReference, "source.labels")
+                                 : packageFile(root, root, labelReference, "source.labels");
   const auto extension = lowerAscii(util::pathToUtf8(result.assetPath.extension()));
   require(extension == ".gltf" || extension == ".glb", "source.asset", "expected a glTF or GLB file");
   const auto asset = util::FingerprintFileContent(result.assetPath);
-  const auto [labels, labelHash] = readDocument(result.labelsPath, "source.labels");
+  const auto [labels, labelHash] = draftLabels ? std::pair{*draftLabels, draftFingerprint(*draftLabels, "source.labels")}
+                                              : readDocument(result.labelsPath, "source.labels");
   version(labels, "container.gltf-sensor-labels", "source.labels");
   for (const auto& [classId, className] : classes(fieldOr(labels, "classes", empty), "source.labels.classes")) {
     const auto expected = classMap.find(classId);
@@ -578,6 +595,7 @@ Source source(const fs::path& root, const Json& value, const ClassMap& classMap)
   result.receipt = {{"id", id}, {"group", group}, {"sceneIndex", scene}, {"metersPerSourceUnit", scale},
                     {"asset", std::move(assetReceipt)}, {"labels", std::move(labelReceipt)},
                     {"dependencies", dependencies}};
+  if (documents) documents->push_back(labels);
   return result;
 }
 
@@ -624,6 +642,10 @@ size_t choice(uint64_t seed, std::string_view label, size_t count) {
 
 } // namespace
 
+std::string serializeRecipeDocument(const Json& document) {
+  return document.dump(2) + '\n';
+}
+
 struct Recipe::Impl {
   uint64_t seed{};
   uint32_t sampleCount{};
@@ -632,12 +654,23 @@ struct Recipe::Impl {
   std::map<std::string, Source, std::less<>> sources;
   std::vector<const Source*> ordered;
 
-  explicit Impl(const fs::path& path) {
+  explicit Impl(const fs::path& path, RecipeDocuments* authored) {
     std::error_code error;
     const auto file = fs::canonical(path, error);
     require(!error, "recipe", "file does not exist: " + util::pathToUtf8(path));
-    const auto root = file.parent_path();
     const auto [document, digest] = readDocument(file, "recipe");
+    load(file.parent_path(), document, digest, nullptr, {}, authored);
+  }
+
+  Impl(const fs::path& directory, const Json& document, const Json& taxonomy, std::span<const Json> labels) {
+    std::error_code error;
+    const auto root = fs::canonical(directory, error);
+    require(!error && fs::is_directory(root), "recipe", "package directory does not exist");
+    load(root, document, draftFingerprint(document, "recipe"), &taxonomy, labels, nullptr);
+  }
+
+  void load(const fs::path& root, const Json& document, const Json& digest,
+            const Json* taxonomy, std::span<const Json> labels, RecipeDocuments* authored) {
     version(document, recipeSchema, "recipe");
     keys(document, "recipe", {"schema", "version", "units", "seed", "classMap", "camera", "channels",
                               "sources", "splits", "appearance"});
@@ -649,12 +682,15 @@ struct Recipe::Impl {
     receipt["version"] = 1;
     receipt["seed"] = std::to_string(seed);
     const auto& classReference = string(document["classMap"], "classMap");
-    auto [classDocument, classHash] = readDocument(packageFile(root, root, classReference, "classMap"), "classMap");
+    if (taxonomy) static_cast<void>(packageReference(classReference, "classMap"));
+    auto [classDocument, classHash] = taxonomy ? std::pair{*taxonomy, draftFingerprint(*taxonomy, "classMap")}
+        : readDocument(packageFile(root, root, classReference, "classMap"), "classMap");
     version(classDocument, "container.sensor-class-map", "classMap");
     keys(classDocument, "classMap", {"schema", "version", "classes"});
     const auto classMap = classes(classDocument["classes"], "classMap.classes");
     classReceipt = std::move(classHash);
     classReceipt["path"] = classReference;
+    if (authored) *authored = {document, std::move(classDocument), {}};
 
     camera = detail::camera(document["camera"]);
     std::tie(lighting, backgrounds) = appearance(document["appearance"]);
@@ -670,8 +706,11 @@ struct Recipe::Impl {
 
     std::set<std::string> groups, foldedGroups, foldedSources;
     std::map<std::string, std::string> assetGroups;
-    for (const auto& entry : array(document["sources"], "sources", 1)) {
-      auto item = source(root, entry, classMap);
+    const auto& entries = array(document["sources"], "sources", 1);
+    require(!taxonomy || labels.size() == entries.size(), "sources", "expected one label map per source");
+    for (size_t index = 0; index < entries.size(); ++index) {
+      auto item = source(root, entries[index], classMap, taxonomy ? &labels[index] : nullptr,
+                         authored ? &authored->labels : nullptr);
       const auto id = item.receipt["id"].get<std::string>();
       const auto& group = item.receipt["group"].get_ref<const std::string&>();
       require(foldedSources.insert(lowerAscii(id)).second, "sources", "duplicate source ID");
@@ -702,9 +741,20 @@ struct Recipe::Impl {
   }
 };
 
-Recipe::Recipe(const fs::path& path) {
+Recipe::Recipe(const fs::path& path, RecipeDocuments* documents) {
   try {
-    impl_ = std::make_unique<Impl>(path);
+    impl_ = std::make_unique<Impl>(path, documents);
+  } catch (const CaptureError&) {
+    throw;
+  } catch (const std::exception& error) {
+    invalid("recipe", error.what());
+  }
+}
+
+Recipe::Recipe(const fs::path& packageRoot, const Json& document,
+               const Json& taxonomy, std::span<const Json> labels) {
+  try {
+    impl_ = std::make_unique<Impl>(packageRoot, document, taxonomy, labels);
   } catch (const CaptureError&) {
     throw;
   } catch (const std::exception& error) {
