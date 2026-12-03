@@ -25,6 +25,8 @@ from msaa_attachment_capabilities_runtime_regression import VALIDATION, verify_l
 CORNELL = runtime.REPO_ROOT / "models/validation/cornell_box_local_light.gltf"
 LAYER_MANIFEST = "VkLayer_khronos_validation.json"
 FALLBACK_SKY = ("--sky", "plain", "--sky-horizon", "0", "0", "0")
+FORCED_NO_RAY_QUERY_REASON = "DDGI unavailable: ray queries (disabled by configuration)"
+GENERIC_CAPABILITY_REASON = "DDGI unavailable: ray queries, descriptor limits or atlas formats unsupported"
 require = runtime.require
 
 
@@ -103,16 +105,20 @@ def check_route(gi, preference):
 
 def check_fallback(state, *, forced_off):
     gi = state["ddgi"]
-    require(gi["enabled"] and not gi["supported"] and not gi["active"] and gi["status"],
+    reason = gi["status"]
+    require(gi["enabled"] and not gi["supported"] and not gi["active"] and isinstance(reason, str) and reason.strip(),
             "The unavailable DDGI request did not produce a raster fallback reason")
     require(not any(gi[key] for key in ("updatedProbes", "tracedRays", "updateFrame",
                     "asyncSubmittedUpdates", "asyncPublishedUpdates")),
             "Unavailable DDGI did work")
     if forced_off:
         require(not state["rayShadows"]["supported"] and not state["rayShadows"]["active"] and
-                "ray quer" in gi["status"].lower().replace("-", " "),
-                "Force-disabled ray queries did not report the raster fallback")
-    return gi["status"]
+                reason == FORCED_NO_RAY_QUERY_REASON,
+                f"Force-disabled ray queries must report {FORCED_NO_RAY_QUERY_REASON!r}, got {reason!r}")
+    else:
+        require(reason.strip().casefold() != GENERIC_CAPABILITY_REASON.casefold(),
+                f"Capability fallback must report a specific reason, got {reason!r}")
+    return reason
 
 
 def read_telemetry(report, image, telemetry, technique, revision):

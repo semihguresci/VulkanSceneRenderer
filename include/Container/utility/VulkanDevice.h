@@ -79,6 +79,10 @@ class VulkanDevice {
   [[nodiscard]] bool rayQueriesEnabled() const noexcept {
     return rayQueriesEnabled_;
   }
+  [[nodiscard]] std::string_view rayQueryUnavailableReason() const noexcept {
+    return createInfo_.enableRayQueries ? rayQuerySupport_.unavailableReason()
+                                       : "disabled by configuration";
+  }
   // These capabilities describe what the logical device actually enabled.
   [[nodiscard]] bool accelerationStructureSupported() const noexcept { return accelerationStructureEnabled_; }
   [[nodiscard]] bool rayTracingPipelineSupported() const noexcept { return rayTracingPipelineEnabled_; }

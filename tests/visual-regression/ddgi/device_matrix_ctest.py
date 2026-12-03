@@ -8,7 +8,7 @@ from device_matrix_validation import VALIDATION_INSERTION, require_sync_validati
 
 CPU_TESTS = (
     "ddgi_python_regressions",
-    "ddgi_probe_volume_tests", "ddgi_settings_tests", "ddgi_volume_fit_tests",
+    "ddgi_probe_volume_tests", "ddgi_settings_tests", "ddgi_device_support_tests", "ddgi_volume_fit_tests",
     "ddgi_scene_bounds_tests", "ddgi_volume_set_tests", "ddgi_priority_scheduler_tests",
     "ddgi_preset_tests", "ddgi_async_history_tests", "ddgi_volume_placement_tests",
     "ddgi_bim_room_plan_tests", "bim_ddgi_rooms_tests", "ddgi_volume_scroll_tests",

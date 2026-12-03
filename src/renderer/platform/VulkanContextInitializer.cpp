@@ -211,15 +211,12 @@ VulkanContextResult VulkanContextInitializer::initialize(
     }
 
     const auto& enabled                 = result.deviceWrapper->enabledFeatures();
-    const auto &raySupport = result.deviceWrapper->rayQuerySupport();
+    const bool rayQueriesEnabled = result.deviceWrapper->rayQueriesEnabled();
     container::log::ContainerLogger::instance().renderer()->info(
         "Ray queries: {} ({})",
-        result.deviceWrapper->rayQueriesEnabled() ? "enabled" : "disabled",
-        raySupport.supported()
-            ? (config_.enableRayQueries
-                   ? "supported; raster lighting remains default"
-                   : "disabled by configuration")
-            : raySupport.unavailableReason());
+        rayQueriesEnabled ? "enabled" : "disabled",
+        rayQueriesEnabled ? "supported; raster lighting remains default"
+                          : result.deviceWrapper->rayQueryUnavailableReason());
     container::log::ContainerLogger::instance().renderer()->info(
         "Vulkan ray tracing pipeline: {}",
         result.deviceWrapper->rayTracingPipelineSupported() ? "enabled" : "unavailable");

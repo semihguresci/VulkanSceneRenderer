@@ -242,7 +242,7 @@ class DeviceMatrixTests(unittest.TestCase):
                         forced = "--no-ray-query" in case.extra
                         calls.append((case.technique, forced, environment["CONTAINER_DDGI_ASYNC_QUEUE"],
                                       case.extra[case.extra.index("--sky"):] if "--sky" in case.extra else ()))
-                        supported, reason = False, "Ray queries unavailable"
+                        supported, reason = False, correctness_lane.FORCED_NO_RAY_QUERY_REASON
                         if not forced:
                             if case.technique == "forward-raster":
                                 supported, reason = forward_supported, forward_reason
@@ -290,6 +290,25 @@ class DeviceMatrixTests(unittest.TestCase):
                     else:
                         message = "disagree" if forward_supported else "Capability fallback must report a reason"
                         self.assertIn(message, result["failure"])
+
+    def test_fallback_requires_specific_reason_for_the_actual_cause(self):
+        disabled = "DDGI unavailable: ray queries (disabled by configuration)"
+        limit = "DDGI unavailable: maxBoundDescriptorSets is 4 (requires 5)"
+        extension = "DDGI unavailable: ray queries (missing VK_KHR_ray_query)"
+        generic = "DDGI unavailable: ray queries, descriptor limits or atlas formats unsupported"
+        state = {"ddgi": {"enabled": True, "supported": False, "active": False, "updatedProbes": 0,
+                          "tracedRays": 0, "updateFrame": 0, "asyncSubmittedUpdates": 0, "asyncPublishedUpdates": 0},
+                 "rayShadows": {"supported": False, "active": False}}
+        for reason, forced_off, accepted in ((disabled, True, True), (limit, False, True), (extension, False, True),
+                                             (extension, True, False), (generic, True, False),
+                                             (generic, False, False), (" ", False, False)):
+            state["ddgi"]["status"] = reason
+            with self.subTest(reason=reason, forced_off=forced_off):
+                if accepted:
+                    self.assertEqual(correctness_lane.check_fallback(state, forced_off=forced_off), reason)
+                else:
+                    with self.assertRaises(AssertionError):
+                        correctness_lane.check_fallback(state, forced_off=forced_off)
 
     def test_timing_reports_and_verifies_optional_adapter_uuid(self):
         with tempfile.TemporaryDirectory() as directory:

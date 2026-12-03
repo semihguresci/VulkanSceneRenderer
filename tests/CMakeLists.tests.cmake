@@ -681,6 +681,12 @@ target_sources(ddgi_settings_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/renderer/lighting/DdgiVolumeSet.cpp
 )
 
+add_custom_test(ddgi_device_support_tests
+    ${TEST_RENDERER_LIGHTING_DIR}/ddgi_device_support_tests.cpp "" ${TEST_RESULTS_DIR}
+    Dep_Math Vulkan::Headers
+)
+set_tests_properties(ddgi_device_support_tests PROPERTIES LABELS "cpu;ddgi")
+
 add_custom_test(ddgi_volume_fit_tests
     ${TEST_RENDERER_LIGHTING_DIR}/ddgi_volume_fit_tests.cpp "" ${TEST_RESULTS_DIR}
     Dep_Math

@@ -72,8 +72,11 @@ and capture adapter matches. Keep the other files alongside it.
   output and fresh GoogleTest XML where applicable.
 - `correctness/` retains renderer logs, captures, telemetry, actual queue
   routes, and the reasons for unsupported paths. Capability fallback requires
-  a raster capture with a reported reason and zero DDGI work. The fallback
-  uses a flat sky, and every sampled runtime PNG must show spatial contrast
+  a raster capture with a device-specific reason and zero DDGI work. The
+  `--no-ray-query` case reports that ray queries were disabled by configuration.
+  Descriptor failures name the Vulkan limit and show its reported and required
+  values. The raster read layouts require 4,143 resources per fragment stage.
+  The fallback uses a flat sky, and every sampled runtime PNG must show spatial contrast
   within a color channel.
 - Validated launches use private Khronos layer settings and discard inherited
   validation overrides. The startup, GPU contract, and native correctness
