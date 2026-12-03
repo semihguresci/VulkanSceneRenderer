@@ -74,3 +74,27 @@ has a 0.0003 m absolute tolerance. Scene-linear RGB and normal components
 have a 0.003 absolute tolerance. These tolerances allow small floating-point
 differences. The report identifies pixels and channels outside them for
 investigation. ID differences are recorded separately.
+
+## Measured Windows run
+
+The Release build at `96e5f2b0` ran on Windows 11 with an AMD Ryzen 9 3900X
+and an NVIDIA GeForce RTX 2080 SUPER using driver 610.88. Each workload
+ran twice and exported 20 frames per launch. The local Vulkan inventory
+enumerated the NVIDIA device. AMD and Intel GPU results are untested.
+[Machine-readable Windows results](../tests/benchmarks/results/dataset-capture-windows-nvidia.json)
+
+| Workload | Image size | Labelled instances | Median dataset size | Median end-to-end rate |
+| --- | ---: | ---: | ---: | ---: |
+| Small | 320 × 240 | 3 | 52.86 MiB | 7.24 frames/s |
+| Multi-instance | 640 × 480 | 768 | 211.22 MiB | 6.52 frames/s |
+
+| Workload | Median GPU scene | Median GPU readback | Median CPU encode | Median publication |
+| --- | ---: | ---: | ---: | ---: |
+| Small | 0.46 ms | 10.61 ms | 8.91 ms | 16.20 ms |
+| Multi-instance | 0.82 ms | 35.68 ms | 37.51 ms | 58.40 ms |
+
+Peak process working sets were 461.63 MiB and 212.67 MiB. Sampled peaks for
+device-local VMA allocations were 1.31 GiB and 1.40 GiB. Comparing the complete
+repeated captures covered 7,680,000 pixels. Both workloads had zero class or
+instance ID differences, zero calibration differences and zero numeric deltas
+in the seven floating-point channels.

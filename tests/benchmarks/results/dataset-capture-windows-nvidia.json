@@ -1,0 +1,386 @@
+{
+  "schema": "container.dataset-capture-benchmark",
+  "version": 1,
+  "passed": true,
+  "host": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "architecture": "AMD64",
+    "cpu": "AMD Ryzen 9 3900X 12-Core Processor",
+    "logicalCpus": 24,
+    "physicalMemoryBytes": 34305011712
+  },
+  "renderer": {
+    "build": {
+      "compiler": "MSVC-19.51.36260.0",
+      "configuration": "Release",
+      "revision": "96e5f2b02559808ee24062e0c14fd43a73de2240"
+    },
+    "device": {
+      "apiVersion": 4211029,
+      "deviceId": 7809,
+      "driverId": 4,
+      "driverInfo": "610.88",
+      "driverName": "NVIDIA",
+      "driverVersion": 2559967232,
+      "name": "NVIDIA GeForce RTX 2080 SUPER",
+      "vendorId": 4318
+    },
+    "executableSha256": "b891051662c26c838a9cd9139552cf8146ef0d78129906ea6aac6f6eff7ec960"
+  },
+  "inventory": {
+    "status": "enumerated",
+    "devices": [
+      {
+        "vendorId": 4318,
+        "deviceId": 7809,
+        "name": "NVIDIA GeForce RTX 2080 SUPER",
+        "driver": "610.88"
+      }
+    ]
+  },
+  "hardware": {
+    "nvidia": {
+      "status": "measured",
+      "device": "NVIDIA GeForce RTX 2080 SUPER"
+    },
+    "amd": {
+      "status": "untested",
+      "reason": "no accessible Vulkan device enumerated"
+    },
+    "intel": {
+      "status": "untested",
+      "reason": "no accessible Vulkan device enumerated"
+    }
+  },
+  "scope": {
+    "stages": "measured frames only after the in-process warm-up",
+    "endToEnd": "all exported frames divided by full process wall time, including warm-up and final drain",
+    "memory": "OS process high-water mark and sampled renderer VMA allocation bytes"
+  },
+  "cases": {
+    "small": {
+      "fixtureSha256": {
+        "camera.json": "503bd7f5c9b9dcd61c5350c27fcb8cd60580c0f8ed457aba0b0044f8e8fee125",
+        "fixture.json": "d21c1d789cf8b20523b6ea9e6bdb9a3644f1d13eb0ceb83c452161e64cba4a84",
+        "labels.json": "0e62a4fb1c073f61244736765480b2c755f7d70bb6d36420787c0904928975c0",
+        "scene.bin": "a5cfb6fe49b731b8881980dcd79aa9abbed78e294b226dfd1dc24297ad507545",
+        "scene.gltf": "a8a6f2b0da8d25dfe29b24ffbf819ae54ef82b2e20d19dfc2e3aa06ca157f8c0"
+      },
+      "width": 320,
+      "height": 240,
+      "channels": [
+        "R",
+        "G",
+        "B",
+        "Z",
+        "InstanceID",
+        "ClassID",
+        "N.X",
+        "N.Y",
+        "N.Z"
+      ],
+      "labelledInstances": 3,
+      "analyticProbesPerFrame": 5,
+      "warmupFramesPerRun": 4,
+      "measuredFramesPerRun": 16,
+      "runs": 2,
+      "datasetBytes": {
+        "count": 2,
+        "min": 55424066,
+        "median": 55424066.0,
+        "p95": 55424066,
+        "max": 55424066
+      },
+      "processSeconds": {
+        "count": 2,
+        "min": 1.4505815000011353,
+        "median": 15.033669700002065,
+        "p95": 28.616757900002995,
+        "max": 28.616757900002995
+      },
+      "endToEndFramesPerSecond": {
+        "count": 2,
+        "min": 0.6988911906054147,
+        "median": 7.243232673100248,
+        "p95": 13.787574155595081,
+        "max": 13.787574155595081
+      },
+      "peakHostResidentBytes": {
+        "count": 2,
+        "min": 196526080,
+        "median": 340289536.0,
+        "p95": 484052992,
+        "max": 484052992
+      },
+      "sampledPeakDeviceLocalBytes": {
+        "count": 2,
+        "min": 1408887024,
+        "median": 1408887024.0,
+        "p95": 1408887024,
+        "max": 1408887024
+      },
+      "sampledPeakVmaAllocationBytes": {
+        "count": 2,
+        "min": 1414421168,
+        "median": 1414421168.0,
+        "p95": 1414421168,
+        "max": 1414421168
+      },
+      "stageMilliseconds": {
+        "gpuSceneRenderMs": {
+          "count": 32,
+          "min": 0.384608,
+          "median": 0.460352,
+          "p95": 0.5888639999999999,
+          "max": 0.589088
+        },
+        "gpuCaptureMs": {
+          "count": 32,
+          "min": 9.832799999999999,
+          "median": 11.107295999999998,
+          "p95": 12.166176,
+          "max": 12.306336
+        },
+        "gpuRgbReadbackMs": {
+          "count": 32,
+          "min": 0.113024,
+          "median": 0.12904,
+          "p95": 0.14959999999999998,
+          "max": 0.342176
+        },
+        "gpuDepthLabelsReadbackMs": {
+          "count": 32,
+          "min": 9.328832,
+          "median": 10.493199999999998,
+          "p95": 11.571328,
+          "max": 11.658847999999999
+        },
+        "cpuRgbInvalidateMs": {
+          "count": 32,
+          "min": 0.0001,
+          "median": 0.0002,
+          "p95": 0.0007,
+          "max": 0.0011
+        },
+        "cpuDepthLabelsInvalidateMs": {
+          "count": 32,
+          "min": 0.0,
+          "median": 0.0001,
+          "p95": 0.0001,
+          "max": 0.0002
+        },
+        "cpuEncodeMs": {
+          "count": 32,
+          "min": 7.5062,
+          "median": 8.9138,
+          "p95": 9.3376,
+          "max": 9.3381
+        },
+        "cpuWriteMs": {
+          "count": 32,
+          "min": 12.0139,
+          "median": 16.198700000000002,
+          "p95": 22.2849,
+          "max": 23.9574
+        },
+        "gpuReadbackMs": {
+          "count": 32,
+          "min": 9.443328000000001,
+          "median": 10.607408,
+          "p95": 11.773152,
+          "max": 11.913504
+        },
+        "cpuReadbackInvalidateMs": {
+          "count": 32,
+          "min": 0.0002,
+          "median": 0.00030000000000000003,
+          "p95": 0.0008,
+          "max": 0.0011
+        }
+      },
+      "repeatParity": [
+        {
+          "passed": true,
+          "comparedPixels": 1536000,
+          "edgeMaskPixels": 0,
+          "idMismatches": {
+            "ClassID": 0,
+            "InstanceID": 0
+          },
+          "maximumFloatAbsoluteError": {
+            "R": 0,
+            "G": 0,
+            "B": 0,
+            "Z": 0,
+            "N.X": 0,
+            "N.Y": 0,
+            "N.Z": 0
+          },
+          "calibrationDifferences": 0
+        }
+      ]
+    },
+    "multi-instance": {
+      "fixtureSha256": {
+        "camera.json": "d320c723b6fd5f739f4849c49d992e6bd69814cad6fe404ddc4dd112398f2422",
+        "fixture.json": "67b78e9d573772cdc938f5e06b99575f156c005bedde1ebae1b269f84cabbf62",
+        "labels.json": "5c18bef5afc3e4d786ccfae5ebbcb86030fb428a1535b6a4a3444058caf8158b",
+        "scene.bin": "860793aaaa6ac0fd930b1b972ed0b3f98ac58f131bb46b17f34a2f455e07d142",
+        "scene.gltf": "3f7ca71fb4776026526e262989050c823f38998890146525af3c7151cb875700"
+      },
+      "width": 640,
+      "height": 480,
+      "channels": [
+        "R",
+        "G",
+        "B",
+        "Z",
+        "InstanceID",
+        "ClassID",
+        "N.X",
+        "N.Y",
+        "N.Z"
+      ],
+      "labelledInstances": 768,
+      "analyticProbesPerFrame": 769,
+      "warmupFramesPerRun": 4,
+      "measuredFramesPerRun": 16,
+      "runs": 2,
+      "datasetBytes": {
+        "count": 2,
+        "min": 221484907,
+        "median": 221484907.0,
+        "p95": 221484907,
+        "max": 221484907
+      },
+      "processSeconds": {
+        "count": 2,
+        "min": 2.951568500000576,
+        "median": 3.0745719999977155,
+        "p95": 3.197575499994855,
+        "max": 3.197575499994855
+      },
+      "endToEndFramesPerSecond": {
+        "count": 2,
+        "min": 6.254738942061628,
+        "median": 6.515398581653877,
+        "p95": 6.776058221246126,
+        "max": 6.776058221246126
+      },
+      "peakHostResidentBytes": {
+        "count": 2,
+        "min": 222949376,
+        "median": 222973952.0,
+        "p95": 222998528,
+        "max": 222998528
+      },
+      "sampledPeakDeviceLocalBytes": {
+        "count": 2,
+        "min": 1499694080,
+        "median": 1499694080.0,
+        "p95": 1499694080,
+        "max": 1499694080
+      },
+      "sampledPeakVmaAllocationBytes": {
+        "count": 2,
+        "min": 1521817024,
+        "median": 1521817024.0,
+        "p95": 1521817024,
+        "max": 1521817024
+      },
+      "stageMilliseconds": {
+        "gpuSceneRenderMs": {
+          "count": 32,
+          "min": 0.818624,
+          "median": 0.82216,
+          "p95": 1.175584,
+          "max": 1.205152
+        },
+        "gpuCaptureMs": {
+          "count": 32,
+          "min": 34.339487999999996,
+          "median": 36.502768,
+          "p95": 39.251391999999996,
+          "max": 39.284383999999996
+        },
+        "gpuRgbReadbackMs": {
+          "count": 32,
+          "min": 0.43632,
+          "median": 0.508432,
+          "p95": 0.720256,
+          "max": 0.7986559999999999
+        },
+        "gpuDepthLabelsReadbackMs": {
+          "count": 32,
+          "min": 33.082944,
+          "median": 35.193376,
+          "p95": 37.792736,
+          "max": 38.025695999999996
+        },
+        "cpuRgbInvalidateMs": {
+          "count": 32,
+          "min": 0.0001,
+          "median": 0.0002,
+          "p95": 0.0007,
+          "max": 0.0017
+        },
+        "cpuDepthLabelsInvalidateMs": {
+          "count": 32,
+          "min": 0.0,
+          "median": 0.0001,
+          "p95": 0.0003,
+          "max": 0.0003
+        },
+        "cpuEncodeMs": {
+          "count": 32,
+          "min": 36.5833,
+          "median": 37.5059,
+          "p95": 38.5845,
+          "max": 38.6454
+        },
+        "cpuWriteMs": {
+          "count": 32,
+          "min": 29.2981,
+          "median": 58.39665,
+          "p95": 71.1267,
+          "max": 76.6826
+        },
+        "gpuReadbackMs": {
+          "count": 32,
+          "min": 33.519487999999996,
+          "median": 35.68070399999999,
+          "p95": 38.426336,
+          "max": 38.462399999999995
+        },
+        "cpuReadbackInvalidateMs": {
+          "count": 32,
+          "min": 0.0002,
+          "median": 0.00030000000000000003,
+          "p95": 0.0009,
+          "max": 0.002
+        }
+      },
+      "repeatParity": [
+        {
+          "passed": true,
+          "comparedPixels": 6144000,
+          "edgeMaskPixels": 0,
+          "idMismatches": {
+            "ClassID": 0,
+            "InstanceID": 0
+          },
+          "maximumFloatAbsoluteError": {
+            "R": 0,
+            "G": 0,
+            "B": 0,
+            "Z": 0,
+            "N.X": 0,
+            "N.Y": 0,
+            "N.Z": 0
+          },
+          "calibrationDifferences": 0
+        }
+      ]
+    }
+  }
+}
