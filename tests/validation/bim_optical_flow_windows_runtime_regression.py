@@ -170,6 +170,7 @@ def inverse_at(x, y, instance, frame, images, direction, width, height):
 def verify_direction(source, target, images, direction, intrinsics, boxes, labels):
     width, height = intrinsics["width"], intrinsics["height"]
     opposite = "Backward" if direction == "Forward" else "Forward"
+    same_camera = source.metadata["worldFromCamera"] == target.metadata["worldFromCamera"]
     counts = Counter()
     max_reprojection = max_consistency = 0.
     for row in range(height):
@@ -220,7 +221,9 @@ def verify_direction(source, target, images, direction, intrinsics, boxes, label
                 error = distance((u + x_flow, v + y_flow), (x, y))
                 assert error < REPROJECTION_TOLERANCE_PIXELS, (location, "geometry reprojection", error)
                 counts[name + "Visible"] += 1
-                if name in ("rear", "wall", "target") and source.eye == target.eye:
+                # The physics-backed camera can drift slightly even when the
+                # authored base position is constant.
+                if name in ("rear", "wall", "target") and same_camera:
                     assert (x_flow, y_flow) == (0., 0.), (location, x_flow, y_flow)
                     counts["validZero"] += 1
                 if name == "wall" and source.eye != target.eye:
