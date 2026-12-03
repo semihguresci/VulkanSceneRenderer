@@ -3,11 +3,10 @@
 #include <stdexcept>
 
 #if defined(CONTAINER_HAS_FFMPEG_ENCODER) && CONTAINER_HAS_FFMPEG_ENCODER
+#include "VideoStagingFile.h"
+
 #include <array>
-#include <cerrno>
-#include <cstdio>
 #include <deque>
-#include <fstream>
 #include <limits>
 #include <string_view>
 
@@ -25,10 +24,8 @@ namespace {
 
 constexpr uint32_t kMaxVideoSide = 8192;
 constexpr uint64_t kMaxVideoPixels = 16'777'216;
-constexpr int64_t kMaxVideoBytes = 32ll * 1024 * 1024 * 1024;
 constexpr uint32_t kMaxEncodedFrames = 1'000'000;
 constexpr std::size_t kMaxBufferedFrames = 64;
-constexpr int kAvioBufferSize = 64 * 1024;
 constexpr AVRational kMatroskaNominalRate{25, 1};
 
 struct EncodingProfile {
@@ -65,84 +62,6 @@ int64_t rescaleExact(int64_t tick, AVRational from, AVRational to) {
   return mapped;
 }
 
-// Custom seekable AVIO keeps local Unicode paths native and makes it impossible
-// for an output name to select an FFmpeg network protocol.
-class StagedFile {
- public:
-  explicit StagedFile(const std::filesystem::path& path) {
-    if (path.empty() || path.native().find(std::filesystem::path::value_type{}) != std::filesystem::path::string_type::npos)
-      throw std::invalid_argument("Choose a new local video staging file.");
-    path_ = std::filesystem::absolute(path);
-    output_.open(path_, std::ios::binary | std::ios::noreplace);
-    if (!output_) throw std::runtime_error("Could not create the new video staging file.");
-  }
-
-  ~StagedFile() {
-    if (committed_) return;
-    output_.close();
-    std::error_code ignored;
-    std::filesystem::remove(path_, ignored);
-  }
-
-  void commit() {
-    output_.flush();
-    if (!output_) throw std::runtime_error("Could not flush the video staging file.");
-    output_.close();
-    if (!output_) throw std::runtime_error("Could not close the video staging file.");
-    committed_ = true;
-  }
-
-  // FFmpeg changed the callback's pointer to const in libavformat 61.
-#if LIBAVFORMAT_VERSION_MAJOR >= 61
-  static int write(void* opaque, const uint8_t* bytes, int count) noexcept {
-#else
-  static int write(void* opaque, uint8_t* bytes, int count) noexcept {
-#endif
-    auto& file = *static_cast<StagedFile*>(opaque);
-    if (count < 0 || count > kMaxVideoBytes - file.position_) return AVERROR(EFBIG);
-    try {
-      file.output_.write(reinterpret_cast<const char*>(bytes), count);
-      if (!file.output_) return AVERROR(EIO);
-      file.position_ += count;
-      if (file.position_ > file.size_) file.size_ = file.position_;
-      return count;
-    } catch (...) {
-      return AVERROR(EIO);
-    }
-  }
-
-  static int64_t seek(void* opaque, int64_t offset, int mode) noexcept {
-    auto& file = *static_cast<StagedFile*>(opaque);
-    mode &= ~AVSEEK_FORCE;
-    if (mode == AVSEEK_SIZE) return file.size_;
-    if (mode != SEEK_SET && mode != SEEK_CUR && mode != SEEK_END) return AVERROR(EINVAL);
-    const int64_t base = mode == SEEK_CUR ? file.position_ : mode == SEEK_END ? file.size_ : 0;
-    if (offset < -base || offset > kMaxVideoBytes - base) return AVERROR(EINVAL);
-    const auto position = base + offset;
-    try {
-      file.output_.seekp(static_cast<std::streamoff>(position));
-      if (!file.output_) return AVERROR(EIO);
-      file.position_ = position;
-      return position;
-    } catch (...) {
-      return AVERROR(EIO);
-    }
-  }
-
- private:
-  std::filesystem::path path_;
-  std::ofstream output_;
-  int64_t position_{}, size_{};
-  bool committed_{};
-};
-
-struct FreeIo {
-  void operator()(AVIOContext* io) const noexcept {
-    av_freep(&io->buffer);
-    avio_context_free(&io);
-  }
-};
-
 struct FreeCodec {
   void operator()(AVCodecContext* codec) const noexcept { avcodec_free_context(&codec); }
 };
@@ -154,17 +73,6 @@ struct FreeFrame {
 struct FreePacket {
   void operator()(AVPacket* packet) const noexcept { av_packet_free(&packet); }
 };
-
-std::unique_ptr<AVIOContext, FreeIo> makeIo(StagedFile& output) {
-  auto* buffer = static_cast<uint8_t*>(av_malloc(kAvioBufferSize));
-  if (!buffer) throw std::runtime_error("Could not allocate the video output buffer.");
-  auto* io = avio_alloc_context(buffer, kAvioBufferSize, 1, &output, nullptr, StagedFile::write, StagedFile::seek);
-  if (!io) {
-    av_free(buffer);
-    throw std::runtime_error("Could not initialize the video output writer.");
-  }
-  return std::unique_ptr<AVIOContext, FreeIo>(io);
-}
 
 void convertToBgr0(std::span<const uint8_t> rgba, AVFrame& frame) noexcept {
   const auto stride = static_cast<std::size_t>(frame.width) * 4;
@@ -287,8 +195,8 @@ struct VideoEncoder::Impl {
       requireResult(av_opt_set_int(muxer->priv_data, "movie_timescale", inputBase.den, 0),
                     "Could not configure MP4 movie duration precision");
     }
-    output.emplace(stage);
-    io = makeIo(*output);
+    output.emplace(stage, settings.maxOutputBytes);
+    io = detail::makeVideoOutputIo(*output);
     muxer->pb = io.get();
     muxer->flags |= AVFMT_FLAG_CUSTOM_IO;
     requireResult(avformat_write_header(muxer.get(), nullptr), "Could not write the video container header");
@@ -334,8 +242,8 @@ struct VideoEncoder::Impl {
 
   VideoEncoderSettings settings;
   AVRational inputBase;
-  std::optional<StagedFile> output;
-  std::unique_ptr<AVIOContext, FreeIo> io;
+  std::optional<detail::StagedFile> output;
+  std::unique_ptr<AVIOContext, detail::FreeIo> io;
   std::unique_ptr<AVFormatContext, decltype(&avformat_free_context)> muxer{nullptr, avformat_free_context};
   std::unique_ptr<AVCodecContext, FreeCodec> codec;
   std::unique_ptr<AVFrame, FreeFrame> frame{av_frame_alloc()};

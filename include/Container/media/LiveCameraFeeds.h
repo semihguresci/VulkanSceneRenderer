@@ -5,6 +5,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <chrono>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -56,6 +57,21 @@ struct CameraFeedSnapshot {
   std::string detail;
 };
 
+struct CameraH264Packet;
+struct RosCameraSnapshot;
+
+// Archive observers consume unscaled frames or compatible encoded access
+// units on the owning feed worker. The preview always keeps its own slot.
+class CameraFeedObserver {
+ public:
+  virtual ~CameraFeedObserver() = default;
+  [[nodiscard]] virtual bool wantsPackets(std::size_t feed) const noexcept = 0;
+  virtual void onPacket(std::size_t feed, CameraH264Packet&& packet) noexcept = 0;
+  virtual void onFrame(std::size_t feed, const LiveCameraFrame& frame, std::span<const std::uint8_t> rgba,
+                       const RosCameraSnapshot* snapshot) noexcept = 0;
+  virtual void onDiscontinuity(std::size_t feed) noexcept = 0;
+};
+
 [[nodiscard]] CameraFeedConfiguration readCameraFeedConfiguration(const std::filesystem::path& path);
 [[nodiscard]] std::string_view cameraFeedStateName(CameraFeedState state) noexcept;
 [[nodiscard]] nlohmann::json cameraFeedTelemetry(const CameraFeedSnapshot& snapshot);
@@ -64,7 +80,8 @@ struct CameraFeedSnapshot {
 // camera. Snapshot and acknowledgement are independent of acquisition.
 class LiveCameraFeeds {
  public:
-  explicit LiveCameraFeeds(const CameraFeedConfiguration& configuration);
+  explicit LiveCameraFeeds(const CameraFeedConfiguration& configuration,
+                           std::shared_ptr<CameraFeedObserver> observer = {});
   ~LiveCameraFeeds();
   LiveCameraFeeds(const LiveCameraFeeds&) = delete;
   LiveCameraFeeds& operator=(const LiveCameraFeeds&) = delete;

@@ -16,6 +16,7 @@ struct VideoEncoderSettings {
   VideoEncoding encoding{VideoEncoding::H264Mp4};
   // Advisory H.264 target. Frames are always retained. FFV1 ignores this value.
   uint64_t bitrateBitsPerSecond{4'000'000};
+  uint64_t maxOutputBytes{32ull * 1024 * 1024 * 1024};
 };
 
 struct VideoEncoderTimestamp {

@@ -139,3 +139,5 @@ The renderer can read snapshots with both FFmpeg and ROS disabled. Run the
 [optional ROS snapshot adapter](bim-ros2-bridge.md#view-a-ros-2-camera-in-the-renderer)
 in a ROS environment on your workstation or simulator host and give both
 processes access to the snapshot file.
+
+Use these same configured feeds to [record and reopen a camera session](bim-twin-replay.md#record-a-camera-session).

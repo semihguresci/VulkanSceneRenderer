@@ -5,6 +5,8 @@
 #include "Container/app/Application.h"
 #include "Container/app/DatasetDiagnostics.h"
 #include "Container/geometry/OpenVdbLoader.h"
+#include "Container/media/CameraSessionReader.h"
+#include "Container/media/CameraSessionRecorder.h"
 #include "Container/media/LiveCameraFeeds.h"
 #include "Container/media/VideoExport.h"
 #include "Container/renderer/core/RenderTechnique.h"
@@ -16,8 +18,11 @@
 #include "Container/robotics/SensorCamera.h"
 #include "Container/robotics/TwinTelemetry.h"
 #include "Container/utility/A2uiSurface.h"
+#include "Container/utility/AtomicFile.h"
 #include "Container/utility/PersistentPipelineCache.h"
 #include "Container/utility/Platform.h"
+
+#include <stb_image_write.h>
 
 #include <algorithm>
 #include <array>
@@ -52,6 +57,14 @@ using container::app::parseRendererLightingValue;
 static_assert(std::atomic<bool>::is_always_lock_free);
 std::atomic<bool> videoExportInterrupted = false;
 void stopVideoExport(int) { videoExportInterrupted.store(true, std::memory_order_relaxed); }
+
+void watchVideoSignals() {
+  std::signal(SIGINT, stopVideoExport);
+  std::signal(SIGTERM, stopVideoExport);
+#ifdef SIGBREAK
+  std::signal(SIGBREAK, stopVideoExport);
+#endif
+}
 
 std::string lowerAscii(std::string_view value) {
   std::string result(value);
@@ -486,6 +499,12 @@ void printCommandLineHelp() {
   --sensor-headless             Run sensor capture or glTF label export without a window or swapchain
   --dataset-diagnostics FILE    Probe headless dataset capture support and write a new JSON report
   --export-video FILE           Export a timestamped video from a JSON job without opening the editor
+  --record-camera-session JOB SECONDS DIRECTORY
+                               Record configured camera tracks into a new local session
+  --inspect-camera-session DIRECTORY
+                               Reopen the session indexes and report media, clocks, and incomplete tails
+  --sample-camera-session DIRECTORY TIME_NS [ROBOT_ID CAMERA_ID OUTPUT.png]
+                               Resolve a session time and optionally decode one indexed frame
   --a2ui-capabilities           Print the supported A2UI renderer catalogs as JSON
   --a2ui-replay FILE            Open a local A2UI 1.0 JSONL replay in Assistant Surfaces
   --sensor-gltf-labels FILE     Use this required label sidecar for a glTF or GLB sensor capture
@@ -1942,6 +1961,56 @@ static int runLiveCameraProbe(int argc, char** argv) {
   return EXIT_SUCCESS;
 }
 
+static int runCameraSessionCommand(std::string_view command, int argc, char** argv) {
+  using namespace container::video;
+  using container::util::pathFromUtf8;
+  if (command == "--record-camera-session") {
+    if (argc != 5 || !*argv[2] || !*argv[4])
+      throw std::invalid_argument("--record-camera-session requires JOB SECONDS and a new DIRECTORY.");
+    const auto duration = parseUint(argv[3], command);
+    watchVideoSignals();
+    const auto result = recordCameraSession(pathFromUtf8(argv[2]), std::chrono::seconds(duration), pathFromUtf8(argv[4]),
+        [] { return videoExportInterrupted.load(std::memory_order_relaxed); });
+    std::println("{}", result.dump());
+    return result.at("state") == "failed" ? EXIT_FAILURE : EXIT_SUCCESS;
+  }
+  if (command == "--inspect-camera-session") {
+    if (argc != 3 || !*argv[2]) throw std::invalid_argument("--inspect-camera-session requires DIRECTORY.");
+    const CameraSessionReader reader(pathFromUtf8(argv[2]));
+    std::println("{}", reader.describe().dump());
+    return EXIT_SUCCESS;
+  }
+  if ((argc != 4 && argc != 7) || !*argv[2])
+    throw std::invalid_argument("--sample-camera-session requires DIRECTORY TIME_NS and optionally ROBOT_ID CAMERA_ID OUTPUT.png.");
+  const std::string_view input(argv[3]);
+  std::int64_t sessionNs{};
+  const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), sessionNs);
+  if (error != std::errc{} || end != input.data() + input.size())
+    throw std::invalid_argument("The camera session time must be signed integer nanoseconds.");
+  std::optional<CameraSessionTrackId> track;
+  std::filesystem::path png;
+  if (argc == 7) {
+    track = CameraSessionTrackId{argv[4], argv[5]};
+    png = pathFromUtf8(argv[6]);
+    if (lowerAscii(container::util::pathToUtf8(png.extension())) != ".png")
+      throw std::invalid_argument("Choose a new PNG destination for the selected camera frame.");
+  }
+  const CameraSessionReader reader(pathFromUtf8(argv[2]));
+  auto sample = reader.sample(sessionNs, std::move(track));
+  if (const auto& frame = sample.frame) {
+    std::string bytes;
+    const auto append = [](void* context, void* data, int size) {
+      static_cast<std::string*>(context)->append(static_cast<const char*>(data), size);
+    };
+    if (!stbi_write_png_to_func(append, &bytes, static_cast<int>(frame->width), static_cast<int>(frame->height),
+                                4, frame->rgba.data(), static_cast<int>(frame->width * 4)))
+      throw std::runtime_error("Could not encode the selected camera PNG.");
+    container::util::writeFileAtomically(png, bytes, container::util::AtomicFilePublication::CreateNew);
+  }
+  std::println("{}", sample.result.dump());
+  return EXIT_SUCCESS;
+}
+
 static int runApplication(int argc, char** argv) {
   try {
     for (int i = 1; i < argc; ++i) {
@@ -1959,14 +2028,15 @@ static int runApplication(int argc, char** argv) {
       return EXIT_SUCCESS;
     }
     if (argc > 1 && std::string_view(argv[1]) == "--probe-live-cameras") return runLiveCameraProbe(argc, argv);
+    if (argc > 1) {
+      const std::string_view mode(argv[1]);
+      if (mode == "--record-camera-session" || mode == "--inspect-camera-session" || mode == "--sample-camera-session")
+        return runCameraSessionCommand(mode, argc, argv);
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--export-video") {
       if (argc != 3 || !argv[2] || !*argv[2])
         throw std::invalid_argument("--export-video requires one JSON video export job path");
-      std::signal(SIGINT, stopVideoExport);
-      std::signal(SIGTERM, stopVideoExport);
-#ifdef SIGBREAK
-      std::signal(SIGBREAK, stopVideoExport);
-#endif
+      watchVideoSignals();
       const auto job = container::video::readVideoExportJob(container::util::pathFromUtf8(argv[2]));
       const auto result = container::video::runVideoExport(job, [] {
         return videoExportInterrupted.load(std::memory_order_relaxed);

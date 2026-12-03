@@ -136,7 +136,8 @@ bool changedClock(const std::optional<TimeBase>& a, const std::optional<TimeBase
 
 class Worker {
  public:
-  explicit Worker(CameraFeedConfig config) : config_(std::move(config)) {
+  Worker(CameraFeedConfig config, std::size_t index, std::shared_ptr<CameraFeedObserver> observer)
+      : config_(std::move(config)), index_(index), observer_(std::move(observer)) {
     snapshot_.robotId = config_.robotId;
     snapshot_.cameraId = config_.cameraId;
     snapshot_.source = config_.source;
@@ -215,7 +216,10 @@ class Worker {
           setState(CameraFeedState::Unavailable, "Set the configured RTSP URL environment variable before launching.");
           return;
         }
-        RtspCameraDecoder decoder({.url = url, .openTimeout = config_.openTimeout, .readTimeout = config_.readTimeout}, stop);
+        RtspCameraOptions options{.url = url, .openTimeout = config_.openTimeout, .readTimeout = config_.readTimeout};
+        if (observer_ && observer_->wantsPackets(index_))
+          options.packetTap = [this](CameraH264Packet packet) { observer_->onPacket(index_, std::move(packet)); };
+        RtspCameraDecoder decoder(options, stop);
         bool newConnection = true;
         while (!stop.stop_requested()) {
           auto decoded = decoder.next(stop);
@@ -225,6 +229,7 @@ class Worker {
           if (decoded->timeBase.numerator > 0 && decoded->timeBase.denominator > 0) frame.timeBase = decoded->timeBase;
           if (decoded->acquired) frame.acquisition = CameraAcquisitionTime{CameraAcquisitionTime::Clock::Unix,
               std::chrono::duration_cast<std::chrono::nanoseconds>(decoded->acquired->time_since_epoch()).count()};
+          if (observer_) observer_->onFrame(index_, frame, decoded->rgba, nullptr);
           makePreview(frame, std::move(decoded->rgba));
           publish(std::move(frame), std::exchange(newConnection, false));
         }
@@ -237,6 +242,7 @@ class Worker {
         }
         setState(CameraFeedState::Reconnecting, describe(error.code()));
       }
+      if (observer_ && !stop.stop_requested()) observer_->onDiscontinuity(index_);
       wait(stop, config_.retryAfter);
     }
   }
@@ -246,6 +252,7 @@ class Worker {
     std::optional<fs::file_time_type> lastWrite;
     std::string session;
     std::uint64_t sequence{}, producerDrops{}, totalDrops{};
+    std::optional<Clock::time_point> lastArrival;
     while (!stop.stop_requested()) {
       std::error_code error;
       const auto timestamp = fs::last_write_time(config_.snapshot, error);
@@ -270,7 +277,12 @@ class Worker {
                 .adapterReceiveUnixNs = input.receivedUnixNanoseconds,
                 .received = Clock::now() - std::chrono::duration_cast<Clock::duration>(age),
                 .receivedWall = WallClock::now(),
-                .opticalFrame = std::move(input.opticalFrame), .calibrationId = std::move(input.calibrationId)};
+                .opticalFrame = input.opticalFrame, .calibrationId = input.calibrationId};
+            if (observer_) {
+              if (!session.empty() && newSession) observer_->onDiscontinuity(index_);
+              observer_->onFrame(index_, frame, input.rgba, &input);
+              lastArrival = Clock::now();
+            }
             makePreview(frame, std::move(input.rgba));
             publish(std::move(frame), newSession, totalDrops);
             session = std::move(input.session);
@@ -286,6 +298,10 @@ class Worker {
         lastWrite.reset();
         setState(CameraFeedState::Waiting, "Waiting for the ROS 2 adapter snapshot.");
       }
+      if (observer_ && lastArrival && Clock::now() - *lastArrival >= config_.staleAfter) {
+        observer_->onDiscontinuity(index_);
+        lastArrival.reset();
+      }
       wait(stop, 20ms);
     }
   }
@@ -296,6 +312,8 @@ class Worker {
   }
 
   CameraFeedConfig config_;
+  std::size_t index_;
+  std::shared_ptr<CameraFeedObserver> observer_;
   mutable std::mutex mutex_;
   std::condition_variable_any ready_;
   CameraFeedSnapshot snapshot_;
@@ -414,9 +432,11 @@ struct LiveCameraFeeds::Impl {
   ~Impl() { for (const auto& worker : workers) worker->requestStop(); }
 };
 
-LiveCameraFeeds::LiveCameraFeeds(const CameraFeedConfiguration& configuration) : impl_(std::make_unique<Impl>()) {
+LiveCameraFeeds::LiveCameraFeeds(const CameraFeedConfiguration& configuration, std::shared_ptr<CameraFeedObserver> observer)
+    : impl_(std::make_unique<Impl>()) {
   if (configuration.feeds.empty() || configuration.feeds.size() > maxFeeds) invalid("configure between one and eight feeds");
-  for (const auto& spec : configuration.feeds) impl_->workers.push_back(std::make_unique<Worker>(spec));
+  for (const auto& spec : configuration.feeds)
+    impl_->workers.push_back(std::make_unique<Worker>(spec, impl_->workers.size(), observer));
   for (const auto& worker : impl_->workers) worker->start();
 }
 
