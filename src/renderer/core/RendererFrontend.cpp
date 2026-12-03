@@ -374,6 +374,31 @@ void appendNativePipelineCacheMetadata(nlohmann::json& referencePath, const Refe
                                                         : nlohmann::json(nullptr)}};
 }
 
+void appendReferenceRestirMetadata(nlohmann::json& referencePath, const ReferencePathTracePass& pass) {
+  const auto status = pass.restirStatus();
+  const auto& counts = status.lastDiagnostics;
+  const auto milliseconds = [](const std::optional<double>& value) -> nlohmann::json {
+    return value ? nlohmann::json(*value) : nlohmann::json(nullptr);
+  };
+  std::optional<double> total;
+  if (status.lastTraceGpuMs)
+    total = *status.lastTraceGpuMs + status.lastPreparationGpuMs.value_or(0.0);
+  referencePath["restir"] = {
+      {"requestedMode", referenceRestirModeName(status.requested)},
+      {"activeMode", referenceRestirModeName(status.active)},
+      {"status", status.message}, {"historyBytes", status.allocatedBytes},
+      {"historyResets", status.historyResets},
+      {"lastPreparationGpuMs", milliseconds(status.lastPreparationGpuMs)},
+      {"lastTraceGpuMs", milliseconds(status.lastTraceGpuMs)},
+      {"lastGpuMs", milliseconds(total)},
+      {"diagnostics", {{"freshCandidates", counts.freshCandidates},
+                       {"temporalAccepted", counts.temporalAccepted},
+                       {"temporalRejected", counts.temporalRejected},
+                       {"spatialAccepted", counts.spatialAccepted}, {"spatialRejected", counts.spatialRejected},
+                       {"shadowRays", counts.shadowRays}, {"fallbackSamples", counts.fallbackSamples},
+                       {"eligibleSamples", counts.eligibleSamples}}}};
+}
+
 using TelemetryClock = std::chrono::steady_clock;
 
 std::shared_ptr<const container::geometry::vdb::ImportOptions> vdbOptionsForReload(
@@ -2104,6 +2129,7 @@ void RendererFrontend::initialize() {
     subs_.guiManager->setReferencePathLens(svc_.config.pathLens);
     subs_.guiManager->setReferenceFireflyClamp(svc_.config.pathFireflyClamp);
     subs_.guiManager->setReferencePathDisplay(svc_.config.pathDisplay);
+    subs_.guiManager->setReferenceRestirMode(svc_.config.pathRestir);
     subs_.guiManager->setReferenceGround(svc_.config.pathGround);
     subs_.guiManager->setReferenceOidn(svc_.config.pathOidn);
     if (svc_.config.autoExposure || svc_.config.hasManualExposureOverride)
@@ -2775,6 +2801,11 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
       if (beauty && subs_.referencePathTracePass->denoiserHandoffSamples()) {
         const auto weight = subs_.referencePathTracePass->denoiserHandoffWeight();
         status += " | Spatial blend " + std::to_string(static_cast<int>(100.0f * weight + 0.5f)) + "%";
+      }
+      const auto restir = subs_.referencePathTracePass->restirStatus();
+      if (restir.requested != ReferenceRestirMode::Off) {
+        status += " | ReSTIR ";
+        status += restir.active == ReferenceRestirMode::Off ? restir.message : referenceRestirModeName(restir.active);
       }
     }
     subs_.guiManager->setReferencePathStatus(std::move(status));
@@ -4616,7 +4647,10 @@ nlohmann::json RendererFrontend::captureTelemetry() const {
         {"maxBounces", svc_.config.pathMaxBounces}, {"seed", svc_.config.pathSeed},
         {"apertureRadius", lens ? lens->apertureRadius : 0.0f},
         {"focusDistance", lens ? nlohmann::json(lens->focusDistance) : nlohmann::json(nullptr)}};
-    if (path) appendNativePipelineCacheMetadata(json["referencePath"], *path);
+    if (path) {
+      appendNativePipelineCacheMetadata(json["referencePath"], *path);
+      appendReferenceRestirMetadata(json["referencePath"], *path);
+    }
   }
   if (subs_.gpuHierarchyPass && gpuHierarchyPrepared_) {
     const auto stats = subs_.gpuHierarchyPass->stats(gpuHierarchyImage_);
@@ -10150,6 +10184,7 @@ void RendererFrontend::writePendingScreenshot(uint32_t frameSlot, const FrameRec
         {"hasDiagnostics", referenceUnsupported_ != 0 || referenceRejected_ != 0},
         {"status", referenceStatus_}};
     appendNativePipelineCacheMetadata(metadata["referencePath"], *referenceCapture);
+    appendReferenceRestirMetadata(metadata["referencePath"], *referenceCapture);
     if (const auto target = screenshot_.referenceSampleTarget) {
       metadata["referencePath"]["requestedSamplesPerPixel"] = *target;
       metadata["referencePath"]["acceptedSamplesPerPixel"] = *target;

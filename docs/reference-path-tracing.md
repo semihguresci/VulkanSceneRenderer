@@ -77,6 +77,42 @@ the mean and moments. The default of zero retains unclamped transport.
 Changing the clamp resets accumulation. EXR metadata records the effective
 limit, since a positive limit biases the accumulated result.
 
+### Experimental ReSTIR direct lighting
+
+The **Direct light sampling** menu in **Path tracing** selects the reference
+sampler, fresh ReSTIR candidates, temporal reuse, or spatiotemporal reuse.
+For scripted captures, use `--path-restir off`, `candidates`, `temporal`,
+or `spatiotemporal`. The prototype uses a pinhole camera and a fixed batch
+of one sample per frame (`--path-spp 1`). Aperture blur, shadow matte,
+adaptive batches and spatial denoising use the reference sampler. The
+reference sampler is the default.
+
+The prototype resamples local analytic lights at opaque primary hits in
+the inline ray-query path. It evaluates a fresh visibility ray for the
+selected light. Environment, directional, area and mesh emission, along
+with indirect bounces, use the reference transport. The reservoir pass
+checks the current hit's depth, normal, material and surface identity
+before accepting prior data. It starts with eight uniform light proposals
+and reprojects into the previous camera for temporal reuse. The spatial
+stage tests four nearby pixels in the current temporal buffer. It uses
+those results to shade the current frame without feeding them into the
+next temporal pass.
+
+Camera cuts (at least one scene unit of translation or over 20° of rotation
+in one frame), changed projection or clipping, scene topology, material
+revisions and local-light moves or removals reset reservoir history.
+Moving geometry can still reveal a surface, so rejected correspondence
+falls back to fresh candidates and shadows are calculated against the
+current geometry. The prototype uses a bounded reuse history. Native
+Vulkan ray tracing and configurations without the required resource
+capacity use the reference sampler.
+
+The `referencePath.restir` telemetry and EXR capture metadata include the
+requested and active modes, history memory and resets, the last GPU
+prepare and trace timings, and retired counters for candidate generation,
+accepted and rejected temporal or spatial history, shadow rays, and
+fallback samples. [Original ReSTIR paper](https://research.nvidia.com/labs/rtr/publication/bitterli2020spatiotemporal/)
+
 ### Persistent native pipeline cache
 
 The desktop app stores Vulkan pipeline-cache data under

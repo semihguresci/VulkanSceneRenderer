@@ -2,6 +2,7 @@
 
 #include "Container/robotics/BimSensorLabels.h"
 #include "Container/robotics/OpticalFlow.h"
+#include "Container/renderer/pathtracing/ReferenceRestirMode.h"
 #include "Container/robotics/SensorCamera.h"
 #include "Container/robotics/StereoCorrespondence.h"
 #include "Container/robotics/TwinTelemetry.h"
@@ -569,6 +570,7 @@ private:
 
   bool referencePathActive() const;
   [[nodiscard]] ReferencePathDisplayMode referencePathDisplay() const;
+  [[nodiscard]] ReferenceRestirMode referenceRestirMode() const;
   struct PreparedReferencePath {
     std::unique_ptr<ReferencePathTracePass> pass;
     uint64_t shaderGeneration{};

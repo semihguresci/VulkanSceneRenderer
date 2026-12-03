@@ -56,6 +56,7 @@ set(SLANG_INCLUDE_SHADER_NAMES
     path_dielectric_common.slang
     path_experimental_materials.slang
     path_clearcoat_common.slang
+    reference_restir.slang
     object_data_common.slang
     material_data_common.slang
     alpha_mask_common.slang
@@ -454,6 +455,14 @@ foreach(SLANG_COMPUTE_SHADER_NAME IN LISTS SLANG_COMPUTE_SHADER_NAMES)
             SLANG_OUTPUTS "${SLANG_SOURCE}" "computeMain" "${COMP_OUTPUT}" ${SLANG_OPTIONAL_CAPABILITIES})
     endif()
 endforeach()
+
+# The inline ReSTIR prototype has its own layout and leaves the reference
+# compute and native ray-tracing pipelines available independently.
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/reference_pathtrace.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/reference_restir_prepare.comp.spv"
+    -DREFERENCE_RESTIR=1 -DREFERENCE_RESTIR_PREPARE=1 -capability spvRayQueryKHR)
+add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/reference_pathtrace.slang" "computeMain"
+    "${COMPILED_SHADERS_DIR}/reference_restir_trace.comp.spv" -DREFERENCE_RESTIR=1 -capability spvRayQueryKHR)
 
 # Preserve function boundaries so raygen has one shared trace continuation.
 add_slang_output(SLANG_OUTPUTS "${SHADERS_DIR}/reference_pathtrace.slang" "raygenMain"

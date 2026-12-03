@@ -11163,6 +11163,13 @@ void GuiManager::drawSceneControls(
   if (container::renderer::isReferenceRayTechnique(activeRenderEngine_)) {
     if (!referencePathStatus_.empty()) ImGui::TextWrapped("%s", referencePathStatus_.c_str());
     drawReferenceDisplaySelector("Reference display");
+    if (activeRenderEngine_ == renderer::RenderTechniqueId::PathTracing) {
+      int mode = static_cast<int>(referenceRestirMode_);
+      if (ImGui::Combo("Direct light sampling", &mode,
+                       "Reference\0ReSTIR candidates\0ReSTIR temporal\0ReSTIR spatiotemporal\0"))
+        setReferenceRestirMode(static_cast<renderer::ReferenceRestirMode>(mode));
+      ShowItemTooltip("Experimental resampling for local lights on opaque primary surfaces.");
+    }
     if (ImGui::TreeNode("Reference camera lens")) {
       using Lens = container::renderer::ReferencePathLensSettings;
       auto lens = referencePathLens_;
