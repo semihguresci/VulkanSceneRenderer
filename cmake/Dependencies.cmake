@@ -271,6 +271,7 @@ target_link_libraries(Dep_Windowing INTERFACE glfw)
 
 # -- Dep_UI: Dear ImGui ------------------------------------------------------
 add_library(Dep_UI INTERFACE)
+target_include_directories(Dep_UI INTERFACE "$<BUILD_INTERFACE:${CONTAINER_IMGUI_HEADER_DIR}>")
 target_link_libraries(Dep_UI INTERFACE imgui::imgui)
 
 # -- Dep_Logging: spdlog + fmt -----------------------------------------------
