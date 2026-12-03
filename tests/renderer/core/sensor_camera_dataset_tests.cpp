@@ -149,6 +149,71 @@ TEST(SensorCameraDataset, StereoExrAndPairMetadataRetainSignedZeroAndInvalidCorr
   EXPECT_THROW((void)encodeStereoCorrespondenceFrame(planes, 3, 1, left, right), std::invalid_argument);
 }
 
+TEST(SensorCameraDataset, OpticalFlowRetainsExactInstanceIdsFromIdealSurfaces) {
+  const std::array<SceneDataCapturePixel, 3> input{{
+      {.depth = 2.25f, .objectId = bim | 2}, {.depth = 0, .objectId = 0}, {.depth = 3.5f, .objectId = bim | 1}}};
+  const std::array labels{BimSensorLabel{0xf1234567u, 42}, BimSensorLabel{3, 15}};
+  const auto bimSamples = captureOpticalFlowSurfaces(input, labels);
+  ASSERT_EQ(bimSamples.size(), 3u);
+  EXPECT_FLOAT_EQ(bimSamples[0].axialDepthMeters, 2.25f);
+  EXPECT_EQ(bimSamples[0].instanceId, 3u);
+  EXPECT_EQ(bimSamples[1].instanceId, 0u);
+  EXPECT_EQ(bimSamples[2].instanceId, 0xf1234567u);
+
+  auto gltfInput = input;
+  gltfInput[0].objectId = 2;
+  gltfInput[2].objectId = 1;
+  const std::array gltfLabels{GltfSensorObjectLabel{17, 7}, GltfSensorObjectLabel{}};
+  const auto gltfSamples = captureOpticalFlowSurfaces(gltfInput, gltfLabels);
+  ASSERT_EQ(gltfSamples.size(), 3u);
+  EXPECT_FLOAT_EQ(gltfSamples[0].axialDepthMeters, 2.25f);
+  EXPECT_EQ(gltfSamples[0].instanceId, 0u);
+  EXPECT_EQ(gltfSamples[2].instanceId, 17u);
+}
+
+TEST(SensorCameraDataset, OpticalFlowExrPreservesTwoSignedAxesAndExactVisibilityCodes) {
+  const auto code = [](OpticalFlowStatus status) { return static_cast<uint32_t>(status); };
+  const auto valid = code(OpticalFlowStatus::Valid);
+  const auto occluded = code(OpticalFlowStatus::Occluded);
+  const auto background = code(OpticalFlowStatus::Background);
+  const auto nan = std::numeric_limits<float>::quiet_NaN();
+  OpticalFlow vectors{{{0.f, nan, 2.5f}, {0.f, nan, -1.25f}, {valid, occluded, valid}},
+                      {{-2.5f, nan, 0.f}, {1.25f, nan, 0.f}, {valid, background, valid}}};
+  const SensorCameraFrame from{.tick = 12, .seconds = .2, .sampleIndex = 2};
+  SensorCameraFrame to{.tick = 18, .seconds = .3, .sampleIndex = 3};
+  to.worldFromCamera[3] = {0.005, -0.02, .25, 1.};
+  const auto settings = camera(3, 1);
+  const auto encoded = encodeOpticalFlowFrame(vectors, settings, from, to);
+  Decoded image;
+  ASSERT_NO_THROW(image.read(encoded));
+  EXPECT_EQ(image.header.num_channels, 6);
+  EXPECT_FLOAT_EQ(image.floats("ForwardU")[0], 0);
+  EXPECT_FLOAT_EQ(image.floats("ForwardV")[0], 0);
+  EXPECT_EQ(image.integers("ForwardStatus")[0], valid);
+  EXPECT_FLOAT_EQ(image.floats("ForwardU")[2], 2.5f);
+  EXPECT_FLOAT_EQ(image.floats("ForwardV")[2], -1.25f);
+  EXPECT_FLOAT_EQ(image.floats("BackwardU")[0], -2.5f);
+  EXPECT_FLOAT_EQ(image.floats("BackwardV")[0], 1.25f);
+  EXPECT_TRUE(std::isnan(image.floats("ForwardU")[1]));
+  EXPECT_TRUE(std::isnan(image.floats("BackwardV")[1]));
+  EXPECT_EQ(image.integers("ForwardStatus")[1], occluded);
+  EXPECT_EQ(image.integers("BackwardStatus")[1], background);
+  const auto metadata = nlohmann::json::parse(encoded.metadataJson);
+  EXPECT_EQ(metadata.at("schema"), "container.optical-flow-pair");
+  EXPECT_EQ(metadata.at("pairIndex"), 2);
+  EXPECT_EQ(metadata.at("from").at("tick"), 12);
+  EXPECT_EQ(metadata.at("to").at("tick"), 18);
+  EXPECT_EQ(metadata.at("deltaTicks"), 6);
+  EXPECT_DOUBLE_EQ(metadata.at("deltaSeconds").get<double>(), .1);
+  EXPECT_EQ(metadata.at("to").at("worldFromCamera").at(3), nlohmann::json::array({.005, -.02, .25, 1.}));
+  EXPECT_EQ(metadata.at("intrinsics").at("width"), 3);
+  auto missingSample = to;
+  ++missingSample.sampleIndex;
+  EXPECT_THROW((void)encodeOpticalFlowFrame(vectors, settings, from, missingSample), std::invalid_argument);
+  vectors.backward.vPixels[1] = 0;
+  EXPECT_THROW((void)encodeOpticalFlowFrame(vectors, settings, from, to), std::invalid_argument);
+}
+
 TEST(SensorCameraDataset, InverseLensPullUsesBilinearRgbAndOneNearestDepthLabelCoordinate) {
   auto settings = camera(3, 1);
   settings.distortion = SensorCameraDistortion{.k1 = 1};

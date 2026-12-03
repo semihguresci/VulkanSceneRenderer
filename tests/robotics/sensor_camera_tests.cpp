@@ -212,6 +212,24 @@ TEST(SensorCamera, RejectsInvalidStereoCalibrationAndDepthThatChangesCorresponde
   expectInvalid([&] { (void)sensorStereoRightFrame({}, 0.0); }, "stereo.baselineMeters");
 }
 
+TEST(SensorCamera, OpticalFlowIsOptInAndUsesIdealPinholeCalibration) {
+  EXPECT_FALSE(parseSensorCameraPlayback(spec()).opticalFlow);
+  EXPECT_FALSE(parseSensorCameraPlayback(spec(R"(,"opticalFlow":false,"distortion":{"k1":0.01})")).opticalFlow);
+  const auto flow = parseSensorCameraPlayback(spec(R"(,
+      "opticalFlow":true,"distortion":{},"depthNoise":{"dropoutProbability":0.5},
+      "timing":{"firstTick":3,"lastTick":15})"));
+  EXPECT_TRUE(flow.opticalFlow);
+  EXPECT_DOUBLE_EQ(flow.settings.depthDropoutProbability, .5);
+  ASSERT_EQ(flow.frames.size(), 3u);
+  EXPECT_EQ(flow.frames[0].tick, 3u);
+  EXPECT_EQ(flow.frames[1].tick, 9u);
+  EXPECT_EQ(flow.frames[2].tick, 15u);
+  EXPECT_TRUE(parseSensorCameraPlayback(spec(R"(,"opticalFlow":true,"stereo":{"baselineMeters":0.12})")).opticalFlow);
+  expectInvalid([&] { (void)parseSensorCameraPlayback(spec(R"(,"opticalFlow":1)")); }, "opticalFlow");
+  expectInvalid([&] { (void)parseSensorCameraPlayback(spec(R"(,"opticalFlow":true,"distortion":{"p2":0.001})")); },
+                "opticalFlow");
+}
+
 TEST(SensorCamera, RejectsInvalidIndoorEffectSettings) {
   expectInvalid([&] { (void)parseSensorCameraPlayback(spec(R"(,"depthNoise":{"dropoutProbability":1.01})")); },
                 "depthNoise.dropoutProbability");

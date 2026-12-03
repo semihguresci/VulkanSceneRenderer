@@ -109,6 +109,16 @@ ObjectLabel labelFor(uint32_t id, std::span<const GltfSensorObjectLabel> labels)
   return {label.instanceId, label.classId};
 }
 
+template <class Label>
+std::vector<robotics::OpticalFlowSurfacePixel> opticalFlowSurfaces(
+    std::span<const SceneDataCapturePixel> surfaces, std::span<const Label> labels) {
+  std::vector<robotics::OpticalFlowSurfacePixel> result;
+  result.reserve(surfaces.size());
+  for (const auto& surface : surfaces)
+    result.push_back({surface.depth, labelFor(surface.objectId, labels).instanceId});
+  return result;
+}
+
 float rgb(std::span<const float> pixels, uint32_t width, uint32_t height, Coordinate source, size_t channel) {
   const auto x = std::clamp(source.x - .5, 0.0, double(width - 1));
   const auto y = std::clamp(source.y - .5, 0.0, double(height - 1));
@@ -142,6 +152,18 @@ Json matrix(const glm::dmat4& value) {
   for (glm::length_t column = 0; column < 4; ++column)
     columns.push_back({value[column].x, value[column].y, value[column].z, value[column].w});
   return columns;
+}
+
+Json viewIntrinsics(const robotics::SensorCameraSettings& settings) {
+  return {{"width", settings.width}, {"height", settings.height}, {"fx", settings.fx},
+          {"fy", settings.fy}, {"cx", settings.cx}, {"cy", settings.cy},
+          {"nearMeters", settings.nearMeters}, {"farMeters", settings.farMeters}};
+}
+
+// TinyEXR's memory writer takes mutable plane pointers but only reads them.
+template <class T>
+unsigned char* planeBytes(const std::vector<T>& data) {
+  return reinterpret_cast<unsigned char*>(const_cast<T*>(data.data()));
 }
 
 EncodedSensorCameraFrame encodeUncompressedExr(uint32_t width, uint32_t height,
@@ -304,9 +326,7 @@ EncodedSensorCameraFrame encodeFrame(
   }
   Json metadata{{"schema", "container.sensor-camera-frame"}, {"version", gltf ? 2 : 1},
       {"tick", frame.tick}, {"seconds", frame.seconds}, {"sampleIndex", frame.sampleIndex},
-      {"intrinsics", {{"width", settings.width}, {"height", settings.height}, {"fx", settings.fx},
-                       {"fy", settings.fy}, {"cx", settings.cx}, {"cy", settings.cy},
-                       {"nearMeters", settings.nearMeters}, {"farMeters", settings.farMeters}}},
+      {"intrinsics", viewIntrinsics(settings)},
       {"worldFromCamera", matrix(frame.worldFromCamera)}, {"worldFrame", "REP-103 metres"},
       {"cameraAxes", "+X right, +Y up, -Z forward"}, {"matrixLayout", "column-major"},
       {"imageOrigin", "top-left"}, {"pixelCenters", "i+0.5,j+0.5"}, {"backgroundId", 0},
@@ -400,10 +420,6 @@ EncodedSensorCameraFrame encodeStereoCorrespondenceFrame(
   for (size_t channel = 0; channel < names.size(); ++channel)
     std::memcpy(channels[channel].name, names[channel], std::strlen(names[channel]) + 1);
   std::array types{TINYEXR_PIXELTYPE_FLOAT, TINYEXR_PIXELTYPE_UINT, TINYEXR_PIXELTYPE_FLOAT, TINYEXR_PIXELTYPE_UINT};
-  // TinyEXR's memory writer takes mutable plane pointers but only reads them.
-  const auto planeBytes = []<class T>(const std::vector<T>& data) {
-    return reinterpret_cast<unsigned char*>(const_cast<T*>(data.data()));
-  };
   std::array images{planeBytes(correspondence.left.disparityPixels), planeBytes(correspondence.left.status),
                     planeBytes(correspondence.right.disparityPixels), planeBytes(correspondence.right.status)};
   auto encoded = encodeUncompressedExr(width, height, channels, types, images);
@@ -414,6 +430,66 @@ EncodedSensorCameraFrame encodeStereoCorrespondenceFrame(
       {"leftWorldFromCamera", matrix(left.worldFromCamera)}, {"rightWorldFromCamera", matrix(right.worldFromCamera)},
       {"channels", {{"LeftDisparity", "signed pixels FLOAT"}, {"RightDisparity", "signed pixels FLOAT"},
                     {"LeftStatus", "UINT"}, {"RightStatus", "UINT"}}}};
+  encoded.metadataJson = metadata.dump(2) + '\n';
+  return encoded;
+}
+
+std::vector<robotics::OpticalFlowSurfacePixel> captureOpticalFlowSurfaces(
+    std::span<const SceneDataCapturePixel> surfaces, std::span<const robotics::BimSensorLabel> objectLabels) {
+  return opticalFlowSurfaces(surfaces, objectLabels);
+}
+
+std::vector<robotics::OpticalFlowSurfacePixel> captureOpticalFlowSurfaces(
+    std::span<const SceneDataCapturePixel> surfaces, std::span<const GltfSensorObjectLabel> objectLabels) {
+  return opticalFlowSurfaces(surfaces, objectLabels);
+}
+
+EncodedSensorCameraFrame encodeOpticalFlowFrame(
+    const robotics::OpticalFlow& flow, const robotics::SensorCameraSettings& settings,
+    const robotics::SensorCameraFrame& from, const robotics::SensorCameraFrame& to) {
+  robotics::validateSensorCameraSettings(settings);
+  robotics::validateSensorCameraFrame(from);
+  robotics::validateSensorCameraFrame(to);
+  if (to.sampleIndex <= from.sampleIndex || to.sampleIndex - from.sampleIndex != 1 ||
+      to.tick <= from.tick || to.seconds <= from.seconds)
+    throw std::invalid_argument("Optical flow requires adjacent recorded samples with strictly increasing times and ticks");
+
+  using Status = robotics::OpticalFlowStatus;
+  const auto count = size_t(settings.width) * settings.height;
+  for (const auto* plane : {&flow.forward, &flow.backward}) {
+    if (plane->uPixels.size() != count || plane->vPixels.size() != count || plane->status.size() != count)
+      throw std::invalid_argument("Optical flow and status dimensions differ from the calibrated raster");
+    for (size_t pixel = 0; pixel < count; ++pixel) {
+      const auto status = plane->status[pixel];
+      const auto u = plane->uPixels[pixel], v = plane->vPixels[pixel];
+      const bool validVector = status == static_cast<uint32_t>(Status::Valid)
+          ? std::isfinite(u) && std::isfinite(v) : std::isnan(u) && std::isnan(v);
+      if (status > static_cast<uint32_t>(Status::InvalidSourceDepth) || !validVector)
+        throw std::invalid_argument("Optical-flow vectors do not match their validity codes");
+    }
+  }
+
+  constexpr std::array names{"BackwardStatus", "BackwardU", "BackwardV", "ForwardStatus", "ForwardU", "ForwardV"};
+  std::array<EXRChannelInfo, names.size()> channels{};
+  for (size_t channel = 0; channel < names.size(); ++channel)
+    std::memcpy(channels[channel].name, names[channel], std::strlen(names[channel]) + 1);
+  std::array types{TINYEXR_PIXELTYPE_UINT, TINYEXR_PIXELTYPE_FLOAT, TINYEXR_PIXELTYPE_FLOAT,
+                   TINYEXR_PIXELTYPE_UINT, TINYEXR_PIXELTYPE_FLOAT, TINYEXR_PIXELTYPE_FLOAT};
+  std::array images{planeBytes(flow.backward.status), planeBytes(flow.backward.uPixels), planeBytes(flow.backward.vPixels),
+                    planeBytes(flow.forward.status), planeBytes(flow.forward.uPixels), planeBytes(flow.forward.vPixels)};
+  auto encoded = encodeUncompressedExr(settings.width, settings.height, channels, types, images);
+  const auto sample = [](const robotics::SensorCameraFrame& frame) {
+    return Json{{"sampleIndex", frame.sampleIndex}, {"tick", frame.tick}, {"seconds", frame.seconds},
+                {"worldFromCamera", matrix(frame.worldFromCamera)}};
+  };
+  const Json metadata{{"schema", "container.optical-flow-pair"}, {"version", 1},
+      {"pairIndex", from.sampleIndex}, {"from", sample(from)}, {"to", sample(to)},
+      {"deltaTicks", to.tick - from.tick}, {"deltaSeconds", to.seconds - from.seconds},
+      {"intrinsics", viewIntrinsics(settings)}, {"imageOrigin", "top-left"}, {"pixelCenters", "i+0.5,j+0.5"},
+      {"cameraAxes", "+X right, +Y up, -Z forward"}, {"worldFrame", "REP-103 metres"}, {"matrixLayout", "column-major"},
+      {"flowConvention", "destination-minus-source-pixels"},
+      {"channels", {{"BackwardU", "FLOAT pixels right"}, {"BackwardV", "FLOAT pixels down"}, {"BackwardStatus", "UINT"},
+                    {"ForwardU", "FLOAT pixels right"}, {"ForwardV", "FLOAT pixels down"}, {"ForwardStatus", "UINT"}}}};
   encoded.metadataJson = metadata.dump(2) + '\n';
   return encoded;
 }

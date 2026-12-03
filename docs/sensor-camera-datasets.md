@@ -437,6 +437,71 @@ mono capture format. Set `CONTAINER_RUN_GPU_SENSOR_CAMERA=1` before running
 `ctest -R '^bim_stereo_camera_gpu_regression$' --output-on-failure` in a
 Windows build with the Vulkan validation layer available.
 
+## Record optical flow between capture times
+
+Set `"opticalFlow": true` in a version-1 camera spec. Use the same
+`--sensor-camera`, `--sensor-output`, and optional `--sensor-trajectory`
+arguments used for RGB-D. The export supports calibrated camera motion
+relative to a static IFC or labelled glTF scene, plus the committed rigid
+IFC door poses in a moving-geometry replay. A fixed glTF object pose
+perturbation applies to the whole recording. Use a separate capture for
+`--sensor-benchmark`, which measures RGB-D timing without flow processing.
+
+The `opticalFlow` entry in `dataset.json` lists the actual recorded sample
+pairs, tick and time for each endpoint, and the EXR and JSON file patterns.
+For example, if the camera records simulation ticks 0, 3 and 6, the flow files
+cover 0 → 3 and 3 → 6 with `deltaTicks: 3` each. The vectors measure total
+displacement across the interval in pixels. If a scheduled capture is lost,
+the recording fails before publishing its completion manifest.
+
+The mono export adds `flow/flow-00000000.exr` and
+`flow/flow-00000000.json` for the pair beginning at sample zero. Stereo
+exports separate time pairs in `flow/left` and `flow/right` using each eye's
+own calibration. The first frame supplies only a forward grid and the last
+supplies only a backward grid. A single-frame capture has an empty list of
+pairs. The existing RGB-D files retain their layout.
+
+Each pair EXR holds FLOAT `ForwardU`, `ForwardV`, `BackwardU` and
+`BackwardV`, plus UINT `ForwardStatus` and `BackwardStatus`. A forward
+vector is projected destination minus source in the earlier image. A
+backward vector starts in the later image and points to the earlier one.
+Positive U points right and positive V points down. Pixel centres are
+`(column + 0.5, row + 0.5)` from the top-left image edge. Pair metadata
+records the two unjittered pinhole poses and intrinsics.
+[MOVi forward and backward flow annotations](https://github.com/google-research/kubric/blob/main/challenges/movi/README.md)
+
+| Code | Visibility |
+| --- | --- |
+| 0 | Visible correspondence, including an exact zero vector. |
+| 1 | Background in the source image. |
+| 2 | Projected point outside the destination image or its depth range. |
+| 3 | Closer sampled geometry occludes the projected point. |
+| 4 | Destination depth is missing at the projected location. |
+| 5 | Available depth or instance identity leaves the match unresolved. |
+| 6 | Invalid source depth. |
+
+Both displacement components contain NaN for nonzero status codes. The
+export back-projects the source depth to a metric point, applies the change
+in its occurrence's rigid pose, and checks destination depth and instance
+identity before writing a valid vector. It interpolates reciprocal axial
+depth across a locally planar footprint when the neighbouring samples
+agree on the instance and their depth span is at most 5% of the nearest
+depth. Otherwise it uses the nearest pixel centre. The depth test uses the
+greater of 0.1 mm and 20 parts per million of the projected axial depth.
+Visibility at silhouettes reflects the available raster samples. Use
+pinhole intrinsics with zero distortion.
+Flow uses ideal axial depth before optional depth noise or dropout. Opaque
+and alpha-masked surfaces can contribute. Blended BIM surfaces are excluded
+and active glTF blend or transmission materials follow the RGB-D capture
+rejection policy.
+
+The [native optical flow regression](../tests/validation/bim_optical_flow_windows_runtime_regression.py)
+checks stationary and translated views, a simulated door passing in front of
+a wall, forward and backward reprojections, and gaps between simulation
+ticks. With physics and windowed tests enabled in a Windows build, set
+`CONTAINER_RUN_GPU_SENSOR_CAMERA=1` before running
+`ctest -R '^bim_optical_flow_gpu_regression$' --output-on-failure`.
+
 ## Replay fixed-tick base poses
 
 With `ENABLE_PHYSICS=ON`, generate a trajectory using `BimRoboticsSim`:
