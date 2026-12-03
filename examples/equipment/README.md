@@ -48,7 +48,8 @@ flag. The two measurements use the same `gateway-monotonic` clock.
 
 ```powershell
 & $renderer --model $model --bim-twin-replay $recording --bim-twin-time-ns 4500000000 `
-  --camera-position 3.2 4.8 7.2 --camera-target 0 1.48 0
+  --camera-position 3.2 4.8 7.2 --camera-target 0 1.48 0 `
+  --asset-cache-dir (Join-Path $project 'cache')
 ```
 
 The editor opens paused at the outage. In **BIM Twin Replay**, inspect the

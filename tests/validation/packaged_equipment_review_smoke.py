@@ -58,6 +58,7 @@ def verify_equipment_review(run, runtime, output, revision, *, label):
     """Use the packaged CLI and editor with the existing isolated runner."""
     output.mkdir()
     fixture = shutil.copytree(runtime / "examples/equipment", output / "equipment")
+    cache = output / "cache"
     model = fixture / "doorway.ifc"
     twin = runtime / "BimRoboticsTwin.exe"
     renderer = runtime / "VulkanSceneRenderer.exe"
@@ -87,11 +88,12 @@ def verify_equipment_review(run, runtime, output, revision, *, label):
 
         image = output / f"{name}.png"
         run.run(f"{label}-editor-{name}", renderer, "--model", model, "--import-scale", 1, "--hidden",
-                "--width", *SIZE, "--no-validation", "--render-technique", "deferred-raster", "--msaa", 1,
+                "--width", SIZE[0], "--height", SIZE[1], "--no-validation",
+                "--render-technique", "deferred-raster", "--msaa", 1,
                 "--no-taa", "--no-bloom", "--no-ddgi", "--no-ray-query", "--no-native-ray-cache",
                 "--camera-position", 3.2, 4.8, 7.2, "--camera-target", 0, 1.48, 0,
                 "--editor-layout", run.directory / f"{label}.ini",
-                "--asset-cache-dir", run.directory / f"{label}-cache",
+                "--asset-cache-dir", cache,
                 "--review-recovery-dir", run.directory / f"{label}-recovery",
                 "--bim-twin-replay", recording, "--bim-twin-time-ns", cursor,
                 "--warmup-frames", 5, "--capture-frame", 6, "--screenshot", image)
@@ -111,4 +113,7 @@ def verify_equipment_review(run, runtime, output, revision, *, label):
         checks[name] = {"timestampNanoseconds": cursor, "cliTracks": cli_tracks, "editorTracks": editor_tracks,
                         "image": str(image), "imageSha256": sha256(image), "telemetry": str(telemetry),
                         "captureMetadata": str(sidecar), "build": state["build"]}
+    require(any((cache / "bim_optimized_metadata").glob("*.json"))
+            and not (runtime / "cache/bim_optimized_metadata").exists(),
+            "BIM metadata was not isolated to the equipment project's cache")
     return {"recording": str(recording), "recordingSha256": sha256(recording), "verification": verified, "checks": checks}
