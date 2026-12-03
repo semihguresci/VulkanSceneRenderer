@@ -63,7 +63,9 @@ using the system file picker. [Renderer Diagnostics](renderer-telemetry.md)
 
 **View → Assistant Surfaces** replays local A2UI 1.0 messages as docked forms and
 results. The GPU timing example shows model updates and reads live renderer
-telemetry when you activate its timing button. [A2UI editor surfaces](a2ui-editor-surfaces.md)
+telemetry when you activate its timing button. **Inspection** shows saved
+tolerance results and opens explicitly linked recording frames in Camera
+player. [A2UI editor surfaces](a2ui-editor-surfaces.md#review-inspection-results-and-camera-evidence)
 
 Open **View → Camera Placement** to compare perspective cameras against
 labelled targets in a glTF assembly or targets in an IFC model or federation.

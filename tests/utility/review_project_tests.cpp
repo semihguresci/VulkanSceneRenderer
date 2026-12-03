@@ -313,7 +313,7 @@ TEST_F(ReviewProjectTest, RejectsDuplicateFieldsAndUnsupportedVersion) {
   auto future = bytes;
   const auto version = future.find("\"version\": 3");
   ASSERT_NE(version, std::string::npos);
-  future.replace(version + std::string_view("\"version\": ").size(), 1, "13");
+  future.replace(version + std::string_view("\"version\": ").size(), 1, "14");
   writeFileAtomically(manifest, future);
   EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
 }
@@ -1051,6 +1051,98 @@ ReviewMeasurement VerifiedRuler(const ReviewProjectSource &source, uint32_t id, 
           .calibrationStatus = ReviewMeasurementCalibrationStatus::Known, .metersPerRendererUnit = scale,
           .anchors = {GeometryAnchor(source, scale, 4.0), GeometryAnchor(source, scale, 4.0 + 2.0 / scale)},
           .status = ReviewMeasurementStatus::Verified};
+}
+
+TEST_F(ReviewProjectTest, InspectionEvidencePreservesExplicitClockAndRevisionAcrossRelocation) {
+  auto project = CameraProject();
+  project.cameraLayout.reset();
+  auto session = project.sceneObjects.assets[3];
+  const auto revision = ReviewSceneAssetRevision(session);
+  project.sceneObjects = {.assets = {std::move(session)}};
+  project.measurements = {VerifiedRuler(project.sources[0], 81, 1.0), VerifiedRuler(project.sources[1], 97, .001)};
+  SaveReviewProject(manifest, project);
+  const auto original = ReadText(manifest);
+  EXPECT_NE(original.find("\"version\": 12"), std::string::npos);
+  EXPECT_EQ(original.find("\"inspectionEvidence\""), std::string::npos);
+  EXPECT_TRUE(LoadReviewProject(manifest).inspectionEvidence.empty());
+
+  project.inspectionEvidence = {
+      {.measurementId = 97, .sessionAsset = "recorded-run", .revision = revision,
+       .robotId = "robot-01", .cameraId = "Caméra Nord", .timeNs = 9'007'199'254'740'993LL, .sessionTime = true},
+      {.measurementId = 81, .sessionAsset = "recorded-run", .revision = revision,
+       .robotId = "robot-01", .cameraId = "second", .timeNs = 0},
+  };
+  SaveReviewProject(manifest, project);
+  const auto linked = ReadText(manifest);
+  EXPECT_NE(linked.find("\"version\": 13"), std::string::npos);
+  EXPECT_EQ(linked.find("\"cameraLayout\""), std::string::npos);
+  EXPECT_EQ(LoadReviewProject(manifest).inspectionEvidence, project.inspectionEvidence);
+  auto cleared = project;
+  cleared.inspectionEvidence.clear();
+  SaveReviewProject(manifest, cleared);
+  EXPECT_EQ(ReadText(manifest), original);
+
+  // Replacing an archive keeps the previous observation available for review as stale evidence.
+  auto &asset = project.sceneObjects.assets.front();
+  writeFileAtomically(asset.path, "new camera session revision");
+  asset.fingerprint = FingerprintFileContent(asset.path);
+  EXPECT_NE(ReviewSceneAssetRevision(asset), revision);
+  SaveReviewProject(manifest, project);
+  const auto staleBytes = ReadText(manifest);
+  const auto moved = fixture / "moved";
+  fs::rename(folder, moved);
+  const auto movedManifest = moved / manifest.filename();
+  const auto loaded = LoadReviewProject(movedManifest);
+  EXPECT_EQ(loaded.inspectionEvidence, project.inspectionEvidence);
+  EXPECT_EQ(loaded.sceneObjects.assets.front().path, moved / "recordings" / "session.json");
+  EXPECT_NE(ReviewSceneAssetRevision(loaded.sceneObjects.assets.front()), loaded.inspectionEvidence.front().revision);
+  SaveReviewProject(movedManifest, loaded);
+  EXPECT_EQ(ReadText(movedManifest), staleBytes);
+}
+
+TEST_F(ReviewProjectTest, RejectsInvalidInspectionEvidenceBeforeReplacingAProject) {
+  auto project = CameraProject();
+  project.measurements = {VerifiedRuler(project.sources[0], 81, 1.0), VerifiedRuler(project.sources[1], 97, .001)};
+  project.inspectionEvidence = {{.measurementId = 81, .sessionAsset = "recorded-run",
+      .revision = ReviewSceneAssetRevision(project.sceneObjects.assets[3]),
+      .robotId = "robot-01", .cameraId = "Caméra Nord", .timeNs = 120'000'000, .sessionTime = true}};
+  SaveReviewProject(manifest, project);
+  const auto original = ReadText(manifest);
+  const auto reject = [&](auto edit) {
+    auto invalid = project;
+    edit(invalid);
+    EXPECT_THROW(SaveReviewProject(manifest, invalid), std::invalid_argument);
+    EXPECT_EQ(ReadText(manifest), original);
+  };
+  reject([](auto &value) { value.inspectionEvidence.push_back(value.inspectionEvidence.front()); });
+  reject([](auto &value) { value.inspectionEvidence.front().measurementId = 0; });
+  reject([](auto &value) { value.inspectionEvidence.front().measurementId = 99; });
+  reject([](auto &value) { value.inspectionEvidence.front().sessionAsset = "operator-file"; });
+  reject([](auto &value) { value.inspectionEvidence.front().sessionAsset = "unknown-session"; });
+  reject([](auto &value) { value.inspectionEvidence.front().revision.digest.front() = 'X'; });
+  reject([](auto &value) { value.inspectionEvidence.front().timeNs = -1; });
+  reject([](auto &value) { value.inspectionEvidence.front().robotId.push_back('\n'); });
+  reject([](auto &value) { value.inspectionEvidence.front().cameraId.clear(); });
+  reject([](auto &value) { value.inspectionEvidence.front().cameraId.assign(129, 'x'); });
+
+  const auto rejectWire = [&](std::string_view previous, std::string_view replacement) {
+    auto modified = original;
+    const auto offset = modified.find(previous);
+    ASSERT_NE(offset, std::string::npos);
+    modified.replace(offset, previous.size(), replacement);
+    writeFileAtomically(manifest, modified);
+    EXPECT_THROW((void)LoadReviewProject(manifest), std::invalid_argument);
+  };
+  rejectWire("\"version\": 13", "\"version\": 12");
+  rejectWire("\"inspectionEvidence\"", "\"cameraEvidence\"");
+  rejectWire("\"timeNs\": 120000000", "\"timeNs\": 1.5");
+  rejectWire("\"timeNs\": 120000000", "\"timeNs\": 9223372036854775808");
+  rejectWire("\"sessionTime\": true", "\"frameUpload\": true");
+  const auto first = original.find("\"inspectionEvidence\": [");
+  ASSERT_NE(first, std::string::npos);
+  const auto last = original.find("\n  ],", first);
+  ASSERT_NE(last, std::string::npos);
+  rejectWire(std::string_view(original).substr(first, last + 4 - first), "\"inspectionEvidence\": []");
 }
 
 TEST_F(ReviewProjectTest, OpensVersionOneAsAProjectWithoutMeasurements) {

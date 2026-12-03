@@ -302,6 +302,16 @@ struct ReviewCameraLayout {
 
 inline constexpr size_t kMaxReviewCameraTiles = 8;
 
+struct ReviewInspectionEvidence {
+  uint32_t measurementId{};
+  std::string sessionAsset;
+  ContentFingerprint revision;
+  std::string robotId, cameraId;
+  int64_t timeNs{};
+  bool sessionTime{}; // Otherwise timeNs uses the track's independent media clock.
+  bool operator==(const ReviewInspectionEvidence &) const = default;
+};
+
 struct ReviewProject {
   std::vector<ReviewProjectSource> sources;
   std::string viewpointXml;
@@ -317,6 +327,7 @@ struct ReviewProject {
   std::optional<BimConstructionSchedule> constructionSchedule;
   ReviewSceneObjects sceneObjects;
   std::optional<ReviewCameraLayout> cameraLayout;
+  std::vector<ReviewInspectionEvidence> inspectionEvidence;
 };
 
 enum class ReviewProjectSourceStatus { Identical, Missing, Changed, Unreadable };

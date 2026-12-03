@@ -10,7 +10,9 @@
 #include "Container/utility/AllocationManager.h"
 #include "Container/utility/CameraWorkspaceControls.h"
 #include "Container/utility/GuiManager.h"
+#include "Container/utility/ModelImportCancellation.h"
 #include "Container/utility/Platform.h"
+#include "Container/utility/ReviewInspectionEvidenceControls.h"
 #include "Container/utility/SwapChainManager.h"
 
 #include <nlohmann/json.hpp>
@@ -51,6 +53,8 @@ using SavedLayout = util::ReviewCameraLayout;
 using SavedTile = util::ReviewCameraTile;
 using SavedSource = util::ReviewCameraSource;
 using AssetStatus = util::ReviewProjectSourceStatus;
+using CameraEvidence = ui::ReviewInspectionCameraEvidence;
+using EvidenceStatus = ui::ReviewInspectionCameraStatus;
 constexpr auto maxTiles = util::kMaxReviewCameraTiles;
 constexpr auto missingFeed = (std::numeric_limits<std::size_t>::max)();
 
@@ -145,13 +149,16 @@ struct MediaLoad {
         const auto kind = session ? AssetKind::CameraSession : AssetKind::VideoFile;
         if (result->asset.kind != kind) throw std::invalid_argument("Choose the same type of recording.");
         if (expected) {
-          if (util::ReviewSceneAssetRevision(*expected) != util::ReviewSceneAssetRevision(result->asset))
+          revision = util::ReviewSceneAssetRevision(result->asset);
+          if (util::ReviewSceneAssetRevision(*expected) != *revision)
             throw std::runtime_error("Replacement contents differ from the saved recording.");
           result->asset.id = expected->id;
         }
       }
+      if (!revision) revision = util::ReviewSceneAssetRevision(result->asset);
     } catch (const std::exception& failure) {
       result.reset();
+      revision.reset();
       error = failure.what();
       if (const auto* media = dynamic_cast<const ReviewCameraAssetUnavailable*>(&failure)) unavailable = media->status;
       // Committed intervals from an active recording remain available to the
@@ -173,6 +180,7 @@ struct MediaLoad {
   std::optional<CameraAsset> original;
   std::atomic<bool> finished{};
   std::optional<PreparedReviewCameraAsset> result;
+  std::optional<util::ContentFingerprint> revision;
   std::shared_ptr<const CameraSessionReader> activeRecording;
   std::string error;
   AssetStatus unavailable{AssetStatus::Unreadable};
@@ -186,6 +194,9 @@ struct Tile {
   std::string robot, camera;
   std::unique_ptr<VideoPlayback> file;
   std::unique_ptr<CameraArchivePlayback> archive;
+  std::shared_ptr<const CameraSessionReader> evidenceCatalog;
+  bool evidenceOnly{};
+  std::optional<util::ReviewInspectionEvidence> evidenceLink;
   std::unique_ptr<MediaLoad> mediaJob;
   std::optional<CameraAsset> media;
   std::string mediaError;
@@ -201,11 +212,207 @@ struct Tile {
   std::optional<Clock::time_point> firstPresentation, lastPresentation;
   std::optional<std::array<std::uint8_t, 3>> center, presentedCenter;
   std::optional<std::uint64_t> frameId, presentedFrameId;
+  std::optional<video::CameraSessionFrameRef> archiveFrame, presentedArchiveFrame;
   std::optional<Tick> presentedTime, presentedSessionTime, intervalEnd;
   bool drawn{};
   std::size_t retainedBytes{};
   std::optional<double> lateMs;
 };
+
+struct EvidenceFileStamp {
+  std::error_code error;
+  std::filesystem::file_time_type modified;
+  std::uintmax_t bytes{};
+  bool operator==(const EvidenceFileStamp&) const = default;
+};
+
+using EvidenceFileStamps = std::vector<EvidenceFileStamp>;
+
+EvidenceFileStamps evidenceFileStamps(const CameraAsset& asset, std::stop_token stop) {
+  std::vector<EvidenceFileStamp> stamps;
+  stamps.reserve(asset.dependencies.size() + 1);
+  const auto inspect = [&](const std::filesystem::path& path) {
+    util::checkModelImportCancellation(stop);
+    auto& stamp = stamps.emplace_back();
+    stamp.modified = std::filesystem::last_write_time(path, stamp.error);
+    if (!stamp.error) stamp.bytes = std::filesystem::file_size(path, stamp.error);
+  };
+  inspect(asset.path);
+  for (const auto& dependency : asset.dependencies) inspect(asset.path.parent_path() / dependency.path);
+  return stamps;
+}
+
+EvidenceStatus evidenceFailure(AssetStatus status) {
+  switch (status) {
+    case AssetStatus::Missing: return EvidenceStatus::Missing;
+    case AssetStatus::Changed: return EvidenceStatus::Changed;
+    default: return EvidenceStatus::Unavailable;
+  }
+}
+
+struct EvidenceVerification {
+  EvidenceVerification(std::shared_ptr<const CameraAsset> expected,
+                       std::shared_ptr<const EvidenceFileStamps> previous, bool computeRevision)
+      : asset(std::move(expected)), worker([this, previous = std::move(previous), computeRevision](std::stop_token stop) {
+    try {
+      if (computeRevision) {
+        revision = util::ReviewSceneAssetRevision(*asset);
+        revisionReady.store(true, std::memory_order_release);
+      }
+      auto observed = evidenceFileStamps(*asset, stop);
+      if (!previous || observed != *previous) {
+        stamps = std::make_shared<const EvidenceFileStamps>(std::move(observed));
+        inventoryChanged.store(true, std::memory_order_release);
+        catalog = openReviewCameraAsset(*asset, stop).catalog;
+        status = EvidenceStatus::Available;
+      }
+    } catch (const ReviewCameraAssetUnavailable& error) {
+      status = evidenceFailure(error.status);
+    } catch (const std::exception&) {
+      status = EvidenceStatus::Unavailable;
+    }
+    finished.store(true, std::memory_order_release);
+  }) {}
+
+  std::shared_ptr<const CameraAsset> asset;
+  std::shared_ptr<const EvidenceFileStamps> stamps;
+  std::optional<util::ContentFingerprint> revision;
+  std::shared_ptr<const CameraSessionReader> catalog;
+  std::optional<EvidenceStatus> status;
+  std::atomic<bool> revisionReady{};
+  std::atomic<bool> inventoryChanged{};
+  std::atomic<bool> finished{};
+  std::jthread worker;
+};
+
+struct EvidenceCatalog {
+  std::shared_ptr<const CameraAsset> asset;
+  std::shared_ptr<const EvidenceFileStamps> stamps;
+  std::optional<util::ContentFingerprint> revision;
+  Clock::time_point checked{};
+  std::uint64_t used{};
+  std::unique_ptr<EvidenceVerification> verifying;
+  std::shared_ptr<const CameraSessionReader> catalog;
+  EvidenceStatus status{EvidenceStatus::Loading};
+  std::string detail;
+
+  void refresh(const CameraAsset& current, Clock::time_point now) {
+    if (!asset || *asset != current) {
+      if (verifying) verifying->worker.request_stop();
+      asset = std::make_shared<const CameraAsset>(current);
+      revision.reset();
+      stamps.reset();
+      catalog.reset();
+      checked = {};
+      status = EvidenceStatus::Loading;
+      detail = "Verifying the recorded session.";
+    }
+
+    if (verifying && verifying->asset == asset && !revision &&
+        verifying->revisionReady.load(std::memory_order_acquire))
+      revision = verifying->revision;
+    if (catalog && verifying && verifying->asset == asset &&
+        verifying->inventoryChanged.load(std::memory_order_acquire)) {
+      catalog.reset();
+      status = EvidenceStatus::Loading;
+      detail = "Re-verifying the recorded session.";
+    }
+    if (verifying && verifying->finished.load(std::memory_order_acquire)) {
+      if (verifying->asset == asset) {
+        checked = now;
+        if (!revision) revision = std::move(verifying->revision);
+        if (verifying->stamps) stamps = std::move(verifying->stamps);
+        if (verifying->status) {
+          catalog = std::move(verifying->catalog);
+          status = *verifying->status;
+          detail = catalog ? "" : "The saved recording could not be verified.";
+        }
+      }
+      verifying.reset();
+    }
+    if (!verifying && (checked == Clock::time_point{} || now >= checked + std::chrono::seconds(1)))
+      verifying = std::make_unique<EvidenceVerification>(asset, stamps, !revision);
+  }
+};
+
+std::optional<std::size_t> evidenceTrack(const CameraSessionReader& catalog, const util::ReviewInspectionEvidence& link) {
+  const auto tracks = catalog.tracks();
+  const video::CameraSessionTrackId identity{link.robotId, link.cameraId};
+  const auto track = std::ranges::find(tracks, identity, &video::CameraSessionTrackInfo::id);
+  if (track == tracks.end()) return {};
+  return static_cast<std::size_t>(track - tracks.begin());
+}
+
+video::CameraSessionTimelineSample evidenceSample(const CameraSessionReader& catalog, std::size_t index,
+                                                  const util::ReviewInspectionEvidence& link) {
+  return link.sessionTime ? catalog.at(index, link.timeNs) : catalog.atMedia(index, link.timeNs);
+}
+
+std::string evidenceClockDomain(video::CameraSessionClockDomain domain) {
+  switch (domain) {
+    case video::CameraSessionClockDomain::HostReceive: return "hostReceive";
+    case video::CameraSessionClockDomain::Ros: return "ros";
+    case video::CameraSessionClockDomain::Rtcp: return "rtcp";
+    case video::CameraSessionClockDomain::Unmapped: return "unmapped";
+  }
+  return "unmapped";
+}
+
+void readEvidenceInterval(CameraEvidence& answer, const CameraSessionReader& catalog, std::size_t index,
+                         const util::ReviewInspectionEvidence& link) {
+  const auto& track = catalog.tracks()[index];
+  answer.hasClockMapping = track.hasClockMapping;
+  answer.clockDomain = evidenceClockDomain(track.clock.domain);
+  if (track.hasClockMapping) {
+    answer.sourceAnchorNs = track.clock.sourceAnchorNs;
+    answer.sessionAnchorNs = track.clock.sessionAnchorNs;
+  }
+  answer.firstSessionNs = track.firstSessionNs;
+  answer.endSessionNs = track.endSessionNs;
+  answer.mediaEndNs = track.mediaEndNs;
+  answer.availableStartNs = link.sessionTime ? track.firstSessionNs : (track.mediaEndNs ? std::optional<Tick>{0} : std::nullopt);
+  answer.availableEndNs = link.sessionTime ? track.endSessionNs : track.mediaEndNs;
+  const auto sample = evidenceSample(catalog, index, link);
+  if (sample.status == CameraTimelineStatus::Available && sample.frame) {
+    const auto& frame = *sample.frame;
+    answer.status = EvidenceStatus::Available;
+    answer.frame = ui::ReviewInspectionCameraFrame{frame.frameId, frame.frameIndex, frame.segmentOrdinal,
+        frame.outputPts, frame.outputDurationPts, frame.timeBase.numerator, frame.timeBase.denominator,
+        frame.sessionNs, frame.sessionEndNs, frame.mediaNs, frame.mediaEndNs};
+    return;
+  }
+  switch (sample.status) {
+    case CameraTimelineStatus::Unsynchronized:
+      answer.status = EvidenceStatus::Unsynchronized;
+      answer.detail = "This track has no usable session clock mapping.";
+      break;
+    case CameraTimelineStatus::Gap:
+      answer.status = EvidenceStatus::Gap;
+      answer.detail = "The requested time falls inside a recording gap.";
+      if (link.sessionTime) {
+        // A metadata-only query never requests decoding or opens a video frame.
+        const auto metadata = catalog.sample(link.timeNs);
+        const auto& row = metadata.result.at("tracks").at(index);
+        if (row.contains("gap")) {
+          const auto& gap = row.at("gap");
+          answer.gapStartNs = gap.at("startNs").get<Tick>();
+          answer.gapEndNs = gap.at("endNs").get<Tick>();
+          answer.gapReason = gap.at("reason").get<std::string>();
+        }
+      }
+      break;
+    case CameraTimelineStatus::NotStarted:
+    case CameraTimelineStatus::Ended:
+      answer.status = EvidenceStatus::Outside;
+      answer.detail = "The requested time is outside this track's available interval.";
+      break;
+    case CameraTimelineStatus::Empty:
+    case CameraTimelineStatus::Available:
+      answer.status = EvidenceStatus::Unavailable;
+      answer.detail = "This track has no indexed frame at the requested time.";
+      break;
+  }
+}
 
 // Let cancellable file IO and decoder destructors retire away from the render
 // loop. Keep the queue bounded even during rapid add/remove operations.
@@ -308,6 +515,7 @@ void observePresentation(Tile& tile, Clock::time_point now) {
   tile.lastPresentation = now;
   tile.presentedCenter = tile.center;
   tile.presentedFrameId = tile.frameId;
+  tile.presentedArchiveFrame = tile.archiveFrame;
   tile.presentedTime = tile.view.frameTimeNs;
   tile.presentedSessionTime = tile.view.sessionTimeNs;
 }
@@ -316,6 +524,10 @@ void observePresentation(Tile& tile, Clock::time_point now) {
 
 struct RendererFrontend::LiveCamerasState {
   using FrameSlots = std::map<TileId, std::unique_ptr<VideoPreviewSlot>>;
+  struct PendingEvidence {
+    util::ReviewInspectionEvidence link;
+    std::unique_ptr<MediaLoad> verifying;
+  };
 
   explicit LiveCamerasState(const app::AppConfig& config, bool useDefaults = true) {
     if (config.liveCameras) {
@@ -333,8 +545,14 @@ struct RendererFrontend::LiveCamerasState {
   std::shared_ptr<const CameraSessionReader> catalog;
   std::unique_ptr<MediaLoad> loader;
   std::optional<CameraAsset> sessionAsset;
+  std::optional<util::ContentFingerprint> sessionRevision;
   std::string sessionError;
   std::vector<std::unique_ptr<Tile>> tiles;
+  std::map<std::string, EvidenceCatalog, std::less<>> evidenceCatalogs;
+  std::optional<PendingEvidence> pendingEvidence;
+  std::uint64_t evidenceQuerySerial{};
+  std::optional<TileId> evidenceTileId, pinBeforeEvidence;
+  bool evidenceOpenedPanel{};
   RetiredPlayers retired;
   std::deque<FrameSlots> frameSlots;
   GroupClock group;
@@ -348,12 +566,21 @@ struct RendererFrontend::LiveCamerasState {
   }
 
   [[nodiscard]] Tile* find(Source source, std::size_t index) const {
-    const auto match = std::ranges::find_if(tiles, [=](const auto& tile) { return tile->source == source && tile->index == index; });
+    const auto match = std::ranges::find_if(tiles, [=](const auto& tile) {
+      return !tile->evidenceOnly && tile->source == source && tile->index == index;
+    });
     return match == tiles.end() ? nullptr : match->get();
   }
 
+  std::size_t layoutTileCount() const { return tiles.size() - (evidenceTileId ? 1u : 0u); }
+
+  std::optional<TileId> savedPin() const {
+    auto pin = controls.pinnedTile();
+    return evidenceTileId && pin == evidenceTileId ? pinBeforeEvidence : pin;
+  }
+
   [[nodiscard]] bool room() {
-    if (tiles.size() < maxTiles) return true;
+    if (layoutTileCount() < maxTiles) return true;
     message = "Remove a camera tile to add another source.";
     return false;
   }
@@ -453,6 +680,11 @@ struct RendererFrontend::LiveCamerasState {
       retired.push(std::move(*it));
     }
     tiles.erase(it);
+    if (evidenceTileId == id) {
+      if (controls.pinnedTile() == id) controls.restoreLayout(controls.columns(), pinBeforeEvidence);
+      evidenceTileId.reset();
+      pinBeforeEvidence.reset();
+    }
     message.clear();
   }
 
@@ -470,6 +702,77 @@ struct RendererFrontend::LiveCamerasState {
     scratch->archive = std::move(tile.archive);
     retired.push(std::move(scratch));
     tile.serialBase = std::max(tile.presented, tile.serial);
+  }
+
+  EvidenceCatalog* verifiedEvidenceCatalog(const CameraAsset& asset) {
+    auto found = evidenceCatalogs.find(asset.id);
+    if (found == evidenceCatalogs.end()) {
+      constexpr std::size_t maxEvidenceCatalogs = 4;
+      if (evidenceCatalogs.size() >= maxEvidenceCatalogs) {
+        auto oldest = evidenceCatalogs.end();
+        for (auto entry = evidenceCatalogs.begin(); entry != evidenceCatalogs.end(); ++entry) {
+          if (entry->second.verifying && !entry->second.verifying->finished.load(std::memory_order_acquire)) continue;
+          if (oldest == evidenceCatalogs.end() || entry->second.used < oldest->second.used) oldest = entry;
+        }
+        if (oldest == evidenceCatalogs.end()) return nullptr;
+        evidenceCatalogs.erase(oldest);
+      }
+      found = evidenceCatalogs.try_emplace(asset.id).first;
+    }
+    found->second.used = ++evidenceQuerySerial;
+    found->second.refresh(asset, Clock::now());
+    return &found->second;
+  }
+
+  void pollEvidencePlayback(RendererFrontend& renderer) {
+    if (!pendingEvidence || !pendingEvidence->verifying->finished.load(std::memory_order_acquire)) return;
+    const auto* old = evidenceTileId ? find(*evidenceTileId) : nullptr;
+    if (old && old->archive && !retired.hasRoom(1)) return;
+    auto pending = std::move(*pendingEvidence);
+    pendingEvidence.reset();
+    if (!recordingSourceCurrent(renderer, *pending.verifying) || !pending.verifying->result) {
+      if (evidenceTileId) remove(*evidenceTileId);
+      message = "The saved recording could not be verified for this observation.";
+      return;
+    }
+    auto& verified = *pending.verifying->result;
+    if (!verified.catalog || pending.verifying->revision != pending.link.revision) {
+      message = "The saved recording revision changed.";
+      return;
+    }
+    const auto track = evidenceTrack(*verified.catalog, pending.link);
+    const auto sample = track ? evidenceSample(*verified.catalog, *track, pending.link) : video::CameraSessionTimelineSample{};
+    if (sample.status != CameraTimelineStatus::Available || !sample.frame) {
+      message = "The saved observation has no available recorded frame.";
+      return;
+    }
+    auto* tile = evidenceTileId ? find(*evidenceTileId) : nullptr;
+    const auto pin = savedPin();
+    if (tile) {
+      retirePlayback(*tile);
+    } else {
+      auto added = std::make_unique<Tile>();
+      added->id = allocateTileId();
+      added->source = Source::Archive;
+      added->evidenceOnly = true;
+      tile = added.get();
+      evidenceTileId = tile->id;
+      tiles.push_back(std::move(added));
+    }
+    tile->robot = pending.link.robotId;
+    tile->camera = pending.link.cameraId;
+    tile->media = verified.asset;
+    tile->evidenceLink = pending.link;
+    tile->evidenceCatalog = std::move(verified.catalog);
+    tile->index = *track;
+    tile->positionNs = sample.frame->mediaNs.value_or(0);
+    tile->mediaError.clear();
+    tile->archive = std::make_unique<CameraArchivePlayback>();
+    tile->archive->open(tile->evidenceCatalog, *track);
+    tile->archive->seekFrame(sample.frame->frameIndex);
+    pinBeforeEvidence = pin;
+    controls.restoreLayout(controls.columns(), tile->id);
+    message = "Opened the recorded inspection observation.";
   }
 
   bool recordingSourceCurrent(RendererFrontend& renderer, const MediaLoad& load) const {
@@ -516,7 +819,7 @@ struct RendererFrontend::LiveCamerasState {
     }
     const bool preserveTiles = loader->mode != MediaLoad::Mode::Open;
     const auto oldArchiveCount = std::ranges::count_if(tiles, [&](const auto& tile) {
-      return tile->source == Source::Archive && (!preserveTiles || bool(tile->archive));
+      return !tile->evidenceOnly && tile->source == Source::Archive && (!preserveTiles || bool(tile->archive));
     });
     if (!retired.hasRoom(static_cast<std::size_t>(oldArchiveCount))) return;
     const auto cursor = preserveTiles ? group.cursor : Tick{};
@@ -531,13 +834,16 @@ struct RendererFrontend::LiveCamerasState {
         return;
       }
       catalog = std::move(loader->result->catalog);
+      sessionRevision = std::move(loader->revision);
       sessionError.clear();
     } else {
       catalog = std::move(loader->activeRecording);
       sessionAsset.reset();
+      sessionRevision.reset();
       sessionError = loader->error;
     }
     for (auto& tile : tiles) {
+      if (tile->evidenceOnly) continue;
       if (!preserveTiles) {
         tile->follow = false;
         if (tile->source == Source::Archive) retired.push(std::move(tile));
@@ -559,7 +865,7 @@ struct RendererFrontend::LiveCamerasState {
     }
     group.seek(preserveTiles ? cursor : group.start, now);
     if (!preserveTiles)
-      for (std::size_t index = 0; index < catalog->tracks().size() && tiles.size() < maxTiles; ++index) addArchive(index);
+      for (std::size_t index = 0; index < catalog->tracks().size() && layoutTileCount() < maxTiles; ++index) addArchive(index);
   }
 
   void openFilePlayback(Tile& tile, const std::filesystem::path& path, bool restorePosition) {
@@ -650,15 +956,18 @@ struct RendererFrontend::LiveCamerasState {
     // either view reopens the other view's player.
     if (sessionAsset && !loader) {
       if (const auto* updated = renderer.findReviewCameraAsset(sessionAsset->id); updated && *updated != *sessionAsset) {
-        const auto count = std::ranges::count_if(tiles, [](const auto& tile) { return bool(tile->archive); });
+        const auto count = std::ranges::count_if(tiles, [](const auto& tile) {
+          return !tile->evidenceOnly && bool(tile->archive);
+        });
         if (retired.hasRoom(static_cast<std::size_t>(count))) {
           for (auto& tile : tiles)
-            if (tile->source == Source::Archive) retirePlayback(*tile);
+            if (!tile->evidenceOnly && tile->source == Source::Archive) retirePlayback(*tile);
           catalog.reset();
+          sessionRevision.reset();
           group.available = group.playing = false;
           sessionAsset = *updated;
           for (auto& tile : tiles)
-            if (tile->source == Source::Archive) tile->media = sessionAsset;
+            if (!tile->evidenceOnly && tile->source == Source::Archive) tile->media = sessionAsset;
           beginSession(updated->path, MediaLoad::Mode::Restore, sessionAsset);
         }
       }
@@ -671,6 +980,14 @@ struct RendererFrontend::LiveCamerasState {
         tile->media = *updated;
         tile->mediaJob = std::make_unique<MediaLoad>(updated->path, MediaLoad::Mode::Restore, false, tile->media);
         tile->mediaError.clear();
+      }
+    }
+    if (evidenceTileId && retired.hasRoom(1)) {
+      const auto* tile = find(*evidenceTileId);
+      const auto* current = tile && tile->media ? renderer.findReviewCameraAsset(tile->media->id) : nullptr;
+      if (!current || *current != *tile->media) {
+        remove(*evidenceTileId);
+        message = "The inspection recording changed. Open the observation again.";
       }
     }
   }
@@ -701,7 +1018,7 @@ struct RendererFrontend::LiveCamerasState {
     auto* tile = find(request.tile);
     if (!tile) return;
     if (request.action == Action::RelinkMedia) {
-      if (!tile->media || request.path.empty()) return;
+      if (tile->evidenceOnly || !tile->media || request.path.empty()) return;
       if (tile->source == Source::Archive) {
         beginSession(std::move(request.path), MediaLoad::Mode::Relink, sessionAsset);
       } else if (tile->source == Source::File && !tile->mediaJob) {
@@ -711,7 +1028,7 @@ struct RendererFrontend::LiveCamerasState {
       return;
     }
     if (request.action == Action::PlaceInScene) {
-      if (!tile->media || (tile->source != Source::Archive && tile->source != Source::File)) return;
+      if (tile->evidenceOnly || !tile->media || (tile->source != Source::Archive && tile->source != Source::File)) return;
       if (tile->mediaJob || (tile->source == Source::Archive && !catalog) ||
           (tile->source == Source::File && !tile->file)) return;
       util::ReviewSceneVideo settings{.positionNs = tile->positionNs, .speed = tile->savedSpeed};
@@ -734,7 +1051,7 @@ struct RendererFrontend::LiveCamerasState {
     }
     if (request.action == Action::FollowSession) {
       if (tile->source == Source::Live && liveClock(*tile)) tile->follow = request.enabled;
-      if (tile->archive && catalog->tracks()[tile->index].firstSessionNs) {
+      if (!tile->evidenceOnly && tile->archive && catalog->tracks()[tile->index].firstSessionNs) {
         tile->follow = request.enabled;
         tile->lastFollow.reset();
         if (!tile->follow) {
@@ -815,10 +1132,12 @@ struct RendererFrontend::LiveCamerasState {
     view.followsSession = tile.follow;
     tile.center.reset();
     tile.frameId.reset();
+    tile.archiveFrame.reset();
     tile.intervalEnd.reset();
     tile.lateMs.reset();
     tile.drawn = false;
-    view.canRelink = tile.media.has_value() && !tile.mediaJob && (tile.source != Source::Archive || !loader);
+    view.canRelink = !tile.evidenceOnly && tile.media.has_value() && !tile.mediaJob &&
+        (tile.source != Source::Archive || !loader);
     if (tile.source == Source::Live && tile.index >= live.size()) {
       view.hasLiveProfile = false;
       view.status = "Disconnected";
@@ -875,13 +1194,14 @@ struct RendererFrontend::LiveCamerasState {
       }
       if (view.requestedTimeNs && view.frameTimeNs) tile.lateMs = std::max(0.0, differenceMs(*view.requestedTimeNs, *view.frameTimeNs));
     } else if (tile.archive) {
-      const auto& track = catalog->tracks()[tile.index];
+      const auto& reader = tile.evidenceOnly ? tile.evidenceCatalog : catalog;
+      const auto& track = reader->tracks()[tile.index];
       if (tile.follow && tile.lastFollow != group.cursor) {
         tile.lastFollow = group.cursor;
         tile.archive->follow(group.cursor);
       }
       const auto snapshot = tile.archive->snapshot();
-      view.sessionEligible = track.firstSessionNs.has_value();
+      view.sessionEligible = !tile.evidenceOnly && track.firstSessionNs.has_value();
       view.canSeek = !tile.follow && track.mediaEndNs.has_value();
       view.speed = snapshot.speed;
       view.playing = snapshot.status == PlaybackStatus::Playing;
@@ -890,11 +1210,11 @@ struct RendererFrontend::LiveCamerasState {
       if (tile.follow && snapshot.status != PlaybackStatus::Failed && snapshot.status != PlaybackStatus::Unavailable &&
           snapshot.availability != CameraTimelineStatus::Available && snapshot.availability != CameraTimelineStatus::Empty)
         view.status = availabilityName(snapshot.availability);
-      if (!view.sessionEligible && snapshot.frame) view.status = "Unsynchronized";
+      if (!track.firstSessionNs && snapshot.frame) view.status = "Unsynchronized";
       view.requestedTimeNs = tile.follow ? std::optional{group.cursor} : snapshot.requestedMediaNs;
       // When crossing a declared gap, never keep drawing the old segment
       // while waiting for the tile's worker to observe the new request.
-      const auto target = tile.follow ? catalog->at(tile.index, group.cursor) : video::CameraSessionTimelineSample{};
+      const auto target = tile.follow ? reader->at(tile.index, group.cursor) : video::CameraSessionTimelineSample{};
       if (tile.follow && target.status != CameraTimelineStatus::Available && snapshot.status != PlaybackStatus::Failed &&
           snapshot.status != PlaybackStatus::Unavailable) {
         view.status = availabilityName(target.status);
@@ -904,6 +1224,7 @@ struct RendererFrontend::LiveCamerasState {
       }
       if (surface.recorded && snapshot.index) {
         tile.frameId = snapshot.index->frameId;
+        tile.archiveFrame = snapshot.index;
         view.frameTimeNs = snapshot.index->mediaNs;
         view.sessionTimeNs = snapshot.index->sessionNs;
         tile.intervalEnd = snapshot.index->sessionEndNs;
@@ -912,6 +1233,11 @@ struct RendererFrontend::LiveCamerasState {
         if (tile.follow && target.frame && target.frame->frameIndex != snapshot.index->frameIndex &&
             snapshot.status != PlaybackStatus::Failed) view.status = "Buffering";
       }
+      if (tile.evidenceOnly) {
+        view.streamDetails = "Recorded inspection evidence";
+        if (tile.evidenceLink)
+          view.requestedTimeNs = tile.evidenceLink->timeNs;
+      }
     } else {
       view.status = (tile.mediaJob || (tile.source == Source::Archive && loader)) ? "Verifying media" : "Media unavailable";
       view.detail = tile.mediaError.empty() ? sessionError : tile.mediaError;
@@ -919,7 +1245,7 @@ struct RendererFrontend::LiveCamerasState {
     if (tile.source != Source::Live) {
       if (view.frameTimeNs) tile.positionNs = *view.frameTimeNs;
       if (surface.serial) surface.serial += tile.serialBase;
-      view.canPlace = tile.media.has_value() && bool(surface.recorded) && !tile.mediaJob;
+      view.canPlace = !tile.evidenceOnly && tile.media.has_value() && bool(surface.recorded) && !tile.mediaJob;
       if (tile.mediaJob && view.detail.empty()) view.detail = "Verifying the recorded media.";
       if (!tile.mediaError.empty() && view.detail.empty()) view.detail = tile.mediaError;
     }
@@ -977,6 +1303,7 @@ struct RendererFrontend::LiveCamerasState {
       else if (tile->file || tile->archive) mediaStatus = "Ready";
       else if (tile->mediaUnavailable == AssetStatus::Missing) mediaStatus = "Missing";
       else if (tile->mediaUnavailable == AssetStatus::Changed) mediaStatus = "Changed";
+      const auto* indexed = tile->drawn && tile->presentedArchiveFrame ? &*tile->presentedArchiveFrame : nullptr;
       rows.push_back({{"id", tile->id}, {"source", sourceName(tile->source)}, {"robotId", tile->robot}, {"cameraId", tile->camera},
           {"status", tile->view.status}, {"detail", tile->view.detail}, {"visible", tile->drawn}, {"followsSession", tile->follow},
           {"sessionUnavailable", tile->view.sessionUnavailable},
@@ -991,6 +1318,12 @@ struct RendererFrontend::LiveCamerasState {
           {"centerRgb", tile->drawn ? optionalJson(tile->presentedCenter) : Json(nullptr)},
           {"width", tile->view.width}, {"height", tile->view.height}, {"rotationDegrees", tile->view.rotationDegrees},
           {"assetId", tile->media ? Json(tile->media->id) : Json(nullptr)}, {"positionNs", tile->positionNs},
+          {"evidenceOnly", tile->evidenceOnly},
+          {"evidenceTimeNs", tile->evidenceLink ? Json(tile->evidenceLink->timeNs) : Json(nullptr)},
+          {"evidenceSessionTime", tile->evidenceLink ? Json(tile->evidenceLink->sessionTime) : Json(nullptr)},
+          {"outputPts", indexed ? Json(indexed->outputPts) : Json(nullptr)},
+          {"outputTimeBase", indexed ? Json{{"numerator", indexed->timeBase.numerator},
+                                            {"denominator", indexed->timeBase.denominator}} : Json(nullptr)},
           {"mediaStatus", mediaStatus}});
     }
     json["cameraPlayer"] = {{"tileCount", tiles.size()}, {"columns", controls.columns()}, {"capturePolicy", "operatorUi"},
@@ -1001,15 +1334,92 @@ struct RendererFrontend::LiveCamerasState {
   }
 };
 
+std::vector<ui::ReviewInspectionCameraCandidate> RendererFrontend::reviewInspectionCameraEvidenceCandidates() const {
+  std::vector<ui::ReviewInspectionCameraCandidate> candidates;
+  if (!liveCameras_) return candidates;
+  const auto& state = *liveCameras_;
+  if (!state.sessionAsset || !state.sessionRevision) return candidates;
+  const auto* asset = findReviewCameraAsset(state.sessionAsset->id);
+  if (!asset || *asset != *state.sessionAsset) return candidates;
+  for (const auto& tile : state.tiles) {
+    if (tile->evidenceOnly || !tile->archive || !tile->media || !tile->presentedArchiveFrame) continue;
+    if (tile->follow && state.group.playing) continue;
+    const auto playback = tile->archive->snapshot();
+    if (playback.status != PlaybackStatus::Paused || !playback.frame || !playback.index ||
+        !playback.frameSerial || playback.frameSerial + tile->serialBase != tile->presented) continue;
+    const auto& frame = *tile->presentedArchiveFrame;
+    const auto time = tile->follow ? frame.sessionNs : frame.mediaNs;
+    if (!time) continue;
+    util::ReviewInspectionEvidence link{.sessionAsset = asset->id, .revision = *state.sessionRevision,
+        .robotId = tile->robot, .cameraId = tile->camera, .timeNs = *time, .sessionTime = tile->follow};
+    auto label = std::format("{} / {} · {} ns ({})", tile->robot, tile->camera, *time,
+        tile->follow ? "session" : "media");
+    candidates.push_back({tile->id, std::move(link), std::move(label)});
+  }
+  return candidates;
+}
+
+ui::ReviewInspectionCameraEvidence RendererFrontend::queryReviewInspectionCameraEvidence(
+    const util::ReviewInspectionEvidence& link) {
+  CameraEvidence answer{.requestedNs = link.timeNs, .sessionTime = link.sessionTime};
+  const auto* asset = findReviewCameraAsset(link.sessionAsset);
+  if (!asset || asset->kind != AssetKind::CameraSession) {
+    answer.status = EvidenceStatus::Missing;
+    answer.detail = "The saved camera session asset is missing.";
+    return answer;
+  }
+  if (!liveCameras_) liveCameras_ = std::make_shared<LiveCamerasState>(svc_.config, false);
+  const auto* verified = liveCameras_->verifiedEvidenceCatalog(*asset);
+  if (!verified) {
+    answer.status = EvidenceStatus::Loading;
+    answer.detail = "Waiting to verify the recorded session.";
+    return answer;
+  }
+  if (verified->revision && *verified->revision != link.revision) {
+    answer.status = EvidenceStatus::Changed;
+    answer.detail = "The recording revision differs from the saved evidence.";
+    return answer;
+  }
+  answer.status = verified->status;
+  answer.detail = verified->detail;
+  if (!verified->catalog) return answer;
+  const auto index = evidenceTrack(*verified->catalog, link);
+  if (!index) {
+    answer.status = EvidenceStatus::Unavailable;
+    answer.detail = "This robot and camera track is absent from the saved session.";
+    return answer;
+  }
+  readEvidenceInterval(answer, *verified->catalog, *index, link);
+  return answer;
+}
+
+void RendererFrontend::openReviewInspectionCameraEvidence(const util::ReviewInspectionEvidence& link) {
+  auto* gui = subs_.guiManager.get();
+  const auto* asset = findReviewCameraAsset(link.sessionAsset);
+  if (!gui || !asset || asset->kind != AssetKind::CameraSession)
+    throw std::invalid_argument("The saved inspection recording is unavailable or changed.");
+  if (!video::VideoDecoder::backendAvailable())
+    throw std::runtime_error("Enable the optional video decoder to open recorded evidence.");
+  if (!liveCameras_) liveCameras_ = std::make_shared<LiveCamerasState>(svc_.config, false);
+  auto& state = *liveCameras_;
+  if (state.pendingEvidence && state.pendingEvidence->link == link) return;
+  state.pendingEvidence = LiveCamerasState::PendingEvidence{link,
+      std::make_unique<MediaLoad>(asset->path, MediaLoad::Mode::Restore, true, *asset)};
+  state.message = "Verifying the recorded inspection observation.";
+  if (!gui->liveCamerasVisible()) state.evidenceOpenedPanel = true;
+  gui->setLiveCamerasVisible(true);
+}
+
 bool RendererFrontend::hasReviewCameraLayout() const {
-  return liveCameras_ && (!liveCameras_->tiles.empty() || liveCameras_->sessionAsset.has_value() ||
-      (subs_.guiManager && subs_.guiManager->liveCamerasVisible()));
+  return liveCameras_ && (liveCameras_->layoutTileCount() != 0 || liveCameras_->sessionAsset.has_value() ||
+      (subs_.guiManager && subs_.guiManager->liveCamerasVisible() && !liveCameras_->evidenceOpenedPanel));
 }
 
 void RendererFrontend::captureReviewCameraLayout(util::ReviewProject& project, bool requireReady) const {
   project.cameraLayout.reset();
   std::set<std::string_view> used;
   for (const auto& node : project.sceneObjects.nodes) if (node.asset) used.insert(*node.asset);
+  for (const auto& evidence : project.inspectionEvidence) used.insert(evidence.sessionAsset);
   if (hasReviewCameraLayout()) {
     const auto& state = *liveCameras_;
     if (requireReady && state.loader)
@@ -1018,7 +1428,7 @@ void RendererFrontend::captureReviewCameraLayout(util::ReviewProject& project, b
       throw std::runtime_error("Finish recording and reopen the finalized camera session before saving this layout.");
     auto& layout = project.cameraLayout.emplace();
     layout.columns = static_cast<std::uint32_t>(state.controls.columns());
-    layout.visible = subs_.guiManager && subs_.guiManager->liveCamerasVisible();
+    layout.visible = subs_.guiManager && subs_.guiManager->liveCamerasVisible() && !state.evidenceOpenedPanel;
     if (state.sessionAsset) {
       layout.sessionAsset = state.sessionAsset->id;
       layout.sessionPositionNs = state.group.cursor;
@@ -1026,6 +1436,7 @@ void RendererFrontend::captureReviewCameraLayout(util::ReviewProject& project, b
       used.insert(state.sessionAsset->id);
     }
     for (const auto& tile : state.tiles) {
+      if (tile->evidenceOnly) continue;
       if (tile->source != Source::Live && (!tile->media || (tile->source == Source::Archive && !layout.sessionAsset))) {
         if (requireReady) throw std::runtime_error(tile->mediaError.empty() ?
             "Wait for the recording verification before saving this layout." : tile->mediaError);
@@ -1049,7 +1460,7 @@ void RendererFrontend::captureReviewCameraLayout(util::ReviewProject& project, b
         }
         used.insert(tile->media->id);
       }
-      if (state.controls.pinnedTile() == tile->id) layout.pinnedTile = tile->id;
+      if (state.savedPin() == tile->id) layout.pinnedTile = tile->id;
       layout.tiles.push_back(std::move(saved));
     }
   }
@@ -1092,6 +1503,7 @@ void RendererFrontend::drawLiveCameras() {
     state.followAssetRevisions(*this);
     state.pollSession(*this, now);
     state.pollFiles(*this);
+    state.pollEvidencePlayback(*this);
   } catch (const std::exception& error) {
     state.message = error.what();
   }
@@ -1100,6 +1512,7 @@ void RendererFrontend::drawLiveCameras() {
   auto& slots = state.frameSlots.at(frame_.currentFrame);
   const auto live = state.cameras ? state.cameras->snapshots() : std::vector<video::CameraFeedSnapshot>{};
   if (!gui->liveCamerasVisible()) {
+    state.evidenceOpenedPanel = false;
     slots.clear();
     for (auto& tile : state.tiles) state.refresh(*tile, live, now);
     return;
@@ -1132,7 +1545,10 @@ void RendererFrontend::drawLiveCameras() {
   bool open = true;
   state.controls.draw(view, open, gui->consumeLiveCamerasFocus());
   for (const auto id : state.controls.drawnTiles()) if (auto* tile = state.find(id)) tile->drawn = true;
-  if (!open) gui->setLiveCamerasVisible(false);
+  if (!open) {
+    gui->setLiveCamerasVisible(false);
+    state.evidenceOpenedPanel = false;
+  }
   for (auto& request : state.controls.consumeRequests()) {
     try { state.apply(*this, std::move(request), now); }
     catch (const std::exception& error) { state.message = error.what(); }

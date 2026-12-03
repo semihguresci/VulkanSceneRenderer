@@ -27,6 +27,7 @@
 #include <ranges>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace container::renderer {
@@ -338,13 +339,19 @@ struct RendererFrontend::ReviewProjectSession {
 
 struct RendererFrontend::ReviewInspectionSession {
   std::vector<util::InspectionCharacteristic> checks;
+  std::map<uint32_t, util::ReviewInspectionEvidence> evidence;
   std::map<uint32_t, std::filesystem::path> surveyInputs;
+  ui::ReviewInspectionEvidenceResults evidenceResults;
+  ui::ReviewInspectionEvidenceScope evidenceScope{};
+  std::array<uint32_t, 2> evidenceSelectedNodes{};
+  bool evidenceSelectionBusy{};
   uint64_t documentGeneration{};
   uint32_t nextId{1};
   std::optional<uint32_t> focusId;
   std::string statusMessage;
   bool statusIsError{};
   bool uiDirty{true};
+  bool evidenceDirty{true};
   bool publishedBusy{};
 };
 
@@ -577,7 +584,10 @@ void RendererFrontend::refreshReviewMeasurementObservations(bool forceMeshQuanti
   auto measurements = gui.measurementAnnotations();
   revalidateReviewMeasurements(measurements, forceMeshQuantities);
   gui.updateMeasurementAnnotationObservations(measurements);
-  if (reviewInspection_) reviewInspection_->uiDirty = true;
+  if (reviewInspection_) {
+    reviewInspection_->uiDirty = true;
+    reviewInspection_->evidenceDirty = true;
+  }
 }
 
 void RendererFrontend::processSurfaceMeasurementAnnotation() {
@@ -723,16 +733,17 @@ void RendererFrontend::validateAssemblyPartsExportPath(const std::filesystem::pa
   }
 }
 
-void RendererFrontend::restoreReviewInspectionChecks(std::span<const util::InspectionCharacteristic> checks) {
+void RendererFrontend::restoreReviewInspectionChecks(const util::ReviewProject& project) {
   auto incoming = std::make_shared<ReviewInspectionSession>();
   incoming->documentGeneration = reviewInspection_ ? reviewInspection_->documentGeneration + 1 : 1;
-  incoming->checks.assign(checks.begin(), checks.end());
-  for (const auto& check : checks)
+  incoming->checks = project.inspectionChecks;
+  for (const auto& link : project.inspectionEvidence)
+    incoming->evidence.emplace(link.measurementId, link);
+  for (const auto& check : incoming->checks)
     if (check.id < UINT32_MAX) incoming->nextId = std::max(incoming->nextId, check.id + 1);
   reviewInspection_ = std::move(incoming);
   if (subs_.guiManager)
     subs_.guiManager->setReviewInspectionUiState({.documentGeneration = reviewInspection_->documentGeneration});
-  reserveReviewInspectionMeasurementIds();
 }
 
 bool RendererFrontend::hasReviewInspectionChecks() const {
@@ -745,6 +756,8 @@ void RendererFrontend::reserveReviewInspectionMeasurementIds() {
   if (reviewInspection_)
     for (const auto& check : reviewInspection_->checks)
       largest = std::max(largest, check.measurementId.value_or(0));
+  if (reviewInspection_ && !reviewInspection_->evidence.empty())
+    largest = std::max(largest, reviewInspection_->evidence.rbegin()->first);
   subs_.guiManager->reserveMeasurementAnnotationIdsThrough(largest);
 }
 
@@ -754,6 +767,7 @@ void RendererFrontend::applyReviewInspectionRequest(const ui::ReviewInspectionRe
   auto& sheet = *reviewInspection_;
   sheet.statusIsError = false;
   sheet.uiDirty = true;
+  sheet.evidenceDirty = true;
   if (modelLoadPending()) throw std::runtime_error("Finish the current model operation first.");
   if (reviewProject_ && reviewProject_->recoveryFailed)
     throw std::runtime_error("Reopen the review project before changing or exporting its inspection sheet.");
@@ -827,6 +841,17 @@ void RendererFrontend::applyReviewInspectionRequest(const ui::ReviewInspectionRe
 }
 
 void RendererFrontend::processReviewInspectionUi() {
+  if (const auto request = subs_.guiManager->consumeReviewInspectionEvidenceRequest(); request && reviewInspection_) {
+    auto& results = reviewInspection_->evidenceResults;
+    results.statusMessage.clear();
+    results.statusIsError = false;
+    try {
+      applyReviewInspectionEvidenceRequest(*request);
+    } catch (const std::exception& error) {
+      results.statusIsError = true;
+      results.statusMessage = error.what();
+    }
+  }
   const auto request = subs_.guiManager->consumeReviewInspectionRequest();
   if (!request) return;
   if (!reviewInspection_) reviewInspection_ = std::make_shared<ReviewInspectionSession>();
@@ -856,6 +881,195 @@ void RendererFrontend::publishReviewInspectionUi() {
   sheet.uiDirty = false;
   sheet.publishedBusy = state.busy;
   subs_.guiManager->setReviewInspectionUiState(std::move(state));
+}
+
+void RendererFrontend::installReviewInspectionEvidenceUi() {
+  subs_.guiManager->setReviewInspectionEvidenceQueries(
+      [this](ui::ReviewInspectionEvidenceScope scope) -> const ui::ReviewInspectionEvidenceResults& {
+        return queryReviewInspectionResults(scope);
+      },
+      [this](uint32_t id) { return queryReviewInspectionEvidenceDetail(id); });
+}
+
+const ui::ReviewInspectionEvidenceResults& RendererFrontend::queryReviewInspectionResults(
+    ui::ReviewInspectionEvidenceScope scope) {
+  using Scope = ui::ReviewInspectionEvidenceScope;
+  static const ui::ReviewInspectionEvidenceResults empty;
+  if (!reviewInspection_) return empty;
+  auto& sheet = *reviewInspection_;
+  auto& results = sheet.evidenceResults;
+  const std::array selectedNodes{sceneState_.selectedMeshNode, selectedBimObjectIndex_};
+  const bool busy = modelLoadPending();
+  if (!sheet.evidenceDirty && scope == sheet.evidenceScope &&
+      (scope != Scope::SelectedOccurrence || (selectedNodes == sheet.evidenceSelectedNodes &&
+                                              busy == sheet.evidenceSelectionBusy))) return results;
+  sheet.evidenceDirty = false;
+  sheet.evidenceScope = scope;
+  sheet.evidenceSelectedNodes = selectedNodes;
+  sheet.evidenceSelectionBusy = busy;
+  results.documentGeneration = sheet.documentGeneration;
+  results.rows.clear();
+
+  std::optional<util::ReviewProjectSelection> selected;
+  if (scope == Scope::SelectedOccurrence && !busy) {
+    if (selectedBimObjectIndex_ != UINT32_MAX && subs_.bimManager) {
+      if (const auto row = subs_.bimManager->metadataForObject(selectedBimObjectIndex_)) {
+        selected = reviewMeasurementSourceIdentity(true);
+        if (selected) {
+          selected->ifcGuid = row->guid;
+          selected->ifcSourceId = row->sourceId;
+        }
+      }
+    } else if (const auto* node = sceneGraph_.getNode(sceneState_.selectedMeshNode)) {
+      if (const auto authored = AuthoredNode(sceneGraph_, *node)) {
+        selected = reviewMeasurementSourceIdentity(false);
+        if (selected) {
+          selected->gltfSourceNode = authored;
+          selected->gltfPrimitive = AuthoredIndex(node->sourcePrimitiveIndex);
+          selected->gltfInstance = AuthoredIndex(node->sourceInstanceIndex);
+          selected->gltfScene = static_cast<uint32_t>(subs_.sceneManager->selectedScene());
+        }
+      }
+    }
+  }
+  if (scope == Scope::SelectedOccurrence && !selected) return results;
+
+  const auto matchesSelection = [&](const util::ReviewMeasurementAnchor& anchor) {
+    if (!selected || !anchor.source) return false;
+    const auto& object = anchor.source->object;
+    if (object.sourceKey != selected->sourceKey || object.fingerprint != selected->fingerprint) return false;
+    if (selected->gltfSourceNode) {
+      return object.gltfSourceNode == selected->gltfSourceNode && object.gltfScene == selected->gltfScene &&
+          (!selected->gltfPrimitive || (object.gltfPrimitive == selected->gltfPrimitive &&
+                                       object.gltfInstance == selected->gltfInstance));
+    }
+    return (!object.ifcGuid.empty() || !object.ifcSourceId.empty()) &&
+        (object.ifcGuid.empty() || object.ifcGuid == selected->ifcGuid) &&
+        (object.ifcSourceId.empty() || object.ifcSourceId == selected->ifcSourceId);
+  };
+
+  const auto measurements = subs_.guiManager->measurementAnnotations();
+  std::map<uint32_t, const util::ReviewMeasurement*> byId;
+  for (const auto& measurement : measurements) byId.emplace(measurement.id, &measurement);
+  for (const auto& check : sheet.checks) {
+    const auto attached = check.measurementId ? byId.find(*check.measurementId) : byId.end();
+    const auto* measurement = attached != byId.end() ? attached->second : nullptr;
+    if (scope == Scope::SelectedOccurrence && (!measurement ||
+        !std::ranges::any_of(measurement->anchors, matchesSelection))) continue;
+    auto evaluation = util::EvaluateInspectionCharacteristic(check, measurement);
+    using Outcome = util::InspectionOutcome;
+    if (scope == Scope::OutOfTolerance && evaluation.outcome != Outcome::BelowLowerLimit &&
+        evaluation.outcome != Outcome::AboveUpperLimit) continue;
+    results.rows.push_back({.id = check.id, .name = check.name, .unit = check.unit,
+        .evaluation = std::move(evaluation), .measurementId = check.measurementId,
+        .measurementStatus = measurement ? std::optional{measurement->status} : std::nullopt});
+  }
+  return results;
+}
+
+ui::ReviewInspectionEvidenceDetail RendererFrontend::queryReviewInspectionEvidenceDetail(uint32_t characteristicId) {
+  ui::ReviewInspectionEvidenceDetail detail;
+  if (!reviewInspection_) return detail;
+  const auto& sheet = *reviewInspection_;
+  const auto check = std::ranges::find(sheet.checks, characteristicId, &util::InspectionCharacteristic::id);
+  if (check == sheet.checks.end()) return detail;
+  const auto* measurement = check->measurementId ? subs_.guiManager->measurementAnnotation(*check->measurementId) : nullptr;
+  if (!measurement) return detail;
+  detail.measurementId = measurement->id;
+  detail.measurementName = measurement->name;
+  detail.recordedValue = measurement->canonicalValue;
+  using Unit = util::ReviewMeasurementCanonicalUnit;
+  switch (measurement->canonicalUnit) {
+    case Unit::Meters: detail.recordedUnit = "m"; break;
+    case Unit::SquareMeters: detail.recordedUnit = "m²"; break;
+    case Unit::CubicMeters: detail.recordedUnit = "m³"; break;
+    case Unit::Radians: detail.recordedUnit = "rad"; break;
+    case Unit::RendererUnits: detail.recordedUnit = "renderer units"; break;
+    case Unit::SquareRendererUnits: detail.recordedUnit = "renderer units²"; break;
+    case Unit::CubicRendererUnits: detail.recordedUnit = "renderer units³"; break;
+  }
+  detail.revisions = util::InspectionProvenanceForMeasurement(*measurement).sources;
+
+  std::set<std::tuple<std::string_view, std::string_view, std::string_view, std::string_view,
+                     std::optional<uint32_t>, std::optional<uint32_t>, std::optional<uint32_t>,
+                     std::optional<uint32_t>>> occurrences;
+  for (size_t i = 0; i < measurement->anchors.size(); ++i) {
+    const auto& anchor = measurement->anchors[i];
+    if (!anchor.source) continue;
+    const auto& object = anchor.source->object;
+    if (!occurrences.emplace(object.sourceKey, object.fingerprint.digest, object.ifcGuid, object.ifcSourceId,
+        object.gltfSourceNode, object.gltfPrimitive, object.gltfInstance, object.gltfScene).second) continue;
+    detail.occurrences.push_back({i, anchor.occurrenceLabel.empty() ? object.sourceKey : anchor.occurrenceLabel,
+        !modelLoadPending() && anchor.status == MeasurementStatus::Verified});
+  }
+  if (const auto link = sheet.evidence.find(measurement->id); link != sheet.evidence.end()) {
+    detail.link = link->second;
+    detail.camera = queryReviewInspectionCameraEvidence(*detail.link);
+  }
+  if (!modelLoadPending()) detail.candidates = reviewInspectionCameraEvidenceCandidates();
+  return detail;
+}
+
+void RendererFrontend::focusReviewInspectionOccurrence(const util::ReviewMeasurement& measurement, size_t anchorIndex) {
+  if (anchorIndex >= measurement.anchors.size() || !measurement.anchors[anchorIndex].source)
+    throw std::runtime_error("This measurement has no saved source occurrence.");
+  const auto& reference = *measurement.anchors[anchorIndex].source;
+  const auto& object = reference.object;
+  const bool bim = !object.gltfSourceNode;
+  const auto live = reviewMeasurementSourceIdentity(bim);
+  MeasurementSourceFace face;
+  uint32_t draw{};
+  if (!live || live->sourceKey != object.sourceKey || live->fingerprint != object.fingerprint ||
+      resolveMeasurementFaceReference(reference, bim, face, draw) != MeasurementStatus::Verified)
+    throw std::runtime_error("The saved model occurrence is unavailable at its recorded revision.");
+  if (bim) {
+    const auto occurrence = subs_.bimManager->measurementSurfaceOccurrenceForObject(draw);
+    focusBimObject(occurrence != UINT32_MAX ? occurrence : draw);
+  } else {
+    focusMeshNode(draw);
+  }
+}
+
+void RendererFrontend::applyReviewInspectionEvidenceRequest(const ui::ReviewInspectionEvidenceRequest& request) {
+  using Action = ui::ReviewInspectionEvidenceAction;
+  if (modelLoadPending()) throw std::runtime_error("Finish the current model operation first.");
+  auto& sheet = *reviewInspection_;
+  const auto check = std::ranges::find(sheet.checks, request.characteristicId, &util::InspectionCharacteristic::id);
+  const auto* measurement = check != sheet.checks.end() && check->measurementId ?
+      subs_.guiManager->measurementAnnotation(*check->measurementId) : nullptr;
+  if (!measurement) throw std::runtime_error("The saved measurement is unavailable.");
+  const auto link = sheet.evidence.find(measurement->id);
+  switch (request.action) {
+    case Action::FocusOccurrence:
+      focusReviewInspectionOccurrence(*measurement, request.anchorIndex);
+      return;
+    case Action::OpenMeasurement:
+      if (!subs_.guiManager->openMeasurementAnnotation(measurement->id))
+        throw std::runtime_error("Finish editing the current measurement first.");
+      return;
+    case Action::OpenRecording:
+      if (link == sheet.evidence.end()) throw std::runtime_error("This measurement has no linked recording.");
+      openReviewInspectionCameraEvidence(link->second);
+      return;
+    case Action::LinkRecording:
+    case Action::UnlinkRecording:
+      break;
+  }
+  if (reviewProject_ && reviewProject_->recoveryFailed)
+    throw std::runtime_error("Reopen the review project before editing camera evidence.");
+  if (request.action == Action::UnlinkRecording) {
+    sheet.evidence.erase(measurement->id);
+    sheet.evidenceResults.statusMessage = "Removed the recording link. Save Project to keep the change.";
+    return;
+  }
+  const auto candidates = reviewInspectionCameraEvidenceCandidates();
+  if (!request.recording || std::ranges::none_of(candidates, [&](const auto& choice) {
+        return choice.evidence == *request.recording;
+      })) throw std::runtime_error("Pause the recorded camera and choose an available frame.");
+  auto evidence = *request.recording;
+  evidence.measurementId = measurement->id;
+  sheet.evidence.insert_or_assign(measurement->id, std::move(evidence));
+  sheet.evidenceResults.statusMessage = "Linked the recorded frame. Save Project to keep the change.";
 }
 
 void RendererFrontend::installReviewPrimarySource(PreparedReviewProjectSource* candidate) {
@@ -1017,8 +1231,9 @@ void RendererFrontend::installReviewProjectSnapshot(util::ReviewProject project,
   restoreReviewProjectView();
   restoreConstructionSchedule(reviewProject_->project.constructionSchedule);
   revalidateReviewMeasurements(reviewProject_->project.measurements);
-  restoreReviewInspectionChecks(reviewProject_->project.inspectionChecks);
+  restoreReviewInspectionChecks(reviewProject_->project);
   if (subs_.guiManager) subs_.guiManager->restoreMeasurementAnnotations(reviewProject_->project.measurements);
+  reserveReviewInspectionMeasurementIds();
   restoreReviewSceneObjects(reviewProject_->project.sceneObjects);
   restoreReviewCameraLayout(reviewProject_->project);
   reviewMeasurementObservationWitness_.reset();
@@ -1100,7 +1315,14 @@ RendererFrontend::CapturedReviewProject RendererFrontend::captureReviewProjectSn
   };
   if (!activePrimaryModelPath_.empty() && !subs_.sceneManager->isDefaultTestSceneActive()) capture(false);
   if (!activeAuxiliaryModelPath_.empty() && subs_.bimManager && subs_.bimManager->hasScene()) capture(true);
+  if (subs_.guiManager) project.measurements = subs_.guiManager->measurementAnnotations();
   if (reviewInspection_) project.inspectionChecks = reviewInspection_->checks;
+  if (reviewInspection_) {
+    project.inspectionEvidence.clear();
+    for (const auto& measurement : project.measurements)
+      if (const auto link = reviewInspection_->evidence.find(measurement.id); link != reviewInspection_->evidence.end())
+        project.inspectionEvidence.push_back(link->second);
+  }
   captureExplodedAssemblyViews(project);
   captureAssemblyPartsReview(project);
   project.constructionSchedule = constructionSchedule_.document;
@@ -1109,7 +1331,6 @@ RendererFrontend::CapturedReviewProject RendererFrontend::captureReviewProjectSn
   if (project.sources.empty() && project.sceneObjects.nodes.empty() && !project.cameraLayout && project.inspectionChecks.empty() &&
       !reviewInspection_ && !reviewProject_)
     throw std::runtime_error("Open a model, camera layout, authored object or inspection characteristic before saving a review project.");
-  if (subs_.guiManager) project.measurements = subs_.guiManager->measurementAnnotations();
   if (forceRevalidation) revalidateReviewMeasurements(project.measurements);
 
   auto view = currentViewpointSnapshot(false);
@@ -1179,7 +1400,10 @@ void RendererFrontend::saveReviewProject(const std::filesystem::path& path) {
   reviewProject_->refreshAnnotations();
   reviewProject_->diagnostic = "Saved review project.";
   if (subs_.guiManager) subs_.guiManager->updateMeasurementAnnotationObservations(reviewProject_->project.measurements);
-  if (reviewInspection_) reviewInspection_->uiDirty = true;
+  if (reviewInspection_) {
+    reviewInspection_->uiDirty = true;
+    reviewInspection_->evidenceDirty = true;
+  }
   onReviewProjectManuallySaved({output, std::move(fingerprint)}, reviewProject_->project);
 }
 
