@@ -15,6 +15,7 @@ enum class NativeReviewProjectPickerMode { Open, Save };
 enum class NativeSurveyRegistrationPickerMode { Open, Save };
 enum class NativePhotoRegistrationPickerMode { Open, Save };
 enum class NativeDatasetRecipePickerMode { Open, Save };
+enum class NativeBimEquipmentPickerMode { OpenBindings, SaveBindings, OpenRecording };
 inline constexpr char kReviewProjectExtension[] = ".vsrproject";
 inline constexpr char kSurveyRegistrationExtension[] = ".vsrsurvey";
 inline constexpr char kPhotoRegistrationExtension[] = ".vsrphotoregistration";
@@ -75,6 +76,9 @@ PickNativePhotoRegistrationPath(GLFWwindow* owner, NativePhotoRegistrationPicker
 
 [[nodiscard]] std::optional<std::filesystem::path>
 PickNativeDatasetRecipePath(GLFWwindow* owner, NativeDatasetRecipePickerMode mode);
+
+[[nodiscard]] std::optional<std::filesystem::path>
+PickNativeBimEquipmentPath(GLFWwindow* owner, NativeBimEquipmentPickerMode mode);
 
 [[nodiscard]] std::optional<std::filesystem::path>
 PickNativeSurveyDeviationReportPath(GLFWwindow* owner);

@@ -42,7 +42,7 @@ add_library(VulkanSceneRenderer_robotics_dataset RoboticsDatasetReader.cpp Robot
 target_link_libraries(VulkanSceneRenderer_robotics_dataset PUBLIC nlohmann_json::nlohmann_json
     PRIVATE VulkanSceneRenderer_robotics_sensors VulkanSceneRenderer_fingerprint)
 
-add_library(VulkanSceneRenderer_robotics_twin TwinReplay.cpp TwinRecording.cpp TwinIngest.cpp)
+add_library(VulkanSceneRenderer_robotics_twin TwinReplay.cpp TwinRecording.cpp TwinIngest.cpp TwinEquipment.cpp)
 target_link_libraries(VulkanSceneRenderer_robotics_twin PUBLIC Dep_Math
     PRIVATE VulkanSceneRenderer_robotics_scene VulkanSceneRenderer_robotics_sensors nlohmann_json::nlohmann_json)
 

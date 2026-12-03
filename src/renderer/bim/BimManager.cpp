@@ -4077,9 +4077,19 @@ BimManager::PreparedScene BimManager::prepareScene(const std::string &path,
   container::util::checkModelImportCancellation(stop);
   if (profileStage)
     profileStage("parse");
+  const auto sourcePath = resolveModelPath(path);
+  auto prepared = readSceneSource(path, sourcePath, importScale, std::move(openVdbOptions), stop);
+  const auto extension = lowerAscii(sourcePath.extension().string());
+  prepareSceneGeometry(prepared, sourcePath, extension, stop, progress, profileStage,
+                       generateGeometryLods, derivedCacheDirectory);
+  return prepared;
+}
+
+BimManager::PreparedScene BimManager::readSceneSource(const std::string& path, const std::filesystem::path& resolved,
+    float importScale, std::shared_ptr<const container::geometry::vdb::ImportOptions> openVdbOptions,
+    std::stop_token stop) {
   PreparedScene prepared;
-  prepared.assetPath = resolveModelPath(path);
-  const auto sourcePath = prepared.assetPath;
+  prepared.assetPath = resolved;
   prepared.requestedPath = path;
   prepared.openVdbOptions = std::move(openVdbOptions);
   const auto extension = lowerAscii(prepared.assetPath.extension().string());
@@ -4140,9 +4150,24 @@ BimManager::PreparedScene BimManager::prepareScene(const std::string &path,
   }
   container::util::checkModelImportCancellation(stop);
   requireGeometry();
-  prepareSceneGeometry(prepared, sourcePath, extension, stop, progress, profileStage,
-                       generateGeometryLods, derivedCacheDirectory);
   return prepared;
+}
+
+robotics::BimSensorLabelMap BimManager::prepareEquipmentIdentity(const std::string& path, float importScale,
+    const std::string& sourceNamespace, std::span<const util::ContentFingerprint> installedLayers) {
+  const auto sourcePath = resolveModelPath(path);
+  const auto extension = lowerAscii(sourcePath.extension().string());
+  if (extension != ".ifc" && extension != ".ifcx" && extension != ".bim")
+    throw std::invalid_argument("Equipment bindings need a loaded IFC, IFCX or dotBIM source model");
+  if (installedLayers.empty()) throw std::invalid_argument("The loaded BIM model has no verified source fingerprints");
+  auto prepared = readSceneSource(path, sourcePath, importScale, {}, {});
+  if (!std::ranges::equal(prepared.sourceLayerFingerprints, installedLayers))
+    throw std::invalid_argument("The source files changed after the BIM model was loaded. Reload the model to resolve equipment.");
+  const auto scene = robotics::buildRoboticsScene(prepared.model, {.sourceNamespace = sourceNamespace});
+  auto labels = robotics::buildBimSensorLabels(prepared.model, scene);
+  if (scene.frame.metersPerRendererUnit)
+    labels.sceneSource = robotics::makeBimSceneSource(std::move(prepared.sourceLayerFingerprints), scene.frame);
+  return labels;
 }
 
 BimManager::PreparedScene BimManager::prepareIfcFederation(

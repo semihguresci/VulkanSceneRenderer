@@ -219,6 +219,102 @@ TEST(TwinRecording, RoundTripsContactAndKeepsTheHighestRequiredVersion) {
   EXPECT_THROW((void)parseTwinRecording(json), std::invalid_argument);
 }
 
+TEST(TwinRecording, RoundTripsEquipmentAlongsideLegacyEvents) {
+  const TwinRobotContact contact{"bim/wall", {3, 4, 5}};
+  const TwinEquipmentMeasurement pressure{"inlet", "Inlet pressure", "kPa", TwinMeasurementType::Number,
+                                          TwinMeasurementQuality::Good, 0.0};
+  const auto log = recording({{10, "robot/base", "simulator", TwinRobotPose{{}, 0, contact}},
+                              {11, "bim/pump", "gateway", pressure, 13}});
+  auto json = serializeTwinRecording(log);
+  EXPECT_NE(json.find(R"("kind":"equipment-measurement")"), std::string::npos);
+  EXPECT_NE(json.find(R"("receivedTimestampNanoseconds":13)"), std::string::npos);
+  EXPECT_NE(json.find(R"("value":0.0)"), std::string::npos);
+  const auto decoded = parseTwinRecording(json);
+  EXPECT_EQ(decoded.events, log.events);
+  EXPECT_FALSE(decoded.events.front().receivedTimestampNanoseconds);
+  EXPECT_EQ(serializeTwinRecording(decoded), json);
+  const auto version = json.find(R"("version":5)");
+  ASSERT_NE(version, std::string::npos);
+  json[version + std::string_view(R"("version":)").size()] = '4';
+  EXPECT_THROW((void)parseTwinRecording(json), std::invalid_argument);
+}
+
+TEST(TwinReplay, HoldsEquipmentReadingsBySourceAndChannelThroughAnOutage) {
+  const TwinEquipmentMeasurement pressure{"inlet", "Inlet pressure", "kPa", TwinMeasurementType::Number,
+                                          TwinMeasurementQuality::Good, 0.0};
+  const TwinEquipmentMeasurement mode{"mode", "Operating state", "", TwinMeasurementType::State,
+                                      TwinMeasurementQuality::Bad, std::string("unknown")};
+  auto outage = pressure;
+  outage.quality = TwinMeasurementQuality::Missing;
+  outage.value = std::monostate{};
+  auto recovered = pressure;
+  recovered.value = 18.5;
+  auto log = recording({{30, "bim/pump", "gateway", recovered, 34},
+                        {10, "bim/pump", "gateway", pressure, 13},
+                        {10, "bim/pump", "gateway", mode, 11},
+                        {14, "bim/pump", "gateway", outage, 15},
+                        {10, "bim/pump", "backup", pressure, 12}}, 10);
+  const TwinReplay replay(parseTwinRecording(serializeTwinRecording(log)));
+  const auto reading = [](const TwinReplaySample& sample, std::string_view source, std::string_view channel)
+      -> const TwinTrackSample& {
+    const auto found = std::ranges::find_if(sample.tracks, [&](const auto& track) {
+      const auto* measurement = std::get_if<TwinEquipmentMeasurement>(&track.event.payload);
+      return measurement && track.event.source == source && measurement->channel == channel;
+    });
+    if (found == sample.tracks.end()) throw std::logic_error("Test expected an equipment measurement");
+    return *found;
+  };
+  EXPECT_TRUE(replay.sample(9).tracks.empty());
+  const auto initial = replay.sample(10);
+  ASSERT_EQ(initial.tracks.size(), 3u);
+  EXPECT_EQ(std::get<TwinEquipmentMeasurement>(reading(initial, "gateway", "inlet").event.payload), pressure);
+  EXPECT_EQ(std::get<TwinEquipmentMeasurement>(reading(initial, "gateway", "mode").event.payload), mode);
+  EXPECT_EQ(reading(initial, "backup", "inlet").event.receivedTimestampNanoseconds, 12);
+  const auto interrupted = replay.sample(20);
+  const auto& missing = reading(interrupted, "gateway", "inlet");
+  EXPECT_EQ(std::get<TwinEquipmentMeasurement>(missing.event.payload), outage);
+  EXPECT_FALSE(missing.stale);
+  EXPECT_FALSE(reading(interrupted, "backup", "inlet").stale);
+  const auto expired = replay.sample(25);
+  EXPECT_TRUE(reading(expired, "gateway", "inlet").stale);
+  EXPECT_TRUE(reading(expired, "backup", "inlet").stale);
+  const auto resumed = replay.sample(30);
+  EXPECT_EQ(std::get<TwinEquipmentMeasurement>(reading(resumed, "gateway", "inlet").event.payload), recovered);
+  EXPECT_FALSE(reading(resumed, "gateway", "inlet").stale);
+  EXPECT_TRUE(reading(resumed, "gateway", "mode").stale);
+
+  log.events.push_back({10, "bim/pump", "gateway", pressure, 17});
+  EXPECT_THROW(canonicalizeTwinRecording(log), std::invalid_argument);
+}
+
+TEST(TwinRecording, RejectsInvalidEquipmentValueQualityAndClockEvidence) {
+  const TwinEquipmentMeasurement pressure{"inlet", "Inlet pressure", "kPa", TwinMeasurementType::Number,
+                                          TwinMeasurementQuality::Good, 0.0};
+  const auto valid = recording({{10, "bim/pump", "gateway", pressure, 13}});
+  const auto reject = [&](auto change) {
+    auto invalid = valid;
+    auto& event = invalid.events.front();
+    change(event, std::get<TwinEquipmentMeasurement>(event.payload));
+    EXPECT_THROW(canonicalizeTwinRecording(invalid), std::invalid_argument);
+  };
+  reject([](auto& event, auto&) { event.receivedTimestampNanoseconds.reset(); });
+  reject([](auto& event, auto&) { event.receivedTimestampNanoseconds = 9; });
+  reject([](auto&, auto& value) { value.channel = "bad\nchannel"; });
+  reject([](auto&, auto& value) { value.name.clear(); });
+  reject([](auto&, auto& value) { value.unit.resize(257, 'x'); });
+  reject([](auto&, auto& value) { value.quality = TwinMeasurementQuality::Missing; });
+  reject([](auto&, auto& value) { value.value = std::monostate{}; });
+  reject([](auto&, auto& value) { value.value = std::string("wrong type"); });
+  reject([](auto&, auto& value) { value.value = std::numeric_limits<double>::infinity(); });
+  reject([](auto&, auto& value) { value.type = TwinMeasurementType::State; });
+
+  auto bad = valid;
+  auto& value = std::get<TwinEquipmentMeasurement>(bad.events.front().payload);
+  value.quality = TwinMeasurementQuality::Bad;
+  value.value = std::monostate{};
+  EXPECT_EQ(parseTwinRecording(serializeTwinRecording(bad)).events, bad.events);
+}
+
 TEST(TwinRecording, RejectsMalformedContactObjectsAndInvalidMetrics) {
   const TwinRobotContact valid{"bim/wall", {3, 4, 5}, glm::dvec3(-1, 0, 0)};
   const auto log = recording({{17, "robot/base", "simulator", TwinRobotPose{{}, 0, valid}}});

@@ -59,6 +59,39 @@ void validateOccupancyGrid(const TwinOccupancyGrid& grid) {
   validatePoint(grid.origin + x + y, "occupancy grid corner");
 }
 
+void validateEquipmentMeasurement(const TwinEquipmentMeasurement& measurement) {
+  validateText(measurement.channel, maxIdentityBytes, "equipment channel");
+  validateText(measurement.name, maxLabelBytes, "equipment measurement name");
+  if (!measurement.unit.empty())
+    validateText(measurement.unit, maxLabelBytes, "equipment measurement unit");
+  if (measurement.type != TwinMeasurementType::Number && measurement.type != TwinMeasurementType::State)
+    invalid("equipment measurement type", "must be number or state");
+  if (measurement.value.valueless_by_exception()) invalid("equipment measurement value", "is invalid");
+  const bool hasValue = !std::holds_alternative<std::monostate>(measurement.value);
+  switch (measurement.quality) {
+    case TwinMeasurementQuality::Good:
+      if (!hasValue) invalid("equipment measurement value", "is required for good quality");
+      break;
+    case TwinMeasurementQuality::Missing:
+      if (hasValue) invalid("equipment measurement value", "must be null for missing quality");
+      break;
+    case TwinMeasurementQuality::Bad:
+      break;
+    default:
+      invalid("equipment measurement quality", "must be good, missing or bad");
+  }
+  if (!hasValue) return;
+  if (measurement.type == TwinMeasurementType::Number) {
+    const auto* number = std::get_if<double>(&measurement.value);
+    if (!number || !std::isfinite(*number))
+      invalid("equipment measurement value", "must be a finite number");
+  } else {
+    const auto* state = std::get_if<std::string>(&measurement.value);
+    if (!state) invalid("equipment measurement value", "must be state text");
+    validateText(*state, maxLabelBytes, "equipment measurement state");
+  }
+}
+
 void validateSceneSource(const BimSceneSource& source) {
   if (!std::isfinite(source.metersPerUnscaledRendererUnit) || source.metersPerUnscaledRendererUnit <= 0)
     invalid("sceneSource.metersPerUnscaledRendererUnit", "must be finite and positive");
@@ -134,6 +167,12 @@ EventGeometrySize validateEvent(const TwinEvent& event) {
   validateText(event.entityId, maxIdentityBytes, "event entityId");
   validateText(event.source, maxLabelBytes, "event source");
   if (event.payload.valueless_by_exception()) invalid("event payload", "is missing");
+  if (std::holds_alternative<TwinEquipmentMeasurement>(event.payload)) {
+    if (!event.receivedTimestampNanoseconds || *event.receivedTimestampNanoseconds < event.timestampNanoseconds)
+      invalid("equipment receivedTimestampNanoseconds", "must be present and at or after the source timestamp");
+  } else if (event.receivedTimestampNanoseconds) {
+    invalid("event receivedTimestampNanoseconds", "is only supported for equipment measurements");
+  }
   return std::visit([]<class Payload>(const Payload& payload) -> EventGeometrySize {
     if constexpr (std::is_same_v<Payload, TwinRobotPose>) {
       validatePoint(payload.position, "robot position");
@@ -176,6 +215,8 @@ EventGeometrySize validateEvent(const TwinEvent& event) {
       validatePoint(payload.position, "alarm position");
     } else if constexpr (std::is_same_v<Payload, TwinSensorFrustum>) {
       (void)twinFrustumCorners(payload);
+    } else if constexpr (std::is_same_v<Payload, TwinEquipmentMeasurement>) {
+      validateEquipmentMeasurement(payload);
     } else {
       static_assert(std::is_same_v<Payload, TwinOccupancyGrid>, "Unhandled twin telemetry payload");
       validateOccupancyGrid(payload);
@@ -217,6 +258,8 @@ void canonicalizeTwinRecording(TwinRecording& recording) {
       context += " task " + task->taskId;
     else if (const auto* alarm = std::get_if<TwinOperatorAlarm>(&duplicate->payload))
       context += " alarm " + alarm->alarmId;
+    else if (const auto* measurement = std::get_if<TwinEquipmentMeasurement>(&duplicate->payload))
+      context += " equipment " + duplicate->source + '/' + measurement->channel;
     invalid("events", context);
   }
 }

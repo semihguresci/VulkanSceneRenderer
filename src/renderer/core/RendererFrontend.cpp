@@ -2559,6 +2559,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   processPhotoRegistration();
   processDatasetRecipe();
   processDatasetCapture();
+  processBimEquipment();
   refreshConstructionSchedule();
   pollBimRevisionComparison();
   pollBimIdsValidation();

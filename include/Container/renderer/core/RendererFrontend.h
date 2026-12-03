@@ -885,12 +885,16 @@ private:
       std::string error;
     };
     const BimManager* checkedModel{};
+    const robotics::BimSensorLabelMap* checkedLabels{};
     uint64_t checkedRevision{};
     bool playing{};
     bool followLatest{};
     std::string sourceError;
     std::string followError;
     std::shared_ptr<const robotics::TwinReplay> replay;
+    std::filesystem::path recordingPath, followPath;
+    uint64_t latestReceiptTimestamp{};
+    std::chrono::steady_clock::time_point receiptAnchor;
     std::optional<FileVersion> watchedVersion;
     std::chrono::steady_clock::time_point nextFollowPoll;
     std::future<std::optional<FollowUpdate>> followJob;
@@ -898,6 +902,8 @@ private:
     robotics::TwinReplaySample sample;
   };
   std::optional<BimTwinReplayState> bimTwin_;
+  struct BimEquipmentSession;
+  std::shared_ptr<BimEquipmentSession> bimEquipment_;
   struct LiveRobotSensorState;
   std::shared_ptr<LiveRobotSensorState> liveRobotSensors_;
   struct CameraPlacementState;
@@ -1399,6 +1405,11 @@ private:
   void updateBimTwinFollow();
   void advanceBimTwinReplay(float seconds);
   void drawBimTwinReplay(const container::ui::GuiPanelBounds& panel);
+  void mountBimTwinReplay(std::shared_ptr<const robotics::TwinReplay>, std::filesystem::path recordPath,
+                         std::filesystem::path followPath, std::optional<uint64_t> start = {});
+  [[nodiscard]] const robotics::BimSensorLabelMap* bimTwinModelLabels(std::string_view sourceNamespace) const;
+  [[nodiscard]] uint64_t bimTwinEquipmentTime() const;
+  void processBimEquipment();
   void processLiveRobotSensors();
   void drawLiveRobotSensors(const container::ui::GuiPanelBounds& panel);
   void drawCameraPlacementWorkspace(const container::ui::GuiPanelBounds& panel);

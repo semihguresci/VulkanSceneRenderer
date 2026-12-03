@@ -36,7 +36,8 @@ enum class PickerMode {
   OpenInspectionSurvey, SaveInspectionCsv, SaveAssemblyPartsCsv, OpenBimScheduleCsv, OpenBimIds, OpenTerrain,
   OpenSiteMap, OpenSurveyXyz, OpenSurveyRegistration, SaveSurveyRegistration, SaveSurveyDeviationReport,
   SaveSurveySectionCsv, SaveEarthworksReport, OpenSiteGeology, OpenNeuralCapture,
-  OpenSitePhoto, OpenPhotoRegistration, SavePhotoRegistration, OpenDatasetRecipe, SaveDatasetRecipe
+  OpenSitePhoto, OpenPhotoRegistration, SavePhotoRegistration, OpenDatasetRecipe, SaveDatasetRecipe,
+  OpenEquipmentBindings, SaveEquipmentBindings, OpenTwinRecording
 };
 
 constexpr std::array<std::string_view, 12> modelExtensions{
@@ -114,6 +115,9 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   const bool photoRegistration = savePhotoRegistration || mode == PickerMode::OpenPhotoRegistration;
   const bool saveRecipe = mode == PickerMode::SaveDatasetRecipe;
   const bool recipe = saveRecipe || mode == PickerMode::OpenDatasetRecipe;
+  const bool saveEquipment = mode == PickerMode::SaveEquipmentBindings;
+  const bool equipment = saveEquipment || mode == PickerMode::OpenEquipmentBindings;
+  const bool twinRecording = mode == PickerMode::OpenTwinRecording;
   const bool surveyXyz = mode == PickerMode::OpenSurveyXyz;
   const bool saveSurveyRegistration = mode == PickerMode::SaveSurveyRegistration;
   const bool surveyRegistration = saveSurveyRegistration || mode == PickerMode::OpenSurveyRegistration;
@@ -123,7 +127,7 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
   const bool saveCsv = surveySection || assemblyParts || mode == PickerMode::SaveInspectionCsv;
   const bool csv = schedule || saveCsv;
   const bool survey = mode == PickerMode::OpenInspectionSurvey;
-  const bool saving = report || saveCsv || saveSurveyRegistration || savePhotoRegistration || saveRecipe ||
+  const bool saving = report || saveCsv || saveSurveyRegistration || savePhotoRegistration || saveRecipe || saveEquipment ||
       surveyDeviation || earthworksReport || mode == PickerMode::SaveReviewProject;
   const bool project = mode == PickerMode::SaveReviewProject || mode == PickerMode::OpenReviewProject;
   IFileDialog* rawDialog = nullptr;
@@ -150,6 +154,8 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
       sitePhoto ? L"Open site photograph" :
       photoRegistration ? (savePhotoRegistration ? L"Save photograph registration" : L"Open photograph registration") :
       recipe ? (saveRecipe ? L"Save dataset recipe" : L"Open dataset recipe") :
+      equipment ? (saveEquipment ? L"Save BIM equipment bindings" : L"Open BIM equipment bindings") :
+      twinRecording ? L"Open BIM twin recording" :
       surveyXyz ? L"Open measured XYZ points" :
       surveyRegistration ? (saveSurveyRegistration ? L"Save survey registration" : L"Open survey registration") :
       surveyDeviation ? L"Export scan-to-IFC deviations" :
@@ -162,7 +168,7 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
                     "Set the file picker title");
   if (!folder) {
     const auto pattern = report ? std::string("*.txt") : csv ? std::string("*.csv") :
-        (survey || surveyDeviation || earthworksReport || recipe) ? std::string("*.json") :
+        (survey || surveyDeviation || earthworksReport || recipe || equipment || twinRecording) ? std::string("*.json") :
         ids ? std::string("*.ids") : terrain ? std::string("*.tif;*.tiff") :
         geology ? std::string("*.vsrgeology") :
         neuralCapture ? std::string("*.json") :
@@ -183,6 +189,8 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
                                   sitePhoto ? L"PNG or JPEG photographs" :
                                   photoRegistration ? L"Photograph registrations" :
                                   recipe ? L"Dataset recipes" :
+                                  equipment ? L"BIM equipment bindings" :
+                                  twinRecording ? L"BIM twin recordings" :
                                   surveyXyz ? L"Survey XYZ points" :
                                   surveyRegistration ? L"Survey registration sidecars" :
                                   surveyDeviation ? L"JSON deviation reports" :
@@ -205,6 +213,8 @@ std::optional<fs::path> pickDialog(GLFWwindow* owner, PickerMode mode) {
         checkPickerResult(dialog->SetFileName(L"photo-registration.vsrphotoregistration"), "Set the default photograph registration name");
       if (saveRecipe)
         checkPickerResult(dialog->SetFileName(L"capture.json"), "Set the default recipe name");
+      if (saveEquipment)
+        checkPickerResult(dialog->SetFileName(L"equipment-bindings.json"), "Set the default equipment binding name");
       if (surveyDeviation)
         checkPickerResult(dialog->SetFileName(L"survey-deviations.json"), "Set the default deviation report name");
       if (earthworksReport)
@@ -270,6 +280,9 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   const bool photoRegistration = savePhotoRegistration || mode == PickerMode::OpenPhotoRegistration;
   const bool saveRecipe = mode == PickerMode::SaveDatasetRecipe;
   const bool recipe = saveRecipe || mode == PickerMode::OpenDatasetRecipe;
+  const bool saveEquipment = mode == PickerMode::SaveEquipmentBindings;
+  const bool equipment = saveEquipment || mode == PickerMode::OpenEquipmentBindings;
+  const bool twinRecording = mode == PickerMode::OpenTwinRecording;
   const bool surveyXyz = mode == PickerMode::OpenSurveyXyz;
   const bool saveSurveyRegistration = mode == PickerMode::SaveSurveyRegistration;
   const bool surveyRegistration = saveSurveyRegistration || mode == PickerMode::OpenSurveyRegistration;
@@ -279,7 +292,7 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   const bool saveCsv = surveySection || assemblyParts || mode == PickerMode::SaveInspectionCsv;
   const bool csv = schedule || saveCsv;
   const bool survey = mode == PickerMode::OpenInspectionSurvey;
-  const bool saving = report || saveCsv || saveSurveyRegistration || savePhotoRegistration || saveRecipe ||
+  const bool saving = report || saveCsv || saveSurveyRegistration || savePhotoRegistration || saveRecipe || saveEquipment ||
       surveyDeviation || earthworksReport || mode == PickerMode::SaveReviewProject;
   const bool project = mode == PickerMode::SaveReviewProject || mode == PickerMode::OpenReviewProject;
   std::string title = folder ? "--title=Choose a model folder" : bcf ? "--title=Open BCF review archive" :
@@ -292,6 +305,8 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
       sitePhoto ? "--title=Open site photograph" :
       photoRegistration ? (savePhotoRegistration ? "--title=Save photograph registration" : "--title=Open photograph registration") :
       recipe ? (saveRecipe ? "--title=Save dataset recipe" : "--title=Open dataset recipe") :
+      equipment ? (saveEquipment ? "--title=Save BIM equipment bindings" : "--title=Open BIM equipment bindings") :
+      twinRecording ? "--title=Open BIM twin recording" :
       surveyXyz ? "--title=Open measured XYZ points" :
       surveyRegistration ? (saveSurveyRegistration ? "--title=Save survey registration" : "--title=Open survey registration") :
       surveyDeviation ? "--title=Export scan-to-IFC deviations" :
@@ -312,6 +327,8 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
       : sitePhoto ? "--file-filter=PNG or JPEG photographs | *.png *.jpg *.jpeg *.PNG *.JPG *.JPEG"
       : photoRegistration ? "--file-filter=Photograph registrations | *.vsrphotoregistration *.VSRPHOTOREGISTRATION"
       : recipe ? "--file-filter=Dataset recipes | *.json *.JSON"
+      : equipment ? "--file-filter=BIM equipment bindings | *.json *.JSON"
+      : twinRecording ? "--file-filter=BIM twin recordings | *.json *.JSON"
       : surveyXyz ? "--file-filter=Survey XYZ points | *.xyz *.XYZ"
       : surveyRegistration ? "--file-filter=Survey registration sidecars | *.vsrsurvey *.VSRSURVEY"
       : surveyDeviation ? "--file-filter=JSON deviation reports | *.json *.JSON"
@@ -327,6 +344,7 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   char surveyRegistrationName[] = "--filename=survey-registration.vsrsurvey";
   char photoRegistrationName[] = "--filename=photo-registration.vsrphotoregistration";
   char recipeName[] = "--filename=capture.json";
+  char equipmentName[] = "--filename=equipment-bindings.json";
   char surveyDeviationName[] = "--filename=survey-deviations.json";
   char surveySectionName[] = "--filename=survey-section.csv";
   char earthworksReportName[] = "--filename=terrain-cut-fill.json";
@@ -340,6 +358,7 @@ int startZenity(pid_t& pid, PickerPipe& pipe, PickerMode mode) {
   if (saveSurveyRegistration) argv.push_back(surveyRegistrationName);
   if (savePhotoRegistration) argv.push_back(photoRegistrationName);
   if (saveRecipe) argv.push_back(recipeName);
+  if (saveEquipment) argv.push_back(equipmentName);
   if (surveyDeviation) argv.push_back(surveyDeviationName);
   if (earthworksReport) argv.push_back(earthworksReportName);
   argv.push_back(nullptr);
@@ -578,6 +597,18 @@ std::optional<fs::path> PickNativeDatasetRecipePath(GLFWwindow* owner, NativeDat
   if (saving && path->extension().empty()) *path += ".json";
   if (!hasPickerExtension(*path, ".json") || (!saving && !fs::is_regular_file(*path)))
     throw std::invalid_argument(saving ? "Choose a .json recipe destination" : "Choose an existing .json recipe");
+  return path;
+}
+
+std::optional<fs::path> PickNativeBimEquipmentPath(GLFWwindow* owner, NativeBimEquipmentPickerMode mode) {
+  const bool saving = mode == NativeBimEquipmentPickerMode::SaveBindings;
+  const auto picker = saving ? PickerMode::SaveEquipmentBindings :
+      mode == NativeBimEquipmentPickerMode::OpenRecording ? PickerMode::OpenTwinRecording : PickerMode::OpenEquipmentBindings;
+  auto path = pickDialog(owner, picker);
+  if (!path) return std::nullopt;
+  if (saving && path->extension().empty()) *path += ".json";
+  if (!hasPickerExtension(*path, ".json") || (!saving && !fs::is_regular_file(*path)))
+    throw std::invalid_argument(saving ? "Choose a .json equipment binding destination" : "Choose an existing .json file");
   return path;
 }
 
