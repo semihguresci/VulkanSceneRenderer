@@ -5468,14 +5468,15 @@ void GuiManager::initialize(VkInstance instance, VkDevice device,
   io.IniFilename = editorLayoutFilename_.empty() ? nullptr : editorLayoutFilename_.c_str();
   io.ConfigFlags |= ImGuiConfigFlags_DockingEnable | ImGuiConfigFlags_NavEnableKeyboard;
   LoadEditorFont();
-  const float dpiScale = std::clamp(ImGui_ImplGlfw_GetContentScaleForWindow(window), 0.75f, 2.5f);
-  ApplyEditorStyle(renderPass->colorFormats.front(), dpiScale);
 
   if (!ImGui_ImplGlfw_InitForVulkan(window, true)) {
     ImGui::DestroyContext();
     throw std::runtime_error("Failed to initialize ImGui GLFW backend");
   }
   initialized_ = true;
+  // The X11 content-scale helper reads the initialized GLFW backend state.
+  const float dpiScale = std::clamp(ImGui_ImplGlfw_GetContentScaleForWindow(window), 0.75f, 2.5f);
+  ApplyEditorStyle(renderPass->colorFormats.front(), dpiScale);
   vulkanBackendContext_ = {instance, device, physicalDevice, graphicsQueue,
                            graphicsQueueFamily};
 
