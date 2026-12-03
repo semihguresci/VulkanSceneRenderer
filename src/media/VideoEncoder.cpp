@@ -251,8 +251,13 @@ void convertToBt709(std::span<const uint8_t> rgba, AVFrame& frame) noexcept {
 
 } // namespace
 
+struct VideoEncoderDevice::Impl {
+  std::string selector;
+  HardwareDevice device;
+};
+
 struct VideoEncoder::Impl {
-  Impl(const std::filesystem::path& stage, const VideoEncoderSettings& options)
+  Impl(const std::filesystem::path& stage, const VideoEncoderSettings& options, VideoEncoderDevice* checkpointDevice)
       : settings(options), inputBase(rational(settings.timeBase)) {
     const auto* profile = findProfile(settings.encoding);
     if (!profile) throw std::invalid_argument("Choose a supported video encoding.");
@@ -280,7 +285,7 @@ struct VideoEncoder::Impl {
     requireResult(allocation, "Could not initialize the video container");
     if (!muxer) throw std::runtime_error("Could not allocate the video container.");
     if (!packet) throw std::runtime_error("Could not allocate an encoding packet.");
-    openConfiguredCodec(*profile, isH264);
+    openConfiguredCodec(*profile, isH264, checkpointDevice);
     stream = avformat_new_stream(muxer.get(), nullptr);
     if (!stream) throw std::runtime_error("Could not allocate a video stream.");
     requireResult(avcodec_parameters_from_context(stream->codecpar, codec.get()), "Could not configure the video stream");
@@ -332,17 +337,10 @@ struct VideoEncoder::Impl {
       throw std::runtime_error("The video codec did not accept non-reordered encoding.");
   }
 
-  void openHardwareCodec(VideoHardwareBackend backend, const HardwareEncodingProfile& profile,
-                         const VideoHardwareOptions& options) {
-    const auto* encoder = avcodec_find_encoder_by_name(profile.encoder);
-    if (!encoder || !supportsFrames(*encoder, profile))
-      throw std::runtime_error(describeHardwareVideoFailure(backend, {},
-          std::string("This FFmpeg build lacks the ") + profile.encoder + " hardware frame encoder."));
-    auto device = openHardwareDevice(backend, options);
-    if (!device.reference)
-      throw std::runtime_error(device.reason.empty() ? "Could not open the hardware encoding device." : device.reason);
+  void initializeHardwareCodec(const AVCodec& encoder, VideoHardwareBackend backend,
+                               const HardwareEncodingProfile& profile, const HardwareDevice& device) {
     if (backend == VideoHardwareBackend::Vulkan)
-      hardwareInfo.vulkanDeviceUuid = std::move(device.vulkanDeviceUuid);
+      hardwareInfo.vulkanDeviceUuid = device.vulkanDeviceUuid;
     try {
       const HardwareVideoProfile streamProfile{
           .codec = AV_CODEC_ID_H264, .profile = profile.h264Profile, .pixelFormat = AV_PIX_FMT_NV12,
@@ -350,7 +348,7 @@ struct VideoEncoder::Impl {
       if (auto reason = checkHardwareVideoProfile(device, VideoHardwareDirection::Encode, streamProfile); !reason.empty())
         throw std::runtime_error(std::move(reason));
 
-      auto candidate = makeCodec(encoder, profile.pixelFormat, true);
+      auto candidate = makeCodec(&encoder, profile.pixelFormat, true);
       candidate->sw_pix_fmt = AV_PIX_FMT_NV12;
       candidate->gop_size = 60;
       candidate->refs = 1;
@@ -364,7 +362,7 @@ struct VideoEncoder::Impl {
         requireResult(av_opt_set_int(candidate->priv_data, "zerolatency", 1, 0), "Could not disable NVENC frame reordering");
       }
       candidate->hw_frames_ctx = makeHardwareFrames(device, profile, *candidate).release();
-      openCodec(*candidate, encoder);
+      openCodec(*candidate, &encoder);
       if (!candidate->extradata || candidate->extradata_size <= 0)
         throw std::runtime_error("The hardware encoder did not supply the H.264 headers required by MP4.");
       auto input = makeInputFrame(*candidate, AV_PIX_FMT_NV12);
@@ -375,14 +373,44 @@ struct VideoEncoder::Impl {
       frame = std::move(input);
       surfaces.front() = std::move(first);
       hardwareInfo.backend = backend;
-      hardwareInfo.device = std::move(device.name);
+      hardwareInfo.device = device.name;
       hardwareInfo.surfaceLimit = kHardwareSurfaceLimit;
     } catch (const std::runtime_error& error) {
       throw std::runtime_error(describeHardwareVideoFailure(backend, device.name, error.what()));
     }
   }
 
-  void openConfiguredCodec(const EncodingProfile& profile, bool isH264) {
+  void openHardwareCodec(VideoHardwareBackend backend, const HardwareEncodingProfile& profile,
+                         const VideoHardwareOptions& options, VideoEncoderDevice* checkpointDevice) {
+    const auto* encoder = avcodec_find_encoder_by_name(profile.encoder);
+    if (!encoder || !supportsFrames(*encoder, profile))
+      throw std::runtime_error(describeHardwareVideoFailure(backend, {},
+          std::string("This FFmpeg build lacks the ") + profile.encoder + " hardware frame encoder."));
+
+    const bool retainDevice = checkpointDevice && backend == VideoHardwareBackend::Vulkan;
+    if (checkpointDevice && checkpointDevice->impl_) {
+      if (retainDevice && checkpointDevice->impl_->selector == options.device) {
+        try {
+          initializeHardwareCodec(*encoder, backend, profile, checkpointDevice->impl_->device);
+          return;
+        } catch (const std::runtime_error&) {
+          // A stale device must not prevent a fresh attempt at this checkpoint.
+        }
+      }
+      checkpointDevice->reset();
+    }
+
+    auto device = openHardwareDevice(backend, options);
+    if (!device.reference)
+      throw std::runtime_error(device.reason.empty() ? "Could not open the hardware encoding device." : device.reason);
+    initializeHardwareCodec(*encoder, backend, profile, device);
+    if (retainDevice) {
+      checkpointDevice->impl_ = std::make_unique<VideoEncoderDevice::Impl>(
+          VideoEncoderDevice::Impl{options.device, std::move(device)});
+    }
+  }
+
+  void openConfiguredCodec(const EncodingProfile& profile, bool isH264, VideoEncoderDevice* checkpointDevice) {
     const auto options = settings.hardware ? *settings.hardware : configuredVideoHardware(VideoHardwareDirection::Encode);
     hardwareInfo.reason = options.configurationError;
     if (isH264 && options.configurationError.empty()) {
@@ -390,7 +418,7 @@ struct VideoEncoder::Impl {
         const auto* candidate = hardwareProfile(backend);
         if (!candidate) continue;
         try {
-          openHardwareCodec(backend, *candidate, options);
+          openHardwareCodec(backend, *candidate, options, checkpointDevice);
           return;
         } catch (const std::runtime_error& error) {
           if (!hardwareInfo.reason.empty()) hardwareInfo.reason += ' ';
@@ -398,6 +426,7 @@ struct VideoEncoder::Impl {
         }
       }
     }
+    if (checkpointDevice) checkpointDevice->reset();
     const auto* encoder = avcodec_find_encoder_by_name(profile.encoder);
     if (!encoder) {
       const auto software = std::string("This FFmpeg build lacks the ") + profile.encoder + " video encoder.";
@@ -473,8 +502,9 @@ struct VideoEncoder::Impl {
   bool finished{}, failed{};
 };
 
-VideoEncoder::VideoEncoder(const std::filesystem::path& stagedOutput, const VideoEncoderSettings& settings)
-    : impl_(std::make_unique<Impl>(stagedOutput, settings)) {}
+VideoEncoder::VideoEncoder(const std::filesystem::path& stagedOutput, const VideoEncoderSettings& settings,
+                           VideoEncoderDevice* checkpointDevice)
+    : impl_(std::make_unique<Impl>(stagedOutput, settings, checkpointDevice)) {}
 
 TimeBase VideoEncoder::outputTimeBase() const noexcept {
   const auto base = impl_->stream->time_base;
@@ -583,8 +613,9 @@ namespace {
 } // namespace
 
 struct VideoEncoder::Impl {};
+struct VideoEncoderDevice::Impl {};
 
-VideoEncoder::VideoEncoder(const std::filesystem::path&, const VideoEncoderSettings&) { unavailable(); }
+VideoEncoder::VideoEncoder(const std::filesystem::path&, const VideoEncoderSettings&, VideoEncoderDevice*) { unavailable(); }
 TimeBase VideoEncoder::outputTimeBase() const noexcept { return {}; }
 const VideoHardwareInfo& VideoEncoder::hardware() const noexcept {
   static const VideoHardwareInfo info;
@@ -604,5 +635,8 @@ bool VideoEncoder::supportsEncoding(VideoEncoding encoding) noexcept {
 }
 
 VideoEncoder::~VideoEncoder() = default;
+VideoEncoderDevice::VideoEncoderDevice() = default;
+VideoEncoderDevice::~VideoEncoderDevice() = default;
+void VideoEncoderDevice::reset() noexcept { impl_.reset(); }
 
 } // namespace container::video

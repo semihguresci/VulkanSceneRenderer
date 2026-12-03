@@ -29,6 +29,7 @@ RECORD_SECONDS = 12
 CLIP_SECONDS = 24
 MIN_MATCHED_SECONDS = 6
 RGB_TOLERANCE = 24
+DEVICE_CREATE_MARKER = b"vkCreateDevice layer callstack setup to:"
 TRACKS = tuple(session_test.Clip(f"camera-{index + 1}", rate, 240 * index, 240 * index + CLIP_SECONDS * rate - 1,
                                  ("front", "rear")[index % 2]) for index, rate in enumerate((8, 10, 8, 10)))
 IDENTITIES = tuple(("loopback-robot", clip.name) for clip in TRACKS)
@@ -228,6 +229,22 @@ def measurements(values):
             "p95": ordered[-1] if len(values) < 20 else ordered[(95 * len(values) + 99) // 100 - 1], "max": ordered[-1]}
 
 
+def checkpoint_device_trace(tracks, backend, log):
+    counts = {}
+    for (_, camera), track in tracks.items():
+        closures = [segment["closure"] for segment in track["segments"]]
+        checkpoints = closures[:-1].count("checkpoint")
+        require(checkpoints > 0 and "disconnected" not in closures,
+                f"Expected ordinary checkpoints on one continuous input for {camera}: {closures}")
+        counts[camera] = {"closures": closures, "ordinaryCheckpoints": checkpoints,
+                          "encodeDeviceOpens": len(closures) - checkpoints if backend == "vulkan" else 0}
+    decode_devices = len(tracks) if backend == "vulkan" else 0
+    return {"log": str(log), "marker": DEVICE_CREATE_MARKER.decode("ascii"),
+            "actualDeviceOpens": log.read_bytes().count(DEVICE_CREATE_MARKER),
+            "expectedDeviceOpens": decode_devices + sum(track["encodeDeviceOpens"] for track in counts.values()),
+            "expectedDecodeDeviceOpens": decode_devices, "tracks": counts}
+
+
 def verify_recording(args, folder, progress, backend, reference, playback, started, wall_seconds):
     index = session_test.inspect_session(args, progress.archive)
     write_json(folder / "archive-index.json", index)
@@ -281,10 +298,13 @@ def verify_recording(args, folder, progress, backend, reference, playback, start
                 and hardware_test.max_rgb_delta([item["rgb"]], [frame["rgb"]]) <= RGB_TOLERANCE,
                 f"Native archive playback differed from independent decode: {item['png']}")
     total = sum(track["frames"] for track in verified.values())
-    return {"recorderWallSeconds": wall_seconds, "recorderCpuSeconds": hardware_test.cpu_seconds(progress.process),
+    result = {"recorderWallSeconds": wall_seconds, "recorderCpuSeconds": hardware_test.cpu_seconds(progress.process),
             "recorderPeakWorkingSetBytes": progress.peak_working_set, "committedFramesPerSecond": total / wall_seconds,
             "tracks": verified, "concurrentArchivePlayback": playback,
             "playbackLatencyMs": measurements([item["latencyMs"] for item in playback])}
+    if args.verify_checkpoint_device_reuse:
+        result["checkpointDeviceTrace"] = checkpoint_device_trace(tracks, backend, folder / "recorder.log")
+    return result
 
 
 def record_policy(args, sources, backend, reference):
@@ -292,11 +312,15 @@ def record_policy(args, sources, backend, reference):
     folder.mkdir()
     archive = folder / "archive"
     hardware = hardware_test.hardware_settings(backend, backend, shared_device=args.device)
+    recorder_env = hardware
+    if args.verify_checkpoint_device_reuse:
+        hardware.pop("VK_LOADER_DEBUG", None)
+        recorder_env = {**hardware, "VK_LOADER_DEBUG": "layer"}
     with ExitStack() as stack:
         publishers, urls = start_publishers(stack, args, folder, sources)
         job = recording_job(folder, urls)
         started = time.perf_counter()
-        recorder = start(stack, folder, "recorder", [args.renderer, "--record-camera-session", job, str(RECORD_SECONDS), archive], hardware)
+        recorder = start(stack, folder, "recorder", [args.renderer, "--record-camera-session", job, str(RECORD_SECONDS), archive], recorder_env)
         progress = RecorderProgress(recorder, archive)
         playback = []
         previous = [0] * len(TRACKS)
@@ -346,6 +370,8 @@ def main():
     for flag in ("ffmpeg", "ffprobe", "mediamtx", "renderer", "output"):
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument("--device", type=int, default=0, help="Vulkan device ordinal for decode and encode")
+    parser.add_argument("--verify-checkpoint-device-reuse", action="store_true",
+                        help="Trace recorder device creation and verify reuse across ordinary checkpoints")
     args = parser.parse_args()
     if os.name != "nt" or args.device < 0:
         parser.error("The launch and resource measurements require Windows and a nonnegative Vulkan device ordinal")
@@ -363,6 +389,12 @@ def main():
         result["comparison"] = compare_policies(result["policies"])
         require(all(hardware_test.fingerprint(clip.path(sources)) == reference[clip.name]["fingerprint"] for clip in TRACKS),
                 "A publisher changed the shared authored video sources")
+        if args.verify_checkpoint_device_reuse:
+            for backend, policy in result["policies"].items():
+                trace = policy["checkpointDeviceTrace"]
+                actual, expected = trace["actualDeviceOpens"], trace["expectedDeviceOpens"]
+                require(actual == expected,
+                        f"{backend} checkpoint device creation count: expected {expected}, observed {actual}. See {trace['log']}")
         result["passed"] = True
     except (OSError, ValueError, AssertionError, RuntimeError, subprocess.SubprocessError) as error:
         result["failure"] = str(error)

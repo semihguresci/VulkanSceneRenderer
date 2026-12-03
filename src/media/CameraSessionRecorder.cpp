@@ -379,6 +379,7 @@ class TrackWriter {
       segment_.reset();
       quota_.finish(media, 0);
     }
+    checkpointDevice_.reset();
     pending_.reset();
     try { writeStatus(); } catch (...) {}
   }
@@ -397,6 +398,7 @@ class TrackWriter {
   void discard() { ++received_; ++discarded_; }
 
   void setLimit(std::string_view detail = "The archive reached its configured byte, index, or segment limit.") {
+    checkpointDevice_.reset();
     limited_ = true;
     limitDetail_ = detail;
     terminal_.store(true, std::memory_order_relaxed);
@@ -448,7 +450,7 @@ class TrackWriter {
     } else {
       s.encoderBase = mp4 ? TimeBase{1, 90'000} : TimeBase{1, 1000};
       s.encoder = std::make_unique<VideoEncoder>(s.stage, VideoEncoderSettings{.width = frame.width, .height = frame.height,
-          .timeBase = s.encoderBase, .encoding = settings_.encoding, .maxOutputBytes = limits_.segmentBytes});
+          .timeBase = s.encoderBase, .encoding = settings_.encoding, .maxOutputBytes = limits_.segmentBytes}, &checkpointDevice_);
       s.outputBase = s.encoder->outputTimeBase();
     }
     boundaryPending_ = false;
@@ -604,6 +606,7 @@ class TrackWriter {
     ++segments_;
     quota_.finish(size, serialized.size());
     segment_.reset();
+    if (std::string_view(closure) != "checkpoint") checkpointDevice_.reset();
     gapReason_ = "sourceGap";
     writeStatus();
   }
@@ -613,6 +616,7 @@ class TrackWriter {
   fs::path directory_;
   Quota& quota_;
   Clock::time_point start_;
+  VideoEncoderDevice checkpointDevice_;
   std::optional<Segment> segment_;
   std::optional<VideoHardwareInfo> lastEncodeHardware_;
   std::optional<VideoHardwareInfo> lastSourceDecodeHardware_;

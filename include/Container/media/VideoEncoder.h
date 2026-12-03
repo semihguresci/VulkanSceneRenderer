@@ -27,11 +27,26 @@ struct VideoEncoderTimestamp {
   int64_t pts{}, durationPts{};
 };
 
+// Holds one Vulkan encode device for consecutive segments on a single track.
+// The encoder creates its own codec session and frame pool for each segment.
+class VideoEncoderDevice {
+ public:
+  VideoEncoderDevice();
+  ~VideoEncoderDevice();
+  void reset() noexcept;
+
+ private:
+  friend class VideoEncoder;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 // A single owner writes a new temporary file. The caller publishes the file
 // after finish() succeeds. Abandoning an unfinished encoder removes its stage.
 class VideoEncoder {
  public:
-  VideoEncoder(const std::filesystem::path& stagedOutput, const VideoEncoderSettings& settings);
+  VideoEncoder(const std::filesystem::path& stagedOutput, const VideoEncoderSettings& settings,
+               VideoEncoderDevice* checkpointDevice = nullptr);
   ~VideoEncoder();
   VideoEncoder(const VideoEncoder&) = delete;
   VideoEncoder& operator=(const VideoEncoder&) = delete;
