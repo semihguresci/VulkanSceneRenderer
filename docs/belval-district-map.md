@@ -45,10 +45,13 @@ review. [ACT 2023 buildings](https://data.public.lu/en/datasets/base-de-donnees-
 
 The district folder contains `campus-and-district/screenshots/02-belval-campus-in-context.png`
 and `campus-and-district/screenshots/05-belval-campus-and-district-path-traced.png`.
-To open the workspace with Path tracing, start the renderer with the following
-flags, then open the workspace from **IFC Sources**. The RTX 2080 SUPER capture
-used a 512 MiB ray surface budget. The default 128 MiB budget produced a magenta
-diagnostic for this workspace. [Path tracing controls](reference-path-tracing.md)
+Open the workspace from **IFC Sources** and select **Path tracing** in **Scene
+Controls**. If the viewport reports that the surface metadata exceeds its
+budget, enter `512` in **Ray surface budget (MiB)** and press Enter. The RTX
+2080 SUPER used 512 MiB for this district. Path tracing retries the open
+workspace from the current camera. [Path tracing controls](reference-path-tracing.md)
+
+For scripted captures, set the same budget at launch.
 
 ```powershell
 .\out\build\windows-release\VulkanSceneRenderer.exe `
@@ -97,7 +100,8 @@ The replay moves copies of both the entrance and district workspaces before
 opening them. It compares elevations and validity with the source GeoTIFFs,
 checks the same entrance profile in both workspaces, and writes viewport captures
 and `district-replay.json`. Omit `--path-trace` to use Deferred Raster for the
-district views.
+district views. Add `--recover-surface-budget` with `--path-trace` to exercise
+the live editor change from 128 to 512 MiB and check both viewport images.
 
 The `photomesh` folder contains the fetch and conversion scripts and a
 `PROVENANCE.md` with dependencies and commands. The converter reads the

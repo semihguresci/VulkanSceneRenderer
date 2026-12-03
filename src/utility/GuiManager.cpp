@@ -11300,6 +11300,18 @@ void GuiManager::drawSceneControls(
 
   if (container::renderer::isReferenceRayTechnique(activeRenderEngine_)) {
     if (!referencePathStatus_.empty()) ImGui::TextWrapped("%s", referencePathStatus_.c_str());
+    constexpr uint64_t bytesPerMiB = 1024ull * 1024;
+    ImS64 raySurfaceBudgetMiB = static_cast<ImS64>(ddgiSettings_.surfaceBudgetBytes / bytesPerMiB);
+    if (ImGui::InputScalar("Ray surface budget (MiB)", ImGuiDataType_S64, &raySurfaceBudgetMiB,
+                           nullptr, nullptr, nullptr,
+                           ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll) &&
+        raySurfaceBudgetMiB > 0 &&
+        static_cast<uint64_t>(raySurfaceBudgetMiB) <= std::numeric_limits<uint64_t>::max() / bytesPerMiB) {
+      auto candidate = ddgiSettings_;
+      candidate.surfaceBudgetBytes = static_cast<uint64_t>(raySurfaceBudgetMiB) * bytesPerMiB;
+      trySetDdgiSettings(candidate);
+    }
+    ShowItemTooltip("Press Enter to apply a positive budget. Ray rendering and DDGI share this memory limit.");
     drawReferenceDisplaySelector("Reference display");
     if (activeRenderEngine_ == renderer::RenderTechniqueId::PathTracing) {
       int mode = static_cast<int>(referenceRestirMode_);

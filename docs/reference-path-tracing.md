@@ -16,6 +16,12 @@ be enabled. This compute implementation requires neither a ray-tracing pipeline
 nor floating-point image atomics. Unavailable ray queries select deferred raster;
 resource-allocation failure also selects the complete deferred graph with a reason.
 
+When a large scene exceeds the ray-surface metadata budget, edit **Ray surface
+budget (MiB)** in **Scene Controls** and press Enter. Both reference engines
+retry from the current view using this same limit. The setting is shared with
+DDGI and corresponds to `--ddgi-surface-memory-mb` for scripted runs. The
+physical device limits still apply. [Belval district example](belval-district-map.md)
+
 For deterministic captures, use `--render-technique path-tracing --path-spp 4
 --path-samples 512 --path-bounces 8 --path-seed 1`. Samples per frame are bounded
 to 1–64, the sample limit to 1–16,777,216, and bounce levels to 1–32. The defaults
