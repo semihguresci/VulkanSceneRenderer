@@ -10,8 +10,6 @@
 
 #include "Container/renderer/core/RendererMcpServer.h"
 #include "Container/app/RendererLightingSettings.h"
-#include "Container/renderer/core/RenderGraph.h"
-#include "Container/renderer/core/RendererTelemetry.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/RendererMcpLogs.h"
 
@@ -34,7 +32,7 @@ namespace container::renderer {
 namespace {
 
 using Json = nlohmann::json;
-using Clock = RendererMcpMeasurement::Clock;
+using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr size_t maxHeaders = 8u * 1024u;
 constexpr size_t maxBody = 64u * 1024u;
@@ -462,7 +460,6 @@ struct RendererMcpServer::State {
   void serve(std::stop_token stop);
   void handle(NativeSocket client, const HttpRequest& request, std::stop_token stop);
   Json queue(NativeSocket client, std::string toolName, Json arguments, std::stop_token stop);
-  Json run(std::string_view name, const Json& arguments, const OwnerHandler& handler);
 
   std::string token;
   std::filesystem::path root;
@@ -474,14 +471,6 @@ struct RendererMcpServer::State {
   std::mutex commandMutex;
   std::shared_ptr<PendingCommand> pending;
 
-  // Only the renderer owner thread reads and writes the following state.
-  std::vector<RendererPassGpuTiming> timers;
-  std::string timingSource{"none"};
-  uint64_t latestSerial{};
-  uint32_t sessionId{};
-  std::string sessionTimer;
-  std::string sessionSource;
-  std::optional<RendererMcpMeasurement> measurement;
   bool capturesLogs{false};
   std::jthread worker;
 };
@@ -631,47 +620,6 @@ Json RendererMcpServer::State::queue(NativeSocket client, std::string toolName, 
   return toolError("Renderer accepted the command, but its response timed out");
 }
 
-Json RendererMcpServer::State::run(std::string_view name, const Json& arguments,
-                                  const OwnerHandler& handler) {
-  const auto now = Clock::now();
-  const bool measuring = measurement && measurement->status(now) == RendererMcpMeasurement::Status::Running;
-  if (name == "renderer_list_gpu_timers") {
-    Json active = Json::array();
-    for (const auto& timer : timers) active.push_back(renderPassName(timer.id));
-    return {{"timers", std::move(active)}, {"source", timingSource}, {"recordingSerial", latestSerial}};
-  }
-  if (name == "renderer_start_gpu_measurement") {
-    if (measuring) throw std::invalid_argument("A GPU measurement is already running");
-    const auto timer = arguments.at("timer").get<std::string>();
-    if (std::ranges::none_of(timers, [&](const auto& entry) { return renderPassName(entry.id) == timer; }))
-      throw std::invalid_argument("GPU timer is unavailable in the last retired frame: " + timer);
-    if (sessionId == UINT32_MAX) throw std::runtime_error("GPU measurement IDs exhausted");
-    measurement.emplace(latestSerial, arguments.value("warmupFrames", 8u),
-                        arguments.value("samples", 30u),
-                        now + std::chrono::milliseconds(arguments.value("timeoutMs", 10000u)));
-    sessionTimer = timer;
-    sessionSource = timingSource;
-    return {{"id", ++sessionId}, {"timer", sessionTimer}, {"source", sessionSource}, {"status", "running"}};
-  }
-  if (name == "renderer_poll_gpu_measurement" || name == "renderer_cancel_gpu_measurement") {
-    if (!measurement || arguments.at("id").get<uint32_t>() != sessionId)
-      throw std::invalid_argument("Unknown GPU measurement ID");
-    if (name == "renderer_cancel_gpu_measurement") measurement->cancel(now);
-    auto report = measurement->report(now);
-    report["id"] = sessionId;
-    report["timer"] = sessionTimer;
-    report["source"] = sessionSource;
-    if (report.at("status") == "timedOut")
-      report["reason"] = "The requested number of distinct GPU samples did not retire by the deadline";
-    return report;
-  }
-  if (measuring && name != "renderer_get_status" && name != "renderer_get_settings")
-    throw std::invalid_argument("Finish or cancel the active GPU measurement before mutating the renderer");
-  auto result = handler(name, arguments);
-  if (name == "renderer_get_settings") result["fileToolsAvailable"] = !root.empty();
-  return result;
-}
-
 std::unique_ptr<RendererMcpServer> RendererMcpServer::startFromEnvironment() {
   const char* value = std::getenv("CONTAINER_MCP_PORT");
   if (!value || !*value) return {};
@@ -716,7 +664,10 @@ void RendererMcpServer::pump(const OwnerHandler& handler) {
   }
   Json result;
   try {
-    result = toolResult(state_->run(command->toolName, command->arguments, handler));
+    auto payload = handler(command->toolName, command->arguments);
+    if (command->toolName == "renderer_get_settings")
+      payload["fileToolsAvailable"] = !state_->root.empty();
+    result = toolResult(std::move(payload));
   } catch (const std::exception& error) {
     result = toolError(error.what());
   }
@@ -725,31 +676,6 @@ void RendererMcpServer::pump(const OwnerHandler& handler) {
     command->response = std::move(result);
   }
   command->ready.notify_one();
-}
-
-void RendererMcpServer::observeGpuTimings(uint64_t serial, std::string_view source,
-                                         std::span<const RendererPassGpuTiming> timings) {
-  auto& state = *state_;
-  if (!serial) {
-    state.timers.clear();
-    state.timingSource = source;
-    return;
-  }
-  if (serial <= state.latestSerial || timings.empty()) return;
-  state.latestSerial = serial;
-  state.timingSource = source;
-  state.timers.assign(timings.begin(), timings.end());
-  if (!state.measurement) return;
-
-  const auto now = Clock::now();
-  if (state.timingSource != state.sessionSource) {
-    state.measurement->cancel(now);
-    return;
-  }
-  const auto timer = std::ranges::find_if(timings,
-      [&](const auto& entry) { return renderPassName(entry.id) == state.sessionTimer; });
-  state.measurement->observe(serial, timer == timings.end() ? std::nullopt :
-      std::optional<double>{timer->milliseconds}, now);
 }
 
 } // namespace container::renderer

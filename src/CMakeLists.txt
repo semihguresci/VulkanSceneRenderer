@@ -210,6 +210,8 @@ add_library(VulkanSceneRenderer_renderer
     renderer/core/RendererTelemetry.cpp
     renderer/core/RenderGraph.cpp
     renderer/core/RenderPassGpuProfiler.cpp
+    renderer/core/RendererGpuMeasurementService.cpp
+    renderer/core/RendererMcpMeasurement.cpp
     renderer/core/RenderPassScopeRecorder.cpp
     renderer/core/RenderTechnique.cpp
     renderer/core/ScreenshotCaptureRecorder.cpp
@@ -479,7 +481,6 @@ endif()
 if(ENABLE_RENDERER_MCP)
     target_sources(VulkanSceneRenderer_renderer PRIVATE
         renderer/core/RendererMcpServer.cpp
-        renderer/core/RendererMcpMeasurement.cpp
     )
     target_compile_definitions(VulkanSceneRenderer_renderer PUBLIC CONTAINER_ENABLE_RENDERER_MCP=1)
     if(WIN32)

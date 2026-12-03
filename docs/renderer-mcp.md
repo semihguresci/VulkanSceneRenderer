@@ -74,9 +74,18 @@ no sample.
 
 Completed sessions report the count, mean, median, minimum, maximum and
 population standard deviation in milliseconds. These measure the selected
-Vulkan pass under the current scene and device workload. Keep the viewport
-settings stable during the measurement. A session can time out if the renderer
-stops submitting frames or its timer becomes unavailable.
+Vulkan pass under the scene and device workload recorded in the receipt.
+The timer list and session receipts include a context with the technique,
+primary and auxiliary model paths, render width and height, MSAA, geometry
+revisions and a context epoch. Samples carry their epoch from submission to
+retirement. A context or timing source change cancels a running session and
+keeps its original context in the receipt. A session can time out if the
+renderer stops submitting frames or its timer becomes unavailable. Reports
+include duration statistics only on completion.
+
+The editor's [Live GPU timing panel](a2ui-editor-surfaces.md#measure-a-render-pass)
+calls the same service directly. The renderer accepts one measurement at a
+time across the editor and MCP.
 
 The network worker validates messages and gives each command a two-second
 response deadline. The render thread accepts commands at its frame-retirement

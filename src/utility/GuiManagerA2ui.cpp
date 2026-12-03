@@ -1,5 +1,6 @@
 #include "Container/utility/GuiManager.h"
 
+#include "Container/utility/A2uiGpuTiming.h"
 #include "Container/utility/A2uiPanel.h"
 #include "Container/utility/Platform.h"
 
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -23,6 +25,9 @@ constexpr std::size_t kReplayMessageBytes = 32 * 1024;
 constexpr std::size_t kReplayMessageCount = 256;
 constexpr int kReplayJsonDepth = 32;
 constexpr double kReplayIntervalSeconds = 0.8;
+constexpr double kGpuTimerListIntervalSeconds = 0.5;
+constexpr double kGpuMeasurementPollIntervalSeconds = 0.15;
+using GpuTimingTool = std::function<nlohmann::json(std::string_view, const nlohmann::json&)>;
 
 std::vector<std::string> readA2uiReplay(const std::filesystem::path& path) {
   if (!std::filesystem::is_regular_file(path))
@@ -63,12 +68,58 @@ nlohmann::json parseA2uiReplayMessage(const std::string& line) {
 
 struct GuiManager::A2uiReplayPanelState {
   a2ui::SurfaceStore surfaces;
+  a2ui::GpuTimingSurface liveTiming;
   std::vector<std::string> messages;
   std::string path, fileError;
   std::size_t cursor{};
   uint64_t generation{};
-  double nextMessageAt{};
-  bool active{}, playing{};
+  double nextMessageAt{}, nextTimerListAt{}, nextTimingPollAt{};
+  bool active{}, playing{}, selectReplayTab{};
+
+  void updateTimerList(const GpuTimingTool& tool, double now) {
+    if (liveTiming.running() || now < nextTimerListAt) return;
+    nextTimerListAt = now + kGpuTimerListIntervalSeconds;
+    try {
+      if (tool) liveTiming.setTimers(tool("renderer_list_gpu_timers", nlohmann::json::object()));
+      else liveTiming.setUnavailable("GPU timing is unavailable in this renderer.");
+    } catch (const std::exception& error) {
+      liveTiming.setUnavailable(error.what());
+    }
+  }
+
+  void timingAction(const GpuTimingTool& tool, std::string_view route, const nlohmann::json& args) {
+    try {
+      if (tool) liveTiming.setMeasurement(tool(route, args));
+      else liveTiming.setUnavailable("GPU timing is unavailable in this renderer.");
+    } catch (const std::exception& error) {
+      liveTiming.setUnavailable(error.what());
+    }
+  }
+
+  void pollTiming(const GpuTimingTool& tool, double now) {
+    if (!liveTiming.running() || now < nextTimingPollAt) return;
+    nextTimingPollAt = now + kGpuMeasurementPollIntervalSeconds;
+    timingAction(tool, "renderer_poll_gpu_measurement", {{"id", *liveTiming.measurementId()}});
+  }
+
+  void drawLiveTiming(const GpuTimingTool& tool, double now) {
+    updateTimerList(tool, now);
+    std::function<void(a2ui::Action)> activate;
+    if (tool) {
+      activate = [&](a2ui::Action action) {
+        if (action != a2ui::Action::RefreshGpuTimings || liveTiming.running()) return;
+        const auto timer = liveTiming.selectedTimer();
+        if (timer.empty()) return;
+        timingAction(tool, "renderer_start_gpu_measurement", {{"timer", timer}});
+        nextTimingPollAt = now + kGpuMeasurementPollIntervalSeconds;
+      };
+    }
+    a2ui::drawSurfaces(liveTiming.surfaces(), liveTiming.generation(), activate, "GPU pass timing");
+    liveTiming.syncSelection();
+    if (liveTiming.running() && ImGui::Button("Cancel measurement")) {
+      timingAction(tool, "renderer_cancel_gpu_measurement", {{"id", *liveTiming.measurementId()}});
+    }
+  }
 
   void restart() {
     generation = surfaces.beginSession();
@@ -120,11 +171,14 @@ void GuiManager::openA2uiReplay(const std::filesystem::path& file) {
   if (!a2uiReplayPanel_) a2uiReplayPanel_ = std::make_shared<A2uiReplayPanelState>();
   a2uiReplayPanel_->path = util::pathToUtf8(file);
   a2uiReplayPanel_->load(file);
+  a2uiReplayPanel_->selectReplayTab = true;
   assistantSurfacesVisible_ = true;
   assistantSurfacesFocus_ = true;
 }
 
 void GuiManager::drawAssistantSurfacesPanel() {
+  const double now = ImGui::GetTime();
+  if (a2uiReplayPanel_) a2uiReplayPanel_->pollTiming(gpuTimingTool_, now);
   if (!assistantSurfacesVisible_) return;
   if (!a2uiReplayPanel_) a2uiReplayPanel_ = std::make_shared<A2uiReplayPanelState>();
   auto& state = *a2uiReplayPanel_;
@@ -137,8 +191,7 @@ void GuiManager::drawAssistantSurfacesPanel() {
   ImGui::SetNextWindowSize({std::min(425.0f * dpi, work.x), std::min(470.0f * dpi, work.y)},
                           ImGuiCond_FirstUseEver);
   if (assistantSurfacesFocus_) ImGui::SetNextWindowFocus();
-  if (ImGui::Begin(kAssistantSurfacesWindow, &assistantSurfacesVisible_)) {
-    assistantSurfacesFocus_ = false;
+  const auto drawReplay = [&] {
     ImGui::TextUnformatted("Replay file");
     ImGui::SetNextItemWidth(-FLT_MIN);
     const bool submitted = ImGui::InputTextWithHint("##A2uiReplayPath", "Local A2UI JSONL file", &state.path,
@@ -180,6 +233,22 @@ void GuiManager::drawAssistantSurfacesPanel() {
         state.surfaces.setGpuPassSumMs(measured);
       }
     });
+  };
+  if (ImGui::Begin(kAssistantSurfacesWindow, &assistantSurfacesVisible_)) {
+    assistantSurfacesFocus_ = false;
+    if (ImGui::BeginTabBar("##AssistantSurfaceModes")) {
+      if (ImGui::BeginTabItem("Live GPU timing")) {
+        state.drawLiveTiming(gpuTimingTool_, now);
+        ImGui::EndTabItem();
+      }
+      const auto replayTabFlags = state.selectReplayTab ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+      if (ImGui::BeginTabItem("Offline replay", nullptr, replayTabFlags)) {
+        state.selectReplayTab = false;
+        drawReplay();
+        ImGui::EndTabItem();
+      }
+      ImGui::EndTabBar();
+    }
   }
   ImGui::End();
 }

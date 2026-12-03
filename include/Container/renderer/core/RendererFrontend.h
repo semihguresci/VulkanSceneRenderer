@@ -188,6 +188,7 @@ struct ImportedSceneLightEdits;
 class OitManager;
 class PipelineRegistry;
 class RenderPassGpuProfiler;
+class RendererGpuMeasurementService;
 class RendererMcpServer;
 struct ComfyUiFrontendState;
 class RenderTechnique;
@@ -539,6 +540,7 @@ private:
     std::unique_ptr<RenderTechniqueRegistry> techniqueRegistry;
     RenderTechnique *activeTechnique{nullptr};
     std::unique_ptr<RenderPassGpuProfiler> renderPassGpuProfiler;
+    std::unique_ptr<RendererGpuMeasurementService> gpuMeasurement;
 #ifdef CONTAINER_ENABLE_RENDERER_MCP
     std::unique_ptr<RendererMcpServer> mcpServer;
 #endif
@@ -1607,6 +1609,7 @@ private:
   [[nodiscard]] DisplayGrade effectiveDisplayGrade() const;
   [[nodiscard]] const container::geometry::Model* renderSetupExportGraph(container::scene::SceneGraph&) const;
   void processEnvironmentLoad(bool wait = false);
+  uint64_t syncGpuMeasurementContext();
 #ifdef CONTAINER_ENABLE_RENDERER_MCP
   void processMcpRequests();
 #endif

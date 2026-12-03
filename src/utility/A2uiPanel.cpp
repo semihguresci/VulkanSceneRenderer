@@ -141,7 +141,7 @@ void drawComponent(const SurfaceStore& store, const Surface& surface, const Comp
     case ComponentType::Value: {
       const auto* value = store.resolve(surface, component.value);
       auto display = value && value->is_number_float() && component.unit == "ms"
-                         ? std::format("{:.2f}", value->get<double>())
+                         ? std::format("{:.4g}", value->get<double>())
                          : valueText(value);
       if (value && component.unit && !component.unit->empty()) display += " " + *component.unit;
       ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
@@ -167,7 +167,8 @@ void drawComponent(const SurfaceStore& store, const Surface& surface, const Comp
 
 } // namespace
 
-void drawSurfaces(SurfaceStore& store, uint64_t generation, const std::function<void(Action)>& onAction) {
+void drawSurfaces(SurfaceStore& store, uint64_t generation, const std::function<void(Action)>& onAction,
+                  const char* singleSurfaceTitle) {
   if (generation != store.generation()) return;
   std::optional<Interaction> input;
   const auto generationId = std::to_string(generation);
@@ -177,7 +178,7 @@ void drawSurfaces(SurfaceStore& store, uint64_t generation, const std::function<
     // A deleted and recreated surface must not inherit its old active widget.
     const auto surfaceGenerationId = std::to_string(surface.generation);
     ImGui::PushID(surfaceGenerationId.c_str());
-    ImGui::SeparatorText(id.c_str());
+    ImGui::SeparatorText(singleSurfaceTitle && store.surfaces().size() == 1 ? singleSurfaceTitle : id.c_str());
     if (const auto root = surface.components.find("root"); root != surface.components.end()) {
       drawComponent(store, surface, root->second, std::max(1.0f, ImGui::GetContentRegionAvail().x),
                     static_cast<bool>(onAction), input);

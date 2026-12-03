@@ -74,6 +74,7 @@
 #include "Container/renderer/core/FrameRecorder.h"
 #include "Container/renderer/core/RenderExtraction.h"
 #include "Container/renderer/core/RenderPassGpuProfiler.h"
+#include "Container/renderer/core/RendererGpuMeasurementService.h"
 #ifdef CONTAINER_ENABLE_RENDERER_MCP
 #include "Container/renderer/core/RendererMcpServer.h"
 #endif
@@ -1810,6 +1811,7 @@ RendererFrontend::~RendererFrontend() { shutdown(); }
 
 void RendererFrontend::initialize() {
   assetStartupBegin_ = TelemetryClock::now();
+  subs_.gpuMeasurement = std::make_unique<RendererGpuMeasurementService>();
   // Start capture object tracks active. kInvalidNode later suspends them after
   // an explicit unload until a capture model-load event reactivates them.
   captureObjectNode_ = 0;
@@ -2069,6 +2071,10 @@ void RendererFrontend::initialize() {
 
   if (svc_.config.enableGui) {
     subs_.guiManager = std::make_unique<container::ui::GuiManager>();
+    subs_.guiManager->setGpuTimingToolHandler([this](std::string_view tool, const nlohmann::json& args) {
+      syncGpuMeasurementContext();
+      return subs_.gpuMeasurement->call(tool, args);
+    });
     subs_.guiManager->setAssetStreamingOverlay(svc_.config.assetStreamingOverlay);
     subs_.guiManager->setGpuHardwareMonitor(subs_.gpuHardwareMonitor.get());
     subs_.guiManager->setLinkedNodeAuthoringQueries(
@@ -2424,11 +2430,30 @@ void RendererFrontend::processEnvironmentLoad(bool wait) {
   }
 }
 
+uint64_t RendererFrontend::syncGpuMeasurementContext() {
+  const auto extent = sceneRenderExtent();
+  const auto technique = subs_.activeTechnique ? subs_.activeTechnique->id() : RenderTechniqueId::DeferredRaster;
+  return subs_.gpuMeasurement->setContext({
+      .technique = std::string(renderTechniqueName(technique)),
+      .model = activePrimaryModelPath_,
+      .auxiliaryModel = activeAuxiliaryModelPath_,
+      .width = extent.width,
+      .height = extent.height,
+      .msaa = sampleCountToSamples(msaaSampleCount_),
+      .geometryRevision = subs_.sceneManager ? subs_.sceneManager->geometryRevision() : 0,
+      .auxiliaryGeometryRevision = subs_.bimManager ? subs_.bimManager->geometryRevision() : 0,
+  });
+}
+
 #ifdef CONTAINER_ENABLE_RENDERER_MCP
 void RendererFrontend::processMcpRequests() {
   if (!subs_.mcpServer) return;
   subs_.mcpServer->pump([this](std::string_view tool, const nlohmann::json& args) -> nlohmann::json {
     using Json = nlohmann::json;
+    if (RendererGpuMeasurementService::isTool(tool))
+      return subs_.gpuMeasurement->call(tool, args);
+    if (tool != "renderer_get_status" && tool != "renderer_get_settings" && subs_.gpuMeasurement->running())
+      throw std::invalid_argument("Finish or cancel the active GPU measurement before mutating the renderer");
     const auto lighting = [this] {
       const auto& current = subs_.lightingManager->lightingSettings();
       return Json{{"environmentIntensity", current.environmentIntensity},
@@ -2640,11 +2665,8 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
       const auto retiredFrames = profiler.collectRetired();
       for (const auto& retired : retiredFrames) {
         collectAssetRayBuildTiming(retired.frameIndex, retired.timings);
-#ifdef CONTAINER_ENABLE_RENDERER_MCP
-        if (subs_.mcpServer)
-          subs_.mcpServer->observeGpuTimings(retired.serial,
-              rendererGpuTimingSourceName(timingSource), retired.timings);
-#endif
+        subs_.gpuMeasurement->observe(retired.measurementContextEpoch, retired.serial,
+                                      rendererGpuTimingSourceName(timingSource), retired.timings);
         if (publishLiveTimings)
           applyReferenceTiming(retired);
         if (telemetry) {
@@ -2677,6 +2699,9 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   };
   if (telemetry)
     telemetry->setCpuPhase(RendererTelemetryPhase::WaitForFrame, elapsedMilliseconds(phaseStart));
+  const auto currentMeasurementContext = syncGpuMeasurementContext();
+  if (!subs_.renderPassGpuProfiler || !subs_.renderPassGpuProfiler->isReady())
+    subs_.gpuMeasurement->observe(currentMeasurementContext, 0, "none", {});
   collectGpuTimings(true);
 
 #ifdef CONTAINER_ENABLE_RENDERER_MCP
@@ -3133,6 +3158,7 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
   vkResetCommandBuffer(svc_.commandBufferManager.buffer(imageIndex), 0);
   if (subs_.exposureManager)
     subs_.exposureManager->beginFrame();
+  const auto measurementContextEpoch = syncGpuMeasurementContext();
   try {
     recordCommandBuffer(svc_.commandBufferManager.buffer(imageIndex), imageIndex,
                         &frameRecordParams);
@@ -3231,7 +3257,8 @@ bool RendererFrontend::drawFrame(bool &framebufferResized) {
     }
   }
   if (subs_.renderPassGpuProfiler)
-    subs_.renderPassGpuProfiler->onSubmitted(submittedFrameFence, frame_.submittedFrameCount, referenceBatch);
+    subs_.renderPassGpuProfiler->onSubmitted(submittedFrameFence, frame_.submittedFrameCount,
+                                          referenceBatch, measurementContextEpoch);
   if (telemetry && subs_.renderPassGpuProfiler && subs_.renderPassGpuProfiler->isReady())
     telemetry->setGraphicsFramesInFlight(subs_.renderPassGpuProfiler->pendingFrames());
   if (subs_.ddgiManager)

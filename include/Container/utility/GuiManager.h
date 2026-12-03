@@ -30,6 +30,7 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#include <nlohmann/json_fwd.hpp>
 
 #include "Container/common/CommonMath.h"
 #include "Container/common/CommonVulkan.h"
@@ -1759,6 +1760,8 @@ public:
   }
   void drawDatasetCapturePanels();
   void openA2uiReplay(const std::filesystem::path& path);
+  using GpuTimingTool = std::function<nlohmann::json(std::string_view, const nlohmann::json&)>;
+  void setGpuTimingToolHandler(GpuTimingTool handler) { gpuTimingTool_ = std::move(handler); }
   void drawAssistantSurfacesPanel();
   void setBimEquipmentVisible(bool visible) { bimEquipmentVisible_ = visible; bimEquipmentFocus_ = visible; }
   [[nodiscard]] bool bimEquipmentVisible() const { return bimEquipmentVisible_; }
@@ -3074,6 +3077,7 @@ private:
   std::shared_ptr<DatasetCapturePanelState> datasetCapturePanel_;
   struct A2uiReplayPanelState;
   std::shared_ptr<A2uiReplayPanelState> a2uiReplayPanel_;
+  GpuTimingTool gpuTimingTool_;
   bool assistantSurfacesVisible_{}, assistantSurfacesFocus_{};
   bool bimEquipmentVisible_{}, bimEquipmentFocus_{};
   BimEquipmentState bimEquipmentState_;

@@ -185,6 +185,24 @@ def verify_rendered_lighting(remote, scripted):
                                                           "scriptedOn": scripted["on"]}.items()}}
 
 
+def measurement_context(receipt, model):
+    context = receipt["context"]
+    assert set(context) == {"technique", "model", "auxiliaryModel", "width", "height",
+                            "msaa", "geometryRevision", "auxiliaryGeometryRevision", "epoch"}, receipt
+    assert Path(context["model"]).name == model and not context["auxiliaryModel"], context
+    assert context["technique"] == "deferred-raster", context
+    assert (context["width"], context["height"], context["msaa"]) == (WIDTH, HEIGHT, 1), context
+    assert type(context["geometryRevision"]) is int and context["geometryRevision"] >= 0, context
+    assert type(context["auxiliaryGeometryRevision"]) is int and context["auxiliaryGeometryRevision"] >= 0, context
+    assert type(context["epoch"]) is int and context["epoch"] > 0, context
+    return context
+
+
+def assert_incomplete_measurement(receipt, status, context):
+    assert receipt["status"] == status and receipt["context"] == context, receipt
+    assert not {"milliseconds", "firstRecordingSerial", "lastRecordingSerial"} & receipt.keys(), receipt
+
+
 def exercise(client, root, *, shader_reload, environment=None):
     evidence = {}
     initialize(client)
@@ -277,6 +295,8 @@ def exercise(client, root, *, shader_reload, environment=None):
         result = client.call("renderer_list_gpu_timers")
         return result if result["timers"] else None
     timers = wait_for(timers_ready)
+    original_context = measurement_context(timers, "fixture.gltf")
+    assert timers["source"] != "none" and timers["recordingSerial"] > 0, timers
     timer = "Lighting" if "Lighting" in timers["timers"] else timers["timers"][0]
     client.call("renderer_start_gpu_measurement", {"timer": "missing"}, error=True)
 
@@ -286,19 +306,24 @@ def exercise(client, root, *, shader_reload, environment=None):
             return report if report["status"] != "running" else None
         return wait_for(status)
 
-    def measure():
+    def measure(timer_name, context):
         session = client.call("renderer_start_gpu_measurement",
-                              {"timer": timer, "warmupFrames": 2, "samples": 6, "timeoutMs": 20000})
+                              {"timer": timer_name, "warmupFrames": 2, "samples": 6, "timeoutMs": 20000})
+        assert_incomplete_measurement(session, "running", context)
         measurement = terminal(session)
-        assert measurement["status"] == "complete" and measurement["samples"] == 6, measurement
+        assert measurement["status"] == "complete" and measurement["context"] == context, measurement
+        assert measurement["id"] == session["id"] and measurement["timer"] == timer_name, measurement
+        assert measurement["source"] == session["source"] and measurement["source"] != "none", measurement
+        assert measurement["samples"] == measurement["requestedSamples"] == 6, measurement
         assert measurement["lastRecordingSerial"] - measurement["firstRecordingSerial"] >= 5, measurement
         stats = measurement["milliseconds"]
+        assert set(stats) == {"min", "max", "mean", "median", "stddev"}, measurement
         assert all(math.isfinite(value) for value in stats.values()), stats
         assert 0 <= stats["min"] <= stats["median"] <= stats["max"] and stats["stddev"] >= 0, stats
         assert stats["min"] - 1e-9 <= stats["mean"] <= stats["max"] + 1e-9, stats
         return measurement
 
-    measurement, repeated = measure(), measure()
+    measurement, repeated = measure(timer, original_context), measure(timer, original_context)
     assert repeated["timer"] == measurement["timer"] and repeated["source"] == measurement["source"], repeated
     assert repeated["firstRecordingSerial"] > measurement["lastRecordingSerial"], (measurement, repeated)
     evidence["repeatedMeasurement"] = repeated
@@ -306,13 +331,40 @@ def exercise(client, root, *, shader_reload, environment=None):
     timeout = client.call("renderer_start_gpu_measurement",
                           {"timer": timer, "warmupFrames": 240, "samples": 240, "timeoutMs": 100})
     timed_out = terminal(timeout)
-    assert timed_out["status"] == "timedOut" and timed_out["samples"] < 240 and timed_out["reason"], timed_out
+    assert_incomplete_measurement(timed_out, "timedOut", original_context)
+    assert timed_out["samples"] < 240 and timed_out["reason"], timed_out
     evidence["timedOutMeasurement"] = timed_out
 
-    session = client.call("renderer_start_gpu_measurement",
-                          {"timer": timer, "warmupFrames": 240, "samples": 240})
-    cancelled = client.call("renderer_cancel_gpu_measurement", {"id": session["id"]})
-    assert cancelled["status"] == "cancelled", cancelled
+    in_flight = client.call("renderer_start_gpu_measurement",
+                            {"timer": timer, "warmupFrames": 240, "samples": 240, "timeoutMs": 20000})
+    assert_incomplete_measurement(in_flight, "running", original_context)
+    rejected_load = client.call("renderer_load_model", {"path": "startup.gltf"}, error=True)
+    assert "measurement" in rejected_load["message"].lower(), rejected_load
+    still_running = client.call("renderer_poll_gpu_measurement", {"id": in_flight["id"]})
+    assert_incomplete_measurement(still_running, "running", original_context)
+    assert client.call("renderer_get_status")["activeModel"].endswith("fixture.gltf")
+    cancelled_for_load = client.call("renderer_cancel_gpu_measurement", {"id": in_flight["id"]})
+    assert_incomplete_measurement(cancelled_for_load, "cancelled", original_context)
+    client.call("renderer_load_model", {"path": "startup.gltf"})
+
+    def replacement_loaded():
+        status = client.call("renderer_get_status")
+        return status if (not status["modelLoading"] and
+                          status["activeModel"].endswith("startup.gltf")) else None
+
+    wait_for(replacement_loaded)
+    old_receipt = terminal(in_flight)
+    assert old_receipt == cancelled_for_load, old_receipt
+    replacement_timers = wait_for(timers_ready)
+    replacement_context = measurement_context(replacement_timers, "startup.gltf")
+    assert replacement_context["epoch"] > original_context["epoch"], replacement_timers
+    assert replacement_context["geometryRevision"] > original_context["geometryRevision"], replacement_timers
+    assert timer in replacement_timers["timers"], replacement_timers
+    replacement_measurement = measure(timer, replacement_context)
+    assert replacement_measurement["firstRecordingSerial"] > replacement_timers["recordingSerial"], replacement_measurement
+    evidence["modelLoadRejectedDuringMeasurement"] = rejected_load["message"]
+    evidence["measurementBeforeModelLoad"] = old_receipt
+    evidence["replacementModelMeasurement"] = replacement_measurement
 
     capture = remote_capture(client, root, "mcp-output.png")
     client.call("renderer_capture", {"path": capture.name}, error=True)

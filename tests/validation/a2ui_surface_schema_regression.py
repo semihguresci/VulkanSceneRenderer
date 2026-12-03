@@ -201,7 +201,7 @@ def check_replay(messages, validator):
     check(prior_states[5]["timings"]["dataModel"]["local"]["gpuPassSumMs"] == 7.6,
           "The bound fixture timing must change")
     updated = prior_states[6]["timings"]
-    check(updated["components"]["fixtureValue"]["label"] == "Recorded sample (updated)" and
+    check(updated["components"]["fixtureValue"]["label"] == "Synthetic recorded sample (updated)" and
           updated["components"]["metric"] == original["components"]["metric"] and
           updated["dataModel"]["local"]["metric"] == "passes",
           "Incremental component update must preserve the selection and unrelated controls")

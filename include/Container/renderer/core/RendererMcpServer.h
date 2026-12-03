@@ -8,14 +8,11 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace container::renderer {
-
-struct RendererPassGpuTiming;
 
 // A measurement advances only on previously unseen retired recording serials.
 class RendererMcpMeasurement {
@@ -52,8 +49,6 @@ class RendererMcpServer {
 
   [[nodiscard]] uint16_t port() const;
   void pump(const OwnerHandler& handler);
-  void observeGpuTimings(uint64_t serial, std::string_view source,
-                        std::span<const RendererPassGpuTiming> timings);
 
  private:
   struct State;
