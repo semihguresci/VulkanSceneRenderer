@@ -9,6 +9,10 @@
 
 #include <nlohmann/json.hpp>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace {
 
 using namespace container::capture;
@@ -144,6 +148,8 @@ int invoke(const std::vector<std::string>& arguments) {
 
 #ifdef _WIN32
 int wmain(int argc, wchar_t** argv) {
+  // Renderer subprocesses inherit this mode, including failures before main.
+  SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
   std::vector<std::string> arguments;
   for (int i = 1; i < argc; ++i) arguments.push_back(container::util::pathToUtf8(argv[i]));
   return invoke(arguments);

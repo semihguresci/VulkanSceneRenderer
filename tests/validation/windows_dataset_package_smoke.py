@@ -218,14 +218,18 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
             f"Missing or incorrect packaged runtime capabilities in {report}")
     renderer = document["renderer"]
     device, backends = document["device"], document["backends"]
-    if renderer_status == "unsupported-device":
+    failure_stage = {"unsupported-device": "vulkan-device", "unsupported-loader": "vulkan-loader",
+                     "startup-failed": "renderer-startup"}.get(renderer_status)
+    if failure_stage:
         require(device is None and not backends["vulkanOffscreen"]["enabled"] and not backends["deferredRaster"]["supported"]
-                and renderer["error"]["stage"] == "vulkan-device" and renderer["error"]["message"] and renderer["error"]["action"],
-                f"Missing actionable Vulkan device failure in {report}")
+                and renderer["error"]["stage"] == failure_stage and renderer["error"]["message"] and renderer["error"]["action"],
+                f"Missing actionable {failure_stage} failure in {report}")
     else:
         require(device["name"] and device["driverName"] and type(device["driverVersion"]) is int
                 and backends["vulkanOffscreen"]["enabled"] and backends["vulkanOffscreen"]["transferSource"]
                 and backends["deferredRaster"]["supported"], f"Missing native Vulkan capabilities in {report}")
+    if renderer_status == "startup-failed":
+        require(renderer.get("build") is None, f"Diagnostics reported a native build without a renderer startup: {report}")
     manifest_path = cli.parent / "build-info.json"
     shader_scope = "core-sensor-shaders"
     if manifest_path.is_file():
@@ -235,8 +239,9 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
         expected_package = {key: manifest[key] for key in ("version", "source_commit", "configuration", "platform", "vulkan_api")}
         require(document["captureApp"]["package"] == document["renderer"]["package"] == expected_package,
                 f"Diagnostics did not use the installed package manifest: {report}")
-        require(document["renderer"]["build"]["revision"] == manifest["source_commit"],
-                f"Packaged renderer build revision differs from build-info.json: {report}")
+        if renderer_status != "startup-failed":
+            require(renderer["build"]["revision"] == manifest["source_commit"],
+                    f"Packaged renderer build revision differs from build-info.json: {report}")
     require(document["output"]["status"] == output_status and (output_status != "unwritable" or document["output"]["action"]),
             f"Missing requested output capability in {report}")
     if renderer_status == "ready" and check_shader_inventory:
@@ -255,13 +260,64 @@ def with_icd(run, manifest):
     return replace(run, env=env)
 
 
-def failed_runtime_checks(run, runtime, recipe, unsupported_icd):
+def copy_diagnostic_binaries(runtime, destination):
+    for path in (runtime / "ContainerCapture.exe", runtime / "VulkanSceneRenderer.exe", *runtime.glob("*.dll")):
+        shutil.copyfile(path, destination / path.name)
+    manifest = runtime / "build-info.json"
+    if manifest.is_file():
+        shutil.copyfile(manifest, destination / manifest.name)
+
+
+def loader_failure_checks(run, runtime, recipe, old_loader):
+    cases = [("invalidVulkanLoader", "invalid-vulkan-loader", "vulkan-1.dll", (0xC000012F, 0xC000007B))]
+    if (runtime / "glfw3.dll").is_file():
+        cases.append(("missingRendererDll", "missing-renderer-dll", "glfw3.dll", (0xC0000135,)))
+    if old_loader is not None:
+        cases.append(("oldVulkanLoader", "old-vulkan-loader", "vulkan-1.dll", ()))
+
+    failures = {}
+    for key, name, dll, startup_codes in cases:
+        detached = run.directory / (name + " runtime")
+        detached.mkdir()
+        copy_diagnostic_binaries(runtime, detached)
+        shutil.copytree(runtime / "spv_shaders", detached / "spv_shaders")
+        dependency = detached / dll
+        if key == "missingRendererDll":
+            dependency.unlink()
+        elif key == "invalidVulkanLoader":
+            dependency.write_bytes(b"Invalid DLL image for package diagnostics\n")
+        else:
+            shutil.copyfile(old_loader, dependency)
+
+        report = run.directory / (name + "-diagnostics.json")
+        start = time.monotonic()
+        observed = diagnose(run, detached / "ContainerCapture.exe", recipe, run.directory / (name + " batch"),
+                            report, expected=1, renderer_status="startup-failed" if startup_codes else "unsupported-loader")
+        elapsed = time.monotonic() - start
+        error = read_json(report)["renderer"]["error"]
+        if startup_codes:
+            status = error["exitStatus"]
+            require(type(status) is int and status in startup_codes,
+                    f"Unexpected Windows loader exit status in {report}: {status}")
+        else:
+            detected, required = error["detectedApiVersion"], error["requiredApiVersion"]
+            require(type(detected) is type(required) is int
+                    and 0 < detected < required == ((1 << 22) | (4 << 12)),
+                    f"Expected an older loader below Vulkan 1.4 in {report}: {detected}, {required}")
+        failures[key] = {**observed, "dependency": dll, "elapsedSeconds": elapsed, "error": error}
+        if not startup_codes:
+            failures[key]["loader"] = fingerprint(dependency)
+    return failures
+
+
+def failed_runtime_checks(run, runtime, recipe, unsupported_icd, old_loader):
     cli = runtime / "ContainerCapture.exe"
     no_icd = run.directory / "absent Vulkan driver.json"
     require(not no_icd.exists(), "Driver failure fixture must be a nonexistent ICD manifest")
     no_driver = diagnose(with_icd(run, no_icd), cli, recipe, run.directory / "no ICD batch",
                          run.directory / "no-icd-diagnostics.json", expected=1, renderer_status="unsupported-device")
     failures = {"noIcd": no_driver}
+    failures.update(loader_failure_checks(run, runtime, recipe, old_loader))
     if unsupported_icd is not None:
         report = run.directory / "incompatible-device-diagnostics.json"
         detected = diagnose(with_icd(run, unsupported_icd), cli, recipe, run.directory / "incompatible device batch",
@@ -276,11 +332,8 @@ def failed_runtime_checks(run, runtime, recipe, unsupported_icd):
     partial = run.directory / "runtime with one unrelated shader"
     shaders = partial / "spv_shaders"
     shaders.mkdir(parents=True)
-    for path in (cli, runtime / "VulkanSceneRenderer.exe", *runtime.glob("*.dll")):
-        shutil.copyfile(path, partial / path.name)
+    copy_diagnostic_binaries(runtime, partial)
     manifest_path = runtime / "build-info.json"
-    if manifest_path.is_file():
-        shutil.copyfile(manifest_path, partial / "build-info.json")
     unrelated = "bim_sun_hours.frag.spv"
     original = runtime / "spv_shaders" / unrelated
     detached = shaders / unrelated
@@ -320,7 +373,8 @@ def failed_runtime_checks(run, runtime, recipe, unsupported_icd):
     return failures
 
 
-def exercise(run, runtime, recipe, exporter, user_output, *, negative_case, unsupported_icd=None, legacy_install=False):
+def exercise(run, runtime, recipe, exporter, user_output, *, negative_case, unsupported_icd=None, old_loader=None,
+             legacy_install=False):
     cli, renderer = runtime / "ContainerCapture.exe", runtime / "VulkanSceneRenderer.exe"
     batch = user_output / "capture batch"
     plan = json.loads(run.run("plan", cli, "validate", recipe).stdout)
@@ -342,7 +396,7 @@ def exercise(run, runtime, recipe, exporter, user_output, *, negative_case, unsu
                 and "directory" in diagnostic["message"] and sentinel.read_bytes() == b"Unchanged user output\n",
                 f"Wrong unwritable output failure or changed user file: {diagnostic}")
         report["unwritableOutput"] = {**failed, "condition": "existing-regular-file-at-parent-path"}
-        report.update(failed_runtime_checks(run, runtime, recipe, unsupported_icd))
+        report.update(failed_runtime_checks(run, runtime, recipe, unsupported_icd, old_loader))
 
     events = run.run("capture", cli, "run", recipe, "--output", batch).stdout.splitlines()
     complete = json.loads(events[-1])
@@ -489,6 +543,7 @@ def main(argv=None):
     parser.add_argument("--installer-v1", type=Path, help="First smoke installer plus adjacent .exe.json descriptor")
     parser.add_argument("--installer-v2", type=Path, help="Newer installer with the same smoke AppId")
     parser.add_argument("--unsupported-icd", type=Path, help="Optional installed ICD for an adapter below the renderer's Vulkan requirements")
+    parser.add_argument("--old-vulkan-loader", type=Path, help="Optional Windows x64 Vulkan loader DLL below Vulkan 1.4")
     parser.add_argument("--timeout", type=int, default=180, help="Timeout in seconds for each subprocess")
     args = parser.parse_args(argv)
     if os.name != "nt":
@@ -500,6 +555,9 @@ def main(argv=None):
     unsupported_icd = args.unsupported_icd.resolve() if args.unsupported_icd else None
     if unsupported_icd is not None and not unsupported_icd.is_file():
         parser.error("--unsupported-icd must refer to an existing ICD manifest file")
+    old_loader = args.old_vulkan_loader.resolve() if args.old_vulkan_loader else None
+    if old_loader is not None and not old_loader.is_file():
+        parser.error("--old-vulkan-loader must refer to an existing Vulkan loader DLL")
     work = args.output.resolve()
     work.mkdir(parents=True, exist_ok=False)
     report = {"schema": "container.windows-dataset-package-smoke", "version": 1, "passed": False,
@@ -516,7 +574,8 @@ def main(argv=None):
         report["workingDirectory"] = str(run.cwd)
         userdata = work / "user output"
         userdata.mkdir()
-        report["dataset"] = exercise(run, runtime, recipe, exporter, userdata, negative_case=True, unsupported_icd=unsupported_icd)
+        report["dataset"] = exercise(run, runtime, recipe, exporter, userdata, negative_case=True,
+                                     unsupported_icd=unsupported_icd, old_loader=old_loader)
         if args.installer_v1:
             report["installer"] = installer_lifecycle(
                 work / "isolated installer lifecycle", args.timeout, args.installer_v1.resolve(strict=True),

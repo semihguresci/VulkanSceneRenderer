@@ -230,7 +230,9 @@ With `-InnoSetupCompiler`, it additionally writes the per-user offline
 installer, its `.sha256` checksum, and its `.exe.json` identity descriptor.
 The package includes `ContainerCapture.exe`, the project-owned dataset
 example, and the annotation exporter. On the target, provision the Vulkan
-GPU driver and Microsoft C++ x64 redistributable before going offline.
+1.4 GPU driver and Microsoft C++ x64 redistributable before going offline.
+Packages with `portable_vulkan_loader: false` also need an installed Vulkan
+1.4 loader.
 Python 3.10 or newer runs the exporter and test harness. The
 [Windows package quick start](windows-package-quick-start.md) covers
 prerequisites, installation, upgrades, uninstallation, and dataset capture.
@@ -326,9 +328,11 @@ capture source fingerprints and committed sample hashes, checks EXR and
 annotation read-back, and starts the packaged editor with
 `--review-dataset` and `--review-annotations` to reopen the sample
 and its export. `results.json` records the device, review checks, and
-diagnostic results for a missing Vulkan ICD and unwritable output.
+diagnostic results for Windows DLL startup, a missing Vulkan ICD, and unwritable output.
 To also test an installed ICD for an incompatible adapter, supply
-`--unsupported-icd PATH`.
+`--unsupported-icd PATH`. To verify the outdated-loader diagnostic, supply a
+Windows x64 Vulkan 1.3 loader with `--old-vulkan-loader PATH`. The harness
+uses the supplied DLL only in a scratch copy of the renderer.
 
 ```powershell
 python -B tests/validation/windows_dataset_package_smoke.py `

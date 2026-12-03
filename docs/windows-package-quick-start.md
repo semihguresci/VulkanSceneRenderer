@@ -6,9 +6,10 @@ The Windows package includes the renderer, `ContainerCapture.exe`, and a
 calibrated dataset example under `examples/dataset`. Use Windows 10 or 11 x64,
 a GPU driver that exposes Vulkan 1.4 and the required device features, and the
 [Microsoft Visual C++ v14 Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe).
-For an offline machine, bring the driver and redistributable installers with
-the package and install the prerequisites before starting. Python 3.10 or
-newer is needed for the optional COCO and YOLO export. Dataset capture and
+If `build-info.json` records `portable_vulkan_loader: false`, install a system
+Vulkan loader that supports Vulkan 1.4. For an offline machine, bring the
+required runtime installers with the package and install them before starting.
+Python 3.10 or newer is needed for the optional COCO and YOLO export. Dataset capture and
 review use the packaged executables. Optional video playback and export
 use the FFmpeg DLLs supplied with media-enabled packages. Visual Studio,
 vcpkg, Slang, and Inno Setup are build-machine tools. The optional
@@ -110,8 +111,13 @@ publication. The check leaves the requested batch path untouched.
 An exit code of `0` means the probe and requested checks passed. An exit
 code of `1` indicates a failed check or an invalid invocation. A written
 report identifies the failed check and gives a corrective action.
-The renderer status `unsupported-device` points to a Vulkan driver or
-device capability failure. `missing-shaders` and `invalid-shaders` list the
+`startup-failed` indicates a Windows DLL or executable startup failure. It
+includes the Windows exit status. Restore the complete Windows x64 package
+and check the installed runtimes. `unsupported-loader` reports the required
+and detected Vulkan loader versions when the version query succeeds. Use the
+loader supplied with the package or update the installed Vulkan runtime.
+`unsupported-device` points to a Vulkan driver or device capability failure.
+`missing-shaders` and `invalid-shaders` list the
 affected files in `shaderInventory`. Restore `spv_shaders` from the matching
 package. The output status `unwritable` identifies a problem with the
 requested dataset path or its parent.
