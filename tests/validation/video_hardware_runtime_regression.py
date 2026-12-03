@@ -83,6 +83,24 @@ def visible_frames(ffmpeg, path, count, tolerance=24):
     return ids, colors
 
 
+def make_chart_queue(directory, first_id, count, rate):
+    directory.mkdir()
+    size = (WIDTH * SCALE, HEIGHT * SCALE)
+    for index in range(count):
+        chart_id = first_id + index
+        make_numbered_chart(directory, chart_id)
+        compact = directory / f"chart-{chart_id:03d}.png"
+        with Image.open(compact) as image:
+            image.resize(size, Image.Resampling.NEAREST).save(directory / f"frame-{index:04d}.png")
+        compact.unlink()
+    queue = directory / "render-queue.json"
+    write_json(queue, {"version": 1, "timeBase": {"numerator": 1, "denominator": rate}, "frames": [
+        {"path": f"frame-{index:04d}.png", "tick": index, "frameIndex": index + 1, "includesUi": False}
+        for index in range(count)
+    ]})
+    return queue
+
+
 def make_tracks(args, work, *, include_unsupported=True):
     options = ["-nostdin", "-hide_banner", "-v", "error", "-y"]
     tracks = []
@@ -92,14 +110,7 @@ def make_tracks(args, work, *, include_unsupported=True):
     for number, rate in enumerate(RATE, start=1):
         first_id = (number - 1) * 160
         directory = charts / f"feed-{number}"
-        directory.mkdir()
-        for index in range(args.frames):
-            path = directory / f"frame-{index:04d}.png"
-            make_numbered_chart(directory, first_id + index)
-            compact = directory / f"chart-{first_id + index:03d}.png"
-            with Image.open(compact) as image:
-                image.resize((width, height), Image.Resampling.NEAREST).save(path)
-            compact.unlink()
+        queue = make_chart_queue(directory, first_id, args.frames, rate)
         clip = work / f"camera-{number}.mp4"
         reorder = number in (2, 4)
         command([args.x264, *options, "-framerate", str(rate), "-i", directory / "frame-%04d.png",
@@ -115,23 +126,26 @@ def make_tracks(args, work, *, include_unsupported=True):
                 f"Invalid timing, coded profile or dimensions in the source clip {clip.name}")
         ids, _ = visible_frames(args.ffmpeg, clip, args.frames)
         require(ids == list(range(first_id, first_id + args.frames)), f"Unexpected visible source counters in {clip.name}")
-        queue = directory / "render-queue.json"
-        write_json(queue, {"version": 1, "timeBase": {"numerator": 1, "denominator": rate}, "frames": [
-            {"path": f"frame-{index:04d}.png", "tick": index, "frameIndex": index + 1, "includesUi": False}
-            for index in range(args.frames)
-        ]})
         tracks.append(Track(number, clip.name, clip, queue, rate, first_id, args.frames, pts))
     if not include_unsupported:
         return tracks, None
-    file444 = work / "unsupported-high444.mp4"
-    command([args.x264, *options, "-i", tracks[0].clip, "-an", "-c:v", "libx264", "-threads", "1", "-crf", "10",
-             "-pix_fmt", "yuv444p", "-profile:v", "high444", "-colorspace", "bt709", "-color_range", "tv", file444])
-    converted, _, pts = read_frames(args.ffprobe, file444)
-    require(converted["profile"].startswith("High 4:4:4") and converted["pix_fmt"] == "yuv444p"
-            and pts == tracks[0].timestamps, "Unsupported probe did not encode the High 4:4:4 track")
-    ids, _ = visible_frames(args.ffmpeg, file444, tracks[0].count)
-    require(ids == list(range(tracks[0].first_id, tracks[0].first_id + tracks[0].count)), "The unsupported-profile fixture lost chart IDs")
-    return tracks, file444
+
+    # Reserve 640–799 so a texture from another tile cannot satisfy the fallback screenshot's chart check.
+    first_id, rate = 640, RATE[0]
+    directory = charts / "unsupported-high444"
+    queue = make_chart_queue(directory, first_id, args.frames, rate)
+    unsupported = work / "unsupported-high444.mp4"
+    command([args.x264, *options, "-framerate", str(rate), "-i", directory / "frame-%04d.png",
+             "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv444p", "-threads", "1", "-an",
+             "-c:v", "libx264", "-crf", "10", "-profile:v", "high444", "-colorspace", "bt709",
+             "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", unsupported])
+    stream, _, pts = read_frames(args.ffprobe, unsupported)
+    require(stream["codec_name"] == "h264" and stream["profile"].startswith("High 4:4:4")
+            and stream["pix_fmt"] == "yuv444p" and (stream["width"], stream["height"]) == (width, height)
+            and pts == tracks[0].timestamps, "Unsupported probe did not encode the expected High 4:4:4 track")
+    ids, _ = visible_frames(args.ffmpeg, unsupported, args.frames)
+    require(ids == list(range(first_id, first_id + args.frames)), "The unsupported-profile fixture lost chart IDs")
+    return tracks, Track(len(tracks) + 1, unsupported.name, unsupported, queue, rate, first_id, args.frames, pts)
 
 
 def make_cropped_track(args, work):
@@ -161,6 +175,70 @@ def make_cropped_track(args, work):
     ids, _ = visible_frames(args.ffmpeg, cropped, count)
     require(ids == list(range(first, first + count)), "The CPU decoder did not show the chart inside the cropped picture")
     return Track(1, cropped.name, cropped, path / "unused-queue.json", rate, first, count, pts)
+
+
+def make_vulkan_format_fixtures(args, work):
+    count = 12
+    rates = (12, 24)
+    small = (384, 224, "yuv420p", "high")
+    cases = {"resize": (small, (576, 336, "yuv420p", "high")),
+             "unsupportedChroma": (small, (384, 224, "yuv444p", "high444"))}
+    options = ["-nostdin", "-hide_banner", "-v", "error"]
+    fixtures = {}
+    for name, formats in cases.items():
+        directory = work / name
+        directory.mkdir()
+        timeline = []
+        layout = []
+        for segment, (rate, (width, height, pixel_format, profile)) in enumerate(zip(rates, formats, strict=True)):
+            charts = directory / f"charts-{segment}"
+            charts.mkdir()
+            for index in range(count):
+                chart_id = segment * count + index
+                make_numbered_chart(charts, chart_id)
+                with Image.open(charts / f"chart-{chart_id:03d}.png") as chart:
+                    chart.resize((width, height), Image.Resampling.NEAREST).save(charts / f"frame-{index:02d}.png")
+            part = directory / f"segment-{segment}.mp4"
+            command([args.x264, *options, "-framerate", str(rate), "-i", charts / "frame-%02d.png",
+                     "-vf", f"scale=out_color_matrix=bt709:out_range=tv,format={pixel_format}", "-threads", "1", "-an",
+                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", "-profile:v", profile,
+                     "-bf", "2" if segment == 0 else "0", "-g", str(count), "-sc_threshold", "0",
+                     "-x264-params", "repeat-headers=1:open-gop=0", "-video_track_timescale", "60000",
+                     "-colorspace", "bt709", "-color_range", "tv", part])
+            stream, frames, pts = read_frames(args.ffprobe, part)
+            expected_profile = "High" if profile == "high" else "High 4:4:4 Predictive"
+            require(stream["codec_name"] == "h264" and stream["profile"] == expected_profile
+                    and pts == tuple(Fraction(index, rate) for index in range(count))
+                    and [index for index, frame in enumerate(frames) if frame["key_frame"]] == [0]
+                    and frames[0]["pict_type"] == "I"
+                    and any(frame["pict_type"] == "B" for frame in frames) == (segment == 0),
+                    f"Wrong H.264 profile, GOP, or source clock for {name} segment {segment}")
+            timeline.extend(timestamp + segment for timestamp in pts)
+            layout.extend([(width, height, pixel_format)] * count)
+
+        # MP4 keeps the exact source PTS even with B-frames. The concat demuxer
+        # stitches the streams and preserves each IDR's in-band SPS/PPS.
+        concat = directory / "join.ffconcat"
+        concat.write_text("ffconcat version 1.0\nfile segment-0.mp4\nduration 1.0\nfile segment-1.mp4\n", encoding="ascii")
+        movie = directory / f"{name}.mkv"
+        command([args.ffmpeg, *options, "-f", "concat", "-i", concat, "-map", "0:v:0", "-c:v", "copy", movie])
+        stream, frames, pts = read_frames(args.ffprobe, movie)
+        base = Fraction(stream["time_base"])
+        expected_pts = tuple(int(timestamp / base + Fraction(1, 2)) * base for timestamp in timeline)
+        require(stream["codec_name"] == "h264" and pts == expected_pts
+                and all(left < right for left, right in zip(pts, pts[1:])), f"Wrong joined H.264 clock for {name}")
+        require([(row["width"], row["height"], row["pix_fmt"]) for row in frames] == layout
+                and [index for index, row in enumerate(frames) if row["key_frame"]] == [0, count]
+                and all(frames[index]["pict_type"] == "I" for index in (0, count))
+                and any(frame["pict_type"] == "B" for frame in frames[:count]),
+                f"Wrong decoded format transition or IDR boundary for {name}")
+        ids, colors = visible_frames(args.ffmpeg, movie, 2 * count)
+        require(ids == list(range(2 * count)), f"Independent H.264 decoding lost or reordered chart IDs for {name}")
+        expected = [{"pts": int(row["pts"]), "id": chart_id, "width": row["width"], "height": row["height"],
+                     "pixelFormat": row["pix_fmt"], "rgb": rgb}
+                    for row, chart_id, rgb in zip(frames, ids, colors, strict=True)]
+        fixtures[name] = movie, base, expected, count
+    return fixtures
 
 
 def hardware_settings(decode, encode, *, vk_icd=None, shared_device=None):
@@ -345,7 +423,7 @@ class HardwarePlayer(Workspace):
         return matching, screenshot
 
 
-def playback_and_export(args, probe, work, tracks, file444, decode, encode, label):
+def playback_and_export(args, probe, work, tracks, unsupported_track, decode, encode, label):
     folder = work / label
     folder.mkdir()
     (folder / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="ascii")
@@ -397,18 +475,36 @@ def playback_and_export(args, probe, work, tracks, file444, decode, encode, labe
         if decode != "software":
             player.set_columns(2, 3)
             player.set_sources(True)
-            tile_id, seconds = player.record(file444, "software", fallback=True)
+            tile_id, seconds = player.record(unsupported_track.clip, "software", fallback=True)
             player.set_sources(False)
             alongside = player.wait("both software and hardware decoder tiles remain presented", lambda doc:
                                     all(video_ready(file_tile(doc, clip.name)) for clip in tracks))
             for clip in tracks:
                 hardware_details(file_tile(alongside, clip.name)["decodeHardware"], decode, clip.name)
             player.click(f"Pin:{tile_id}")
-            witness = player.wait("unsupported high-444 file still presents on a software tile", lambda doc:
-                                  video_ready(file_tile(doc, file444.name)) and doc["cameraPlayer"]["pinnedTile"] == tile_id)
-            tile = file_tile(witness, file444.name)
-            unsupported = {"openSeconds": seconds, "hardware": tile["decodeHardware"],
-                           "screenshot": player.capture("unsupported-profile-software-fallback", {file444.name: (tile, {0})})}
+            witness = player.wait("unsupported High 4:4:4 file presents in the pinned tile", lambda doc:
+                                  video_ready(file_tile(doc, unsupported_track.name))
+                                  and doc["cameraPlayer"]["pinnedTile"] == tile_id)
+            tile = file_tile(witness, unsupported_track.name)
+            fallback = hardware_details(tile["decodeHardware"], "software", unsupported_track.name, fallback=True)
+            reason = fallback["reason"].casefold()
+            require(fallback["surfaceLimit"] == 0 and reason.startswith(f"{decode} ")
+                    and ("profile" in reason or "pixel format" in reason),
+                    f"The pinned tile did not explain the {decode} profile fallback: {fallback}")
+            require(not tile["playing"] and tile["frameTimeNs"] == ns(unsupported_track.timestamps[0]),
+                    "The pinned fallback tile must hold the first frame at its expected presentation time")
+            fallback_image = player.capture("unsupported-profile-software-fallback",
+                                            {unsupported_track.name: (tile, {unsupported_track.first_id})})
+            captured = player.observe()
+            displayed = file_tile(captured, unsupported_track.name)
+            require(video_ready(displayed) and captured["cameraPlayer"]["pinnedTile"] == tile_id
+                    and not displayed["playing"] and displayed["presentedSerial"] == tile["presentedSerial"]
+                    and displayed["frameTimeNs"] == tile["frameTimeNs"] and displayed["decodeHardware"] == fallback,
+                    "The pinned software frame or its diagnostics changed during the screenshot")
+            unsupported = {"openSeconds": seconds, "requestedBackend": decode, "tileId": tile_id,
+                           "presentedSerial": tile["presentedSerial"], "frameTimeNs": tile["frameTimeNs"],
+                           "expectedChartId": unsupported_track.first_id,
+                           "hardware": fallback, "screenshot": fallback_image}
         editor.close()
         return {"build": loaded["build"], "gpu": loaded["gpu"], "tracks": runs, "seekScreenshot": screenshot,
                 "playback": player_metrics, "exports": exports, "unsupportedProfile": unsupported}
@@ -877,14 +973,82 @@ def verify_coded_format_seek(args, work):
             if mode == "cuda":
                 require(hardware["device"] == f"cuda device {args.cuda_coded_format_seek}",
                         f"{label} did not use the requested CUDA device: {hardware}")
-            for key in ("pts", "pixelFormat", "id", "width", "height"):
-                require(frame[key] == reference[key], f"{label} reported {key} {frame[key]!r}, expected {reference[key]!r}")
-            require(frame["rgbaBytes"] == frame["width"] * frame["height"] * 4
-                    and max_rgb_delta([frame["rgb"]], [reference["rgb"]]) <= 24,
-                    f"{label} did not preserve the independent chart colors in tightly packed RGBA")
+            verify_coded_frame(frame, reference, label)
     require(fingerprint(movie) == original, "The coded-format comparison changed its source video")
     report["passed"] = True
     write_json(work / "results.json", report)
+
+
+def verify_coded_frame(frame, reference, label):
+    for key in ("pts", "pixelFormat", "id", "width", "height"):
+        require(frame[key] == reference[key], f"{label} reported {key} {frame[key]!r}, expected {reference[key]!r}")
+    delta = max_rgb_delta([frame["rgb"]], [reference["rgb"]])
+    require(frame["rgbaBytes"] == frame["width"] * frame["height"] * 4 and delta <= 24,
+            f"{label} did not preserve the independent chart colors in tightly packed RGBA (RGB delta {delta})")
+    return delta
+
+
+def verify_vulkan_format_changes(args, work, ordinal):
+    work.mkdir()
+    fixtures = make_vulkan_format_fixtures(args, work)
+    environment = hardware_settings("vulkan", "software")
+    environment["CONTAINER_VIDEO_DECODE_DEVICE"] = str(ordinal)
+    device, inventory = vulkan_inventory(args, work, "vulkan-format-change-device", ordinal, environment)
+    require(VULKAN_H264_DECODE_EXTENSIONS <= set(device["videoExtensions"]) and vulkan_h264_queue(device, "DECODE"),
+            "The requested adapter has no physical H.264 decode support")
+    report = {"device": device, "inventory": str(inventory), "cases": {}}
+    for case, (movie, time_base, expected, boundary) in fixtures.items():
+        original = fingerprint(movie)
+        target = expected[boundary - 1]["pts"]
+        results, deltas = {}, {}
+        for mode, env in (("software", hardware_settings("software", "software")), ("vulkan", environment)):
+            result, = json.loads(command([args.media_probe, "-", "--seek-pts", str(target), movie], env=env))["tracks"]
+            write_json(work / f"{movie.stem}-{mode}-probe.json", result)
+            label = f"{case} {mode}"
+            start = hardware_details(result["decodeHardware"], mode, label)
+            base = result["timeBase"]
+            frames = result["frames"]
+            require(result["codec"] == "h264" and result["pixelFormat"] == expected[0]["pixelFormat"]
+                    and Fraction(base["numerator"], base["denominator"]) == time_base and len(frames) == len(expected),
+                    f"{label} changed the initial format, time base, or decoded frame count")
+            fallback = len(frames)
+            if mode == "vulkan":
+                verify_vulkan_device_uuid(start, ordinal, device, label)
+                if case == "unsupportedChroma":
+                    fallback = next((i for i, frame in enumerate(frames) if frame["hardware"]["backend"] == "software"), len(frames))
+                    # Negotiation can restart decode while old B-frames are still pending.
+                    require(0 < fallback <= boundary, f"{label} did not switch from Vulkan to software at the profile change")
+
+            witnesses = [(f"frame {i}", frame, reference, mode if i < fallback else "software")
+                         for i, (frame, reference) in enumerate(zip(frames, expected, strict=True))]
+            seek_backend = "software" if fallback < len(frames) else mode
+            witnesses.extend((("seek", result["seek"], expected[boundary - 1], seek_backend),
+                              ("seek successor", result["seekNext"], expected[boundary], seek_backend)))
+            frame_deltas = []
+            for name, frame, reference, backend in witnesses:
+                frame_label = f"{label} {name}"
+                require(frame is not None, f"{frame_label} returned no frame")
+                fell_back = backend != mode
+                hardware = hardware_details(frame["hardware"], backend, frame_label, fallback=fell_back)
+                if backend == "vulkan" or fell_back:
+                    verify_vulkan_device_uuid(hardware, ordinal, device, frame_label)
+                if fell_back:
+                    reason = hardware["reason"].casefold()
+                    require(hardware["surfaceLimit"] == 0 and reason.startswith("vulkan ")
+                            and ("profile" in reason or "pixel format" in reason),
+                            f"{frame_label} did not explain the unsupported H.264 format: {hardware}")
+                frame_deltas.append(verify_coded_frame(frame, reference, frame_label))
+            results[mode] = result
+            deltas[mode] = max(frame_deltas)
+        comparison = max_rgb_delta([frame["rgb"] for frame in results["software"]["frames"]],
+                                   [frame["rgb"] for frame in results["vulkan"]["frames"]])
+        require(comparison <= 24, f"{case} software and Vulkan results differ by {comparison} RGB levels")
+        require(fingerprint(movie) == original, f"The decoder changed the source fixture {movie.name}")
+        report["cases"][case] = {"source": str(movie), "fingerprint": original, "timeBase": str(time_base),
+                                 "firstChangedFrame": boundary, "seekPts": target, "independentFrames": expected,
+                                 "maximumRgbPatchDeltas": deltas, "softwareVulkanRgbPatchDelta": comparison,
+                                 "decoders": results}
+    return report
 
 
 def main():
@@ -905,6 +1069,8 @@ def main():
     modes.add_argument("--api-only", action="store_true", help="Run only the production media API benchmark and its fallback witnesses")
     modes.add_argument("--cuda-coded-format-seek", type=int, metavar="DEVICE_ORDINAL",
                        help="Qualify exact seeks across an HEVC 8-to-10-bit switch on the specified CUDA device")
+    modes.add_argument("--vulkan-format-changes", type=int, metavar="DEVICE_ORDINAL",
+                       help="Qualify H.264 resolution changes and chroma fallback on the specified Vulkan decode device")
     modes.add_argument("--physical-decode-only", type=int, metavar="DEVICE_ORDINAL",
                        help="Force both Vulkan directions on a physical GPU with H.264 decode and no H.264 encode capability")
     modes.add_argument("--simulated-decode-only-layer-dir", type=Path, metavar="DIRECTORY",
@@ -918,6 +1084,7 @@ def main():
     simulated = args.simulated_decode_only_layer_dir is not None
     restricted_decode = physical or simulated
     coded_format = args.cuda_coded_format_seek is not None
+    vulkan_format = args.vulkan_format_changes is not None
     if coded_format:
         if not 0 <= args.cuda_coded_format_seek <= 255 or args.no_video_icd or args.probe_exe or args.expected_revision:
             parser.error("--cuda-coded-format-seek requires a CUDA device ordinal from 0 to 255 and uses only the media probe")
@@ -926,8 +1093,12 @@ def main():
             parser.error("--x264 is required for the H.264 fixtures")
         if args.x265:
             parser.error("--x265 requires --cuda-coded-format-seek")
-        require(12 <= args.frames <= 160 and (restricted_decode or args.fixture_only or args.api_only or args.frames >= 96),
-                "Use 12 to 160 frames or at least 96 for interactive playback")
+        if not vulkan_format:
+            require(12 <= args.frames <= 160 and (restricted_decode or args.fixture_only or args.api_only or args.frames >= 96),
+                    "Use 12 to 160 frames or at least 96 for interactive playback")
+    if vulkan_format and (not 0 <= args.vulkan_format_changes <= 255 or args.backend != "vulkan"
+                          or args.no_video_icd or args.probe_exe or args.expected_revision):
+        parser.error("--vulkan-format-changes requires a Vulkan device ordinal from 0 to 255 and uses only the media probe")
     if physical and not 0 <= args.physical_decode_only <= 255:
         parser.error("--physical-decode-only requires a Vulkan device ordinal from 0 to 255")
     if restricted_decode and (args.backend != "vulkan" or args.no_video_icd or args.probe_exe or args.expected_revision):
@@ -940,7 +1111,7 @@ def main():
         parser.error("--simulated-decode-only-device requires the Profiles layer directory and an ordinal from 0 to 255")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     args.build_dir = args.build_dir.resolve(strict=True)
-    if not (restricted_decode or coded_format):
+    if not (restricted_decode or coded_format or vulkan_format):
         args.renderer = (args.build_dir / "VulkanSceneRenderer.exe").resolve(strict=True)
     if not args.media_probe:
         args.media_probe = args.build_dir / "tests" / "video_hardware_probe.exe"
@@ -955,21 +1126,29 @@ def main():
         verify_coded_format_seek(args, work)
         print("CUDA coded-format seek regression passed", flush=True)
         return
+    if vulkan_format:
+        report = verify_vulkan_format_changes(args, work / "vulkan-format-changes", args.vulkan_format_changes)
+        write_json(work / "results.json", {"vulkanFormatChanges": report})
+        print("Vulkan H.264 format-change regression passed", flush=True)
+        return
     if physical:
         environment = hardware_settings("vulkan", "vulkan", vk_icd=args.physical_decode_only_icd,
                                         shared_device=args.physical_decode_only)
         device, inventory = vulkan_inventory(args, work, "physical-vulkan-device", args.physical_decode_only, environment)
         decode_only_reasons = vulkan_decode_only_reasons(device)
-    tracks, file444 = make_tracks(args, work, include_unsupported=not restricted_decode)
-    original = {track.name: fingerprint(track.clip) for track in tracks}
-    report = {"tracks": original}
+    tracks, unsupported_track = make_tracks(args, work, include_unsupported=not restricted_decode)
+    sources = tracks if unsupported_track is None else [*tracks, unsupported_track]
+    original = {track.name: fingerprint(track.clip) for track in sources}
+    report = {"tracks": {track.name: original[track.name] for track in tracks}}
     if physical:
         report["physicalDecodeOnly"] = run_physical_decode_only(args, work, tracks, device, inventory, decode_only_reasons)
     elif simulated:
         report["simulatedDecodeOnly"] = run_simulated_decode_only(args, work, tracks)
     else:
         cropped = make_cropped_track(args, work)
-        report.update({"unsupportedProfile": str(file444), "croppedSource": str(cropped.clip)})
+        report.update({"unsupportedProfile": str(unsupported_track.clip),
+                       "unsupportedProfileFingerprint": original[unsupported_track.name],
+                       "unsupportedProfileFirstChartId": unsupported_track.first_id, "croppedSource": str(cropped.clip)})
     if not (args.fixture_only or restricted_decode):
         backend = args.backend
         sw = run_api_probe(args, work, "api-software", tracks, decode="software", encode="software",
@@ -982,10 +1161,8 @@ def main():
         unavailable_encode = run_api_probe(args, work, "api-unavailable-encode-device", tracks,
                                            decode=backend, encode=backend, encode_device="089" if backend == "cuda" else 255,
                                            expected_decode=backend, expected_encode="software")
-        handling = run_api_probe(args, work, "api-unsupported-decoding", [Track(
-            tracks[0].number, file444.name, file444, tracks[0].queue, tracks[0].rate, tracks[0].first_id, tracks[0].count,
-            tracks[0].timestamps)], decode=backend, encode=backend, expected_decode="software", expected_encode=backend,
-            unsupported="yuv444p")
+        handling = run_api_probe(args, work, "api-unsupported-decoding", [unsupported_track], decode=backend, encode=backend,
+                                 expected_decode="software", expected_encode=backend, unsupported="yuv444p")
         report["mediaApi"] = {"software": sw, backend: accelerated, "decodeOnly": decode_only, "unsupportedDecode": handling,
                               "unavailableEncodeDevice": unavailable_encode,
                               "maximumRgbPatchDeltas": compare_api(sw, accelerated),
@@ -996,11 +1173,12 @@ def main():
             report["noVideoExtensions"] = run_no_video_device(args, work, tracks)
     if not (args.fixture_only or args.api_only or restricted_decode):
         probe = args.probe_exe or build_hardware_probe(args.build_dir, work)
-        sw = playback_and_export(args, probe, work, tracks, file444, "software", "software", "ui-software")
-        accelerated = playback_and_export(args, probe, work, tracks, file444, args.backend, args.backend, "ui-" + args.backend)
+        sw = playback_and_export(args, probe, work, tracks, unsupported_track, "software", "software", "ui-software")
+        accelerated = playback_and_export(args, probe, work, tracks, unsupported_track, args.backend, args.backend,
+                                          "ui-" + args.backend)
         report["nativeCameraPlayer"] = {"software": sw, args.backend: accelerated, "parity": compare_exports(sw, accelerated),
                                         "probeExecutable": str(probe)}
-    require({track.name: fingerprint(track.clip) for track in tracks} == original, "Hardware comparison changed the source camera files")
+    require({track.name: fingerprint(track.clip) for track in sources} == original, "Hardware comparison changed the source camera files")
     write_json(work / "results.json", report)
     print("Video hardware regression passed", flush=True)
 
