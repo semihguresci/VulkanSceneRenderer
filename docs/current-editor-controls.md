@@ -40,8 +40,15 @@ to choose a named layout independently of the launch directory.
 Open **View → Video review**, then choose **View → Dock Video below Scene
 Controls** to keep both panels visible beside the Vulkan viewport. Drag the
 splitter to resize them. The dock placement is restored when Video review is
-opened again in the saved workspace. The recording itself is opened from its
-Video review panel. [Local video playback](display-and-image-export.md#review-a-local-video)
+opened again in the saved workspace. Open a recording from Video review. Its
+preview stays at the top of the panel. Scroll down to reach the seek controls
+and stream details in a short dock. [Local video playback](display-and-image-export.md#review-a-local-video)
+
+The [Windows replay](../tests/validation/editor_shell_windows_runtime_regression.py)
+uses a [local model and video fixture](../tests/validation/editor_shell_fixture.py).
+It exercises docking, selection, undo, resize, model replacement and layout
+restore through native window events. Run it from a Visual Studio developer
+shell to write PNGs and a JSON report.
 
 Open **View → Camera player** to display live cameras and recorded tracks
 together. Adjust **Columns**, pin a tile, or use the shared session timeline
