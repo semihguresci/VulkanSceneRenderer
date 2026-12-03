@@ -9,6 +9,7 @@
 #include "Container/utility/Logger.h"
 #include "Container/utility/QueueFamilySelection.h"
 #include "Container/utility/SwapchainPresentResult.h"
+#include "Container/utility/VkResultToString.h"
 
 namespace container::gpu {
 
@@ -22,8 +23,7 @@ constexpr VkImageUsageFlags offscreenUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
 
 void checkOffscreenResult(VkResult result, const char* operation) {
   if (result != VK_SUCCESS)
-    throw std::runtime_error(std::string("Offscreen capture could not ") +
-                             operation + " (VkResult " + std::to_string(result) + ")");
+    requireVkSuccess(result, std::string("Offscreen capture could not ") + operation);
 }
 
 VkResult drainFence(VkDevice device, VkFence fence) {
@@ -530,8 +530,7 @@ VkResult SwapChainManager::acquire(uint64_t timeout, size_t frameIndex,
 
   auto& slot = acquires_.at(frameIndex);
   const auto previous = finishAcquire(slot, true);
-  if (previous != VK_SUCCESS)
-    throw std::runtime_error("failed to retire swapchain acquire fence");
+  requireVkSuccess(previous, "Could not retire the swapchain acquire fence");
   collectRetiredGenerations();
 
   const auto result = vkAcquireNextImageKHR(device_, active_.handle, timeout,
@@ -553,11 +552,9 @@ VkResult SwapChainManager::present(VkQueue presentQueue, uint32_t imageIndex) {
   VkSwapchainPresentFenceInfoEXT fenceInfo{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT};
   if (presentFencesEnabled_) {
     if (image.fencePending) {
-      if (drainFence(device_, image.presentFence) != VK_SUCCESS)
-        throw std::runtime_error("failed to retire previous swapchain present fence");
+      requireVkSuccess(drainFence(device_, image.presentFence), "Could not retire the previous swapchain present fence");
       image.fencePending = false;
-      if (vkResetFences(device_, 1, &image.presentFence) != VK_SUCCESS)
-        throw std::runtime_error("failed to reset swapchain present fence");
+      requireVkSuccess(vkResetFences(device_, 1, &image.presentFence), "Could not reset the swapchain present fence");
     }
     fenceInfo.swapchainCount = 1;
     fenceInfo.pFences = &image.presentFence;

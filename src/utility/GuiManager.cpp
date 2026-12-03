@@ -91,6 +91,48 @@ constexpr const char* kRendererDiagnosticsShortcut = "Ctrl+Shift+D";
 constexpr float kEditorCommandPadding = 5.0f;
 constexpr float kEditorStatusPadding = 4.0f;
 
+std::filesystem::path userEditorLayoutDirectory() {
+#ifdef _WIN32
+  const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+  if (!length || length > 32768) return {};
+  std::wstring value(length, L'\0');
+  const DWORD copied = GetEnvironmentVariableW(L"LOCALAPPDATA", value.data(), length);
+  if (!copied || copied >= length) return {};
+  value.resize(copied);
+  return std::filesystem::path(std::move(value)) / "VulkanSceneRenderer";
+#else
+  if (const auto* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && std::filesystem::path(xdg).is_absolute())
+    return std::filesystem::path(xdg) / "VulkanSceneRenderer";
+  if (const auto* home = std::getenv("HOME"); home && std::filesystem::path(home).is_absolute())
+    return std::filesystem::path(home) / ".config" / "VulkanSceneRenderer";
+  return {};
+#endif
+}
+
+std::filesystem::path editorLayoutFile(const std::filesystem::path& requested) {
+  namespace fs = std::filesystem;
+  constexpr auto legacyName = "imgui.ini";
+  std::error_code error;
+  if (requested.empty() && fs::is_regular_file(legacyName, error)) return legacyName;
+  const auto defaultDirectory = requested.empty() ? userEditorLayoutDirectory() : fs::path{};
+  if (requested.empty() && !defaultDirectory.is_absolute()) return legacyName;
+  auto path = requested.empty() ? defaultDirectory / legacyName : fs::absolute(requested);
+  auto extension = util::pathToUtf8(path.extension());
+  std::ranges::transform(extension, extension.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+  if (extension != ".ini") throw std::invalid_argument("The editor layout requires an .ini file.");
+  error.clear();
+  if (fs::exists(path, error) && !fs::is_regular_file(path, error)) {
+    if (requested.empty()) return {};
+    throw std::invalid_argument("The editor layout path does not refer to an INI file.");
+  }
+  fs::create_directories(path.parent_path(), error);
+  if (error) {
+    if (requested.empty()) return {};
+    throw std::runtime_error("Could not prepare the editor layout directory: " + error.message());
+  }
+  return path.lexically_normal();
+}
+
 // The backend writes widget vertex colors directly to the color attachment.
 // Author the palette in display sRGB and let sRGB attachments do the encoding.
 void ApplyEditorStyle(VkFormat colorFormat, float dpiScale) {
@@ -5414,13 +5456,16 @@ void GuiManager::initialize(VkInstance instance, VkDevice device,
                             RenderingPassHandle renderPass, uint32_t imageCount,
                             GLFWwindow *window,
                             const std::string &defaultModelPath,
-                            float defaultImportScale) {
+                            float defaultImportScale,
+                            const std::filesystem::path &editorLayoutPath) {
   if (initialized_)
     return;
 
+  editorLayoutFilename_ = util::pathToUtf8(editorLayoutFile(editorLayoutPath));
   IMGUI_CHECKVERSION();
   ImGui::CreateContext();
   auto &io = ImGui::GetIO();
+  io.IniFilename = editorLayoutFilename_.empty() ? nullptr : editorLayoutFilename_.c_str();
   io.ConfigFlags |= ImGuiConfigFlags_DockingEnable | ImGuiConfigFlags_NavEnableKeyboard;
   LoadEditorFont();
   const float dpiScale = std::clamp(ImGui_ImplGlfw_GetContentScaleForWindow(window), 0.75f, 2.5f);
@@ -9970,7 +10015,7 @@ GuiWorkspaceLayout GuiManager::workspaceLayout(bool showSensors,
 }
 
 GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay,
-                                               bool resetLayout) {
+                                               bool resetLayout, bool dockVideo) {
   const auto* viewport = ImGui::GetMainViewport();
   const ImGuiID dockspace = ImHashStr(kEditorDockspace);
   constexpr auto flags = ImGuiDockNodeFlags_PassthruCentralNode | ImGuiDockNodeFlags_NoDockingOverCentralNode;
@@ -10007,6 +10052,29 @@ GuiPanelBounds GuiManager::drawEditorDockspace(bool showSensors, bool showReplay
     ImGui::DockBuilderDockWindow("Robot Sensors", tools);
     ImGui::DockBuilderDockWindow("BIM Twin Replay", replay);
     ImGui::DockBuilderFinish(dockspace);
+  }
+  if (dockVideo) {
+    const auto windowDock = [](const char* title) {
+      if (const auto* window = ImGui::FindWindowByName(title)) return window->DockId;
+      if (const auto* settings = ImGui::FindWindowSettingsByID(ImHashStr(title))) return settings->DockId;
+      return ImGuiID{};
+    };
+    const auto inspector = windowDock("Scene Controls");
+    const auto* node = ImGui::DockBuilderGetNode(inspector);
+    if (!node || !node->IsLeafNode() || node->IsCentralNode()) {
+      statusMessage_ = "Dock Scene Controls before arranging Video review beside it.";
+    } else {
+      const auto* parent = node->ParentNode;
+      const auto video = windowDock(kVideoReviewWindow);
+      if (!parent || parent->SplitAxis != ImGuiAxis_Y || parent->ChildNodes[0] != node ||
+          !parent->ChildNodes[1] || parent->ChildNodes[1]->ID != video) {
+        ImGuiID lower{};
+        ImGui::DockBuilderSplitNode(inspector, ImGuiDir_Down, 0.42f, &lower, nullptr);
+        ImGui::DockBuilderDockWindow(kVideoReviewWindow, lower);
+        ImGui::DockBuilderFinish(dockspace);
+      }
+      statusMessage_ = "Docked Video review below Scene Controls.";
+    }
   }
   ImGui::DockSpaceOverViewport(dockspace, viewport, flags);
   return {{viewport->WorkPos.x, viewport->WorkPos.y}, {viewport->WorkSize.x, viewport->WorkSize.y}};
@@ -10533,7 +10601,7 @@ void GuiManager::drawSceneControls(
   ControlsSection requestedSection = ControlsSection::None;
   std::optional<bool> expandControls;
   bool openModel = false, openMerge = false, saveAs = false, openImageExport = false;
-  bool pickFile = false, pickFolder = false, resetLayout = false;
+  bool pickFile = false, pickFolder = false, resetLayout = false, dockVideo = false;
   bool focusViewport = std::exchange(pendingKeyboardViewportFocus_, false);
   const auto navigate = [&](ControlsSection section) {
     requestedSection = section;
@@ -10639,6 +10707,10 @@ void GuiManager::drawSceneControls(
       }
       if (ImGui::MenuItem(kVideoReviewWindow, nullptr, videoPlayer_.visible()))
         videoPlayer_.setVisible(!videoPlayer_.visible());
+      if (ImGui::MenuItem("Dock Video below Scene Controls", nullptr, false, videoPlayer_.visible())) {
+        dockVideo = true;
+        expandControls = true;
+      }
       if (ImGui::MenuItem("Video export", nullptr, videoExportVisible_))
         setVideoExportVisible(!videoExportVisible_);
       if (ImGui::MenuItem("Camera player", nullptr, liveCamerasVisible_))
@@ -10748,7 +10820,7 @@ void GuiManager::drawSceneControls(
   // becomes visible. Keep its menu action pending until it can draw it.
   if (pendingMergeModel_ || pendingSaveAs_ || pendingImageExport_ || pendingEditorSection_ != ControlsSection::None)
     expandControls = true;
-  const auto workArea = drawEditorDockspace(showSensors, showReplay, resetLayout);
+  const auto workArea = drawEditorDockspace(showSensors, showReplay, resetLayout, dockVideo);
   drawModelFolderBrowser(activeModelPath);
   drawBcfArchiveMerge();
   drawReviewProjectSources(workArea);

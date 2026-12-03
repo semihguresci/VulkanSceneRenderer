@@ -27,8 +27,21 @@ shows or hides **Scene Controls**. Drag panel tabs to dock or float Scene
 Controls, Folder Assets, Dataset Recipe, Capture Jobs, Dataset Review,
 Assistant Surfaces, Renderer Diagnostics, Robot Sensors, Camera player, BIM Equipment, and BIM
 Twin Replay.
-Dear ImGui restores the saved arrangement when you reopen the app. Choose
-**View → Reset workspace layout** to rebuild the default docks. [Live robot sensors](bim-live-robot-sensors.md)
+Choose **View → Reset workspace layout** to rebuild the default docks.
+The arrangement is saved in `imgui.ini`, separately from the scene or review
+project. The desktop editor normally uses `%LOCALAPPDATA%/VulkanSceneRenderer`
+on Windows and `$XDG_CONFIG_HOME/VulkanSceneRenderer` or
+`~/.config/VulkanSceneRenderer` on Linux. An existing `imgui.ini` in the
+working directory continues to support portable layouts. Hidden and scripted
+captures use their working directory. Launch with `--editor-layout FILE.ini`
+to choose a named layout independently of the launch directory.
+[Live robot sensors](bim-live-robot-sensors.md)
+
+Open **View → Video review**, then choose **View → Dock Video below Scene
+Controls** to keep both panels visible beside the Vulkan viewport. Drag the
+splitter to resize them. The dock placement is restored when Video review is
+opened again in the saved workspace. The recording itself is opened from its
+Video review panel. [Local video playback](display-and-image-export.md#review-a-local-video)
 
 Open **View → Camera player** to display live cameras and recorded tracks
 together. Adjust **Columns**, pin a tile, or use the shared session timeline
@@ -43,6 +56,14 @@ The **Scene Controls** panel has its own navigation shortcuts.
 The rest of Scene Controls remains one scrollable panel. Resize or move it as
 needed. Go to remains available while scrolling. Unavailable glTF scene,
 material-variant and BIM routes explain what must be loaded.
+
+Resize recreates the Vulkan presentation targets. The renderer retains the
+scene and layout while it retires the old GPU work. Closing **Video review**
+releases its preview textures after their render fences retire. Viewport-only
+PNG includes the whole scene view, while a capture with editor UI includes
+the video panel. A lost Vulkan device terminates the renderer with a restart
+message. Reopen the saved project and layout after restarting.
+[Capture options](display-and-image-export.md)
 
 **View → Renderer Diagnostics** or **Ctrl+Shift+D** opens and focuses the
 dockable debug window. Open **Actions** in the panel to float it, dock it,
@@ -95,6 +116,14 @@ recording from the same dock and use **BIM Twin Replay** to review outages and
 recovery. [Bind equipment channels](bim-twin-ingest.md#bind-equipment-channels)
 
 ## Review by keyboard
+
+The GLFW window collects native input and Dear ImGui updates panel capture
+before the viewport tool processes that event batch. **F4** returns focus to
+the viewport. Picking converts logical cursor coordinates to the current
+framebuffer scale for the Vulkan view. Selection and undo belong to the scene
+editor. Foreground UI actions enter the same renderer request paths as the
+rest of the editor. Model and video workers publish results to their owners
+before the editor submits a new frame.
 
 Use **Tab** and **Shift+Tab** to move between controls. Use the arrow keys in
 menus and result lists, and **Enter** to activate the focused control. The

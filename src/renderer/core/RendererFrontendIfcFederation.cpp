@@ -2139,15 +2139,15 @@ void RendererFrontend::refreshIfcSiteMapDrapeViews() {
   session.drapeRevisions = revisions();
 }
 
-void RendererFrontend::stopIfcFederation() {
+void RendererFrontend::stopIfcFederation(bool duringShutdown) {
   if (!ifcFederation_) return;
   ifcFederation_->stop.request_stop();
   ifcFederation_->sectionSurvey.stop.request_stop();
   ifcFederation_->sectionGeology.stop.request_stop();
   if (ifcFederation_->pending.valid()) ifcFederation_->pending.wait();
-  if (ifcFederation_->mapDescriptor || ifcFederation_->drapeLease)
+  if (!duringShutdown && (ifcFederation_->mapDescriptor || ifcFederation_->drapeLease))
     subs_.frameSyncManager->waitForAllFrames();
-  if (ifcFederation_->drapeLease) {
+  if (!duringShutdown && ifcFederation_->drapeLease) {
     if (subs_.ddgiManager) subs_.ddgiManager->synchronizeAsync();
     subs_.sceneManager->setSiteMapTextureViews({});
   }
