@@ -1,6 +1,5 @@
 """Compose a BIM export with a visual replay of a committed robot trajectory."""
 
-import json
 import math
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -50,6 +49,21 @@ def _poses(history):
     return poses
 
 
+def _quote_usda_string(value):
+    parts = ['"']
+    for char in value:
+        code = ord(char)
+        if char in ('"', "\\"):
+            parts.append("\\" + char)
+        elif code < 0x20 or code == 0x7f:
+            # Match the native OpenUSD writer's two-digit byte escapes.
+            parts.append(f"\\x{code:02x}")
+        else:
+            parts.append(char)
+    parts.append('"')
+    return "".join(parts)
+
+
 def write_replay_stage(path, scene_name, report):
     """Write a USDA wrapper beside an exported BIM stage, with a visual proxy at each committed pose."""
     path = Path(path)
@@ -73,7 +87,7 @@ def write_replay_stage(path, scene_name, report):
     if robot_id is not None:
         if not isinstance(robot_id, str) or not robot_id:
             raise ValueError("Simulation robotId must be a nonempty string")
-        robot_id_property = f"        custom string robotics:robotId = {json.dumps(robot_id, ensure_ascii=False)}\n"
+        robot_id_property = f"        custom string robotics:robotId = {_quote_usda_string(robot_id)}\n"
 
     layer = f'''#usda 1.0
 (

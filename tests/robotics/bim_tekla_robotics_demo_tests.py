@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 import hashlib
+import importlib.util
 import json
 import math
 from pathlib import Path
@@ -294,6 +295,24 @@ class TeklaDemoTests(unittest.TestCase):
                 for (_, measured), expected in zip(rotations, (179, 181, 182)):
                     self.assertAlmostEqual(measured, signs * expected)
         self.assertEqual(scene.read_bytes(), scene_bytes)
+
+    def test_usda_replay_preserves_robot_id_with_control_characters(self):
+        scene = self.work / "scene.usda"
+        scene.write_bytes(b'#usda 1.0\n\ndef Xform "World" {}\n')
+        replay = self.work / "replay.usda"
+        robot_id = 'Robot/\0A\x01f\x1f9\t\n\x7f "Δ" \\x41 🤖'
+        report = report_with_history([sample(0, [0, 0, 1], 0)])
+        write_replay_stage(replay, scene.name, {**report, "robotId": robot_id})
+
+        if importlib.util.find_spec("pxr") is not None:
+            from pxr import Usd
+
+            stage = Usd.Stage.Open(str(replay))
+            root = stage.GetPrimAtPath("/World/ReplayRobot")
+            self.assertEqual(root.GetAttribute("robotics:robotId").Get(), robot_id)
+        # Also test the USDA spelling in the ordinary stdlib-only run.
+        encoded_id = re.search(r"robotics:robotId = (.+)", replay.read_text(encoding="utf-8")).group(1)
+        self.assertEqual(encoded_id, r'"Robot/\x00A\x01f\x1f9\x09\x0a\x7f \"Δ\" \\x41 🤖"')
 
     def test_usda_validation_keeps_existing_output_on_malformed_input(self):
         replay = self.work / "replay.usda"
