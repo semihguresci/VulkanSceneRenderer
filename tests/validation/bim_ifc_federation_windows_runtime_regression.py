@@ -2527,7 +2527,9 @@ def exercise_site_map_budget(probe, work, expected_revision):
     visible_project = work / 'regional-visible.vsrfederation'
     warning = 'Regional geology overlays exceed the Site Map rasterization budget. Showing the ordinary layers.'
 
-    with running_editor(probe, work / 'editor-map-budget', editor_settings(work), expected_revision) as editor:
+    environment, flags = editor_settings(work)
+    flags += ['--model', '']
+    with running_editor(probe, work / 'editor-map-budget', (environment, flags), expected_revision) as editor:
         wait_operation(editor, 'add', path=str(arch), name='Architecture')
         wait_operation(editor, 'add-site-layer', **registration, name='Ground DTM', path=str(ground),
                        terrain={'role': 'ground', 'window': [14, 4, 8, 8]})
