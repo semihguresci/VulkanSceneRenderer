@@ -59,6 +59,23 @@ REQUEST = r'''
         camera->setPosition({eye[0], eye[1], eye[2]});
         camera->setYawPitch(data.at("yaw").get<float>(), data.value("pitch", 0.0f));
         refreshCameraData();
+      } else if (action == "terrain-clip") {
+        container::temporal::CaptureSample capture{};
+        if (const auto box = data.find("box"); box != data.end()) {
+          const auto min = box->at("min").get<std::array<float, 3>>();
+          const auto max = box->at("max").get<std::array<float, 3>>();
+          capture.event.bimBoxClip = container::temporal::CaptureBimBoxClip{
+              true, box->at("invert").get<bool>(), {min[0], min[1], min[2]}, {max[0], max[1], max[2]}};
+        } else {
+          capture.event.bimBoxClip = container::temporal::CaptureBimBoxClip{};
+        }
+        capture.event.sectionPlaneEnabled = data.contains("section");
+        if (capture.event.sectionPlaneEnabled == true) {
+          const auto plane = data.at("section").get<std::array<float, 4>>();
+          capture.event.sectionPlane = glm::vec4(plane[0], plane[1], plane[2], plane[3]);
+        }
+        capture.event.bimAnnotations = container::temporal::CaptureBimAnnotations{};
+        applyTemporalCapture(capture);
       } else if (action == "pick") {
         const auto extent = svc_.swapChainManager.extent();
         const double x = extent.width * 0.5;
@@ -672,6 +689,11 @@ OBSERVATION = r'''
       const auto position = currentViewpointSnapshot().camera.position;
       response["coordinationCamera"] = {position.x, position.y, position.z};
     }
+    if (action == "pick") {
+      const auto box = effectiveSceneBoxClip();
+      response["terrainClipping"] = {{"box", box.boxClipEnabled != 0}, {"inverted", box.boxClipInvert != 0},
+          {"section", captureSectionPlane_.has_value()}};
+    }
     appendNeuralCaptureTelemetry(response);
     std::ofstream output("project-response-" + std::to_string(sequence++) + ".json", std::ios::binary);
     output << response.dump() << '\n';
@@ -691,6 +713,7 @@ def build_probe(build, work):
     code = ('#include "Container/renderer/core/RendererBuildMetadata.h"\n'
             '#include "Container/renderer/core/IfcTerrainLayer.h"\n'
             '#include "Container/renderer/scene/CameraController.h"\n'
+            '#include "Container/renderer/temporal/TemporalCapture.h"\n'
             '#include <fstream>\n#include <ranges>\n#include <unordered_map>\n#include <GLFW/glfw3.h>\n' + code)
     target = 'src/CMakeFiles/VulkanSceneRenderer_renderer.dir/renderer/core/' + unit.name + '.obj'
     return link_probe(ninja, build, work, [compile_copy(ninja, build, work, unit, code, target)])
@@ -1197,6 +1220,109 @@ def check_terrain_pick(state, key, project, elevation):
     point(pick['siteMetres'], (450000 + project[0], 5410000 - project[2], elevation), tolerance=3e-4)
     assert math.isclose(pick['rawElevation'], elevation, rel_tol=0.0, abs_tol=3e-4), pick
     return pick
+
+
+def exercise_terrain_clip(probe, work, expected_revision, validation_layer):
+    original = REPO / 'examples' / 'belval' / 'belval-entrance.vsrfederation'
+    workspace = json.loads(original.read_bytes())
+    work.mkdir(parents=True)
+    inputs = work / 'belval'
+    inputs.mkdir()
+    for row in workspace['sources'] + workspace['site']['layers']:
+        relative = Path(row['path'])
+        copyfile(original.parent / relative, inputs / relative)
+    for row in workspace['sources']:
+        row['visible'] = False
+    workspace['selection'] = None
+    staged = inputs / original.name
+    staged.write_text(json.dumps(workspace, indent=2) + '\n', encoding='utf-8')
+    terrain, = workspace['site']['layers']
+    ground_key = terrain['key']
+    east_origin, north_origin, height_origin = workspace['site']['frame']['originMetres']
+
+    env, flags = editor_settings(work)
+    if validation_layer:
+        env['VK_LAYER_PATH'] = str(validation_layer.resolve(strict=True))
+    flags[flags.index('--width') + 1] = '960'
+    flags[flags.index('--height') + 1] = '640'
+    records = {}
+    with running_editor(probe, work / 'editor', (env, flags), expected_revision) as editor:
+        opened = wait_operation(editor, 'open', path=str(staged))
+        assert visible_terrain(opened) == {ground_key}, opened
+        assert terrain_row(opened, ground_key)['validSamples'] > 0, opened
+
+        gpu_id = None
+
+        def aim(easting, northing, height):
+            editor.command('aim', eye=(easting - east_origin, height - height_origin, north_origin - northing),
+                           yaw=0, pitch=0)
+
+        def pick(label, easting, northing, height, *, box=None, section=None, screenshot=False):
+            nonlocal gpu_id
+            settings = {}
+            if box is not None:
+                settings['box'] = box
+            if section is not None:
+                settings['section'] = section
+            editor.command('terrain-clip', **settings)
+            editor.command('snapshot')
+            picked = editor.command('pick')
+            expected_clip = {'box': box is not None, 'inverted': bool(box and box['invert']),
+                             'section': section is not None}
+            assert picked['terrainClipping'] == expected_clip, picked
+            selected = picked['terrainSelected']
+            assert picked['gpuPickId'] and selected and selected['key'] == ground_key, picked
+            if gpu_id is None:
+                gpu_id = picked['gpuPickId']
+            assert picked['gpuPickId'] == gpu_id, picked
+            sample = picked['terrainPick']
+            assert sample and sample['key'] == ground_key and sample['heightVerified'], picked
+            expected_site = (easting, northing, height)
+            expected_project = (easting - east_origin, height - height_origin, north_origin - northing)
+            point(sample['siteMetres'], expected_site, tolerance=.005)
+            point(sample['projectMetres'], expected_project, tolerance=.005)
+            assert math.isclose(sample['rawElevation'], height, rel_tol=0.0, abs_tol=.005), sample
+            map_pick = picked['siteMap']['pick']
+            assert map_pick and map_pick['elevationQualified'], picked
+            check_map_location(map_pick, (easting, northing), tolerance=.005)
+            assert math.isclose(map_pick['elevationMetres'], height, rel_tol=0.0, abs_tol=.005), map_pick
+            record = {'expectedEastNorthHeight': expected_site, 'terrainPick': sample, 'siteMapPick': map_pick,
+                      'gpuPickId': gpu_id, 'clipping': expected_clip}
+            if screenshot:
+                image = work / f'{label}.png'
+                editor.command('screenshot', path=str(image))
+                wait_for_png(editor, image)
+                receipt = image.with_suffix('.png.capture.json')
+                editor.wait(f'{label} capture receipt', receipt.is_file)
+                assert json.loads(receipt.read_bytes())['source'] == 'viewport', receipt
+                record['image'] = str(image)
+            records[label] = record
+
+        # Exact intersections of the surveyed triangles with an eastward ray.
+        # An existing map location activates linked updates on terrain clicks.
+        north, height = 63552.75, 307.15
+        front, back = 64236.5382352941, 64259.5320512821
+        locate_site_map(editor, (front, north))
+        aim(64232.25, north, height)
+        pick('unclipped', front, north, height, screenshot=True)
+        pick('box', back, north, height,
+             box={'min': (117., 0., -240.), 'max': (140., 20., -230.), 'invert': False}, screenshot=True)
+        pick('inverted-box', back, north, height,
+             box={'min': (102., 0., -240.), 'max': (117., 20., -230.), 'invert': True}, screenshot=True)
+
+        # Each clipping rule removes a different nearer crossing on this ray.
+        north, height = 63461.75, 308.55
+        front, middle, back = 63924.4662162162, 63955.4166666667, 63971.4166666667
+        aim(63920.25, north, height)
+        box = {'min': (-181., 0., -150.), 'max': (-171., 20., -140.), 'invert': True}
+        section = (1., 0., 0., 191.)
+        pick('combined-box-control', front, north, height, box=box)
+        pick('combined-section-control', middle, north, height, section=section)
+        pick('section-and-box', back, north, height, box=box, section=section, screenshot=True)
+
+    report = {'build': opened['build'], 'workspace': str(staged), 'terrain': ground_key,
+              'validationLog': str(editor.log), 'picks': records}
+    (work / 'results.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
 
 
 def expect_terrain_rollback(editor, committed, key, settings):
@@ -3056,12 +3182,14 @@ def main():
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--probe-exe', type=Path)
     parser.add_argument('--expected-revision')
+    parser.add_argument('--validation-layer-dir', type=Path, help='Pin validation layers for the terrain clip replay')
     workflow = parser.add_mutually_exclusive_group()
     workflow.add_argument('--site-only', action='store_true', help='Run only the site reference frame replay')
     workflow.add_argument('--site-review-only', action='store_true', help='Run the combined offline site review and relocation')
     workflow.add_argument('--coordination-survey-only', action='store_true',
                           help='Run the mixed-unit clash review and the registered surface comparison')
     workflow.add_argument('--terrain-only', action='store_true', help='Run only the terrain crop replay')
+    workflow.add_argument('--terrain-clip-only', action='store_true', help='Run only the Belval clipped terrain picking replay')
     workflow.add_argument('--earthworks-only', action='store_true', help='Run only the terrain cut and fill replay')
     workflow.add_argument('--section-only', action='store_true', help='Run only the shared entrance section replay')
     workflow.add_argument('--survey-section-only', action='store_true', help='Run only registered observations in site sections')
@@ -3081,6 +3209,9 @@ def main():
     print(f'Evidence {work}', flush=True)
     executable = args.probe_exe or build_probe(args.build_dir.resolve(strict=True), work)
     executable = executable.resolve(strict=True)
+    if args.terrain_clip_only:
+        exercise_terrain_clip(executable, work / 'terrain-clip', args.expected_revision, args.validation_layer_dir)
+        return
     if args.coordination_survey_only:
         exercise_coordination_review(executable, work / 'coordination', args.expected_revision)
         exercise_survey_deviation(executable, work / 'survey-deviation', args.expected_revision)

@@ -291,7 +291,7 @@ struct SurfaceMarch {
 }
 
 void FindIntersection(const Grid& grid, const PixelRay& ray, uint32_t x, uint32_t y,
-                      double first, double last, double ignoreThrough,
+                      double first, double last, double ignoreThrough, const auto& includeHit,
                       std::optional<SurfaceIntersection>& closest) {
   const auto slopes = planes(grid, x, y);
   const glm::dvec2 cell{static_cast<double>(x), static_cast<double>(y)};
@@ -316,8 +316,8 @@ void FindIntersection(const Grid& grid, const PixelRay& ray, uint32_t x, uint32_
       return;
     const auto bounded = glm::clamp(local, glm::dvec2(0.0), glm::dvec2(1.0));
     const double height = evaluatePlane(slopes.a, slope, bounded);
-    if (std::isfinite(height))
-      closest = SurfaceIntersection{parameter, cell + bounded, height};
+    const SurfaceIntersection candidate{parameter, cell + bounded, height};
+    if (std::isfinite(height) && includeHit(candidate)) closest = candidate;
   };
   test(slopes.firstSlope, true);
   test(slopes.secondSlope, false);
@@ -402,7 +402,7 @@ void AppendSectionCell(const Grid& grid, const glm::dmat4& projectFromGrid, cons
 }
 
 [[nodiscard]] SurfaceMarch MarchSurface(const Grid& grid, PixelRay ray, double first,
-                                       double last, double ignoreThrough) {
+                                       double last, double ignoreThrough, const auto& includeHit) {
   const auto maxPixel = glm::dvec2(grid.view.width - 1u, grid.view.height - 1u);
   // Move the numerical origin to the first active pixel before visiting cells.
   ray.start = glm::clamp(ray.at(first), glm::dvec2(0.0), maxPixel);
@@ -421,7 +421,7 @@ void AppendSectionCell(const Grid& grid, const glm::dmat4& projectFromGrid, cons
     const auto snapped = grid.snap(edge, grid.projected(edge));
     for (const auto y : incidentCells(snapped.y, grid.view.height))
       for (const auto x : incidentCells(snapped.x, grid.view.width))
-        if (grid.completeCell(x, y)) FindIntersection(grid, ray, x, y, t, t, ignoreThrough, hit);
+        if (grid.completeCell(x, y)) FindIntersection(grid, ray, x, y, t, t, ignoreThrough, includeHit, hit);
   };
   SurfaceMarch result{};
   double segmentStart = 0.0;
@@ -437,7 +437,7 @@ void AppendSectionCell(const Grid& grid, const glm::dmat4& projectFromGrid, cons
         for (const auto x : column.currentCells()) {
           if (!grid.completeCell(x, y)) continue;
           covered = true;
-          FindIntersection(grid, ray, x, y, segmentStart, segmentEnd, ignoreThrough, result.hit);
+          FindIntersection(grid, ray, x, y, segmentStart, segmentEnd, ignoreThrough, includeHit, result.hit);
         }
       }
       if (!covered && segmentStart < segmentEnd && !result.missing) result.missing = first + segmentStart;
@@ -456,7 +456,7 @@ void AppendSectionCell(const Grid& grid, const glm::dmat4& projectFromGrid, cons
 }
 
 [[nodiscard]] TerrainSightline TraceSurface(const TerrainGridView& view, const glm::dmat4& projectFromGrid,
-    glm::dvec3 origin, glm::dvec3 direction, double limit) {
+    glm::dvec3 origin, glm::dvec3 direction, double limit, const TerrainHitFilter& includeHit = {}) {
   const Grid grid(view);
   if (!grid.hasCells() || !finite(origin) || !finite(direction) || direction == glm::dvec3(0.0))
     return {.firstMissingParameter = 0.0};
@@ -484,15 +484,24 @@ void AppendSectionCell(const Grid& grid, const glm::dmat4& projectFromGrid, cons
       !ClipRayAxis(ray.start.y, ray.direction.y, view.height - 1u, first, last) ||
       !std::isfinite(first))
     return {.firstMissingParameter = 0.0};
+  const auto toHit = [&](const SurfaceIntersection& candidate) {
+    const auto location = grid.projected(candidate.pixel);
+    const auto position = linear * glm::dvec3(location, candidate.height) + translation;
+    return TerrainSurfaceHit{position, location.x, location.y, candidate.height, candidate.t};
+  };
+  const auto includeCandidate = [&](const SurfaceIntersection& candidate) {
+    if (!includeHit) return true;
+    const auto position = toHit(candidate).projectPosition;
+    return finite(position) && includeHit(position);
+  };
   const auto found = MarchSurface(grid, ray, first, last,
-      sightline ? kGridEpsilon : -std::numeric_limits<double>::infinity());
+      sightline ? kGridEpsilon : -std::numeric_limits<double>::infinity(), includeCandidate);
   TerrainSightline result{.firstMissingParameter = found.missing};
   if (first > 0.0) result.firstMissingParameter = 0.0;
   if (found.hit && std::isfinite(found.hit->t)) {
-    const auto location = grid.projected(found.hit->pixel);
-    const auto position = linear * glm::dvec3(location, found.hit->height) + translation;
-    if (finite(position))
-      result.obstruction = TerrainSurfaceHit{position, location.x, location.y, found.hit->height, found.hit->t};
+    const auto hit = toHit(*found.hit);
+    if (finite(hit.projectPosition))
+      result.obstruction = hit;
     else if (!result.firstMissingParameter)
       result.firstMissingParameter = found.hit->t;
   }
@@ -557,8 +566,14 @@ std::optional<double> SampleTerrainElevation(const TerrainGridView& view, double
 
 std::optional<TerrainSurfaceHit> PickTerrainSurface(const TerrainGridView& view,
     const glm::dmat4& projectFromGrid, glm::dvec3 rayOrigin, glm::dvec3 rayDirection) {
+  return PickTerrainSurface(view, projectFromGrid, rayOrigin, rayDirection, {});
+}
+
+std::optional<TerrainSurfaceHit> PickTerrainSurface(const TerrainGridView& view,
+    const glm::dmat4& projectFromGrid, glm::dvec3 rayOrigin, glm::dvec3 rayDirection,
+    const TerrainHitFilter& includeHit) {
   return TraceSurface(view, projectFromGrid, rayOrigin, rayDirection,
-                      std::numeric_limits<double>::infinity()).obstruction;
+                      std::numeric_limits<double>::infinity(), includeHit).obstruction;
 }
 
 TerrainSightline TraceTerrainSightline(const TerrainGridView& view,

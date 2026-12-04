@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <stop_token>
@@ -58,10 +59,16 @@ struct TerrainSightline {
 [[nodiscard]] std::optional<double> SampleTerrainElevation(const TerrainGridView& grid,
     double easting, double northing);
 
+using TerrainHitFilter = std::function<bool(const glm::dvec3& projectPosition)>;
+
 // Pick the first intersection with the complete original raster cells. The
 // direction need not be normalized. The parameter is relative to that direction.
+// If supplied, the filter receives each candidate's exact project position.
 [[nodiscard]] std::optional<TerrainSurfaceHit> PickTerrainSurface(const TerrainGridView& grid,
     const glm::dmat4& projectFromGrid, glm::dvec3 rayOrigin, glm::dvec3 rayDirection);
+[[nodiscard]] std::optional<TerrainSurfaceHit> PickTerrainSurface(const TerrainGridView& grid,
+    const glm::dmat4& projectFromGrid, glm::dvec3 rayOrigin, glm::dvec3 rayDirection,
+    const TerrainHitFilter& includeHit);
 
 // Trace the camera-to-target segment through the original surface triangles.
 // Parameters are fractions of the segment. Missing evidence includes areas

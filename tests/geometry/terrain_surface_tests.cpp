@@ -222,6 +222,67 @@ TEST(TerrainSurfaceTests, ObliqueRayUsesOriginalTrianglesDespiteCoarseGeometry) 
   EXPECT_NEAR(glm::distance(sightline.obstruction->projectPosition, expected), 0.0, 1e-8);
 }
 
+glm::dmat4 UnitTerrainToProject() {
+  glm::dmat4 project(1.0);
+  project[1] = {0.0, 0.0, -1.0, 0.0};
+  project[2] = {0.0, 1.0, 0.0, 0.0};
+  return project;
+}
+
+TEST(TerrainSurfaceTests, FilterCanSelectTheSecondIntersectionInOneCell) {
+  const std::array<double, 4> heights{0.0, 2.0, 2.0, 0.0};
+  const TerrainGridView grid{2, 2, {0, 1, 0, 0, 0, 1}, heights, {}};
+  const auto project = UnitTerrainToProject();
+  const glm::dvec3 origin{0.0, 0.5, -0.5};
+  const glm::dvec3 direction{1.0, 0.0, 0.0};
+
+  // The ray crosses both slopes of this cell at project X = .25 and .75.
+  const auto nearest = PickTerrainSurface(grid, project, origin, direction);
+  ASSERT_TRUE(nearest);
+  EXPECT_DOUBLE_EQ(nearest->rayParameter, 0.25);
+
+  const auto visible = PickTerrainSurface(grid, project, origin, direction,
+      [](const glm::dvec3& position) { return position.x >= 0.75; });
+  ASSERT_TRUE(visible);
+  EXPECT_DOUBLE_EQ(visible->rayParameter, 0.75);
+  EXPECT_EQ(visible->projectPosition, glm::dvec3(0.75, 0.5, -0.5));
+  EXPECT_DOUBLE_EQ(visible->easting, 0.75);
+  EXPECT_DOUBLE_EQ(visible->northing, 0.5);
+  EXPECT_DOUBLE_EQ(visible->elevation, 0.5);
+}
+
+TEST(TerrainSurfaceTests, FilterSkipsClippedCellsAndPreservesUnfilteredSightline) {
+  const std::array<double, 10> heights{0, 2, 0, 2, 0, 0, 2, 0, 2, 0};
+  const TerrainGridView grid{5, 2, {0, 1, 0, 0, 0, 1}, heights, {}};
+  const auto project = UnitTerrainToProject();
+  const glm::dvec3 origin{-0.25, 0.5, -0.5};
+  const glm::dvec3 direction{2.0, 0.0, 0.0};
+  const auto insideBox = [](const glm::dvec3& position) {
+    return position.x >= 1.75 && position.x <= 2.25;
+  };
+
+  const auto inside = PickTerrainSurface(grid, project, origin, direction, insideBox);
+  ASSERT_TRUE(inside);
+  EXPECT_DOUBLE_EQ(inside->rayParameter, 1.0);
+  EXPECT_EQ(inside->projectPosition, glm::dvec3(1.75, 0.5, -0.5));
+
+  // The section removes the first crossing and the inverted box removes the
+  // two on its faces, leaving the far slope in the fourth cell.
+  const auto outside = PickTerrainSurface(grid, project, origin, direction,
+      [&](const glm::dvec3& position) { return position.x >= 1.0 && !insideBox(position); });
+  ASSERT_TRUE(outside);
+  EXPECT_DOUBLE_EQ(outside->rayParameter, 2.0);
+  EXPECT_EQ(outside->projectPosition, glm::dvec3(3.75, 0.5, -0.5));
+  EXPECT_FALSE(PickTerrainSurface(grid, project, origin, direction,
+      [](const glm::dvec3& position) { return position.x >= 4.0; }));
+
+  const auto sightline = TraceTerrainSightline(grid, project, {0.0, 0.5, -0.5}, {4.0, 0.5, -0.5});
+  ASSERT_TRUE(sightline.obstruction);
+  EXPECT_FALSE(sightline.firstMissingParameter);
+  EXPECT_DOUBLE_EQ(sightline.obstruction->rayParameter, 0.0625);
+  EXPECT_EQ(sightline.obstruction->projectPosition, glm::dvec3(0.25, 0.5, -0.5));
+}
+
 TEST(TerrainSurfaceTests, FiniteSightlineGainsAndLosesCoverageAcrossAKnownRidge) {
   std::array<double, 21> heights{};
   const TerrainGridView grid{7, 3, {0, 1, 0, 0, 0, 1}, heights, {}};
