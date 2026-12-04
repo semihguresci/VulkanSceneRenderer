@@ -330,15 +330,42 @@ def listed_runtime_dlls(manifest):
             if name.casefold().endswith(".dll") and not any(ch in name for ch in "/\\:\0")}
 
 
+def verify_diagnostic_manifest(component, executable, invalid_reason=None, *, check_status=True):
+    path = executable.parent / "build-info.json"
+    if invalid_reason is not None:
+        require(component.get("packageManifest") == {"status": "invalid", "reason": invalid_reason},
+                f"Incorrect damaged manifest diagnostic for {path}: {component}")
+        error = component["error"]
+        require(error["stage"] == "package-manifest" and error["message"] and error["action"]
+                and "package" not in component and "executableInventory" not in component,
+                f"Missing actionable manifest failure, or invalid manifest supplied package data: {path}")
+        return {}
+    present = path.is_file()
+    manifest = read_json(path) if present else {}
+    if check_status:
+        require(component.get("packageManifest") == {"status": "loaded" if present else "not-present"},
+                f"Incorrect package manifest status for {path}: {component}")
+        if not present:
+            require(component.get("executableInventory", {}).get("status") == "not-listed",
+                    f"Executable inventory was attributed to an absent manifest: {path}")
+    metadata = {key: manifest[key] for key in ("version", "source_commit", "configuration", "platform", "vulkan_api")
+                if key in manifest}
+    require(component.get("package") == (metadata or None), f"Diagnostics used the wrong package manifest: {path}")
+    return manifest
+
+
 def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="ready", output_status="writable",
              check_shader_inventory=True, check_runtime_dll_inventory=True, build_mismatches=(),
-             missing_dlls=(), changed_dlls=()):
-    run.run(report.stem, cli, "diagnose", "--output", report, "--recipe", recipe, "--dataset-output", target, expected=expected)
+             missing_dlls=(), changed_dlls=(), renderer_path=None, manifest_errors=None, check_package_manifest=True):
+    renderer_args = ("--renderer", renderer_path) if renderer_path is not None else ()
+    renderer_path = renderer_path or cli.parent / "VulkanSceneRenderer.exe"
+    run.run(report.stem, cli, "diagnose", "--output", report, "--recipe", recipe, "--dataset-output", target,
+            *renderer_args, expected=expected)
     document = read_json(report)
     require((document["schema"], document["version"], document["ok"]) ==
             ("container.capture-diagnostics", 1, expected == 0), f"Unexpected explicit diagnostics report: {report}")
     require(document["captureApp"]["build"] == fingerprint(cli)
-            and document["renderer"]["executable"] == fingerprint(cli.parent / "VulkanSceneRenderer.exe")
+            and document["renderer"]["executable"] == fingerprint(renderer_path)
             and document["renderer"]["status"] == renderer_status
             and document["recipe"]["supportedSchema"] == "container.sensor-capture-recipe"
             and document["recipe"]["status"] == "valid" and document["recipe"]["supportedVersion"] == 1,
@@ -349,6 +376,7 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
     failure_stage = ("package-runtime-dlls" if dll_inventory_failure else {
         "unsupported-device": "vulkan-device", "unsupported-loader": "vulkan-loader",
         "startup-failed": "renderer-startup", "mismatched-executable": "package-executable",
+        "invalid-package-manifest": "package-manifest",
     }.get(renderer_status))
     if failure_stage:
         require(device is None and not backends["vulkanOffscreen"]["enabled"] and not backends["deferredRaster"]["supported"]
@@ -362,25 +390,23 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
         error = renderer["error"]
         require(error["stage"] == "package-build" and error["mismatchedFields"] == list(build_mismatches)
                 and error["message"] and error["action"], f"Missing actionable build mismatch in {report}")
-    renderer_not_started = dll_inventory_failure or renderer_status in ("startup-failed", "mismatched-executable")
+    renderer_manifest_invalid = renderer_status == "invalid-package-manifest"
+    renderer_not_started = (dll_inventory_failure or renderer_manifest_invalid or
+                            renderer_status in ("startup-failed", "mismatched-executable"))
     if renderer_not_started:
         require(renderer.get("build") is None, f"Diagnostics reported a native build without a renderer startup: {report}")
-    manifest_path = cli.parent / "build-info.json"
-    manifest = read_json(manifest_path) if manifest_path.is_file() else {}
-    shader_scope = "core-sensor-shaders"
-    if manifest_path.is_file():
-        if any(name.startswith("spv_shaders/") and name.endswith(".spv") for name in manifest.get("runtime_sha256", {})):
-            shader_scope = "packaged-shader-inventory"
-        expected_package = {key: manifest[key] for key in ("version", "source_commit", "configuration", "platform", "vulkan_api")
-                            if key in manifest}
-        require(document["captureApp"].get("package") == renderer.get("package") == (expected_package or None),
-                f"Diagnostics did not use the installed package manifest: {report}")
-        if not renderer_not_started:
-            differences = tuple(field for field, embedded in (("source_commit", "revision"), ("configuration", "configuration"))
-                                if field in expected_package and renderer["build"].get(embedded) != expected_package[field])
-            require(differences == build_mismatches, f"Unexpected package build metadata differences in {report}: {differences}")
+    manifest_errors = manifest_errors or {}
+    verify_diagnostic_manifest(document["captureApp"], cli, manifest_errors.get("captureApp"), check_status=check_package_manifest)
+    manifest = verify_diagnostic_manifest(renderer, renderer_path, manifest_errors.get("renderer"), check_status=check_package_manifest)
+    if renderer_manifest_invalid:
+        require("shaderInventory" not in renderer and "runtimeDllInventory" not in renderer,
+                f"Diagnostics derived inventories from an invalid renderer manifest: {report}")
+    if not renderer_not_started:
+        differences = tuple(field for field, embedded in (("source_commit", "revision"), ("configuration", "configuration"))
+                            if field in manifest and renderer["build"].get(embedded) != manifest[field])
+        require(differences == build_mismatches, f"Unexpected package build metadata differences in {report}: {differences}")
     dll_inventory = renderer.get("runtimeDllInventory")
-    if check_runtime_dll_inventory:
+    if check_runtime_dll_inventory and not renderer_manifest_invalid:
         require(dll_inventory == {
             "scope": "packaged-runtime-dll-inventory" if listed_runtime_dlls(manifest) else "not-listed",
             "missing": list(missing_dlls), "changed": list(changed_dlls),
@@ -388,6 +414,9 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
     require(document["output"]["status"] == output_status and (output_status != "unwritable" or document["output"]["action"]),
             f"Missing requested output capability in {report}")
     if renderer_status == "ready" and check_shader_inventory:
+        has_indexed_shaders = any(name.startswith("spv_shaders/") and name.endswith(".spv")
+                                  for name in manifest.get("runtime_sha256", {}))
+        shader_scope = "packaged-shader-inventory" if has_indexed_shaders else "core-sensor-shaders"
         inventory = renderer["shaderInventory"]
         require(inventory["scope"] == shader_scope
                 and inventory["missing"] == inventory["changed"] == [], f"Incomplete runtime shader inventory in {report}")
@@ -395,6 +424,8 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
     receipt = {"path": str(report), "sha256": sha256(report)}
     if dll_inventory is not None:
         receipt["runtimeDllInventory"] = dll_inventory
+    if check_package_manifest:
+        receipt["packageManifests"] = {key: document[key]["packageManifest"] for key in ("captureApp", "renderer")}
     return receipt
 
 
@@ -556,6 +587,44 @@ def runtime_dll_inventory_failure_checks(run, runtime, recipe, manifest):
     return failures
 
 
+def package_manifest_failure_checks(run, runtime, recipe):
+    detached = run.directory / "damaged package manifest runtime"
+    detached.mkdir()
+    copy_diagnostic_binaries(runtime, detached)
+    shutil.copytree(runtime / "spv_shaders", detached / "spv_shaders")
+    manifest_path = detached / "build-info.json"
+    original_manifest = runtime / manifest_path.name
+    original_hash = sha256(original_manifest) if original_manifest.is_file() else None
+    cli, renderer = runtime / "ContainerCapture.exe", runtime / "VulkanSceneRenderer.exe"
+    detached_cli, detached_renderer = detached / cli.name, detached / renderer.name
+
+    def witness(label, capture, *, selected=None, cli_error=None, renderer_error=None):
+        reasons = {name: reason for name, reason in (("captureApp", cli_error), ("renderer", renderer_error)) if reason}
+        result = diagnose(run, capture, recipe, run.directory / f"{label} batch", run.directory / f"{label}-diagnostics.json",
+                          expected=int(bool(reasons)), renderer_path=selected, manifest_errors=reasons,
+                          renderer_status="invalid-package-manifest" if renderer_error else "ready")
+        document = read_json(Path(result["path"]))
+        return {**result, "errors": {name: document[name]["error"] for name in reasons}}
+
+    manifest_path.write_bytes(b'{"runtime_sha256":')
+    both = witness("truncated-package-manifest", detached_cli, cli_error="invalid-json", renderer_error="invalid-json")
+    manifest_path.write_bytes(b"{}\x00trailing bytes")
+    nul = witness("nul-package-manifest", detached_cli, cli_error="invalid-json", renderer_error="invalid-json")
+    write_json(manifest_path, [])
+    capture_only = witness("invalid-capture-manifest", detached_cli, selected=renderer, cli_error="invalid-root")
+    write_json(manifest_path, {"runtime_sha256": []})
+    renderer_only = witness("invalid-renderer-manifest", cli, selected=detached_renderer, renderer_error="invalid-field")
+    manifest_path.unlink()
+    manifest_path.mkdir()
+    directory = witness("directory-package-manifest", cli, selected=detached_renderer, renderer_error="not-regular-file")
+    manifest_path.rmdir()
+    developer = witness("no-package-manifest", detached_cli)
+    require((sha256(original_manifest) if original_manifest.is_file() else None) == original_hash,
+            "The detached manifest tests changed the original package manifest")
+    return {"truncatedPeerManifest": both, "nulByte": nul, "captureOnly": capture_only, "rendererOnly": renderer_only,
+            "notRegularFile": directory, "developerRuntime": developer}
+
+
 def failed_runtime_checks(run, runtime, recipe, unsupported_icd, old_loader):
     cli = runtime / "ContainerCapture.exe"
     no_icd = run.directory / "absent Vulkan driver.json"
@@ -600,6 +669,7 @@ def failed_runtime_checks(run, runtime, recipe, unsupported_icd, old_loader):
     dll_failures = runtime_dll_inventory_failure_checks(run, runtime, recipe, manifest)
     if dll_failures:
         failures["packageRuntimeDlls"] = dll_failures
+    failures["packageManifests"] = package_manifest_failure_checks(run, runtime, recipe)
     if shader_key in manifest.get("runtime_sha256", {}):
         original_digest = sha256(original)
         for path in original.parent.glob("*.spv"):
@@ -671,7 +741,7 @@ def exercise(run, runtime, recipe, exporter, user_output, *, negative_case, unsu
     require(plan["recipe"]["sha256"] == sha256(recipe) and plan["renderer"]["executable"] == fingerprint(renderer),
             "Plan used an unexpected recipe or renderer")
     report = diagnose(run, cli, recipe, batch, run.directory / "diagnostics.json", check_shader_inventory=not legacy_install,
-                      check_runtime_dll_inventory=not legacy_install)
+                      check_runtime_dll_inventory=not legacy_install, check_package_manifest=not legacy_install)
     if negative_case:
         # A regular file in place of the parent blocks creation for any account.
         sentinel = run.directory / "existing user file.txt"
