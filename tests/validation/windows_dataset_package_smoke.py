@@ -316,7 +316,7 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
     renderer = document["renderer"]
     device, backends = document["device"], document["backends"]
     failure_stage = {"unsupported-device": "vulkan-device", "unsupported-loader": "vulkan-loader",
-                     "startup-failed": "renderer-startup"}.get(renderer_status)
+                     "startup-failed": "renderer-startup", "mismatched-executable": "package-executable"}.get(renderer_status)
     if failure_stage:
         require(device is None and not backends["vulkanOffscreen"]["enabled"] and not backends["deferredRaster"]["supported"]
                 and renderer["error"]["stage"] == failure_stage and renderer["error"]["message"] and renderer["error"]["action"],
@@ -329,7 +329,8 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
         error = renderer["error"]
         require(error["stage"] == "package-build" and error["mismatchedFields"] == list(build_mismatches)
                 and error["message"] and error["action"], f"Missing actionable build mismatch in {report}")
-    if renderer_status == "startup-failed":
+    renderer_not_started = renderer_status in ("startup-failed", "mismatched-executable")
+    if renderer_not_started:
         require(renderer.get("build") is None, f"Diagnostics reported a native build without a renderer startup: {report}")
     manifest_path = cli.parent / "build-info.json"
     shader_scope = "core-sensor-shaders"
@@ -341,7 +342,7 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
                             if key in manifest}
         require(document["captureApp"].get("package") == renderer.get("package") == (expected_package or None),
                 f"Diagnostics did not use the installed package manifest: {report}")
-        if renderer_status != "startup-failed":
+        if not renderer_not_started:
             differences = tuple(field for field, embedded in (("source_commit", "revision"), ("configuration", "configuration"))
                                 if field in expected_package and renderer["build"].get(embedded) != expected_package[field])
             require(differences == build_mismatches, f"Unexpected package build metadata differences in {report}: {differences}")
@@ -413,6 +414,46 @@ def loader_failure_checks(run, runtime, recipe, old_loader):
     return failures
 
 
+def executable_inventory_failure_checks(run, runtime, recipe, manifest):
+    inventory = manifest.get("runtime_sha256", {})
+    executables = {"captureApp": "ContainerCapture.exe", "renderer": "VulkanSceneRenderer.exe"}
+    failures = {}
+    for component, name in executables.items():
+        if name not in inventory:
+            continue
+        label = f"modified-{name.removesuffix('.exe').lower()}"
+        detached = run.directory / (label + " runtime")
+        detached.mkdir()
+        copy_diagnostic_binaries(runtime, detached)
+        shutil.copytree(runtime / "spv_shaders", detached / "spv_shaders")
+        original = fingerprint(runtime / name)
+        changed = detached / name
+        require(original["sha256"] == inventory[name] and fingerprint(changed) == original,
+                f"The executable control must start from a verified package file: {name}")
+        marker = b"\nDetached executable inventory test\n"
+        with changed.open("ab") as stream:
+            stream.write(marker)
+        actual = fingerprint(changed)
+        require(actual["byteSize"] == original["byteSize"] + len(marker) and actual["sha256"] != original["sha256"],
+                f"The executable control did not change the copied file: {name}")
+
+        report = run.directory / (label + "-diagnostics.json")
+        observed = diagnose(run, detached / executables["captureApp"], recipe, run.directory / (label + " batch"), report,
+                            expected=1, renderer_status="mismatched-executable" if component == "renderer" else "ready")
+        document = read_json(report)
+        for field, executable in executables.items():
+            expected_hash = inventory.get(executable)
+            status = "mismatched" if field == component else "matched" if expected_hash is not None else "not-listed"
+            require(document[field]["executableInventory"] == {
+                "status": status, "expectedSha256": expected_hash, "actualSha256": sha256(detached / executable),
+            }, f"Diagnostics did not identify the right executable mismatch: {report}")
+        error = document[component]["error"]
+        require(error["stage"] == "package-executable" and error["message"] and error["action"]
+                and fingerprint(runtime / name) == original, f"Missing actionable executable mismatch or changed package file: {report}")
+        failures[component] = {**observed, "executable": name, "original": original, "modified": actual, "error": error}
+    return failures
+
+
 def failed_runtime_checks(run, runtime, recipe, unsupported_icd, old_loader):
     cli = runtime / "ContainerCapture.exe"
     no_icd = run.directory / "absent Vulkan driver.json"
@@ -451,6 +492,9 @@ def failed_runtime_checks(run, runtime, recipe, unsupported_icd, old_loader):
     failures["incompleteShaders"] = {**missing, "onlyShader": unrelated, "inventory": renderer["shaderInventory"]}
     shader_key = f"spv_shaders/{unrelated}"
     manifest = read_json(manifest_path) if manifest_path.is_file() else {}
+    executable_failures = executable_inventory_failure_checks(run, runtime, recipe, manifest)
+    if executable_failures:
+        failures["packageExecutables"] = executable_failures
     if shader_key in manifest.get("runtime_sha256", {}):
         original_digest = sha256(original)
         for path in original.parent.glob("*.spv"):
