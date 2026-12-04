@@ -480,22 +480,39 @@ def write_fixture_npy(path, shape, dtype, pixels):
     path.write_bytes(b"\x93NUMPY\x01\x00" + len(header).to_bytes(2, "little") + header + pixels)
 
 
+def sdk_camera_rows(background, wall):
+    width, height = RESOLUTION
+    background_row = background * width
+    wall_row = background * (width // 4) + wall * (width // 2) + background * (width // 4)
+    return [wall_row if height // 4 <= y < 3 * height // 4 else background_row for y in range(height)]
+
+
+def sdk_rgb_rows(*, alpha=False):
+    background = bytes((20, 20, 20, 101) if alpha else (20, 20, 20))
+    wall = bytes((200, 28, 12, 223) if alpha else (200, 28, 12))
+    rows = sdk_camera_rows(background, wall)
+    width, height = RESOLUTION
+    center = height // 2
+    start = (width // 2) * len(wall)
+    # One labelled neutral pixel distinguishes the label count from the red count.
+    rows[center] = rows[center][:start] + background + rows[center][start + len(wall):]
+    return rows
+
+
+def write_fixture_rgb_png(path, rows):
+    class RgbRows(list):
+        shape = (RESOLUTION[1], RESOLUTION[0], 3)
+
+    _write_rgb_png(path, RgbRows(map(memoryview, rows)))
+
+
 def sdk_render_artifacts(evidence):
     # Create aligned synthetic RGB and semantic pixels without importing NumPy or Kit.
     width, height = RESOLUTION
-
-    def rows(background, wall):
-        background_row = background * width
-        wall_row = background * (width // 4) + wall * (width // 2) + background * (width // 4)
-        return [wall_row if height // 4 <= y < 3 * height // 4 else background_row for y in range(height)]
-
-    class RgbRows(list):
-        shape = (height, width, 3)
-
-    rgb = rows(bytes((20, 20, 20)), bytes((200, 28, 12)))
-    _write_rgb_png(evidence / "rgb.png", RgbRows(map(memoryview, rgb)))
+    rgb = sdk_rgb_rows()
+    write_fixture_rgb_png(evidence / "rgb.png", rgb)
     write_fixture_npy(evidence / "rgba.npy", (height, width, 3), "|u1", b"".join(rgb))
-    ids = b"".join(rows(bytes(4), (2).to_bytes(4, "little")))
+    ids = b"".join(sdk_camera_rows(bytes(4), (2).to_bytes(4, "little")))
     write_fixture_npy(evidence / "semantic-ids.npy", (height, width), "<u4", ids)
     write_json(evidence / "semantic-info.json", {"idToLabels": {"0": {"class": "BACKGROUND"}, "2": {"class": "wall"}}})
     return {name: sdk_fingerprint(evidence / name)
@@ -545,7 +562,7 @@ def sdk_completion_receipt(directory, bundle, backend, artifacts):
         "renderWitness": {"resolution": list(RESOLUTION), "renderUpdates": 1, "kitSeconds": 0.,
                           "cameraPath": "/__ContainerIsaacValidation/Camera", "expectedRedWallClasses": ["wall"],
                           "matchingSemanticIds": [2], "centerRegionLabelPixels": center_pixels,
-                          "centerRegionRedLabelPixels": center_pixels, "minimumLabelPixels": 64, "minimumRedLabelPixels": 64,
+                          "centerRegionRedLabelPixels": center_pixels - 1, "minimumLabelPixels": 64, "minimumRedLabelPixels": 64,
                           "labelRegionMedianRgb": [200., 28., 12.]},
         "renderArtifacts": artifacts,
     }
@@ -578,11 +595,23 @@ class SdkCompletionReceiptTests(BundleWorkspace):
         with patch("robotics_isaac_smoke.subprocess.run", side_effect=finish):
             return check_sdk_process(self.directory, self.output, backend, 900, bundle=self.bundle)
 
+    def rehash_artifacts(self, *names):
+        artifacts = {**self.artifacts, **{name: sdk_fingerprint(self.evidence / name) for name in names}}
+        return {**self.report, "renderArtifacts": artifacts}
+
     def test_sdk_process_accepts_complete_receipts_for_both_backends(self):
         for backend in ("isaac-sim", "isaac-lab"):
             with self.subTest(backend=backend):
                 receipt = sdk_completion_receipt(self.directory, self.bundle, backend, self.artifacts)
                 self.assertEqual(self.check_worker(receipt, backend=backend), receipt)
+
+    def test_sdk_process_accepts_rgba_and_inherited_labels(self):
+        width, height = RESOLUTION
+        write_fixture_npy(self.evidence / "rgba.npy", (height, width, 4), "|u1", b"".join(sdk_rgb_rows(alpha=True)))
+        write_json(self.evidence / "semantic-info.json",
+                   {"idToLabels": {"0": {"class": "BACKGROUND"}, "2": {"class": " WALL, floor "}}})
+        receipt = self.rehash_artifacts("rgba.npy", "semantic-info.json")
+        self.assertEqual(self.check_worker(receipt), receipt)
 
     def test_sdk_process_accepts_archived_four_ray_bundle(self):
         self.directory = self.directory.with_name("archived bundle")
@@ -643,6 +672,69 @@ class SdkCompletionReceiptTests(BundleWorkspace):
         artifact.write_bytes(bytes([original[0] ^ 1]) + original[1:])
         with self.assertRaises(RuntimeError):
             self.check_worker(self.report)
+
+    def test_sdk_process_rejects_rehashed_png_that_disagrees_with_rgb_array(self):
+        artifact = self.evidence / "rgb.png"
+        artifact.unlink()
+        write_fixture_rgb_png(artifact, sdk_camera_rows(bytes((20, 20, 20)), bytes((180, 28, 12))))
+        with self.assertRaises(RuntimeError):
+            self.check_worker(self.rehash_artifacts("rgb.png"))
+
+    def test_sdk_process_rejects_rehashed_arrays_with_wrong_shape_or_dtype(self):
+        width, height = RESOLUTION
+        for name, shape, dtype, pixels in (
+            ("rgba.npy", (height, width, 2), "|u1", bytes((200, 28)) * width * height),
+            ("rgba.npy", (height, width, 3), "|i1", b"".join(sdk_rgb_rows())),
+            ("semantic-ids.npy", (height, width), "<i4", b"".join(
+                sdk_camera_rows(bytes(4), (2).to_bytes(4, "little")))),
+        ):
+            with self.subTest(name=name, shape=shape, dtype=dtype):
+                artifact = self.evidence / name
+                original = artifact.read_bytes()
+                try:
+                    write_fixture_npy(artifact, shape, dtype, pixels)
+                    with self.assertRaises(RuntimeError):
+                        self.check_worker(self.rehash_artifacts(name))
+                finally:
+                    artifact.write_bytes(original)
+
+    def test_sdk_process_rejects_rehashed_invalid_semantic_map(self):
+        write_json(self.evidence / "semantic-info.json", {"idToLabels": [{"class": "wall"}]})
+        with self.assertRaises(RuntimeError):
+            self.check_worker(self.rehash_artifacts("semantic-info.json"))
+
+    def test_sdk_process_rejects_rehashed_semantic_class_unrelated_to_authored_wall(self):
+        write_json(self.evidence / "semantic-info.json",
+                   {"idToLabels": {"0": {"class": "BACKGROUND"}, "2": {"class": "slab"}}})
+        receipt = self.rehash_artifacts("semantic-info.json")
+        # A declaration from the worker cannot change the class authored on product #27.
+        receipt["renderWitness"] = {**self.report["renderWitness"], "expectedRedWallClasses": ["slab"]}
+        with self.assertRaises(RuntimeError):
+            self.check_worker(receipt)
+
+    def test_sdk_process_recomputes_worker_image_witnesses(self):
+        witness = self.report["renderWitness"]
+        for field, value in (
+            ("matchingSemanticIds", [3]),
+            ("centerRegionLabelPixels", witness["centerRegionLabelPixels"] - 1),
+            ("centerRegionRedLabelPixels", witness["centerRegionRedLabelPixels"] - 1),
+            ("labelRegionMedianRgb", [199., 28., 12.]),
+        ):
+            with self.subTest(field=field):
+                receipt = {**self.report, "renderWitness": {**witness, field: value}}
+                with self.assertRaises(RuntimeError):
+                    self.check_worker(receipt)
+
+    def test_sdk_process_rejects_matching_png_and_array_without_red_wall_pixels(self):
+        width, height = RESOLUTION
+        gray = bytes((20, 20, 20))
+        rows = sdk_camera_rows(gray, gray)
+        png = self.evidence / "rgb.png"
+        png.unlink()
+        write_fixture_rgb_png(png, rows)
+        write_fixture_npy(self.evidence / "rgba.npy", (height, width, 3), "|u1", b"".join(rows))
+        with self.assertRaises(RuntimeError):
+            self.check_worker(self.rehash_artifacts("rgb.png", "rgba.npy"))
 
     def test_sdk_process_rejects_failed_exit_despite_complete_success_receipt(self):
         with self.assertRaisesRegex(RuntimeError, "exited with code 19"):
