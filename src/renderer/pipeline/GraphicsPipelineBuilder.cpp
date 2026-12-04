@@ -1504,6 +1504,17 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
       .pipeline = pipelineManager_.createGraphicsPipeline(
           sectionGridDisplayPCI, "bim_section_display_grid_depth_pipeline")});
 
+  auto technicalDisplayDepthPCI = sectionGridDisplayPCI;
+  // This color-only pass compares sampled depth in the fragment shader.
+  technicalDisplayDepthPCI.pRasterizationState =
+      useNativeWireframe ? &wfFrontCullRaster : &wfFbFrontCullRaster;
+  pipelines.extraHandles.push_back({
+      .key = {RenderTechniqueId::ForwardRaster,
+              std::string(forwardRasterPipelineName(
+                  ForwardRasterPipelineId::BimTechnicalDisplayDepthFrontCull))},
+      .pipeline = pipelineManager_.createGraphicsPipeline(
+          technicalDisplayDepthPCI, "bim_technical_display_depth_front_cull_pipeline")});
+
   const uint32_t useLargePoints = device_->enabledFeatures().largePoints == VK_TRUE ? 1u : 0u;
   const VkSpecializationMapEntry pointSizeEntry{0, 0, sizeof(useLargePoints)};
   const VkSpecializationInfo pointSizeInfo{1, &pointSizeEntry, sizeof(useLargePoints), &useLargePoints};

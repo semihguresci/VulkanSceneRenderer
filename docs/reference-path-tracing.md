@@ -196,7 +196,7 @@ using fixed cameras and paired viewport and scene-linear captures.
 | Floor-plan linework | Drawn | Drawn | Drawn |
 | Section-plane grid, cap fill, hatching and section markers | Drawn when enabled and geometry is available | Drawn when enabled and geometry is available | Drawn when enabled and geometry is available |
 | Issue and clash markers | Drawn when enabled and geometry is available | Drawn in **Lit** when enabled and geometry is available | Drawn when enabled and geometry is available |
-| BIM elevation in Hidden line style | Depth-tested contours | Missing | Depth-tested contours |
+| BIM elevation contours in Hidden line or Technical style | Drawn | Drawn in **Lit** | Drawn |
 | Triangle-mesh selection outlines | Drawn | Drawn for selected BIM and primary glTF geometry in **Lit** | Drawn |
 | Triangle-mesh hover outlines | Drawn | Drawn for unselected BIM and primary glTF geometry in **Lit** | Drawn |
 | Native BIM points, line curves, and filled metric strokes | Drawn, including hover and selection | Drawn in **Lit** | Drawn, including hover and selection |
@@ -251,6 +251,15 @@ selection use their existing routes. **Standard error** and raw scene-linear
 EXR omit the overlay. Changing only the native layers' visibility preserves
 the raw pixels and accumulated samples.
 
+Both reference engines show **Hidden line** and **Technical** elevation
+contours in the **Lit** viewport, Viewport PNG, and Window PNG. **Hidden line**
+always uses depth. In **Technical**, turn off **Depth-tested lines** for X-ray
+contours. The depth test uses resolved depth from opaque and alpha-masked
+geometry, so contours remain visible through blended transparent surfaces.
+Both styles retain their line settings and follow the scene's clipping planes.
+Changing only the elevation style at a fixed camera preserves raw scene-linear
+EXR pixels and accumulated samples.
+
 Issue pins, BIM mesh hover outlines, native point and curve highlights, section-cap
 and cut-plane previews, and depth-tested elevation contours in Technical and
 Hidden line styles use their scene depth for transparency in both raster engines'
@@ -299,15 +308,18 @@ stable accumulation, and exact scene-linear EXR equality.
 python -B tests/validation/bim_annotation_runtime_regression.py --renderer <exe> --output <new-folder> --reference-sections-only
 ```
 
-Run the native primitive comparison on a device with both reference backends.
-It checks IFCX point and curve visibility, opaque occlusion, the filled
-interior of a clipped IFC stroke, and unchanged raw EXRs.
+Run the native primitive and elevation contour comparisons on a device with
+both reference backends. The primitive test checks IFCX point and curve
+visibility and the filled interior of a clipped IFC stroke. The elevation test
+checks Hidden line, depth-tested Technical, and Technical with depth testing
+off. Both check opaque occlusion and unchanged raw EXRs.
 
 ```powershell
 $renderer = 'out/build/windows-release/VulkanSceneRenderer.exe'
 $validationLayerDir = 'C:/VulkanSDK/<version>/Bin'
 $env:CONTAINER_RUN_GPU_BIM_FLOOR_PLAN = '1'
 python -B tests/validation/reference_bim_native_primitive_runtime_regression.py --renderer $renderer --output out/reference-bim-native --layer-dir $validationLayerDir
+python -B tests/validation/bim_technical_transparency_runtime_regression.py --reference-elevation --renderer $renderer --output out/reference-bim-elevation --layer-dir $validationLayerDir
 ```
 
 Run the focused marker checks with Vulkan validation layers on a device that

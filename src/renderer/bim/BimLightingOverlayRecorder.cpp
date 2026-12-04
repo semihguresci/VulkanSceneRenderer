@@ -1484,6 +1484,11 @@ bool presentsBimTechnicalLines(const FrameRecordParams &p) {
          p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimDisplayWireframeFrontCullPipeline) != VK_NULL_HANDLE;
 }
 
+bool referenceBimTechnicalLinesNeedDepth(const FrameRecordParams &p) {
+  const auto &style = p.bim.technicalElevation;
+  return referenceLitPresentationView(p) && style.enabled && style.depthTestLines;
+}
+
 bool hasMultisampleRasterWireframeOverlayDraws(const FrameRecordParams &p) {
   const auto &technical = p.bim.technicalElevation;
   const auto &wireframe = p.debug.wireframe;
@@ -1676,23 +1681,52 @@ bool recordWireframeOitOverlay(
 }
 
 void recordBimTechnicalPresentationLines(VkCommandBuffer cmd, const FrameRecordParams &p,
-                                        VkExtent2D extent, const DebugOverlayRenderer *debugOverlay) {
-  if (!presentsBimTechnicalLines(p) || !debugOverlay || !p.pushConstants.wireframe)
+                                        VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
+                                        bool resolvedDepthAvailable) {
+  const auto &style = p.bim.technicalElevation;
+  const bool reference = referenceLitPresentationView(p);
+  if (!debugOverlay || !p.pushConstants.wireframe ||
+      !(reference ? style.enabled : presentsBimTechnicalLines(p)))
     return;
 
-  const auto technique = p.runtime.activeTechnique;
-  const auto layout = p.pipelineLayout(technique, "wireframe");
-  if (!layout)
+  const bool depthTest = style.depthTestLines;
+  const auto technique = reference ? RenderTechniqueId::ForwardRaster : p.runtime.activeTechnique;
+  const auto layout = depthTest ? forwardRasterPipelineLayout(p, ForwardRasterPipelineLayoutId::BimFloorPlanDisplay)
+                                : p.pipelineLayout(technique, "wireframe");
+  if (!layout || (depthTest && !resolvedDepthAvailable))
     return;
-  const DeferredDebugOverlayPipelineHandles pipelines{
-      .wireframeNoDepth = p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimDisplayWireframePipeline),
-      .wireframeNoDepthFrontCull = p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimDisplayWireframeFrontCullPipeline)};
-  const auto &style = p.bim.technicalElevation;
+
+  DeferredDebugOverlayPipelineHandles pipelines{};
+  if (depthTest) {
+    pipelines.wireframeDepth = forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimSectionDisplayGridDepth);
+    pipelines.wireframeDepthFrontCull =
+        forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimTechnicalDisplayDepthFrontCull);
+  } else {
+    pipelines.wireframeNoDepth = p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimDisplayWireframePipeline);
+    pipelines.wireframeNoDepthFrontCull =
+        p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimDisplayWireframeFrontCullPipeline);
+  }
   const auto lighting = buildDeferredLightingFrameState({
       .wireframeSupported = true,
-      .bimTechnicalElevation = {.enabled = true, .depthTestLines = false, .lineColor = style.lineColor,
+      .bimTechnicalElevation = {.enabled = style.enabled, .hiddenLineOverlay = style.hiddenLineOverlay,
+                                .depthTestLines = depthTest, .lineColor = style.lineColor,
                                 .lineWidth = style.lineWidth, .overlayIntensity = style.overlayIntensity},
-      .pipelines = {.wireframeNoDepth = true}});
+      .pipelines = {.wireframeDepth = pipelines.wireframeDepth != VK_NULL_HANDLE,
+                    .wireframeNoDepth = pipelines.wireframeNoDepth != VK_NULL_HANDLE}});
+  if (!lighting.bimTechnicalElevationEnabled)
+    return;
+
+  auto pushConstants = *p.pushConstants.wireframe;
+  pushConstants.viewFlags = kWireframeUnjitteredCamera;
+  if (reference)
+    pushConstants.useObjectColor = 0u;
+  if (p.pushConstants.bindless) {
+    pushConstants.sectionPlaneEnabled = p.pushConstants.bindless->sectionPlaneEnabled;
+    pushConstants.sectionPlane = p.pushConstants.bindless->sectionPlane;
+  }
+  if (depthTest && !bindBimPresentationDepth(cmd, p, extent, layout, pushConstants))
+    return;
+
   const auto sceneSet = p.descriptorSet(technique, "scene-descriptor-set");
   const auto bimSet = p.descriptorSet(technique, "bim-scene-descriptor-set");
   const bool sceneReady = sceneSet && p.scene.vertexSlice.buffer && p.scene.indexSlice.buffer;
@@ -1701,8 +1735,11 @@ void recordBimTechnicalPresentationLines(VkCommandBuffer cmd, const FrameRecordP
   const float width = overview ? overviewLitTileLineWidth(lighting.wireframeSettings.lineWidth)
                                : lighting.wireframeSettings.lineWidth;
   const auto plan = buildDeferredDebugOverlayPlan({
-      .frameState = {.wireframeOverlayMode = true, .wireframeDepthTest = false, .wireframeLineWidth = width},
-      .pipelines = {.wireframeNoDepth = true, .wireframeNoDepthFrontCull = pipelines.wireframeNoDepthFrontCull != VK_NULL_HANDLE},
+      .frameState = {.wireframeOverlayMode = true, .wireframeDepthTest = depthTest, .wireframeLineWidth = width},
+      .pipelines = {.wireframeDepth = pipelines.wireframeDepth != VK_NULL_HANDLE,
+                    .wireframeNoDepth = pipelines.wireframeNoDepth != VK_NULL_HANDLE,
+                    .wireframeDepthFrontCull = pipelines.wireframeDepthFrontCull != VK_NULL_HANDLE,
+                    .wireframeNoDepthFrontCull = pipelines.wireframeNoDepthFrontCull != VK_NULL_HANDLE},
       .wireframePushConstantsReady = true,
       .sources = {{{.source = DeferredDebugOverlaySource::Scene, .geometryReady = sceneReady,
                      .draws = debugOverlayDrawLists(p.draws)},
@@ -1716,12 +1753,6 @@ void recordBimTechnicalPresentationLines(VkCommandBuffer cmd, const FrameRecordP
   if (plan.wireframeOverlaySourceCount == 0 || (overview && !recordOverviewLitTileViewport(cmd, extent)))
     return;
 
-  WireframePushConstants pushConstants = *p.pushConstants.wireframe;
-  pushConstants.viewFlags = kWireframeUnjitteredCamera;
-  if (p.pushConstants.bindless) {
-    pushConstants.sectionPlaneEnabled = p.pushConstants.bindless->sectionPlaneEnabled;
-    pushConstants.sectionPlane = p.pushConstants.bindless->sectionPlane;
-  }
   const auto &color = lighting.wireframeSettings.color;
   (void)recordDeferredDebugOverlayWireframeOverlayCommands(cmd, {
       .plan = &plan, .pipelines = pipelines, .wireframeLayout = layout,

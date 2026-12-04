@@ -1039,10 +1039,16 @@ openings, and uses the current storey and visibility filters. Both options use
 **Print scale (1:N)** and the camera position to frame the drawing. At 1:50, a 2 m edge
 measures 40 mm on the SVG sheet at every viewport zoom level.
 
-In **BIM Elevation View**, choose **Technical** and apply the view to draw lines
-over the shaded model in Deferred or Forward raster. **Depth-tested lines**
-hides lines behind filled geometry. Turn it off to keep the lines visible
-through transparent geometry in Lit and in Overview's Lit tile.
+In **BIM Elevation View**, choose **Technical** or **Hidden line** under
+**Technical style**, then select **Apply elevation view**. **Hidden line**
+always uses depth. In **Technical**, turn off **Depth-tested lines** to show
+X-ray contours through foreground geometry.
+
+Vulkan ray tracing and Path tracing show these contours in **Lit** and in
+Viewport PNG and Window PNG captures. Depth-tested contours are hidden by
+opaque and alpha-masked geometry and remain visible through blended surfaces.
+In Forward and Deferred raster, blended foreground surfaces dim depth-tested
+contours in **Lit** and in Overview's **Lit** tile.
 
 ## Rendering, lighting and diagnostics
 
