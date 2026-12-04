@@ -10819,14 +10819,15 @@ void copyAuthoredViewpointCamera(
 
 } // namespace
 
-bool RendererFrontend::beginViewportNavigation() {
+bool RendererFrontend::beginViewportNavigation(bool allowNeuralPreview) {
   const auto reject = [this](const char *message) {
     if (subs_.guiManager) subs_.guiManager->setStatusMessage(message);
     return false;
   };
   if (!subs_.cameraController || !subs_.cameraController->camera())
     return reject("The viewport camera is unavailable.");
-  if (sensorCameraCapture_.camera || cameraPlacementViewActive() || neuralCaptureCamera_ || photoRegistrationCamera_)
+  if (sensorCameraCapture_.camera || cameraPlacementViewActive() ||
+      (neuralCaptureCamera_ && !allowNeuralPreview) || photoRegistrationCamera_)
     return reject("Exit the active camera preview before navigating the viewport.");
   if (!gltfAnimationCameraNode_) return true;
   if (renderSetupPreview_)

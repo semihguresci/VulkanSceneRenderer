@@ -2769,17 +2769,19 @@ void RendererFrontend::processIfcFederationUi() {
         const auto& layer = site.layers[SiteLayerPosition(site, request->sourceKey)];
         if (util::SiteNeuralCaptureHeightStatus(site.frame, layer) != util::NeuralCaptureHeightStatus::Compatible)
           throw std::runtime_error("Choose a placed neural capture with a verified height reference.");
+        if (!beginViewportNavigation(/*allowNeuralPreview=*/true)) break;
         exitNeuralCamera();
         const auto& [low, high] = *it->second.projectBounds;
         const auto center = (SitePointTo(low) + SitePointTo(high)) * 0.5;
         const auto radius = (std::max)(0.1, glm::length(SitePointTo(high) - SitePointTo(low)) * 0.5);
-        if (subs_.cameraController) {
-          if (it->second.gaussianTiles)
-            subs_.cameraController->resetCameraForBounds({glm::vec3(SitePointTo(low)), glm::vec3(SitePointTo(high)), true}, false);
-          subs_.cameraController->setSelectionPivotOverride(
-              {.center = glm::vec3(center), .radius = static_cast<float>(radius), .valid = true});
-          subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
-        }
+        auto& camera = *subs_.cameraController;
+        if (it->second.gaussianTiles)
+          camera.resetCameraForBounds({glm::vec3(SitePointTo(low)), glm::vec3(SitePointTo(high)), true}, false);
+        camera.setSelectionPivotOverride(
+            {.center = glm::vec3(center), .radius = static_cast<float>(radius), .valid = true});
+        camera.frameNodeOrScene(scene::SceneGraph::kInvalidNode);
+        refreshCameraData();
+        gui.setStatusMessage({});
         break;
       }
       case Command::RetryGaussianTiles:
