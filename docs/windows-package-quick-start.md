@@ -171,8 +171,9 @@ loader supplied with the package or update the installed Vulkan runtime.
 `missing-runtime-dlls` and `invalid-runtime-dlls` list packaged DLLs that are
 missing or fail verification in `renderer.runtimeDllInventory`. Restore the
 matching package before launching the renderer. The bundled Vulkan loader is
-checked when it is listed in the package inventory. System-loader packages
-use the installed loader when their inventory omits `vulkan-1.dll`.
+checked when it is listed in the package inventory. For a system-loader
+package, `unexpected-vulkan-loader` reports an app-local `vulkan-1.dll`.
+Extract or reinstall the system-loader package into a fresh folder.
 `missing-shaders` and `invalid-shaders` list the
 affected files in `shaderInventory`. Restore `spv_shaders` from the matching
 package. `mismatched-build` identifies a difference between the package's

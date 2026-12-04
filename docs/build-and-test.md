@@ -421,6 +421,11 @@ CLI can initialize Vulkan, and that an unrelated application-folder file
 survives upgrade and uninstall. The machine needs a system Vulkan loader
 and driver that meet the renderer requirements.
 
+Add `--verify-system-loader-layout` for a system-loader ZIP to verify the
+diagnostic for an unexpected app-local Vulkan loader. The harness copies
+the installed system loader into a scratch copy of the package binaries
+and checks that diagnostics report the conflict before launching the renderer.
+
 An ordinary-installer run on the development host can demonstrate the release
 installer lifecycle. Record the clean offline Windows GPU-machine run
 separately for release qualification. That qualification remains pending.

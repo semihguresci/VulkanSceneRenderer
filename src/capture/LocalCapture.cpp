@@ -325,6 +325,13 @@ Json captureRuntimeDllInventory(const fs::path& directory, const Json& package) 
           {"missing", std::move(missing)}, {"changed", std::move(changed)}};
 }
 
+bool hasUnexpectedVulkanLoader(const fs::path& directory, const Json& package) {
+  const auto portableLoader = package.find("portable_vulkan_loader");
+  return portableLoader != package.end() && portableLoader->is_boolean() &&
+         !portableLoader->get<bool>() &&
+         fs::exists(fs::symlink_status(directory / "vulkan-1.dll"));
+}
+
 Json captureShaderInventory(const Json& shaders, const Json& package) {
   // The capture worker uses 1x Deferred raster and records its G-buffer through the scene data compute pass.
   constexpr std::array required{
@@ -492,6 +499,12 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
           {"error", {{"stage", "package-runtime-dlls"},
                      {"message", "Packaged runtime DLLs are missing or could not be verified against build-info.json. See runtimeDllInventory."},
                      {"action", "Reinstall or extract the complete matching dataset package into a fresh folder."}}}});
+    } else if (hasUnexpectedVulkanLoader(executable.parent_path(), *packageDocument)) {
+      renderer["runtimeDllInventory"]["unexpected"] = {"vulkan-1.dll"};
+      renderer.update({{"status", "unexpected-vulkan-loader"},
+          {"error", {{"stage", "package-loader-layout"},
+                     {"message", "This system-loader package contains an app-local vulkan-1.dll."},
+                     {"action", "Reinstall or extract the complete system-loader package into a fresh folder."}}}});
     } else {
       const StagingDirectory staging(fs::canonical(fs::temp_directory_path()));
       const auto probe = probeDatasetRuntime(executable, staging.path());

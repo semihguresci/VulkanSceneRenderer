@@ -369,7 +369,7 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
     failure_stage = ("package-runtime-dlls" if dll_inventory_failure else {
         "unsupported-device": "vulkan-device", "unsupported-loader": "vulkan-loader",
         "startup-failed": "renderer-startup", "mismatched-executable": "package-executable",
-        "invalid-package-manifest": "package-manifest",
+        "invalid-package-manifest": "package-manifest", "unexpected-vulkan-loader": "package-loader-layout",
     }.get(renderer_status))
     if failure_stage:
         require(device is None and not backends["vulkanOffscreen"]["enabled"] and not backends["deferredRaster"]["supported"]
@@ -385,7 +385,7 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
                 and error["message"] and error["action"], f"Missing actionable build mismatch in {report}")
     renderer_manifest_invalid = renderer_status == "invalid-package-manifest"
     renderer_not_started = (dll_inventory_failure or renderer_manifest_invalid or
-                            renderer_status in ("startup-failed", "mismatched-executable"))
+                            renderer_status in ("startup-failed", "mismatched-executable", "unexpected-vulkan-loader"))
     if renderer_not_started:
         require(renderer.get("build") is None, f"Diagnostics reported a native build without a renderer startup: {report}")
     manifest_errors = manifest_errors or {}
@@ -423,10 +423,14 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
         require(differences == build_mismatches, f"Unexpected package build metadata differences in {report}: {differences}")
     dll_inventory = renderer.get("runtimeDllInventory")
     if check_runtime_dll_inventory and not renderer_manifest_invalid:
-        require(dll_inventory == {
+        expected_dll_inventory = {
             "scope": "packaged-runtime-dll-inventory" if listed_runtime_dlls(manifest) else "not-listed",
             "missing": list(missing_dlls), "changed": list(changed_dlls),
-        }, f"Incorrect packaged runtime DLL inventory in {report}: {dll_inventory}")
+        }
+        if renderer_status == "unexpected-vulkan-loader":
+            expected_dll_inventory["unexpected"] = ["vulkan-1.dll"]
+        require(dll_inventory == expected_dll_inventory,
+                f"Incorrect packaged runtime DLL inventory in {report}: {dll_inventory}")
     require(document["output"]["status"] == output_status and (output_status != "unwritable" or document["output"]["action"]),
             f"Missing requested output capability in {report}")
     if renderer_status == "ready" and check_shader_inventory:
@@ -465,18 +469,21 @@ def copy_diagnostic_binaries(runtime, destination):
         shutil.copyfile(manifest, destination / manifest.name)
 
 
-def omit_dll_inventory_entry(detached, dll):
+def prepare_native_loader_probe(detached, dll):
     manifest_path = detached / "build-info.json"
     if not manifest_path.is_file():
         return None
     manifest = read_json(manifest_path)
     entries = [name for name in listed_runtime_dlls(manifest) if name.casefold() == dll.casefold()]
     require(len(entries) <= 1, f"Ambiguous Windows runtime DLL name in detached manifest: {dll}")
-    if not entries:
-        return None
-    name, = entries
-    del manifest["runtime_sha256"][name]
-    write_json(manifest_path, manifest)
+    name = entries[0] if entries else None
+    omit_loader_layout = dll.casefold() == "vulkan-1.dll" and "portable_vulkan_loader" in manifest
+    if name is not None:
+        del manifest["runtime_sha256"][name]
+    if omit_loader_layout:
+        del manifest["portable_vulkan_loader"]
+    if name is not None or omit_loader_layout:
+        write_json(manifest_path, manifest)
     return name
 
 
@@ -493,8 +500,8 @@ def loader_failure_checks(run, runtime, recipe, old_loader):
         detached.mkdir()
         copy_diagnostic_binaries(runtime, detached)
         shutil.copytree(runtime / "spv_shaders", detached / "spv_shaders")
-        # Exercise the actual Windows/Vulkan loader failure, past package inventory validation.
-        omitted = omit_dll_inventory_entry(detached, dll)
+        # Exercise the Windows/Vulkan loader after package inventory and layout checks.
+        omitted = prepare_native_loader_probe(detached, dll)
         dependency = detached / dll
         if key == "missingRendererDll":
             dependency.unlink()
@@ -523,6 +530,50 @@ def loader_failure_checks(run, runtime, recipe, old_loader):
         if not startup_codes:
             failures[key]["loader"] = fingerprint(dependency)
     return failures
+
+
+def system_loader_layout_failure_check(run, runtime, recipe):
+    import ctypes
+    from ctypes import wintypes
+
+    manifest_path = runtime / "build-info.json"
+    manifest = read_json(manifest_path)
+    loader_name = "vulkan-1.dll"
+    require(manifest.get("portable_vulkan_loader") is False
+            and all(name.casefold() != loader_name for name in manifest["runtime_sha256"])
+            and not os.path.lexists(runtime / loader_name),
+            "--verify-system-loader-layout requires a verified archive that uses the system Vulkan loader")
+    manifest_hash = sha256(manifest_path)
+
+    get_system_directory = ctypes.WinDLL("kernel32", use_last_error=True).GetSystemDirectoryW
+    get_system_directory.argtypes = [wintypes.LPWSTR, wintypes.UINT]
+    get_system_directory.restype = wintypes.UINT
+    directory = ctypes.create_unicode_buffer(32768)
+    require(0 < get_system_directory(directory, len(directory)) < len(directory),
+            "Could not identify the Windows system directory")
+    system_loader = Path(directory.value) / loader_name
+    require(system_loader.is_file(), f"Missing system Vulkan loader: {system_loader}")
+    loader_fingerprint = fingerprint(system_loader)
+
+    detached = run.directory / "unexpected app-local Vulkan loader runtime"
+    detached.mkdir()
+    copy_diagnostic_binaries(runtime, detached)
+    shutil.copytree(runtime / "spv_shaders", detached / "spv_shaders")
+    copied_loader = detached / loader_name
+    shutil.copyfile(system_loader, copied_loader)
+    require(fingerprint(copied_loader) == loader_fingerprint, "The detached Vulkan loader copy differs from System32")
+
+    report = run.directory / "unexpected-vulkan-loader-diagnostics.json"
+    result = diagnose(run, detached / "ContainerCapture.exe", recipe, run.directory / "unexpected Vulkan loader batch",
+                      report, expected=1, renderer_status="unexpected-vulkan-loader")
+    document = read_json(report)
+    require(document["backends"]["vulkanOffscreen"]["scope"] == "not-tested",
+            f"Diagnostics probed Vulkan despite the unexpected app-local loader: {report}")
+    require(sha256(manifest_path) == sha256(detached / manifest_path.name) == manifest_hash
+            and not os.path.lexists(runtime / loader_name) and fingerprint(system_loader) == loader_fingerprint,
+            "The loader-layout check changed the package manifest, package runtime, or system Vulkan loader")
+    return {**result, "systemLoader": str(system_loader), "copiedLoader": loader_fingerprint,
+            "error": document["renderer"]["error"]}
 
 
 def executable_inventory_failure_checks(run, runtime, recipe, manifest):
@@ -1207,6 +1258,8 @@ def main(argv=None):
                         help="Verify an installer upgrade from a bundled Vulkan loader to the installed system loader")
     parser.add_argument("--unsupported-icd", type=Path, help="Optional installed ICD for an adapter below the renderer's Vulkan requirements")
     parser.add_argument("--old-vulkan-loader", type=Path, help="Optional Windows x64 Vulkan loader DLL below Vulkan 1.4")
+    parser.add_argument("--verify-system-loader-layout", action="store_true",
+                        help="Check that a system-loader archive rejects a Vulkan loader copied beside the renderer")
     parser.add_argument("--timeout", type=int, default=180, help="Timeout in seconds for each subprocess")
     args = parser.parse_args(argv)
     if os.name != "nt":
@@ -1217,6 +1270,8 @@ def main(argv=None):
         parser.error("--release-installers requires the release ZIP and both ordinary installers")
     if args.expect_vulkan_loader_retirement and not (args.archive and args.installer_v1 and args.installer_v2):
         parser.error("--expect-vulkan-loader-retirement requires the upgrade archive and both installers")
+    if args.verify_system_loader_layout and not args.archive:
+        parser.error("--verify-system-loader-layout requires an archive")
     if args.timeout <= 0:
         parser.error("Timeout must be positive")
     unsupported_icd = args.unsupported_icd.resolve() if args.unsupported_icd else None
@@ -1235,6 +1290,8 @@ def main(argv=None):
         if args.archive:
             runtime, report["archive"] = extract_archive(args.archive.resolve(strict=True), work)
             recipe, exporter = runtime / "examples/dataset/capture.json", runtime / "tools/export_sensor_annotations.py"
+            if args.verify_system_loader_layout:
+                report["systemLoaderLayout"] = system_loader_layout_failure_check(run, runtime, recipe)
         else:
             runtime = args.host_runtime.resolve(strict=True)
             recipe, exporter = ROOT / "examples/dataset/capture.json", ROOT / "tools/export_sensor_annotations.py"

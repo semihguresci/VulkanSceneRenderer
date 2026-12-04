@@ -409,7 +409,7 @@ class RuntimeDllInventoryTests(unittest.TestCase):
                          {"GLFW3.DLL": inventory["GLFW3.DLL"], "vulkan-1.dll": inventory["vulkan-1.dll"]})
         self.assertEqual(smoke.listed_runtime_dlls({}), {})
 
-    def test_loader_fixture_omits_only_the_case_insensitive_root_entry_in_its_copy(self):
+    def test_native_loader_probe_omits_the_root_entry_and_layout_only_in_its_copy(self):
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary)
             original = work / "build-info.json"
@@ -422,13 +422,23 @@ class RuntimeDllInventoryTests(unittest.TestCase):
             copy = detached / original.name
             shutil.copyfile(original, copy)
 
-            self.assertEqual(smoke.omit_dll_inventory_entry(detached, "vulkan-1.dll"), "VULKAN-1.DLL")
-            self.assertIsNone(smoke.omit_dll_inventory_entry(detached, "vulkan-1.dll"))
-            expected = {**manifest, "runtime_sha256": {
+            self.assertEqual(smoke.prepare_native_loader_probe(detached, "vulkan-1.dll"), "VULKAN-1.DLL")
+            self.assertIsNone(smoke.prepare_native_loader_probe(detached, "vulkan-1.dll"))
+            expected = {"runtime_sha256": {
                 name: digest for name, digest in manifest["runtime_sha256"].items() if name != "VULKAN-1.DLL"
             }}
             self.assertEqual(smoke.read_json(copy), expected)
             self.assertEqual(smoke.read_json(original), manifest)
+
+    def test_system_manifest_probe_omits_layout_when_no_loader_is_listed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            detached = Path(temporary)
+            path = detached / "build-info.json"
+            runtime = {"runtime_sha256": {"glfw3.dll": "b" * 64}}
+            smoke.write_json(path, {**runtime, "portable_vulkan_loader": False})
+
+            self.assertIsNone(smoke.prepare_native_loader_probe(detached, "vulkan-1.dll"))
+            self.assertEqual(smoke.read_json(path), runtime)
 
 
 class PreviewRetirementTests(unittest.TestCase):
