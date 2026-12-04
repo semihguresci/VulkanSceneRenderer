@@ -402,6 +402,10 @@ registration. It captures into a separate user project before upgrading and
 checks that its files survive upgrade and uninstall. The upgraded CLI and
 installed editor reopen the sample and annotation export.
 
+To qualify an upgrade that removes an optional backend, enable the backend in
+the older package and omit it from the newer package. The harness compares the
+upgraded DLL and compiled shader inventories with the newer ZIP.
+
 To test switching from the bundled Vulkan loader to the system loader,
 build the older package with `CONTAINER_VULKAN_LOADER_ROOT` set and the
 newer package with that setting empty. Add
