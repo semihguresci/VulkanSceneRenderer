@@ -226,6 +226,12 @@ input surfaces per encoder. The codec also manages its own reference pictures
 within the video profile. Codec reference and output memory sit outside the
 preview-image telemetry. Closing or replacing a source releases its codec and
 device after the worker finishes. Seeks and stream changes stay on the worker.
+The camera recorder retains one successful Vulkan encode device per track
+between ordinary checkpoints. Each segment opens a new codec and frame pool
+and rechecks its video profile. A discontinuity, failure, quota limit, or
+stop releases the retained device. If a new encoder cannot open on the
+retained device, it retries with a fresh device before applying the existing
+fallback policy.
 For a live RTSP format change at an IDR, the decoder checks the new profile
 before it submits that access unit to Vulkan. If the profile requires software,
 it returns the delayed Vulkan frames and then decodes the retained IDR in
@@ -325,6 +331,10 @@ python -B tests/validation/camera_session_video_hardware_regression.py `
   --renderer "$build/VulkanSceneRenderer.exe" --mediamtx $mediamtx `
   --ffmpeg $x264 --ffprobe $ffprobe --output out/rtsp-recording-comparison
 ```
+
+Run again with `--verify-checkpoint-device-reuse` and a fresh output directory
+to count device creation in the recorder's Vulkan loader trace. Compare
+performance using the uninstrumented run.
 
 Pass `--no-video-icd FILE` with a driver manifest that exposes no Vulkan
 Video extensions. The Windows run used the SwiftShader software ICD. Both
