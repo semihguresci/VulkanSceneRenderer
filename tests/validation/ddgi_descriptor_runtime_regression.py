@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the DDGI raster descriptor boundary with an opt-in Vulkan Profiles override."""
+"""Check the DDGI raster descriptor boundary and optional automatic queue routing."""
 
 import argparse
 import math
@@ -25,13 +25,13 @@ IDENTITY_FIELDS = ("gpu", "vendorId", "deviceId", "vulkanApiVersion", "driverVer
 
 
 def profile_environment(output, limit, validation, profiles, profile_name):
-    configured = layer_environment(output, {"limits": {"maxPerStageResources": limit}}, validation, profiles,
+    overrides = {} if limit is None else {"limits": {"maxPerStageResources": limit}}
+    configured = layer_environment(output, overrides, validation, profiles,
                                    profile_name=profile_name, property_structure="VkPhysicalDeviceProperties")
     environment = clean_validation_environment(configured)
     for key in ("VK_INSTANCE_LAYERS", "VK_LAYER_SETTINGS_PATH", "VK_LOADER_DEBUG"):
         environment[key] = configured[key]
     environment.pop("VK_ADD_LAYER_PATH", None)
-    environment["CONTAINER_DDGI_ASYNC_QUEUE"] = "serialized"
     settings_path = output / "vk_layer_settings.txt"
     profile_lines = [line for line in settings_path.read_text(encoding="utf-8").splitlines()
                      if line.startswith("khronos_profiles.")]
@@ -40,7 +40,7 @@ def profile_environment(output, limit, validation, profiles, profile_name):
     return environment
 
 
-def query_profile(vulkaninfo, environment, output, timeout):
+def query_inventory(vulkaninfo, environment, output, timeout):
     command = [vulkaninfo, "--text"]
     completed = subprocess.run(command, cwd=output, env=environment, timeout=timeout, capture_output=True)
     log = output / "vulkaninfo.txt"
@@ -49,17 +49,57 @@ def query_profile(vulkaninfo, environment, output, timeout):
     return parse_vulkaninfo(completed.stdout.decode("utf-8-sig", errors="replace")), str(log)
 
 
-def check_case(state, inventory, limit):
+def physical_device(inventory, match):
+    return next(row for row in inventory["devices"] if row["index"] == match["deviceIndex"])
+
+
+def auto_queue_inventory(state, profiled, stock_inventory):
+    identity = {key: state[key] for key in IDENTITY_FIELDS + ("deviceUuid",) if key in state}
+    device = match_capture_device(stock_inventory, identity)
+    physical = physical_device(stock_inventory, device)
+    fields = ("index", "queueCount", "queueFlags", "presentSupport")
+    families = [{key: row[key] for key in fields} for row in physical["queueFamilies"]]
+    profiled_families = [{key: row[key] for key in fields} for row in profiled["queueFamilies"]]
+    timeline = physical["features"].get("timelineSemaphore")
+    correctness.require(families == profiled_families and type(timeline) is bool
+                        and timeline == profiled["features"].get("timelineSemaphore")
+                        and physical["features"].get("rayQuery") is True,
+                        "Profiles changed the queue inventory, timeline support, or ray query feature")
+    correctness.require(families and [row["index"] for row in families] == list(range(len(families)))
+                        and all(type(row["presentSupport"]) is bool for row in families),
+                        "Expected a complete queue and presentation inventory for the selected physical device")
+    gi = state["ddgi"]
+    graphics = gi["graphicsQueueFamily"]
+    render_flags = {"QUEUE_GRAPHICS_BIT", "QUEUE_COMPUTE_BIT"}
+    correctness.require(0 <= graphics < len(families) and render_flags <= set(families[graphics]["queueFlags"]),
+                        "The selected graphics family is absent or incompatible in the physical queue inventory")
+    present = graphics if families[graphics]["presentSupport"] else next(
+        (family["index"] for family in families if family["presentSupport"]), None)
+    correctness.require(present is not None, "The window capture needs a presentation queue")
+    # A compute-only family used for presentation must have another queue.
+    dedicated = [family["index"] for family in families
+                 if render_flags.intersection(family["queueFlags"]) == {"QUEUE_COMPUTE_BIT"}
+                 and family["queueCount"] > int(family["index"] == present)]
+    route, family = "serialized", None
+    if timeline and dedicated:
+        route, family = "dedicated", dedicated[0]
+    elif timeline and families[graphics]["queueCount"] >= 2:
+        route, family = "same-family", graphics
+    return {"device": device, "physicalQueueFamilies": families, "timelineSemaphore": timeline,
+            "presentFamily": present, "dedicatedQueueFamilies": dedicated,
+            "expectedSupportedRoute": route, "expectedSupportedFamily": family}
+
+
+def check_case(state, inventory, limit, *, stock_inventory=None):
     # Properties emulation can hide UUIDs in vulkaninfo. Require the remaining
     # Vulkan identity to match exactly and uniquely instead of guessing an ordinal.
     capture_identity = {key: state[key] for key in IDENTITY_FIELDS}
     device = match_capture_device(inventory, capture_identity)
-    selected = next(row for row in inventory["devices"] if row["index"] == device["deviceIndex"])
+    selected = physical_device(inventory, device)
     correctness.require(selected["limits"].get("maxPerStageResources") == limit
                         and selected["features"].get("rayQuery") is True,
                         "The selected adapter did not report the expected profile limit and ray query feature")
     gi = state["ddgi"]
-    correctness.check_route(gi, "serialized")
     correctness.require(state["rayShadows"]["supported"], "The profile unexpectedly removed renderer ray query support")
     if limit < MIN_RESOURCES:
         reason = correctness.check_fallback(state, forced_off=False)
@@ -69,7 +109,22 @@ def check_case(state, inventory, limit):
     else:
         correctness.require(gi["supported"] and gi["active"] and gi["updatedProbes"] > 0 and gi["tracedRays"] > 0,
                             "The exact required resource limit did not permit DDGI updates")
-    return {"device": device, "maxPerStageResources": limit, "diagnostic": gi["status"], "tracedRays": gi["tracedRays"]}
+    result = {"device": device, "maxPerStageResources": limit,
+              "diagnostic": gi["status"], "tracedRays": gi["tracedRays"]}
+    if stock_inventory is None:
+        correctness.check_route(gi, "serialized")
+        return result
+
+    capability = auto_queue_inventory(state, selected, stock_inventory)
+    expected_route = capability["expectedSupportedRoute"] if limit >= MIN_RESOURCES else "serialized"
+    expected_family = capability["expectedSupportedFamily"] if limit >= MIN_RESOURCES else None
+    correctness.require(gi["queueRoute"] == expected_route and gi.get("asyncQueueFamily") == expected_family,
+                        f"Descriptor limit {limit}: expected {expected_route} queue family {expected_family}, "
+                        f"got {gi['queueRoute']} family {gi.get('asyncQueueFamily')}")
+    route = correctness.check_route(gi, "auto")
+    if limit < MIN_RESOURCES:
+        correctness.require(gi.get("asyncGpuMs") is None, "Unavailable DDGI recorded asynchronous GPU timing")
+    return {**result, "autoQueueInventory": capability, "queue": route}
 
 
 def run(args):
@@ -90,33 +145,58 @@ def run(args):
               "captureSha256": {}, "sourceHashes": source_hashes, "validationLayer": validation_identity,
               "profilesLayer": profiles_identity, "runtimeShaderSha256": correctness.run_glass.runtime_shader_hashes(renderer)}
     capture_devices = []
+
+    def run_cases(limit, context, *, stock_inventory=None):
+        case_output, profile_name, environment, inventory, inventory_log = context
+        automatic = stock_inventory is not None
+        preference = "auto" if automatic else "serialized"
+        environment = dict(environment, CONTAINER_DDGI_ASYNC_QUEUE=preference)
+        unavailable = limit < MIN_RESOURCES
+
+        def check_layers(log):
+            require_sync_validation(log)
+            verify_layers(log, validation_library, profiles_library, profile_name=profile_name)
+            correctness.require("Ray queries: enabled" in log, "The profile unexpectedly disabled ray queries")
+
+        for technique in correctness.queues.TECHNIQUES:
+            name = f"descriptor-{limit}-auto-{technique}" if automatic else f"descriptor-{limit}-{technique}"
+            case = correctness.runtime.Case(name, technique,
+                ("--ray-shadows", "hard", "--ddgi-async", *correctness.FALLBACK_SKY),
+                frame_count=16 if automatic and not unavailable else 4,
+                kind="unsupported" if unavailable else "static")
+            frame_check = (correctness.check_available_probe if automatic and not unavailable
+                           else correctness.runtime.check_frames)
+            item, state = correctness.runtime_case(case, renderer, case_output, environment, args.timeout,
+                                                    args.revision, report, check_layers, frame_check=frame_check)
+            item["profile"] = profile_name
+            item["deviceInventory"] = inventory_log
+            try:
+                item.update(check_case(state, inventory, limit, stock_inventory=stock_inventory))
+            except (AssertionError, KeyError, ValueError) as error:
+                item.update(passed=False, failure=str(error))
+                raise
+            capture_devices.append({key: state[key] for key in IDENTITY_FIELDS + ("deviceUuid",) if key in state})
+
     try:
+        contexts = {}
         for limit in (MIN_RESOURCES - 1, MIN_RESOURCES):
             case_output = output / str(limit)
             case_output.mkdir()
             profile_name = f"VP_CONTAINER_DDGI_RESOURCES_{limit}"
             environment = profile_environment(case_output, limit, validation, profiles, profile_name)
-            inventory, inventory_log = query_profile(args.vulkaninfo, environment, case_output, args.timeout)
-
-            def check_layers(log):
-                require_sync_validation(log)
-                verify_layers(log, validation_library, profiles_library, profile_name=profile_name)
-                correctness.require("Ray queries: enabled" in log, "The profile unexpectedly disabled ray queries")
-
-            for technique in correctness.queues.TECHNIQUES:
-                case = correctness.runtime.Case(f"descriptor-{limit}-{technique}", technique,
-                    ("--ray-shadows", "hard", "--ddgi-async", *correctness.FALLBACK_SKY),
-                    frame_count=4, kind="unsupported" if limit < MIN_RESOURCES else "static")
-                item, state = correctness.runtime_case(case, renderer, case_output, environment, args.timeout,
-                                                        args.revision, report, check_layers)
-                item["profile"] = profile_name
-                item["deviceInventory"] = inventory_log
-                try:
-                    item.update(check_case(state, inventory, limit))
-                except (AssertionError, KeyError, ValueError) as error:
-                    item.update(passed=False, failure=str(error))
-                    raise
-                capture_devices.append({key: state[key] for key in IDENTITY_FIELDS + ("deviceUuid",) if key in state})
+            inventory, inventory_log = query_inventory(args.vulkaninfo, environment, case_output, args.timeout)
+            contexts[limit] = (case_output, profile_name, environment, inventory, inventory_log)
+            run_cases(limit, contexts[limit])
+        if args.verify_auto_queue:
+            native_output = output / "physical-device"
+            native_output.mkdir()
+            environment = profile_environment(native_output, None, validation, profiles, None)
+            stock, inventory_log = query_inventory(args.vulkaninfo, environment, native_output, args.timeout)
+            verify_layers(Path(inventory_log).read_text(encoding="utf-8-sig", errors="replace"),
+                          validation_library, None)
+            report["autoQueuePhysicalInventory"] = inventory_log
+            for limit in (MIN_RESOURCES, MIN_RESOURCES - 1):
+                run_cases(limit, contexts[limit], stock_inventory=stock)
         correctness.require(all(device == capture_devices[0] for device in capture_devices),
                             "The selected physical adapter changed between descriptor cases")
         correctness.require(source_hashes == {str(path): sha(path) for path in inputs},
@@ -138,6 +218,8 @@ def main():
     parser.add_argument("--vulkaninfo", default="vulkaninfo", help="Vulkan SDK utility, defaulting to PATH")
     parser.add_argument("--output", type=Path, required=True, help="Fresh evidence directory")
     parser.add_argument("--timeout", type=float, default=180, help="Timeout in seconds for each subprocess")
+    parser.add_argument("--verify-auto-queue", action="store_true",
+                        help="Also exercise automatic DDGI routing against the physical device queue inventory")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be finite and positive")
