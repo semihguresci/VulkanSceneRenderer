@@ -262,7 +262,7 @@ int swsMatrix(AVColorSpace space) {
 } // namespace
 
 struct VideoDecoder::Impl {
-  explicit Impl(const std::filesystem::path& path, std::stop_token stop, const VideoHardwareOptions& options)
+  Impl(const std::filesystem::path& path, std::stop_token stop)
       : input(path, stop), io(makeIo(input)) {
     const auto* demuxer = av_find_input_format(input.containerName == "mp4" ? "mov" : "matroska");
     if (!demuxer) throw std::runtime_error("This FFmpeg build does not provide the selected video container.");
@@ -291,12 +291,15 @@ struct VideoDecoder::Impl {
       throw std::runtime_error("The video codec configuration exceeds the size limit.");
     decoder = avcodec_find_decoder(parameters.codec_id);
     if (!decoder) throw std::runtime_error("This FFmpeg build cannot decode the selected video codec.");
-    openCodec(&options);
+  }
+
+  void initialize(const VideoHardwareOptions* options) {
+    openCodec(options);
 
     if (!packet || !decoded.frame || !lookahead.frame || !candidate.frame)
       throw std::runtime_error("Could not allocate video frame references.");
     info.container = input.containerName;
-    info.codec = valueName(avcodec_get_name(parameters.codec_id));
+    info.codec = valueName(avcodec_get_name(stream->codecpar->codec_id));
     info.timeBase = {stream->time_base.num, stream->time_base.den};
     if (stream->duration > 0) info.durationPts = stream->duration;
     info.rotationDegrees = streamRotation(*stream);
@@ -618,11 +621,15 @@ void VideoDecoder::Impl::resumeSoftware(std::string reason, std::stop_token stop
 VideoDecoder::VideoDecoder(const std::filesystem::path& path, std::stop_token stop,
                            std::optional<VideoHardwareOptions> hardware) {
   const auto options = hardware ? std::move(*hardware) : configuredVideoHardware(VideoHardwareDirection::Decode);
+  impl_ = std::make_unique<Impl>(path, stop);
   try {
-    impl_ = std::make_unique<Impl>(path, stop, options);
+    impl_->initialize(&options);
   } catch (const detail::HardwareDecodeFailure& error) {
-    impl_ = std::make_unique<Impl>(path, stop, VideoHardwareOptions{
-        .backend = VideoHardwareBackend::Software, .device = {}, .configurationError = error.what()});
+    auto vulkanDeviceUuid = impl_->hardware.info().vulkanDeviceUuid;
+    impl_.reset();
+    impl_ = std::make_unique<Impl>(path, stop);
+    impl_->hardware.useSoftware(error.what(), std::move(vulkanDeviceUuid));
+    impl_->initialize(nullptr);
   }
 }
 
