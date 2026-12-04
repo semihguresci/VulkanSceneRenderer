@@ -46,6 +46,8 @@ const
   ReparsePointAttribute = $400;
   InvalidFileAttributes = $FFFFFFFF;
   MaxManifestBytes = 1024 * 1024;
+  ShaderDirectory = 'spv_shaders/';
+  RendererName = 'vulkanscenerenderer.exe';
 
 type
   TRuntimeHash = record
@@ -97,23 +99,37 @@ begin
       ((Value >= 'A') and (Value <= 'F'));
 end;
 
-function ManagedRuntimeName(const Name: String): Boolean;
+function PlainRuntimeName(const Name, Extension: String): Boolean;
 var
-  Family: String;
-  Dash, I: Integer;
+  StemLength, I: Integer;
+  Letter: Char;
+  DeviceName, DevicePrefix: String;
 begin
-  Result := Name = 'vulkan-1.dll';
-  if Result then Exit;
-  Dash := Pos('-', Name);
-  if (Dash < 2) or (Dash >= Length(Name) - 4) or
-      (Copy(Name, Length(Name) - 3, 4) <> '.dll') then Exit;
-  Family := Copy(Name, 1, Dash - 1);
-  if (Family <> 'avcodec') and (Family <> 'avdevice') and (Family <> 'avfilter') and
-      (Family <> 'avformat') and (Family <> 'avutil') and (Family <> 'swresample') and
-      (Family <> 'swscale') and (Family <> 'postproc') then Exit;
-  for I := Dash + 1 to Length(Name) - 4 do
-    if not IsDigit(Name[I]) then Exit;
+  Result := False;
+  StemLength := Length(Name) - Length(Extension);
+  if (StemLength < 1) or (Copy(Name, StemLength + 1, Length(Extension)) <> Extension) then Exit;
+  for I := 1 to StemLength do
+  begin
+    Letter := Name[I];
+    if not IsDigit(Letter) and ((Letter < 'a') or (Letter > 'z')) and
+        ((I = 1) or ((Letter <> '.') and (Letter <> '-') and (Letter <> '_'))) then Exit;
+  end;
+  // Windows reserves device names even when they have an extension.
+  DeviceName := Copy(Name, 1, Pos('.', Name) - 1);
+  if (DeviceName = 'con') or (DeviceName = 'prn') or (DeviceName = 'aux') or (DeviceName = 'nul') then Exit;
+  if Length(DeviceName) = 4 then
+  begin
+    DevicePrefix := Copy(DeviceName, 1, 3);
+    if ((DevicePrefix = 'com') or (DevicePrefix = 'lpt')) and IsDigit(DeviceName[4]) then Exit;
+  end;
   Result := True;
+end;
+
+function ManagedRuntimeName(const Name: String): Boolean;
+begin
+  if Pos(ShaderDirectory, Name) = 1 then
+    Result := PlainRuntimeName(Copy(Name, Length(ShaderDirectory) + 1, Length(Name)), '.spv')
+  else Result := PlainRuntimeName(Name, '.dll');
 end;
 
 function RuntimeIndex(const Hashes: TRuntimeHashes; const Name: String): Integer;
@@ -177,7 +193,7 @@ begin
     for I := 2 to 65 do
       if not IsHexDigit(Hash[I]) then Exit;
     Name := Lowercase(Name);
-    if ManagedRuntimeName(Name) then
+    if ManagedRuntimeName(Name) or (Name = RendererName) then
     begin
       if RuntimeIndex(Hashes, Name) >= 0 then Exit;
       Count := GetArrayLength(Hashes);
@@ -235,7 +251,7 @@ begin
           (Text <> ']') and (Text <> '],') then Exit;
       Row := Row + 1;
     end;
-    Result := Found;
+    Result := Found and (RuntimeIndex(Hashes, RendererName) >= 0);
   finally
     Lines.Free;
   end;
@@ -244,8 +260,8 @@ end;
 procedure RetireObsoleteRuntime(const Target: String);
 var
   CurrentRuntime: TRuntimeHashes;
-  Name, Path: String;
-  I: Integer;
+  Name, Path, Parent: String;
+  I, RendererIndex: Integer;
 begin
   if (GetArrayLength(PreviousRuntime) = 0) or not PlainDirectoryTree(Target) then Exit;
   if not ReadRuntimeHashes(AddBackslash(Target) + 'build-info.json', CurrentRuntime) then
@@ -253,24 +269,40 @@ begin
     Log('Skipping obsolete runtime cleanup because the installed inventory is unavailable or invalid.');
     Exit;
   end;
+  Path := AddBackslash(Target) + RendererName;
+  if not PlainDirectoryTree(Target) or not PlainFile(Path) then
+  begin
+    Log('Skipping obsolete runtime cleanup because the installed renderer is unavailable or linked.');
+    Exit;
+  end;
+  RendererIndex := RuntimeIndex(CurrentRuntime, RendererName);
+  if CompareText(GetSHA256OfFile(Path), CurrentRuntime[RendererIndex].Hash) <> 0 then
+  begin
+    Log('Skipping obsolete runtime cleanup because the installed renderer does not match the inventory.');
+    Exit;
+  end;
   for I := 0 to GetArrayLength(PreviousRuntime) - 1 do
   begin
     Name := PreviousRuntime[I].Name;
     if RuntimeIndex(CurrentRuntime, Name) >= 0 then Continue;
-    Path := AddBackslash(Target) + Name;
+    Path := Name;
+    StringChangeEx(Path, '/', '\', True);
+    Path := AddBackslash(Target) + Path;
+    Parent := ExtractFileDir(Path);
     try
-      if not PlainDirectoryTree(Target) or not PlainFile(Path) then
+      if not PlainDirectoryTree(Parent) or not PlainFile(Path) then
       begin
-        Log('Skipped unavailable or linked obsolete runtime DLL: ' + Name);
+        Log('Skipped unavailable or linked obsolete runtime file: ' + Name);
         Continue;
       end;
-      if (CompareText(GetSHA256OfFile(Path), PreviousRuntime[I].Hash) = 0) and PlainFile(Path) then
+      if (CompareText(GetSHA256OfFile(Path), PreviousRuntime[I].Hash) = 0) and
+          PlainDirectoryTree(Parent) and PlainFile(Path) then
       begin
-        if DeleteFile(Path) then Log('Retired obsolete runtime DLL: ' + Name)
-        else Log('Could not retire obsolete runtime DLL: ' + Name);
-      end else Log('Preserved unavailable or modified obsolete runtime DLL: ' + Name);
+        if DeleteFile(Path) then Log('Retired obsolete runtime file: ' + Name)
+        else Log('Could not retire obsolete runtime file: ' + Name);
+      end else Log('Preserved unavailable or modified obsolete runtime file: ' + Name);
     except
-      Log('Could not verify obsolete runtime DLL: ' + Name + '. ' + GetExceptionMessage);
+      Log('Could not verify obsolete runtime file: ' + Name + '. ' + GetExceptionMessage);
     end;
   end;
 end;
@@ -330,7 +362,7 @@ begin
     try
       RetireObsoleteRuntime(UpgradeDirectory);
     except
-      Log('Could not retire obsolete runtime DLLs. ' + GetExceptionMessage);
+      Log('Could not retire obsolete runtime files. ' + GetExceptionMessage);
     end;
   end;
 end;
