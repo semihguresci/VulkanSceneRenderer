@@ -1940,7 +1940,7 @@ public:
       const std::function<void(CameraViewPreset)> &setViewPreset,
       const std::function<void(float, float)> &freeRotate,
       const std::function<void(float, float)> &panView,
-      const std::function<void()> &toggleProjectionMode);
+      const std::function<void(CameraProjectionMode)> &setProjectionMode);
 
   void drawSceneControls(
       const container::scene::SceneGraph &sceneGraph,

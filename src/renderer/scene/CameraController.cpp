@@ -595,7 +595,16 @@ void CameraController::toggleProjectionMode(uint32_t nodeIndex) {
       .orthographic = !current->orthographic,
       .verticalFieldOfViewDegrees = 0.0f,
       .orthographicViewHeight = 0.0f,
-      .aspectRatio = viewportAspectRatio(swapChainManager_.extent())};
+      .aspectRatio = current->aspectRatio,
+      .fixedAspect = current->fixedAspect,
+      .clipRange = current->clipRange};
+  if (next.clipRange) {
+    auto &clip = *next.clipRange;
+    if (next.orthographic)
+      clip.infiniteFar = false;
+    else if (clip.nearPlane == 0.0f)
+      clip.nearPlane = std::min(kDefaultNearPlane, clip.farPlane * 0.5f);
+  }
   if (pivot.valid && std::isfinite(depth) && depth > 0.0) {
     // Match the visible height on the plane through the pivot, even when it is off-axis.
     if (next.orthographic) {

@@ -62,6 +62,14 @@ and matches the view scale at the selected object, or at the scene centre
 when nothing is selected. Switching back to Perspective after zooming in
 Orthographic adjusts the perspective field of view to match that scale.
 
+Press **F** to frame the selection or **Home** to reset to the scene bounds.
+Click a compass axis or choose a **Direction** preset beside the orientation
+cube to look from a fixed direction. With a directly selected glTF camera,
+these actions and projection changes copy its current position, orientation,
+and lens into the viewport camera before applying the requested action.
+Deactivate a render setup that supplies the authored camera or exit an active
+camera preview to use these controls.
+
 The **Scene Controls** panel has its own navigation shortcuts.
 
 - **Go to** scrolls to an existing section and opens its main header where needed. It does not switch renderers, change selection or change the scene.

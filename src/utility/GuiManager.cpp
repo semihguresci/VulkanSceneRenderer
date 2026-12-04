@@ -10121,7 +10121,7 @@ void GuiManager::drawViewportNavigationOverlay(
     const std::function<void(CameraViewPreset)> &setViewPreset,
     const std::function<void(float, float)> &freeRotate,
     const std::function<void(float, float)> &panView,
-    const std::function<void()> &toggleProjectionMode) {
+    const std::function<void(CameraProjectionMode)> &setProjectionMode) {
   if (!initialized_)
     return;
 
@@ -10333,10 +10333,10 @@ void GuiManager::drawViewportNavigationOverlay(
     ImGui::SetCursorScreenPos({origin.x + 6.f * scale, origin.y});
     ImGui::SetNextItemWidth(widgetSize.x - 12.f * scale);
     if (ImGui::BeginCombo("##viewport-camera", orthographic ? "Orthographic" : "Perspective")) {
-      if (ImGui::Selectable("Perspective", !orthographic) && orthographic && toggleProjectionMode)
-        toggleProjectionMode();
-      if (ImGui::Selectable("Orthographic", orthographic) && !orthographic && toggleProjectionMode)
-        toggleProjectionMode();
+      if (ImGui::Selectable("Perspective", !orthographic) && orthographic && setProjectionMode)
+        setProjectionMode(CameraProjectionMode::Perspective);
+      if (ImGui::Selectable("Orthographic", orthographic) && !orthographic && setProjectionMode)
+        setProjectionMode(CameraProjectionMode::Orthographic);
       ImGui::SeparatorText("Direction");
       constexpr std::array directions{
           std::pair{"Top", CameraViewPreset::Top}, std::pair{"Bottom", CameraViewPreset::Bottom},

@@ -1327,6 +1327,7 @@ private:
     std::shared_ptr<const BimDrawFilter> modelOnlyFilter;
   } cameraPlacementPreview_{};
   [[nodiscard]] const container::geometry::gltf::AnimatedCameraState* renderCameraOverride() const noexcept;
+  bool beginViewportNavigation();
   std::unique_ptr<ComfyUiFrontendState> comfyUi_;
   std::string mcpCaptureStatus_;
   std::string mcpModelStatus_;
