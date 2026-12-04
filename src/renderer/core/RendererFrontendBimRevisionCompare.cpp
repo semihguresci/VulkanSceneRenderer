@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 #include <imgui.h>
@@ -153,6 +154,10 @@ struct RendererFrontend::BimRevisionComparison {
     BimModelCompareResult result;
   };
 
+  struct Preview {
+    CompareLines before, after;
+  };
+
   std::optional<RevisionSource> activeSource;
   std::optional<RevisionSource> jobSource;
   bool modelLoading{};
@@ -206,23 +211,30 @@ struct RendererFrontend::BimRevisionComparison {
     return hadMask;
   }
 
-  void select(size_t index) {
-    if (!revision || index >= result.changes.size())
+  [[nodiscard]] Preview previewFor(size_t index) const {
+    if (!baseline || !revision || index >= result.changes.size())
       throw std::runtime_error("This comparison finding is no longer available.");
-    if (selected == index) return;
     const auto& row = result.changes[index];
-    if (row.kind == BimModelCompareChangeKind::AmbiguousIdentity) {
-      clearSelection();
-      selected = index;
-      return;
-    }
-    auto before = BuildPreview(ElementAt(*baseline, row.beforeIndex));
-    auto after = BuildPreview(ElementAt(*revision, row.afterIndex));
+    if (row.kind == BimModelCompareChangeKind::AmbiguousIdentity) return {};
+    return {BuildPreview(ElementAt(*baseline, row.beforeIndex)),
+            BuildPreview(ElementAt(*revision, row.afterIndex))};
+  }
+
+  void select(size_t index, Preview preview) {
+    if (preview.before.empty() && preview.after.empty()) clearSelection();
     selected = index;
-    beforeLines = std::move(before);
-    afterLines = std::move(after);
+    beforeLines = std::move(preview.before);
+    afterLines = std::move(preview.after);
     projected = false;
-    if (beforeLines.empty() && afterLines.empty()) isolated = false;
+  }
+
+  void select(size_t index) {
+    if (selected != index) select(index, previewFor(index));
+  }
+
+  [[nodiscard]] glm::dvec3 rendererPoint(const glm::dvec3& point, double scale,
+                                       const glm::dvec3& translation) const {
+    return glm::dvec3(revision->projectMetersFromCommonWorld * glm::dvec4(point, 1.0)) / scale + translation;
   }
 
   bool refreshMask(const BimManager& bim) {
@@ -255,12 +267,12 @@ struct RendererFrontend::BimRevisionComparison {
     if (!scale || *scale <= 0.0 || !std::isfinite(*scale)) return false;
     const auto translation = bim.rootTranslation();
     if (!projected || metresPerUnit != *scale || rootTranslation != translation) {
+      const glm::dvec3 rendererTranslation(translation);
       const auto convert = [&](const CompareLines& source, CompareLines& renderer) {
         renderer = source;
         for (auto& line : renderer) {
           for (auto& point : line) {
-            const auto project = revision->projectMetersFromCommonWorld * glm::dvec4(point, 1.0);
-            point = glm::dvec3(project) / *scale + glm::dvec3(translation);
+            point = rendererPoint(point, *scale, rendererTranslation);
           }
         }
       };
@@ -432,50 +444,89 @@ void RendererFrontend::processBimRevisionComparisonUi() {
       state.diagnostic = state.capturingBaseline ? "Reading the IFC baseline…" : "Comparing the IFC revisions…";
       state.diagnosticIsError = false;
     }
+    struct PreparedFrame {
+      CameraController::NavigationPivot pivot;
+      std::optional<BimRevisionComparison::Preview> preview;
+      std::optional<glm::dvec2> viewportNdc;
+    };
+    std::optional<PreparedFrame> frame;
+    if (request.frameRow) {
+      if (!state.revision || !state.activeSource || state.modelLoading || modelLoadPending() || !subs_.bimManager ||
+          state.activeSource->path != state.revision->path || state.activeSource->fingerprint != state.revision->fingerprint)
+        throw std::runtime_error("The IFC revision for this finding is no longer active.");
+      if (!subs_.cameraController || !subs_.cameraController->camera())
+        throw std::runtime_error("The viewport camera is unavailable.");
+      if (renderSetupPreview_ && gltfAnimationCameraNode_)
+        throw std::runtime_error("Deactivate the render setup before framing an IFC revision finding.");
+      if (sensorCameraCapture_.camera || cameraPlacementViewActive() || neuralCaptureCamera_ || photoRegistrationCamera_)
+        throw std::runtime_error("Exit the active camera preview before framing an IFC revision finding.");
+
+      auto& staged = frame.emplace();
+      if (state.selected != request.frameRow || request.selectRow)
+        staged.preview = state.previewFor(*request.frameRow);
+      const auto& before = staged.preview ? staged.preview->before : state.beforeLines;
+      const auto& after = staged.preview ? staged.preview->after : state.afterLines;
+      const auto scale = subs_.bimManager->modelMetersPerRendererUnit();
+      if ((!scale || !std::isfinite(*scale) || *scale <= 0.0) || (before.empty() && after.empty()))
+        throw std::runtime_error("This comparison finding has no geometry to frame.");
+      const glm::dvec3 translation(subs_.bimManager->rootTranslation());
+      glm::dvec3 lo(std::numeric_limits<double>::infinity()), hi(-std::numeric_limits<double>::infinity());
+      constexpr auto maxCoordinate = double(std::numeric_limits<float>::max());
+      for (const auto* side : {&before, &after}) {
+        for (const auto& line : *side) {
+          for (const auto& point : line) {
+            const auto world = state.rendererPoint(point, *scale, translation);
+            if (!glm::all(glm::lessThanEqual(glm::abs(world), glm::dvec3(maxCoordinate))))
+              throw std::runtime_error("This comparison finding is outside the viewport coordinate range.");
+            lo = glm::min(lo, world);
+            hi = glm::max(hi, world);
+          }
+        }
+      }
+      const auto viewport = gui.workspaceLayout(false, false).center;
+      const auto* main = ImGui::GetMainViewport();
+      const glm::vec2 viewportSize(main->Size.x, main->Size.y);
+      const glm::vec2 fit = viewportSize / glm::max(viewport.size, glm::vec2(1.0f));
+      const float radius = static_cast<float>(glm::length(hi - lo) * 0.5) * std::max({1.0f, fit.x, fit.y});
+      if (!std::isfinite(radius) || radius <= 0.0 || radius >= maxCoordinate)
+        throw std::runtime_error("This comparison finding has no usable framing bounds.");
+      staged.pivot = {.center = glm::vec3((lo + hi) * 0.5), .radius = radius, .valid = true};
+      if (viewportSize.x > 0.0f && viewportSize.y > 0.0f) {
+        const glm::vec2 origin(main->Pos.x, main->Pos.y);
+        const glm::vec2 normalized = (viewport.position + viewport.size * 0.5f - origin) / viewportSize;
+        staged.viewportNdc.emplace(2.0 * normalized.x - 1.0, 1.0 - 2.0 * normalized.y);
+      }
+    }
     if (request.selectRow) {
       if (state.selected == request.selectRow) state.clearSelection();
       else state.select(*request.selectRow);
     }
-    if (request.frameRow) state.select(*request.frameRow);
+    if (frame && gltfAnimationCameraNode_) (void)setGltfCameraNode(std::nullopt);
+    if (frame && frame->preview) state.select(*request.frameRow, std::move(*frame->preview));
     if (request.display) state.display = *request.display;
     if (request.isolate)
       state.isolated = *request.isolate && (!state.beforeLines.empty() || !state.afterLines.empty());
     if ((request.selectRow || request.frameRow || request.display || request.isolate) && subs_.bimManager &&
         state.refreshMask(*subs_.bimManager))
       ++bimRevisionVisibilityGeneration_;
-    if (request.frameRow && subs_.cameraController && subs_.bimManager && state.toRenderer(*subs_.bimManager)) {
-      glm::dvec3 lo(std::numeric_limits<double>::infinity()), hi(-std::numeric_limits<double>::infinity());
-      for (const auto* side : {&state.beforeRenderer, &state.afterRenderer})
-        for (const auto& line : *side)
-          for (const auto& point : line) {
-            lo = glm::min(lo, point);
-            hi = glm::max(hi, point);
-          }
-      const auto center = glm::vec3((lo + hi) * 0.5);
-      const auto viewport = gui.workspaceLayout(false, false).center;
-      const auto* main = ImGui::GetMainViewport();
-      const glm::vec2 viewportSize(main->Size.x, main->Size.y);
-      const glm::vec2 fit = viewportSize / glm::max(viewport.size, glm::vec2(1.0f));
-      const auto radius = static_cast<float>(glm::length(hi - lo) * 0.5) * std::max({1.0f, fit.x, fit.y});
-      if (std::isfinite(radius) && radius > 0.0f) {
-        subs_.cameraController->setSelectionPivotOverride({.center = center, .radius = radius, .valid = true});
-        subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
-        if (auto* camera = subs_.cameraController->camera(); camera && viewportSize.x > 0.0f && viewportSize.y > 0.0f) {
-          // The scene projection spans the framebuffer. Shift the framed
-          // centre into the unobscured viewport while keeping its depth.
-          const glm::vec2 origin(main->Pos.x, main->Pos.y);
-          const glm::vec2 normalized = (viewport.position + viewport.size * 0.5f - origin) / viewportSize;
-          const glm::dvec2 ndc(2.0 * normalized.x - 1.0, 1.0 - 2.0 * normalized.y);
-          const auto extent = svc_.swapChainManager.extent();
-          const glm::dmat4 projection(camera->viewProjection(
-              static_cast<float>(extent.width) / std::max(extent.height, 1u)));
-          const auto clip = projection * glm::dvec4(center, 1.0);
-          const auto target = glm::inverse(projection) * glm::dvec4(ndc * clip.w, clip.z, clip.w);
-          if (std::isfinite(target.w) && std::abs(target.w) > 1e-12)
-            camera->setPosition(camera->position() + center - glm::vec3(glm::dvec3(target) / target.w));
-        }
-        refreshCameraData();
+    if (frame) {
+      subs_.cameraController->setSelectionPivotOverride(frame->pivot);
+      subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
+      if (frame->viewportNdc) {
+        // The scene projection spans the framebuffer. Shift the framed
+        // centre into the unobscured viewport while keeping its depth.
+        auto& camera = *subs_.cameraController->camera();
+        const auto extent = svc_.swapChainManager.extent();
+        const glm::dmat4 projection(camera.viewProjection(
+            static_cast<float>(extent.width) / std::max(extent.height, 1u)));
+        const auto clip = projection * glm::dvec4(frame->pivot.center, 1.0);
+        const auto target = glm::inverse(projection) * glm::dvec4(*frame->viewportNdc * clip.w, clip.z, clip.w);
+        if (std::isfinite(target.w) && std::abs(target.w) > 1e-12)
+          camera.setPosition(camera.position() + frame->pivot.center - glm::vec3(glm::dvec3(target) / target.w));
       }
+      refreshCameraData();
+      if (state.diagnosticIsError) state.diagnostic.clear();
+      state.diagnosticIsError = false;
     }
     if (request.exportPath) {
       if (!state.baseline || !state.revision)

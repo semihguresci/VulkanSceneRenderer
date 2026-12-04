@@ -6,9 +6,11 @@
    tolerance** in millimetres and optionally enter an exact property set name.
    Leave the property field blank to include all named sets.
 3. Choose **Compare**, then select a finding to read its before and after values.
-   **Frame finding** fits both versions in the same view. **Before**, **After**,
-   and **Both** change the overlay without moving the camera. Amber marks the
-   baseline and cyan marks the revision.
+   **Frame finding** fits both versions in the viewport. It switches from a
+   manually selected glTF camera to the viewport camera. Deactivate a render
+   setup that supplies the authored camera, or exit an active camera preview,
+   before framing. **Before**, **After**, and **Both** change the overlay
+   without moving the camera. Amber marks the baseline and cyan marks the revision.
 4. Enable **Isolate finding** to hide unrelated BIM geometry. Select **Before**
    to see the baseline wireframe alone. **After** and **Both** can also show the
    revised element's shaded geometry, subject to the current visibility filters.
