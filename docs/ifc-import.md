@@ -171,7 +171,10 @@ limited to 16 MiB each, with up to 16,384 features and 100,000 coordinate
 pairs across the workspace. When the combined extent exceeds 4,096 pixels per
 side on the source-aligned grid, the map and terrain drape fit the full extent
 within the display budget, reducing preview resolution as needed. Source
-pixel picks still use the original images and their world files.
+pixel picks still use the original images and their world files. When a
+display pixel spans multiple source pixels, their covered areas contribute
+to the preview color and opacity. Fully transparent source pixels represent
+NoData and contribute neither.
 
 Zoom and pan the plan, or use **Fit map** to return to the full extent.
 **Centre on pick** brings the selected location back into view. The top
