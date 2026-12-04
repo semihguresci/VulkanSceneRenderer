@@ -90,7 +90,8 @@ Pass the annotations directory exported from that sample and enable
 **Masks** or **Boxes**. In an open **Dataset Review** panel, use **Load
 export** to open the export. Startup review uses the editor UI. The
 bundled example, export, and review run offline once the prerequisites
-are in place.
+are in place. The package includes the dataset guides below. Links to source
+code and benchmark evidence open the package's revision on GitHub.
 [Sensor-camera datasets](docs/sensor-camera-datasets.md) · [Annotation export](docs/sensor-annotation-export.md)
 
 The bundled example uses the repository's MIT license. The batch plan
