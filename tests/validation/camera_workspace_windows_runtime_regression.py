@@ -598,6 +598,62 @@ def mapped_archive_tile(tile, indexed_frame):
     return tile and tile["visible"] and tile["presentedFrames"] > 0 and tile["sessionTimeNs"] == indexed_frame["sessionNs"]
 
 
+def archive_media_end(track):
+    total = 0
+    for segment in track["segments"]:
+        frames = segment["frames"]
+        ticks = frames[-1]["outputPts"] + frames[-1]["outputDurationPts"] - frames[0]["outputPts"]
+        time_base = segment["timeBase"]
+        divisor = time_base["denominator"]
+        total += (ticks * time_base["numerator"] * 1_000_000_000 + divisor - 1) // divisor
+    return total
+
+
+def verify_archive_exact_eof(workspace, track):
+    first = track["segments"][0]["frames"][0]
+    media_end = archive_media_end(track)
+
+    def tile(doc):
+        return named_tile(doc, LATE_ID, "archive")
+
+    def first_visible(doc):
+        view = tile(doc)
+        return (view and not view["followsSession"] and view["visible"] and view["frameTimeNs"] == 0
+                and view["frameId"] == first["frameId"] and view["centerRgb"] is not None)
+
+    start = workspace.wait("the independent archive's first decoded frame", first_visible)
+    initial = tile(start)
+    tile_id = initial["id"]
+    group = start["cameraPlayer"]["session"]
+    require(group["loaded"] and not group["playing"], "The independent playback witness needs a paused group timeline")
+    workspace.click(f"Pin:{tile_id}")
+    workspace.wait("the independent archive tile pinned", lambda doc: doc["cameraPlayer"]["pinnedTile"] == tile_id)
+    workspace.click(f"##Playback speed:{tile_id}")
+    workspace.click(f"0.25×:{tile_id}")
+    workspace.wait("slower independent archive playback", lambda doc: tile(doc)["speed"] == .25)
+    workspace.enter(f"##CameraTileTimeNs:{tile_id}", media_end)
+    ended = workspace.wait("the exact archive EOF seek to clear the preview", lambda doc:
+                            tile(doc)["requestedTimeNs"] == media_end and tile(doc)["status"] == "Ended"
+                            and tile(doc)["frameId"] is None and not tile(doc)["visible"] and not tile(doc)["playing"])
+
+    workspace.click(f"Play:{tile_id}")
+    restarted = workspace.wait("Play after exact EOF to present the first archived frame", lambda doc:
+                               first_visible(doc) and tile(doc)["playing"]
+                               and tile(doc)["presentedSerial"] > tile(ended)["presentedSerial"])
+    require(tile(restarted)["centerRgb"] == initial["centerRgb"], "Restarted first-frame RGB differs from the original preview")
+    workspace.click(f"Pause:{tile_id}")
+    paused = workspace.wait("independent archive paused after restarting", lambda doc: not tile(doc)["playing"])
+    for state in (ended, restarted, paused):
+        session = state["cameraPlayer"]["session"]
+        require(session["cursorNs"] == group["cursorNs"] and not session["playing"],
+                "Independent archive playback moved the paused group timeline")
+    workspace.click(f"Unpin:{tile_id}")
+    workspace.wait("the archive grid restored", lambda doc: doc["cameraPlayer"]["pinnedTile"] is None)
+    return {"build": start["build"], "mediaEndNs": media_end, "initial": initial,
+            "ended": tile(ended), "restarted": tile(restarted), "paused": tile(paused),
+            "groupCursorNs": group["cursorNs"]}
+
+
 def verify_archive(args, workspace, archive, tracks, clips):
     layout = workspace.setup()
     initial = workspace.wait(
@@ -711,6 +767,7 @@ def verify_archive(args, workspace, archive, tracks, clips):
     paused = workspace.wait("shared session paused", lambda doc: not doc["cameraPlayer"]["session"]["playing"])
     require(paused["cameraPlayer"]["session"]["cursorNs"] >= playing["cameraPlayer"]["session"]["cursorNs"],
             "Pause rewound the shared archive cursor")
+    exact_eof = verify_archive_exact_eof(workspace, tracks[LATE_ID])
 
     workspace.set_sources(True)
     live_clip = LIVE_CLIPS[ROBOT_B_FRONT]
@@ -741,6 +798,7 @@ def verify_archive(args, workspace, archive, tracks, clips):
         "gap": gap, "workingSetAndGpu": snapshot_resources(workspace, resumed_state),
         "healthInGap": named_tile(gap_state, FRONT_ID, "archive")["status"],
         "unsynchronizedStatus": named_tile(gap_state, LATE_ID, "archive")["status"],
+        "exactEofReplay": exact_eof,
         "screenshots": {"before": before_image, "gap": gap_image, "resumed": resumed_image, "next": next_image,
                         "localFile": file_image},
     }
@@ -755,14 +813,16 @@ def run_editor(args, probe, label, feeds, exercise, archive=None):
         **os.environ, "VK_LAYER_SETTINGS_PATH": str(editor_parent), "VK_LOADER_DEBUG": "layer",
         "VK_LOADER_LAYERS_DISABLE": "~implicit~",
     }
-    config = editor_parent / "live-cameras.json"
-    write_json(config, {"version": 1, "feeds": [feed.config() for feed in feeds]})
     height = "2160" if archive is not None else "1620"
     options = [
         "--hidden", "--validation", "--width", "1560", "--height", height, "--msaa", "1",
         "--no-taa", "--no-bloom", "--no-ddgi", "--render-technique", "deferred-raster",
-        "--model", str(REPO / "models/validation/cornell_box_local_light.gltf"), "--live-cameras", str(config),
+        "--model", str(REPO / "models/validation/cornell_box_local_light.gltf"),
     ]
+    if feeds:
+        config = editor_parent / "live-cameras.json"
+        write_json(config, {"version": 1, "feeds": [feed.config() for feed in feeds]})
+        options += ["--live-cameras", str(config)]
     if archive is not None:
         options += ["--camera-session", str(archive)]
     editor = CaptureEditor(probe, editor_parent / "editor", environment, options)
@@ -790,13 +850,24 @@ def exercise_workspace(stack, args, archive, tracks, clips, feeds):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ["build-dir", "output-dir", "mediamtx", "ffmpeg", "ffprobe"]:
+    for name in ("build-dir", "output-dir"):
         parser.add_argument("--" + name, type=Path, required=True)
+    for name in ("mediamtx", "ffmpeg", "ffprobe"):
+        parser.add_argument("--" + name, type=Path)
     parser.add_argument("--archive-witness", type=Path, help="Reuse a complete camera_session_runtime_regression.py output")
     parser.add_argument("--probe-exe", type=Path, help="Reuse a matching private editor probe executable")
     parser.add_argument("--expected-revision")
-    parser.add_argument("--fixture-only", action="store_true", help="Verify four loopback publishers without running the editor")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--fixture-only", action="store_true", help="Verify four loopback publishers without running the editor")
+    mode.add_argument("--archive-eof-only", action="store_true", help="Use an existing archive to verify exact EOF replay without live feeds")
     args = parser.parse_args()
+    if args.archive_eof_only:
+        if args.archive_witness is None:
+            parser.error("--archive-eof-only requires --archive-witness")
+    else:
+        missing = [f"--{name}" for name in ("mediamtx", "ffmpeg", "ffprobe") if getattr(args, name) is None]
+        if missing:
+            parser.error(f"the following arguments are required: {', '.join(missing)}")
     args.build_dir = args.build_dir.resolve(strict=True)
     args.renderer = (args.build_dir / "VulkanSceneRenderer.exe").resolve(strict=True)
     for name in ["mediamtx", "ffmpeg", "ffprobe", "archive_witness", "probe_exe"]:
@@ -807,13 +878,22 @@ def main():
     args.output = Path(mkdtemp(prefix="camera-workspace-", dir=args.output_dir.resolve()))
     print(f"Native camera workspace evidence {args.output}", flush=True)
     archive, charts, tracks = recording_fixture(args)
-    clips = make_live_clips(args, charts)
-    with ExitStack() as stack:
-        feeds = launch_feeds(stack, args, clips)
-        if args.fixture_only:
-            report = {"fixture": fixture_probe(feeds)}
-        else:
-            report = exercise_workspace(stack, args, archive, tracks, clips, feeds)
+    if args.archive_eof_only:
+        def exact_eof(workspace):
+            layout = workspace.setup()
+            return {"layout": layout, **verify_archive_exact_eof(workspace, tracks[LATE_ID])}
+
+        probe = args.probe_exe or build_probe(args.build_dir, args.output)
+        report = {"archiveEof": run_editor(args, probe, "archive", (), exact_eof, archive=archive),
+                  "probeExecutable": str(probe)}
+    else:
+        clips = make_live_clips(args, charts)
+        with ExitStack() as stack:
+            feeds = launch_feeds(stack, args, clips)
+            if args.fixture_only:
+                report = {"fixture": fixture_probe(feeds)}
+            else:
+                report = exercise_workspace(stack, args, archive, tracks, clips, feeds)
     write_json(args.output / "results.json", report)
     print("Native camera workspace regression passed", flush=True)
 
