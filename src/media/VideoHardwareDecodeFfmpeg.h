@@ -79,8 +79,8 @@ class HardwareDecode {
 
   std::string vulkanProfileRejection(const HardwareVideoProfile& profile) const {
     if (info_.backend != VideoHardwareBackend::Vulkan) return {};
-    auto reason = checkHardwareVideoProfile(device_, VideoHardwareDirection::Decode, profile);
-    return reason.empty() ? std::string{} : failure(reason);
+    auto check = checkHardwareVideoProfile(device_, VideoHardwareDirection::Decode, profile);
+    return check.reason.empty() ? std::string{} : failure(check.reason);
   }
 
   void check(int result, const char* operation) const {
@@ -207,8 +207,8 @@ class HardwareDecode {
           context.profile >= 0 && context.pix_fmt != AV_PIX_FMT_NONE &&
           context.width > 0 && context.height > 0) {
         const auto rejected = checkHardwareVideoProfile(device, VideoHardwareDirection::Decode, profile(context, context.pix_fmt));
-        if (!rejected.empty()) {
-          recordFailure(describeHardwareVideoFailure(candidate.backend, device.name, rejected));
+        if (!rejected.reason.empty()) {
+          recordFailure(describeHardwareVideoFailure(candidate.backend, device.name, rejected.reason));
           continue;
         }
       }
@@ -228,8 +228,8 @@ class HardwareDecode {
     }
     if (backend_ == VideoHardwareBackend::Vulkan) {
       const auto rejected = checkHardwareVideoProfile(device_, VideoHardwareDirection::Decode, profile(context, context.sw_pix_fmt));
-      if (!rejected.empty()) {
-        recordFailure(failure(rejected));
+      if (!rejected.reason.empty()) {
+        recordFailure(failure(rejected.reason));
         return false;
       }
     }

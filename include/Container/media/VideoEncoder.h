@@ -27,8 +27,8 @@ struct VideoEncoderTimestamp {
   int64_t pts{}, durationPts{};
 };
 
-// Holds one Vulkan encode device for consecutive segments on a single track.
-// The encoder creates its own codec session and frame pool for each segment.
+// Reuses one Vulkan device or a confirmed unsupported profile across segments
+// on a single track. The encoder owns the codec session and frame pool for each segment.
 class VideoEncoderDevice {
  public:
   VideoEncoderDevice();
