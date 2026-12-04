@@ -41,6 +41,10 @@ BCF selections and visibility exceptions in a federation require the
 source-qualified `AuthoringToolId` that the editor writes. Close the federation
 before opening a standalone model or `.vsrproject` review.
 
+Restoring a saved viewpoint or importing its BCF returns control to the
+viewport camera and applies the saved view, including when a glTF camera is
+selected.
+
 ### Register site layers and check alignment
 
 Expand **Site frame** in **IFC Sources**. A verified projected map conversion

@@ -10931,6 +10931,10 @@ bool RendererFrontend::restoreViewpointSnapshot(
   }
   subs_.cameraController->applyCameraTransform(
       snapshot.camera, buffers_.cameraData, {});
+  // The saved pose belongs to the viewport camera. Release the authored
+  // camera before refreshing the view so it cannot override that pose.
+  if (gltfAnimationCameraNode_)
+    (void)setGltfCameraNode(std::nullopt);
   refreshCameraData();
   if (subs_.guiManager) {
     subs_.guiManager->applyViewpointBimFilters(snapshot.bimFilter, snapshot.phaseTimeline);
