@@ -2232,13 +2232,12 @@ void appendElement(SceneBuilder &builder, const std::string &geometryKey,
   element.transform = builder.importTransform * worldTransform;
   element.color = color;
   if (materialIndex) {
-    const dotbim::Material &material = builder.model.materials[*materialIndex];
-    element.color = material.pbr.baseColor;
+    element.materialIndex = *materialIndex;
     const float inheritedAlpha = std::clamp(color.a, 0.0f, 1.0f);
     if (inheritedAlpha < 0.999f) {
-      dotbim::Material adjustedMaterial = material;
+      dotbim::Material adjustedMaterial = builder.model.materials[*materialIndex];
       adjustedMaterial.pbr.baseColor.a =
-          std::clamp(material.pbr.baseColor.a * inheritedAlpha, 0.0f, 1.0f);
+          std::clamp(adjustedMaterial.pbr.baseColor.a * inheritedAlpha, 0.0f, 1.0f);
       if (adjustedMaterial.pbr.baseColor.a < 0.999f &&
           adjustedMaterial.pbr.alphaMode ==
               container::material::AlphaMode::Opaque) {
@@ -2257,11 +2256,10 @@ void appendElement(SceneBuilder &builder, const std::string &geometryKey,
         builder.model.materials.push_back(std::move(adjustedMaterial));
         builder.materialOpacityCache.emplace(cacheKey, element.materialIndex);
       }
-      element.color = builder.model.materials[element.materialIndex].pbr.baseColor;
-    } else {
-      element.materialIndex = *materialIndex;
     }
-    element.doubleSided = material.pbr.doubleSided;
+    const auto &resolvedMaterial = builder.model.materials[element.materialIndex].pbr;
+    element.color = resolvedMaterial.baseColor;
+    element.doubleSided = resolvedMaterial.doubleSided;
   }
   element.guid =
       inheritedStringAttribute(chain, builder.graph.nodes,
