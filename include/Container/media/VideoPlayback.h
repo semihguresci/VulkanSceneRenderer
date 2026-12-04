@@ -33,7 +33,8 @@ public:
   void stepBackward();
   void stepForward();
   void setSpeed(double speed);
-  void seek(int64_t pts);
+  // Returns whether the worker accepted the request for decoding.
+  bool seek(int64_t pts);
   void close();
   [[nodiscard]] PlaybackSnapshot snapshot() const;
 
