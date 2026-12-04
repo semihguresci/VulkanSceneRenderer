@@ -51,6 +51,75 @@ protected:
       graph, nullptr, nullptr, world, input};
 };
 
+TEST_F(CameraControllerTransformTests, BimRightElevationFitsModelInLandscapeAndPortrait) {
+  using container::renderer::CameraController;
+  using container::scene::OrthographicCamera;
+  using container::scene::PerspectiveCamera;
+  using container::ui::CameraViewPreset;
+  const CameraController::SceneViewBounds bim{
+      .min = {55.0f, 11.0f, -40.0f}, .max = {155.0f, 27.0f, 64.0f}, .valid = true};
+  const auto distantMesh = graph.createNode(
+      glm::translate(glm::mat4{1.0f}, glm::vec3{500.0f, -250.0f, 700.0f}), 0u);
+  const container::ui::BimElevationViewRequest right{
+      .preset = CameraViewPreset::Right, .forceOrthographic = true};
+
+  for (const auto viewport : {VkExtent2D{1440, 900}, VkExtent2D{600, 1200}}) {
+    SCOPED_TRACE(testing::Message() << viewport.width << 'x' << viewport.height);
+    controller.createCamera();
+    auto &perspective = static_cast<PerspectiveCamera &>(*controller.camera());
+    perspective.setPosition({108.0f, 19.0f, 12.5f});
+    perspective.setNearFar(0.1f, 700.0f);
+    controller.setBimElevationView(distantMesh, right, bim, viewport);
+    controller.updateViewAnimation(1.0f);
+
+    ASSERT_TRUE(controller.isOrthographic());
+    const auto &orthographic = static_cast<const OrthographicCamera &>(*controller.camera());
+    EXPECT_FLOAT_EQ(orthographic.farPlane(), 700.0f);
+    const glm::vec3 forward = orthographic.frontVector();
+    EXPECT_NEAR(forward.x, -1.0f, 1e-5f);
+    EXPECT_NEAR(forward.y, 0.0f, 1e-5f);
+    EXPECT_NEAR(forward.z, 0.0f, 1e-5f);
+    const float aspect = static_cast<float>(viewport.width) / static_cast<float>(viewport.height);
+    const auto projection = orthographic.viewProjection(aspect);
+    for (const float x : {bim.min.x, bim.max.x}) {
+      for (const float y : {bim.min.y, bim.max.y}) {
+        for (const float z : {bim.min.z, bim.max.z}) {
+          SCOPED_TRACE(testing::Message() << "BIM corner " << x << ',' << y << ',' << z);
+          const glm::vec4 clip = projection * glm::vec4{x, y, z, 1.0f};
+          ASSERT_FLOAT_EQ(clip.w, 1.0f);
+          EXPECT_LT(std::abs(clip.x), clip.w);
+          EXPECT_LT(std::abs(clip.y), clip.w);
+          EXPECT_GT(clip.z, 0.0f);
+          EXPECT_LT(clip.z, clip.w);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(CameraControllerTransformTests, BimElevationWithoutBoundsKeepsSelectedNodeFraming) {
+  using container::ui::CameraViewPreset;
+  const glm::vec3 meshCenter{80.0f, 10.0f, -40.0f};
+  const auto mesh = graph.createNode(glm::translate(glm::mat4{1.0f}, meshCenter), 0u);
+  const container::ui::BimElevationViewRequest right{
+      .preset = CameraViewPreset::Right, .forceOrthographic = true};
+
+  controller.createCamera();
+  controller.setOrthographic(mesh, true);
+  controller.setViewPreset(mesh, CameraViewPreset::Right);
+  controller.updateViewAnimation(1.0f);
+  const auto genericProjection = controller.camera()->viewProjection(1.0f);
+  const auto projectedCenter = genericProjection * glm::vec4{meshCenter, 1.0f};
+  EXPECT_NEAR(projectedCenter.x, 0.0f, 1e-4f);
+  EXPECT_NEAR(projectedCenter.y, 0.0f, 1e-4f);
+
+  controller.createCamera();
+  controller.setBimElevationView(mesh, right, {}, VkExtent2D{900, 900});
+  controller.updateViewAnimation(1.0f);
+  ASSERT_TRUE(controller.isOrthographic());
+  expectTransform(controller.camera()->viewProjection(1.0f), genericProjection);
+}
+
 TEST_F(CameraControllerTransformTests, RetiredStableSlotsCannotBeSelectedOrTransformed) {
   const auto node = graph.createNode(glm::mat4(1), 0, false,
                                       container::scene::SceneGraph::kInvalidNode, "Gone");

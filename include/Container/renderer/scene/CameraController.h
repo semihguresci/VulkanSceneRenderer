@@ -3,6 +3,8 @@
 #include "Container/utility/Camera.h"
 #include "Container/utility/GuiManager.h"
 
+#include <vulkan/vulkan_core.h>
+
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -96,7 +98,8 @@ public:
                      container::ui::CameraViewPreset preset);
   void setBimElevationView(
       uint32_t nodeIndex,
-      const container::ui::BimElevationViewRequest &request);
+      const container::ui::BimElevationViewRequest &request,
+      const SceneViewBounds &bimBounds, VkExtent2D viewportExtent);
   void updateViewAnimation(float deltaTime);
   void setSelectionPivotOverride(NavigationPivot pivot);
   void clearSelectionPivotOverride();
@@ -159,6 +162,7 @@ private:
   void lookAt(const glm::vec3& target);
   void setCameraNearFar(float nearPlane, float farPlane);
   void syncOrthographicViewHeight(const ViewPivot &pivot);
+  void animateView(const glm::vec3 &targetPosition, const glm::vec3 &forward);
   void cancelViewAnimation();
 
   struct ViewAnimation {

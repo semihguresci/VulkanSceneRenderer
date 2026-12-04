@@ -10578,15 +10578,17 @@ TEST(RenderingConventionTests, BimElevationViewUiReusesCameraAndRenderState) {
   EXPECT_TRUE(contains(cameraControllerHeader, "setBimElevationView"));
   EXPECT_TRUE(
       contains(cameraController, "CameraController::setBimElevationView"));
-  EXPECT_TRUE(contains(cameraController, "setOrthographic(nodeIndex, true)"));
-  EXPECT_TRUE(contains(cameraController, "setViewPreset(nodeIndex, preset)"));
 
   EXPECT_TRUE(contains(rendererFrontend, "consumeBimElevationViewRequest"));
-  EXPECT_TRUE(contains(rendererFrontend, "setBimElevationView"));
+  EXPECT_TRUE(containsIgnoringWhitespace(
+      rendererFrontend,
+      "if (!hasSelectedBimElement) { includeSceneViewBounds(bimBounds, "
+      "sceneProviderBoundsFromBim(*subs_.bimManager)); }"));
   EXPECT_TRUE(containsIgnoringWhitespace(
       rendererFrontend,
       "subs_.cameraController->setBimElevationView(sceneState_.selectedMeshNode, "
-      "*elevationRequest); refreshCameraData();"));
+      "*elevationRequest, bimBounds, svc_.swapChainManager.extent()); "
+      "refreshCameraData();"));
   EXPECT_TRUE(containsIgnoringWhitespace(
       rendererFrontend,
       "subs_.cameraController->updateCameraBuffer(buffers_.cameraData, {});"));
