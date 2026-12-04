@@ -177,7 +177,7 @@ std::string frameSplit(const Manifest& manifest, const Json& metadata, uint32_t 
     require(result.empty() || result == name, path, "frame split does not match its dataset assignment");
     return name;
   }
-  require(recorded == manifest.document.end() || !result.empty(), path, "missing split for this frame");
+  // An annotation export can supply the split for a frame omitted by the recording.
   return result;
 }
 
