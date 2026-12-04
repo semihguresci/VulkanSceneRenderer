@@ -56,6 +56,8 @@ struct RtspCameraFrame {
   // Sender sampling time mapped by an RTCP sender report when available.
   std::optional<std::chrono::system_clock::time_point> acquired;
   VideoHardwareInfo hardware;
+  // Display width / height of the decoded image. Zero means unknown.
+  double displayAspectRatio{};
 };
 
 // Confine each decoder to its owning worker. A timed-out or cancelled read

@@ -31,6 +31,7 @@ struct VideoPlayerView {
   // The borrowed texture remains in its coded orientation.
   double frameRotationDegrees{};
   std::string message;
+  double frameDisplayAspectRatio{};
 };
 
 // Draws an owner-thread snapshot and emits local intents. The renderer owns

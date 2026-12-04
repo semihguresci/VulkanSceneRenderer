@@ -8,6 +8,7 @@
 #include "Container/geometry/IfcFederation.h"
 #include "Container/geometry/IfcxLoader.h"
 #include "Container/media/CameraArchivePlayback.h"
+#include "Container/media/VideoDisplayGeometry.h"
 #include "Container/renderer/bim/BimManager.h"
 #include "Container/renderer/bim/BimMeasurementSnapping.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
@@ -38,7 +39,6 @@
 #include <iterator>
 #include <limits>
 #include <map>
-#include <numbers>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -481,6 +481,7 @@ struct ReviewVideoFrame {
   std::optional<int64_t> timeNs;
   uint32_t width{}, height{};
   double rotationDegrees{};
+  double displayAspectRatio{};
 };
 
 struct ReviewVideoPanel {
@@ -1618,13 +1619,12 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
       }
 
       const auto degrees = std::isfinite(frame->rotationDegrees) ? frame->rotationDegrees : 0.0;
-      const auto angle = std::remainder(degrees, 360.0) * std::numbers::pi / 180.0;
-      const double width = frame->width, height = frame->height;
-      const auto c = std::abs(std::cos(angle)), s = std::abs(std::sin(angle));
-      const auto scale = std::min(node.dimensions[0] / (width*c + height*s),
-                                  node.dimensions[1] / (height*c + width*s));
-      const auto rotation = glm::rotate(pose, angle, glm::dvec3(0, 0, 1));
-      const auto quad = projector.panel(rotation, width*scale, height*scale);
+      const auto geometry = video::videoDisplayGeometry(frame->width, frame->height, frame->displayAspectRatio,
+                                                        degrees);
+      const auto scale = std::min(node.dimensions[0] / geometry.boundsWidth(),
+                                  node.dimensions[1] / geometry.boundsHeight());
+      const auto rotation = glm::rotate(pose, geometry.radians, glm::dvec3(0, 0, 1));
+      const auto quad = projector.panel(rotation, geometry.width * scale, geometry.height * scale);
       if (!quad || !positiveQuadArea(*quad)) continue;
       const auto outside = [&](const auto& test) { return std::ranges::all_of(*quad, test); };
       if (outside([&](ImVec2 p) { return p.x < min.x; }) || outside([&](ImVec2 p) { return p.x > max.x; }) ||
@@ -1636,7 +1636,8 @@ void RendererFrontend::drawReviewSceneObjects(const ui::GuiPanelBounds& viewport
         draw.AddImageQuad(reinterpret_cast<ImTextureID>(slot->descriptor),
                           (*quad)[0], (*quad)[1], (*quad)[2], (*quad)[3]);
         if (selected) draw.AddQuad((*quad)[0], (*quad)[1], (*quad)[2], (*quad)[3], tint);
-        panel->pending = ReviewVideoFrame{panel->uploadSerial, panel->frameTime, frame->width, frame->height, degrees};
+        panel->pending = ReviewVideoFrame{panel->uploadSerial, panel->frameTime, frame->width, frame->height,
+                                          degrees, frame->displayAspectRatio};
         state.displayed[node.id] = "video";
       } catch (const std::exception& error) {
         panel->status = "Video preview unavailable";
@@ -1751,6 +1752,7 @@ void RendererFrontend::appendReviewSceneObjectTelemetry(Json& json) const {
           result["frameWidth"] = player.presented->width;
           result["frameHeight"] = player.presented->height;
           result["rotationDegrees"] = player.presented->rotationDegrees;
+          result["displayAspectRatio"] = player.presented->displayAspectRatio;
         }
       }
     }

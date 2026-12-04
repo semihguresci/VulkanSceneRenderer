@@ -1,10 +1,13 @@
 """Verify exact video frame seek and pixels in the native Windows Video review dock."""
 
 import argparse
+from fractions import Fraction
 import json
+import math
 import os
 from pathlib import Path
 import re
+import subprocess
 from tempfile import mkdtemp
 
 from PIL import Image
@@ -12,6 +15,7 @@ from PIL import Image
 from dataset_capture_jobs_windows_runtime_regression import CaptureEditor
 from keyboard_review_windows_runtime_regression import OBSERVATION_HEADER, PROBE_HEADER, compile_copy, replace_once
 from review_project_windows_runtime_regression import REPO, link_probe, release_ninja, verify_validation
+from video_pts_fixtures import probe_media, verify_decoded_chart
 
 
 PANEL = "Video review"
@@ -40,8 +44,9 @@ VIEW_OBSERVATION = r"""
       const auto& description = *view_.description;
       video_review_test::view["stream"] = {{"container", description.container}, {"codec", description.codec},
           {"colorRange", description.colorRange}, {"colorMatrix", description.colorMatrix},
-          {"pixelFormat", description.pixelFormat}, {"timeBase",
-          {{"numerator", description.timeBase.numerator}, {"denominator", description.timeBase.denominator}}}};
+          {"pixelFormat", description.pixelFormat},
+          {"hardwareBackend", video::videoHardwareBackendName(description.hardware.backend)},
+          {"timeBase", {{"numerator", description.timeBase.numerator}, {"denominator", description.timeBase.denominator}}}};
     }
 """
 
@@ -170,15 +175,17 @@ def current(editor, label, predicate):
     return editor.wait(label, observe, timeout=20)
 
 
-def check_pixels(editor, state, manifest, frame, label):
+def capture_chart(editor, state, quad, manifest, frame, label):
     image_path = editor.capture(f"{label}.png")
-    receipt = json.loads(image_path.with_suffix(".png.capture.json").read_bytes())
+    receipt_path = image_path.with_suffix(".png.capture.json")
+    editor.wait(f"screenshot receipt for {label}", receipt_path.is_file)
+    receipt = json.loads(receipt_path.read_bytes())
     assert receipt["includesUi"], receipt
     with Image.open(image_path) as source:
         image = source.convert("RGB")
     image_scale_x = image.width / state["nativeClientSize"][0]
     image_scale_y = image.height / state["nativeClientSize"][1]
-    top_left, top_right, _, bottom_left = state["videoQuad"]
+    top_left, top_right, _, bottom_left = quad
     width, height = manifest["width"], manifest["height"]
 
     def sample(x, y):
@@ -190,12 +197,16 @@ def check_pixels(editor, state, manifest, frame, label):
 
     counter = sum((sum(sample(cell["x"], cell["y"])) > 3 * 128) << bit
                   for bit, cell in enumerate(manifest["counterCells"]))
-    assert counter == frame["frameId"], (label, frame, counter, state["videoQuad"])
+    assert counter == frame["frameId"], (label, frame, counter, quad)
     for patch in manifest["palette"]:
         actual = sample(patch["x"], patch["y"])
         assert max(abs(value - expected) for value, expected in zip(actual, patch["rgb"], strict=True)) <= 20, (
-            label, patch, actual, state["videoQuad"])
-    return {"pts": state["video"]["pts"], "visibleFrameId": counter, "image": str(image_path),
+            label, patch, actual, quad)
+    return {"visibleFrameId": counter, "image": str(image_path)}
+
+
+def check_pixels(editor, state, manifest, frame, label):
+    return {**capture_chart(editor, state, state["videoQuad"], manifest, frame, label), "pts": state["video"]["pts"],
             "rotation": state["video"]["rotation"], "requestedPts": state["video"]["requestedPts"]}
 
 
@@ -270,6 +281,80 @@ def exercise(editor, fixtures, manifest):
     return {"videoFrames": witnesses, "corruptInputError": failed["video"]["error"], "releasedOnClose": True}
 
 
+def make_aspect_clips(work, fixtures, manifest, ffmpeg, ffprobe):
+    source = fixtures / manifest["clips"]["mp4"]["file"]
+    square_display = Fraction(manifest["width"], manifest["height"])
+
+    def run(executable, *args):
+        return subprocess.run([str(executable), *map(str, args)], check=True, timeout=30, stdout=subprocess.PIPE).stdout
+
+    def inspect(path):
+        return json.loads(run(ffprobe, "-v", "error", "-select_streams", "v:0", "-show_packets", "-show_streams",
+                              "-show_data_hash", "sha256", "-show_entries",
+                              "stream=width,height,time_base,sample_aspect_ratio,display_aspect_ratio,extradata_hash:"
+                              "stream_side_data=rotation:packet=pts,duration,data_hash", "-of", "json", path))
+
+    def ratio(value, default):
+        return Fraction(value.replace(":", "/")) if value and value != "N/A" else default
+
+    original = inspect(source)
+    original_stream, = original["streams"]
+    clips = {}
+    for label, sar, rotation in (("square", Fraction(1), 0), ("anamorphic", Fraction(4, 3), 0),
+                                 ("anamorphic-rotated", Fraction(4, 3), 90)):
+        output = work / f"{label}.mp4"
+        dar = square_display * sar
+        run(ffmpeg, "-nostdin", "-v", "error", "-copyts", "-display_rotation", rotation, "-i", source,
+            "-map", "0:v:0", "-c:v", "copy", "-aspect", f"{dar.numerator}:{dar.denominator}",
+            "-video_track_timescale", manifest["clips"]["mp4"]["timeBase"]["denominator"],
+            "-avoid_negative_ts", "disabled", output)
+        evidence = inspect(output)
+        stream, = evidence["streams"]
+        for field in ("width", "height", "time_base", "extradata_hash"):
+            assert stream[field] == original_stream[field], (field, stream, original_stream)
+        assert evidence["packets"] == original["packets"], (label, evidence["packets"], original["packets"])
+        assert ratio(stream.get("sample_aspect_ratio"), Fraction(1)) == sar, stream
+        assert ratio(stream.get("display_aspect_ratio"), square_display) == dar, stream
+        clip = probe_media(ffprobe, output)
+        assert clip["rotation"] == rotation, clip
+        verify_decoded_chart(ffmpeg, output)
+        clips[label] = (clip, float(dar), evidence)
+    return clips
+
+
+def measured_aspect(quad):
+    x, y = zip(*quad, strict=True)
+    return (math.dist(quad[0], quad[1]) / math.dist(quad[0], quad[3]),
+            (max(x) - min(x)) / (max(y) - min(y)))
+
+
+def exercise_aspect(editor, work, manifest, clips, expected_backend):
+    toggle_panel(editor)
+    cases, failures = {}, []
+    for label, (clip, dar, independent) in clips.items():
+        open_clip(editor, work / clip["file"])
+        expect_frame(editor, clip, 0)
+        index = 5
+        requested = clip["frames"][index]["pts"]
+        enter_text(editor, SEEK_FIELD, requested)
+        state, frame = expect_frame(editor, clip, index, requested=requested)
+        assert (state["video"]["width"], state["video"]["height"]) == (manifest["width"], manifest["height"]), state
+        backend = state["video"]["stream"].get("hardwareBackend")
+        if expected_backend and backend != expected_backend:
+            failures.append(f"{label}: expected the {expected_backend} decoder, observed {backend!r}")
+        pixels = check_pixels(editor, state, manifest, frame, label)
+        quad = state["videoQuad"]
+        edges, bounds = measured_aspect(quad)
+        expected_bounds = 1 / dar if clip["rotation"] == 90 else dar
+        if not math.isclose(edges, dar, rel_tol=.008) or not math.isclose(bounds, expected_bounds, rel_tol=.008):
+            failures.append(f"{label}: quad edge and bounding-box ratios {edges:.4f}, {bounds:.4f}; "
+                            f"expected {dar:.4f}, {expected_bounds:.4f}")
+        cases[label] = {"input": independent, "backend": backend, "quad": quad, "codedWidth": manifest["width"],
+                        "codedHeight": manifest["height"], "edgeAspect": edges, "boundsAspect": bounds,
+                        "expectedEdgeAspect": dar, "expectedBoundsAspect": expected_bounds, **pixels}
+    return {"aspectCases": cases, "failures": failures}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, required=True)
@@ -278,7 +363,15 @@ def main():
     parser.add_argument("--ffmpeg-bin", type=Path, help="Prepend the directory containing the optional runtime DLLs.")
     parser.add_argument("--probe-exe", type=Path, help="Reuse a matching private test executable.")
     parser.add_argument("--expected-revision", help="Require the native renderer to report this source revision.")
+    parser.add_argument("--verify-aspect", action="store_true", help="Run the matched square and anamorphic H.264 playback cases.")
+    parser.add_argument("--ffmpeg", type=Path, help="FFmpeg executable for the anamorphic fixtures.")
+    parser.add_argument("--ffprobe", type=Path, help="FFprobe executable for independent aspect and timestamp checks.")
+    parser.add_argument("--aspect-decoder", choices=("software", "vulkan"), help="Require this decoder for the aspect playback.")
     args = parser.parse_args()
+    if args.verify_aspect and not (args.ffmpeg and args.ffprobe):
+        parser.error("--verify-aspect requires --ffmpeg and --ffprobe")
+    if args.aspect_decoder and not args.verify_aspect:
+        parser.error("--aspect-decoder requires --verify-aspect")
     build = args.build_dir.resolve(strict=True)
     fixtures = args.fixtures.resolve(strict=True)
     manifest = json.loads((fixtures / "manifest.json").read_bytes())
@@ -286,18 +379,24 @@ def main():
     work = Path(mkdtemp(prefix="video-review-native-", dir=args.output_dir.resolve()))
     print(f"Native video review evidence {work}", flush=True)
     probe = args.probe_exe.resolve(strict=True) if args.probe_exe else build_probe(build, work)
+    clips = (make_aspect_clips(work, fixtures, manifest, args.ffmpeg.resolve(strict=True), args.ffprobe.resolve(strict=True))
+             if args.verify_aspect else None)
     (work / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="ascii")
     env = {**os.environ, "VK_LAYER_SETTINGS_PATH": str(work), "VK_LOADER_DEBUG": "layer",
            "VK_LOADER_LAYERS_DISABLE": "~implicit~"}
     if args.ffmpeg_bin:
         env["PATH"] = str(args.ffmpeg_bin.resolve(strict=True)) + os.pathsep + env["PATH"]
+    if args.aspect_decoder:
+        env["CONTAINER_VIDEO_DECODE"] = args.aspect_decoder
+        env.pop("CONTAINER_VIDEO_DECODE_DEVICE", None)
     options = ["--hidden", "--validation", "--width", "1440", "--height", "1000", "--msaa", "1",
                "--no-taa", "--no-bloom", "--no-ddgi", "--render-technique", "deferred-raster",
                "--editor-layout", str(work / "editor-layout.ini"),
                "--model", str(REPO / "models/validation/cornell_box_local_light.gltf")]
     editor = CaptureEditor(probe, work / "editor", env, options)
     try:
-        result = exercise(editor, fixtures, manifest)
+        result = (exercise_aspect(editor, work, manifest, clips, args.aspect_decoder)
+                  if clips else exercise(editor, fixtures, manifest))
         telemetry = editor.work / "video-build.telemetry.json"
         editor.keyboard("telemetry", path=str(telemetry))
         result["build"] = json.loads(telemetry.read_bytes())["build"]
@@ -310,6 +409,8 @@ def main():
             editor.process.kill()
             editor.process.wait(30)
     (work / "results.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    if result.get("failures"):
+        raise AssertionError("\n".join(result["failures"]))
     print("Video review native Windows runtime regression passed", flush=True)
 
 

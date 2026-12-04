@@ -2,6 +2,7 @@
 
 #if defined(CONTAINER_HAS_FFMPEG) && CONTAINER_HAS_FFMPEG
 #include "H264AnnexB.h"
+#include "VideoAspectRatioFfmpeg.h"
 #include "VideoHardwareDecodeFfmpeg.h"
 
 #include <algorithm>
@@ -678,6 +679,9 @@ struct RtspCameraDecoder::Impl {
         .rgba = {}, .pts = frame->pts == AV_NOPTS_VALUE ? std::nullopt : std::optional{frame->pts},
         .timeBase = {base.num, base.den}, .received = arrival.steady, .receivedWall = arrival.wall,
         .receiveIsPacket = correlated, .acquired = std::nullopt, .hardware = hardware.info(),
+        // An in-band SPS can change the aspect ratio without a reconnect.
+        .displayAspectRatio = detail::decodedDisplayAspectRatio(
+            *frame, {frame->sample_aspect_ratio, stream->sample_aspect_ratio, stream->codecpar->sample_aspect_ratio}),
     };
     result.acquired = wallSample(arrival);
     const int rowBytes = frame->width * 4;

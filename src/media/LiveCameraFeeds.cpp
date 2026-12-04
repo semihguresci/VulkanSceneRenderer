@@ -244,7 +244,8 @@ class Worker {
           auto decoded = decoder.next(stop);
           if (!decoded) break;
           LiveCameraFrame frame{.width = decoded->width, .height = decoded->height, .pts = decoded->pts,
-              .received = decoded->received, .receivedWall = decoded->receivedWall, .receiveIsPacket = decoded->receiveIsPacket};
+              .received = decoded->received, .receivedWall = decoded->receivedWall, .receiveIsPacket = decoded->receiveIsPacket,
+              .displayAspectRatio = decoded->displayAspectRatio};
           frame.decodeHardware = std::move(decoded->hardware);
           if (decoded->timeBase.numerator > 0 && decoded->timeBase.denominator > 0) frame.timeBase = decoded->timeBase;
           if (decoded->acquired) frame.acquisition = CameraAcquisitionTime{CameraAcquisitionTime::Clock::Unix,
@@ -297,7 +298,8 @@ class Worker {
                 .adapterReceiveUnixNs = input.receivedUnixNanoseconds,
                 .received = Clock::now() - std::chrono::duration_cast<Clock::duration>(age),
                 .receivedWall = WallClock::now(),
-                .opticalFrame = input.opticalFrame, .calibrationId = input.calibrationId};
+                .opticalFrame = input.opticalFrame, .calibrationId = input.calibrationId,
+                .displayAspectRatio = static_cast<double>(input.width) / input.height};
             if (observer_) {
               if (!session.empty() && newSession) observer_->onDiscontinuity(index_);
               observer_->onFrame(index_, frame, input.rgba, &input);

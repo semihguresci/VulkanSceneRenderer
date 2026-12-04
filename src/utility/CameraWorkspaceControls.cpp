@@ -1,5 +1,6 @@
 #include "Container/utility/CameraWorkspaceControls.h"
 
+#include "Container/media/VideoDisplayGeometry.h"
 #include "Container/utility/NativeModelPicker.h"
 #include "Container/utility/Platform.h"
 
@@ -13,7 +14,6 @@
 #include <cmath>
 #include <exception>
 #include <format>
-#include <numbers>
 #include <string_view>
 #include <utility>
 
@@ -135,15 +135,14 @@ bool drawFrame(const CameraWorkspaceTileView& tile, bool enlarged) {
   const auto available = ImGui::GetContentRegionAvail();
   if (available.x <= 0.0f) return false;
 
-  const auto degrees = std::isfinite(tile.rotationDegrees) ? tile.rotationDegrees : 0.0;
-  // Input angles are counterclockwise in a Y-up frame. ImGui Y points down.
-  const auto radians = -std::remainder(degrees, 360.0) * std::numbers::pi / 180.0;
-  const auto c = std::cos(radians);
-  const auto s = std::sin(radians);
-  const auto width = static_cast<double>(tile.width);
-  const auto height = static_cast<double>(tile.height);
-  const auto displayWidth = width * std::abs(c) + height * std::abs(s);
-  const auto displayHeight = height * std::abs(c) + width * std::abs(s);
+  const auto geometry = video::videoDisplayGeometry(tile.width, tile.height, tile.displayAspectRatio,
+                                                    tile.rotationDegrees);
+  const auto width = geometry.width;
+  const auto height = geometry.height;
+  const auto c = geometry.cosine;
+  const auto s = -geometry.sine; // ImGui's Y axis points down.
+  const auto displayWidth = geometry.boundsWidth();
+  const auto displayHeight = geometry.boundsHeight();
   const auto maxHeight = ImGui::GetFontSize() * (enlarged ? 32.0 : 14.0);
   const auto scale = std::min(available.x / displayWidth, maxHeight / displayHeight);
   const auto halfImageWidth = static_cast<float>(displayWidth * scale) * 0.5f;

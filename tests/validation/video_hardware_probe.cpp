@@ -57,6 +57,7 @@ int probeRtsp(const char* url) {
       const auto pixel = (std::size_t(frame->height / 2) * frame->width + frame->width / 2) * 4;
       emit({{"kind", "frame"}, {"pts", timestamp(frame->pts)}, {"timeBase", timeBase(frame->timeBase)},
             {"width", frame->width}, {"height", frame->height},
+            {"displayAspectRatio", frame->displayAspectRatio}, {"rgbaBytes", frame->rgba.size()},
             {"receivedNs", std::chrono::duration_cast<std::chrono::nanoseconds>(frame->received - start).count()},
             {"receiveIsPacket", frame->receiveIsPacket},
             {"rgb", {frame->rgba.at(pixel), frame->rgba.at(pixel + 1), frame->rgba.at(pixel + 2)}},
@@ -98,6 +99,7 @@ Json palette(const VideoFrame& frame) {
 Json frameWitness(const VideoFrame& frame) {
   return {{"id", frameId(frame)}, {"pts", frame.pts}, {"width", frame.width}, {"height", frame.height},
           {"rgbaBytes", frame.rgba.size()}, {"pixelFormat", frame.pixelFormat},
+          {"displayAspectRatio", frame.displayAspectRatio},
           {"hardware", videoHardwareTelemetry(frame.hardware)}, {"rgb", palette(frame)}};
 }
 

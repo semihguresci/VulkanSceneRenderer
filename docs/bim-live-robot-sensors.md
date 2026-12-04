@@ -189,7 +189,8 @@ rate, frame time, skew and lateness. `gpuBytes` accounts for the Vulkan
 preview images and their staging buffers across in-flight slots.
 `retainedRgbaBytes` tracks displayed or held preview pixels. Decoder working
 memory is measured separately in the native regression. Previews fit within
-1280 × 720, with coded aspect and display rotation preserved.
+1280 × 720 in decoded pixels. Camera tiles and positioned video panels use
+the source display aspect and rotation when they fit the image.
 
 ### Enable hardware video
 

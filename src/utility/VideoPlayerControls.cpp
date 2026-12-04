@@ -1,5 +1,6 @@
 #include "Container/utility/VideoPlayerControls.h"
 
+#include "Container/media/VideoDisplayGeometry.h"
 #include "Container/media/VideoHardwareTelemetry.h"
 #include "Container/utility/NativeModelPicker.h"
 #include "Container/utility/Platform.h"
@@ -15,7 +16,6 @@
 #include <exception>
 #include <format>
 #include <limits>
-#include <numbers>
 #include <string_view>
 #include <utility>
 
@@ -112,15 +112,14 @@ void drawFrame(const VideoPlayerView& view) {
   const auto previewHeight = (std::min)(available.y, ImGui::GetWindowHeight() * 0.42f);
   if (available.x <= 0 || previewHeight <= 0) return;
 
-  // Display matrix angles are counterclockwise. ImGui's Y axis points down.
-  const auto degrees = std::isfinite(view.frameRotationDegrees) ? view.frameRotationDegrees : 0.0;
-  const auto radians = -std::remainder(degrees, 360.0) * std::numbers::pi / 180.0;
-  const auto cosAngle = std::cos(radians);
-  const auto sinAngle = std::sin(radians);
-  const auto width = static_cast<double>(view.frameWidth);
-  const auto height = static_cast<double>(view.frameHeight);
-  const auto displayWidth = width * std::abs(cosAngle) + height * std::abs(sinAngle);
-  const auto displayHeight = height * std::abs(cosAngle) + width * std::abs(sinAngle);
+  const auto geometry = video::videoDisplayGeometry(
+      view.frameWidth, view.frameHeight, view.frameDisplayAspectRatio, view.frameRotationDegrees);
+  const auto width = geometry.width;
+  const auto height = geometry.height;
+  const auto cosAngle = geometry.cosine;
+  const auto sinAngle = -geometry.sine; // ImGui's Y axis points down.
+  const auto displayWidth = geometry.boundsWidth();
+  const auto displayHeight = geometry.boundsHeight();
   const auto scale = (std::min)(available.x / displayWidth, previewHeight / displayHeight);
   const auto imageHeight = static_cast<float>(displayHeight * scale);
   const auto origin = ImGui::GetCursorScreenPos();

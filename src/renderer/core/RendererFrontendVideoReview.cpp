@@ -81,6 +81,7 @@ void RendererFrontend::drawLocalVideoReview() {
         view.frameWidth = frame->width;
         view.frameHeight = frame->height;
         view.frameRotationDegrees = frame->rotationDegrees;
+        view.frameDisplayAspectRatio = frame->displayAspectRatio;
       } catch (const std::exception& error) {
         view.status = video::PlaybackStatus::Failed;
         view.message = error.what();

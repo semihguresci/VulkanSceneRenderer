@@ -36,6 +36,8 @@ struct VideoFrame {
   std::string pixelFormat, colorMatrix, colorRange;
   std::vector<uint8_t> rgba;
   VideoHardwareInfo hardware;
+  // Display width / height before rotation, independent of preview size. Zero means unknown.
+  double displayAspectRatio{};
 };
 
 // One worker owns a decoder. PTS and duration use the stream's exact time base.

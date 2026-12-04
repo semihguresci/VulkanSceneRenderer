@@ -48,6 +48,7 @@ struct CameraWorkspaceTileView {
   double speed{1.0};
   bool playing{}, liveHeld{}, canSeek{}, followsSession{}, sessionEligible{}, sessionUnavailable{};
   bool canPlace{}, canRelink{}, hasLiveProfile{true};
+  double displayAspectRatio{};
 };
 
 struct CameraWorkspaceView {
