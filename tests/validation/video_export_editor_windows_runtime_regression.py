@@ -38,6 +38,9 @@ EDITOR_STATE = r"""
         {"encoderHardware", state.draft.encoder.hardware
             ? nlohmann::json{{"backend", video::videoHardwareBackendName(state.draft.encoder.hardware->backend)},
                              {"device", state.draft.encoder.hardware->device}} : nlohmann::json(nullptr)},
+        {"actualEncodeHardware", status.progress.encodeHardware
+            ? video::videoHardwareTelemetry(*status.progress.encodeHardware) : nlohmann::json(nullptr)},
+        {"drawnEncodeStatus", drawnEncodeStatus},
         {"width", state.draft.encoder.width}, {"height", state.draft.encoder.height},
         {"includesUi", state.draft.includesUi}, {"orientation", state.draft.flipVertical ? "flipVertical" : "topLeft"},
         {"timeBase", {{"numerator", state.draft.encoder.timeBase.numerator},
@@ -45,6 +48,17 @@ EDITOR_STATE = r"""
         {"running", status.running}, {"failed", status.failed}, {"message", status.message},
         {"formError", state.formError}, {"framesWritten", status.progress.framesWritten},
         {"stopReason", status.progress.stopReason}};
+"""
+
+ENCODE_STATUS = r"""
+    std::string drawnEncodeStatus;
+    if (status.progress.encodeHardware) {
+      const auto text = "Encode  " + video::videoHardwareLabel(*status.progress.encodeHardware);
+      ImGui::TextWrapped("%s", text.c_str());
+      const auto* drawList = ImGui::GetWindowDrawList();
+      if (ImGui::IsItemVisible() && ImGui::GetItemRectMin().y >= drawList->GetClipRectMin().y &&
+          ImGui::GetItemRectMax().y <= drawList->GetClipRectMax().y) drawnEncodeStatus = text;
+    }
 """
 
 
@@ -100,8 +114,9 @@ def build_probe(build, work):
     export = replace_once(export, expression, f'keyboard_review_test::ObserveNativeWidget("{BACKEND_COMBO}", {expression})')
     expression = 'ImGui::Selectable(choice.label, selected)'
     export = replace_once(export, expression, f'keyboard_review_test::ObserveNativeWidget(choice.label, {expression})')
-    anchor = '    if (!state.formError.empty()) ImGui::TextWrapped("%s", state.formError.c_str());'
-    export = replace_once(export, anchor, EDITOR_STATE + anchor)
+    encode_status = ('    if (status.progress.encodeHardware)\n'
+                     '      ImGui::TextWrapped("Encode  %s", video::videoHardwareLabel(*status.progress.encodeHardware).c_str());')
+    export = replace_once(export, encode_status, ENCODE_STATUS + EDITOR_STATE)
     sources = (
         (app_path, app, "src/CMakeFiles/VulkanSceneRenderer_Core.dir/app/Application.cpp.obj"),
         (gui_path, gui, "src/utility/CMakeFiles/VulkanSceneRenderer_ui.dir/GuiManager.cpp.obj"),
@@ -265,6 +280,7 @@ def verify_encoder_export(editor, observe, movie, job, ffmpeg, expected_backend)
     record, receipt = start_export(editor, observe, movie, job)
     hardware = receipt["encodeHardware"]
     assert hardware["backend"] == expected_backend, hardware
+    assert record["finished"]["actualEncodeHardware"] == hardware, record
     if expected_backend == "vulkan":
         assert hardware["device"] and 0 < hardware["surfaceLimit"] <= 64, hardware
     else:
@@ -299,11 +315,31 @@ def exercise(editor, job_path, job, movie, *, ffmpeg=None):
         result["encoderSelections"] = {"vulkan": vulkan["encoderHardware"], "software": software["encoderHardware"]}
         result["softwareExport"] = software_result
 
+        fallback_movie = movie.with_name("editor-export-vulkan-fallback.mp4")
+        fallback_job = {**job, "output": str(fallback_movie), "encoderBackend": "vulkan", "encoderDevice": 255}
+        fallback_path = job_path.with_name("unavailable-vulkan-device-job.json")
+        fallback_path.write_text(json.dumps(fallback_job, indent=2) + "\n", encoding="utf-8")
+        fallback_settings = load_settings(editor, observe, fallback_path, fallback_job)
+        assert fallback_settings["encoderHardware"] == {"backend": "vulkan", "device": "255"}, fallback_settings
+        fallback = verify_encoder_export(editor, observe, fallback_movie, fallback_job, ffmpeg, "software")
+        reason = fallback["encodeHardware"]["reason"]
+        assert "vulkan device 255" in reason.lower() and "could not open the media device" in reason.lower(), fallback
+        assert fallback["decodedFrameSha256"] == software_result["decodedFrameSha256"], fallback
+
+        start_button = editor.keyboard("wait", frames=2)["nativeWidgets"]["Start export"]
+        scroll_at = [round(coordinate) for coordinate in start_button]
+        editor.keyboard("wheel", position=scroll_at, delta=-8)
+        drawn_status = editor.wait("visible Encode fallback status",
+                                   lambda: (observe() or {}).get("drawnEncodeStatus"), timeout=15)
+        assert drawn_status.startswith("Encode  software") and reason in drawn_status, fallback
+        result["vulkanDeviceFallback"] = {**fallback, "loaded": fallback_settings, "drawnEncodeStatus": drawn_status}
+
     screenshot = editor.capture("video-export-complete.png")
     capture_receipt = screenshot.with_suffix(".png.capture.json")
     editor.wait("screen capture receipt", capture_receipt.is_file, timeout=15)
     assert read_json(capture_receipt)["includesUi"], capture_receipt
     if ffmpeg is not None:
+        editor.keyboard("wheel", position=scroll_at, delta=8)
         override_path = job_path.with_name("explicit-encoder-job.json")
         override = {**job, "encoderBackend": "vulkan", "encoderDevice": 0}
         override_path.write_text(json.dumps(override, indent=2) + "\n", encoding="utf-8")
@@ -321,7 +357,7 @@ def main():
     parser.add_argument("--expected-revision")
     parser.add_argument("--probe-exe", type=Path, help="Reuse an already instrumented native Release editor.")
     parser.add_argument("--verify-hardware-selection", action="store_true",
-                        help="Export Vulkan Video and software H.264 from the same editor.")
+                        help="Export H.264 using Vulkan Video, software, and unavailable-device fallback in the same editor.")
     parser.add_argument("--ffmpeg", type=Path, help="Independent FFmpeg executable for encoder-selection output checks.")
     args = parser.parse_args()
     if not args.build_dir and not args.probe_exe:
