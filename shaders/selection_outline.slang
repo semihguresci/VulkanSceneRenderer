@@ -49,7 +49,7 @@ VSOutput vertMain(VSInput input, uint instanceID : SV_InstanceID)
         material.heightOffset);
 
     const float4 worldPos = mul(obj.model, float4(objectPosition, 1.0));
-    const float4 clipPos = mul(pc.useUnjitteredCamera != 0 && uCamera.temporalInfo.w != 0u
+    const float4 clipPos = mul((pc.viewFlags & kWireframeUnjitteredCamera) != 0u && uCamera.temporalInfo.w != 0u
                                ? uCamera.unjitteredViewProj : uCamera.viewProj, worldPos);
 
     const float2 viewport =

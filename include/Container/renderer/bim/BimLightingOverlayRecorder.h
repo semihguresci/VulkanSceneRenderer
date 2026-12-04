@@ -195,6 +195,10 @@ void recordBimPresentationLineOverlays(VkCommandBuffer cmd, const FrameRecordPar
                                         VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
                                         bool resolvedDepthAvailable = false);
 
+void recordReferenceBimNativePrimitives(VkCommandBuffer cmd, const FrameRecordParams &p,
+                                       VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
+                                       bool resolvedDepthAvailable);
+
 [[nodiscard]] bool hasReferenceBimSectionOverlays(const FrameRecordParams &p);
 void recordReferenceBimSectionOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
                                        VkExtent2D extent, const DebugOverlayRenderer *debugOverlay);

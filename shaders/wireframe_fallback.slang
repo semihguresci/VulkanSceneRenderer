@@ -70,7 +70,7 @@ VSOutput vertMain(VSInput input, uint instanceID : SV_InstanceID,
         material.heightScale,
         material.heightOffset);
     float4 worldPos = mul(obj.model, float4(objectPosition, 1.0));
-    output.pos = mul(pc.useUnjitteredCamera != 0 && uCamera.temporalInfo.w != 0u
+    output.pos = mul((pc.viewFlags & kWireframeUnjitteredCamera) != 0u && uCamera.temporalInfo.w != 0u
                          ? uCamera.unjitteredViewProj : uCamera.viewProj, worldPos);
     output.worldPos = worldPos.xyz;
     return output;
@@ -143,7 +143,7 @@ float4 fragMain(GSOutput input) : SV_Target0
     if (nodeIndex != INVALID_NODE_INDEX)
     {
 #if defined(OIT_MULTISAMPLED_GATHER)
-        const float4x4 viewProj = pc.useUnjitteredCamera != 0 && uCamera.temporalInfo.w != 0u
+        const float4x4 viewProj = (pc.viewFlags & kWireframeUnjitteredCamera) != 0u && uCamera.temporalInfo.w != 0u
             ? uCamera.unjitteredViewProj : uCamera.viewProj;
         const float4 sampleClipPosition = mul(viewProj, float4(input.worldPos, 1.0));
         const float nodeDepth = sampleClipPosition.z / sampleClipPosition.w;

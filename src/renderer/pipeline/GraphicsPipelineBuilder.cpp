@@ -1550,6 +1550,21 @@ PipelineBuildResult GraphicsPipelineBuilder::build(
   pipelines.bimCurveStrokeNoDepth = pipelineManager_.createGraphicsPipeline(
       curveStrokePCI, "bim_curve_stroke_no_depth_pipeline");
 
+  auto pointCloudDisplayDepthStages = pointCloudStages;
+  pointCloudDisplayDepthStages.back() = floorPlanDisplayDepthStages.back();
+  auto pointCloudDisplayDepthPCI = pointCloudPCI;
+  pointCloudDisplayDepthPCI.pStages = pointCloudDisplayDepthStages.data();
+  pointCloudDisplayDepthPCI.layout = floorPlanDisplayLayout;
+  pointCloudDisplayDepthPCI.renderPass = renderPasses.postProcess;
+  pointCloudDisplayDepthPCI.pDepthStencilState = &noDS;
+  pointCloudDisplayDepthPCI.pColorBlendState = &bimDisplayBlend;
+  pipelines.extraHandles.push_back({
+      .key = {RenderTechniqueId::ForwardRaster,
+              std::string(forwardRasterPipelineName(
+                  ForwardRasterPipelineId::BimPointCloudDisplayDepth))},
+      .pipeline = pipelineManager_.createGraphicsPipeline(
+          pointCloudDisplayDepthPCI, "bim_point_cloud_display_depth_pipeline")});
+
   createBimOitPipeline(pointCloudPCI, kBimNativePointOitPipeline);
   createBimOitPipeline(curvePCI, kBimNativeCurveOitPipeline);
   createBimOitPipeline(curveStrokePCI, kBimNativeCurveStrokeOitPipeline);

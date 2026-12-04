@@ -357,8 +357,9 @@ void registerForwardRasterPipelineRecipes(PipelineRegistry &registry) {
   const auto floorPlanDisplayLayout = forwardRasterPipelineLayoutName(
       ForwardRasterPipelineLayoutId::BimFloorPlanDisplay);
   // The section grid selects native wireframe or geometry fallback stages
-  // when the pipeline is built. The fill and line list use fixed stages.
+  // when the pipeline is built. The fill, line and point pipelines use fixed stages.
   for (const auto pipeline : {ForwardRasterPipelineId::BimFloorPlanDisplayDepth,
+                              ForwardRasterPipelineId::BimPointCloudDisplayDepth,
                               ForwardRasterPipelineId::BimSectionDisplayFill}) {
     registerGraphicsRecipe(
         forwardRasterPipelineName(pipeline),
@@ -1097,6 +1098,9 @@ void recordForwardRasterPostProcessPass(
          recordBimTechnicalPresentationLines(passCmd, p, extent, sharedContext.debugOverlay());
          const bool resolvedDepthAvailable = sharedContext.isPassActive(RenderPassId::DepthPrepass) &&
              sharedContext.isPassActive(RenderPassId::DepthToReadOnly);
+         if (hasForwardRasterNativePrimitiveDraws(p))
+           recordReferenceBimNativePrimitives(passCmd, p, extent, sharedContext.debugOverlay(),
+                                              resolvedDepthAvailable);
          if (resolvedDepthAvailable)
            recordReferenceBimSectionOverlays(passCmd, p, extent, sharedContext.debugOverlay());
          recordBimPresentationLineOverlays(passCmd, p, extent, sharedContext.debugOverlay(), resolvedDepthAvailable);
