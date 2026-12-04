@@ -490,8 +490,14 @@ def exercise_mqtt(exe, tool, work, model, revision, broker_exe):
                 loopback.publish(publisher, reading.topic, reading.mqtt_payload())
 
     def wait_for_event_count(count, process):
-        loopback.wait_for(lambda: recording.exists() and len(json.loads(recording.read_bytes())['events']) == count,
-                          f'atomic MQTT checkpoint with {count} events', process=process)
+        def reached_count():
+            try:
+                return len(json.loads(recording.read_bytes())['events']) == count
+            except (FileNotFoundError, PermissionError):
+                # Windows can temporarily deny a read during atomic publication.
+                return False
+
+        loopback.wait_for(reached_count, f'atomic MQTT checkpoint with {count} events', process=process)
 
     with editor_session(exe, work / 'editor', model, work) as editor:
         occurrence = equipment(editor, revision)
