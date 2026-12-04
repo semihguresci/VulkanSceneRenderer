@@ -492,6 +492,26 @@ def failed_runtime_checks(run, runtime, recipe, unsupported_icd, old_loader):
     return failures
 
 
+def capture_sample(run, cli, recipe, batch, plan, *, prefix=""):
+    events = run.run(f"{prefix}capture", cli, "run", recipe, "--output", batch).stdout.splitlines()
+    complete = json.loads(events[-1])
+    require(complete["state"] == "complete" and complete["completed"] == 1, f"Incomplete packaged capture: {complete}")
+    inspect = json.loads(run.run(f"{prefix}inspect", cli, "inspect", batch, "--samples").stdout)
+    summary = {key: plan[key] for key in ("captureTarget", "recipe", "sampleCount")}
+    summary.update(renderer=plan["renderer"]["executable"], sourceCount=len(plan["sources"]))
+    require(inspect["batch"] == summary and read_json(batch / "batch.json") == plan
+            and inspect["progress"]["state"] == "complete" and inspect["progress"]["completed"] == 1,
+            "Reopened batch plan differs from validation")
+    committed, = inspect["samples"]
+    require(committed["id"] == SAMPLE and committed["state"] == "complete", f"Missing committed sample: {committed}")
+    sample = batch / safe_relative(committed["path"])
+    record = json.loads(run.run(f"{prefix}sample", cli, "sample", batch, SAMPLE).stdout)
+    require(record == read_json(sample / "sample.json") and record["sampleId"] == SAMPLE, "Reopened sample receipt changed")
+    require(record["outputs"] == {name: fingerprint(sample / name) for name in (
+        "dataset.json", "labels.json", f"{FRAME}.json", f"{FRAME}.exr")}, "Committed capture sample fingerprint mismatch")
+    return sample, record
+
+
 def exercise(run, runtime, recipe, exporter, user_output, *, negative_case, unsupported_icd=None, old_loader=None,
              legacy_install=False):
     cli, renderer = runtime / "ContainerCapture.exe", runtime / "VulkanSceneRenderer.exe"
@@ -517,22 +537,7 @@ def exercise(run, runtime, recipe, exporter, user_output, *, negative_case, unsu
         report["unwritableOutput"] = {**failed, "condition": "existing-regular-file-at-parent-path"}
         report.update(failed_runtime_checks(run, runtime, recipe, unsupported_icd, old_loader))
 
-    events = run.run("capture", cli, "run", recipe, "--output", batch).stdout.splitlines()
-    complete = json.loads(events[-1])
-    require(complete["state"] == "complete" and complete["completed"] == 1, f"Incomplete packaged capture: {complete}")
-    inspect = json.loads(run.run("inspect", cli, "inspect", batch, "--samples").stdout)
-    summary = {key: plan[key] for key in ("captureTarget", "recipe", "sampleCount")}
-    summary.update(renderer=plan["renderer"]["executable"], sourceCount=len(plan["sources"]))
-    require(inspect["batch"] == summary and read_json(batch / "batch.json") == plan
-            and inspect["progress"]["state"] == "complete" and inspect["progress"]["completed"] == 1,
-            "Reopened batch plan differs from validation")
-    committed, = inspect["samples"]
-    require(committed["id"] == SAMPLE and committed["state"] == "complete", f"Missing committed sample: {committed}")
-    sample = batch / safe_relative(committed["path"])
-    record = json.loads(run.run("sample", cli, "sample", batch, SAMPLE).stdout)
-    require(record == read_json(sample / "sample.json") and record["sampleId"] == SAMPLE, "Reopened sample receipt changed")
-    require(record["outputs"] == {name: fingerprint(sample / name) for name in (
-        "dataset.json", "labels.json", f"{FRAME}.json", f"{FRAME}.exr")}, "Committed capture sample fingerprint mismatch")
+    sample, record = capture_sample(run, cli, recipe, batch, plan)
     dataset = read_json(sample / "dataset.json")
     require((dataset["schema"], dataset["version"], dataset["sourceKind"], dataset["captureTarget"], dataset["frameCount"]) ==
             ("container.sensor-camera-dataset", 2, "gltf", "offscreen", 1)
@@ -545,6 +550,43 @@ def exercise(run, runtime, recipe, exporter, user_output, *, negative_case, unsu
               "annotations": verify_annotations(annotations, planes), "diagnostics": report}
     if not legacy_install:
         review["editorReview"] = verify_shipping_review(run, renderer, sample, annotations)
+        recipe_directory = user_output / "relocated recipe"
+        recipe_directory.mkdir()
+        inputs = {}
+        for name in FIXTURE_FILES:
+            source = recipe.parent / name
+            copied = recipe_directory / name
+            shutil.copyfile(source, copied)
+            inputs[name] = fingerprint(copied)
+            require(inputs[name] == fingerprint(source), f"Relocated fixture differs: {name}")
+        replay_recipe = recipe_directory / "capture.json"
+        replay_batch = user_output / "replay batch"
+        replay_plan = json.loads(run.run("replay-plan", cli, "validate", replay_recipe).stdout)
+        require(replay_plan == plan, "Relocating the recipe changed the portable capture plan")
+        sample_files, annotation_files = file_snapshot(sample), file_snapshot(annotations)
+        replay_sample, replay_record = capture_sample(run, cli, replay_recipe, replay_batch, replay_plan, prefix="replay-")
+        replay_plan_digest = sha256(replay_batch / "batch.json")
+        require(replay_plan_digest == sha256(batch / "batch.json"), "Relocated capture changed the committed batch plan")
+        require(replay_sample.relative_to(replay_batch) == sample.relative_to(batch) and replay_record == record,
+                "Relocating the recipe changed the portable sample receipt or its relative location")
+        source_refs = {"assembly.gltf": replay_record["source"]["asset"],
+                       "assembly.labels.json": replay_record["source"]["labels"], "classes.json": replay_record["classMap"]}
+        require(all(ref == {"path": name, **inputs[name]} for name, ref in source_refs.items()),
+                "Replay receipts did not identify the relocated sources by relative path and fingerprint")
+        require(file_snapshot(replay_sample) == sample_files, "Relocated capture changed committed sample files")
+
+        replay_annotations = user_output / "replay annotation export"
+        run.run("replay-export", sys.executable, "-B", "-s", exporter, "--dataset", replay_sample, "--output", replay_annotations)
+        annotation_receipt = verify_annotations(replay_annotations, planes)
+        require(file_snapshot(replay_annotations) == annotation_files, "Relocated capture changed the portable annotation export")
+        editor_review = verify_shipping_review(run, renderer, replay_sample, replay_annotations, label="replay-editor")
+        require(file_snapshot(sample) == sample_files and file_snapshot(annotations) == annotation_files,
+                "Replay or Dataset Review changed the original sample or annotation export")
+        review["relocatedReplay"] = {"recipe": str(replay_recipe), "inputs": inputs, "batch": str(replay_batch),
+                                     "batchPlanSha256": replay_plan_digest, "sample": str(replay_sample),
+                                     "sampleFileSha256": sample_files,
+                                     "annotationFileSha256": annotation_files, "annotations": annotation_receipt,
+                                     "editorReview": editor_review}
     return review
 
 
