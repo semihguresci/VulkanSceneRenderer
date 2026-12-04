@@ -341,6 +341,34 @@ class InstallerPayloadTests(unittest.TestCase):
             smoke.verify_installed_payload(self.install, self.expected, self.manifest)
 
 
+class DiagnosticManifestTests(unittest.TestCase):
+    def test_extracts_each_executable_manifest_from_its_own_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Path(temporary)
+            for name in ("capture", "renderer"):
+                directory = runtime / name
+                directory.mkdir()
+                package = {"version": name}
+                smoke.write_json(directory / "build-info.json", package)
+                report = {"packageManifest": {"status": "loaded"}, "package": package}
+                self.assertEqual(smoke.verify_diagnostic_manifest(report, directory / "peer.exe"), package)
+            with self.assertRaisesRegex(RuntimeError, "wrong package manifest"):
+                smoke.verify_diagnostic_manifest(report, runtime / "capture" / "peer.exe")
+
+    def test_damaged_and_absent_manifests_are_distinct(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            executable = Path(temporary) / "peer.exe"
+            absent = {"packageManifest": {"status": "not-present"}, "executableInventory": {"status": "not-listed"}}
+            self.assertEqual(smoke.verify_diagnostic_manifest(absent, executable), {})
+            manifest = executable.with_name("build-info.json")
+            manifest.write_bytes(b'{"runtime_sha256":')
+            error = {"stage": "package-manifest", "message": "Truncated manifest", "action": "Restore the package"}
+            invalid = {"packageManifest": {"status": "invalid", "reason": "invalid-json"}, "error": error}
+            self.assertEqual(smoke.verify_diagnostic_manifest(invalid, executable, "invalid-json"), {})
+            with self.assertRaisesRegex(RuntimeError, "Incorrect damaged manifest diagnostic"):
+                smoke.verify_diagnostic_manifest(absent, executable, "invalid-json")
+
+
 class RuntimeDllInventoryTests(unittest.TestCase):
     def test_selects_only_declared_top_level_dll_names(self):
         inventory = {

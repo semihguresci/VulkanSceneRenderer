@@ -16,6 +16,7 @@
 #include <exception>
 #include <fstream>
 #include <iomanip>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <system_error>
@@ -169,23 +170,61 @@ bool sameDiagnosticPath(const fs::path& first, const fs::path& second) {
 #endif
 }
 
-Json packageBuildDocument(const fs::path& executable) {
+constexpr std::array packageMetadataFields{"version", "source_commit", "configuration", "platform", "vulkan_api"};
+
+std::optional<Json> readPackageBuildDocument(const fs::path& executable, Json& component) {
+  const auto invalid = [&](std::string_view reason, std::string message) -> std::optional<Json> {
+    component["packageManifest"] = {{"status", "invalid"}, {"reason", reason}};
+    component["error"] = {{"stage", "package-manifest"}, {"message", std::move(message)},
+        {"action", "Reinstall or extract the complete matching dataset package into a fresh folder."}};
+    return std::nullopt;
+  };
   const auto path = executable.parent_path() / "build-info.json";
   std::error_code error;
-  if (!fs::is_regular_file(fs::symlink_status(path, error)) || error || fs::file_size(path, error) > (1u << 20) || error)
-    return nullptr;
+  const auto status = fs::symlink_status(path, error);
+  if (status.type() == fs::file_type::not_found && (!error || error == std::errc::no_such_file_or_directory)) {
+    component["packageManifest"] = {{"status", "not-present"}};
+    return Json(nullptr);
+  }
+  if (error) return invalid("unreadable", "Could not inspect build-info.json beside the executable.");
+  if (!fs::is_regular_file(status)) return invalid("not-regular-file", "build-info.json is not a regular file.");
+  const auto size = fs::file_size(path, error);
+  if (error) return invalid("unreadable", "Could not determine the size of build-info.json.");
+  if (size > (1u << 20)) return invalid("too-large", "build-info.json exceeds the 1 MiB package manifest limit.");
+
   std::ifstream input(path, std::ios::binary);
-  if (!input) return nullptr;
-  return Json::parse(input, nullptr, false);
+  if (!input) return invalid("unreadable", "Could not open build-info.json.");
+  // Read at most the observed size and one extra byte to detect changes without unbounded parsing.
+  std::string bytes(static_cast<std::size_t>(size) + 1, '\0');
+  input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  if (input.bad() || input.gcount() != static_cast<std::streamsize>(size) || !input.eof())
+    return invalid("unreadable", "Could not read build-info.json consistently.");
+  bytes.resize(static_cast<std::size_t>(size));
+  if (bytes.find('\0') != std::string::npos)
+    return invalid("invalid-json", "build-info.json contains an unexpected NUL byte.");
+
+  auto document = Json::parse(bytes, nullptr, false);
+  if (document.is_discarded()) return invalid("invalid-json", "build-info.json contains invalid JSON.");
+  if (!document.is_object()) return invalid("invalid-root", "build-info.json must contain a JSON object.");
+  for (const auto* key : packageMetadataFields) {
+    const auto value = document.find(key);
+    if (value != document.end() && (!value->is_string() || value->get_ref<const std::string&>().size() > 256))
+      return invalid("invalid-field", std::string("build-info.json has an invalid ") + key + " field.");
+  }
+  const auto inventory = document.find("runtime_sha256");
+  if (inventory != document.end() && !inventory->is_object())
+    return invalid("invalid-field", "build-info.json has an invalid runtime_sha256 field.");
+
+  component["packageManifest"] = {{"status", "loaded"}};
+  return document;
 }
 
 Json packageBuild(const Json& source) {
   if (!source.is_object()) return nullptr;
   Json metadata = Json::object();
-  for (const auto* key : {"version", "source_commit", "configuration", "platform", "vulkan_api"}) {
+  for (const auto* key : packageMetadataFields) {
     const auto value = source.find(key);
-    if (value != source.end() && value->is_string() && value->get_ref<const std::string&>().size() <= 256)
-      metadata[key] = *value;
+    if (value != source.end()) metadata[key] = *value;
   }
   return metadata.empty() ? Json(nullptr) : metadata;
 }
@@ -368,15 +407,16 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
                   {"status", "not-requested"}}}, {"output", {{"status", "not-requested"}}}};
 
   auto& captureApp = report["captureApp"];
-  bool captureExecutableMatches = true;
+  bool captureChecksPassed = false;
   try {
     const auto executable = runningExecutable();
     const auto hash = util::FingerprintFileContent(executable);
     captureApp["build"] = {{"sha256", hash.digest}, {"byteSize", hash.byteSize}};
-    const auto packageDocument = packageBuildDocument(executable);
-    if (const auto package = packageBuild(packageDocument); !package.is_null())
-      captureApp["package"] = package;
-    captureExecutableMatches = checkPackageExecutable(captureApp, packageDocument, "ContainerCapture.exe", hash.digest);
+    if (const auto packageDocument = readPackageBuildDocument(executable, captureApp)) {
+      if (const auto package = packageBuild(*packageDocument); !package.is_null())
+        captureApp["package"] = package;
+      captureChecksPassed = checkPackageExecutable(captureApp, *packageDocument, "ContainerCapture.exe", hash.digest);
+    }
   } catch (const std::exception& error) {
     captureApp["buildError"] = safeDiagnostic(error.what());
   }
@@ -411,26 +451,32 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
   }
 
   auto& renderer = report["renderer"];
-  try {
+  const auto checkRenderer = [&] {
     const auto executable = findRenderer(options);
     renderer["status"] = "probe-failed";
+    const auto packageDocument = readPackageBuildDocument(executable, renderer);
+    if (!packageDocument) {
+      const auto hash = util::FingerprintFileContent(executable);
+      renderer["executable"] = {{"sha256", hash.digest}, {"byteSize", hash.byteSize}};
+      renderer["status"] = "invalid-package-manifest";
+      return;
+    }
     const auto identity = rendererIdentity(executable);
     const auto& shaders = identity.at("shaderFiles");
     renderer["executable"] = identity.at("executable");
     renderer["compiledShaderCount"] = shaders.size();
-    const auto packageDocument = packageBuildDocument(executable);
-    const auto package = packageBuild(packageDocument);
+    const auto package = packageBuild(*packageDocument);
     if (!package.is_null()) renderer["package"] = package;
-    const auto inventory = captureShaderInventory(shaders, packageDocument);
+    const auto inventory = captureShaderInventory(shaders, *packageDocument);
     const bool missingShaders = !inventory.at("missing").empty();
     const bool changedShaders = !inventory.at("changed").empty();
     renderer["shaderInventory"] = inventory;
-    auto runtimeDlls = captureRuntimeDllInventory(executable.parent_path(), packageDocument);
+    auto runtimeDlls = captureRuntimeDllInventory(executable.parent_path(), *packageDocument);
     const bool missingRuntimeDlls = !runtimeDlls.at("missing").empty();
     const bool changedRuntimeDlls = !runtimeDlls.at("changed").empty();
     renderer["runtimeDllInventory"] = std::move(runtimeDlls);
     const auto& rendererHash = identity.at("executable").at("sha256").get_ref<const std::string&>();
-    if (!checkPackageExecutable(renderer, packageDocument, "VulkanSceneRenderer.exe", rendererHash)) {
+    if (!checkPackageExecutable(renderer, *packageDocument, "VulkanSceneRenderer.exe", rendererHash)) {
       renderer["status"] = "mismatched-executable";
     } else if (missingRuntimeDlls || changedRuntimeDlls) {
       renderer.update({{"status", missingRuntimeDlls ? "missing-runtime-dlls" : "invalid-runtime-dlls"},
@@ -463,6 +509,9 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
         renderer["status"] = "ready";
       }
     }
+  };
+  try {
+    checkRenderer();
   } catch (const RendererStartupError& error) {
     renderer["status"] = "startup-failed";
     renderer["error"] = {{"stage", "renderer-startup"}, {"message", error.what()}, {"exitStatus", error.exitStatus},
@@ -472,7 +521,7 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
                          {"action", "Use the matching VulkanSceneRenderer from the complete dataset capture package."}};
   }
 
-  const bool ok = captureExecutableMatches && renderer["status"] == "ready" && report["recipe"]["status"] != "invalid" &&
+  const bool ok = captureChecksPassed && renderer["status"] == "ready" && report["recipe"]["status"] != "invalid" &&
                   report["output"]["status"] != "unwritable";
   report["ok"] = ok;
   try {

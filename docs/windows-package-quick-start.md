@@ -156,6 +156,12 @@ publication. The check leaves the requested batch path untouched.
 An exit code of `0` means the probe and requested checks passed. An exit
 code of `1` indicates a failed check or an invalid invocation. A written
 report identifies the failed check and gives a corrective action.
+`captureApp.packageManifest` and `renderer.packageManifest` describe the
+`build-info.json` beside each executable. If the file exists but cannot be
+read or parsed as a package manifest, restore the complete matching package.
+A damaged renderer manifest produces `invalid-package-manifest` before the
+native probe. A development runtime can report `not-present` and still run
+its native checks.
 `startup-failed` indicates a Windows DLL or executable startup failure. It
 includes the Windows exit status. Restore the complete Windows x64 package
 and check the installed runtimes. `unsupported-loader` reports the required
