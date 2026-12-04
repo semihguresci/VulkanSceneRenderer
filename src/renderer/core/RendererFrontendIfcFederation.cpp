@@ -1718,7 +1718,7 @@ ui::IfcSiteMapPickUi ReadSiteMapSelection(const FederationDocument& document, co
   return result;
 }
 
-bool ContainsMapMarker(const glm::dvec4& bounds, glm::dvec2 pixel) {
+bool ContainsSiteMarker(const glm::dvec4& bounds, glm::dvec2 pixel) {
   return pixel.x >= bounds.x && pixel.x < bounds.z && pixel.y >= bounds.y && pixel.y < bounds.w;
 }
 
@@ -1739,13 +1739,13 @@ glm::dvec4 UncoveredMapViewport(const glm::dvec4& viewport, const glm::dvec4& pa
 
 } // namespace
 
-void RendererFrontend::revealSiteMapPoint(glm::dvec3 world) {
+bool RendererFrontend::revealSitePoint(glm::dvec3 world) {
   auto* camera = subs_.cameraController.get();
   const auto extent = svc_.swapChainManager.extent();
   constexpr double maxPosition = std::numeric_limits<float>::max();
   if (!camera || !extent.width || !extent.height ||
       !glm::all(glm::lessThanEqual(glm::abs(world), glm::dvec3(maxPosition))))
-    return;
+    return false;
 
   const glm::dvec2 pixels(extent.width, extent.height);
   // The measurement input cache holds the central dock rectangle in framebuffer pixels.
@@ -1753,13 +1753,13 @@ void RendererFrontend::revealSiteMapPoint(glm::dvec3 world) {
       ? measurementRegionViewport_ : glm::dvec4(0.0, 0.0, pixels.x, pixels.y);
   const auto panel = subs_.guiManager->ifcSiteMapPanelFramebufferBounds(pixels);
   const auto point = ProjectMeasurementPoint(glm::dmat4(buffers_.cameraData.viewProj), pixels, world);
-  if (point && ContainsMapMarker(viewport, point->screenPixels) &&
-      (!panel || !ContainsMapMarker(*panel, point->screenPixels)))
-    return;
+  if (point && ContainsSiteMarker(viewport, point->screenPixels) &&
+      (!panel || !ContainsSiteMarker(*panel, point->screenPixels)))
+    return false;
 
   const auto uncovered = panel ? UncoveredMapViewport(viewport, *panel) : viewport;
-  if (uncovered.x >= uncovered.z || uncovered.y >= uncovered.w) return;
-  if (!beginViewportNavigation()) return;
+  if (uncovered.x >= uncovered.z || uncovered.y >= uncovered.w) return false;
+  if (!beginViewportNavigation()) return false;
   const glm::dvec2 center = (glm::dvec2(uncovered.x, uncovered.y) + glm::dvec2(uncovered.z, uncovered.w)) * 0.5 / pixels;
   const glm::dvec2 target(2.0 * center.x - 1.0, 1.0 - 2.0 * center.y);
   const auto aspect = static_cast<float>(pixels.x / pixels.y);
@@ -1769,7 +1769,7 @@ void RendererFrontend::revealSiteMapPoint(glm::dvec3 world) {
     (void)camera->panPointToNdc(glm::vec3(world), target, aspect);
   }
   refreshCameraData();
-  subs_.guiManager->setStatusMessage({});
+  return true;
 }
 
 struct RendererFrontend::IfcFederationSession {
@@ -2290,9 +2290,11 @@ void RendererFrontend::processIfcFederationUi() {
       const glm::vec3 world(SitePointTo(found->projectMetres));
       if (!std::isfinite(world.x) || !std::isfinite(world.y) || !std::isfinite(world.z))
         throw std::runtime_error("The selected survey point exceeds the viewport coordinate range.");
-      if (subs_.cameraController) {
+      if (beginViewportNavigation()) {
         subs_.cameraController->setSelectionPivotOverride({.center = world, .radius = 1.f, .valid = true});
         subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
+        refreshCameraData();
+        gui.setStatusMessage({});
       }
       return;
     }
@@ -2345,12 +2347,7 @@ void RendererFrontend::processIfcFederationUi() {
     if (!std::isfinite(world.x) || !std::isfinite(world.y) || !std::isfinite(world.z))
       throw std::runtime_error("The selected location exceeds the viewport coordinate range.");
     if (object) selectBimObject(*object, world);
-    const glm::vec4 clip = buffers_.cameraData.unjitteredViewProj * glm::vec4(world, 1.0f);
-    if (subs_.cameraController && (clip.w <= 0.f || clip.z < 0.f || clip.z > clip.w ||
-                                    std::abs(clip.x) > clip.w || std::abs(clip.y) > clip.w)) {
-      subs_.cameraController->setSelectionPivotOverride({.center = world, .radius = 1.f, .valid = true});
-      subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
-    }
+    if (revealSitePoint(world) && !object) gui.setStatusMessage({});
     session.sectionProbe = std::move(probe);
   };
 
@@ -2366,7 +2363,7 @@ void RendererFrontend::processIfcFederationUi() {
     const auto& [east, north] = selection.eastNorthMetres;
     const auto project = pick.projectMetres ? *pick.projectMetres :
         util::ProjectCoordinates(site->frame, {east, north, site->frame.originMetres[2]});
-    revealSiteMapPoint(SitePointTo(project));
+    if (revealSitePoint(SitePointTo(project))) gui.setStatusMessage({});
     site->mapSelection = std::move(selection);
     session.mapPick = pick;
     session.mapPickSelection = site->mapSelection;
