@@ -4,6 +4,7 @@
 
 #if defined(CONTAINER_HAS_FFMPEG) && CONTAINER_HAS_FFMPEG
 #include "H264AnnexB.h"
+#include "H264BitReader.h"
 #include "VideoStagingFile.h"
 
 #include <algorithm>
@@ -58,46 +59,6 @@ std::optional<ParameterSets> baselineParameters(const CameraH264Parameters& form
   return sets;
 }
 
-// Read the first three Exp-Golomb values of a VCL slice header. This checks
-// the slice type and referenced PPS before recording the unmodified bitstream.
-class SlicePrefix {
- public:
-  explicit SlicePrefix(std::span<const uint8_t> bytes) noexcept : bytes_(bytes) {}
-
-  std::optional<uint32_t> read() noexcept {
-    unsigned leadingZeros{};
-    for (auto value = bit(); value != 1; value = bit())
-      if (value < 0 || ++leadingZeros > 31) return std::nullopt;
-    uint32_t tail{};
-    for (unsigned index = 0; index < leadingZeros; ++index) {
-      const auto value = bit();
-      if (value < 0) return std::nullopt;
-      tail = (tail << 1) | static_cast<uint32_t>(value);
-    }
-    return (uint32_t{1} << leadingZeros) - 1 + tail;
-  }
-
- private:
-  int bit() noexcept {
-    if (!bitsLeft_) {
-      if (cursor_ == bytes_.size()) return -1;
-      if (zeroBytes_ == 2 && bytes_[cursor_] == 3) {
-        ++cursor_;
-        zeroBytes_ = 0;
-        if (cursor_ == bytes_.size()) return -1;
-      }
-      byte_ = bytes_[cursor_++];
-      zeroBytes_ = byte_ == 0 ? zeroBytes_ + 1 : 0;
-      bitsLeft_ = 8;
-    }
-    return (byte_ >> --bitsLeft_) & 1;
-  }
-
-  std::span<const uint8_t> bytes_;
-  std::size_t cursor_{};
-  unsigned byte_{}, bitsLeft_{}, zeroBytes_{};
-};
-
 bool validAccessUnit(const CameraH264Packet& input, const ParameterSets& sets) noexcept {
   detail::AnnexBNals nalUnits(input.bytes);
   bool picture{}, idr{};
@@ -105,7 +66,7 @@ bool validAccessUnit(const CameraH264Packet& input, const ParameterSets& sets) n
     if (nal.front() & 0x80) return false;
     const auto type = nal.front() & 31;
     if (type == 1 || type == 5) {
-      SlicePrefix prefix(nal.subspan(1));
+      detail::H264BitReader prefix(nal.subspan(1));
       const auto firstMb = prefix.read();
       const auto sliceType = prefix.read();
       const auto ppsId = prefix.read();

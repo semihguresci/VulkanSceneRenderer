@@ -358,6 +358,17 @@ Automatic and software modes and checks the independent CUDA selection.
 Pass `--no-video-icd FILE` to include a Vulkan implementation without video
 extensions in the same test.
 
+The parameter-set replay checks a return from interlaced H.264 to an earlier
+progressive SPS/PPS pair without repeating the headers. Its loopback fixture
+keeps the incoming access units fixed so the probe can compare tapped bytes,
+timestamps, and decoded pictures across Vulkan and software.
+
+```powershell
+python -B tests/validation/rtsp_h264_parameter_set_recovery_runtime_regression.py `
+  --media-probe "$build/tests/video_hardware_probe.exe" `
+  --ffmpeg $x264 --ffprobe $ffprobe --output out/rtsp-video-parameter-sets
+```
+
 To test a pixel aspect change at fixed coded dimensions, replace
 `--include-in-order` with `--aspect-ratio vulkan`.
 With `--renderer`, the test also checks the recording segment boundary and
