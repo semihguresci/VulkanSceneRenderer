@@ -109,6 +109,17 @@ template <typename HasDraws>
          p.debug.displayMode == static_cast<uint32_t>(ui::GBufferViewMode::Lit);
 }
 
+[[nodiscard]] WireframePushConstants referenceWireframeConstants(const FrameRecordParams &p) {
+  WireframePushConstants pushConstants = *p.pushConstants.wireframe;
+  pushConstants.useUnjitteredCamera = 1u;
+  pushConstants.useObjectColor = 0u;
+  if (p.pushConstants.bindless) {
+    pushConstants.sectionPlaneEnabled = p.pushConstants.bindless->sectionPlaneEnabled;
+    pushConstants.sectionPlane = p.pushConstants.bindless->sectionPlane;
+  }
+  return pushConstants;
+}
+
 [[nodiscard]] bool meshSelectionPresentationView(const FrameRecordParams &p) {
   const auto technique = p.runtime.activeTechnique;
   const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
@@ -1267,13 +1278,7 @@ void recordReferenceBimMarkers(VkCommandBuffer cmd, const FrameRecordParams &p,
   if (!geometry.descriptorSet || !geometry.vertexSlice.buffer || !geometry.indexSlice.buffer)
     return;
 
-  WireframePushConstants pushConstants = *p.pushConstants.wireframe;
-  pushConstants.useUnjitteredCamera = 1u;
-  pushConstants.useObjectColor = 0u;
-  if (p.pushConstants.bindless) {
-    pushConstants.sectionPlaneEnabled = p.pushConstants.bindless->sectionPlaneEnabled;
-    pushConstants.sectionPlane = p.pushConstants.bindless->sectionPlane;
-  }
+  auto pushConstants = referenceWireframeConstants(p);
   const auto displayColor = [&](glm::vec3 color) {
     return p.postProcess.encodeSrgbOutput ? glm::convertLinearToSRGB(color) : color;
   };
@@ -1314,6 +1319,46 @@ void recordReferenceBimMarkers(VkCommandBuffer cmd, const FrameRecordParams &p,
         .wireframeRasterModeSupported = p.debug.wireframeRasterModeSupported,
         .wireframeWideLinesSupported = p.debug.wireframeWideLinesSupported});
   }
+}
+
+bool referenceMeshHoverNeedsDepth(const FrameRecordParams &p) {
+  return referenceLitPresentationView(p) &&
+         (hasDrawCommands(p.draws.hoveredDrawCommands) || hasDrawCommands(p.bim.draws.hoveredDrawCommands));
+}
+
+void recordReferenceMeshHover(VkCommandBuffer cmd, const FrameRecordParams &p,
+                              VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
+                              bool resolvedDepthAvailable) {
+  if (!resolvedDepthAvailable || !referenceMeshHoverNeedsDepth(p) ||
+      !p.pushConstants.wireframe || !debugOverlay)
+    return;
+
+  const auto layout = forwardRasterPipelineLayout(p, ForwardRasterPipelineLayoutId::BimFloorPlanDisplay);
+  const auto pipeline = forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimSectionDisplayGridDepth);
+  auto pushConstants = referenceWireframeConstants(p);
+  if (!layout || !pipeline || !bindBimPresentationDepth(cmd, p, extent, layout, pushConstants))
+    return;
+
+  const auto scene = overlayGeometry(forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Scene), p.scene);
+  const auto bim = overlayGeometry(forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::BimScene), p.bim.scene);
+  const BimLightingOverlayFrameRecordInputs inputs{
+      .bimGeometryReady = bim.descriptorSet && bim.vertexSlice.buffer && bim.indexSlice.buffer,
+      .framebufferExtent = extent,
+      .draws = {.sceneHover = p.draws.hoveredDrawCommands, .bimHover = p.bim.draws.hoveredDrawCommands},
+      .pipelines = {.wireframeDepth = pipeline},
+      .wireframeLayout = layout,
+      .scene = scene,
+      .bim = bim,
+      .wireframePushConstants = &pushConstants,
+      .debugOverlay = debugOverlay,
+      .wireframeRasterModeSupported = p.debug.wireframeRasterModeSupported,
+      .wireframeWideLinesSupported = p.debug.wireframeWideLinesSupported};
+  auto plan = buildBimLightingOverlayFramePlan(inputs);
+  if (p.postProcess.encodeSrgbOutput) {
+    plan.sceneHover.color = glm::convertLinearToSRGB(plan.sceneHover.color);
+    plan.bimHover.color = glm::convertLinearToSRGB(plan.bimHover.color);
+  }
+  (void)recordBimLightingOverlayFramePlanCommands(cmd, inputs, plan);
 }
 
 void recordBimXrayClashOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,
