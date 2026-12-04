@@ -659,18 +659,42 @@ TEST(IfcxLoader, PreservesPresentationOpacityOnGltfMaterials) {
           "pbrMetallicRoughness": {
             "baseColorFactor": [0.7, 0.8, 0.9, 1.0],
             "roughnessFactor": 0.05
-          }
+          },
+          "alphaMode": "Opaque",
+          "doubleSided": true
         },
         "bsi::ifc::presentation::opacity": 0.35
       }
     },
     {
-      "path": "mesh",
+      "path": "opaque-panel",
+      "inherits": { "material": "mat-glass" },
+      "attributes": {
+        "bsi::ifc::presentation::opacity": 1.0,
+        "usd::usdgeom::mesh": {
+          "faceVertexIndices": [0, 1, 2],
+          "points": [[0, 0, 0], [1, 0, 0], [0, 1, 0]]
+        }
+      }
+    },
+    {
+      "path": "translucent-panel-a",
       "inherits": { "material": "mat-glass" },
       "attributes": {
         "usd::usdgeom::mesh": {
           "faceVertexIndices": [0, 1, 2],
-          "points": [[0, 0, 0], [1, 0, 0], [0, 1, 0]]
+          "points": [[2, 0, 0], [3, 0, 0], [2, 1, 0]]
+        }
+      }
+    },
+    {
+      "path": "translucent-panel-b",
+      "inherits": { "material": "mat-glass" },
+      "attributes": {
+        "bsi::ifc::presentation::opacity": 0.35,
+        "usd::usdgeom::mesh": {
+          "faceVertexIndices": [0, 1, 2],
+          "points": [[4, 0, 0], [5, 0, 0], [4, 1, 0]]
         }
       }
     }
@@ -680,16 +704,48 @@ TEST(IfcxLoader, PreservesPresentationOpacityOnGltfMaterials) {
 
   const auto model = container::geometry::ifcx::LoadFromJson(kIfcJson);
 
-  ASSERT_EQ(model.elements.size(), 1u);
+  ASSERT_EQ(model.elements.size(), 3u);
   ASSERT_EQ(model.materials.size(), 2u);
-  EXPECT_EQ(model.elements[0].materialIndex, 1u);
-  EXPECT_NEAR(model.elements[0].color.r, 0.7f, 1.0e-6f);
-  EXPECT_NEAR(model.elements[0].color.g, 0.8f, 1.0e-6f);
-  EXPECT_NEAR(model.elements[0].color.b, 0.9f, 1.0e-6f);
-  EXPECT_NEAR(model.elements[0].color.a, 0.35f, 1.0e-6f);
-  EXPECT_NEAR(model.materials[1].pbr.baseColor.a, 0.35f, 1.0e-6f);
-  EXPECT_EQ(model.materials[1].pbr.alphaMode,
-            container::material::AlphaMode::Blend);
+  const auto findPanel = [&model](std::string_view sourceId) {
+    return std::ranges::find_if(model.elements, [sourceId](const auto &element) {
+      return element.sourceId == sourceId;
+    });
+  };
+  const auto opaquePanel = findPanel("opaque-panel");
+  const auto translucentPanelA = findPanel("translucent-panel-a");
+  const auto translucentPanelB = findPanel("translucent-panel-b");
+  ASSERT_NE(opaquePanel, model.elements.end());
+  ASSERT_NE(translucentPanelA, model.elements.end());
+  ASSERT_NE(translucentPanelB, model.elements.end());
+
+  ASSERT_LT(opaquePanel->materialIndex, model.materials.size());
+  ASSERT_LT(translucentPanelA->materialIndex, model.materials.size());
+  EXPECT_NE(opaquePanel->materialIndex, translucentPanelA->materialIndex);
+  EXPECT_EQ(translucentPanelA->materialIndex, translucentPanelB->materialIndex);
+
+  const auto expectPanelColor = [](const glm::vec4 &color, float opacity) {
+    EXPECT_NEAR(color.r, 0.7f, 1.0e-6f);
+    EXPECT_NEAR(color.g, 0.8f, 1.0e-6f);
+    EXPECT_NEAR(color.b, 0.9f, 1.0e-6f);
+    EXPECT_NEAR(color.a, opacity, 1.0e-6f);
+  };
+  EXPECT_TRUE(opaquePanel->doubleSided);
+  EXPECT_TRUE(translucentPanelA->doubleSided);
+  EXPECT_TRUE(translucentPanelB->doubleSided);
+  expectPanelColor(opaquePanel->color, 1.0f);
+  expectPanelColor(translucentPanelA->color, 0.35f);
+  expectPanelColor(translucentPanelB->color, 0.35f);
+
+  const auto &sourceMaterial = model.materials[opaquePanel->materialIndex].pbr;
+  const auto &opacityVariant = model.materials[translucentPanelA->materialIndex].pbr;
+  EXPECT_EQ(sourceMaterial.alphaMode, container::material::AlphaMode::Opaque);
+  EXPECT_EQ(opacityVariant.alphaMode, container::material::AlphaMode::Blend);
+  EXPECT_TRUE(sourceMaterial.doubleSided);
+  EXPECT_TRUE(opacityVariant.doubleSided);
+  EXPECT_NEAR(sourceMaterial.roughnessFactor, 0.05f, 1.0e-6f);
+  EXPECT_NEAR(opacityVariant.roughnessFactor, 0.05f, 1.0e-6f);
+  expectPanelColor(sourceMaterial.baseColor, 1.0f);
+  expectPanelColor(opacityVariant.baseColor, 0.35f);
 }
 
 TEST(IfcxLoader, LoadsBasisCurvesAndPointArrays) {
