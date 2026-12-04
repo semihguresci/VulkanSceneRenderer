@@ -1,4 +1,4 @@
-# Exercise package preflight only; no executable, SDK source or release is staged.
+# Exercise package preflight with sentinel files and without staging a release.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$TestWorkDirectory
@@ -72,13 +72,54 @@ New-Item -ItemType Directory -Path $shaderDirectory | Out-Null
         }
     }
 
+    Assert-Preflight $minimalCache 'Missing runtime file: VulkanSceneRenderer.exe'
+
+    $buildRenderer = Join-Path $workDirectory 'VulkanSceneRenderer.exe'
+    $runtimeRenderer = Join-Path $runtimeDirectory 'VulkanSceneRenderer.exe'
+    Set-Content -LiteralPath $buildRenderer -Value 'Release renderer bytes for preflight only' -Encoding ASCII
+    Copy-Item -LiteralPath $buildRenderer -Destination $runtimeRenderer
+    $identityPath = Join-Path $workDirectory 'release_identity/Release/renderer.json'
+    $rebuild = 'Rebuild the Release renderer before packaging.'
+    Assert-Preflight $minimalCache "Missing Release renderer build identity at '$identityPath'. $rebuild"
+
+    New-Item -ItemType Directory -Path (Split-Path -Parent $identityPath) -Force | Out-Null
+    Set-Content -LiteralPath $identityPath -Value '{' -Encoding ASCII
+    Assert-Preflight $minimalCache "Invalid renderer build identity at '$identityPath'. $rebuild"
+
+    $head = '0000000000000000000000000000000000000000'
+    $other = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    $identity = [ordered]@{
+        schema = 'container.windows-renderer-build-identity'
+        version = 1
+        configuration = 'Release'
+        revision = $head
+        sha256 = (Get-FileHash -LiteralPath $buildRenderer -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+
+    foreach ($revision in @($other, "$head-dirty")) {
+        $identity.revision = $revision
+        $identity | ConvertTo-Json | Set-Content -LiteralPath $identityPath -Encoding UTF8
+        Assert-Preflight $minimalCache "Renderer build revision '$revision' does not match the clean checkout '$head'. $rebuild"
+    }
+    $identity.revision = $head
+    $identity.configuration = 'Debug'
+    $identity | ConvertTo-Json | Set-Content -LiteralPath $identityPath -Encoding UTF8
+    Assert-Preflight $minimalCache "The renderer build identity records 'Debug' instead of 'Release'. $rebuild"
+
+    $identity.configuration = 'Release'
+    $identity | ConvertTo-Json | Set-Content -LiteralPath $identityPath -Encoding UTF8
+    Set-Content -LiteralPath $runtimeRenderer -Value 'Unrelated renderer bytes for preflight only' -Encoding ASCII
+    Assert-Preflight $minimalCache 'The renderer executable does not match the Release build identity. Use the rebuilt executable from the selected build or refresh the separately staged runtime.'
+    Copy-Item -LiteralPath $buildRenderer -Destination $runtimeRenderer
+
+    # A byte-identical relocated executable reaches the remaining runtime checks.
     foreach ($shader in @('brdf_lut.comp.spv', 'equirect_to_cubemap.comp.spv',
             'irradiance_convolution.comp.spv', 'prefilter_specular.comp.spv')) {
         Assert-Preflight $minimalCache "Missing runtime file: spv_shaders/$shader"
         # These files are sentinels. The preflight never loads shader binaries.
         New-Item -ItemType File -Path (Join-Path $shaderDirectory $shader) | Out-Null
     }
-    Assert-Preflight $minimalCache 'Missing runtime file: VulkanSceneRenderer.exe'
+    Assert-Preflight $minimalCache 'Missing runtime file: ContainerCapture.exe'
 }
 
 "PASS $caseCount Windows packaging preflight cases"

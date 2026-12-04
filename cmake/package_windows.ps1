@@ -363,6 +363,42 @@ try {
     Pop-Location
 }
 
+$rendererPath = Join-Path $runtimeDirectory 'VulkanSceneRenderer.exe'
+if (-not (Test-Path -LiteralPath $rendererPath -PathType Leaf)) {
+    throw 'Missing runtime file: VulkanSceneRenderer.exe'
+}
+$identityPath = Join-Path $buildTreeDirectory 'release_identity/Release/renderer.json'
+if (-not (Test-Path -LiteralPath $identityPath -PathType Leaf)) {
+    throw "Missing Release renderer build identity at '$identityPath'. Rebuild the Release renderer before packaging."
+}
+try {
+    $identityJson = Get-Content -LiteralPath $identityPath -Raw
+    $rendererIdentity = if ($identityJson -and $identityJson.TrimStart().StartsWith('{')) {
+        $identityJson | ConvertFrom-Json
+    }
+} catch {
+    $rendererIdentity = $null
+}
+$identityFields = @('schema', 'version', 'revision', 'configuration', 'sha256')
+if ($rendererIdentity -isnot [pscustomobject] -or
+    @($identityFields | Where-Object { $null -eq $rendererIdentity.PSObject.Properties[$_] }).Count -ne 0 -or
+    $rendererIdentity.schema -isnot [string] -or $rendererIdentity.schema -cne 'container.windows-renderer-build-identity' -or
+    ($rendererIdentity.version -isnot [int] -and $rendererIdentity.version -isnot [long]) -or $rendererIdentity.version -ne 1 -or
+    $rendererIdentity.revision -isnot [string] -or $rendererIdentity.configuration -isnot [string] -or
+    $rendererIdentity.sha256 -isnot [string] -or $rendererIdentity.sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+    throw "Invalid renderer build identity at '$identityPath'. Rebuild the Release renderer before packaging."
+}
+if ($rendererIdentity.configuration -cne 'Release') {
+    throw "The renderer build identity records '$($rendererIdentity.configuration)' instead of 'Release'. Rebuild the Release renderer before packaging."
+}
+if ($rendererIdentity.revision -cne $sourceCommit) {
+    throw "Renderer build revision '$($rendererIdentity.revision)' does not match the clean checkout '$sourceCommit'. Rebuild the Release renderer before packaging."
+}
+$rendererHash = (Get-FileHash -LiteralPath $rendererPath -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($rendererHash -cne $rendererIdentity.sha256) {
+    throw 'The renderer executable does not match the Release build identity. Use the rebuilt executable from the selected build or refresh the separately staged runtime.'
+}
+
 $requiredFiles = @(
     'spv_shaders/brdf_lut.comp.spv', 'spv_shaders/equirect_to_cubemap.comp.spv',
     'spv_shaders/irradiance_convolution.comp.spv', 'spv_shaders/prefilter_specular.comp.spv',
@@ -761,7 +797,11 @@ $hashedRuntimeFiles = @(
 $runtimeHashes = [ordered]@{}
 foreach ($file in ($hashedRuntimeFiles | Sort-Object FullName)) {
     $relativePath = $file.FullName.Substring($stagingDirectory.Length + 1).Replace([char]92, [char]47)
-    $runtimeHashes[$relativePath] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($relativePath -ieq 'VulkanSceneRenderer.exe' -and $hash -cne $rendererHash) {
+        throw 'The staged renderer executable changed after the Release identity check. Refresh the runtime and use a fresh package output directory.'
+    }
+    $runtimeHashes[$relativePath] = $hash
 }
 
 [ordered]@{
