@@ -56,6 +56,12 @@ Open **View → Camera player** to display live cameras and recorded tracks
 together. Adjust **Columns**, pin a tile, or use the shared session timeline
 for archives with a clock mapping. [Camera player controls](bim-live-robot-sensors.md#play-live-and-recorded-cameras-together)
 
+Use the menu beside the viewport orientation cube to switch between
+**Perspective** and **Orthographic**. The switch keeps the camera in place
+and matches the view scale at the selected object, or at the scene centre
+when nothing is selected. Switching back to Perspective after zooming in
+Orthographic adjusts the perspective field of view to match that scale.
+
 The **Scene Controls** panel has its own navigation shortcuts.
 
 - **Go to** scrolls to an existing section and opens its main header where needed. It does not switch renderers, change selection or change the scene.

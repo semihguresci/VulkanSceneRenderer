@@ -51,6 +51,84 @@ protected:
       graph, nullptr, nullptr, world, input};
 };
 
+TEST_F(CameraControllerTransformTests, ProjectionTogglePreservesOffAxisPivotFraming) {
+  using container::scene::OrthographicCamera;
+  using container::scene::PerspectiveCamera;
+  constexpr auto selection = container::scene::SceneGraph::kInvalidNode;
+  constexpr float aspect = 1.6f;
+  constexpr float nearPlane = 0.3f;
+  constexpr float farPlane = 500.0f;
+  controller.createCamera();
+  auto &perspective = static_cast<PerspectiveCamera &>(*controller.camera());
+  perspective.setPosition({3.5f, -4.0f, 9.0f});
+  perspective.setYawPitch(-28.0f, 18.0f);
+  perspective.setFieldOfView(62.0f);
+  perspective.setNearFar(nearPlane, farPlane);
+
+  const glm::vec3 forward = perspective.frontVector();
+  const glm::vec3 up = perspective.upVector(forward);
+  const glm::vec3 right = perspective.rightVector(forward, up);
+  const glm::vec3 pivot = perspective.position() + 12.0f * forward + 7.0f * right - 3.0f * up;
+  controller.setSelectionPivotOverride({.center = pivot, .radius = 3.25f, .valid = true});
+  const std::array points{pivot, pivot + 0.8f * right, pivot + 0.6f * up};
+  const glm::mat4 view = perspective.viewMatrix();
+  const auto expectFraming = [&](const glm::mat4 &reference) {
+    const glm::mat4 current = controller.camera()->viewProjection(aspect);
+    for (const glm::vec3 &point : points) {
+      const glm::vec4 before = reference * glm::vec4{point, 1.0f};
+      const glm::vec4 after = current * glm::vec4{point, 1.0f};
+      ASSERT_GT(before.w, 0.0f);
+      ASSERT_GT(after.w, 0.0f);
+      EXPECT_NEAR(after.x / after.w, before.x / before.w, 1e-5f);
+      EXPECT_NEAR(after.y / after.w, before.y / before.w, 1e-5f);
+    }
+    expectTransform(controller.camera()->viewMatrix(), view);
+  };
+
+  const glm::mat4 perspectiveFraming = perspective.viewProjection(aspect);
+  controller.toggleProjectionMode(selection);
+  ASSERT_TRUE(controller.isOrthographic());
+  {
+    SCOPED_TRACE("Switching to orthographic");
+    expectFraming(perspectiveFraming);
+  }
+  auto &orthographic = static_cast<OrthographicCamera &>(*controller.camera());
+  EXPECT_FLOAT_EQ(orthographic.nearPlane(), nearPlane);
+  EXPECT_FLOAT_EQ(orthographic.farPlane(), farPlane);
+  const float initialHeight = orthographic.viewHeight();
+  controller.dolly(selection, 2.0f);
+  ASSERT_LT(orthographic.viewHeight(), initialHeight);
+  const glm::mat4 zoomedFraming = orthographic.viewProjection(aspect);
+
+  controller.toggleProjectionMode(selection);
+  ASSERT_FALSE(controller.isOrthographic());
+  {
+    SCOPED_TRACE("Switching back to perspective after orthographic zoom");
+    expectFraming(zoomedFraming);
+  }
+  const auto &zoomedPerspective = static_cast<const PerspectiveCamera &>(*controller.camera());
+  EXPECT_FLOAT_EQ(zoomedPerspective.nearPlane(), nearPlane);
+  EXPECT_FLOAT_EQ(zoomedPerspective.farPlane(), farPlane);
+}
+
+TEST_F(CameraControllerTransformTests, ProjectionToggleWithPivotBehindCameraStaysFinite) {
+  constexpr auto selection = container::scene::SceneGraph::kInvalidNode;
+  controller.createCamera();
+  const glm::vec3 position = controller.camera()->position();
+  const glm::vec3 forward = controller.camera()->frontVector();
+  controller.setSelectionPivotOverride({.center = position - 8.0f * forward, .radius = 2.0f, .valid = true});
+
+  for (const bool orthographic : {true, false}) {
+    controller.toggleProjectionMode(selection);
+    ASSERT_EQ(controller.isOrthographic(), orthographic);
+    const glm::mat4 projection = controller.camera()->viewProjection(1.6f);
+    for (int column = 0; column < 4; ++column) {
+      for (int row = 0; row < 4; ++row)
+        EXPECT_TRUE(std::isfinite(projection[column][row]));
+    }
+  }
+}
+
 TEST_F(CameraControllerTransformTests, BimRightElevationFitsModelInLandscapeAndPortrait) {
   using container::renderer::CameraController;
   using container::scene::OrthographicCamera;
