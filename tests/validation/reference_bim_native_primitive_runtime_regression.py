@@ -128,8 +128,7 @@ def run_capture(args, output, model, technique, extension, stages, row, validati
     row.update(command=command, log=str(log), captures={})
     if args.generate_only:
         return {}
-    env = validation_environment({**os.environ, "VK_LOADER_LAYERS_DISABLE": "~implicit~",
-                                  "OPENCV_IO_ENABLE_OPENEXR": "1"}, layer_dir=args.layer_dir,
+    env = validation_environment({**os.environ, "VK_LOADER_LAYERS_DISABLE": "~implicit~"}, layer_dir=args.layer_dir,
                                  settings_dir=output, force_layer=True)
     write_validation_settings(output)
     with log.open("w", encoding="utf-8") as stream:
@@ -239,6 +238,7 @@ def main():
     if not args.generate_only and not args.layer_dir:
         parser.error("--layer-dir is required for native captures")
 
+    os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
     args.renderer = args.renderer.resolve(strict=not args.generate_only)
     args.output = args.output.resolve()
     args.output.mkdir(parents=True)
