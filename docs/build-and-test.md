@@ -218,7 +218,11 @@ $iscc = 'C:/Program Files (x86)/Inno Setup 6/ISCC.exe'
 Run `.\cmake\package_windows.ps1 @package` for a ZIP-only build. Use a fresh
 staging and output location for each invocation. For a native Visual Studio
 solution, point `RuntimeDirectory` at the build's `Release` directory and
-`BuildDirectory` at its CMake build root. Supply the actual vcpkg and TinyUSDZ
+`BuildDirectory` at its CMake build root. The Release link records the renderer's
+source revision and executable SHA-256 in `release_identity/Release/renderer.json`.
+The packager checks that record against the clean checkout and the runtime
+executable. A separately staged runtime must contain the same executable bytes.
+Supply the actual vcpkg and TinyUSDZ
 paths if the build uses shared dependencies. `TinyUsdzSourceDirectory` is
 required when the CMake cache enables TinyUSDZ. Set
 `OpenVdbInstalledDirectory` when an OpenVDB-enabled build uses a separate

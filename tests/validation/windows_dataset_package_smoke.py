@@ -224,7 +224,7 @@ def verify_annotations(directory, planes):
 
 
 def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="ready", output_status="writable",
-             check_shader_inventory=True):
+             check_shader_inventory=True, build_mismatches=()):
     run.run(report.stem, cli, "diagnose", "--output", report, "--recipe", recipe, "--dataset-output", target, expected=expected)
     document = read_json(report)
     require((document["schema"], document["version"], document["ok"]) ==
@@ -247,6 +247,10 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
         require(device["name"] and device["driverName"] and type(device["driverVersion"]) is int
                 and backends["vulkanOffscreen"]["enabled"] and backends["vulkanOffscreen"]["transferSource"]
                 and backends["deferredRaster"]["supported"], f"Missing native Vulkan capabilities in {report}")
+    if renderer_status == "mismatched-build":
+        error = renderer["error"]
+        require(error["stage"] == "package-build" and error["mismatchedFields"] == list(build_mismatches)
+                and error["message"] and error["action"], f"Missing actionable build mismatch in {report}")
     if renderer_status == "startup-failed":
         require(renderer.get("build") is None, f"Diagnostics reported a native build without a renderer startup: {report}")
     manifest_path = cli.parent / "build-info.json"
@@ -255,12 +259,14 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
         manifest = read_json(manifest_path)
         if any(name.startswith("spv_shaders/") and name.endswith(".spv") for name in manifest.get("runtime_sha256", {})):
             shader_scope = "packaged-shader-inventory"
-        expected_package = {key: manifest[key] for key in ("version", "source_commit", "configuration", "platform", "vulkan_api")}
-        require(document["captureApp"]["package"] == document["renderer"]["package"] == expected_package,
+        expected_package = {key: manifest[key] for key in ("version", "source_commit", "configuration", "platform", "vulkan_api")
+                            if key in manifest}
+        require(document["captureApp"].get("package") == renderer.get("package") == (expected_package or None),
                 f"Diagnostics did not use the installed package manifest: {report}")
         if renderer_status != "startup-failed":
-            require(renderer["build"]["revision"] == manifest["source_commit"],
-                    f"Packaged renderer build revision differs from build-info.json: {report}")
+            differences = tuple(field for field, embedded in (("source_commit", "revision"), ("configuration", "configuration"))
+                                if field in expected_package and renderer["build"].get(embedded) != expected_package[field])
+            require(differences == build_mismatches, f"Unexpected package build metadata differences in {report}: {differences}")
     require(document["output"]["status"] == output_status and (output_status != "unwritable" or document["output"]["action"]),
             f"Missing requested output capability in {report}")
     if renderer_status == "ready" and check_shader_inventory:
@@ -366,7 +372,8 @@ def failed_runtime_checks(run, runtime, recipe, unsupported_icd, old_loader):
             f"The diagnostics did not identify required shaders missing beside the installed renderer: {report}")
     failures["incompleteShaders"] = {**missing, "onlyShader": unrelated, "inventory": renderer["shaderInventory"]}
     shader_key = f"spv_shaders/{unrelated}"
-    if manifest_path.is_file() and shader_key in read_json(manifest_path).get("runtime_sha256", {}):
+    manifest = read_json(manifest_path) if manifest_path.is_file() else {}
+    if shader_key in manifest.get("runtime_sha256", {}):
         original_digest = sha256(original)
         for path in original.parent.glob("*.spv"):
             if path.name == unrelated:
@@ -379,9 +386,12 @@ def failed_runtime_checks(run, runtime, recipe, unsupported_icd, old_loader):
         content = bytearray(detached.read_bytes())
         content[-1] ^= 1
         detached.write_bytes(content)
+        scratch_manifest = partial / manifest_path.name
+        stale_revision = {**manifest, "source_commit": "0" * 40}
+        write_json(scratch_manifest, stale_revision)
         report = run.directory / "invalid-shaders-diagnostics.json"
         changed = diagnose(run, partial / cli.name, recipe, run.directory / "invalid shaders batch", report,
-                           expected=1, renderer_status="invalid-shaders")
+                           expected=1, renderer_status="invalid-shaders", build_mismatches=("source_commit",))
         renderer = read_json(report)["renderer"]
         inventory = renderer["shaderInventory"]
         require(inventory["scope"] == "packaged-shader-inventory" and inventory["missing"] == []
@@ -389,6 +399,18 @@ def failed_runtime_checks(run, runtime, recipe, unsupported_icd, old_loader):
                 and renderer["error"]["action"] and sha256(original) == original_digest,
                 f"The altered scratch shader was not identified independently of the installed payload: {report}")
         failures["invalidShader"] = {**changed, "changedShader": shader_key, "inventory": inventory}
+        shutil.copyfile(original, detached)
+        cases = (("stale-revision", stale_revision, ("source_commit",)),
+                 ("wrong-configuration", {**manifest, "configuration": "Debug"}, ("configuration",)),
+                 ("legacy-build-info", {key: value for key, value in manifest.items()
+                                        if key not in ("source_commit", "configuration")}, ()))
+        failures["packageBuild"] = {}
+        for name, metadata, mismatches in cases:
+            write_json(scratch_manifest, metadata)
+            failures["packageBuild"][name] = diagnose(
+                run, partial / cli.name, recipe, run.directory / f"{name} batch",
+                run.directory / f"{name}-diagnostics.json", expected=int(bool(mismatches)),
+                renderer_status="mismatched-build" if mismatches else "ready", build_mismatches=mismatches)
     return failures
 
 

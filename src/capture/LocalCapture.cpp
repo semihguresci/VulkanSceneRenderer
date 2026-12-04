@@ -20,6 +20,7 @@
 #include <sstream>
 #include <system_error>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -189,6 +190,19 @@ Json packageBuild(const Json& source) {
   return metadata.empty() ? Json(nullptr) : metadata;
 }
 
+Json packageBuildMismatches(const Json& package, const Json& build) {
+  constexpr std::array fields{
+      std::pair{"source_commit", "revision"}, std::pair{"configuration", "configuration"}};
+  auto mismatches = Json::array();
+  for (const auto& [packageKey, buildKey] : fields) {
+    const auto expected = package.find(packageKey);
+    if (expected == package.end()) continue;
+    const auto actual = build.find(buildKey);
+    if (actual == build.end() || *actual != *expected) mismatches.push_back(packageKey);
+  }
+  return mismatches;
+}
+
 std::string shaderPathKey(std::string path) {
 #ifdef _WIN32
   std::ranges::transform(path, path.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
@@ -326,7 +340,8 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
     renderer["executable"] = identity.at("executable");
     renderer["compiledShaderCount"] = shaders.size();
     const auto packageDocument = packageBuildDocument(executable);
-    if (const auto package = packageBuild(packageDocument); !package.is_null()) renderer["package"] = package;
+    const auto package = packageBuild(packageDocument);
+    if (!package.is_null()) renderer["package"] = package;
     const auto inventory = captureShaderInventory(shaders, packageDocument);
     const bool missingShaders = !inventory.at("missing").empty();
     const bool changedShaders = !inventory.at("changed").empty();
@@ -347,6 +362,11 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
           {"error", {{"stage", "compiled-shaders"},
                      {"message", "Compiled capture shaders are missing or differ from the package inventory. See shaderInventory."},
                      {"action", "Restore the spv_shaders directory from the matching dataset package."}}}});
+    } else if (auto fields = packageBuildMismatches(package, probe.at("build")); !fields.empty()) {
+      renderer.update({{"status", "mismatched-build"},
+          {"error", {{"stage", "package-build"}, {"mismatchedFields", std::move(fields)},
+                     {"message", "The embedded renderer build metadata differs from build-info.json."},
+                     {"action", "Reinstall or extract the complete matching dataset package into a fresh folder."}}}});
     } else {
       renderer["status"] = "ready";
     }

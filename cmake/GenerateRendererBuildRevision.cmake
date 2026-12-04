@@ -20,3 +20,8 @@ std::string_view container::renderer::rendererBuildRevision() {
 ]=])
 file(CONFIGURE OUTPUT "${OUTPUT_FILE}" CONTENT "${_container_revision_source}"
     @ONLY NEWLINE_STYLE UNIX)
+
+if(DEFINED REVISION_FILE AND NOT REVISION_FILE STREQUAL "")
+    file(CONFIGURE OUTPUT "${REVISION_FILE}" CONTENT "@CONTAINER_RENDERER_BUILD_REVISION@\n"
+        @ONLY NEWLINE_STYLE UNIX)
+endif()

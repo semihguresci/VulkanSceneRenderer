@@ -126,7 +126,10 @@ loader supplied with the package or update the installed Vulkan runtime.
 `unsupported-device` points to a Vulkan driver or device capability failure.
 `missing-shaders` and `invalid-shaders` list the
 affected files in `shaderInventory`. Restore `spv_shaders` from the matching
-package. The output status `unwritable` identifies a problem with the
+package. `mismatched-build` identifies a difference between the package's
+recorded source revision or configuration and the renderer's embedded build.
+Reinstall or extract the complete matching package. The output status
+`unwritable` identifies a problem with the
 requested dataset path or its parent.
 `--renderer` selects an explicit renderer executable from the matching
 runtime. For a windowed capture on a desktop, use `--windowed` consistently

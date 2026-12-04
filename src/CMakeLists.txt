@@ -396,13 +396,15 @@ include(GitRevision)
 container_read_git_revision(CONTAINER_GIT_REVISION "${GIT_EXECUTABLE}" "${CMAKE_SOURCE_DIR}")
 
 set(renderer_build_revision_source "${CMAKE_CURRENT_BINARY_DIR}/RendererBuildRevision.cpp")
+set(renderer_build_revision_file "${CMAKE_CURRENT_BINARY_DIR}/RendererBuildRevision.txt")
 add_custom_target(container_renderer_build_revision
     COMMAND "${CMAKE_COMMAND}"
         "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
         "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
         "-DOUTPUT_FILE=${renderer_build_revision_source}"
+        "-DREVISION_FILE=${renderer_build_revision_file}"
         -P "${CMAKE_SOURCE_DIR}/cmake/GenerateRendererBuildRevision.cmake"
-    BYPRODUCTS "${renderer_build_revision_source}"
+    BYPRODUCTS "${renderer_build_revision_source}" "${renderer_build_revision_file}"
     VERBATIM
 )
 add_dependencies(VulkanSceneRenderer_renderer container_renderer_build_revision)
