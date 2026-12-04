@@ -450,10 +450,14 @@ hardware H.264 decode. It compares the adapter UUID in FFmpeg's decode and
 encode diagnostics with the VulkanInfo inventory. The inventory must confirm
 H.264 decode support and the absence of a required H.264 encode extension or
 a compatible physical encode queue. The encoder must then report the matching
-reason for falling back to software. The test checks all four tracks and
-independently decodes the outputs. Build `video_hardware_probe` from the
-developer shell and choose the physical adapter ordinal shown by
-`vulkaninfo --summary`.
+reason for falling back to software. A second run decodes and encodes the
+same four inputs in software. The test independently decodes both sets of
+exports and checks frame IDs, exact presentation times, and RGB color patches.
+Each export must match the chart palette within 24 levels per RGB channel.
+The paired exports must agree within 28 levels per channel. The report keeps
+the measured deltas, sampled patches, and both runs' timing and memory.
+Build `video_hardware_probe` from the developer shell and choose the physical
+adapter ordinal shown by `vulkaninfo --summary`.
 
 ```powershell
 python tests/validation/video_hardware_runtime_regression.py --build-dir $build `
@@ -469,9 +473,11 @@ The separate Profiles-layer simulation exercises real hardware decode
 with encode extensions hidden on that same adapter. Some Profiles versions
 mask adapter UUIDs too. The simulation verifies the unmasked UUID and checks
 the masked UUID when available. It requires a unique adapter name when the
-masked UUID is zero. Each track runs in its own process in this simulation.
-The four-track comparison above measures concurrent throughput. Point the
-test at the Khronos Profiles layer directory.
+masked UUID is zero. Each Vulkan track runs in its own process in this
+simulation. The unmasked and masked exports both undergo the independent
+comparison against the software reference. The four-track comparison above
+measures concurrent throughput. Point the test at the Khronos Profiles layer
+directory.
 Optionally select an adapter with `--simulated-decode-only-device DEVICE_ORDINAL`
 (default `0`).
 
