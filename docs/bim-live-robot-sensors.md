@@ -240,8 +240,12 @@ still trigger a fresh attempt.
 For a live RTSP format change at an IDR, the decoder checks the new profile
 before it submits that access unit to Vulkan. If the profile requires software,
 it returns the delayed Vulkan frames and then decodes the retained IDR in
-software. The RTSP connection stays open and the recorder receives each
-compressed access unit once.
+software. The worker releases the hardware codec and its frame pool and keeps
+the Vulkan device for that camera. When a later IDR has a compatible profile,
+the worker drains the software decoder and opens a new hardware codec on that
+device. The RTSP connection stays open and the recorder receives each access
+unit once. A hardware error releases the retained device and returns the
+stream to software.
 
 If hardware decode fails before the first live frame or the first frame after
 an H.264 parameter-set change, the decoder can retry from a buffered IDR in
@@ -338,6 +342,11 @@ opens recorded frames with software playback and checks both decoder records.
 The default archive uses Vulkan H.264 MP4. Pass
 `--record-encoding ffv1Matroska` to test source provenance with a software
 encoder on a machine that has Vulkan decode but lacks Vulkan encode.
+
+Run with `--profile-recovery` to test the full switch from 4:2:0 to 4:4:4 and
+back to 4:2:0 on one connection. The test checks delayed frames at both
+boundaries, the independent Vulkan camera, and the exact decoder spans in the
+recorded session when `--renderer` is set.
 
 To test a pixel aspect change at fixed coded dimensions, replace
 `--include-in-order` with `--aspect-ratio vulkan`.
