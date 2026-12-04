@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import subprocess
@@ -434,8 +435,6 @@ def native_clipping_pixels(images, production_visible, row, states):
 
 
 def clipping_provenance(log_text, log, layer_name):
-    import re
-
     for action in ("Insert instance", "Inserted device"):
         require(f'{action} layer "{layer_name}"' in log_text, f"Native clipping control layer missing from {action}: {log}")
     generations = re.findall(r"\[clip-fixture\] swapchain generation=(\d+) requestedClipped=(\d+) "
@@ -461,17 +460,54 @@ def clipping_provenance(log_text, log, layer_name):
     return {"swapchains": swapchains, "scissorsObserved": len(scissors), "scissorMutations": 0}
 
 
-def renderer_identity(log_text, wsi):
-    import re
+def renderer_identity(log_text, wsi, *, required=False):
+    gpus = list(dict.fromkeys(re.findall(
+        r"\[Renderer\] \[info\] Vulkan ([\d.]+) on (.+?): dynamic rendering", log_text)))
+    api_version, device = gpus[0] if gpus else (None, None)
+    drivers = list(dict.fromkeys(library for name, library in
+                                 re.findall(r'Using "(.+?)" with driver: "(.+?)"', log_text) if name == device))
+    uuids = {value.strip().lower() for value in re.findall(r"(?m)^Vulkan device UUID selected: ([^\r\n]*)", log_text)}
+    uuid = next(iter(uuids)) if len(uuids) == 1 else None
+    valid_uuid = (uuid is not None and uuid != "00000000-0000-0000-0000-000000000000" and
+                  re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", uuid) is not None)
+    if required:
+        require(wsi in ("Win32", "X11"), f"Missing or ambiguous WSI for clipping qualification: {wsi}")
+        require(len(gpus) == 1 and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", api_version),
+                f"Missing or ambiguous Vulkan API and selected device identity: {gpus}")
+        require(len(drivers) == 1, f"Missing or ambiguous selected Vulkan driver library for {device}: {drivers}")
+        require(valid_uuid, f"Missing or ambiguous selected Vulkan device UUID for {device}: {sorted(uuids)}")
+    result = {"wsi": wsi, "vulkanApiVersion": api_version, "device": device, "driverLibrary": drivers[0] if drivers else None}
+    if valid_uuid:
+        result["deviceUuid"] = uuid
+    return result
 
-    gpu = re.search(r"\[Renderer\] \[info\] Vulkan ([\d.]+) on (.+?): dynamic rendering", log_text)
-    device = gpu[2] if gpu else None
-    driver = next((library for name, library in re.findall(r'Using "(.+?)" with driver: "(.+?)"', log_text)
-                   if name == device), None)
-    return {"wsi": wsi, "vulkanApiVersion": gpu[1] if gpu else None, "device": device, "driverLibrary": driver}
+
+def capture_build_identity(captures):
+    require(captures, "Missing capture build identity")
+    keys = ("revision", "configuration", "compiler")
+    expected = None
+    for capture in captures:
+        metadata = capture.get("metadata")
+        build = metadata.get("build") if isinstance(metadata, dict) else None
+        image = capture.get("image")
+        require(isinstance(build, dict) and all(isinstance(build.get(key), str) and build[key].strip() for key in keys),
+                f"Missing or invalid capture build identity: {image}: {build}")
+        identity = {key: build[key] for key in keys}
+        if expected is None:
+            expected = identity
+        require(identity == expected, f"Inconsistent capture build identity: {image}: {identity} versus {expected}")
+    return expected
 
 
-def run_technique(renderer, output, technique, desktop, report, *, clipping_control=None, production_visible=None):
+def require_same_renderer(production, control):
+    for field in ("technique", "renderer", "build"):
+        require(field in production and production[field] == control.get(field),
+                f"Incompatible production and clipping control renderer identity ({field}): "
+                f"{production.get(field)} versus {control.get(field)}")
+
+
+def run_technique(renderer, output, technique, desktop, report, *, require_identity=False,
+                  clipping_control=None, production_visible=None, production_row=None):
     folder = output / "native-clipping-control" / technique if clipping_control else output / technique
     folder.mkdir(parents=True)
     log = folder / "renderer.log"
@@ -488,9 +524,9 @@ def run_technique(renderer, output, technique, desktop, report, *, clipping_cont
         port = listener.getsockname()[1]
     token = secrets.token_hex(24)
     env = dict(os.environ, CONTAINER_MCP_PORT=str(port), CONTAINER_MCP_TOKEN=token, CONTAINER_MCP_ROOT=str(folder),
-               VK_LAYER_SETTINGS_PATH=str(output), VK_LOADER_DEBUG="layer", VK_LOADER_LAYERS_DISABLE="~implicit~")
-    env.pop("VK_INSTANCE_LAYERS", None)
-    env.pop("VK_LOADER_LAYERS_ENABLE", None)
+               VK_LAYER_SETTINGS_PATH=str(output), VK_LOADER_DEBUG="layer,driver", VK_LOADER_LAYERS_DISABLE="~implicit~")
+    for key in ("VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE", "VK_LOADER_LAYERS_ALLOW"):
+        env.pop(key, None)
     if desktop.wsi == "X11":
         env.pop("WAYLAND_DISPLAY", None)
         env.pop("WAYLAND_SOCKET", None)
@@ -542,9 +578,13 @@ def run_technique(renderer, output, technique, desktop, report, *, clipping_cont
     log_text = log.read_text(encoding="utf-8", errors="replace")
     require(row["exitCode"] == 0 and not validation_log_error(log_text)
             and 'Insert instance layer "VK_LAYER_KHRONOS_validation"' in log_text, f"Renderer or Vulkan validation failed: {log}")
-    row["renderer"] = renderer_identity(log_text, desktop.wsi)
+    required = require_identity or clipping_control is not None
+    row["renderer"] = renderer_identity(log_text, desktop.wsi, required=required)
+    if required:
+        row["build"] = capture_build_identity(row["captures"])
     if clipping_control:
         row["clippingProvenance"] = clipping_provenance(log_text, log, clipping_control["layerName"])
+        require_same_renderer(production_row, row)
         native_clipping_pixels(images, production_visible, row, desktop.states)
         outcome = "observed" if row["nativeClippingObserved"] else "not observed"
         print(f"{technique}: VK_TRUE native clipping {outcome} in {len(row['captures'])} captures", flush=True)
@@ -552,7 +592,7 @@ def run_technique(renderer, output, technique, desktop, report, *, clipping_cont
         require("[clip-fixture]" not in log_text, f"The production run loaded the clipping fixture: {log}")
         row.update(check_images(images, desktop.states))
         print(f"{technique}: {len(row['captures'])} production captures matched across all window states", flush=True)
-    return images["visible"]
+    return images["visible"], row
 
 
 def main():
@@ -613,13 +653,14 @@ def main():
         desktop = Win32Desktop(args.window_origin, monitor_edge=args.probe_monitor_edge)
     report["desktopStates"] = desktop.states
     try:
-        visible = {}
+        visible, production = {}, {}
         for technique in TECHNIQUES:
-            visible[technique] = run_technique(renderer, output, technique, desktop, report)
+            visible[technique], production[technique] = run_technique(
+                renderer, output, technique, desktop, report, require_identity=control is not None)
         if control is not None:
             for technique in TECHNIQUES:
                 run_technique(renderer, output, technique, desktop, control, clipping_control=control,
-                              production_visible=visible[technique])
+                              production_visible=visible[technique], production_row=production[technique])
             observed = any(technique["nativeClippingObserved"] for technique in control["techniques"])
             control["nativeClippingObserved"] = observed
             require(not args.require_native_clipping or observed,

@@ -9,11 +9,62 @@ except ImportError:
     np = None
 
 from scene_linear_capture_visibility_runtime_regression import (
-    HEIGHT, INTENSITIES, MONITOR_EDGE_STATE, STATES, WIDTH, native_clipping_pixels,
+    HEIGHT, INTENSITIES, MONITOR_EDGE_STATE, STATES, WIDTH, capture_build_identity,
+    native_clipping_pixels, renderer_identity, require_same_renderer,
 )
 
 
 DARK, BRIGHT = (f"radiance-{intensity}.exr" for intensity in INTENSITIES)
+DEVICE_UUID = "37ba2c52-41f3-4870-8d55-8df35d9bd2cd"
+OTHER_UUID = "a807942d-3d5d-4c62-9db3-4427eca890b9"
+BUILD = {"revision": "a" * 40, "configuration": "Release", "compiler": "MSVC-19.51"}
+WIN32_LOG = (
+    '[Vulkan Loader] DRIVER: Using "NVIDIA GeForce RTX 2080 SUPER" with driver: "C:\\Drivers\\nvoglv64.dll"\n'
+    "[Renderer] [info] Vulkan 1.4.341 on NVIDIA GeForce RTX 2080 SUPER: dynamic rendering, synchronization2\n"
+)
+X11_LOG = (
+    'DRIVER | LAYER: Using "llvmpipe (LLVM 21.1.8, 256 bits)" with driver: "libvulkan_lvp.so"\n'
+    "[Renderer] [info] Vulkan 1.4.335 on llvmpipe (LLVM 21.1.8, 256 bits): dynamic rendering, synchronization2\n"
+)
+
+
+def uuid_log(uuid):
+    return f"Vulkan device UUID selected: {uuid}\n"
+
+
+class RendererIdentityTests(unittest.TestCase):
+    def test_requires_an_unambiguous_nonzero_device_uuid(self):
+        invalid = ("", uuid_log("00000000-0000-0000-0000-000000000000"),
+                   uuid_log(DEVICE_UUID) + uuid_log(OTHER_UUID))
+        for records in invalid:
+            with self.subTest(records=records):
+                with self.assertRaisesRegex(RuntimeError, r"(?i)missing or ambiguous .*UUID"):
+                    renderer_identity(WIN32_LOG + records, "Win32", required=True)
+
+    def test_uses_the_selected_driver_on_both_window_systems(self):
+        cases = (("Win32", WIN32_LOG, "C:\\Drivers\\nvoglv64.dll", "1.4.341"),
+                 ("X11", X11_LOG, "libvulkan_lvp.so", "1.4.335"))
+        for wsi, log, driver, version in cases:
+            with self.subTest(wsi=wsi):
+                decoy = 'DRIVER | LAYER: Using "Unselected device" with driver: "other.so"\n'
+                identity = renderer_identity(decoy + log + uuid_log(DEVICE_UUID) * 2, wsi, required=True)
+                self.assertEqual(identity["wsi"], wsi)
+                self.assertEqual(identity["vulkanApiVersion"], version)
+                self.assertEqual(identity["deviceUuid"], DEVICE_UUID)
+                self.assertEqual(identity["driverLibrary"], driver)
+
+    def test_rejects_two_drivers_with_the_selected_device_name(self):
+        duplicate = '[Vulkan Loader] DRIVER: Using "NVIDIA GeForce RTX 2080 SUPER" with driver: "other.dll"\n'
+        with self.assertRaisesRegex(RuntimeError, r"(?i)missing or ambiguous .*driver"):
+            renderer_identity(WIN32_LOG + duplicate + uuid_log(DEVICE_UUID), "Win32", required=True)
+
+    def test_capture_receipts_require_one_build_identity(self):
+        first = {"metadata": {"build": BUILD}}
+        self.assertEqual(capture_build_identity([first, {"metadata": {"build": BUILD.copy()}}]), BUILD)
+        with self.assertRaises(RuntimeError):
+            capture_build_identity([first, {"metadata": {}}])
+        with self.assertRaises(RuntimeError):
+            capture_build_identity([first, {"metadata": {"build": dict(BUILD, revision="b" * 40)}}])
 
 
 @unittest.skipIf(np is None, "NumPy required")
@@ -77,6 +128,23 @@ class NativeClippingQualificationTests(unittest.TestCase):
         self.assertEqual(match["affectedRect"], [self.offset, 0, WIDTH - self.offset, HEIGHT])
         self.assertEqual(match["qualifyingAffectedPixels"], 1)
         self.assertEqual(match["changedExposedPixels"], 0)
+
+    def test_visible_pixel_parity_requires_matched_device_driver_wsi_and_build(self):
+        self.images["covered"]["viewport.png"][20, self.offset, 0] = 0
+        production = {"technique": "deferred-raster", "build": BUILD,
+                      "renderer": renderer_identity(WIN32_LOG + uuid_log(DEVICE_UUID), "Win32", required=True)}
+        control = dict(production, build=BUILD.copy(), renderer=production["renderer"].copy())
+        require_same_renderer(production, control)
+        observed, _ = self.evaluate()
+        self.assertTrue(observed)
+
+        for field, value in (("deviceUuid", OTHER_UUID), ("driverLibrary", "other.dll"), ("wsi", "X11")):
+            with self.subTest(field=field):
+                changed_control = dict(control, renderer=dict(control["renderer"], **{field: value}))
+                with self.assertRaisesRegex(RuntimeError, "Incompatible production and clipping control renderer identity"):
+                    require_same_renderer(production, changed_control)
+        with self.assertRaisesRegex(RuntimeError, "Incompatible production and clipping control renderer identity"):
+            require_same_renderer(production, dict(control, build=dict(BUILD, revision="b" * 40)))
 
     def test_native_cover_evidence_keeps_exposed_pixels_strict(self):
         self.images["covered"]["viewport.png"][20, self.offset - 1, 0] = 0

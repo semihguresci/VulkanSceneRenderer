@@ -360,7 +360,7 @@ void VulkanDevice::pickPhysicalDevice() {
   }
 
   physicalDeviceUuid_ = queryPhysicalDeviceUuid(physicalDevice_);
-  if (!requestedUuid.empty()) {
+  if (!physicalDeviceUuid_.empty()) {
     std::fprintf(stderr, "Vulkan device UUID selected: %s\n", physicalDeviceUuid_.c_str());
   }
 }
