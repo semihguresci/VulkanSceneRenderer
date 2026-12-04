@@ -2124,10 +2124,14 @@ bool RendererFrontend::selectIfcTerrainAtCursor(uint32_t objectIndex, const cont
   const auto& layer = site.layers[index];
   const auto ray = MakeMeasurementPickRay(glm::dmat4(camera.inverseViewProj),
       {extent.width, extent.height}, {x, y});
+  const auto visible = [&](const glm::dvec3& position) {
+    const glm::vec3 worldPosition(position);
+    return !boxClipPlanesClip(worldPosition, boxClip) &&
+        (!sectionPlane || glm::dot(glm::vec3(*sectionPlane), worldPosition) + sectionPlane->w >= 0.0f);
+  };
   const auto hit = raster && ray ? geometry::PickTerrainSurface(raster->grid(),
-      glm::make_mat4(layer.projectFromSource.data()), ray->origin, ray->direction) : std::nullopt;
-  if (!hit || boxClipPlanesClip(glm::vec3(hit->projectPosition), boxClip) ||
-      (sectionPlane && glm::dot(glm::dvec4(*sectionPlane), glm::dvec4(hit->projectPosition, 1.0)) < 0.0)) {
+      glm::make_mat4(layer.projectFromSource.data()), ray->origin, ray->direction, visible) : std::nullopt;
+  if (!hit) {
     selectBimObject(objectIndex);
     if (subs_.guiManager) subs_.guiManager->setStatusMessage("No valid source terrain sample under this pick.");
     return true;
