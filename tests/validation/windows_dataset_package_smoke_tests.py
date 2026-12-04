@@ -172,6 +172,11 @@ class InstallerPayloadTests(unittest.TestCase):
         for name in self.manifest["offline_help"]:
             self.write_help_page(name, "# Offline Help\n")
 
+    def add_robotics_help(self):
+        self.manifest["robotics_preview"] = True
+        self.manifest["offline_help"].extend(("docs/bim-robotics-preview.md", "docs/bim-robotics-datasets.md"))
+        self.write_help_page("docs/bim-robotics-datasets.md", "# Robotics dataset format\n")
+
     def test_equipment_manifest_accepts_legacy_and_complete_declared_payloads(self):
         self.assertEqual(smoke.verify_manifest(self.expected), self.manifest)
         self.add_equipment_example()
@@ -246,10 +251,32 @@ class InstallerPayloadTests(unittest.TestCase):
     def test_offline_help_accepts_declared_equipment_and_robotics_help(self):
         self.add_help_index()
         self.add_equipment_example()
-        self.manifest["robotics_preview"] = True
-        self.manifest["offline_help"].extend(("examples/equipment/README.md", "docs/bim-robotics-preview.md"))
-        self.write_help_page("docs/bim-robotics-preview.md", "[Equipment example](../examples/equipment/README.md)\n")
+        self.add_robotics_help()
+        self.manifest["offline_help"].append("examples/equipment/README.md")
+        self.write_help_page("docs/bim-robotics-preview.md",
+                             "[Equipment example](../examples/equipment/README.md)\n"
+                             "[Dataset format](<bim-robotics-datasets.md#layout>)\n"
+                             "[Project notices](../THIRD_PARTY_NOTICES.md)\n"
+                             "[Other resource](https://example.test/guide)\n")
         self.assertEqual(smoke.verify_manifest(self.expected), self.manifest)
+
+    def test_preview_help_requires_both_named_links_to_target_packaged_files(self):
+        self.add_help_index()
+        self.add_robotics_help()
+        guide = "docs/bim-robotics-preview.md"
+        links = {"Dataset format": "bim-robotics-datasets.md", "Project notices": "../THIRD_PARTY_NOTICES.md"}
+        for label, destination in (("Dataset format", "https://example.test/bim-robotics-datasets.md"),
+                                   ("Project notices", "//example.test/THIRD_PARTY_NOTICES.md"),
+                                   ("Dataset format", "sensor-camera-datasets.md"),
+                                   ("Project notices", "#notices")):
+            with self.subTest(label=label, destination=destination):
+                targets = {**links, label: destination}
+                self.write_help_page(guide, "".join(f"[{title}]({target})\n" for title, target in targets.items()))
+                with self.assertRaisesRegex(RuntimeError, rf"{label!r} must target packaged file"):
+                    smoke.verify_manifest(self.expected)
+        self.write_help_page(guide, "[Dataset format](bim-robotics-datasets.md)\n")
+        with self.assertRaisesRegex(RuntimeError, r"Missing offline preview help links.*Project notices"):
+            smoke.verify_manifest(self.expected)
 
     def test_offline_help_rejects_missing_and_escaping_targets(self):
         self.add_help_index()

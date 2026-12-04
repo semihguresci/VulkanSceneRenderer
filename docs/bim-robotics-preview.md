@@ -44,7 +44,7 @@ startup with `--timeout SECONDS` if needed.
 The EXR channels contain scene-linear RGB, axial depth in metres, and integer
 instance and semantic IDs. Resolve the IDs against `labels.json` to find their
 BIM occurrences. The dataset verifier and replay tool work on the CPU.
-[Dataset format](https://github.com/semihguresci/VulkanSceneRenderer/blob/main/docs/bim-robotics-datasets.md)
+[Dataset format](bim-robotics-datasets.md)
 
 ```powershell
 .\BimRoboticsDataset.exe verify out/doorway-dataset/dataset
@@ -189,4 +189,4 @@ and notices were installed in a separate directory, pass it with
   the separate renderer capture path.
 - Keep the dependency notices with either preview package, including Jolt's
   MIT notice. ROS 2 and Nav2 come from the configured Ubuntu repositories under
-  their respective licenses. [Project notices](https://github.com/semihguresci/VulkanSceneRenderer/blob/main/docs/third-party-notices.md)
+  their respective licenses. [Project notices](third-party-notices.md)

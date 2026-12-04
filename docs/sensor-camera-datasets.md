@@ -9,8 +9,11 @@ route uses Lit Deferred raster, native resolution,
 surfaces. Alpha-blended surfaces are unsupported. A glTF or GLB assembly
 uses an explicit [glTF label sidecar](#capture-a-labelled-gltf-assembly).
 
-Run the examples from the repository root in Developer PowerShell with a
-current build:
+Use the packaged `ContainerCapture.exe` to capture and compare a sample
+offline by following [Replay the bundled recipe](windows-package-quick-start.md#replay-the-bundled-recipe).
+
+Run the source examples from the repository root in Developer PowerShell
+with a current build:
 
 ```powershell
 cmake --build out/build/windows-release --config Release --target VulkanSceneRenderer
@@ -364,9 +367,10 @@ The recipe derives the noise seeds from the sample seed and records the exact
 settings in the resolved camera spec. RGB noise or depth dropout also records
 the unperturbed surface in `GroundTruthZ` under the calibrated camera rules.
 
-Validate or preview the sampled jobs without starting Vulkan. Render any
-sample in the plan by its stable `source:index` ID. The parent of `--output`
-must exist and the sample directory must be new.
+From a source checkout, use the Python recipe runner to validate or preview
+sampled jobs without starting Vulkan, or render a sample by its stable
+`source:index` ID. The parent of `--output` must exist and the sample
+directory must be new.
 
 ```powershell
 python tools/run_sensor_capture_recipe.py validate out/recipe/capture.json
@@ -393,10 +397,11 @@ same capture target when verifying a replay against a prior receipt.
 
 ## Run and resume a capture batch
 
-Use `sampleCount` in each recipe source to request multiple views. The batch
-runner validates the complete recipe and processes samples in source ID and
-sample index order. It runs one Vulkan process and publishes one sample at a
-time. The output directory must be new and its parent must exist.
+Use `sampleCount` in each recipe source to request multiple views. The source
+checkout's Python batch runner validates the complete recipe and processes
+samples in source ID and sample index order. It runs one Vulkan process and
+publishes one sample at a time. The output directory must be new and its
+parent must exist.
 
 ```powershell
 python tools/run_sensor_capture_batch.py validate out/recipe/capture.json --renderer $renderer

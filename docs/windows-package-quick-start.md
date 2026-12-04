@@ -98,6 +98,38 @@ The bundled example uses the repository's MIT license. The batch plan
 identifies source files by hash. External assets retain their source
 license terms.
 
+## Replay the bundled recipe
+
+After the first capture completes, use the same PowerShell session to copy
+the recipe and its input files to a separate project and capture into a
+fresh batch directory.
+
+```powershell
+$replayProject = Join-Path $project "replay-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $replayProject -ErrorAction Stop | Out-Null
+Copy-Item -LiteralPath (Split-Path -Parent $recipe) -Destination $replayProject -Recurse -ErrorAction Stop
+$replayRecipe = Join-Path $replayProject 'dataset/capture.json'
+$replayBatch = Join-Path $replayProject 'capture'
+
+& $capture run $replayRecipe --output $replayBatch
+if ($LASTEXITCODE -ne 0) { throw 'The replay capture failed.' }
+
+$originalReceipt = & $capture sample $batch 'assembly:0'
+if ($LASTEXITCODE -ne 0) { throw 'The original sample could not be verified.' }
+$replayReceipt = & $capture sample $replayBatch 'assembly:0'
+if ($LASTEXITCODE -ne 0) { throw 'The replayed sample could not be verified.' }
+if (($originalReceipt -join "`n") -cne ($replayReceipt -join "`n")) {
+    throw 'The replayed sample differs from the original.'
+}
+
+$replaySample = Join-Path $replayBatch 'samples/source-assembly/00000000'
+```
+
+`sample` verifies the saved file hashes before printing each receipt. Use
+the same renderer and Vulkan device for the comparison. To review or export
+the replayed frame, use `$replaySample` as the dataset path and choose a new
+annotation export directory.
+
 ## Replay an equipment outage
 
 The package includes `BimRoboticsTwin.exe` and a doorway with two equipment
