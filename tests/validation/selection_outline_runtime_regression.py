@@ -1,4 +1,4 @@
-"""Measure selected silhouette stroke width in framebuffer pixels."""
+"""Check viewport mesh selection strokes and reference hover."""
 from pathlib import Path
 import argparse
 import json
@@ -54,15 +54,16 @@ REFERENCE_BACKENDS = {"ray-tracing": "vulkan-ray-tracing-pipeline", "path-tracin
 REFERENCE_WIDTH, REFERENCE_HEIGHT = 640, 360
 REFERENCE_SAMPLES, REFERENCE_SEED = 8, 23
 REFERENCE_FRAMES = {"baseline": 4, "selected": 8, "deselected": 12}
+REFERENCE_HOVER_FRAMES = {"baseline": 4, "hovered": 8, "exited": 12, "selected": 16, "selected-hovered": 20}
 REFERENCE_CENTER = [REFERENCE_WIDTH // 2, REFERENCE_HEIGHT // 2]
 REFERENCE_CORNER = [4, 4]
 
 
-def capture_reference_selection(run, model, sequence, technique, extension):
+def capture_reference_selection(run, model, sequence, technique, extension, frames, feature):
     import cv2
 
     kind = "display" if extension == "png" else "scene-linear"
-    final = run.output / f"{technique}-selection-{kind}.{extension}"
+    final = run.output / f"{technique}-{feature}-{kind}.{extension}"
     log = final.with_suffix(f".{extension}.log")
     command = [str(run.renderer), "--model", str(model), "--hidden", "--validation",
                "--render-technique", technique, "--display-mode", "lit", "--width", str(REFERENCE_WIDTH),
@@ -87,8 +88,8 @@ def capture_reference_selection(run, model, sequence, technique, extension):
             'Insert instance layer "VK_LAYER_KHRONOS_validation"' in messages, f"Vulkan capture failed: {log}")
 
     images, states = {}, {}
-    for label, frame in REFERENCE_FRAMES.items():
-        path = (final if label == "deselected"
+    for label, frame in frames.items():
+        path = (final if frame == max(frames.values())
                 else final.with_name(f"{final.stem}.frame-{frame:04d}{final.suffix}"))
         state = json.loads(path.with_suffix(".telemetry.json").read_bytes())
         sidecar = json.loads(Path(f"{path}.capture.json").read_bytes())
@@ -123,29 +124,36 @@ def capture_reference_selection(run, model, sequence, technique, extension):
         interaction = probe["sceneInteraction"]
         gpu, cpu, raw_id = interaction["gpu"], interaction["cpu"], interaction["rawGpuId"]
         selected = state["gui"]["selectedMeshNodeId"]
-        if label == "deselected":
+        if label in ("deselected", "exited"):
             require(probe["pixel"] == REFERENCE_CORNER and probe["opaque"] == 0 and raw_id == 0 and
-                    all(route[key] is None for route in (gpu, cpu) for key in ("hit", "selection")) and
-                    selected in (-1, 2**32 - 1), f"Empty viewport did not clear the selection: {path}: {probe}")
+                    all(route[key] is None for route in (gpu, cpu) for key in ("hit", "selection", "hover")) and
+                    selected in (-1, 2**32 - 1), f"Unexpected viewport background probe: {path}: {probe}")
         else:
             hit = gpu["selection"] if gpu else None
+            expected_selection = label in ("selected", "selected-hovered")
             require(probe["pixel"] == REFERENCE_CENTER and probe["opaque"] is not None and probe["opaque"] > 0 and raw_id is not None and raw_id > 0 and
                     hit is not None and hit["sourceNode"] == 0 and gpu["hit"]["sourceMesh"] == 0 and
                     hit == cpu["selection"] and gpu["hit"] == cpu["hit"] and
-                    ((selected == hit["graphNode"]) if label == "selected" else selected in (-1, 2**32 - 1)),
+                    ((selected == hit["graphNode"]) if expected_selection else selected in (-1, 2**32 - 1)),
                     f"Viewport did not identify the primary rectangle: {path}: {probe}")
+            if label in ("hovered", "selected-hovered"):
+                require(gpu["hover"] == cpu["hover"] == hit, f"Unexpected viewport hover target: {path}: {probe}")
         images[label], states[label] = pixels, state
         entry["frames"][label] = dict(image=str(path), revision=state["build"]["revision"],
                                      historyResets=reference["historyResets"], selectedNode=selected, probe=probe)
     return images, states
 
 
-def reference_stroke(before, selected):
+def reference_mesh_bounds(before):
     red, green, blue = np.moveaxis(before, -1, 0)
     fill = (blue > 120) & (blue > 2 * red) & (blue > 2 * green)
     yy, xx = np.where(fill)
     require(len(xx) > 500, "Missing blue rectangle in matched reference control")
-    x0, x1, y0, y1 = int(xx.min()), int(xx.max()), int(yy.min()), int(yy.max())
+    return int(xx.min()), int(xx.max()), int(yy.min()), int(yy.max())
+
+
+def reference_stroke(before, selected):
+    x0, x1, y0, y1 = reference_mesh_bounds(before)
     xc, yc = (x0 + x1) // 2, (y0 + y1) // 2
     changed = (selected != before).any(axis=-1)
     rim = np.zeros(changed.shape, dtype=bool)
@@ -161,39 +169,71 @@ def reference_stroke(before, selected):
                 passed=all(4 <= width <= 6 for width in widths.values()))
 
 
-def run_reference_selection(run):
+def reference_hover(png, technique):
+    before, hovered = png["baseline"], png["hovered"]
+    np.testing.assert_array_equal(png["exited"], before, err_msg=f"{technique}: pointer exit left hover ink")
+    np.testing.assert_array_equal(png["selected-hovered"], png["selected"],
+                                  err_msg=f"{technique}: hover changed the selected object")
+    selection = reference_stroke(before, png["selected"])
+    require(selection["passed"], f"{technique}: missing selected stroke in the hover control")
+
+    x0, x1, y0, y1 = reference_mesh_bounds(before)
+    changed = (hovered != before).any(axis=-1)
+    footprint = np.zeros(changed.shape, dtype=bool)
+    footprint[y0 - 4:y1 + 5, x0 - 4:x1 + 5] = True
+    require(not (changed & ~footprint).any(), f"{technique}: hover escaped the rectangle")
+    red, green, blue = np.moveaxis(hovered, -1, 0)
+    cyan = (green > red + 20) & (blue > red + 20) & (green > before[:, :, 1] + 8)
+    ink = int((changed & cyan).sum())
+    return dict(cyanHoverPixels=ink, orangeSelectionPixels=selection["outlinePixels"], passed=ink >= 100)
+
+
+def run_reference_selection(run, *, hover):
     os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
     model = run.output / "reference-selection.gltf"
     fixture(model, [1, 1, 1])
-    sequence = run.output / "reference-selection.events.json"
-    events = [{"frame": frame, "viewportPointer": {"action": "select", "pixel": pixel}}
-              for frame, pixel in ((1, REFERENCE_CORNER), (5, REFERENCE_CENTER), (9, REFERENCE_CORNER))]
-    events.extend({"frame": frame, "depthProbe": REFERENCE_CORNER if label == "deselected" else REFERENCE_CENTER}
-                  for label, frame in REFERENCE_FRAMES.items())
-    sequence.write_text(json.dumps(dict(schemaVersion=1, frames=max(REFERENCE_FRAMES.values()),
-        sampleFrames=list(REFERENCE_FRAMES.values()), events=sorted(events, key=lambda event: event["frame"]))),
+    feature = "hover" if hover else "selection"
+    frames = REFERENCE_HOVER_FRAMES if hover else REFERENCE_FRAMES
+    sequence = run.output / f"reference-{feature}.events.json"
+    pointer = [(1, "select", REFERENCE_CORNER)]
+    if hover:
+        pointer.extend(((5, "hover", REFERENCE_CENTER), (9, "hover", REFERENCE_CORNER),
+                        (13, "select", REFERENCE_CENTER), (17, "hover", REFERENCE_CENTER)))
+    else:
+        pointer.extend(((5, "select", REFERENCE_CENTER), (9, "select", REFERENCE_CORNER)))
+    events = [{"frame": frame, "viewportPointer": {"action": action, "pixel": pixel}}
+              for frame, action, pixel in pointer]
+    events.extend({"frame": frame,
+                   "depthProbe": REFERENCE_CORNER if label in ("deselected", "exited") else REFERENCE_CENTER}
+                  for label, frame in frames.items())
+    sequence.write_text(json.dumps(dict(schemaVersion=1, frames=max(frames.values()),
+        sampleFrames=list(frames.values()), events=sorted(events, key=lambda event: event["frame"]))),
         encoding="utf-8")
     missing = []
     for technique in REFERENCE_BACKENDS:
-        png, png_states = capture_reference_selection(run, model, sequence, technique, "png")
-        exr, exr_states = capture_reference_selection(run, model, sequence, technique, "exr")
+        png, png_states = capture_reference_selection(run, model, sequence, technique, "png", frames, feature)
+        exr, exr_states = capture_reference_selection(run, model, sequence, technique, "exr", frames, feature)
         states = [*png_states.values(), *exr_states.values()]
         first = states[0]
         require(all(state["camera"]["unjitteredViewProjColumns"] == first["camera"]["unjitteredViewProjColumns"] and
                     state["referencePath"]["historyResets"] == first["referencePath"]["historyResets"]
-                    for state in states), f"{technique}: selection changed camera or radiance history")
-        np.testing.assert_array_equal(png["deselected"], png["baseline"], err_msg=f"{technique}: stale selection")
-        for stage in ("selected", "deselected"):
-            np.testing.assert_array_equal(exr[stage].view(np.uint32), exr["baseline"].view(np.uint32),
+                    for state in states), f"{technique}: {feature} changed camera or radiance history")
+        for stage, pixels in exr.items():
+            np.testing.assert_array_equal(pixels.view(np.uint32), exr["baseline"].view(np.uint32),
                                           err_msg=f"{technique}: {stage} changed raw reference radiance")
-        result = reference_stroke(png["baseline"], png["selected"])
-        run.report["checks"].append(dict(technique=technique, check="reference-selection-stroke",
+        if hover:
+            result = reference_hover(png, technique)
+        else:
+            np.testing.assert_array_equal(png["deselected"], png["baseline"], err_msg=f"{technique}: stale selection")
+            result = reference_stroke(png["baseline"], png["selected"])
+        check = "reference-mesh-hover" if hover else "reference-selection-stroke"
+        run.report["checks"].append(dict(technique=technique, check=check,
                                          sceneLinearFramesExact=len(exr), **result))
         run.save()
-        print(f"{technique}: primary glTF selection {result}", flush=True)
+        print(f"{technique}: primary glTF {feature} {result}", flush=True)
         if not result["passed"]:
             missing.append(technique)
-    require(not missing, f"Missing five-pixel reference mesh outline in {missing}")
+    require(not missing, f"Missing reference mesh {'hover' if hover else 'outline'} in {missing}")
 
 
 def main():
@@ -201,16 +241,19 @@ def main():
  p.add_argument('--renderer',required=True,type=Path);p.add_argument('--output',required=True,type=Path)
  p.add_argument('--manifest',type=Path);p.add_argument('--case',action='append',choices=[x[0] for x in CASES])
  p.add_argument('--technique',action='append',choices=['deferred-raster','forward-raster'])
- p.add_argument('--reference-only',action='store_true',help='check viewport picks, strokes and raw exports in Ray and Path Tracing')
+ reference_modes=p.add_mutually_exclusive_group()
+ reference_modes.add_argument('--reference-only',action='store_true',help='check viewport picks, strokes and raw exports in Ray and Path Tracing')
+ reference_modes.add_argument('--reference-hover-only',action='store_true',help='check viewport hover, selection priority and raw exports in Ray and Path Tracing')
  args=p.parse_args()
- if args.reference_only and (args.case or args.technique):
-  p.error('--reference-only runs both reference renderers and uses its own fixture settings')
- run=NativeRun(args.renderer,args.output,480 if args.reference_only else 180)
+ reference=args.reference_only or args.reference_hover_only
+ if reference and (args.case or args.technique):
+  p.error('reference checks run both reference renderers and use their own fixture settings')
+ run=NativeRun(args.renderer,args.output,480 if reference else 180)
  if args.manifest:run.report['nativeManifestBefore']=verify_manifest(args.manifest)
  try:
-  if args.reference_only:
-   run_reference_selection(run)
-  techniques = () if args.reference_only else args.technique or ['deferred-raster','forward-raster']
+  if reference:
+   run_reference_selection(run, hover=args.reference_hover_only)
+  techniques = () if reference else args.technique or ['deferred-raster','forward-raster']
   for technique in techniques:
    for name,w,h,d,scale,msaa in CASES:
     if args.case and name not in args.case:continue
