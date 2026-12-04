@@ -241,8 +241,11 @@ preserves accumulated samples.
 Both reference engines show native BIM point clouds, line curves, and filled
 metric strokes in the **Lit** viewport, Viewport PNG, and Window PNG. They
 follow the point-cloud and curve layer visibility settings, BIM filters, box
-and section clipping, point size, and line width. Authored colors, opacity,
-and model-space stroke widths are preserved.
+and section clipping, point size, and line width. Ordinary point clouds use
+the layer tint. Survey deviation and coverage points use per-point RGB.
+Authored point opacity modulates the layer's display opacity. Curves retain
+their authored colors and opacity, and filled strokes retain their model-space
+widths.
 
 The overlay uses resolved reverse-Z depth from opaque and alpha-masked
 geometry and remains visible through blended transparent surfaces.
@@ -312,13 +315,16 @@ Run the native primitive and elevation contour comparisons on a device with
 both reference backends. The primitive test checks IFCX point and curve
 visibility and the filled interior of a clipped IFC stroke. The elevation test
 checks Hidden line, depth-tested Technical, and Technical with depth testing
-off. Both check opaque occlusion and unchanged raw EXRs.
+off. Both check opaque occlusion and unchanged raw EXRs. The point-opacity run
+compares zero, quarter, and full authored opacity. Add `--raster-msaa 4` and
+use a fresh output directory to repeat it with 4× raster sampling.
 
 ```powershell
 $renderer = 'out/build/windows-release/VulkanSceneRenderer.exe'
 $validationLayerDir = 'C:/VulkanSDK/<version>/Bin'
 $env:CONTAINER_RUN_GPU_BIM_FLOOR_PLAN = '1'
 python -B tests/validation/reference_bim_native_primitive_runtime_regression.py --renderer $renderer --output out/reference-bim-native --layer-dir $validationLayerDir
+python -B tests/validation/reference_bim_native_primitive_runtime_regression.py --point-opacity-only --renderer $renderer --output out/reference-bim-opacity --layer-dir $validationLayerDir
 python -B tests/validation/bim_technical_transparency_runtime_regression.py --reference-elevation --renderer $renderer --output out/reference-bim-elevation --layer-dir $validationLayerDir
 ```
 

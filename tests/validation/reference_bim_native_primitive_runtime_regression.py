@@ -10,7 +10,9 @@ import sys
 from xml.etree import ElementTree
 
 from bim_annotation_runtime_regression import REFERENCE_BACKENDS, REFERENCE_SAMPLES, read_capture
-from bim_native_transparency_runtime_regression import fixture, highlight_ifc, require, sample_path, save, screen_stats
+from bim_native_transparency_runtime_regression import (
+    fixture, highlight_ifc, panel_node, primitive_nodes, require, sample_path, save, screen_stats,
+)
 from display_capture_test_support import validation_log_error
 from msaa_attachment_capabilities_runtime_regression import VALIDATION, layer_files, verify_layers
 
@@ -20,9 +22,13 @@ from device_matrix_validation import require_sync_validation, validation_environ
 
 EXTENT = (512, 384)
 TECHNIQUES = ("forward-raster", *REFERENCE_BACKENDS)
+OPACITY_TECHNIQUES = ("forward-raster", "deferred-raster", *REFERENCE_BACKENDS)
 IFCX_STAGES = {"off": (False, False), "points": (True, False), "curves": (False, True),
                "both": (True, True), "off-again": (False, False)}
 STROKE_STAGES = {"off": (False, False), "stroke": (False, True), "off-again": (False, False)}
+OPACITY_STAGES = {"off": (False, False), "points": (True, False), "off-again": (False, False)}
+POINT_OPACITIES = {"zero": (-1., 0.), "quarter": (0., .25), "full": (1., 1.)}
+POINT_ROWS = (1.15, 1.265, 1.38, 1.495)
 ROOF_PIXEL = [426, 44]
 
 
@@ -63,10 +69,10 @@ def make_sequence(output, model, stages, *, clip):
     return sequence, frames
 
 
-def capture_command(renderer, output, model, sequence, target, technique):
+def capture_command(renderer, output, model, sequence, target, technique, *, samples=1):
     width, height = EXTENT
     command = [str(renderer), "--model", str(model), "--import-scale", "1", "--hidden", "--validation",
-               "--width", str(width), "--height", str(height), "--msaa", "1", "--no-taa", "--no-bloom", "--no-ddgi",
+               "--width", str(width), "--height", str(height), "--msaa", str(samples), "--no-taa", "--no-bloom", "--no-ddgi",
                "--render-technique", technique, "--display-mode", "lit", "--camera-position", "0", "1.675", "8",
                "--camera-target", "0", "1.675", "0", "--camera-fov", "45", "--sky", "plain",
                "--sky-horizon", ".15", ".15", ".15", "--tone-map", "neutral", "--exposure", "1",
@@ -83,17 +89,18 @@ def capture_command(renderer, output, model, sequence, target, technique):
     return command
 
 
-def verify_checkpoint(image, state, model, stages, name, clip, expected_revision):
+def verify_checkpoint(image, state, model, stages, name, clip, expected_revision, *, samples, ifcx_object_count):
     scene = state["scene"]
     require(Path(scene["auxiliary"]).resolve() == model and not scene["primary"]
-            and state["msaaSamples"] == 1 and not state["taa"]["enabled"]
+            and state["msaaSamples"] == samples and not state["taa"]["enabled"]
             and state["gui"]["selectedBimObjectIndex"] == -1, f"Unexpected BIM scene or selection in {image}")
     if clip:
         imported = scene["import"]
         require(imported["status"] == "Complete" and imported["importedProducts"] == 2
                 and not imported["representationWarnings"], f"Missing authored IFC stroke or roof: {imported}")
     else:
-        require(scene["auxiliaryObjectCount"] == 11, f"Missing native IFCX geometry in {image}")
+        require(state["bim"]["modelFormat"] == "ifcx" and scene["auxiliaryObjectCount"] == ifcx_object_count,
+                f"Missing native IFCX geometry in {image}")
     revision = state["build"]["revision"]
     require(not expected_revision or revision == expected_revision, f"Unexpected renderer revision in {image}: {revision}")
 
@@ -120,12 +127,13 @@ def verify_checkpoint(image, state, model, stages, name, clip, expected_revision
             "bimObjectCount": scene["auxiliaryObjectCount"], "roofDepthProbe": probe}
 
 
-def run_capture(args, output, model, technique, extension, stages, row, validation_library, *, clip):
+def run_capture(args, output, model, technique, extension, stages, row, validation_library, *,
+                clip, samples, ifcx_object_count):
     output.mkdir()
     target, log = output / f"capture.{extension}", output / "renderer.log"
     sequence, frames = make_sequence(output, model, stages, clip=clip)
-    command = capture_command(args.renderer, output, model, sequence, target, technique)
-    row.update(command=command, log=str(log), captures={})
+    command = capture_command(args.renderer, output, model, sequence, target, technique, samples=samples)
+    row.update(command=command, log=str(log), msaaSamples=samples, captures={})
     if args.generate_only:
         return {}
     env = validation_environment({**os.environ, "VK_LOADER_LAYERS_DISABLE": "~implicit~"}, layer_dir=args.layer_dir,
@@ -143,7 +151,8 @@ def run_capture(args, output, model, technique, extension, stages, row, validati
     for name, frame in frames.items():
         image = sample_path(target, frame, max(frames.values()))
         pixels, state = read_capture(image, technique, extent=EXTENT, mode="lit")
-        checkpoint = verify_checkpoint(image, state, model, stages, name, clip, args.expected_revision)
+        checkpoint = verify_checkpoint(image, state, model, stages, name, clip, args.expected_revision,
+                                       samples=samples, ifcx_object_count=ifcx_object_count)
         checkpoint["decodedSha256"] = hashlib.sha256(pixels.tobytes()).hexdigest()
         if technique in REFERENCE_BACKENDS:
             path = state["referencePath"]
@@ -198,18 +207,59 @@ def verify_stroke_previews(images):
     return stats
 
 
-def run_case(args, model, stages, check_previews, report, validation_library, *, clip=False):
+def point_opacity_fixture(path):
+    nodes = []
+    for label, (center, opacity) in POINT_OPACITIES.items():
+        point, _ = primitive_nodes(label, center, point_rows=POINT_ROWS)
+        point["attributes"]["bsi::ifc::presentation::opacity"] = opacity
+        nodes.append(point)
+    # Keep a traced surface above the three point patterns, outside their sky regions.
+    nodes.append(panel_node("opaque-cover", 1.06, (2.,), 1., bottom=2.4, top=2.82))
+    save(path, {"data": [{"path": "root", "children": {node["path"]: node["path"] for node in nodes}}, *nodes]})
+
+
+def verify_point_opacity(images):
+    import numpy as np
+
+    before = images["off"].astype(np.int16)
+    after = images["points"].astype(np.int16)
+    require(np.array_equal(before, images["off-again"]), "Turning the point layer off left residual pixels")
+    # The unchanged orthographic camera maps a metre to 160 pixels.
+    ymin = round(192 - 160 * (max(POINT_ROWS) - 1.675)) - 8
+    ymax = round(192 - 160 * (min(POINT_ROWS) - 1.675)) + 8
+    stats = {}
+    for label, (center, _) in POINT_OPACITIES.items():
+        x = round(256 + 160 * center)
+        background, visible = (pixels[ymin:ymax, x - 48:x + 48] for pixels in (before, after))
+        require(np.all(background == before[ymin, 256]), f"Nonmatching {label} sky control")
+        delta = np.abs(visible - background)
+        changed = np.any(delta, axis=-1)
+        r, g, b = np.moveaxis(visible, -1, 0)
+        stats[label] = {"changedPixels": int(changed.sum()),
+                        "cyanPixels": int((changed & (g > r + 12) & (b > r + 12)).sum()),
+                        "absoluteRgbDelta": int(delta.sum())}
+    zero, quarter, full = (stats[name] for name in POINT_OPACITIES)
+    require(zero["changedPixels"] == 0, f"Zero-opacity points changed the viewport: {stats}")
+    require(full["cyanPixels"] >= 32 and quarter["cyanPixels"] >= 32 and
+            .08 * full["absoluteRgbDelta"] < quarter["absoluteRgbDelta"] < .65 * full["absoluteRgbDelta"],
+            f"Quarter-opacity points must remain visible and be dimmer than full-opacity points: {stats}")
+    return stats
+
+
+def run_case(args, model, stages, check_previews, report, validation_library, *,
+             clip=False, techniques=TECHNIQUES, ifcx_object_count=11):
     fixture_report = report["fixtures"][model.suffix[1:]] = {"sha256": sha(model), "cases": {}}
-    for technique in TECHNIQUES:
+    for technique in techniques:
+        samples = 1 if technique in REFERENCE_BACKENDS else args.raster_msaa
         output = args.output / f"{model.stem}-{technique}"
         output.mkdir()
         rows = fixture_report["cases"][technique] = {"png": {}}
         png = run_capture(args, output / "png", model, technique, "png", stages, rows["png"],
-                          validation_library, clip=clip)
+                          validation_library, clip=clip, samples=samples, ifcx_object_count=ifcx_object_count)
         if technique in REFERENCE_BACKENDS:
             rows["exr"] = {}
             exr = run_capture(args, output / "exr", model, technique, "exr", stages, rows["exr"],
-                              validation_library, clip=clip)
+                              validation_library, clip=clip, samples=samples, ifcx_object_count=ifcx_object_count)
             if not args.generate_only:
                 require(float(exr["off"].max()) > .01, f"{technique}: the raw reference is empty")
                 for name, pixels in exr.items():
@@ -231,7 +281,13 @@ def main():
     parser.add_argument("--layer-dir", type=Path, help="Directory holding the Khronos validation manifest and library")
     parser.add_argument("--expected-revision", help="Exact native renderer revision in capture receipts")
     parser.add_argument("--generate-only", action="store_true", help="Write fixtures and capture plans without Vulkan")
+    parser.add_argument("--point-opacity-only", action="store_true",
+                        help="Check authored IFCX point opacity in both raster and reference engines")
+    parser.add_argument("--raster-msaa", type=int, choices=(1, 4), default=1,
+                        help="Raster sample count for --point-opacity-only")
     args = parser.parse_args()
+    if args.raster_msaa != 1 and not args.point_opacity_only:
+        parser.error("--raster-msaa requires --point-opacity-only")
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
         print("SKIP: set CONTAINER_RUN_GPU_BIM_FLOOR_PLAN=1 to run GPU captures")
         return 77
@@ -248,13 +304,19 @@ def main():
         validation_library, report["validationLayer"] = layer_files(args.layer_dir.resolve(strict=True), VALIDATION)
         report["rendererSha256"] = sha(args.renderer)
     try:
-        ifcx = args.output / "native-points-and-lines.ifcx"
-        fixture(ifcx)
-        run_case(args, ifcx, IFCX_STAGES, verify_ifcx_previews, report, validation_library)
-        ifc = args.output / "native-metric-stroke.ifc"
-        highlight_ifc(ifc, stroke_centers=((0., 1.8), (1.06, 2.6)),
-                      panels=(("opaque-cover", 1.06, (2.,), 1., 2.4, 2.82),))
-        run_case(args, ifc, STROKE_STAGES, verify_stroke_previews, report, validation_library, clip=True)
+        if args.point_opacity_only:
+            ifcx = args.output / "native-point-opacity.ifcx"
+            point_opacity_fixture(ifcx)
+            run_case(args, ifcx, OPACITY_STAGES, verify_point_opacity, report, validation_library,
+                     techniques=OPACITY_TECHNIQUES, ifcx_object_count=len(POINT_OPACITIES) + 1)
+        else:
+            ifcx = args.output / "native-points-and-lines.ifcx"
+            fixture(ifcx)
+            run_case(args, ifcx, IFCX_STAGES, verify_ifcx_previews, report, validation_library)
+            ifc = args.output / "native-metric-stroke.ifc"
+            highlight_ifc(ifc, stroke_centers=((0., 1.8), (1.06, 2.6)),
+                          panels=(("opaque-cover", 1.06, (2.,), 1., 2.4, 2.82),))
+            run_case(args, ifc, STROKE_STAGES, verify_stroke_previews, report, validation_library, clip=True)
         if not args.generate_only:
             require(sha(args.renderer) == report["rendererSha256"], "Renderer changed during capture")
             report["passed"] = True
