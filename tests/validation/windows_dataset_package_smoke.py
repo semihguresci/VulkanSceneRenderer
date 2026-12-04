@@ -38,6 +38,10 @@ REQUIRED_OFFLINE_HELP = {
     "README.md", "THIRD_PARTY_NOTICES.md", "docs/sensor-camera-datasets.md", "docs/sensor-annotation-export.md",
 }
 ROBOTICS_PREVIEW_HELP = "docs/bim-robotics-preview.md"
+ROBOTICS_PREVIEW_PAYLOAD = {
+    "BimRoboticsSim.exe", "BimRoboticsNavMap.exe", "BimRoboticsCollision.exe", "BimRoboticsDataset.exe",
+    ROBOTICS_PREVIEW_HELP, "tools/robotics_preview_dataset.py", "tests/fixtures/robotics/doorway.ifc",
+}
 ROBOTICS_PREVIEW_LOCAL_LINKS = {
     "Dataset format": "docs/bim-robotics-datasets.md",
     "Project notices": "THIRD_PARTY_NOTICES.md",
@@ -122,7 +126,7 @@ def verify_help_target(runtime, relative_guide, number, destination):
     return target
 
 
-def verify_offline_help(runtime, info, expected):
+def verify_offline_help(runtime, info, expected, *, require_preview_local_links=True):
     if "offline_help" not in info:
         return  # Historical installers do not declare a checked help index.
     pages = info["offline_help"]
@@ -137,7 +141,7 @@ def verify_offline_help(runtime, info, expected):
     require(set(pages) <= expected.keys(), f"Offline help pages missing runtime hashes: {sorted(set(pages) - expected.keys())}")
     for name in pages:
         relative = safe_relative(name)
-        local_links = ROBOTICS_PREVIEW_LOCAL_LINKS if name == ROBOTICS_PREVIEW_HELP else {}
+        local_links = ROBOTICS_PREVIEW_LOCAL_LINKS if name == ROBOTICS_PREVIEW_HELP and require_preview_local_links else {}
         found = set()
         for number, label, destination in help_links(runtime / relative):
             target = verify_help_target(runtime, relative, number, destination)
@@ -150,7 +154,7 @@ def verify_offline_help(runtime, info, expected):
                 f"Missing offline preview help links in {relative}: {sorted(local_links.keys() - found)}")
 
 
-def verify_manifest(runtime, installed=False):
+def verify_manifest(runtime, installed=False, *, require_preview_local_links=True):
     info_path = runtime / "build-info.json"
     info = read_json(info_path)
     require(info["platform"] == "windows-x64" and info["configuration"] == "Release"
@@ -167,7 +171,7 @@ def verify_manifest(runtime, installed=False):
     for name, digest in expected.items():
         path = (runtime / safe_relative(name)).resolve(strict=True)
         require(path.is_relative_to(runtime) and path.is_file() and sha256(path) == digest, f"Payload hash mismatch: {path}")
-    verify_offline_help(runtime, info, expected)
+    verify_offline_help(runtime, info, expected, require_preview_local_links=require_preview_local_links)
     executables = {path.name for path in runtime.glob("*.exe")}
     if installed:
         executables -= {name for name in executables if re.fullmatch(r"unins[0-9]+\.exe", name)}
@@ -183,7 +187,7 @@ def verify_manifest(runtime, installed=False):
     return info
 
 
-def extract_archive(archive, work):
+def extract_archive(archive, work, *, require_preview_local_links=True):
     checksum = archive.with_suffix(".zip.sha256")
     if not checksum.is_file():
         checksum = archive.parent / "SHA256SUMS.txt"
@@ -217,7 +221,7 @@ def extract_archive(archive, work):
             if getattr(error, "winerror", None) not in (5, 32) or time.monotonic() >= deadline:
                 raise
             time.sleep(0.1)
-    info = verify_manifest(runtime)
+    info = verify_manifest(runtime, require_preview_local_links=require_preview_local_links)
     receipt = {"zip": str(archive), "sha256": digest, "relocatedRuntime": str(runtime),
                "version": info["version"], "sourceCommit": info["source_commit"],
                "verifiedPayloadFiles": len(info["runtime_sha256"])}
@@ -755,11 +759,12 @@ def release_program_groups():
     return tuple(program_groups)
 
 
-def installed_identity(install, expected_version, expected_source_commit, *, app_id=SMOKE_APP_ID):
+def installed_identity(install, expected_version, expected_source_commit, *, app_id=SMOKE_APP_ID,
+                       require_preview_local_links=True):
     rows = registry_rows(app_id)
     require(owned_registrations(rows, install) and all(row[2] == expected_version for row in rows),
             f"The installer did not register the expected current-user scratch install: {install}")
-    manifest = verify_manifest(install, installed=True)
+    manifest = verify_manifest(install, installed=True, require_preview_local_links=require_preview_local_links)
     require(manifest["version"] == expected_version and manifest["source_commit"] == expected_source_commit,
             f"The installed runtime manifest does not identify {expected_version} from {expected_source_commit}")
     return manifest
@@ -785,6 +790,18 @@ def verify_installer_archive(descriptor, archive, label):
             and descriptor["portableZip"] == Path(archive["zip"]).name
             and descriptor["portableZipSha256"] == archive["sha256"],
             f"The {label} installer sidecar does not identify the verified portable ZIP")
+
+
+def preview_files_to_retire(previous, current):
+    require(previous.get("robotics_preview") is True and current.get("robotics_preview") is False,
+            "Expected a verified robotics preview package followed by an ordinary package")
+    previous_files = previous["runtime_sha256"]
+    require(ROBOTICS_PREVIEW_PAYLOAD <= previous_files.keys(), "The prior preview inventory omits managed robotics files")
+    current_names = {name.casefold() for name in current["runtime_sha256"]}
+    obsolete = {name: previous_files[name] for name in sorted(ROBOTICS_PREVIEW_PAYLOAD)
+                if name.casefold() not in current_names}
+    require(obsolete, "The ordinary package does not omit any managed preview files")
+    return obsolete
 
 
 def stage_installer(source, destination, descriptor):
@@ -822,9 +839,12 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
     require(first_version < second_version, "The second installer must carry a newer version")
     verify_installer_archive(second, archive, "upgrade")
     upgrade_runtime = Path(archive["relocatedRuntime"])
+    preview_upgrade = (first["portableZip"].endswith("-robotics-preview.zip") and
+                       not second["portableZip"].endswith("-robotics-preview.zip"))
     loader_name = "vulkan-1.dll"
-    if expect_vulkan_loader_retirement:
+    if preview_upgrade or expect_vulkan_loader_retirement:
         upgrade_manifest = read_json(upgrade_runtime / "build-info.json")
+    if expect_vulkan_loader_retirement:
         require(upgrade_manifest["portable_vulkan_loader"] is False
                 and all(name.casefold() != loader_name for name in upgrade_manifest["runtime_sha256"])
                 and not os.path.lexists(upgrade_runtime / loader_name),
@@ -841,11 +861,14 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         require(not any(os.path.lexists(group) for group in groups),
                 "A VulkanSceneRenderer Start menu group already exists. Refusing to replace it.")
     run = runner(work, timeout)
-    if release:
-        first_archive_work = work / "initial release package"
+    if release or preview_upgrade:
+        first_archive_work = work / "initial portable package"
         first_archive_work.mkdir()
-        first_runtime, first_archive = extract_archive(v1.with_name(first["portableZip"]), first_archive_work)
+        first_runtime, first_archive = extract_archive(v1.with_name(first["portableZip"]), first_archive_work,
+                                                       require_preview_local_links=not preview_upgrade)
         verify_installer_archive(first, first_archive, "initial")
+        if preview_upgrade:
+            preview_obsolete = preview_files_to_retire(read_json(first_runtime / "build-info.json"), upgrade_manifest)
     install = (work / "fresh application directory").resolve()
     project = work / "user-owned project"
     project.mkdir()
@@ -853,9 +876,14 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
     staged.mkdir()
     initial_setup, upgrade_setup = staged / v1.name, staged / v2.name
     installers = [stage_installer(v1, initial_setup, first), stage_installer(v2, upgrade_setup, second)]
-    preserve_note = release or expect_vulkan_loader_retirement
+    preserve_note = release or expect_vulkan_loader_retirement or preview_upgrade
     user_note = install / "upgrade-user-note.txt"
-    expected_after_uninstall = {user_note} if preserve_note else set()
+    # This file shares the directory and extension of the preview script, but belongs to the user.
+    user_script = install / "tools" / "user_camera_review.py"
+    preservation_paths = [user_note] if preserve_note else []
+    if preview_upgrade:
+        preservation_paths.append(user_script)
+    expected_after_uninstall = set(preservation_paths)
 
     def uninstall_complete():
         remaining = {path for path in install.rglob("*") if path.is_file() or path.is_symlink()}
@@ -868,15 +896,21 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
             and not any(os.path.lexists(group) for group in groups), "Installer preflight state changed before setup")
     try:
         run.run("install-first", initial_setup, *args, f"/DIR={install}", f"/LOG={work / 'install-first.log'}")
-        initial_manifest = installed_identity(install, first["packageVersion"], first["sourceCommit"], app_id=app_id)
+        initial_manifest = installed_identity(install, first["packageVersion"], first["sourceCommit"], app_id=app_id,
+                                              require_preview_local_links=not preview_upgrade)
         if first_runtime is not None:
             first_payload_count = verify_installed_payload(install, first_runtime, initial_manifest)
+        if release:
             require(all((groups[0] / name).is_file() for name in ("VulkanSceneRenderer.lnk", "Quick Start.lnk")),
                     "The ordinary installer did not create its two current-user Start menu shortcuts")
-        if preserve_note:
-            with user_note.open("xb") as stream:
-                stream.write(b"User-owned note in the application folder.\n")
-            original_note = fingerprint(user_note)
+        for path in preservation_paths:
+            with path.open("xb") as stream:
+                stream.write(b"# User-owned work in the application folder.\n")
+        application_files = {path: fingerprint(path) for path in preservation_paths}
+        if preview_upgrade:
+            installed_preview = {name: fingerprint(install / safe_relative(name)) for name in preview_obsolete}
+            require({name: value["sha256"] for name, value in installed_preview.items()} == preview_obsolete,
+                    "Obsolete preview file did not match the initial manifest before upgrade")
         if expect_vulkan_loader_retirement:
             app_loader = install / loader_name
             require(initial_manifest["portable_vulkan_loader"] is True and app_loader.is_file(),
@@ -884,16 +918,18 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
             installed_loader = fingerprint(app_loader)
             require(installed_loader["sha256"] == initial_manifest["runtime_sha256"].get(loader_name),
                     "The app-local Vulkan loader differs from the first package's runtime manifest")
-        recipe = shutil.copytree(install / "examples" / "dataset", project / "recipe") / "capture.json"
-        smoke = exercise(run, install, recipe, install / "tools/export_sensor_annotations.py", project,
+        # A historical preview is only the installed payload being retired. Use the verified current ZIP to seed user data.
+        capture_runtime = upgrade_runtime if preview_upgrade else install
+        recipe = shutil.copytree(capture_runtime / "examples" / "dataset", project / "recipe") / "capture.json"
+        smoke = exercise(run, capture_runtime, recipe, capture_runtime / "tools/export_sensor_annotations.py", project,
                          negative_case=False, legacy_install=True)
         sample = Path(smoke["sample"])
         annotations = Path(smoke["annotations"]["export"]).parent
-        if release:
+        if release and not preview_upgrade:
             initial_review = verify_shipping_review(run, install / "VulkanSceneRenderer.exe", sample, annotations,
                                                     label="review-initial")
         initial_equipment = None
-        if initial_manifest.get("offline_equipment_example"):
+        if initial_manifest.get("offline_equipment_example") and not preview_upgrade:
             initial_equipment = verify_equipment_review(run, install, project / "initial equipment replay",
                                                         initial_manifest["source_commit"], label="equipment-initial")
         original = file_snapshot(project)
@@ -903,12 +939,14 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         run.run("upgrade", upgrade_setup, *args, f"/DIR={install}", f"/LOG={work / 'upgrade.log'}")
         if expect_vulkan_loader_retirement:
             require(not os.path.lexists(app_loader), f"The upgrade left the app-local Vulkan loader in place: {app_loader}")
+        if preview_upgrade:
+            remaining_preview = [name for name in installed_preview if os.path.lexists(install / safe_relative(name))]
+            require(not remaining_preview, f"The upgrade left obsolete preview files in place: {remaining_preview}")
         installed_manifest = installed_identity(install, second["packageVersion"], second["sourceCommit"], app_id=app_id)
         upgraded_payload_count = verify_installed_payload(install, upgrade_runtime, installed_manifest)
         require(file_snapshot(project) == original, "Upgrade changed user-owned recipe or dataset bytes")
-        if preserve_note:
-            require(user_note.is_file() and fingerprint(user_note) == original_note,
-                    "Upgrade changed or removed the user-owned note in the application folder")
+        for path, digest in application_files.items():
+            require(path.is_file() and fingerprint(path) == digest, f"Upgrade changed or removed the user-owned file: {path}")
         if expect_vulkan_loader_retirement:
             upgraded_diagnostics = diagnose(run, install / "ContainerCapture.exe", recipe,
                                              run.directory / "upgraded system loader batch",
@@ -946,20 +984,28 @@ def installer_lifecycle(work, timeout, v1, v2, archive, *, app_id=SMOKE_APP_ID, 
         receipt["initialEquipmentReview"] = initial_equipment
     if upgraded_equipment is not None:
         receipt["upgradedEquipmentReview"] = upgraded_equipment
+    for path, digest in application_files.items():
+        require(path.is_file() and fingerprint(path) == digest, f"Uninstall changed or removed the user-owned file: {path}")
     if preserve_note:
-        require(user_note.is_file() and fingerprint(user_note) == original_note,
-                "Uninstall changed or removed the user-owned note in the application folder")
-        receipt["preservedApplicationFile"] = {"file": user_note.name, **original_note}
+        receipt["preservedApplicationFile"] = {"file": user_note.name, **application_files[user_note]}
+    if first_runtime is not None:
+        receipt.update(initialArchive=first_archive, verifiedInitialPayloadFiles=first_payload_count)
     if release:
-        receipt.update(initialArchive=first_archive, verifiedInitialPayloadFiles=first_payload_count,
-                       initialEditorReview=initial_review,
-                       smokeRegistrationUnchanged=True, ordinaryStartMenuGroupsRemoved=True)
+        receipt.update(smokeRegistrationUnchanged=True, ordinaryStartMenuGroupsRemoved=True)
+        if not preview_upgrade:
+            receipt["initialEditorReview"] = initial_review
     else:
         receipt["ordinaryRegistrationUnchanged"] = True
     if expect_vulkan_loader_retirement:
         receipt["vulkanLoaderRetirement"] = {"file": loader_name, "installedBeforeUpgrade": installed_loader,
                                             "absentAfterUpgrade": True, "upgradedDiagnostics": upgraded_diagnostics,
-                                            "preservedApplicationFile": {"file": user_note.name, **original_note}}
+                                            "preservedApplicationFile": receipt["preservedApplicationFile"]}
+    if preview_upgrade:
+        receipt["roboticsPreviewRetirement"] = {
+            "installedBeforeUpgrade": installed_preview, "absentAfterUpgrade": True,
+            "userProjectCaptureRuntime": str(upgrade_runtime),
+            "preservedUnrelatedFile": {"file": user_script.relative_to(install).as_posix(), **application_files[user_script]},
+        }
     return receipt
 
 

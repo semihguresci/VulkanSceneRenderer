@@ -129,7 +129,14 @@ function ManagedRuntimeName(const Name: String): Boolean;
 begin
   if Pos(ShaderDirectory, Name) = 1 then
     Result := PlainRuntimeName(Copy(Name, Length(ShaderDirectory) + 1, Length(Name)), '.spv')
-  else Result := PlainRuntimeName(Name, '.dll');
+  else
+    // Both editions share an AppId. These are the preview paths tracked by
+    // runtime_sha256, so an ordinary upgrade can retire the old copies.
+    Result := PlainRuntimeName(Name, '.dll') or
+        (Name = 'bimroboticssim.exe') or (Name = 'bimroboticsnavmap.exe') or
+        (Name = 'bimroboticscollision.exe') or (Name = 'bimroboticsdataset.exe') or
+        (Name = 'docs/bim-robotics-preview.md') or (Name = 'tools/robotics_preview_dataset.py') or
+        (Name = 'tests/fixtures/robotics/doorway.ifc');
 end;
 
 function RuntimeIndex(const Hashes: TRuntimeHashes; const Name: String): Integer;
