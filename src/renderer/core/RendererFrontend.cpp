@@ -12386,11 +12386,22 @@ void RendererFrontend::presentSceneControls() {
 
   syncCameraSelectionPivotOverride();
   container::ui::ViewportNavigationState navigationState{};
-  if (const auto *camera = renderCameraOverride()) {
-    navigationState.projectionMode = camera->orthographic
+  const auto *navigationCamera = renderCameraOverride();
+  std::optional<container::geometry::gltf::AnimatedCameraState> newAuthoredCamera;
+  if (!navigationCamera && gltfAnimationCameraNode_) {
+    // Selection clears the cached camera before the next buffer update.
+    try {
+      newAuthoredCamera = evaluateGltfAnimationCamera();
+      if (newAuthoredCamera) navigationCamera = &*newAuthoredCamera;
+    } catch (const std::invalid_argument &) {
+      // An invalid authored camera uses the viewport for rendering as well.
+    }
+  }
+  if (navigationCamera) {
+    navigationState.projectionMode = navigationCamera->orthographic
         ? container::ui::CameraProjectionMode::Orthographic
         : container::ui::CameraProjectionMode::Perspective;
-    const auto &view = camera->view;
+    const auto &view = navigationCamera->view;
     navigationState.cameraForward = {-view[0][2], -view[1][2], -view[2][2]};
     navigationState.cameraUp = {view[0][1], view[1][1], view[2][1]};
     navigationState.cameraRight = {view[0][0], view[1][0], view[2][0]};

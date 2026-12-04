@@ -112,8 +112,9 @@ def fixture(destination):
 
 
 def write_sequence(path):
+    # Home tests a source selected in the immediately preceding GUI frame.
     selections = {33: ORTHOGRAPHIC, 42: PERSPECTIVE, 51: PERSPECTIVE, 73: ORTHOGRAPHIC,
-                  98: PERSPECTIVE, 102: ORTHOGRAPHIC}
+                  96: PERSPECTIVE, 102: ORTHOGRAPHIC}
     events = {frame: {'cameraSelection': {'sourceNode': source}} for frame, source in selections.items()}
     for frame, action in ((74, 'capture'), (75, 'activate')):
         events[frame] = {'renderSetup': {'action': action, 'name': SETUP}}
@@ -222,7 +223,9 @@ def verify(phases):
     before_f, chord = (phases[label] for label in ('before-frame-selection', 'ctrl-f'))
     assert before_f['authored'] == chord['authored'] == PERSPECTIVE and chord['matrix'] == before_f['matrix'], chord
     assert chord['selection'] == before_f['selection'] and chord['status'] != 'Camera framed selection', chord
-    assert phases['before-home']['authored'] == ORTHOGRAPHIC, phases['before-home']
+    before_home = phases['before-home']
+    assert before_home['authored'] == ORTHOGRAPHIC, before_home
+    assert before_home['compass'] == phases['authored-orthographic']['compass'], before_home
     for before_label, after_label, status in (
             ('before-frame-selection', 'after-frame-selection', 'Camera framed selection'),
             ('before-home', 'after-home', 'Camera reset to scene bounds')):
