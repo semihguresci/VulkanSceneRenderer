@@ -165,10 +165,13 @@ frame. **Reconnect** starts a fresh connection. A stale tile keeps its last
 frame and age while the other tiles and the viewport continue.
 
 Recording tiles have play/pause, previous and next frame, playback speed, and
-exact seek. Enter signed nanoseconds. A local file uses its native media time
-base, shown in nanoseconds. An independent archive tile uses the continuous
-duration of its playable segments. **Follow session** uses the authored
-session clock and preserves gaps, late starts, and unsynchronized tracks.
+exact seek. Enter signed nanoseconds. A local file selects the latest frame
+at or before the requested time on its rounded nanosecond timeline. A request
+before the first frame shows the first frame. The tile displays the original
+request separately when it differs from the frame time. An independent archive
+tile uses the continuous duration of its playable segments. **Follow session**
+uses the authored session clock and preserves gaps, late starts, and
+unsynchronized tracks.
 Use the shared **Session timeline** to scrub, play, or seek all following
 archive tiles. A linked live tile keeps presenting its newest frame and
 reports skew against the timeline when its robot/camera identity and ROS or

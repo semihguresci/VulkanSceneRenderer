@@ -5,8 +5,8 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cmath>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 
 namespace container::renderer {
@@ -16,10 +16,26 @@ namespace fs = std::filesystem;
 using Kind = util::ReviewSceneAssetKind;
 using Reader = video::CameraSessionReader;
 
-std::optional<int64_t> integralCameraTime(long double value) {
-  if (!std::isfinite(value) || value <= static_cast<long double>((std::numeric_limits<int64_t>::min)()) ||
-      value >= static_cast<long double>((std::numeric_limits<int64_t>::max)())) return {};
-  return std::llround(value);
+constexpr auto minTicks = (std::numeric_limits<int64_t>::min)();
+constexpr auto maxTicks = (std::numeric_limits<int64_t>::max)();
+constexpr auto minTimeMagnitude = uint64_t(maxTicks) + 1;
+
+uint64_t magnitude(int64_t value) {
+  return value < 0 ? uint64_t(0) - uint64_t(value) : uint64_t(value);
+}
+
+uint64_t roundedNanosecondMagnitude(int64_t pts, video::TimeBase clock) {
+  constexpr auto overflow = minTimeMagnitude + 1;
+  const auto numerator = uint64_t(clock.numerator) * 1'000'000'000;
+  const auto denominator = uint64_t(clock.denominator);
+  const auto ticks = magnitude(pts);
+  const auto whole = ticks / denominator;
+  const auto remainder = ticks % denominator;
+  // Split both products before multiplying and round half away from zero.
+  const auto sub = remainder * (numerator / denominator) +
+      (remainder * (numerator % denominator) + denominator / 2) / denominator;
+  if (whole > (overflow - sub) / numerator) return overflow;
+  return whole * numerator + sub;
 }
 
 bool videoFilePath(const fs::path& path) {
@@ -105,13 +121,32 @@ PreparedReviewCameraAsset openReviewCameraAsset(const util::ReviewSceneAsset& as
 }
 
 std::optional<int64_t> reviewCameraTimeNs(std::optional<int64_t> pts, video::TimeBase clock) {
-  if (!pts || clock.numerator <= 0 || clock.denominator <= 0) return {};
-  return integralCameraTime(static_cast<long double>(*pts) * 1'000'000'000 * clock.numerator / clock.denominator);
+  if (!pts || *pts == minTicks || clock.numerator <= 0 || clock.denominator <= 0) return {};
+  const auto ns = roundedNanosecondMagnitude(*pts, clock);
+  if (*pts < 0 && ns == minTimeMagnitude) return minTicks;
+  if (ns > uint64_t(maxTicks)) return {};
+  return *pts < 0 ? -int64_t(ns) : int64_t(ns);
 }
 
 std::optional<int64_t> reviewCameraPtsAt(int64_t ns, video::TimeBase clock) {
   if (clock.numerator <= 0 || clock.denominator <= 0) return {};
-  return integralCameraTime(static_cast<long double>(ns) * clock.denominator / (1'000'000'000.0L * clock.numerator));
+  const auto requested = magnitude(ns);
+  const auto atOrBefore = [&](int64_t pts) {
+    if ((pts < 0) != (ns < 0)) return pts < 0;
+    const auto rounded = roundedNanosecondMagnitude(pts, clock);
+    return ns < 0 ? rounded >= requested : rounded <= requested;
+  };
+  // Use the rounded nanoseconds already stored in review projects as the
+  // boundary so a saved frame with a fractional-nanosecond tick reopens.
+  auto lower = minTicks + 1; // INT64_MIN is the missing-PTS sentinel.
+  auto upper = maxTicks;
+  if (!atOrBefore(lower) || (ns >= 0 && requested > roundedNanosecondMagnitude(upper, clock))) return {};
+  while (lower < upper) {
+    const auto middle = std::midpoint(upper, lower);
+    if (atOrBefore(middle)) lower = middle;
+    else upper = middle - 1;
+  }
+  return lower;
 }
 
 } // namespace container::renderer

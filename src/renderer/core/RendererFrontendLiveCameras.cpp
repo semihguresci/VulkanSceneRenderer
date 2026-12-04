@@ -205,6 +205,7 @@ struct Tile {
   AssetStatus mediaUnavailable{AssetStatus::Unreadable};
   Tick positionNs{};
   std::optional<Tick> restorePosition;
+  std::optional<Tick> fileSeekNs;
   double savedSpeed{1.0};
   std::shared_ptr<const LiveCameraFrame> held;
   bool follow{};
@@ -878,8 +879,17 @@ struct RendererFrontend::LiveCamerasState {
     tile.file->open(path);
     tile.file->setSpeed(tile.savedSpeed);
     tile.restorePosition = restorePosition ? std::optional{tile.positionNs} : std::nullopt;
+    tile.fileSeekNs.reset();
     tile.camera = util::pathToUtf8(path.filename());
     tile.mediaError.clear();
+  }
+
+  void seekFilePlayback(Tile& tile, Tick timeNs, video::TimeBase timeBase) {
+    if (const auto pts = reviewCameraPtsAt(timeNs, timeBase)) {
+      tile.positionNs = timeNs;
+      tile.fileSeekNs = timeNs;
+      tile.file->seek(*pts);
+    }
   }
 
   void pollFiles(RendererFrontend& renderer) {
@@ -1078,12 +1088,7 @@ struct RendererFrontend::LiveCamerasState {
         case Action::Speed: tile->file->setSpeed(request.speed); tile->savedSpeed = request.speed; break;
         case Action::Seek: {
           const auto state = tile->file->snapshot();
-          if (state.description) {
-            if (const auto pts = reviewCameraPtsAt(request.timeNs, state.description->timeBase)) {
-              tile->positionNs = request.timeNs;
-              tile->file->seek(*pts);
-            }
-          }
+          if (state.description) seekFilePlayback(*tile, request.timeNs, state.description->timeBase);
           break;
         }
         default: break;
@@ -1187,13 +1192,13 @@ struct RendererFrontend::LiveCamerasState {
       if (snapshot.description) {
         tile.decodeHardware = snapshot.description->hardware;
         if (tile.restorePosition) {
-          if (const auto pts = reviewCameraPtsAt(*tile.restorePosition, snapshot.description->timeBase)) tile.file->seek(*pts);
+          seekFilePlayback(tile, *tile.restorePosition, snapshot.description->timeBase);
           tile.restorePosition.reset();
           surface.recorded.reset();
           surface.serial = 0;
           view.status = "Restoring position";
         }
-        view.requestedTimeNs = reviewCameraTimeNs(snapshot.requestedPts, snapshot.description->timeBase);
+        if (snapshot.requestedPts) view.requestedTimeNs = tile.fileSeekNs;
         if (surface.recorded) view.frameTimeNs = reviewCameraTimeNs(surface.recorded->pts, snapshot.description->timeBase);
         view.streamDetails = std::format("{} × {} · {} · {}\nTime base {}/{} s per tick", snapshot.description->width,
             snapshot.description->height, snapshot.description->codec, snapshot.description->container,
