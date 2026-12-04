@@ -198,6 +198,10 @@ void recordBimPresentationLineOverlays(VkCommandBuffer cmd, const FrameRecordPar
 [[nodiscard]] bool hasReferenceBimSectionOverlays(const FrameRecordParams &p);
 void recordReferenceBimSectionOverlays(VkCommandBuffer cmd, const FrameRecordParams &p,
                                        VkExtent2D extent, const DebugOverlayRenderer *debugOverlay);
+[[nodiscard]] bool referenceBimMarkersNeedDepth(const FrameRecordParams &p);
+void recordReferenceBimMarkers(VkCommandBuffer cmd, const FrameRecordParams &p,
+                               VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
+                               bool resolvedDepthAvailable);
 
 void recordBimXrayClashOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,
                                VkExtent2D extent, const DebugOverlayRenderer *debugOverlay);
