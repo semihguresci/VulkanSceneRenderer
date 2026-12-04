@@ -104,7 +104,7 @@ template <typename HasDraws>
          hasDrawCommands(p.bim.coordinationClashMarkerDrawCommands);
 }
 
-[[nodiscard]] bool presentsReferenceBimMarkers(const FrameRecordParams &p) {
+[[nodiscard]] bool referenceLitPresentationView(const FrameRecordParams &p) {
   return isReferenceRayTechnique(p.runtime.activeTechnique) && !p.screenshot.sceneLinear &&
          p.debug.displayMode == static_cast<uint32_t>(ui::GBufferViewMode::Lit);
 }
@@ -112,9 +112,16 @@ template <typename HasDraws>
 [[nodiscard]] bool meshSelectionPresentationView(const FrameRecordParams &p) {
   const auto technique = p.runtime.activeTechnique;
   const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
-  return (technique == RenderTechniqueId::ForwardRaster || technique == RenderTechniqueId::DeferredRaster) &&
-         (mode == ui::GBufferViewMode::Lit || mode == ui::GBufferViewMode::Overview) &&
-         !p.screenshot.sceneLinear;
+  return referenceLitPresentationView(p) ||
+         ((technique == RenderTechniqueId::ForwardRaster || technique == RenderTechniqueId::DeferredRaster) &&
+          (mode == ui::GBufferViewMode::Lit || mode == ui::GBufferViewMode::Overview) &&
+          !p.screenshot.sceneLinear);
+}
+
+[[nodiscard]] RenderTechniqueId meshSelectionResourceTechnique(const FrameRecordParams &p) {
+  const auto technique = p.runtime.activeTechnique;
+  // Both reference engines run the Forward presentation pass.
+  return isReferenceRayTechnique(technique) ? RenderTechniqueId::ForwardRaster : technique;
 }
 
 [[nodiscard]] bool meshSelectionPresentationReady(const FrameRecordParams &p) {
@@ -128,7 +135,7 @@ template <typename HasDraws>
     return false;
 
   constexpr auto forward = RenderTechniqueId::ForwardRaster;
-  const auto technique = p.runtime.activeTechnique;
+  const auto technique = meshSelectionResourceTechnique(p);
   const auto *target = (*targets)[p.runtime.imageIndex];
   const auto *mask = p.imageBinding(forward, kBimSelectionStrokeImage);
   return target && target->width > 0u && target->height > 0u &&
@@ -146,7 +153,7 @@ template <typename HasDraws>
   const auto &geometry = bim ? p.bim.scene : p.scene;
   const auto &draws = bim ? p.bim.draws : p.draws;
   return hasDrawCommands(draws.selectedDrawCommands) && geometry.vertexSlice.buffer && geometry.indexSlice.buffer &&
-         p.descriptorSet(p.runtime.activeTechnique, bim ? "bim-scene-descriptor-set" : "scene-descriptor-set");
+         p.descriptorSet(meshSelectionResourceTechnique(p), bim ? "bim-scene-descriptor-set" : "scene-descriptor-set");
 }
 
 [[nodiscard]] bool presentsBimMeshSelection(const FrameRecordParams &p) {
@@ -1236,7 +1243,7 @@ void recordReferenceBimSectionOverlays(VkCommandBuffer cmd, const FrameRecordPar
 bool referenceBimMarkersNeedDepth(const FrameRecordParams &p) {
   const auto &bim = p.bim;
   const auto &markers = bim.coordinationMarkers;
-  return presentsReferenceBimMarkers(p) && markers.depthTest &&
+  return referenceLitPresentationView(p) && markers.depthTest &&
       ((markers.issueMarkersEnabled && hasDrawCommands(bim.coordinationIssueMarkerDrawCommands)) ||
        (markers.clashMarkersEnabled && markers.clashDepthTest &&
         hasDrawCommands(bim.coordinationClashMarkerDrawCommands)));
@@ -1245,7 +1252,7 @@ bool referenceBimMarkersNeedDepth(const FrameRecordParams &p) {
 void recordReferenceBimMarkers(VkCommandBuffer cmd, const FrameRecordParams &p,
                                VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
                                bool resolvedDepthAvailable) {
-  if (!presentsReferenceBimMarkers(p) || !p.pushConstants.wireframe || !debugOverlay)
+  if (!referenceLitPresentationView(p) || !p.pushConstants.wireframe || !debugOverlay)
     return;
 
   const auto &bim = p.bim;
@@ -1629,12 +1636,13 @@ bool recordBimSelectionStrokeMask(VkCommandBuffer cmd, const FrameRecordParams &
   if (cmd == VK_NULL_HANDLE || !debugOverlay || !meshSelectionPresentationReady(p))
     return false;
 
-  const bool primarySelected = hasSelectedMeshGeometry(p, false) && usesMultisampleOit(p);
+  const bool primarySelected = hasSelectedMeshGeometry(p, false) &&
+      (isReferenceRayTechnique(p.runtime.activeTechnique) || usesMultisampleOit(p));
   const bool bimSelected = hasSelectedMeshGeometry(p, true);
   if (!primarySelected && !bimSelected)
     return false;
 
-  const auto technique = p.runtime.activeTechnique;
+  const auto technique = meshSelectionResourceTechnique(p);
   const auto layout = p.pipelineLayout(technique, "wireframe");
   const auto clearSilhouette = p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimSelectionClearSilhouettePipeline);
   const auto expandSilhouette = p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimSelectionExpandSilhouettePipeline);
@@ -1714,7 +1722,7 @@ bool recordBimSelectionStrokeMask(VkCommandBuffer cmd, const FrameRecordParams &
 void recordBimSelectionDisplay(VkCommandBuffer cmd, const FrameRecordParams &p,
                                VkDescriptorSet postProcessSet) {
   const auto pipeline = p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimSelectionDisplayPipeline);
-  const auto layout = p.pipelineLayout(p.runtime.activeTechnique, "post-process");
+  const auto layout = p.pipelineLayout(meshSelectionResourceTechnique(p), "post-process");
   if (!pipeline || !layout || !postProcessSet)
     return;
   const glm::vec4 color(p.postProcess.encodeSrgbOutput ? glm::convertLinearToSRGB(kSelectionColor) : kSelectionColor, 1.0f);
