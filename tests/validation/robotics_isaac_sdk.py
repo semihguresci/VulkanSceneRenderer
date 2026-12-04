@@ -8,10 +8,12 @@ No OpenUSD-only substitute is used when a requested SDK is unavailable.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import math
 from pathlib import Path
+from statistics import median
 import struct
 import sys
 from time import monotonic
@@ -31,6 +33,9 @@ PHASE_TIMEOUT_SECONDS = 60.0
 ISAAC_SIM_RELEASE = "6.2.0"
 SDK_REPORT_SCHEMA = "container.robotics-isaac-sdk"
 RENDER_ARTIFACTS = ("rgba.npy", "semantic-ids.npy", "semantic-info.json", "rgb.png")
+MAX_RENDER_ARTIFACT_BYTES = 1024 * 1024
+MAX_NPY_HEADER_BYTES = 1024
+MIN_WALL_PIXELS = 64
 # NVIDIA's 6.2.0 x86-64 installers and app wheels retain this runtime stamp.
 ISAAC_SIM_GA_RUNTIME_STAMP = (
     ISAAC_SIM_RELEASE, "rc.14", "6", "2", "0", "rc", "14", "release.52805.02189a84.gl",
@@ -197,16 +202,13 @@ def verify_sdk_receipt(report, backend, bundle, evidence):
     _require(isinstance(render, dict) and render.get("resolution") == list(RESOLUTION),
              "SDK receipt is missing the expected camera resolution")
     labeled, red = (render.get(key) for key in ("centerRegionLabelPixels", "centerRegionRedLabelPixels"))
-    _require(type(labeled) is int and type(red) is int and 64 <= red <= labeled <= math.prod(RESOLUTION) // 4,
+    _require(type(labeled) is int and type(red) is int and MIN_WALL_PIXELS <= red <= labeled <= math.prod(RESOLUTION) // 4,
              "SDK receipt is missing the semantic red wall camera witness")
     artifacts = report.get("renderArtifacts")
     _require(isinstance(artifacts, dict) and set(artifacts) == set(RENDER_ARTIFACTS),
              "SDK receipt is missing required render artifacts")
-    for name in RENDER_ARTIFACTS:
-        path = evidence / name
-        _require(path.is_file() and path.resolve(strict=True) == path, f"Missing local SDK render artifact {name}")
-        actual = _fingerprint(path)
-        _require(actual["byteSize"] > 0 and artifacts[name] == actual, f"SDK render artifact {name} differs from its receipt")
+    saved = {name: _read_render_artifact(evidence / name, artifacts[name]) for name in RENDER_ARTIFACTS}
+    _verify_render_witness(saved, render, products["27"].get("labels"))
 
 
 def _close_app(app, report):
@@ -398,6 +400,123 @@ def _class_tokens(value):
     return set()
 
 
+def _read_render_artifact(path, expected):
+    _require(path.is_file() and path.resolve(strict=True) == path, f"Missing local SDK render artifact {path.name}")
+    with path.open("rb") as stream:
+        contents = stream.read(MAX_RENDER_ARTIFACT_BYTES + 1)
+    _require(0 < len(contents) <= MAX_RENDER_ARTIFACT_BYTES, f"Invalid size for SDK render artifact {path.name}")
+    fingerprint = {"sha256": hashlib.sha256(contents).hexdigest(), "byteSize": len(contents)}
+    _require(fingerprint == expected, f"SDK render artifact {path.name} differs from its receipt")
+    return contents
+
+
+def _read_npy_plane(contents, name, shapes, scalar_sizes):
+    # The worker writes fixed-size scalar arrays from C-order copies. Read the
+    # NumPy header as data and require the complete expected scalar payload.
+    version = contents[6:8]
+    _require(contents.startswith(b"\x93NUMPY") and version in (b"\x01\x00", b"\x02\x00", b"\x03\x00"),
+             f"{name}: expected a NumPy array")
+    header_start = 10 if version == b"\x01\x00" else 12
+    header_size = int.from_bytes(contents[8:header_start], "little")
+    header_end = header_start + header_size
+    _require(0 < header_size <= MAX_NPY_HEADER_BYTES and header_end <= len(contents)
+             and contents[header_end - 1] == 10, f"{name}: invalid NumPy header length")
+    try:
+        header = ast.literal_eval(contents[header_start:header_end].decode("ascii").strip())
+    except (UnicodeError, ValueError, SyntaxError) as error:
+        raise RuntimeError(f"{name}: invalid NumPy array header") from error
+    _require(isinstance(header, dict) and header.keys() == {"descr", "fortran_order", "shape"},
+             f"{name}: missing NumPy array metadata")
+    shape, dtype = header["shape"], header["descr"]
+    _require(header["fortran_order"] is False and shape in shapes
+             and all(type(dimension) is int for dimension in shape)
+             and isinstance(dtype, str) and dtype in scalar_sizes,
+             f"{name}: invalid NumPy camera array shape, dtype or order")
+    payload = contents[header_end:]
+    _require(len(payload) == math.prod(shape) * scalar_sizes[dtype], f"{name}: incorrect NumPy array payload length")
+    return payload, shape, dtype
+
+
+def _verify_rgb_png(contents, rgb):
+    # The worker writes one noninterlaced RGB8 PNG with one unfiltered row per
+    # scanline. Decode that layout without depending on Kit or an image package.
+    _require(contents.startswith(b"\x89PNG\r\n\x1a\n"), "rgb.png: expected a PNG image")
+    offset = 8
+    chunks = {}
+    for kind in (b"IHDR", b"IDAT", b"IEND"):
+        _require(len(contents) - offset >= 12, "rgb.png: truncated chunk")
+        length, actual_kind = struct.unpack_from(">I4s", contents, offset)
+        end = offset + 8 + length
+        _require(actual_kind == kind and end + 4 <= len(contents), "rgb.png: invalid chunk layout")
+        checksum, = struct.unpack_from(">I", contents, end)
+        _require(checksum == zlib.crc32(contents[offset + 4:end]), "rgb.png: invalid chunk checksum")
+        chunks[kind] = contents[offset + 8:end]
+        offset = end + 4
+    width, height = RESOLUTION
+    _require(offset == len(contents) and chunks[b"IEND"] == b""
+             and chunks[b"IHDR"] == struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0),
+             "rgb.png: invalid RGB camera dimensions or format")
+    row_bytes = width * 3
+    expected_size = height * (row_bytes + 1)
+    decoder = zlib.decompressobj()
+    try:
+        scanlines = decoder.decompress(chunks[b"IDAT"], expected_size + 1)
+    except zlib.error as error:
+        raise RuntimeError("rgb.png: invalid compressed scanlines") from error
+    _require(decoder.eof and not decoder.unused_data and len(scanlines) == expected_size,
+             "rgb.png: incorrect RGB scanline payload length")
+    expected = b"".join(b"\0" + rgb[offset:offset + row_bytes] for offset in range(0, len(rgb), row_bytes))
+    _require(scanlines == expected, "rgb.png: pixels differ from the saved RGB channels")
+
+
+def _verify_render_witness(saved, render, wall_labels):
+    width, height = RESOLUTION
+    rgba, shape, _ = _read_npy_plane(saved["rgba.npy"], "rgba.npy", ((height, width, 3), (height, width, 4)), {"|u1": 1})
+    ids, _, id_dtype = _read_npy_plane(saved["semantic-ids.npy"], "semantic-ids.npy", ((height, width),), {"<u4": 4, ">u4": 4})
+    if shape[-1] == 4:
+        rgb = bytearray(width * height * 3)
+        for channel in range(3):
+            rgb[channel::3] = rgba[channel::4]
+        rgb = bytes(rgb)
+    else:
+        rgb = rgba
+    _verify_rgb_png(saved["rgb.png"], rgb)
+
+    expected = _class_tokens(wall_labels)
+    _require(expected & {"wall", "ifcwall"} and render.get("expectedRedWallClasses") == sorted(expected),
+             "SDK camera witness does not identify the verified IFC wall classes")
+    try:
+        info = json.loads(saved["semantic-info.json"])
+        mapping = info.get("idToLabels") if isinstance(info, dict) else None
+        _require(isinstance(mapping, dict), "semantic-info.json: missing semantic ID map")
+        matching = {int(key) for key, labels in mapping.items() if expected <= _class_tokens(labels)}
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise RuntimeError("semantic-info.json: invalid semantic ID map") from error
+    reported_ids = render.get("matchingSemanticIds")
+    _require(matching and all(0 <= value < 2**32 for value in matching)
+             and isinstance(reported_ids, list) and all(type(value) is int for value in reported_ids)
+             and len(reported_ids) == len(matching) and set(reported_ids) == matching,
+             "SDK camera witness semantic IDs differ from the saved label map")
+
+    ids = struct.unpack(f"{id_dtype[0]}{width * height}I", ids)
+    selected = []
+    red_count = 0
+    for y in range(height // 4, 3 * height // 4):
+        for x in range(width // 4, 3 * width // 4):
+            pixel = y * width + x
+            if ids[pixel] in matching:
+                color = rgb[3 * pixel:3 * pixel + 3]
+                selected.append(color)
+                red, green, blue = color
+                red_count += red > 1.2 * green + 8. and red > 1.2 * blue + 8. and red > 24
+    _require(len(selected) == render["centerRegionLabelPixels"] and red_count == render["centerRegionRedLabelPixels"],
+             "SDK camera witness pixel counts differ from the saved images")
+    measured_rgb = [median(color[channel] for color in selected) for channel in range(3)]
+    reported_rgb = render.get("labelRegionMedianRgb")
+    _require(isinstance(reported_rgb, list) and all(type(value) in (float, int) for value in reported_rgb)
+             and reported_rgb == measured_rgb, "SDK camera witness median RGB differs from the saved images")
+
+
 def _write_rgb_png(path, rgb):
     height, width, _ = rgb.shape
 
@@ -503,13 +622,13 @@ def _render_witnesses(app, stage, verified, evidence, report):
                                 "kitSeconds": float(timeline.get_current_time()), "cameraPath": camera_path,
                                 "expectedRedWallClasses": sorted(expected_classes), "matchingSemanticIds": matching_ids,
                                 "centerRegionLabelPixels": count, "centerRegionRedLabelPixels": red_count,
-                                "minimumLabelPixels": 64, "minimumRedLabelPixels": 64,
+                                "minimumLabelPixels": MIN_WALL_PIXELS, "minimumRedLabelPixels": MIN_WALL_PIXELS,
                                 "redPixelPolicy": "R > 1.2*G + 8, R > 1.2*B + 8 and R > 24 (uint8 RGB)",
                                 "labelRegionMedianRgb": np.median(rgb[selected], axis=0).tolist() if count else None,
                                 "classLabelInheritance": "Authored red-wall class tokens must be present; inherited parent labels may coexist"}
                     latest = (rgba.copy(), ids.copy(), _json_value(info), measured)
                     report["renderWitness"] = measured
-                    if count >= 64 and red_count >= 64:
+                    if count >= MIN_WALL_PIXELS and red_count >= MIN_WALL_PIXELS:
                         passed = True
                         break
             if monotonic() >= deadline:

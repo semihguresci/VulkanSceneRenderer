@@ -93,6 +93,9 @@ artifacts at small resolutions in the default Performance mode. [Replicator came
 and any failure. For simulator runs, `sdk-process.log` captures Kit output and
 `sdk/` holds the runtime report and camera evidence. A successful result requires
 the worker to exit successfully and leave matching bundle fingerprints, pose and
-collision witnesses, and camera artifact hashes. The default SDK timeout is
-900 seconds. Use `--timeout` to allow a longer startup. A missing SDK returns
-exit code 77 with status `unavailable`.
+collision witnesses, and camera artifacts. The verifier checks the artifact
+hashes, compares the PNG pixels with the saved RGB channels, and recomputes
+the center-region red-wall counts and median color from the saved frames and
+semantic label map. The default SDK timeout is 900 seconds. Use `--timeout`
+to allow a longer startup. A missing SDK returns exit code 77 with status
+`unavailable`.
