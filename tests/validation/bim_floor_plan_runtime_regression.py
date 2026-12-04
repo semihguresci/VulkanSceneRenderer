@@ -80,6 +80,13 @@ SSR_GLASS_CASES = (
     (30, "forward-raster", "off"),
     (36, "forward-raster", "presentation"),
 )
+SSR_FLOOR_PLAN_MODES = {
+    "ssr-glass": "high",
+    "ssr-diagnostic": "confidence",
+    "linear-ssr-diagnostic": "confidence",
+    "linear-ssr-miss-reason": "miss-reason",
+}
+SSR_CONFIDENCE, SSR_MISS_REASON = 3, 8
 DEPTH_TRANSPARENCY_ZONES = (
     ("clear", -1.2, (), 0),
     ("behind", -.4, (-1.5, -1.2), 166),
@@ -265,7 +272,7 @@ def depth_transparency_cases(mode, dense):
 
 
 def sequence_plan(mode, comparison, *, dense=False, replacement=None):
-    if mode == "ssr-glass":
+    if mode in SSR_FLOOR_PLAN_MODES:
         events = []
         last_technique, last_style = SSR_GLASS_CASES[0][1], None
         for frame, technique, style in SSR_GLASS_CASES:
@@ -444,7 +451,7 @@ def check_floor_plan_recording(sample, route, *, multisample_oit=False):
 
 
 def check_floor_plan_telemetry(sample, style, *, storey=None, has_lines=True, recorded_route=None,
-                               multisample_oit=False):
+                               multisample_oit=False, require_legacy_fallback=True):
     state, metadata = sample["state"], sample["metadata"]
     bim = state["bim"]
     require(metadata["bim"] == bim, "Image sidecar and CLI BIM telemetry disagree")
@@ -498,7 +505,7 @@ def check_floor_plan_telemetry(sample, style, *, storey=None, has_lines=True, re
             recorded_route = "none"
         else:
             recorded_route = "presentation" if route == "presentation-overlay" or overview_overlay else "scene-color"
-    if recorded_route == "scene-color" and style["depthTest"] and view_mode in (0, 8):
+    if require_legacy_fallback and recorded_route == "scene-color" and style["depthTest"] and view_mode in (0, 8):
         active = {entry["name"] for entry in state["passes"] if entry["active"]}
         require(not {"OitClear", "OitResolve"} <= active,
                 f"Legacy floor-plan fallback unexpectedly has eligible transparent work: {sample['image']}")
@@ -519,7 +526,8 @@ def record(renderer, model, output, technique, mode, report, *, comparison, gene
     sequence.write_text(json.dumps(sequence_data, indent=2) + "\n", encoding="utf-8")
     extension = "exr" if mode.startswith("linear") else "png"
     screenshot = output / f"{name}.{extension}"
-    roof_fixture = (mode in ("overview-transparency", "lit-occlusion", "linear-occlusion", "ssr-glass")
+    roof_fixture = (mode in ("overview-transparency", "lit-occlusion", "linear-occlusion")
+                    or mode in SSR_FLOOR_PLAN_MODES
                     or mode in DEPTH_TRANSPARENCY_RUNS or mode in SHADOW_PLAN_MODES)
     display_mode = {"depth-view": "depth", "overview-transparency": "overview",
                     "overview-depth-transparency": "overview", "shadow-cascades": "shadow-cascades"}.get(mode, "lit")
@@ -544,8 +552,8 @@ def record(renderer, model, output, technique, mode, report, *, comparison, gene
                "--screenshot", str(screenshot)]
     if roof_fixture or gui_reload:
         command.extend(["--no-ddgi", "--no-ray-query", "--tone-map", "neutral"])
-    if mode == "ssr-glass":
-        command.extend(["--screen-reflections", "high", "--no-screen-reflections-history"])
+    if mode in SSR_FLOOR_PLAN_MODES:
+        command.extend(["--screen-reflections", SSR_FLOOR_PLAN_MODES[mode], "--no-screen-reflections-history"])
     log = screenshot.with_suffix(".log")
     row = {"technique": technique, "mode": mode, "command": command, "log": str(log), "captures": []}
     report["runs"].append(row)
@@ -813,8 +821,6 @@ def check_lit_occlusion(samples):
 
 
 def check_ssr_glass(samples, evidence):
-    import numpy as np
-
     fixed_camera(samples)
     required = {"ScreenReflections", "SceneRefractionSnapshot", "BimReflectionDisplayOverlays", "OitClear", "OitResolve"}
     contrast = {}
@@ -830,15 +836,26 @@ def check_ssr_glass(samples, evidence):
                 f"{label}: missing {required - passes}, reflections={reflection}, OIT={state['oit']}")
         check_floor_plan_telemetry(sample, ssr_glass_style(mode),
                                    recorded_route="oit" if mode == "depth" else None, multisample_oit=True)
-        red, green, blue = sample["pixels"].astype(np.int16).transpose(2, 0, 1)
-        contrast[technique, mode] = np.minimum(red, blue) - green
+        contrast[technique, mode] = magenta_contrast(sample["pixels"])
+    evidence["requiredActivePasses"] = sorted(required)
+    check_ssr_floor_plan_visibility(contrast, evidence)
+
+
+def magenta_contrast(pixels):
+    import numpy as np
+
+    red, green, blue = pixels.astype(np.int16).transpose(2, 0, 1)
+    return np.minimum(red, blue) - green
+
+
+def check_ssr_floor_plan_visibility(contrast, evidence):
+    import numpy as np
 
     # The perspective fixture puts all three walls near the screen center.
     # Use the empty spaces between them to isolate covered and exposed lines.
     split = (OVERVIEW_EXTENT[0] // 2 - 25, OVERVIEW_EXTENT[0] // 2 + 25)
     regions = ("behindGlass", "behindOpaqueRoof", "exposed")
     masks = {}
-    evidence["requiredActivePasses"] = sorted(required)
     evidence["visibleFloorPlanPixels"] = {}
     for technique in ("deferred-raster", "forward-raster"):
         off = contrast[technique, "off"]
@@ -849,7 +866,8 @@ def check_ssr_glass(samples, evidence):
             for mask in (depth, presentation))
         evidence["visibleFloorPlanPixels"][technique] = {"depth": depth_counts, "presentation": presentation_counts}
         require(min(presentation_counts.values()) >= 25 and depth_counts["exposed"] >= 25,
-                f"{technique}: expected visible plan in all presentation regions and in the exposed depth region")
+                f"{technique}: expected visible plan in all presentation regions and in the exposed depth region; "
+                f"depth={depth_counts}, presentation={presentation_counts}")
         for covered in regions[:2]:
             require(depth_counts[covered] <= max(5, .15 * presentation_counts[covered]),
                     f"{technique}: depth-tested plan is visible through {covered}")
@@ -860,6 +878,53 @@ def check_ssr_glass(samples, evidence):
         b = masks["forward-raster"][mode]
         agreement[mode] = float(np.count_nonzero(a & b) / np.count_nonzero(a | b))
         require(agreement[mode] >= .8, f"{mode}: Forward and Deferred floor-plan masks disagree: {agreement[mode]}")
+
+
+def check_ssr_diagnostic(samples, evidence, *, reflection_mode, linear):
+    import numpy as np
+
+    fixed_camera(samples)
+    images, contrast = {}, {}
+    submitted = evidence["submittedFloorPlanRoutes"] = {}
+    for sample, (frame, technique, style) in zip(samples, SSR_GLASS_CASES, strict=True):
+        state = sample["state"]
+        label = f"{technique}/{style}"
+        passes = {entry["name"] for entry in state["passes"] if entry["active"]}
+        reflection = state["screenReflections"]
+        require(sample["frame"] == frame and state["technique"] == technique
+                and sample["metadata"].get("displayMode", 0) == 0 and state["msaaSamples"] == 1
+                and not state["taa"]["enabled"], f"{label}: expected fixed 1× Lit raster")
+        require("ScreenReflections" in passes and "SceneRefractionSnapshot" not in passes
+                and reflection["active"] and reflection["mode"] == reflection_mode
+                and reflection["recordedSamples"] == 1 and not state["oit"]["overflowed"],
+                f"{label}: expected a single-sample reflection diagnostic: {reflection}")
+        route = state["bim"]["floorPlan"]["recordedRoute"]
+        submitted[label] = {"route": route, "afterReflections": "BimReflectionDisplayOverlays" in passes}
+        if style == "depth" and not linear:
+            require(route in ("scene-color", "oit"), f"{label}: the depth-tested plan did not record")
+            if route == "oit":
+                require({"OitClear", "OitResolve"} <= passes, f"{label}: plan recorded without OIT composition")
+        check_floor_plan_telemetry(sample, ssr_glass_style(style), recorded_route=route if style == "depth" else None,
+                                   require_legacy_fallback=False)
+        if linear:
+            images[technique, style] = sample["pixels"]
+        else:
+            contrast[technique, style] = magenta_contrast(sample["pixels"])
+
+    if not linear:
+        check_ssr_floor_plan_visibility(contrast, evidence)
+        return
+    raw_counts = evidence["nonzeroRawPixels"] = {}
+    for technique in ("deferred-raster", "forward-raster"):
+        off = images[technique, "off"]
+        raw_counts[technique] = int(np.count_nonzero(np.any(off != 0, axis=-1)))
+        if reflection_mode == SSR_MISS_REASON:  # Miss Reason stores the three reason bits directly in RGB.
+            require(raw_counts[technique] > 100 and np.all((off == 0) | (off == 1)),
+                    f"{technique}: invalid or empty raw reflection reason image")
+        for style in ("depth", "presentation"):
+            np.testing.assert_array_equal(off, images[technique, style],
+                                          err_msg=f"{technique}/{style}: display floor plan changed the raw diagnostic")
+    evidence["rawFramesExact"] = len(samples)
 
 
 def check_occlusion_linear(samples):
@@ -1193,6 +1258,8 @@ def main():
                          help="check depth-tested plan ordering across both raster engines at 4x MSAA")
     focused.add_argument("--ssr-glass-only", action="store_true",
                          help="check depth-tested floor plans with reflections and optical transmission at 4x MSAA")
+    focused.add_argument("--ssr-diagnostic-only", action="store_true",
+                         help="check floor plans in raster reflection diagnostics and their raw EXR exclusion")
     focused.add_argument("--shadow-cascades-only", action="store_true",
                          help="check source-elevation plan visibility in Shadow Cascades and Lit")
     focused.add_argument("--gui-reload-only", action="store_true",
@@ -1212,7 +1279,7 @@ def main():
     depth_only = (args.depth_transparency_only or args.dense_depth_transparency_only
                   or args.msaa_depth_transparency_only)
     if (args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only
-            or args.ssr_glass_only or depth_only) and expect_missing:
+            or args.ssr_glass_only or args.ssr_diagnostic_only or depth_only) and expect_missing:
         parser.error("Focused raster checks require working overlays")
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
         print("SKIP: set CONTAINER_RUN_GPU_BIM_FLOOR_PLAN=1 to run GPU captures")
@@ -1227,7 +1294,8 @@ def main():
         output.mkdir(parents=True)
     (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
     model = output / "floor-plan.bim"
-    if args.ssr_glass_only:
+    ssr_only = args.ssr_glass_only or args.ssr_diagnostic_only
+    if ssr_only:
         lit_occlusion_fixture(model)
         glass = output / "glass.gltf"
         transmission_glass_fixture(glass)
@@ -1238,7 +1306,7 @@ def main():
     else:
         (storey_fixture if args.storey_filter_only else fixture)(model)
     comparison = ("forward-raster" if args.storey_filter_only or args.shadow_cascades_only or args.gui_reload_only
-                  or args.ssr_glass_only or depth_only
+                  or ssr_only or depth_only
                   else args.comparison)
     report = {"fixture": str(model), "comparison": comparison,
               "expectedMissingPathOverlay": args.expect_missing_path_overlay,
@@ -1247,13 +1315,23 @@ def main():
     if not args.generate_only:
         report["executableSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
     try:
-        if depth_only or args.shadow_cascades_only or args.gui_reload_only or args.ssr_glass_only:
+        if depth_only or args.shadow_cascades_only or args.gui_reload_only or ssr_only:
             if args.ssr_glass_only:
                 samples = record(renderer, model, output, "deferred-raster", "ssr-glass", report,
                                  comparison=comparison, generate_only=args.generate_only, check_telemetry=False,
                                  msaa_samples=4, primary_model=glass)
                 if not args.generate_only:
                     check_ssr_glass(samples, report["checks"].setdefault("ssrGlass", {}))
+            elif args.ssr_diagnostic_only:
+                for mode, reflection_mode in (("linear-ssr-diagnostic", SSR_CONFIDENCE),
+                                              ("linear-ssr-miss-reason", SSR_MISS_REASON),
+                                              ("ssr-diagnostic", SSR_CONFIDENCE)):
+                    samples = record(renderer, model, output, "deferred-raster", mode, report,
+                                     comparison=comparison, generate_only=args.generate_only, check_telemetry=False,
+                                     primary_model=glass)
+                    if not args.generate_only:
+                        check_ssr_diagnostic(samples, report["checks"].setdefault(mode, {}),
+                                             reflection_mode=reflection_mode, linear=mode.startswith("linear"))
             elif args.gui_reload_only:
                 run_gui_reload(renderer, model, output, report, generate_only=args.generate_only)
             elif args.shadow_cascades_only:

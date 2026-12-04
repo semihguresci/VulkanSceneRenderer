@@ -42,12 +42,8 @@ namespace {
 [[nodiscard]] bool canSortRasterDisplayOverlays(const FrameRecordParams &p,
                                                 VkDescriptorSet oitSet) {
   const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
-  const bool reflectionDiagnostic =
-      p.runtime.activeTechnique == RenderTechniqueId::DeferredRaster &&
-      screenReflectionDebugView(p.debug.screenReflections) != 0u;
   return oitSet != VK_NULL_HANDLE && !p.screenshot.sceneLinear &&
-         (mode == ui::GBufferViewMode::Lit || mode == ui::GBufferViewMode::Overview) &&
-         !reflectionDiagnostic;
+         (mode == ui::GBufferViewMode::Lit || mode == ui::GBufferViewMode::Overview);
 }
 
 [[nodiscard]] bool bimMultisampleGatherReady(const FrameRecordParams &p, VkDescriptorSet oitSet) {
