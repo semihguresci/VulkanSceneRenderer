@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Verify Vulkan Video fallback at RTSP startup and in-band H.264 changes."""
+"""Verify RTSP startup, in-band H.264 changes, and decoded display aspect ratio."""
 
 import argparse
 from contextlib import ExitStack
 from fractions import Fraction
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -39,7 +40,8 @@ def color_delta(first, second):
 
 def independent_decode(args, movie, *, clock="1/1000", codec="h264"):
     result = json.loads(command([args.ffprobe, "-v", "error", "-select_streams", "v:0",
-                                 "-show_entries", "stream=codec_name,time_base:frame=pts,key_frame,pix_fmt,width,height,pict_type",
+                                 "-show_entries", "stream=codec_name,time_base:"
+                                 "frame=pts,key_frame,pix_fmt,width,height,pict_type,sample_aspect_ratio",
                                  "-of", "json", movie]))
     pixels = command([args.ffmpeg, "-nostdin", "-v", "error", "-hwaccel", "none", "-i", movie,
                       "-vf", "scale=2:2", "-fps_mode", "passthrough", "-an", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
@@ -109,7 +111,7 @@ def read_probe(path):
     return ([row for row in rows if row["kind"] == "packet"], [row for row in rows if row["kind"] == "frame"])
 
 
-def probe_crop_stream(args, source, label):
+def probe_stream(args, source, label, backends=("software", "vulkan")):
     with ExitStack() as stack:
         port = loopback_port()
         start_relay(stack, args, port)
@@ -117,13 +119,13 @@ def probe_crop_stream(args, source, label):
         publisher = start(stack, args.output, "publisher", [args.ffmpeg, "-nostdin", "-v", "warning", "-re", "-i", source,
                           "-map", "0:v:0", "-c:v", "copy", "-rtsp_transport", "tcp", "-f", "rtsp", url])
         wait_publishers(args, publisher)
-        probes = {mode: start_probe(stack, args, mode, url, mode) for mode in ("software", "vulkan")}
+        probes = {mode: start_probe(stack, args, mode, url, mode) for mode in backends}
         for name, probe in {"publisher": publisher, **probes}.items():
             require(probe.wait(timeout=15) == 0, f"{label} {name} exited with {probe.returncode}; see its log")
     return {mode: read_probe(args.output / f"{mode}.log") for mode in probes}
 
 
-def verify_crop_window(captured, anchors, offsets, idrs, label):
+def verify_packet_window(captured, anchors, offsets, idrs, label):
     witnesses, pictures = {}, {}
     end = offsets[-1] + (offsets[1] - offsets[0])
     for mode, (packets, frames) in captured.items():
@@ -146,7 +148,8 @@ def verify_crop_window(captured, anchors, offsets, idrs, label):
             require(frame.get("receiveIsPacket") is True and received is not None and received > 0
                     and frame.get("receivedNs") == received,
                     f"{mode} {label} frame at RTP PTS {frame['pts']} lost its packet receive timestamp")
-    require(witnesses["vulkan"] == witnesses["software"], f"{label} changed or repeated a recorder tap")
+    require(all(rows == witnesses["software"] for rows in witnesses.values()),
+            f"{label} changed or repeated a recorder tap")
     return pictures
 
 
@@ -172,7 +175,7 @@ def qualify_startup_crop(args, reordered):
             "The startup crop fixture must have exact RTP-clock ticks, one IDR per second, and matching frame reordering")
     write_json(args.output / "independent-source.json", independent)
 
-    captured = probe_crop_stream(args, cropped, "startup crop")
+    captured = probe_stream(args, cropped, "startup crop")
     software_packets, _ = captured["software"]
     vulkan_packets, vulkan_frames = captured["vulkan"]
     first_idr = next((row for row in vulkan_packets if row["idr"] and row["pts"] is not None), None)
@@ -185,8 +188,8 @@ def qualify_startup_crop(args, reordered):
             f"first output PTS was {vulkan_frames[0]['pts'] if vulkan_frames else None}")
 
     offsets = list(range(0, 2 * rate * step, step))
-    pictures = verify_crop_window(captured, {"software": software_idr["pts"], "vulkan": first_idr["pts"]},
-                                  offsets, [0, RTP_CLOCK], "startup crop")
+    pictures = verify_packet_window(captured, {"software": software_idr["pts"], "vulkan": first_idr["pts"]},
+                                    offsets, [0, RTP_CLOCK], "startup crop")
 
     first_output = pictures["vulkan"][0]
     hardware = first_output["hardware"]
@@ -216,6 +219,60 @@ def boundary_frame(frames, name, tolerance=4):
     candidates = [frame for frame in frames if color_delta(frame["rgb"], PALETTE["blue"]) <= tolerance]
     require(len(candidates) == 1, f"{name} observed {len(candidates)} blue boundary IDRs instead of one")
     return candidates[0]
+
+
+def make_aspect_ratio_fixture(args):
+    count = 4 * RATE
+    before, after = ("wide.mp4", "narrow.mp4")
+    for name, color, sar in ((before, "red", "4/3"), (after, "green", "3/4")):
+        vf = f"setsar={sar},format=yuv420p"
+        if name == after:
+            vf += ",drawbox=color=blue:t=fill:enable='eq(n,0)'"
+        command([args.ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                 f"color=c={color}:s={SIZE[0]}x{SIZE[1]}:r={RATE}", "-vf", vf,
+                 "-frames:v", str(count), "-an", "-c:v", "libx264", "-threads", "1",
+                 "-profile:v", "high", "-tune", "zerolatency", "-bf", "0", "-g", str(RATE),
+                 "-sc_threshold", "0", "-x264-params", "repeat-headers=1:open-gop=0", args.output / name])
+    concat = args.output / "join.ffconcat"
+    concat.write_text(f"ffconcat version 1.0\nfile {before}\nduration 4\nfile {after}\n", encoding="ascii")
+    source = args.output / "joined.mkv"
+    command([args.ffmpeg, "-nostdin", "-v", "error", "-f", "concat", "-i", concat,
+             "-map", "0:v:0", "-c:v", "copy", source])
+    reference = independent_decode(args, source)
+    require(len(reference["frames"]) == 2 * count, "The SAR fixture has an unexpected frame count")
+    for i, frame in enumerate(reference["frames"]):
+        require(frame["sample_aspect_ratio"] == ("4:3" if i < count else "3:4")
+                and (frame["width"], frame["height"]) == SIZE and frame["pix_fmt"] == "yuv420p"
+                and frame["pts"] == i * (1000 // RATE) and bool(frame["key_frame"]) == (i % RATE == 0),
+                f"The source SAR change also changed coded geometry, timing, or keyframes at frame {i}")
+    write_json(args.output / "independent-source.json", reference)
+    return source, reference["frames"][count - RATE:count + 3 * RATE]
+
+
+def qualify_aspect_ratio(args):
+    source, reference = make_aspect_ratio_fixture(args)
+    backends = ("software", "vulkan") if args.aspect_ratio == "vulkan" else ("software",)
+    captured = probe_stream(args, source, "SAR change", backends)
+    anchors = {backend: boundary_frame(frames, backend)["pts"] for backend, (_, frames) in captured.items()}
+    offsets = list(range(-RTP_CLOCK, 3 * RTP_CLOCK, RTP_CLOCK // RATE))
+    pictures = verify_packet_window(captured, anchors, offsets, [-RTP_CLOCK, 0, RTP_CLOCK, 2 * RTP_CLOCK],
+                                    "SAR change")
+    result = {}
+    for backend, frames in pictures.items():
+        for offset, frame, expected in zip(offsets, frames, reference, strict=True):
+            sar = Fraction(expected["sample_aspect_ratio"].replace(":", "/"))
+            dar = float(sar * Fraction(expected["width"], expected["height"]))
+            require(math.isclose(frame["displayAspectRatio"], dar, rel_tol=1e-12)
+                    and frame["timeBase"] == {"numerator": 1, "denominator": RTP_CLOCK}
+                    and (frame["width"], frame["height"]) == SIZE and frame["rgbaBytes"] == SIZE[0] * SIZE[1] * 4
+                    and color_delta(frame["rgb"], expected["rgb"]) <= 4,
+                    f"{backend} changed aspect, coded pixels or PTS at RTP offset {offset}: {frame}")
+            hardware = frame["hardware"]
+            require(hardware["backend"] == backend and (backend != "vulkan" or
+                    (hardware["device"] and hardware.get("vulkanDeviceUuid") and hardware["surfaceLimit"] == 32)),
+                    f"{backend} did not use the requested decoder at RTP offset {offset}: {hardware}")
+        result[backend] = {"framesCompared": len(frames), "first": frames[0], "changed": frames[RATE]}
+    return {"relativeRtpPts": offsets, "decoders": result}
 
 
 def make_midstream_crop(args, reordered):
@@ -259,7 +316,7 @@ def make_midstream_crop(args, reordered):
 
 def qualify_midstream_crop(args, reordered):
     source, independent = make_midstream_crop(args, reordered)
-    captured = probe_crop_stream(args, source, "midstream crop")
+    captured = probe_stream(args, source, "midstream crop")
     software_packets, software_frames = captured["software"]
     boundary = boundary_frame(software_frames, "Software midstream crop")
     software_idr = next((row for row in software_packets if row["idr"] and row["pts"] == boundary["pts"]), None)
@@ -268,8 +325,8 @@ def qualify_midstream_crop(args, reordered):
                        and row["payloadHash"] == software_idr["payloadHash"]), None)
     require(vulkan_idr is not None, "Vulkan did not tap the cropped blue IDR")
     offsets = list(range(-RTP_CLOCK, 3 * RTP_CLOCK, RTP_CLOCK // RATE))
-    pictures = verify_crop_window(captured, {"software": software_idr["pts"], "vulkan": vulkan_idr["pts"]}, offsets,
-                                  [-RTP_CLOCK, 0, RTP_CLOCK, 2 * RTP_CLOCK], "midstream crop")
+    pictures = verify_packet_window(captured, {"software": software_idr["pts"], "vulkan": vulkan_idr["pts"]},
+                                    offsets, [-RTP_CLOCK, 0, RTP_CLOCK, 2 * RTP_CLOCK], "midstream crop")
 
     before = pictures["vulkan"][RATE - 1]
     after = pictures["vulkan"][RATE]
@@ -530,6 +587,8 @@ def main():
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument("--device", type=int, default=0, help="Vulkan device ordinal")
     parser.add_argument("--include-in-order", action="store_true", help="Also verify a no-B-frame predecessor")
+    parser.add_argument("--aspect-ratio", choices=("software", "vulkan"),
+                        help="Run only the midstream aspect change with software or with both decoders")
     parser.add_argument("--renderer", type=Path, help="Also record and sample the stream with the production camera recorder")
     parser.add_argument("--record-encoding", choices=("h264Mp4", "ffv1Matroska"), default="h264Mp4",
                         help="Use Vulkan H.264 MP4 or software FFV1 in the archive")
@@ -541,6 +600,11 @@ def main():
     require(args.device >= 0, "The Vulkan device ordinal must be nonnegative")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
+    if args.aspect_ratio:
+        args.output = output
+        write_json(output / "results.json", qualify_aspect_ratio(args))
+        print(output / "results.json")
+        return
     args.output = output / "startup-crop"
     args.output.mkdir()
     result = {"startupCrop": qualify_startup_crop(args, True)}

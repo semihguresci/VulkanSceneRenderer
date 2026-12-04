@@ -6,6 +6,7 @@
 #include "Container/app/AppConfig.h"
 #include "Container/media/CameraArchivePlayback.h"
 #include "Container/media/LiveCameraFeeds.h"
+#include "Container/media/VideoDisplayGeometry.h"
 #include "Container/media/VideoHardwareTelemetry.h"
 #include "Container/renderer/platform/VulkanContextInitializer.h"
 #include "Container/utility/AllocationManager.h"
@@ -1042,13 +1043,12 @@ struct RendererFrontend::LiveCamerasState {
         settings.sessionTime = tile->follow;
         if (settings.sessionTime) settings.positionNs = tile->presentedSessionTime.value_or(group.cursor);
       }
-      auto width = static_cast<double>(tile->view.width);
-      auto height = static_cast<double>(tile->view.height);
-      if (width <= 0 || height <= 0) { width = 16; height = 9; }
-      const auto angle = std::remainder(tile->view.rotationDegrees, 360.0) * std::acos(-1.0) / 180.0;
-      const auto sin = std::abs(std::sin(angle)), cos = std::abs(std::cos(angle));
-      const auto screenWidth = width * cos + height * sin;
-      const auto screenHeight = height * cos + width * sin;
+      const auto& view = tile->view;
+      const bool hasSize = view.width && view.height;
+      const auto geometry = video::videoDisplayGeometry(hasSize ? view.width : 16, hasSize ? view.height : 9,
+          hasSize ? view.displayAspectRatio : 0.0, view.rotationDegrees);
+      const auto screenWidth = geometry.boundsWidth();
+      const auto screenHeight = geometry.boundsHeight();
       const auto scale = 1.6 / std::max(screenWidth, screenHeight);
       renderer.placeReviewCameraPanel(tile->media->id, settings, {screenWidth * scale, screenHeight * scale});
       return;
@@ -1173,6 +1173,7 @@ struct RendererFrontend::LiveCamerasState {
         surface.width = frame->previewWidth;
         surface.height = frame->previewHeight;
         surface.serial = frame->serial;
+        view.displayAspectRatio = frame->displayAspectRatio;
       }
     } else if (tile.file) {
       const auto snapshot = tile.file->snapshot();
@@ -1261,6 +1262,7 @@ struct RendererFrontend::LiveCamerasState {
       surface.width = surface.recorded->width;
       surface.height = surface.recorded->height;
       view.rotationDegrees = surface.recorded->rotationDegrees;
+      view.displayAspectRatio = surface.recorded->displayAspectRatio;
     }
     if (surface.live) tile.decodeHardware = surface.live->decodeHardware;
     const auto addDecodeDetails = [&](std::string_view label, const video::VideoHardwareInfo& hardware) {
@@ -1338,6 +1340,7 @@ struct RendererFrontend::LiveCamerasState {
           {"gpuBytes", allocations[tile->id]}, {"retainedRgbaBytes", tile->retainedBytes},
           {"centerRgb", tile->drawn ? optionalJson(tile->presentedCenter) : Json(nullptr)},
           {"width", tile->view.width}, {"height", tile->view.height}, {"rotationDegrees", tile->view.rotationDegrees},
+          {"displayAspectRatio", tile->view.displayAspectRatio},
           {"assetId", tile->media ? Json(tile->media->id) : Json(nullptr)}, {"positionNs", tile->positionNs},
           {"evidenceOnly", tile->evidenceOnly},
           {"evidenceTimeNs", tile->evidenceLink ? Json(tile->evidenceLink->timeNs) : Json(nullptr)},

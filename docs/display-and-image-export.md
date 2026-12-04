@@ -226,6 +226,8 @@ Open **View → Video review**, browse to a local MP4 or Matroska file, and
 choose **Open video**. The first frame opens paused. Use **Play**, **Pause**,
 or **Next frame** in the dock. **Stream details** shows the codec, coded
 dimensions, pixel format, rotation, color matrix and range.
+The preview applies the video's sample aspect ratio and display rotation
+when it fits the image to the dock.
 
 Enter a signed presentation timestamp in the stream's native time base and
 choose **Seek**. The decoder seeks to a preceding random-access point and

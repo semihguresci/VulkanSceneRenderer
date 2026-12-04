@@ -3,6 +3,7 @@
 #include <stdexcept>
 
 #if defined(CONTAINER_HAS_FFMPEG) && CONTAINER_HAS_FFMPEG
+#include "VideoAspectRatioFfmpeg.h"
 #include "VideoHardwareDecodeFfmpeg.h"
 
 #include <algorithm>
@@ -472,6 +473,9 @@ struct VideoDecoder::Impl {
         .colorRange = valueName(av_color_range_name(colorRange)),
         .rgba = {},
         .hardware = hardware.info(),
+        // Follow FFmpeg's precedence for container-authored display geometry.
+        .displayAspectRatio = detail::decodedDisplayAspectRatio(
+            frame, {stream->sample_aspect_ratio, frame.sample_aspect_ratio, stream->codecpar->sample_aspect_ratio}),
     };
     const int packedStride = frame.width * 4;
     const int stride = (packedStride + 31) & ~31;

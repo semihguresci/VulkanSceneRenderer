@@ -43,6 +43,8 @@ struct LiveCameraFrame {
   bool receiveIsPacket{};
   std::string opticalFrame, calibrationId;
   std::optional<VideoHardwareInfo> decodeHardware;
+  // Display width / height of the source image, independent of preview size. Zero means unknown.
+  double displayAspectRatio{};
 };
 
 struct CameraFeedSnapshot {
