@@ -119,7 +119,8 @@ class LiveObservations(_RecordedObservations):
 
     def check_stamp(self, topic, stamp):
         tick = native_tick(stamp, self.rate)
-        require(stamp > self.latest_stamps.get(topic, 0), f"{topic} did not advance: {stamp}")
+        previous = self.latest_stamps.get(topic, 0)
+        require(stamp > previous, f"{topic} did not advance from {previous} to {stamp}")
         self.latest_stamps[topic] = stamp
         return tick
 
@@ -388,7 +389,7 @@ def live_contract(args, scenario, camera):
         types[lidar_topic] = message_type
         expected[lidar_topic] = ("publisher", f"sensor_msgs/msg/{message_type.__name__}", best_effort, volatile, 5)
 
-    domain = args.domain if args.domain is not None else SystemRandom().randrange(50, 101)
+    domain = args.domain
     os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
     os.environ.pop("ROS_LOCALHOST_ONLY", None)
     os.environ.pop("ROS_STATIC_PEERS", None)
@@ -431,7 +432,7 @@ def live_contract(args, scenario, camera):
     first_command = commands.index(applied)
     stopped = {"linearMetersPerSecond": 0.0, "angularRadiansPerSecond": 0.0}
     require(stopped in commands[first_command + 1:], "The native simulator did not commit a watchdog stop")
-    result.update(obs.summary(camera), nativeCommandsApplied=commands.count(applied), domainId=domain)
+    result.update(obs.summary(camera), nativeCommandsApplied=commands.count(applied))
     if lidar_topic:
         result["scan" if args.scan else "cloud"] = lidar_evidence(obs, dict(args.expect_range), lidar_topic)
     return result
@@ -465,7 +466,9 @@ def main():
         parser.error("--expect-range requires --scan or --cloud")
     if not 0 < args.timeout <= 120 or args.domain is not None and not 0 <= args.domain <= 101:
         parser.error("Provide a finite 0–120 second timeout and, if set, a ROS domain between 0 and 101")
-    document = {"schema": "container.bim-ros2-live-contract", "version": 1}
+    if args.domain is None:
+        args.domain = SystemRandom().randrange(50, 101)
+    document = {"schema": "container.bim-ros2-live-contract", "version": 1, "domainId": args.domain}
     try:
         for name in ("sim_executable", "scene", "scenario", "camera", "map_manifest"):
             if path := getattr(args, name):

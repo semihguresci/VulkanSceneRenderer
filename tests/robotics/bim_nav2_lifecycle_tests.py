@@ -3,10 +3,15 @@
 
 from collections import deque
 from concurrent.futures import Future
+import os
+from pathlib import Path
+import signal
 import sys
+import tempfile
+import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import bim_nav2_planner as planner
 
@@ -190,6 +195,123 @@ class Nav2LifecycleTests(unittest.TestCase):
         self.assertTrue(any(phase == ACTIVATE for phase, _, _ in node.state_calls))
         self.assertTrue(all(now < deadline for _, _, now in node.state_calls))
         self.assertAlmostEqual(node.executor.now, deadline)
+
+
+class ChildShutdownPolicyTests(unittest.TestCase):
+    def test_ros_launch_gets_interrupt(self):
+        process = Mock(pid=1234)
+        process.poll.return_value = None
+        with patch.object(planner, "_wait_child_group", return_value=True) as wait_group:
+            planner._stop_posix_child(process, ["/opt/ros/jazzy/bin/ros2", "launch"])
+        process.send_signal.assert_called_once_with(signal.SIGINT)
+        wait_group.assert_called_once_with(process, 3)
+
+    def test_exited_leader_still_requires_group_cleanup(self):
+        process = Mock(pid=1234)
+        process.poll.return_value = 0
+        with patch.object(planner, "signal", SimpleNamespace(SIGTERM=15, SIGKILL=9)), \
+                patch.object(planner, "_signal_child_group", return_value=True) as group_signal, \
+                patch.object(planner, "_wait_child_group", return_value=False):
+            planner._stop_posix_child(process, ["ros2", "launch"])
+        process.send_signal.assert_not_called()
+        self.assertEqual(group_signal.call_args_list, [call(process, 15), call(process, 9)])
+        process.wait.assert_called_once_with(timeout=3)
+
+
+_LAUNCH_FIXTURE = """
+import fcntl
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+action, mode, directory = sys.argv[1:]
+root = Path(directory)
+if action == "leaf":
+    if mode == "orphan":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with (root / "leaf.lock").open("xb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        (root / "leaf.pid").write_text(str(os.getpid()))
+        while True:
+            signal.pause()
+
+leaf = subprocess.Popen([sys.executable, __file__, "leaf", mode, directory])
+deadline = time.monotonic() + 5.0
+while not (root / "leaf.pid").exists():
+    if time.monotonic() >= deadline:
+        leaf.kill()
+        leaf.wait()
+        raise SystemExit("fixture leaf did not start")
+    time.sleep(.01)
+if mode == "orphan":
+    raise SystemExit(0)
+
+def shutdown(signum, frame):
+    leaf.terminate()
+    leaf.wait(timeout=3)
+    (root / "interrupt").write_text(str(signum))
+    raise SystemExit(0)
+
+signal.signal(signal.SIGINT, shutdown)
+(root / "launch-ready").touch()
+while True:
+    signal.pause()
+"""
+
+
+@unittest.skipUnless(os.name == "posix", "requires POSIX sessions and process groups")
+class PosixLaunchTreeTests(unittest.TestCase):
+    def wait_for(self, condition, description, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() >= deadline:
+                self.fail(description)
+            time.sleep(.01)
+
+    def leaf_stopped(self, root):
+        import fcntl
+
+        with (root / "leaf.lock").open("rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    def check_launch(self, mode):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            launcher = root / "ros2"
+            launcher.write_text("#!/usr/bin/env python3\n" + _LAUNCH_FIXTURE, encoding="utf-8")
+            launcher.chmod(0o700)
+            try:
+                with planner.child_process([str(launcher), "launch", mode, directory], root / "launch.log", os.environ) as process:
+                    if mode == "orphan":
+                        self.assertEqual(process.wait(timeout=5), 0)
+                    else:
+                        self.wait_for((root / "launch-ready").is_file, "fixture launcher did not start")
+                    self.assertFalse(self.leaf_stopped(root), "fixture leaf did not acquire its lock")
+                if mode == "managed":
+                    self.assertEqual((root / "interrupt").read_text(), str(signal.SIGINT))
+                self.wait_for(lambda: self.leaf_stopped(root), "a descendant survived launch cleanup")
+            finally:
+                marker = root / "leaf.pid"
+                if marker.is_file() and not self.leaf_stopped(root):
+                    # Clean up only the test's leaf if the lifecycle helper fails.
+                    try:
+                        os.kill(int(marker.read_text()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    self.wait_for(lambda: self.leaf_stopped(root), "fixture leaf could not be cleaned up")
+
+    def test_ros_launch_shuts_down_its_leaf_via_sigint(self):
+        self.check_launch("managed")
+
+    def test_resistant_leaf_is_reclaimed_after_leader_exits(self):
+        self.check_launch("orphan")
 
 
 if __name__ == "__main__":

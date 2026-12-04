@@ -471,12 +471,13 @@ jobs:
           fixtures = Path("tests/fixtures/robotics")
           planar = [4.0, 3 * math.sqrt(2), 3.0] + [math.inf] * 5
           layered = [2.5] * 8 + planar + [distance / math.cos(math.pi / 12) for distance in planar]
+          # Reuse the isolated domain so the second contract tests cleanup of the first launch.
           for flag, case, ranges in (("--scan", "planar", planar), ("--cloud", "layered", layered)):
               command = [sys.executable, "-B", "tests/robotics/bim_ros2_contract.py", "--sim-executable", simulator,
                          "--scene", str(fixtures / "lidar-corner.ifc"), "--namespace", "ros-contract-corner",
                          "--scenario", str(fixtures / f"lidar-corner-ros2-{case}.json"),
                          "--camera", str(fixtures / "doorway-ros2-camera.json"),
-                         "--output", f"out/ros2-contract/{case}", flag]
+                         "--output", f"out/ros2-contract/{case}", "--domain", "63", flag]
               for beam, metres in enumerate(ranges):
                   command.extend(("--expect-range", f"{beam}={metres}"))
               subprocess.run(command, check=True, timeout=60)
