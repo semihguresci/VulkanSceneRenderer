@@ -199,7 +199,7 @@ using fixed cameras and paired viewport and scene-linear captures.
 | BIM elevation contours in Hidden line or Technical style | Drawn | Drawn in **Lit** | Drawn |
 | Triangle-mesh selection outlines | Drawn | Drawn for selected BIM and primary glTF geometry in **Lit** | Drawn |
 | Triangle-mesh hover outlines | Drawn | Drawn for unselected BIM and primary glTF geometry in **Lit** | Drawn |
-| Native BIM points, line curves, and filled metric strokes | Drawn, including hover and selection | Drawn in **Lit** | Drawn, including hover and selection |
+| Native BIM points, line curves, and filled metric strokes | Drawn, including hover and selection | Drawn in **Lit**, including selection and supported hover highlights | Drawn, including hover and selection |
 | Styled point and curve placeholder overlays | Drawn when enabled | Missing | Drawn when enabled |
 
 Vulkan ray tracing and inline ray-query path tracing apply scene clipping to
@@ -222,8 +222,7 @@ Interactive hard-clash detection is tracked in
 Both reference engines show the selection outline for BIM and primary glTF
 triangle meshes in the **Lit** viewport, Viewport PNG, and Window PNG. The
 outline follows scene clipping planes and remains visible through foreground
-geometry so you can locate an occluded selection. Selection highlights for
-points and curves are unavailable in these engines.
+geometry so you can locate an occluded selection.
 The **Standard error** view and raw scene-linear EXR omit selection outlines.
 Selecting or deselecting a mesh preserves accumulated samples when the camera
 and scene geometry stay fixed.
@@ -247,12 +246,15 @@ Authored point opacity modulates the layer's display opacity. Curves retain
 their authored colors and opacity, and filled strokes retain their model-space
 widths.
 
-The overlay uses resolved reverse-Z depth from opaque and alpha-masked
-geometry and remains visible through blended transparent surfaces.
-This reference path displays the base primitives. Native picking, hover, and
-selection use their existing routes. **Standard error** and raw scene-linear
-EXR omit the overlay. Changing only the native layers' visibility preserves
-the raw pixels and accumulated samples.
+Both reference engines show orange highlights for selected native points,
+line curves, and filled strokes in the **Lit** viewport and PNG captures.
+Select a point cloud or line curve in **BIM Elements**. Hovering over a
+visible authored IFC metric stroke shows a cyan highlight. The base geometry
+and highlights use resolved reverse-Z depth from opaque and alpha-masked
+geometry and remain visible through blended transparent surfaces.
+**Standard error** and raw scene-linear EXR omit these overlays. At a fixed
+camera and traced scene, changing native layer visibility, selection, or
+hover preserves raw pixels and accumulated samples.
 
 Both reference engines show **Hidden line** and **Technical** elevation
 contours in the **Lit** viewport, Viewport PNG, and Window PNG. **Hidden line**

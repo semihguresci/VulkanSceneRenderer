@@ -206,10 +206,10 @@ void recordReferenceBimSectionOverlays(VkCommandBuffer cmd, const FrameRecordPar
 void recordReferenceBimMarkers(VkCommandBuffer cmd, const FrameRecordParams &p,
                                VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
                                bool resolvedDepthAvailable);
-[[nodiscard]] bool referenceMeshHoverNeedsDepth(const FrameRecordParams &p);
-void recordReferenceMeshHover(VkCommandBuffer cmd, const FrameRecordParams &p,
-                              VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
-                              bool resolvedDepthAvailable);
+[[nodiscard]] bool referenceEditorHighlightsNeedDepth(const FrameRecordParams &p);
+void recordReferenceEditorHighlights(VkCommandBuffer cmd, const FrameRecordParams &p,
+                                     VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
+                                     bool resolvedDepthAvailable);
 
 void recordBimXrayClashOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,
                                VkExtent2D extent, const DebugOverlayRenderer *debugOverlay);
