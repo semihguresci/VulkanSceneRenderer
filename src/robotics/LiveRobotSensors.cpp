@@ -20,6 +20,7 @@ namespace {
 using Json = nlohmann::json;
 constexpr std::size_t maxHeaderBytes = 256 * 1024;
 constexpr std::uint32_t maxImageAxis = 256;
+constexpr std::size_t maxSnapshotBytes = maxHeaderBytes + 1 + std::size_t(maxImageAxis) * maxImageAxis * 7;
 constexpr std::size_t maxLidarBearings = 4096;
 constexpr std::size_t maxSceneLayers = 256;
 constexpr double maxPositionMeters = 100'000'000.0;
@@ -180,32 +181,46 @@ float decodeDepth(const std::uint8_t* bytes) {
 
 } // namespace
 
-LiveRobotSensorFrame readLiveRobotSensorFrame(const std::filesystem::path& path) {
-  std::ifstream input(path, std::ios::binary);
-  if (!input) throw std::runtime_error("Live robot sensors snapshot could not be opened");
+std::optional<LiveRobotSensorSnapshotVersion> liveRobotSensorSnapshotVersion(const std::filesystem::path& path,
+                                                                            std::error_code& error) {
+  const auto modified = std::filesystem::last_write_time(path, error);
+  if (error) return std::nullopt;
+  const auto bytes = std::filesystem::file_size(path, error);
+  if (error) return std::nullopt;
+  return LiveRobotSensorSnapshotVersion{modified, bytes};
+}
 
-  std::vector<char> line(maxHeaderBytes + 1);
-  input.getline(line.data(), static_cast<std::streamsize>(line.size()));
-  if (input.bad()) throw std::runtime_error("Live robot sensors header could not be read");
-  if (!input || input.eof())
+LiveRobotSensorFrame readLiveRobotSensorFrame(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary | std::ios::ate);
+  if (!input) throw LiveRobotSensorReadError("Live robot sensors snapshot could not be opened");
+  const auto length = input.tellg();
+  if (length < 0) throw LiveRobotSensorReadError("Live robot sensors snapshot size could not be read");
+  if (length > static_cast<std::streamoff>(maxSnapshotBytes))
+    invalid("snapshot", "exceeds the maximum supported size");
+  std::string bytes(static_cast<std::size_t>(length), '\0');
+  input.seekg(0);
+  if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size())) ||
+      input.peek() != std::char_traits<char>::eof() || input.bad())
+    throw LiveRobotSensorReadError("Live robot sensors snapshot could not be read completely");
+
+  const auto separator = bytes.find('\n');
+  if (separator > maxHeaderBytes)
     invalid("header", "is missing its line terminator or exceeds 256 KiB");
-  const auto end = line.begin() + input.gcount() - 1;
-  if (std::find(line.begin(), end, '\0') != end) invalid("header", "contains a NUL byte");
-  const auto header = Json::parse(line.begin(), end, nullptr, false);
+  const auto line = std::string_view(bytes).substr(0, separator);
+  if (line.find('\0') != std::string_view::npos) invalid("header", "contains a NUL byte");
+  const auto header = Json::parse(line, nullptr, false);
   if (!header.is_object()) invalid("header", "must be a JSON object");
   auto result = readHeader(header);
 
   const auto pixels = std::size_t(result.width) * result.height;
   const auto rgbBytes = pixels * 3;
-  std::vector<std::uint8_t> payload(rgbBytes + pixels * 4);
-  input.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
-  if (input.bad()) throw std::runtime_error("Live robot sensors image payload could not be read");
-  if (!input)
+  const auto payloadOffset = separator + 1;
+  const auto payloadBytes = bytes.size() - payloadOffset;
+  if (payloadBytes < rgbBytes + pixels * 4)
     invalid("image payload", "is incomplete");
-  const bool hasExtraPayload = input.peek() != std::char_traits<char>::eof();
-  if (input.bad()) throw std::runtime_error("Live robot sensors image payload could not be read");
-  if (hasExtraPayload)
+  if (payloadBytes > rgbBytes + pixels * 4)
     invalid("image payload", "does not match the declared dimensions");
+  const auto* payload = reinterpret_cast<const std::uint8_t*>(bytes.data() + payloadOffset);
 
   result.rgbRgba.resize(pixels * 4);
   result.depthMeters.resize(pixels);
@@ -213,9 +228,9 @@ LiveRobotSensorFrame readLiveRobotSensorFrame(const std::filesystem::path& path)
   const auto far = static_cast<float>(result.farMeters);
   for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
     auto* rgba = result.rgbRgba.data() + pixel * 4;
-    std::copy_n(payload.data() + pixel * 3, 3, rgba);
+    std::copy_n(payload + pixel * 3, 3, rgba);
     rgba[3] = 255;
-    const float depth = decodeDepth(payload.data() + rgbBytes + pixel * 4);
+    const float depth = decodeDepth(payload + rgbBytes + pixel * 4);
     if (!std::isnan(depth) && (!std::isfinite(depth) || depth < near || depth > far))
       invalid("depth", "contains a value outside the camera clipping range");
     result.depthMeters[pixel] = std::isnan(depth) ? noReturn : depth;

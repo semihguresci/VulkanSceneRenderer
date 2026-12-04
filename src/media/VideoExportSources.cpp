@@ -2,6 +2,7 @@
 
 #include "Container/media/RecordedVideoSource.h"
 #include "Container/robotics/LiveRobotSensors.h"
+#include "Container/utility/Logger.h"
 #include "Container/utility/Platform.h"
 
 #include <nlohmann/json.hpp>
@@ -164,6 +165,8 @@ class LiveSource final : public VideoFrameSource {
   }
 
  private:
+  using SnapshotVersion = robotics::LiveRobotSensorSnapshotVersion;
+
   void receive(std::stop_token stop) {
     try {
       receiveFrames(stop);
@@ -174,19 +177,52 @@ class LiveSource final : public VideoFrameSource {
     changed_.notify_all();
   }
 
+  std::optional<SnapshotVersion> snapshotVersion() const {
+    std::error_code error;
+    auto version = robotics::liveRobotSensorSnapshotVersion(input_, error);
+    if (error && error != std::errc::no_such_file_or_directory)
+      throw std::runtime_error("Could not watch the live RGB input: " + error.message());
+    return version;
+  }
+
+  std::optional<robotics::LiveRobotSensorFrame> readSnapshot(SnapshotVersion observed, bool& waitingForRead) const {
+    std::error_code error;
+    if (!fs::is_regular_file(input_, error)) {
+      if (error == std::errc::no_such_file_or_directory) return std::nullopt;
+      throw std::runtime_error("Live RGB input must be a local snapshot file.");
+    }
+    std::optional<robotics::LiveRobotSensorFrame> frame;
+    try {
+      frame = robotics::readLiveRobotSensorFrame(input_);
+    } catch (const robotics::LiveRobotSensorReadError& issue) {
+      if (!waitingForRead) {
+        const auto logger = log::ContainerLogger::instance().renderer();
+        logger->warn("Live RGB snapshot temporarily unavailable. Retrying. {}", issue.what());
+        logger->flush();
+        waitingForRead = true;
+      }
+      return std::nullopt;
+    } catch (const std::exception&) {
+      // Reject malformed content only when the file stayed unchanged during the read.
+      if (snapshotVersion() != observed) return std::nullopt;
+      throw;
+    }
+    if (snapshotVersion() != observed) return std::nullopt;
+    waitingForRead = false;
+    return frame;
+  }
+
   void receiveFrames(std::stop_token stop) {
-    std::optional<fs::file_time_type> lastWrite;
+    std::optional<SnapshotVersion> lastRead;
     std::optional<std::uint64_t> lastSequence;
     std::uint64_t received{};
+    bool waitingForRead = false;
     while (!stop.stop_requested() && !(stopRequested_ && stopRequested_())) {
-      std::error_code error;
-      const auto modified = fs::last_write_time(input_, error);
-      if (error && error != std::errc::no_such_file_or_directory)
-        throw std::runtime_error("Could not watch the live RGB input: " + error.message());
-      if (!error && lastWrite != modified) {
-        if (!fs::is_regular_file(input_)) throw std::runtime_error("Live RGB input must be a local snapshot file.");
-        auto frame = robotics::readLiveRobotSensorFrame(input_);
-        lastWrite = modified;
+      const auto version = snapshotVersion();
+      auto snapshot = version && version != lastRead ? readSnapshot(*version, waitingForRead) : std::nullopt;
+      if (snapshot) {
+        auto& frame = *snapshot;
+        lastRead = version;
         const std::lock_guard lock(mutex_);
         if (stop.stop_requested() || (stopRequested_ && stopRequested_())) break;
         if (!lastSequence) {

@@ -10,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace container::robotics {
@@ -47,6 +48,20 @@ class LiveRobotSensorFormatError : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
 };
+
+class LiveRobotSensorReadError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+struct LiveRobotSensorSnapshotVersion {
+  std::filesystem::file_time_type modified;
+  std::uintmax_t bytes{};
+  bool operator==(const LiveRobotSensorSnapshotVersion&) const = default;
+};
+
+[[nodiscard]] std::optional<LiveRobotSensorSnapshotVersion> liveRobotSensorSnapshotVersion(
+    const std::filesystem::path& path, std::error_code& error);
 
 // Reads one complete atomic snapshot. Misses are quiet NaNs in depth and LiDAR.
 [[nodiscard]] LiveRobotSensorFrame readLiveRobotSensorFrame(const std::filesystem::path& path);
