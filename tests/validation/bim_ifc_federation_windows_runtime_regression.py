@@ -2656,7 +2656,7 @@ def exercise_site_map(probe, work, expected_revision):
         check_map_location(revealed, control, planning_key, '42')
         point(revealed['projectMetres'], project)
         after = editor.command('site-map-camera')
-        assert after['authoredCamera'] == -1, after
+        assert after['authoredCamera'] == -1 and not after['status'], after
         x, y, depth = project_marker(after)
         assert math.isclose(depth, before_marker[2], rel_tol=0., abs_tol=1e-5), (depth, before_marker)
         for old, new in zip(before['camera']['unjitteredViewProjColumns'][:3],

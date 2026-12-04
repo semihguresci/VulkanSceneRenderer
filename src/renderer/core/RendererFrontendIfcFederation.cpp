@@ -1769,6 +1769,7 @@ void RendererFrontend::revealSiteMapPoint(glm::dvec3 world) {
     (void)camera->panPointToNdc(glm::vec3(world), target, aspect);
   }
   refreshCameraData();
+  subs_.guiManager->setStatusMessage({});
 }
 
 struct RendererFrontend::IfcFederationSession {
