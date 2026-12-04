@@ -273,15 +273,6 @@ HardwareVideoProfileCheck checkHardwareVideoProfile(const HardwareDevice& device
   const auto* vulkan = static_cast<const AVVulkanDeviceContext*>(context->hwctx);
   if (!vulkan || !vulkan->get_proc_addr || vulkan->phys_dev == VK_NULL_HANDLE)
     return {"The FFmpeg Vulkan device did not expose a capability query."};
-  const auto* format = av_pix_fmt_desc_get(profile.pixelFormat);
-  const auto h264 = h264Profile(profile.profile);
-  if (profile.codec != AV_CODEC_ID_H264 || !h264 || profile.interlaced || !format ||
-      format->nb_components != 3 || (format->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_HWACCEL)) ||
-      format->log2_chroma_w != 1 || format->log2_chroma_h != 1 ||
-      format->comp[0].depth != 8 || format->comp[1].depth != 8 || format->comp[2].depth != 8) {
-    return {"The Vulkan media path supports progressive 8-bit 4:2:0 H.264 Baseline, Main and High profiles."};
-  }
-
   const bool encode = direction == VideoHardwareDirection::Encode;
   if (auto problem = videoExtensionProblem(*vulkan, encode); !problem.reason.empty())
     return problem;
@@ -297,6 +288,18 @@ HardwareVideoProfileCheck checkHardwareVideoProfile(const HardwareDevice& device
       vulkan->get_proc_addr(vulkan->inst, "vkGetPhysicalDeviceVideoFormatPropertiesKHR"));
   if (!capabilities || !formats) return {"The selected Vulkan device does not expose video profile queries."};
 
+  const auto* format = av_pix_fmt_desc_get(profile.pixelFormat);
+  const auto h264 = h264Profile(profile.profile);
+  if (profile.codec != AV_CODEC_ID_H264 || !h264 || profile.interlaced || !format ||
+      format->nb_components != 3 || (format->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_HWACCEL)) ||
+      format->log2_chroma_w != 1 || format->log2_chroma_h != 1 ||
+      format->comp[0].depth != 8 || format->comp[1].depth != 8 || format->comp[2].depth != 8) {
+    const bool knownProfile = profile.codec == AV_CODEC_ID_H264 && profile.profile >= 0 && format &&
+        !(format->flags & AV_PIX_FMT_FLAG_HWACCEL) && profile.width && profile.height;
+    return {.reason = "The Vulkan media path supports progressive 8-bit 4:2:0 H.264 Baseline, Main and High profiles.",
+            .profileSpecific = knownProfile};
+  }
+
   const VkVideoEncodeH264ProfileInfoKHR encodeProfile{VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR,
       nullptr, *h264};
   const VkVideoDecodeH264ProfileInfoKHR decodeProfile{VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR,
@@ -311,16 +314,18 @@ HardwareVideoProfileCheck checkHardwareVideoProfile(const HardwareDevice& device
   VkVideoEncodeCapabilitiesKHR encodeCaps{VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR, &encodeH264};
   VkVideoCapabilitiesKHR caps{VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR,
       encode ? static_cast<void*>(&encodeCaps) : static_cast<void*>(&decodeCaps)};
-  if (const auto result = capabilities(vulkan->phys_dev, &query, &caps); result != VK_SUCCESS)
+  if (const auto result = capabilities(vulkan->phys_dev, &query, &caps); result != VK_SUCCESS) {
+    const bool rejected = unsupportedVideoProfile(result);
     return {std::format("The Vulkan device rejected the H.264 profile (VkResult {}).", static_cast<int>(result)),
-        unsupportedVideoProfile(result)};
+        rejected, rejected};
+  }
   if (profile.width < caps.minCodedExtent.width || profile.width > caps.maxCodedExtent.width ||
       profile.height < caps.minCodedExtent.height || profile.height > caps.maxCodedExtent.height) {
-    const bool validRange = caps.minCodedExtent.width && caps.minCodedExtent.height &&
+    const bool rejected = profile.width && profile.height && caps.minCodedExtent.width && caps.minCodedExtent.height &&
         caps.minCodedExtent.width <= caps.maxCodedExtent.width && caps.minCodedExtent.height <= caps.maxCodedExtent.height;
     return {std::format("Vulkan video extent {} × {} is outside the profile range {} × {} to {} × {}.",
         profile.width, profile.height, caps.minCodedExtent.width, caps.minCodedExtent.height,
-        caps.maxCodedExtent.width, caps.maxCodedExtent.height), validRange && profile.width && profile.height};
+        caps.maxCodedExtent.width, caps.maxCodedExtent.height), rejected, rejected};
   }
 
   const VkVideoProfileListInfoKHR profiles{VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR, nullptr, 1, &query};
@@ -329,19 +334,24 @@ HardwareVideoProfileCheck checkHardwareVideoProfile(const HardwareDevice& device
                                              (VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_SRC_BIT))};
   uint32_t count{};
   const auto formatCount = formats(vulkan->phys_dev, &formatQuery, &count, nullptr);
-  if (formatCount != VK_SUCCESS || !count || count > 1024)
-    return {"No Vulkan video picture format supports the required host transfer.",
-        (formatCount == VK_SUCCESS && count == 0) || formatCount == VK_ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR ||
-        unsupportedVideoProfile(formatCount)};
+  if (formatCount != VK_SUCCESS || !count || count > 1024) {
+    const bool rejected = (formatCount == VK_SUCCESS && count == 0) ||
+        formatCount == VK_ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR || unsupportedVideoProfile(formatCount);
+    return {"No Vulkan video picture format supports the required host transfer.", rejected, rejected};
+  }
   std::vector<VkVideoFormatPropertiesKHR> available(count, {VK_STRUCTURE_TYPE_VIDEO_FORMAT_PROPERTIES_KHR});
   const auto formatList = formats(vulkan->phys_dev, &formatQuery, &count, available.data());
-  if (formatList != VK_SUCCESS || count > available.size())
-    return {"Vulkan video picture format enumeration failed.",
-        formatList == VK_ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR || unsupportedVideoProfile(formatList)};
+  if (formatList != VK_SUCCESS || count > available.size()) {
+    const bool rejected = formatList == VK_ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR || unsupportedVideoProfile(formatList);
+    return {"Vulkan video picture format enumeration failed.", rejected, rejected};
+  }
   if (!std::ranges::any_of(std::span(available).first(count), [encode](const auto& entry) {
         return entry.format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
             (!encode && entry.format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM);
-      })) return {"The Vulkan profile has no supported 8-bit 4:2:0 transfer format.", count == available.size()};
+      })) {
+    const bool rejected = count == available.size();
+    return {"The Vulkan profile has no supported 8-bit 4:2:0 transfer format.", rejected, rejected};
+  }
   return {};
 }
 #endif

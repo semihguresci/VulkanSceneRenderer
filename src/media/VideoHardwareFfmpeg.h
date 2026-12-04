@@ -42,6 +42,7 @@ struct HardwareVideoProfile {
 struct HardwareVideoProfileCheck {
   std::string reason;
   bool definitive{}; // The query established an unsupported capability.
+  bool profileSpecific{}; // The device can be reconsidered for a different stream profile.
 };
 
 // An empty reason means the Vulkan queue and profile are supported. A codec's own

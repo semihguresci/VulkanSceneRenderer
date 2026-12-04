@@ -456,7 +456,8 @@ struct RtspCameraDecoder::Impl {
       hardware.useSoftware(error.what());
       openCodec(nullptr);
     }
-    if (options.packetTap || hardware.enabled()) tap.emplace(decoder, parameters, options.packetTap);
+    if (options.packetTap || hardware.enabled() || hardware.hasSuspendedVulkan())
+      tap.emplace(decoder, parameters, options.packetTap);
   }
 
   void openCodec(const VideoHardwareOptions* options, const CameraH264Parameters* restartParameters = nullptr,
@@ -477,7 +478,7 @@ struct RtspCameraDecoder::Impl {
     codec->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
 #endif
     if (resumeVulkan) hardware.resumeVulkan(*codec);
-    else if (options) hardware.configure(*codec, *decoder, *options);
+    else if (options) hardware.configure(*codec, *decoder, *options, true);
     const auto opened = avcodec_open2(codec.get(), decoder, nullptr);
     watch.check();
     hardware.check(opened, "Could not open the selected hardware decoder.");
