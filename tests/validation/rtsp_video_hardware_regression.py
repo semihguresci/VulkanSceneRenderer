@@ -224,15 +224,22 @@ def boundary_frame(frames, name, tolerance=4):
 def make_aspect_ratio_fixture(args):
     count = 4 * RATE
     before, after = ("wide.mp4", "narrow.mp4")
-    for name, color, sar in ((before, "red", "4/3"), (after, "green", "3/4")):
-        vf = f"setsar={sar},format=yuv420p"
+    source_aspects = []
+    for name, color, sar in ((before, "red", "4:3"), (after, "green", "3:4")):
+        vf = f"setsar={sar.replace(':', '/')},format=yuv420p"
         if name == after:
             vf += ",drawbox=color=blue:t=fill:enable='eq(n,0)'"
+        segment = args.output / name
         command([args.ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i",
                  f"color=c={color}:s={SIZE[0]}x{SIZE[1]}:r={RATE}", "-vf", vf,
                  "-frames:v", str(count), "-an", "-c:v", "libx264", "-threads", "1",
                  "-profile:v", "high", "-tune", "zerolatency", "-bf", "0", "-g", str(RATE),
-                 "-sc_threshold", "0", "-x264-params", "repeat-headers=1:open-gop=0", args.output / name])
+                 "-sc_threshold", "0", "-x264-params", "repeat-headers=1:open-gop=0",
+                 "-video_track_timescale", str(RTP_CLOCK), segment])
+        frames = independent_decode(args, segment, clock=str(Fraction(1, RTP_CLOCK)))["frames"]
+        aspects = [frame["sample_aspect_ratio"] for frame in frames]
+        require(aspects == [sar] * count, f"{name} does not have the expected source SAR and frame count")
+        source_aspects.extend(aspects)
     concat = args.output / "join.ffconcat"
     concat.write_text(f"ffconcat version 1.0\nfile {before}\nduration 4\nfile {after}\n", encoding="ascii")
     source = args.output / "joined.mkv"
@@ -240,11 +247,13 @@ def make_aspect_ratio_fixture(args):
              "-map", "0:v:0", "-c:v", "copy", source])
     reference = independent_decode(args, source)
     require(len(reference["frames"]) == 2 * count, "The SAR fixture has an unexpected frame count")
-    for i, frame in enumerate(reference["frames"]):
-        require(frame["sample_aspect_ratio"] == ("4:3" if i < count else "3:4")
-                and (frame["width"], frame["height"]) == SIZE and frame["pix_fmt"] == "yuv420p"
+    for i, (frame, sar) in enumerate(zip(reference["frames"], source_aspects, strict=True)):
+        require((frame["width"], frame["height"]) == SIZE and frame["pix_fmt"] == "yuv420p"
                 and frame["pts"] == i * (1000 // RATE) and bool(frame["key_frame"]) == (i % RATE == 0),
                 f"The source SAR change also changed coded geometry, timing, or keyframes at frame {i}")
+        # ffprobe reports the joined container's single display override. The
+        # separately checked source segments specify the in-band SAR for RTSP.
+        frame["sourceSampleAspectRatio"] = sar
     write_json(args.output / "independent-source.json", reference)
     return source, reference["frames"][count - RATE:count + 3 * RATE]
 
@@ -260,7 +269,7 @@ def qualify_aspect_ratio(args):
     result = {}
     for backend, frames in pictures.items():
         for offset, frame, expected in zip(offsets, frames, reference, strict=True):
-            sar = Fraction(expected["sample_aspect_ratio"].replace(":", "/"))
+            sar = Fraction(expected["sourceSampleAspectRatio"].replace(":", "/"))
             dar = float(sar * Fraction(expected["width"], expected["height"]))
             require(math.isclose(frame["displayAspectRatio"], dar, rel_tol=1e-12)
                     and frame["timeBase"] == {"numerator": 1, "denominator": RTP_CLOCK}
