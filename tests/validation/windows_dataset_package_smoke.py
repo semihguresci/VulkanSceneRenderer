@@ -347,7 +347,8 @@ def verify_diagnostic_manifest(component, executable, invalid_reason=None, *, ch
 
 def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="ready", output_status="writable",
              check_shader_inventory=True, check_runtime_dll_inventory=True, build_mismatches=(),
-             missing_dlls=(), changed_dlls=(), renderer_path=None, manifest_errors=None, check_package_manifest=True):
+             capture_build_mismatches=(), missing_dlls=(), changed_dlls=(), renderer_path=None,
+             manifest_errors=None, check_package_manifest=True, require_capture_build_identity=True):
     renderer_args = ("--renderer", renderer_path) if renderer_path is not None else ()
     renderer_path = renderer_path or cli.parent / "VulkanSceneRenderer.exe"
     run.run(report.stem, cli, "diagnose", "--output", report, "--recipe", recipe, "--dataset-output", target,
@@ -355,7 +356,8 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
     document = read_json(report)
     require((document["schema"], document["version"], document["ok"]) ==
             ("container.capture-diagnostics", 1, expected == 0), f"Unexpected explicit diagnostics report: {report}")
-    require(document["captureApp"]["build"] == fingerprint(cli)
+    capture_app = document["captureApp"]
+    require(capture_app["build"] == fingerprint(cli)
             and document["renderer"]["executable"] == fingerprint(renderer_path)
             and document["renderer"]["status"] == renderer_status
             and document["recipe"]["supportedSchema"] == "container.sensor-capture-recipe"
@@ -387,13 +389,36 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
     if renderer_not_started:
         require(renderer.get("build") is None, f"Diagnostics reported a native build without a renderer startup: {report}")
     manifest_errors = manifest_errors or {}
-    verify_diagnostic_manifest(document["captureApp"], cli, manifest_errors.get("captureApp"), check_status=check_package_manifest)
+    capture_manifest = verify_diagnostic_manifest(capture_app, cli, manifest_errors.get("captureApp"),
+                                                  check_status=check_package_manifest)
     manifest = verify_diagnostic_manifest(renderer, renderer_path, manifest_errors.get("renderer"), check_status=check_package_manifest)
+    build_fields = (("source_commit", "revision"), ("configuration", "configuration"))
+    capture_identity = capture_app.get("buildIdentity")
+    if require_capture_build_identity or capture_identity is not None:
+        require(isinstance(capture_identity, dict) and set(capture_identity) == {key for _, key in build_fields}
+                and all(isinstance(value, str) and value.strip() for value in capture_identity.values()),
+                f"Missing or incorrect embedded ContainerCapture build identity in {report}: {capture_identity}")
+        differences = tuple(field for field, embedded in build_fields
+                            if field in capture_manifest and capture_identity[embedded] != capture_manifest[field])
+        require(differences == capture_build_mismatches,
+                f"Unexpected ContainerCapture package build metadata differences in {report}: {differences}")
+    capture_error = capture_app.get("error", {})
+    if capture_build_mismatches:
+        require(capture_app.get("executableInventory") == {
+                    "status": "matched", "expectedSha256": capture_manifest["runtime_sha256"]["ContainerCapture.exe"],
+                    "actualSha256": capture_app["build"]["sha256"],
+                }
+                and capture_error.get("stage") == "package-build"
+                and capture_error.get("mismatchedFields") == list(capture_build_mismatches)
+                and capture_error.get("message") and capture_error.get("action"),
+                f"Missing actionable ContainerCapture build mismatch with a matching executable hash in {report}")
+    else:
+        require(capture_error.get("stage") != "package-build", f"Unexpected ContainerCapture package build error in {report}")
     if renderer_manifest_invalid:
         require("shaderInventory" not in renderer and "runtimeDllInventory" not in renderer,
                 f"Diagnostics derived inventories from an invalid renderer manifest: {report}")
     if not renderer_not_started:
-        differences = tuple(field for field, embedded in (("source_commit", "revision"), ("configuration", "configuration"))
+        differences = tuple(field for field, embedded in build_fields
                             if field in manifest and renderer["build"].get(embedded) != manifest[field])
         require(differences == build_mismatches, f"Unexpected package build metadata differences in {report}: {differences}")
     dll_inventory = renderer.get("runtimeDllInventory")
@@ -413,6 +438,10 @@ def diagnose(run, cli, recipe, target, report, *, expected=0, renderer_status="r
                 and inventory["missing"] == inventory["changed"] == [], f"Incomplete runtime shader inventory in {report}")
     require(not target.exists(), f"Diagnostics created a dataset instead of just probing: {target}")
     receipt = {"path": str(report), "sha256": sha256(report)}
+    if capture_identity is not None:
+        receipt["captureBuildIdentity"] = capture_identity
+    if capture_build_mismatches:
+        receipt["captureBuildError"] = capture_error
     if dll_inventory is not None:
         receipt["runtimeDllInventory"] = dll_inventory
     if check_package_manifest:
@@ -679,7 +708,8 @@ def failed_runtime_checks(run, runtime, recipe, unsupported_icd, old_loader):
         write_json(scratch_manifest, stale_revision)
         report = run.directory / "invalid-shaders-diagnostics.json"
         changed = diagnose(run, partial / cli.name, recipe, run.directory / "invalid shaders batch", report,
-                           expected=1, renderer_status="invalid-shaders", build_mismatches=("source_commit",))
+                           expected=1, renderer_status="invalid-shaders", build_mismatches=("source_commit",),
+                           capture_build_mismatches=("source_commit",))
         renderer = read_json(report)["renderer"]
         inventory = renderer["shaderInventory"]
         require(inventory["scope"] == "packaged-shader-inventory" and inventory["missing"] == []
@@ -698,7 +728,14 @@ def failed_runtime_checks(run, runtime, recipe, unsupported_icd, old_loader):
             failures["packageBuild"][name] = diagnose(
                 run, partial / cli.name, recipe, run.directory / f"{name} batch",
                 run.directory / f"{name}-diagnostics.json", expected=int(bool(mismatches)),
-                renderer_status="mismatched-build" if mismatches else "ready", build_mismatches=mismatches)
+                renderer_status="mismatched-build" if mismatches else "ready", build_mismatches=mismatches,
+                capture_build_mismatches=mismatches)
+        # Select the intact renderer explicitly. Its successful probe must not hide a mixed-build CLI.
+        write_json(scratch_manifest, {**stale_revision, "configuration": "Debug"})
+        failures["packageBuild"]["captureOnly"] = diagnose(
+            run, partial / cli.name, recipe, run.directory / "mixed capture build batch",
+            run.directory / "mixed-capture-build-diagnostics.json", expected=1,
+            renderer_path=runtime / "VulkanSceneRenderer.exe", capture_build_mismatches=("source_commit", "configuration"))
     return failures
 
 
@@ -732,7 +769,8 @@ def exercise(run, runtime, recipe, exporter, user_output, *, negative_case, unsu
     require(plan["recipe"]["sha256"] == sha256(recipe) and plan["renderer"]["executable"] == fingerprint(renderer),
             "Plan used an unexpected recipe or renderer")
     report = diagnose(run, cli, recipe, batch, run.directory / "diagnostics.json", check_shader_inventory=not legacy_install,
-                      check_runtime_dll_inventory=not legacy_install, check_package_manifest=not legacy_install)
+                      check_runtime_dll_inventory=not legacy_install, check_package_manifest=not legacy_install,
+                      require_capture_build_identity=not legacy_install)
     if negative_case:
         # A regular file in place of the parent blocks creation for any account.
         sentinel = run.directory / "existing user file.txt"

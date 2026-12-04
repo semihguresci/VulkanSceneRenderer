@@ -1,4 +1,4 @@
-foreach(_required IN ITEMS EXECUTABLE CONFIGURATION REVISION_FILE OUTPUT_FILE)
+foreach(_required IN ITEMS EXECUTABLE CONFIGURATION COMPONENT REVISION_FILE OUTPUT_FILE)
     if(NOT DEFINED ${_required})
         message(FATAL_ERROR "${_required} is required")
     endif()
@@ -14,7 +14,7 @@ string(REPLACE "\\" "\\\\" _configuration "${CONFIGURATION}")
 string(REPLACE "\"" "\\\"" _configuration "${_configuration}")
 file(CONFIGURE OUTPUT "${OUTPUT_FILE}" CONTENT [=[
 {
-  "schema": "container.windows-renderer-build-identity",
+  "schema": "container.windows-@COMPONENT@-build-identity",
   "version": 1,
   "revision": "@_revision@",
   "configuration": "@_configuration@",

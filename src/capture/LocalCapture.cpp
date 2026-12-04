@@ -386,7 +386,7 @@ auto checked(Body body) {
 } // namespace
 
 int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePath,
-                            const fs::path& datasetOutput, const Options& options) {
+                            const fs::path& datasetOutput, const Options& options, CaptureBuildIdentity build) {
   fs::path destination;
   try {
     destination = diagnosticTarget(reportPath);
@@ -407,15 +407,24 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
                   {"status", "not-requested"}}}, {"output", {{"status", "not-requested"}}}};
 
   auto& captureApp = report["captureApp"];
+  const auto& buildIdentity = captureApp["buildIdentity"] = {{"revision", build.revision},
+                                                             {"configuration", build.configuration}};
   bool captureChecksPassed = false;
   try {
     const auto executable = runningExecutable();
     const auto hash = util::FingerprintFileContent(executable);
     captureApp["build"] = {{"sha256", hash.digest}, {"byteSize", hash.byteSize}};
     if (const auto packageDocument = readPackageBuildDocument(executable, captureApp)) {
-      if (const auto package = packageBuild(*packageDocument); !package.is_null())
-        captureApp["package"] = package;
       captureChecksPassed = checkPackageExecutable(captureApp, *packageDocument, "ContainerCapture.exe", hash.digest);
+      if (const auto package = packageBuild(*packageDocument); !package.is_null()) {
+        captureApp["package"] = package;
+        if (auto fields = packageBuildMismatches(package, buildIdentity); captureChecksPassed && !fields.empty()) {
+          captureApp["error"] = {{"stage", "package-build"}, {"mismatchedFields", std::move(fields)},
+              {"message", "The embedded capture CLI build metadata differs from build-info.json."},
+              {"action", "Reinstall or extract the complete matching dataset package into a fresh folder."}};
+          captureChecksPassed = false;
+        }
+      }
     }
   } catch (const std::exception& error) {
     captureApp["buildError"] = safeDiagnostic(error.what());

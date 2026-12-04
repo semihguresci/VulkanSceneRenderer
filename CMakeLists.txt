@@ -43,18 +43,23 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 container_stage_runtime_dlls(${PROJECT_NAME})
 container_stage_fsr_runtime(${PROJECT_NAME})
 container_stage_dlss_runtime(${PROJECT_NAME})
-if(WIN32)
-    set(renderer_package_identity "${CMAKE_BINARY_DIR}/release_identity/$<CONFIG>/renderer.json")
-    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+function(container_write_windows_build_identity target component)
+    if(NOT WIN32)
+        return()
+    endif()
+    set(identity "${CMAKE_BINARY_DIR}/release_identity/$<CONFIG>/${component}.json")
+    add_custom_command(TARGET ${target} POST_BUILD
         COMMAND ${CMAKE_COMMAND}
-            "-DEXECUTABLE=$<TARGET_FILE:${PROJECT_NAME}>"
+            "-DEXECUTABLE=$<TARGET_FILE:${target}>"
             "-DCONFIGURATION=$<CONFIG>"
+            "-DCOMPONENT=${component}"
             "-DREVISION_FILE=${CMAKE_BINARY_DIR}/src/RendererBuildRevision.txt"
-            "-DOUTPUT_FILE=${renderer_package_identity}"
-            -P "${CMAKE_SOURCE_DIR}/cmake/WriteWindowsRendererBuildIdentity.cmake"
-        BYPRODUCTS "${renderer_package_identity}"
+            "-DOUTPUT_FILE=${identity}"
+            -P "${CMAKE_SOURCE_DIR}/cmake/WriteWindowsBuildIdentity.cmake"
+        BYPRODUCTS "${identity}"
         VERBATIM)
-endif()
+endfunction()
+container_write_windows_build_identity(${PROJECT_NAME} renderer)
 if(TARGET ContainerDracoWorker)
     add_dependencies(${PROJECT_NAME} ContainerDracoWorker)
     add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
@@ -114,6 +119,10 @@ if(CMAKE_CONFIGURATION_TYPES)
 endif()
 
 include(cmake/LocalCapture.cmake)
+add_dependencies(ContainerCapture container_renderer_build_revision)
+target_include_directories(ContainerCapture PRIVATE "${CMAKE_BINARY_DIR}/src")
+target_compile_definitions(ContainerCapture PRIVATE CONTAINER_BUILD_CONFIG="$<CONFIG>")
+container_write_windows_build_identity(ContainerCapture capture-cli)
 target_link_libraries(VulkanSceneRenderer_renderer PRIVATE ContainerCaptureClient)
 
 # Include the tests configuration

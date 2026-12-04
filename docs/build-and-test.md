@@ -219,10 +219,13 @@ Run `.\cmake\package_windows.ps1 @package` for a ZIP-only build. Each version
 uses a fresh staging directory, and distinct versions can share the package
 output directory. For a native Visual Studio
 solution, point `RuntimeDirectory` at the build's `Release` directory and
-`BuildDirectory` at its CMake build root. The Release link records the renderer's
-source revision and executable SHA-256 in `release_identity/Release/renderer.json`.
-The packager checks that record against the clean checkout and the runtime
-executable. A separately staged runtime must contain the same executable bytes.
+`BuildDirectory` at its CMake build root. Release links record the renderer
+and capture CLI source revisions and executable SHA-256 hashes in
+`release_identity/Release/renderer.json` and `release_identity/Release/capture-cli.json`.
+The packager checks both receipts against the clean checkout and the runtime
+executables, then checks the staged bytes again. Rebuild both targets before
+packaging a new commit. The capture diagnostic report includes the CLI's
+compiled `captureApp.buildIdentity` and checks it against `build-info.json`.
 Supply the actual vcpkg and TinyUSDZ
 paths if the build uses shared dependencies. `TinyUsdzSourceDirectory` is
 required when the CMake cache enables TinyUSDZ. Set
