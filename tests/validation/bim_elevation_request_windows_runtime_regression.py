@@ -154,7 +154,7 @@ def run_case(renderer, layer_dir, output, model, camera, technique, source):
             pixels[name] = np.asarray(png.convert('RGB'), dtype=np.int16)
         matrix = np.asarray(state['camera']['unjitteredViewProjColumns']).T
         inventory = state['gltfCameraAuthoring']
-        assert not inventory['truncated'] and len(inventory['authored']) == 2, inventory
+        assert not inventory['truncated'] and len(inventory['authored']) == 1 and len(inventory['cameras']) == 2, inventory
         camera_sources = {key: inventory[key] for key in ('asset', 'revision', 'publications', 'authored', 'evaluated', 'rests')}
         phases[name] = {'image': str(path), 'build': receipt['build'], 'matrix': matrix.tolist(),
                         'position': state['camera']['position'], 'authoredCamera': state['gltfAnimation']['selectedCameraNode'],
