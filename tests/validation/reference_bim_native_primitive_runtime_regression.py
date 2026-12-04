@@ -11,7 +11,8 @@ from xml.etree import ElementTree
 
 from bim_annotation_runtime_regression import REFERENCE_BACKENDS, REFERENCE_SAMPLES, read_capture
 from bim_native_transparency_runtime_regression import (
-    fixture, highlight_ifc, panel_node, primitive_nodes, require, sample_path, save, screen_stats,
+    fixture, highlight_ifc, highlight_ifcx, highlight_stats, panel_node, primitive_nodes, require,
+    sample_path, save, screen_stats,
 )
 from display_capture_test_support import validation_log_error
 from msaa_attachment_capabilities_runtime_regression import VALIDATION, layer_files, verify_layers
@@ -30,6 +31,22 @@ OPACITY_STAGES = {"off": (False, False), "points": (True, False), "off-again": (
 POINT_OPACITIES = {"zero": (-1., 0.), "quarter": (0., .25), "full": (1., 1.)}
 POINT_ROWS = (1.15, 1.265, 1.38, 1.495)
 ROOF_PIXEL = [426, 44]
+STROKE_PIXEL, BLANK_PIXEL = [426, 172], [5, 5]
+STROKE_GUID = f"{1:022d}"
+IFCX_HIGHLIGHT_STAGES = {
+    "off": ({}, ROOF_PIXEL, -1, ""),
+    "points": ({"bimSelectedObject": 1}, [426, 258], 1, "highlight-points"),
+    "lines": ({"bimSelectedObject": 2}, [426, 162], 2, "highlight-lines"),
+    "off-again": ({"viewportPointer": {"action": "select", "pixel": BLANK_PIXEL}}, BLANK_PIXEL, -1, ""),
+}
+IFC_HIGHLIGHT_STAGES = {
+    "off": ({}, ROOF_PIXEL, -1, ""),
+    "stroke-hover": ({"viewportPointer": {"action": "hover", "pixel": STROKE_PIXEL}}, STROKE_PIXEL, -1, ""),
+    "hover-exit": ({"viewportPointer": {"action": "hover", "pixel": BLANK_PIXEL}}, BLANK_PIXEL, -1, ""),
+    "stroke": ({"viewportPointer": {"action": "select", "pixel": STROKE_PIXEL}}, STROKE_PIXEL, 4, STROKE_GUID),
+    "selected-hover": ({"viewportPointer": {"action": "hover", "pixel": STROKE_PIXEL}}, STROKE_PIXEL, 4, STROKE_GUID),
+    "off-again": ({"viewportPointer": {"action": "select", "pixel": BLANK_PIXEL}}, BLANK_PIXEL, -1, ""),
+}
 
 
 def sha(path):
@@ -69,15 +86,33 @@ def make_sequence(output, model, stages, *, clip):
     return sequence, frames
 
 
-def capture_command(renderer, output, model, sequence, target, technique, *, samples=1):
+def make_highlight_sequence(output, stages):
+    frames = {name: 4 + 5 * index for index, name in enumerate(stages)}
+    events = [{"frame": 1, "orthographic": True}]
+    for name, (change, pixel, _, _) in stages.items():
+        frame = frames[name]
+        if change:
+            events.append({"frame": frame - 2, **change})
+        events.append({"frame": frame, "depthProbe": pixel, "bimViewpoint": {
+            "action": "export", "path": str(output / f"{name}-state.bcfv")}})
+    sequence = output / "capture.sequence.json"
+    save(sequence, {"schemaVersion": 1, "frames": max(frames.values()),
+                    "sampleFrames": list(frames.values()), "events": events})
+    return sequence, frames
+
+
+def capture_command(renderer, output, model, sequence, target, technique, *, samples=1, highlights=False):
     width, height = EXTENT
+    sky = "0" if highlights else ".15"
+    sun, sun_x, sun_y, environment, bounce = (("2", "-.3", "-.2", "0", ".2") if highlights
+                                            else ("4", "-.2", "-.25", ".5", ".25"))
     command = [str(renderer), "--model", str(model), "--import-scale", "1", "--hidden", "--validation",
                "--width", str(width), "--height", str(height), "--msaa", str(samples), "--no-taa", "--no-bloom", "--no-ddgi",
                "--render-technique", technique, "--display-mode", "lit", "--camera-position", "0", "1.675", "8",
                "--camera-target", "0", "1.675", "0", "--camera-fov", "45", "--sky", "plain",
-               "--sky-horizon", ".15", ".15", ".15", "--tone-map", "neutral", "--exposure", "1",
-               "--directional-intensity", "4", "--directional-direction", "-.2", "-.25", "-1",
-               "--environment-intensity", ".5", "--bounce-intensity", ".25", "--fixed-dt", ".016666667",
+               "--sky-horizon", sky, sky, sky, "--tone-map", "neutral", "--exposure", "1",
+               "--directional-intensity", sun, "--directional-direction", sun_x, sun_y, "-1",
+               "--environment-intensity", environment, "--bounce-intensity", bounce, "--fixed-dt", ".016666667",
                "--screenshot-viewport", "--capture-sequence", str(sequence), "--screenshot", str(target),
                "--asset-cache-dir", str(output / "cache"), "--editor-layout", str(output / "imgui.ini"),
                "--review-recovery-dir", str(output / "recovery")]
@@ -127,12 +162,57 @@ def verify_checkpoint(image, state, model, stages, name, clip, expected_revision
             "bimObjectCount": scene["auxiliaryObjectCount"], "roofDepthProbe": probe}
 
 
+def verify_highlight_checkpoint(image, state, model, name, stage, expected_revision):
+    _, pixel, selected, guid = stage
+    scene, build = state["scene"], state["build"]
+    is_ifc = model.suffix == ".ifc"
+    require(Path(scene["auxiliary"]).resolve() == model and not scene["primary"]
+            and scene["auxiliaryObjectCount"] == (12 if is_ifc else 5)
+            and state["bim"]["modelFormat"] == model.suffix[1:]
+            and state["msaaSamples"] == 1 and not state["taa"]["enabled"]
+            and not state["bim"]["floorPlan"]["requested"]
+            and (not expected_revision or build["revision"] == expected_revision),
+            f"Wrong highlight capture state: {image}")
+    if is_ifc:
+        imported = scene["import"]
+        require(imported["status"] == "Complete" and imported["importedProducts"] == 7
+                and not imported["representationWarnings"], f"Incomplete IFC stroke fixture: {imported}")
+    probe, projection = state["depthProbe"], state["camera"]["unjitteredViewProjColumns"]
+    require(probe["pixel"] == pixel and [column[3] for column in projection] == [0, 0, 0, 1]
+            and abs(projection[0][0] - .625) < 1e-5 and abs(projection[1][1] - 5 / 6) < 1e-5,
+            f"Unexpected highlight camera or pixel: {image}")
+    if pixel == ROOF_PIXEL:
+        roof_depth = 2 * projection[2][2] + projection[3][2]
+        require(probe["sceneInteraction"]["bim"] is not None and probe["opaque"] is not None
+                and abs(probe["opaque"] - roof_depth) < 2e-6, f"Missing opaque control in {image}")
+    if is_ifc and pixel == STROKE_PIXEL:
+        hit = probe["sceneInteraction"]["bim"]
+        require(hit is not None and hit["guid"] == f"{2:022d}" and probe["opaque"] is not None and probe["opaque"] > 0,
+                f"The established stroke pointer should be in front of the backdrop in {image}: {probe}")
+
+    snapshot = ElementTree.parse(image.parent / f"{name}-state.bcfv.container.xml")
+    selection = snapshot.find(".//SelectionState").attrib
+    layers = snapshot.find(".//ViewpointPresentation/Layers").attrib
+    require(state["gui"]["selectedBimObjectIndex"] == selected
+            and int(selection.get("BimObjectIndex") or -1) == selected
+            and selection.get("BimGuid", "") == guid
+            and (not guid or Path(selection["BimModelPath"]).resolve() == model)
+            and layers["PointCloudVisible"] == layers["CurvesVisible"] == "true",
+            f"Unexpected BIM selection or layer state in {image}: {selection}")
+    return {"image": str(image), "revision": build["revision"], "projection": projection,
+            "selectedBimObject": selected, "selectedBimGuid": guid, "depthProbe": probe}
+
+
 def run_capture(args, output, model, technique, extension, stages, row, validation_library, *,
-                clip, samples, ifcx_object_count):
+                clip, samples, ifcx_object_count, highlights=False):
     output.mkdir()
     target, log = output / f"capture.{extension}", output / "renderer.log"
-    sequence, frames = make_sequence(output, model, stages, clip=clip)
-    command = capture_command(args.renderer, output, model, sequence, target, technique, samples=samples)
+    if highlights:
+        sequence, frames = make_highlight_sequence(output, stages)
+    else:
+        sequence, frames = make_sequence(output, model, stages, clip=clip)
+    command = capture_command(args.renderer, output, model, sequence, target, technique,
+                              samples=samples, highlights=highlights)
     row.update(command=command, log=str(log), msaaSamples=samples, captures={})
     if args.generate_only:
         return {}
@@ -151,8 +231,11 @@ def run_capture(args, output, model, technique, extension, stages, row, validati
     for name, frame in frames.items():
         image = sample_path(target, frame, max(frames.values()))
         pixels, state = read_capture(image, technique, extent=EXTENT, mode="lit")
-        checkpoint = verify_checkpoint(image, state, model, stages, name, clip, args.expected_revision,
-                                       samples=samples, ifcx_object_count=ifcx_object_count)
+        if highlights:
+            checkpoint = verify_highlight_checkpoint(image, state, model, name, stages[name], args.expected_revision)
+        else:
+            checkpoint = verify_checkpoint(image, state, model, stages, name, clip, args.expected_revision,
+                                           samples=samples, ifcx_object_count=ifcx_object_count)
         checkpoint["decodedSha256"] = hashlib.sha256(pixels.tobytes()).hexdigest()
         if technique in REFERENCE_BACKENDS:
             path = state["referencePath"]
@@ -246,8 +329,35 @@ def verify_point_opacity(images):
     return stats
 
 
+def native_highlight_ifcx(path):
+    highlight_ifcx(path)
+    document = json.loads(path.read_bytes())
+    # Keep the opaque cover and both glass controls, with an unobstructed clear lane.
+    document["data"] = [node for node in document["data"] if node["path"] != "clear-backdrop"]
+    document["data"][0]["children"].pop("clear-backdrop")
+    save(path, document)
+
+
+def verify_native_highlights(images):
+    import numpy as np
+
+    before = images["off"]
+    require(np.array_equal(before, images["off-again"]), "Clearing BIM selection left highlight pixels")
+    if "stroke" in images:
+        require(np.array_equal(before, images["hover-exit"]), "Pointer exit left stroke hover pixels")
+        require(np.array_equal(images["stroke"], images["selected-hover"]),
+                "Hover changed the highlight of the selected stroke")
+    active = ("stroke-hover", "stroke") if "stroke" in images else ("points", "lines")
+    stats = {name: highlight_stats(before, images[name], name, "lit") for name in active}
+    for name, zones in stats.items():
+        require(zones["clear"]["signalPixels"] >= 10 and zones["rear-roof"]["signalPixels"] >= 10
+                and zones["opaque-front"]["changedPixels"] == 0,
+                f"Expected visible {name} highlight clear and in front of rear glass, with opaque occlusion: {zones}")
+    return stats
+
+
 def run_case(args, model, stages, check_previews, report, validation_library, *,
-             clip=False, techniques=TECHNIQUES, ifcx_object_count=11):
+             clip=False, techniques=TECHNIQUES, ifcx_object_count=11, highlights=False):
     fixture_report = report["fixtures"][model.suffix[1:]] = {"sha256": sha(model), "cases": {}}
     for technique in techniques:
         samples = 1 if technique in REFERENCE_BACKENDS else args.raster_msaa
@@ -255,17 +365,22 @@ def run_case(args, model, stages, check_previews, report, validation_library, *,
         output.mkdir()
         rows = fixture_report["cases"][technique] = {"png": {}}
         png = run_capture(args, output / "png", model, technique, "png", stages, rows["png"],
-                          validation_library, clip=clip, samples=samples, ifcx_object_count=ifcx_object_count)
+                          validation_library, clip=clip, samples=samples, ifcx_object_count=ifcx_object_count,
+                          highlights=highlights)
         if technique in REFERENCE_BACKENDS:
             rows["exr"] = {}
             exr = run_capture(args, output / "exr", model, technique, "exr", stages, rows["exr"],
-                              validation_library, clip=clip, samples=samples, ifcx_object_count=ifcx_object_count)
+                              validation_library, clip=clip, samples=samples, ifcx_object_count=ifcx_object_count,
+                              highlights=highlights)
             if not args.generate_only:
                 require(float(exr["off"].max()) > .01, f"{technique}: the raw reference is empty")
                 for name, pixels in exr.items():
                     require(pixels.tobytes() == exr["off"].tobytes(),
                             f"{technique}: {name} changed the raw scene-linear render")
-                    for field in ("projection", "reference", "revision"):
+                    fields = ("projection", "reference", "revision")
+                    if highlights:
+                        fields += ("selectedBimObject", "selectedBimGuid")
+                    for field in fields:
                         require(rows["png"]["captures"][name][field] == rows["exr"]["captures"][name][field],
                                 f"{technique}/{name}: PNG and EXR differ in {field}")
                 rows["sceneLinearFramesExact"] = len(exr)
@@ -281,8 +396,11 @@ def main():
     parser.add_argument("--layer-dir", type=Path, help="Directory holding the Khronos validation manifest and library")
     parser.add_argument("--expected-revision", help="Exact native renderer revision in capture receipts")
     parser.add_argument("--generate-only", action="store_true", help="Write fixtures and capture plans without Vulkan")
-    parser.add_argument("--point-opacity-only", action="store_true",
-                        help="Check authored IFCX point opacity in both raster and reference engines")
+    cases = parser.add_mutually_exclusive_group()
+    cases.add_argument("--point-opacity-only", action="store_true",
+                       help="Check authored IFCX point opacity in both raster and reference engines")
+    cases.add_argument("--native-highlight-only", action="store_true",
+                       help="Check IFCX point and line selection and IFC metric stroke hover and selection")
     parser.add_argument("--raster-msaa", type=int, choices=(1, 4), default=1,
                         help="Raster sample count for --point-opacity-only")
     args = parser.parse_args()
@@ -309,6 +427,15 @@ def main():
             point_opacity_fixture(ifcx)
             run_case(args, ifcx, OPACITY_STAGES, verify_point_opacity, report, validation_library,
                      techniques=OPACITY_TECHNIQUES, ifcx_object_count=len(POINT_OPACITIES) + 1)
+        elif args.native_highlight_only:
+            ifcx = args.output / "native-point-line-highlights.ifcx"
+            native_highlight_ifcx(ifcx)
+            run_case(args, ifcx, IFCX_HIGHLIGHT_STAGES, verify_native_highlights, report, validation_library,
+                     highlights=True)
+            ifc = args.output / "native-stroke-highlights.ifc"
+            highlight_ifc(ifc)
+            run_case(args, ifc, IFC_HIGHLIGHT_STAGES, verify_native_highlights, report, validation_library,
+                     highlights=True)
         else:
             ifcx = args.output / "native-points-and-lines.ifcx"
             fixture(ifcx)

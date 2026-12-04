@@ -1383,42 +1383,66 @@ void recordReferenceBimMarkers(VkCommandBuffer cmd, const FrameRecordParams &p,
   }
 }
 
-bool referenceMeshHoverNeedsDepth(const FrameRecordParams &p) {
-  return referenceLitPresentationView(p) &&
-         (hasDrawCommands(p.draws.hoveredDrawCommands) || hasDrawCommands(p.bim.draws.hoveredDrawCommands));
+bool referenceEditorHighlightsNeedDepth(const FrameRecordParams &p) {
+  if (!referenceLitPresentationView(p))
+    return false;
+  return hasDrawCommands(p.draws.hoveredDrawCommands) ||
+         hasDrawCommands(p.bim.draws.hoveredDrawCommands) ||
+         std::ranges::any_of(kNativeHighlightRoutes, [&](const auto &route) {
+           const auto &draws = p.bim.*route.draws;
+           return hasDrawCommands(route.selection ? draws.selectedDrawCommands : draws.hoveredDrawCommands);
+         });
 }
 
-void recordReferenceMeshHover(VkCommandBuffer cmd, const FrameRecordParams &p,
-                              VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
-                              bool resolvedDepthAvailable) {
-  if (!resolvedDepthAvailable || !referenceMeshHoverNeedsDepth(p) ||
+void recordReferenceEditorHighlights(VkCommandBuffer cmd, const FrameRecordParams &p,
+                                     VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
+                                     bool resolvedDepthAvailable) {
+  if (!resolvedDepthAvailable || !referenceEditorHighlightsNeedDepth(p) ||
       !p.pushConstants.wireframe || !debugOverlay)
     return;
 
   const auto layout = forwardRasterPipelineLayout(p, ForwardRasterPipelineLayoutId::BimFloorPlanDisplay);
-  const auto pipeline = forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimSectionDisplayGridDepth);
   auto pushConstants = referenceWireframeConstants(p);
-  if (!layout || !pipeline || !bindBimPresentationDepth(cmd, p, extent, layout, pushConstants))
+  if (!layout || !bindBimPresentationDepth(cmd, p, extent, layout, pushConstants))
     return;
 
+  const auto &bim = p.bim;
   const auto scene = overlayGeometry(forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::Scene), p.scene);
-  const auto bim = overlayGeometry(forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::BimScene), p.bim.scene);
+  const auto bimGeometry = overlayGeometry(forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::BimScene),
+                                           bim.scene);
   const BimLightingOverlayFrameRecordInputs inputs{
-      .bimGeometryReady = bim.descriptorSet && bim.vertexSlice.buffer && bim.indexSlice.buffer,
+      .bimGeometryReady = bimGeometry.descriptorSet && bimGeometry.vertexSlice.buffer && bimGeometry.indexSlice.buffer,
       .framebufferExtent = extent,
-      .draws = {.sceneHover = p.draws.hoveredDrawCommands, .bimHover = p.bim.draws.hoveredDrawCommands},
-      .pipelines = {.wireframeDepth = pipeline},
+      .draws = {.sceneHover = p.draws.hoveredDrawCommands,
+                .bimHover = bim.draws.hoveredDrawCommands,
+                .nativePointHover = bim.nativePointDraws.hoveredDrawCommands,
+                .nativeCurveHover = bim.nativeCurveDraws.hoveredDrawCommands,
+                .nativePointSelection = bim.nativePointDraws.selectedDrawCommands,
+                .nativeCurveSelection = bim.nativeCurveDraws.selectedDrawCommands,
+                .nativeCurveStrokeHover = bim.nativeCurveStrokeDraws.hoveredDrawCommands,
+                .nativeCurveStrokeSelection = bim.nativeCurveStrokeDraws.selectedDrawCommands},
+      .nativePointSize = bim.primitivePasses.pointCloud.pointSize,
+      .nativeCurveLineWidth = bim.primitivePasses.curves.lineWidth,
+      .pipelines = {.wireframeDepth = forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimSectionDisplayGridDepth),
+                    .bimPointCloudDepth = forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimPointCloudDisplayDepth),
+                    .bimCurveDepth = forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimFloorPlanDisplayDepth),
+                    .bimCurveStrokeDepth = forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimSectionDisplayFill)},
       .wireframeLayout = layout,
       .scene = scene,
-      .bim = bim,
+      .bim = bimGeometry,
       .wireframePushConstants = &pushConstants,
       .debugOverlay = debugOverlay,
       .wireframeRasterModeSupported = p.debug.wireframeRasterModeSupported,
-      .wireframeWideLinesSupported = p.debug.wireframeWideLinesSupported};
+      .wireframeWideLinesSupported = p.debug.wireframeWideLinesSupported,
+      .lineListWideLinesSupported = p.debug.lineListWideLinesSupported};
   auto plan = buildBimLightingOverlayFramePlan(inputs);
   if (p.postProcess.encodeSrgbOutput) {
     plan.sceneHover.color = glm::convertLinearToSRGB(plan.sceneHover.color);
     plan.bimHover.color = glm::convertLinearToSRGB(plan.bimHover.color);
+    for (const auto &route : kNativeHighlightRoutes) {
+      auto &highlight = plan.*route.plan;
+      highlight.color = glm::convertLinearToSRGB(highlight.color);
+    }
   }
   (void)recordBimLightingOverlayFramePlanCommands(cmd, inputs, plan);
 }
