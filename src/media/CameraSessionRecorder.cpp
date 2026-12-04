@@ -282,6 +282,7 @@ class Quota {
 struct Frame {
   std::uint64_t id{};
   std::uint32_t width{}, height{};
+  VideoSampleAspectRatio sampleAspectRatio;
   std::optional<std::int64_t> pts;
   std::optional<TimeBase> sourceBase;
   std::optional<std::uint64_t> sourceSequence, adapterReceive;
@@ -309,6 +310,7 @@ struct Segment {
   std::unique_ptr<VideoEncoder> encoder;
   std::unique_ptr<CameraPacketMuxer> muxer;
   std::uint32_t width{}, height{};
+  VideoSampleAspectRatio sampleAspectRatio;
   std::optional<std::string> calibrationId;
   Json calibration, gapBefore, frames = Json::array();
   std::vector<SourceDecodeSpan> sourceDecodeSpans;
@@ -343,7 +345,8 @@ class TrackWriter {
   void frame(const LiveCameraFrame& frame, std::span<const std::uint8_t> rgba, const RosCameraSnapshot* snapshot) {
     if (settings_.remux || terminal() || frame.received < start_) return;
     if (rgba.size() > limits_.maxBufferedBytes) { discard(); return; }
-    Frame sample{.width = frame.width, .height = frame.height, .pts = frame.pts, .sourceBase = frame.timeBase,
+    Frame sample{.width = frame.width, .height = frame.height, .sampleAspectRatio = frame.sampleAspectRatio,
+        .pts = frame.pts, .sourceBase = frame.timeBase,
         .adapterReceive = frame.adapterReceiveUnixNs, .acquisition = frame.acquisition,
         .sourceDecodeHardware = frame.decodeHardware,
         .hostUnix = wallNs(frame.receivedWall),
@@ -452,6 +455,7 @@ class TrackWriter {
     s.stage = directory_ / (s.basename + ".partial" + s.extension);
     s.width = frame.width;
     s.height = frame.height;
+    s.sampleAspectRatio = frame.sampleAspectRatio;
     s.calibrationId = frame.calibrationId;
     s.calibration = frame.calibration;
     s.firstMediaNs = frame.mediaNs;
@@ -462,7 +466,8 @@ class TrackWriter {
       s.encoderBase = mp4 ? TimeBase{1, 90'000} : TimeBase{1, 1000};
       try {
         s.encoder = std::make_unique<VideoEncoder>(s.stage, VideoEncoderSettings{.width = frame.width, .height = frame.height,
-            .timeBase = s.encoderBase, .encoding = settings_.encoding, .maxOutputBytes = limits_.segmentBytes}, &checkpointDevice_);
+            .timeBase = s.encoderBase, .encoding = settings_.encoding, .maxOutputBytes = limits_.segmentBytes,
+            .sampleAspectRatio = s.sampleAspectRatio}, &checkpointDevice_);
       } catch (const std::system_error&) {
         // Filesystem errors can include the staging path.
         throw;
@@ -484,6 +489,7 @@ class TrackWriter {
       const auto delta = distance(frame.mediaNs, pending_->mediaNs);
       const bool sameClock = frame.mediaClock == pending_->mediaClock && delta && *delta > 0;
       const bool sameFormat = frame.width == pending_->width && frame.height == pending_->height &&
+          frame.sampleAspectRatio == pending_->sampleAspectRatio &&
           frame.calibrationId == pending_->calibrationId && frame.sourceSession == pending_->sourceSession &&
           (!frame.packet || frame.packet->parameters == pending_->packet->parameters);
       const auto sinceStart = distance(frame.mediaNs, segment_->firstMediaNs);
@@ -605,7 +611,11 @@ class TrackWriter {
         {"calibrationId", optionalJson(s.calibrationId)}, {"calibration", s.calibration},
         {"gapBefore", s.gapBefore}, {"gaps", std::move(s.timelineGaps)}, {"clockDiscontinuities", std::move(s.clockDiscontinuities)},
         {"frameCount", s.frames.size()}, {"mediaBytes", size}, {"frames", std::move(s.frames)}};
-    if (s.encoder) receipt["encodeHardware"] = videoHardwareTelemetry(s.encoder->hardware());
+    if (s.encoder) {
+      receipt["encodeHardware"] = videoHardwareTelemetry(s.encoder->hardware());
+      receipt["sampleAspectRatio"] = {{"numerator", s.sampleAspectRatio.numerator},
+                                      {"denominator", s.sampleAspectRatio.denominator}};
+    }
     if (!s.sourceDecodeSpans.empty()) {
       auto& spans = receipt["sourceDecodeSpans"] = Json::array();
       for (const auto& span : s.sourceDecodeSpans) {

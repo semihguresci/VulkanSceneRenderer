@@ -245,7 +245,7 @@ class Worker {
           if (!decoded) break;
           LiveCameraFrame frame{.width = decoded->width, .height = decoded->height, .pts = decoded->pts,
               .received = decoded->received, .receivedWall = decoded->receivedWall, .receiveIsPacket = decoded->receiveIsPacket,
-              .displayAspectRatio = decoded->displayAspectRatio};
+              .displayAspectRatio = decoded->displayAspectRatio, .sampleAspectRatio = decoded->sampleAspectRatio};
           frame.decodeHardware = std::move(decoded->hardware);
           if (decoded->timeBase.numerator > 0 && decoded->timeBase.denominator > 0) frame.timeBase = decoded->timeBase;
           if (decoded->acquired) frame.acquisition = CameraAcquisitionTime{CameraAcquisitionTime::Clock::Unix,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Container/media/VideoDecoder.h"
+#include "Container/media/VideoSampleAspectRatio.h"
 
 #include <chrono>
 #include <functional>
@@ -58,6 +59,7 @@ struct RtspCameraFrame {
   VideoHardwareInfo hardware;
   // Display width / height of the decoded image. Zero means unknown.
   double displayAspectRatio{};
+  VideoSampleAspectRatio sampleAspectRatio;
 };
 
 // Confine each decoder to its owning worker. A timed-out or cancelled read

@@ -17,6 +17,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/mem.h>
 #include <libavutil/opt.h>
 }
@@ -272,6 +273,13 @@ struct VideoEncoder::Impl {
       throw std::invalid_argument("Video dimensions must fit within 8192 per axis and 16,777,216 pixels.");
     if (isH264 && ((settings.width % 2) || (settings.height % 2)))
       throw std::invalid_argument("H.264 requires even video width and height.");
+    if (settings.sampleAspectRatio) {
+      const auto [numerator, denominator] = *settings.sampleAspectRatio;
+      if (numerator <= 0 || denominator <= 0 ||
+          av_image_check_sar(settings.width, settings.height, {numerator, denominator}) < 0)
+        throw std::invalid_argument("The sample aspect ratio must have positive terms and fit the video dimensions.");
+      av_reduce(&sampleAspect.num, &sampleAspect.den, numerator, denominator, std::numeric_limits<int>::max());
+    }
     if (isH264 && (settings.bitrateBitsPerSecond < 10'000 || settings.bitrateBitsPerSecond > 100'000'000))
       throw std::invalid_argument("H.264 video bitrate must be between 10,000 and 100,000,000 bits per second.");
     if (!positive(inputBase) || (settings.frameRate && !positive(rational(*settings.frameRate))))
@@ -291,9 +299,16 @@ struct VideoEncoder::Impl {
     if (!muxer) throw std::runtime_error("Could not allocate the video container.");
     if (!packet) throw std::runtime_error("Could not allocate an encoding packet.");
     openConfiguredCodec(*profile, isH264, checkpointDevice);
+    if (settings.sampleAspectRatio) frame->sample_aspect_ratio = sampleAspect;
     stream = avformat_new_stream(muxer.get(), nullptr);
     if (!stream) throw std::runtime_error("Could not allocate a video stream.");
     requireResult(avcodec_parameters_from_context(stream->codecpar, codec.get()), "Could not configure the video stream");
+    if (settings.sampleAspectRatio) {
+      // MP4 writes its pixel aspect from the codec parameters. Matroska
+      // derives the display dimensions from the stream's sample aspect.
+      stream->codecpar->sample_aspect_ratio = sampleAspect;
+      stream->sample_aspect_ratio = sampleAspect;
+    }
     stream->time_base = inputBase;
     // A nominal Matroska DefaultDuration makes the muxer write explicit
     // BlockDuration fields when an actual packet duration differs from it.
@@ -321,7 +336,7 @@ struct VideoEncoder::Impl {
     candidate->pix_fmt = format;
     candidate->time_base = inputBase;
     candidate->framerate = settings.frameRate ? rational(*settings.frameRate) : AVRational{30, 1};
-    candidate->sample_aspect_ratio = {1, 1};
+    candidate->sample_aspect_ratio = sampleAspect;
     candidate->color_range = isH264 ? AVCOL_RANGE_MPEG : AVCOL_RANGE_JPEG;
     candidate->colorspace = isH264 ? AVCOL_SPC_BT709 : AVCOL_SPC_RGB;
     candidate->color_primaries = AVCOL_PRI_BT709;
@@ -514,6 +529,7 @@ struct VideoEncoder::Impl {
 
   VideoEncoderSettings settings;
   AVRational inputBase;
+  AVRational sampleAspect{1, 1};
   std::optional<detail::StagedFile> output;
   std::unique_ptr<AVIOContext, detail::FreeIo> io;
   std::unique_ptr<AVFormatContext, decltype(&avformat_free_context)> muxer{nullptr, avformat_free_context};

@@ -1,6 +1,7 @@
 #include "Container/media/CameraSessionReader.h"
 
 #include "Container/media/VideoHardwareTelemetry.h"
+#include "Container/media/VideoSampleAspectRatio.h"
 #include "Container/utility/Platform.h"
 
 #include <algorithm>
@@ -84,6 +85,12 @@ TimeBase readTimeBase(const Json& value) {
   constexpr auto maxTerm = (std::numeric_limits<std::int32_t>::max)();
   return {static_cast<std::int32_t>(number(field(value, "numerator"), "time base numerator", 1, maxTerm)),
           static_cast<std::int32_t>(number(field(value, "denominator"), "time base denominator", 1, maxTerm))};
+}
+
+VideoSampleAspectRatio readSampleAspectRatio(const Json& value) {
+  constexpr auto maxTerm = (std::numeric_limits<std::int32_t>::max)();
+  return {static_cast<std::int32_t>(number(field(value, "numerator"), "sample aspect numerator", 1, maxTerm)),
+          static_cast<std::int32_t>(number(field(value, "denominator"), "sample aspect denominator", 1, maxTerm))};
 }
 
 std::uint64_t regularFileSize(const fs::path& path) {
@@ -189,6 +196,7 @@ struct Segment {
   int64_t firstPts{};
   std::optional<int64_t> mediaBeginNs;
   std::vector<SourceDecodeSpan> sourceDecodeSpans;
+  std::optional<VideoSampleAspectRatio> sampleAspectRatio;
 
   [[nodiscard]] const VideoHardwareInfo* sourceDecodeHardware(std::uint64_t frameId) const {
     const auto next = std::ranges::upper_bound(sourceDecodeSpans, frameId, {}, &SourceDecodeSpan::firstFrameId);
@@ -370,6 +378,8 @@ void readSegment(Track& track, const fs::path& directory, const fs::path& path, 
   const auto width = number(field(receipt, "width"), "segment width", 1, 8192);
   const auto height = number(field(receipt, "height"), "segment height", 1, 8192);
   require(width * height <= 16'777'216, "committed segment exceeds the frame pixel limit");
+  const auto aspect = receipt.find("sampleAspectRatio");
+  const auto sampleAspectRatio = aspect == receipt.end() ? std::nullopt : std::optional{readSampleAspectRatio(*aspect)};
   const auto& calibrationId = field(receipt, "calibrationId");
   if (!calibrationId.is_null()) (void)text(calibrationId, "calibration ID", 128);
   const auto& calibration = field(receipt, "calibration");
@@ -424,7 +434,7 @@ void readSegment(Track& track, const fs::path& directory, const fs::path& path, 
   auto sourceDecodeSpans = readSourceDecodeSpans(receipt, frames, rtspReencode);
   track.segments.push_back({std::move(receipt), mediaPath, util::pathToUtf8(directory.filename()) + "/" + media, base,
                             track.frameCount, static_cast<std::size_t>(count), firstPts, track.mediaEndNs,
-                            std::move(sourceDecodeSpans)});
+                            std::move(sourceDecodeSpans), sampleAspectRatio});
   track.mediaEndNs = mediaPosition(track.segments.back(), lastPts + lastDuration);
   track.frameCount += static_cast<std::size_t>(count);
 }
@@ -553,6 +563,9 @@ VideoFrame checkedFrame(std::optional<VideoFrame> frame, const Segment& segment,
   require(frame->width == number(field(segment.metadata, "width"), "segment width") &&
           frame->height == number(field(segment.metadata, "height"), "segment height"),
           "decoded frame dimensions differ from its segment receipt");
+  // The muxer can round or omit a near-square aspect ratio. Use the exact source ratio if indexed.
+  if (segment.sampleAspectRatio)
+    frame->displayAspectRatio = segment.sampleAspectRatio->displayAspect(frame->width, frame->height);
   return std::move(*frame);
 }
 
@@ -741,6 +754,7 @@ CameraSessionSample CameraSessionReader::sample(std::int64_t sessionNanoseconds,
         const auto pts = signedNumber(row["frame"].at("outputPts"), "output PTS");
         sampled.frame = checkedFrame(decoder->seek(pts, stop), segment, pts);
         row["playbackDecodeHardware"] = videoHardwareTelemetry(sampled.frame->hardware);
+        row["displayAspectRatio"] = sampled.frame->displayAspectRatio;
       }
     } else {
       const auto gap = std::ranges::find_if(track.gaps, [sessionNanoseconds](const Gap& entry) {

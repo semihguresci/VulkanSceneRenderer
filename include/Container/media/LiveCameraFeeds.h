@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Container/media/VideoDecoder.h"
+#include "Container/media/VideoSampleAspectRatio.h"
 
 #include <nlohmann/json_fwd.hpp>
 
@@ -45,6 +46,7 @@ struct LiveCameraFrame {
   std::optional<VideoHardwareInfo> decodeHardware;
   // Display width / height of the source image, independent of preview size. Zero means unknown.
   double displayAspectRatio{};
+  VideoSampleAspectRatio sampleAspectRatio;
 };
 
 struct CameraFeedSnapshot {

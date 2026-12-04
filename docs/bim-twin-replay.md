@@ -48,6 +48,10 @@ supports `ffv1Matroska` (lossless RGB) or `h264Mp4`. Re-encoded segment PTS
 uses the chosen container's time grid. The index separately preserves source
 PTS, its rational time base, original acquisition and receipt clocks, source
 sequence and calibration where available, and exact mapped session intervals.
+Re-encoded segments carry the source pixel aspect ratio. An aspect change
+starts a new segment even when the coded dimensions stay the same. The
+optional `sampleAspectRatio` in a version 1 segment index keeps the exact
+source ratio for camera playback when the media container rounds or omits it.
 
 An explicit clock maps `sourceNs - sourceAnchorNs + sessionAnchorNs` into
 session time. `hostReceive` uses the viewer's monotonic receipt clock relative
@@ -78,8 +82,9 @@ at segment boundaries and reports unavailable ranges when media was missed.
 nanosecond time. Available frames use half-open time ranges. Before a start,
 through a gap, or for an unsynchronized track, the query returns that state.
 The optional PNG is written for an available selected frame after verifying
-its exact indexed media PTS. Inspecting the indexes and querying times without
-decoding work in the default build.
+its exact indexed media PTS. The PNG uses the coded dimensions and the decoded
+track reports its `displayAspectRatio`. Inspecting the indexes and querying
+times without decoding work in the default build.
 
 To link robot poses or sensor telemetry, add `telemetry` entries to the job
 with `kind` set to `twinRecording` or `telemetry`, a local `path`, and the same

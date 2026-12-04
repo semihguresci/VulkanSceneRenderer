@@ -2,6 +2,7 @@
 
 #include "Container/media/VideoDecoder.h"
 #include "Container/media/VideoHardware.h"
+#include "Container/media/VideoSampleAspectRatio.h"
 
 #include <optional>
 #include <span>
@@ -21,6 +22,8 @@ struct VideoEncoderSettings {
   uint64_t maxOutputBytes{32ull * 1024 * 1024 * 1024};
   // An absent override uses the configured encoding preference.
   std::optional<VideoHardwareOptions> hardware;
+  // Pixel width / height. An absent value uses square pixels.
+  std::optional<VideoSampleAspectRatio> sampleAspectRatio;
 };
 
 struct VideoEncoderTimestamp {
