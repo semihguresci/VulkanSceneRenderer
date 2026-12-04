@@ -20,6 +20,7 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -38,6 +39,11 @@ constexpr std::uint64_t indexLimit = 32 * 1024 * 1024;
 constexpr std::uint64_t manifestLimit = 64 * 1024;
 constexpr auto smallest = (std::numeric_limits<std::int64_t>::min)();
 constexpr auto largest = (std::numeric_limits<std::int64_t>::max)();
+
+class EncoderInitializationError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
 
 enum class Domain { Unmapped, HostReceive, Ros, Rtcp };
 
@@ -373,7 +379,12 @@ class TrackWriter {
 
   void fail(std::string_view reason) noexcept {
     terminal_.store(true, std::memory_order_relaxed);
-    failure_ = reason;
+    try {
+      ownedFailure_ = reason;
+      failure_ = ownedFailure_;
+    } catch (...) {
+      failure_ = "Camera recording failed.";
+    }
     if (segment_) {
       const auto media = segment_->mediaBytes;
       segment_.reset();
@@ -449,8 +460,17 @@ class TrackWriter {
       s.outputBase = s.muxer->outputTimeBase();
     } else {
       s.encoderBase = mp4 ? TimeBase{1, 90'000} : TimeBase{1, 1000};
-      s.encoder = std::make_unique<VideoEncoder>(s.stage, VideoEncoderSettings{.width = frame.width, .height = frame.height,
-          .timeBase = s.encoderBase, .encoding = settings_.encoding, .maxOutputBytes = limits_.segmentBytes}, &checkpointDevice_);
+      try {
+        s.encoder = std::make_unique<VideoEncoder>(s.stage, VideoEncoderSettings{.width = frame.width, .height = frame.height,
+            .timeBase = s.encoderBase, .encoding = settings_.encoding, .maxOutputBytes = limits_.segmentBytes}, &checkpointDevice_);
+      } catch (const std::system_error&) {
+        // Filesystem errors can include the staging path.
+        throw;
+      } catch (const std::invalid_argument& error) {
+        throw EncoderInitializationError(error.what());
+      } catch (const std::runtime_error& error) {
+        throw EncoderInitializationError(error.what());
+      }
       s.outputBase = s.encoder->outputTimeBase();
     }
     boundaryPending_ = false;
@@ -628,6 +648,7 @@ class TrackWriter {
   const char* gapReason_{"sourceGap"};
   std::atomic<bool> terminal_{};
   bool limited_{}, boundaryPending_{}, closed_{};
+  std::string ownedFailure_;
   std::string_view failure_, limitDetail_;
 };
 
@@ -662,6 +683,7 @@ class Recorder final : public CameraFeedObserver {
   void onFrame(std::size_t feed, const LiveCameraFrame& frame, std::span<const std::uint8_t> pixels,
                const RosCameraSnapshot* snapshot) noexcept override {
     try { writers_[feed]->frame(frame, pixels, snapshot); }
+    catch (const EncoderInitializationError& error) { writers_[feed]->fail(error.what()); }
     catch (...) { writers_[feed]->fail("Camera re-encoding or segment publication failed."); }
   }
   void onDiscontinuity(std::size_t feed) noexcept override {

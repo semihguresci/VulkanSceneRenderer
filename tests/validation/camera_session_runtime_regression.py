@@ -261,6 +261,21 @@ def encode_json(document):
     return json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
+def publish_ros_snapshot(snapshot, metadata, rgb):
+    header = encode_json(metadata)
+    staged = snapshot.with_suffix(".tmp")
+    staged.write_bytes(b"VSRCAM1\0" + struct.pack("<I", len(header)) + header + rgb)
+    for attempt in range(5):
+        try:
+            os.replace(staged, snapshot)
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.004)
+        else:
+            break
+
+
 CALIBRATION_ID = hashlib.sha256(encode_json({
     "opticalFrame": LATE_OPTICAL_FRAME, "width": WIDTH, "height": HEIGHT, "calibration": CALIBRATION,
 })).hexdigest()
@@ -275,7 +290,7 @@ def run_ros_fixture(snapshot, charts, stop):
         stamp = 42 * NANOSECONDS + previous * NANOSECONDS // LATE_RATE
         with Image.open(chart_path(charts, frame_id)) as image:
             rgb = image.tobytes()
-        header = encode_json({
+        publish_ros_snapshot(snapshot, {
             "schema": "container.ros-camera-snapshot", "version": 1, "robotId": LATE_ID[0], "cameraId": LATE_ID[1],
             "session": "01" * 16, "sequence": sequence, "width": WIDTH, "height": HEIGHT,
             "encoding": "rgb8", "opticalFrame": LATE_OPTICAL_FRAME, "acquisitionStamp": {
@@ -283,18 +298,7 @@ def run_ros_fixture(snapshot, charts, stop):
             },
             "receivedUnixNanoseconds": time.time_ns(), "calibrationId": CALIBRATION_ID,
             "calibration": CALIBRATION, "droppedImages": 0,
-        })
-        staged = snapshot.with_suffix(".tmp")
-        staged.write_bytes(b"VSRCAM1\0" + struct.pack("<I", len(header)) + header + rgb)
-        for attempt in range(5):
-            try:
-                os.replace(staged, snapshot)
-            except PermissionError:
-                if attempt == 4:
-                    raise
-                time.sleep(0.004)
-            else:
-                break
+        }, rgb)
         previous = sequence
         stop.wait(max(0.0, origin + sequence / LATE_RATE - time.monotonic()))
     return previous
@@ -613,18 +617,115 @@ def segment_limit(args, fixtures):
     return {"committedSegments": len(track["segments"]), "reopenedVisibleId": witness["decodedVisibleId"]}
 
 
+def ros_odd_h264(args):
+    robot = "ros-fixture"
+    cameras = (("odd", 161, 96, "h264Mp4"), ("even", 96, 96, "ffv1Matroska"))
+    stamp_ns = 125_000_000
+    color = (34, 162, 210)
+    feeds, tracks, snapshots = [], [], []
+    for camera, width, height, encoding in cameras:
+        optical_frame = camera + "_optical"
+        snapshot = args.output / f"{camera}.bin"
+        feeds.append({"robotId": robot, "cameraId": camera, "source": "ros2", "snapshot": snapshot.name,
+                      "opticalFrame": optical_frame, "staleMs": 600})
+        tracks.append({"robotId": robot, "cameraId": camera, "mode": "reencode", "encoding": encoding,
+                       "clock": {"domain": "ros", "sourceAnchorNs": 42 * NANOSECONDS, "sessionAnchorNs": 0,
+                                 "provenance": "fixtureCalibration"}})
+        calibration = {**CALIBRATION,
+                       "k": [150, 0, width / 2, 0, 150, height / 2, 0, 0, 1],
+                       "p": [150, 0, width / 2, 0, 0, 150, height / 2, 0, 0, 0, 1, 0],
+                       "roi": {**CALIBRATION["roi"], "width": width, "height": height}}
+        calibration_id = hashlib.sha256(encode_json({"opticalFrame": optical_frame, "width": width, "height": height,
+                                                     "calibration": calibration})).hexdigest()
+        metadata = {"schema": "container.ros-camera-snapshot", "version": 1, "robotId": robot, "cameraId": camera,
+                    "session": "01" * 16, "sequence": 1, "width": width, "height": height, "encoding": "rgb8",
+                    "opticalFrame": optical_frame, "acquisitionStamp": {"seconds": 42, "nanoseconds": stamp_ns},
+                    "calibrationId": calibration_id, "calibration": calibration, "droppedImages": 0}
+        snapshots.append((snapshot, metadata, bytes(color) * width * height))
+
+    write_json(args.output / "feeds.json", {"version": 1, "feeds": feeds})
+    job = args.output / "record-job.json"
+    write_json(job, {"version": 1, "cameraConfig": "feeds.json", "tracks": tracks})
+    session = args.output / "session"
+    failed_directory = session / "track-000"
+    status_path = failed_directory / "track.status.json"
+    log = args.output / "record-ros-odd-h264.log"
+    with ExitStack() as stack:
+        recorder = start(stack, args.output, log.stem, [args.renderer, "--record-camera-session", job, "8", session])
+        wait_recording(recorder, (session / "session.json").is_file, "the ROS session manifest")
+        path, metadata, pixels = snapshots[0]
+        publish_ros_snapshot(path, {**metadata, "receivedUnixNanoseconds": time.time_ns()}, pixels)
+        wait_recording(recorder, status_path.is_file, "the odd track's failed status", timeout=4.0)
+        published_failure = json.loads(status_path.read_bytes())
+        require(published_failure["state"] == "failed",
+                "The odd H.264 track must fail before the healthy camera publishes")
+        path, metadata, pixels = snapshots[1]
+        publish_ros_snapshot(path, {**metadata, "receivedUnixNanoseconds": time.time_ns()}, pixels)
+        require(recorder.wait(timeout=12) == 1, f"Expected a failed recording exit. See {log}")
+
+    summary = json.loads(log.read_bytes().splitlines()[-1])
+    odd_status, even_status = summary["tracks"]
+    require(summary["state"] == odd_status["state"] == "failed" and
+            "H.264 requires even video width and height." in odd_status["detail"],
+            f"Expected an actionable odd-dimension failure: {summary}")
+    require(json.loads(status_path.read_bytes()) == odd_status == published_failure,
+            "The persisted terminal failure differs from the CLI summary")
+    require(odd_status["observedFrames"] == 1 and
+            odd_status["writtenFrames"] == odd_status["segments"] == odd_status["committedBytes"] == 0 and
+            "encodeHardware" not in odd_status and "sourceDecodeHardware" not in odd_status and
+            list(failed_directory.iterdir()) == [status_path],
+            "The failed track must not publish media, partial files, segments, or hardware provenance")
+
+    identities = tuple((robot, camera) for camera, *_ in cameras)
+    recording = inspect_session(args, session)
+    indexed = index_tracks(recording, identities)
+    odd, even = (indexed[identity] for identity in identities)
+    require(recording["state"] == "failed" and not recording["incompleteTail"] and not odd["segments"] and
+            odd["recordingStatus"] == odd_status, "Reopening the session lost the track's terminal failure")
+    require(even_status["state"] == "complete" and even_status["writtenFrames"] == 1 and
+            even["recordingStatus"] == even_status, "The healthy camera failed to record alongside the rejected track")
+    segment, = even["segments"]
+    require((segment["codec"], segment["width"], segment["height"], segment["calibrationId"]) ==
+            ("ffv1", 96, 96, metadata["calibrationId"]), f"Incorrect FFV1 frame provenance: {segment}")
+    frame, = segment["frames"]
+    require(frame["sessionNs"] == stamp_ns and frame["sourceSequence"] == 1 and
+            frame["acquisition"] == {"clock": "ros", "nanoseconds": 42 * NANOSECONDS + stamp_ns, "source": "rosHeader"},
+            "The recorded frame lost its mapped ROS clock or sequence")
+    png = args.output / "healthy-ffv1-frame.png"
+    evidence = json.loads(command([args.renderer, "--sample-camera-session", session, str(stamp_ns), *identities[1], png]))
+    sampled = index_tracks(evidence, identities)
+    require(sampled[identities[1]]["status"] == "available" and sampled[identities[1]]["frame"] == frame and
+            sampled[identities[0]]["status"] == "empty" and sampled[identities[0]]["frame"] is None,
+            f"Could not sample only the healthy recorded frame: {evidence}")
+    with Image.open(png) as decoded:
+        require(decoded.size == (96, 96) and decoded.convert("RGB").getextrema() == tuple((value, value) for value in color),
+                "The healthy archived FFV1 frame did not decode to the source RGB pixels")
+    return {"summary": summary, "archive": recording, "sample": evidence, "samplePng": str(png)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ["mediamtx", "ffmpeg", "ffprobe", "output"]:
-        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    for name in ["mediamtx", "ffmpeg", "ffprobe"]:
+        parser.add_argument("--" + name, type=Path)
     parser.add_argument("--renderer", type=Path, help="Omit to verify the synthetic RTSP fixture only")
+    parser.add_argument("--ros-odd-h264", action="store_true", help="Test ROS H.264 dimension rejection without RTSP or FFmpeg tools")
     args = parser.parse_args()
+    if args.ros_odd_h264:
+        if args.renderer is None:
+            parser.error("--ros-odd-h264 requires --renderer")
+    elif any(getattr(args, name) is None for name in ("mediamtx", "ffmpeg", "ffprobe")):
+        parser.error("the RTSP fixture requires --mediamtx, --ffmpeg and --ffprobe")
     args.output = args.output.resolve()
     for name in ["mediamtx", "ffmpeg", "ffprobe", "renderer"]:
         executable = getattr(args, name)
         if executable is not None:
             setattr(args, name, executable.resolve(strict=True))
     args.output.mkdir(parents=True, exist_ok=False)
+    if args.ros_odd_h264:
+        write_json(args.output / "result.json", ros_odd_h264(args))
+        print(f"ROS H.264 dimension regression passed. Evidence written to {args.output}")
+        return
     fixtures = make_fixtures(args)
     if args.renderer is not None:
         report = {
