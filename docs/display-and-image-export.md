@@ -14,6 +14,8 @@ Expand **Export Image** and enter an output path without an extension:
 | Viewport PNG | Displayed image with tone mapping and grading, excluding the editor UI and its gizmos. Scene diagnostics such as selection outlines and enabled BIM floor-plan linework can still appear. |
 | Window PNG | Displayed image including enabled editor overlays. |
 
+Both display PNGs store the composited RGB image with opaque alpha.
+
 Each image has a `.capture.json` sidecar recording dimensions, color space,
 source, display settings, whether UI is included, the renderer build, and the
 primary scene graph, geometry, object data and material revisions. The build
