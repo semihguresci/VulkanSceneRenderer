@@ -104,6 +104,11 @@ template <typename HasDraws>
          hasDrawCommands(p.bim.coordinationClashMarkerDrawCommands);
 }
 
+[[nodiscard]] bool presentsReferenceBimMarkers(const FrameRecordParams &p) {
+  return isReferenceRayTechnique(p.runtime.activeTechnique) && !p.screenshot.sceneLinear &&
+         p.debug.displayMode == static_cast<uint32_t>(ui::GBufferViewMode::Lit);
+}
+
 [[nodiscard]] bool meshSelectionPresentationView(const FrameRecordParams &p) {
   const auto technique = p.runtime.activeTechnique;
   const auto mode = static_cast<ui::GBufferViewMode>(p.debug.displayMode);
@@ -1226,6 +1231,82 @@ void recordReferenceBimSectionOverlays(VkCommandBuffer cmd, const FrameRecordPar
       .debugOverlay = debugOverlay,
       .wireframeRasterModeSupported = p.debug.wireframeRasterModeSupported,
       .wireframeWideLinesSupported = p.debug.wireframeWideLinesSupported});
+}
+
+bool referenceBimMarkersNeedDepth(const FrameRecordParams &p) {
+  const auto &bim = p.bim;
+  const auto &markers = bim.coordinationMarkers;
+  return presentsReferenceBimMarkers(p) && markers.depthTest &&
+      ((markers.issueMarkersEnabled && hasDrawCommands(bim.coordinationIssueMarkerDrawCommands)) ||
+       (markers.clashMarkersEnabled && markers.clashDepthTest &&
+        hasDrawCommands(bim.coordinationClashMarkerDrawCommands)));
+}
+
+void recordReferenceBimMarkers(VkCommandBuffer cmd, const FrameRecordParams &p,
+                               VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
+                               bool resolvedDepthAvailable) {
+  if (!presentsReferenceBimMarkers(p) || !p.pushConstants.wireframe || !debugOverlay)
+    return;
+
+  const auto &bim = p.bim;
+  const auto &markers = bim.coordinationMarkers;
+  const bool issue = markers.issueMarkersEnabled && hasDrawCommands(bim.coordinationIssueMarkerDrawCommands);
+  const bool clash = markers.clashMarkersEnabled && hasDrawCommands(bim.coordinationClashMarkerDrawCommands);
+  if (!issue && !clash)
+    return;
+
+  const auto geometry = overlayGeometry(forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::BimScene),
+                                        bim.coordinationMarkerScene);
+  if (!geometry.descriptorSet || !geometry.vertexSlice.buffer || !geometry.indexSlice.buffer)
+    return;
+
+  WireframePushConstants pushConstants = *p.pushConstants.wireframe;
+  pushConstants.useUnjitteredCamera = 1u;
+  pushConstants.useObjectColor = 0u;
+  if (p.pushConstants.bindless) {
+    pushConstants.sectionPlaneEnabled = p.pushConstants.bindless->sectionPlaneEnabled;
+    pushConstants.sectionPlane = p.pushConstants.bindless->sectionPlane;
+  }
+  const auto displayColor = [&](glm::vec3 color) {
+    return p.postProcess.encodeSrgbOutput ? glm::convertLinearToSRGB(color) : color;
+  };
+
+  // Both markers are triangle wireframes. Use the same sampled-depth route as
+  // section grids, then draw X-ray markers with the ordinary display pipeline.
+  for (const bool depthTest : {true, false}) {
+    const bool drawIssue = issue && markers.depthTest == depthTest;
+    const bool drawClash = clash && (markers.depthTest && markers.clashDepthTest) == depthTest;
+    if (!drawIssue && !drawClash)
+      continue;
+
+    const auto layout = forwardRasterPipelineLayout(p, depthTest
+        ? ForwardRasterPipelineLayoutId::BimFloorPlanDisplay : ForwardRasterPipelineLayoutId::Wireframe);
+    if (!layout || (depthTest && (!resolvedDepthAvailable ||
+        !bindBimPresentationDepth(cmd, p, extent, layout, pushConstants))))
+      continue;
+
+    (void)recordBimLightingOverlayFrameCommands(cmd, {
+        .framebufferExtent = extent,
+        .coordinationIssueMarkers = {.enabled = drawIssue, .depthTest = depthTest,
+                                     .color = displayColor(markers.issueColor),
+                                     .opacity = markers.issueOpacity, .lineWidth = markers.issueLineWidth},
+        .coordinationClashMarkers = {.enabled = drawClash, .depthTest = depthTest,
+                                     .color = displayColor(markers.clashColor),
+                                     .opacity = markers.clashOpacity, .lineWidth = markers.clashLineWidth},
+        .draws = {.coordinationIssueMarkers = bim.coordinationIssueMarkerDrawCommands,
+                  .coordinationClashMarkers = bim.coordinationClashMarkerDrawCommands},
+        .coordinationMarkerGeometryReady = true,
+        .pipelines = {.wireframeDepth = depthTest
+            ? forwardRasterPipelineHandle(p, ForwardRasterPipelineId::BimSectionDisplayGridDepth) : VK_NULL_HANDLE,
+                      .wireframeNoDepth = depthTest ? VK_NULL_HANDLE
+            : p.pipelineHandle(RenderTechniqueId::ForwardRaster, kBimDisplayWireframePipeline)},
+        .wireframeLayout = layout,
+        .coordinationMarkers = geometry,
+        .wireframePushConstants = &pushConstants,
+        .debugOverlay = debugOverlay,
+        .wireframeRasterModeSupported = p.debug.wireframeRasterModeSupported,
+        .wireframeWideLinesSupported = p.debug.wireframeWideLinesSupported});
+  }
 }
 
 void recordBimXrayClashOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,

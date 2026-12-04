@@ -489,7 +489,7 @@ forwardRasterSceneDepthGeometryReady(const FrameRecordParams &p) {
 }
 
 [[nodiscard]] bool referenceOverlaysNeedDepth(const FrameRecordParams &p) {
-  return hasReferenceBimSectionOverlays(p) ||
+  return hasReferenceBimSectionOverlays(p) || referenceBimMarkersNeedDepth(p) ||
          (isReferenceRayTechnique(p.runtime.activeTechnique) && !p.screenshot.sceneLinear &&
           p.bim.floorPlan.enabled && p.bim.floorPlan.depthTest &&
           p.bim.floorPlanDrawCommands != nullptr && !p.bim.floorPlanDrawCommands->empty());
@@ -1100,6 +1100,7 @@ void recordForwardRasterPostProcessPass(
          if (resolvedDepthAvailable)
            recordReferenceBimSectionOverlays(passCmd, p, extent, sharedContext.debugOverlay());
          recordBimPresentationLineOverlays(passCmd, p, extent, sharedContext.debugOverlay(), resolvedDepthAvailable);
+         recordReferenceBimMarkers(passCmd, p, extent, sharedContext.debugOverlay(), resolvedDepthAvailable);
          recordBimXrayClashOverlay(passCmd, p, extent, sharedContext.debugOverlay());
          if (hasSelectionStroke)
            recordBimSelectionDisplay(passCmd, p, postProcessSets[0]);
