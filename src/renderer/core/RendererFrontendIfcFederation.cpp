@@ -2923,9 +2923,11 @@ void RendererFrontend::processIfcFederationUi() {
             radius = static_cast<float>(std::max(0.15, glm::length(upper - lower)));
           }
         }
-        if (subs_.cameraController) {
+        if (beginViewportNavigation()) {
           subs_.cameraController->setSelectionPivotOverride({.center = glm::vec3(center), .radius = radius, .valid = true});
           subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
+          refreshCameraData();
+          gui.setStatusMessage({});
         }
         break;
       }
