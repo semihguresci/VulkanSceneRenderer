@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -40,6 +41,11 @@ struct LiveRobotSensorFrame {
   std::vector<float> lidarRangesMeters;
   std::vector<std::uint8_t> rgbRgba;
   std::vector<float> depthMeters;
+};
+
+class LiveRobotSensorFormatError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
 };
 
 // Reads one complete atomic snapshot. Misses are quiet NaNs in depth and LiDAR.

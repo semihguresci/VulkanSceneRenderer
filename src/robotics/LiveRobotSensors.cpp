@@ -27,7 +27,7 @@ constexpr double fullTurn = 2.0 * std::numbers::pi;
 constexpr float noReturn = std::numeric_limits<float>::quiet_NaN();
 
 [[noreturn]] void invalid(std::string_view field, std::string_view reason) {
-  throw std::runtime_error("Live robot sensors " + std::string(field) + " " + std::string(reason));
+  throw LiveRobotSensorFormatError("Live robot sensors " + std::string(field) + " " + std::string(reason));
 }
 
 const Json& field(const Json& object, std::string_view name) {
@@ -182,10 +182,12 @@ float decodeDepth(const std::uint8_t* bytes) {
 
 LiveRobotSensorFrame readLiveRobotSensorFrame(const std::filesystem::path& path) {
   std::ifstream input(path, std::ios::binary);
-  if (!input) invalid("snapshot", "could not be opened");
+  if (!input) throw std::runtime_error("Live robot sensors snapshot could not be opened");
 
   std::vector<char> line(maxHeaderBytes + 1);
-  if (!input.getline(line.data(), static_cast<std::streamsize>(line.size())) || input.eof())
+  input.getline(line.data(), static_cast<std::streamsize>(line.size()));
+  if (input.bad()) throw std::runtime_error("Live robot sensors header could not be read");
+  if (!input || input.eof())
     invalid("header", "is missing its line terminator or exceeds 256 KiB");
   const auto end = line.begin() + input.gcount() - 1;
   if (std::find(line.begin(), end, '\0') != end) invalid("header", "contains a NUL byte");
@@ -196,9 +198,13 @@ LiveRobotSensorFrame readLiveRobotSensorFrame(const std::filesystem::path& path)
   const auto pixels = std::size_t(result.width) * result.height;
   const auto rgbBytes = pixels * 3;
   std::vector<std::uint8_t> payload(rgbBytes + pixels * 4);
-  if (!input.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size())))
+  input.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+  if (input.bad()) throw std::runtime_error("Live robot sensors image payload could not be read");
+  if (!input)
     invalid("image payload", "is incomplete");
-  if (input.peek() != std::char_traits<char>::eof() || input.bad())
+  const bool hasExtraPayload = input.peek() != std::char_traits<char>::eof();
+  if (input.bad()) throw std::runtime_error("Live robot sensors image payload could not be read");
+  if (hasExtraPayload)
     invalid("image payload", "does not match the declared dimensions");
 
   result.rgbRgba.resize(pixels * 4);

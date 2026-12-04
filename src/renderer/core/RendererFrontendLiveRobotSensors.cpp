@@ -43,29 +43,50 @@ ImVec4 sensorColor(uint32_t rgb, bool linearOutput) {
   return {channel(16), channel(8), channel(0), 1.f};
 }
 
+struct SnapshotVersion {
+  FileTime modified;
+  uintmax_t bytes{};
+  bool operator==(const SnapshotVersion&) const = default;
+};
+
 struct SnapshotRead {
-  std::optional<FileTime> time;
+  std::optional<SnapshotVersion> version;
   std::shared_ptr<const Frame> frame;
   std::string error;
 };
 
-SnapshotRead readSnapshot(const std::filesystem::path& path, std::optional<FileTime> previous) {
+std::optional<SnapshotRead> readSnapshot(const std::filesystem::path& path,
+                                         std::optional<SnapshotVersion> previous) {
   std::error_code error;
-  const auto modified = std::filesystem::last_write_time(path, error);
+  const auto version = [&] {
+    SnapshotVersion stamp{std::filesystem::last_write_time(path, error)};
+    if (!error)
+      stamp.bytes = std::filesystem::file_size(path, error);
+    return stamp;
+  };
+  const auto observed = version();
   if (error == std::errc::no_such_file_or_directory)
-    return {};
+    return SnapshotRead{};
   if (error)
-    return {{}, {}, error.message()};
-  if (modified == previous)
-    return {modified, {}, {}};
+    return SnapshotRead{.error = error.message()};
+  if (previous == observed)
+    return std::nullopt;
+
+  SnapshotRead result;
   try {
-    auto frame = std::make_shared<Frame>(robotics::readLiveRobotSensorFrame(path));
-    if (std::filesystem::last_write_time(path, error) != modified || error)
-      return {previous, {}, {}};
-    return {modified, std::move(frame), {}};
+    result.frame = std::make_shared<Frame>(robotics::readLiveRobotSensorFrame(path));
+  } catch (const robotics::LiveRobotSensorFormatError& issue) {
+    result.error = issue.what();
+  } catch (const std::invalid_argument& issue) {
+    result.error = issue.what();
   } catch (const std::exception& issue) {
-    return {modified, {}, issue.what()};
+    // Opening or reading the version may succeed on a later poll.
+    return SnapshotRead{.error = issue.what()};
   }
+  if (version() != observed || error)
+    return std::nullopt;
+  result.version = observed;
+  return result;
 }
 
 bool matchesModel(const BimManager* model, const Frame& frame) {
@@ -277,8 +298,8 @@ void drawLidar(const Frame& frame, bool compact, bool linearOutput) {
 } // namespace
 
 struct RendererFrontend::LiveRobotSensorState {
-  std::future<SnapshotRead> read;
-  std::optional<FileTime> watched;
+  std::future<std::optional<SnapshotRead>> read;
+  std::optional<SnapshotVersion> watched;
   Clock::time_point pollAgain{};
   Clock::time_point uploadAgain{};
   std::shared_ptr<const Frame> latest, shown;
@@ -324,17 +345,16 @@ void RendererFrontend::processLiveRobotSensors() {
       !svc_.allocationManager.textureImageMatches(state.textures[0]))
     retireLiveRobotPreviews();
   if (state.read.valid() && state.read.wait_for(0ms) == std::future_status::ready) {
-    auto result = state.read.get();
-    if (result.time != state.watched || !result.error.empty())
-      state.readError = std::move(result.error);
-    state.watched = result.time;
-    if (result.frame && (!state.latest || result.frame->session != state.latest->session ||
-                         result.frame->sequence > state.latest->sequence)) {
-      const auto fileAge = FileTime::clock::now() - *result.time;
-      state.latestAt = now - std::clamp(std::chrono::duration_cast<Clock::duration>(fileAge),
-          Clock::duration::zero(), std::chrono::duration_cast<Clock::duration>(lateAfter * 2));
-      state.latest = std::move(result.frame);
-      state.readError.clear();
+    if (auto result = state.read.get()) {
+      state.readError = std::move(result->error);
+      state.watched = result->version;
+      if (result->frame && (!state.latest || result->frame->session != state.latest->session ||
+                            result->frame->sequence > state.latest->sequence)) {
+        const auto fileAge = FileTime::clock::now() - result->version->modified;
+        state.latestAt = now - std::clamp(std::chrono::duration_cast<Clock::duration>(fileAge),
+            Clock::duration::zero(), std::chrono::duration_cast<Clock::duration>(lateAfter * 2));
+        state.latest = std::move(result->frame);
+      }
     }
   }
   if (!state.read.valid() && now >= state.pollAgain) {
