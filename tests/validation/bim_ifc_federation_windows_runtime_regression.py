@@ -165,6 +165,8 @@ REQUEST = r'''
           if (action == "export-survey-deviation") return Command::ExportSurveyDeviation;
           if (action == "register-neural-capture") return Command::RegisterNeuralCapture;
           if (action == "neural-capture-visibility") return Command::SetNeuralCaptureVisibility;
+          if (action == "frame-neural-capture") return Command::FrameNeuralCapture;
+          if (action == "preview-neural-camera") return Command::PreviewNeuralCamera;
           throw std::runtime_error("Unknown IFC federation probe action");
         };
         request = ui::IfcSourcesRequest{
@@ -2466,43 +2468,108 @@ def check_neural_fit(state, key, expected):
     return layer
 
 
-def capture_neural_views(editor, work, prefix):
+def capture_neural_color_centers(editor, work, prefix):
     import numpy as np
     from PIL import Image
 
     def screenshot(label):
-        path = work / f'{prefix}-{label}.png'
+        path = work / f'{prefix}{label}.png'
         editor.command('screenshot', path=str(path))
         with Image.open(wait_for_png(editor, path)) as image:
             return np.array(image.convert('RGB'), dtype=np.int16)
 
+    editor.command('snapshot')
+    shown = screenshot('')
+    wait_operation(editor, 'neural-capture-visibility', sourceKey=NEURAL_KEY, visible=False)
+    editor.command('snapshot')
+    hidden = screenshot('-without-capture')
+    wait_operation(editor, 'neural-capture-visibility', sourceKey=NEURAL_KEY, visible=True)
+    assert shown.shape == hidden.shape, (shown.shape, hidden.shape)
+    changed = np.max(np.abs(shown - hidden), axis=2) > 25
+    red, green, blue = np.moveaxis(shown, -1, 0)
+    colors = ((red > green + 35) & (blue > green + 35), (green > red + 35) & (blue > red + 35))
+    centers = []
+    for color in colors:
+        rows, columns = np.nonzero(changed & color)
+        assert len(columns) >= 5, (prefix, len(columns))
+        centers.append((float(columns.mean()), float(rows.mean())))
+    assert centers[1][0] - centers[0][0] > 12, (prefix, centers)
+    midpoint = tuple((first + second) / 2 for first, second in zip(*centers, strict=True))
+    assert math.dist(midpoint, (shown.shape[1] / 2, shown.shape[0] / 2)) < 20, (prefix, centers)
+    return centers
+
+
+def capture_neural_views(editor, work, prefix):
     positions = {}
     x, y, z = NEURAL_PROJECT_ORIGIN
     for label, distance in (('overview', 26), ('close', 4.5)):
         editor.command('aim', eye=(x, y + .2 * distance, z + distance), yaw=90,
                        pitch=-math.degrees(math.atan(.2)))
-        editor.command('snapshot')
-        shown = screenshot(label)
-        wait_operation(editor, 'neural-capture-visibility', sourceKey=NEURAL_KEY, visible=False)
-        editor.command('snapshot')
-        hidden = screenshot(f'{label}-without-capture')
-        wait_operation(editor, 'neural-capture-visibility', sourceKey=NEURAL_KEY, visible=True)
-        assert shown.shape == hidden.shape, (shown.shape, hidden.shape)
-        changed = np.max(np.abs(shown - hidden), axis=2) > 25
-        red, green, blue = np.moveaxis(shown, -1, 0)
-        colors = ((red > green + 35) & (blue > green + 35), (green > red + 35) & (blue > red + 35))
-        centers = []
-        for color in colors:
-            rows, columns = np.nonzero(changed & color)
-            assert len(columns) >= 5, (prefix, label, len(columns))
-            centers.append((float(columns.mean()), float(rows.mean())))
-        assert centers[1][0] - centers[0][0] > 12, (prefix, label, centers)
-        midpoint = tuple((first + second) / 2 for first, second in zip(*centers, strict=True))
-        assert math.dist(midpoint, (shown.shape[1] / 2, shown.shape[0] / 2)) < 20, (prefix, label, centers)
-        positions[label] = centers
+        positions[label] = capture_neural_color_centers(editor, work, f'{prefix}-{label}')
     overview, close = positions['overview'], positions['close']
     assert abs(close[0][0] - close[1][0]) > 3 * abs(overview[0][0] - overview[1][0]), positions
     return positions
+
+
+def verify_neural_capture_framing(editor, work, authored_eye):
+    center = NEURAL_PROJECT_ORIGIN
+    original = editor.command('capture-viewpoint', name='neural-frame-original')
+    capture = neural_layer(original, NEURAL_KEY)
+    generation = original['generation']
+    preview = {'layer': NEURAL_KEY, 'name': 'entrance-camera-01'}
+    blocked_message = 'Deactivate the render setup before navigating the viewport.'
+
+    def frame():
+        request = editor.command('frame-neural-capture', sourceKey=NEURAL_KEY)
+        assert not request['failed'], request
+        assert request['generation'] == generation and request['selected'] == original['selected'], request
+        assert neural_layer(request, NEURAL_KEY) == capture, request
+        return editor.command('site-map-camera')
+
+    def frame_center(state):
+        assert state['authoredCamera'] == -1 and 'camera' not in state['neuralCaptures'], state
+        assert state['status'] != blocked_message, state
+        require_section_point_visible(state, center)
+        pixel = project_section_point(state, center)
+        extent = state['framebufferSize']
+        assert math.dist(pixel, (extent[0] * .5, extent[1] * .5)) < 1., (pixel, state)
+
+    authored = editor.command('site-map-camera', sourceNode=1)
+    assert authored['authoredCamera'] == 1, authored
+    point(authored['camera']['position'], authored_eye)
+    assert project_section_point(authored, center)[0] > authored['framebufferSize'][0], authored
+    framed = frame()
+    frame_center(framed)
+    assert framed['camera'] != authored['camera'], framed
+    capture_neural_color_centers(editor, work, 'framed-from-authored-camera')
+    after_capture = editor.command('site-map-camera')
+    assert after_capture['camera'] == framed['camera'], after_capture
+    generation = after_capture['generation']
+
+    editor.command('site-map-camera', sourceNode=1)
+    locked = editor.command('site-map-camera', setup='lock')
+    assert locked['activeSetup'] == 'Site map camera test' and locked['authoredCamera'] == 1, locked
+    blocked = frame()
+    assert blocked['activeSetup'] == locked['activeSetup'] and blocked['authoredCamera'] == 1, blocked
+    assert blocked['camera'] == locked['camera'] and blocked['status'] == blocked_message, blocked
+
+    editor.command('preview-neural-camera', sourceKey=NEURAL_KEY, name=preview['name'])
+    calibrated = editor.command('site-map-camera')
+    assert calibrated['neuralCaptures']['camera'] == preview and calibrated['camera'] != locked['camera'], calibrated
+    kept = frame()
+    assert kept['activeSetup'] == locked['activeSetup'] and kept['authoredCamera'] == 1, kept
+    assert kept['neuralCaptures']['camera'] == preview and kept['camera'] == calibrated['camera'], kept
+    assert kept['status'] == blocked_message, kept
+
+    unlocked = editor.command('site-map-camera', setup='unlock')
+    assert unlocked['activeSetup'] is None and unlocked['neuralCaptures']['camera'] == preview, unlocked
+    revealed = frame()
+    frame_center(revealed)
+    assert revealed['camera'] != unlocked['camera'], revealed
+    capture_neural_color_centers(editor, work, 'framed-from-calibrated-preview')
+    assert editor.command('site-map-camera')['camera'] == revealed['camera']
+    restored = editor.command('restore-viewpoint', name='neural-frame-original')
+    assert restored['viewpointRestored'], restored
 
 
 def exercise_neural_capture(probe, work, expected_revision):
@@ -2547,7 +2614,11 @@ def exercise_neural_capture(probe, work, expected_revision):
     assert [camera['id'] for camera in capture['cameras']] == ['entrance-camera-01'], capture
     assert not Path(persisted['path']).is_absolute(), persisted
 
-    with running_editor(probe, work / 'editor-reopen', settings, expected_revision) as editor:
+    camera_path = work / 'neural-frame-camera.gltf'
+    authored_eye = [0., NEURAL_PROJECT_ORIGIN[1], NEURAL_PROJECT_ORIGIN[2] + 20.]
+    reopen_settings = section_camera_settings(settings, camera_path, authored_eye)
+    authored_digest = digest(camera_path)
+    with running_editor(probe, work / 'editor-reopen', reopen_settings, expected_revision) as editor:
         reopened = wait_operation(editor, 'open', path=str(workspace))
         wait_site_map_preview(editor, reopened)
         check_context(editor, reopened, arch_key, ground_key)
@@ -2557,6 +2628,7 @@ def exercise_neural_capture(probe, work, expected_revision):
         for label in project_before:
             for created, reopened in zip(project_before[label], project_after[label], strict=True):
                 assert math.dist(created, reopened) <= 2, (label, created, reopened)
+        verify_neural_capture_framing(editor, work, authored_eye)
 
         supplied = wait_operation(editor, 'register-neural-capture', path=str(cases['supplied']))
         check_neural_fit(supplied, 'supplied-capture', transform)
@@ -2572,7 +2644,8 @@ def exercise_neural_capture(probe, work, expected_revision):
             assert not layer['renderable'] and layer['checkRms'].get('verticalMetres') is None, layer
             assert layer['checkRms']['horizontalMetres'] < 1e-7, layer
             check_neural_fit(unresolved, NEURAL_KEY, transform)
-    print(f'Neural capture, IFC, georeferenced terrain and orthophoto verified in {work}. '
+    assert digest(camera_path) == authored_digest
+    print(f'Neural capture, IFC, georeferenced terrain, orthophoto and guarded authored-camera framing verified in {work}. '
           f'Viewport color centers before reopen {project_before}, after reopen {project_after}.', flush=True)
 
 
