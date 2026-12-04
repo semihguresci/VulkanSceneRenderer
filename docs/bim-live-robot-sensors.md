@@ -355,6 +355,8 @@ recorded session when `--renderer` is set.
 Run with `--startup-profile-recovery` to start the RTSP publication in 4:4:4
 and switch to 4:2:0. The test compares the timed frames in forced Vulkan,
 Automatic and software modes and checks the independent CUDA selection.
+Pass `--no-video-icd FILE` to include a Vulkan implementation without video
+extensions in the same test.
 
 To test a pixel aspect change at fixed coded dimensions, replace
 `--include-in-order` with `--aspect-ratio vulkan`.
