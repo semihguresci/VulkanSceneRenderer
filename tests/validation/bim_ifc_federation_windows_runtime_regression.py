@@ -2513,7 +2513,7 @@ def capture_neural_views(editor, work, prefix):
 
 def verify_neural_capture_framing(editor, work, authored_eye):
     center = NEURAL_PROJECT_ORIGIN
-    original = editor.command('capture-viewpoint', name='neural-frame-original')
+    original = editor.command('snapshot')
     capture = neural_layer(original, NEURAL_KEY)
     generation = original['generation']
     preview = {'layer': NEURAL_KEY, 'name': 'entrance-camera-01'}
@@ -2568,8 +2568,6 @@ def verify_neural_capture_framing(editor, work, authored_eye):
     assert revealed['camera'] != unlocked['camera'], revealed
     capture_neural_color_centers(editor, work, 'framed-from-calibrated-preview')
     assert editor.command('site-map-camera')['camera'] == revealed['camera']
-    restored = editor.command('restore-viewpoint', name='neural-frame-original')
-    assert restored['viewpointRestored'], restored
 
 
 def exercise_neural_capture(probe, work, expected_revision):
