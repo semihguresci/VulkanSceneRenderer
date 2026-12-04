@@ -52,7 +52,20 @@ REQUEST = r'''
       action = data.at("action").get<std::string>();
       if (data.contains("observedSurveySamples"))
         observedSurveySamples = data.at("observedSurveySamples").get<std::vector<uint32_t>>();
-      if (action == "aim") {
+      if (action == "site-map-camera") {
+        using Setup = container::temporal::CaptureRenderSetup;
+        using Action = Setup::Action;
+        if (data.contains("sourceNode") && !setGltfCameraNode(data.at("sourceNode").get<size_t>()))
+          throw std::runtime_error("Could not select the test camera.");
+        const auto setup = data.value("setup", std::string{});
+        if (setup == "lock") {
+          applyCaptureRenderSetup(Setup{Action::Capture, "Site map camera test"});
+          applyCaptureRenderSetup(Setup{Action::Activate, "Site map camera test"});
+        } else if (setup == "unlock") {
+          applyCaptureRenderSetup(Setup{Action::Deactivate});
+        }
+        if (data.contains("sourceNode") || !setup.empty()) refreshCameraData();
+      } else if (action == "aim") {
         auto* camera = subs_.cameraController ? subs_.cameraController->camera() : nullptr;
         if (!camera) throw std::runtime_error("The probe could not find the active camera.");
         const auto eye = data.at("eye").get<std::array<float, 3>>();
@@ -693,6 +706,18 @@ OBSERVATION = r'''
       const auto box = effectiveSceneBoxClip();
       response["terrainClipping"] = {{"box", box.boxClipEnabled != 0}, {"inverted", box.boxClipInvert != 0},
           {"section", captureSectionPlane_.has_value()}};
+    }
+    if (action == "site-map-camera") {
+      const auto capture = captureTelemetry();
+      response["camera"] = capture.at("camera");
+      response["authoredCamera"] = capture.at("gltfCameraAuthoring").at("selectedSourceNode");
+      response["status"] = gui.statusMessage();
+      response["activeSetup"] = capture.at("renderSetup").at("active");
+      response["centralFramebuffer"] = {measurementRegionViewport_.x, measurementRegionViewport_.y,
+          measurementRegionViewport_.z, measurementRegionViewport_.w};
+      response["centralFramebufferExtent"] = {measurementRegionExtent_.x, measurementRegionExtent_.y};
+      if (const auto rect = gui.ifcSiteMapPanelFramebufferBounds(glm::dvec2(extent.width, extent.height)))
+        response["floatingMapPanel"] = {rect->x, rect->y, rect->z, rect->w};
     }
     appendNeuralCaptureTelemetry(response);
     std::ofstream output("project-response-" + std::to_string(sequence++) + ".json", std::ios::binary);
@@ -2461,6 +2486,8 @@ def exercise_neural_capture(probe, work, expected_revision):
 
 
 def exercise_site_map(probe, work, expected_revision):
+    from bim_service_routes_runtime_regression import write_camera
+
     models = work / 'models'
     reviews = work / 'review'
     models.mkdir(parents=True)
@@ -2589,10 +2616,59 @@ def exercise_site_map(probe, work, expected_revision):
             path = Path(layer['path'])
             assert not path.is_absolute() and (workspace.parent / path).resolve() == original, layer
 
-    with running_editor(probe, work / 'editor-map-reopen', settings, expected_revision) as editor:
+    camera_path = models / 'site-map-camera.gltf'
+    write_camera(camera_path)
+    authored_eye = [0., 2., 35.]
+    asset = json.loads(camera_path.read_bytes())
+    asset['nodes'][1]['translation'] = authored_eye
+    camera_path.write_text(json.dumps(asset), encoding='utf-8')
+    env, flags = settings
+    reopen_settings = env, [*flags, '--model', str(camera_path), '--import-scale', '1']
+    with running_editor(probe, work / 'editor-map-reopen', reopen_settings, expected_revision) as editor:
         restored = wait_site_map_preview(editor, wait_operation(editor, 'open', path=str(workspace)))
         assert restored['siteMap']['layers'] == current['siteMap']['layers'], restored
         assert restored['siteMap']['pick'] == final_selection, restored
+
+        def project_marker(state):
+            matrix = state['camera']['unjitteredViewProjColumns']
+            clip = [sum(column[row] * value for column, value in zip(matrix, (*project, 1.), strict=True))
+                    for row in range(4)]
+            assert clip[3] > 0., clip
+            return [value / clip[3] for value in clip[:3]]
+
+        before = editor.command('site-map-camera', sourceNode=1)
+        assert before['authoredCamera'] == 1, before
+        point(before['camera']['position'], authored_eye)
+        before_marker = project_marker(before)
+        assert before_marker[0] > 1. and 0. < before_marker[2] < 1., before_marker
+        locked = editor.command('site-map-camera', setup='lock')
+        assert locked['activeSetup'] == 'Site map camera test' and locked['authoredCamera'] == 1, locked
+        protected_pick = locate_site_map(editor, control)
+        check_map_location(protected_pick, control, planning_key, '42')
+        point(protected_pick['projectMetres'], project)
+        blocked = editor.command('site-map-camera')
+        assert blocked['activeSetup'] == locked['activeSetup'] and blocked['camera'] == locked['camera'], blocked
+        assert blocked['status'] == 'Deactivate the render setup before navigating the viewport.', blocked
+        unlocked = editor.command('site-map-camera', setup='unlock')
+        assert unlocked['activeSetup'] is None and unlocked['authoredCamera'] == 1, unlocked
+
+        revealed = locate_site_map(editor, control)
+        check_map_location(revealed, control, planning_key, '42')
+        point(revealed['projectMetres'], project)
+        after = editor.command('site-map-camera')
+        assert after['authoredCamera'] == -1, after
+        x, y, depth = project_marker(after)
+        assert math.isclose(depth, before_marker[2], rel_tol=0., abs_tol=1e-5), (depth, before_marker)
+        for old, new in zip(before['camera']['unjitteredViewProjColumns'][:3],
+                            after['camera']['unjitteredViewProjColumns'][:3], strict=True):
+            assert all(math.isclose(a, b, rel_tol=0., abs_tol=1e-5) for a, b in zip(old, new, strict=True)), (old, new)
+        width, height = after['framebufferSize']
+        left, top, right, bottom = (after['centralFramebuffer']
+                                    if after['centralFramebufferExtent'] == [width, height] else (0, 0, width, height))
+        pixel = ((x * .5 + .5) * width, (.5 - y * .5) * height)
+        assert left <= pixel[0] < right and top <= pixel[1] < bottom, (pixel, after)
+        if panel := after.get('floatingMapPanel'):
+            assert not (panel[0] <= pixel[0] < panel[2] and panel[1] <= pixel[1] < panel[3]), (pixel, panel)
 
         # Moving a pixel origin without modifying the PNG or the world-file byte length must invalidate that layer.
         sidecar = image.with_suffix('.pgw')
@@ -2610,7 +2686,7 @@ def exercise_site_map(probe, work, expected_revision):
 
     print('Site map replay verified linked plan and 3D terrain evidence, separate imagery and elevation gaps, '
           'GIS-converted CRS alignment, typed feature attributes, persisted order, styles, and selection, '
-          'and world-file revision detection.', flush=True)
+          'authored-camera reveal, and world-file revision detection.', flush=True)
 
 
 def write_regional_budget_overlay(path):
