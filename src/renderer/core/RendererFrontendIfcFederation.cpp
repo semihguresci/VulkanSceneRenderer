@@ -1759,6 +1759,7 @@ void RendererFrontend::revealSiteMapPoint(glm::dvec3 world) {
 
   const auto uncovered = panel ? UncoveredMapViewport(viewport, *panel) : viewport;
   if (uncovered.x >= uncovered.z || uncovered.y >= uncovered.w) return;
+  if (!beginViewportNavigation()) return;
   const glm::dvec2 center = (glm::dvec2(uncovered.x, uncovered.y) + glm::dvec2(uncovered.z, uncovered.w)) * 0.5 / pixels;
   const glm::dvec2 target(2.0 * center.x - 1.0, 1.0 - 2.0 * center.y);
   const auto aspect = static_cast<float>(pixels.x / pixels.y);
@@ -1767,6 +1768,8 @@ void RendererFrontend::revealSiteMapPoint(glm::dvec3 world) {
     camera->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
     (void)camera->panPointToNdc(glm::vec3(world), target, aspect);
   }
+  refreshCameraData();
+  subs_.guiManager->setStatusMessage({});
 }
 
 struct RendererFrontend::IfcFederationSession {
