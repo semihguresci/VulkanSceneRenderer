@@ -39,10 +39,15 @@ struct HardwareVideoProfile {
   bool operator==(const HardwareVideoProfile&) const = default;
 };
 
-// Empty means the Vulkan queue and profile are supported. A codec's own
+struct HardwareVideoProfileCheck {
+  std::string reason;
+  bool definitive{}; // The query established an unsupported capability.
+};
+
+// An empty reason means the Vulkan queue and profile are supported. A codec's own
 // initialization still verifies the actual stream parameters. CUDA codecs
 // query capabilities through libavcodec and do not use Vulkan's profile API.
-[[nodiscard]] std::string checkHardwareVideoProfile(const HardwareDevice& device,
+[[nodiscard]] HardwareVideoProfileCheck checkHardwareVideoProfile(const HardwareDevice& device,
     VideoHardwareDirection direction, const HardwareVideoProfile& profile);
 
 } // namespace container::video

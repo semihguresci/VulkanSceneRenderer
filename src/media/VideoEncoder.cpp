@@ -11,6 +11,7 @@
 #include <deque>
 #include <limits>
 #include <string_view>
+#include <variant>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -252,8 +253,12 @@ void convertToBt709(std::span<const uint8_t> rgba, AVFrame& frame) noexcept {
 } // namespace
 
 struct VideoEncoderDevice::Impl {
+  struct RejectedProfile {
+    HardwareVideoProfile profile;
+    std::string reason, vulkanDeviceUuid;
+  };
   std::string selector;
-  HardwareDevice device;
+  std::variant<HardwareDevice, RejectedProfile> state;
 };
 
 struct VideoEncoder::Impl {
@@ -339,15 +344,7 @@ struct VideoEncoder::Impl {
 
   void initializeHardwareCodec(const AVCodec& encoder, VideoHardwareBackend backend,
                                const HardwareEncodingProfile& profile, const HardwareDevice& device) {
-    if (backend == VideoHardwareBackend::Vulkan)
-      hardwareInfo.vulkanDeviceUuid = device.vulkanDeviceUuid;
     try {
-      const HardwareVideoProfile streamProfile{
-          .codec = AV_CODEC_ID_H264, .profile = profile.h264Profile, .pixelFormat = AV_PIX_FMT_NV12,
-          .width = settings.width, .height = settings.height};
-      if (auto reason = checkHardwareVideoProfile(device, VideoHardwareDirection::Encode, streamProfile); !reason.empty())
-        throw std::runtime_error(std::move(reason));
-
       auto candidate = makeCodec(&encoder, profile.pixelFormat, true);
       candidate->sw_pix_fmt = AV_PIX_FMT_NV12;
       candidate->gop_size = 60;
@@ -388,14 +385,43 @@ struct VideoEncoder::Impl {
           std::string("This FFmpeg build lacks the ") + profile.encoder + " hardware frame encoder."));
 
     const bool retainDevice = checkpointDevice && backend == VideoHardwareBackend::Vulkan;
-    if (checkpointDevice && checkpointDevice->impl_) {
-      if (retainDevice && checkpointDevice->impl_->selector == options.device) {
-        try {
-          initializeHardwareCodec(*encoder, backend, profile, checkpointDevice->impl_->device);
-          return;
-        } catch (const std::runtime_error&) {
-          // A stale device must not prevent a fresh attempt at this checkpoint.
+    const HardwareVideoProfile streamProfile{
+        .codec = AV_CODEC_ID_H264, .profile = profile.h264Profile, .pixelFormat = AV_PIX_FMT_NV12,
+        .width = settings.width, .height = settings.height};
+    using Checkpoint = VideoEncoderDevice::Impl;
+    const auto tryInitialize = [&](const HardwareDevice& device, bool reused) {
+      if (backend == VideoHardwareBackend::Vulkan) hardwareInfo.vulkanDeviceUuid = device.vulkanDeviceUuid;
+      const auto capability = checkHardwareVideoProfile(device, VideoHardwareDirection::Encode, streamProfile);
+      if (!capability.reason.empty()) {
+        auto reason = describeHardwareVideoFailure(backend, device.name, capability.reason);
+        if (retainDevice && capability.definitive && !device.vulkanDeviceUuid.empty()) {
+          Checkpoint::RejectedProfile rejected{streamProfile, reason, device.vulkanDeviceUuid};
+          checkpointDevice->impl_ = std::make_unique<Checkpoint>(Checkpoint{options.device, std::move(rejected)});
+          throw std::runtime_error(std::move(reason));
         }
+        if (reused) return false;
+        throw std::runtime_error(std::move(reason));
+      }
+      try {
+        initializeHardwareCodec(*encoder, backend, profile, device);
+        return true;
+      } catch (const std::runtime_error&) {
+        // A stale device must not prevent a fresh attempt at this checkpoint.
+        if (!reused) throw;
+        return false;
+      }
+    };
+
+    if (retainDevice && checkpointDevice->impl_) {
+      const auto& checkpoint = *checkpointDevice->impl_;
+      if (checkpoint.selector == options.device) {
+        const auto* rejected = std::get_if<Checkpoint::RejectedProfile>(&checkpoint.state);
+        if (rejected && rejected->profile == streamProfile) {
+          hardwareInfo.vulkanDeviceUuid = rejected->vulkanDeviceUuid;
+          throw std::runtime_error(rejected->reason);
+        }
+        const auto* device = std::get_if<HardwareDevice>(&checkpoint.state);
+        if (device && tryInitialize(*device, true)) return;
       }
       checkpointDevice->reset();
     }
@@ -403,16 +429,19 @@ struct VideoEncoder::Impl {
     auto device = openHardwareDevice(backend, options);
     if (!device.reference)
       throw std::runtime_error(device.reason.empty() ? "Could not open the hardware encoding device." : device.reason);
-    initializeHardwareCodec(*encoder, backend, profile, device);
+    tryInitialize(device, false);
     if (retainDevice) {
-      checkpointDevice->impl_ = std::make_unique<VideoEncoderDevice::Impl>(
-          VideoEncoderDevice::Impl{options.device, std::move(device)});
+      checkpointDevice->impl_ = std::make_unique<Checkpoint>(Checkpoint{options.device, std::move(device)});
     }
   }
 
   void openConfiguredCodec(const EncodingProfile& profile, bool isH264, VideoEncoderDevice* checkpointDevice) {
     const auto options = settings.hardware ? *settings.hardware : configuredVideoHardware(VideoHardwareDirection::Encode);
     hardwareInfo.reason = options.configurationError;
+    if (checkpointDevice && (!isH264 || !options.configurationError.empty() ||
+        (options.backend != VideoHardwareBackend::Vulkan && options.backend != VideoHardwareBackend::Auto))) {
+      checkpointDevice->reset();
+    }
     if (isH264 && options.configurationError.empty()) {
       for (const auto backend : hardwareCandidates(options)) {
         const auto* candidate = hardwareProfile(backend);
@@ -426,7 +455,6 @@ struct VideoEncoder::Impl {
         }
       }
     }
-    if (checkpointDevice) checkpointDevice->reset();
     const auto* encoder = avcodec_find_encoder_by_name(profile.encoder);
     if (!encoder) {
       const auto software = std::string("This FFmpeg build lacks the ") + profile.encoder + " video encoder.";

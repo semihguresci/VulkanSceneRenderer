@@ -228,10 +228,12 @@ preview-image telemetry. Closing or replacing a source releases its codec and
 device after the worker finishes. Seeks and stream changes stay on the worker.
 The camera recorder retains one successful Vulkan encode device per track
 between ordinary checkpoints. Each segment opens a new codec and frame pool
-and rechecks its video profile. A discontinuity, failure, quota limit, or
-stop releases the retained device. If a new encoder cannot open on the
-retained device, it retries with a fresh device before applying the existing
-fallback policy.
+and rechecks its video profile. When a capability query rules out a profile,
+the recorder reuses that result for the same profile at later checkpoints and
+releases the unsupported device. It keeps the adapter UUID and fallback
+reason. A format change, discontinuity, failure, quota limit, or stop clears
+the retained state. Transient errors opening a codec on a retained device
+still trigger a fresh attempt.
 For a live RTSP format change at an IDR, the decoder checks the new profile
 before it submits that access unit to Vulkan. If the profile requires software,
 it returns the delayed Vulkan frames and then decodes the retained IDR in
@@ -348,6 +350,9 @@ python -B tests/validation/camera_session_video_hardware_regression.py `
 Run again with `--verify-checkpoint-device-reuse` and a fresh output directory
 to count device creation in the recorder's Vulkan loader trace. Compare
 performance using the uninstrumented run.
+Use `--verify-fallback-checkpoint-device-reuse` on a device whose Vulkan H.264
+encoder rejects 128 × 96 to verify one capability probe across the recording's
+software checkpoints.
 
 Pass `--no-video-icd FILE` with a driver manifest that exposes no Vulkan
 Video extensions. The Windows run used the SwiftShader software ICD. Both

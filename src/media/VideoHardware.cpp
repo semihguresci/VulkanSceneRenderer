@@ -144,15 +144,15 @@ std::optional<StdVideoH264ProfileIdc> h264Profile(int profile) {
   }
 }
 
-std::string videoExtensionProblem(const AVVulkanDeviceContext& context, bool encode) {
+HardwareVideoProfileCheck videoExtensionProblem(const AVVulkanDeviceContext& context, bool encode) {
   // FFmpeg retains the extensions it enabled when it created this logical
   // device. Physical availability alone cannot authorize a codec operation.
   const int count = context.nb_enabled_dev_extensions;
-  if (count < 0 || count > 4096) return "The FFmpeg Vulkan device reported an invalid extension count.";
-  if (count && !context.enabled_dev_extensions) return "The FFmpeg Vulkan device is missing its enabled extension list.";
+  if (count < 0 || count > 4096) return {"The FFmpeg Vulkan device reported an invalid extension count."};
+  if (count && !context.enabled_dev_extensions) return {"The FFmpeg Vulkan device is missing its enabled extension list."};
   const std::span extensions(context.enabled_dev_extensions, static_cast<size_t>(count));
-  if (std::ranges::any_of(extensions, [](const char* extension) { return !extension; }))
-    return "The FFmpeg Vulkan device reported an invalid enabled extension entry.";
+  if (std::ranges::any_of(extensions, [](const char* extension) { return !extension || !*extension; }))
+    return {"The FFmpeg Vulkan device reported an invalid enabled extension entry."};
 
   const auto required = std::array{VK_KHR_VIDEO_QUEUE_EXTENSION_NAME,
       encode ? VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME : VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
@@ -160,34 +160,54 @@ std::string videoExtensionProblem(const AVVulkanDeviceContext& context, bool enc
   for (const std::string_view name : required) {
     if (std::ranges::none_of(extensions,
           [name](const char* extension) { return name == extension; })) {
-      return std::format("Missing Vulkan device extension {}.", name);
+      return {std::format("Missing Vulkan device extension {}.", name), true};
     }
   }
   return {};
 }
 
-bool hasVideoQueue(const AVVulkanDeviceContext& context, VkVideoCodecOperationFlagBitsKHR codec,
-                   VkQueueFlagBits requiredQueue) {
+std::optional<bool> hasVideoQueue(const AVVulkanDeviceContext& context, VkVideoCodecOperationFlagBitsKHR codec,
+                                  VkQueueFlagBits requiredQueue) {
+  // An incomplete queue inventory cannot rule out a compatible queue.
 #if LIBAVUTIL_VERSION_MAJOR >= 60
+  const std::span families(context.qf);
+  if (context.nb_qf < 0 || static_cast<size_t>(context.nb_qf) > families.size()) return std::nullopt;
   if (context.nb_qf > 0) {
-    return std::ranges::any_of(std::span(context.qf).first(static_cast<size_t>(context.nb_qf)),
-        [=](const auto& queue) { return queue.num > 0 && (queue.flags & requiredQueue) && (queue.video_caps & codec); });
+    const auto enabled = families.first(static_cast<size_t>(context.nb_qf));
+    if (std::ranges::any_of(enabled, [=](const auto& queue) {
+          return queue.num > 0 && (queue.flags & requiredQueue) && (queue.video_caps & codec);
+        })) return true;
+    if (std::ranges::any_of(enabled, [](const auto& queue) {
+          return queue.idx < 0 || queue.num <= 0 || !queue.flags;
+        })) return std::nullopt;
+    return false;
   }
 #endif
   const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties2>(
       context.get_proc_addr(context.inst, "vkGetPhysicalDeviceQueueFamilyProperties2"));
-  if (!query) return false;
+  if (!query) return std::nullopt;
   uint32_t count{};
   query(context.phys_dev, &count, nullptr);
-  if (!count || count > 256) return false;
+  if (!count || count > 256) return std::nullopt;
   std::vector<VkQueueFamilyVideoPropertiesKHR> video(count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR});
   std::vector<VkQueueFamilyProperties2> queues(count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2});
   for (size_t i = 0; i < queues.size(); ++i) queues[i].pNext = &video[i];
   query(context.phys_dev, &count, queues.data());
+  if (count > queues.size()) return std::nullopt;
   for (size_t i = 0; i < count; ++i)
     if (queues[i].queueFamilyProperties.queueCount > 0 && (queues[i].queueFamilyProperties.queueFlags & requiredQueue) &&
         (video[i].videoCodecOperations & codec)) return true;
+  if (count != queues.size() || std::ranges::any_of(queues, [](const auto& queue) {
+        return queue.queueFamilyProperties.queueCount == 0;
+      })) return std::nullopt;
   return false;
+}
+
+bool unsupportedVideoProfile(VkResult result) {
+  return result == VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR ||
+      result == VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR ||
+      result == VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR ||
+      result == VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
 }
 
 } // namespace
@@ -245,34 +265,37 @@ std::string describeHardwareVideoFailure(VideoHardwareBackend backend, std::stri
   return message;
 }
 
-std::string checkHardwareVideoProfile(const HardwareDevice& device, VideoHardwareDirection direction,
-                                      const HardwareVideoProfile& profile) {
+HardwareVideoProfileCheck checkHardwareVideoProfile(const HardwareDevice& device, VideoHardwareDirection direction,
+                                                    const HardwareVideoProfile& profile) {
   const auto* context = hardwareContext(device);
-  if (!context) return device.reason.empty() ? "No media device is open." : device.reason;
+  if (!context) return {device.reason.empty() ? "No media device is open." : device.reason};
   if (context->type != AV_HWDEVICE_TYPE_VULKAN) return {};
   const auto* vulkan = static_cast<const AVVulkanDeviceContext*>(context->hwctx);
-  if (!vulkan || !vulkan->get_proc_addr) return "The FFmpeg Vulkan device did not expose a capability query.";
+  if (!vulkan || !vulkan->get_proc_addr || vulkan->phys_dev == VK_NULL_HANDLE)
+    return {"The FFmpeg Vulkan device did not expose a capability query."};
   const auto* format = av_pix_fmt_desc_get(profile.pixelFormat);
   const auto h264 = h264Profile(profile.profile);
   if (profile.codec != AV_CODEC_ID_H264 || !h264 || profile.interlaced || !format ||
       format->nb_components != 3 || (format->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_HWACCEL)) ||
       format->log2_chroma_w != 1 || format->log2_chroma_h != 1 ||
       format->comp[0].depth != 8 || format->comp[1].depth != 8 || format->comp[2].depth != 8) {
-    return "The Vulkan media path supports progressive 8-bit 4:2:0 H.264 Baseline, Main and High profiles.";
+    return {"The Vulkan media path supports progressive 8-bit 4:2:0 H.264 Baseline, Main and High profiles."};
   }
 
   const bool encode = direction == VideoHardwareDirection::Encode;
-  if (auto problem = videoExtensionProblem(*vulkan, encode); !problem.empty())
+  if (auto problem = videoExtensionProblem(*vulkan, encode); !problem.reason.empty())
     return problem;
   const auto operation = encode ? VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR : VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
-  if (!hasVideoQueue(*vulkan, operation, encode ? VK_QUEUE_VIDEO_ENCODE_BIT_KHR : VK_QUEUE_VIDEO_DECODE_BIT_KHR))
-    return encode ? "The selected Vulkan device has no H.264 encode queue." : "The selected Vulkan device has no H.264 decode queue.";
+  if (const auto queue = hasVideoQueue(*vulkan, operation,
+          encode ? VK_QUEUE_VIDEO_ENCODE_BIT_KHR : VK_QUEUE_VIDEO_DECODE_BIT_KHR); !queue.value_or(false))
+    return {encode ? "The selected Vulkan device has no H.264 encode queue." :
+                     "The selected Vulkan device has no H.264 decode queue.", queue.has_value()};
 
   const auto capabilities = reinterpret_cast<PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR>(
       vulkan->get_proc_addr(vulkan->inst, "vkGetPhysicalDeviceVideoCapabilitiesKHR"));
   const auto formats = reinterpret_cast<PFN_vkGetPhysicalDeviceVideoFormatPropertiesKHR>(
       vulkan->get_proc_addr(vulkan->inst, "vkGetPhysicalDeviceVideoFormatPropertiesKHR"));
-  if (!capabilities || !formats) return "The selected Vulkan device does not expose video profile queries.";
+  if (!capabilities || !formats) return {"The selected Vulkan device does not expose video profile queries."};
 
   const VkVideoEncodeH264ProfileInfoKHR encodeProfile{VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR,
       nullptr, *h264};
@@ -289,27 +312,36 @@ std::string checkHardwareVideoProfile(const HardwareDevice& device, VideoHardwar
   VkVideoCapabilitiesKHR caps{VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR,
       encode ? static_cast<void*>(&encodeCaps) : static_cast<void*>(&decodeCaps)};
   if (const auto result = capabilities(vulkan->phys_dev, &query, &caps); result != VK_SUCCESS)
-    return std::format("The Vulkan device rejected the H.264 profile (VkResult {}).", static_cast<int>(result));
+    return {std::format("The Vulkan device rejected the H.264 profile (VkResult {}).", static_cast<int>(result)),
+        unsupportedVideoProfile(result)};
   if (profile.width < caps.minCodedExtent.width || profile.width > caps.maxCodedExtent.width ||
-      profile.height < caps.minCodedExtent.height || profile.height > caps.maxCodedExtent.height)
-    return std::format("Vulkan video extent {} × {} is outside the profile range {} × {} to {} × {}.",
+      profile.height < caps.minCodedExtent.height || profile.height > caps.maxCodedExtent.height) {
+    const bool validRange = caps.minCodedExtent.width && caps.minCodedExtent.height &&
+        caps.minCodedExtent.width <= caps.maxCodedExtent.width && caps.minCodedExtent.height <= caps.maxCodedExtent.height;
+    return {std::format("Vulkan video extent {} × {} is outside the profile range {} × {} to {} × {}.",
         profile.width, profile.height, caps.minCodedExtent.width, caps.minCodedExtent.height,
-        caps.maxCodedExtent.width, caps.maxCodedExtent.height);
+        caps.maxCodedExtent.width, caps.maxCodedExtent.height), validRange && profile.width && profile.height};
+  }
 
   const VkVideoProfileListInfoKHR profiles{VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR, nullptr, 1, &query};
   const VkPhysicalDeviceVideoFormatInfoKHR formatQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_FORMAT_INFO_KHR, &profiles,
       static_cast<VkImageUsageFlags>(encode ? (VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_DST_BIT) :
                                              (VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | VK_IMAGE_USAGE_TRANSFER_SRC_BIT))};
   uint32_t count{};
-  if (formats(vulkan->phys_dev, &formatQuery, &count, nullptr) != VK_SUCCESS || !count || count > 1024)
-    return "No Vulkan video picture format supports the required host transfer.";
+  const auto formatCount = formats(vulkan->phys_dev, &formatQuery, &count, nullptr);
+  if (formatCount != VK_SUCCESS || !count || count > 1024)
+    return {"No Vulkan video picture format supports the required host transfer.",
+        (formatCount == VK_SUCCESS && count == 0) || formatCount == VK_ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR ||
+        unsupportedVideoProfile(formatCount)};
   std::vector<VkVideoFormatPropertiesKHR> available(count, {VK_STRUCTURE_TYPE_VIDEO_FORMAT_PROPERTIES_KHR});
-  if (formats(vulkan->phys_dev, &formatQuery, &count, available.data()) != VK_SUCCESS)
-    return "Vulkan video picture format enumeration failed.";
+  const auto formatList = formats(vulkan->phys_dev, &formatQuery, &count, available.data());
+  if (formatList != VK_SUCCESS || count > available.size())
+    return {"Vulkan video picture format enumeration failed.",
+        formatList == VK_ERROR_IMAGE_USAGE_NOT_SUPPORTED_KHR || unsupportedVideoProfile(formatList)};
   if (!std::ranges::any_of(std::span(available).first(count), [encode](const auto& entry) {
         return entry.format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
             (!encode && entry.format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM);
-      })) return "The Vulkan profile has no supported 8-bit 4:2:0 transfer format.";
+      })) return {"The Vulkan profile has no supported 8-bit 4:2:0 transfer format.", count == available.size()};
   return {};
 }
 #endif

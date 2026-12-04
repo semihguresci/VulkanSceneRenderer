@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare four live RTSP camera session tracks under software and Vulkan Video."""
+"""Compare RTSP camera recording under software and Vulkan Video."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +12,7 @@ import statistics
 import subprocess
 import time
 from types import SimpleNamespace
+from uuid import UUID
 
 from PIL import Image
 
@@ -30,6 +31,9 @@ CLIP_SECONDS = 24
 MIN_MATCHED_SECONDS = 6
 RGB_TOLERANCE = 24
 DEVICE_CREATE_MARKER = b"vkCreateDevice layer callstack setup to:"
+FALLBACK_SIZE = (128, 96)
+FALLBACK_RECORD_SECONDS = 7
+FALLBACK_SEGMENT_MS = 500
 TRACKS = tuple(session_test.Clip(f"camera-{index + 1}", rate, 240 * index, 240 * index + CLIP_SECONDS * rate - 1,
                                  ("front", "rear")[index % 2]) for index, rate in enumerate((8, 10, 8, 10)))
 IDENTITIES = tuple(("loopback-robot", clip.name) for clip in TRACKS)
@@ -65,11 +69,11 @@ def make_sources(args):
     return sources, reference
 
 
-def recording_job(folder, urls):
+def recording_job(folder, urls, *, clips=TRACKS, segment_ms=2000):
     feeds = []
     tracks = []
-    for (robot, camera), clip, url in zip(IDENTITIES, TRACKS, urls, strict=True):
-        identity = {"robotId": robot, "cameraId": camera}
+    for clip, url in zip(clips, urls, strict=True):
+        identity = {"robotId": "loopback-robot", "cameraId": clip.name}
         feeds.append({**identity, "source": "rtsp", "url": url, "staleMs": 800,
                       "retryMs": 300, "openTimeoutMs": 3000, "readTimeoutMs": 2500})
         tracks.append({**identity, "mode": "reencode", "encoding": "h264Mp4", "nominalDurationNs": NS // clip.rate,
@@ -77,7 +81,7 @@ def recording_job(folder, urls):
                                  "provenance": "same recording host"}})
     write_json(folder / "cameras.json", {"version": 1, "feeds": feeds})
     job = folder / "recording-job.json"
-    write_json(job, {"version": 1, "cameraConfig": "cameras.json", "segmentMs": 2000, "segmentBytes": 2 * 1024 * 1024,
+    write_json(job, {"version": 1, "cameraConfig": "cameras.json", "segmentMs": segment_ms, "segmentBytes": 2 * 1024 * 1024,
                      "maxBytes": 64 * 1024 * 1024, "maxSegments": 64, "tracks": tracks})
     return job
 
@@ -186,18 +190,20 @@ def playback_wave(args, recorder, progress, folder, wave, confirmations, env, ba
         return [job.result() for job in pending]
 
 
-def verify_segment(args, clip, path, segment, backend, source_colors):
+def verify_segment(args, clip, path, segment, backend, source_colors, *, size=(WIDTH, HEIGHT), fallback=False):
     encoder = same_hardware(segment["encodeHardware"], backend, 8, f"{path} encoder")
-    stream, decoded = session_test.ffprobe_frames(args, path)
+    stream, decoded, _ = hardware_test.read_frames(args.ffprobe, path)
     rows = segment["frames"]
     base = session_test.fraction(segment["timeBase"])
     require(stream["codec_name"] == segment["codec"] == "h264" and Fraction(stream["time_base"]) == base
+            and (stream["width"], stream["height"]) == size and rows
             and len(rows) == len(decoded) == segment["frameCount"] and decoded[0]["key_frame"] == 1,
             f"MP4 segment is not the indexed independently decodable H.264 media: {path}")
     span, = segment["sourceDecodeSpans"]
     require(span["firstFrameId"] == rows[0]["frameId"], f"Source decoder provenance did not cover the committed segment {path}")
     source = same_hardware(span["hardware"], backend, 32, f"{path} decoder")
-    require(source.get("vulkanDeviceUuid") == encoder.get("vulkanDeviceUuid"), f"{path} changed Vulkan adapters between directions")
+    if not fallback:
+        require(source.get("vulkanDeviceUuid") == encoder.get("vulkanDeviceUuid"), f"{path} changed Vulkan adapters between directions")
     ids, colors = hardware_test.visible_frames(args.ffmpeg, path, len(rows), tolerance=RGB_TOLERANCE)
     verified = []
     for row, actual, frame_id, rgb in zip(rows, decoded, ids, colors, strict=True):
@@ -229,7 +235,7 @@ def measurements(values):
             "p95": ordered[-1] if len(values) < 20 else ordered[(95 * len(values) + 99) // 100 - 1], "max": ordered[-1]}
 
 
-def checkpoint_device_trace(tracks, backend, log):
+def checkpoint_device_trace(tracks, backend, log, *, decode_backend=None):
     counts = {}
     for (_, camera), track in tracks.items():
         closures = [segment["closure"] for segment in track["segments"]]
@@ -238,7 +244,7 @@ def checkpoint_device_trace(tracks, backend, log):
                 f"Expected ordinary checkpoints on one continuous input for {camera}: {closures}")
         counts[camera] = {"closures": closures, "ordinaryCheckpoints": checkpoints,
                           "encodeDeviceOpens": len(closures) - checkpoints if backend == "vulkan" else 0}
-    decode_devices = len(tracks) if backend == "vulkan" else 0
+    decode_devices = len(tracks) if (decode_backend or backend) == "vulkan" else 0
     return {"log": str(log), "marker": DEVICE_CREATE_MARKER.decode("ascii"),
             "actualDeviceOpens": log.read_bytes().count(DEVICE_CREATE_MARKER),
             "expectedDeviceOpens": decode_devices + sum(track["encodeDeviceOpens"] for track in counts.values()),
@@ -340,13 +346,13 @@ def record_policy(args, sources, backend, reference):
     return verify_recording(args, folder, progress, backend, reference, playback, started, wall_seconds)
 
 
-def compare_policies(results):
+def compare_policies(results, *, clips=TRACKS, min_matched_seconds=MIN_MATCHED_SECONDS):
     comparison = {}
-    for clip in TRACKS:
+    for clip in clips:
         software, vulkan = ({frame["id"]: frame for segment in results[policy]["tracks"][clip.name]["segments"]
                              for frame in segment["frames"] if frame["sourcePts"] is not None} for policy in POLICIES)
         shared = sorted(software.keys() & vulkan.keys())
-        require(len(shared) >= clip.rate * MIN_MATCHED_SECONDS and shared == list(range(shared[0], shared[-1] + 1)),
+        require(len(shared) >= clip.rate * min_matched_seconds and shared == list(range(shared[0], shared[-1] + 1)),
                 f"Too few contiguous source IDs were recorded by both policies on {clip.name}")
         first = shared[0]
         for frame_id in shared:
@@ -365,13 +371,124 @@ def compare_policies(results):
     return comparison
 
 
+def make_fallback_source(args, clip):
+    sources = args.output / "sources"
+    charts = sources / "charts"
+    charts.mkdir(parents=True)
+    count = clip.last_id - clip.first_id + 1
+    for frame_id in range(clip.first_id, clip.last_id + 1):
+        session_test.make_numbered_chart(charts, frame_id)
+    width, height = FALLBACK_SIZE
+    movie = clip.path(sources)
+    hardware_test.command([args.ffmpeg, "-nostdin", "-v", "error", "-framerate", str(clip.rate),
+                           "-i", charts / "chart-%03d.png", "-an",
+                           "-vf", f"scale={width}:{height}:flags=neighbor:out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                           "-c:v", "libx264", "-threads", "1", "-profile:v", "baseline", "-tune", "zerolatency",
+                           "-bf", "0", "-g", str(clip.rate), "-sc_threshold", "0", "-x264-params",
+                           "repeat-headers=1:open-gop=0", "-colorspace", "bt709", "-color_range", "tv",
+                           "-video_track_timescale", str(RTP_CLOCK), movie])
+    stream, _, pts = hardware_test.read_frames(args.ffprobe, movie)
+    ids, colors = hardware_test.visible_frames(args.ffmpeg, movie, count, tolerance=RGB_TOLERANCE)
+    require((stream["width"], stream["height"]) == FALLBACK_SIZE and stream["codec_name"] == "h264"
+            and stream["pix_fmt"] == "yuv420p" and pts == tuple(Fraction(i, clip.rate) for i in range(count))
+            and ids == list(range(count)), "Invalid unsupported-extent checkpoint source")
+    return sources, {"fingerprint": hardware_test.fingerprint(movie), "frames": dict(zip(ids, colors, strict=True))}
+
+
+def verify_fallback_recording(args, folder, archive, process, policy, clip, source):
+    index = session_test.inspect_session(args, archive)
+    log = folder / "recorder.log"
+    summary = native_json(log)
+    status, = summary["tracks"]
+    identity = ("loopback-robot", clip.name)
+    tracks = session_test.index_tracks(index, (identity,))
+    track = tracks[identity]
+    require(process.returncode == 0 and index["state"] == summary["state"] == status["state"] == "complete"
+            and not index["incompleteTail"] and status["discardedFrames"] == 0
+            and track["source"] == "rtsp" and track["mode"] == "reencode" and len(track["segments"]) >= 4
+            and [segment["closure"] for segment in track["segments"]] == ["checkpoint"] * (len(track["segments"]) - 1) + ["stop"],
+            f"{policy} did not complete and preserve all frames across ordinary checkpoints")
+    write_json(folder / "archive-index.json", index)
+    trace = checkpoint_device_trace(tracks, policy, log, decode_backend="software")
+    segments, all_frames = [], []
+    for segment in track["segments"]:
+        media = archive / track["directory"] / segment["media"]
+        record = verify_segment(args, clip, media, segment, "software", source["frames"], size=FALLBACK_SIZE,
+                                fallback=policy == "vulkan")
+        for i, frame in enumerate(record["frames"]):
+            base = Fraction(frame["outputBase"])
+            require(frame["outputPts"] * base == Fraction(i, clip.rate)
+                    and frame["outputDurationPts"] * base == Fraction(1, clip.rate),
+                    f"{policy} changed the 8 fps source timing in {media.name}")
+            frame["independentMediaTime"] = str(Fraction(len(all_frames), clip.rate))
+            all_frames.append(frame)
+        segments.append(record)
+
+    hardware = segments[0]["encodeHardware"]
+    require(hardware == status["encodeHardware"] == track["recordingStatus"]["encodeHardware"]
+            and all(segment["encodeHardware"] == hardware for segment in segments),
+            f"{policy} changed its encoder or fallback diagnostics across checkpoints")
+    if policy == "vulkan":
+        uuid = hardware.get("vulkanDeviceUuid") or ""
+        require(len(uuid) == 36 and str(UUID(uuid)) == uuid and UUID(uuid).int != 0
+                and "Vulkan video extent 128 × 96 is outside the profile range" in hardware["reason"],
+                f"Expected an identified Vulkan device rejecting 128 × 96 H.264 encode: {hardware}")
+    else:
+        require(hardware["reason"] == "Software encoding selected.", f"Unexpected software control: {hardware}")
+    timed = [row for row in all_frames if row["sourcePts"] is not None]
+    require(len(all_frames) == status["writtenFrames"] and len(timed) >= 4 * clip.rate
+            and timed == all_frames[-len(timed):], f"{policy} lost frame or source timestamp evidence")
+    first = timed[0]
+    for i, row in enumerate(timed):
+        require(row["id"] == first["id"] + i and row["sourcePts"] - first["sourcePts"] == i * (RTP_CLOCK // clip.rate),
+                f"{policy} skipped or retimed visible frame {row['id']}")
+    return {"tracks": {clip.name: {"segments": segments, "frames": len(all_frames)}},
+            "checkpointDeviceTrace": trace, "recorderCpuSeconds": hardware_test.cpu_seconds(process)}
+
+
+def record_fallback_checkpoints(args, result):
+    clip = session_test.Clip("fallback-extent-camera", 8, 0, 103, "front")
+    sources, source = make_fallback_source(args, clip)
+    result["fallbackCheckpoint"] = {"extent": list(FALLBACK_SIZE), "segmentMs": FALLBACK_SEGMENT_MS,
+                                    "sourceFingerprint": source["fingerprint"]}
+    processes = {}
+    with ExitStack() as stack:
+        port = loopback_port()
+        start_relay(stack, args, port)
+        publisher, url = session_test.publish_clip(stack, args, port, sources, clip)
+        wait_publishers(args, publisher)
+        for policy in POLICIES:
+            folder = args.output / policy
+            folder.mkdir()
+            archive = folder / "archive"
+            job = recording_job(folder, [url], clips=(clip,), segment_ms=FALLBACK_SEGMENT_MS)
+            env = hardware_test.hardware_settings("software", policy, shared_device=args.device)
+            env["VK_LOADER_DEBUG"] = "layer"
+            process = start(stack, folder, "recorder",
+                            [args.renderer, "--record-camera-session", job, str(FALLBACK_RECORD_SECONDS), archive], env)
+            processes[policy] = folder, archive, process
+        for policy, (folder, _, process) in processes.items():
+            require(process.wait(timeout=FALLBACK_RECORD_SECONDS + 6) == 0,
+                    f"{policy} could not record the unsupported-extent feed; see {folder / 'recorder.log'}")
+        require(publisher.poll() is None, "RTSP publisher exited during the fallback recording")
+
+    for policy, (folder, archive, process) in processes.items():
+        result["policies"][policy] = verify_fallback_recording(args, folder, archive, process, policy, clip, source)
+    result["comparison"] = compare_policies(result["policies"], clips=(clip,), min_matched_seconds=4)
+    require(hardware_test.fingerprint(clip.path(sources)) == source["fingerprint"],
+            "A publisher changed the fallback checkpoint source")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("ffmpeg", "ffprobe", "mediamtx", "renderer", "output"):
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument("--device", type=int, default=0, help="Vulkan device ordinal for decode and encode")
-    parser.add_argument("--verify-checkpoint-device-reuse", action="store_true",
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--verify-checkpoint-device-reuse", action="store_true",
                         help="Trace recorder device creation and verify reuse across ordinary checkpoints")
+    checks.add_argument("--verify-fallback-checkpoint-device-reuse", action="store_true",
+                        help="Verify one Vulkan device open when the selected adapter rejects 128×96 H.264 encode")
     args = parser.parse_args()
     if os.name != "nt" or args.device < 0:
         parser.error("The launch and resource measurements require Windows and a nonnegative Vulkan device ordinal")
@@ -383,13 +500,16 @@ def main():
               "renderer": str(args.renderer), "rendererFingerprint": hardware_test.fingerprint(args.renderer),
               "vulkanDeviceOrdinal": args.device, "policies": {}}
     try:
-        sources, reference = make_sources(args)
-        for backend in POLICIES:
-            result["policies"][backend] = record_policy(args, sources, backend, reference)
-        result["comparison"] = compare_policies(result["policies"])
-        require(all(hardware_test.fingerprint(clip.path(sources)) == reference[clip.name]["fingerprint"] for clip in TRACKS),
-                "A publisher changed the shared authored video sources")
-        if args.verify_checkpoint_device_reuse:
+        if args.verify_fallback_checkpoint_device_reuse:
+            record_fallback_checkpoints(args, result)
+        else:
+            sources, reference = make_sources(args)
+            for backend in POLICIES:
+                result["policies"][backend] = record_policy(args, sources, backend, reference)
+            result["comparison"] = compare_policies(result["policies"])
+            require(all(hardware_test.fingerprint(clip.path(sources)) == reference[clip.name]["fingerprint"] for clip in TRACKS),
+                    "A publisher changed the shared authored video sources")
+        if args.verify_checkpoint_device_reuse or args.verify_fallback_checkpoint_device_reuse:
             for backend, policy in result["policies"].items():
                 trace = policy["checkpointDeviceTrace"]
                 actual, expected = trace["actualDeviceOpens"], trace["expectedDeviceOpens"]
