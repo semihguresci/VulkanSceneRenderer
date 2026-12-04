@@ -339,6 +339,13 @@ The default archive uses Vulkan H.264 MP4. Pass
 `--record-encoding ffv1Matroska` to test source provenance with a software
 encoder on a machine that has Vulkan decode but lacks Vulkan encode.
 
+To test a pixel aspect change at fixed coded dimensions, replace
+`--include-in-order` with `--aspect-ratio vulkan`.
+With `--renderer`, the test also checks the recording segment boundary and
+the aspect and timestamps on both sides. Use `--aspect-ratio software` for
+the software path and add `--record-encoding ffv1Matroska --ffv1-near-square`
+to test exact near-square aspect ratios in the camera archive.
+
 For the four-feed recording comparison, use MediaMTX and the same FFmpeg tools.
 The test reencodes the same four H.264 inputs under software and Vulkan Video,
 checks archived frames while recording continues, and reports recorder CPU,

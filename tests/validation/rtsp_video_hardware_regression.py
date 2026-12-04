@@ -41,7 +41,7 @@ def color_delta(first, second):
 def independent_decode(args, movie, *, clock="1/1000", codec="h264"):
     result = json.loads(command([args.ffprobe, "-v", "error", "-select_streams", "v:0",
                                  "-show_entries", "stream=codec_name,time_base:"
-                                 "frame=pts,key_frame,pix_fmt,width,height,pict_type,sample_aspect_ratio",
+                                 "frame=pts,duration,pkt_duration,key_frame,pix_fmt,width,height,pict_type,sample_aspect_ratio",
                                  "-of", "json", movie]))
     pixels = command([args.ffmpeg, "-nostdin", "-v", "error", "-hwaccel", "none", "-i", movie,
                       "-vf", "scale=2:2", "-fps_mode", "passthrough", "-an", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
@@ -111,7 +111,7 @@ def read_probe(path):
     return ([row for row in rows if row["kind"] == "packet"], [row for row in rows if row["kind"] == "frame"])
 
 
-def probe_stream(args, source, label, backends=("software", "vulkan")):
+def probe_stream(args, source, label, backends=("software", "vulkan"), *, recording_backend=None):
     with ExitStack() as stack:
         port = loopback_port()
         start_relay(stack, args, port)
@@ -119,9 +119,12 @@ def probe_stream(args, source, label, backends=("software", "vulkan")):
         publisher = start(stack, args.output, "publisher", [args.ffmpeg, "-nostdin", "-v", "warning", "-re", "-i", source,
                           "-map", "0:v:0", "-c:v", "copy", "-rtsp_transport", "tcp", "-f", "rtsp", url])
         wait_publishers(args, publisher)
+        recorder = start_recording(stack, args, url, backend=recording_backend) if recording_backend else None
         probes = {mode: start_probe(stack, args, mode, url, mode) for mode in backends}
         for name, probe in {"publisher": publisher, **probes}.items():
             require(probe.wait(timeout=15) == 0, f"{label} {name} exited with {probe.returncode}; see its log")
+        if recorder is not None:
+            require(recorder.wait(timeout=RECORDER_SECONDS + 5) == 0, f"{label} recorder failed; see recorder.log")
     return {mode: read_probe(args.output / f"{mode}.log") for mode in probes}
 
 
@@ -221,12 +224,12 @@ def boundary_frame(frames, name, tolerance=4):
     return candidates[0]
 
 
-def make_aspect_ratio_fixture(args):
+def make_aspect_ratio_fixture(args, aspects=("4:3", "3:4")):
     count = 4 * RATE
     before, after = ("wide.mp4", "narrow.mp4")
     source_aspects = []
-    for name, color, sar in ((before, "red", "4:3"), (after, "green", "3:4")):
-        vf = f"setsar={sar.replace(':', '/')},format=yuv420p"
+    for (name, color), sar in zip(((before, "red"), (after, "green")), aspects, strict=True):
+        vf = f"setsar=sar={sar.replace(':', '/')}:max=65535,format=yuv420p"
         if name == after:
             vf += ",drawbox=color=blue:t=fill:enable='eq(n,0)'"
         segment = args.output / name
@@ -259,9 +262,11 @@ def make_aspect_ratio_fixture(args):
 
 
 def qualify_aspect_ratio(args):
-    source, reference = make_aspect_ratio_fixture(args)
+    aspects = ("1000:1001", "1001:1000") if args.ffv1_near_square else ("4:3", "3:4")
+    source, reference = make_aspect_ratio_fixture(args, aspects)
     backends = ("software", "vulkan") if args.aspect_ratio == "vulkan" else ("software",)
-    captured = probe_stream(args, source, "SAR change", backends)
+    recorder = args.aspect_ratio if args.renderer else None
+    captured = probe_stream(args, source, "SAR change", backends, recording_backend=recorder)
     anchors = {backend: boundary_frame(frames, backend)["pts"] for backend, (_, frames) in captured.items()}
     offsets = list(range(-RTP_CLOCK, 3 * RTP_CLOCK, RTP_CLOCK // RATE))
     pictures = verify_packet_window(captured, anchors, offsets, [-RTP_CLOCK, 0, RTP_CLOCK, 2 * RTP_CLOCK],
@@ -281,7 +286,10 @@ def qualify_aspect_ratio(args):
                     (hardware["device"] and hardware.get("vulkanDeviceUuid") and hardware["surfaceLimit"] == 32)),
                     f"{backend} did not use the requested decoder at RTP offset {offset}: {hardware}")
         result[backend] = {"framesCompared": len(frames), "first": frames[0], "changed": frames[RATE]}
-    return {"relativeRtpPts": offsets, "decoders": result}
+    qualified = {"relativeRtpPts": offsets, "decoders": result}
+    if recorder:
+        qualified["archive"] = verify_aspect_recording(args, offsets, reference, pictures[recorder])
+    return qualified
 
 
 def make_midstream_crop(args, reordered):
@@ -377,7 +385,7 @@ def relative_window(rows, boundary, units_per_second):
     return [(row["pts"] - boundary, row) for row in rows if row["pts"] is not None and first <= row["pts"] <= last]
 
 
-def start_recording(stack, args, url):
+def start_recording(stack, args, url, *, backend="vulkan"):
     identity = dict(zip(("robotId", "cameraId"), RECORDER_ID, strict=True))
     write_json(args.output / "recording-feeds.json", {
         "version": 1, "feeds": [{**identity, "source": "rtsp", "url": url, "staleMs": 1500,
@@ -391,14 +399,14 @@ def start_recording(stack, args, url):
                               "provenance": "fixture host receive"}}],
     })
     env = os.environ.copy()
-    env.update(CONTAINER_VIDEO_DECODE="vulkan", CONTAINER_VIDEO_DECODE_DEVICE=str(args.device),
-               CONTAINER_VIDEO_ENCODE="vulkan" if args.record_encoding == "h264Mp4" else "software",
+    env.update(CONTAINER_VIDEO_DECODE=backend, CONTAINER_VIDEO_DECODE_DEVICE=str(args.device),
+               CONTAINER_VIDEO_ENCODE=backend if args.record_encoding == "h264Mp4" else "software",
                CONTAINER_VIDEO_ENCODE_DEVICE=str(args.device))
     return start(stack, args.output, "recorder",
                  [args.renderer, "--record-camera-session", job, str(RECORDER_SECONDS), args.output / "archive"], env)
 
 
-def sample_recording(args, archive, track, segment, frame, hardware, rgb, name):
+def sample_recording(args, archive, track, segment, frame, hardware, rgb, name, *, display_aspect=None):
     target = frame["sessionNs"]
     sample_command = [args.renderer, "--sample-camera-session", archive, str(target)]
     metadata = json.loads(command(sample_command))
@@ -416,13 +424,130 @@ def sample_recording(args, archive, track, segment, frame, hardware, rgb, name):
             and sampled["timeBase"] == segment["timeBase"]
             and sampled["sourceDecodeHardware"] == hardware and sampled["playbackDecodeHardware"]["backend"] == "software",
             f"{name} did not distinguish the original decoder from exact native playback")
+    if display_aspect is not None:
+        require("displayAspectRatio" not in reported and
+                math.isclose(sampled.get("displayAspectRatio", 0), display_aspect, rel_tol=1e-12),
+                f"{name} did not report the archive's decoded display aspect: {sampled}")
     pixels = command([args.ffmpeg, "-nostdin", "-v", "error", "-i", png, "-vf", "scale=2:2",
                       "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
     require(len(pixels) == 12 and color_delta(pixels[:3], rgb) <= 4,
             f"{name} sampled pixels do not match the independently decoded output PTS")
     write_json(args.output / f"archive-{name}.json", decoded)
-    return {"sessionNs": target, "outputPts": frame["outputPts"], "sourcePts": frame["sourcePts"],
-            "sourceDecodeHardware": hardware, "playbackDecodeHardware": sampled["playbackDecodeHardware"]}
+    result = {"sessionNs": target, "outputPts": frame["outputPts"], "sourcePts": frame["sourcePts"],
+              "sourceDecodeHardware": hardware, "playbackDecodeHardware": sampled["playbackDecodeHardware"]}
+    if display_aspect is not None:
+        result["displayAspectRatio"] = sampled["displayAspectRatio"]
+    return result
+
+
+def media_sar(record):
+    text = record.get("sample_aspect_ratio")
+    return Fraction(text.replace(":", "/")) if text and text != "N/A" else Fraction(1)
+
+
+def verify_aspect_recording(args, offsets, reference, live_frames):
+    archive = args.output / "archive"
+    index = json.loads(command([args.renderer, "--inspect-camera-session", archive]))
+    write_json(args.output / "archive-inspect.json", index)
+    track, = index["tracks"]
+    require(index["state"] == "complete" and not index["incompleteTail"] and track["mode"] == "reencode"
+            and (track["robotId"], track["cameraId"]) == RECORDER_ID,
+            "Expected a complete recorder archive for the SAR change")
+    source_hardware = live_frames[0]["hardware"]
+    require(all(frame["hardware"] == source_hardware for frame in live_frames),
+            "The SAR-only input unexpectedly switched decoder")
+    codec = "h264" if args.record_encoding == "h264Mp4" else "ffv1"
+    encoder = args.aspect_ratio if codec == "h264" else "software"
+    observed, streams = [], {}
+
+    for segment in track["segments"]:
+        ordinal = segment["ordinal"]
+        media = archive / track["directory"] / segment["media"]
+        base = Fraction(segment["timeBase"]["numerator"], segment["timeBase"]["denominator"])
+        decoded = independent_decode(args, media, clock=str(base), codec=codec)
+        stream_info = json.loads(command([args.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                         "stream=width,height,sample_aspect_ratio,display_aspect_ratio", "-of", "json", media]))
+        stream, = stream_info["streams"]
+        streams[ordinal] = {"stream": stream, "media": str(media), "closure": segment["closure"],
+                            "sampleAspectRatio": segment.get("sampleAspectRatio"),
+                            "encodeHardware": segment["encodeHardware"], "frameCount": segment["frameCount"]}
+        decoded["geometry"] = stream
+        write_json(args.output / f"independent-archive-{ordinal}.json", decoded)
+        require(len(decoded["frames"]) == len(segment["frames"]) == segment["frameCount"]
+                and decoded["frames"][0]["key_frame"] == 1 and decoded["frames"][0]["pts"] == 0
+                and (stream["width"], stream["height"]) == SIZE,
+                f"SAR segment {ordinal} must start at zero on an independently decodable keyframe: {streams[ordinal]}")
+        hardware = segment["encodeHardware"]
+        require(hardware["backend"] == encoder and (encoder != "vulkan" or
+                hardware.get("vulkanDeviceUuid") == source_hardware["vulkanDeviceUuid"]),
+                f"Segment {ordinal} used an unexpected encoder: {hardware}")
+        require(segment["sourceDecodeSpans"] == [{"firstFrameId": segment["frames"][0]["frameId"], "hardware": source_hardware}],
+                f"Segment {ordinal} did not retain the active source decoder")
+        for indexed, actual in zip(segment["frames"], decoded["frames"], strict=True):
+            duration = actual.get("duration", actual.get("pkt_duration"))
+            require(actual["pts"] == indexed["outputPts"] and duration == indexed["outputDurationPts"]
+                    and (actual["width"], actual["height"]) == SIZE,
+                    f"The independent frame does not match the indexed geometry, PTS and duration: {indexed}, {actual}")
+            if indexed["sourcePts"] is not None:
+                observed.append((segment, indexed, actual, base))
+
+    # Match the blue IDR, since each subscriber can have a different RTP epoch.
+    boundary = boundary_frame([row[2] for row in observed], "SAR archive", ARCHIVE_RGB_TOLERANCE)
+    origin = next(row[1]["sourcePts"] for row in observed if row[2] is boundary)
+    measured = [(row[1]["sourcePts"] - origin, row) for row in observed
+                if offsets[0] <= row[1]["sourcePts"] - origin <= offsets[-1]]
+    require([offset for offset, _ in measured] == offsets,
+            "The recording lost, repeated, or reordered frames across the aspect change")
+    window = dict(measured)
+    before = window[-RTP_CLOCK // RATE]
+    after = window[0]
+    require(before[0]["closure"] == "formatChange" and after[0]["ordinal"] == before[0]["ordinal"] + 1
+            and before[0]["frames"][-1] == before[1] and after[0]["frames"][0] == after[1]
+            and before[1]["sessionEndNs"] is not None and before[1]["sessionEndNs"] == after[1]["sessionNs"],
+            f"Expected a gap-free segment boundary at the blue frame: {streams}")
+
+    for offset, expected, live_frame in zip(offsets, reference, live_frames, strict=True):
+        segment, indexed, actual, base = window[offset]
+        sar_text = expected["sourceSampleAspectRatio"]
+        sar = Fraction(sar_text.replace(":", "/"))
+        dar = Fraction(*SIZE) * sar
+        stored = segment.get("sampleAspectRatio")
+        stream = streams[segment["ordinal"]]["stream"]
+        require(isinstance(stored, dict) and type(stored.get("numerator")) is int and type(stored.get("denominator")) is int
+                and stored == {"numerator": sar.numerator, "denominator": sar.denominator},
+                f"Archived exact aspect is missing or changed at RTP offset {offset}: {stream}, {stored}")
+        if args.ffv1_near_square:
+            # Some Matroska muxers omit this small difference in their display dimensions.
+            require(media_sar(stream) == media_sar(actual) and media_sar(stream) in (Fraction(1), sar),
+                    f"The FFV1 media declares an unexpected aspect at RTP offset {offset}: {stream}, {actual}")
+        else:
+            require(stream.get("sample_aspect_ratio") == actual.get("sample_aspect_ratio") == sar_text
+                    and stream.get("display_aspect_ratio") == f"{dar.numerator}:{dar.denominator}",
+                    f"Archived sample or display aspect changed at RTP offset {offset}: {stream}, {stored}, {actual}")
+        require(indexed["sourceTimeBase"] == {"numerator": 1, "denominator": RTP_CLOCK}
+                and base * indexed["outputDurationPts"] == Fraction(1, RATE)
+                and base * (indexed["outputPts"] - segment["frames"][0]["outputPts"]) ==
+                Fraction(indexed["sourcePts"] - segment["frames"][0]["sourcePts"], RTP_CLOCK)
+                and color_delta(actual["rgb"], live_frame["rgb"]) <= ARCHIVE_RGB_TOLERANCE,
+                f"Recorded colors or timing differ from the live input at RTP offset {offset}: {indexed}, {actual}")
+
+    samples = {}
+    for label, (segment, frame, actual, _) in (("wide", before), ("narrow", after)):
+        sar = segment["sampleAspectRatio"]
+        receipt_dar = float(Fraction(*SIZE) * Fraction(sar["numerator"], sar["denominator"]))
+        sample = sample_recording(args, archive, track, segment, frame, source_hardware, actual["rgb"], label,
+                                  display_aspect=receipt_dar)
+        media = archive / track["directory"] / segment["media"]
+        native = json.loads(command([args.media_probe, "-", "--seek-pts", str(frame["outputPts"]), media],
+                                   env={**os.environ, "CONTAINER_VIDEO_DECODE": "software"}))["tracks"][0]["seek"]
+        file_dar = float(Fraction(*SIZE) * media_sar(actual))
+        require(native["pts"] == frame["outputPts"] and (native["width"], native["height"]) == SIZE
+                and math.isclose(native["displayAspectRatio"], file_dar, rel_tol=1e-12)
+                and color_delta(native["rgb"][0], actual["rgb"]) <= ARCHIVE_RGB_TOLERANCE,
+                f"The native media reader did not seek to the expected aspect, coded dimensions and pixels: {native}")
+        samples[label] = {**sample, "nativeFrame": native}
+    return {"index": str(args.output / "archive-inspect.json"), "segments": list(streams.values()),
+            "framesCompared": len(window), "sourceDecodeHardware": source_hardware, "samples": samples}
 
 
 def verify_recording(args, captured, live_window, reordered):
@@ -600,8 +725,11 @@ def main():
                         help="Run only the midstream aspect change with software or with both decoders")
     parser.add_argument("--renderer", type=Path, help="Also record and sample the stream with the production camera recorder")
     parser.add_argument("--record-encoding", choices=("h264Mp4", "ffv1Matroska"), default="h264Mp4",
-                        help="Use Vulkan H.264 MP4 or software FFV1 in the archive")
+                        help="Record H.264 MP4 with the tested backend or use software FFV1")
+    parser.add_argument("--ffv1-near-square", action="store_true", help="Test exact FFV1 archive aspect near square pixels")
     args = parser.parse_args()
+    if args.ffv1_near_square and not (args.aspect_ratio and args.renderer and args.record_encoding == "ffv1Matroska"):
+        parser.error("--ffv1-near-square requires --aspect-ratio, --renderer and --record-encoding ffv1Matroska")
     for flag in ("media_probe", "mediamtx", "ffmpeg", "ffprobe"):
         setattr(args, flag, getattr(args, flag).resolve(strict=True))
     if args.renderer:
