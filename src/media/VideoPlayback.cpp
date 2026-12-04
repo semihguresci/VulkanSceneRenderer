@@ -19,17 +19,26 @@ using Clock = std::chrono::steady_clock;
 using Status = PlaybackStatus;
 
 struct PlaybackClock {
-  Clock::time_point started;
+  Clock::time_point anchor;
   int64_t originPts{};
   double speed{1.0};
+  long double mediaSecondsAtAnchor{};
+
+  void setSpeed(double newSpeed) {
+    const auto now = Clock::now();
+    mediaSecondsAtAnchor += std::chrono::duration<long double>(now - anchor).count() * speed;
+    anchor = now;
+    speed = newSpeed;
+  }
 
   [[nodiscard]] Clock::time_point deadline(int64_t nextPts, TimeBase base, int64_t duration = 0) const {
     const auto now = Clock::now();
     const uint64_t offset = nextPts >= originPts
         ? static_cast<uint64_t>(nextPts) - static_cast<uint64_t>(originPts) : 0;
     const long double ticks = static_cast<long double>(offset) + std::max<int64_t>(0, duration);
-    const long double elapsed = std::chrono::duration<long double>(now - started).count();
-    const long double delay = ticks * base.numerator / base.denominator / speed - elapsed;
+    const long double elapsed = std::chrono::duration<long double>(now - anchor).count();
+    const long double target = ticks * base.numerator / base.denominator;
+    const long double delay = (target - mediaSecondsAtAnchor) / speed - elapsed;
     // Break unusually long timestamp gaps into bounded, interruptible waits.
     const auto wait = std::chrono::duration<long double>(std::clamp(delay, 0.0L, 3600.0L));
     return now + std::chrono::duration_cast<Clock::duration>(wait);
@@ -89,7 +98,10 @@ public:
     if (!std::isfinite(speed) || speed < 0.125 || speed > 8.0)
       throw std::invalid_argument("Playback speed must be from 0.125 to 8.0.");
     std::scoped_lock lock(mutex_);
+    if (speed == state_.speed) return;
+    if (clock_) clock_->setSpeed(speed);
     state_.speed = speed;
+    ++rateRevision_;
     changed_.notify_one();
   }
 
@@ -114,7 +126,6 @@ private:
     // Unknown after a timestamp seek, whose result is the last frame at
     // that PTS. Sequential reads identify each duplicate occurrence exactly.
     std::optional<uint32_t> occurrence;
-    std::optional<PlaybackClock> clock;
 
     [[nodiscard]] std::optional<VideoFrame> next(std::stop_token stop) {
       return ahead ? std::exchange(ahead, {}) : decoder->next(stop);
@@ -215,7 +226,6 @@ private:
     if (!source.decoder) return;
 
     if (input.action == Action::Seek || input.action == Action::Step || input.action == Action::Previous) {
-      source.clock.reset();
       std::optional<VideoFrame> frame;
       if (input.action == Action::Previous) {
         frame = source.previous(input.pts, stop);
@@ -240,8 +250,8 @@ private:
 
     std::unique_lock lock(mutex_);
     if (ticket != ticket_ || !state_.frame) return;
-    if (source.clock) {
-      source.clock.reset();
+    if (clock_) {
+      clock_.reset();
       state_.status = Status::Paused;
       return;
     }
@@ -258,7 +268,7 @@ private:
       state_.requestedPts.reset();
       present(std::move(*first), Status::Playing);
     }
-    source.clock = PlaybackClock{Clock::now(), state_.frame->pts, state_.speed};
+    clock_ = PlaybackClock{Clock::now(), state_.frame->pts, state_.speed};
     state_.requestedPts.reset();
     state_.status = Status::Playing;
   }
@@ -270,30 +280,30 @@ private:
     }
     std::unique_lock lock(mutex_);
     if (ticket != ticket_ || shutdown.stop_requested()) return;
-    if (source.clock->speed != state_.speed) source.clock = PlaybackClock{Clock::now(), state_.frame->pts, state_.speed};
+    const auto waitUntil = [&](Clock::time_point deadline) {
+      const auto rateRevision = rateRevision_;
+      changed_.wait_until(lock, shutdown, deadline, [this, rateRevision] {
+        return pending_.has_value() || rateRevision_ != rateRevision;
+      });
+    };
     if (!source.ahead) {
       if (state_.frame && state_.frame->durationPts.value_or(0) > 0) {
         for (;;) {
-          const auto deadline = source.clock->deadline(state_.frame->pts, source.decoder->description().timeBase,
-                                                        *state_.frame->durationPts);
+          const auto deadline = clock_->deadline(state_.frame->pts, source.decoder->description().timeBase,
+                                                 *state_.frame->durationPts);
           if (deadline <= Clock::now()) break;
-          changed_.wait_until(lock, shutdown, deadline, [this, &source] {
-            return pending_.has_value() || source.clock->speed != state_.speed;
-          });
+          waitUntil(deadline);
           if (ticket != ticket_ || shutdown.stop_requested()) return;
-          if (source.clock->speed != state_.speed) return;
         }
       }
-      source.clock.reset();
+      clock_.reset();
       state_.status = Status::Ended;
       return;
     }
 
-    const auto deadline = source.clock->deadline(source.ahead->pts, source.decoder->description().timeBase);
+    const auto deadline = clock_->deadline(source.ahead->pts, source.decoder->description().timeBase);
     if (deadline > Clock::now()) {
-      changed_.wait_until(lock, shutdown, deadline, [this, &source] {
-        return pending_.has_value() || source.clock->speed != state_.speed;
-      });
+      waitUntil(deadline);
       return; // Recheck the command mailbox and the actual PTS deadline.
     }
     auto ready = std::exchange(source.ahead, {});
@@ -309,10 +319,11 @@ private:
       uint64_t ticket;
       {
         std::unique_lock lock(mutex_);
-        if (!source.clock)
+        if (!clock_)
           changed_.wait(lock, stop, [this] { return pending_.has_value(); });
         if (stop.stop_requested()) return;
         input = std::exchange(pending_, {});
+        if (input && input->action != Action::Toggle) clock_.reset();
         ticket = ticket_;
         interrupt_ = std::stop_source{};
         operation = interrupt_.get_token();
@@ -326,6 +337,7 @@ private:
           if (operation.stop_requested() || stop.stop_requested() || ticket != ticket_) continue;
           state_.status = Status::Failed;
           state_.message = error.what();
+          clock_.reset();
         }
         source = {};
       }
@@ -338,6 +350,9 @@ private:
   std::condition_variable_any changed_;
   std::optional<Command> pending_;
   std::stop_source interrupt_;
+  // The playback clock shares the mutex so rate changes apply even during decoding.
+  std::optional<PlaybackClock> clock_;
+  uint64_t rateRevision_{};
   uint64_t ticket_{}, lastFrameSerial_{};
   PlaybackSnapshot state_{.status = backend_ ? Status::Idle : Status::Unavailable};
   std::jthread worker_;
