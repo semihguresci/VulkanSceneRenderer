@@ -341,6 +341,40 @@ class InstallerPayloadTests(unittest.TestCase):
             smoke.verify_installed_payload(self.install, self.expected, self.manifest)
 
 
+class RuntimeDllInventoryTests(unittest.TestCase):
+    def test_selects_only_declared_top_level_dll_names(self):
+        inventory = {
+            "GLFW3.DLL": "a" * 64, "vulkan-1.dll": "b" * 64,
+            "optional/other.dll": "c" * 64, "optional\\other.dll": "c" * 64,
+            "payload.exe:stream.dll": "d" * 64, "unexpected\0.dll": "d" * 64,
+            "ContainerCapture.exe": "e" * 64,
+        }
+        self.assertEqual(smoke.listed_runtime_dlls({"runtime_sha256": inventory}),
+                         {"GLFW3.DLL": inventory["GLFW3.DLL"], "vulkan-1.dll": inventory["vulkan-1.dll"]})
+        self.assertEqual(smoke.listed_runtime_dlls({}), {})
+
+    def test_loader_fixture_omits_only_the_case_insensitive_root_entry_in_its_copy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            original = work / "build-info.json"
+            detached = work / "detached"
+            detached.mkdir()
+            manifest = {"portable_vulkan_loader": True, "runtime_sha256": {
+                "VULKAN-1.DLL": "a" * 64, "glfw3.dll": "b" * 64, "other/vulkan-1.dll": "c" * 64,
+            }}
+            smoke.write_json(original, manifest)
+            copy = detached / original.name
+            shutil.copyfile(original, copy)
+
+            self.assertEqual(smoke.omit_dll_inventory_entry(detached, "vulkan-1.dll"), "VULKAN-1.DLL")
+            self.assertIsNone(smoke.omit_dll_inventory_entry(detached, "vulkan-1.dll"))
+            expected = {**manifest, "runtime_sha256": {
+                name: digest for name, digest in manifest["runtime_sha256"].items() if name != "VULKAN-1.DLL"
+            }}
+            self.assertEqual(smoke.read_json(copy), expected)
+            self.assertEqual(smoke.read_json(original), manifest)
+
+
 class PreviewRetirementTests(unittest.TestCase):
     def setUp(self):
         self.previous = {"robotics_preview": True, "runtime_sha256": {
