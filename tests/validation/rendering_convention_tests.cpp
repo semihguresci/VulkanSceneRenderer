@@ -3184,7 +3184,7 @@ TEST(RenderingConventionTests,
   EXPECT_TRUE(contains(guiManager, "Align section plane to elevation"));
   EXPECT_TRUE(contains(guiManager, "requestElevationView"));
   const size_t intentBegin =
-      guiManager.find("void GuiManager::applyBimElevationDisplayIntent()");
+      guiManager.find("void GuiManager::applyBimElevationDisplayIntent(");
   ASSERT_NE(intentBegin, std::string::npos);
   const size_t styleSwitch =
       guiManager.find("switch (appliedBimElevationStyle_)", intentBegin);
@@ -10588,7 +10588,8 @@ TEST(RenderingConventionTests, BimElevationViewUiReusesCameraAndRenderState) {
       rendererFrontend,
       "subs_.cameraController->setBimElevationView(sceneState_.selectedMeshNode, "
       "*elevationRequest, bimBounds, svc_.swapChainManager.extent()); "
-      "refreshCameraData();"));
+      "refreshCameraData(); "
+      "subs_.guiManager->applyBimElevationDisplayIntent(*elevationRequest);"));
   EXPECT_TRUE(containsIgnoringWhitespace(
       rendererFrontend,
       "subs_.cameraController->updateCameraBuffer(buffers_.cameraData, {});"));

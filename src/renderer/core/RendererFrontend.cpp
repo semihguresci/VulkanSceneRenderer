@@ -12245,7 +12245,14 @@ void RendererFrontend::presentSceneControls() {
   processAssistantLightEdit();
   if (auto elevationRequest =
           subs_.guiManager->consumeBimElevationViewRequest()) {
-    if (subs_.cameraController) {
+    if (renderSetupPreview_ && gltfAnimationCameraNode_) {
+      subs_.guiManager->setStatusMessage("Deactivate the render setup before applying a BIM elevation");
+    } else if (sensorCameraCapture_.camera || cameraPlacementViewActive() ||
+               neuralCaptureCamera_ || photoRegistrationCamera_) {
+      subs_.guiManager->setStatusMessage("Exit the active camera preview before applying a BIM elevation");
+    } else if (subs_.cameraController) {
+      if (gltfAnimationCameraNode_)
+        (void)setGltfCameraNode(std::nullopt);
       CameraController::SceneViewBounds bimBounds;
       if (subs_.bimManager && subs_.bimManager->hasScene()) {
         const bool hasSelectedBimElement =
@@ -12259,6 +12266,7 @@ void RendererFrontend::presentSceneControls() {
                                                    *elevationRequest, bimBounds,
                                                    svc_.swapChainManager.extent());
       refreshCameraData();
+      subs_.guiManager->applyBimElevationDisplayIntent(*elevationRequest);
     }
   }
 

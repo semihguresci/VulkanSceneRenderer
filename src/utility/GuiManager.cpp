@@ -1690,6 +1690,24 @@ const char *CameraViewPresetLabel(CameraViewPreset preset) {
   return "Front";
 }
 
+glm::vec3 elevationNormalForPreset(CameraViewPreset preset) {
+  switch (preset) {
+  case CameraViewPreset::Front:
+    return glm::vec3{0.0f, 0.0f, -1.0f};
+  case CameraViewPreset::Back:
+    return glm::vec3{0.0f, 0.0f, 1.0f};
+  case CameraViewPreset::Right:
+    return glm::vec3{-1.0f, 0.0f, 0.0f};
+  case CameraViewPreset::Left:
+    return glm::vec3{1.0f, 0.0f, 0.0f};
+  case CameraViewPreset::Top:
+    return glm::vec3{0.0f, -1.0f, 0.0f};
+  case CameraViewPreset::Bottom:
+    return glm::vec3{0.0f, 1.0f, 0.0f};
+  }
+  return glm::vec3{0.0f, 0.0f, -1.0f};
+}
+
 const char *BimElevationTechnicalStyleLabel(BimElevationTechnicalStyle style) {
   switch (style) {
   case BimElevationTechnicalStyle::Shaded:
@@ -5424,8 +5442,9 @@ void GuiManager::setSectionPlaneVisualEditable(bool editable) {
       sectionPlaneState_.visualPlaneVisible;
 }
 
-void GuiManager::applyBimElevationDisplayIntent() {
-  appliedBimElevationStyle_ = bimElevationViewState_.style;
+void GuiManager::applyBimElevationDisplayIntent(
+    const BimElevationViewRequest &request) {
+  appliedBimElevationStyle_ = request.style;
   gBufferViewMode_ = GBufferViewMode::Lit;
   switch (appliedBimElevationStyle_) {
   case BimElevationTechnicalStyle::Shaded:
@@ -5434,7 +5453,7 @@ void GuiManager::applyBimElevationDisplayIntent() {
   case BimElevationTechnicalStyle::ShadedWithLines:
     wireframeSettings_.enabled = wireframeSupported_;
     wireframeSettings_.mode = WireframeMode::Overlay;
-    wireframeSettings_.depthTest = bimElevationViewState_.useDepthTestedLines;
+    wireframeSettings_.depthTest = request.useDepthTestedLines;
     wireframeSettings_.color = {0.02f, 0.02f, 0.02f};
     wireframeSettings_.overlayIntensity = 0.70f;
     wireframeSettings_.lineWidth = wireframeWideLineSupported_ ? 1.25f : 1.0f;
@@ -5448,6 +5467,14 @@ void GuiManager::applyBimElevationDisplayIntent() {
     wireframeSettings_.lineWidth = wireframeWideLineSupported_ ? 1.5f : 1.0f;
     break;
   }
+  if (request.syncSectionPlaneToView) {
+    sectionPlaneState_.enabled = true;
+    sectionPlaneAxis_ = -1;
+    sectionPlaneState_.normal = elevationNormalForPreset(request.preset);
+  }
+  statusMessage_ =
+      std::string("Applied BIM ") + CameraViewPresetLabel(request.preset) +
+      " elevation (" + BimElevationTechnicalStyleLabel(request.style) + ")";
 }
 
 void GuiManager::initialize(VkInstance instance, VkDevice device,
@@ -11947,41 +11974,15 @@ void GuiManager::drawSceneControls(
                    bimFilterState_.storey == storeyRange.label;
           };
 
-      const auto elevationNormalForPreset = [](CameraViewPreset preset) {
-        switch (preset) {
-        case CameraViewPreset::Front:
-          return glm::vec3{0.0f, 0.0f, -1.0f};
-        case CameraViewPreset::Back:
-          return glm::vec3{0.0f, 0.0f, 1.0f};
-        case CameraViewPreset::Right:
-          return glm::vec3{-1.0f, 0.0f, 0.0f};
-        case CameraViewPreset::Left:
-          return glm::vec3{1.0f, 0.0f, 0.0f};
-        case CameraViewPreset::Top:
-          return glm::vec3{0.0f, -1.0f, 0.0f};
-        case CameraViewPreset::Bottom:
-          return glm::vec3{0.0f, 1.0f, 0.0f};
-        }
-        return glm::vec3{0.0f, 0.0f, -1.0f};
-      };
       const auto requestElevationView = [&](CameraViewPreset preset) {
         bimElevationViewState_.preset = preset;
-        applyBimElevationDisplayIntent();
-        if (bimElevationViewState_.syncSectionPlaneToView) {
-          sectionPlaneState_.enabled = true;
-          sectionPlaneAxis_ = -1;
-          sectionPlaneState_.normal = elevationNormalForPreset(preset);
-        }
         bimElevationViewRequest_ = BimElevationViewRequest{
             .preset = preset,
             .style = bimElevationViewState_.style,
             .forceOrthographic = bimElevationViewState_.forceOrthographic,
+            .useDepthTestedLines = bimElevationViewState_.useDepthTestedLines,
             .syncSectionPlaneToView =
                 bimElevationViewState_.syncSectionPlaneToView};
-        statusMessage_ =
-            std::string("Applied BIM ") + CameraViewPresetLabel(preset) +
-            " elevation (" +
-            BimElevationTechnicalStyleLabel(bimElevationViewState_.style) + ")";
       };
 
       if (ImGui::TreeNode("BIM Elevation View")) {
