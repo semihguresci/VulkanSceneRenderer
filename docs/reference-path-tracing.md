@@ -308,15 +308,18 @@ stable accumulation, and exact scene-linear EXR equality.
 python -B tests/validation/bim_annotation_runtime_regression.py --renderer <exe> --output <new-folder> --reference-sections-only
 ```
 
-Run the native primitive comparison on a device with both reference backends.
-It checks IFCX point and curve visibility, opaque occlusion, the filled
-interior of a clipped IFC stroke, and unchanged raw EXRs.
+Run the native primitive and elevation contour comparisons on a device with
+both reference backends. The primitive test checks IFCX point and curve
+visibility and the filled interior of a clipped IFC stroke. The elevation test
+checks Hidden line, depth-tested Technical, and Technical with depth testing
+off. Both check opaque occlusion and unchanged raw EXRs.
 
 ```powershell
 $renderer = 'out/build/windows-release/VulkanSceneRenderer.exe'
 $validationLayerDir = 'C:/VulkanSDK/<version>/Bin'
 $env:CONTAINER_RUN_GPU_BIM_FLOOR_PLAN = '1'
 python -B tests/validation/reference_bim_native_primitive_runtime_regression.py --renderer $renderer --output out/reference-bim-native --layer-dir $validationLayerDir
+python -B tests/validation/bim_technical_transparency_runtime_regression.py --reference-elevation --renderer $renderer --output out/reference-bim-elevation --layer-dir $validationLayerDir
 ```
 
 Run the focused marker checks with Vulkan validation layers on a device that
