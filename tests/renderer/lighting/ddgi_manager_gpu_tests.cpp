@@ -756,6 +756,24 @@ TEST_F(DdgiManagerGpu, EnableAfterDisabledPreparationProducesSubmittedHistory) {
   EXPECT_EQ(manager->refreshRemainingProbes(), 0u);
 }
 
+TEST_F(DdgiManagerGpu, ColdDisabledAsyncRouteSignalsOnlyAfterEnable) {
+  config.asyncCompute = true;
+  ASSERT_NO_THROW(manager->applySettings(config));
+  EXPECT_FALSE(manager->asyncActive());
+  EXPECT_FALSE(manager->asyncQueueFamily());
+  EXPECT_FALSE(manager->graphicsSignal());
+  ASSERT_NO_THROW(run(0));
+  EXPECT_EQ(manager->asyncSubmittedUpdates(), 0u);
+
+  ASSERT_NO_THROW(enable());
+  const bool asyncAvailable = device->asyncComputeQueueSelection().has_value();
+  EXPECT_EQ(manager->asyncActive(), asyncAvailable);
+  ASSERT_NO_THROW(run(1));
+  ASSERT_NO_THROW(manager->synchronizeAsync());
+  EXPECT_EQ(manager->frameNumber(), 1u);
+  EXPECT_EQ(manager->asyncPublishedUpdates(), asyncAvailable ? 1u : 0u);
+}
+
 TEST_F(DdgiManagerGpu, DetachedHistoryResetLeavesFieldAliveUntilPublication) {
   enable();
   ASSERT_NO_THROW(run(0));

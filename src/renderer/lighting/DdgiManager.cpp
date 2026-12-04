@@ -876,6 +876,7 @@ void DdgiManager::prepareRuntime(Impl &p, const Impl &pipelineOwner, uint32_t im
                                  VkImageView environment, VkSampler envSampler, bool requireReady) {
   const auto &vk = p.device->raii();
   ++p.lightSnapshotRevision;
+  p.asyncEnabled = false;
   p.asyncCommands.clear();
   p.asyncPool = vk::raii::CommandPool(nullptr);
   p.graphicsTimeline = vk::raii::Semaphore(nullptr);
@@ -883,8 +884,6 @@ void DdgiManager::prepareRuntime(Impl &p, const Impl &pipelineOwner, uint32_t im
   p.asyncTimestamps = vk::raii::QueryPool(nullptr);
   p.asyncGpuMs.reset();
   p.asyncHistory.reset(imageCount);
-  p.asyncEnabled = p.settings.asyncCompute && p.device->asyncComputeQueue() &&
-      p.device->enabledVulkan12Features().timelineSemaphore;
   p.expectedGraphicsSignal = 0;
   p.submittedAsyncPlan = {};
   p.sets.clear();
@@ -934,14 +933,17 @@ void DdgiManager::prepareRuntime(Impl &p, const Impl &pipelineOwner, uint32_t im
       p.status = std::string("DDGI fallback: ") + e.what();
     }
   }
-  // Both queues read the published field. The writer updates the alternate
-  // field, and graphics also initializes and scrolls both copies. Slot-local
-  // inputs used by just one queue and the writer scratch stay exclusive.
-  const auto families = p.asyncEnabled ? p.device->asyncComputeSharingFamilies()
-                                       : std::span<const uint32_t>{};
+  const bool useAsyncQueue = p.settings.asyncCompute && p.device->asyncComputeQueue() &&
+      p.device->enabledVulkan12Features().timelineSemaphore;
   // Even the disabled path has initialized descriptors; no optional bindings
   // are left null on raster-only devices.
   auto allocate = [&] {
+    // Both queues read the prepared field. The writer updates the alternate
+    // field, and graphics also initializes and scrolls both copies. An
+    // allocation fallback retries with exclusive dummy resources.
+    const bool shareField = p.ready && useAsyncQueue;
+    const auto families = shareField ? p.device->asyncComputeSharingFamilies()
+                                     : std::span<const uint32_t>{};
     auto ir =
         p.ready ? VkExtent2D{p.plan.irradiance.width, p.plan.irradiance.height}
                 : VkExtent2D{1, 1};
@@ -962,7 +964,7 @@ void DdgiManager::prepareRuntime(Impl &p, const Impl &pipelineOwner, uint32_t im
         p.memory, p.ready ? p.plan.probeStateBytes : 32,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, families);
-    if (p.asyncEnabled || p.settings.cameraFollow)
+    if (shareField || p.settings.cameraFollow)
       p.alternateStates = std::make_unique<Buffer>(
           p.memory, p.ready ? p.plan.probeStateBytes : 32,
           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
@@ -1070,7 +1072,7 @@ void DdgiManager::prepareRuntime(Impl &p, const Impl &pipelineOwner, uint32_t im
   }
   if (p.ready)
     p.status = p.settings.enabled ? "DDGI ready: bounded world-space probe volumes" : "DDGI disabled";
-  if (p.asyncEnabled) {
+  if (p.ready && useAsyncQueue) {
     const auto selection = *p.device->asyncComputeQueueSelection();
     const vk::SemaphoreTypeCreateInfo timeline(vk::SemaphoreType::eTimeline, 0);
     vk::SemaphoreCreateInfo info;
@@ -1090,6 +1092,9 @@ void DdgiManager::prepareRuntime(Impl &p, const Impl &pipelineOwner, uint32_t im
         // Timing is optional even when asynchronous updates are available.
       }
     }
+    // Keep the route prepared across an ordinary disable/re-enable. Raster
+    // fallback has no writer and must not signal its timeline from graphics.
+    p.asyncEnabled = true;
   }
 }
 

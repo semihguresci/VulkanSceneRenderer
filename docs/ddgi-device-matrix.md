@@ -121,3 +121,8 @@ python -B tests/validation/ddgi_descriptor_runtime_regression.py `
     --revision (git rev-parse HEAD) --output out/ddgi-descriptor-boundary `
     --validation-layer "$env:VULKAN_SDK/Bin" --profiles-layer "$env:VULKAN_SDK/Bin"
 ```
+
+Add `--verify-auto-queue` to check automatic queue selection in the same run.
+It records the GPU's physical queue families and timeline support. At the lower
+limit, the fallback must leave the DDGI async route inactive. At the required
+limit, DDGI must publish probe updates using the route supported by that device.
