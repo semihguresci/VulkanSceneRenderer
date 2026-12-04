@@ -348,6 +348,10 @@ the CLI to drain the queue, or set `liveMaxFrames` to stop after observing a
 fixed number of snapshots. A session, robot or clock change also finalizes the
 current stream.
 
+If the live snapshot is unreadable, the exporter reports the read problem and
+waits for the file to become readable. A snapshot with invalid content fails
+the export. **Stop and finalize** remains available while waiting for input.
+
 The exporter writes the movie and its `.video.json` receipt only after closing
 the playable container. It uses new output paths and leaves source files in
 place. The receipt maps every source tick and frame index to presentation time

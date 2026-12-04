@@ -284,9 +284,47 @@ def live_packet(image, sequence, tick):
                 + struct.pack("<f", 1.0) * (WIDTH * HEIGHT))
 
 
-def encode_live(renderer, ffmpeg, ffprobe, work, pngs, interrupt=False):
+def wait_for_live_export(process, log, ready, description):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise AssertionError(f"Live RGB export exited while waiting for {description}: "
+                                 f"{log.read_text(errors='replace')}")
+        if ready():
+            return
+        time.sleep(.02)
+    raise AssertionError(f"Timed out waiting for {description}: {log.read_text(errors='replace')}")
+
+
+def wait_for_live_encoder(process, log, work):
+    # The receipt is opened only once the initial packet has reached the encoder.
+    wait_for_live_export(process, log, lambda: any(work.glob(".container-video-*/receipt.json")),
+                         "the initial packet to reach the encoder")
+
+
+def publish_locked_packet(process, log, snapshot, packet, output):
+    from bim_equipment_windows_runtime_regression import deny_snapshot_reads
+
+    retry_message = "Live RGB snapshot temporarily unavailable. Retrying."
+    pending = snapshot.with_suffix(".pending")
+    pending.write_bytes(packet)
+    initial_time = snapshot.stat().st_mtime_ns
+    assert pending.stat().st_mtime_ns != initial_time, "The locked packet needs a new timestamp"
+    with deny_snapshot_reads(pending):
+        pending.replace(snapshot)
+        published = snapshot.stat()
+        assert published.st_size == len(packet), published
+        wait_for_live_export(process, log, lambda: retry_message in log.read_text(errors="replace"),
+                             "the producer to attempt reading the locked packet")
+        assert not output.exists() and not output.with_suffix(output.suffix + ".video.json").exists(), output
+    assert snapshot.stat().st_mtime_ns == published.st_mtime_ns and snapshot.read_bytes() == packet, snapshot
+    return {"sha256": hashlib.sha256(packet).hexdigest(), "mtimeNanoseconds": published.st_mtime_ns,
+            "readAttemptLog": str(log), "retryDiagnostic": retry_message}
+
+
+def encode_live(renderer, ffmpeg, ffprobe, work, pngs, interrupt=False, *, verify_locked=False):
     snapshot = work / "live.sensors"
-    sequences = (7, 8, 10)
+    sequences = (7, 8) if verify_locked else (7, 8, 10)
     ticks = TIMED_TICKS[:len(sequences)]
     output = work / "live-vfr.mkv"
     job = make_job("liveRgb", snapshot, output, liveQueueFrames=4)
@@ -302,10 +340,14 @@ def encode_live(renderer, ffmpeg, ffprobe, work, pngs, interrupt=False):
         process = subprocess.Popen([str(renderer), "--export-video", str(request)], stdout=stream,
                                    stderr=subprocess.STDOUT, cwd=renderer.parent, **process_group)
         try:
-            for packet in inputs[1:]:
-                time.sleep(.5)
-                assert process.poll() is None, log
-                write_snapshot(snapshot, packet)
+            if verify_locked:
+                wait_for_live_encoder(process, log, work)
+                locked = publish_locked_packet(process, log, snapshot, inputs[1], output)
+            else:
+                for packet in inputs[1:]:
+                    time.sleep(.5)
+                    assert process.poll() is None, log
+                    write_snapshot(snapshot, packet)
             if interrupt:
                 time.sleep(.5)
                 process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
@@ -315,10 +357,38 @@ def encode_live(renderer, ffmpeg, ffprobe, work, pngs, interrupt=False):
                 process.kill()
                 process.wait(10)
     assert code == 0, log
-    return check_movie(output, ffmpeg, ffprobe, codec="ffv1", source="liveRgb", ticks=ticks,
-                       frame_indices=sequences, pts=TIMED_PTS[:len(sequences)],
-                       durations=(*TIMED_DURATIONS[:len(sequences) - 1], TIMED_DURATIONS[-1]),
-                       stop="stopped" if interrupt else "sourceLimit", missing=1)
+    proof = check_movie(output, ffmpeg, ffprobe, codec="ffv1", source="liveRgb", ticks=ticks,
+                        frame_indices=sequences, pts=TIMED_PTS[:len(sequences)],
+                        durations=(*TIMED_DURATIONS[:len(sequences) - 1], TIMED_DURATIONS[-1]),
+                        stop="stopped" if interrupt else "sourceLimit", missing=0 if verify_locked else 1)
+    if verify_locked:
+        assert snapshot.stat().st_mtime_ns == locked["mtimeNanoseconds"] and snapshot.read_bytes() == inputs[1], snapshot
+        proof["lockedSnapshot"] = locked
+    return proof
+
+
+def verify_malformed_live_packet(renderer, work, image):
+    work.mkdir()
+    snapshot, output = work / "live.sensors", work / "invalid-live.mkv"
+    write_snapshot(snapshot, live_packet(image, 7, TIMED_TICKS[0]))
+    request = write_json(work / "job.json", make_job("liveRgb", snapshot, output, liveMaxFrames=2))
+    log = work / "renderer.log"
+    with log.open("wb") as stream:
+        process = subprocess.Popen([str(renderer), "--export-video", str(request)], stdout=stream,
+                                   stderr=subprocess.STDOUT, cwd=renderer.parent)
+        try:
+            wait_for_live_encoder(process, log, work)
+            write_snapshot(snapshot, b"broken\n")
+            code = process.wait(10)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(10)
+    reason = "Live robot sensors header must be a JSON object"
+    assert code != 0 and reason in log.read_text(errors="replace"), log
+    assert not output.exists() and not output.with_suffix(output.suffix + ".video.json").exists(), output
+    assert not any(work.glob(".container-video-*")), "The failed export left staged output"
+    return {"error": reason, "log": str(log), "publishedOutput": False}
 
 
 def main():
@@ -330,7 +400,11 @@ def main():
     parser.add_argument("--skip-h264", action="store_true", help="Run the FFV1 profile only")
     parser.add_argument("--interrupt-live", action="store_true",
                         help="Gracefully stop live capture with a targeted console interrupt instead of a source limit")
+    parser.add_argument("--verify-locked-live-input", action="store_true",
+                        help="Also verify recovery from a Windows sharing lock and reject a malformed live packet")
     args = parser.parse_args()
+    if args.verify_locked_live_input and os.name != "nt":
+        parser.error("--verify-locked-live-input requires a native Windows filesystem")
     renderer = args.renderer.resolve(strict=True)
     ffmpeg, ffprobe = args.ffmpeg.resolve(strict=True), args.ffprobe.resolve(strict=True)
     work = args.output.resolve()
@@ -338,6 +412,11 @@ def main():
     report, pngs = encode_render_queue(renderer, ffmpeg, ffprobe, work, not args.skip_h264)
     report["recordedCamera"] = encode_recorded(renderer, ffmpeg, ffprobe, work, pngs)
     report["liveRgb"] = encode_live(renderer, ffmpeg, ffprobe, work, pngs, args.interrupt_live)
+    if args.verify_locked_live_input:
+        lock_output = work / "locked-live"
+        lock_output.mkdir()
+        report["lockedLiveRgb"] = encode_live(renderer, ffmpeg, ffprobe, lock_output, pngs, verify_locked=True)
+        report["malformedLiveRgb"] = verify_malformed_live_packet(renderer, work / "malformed-live", pngs[0])
     write_json(work / "results.json", report)
     print(f"Native video export and independent frame verification passed in {work}")
 

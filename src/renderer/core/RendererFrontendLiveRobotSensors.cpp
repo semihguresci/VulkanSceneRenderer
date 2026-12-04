@@ -28,6 +28,7 @@ namespace {
 using Frame = robotics::LiveRobotSensorFrame;
 using Clock = std::chrono::steady_clock;
 using FileTime = std::filesystem::file_time_type;
+using SnapshotVersion = robotics::LiveRobotSensorSnapshotVersion;
 using namespace std::chrono_literals;
 
 constexpr auto pollInterval = 125ms;
@@ -43,12 +44,6 @@ ImVec4 sensorColor(uint32_t rgb, bool linearOutput) {
   return {channel(16), channel(8), channel(0), 1.f};
 }
 
-struct SnapshotVersion {
-  FileTime modified;
-  uintmax_t bytes{};
-  bool operator==(const SnapshotVersion&) const = default;
-};
-
 struct SnapshotRead {
   std::optional<SnapshotVersion> version;
   std::shared_ptr<const Frame> frame;
@@ -58,13 +53,7 @@ struct SnapshotRead {
 std::optional<SnapshotRead> readSnapshot(const std::filesystem::path& path,
                                          std::optional<SnapshotVersion> previous) {
   std::error_code error;
-  const auto version = [&] {
-    SnapshotVersion stamp{std::filesystem::last_write_time(path, error)};
-    if (!error)
-      stamp.bytes = std::filesystem::file_size(path, error);
-    return stamp;
-  };
-  const auto observed = version();
+  const auto observed = robotics::liveRobotSensorSnapshotVersion(path, error);
   if (error == std::errc::no_such_file_or_directory)
     return SnapshotRead{};
   if (error)
@@ -83,7 +72,7 @@ std::optional<SnapshotRead> readSnapshot(const std::filesystem::path& path,
     // Opening or reading the version may succeed on a later poll.
     return SnapshotRead{.error = issue.what()};
   }
-  if (version() != observed || error)
+  if (robotics::liveRobotSensorSnapshotVersion(path, error) != observed || error)
     return std::nullopt;
   result.version = observed;
   return result;
