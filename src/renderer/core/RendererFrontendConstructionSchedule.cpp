@@ -1,7 +1,6 @@
 #include "Container/renderer/core/RendererFrontend.h"
 
 #include "Container/renderer/bim/BimManager.h"
-#include "Container/renderer/scene/CameraController.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/Platform.h"
 #include "Container/utility/ReviewProject.h"
@@ -102,8 +101,13 @@ void RendererFrontend::processConstructionScheduleUi() {
   if (request.selectObjectIndex && playback.sourceAvailable && !modelLoadPending() &&
       std::ranges::any_of(playback.taskTargets, [&](const auto& task) {
         return std::ranges::contains(task.objects, *request.selectObjectIndex);
-      }))
-    focusBimObject(*request.selectObjectIndex);
+      })) {
+    try {
+      focusBimObject(*request.selectObjectIndex);
+    } catch (const std::exception& error) {
+      gui.setStatusMessage(error.what());
+    }
+  }
 }
 
 void RendererFrontend::resolveConstructionScheduleTasks() {
@@ -246,14 +250,6 @@ void RendererFrontend::publishConstructionScheduleUi() {
     state.diagnosticIsError = true;
   }
   subs_.guiManager->setBimConstructionScheduleUiState(std::move(state));
-}
-
-void RendererFrontend::focusBimObject(uint32_t objectIndex) {
-  selectBimObject(objectIndex);
-  if (selectedBimObjectIndex_ == objectIndex && subs_.cameraController) {
-    syncCameraSelectionPivotOverride();
-    subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
-  }
 }
 
 } // namespace container::renderer

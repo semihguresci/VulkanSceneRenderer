@@ -6,9 +6,12 @@ validation**. Search the findings by element, specification, expected value, or
 reason. Use the status filter to find failures or unsupported checks.
 
 Select a finding to read the requirement and its observed value. **Frame failed
-element** locates the IFC occurrence when it has drawable geometry. For a
-failed occurrence with a unique IFC GlobalId, **Export BCF viewpoint** saves
-the selected element, camera, and a finding pin. **Export JSON** saves all
+element** locates the IFC occurrence in the viewport when it has drawable
+geometry. Framing switches from a manually selected glTF camera to the viewport
+camera. Deactivate a render setup that supplies the authored camera, or exit an
+active camera preview, before framing. For a failed occurrence with a unique
+IFC GlobalId, **Export BCF viewpoint** saves the selected element, the current
+camera, and a finding pin. **Export JSON** saves all
 findings and diagnostics, including results for invalid or unsupported IDS
 files. The report records the SHA-256 and byte count of the IFC and IDS inputs.
 The editor validates the same IFC bytes that were loaded into the viewport.
