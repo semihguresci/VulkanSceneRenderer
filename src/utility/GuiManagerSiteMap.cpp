@@ -24,6 +24,7 @@ struct GuiManager::IfcSiteMapPanelState {
   std::string workspacePath;
   std::optional<std::array<double, 4>> fitBounds;
   std::optional<std::array<double, 2>> previousPick;
+  std::optional<glm::dvec4> panelBoundsNormalized;
   glm::dvec2 center{};
   double zoom{1.0};
   std::string path, name, crs, pickerError;
@@ -252,14 +253,21 @@ void GuiManager::openIfcSiteMap() {
   ifcSiteMapPanel_->focus = true;
 }
 
+std::optional<glm::dvec4> GuiManager::ifcSiteMapPanelFramebufferBounds(glm::dvec2 extent) const {
+  if (!ifcSiteMapVisible_ || !ifcSiteMapPanel_ || !ifcSiteMapPanel_->panelBoundsNormalized) return std::nullopt;
+  return *ifcSiteMapPanel_->panelBoundsNormalized * glm::dvec4(extent, extent);
+}
+
 void GuiManager::drawIfcSiteMap(const GuiPanelBounds& workArea) {
-  if (!initialized_ || !imguiFrameOpen_ || !ifcSiteMapVisible_ || !ifcSiteMapPanel_) return;
+  if (!ifcSiteMapPanel_) return;
+  auto& local = *ifcSiteMapPanel_;
+  local.panelBoundsNormalized.reset();
+  if (!initialized_ || !imguiFrameOpen_ || !ifcSiteMapVisible_) return;
   const float dpi = ImGui::GetStyle().FontScaleDpi;
   const auto panel = constrainGuiPanelToWorkArea(workArea.position, workArea.size,
       {workArea.position + glm::vec2(20.0f, 30.0f) * dpi, glm::vec2(720.0f, 550.0f) * dpi});
   ImGui::SetNextWindowPos({panel.position.x, panel.position.y}, ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSize({panel.size.x, panel.size.y}, ImGuiCond_FirstUseEver);
-  auto& local = *ifcSiteMapPanel_;
   if (std::exchange(local.focus, false)) {
     ImGui::SetNextWindowCollapsed(false);
     ImGui::SetNextWindowFocus();
@@ -267,6 +275,16 @@ void GuiManager::drawIfcSiteMap(const GuiPanelBounds& workArea) {
   if (!ImGui::Begin(kSiteMapWindow, &ifcSiteMapVisible_)) {
     ImGui::End();
     return;
+  }
+  // Map requests are consumed before the next ImGui frame. Save the actual panel rectangle while drawing.
+  const auto* viewport = ImGui::GetMainViewport();
+  const auto position = ImGui::GetWindowPos();
+  const auto size = ImGui::GetWindowSize();
+  const ImVec2 end{position.x + size.x, position.y + size.y};
+  if (ImGui::GetWindowViewport() == viewport &&
+      ImRect(position, end).Overlaps(static_cast<const ImGuiViewportP*>(viewport)->GetMainRect())) {
+    local.panelBoundsNormalized = measurementRegionFramebufferBounds(
+        {{position.x, position.y}, {size.x, size.y}}, glm::dvec2(1.0));
   }
 
   const auto& state = ifcSourcesUiState_;

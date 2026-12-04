@@ -129,6 +129,35 @@ TEST_F(CameraControllerTransformTests, ProjectionToggleWithPivotBehindCameraStay
   }
 }
 
+TEST_F(CameraControllerTransformTests, PanPointToNdcKeepsDepthLensAndOrientation) {
+  using container::scene::SceneGraph;
+  const glm::dvec2 target{-0.45, 0.32};
+  const glm::vec3 point{595.0f, 18.0f, -21.0f};
+  constexpr float aspect = 1.6f;
+  for (const bool orthographic : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "orthographic " << orthographic);
+    controller.createCamera();
+    controller.setOrthographic(SceneGraph::kInvalidNode, orthographic);
+    auto& camera = *controller.camera();
+    camera.setPosition({590.0f, 15.0f, 60.0f});
+    camera.setYawPitch(90.0f, 0.0f);
+    const glm::vec3 forward = camera.frontVector();
+    const glm::mat4 lens = camera.projectionMatrix(aspect);
+    const glm::vec4 before = camera.viewProjection(aspect) * glm::vec4(point, 1.0f);
+    ASSERT_TRUE(controller.panPointToNdc(point, target, aspect));
+    const glm::vec4 after = camera.viewProjection(aspect) * glm::vec4(point, 1.0f);
+    EXPECT_NEAR(after.x / after.w, target.x, 1e-4);
+    EXPECT_NEAR(after.y / after.w, target.y, 1e-4);
+    EXPECT_NEAR(after.z / after.w, before.z / before.w, 1e-6);
+    EXPECT_EQ(camera.projectionMatrix(aspect), lens);
+    EXPECT_EQ(camera.frontVector(), forward);
+
+    const glm::vec3 position = camera.position();
+    EXPECT_FALSE(controller.panPointToNdc(position - forward, target, aspect));
+    EXPECT_EQ(camera.position(), position);
+  }
+}
+
 TEST_F(CameraControllerTransformTests, BimRightElevationFitsModelInLandscapeAndPortrait) {
   using container::renderer::CameraController;
   using container::scene::OrthographicCamera;

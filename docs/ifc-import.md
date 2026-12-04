@@ -176,6 +176,10 @@ Zoom and pan the plan, or use **Fit map** to return to the full extent.
 layer draws over layers below it. Expand a layer to change opacity and order.
 
 Click the map to locate the matching easting and northing in the 3D viewport.
+A point outside the visible viewport, including behind a dock or the floating
+Site Map, is brought into view. The camera keeps its current zoom when it can
+pan to the point at the current depth. A point without a terrain elevation uses
+the site origin height for its hollow viewport marker.
 A terrain pick in the viewport updates the map point. The point readout shows
 imagery coverage and elevation separately, with the source pixel and feature
 attributes when available. Terrain draping uses orthophotos and ordinary

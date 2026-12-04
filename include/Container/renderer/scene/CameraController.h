@@ -84,6 +84,8 @@ public:
            float speedScale = 1.0f);
   void moveInViewPlane(uint32_t nodeIndex, float deltaRight, float deltaUp,
                        float speedScale = 1.0f);
+  // Place a point with usable clip depth at the requested screen position by panning.
+  [[nodiscard]] bool panPointToNdc(const glm::vec3 &point, glm::dvec2 target, float aspect);
   void dolly(uint32_t nodeIndex, float wheelSteps, float speedScale = 1.0f);
   void adjustMoveSpeed(float wheelSteps);
   [[nodiscard]] float moveSpeed() const;
