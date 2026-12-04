@@ -363,12 +363,19 @@ void RendererFrontend::updateBimTwinFollow() {
         };
         BimTwinReplayState::FollowUpdate update;
         try {
-          update.version = version();
-          if (update.version == seen)
+          const auto observed = version();
+          if (seen == observed)
             return std::nullopt;
-          update.snapshot = std::make_shared<const robotics::TwinReplay>(robotics::loadTwinRecording(path));
-          if (*update.version != version())
+          try {
+            update.snapshot = std::make_shared<const robotics::TwinReplay>(robotics::loadTwinRecording(path));
+          } catch (const std::invalid_argument& error) {
+            update.error = error.what();
+          }
+          if (observed != version())
             return std::nullopt;
+          // A stable snapshot can be accepted or rejected once. An I/O error
+          // leaves its version unset so a later poll can read the same file.
+          update.version = observed;
         } catch (const std::exception& error) {
           update.snapshot.reset();
           update.error = error.what();
