@@ -198,7 +198,7 @@ using fixed cameras and paired viewport and scene-linear captures.
 | Issue and clash markers | Drawn when enabled and geometry is available | Drawn in **Lit** when enabled and geometry is available | Drawn when enabled and geometry is available |
 | BIM elevation in Hidden line style | Depth-tested contours | Missing | Depth-tested contours |
 | Triangle-mesh selection outlines | Drawn | Drawn for selected BIM and primary glTF geometry in **Lit** | Drawn |
-| Mesh hover outlines | Drawn | Missing | Drawn |
+| Triangle-mesh hover outlines | Drawn | Drawn for unselected BIM and primary glTF geometry in **Lit** | Drawn |
 | Native BIM points and curves | Drawn, including hover and selection | Outside the traced triangle scene | Drawn, including hover and selection |
 | Styled point and curve placeholder overlays | Drawn when enabled | Missing | Drawn when enabled |
 
@@ -222,11 +222,21 @@ Interactive hard-clash detection is tracked in
 Both reference engines show the selection outline for BIM and primary glTF
 triangle meshes in the **Lit** viewport, Viewport PNG, and Window PNG. The
 outline follows scene clipping planes and remains visible through foreground
-geometry so you can locate an occluded selection. Mesh hover outlines and
-selection highlights for points and curves are unavailable in these engines.
+geometry so you can locate an occluded selection. Selection highlights for
+points and curves are unavailable in these engines.
 The **Standard error** view and raw scene-linear EXR omit selection outlines.
 Selecting or deselecting a mesh preserves accumulated samples when the camera
 and scene geometry stay fixed.
+
+Hovering over an unselected BIM or primary glTF triangle mesh draws a cyan
+outline in both reference engines' **Lit** viewport, Viewport PNG, and Window
+PNG. Moving the pointer off the mesh clears the cyan outline. Selected meshes
+keep the orange selection outline. The cyan outline follows scene clipping
+planes and uses resolved depth from opaque and alpha-masked geometry. Blended
+transparent surfaces leave its opacity unchanged. Raster OIT dims hover
+outlines behind blended transparent surfaces. The **Standard error** view and
+raw scene-linear EXR omit hover outlines. Changing only the hovered mesh
+preserves accumulated samples.
 
 Issue pins, BIM mesh hover outlines, native point and curve highlights, section-cap
 and cut-plane previews, and depth-tested elevation contours in Technical and
@@ -300,6 +310,18 @@ $env:CONTAINER_RUN_GPU_BIM_SELECTION = '1'
 python -B tests/validation/bim_selection_outline_runtime_regression.py --renderer $renderer --output out/reference-bim-selection --reference-only
 
 python -B tests/validation/selection_outline_runtime_regression.py --renderer $renderer --output out/reference-gltf-selection --reference-only
+```
+
+Run the focused hover checks on the same device with validation layers and
+fresh output directories. Set `CONTAINER_RUN_GPU_BIM_FLOOR_PLAN=1` for the BIM
+check.
+
+```powershell
+$renderer = 'out/build/windows-release/VulkanSceneRenderer.exe'
+python -B tests/validation/selection_outline_runtime_regression.py --renderer $renderer --output out/reference-gltf-hover --reference-hover-only
+
+$env:CONTAINER_RUN_GPU_BIM_FLOOR_PLAN = '1'
+python -B tests/validation/bim_annotation_runtime_regression.py --renderer $renderer --output out/reference-bim-hover --reference-hover-only
 ```
 
 ### Standard-error view

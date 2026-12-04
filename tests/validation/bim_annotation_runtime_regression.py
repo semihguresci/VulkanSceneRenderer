@@ -146,7 +146,10 @@ def hover_depth_sequence(path, techniques, stages):
     pointer = {"off": ([5, 5], None), "off-again": ([5, 5], None),
                "clear": ([64, 128], "clear-target"), "behind": ([192, 248], "behind-target"),
                "front": ([320, 128], "front-target"), "opaque": ([448, 128], "opaque-target"),
-               "front-pick": ([320, 248], "front-roof-1"), "opaque-pick": ([448, 248], "opaque-roof-0")}
+               "front-pick": ([320, 248], "front-roof-1"), "opaque-pick": ([448, 248], "opaque-roof-0"),
+               "error-off": ([5, 5], None), "error-hover": ([64, 128], "clear-target"),
+               "beauty-restored": ([64, 128], "clear-target"), "final-off": ([5, 5], None)}
+    reference_display = {"error-off": "standard-error", "beauty-restored": "beauty"}
     active_technique = techniques[0]
     for technique in techniques:
         for stage in stages:
@@ -159,8 +162,10 @@ def hover_depth_sequence(path, techniques, stages):
             if technique != active_technique:
                 events.append({"frame": frame - 2, "technique": technique})
                 active_technique = technique
-            events.extend([{"frame": frame - 1, "viewportPointer": {"action": "hover", "pixel": pixel}},
-                           {"frame": frame, "depthProbe": pixel}])
+            hover = {"frame": frame - 1, "viewportPointer": {"action": "hover", "pixel": pixel}}
+            if stage in reference_display:
+                hover["referenceDisplay"] = reference_display[stage]
+            events.extend([hover, {"frame": frame, "depthProbe": pixel}])
     path.write_text(json.dumps(dict(schemaVersion=1, frames=max(frames.values()), sampleFrames=list(frames.values()),
                                     events=events), indent=2) + "\n", encoding="utf-8")
     return frames, probes
@@ -268,7 +273,7 @@ def read_capture(path, technique, *, extent=(WIDTH, HEIGHT), mode=None):
 
 
 def record(renderer, output, model, bim, sequence, frames, technique, extension, report, generate_only, *,
-           mode="lit", ordering=None, probes=None, samples=1, overlay_only_stages=None):
+           mode="lit", ordering=None, probes=None, samples=1, overlay_only_stages=None, reference_hover=False):
     reference = technique in REFERENCE_BACKENDS
     name = f"{ordering}-ordering-{mode}-{extension}" if ordering else f"{technique}-{extension}"
     if overlay_only_stages is not None:
@@ -278,7 +283,7 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
     extent = OVERVIEW_EXTENT if (ordering or reference) and model is None else (WIDTH, HEIGHT)
     width, height = extent
     camera_height = str({"issue-pin": PIN_HEIGHT, "clash-marker": PIN_HEIGHT,
-                         "bim-hover": HOVER_CAMERA_HEIGHT}.get(ordering, 1))
+                         "bim-hover": HOVER_CAMERA_HEIGHT}.get(ordering, HOVER_CAMERA_HEIGHT if reference_hover else 1))
     model_args = ["--model", str(bim)] if model is None else ["--model", str(model), "--bim-model", str(bim)]
     command = [str(renderer), *model_args, "--import-scale", "1",
                "--hidden", "--no-ui", "--validation", "--width", str(width), "--height", str(height),
@@ -293,6 +298,10 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
     if reference:
         command += ["--no-ddgi", "--tone-map", "neutral", "--path-spp", "4", "--path-samples", str(REFERENCE_SAMPLES),
                     "--path-bounces", "2", "--path-seed", "23"]
+    if reference_hover:
+        command.remove("--no-ui")
+        command += ["--editor-layout", str(output / f"{name}.ini"),
+                    "--review-recovery-dir", str(output / f"{name}-recovery")]
     row = dict(technique=technique, mode=mode, format=extension, command=command, log=str(log), captures=[])
     report["runs"].append(row)
     if generate_only:
@@ -312,7 +321,8 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
     for kind, frame in frames.items():
         image = screenshot if frame == max(frames.values()) else output / f"{name}.frame-{frame:04}.{extension}"
         active_technique = kind.split("/", 1)[0] if ordering else technique
-        pixels, state = read_capture(image, active_technique, extent=extent, mode=mode if ordering or reference else None)
+        capture_mode = mode if (ordering or reference) and not reference_hover else None
+        pixels, state = read_capture(image, active_technique, extent=extent, mode=capture_mode)
         require(state["msaaSamples"] == samples, f"Expected {samples}x MSAA in {image}")
         require(Path(state["scene"]["auxiliary"]).resolve() == bim
                 and state["scene"]["auxiliaryObjectCount"] >= (10 if probes else 5 if model is None else 3),
@@ -338,8 +348,14 @@ def record(renderer, output, model, bim, sequence, frames, technique, extension,
                 projection, history_resets = current, path["historyResets"]
                 row["cameraProjection"] = projection
             require(current == projection and [column[3] for column in current] == [0, 0, 0, 1] and
-                    path["historyResets"] == history_resets, f"Section graphics changed the camera or accumulation in {image}")
+                    path["historyResets"] == history_resets, f"Annotation changed the camera or accumulation in {image}")
             sample["referencePath"] = {key: path[key] for key in ("backend", "attemptedSamples", "historyResets")}
+            if reference_hover:
+                expected_display = "standard-error" if kind.rsplit("/", 1)[-1].startswith("error-") else "beauty"
+                sample["referencePath"]["display"] = path["display"]
+                sample["selectedBimObjectIndex"] = state["gui"]["selectedBimObjectIndex"]
+                require(path["display"] == expected_display and sample["selectedBimObjectIndex"] == -1,
+                        f"{kind}: incorrect reference display or hover changed selection: {sample}")
         if ordering:
             sample["oitActive"] = expected_oit
         if ordering == "mesh-hover":
@@ -538,13 +554,33 @@ def run_clash_depth(renderer, output, report, generate_only, *, lit_only=False, 
     run_pin_depth(renderer, output, report, generate_only, lit_only=lit_only, marker="clash-marker", samples=samples)
 
 
+def cyan_ink(rgb):
+    import numpy as np
+
+    return np.minimum(rgb[:, :, 1] - rgb[:, :, 0], rgb[:, :, 2] - rgb[:, :, 0])
+
+
+def hover_zone_metrics(baseline, image, index):
+    import numpy as np
+
+    height, width = baseline.shape[:2]
+    upper = slice(round(.17 * height), round(.51 * height))
+    lower = slice(round(.57 * height), round(.80 * height))
+    start, end = index * width // 4, (index + 1) * width // 4
+    ink = np.maximum(cyan_ink(image) - cyan_ink(baseline), 0)[:, start:end]
+    delta = np.any(image != baseline, axis=2)
+    return dict(upperCyanPixels=int(np.count_nonzero(ink[upper] > 5)),
+                upperCyanSignal=int(ink[upper].sum()),
+                lowerCyanPixels=int(np.count_nonzero(ink[lower] > 5)),
+                lowerCyanSignal=int(ink[lower].sum()), lowerChangedPixels=int(delta[lower, start:end].sum()),
+                lowerBackground=float(baseline[round(.65 * height), (start + end) // 2].mean()),
+                changedOutsideZone=int(delta[:, :start].sum() + delta[:, end:].sum()))
+
+
 def inspect_hover_depth(images, techniques, evidence, *, mode="lit"):
     import numpy as np
 
     viewport = overview_panel_slice(.026, .046, .334, .264) if mode == "overview" else np.s_[:, :]
-
-    def cyan(rgb):
-        return np.minimum(rgb[:, :, 1] - rgb[:, :, 0], rgb[:, :, 2] - rgb[:, :, 0])
 
     for technique in techniques:
         off = images[f"{technique}/off"][viewport].astype(np.int16)
@@ -553,23 +589,15 @@ def inspect_hover_depth(images, techniques, evidence, *, mode="lit"):
         # separate upper rows prove that real hover activated each target.
         upper = slice(round(.17 * height), round(.51 * height))
         lower = slice(round(.57 * height), round(.80 * height))
-        before = cyan(off)
+        before = cyan_ink(off)
         zones = evidence[technique] = {}
         for index, (stage, _, _, _) in enumerate(PIN_DEPTH_ZONES):
             image = images[f"{technique}/{stage}"][viewport].astype(np.int16)
-            start, end = index * width // 4, (index + 1) * width // 4
-            ink = np.maximum(cyan(image) - before, 0)[:, start:end]
-            delta = np.any(image != off, axis=2)
-            zones[stage] = dict(upperCyanPixels=int(np.count_nonzero(ink[upper] > 5)),
-                                upperCyanSignal=int(ink[upper].sum()),
-                                lowerCyanPixels=int(np.count_nonzero(ink[lower] > 5)),
-                                lowerCyanSignal=int(ink[lower].sum()), lowerChangedPixels=int(delta[lower, start:end].sum()),
-                                lowerBackground=float(off[round(.65 * height), (start + end) // 2].mean()),
-                                changedOutsideZone=int(delta[:, :start].sum() + delta[:, end:].sum()))
+            zones[stage] = hover_zone_metrics(off, image, index)
         for index, stage in ((2, "front-pick"), (3, "opaque-pick")):
             image = images[f"{technique}/{stage}"][viewport].astype(np.int16)
             start, end = index * width // 4, (index + 1) * width // 4
-            ink = np.maximum(cyan(image) - before, 0)[:, start:end]
+            ink = np.maximum(cyan_ink(image) - before, 0)[:, start:end]
             # The foreground roof is wider than the target. Its outer edge
             # provides a visible witness independent of the GPU pick GUID.
             outer_width = round(.18 * ink.shape[1])
@@ -581,7 +609,7 @@ def inspect_hover_depth(images, techniques, evidence, *, mode="lit"):
             # background parity along the line itself, including its edges.
             quarter = width // 4
             clear = images[f"{technique}/clear"][viewport].astype(np.int16)
-            outline = (cyan(clear) - before)[lower, :quarter] > 5
+            outline = (cyan_ink(clear) - before)[lower, :quarter] > 5
             background_delta = np.abs(off[lower, :quarter] - off[lower, quarter:2 * quarter]).max(axis=2)
             zones["clear"]["lowerBackgroundMaxChannelDelta"] = int(background_delta[outline].max(initial=0))
         print(f"{technique}/{mode}: depth-ordered BIM hover {zones}", flush=True)
@@ -980,6 +1008,60 @@ def inspect_reference_markers(png, exr, technique):
     return {"previews": previews, "sceneLinearFramesExact": len(exr)}
 
 
+def run_reference_hover(renderer, output, report, generate_only):
+    bim = output / "reference-hover.bim"
+    hover_depth_fixture(bim)
+    stages = ("off", "clear", "opaque", "opaque-pick", "off-again", "error-off", "error-hover",
+              "beauty-restored", "final-off")
+    checks = report["checks"].setdefault("referenceHover", {})
+    for technique in REFERENCE_BACKENDS:
+        sequence = output / f"reference-hover-{technique}.sequence.json"
+        frames, probes = hover_depth_sequence(sequence, (technique,), stages)
+        png, exr = (record(renderer, output, None, bim, sequence, frames, technique, extension, report, generate_only,
+                           probes=probes, reference_hover=True) for extension in ("png", "exr"))
+        if generate_only:
+            continue
+        png_run, exr_run = report["runs"][-2:]
+        require(png_run["cameraProjection"] == exr_run["cameraProjection"],
+                f"{technique}: hover PNG and EXR camera projections differ")
+        for preview, raw in zip(png_run["captures"], exr_run["captures"], strict=True):
+            probe = preview["depthProbe"]
+            require(probe == raw["depthProbe"] and preview["referencePath"] == raw["referencePath"],
+                    f"{preview['kind']}: viewport hit or reference history differs between PNG and EXR")
+            hit = probe["sceneInteraction"]
+            if hit["bim"]:
+                require(hit["rawGpuId"] > 0, f"{preview['kind']}: BIM hover did not hit the GPU pick buffer")
+        png = {kind.split("/", 1)[-1]: image for kind, image in png.items()}
+        exr = {kind.split("/", 1)[-1]: image for kind, image in exr.items()}
+        checks[technique] = inspect_reference_hover(png, exr, technique)
+        print(f"{technique}: {checks[technique]}", flush=True)
+
+
+def inspect_reference_hover(png, exr, technique):
+    import numpy as np
+
+    raw = exr["off"].tobytes()
+    require(float(exr["off"].max()) > .01, f"{technique}: scene-linear hover fixture is dark")
+    for stage, pixels in exr.items():
+        require(pixels.tobytes() == raw, f"{technique}: {stage} changed raw radiance")
+
+    baseline = png["off"].astype(np.int16)
+    clear = hover_zone_metrics(baseline, png["clear"].astype(np.int16), 0)
+    opaque = hover_zone_metrics(baseline, png["opaque"].astype(np.int16), len(PIN_DEPTH_ZONES) - 1)
+    require(all(zone["upperCyanPixels"] >= 20 and zone["changedOutsideZone"] == 0 for zone in (clear, opaque))
+            and clear["lowerCyanPixels"] >= 20, f"{technique}: missing or misplaced hover ink: {clear}, {opaque}")
+    require(opaque["lowerCyanPixels"] == opaque["lowerChangedPixels"] == 0,
+            f"{technique}: hover leaked through the opaque cover: {opaque}")
+    for stage in ("off-again", "final-off"):
+        np.testing.assert_array_equal(png[stage], png["off"], err_msg=f"{technique}: pointer exit left hover ink")
+    np.testing.assert_array_equal(png["error-hover"], png["error-off"],
+                                  err_msg=f"{technique}: Standard error showed hover ink")
+    np.testing.assert_array_equal(png["beauty-restored"], png["clear"],
+                                  err_msg=f"{technique}: returning to Beauty did not restore hover")
+    return {"previews": {"clear": clear, "opaque": opaque}, "sceneLinearFramesExact": len(exr),
+            "pointerExitExact": True, "standardErrorHoverExcluded": True, "beautyHoverRestored": True}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path, required=True)
@@ -1005,6 +1087,8 @@ def main():
                          help="check section graphics in both reference backends and raw exports")
     focused.add_argument("--reference-markers-only", action="store_true",
                          help="check BIM issue pins and positioned clash markers in both reference backends and raw exports")
+    focused.add_argument("--reference-hover-only", action="store_true",
+                         help="check opaque depth and diagnostic exclusion for BIM hover in both reference backends")
     baseline = parser.add_mutually_exclusive_group()
     baseline.add_argument("--expect-missing-forward-annotations", action="store_true",
                           help="check the older capture format on a build without Forward annotations")
@@ -1023,6 +1107,7 @@ def main():
     reference_check = next((runner for runner, selected in (
         (run_reference_sections, args.reference_sections_only),
         (run_reference_markers, args.reference_markers_only),
+        (run_reference_hover, args.reference_hover_only),
     ) if selected), None)
     if focused_check and expect_missing:
         parser.error("The depth-ordering checks require working raster annotation pipelines")
