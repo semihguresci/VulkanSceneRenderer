@@ -5,8 +5,9 @@
 #include <gtest/gtest.h>
 #include <stb_image.h>
 
+#include <cmath>
 #include <cstddef>
-#include <stdexcept>
+#include <limits>
 
 namespace container::renderer {
 namespace {
@@ -87,9 +88,89 @@ TEST(SiteMapDrape, SupportsFullWidthRasterWithoutReducingNativeResolution) {
   const auto atlas = ComposeSiteMapAtlas(layers, std::nullopt);
   EXPECT_EQ(atlas.width, edge);
   EXPECT_EQ(atlas.height, 1u);
+  EXPECT_EQ(atlas.boundsMetres, (std::array{0.0, 0.0, static_cast<double>(edge), 1.0}));
   EXPECT_EQ(PixelAt(atlas, edge - 0.5, 0.5), (Rgba{255, 255, 255, 255}));
-  EXPECT_THROW((void)ComposeSiteMapAtlas(layers,
-      std::array{-1.0, 0.0, static_cast<double>(edge), 1.0}), std::runtime_error);
+
+  const auto expanded = ComposeSiteMapAtlas(layers,
+      std::array{-1.0, 0.0, static_cast<double>(edge), 1.0});
+  EXPECT_EQ(expanded.width, edge);
+  EXPECT_EQ(expanded.height, 1u);
+  EXPECT_LE(expanded.boundsMetres[0], -1.0);
+  EXPECT_LE(expanded.boundsMetres[1], 0.0);
+  EXPECT_GE(expanded.boundsMetres[2], static_cast<double>(edge));
+  EXPECT_GE(expanded.boundsMetres[3], 1.0);
+  EXPECT_EQ(PixelAt(expanded, -0.5, 0.5), (Rgba{0, 0, 0, 0}));
+  EXPECT_EQ(PixelAt(expanded, edge - 0.5, 0.5), (Rgba{255, 255, 255, 255}));
+}
+
+TEST(SiteMapDrape, BoundsMixedResolutionPreviewAndPreservesProjectedImagery) {
+  constexpr double west = 646000.0;
+  constexpr double south = 5500000.0;
+  constexpr Rgba blue{0, 0, 255, 255};
+  constexpr Rgba red{255, 0, 0, 255};
+  constexpr Rgba green{0, 255, 0, 255};
+  auto district = SolidImage(64, 2, blue);
+  district.bounds = {west, south, west + 4096.0, south + 128.0};
+  district.pixelCenterTransform = {west + 32.0, 64.0, 0.0, south + 96.0, 0.0, -64.0};
+  auto inset = SolidImage(64, 64, red);
+  inset.bounds = {west + 100.0, south + 32.0, west + 116.0, south + 48.0};
+  inset.pixelCenterTransform = {west + 100.125, 0.25, 0.0, south + 47.875, 0.0, -0.25};
+  for (size_t row = 0; row < 32; ++row) {
+    for (size_t column = 0; column < 32; ++column) {
+      const size_t offset = (row * inset.width + column) * 4;
+      if (row < 8 && column < 8) {
+        inset.rgba[offset] = std::byte{0};
+        inset.rgba[offset + 1] = std::byte{255};
+      } else if (row >= 20 && column >= 20) {
+        inset.rgba[offset + 3] = std::byte{0};
+      }
+    }
+  }
+
+  const util::SiteMapLayerSettings settings;
+  const std::array layers{SiteMapDrapeInput{settings, &district}, SiteMapDrapeInput{settings, &inset}};
+  const auto atlas = ComposeSiteMapAtlas(layers, std::nullopt);
+  EXPECT_EQ(atlas.width, util::kMaxSiteMapImageEdge);
+  EXPECT_EQ(atlas.height, 128u);
+  EXPECT_EQ(atlas.boundsMetres, (std::array{west, south, west + 4096.0, south + 128.0}));
+  EXPECT_EQ(PixelAt(atlas, west + 0.5, south + 127.5), blue);
+  EXPECT_EQ(PixelAt(atlas, west + 4095.5, south + 0.5), blue);
+  EXPECT_EQ(PixelAt(atlas, west + 99.5, south + 46.5), blue);
+  EXPECT_EQ(PixelAt(atlas, west + 100.5, south + 46.5), green);
+  EXPECT_EQ(PixelAt(atlas, west + 101.5, south + 33.5), red);
+  EXPECT_EQ(PixelAt(atlas, west + 115.5, south + 46.5), red);
+  EXPECT_EQ(PixelAt(atlas, west + 116.5, south + 46.5), blue);
+  EXPECT_EQ(PixelAt(atlas, west + 106.5, south + 41.5), blue);
+  const std::array reordered{layers[1], layers[0]};
+  EXPECT_EQ(PixelAt(ComposeSiteMapAtlas(reordered, std::nullopt), west + 100.5, south + 46.5), blue);
+
+  const auto sourceColor = util::SampleSiteMapImage(inset, {west + 101.625, south + 46.375});
+  EXPECT_EQ(sourceColor.coverage, util::SiteMapImageCoverage::Covered);
+  EXPECT_EQ(sourceColor.column, 6u);
+  EXPECT_EQ(sourceColor.row, 6u);
+  EXPECT_EQ(sourceColor.rgba, green);
+  const auto sourceHole = util::SampleSiteMapImage(inset, {west + 106.625, south + 41.375});
+  EXPECT_EQ(sourceHole.coverage, util::SiteMapImageCoverage::NoData);
+  EXPECT_EQ(sourceHole.column, 26u);
+  EXPECT_EQ(sourceHole.row, 26u);
+}
+
+TEST(SiteMapDrape, CoversTheFarEdgeAfterRoundingTheShorterAxis) {
+  constexpr double east = 4112.0;
+  const double infinity = std::numeric_limits<double>::infinity();
+  const double cellSize = std::nextafter(east / util::kMaxSiteMapImageEdge, infinity);
+  const double south = -std::nextafter(767.0 * cellSize, infinity);
+  auto inset = SolidImage(1, 1, Rgba{255, 0, 0, 255});
+  inset.pixelCenterTransform[3] = -0.5;
+  inset.bounds = {0.0, -1.0, 1.0, 0.0};
+  const util::SiteMapLayerSettings settings;
+  const std::array layers{SiteMapDrapeInput{settings, &inset}};
+
+  const auto atlas = ComposeSiteMapAtlas(layers, std::array{0.0, south, east, 0.0});
+  EXPECT_EQ(atlas.width, util::kMaxSiteMapImageEdge);
+  EXPECT_EQ(atlas.height, 768u);
+  EXPECT_LE(atlas.boundsMetres[1], south);
+  EXPECT_GE(atlas.boundsMetres[2], east);
 }
 
 TEST(SiteMapDrape, WarpsRotatedImageToNorthUp) {
