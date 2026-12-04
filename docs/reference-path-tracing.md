@@ -199,7 +199,7 @@ using fixed cameras and paired viewport and scene-linear captures.
 | BIM elevation in Hidden line style | Depth-tested contours | Missing | Depth-tested contours |
 | Triangle-mesh selection outlines | Drawn | Drawn for selected BIM and primary glTF geometry in **Lit** | Drawn |
 | Triangle-mesh hover outlines | Drawn | Drawn for unselected BIM and primary glTF geometry in **Lit** | Drawn |
-| Native BIM points and curves | Drawn, including hover and selection | Outside the traced triangle scene | Drawn, including hover and selection |
+| Native BIM points, line curves, and filled metric strokes | Drawn, including hover and selection | Drawn in **Lit** | Drawn, including hover and selection |
 | Styled point and curve placeholder overlays | Drawn when enabled | Missing | Drawn when enabled |
 
 Vulkan ray tracing and inline ray-query path tracing apply scene clipping to
@@ -237,6 +237,19 @@ transparent surfaces leave its opacity unchanged. Raster OIT dims hover
 outlines behind blended transparent surfaces. The **Standard error** view and
 raw scene-linear EXR omit hover outlines. Changing only the hovered mesh
 preserves accumulated samples.
+
+Both reference engines show native BIM point clouds, line curves, and filled
+metric strokes in the **Lit** viewport, Viewport PNG, and Window PNG. They
+follow the point-cloud and curve layer visibility settings, BIM filters, box
+and section clipping, point size, and line width. Authored colors, opacity,
+and model-space stroke widths are preserved.
+
+The overlay uses resolved reverse-Z depth from opaque and alpha-masked
+geometry and remains visible through blended transparent surfaces.
+This reference path displays the base primitives. Native picking, hover, and
+selection use their existing routes. **Standard error** and raw scene-linear
+EXR omit the overlay. Changing only the native layers' visibility preserves
+the raw pixels and accumulated samples.
 
 Issue pins, BIM mesh hover outlines, native point and curve highlights, section-cap
 and cut-plane previews, and depth-tested elevation contours in Technical and
@@ -284,6 +297,17 @@ stable accumulation, and exact scene-linear EXR equality.
 
 ```text
 python -B tests/validation/bim_annotation_runtime_regression.py --renderer <exe> --output <new-folder> --reference-sections-only
+```
+
+Run the native primitive comparison on a device with both reference backends.
+It checks IFCX point and curve visibility, opaque occlusion, the filled
+interior of a clipped IFC stroke, and unchanged raw EXRs.
+
+```powershell
+$renderer = 'out/build/windows-release/VulkanSceneRenderer.exe'
+$validationLayerDir = 'C:/VulkanSDK/<version>/Bin'
+$env:CONTAINER_RUN_GPU_BIM_FLOOR_PLAN = '1'
+python -B tests/validation/reference_bim_native_primitive_runtime_regression.py --renderer $renderer --output out/reference-bim-native --layer-dir $validationLayerDir
 ```
 
 Run the focused marker checks with Vulkan validation layers on a device that

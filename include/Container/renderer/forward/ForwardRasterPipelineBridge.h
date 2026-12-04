@@ -54,6 +54,7 @@ enum class ForwardRasterPipelineId {
   BimSectionClipCapHatch,
   BimFloorPlanDisplayDepth,
   BimFloorPlanDisplayNoDepth,
+  BimPointCloudDisplayDepth,
   BimSectionDisplayFill,
   BimSectionDisplayGridDepth,
   SelectionMask,
@@ -164,6 +165,8 @@ forwardRasterPipelineName(ForwardRasterPipelineId id) {
     return "bim-floor-plan-display-depth";
   case ForwardRasterPipelineId::BimFloorPlanDisplayNoDepth:
     return "bim-floor-plan-display-no-depth";
+  case ForwardRasterPipelineId::BimPointCloudDisplayDepth:
+    return "bim-point-cloud-display-depth";
   case ForwardRasterPipelineId::BimSectionDisplayFill:
     return "bim-section-display-fill";
   case ForwardRasterPipelineId::BimSectionDisplayGridDepth:

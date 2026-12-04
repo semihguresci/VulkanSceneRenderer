@@ -111,7 +111,7 @@ template <typename HasDraws>
 
 [[nodiscard]] WireframePushConstants referenceWireframeConstants(const FrameRecordParams &p) {
   WireframePushConstants pushConstants = *p.pushConstants.wireframe;
-  pushConstants.useUnjitteredCamera = 1u;
+  pushConstants.viewFlags = kWireframeUnjitteredCamera;
   pushConstants.useObjectColor = 0u;
   if (p.pushConstants.bindless) {
     pushConstants.sectionPlaneEnabled = p.pushConstants.bindless->sectionPlaneEnabled;
@@ -1132,7 +1132,7 @@ void recordBimPresentationLineOverlays(VkCommandBuffer cmd, const FrameRecordPar
 
   WireframePushConstants pushConstants = *p.pushConstants.wireframe;
   if (!reference)
-    pushConstants.useUnjitteredCamera = 1u;
+    pushConstants.viewFlags = kWireframeUnjitteredCamera;
   if (p.pushConstants.bindless) {
     pushConstants.sectionPlaneEnabled = p.pushConstants.bindless->sectionPlaneEnabled;
     pushConstants.sectionPlane = p.pushConstants.bindless->sectionPlane;
@@ -1249,6 +1249,68 @@ void recordReferenceBimSectionOverlays(VkCommandBuffer cmd, const FrameRecordPar
       .debugOverlay = debugOverlay,
       .wireframeRasterModeSupported = p.debug.wireframeRasterModeSupported,
       .wireframeWideLinesSupported = p.debug.wireframeWideLinesSupported});
+}
+
+void recordReferenceBimNativePrimitives(VkCommandBuffer cmd, const FrameRecordParams &p,
+                                       VkExtent2D extent, const DebugOverlayRenderer *debugOverlay,
+                                       bool resolvedDepthAvailable) {
+  if (!referenceLitPresentationView(p) || !p.pushConstants.wireframe || !debugOverlay ||
+      !resolvedDepthAvailable)
+    return;
+
+  const auto &bim = p.bim;
+  const BimPrimitivePassGeometryBinding geometry{
+      .sceneDescriptorSet = forwardRasterDescriptorSet(p, ForwardRasterDescriptorSetId::BimScene),
+      .vertexSlice = bim.scene.vertexSlice,
+      .indexSlice = bim.scene.indexSlice,
+      .indexType = bim.scene.indexType};
+  const auto layout = forwardRasterPipelineLayout(p, ForwardRasterPipelineLayoutId::BimFloorPlanDisplay);
+  if (!layout || !hasBimPrimitiveFramePassGeometry(geometry))
+    return;
+
+  auto pushConstants = referenceWireframeConstants(p);
+  if (p.postProcess.encodeSrgbOutput)
+    pushConstants.viewFlags |= kWireframeEncodeSrgb;
+  if (!bindBimPresentationDepth(cmd, p, extent, layout, pushConstants))
+    return;
+
+  const auto recordPrimitive = [&](BimPrimitiveFramePassStyle style, const FrameDrawLists &draws,
+                                   ForwardRasterPipelineId pipeline) {
+    (void)recordBimPrimitiveFramePassCommands(cmd, {
+        .style = style,
+        .nativeDraws = primitiveDrawLists(draws),
+        .geometry = geometry,
+        .pipelines = {.depth = forwardRasterPipelineHandle(p, pipeline)},
+        .wireframeLayout = layout,
+        .pushConstants = &pushConstants,
+        .debugOverlay = debugOverlay,
+        .bimManager = p.services.bimManager});
+  };
+
+  const auto &points = bim.primitivePasses.pointCloud;
+  recordPrimitive({.kind = BimPrimitivePassKind::Points,
+                   .enabled = points.enabled,
+                   .nativeDrawsUseGpuVisibility = bim.nativePointDrawsUseGpuVisibility,
+                   .opacity = points.opacity,
+                   .primitiveSize = points.pointSize,
+                   .color = points.color},
+                  bim.nativePointDraws, ForwardRasterPipelineId::BimPointCloudDisplayDepth);
+  const auto &curves = bim.primitivePasses.curves;
+  recordPrimitive({.kind = BimPrimitivePassKind::Curves,
+                   .enabled = curves.enabled,
+                   .nativeDrawsUseGpuVisibility = bim.nativeCurveDrawsUseGpuVisibility,
+                   .opacity = curves.opacity,
+                   .primitiveSize = curves.lineWidth,
+                   .color = curves.color,
+                   .recordLineWidth = true,
+                   .wideLinesSupported = p.debug.lineListWideLinesSupported},
+                  bim.nativeCurveDraws, ForwardRasterPipelineId::BimFloorPlanDisplayDepth);
+  recordPrimitive({.kind = BimPrimitivePassKind::CurveStrokes,
+                   .enabled = curves.enabled,
+                   .nativeDrawsUseGpuVisibility = bim.nativeCurveStrokeDrawsUseGpuVisibility,
+                   .opacity = curves.opacity,
+                   .color = curves.color},
+                  bim.nativeCurveStrokeDraws, ForwardRasterPipelineId::BimSectionDisplayFill);
 }
 
 bool referenceBimMarkersNeedDepth(const FrameRecordParams &p) {
@@ -1381,7 +1443,7 @@ void recordBimXrayClashOverlay(VkCommandBuffer cmd, const FrameRecordParams &p,
 
   const auto &markers = p.bim.coordinationMarkers;
   WireframePushConstants pushConstants = *p.pushConstants.wireframe;
-  pushConstants.useUnjitteredCamera = 1u;
+  pushConstants.viewFlags = kWireframeUnjitteredCamera;
   if (p.pushConstants.bindless) {
     pushConstants.sectionPlaneEnabled = p.pushConstants.bindless->sectionPlaneEnabled;
     pushConstants.sectionPlane = p.pushConstants.bindless->sectionPlane;
@@ -1655,7 +1717,7 @@ void recordBimTechnicalPresentationLines(VkCommandBuffer cmd, const FrameRecordP
     return;
 
   WireframePushConstants pushConstants = *p.pushConstants.wireframe;
-  pushConstants.useUnjitteredCamera = 1u;
+  pushConstants.viewFlags = kWireframeUnjitteredCamera;
   if (p.pushConstants.bindless) {
     pushConstants.sectionPlaneEnabled = p.pushConstants.bindless->sectionPlaneEnabled;
     pushConstants.sectionPlane = p.pushConstants.bindless->sectionPlane;
@@ -1732,7 +1794,7 @@ bool recordBimSelectionStrokeMask(VkCommandBuffer cmd, const FrameRecordParams &
       .colorAttachmentCount = 1, .pColorAttachments = &attachment};
   vkCmdBeginRendering(cmd, &rendering);
   WireframePushConstants pushConstants = *p.pushConstants.wireframe;
-  pushConstants.useUnjitteredCamera = 1u;
+  pushConstants.viewFlags = kWireframeUnjitteredCamera;
   pushConstants.useObjectColor = 0u;
   if (p.pushConstants.bindless) {
     pushConstants.sectionPlaneEnabled = p.pushConstants.bindless->sectionPlaneEnabled;

@@ -73,7 +73,7 @@ VSOutput vertMain(VSInput input, uint instanceID : SV_InstanceID,
         material.heightScale,
         material.heightOffset);
     float4 worldPos = mul(obj.model, float4(objectPosition, 1.0));
-    output.pos = mul(pc.useUnjitteredCamera != 0 && uCamera.temporalInfo.w != 0u
+    output.pos = mul((pc.viewFlags & kWireframeUnjitteredCamera) != 0u && uCamera.temporalInfo.w != 0u
                          ? uCamera.unjitteredViewProj : uCamera.viewProj, worldPos);
     output.pointSize = kUseLargePoints != 0u ? max(pc.lineWidth, 1.0) : 1.0;
     output.worldPos = worldPos.xyz;
@@ -122,7 +122,7 @@ float4 fragMain(PSInput input
         if (nodeIndex != INVALID_NODE_INDEX)
         {
 #if defined(OIT_MULTISAMPLED_GATHER)
-            const float4x4 viewProj = pc.useUnjitteredCamera != 0 && uCamera.temporalInfo.w != 0u
+            const float4x4 viewProj = (pc.viewFlags & kWireframeUnjitteredCamera) != 0u && uCamera.temporalInfo.w != 0u
                 ? uCamera.unjitteredViewProj : uCamera.viewProj;
             const float4 sampleClipPosition = mul(viewProj, float4(input.worldPos, 1.0));
             const float nodeDepth = sampleClipPosition.z / sampleClipPosition.w;
@@ -135,6 +135,12 @@ float4 fragMain(PSInput input
     }
     return 0.0.xxxx;
 #else
+    if ((pc.viewFlags & kWireframeEncodeSrgb) != 0u)
+    {
+        const float3 linear = saturate(color.rgb);
+        color.rgb = select(linear <= 0.0031308.xxx, 12.92 * linear,
+                           1.055 * pow(linear, 1.0 / 2.4) - 0.055);
+    }
     return color;
 #endif
 }

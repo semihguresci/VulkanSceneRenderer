@@ -174,12 +174,15 @@ struct HiZPushConstants
     uint pad0;
 };
 
+static const uint kWireframeUnjitteredCamera = 1u << 0;
+static const uint kWireframeEncodeSrgb = 1u << 1;
+
 struct WireframePushConstants
 {
     uint objectIndex;
     uint sectionPlaneEnabled;
     uint useObjectColor;
-    uint useUnjitteredCamera;
+    uint viewFlags;
     float4 sectionPlane;
     float4 colorIntensity;
     float lineWidth;
