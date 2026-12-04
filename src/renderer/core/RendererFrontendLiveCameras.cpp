@@ -885,10 +885,9 @@ struct RendererFrontend::LiveCamerasState {
   }
 
   void seekFilePlayback(Tile& tile, Tick timeNs, video::TimeBase timeBase) {
-    if (const auto pts = reviewCameraPtsAt(timeNs, timeBase)) {
+    if (const auto pts = reviewCameraPtsAt(timeNs, timeBase); pts && tile.file->seek(*pts)) {
       tile.positionNs = timeNs;
       tile.fileSeekNs = timeNs;
-      tile.file->seek(*pts);
     }
   }
 
@@ -1186,7 +1185,7 @@ struct RendererFrontend::LiveCamerasState {
       view.detail = snapshot.message;
       view.playing = snapshot.status == PlaybackStatus::Playing;
       view.speed = snapshot.speed;
-      view.canSeek = bool(snapshot.description);
+      view.canSeek = snapshot.description.has_value() && snapshot.status != PlaybackStatus::Failed;
       surface.recorded = snapshot.frame;
       surface.serial = snapshot.frameSerial;
       if (snapshot.description) {

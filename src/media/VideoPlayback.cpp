@@ -54,9 +54,9 @@ public:
     changed_.notify_all();
   }
 
-  void request(Action action, std::filesystem::path path = {}, int64_t pts = 0) {
+  bool request(Action action, std::filesystem::path path = {}, int64_t pts = 0) {
     std::scoped_lock lock(mutex_);
-    if (!backend_) return;
+    if (!backend_) return false;
     if (action == Action::Open) {
       state_ = {.speed = state_.speed};
       state_.path = path;
@@ -64,12 +64,12 @@ public:
     } else if (action == Action::Close) {
       state_ = {.speed = state_.speed};
     } else {
-      if (!state_.frame || state_.status == Status::Failed || state_.status == Status::Opening) return;
+      if (!state_.frame || state_.status == Status::Failed || state_.status == Status::Opening) return false;
       if (action == Action::Seek) {
         state_.requestedPts = pts;
         state_.status = Status::Seeking;
       } else {
-        if (state_.status == Status::Seeking) return;
+        if (state_.status == Status::Seeking) return false;
         if (action == Action::Step || action == Action::Previous) {
           pts = state_.frame->pts;
           state_.requestedPts.reset();
@@ -82,6 +82,7 @@ public:
     pending_ = Command{action, std::move(path), pts};
     ++ticket_;
     changed_.notify_one();
+    return true;
   }
 
   void setSpeed(double speed) {
@@ -350,7 +351,7 @@ void VideoPlayback::togglePlayback() { impl_->request(Impl::Action::Toggle); }
 void VideoPlayback::stepBackward() { impl_->request(Impl::Action::Previous); }
 void VideoPlayback::stepForward() { impl_->request(Impl::Action::Step); }
 void VideoPlayback::setSpeed(double speed) { impl_->setSpeed(speed); }
-void VideoPlayback::seek(int64_t pts) { impl_->request(Impl::Action::Seek, {}, pts); }
+bool VideoPlayback::seek(int64_t pts) { return impl_->request(Impl::Action::Seek, {}, pts); }
 void VideoPlayback::close() { impl_->request(Impl::Action::Close); }
 PlaybackSnapshot VideoPlayback::snapshot() const { return impl_->snapshot(); }
 

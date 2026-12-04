@@ -53,6 +53,7 @@ def exercise(editor, recording, manifest, clip, dar, backend, *, seek_cases=()):
     assert (tile["width"], tile["height"]) == (manifest["width"], manifest["height"]), tile
     assert tile["rotationDegrees"] == clip["rotation"] and tile["decodeHardware"]["backend"] == backend, tile
     assert math.isclose(tile["displayAspectRatio"], dar), tile
+    quarter_turn = clip["rotation"] % 180 == 90
     workspace.set_sources(False)
 
     def visible_tile():
@@ -62,7 +63,7 @@ def exercise(editor, recording, manifest, clip, dar, backend, *, seek_cases=()):
 
     state = editor.wait("the complete Camera Player image quad", visible_tile)
     quad = state["cameraImages"][str(tile["id"])]["quad"]
-    observed_tile = {**expect_aspect(quad, dar, reversed_bounds=True),
+    observed_tile = {**expect_aspect(quad, dar, reversed_bounds=quarter_turn),
                      **capture_chart(editor, state, quad, manifest, start, "camera-player"), "telemetry": tile}
     for request, expected in seek_cases:
         expected_ns = time_ns(expected["pts"], clip["timeBase"])
@@ -84,7 +85,7 @@ def exercise(editor, recording, manifest, clip, dar, backend, *, seek_cases=()):
                                any(node["kind"] == "video" for node in nodes(document).values()))
     panel, = [node for node in nodes(placed).values() if node["kind"] == "video"]
     width, height = panel["dimensions"]
-    assert math.isclose(width / height, 1 / dar, rel_tol=.008), panel
+    assert math.isclose(width / height, 1 / dar if quarter_turn else dar, rel_tol=.008), panel
     assert panel["asset"] == tile["assetId"] and panel["capturePolicy"] == "reviewOverlay", panel
     set_player_visible(author, False)
 
@@ -101,7 +102,7 @@ def exercise(editor, recording, manifest, clip, dar, backend, *, seek_cases=()):
 
     state = editor.wait("the actual positioned video image quad", visible_panel, timeout=30)
     quad = state["authoredOverlay"]["nodes"][str(panel["id"])]["quad"]
-    observed_panel = {**expect_aspect(quad, dar, reversed_bounds=True),
+    observed_panel = {**expect_aspect(quad, dar, reversed_bounds=quarter_turn),
                       **capture_chart(editor, state, quad, manifest, start, "positioned-video"),
                       "worldDimensions": [width, height], "asset": panel["asset"], "telemetry": panel_video}
     for request, expected in seek_cases:
