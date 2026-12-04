@@ -160,6 +160,18 @@ class InstallerPayloadTests(unittest.TestCase):
             self.manifest["runtime_sha256"][name] = smoke.sha256(path)
         smoke.write_json(self.expected / "build-info.json", self.manifest)
 
+    def write_help_page(self, name, markdown):
+        path = self.expected / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(markdown, encoding="utf-8")
+        self.manifest["runtime_sha256"][name] = smoke.sha256(path)
+        smoke.write_json(self.expected / "build-info.json", self.manifest)
+
+    def add_help_index(self):
+        self.manifest["offline_help"] = sorted(smoke.REQUIRED_OFFLINE_HELP)
+        for name in self.manifest["offline_help"]:
+            self.write_help_page(name, "# Offline Help\n")
+
     def test_equipment_manifest_accepts_legacy_and_complete_declared_payloads(self):
         self.assertEqual(smoke.verify_manifest(self.expected), self.manifest)
         self.add_equipment_example()
@@ -183,6 +195,88 @@ class InstallerPayloadTests(unittest.TestCase):
         smoke.write_json(path, self.manifest)
         (self.expected / "examples/equipment/doorway.ifc").write_bytes(b"Replacement model")
         with self.assertRaisesRegex(RuntimeError, r"Payload hash mismatch"):
+            smoke.verify_manifest(self.expected)
+
+    def test_offline_help_resolves_local_links_in_zip_and_installed_layout(self):
+        self.add_help_index()
+        image = self.expected / "images/guide view.png"
+        image.parent.mkdir()
+        image.write_bytes(b"Illustration fixture")
+        self.write_help_page("README.md", "[Capture guide](docs/sensor-camera-datasets.md#capture)\n")
+        self.write_help_page("docs/sensor-camera-datasets.md",
+                             "[`Capture`](../examples/dataset/capture.json) · [Examples](../examples)\n"
+                             "[Export](sensor-annotation-export.md#apply) · [Start](../README.md)\n"
+                             "![View](<../images/guide view.png> \"Example\") · "
+                             "[Diagram](../images/guide%20view.png)\n"
+                             "[External](https://example.test/guide) · [Transport](//example.test/guide)\n"
+                             "[Contact](mailto:help@example.test) · [Section](#details)\n"
+                             "`[Code example](absent.txt)`\n"
+                             "````markdown\n[Inside fence](absent.txt)\n```\n"
+                             "[Still inside fence](absent.txt)\n````\n"
+                             "~~~markdown\n[Other fence](absent.txt)\n~~~\n")
+        self.assertEqual(smoke.verify_manifest(self.expected), self.manifest)
+        shutil.copytree(self.expected, self.install, dirs_exist_ok=True)
+        (self.install / "unins000.exe").write_bytes(b"Uninstaller fixture")
+        self.assertEqual(smoke.verify_manifest(self.install, installed=True), self.manifest)
+
+    def test_offline_help_index_requires_hashed_core_and_optional_pages(self):
+        self.add_help_index()
+        manifest_path = self.expected / "build-info.json"
+        pages = self.manifest["offline_help"]
+        for invalid in (None, {}, [17], [*pages, "readme.md"], [*pages, "not-a-guide.txt"]):
+            with self.subTest(index=invalid):
+                smoke.write_json(manifest_path, dict(self.manifest, offline_help=invalid))
+                with self.assertRaisesRegex(RuntimeError, r"Invalid offline help guide index"):
+                    smoke.verify_manifest(self.expected)
+        smoke.write_json(manifest_path, dict(self.manifest, offline_help=pages[1:]))
+        with self.assertRaisesRegex(RuntimeError, r"Offline help guide index omits required pages"):
+            smoke.verify_manifest(self.expected)
+        smoke.write_json(manifest_path, dict(self.manifest, robotics_preview=True))
+        with self.assertRaisesRegex(RuntimeError, r"docs/bim-robotics-preview.md"):
+            smoke.verify_manifest(self.expected)
+        self.add_equipment_example()
+        with self.assertRaisesRegex(RuntimeError, r"examples/equipment/README.md"):
+            smoke.verify_manifest(self.expected)
+        self.manifest["offline_equipment_example"] = False
+        self.manifest["runtime_sha256"].pop("README.md")
+        smoke.write_json(manifest_path, self.manifest)
+        with self.assertRaisesRegex(RuntimeError, r"Offline help pages missing runtime hashes"):
+            smoke.verify_manifest(self.expected)
+
+    def test_offline_help_accepts_declared_equipment_and_robotics_help(self):
+        self.add_help_index()
+        self.add_equipment_example()
+        self.manifest["robotics_preview"] = True
+        self.manifest["offline_help"].extend(("examples/equipment/README.md", "docs/bim-robotics-preview.md"))
+        self.write_help_page("docs/bim-robotics-preview.md", "[Equipment example](../examples/equipment/README.md)\n")
+        self.assertEqual(smoke.verify_manifest(self.expected), self.manifest)
+
+    def test_offline_help_rejects_missing_and_escaping_targets(self):
+        self.add_help_index()
+        guide = "docs/sensor-camera-datasets.md"
+        cases = (("[Guide](missing.md)", "Missing or invalid"),
+                 ("![Image](../images/missing.png)", "Missing or invalid"),
+                 ("[Escaped](/guide.md)", "escapes the package"),
+                 ("[Escaped](../../outside.md)", "escapes the package"),
+                 ("[Encoded escape](%2e%2e/%2e%2e/outside.md)", "escapes the package"),
+                 ("[Native path](..\\README.md)", "Missing or invalid"),
+                 ("[File URL](file:///C:/Windows/win.ini)", "Invalid external"))
+        for markdown, diagnosis in cases:
+            with self.subTest(markdown=markdown):
+                self.write_help_page(guide, f"# Dataset\n{markdown}\n")
+                with self.assertRaisesRegex(RuntimeError, diagnosis + r".*docs/sensor-camera-datasets\.md:2"):
+                    smoke.verify_manifest(self.expected)
+
+    def test_offline_help_rejects_a_link_resolving_outside_the_package(self):
+        self.add_help_index()
+        outside = self.expected.parent / "outside.png"
+        outside.write_bytes(b"Outside fixture")
+        try:
+            (self.expected / "escape.png").symlink_to(outside)
+        except (NotImplementedError, OSError) as exc:
+            self.skipTest(f"Cannot create a test symlink: {exc}")
+        self.write_help_page("README.md", "![Outside](escape.png)\n")
+        with self.assertRaisesRegex(RuntimeError, r"Offline help link escapes the package"):
             smoke.verify_manifest(self.expected)
 
     def test_matches_every_shipped_file_while_allowing_user_output(self):

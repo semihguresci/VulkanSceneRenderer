@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import stat
@@ -16,6 +17,7 @@ import struct
 import subprocess
 import sys
 import time
+from urllib.parse import unquote, urlsplit
 import zipfile
 
 from bim_sensor_camera_runtime_regression import read_exr
@@ -32,6 +34,16 @@ REQUIRED_PAYLOAD = {
     "ContainerCapture.exe", "VulkanSceneRenderer.exe",
     *(f"examples/dataset/{name}" for name in FIXTURE_FILES), *(f"tools/{name}" for name in EXPORT_FILES),
 }
+REQUIRED_OFFLINE_HELP = {
+    "README.md", "THIRD_PARTY_NOTICES.md", "docs/sensor-camera-datasets.md", "docs/sensor-annotation-export.md",
+}
+# The staged guides use same-line links and images with a bare or angle-wrapped
+# destination, optionally followed by a quoted title. Code examples are prose data.
+HELP_LINK = re.compile(
+    r"""(?<!\\)!?\[(?:\\.|[^\[\]\\])*\]\([ \t]*(<[^<>]+>|[^()<>\s]*)(?:[ \t]+(?:"[^"]*"|'[^']*'))?[ \t]*\)"""
+)
+HELP_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+HELP_INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
 SMOKE_APP_ID = "VulkanSceneRenderer.Windows.x64.Smoke"
 RELEASE_APP_ID = "VulkanSceneRenderer.Windows.x64"
 SAMPLE = "assembly:0"
@@ -59,6 +71,68 @@ def fingerprint(path):
     return {"sha256": sha256(path), "byteSize": path.stat().st_size}
 
 
+def help_destinations(guide):
+    fence = None
+    with guide.open(encoding="utf-8-sig") as document:
+        for number, line in enumerate(document, start=1):
+            marker = HELP_FENCE.match(line)
+            if fence:
+                if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+                    fence = None
+                continue
+            if marker and (marker[1][0] == "~" or "`" not in marker[2]):
+                fence = marker[1]
+                continue
+            line = HELP_INLINE_CODE.sub(lambda match: " " * len(match[0]), line)
+            for match in HELP_LINK.finditer(line):
+                yield number, match[1].removeprefix("<").removesuffix(">")
+
+
+def verify_help_target(runtime, relative_guide, number, destination):
+    location = f"{relative_guide}:{number}"
+    try:
+        link = urlsplit(destination)
+        if link.scheme or destination.startswith("//"):
+            require((link.scheme in ("", "http", "https") and bool(link.hostname)
+                     and not any(character.isspace() for character in link.netloc))
+                    or (link.scheme == "mailto" and bool(link.path) and not link.netloc),
+                    f"Invalid external offline help link in {location}: {destination}")
+            return
+        path = unquote(link.path, errors="strict")
+    except ValueError as error:
+        raise RuntimeError(f"Invalid offline help link in {location}: {destination}") from error
+    if not path:
+        return
+    normalized = posixpath.normpath((relative_guide.parent / path).as_posix())
+    require(not path.startswith("/") and normalized not in ("..", "/") and not normalized.startswith("../"),
+            f"Offline help link escapes the package in {location}: {destination}")
+    try:
+        target = runtime if normalized == "." else (runtime / safe_relative(normalized)).resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise RuntimeError(f"Missing or invalid offline help link in {location}: {destination}") from error
+    require(target.is_relative_to(runtime), f"Offline help link escapes the package in {location}: {destination}")
+    require(target.is_file() or target.is_dir(), f"Missing or invalid offline help link in {location}: {destination}")
+
+
+def verify_offline_help(runtime, info, expected):
+    if "offline_help" not in info:
+        return  # Historical installers do not declare a checked help index.
+    pages = info["offline_help"]
+    require(isinstance(pages, list) and all(isinstance(name, str) and name.endswith(".md") for name in pages)
+            and len({name.casefold() for name in pages}) == len(pages), "Invalid offline help guide index")
+    required = set(REQUIRED_OFFLINE_HELP)
+    if info.get("offline_equipment_example"):
+        required.add("examples/equipment/README.md")
+    if info.get("robotics_preview"):
+        required.add("docs/bim-robotics-preview.md")
+    require(required <= set(pages), f"Offline help guide index omits required pages: {sorted(required - set(pages))}")
+    require(set(pages) <= expected.keys(), f"Offline help pages missing runtime hashes: {sorted(set(pages) - expected.keys())}")
+    for name in pages:
+        relative = safe_relative(name)
+        for number, destination in help_destinations(runtime / relative):
+            verify_help_target(runtime, relative, number, destination)
+
+
 def verify_manifest(runtime, installed=False):
     info_path = runtime / "build-info.json"
     info = read_json(info_path)
@@ -76,6 +150,7 @@ def verify_manifest(runtime, installed=False):
     for name, digest in expected.items():
         path = (runtime / safe_relative(name)).resolve(strict=True)
         require(path.is_relative_to(runtime) and path.is_file() and sha256(path) == digest, f"Payload hash mismatch: {path}")
+    verify_offline_help(runtime, info, expected)
     executables = {path.name for path in runtime.glob("*.exe")}
     if installed:
         executables -= {name for name in executables if re.fullmatch(r"unins[0-9]+\.exe", name)}
@@ -126,9 +201,12 @@ def extract_archive(archive, work):
                 raise
             time.sleep(0.1)
     info = verify_manifest(runtime)
-    return runtime, {"zip": str(archive), "sha256": digest, "relocatedRuntime": str(runtime),
-                     "version": info["version"], "sourceCommit": info["source_commit"],
-                     "verifiedPayloadFiles": len(info["runtime_sha256"])}
+    receipt = {"zip": str(archive), "sha256": digest, "relocatedRuntime": str(runtime),
+               "version": info["version"], "sourceCommit": info["source_commit"],
+               "verifiedPayloadFiles": len(info["runtime_sha256"])}
+    if "offline_help" in info:
+        receipt["verifiedOfflineHelpPages"] = len(info["offline_help"])
+    return runtime, receipt
 
 
 @dataclass(frozen=True)

@@ -500,18 +500,37 @@ $datasetFiles = @(
     'examples/dataset/capture.json', 'examples/dataset/classes.json',
     'examples/dataset/assembly.gltf', 'examples/dataset/assembly.labels.json',
     'tools/export_sensor_annotations.py', 'tools/sensor_annotation_formats.py',
-    'tools/sensor_annotation_source.py', 'tools/bim_robotics_camera_exr.py',
-    'docs/sensor-camera-datasets.md', 'docs/sensor-annotation-export.md'
+    'tools/sensor_annotation_source.py', 'tools/bim_robotics_camera_exr.py'
 )
 $equipmentSourceFiles = @(
-    'examples/equipment/README.md', 'tests/fixtures/robotics/doorway.ifc',
+    'tests/fixtures/robotics/doorway.ifc',
     'tests/fixtures/robotics/doorway-equipment-bindings.json', 'tests/fixtures/robotics/doorway-equipment.jsonl'
 )
+$helpPaths = [ordered]@{
+    'docs/windows-package-quick-start.md' = 'README.md'
+    'docs/third-party-notices.md' = 'THIRD_PARTY_NOTICES.md'
+    'docs/gfxreconstruct.md' = 'GFXRECONSTRUCT.md'
+    'examples/equipment/README.md' = 'examples/equipment/README.md'
+}
+foreach ($guide in @('gltf-texture-ingestion.md', 'texture-image-data.md', 'material-sampler-publication.md',
+        'texture-upload-and-ownership.md', 'reference-path-tracing.md', 'reference-calibration.md', 'comfyui-bridge.md',
+        'gltf-interactivity.md', 'gltf-opacity-micromaps.md', 'fsr-upscaling.md', 'dlss-upscaling.md',
+        'screen-space-reflections.md', 'gltf-ies-lights.md', 'volumetric-fog.md', 'ltc-area-lighting.md',
+        'ddgi-probe-foundation.md', 'physics-integration.md', 'physics-joints.md', 'physics-scene-diversity.md',
+        'physics-moving-supports.md', 'physics-scale-validation.md', 'physics-pending-edits.md', 'openvdb.md',
+        'openvdb-feature-status.md')) {
+    $helpPaths["docs/$guide"] = $guide
+}
+foreach ($guide in @('sensor-camera-datasets.md', 'sensor-annotation-export.md', 'coordinate-conventions.md',
+        'camera-placement.md', 'local-capture-api.md', 'bim-robotics-datasets.md', 'ifc-import.md')) {
+    $helpPaths["docs/$guide"] = "docs/$guide"
+}
 if ($IncludeRoboticsPreview) {
     $roboticsExecutables = @('BimRoboticsSim.exe', 'BimRoboticsNavMap.exe',
         'BimRoboticsCollision.exe', 'BimRoboticsDataset.exe')
-    $roboticsFiles = @('docs/bim-robotics-preview.md', 'tools/robotics_preview_dataset.py',
+    $roboticsFiles = @('tools/robotics_preview_dataset.py',
         'tests/fixtures/robotics/doorway.ifc')
+    $helpPaths['docs/bim-robotics-preview.md'] = 'docs/bim-robotics-preview.md'
     $requiredFiles += $roboticsExecutables
     foreach ($relativePath in $roboticsFiles) {
         if (-not (Test-Path -LiteralPath (Join-Path $sourceDirectory $relativePath) -PathType Leaf)) {
@@ -532,6 +551,11 @@ foreach ($relativePath in $datasetFiles) {
 foreach ($relativePath in $equipmentSourceFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $sourceDirectory $relativePath) -PathType Leaf)) {
         throw "Missing equipment example source file: $relativePath"
+    }
+}
+foreach ($relativePath in $helpPaths.Keys) {
+    if (-not (Test-Path -LiteralPath (Join-Path $sourceDirectory $relativePath) -PathType Leaf)) {
+        throw "Missing Windows package help source file: $relativePath"
     }
 }
 $shaders = @(Get-ChildItem -LiteralPath (Join-Path $runtimeDirectory 'spv_shaders') -Filter '*.spv' -File |
@@ -605,28 +629,10 @@ Get-ChildItem -LiteralPath (Join-Path $runtimeDirectory 'models') -File |
     Where-Object { $_.Name -eq 'basic_cube.gltf' -or $_.Name -eq 'basic_triangle.gltf' -or $_.Name -like 'cube_*.png' } |
     Copy-Item -Destination $modelsDirectory.FullName
 Copy-Item -LiteralPath (Join-Path $sourceDirectory 'LICENSE') -Destination $stagingDirectory
-Copy-Item -LiteralPath (Join-Path $sourceDirectory 'docs/windows-package-quick-start.md') -Destination (Join-Path $stagingDirectory 'README.md')
-Copy-Item -LiteralPath (Join-Path $sourceDirectory 'docs/third-party-notices.md') -Destination (Join-Path $stagingDirectory 'THIRD_PARTY_NOTICES.md')
-foreach ($guide in @('gltf-texture-ingestion.md', 'texture-image-data.md', 'material-sampler-publication.md',
-        'texture-upload-and-ownership.md', 'reference-path-tracing.md', 'reference-calibration.md', 'comfyui-bridge.md',
-        'gltf-interactivity.md', 'gltf-opacity-micromaps.md', 'fsr-upscaling.md', 'dlss-upscaling.md',
-        'screen-space-reflections.md', 'gltf-ies-lights.md', 'volumetric-fog.md')) {
-    Copy-Item -LiteralPath (Join-Path $sourceDirectory "docs/$guide") -Destination $stagingDirectory
-}
 $guideImages = New-Item -ItemType Directory -Path (Join-Path $stagingDirectory 'images')
 foreach ($imageFolder in @('fsr', 'screen-space-reflections')) {
     Copy-Item -LiteralPath (Join-Path $sourceDirectory "docs/images/$imageFolder") -Destination $guideImages.FullName -Recurse
 }
-Copy-Item -LiteralPath (Join-Path $sourceDirectory 'docs/ltc-area-lighting.md') -Destination (Join-Path $stagingDirectory 'ltc-area-lighting.md')
-Copy-Item -LiteralPath (Join-Path $sourceDirectory 'docs/ddgi-probe-foundation.md') -Destination (Join-Path $stagingDirectory 'ddgi-probe-foundation.md')
-Copy-Item -LiteralPath (Join-Path $sourceDirectory 'docs/physics-integration.md') -Destination (Join-Path $stagingDirectory 'physics-integration.md')
-Copy-Item -LiteralPath (Join-Path $sourceDirectory 'docs/physics-joints.md') -Destination (Join-Path $stagingDirectory 'physics-joints.md')
-Copy-Item -LiteralPath (Join-Path $sourceDirectory 'docs/physics-scene-diversity.md') -Destination (Join-Path $stagingDirectory 'physics-scene-diversity.md')
-Copy-Item -LiteralPath (Join-Path $sourceDirectory 'docs/physics-moving-supports.md') -Destination (Join-Path $stagingDirectory 'physics-moving-supports.md')
-Copy-Item -LiteralPath (Join-Path $sourceDirectory 'docs/physics-scale-validation.md') -Destination (Join-Path $stagingDirectory 'physics-scale-validation.md')
-Copy-Item -LiteralPath (Join-Path $sourceDirectory 'docs/physics-pending-edits.md') -Destination (Join-Path $stagingDirectory 'physics-pending-edits.md')
-Copy-Item -LiteralPath (Join-Path $sourceDirectory 'docs/openvdb.md') -Destination (Join-Path $stagingDirectory 'openvdb.md')
-Copy-Item -LiteralPath (Join-Path $sourceDirectory 'docs/openvdb-feature-status.md') -Destination (Join-Path $stagingDirectory 'openvdb-feature-status.md')
 $captureToolsDirectory = New-Item -ItemType Directory -Path (Join-Path $stagingDirectory 'tools')
 foreach ($captureTool in @('gfxreconstruct.py', 'gfxreconstruct.ps1', 'comfyui_bridge.py')) {
     Copy-Item -LiteralPath (Join-Path $sourceDirectory "tools/$captureTool") -Destination $captureToolsDirectory.FullName
@@ -635,7 +641,6 @@ $workflowDirectory = New-Item -ItemType Directory -Path (Join-Path $captureTools
 foreach ($workflow in @('hdri.json', 'restyle.json')) {
     Copy-Item -LiteralPath (Join-Path $sourceDirectory "tools/comfyui_workflows/$workflow") -Destination $workflowDirectory.FullName
 }
-Copy-Item -LiteralPath (Join-Path $sourceDirectory 'docs/gfxreconstruct.md') -Destination (Join-Path $stagingDirectory 'GFXRECONSTRUCT.md')
 foreach ($relativePath in ($roboticsFiles + $datasetFiles)) {
     $destination = Join-Path $stagingDirectory $relativePath
     New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
@@ -645,6 +650,11 @@ $equipmentDirectory = Join-Path $stagingDirectory 'examples/equipment'
 New-Item -ItemType Directory -Path $equipmentDirectory | Out-Null
 foreach ($relativePath in $equipmentSourceFiles) {
     Copy-Item -LiteralPath (Join-Path $sourceDirectory $relativePath) -Destination $equipmentDirectory
+}
+foreach ($entry in $helpPaths.GetEnumerator()) {
+    $destination = Join-Path $stagingDirectory $entry.Value
+    New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $sourceDirectory $entry.Key) -Destination $destination
 }
 if ($IncludeRoboticsPreview) {
     Add-Content -LiteralPath (Join-Path $stagingDirectory 'README.md') -Value @'
@@ -767,6 +777,10 @@ if ($tinyUsdzEnabled) {
 }
 
 # Bind the build manifest to the staged payload that is actually archived.
+. (Join-Path $PSScriptRoot 'WindowsPackageHelp.ps1')
+Update-ContainerWindowsHelpLinks -SourceDirectory $sourceDirectory -StagingDirectory $stagingDirectory `
+    -GuidePaths $helpPaths -SourceCommit $sourceCommit
+
 $runtimeDlls = @(Get-ChildItem -LiteralPath $stagingDirectory -Filter '*.dll' -File)
 $stagedVulkanLoaders = @($runtimeDlls | Where-Object { $_.Name -ieq 'vulkan-1.dll' })
 if ($portableVulkanLoader -and ($stagedVulkanLoaders.Count -ne 1 -or
@@ -788,7 +802,11 @@ $hashedRuntimeFiles = @(
         Get-Item -LiteralPath (Join-Path $stagingDirectory $relativePath)
     }
     if ($InnoSetupCompiler) { Get-Item -LiteralPath (Join-Path $licensesDirectory 'Inno-Setup.txt') }
-    Get-ChildItem -LiteralPath $equipmentDirectory -File
+    Get-ChildItem -LiteralPath $equipmentDirectory -File | Where-Object Name -ne 'README.md'
+    foreach ($relativePath in $helpPaths.Values) {
+        Get-Item -LiteralPath (Join-Path $stagingDirectory $relativePath)
+    }
+    Get-ChildItem -LiteralPath $guideImages.FullName -Recurse -File
     $runtimeDlls
     $ffmpegEvidenceFiles
     Get-ChildItem -LiteralPath (Join-Path $stagingDirectory 'spv_shaders') -Filter '*.spv' -File
@@ -850,6 +868,7 @@ foreach ($file in ($hashedRuntimeFiles | Sort-Object FullName)) {
     compiled_shader_count = $shaders.Count
     runtime_dll_count = $runtimeDlls.Count
     ltc_asset_file_count = $ltcAssets.Count
+    offline_help = @($helpPaths.Values)
     runtime_sha256 = $runtimeHashes
     packaged_at_utc = [DateTime]::UtcNow.ToString('o')
 } | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath (Join-Path $stagingDirectory 'build-info.json') -Encoding UTF8
