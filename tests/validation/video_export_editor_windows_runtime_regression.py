@@ -5,6 +5,8 @@ from fractions import Fraction
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 from tempfile import mkdtemp
 
 from dataset_capture_jobs_windows_runtime_regression import CaptureEditor
@@ -15,6 +17,8 @@ from video_review_windows_runtime_regression import click
 
 PANEL = "Video export"
 JOB_FIELD = "Video export job (.json)"
+OUTPUT_MP4 = "New video file (.mp4)"
+BACKEND_COMBO = "Encoder backend"
 OBSERVATION = r"""
 #pragma once
 #include <nlohmann/json.hpp>
@@ -31,6 +35,9 @@ EDITOR_STATE = r"""
         {"input", state.inputPath}, {"output", state.outputPath},
         {"source", queue ? "renderQueue" : camera ? "recordedCamera" : "liveRgb"},
         {"encoding", h264 ? "h264Mp4" : "ffv1Matroska"}, {"timing", state.variable ? "vfr" : "cfr"},
+        {"encoderHardware", state.draft.encoder.hardware
+            ? nlohmann::json{{"backend", video::videoHardwareBackendName(state.draft.encoder.hardware->backend)},
+                             {"device", state.draft.encoder.hardware->device}} : nlohmann::json(nullptr)},
         {"width", state.draft.encoder.width}, {"height", state.draft.encoder.height},
         {"includesUi", state.draft.includesUi}, {"orientation", state.draft.flipVertical ? "flipVertical" : "topLeft"},
         {"timeBase", {{"numerator", state.draft.encoder.timeBase.numerator},
@@ -89,6 +96,10 @@ def build_probe(build, work):
     for label in ("Load settings", "Start export"):
         expression = f'ImGui::Button("{label}")'
         export = replace_once(export, expression, f'keyboard_review_test::ObserveNativeWidget("{label}", {expression})')
+    expression = f'ImGui::BeginCombo("{BACKEND_COMBO}", label)'
+    export = replace_once(export, expression, f'keyboard_review_test::ObserveNativeWidget("{BACKEND_COMBO}", {expression})')
+    expression = 'ImGui::Selectable(choice.label, selected)'
+    export = replace_once(export, expression, f'keyboard_review_test::ObserveNativeWidget(choice.label, {expression})')
     anchor = '    if (!state.formError.empty()) ImGui::TextWrapped("%s", state.formError.c_str());'
     export = replace_once(export, anchor, EDITOR_STATE + anchor)
     sources = (
@@ -108,13 +119,18 @@ def fraction(base):
     return Fraction(base["numerator"], base["denominator"])
 
 
-def stage_job(original, work):
+def stage_job(original, work, *, verify_hardware_selection=False):
     job = read_json(original)
     if job["source"] not in {"renderQueue", "recordedCamera"}:
         raise ValueError("The editor smoke requires an offline renderQueue or recordedCamera job.")
     source = (original.parent / job["input"]).resolve(strict=True)
     movie = work / ("editor-export" + Path(job["output"]).suffix)
     job.update(input=str(source), output=str(movie))
+    if verify_hardware_selection:
+        if job["encoding"] != "h264Mp4":
+            raise ValueError("The encoder-selection replay requires an H.264 MP4 job template.")
+        job.pop("encoderBackend", None)
+        job.pop("encoderDevice", None)
     path = work / "editor-job.json"
     path.write_text(json.dumps(job, indent=2) + "\n", encoding="utf-8")
     return path, job, movie
@@ -170,20 +186,17 @@ def check_receipt(movie, job):
     return path, receipt
 
 
-def exercise(editor, job_path, job, movie):
-    def observe():
-        return editor.keyboard("wait", frames=3).get("videoExport")
-
-    click(editor, "View menu")
-    click(editor, PANEL)
-    opened = editor.wait("open the docked Video export panel", observe, timeout=15)
-    assert opened["docked"] and opened["available"] and not opened["running"], opened
-    click(editor, JOB_FIELD)
+def enter_field(editor, label, value):
+    click(editor, label)
     focused = editor.keyboard("wait", frames=2)
     assert focused["wantTextInput"] and focused["navWindow"] == PANEL, focused
     editor.keys("Ctrl", "A")
-    editor.keyboard("text", text=str(job_path))
+    editor.keyboard("text", text=str(value))
     editor.keys("Tab")
+
+
+def load_settings(editor, observe, job_path, job):
+    enter_field(editor, JOB_FIELD, job_path)
     click(editor, "Load settings")
 
     def inspect_load():
@@ -198,7 +211,10 @@ def exercise(editor, job_path, job, movie):
     for key in ("input", "source", "encoding", "timing", "width", "height", "orientation", "timeBase"):
         assert loaded[key] == job[key], (key, loaded)
     assert loaded["includesUi"] is job.get("includesUi", False), loaded
+    return loaded
 
+
+def start_export(editor, observe, movie, job):
     click(editor, "Start export")
 
     def exported():
@@ -206,41 +222,131 @@ def exercise(editor, job_path, job, movie):
         if not state:
             return None
         assert not state["failed"] and not state["formError"], state
-        return state if not state["running"] and state["stopReason"] == "complete" else None
+        return state if not state["running"] and state["stopReason"] == "complete" and movie.is_file() else None
 
     finished = editor.wait("complete offline video export", exported, timeout=90)
     receipt_path, receipt = check_receipt(movie, job)
     assert finished["message"].startswith("Saved ") and finished["framesWritten"] == receipt["framesWritten"], finished
+    return {"finished": finished, "movie": str(movie), "receipt": str(receipt_path)}, receipt
+
+
+def decode_frame_hashes(ffmpeg, movie, receipt):
+    mux_clock = fraction(receipt["timeBase"])
+    decoded = subprocess.run(
+        [str(ffmpeg), "-hide_banner", "-nostdin", "-loglevel", "error", "-copyts", "-hwaccel", "none", "-i", str(movie),
+         "-map", "0:v:0", "-fps_mode", "passthrough", "-enc_time_base", f"{mux_clock.numerator}:{mux_clock.denominator}",
+         "-pix_fmt", "rgb24", "-f", "framehash", "-hash", "sha256", "-"],
+        check=True, capture_output=True, text=True, timeout=60, encoding="utf-8").stdout
+    lines = decoded.splitlines()
+    assert f"#dimensions 0: {receipt['width']}x{receipt['height']}" in lines, decoded
+    decoded_clock = Fraction(next(line.removeprefix("#tb 0: ") for line in lines if line.startswith("#tb 0: ")))
+    records = [row.split(",") for row in lines if row and not row.startswith("#")]
+    assert len(records) == receipt["framesWritten"], decoded
+    hashes = []
+    for row, frame in zip(records, receipt["frames"], strict=True):
+        assert len(row) == 6 and int(row[4]) == receipt["width"] * receipt["height"] * 3, row
+        assert int(row[2]) * decoded_clock == frame["outputPts"] * mux_clock, (row, frame)
+        digest = row[5].strip()
+        assert re.fullmatch(r"[a-f0-9]{64}", digest), row
+        hashes.append(digest)
+    return hashes
+
+
+def choose_backend(editor, observe, label, backend):
+    click(editor, BACKEND_COMBO)
+    click(editor, label)
+    expected = {"backend": backend, "device": ""}
+    return editor.wait(f"select {label} encoder",
+                       lambda: state if (state := observe()) and state["encoderHardware"] == expected else None,
+                       timeout=15)
+
+
+def verify_encoder_export(editor, observe, movie, job, ffmpeg, expected_backend):
+    record, receipt = start_export(editor, observe, movie, job)
+    hardware = receipt["encodeHardware"]
+    assert hardware["backend"] == expected_backend, hardware
+    if expected_backend == "vulkan":
+        assert hardware["device"] and 0 < hardware["surfaceLimit"] <= 64, hardware
+    else:
+        assert hardware["surfaceLimit"] == 0, hardware
+    record["encodeHardware"] = hardware
+    record["decodedFrameSha256"] = decode_frame_hashes(ffmpeg, movie, receipt)
+    return record
+
+
+def exercise(editor, job_path, job, movie, *, ffmpeg=None):
+    def observe():
+        return editor.keyboard("wait", frames=3).get("videoExport")
+
+    click(editor, "View menu")
+    click(editor, PANEL)
+    opened = editor.wait("open the docked Video export panel", observe, timeout=15)
+    assert opened["docked"] and opened["available"] and not opened["running"], opened
+    loaded = load_settings(editor, observe, job_path, job)
+
+    if ffmpeg is None:
+        result, _ = start_export(editor, observe, movie, job)
+    else:
+        assert loaded["encoderHardware"] is None, loaded
+        vulkan = choose_backend(editor, observe, "Vulkan Video", "vulkan")
+        result = verify_encoder_export(editor, observe, movie, job, ffmpeg, "vulkan")
+        software_movie = movie.with_name("editor-export-software.mp4")
+        enter_field(editor, OUTPUT_MP4, software_movie)
+        software = choose_backend(editor, observe, "Software", "software")
+        software_job = {**job, "output": str(software_movie)}
+        software_result = verify_encoder_export(editor, observe, software_movie, software_job, ffmpeg, "software")
+        result["processEncodeDefault"] = "software"
+        result["encoderSelections"] = {"vulkan": vulkan["encoderHardware"], "software": software["encoderHardware"]}
+        result["softwareExport"] = software_result
+
     screenshot = editor.capture("video-export-complete.png")
     capture_receipt = screenshot.with_suffix(".png.capture.json")
     editor.wait("screen capture receipt", capture_receipt.is_file, timeout=15)
     assert read_json(capture_receipt)["includesUi"], capture_receipt
-    return {"job": str(job_path), "loaded": loaded, "finished": finished, "movie": str(movie),
-            "receipt": str(receipt_path), "screenshot": str(screenshot)}
+    if ffmpeg is not None:
+        override_path = job_path.with_name("explicit-encoder-job.json")
+        override = {**job, "encoderBackend": "vulkan", "encoderDevice": 0}
+        override_path.write_text(json.dumps(override, indent=2) + "\n", encoding="utf-8")
+        imported = load_settings(editor, observe, override_path, override)
+        assert imported["encoderHardware"] == {"backend": "vulkan", "device": "0"}, imported
+        result["importedEncoderHardware"] = imported["encoderHardware"]
+    return {**result, "job": str(job_path), "loaded": loaded, "screenshot": str(screenshot)}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build-dir", type=Path, required=True)
+    parser.add_argument("--build-dir", type=Path, help="Ninja Release build used to compile the native editor probe.")
     parser.add_argument("--job", type=Path, required=True, help="Existing offline export job used as the settings template.")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--expected-revision")
+    parser.add_argument("--probe-exe", type=Path, help="Reuse an already instrumented native Release editor.")
+    parser.add_argument("--verify-hardware-selection", action="store_true",
+                        help="Export Vulkan Video and software H.264 from the same editor.")
+    parser.add_argument("--ffmpeg", type=Path, help="Independent FFmpeg executable for encoder-selection output checks.")
     args = parser.parse_args()
-    build = args.build_dir.resolve(strict=True)
+    if not args.build_dir and not args.probe_exe:
+        parser.error("provide --build-dir or --probe-exe")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     work = Path(mkdtemp(prefix="video-export-editor-", dir=args.output_dir.resolve()))
     print(f"Native video export editor evidence {work}", flush=True)
-    job_path, job, movie = stage_job(args.job.resolve(strict=True), work)
-    probe = build_probe(build, work)
+    if args.verify_hardware_selection and args.ffmpeg is None:
+        parser.error("--verify-hardware-selection requires --ffmpeg")
+    ffmpeg = args.ffmpeg.resolve(strict=True) if args.verify_hardware_selection else None
+    job_path, job, movie = stage_job(args.job.resolve(strict=True), work, verify_hardware_selection=ffmpeg is not None)
+    probe = (args.probe_exe.resolve(strict=True) if args.probe_exe
+             else build_probe(args.build_dir.resolve(strict=True), work))
     (work / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="ascii")
     env = {**os.environ, "VK_LAYER_SETTINGS_PATH": str(work), "VK_LOADER_DEBUG": "layer",
            "VK_LOADER_LAYERS_DISABLE": "~implicit~"}
-    options = ["--hidden", "--validation", "--width", "1440", "--height", "1000", "--msaa", "1",
+    if ffmpeg is not None:
+        env["CONTAINER_VIDEO_ENCODE"] = "software"
+        env.pop("CONTAINER_VIDEO_ENCODE_DEVICE", None)
+    options = ["--hidden", "--validation", "--width", "1440", "--height", "1080" if ffmpeg else "1000", "--msaa", "1",
                "--no-taa", "--no-bloom", "--no-ddgi", "--render-technique", "deferred-raster",
                "--model", str(REPO / "models/validation/cornell_box_local_light.gltf")]
     editor = CaptureEditor(probe, work / "editor", env, options)
     try:
-        result = exercise(editor, job_path, job, movie)
+        result = exercise(editor, job_path, job, movie, ffmpeg=ffmpeg)
         telemetry = editor.work / "video-export-editor.telemetry.json"
         editor.keyboard("telemetry", path=str(telemetry))
         result["build"] = read_json(telemetry)["build"]
@@ -251,6 +357,9 @@ def main():
         if editor.process.poll() is None:
             editor.process.kill()
             editor.process.wait(30)
+    if ffmpeg is not None:
+        log = (editor.work / "editor.log").read_text(encoding="utf-8", errors="replace")
+        assert not re.search(r"Validation Error|VUID-", log), editor.work / "editor.log"
     (work / "results.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print("Native video export editor smoke passed", flush=True)
 

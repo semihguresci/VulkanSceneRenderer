@@ -250,6 +250,26 @@ VideoExportJob readVideoExportJob(const fs::path& path) {
     if (job.encoder.encoding != VideoEncoding::H264Mp4) throw std::invalid_argument("Only H.264 uses a target bitrate.");
     job.encoder.bitrateBitsPerSecond = unsignedField(json, "bitrate", 10'000, 100'000'000);
   }
+  const auto backend = json.find("encoderBackend");
+  const bool hasDevice = json.contains("encoderDevice");
+  if (backend != json.end() || hasDevice) {
+    if (job.encoder.encoding != VideoEncoding::H264Mp4)
+      throw std::invalid_argument("Only H.264 accepts encoderBackend or encoderDevice.");
+    constexpr auto deviceError = "encoderDevice requires an explicit auto, vulkan or cuda encoderBackend.";
+    if (backend == json.end()) throw std::invalid_argument(deviceError);
+
+    constexpr std::array backends{VideoHardwareBackend::Software, VideoHardwareBackend::Auto,
+        VideoHardwareBackend::Vulkan, VideoHardwareBackend::Cuda};
+    const auto* name = backend->get_ptr<const std::string*>();
+    const auto selected = name ? std::ranges::find(backends, std::string_view(*name), videoHardwareBackendName)
+                               : backends.end();
+    if (selected == backends.end())
+      throw std::invalid_argument("encoderBackend accepts software, auto, vulkan or cuda.");
+    if (hasDevice && *selected == VideoHardwareBackend::Software) throw std::invalid_argument(deviceError);
+
+    job.encoder.hardware = VideoHardwareOptions{.backend = *selected};
+    if (hasDevice) job.encoder.hardware->device = std::to_string(unsignedField(json, "encoderDevice", 0, 255));
+  }
   const auto timing = json.at("timing").get<std::string>();
   if (timing == "cfr" && !json.contains("finalDurationPts")) job.encoder.frameRate = readTimeBase(json.at("frameRate"));
   else if (timing == "vfr" && !json.contains("frameRate"))

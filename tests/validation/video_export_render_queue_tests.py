@@ -101,6 +101,30 @@ class RenderQueueVideoTest(unittest.TestCase):
             self.assertIs(frame["includesUi"], False)
         self.assertTrue((self.root / "inspect.mkv").exists())
 
+    def test_h264_backend_override_reaches_the_encoder(self):
+        job = self.job(video="inspect.mp4")
+        job["video"].update(encoding="h264Mp4", encoderBackend="vulkan", encoderDevice=0)
+        code, messages = self.run_queue(job)
+        self.assertEqual(code, 0, messages)
+        ((request, _),) = self.encodes
+        self.assertEqual(request["encoderBackend"], "vulkan")
+        self.assertEqual(request["encoderDevice"], 0)
+
+    def test_invalid_backend_settings_are_rejected_before_rendering(self):
+        for encoding, overrides, diagnostic in (
+                ("ffv1Matroska", {"encoderBackend": "software"}, "only for h264Mp4"),
+                ("h264Mp4", {"encoderBackend": "bad"}, "video.encoderBackend must be"),
+                ("h264Mp4", {"encoderDevice": 0}, "video.encoderDevice requires"),
+                ("h264Mp4", {"encoderBackend": "auto", "encoderDevice": 256}, "video.encoderDevice")):
+            with self.subTest(encoding=encoding, overrides=overrides):
+                job = self.job(video="inspect.mp4" if encoding == "h264Mp4" else "inspect.mkv")
+                job["video"].update(encoding=encoding, **overrides)
+                code, messages = self.run_queue(job)
+                self.assertEqual(code, 2, messages)
+                self.assertIn(diagnostic, messages)
+                self.assertEqual(self.calls, [])
+                self.assertEqual(self.encodes, [])
+
     def test_failed_or_non_display_capture_cannot_publish_video(self):
         self.fail_capture_at = 2
         code, messages = self.run_queue(self.job())

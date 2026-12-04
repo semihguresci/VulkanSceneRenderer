@@ -10,8 +10,12 @@
 #include <imgui_internal.h>
 #include <imgui_stdlib.h>
 
+#include <algorithm>
+#include <array>
 #include <cfloat>
+#include <charconv>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -31,6 +35,43 @@ void pathInput(const char* label, std::string& path) {
   ImGui::SetNextItemWidth(-FLT_MIN);
   ImGui::InputTextWithHint("##path", label, &path);
   if (!path.empty()) ImGui::SetItemTooltip("%s", path.c_str());
+}
+
+void drawEncoderHardware(std::optional<video::VideoHardwareOptions>& options) {
+  using Backend = video::VideoHardwareBackend;
+  struct Choice {
+    std::optional<Backend> backend;
+    const char* label;
+  };
+  constexpr std::array choices{
+      Choice{std::nullopt, "Application default"},
+      Choice{Backend::Software, "Software"},
+      Choice{Backend::Auto, "Automatic"},
+      Choice{Backend::Vulkan, "Vulkan Video"},
+      Choice{Backend::Cuda, "NVIDIA (NVENC)"},
+  };
+  const auto current = options ? std::optional{options->backend} : std::nullopt;
+  const auto selectedChoice = std::ranges::find(choices, current, &Choice::backend);
+  const auto* label = selectedChoice == choices.end() ? choices.front().label : selectedChoice->label;
+  if (ImGui::BeginCombo("Encoder backend", label)) {
+    for (const auto& choice : choices) {
+      const bool selected = choice.backend == current;
+      if (ImGui::Selectable(choice.label, selected) && !selected) {
+        if (choice.backend) options = video::VideoHardwareOptions{.backend = *choice.backend};
+        else options.reset();
+      }
+      if (selected) ImGui::SetItemDefaultFocus();
+    }
+    ImGui::EndCombo();
+  }
+
+  if (!options || options->backend == Backend::Software) return;
+  int ordinal = -1;
+  const auto& device = options->device;
+  if (!device.empty()) (void)std::from_chars(device.data(), device.data() + device.size(), ordinal);
+  if (ImGui::InputInt("Device ordinal", &ordinal))
+    options->device = ordinal < 0 ? std::string{} : std::to_string(std::min(ordinal, 255));
+  ImGui::SetItemTooltip("Use -1 for the backend's default device, or choose an ordinal from 0 to 255.");
 }
 
 } // namespace
@@ -83,6 +124,7 @@ struct RendererFrontend::VideoExportState {
     job.input = util::pathFromUtf8(inputPath);
     job.output = util::pathFromUtf8(outputPath);
     job.encoder.frameRate = variable ? std::nullopt : std::optional{frameRate};
+    if (job.encoder.encoding != video::VideoEncoding::H264Mp4) job.encoder.hardware.reset();
     job.finalDurationPts = variable ? finalDuration : 0;
     const bool live = job.source == video::VideoExportSource::LiveRgb;
     const bool camera = job.source == video::VideoExportSource::RecordedCamera;
@@ -196,7 +238,10 @@ void RendererFrontend::drawVideoExport() {
       state.draft.encoder.width = size[0];
       state.draft.encoder.height = size[1];
     }
-    if (h264) ImGui::InputScalar("Target bitrate (bits/s)", ImGuiDataType_U64, &state.draft.encoder.bitrateBitsPerSecond);
+    if (h264) {
+      ImGui::InputScalar("Target bitrate (bits/s)", ImGuiDataType_U64, &state.draft.encoder.bitrateBitsPerSecond);
+      drawEncoderHardware(state.draft.encoder.hardware);
+    }
     int policy = state.variable ? 1 : 0;
     if (ImGui::Combo("Frame timing", &policy, "Constant frame rate\0Variable source timing\0")) state.variable = policy == 1;
     rationalInput("Output seconds per tick", state.draft.encoder.timeBase);
