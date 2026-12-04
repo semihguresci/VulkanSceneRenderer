@@ -10534,7 +10534,9 @@ TEST(RenderingConventionTests, BimSectionClipCapsExposeShaderStyleContract) {
   EXPECT_TRUE(contains(pushConstants, "float SectionClipCapHatchMask"));
   EXPECT_TRUE(contains(pushConstants, "float4 fillColor"));
   EXPECT_TRUE(contains(pushConstants, "float4 hatchColor"));
-  EXPECT_TRUE(contains(sceneClipCommon, "[[vk::binding(6, 0)]]"));
+  EXPECT_TRUE(contains(sceneClipCommon, "#ifndef SCENE_CLIP_SET"));
+  EXPECT_TRUE(contains(sceneClipCommon, "#define SCENE_CLIP_SET 0"));
+  EXPECT_TRUE(contains(sceneClipCommon, "[[vk::binding(6, SCENE_CLIP_SET)]]"));
   EXPECT_TRUE(contains(sceneClipCommon, "SceneClipPlanesClip"));
   EXPECT_TRUE(contains(sceneClipCommon, "BoxClipPlanesClip"));
   EXPECT_TRUE(
