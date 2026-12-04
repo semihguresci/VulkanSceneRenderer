@@ -80,8 +80,8 @@ VSOutput vertMain(VSInput input, uint instanceID : SV_InstanceID,
     output.objectColor = material.color;
     if (pc.useObjectColor == kWireframeAuthoredPointColor)
     {
-        output.objectColor = (obj.objectInfo.y & kBimObjectFlagPointVertexColor) != 0u
-            ? float4(input.inColor, 1.0) : float4(pc.colorIntensity.rgb, 1.0);
+        output.objectColor.rgb = (obj.objectInfo.y & kBimObjectFlagPointVertexColor) != 0u
+            ? input.inColor : pc.colorIntensity.rgb;
     }
     return output;
 }
@@ -135,6 +135,11 @@ float4 fragMain(PSInput input
     }
     return 0.0.xxxx;
 #else
+    // The raster fallback can write target alpha even when RGB blending has no effect.
+    if (pc.useObjectColor == kWireframeAuthoredPointColor && color.a == 0.0)
+    {
+        discard;
+    }
     if ((pc.viewFlags & kWireframeEncodeSrgb) != 0u)
     {
         const float3 linear = saturate(color.rgb);
