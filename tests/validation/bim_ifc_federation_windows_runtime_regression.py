@@ -2064,27 +2064,35 @@ def exercise_site_review(probe, work, expected_revision):
           'unknown heights, terrain NoData and independent geology before and after workspace relocation.', flush=True)
 
 
-def check_site_map_drape_pixels(editor, work, raster_key, photo_settings, planning_key, planning_settings):
+def capture_site_map_drape(editor, work, prefix):
     from PIL import Image
 
     # The terrain samples lie on the same 2 m ramp on both sides of the image's
     # alpha hole. Aim at the exact mapped pixel centres for a stable albedo sample.
     witnesses = {'north': (40, 10.875, 10), 'south': (40, 11.375, 14), 'nodata': (38, 10.375, 10)}
+    colors = {}
+    for name, (east, elevation, south) in witnesses.items():
+        editor.command('aim', eye=(east, elevation + 3, south + 3), yaw=90, pitch=-45)
+        path = work / f'drape-{prefix}-{name}.png'
+        editor.command('screenshot', path=str(path))
+        with Image.open(wait_for_png(editor, path)) as decoded:
+            image = decoded.convert('RGB')
+            x, y = image.width // 2, image.height // 2
+            pixels = [image.getpixel((column, row))
+                      for row in range(y - 2, y + 3) for column in range(x - 2, x + 3)]
+            colors[name] = tuple(sum(pixel[channel] for pixel in pixels) / len(pixels) for channel in range(3))
+    return colors
 
-    def capture(prefix):
-        colors = {}
-        for name, (east, elevation, south) in witnesses.items():
-            editor.command('aim', eye=(east, elevation + 3, south + 3), yaw=90, pitch=-45)
-            path = work / f'drape-{prefix}-{name}.png'
-            editor.command('screenshot', path=str(path))
-            editor.wait(f'{prefix} orthophoto albedo at {name}', lambda: path.is_file())
-            with Image.open(path) as decoded:
-                image = decoded.convert('RGB')
-                x, y = image.width // 2, image.height // 2
-                pixels = [image.getpixel((column, row))
-                          for row in range(y - 2, y + 3) for column in range(x - 2, x + 3)]
-                colors[name] = tuple(sum(pixel[channel] for pixel in pixels) / len(pixels) for channel in range(3))
-        return colors
+
+def check_drape_colors(draped, base):
+    difference = {name: max(abs(actual - expected) for actual, expected in zip(draped[name], base[name], strict=True))
+                  for name in draped}
+    assert difference['north'] > 20 and difference['south'] > 8, (draped, base)
+    assert draped['south'][1] > draped['north'][1] + 15, (draped, base)
+    assert difference['nodata'] <= 4, (draped, base)
+
+
+def check_site_map_drape_pixels(editor, work, raster_key, photo_settings, planning_key, planning_settings):
 
     editor.command('albedo-display', enabled=True)
     raster_only = wait_operation(editor, 'set-site-map-layer', sourceKey=planning_key,
@@ -2094,19 +2102,15 @@ def check_site_map_drape_pixels(editor, work, raster_key, photo_settings, planni
         edited = wait_operation(editor, 'set-site-map-layer', sourceKey=raster_key,
                                 siteMapLayer={**photo_settings, 'opacity': opacity})
         assert {key: edited[key] for key in resource_counts} == {key: raster_only[key] for key in resource_counts}, edited
-    draped = capture('visible')
+    draped = capture_site_map_drape(editor, work, 'visible')
     wait_operation(editor, 'set-site-map-layer', sourceKey=raster_key,
                    siteMapLayer={**photo_settings, 'visible': False})
-    base = capture('hidden')
+    base = capture_site_map_drape(editor, work, 'hidden')
     wait_operation(editor, 'set-site-map-layer', sourceKey=raster_key, siteMapLayer=photo_settings)
     wait_operation(editor, 'set-site-map-layer', sourceKey=planning_key, siteMapLayer=planning_settings)
     editor.command('albedo-display', enabled=False)
 
-    difference = {name: max(abs(actual - expected) for actual, expected in zip(draped[name], base[name], strict=True))
-                  for name in witnesses}
-    assert difference['north'] > 20 and difference['south'] > 8, (draped, base)
-    assert draped['south'][1] > draped['north'][1] + 15, (draped, base)
-    assert difference['nodata'] <= 4, (draped, base)
+    check_drape_colors(draped, base)
 
 
 NEURAL_SITE_WITNESS = (37.5, 10.4375, 11.5)
@@ -2481,6 +2485,136 @@ def exercise_site_map(probe, work, expected_revision):
     print('Site map replay verified linked plan and 3D terrain evidence, separate imagery and elevation gaps, '
           'GIS-converted CRS alignment, typed feature attributes, persisted order, styles, and selection, '
           'and world-file revision detection.', flush=True)
+
+
+def write_regional_budget_overlay(path):
+    # A valid narrow polygon fills the atlas height. The zigzag contributes
+    # 75,000 scan edges, exhausting the work budget before filling any rows.
+    west, east = 450020, 450052
+    south, north = 5401800, 5418184
+    segments = 75_000
+    ring = [(west, south), (east, south), (east, north)]
+    ring.extend((round(east - (east - west) * (index + 1) / (segments + 1), 6), north - (index + 1) % 2)
+                for index in range(segments))
+    ring.extend(((west, north), (west, south)))
+    document = {'type': 'FeatureCollection',
+                'crs': {'type': 'name', 'properties': {'name': 'urn:ogc:def:crs:EPSG::25832'}},
+                'features': [{'type': 'Feature', 'id': 'regional-budget-unit', 'properties': {},
+                              'geometry': {'type': 'Polygon', 'coordinates': [ring]}}]}
+    path.write_text(json.dumps(document, separators=(',', ':')), encoding='utf-8')
+
+
+def exercise_site_map_budget(probe, work, expected_revision):
+    models = work / 'models'
+    models.mkdir(parents=True)
+    arch = models / 'architecture-height-reference.ifc'
+    ground = models / 'ground.tif'
+    image = models / 'site-orthophoto.png'
+    planning = models / 'planning.geojson'
+    regional = models / 'regional-budget.geojson'
+    write_revised_ifc(arch, FIXTURES / 'federation-architecture-millimetres.ifc', 'EPSG:5783')
+    copyfile(TERRAIN_FIXTURES / 'ramp-cross-tile.tif', ground)
+    for path in (image, image.with_suffix('.pgw'), planning):
+        copyfile(MAP_FIXTURES / path.name, path)
+    write_regional_budget_overlay(regional)
+
+    registration = {'horizontalReference': '', 'verticalReference': '', 'axisOrder': 'ENH', 'metresPerUnit': 1}
+    projected = {**registration, 'horizontalReference': 'EPSG:25832'}
+    photo_settings = {'visible': True, 'opacity': 0.8}
+    regional_settings = {'visible': False, 'regionalGeology': True, 'opacity': 1.0, 'sourceScale': '1:25,000'}
+    control = (450037.5, 5409988.5)
+    hidden_project = work / 'regional-hidden.vsrfederation'
+    visible_project = work / 'regional-visible.vsrfederation'
+    warning = 'Regional geology overlays exceed the Site Map rasterization budget. Showing the ordinary layers.'
+
+    environment, flags = editor_settings(work)
+    flags += ['--model', '']
+    with running_editor(probe, work / 'editor-map-budget', (environment, flags), expected_revision) as editor:
+        wait_operation(editor, 'add', path=str(arch), name='Architecture')
+        wait_operation(editor, 'add-site-layer', **registration, name='Ground DTM', path=str(ground),
+                       terrain={'role': 'ground', 'window': [14, 4, 8, 8]})
+        photo = wait_operation(editor, 'add-site-layer', **projected, name='Orthophoto', path=str(image),
+                               map={'kind': 'imagery', **photo_settings})
+        photo_key = photo['siteMap']['layers'][-1]['key']
+        editor.command('albedo-display', enabled=True)
+        wait_operation(editor, 'set-site-map-layer', sourceKey=photo_key,
+                       siteMapLayer={**photo_settings, 'visible': False})
+        bare = capture_site_map_drape(editor, work, 'budget-no-imagery')
+        wait_operation(editor, 'set-site-map-layer', sourceKey=photo_key, siteMapLayer=photo_settings)
+        ordinary_colors = capture_site_map_drape(editor, work, 'budget-ordinary')
+        check_drape_colors(ordinary_colors, bare)
+
+        overlay = wait_operation(editor, 'add-site-layer', **projected, name='Planning review', path=str(planning),
+                                 map={'kind': 'vector', 'opacity': 0.45, 'color': [250, 170, 60]})
+        planning_key = overlay['siteMap']['layers'][-1]['key']
+        ordinary = wait_site_map_preview(editor, wait_operation(editor, 'add-site-layer', **projected,
+            name='Regional geology', path=str(regional), map={'kind': 'vector', **regional_settings}))
+        regional_row = ordinary['siteMap']['layers'][-1]
+        regional_key = regional_row['key']
+        assert regional_row['available'] and regional_row['featureCount'] == 1, regional_row
+        ordinary_pick = locate_site_map(editor, control)
+        check_map_location(ordinary_pick, control, planning_key, '42')
+        assert ordinary_pick['imagePixel'] == [2, 2] and ordinary_pick['elevationQualified'], ordinary_pick
+        ordinary_colors = capture_site_map_drape(editor, work, 'budget-ordinary-with-planning')
+
+        # Use the editor's saved registrations and hashes, changing only the
+        # saved regional visibility to replay an oversized stack on Open.
+        wait_operation(editor, 'save', path=str(hidden_project))
+        saved = json.loads(hidden_project.read_bytes())
+        layer = next(layer for layer in saved['site']['layers'] if layer['key'] == regional_key)
+        assert layer['map']['regionalGeology'] and not layer['map']['visible'], layer
+        layer['map']['visible'] = True
+        visible_project.write_text(json.dumps(saved), encoding='utf-8')
+
+        fallback = wait_operation(editor, 'open', path=str(visible_project))['siteMap']
+        if not fallback['textureId'] and fallback['diagnostic'] in ('', warning):
+            fallback = editor.state('regional rasterization budget fallback', lambda state:
+                state['siteMap']['textureId'] or state['siteMap']['diagnostic'] not in ('', warning))['siteMap']
+        assert fallback['textureId'] and fallback['draped'] and fallback['diagnostic'] == warning, fallback
+        assert fallback['boundsMetres'] == ordinary['siteMap']['boundsMetres'], fallback
+        active = next(row for row in fallback['layers'] if row['key'] == regional_key)
+        assert active['available'] and active['settings']['visible'] and active['featureCount'] == 1, active
+        assert active['diagnostic'] == 'Omitted from this map preview.', active
+        regional_only_point = (450034, 5409988.5)
+        ignored = locate_site_map(editor, regional_only_point)
+        check_map_location(ignored, regional_only_point)
+        assert ignored['imagePixel'] == [0, 2] and ignored['elevationQualified'], ignored
+        fallback_pick = locate_site_map(editor, control)
+        assert fallback_pick == ordinary_pick, fallback_pick
+        editor.command('albedo-display', enabled=True)
+        fallback_colors = capture_site_map_drape(editor, work, 'budget-fallback')
+
+        generation = editor.command('snapshot')['generation']
+        editor.command('set-site-map-layer', sourceKey=regional_key,
+                       siteMapLayer={**regional_settings, 'visible': True, 'regionalGeology': False})
+        rejected = editor.state('reject an oversized ordinary map layer', lambda state:
+                                not state['busy'] and (state['failed'] or state['generation'] > generation))
+        assert rejected['failed'] and rejected['generation'] == generation, rejected
+        assert 'rasterization budget' in rejected['diagnostic'], rejected
+        for key in ('textureId', 'diagnostic', 'draped', 'layers', 'boundsMetres'):
+            assert rejected['siteMap'][key] == fallback[key], (key, rejected)
+
+        recovered = wait_site_map_preview(editor, wait_operation(editor, 'set-site-map-layer',
+            sourceKey=regional_key, siteMapLayer=regional_settings))['siteMap']
+        assert recovered['draped'] and recovered['boundsMetres'] == fallback['boundsMetres'], recovered
+        restored_row = next(row for row in recovered['layers'] if row['key'] == regional_key)
+        assert restored_row['available'] and not restored_row['settings']['visible'], restored_row
+        assert not restored_row['diagnostic'], restored_row
+        assert locate_site_map(editor, control) == ordinary_pick, recovered
+        recovered_colors = capture_site_map_drape(editor, work, 'budget-recovered')
+
+        shown = wait_operation(editor, 'set-site-map-layer', sourceKey=regional_key,
+                               siteMapLayer={**regional_settings, 'visible': True})['siteMap']
+        assert shown['textureId'] and shown['draped'] and shown['diagnostic'] == warning, shown
+        assert shown['boundsMetres'] == fallback['boundsMetres'], shown
+        assert locate_site_map(editor, control) == ordinary_pick, shown
+
+    for colors in (fallback_colors, recovered_colors):
+        for name, reference in ordinary_colors.items():
+            assert max(abs(value - channel) for value, channel in zip(colors[name], reference, strict=True)) <= 4, (
+                name, colors, ordinary_colors)
+    print('Regional Site Map budget replay verified the ordinary preview, native terrain albedo and fresh picks '
+          'on fallback, then cleared the warning by hiding the retained regional layer.', flush=True)
 
 
 def check_survey_draw(state, sample_count, displayed_count):
@@ -2933,6 +3067,8 @@ def main():
     workflow.add_argument('--survey-section-only', action='store_true', help='Run only registered observations in site sections')
     workflow.add_argument('--geology-only', action='store_true', help='Run only geology evidence in site sections')
     workflow.add_argument('--site-map-only', action='store_true', help='Run only the linked offline site map replay')
+    workflow.add_argument('--site-map-budget-only', action='store_true',
+                          help='Run only the regional Site Map budget fallback replay')
     workflow.add_argument('--neural-capture-only', action='store_true', help='Run only the georeferenced Gaussian capture replay')
     workflow.add_argument('--survey-only', action='store_true', help='Run only the measured survey registration replay')
     workflow.add_argument('--survey-deviation-only', action='store_true', help='Run only scan-to-IFC deviation evidence')
@@ -2961,6 +3097,9 @@ def main():
     if args.geology_only:
         exercise_section_geology(executable, work / 'section-geology', args.expected_revision)
         return
+    if args.site_map_budget_only:
+        exercise_site_map_budget(executable, work / 'site-map-budget', args.expected_revision)
+        return
     if args.survey_deviation_only:
         exercise_survey_deviation(executable, work / 'survey-deviation', args.expected_revision)
         return
@@ -2985,6 +3124,7 @@ def main():
         exercise_section_geology(executable, work / 'section-geology', args.expected_revision)
     if not (args.site_only or args.terrain_only or args.section_only):
         exercise_site_map(executable, work / 'site-map', args.expected_revision)
+        exercise_site_map_budget(executable, work / 'site-map-budget', args.expected_revision)
 
 
 if __name__ == '__main__':

@@ -45,7 +45,7 @@ constexpr double PointRadius = 3.0;
 
 void ChargeWork(size_t& remaining, size_t work) {
   if (work > remaining)
-    throw std::runtime_error("The visible site map exceeds the rasterization budget. Hide layers or crop their extent.");
+    throw SiteMapRasterBudgetExceeded("The visible site map exceeds the rasterization budget. Hide layers or crop their extent.");
   remaining -= work;
 }
 

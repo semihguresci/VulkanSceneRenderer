@@ -162,6 +162,7 @@ struct FederationDocument {
   std::shared_ptr<const SiteMapAtlas> mapAtlas;
   std::shared_ptr<const SiteMapAtlas> terrainDrapeAtlas;
   std::string mapDiagnostic;
+  bool regionalPreviewSuppressed{};
   std::optional<SurveyDocument> survey;
   SurveyDeviationDocument deviation;
   std::shared_ptr<const EarthworksComparison> earthworks;
@@ -430,6 +431,7 @@ void PrepareMapAtlas(FederationDocument& document, std::stop_token stop) {
   document.mapAtlas.reset();
   document.terrainDrapeAtlas.reset();
   document.mapDiagnostic.clear();
+  document.regionalPreviewSuppressed = false;
   if (!document.workspace.site) return;
   std::vector<SiteMapDrapeInput> inputs;
   std::vector<SiteMapDrapeInput> drapeInputs;
@@ -446,15 +448,28 @@ void PrepareMapAtlas(FederationDocument& document, std::stop_token stop) {
     if (!layer.terrain || !layer.terrain->visible || !loaded) continue;
     for (const auto& point : TerrainOutline(layer, *loaded)) GrowMapBounds(terrainBounds, point);
   }
-  if (!inputs.empty()) {
-    auto atlas = ComposeSiteMapAtlas(inputs, terrainBounds, stop);
-    if (!atlas.rgba.empty()) document.mapAtlas = std::make_shared<SiteMapAtlas>(std::move(atlas));
+  if (inputs.empty()) return;
+  const auto makeAtlas = [&](std::span<const SiteMapDrapeInput> stack) -> std::shared_ptr<const SiteMapAtlas> {
+    auto atlas = ComposeSiteMapAtlas(stack, terrainBounds, stop);
+    if (atlas.rgba.empty()) return {};
+    return std::make_shared<SiteMapAtlas>(std::move(atlas));
+  };
+  try {
+    document.mapAtlas = makeAtlas(inputs);
+  } catch (const SiteMapRasterBudgetExceeded&) {
+    util::checkModelImportCancellation(stop);
+    if (drapeInputs.empty() || drapeInputs.size() == inputs.size()) throw;
+    // A map-only layer must not prevent the independently renderable terrain atlas.
+    document.terrainDrapeAtlas = makeAtlas(drapeInputs);
+    if (!document.terrainDrapeAtlas) throw;
+    document.mapAtlas = document.terrainDrapeAtlas;
+    document.regionalPreviewSuppressed = true;
+    return;
   }
   if (drapeInputs.size() == inputs.size()) {
     document.terrainDrapeAtlas = document.mapAtlas;
   } else if (!drapeInputs.empty()) {
-    auto atlas = ComposeSiteMapAtlas(drapeInputs, terrainBounds, stop);
-    if (!atlas.rgba.empty()) document.terrainDrapeAtlas = std::make_shared<SiteMapAtlas>(std::move(atlas));
+    document.terrainDrapeAtlas = makeAtlas(drapeInputs);
   }
 }
 
@@ -621,6 +636,7 @@ void InspectSiteLayers(FederationDocument& document, std::stop_token stop) {
   document.mapAtlas.reset();
   document.terrainDrapeAtlas.reset();
   document.mapDiagnostic.clear();
+  document.regionalPreviewSuppressed = false;
   if (!document.workspace.site) return;
   auto& site = *document.workspace.site;
   document.terrainRasters.resize(site.layers.size());
@@ -1628,7 +1644,8 @@ util::SiteMapSelection SelectMapLocation(const FederationDocument& document, uti
   for (size_t index = layers.size(); index-- > 0;) {
     const auto& overlay = layers[index];
     const auto& vector = document.mapLayers[index].vector;
-    if (overlay.map && overlay.map->visible && overlay.map->opacity > 0 && vector) {
+    if (overlay.map && overlay.map->visible && overlay.map->opacity > 0 && vector &&
+        (!document.regionalPreviewSuppressed || !overlay.map->regionalGeology)) {
       if (const auto hit = util::HitSiteMapVector(*vector, en, tolerance))
         return {hit->point, overlay.key, vector->features[hit->featureIndex].key};
     }
@@ -3055,6 +3072,8 @@ void RendererFrontend::processIfcFederationUi() {
     if (atlas) map.boundsMetres = atlas->boundsMetres;
     map.diagnostic = session.active.mapDiagnostic.empty() ? session.mapPreviewError : session.active.mapDiagnostic;
     if (map.diagnostic.empty()) map.diagnostic = session.mapDrapeError;
+    if (map.diagnostic.empty() && session.active.regionalPreviewSuppressed)
+      map.diagnostic = "Regional geology overlays exceed the Site Map rasterization budget. Showing the ordinary layers.";
     if (session.mapPickGeneration != session.generation || session.mapPickSelection != state.site->mapSelection) {
       session.mapPickSelection = state.site->mapSelection;
       session.mapPick = session.mapPickSelection
@@ -3080,8 +3099,12 @@ void RendererFrontend::processIfcFederationUi() {
       }
       if (layer.map) {
         const auto& loaded = session.active.mapLayers[index];
+        auto diagnostic = state.siteLayerDiagnostics[index];
+        if (diagnostic.empty() && session.active.regionalPreviewSuppressed && layer.map->regionalGeology &&
+            layer.map->visible && layer.map->opacity > 0 && loaded.vector && loaded.vector->bounds)
+          diagnostic = "Omitted from this map preview.";
         map.layers.push_back({.key = layer.key, .name = layer.name,
-            .diagnostic = state.siteLayerDiagnostics[index], .kind = layer.kind, .settings = *layer.map,
+            .diagnostic = std::move(diagnostic), .kind = layer.kind, .settings = *layer.map,
             .available = bool(loaded.image || loaded.vector),
             .featureCount = loaded.vector ? loaded.vector->features.size() : 0});
       }
