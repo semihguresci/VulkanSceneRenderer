@@ -26,6 +26,8 @@ RECORDER_SECONDS = 14
 RECORDER_ID = ("loopback-robot", "front")
 ARCHIVE_RGB_TOLERANCE = 12
 PALETTE = {"red": (253, 0, 0), "blue": (0, 0, 255), "green": (1, 128, 1), "yellow": (253, 253, 0)}
+PROFILE_SECONDS = 4
+RECOVERY_IDR_COLOR = (253, 0, 253)
 
 
 def command(args, *, env=None):
@@ -82,6 +84,54 @@ def make_fixture(args, reordered):
         color = "red" if index < BEFORE else "blue" if index == BEFORE else "green"
         require((row["width"], row["height"]) == SIZE and row["pix_fmt"] == ("yuv420p" if index < BEFORE else "yuv444p")
                 and color_delta(row["rgb"], PALETTE[color]) <= 4, f"Unexpected source frame {index}: {row}")
+    write_json(args.output / "independent-source.json", reference)
+    return joined, frames
+
+
+def make_profile_recovery_fixture(args):
+    count = PROFILE_SECONDS * RATE
+    tracks = (("red", "high", "yuv420p", None), ("green", "high444", "yuv444p", "blue"),
+              ("red", "high", "yuv420p", "magenta"))
+    source_parameters = []
+    commands = []
+    for ordinal, (color, profile, pixel, boundary_color) in enumerate(tracks):
+        path = args.output / f"profile-{ordinal}.mp4"
+        filters = f"format={pixel}"
+        if boundary_color:
+            filters += f",drawbox=color={boundary_color}:t=fill:enable='eq(n,0)'"
+        command([args.ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", f"color=c={color}:s={SIZE[0]}x{SIZE[1]}:r={RATE}",
+                 "-vf", filters, "-frames:v", str(count), "-an", "-c:v", "libx264", "-threads", "1",
+                 "-pix_fmt", pixel, "-profile:v", profile, "-tune", "zerolatency", "-preset", "veryfast", "-bf", "2",
+                 "-g", str(RATE), "-sc_threshold", "0", "-x264-params", "repeat-headers=1:open-gop=0:b-adapt=0",
+                 "-video_track_timescale", str(RTP_CLOCK), path])
+        stream, = json.loads(command([args.ffprobe, "-v", "error", "-select_streams", "v:0", "-show_data_hash", "sha256",
+                                      "-show_entries", "stream=profile,pix_fmt,extradata_hash", "-of", "json", path]))["streams"]
+        source_parameters.append(stream)
+        commands.extend((f"file {path.name}", f"duration {PROFILE_SECONDS}"))
+    require(source_parameters[0] == source_parameters[2] and source_parameters[0] != source_parameters[1]
+            and all(row.get("extradata_hash") for row in source_parameters),
+            f"Return IDR must have the initial H.264 parameter bytes: {source_parameters}")
+    concat = args.output / "join.ffconcat"
+    concat.write_text("\n".join(("ffconcat version 1.0", *commands)) + "\n", encoding="ascii")
+    joined = args.output / "profile-recovery.mkv"
+    command([args.ffmpeg, "-nostdin", "-v", "error", "-f", "concat", "-i", concat,
+             "-map", "0:v:0", "-c:v", "copy", joined])
+    reference = independent_decode(args, joined)
+    frames = reference["frames"]
+    require(len(frames) == len(tracks) * count, "The joined profile source lost independently decoded frames")
+    for index, frame in enumerate(frames):
+        ordinal = index // count
+        rgb = PALETTE[tracks[ordinal][0]]
+        if index == count:
+            rgb = PALETTE["blue"]
+        elif index == 2 * count:
+            rgb = RECOVERY_IDR_COLOR
+        require(frame["pts"] == index * (1000 // RATE) and bool(frame["key_frame"]) == (index % RATE == 0)
+                and (frame["width"], frame["height"]) == SIZE and frame["pix_fmt"] == tracks[ordinal][2]
+                and color_delta(frame["rgb"], rgb) <= 4, f"Unexpected profile source frame at {index}: {frame}")
+    require(all(any(row["pict_type"] == "B" for row in frames[boundary - 4:boundary])
+                for boundary in (count, count * 2)), "Both profile transitions need a reordered outgoing GOP")
+    reference["parameterSets"] = source_parameters
     write_json(args.output / "independent-source.json", reference)
     return joined, frames
 
@@ -218,9 +268,9 @@ def qualify_startup_crop(args, reordered):
             "packetReceiveCorrelations": len(pictures["vulkan"]), "maximumRgbDelta": maximum_delta}
 
 
-def boundary_frame(frames, name, tolerance=4):
-    candidates = [frame for frame in frames if color_delta(frame["rgb"], PALETTE["blue"]) <= tolerance]
-    require(len(candidates) == 1, f"{name} observed {len(candidates)} blue boundary IDRs instead of one")
+def boundary_frame(frames, name, tolerance=4, *, color=PALETTE["blue"]):
+    candidates = [frame for frame in frames if color_delta(frame["rgb"], color) <= tolerance]
+    require(len(candidates) == 1, f"{name} observed {len(candidates)} {color} boundary IDRs instead of one")
     return candidates[0]
 
 
@@ -624,6 +674,154 @@ def verify_recording(args, captured, live_window, reordered):
             "encodeHardware": segment["encodeHardware"], "samples": samples}
 
 
+def capture_profile_recovery(args, source):
+    with ExitStack() as stack:
+        port = loopback_port()
+        start_relay(stack, args, port)
+        front_url, rear_url = (f"rtsp://127.0.0.1:{port}/{path}" for path in ("front", "rear"))
+        publisher = start(stack, args.output, "publish-front", [args.ffmpeg, "-nostdin", "-v", "warning", "-re", "-i", source,
+                          "-map", "0:v:0", "-c:v", "copy", "-rtsp_transport", "tcp", "-f", "rtsp", front_url])
+        rear = publish(stack, args, "publish-rear", rear_url, SIZE, RATE, "yellow")
+        wait_publishers(args, publisher, rear)
+        recorder = start_recording(stack, args, front_url) if args.renderer else None
+        probes = {mode: start_probe(stack, args, mode, front_url, mode) for mode in ("software", "vulkan")}
+        healthy = start_probe(stack, args, "healthy-rear", rear_url, "vulkan")
+        for label, probe in {"front publisher": publisher, **probes}.items():
+            require(probe.wait(timeout=20) == 0, f"Profile recovery {label} failed; see its log")
+        if recorder is not None:
+            require(recorder.wait(timeout=5) == 0, "Profile recovery recorder failed; see recorder.log")
+        require(healthy.poll() is None and rear.poll() is None, "Rear camera stopped during profile changes")
+        stop_owned(healthy)
+        stop_owned(rear)
+    return {mode: read_probe(args.output / f"{mode}.log") for mode in (*probes, "healthy-rear")}
+
+
+def verify_profile_recovery_recording(args, offsets, live_frames):
+    archive = args.output / "archive"
+    index = json.loads(command([args.renderer, "--inspect-camera-session", archive]))
+    write_json(args.output / "archive-inspect.json", index)
+    track, = index["tracks"]
+    require(index["state"] == "complete" and not index["incompleteTail"] and track["mode"] == "reencode"
+            and (track["robotId"], track["cameraId"]) == RECORDER_ID,
+            "Expected a complete recorder archive for the RTSP profile recovery")
+    matching = [segment for segment in track["segments"] if len(segment.get("sourceDecodeSpans", [])) == 3]
+    require(len(matching) == 1, "Expected one same-extent segment with all three source decoder states")
+    segment, = matching
+    frames = segment["frames"]
+    codec, encoder = ("h264", "vulkan") if args.record_encoding == "h264Mp4" else ("ffv1", "software")
+    hardware = segment["encodeHardware"]
+    require(segment["codec"] == codec and hardware["backend"] == encoder and (encoder != "vulkan" or
+            hardware.get("vulkanDeviceUuid") == live_frames[0]["hardware"]["vulkanDeviceUuid"]),
+            f"The archive did not use the requested {encoder} {codec} encoder: {hardware}")
+    base = Fraction(segment["timeBase"]["numerator"], segment["timeBase"]["denominator"])
+    media = archive / track["directory"] / segment["media"]
+    decoded = independent_decode(args, media, clock=str(base), codec=codec)
+    write_json(args.output / "independent-archive.json", decoded)
+    require(len(decoded["frames"]) == len(frames) == segment["frameCount"]
+            and decoded["frames"][0]["key_frame"] == 1 and decoded["frames"][0]["pts"] == 0,
+            "The segment is missing independently decodable output frames")
+    blue = boundary_frame(decoded["frames"], "Profile recovery archive", ARCHIVE_RGB_TOLERANCE)
+    magenta = boundary_frame(decoded["frames"], "Profile recovery archive", ARCHIVE_RGB_TOLERANCE, color=RECOVERY_IDR_COLOR)
+    first_switch, second_switch = (decoded["frames"].index(frame) for frame in (blue, magenta))
+    spans = segment["sourceDecodeSpans"]
+    expected_spans = [(frames[0]["frameId"], live_frames[0]["hardware"]),
+                      (frames[first_switch]["frameId"], live_frames[RATE]["hardware"]),
+                      (frames[second_switch]["frameId"], live_frames[(1 + PROFILE_SECONDS) * RATE]["hardware"])]
+    require([(span["firstFrameId"], span["hardware"]) for span in spans] == expected_spans,
+            f"The archive source spans did not advance at the fallback and recovery IDRs: {spans}")
+    require(track["recordingStatus"]["sourceDecodeHardware"] == spans[-1]["hardware"], "The archive status lost recovery")
+    start = frames[first_switch]["sourcePts"]
+    require(start is not None, "Missing source clock at the archived fallback IDR")
+    window = []
+    for frame, actual in zip(frames, decoded["frames"], strict=True):
+        require(actual["pts"] == frame["outputPts"] and (actual["width"], actual["height"]) == SIZE,
+                f"The independently decoded archive differs from its index: {frame}")
+        if frame["sourcePts"] is not None and offsets[0] <= frame["sourcePts"] - start <= offsets[-1]:
+            window.append((frame["sourcePts"] - start, frame, actual))
+    require([offset for offset, _, _ in window] == offsets,
+            "Archived source timestamps lost, duplicated, or reordered frames across profile changes")
+    for (offset, indexed, actual), live_frame in zip(window, live_frames, strict=True):
+        require(indexed["sourceTimeBase"] == {"numerator": 1, "denominator": RTP_CLOCK}
+                and (actual["pts"] - blue["pts"]) * base == Fraction(offset, RTP_CLOCK)
+                and base * indexed["outputDurationPts"] == Fraction(1, RATE)
+                and color_delta(actual["rgb"], live_frame["rgb"]) <= ARCHIVE_RGB_TOLERANCE,
+                f"Archived timing or pixels changed at RTP offset {offset}: {indexed}, {actual}")
+
+    result = {}
+    switch = PROFILE_SECONDS * RTP_CLOCK
+    phases = (("initial", reversed([row for row in window if row[0] < 0])),
+              ("fallback", (row for row in window if 0 <= row[0] < switch)),
+              ("restored", (row for row in window if row[0] >= switch)))
+    for (name, rows), span in zip(phases, spans, strict=True):
+        mapped = next((row for row in rows if row[1]["sessionNs"] is not None), None)
+        require(mapped is not None, f"No mapped session sample for the {name} decoder interval")
+        offset, frame, actual = mapped
+        result[name] = sample_recording(args, archive, track, segment, frame, span["hardware"], actual["rgb"], name)
+        result[name]["relativeRtpPts"] = offset
+    return {"index": str(args.output / "archive-inspect.json"), "segmentOrdinal": segment["ordinal"],
+            "framesCompared": len(window), "sourceDecodeSpans": spans, "encodeHardware": hardware, "samples": result}
+
+
+def qualify_profile_recovery(args):
+    source, reference = make_profile_recovery_fixture(args)
+    captured = capture_profile_recovery(args, source)
+    _, rear = captured.pop("healthy-rear")
+    switch = PROFILE_SECONDS * RTP_CLOCK
+    step = RTP_CLOCK // RATE
+    anchors = {}
+    for backend, (packets, frames) in captured.items():
+        start = boundary_frame(frames, backend)["pts"]
+        restored = boundary_frame(frames, backend, color=RECOVERY_IDR_COLOR)["pts"]
+        require(start is not None and restored is not None and restored - start == switch,
+                f"{backend} did not preserve the position of both IDRs")
+        anchors[backend] = start
+        for boundary in (0, switch):
+            previous = [row["pts"] - start for row in packets if row["pts"] is not None
+                        and boundary - RTP_CLOCK <= row["pts"] - start < boundary]
+            require(any(after < before for before, after in zip(previous, previous[1:])),
+                    f"{backend} was not exercising reordered H.264 before switch {boundary}")
+    offsets = list(range(-RTP_CLOCK, 2 * switch - RTP_CLOCK, step))
+    idrs = list(range(offsets[0], offsets[-1], RTP_CLOCK))
+    pictures = verify_packet_window(captured, anchors, offsets, idrs, "profile recovery")
+    initial = pictures["vulkan"][0]["hardware"]
+    fallback = pictures["vulkan"][RATE]["hardware"]
+    recovered = pictures["vulkan"][(PROFILE_SECONDS + 1) * RATE]["hardware"]
+    require(initial["backend"] == "vulkan" and initial["surfaceLimit"] == 32 and initial.get("vulkanDeviceUuid")
+            and fallback["backend"] == "software" and fallback["surfaceLimit"] == 0
+            and fallback.get("vulkanDeviceUuid") == initial["vulkanDeviceUuid"]
+            and "progressive 8-bit 4:2:0 H.264" in fallback["reason"],
+            f"Expected a Vulkan-to-software transition for 4:4:4 H.264: {initial}, {fallback}")
+    require(recovered["backend"] == "vulkan" and recovered["surfaceLimit"] == 32
+            and recovered.get("vulkanDeviceUuid") == initial["vulkanDeviceUuid"],
+            f"The returning 4:2:0 IDR did not resume the original Vulkan decoder: {recovered}")
+    for mode, frames in pictures.items():
+        for offset, frame in zip(offsets, frames, strict=True):
+            expected = reference[PROFILE_SECONDS * RATE + offset // step]
+            require(frame["timeBase"] == {"numerator": 1, "denominator": RTP_CLOCK}
+                    and (frame["width"], frame["height"]) == SIZE and frame["rgbaBytes"] == SIZE[0] * SIZE[1] * 4
+                    and math.isclose(frame["displayAspectRatio"], SIZE[0] / SIZE[1], rel_tol=1e-12)
+                    and color_delta(frame["rgb"], expected["rgb"]) <= 4,
+                    f"{mode} changed pixels or geometry at RTP offset {offset}: {frame}")
+            hardware = frame["hardware"]
+            if mode == "software":
+                require(hardware["backend"] == "software" and hardware["surfaceLimit"] == 0,
+                        f"Software control changed decoder at RTP offset {offset}: {hardware}")
+            else:
+                expected_hardware = initial if offset < 0 else fallback if offset < switch else recovered
+                require(hardware == expected_hardware, f"Incorrect decoder at RTP offset {offset}: {hardware}")
+    rear = [frame for frame in rear if frame["pts"] is not None]
+    require(len(rear) >= (2 * PROFILE_SECONDS + 1) * RATE
+            and all(b["pts"] - a["pts"] == step for a, b in zip(rear, rear[1:]))
+            and all(row["hardware"] == rear[0]["hardware"] and row["hardware"]["backend"] == "vulkan"
+                    and color_delta(row["rgb"], PALETTE["yellow"]) <= 4 for row in rear),
+            "The independent rear camera changed decoder or lost frames during RTSP recovery")
+    result = {"relativeRtpPts": offsets, "fallbackOffset": 0, "recoveryOffset": switch, "rearFrames": len(rear),
+              "hardware": {"initial": initial, "fallback": fallback, "restored": recovered}}
+    if args.renderer:
+        result["archive"] = verify_profile_recovery_recording(args, offsets, pictures["vulkan"])
+    return result
+
+
 def qualify(args, source, reference, reordered):
     with ExitStack() as stack:
         port = loopback_port()
@@ -721,8 +919,10 @@ def main():
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument("--device", type=int, default=0, help="Vulkan device ordinal")
     parser.add_argument("--include-in-order", action="store_true", help="Also verify a no-B-frame predecessor")
-    parser.add_argument("--aspect-ratio", choices=("software", "vulkan"),
-                        help="Run only the midstream aspect change with software or with both decoders")
+    lane = parser.add_mutually_exclusive_group()
+    lane.add_argument("--aspect-ratio", choices=("software", "vulkan"),
+                      help="Run only the midstream aspect change with software or with both decoders")
+    lane.add_argument("--profile-recovery", action="store_true", help="Recover Vulkan on the next compatible in-band H.264 profile")
     parser.add_argument("--renderer", type=Path, help="Also record and sample the stream with the production camera recorder")
     parser.add_argument("--record-encoding", choices=("h264Mp4", "ffv1Matroska"), default="h264Mp4",
                         help="Record H.264 MP4 with the tested backend or use software FFV1")
@@ -740,6 +940,11 @@ def main():
     if args.aspect_ratio:
         args.output = output
         write_json(output / "results.json", qualify_aspect_ratio(args))
+        print(output / "results.json")
+        return
+    if args.profile_recovery:
+        args.output = output
+        write_json(output / "results.json", qualify_profile_recovery(args))
         print(output / "results.json")
         return
     args.output = output / "startup-crop"

@@ -400,6 +400,11 @@ class PacketTap {
 } // namespace
 
 struct RtspCameraDecoder::Impl {
+  struct ProfileTransition {
+    enum class Target { Software, Vulkan } target;
+    std::string reason;
+  };
+
   explicit Impl(const RtspCameraOptions& options, std::stop_token stop) : timeout(options.readTimeout) {
     checkOptions(options);
     watch.begin(stop, options.openTimeout);
@@ -454,10 +459,14 @@ struct RtspCameraDecoder::Impl {
     if (options.packetTap || hardware.enabled()) tap.emplace(decoder, parameters, options.packetTap);
   }
 
-  void openCodec(const VideoHardwareOptions* options, const CameraH264Parameters* restartParameters = nullptr) {
+  void openCodec(const VideoHardwareOptions* options, const CameraH264Parameters* restartParameters = nullptr,
+                 bool resumeVulkan = false) {
     codec.reset(avcodec_alloc_context3(decoder));
     if (!codec) throw RtspCameraError(Error::Connection);
-    watch.require(avcodec_parameters_to_context(codec.get(), stream->codecpar), Error::Unsupported);
+    // A resumed codec gets the current IDR's SPS/PPS. The original SDP can
+    // still describe the first format, including its coded extent and profile.
+    if (!resumeVulkan)
+      watch.require(avcodec_parameters_to_context(codec.get(), stream->codecpar), Error::Unsupported);
     if (awaitIdr && tap) tap->restoreParameterSets(*codec, restartParameters);
     codec->thread_count = 1;
     codec->thread_type = 0;
@@ -467,18 +476,23 @@ struct RtspCameraDecoder::Impl {
 #ifdef AV_CODEC_FLAG_COPY_OPAQUE
     codec->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
 #endif
-    if (options) hardware.configure(*codec, *decoder, *options);
+    if (resumeVulkan) hardware.resumeVulkan(*codec);
+    else if (options) hardware.configure(*codec, *decoder, *options);
     const auto opened = avcodec_open2(codec.get(), decoder, nullptr);
     watch.check();
     hardware.check(opened, "Could not open the selected hardware decoder.");
     watch.require(opened, Error::Unsupported);
   }
 
-  void waitForSoftwareIdr(std::string reason) {
+  void releaseCodecForIdr() {
     av_frame_unref(frame.get());
     codec.reset();
-    hardware.useSoftware(std::move(reason));
     awaitIdr = true;
+  }
+
+  void waitForSoftwareIdr(std::string reason) {
+    releaseCodecForIdr();
+    hardware.useSoftware(std::move(reason));
   }
 
   void discardRetryPackets() {
@@ -487,7 +501,7 @@ struct RtspCameraDecoder::Impl {
     retryBytes = 0;
   }
 
-  void rememberRetryPacket() {
+  void rememberRetryPacket(bool recoveryIdr = false) {
     if (!hardware.enabled() || !tap) return;
     const auto& parameters = tap->parameters();
     bool parameterSetsChanged = false;
@@ -496,7 +510,7 @@ struct RtspCameraDecoder::Impl {
       lastIdrParameters = parameters;
     }
     if (presented && parameterSetsChanged) discardRetryPackets();
-    if (retryPackets.empty() && (!tap->idr() || (presented && !parameterSetsChanged))) return;
+    if (retryPackets.empty() && !recoveryIdr && (!tap->idr() || (presented && !parameterSetsChanged))) return;
     if (retryPackets.size() == kMaxRetryPackets || packet->size > kMaxPacketBytes - retryBytes) {
       discardRetryPackets();
       return;
@@ -532,22 +546,42 @@ struct RtspCameraDecoder::Impl {
     return true;
   }
 
-  std::string rejectionAtIdr() {
-    if (!tap || hardware.info().backend != VideoHardwareBackend::Vulkan) return {};
+  std::optional<ProfileTransition> transitionAtIdr() {
+    const bool suspended = hardware.hasSuspendedVulkan();
+    if (!tap || (!suspended && hardware.info().backend != VideoHardwareBackend::Vulkan)) return std::nullopt;
     const auto& profile = tap->idrProfile();
-    if (!profile || profile == checkedVulkanProfile) return {};
+    if (!profile || profile == checkedVulkanProfile) return std::nullopt;
+    if (suspended && (!tap->parameters() || tap->parameters()->extradata.empty())) return std::nullopt;
     checkedVulkanProfile = profile;
-    return hardware.vulkanProfileRejection(*profile);
+    auto reason = hardware.vulkanProfileRejection(*profile);
+    if (suspended && reason.empty()) return ProfileTransition{ProfileTransition::Target::Vulkan, {}};
+    if (!suspended && !reason.empty()) return ProfileTransition{ProfileTransition::Target::Software, std::move(reason)};
+    return std::nullopt;
   }
 
-  void finishFormatFallback() {
+  void finishProfileTransition(bool retainVulkan = true) {
+    auto transition = std::exchange(profileTransition, std::nullopt);
     discardRetryPackets();
-    waitForSoftwareIdr(std::exchange(formatFallback, {}));
-    openCodec(nullptr);
+    releaseCodecForIdr();
+    const bool resumeVulkan = transition->target == ProfileTransition::Target::Vulkan;
+    if (!resumeVulkan) {
+      if (retainVulkan) hardware.suspendVulkan(std::move(transition->reason));
+      else hardware.useSoftware(std::move(transition->reason));
+    }
+    try {
+      openCodec(nullptr, nullptr, resumeVulkan);
+    } catch (const detail::HardwareDecodeFailure& error) {
+      waitForSoftwareIdr(error.what());
+      openCodec(nullptr);
+    }
     awaitIdr = false;
-    // The boundary packet already went to the recorder. Submit it only to the decoder.
+    // The first recovered IDR must be replayable even when it repeats the original SPS.
+    if (resumeVulkan) rememberRetryPacket(true);
+    // The boundary packet already went to the recorder. Keep its original timing.
     const auto sent = avcodec_send_packet(codec.get(), packet.get());
     av_packet_unref(packet.get());
+    watch.check();
+    hardware.check(sent, "The hardware decoder rejected the recovery keyframe.");
     watch.require(sent, Error::Connection);
   }
 
@@ -612,10 +646,9 @@ struct RtspCameraDecoder::Impl {
 #else
       (void)arrival;
 #endif
-      if (auto reason = rejectionAtIdr(); !reason.empty()) {
+      if ((profileTransition = transitionAtIdr())) {
         // Keep this access unit and its arrival metadata until the old decoder
         // returns any delayed frames. Sending the new SPS first can drop them.
-        formatFallback = std::move(reason);
         const auto sent = avcodec_send_packet(codec.get(), nullptr);
         watch.check();
         hardware.check(sent, "Could not drain the previous camera format.");
@@ -726,10 +759,10 @@ struct RtspCameraDecoder::Impl {
               presented = true;
               return result;
             }
-            if (!formatFallback.empty()) {
-              if (received != AVERROR_EOF)
-                formatFallback += " The previous decoder returned no frame before draining completed.";
-              finishFormatFallback();
+            if (profileTransition) {
+              if (received != AVERROR_EOF && profileTransition->target == ProfileTransition::Target::Software)
+                profileTransition->reason += " The previous decoder returned no frame before draining completed.";
+              finishProfileTransition();
               continue;
             }
             if (received == AVERROR_EOF) break;
@@ -737,10 +770,10 @@ struct RtspCameraDecoder::Impl {
           }
           if (!sendPacket(bytes, packets)) break;
         } catch (const detail::HardwareDecodeFailure& error) {
-          if (!formatFallback.empty()) {
-            formatFallback += ' ';
-            formatFallback += error.what();
-            finishFormatFallback();
+          if (profileTransition) {
+            profileTransition->reason += ' ';
+            profileTransition->reason += error.what();
+            finishProfileTransition(false);
             continue;
           }
           if (replayBufferedPackets(error.what())) continue;
@@ -768,9 +801,9 @@ struct RtspCameraDecoder::Impl {
   std::unique_ptr<SwsContext, decltype(&sws_freeContext)> scale{nullptr, sws_freeContext};
   std::optional<PacketTap> tap;
   std::optional<HardwareVideoProfile> checkedVulkanProfile;
+  std::optional<ProfileTransition> profileTransition;
   std::deque<std::unique_ptr<AVPacket, PacketCloser>> retryPackets;
   std::shared_ptr<const CameraH264Parameters> retryParameters, lastIdrParameters;
-  std::string formatFallback;
   AVStream* stream{};
   const AVCodec* decoder{};
   int retryBytes{};

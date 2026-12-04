@@ -50,37 +50,35 @@ class HardwareDecode {
       info_.reason = options.configurationError.empty() ? std::move(attemptFailures_) : options.configurationError;
       return;
     }
-    inUse_ = std::make_shared<std::atomic_uint32_t>(0);
-    context.opaque = this;
-    context.get_format = chooseFormat;
-    context.get_buffer2 = getBuffer;
-    // The formats below use codec-owned references and async device work.
-    // Disable FFmpeg frame threading so a single fixed budget covers them.
-    context.thread_count = 1;
-    context.thread_type = 0;
+    attachCodec(context);
   }
 
   void useSoftware(std::string reason, std::string vulkanDeviceUuid = {}) {
-    backend_ = VideoHardwareBackend::Software;
-    framePools_.clear();
+    selectSoftware(std::move(reason), std::move(vulkanDeviceUuid));
     device_ = {};
-    info_.backend = VideoHardwareBackend::Software;
-    info_.device.clear();
-    info_.reason = std::move(reason);
-    info_.surfaceLimit = 0;
-    if (!vulkanDeviceUuid.empty()) info_.vulkanDeviceUuid = std::move(vulkanDeviceUuid);
-    callbackFailure_ = nullptr;
-    attemptFailures_.clear();
-    setupFailed_ = false;
+  }
+
+  // The caller has drained and released the old codec and its frames.
+  void suspendVulkan(std::string reason) { selectSoftware(std::move(reason), {}); }
+
+  bool hasSuspendedVulkan() const noexcept {
+    return backend_ == VideoHardwareBackend::Software && device_.reference;
+  }
+
+  void resumeVulkan(AVCodecContext& context) {
+    attachCodec(context);
+    backend_ = VideoHardwareBackend::Vulkan;
+    nextCandidate_ = candidates_.size();
   }
 
   const VideoHardwareInfo& info() const noexcept { return info_; }
   bool enabled() const noexcept { return backend_ != VideoHardwareBackend::Software; }
 
   std::string vulkanProfileRejection(const HardwareVideoProfile& profile) const {
-    if (info_.backend != VideoHardwareBackend::Vulkan) return {};
+    if (backend_ != VideoHardwareBackend::Vulkan && !hasSuspendedVulkan()) return {};
     auto check = checkHardwareVideoProfile(device_, VideoHardwareDirection::Decode, profile);
-    return check.reason.empty() ? std::string{} : failure(check.reason);
+    return check.reason.empty() ? std::string{} :
+        describeHardwareVideoFailure(VideoHardwareBackend::Vulkan, device_.name, check.reason);
   }
 
   void check(int result, const char* operation) const {
@@ -149,6 +147,30 @@ class HardwareDecode {
     AvBufferRefPtr reference;
     AVPixelFormat sourceFormat;
   };
+
+  void selectSoftware(std::string reason, std::string vulkanDeviceUuid) {
+    backend_ = VideoHardwareBackend::Software;
+    framePools_.clear();
+    inUse_.reset();
+    info_.backend = VideoHardwareBackend::Software;
+    info_.device.clear();
+    info_.reason = std::move(reason);
+    info_.surfaceLimit = 0;
+    if (!vulkanDeviceUuid.empty()) info_.vulkanDeviceUuid = std::move(vulkanDeviceUuid);
+    callbackFailure_ = nullptr;
+    attemptFailures_.clear();
+    setupFailed_ = false;
+  }
+
+  void attachCodec(AVCodecContext& context) {
+    inUse_ = std::make_shared<std::atomic_uint32_t>(0);
+    context.opaque = this;
+    context.get_format = chooseFormat;
+    context.get_buffer2 = getBuffer;
+    // Disable FFmpeg frame threading so one budget covers the async device work.
+    context.thread_count = 1;
+    context.thread_type = 0;
+  }
 
   std::string failure(std::string_view operation, int ffmpegResult = 0) const {
     return describeHardwareVideoFailure(backend_, device_.name, operation, ffmpegResult);
