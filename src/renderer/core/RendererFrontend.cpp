@@ -135,6 +135,7 @@
 #include "Container/utility/AsyncModelPreparation.h"
 #include "Container/utility/BcfViewpoint.h"
 #include "Container/utility/Camera.h"
+#include "Container/utility/CaptureOutputBundle.h"
 #include "Container/utility/DebugMessengerExt.h"
 #include "Container/utility/FrameSyncManager.h"
 #include "Container/utility/VkResultToString.h"
@@ -10279,14 +10280,14 @@ void RendererFrontend::writePendingScreenshot(uint32_t frameSlot, const FrameRec
                    readback.readbackBuffer.allocation);
   }
 
-  if (!screenshot_.outputPath.parent_path().empty()) {
-    std::filesystem::create_directories(screenshot_.outputPath.parent_path());
-  }
   const std::string outputPath =
       container::util::pathToUtf8(screenshot_.outputPath);
   screenshot_.pending = false;
+  container::util::CaptureOutputBundle output(screenshot_.outputPath, "image capture");
   auto metadataPath = screenshot_.outputPath;
   metadataPath += ".capture.json";
+  auto stagedMetadataPath = output.stagedImage();
+  stagedMetadataPath += ".capture.json";
   nlohmann::json metadata{{"schemaVersion", 1},
                           {"width", readback.extent.width}, {"height", readback.extent.height},
                           {"colorSpace", screenshot_.sceneLinear ? "linear-sRGB" : "sRGB"},
@@ -10356,8 +10357,8 @@ void RendererFrontend::writePendingScreenshot(uint32_t frameSlot, const FrameRec
         FreeEXRErrorMessage(error);
       throw std::runtime_error("failed to encode scene-linear EXR: " + reason);
     }
-    container::util::writeFileAtomically(screenshot_.outputPath,
-        {reinterpret_cast<const char*>(bytes.get()), static_cast<size_t>(size)}, publication);
+    container::util::writeFileAtomically(output.stagedImage(),
+        {reinterpret_cast<const char*>(bytes.get()), static_cast<size_t>(size)});
     metadata["source"] = shadowMatte ? "path-trace-shadow-matte" :
         (referenceCapture ? "path-trace-mean" : "raster-scene-composite");
     if (shadowMatte) metadata["colorSpace"] = "linear-mask";
@@ -10373,7 +10374,7 @@ void RendererFrontend::writePendingScreenshot(uint32_t frameSlot, const FrameRec
                                 static_cast<int>(readback.extent.width * 4))) {
       throw std::runtime_error("failed to encode screenshot PNG: " + outputPath);
     }
-    container::util::writeFileAtomically(screenshot_.outputPath, png, publication);
+    container::util::writeFileAtomically(output.stagedImage(), png);
     const auto exposure = sanitizeExposureSettings(params.postProcess.exposureSettings);
     const bool automatic = exposure.mode == container::gpu::kExposureModeAuto;
     metadata["source"] = screenshot_.viewportOnly ? "viewport" : "window";
@@ -10386,7 +10387,9 @@ void RendererFrontend::writePendingScreenshot(uint32_t frameSlot, const FrameRec
       metadata["toneMappingApplied"] = false;
     }
   }
-  container::util::writeFileAtomically(metadataPath, metadata.dump(2) + '\n', publication);
+  container::util::writeFileAtomically(stagedMetadataPath, metadata.dump(2) + '\n');
+  const std::array companionFiles{std::pair{stagedMetadataPath, metadataPath}};
+  output.publish(companionFiles, publication);
 }
 
 void RendererFrontend::ensureDepthVisibilityReadbackBuffer(uint32_t frameSlot) {

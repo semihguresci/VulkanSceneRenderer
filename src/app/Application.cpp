@@ -7,7 +7,7 @@
 
 #include "Container/common/CommonGLFW.h"
 #include "Container/utility/AllocationManager.h"
-#include "Container/utility/AtomicFile.h"
+#include "Container/utility/CaptureOutputBundle.h"
 #include "Container/utility/GuiManager.h"
 #include "Container/utility/InputManager.h"
 #include "Container/utility/Logger.h"
@@ -27,7 +27,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <stdexcept>
 #include <thread>
@@ -38,8 +37,6 @@
 #define GLFW_EXPOSE_NATIVE_WIN32
 #include <GLFW/glfw3native.h>
 #include <dwmapi.h>
-#else
-#include <sys/file.h>
 #endif
 
 namespace container::app {
@@ -66,180 +63,6 @@ fs::path captureMetadataPath(fs::path image) {
   image += ".capture.json";
   return image;
 }
-
-[[noreturn]] void capturePublicationError(const fs::path& path,
-                                             std::string_view reason, bool sceneData) {
-  const std::string_view label = sceneData ? "Cannot publish scene data capture at "
-                                          : "Cannot publish reference checkpoint at ";
-  throw std::runtime_error(std::string(label) +
-      container::util::pathToUtf8(path) + ": " + std::string(reason));
-}
-
-class CapturePublicationLock {
-public:
-  CapturePublicationLock(const fs::path& image, bool sceneData) {
-#ifdef _WIN32
-    auto name = fs::path(".");
-    name += image.filename();
-    name += ".container-lock";
-    const auto lockPath = image.parent_path() / name;
-    handle_ = CreateFileW(lockPath.c_str(), GENERIC_READ | DELETE, 0, nullptr,
-                          CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
-                          nullptr);
-    if (handle_ == INVALID_HANDLE_VALUE)
-      capturePublicationError(lockPath,
-          std::system_category().message(static_cast<int>(GetLastError())), sceneData);
-#else
-    const auto parent = image.parent_path().empty() ? fs::path(".") : image.parent_path();
-    // Lock the directory inode so there is no lock file to retire.
-    fd_ = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd_ < 0)
-      capturePublicationError(parent, std::system_category().message(errno), sceneData);
-    int result;
-    do {
-      result = ::flock(fd_, LOCK_EX);
-    } while (result < 0 && errno == EINTR);
-    if (result < 0) {
-      const int error = errno;
-      ::close(fd_);
-      capturePublicationError(parent, std::system_category().message(error), sceneData);
-    }
-#endif
-  }
-
-  CapturePublicationLock(const CapturePublicationLock&) = delete;
-  CapturePublicationLock& operator=(const CapturePublicationLock&) = delete;
-
-  ~CapturePublicationLock() {
-#ifdef _WIN32
-    CloseHandle(handle_);
-#else
-    ::close(fd_);
-#endif
-  }
-
-private:
-#ifdef _WIN32
-  HANDLE handle_ = INVALID_HANDLE_VALUE;
-#else
-  int fd_ = -1;
-#endif
-};
-
-class CaptureOutputBundle {
-public:
-  CaptureOutputBundle(const fs::path& image, bool sceneData)
-      : image_(image), sceneData_(sceneData) {
-    std::error_code error;
-    const auto parent = image.parent_path();
-    if (!parent.empty()) {
-      fs::create_directories(parent, error);
-      if (error)
-        capturePublicationError(parent, error.message(), sceneData_);
-    }
-    static std::atomic<uint64_t> serial{0};
-    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    for (int attempt = 0; attempt < 64; ++attempt) {
-      staging_ = parent / (".container-checkpoint-" + std::to_string(stamp) + "-" +
-                           std::to_string(serial.fetch_add(1)));
-      stagedImage_ = staging_ / "checkpoint.exr";
-      if (fs::create_directory(staging_, error))
-        return;
-      if (error && error != std::errc::file_exists)
-        capturePublicationError(staging_, error.message(), sceneData_);
-    }
-    capturePublicationError(image, "cannot reserve a staging directory", sceneData_);
-  }
-
-  CaptureOutputBundle(const CaptureOutputBundle&) = delete;
-  CaptureOutputBundle& operator=(const CaptureOutputBundle&) = delete;
-
-  ~CaptureOutputBundle() {
-    if (!keepRecoveryFiles_) {
-      std::error_code ignored;
-      fs::remove_all(staging_, ignored);
-    }
-  }
-
-  const fs::path& stagedImage() const { return stagedImage_; }
-
-  void publish() {
-    const CapturePublicationLock lock(image_, sceneData_);
-    struct File {
-      fs::path source;
-      fs::path destination;
-      fs::path backup;
-      bool existed = false;
-    };
-    // A failed EXR replacement leaves the original image in place. Publish it
-    // only after its companion files are installed, retaining their old versions until then.
-    std::vector<File> files{
-        File{captureMetadataPath(stagedImage_), captureMetadataPath(image_),
-             staging_ / "previous.capture.json"},
-        File{captureTelemetryPath(stagedImage_), captureTelemetryPath(image_),
-             staging_ / "previous.telemetry.json"}};
-    if (sceneData_) {
-      files.push_back({renderer::sceneDataLookupPath(stagedImage_), renderer::sceneDataLookupPath(image_),
-                       staging_ / "previous.data.json"});
-      files.push_back({renderer::sceneDataExrPath(stagedImage_), renderer::sceneDataExrPath(image_),
-                       staging_ / "previous.data.exr"});
-    }
-    files.push_back({stagedImage_, image_, {}});
-    for (auto& file : files) {
-      std::error_code error;
-      const auto status = fs::symlink_status(file.destination, error);
-      if (error && error != std::errc::no_such_file_or_directory)
-        capturePublicationError(file.destination, error.message(), sceneData_);
-      file.existed = fs::exists(status);
-      if (file.existed && !fs::is_regular_file(status) && !fs::is_symlink(status))
-        capturePublicationError(file.destination, "destination is not a regular file", sceneData_);
-    }
-    for (const auto& file : files) {
-      if (file.existed && !file.backup.empty()) {
-        std::error_code error;
-        fs::copy(file.destination, file.backup, fs::copy_options::copy_symlinks, error);
-        if (error)
-          capturePublicationError(file.destination, error.message(), sceneData_);
-      }
-    }
-
-    size_t published = 0;
-    try {
-      for (; published < files.size(); ++published) {
-        const auto& file = files[published];
-        container::util::replaceFileAtomically(file.source, file.destination);
-      }
-    } catch (const std::exception& error) {
-      const auto& failed = files[published].destination;
-      while (published > 0) {
-        const auto& file = files[--published];
-        if (file.existed) {
-          try {
-            container::util::replaceFileAtomically(file.backup, file.destination);
-          } catch (const std::exception&) {
-            keepRecoveryFiles_ = true;
-          }
-        } else {
-          std::error_code removalError;
-          fs::remove(file.destination, removalError);
-          keepRecoveryFiles_ |= bool(removalError);
-        }
-      }
-      if (keepRecoveryFiles_)
-        capturePublicationError(failed, std::string(error.what()) +
-            ". Rollback failed. Recovery files remain in " +
-            container::util::pathToUtf8(staging_), sceneData_);
-      capturePublicationError(failed, error.what(), sceneData_);
-    }
-  }
-
-private:
-  fs::path image_;
-  fs::path staging_;
-  fs::path stagedImage_;
-  bool sceneData_ = false;
-  bool keepRecoveryFiles_ = false;
-};
 
 }  // namespace
 
@@ -503,7 +326,7 @@ void Application::screenshotCaptureLoop() {
       continue;
     std::filesystem::path capturePath;
     std::optional<uint32_t> sampleTarget;
-    std::optional<CaptureOutputBundle> captureOutput;
+    std::optional<util::CaptureOutputBundle> captureOutput;
     if (checkpoint != sampleSeries.end()) {
       seriesSamples += std::min(config_.pathSamplesPerFrame, *checkpoint - seriesSamples);
       if (seriesSamples == *checkpoint) {
@@ -530,7 +353,7 @@ void Application::screenshotCaptureLoop() {
         capturePath.replace_filename(filename);
       }
       if (captureThisFrame && (sampleTarget || config_.screenshotSceneData))
-        captureOutput.emplace(capturePath, config_.screenshotSceneData);
+        captureOutput.emplace(capturePath, config_.screenshotSceneData ? "scene data capture" : "reference checkpoint");
       if (captureThisFrame)
         renderer_->requestScreenshot(
             captureOutput ? captureOutput->stagedImage() : capturePath,
@@ -545,9 +368,16 @@ void Application::screenshotCaptureLoop() {
     if (viewportPointer)
       renderer_->applyCaptureViewportPointer(*viewportPointer);
     if (captureOutput) {
-      renderer_->writeCaptureTelemetry(
-          captureTelemetryPath(captureOutput->stagedImage()), depthProbe, sampleTarget);
-      captureOutput->publish();
+      const auto& stagedImage = captureOutput->stagedImage();
+      renderer_->writeCaptureTelemetry(captureTelemetryPath(stagedImage), depthProbe, sampleTarget);
+      std::vector<std::pair<fs::path, fs::path>> companions{
+          {captureMetadataPath(stagedImage), captureMetadataPath(capturePath)},
+          {captureTelemetryPath(stagedImage), captureTelemetryPath(capturePath)}};
+      if (config_.screenshotSceneData) {
+        companions.emplace_back(renderer::sceneDataLookupPath(stagedImage), renderer::sceneDataLookupPath(capturePath));
+        companions.emplace_back(renderer::sceneDataExrPath(stagedImage), renderer::sceneDataExrPath(capturePath));
+      }
+      captureOutput->publish(companions);
     } else if (!capturePath.empty()) {
       renderer_->writeCaptureTelemetry(captureTelemetryPath(capturePath), depthProbe);
     }
