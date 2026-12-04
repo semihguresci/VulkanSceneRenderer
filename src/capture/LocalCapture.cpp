@@ -203,6 +203,35 @@ Json packageBuildMismatches(const Json& package, const Json& build) {
   return mismatches;
 }
 
+bool checkPackageExecutable(Json& component, const Json& package, const char* canonicalName,
+                            const std::string& actualHash) {
+  auto& evidence = component["executableInventory"];
+  evidence = {{"status", "not-listed"}, {"expectedSha256", nullptr}, {"actualSha256", actualHash}};
+  const auto hashes = package.find("runtime_sha256");
+  if (hashes == package.end() || !hashes->is_object()) return true;
+  const auto expected = hashes->find(canonicalName);
+  if (expected == hashes->end()) return true;
+
+  const auto hash = expected->is_string() ? std::string_view(expected->get_ref<const std::string&>()) : std::string_view{};
+  const bool valid = hash.size() == 64 && std::ranges::all_of(hash, [](unsigned char digit) {
+    return std::isxdigit(digit) != 0;
+  });
+  if (valid) evidence["expectedSha256"] = *expected;
+  if (valid && std::ranges::equal(hash, actualHash, [](unsigned char expectedDigit, char actualDigit) {
+        return std::tolower(expectedDigit) == actualDigit;
+      })) {
+    evidence["status"] = "matched";
+    return true;
+  }
+
+  evidence["status"] = "mismatched";
+  component["error"] = {{"stage", "package-executable"},
+      {"message", std::string(canonicalName) + (valid ? " differs from the SHA-256 in build-info.json."
+                                                     : " has an invalid SHA-256 entry in build-info.json.")},
+      {"action", "Reinstall or extract the complete matching dataset package into a fresh folder."}};
+  return false;
+}
+
 std::string shaderPathKey(std::string path) {
 #ifdef _WIN32
   std::ranges::transform(path, path.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
@@ -292,12 +321,15 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
                   {"status", "not-requested"}}}, {"output", {{"status", "not-requested"}}}};
 
   auto& captureApp = report["captureApp"];
+  bool captureExecutableMatches = true;
   try {
     const auto executable = runningExecutable();
     const auto hash = util::FingerprintFileContent(executable);
     captureApp["build"] = {{"sha256", hash.digest}, {"byteSize", hash.byteSize}};
-    if (const auto package = packageBuild(packageBuildDocument(executable)); !package.is_null())
+    const auto packageDocument = packageBuildDocument(executable);
+    if (const auto package = packageBuild(packageDocument); !package.is_null())
       captureApp["package"] = package;
+    captureExecutableMatches = checkPackageExecutable(captureApp, packageDocument, "ContainerCapture.exe", hash.digest);
   } catch (const std::exception& error) {
     captureApp["buildError"] = safeDiagnostic(error.what());
   }
@@ -346,29 +378,34 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
     const bool missingShaders = !inventory.at("missing").empty();
     const bool changedShaders = !inventory.at("changed").empty();
     renderer["shaderInventory"] = inventory;
-    const StagingDirectory staging(fs::canonical(fs::temp_directory_path()));
-    const auto probe = probeDatasetRuntime(executable, staging.path());
-    renderer["build"] = probe.at("build");
-    report["device"] = probe.at("device");
-    report["backends"] = probe.at("backends");
-    if (!probe.at("ok").get<bool>()) {
-      const auto& error = probe.at("error");
-      const auto stage = error.value("stage", "");
-      if (stage == "vulkan-loader") renderer["status"] = "unsupported-loader";
-      else if (stage == "vulkan-device") renderer["status"] = "unsupported-device";
-      renderer["error"] = error;
-    } else if (missingShaders || changedShaders) {
-      renderer.update({{"status", missingShaders ? "missing-shaders" : "invalid-shaders"},
-          {"error", {{"stage", "compiled-shaders"},
-                     {"message", "Compiled capture shaders are missing or differ from the package inventory. See shaderInventory."},
-                     {"action", "Restore the spv_shaders directory from the matching dataset package."}}}});
-    } else if (auto fields = packageBuildMismatches(package, probe.at("build")); !fields.empty()) {
-      renderer.update({{"status", "mismatched-build"},
-          {"error", {{"stage", "package-build"}, {"mismatchedFields", std::move(fields)},
-                     {"message", "The embedded renderer build metadata differs from build-info.json."},
-                     {"action", "Reinstall or extract the complete matching dataset package into a fresh folder."}}}});
+    const auto& rendererHash = identity.at("executable").at("sha256").get_ref<const std::string&>();
+    if (!checkPackageExecutable(renderer, packageDocument, "VulkanSceneRenderer.exe", rendererHash)) {
+      renderer["status"] = "mismatched-executable";
     } else {
-      renderer["status"] = "ready";
+      const StagingDirectory staging(fs::canonical(fs::temp_directory_path()));
+      const auto probe = probeDatasetRuntime(executable, staging.path());
+      renderer["build"] = probe.at("build");
+      report["device"] = probe.at("device");
+      report["backends"] = probe.at("backends");
+      if (!probe.at("ok").get<bool>()) {
+        const auto& error = probe.at("error");
+        const auto stage = error.value("stage", "");
+        if (stage == "vulkan-loader") renderer["status"] = "unsupported-loader";
+        else if (stage == "vulkan-device") renderer["status"] = "unsupported-device";
+        renderer["error"] = error;
+      } else if (missingShaders || changedShaders) {
+        renderer.update({{"status", missingShaders ? "missing-shaders" : "invalid-shaders"},
+            {"error", {{"stage", "compiled-shaders"},
+                       {"message", "Compiled capture shaders are missing or differ from the package inventory. See shaderInventory."},
+                       {"action", "Restore the spv_shaders directory from the matching dataset package."}}}});
+      } else if (auto fields = packageBuildMismatches(package, probe.at("build")); !fields.empty()) {
+        renderer.update({{"status", "mismatched-build"},
+            {"error", {{"stage", "package-build"}, {"mismatchedFields", std::move(fields)},
+                       {"message", "The embedded renderer build metadata differs from build-info.json."},
+                       {"action", "Reinstall or extract the complete matching dataset package into a fresh folder."}}}});
+      } else {
+        renderer["status"] = "ready";
+      }
     }
   } catch (const RendererStartupError& error) {
     renderer["status"] = "startup-failed";
@@ -379,7 +416,7 @@ int detail::diagnoseCapture(const fs::path& reportPath, const fs::path& recipePa
                          {"action", "Use the matching VulkanSceneRenderer from the complete dataset capture package."}};
   }
 
-  const bool ok = renderer["status"] == "ready" && report["recipe"]["status"] != "invalid" &&
+  const bool ok = captureExecutableMatches && renderer["status"] == "ready" && report["recipe"]["status"] != "invalid" &&
                   report["output"]["status"] != "unwritable";
   report["ok"] = ok;
   try {

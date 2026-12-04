@@ -131,7 +131,10 @@ loader supplied with the package or update the installed Vulkan runtime.
 affected files in `shaderInventory`. Restore `spv_shaders` from the matching
 package. `mismatched-build` identifies a difference between the package's
 recorded source revision or configuration and the renderer's embedded build.
-Reinstall or extract the complete matching package. The output status
+`mismatched-executable` identifies renderer bytes that differ from the
+package inventory. Check `captureApp.executableInventory` for the capture CLI
+checksum. Reinstall or extract the complete matching package if either
+executable fails its inventory check. The output status
 `unwritable` identifies a problem with the
 requested dataset path or its parent.
 `--renderer` selects an explicit renderer executable from the matching
