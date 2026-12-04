@@ -1,4 +1,4 @@
-"""CPU-only checks of independent Vulkan Video adapter qualification."""
+"""CPU-only checks of independent Vulkan Video adapter and export qualification."""
 
 import unittest
 
@@ -8,6 +8,7 @@ from video_hardware_runtime_regression import (
     VULKAN_H264_DECODE_EXTENSIONS,
     VULKAN_H264_ENCODE_EXTENSIONS,
     ZERO_VULKAN_UUID,
+    compare_independent_api_exports,
     physical_vulkan_device,
     verify_vulkan_decode_device,
     verify_vulkan_decode_only,
@@ -49,6 +50,41 @@ def evidence(*, decode_uuid=UUID, frame_uuid=UUID, encode_uuid=UUID, reason=MISS
     return {"tracks": [{"decodeHardware": {"backend": "vulkan", "device": NAME, "vulkanDeviceUuid": decode_uuid},
                         "encodeHardware": encoder, "frames": [
                             {"hardware": {"backend": "vulkan", "device": NAME, "vulkanDeviceUuid": frame_uuid}}]}]}
+
+
+def independent_exports(label, *deltas):
+    return {"independentOutputs": [
+        {"path": f"{label}-{track}.mp4", "visibleIds": [track, track + 2],
+         "presentationTimestamps": ["0", "1/30"],
+         "rgbPatches": [[(32, 64, 96), (128, 160, 192)], [(48, 80, 112), (64, 96, 128 + delta)]]}
+        for track, delta in enumerate(deltas, 1)
+    ]}
+
+
+class IndependentExportComparisonTests(unittest.TestCase):
+    def test_matching_order_and_timestamps_report_maximum_rgb_delta_per_track(self):
+        software = independent_exports("software", 0, 0)
+        candidate = independent_exports("candidate", 6, -28)
+        self.assertEqual(compare_independent_api_exports(software, candidate), [6, 28])
+
+    def test_rejects_reordered_frame_ids_or_presentation_timestamps(self):
+        software = independent_exports("software", 0, 0)
+        for field in ("visibleIds", "presentationTimestamps"):
+            candidate = independent_exports("candidate", 0, 0)
+            candidate["independentOutputs"][1][field].reverse()
+            with self.subTest(field=field), self.assertRaisesRegex(
+                AssertionError, r"frame order or presentation times differ for candidate-2\.mp4"
+            ):
+                compare_independent_api_exports(software, candidate)
+
+    def test_rejects_opposite_color_drifts_over_the_pairwise_limit(self):
+        palette = independent_exports("palette", 0)
+        software = independent_exports("software", -15)
+        candidate = independent_exports("candidate", 14)
+        self.assertEqual(compare_independent_api_exports(palette, software), [15])
+        self.assertEqual(compare_independent_api_exports(palette, candidate), [14])
+        with self.assertRaisesRegex(AssertionError, r"candidate-1\.mp4 differs from software-1\.mp4 by 29 RGB levels"):
+            compare_independent_api_exports(software, candidate)
 
 
 class VulkanVideoQualificationTests(unittest.TestCase):

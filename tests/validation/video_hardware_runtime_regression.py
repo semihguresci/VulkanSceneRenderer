@@ -31,6 +31,8 @@ from video_pts_fixtures import HEIGHT, PALETTE, WIDTH
 RATE = (15, 24, 20, 30)
 SCALE = 4
 BASE = {"numerator": 1, "denominator": 60_000}
+MAX_CHART_RGB_DELTA = 24
+MAX_EXPORTED_BACKEND_DELTA = 28
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HARDWARE_KEYS = ("CONTAINER_VIDEO_DECODE", "CONTAINER_VIDEO_ENCODE",
                  "CONTAINER_VIDEO_DECODE_DEVICE", "CONTAINER_VIDEO_ENCODE_DEVICE")
@@ -68,7 +70,7 @@ def read_frames(ffprobe, path):
     return stream, report["frames"], tuple(int(row["pts"]) * base for row in report["frames"])
 
 
-def visible_frames(ffmpeg, path, count, tolerance=24):
+def visible_frames(ffmpeg, path, count, tolerance=MAX_CHART_RGB_DELTA):
     pixels = command([ffmpeg, "-nostdin", "-v", "error", "-hwaccel", "none", "-i", path, "-map", "0:v:0",
                       "-vf", f"scale={WIDTH}:{HEIGHT}:flags=neighbor", "-fps_mode", "passthrough", "-threads", "1",
                       "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
@@ -524,11 +526,38 @@ def compare_exports(software, hardware):
         require(base["visibleIds"] == accelerated["visibleIds"] and base["pts"] == accelerated["pts"],
                 "Hardware and software exported differing ordered camera frames or presentation times")
         delta = max_rgb_delta(base["colors"], accelerated["colors"])
-        require(delta <= 28, f"Hardware encode color deviated from software by {delta} levels")
+        require(delta <= MAX_EXPORTED_BACKEND_DELTA, f"Hardware encode color deviated from software by {delta} levels")
         checks.append({"movie": accelerated["movie"], "maximumRgbPatchDelta": delta})
     require(all(row["timeNs"] == software["tracks"][name]["timeNs"] for name, row in hardware["tracks"].items()),
             "Native software and hardware playback used different selected presentation timestamps")
     return checks
+
+
+def verify_api_export(args, movie, track, ids):
+    stream, _, timestamps = read_frames(args.ffprobe, movie)
+    visible_ids, patches = visible_frames(args.ffmpeg, movie, track.count)
+    require(stream["codec_name"] == "h264" and timestamps == track.timestamps and visible_ids == ids,
+            f"Independent H.264 decoding disagreed with the benchmark output {movie}")
+    palette = [rgb for _, _, rgb in PALETTE]
+    delta = max_rgb_delta(patches, [palette] * track.count)
+    return {"path": str(movie), "codec": stream["codec_name"], "timeBase": stream["time_base"],
+            "visibleIds": visible_ids, "presentationTimestamps": [str(pts) for pts in timestamps],
+            "rgbPatches": patches, "rgbPatchSha256": hashlib.sha256(bytes(
+                channel for frame in patches for rgb in frame for channel in rgb)).hexdigest(),
+            "maximumRgbPatchDelta": delta}
+
+
+def compare_independent_api_exports(reference, candidate):
+    deltas = []
+    for base, output in zip(reference["independentOutputs"], candidate["independentOutputs"], strict=True):
+        require(base["visibleIds"] == output["visibleIds"] and
+                base["presentationTimestamps"] == output["presentationTimestamps"],
+                f"Independent export frame order or presentation times differ for {output['path']}")
+        delta = max_rgb_delta(base["rgbPatches"], output["rgbPatches"])
+        require(delta <= MAX_EXPORTED_BACKEND_DELTA,
+                f"Independently decoded export {output['path']} differs from {base['path']} by {delta} RGB levels")
+        deltas.append(delta)
+    return deltas
 
 
 def run_api_probe(args, work, label, tracks, *, decode, encode, expected_decode, expected_encode,
@@ -584,23 +613,10 @@ def run_api_probe(args, work, label, tracks, *, decode, encode, expected_decode,
             hardware_details(row["hardware"], expected_decode, track.name, fallback=expected_decode != decode)
             require(max_rgb_delta([row["rgb"]], [[rgb for _, _, rgb in PALETTE]]) <= 24,
                     f"The native media API returned incorrect RGB for {track.name}")
-        movie = folder / f"probe-{index}.mp4"
-        stream, _, independent_pts = read_frames(args.ffprobe, movie)
-        own_ids, own_colors = visible_frames(args.ffmpeg, movie, track.count)
-        require(stream["codec_name"] == "h264" and independent_pts == track.timestamps and own_ids == ids,
-                f"Independent H.264 decoding disagreed with the benchmark output {movie.name}")
-        if shared_device is not None:
-            independent_outputs.append({"path": str(movie), "codec": stream["codec_name"],
-                                        "timeBase": stream["time_base"], "visibleIds": own_ids,
-                                        "presentationTimestamps": [str(pts) for pts in independent_pts],
-                                        "rgbPatchSha256": hashlib.sha256(bytes(
-                                            channel for patches in own_colors for rgb in patches for channel in rgb)).hexdigest(),
-                                        "maximumRgbPatchDelta": max_rgb_delta(own_colors, [[rgb for _, _, rgb in PALETTE]] * len(own_ids))})
+        independent_outputs.append(verify_api_export(args, folder / f"probe-{index}.mp4", track, ids))
     timing["framesPerSecond"] = frames_written / data["seconds"]
-    report = {"tracks": data["tracks"], "metrics": timing, "rawReport": str(output)}
-    if independent_outputs:
-        report["independentOutputs"] = independent_outputs
-    return report
+    return {"tracks": data["tracks"], "metrics": timing, "rawReport": str(output),
+            "independentOutputs": independent_outputs}
 
 
 def run_no_video_device(args, work, tracks):
@@ -821,11 +837,16 @@ def verify_vulkan_decode_only(report, ordinal, device, reasons, *, masked_refere
 
 def run_physical_decode_only(args, work, tracks, device, inventory, reasons):
     ordinal = args.physical_decode_only
+    software = run_api_probe(args, work, "physical-decode-only-software-reference", tracks,
+                             decode="software", encode="software", expected_decode="software", expected_encode="software",
+                             no_video_icd=args.physical_decode_only_icd, shared_device=ordinal)
     report = run_api_probe(args, work, "physical-vulkan-decode-only", tracks, decode="vulkan", encode="vulkan",
                            expected_decode="vulkan", expected_encode="software",
                            no_video_icd=args.physical_decode_only_icd, shared_device=ordinal)
     verify_vulkan_decode_only(report, ordinal, device, reasons)
-    report.update({"deviceOrdinal": ordinal, "device": device, "deviceInventory": inventory,
+    report.update({"softwareReference": software, "maximumRgbPatchDeltas": compare_api(software, report),
+                   "maximumExportRgbPatchDeltas": compare_independent_api_exports(software, report),
+                   "deviceOrdinal": ordinal, "device": device, "deviceInventory": inventory,
                    "icd": str(args.physical_decode_only_icd) if args.physical_decode_only_icd else None})
     return report
 
@@ -871,8 +892,12 @@ def run_simulated_decode_only(args, work, tracks):
                                  expected_decode="vulkan", expected_encode=expected_encode, shared_device=ordinal,
                                  profiles_settings=settings) for track in tracks]
         return {"tracks": [result["tracks"][0] for result in reports],
-                "individualRuns": [{key: value for key, value in result.items() if key != "tracks"} for result in reports]}
+                "independentOutputs": [result["independentOutputs"][0] for result in reports],
+                "individualRuns": [{key: value for key, value in result.items() if key not in ("tracks", "independentOutputs")}
+                                   for result in reports]}
 
+    software = run_api_probe(args, work, "simulated-decode-only-software-reference", tracks,
+                             decode="software", encode="software", expected_decode="software", expected_encode="software")
     baseline = individual_tracks("unmasked-vulkan-hardware", "vulkan")
     verify_vulkan_decode_device(baseline, ordinal, unmasked)
     verify_vulkan_encode_device(baseline, ordinal, unmasked)
@@ -880,8 +905,10 @@ def run_simulated_decode_only(args, work, tracks):
     verify_vulkan_decode_only(fallback, ordinal, masked, masked_reasons, masked_reference_uuid=unmasked["deviceUUID"])
     return {"deviceOrdinal": ordinal, "unmaskedDevice": unmasked, "maskedDevice": masked,
             "unmaskedDeviceInventory": unmasked_inventory, "maskedDeviceInventory": masked_inventory,
-            "profilesSettings": str(settings), "unmasked": baseline, "masked": fallback,
-            "maximumRgbPatchDeltas": compare_api(baseline, fallback)}
+            "profilesSettings": str(settings), "softwareReference": software, "unmasked": baseline, "masked": fallback,
+            "maximumRgbPatchDeltas": compare_api(baseline, fallback),
+            "unmaskedExportRgbPatchDeltas": compare_independent_api_exports(software, baseline),
+            "maskedExportRgbPatchDeltas": compare_independent_api_exports(software, fallback)}
 
 
 def verify_ffv1_fallback(args, work, backend, track):
@@ -1273,7 +1300,10 @@ def main():
         report["mediaApi"] = {"software": sw, backend: accelerated, "decodeOnly": decode_only, "unsupportedDecode": handling,
                               "unavailableEncodeDevice": unavailable_encode,
                               "maximumRgbPatchDeltas": compare_api(sw, accelerated),
-                              "unavailableEncodeRgbPatchDeltas": compare_api(sw, unavailable_encode)}
+                              "unavailableEncodeRgbPatchDeltas": compare_api(sw, unavailable_encode),
+                              "maximumExportRgbPatchDeltas": compare_independent_api_exports(sw, accelerated),
+                              "decodeOnlyExportRgbPatchDeltas": compare_independent_api_exports(sw, decode_only),
+                              "unavailableEncodeExportRgbPatchDeltas": compare_independent_api_exports(sw, unavailable_encode)}
         report["ffv1SoftwareFallback"] = verify_ffv1_fallback(args, work, backend, tracks[2])
         report["croppedDecode"] = verify_crop(args, work, cropped, backend)
         if args.no_video_icd:
