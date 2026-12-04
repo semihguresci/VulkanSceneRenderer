@@ -533,7 +533,31 @@ void CameraController::setOrthographic(uint32_t nodeIndex, bool enabled) {
 }
 
 void CameraController::toggleProjectionMode(uint32_t nodeIndex) {
-  setOrthographic(nodeIndex, !isOrthographic());
+  const auto current = captureViewpointProjection();
+  if (!current) return;
+
+  const ViewPivot pivot = resolveViewPivot(nodeIndex);
+  const double depth = glm::dot(glm::dvec3(pivot.center) - glm::dvec3(camera_->position()),
+                                glm::dvec3(camera_->frontVector()));
+  container::ui::ViewpointProjectionState next{
+      .orthographic = !current->orthographic,
+      .verticalFieldOfViewDegrees = 0.0f,
+      .orthographicViewHeight = 0.0f,
+      .aspectRatio = current->aspectRatio};
+  if (pivot.valid && std::isfinite(depth) && depth > 0.0) {
+    // Match the visible height on the plane through the pivot, even when it is off-axis.
+    if (next.orthographic) {
+      const double halfFov = glm::radians(static_cast<double>(current->verticalFieldOfViewDegrees)) * 0.5;
+      const double height = 2.0 * depth * std::tan(halfFov);
+      if (height > 0.0 && height < std::numeric_limits<float>::max())
+        next.orthographicViewHeight = static_cast<float>(height);
+    } else {
+      next.verticalFieldOfViewDegrees = static_cast<float>(
+          glm::degrees(2.0 * std::atan2(current->orthographicViewHeight * 0.5, depth)));
+    }
+    if (restoreViewpointProjection(nodeIndex, next)) return;
+  }
+  setOrthographic(nodeIndex, next.orthographic);
 }
 
 std::optional<container::ui::ViewpointProjectionState>
