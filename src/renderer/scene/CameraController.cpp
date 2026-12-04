@@ -108,6 +108,29 @@ CameraAngles cameraAnglesFromForward(glm::vec3 forward) {
           glm::degrees(std::asin(std::clamp(forward.y, -1.0f, 1.0f)))};
 }
 
+glm::vec3 presetForward(container::ui::CameraViewPreset preset) {
+  using container::ui::CameraViewPreset;
+  switch (preset) {
+  case CameraViewPreset::Back:
+    return {0.0f, 0.0f, 1.0f};
+  case CameraViewPreset::Right:
+    return {-1.0f, 0.0f, 0.0f};
+  case CameraViewPreset::Left:
+    return {1.0f, 0.0f, 0.0f};
+  case CameraViewPreset::Top:
+    return {0.0f, -1.0f, 0.0f};
+  case CameraViewPreset::Bottom:
+    return {0.0f, 1.0f, 0.0f};
+  case CameraViewPreset::Front:
+    return {0.0f, 0.0f, -1.0f};
+  }
+  return {0.0f, 0.0f, -1.0f};
+}
+
+bool finiteVec3(const glm::vec3 &value) {
+  return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
+}
+
 float smoothStep(float t) {
   t = std::clamp(t, 0.0f, 1.0f);
   return t * t * (3.0f - 2.0f * t);
@@ -588,70 +611,92 @@ void CameraController::setViewPreset(uint32_t nodeIndex,
     return;
   }
 
-  glm::vec3 forward{0.0f, 0.0f, -1.0f};
-  switch (preset) {
-  case container::ui::CameraViewPreset::Front:
-    forward = {0.0f, 0.0f, -1.0f};
-    break;
-  case container::ui::CameraViewPreset::Back:
-    forward = {0.0f, 0.0f, 1.0f};
-    break;
-  case container::ui::CameraViewPreset::Right:
-    forward = {-1.0f, 0.0f, 0.0f};
-    break;
-  case container::ui::CameraViewPreset::Left:
-    forward = {1.0f, 0.0f, 0.0f};
-    break;
-  case container::ui::CameraViewPreset::Top:
-    forward = {0.0f, -1.0f, 0.0f};
-    break;
-  case container::ui::CameraViewPreset::Bottom:
-    forward = {0.0f, 1.0f, 0.0f};
-    break;
-  }
-
   float distance = glm::length(camera_->position() - pivot.center);
   if (!std::isfinite(distance) || distance <= kDefaultNearPlane * 4.0f) {
     distance = std::max(kDefaultNearPlane * 4.0f,
                         pivot.radius * 2.5f + kDefaultNearPlane);
   }
 
-  const glm::vec3 targetForward = glm::normalize(forward);
-  const CameraAngles angles = cameraAnglesFromForward(targetForward);
+  const glm::vec3 forward = presetForward(preset);
+  animateView(pivot.center - forward * distance, forward);
+  syncOrthographicViewHeight(pivot);
+  inputManager_.setMoveSpeed(std::max(kDefaultMoveSpeed, pivot.radius * 0.5f));
+}
+
+void CameraController::animateView(const glm::vec3 &targetPosition,
+                                   const glm::vec3 &forward) {
+  const CameraAngles angles = cameraAnglesFromForward(forward);
   viewAnimation_.active = true;
   viewAnimation_.startPosition = camera_->position();
-  viewAnimation_.targetPosition = pivot.center - targetForward * distance;
+  viewAnimation_.targetPosition = targetPosition;
   viewAnimation_.startYawDegrees = camera_->yawDegrees();
   viewAnimation_.startPitchDegrees = camera_->pitchDegrees();
   viewAnimation_.targetYawDegrees = angles.yawDegrees;
   viewAnimation_.targetPitchDegrees = angles.pitchDegrees;
   viewAnimation_.elapsedSeconds = 0.0f;
   viewAnimation_.durationSeconds = 0.22f;
-  syncOrthographicViewHeight(pivot);
-  inputManager_.setMoveSpeed(std::max(kDefaultMoveSpeed, pivot.radius * 0.5f));
 }
 
 void CameraController::setBimElevationView(
-    uint32_t nodeIndex, const container::ui::BimElevationViewRequest &request) {
-  container::ui::CameraViewPreset preset = request.preset;
-  switch (preset) {
-  case container::ui::CameraViewPreset::Front:
-  case container::ui::CameraViewPreset::Back:
-  case container::ui::CameraViewPreset::Right:
-  case container::ui::CameraViewPreset::Left:
-    break;
-  case container::ui::CameraViewPreset::Top:
-  case container::ui::CameraViewPreset::Bottom:
-    preset = container::ui::CameraViewPreset::Front;
-    break;
-  }
+    uint32_t nodeIndex, const container::ui::BimElevationViewRequest &request,
+    const SceneViewBounds &bimBounds, VkExtent2D viewportExtent) {
+  if (!camera_) return;
 
-  // BIM elevation drawings use orthographic side cameras, while the existing
-  // preset path keeps orbit pivot, animation, and near/far behavior shared.
+  using container::ui::CameraViewPreset;
+  CameraViewPreset preset = request.preset;
+  if (preset == CameraViewPreset::Top || preset == CameraViewPreset::Bottom) {
+    preset = CameraViewPreset::Front;
+  }
   if (request.forceOrthographic) {
     setOrthographic(nodeIndex, true);
   }
-  setViewPreset(nodeIndex, preset);
+  if (!bimBounds.valid || !finiteVec3(bimBounds.min) || !finiteVec3(bimBounds.max)) {
+    setViewPreset(nodeIndex, preset);
+    return;
+  }
+
+  const glm::dvec3 minimum{glm::min(bimBounds.min, bimBounds.max)};
+  const glm::dvec3 maximum{glm::max(bimBounds.min, bimBounds.max)};
+  const glm::dvec3 center = (minimum + maximum) * 0.5;
+  const glm::dvec3 halfSpan = (maximum - minimum) * 0.5;
+  const glm::vec3 forward = presetForward(preset);
+  const glm::dvec3 right = glm::cross(glm::dvec3(forward), glm::dvec3(0.0, 1.0, 0.0));
+  const double halfWidth = glm::dot(halfSpan, glm::abs(right));
+  const double halfDepth = glm::dot(halfSpan, glm::abs(glm::dvec3(forward)));
+  const double aspect = viewportAspectRatio(viewportExtent);
+  const double viewHeight = std::max(0.25, 2.4 * std::max(halfSpan.y, halfWidth / aspect));
+  const double radius = glm::length(halfSpan);
+  const double clearance = std::max(kDefaultNearPlane * 4.0, radius * 0.25);
+  double distance = halfDepth + clearance;
+  auto *orthographic = dynamic_cast<container::scene::OrthographicCamera *>(camera_.get());
+  const auto *perspective = dynamic_cast<const container::scene::PerspectiveCamera *>(camera_.get());
+  const float currentNear = orthographic ? orthographic->nearPlane() : perspective->nearPlane();
+  const float currentFar = orthographic ? orthographic->farPlane() : perspective->farPlane();
+  // Keep the existing clipping range where it already covers the BIM bounds.
+  const float nearPlane = std::isfinite(currentNear) && currentNear > 0.0f
+                              ? std::min(currentNear, static_cast<float>(clearance * 0.5))
+                              : kDefaultNearPlane;
+  if (perspective) {
+    const double halfFov = glm::radians(static_cast<double>(perspective->fieldOfViewDegrees()) * 0.5);
+    distance += viewHeight / (2.0 * std::tan(halfFov));
+  }
+  const double farPlane = std::max<double>(std::isfinite(currentFar) ? currentFar : kDefaultFarPlane,
+                                           distance + halfDepth + clearance);
+  const glm::dvec3 position = center - glm::dvec3(forward) * distance;
+  constexpr double maxCameraValue = std::numeric_limits<float>::max();
+  if (!std::isfinite(distance) || distance < halfDepth + clearance ||
+      farPlane >= maxCameraValue || viewHeight * std::max(1.0, aspect) >= maxCameraValue ||
+      glm::any(glm::greaterThanEqual(glm::abs(position), glm::dvec3(maxCameraValue)))) {
+    setViewPreset(nodeIndex, preset);
+    return;
+  }
+
+  if (orthographic) {
+    orthographic->setViewHeight(static_cast<float>(viewHeight));
+  }
+  setCameraNearFar(nearPlane, static_cast<float>(farPlane));
+  animateView(glm::vec3(position), forward);
+  inputManager_.setMoveSpeed(std::max(kDefaultMoveSpeed, static_cast<float>(radius * 0.5)));
 }
 
 void CameraController::updateViewAnimation(float deltaTime) {

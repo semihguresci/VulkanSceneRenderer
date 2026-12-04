@@ -12206,8 +12206,18 @@ void RendererFrontend::presentSceneControls() {
   if (auto elevationRequest =
           subs_.guiManager->consumeBimElevationViewRequest()) {
     if (subs_.cameraController) {
+      CameraController::SceneViewBounds bimBounds;
+      if (subs_.bimManager && subs_.bimManager->hasScene()) {
+        const bool hasSelectedBimElement =
+            selectedBimObjectIndex_ != std::numeric_limits<uint32_t>::max() &&
+            subs_.bimManager->elementBoundsForObject(selectedBimObjectIndex_).valid;
+        if (!hasSelectedBimElement) {
+          includeSceneViewBounds(bimBounds, sceneProviderBoundsFromBim(*subs_.bimManager));
+        }
+      }
       subs_.cameraController->setBimElevationView(sceneState_.selectedMeshNode,
-                                                  *elevationRequest);
+                                                   *elevationRequest, bimBounds,
+                                                   svc_.swapChainManager.extent());
       refreshCameraData();
     }
   }
