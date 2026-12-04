@@ -191,11 +191,11 @@ rendered scene and can restart sampling.
 The floor-plan and annotation regressions exercise these renderer bindings
 using fixed cameras and paired viewport and scene-linear captures.
 
-| Viewport route | Deferred raster | Path tracing | Forward raster |
+| Viewport route | Deferred raster | Vulkan ray tracing and Path tracing | Forward raster |
 | --- | --- | --- | --- |
 | Floor-plan linework | Drawn | Drawn | Drawn |
 | Section-plane grid, cap fill, hatching and section markers | Drawn when enabled and geometry is available | Drawn when enabled and geometry is available | Drawn when enabled and geometry is available |
-| Issue and clash markers | Drawn when enabled and geometry is available | Missing | Drawn when enabled and geometry is available |
+| Issue and clash markers | Drawn when enabled and geometry is available | Drawn in **Lit** when enabled and geometry is available | Drawn when enabled and geometry is available |
 | BIM elevation in Hidden line style | Depth-tested contours | Missing | Depth-tested contours |
 | Mesh hover and selection | Hover and selection | Missing | Hover and selection |
 | Native BIM points and curves | Drawn, including hover and selection | Outside the traced triangle scene | Drawn, including hover and selection |
@@ -206,6 +206,15 @@ rays. Both show the section graphics in the viewport and PNG exports. The
 graphics use resolved opaque depth for occlusion. The raw scene-linear EXR
 excludes them, and toggling their visibility preserves accumulated samples.
 Changing the clip plane changes the traced scene and restarts accumulation.
+
+In both reference engines, positioned issue pins and scripted clash markers
+use resolved opaque depth. Component-derived pins use X-ray so their anchors
+remain visible inside the referenced elements. Selected computed clash markers
+also use X-ray. Both styles follow the scene's clipping planes. The markers
+appear in **Lit** in the viewport, Viewport PNG, and Window PNG. Scene EXR
+retains the raw scene-linear image, and toggling markers preserves accumulated
+samples.
+
 Interactive hard-clash detection is tracked in
 [#155](https://github.com/semihguresci/VulkanSceneRenderer/issues/155).
 
@@ -255,6 +264,20 @@ stable accumulation, and exact scene-linear EXR equality.
 
 ```text
 python -B tests/validation/bim_annotation_runtime_regression.py --renderer <exe> --output <new-folder> --reference-sections-only
+```
+
+Run the focused marker checks with Vulkan validation layers on a device that
+supports both Vulkan ray-tracing pipelines and ray queries. The checks cover
+depth-tested issue pins and scripted clash markers, plus X-ray for computed
+clashes. Use a fresh output directory for each run.
+
+```powershell
+$renderer = 'out/build/windows-release/VulkanSceneRenderer.exe'
+$env:CONTAINER_RUN_GPU_BIM_FLOOR_PLAN = '1'
+python -B tests/validation/bim_annotation_runtime_regression.py --renderer $renderer --output out/reference-bim-marker-depth --reference-markers-only
+
+$env:CONTAINER_RUN_GPU_BIM_HARD_CLASH = '1'
+python -B tests/validation/bim_hard_clash_runtime_regression.py --renderer $renderer --output out/reference-bim-marker-xray --reference-xray-only
 ```
 
 ### Standard-error view

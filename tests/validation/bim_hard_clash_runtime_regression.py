@@ -27,6 +27,8 @@ PENETRATION_CENTER = (.5, 1., 0.)
 XRAY_WIDTH, XRAY_HEIGHT = 768, 576
 XRAY_POSITION, XRAY_TARGET = (.5, 1., 8.), (.5, 1., 0.)
 XRAY_FRAMES = {"covered_on": 4, "covered_off": 6, "clear_off": 8, "clear_on": 10}
+REFERENCE_BACKENDS = {"ray-tracing": "vulkan-ray-tracing-pipeline", "path-tracing": "inline-ray-query"}
+REFERENCE_SAMPLES, REFERENCE_SEED = 8, 23
 TETRAHEDRON_INDICES = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
 
 
@@ -283,21 +285,28 @@ def xray_inputs(output):
     return model, sequences
 
 
-def record_capture(command, renderer, output, log):
+def record_capture(command, renderer, output, log, *, verify_layer=False):
+    env = dict(os.environ, VK_LAYER_SETTINGS_PATH=str(output))
+    if verify_layer:
+        env["VK_LOADER_DEBUG"] = "layer"
     with log.open("w", encoding="utf-8") as stream:
         process = subprocess.run(command, cwd=renderer.parent, stdout=stream, stderr=subprocess.STDOUT, timeout=180,
-                                 env=dict(os.environ, VK_LAYER_SETTINGS_PATH=str(output)),
+                                 env=env,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     text = log.read_text(encoding="utf-8", errors="replace")
     require(process.returncode == 0 and not validation_log_error(text), f"Vulkan capture failed: {log}")
-    if os.environ.get("VK_LOADER_DEBUG") == "layer":
+    if env.get("VK_LOADER_DEBUG") == "layer":
         require('Insert instance layer "VK_LAYER_KHRONOS_validation"' in text, f"Missing validation layer: {log}")
+    if verify_layer:
+        require('Inserted device layer "VK_LAYER_KHRONOS_validation"' in text, f"Missing device validation layer: {log}")
 
 
 def capture_xray_case(renderer, output, model, sequence, labels, technique, mode, extension):
+    backend = REFERENCE_BACKENDS.get(technique)
     base = output / f"xray-{technique}-{mode}.{extension}"
     command = [str(renderer), "--model", str(model), "--import-scale", "1", "--hidden", "--no-ui",
-               "--validation", "--msaa", "1", "--no-taa", "--no-bloom", "--no-ray-query", "--no-ddgi",
+               "--validation", "--msaa", "1", "--no-taa", "--no-bloom",
+               *(() if backend else ("--no-ray-query",)), "--no-ddgi",
                "--render-technique", technique, "--display-mode", mode,
                "--width", str(XRAY_WIDTH), "--height", str(XRAY_HEIGHT),
                "--camera-position", *map(str, XRAY_POSITION), "--camera-target", *map(str, XRAY_TARGET),
@@ -306,8 +315,13 @@ def capture_xray_case(renderer, output, model, sequence, labels, technique, mode
                "--directional-direction", "-.2", "-.25", "-1", "--environment-intensity", ".5",
                "--bounce-intensity", ".25", "--fixed-dt", ".016666667", "--screenshot-viewport",
                "--capture-sequence", str(sequence), "--screenshot", str(base)]
-    record_capture(command, renderer, output, base.with_suffix(f".{extension}.log"))
+    if backend:
+        command.extend(("--path-spp", str(REFERENCE_SAMPLES), "--path-samples", str(REFERENCE_SAMPLES),
+                        "--path-seed", str(REFERENCE_SEED), "--path-bounces", "2",
+                        "--native-ray-cache-dir", str(output / "native-ray-cache")))
+    record_capture(command, renderer, output, base.with_suffix(f".{extension}.log"), verify_layer=bool(backend))
     paths, projection = {}, None
+    covered_history = None
     for label in labels:
         frame = XRAY_FRAMES[label]
         path = base if label == labels[-1] else output / f"{base.stem}.frame-{frame:04d}.{extension}"
@@ -316,11 +330,29 @@ def capture_xray_case(renderer, output, model, sequence, labels, technique, mode
         require(state["validationEnabled"] and state["technique"] == technique and
                 state["resolution"] == [XRAY_WIDTH, XRAY_HEIGHT] and
                 Path(state["scene"]["auxiliary"]).resolve() == model, f"Wrong capture state: {path}")
-        expected_source = "viewport" if extension == "png" else "raster-scene-composite"
+        expected_source = "viewport"
+        if extension == "exr":
+            expected_source = "path-trace-mean" if backend else "raster-scene-composite"
         require(not sidecar["includesUi"] and sidecar["source"] == expected_source,
                 f"Wrong capture route: {path}")
         if extension == "png":
             require(sidecar["displayMode"] == (8 if mode == "overview" else 0), f"Wrong display mode: {path}")
+        if backend:
+            reference, receipt = state["referencePath"], sidecar["referencePath"]
+            require(reference["active"] and reference["backend"] == receipt["backend"] == backend and
+                    reference["attemptedSamples"] == receipt["attemptedSamplesPerPixel"] ==
+                    receipt["sampleLimit"] == receipt["samplesPerFrame"] == REFERENCE_SAMPLES and
+                    receipt["sampleLimitReached"] and receipt["seed"] == REFERENCE_SEED and
+                    receipt["display"] == "beauty" and not receipt["oidnDisplaySamples"] and
+                    not receipt["optixDisplaySamples"] and
+                    reference["historyResets"] == receipt["historyResets"] and
+                    reference["rejectedSamples"] == receipt["rejectedSamples"] ==
+                    reference["unsupportedSamples"] == receipt["unsupportedSamples"] == 0,
+                    f"Unexpected reference backend or accumulation: {path}: {receipt}")
+            if label == "covered_on":
+                covered_history = reference["historyResets"]
+            if label == "covered_off":
+                require(reference["historyResets"] == covered_history, f"Marker toggle reset radiance history: {path}")
         clash = state["bimClash"]
         check_results(clash, {frozenset((guid(1), guid(2))): (4., PENETRATION_CENTER)}, checked=1, skipped=0)
         require(clash["selected"] == 0 and clash["markerDrawCount"] == int(label.endswith("_on")),
@@ -348,7 +380,7 @@ def check_xray_png(paths, technique, mode):
     lit = region(.026, .046, .334, .264) if mode == "overview" else np.s_[:, :]
     outside_lit = np.ones(images["covered_on"].shape[:2], dtype=bool)
     outside_lit[lit] = False
-    counts = {}
+    counts, mask = {}, {}
     for cover in ("covered", "clear"):
         on, off = (images[f"{cover}_{suffix}"] for suffix in ("on", "off"))
         np.testing.assert_array_equal(on[outside_lit], off[outside_lit],
@@ -356,7 +388,8 @@ def check_xray_png(paths, technique, mode):
         on = on[lit]
         delta = np.abs(on - off[lit]).max(axis=2) > 8
         red = (on[:, :, 0] > on[:, :, 1] + 15) & (on[:, :, 0] > on[:, :, 2] + 15)
-        rows, columns = np.where(delta & red)
+        mask[cover] = delta & red
+        rows, columns = np.where(mask[cover])
         require(len(rows) >= 10 and abs(float(np.median(rows)) - red.shape[0] / 2) < red.shape[0] / 8
                 and abs(float(np.median(columns)) - red.shape[1] / 2) < red.shape[1] / 8,
                 f"{technique} {mode} {cover}: computed clash missing from its projected position ({len(rows)} red pixels)")
@@ -365,6 +398,10 @@ def check_xray_png(paths, technique, mode):
     if mode == "lit" or technique == "forward-raster":
         delta = np.abs(images["covered_off"][lit] - images["clear_off"][lit]).max(axis=2)
         require(np.count_nonzero(delta > 8) >= 100, f"{technique} {mode}: roof did not visibly cover the scene")
+        if technique in REFERENCE_BACKENDS:
+            covered_pixels = np.count_nonzero(mask["covered"] & mask["clear"] & (delta > 8))
+            require(covered_pixels >= 10,
+                    f"{technique}: only {covered_pixels} shared marker pixels visibly cross the roof")
     if technique == "forward-raster" and mode == "overview":
         transparency = region(.026, .506, .334, .724)
         revealage = region(.346, .506, .654, .724)
@@ -378,7 +415,7 @@ def check_xray_png(paths, technique, mode):
     print(f"PASS {technique} {mode} computed clash x-ray pixels {counts}", flush=True)
 
 
-def check_xray_exr(paths):
+def check_xray_exr(paths, *, exact_bits=False):
     import cv2
     import numpy as np
 
@@ -391,16 +428,20 @@ def check_xray_exr(paths):
         require(pixels is not None and pixels.shape == (XRAY_HEIGHT, XRAY_WIDTH, 3) and
                 pixels.dtype == np.float32 and np.isfinite(pixels).all() and pixels.max() > .1,
                 f"Invalid or empty scene-linear witness: {path}")
-        buffers.append(pixels)
+        buffers.append(pixels.view(np.uint32) if exact_bits else pixels)
     np.testing.assert_array_equal(*buffers, err_msg="Computed clash marker entered the scene-linear image")
 
 
-def check_xray_markers(renderer, output, inputs):
+def check_xray_markers(renderer, output, inputs, *, reference_only=False):
     os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
     model, sequences = inputs
     baseline_projection = None
-    for technique in ("forward-raster", "deferred-raster"):
-        for mode, extension in (("overview", "png"), ("lit", "png"), ("lit", "exr")):
+    techniques = REFERENCE_BACKENDS if reference_only else ("forward-raster", "deferred-raster")
+    captures = (("lit", "png"), ("lit", "exr"))
+    if not reference_only:
+        captures = (("overview", "png"),) + captures
+    for technique in techniques:
+        for mode, extension in captures:
             sequence, labels = sequences[extension]
             paths, projection = capture_xray_case(renderer, output, model, sequence, labels, technique, mode, extension)
             if baseline_projection is None:
@@ -409,7 +450,9 @@ def check_xray_markers(renderer, output, inputs):
             if extension == "png":
                 check_xray_png(paths, technique, mode)
             else:
-                check_xray_exr(paths)
+                check_xray_exr(paths, exact_bits=reference_only)
+                if reference_only:
+                    print(f"PASS {technique} computed-clash EXR is bit-identical with markers on/off", flush=True)
 
 
 def main():
@@ -418,6 +461,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--managed-output", action="store_true", help="Make a fresh run directory beneath the output.")
+    parser.add_argument("--reference-xray-only", action="store_true",
+                        help="Check computed clash markers in ray tracing and path tracing.")
     args = parser.parse_args()
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_HARD_CLASH") != "1":
         print("SKIP: set CONTAINER_RUN_GPU_BIM_HARD_CLASH=1 to run GPU captures")
@@ -429,6 +474,13 @@ def main():
         output = Path(tempfile.mkdtemp(prefix="run-", dir=output))
     else:
         output.mkdir(parents=True)
+    if args.reference_xray_only:
+        xray = xray_inputs(output)
+        if not args.generate_only:
+            (output / "vk_layer_settings.txt").write_text("khronos_validation.validate_sync = true\n", encoding="utf-8")
+            check_xray_markers(renderer, output, xray, reference_only=True)
+        return 0
+
     model = output / "hard-clash.bim"
     replacement = output / "replacement.bim"
     sequence = output / "hard-clash.sequence.json"

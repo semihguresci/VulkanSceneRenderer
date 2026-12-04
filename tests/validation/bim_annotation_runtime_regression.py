@@ -918,6 +918,68 @@ def inspect_reference_sections(png, exr, technique):
     return {"previews": evidence, "sceneLinearFramesExact": len(exr)}
 
 
+def run_reference_markers(renderer, output, report, generate_only):
+    bim = output / "reference-markers.bim"
+    pin_depth_fixture(bim, opaque_only=True)
+    sequence = output / "reference-markers.sequence.json"
+    clear_x, opaque_x = PIN_DEPTH_ZONES[0][1], PIN_DEPTH_ZONES[-1][1]
+    # Keep one section plane fixed in every capture. The excluded marker is
+    # wholly behind it in the clear lane. The covered marker is wholly in front
+    # of the plane but behind the rightmost opaque panel.
+    cases = {"exposed": [clear_x, PIN_HEIGHT, 0.],
+             "occluded": [opaque_x, PIN_HEIGHT, 0.],
+             "clipped": [clear_x, PIN_HEIGHT, -1.1]}
+    stages = {"off": {}}
+    for location, position in cases.items():
+        stages[f"pin-{location}"] = {"issuePin": position}
+        stages[f"clash-{location}"] = {"clash": {"objects": [2, 3], "position": position}}
+    stages["off-again"] = {}
+    frames = {stage: 4 + 2 * index for index, stage in enumerate(stages)}
+    events = [{"frame": 1, "orthographic": True, "sectionPlane": [0, 0, 1, .45], "bimAnnotations": {}}]
+    events.extend({"frame": frames[stage], "bimAnnotations": flags} for stage, flags in stages.items() if stage != "off")
+    sequence.write_text(json.dumps(dict(schemaVersion=1, frames=max(frames.values()), sampleFrames=list(frames.values()),
+                                        events=events), indent=2) + "\n", encoding="utf-8")
+    checks = report["checks"].setdefault("referenceMarkers", {})
+    for technique in REFERENCE_BACKENDS:
+        png, exr = (record(renderer, output, None, bim, sequence, frames, technique, extension, report, generate_only)
+                    for extension in ("png", "exr"))
+        if not generate_only:
+            require(report["runs"][-2]["cameraProjection"] == report["runs"][-1]["cameraProjection"],
+                    f"{technique}: marker PNG and EXR camera projections differ")
+            checks[technique] = inspect_reference_markers(png, exr, technique)
+            print(f"{technique}: {checks[technique]}", flush=True)
+
+
+def inspect_reference_markers(png, exr, technique):
+    import numpy as np
+
+    require(float(exr["off"].max()) > .01, f"{technique}: scene-linear marker fixture is dark")
+    for stage, pixels in exr.items():
+        np.testing.assert_array_equal(pixels, exr["off"], err_msg=f"{technique}: {stage} changed raw radiance")
+    np.testing.assert_array_equal(png["off-again"], png["off"], err_msg=f"{technique}: stale marker pixels")
+
+    baseline = png["off"].astype(np.int16)
+    clear_limit = baseline.shape[1] // 4
+    previews = {}
+    for marker in ("pin", "clash"):
+        delta = np.max(np.abs(png[f"{marker}-exposed"].astype(np.int16) - baseline), axis=2)
+        exposed = {
+            "changedPixels": int(np.count_nonzero(delta)),
+            "pixelsAboveFourLevels": int(np.count_nonzero(delta > 4)),
+            "changedOutsideClearLane": int(np.count_nonzero(delta[:, clear_limit:])),
+        }
+        require(exposed["pixelsAboveFourLevels"] >= 40 and exposed["changedOutsideClearLane"] == 0,
+                f"{technique}: expected visible {marker} in the clear lane: {exposed}")
+        previews[marker] = {"exposed": exposed}
+        for stage in ("occluded", "clipped"):
+            changed = int(np.count_nonzero(np.any(png[f"{marker}-{stage}"] != png["off"], axis=2)))
+            require(changed == 0, f"{technique}: {marker} rendered {changed} pixels while {stage}")
+            previews[marker][stage] = {"changedPixels": changed}
+    require(not np.array_equal(png["pin-exposed"], png["clash-exposed"]),
+            f"{technique}: the two marker controls produced identical previews")
+    return {"previews": previews, "sceneLinearFramesExact": len(exr)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path, required=True)
@@ -941,6 +1003,8 @@ def main():
                          help="run only the depth-tested cut-plane grid sequence, optionally Lit only")
     focused.add_argument("--reference-sections-only", action="store_true",
                          help="check section graphics in both reference backends and raw exports")
+    focused.add_argument("--reference-markers-only", action="store_true",
+                         help="check BIM issue pins and positioned clash markers in both reference backends and raw exports")
     baseline = parser.add_mutually_exclusive_group()
     baseline.add_argument("--expect-missing-forward-annotations", action="store_true",
                           help="check the older capture format on a build without Forward annotations")
@@ -956,10 +1020,14 @@ def main():
         (run_section_cap_depth, args.section_cap_ordering_only),
         (run_section_grid_depth, args.section_grid_ordering_only),
     ) if mode), None)
+    reference_check = next((runner for runner, selected in (
+        (run_reference_sections, args.reference_sections_only),
+        (run_reference_markers, args.reference_markers_only),
+    ) if selected), None)
     if focused_check and expect_missing:
         parser.error("The depth-ordering checks require working raster annotation pipelines")
-    if args.reference_sections_only and expect_missing:
-        parser.error("Reference section checks require current capture diagnostics")
+    if reference_check and expect_missing:
+        parser.error("Reference annotation checks require current capture diagnostics")
     if args.msaa != 1 and not focused_check:
         parser.error("Multisample testing requires a focused depth-ordering check")
     if not args.generate_only and os.environ.get("CONTAINER_RUN_GPU_BIM_FLOOR_PLAN") != "1":
@@ -979,9 +1047,9 @@ def main():
     if not args.generate_only:
         report["rendererSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
     try:
-        if args.reference_sections_only or focused_check:
-            if args.reference_sections_only:
-                run_reference_sections(renderer, output, report, args.generate_only)
+        if reference_check or focused_check:
+            if reference_check:
+                reference_check(renderer, output, report, args.generate_only)
             else:
                 check_ordering, scope = focused_check
                 check_ordering(renderer, output, report, args.generate_only, lit_only=scope == "lit", samples=args.msaa)
