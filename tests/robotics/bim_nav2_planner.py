@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import random
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -179,15 +180,53 @@ def planner_parameters(fixture):
     }
 
 
+def _signal_child_group(process, signum):
+    try:
+        os.killpg(process.pid, signum)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _wait_child_group(process, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        process.poll()
+        if not _signal_child_group(process, 0):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(.05, remaining))
+
+
+def _stop_posix_child(process, command):
+    if process.poll() is None:
+        ros_launch = len(command) > 1 and Path(command[0]).name == "ros2" and command[1] == "launch"
+        # With stdin detached, Jazzy's launcher handles SIGINT by stopping its
+        # nodes. SIGTERM can exit the launcher before it cleans them up.
+        process.send_signal(signal.SIGINT if ros_launch else signal.SIGTERM)
+        if _wait_child_group(process, 3):
+            return
+
+    # The leader can exit while its descendants still own the local ROS domain.
+    if _signal_child_group(process, signal.SIGTERM) and not _wait_child_group(process, 3):
+        _signal_child_group(process, signal.SIGKILL)
+    process.wait(timeout=3)
+
+
 @contextmanager
 def child_process(command, log, env):
+    owns_group = os.name == "posix"
     with log.open("w", encoding="utf-8") as stream:
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
-                                   env=env)
+                                   env=env, start_new_session=owns_group)
         try:
             yield process
         finally:
-            if process.poll() is None:
+            if owns_group:
+                _stop_posix_child(process, command)
+            elif process.poll() is None:
                 process.terminate()
                 try:
                     process.wait(timeout=3)
