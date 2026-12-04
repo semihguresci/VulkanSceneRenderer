@@ -431,6 +431,27 @@ void CameraController::moveInViewPlane(uint32_t nodeIndex, float deltaRight,
   camera_->move(up, deltaUp * speed);
 }
 
+bool CameraController::panPointToNdc(const glm::vec3 &point, glm::dvec2 target, float aspect) {
+  if (!camera_) return false;
+
+  const glm::dmat4 projection(camera_->projectionMatrix(aspect));
+  const glm::dmat4 view(camera_->viewMatrix());
+  const glm::dvec4 clip = projection * view * glm::dvec4(point, 1.0);
+  if (!(clip.w > 0.0 && clip.z >= 0.0 && clip.z <= clip.w)) return false;
+
+  // At constant view depth, changing the camera's right/up position changes only clip X/Y.
+  const glm::dvec2 offset = (glm::dvec2(clip) - target * clip.w) /
+                            glm::dvec2(projection[0][0], projection[1][1]);
+  const glm::dmat3 viewAxes = glm::transpose(glm::dmat3(view));
+  const glm::dvec3 position = glm::dvec3(camera_->position()) + offset.x * viewAxes[0] + offset.y * viewAxes[1];
+  constexpr double maxPosition = std::numeric_limits<float>::max();
+  if (!glm::all(glm::lessThanEqual(glm::abs(position), glm::dvec3(maxPosition)))) return false;
+
+  cancelViewAnimation();
+  camera_->setPosition(glm::vec3(position));
+  return true;
+}
+
 void CameraController::dolly(uint32_t nodeIndex, float wheelSteps,
                              float speedScale) {
   if (!camera_ || wheelSteps == 0.0f) {

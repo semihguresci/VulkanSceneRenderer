@@ -1701,7 +1701,56 @@ ui::IfcSiteMapPickUi ReadSiteMapSelection(const FederationDocument& document, co
   return result;
 }
 
+bool ContainsMapMarker(const glm::dvec4& bounds, glm::dvec2 pixel) {
+  return pixel.x >= bounds.x && pixel.x < bounds.z && pixel.y >= bounds.y && pixel.y < bounds.w;
+}
+
+glm::dvec4 UncoveredMapViewport(const glm::dvec4& viewport, const glm::dvec4& panel) {
+  const double left = std::max(viewport.x, panel.x), top = std::max(viewport.y, panel.y);
+  const double right = std::min(viewport.z, panel.z), bottom = std::min(viewport.w, panel.w);
+  if (left >= right || top >= bottom) return viewport;
+
+  const std::array candidates{
+      glm::dvec4(viewport.x, viewport.y, left, viewport.w),
+      glm::dvec4(right, viewport.y, viewport.z, viewport.w),
+      glm::dvec4(viewport.x, viewport.y, viewport.z, top),
+      glm::dvec4(viewport.x, bottom, viewport.z, viewport.w)};
+  return std::ranges::max(candidates, {}, [](const glm::dvec4& rect) {
+    return (rect.z - rect.x) * (rect.w - rect.y);
+  });
+}
+
 } // namespace
+
+void RendererFrontend::revealSiteMapPoint(glm::dvec3 world) {
+  auto* camera = subs_.cameraController.get();
+  const auto extent = svc_.swapChainManager.extent();
+  constexpr double maxPosition = std::numeric_limits<float>::max();
+  if (!camera || !extent.width || !extent.height ||
+      !glm::all(glm::lessThanEqual(glm::abs(world), glm::dvec3(maxPosition))))
+    return;
+
+  const glm::dvec2 pixels(extent.width, extent.height);
+  // The measurement input cache holds the central dock rectangle in framebuffer pixels.
+  const auto viewport = measurementRegionExtent_ == glm::ivec2(extent.width, extent.height)
+      ? measurementRegionViewport_ : glm::dvec4(0.0, 0.0, pixels.x, pixels.y);
+  const auto panel = subs_.guiManager->ifcSiteMapPanelFramebufferBounds(pixels);
+  const auto point = ProjectMeasurementPoint(glm::dmat4(buffers_.cameraData.viewProj), pixels, world);
+  if (point && ContainsMapMarker(viewport, point->screenPixels) &&
+      (!panel || !ContainsMapMarker(*panel, point->screenPixels)))
+    return;
+
+  const auto uncovered = panel ? UncoveredMapViewport(viewport, *panel) : viewport;
+  if (uncovered.x >= uncovered.z || uncovered.y >= uncovered.w) return;
+  const glm::dvec2 center = (glm::dvec2(uncovered.x, uncovered.y) + glm::dvec2(uncovered.z, uncovered.w)) * 0.5 / pixels;
+  const glm::dvec2 target(2.0 * center.x - 1.0, 1.0 - 2.0 * center.y);
+  const auto aspect = static_cast<float>(pixels.x / pixels.y);
+  if (!camera->panPointToNdc(glm::vec3(world), target, aspect)) {
+    camera->setSelectionPivotOverride({.center = glm::vec3(world), .radius = 1.f, .valid = true});
+    camera->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
+    (void)camera->panPointToNdc(glm::vec3(world), target, aspect);
+  }
+}
 
 struct RendererFrontend::IfcFederationSession {
   FederationDocument active;
@@ -2290,17 +2339,10 @@ void RendererFrontend::processIfcFederationUi() {
     (void)util::ProjectCoordinates(site->frame, {en[0], en[1], site->frame.originMetres[2]});
     auto selection = SelectMapLocation(session.active, en, std::min(location.toleranceMetres, 20.0));
     const auto pick = ReadSiteMapSelection(session.active, selection);
-    if (pick.projectMetres && subs_.cameraController) {
-      const glm::vec3 world(SitePointTo(*pick.projectMetres));
-      if (std::isfinite(world.x) && std::isfinite(world.y) && std::isfinite(world.z)) {
-        const auto clip = buffers_.cameraData.unjitteredViewProj * glm::vec4(world, 1.0f);
-        if (clip.w <= 0.f || clip.z < 0.f || clip.z > clip.w ||
-            std::abs(clip.x) > clip.w || std::abs(clip.y) > clip.w) {
-          subs_.cameraController->setSelectionPivotOverride({.center = world, .radius = 1.f, .valid = true});
-          subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
-        }
-      }
-    }
+    const auto& [east, north] = selection.eastNorthMetres;
+    const auto project = pick.projectMetres ? *pick.projectMetres :
+        util::ProjectCoordinates(site->frame, {east, north, site->frame.originMetres[2]});
+    revealSiteMapPoint(SitePointTo(project));
     site->mapSelection = std::move(selection);
     session.mapPick = pick;
     session.mapPickSelection = site->mapSelection;

@@ -252,6 +252,18 @@ void GuiManager::openIfcSiteMap() {
   ifcSiteMapPanel_->focus = true;
 }
 
+std::optional<glm::dvec4> GuiManager::ifcSiteMapPanelFramebufferBounds(glm::dvec2 extent) const {
+  if (!ifcSiteMapVisible_ || !ImGui::GetCurrentContext()) return std::nullopt;
+  const auto* panel = ImGui::FindWindowByName(kSiteMapWindow);
+  const auto* viewport = ImGui::GetMainViewport();
+  if (!panel || !panel->Active || panel->Hidden || panel->Viewport != viewport ||
+      !panel->Rect().Overlaps(static_cast<const ImGuiViewportP*>(viewport)->GetMainRect()))
+    return std::nullopt;
+
+  return measurementRegionFramebufferBounds(
+      {{panel->Pos.x, panel->Pos.y}, {panel->Size.x, panel->Size.y}}, extent);
+}
+
 void GuiManager::drawIfcSiteMap(const GuiPanelBounds& workArea) {
   if (!initialized_ || !imguiFrameOpen_ || !ifcSiteMapVisible_ || !ifcSiteMapPanel_) return;
   const float dpi = ImGui::GetStyle().FontScaleDpi;

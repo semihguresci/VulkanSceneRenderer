@@ -1766,6 +1766,7 @@ public:
   void drawComponentAlignmentOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const;
   void drawIfcSiteSectionOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const;
   void drawIfcSiteMapOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const;
+  [[nodiscard]] std::optional<glm::dvec4> ifcSiteMapPanelFramebufferBounds(glm::dvec2 extent) const;
   void drawSurveyRegistrationOverlay(const GuiPanelBounds &clipBounds, const glm::dmat4 &viewProjection) const;
   void setExplodedAssemblyUiState(ExplodedAssemblyUiState state);
   [[nodiscard]] std::optional<ExplodedAssemblyRequest> consumeExplodedAssemblyRequest() {
