@@ -37,10 +37,16 @@ REQUIRED_PAYLOAD = {
 REQUIRED_OFFLINE_HELP = {
     "README.md", "THIRD_PARTY_NOTICES.md", "docs/sensor-camera-datasets.md", "docs/sensor-annotation-export.md",
 }
+ROBOTICS_PREVIEW_HELP = "docs/bim-robotics-preview.md"
+ROBOTICS_PREVIEW_LOCAL_LINKS = {
+    "Dataset format": "docs/bim-robotics-datasets.md",
+    "Project notices": "THIRD_PARTY_NOTICES.md",
+}
 # The staged guides use same-line links and images with a bare or angle-wrapped
 # destination, optionally followed by a quoted title. Code examples are prose data.
 HELP_LINK = re.compile(
-    r"""(?<!\\)!?\[(?:\\.|[^\[\]\\])*\]\([ \t]*(<[^<>]+>|[^()<>\s]*)(?:[ \t]+(?:"[^"]*"|'[^']*'))?[ \t]*\)"""
+    r"""(?<!\\)(?P<image>!)?\[(?P<label>(?:\\.|[^\[\]\\])*)\]\([ \t]*"""
+    r"""(?P<target><[^<>]+>|[^()<>\s]*)(?:[ \t]+(?:"[^"]*"|'[^']*'))?[ \t]*\)"""
 )
 HELP_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 HELP_INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
@@ -71,7 +77,7 @@ def fingerprint(path):
     return {"sha256": sha256(path), "byteSize": path.stat().st_size}
 
 
-def help_destinations(guide):
+def help_links(guide):
     fence = None
     with guide.open(encoding="utf-8-sig") as document:
         for number, line in enumerate(document, start=1):
@@ -85,7 +91,8 @@ def help_destinations(guide):
                 continue
             line = HELP_INLINE_CODE.sub(lambda match: " " * len(match[0]), line)
             for match in HELP_LINK.finditer(line):
-                yield number, match[1].removeprefix("<").removesuffix(">")
+                label = None if match["image"] else match["label"]
+                yield number, label, match["target"].removeprefix("<").removesuffix(">")
 
 
 def verify_help_target(runtime, relative_guide, number, destination):
@@ -112,6 +119,7 @@ def verify_help_target(runtime, relative_guide, number, destination):
         raise RuntimeError(f"Missing or invalid offline help link in {location}: {destination}") from error
     require(target.is_relative_to(runtime), f"Offline help link escapes the package in {location}: {destination}")
     require(target.is_file() or target.is_dir(), f"Missing or invalid offline help link in {location}: {destination}")
+    return target
 
 
 def verify_offline_help(runtime, info, expected):
@@ -124,13 +132,22 @@ def verify_offline_help(runtime, info, expected):
     if info.get("offline_equipment_example"):
         required.add("examples/equipment/README.md")
     if info.get("robotics_preview"):
-        required.add("docs/bim-robotics-preview.md")
+        required.add(ROBOTICS_PREVIEW_HELP)
     require(required <= set(pages), f"Offline help guide index omits required pages: {sorted(required - set(pages))}")
     require(set(pages) <= expected.keys(), f"Offline help pages missing runtime hashes: {sorted(set(pages) - expected.keys())}")
     for name in pages:
         relative = safe_relative(name)
-        for number, destination in help_destinations(runtime / relative):
-            verify_help_target(runtime, relative, number, destination)
+        local_links = ROBOTICS_PREVIEW_LOCAL_LINKS if name == ROBOTICS_PREVIEW_HELP else {}
+        found = set()
+        for number, label, destination in help_links(runtime / relative):
+            target = verify_help_target(runtime, relative, number, destination)
+            if label in local_links:
+                expected_file = local_links[label]
+                require(expected_file in expected and target == runtime / expected_file and target.is_file(),
+                        f"Offline preview help link {label!r} must target packaged file {expected_file} in {relative}:{number}")
+                found.add(label)
+        require(local_links.keys() <= found,
+                f"Missing offline preview help links in {relative}: {sorted(local_links.keys() - found)}")
 
 
 def verify_manifest(runtime, installed=False):
