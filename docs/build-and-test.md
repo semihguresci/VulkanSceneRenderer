@@ -215,8 +215,9 @@ $iscc = 'C:/Program Files (x86)/Inno Setup 6/ISCC.exe'
 .\cmake\package_windows.ps1 @package -InnoSetupCompiler $iscc
 ```
 
-Run `.\cmake\package_windows.ps1 @package` for a ZIP-only build. Use a fresh
-staging and output location for each invocation. For a native Visual Studio
+Run `.\cmake\package_windows.ps1 @package` for a ZIP-only build. Each version
+uses a fresh staging directory, and distinct versions can share the package
+output directory. For a native Visual Studio
 solution, point `RuntimeDirectory` at the build's `Release` directory and
 `BuildDirectory` at its CMake build root. The Release link records the renderer's
 source revision and executable SHA-256 in `release_identity/Release/renderer.json`.
@@ -228,8 +229,10 @@ required when the CMake cache enables TinyUSDZ. Set
 `OpenVdbInstalledDirectory` when an OpenVDB-enabled build uses a separate
 dependency installation.
 
-The script writes the ZIP, `SHA256SUMS.txt`, and a staged
+The script writes each ZIP beside its own `.zip.sha256` checksum and a staged
 `build-info.json` with the source commit and hashes of the runtime payload.
+For ordinary packages, `SHA256SUMS.txt` also records the most recently written
+ZIP for compatibility with existing scripts.
 With `-InnoSetupCompiler`, it additionally writes the per-user offline
 installer, its `.sha256` checksum, and its `.exe.json` identity descriptor.
 Both the installer and portable ZIP include `ContainerCapture.exe`, the
@@ -349,10 +352,10 @@ python -B tests/validation/windows_dataset_package_smoke.py `
 #### Release installer lifecycle
 
 On the clean offline Windows GPU machine, run the lifecycle with the two
-ordinary `-setup.exe` release artifacts. Transfer each installer with its
-`.exe.json` descriptor. Keep the older installer's matching portable ZIP and
-ZIP checksum beside it. Pass the newer installer's matching ZIP to
-`--archive` and keep its ZIP checksum in the same directory as that archive.
+ordinary `-setup.exe` release artifacts. Keep each installer with its
+`.exe.json` descriptor, matching portable ZIP, and `.zip.sha256` checksum.
+For builds that use `SHA256SUMS.txt`, keep each release in a separate directory
+with its matching checksum file. Pass the newer installer's ZIP to `--archive`.
 Both builds need the shipping Dataset Review commands described above.
 
 ```powershell

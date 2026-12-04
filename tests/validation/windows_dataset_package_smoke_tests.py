@@ -32,6 +32,34 @@ def write_descriptor(directory, version, app_id):
     return installer, description
 
 
+class ArchiveChecksumTests(unittest.TestCase):
+    def test_colocated_archives_use_their_own_checksums(self):
+        with tempfile.TemporaryDirectory() as out:
+            path = Path(out)
+            archives = [path / f"VulkanSceneRenderer-{version}-windows-x64.zip"
+                        for version in ("0.470.8", "0.470.9")]
+            for archive in archives:
+                archive.write_bytes(archive.name.encode("ascii"))
+                row = f"{smoke.sha256(archive)}  {archive.name}\n"
+                archive.with_suffix(".zip.sha256").write_text(row, encoding="ascii")
+                (path / "SHA256SUMS.txt").write_text(row, encoding="ascii")
+
+            for archive in archives:
+                self.assertEqual(smoke.verify_archive_checksum(archive), smoke.sha256(archive))
+
+    def test_legacy_checksum_is_used_when_no_sidecar_exists(self):
+        with tempfile.TemporaryDirectory() as out:
+            archive = Path(out) / "legacy-release.zip"
+            archive.write_bytes(b"Legacy ZIP fixture")
+            digest = smoke.sha256(archive)
+            (archive.parent / "SHA256SUMS.txt").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+            self.assertEqual(smoke.verify_archive_checksum(archive), digest)
+
+            archive.with_suffix(".zip.sha256").write_text(f"{'0' * 64}  {archive.name}\n", encoding="ascii")
+            with self.assertRaisesRegex(RuntimeError, r"ZIP checksum mismatch"):
+                smoke.verify_archive_checksum(archive)
+
+
 class InstallerDescriptorTests(unittest.TestCase):
     def test_artifacts_for_each_identity_qualify_only_for_that_identity(self):
         with tempfile.TemporaryDirectory() as out:

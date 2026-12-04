@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlsplit
 import zipfile
 
 from bim_sensor_camera_runtime_regression import read_exr
-from ltc_package_smoke import isolated_environment, require, safe_relative, sha256
+from ltc_package_smoke import isolated_environment, require, safe_relative, sha256, verify_archive_checksum
 from packaged_dataset_review_smoke import verify_shipping_review
 from packaged_equipment_review_smoke import EQUIPMENT_FILES, EQUIPMENT_PAYLOAD, verify_equipment_review
 
@@ -188,16 +188,7 @@ def verify_manifest(runtime, installed=False, *, require_preview_local_links=Tru
 
 
 def extract_archive(archive, work, *, require_preview_local_links=True):
-    checksum = archive.with_suffix(".zip.sha256")
-    if not checksum.is_file():
-        checksum = archive.parent / "SHA256SUMS.txt"
-    hashes = {}
-    for row in checksum.read_text(encoding="utf-8-sig").splitlines():
-        match = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?(.+)", row)
-        if match:
-            hashes[match[2]] = match[1].lower()
-    digest = sha256(archive)
-    require(hashes.get(archive.name) == digest, f"ZIP checksum mismatch: {archive}")
+    digest = verify_archive_checksum(archive)
     extracted = work / "zip extraction"
     extracted.mkdir()
     with zipfile.ZipFile(archive) as package:

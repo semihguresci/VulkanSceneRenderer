@@ -135,7 +135,7 @@ def require_native(capture_receipt, reason=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", required=True, type=Path, help="FSR-enabled ZIP beside SHA256SUMS.txt")
+    parser.add_argument("--archive", required=True, type=Path, help="FSR-enabled ZIP beside its checksum receipt")
     parser.add_argument("--sdk-off-archive", type=Path, help="Separately built SDK-off ZIP and its checksum file")
     parser.add_argument("--output", required=True, type=Path, help="Fresh output directory")
     parser.add_argument("--expect-provider", default="3.1.6")
