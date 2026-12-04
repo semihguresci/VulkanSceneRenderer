@@ -357,9 +357,21 @@ encoder rejects 128 × 96 to verify one capability probe across the recording's
 software checkpoints.
 
 Pass `--no-video-icd FILE` with a driver manifest that exposes no Vulkan
-Video extensions. The Windows run used the SwiftShader software ICD. Both
-Vulkan requests fell back to software, and the media probe verified the
-resulting video independently.
+Video extensions to add the fallback check to a hardware comparison. To run
+the fallback check on its own, build `video_hardware_probe` and use:
+
+```powershell
+cmake --build $build --config Release --target video_hardware_probe
+python -B tests/validation/video_hardware_runtime_regression.py --build-dir $build `
+  --output-dir out/video-without-extensions --x264 $x264 --ffmpeg $ffmpeg --ffprobe $ffprobe `
+  --no-video-only --no-video-icd $icd
+```
+
+Set `$icd` to the driver manifest path and keep `vulkaninfo` on PATH. The
+standalone check compares four concurrent H.264 tracks under software and
+forced Vulkan policies. It verifies the missing video extension in both
+fallback diagnostics and independently checks the exported video. SwiftShader
+can supply the Vulkan device for this check.
 
 #### Four-track Windows results
 

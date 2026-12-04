@@ -7,6 +7,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 from fractions import Fraction
+import hashlib
 import json
 import math
 import os
@@ -592,6 +593,8 @@ def run_api_probe(args, work, label, tracks, *, decode, encode, expected_decode,
             independent_outputs.append({"path": str(movie), "codec": stream["codec_name"],
                                         "timeBase": stream["time_base"], "visibleIds": own_ids,
                                         "presentationTimestamps": [str(pts) for pts in independent_pts],
+                                        "rgbPatchSha256": hashlib.sha256(bytes(
+                                            channel for patches in own_colors for rgb in patches for channel in rgb)).hexdigest(),
                                         "maximumRgbPatchDelta": max_rgb_delta(own_colors, [[rgb for _, _, rgb in PALETTE]] * len(own_ids))})
     timing["framesPerSecond"] = frames_written / data["seconds"]
     report = {"tracks": data["tracks"], "metrics": timing, "rawReport": str(output)}
@@ -601,12 +604,43 @@ def run_api_probe(args, work, label, tracks, *, decode, encode, expected_decode,
 
 
 def run_no_video_device(args, work, tracks):
-    env = hardware_settings("vulkan", "vulkan", vk_icd=args.no_video_icd)
-    known = command([args.vulkaninfo], env=env, creationflags=0).decode("utf-8", errors="replace")
-    require("deviceName" in known and "VK_KHR_video_queue" not in known, "Specified ICD does not identify a Vulkan device without video")
-    status = run_api_probe(args, work, "vulkan-without-video-extensions", [tracks[0]], decode="vulkan", encode="vulkan",
-                           expected_decode="software", expected_encode="software", no_video_icd=args.no_video_icd)
-    status["devices"] = [line.strip() for line in known.splitlines() if "deviceName" in line]
+    ordinal = 0
+    requested = hardware_settings("vulkan", "vulkan", vk_icd=args.no_video_icd, shared_device=ordinal)
+    device, inventory = vulkan_inventory(args, work, "vulkan-without-video-extensions", ordinal, requested,
+                                         allow_software_icd=True)
+    require(not device["videoExtensions"] and all(
+        not any(flag.startswith("QUEUE_VIDEO_") for flag in family["queueFlags"])
+        for family in device["queueFamilies"]),
+        f"Specified ICD exposes Vulkan Video capabilities on {device['deviceName']}")
+    software_env = hardware_settings("software", "software", vk_icd=args.no_video_icd, shared_device=ordinal)
+    software = run_api_probe(args, work, "api-software-without-video-extensions", tracks,
+                             decode="software", encode="software", expected_decode="software", expected_encode="software",
+                             no_video_icd=args.no_video_icd, shared_device=ordinal)
+    status = run_api_probe(args, work, "vulkan-without-video-extensions", tracks, decode="vulkan", encode="vulkan",
+                           expected_decode="software", expected_encode="software",
+                           no_video_icd=args.no_video_icd, shared_device=ordinal)
+    reason = f"vulkan on {device['deviceName']}. Missing Vulkan device extension {VULKAN_VIDEO_QUEUE_EXTENSION}."
+    for track in status["tracks"]:
+        for hardware in (track["decodeHardware"], track["encodeHardware"], *(row["hardware"] for row in track["frames"])):
+            require(hardware["reason"] == reason and hardware["surfaceLimit"] == 0,
+                    f"Expected a Vulkan Video extension rejection from the inventoried device: {hardware}")
+            if device["deviceUUID"] != ZERO_VULKAN_UUID:
+                verify_vulkan_device_uuid(hardware, ordinal, device, "software fallback")
+    for base, fallback in zip(software["independentOutputs"], status["independentOutputs"], strict=True):
+        for key in ("visibleIds", "presentationTimestamps", "rgbPatchSha256"):
+            require(base[key] == fallback[key], f"Independently decoded fallback {key} differs for {fallback['path']}")
+        fallback.update({"fingerprint": fingerprint(Path(fallback["path"])), "softwareReferencePath": base["path"],
+                         "softwareReferenceFingerprint": fingerprint(Path(base["path"]))})
+    env_keys = (*HARDWARE_KEYS, "VK_DRIVER_FILES", "VK_LOADER_LAYERS_DISABLE")
+    status.update({
+        "devices": [line.strip() for line in Path(inventory).read_text(encoding="utf-8").splitlines()
+                    if "deviceName" in line],
+        "device": device, "deviceOrdinal": ordinal, "deviceInventory": inventory,
+        "environment": {name: {key: values[key] for key in env_keys}
+                        for name, values in (("software", software_env), ("forcedVulkan", requested))},
+        "softwareReference": {key: software[key] for key in ("rawReport", "metrics")},
+        "maximumRgbPatchDeltas": compare_api(software, status),
+    })
     return status
 
 
@@ -674,7 +708,7 @@ def vulkan_queue_families(section):
     return families
 
 
-def physical_vulkan_device(summary, ordinal, *, allow_masked_uuid=False):
+def physical_vulkan_device(summary, ordinal, *, allow_masked_uuid=False, allow_software_icd=False):
     sections = re.split(r"(?m)^GPU([0-9]+):[ \t]*$", summary.replace("\r\n", "\n"))
     ordinals = list(map(int, sections[1::2]))
     require(len(set(ordinals)) == len(ordinals), "Ambiguous Vulkan device ordinals")
@@ -696,11 +730,14 @@ def physical_vulkan_device(summary, ordinal, *, allow_masked_uuid=False):
         if key in ("deviceName", "deviceUUID", "deviceType"):
             require(device.get(key, value) == value, f"Ambiguous Vulkan {key} for ordinal {ordinal}")
         device[key] = value
-    require(device.get("deviceName") and device.get("deviceType") in
-            ("PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU", "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"),
-            f"Vulkan ordinal {ordinal} must identify a physical integrated or discrete GPU: {device or list(devices)}")
+    device_types = {"PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU", "PHYSICAL_DEVICE_TYPE_DISCRETE_GPU"}
+    if allow_software_icd:
+        device_types.update({"PHYSICAL_DEVICE_TYPE_CPU", "PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU", "PHYSICAL_DEVICE_TYPE_OTHER"})
+    expected_device = "an inventoried device" if allow_software_icd else "a physical integrated or discrete GPU"
+    require(device.get("deviceName") and device.get("deviceType") in device_types,
+            f"Vulkan ordinal {ordinal} must identify {expected_device}: {device or list(devices)}")
     uuid = device.get("deviceUUID", "")
-    require(VULKAN_UUID_PATTERN.fullmatch(uuid) and (uuid != ZERO_VULKAN_UUID or allow_masked_uuid),
+    require(VULKAN_UUID_PATTERN.fullmatch(uuid) and (uuid != ZERO_VULKAN_UUID or allow_masked_uuid or allow_software_icd),
             f"Vulkan ordinal {ordinal} does not expose a canonical nonzero device UUID")
     if uuid == ZERO_VULKAN_UUID:
         name_matches = sum(device["deviceName"] in {name.strip() for name in re.findall(
@@ -711,12 +748,13 @@ def physical_vulkan_device(summary, ordinal, *, allow_masked_uuid=False):
     return device
 
 
-def vulkan_inventory(args, work, label, ordinal, environment, *, allow_masked_uuid=False):
+def vulkan_inventory(args, work, label, ordinal, environment, *, allow_masked_uuid=False, allow_software_icd=False):
     # VulkanInfo's Win32 WSI probe can hang with CREATE_NO_WINDOW.
     report = command([args.vulkaninfo, "--text"], env=environment, creationflags=0).decode("utf-8", errors="replace")
     inventory = work / f"{label}.txt"
     inventory.write_text(report, encoding="utf-8")
-    return physical_vulkan_device(report, ordinal, allow_masked_uuid=allow_masked_uuid), str(inventory)
+    return physical_vulkan_device(report, ordinal, allow_masked_uuid=allow_masked_uuid,
+                                  allow_software_icd=allow_software_icd), str(inventory)
 
 
 def vulkan_h264_queue(device, direction):
@@ -1130,6 +1168,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--fixture-only", action="store_true", help="Prepare and independently validate the fixture without launching the native app")
     modes.add_argument("--api-only", action="store_true", help="Run only the production media API benchmark and its fallback witnesses")
+    modes.add_argument("--no-video-only", action="store_true", help="Verify software fallback on --no-video-icd without the editor or an accelerated GPU")
     modes.add_argument("--cuda-coded-format-seek", type=int, metavar="DEVICE_ORDINAL",
                        help="Qualify exact seeks across an HEVC 8-to-10-bit switch on the specified CUDA device")
     modes.add_argument("--vulkan-format-changes", type=int, metavar="DEVICE_ORDINAL",
@@ -1146,8 +1185,11 @@ def main():
     physical = args.physical_decode_only is not None
     simulated = args.simulated_decode_only_layer_dir is not None
     restricted_decode = physical or simulated
+    restricted_media = restricted_decode or args.no_video_only
     coded_format = args.cuda_coded_format_seek is not None
     vulkan_format = args.vulkan_format_changes is not None
+    if args.no_video_only and (not args.no_video_icd or args.backend != "vulkan" or args.probe_exe or args.expected_revision):
+        parser.error("--no-video-only requires --no-video-icd and uses only the Vulkan media probe")
     if coded_format:
         if not 0 <= args.cuda_coded_format_seek <= 255 or args.no_video_icd or args.probe_exe or args.expected_revision:
             parser.error("--cuda-coded-format-seek requires a CUDA device ordinal from 0 to 255 and uses only the media probe")
@@ -1157,7 +1199,7 @@ def main():
         if args.x265:
             parser.error("--x265 requires --cuda-coded-format-seek")
         if not vulkan_format:
-            require(12 <= args.frames <= 160 and (restricted_decode or args.fixture_only or args.api_only or args.frames >= 96),
+            require(12 <= args.frames <= 160 and (restricted_media or args.fixture_only or args.api_only or args.frames >= 96),
                     "Use 12 to 160 frames or at least 96 for interactive playback")
     if vulkan_format and (not 0 <= args.vulkan_format_changes <= 255 or args.backend != "vulkan"
                           or args.no_video_icd or args.probe_exe or args.expected_revision):
@@ -1174,7 +1216,7 @@ def main():
         parser.error("--simulated-decode-only-device requires the Profiles layer directory and an ordinal from 0 to 255")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     args.build_dir = args.build_dir.resolve(strict=True)
-    if not (restricted_decode or coded_format or vulkan_format):
+    if not (restricted_media or coded_format or vulkan_format):
         args.renderer = (args.build_dir / "VulkanSceneRenderer.exe").resolve(strict=True)
     if not args.media_probe:
         args.media_probe = args.build_dir / "tests" / "video_hardware_probe.exe"
@@ -1199,7 +1241,7 @@ def main():
                                         shared_device=args.physical_decode_only)
         device, inventory = vulkan_inventory(args, work, "physical-vulkan-device", args.physical_decode_only, environment)
         decode_only_reasons = vulkan_decode_only_reasons(device)
-    tracks, unsupported_track = make_tracks(args, work, include_unsupported=not restricted_decode)
+    tracks, unsupported_track = make_tracks(args, work, include_unsupported=not restricted_media)
     sources = tracks if unsupported_track is None else [*tracks, unsupported_track]
     original = {track.name: fingerprint(track.clip) for track in sources}
     report = {"tracks": {track.name: original[track.name] for track in tracks}}
@@ -1207,12 +1249,14 @@ def main():
         report["physicalDecodeOnly"] = run_physical_decode_only(args, work, tracks, device, inventory, decode_only_reasons)
     elif simulated:
         report["simulatedDecodeOnly"] = run_simulated_decode_only(args, work, tracks)
+    elif args.no_video_only:
+        report["noVideoExtensions"] = run_no_video_device(args, work, tracks)
     else:
         cropped = make_cropped_track(args, work)
         report.update({"unsupportedProfile": str(unsupported_track.clip),
                        "unsupportedProfileFingerprint": original[unsupported_track.name],
                        "unsupportedProfileFirstChartId": unsupported_track.first_id, "croppedSource": str(cropped.clip)})
-    if not (args.fixture_only or restricted_decode):
+    if not (args.fixture_only or restricted_media):
         backend = args.backend
         sw = run_api_probe(args, work, "api-software", tracks, decode="software", encode="software",
                            expected_decode="software", expected_encode="software")
@@ -1234,7 +1278,7 @@ def main():
         report["croppedDecode"] = verify_crop(args, work, cropped, backend)
         if args.no_video_icd:
             report["noVideoExtensions"] = run_no_video_device(args, work, tracks)
-    if not (args.fixture_only or args.api_only or restricted_decode):
+    if not (args.fixture_only or args.api_only or restricted_media):
         probe = args.probe_exe or build_hardware_probe(args.build_dir, work)
         sw = playback_and_export(args, probe, work, tracks, unsupported_track, "software", "software", "ui-software")
         accelerated = playback_and_export(args, probe, work, tracks, unsupported_track, args.backend, args.backend,
