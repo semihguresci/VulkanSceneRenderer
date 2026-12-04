@@ -50,6 +50,7 @@ SNAPSHOT = r'''
                 {"fromBatch", view.reviewFromBatch}, {"channel", static_cast<int>(view.channel)},
                 {"texture", view.imageTextureId}, {"mask", view.maskTextureId},
                 {"sample", view.frame ? view.frame->sampleId : ""},
+                {"split", view.frame ? Json(view.frame->split) : Json(nullptr)},
                 {"boxes", view.overlays ? Json(view.overlays->boxes.size()) : Json(nullptr)}};
       std::ofstream out("project-response-" + std::to_string(jobProbeSequence++) + ".json", std::ios::binary);
       out << data.dump() << '\n';
@@ -174,7 +175,7 @@ def build_probe(build, work):
       ImGui::GetStyle().ScaleAllSizes(capture_job_test::scale / saved.FontScaleDpi);
       ImGui::GetStyle().FontScaleDpi = capture_job_test::scale;
     }''')
-    anchor = '      drawReview(datasetCaptureState_, panel, datasetCaptureRequests_);\n    ImGui::End();'
+    anchor = '      drawReview(datasetCaptureState_, panel, datasetCaptureRequests_);\n    }\n    ImGui::End();'
     content = replace_once(content, anchor, anchor + '\n    ImGui::GetStyle() = saved;')
     gui = REPO / 'src/utility/GuiManager.cpp'
     gui_code = replace_once(gui.read_text(encoding='utf-8'), '  ImGui::NewFrame();',
@@ -339,10 +340,10 @@ def verify_probe(editor, image, target, sample):
     return probe
 
 
-def export_sample(work, directory, name):
+def export_sample(work, directory, name, *options):
     output = work / name
     invoke(work, name, sys.executable, '-B', REPO / 'tools/export_sensor_annotations.py',
-           '--dataset', directory, '--output', output)
+           '--dataset', directory, '--output', output, *options)
     index = json.loads((output / 'export.json').read_bytes())
     annotations = [item for split in index['splits'].values() for item in
                    json.loads((output / split['coco']).read_bytes())['annotations']]
@@ -361,6 +362,52 @@ def verify_edges(image, annotations):
         expected = (x0 + x * (x1 - x0) / width, y0 + y * (y1 - y0) / height,
                     x0 + (x + w) * (x1 - x0) / width, y0 + (y + h) * (y1 - y0) / height)
         assert all(math.isclose(a, b, abs_tol=.015) for a, b in zip(actual[row['instance_id']], expected)), row
+
+
+def review_partial_split(editor, work, source, points):
+    recording = work / 'partial-split-recording'
+    recording.mkdir()
+    manifest = json.loads((source / 'dataset.json').read_bytes())
+    write_json(recording / 'dataset.json', {**manifest, 'frameCount': 2, 'splits': {'train': [0]}})
+    copyfile(source / 'labels.json', recording / 'labels.json')
+    metadata = json.loads((source / 'frame-00000000.json').read_bytes())
+    metadata.pop('split', None)
+    for ordinal in range(2):
+        stem = f'frame-{ordinal:08d}'
+        write_json(recording / f'{stem}.json', {**metadata, 'sampleIndex': ordinal})
+        copyfile(source / 'frame-00000000.exr', recording / f'{stem}.exr')
+    external_splits = work / 'external-splits.json'
+    write_json(external_splits, {'validation': [1]})
+    labels, _ = export_sample(work, recording, 'partial-split-annotations', '--splits', external_splits)
+
+    editor.keyboard('panel-focus', panel=REVIEW)
+    editor.enter('##RecordingPath', recording, REVIEW, commit='Enter')
+    editor.state('recorded train frame opens', lambda state:
+                 not state['fromBatch'] and state['frameCount'] == 2 and state['selected'] == 0
+                 and state['split'] == 'train' and state['texture'] and not state['reviewStatus'])
+    editor.enter('Frame', 2, REVIEW, commit='Enter')
+    raw = editor.state('unassigned second frame opens without annotations', lambda state:
+                       state['selected'] == 1 and state['sample'] == 'frame-00000001' and state['split'] == ''
+                       and state['texture'] and not state['mask'] and not state['reviewStatus'])
+    editor.enter('##AnnotationPath', labels, REVIEW, reverse=True)
+    editor.press('Load export', REVIEW)
+    samples = {}
+    for split, index, recorded_split in (('val', 1, ''), ('train', 0, 'train')):
+        if index == 0:
+            editor.enter('Frame', 1, REVIEW, commit='Enter')
+        stem = f'frame-{index:08d}'
+        coco = json.loads((labels / 'annotations' / f'instances_{split}.json').read_bytes())
+        image, = coco['images']
+        assert image['file_name'] == f'images/{split}/{stem}.png' and image['sample_index'] == index, image
+        annotations = coco['annotations']
+        assert annotations, coco
+        editor.state(f'{split} overlay for {stem}', lambda state:
+                     state['sample'] == stem and state['split'] == recorded_split and state['mask']
+                     and state['boxes'] == len(annotations) and not state['annotationsStatus'])
+        canvas = editor.image()
+        verify_edges(canvas, annotations)
+        samples[split] = {name: verify_probe(editor, canvas, pixel, stem) for name, pixel in points.items()}
+    return {'unassigned': raw, 'pixelsByExportSplit': samples}
 
 
 def verify_long_recording(editor, work, source):
@@ -454,9 +501,10 @@ def review_frames(editor, work, completed):
     assert not empty_image['canvas']['screenBoxes'], empty_image
     empty_pixel = verify_probe(editor, empty_image, {'xy': [15, 15], 'classId': 0, 'instanceId': 0, 'depth': 0}, 'z-empty:0')
     editor.capture('review-empty-frame.png')
+    partial_split = review_partial_split(editor, work, first, points)
     return {'nativeDpi': large['nativeDpi'], 'reviewSizes': [large['reviewDock'][1:], small['reviewDock'][1:]],
             'reviewScales': [large['canvas']['scale'], small['canvas']['scale']], 'pixels': witnesses, 'empty': empty_pixel,
-            'longRecording': verify_long_recording(editor, work, first)}
+            'longRecording': verify_long_recording(editor, work, first), 'partialSplit': partial_split}
 
 
 def exercise(probe, build, work, recipe, total, expected_revision):
