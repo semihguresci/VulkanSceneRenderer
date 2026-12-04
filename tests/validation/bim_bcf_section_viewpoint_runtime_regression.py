@@ -15,7 +15,7 @@ from uuid import UUID
 import numpy as np
 
 from bim_native_transparency_runtime_regression import require, sample_path, save
-from display_capture_test_support import validation_log_error
+from display_capture_test_support import Asset, validation_log_error
 from frame_resource_initialization_runtime_regression import capture_command
 from ifc_area_profiles_runtime_regression import StepFixture
 from ifc_spherical_edge_loops_runtime_regression import placement
@@ -137,11 +137,15 @@ def original_sequence(path, exports):
     return samples
 
 
-def run(renderer, model_path, spec, output, technique, layer_env):
+def run(renderer, model_path, spec, output, technique, layer_env, *, camera_model=None, msaa=1):
     image = output / "viewport.png"
-    command = capture_command(renderer, model_path, spec, image, technique)
+    command = capture_command(renderer, camera_model or model_path, spec, image, technique, startup_samples=msaa)
     command.remove("--no-ui")
-    for flag, values in (("--import-scale", (IMPORT_SCALE,)), ("--width", (WIDTH,)),
+    if camera_model is None:
+        command[command.index("--import-scale") + 1] = str(IMPORT_SCALE)
+    else:
+        command.extend(["--bim-model", str(model_path), "--bim-import-scale", str(IMPORT_SCALE)])
+    for flag, values in (("--width", (WIDTH,)),
                          ("--height", (HEIGHT,)), ("--camera-position", CAMERA), ("--camera-target", TARGET),
                          ("--environment-intensity", (.4,))):
         start = command.index(flag) + 1
@@ -162,7 +166,7 @@ def validate_run(output, validation_layer):
     verify_layers(messages, validation_layer, None)
 
 
-def captures(target, frames, technique, model):
+def captures(target, frames, technique, model, *, camera_model=None, msaa=1):
     from PIL import Image
 
     result = {}
@@ -170,7 +174,7 @@ def captures(target, frames, technique, model):
         image = sample_path(target, frame, max(frames))
         state = json.loads(image.with_suffix(".telemetry.json").read_bytes())
         receipt = json.loads(Path(f"{image}.capture.json").read_bytes())
-        require(state["technique"] == technique and state["validationEnabled"] and state["msaaSamples"] == 1
+        require(state["technique"] == technique and state["validationEnabled"] and state["msaaSamples"] == msaa
                 and not state["taa"]["enabled"] and Path(state["scene"]["auxiliary"]).resolve() == model.resolve(),
                 f"Unexpected renderer state: {image}")
         imported = state["scene"]["import"]
@@ -188,6 +192,9 @@ def captures(target, frames, technique, model):
         result[name] = {"image": str(image), "pixels": rgb, "camera": state["camera"],
                         "hit": hit, "selected": state["gui"]["selectedBimObjectIndex"],
                         "floorPlan": state["bim"]["floorPlan"]}
+        if camera_model is not None:
+            require(Path(state["scene"]["primary"]).resolve() == camera_model.resolve(), f"Wrong primary model: {image}")
+            result[name].update(sourceCamera=state["gltfAnimation"]["selectedCameraNode"], build=receipt["build"])
     return result
 
 
@@ -429,6 +436,104 @@ def run_witness(renderer, output, technique, validation_bin, schema, generate_on
     return report
 
 
+def write_authored_camera(path):
+    asset = Asset()
+    position = asset.accessor("VEC3", [(99, -1, 0), (101, -1, 0), (100, 1, 0)])
+    indices = asset.accessor("SCALAR", [0, 1, 2], 5123, indices=True)
+    asset.model["meshes"] = [{"primitives": [{"attributes": {"POSITION": position}, "indices": indices}]}]
+    asset.model["nodes"].append({"name": "Away from BIM", "camera": 0, "translation": [100, 0, 8]})
+    asset.model["scenes"][0]["nodes"].append(1)
+    asset.model["cameras"] = [{"type": "perspective", "perspective": {"yfov": 0.7, "znear": 0.1, "zfar": 200}}]
+    asset.write(path)
+
+
+def run_authored_camera_witness(renderer, output, technique, validation_bin, schema, generate_only):
+    model = output / "beam-section.ifc"
+    camera = output / "authored-camera.gltf"
+    write_ifc(model)
+    write_authored_camera(camera)
+    local, partner = output / "local", output / "standard"
+    local.mkdir()
+    partner.mkdir()
+    original, standard = local / "viewport.bcfv", partner / "viewport.bcfv"
+    style = {**PLAN, "depthTest": True, "color": [1., 0., 1.], "opacity": 1., "lineWidth": 3.}
+    plan_off = {**style, "enabled": False}
+    authored = {"cameraSelection": {"sourceNode": 1}, "bimFloorPlan": plan_off}
+    pick = {"viewportPointer": {"action": "select", "pixel": CENTER}}
+    local_samples = {4: "off", 8: "reference", 12: "authored-before-local", 16: "local-restore",
+                     20: "authored-before-companion", 24: "companion-restore", 28: "manual-viewport-control"}
+    local_spec = local / "sequence.json"
+    sequence(local_spec, {frame: (label, CENTER) for frame, label in local_samples.items()}, {
+        1: {"orthographic": True, "sectionPlane": SECTION, "bimFloorPlan": plan_off, "bimAnnotations": {}},
+        3: pick, 5: {"bimFloorPlan": style}, 6: viewpoint("capture"), 7: viewpoint("export", original),
+        9: authored, 11: pick, 13: viewpoint("restore"), 17: authored, 19: pick,
+        21: viewpoint("import", original), 25: {"cameraSelection": {"viewport": True}},
+    })
+    partner_samples = {4: "authored-before-standard", 9: "standard-restore", 14: "standard-plan-on"}
+    partner_spec = partner / "sequence.json"
+    # A standard file does not describe the Container floor-plan style. Re-enable it only after checking the restored view.
+    sequence(partner_spec, {frame: (label, CENTER) for frame, label in partner_samples.items()}, {
+        1: authored, 3: pick, 6: viewpoint("import", standard), 11: {"bimFloorPlan": style},
+    })
+    report = {"fixture": str(model), "cameraFixture": str(camera), "technique": technique,
+              "msaaSamples": 4, "generateOnly": generate_only, "passed": False}
+    if generate_only:
+        return report
+    validation_layer, layer_receipt = layer_files(validation_bin, VALIDATION)
+    layer_env = layer_environment(output, {}, validation_bin, None)
+    report["validationLayer"] = layer_receipt
+    report["bimSha256"] = hashlib.sha256(model.read_bytes()).hexdigest()
+    report["rendererSha256"] = hashlib.sha256(renderer.read_bytes()).hexdigest()
+    first = run(renderer, model, local_spec, local, technique, layer_env, camera_model=camera, msaa=4)
+    validate_run(first, validation_layer)
+    samples = captures(first[0], {frame: (label, CENTER) for frame, label in local_samples.items()},
+                       technique, model, camera_model=camera, msaa=4)
+    reference = samples["reference"]
+    require_hit(reference, BEAM, selected=True)
+    report["standardBcf"] = standard_xml(original, "section", reference, schema)
+    require(Path(f"{original}.container.xml").is_file(), "The companion restore needs Container's actual BCF sidecar")
+    shutil.copyfile(original, standard)
+    second = run(renderer, model, partner_spec, partner, technique, layer_env, camera_model=camera, msaa=4)
+    validate_run(second, validation_layer)
+    samples.update(captures(second[0], {frame: (label, CENTER) for frame, label in partner_samples.items()},
+                            technique, model, camera_model=camera, msaa=4))
+
+    baseline = reference["pixels"].astype(np.int16)
+    plan_off_pixels = samples["off"]["pixels"].astype(np.int16)
+    ink = (np.minimum(baseline[:, :, 0] - baseline[:, :, 1], baseline[:, :, 2] - baseline[:, :, 1]) > 25) & (
+        np.max(np.abs(baseline - plan_off_pixels), axis=-1) > 10)
+    require(np.count_nonzero(ink) >= 40 and reference["floorPlan"]["depthTest"]
+            and reference["floorPlan"]["recordedPipeline"] == "bim-floor-plan-oit-msaa"
+            and not samples["off"]["floorPlan"]["requested"],
+            "The reference did not produce visible depth-tested floor-plan ink")
+    for label, sample in samples.items():
+        delta = np.max(np.abs(baseline - sample["pixels"].astype(np.int16)), axis=-1)
+        sample["pixelsDifferentFromReference"] = int(np.count_nonzero(delta > 2))
+        sample["matchingInkPixels"] = int(np.count_nonzero(ink & (delta <= 2)))
+    report["depthTestedInkPixels"] = int(np.count_nonzero(ink))
+    report["captures"] = {label: {key: value for key, value in sample.items() if key != "pixels"}
+                          for label, sample in samples.items()}
+    save(output / "results.json", report)
+    for label in ("authored-before-local", "authored-before-companion", "authored-before-standard"):
+        sample = samples[label]
+        require(sample["sourceCamera"] == 1 and sample["matchingInkPixels"] == 0
+                and sample["camera"]["position"] == [100., 0., 8.],
+                f"The authored camera control did not visibly leave the BIM view: {sample['image']}")
+    for label in ("local-restore", "companion-restore", "standard-restore", "standard-plan-on", "manual-viewport-control"):
+        sample = samples[label]
+        require(sample["sourceCamera"] == -1, f"{label} left the authored camera active: {sample['image']}")
+        require_hit(sample, BEAM, selected=True)
+        matching_view(reference, sample, compare_pixels=label != "standard-restore")
+        if label == "standard-restore":
+            require(not sample["floorPlan"]["requested"], "A standard BCF unexpectedly supplied a Container floor-plan style")
+        else:
+            require(sample["floorPlan"] == reference["floorPlan"]
+                    and sample["matchingInkPixels"] >= .98 * report["depthTestedInkPixels"],
+                    f"{label} lost the visible depth-tested floor plan: {sample['image']}")
+    report["passed"] = True
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renderer", type=Path)
@@ -436,6 +541,7 @@ def main():
     parser.add_argument("--validation-layer", "--layer-dir", type=Path)
     parser.add_argument("--bcf-schema", type=Path, help="Offline buildingSMART 3.0 visinfo.xsd alongside shared-types.xsd")
     parser.add_argument("--technique", choices=TECHNIQUES, action="append")
+    parser.add_argument("--authored-camera", action="store_true", help="Test viewport restoration from a selected glTF camera")
     parser.add_argument("--generate-only", action="store_true")
     args = parser.parse_args()
     if not args.generate_only and os.environ.get(OPT_IN) != "1":
@@ -452,7 +558,8 @@ def main():
         lane = output / technique
         lane.mkdir()
         try:
-            report = run_witness(renderer, lane, technique, validation, schema, args.generate_only)
+            witness = run_authored_camera_witness if args.authored_camera else run_witness
+            report = witness(renderer, lane, technique, validation, schema, args.generate_only)
         except Exception:
             print(f"{technique} evidence: {lane}", flush=True)
             raise
