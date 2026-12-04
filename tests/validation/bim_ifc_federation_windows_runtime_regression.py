@@ -1815,7 +1815,7 @@ def exercise_site_section(probe, work, expected_revision):
         assert locate_threshold(editor, reopened_profile, source_key, moved_z) == moved_probe
         revealed = editor.command('site-map-camera')
         assert revealed['authoredCamera'] == -1 and revealed['camera'] != authored['camera'], revealed
-        assert revealed['status'] != blocked['status'], revealed
+        assert revealed['status'].startswith('Selected BIM object '), revealed
         require_section_point_visible(revealed, project)
 
         visible = editor.command('site-map-camera', sourceNode=2)
