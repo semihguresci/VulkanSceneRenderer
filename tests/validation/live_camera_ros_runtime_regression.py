@@ -122,12 +122,39 @@ def main():
         )
         require(duplicate["hostReceiveUnixNs"] == first_feed["hostReceiveUnixNs"], "Repeated frame created a receipt")
 
-        publish_started = time.time_ns()
-        publish_snapshot(snapshot, second[0])
+        locked_snapshot = None
+        if os.name == "nt":
+            from bim_equipment_windows_runtime_regression import deny_snapshot_reads
+
+            pending = snapshot.with_suffix(".pending")
+            pending.write_bytes(second[0])
+            require(pending.stat().st_mtime_ns != snapshot.stat().st_mtime_ns,
+                    "The locked snapshot must advance the publication timestamp")
+            with deny_snapshot_reads(pending):
+                os.replace(pending, snapshot)
+                publication = snapshot.stat()
+                waiting_ms, locked_feed = find(
+                    lambda elapsed, feed: elapsed > stale_elapsed and feed["state"] == "waiting" and feed["frames"] == 1
+                    and feed["detail"] in ("The configured ROS snapshot could not be read.",
+                                           "Waiting for a valid ROS snapshot with the configured camera identity."),
+                    "the native ROS reader to observe the Windows sharing lock",
+                )
+                require(locked_feed["centerRgb"] == first[2]
+                        and locked_feed["hostReceiveUnixNs"] == first_feed["hostReceiveUnixNs"]
+                        and locked_feed["sourceDrops"] == first_feed["sourceDrops"],
+                        "The locked publication changed the last good frame or counters")
+                publish_started = time.time_ns()
+            require(snapshot.stat().st_mtime_ns == publication.st_mtime_ns and snapshot.read_bytes() == second[0],
+                    "Releasing the lock must leave the published snapshot bytes and timestamp unchanged")
+            locked_snapshot = {"waitingMs": waiting_ms, "feed": locked_feed, "mtimeNanoseconds": publication.st_mtime_ns}
+        else:
+            publish_started = time.time_ns()
+            publish_snapshot(snapshot, second[0])
         last_elapsed, last_feed = find(
             lambda elapsed, feed: elapsed > stale_elapsed
             and feed["state"] == "live" and not feed["stale"] and feed["frames"] == 2,
-            "a later real ROS graph frame after the stale interval",
+            "the same ROS graph frame after releasing the sharing lock" if locked_snapshot
+            else "a later real ROS graph frame after the stale interval",
         )
         check_snapshot(last_feed, updated, second[2], publish_started)
         require(last_feed["hostReceiveUnixNs"] > first_feed["hostReceiveUnixNs"], "Second host receipt did not advance")
@@ -136,6 +163,12 @@ def main():
         if initial["calibrationId"] != updated["calibrationId"]:
             require(last_feed["generation"] > first_feed["generation"], "Updated ROS calibration retained an old generation")
         require(child.wait(timeout=12) == 0, "Native ROS camera probe returned an error")
+        if locked_snapshot:
+            recovered = [feeds[identity] for elapsed, feeds in read_telemetry(telemetry, (identity,))
+                         if elapsed >= last_elapsed]
+            require(recovered and all(feed["frames"] == 2 and feed["hostReceiveUnixNs"] == last_feed["hostReceiveUnixNs"]
+                                      and feed["sourceDrops"] == expected_drops for feed in recovered),
+                    "The unlocked snapshot was accepted more than once or changed the source counters")
 
         old_telemetry = output / "native-preexisting-telemetry.jsonl"
         aged = time.time_ns() - 3_000_000_000
@@ -157,6 +190,7 @@ def main():
         "lastLiveMs": last_elapsed,
         "lastLive": last_feed,
         "preexisting": old_feeds[-1],
+        **({"lockedSnapshot": locked_snapshot} if locked_snapshot else {}),
     })
     print(f"Native ROS camera regression passed. Evidence written to {output}")
 
