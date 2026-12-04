@@ -103,7 +103,7 @@ target_include_directories(VulkanSceneRenderer_bim_ui_support PUBLIC
 )
 target_link_libraries(VulkanSceneRenderer_bim_ui_support PUBLIC
     Dep_Math
-    PRIVATE earcut_hpp::earcut_hpp
+    PRIVATE earcut_hpp::earcut_hpp Vulkan::Headers
 )
 
 # CPU light intents and selected receipts are shared by UI and renderer.
