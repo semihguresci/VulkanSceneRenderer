@@ -6,6 +6,7 @@ requests and observes published findings, selection, and camera state.
 """
 
 import argparse
+from itertools import product
 import json
 import math
 import os
@@ -22,6 +23,11 @@ from review_project_windows_runtime_regression import REPO, ReviewEditor, digest
 SOURCE_ID = '#67'
 SPECIFICATION = 'wall-fire-rating'
 REQUIREMENT = SPECIFICATION + '/requirement-1'
+FOCUS_SETUP = 'IDS focus camera lock'
+FOCUS_LOCK_MESSAGE = 'Deactivate the render setup before framing a BIM element.'
+# The IFC fixture authors a 3 m × 0.2 m rectangle extruded 2.4 m, centered at X=12 m.
+WALL_CENTER = (12., 1.2, 0.)
+WALL_CORNERS = tuple(product((10.5, 13.5), (0., 2.4), (-.1, .1)))
 
 REQUEST = r'''
   auto request = gui.consumeBimIdsValidationUiRequests();
@@ -37,6 +43,12 @@ REQUEST = r'''
       else if (action == "run") request.run = true;
       else if (action == "select") request.selectFinding = data.at("row").get<size_t>();
       else if (action == "frame") request.frameFinding = data.at("row").get<size_t>();
+      else if (action == "lock-camera") {
+        const auto name = data.at("name").get<std::string>();
+        handleRenderSetup({ui::RenderSetupAction::Capture, name, {}, {}});
+        handleRenderSetup({ui::RenderSetupAction::Activate, name, {}, {}});
+      }
+      else if (action == "unlock-camera") handleRenderSetup({ui::RenderSetupAction::Deactivate, {}, {}, {}});
       else if (action == "export-json") request.exportJsonPath = data.at("path").get<std::string>();
       else if (action == "export-bcf") request.exportBcfPath = data.at("path").get<std::string>();
       else if (action == "close") glfwSetWindowShouldClose(svc_.nativeWindow, GLFW_TRUE);
@@ -61,6 +73,8 @@ OBSERVATION = r'''
     for (glm::length_t column = 0; column < 4; ++column)
       for (glm::length_t row = 0; row < 4; ++row)
         camera.push_back(buffers_.cameraData.viewProj[column][row]);
+    const auto& eye = buffers_.cameraData.cameraWorldPosition;
+    const auto& direction = buffers_.cameraData.cameraForward;
     if (subs_.bimManager) {
       if (const auto metadata = subs_.bimManager->metadataForObject(selectedBimObjectIndex_))
         selectedElement = {{"guid", metadata->guid}, {"sourceId", metadata->sourceId}};
@@ -70,7 +84,10 @@ OBSERVATION = r'''
                   {"working", state.running}, {"reportReady", state.reportReady}, {"outcome", state.outcome},
                   {"diagnostic", state.diagnostic}, {"failed", state.diagnosticIsError}, {"findings", findings},
                   {"selectedRow", state.selectedFinding ? Json(*state.selectedFinding) : Json(nullptr)},
-                  {"selectedElement", selectedElement}, {"camera", camera}};
+                  {"selectedElement", selectedElement}, {"camera", camera},
+                  {"eye", {eye.x, eye.y, eye.z}}, {"direction", {direction.x, direction.y, direction.z}}};
+    appendRenderSetupTelemetry(response);
+    appendCameraProjectionTelemetry(response);
     std::ofstream output("project-response-" + std::to_string(sequence++) + ".json", std::ios::binary);
     output << response.dump() << '\n';
   }
@@ -96,12 +113,12 @@ def build_probe(build, work):
     return link_probe(ninja, build, work, [compile_copy(ninja, build, work, unit, code, target)])
 
 
-def verify_bcf(viewpoint, source, reason):
+def verify_bcf(viewpoint, source, reason, camera_type='PerspectiveCamera'):
     standard = ElementTree.parse(viewpoint).getroot()
     assert standard.tag == 'VisualizationInfo', viewpoint
     selected, = standard.findall('.//Selection/Component')
     assert selected.get('IfcGuid') == PROPERTY_WALL, selected.attrib
-    camera = standard.find('PerspectiveCamera')
+    camera = standard.find(camera_type)
     assert camera is not None and camera.find('CameraViewPoint') is not None, viewpoint
 
     sidecar = ElementTree.parse(viewpoint.with_suffix('.bcfv.container.xml')).getroot()
@@ -114,6 +131,7 @@ def verify_bcf(viewpoint, source, reason):
     pin, = sidecar.findall('./ContainerMarkup/Pin')
     assert (pin.get('IfcGuid'), pin.get('AuthoringToolId')) == (PROPERTY_WALL, SOURCE_ID), pin.attrib
     assert pin.get('Guid') and reason in pin.get('Label', '') and pin.find('Location') is not None, pin.attrib
+    return camera, pin
 
 
 def validate(editor, ids_path, outcome):
@@ -197,22 +215,172 @@ def exercise(probe, validator, work, expected_revision):
     print('Verified native IDS framing, source-qualified BCF, and editor/CLI JSON parity for failed and invalid IDS.', flush=True)
 
 
+def project(matrix, point):
+    world = (*point, 1.)
+    return [sum(matrix[4 * c + r] * world[c] for c in range(4)) for r in range(4)]
+
+
+def visible(clip):
+    x, y, z, w = clip
+    return w > 0 and abs(x) < w and abs(y) < w and 0 <= z <= w
+
+
+def camera_source(state):
+    inventory = state['gltfCameraAuthoring']
+    assert not inventory['truncated'] and len(inventory['authored']) == 1 and len(inventory['cameras']) == 2
+    return {key: inventory[key] for key in ('asset', 'revision', 'publications', 'authored', 'evaluated', 'rests')}
+
+
+def focus_receipt(state):
+    return {**{key: state[key] for key in ('build', 'camera', 'eye', 'direction', 'selectedRow', 'selectedElement',
+                                          'diagnostic', 'failed', 'renderSetup')},
+            'authoredNode': state['gltfCameraAuthoring']['selectedSourceNode'],
+            'wallCenterClip': project(state['camera'], WALL_CENTER),
+            'wallCornersClip': [project(state['camera'], point) for point in WALL_CORNERS]}
+
+
+def export_focus_view(editor, state, model, reason, path, camera_type):
+    exported = editor.command('export-bcf', path=str(path))
+    assert not exported['failed'] and focus_receipt(exported) == focus_receipt(state), exported
+    camera, pin = verify_bcf(path, model, reason, camera_type)
+
+    def vector_at(element, name):
+        return [float(element.find(f'{name}/{axis}').text) for axis in 'XYZ']
+
+    def bcf_axes(value):
+        return [value[0], -value[2], value[1]]
+
+    eye = vector_at(camera, 'CameraViewPoint')
+    direction = vector_at(camera, 'CameraDirection')
+    position = vector_at(pin, 'Location')
+    for actual, expected in ((eye, bcf_axes(state['eye'])), (direction, bcf_axes(state['direction'])),
+                             (position, WALL_CENTER)):
+        assert all(math.isclose(a, b, abs_tol=1.e-5) for a, b in zip(actual, expected)), (path, actual, expected)
+    return {'path': str(path), 'cameraType': camera.tag, 'eye': eye, 'direction': direction, 'pin': position}
+
+
+def exercise_authored_case(probe, work, layer_dir, expected_revision, model, ids_path, camera, technique, authored):
+    from msaa_attachment_capabilities_runtime_regression import VALIDATION, layer_environment, layer_files, verify_layers
+
+    work.mkdir(parents=True)
+    layer, layer_receipt = layer_files(layer_dir, VALIDATION)
+    environment = layer_environment(work, {}, layer_dir, None)
+    initial_camera = 1 if authored else -1
+    options = ['--hidden', '--validation', '--width', '960', '--height', '720', '--msaa', '1',
+               '--no-taa', '--no-bloom', '--no-ddgi', '--no-ray-query', '--no-native-ray-cache',
+               '--render-technique', technique, '--sky', 'plain', '--model', str(camera),
+               '--bim-model', str(model), '--bim-import-scale', '1',
+               '--camera-position', '0', '2', '8', '--camera-target', '0', '1.2', '0',
+               '--editor-layout', str(work / 'imgui.ini'), '--asset-cache-dir', str(work / 'cache'),
+               '--review-recovery-dir', str(work / 'recovery')]
+    if authored:
+        options.extend(('--gltf-camera-node', str(initial_camera)))
+    editor = ReviewEditor(probe, work / 'editor', environment, options)
+    try:
+        started = editor.state('the IFC and requested camera load', lambda state:
+                               state['model'] and Path(state['model']) == model and
+                               state['gltfCameraAuthoring']['selectedSourceNode'] == initial_camera)
+        assert started['build']['configuration'] == 'Release', started['build']
+        if expected_revision:
+            revision = started['build']['revision']
+            assert revision.startswith(expected_revision) and not revision.endswith('-dirty'), started['build']
+        completed = validate(editor, ids_path, 'Failed')
+        row, = (i for i, finding in enumerate(completed['findings'])
+                if finding['requirement'] == REQUIREMENT and finding['identity'] == f'{PROPERTY_WALL} / {SOURCE_ID}')
+        finding = completed['findings'][row]
+        assert finding['canFrame'] and finding['canExportBcf'] and finding['observed'] == 'EI 60' and 'EI 90' in finding['expected'], finding
+        selected = editor.command('select', row=row)
+        before = focus_receipt(selected)
+        assert before['selectedRow'] == row and before['camera'] == completed['camera'] and before['authoredNode'] == initial_camera
+        assert before['selectedElement'] == completed['selectedElement'], before
+        assert not visible(before['wallCenterClip']), before
+        source = camera_source(selected)
+        proof = {'technique': technique, 'authored': authored, 'layer': layer_receipt, 'initial': before, 'finding': finding}
+
+        if authored:
+            assert before['eye'] == [100., 2., 8.], before
+            proof['exportOnly'] = export_focus_view(editor, selected, model, finding['reason'],
+                                                    work / 'authored-without-framing.bcfv', 'OrthogonalCamera')
+            if technique == 'forward-raster':
+                locked = focus_receipt(editor.command('lock-camera', name=FOCUS_SETUP))
+                assert locked['renderSetup']['active'] == FOCUS_SETUP and locked['camera'] == before['camera'], locked
+                blocked = focus_receipt(editor.command('frame', row=row))
+                assert blocked['failed'] and blocked['diagnostic'] == FOCUS_LOCK_MESSAGE, blocked
+                for key in ('authoredNode', 'camera', 'selectedRow', 'selectedElement', 'renderSetup'):
+                    assert blocked[key] == locked[key], (key, locked, blocked)
+                unlocked = focus_receipt(editor.command('unlock-camera'))
+                assert unlocked['renderSetup']['active'] is None and unlocked['authoredNode'] == initial_camera, unlocked
+                proof.update(locked=locked, refused=blocked, unlocked=unlocked)
+
+        framed = editor.command('frame', row=row)
+        after = focus_receipt(framed)
+        assert not after['failed'] and not after['diagnostic'] and after['selectedRow'] == row, after
+        assert after['selectedElement'] == {'guid': PROPERTY_WALL, 'sourceId': SOURCE_ID}, after
+        assert after['authoredNode'] == -1 and after['camera'] != before['camera'], after
+        assert all(visible(clip) for clip in after['wallCornersClip']), after
+        x, y, _, w = after['wallCenterClip']
+        assert abs(x / w) < 1.e-5 and abs(y / w) < 1.e-5, after
+        assert camera_source(framed) == source, 'IDS Frame edited authored camera records'
+        proof['framed'] = after
+        proof['exportFramed'] = export_focus_view(editor, framed, model, finding['reason'],
+                                                  work / 'framed-finding.bcfv', 'PerspectiveCamera')
+        editor.close()
+        verify_layers(editor.log.read_text(encoding='utf-8', errors='replace'), layer, None)
+    finally:
+        if editor.process.poll() is None:
+            editor.process.kill()
+            editor.process.wait(30)
+    (work / 'results.json').write_text(json.dumps(proof, indent=2) + '\n', encoding='utf-8')
+    return proof
+
+
+def exercise_authored_focus(probe, work, layer_dir, expected_revision):
+    from bim_service_routes_runtime_regression import write_camera
+
+    model, ids_path, camera = work / 'walls.ifc', work / 'fire-rating.ids', work / 'authored-camera.gltf'
+    copyfile(FIXTURES / 'revision-before-millimetres.ifc', model)
+    copyfile(FIXTURES / 'ids/fire-rating-fail.ids', ids_path)
+    write_camera(camera)
+    asset = json.loads(camera.read_bytes())
+    asset['nodes'][1]['translation'][0] = 100.
+    camera.write_text(json.dumps(asset) + '\n', encoding='utf-8')
+    sources = {path: digest(path) for path in (model, ids_path, camera)}
+    for technique in ('forward-raster', 'deferred-raster'):
+        cases = work / technique
+        common = (layer_dir, expected_revision, model, ids_path, camera, technique)
+        control = exercise_authored_case(probe, cases / 'viewport', *common, False)
+        authored = exercise_authored_case(probe, cases / 'authored', *common, True)
+        assert authored['framed']['camera'] == control['framed']['camera'], cases
+        for key in ('cameraType', 'eye', 'direction', 'pin'):
+            assert authored['exportFramed'][key] == control['exportFramed'][key], (cases, key)
+        print(f'{technique}: IDS Frame matched the viewport control and exported the framed IFC wall.', flush=True)
+    assert all(digest(path) == old for path, old in sources.items()), sources
+    (work / 'inputs.json').write_text(json.dumps({path.name: sha for path, sha in sources.items()}, indent=2) + '\n', encoding='utf-8')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-dir', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--probe-exe', type=Path)
     parser.add_argument('--expected-revision')
+    parser.add_argument('--authored-focus', action='store_true', help='Qualify IDS framing from an authored camera')
+    parser.add_argument('--layer-dir', type=Path, help='Khronos validation layer directory for --authored-focus')
     args = parser.parse_args()
     if os.name != 'nt':
         raise RuntimeError('This check requires Windows')
     build = args.build_dir.resolve(strict=True)
-    validator = (build / 'BimIdsValidator.exe').resolve(strict=True)
+    if args.authored_focus and not args.layer_dir:
+        parser.error('--authored-focus requires --layer-dir')
+    validator = None if args.authored_focus else (build / 'BimIdsValidator.exe').resolve(strict=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     work = Path(mkdtemp(prefix='bim-ids-editor-', dir=args.output_dir.resolve()))
     print(f'Evidence {work}', flush=True)
     probe = args.probe_exe or build_probe(build, work)
-    exercise(probe.resolve(strict=True), validator, work, args.expected_revision)
+    if args.authored_focus:
+        exercise_authored_focus(probe.resolve(strict=True), work, args.layer_dir.resolve(strict=True), args.expected_revision)
+    else:
+        exercise(probe.resolve(strict=True), validator, work, args.expected_revision)
 
 
 if __name__ == '__main__':

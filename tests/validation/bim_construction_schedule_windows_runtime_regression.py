@@ -75,7 +75,7 @@ OBSERVATION = r'''
     Json response{{"action", action}, {"error", error}, {"build", rendererBuildMetadata()},
                   {"loading", modelLoadPending()}, {"sourceAvailable", playback.sourceAvailable},
                   {"hasScheduleMask", bool(playback.mask)}, {"ui", scheduleProbeUi},
-                  {"objects", Json::object()}, {"selectedGuid", nullptr}};
+                  {"objects", Json::object()}, {"selectedGuid", nullptr}, {"status", gui.statusMessage()}};
     if (subs_.bimManager && subs_.bimManager->hasScene()) {
       const auto& bim = *subs_.bimManager;
       const auto base = currentBimDrawFilter(false);
@@ -128,8 +128,8 @@ def compile_probe(ninja, build, work):
     code = unit.read_text(encoding='utf-8')
     code = replace_once(code, 'namespace {\n', 'namespace {\nnlohmann::json scheduleProbeUi = nlohmann::json::object();\n')
     code = replace_once(code, '  const auto request = gui.consumeBimConstructionScheduleUiRequests();\n', REQUEST)
-    anchor = '    focusBimObject(*request.selectObjectIndex);\n'
-    code = replace_once(code, anchor, anchor + OBSERVATION)
+    anchor = '\n}\n\nvoid RendererFrontend::resolveConstructionScheduleTasks() {\n'
+    code = replace_once(code, anchor, OBSERVATION + anchor)
     anchor = '  subs_.guiManager->setBimConstructionScheduleUiState(std::move(state));\n'
     code = replace_once(code, anchor, UI_OBSERVATION + anchor)
     target = 'src/CMakeFiles/VulkanSceneRenderer_renderer.dir/renderer/core/' + unit.name + '.obj'

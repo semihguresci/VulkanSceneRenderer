@@ -284,7 +284,8 @@ void RendererFrontend::processBimIdsValidationUi() {
       if (!target) throw std::runtime_error("The finding has no unique drawable IFC occurrence.");
       if (request.frameFinding) {
         focusBimObject(target->object);
-        refreshCameraData();
+        review.diagnostic.clear();
+        review.diagnosticIsError = false;
       }
       if (request.exportBcfPath) {
         const auto path = util::pathFromUtf8(*request.exportBcfPath);

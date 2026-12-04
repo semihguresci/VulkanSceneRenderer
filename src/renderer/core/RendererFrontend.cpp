@@ -5708,6 +5708,27 @@ void RendererFrontend::selectBimObject(uint32_t objectIndex,
   }
 }
 
+void RendererFrontend::focusBimObject(uint32_t objectIndex) {
+  if (!subs_.bimManager || !subs_.bimManager->hasScene() || !subs_.bimManager->metadataForObject(objectIndex))
+    throw std::runtime_error("The selected BIM element is no longer available.");
+  const auto bounds = subs_.bimManager->elementBoundsForObject(objectIndex);
+  if (!bounds.valid || !isFiniteVec3(bounds.center) || !std::isfinite(bounds.radius) || bounds.radius < 0.0f)
+    throw std::runtime_error("The selected BIM element has no geometry to frame.");
+  if (!subs_.cameraController || !subs_.cameraController->camera())
+    throw std::runtime_error("The viewport camera is unavailable.");
+  if (renderSetupPreview_ && gltfAnimationCameraNode_)
+    throw std::runtime_error("Deactivate the render setup before framing a BIM element.");
+  if (sensorCameraCapture_.camera || cameraPlacementViewActive() || neuralCaptureCamera_ || photoRegistrationCamera_)
+    throw std::runtime_error("Exit the active camera preview before framing a BIM element.");
+  if (gltfAnimationCameraNode_)
+    (void)setGltfCameraNode(std::nullopt);
+
+  selectBimObject(objectIndex);
+  subs_.cameraController->setSelectionPivotOverride({.center = bounds.center, .radius = bounds.radius, .valid = true});
+  subs_.cameraController->frameNodeOrScene(scene::SceneGraph::kInvalidNode);
+  refreshCameraData();
+}
+
 void RendererFrontend::focusMeshNode(uint32_t nodeIndex) {
   if (nodeIndex == scene::SceneGraph::kInvalidNode || sceneGraph_.getNode(nodeIndex) == nullptr) return;
   finishEditGestures();
@@ -11873,7 +11894,11 @@ void RendererFrontend::presentSceneControls() {
       selectBimObject(objectIndex);
     };
     bimInspection.focusObject = [this](uint32_t objectIndex) {
-      focusBimObject(objectIndex);
+      try {
+        focusBimObject(objectIndex);
+      } catch (const std::exception &error) {
+        subs_.guiManager->setStatusMessage(error.what());
+      }
     };
     bimInspection.modelPath = subs_.bimManager->modelPath();
     bimInspection.modelSourceFingerprints = subs_.bimManager->modelSourceFingerprints();
