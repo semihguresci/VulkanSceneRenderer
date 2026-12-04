@@ -43,6 +43,12 @@ reference remains unresolved, so use them as visual context for elevation
 review. [ACT 2023 buildings](https://data.public.lu/en/datasets/base-de-donnees-nationale-des-batiments-3d-2023/) ·
 [Site Map controls](ifc-import.md#open-the-linked-site-map)
 
+To inspect the campus plan with the drape visible, enable **Floor plan
+overlay**, select **Source elevation**, and turn off **Floor plan depth
+test** in **Lit**. At the test camera, terrain hid the depth-tested plan in
+both Forward and Deferred. Turning off plan depth testing shows the linework
+over the terrain at the same elevation. [Floor-plan controls](reference-path-tracing.md#bim-floor-plan-overlay)
+
 The district folder contains `campus-and-district/screenshots/02-belval-campus-in-context.png`
 and `campus-and-district/screenshots/05-belval-campus-and-district-path-traced.png`.
 Open the workspace from **IFC Sources** and select **Path tracing** in **Scene

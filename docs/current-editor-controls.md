@@ -982,9 +982,10 @@ Forward rendering, Vulkan ray tracing, and Path tracing. Choose the projection,
 depth test, color, opacity, and line width in the BIM panel.
 [BIM floor-plan overlay](reference-path-tracing.md#bim-floor-plan-overlay)
 
-Turn off **Floor plan depth test** to draw the plan over the model in **Lit**
-or in Overview's **Lit** tile. In these views the lines use the selected color
-and opacity without scene exposure or tone mapping.
+Depth testing lets model surfaces and terrain hide floor-plan lines. Turn
+off **Floor plan depth test** to draw the plan over those surfaces in **Lit**
+or in Overview's **Lit** tile. The linework keeps its selected elevation and
+uses the chosen color and opacity without scene exposure or tone mapping.
 
 **Storey filter** limits both elevation modes and SVG drawing export to the
 selected storey. **Show storey only** and **Plan slice preset** apply that same
