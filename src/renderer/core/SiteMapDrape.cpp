@@ -325,10 +325,11 @@ SiteMapAtlas ComposeSiteMapAtlas(std::span<const SiteMapDrapeInput> layers,
   if (!extent || (!anchor && !hasVector)) return {};
 
   auto [west, south, east, north] = *extent;
+  const double widthMetres = east - west, heightMetres = north - south;
   if (!std::ranges::all_of(*extent, [](double coordinate) { return std::isfinite(coordinate); }) ||
-      east < west || north < south)
+      !std::isfinite(widthMetres) || !std::isfinite(heightMetres) || widthMetres < 0.0 || heightMetres < 0.0)
     throw std::runtime_error("The site map has invalid horizontal bounds.");
-  const double vectorResolution = (std::max)({east - west, north - south, 1.0}) / VectorCanvasEdge;
+  const double vectorResolution = (std::max)({widthMetres, heightMetres, 1.0}) / VectorCanvasEdge;
   if (!anchor) {
     resolution = vectorResolution;
   } else if (hasVector && resolution > vectorResolution) {
@@ -343,8 +344,20 @@ SiteMapAtlas ComposeSiteMapAtlas(std::span<const SiteMapDrapeInput> layers,
   }
   double width = (std::max)(1.0, std::ceil(GridCoordinate((east - west) / resolution)));
   double height = (std::max)(1.0, std::ceil(GridCoordinate((north - south) / resolution)));
-  if (!(width <= MaxAtlasEdge && height <= MaxAtlasEdge))
-    throw std::runtime_error("The visible site map exceeds 4096 pixels at source resolution. Crop its inputs or hide layers.");
+  if (!(width <= MaxAtlasEdge && height <= MaxAtlasEdge)) {
+    // Fit the complete union at the finest spacing that the square grid permits.
+    // Start at the original bounds so alignment padding cannot consume an extra cell.
+    west = (*extent)[0];
+    north = (*extent)[3];
+    const double fittingResolution = std::nextafter(
+        (std::max)(widthMetres, heightMetres) / MaxAtlasEdge, std::numeric_limits<double>::infinity());
+    resolution = (std::max)(resolution, fittingResolution);
+    width = (std::max)(1.0, std::ceil(widthMetres / resolution));
+    height = (std::max)(1.0, std::ceil(heightMetres / resolution));
+    // A quotient rounded to an integer can leave a far edge just inside the source bounds.
+    if (width < MaxAtlasEdge && west + width * resolution < east) ++width;
+    if (height < MaxAtlasEdge && north - height * resolution > south) ++height;
+  }
   if (hasVector) {
     // Leave room for strokes along the bounds where it fits at this resolution.
     const double horizontalPadding = (std::min)(PointRadius, std::floor((MaxAtlasEdge - width) / 2.0));

@@ -40,8 +40,8 @@ struct SiteMapDrapeInput {
   const util::SiteMapVector* vector{};
 };
 
-// Layers run back to front. Preserve the finest visible image resolution or
-// reject a stack whose full combined extent exceeds the atlas budget.
+// Layers run back to front. Preserve the source-aligned grid when it fits,
+// then increase display spacing as needed to cover the full extent.
 [[nodiscard]] SiteMapAtlas ComposeSiteMapAtlas(std::span<const SiteMapDrapeInput> layers,
     std::optional<std::array<double, 4>> terrainBoundsMetres, std::stop_token stop = {});
 
